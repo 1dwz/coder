@@ -1,0 +1,40 @@
+{
+  "name": "coder-frontend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "coder 前端（终端风格重写）：React 19 + Vite 8 + TypeScript + 原生 CSS 令牌",
+  "scripts": {
+    "dev": "vite --port 5174 --strictPort",
+    "build": "vite build",
+    "preview": "vite preview --port 5174",
+    "test": "node gates/run-all.mjs && vitest run",
+    "test:online": "node gates/run-online.mjs",
+    "test:audit": "node gates/run-online.mjs --only=npmAudit.test.mjs",
+    "test:gates": "node gates/run-all.mjs",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "test:e2e": "node gates/e2e-smoke.mjs"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "5.105.0",
+    "dompurify": "3.4.17",
+    "marked": "18.1.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zustand": "5.0.16"
+  },
+  "devDependencies": {
+    "@babel/parser": "7.29.9",
+    "@testing-library/dom": "10.4.1",
+    "@testing-library/react": "16.3.3",
+    "@types/node": "^26.6.5",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.2",
+    "happy-dom": "^21.0.4",
+    "typescript": "7.0.2",
+    "vite": "8.3.5",
+    "vitest": "5.0.5"
+  }
+}

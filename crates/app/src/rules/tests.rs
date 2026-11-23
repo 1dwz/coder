@@ -1,0 +1,690 @@
+//! `rules` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被测试淹没）。
+
+use super::*;
+
+/// 建临时工作区：写根 AGENTS.md 与 `.coder/rules/` 下的三个规则文件（三种档位各一条）+ 应被忽略的项。
+fn make_ws(tag: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("coder-rules-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rules = dir.join(".coder").join("rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "总是用中文注释。").unwrap();
+    // Description 档：只有 description → 只列介绍行
+    std::fs::write(rules.join("b-style.md"), "缩进用 4 空格。").unwrap();
+    // Always 档
+    std::fs::write(
+        rules.join("a-git.md"),
+        "---\ndescription: 提交信息用祈使句\nalwaysApply: true\n---\n提交信息用祈使句。\n",
+    )
+    .unwrap();
+    // Glob 档
+    std::fs::write(
+        rules.join("c-rust.md"),
+        "---\ndescription: Rust 约定\nglobs: src/**/*.rs, **/*.rs\n---\n新文件一律写单元测试。\n",
+    )
+    .unwrap();
+    // 非 .md 扩展名、隐藏文件、子目录
+    std::fs::create_dir_all(rules.join("sub")).unwrap();
+    std::fs::write(rules.join("sub").join("nested.md"), "子目录也收。").unwrap();
+    std::fs::write(rules.join("notes.txt"), "ignore").unwrap();
+    std::fs::write(rules.join(".hidden.md"), "ignore").unwrap();
+    dir.to_string_lossy().into_owned()
+}
+
+#[test]
+fn collect_agents_md_and_sorted_rules() {
+    let _pin = crate::test_support::pin_data_dir("rules-sorted");
+    let ws = make_ws("sorted");
+    let rules = collect(&ws);
+    // AGENTS.md + 4 个 .md（子目录那条算一个；.txt 与隐藏文件忽略），按相对路径排序
+    assert_eq!(rules.len(), 5, "{rules:?}");
+    assert_eq!(rules[0].name, "AGENTS.md");
+    // 工作区规则名取文件名去扩展名（无 frontmatter name 时）
+    assert_eq!(rules[1].name, "a-git");
+    assert_eq!(rules[2].name, "b-style");
+    assert_eq!(rules[3].name, "c-rust");
+    assert_eq!(rules[4].name, "nested", "子目录规则也收（Cursor 同口径）");
+    assert!(rules[0].body.contains("中文注释"));
+    assert!(!rules.iter().any(|r| r.body == "ignore"));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn collect_empty_workspace() {
+    let _pin = crate::test_support::pin_data_dir("rules-empty");
+    let dir = std::env::temp_dir().join("coder-rules-empty");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(collect(&dir.to_string_lossy()).is_empty());
+    // 空工作区：无 AGENTS.md 与任一规则块（内置正文不在规则里，它是 system 模板的独立变量）
+    let rendered = render_for_prompt(&[], &[]);
+    assert!(!rendered.contains("## 工作区规则"));
+    assert!(
+        !rendered.contains("## 内置规则"),
+        "内置规则不再是规则层的一部分: {rendered}"
+    );
+    assert_eq!(rendered, "", "无规则时规则变量为空串");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_rule_skipped() {
+    let _pin = crate::test_support::pin_data_dir("rules-bin");
+    let dir = std::env::temp_dir().join("coder-rules-bin");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
+    std::fs::write(
+        dir.join(".coder").join("rules").join("bin.md"),
+        [0u8, 1, 2, 3],
+    )
+    .unwrap();
+    assert!(collect(&dir.to_string_lossy()).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：GBK 编码的规则文件（Windows 简体中文环境常见）必须正确转码，
+/// 不得经 from_utf8_lossy 变成 U+FFFD 乱码后注入提示词。
+#[test]
+fn gbk_rule_decoded_not_mojibake() {
+    let _pin = crate::test_support::pin_data_dir("rules-gbk");
+    let dir = std::env::temp_dir().join("coder-rules-gbk");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
+    // "总是用中文注释" 的 GBK 字节
+    let gbk: Vec<u8> = vec![
+        0xD7, 0xDC, 0xCA, 0xC7, 0xD3, 0xC3, 0xD6, 0xD0, 0xCE, 0xC4, 0xD7, 0xA2, 0xCA, 0xCD,
+    ];
+    std::fs::write(dir.join(".coder").join("rules").join("gbk.md"), &gbk).unwrap();
+    let rules = collect(&dir.to_string_lossy());
+    assert_eq!(rules.len(), 1, "GBK 规则应被载入");
+    assert_eq!(rules[0].body, "总是用中文注释");
+    assert!(
+        !rules[0].body.contains('\u{FFFD}'),
+        "不得含 U+FFFD 乱码: {:?}",
+        rules[0].body
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 规则正文**不设体积上限**：远超旧上限的正文必须原样到达装配结果。
+///
+/// 旧实现有两档字节上限（单条 `PER_RULE_MAX_BYTES` = 64 KiB 截断、全部规则合计
+/// `TOTAL_MAX_BYTES` = 256 KiB 之后忽略后续文件），操作者要求整族删除。
+///
+/// 判据取「远大于旧上限的内容**逐字**在场」，而不是断言某个常量不存在——后者在
+/// 「换个名字继续截」时仍然全绿。样本：4 条规则各约 100 KiB（合计远超旧总量上限），
+/// 每条尾部带唯一标记，因此任何一档上限回填都会让本用例变红。
+///
+/// 反向对照（已实测）：把 `read_rule` 里的 `text::truncate_bytes` 恢复成旧上限，本用例即红。
+#[test]
+fn 超长规则正文原样进入提示词() {
+    let _pin = crate::test_support::pin_data_dir("rules-nolimit");
+    let dir = std::env::temp_dir().join("coder-rules-nolimit");
+    let _ = std::fs::remove_dir_all(&dir);
+    let rules_dir = dir.join(".coder").join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+
+    // 每条约 100 KiB（中文每字 3 字节），4 条合计约 400 KiB > 旧总量上限 256 KiB。
+    const CHARS: usize = 34_000;
+    let mut expected: Vec<(String, usize)> = Vec::new();
+    for i in 0..4 {
+        let marker = format!("RULE_TAIL_MARKER_{i}");
+        let body = format!("{}{marker}", "则".repeat(CHARS));
+        let content = format!("---\nalwaysApply: true\n---\n{body}");
+        std::fs::write(rules_dir.join(format!("big{i}.md")), &content).unwrap();
+        expected.push((marker, body.len()));
+    }
+
+    let rules = collect(&dir.to_string_lossy());
+    assert_eq!(
+        rules.len(),
+        4,
+        "四条规则都必须被载入（总量上限会丢掉后面的）"
+    );
+    for (marker, len) in &expected {
+        let hit = rules
+            .iter()
+            .find(|r| r.body.contains(marker.as_str()))
+            .unwrap_or_else(|| panic!("{marker} 不在任何规则正文里——正文被截断了"));
+        assert_eq!(
+            hit.body.len(),
+            *len,
+            "正文必须逐字保留（期望 {len} 字节，实得 {}）",
+            hit.body.len()
+        );
+    }
+
+    let rendered = render_for_prompt(&rules, &[]);
+    for (marker, _) in &expected {
+        assert!(
+            rendered.contains(marker.as_str()),
+            "{marker} 没有进入渲染结果——装配链路仍然在截断"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cursor 三字段交互表的**四档判定**（唯一实现在 `Rule::apply`）。
+///
+/// 反向对照：把 `apply()` 里的 `always_apply` 判断挪到 `globs` 之后，
+/// 「alwaysApply 压过 globs」那条即红。
+#[test]
+fn 四档生效方式按cursor口径判定() {
+    let mk = |always: bool, globs: Vec<&str>, desc: &str| Rule {
+        name: "x".into(),
+        description: desc.into(),
+        globs: globs.into_iter().map(str::to_string).collect(),
+        always_apply: always,
+        source: "x.md".into(),
+        body: "b".into(),
+        layer: RuleLayer::Project,
+    };
+    // alwaysApply: true 压过一切（Cursor：globs 与 description 被忽略）
+    assert_eq!(mk(true, vec!["src/**"], "d").apply(), RuleApply::Always);
+    assert_eq!(mk(true, vec![], "").apply(), RuleApply::Always);
+    // 无 alwaysApply 但有 globs → Glob
+    assert_eq!(mk(false, vec!["src/**"], "d").apply(), RuleApply::Glob);
+    // 两者都无 → Description（缺省描述取正文首行，因此实际很少为空）
+    assert_eq!(mk(false, vec![], "d").apply(), RuleApply::Description);
+    // 三者都没有 → Manual
+    assert_eq!(mk(false, vec![], "").apply(), RuleApply::Manual);
+}
+
+/// `globs` 命中才给正文；`alwaysApply` 不看 touched；其余两档永远只给介绍行。
+///
+/// 反向对照：把 `wants_body` 的 `Glob` 分支改成恒 `true`，
+/// 「无命中时不展开」那条即红。
+#[test]
+fn 正文只在命中时展开() {
+    let _pin = crate::test_support::pin_data_dir("rules-apply");
+    let ws = make_ws("apply");
+    let rules = collect(&ws);
+    let by = |n: &str| rules.iter().find(|r| r.name == n).unwrap();
+
+    // Always：touched 为空也给正文
+    assert!(by("a-git").wants_body(&[]));
+    // Glob：无文件 → 不给；命中 `**/*.rs` → 给
+    assert!(!by("c-rust").wants_body(&[]));
+    assert!(by("c-rust").wants_body(&["src/lib.rs".to_string()]));
+    assert!(
+        by("c-rust").wants_body(&["crates/app/src/main.rs".to_string()]),
+        "`**/*.rs` 必须命中任意层的 .rs"
+    );
+    assert!(
+        !by("c-rust").wants_body(&["README.md".to_string()]),
+        "不相关扩展名不得命中"
+    );
+    // Description：即使 touched 命中也不给正文（它没有 globs）
+    assert!(!by("b-style").wants_body(&["src/lib.rs".to_string()]));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn render_for_prompt_contains_agents_builtin_and_workspace() {
+    let _pin = crate::test_support::pin_data_dir("rules-render");
+    let ws = make_ws("render");
+    let rules = collect(&ws);
+
+    // ① 无文件在上下文里：Always 档有正文，Glob 档只有介绍行
+    let cold = render_for_prompt(&rules, &[]);
+    assert!(cold.contains("总是用中文注释。"), "AGENTS.md 恒全量");
+    assert!(cold.contains("## 工作区规则"));
+    assert!(
+        !cold.contains("## 内置规则"),
+        "实现变更：内置正文已从规则层移到 system 模板变量: {cold}"
+    );
+    assert!(cold.contains("### a-git"), "alwaysApply: true 必须展开正文");
+    assert!(
+        cold.contains(
+            "- c-rust: Rust 约定（按文件匹配；globs: src/**/*.rs, **/*.rs；.coder/rules/c-rust.md）"
+        ),
+        "介绍行要写出档位、globs 与读取路径: {cold}"
+    );
+    assert!(
+        !cold.contains("新文件一律写单元测试"),
+        "Glob 档未命中时正文不得在场: {cold}"
+    );
+    // 内置正文（行为契约、工程事实之类）不再经规则层注入：
+    // 它们是 system 模板的独立变量（`prompt_builtin`），本函数的产物只有自定义规则。
+    assert!(
+        !cold.contains("【Anti-Laziness"),
+        "内置正文不得再混入规则变量: {cold}"
+    );
+
+    // ② 上下文里有 `.rs`：Glob 档正文出现（Cursor「Apply to Specific Files」语义）
+    let warm = render_for_prompt(&rules, &["src/lib.rs".to_string()]);
+    assert!(
+        warm.contains("### c-rust") && warm.contains("新文件一律写单元测试"),
+        "命中 globs 后正文必须进场: {warm}"
+    );
+    assert!(warm.contains("### a-git"), "Always 档不受影响");
+    assert!(
+        !warm.contains("### b-style"),
+        "Description 档命中也不展开正文: {warm}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 内置正文必须经 **system 模板**注入，不得再经规则层。
+///
+/// # 载体的四次搬家（判据跟着走，护栏没删）
+///
+/// 1. 早期：五份 `.md` 当规则注入；
+/// 2. 2026-11：`prompt_builtin` 的常量（行为契约 / 机制事实 / 角色）；
+/// 3. 2026-11-19：机制事实搬进 `crates/common/build-in-docs/coder-MECHANISM-*.md`（按需读）；
+/// 4. **2026-11-20**：行为契约连同 `<instructions>` 标签整段删除。
+///
+/// 所以现在内置正文只剩**角色**一份。本用例断言两件事：
+/// ① 角色仍在 system 里（经模板的 `role` 变量进场）；
+/// ② 机制事实的**载体**在 `<index>` 里被列出来（正文按需读是预期，不是丢失）。
+///
+/// **反向对照**：把模板里的 `{{ role }}` 变量换成别的名字（渲染出空串），本用例即红。
+#[test]
+fn 内置正文经模板进场而不经规则层() {
+    let env = crate::prompt_render::env_text("D:/w", None);
+    let docs = crate::internal_docs::render_index(&[crate::internal_docs::DocEntry {
+        name: "coder-MECHANISM-RULES.md".into(),
+        bytes: 2165,
+        desc: "要改规则、判断规则为什么没生效时读。".into(),
+    }]);
+    let rules_text = crate::rules::render_for_prompt(&[], &[]);
+    let mut vars = crate::prompt_render::SystemVars::with_builtins(
+        crate::prompt_builtin::DEFAULT_ROLE,
+        &rules_text,
+        "",
+        &env,
+    );
+    vars.docs_index = &docs;
+    let out = crate::prompt_render::render(crate::prompt_builtin::SYSTEM_TEMPLATE, &vars);
+    // 内置正文现在只有角色一份（工程事实住内置技能，行为契约已删）。
+    assert!(
+        out.contains("You are Coder, a local AI assistant"),
+        "角色正文未进场: {out}"
+    );
+    assert!(
+        !out.contains("<instructions>"),
+        "`<instructions>` 标签已删除，不得再出现在 system 里: {out}"
+    );
+    // 机制事实的载体现住 docs：正文不该在 system 里，但**必须**在 <index> 被列出来
+    assert!(
+        !out.contains("alwaysApply"),
+        "机制事实正文不该再每轮注入（它已下沉为 docs 文件）: {out}"
+    );
+    assert!(
+        out.contains("coder-MECHANISM-RULES.md"),
+        "机制事实的文档没有进 <index>——模型根本不知道有这么一份可读: {out}"
+    );
+    // 而无规则时规则变量本身为空：内置内容不得又跑回规则层
+    assert_eq!(
+        crate::rules::render_for_prompt(&[], &[]),
+        "",
+        "内置正文不得混入规则变量"
+    );
+}
+
+/// frontmatter：`name` / `description` / `globs` / `alwaysApply` 生效与缺省值。
+#[test]
+fn rule_frontmatter_fields_and_defaults() {
+    let dir = std::env::temp_dir().join("coder-rules-fm");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
+    std::fs::write(
+        dir.join(".coder").join("rules").join("with-fm.md"),
+        "---\nname: 提交规范\ndescription: 前缀与粒度\nglobs: [src/**/*.rs, docs/*.md]\nalwaysApply: true\n---\n正文第一行。\n更多内容。",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".coder").join("rules").join("no-fm.md"),
+        "这行就是描述。\n正文。",
+    )
+    .unwrap();
+
+    let rules = collect(&dir.to_string_lossy());
+    let with_fm = rules
+        .iter()
+        .find(|r| r.name == "提交规范")
+        .expect("frontmatter name 生效");
+    assert_eq!(with_fm.description, "前缀与粒度");
+    assert!(with_fm.always_apply);
+    assert_eq!(with_fm.globs, vec!["src/**/*.rs", "docs/*.md"]);
+    // 正文取 frontmatter 之后的部分（不含 `---` 头）
+    assert!(with_fm.body.starts_with("正文第一行。"));
+    assert!(!with_fm.body.contains("alwaysApply"));
+
+    let no_fm = rules
+        .iter()
+        .find(|r| r.name == "no-fm")
+        .expect("缺省 name 用文件名");
+    assert_eq!(
+        no_fm.description, "这行就是描述。",
+        "缺省 description 用正文首行"
+    );
+    assert!(!no_fm.always_apply, "缺省 alwaysApply = false");
+    assert!(no_fm.globs.is_empty());
+    assert_eq!(
+        no_fm.apply(),
+        RuleApply::Description,
+        "有描述、无 globs、非 always → 按需读取档"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `AGENTS.md` 若以 `---` 开头，也**不**当作 frontmatter（整份进正文）。
+#[test]
+fn agents_md_keeps_literal() {
+    // AGENTS.md 若以 `---` 开头，不得被当成 frontmatter
+    let dir = std::env::temp_dir().join("coder-rules-agents-fm");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("AGENTS.md"),
+        "---\ndescription: 不应被解析\n---\n正文。",
+    )
+    .unwrap();
+    let rules = collect(&dir.to_string_lossy());
+    let agents = rules.iter().find(|r| r.name == "AGENTS.md").unwrap();
+    assert_eq!(agents.apply(), RuleApply::Always);
+    assert!(
+        agents.body.contains("description: 不应被解析"),
+        "AGENTS.md 不得被 frontmatter 切分"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 工作区根目录清单：一层条目（文件与目录都列、目录带尾随 `/`）、
+/// 带点前缀的配置项排在最前、其余按名升序（同权内目录在文件前）、
+/// 不存在的目录返回空清单（正常情况，不是错误）。
+#[test]
+fn root_files_sorted_and_dirs_marked() {
+    let dir = std::env::temp_dir().join("coder-root-idx");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("crates")).unwrap();
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "x").unwrap();
+    std::fs::write(dir.join("build.ps1"), "x").unwrap();
+    std::fs::write(dir.join(".gitignore"), "x").unwrap();
+
+    let names = collect_root_files(&dir.to_string_lossy());
+    // 带点前缀项最前（目录 .git 先于文件 .gitignore），其余按名升序、目录在文件前
+    assert_eq!(
+        names,
+        vec![".git/", ".gitignore", "crates/", "Cargo.toml", "build.ps1"]
+    );
+    assert!(
+        names.contains(&"crates/".to_string()),
+        "目录应带尾随 / 列出"
+    );
+
+    let rendered = render_root_files(&names);
+    assert!(rendered.starts_with("工作区根目录下的一层条目"));
+    assert!(rendered.contains("- Cargo.toml"));
+    assert!(rendered.contains("- crates/"));
+    assert_eq!(render_root_files(&[]), "");
+
+    // 目录不存在 → 空清单（IO 错误不得 panic）
+    assert!(collect_root_files(&dir.join("no-such-dir").to_string_lossy()).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 全局层规则（`<数据目录>/rules/`）与层叠覆盖
+// ---------------------------------------------------------------------------
+
+/// 在钉住的数据目录下写一条**全局层**规则（需要 [`crate::test_support::pin_data_dir`] 已生效）。
+fn write_global_rule(file: &str, content: &str) {
+    let dir = crate::paths::rules_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file), content).unwrap();
+}
+
+/// 全局层规则参与注入，且**工作区同名覆盖它**（层叠：内置 < 全局 < 工作区）。
+///
+/// 反向对照（已实测会红）：把 `collect` 里读全局层那一行去掉，「全局层规则应被载入」即红；
+/// 把 `read_rule_dir` 的同名替换改成直接 `push`，「同名只留一条」即红。
+#[test]
+fn 全局层规则参与注入且工作区同名覆盖() {
+    let _pin = crate::test_support::pin_data_dir("rules-global");
+    write_global_rule(
+        "g-only.md",
+        "---\ndescription: 全局层独有\nalwaysApply: true\n---\n全局层独有。\n",
+    );
+    write_global_rule("same.md", "---\nalwaysApply: true\n---\n全局层的版本。\n");
+
+    let ws = make_ws("global");
+    std::fs::write(
+        std::path::Path::new(&ws)
+            .join(".coder")
+            .join("rules")
+            .join("same.md"),
+        "---\nalwaysApply: true\n---\n工作区层的版本。\n",
+    )
+    .unwrap();
+
+    let rules = collect(&ws);
+    let by = |n: &str| {
+        rules
+            .iter()
+            .find(|r| r.name == n)
+            .unwrap_or_else(|| panic!("缺 {n}"))
+    };
+    assert_eq!(by("g-only").layer, RuleLayer::Global, "{rules:?}");
+    assert_eq!(by("same").layer, RuleLayer::Project, "同名时工作区层胜出");
+    assert_eq!(by("same").body.trim(), "工作区层的版本。");
+    assert_eq!(
+        rules.iter().filter(|r| r.name == "same").count(),
+        1,
+        "同名只留一条: {rules:?}"
+    );
+
+    // 渲染：两块各自成段，全局块只列全局那条（被覆盖那条不得再出现）
+    let out = render_for_prompt(&rules, &[]);
+    assert!(out.contains("## 全局规则"), "{out}");
+    assert!(out.contains("- g-only: 全局层独有"), "{out}");
+    assert!(out.contains("## 工作区规则"), "{out}");
+    assert!(
+        !out.contains("全局层的版本。"),
+        "被覆盖那份不得进提示词: {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 同名自定义规则（不论哪一层）只留一条：交付给模型的清单里不得同时出现两份同名规则。
+#[test]
+fn 自定义规则同名只留一条() {
+    let _pin = crate::test_support::pin_data_dir("rules-shadow");
+    let ws = make_ws("shadow");
+    // 全局层先写一条，工作区层再写一份同名——后者应整条替掉前者
+    write_global_rule("shadow.md", "---\nalwaysApply: true\n---\n全局的版本。\n");
+    std::fs::write(
+        std::path::Path::new(&ws)
+            .join(".coder")
+            .join("rules")
+            .join("shadow.md"),
+        "---\nalwaysApply: true\n---\n工作区的版本。\n",
+    )
+    .unwrap();
+
+    let rules = collect(&ws);
+    assert_eq!(
+        rules.iter().filter(|r| r.name == "shadow").count(),
+        1,
+        "同名只留一条: {rules:?}"
+    );
+    let out = render_for_prompt(&rules, &[]);
+    assert!(out.contains("工作区的版本。"), "{out}");
+    assert!(
+        !out.contains("全局的版本。"),
+        "被覆盖那份不得进提示词: {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 记忆变量不含内置正文；记忆是**另一个独立变量**，位置由模板决定而不在 Rust 里拼。
+///
+/// 反向对照：把 [`render_memory`] 改成返回空串，介绍行断言即红。
+#[test]
+fn 记忆是独立变量且与规则分开() {
+    let _pin = crate::test_support::pin_data_dir("rules-mem");
+    let ws = make_ws("mem");
+    let item = crate::memory::MemoryItem {
+        name: "既有结论".into(),
+        description: "既有结论的一句话".into(),
+        summary: "正文开头的几句话".into(),
+        path: "C:/ws/.coder/memory/facts.md".into(),
+        layer: crate::memory::MemoryLayer::Workspace,
+        mtime: 0,
+        bytes: 512,
+    };
+
+    let mem = render_memory(std::slice::from_ref(&item));
+    // 只有一层时根目录已由 `<memory path="…">` 属性给出：正文里不再重复目录，
+    // 也不再出现组头（`## 记忆库` 标题与 `### 工作区（…）` 均已移除）。
+    assert!(
+        !mem.contains("C:/ws/.coder/memory"),
+        "只有一层时正文不得重复目录（目录在 path 属性里）: {mem}"
+    );
+    assert!(
+        !mem.contains("### ") && !mem.contains("## 记忆库"),
+        "只有一层时不写层标题: {mem}"
+    );
+    assert_eq!(
+        crate::memory::root_dir(std::slice::from_ref(&item)),
+        "C:/ws/.coder/memory",
+        "path 属性取该层目录"
+    );
+    assert_eq!(
+        crate::memory::root_dir(&[]),
+        "",
+        "无记忆时属性为空（不留空 path）"
+    );
+    // 行形态与文档索引同构：`- 文件名（体积）：描述 — 摘要`
+    assert!(
+        mem.contains("- facts.md（0.5 KB）：既有结论的一句话 — 正文开头的几句话"),
+        "条目须为 文件名 + 体积 + 简介 + 正文开头: {mem}"
+    );
+    // 记忆不得包含任何**正文**（只给介绍行）
+    assert!(
+        !mem.contains("## 工作区规则"),
+        "记忆变量不得携带规则: {mem}"
+    );
+    // 无记忆 → 空串（模板里的 {{ memory }} 因此渲染成空，不留空段）
+    assert_eq!(render_memory(&[]), "");
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 两层都有记忆时：属性取更具体那一层，**其余层**的目录仍按组头给出（不丢信息），
+/// 且每行括号位同时给出体积与层。
+///
+/// 反向对照：把 `multi_layer` 恒置为 `false`，全局层目录与层标签断言即红。
+#[test]
+fn 两层并存时目录落在属性与组头() {
+    let mk =
+        |name: &str, path: &str, layer: crate::memory::MemoryLayer| crate::memory::MemoryItem {
+            name: name.into(),
+            description: format!("{name} 的简介"),
+            summary: String::new(),
+            path: path.into(),
+            layer,
+            mtime: 0,
+            bytes: 1024,
+        };
+    let items = vec![
+        mk(
+            "ws-a",
+            "C:/ws/.coder/memory/ws-a.md",
+            crate::memory::MemoryLayer::Workspace,
+        ),
+        mk(
+            "gl-b",
+            "C:/data/memory/gl-b.md",
+            crate::memory::MemoryLayer::Global,
+        ),
+    ];
+    assert_eq!(
+        crate::memory::root_dir(&items),
+        "C:/ws/.coder/memory",
+        "属性取最具体那一层"
+    );
+    let mem = render_memory(&items);
+    // 基准层组头不带重复目录：整行是 `工作区记忆`（前面并没有 `###`）。
+    // 用 `contains` 而非 `starts_with`：组头前有一个空行，位置不该被钉死。
+    assert!(
+        mem.contains("\n工作区记忆：\n"),
+        "基准层组头不带重复目录: {mem}"
+    );
+    assert!(
+        mem.contains("全局记忆（C:/data/memory）"),
+        "非基准层必须给出目录: {mem}"
+    );
+    assert!(
+        mem.contains("- ws-a.md（1.0 KB, 工作区）：ws-a 的简介"),
+        "每行须同时给出体积与层: {mem}"
+    );
+    assert!(
+        mem.contains("- gl-b.md（1.0 KB, 全局）：gl-b 的简介"),
+        "{mem}"
+    );
+}
+
+/// 路径归一：绝对路径缩成相对工作区，反斜杠归一为正斜杠，`./` 去掉。
+///
+/// 这是 `globs` 命中的**前置**判据——归一错一处，规则就静默不命中。
+#[test]
+fn 路径归一为相对工作区() {
+    let cwd = "D:\\MyFiles\\proj";
+    assert_eq!(
+        rel_path(cwd, "D:\\MyFiles\\proj\\src\\lib.rs").as_deref(),
+        Some("src/lib.rs")
+    );
+    assert_eq!(
+        rel_path(cwd, "src/lib.rs").as_deref(),
+        Some("src/lib.rs"),
+        "相对路径原样（只归一分隔符）"
+    );
+    assert_eq!(rel_path(cwd, "./src/lib.rs").as_deref(), Some("src/lib.rs"));
+    assert_eq!(rel_path(cwd, "  "), None, "空路径不参与匹配");
+    // 工作区外的绝对路径：保留（正斜杠），匹配不上相对模式是正确行为
+    assert_eq!(
+        rel_path(cwd, "E:/other/x.rs").as_deref(),
+        Some("E:/other/x.rs")
+    );
+}
+
+/// `body_rule_names`：只回答「哪些规则此刻会拿到正文」，且与 `render_for_prompt` 同判据。
+///
+/// 反向对照：把 `body_rule_names` 的 `wants_body` 过滤去掉（返回全部名字），
+/// 「无文件时不含 Glob 档」即红。
+#[test]
+fn 命中集合与渲染一致() {
+    let _pin = crate::test_support::pin_data_dir("rules-hits");
+    let ws = make_ws("hits");
+    let cold = body_rule_names(&ws, &[]);
+    assert!(cold.contains(&"a-git".to_string()), "{cold:?}");
+    assert!(
+        !cold.contains(&"c-rust".to_string()),
+        "无文件时不含 Glob 档: {cold:?}"
+    );
+    assert!(
+        !cold.contains(&"b-style".to_string()),
+        "Description 档永不展开"
+    );
+
+    let warm = body_rule_names(&ws, &["src/lib.rs".to_string()]);
+    assert!(warm.contains(&"c-rust".to_string()), "{warm:?}");
+    // 与渲染结果交叉核对：命中集合里的每条**非 AGENTS.md** 都真的以 `### 名字` 出现
+    // （AGENTS.md 恒全量住在裸正文里、不是小节，它不在四档机制里）。
+    let out = render_for_prompt(&collect(&ws), &["src/lib.rs".to_string()]);
+    for name in warm.iter().filter(|n| n.as_str() != AGENTS_FILE) {
+        assert!(
+            out.contains(&format!("### {name}")),
+            "{name} 声称命中却没展开: {out}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&ws);
+}

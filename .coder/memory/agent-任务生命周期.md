@@ -1,0 +1,134 @@
+---
+description: agent 任务生命周期：终态与事件回收、取消语义、finish 收尾判据、队列推进与 panic 隔离
+summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两个来源；所有 run 派发必须走 spawn_run
+---
+
+# agent 任务生命周期
+
+适用条件：排查「任务莫名中断 / 卡在 running / 显示成功但没做事 / 停止无效 / F5 后正文丢失」时。
+排查顺序：`GET /api/health` 的 `runs.active_entries` → `runs` 表里 `status='running'` 的 `updated_at` →
+是否 panic → 是否进程被杀（`recover_runs` 会重新拉起）。
+
+## 终态与事件日志
+
+`db::finish_run`（`db/sessions.rs`）在**同一事务**里 `UPDATE runs`、删掉该 run 的**重型流式事件**
+（按 `not outcome` 整段清，新事件类型自动覆盖）、**并写一条紧凑 `outcome` 摘要**。
+所以终态 run 的 `run_events` 恒为 **1 行**（约 84~100 字节），而被取代的重型事件单条可达 129 KB
+（内容已在 `messages.tool_result`）。想看「某任务怎么结束的」直接查那一行，不用从 `messages` 反推。
+
+摘要形状与 `event::terminal_payload` **同构**（一处实现）：
+`{type:"done|error|cancelled", outcome:true, terminal:true, status, message}`。
+`outcome:true` 是**稳定的清理标记**（SQL 用它判定摘要，而不用随终态取值的 `type`）；
+`terminal:true` 使它在 SSE 重放时**本身就是合法终态事件**。
+
+**SSE 收尾有两条路径，缺一不可**：重放到摘要（直接收尾）；**起点已越过摘要**（DB 里没有可重放事件）
+时必须由 `routes::terminal_event_payload` **合成**一条终态事件，否则 SSE 以空 EOF 结束、
+浏览器反复重连且前端永远收不到 onEnd。合成文案不得硬编码「任务已结束」——那会丢掉失败原因。
+`stream_error_payload` 的三处自终止错误事件也**必须带 `terminal:true`**（前端收尾判据是
+`type==='done'||type==='cancelled'||terminal===true`，**单看 `type==='error'` 不终止**）。
+
+**终态取值**：`pending → running → done | error | cancelled | interrupted`；`interrupted` 的唯一写入者是
+`runner.rs::recover_runs` 的恢复路径。同一套终态判据在 `GET /api/runs/:id/status` 里复现过一次（`terminal:true`），
+改状态集合时两处都要改。
+
+## 取消是协作式的
+
+`RunManager::request_cancel` 只把 `watch` 标志置 true，**不** abort future——能不能停完全取决于代码在哪些
+await 点主动读标志。**工具执行期间的 `.await` 曾是盲区**（`wait_task` 是纯 `sleep` 轮询、上限 24 小时），
+信号发出后无人在等 → run 一直停在 `running`，用户看到「停止无效」。
+
+取消检查点必须齐备：① 普通工具执行 `select! { biased; cancelled_changed() => …, r = 工具体 => r }`
+（取消即 drop future，`run_command` 有 `kill_on_drop(true)`）；② `wait_task` 的 `sleep` 换成
+`select! { sleep / ctx.cancelled() }`。取消信号经 `RunSink::cancel_receiver()` → `ToolContext::with_cancel(rx)`；
+它是**带外通道**，外部 MCP / 插件工具拿不到，只能靠 ① 被 drop。
+**语义边界**：取消的是**本次 run 的等待**，不是用户的后台任务（返回文案明示「任务本身仍在运行」）。
+
+前端：`activeRunRef` 为空时先 `getActiveRun(sid)` 兜底解析 run id；取消请求失败时**不**乐观复位 `busy`。
+
+## 任务何时算 done（勿回退）
+
+- **只有两个来源**：本轮成功执行 `finish_task`（结果 JSON `ok:true` 且 `finished:true`）；
+  或**追问过一次后**模型仍以正文收尾（终态正文 = 最后一轮正文）。
+- **「无工具调用的一轮」不再是最终回答**：旧实现据此写 `done`，模型只说一句开场白时任务显示完成而实际没做。
+- 无工具 + 有正文：落库后追问一次（`FINISH_NUDGE_HINT`）；第二次仍以正文收尾就按 `done`。
+  为什么改（实测）：只读模式的两条真实任务给出了完整正确结论，只因没调 `finish_task` 就被记成
+  「请重试」——那不是失败，还诱导用户重跑已成功的任务。
+- 无工具 + 无正文：追问一次（`EMPTY_ROUND_HINT`），仍空轮则 error。
+- `finished:true` 但 `ok:false` **不得**收尾。同轮混发其它工具时，本轮全跑完再结束。
+- **终态结论必须落进 `messages`**（`agent::persist_finish_summary`）：模型常只在 `summary` 里写结论、
+  那一轮不吐正文，而前端对终态 run 一律从 `messages` 加载——不补这条 assistant 消息，**F5 之后看不到答案**。
+- 复述的两行正文**保留在库里**（审计事实），只在渲染层折叠（见 `.coder/memory/前端流式与消息流.md`）。
+
+**五个恢复配额必须分开计数**（`RecoveryBudget` 是结构体不是 bool）：`compact_used`（溢出压缩）、
+`retry_used`（抖动重试）、`stream_continues`（流中断续写，3）、`continues_used`（截断续写，2）、
+`reasoning_continues_used`（只想不写，3）。**共存型预算不能互相吃**：实测同一 run 两次 `reasoning_only`
+就把共用的计数器打到 2/2 耗尽，此后一次真截断只能失败退出。理由：截断/断流是**环境**故障
+（模型输出是好的、只是没送完），`reasoning_only` 是**行为**故障，处置相似但预算必须独立。
+护栏 `agent::tests::只想不写不消耗截断续写的配额`。
+
+## `finish_task` 的结论契约
+
+- `summary`：一句话结论，**纯文本、不限字数**，含 HTML 标签**直接拒绝**（转义会让模型以为写对了）。
+- 结果形状 `{summary, status, report:{blocks[]}}`：块 `t ∈ text|list|checks|files|kv|table|code|md|note`
+  （白名单 `finish.rs::BLOCK_TYPES`，**未知 `t` 放行**，前端降级渲染并标「未识别的块」）。
+- **任何字段都不限长度**（见 `.coder/memory/前端展示.md`）。**唯一校验点** `finish.rs::validate_report`。
+- **旧形状明确拒绝，不静默忽略**：`report.sections`、顶层 `report.md`、顶层 `blocks` 都返回 `ok:false`
+  并给改写指引——静默忽略会让模型以为写对了、用户看到空卡。
+- 模型把 HTML 包进 ```html 围栏时 `unwrapCodeFence` 剥外壳，否则渲染成一整块源码。
+
+## 队列推进与终态的顺序（强制）
+
+`finalize_run` 里三件事顺序不可换：① `db.finish_run` → ② `state.runs.finish`（释放内存活跃 entry）→
+③ `promote_queued_run`。把推进提前会被「本会话已有活跃 run 就让位」的守卫**静默跳过**——
+队列永远不动、侧栏标记永久亮着。
+`promote_queued_run` 用 `dequeue_run`（取出即删，防重复提交），但随后 `create_with_mode` 失败**必须重新
+`enqueue_run` 回去**——`/api/sessions/:id/queue` 对用户的承诺就是「自动执行」，条目丢失即功能回归。
+护栏 `agent::tests::队列推进创建失败时把任务放回而不是丢弃`。
+
+## panic 隔离：所有 run 派发必须走 `agent::spawn_run`
+
+裸 `tokio::spawn` 下任务 panic 后 `finalize_run` 永不执行 → `runs.status` 永停 `running`、
+`RunManager.active` entry 泄漏、`idx_runs_one_active` **永久**拦住该会话的后续任务：单点 panic 放大成会话永久不可用。
+已覆盖的调用点：`routes/chat.rs::chat`、`runner.rs::recover_runs`、`agent/mod.rs::promote_queued_run`、
+`boot::run` 的收尾路径（任何终止路径都必须先 emit 一条带原因的 error 事件）。
+**不能只靠 `JoinHandle`**：无人观察时 `JoinError` 静默消失，必须 await 才能拿到 panic。
+
+## 「没有原因」的两类成因（都修过，勿回退）
+
+1. **`RunSink::emit` 写事件日志失败不留原因**：DB 失败分支补 `set_last_error(...)` 一处覆盖全部无原因路径。
+2. **`persist_tool_results` 先广播后落库**：旧顺序下 emit 失败即 return，该轮 tool 结果永不入库而
+   `tool_calls` 已落库 → DB 永久「有调用无结果」。修法：**先落库再广播**（配对始终完整，广播失败只损失一次 UI 通知）。
+
+注意：取消路径的 `return None` **属正常**（终态写 `cancelled`），要判它是否缺陷先看 `finalize_run` 走哪一支。
+
+## 工具循环缺口的持久化
+
+缺口从何而来：`assistant(tool_calls)` 先入库、tool 结果**后**入库，进程在两者之间被杀即留下「有调用无结果」。
+`heal_orphan_tool_calls` 只在内存里补、不写回 DB，于是用户看到的仍是「助手说了要做但什么都没发生」。
+`db::backfill_dangling_tool_results` 把占位行**落盘**，两个调用点缺一即漏：`run_exec` **入口处**（覆盖 mock 路径）
+与 `routes/sessions.rs::list_messages`（重开历史时）。
+
+**会话仍有 pending/running 时绝对不能补**（`Db::session_has_active_run`）：未返回的 tool 是进行中，不是中断。
+实测教训：主任务派了长耗时工具尚未返回，用户刷新 → 三条进行中的调用被写成「工具结果缺失：上次任务中断」，
+随后真结果入库变成同一 call_id 两行。
+**实现要害**：扫描与插入**必须同事务**（否则多标签页 GET 各自扫出同一缺口、重复插入）；
+占位行锚定在声明它的 assistant 之后（同 assistant 多个缺失按声明顺序递增落座）；只补缺失项、绝不改写已有结果。
+
+## 上游流异常与空闲上限
+
+- 分片异常可能表现为：正文与 `tool_calls` 都在但 `finish_reason` 缺失；`arguments` 分片未拼完；`name` 为空串。
+  `llm/stream.rs::fold_stream_into` 对空串有保护，`ToolCallDelta.index` 超长会补齐占位项。
+- **`SSE_IDLE_TIMEOUT_SECS`（180s）** 是两次 chunk 之间的最大间隔（`REQUEST_TIMEOUT_SECS` 只作用于非流式）。
+  不要为了「看起来宽松」调大（等于取消保护），也不要小于推理模型正常思考暂停（会误断长思考）。
+- `MAX_SSE_EVENT_BYTES`（16 MiB）限制单个未完成 SSE 事件，防不换行的畸形事件让 `buf` 单调增长。
+
+## 工具输出与结果入库
+
+- 每轮工具结果入库前必须过 `llm/util.rs::redact_secrets`（上游错误页会回显 `Authorization` / `sk-…` / `token=…`，
+  而这些文本会**落库并注入后续每轮请求**）。实现要害：`replace_range` 后搜索起点必须推到替换点**之后**，
+  否则「替换结果再次命中同一 pattern」原地打转（曾经的死循环）。
+- mock 分支（未配置 LLM）的工具清单必须与真实下发**同源**（`agent::collect_available_tool_names`），
+  各写一份必然漂移——它是用户核对「工具装配是否正常」的第一处可见反馈。
+- 用假 LLM 端到端驱动 `run_chat` 的唯一装配是 `agent/tests.rs::stub_llm`：脚本条数 = 断言里的请求条数；
+  `context_window: 0` 避免触发压缩；**必须先把会话标题改成非默认**（否则首轮会派生一个后台标题生成请求
+  与用例抢同一个脚本队列）；**不要用 `list_run_events` 断言 Done 正文**（终态只留摘要），观测点是 `messages`。

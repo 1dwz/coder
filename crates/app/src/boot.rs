@@ -1,0 +1,377 @@
+//! 启动编排：bootstrap / 重启恢复 / 维护轮
+//!
+//! **这里用 `use crate::*` 而不是 `use super::*`**：本模块声明在 `lib.rs`
+//! （library crate 根）下，`crate::` 直接可达根上的条目，与子模块的私有绑定无关。
+
+use crate::*;
+
+/// 进程主体：日志与 panic hook → 启动编排 → 服务循环。
+///
+/// 从 `main.rs` 搬到 lib 里，bin 只留 `#[tokio::main]` 调 [`crate::run`]：这样
+/// `cargo test -p app --lib` 才是完整的单测入口，而 `main.rs` 不再持有任何逻辑。
+pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
+    // 瞬时问题（版本 / 用法）在**任何副作用之前**回答：不建日志、不碰数据目录。
+    if wants_version(&args) {
+        println!("coder {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if wants_help(&args) {
+        print_help();
+        return Ok(());
+    }
+    // 已删除的开关：**报错并以 2 退出**，不得静默忽略。
+    //
+    // 实测过的失效形态：传入 `--unattended` 时进程一句话不说就
+    // 退回 HTTP 服务模式，然后因端口被占用报 `os error 10048` —— 用户完全看不出
+    // 真实原因是「这个参数已经不存在了」。参数集变更必须留下可读的痕迹。
+    if let Some(gone) = removed_switch(&args) {
+        eprintln!(
+            "coder: {gone} 已不再支持。本进程只有一个入口：自己作为服务端启动。\n\
+             要自动跑任务请用 HTTP API（见 docs/CONFIGURATION.md）。\n\
+             `coder --help` 查看当前支持的参数。"
+        );
+        std::process::exit(2);
+    }
+
+    // 日志：stdout + 落盘（`<数据目录>/logs/coder.log`，按天轮转）。
+    // 为什么不能只写 stdout：本进程由看门狗拉起、无属主控制台，stdout 无处可去，
+    // 重启即丢——线上故障只能靠用户复述。落盘不可用时 `init` 内部退回纯 stdout，
+    // 不让「日志目录不可写」变成「服务起不来」。
+    logging::init(&paths::data_dir());
+
+    // 安装 panic 位置捕获 hook（只装一次）：让 `spawn_run` 的 catch_unwind 收尾能把
+    // 「哪个文件哪一行 panic」写进 `runs.error`，而不是只留一句消息文本。
+    agent::install_panic_location_hook();
+
+    let state = bootstrap().await?;
+
+    // 恢复上次进程中断遗留的 pending/running 任务（重启不丢任务）。
+    recover_after_restart(state.clone()).await;
+
+    let port = server_port();
+    // 局域网监听：设置 lan_enabled=1 时绑定 0.0.0.0（同网段设备可访问，含 localhost）；
+    // 默认仅 127.0.0.1。开关在设置页改动后**立即生效**（无需重启），见 `spawn_lan_supervisor`。
+    let lan_enabled = state
+        .db
+        .get_setting("lan_enabled")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    let addr = lan_bind_addr(port, lan_enabled);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // 把启动监听器装入共享句柄：supervisor 之后的切换就是替换它，
+    // accept 循环（`serve_swappable`）每轮从该句柄取「当前」监听器。
+    *lan_listener().lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+    tracing::info!("coder 主进程启动: {addr}");
+    if lan_enabled {
+        tracing::info!(
+            "已开启局域网访问：本机地址 http://127.0.0.1:{port}，局域网设备用 http://<本机IP>:{port}"
+        );
+        // 启动自愈：确保防火墙入站规则与配置一致（用户先前手动加过/删过也能对齐）
+        apply_lan_firewall(port, true);
+    }
+
+    // 局域网访问口令：无论当前是否开着 LAN 都保证存在。
+    // 放在启动而不是「第一次拒绝时再生成」，是为了让开关随时可拨——否则第一次
+    // 局域网请求面对的是一个还不存在的口令，只能选择放行（漏洞）或直接锁死。
+    if let Err(e) = auth::ensure_token(&state.db) {
+        // 生成失败（随机源/写库故障）时**不得**放行：gate 读不到口令会一律 401，
+        // 本机回环仍可用，因此这里只记错误并把原因留给设置页排查。
+        tracing::error!("局域网访问口令初始化失败（非本机请求将被拒绝）: {e:#}");
+    }
+
+    let app = http_app(state.clone());
+
+    // 局域网开关监听：设置页改动后**就地重建监听器**，无需重启进程。
+    spawn_lan_supervisor(state.clone(), port, lan_enabled);
+
+    // accept 循环由本任务驱动；监听器句柄可由 supervisor 在运行期整体替换
+    // （见 `serve_swappable` 与 `LanListener` 的说明），因此「开关立即生效」不依赖进程重启。
+    serve_swappable(lan_listener(), app).await;
+    Ok(())
+}
+
+/// 启动序列：打开数据库 → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP client →
+/// 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` →
+/// 拉起三个常驻任务（周期维护 / MCP 热重载 / 插件热重载）。
+///
+/// 局域网监听切换（第四个常驻任务）与 accept 循环不在本函数，见 [`spawn_lan_supervisor`]。
+pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
+    let data_dir = paths::data_dir();
+
+    let db = db::Db::open(&data_dir)?;
+
+    // 记录进程起始时刻：健康端点的 uptime 从服务启动算起，而非首次探测算起。
+    health::mark_start();
+
+    // 启动维护：清理 >24h 的命令输出落盘文件（%TEMP%\coder-shell-tool\out-*.txt）
+    // 与工具结果落盘文件（%TEMP%\coder-tool-output\tool-*.txt）。
+    // 这些文件只为单轮任务回看服务，不清理会随运行时长无界增长（实测 7 天 23MB）。
+    let removed = tools::exec::cleanup_spill_dir(std::time::Duration::from_secs(24 * 3600));
+    let tool_dumps = tools::spill::cleanup_tool_outputs(std::time::Duration::from_secs(24 * 3600));
+    if removed > 0 || tool_dumps > 0 {
+        tracing::info!(
+            count = removed,
+            tool_outputs = tool_dumps,
+            "启动维护：清理历史落盘文件"
+        );
+    }
+
+    // 内置默认预设落盘（`<数据目录>/Models/default/system.md`）：用户有了可编辑的起点。
+    //
+    // **不覆盖**（已存在就一个字节不动）：那份文件一旦被用户改过就是他的资产，
+    // 升级时回滚掉是数据丢失级的缺陷。也不阻塞启动：目录不可写时只告警
+    // （与日志落盘同一原则）。
+    if let Err(e) = crate::builtin_skills::seed() {
+        tracing::warn!("落盘内置技能失败（不影响运行）: {e:#}");
+    }
+    if let Err(e) = crate::models::seed_default(crate::prompt_builtin::DEFAULT_ROLE) {
+        tracing::warn!("落盘内置默认预设失败（不影响运行）: {e:#}");
+    }
+
+    // 内置文档释放到 `<数据目录>/docs/`：`coder-*` **每次启动整份覆盖**（与上面两条预设
+    // 播种相反——它们是宿主发布的提示词内容，按旧说明书干活比覆盖用户标注贵得多）。
+    // 不带 `coder-` 前缀的文件宿主永不读、永不写、永不删。失败只告警，不阻塞启动。
+    if let Err(e) = crate::internal_docs::release() {
+        tracing::warn!("释放内置文档失败（不影响运行）: {e:#}");
+    }
+
+    // 全局共享带连接超时的 HTTP client（LLM 调用共用）
+    let http = llm::build_client();
+    let tools = Arc::new(tools::BuiltinTools::new());
+    // MCP 客户端：加载配置并连接 eager server（失败仅标记，不阻塞启动）
+    let mcp = Arc::new(mcp::McpManager::load(&data_dir));
+    // 只连全局层的 eager server：项目层的根要等真实会话的 cwd 到来才登记
+    // （启动期没有「当前工作区」这回事，拿进程工作目录充数正是旧缺陷）。
+    mcp.connect_eager().await;
+    tracing::info!(
+        path = %mcp.config_path().display(),
+        servers = mcp.status("").await.len(),
+        "MCP 客户端就绪"
+    );
+
+    // HTTP 插件客户端：加载 plugins.json 并连接 eager 插件（失败仅标记，不阻塞启动）
+    let plugins = Arc::new(plugins::PluginManager::load(&data_dir, http.clone()));
+    plugins.connect_eager().await;
+    tracing::info!(
+        path = %plugins.config_path().display(),
+        plugins = plugins.status().await.len(),
+        "插件客户端就绪"
+    );
+
+    let state: SharedState = Arc::new(AppState {
+        db: db.clone(),
+        runs: Arc::new(runs::RunManager::new(db)),
+        tools,
+        mcp,
+        plugins,
+        http,
+        tool_schema_cache: tool_catalog::ToolSchemaCache::new(),
+        data_dir: data_dir.clone(),
+        residents: Arc::new(resident::ResidentRegistry::new()),
+        catalog: Arc::new(model_catalog::ModelCatalog::new()),
+    });
+
+    // 模型目录缓存（models.dev）：只在启动时读盘一次，缺了不影响任何既有功能，
+    // 首轮维护会重新拉取。因此这里**不阻塞启动**（不在这里发网络请求）。
+    let catalog_loaded = state.catalog.load_from_disk(&state.data_dir);
+    tracing::info!(models = catalog_loaded, "模型目录缓存就绪");
+
+    // 后台任务终态回调：任务结束 → 结果回注所属会话（空闲时自动开一轮）。
+    //
+    // **为什么必须在这里登记**：`TaskManager` ⊂ `BuiltinTools` ⊂ `AppState`，
+    // 它不可能反过来持有 `AppState`（循环依赖）。回调把依赖方向倒过来，
+    // 而登记时机必须在 `AppState` 建好之后——早一行都拿不到 `state`。
+    //
+    // 未登记时终态不注入（单测路径不经此处）。
+    {
+        let st = state.clone();
+        state
+            .tools
+            .set_finish_hook(Arc::new(move |f| background_inject::deliver(&st, f)));
+    }
+    // 「怎么开一轮」：同一套依赖倒置（与上面的 finish_hook 并列）。`goal` 的续跑
+    // 不能直接依赖 `agent`（会成环），所以由持有执行器的这一层登记实现。
+    // 回调只拿 `Weak`：持有 `Arc<AppState>` 会与 `AppState → RunManager → 回调`
+    // 构成引用环（进程寿命内永不释放），而在签名里带 `SharedState` 又会让
+    // `runs` 依赖 `state`、两者成环。升级失败（状态已销毁）时什么都不做——
+    // 那时进程正在退出，开新轮本来也无意义。
+    {
+        let weak = Arc::downgrade(&state);
+        state.runs.set_spawn_hook(Arc::new(move |run_id| {
+            if let Some(st) = weak.upgrade() {
+                agent::spawn_run(st, run_id.to_string());
+            }
+        }));
+    }
+
+    // 周期维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
+    // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
+    spawn_maintenance(state.clone());
+
+    // MCP 配置监测：外部编辑/恢复 `mcp.json`（全局或项目级）后无需重启即可生效。
+    spawn_mcp_watch(state.clone());
+
+    // 插件配置监测：外部编辑/恢复 `plugins.json` 后无需重启即可生效。
+    // 这是「AI 自己写 plugins.json 指向自建插件服务器、自主调试、给自己设计插件」的实现基础。
+    spawn_plugin_watch(state.clone());
+
+    tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
+    Ok(state)
+}
+
+/// 重启后的遗留状态恢复。
+///
+/// 必须在 `bootstrap()` **之后**调用：恢复要读写 `runs` 表，而建表在 bootstrap 里。
+pub(crate) async fn recover_after_restart(state: SharedState) {
+    // 主 run：必须用 spawn_run 重新调度（不能用裸 tokio::spawn，否则 runs.status 永停 running）。
+    recover_runs(state.clone()).await;
+    // 目标：被中断的那一轮已在上面重新排队；这里补的是「上一轮已正常结束、进程随即重启」
+    // 的 active 目标。`continue_if_idle` 会为已有活跃/排队任务的会话让位。
+    crate::goal::engine::resume_active_goals(&state);
+}
+
+/// 维护周期（秒）：回收过期落盘文件、按判据刷新模型目录。
+///
+/// 取 300（5 分钟）而非小时级：回收侧的成本很低（一次目录枚举 + 按 mtime 删除，
+/// 加一条主键查询），而模型目录在**首次拉取失败**时需要按 `model_catalog::RETRY_SECS`
+/// 重试——维护轮若是一小时一次，那条重试节流就永远轮不到，用户要等一小时才有候选。
+/// 保留窗口（`MAINTENANCE_KEEP_SECS` = 24h）远大于本周期，不会误删新文件。
+///
+/// # 单轮最坏耗时必须 < `interval × 3`（`resident::STALL_TICK_MULTIPLE`）
+///
+/// 心跳取「最近一次**成功完成**」，停摆判据是 `age_secs > interval × 3`。于是一轮若
+/// 跑满 900s，`/api/health` 会先报 `resident_stalled` 再自愈——那是**假警报**
+/// （任务其实一直在干活），而 `resident_stalled` 是会让外部看门狗重启进程的降级码。
+///
+/// 实测这一轮目前离 900s 很远（`VACUUM` 在 11k 行库上是秒级，见 `db/storage.rs`），
+/// 所以它是**边界说明**而不是已知缺陷。加新步骤（大目录对账、带重试的网络链路、
+/// 逐文件镜像）时把这条算一下：它的最坏耗时决定了这条心跳还准不准。
+pub(crate) const MAINTENANCE_INTERVAL_SECS: u64 = 300;
+/// 落盘文件保留窗口：超过即回收。与启动维护一致（24h）。
+const MAINTENANCE_KEEP_SECS: u64 = 24 * 3600;
+
+/// 常驻任务名（同时是 `/api/health` 的 `residents[].name`）。
+///
+/// 名字是**读数契约**的一部分：改名会让监控侧基于旧名字的判据静默失配，
+/// 因此集中在此声明并只此一处。
+pub(crate) const RESIDENT_MAINTENANCE: &str = "maintenance";
+pub(crate) const RESIDENT_MCP_WATCH: &str = "mcp_watch";
+pub(crate) const RESIDENT_PLUGIN_WATCH: &str = "plugin_watch";
+pub(crate) const RESIDENT_LAN_SUPERVISOR: &str = "lan_supervisor";
+
+/// 启动**常驻维护任务**：周期回收命令输出落盘文件（`%TEMP%`）与各会话工作区的
+/// 粘贴落盘文件（`.coder/tmp`）。
+///
+/// 为何必须有：这两类文件原本只在 `bootstrap` 清理一次，对「进程长期不重启」的
+/// 7x24 场景等于没有回收——反复执行长命令/粘贴大文本会让磁盘单调增长。
+///
+/// 单轮内的失败各自就地处理（目录被占用、权限等只跳过并记录，循环继续）；
+/// 真 panic 由 [`resident::drive`] 隔离，且心跳/panic 次数进 `/api/health`——
+/// 此前它是裸 `tokio::spawn`，一次 panic 就永久停摆而无人知晓。
+fn spawn_maintenance(state: SharedState) {
+    let handle = state
+        .residents
+        .register(RESIDENT_MAINTENANCE, MAINTENANCE_INTERVAL_SECS);
+    let registry = state.residents.clone();
+    tokio::spawn(async move {
+        let st = state.clone();
+        resident::drive(registry, handle, move || {
+            let state = st.clone();
+            async move { maintenance_round(&state).await }
+        })
+        .await;
+    });
+}
+
+/// 维护循环的**单轮**执行体（抽出为独立函数，使 panic 隔离边界恰好是「一轮」）。
+async fn maintenance_round(state: &SharedState) {
+    let keep = std::time::Duration::from_secs(MAINTENANCE_KEEP_SECS);
+    let spill = tools::exec::cleanup_spill_dir(keep);
+    // 工具结果落盘（`%TEMP%\coder-tool-output`）：与命令输出落盘**同窗口、同判据实现**，
+    // 但必须**单独调一次**——两处的文件名前缀不同，漏一处就是一类文件永不回收。
+    let tool_dumps = tools::spill::cleanup_tool_outputs(keep);
+    // 工作区 `.coder/tmp/` 的粘贴文件。
+    //
+    // 两条来源缺一不可：
+    // ① 现存会话的 cwd（常规路径）；
+    // ② 置顶工作区 + 当前工作区（兜底）。
+    //
+    // 为什么必须有 ②：产生 paste 文件的会话一旦被删除（或用户换了工作目录），
+    // 其 cwd 就不再出现在 `list_sessions_with_runs` 里，于是那个目录下的过期
+    // paste 文件**永不被扫**，磁盘单调增长。实测（routes.rs 回归测试
+    // `paste回收不能只依赖现存会话的cwd`）：删除会话后该 cwd 列表为空。
+    // paste 文件里是用户粘贴的正文（可能很大），不能任由其长期滞留。
+    // 来源数量有界：置顶列表本身的规模由用户手工维护，且这里每轮只做一次
+    // 目录枚举 + 按 mtime 删除，不随运行时间增长。
+    let mut paste = 0usize;
+    let mut cwds: Vec<String> = Vec::new();
+    // 专用去重查询（只取 cwd）：不必为「要一个 cwd 集合」而把整张会话表
+    // 连同每个会话的最新 run 摘要全量拉进内存。
+    if let Ok(session_cwds) = state.db.distinct_session_cwds() {
+        cwds.extend(session_cwds);
+    }
+    // `pins` 读失败不得静默跳过：来源少了置顶工作区，那些孤儿 cwd 下的过期 paste
+    // 就本永远不被扫（磁盘单调增长）。所以失败时显式告警，让“回收漏了一批”可被看见。
+    match crate::pins::load(&state.db) {
+        Ok(p) => cwds.extend(p),
+        Err(e) => tracing::warn!("维护：读取置顶工作区失败，本轮将漏掉它们的 paste 回收: {e:#}"),
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cwds.push(cwd.to_string_lossy().to_string());
+    }
+    cwds.sort();
+    cwds.dedup();
+    for cwd in cwds {
+        paste += routes::cleanup_paste_dir(&cwd, keep);
+    }
+    if spill > 0 || paste > 0 || tool_dumps > 0 {
+        tracing::info!(
+            spill_removed = spill,
+            tool_outputs_removed = tool_dumps,
+            paste_removed = paste,
+            "周期维护：回收过期落盘文件"
+        );
+    }
+    // 孤儿活跃 entry 兑底回收：内存注册了但 DB 已终态的 entry（异常退出路径残留）。
+    // 长期不重启时这是唯一回收路径（与上方落盘文件回收同理，不能只挂启动期）。
+    let stale = state.runs.prune_stale_entries();
+    if stale > 0 {
+        tracing::warn!("周期维护：回收孤儿活跃 entry {stale} 个");
+    }
+    // 模型目录（models.dev）：按 REFRESH_SECS 判据跳过未过期的轮次，因此实际是
+    // 「每小时检查一次、每天真下载一次」。失败只记日志，下一轮维护自然重试；
+    // 已有快照在失败时**保留**（见 model_catalog 模块文档）。
+    match model_catalog::refresh_if_stale(&state.catalog, &state.http, &state.data_dir).await {
+        Some(Ok(n)) => tracing::info!(models = n, "周期维护：模型目录已刷新"),
+        Some(Err(e)) => {
+            tracing::warn!("周期维护：模型目录刷新失败（保留现有缓存，下轮重试）: {e:#}")
+        }
+        None => {}
+    }
+    // 日志落盘：按天轮转后的历史文件按 LOG_KEEP_DAYS 删除。
+    // 放在这里而不是 logging 模块自建定时器：维护任务已是唯一回收入口，
+    // 集中一处才能让「磁盘有界」这条要求被一次性审计（7x24 标准）。
+    match logging::prune_old_now(&logging::log_dir(&state.data_dir)) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "周期维护：回收过期日志文件"),
+        Err(e) => tracing::warn!("周期维护：日志文件回收失败（下轮重试）: {e:#}"),
+    }
+    // 数据库空间维护：回收空闲页 + 截断 WAL。
+    // VACUUM 会重写整库并长时间持写锁，故放到阻塞线程池，避免堵住异步 runtime
+    // （否则期间所有任务的事件写入都会被这一轮维护卡住）。内部按空闲页占比把关，
+    // 多数轮次是廉价的 early-return。
+    let db = state.db.clone();
+    // `spawn_blocking` 的 `JoinError` 必须显式处理：`let _ = ...` 会把    // 「阻塞任务 panic/被取消」与「正常完成」抹成同一种结果，而这一轮维护实际什么都没做。
+    match tokio::task::spawn_blocking(move || {
+        if let Err(e) = db.maintain_storage() {
+            tracing::warn!("周期维护：数据库空间回收失败: {e:#}");
+        }
+    })
+    .await
+    {
+        Ok(()) => {}
+        Err(e) => tracing::error!("周期维护：数据库维护阻塞任务异常结束（该轮未生效）: {e}"),
+    }
+}

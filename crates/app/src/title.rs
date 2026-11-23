@@ -1,0 +1,236 @@
+//! 会话标题自动生成。
+//!
+//! 新建会话时标题默认是工作目录名（basename）。本模块在**首轮用户消息**之后，
+//! 用一次轻量的非流式 LLM 调用把该消息概括为一个简短标题，并写回 `sessions.title`。
+//!
+//! 设计要点：
+//! - **只生成一次**：仅当会话仍是「默认标题」（= 工作目录 basename）时才生成，
+//!   用户已改过的标题不会被覆盖。
+//! - **非阻塞**：由 `run_dispatch` 在后台 spawn，失败仅 warn，绝不影响主任务执行。
+//! - **不落消息/不进上下文**：标题调用独立构造 messages，不写入 messages 表，
+//!   也不携带工具，避免污染会话历史与上下文缓存。
+//! - **前缀稳定**：system 固定不变（无时间戳），便于上游 KV cache 复用。
+//! - **行数安全**：截断到单行、去除引号/标点包裹、限制字符数。
+
+use crate::llm::{ChatMessage, LlmConfig};
+use crate::state::SharedState;
+
+/// 生成标题调用的输出上限（tokens）：标题很短，给足余量但避免异常长输出。
+const TITLE_MAX_TOKENS: u64 = 64;
+/// 标题最大字符数（按 Unicode 字符计，中文/emoji 安全）。
+const TITLE_MAX_CHARS: usize = 24;
+/// 送入标题模型的用户消息预览上限（字符数），防止超长输入浪费 token。
+const INPUT_PREVIEW_CHARS: usize = 2000;
+
+/// system 提示词：固定不变（无时间戳），要求只输出标题本身。
+const TITLE_SYSTEM: &str = "你是一个会话标题生成器。请阅读用户的第一条任务描述，用不超过 20 个字概括它的主题，作为会话标题。\n要求：\n- 只输出标题本身，不要引号、不要句号、不要 Markdown、不要任何解释或前缀。\n- 使用与用户消息一致的语言（用户用中文就用中文）。\n- 抓住核心意图（做什么、对什么对象），而不是复述整句话。";
+
+/// 判断某个标题是否等于工作目录 basename（即建会话时的默认标题）。
+/// 用于「只在未被改动时生成标题」的判据。
+pub fn is_default_title(title: &str, cwd: &str) -> bool {
+    let base = crate::paths::cwd_basename(cwd);
+    title == base
+}
+
+/// 去掉开头的一个 Markdown 前缀标记：`#`/`##`/… + 空格、或列表符号 `- `/`* `/`+ `。
+///
+/// 仅当**标记之后紧跟空格**时才剥离——`-c`、`--help`、`-1` 这类是标题正文的一部分，
+/// 不是 Markdown 标记，必须原样保留（旧实现用字符类 `trim_start_matches` 会把开头的
+/// `#`/`*`/`-` 一路吃光，截坏合法标题）。
+fn strip_md_prefix(t: &str) -> &str {
+    if t.starts_with('#') {
+        // `#`..`######` + 空格 → 剥离；整行只有 `#` → 空标题；`#foo` → 原样保留。
+        let rest = t.trim_start_matches('#');
+        return match rest.strip_prefix(' ') {
+            Some(after) => after,
+            None if rest.is_empty() => "",
+            None => t,
+        };
+    }
+    for marker in ['-', '*', '+'] {
+        if let Some(rest) = t.strip_prefix(marker) {
+            if let Some(after) = rest.strip_prefix(' ') {
+                return after;
+            }
+            if rest.is_empty() {
+                return ""; // 整行只有一个列表符号：空标题
+            }
+        }
+    }
+    t
+}
+
+/// 清理模型返回的标题文本：
+/// - 取第一行（模型偶尔会多输出一行解释）；
+/// - 去掉包裹的引号（中/英文）、末尾句号；
+/// - 折叠空白；按字符数截断。
+pub fn clean_title(raw: &str) -> String {
+    let first_line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut t = first_line.trim();
+    // 去掉成对包裹的引号：`"..."`、`'...'`、`“...”`、`「...」`、`《...》`（可重复，处理多重包裹）
+    loop {
+        let mut stripped = false;
+        for (open, close) in [
+            ('"', '"'),
+            ('\'', '\''),
+            ('“', '”'),
+            ('「', '」'),
+            ('『', '』'),
+            ('《', '》'),
+            ('<', '>'),
+        ] {
+            if t.starts_with(open) && t.ends_with(close) && t.chars().count() >= 2 {
+                t = t[open.len_utf8()..t.len() - close.len_utf8()].trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    // 去掉 **一个** Markdown 标题/列表前缀（`# `、`## `、`- `、`* `、`+ `），而不是把开头
+    // 的 `#`/`*`/`-` 字符一路扫掉：后者会吃掉有意义的标题首字符，如 `-c 参数说明` → `c 参数说明`、
+    // `--help 用法` → `help 用法`、`-1 到 1` → `1 到 1`（模型输出的合法标题被截坏）。
+    t = strip_md_prefix(t).trim();
+    t = t.trim_end_matches(['。', '.', '！', '!', '？', '?', ':', '：', '、', ' ']);
+    // 折叠内部空白为单空格
+    let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    // 按字符截断
+    let trimmed: String = collapsed.chars().take(TITLE_MAX_CHARS).collect();
+    trimmed.trim().to_string()
+}
+
+/// 手动标题的上限（Unicode 字符数）。自动生成的更短（`TITLE_MAX_CHARS`），
+/// 手填给用户更多表达空间，但**必须有上限**：标题会渲染进侧栏一行、tooltip 与
+/// `GET /api/sessions` 的每个 DTO，无上限时长粘贴文本会撑坏列表。
+const MANUAL_TITLE_MAX_CHARS: usize = 60;
+
+/// 归一化用户手填的会话标题：折叠空白（含换行/制表）为单空格、去首尾、按字符截断。
+///
+/// 与 [`clean_title`]（清洗**模型**输出）故意不同：那边要剥包裹引号、Markdown 前缀、
+/// 末尾句号，因为那些是模型的习惯性赘余；用户手打的字符是他的原意，除空白与超长外不改。
+pub fn normalize_manual_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MANUAL_TITLE_MAX_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// 为一个会话生成并写入标题（供 `run_dispatch` 后台调用）。
+///
+/// 前置条件（调用方已保证或此处再次校验）：会话仍是默认标题。
+/// 返回写入后的标题（未生成时返回 None）。
+pub async fn generate_for_session(
+    state: &SharedState,
+    session_id: &str,
+    user_content: &str,
+) -> Option<String> {
+    let session = match state.db.get_session(session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "读取会话失败，跳过标题生成: {e:#}");
+            return None;
+        }
+    };
+    if !is_default_title(&session.title, &session.cwd) {
+        return None; // 已被手动改过，不覆盖
+    }
+    // 标题生成跟随**该会话**的模型（会话级指定优先，回退全局），
+    // 与主对话保持一致——否则用会话模型 A 的会话会得到由模型 B 生成的标题。
+    let cfg = crate::settings::active_model_for_session(&state.db, Some(session_id))?;
+    if cfg.base_url.trim().is_empty() {
+        return None; // 未配置模型（mock 模式）：跳过
+    }
+    let llm_cfg = LlmConfig {
+        base_url: cfg.base_url,
+        api_key: cfg.api_key,
+        model: cfg.model,
+        context_window: cfg.context_window,
+        // `max_tokens == 0` 表示「用户没设上限」，**不是**「上限为 0」。`build_request_with`
+        // 对 0 的处理是**不写这个字段**（走上游默认值），所以 `0.min(64)` 等于「标题调用
+        // 没有任何输出上限」——与 `TITLE_MAX_TOKENS` 的用途正好相反，而这条路径在后台
+        // spawn、没人在看。`polish::prepare` 对同一个 0 是显式回退到常量，两处口径一致。
+        max_tokens: if cfg.max_tokens == 0 {
+            TITLE_MAX_TOKENS
+        } else {
+            cfg.max_tokens.min(TITLE_MAX_TOKENS)
+        },
+        vision: cfg.vision,
+        // 标题调用与主对话**不是同一个上游前缀**（独立 system + 独立 messages），
+        // 若沿用会话 id 会让中转把它当作同会话请求而牵动主对话的渠道粘性；留空即不发该头。
+        session_id: String::new(),
+        // 标题生成是**辅助调用**：max_tokens 很小，主动要求思考只会挤占输出（甚至把标题
+        // 挤成空）。因此这里固定「不发送思考参数」——注意这不等于「不思考」：
+        // 实测基线默认就思考的模型仍会思考，那是上游默认行为，本地不干预。
+        thinking: crate::thinking::Plan::follow(),
+    };
+
+    let preview: String = user_content.chars().take(INPUT_PREVIEW_CHARS).collect();
+    let messages = vec![
+        ChatMessage {
+            role: "system".into(),
+            content: Some(TITLE_SYSTEM.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: None,
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: Some(preview),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: None,
+        },
+    ];
+
+    let reply = match crate::llm::chat_with_retry(&state.http, &llm_cfg, &messages, &[]).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "会话标题生成失败: {e}");
+            return None;
+        }
+    };
+    let raw = reply.message.content.unwrap_or_default();
+    let title = clean_title(&raw);
+    if title.is_empty() {
+        return None;
+    }
+    // 判据与写入同一条 UPDATE：开头那次 `is_default_title` 检查之后过了**一次上游调用**
+    // （实测 3 秒量级），用户完全可能在这期间手改标题。无条件 `rename_session` 会把
+    // 他刚打的字悄悄换掉——而那正是 `is_default_title` 承诺不会发生的事。
+    match state
+        .db
+        .rename_session_if_default(session_id, &title, &session.title)
+    {
+        Ok(true) => {
+            tracing::info!(session = %session_id, title = %title, "会话标题已生成");
+            Some(title)
+        }
+        Ok(false) => {
+            // 被用户抢先改了：这是**正常**的竞态结果，不是故障。
+            tracing::info!(
+                session = %session_id,
+                "标题生成期间会话已被改名，本次生成作废（不覆盖用户改的标题）"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(session = %session_id, "会话标题写入失败: {e:#}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod manual_title_tests;

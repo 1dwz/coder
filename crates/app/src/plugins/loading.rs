@@ -1,0 +1,126 @@
+//! 配置加载与对账：load / reload / reconcile
+//!
+
+use crate::plugins::{parse_plugins_file, Plugin, PluginManager, PluginStatus};
+
+use crate::hot_reload::config_eq;
+use crate::hot_reload::ReloadOutcome;
+use std::path::Path;
+use tokio::sync::RwLock;
+impl PluginManager {
+    /// 加载 `data_dir/plugins.json`。配置缺失 → 空管理器；配置损坏 → 记录错误，空管理器
+    /// （不阻塞服务启动）。`http` 为共享客户端（见 `llm::build_client`）。
+    ///
+    /// 记录文件指纹，供 [`PluginManager::reload_if_changed`] 判定后续变更。
+    pub fn load(data_dir: &Path, http: reqwest::Client) -> Self {
+        let path = data_dir.join("plugins.json");
+        let plugins = parse_plugins_file(&path);
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            plugins: RwLock::new(plugins),
+            http,
+            fingerprint: std::sync::Mutex::new(crate::hot_reload::fingerprint_of(&path)),
+        }
+    }
+
+    /// 文件监测：比较 `plugins.json` 指纹，变化则重读并**差量对账**。
+    ///
+    /// 返回 `Some(ReloadOutcome)` 表示确实发生了重载（即使条目无变化，如仅格式变动），
+    /// `None` 表示文件未变化（绝大多数轮次走此路径，仅一次 `metadata` 调用）。
+    ///
+    /// 这是「AI 自己写/改 `plugins.json` 指向自建插件服务器，无需重启即可调试」的实现基础，
+    /// 也是 7x24 不重启下配置漂移的自愈路径（对齐 `mcp.rs` 的同名机制）。
+    ///
+    /// 对账规则（以重读后的文件为准，内存为差量）：
+    /// - 新增的插件 → 加入并（enabled 时）连接；
+    /// - 删除的插件 → 移除；
+    /// - 配置变更（url / vars / enabled）→ 保留名称，更新配置并重连以拉取新 manifest；
+    /// - 配置未变 → 保留现有连接状态，不做任何多余重连。
+    pub async fn reload_if_changed(&self) -> Option<ReloadOutcome> {
+        let path = self.config_path();
+        let current = crate::hot_reload::fingerprint_of(&path);
+        {
+            let known = self.fingerprint.lock().unwrap_or_else(|e| e.into_inner());
+            if *known == current {
+                return None;
+            }
+        }
+        Some(self.reload().await)
+    }
+
+    /// 无条件重读配置并对账（不受指纹限制）。供手动重载 API 使用。
+    pub async fn reload(&self) -> ReloadOutcome {
+        let path = self.config_path();
+        let desired = parse_plugins_file(&path);
+        let outcome = self.reconcile(desired).await;
+        // 无论对账结果如何都要刷新指纹：否则文件一致不变时会每轮重复重载。
+        *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::hot_reload::fingerprint_of(&path);
+        outcome
+    }
+
+    /// 把当前内存条目对账到 `desired`（重读后的文件视图）。返回变更摘要。
+    ///
+    /// 解析前的临时状态：新读入的条目一律 `Idle`，需要连接的名字在锁外统一
+    /// `connect_many`，避免持锁等待网络。
+    async fn reconcile(&self, desired: Vec<Plugin>) -> ReloadOutcome {
+        let mut added: Vec<String> = Vec::new();
+        let mut changed: Vec<String> = Vec::new();
+        let mut removed: Vec<String> = Vec::new();
+        let mut to_connect: Vec<String> = Vec::new();
+        {
+            let mut guard = self.plugins.write().await;
+            let mut next: Vec<Plugin> = Vec::with_capacity(desired.len());
+            for want in desired {
+                let eager = want.config.enabled;
+                match guard.iter().position(|p| p.config.name == want.config.name) {
+                    None => {
+                        let name = want.config.name.clone();
+                        next.push(want);
+                        added.push(name.clone());
+                        if eager {
+                            to_connect.push(name);
+                        }
+                    }
+                    Some(idx) => {
+                        let existing = guard.remove(idx);
+                        let existing_generation = existing.generation;
+                        let name = want.config.name.clone();
+                        if config_eq(&existing.config, &want.config) {
+                            // 未变：保留现有连接状态（不断开、不重连）
+                            next.push(existing);
+                        } else {
+                            // 变更：置 Idle（丢弃旧工具集），稍后按 eager 重连拉新 manifest。
+                            // 代次继续递增（不从 0 重计）：让变更前发出的在飞连接也失效，
+                            // 否则旧配置的连接结果会写到新条目上。
+                            next.push(Plugin {
+                                config: want.config,
+                                status: PluginStatus::Idle,
+                                generation: existing_generation.wrapping_add(1),
+                            });
+                            changed.push(name.clone());
+                            if eager {
+                                to_connect.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+            // 剩下的都是被文件删除的插件
+            for p in guard.drain(..) {
+                removed.push(p.config.name);
+            }
+            *guard = next;
+        }
+        if !to_connect.is_empty() {
+            self.connect_many(&to_connect).await;
+        }
+        let outcome = ReloadOutcome {
+            added,
+            changed,
+            removed,
+        };
+        outcome.log_if_changed("插件");
+        outcome
+    }
+}

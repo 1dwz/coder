@@ -1,0 +1,117 @@
+import { describe, expect, it } from 'vitest'
+
+import type { Goal } from '@/api/types'
+import {
+  canPause,
+  canResume,
+  formatDuration,
+  formatTokens,
+  goalObjectiveShort,
+  goalStatusLabel,
+  goalTone,
+  goalUsageText,
+  isGoalCommand,
+} from './goalModel'
+
+function goal(p: Partial<Goal> = {}): Goal {
+  return {
+    session_id: 's1',
+    goal_id: 'g1',
+    objective: '把 p95 降到 120ms',
+    status: 'active',
+    token_budget: null,
+    tokens_used: 0,
+    time_used_seconds: 0,
+    created_at: '2026-11-22T00:00:00Z',
+    updated_at: '2026-11-22T00:00:00Z',
+    ...p,
+  }
+}
+
+describe('isGoalCommand：与后端 parse_command 同口径', () => {
+  it('识别 /goal 与带参数的命令', () => {
+    expect(isGoalCommand('/goal')).toBe(true)
+    expect(isGoalCommand('  /goal pause')).toBe(true)
+    expect(isGoalCommand('/goal 把 p95 降到 120ms')).toBe(true)
+  })
+
+  it('前缀后必须接空白：/goalkeeper 是普通消息', () => {
+    // 反向对照：把判据改成 startsWith('/goal') → 本用例红。
+    expect(isGoalCommand('/goalkeeper 进球')).toBe(false)
+    expect(isGoalCommand('普通消息里的 /goal')).toBe(false)
+  })
+})
+
+describe('状态文案与色相', () => {
+  it('六个状态各有中文标签', () => {
+    expect(goalStatusLabel('active')).toBe('进行中')
+    expect(goalStatusLabel('paused')).toBe('已暂停')
+    expect(goalStatusLabel('blocked')).toBe('已阻塞')
+    expect(goalStatusLabel('usage_limited')).toBe('额度用尽')
+    expect(goalStatusLabel('budget_limited')).toBe('预算用尽')
+    expect(goalStatusLabel('complete')).toBe('已完成')
+  })
+
+  it('未知状态原样显示（不吞掉后端新增值）', () => {
+    expect(goalStatusLabel('future_state')).toBe('future_state')
+  })
+
+  it('色相分档', () => {
+    expect(goalTone('active')).toBe('active')
+    expect(goalTone('budget_limited')).toBe('limited')
+    expect(goalTone('complete')).toBe('done')
+    expect(goalTone('blocked')).toBe('blocked')
+  })
+})
+
+describe('按钮可用性', () => {
+  it('只有 active 能暂停', () => {
+    expect(canPause(goal({ status: 'active' }))).toBe(true)
+    expect(canPause(goal({ status: 'paused' }))).toBe(false)
+  })
+
+  it('停下的四种状态都能恢复', () => {
+    for (const status of ['paused', 'blocked', 'usage_limited', 'budget_limited'] as const) {
+      expect(canResume(goal({ status }))).toBe(true)
+    }
+    expect(canResume(goal({ status: 'active' }))).toBe(false)
+    expect(canResume(goal({ status: 'complete' }))).toBe(false)
+  })
+})
+
+describe('读数格式化', () => {
+  it('token 紧凑化', () => {
+    expect(formatTokens(0)).toBe('0')
+    expect(formatTokens(999)).toBe('999')
+    expect(formatTokens(1_200)).toBe('1.2k')
+    expect(formatTokens(1_000)).toBe('1k')
+    expect(formatTokens(3_400_000)).toBe('3.4m')
+  })
+
+  it('耗时紧凑化', () => {
+    expect(formatDuration(45)).toBe('45s')
+    expect(formatDuration(12 * 60)).toBe('12m')
+    expect(formatDuration(80 * 60)).toBe('1h 20m')
+    expect(formatDuration(2 * 86400 + 3 * 3600)).toBe('2d 3h')
+  })
+
+  it('用量读数：无预算时不写分母', () => {
+    // 反向对照：把 `token_budget == null` 也拼成 `/ ∞` → 本用例红。
+    expect(goalUsageText(goal({ tokens_used: 1200, time_used_seconds: 720 }))).toBe(
+      '已用 1.2k tokens · 12m',
+    )
+    expect(
+      goalUsageText(
+        goal({ tokens_used: 1200, token_budget: 50_000, time_used_seconds: 720 }),
+      ),
+    ).toBe('已用 1.2k / 50k tokens · 12m')
+  })
+
+  it('目标正文压成一行并在超长时截断', () => {
+    expect(goalObjectiveShort(goal({ objective: 'a\n\n  b   c' }))).toBe('a b c')
+    const long = 'x'.repeat(100)
+    const short = goalObjectiveShort(goal({ objective: long }), 20)
+    expect(short.length).toBe(20)
+    expect(short.endsWith('…')).toBe(true)
+  })
+})

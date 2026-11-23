@@ -1,0 +1,208 @@
+//! 工具结果的裁剪口径，与「模型幻觉出的工具名」的容错归一。
+//!
+//! 从 `agent/mod.rs` 抽出：两件事都围绕**工具名/工具结果**这一层，
+//! 与 agent 的轮次编排无关。
+//!
+//! 关键不变量：
+//! - 超预算的结果**不丢**：头 2000 行 / 50KB 进上下文，完整原文落盘、路径交给模型
+//!   （见 `tools::limit::fit_result` 与 `tools::spill`）。
+//! - **`finish_task` 的结果不进这个上限**（见 [`is_finish_tool`]）：
+//!   结论卡是交付物本身，而切一半的 JSON 不是「少看几行」而是**整张卡消失**。
+//! - 自截断的读取类工具（[`truncates_itself`]）**在入口放行**：它们的输出已按语义
+//!   截断且自带续读参数，再按「行数 + 字节」切一刀只会留下半截行/半截 JSON。
+//!   （内置工具的结果已在 `tools::mod::results_to_json` 统一裁过一遍，这里放行
+//!   是为了让 `cap_tool_result_text` 只负责**外部工具**与内部分支的结果。）
+//! - `normalize_fs_tool_name` 只能把**确实像**的内置工具名映射过去，
+//!   不得把任意名字强行套到某个内置工具上。
+
+/// 走**入口放行**（不在 agent 层再切一刀）的内置工具。
+///
+/// 判据的**唯一实现**在 [`crate::tools::limit::self_truncating`]（`tools::mod` 也要用，
+/// 而 `tools` 不能反向依赖 `agent`）；这里只多做一步名字容错——模型会把 `read_file`
+/// 写成 `Read-File` / `read-file` / `read_file_tool`。
+pub(crate) fn truncates_itself(name: &str) -> bool {
+    let n = normalize_fs_tool_name(name);
+    crate::tools::limit::self_truncating(&n)
+}
+/// 对一条工具结果施加**统一上限**：超预算部分不丢掉，落盘后把路径交给模型。
+///
+/// 这是全仓唯一的一处，返回的 `Option<String>` 是新增的落盘路径，
+/// 由调用方写回 `ExecuteResponse::stored`。
+///
+/// # 三档（顺序本身就是优先级）
+///
+/// 1. **结论卡不截断**（[`is_finish_tool`]）：切一半的 JSON 会让卡片**静默消失**，
+///    用户以为模型没交付结论。它的体积由模型的 `max_tokens` 与上下文压缩兜底。
+/// 2. **自截断的读取类工具放行**（[`truncates_itself`]）：见那里的理由。
+/// 3. 其余（MCP / 插件 / 命令 / 待办 / 目标 …）一律走
+///    [`crate::tools::limit::fit_result`]：头 2000 行 / 50KB + 落盘路径。
+///
+/// 旧实现在这里按 **512 KiB** 切掉尾部并附一句「让该工具把结果写入文件」——
+/// 512 KiB ≈ 12 万 token（对任何现代窗口都已越线），且被切掉的那半截**再也拿不回来**。
+pub(crate) fn cap_tool_result_text(text: String, tool: &str) -> (String, Option<String>) {
+    if is_finish_tool(tool) || truncates_itself(tool) {
+        return (text, None);
+    }
+    // 体积口径 `Wire::Read`：这里的 text 就是模型读到的工具消息正文。
+    // 不能按 JSON 转义计——转义是 HTTP 传输形态，模型读到的是解码后的串。
+    let f = crate::tools::limit::fit_result(
+        &text,
+        tool,
+        Some("start_line"),
+        crate::tools::limit::Wire::Read,
+    );
+    (f.text, f.stored)
+}
+
+/// 本批结果**已经带着**落盘路径的两种情形。
+///
+/// 它们是 `cap_tool_result_text` 的两个「不在这里裁」的分支，而**不裁不等于没有路径**：
+///
+/// - [`truncates_itself`] 的四个工具由 `tools::mod::results_to_json` 先裁过一遍，那里已经把
+///   `stored` 写进结果 JSON 顶层。旧实现在这里无条件返回 `None`，调用方随即**不写回字段**，
+///   于是「唯一会带 `stored` 的分支」恰好在下一步被它抹掉——摘要文案与工具 `description`
+///   都在说「路径在 `stored` 里」，而模型拿到的 JSON 里没有这个键。
+/// - 结论卡不裁，但工具本身可能给了路径（`run_command` 的完整 stdout），照旧要透传。
+///
+/// 判据只有一条：**JSON 顶层有 `stored` 就照抄，没有就 `None`**。不重新裁、不改文本。
+pub(crate) fn inherited_stored(result: &serde_json::Value) -> Option<String> {
+    result
+        .get("stored")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+/// 是否收尾工具（结论卡）：它的结果**不得截断**。
+///
+/// 单独成函数而不是在调用点写字符串：工具名是契约（`finish::TOOL_NAME`），
+/// 写死字符串会在改名时静默失配——而失配的表现是「结论卡偶尔消失」，没人会想到是这里。
+pub(crate) fn is_finish_tool(tool: &str) -> bool {
+    let n = tool.trim();
+    n == crate::finish::TOOL_NAME
+}
+
+/// 内置工具名容错匹配：把 LLM 实际调用的工具名映射为内置工具规范名。
+/// 容错规则：忽略大小写；剥离 `-tool`/`_tool` 后缀；`-` 归一为 `_`。
+/// 返回 None 表示走内置工具集（fs/shell）分发。
+pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
+    let n = name.trim().to_lowercase();
+    let stem = n
+        .strip_suffix("-tool")
+        .or_else(|| n.strip_suffix("_tool"))
+        .unwrap_or(&n)
+        .replace('-', "_");
+    match stem.as_str() {
+        "use_skill" => Some("use_skill"),
+        "use_command" => Some(crate::commands::TOOL_NAME),
+        "mcp_reconnect" => Some("mcp_reconnect"),
+        "todo_write" => Some(crate::todo::TOOL_NAME),
+        "todo" => Some(crate::todo::TOOL_NAME),
+        "finish_task" => Some(crate::finish::TOOL_NAME),
+        // 目标工具：三个都进容错表。漏一行 → 落到「未知工具」（同上一条的成因）。
+        // 目标工具还会被模型写成 `Create-Goal` / `createGoal`，归一化后必须命中。
+        "create_goal" => Some(crate::goal::tool::CREATE_GOAL_TOOL_NAME),
+        "update_goal" => Some(crate::goal::tool::UPDATE_GOAL_TOOL_NAME),
+        "get_goal" => Some(crate::goal::tool::GET_GOAL_TOOL_NAME),
+
+        _ => None,
+    }
+}
+
+/// 内置 fs/shell 工具名归一化：把模型幻觉出的变体（`read-file`、`Read_File`、
+/// `readFile`、`read_file_tool`）映射回规范名 `read_file`；已是规范名则原样返回。
+///
+/// 与 [`resolve_builtin_tool`] 的分工：后者只识别「特殊内置工具」
+/// （use_skill / mcp_reconnect / todo_write / finish_task 等），本函数覆盖工具集（fs/shell）名称。
+/// 未识别的名字原样透传，由 `BuiltinTools::execute` 报「未知工具」（保持原有可见性）。
+pub(crate) fn normalize_fs_tool_name(name: &str) -> String {
+    const KNOWN: &[&str] = &[
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "run_command",
+        "run_background",
+        "wait_task",
+        "get_task_output",
+        "kill_task",
+        "ask_user_question",
+    ];
+    let raw = name.trim();
+    let n = raw.to_lowercase();
+    // `read-file` / `read.file` / `read file` → `read_file`
+    let snake = n.replace(['-', '.', ' '], "_");
+    // 剥离 `_tool` 后缀：`read_file_tool` → `read_file`
+    let stem = snake.strip_suffix("_tool").unwrap_or(&snake);
+    if KNOWN.contains(&stem) {
+        return stem.to_string();
+    }
+    // 驼峰兜底：仅当原名字含大写字母（如 `readFile`、`listDir`）时才按「去下划线全等」匹配，
+    // 避免把无关的小写名字误映射到内置工具。
+    if raw.chars().any(char::is_uppercase) {
+        let collapsed = snake.replace('_', "");
+        if let Some(found) = KNOWN.iter().find(|k| k.replace('_', "") == collapsed) {
+            return (*found).to_string();
+        }
+    }
+    raw.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **条件性追加的每一个内置工具都必须能被 `resolve_builtin_tool` 认出来**。
+    ///
+    /// 为什么需要这条：条件性追加的工具一旦漏登记，模型照常调用却落到
+    /// `BuiltinTools::execute` 报「未知工具」——而装配测试只看 defs 里有名字、
+    /// 单元测试又绕过了这张表，三道门禁全绿也拦不住。
+    ///
+    /// 三道门禁全绿也拦不住：装配测试只看 defs 里有名字、单元测试直接调 `run_subagent`
+    /// 绕过了这张表、clippy 更不会说话。只有真任务会报——而它报得跟「工具不存在」一模一样。
+    ///
+    /// 判据取「`tool_assembly` 实际会追加的那些定义」作为**唯一事实源**，
+    /// 而不是手写一份名字清单（手写清单自己会漂）。
+    #[test]
+    fn 条件性追加的内置工具都能被容错表认出来() {
+        let mut defs = Vec::new();
+        // 两个清单都非空，以便把所有条件项都逼出来
+        crate::tool_assembly::append_conditional_defs(
+            &mut defs,
+            &["any-skill".to_string()],
+            &["any-command".to_string()],
+        );
+        // 这里补一个**外部**工具（`mcp__x__y`）模拟真实会话——不能用 `read_file`
+        // 之类的 fs 工具：它们按设计不在这张容错表里（由 `normalize_fs_tool_name` 负责），
+        // 混进来会让本用例断言到别的东西上。
+        defs.push(common::ToolDef {
+            name: "mcp__probe__noop".into(),
+            description: String::new(),
+            parameters: serde_json::json!({}),
+        });
+        // 只检查**内置**工具：外部工具走 MCP / 插件的命名空间路由，本就不该进这张表。
+        for d in defs.iter().filter(|d| !d.name.contains("__")) {
+            let resolved = resolve_builtin_tool(&d.name);
+            assert_eq!(
+                resolved,
+                Some(d.name.as_str()),
+                "工具 `{}` 被下发了，但 `resolve_builtin_tool` 认不出来 —— \
+                 它的专用分发分支永远进不去，真任务会报「未知工具」。\
+                 请在 resolve_builtin_tool 的 match 里补一行",
+                d.name
+            );
+        }
+    }
+
+    #[test]
+    fn 容错规则仍然生效() {
+        assert_eq!(
+            resolve_builtin_tool("finish-task"),
+            Some(crate::finish::TOOL_NAME)
+        );
+        assert_eq!(
+            resolve_builtin_tool("Todo-Write"),
+            Some(crate::todo::TOOL_NAME)
+        );
+        // fs/shell 工具不在这张表里（由 `normalize_fs_tool_name` 负责）
+        assert_eq!(resolve_builtin_tool("read_file"), None);
+    }
+}

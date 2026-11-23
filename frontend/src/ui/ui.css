@@ -1,0 +1,595 @@
+/* ui/ 层的样式：**只允许用令牌**，且只被 ui/ 下的组件使用。
+ * 类名前缀 `u-`：与 feature 层（`f-`）分开，便于静态扫描（deadCss 门禁）。
+ */
+
+@layer ui {
+  .u-box {
+    border: 1px solid var(--line2);
+    border-radius: var(--radius);
+    background: var(--panel);
+    min-width: 0;
+  }
+
+  .u-box--flat {
+    background: transparent;
+  }
+
+  .u-box--band {
+    background: var(--band);
+    border-color: var(--line);
+  }
+
+  .u-box__title {
+    padding: var(--sp-1) var(--sp-3);
+    border-bottom: 1px solid var(--line);
+    color: var(--text-dim);
+    font-size: var(--fs-115);
+    font-family: var(--font-mono);
+    letter-spacing: 0.02em;
+  }
+
+  .u-box__body {
+    padding: var(--sp-3);
+    min-width: 0;
+  }
+
+  /* ---- Row ---- */
+  .u-row {
+    display: flex;
+    gap: var(--sp-2);
+    align-items: center;
+    min-width: 0;
+  }
+
+  .u-row--between {
+    justify-content: space-between;
+  }
+
+  .u-row--top {
+    align-items: flex-start;
+  }
+
+  .u-row--wrap {
+    flex-wrap: wrap;
+  }
+
+  .u-row--grow {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* ---- Bar（单行色带） ---- */
+  .u-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-1) var(--sp-3);
+    font-size: var(--fs-115);
+    border-left: 2px solid var(--line2);
+    background: var(--panel-2);
+    color: var(--text-dim);
+    min-width: 0;
+  }
+
+  .u-bar--info {
+    border-left-color: var(--accent);
+  }
+  .u-bar--ok {
+    border-left-color: var(--ok);
+  }
+  .u-bar--warn {
+    border-left-color: var(--warn);
+    color: var(--text);
+  }
+  .u-bar--err {
+    border-left-color: var(--err);
+    color: var(--text);
+  }
+
+  .u-bar__grow {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* ---- Badge ---- */
+  .u-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 6px;
+    border-radius: 999px;
+    border: 1px solid var(--line2);
+    font-family: var(--font-mono);
+    font-size: var(--fs-11);
+    line-height: 16px;
+    color: var(--text-dim);
+    white-space: nowrap;
+  }
+
+  .u-badge--ok {
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+  .u-badge--warn {
+    border-color: var(--warn);
+    color: var(--warn);
+  }
+  .u-badge--err {
+    border-color: var(--err);
+    color: var(--err);
+  }
+  .u-badge--dim {
+    border-color: var(--line);
+    color: var(--text-faint);
+  }
+
+  /* ---- Button ---- */
+  .u-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border: 1px solid var(--line2);
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
+    color: var(--text);
+    font-size: var(--fs-115);
+    line-height: 1.4;
+    white-space: nowrap;
+    transition: background 90ms ease, border-color 90ms ease;
+  }
+
+  /*
+   * 悬浮态用 --hover（在所在层上再提亮一档），不再「panel-2 → panel」（那在深色下
+   * 是**反向**的：panel 比 panel-2 暗，鼠标一放上去按钮反而变暗）。
+   */
+  .u-btn:hover:not(:disabled) {
+    border-color: var(--border-hover);
+    background: var(--hover);
+  }
+
+  .u-btn:disabled {
+    color: var(--text-faint);
+    cursor: not-allowed;
+    opacity: 0.7;
+  }
+
+  /*
+   * 主操作：**实心色底 + 反色字**。
+   *
+   * 旧实现只把描边染成 accent，在深色背景上它和普通按钮的视觉份量几乎一样——
+   * 操作者截图指出「发送只是纯文本弱按钮，缺少 Primary 属性」。实心底让主操作
+   * 在一行按钮里一眼可辨；对比度用 `--accent-ink` 保证（暗色 7.46 / 浅色 6.69，
+   * 由 `gates/contrast.test.mjs` 机械核对）。
+   */
+  .u-btn--primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+
+  .u-btn--primary:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: var(--accent);
+    /* 实心按钮的悬浮反馈用**提亮遮罩**而不是换底：换底会破坏 contrast 判据与
+       主题一致性（同一个按钮在三套主题下变成三种亮度） */
+    filter: brightness(1.12);
+  }
+
+  .u-btn--ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-dim);
+  }
+
+  .u-btn--ghost:hover:not(:disabled) {
+    border-color: var(--border-soft);
+    background: var(--hover);
+    color: var(--text);
+  }
+
+  .u-btn--danger {
+    border-color: var(--err);
+    color: var(--err);
+  }
+
+  .u-btn--danger:hover:not(:disabled) {
+    background: var(--err);
+    color: var(--accent-ink);
+    border-color: var(--err);
+  }
+
+  /*
+   * 主按钮的**禁用态**必须退回中性外观。
+   *
+   * 只靠 `.u-btn:disabled { color: var(--text-faint) }` 不够：那条会被这里的
+   * `background: var(--accent)` 与反色字一起留下，于是「浅灰字压在主色底上」——
+   * 实测浅色主题下的对比度只有 3.09（不达 AA），而它恰好是「输入框空着时」
+   * 最常见的那个状态（没有写成具体色值：颜色字面量只许住在 tokens.css）。
+   * 语义上也该如此：禁用的主操作不该长得像可用。
+   */
+  .u-btn--primary:disabled {
+    background: var(--panel-2);
+    border-color: var(--line2);
+    color: var(--text-faint);
+    font-weight: 400;
+    opacity: 1;
+  }
+
+  /*
+   * 小按钮的**可点高度下限 24px**（WCAG 2.5.8 Target Size Minimum）。
+   *
+   * 实测修前是 19px 高（`--fs-11` × `line-height: 1.4` + 上下各 1px padding）：
+   * 设置弹窗里有 6 个这样的按钮（浏览… / 还原 / 复制 / 重新生成 / 编辑 / 删除），
+   * 全部低于 24px。鼠标在触控板上手抖一下就会点到隔壁那个，而「重新生成」一按
+   * 就把其它设备的登录作废。只抬高度、不改字号：11px 的字在密集的控制行里是对的。
+   */
+  .u-btn--sm {
+    padding: 1px 6px;
+    min-height: 24px;
+    font-size: var(--fs-11);
+  }
+
+  /*
+   * 主操作尺寸下限：`size="sm"` 的字号是 11px，光靠行高只有 19px 高——
+   * 一个横跨整条动作行的主按钮不该是全场最矮的可点目标（实测 64×19，
+   * 低于 24px 的可点尺寸下限）。这里只抬主按钮，不动其它小按钮。
+   */
+  .u-btn--primary {
+    min-height: 26px;
+    padding-block: 4px;
+  }
+
+  /*
+   * 只有图标的方形按钮（步进、关闭这类）：尺寸固定，不随字号抖。
+   *
+   * 24×24 而不是 22×22：步进按钮是**成对相邻**的（− / + 相隔 2px），
+   * WCAG 2.5.8 允许「小于 24px 但周边留出 24px 命中圆」的例外——相邻的两个按钮
+   * 不满足那个例外，所以必须做到 24。鼠标误点「−」会**立即写库**。
+   */
+  .u-btn--icon {
+    padding: 0;
+    width: 24px;
+    height: 24px;
+    justify-content: center;
+    line-height: 1;
+  }
+
+  /* ---- Toolbar ---- */
+  .u-toolbar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-1);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  /* ---- Field ---- */
+  .u-field {
+    display: grid;
+    gap: var(--sp-1);
+    min-width: 0;
+    /*
+     * 定位基准（`ⓘ` 展开的说明浮层挂在它上面）。
+     *
+     * **不能**挂在 `.u-field__more`（那个只有 14px 宽的图标）上：浮层的 `left: -4px`
+     * 是相对图标算的，而图标在标签行末尾 —— 窄屏下浮层右端会跑到容器外
+     * （实测 390px 视口：`.f-set__body` scroll=385 client=340，多出 45px）。
+     * 挂在字段上则 `max-width: 100%` 天然等于字段宽度，结构上无法溢出。
+     */
+    position: relative;
+  }
+
+  /*
+   * 标签行：标签 + ⓘ。
+   * 展开的说明**绝对定位**浮在字段下方，不参与栅格排版——这是「行与行能对齐」的前提
+   * （说明长短不再影响行高）。
+   */
+  .u-field__head {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  /*
+   * 标签用正文色（`--text`），说明/单位仍弱一档。
+   *
+   * 修前标签与 `.u-field__hint` 同色（都是 `--text-dim`），于是十几个字段的
+   * 「这是哪个字段」与「字段下面那句解释」在亮度上分不出来——扫描时眼睛得先读字。
+   * 层次改成：标签（正文色）> 说明（dim）> 单位/附注（faint）。
+   */
+  .u-field__label {
+    color: var(--text);
+    font-size: var(--fs-115);
+    min-width: 0;
+  }
+
+  .u-field__more {
+    /* 不设 position：定位基准是 `.u-field`，见上面的注释 */
+    flex: none;
+  }
+
+  /*
+   * 标签行右端的辅助动作（「查候选」这类）。
+   * `margin-left: auto` 把它推到行末；`flex: none` 保证它不被压缩
+   * （按钮被压窄后文字会换行，那比不对齐更难看）。
+   */
+  .u-field__label-aside {
+    margin-left: auto;
+    flex: none;
+    display: flex;
+    align-items: center;
+  }
+
+  .u-field__info {
+    display: grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    color: var(--text-faint);
+    font-size: var(--fs-11);
+    line-height: 1;
+    cursor: help;
+    list-style: none;
+  }
+
+  /* 去掉原生三角：它在深色底上是一条与主题无关的黑线 */
+  .u-field__info::-webkit-details-marker {
+    display: none;
+  }
+
+  .u-field__info:hover,
+  .u-field__more[open] > .u-field__info {
+    color: var(--accent);
+  }
+
+  .u-field__hint {
+    color: var(--text-dim);
+    font-size: var(--fs-11);
+    line-height: var(--lh-body);
+  }
+
+  /*
+   * 展开态：浮层，限宽并允许自己滚（超长说明不能顶出视口）。
+   *
+   * 定位基准是 `.u-field`（不是 14px 宽的 ⓘ）：`left/right: 0` 让它与字段同宽，
+   * 结构上**不可能**溢出容器。旧写法以图标为基准、`left: -4px` + `max-width: 70vw`，
+   * 在 390px 视口实测把 `.f-set__body` 顶到 scroll=385/client=340（多出 45px）——
+   * 那是被 `dom-check` 的「不横向溢出」判据抓出来的真缺陷。
+   */
+  .u-field__more > .u-field__hint {
+    position: absolute;
+    z-index: 30;
+    top: 100%;
+    left: 0;
+    right: 0;
+    margin-top: 4px;
+    max-height: 40vh;
+    overflow: auto;
+    padding: var(--sp-2);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-sm);
+    background: var(--panel-3);
+    box-shadow: var(--shadow-pop);
+  }
+
+  /* 控件行：输入框 + 右侧附加控件（步进按钮） */
+  .u-field__row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-1);
+    min-width: 0;
+    /*
+     * 固定最小高度，让「输入框」与「单个复选框」在同一栅格里等高。
+     * 复选框自身 18px、输入框 28px（padding 4×2 + border 1×2 + 行高 18）。
+     * 不固定时 `align-items: center` 把复选框居中到较矮的行里，它的顶边就比
+     * 同排输入框低几像素（实测 row 462/h28 vs 466/h25，差 4~8px）——
+     * 一行三个字段只有一个方块下沉，看着就是「没对齐」。
+     */
+    min-height: 28px;
+  }
+
+  .u-field__control {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* 单位：输入框**内部**右端，常驻但不可交互（不抢点击、不进 Tab 序） */
+  .u-field__unit {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-faint);
+    font-size: var(--fs-11);
+    font-family: var(--font-mono);
+    pointer-events: none;
+    /* 不遮挡长数字：极窄时淡出，而不是压在数字上 */
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .u-field__error {
+    color: var(--err);
+    font-size: var(--fs-11);
+  }
+
+  .u-input {
+    width: 100%;
+    min-width: 0;
+    padding: 4px 8px;
+    border: 1px solid var(--line2);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: var(--fs-115);
+  }
+
+  /* 有内置单位时右侧留位：单位是绝对定位的，不留位就会压在最后几位数字上 */
+  .u-input--suffix {
+    padding-right: 3.4em;
+  }
+
+  .u-input:focus {
+    border-color: var(--accent);
+    outline: none;
+  }
+
+  /*
+   * 键盘焦点必须有**第二通道**（不只换 1px 边框色）。
+   *
+   * 实测修前：`input.focus()` 之后 `outline-style` 是 `none` —— 上面那条
+   * `:focus { outline: none }` 把全局的 `:focus-visible` 环一起吃掉了，于是键盘用户
+   * 在十几个字段之间 Tab 时，唯一的位置线索是边框由灰变蓝（1px、低对比、色觉障碍下更弱）。
+   * 写在 `:focus` 之后、特异性更高（多一个伪类），所以能赢。鼠标点击不触发
+   * `:focus-visible`，观感不变。
+   */
+  .u-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .u-input:disabled {
+    color: var(--text-faint);
+  }
+
+  /* ---- Modal ---- */
+  .u-modal-scrim {
+    position: fixed;
+    inset: 0;
+    background: color-mix(in srgb, var(--bg) 76%, transparent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 40;
+    padding: var(--sp-5);
+  }
+
+  /*
+   * 浮层用 `--surface-raised`（比容器亮一档）而不是 `--panel`：
+   * 弹窗与背后容器同色时，用户只能靠边框分出「这是一层新的东西」——
+   * 在低亮屏上那圈 1px 边框几乎看不见（2026-11 操作者截图指出「弹窗与底层无深度差」）。
+   */
+  .u-modal {
+    width: min(560px, 100%);
+    max-height: 86vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface-raised);
+    border: 1px solid var(--line2);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-modal);
+    min-height: 0;
+    min-width: 0;
+  }
+
+  /*
+   * 尺寸档：只改**宽度上限**，不动高度。
+   *
+   * 高度统一交给 `max-height: 86vh` + 「只让正文滚」这一条（见 `.u-modal__body`）：
+   * 写成各自的高度值就会让「切换内容时高度跟着内容跳」重现——旧实现只写
+   * `max-height: 86vh` 而没有 `height` 时实测抖 300px（1440×900，两个设置分区
+   * 从 814 掉到 514）。现在的写法高度由内容决定但**上限恒定**，而正文是唯一滚区，
+   * 于是每一屏都恰好铺满可用高度，不再跟着内容缩。
+   */
+  .u-modal--md {
+    width: min(760px, 100%);
+  }
+
+  .u-modal--lg {
+    width: min(1000px, 100%);
+  }
+
+  .u-modal--xl {
+    width: min(1400px, 100%);
+    /* 大弹窗给固定高度（不是 max-height）：它要装左导航 + 长表单，
+       高度跟着内容变会让切分区时整块面板跳上跳下。 */
+    height: 86vh;
+    max-height: 86vh;
+  }
+
+  .u-modal__head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border-bottom: 1px solid var(--line);
+    font-family: var(--font-mono);
+    font-size: var(--fs-115);
+    color: var(--bright);
+    flex: none;
+    min-width: 0;
+  }
+
+  .u-modal__title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .u-modal__grow {
+    flex: 1;
+  }
+
+  /*
+   * 头部关闭按钮：24×24 的可点区（实测修前 17×18）。
+   * 它是弹窗里唯一的纯图标出口（另一条是 Esc），太小就只能靠精准瞄准。
+   */
+  .u-modal__x {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    color: var(--text-faint);
+    border-radius: var(--radius-sm);
+    line-height: 1;
+  }
+
+  .u-modal__x:hover {
+    color: var(--text);
+    background: var(--panel-2);
+  }
+
+  /*
+   * **唯一滚动区**。`min-height: 0` 不可省：flex 子项默认 `min-height: auto`
+   * 会被内容撑高，于是它根本不滚、弹窗再溢出（旧树三次掉进这同一坑）。
+   * 与 `.u-modal { min-height: 0 }`、`.u-modal__foot { flex: none }` 三条互相依赖。
+   */
+  .u-modal__body {
+    padding: var(--sp-3);
+    overflow: auto;
+    min-height: 0;
+    flex: 1;
+  }
+
+  /* 大弹窗里的正文自己管内边距（它是一整块布局，再套一层 padding 会算错宽度） */
+  .u-modal--xl .u-modal__body {
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .u-modal__body > .f-set__layout {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .u-modal__foot {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border-top: 1px solid var(--line);
+    flex: none;
+  }
+}

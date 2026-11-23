@@ -1,0 +1,24 @@
+# cargo audit 的显式豁免（`cargo audit` 会读这个文件）
+#
+# 规则：**只豁免 unmaintained 类，永不豁免 vulnerability**。
+# 每一条都必须写明「为什么它到不了生产路径」——写不出这个理由的，就不该豁免。
+#
+# 判据：`frontend/gates/archAcyclic` 那套思路在这里同样适用——豁免清单也是
+# 「同一事实只许一处实现」的载体，别在别处再抄一份理由。
+
+[advisories]
+# 这些 crate 只由 `rfd`（系统文件对话框）在 **Linux** 上引入：
+# app → rfd → zbus → zbus_names / zvariant / zvariant_derive。
+# 本仓是 Windows 单平台服务（README 第一行、CONFIGURATION §8 都写明），
+# 这条链路在构建与运行期都不会被链接，因此 unmaintained 告警到不了生产路径。
+# 若将来要支持 Linux，先重新评估这一条（`cargo tree --target x86_64-unknown-linux-gnu`）。
+ignore = [
+  "RUSTSEC-2026-0371", # zbus_names unmaintained（rfd → zbus，Linux 专用）
+  "RUSTSEC-2026-0370", # zvariant unmaintained（同上）
+  "RUSTSEC-2026-0372", # zvariant_derive unmaintained（同上）
+  # gcc 是 **build-dependency**：`get_if_addrs-sys` 用它编译一小段 C（网卡枚举）。
+  # 它只在构建期存在、不进入 `coder.exe` 的链接产物，且本项目只编译 Rust 侧 C 代码，
+  # 不接受外部输入。`unmaintained` 的风险面是「发现漏洞后无人修」，而这段 C 的输入面
+  # 是编译期的固定源码，不是运行期数据。
+  "RUSTSEC-2025-0121", # gcc unmaintained（get_if_addrs-sys 的 build-dependency）
+]

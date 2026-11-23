@@ -1,0 +1,76 @@
+# 文档索引
+
+本目录是**面向人**的文档。另有几处文档资产分工不同，别混用：
+
+| 位置 | 定位 | 写法要求 |
+| --- | --- | --- |
+| `docs/`（本目录） | 解释「为什么这样设计」「怎么配」，给人读 | 设计决策 + 契约，可较长 |
+| [`../CHANGELOG.md`](../CHANGELOG.md) | 面向使用者的**发版记录** | 只写用户能感知的事；重构细节看 git 历史 |
+| `AGENTS.md` + `.coder/rules/` | 工作区**硬约束**，每轮无条件生效 | 祈使句，可判定「做到没有」 |
+| `.coder/memory/` | 跨会话的**事实缓存**（端口、路径、常量、踩过的坑） | 「适用条件 + 结论」；**内容不进提示词**，按需 `read_file` |
+
+三层载体的分工（谁压谁、各写什么）见 [`.coder/rules/规则与记忆时效性.md`](../.coder/rules/规则与记忆时效性.md) 的
+「三层载体的分工」表；规则每轮注入。
+
+同一事实只保留一个权威位置。`docs/` 与 `.coder/memory/` 重叠时：
+**会随改动漂移的具体值**（端点键名、常量数值、测试用例数、界面入口）以记忆/代码为准，
+`docs/` 只留设计意图并指过去；反之，面向用户的完整能力说明以 `docs/CONFIGURATION.md` 为准。
+
+## 按问题找文档
+
+- 想知道**能配什么、怎么配** → [`CONFIGURATION.md`](./CONFIGURATION.md)（唯一入口，按 § 分主题）
+- 想知道**代码怎么分层、一次任务怎么跑完、该往哪改** → [`DESIGN-architecture.md`](./DESIGN-architecture.md)（**改代码前先读这篇**）
+- 想改**主 agent 的 system** → `CONFIGURATION.md` §2.9 + [`DESIGN-system-instruction.md`](./DESIGN-system-instruction.md)
+- 想知道**命令机制（`/命令名` / `use_command`）** → `CONFIGURATION.md` §5.5 + [`DESIGN-commands.md`](./DESIGN-commands.md)
+- 想知道**持久目标 `/goal`** → `CONFIGURATION.md` §2.15 + [`DESIGN-goal.md`](./DESIGN-goal.md)
+- 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
+- 想把文档里的 Markdown 表格转成 CSV → [`USAGE-mdtable.md`](./USAGE-mdtable.md)（`cargo build -p mdtable` 产出 `mdtable.exe`）
+- 想看某块**为什么这么设计** → 下表里对应那篇 `DESIGN-*.md`
+
+## 设计文档一览
+
+每篇都必须在这里登记一行，并写明它是**现状描述**还是**设计依据**。
+`frontend/gates/architectureDoc.test.mjs` 把守「新写的 DESIGN 必须登记」与「表里无死链」。
+
+| 文件 | 讲什么 | 定位 |
+| --- | --- | --- |
+| `DESIGN-architecture.md` | **架构总览**：分层与职责边界、一次任务从提交到收尾的完整链路、事件契约、启动与四个常驻任务、扩展点落点表、三条不变式 | 现状描述 |
+| `DESIGN-system-instruction.md` | 系统指令架构：三类内容的放置判据（常驻 role + 精简纪律 + 机制事实 + env / 预设只换 role / 按需技能）、模板与变量、角色来源四级优先级、预览端点 | 现状描述 |
+| `DESIGN-commands.md` | 命令机制：为什么与技能分开、`when` 触发条件、人机双入口共用一份定义、同名时技能优先、`external` 闸门 | 现状描述 |
+| `DESIGN-goal.md` | 持久目标：目标是服务端事实、续跑挂在 run 终态之后、停止=暂停、预算记账口径、三个模型工具与用户命令共用状态机、启动恢复、边界 | 现状描述 |
+| `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置的**决策依据**（为什么单维度等级、为什么不发预算、为什么按用途分解析链） | 现状描述 |
+| `DESIGN-task-persistence.md` | 任务与 SSE 连接解耦、F5 不杀任务、事件日志持久化 | 现状描述 |
+| `DESIGN-frontend-foreground.md` | 页面可见性判定、三条回前台对齐路径、seq 比对发现静默失效、重启窗口横幅自愈、后台完成提醒 | 现状描述 |
+| `DESIGN-right-panel.md` | 右栏三块读数（待办 / Git / 运行）：为什么工作面在前、待办为什么落表、git 读数为什么在后端、上游重试横幅的归约级修法 | 现状描述 |
+| `DESIGN-dynamic-mcp-plugin-lifecycle.md` | 工具 schema 缓存与 MCP/插件运行期启停 | 现状描述 |
+| `DESIGN-prompt-modularization.md` | system 骨架化：七标签骨架 + 内置文档下沉的判据（哪些内容该常驻、哪些该下沉） | 现状描述（骨架与判据）；实施过程记录在 §8.1 |
+| `DESIGN-prompt-docs-format.md` | 释放文档的物理布局与文件格式：为什么只释放到 `<数据目录>/docs/`、YAML frontmatter `description` 约定、`coder-` 前缀与启动覆盖语义 | 现状描述 |
+| `DESIGN-prompt-injection-extract.md` | 规则与记忆的注入提取：frontmatter 键、四档短路判定、`render_for_prompt` 的实际拼装顺序与行形态、上限与静默淘汰 | 现状描述 |
+| `DESIGN-codex-parity.md` | codex 对标矩阵：12 个机制的差距分析与落点、两条「明确不做」的理由 | 设计依据 |
+
+## 命名约定
+
+- `CONFIGURATION.md` / `PLUGIN-API.md` / `USAGE-mdtable.md`：面向使用者的说明书，前缀表达读者意图。
+- `DESIGN-<主题>.md`：设计记录。新写的设计文档必须带 `DESIGN-` 前缀，并在上表登记一行。
+
+**不要为了「名字整齐」重命名既有文件**：文件名与 § 号是交叉引用锚点——
+`AGENTS.md`、`.coder/rules/`、`.coder/memory/`、`crates/app/src/routes/mod.rs` 的注释，
+以及 `frontend/gates/uiCopy.test.mjs` 里写死的 `../../docs/CONFIGURATION.md` 路径都按字面寻址。
+改名会让这些引用静默失效，而断言存在性的测试不一定变红。
+
+## 三篇的分工边界（避免重复表述）
+
+- **`README.md`「目录结构」** —— 回答「**东西在哪**」：文件/目录的清单与一句话说明。
+- **`DESIGN-architecture.md`** —— 回答「**为什么这么切、运行时怎么连起来、该往哪改**」。
+- **`CONFIGURATION.md`** —— 回答「**用户能配什么**」。
+
+新增模块时改 `README.md` 的清单；改变模块间的契约或顺序时改 `DESIGN-architecture.md`。
+
+## 改代码时的文档同步义务
+
+以下位置由**测试**钉住，改了对应行为而没改文档，门禁会红：
+
+- `frontend/gates/uiCopy.test.mjs`：`CONFIGURATION.md` §1.5 必须写明「工作目录不是沙箱」与「唯一的安全措施是访问口令」。
+
+其余无门禁的事实（端口、端点、常量、界面入口）靠自觉：改动后在本目录与 `.coder/rules/`、
+`.coder/memory/` 内**检索旧值字面量**并同步，见 `.coder/rules/规则与记忆时效性.md`。

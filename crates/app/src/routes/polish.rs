@@ -1,0 +1,96 @@
+//! 指令优化端点：`POST /api/sessions/:id/polish`。
+//!
+//! 语义是「一次性改写」而不是「发一条消息」：不建 run、不写消息、不推进目标。
+//! 因此它**不需要**排队、不需要忙态判据，也不需要与 `runs` 的活跃位打交道——
+//! 会话正在跑的时候用户也能先把自己的下一句话改好。
+//!
+//! 上限与错误分档都在 [`crate::polish`] 里；本文件只做「HTTP 形状 → 领域调用 → 状态码」。
+
+use super::*;
+
+#[derive(Deserialize)]
+pub(in crate::routes) struct PolishReq {
+    /// 输入框里的草稿（原样提交，不做前端截断——截断会在用户不知情时改掉他的字）。
+    #[serde(default)]
+    pub(in crate::routes) instruction: String,
+}
+
+/// `POST /api/sessions/:id/polish` → `{ "instruction": "…", "has_context": true, "via_tool": true }`
+///
+/// 错误分档（客户端据此决定是「改输入」还是「稍后重试」）：
+/// - 400：指令为空 / 超长、未配置可用模型——用户能自己处理；
+/// - 404：会话不存在；
+/// - 504：超过 [`crate::polish::POLISH_DEADLINE_SECS`] 硬时限——上游慢，**不是**服务挂了；
+/// - 502：上游调用失败（有正文原因，可重试）。
+///
+/// 为什么 504 要从 502 里拆出来：旧实现把所有失败都归 502，而前端的 `describeError`
+/// 对 `kind === 'transport'` 统一说「连不上后端」。超时那条路径在旧实现里根本到不了
+/// 502（它先被客户端的 180s 掉完），用户于是把「上游模型响应慢」读成「本地服务挂了」，
+/// 并去做完全不对症的自救（重启服务 / 检查端口）。状态码分开后文案能分开。
+pub(in crate::routes) async fn polish_instruction(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PolishReq>,
+) -> Response {
+    // 读库与拼上下文（两次 SQLite 查询）挪到**阻塞线程池**：`Db` 是单连接 `Mutex`，
+    // 在 async worker 上持它跑大查询会顶住同进程里所有其他 DB 操作（流式落库、
+    // 事件重放）。与 `Db::maintain_storage` 同一取向（见 `.coder/rules/7x24服务器标准.md`）。
+    let sid = id.clone();
+    let instruction = req.instruction;
+    let outcome = {
+        // 线程池里那份是**副本**（`Arc` 不 `Copy`，move 后外层就没了）；
+        // `finish` 仍用原的一份——它只读 `http` 客户端。
+        let block_state = state.clone();
+        let blocking = tokio::task::spawn_blocking(move || {
+            crate::polish::prepare(&block_state, &sid, &instruction)
+        });
+        // `spawn_blocking` 的 JoinError = 阻塞线程 panic。它必须是一种**可观测的失败**，
+        // 不得 `let _ =` 吞掉（那等于「这一轮实际没做却报了完成」）。
+        match blocking.await {
+            Ok(prepared) => match prepared {
+                Ok(p) => {
+                    crate::polish::finish(
+                        &state,
+                        p,
+                        std::time::Duration::from_secs(crate::polish::POLISH_DEADLINE_SECS),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(anyhow::anyhow!("优化任务在线程池里崩溃，本次未能执行：{e}")),
+        }
+    };
+    match outcome {
+        Ok(v) => Json(serde_json::json!({
+            "instruction": v.instruction,
+            "has_context": v.has_context,
+            "via_tool": v.via_tool,
+        }))
+        .into_response(),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("会话不存在") {
+                error_response(StatusCode::NOT_FOUND, msg)
+            } else if msg.contains("指令为空")
+                || msg.contains("指令过长")
+                || msg.contains("未配置可用")
+            {
+                bad_request(msg)
+            } else if msg.contains("本次优化超时") {
+                // 504：上游慢。与 502 分档是为了让前端能说清「这不是连不上后端」。
+                error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    crate::text::truncate_chars(&msg, 500),
+                )
+            } else {
+                // 上游失败的原文对用户有用（限流 / 余额 / 401 各要不同处理），
+                // 但**不能**无限长：截断后再回，避免把整段上游 HTML 错误页塞进响应。
+                error_response(
+                    StatusCode::BAD_GATEWAY,
+                    crate::text::truncate_chars(&format!("指令优化失败：{msg}"), 500),
+                )
+            }
+        }
+    }
+}

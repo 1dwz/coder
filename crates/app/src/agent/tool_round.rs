@@ -1,0 +1,290 @@
+//! 一轮工具的完整闭环（`execute_tool_round`）：广播 BlockStart → 顺序执行 → 落库回填
+//!
+//! 三段之间单向引用（主循环 → 工具轮 / 流式），因此只有被调方 `pub(super)`；
+//! 对 `mod.rs` 的依赖走 `use super::*`。
+
+use super::*;
+use crate::llm::ChatMessage;
+use crate::runs::RunSink;
+use crate::state::SharedState;
+
+/// 执行一轮工具调用（阶段一广播 → 阶段二顺序执行 → 阶段三落盘回填）。
+///
+/// 从 `run_exec` 抽出：这是「一轮工具」的完整闭环（约 280 行），与 LLM 轮次循环
+/// 是**两层不同的逻辑**——前者关心模型说了什么、要不要继续，后者关心工具怎么跑、
+/// 结果怎么落库。混在一起时 `run_exec` 的轮次主线被工具细节湮没。
+///
+/// 返回 `false` = 广播失败（DB 故障），调用方应以 error 收尾。
+// 参数是「一轮工具所需的全部上下文」；抽成结构体只会把同一批借用再包一层，调用点更冗长。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_tool_round(
+    state: &SharedState,
+    session_id: &str,
+    cwd: &str,
+    sink: &RunSink,
+    calls: &[crate::llm::ToolCall],
+    vision: bool,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) -> bool {
+    // 归属信息：后台任务（`run_background`）据此记住自己属于哪个会话，
+    // 结束时才能把结果送回正确的会话、删会话时才能判断哪些进程是它的。
+    // 与 `with_cancel` 同属带外上下文——两者都从 sink / 调用参数就地取，不额外查库。
+    let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
+        .with_cancel(sink.cancel_receiver())
+        .with_owner(session_id, sink.run_id());
+    // 技能作用域：与下发侧、上下文段**同一个判据**（`skills::resolve_scope`）。
+    // 执行期必须再算一次而不是信任下发侧：`use_skill` 的名字由模型给出，
+    // 而作用域可能在任务中途被用户改（设置页 `skills_dir`）。这里算出的集合既是「能读到的技能」
+    // 也是拒绝文案里列出的「可用技能」——两处同源，才不会出现「提示里列了它、调用却说没有」。
+    let skill_scope = crate::skills::resolve_scope(&state.db, cwd, Some(session_id));
+    let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
+    for call in calls {
+        let args: serde_json::Value =
+            serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::json!({}));
+        // 规范名只算一次：`view`（展示器键）与 `presentation`（卡片形态）都从它出发。
+        // 各算一次就会在容错规则变化时出现「展示器键是新的、卡片还是旧的」。
+        let canonical = resolve_builtin_tool(&call.function.name)
+            .map(str::to_string)
+            .unwrap_or_else(|| normalize_fs_tool_name(&call.function.name));
+        // 工具开始**只发 typed 一条**（早先还同时发一条 `tool_start`，前端靠
+        // `claimKeyOf` 按 `call_id` 认领才不出两张卡；`data` 已含 `call_id`，见下）。
+        if !sink.emit(&ChatEvent::BlockStart {
+            block_id: tool_block_id(sink.run_id(), &call.id),
+            block_type: "tool".into(),
+            parent_id: None,
+            status: "running".into(),
+            // `run_id` 必须随块下发：工具块是**运行期唯一的渲染来源**（`App.jsx` 在
+            // `busy && blocks.length > 0` 时只渲染 blocks），而交互式工具卡片要拿它
+            // 去 `POST /api/runs/:id/answer`。缺了它，卡片就只能显示「无法提交」。
+            data: serde_json::json!({
+                "call_id": call.id,
+                "run_id": sink.run_id(),
+                "tool": call.function.name,
+                // 归一化后的工具名（**展示器键**）：模型会把 `read_file` 写成 `Read-File`，
+                // 执行期靠 `resolve_builtin_tool` / `normalize_fs_tool_name` 认出来，
+                // 展示期必须拿到**同一个结果**——客户端再自己归一化一遍就是第二份判据
+                // （两份会在新增工具/改容错规则时静默分叉）。历史路径的同名字段见
+                // `agent::message_view::RenderIntent::view`。
+                "view": canonical,
+                "args": args,
+                // 展示词汇（card 渲染意图）：卡片类型由工具语义决定，是宿主事实，
+                // 收敛到后端才不会让每个客户端各写一遍。见 `tools::presentation`。
+                "presentation": crate::tools::presentation::presentation_of(
+                    &canonical,
+                    &args,
+                    true,
+                ),
+            }),
+        }) {
+            return false; // DB 故障：以 error 收尾（非连接断开，任务不再被客户端影响）
+        }
+        prepared_args.push(args);
+    }
+
+    // 单条调用的门禁裁定（工作区只读回退）。
+    //
+    // 判据唯一实现在 [`crate::pipeline::Pipeline`]：装配期 `apply_pipeline` 与这里
+    // 共用同一份逻辑。旧版把两处各写一份（这里一个闭包、装配期两个函数），
+    // 曾导致执行期漏掉拦截——「闸门拦了却依然能跑」。
+    //
+    // 两个名字都问一次：
+    // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
+    // - 原始名：MCP 的分发按原始全名精确路由。
+    let pipeline = crate::pipeline::Pipeline::new(cwd);
+    let verdict = |tool_name: &str| -> Option<String> {
+        let canonical = resolve_builtin_tool(tool_name)
+            .map(str::to_string)
+            .unwrap_or_else(|| normalize_fs_tool_name(tool_name));
+        pipeline.check(&canonical, tool_name).reason
+    };
+
+    // 阶段二：普通工具顺序执行。
+    //
+    // results/elapsed 按原始下标回填，最终按 calls 顺序统一入库，保证 DB 顺序确定。
+    let mut results: Vec<Option<serde_json::Value>> = vec![None; calls.len()];
+    let mut elapsed: Vec<u64> = vec![0; calls.len()];
+    // 提问时限（本轮所有工具调用共用）：按设置项 `ask_timeout_secs` 解析，
+    // 唯一实现在 `ask::setting_ask_timeout`。
+    //
+    // **在循环外算一次**：设置读取是一次 DB 查询，而工具轮内可能有多条调用；放在循环里
+    // 会让每条调用都查一遍库（本文件开头的注释说的就是「每工具轮读一次」）。
+    let ask_timeout = crate::ask::setting_ask_timeout(&state.db);
+    for (i, call) in calls.iter().enumerate() {
+        // 协作式取消：同一轮可能有多条工具调用，每执行前检查一次。
+        // 否则模型一轮发 N 条长命令时，Stop 要等到全部跑完（可达数分钟）才生效。
+        if sink.cancelled() {
+            tracing::info!(run = %sink.run_id(), "任务被取消，跳过剩余工具调用（第 {i}/{} 条）", calls.len());
+            // 剩余工具留空结果占位，保持 calls ↔ results 配对，由下方统一回填
+            for slot in results.iter_mut().skip(i) {
+                if slot.is_none() {
+                    *slot = Some(serde_json::json!({
+                        "ok": false,
+                        "error": "任务已取消，该工具未执行",
+                    }));
+                }
+            }
+            break;
+        }
+        let tool_name = call.function.name.clone();
+        let args = prepared_args[i].clone();
+        // **第二道保险**（判据与下发侧同一函数）：工作区目录不存在时，写类与执行类一律拒绝。
+        // 受限工具本就不在下发的 `tools` 数组里，但模型仍可能幻觉出同名调用（或它的变形名，
+        // 如 `write-file`）。这里必须显式拒绝——否则会落到下面的正常分发路径去改本机文件 /
+        // 执行命令，那正是这道门禁要挡掉的东西。
+        if let Some(reason) = verdict(&tool_name) {
+            tracing::info!(
+                run = %sink.run_id(),
+                tool = %tool_name,
+                "工作区目录不存在（只读回退），拒绝执行写类工具"
+            );
+            results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
+            continue;
+        }
+        // 内置工具名容错匹配（模型常仿照命名幻觉出 use-skill 等），
+        // use_skill 为内置工具（读取技能文档），其余走内置工具集分发
+        let started = std::time::Instant::now();
+        // 工具执行必须与取消信号竞速。**这是「停止按钮无效」的核心修复**：
+        // 循环顶部（上面那条 `sink.cancelled()`）只在进入工具**之前**检查，
+        // 一旦进入工具的 `.await` 就没有第二次机会——长时工具（wait_task 上限
+        // 24 小时、run_command 上限 5 分钟）会让 run 一直卡在工具里，
+        // 用户点停止后信号已发出却无人接收。
+        //
+        // 取消即 drop 工具 future：
+        // - `run_command` 设了 `kill_on_drop(true)`，其子进程会随之被杀（无泄漏）；
+        // - `wait_task` 自身已感知取消并返回说明，不会走到这里被 drop；
+        // - 其余工具（读文件/编辑/MCP/插件）drop 只放弃等待，无副作用残留。
+        // 本调用的执行上下文（在工具轮共享的 `tool_ctx` 基础上补一层「这是哪一次调用」）。
+        //
+        // 为什么必须逐调用构造：`ask_user_question` 要把用户的回答投给**正在等待的那一次
+        // 工具调用**，而 `call_id` 是每次调用独有的（同一个 ctx 无法表达）。其余字段
+        // 原样继承，工具看到的行为与之前完全一致。
+        //
+        let call_ctx = tool_ctx
+            .clone()
+            .with_ask(crate::ask::AskHandle {
+                registry: std::sync::Arc::clone(state.tools.ask_registry()),
+                run_id: sink.run_id().to_string(),
+                call_id: call.id.clone(),
+            })
+            // 提问时限用本轮开头算好的那个（`ask_timeout`）：`ask::execute` 只读 `ctx` 里的值。
+            .with_ask_timeout(ask_timeout);
+        let result = tokio::select! {
+            biased;
+            _ = sink.cancelled_changed() => {
+                tracing::info!(
+                    run = %sink.run_id(),
+                    tool = %tool_name,
+                    "任务被取消，中断正在执行的工具调用（第 {i}/{} 条）",
+                    calls.len()
+                );
+                Err("任务已取消，该工具执行被中断".to_string())
+            }
+            r = async {
+                match resolve_builtin_tool(&tool_name) {
+                    Some("use_skill") => Ok(serde_json::to_value(
+                        crate::skills::execute_use_skill(&skill_scope, &args),
+                    )
+                    .unwrap_or_default()),
+                    // 命令：作用域按**本轮实际运行形态**现算（与下发侧、上下文段同一判据
+                    // `commands::available`）——任务中途用户可能改了项目级命令定义。
+                    Some(name) if name == crate::commands::TOOL_NAME => Ok(serde_json::to_value(
+                        crate::commands::execute(cwd, &args),
+                    )
+                    .unwrap_or_default()),
+                    Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, cwd, &args).await),
+                    Some(name) if name == crate::todo::TOOL_NAME => {
+                        // 校验 + **落一份到 `session_todos`**（右栏「待办」块的数据源）。
+                        // 为什么不在读侧去捞 messages：压缩会把较早的工具行藏起来，
+                        // 且 messages 没有 run_id，判不出「这份清单属于哪次任务」。
+                        Ok(crate::todo::execute_and_persist(
+                            &state.db,
+                            session_id,
+                            sink.run_id(),
+                            &args,
+                        ))
+                    }
+                    Some(name) if name == crate::finish::TOOL_NAME => {
+                        let result = crate::finish::execute(&args);
+                        // 任务真的结束了（`finish_task` 成功）：弹一条 **Windows 原生通知**。
+                        //
+                        // 为什么在这里而不是前端：网页的 `Notification` API 在 WebView2 里不可靠，
+                        // 且点击回调 `window.focus()` 拿不到另一个应用的窗口；而人切走的那一刻
+                        // 页面很可能已被节流/挂起——发通知这件事不该依赖网页活着。
+                        //
+                        // 为什么**不**在这里判断「人在不在前台」：服务端不知道（客户端可能在任意
+                        // 一个浏览器里）。那个判断归前端：它在可见且有焦点时不调本接口。
+                        // 目标仍会续跑时**不弹**：中间轮的 finish_task 只是「这一轮结束」，
+                        // 不是任务完成。真正结束的那一轮（目标 complete/paused/blocked）
+                        // 会照常通知。判据与续跑判定同源（`goal::engine::will_continue`）。
+                        if result["ok"] == serde_json::Value::Bool(true)
+                            && !crate::goal::engine::will_continue(&state.db, session_id)
+                        {
+                            let title = state
+                                .db
+                                .get_session(session_id)
+                                .ok()
+                                .flatten()
+                                .map(|s| s.title)
+                                .unwrap_or_default();
+                            crate::toast::notify_run_end(
+                                &state.db,
+                                result["status"].as_str().unwrap_or("done"),
+                                Some(&title),
+                            );
+                        }
+                        Ok(result)
+                    }
+                    // 目标工具：`get_goal` / `create_goal` / `update_goal`。
+                    //
+                    // 执行体需要 `SharedState`（读库、取设置上限）与 `sink`（把状态变化推给
+                    // 前端）。目标工具**不进** `MUTATING_TOOLS`：
+                    // 它们不改工作区，工作区只读时仍应允许模型报告/完成目标。
+                    Some(name) if crate::goal::tool::tool_names().contains(&name) => Ok(
+                        crate::goal::tool::execute(state, session_id, sink, name, &args),
+                    ),
+                    _ => {
+                        // 外部工具按命名空间前缀归属：插件全名 `ex__<plugin>__<tool>`、
+                        // MCP 全名 `mcp__<server>__<tool>`，二者互不重叠（否则同名插件与
+                        // MCP server 会撞出重复工具名，上游以 400 拒收）。
+                        // 先按插件已声明的完整名匹配（ex__），未命中再看 MCP（mcp__）；
+                        // 都不匹配时归一化内置 fs/shell 工具名（模型常幻觉出 read-file /
+                        // Read_File 等变体，直接透传会得到无信息的「未知工具」）。
+                        if state.plugins.owns_tool(&tool_name).await {
+                            match state
+                                .plugins
+                                .call_by_full_name(&tool_name, &args, session_id, cwd)
+                                .await
+                            {
+                                Some(v) => Ok(v),
+                                None => Ok(serde_json::json!({
+                                    "ok": false,
+                                    "error": "插件工具已声明但当前调用路由失败",
+                                    "plugin_tool": tool_name,
+                                })),
+                            }
+                        } else {
+                            match state.mcp.call_by_full_name(cwd, &tool_name, &args).await {
+                                Some(v) => Ok(strip_images_if_no_vision(v, vision)),
+                                None => {
+                                    let resolved = normalize_fs_tool_name(&tool_name);
+                                    Ok(state.tools.execute(&resolved, args, &call_ctx).await)
+                                }
+                            }
+                        }
+                    }
+                }
+            } => r,
+        };
+        elapsed[i] = started.elapsed().as_millis() as u64;
+        results[i] = Some(
+            result.unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()})),
+        );
+    }
+    if !persist_tool_results(
+        state, session_id, sink, calls, &results, &elapsed, messages, msg_ids,
+    ) {
+        return false; // DB 故障：以 error 收尾
+    }
+    true
+}

@@ -1,0 +1,350 @@
+//! 设置模型层：多模型配置 + **模型用途解析**。
+//!
+//! 存储于 settings 表：`llm_models`（JSON 数组）+ `llm_active`（默认模型名）。
+//! 早先还能从旧的单模型键（`llm_base_url` / `llm_api_key` / `llm_model`）合成，
+//! 已于 2026-10-29 删除：本机库的 `llm_models` 一直存在，那条兜底分支从未被走到过
+//! （单人使用、未分发，不存在“旧库只剩单模型字段”的情形）。
+//!
+//! # 模型「用途」（本模块的核心概念）
+//!
+//! 同一个模型库会被**多个用途**使用，每个用途有自己的解析链，全部收敛在
+//! [`resolve_model`] 一个函数里（每个用途一条显式链条，不散落在调用点）：
+//!
+//! - [`Purpose::Chat`]（主对话）：会话级指定 → 默认模型 → 首个可用模型。
+//!
+//! # 两条宽容原则（与 `tool_policy` 同口径）
+//!
+//! 1. **解析不抛错**：候选模型不存在（被删/改名）或未启用（Base URL 为空）时**跳过并记 problem**，
+//!    继续下一层；链条走完都没有就回落到首个可用模型。绝不因为一处配置失效就让整个 LLM 不可用。
+//! 2. **失效必须可见**：每个 problem 都会随 [`Resolution::problems`] 带到 `GET /api/settings`，
+//!    界面得以显示「这条绑定没生效」。静默回落正是「我明明配了却没生效」的成因。
+
+use serde::{Deserialize, Serialize};
+
+use crate::db::Db;
+
+/// `settings` 表里「值是 JSON 数组」的键的统一读法。
+///
+/// 唯一目的是把「读库失败」与「没有值/值已损坏」分开：前者必须上抛，否则消费方的
+/// 「读→改→写回整份」会把库里真实那批数据覆盖掉（详见 `kv.rs` 模块文档）。
+/// 置顶 / 别名 / 书签三个消费方必须同源。
+pub mod kv;
+
+/// 一个模型配置。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ModelCfg {
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+    /// 上下文窗口（tokens），0 = 未设置（不做历史裁剪）
+    #[serde(default)]
+    pub context_window: u64,
+    /// 最大输出 tokens，0 = 未设置（不传给上游）
+    #[serde(default)]
+    pub max_tokens: u64,
+    /// 模型是否支持图片输入
+    #[serde(default)]
+    pub vision: bool,
+    /// 思考等级：**空串（默认）= 不指定**（不发送任何思考参数，跟随上游默认）；
+    /// 否则为 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` 之一。
+    ///
+    /// 等级是**单一维度**（`off` 就是最低那一档），不是旧实现的「开关 + 等级」两个字段：
+    /// 两个字段天然产生「等级有值但开关是 off」这种必须靠约定排除的组合，也无法表达
+    /// 「这个模型不支持 xhigh」这类能力信息。归一为发送计划的唯一实现在 [`crate::thinking::plan`]。
+    #[serde(default)]
+    pub thinking_level: String,
+    /// 该模型支持的思考等级：逗号分隔的 `等级` 或 `等级=上游取值`，`-` 表示不支持该等级。
+    ///
+    /// 留空 = 未声明 = 默认支持除 `xhigh` / `max` 外的全部等级；非空即白名单。
+    /// 语法与语义见 [`crate::thinking::capability`]。
+    #[serde(default)]
+    pub thinking_map: String,
+    /// 思考参数的发送格式：`auto`（按 `base_url` 与模型 id 探测）或
+    /// [`crate::thinking::Format`] 的取值之一。字段名发错不会被上游报错，只会被静默忽略。
+    #[serde(default)]
+    pub thinking_format: String,
+    /// 是否发送 `reasoning_effort`：`auto`（探测）/ `on` / `off`。
+    #[serde(default)]
+    pub effort_mode: String,
+}
+
+impl ModelCfg {
+    /// 归一化手改/历史数据里的取值：未知思考字段一律回落「未指定」（宽容，不报错）。
+    ///
+    /// 宽容而不是报错：这些字段只影响请求体的可选项，写错了不该让整个模型不可用
+    /// （与 [`resolve_model`] 的跳过策略同一考虑）。
+    fn normalize(&mut self) {
+        self.name = self.name.trim().to_string();
+        self.thinking_level = crate::thinking::Level::parse(&self.thinking_level)
+            .map(|l| l.as_str().to_string())
+            .unwrap_or_default();
+        self.thinking_map = crate::thinking::normalize_map_spec(&self.thinking_map);
+        self.thinking_format = crate::thinking::Format::parse(&self.thinking_format)
+            .map(|f| f.as_str().to_string())
+            .unwrap_or_else(|| crate::thinking::Format::Auto.as_str().to_string());
+        self.effort_mode = crate::thinking::normalize_effort_mode(&self.effort_mode);
+    }
+
+    /// 由本模型配置算出思考发送计划（等级 / 格式 / effort 的映射规则全在 [`crate::thinking`]）。
+    ///
+    /// 为什么放在这里而不是 `thinking::Plan::from_model`：后者会让 `thinking` 反向依赖
+    /// `settings` 的 `ModelCfg`，而两者本就互引成环（`normalize` 又要调 `thinking` 的解析器）。
+    /// 类型属于 settings、规则属于 thinking，所以方向只能是 settings → thinking。
+    pub fn thinking_plan(&self) -> crate::thinking::Plan {
+        crate::thinking::plan(
+            &self.thinking_level,
+            &self.thinking_map,
+            &self.thinking_format,
+            &self.effort_mode,
+            &self.base_url,
+            &self.model,
+        )
+    }
+
+    /// 该模型是否可用于调用：Base URL 为空视作未配置（不参与调用）。
+    pub fn is_usable(&self) -> bool {
+        !self.base_url.trim().is_empty()
+    }
+
+    /// 投影出提示词用的**自述事实**（见 [`ModelIdentity`]）。
+    ///
+    /// **纯投影**：只 `trim`，不做任何展示决策（「上游 id 与配置名相同就不写」那类判断属于渲染侧，
+    /// 见 [`crate::prompt_render::env_text`]）。
+    pub fn identity(&self) -> ModelIdentity {
+        ModelIdentity {
+            name: self.name.trim().to_string(),
+            upstream: self.model.trim().to_string(),
+            vision: self.vision,
+        }
+    }
+}
+
+/// 模型**自述事实**：这一轮用的模型在系统提示词里怎么称呼、能不能读图。
+///
+/// 它是 [`ModelCfg`] 的**投影**，不是新的事实来源：取值只有一个出处——当前 run 解析出的那份配置
+/// （[`resolve_model`]）。渲染期**不再**查库、不再解析一次模型，因此「系统提示词说的模型」与
+/// 「实际请求用的模型 / `read_file` 实际采用的图片能力」不可能分叉。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelIdentity {
+    /// 配置名（设置页模型列表里显示的名字），已 `trim`。
+    pub name: String,
+    /// 上游请求体 `model` 字段的取值，已 `trim`；空串 = 未填。
+    pub upstream: String,
+    /// 是否支持图片输入（与 `read_file` 图片分支同源，经 `tools::ToolContext::vision` 传入）。
+    pub vision: bool,
+}
+
+/// 模型用途（一个用途 = 一条解析链）。
+#[derive(Debug, Clone, Copy)]
+pub enum Purpose<'a> {
+    /// 主对话。`session_id` 为 `None` 时等价于「纯默认模型」。
+    Chat { session_id: Option<&'a str> },
+}
+
+/// 生效值来自哪一层（界面据此显示「→ X（来自默认）」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    /// 该会话显式指定（`session_models`）。
+    SessionOverride,
+    /// 默认模型（`llm_active`）。
+    Default,
+    /// 未配置默认模型时取到的首个可用模型。
+    FirstAvailable,
+}
+
+/// 一次解析的结果。
+#[derive(Debug, Clone)]
+pub struct Resolution {
+    /// 最终生效的模型；`None` = 没有任何可用模型（mock 模式）。
+    pub model: Option<ModelCfg>,
+    /// 生效值来自哪一层；`None` 与 `model.is_none()` 同时出现。
+    pub source: Option<ModelSource>,
+    /// 链条上被跳过/未生效的绑定（已删或未启用的模型名），供界面如实展示。
+    pub problems: Vec<String>,
+}
+
+impl Resolution {
+    fn empty() -> Self {
+        Self {
+            model: None,
+            source: None,
+            problems: Vec::new(),
+        }
+    }
+}
+
+fn get(db: &Db, key: &str) -> String {
+    match db.get_setting(key) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(key, "读取设置失败: {e:#}");
+            String::new()
+        }
+    }
+}
+
+/// 读取全部模型配置（已归一化）。
+pub fn load_models(db: &Db) -> Vec<ModelCfg> {
+    let raw = get(db, "llm_models");
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<Vec<ModelCfg>>(&raw) {
+        Ok(mut models) => {
+            for model in &mut models {
+                model.normalize();
+            }
+            models
+        }
+        Err(e) => {
+            // 解析失败不能静默变成“没有模型”：那会让所有用途同时失效且无从归因。
+            tracing::warn!(error = %e, "llm_models 解析失败，按空模型库处理");
+            Vec::new()
+        }
+    }
+}
+
+/// 默认模型名（`llm_active`）。
+/// 当前默认模型名（`llm_active`）。读库失败时返回空串。
+///
+/// **只用于展示**。任何「据此决定要不要改写别的设置」的地方都必须用
+/// [`default_model_name_checked`]：读失败被压成空串，会让调用方把「读不到」
+/// 理解成「用户没设过」，进而把默认模型重置掉。
+pub fn default_model_name(db: &Db) -> String {
+    default_model_name_checked(db).unwrap_or_default()
+}
+
+/// 同 [`default_model_name`]，但把**读库失败**如实上抛。
+///
+/// 为什么需要（与 `settings/kv.rs` 是同一形态）：`routes/settings.rs::put_settings`
+/// 在只收到 `llm_models`（没收到 `llm_active`）时，用它判断「库里现有的默认模型还在不在
+/// 新列表里」。若读失败被压成空串，那个判断就得到「不在」，于是**默认模型被静默重置成
+/// 列表第一个**——与 2026-10-29 那次真实事故（改一个模型的字段，默认模型被换掉、
+/// 后续回合跑在另一个上游上、额度耗尽）完全同形，只是触发原因从「逻辑写错」变成
+/// 「一次瞬时读失败」。
+pub fn default_model_name_checked(db: &Db) -> anyhow::Result<String> {
+    Ok(match db.get_setting("llm_active")? {
+        Some(v) => v.trim().to_string(),
+        None => String::new(),
+    })
+}
+
+/// 按名字取模型（**不要求可用**，可用性判定交给调用方）。
+#[cfg(test)]
+pub fn model_by_name(db: &Db, name: &str) -> Option<ModelCfg> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    load_models(db).into_iter().find(|m| m.name == name)
+}
+
+/// 当前选中的模型（主对话、无会话上下文）；未设置时取第一个可用模型。
+#[cfg(test)]
+pub fn active_model(db: &Db) -> Option<ModelCfg> {
+    active_model_for_session(db, None)
+}
+
+/// 主对话用途的解析（保留旧签名，内部走统一的 [`resolve_model`]）。
+pub fn active_model_for_session(db: &Db, session_id: Option<&str>) -> Option<ModelCfg> {
+    resolve_model(db, Purpose::Chat { session_id }).model
+}
+
+/// 解析某个用途应当使用的模型（**唯一实现**，每条链条在此显式展开）。
+pub fn resolve_model(db: &Db, purpose: Purpose<'_>) -> Resolution {
+    let models = load_models(db);
+    if models.is_empty() {
+        return Resolution::empty();
+    }
+    let mut result = Resolution::empty();
+
+    // 依次尝试一个候选：能取到可用模型就定案，否则记一条 problem 继续下一层。
+    //
+    // 为什么「未启用的模型」也按未命中处理：Base URL 为空的模型本就不参与调用，
+    // 把它定为生效值只会让整条链失效（用户视角是「我配了却不生效」）；跳过它并如实
+    // 报一条 problem，才是「配置写错不该让功能整体失效」的应有行为。
+    let take = |name: &str, source: ModelSource, result: &mut Resolution| -> bool {
+        if name.trim().is_empty() {
+            return false;
+        }
+        match models.iter().find(|m| m.name == name.trim()) {
+            Some(m) if m.is_usable() => {
+                result.model = Some(m.clone());
+                result.source = Some(source);
+                true
+            }
+            Some(_) => {
+                result
+                    .problems
+                    .push(format!("{name} 已被停用（Base URL 为空），该绑定未生效"));
+                false
+            }
+            None => {
+                result
+                    .problems
+                    .push(format!("{name} 已不在模型列表中，该绑定未生效"));
+                false
+            }
+        }
+    };
+
+    match purpose {
+        Purpose::Chat { session_id } => {
+            // 会话级指定：失效（已删/改名/停用）时**跳过并继续**走默认层，与历史回落行为一致。
+            if let Some(name) = session_id.and_then(|sid| crate::session_models::get(db, sid)) {
+                take(&name, ModelSource::SessionOverride, &mut result);
+            }
+        }
+    }
+
+    if result.model.is_some() {
+        return result;
+    }
+
+    // ④ 默认模型 → ⑤ 首个可用模型
+    let default_name = default_model_name(db);
+    if !take(&default_name, ModelSource::Default, &mut result) {
+        if let Some(m) = models.iter().find(|m| m.is_usable()) {
+            result.model = Some(m.clone());
+            result.source = Some(ModelSource::FirstAvailable);
+        }
+    }
+    result
+}
+
+/// 保存：写 llm_models / llm_active。
+pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result<()> {
+    let models: Vec<ModelCfg> = models
+        .iter()
+        .cloned()
+        .map(|mut model| {
+            model.normalize();
+            model
+        })
+        .collect();
+    let active = active.trim();
+    db.set_setting("llm_models", &serde_json::to_string(&models)?)?;
+    db.set_setting("llm_active", active)?;
+    Ok(())
+}
+
+/// 模型库当前被哪些用途引用（界面用来提示「删了这个模型会影响谁」）。
+///
+/// 返回 `模型名 → 引用它的用途描述`（有序，便于展示与断言）。
+pub fn references(db: &Db) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let name = default_model_name(db);
+    if !name.trim().is_empty() {
+        out.entry(name).or_default().push("默认模型".to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

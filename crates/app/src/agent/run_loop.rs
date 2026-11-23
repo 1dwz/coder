@@ -1,0 +1,818 @@
+//! 轮次主循环（`run_exec`）：一轮 LLM 调用 → 判断该不该继续，含模型热切换、自动压缩、取消、补入输入、三种未完态处置、空轮与 finish 追问
+//!
+//! 三段之间单向引用（主循环 → 工具轮 / 流式），因此只有被调方 `pub(super)`；
+//! 对 `mod.rs` 的依赖走 `use super::*`。
+
+use super::stream_round::{stream_round, RoundOutcome};
+use super::tool_round::execute_tool_round;
+use super::*;
+use crate::context::CompactionConfig;
+use crate::db::NewMessage;
+use crate::llm::ChatMessage;
+use crate::runs::RunSink;
+use crate::state::SharedState;
+
+pub(super) async fn run_exec(
+    state: &SharedState,
+    session_id: &str,
+    user_content: &str,
+    sink: &RunSink,
+) -> Option<String> {
+    let session = match state.db.get_session(session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            let _ = sink.emit(&ChatEvent::error(format!("会话不存在: {session_id}")));
+            return None;
+        }
+        Err(e) => {
+            let _ = sink.emit(&ChatEvent::error(format!("读取会话失败: {e}")));
+            return None;
+        }
+    };
+    let cwd = session.cwd.clone();
+    // 工作区目录不存在 ⇒ 本轮只读（判据唯一实现见 [`crate::workspaces::dir_exists`]）。
+    // 任务创建后目录被删、排队中的任务、恢复的旧 run 都在这里兜住：只判创建时不够，
+    // 因为这些任务的相对路径基准已经失效，却仍握着写类工具——`write_file` 的
+    // `create_dir_all(parent)` 会把目录骨架静默重建出来。
+    let mut caps = CapabilitySnapshot::of(&cwd, state.mcp.revision());
+    if !caps.workspace_exists {
+        tracing::warn!(
+            session = %session_id,
+            cwd = %cwd,
+            "工作区目录不存在，本轮强制只读（写类工具既不下发也不执行）"
+        );
+    }
+
+    // **中断缺口落盘（入口处，先于任何 early-return）**：工具循环里 assistant(tool_calls)
+    // 先入库、tool 结果后入库，进程在两者之间被杀（本项目自迭代构建时看门狗重启正是这种
+    // 情形）会在 DB 留下「有调用无结果」缺口。
+    //
+    // 必须放在 `run_exec` 入口而非 `load_history` 之前——mock 分支（未配置 LLM）会在
+    // 历史重建前就 `return`，放在后面则该路径永远不落盘。
+    if let Err(e) = state
+        .db
+        .backfill_dangling_tool_results(session_id, "上次任务中断（进程重启/看门狗重启）")
+    {
+        // 补写失败不阻断本轮：内存自愈（heal_orphan_tool_calls）仍能修复本次序列，
+        // 只是缺口不会落盘成持久事实。告警便于排查 DB 故障。
+        tracing::warn!(session = %session_id, "中断缺口落盘失败（本轮仍由内存自愈兜底）: {e:#}");
+    }
+
+    // MCP / 插件：任务开始时只补连 **eager** 且此前失败的 server（`lazy` 是按需的，
+    // 不在这里连——它要等模型显式 `mcp_reconnect`，见 `McpManager::ensure_eager_connected`）。
+    //
+    // 传 `cwd` 而不是进程工作目录：项目级 `.coder/mcp.json` 与规则/记忆同口径，
+    // 按**本会话的工作目录**解析。它同时把这个工作区登记进 MCP 的根注册表（首次）。
+    state.mcp.ensure_eager_connected(&cwd).await;
+    state.plugins.ensure_all_connected().await;
+
+    // 未配置 LLM → mock 回复，保证开箱可跑
+    let llm_cfg = load_llm_config(state, session_id).await;
+    let Some((mut cfg, mut model_identity)) = llm_cfg else {
+        // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
+        // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
+        // （而真实请求里两者并不一致）。
+        let tools = collect_available_tool_names(state, &cwd, Some(session_id)).await;
+        let reply = format!(
+            "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
+            if tools.is_empty() {
+                "(无)".into()
+            } else {
+                tools.join(", ")
+            },
+        );
+        let _ = state
+            .db
+            .insert_message(session_id, NewMessage::assistant(&reply));
+        return Some(reply);
+    };
+    // 会话粘性：把会话 id 随每次 LLM 请求发给上游（`X-Session-Id`），让中转把本会话
+    // 固定路由到同一渠道——否则渠道漂移会让上游前缀缓存整段落空。会话 id 在 run 期间
+    // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
+    cfg.session_id = session_id.to_string();
+
+    // 本 run 的工具集：内置 + MCP + 插件 + 条件性内置（见 `build_tool_defs`）。
+    let mut schemas = build_round_tools(state, &cwd, Some(session_id)).await;
+
+    // 组装会话历史：[system, 历史压缩检查点(role=summary), 其余未被取代的消息]
+    //
+    // **替换语义**：`load_history` 只返回 `superseded_by IS NULL` 的行，所以被压缩过的历史
+    // 天然不会回到上下文——重启重建得到的正是 [摘要 + 保留尾部]，不会「全量旧消息 + 摘要」双重膨胀。
+    let history = match state.db.load_history(session_id) {
+        Ok(msgs) => msgs,
+        Err(e) => {
+            let _ = sink.emit(&ChatEvent::error(format!("读取历史失败: {e}")));
+            return None;
+        }
+    };
+    // 本会话的技能作用域：解析一次、全程复用（`/技能名` 注入与文件触发的技能注入都看它）。
+    let skill_scope = crate::skills::resolve_scope(&state.db, &cwd, Some(session_id));
+    // 本会话内**工具读写过的文件**（相对工作区、正斜杠）：规则 `globs` 档与文件触发的
+    // 技能注入共用它。首次在 system 装配时算一次，之后**每个轮边界重新取库重算**
+    // （判据见 `ContextHits`：拿旧切片重算等于永远判「没变」）。
+    let mut hits = ContextHits::compute(state, &cwd, session_id);
+    let (system_text, context_text) = build_system_prompt(
+        &cwd,
+        state,
+        Some(session_id),
+        Some(&model_identity),
+        &hits.touched,
+    )
+    .await;
+    let (mut messages, mut msg_ids, injected_ctx_id) = rebuild_messages_from_history(
+        state,
+        session_id,
+        &history,
+        &cwd,
+        system_text,
+        &context_text,
+    );
+    // 上下文段刚被注入并落库 → 通知前端重拉消息列表，让「工作区上下文」卡立刻出现。
+    //
+    // 只在**真的落库成功**时发：DB 写失败时那一行只存在于内存，前端重拉什么也拿不到，
+    // 报一条「已注入」再去拉一个空，等于用一次无益请求换一个假信号。
+    if let Some(message_id) = injected_ctx_id {
+        let _ = sink.emit(&ChatEvent::ContextInjected {
+            session_id: session_id.to_string(),
+            message_id: Some(message_id),
+        });
+    }
+    // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能/@命令 上下文的增强版
+    if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
+        if m.content.as_deref() == Some(user_content) {
+            // `/技能名` 注入用同一份作用域（`use_skill` 能取到的、`/` 才能注入）。
+            m.content = Some(augment_user_content(&skill_scope, &cwd, user_content));
+        }
+    }
+
+    let compaction_cfg = CompactionConfig::default();
+    // 自动压缩被关闭时，保留旧行为：按上下文窗口硬裁剪一次（context_window=0 表示不限制）。
+    // 裁剪同样按替换语义落库，否则重启后「全量历史 + 裁剪结果」双重膨胀。
+    if cfg.context_window > 0 && !compaction_cfg.enabled {
+        let (trimmed, dropped) = context::trim_hard_report(&messages, cfg.context_window);
+        if dropped > 0 {
+            apply_hard_trim(
+                state,
+                session_id,
+                trimmed,
+                dropped,
+                sink,
+                &mut messages,
+                &mut msg_ids,
+            );
+        } else {
+            messages = trimmed;
+        }
+    }
+
+    // 溢出/中断自恢复配额：两档各自一次（见 `RecoveryBudget`）
+    let mut recovery = compaction::RecoveryBudget::default();
+    // 输出未完成时的「续写」预算：**两档独立计数，互不占用**。
+    // `continues_used` 管环境没送完（截断 / 断流）；`reasoning_continues_used` 单独管
+    // 「模型只想不写」。混用会把环境故障的恢复能力吃光——理由与实测见两个常量的文档。
+    let mut continues_used: u32 = 0;
+    let mut reasoning_continues_used: u32 = 0;
+    // 续写前已交付的半截正文。交付与落库的是「半截 + 续写」拼起来的**完整内容**：
+    // 旧实现只交付续写那一段，前半段只存在于事件流里（终态一回收就彻底消失），
+    // 用户看到的就是「回答从中途开始」——与「输出一半就没有了」是同一类缺陷。
+    //
+    // **它是一次性缓冲，不是 run 级累加器**：拼接交付时当场清空（见下面 `std::mem::take`
+    // 那一处）。`continues_used` 只限「续写几次」，既不限「拼哪段内容」，也不阻挡
+    // `continue` 回到循环顶部——两件事必须分开管。
+    let mut carry = String::new();
+    // `carry` 里那几段正文对应的 live 块 id。
+    //
+    // 为什么必须跟着 `carry` 一起走：那几段正文**当时没有落成 assistant 行**（截断/断流
+    // 的轮次不落库），它们的 live 块因此永远等不到「已落库」声明，会一直留在 `rows` 之后。
+    // 而它们的内容随后被拼进下一行的正文——于是同一段文字出现两遍（历史行里一份、
+    // live 里一份），且中间可能夹着插入的气泡。所以拼接落库时必须把这些块一并报成
+    // 「已并入这一行」。
+    let mut carry_blocks: Vec<String> = Vec::new();
+    // 目标预算耗尽提示：在**下一个轮边界**注入（见 `persist_usage` 的调用点）。
+    //
+    // 为什么不在记账那一瞬直接 push：那时 assistant(tool_calls) 刚发出、工具结果还没回，
+    // 插一条 user 消息会插进「调用 → 结果」配对中间，上游直接 400。在轮边界统一注入
+    // （与补入输入同一个位置）则不破坏任何配对。
+    let mut goal_steer: Option<String> = None;
+    // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
+    let mut empty_round_retried = false;
+    // 模型只吐正文、未调用 finish_task 就停下来：追问一次，要求它继续干活或显式结束。
+    // 整轮限一次，防止模型反复拒绝 finish 时与宿主互相空转。
+    let mut finish_nudge_retried = false;
+
+    // 「收尾边界」上仍有**未注入**的补入输入时，先注入再继续本轮，不结束任务。
+    //
+    // 为什么必须有这一步：「运行中插入」的语义是「加入**本次任务**」（要另开一条任务请用
+    // 排队），因此它只能等到「上一轮 LLM 请求完成之后」才注入（注入点见循环顶）——而模型
+    // 恰恰会在这一轮声明收尾。旧实现在这类分支直接 `return`，那批输入就落在「既没进过模型
+    // 上下文、也不再有轮边界」的夹缝里：用户界面已按「已插入」呈现，模型却从未看到它。
+    //
+    // 不会因此死循环：每条输入只被消费一次（`take_inputs` 真删除），条数另有上限
+    // （`Db::MAX_INPUTS_PER_RUN`）。取消请求优先——用户已要求停止时不再开新轮，
+    // 那批输入按既有终态路径（`finish_run` 转为 messages 行）留在历史里。
+    macro_rules! inject_before_finish {
+        () => {
+            if !sink.cancelled() && sink.has_pending_inputs() {
+                if !inject_pending_inputs(
+                    state,
+                    session_id,
+                    &cwd,
+                    sink,
+                    &mut messages,
+                    &mut msg_ids,
+                ) {
+                    return None; // DB 故障：以 error 收尾
+                }
+                tracing::info!(
+                    run = %sink.run_id(),
+                    "收尾边界发现未注入的补入输入，已注入并继续本轮任务"
+                );
+                continue;
+            }
+        };
+    }
+
+    loop {
+        // 模型**每个工具轮重新确认**（热切换）：会话级切换是立即写库的
+        // （`POST /api/sessions/:id/model`），而历史上它要到下一个 run 才生效——运行中切模型于是
+        // 表现为「界面已显示新模型、任务还在用旧的」，且两边都不报错。与下面的能力边界同一处置：
+        // **真变了才重建**，稳态下 system 一个字节都不动（上游前缀缓存不被无谓击穿）。
+        //
+        // 位置在自动压缩检查**之前**：`context_window` 也是这次解析出的那份配置，
+        // 换了模型就该按新窗口判定本轮的压缩阈值。
+        //
+        // 判据是**自述事实**（渲染进 system 的那份投影：配置名 / 上游 id / 图片能力）：只有它变了才
+        // 刷新 system，因此「system 说的模型」与「本轮请求的模型」不可能分叉；`base_url` / 密钥 /
+        // 思考档位这类编辑不出现在提示词里，也就不会平白重写前缀。
+        // 代价：每轮一次设置读取 + 模型列表 JSON 解析——与一轮 LLM 请求相比可忽略。
+        //
+        // 解析不出来（模型被删/停用 → mock 模式）时不动本轮：`run_exec` 开头的 `cfg` 仍可用，
+        // 中断任务比继续跑一轮更糟；下一次真的配好了会在那一轮生效。
+        if let Some((mut next_cfg, next_identity)) = load_llm_config(state, session_id).await {
+            if next_identity != model_identity {
+                // 会话粘性：`load_llm_config` 返回的配置不带会话 id（那是调用方补的）。
+                next_cfg.session_id = session_id.to_string();
+                let old_identity = std::mem::replace(&mut model_identity, next_identity);
+                let old_model = cfg.model.clone();
+                let replaced = messages
+                    .first()
+                    .and_then(|m| m.content.as_deref())
+                    .and_then(|sys| {
+                        crate::prompt_render::refresh_env(
+                            sys,
+                            &cwd,
+                            Some(&old_identity),
+                            Some(&model_identity),
+                        )
+                    });
+                let text = match replaced {
+                    Some(t) => t,
+                    None => {
+                        // 旧环境段不在 system 里（自定义指令改过它、或 system 结构被外部改过）：
+                        // 整份重渲染一次——「system 说的模型」必须等于本轮请求的那个，不能留矛盾。
+                        tracing::warn!(
+                            run = %sink.run_id(),
+                            "环境段未能就地替换，改为整份重渲染 system（模型事实须与本轮请求一致）"
+                        );
+                        build_system_text(
+                            &state.db,
+                            state,
+                            &cwd,
+                            Some(session_id),
+                            Some(&model_identity),
+                            &hits.touched,
+                        )
+                        .await
+                    }
+                };
+                if let Some(first) = messages.first_mut() {
+                    first.content = Some(text);
+                }
+                cfg = next_cfg;
+                tracing::info!(
+                    run = %sink.run_id(),
+                    from = %old_model,
+                    to = %cfg.model,
+                    vision = cfg.vision,
+                    "本会话的模型已变化，本轮起即时生效（system 自述事实同步刷新）"
+                );
+            }
+        }
+
+        // 每轮 LLM 调用前的自动压缩检查
+        if context::needs_compaction(&messages, cfg.context_window, &compaction_cfg) {
+            // 自动摘要也是 LLM 请求，停止按钮必须能打断它，不能等摘要完成后才检查取消。
+            let compact_result = tokio::select! {
+                result = compact_with_llm(state, &cfg, &messages, &schemas) => result,
+                _ = sink.cancelled_changed() => {
+                    tracing::info!(run = %sink.run_id(), "任务在上下文压缩期间被取消");
+                    return None;
+                }
+            };
+            match compact_result {
+                Ok(res) if res.dropped_count > 0 => {
+                    apply_compaction(state, session_id, &res, sink, &mut messages, &mut msg_ids);
+                }
+                Ok(_) => degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids),
+                Err(e) => {
+                    tracing::warn!("自动压缩失败，降级为硬裁剪: {e:#}");
+                    degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids);
+                }
+            }
+        }
+
+        // 协作式取消：每轮 LLM 调用前检查（当前工具执行完成后、下轮边界优雅停止）
+        if sink.cancelled() {
+            tracing::info!(run = %sink.run_id(), "任务被取消，停止执行");
+            return None;
+        }
+        // 运行中补入的用户消息：在**轮边界**注入（上一轮 assistant 已完成、工具结果已全部
+        // 入库并 push 进 messages/msg_ids，此刻追加 user 消息不会破坏配对与位置对齐）。
+        // 绝不插在工具轮中间——那会插进 assistant(tool_calls) 与 tool 结果之间，破坏配对。
+        if !inject_pending_inputs(state, session_id, &cwd, sink, &mut messages, &mut msg_ids) {
+            return None; // DB 故障：以 error 收尾
+        }
+        // 目标预算刚耗尽：让模型知道（收尾这一轮，别开新工作）。临时消息不落库——
+        // 它是宿主对**这一轮**的收尾指令，刷新后不该作为「用户说过的话」回放。
+        if let Some(steer) = goal_steer.take() {
+            messages.push(ChatMessage {
+                role: "user".into(),
+                content: Some(steer),
+                tool_calls: None,
+                tool_call_id: None,
+                images: Vec::new(),
+                reasoning: None,
+            });
+            msg_ids.push(None);
+        }
+        // 能力边界**每个工具轮重新确认**：改了模式（设置页「模式」分区保存也算）、工作区被删，
+        // 从这一轮起立即生效——下发集合与执行拒绝同时收紧。
+        // 位置在注入之后、组装请求之前：此刻重建的 `schemas` 才是本次请求真正下发的那一份。
+        let now = CapabilitySnapshot::of(&cwd, state.mcp.revision());
+        if now != caps {
+            caps = now;
+            schemas = build_round_tools(state, &cwd, Some(session_id)).await;
+            tracing::info!(
+                run = %sink.run_id(),
+                cwd = %cwd,
+                read_only = !caps.workspace_exists,
+                tools = schemas.len(),
+                "能力边界已变化（工作区状态 / MCP 工具集合），本轮起即时生效"
+            );
+        }
+        // 轮边界**一次取库**，两件事都用它（判据见 `ContextHits`：必须重新取库，拿上一轮
+        // 的切片重算会让「变了没」恒为「没变」）。
+        //
+        // ① 文件触发的技能：`SKILL.md` 的 `globs` 命中了本会话读写过的文件、而会话里还
+        //    没有**完整的**那条 `use_skill` 调用对 → 补一条（与模型自己调用同一条链路）。
+        //    整条还在上下文里就跳过，被压缩/裁剪掉才会再补。
+        let rules_changed = hits.refresh(state, &cwd, session_id);
+        if !inject_triggered_skills(
+            state,
+            session_id,
+            &cwd,
+            sink,
+            cfg.vision,
+            &skill_scope,
+            &hits.touched,
+            &mut messages,
+            &mut msg_ids,
+        )
+        .await
+        {
+            return None; // DB 故障：以 error 收尾（与工具轮同一处置）
+        }
+        // ② 规则 `globs` 档的命中集合变了就重渲染 system：「模型看过那个文件，规矩才到它
+        //    眼前」这条语义必须赶在本轮请求之前。稳态下 system 一个字节都不动。
+        if rules_changed {
+            let text = build_system_text(
+                &state.db,
+                state,
+                &cwd,
+                Some(session_id),
+                Some(&model_identity),
+                &hits.touched,
+            )
+            .await;
+            if let Some(first) = messages.first_mut() {
+                first.content = Some(text);
+            }
+            tracing::info!(
+                run = %sink.run_id(),
+                hits = ?hits.names,
+                "规则 globs 命中集合变化，system 已重渲染"
+            );
+        }
+
+        let RoundOutcome {
+            message,
+            finish_reason,
+            usage,
+            reasoning,
+            blocks,
+        } = match stream_round(
+            state,
+            &cfg,
+            session_id,
+            &mut messages,
+            &mut msg_ids,
+            &schemas,
+            sink,
+            &mut recovery,
+        )
+        .await
+        {
+            Some(m) => m,
+            None => return None, // DB 故障或错误已上报
+        };
+        let truncated = finish_reason.as_deref() == Some("length");
+        // 上游没给出结束信号就断流（`llm::spawn_stream_reader` 投递 Incomplete）。
+        // 与截断同类处置（都不能当成模型说完了），但提示文案不同：
+        // 截断是本地 max_tokens 小了，断流是链路被掐断，模型该做的事不一样。
+        let broken = finish_reason.as_deref() == Some(INCOMPLETE_REASON);
+        // 正常结束但只有思考、没有正文（推理模型把预算花在思考上，或上游在思考阶段收尾）。
+        // 旧实现把它当「空轮」，追问文案是「你没有输出任何内容」——与模型看到的事实不符
+        // （它明明写了很长的思考），于是往往再想一遍还是不写正文。
+        let reasoning_only = finish_reason.as_deref() == Some(REASONING_ONLY_REASON);
+        // 本轮「模型还没说完」：三者共用「把已收到的内容留下 + 追问续写」的处置。
+        let unfinished = truncated || broken || reasoning_only;
+        // 对应的续写提示（按原因分开：同一句话不能在两种故障下都成立）
+        let continue_hint = if broken {
+            STREAM_BREAK_HINT
+        } else if reasoning_only {
+            REASONING_ONLY_HINT
+        } else {
+            TRUNCATION_HINT
+        };
+
+        if let Some(calls) = &message.tool_calls {
+            if !calls.is_empty() {
+                // 截断/中断的工具调用参数不可信（JSON 可能被切断）：不执行，提示模型精简后重发（整轮限次）
+                if truncated || broken {
+                    if continues_used >= MAX_CONTINUES {
+                        let msg = "模型输出因 max_tokens 上限或上游中断而未完成，工具调用不完整，已停止。请调大模型 max_tokens 配置、或检查上游服务后重试";
+                        let _ = sink.emit(&ChatEvent::error(msg));
+                        return None;
+                    }
+                    continues_used += 1;
+                    // 本轮已吐出的正文同样属于「已交付内容」，进 carry（不能只丢工具调用而忘正文）
+                    carry.push_str(message.content.as_deref().unwrap_or(""));
+                    carry_blocks.extend(blocks.iter().cloned());
+                    tracing::warn!(
+                        run = %sink.run_id(),
+                        broken,
+                        used = continues_used,
+                        "工具调用未完成（截断/上游中断），丢弃不完整调用并提示模型重发"
+                    );
+                    messages.push(ChatMessage {
+                        role: "user".into(),
+                        content: Some(continue_hint.into()),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        images: Vec::new(),
+                        reasoning: None,
+                    });
+                    msg_ids.push(None); // 临时提示消息不入库
+                    continue;
+                }
+                // 序列化 assistant 的 tool_calls：失败绝不能静默写空串——
+                // 空串落库后历史重建时 `from_str("")` 必失败，assistant 丢掉它声明的
+                // tool_calls 而 tool 结果行还在，变成只能靠 heal_orphan_tool_calls 删除的孤儿。
+                // 这里是内部数据序列化，失败即代表不变量被破坏，直接报错终止本轮。
+                let calls_json = match serde_json::to_string(&calls) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        tracing::error!(run = %sink.run_id(), "tool_calls 序列化失败（不变量被破坏）: {e}");
+                        let _ = sink.emit(&ChatEvent::error(format!(
+                            "工具调用序列化失败，已中止本轮以避免写入损坏历史: {e}"
+                        )));
+                        return None;
+                    }
+                };
+                let assistant_msg = state.db.insert_message(
+                    session_id,
+                    NewMessage::assistant_calls(message.content.as_deref(), &calls_json)
+                        .with_reasoning(reasoning.as_deref()),
+                );
+                if let Err(e) = &assistant_msg {
+                    // 入库失败：内存 messages 仍回填，但后续 tool 结果入库后 DB 里只有 tool 无 assistant
+                    // （游离 tool），下次会话将由 heal_orphan_tool_calls 自愈删除；此处告警便于排查。
+                    tracing::error!(
+                        "assistant(tool_calls) 入库失败（DB 故障？），下次会话将自愈游离 tool: {e}"
+                    );
+                }
+                if let Some(steer) = persist_usage(
+                    state,
+                    session_id,
+                    usage.as_ref(),
+                    assistant_msg.as_ref().ok(),
+                    sink,
+                ) {
+                    goal_steer = Some(steer);
+                }
+                // 广播「正文/思考已成历史行」：前端据此把本轮 live 块换成 `rows` 里的这一行。
+                //
+                // 必须在这里发（紧随落库），不能等整轮工具跑完：这两块的内容此后**只**由
+                // 消息行承载，而工具执行可能长达几分钟——晚发就等于让 live 副本（在 `rows`
+                // 之后）与历史行（在正确位置）并存，中途插入的气泡被夹在两者之间。
+                // 入库失败时不发：块没有对应的行，前端应继续渲染 live 副本。
+                if let Ok(m) = &assistant_msg {
+                    emit_block_persisted(sink, m.id, &blocks);
+                }
+                messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: message.content.clone(),
+                    tool_calls: message.tool_calls.clone(),
+                    tool_call_id: None,
+                    images: Vec::new(),
+                    // 本轮思考必须进内存历史：下一轮请求要把它原样送回（DeepSeek 思考模式
+                    // 对带 tool_calls 的一轮是硬要求），否则紧接着的那次请求就是 400。
+                    reasoning: reasoning.clone(),
+                });
+                msg_ids.push(assistant_msg.as_ref().ok().map(|m| m.id));
+                // 阶段一：解析参数并按顺序广播全部 ToolStart
+                //
+                // 关键（2026-09-12 重构）：**不再**往工具参数 args 里注入 cwd / _vision。
+                // 这两项走带外执行上下文 `ToolContext`，只交给内置工具；外部 MCP 工具的 args
+                // 原样透传（server 的 zod `.strict()` schema 会拒绝未知键，实测 `_vision` 报错）。
+                // 旧实现「无条件注入 + mcp.rs 事后剥离」是两处对立补丁，现已从结构上消除。
+                if !execute_tool_round(
+                    state,
+                    session_id,
+                    &cwd,
+                    sink,
+                    calls,
+                    cfg.vision,
+                    &mut messages,
+                    &mut msg_ids,
+                )
+                .await
+                {
+                    return None; // DB 故障：以 error 收尾
+                }
+                // 收尾边界上仍有未注入的补入输入 → 先注入再继续本轮（判据与说明见 `inject_before_finish!`）
+                inject_before_finish!();
+                // finish_task 的显式收尾优先于正文：模型调了它，本轮就以它的 summary 结束。
+                if let Some(summary) = last_finish_summary(&messages) {
+                    // 显式且成功的 finish_task：非空 summary 优先，否则回落到本轮正文。
+                    let body = message.content.clone().unwrap_or_default();
+                    // 正文气泡只放 headline：完整报告由前端结论卡渲染，铺两遍是重复。
+                    let headline = if summary.trim().is_empty() {
+                        body.clone()
+                    } else {
+                        summary
+                    };
+                    // **carry 必须在这里一起消费**（2026-11-21 修）。
+                    //
+                    // `carry` 是「之前某轮被截断 / 断流时已经流式交付给前端、但没有落成
+                    // assistant 行的半截正文」。本 run 走到这个 `return` 就等于结束，而
+                    // `carry` 是循环内的局部变量——不拼进来它随即销毁，那段正文此后只存在
+                    // 于事件流里，终态回收一过就再也查不到（用户看到的就是「回答从中途
+                    // 开始」）。
+                    //
+                    // 处置与循环末尾那条完全一致：拼进去就等于消费掉（`std::mem::take`），
+                    // 不留「下一轮再拼一遍」的机会。carry 在前——它属于更早的那一段。
+                    let text = if carry.is_empty() {
+                        headline
+                    } else {
+                        format!("{}{headline}", std::mem::take(&mut carry))
+                    };
+                    // 结论行同时吸收了 `carry` 里那几段半截正文（它们没有自己的历史行），
+                    // 所以它的落库声明必须把那些块的 id 一并报上——否则那几段 live 副本
+                    // 永远摘不掉，与结论行里的同一段文字重复。本轮正文块已归 assistant 行，
+                    // 不在这里再报一次。
+                    let summary_id = persist_finish_summary(state, session_id, &text, &body);
+                    if let Some(id) = summary_id {
+                        let absorbed = std::mem::take(&mut carry_blocks);
+                        emit_block_persisted(sink, id, &absorbed);
+                    }
+                    return Some(text);
+                }
+                continue; // 带着工具结果继续问 LLM
+            }
+        }
+
+        // 空轮护栏：既没有工具调用、又没有**任何正文**，说明这一轮什么都没产生
+        // （上游流异常收尾、`content=None`、或模型只发了一个空 delta）。
+        //
+        // 若直接把它当成"最终回答"，任务会以 status=done 静默结束，而界面上只留下
+        // 一句开场白或干脆空白——用户看到的就是"任务莫名中断、什么都没做"。
+        // 这是本宿主最隐蔽的一类逻辑错误：终态写入是成功的，一切日志都显示正常。
+        //
+        // 处理：先原地重问一次（把空轮如实记进上下文，让模型接着产出）；仍然空轮则
+        // 明确以 error 收尾，让前端显示失败原因而不是伪装成完成。
+        if message.content.as_deref().unwrap_or("").trim().is_empty() && !unfinished {
+            if !empty_round_retried {
+                empty_round_retried = true;
+                tracing::warn!(
+                    run = %sink.run_id(),
+                    "本轮既无工具调用也无正文（空轮），追问模型续写（仅一次）"
+                );
+                messages.push(ChatMessage {
+                    role: "user".into(),
+                    content: Some(EMPTY_ROUND_HINT.into()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    images: Vec::new(),
+                    reasoning: None,
+                });
+                msg_ids.push(None); // 临时提示不入库
+                continue;
+            }
+            let msg =
+                "模型本轮既未调用工具、也未输出任何正文（疑似上游流异常收尾），任务无法继续。\
+                       请重试；若反复出现，请检查模型配置或上游服务状态";
+            let _ = sink.emit(&ChatEvent::error(msg));
+            return None;
+        }
+
+        // 无工具调用：这不再是「最终回答」。模型必须显式调用 finish_task 才能结束。
+        // 正文仍要落库（用户已经在流式阶段看到了），然后追问它继续干活或 finish。
+        let text = message.content.unwrap_or_default();
+        // 追问次数已用尽却仍「没说完整」：**以失败收尾**，不再落入下面的「按完成结束」。
+        //
+        // 为何不能继续往下走：下端默认把正文当交付物（`return Some(text)`），而此时
+        // `text` 要么是半截、要么是空串——前者会把截断当成功，后者会给出一个
+        // **空白且状态为 done** 的任务（用户什么也看不到，日志一切正常）。
+        let mut exhausted = false;
+        if unfinished {
+            // 按**故障类型**取各自的配额（理由见 `reasoning_continues_used` 的声明处）：
+            // `reasoning_only` 是「模型只想不写」，与截断/断流（环境没送完）不是同一件事，
+            // 因此不能蚕食它们的恢复预算。
+            let (used, max) = if reasoning_only {
+                (&mut reasoning_continues_used, MAX_REASONING_CONTINUES)
+            } else {
+                (&mut continues_used, MAX_CONTINUES)
+            };
+            if *used < max {
+                *used += 1;
+                // 半截正文先进 carry：交付与落库必须是拼起来的完整内容（见 carry 声明处）。
+                // 只有思考内容时 `text` 为空——那就什么都不带，只把追问交给模型。
+                if !text.is_empty() {
+                    carry.push_str(&text);
+                    // 本轮的 live 块跟着 `carry` 走：这一段正文没有自己的历史行，
+                    // 内容会被拼进下一行（见 `carry_blocks` 的声明处）。
+                    carry_blocks.extend(blocks.iter().cloned());
+                    messages.push(ChatMessage {
+                        role: "assistant".into(),
+                        content: Some(text.clone()),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        images: Vec::new(),
+                        // 半截正文那一轮同样带回思考：下一轮请求要把历史里每一轮的思考
+                        // 一起送回去（DeepSeek 思考模式的要求），丢掉只会让模型自己的
+                        // 上下文前后不一致。
+                        reasoning: reasoning.clone(),
+                    });
+                    msg_ids.push(None);
+                }
+                tracing::warn!(
+                    run = %sink.run_id(),
+                    truncated,
+                    broken,
+                    reasoning_only,
+                    used = *used,
+                    max,
+                    "本轮输出未完成，已提示模型接着写"
+                );
+                messages.push(ChatMessage {
+                    role: "user".into(),
+                    content: Some(continue_hint.into()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    images: Vec::new(),
+                    reasoning: None,
+                });
+                msg_ids.push(None);
+                continue;
+            }
+            exhausted = true;
+            let _ = sink.emit(&ChatEvent::error(if broken {
+                "上游连续在未给出结束信号（finish_reason / [DONE]）前断开连接，已交付目前收到的内容；回复可能不完整。请重试，或检查上游服务状态"
+            } else if reasoning_only {
+                "模型只输出了思考内容、没有正文（已自动追问仍未改善）。请重试，或检查该模型/上游对本次请求的支持情况"
+            } else {
+                "模型输出因 max_tokens 上限被截断（finish_reason=length），回复可能不完整。请调大模型 max_tokens 配置"
+            }));
+        }
+        // 与续写拼接后才交付与落库（carry 为空时逐字节等同旧行为）。
+        //
+        // 注：`messages` 里保留的是「半截正文单独一条 assistant + 续写提示」
+        //（模型的上下文据此知道从哪里接着写），而 DB 行与返回给前端的是拼接结果——
+        // 两者只有这一点差异，且刷新后（由 DB 重建）看到的正是拼接后的完整正文。
+        //
+        // **拼进去就等于消费掉，必须当场清空**（`std::mem::take`）：`carry` 是 run 级变量，
+        // 而下面还有两条 `continue`（finish 追问、收尾边界补入输入）会回到循环顶部。不清空时
+        // 同一段半截正文会被拼进**之后每一轮**以正文收尾的交付物里——实测形状：
+        // 截断轮收下 `A` 之后，第二、三轮落库分别是 `AB`、`AC`（`A` 出现两遍）。
+        let text = if carry.is_empty() {
+            text
+        } else {
+            format!("{}{text}", std::mem::take(&mut carry))
+        };
+        // 空内容不得落成一条 assistant 行：DB 里多一条空行不会让用户看到任何东西，
+        // 却会让「已交付」与「什么都没说」在历史里变得一样（排查时无法区分）。
+        //
+        // 但**只有思考、没有正文**的那一轮例外：思考本身就是用户看得见的内容，
+        // 丢掉它等于让刷新后的历史比流式期少一块（正是「思考过程刷新后消失」这个
+        // bug 的形态）。判据因此是「正文与思考都为空」才不落库。
+        let assistant_msg = if text.is_empty() && reasoning.is_none() {
+            Ok(None)
+        } else {
+            state
+                .db
+                .insert_message(
+                    session_id,
+                    NewMessage {
+                        role: "assistant",
+                        // 正文为空时写 NULL 而不是空串：`None` 与「确实有正文」可区分，
+                        // 前端据此不渲染空气泡。
+                        content: (!text.is_empty()).then_some(text.as_str()),
+                        ..NewMessage::default()
+                    }
+                    .with_reasoning(reasoning.as_deref()),
+                )
+                .map(Some)
+        };
+        // 空内容时不落库（`Ok(None)`）——因此取 `Message` 引用要先展平两层 `Option`。
+        //
+        // 落库声明同时覆盖 `carry` 吸收掉的更早那几段（它们的内容已并入这一行）。
+        if let Ok(Some(m)) = &assistant_msg {
+            let mut persisted = blocks.clone();
+            persisted.extend(std::mem::take(&mut carry_blocks));
+            emit_block_persisted(sink, m.id, &persisted);
+        }
+        if let Some(steer) = persist_usage(
+            state,
+            session_id,
+            usage.as_ref(),
+            assistant_msg.as_ref().ok().and_then(|m| m.as_ref()),
+            sink,
+        ) {
+            goal_steer = Some(steer);
+        }
+        messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: Some(text.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+            // 与 DB 行同源：落库的那份思考也要留在内存历史里，供下一轮原样回传。
+            reasoning: reasoning.clone(),
+        });
+        msg_ids.push(
+            assistant_msg
+                .as_ref()
+                .ok()
+                .and_then(|m| m.as_ref().map(|m| m.id)),
+        );
+        // 续写次数用尽仍未完成：不落入下端的「按完成结束」（那会把半截/空内容当交付物）。
+        if exhausted {
+            return None;
+        }
+        if !finish_nudge_retried {
+            finish_nudge_retried = true;
+            tracing::info!(
+                run = %sink.run_id(),
+                "本轮无工具调用（未调用 finish_task），追问模型继续或显式结束（仅一次）"
+            );
+            messages.push(ChatMessage {
+                role: "user".into(),
+                content: Some(FINISH_NUDGE_HINT.into()),
+                tool_calls: None,
+                tool_call_id: None,
+                images: Vec::new(),
+                reasoning: None,
+            });
+            msg_ids.push(None);
+            continue;
+        }
+        // 追问过一次，模型仍然只吐正文、不调用 `finish_task` —— 先注入未消费的补入输入
+        // （那批输入此刻到达就是「最后一轮纠偏」，用户明确期待它生效），没有才按完成收尾。
+        inject_before_finish!();
+        // 追问后模型仍然只吐正文、不调用 `finish_task` —— **按完成收尾**，不再记 error。
+        //
+        // 为什么改（2026-09-25 实测）：只读模式的两条真实任务都栽在旧行为上。模型给出完整、
+        // 正确的结论后被追问，逐字复述同一段正文，于是任务被记成 `error`
+        // 「模型连续两轮都没有调用 finish_task」——而用户已经在流式视图里看到了答案。
+        // 那既不是失败也没法恢复（「请重试」只会让人重跑一次已经成功的任务）。
+        //
+        // 保留追问那一轮的理由：它能拉回真正中途停下的模型（只吐一句开场白就结束）。
+        // 拉不回来的情况按「模型以正文交付」处理——这与 codex 的 end-of-turn 语义一致。
+        tracing::info!(
+            run = %sink.run_id(),
+            "追问后模型仍以正文收尾（未调用 finish_task），按完成结束任务"
+        );
+        return Some(text);
+    }
+
+    // 循环内所有退出都是 `return`（不设迭代上限、无 `break`），
+    // 故此处不可达；保留一个带原因的收尾以防未来引入 `break` 时静默停住任务。
+    #[allow(unreachable_code)]
+    {
+        let _ = sink.emit(&ChatEvent::error(
+            "迭代循环异常退出（循环已无 break 路径，出现此消息说明代码被改动）",
+        ));
+        None
+    }
+}

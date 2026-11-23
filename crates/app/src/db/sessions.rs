@@ -1,0 +1,526 @@
+//! 会话与运行的读取面
+//!
+//! 同一类型的 `impl Db` 可以分散在多个文件里，本文件只放它这一段职责的方法。
+
+use super::*;
+
+/// 权威 schema 的版本号。**任何**改动 [`create_schema`] / [`create_indexes`] 的提交都必须 +1。
+///
+/// 版本号是「库结构与代码是否匹配」的唯一判据。但版本不符**不再意味着清库**：
+/// `Db::open` 走「就地升级」——逐级跑 `db::schema::MIGRATIONS` 里的迁移函数，
+/// 用户数据表（`sessions` / `messages` / `settings` / `compactions` / `session_todos`）
+/// 只补缺列、**从不丢行**；派生表（runs / run_events / …）缺列时整表重建。
+///
+/// 升版本时必须同时做两件事：在 `db/schema.rs` 的 `MIGRATIONS` 里登记一步迁移，
+/// 并在下面的版本历史里记一行原因。`frontend/gates/schemaVersion.test.mjs` 守这两条。
+///
+/// 版本历史：
+/// - 1：初始版本。
+/// - 2：丢弃为兼容旧库保留的全部宽松解析代码。
+/// - 3：新增代码向量索引两张表（后随向量检索整份移除）。
+/// - 4：删除 `file_snapshots` 表与其索引（任务级撤销整份移除）。
+/// - 5：删除 `autopilot_tasks`（无人值守整份移除）与 `code_files` / `code_chunks`
+///   （向量检索整份移除）；升级改为就地迁移，历史会话保留。
+/// - 6：新增 `session_goals`（`/goal` 持久目标，一行一个会话）。
+/// - 7：删除 `session_messages` 与其三个索引（跨会话投递整份移除；派生表，可重建）。
+const SCHEMA_VERSION: i64 = 7;
+
+/// 当前 schema 版本的**只读**入口（测试用）：让「升级后版本号是否打到当前」可断言。
+///
+/// 为什么不直接 `pub(crate) const`：版本号只该被 `Db::open` 一处写入，
+/// 暴露成普通常量会诱使别处拿它做判据（而唯一判据是那次版本闸门）。
+#[cfg(test)]
+pub(crate) const fn schema_version() -> i64 {
+    SCHEMA_VERSION
+}
+
+/// 升级前留一份一致性副本（**复制**，主库原样保留）。
+///
+/// 升级直接在原库上做；这份快照只在迁移函数写坏了时用于回滚。
+///
+/// 用 `VACUUM INTO` 而不是手工拷三件套：它由 SQLite 自己写出一份一致的**单文件**
+/// 快照（含 WAL 中已提交但未 checkpoint 的事务），不需要另拷 `-wal` / `-shm`。
+fn archive_snapshot(db_path: &Path) -> anyhow::Result<Option<String>> {
+    let stamp = crate::clock::stamp_millis();
+    let dest = db_path.with_file_name(format!(
+        "{}.pre-upgrade-{stamp}",
+        db_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "data.db".into())
+    ));
+    let snap = Connection::open(db_path)
+        .with_context(|| format!("打开数据库以生成升级快照失败: {}", db_path.display()))?;
+    let dest_sql = dest.to_string_lossy().replace('\'', "''");
+    if let Err(e) = snap.execute(&format!("VACUUM INTO '{dest_sql}'"), []) {
+        // 快照失败不阻止升级（升级本身保留数据）；但要如实记下来。
+        tracing::warn!(error = %e, "升级前快照失败（升级仍继续，原库数据保留）");
+        return Ok(None);
+    }
+    drop(snap);
+    tracing::info!(snapshot = %dest.display(), "升级前快照已生成");
+    // **不按数量回收升级快照**：它可能是这台机器上最后一份含用户数据的副本。
+    // 以前这里会 `prune_old_db_archives(.., DB_REBUILD_KEEP)`，而那个上限是给
+    // 「重建后留下的空壳归档」定的——用在真数据上，一次升级就会把上一次的真数据挤掉。
+    // 磁盘代价是「每次升级多一份」，而升级是低频动作（1.0 起只在 schema 变化时发生）。
+    Ok(Some(stamp))
+}
+
+/// 读 `PRAGMA user_version`，**失败必须上抛**（不能像 [`pragma_i64`] 那样压成 0）。
+///
+/// 这条是 2026-11-20 数据丢失事故的判据分界：`pragma_i64` 的「失败返回 0」对
+/// `page_count` 这类维护读数是合理默认值，但对版本闸门是灾难——「读不出来」与
+/// 「版本号是 0」被压成同一个值，后者意味着「删库重建」。
+fn read_user_version(conn: &Connection) -> anyhow::Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+        .context(
+            "读取 PRAGMA user_version 失败（库可能已损坏或被独占锁住），已保留原文件、拒绝启动",
+        )
+}
+
+/// 库里一张用户表都没有（= 全新安装刚建出来的空文件，而不是「有数据但版本旧」）。
+///
+/// 判据只数 `type='table'` 且名字不以 `sqlite_` 开头的行：SQLite 自己会建
+/// `sqlite_sequence` 之类的内部表，把它们数进来会让「空库」永远判成「有数据」。
+fn is_empty_database(conn: &Connection) -> anyhow::Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n == 0)
+}
+
+/// 库真的能被 SQLite 读吗：能查出 `sqlite_master` 才算。
+///
+/// 为什么不能只看 [`read_user_version`] 成功与否：新建的空库对任何 PRAGMA 都会返回
+/// 合法值，但「文件不是 SQLite」的形态在 `Connection::open` 时是**惰性**失败的
+/// （SQLite 不校验文件头，第一次真正读页才报 `file is not a database`）。
+/// 因此必须主动读一次真实表结构；读不到就是「不是库」，而不是「版本号不同」。
+fn is_sqlite_database(conn: &Connection) -> bool {
+    conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .is_ok()
+}
+
+impl Db {
+    /// 取数据库连接锁。
+    ///
+    /// `pub(crate)`：`db` 的子模块需要直接执行 SQL，共用同一份中毒错误文案。
+    pub(crate) fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
+        // PoisonError 持有非 Send 的 MutexGuard，不能直接 `?` 进 anyhow，转成纯错误
+        //
+        // **不要改成 `into_inner()` 自动恢复**（曾试过，被两条既有用例当场拦下）：
+        // 锁中毒 = 某个持锁线程 panic 了，那是程序缺陷的强信号。这里保持 Err，让故障
+        // 沿着既定链路外显：所有 DB 操作失败 → `/api/health` 判 `db_probe_failed` →
+        // 返回 503 → 外部看门狗重启进程。这条链是**自动的**（不靠人工），满足
+        // 「状态可自愈」；而自动取回会把「发生过 panic」压成一条日志，健康端点回到
+        // ok，于是「活着但内部已崩过一次」再也无法被观测（违反「故障可观测」）。
+        //
+        // 它同时是本仓**唯一**能稳定制造「读库失败」的手段（`health::tests` 与
+        // `routes::tests` 各有一条用例靠它；两处注释都写明「用的是生产的 lock() 路径，
+        // 没有引入测试专用后门」）。改成自动恢复，那两条降级判据就没有任何用例守了。
+        self.0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
+    }
+
+    pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
+        let db_path = data_dir.join("data.db");
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("打开数据库失败: {}", db_path.display()))?;
+
+        // — schema 版本闸门：版本不符时**就地升级**，用户数据一行不丢 —
+        //
+        // 四条分流：
+        //   ① `user_version == SCHEMA_VERSION` → 直接用；
+        //   ② **全新安装**（版本号 0 且库里一张表都没有）→ 直接建表，不落归档；
+        //   ③ 版本不同、能通过 `sqlite_master` 探测、且已有数据 → **留一份快照后就地升级**
+        //      （`upgrade_schema`：跑迁移链、补缺列、重建派生表；用户数据表保留）；
+        //   ④ 其余（读不出 user_version / 不是 SQLite）→ **Err 上抛并保留原文件**。
+        //
+        // ③ 与历史行为的区别：以前是「归档后整库重建」，每次发版历史会话全丢；现在是
+        // 「快照后原库升级」，快照只是多一层保险，用户数据本身仍在。
+        //
+        // 「全新安装」这一支不能省：新库的 `user_version` 天然是 0，若不区分，每次首次启动都会
+        // 给自己造一份 `data.db.pre-upgrade-*` 垃圾快照。
+        let found = read_user_version(&conn)?;
+        let empty_file = found == 0 && is_empty_database(&conn)?;
+        if found != SCHEMA_VERSION && !empty_file {
+            if !is_sqlite_database(&conn) {
+                anyhow::bail!(
+                    "{} 不是可用的 SQLite 数据库（读不出 sqlite_master），已保留原文件、拒绝启动。                     文件名不是 data.db 时请人工检查；确实要重建请先把它移走再启动。",
+                    db_path.display()
+                );
+            }
+            tracing::warn!(
+                found,
+                want = SCHEMA_VERSION,
+                "数据库 schema 版本不符（旧版本库），留快照后就地升级（历史会话保留）"
+            );
+            let _ = archive_snapshot(&db_path)?;
+            upgrade_schema(&conn, found)?;
+        }
+
+        // auto_vacuum=INCREMENTAL：让删除会话/清理事件后回收的空闲页可被 incremental_vacuum
+        // 交还文件系统，避免库文件只涨不缩。**必须在建表之前设置**（表一旦存在就改不动，
+        // 改完还要 VACUUM 才生效）。
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        // WAL：读写并发（主 run 事件写入与 SSE 订阅端重放不再互相阻塞）。
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // busy_timeout：并发写（主 run + 恢复调度）在锁竞争时**等待**而非立刻
+        // 返回 SQLITE_BUSY。此前未设置 → 偶发「database is locked」会直接判定为 DB 故障并终止任务。
+        // 5s 与常见 SQLite 客户端默认一致，远超单条小事务的持锁时间。
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        // synchronous=NORMAL：WAL 下的安全档位（崩溃至多丢最近一个事务，不会损坏库），
+        // 相比 FULL 显著减少每次提交的 fsync，事件日志逐条写入是主要受益路径。
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+
+        // 建表 → 建索引（顺序强制：索引引用的列必须先存在）→ 打上版本号。
+        create_schema(&conn)?;
+        create_indexes(&conn)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+
+        // 启动维护：清理终态 run 的重型事件日志（保留 outcome 摘要）。
+        // 新建的库上恒为 0 行，跑它是为了「进程中途被杀留下的终态 run」。
+        prune_stale_run_events(&conn)?;
+        // 超量工具图片就地回收（单张全屏截图 base64 约 4.98 MB）。
+        // 此后由写入侧的每会话收敛与周期维护兜住，见 [`prune_tool_images_on`]。
+        match prune_tool_images_on(&conn, TOOL_IMAGE_KEEP_LAST) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(count = n, "启动维护：回收超出上限的工具图片"),
+            Err(e) => tracing::warn!("启动期工具图片回收失败（下轮维护重试）: {e:#}"),
+        }
+        reclaim_free_pages(&conn)?;
+        // 完整性校验（页级结构 + 索引一致性）：`SELECT 1` 探针发现不了断电/部分写造成的页级
+        // 损坏，而自迭代构建 + 看门狗重启正是这类中断的高发场景。此处跑一次并把结论缓存，
+        // 供健康端点 O(1) 读取（不进每请求路径，代价见 `Db::quick_check`）。
+        let db = Self(
+            Arc::new(Mutex::new(conn)),
+            Arc::new(std::sync::atomic::AtomicU64::new(INTEGRITY_UNKNOWN)),
+            Arc::new(std::sync::Mutex::new(MessageStatsCache::default())),
+        );
+        db.quick_check()?;
+        Ok(db)
+    }
+
+    pub fn create_session(&self, cwd: &str) -> anyhow::Result<Session> {
+        let id = make_session_id(cwd);
+        let title: String = crate::paths::cwd_basename(cwd).to_string();
+        let ts = crate::clock::now_rfc3339();
+        self.lock()?.execute(
+            "INSERT INTO sessions(id, cwd, title, created_at, updated_at) VALUES(?1,?2,?3,?4,?4)",
+            rusqlite::params![id, cwd, title, ts],
+        )?;
+        Ok(Session {
+            id,
+            cwd: cwd.into(),
+            title,
+            created_at: ts.clone(),
+            updated_at: ts,
+        })
+    }
+
+    pub fn get_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, cwd, title, created_at, updated_at FROM sessions WHERE id=?1")?;
+        let mut rows = stmt.query_map([id], |r| {
+            Ok(Session {
+                id: r.get(0)?,
+                cwd: r.get(1)?,
+                title: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// 删除会话（含级联清理）。
+    ///
+    /// 级联顺序：run_inputs → run_queue → run_events → runs → messages → compactions → sessions。
+    ///
+    /// 级联的**唯一实现**是 [`delete_session_rows`]：各模块不得自己拼 DELETE（漏一张表，
+    /// 尤其不带外键的 `messages`，库只涨不缩且没有任何报错）。
+    pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        delete_session_rows(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn touch_session(&self, id: &str) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "UPDATE sessions SET updated_at=?2 WHERE id=?1",
+            rusqlite::params![id, crate::clock::now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 重命名会话标题。标题为空串时拒绝，避免把会话标题清空。
+    ///
+    /// **故意不刷新 `updated_at`**：侧栏按 `updated_at DESC` 排序，那个字段的意思是
+    /// 「最近有过对话」，而改名只是改元数据。旧实现顺手刷新它，结果是
+    /// 「重命名一条很久以前的会话」会把它整条顶到列表最前 —— 用户没做任何事却重排了列表。
+    pub fn rename_session(&self, id: &str, title: &str) -> anyhow::Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            anyhow::bail!("标题不能为空");
+        }
+        self.lock()?.execute(
+            "UPDATE sessions SET title=?2 WHERE id=?1",
+            rusqlite::params![id, title],
+        )?;
+        Ok(())
+    }
+
+    /// 仅当标题**仍是 `expected`** 时才改名；返回是否真的写入了。
+    ///
+    /// 为什么不是「先 `get_session` 判断、再 `rename_session`」：两步之间隔着若干取锁区间
+    /// （自动标题那条路径中间还有一次几秒的上游调用），用户完全可能在这段时间里手改标题。
+    /// 无条件 `UPDATE` 会把用户刚打的字悄悄换掉，而 `is_default_title` 的承诺正是
+    /// 「已改过的标题不会被覆盖」。判据与写入必须在**同一条语句**里，才不存在窗口——
+    /// 与 `insert_inbox_message_checked` / `create_run_if_idle` 同一处置。
+    ///
+    /// 返回 `Ok(false)` 表示「被别处改过了，本次不写」（不是错误：那正是要防的竞态）。
+    pub fn rename_session_if_default(
+        &self,
+        id: &str,
+        title: &str,
+        expected: &str,
+    ) -> anyhow::Result<bool> {
+        let title = title.trim();
+        if title.is_empty() {
+            anyhow::bail!("标题不能为空");
+        }
+        let n = self.lock()?.execute(
+            "UPDATE sessions SET title=?2 WHERE id=?1 AND title=?3",
+            rusqlite::params![id, title, expected],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 统计会话内某角色的消息条数（标题生成用：判断是否首轮用户消息）。
+    pub fn count_messages_by_role(&self, session_id: &str, role: &str) -> anyhow::Result<i64> {
+        let n: i64 = self.lock()?.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1 AND role=?2",
+            rusqlite::params![session_id, role],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    // ---------------------------------------------------------------------
+    // Runs（任务）与 RunEvents（事件日志）
+    // ---------------------------------------------------------------------
+
+    /// 插入任务（status=pending，phase=None）。
+    /// 直接创建一条 pending 任务（同一会话可有多条），**仅测试使用**。
+    ///
+    /// 生产路径一律走 [`Db::create_run_if_idle`]：单事务内检查活跃任务，
+    /// 保证「同一会话至多一个活跃 run」。测试需要连续造多条历史任务时才用它。
+    #[cfg(test)]
+    pub fn create_run(
+        &self,
+        session_id: &str,
+        user_content: &str,
+        images: Option<&str>,
+    ) -> anyhow::Result<Run> {
+        let id = make_run_id();
+        let ts = crate::clock::now_rfc3339();
+        self.lock()?.execute(
+            INSERT_RUN_SQL,
+            rusqlite::params![id, session_id, user_content, images, ts],
+        )?;
+        Ok(Run::pending(id, session_id, user_content, images, ts))
+    }
+
+    pub fn get_run(&self, id: &str) -> anyhow::Result<Option<Run>> {
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1"))?;
+            let mut rows = stmt.query_map([id], row_to_run)?;
+            Ok(rows.next().transpose()?)
+        })
+    }
+
+    /// 会话是否仍有活跃任务（pending/running）。
+    ///
+    /// 给「中断缺口落盘」当闸门：会话还在跑时，未返回的 tool 结果是进行中，
+    /// 不是中断。若在 `GET /messages` 时把它们写成「进程重启中断」，用户会看到
+    /// 假失败，而真实结果稍后入库会变成同一 call_id 两行——自愈会留下假失败、丢掉真结果。
+    pub fn session_has_active_run(&self, session_id: &str) -> anyhow::Result<bool> {
+        let n: i64 = self.lock()?.query_row(
+            "SELECT COUNT(*) FROM runs WHERE session_id=?1 AND status IN ('pending','running')",
+            [session_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 覆盖已有 tool 结果正文（用于把误标的中断占位换成恢复出的真实结果）。
+    /// 找不到对应行时返回 `false`，不插入。
+    #[cfg(test)]
+    pub fn update_tool_result_text(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        result: &str,
+    ) -> anyhow::Result<bool> {
+        let n = self.lock()?.execute(
+            "UPDATE messages SET tool_result=?3
+             WHERE session_id=?1 AND tool_call_id=?2 AND role='tool' AND superseded_by IS NULL",
+            rusqlite::params![session_id, call_id, result],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 会话最新一条任务（无论终态；无则 None）。
+    pub fn latest_run(&self, session_id: &str) -> anyhow::Result<Option<Run>> {
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM runs WHERE session_id=?1
+                         ORDER BY created_at DESC, id DESC LIMIT 1"
+            ))?;
+            let mut rows = stmt.query_map([session_id], row_to_run)?;
+            Ok(rows.next().transpose()?)
+        })
+    }
+
+    /// 任务列表（任务管理面板 / 历史查询），按创建时间倒序。
+    ///
+    /// `session_id` 限定会话，`status` 限定状态（可多值，任一命中即返回）。
+    ///
+    /// `status` 用 IN 而非 `=`：`interrupted` / `cancelled` / `error` 这三个终态各有读者
+    /// （排查中断、看被取消、看失败），一次查询就能拿到，不用逐状态各查一遍。
+    /// 空 `status` 不作过滤（返回全部），避免「传空数组得到空结果」这种反直觉行为。
+    ///
+    /// `limit` 由调用方给上界（HTTP 层硬限制），避免一次拉出全表。
+    pub fn list_runs(
+        &self,
+        session_id: Option<&str>,
+        statuses: &[String],
+        limit: i64,
+    ) -> anyhow::Result<Vec<Run>> {
+        let conn = self.lock()?;
+        let mut wheres: Vec<String> = Vec::new();
+        if session_id.is_some() {
+            wheres.push("session_id = ?1".into());
+        }
+        if !statuses.is_empty() {
+            // 占位符从 ?2 起（?1 已被 session_id 占用），保证参数绑定顺序与 SQL 一致。
+            let base = if session_id.is_some() { 2 } else { 1 };
+            let ph: Vec<String> = (0..statuses.len())
+                .map(|i| format!("?{}", base + i))
+                .collect();
+            wheres.push(format!("status IN ({})", ph.join(",")));
+        }
+        let where_sql = if wheres.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", wheres.join(" AND "))
+        };
+        // limit 由调用方保证 >=1（HTTP 层 clamp）；SQL 里再夹一道，防意外传 0/负数。
+        let sql = format!(
+            "SELECT {RUN_COLUMNS} FROM runs {where_sql}
+             ORDER BY created_at DESC, id DESC LIMIT {}",
+            limit.clamp(1, 1000)
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        if let Some(sid) = session_id.as_ref() {
+            params.push(sid);
+        }
+        for s in statuses {
+            params.push(s);
+        }
+        let rows = stmt.query_map(params.as_slice(), row_to_run)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 全局待执行队列深度（`run_queue` 行数）。供健康自省报告「积压多少」。
+    ///
+    /// 与 `queued_counts()`（按会话分组）分工：本函数只要一个标量，避免为读一个总数
+    /// 而拼出每会话的 map。
+    pub fn queued_total(&self) -> anyhow::Result<i64> {
+        self.lock().and_then(|conn| {
+            // run_queue 表可能尚未建出（测试里的裸库、或建表前的中途状态），退化为 0 而不是报错。
+            if !table_exists(&conn, "run_queue").unwrap_or(false) {
+                return Ok(0);
+            }
+            Ok(conn.query_row("SELECT COUNT(*) FROM run_queue", [], |r| r.get(0))?)
+        })
+    }
+
+    /// 全部会话涉及的工作目录（**去重**，只取 cwd 列）。
+    ///
+    /// 专用查询而非复用 `list_sessions_with_runs`：维护任务只需要 cwd 集合，
+    /// 前者会为每个会话调一次 LEFT JOIN 子查询并拼出完整 `Session` 对象（含标题/时间），
+    /// 会话多时这是一处随数据规模增长的分配开销。SQL 层 `DISTINCT` 也让去重成本落在 DB。
+    pub fn distinct_session_cwds(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT DISTINCT cwd FROM sessions WHERE cwd IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// **有活跃任务**（pending/running）的会话工作目录（去重）。
+    ///
+    /// 与 [`Db::distinct_session_cwds`] 的区别就是 `WHERE r.status IN (...)`：
+    /// 后者是「历史上出现过的所有工作区」（无界），本方法是「**此刻**可能正在被用的那些」
+    /// ——MCP 的项目层内存按它保活（见 `mcp::active_roots`）。
+    /// 用 JOIN 而不是先拉会话再逐个查 run：后者是 N+1 查询，而本方法每 5 秒跑一次。
+    pub fn distinct_active_session_cwds(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT s.cwd FROM sessions s
+             JOIN runs r ON r.session_id = s.id
+             WHERE r.status IN ('pending','running') AND s.cwd IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 会话列表（含每个会话最新一条 run 的摘要），按 `updated_at` 倒序。
+    pub fn list_sessions_with_runs(&self) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT s.id, s.cwd, s.title, s.created_at, s.updated_at,
+                    r.id, r.status, r.phase
+             FROM sessions s
+             LEFT JOIN runs r ON r.id = (
+                 SELECT id FROM runs WHERE session_id = s.id
+                 ORDER BY created_at DESC, id DESC LIMIT 1
+             )
+             ORDER BY s.updated_at DESC
+             LIMIT {MAX_SESSION_LIST_ROWS}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            let s = Session {
+                id: r.get(0)?,
+                cwd: r.get(1)?,
+                title: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+            };
+            let brief = match r.get::<_, Option<String>>(5)? {
+                Some(id) => Some(RunBrief {
+                    id,
+                    status: r.get(6)?,
+                    phase: r.get(7)?,
+                    // 由路由层按进程内注册表补齐（DB 不知道挂起中的提问）
+                    pending_ask: false,
+                    pending_ask_text: None,
+                }),
+                None => None,
+            };
+            Ok((s, brief))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}

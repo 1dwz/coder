@@ -1,0 +1,95 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common",
+    "crates/app",
+    # 独立小工具：Markdown 表格 → CSV（`mdtable`，不被 app 依赖，不进 coder.exe）
+    "crates/mdtable",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = "0.4"
+thiserror = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# 枚举本机网卡（局域网地址探测；Windows 用 GetAdaptersAddresses，返回适配器友好名）
+get_if_addrs = "0.5"
+# MCP 官方 Rust SDK（客户端）：stdio 子进程 + streamable HTTP 两种 transport
+rmcp = { version = "3.2", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+] }
+http = "1"
+
+[workspace.lints.rust]
+# 测试函数名用中文描述行为（如 `自愈_孤儿_尾部缺失_补插占位`），与项目注释语言一致；
+# 中英混排（`自愈_孤儿` + `DONE`）无法满足 rustc 的 snake_case 判定，属预期。
+non_snake_case = "allow"
+
+[workspace.lints.clippy]
+# 这几条是**无歧义的小瑕疵**，不是风格偏好：多余的逗号/分号、写了但没用的 `mut`、
+# 能直接简化掉的取反。它们的共同点是「删掉之后代码更短、行为完全不变」，
+# 因此适合作为门禁（`-D warnings` 下 clippy 会拒绝它们），防止回潮。
+unnecessary_trailing_comma = "warn"
+unnecessary_semicolon = "warn"
+
+[profile.release]
+strip = true
+lto = "thin"
+# 增量编译：本机单会话自迭代把「改一行 → 重建」的固定成本抿一半（2026-11-16 实测）。
+#
+# 实测（同一份源码，只改一个叶子文件，每次都真发生重编）：
+#   lto=thin + 无增量                  97s    25,988,608 B
+#   lto=thin + 增量 + codegen-units=16  43s    24,904,704 B   ← 现配置
+#   lto=off  + 增量                     7.1s    28,198,912 B   （内层循环才用，不交付）
+#
+# 为什么同时要钉 `codegen-units = 16`（这两行不可拆开）：rustc 文档明写
+# 「incremental 会把 codegen-units 默认从 16 提到 256」，而 cgu 变多 = 跨单元优化变少
+# = **部署产物运行时变慢**——这正是官方「不推荐 release 开增量」的实际原因。
+# 把 cgu 钉回 16（就是非增量时的默认值）后，优化粒度与改动前一致，只拿增量的好处。
+# 实测佐证：钉 cgu=16 的增量产物体积 24.9 MB，比非增量版（26.0 MB）**更小**，
+# 且 `52s ≈ 7s（无 LTO 的增量）+ 45s（ThinLTO）`——说明 LTO 仍在跑，没被静默关掉。
+#
+# 代价（已知、已接受，都是实测值而非估算）：
+#   · 真冷编译（删掉 `target/release/incremental` 后重建）：85.3s——只比非增量冷编（~95s）略快，
+#     增量的红利全在「第二次起」；
+#   · 磁盘：稳态 0.33 GB（1305 files）。这个目录会随不同 profile 组合累积废旧数据，
+#     需要时可 `rm -rf target/release/incremental` 清掉（下一次构建重建，不丢任何源码）；
+#   · 关掉的办法：`CARGO_PROFILE_RELEASE_INCREMENTAL=0 cargo build --release`。
+#
+# 一个必须知道的交互（实测，别当成 bug 去查）：改完代码用 `git checkout -- <文件>` 还原、
+# 或做任何写 `.git/` 的操作（commit / add / checkout）之后，**下一次 release 构建是 42s 而不是 0.3s**。
+# 因为 `build.rs` 监听 `.git/index` 与分支 ref（ADR-19 要靠 dirty 标志算 CODER_BUILD），
+# 这些操作会把它标脏。改源码/改文档本身不触发（实测 0.29s：build.rs 的 `git ls-files`
+# 在 `crates/app` 子目录下跑，本来就只列本包文件）。
+# **不要为了省这 42s 去掉 `.git/index` 监听**：那会重新引入 ADR-19 的反向故障
+# （工作树已干净、CODER_BUILD 却还带 +dirty，前端「新版本已部署」提示永远消不掉）。
+incremental = true
+codegen-units = 16
+
+# 验证经济学：debug=1（line-tables-only）而不是默认的 debug=2。
+#
+# 为什么：35k 行测试与产品代码同属一个 `cfg(test)` 单元，改一行就要重编整份；
+# 完整 debuginfo 是其中很大一块（`target/` 曾到 42 GB）。debug=1 仍保留 backtrace 的
+# `文件:行`，只是不再生成变量级调试信息——测试失败靠 panic 消息定位，够用。
+#
+# 注意：改这两个 profile 会让 334 个依赖**一次性全部重编**。`target/` 是跨会话共享的，
+# 要么一次改到位并通知其它会话，要么先别改。（本次改 release 已经付过这一次。）
+[profile.dev]
+debug = 1
+
+[profile.test]
+debug = 1

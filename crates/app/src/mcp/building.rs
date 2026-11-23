@@ -1,0 +1,73 @@
+//! 从配置构建 server 条目（含热重载判等）
+//!
+//! **`impl McpManager` 在原文件里是一整块**，切分后每个承载它的文件各写一个同类型
+//! `impl` 块（Rust 允许）：`implHead` / `implTail` 显式声明接缝，不靠猜。
+
+use crate::mcp::{ConfigSource, McpConfigFile, McpServer, McpServerConfig, McpStatus};
+
+use std::collections::HashMap;
+use std::path::Path;
+
+/// 读取单个 mcp.json 并解析；不存在/为空/损坏均返回空表（仅 warn/error，不阻塞）。
+/// 与 rules / identity / agents / skills 同一解码口径：mcp.json 可能被 Windows 记事本
+/// 以 UTF-16LE（“Unicode”）或 UTF-8+BOM 保存——`read_to_string` 对前者直接 Err、
+/// 对后者把 BOM 留给 serde_json 导致解析失败，**整个 MCP 配置被静默丢弃**。
+fn read_config_file(path: &Path) -> HashMap<String, McpServerConfig> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            tracing::error!(path = %path.display(), "读取 mcp.json 失败: {e}");
+            return HashMap::new();
+        }
+    };
+    let text = crate::encoding::decode_file_bytes(&bytes).text;
+    match serde_json::from_str::<McpConfigFile>(&text) {
+        Ok(cfg) => cfg.mcp_servers,
+        Err(e) => {
+            tracing::error!(path = %path.display(), "解析 mcp.json 失败: {e}");
+            HashMap::new()
+        }
+    }
+}
+
+/// 读一份配置并转成条目：`root = None` = 全局层，`Some(根键)` = 某个工作区的项目层。
+///
+/// **两层不再在存储层合并**：同名条目在两层各存一份，由视图层
+/// （[`crate::mcp::McpManager::visible`]）判定「项目覆盖全局」。
+/// 为何不在这里合并：合并后就只剩一条条目，它的 `config_root` 到底属于谁就说不清了
+/// ——改配置时不知道该写回哪个文件，删项目文件时也回不到全局那份（只能整条消失）。
+pub(in crate::mcp) fn read_scope(path: &Path, root: Option<&str>) -> Vec<McpServer> {
+    let (source, config_root) = match root {
+        None => (ConfigSource::Global, None),
+        Some(key) => (ConfigSource::Project, Some(std::path::PathBuf::from(key))),
+    };
+    let mut servers: Vec<McpServer> = read_config_file(path)
+        .into_iter()
+        .map(|(name, config)| {
+            tracing::info!(
+                server = %name,
+                source = source.as_str(),
+                root = root.unwrap_or(""),
+                lifecycle = config.lifecycle.as_deref().unwrap_or("eager"),
+                enabled = config.enabled,
+                "加载 MCP server 配置"
+            );
+            McpServer {
+                name,
+                config,
+                source,
+                config_root: config_root.clone(),
+                status: McpStatus::Idle,
+                generation: 0,
+            }
+        })
+        .collect();
+    // 排序：确定性顺序，便于日志/展示稳定（HashMap 迭代顺序随机）
+    servers.sort_by(|a, b| a.name.cmp(&b.name));
+    servers
+}
+
+// ---------------------------------------------------------------------------
+// 连接与工具
+// ---------------------------------------------------------------------------

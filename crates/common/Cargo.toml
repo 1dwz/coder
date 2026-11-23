@@ -1,0 +1,15 @@
+[package]
+name = "common"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+# 内置文档（`build-in-docs/coder-*.md`）编译期内嵌。放本 crate 而不是 app：
+# app 的 `build.rs` 对 `crates/app` 下每个 `git ls-files` 结果都发 `rerun-if-changed`，
+# 文档住 app 内会让「改一份 md ⇒ 重编整个 app crate」（最大的那个）。
+rust-embed = "8"
+
+[lints]
+workspace = true

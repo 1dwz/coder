@@ -1,0 +1,123 @@
+//! coder 的库根：全部模块住在这里，`main.rs` 只是调用 [`run`] 的薄壳。
+//!
+//! 为什么要有 lib：60+ 个 `#[cfg(test)] mod tests` 与产品代码同属一个编译单元。bin 作为
+//! crate 根时它们只能以 `cargo test --bins` 执行；拆出 lib 后 `cargo test -p app --lib`
+//! 是语义正确的单测入口。
+//!
+//! **这不减少重编量**：35k 行测试仍随产品代码一起过 `cfg(test)`，改一行产品代码依旧要让
+//! 整个 lib-test 单元过期。提速靠 `[profile.test] debug = 1` 与「内层循环只跑筛选用例」，
+//! 不靠这次拆分——别把两件事混成一条因果。
+//!
+//! 启动流程与参数分流见 [`boot::run`] 的文档。
+
+mod agent;
+mod ask;
+mod auth;
+mod background_inject;
+mod clock;
+/// 命令机制：人机双入口的流程指引（内置 + 全局 + 项目级三层层叠）。
+mod commands;
+mod context;
+mod db;
+/// 前后端事件契约（`ChatEvent`）与终态帧构造：跨层契约，不依赖任何业务实现。
+mod encoding;
+mod event;
+mod finish;
+mod folders;
+mod frontmatter;
+/// 工作区 git 读数（右栏「Git」块）：只读、有界、不写盘，见模块文档。
+mod git;
+/// Glob 模式匹配（Cursor 规则的 `globs` 用同一套语法）：纯字符串判据，不碰文件系统。
+mod glob;
+/// `/goal` 持久目标：自动续跑、预算记账、三条入口共用同一份状态。
+mod goal;
+
+mod health;
+mod hot_reload;
+/// HTTP 响应构造与错误出口（与路由表无关）：`auth` 与 `routes` 共用，避免两者成环。
+mod http_respond;
+mod identity;
+/// 内置文档释放（`crates/common/build-in-docs/coder-*.md` → `<数据目录>/docs/`）。
+mod internal_docs;
+mod llm;
+mod logging;
+mod mcp;
+mod memory;
+mod model_catalog;
+/// 角色预设（`<数据目录>/Models/<名字>/system.md` + `skills/`）：可切换的整套人格。
+mod models;
+mod panic_guard;
+mod paths;
+mod pins;
+/// 工具能力门禁（工作区只读回退）：装配期与执行期共用的**唯一**判据。
+mod pipeline;
+mod plugins;
+/// 指令优化（输入区「优化指令」按钮）：一次非流式调用把草稿改写成更可执行的指令。
+mod polish;
+mod prompt_builtin;
+mod prompt_render;
+/// 协议工具名单（`finish_task` / `todo_write`）：动态注册不得顶掉它们。
+mod protocol_tools;
+mod resident;
+mod routes;
+mod rules;
+mod runs;
+mod session_models;
+mod session_presets;
+mod settings;
+mod skills;
+mod state;
+mod system_prompt;
+/// 临时落盘的按时间窗回收（`out-*.txt` / `paste*.txt`）——**唯一实现**。
+///
+/// 曾经两份逐行重复的副本在两个模块里各自演化，漏改一侧的症状是
+/// 「一类文件被正确回收、另一类永不回收」。判据收在这里一份。
+mod tempfiles;
+#[cfg(test)]
+mod test_support;
+mod text;
+mod thinking;
+mod title;
+/// Windows 原生通知（Toast）：任务结束/需要作答时弹系统通知，点它把桌面壳带回前台。
+mod toast;
+mod todo;
+/// 工具集合的装配（条件性追加 / 下发闸门）：编排层职责，认识每个工具定义所在的模块。
+mod tool_assembly;
+mod tool_catalog;
+/// 工具参数 schema DSL：纯 JSON 构造，供工具定义与插件注册共用。
+mod tool_schema;
+mod tools;
+mod win_dialog;
+mod workspaces;
+
+// 子模块：crate 根只留模块声明与入口。
+// 子模块是**兄弟**（crate 根的子节点）：它们各自 `use crate::{…}` 取所需，
+// 没有 `use super::*` 这条链——这一点与目录里的 `mod.rs` 不同。
+mod app;
+mod boot;
+mod builtin_skills;
+mod cli;
+mod runner;
+mod watch;
+
+// 兄弟子模块之间用 `crate::X` 互相引用，外部目录（`routes/settings.rs` 用 `crate::server_port`）
+// 也一样；而 `mod x;` 只把**公开**项送到 crate 根。这里用**整段 glob**把它们重新导出：
+// 逐项 `pub(crate) use self::x::Y;` 也行，但会被判成 `unused import`（`use crate::*` 已经
+// 把同名的引进来了，实测 1 条警告）；glob 重导出不会。
+pub(crate) use self::app::*;
+pub(crate) use self::boot::*;
+pub(crate) use self::cli::*;
+pub(crate) use self::runner::*;
+pub(crate) use self::watch::*;
+
+// 这几行是子模块 `use crate::*` 的**供体**，不是死代码：`app.rs` / `boot.rs` 只写
+// `use crate::*` 却直接用 `Arc` / `AppState` / `.now_or_never()`，全部来自这里。
+use std::sync::Arc;
+
+use futures_util::FutureExt as _;
+use state::{AppState, SharedState};
+
+/// 进程入口：参数解析、server / headless 分流、HTTP 服务驱动。
+pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
+    boot::run(args).await
+}

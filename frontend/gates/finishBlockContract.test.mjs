@@ -1,0 +1,177 @@
+// 门禁：结论卡的**块清单**必须前后端逐字一致（ADR：结论卡 v3）。
+//
+// 为什么必须有：后端 `finish::BLOCK_TYPES` 是「模型能写哪些 t」的白名单，前端
+// `FinishCard.tsx::BLOCK_RENDERERS` 是「哪些 t 有专门渲染器」。两边漂移的症状是
+// **静默的**：
+//   · 后端多一个 → 模型写得出，前端只显示「未识别的块」+ 原样文本，看着像半成品；
+//   · 前端多一个 → 那个渲染器永远用不上（死代码），而没人知道后端其实不支持。
+// 没有任何功能测试会红，因为两条路径单独看都「工作正常」。
+//
+// 判据（照 `askContract.test.mjs` 的范式：解析 Rust 源码，不靠人记得同步）：
+//   ① `BLOCK_TYPES` 的字符串集合 == `BLOCK_RENDERERS` 的键集合
+//   ② 两侧都解析到了足量结果（否则正则失配会让本门禁静默变绿）
+//   ③ 工具 description 里列的块类型也必须覆盖同一集合（模型只读 description）
+//   ④ `files` 条目点开的预览窗口（`FilePeek`）：目标行两条通道、行号列不塌、
+//      限高内滚、行号用后端给的绝对行号——这四条都是「不报错、只是显示不对」的静默退化。
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { runCases } from './testRunner.mjs'
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url))
+const RUST = join(ROOT, 'crates/app/src/finish.rs')
+const TSX = join(ROOT, 'frontend/src/features/thread/FinishCard.tsx')
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+const rust = readFileSync(RUST, 'utf8')
+const tsx = readFileSync(TSX, 'utf8')
+
+/** 剥注释：注释里的示例声明曾让 `narrowLayout` 与 `tokens` 假绿（本仓记过两次）。 */
+const stripCssComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '')
+
+const FEATURES_CSS = stripCssComments(
+  readFileSync(join(ROOT, 'frontend/src/styles/features.css'), 'utf8'),
+)
+const PEEK_TSX = readFileSync(join(ROOT, 'frontend/src/features/thread/FilePeek.tsx'), 'utf8')
+
+/** 取一条规则的正文；找不到即红（改名/删掉都要当场暴露，不能静默放过）。 */
+function cssRule(css, selector) {
+  const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // 只认「行首 selector {」：否则查 `.f-peek__line` 会命中 `.f-peek__line--target`。
+  const m = new RegExp(`(?:^|\\n)${esc}\\s*\\{([^}]*)\\}`, 'm').exec(css)
+  assert.ok(m, `features.css 里找不到规则 ${selector}（改名或删掉都要同步本门禁）`)
+  return m[1]
+}
+
+/** Rust 侧：`pub const BLOCK_TYPES: [&str; 9] = [ "text", … ];` */
+function rustBlockTypes() {
+  const m = /pub const BLOCK_TYPES:\s*\[&str;\s*\d+\]\s*=\s*\[([\s\S]*?)\];/.exec(rust)
+  if (!m) return []
+  return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1])
+}
+
+/** 前端侧：`const BLOCK_RENDERERS: Record<string, …> = { text: …, list: … }` 的键。 */
+function tsBlockRenderers() {
+  const start = tsx.indexOf('const BLOCK_RENDERERS')
+  if (start < 0) return []
+  // 从声明处按大括号配对数到闭合位置——不能用贪婪正则，否则会把文件末尾的
+  // 其它对象字面量一起吞进来（那样任何一个键都能「找到」）。
+  let depth = 0
+  let end = -1
+  for (let i = tsx.indexOf('{', start); i < tsx.length; i++) {
+    if (tsx[i] === '{') depth++
+    else if (tsx[i] === '}') {
+      depth--
+      if (depth === 0) {
+        end = i
+        break
+      }
+    }
+  }
+  assert.ok(end > start, 'BLOCK_RENDERERS 的大括号没有配对——无法确定它的边界')
+  const body = tsx.slice(start, end)
+  return [...body.matchAll(/^\s{2}([a-z][a-z0-9_]*):\s*\(/gm)].map((x) => x[1])
+}
+
+t('自检：两侧块清单都解析到了足量结果（解析失配必须 FAIL，不许零次迭代全绿）', () => {
+  const r = rustBlockTypes()
+  const s = tsBlockRenderers()
+  assert.ok(r.length >= 9, `后端 BLOCK_TYPES 只解析到 ${r.length} 项（期望 ≥9）——正则失配`)
+  assert.ok(s.length >= 9, `前端 BLOCK_RENDERERS 只解析到 ${s.length} 项（期望 ≥9）——渲染器结构变了`)
+})
+
+t('块清单前后端逐字一致（后端加一种而前端没渲染器 = 静默降级）', () => {
+  const r = new Set(rustBlockTypes())
+  const s = new Set(tsBlockRenderers())
+  const onlyRust = [...r].filter((x) => !s.has(x))
+  const onlyTs = [...s].filter((x) => !r.has(x))
+  assert.deepEqual(
+    { onlyRust, onlyTs },
+    { onlyRust: [], onlyTs: [] },
+    `块清单漂移：\n  仅后端有（模型写得出但前端只显示「未识别」）：${onlyRust.join(', ') || '无'}\n` +
+      `  仅前端有（渲染器永远用不上）：${onlyTs.join(', ') || '无'}`,
+  )
+})
+
+t('工具描述里列出的块类型覆盖同一集合（模型只读 description）', () => {
+  // `report_contract()` 是模型看到的唯一说明。它漏一种，模型就不会写那一种——
+  // 而渲染器还在那里等着，看起来「支持」，实际永远收不到。
+  const missing = rustBlockTypes().filter((t2) => {
+    // 契约里每种块形如 `· text   {t, v}`；用「行首的 `· name`」判，避免被
+    // 正文里的普通单词误命中（例如 `note` 会出现在句子里）。
+    return !new RegExp(`·\\s*${t2}\\b`).test(rust)
+  })
+  assert.deepEqual(missing, [], `report_contract 没有列出这些块类型：${missing.join(', ')}`)
+})
+
+t('前端只认 blocks 一种形状（连旧版判据也不留）', () => {
+  // 真正的「只有一种」= 连「是不是旧版」这个函数都不存在。只要它还活着，
+  // 下一个人就会顺手在它下面加分支，旧格式支持静默长回来。
+  // 实测依据：线上 6/6 条 finish_* 工具结果全带 `report.blocks` 数组，旧形状零命中。
+  const code = tsx.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+  assert.ok(!/\bisLegacyReport\b/.test(code), 'FinishCard 不得再有「旧版报告」判据与分支')
+  assert.ok(!/\blegacy\b/.test(code), 'FinishCard 不得再有 legacy 变量/分支')
+  assert.ok(
+    !/\.sections\b/.test(code),
+    'FinishCard 里出现了 .sections 访问 —— v2 的渲染分支不该存在（注释与展示文案里提到历史是允许的）',
+  )
+})
+
+// ---------------------------------------------------------------------------
+// `files` 条目点开的预览窗口（FilePeek）
+//
+// 这四条的退化形态全部是「不报错、只是看不见/看错」：
+//   · 目标行只靠颜色 → 色觉障碍下等于没有高亮；
+//   · 行号列在 flex 行里没有 `flex:none` → 窄屏被压成 0 宽（同 `.bar-hint` 事故）；
+//   · 缺 `max-height` → 长文件把弹窗顶成整屏；
+//   · 行号渲染成数组下标 → 窗口从第 80 行开始时用户对着错位行号看代码。
+// 反向对照（已实测）：分别注掉 `box-shadow`、`flex: none`、`max-height`、
+// 把 `{l.n}` 改成下标，对应用例逐条变红。
+// ---------------------------------------------------------------------------
+
+t('预览窗口目标行有两条识别通道（整行底色 + 左侧色条，不单靠颜色）', () => {
+  const body = cssRule(FEATURES_CSS, '.f-peek__line--target')
+  assert.match(body, /background\s*:/, '目标行缺少整行底色')
+  assert.match(
+    body,
+    /box-shadow\s*:\s*inset\s+[^;]*0/,
+    '目标行缺少左侧色条（inset 阴影是第二条通道，只靠底色在色觉障碍下等于没有）',
+  )
+})
+
+t('预览窗口行号列不得被压缩、正文列可换行（flex 行里的已知塌陷形态）', () => {
+  const n = cssRule(FEATURES_CSS, '.f-peek__n')
+  assert.match(n, /flex\s*:\s*none/, '行号列必须 flex:none，否则窄屏被压成 0 宽/竖条')
+  const body = cssRule(FEATURES_CSS, '.f-peek__t')
+  assert.match(body, /min-width\s*:\s*0/, '正文列必须 min-width:0，长行才能换行而不是把弹窗撑宽')
+})
+
+t('预览窗口限高内滚且保留缩进（不得把弹窗顶成整屏）', () => {
+  const code = cssRule(FEATURES_CSS, '.f-peek__code')
+  assert.match(code, /max-height\s*:/, '缺少 max-height：长文件会把弹窗顶成整屏')
+  assert.match(code, /overflow\s*:\s*auto/, '缺少 overflow:auto：窗口内滚不动')
+  const line = cssRule(FEATURES_CSS, '.f-peek__line')
+  assert.match(
+    line,
+    /white-space\s*:\s*pre-wrap/,
+    '缺 white-space:pre-wrap：缩进会塌掉、超长行也不会换行',
+  )
+})
+
+t('预览窗口的行号取后端给的绝对行号，不用数组下标', () => {
+  const src = PEEK_TSX.replace(/\/\*[\s\S]*?\*\//g, '')
+  assert.match(src, /l\.n\s*===\s*q\.data\.line/, '目标行判据必须比较绝对行号 l.n')
+  assert.match(src, /className="f-peek__n"\s*>\s*\{l\.n\}/, '行号列必须渲染 l.n')
+  assert.match(src, /key=\{l\.n\}/, 'key 也必须是行号（下标做 key 会在窗口滑动时复用错行）')
+  assert.doesNotMatch(
+    src,
+    /\.map\(\s*\(\s*l\s*,\s*\w+\s*\)/,
+    'lines.map 不得再取下标——它一旦被拿去渲染行号，窗口不从第 1 行起就全错位',
+  )
+})
+
+await runCases(cases)

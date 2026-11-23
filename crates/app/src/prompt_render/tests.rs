@@ -1,0 +1,239 @@
+use super::*;
+
+fn vars<'a>(role: &'a str, rules: &'a str, memory: &'a str, env: &'a str) -> SystemVars<'a> {
+    SystemVars::with_builtins(role, rules, memory, env)
+}
+
+/// 各变量按模板位置落位，且模板里不留任何字面标记。
+///
+/// 位置本身是契约：行为契约必须紧跟角色（角色被项目文件替换掉时，契约紧接着成为
+/// 第一条指令），规则与记忆在其后，环境恒为最后一个标签。
+///
+/// 2026-11 改版：从「12 段平铺 Markdown」换成「七个 XML 标签」。顺序断言因此从
+/// 「`## 环境` 标题在场」改成「`<env>` 是最后一个非空标签」——后者才是新形态下
+/// 「环境在末尾」这件事的机械判据。
+#[test]
+fn 变量按模板位置渲染() {
+    let out = render(
+        crate::prompt_builtin::SYSTEM_TEMPLATE,
+        &vars("角色X", "规则Y", "记忆Z", "环境W"),
+    );
+    // 行为契约已随 `<instructions>` 整段删除（2026-11-20），顺序断言只剩四个真实变量。
+    let (r, ru, m, e) = (
+        out.find("角色X").expect("角色必须在场"),
+        out.find("规则Y").expect("规则必须在场"),
+        out.find("记忆Z").expect("记忆必须在场"),
+        out.find("环境W").expect("环境必须在场"),
+    );
+    assert!(
+        r < ru && ru < m && m < e,
+        "顺序须为角色 → 规则 → 记忆 → 环境:\n{out}"
+    );
+    for marker in ["{{", "}}", "{%"] {
+        assert!(!out.contains(marker), "不得留下模板标记 {marker}: {out}");
+    }
+    assert!(
+        out.trim_end().ends_with("</env>"),
+        "环境必须是最后一个标签:\n{out}"
+    );
+    for tag in [
+        "<role",
+        "<rules",
+        "<memory",
+        "<index",
+        "<capabilities>",
+        "<env",
+    ] {
+        assert!(out.contains(tag), "缺少标签 {tag}:\n{out}");
+    }
+}
+
+/// 空变量渲染成空串，不留空标题或孤立分隔。
+///
+/// 反向对照：把 `render` 里的 `collapse_blank_runs` 换回 `trim`，`\n\n\n` 断言即红
+/// （模板里变量之间各有一个空行，空变量会留下四个连续换行）。
+#[test]
+fn 空变量不留空段() {
+    let out = render(
+        crate::prompt_builtin::SYSTEM_TEMPLATE,
+        &vars("角色X", "", "", "环境W"),
+    );
+    assert!(out.contains("角色X") && out.contains("环境W"), "{out}");
+    assert!(!out.contains("\n\n\n"), "空变量不得留下连续空行: {out:?}");
+    assert_eq!(out, out.trim(), "结果必须去首尾空白");
+}
+
+/// 模板不可用时退回固定拼接：内容一个不丢、顺序与内置模板一致。
+///
+/// 这是「模板写坏 = 模型失去全部约束」那条故障的兜底，必须真的验一遍。
+#[test]
+fn 模板写坏时退回固定拼接() {
+    let out = render("{% if 未闭合 %}", &vars("角色X", "规则Y", "记忆Z", "环境W"));
+    assert!(out.contains("角色X"), "{out}");
+    assert!(out.contains("规则Y"), "{out}");
+    assert!(out.contains("记忆Z"), "{out}");
+    assert!(out.contains("环境W"), "{out}");
+    assert!(
+        out.find("角色X").unwrap() < out.find("规则Y").unwrap(),
+        "兜底顺序须与内置模板一致: {out}"
+    );
+}
+
+/// 角色正文里出现 `{{` 这类字面（讲解模板语法的文档就会）不得被当成模板再渲染一遍。
+///
+/// 为什么重要：`role` 是**变量值**，不是模板源。若把它塞进模板再渲染，作者写一句
+/// `{{ env }}` 就会意外插进环境段——提示词里多出一份自己没要求的内容。
+#[test]
+fn 角色里的模板记号按字面保留() {
+    let out = render(
+        crate::prompt_builtin::SYSTEM_TEMPLATE,
+        &vars("角色里提到 {{ env }} 这个记号", "", "", "环境W"),
+    );
+    assert!(out.contains("{{ env }}"), "变量值必须按字面保留:\n{out}");
+}
+
+/// 模型事实：给定时写明配置名 / 上游模型 ID / 图片能力；缺省时只有前两行。
+///
+/// 反向对照：把 `env_text` 里 `if let Some(m) = model` 整块去掉，前四条断言即红。
+#[test]
+fn 环境段写明模型身份与图片能力() {
+    let id = |name: &str, upstream: &str, vision: bool| crate::settings::ModelIdentity {
+        name: name.into(),
+        upstream: upstream.into(),
+        vision,
+    };
+
+    let env = env_text(
+        "D:/w",
+        Some(&id("DeepSeek V4.1 Flash", "deepseek-v4.1-flash", true)),
+    );
+    assert!(
+        env.contains("- 模型：DeepSeek V4.1 Flash（上游模型 ID：deepseek-v4.1-flash；"),
+        "{env}"
+    );
+    assert!(env.contains(IMAGE_SUPPORTED_LINE), "{env}");
+    assert!(
+        !env.contains(IMAGE_UNSUPPORTED_LINE),
+        "两态不得同时出现: {env}"
+    );
+
+    let env = env_text("D:/w", Some(&id("纯文本模型", "text-only", false)));
+    assert!(env.contains(IMAGE_UNSUPPORTED_LINE), "{env}");
+    assert!(env.contains("read_file"), "{env}");
+
+    // 配置名与上游 id 相同（或 id 为空）→ 不写括号（否则两个名字重复一遍）
+    let same = env_text("D:/w", Some(&id("glm-5.3", "glm-5.3", false)));
+    assert!(same.contains("- 模型：glm-5.3 —— "), "{same}");
+    assert!(!same.contains("上游模型 ID"), "{same}");
+    let no_upstream = env_text("D:/w", Some(&id("glm-5.3", "   ", false)));
+    assert!(!no_upstream.contains("上游模型 ID"), "{no_upstream}");
+
+    // 名字里带换行 / 多余空白 → 仍是一行（不得撑破列表格式）
+    let multiline = env_text("D:/w", Some(&id("name\n\nwith   spaces", "id", false)));
+    let model_line = multiline
+        .lines()
+        .find(|l| l.starts_with("- 模型："))
+        .expect("模型行必须在场");
+    assert_eq!(
+        model_line,
+        "- 模型：name with spaces（上游模型 ID：id；被问到「你是什么模型」时以此为准）"
+    );
+
+    assert_eq!(
+        env_text("D:/w", None),
+        format!(
+            "- 工作目录：D:/w\n- 操作系统：{} ({})\n{}\n{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            SHELL_LINE,
+            SHELL_ENCODING_LINE
+        )
+    );
+}
+
+#[test]
+fn 环境文本无反斜杠无时间词() {
+    let with_model = crate::settings::ModelIdentity {
+        name: "m".into(),
+        upstream: "id".into(),
+        vision: true,
+    };
+    for env in [
+        env_text("D:\\MyFiles\\proj", None),
+        env_text("D:\\MyFiles\\proj", Some(&with_model)),
+    ] {
+        assert!(env.contains("D:/MyFiles/proj"));
+        assert!(!env.contains('\\'));
+        for bad in ["当前时间", "今天", "20"] {
+            assert!(!env.contains(bad), "环境文本不得含时间词: {bad}");
+        }
+    }
+}
+
+/// 命令执行口径：属性与正文必须指向同一个壳，且带 `$` 的引法。
+///
+/// 反向对照：把 `env_text` 里的 `SHELL_LINE` 删掉，或把模板里的 `shell="{{ shell }}"`
+/// 去掉，对应的断言即红——这正是「属性说 A、正文说 B」那道失效。
+#[test]
+fn 环境段写命令执行口径并与属性同源() {
+    let facts = env_facts("D:/w", None);
+    let env = env_text("D:/w", None);
+    assert!(env.contains(SHELL_LINE), "缺 shell 行: {env}");
+    assert!(env.contains(SHELL_ENCODING_LINE), "缺编码行: {env}");
+    // 属性值必须就是 [`EnvFacts::SHELL`]，且正文里提到它。
+    assert_eq!(facts.shell, EnvFacts::SHELL);
+    assert!(
+        SHELL_LINE.contains(facts.shell.as_str()),
+        "正文与属性不同壳: {SHELL_LINE}"
+    );
+    // 两行必须是单行（带列表前缀），不得被折行语法拆成多段。
+    for line in [SHELL_LINE, SHELL_ENCODING_LINE] {
+        assert!(line.starts_with("- "), "须是列表行: {line:?}");
+        assert!(!line.contains('\n'), "须是单行: {line:?}");
+    }
+
+    // 模板真把属性渲染出来了（不是只存在变量里）。
+    let out = render(
+        crate::prompt_builtin::SYSTEM_TEMPLATE,
+        &vars("角色X", "规则Y", "记忆Z", &env),
+    );
+    assert!(
+        out.contains(&format!("shell=\"{}\"", EnvFacts::SHELL)),
+        "<env> 缺 shell 属性:\n{out}"
+    );
+}
+
+/// 同一输入逐字节稳定：system 是 KV cache 前缀，抖动一次就要重算一次。
+#[test]
+fn 同一输入逐字节稳定() {
+    let v = vars("r", "u", "m", "e");
+    let t = crate::prompt_builtin::SYSTEM_TEMPLATE;
+    assert_eq!(render(t, &v), render(t, &v));
+}
+
+/// 模型热切换只换环境段，其余逐字节不动。
+#[test]
+fn 刷新环境段不动其余部分() {
+    let old = crate::settings::ModelIdentity {
+        name: "旧模型".into(),
+        upstream: "old".into(),
+        vision: false,
+    };
+    let new = crate::settings::ModelIdentity {
+        name: "新模型".into(),
+        upstream: "new".into(),
+        vision: true,
+    };
+    let before = render(
+        crate::prompt_builtin::SYSTEM_TEMPLATE,
+        &vars("角色X", "规则Y", "记忆Z", &env_text("D:/w", Some(&old))),
+    );
+    let after = refresh_env(&before, "D:/w", Some(&old), Some(&new)).expect("应当替换");
+    assert!(after.contains("新模型"), "{after}");
+    assert!(!after.contains("旧模型"), "{after}");
+    assert!(after.contains("角色X") && after.contains("规则Y") && after.contains("记忆Z"));
+    assert!(
+        refresh_env(&after, "D:/w", Some(&old), Some(&new)).is_none(),
+        "已替换过再调一次不该再换"
+    );
+}

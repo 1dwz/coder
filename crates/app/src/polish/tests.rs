@@ -1,0 +1,769 @@
+//! 指令优化的单元测试：产物提取 + 输出清理 + 上下文拼装 + 端点错误分档。
+
+use super::*;
+
+fn mk_state(tag: &str) -> (SharedState, std::path::PathBuf) {
+    crate::test_support::state(tag)
+}
+
+// ── 产物提取（工具参数优先） ───────────────────────────────────────────────
+
+/// 产物工具的参数就是结果：这是「类似 finish 的一个工具」这条设计的全部要点。
+/// 反向对照：把 `extract_output` 改回只读 `content` → 本用例红（正文是空串）。
+#[test]
+fn 产物优先取工具参数而不是正文() {
+    let reply = crate::llm::ChatReply {
+        message: crate::llm::ChatMessage {
+            role: "assistant".into(),
+            // 正文为空：真实网关在 tool_calls 形态下 content 就是 ""。
+            content: Some(String::new()),
+            tool_calls: Some(vec![crate::llm::ToolCall {
+                id: "c1".into(),
+                r#type: "function".into(),
+                function: crate::llm::ToolCallFunction {
+                    name: TOOL_NAME.into(),
+                    arguments: serde_json::json!({ "instruction": "把 A 改成 B" }).to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: None,
+        },
+        usage: None,
+        finish_reason: Some("tool_calls".into()),
+    };
+    let (text, via_tool) = extract_output(&reply);
+    assert_eq!(text, "把 A 改成 B");
+    assert!(via_tool, "必须报明这是工具路径（降级要说得出区别）");
+}
+
+/// 上游忽略 `tool_choice` 直接回正文时必须兑底——否则那个模型上功能完全不可用。
+/// 反向对照：删掉 `extract_output` 里的正文回落 → 本用例红。
+#[test]
+fn 上游忽略强制工具时从正文兑底() {
+    let reply = crate::llm::ChatReply {
+        message: crate::llm::ChatMessage {
+            role: "assistant".into(),
+            content: Some("优化后的指令：\n把 A 改成 B".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: None,
+        },
+        usage: None,
+        finish_reason: Some("stop".into()),
+    };
+    let (text, via_tool) = extract_output(&reply);
+    assert_eq!(clean_output(&text), "把 A 改成 B", "降级路径仍要剥前言");
+    assert!(
+        !via_tool,
+        "降级必须报 false（它是「上游不守约定」的现场证据）"
+    );
+}
+
+/// 参数是坏 JSON（网关截断 / 模型自造）时不得整单失败：退回正文。
+#[test]
+fn 工具参数是坏json时退回正文() {
+    let reply = crate::llm::ChatReply {
+        message: crate::llm::ChatMessage {
+            role: "assistant".into(),
+            content: Some("正文里的结果".into()),
+            tool_calls: Some(vec![crate::llm::ToolCall {
+                id: "c1".into(),
+                r#type: "function".into(),
+                function: crate::llm::ToolCallFunction {
+                    name: TOOL_NAME.into(),
+                    arguments: "{\"instruction\": \"被截断".into(),
+                },
+            }]),
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: None,
+        },
+        usage: None,
+        finish_reason: Some("tool_calls".into()),
+    };
+    let (text, via_tool) = extract_output(&reply);
+    assert_eq!(text, "正文里的结果");
+    assert!(!via_tool);
+}
+
+/// 只认自己的工具名：别的工具（模型自己编的 / 网关注入的）不得被当成产物。
+#[test]
+fn 只认产物工具的参数() {
+    let reply = crate::llm::ChatReply {
+        message: crate::llm::ChatMessage {
+            role: "assistant".into(),
+            content: Some("正文".into()),
+            tool_calls: Some(vec![crate::llm::ToolCall {
+                id: "c1".into(),
+                r#type: "function".into(),
+                function: crate::llm::ToolCallFunction {
+                    name: "some_other_tool".into(),
+                    arguments: serde_json::json!({ "instruction": "不该被采用" }).to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: None,
+        },
+        usage: None,
+        finish_reason: Some("tool_calls".into()),
+    };
+    let (text, via_tool) = extract_output(&reply);
+    assert_eq!(text, "正文");
+    assert!(!via_tool);
+}
+
+/// 产物工具的定义必须：名字唯一、只有一个必填参数、描述里带上改写约束。
+/// 少了约束，模型会把「更可执行的指令」写成一篇说明。
+#[test]
+fn 产物工具的定义是单个必填参数() {
+    let def = tool_def();
+    assert_eq!(def.r#type, "function");
+    assert_eq!(def.function["name"], TOOL_NAME);
+    assert_eq!(def.function["parameters"]["required"][0], "instruction");
+    assert_eq!(
+        def.function["parameters"]["properties"]
+            .as_object()
+            .expect("必须有 properties")
+            .len(),
+        1,
+        "只该有一个参数（多一个就多一条跑偏的路）"
+    );
+    let desc = def.function["description"].as_str().unwrap_or_default();
+    assert!(desc.contains("忠实原意"), "描述里必须带改写约束: {desc}");
+    assert!(desc.contains("标识符"), "必须要求逐字保留路径/命令: {desc}");
+}
+
+/// 辅助调用必须**显式关闭**思考，而不是「不发思考字段」。
+///
+/// `Plan::follow()`（旧实现）在基线就思考的上游上等于关不掉——旧注释自己担心的
+/// 「思考挤占输出预算、把正文挤空」正是它防不住的。反向对照：改回 `Plan::follow()` → 红。
+#[test]
+fn 关闭思考是真的发关闭值而不是跟随上游() {
+    use crate::settings::ModelCfg;
+    let base = ModelCfg {
+        name: "m".into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "deepseek-v4".into(),
+        thinking_level: "max".into(),
+        thinking_format: "auto".into(),
+        ..ModelCfg::default()
+    };
+    let plan = off_thinking(&base);
+    assert_eq!(
+        plan.level,
+        Some(crate::thinking::Level::Off),
+        "必须是显式的 off 等级"
+    );
+    assert!(
+        plan.emits_request_fields(),
+        "必须会在请求体里写关闭字段（follow() 一个键都不写 = 关不掉）"
+    );
+}
+
+// ── clean_output ──────────────────────────────────────────────────────────
+
+#[test]
+fn 输出清理剥掉整体围栏() {
+    let raw = "```markdown\n把 crates/app/src/lib.rs 的 mod polish 加上注释\n```";
+    assert_eq!(
+        clean_output(raw),
+        "把 crates/app/src/lib.rs 的 mod polish 加上注释"
+    );
+}
+
+/// 正文内部本来就有代码块（用户要求「写个脚本」）：**不得**把内层围栏当外层剥掉。
+/// 反向对照：把 `strip_whole_fence` 里「body 不含 ``` 」那道判据删掉 → 本用例红。
+#[test]
+fn 输出清理保留正文内部的代码块() {
+    let raw = "写一个脚本，内容如下：\n\n```sh\necho hi\n```\n\n放到 .tmp/x.sh";
+    let out = clean_output(raw);
+    assert!(out.contains("```sh"), "内部代码块必须原样保留: {out}");
+    assert!(out.contains("echo hi"));
+    assert!(!out.starts_with("```"), "外层没有围栏，不得剥内层: {out}");
+}
+
+#[test]
+fn 输出清理剥掉独自占一行的前言() {
+    for raw in [
+        "优化后的指令：\n把 A 改成 B",
+        "**优化后的指令**：\n把 A 改成 B",
+        "改写结果:\n把 A 改成 B",
+    ] {
+        assert_eq!(clean_output(raw), "把 A 改成 B", "原文: {raw:?}");
+    }
+}
+
+/// 正文本身以冒号分节（`目标：…`）时**不得**被当成前言剥掉——那会丢掉真正的第一节。
+#[test]
+fn 输出清理不误伤正文里的冒号分节() {
+    let raw = "目标：把 A 改成 B\n验收：跑 cargo test -p app --lib";
+    assert_eq!(clean_output(raw), raw.trim());
+}
+
+/// 空行压平口径：**3 行以上连续空行压成 2 个空行**（模型爱在段落间留一大片），
+/// 末尾空白一律去掉。
+#[test]
+fn 输出清理压掉多余空行并去尾空白() {
+    assert_eq!(
+        clean_output("第一行\n\n\n\n\n第二行\n\n\n"),
+        "第一行\n\n\n第二行"
+    );
+    // 只有 2 个空行时原样保留（那是有意的段落间隔，不该被吞掉）
+    assert_eq!(clean_output("第一行\n\n\n第二行"), "第一行\n\n\n第二行");
+}
+
+#[test]
+fn 输出清理对空串安全() {
+    assert_eq!(clean_output(""), "");
+    assert_eq!(clean_output("   \n\t\n"), "");
+}
+
+// ── build_context ─────────────────────────────────────────────────────────
+
+/// 上下文必须带上工作区里的 `AGENTS.md` 与规则正文——否则「优化器看到的约束」与
+/// 「真跑时看到的约束」不一致，改写出来的指令会违反本项目纪律。
+#[test]
+fn 上下文包含工作区规则与记忆索引() {
+    let (state, dir) = mk_state("polish-ctx");
+    let cwd = dir.to_string_lossy().to_string();
+    std::fs::write(dir.join("AGENTS.md"), "本仓禁止使用 GIT_INDEX_FILE").unwrap();
+    std::fs::create_dir_all(dir.join(".coder/rules")).unwrap();
+    std::fs::write(
+        dir.join(".coder/rules/x.md"),
+        "---\nalwaysApply: true\n---\n提交信息用祈使语气",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".coder/memory")).unwrap();
+    std::fs::write(
+        dir.join(".coder/memory/facts.md"),
+        "---\ndescription: 一条记忆\n---\n正文\n",
+    )
+    .unwrap();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+
+    let ctx = build_context(&cwd, &state, &sid).text;
+    assert!(
+        ctx.contains("GIT_INDEX_FILE"),
+        "AGENTS.md 必须在上下文里: {ctx}"
+    );
+    assert!(ctx.contains("提交信息用祈使语气"), "规则正文必须在: {ctx}");
+    assert!(ctx.contains("一条记忆"), "记忆索引必须在: {ctx}");
+    assert!(ctx.contains("## 工作区"), "要说明是哪个工作区: {ctx}");
+}
+
+/// 空会话 / 空工作区：不带「最近的对话」段，也不该出现空标题。
+#[test]
+fn 空会话不产生空的最近对话段() {
+    let (state, dir) = mk_state("polish-ctx-empty");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let ctx = build_context(&cwd, &state, &sid).text;
+    assert!(!ctx.contains("最近的对话"), "没有历史时不得留空段: {ctx}");
+}
+
+/// 最近对话只取 user / assistant 正文，且**跳过**首轮上下文段（技能/MCP 清单）。
+#[test]
+fn 最近对话只取正文且跳过上下文段() {
+    let (state, dir) = mk_state("polish-ctx-recent");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    state
+        .db
+        .insert_context_message(&sid, "## 可用技能\n- 一堆清单")
+        .unwrap();
+    state
+        .db
+        .insert_message(&sid, crate::db::NewMessage::user("把 lib.rs 拆一下"))
+        .unwrap();
+    state
+        .db
+        .insert_message(&sid, crate::db::NewMessage::assistant("好的，我先看依赖"))
+        .unwrap();
+
+    let ctx = build_context(&cwd, &state, &sid).text;
+    assert!(ctx.contains("把 lib.rs 拆一下"), "用户原话要在: {ctx}");
+    assert!(ctx.contains("好的，我先看依赖"), "助手回应要在: {ctx}");
+    assert!(
+        !ctx.contains("一堆清单"),
+        "首轮上下文段不是人说的话，不得混进最近对话: {ctx}"
+    );
+}
+
+// ── 真实调用：强制工具路径 + 超时 ─────────────────────────────────────────
+
+/// 起一个假网关，记录收到的请求体。
+///
+/// 返回 `(base_url, 请求体清单, 收到请求数)`。`mode` 决定它怎么回：
+/// - `Tool`：按 `tool_choice` 的期望形态回一个 `tool_calls`（模拟正常上游）；
+/// - `Text`：回正文（模拟忽略 `tool_choice` 的上游）；
+/// - `Slow`：睡够 `slow_secs` 再回（模拟超时）。
+async fn stub_gateway(
+    mode: StubMode,
+    slow_secs: u64,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    use axum::extract::State as AxumState;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use axum::Router;
+
+    #[derive(Clone)]
+    struct St {
+        bodies: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        mode: StubMode,
+        slow_secs: u64,
+    }
+
+    async fn handler(
+        AxumState(st): AxumState<St>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> Response {
+        st.bodies.lock().unwrap().push(body.clone());
+        match st.mode {
+            StubMode::Tool => {
+                // 只有真的收到了强制工具才走这条：tool_choice 缺失时上游通常回正文，
+                // 那时本桩也该回正文——判据才有意义。
+                let forced = body
+                    .get("tool_choice")
+                    .and_then(|c| c.get("function"))
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if forced.is_empty() {
+                    return axum::Json(serde_json::json!({
+                        "choices": [{
+                            "message": {"role": "assistant", "content": "没有收到强制工具"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                    .into_response();
+                }
+                axum::Json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": forced,
+                                    "arguments": serde_json::json!({
+                                        "instruction": "把 crates/app/src/polish.rs 的超时预算写成常量"
+                                    }).to_string()
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                }))
+                .into_response()
+            }
+            StubMode::Text => axum::Json(serde_json::json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": "```\n把 A 改成 B\n```"},
+                    "finish_reason": "stop"
+                }]
+            }))
+            .into_response(),
+            StubMode::Slow => {
+                tokio::time::sleep(std::time::Duration::from_secs(st.slow_secs)).await;
+                axum::Json(serde_json::json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "太晚了"},
+                        "finish_reason": "stop"
+                    }]
+                }))
+                .into_response()
+            }
+        }
+    }
+
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler))
+        .with_state(St {
+            bodies: bodies.clone(),
+            mode,
+            slow_secs,
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/v1"), bodies)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StubMode {
+    Tool,
+    Text,
+    Slow,
+}
+
+/// 把一个会话的模型指向桩网关。
+///
+/// `model` 参与思考格式探测（`detect_format` 会看模型名）：传 `deepseek-v4` 就走
+/// `Format::Deepseek`（有公认的关闭写法），传一个无特征的名称则落到 `Format::Openai`
+/// （对那个格式，「不发思考字段」是唯一安全形态——见下面的 `openai原生格式不凭空发非法关闭值`）。
+fn point_model_at(state: &SharedState, base_url: &str, model: &str) {
+    let cfg = crate::settings::ModelCfg {
+        name: "stub".into(),
+        base_url: base_url.into(),
+        api_key: "k".into(),
+        model: model.into(),
+        context_window: 0,
+        max_tokens: 0,
+        vision: false,
+        thinking_level: String::new(),
+        thinking_map: String::new(),
+        thinking_format: "auto".into(),
+        effort_mode: "auto".into(),
+    };
+    crate::settings::save_models(&state.db, &[cfg], "stub").unwrap();
+}
+
+/// **端到端：真的发出带 `tool_choice` 的请求，产物从工具参数回来。**
+///
+/// 这条守的是本功能的形态本身。反向对照（都实测过）：
+/// ① 把 `finish` 里的 `Some(TOOL_NAME)` 改成 `None` → 请求体里没有 `tool_choice`，
+///    桩网关回正文「没有收到强制工具」，`via_tool=false`，用例红；
+/// ② 把 `extract_output` 改成只读 `content` → 正文是空串，用例红；
+/// ③ 把 `off_thinking` 改回 `Plan::follow()` → 请求体里没有关闭思考字段，第 ③ 条断言红。
+#[tokio::test]
+async fn 端到端强制单个工具并取回结构化产物() {
+    let (state, dir) = mk_state("polish-e2e-tool");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let (base, bodies) = stub_gateway(StubMode::Tool, 0).await;
+    // `deepseek` 进模型名 → `Format::Deepseek`，它有公认的关闭写法（`thinking.type = disabled`）。
+    point_model_at(&state, &base, "deepseek-v4");
+
+    let out = optimize(&state, &sid, "把超时改成常量").await.unwrap();
+    assert_eq!(
+        out.instruction, "把 crates/app/src/polish.rs 的超时预算写成常量",
+        "产物必须来自工具参数"
+    );
+    assert!(out.via_tool, "走的必须是工具路径");
+
+    let sent = bodies.lock().unwrap();
+    assert_eq!(sent.len(), 1, "一次调用只该发一个请求: {sent:?}");
+    let req = &sent[0];
+    // ① tools 里只有我们的产物工具
+    let tools = req["tools"].as_array().expect("必须带 tools");
+    assert_eq!(tools.len(), 1, "只该下发一个工具: {tools:?}");
+    assert_eq!(tools[0]["function"]["name"], TOOL_NAME);
+    // ② tool_choice 指向它（具名形态，不是 "required"）
+    assert_eq!(req["tool_choice"]["type"], "function");
+    assert_eq!(req["tool_choice"]["function"]["name"], TOOL_NAME);
+    // ③ 思考被**显式关闭**（不是「什么都不发」——那在基线就思考的上游等于关不掉）
+    assert_eq!(
+        req["thinking"]["type"], "disabled",
+        "Deepseek 格式必须发显式关闭值: {req}"
+    );
+    // ④ system 里有改写器身份与工作区上下文
+    let sys = req["messages"][0]["content"].as_str().unwrap_or_default();
+    assert!(sys.contains("指令改写器"), "system 必须是改写器: {sys}");
+    assert!(sys.contains("工作区"), "必须拼进工作区上下文: {sys}");
+    assert!(sys.contains("忠实原意"), "改写约束必须在 system 里: {sys}");
+}
+
+/// OpenAI 原生格式下**不得凭空发**一个非法的关闭值。
+///
+/// 这是 `crate::thinking` 已有的、有理由的取舍：`reasoning_effort` 没有 "off" 这类取值，
+/// 凭空发一个只会把请求打挂。所以对那个格式「不发思考字段」就是正确形态——
+/// 本条用例把这个边界固定下来，避免有人为了「Explicit 关闭」而在那里硬塞一个值。
+#[tokio::test]
+async fn openai原生格式不凭空发非法关闭值() {
+    let (state, dir) = mk_state("polish-e2e-openai");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let (base, bodies) = stub_gateway(StubMode::Text, 0).await;
+    // 名字无上游特征 → 探测成 `Format::Openai`
+    point_model_at(&state, &base, "some-local-model");
+
+    optimize(&state, &sid, "把 A 改成 B").await.unwrap();
+    let sent = bodies.lock().unwrap();
+    let req = &sent[0];
+    assert!(
+        req.get("reasoning_effort").is_none(),
+        "OpenAI 格式下不得凭空发 reasoning_effort（多数上游认为是非法值）: {req}"
+    );
+    assert!(
+        req.get("thinking").is_none(),
+        "这不是 Deepseek/Zai 格式: {req}"
+    );
+}
+
+/// 上游忽略 `tool_choice`（回正文）时功能仍可用，且 `via_tool=false` 让降级可见。
+/// 反向对照：`extract_output` 去掉正文回落 → 这里直接报「模型没有返回任何内容」。
+#[tokio::test]
+async fn 端到端上游回正文时降级但仍可用() {
+    let (state, dir) = mk_state("polish-e2e-text");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let (base, _bodies) = stub_gateway(StubMode::Text, 0).await;
+    point_model_at(&state, &base, "deepseek-v4");
+
+    let out = optimize(&state, &sid, "把 A 改成 B").await.unwrap();
+    assert_eq!(out.instruction, "把 A 改成 B", "围栏必须被剥掉");
+    assert!(!out.via_tool, "降级必须如实报 false");
+}
+
+/// **超时必须在上限内回来，且文案说清「不是连不上后端」。**
+///
+/// `deadline` 走参数正是为了这条：用例传 400ms，不必让门禁等 90s。
+/// 反向对照：把 `finish` 里的 `tokio::time::timeout` 去掉 → 本用例挂到桩网关的
+/// 5s 才回来（超过断言给的窗口），并且拿不到「本次优化超时」这句文案。
+#[tokio::test]
+async fn 超时在预算内返回并说清与连接无关() {
+    let (state, dir) = mk_state("polish-e2e-slow");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let (base, _bodies) = stub_gateway(StubMode::Slow, 30).await;
+    point_model_at(&state, &base, "deepseek-v4");
+
+    let prepared = prepare(&state, &sid, "把 A 改成 B").unwrap();
+    let started = std::time::Instant::now();
+    let err = finish(&state, prepared, std::time::Duration::from_millis(400))
+        .await
+        .expect_err("桩网关要 30s，400ms 预算内必须失败");
+    let spent = started.elapsed();
+    assert!(
+        spent < std::time::Duration::from_secs(5),
+        "必须在预算附近返回，实际等了 {spent:?}"
+    );
+    let msg = format!("{err:#}");
+    assert!(msg.contains("本次优化超时"), "文案要能被路由层分档: {msg}");
+    assert!(
+        msg.contains("连不上后端"),
+        "必须点明这与「连不上后端」是两回事（旧实现把两者混为一谈，用户去重启服务）: {msg}"
+    );
+}
+
+// ── 有界历史查询 ─────────────────────────────────────────────────────────
+
+/// 最近对话必须走**有界 SQL**，不能把整会话全列读进内存。
+///
+/// 实测依据：本机最大会话 `load_history` 形状读 1364 行 / 928K 字符（几乎全是
+/// `tool_result`），在单连接 `Mutex<Connection>` 里跑 122ms；本查询只读 8 行。
+/// 反向对照：把 `render_recent` 改回 `load_history` + 内存筛 → 下面的「不读工具结果」
+/// 结构断言红（`load_history` 的 SELECT 里有 `tool_result`）。
+#[test]
+fn 最近对话只读正文且跳过注入段() {
+    let (state, dir) = mk_state("polish-recent-bounded");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    // 注入段（kind='context'）不该出现
+    state
+        .db
+        .insert_context_message(&sid, "## 可用技能\n- 一堆清单")
+        .unwrap();
+    for i in 0..20 {
+        state
+            .db
+            .insert_message(&sid, crate::db::NewMessage::user(&format!("用户第{i}条")))
+            .unwrap();
+    }
+    let rows = state
+        .db
+        .recent_text_messages(&sid, RECENT_MESSAGES, PER_MESSAGE_CHARS)
+        .unwrap();
+    assert_eq!(rows.len(), RECENT_MESSAGES, "必须按上限截断");
+    // 时间顺序（旧的在前）
+    assert!(
+        rows[0].1.contains("用户第12条"),
+        "取到的是最近 8 条: {:?}",
+        rows[0]
+    );
+    assert!(
+        rows.iter().all(|(_, body)| !body.contains("一堆清单")),
+        "注入段不是人说的话，不得混进最近对话"
+    );
+    assert!(rows.iter().all(|(role, _)| role == "user"));
+}
+
+/// **`has_context` 必须真的反映「拼进去的上下文是否有内容」，不能恒为 true。**
+///
+/// 反向对照：把 `prepare` 里的 `has_context: !context.is_empty()` 改成 `true`，本用例红。
+///
+/// 为什么：`Optimized::has_context` 的文档与 `docs/CONFIGURATION.md` 都写着
+/// 「`has_context=false` 表示工作区里没有规则/记忆且会话无历史，结果仅基于这句话本身」，
+/// 前端据此提示「上下文为空，结果仅供参考」。而 `build_context` 在 `cwd` 非空时**总会**
+/// 拼一行「## 工作区」——`cwd` 又总是非空（`POST /api/sessions` 拒空 cwd）。于是这个字段
+/// 在任何真实会话里恒为 true，那句用户可见的提示**永远不会出现**：一个规则的会话
+/// （无 AGENTS.md、无规则、无记忆、无历史）与一个满配规则的会话，在回执上完全同形。
+///
+/// 判据：`has_context` 只统计**规则 / 记忆 / 最近对话**这三样实质内容，不含「工作区路径」
+/// 那一行——路径是定位信息，不是「约束或历史」。
+///
+/// **必须钉住 `CODER_DATA_DIR`**：`rules::collect` 会读全局层 `<数据目录>/rules/*.md`，
+/// 而默认 `state()` 只把数据目录挂进 `AppState.data_dir`、不碰进程级环境变量。本机
+/// `%APPDATA%\coder\rules` 里确实有全局规则——不钉住时这些用例测到的是「这台机器的
+/// 全局配置」，本用例第一次跑就因此红了（`substantive` 恒为 true，与代码无关）。
+#[test]
+fn 上下文为空时has_context才是false() {
+    let _pin = crate::test_support::pin_data_dir("polish-has-context");
+    let (state, dir) = mk_state("polish-has-context");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    // `prepare` 在未配置模型时会先返回「未配置可用的模型」——那是另一个缺陷，
+    // 与本条无关。给一个能过校验的配置（不会真的发请求，本用例只调 `prepare`）。
+    point_model_at(&state, "http://127.0.0.1:1/v1", "deepseek-v4");
+
+    // 空工作区 + 空会话：没有任何规则 / 记忆 / 历史。
+    // 注意 `.coder` 目录本身可能由测试夹具建出，但里面没有 rules/memory 内容。
+    let ctx = build_context(&cwd, &state, &sid).text;
+    assert!(
+        !ctx.contains("AGENTS.md 与规则") && !ctx.contains("最近的对话"),
+        "前提：这个工作区确实没有规则/记忆/历史（否则用例判的是别的东西）: {ctx}"
+    );
+
+    let prepared = prepare(&state, &sid, "把 A 改成 B").expect("准备阶段不该失败");
+    assert!(
+        !prepared.has_context,
+        "没有规则/记忆/历史时必须报 has_context=false（前端靠它提示「结果仅供参考」）"
+    );
+
+    // 加上一条历史后必须变 true。
+    state
+        .db
+        .insert_message(&sid, crate::db::NewMessage::user("之前聊过的事"))
+        .unwrap();
+    let prepared2 = prepare(&state, &sid, "把 A 改成 B").expect("准备阶段不该失败");
+    assert!(prepared2.has_context, "有历史之后必须变成 true");
+}
+
+/// 空会话 / 没有正文时返回空表（不要返回「一条空串」那种假数据）。
+#[test]
+fn 最近对话对空会话返回空表() {
+    let (state, dir) = mk_state("polish-recent-empty");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let rows = state
+        .db
+        .recent_text_messages(&sid, RECENT_MESSAGES, PER_MESSAGE_CHARS)
+        .unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// **超出字符预算时，必须保住「最新」那几条，而不是「最旧」那几条。**
+///
+/// 反向对照：把 `render_recent` 末尾的 `truncate_chars(&joined, MAX_RECENT_CHARS)`
+/// 换成保留尾部（或干脆去掉上限），本用例红。
+///
+/// 为什么：这段上下文的唯一用途是「理解用户**当前**意图」（函数名 `render_recent`、
+/// 段标题「最近的对话（尾段，仅供理解用户当前意图）」）。而 `truncate_chars` 保留的是
+/// **前缀**——8 条各 1500 字符的消息拼起来最多 12000 字符，一超预算被砍掉的正是最后
+/// （最新）那几条，模型于是拿着「很久以前聊的内容」去改写用户当前这句话。用户看到的是
+/// 「优化结果跑题」，且没有任何报错。
+#[test]
+fn 最近对话超预算时保住最新的几条() {
+    let (state, dir) = mk_state("polish-recent-budget");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    // 8 条各 1500 字符 → 12000+ 字符，远超 MAX_RECENT_CHARS(4000)。
+    for i in 0..RECENT_MESSAGES {
+        let body = format!("第{i}条开头|{}|第{i}条结尾", "填".repeat(PER_MESSAGE_CHARS));
+        state
+            .db
+            .insert_message(&sid, crate::db::NewMessage::user(&body))
+            .unwrap();
+    }
+    let out = render_recent(&state, &sid);
+    assert!(
+        out.chars().count() <= MAX_RECENT_CHARS,
+        "不得超预算（模型输入的每一段都有上限）"
+    );
+    let last = RECENT_MESSAGES - 1;
+    assert!(
+        out.contains(&format!("第{last}条开头")),
+        "最新的那条必须在（否则改写器拿旧意图改当前这句话）: {}",
+        &out[out.len().saturating_sub(300)..]
+    );
+    assert!(
+        !out.contains("第0条开头"),
+        "最旧的那条该被挤出去（预算优先给最近的对话）。实际首 200 字符: {}",
+        &out[..out.len().min(200)]
+    );
+}
+
+// ── 端点错误分档 ─────────────────────────────────────────────────────────
+
+/// 空的 `instruction` 必须是 400 而不是 500：用户清空输入框再点按钮，是很正常的一次点击。
+#[tokio::test]
+async fn 端点对空指令回400() {
+    let (state, dir) = mk_state("polish-route-empty");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let (status, v) = crate::test_support::post_json(
+        crate::routes::router().with_state(state),
+        format!("/api/sessions/{sid}/polish"),
+        serde_json::json!({ "instruction": "   " }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("指令为空"),
+        "要说清是空指令: {v}"
+    );
+}
+
+#[tokio::test]
+async fn 端点对不存在的会话回404() {
+    let (state, _dir) = mk_state("polish-route-404");
+    let (status, v) = crate::test_support::post_json(
+        crate::routes::router().with_state(state),
+        "/api/sessions/nope/polish".to_string(),
+        serde_json::json!({ "instruction": "改点什么" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{v}");
+}
+
+/// 未配置模型 → 400 且文案指向「模型」：这是用户唯一能自己处理的那种失败。
+#[tokio::test]
+async fn 端点未配置模型时回400并指明是模型问题() {
+    let (state, dir) = mk_state("polish-route-nomodel");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let (status, v) = crate::test_support::post_json(
+        crate::routes::router().with_state(state),
+        format!("/api/sessions/{sid}/polish"),
+        serde_json::json!({ "instruction": "改点什么" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("模型"),
+        "文案必须指向模型配置，否则用户只看到一个陌生词: {v}"
+    );
+}
+
+/// 超长指令 → 400（不是 413）：这是**业务**上限，判据在 `polish::MAX_INSTRUCTION_CHARS`，
+/// 与传输层的 `MAX_REQUEST_BODY_BYTES` 不是同一层。
+#[tokio::test]
+async fn 端点对超长指令回400() {
+    let (state, dir) = mk_state("polish-route-long");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let long = "字".repeat(MAX_INSTRUCTION_CHARS + 10);
+    let (status, v) = crate::test_support::post_json(
+        crate::routes::router().with_state(state),
+        format!("/api/sessions/{sid}/polish"),
+        serde_json::json!({ "instruction": long }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("过长"),
+        "{v}"
+    );
+}

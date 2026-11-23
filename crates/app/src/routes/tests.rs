@@ -1,0 +1,2926 @@
+//! `routes` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被 650 行测试淹没）。
+
+use super::runs::{
+    terminal_event_payload, AnswerReq, InputReq, QueueEditReq, QueueReq, RunEventsQuery,
+};
+use super::*;
+use crate::event::stream_error_payload;
+use axum::body::to_bytes;
+use axum::extract::FromRequestParts;
+use axum::extract::Query;
+use axum::http::HeaderMap;
+use axum::http::Request;
+use tower::ServiceExt as _;
+
+mod bgtask;
+mod notify;
+
+/// `GET uri` 并把响应体解析成 JSON，返回 `(状态码, JSON)`（三处端点用例共用）。
+///
+/// 两份 17~20 行的闭包副本**已经漂移**：一处对解析失败用裸 `unwrap()`，
+/// 另一处给出响应体全文。同一类失败在两条用例里给出不同诊断，排查时只会更费劲
+/// ——取信息更全的那份（并用既有的 `test_support::json_body`，它本来就是为这件事存在的）。
+async fn get_json(app: axum::Router, uri: String) -> (StatusCode, serde_json::Value) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    (status, crate::test_support::json_body(resp).await)
+}
+
+/// **回归护栏（前端卡「执行中」）**：SSE 流自终止的三条错误事件必须带
+/// `terminal:true`，否则前端 `subscribeRun` 的终态判据
+/// （`type==='done' || type==='cancelled' || terminal===true`）不成立：
+/// EventSource 会把「服务端正常关闭」当作可重连断线而反复重订阅，
+/// 输入框持续显示「Agent 执行中」并保留停止按钮，直到 15 秒心跳兜底。
+///
+/// 三条来源：run 不存在、查询 run 失败、重放事件失败，均由 `stream_error_payload`
+/// 统一构造。变异验证：去掉该函数里的 `"terminal": true` → 本用例失败。
+#[test]
+fn 流自终止错误事件带terminal标记() {
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    for msg in ["任务不存在", "查询任务失败", "读取事件失败"] {
+        let v = parse(&stream_error_payload(msg));
+        assert_eq!(v["type"], "error", "协议层仍是 error 类型: {v}");
+        assert_eq!(
+            v["terminal"], true,
+            "必须带 terminal:true，否则前端不收尾、输入框永久显示执行中: {v}"
+        );
+        assert_eq!(v["status"], "error", "需给出结构化 status 供前端区分: {v}");
+        assert_eq!(v["message"], msg, "必须透传可读原因: {v}");
+        assert_eq!(v["seq"], 0, "无真实事件行 id 时 seq 为 0: {v}");
+    }
+}
+
+/// 回归护栏：新建工作区目录名为 `YYYYMMDD-<六位随机字符>`，且**每次点击都不复用**。
+///
+/// 旧实现是 `~/.coder/workspace/<YYYY-MM-DD>/<HH-MM-SS>` 两级目录（同日聚合），
+/// 更早还是单级 `%Y-%m-%d` 且同日复用 —— 二者都会让同一天的多会话挤进一个工作区。
+/// 反向对照：把 `new_workspace` 的 stem 改回时间戳（或去掉随机后缀）→ 本用例红。
+#[test]
+fn 新建工作区目录名为日期加六位随机字符() {
+    let base = std::env::temp_dir().join(format!("coder-ws-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let day = chrono::Local::now().format("%Y%m%d").to_string();
+    assert_eq!(day.len(), 8, "日期段必须是紧凑 YYYYMMDD: {day}");
+
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let s = workspace_suffix();
+        assert_eq!(s.len(), 6, "随机后缀必须 6 位: {s}");
+        assert!(
+            s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+            "只允许 a-z0-9（Windows 目录名安全）: {s}"
+        );
+        // 目录名 = 日期段 + 短横线 + 随机段；同一秒内不得靠时间戳区分
+        let dir = next_available_dir(&base, &format!("{day}-{s}"));
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        // 目录名就是「日期段-随机段」，不接受任何额外前缀/层级（单级目录）
+        assert_eq!(name, format!("{day}-{s}"), "{name}");
+        seen.insert(name);
+    }
+    assert!(
+        seen.len() > 1,
+        "64 次生成必须出现不同目录名（0 熵 = 每次都撞名）: {seen:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 回归护栏：同一天内重复「新建工作区」不得复用同一目录；同一取自同一名字时
+/// 第二次必须追加序号得到独立目录。
+#[test]
+fn 新建工作区同秒撞名时追加序号() {
+    let base = std::env::temp_dir().join(format!("coder-ws-avail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let stem = "20261010-abc123";
+    let first = next_available_dir(&base, stem);
+    std::fs::create_dir_all(&first).unwrap();
+    assert!(first.ends_with(stem), "{}", first.display());
+    let second = next_available_dir(&base, stem);
+    assert!(
+        second.ends_with("20261010-abc123-2"),
+        "{}",
+        second.display()
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 回归护栏：终态合成事件必须**如实区分** done / cancelled / interrupted / error。
+///
+/// 旧实现在两处重复硬编码 `_ => "error"` + `message: "任务已结束"`：
+/// ① `interrupted` 被退化成普通 error，且真实 `runs.error` 被丢弃；
+/// ② 前端拿不到任何区分依据，只会渲染成 [错误] 或干脆什么都不显 ——
+/// 这正是「任务莫名中断、界面上没有任何提示」的直接成因。
+#[tokio::test]
+async fn 会话token汇总带上当前生效模型的上下文窗口() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let (state, dir) = crate::test_support::state("session-tokens-window");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    // 两个窗口差 5 倍的模型（实测本机配置就是 200k~1000k）
+    let models = serde_json::json!([
+        { "name": "small", "base_url": "http://x/v1", "api_key": "k", "model": "small-m", "context_window": 200000 },
+        { "name": "big",   "base_url": "http://x/v1", "api_key": "k", "model": "big-m",   "context_window": 1000000 },
+    ]);
+    db.set_setting("llm_models", &models.to_string()).unwrap();
+    db.set_setting("llm_active", "small").unwrap();
+
+    let get = |uri: String, st: crate::state::SharedState| async move {
+        let app = super::router().with_state(st);
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+
+    // ① 未给会话指定模型 → 取全局默认（small = 200000）
+    let v = get(format!("/api/sessions/{sid}/tokens"), state.clone()).await;
+    assert_eq!(
+        v["context_window"], 200000,
+        "无会话级模型时应回落全局默认模型的窗口: {v}"
+    );
+
+    // ② 给会话单独指定 big → 窗口必须跟着变（1000000）。
+    //    这一条是本题的核心：若实现取全局默认而不按会话解析，
+    //    占用率会差 5 倍，而界面看不出任何异常。
+    crate::session_models::set(&db, &sid, "big").unwrap();
+    let v = get(format!("/api/sessions/{sid}/tokens"), state.clone()).await;
+    assert_eq!(
+        v["context_window"], 1000000,
+        "会话级模型决定窗口——取全局默认会让占用率差数倍而界面看不出来: {v}"
+    );
+
+    // ③ 不存在的会话也必须给出窗口（0 或全局值），且**不得 500**：
+    //    底栏对未知会话只是不渲染占用率，不该让整个读数请求失败。
+    let v = get("/api/sessions/__nope__/tokens".to_string(), state.clone()).await;
+    assert!(
+        v["context_window"].is_number(),
+        "未知会话也必须回一个数值型窗口（前端据此决定是否渲染占用率）: {v}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **token 读数读失败时必须报错，不得把 `current_prompt_tokens` 压成 0。**
+///
+/// 为什么：前端拿它直接渲染「上下文占用 N / M」。0 的含义是「上下文是空的」，
+/// 用户会据此判断「还能塞很多」——而真实情况是读不出来。同一响应里的另两个读数
+/// 与同一响应里的 `message_token_totals` 读失败同一口径（`7x24服务器标准`：读不到 ≠ 0）。
+///
+/// **为什么是静态判据而不是行为用例**（实测踩过）：毒化连接锁后，同一个 match 里的
+/// `message_token_totals` **先**失败，整个路由照样返回错误——行为用例于是**假绿**
+/// （把 `.unwrap_or(0)` 改回去仍然通过）。要单独毒化第三个查询做不到（同一个连接）。
+/// 所以钉源码形状：那个查询必须是 `?`/`Ok(...)` 形态参与 match，而不是就地 `.unwrap_or(0)`。
+#[test]
+fn token读数读失败不得压成零() {
+    let src = include_str!("sessions.rs");
+    let pos = src
+        .find("let current_prompt =")
+        .expect("找不到 `let current_prompt =`（改名后本判据失联）");
+    let seg: String = src[pos..].chars().take(200).collect();
+    assert!(
+        !seg.contains("unwrap_or(0)"),
+        "`current_prompt_tokens` 读失败被压成 0——前端会渲染成「上下文是空的」:\n{seg}"
+    );
+    // 它必须作为 match 的一个臂参与（与 `message_token_totals` 同等对待），而不是被就地降级。
+    assert!(
+        src.contains("(Ok(main), Ok(current_prompt))"),
+        "两个读数必须同进 match，谁失败都报错"
+    );
+}
+
+#[tokio::test]
+async fn 终态事件如实反映中断与失败原因() {
+    let (state, dir) = crate::test_support::state("term-ev");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+
+    // done：terminal，无文案（保持旧行为）
+    let r1 = db.create_run(&sid, "t", None).unwrap();
+    db.finish_run(&r1.id, "done", None).unwrap();
+    let v = parse(&terminal_event_payload(&state, &r1.id, 7));
+    assert_eq!(v["type"], "done");
+    assert_eq!(v["terminal"], true);
+    assert_eq!(v["status"], "done");
+    assert_eq!(v["message"], "");
+    assert_eq!(v["seq"], 7);
+
+    // interrupted：type 仍为 error（事件协议不变）但 status/message 必须体现「中断」
+    let r2 = db.create_run(&sid, "t2", None).unwrap();
+    db.finish_run(&r2.id, "interrupted", Some("仅保留于子会话之外的中断"))
+        .unwrap();
+    let v2 = parse(&terminal_event_payload(&state, &r2.id, 0));
+    assert_eq!(v2["type"], "error");
+    assert_eq!(v2["status"], "interrupted", "前端靠 status 区分中断");
+    assert!(
+        v2["message"].as_str().unwrap().contains("中断"),
+        "文案必须说明是中断: {v2}"
+    );
+    assert!(
+        v2["message"]
+            .as_str()
+            .unwrap()
+            .contains("仅保留于子会话之外的中断"),
+        "必须透传真实原因，不得硬编码「任务已结束」: {v2}"
+    );
+    assert_ne!(v2["message"], "任务已结束", "不得用模糊文案覆盖真实原因");
+
+    // interrupted 且原因为空：仍有可读兜底（而不是空文案）
+    let r3 = db.create_run(&sid, "t3", None).unwrap();
+    db.finish_run(&r3.id, "interrupted", None).unwrap();
+    let v3 = parse(&terminal_event_payload(&state, &r3.id, 0));
+    assert_eq!(v3["status"], "interrupted");
+    assert!(
+        !v3["message"].as_str().unwrap().is_empty(),
+        "无原因时也要有可读说明"
+    );
+
+    // error：透传真实失败原因（旧实现丢弃它，只留「任务已结束」）
+    let r4 = db.create_run(&sid, "t4", None).unwrap();
+    db.finish_run(&r4.id, "error", Some("LLM 调用失话: 401"))
+        .unwrap();
+    let v4 = parse(&terminal_event_payload(&state, &r4.id, 0));
+    assert_eq!(v4["type"], "error");
+    assert_eq!(v4["status"], "error");
+    assert!(
+        v4["message"].as_str().unwrap().contains("401"),
+        "必须带上真实失败原因: {v4}"
+    );
+
+    // cancelled：terminal，无文案
+    let r5 = db.create_run(&sid, "t5", None).unwrap();
+    db.finish_run(&r5.id, "cancelled", None).unwrap();
+    let v5 = parse(&terminal_event_payload(&state, &r5.id, 0));
+    assert_eq!(v5["type"], "cancelled");
+    assert_eq!(v5["message"], "");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **读 run 失败 / run 不存在，都不能被复述成「任务已结束」。**
+///
+/// 缺陷（2026-10-21 实测）：旧实现是 `state.db.get_run(run_id).ok().flatten()`，把
+/// `Err`（服务端读库故障）与 `Ok(None)`（查无此 run）压成同一个 `None`，两者都落到
+/// `terminal_payload_json` 的默认分支、显示「任务已结束」。对用户这是**编造的事实**：
+/// 真实成因可能是服务端读不到库，重连/重试就好，而不是「任务确实结束了」。
+///
+/// 三条分支必须各自可辨：
+/// - 读到 run → 如实反映其终态（由上面那条 `终态事件如实反映中断与失败原因` 覆盖）；
+/// - 查无此 run → 说明「任务不存在」；
+/// - 读库失败 → 说明读取失败（服务端故障），并且**记 error 日志**。
+///
+/// 故障注入：毒化 `Db` 的 `Mutex`。这是 `Db::lock` 里唯一可稳定制造的故障路径
+/// （不需要真坏库）；注入后**凡是走 `lock()` 的调用都必 Err**，所以必须先做完
+/// 一切正常路径的准备工作再注入。
+#[test]
+fn 终态事件不得把读库失败或查无此run复述成任务已结束() {
+    let (state, dir) = crate::test_support::state("term-ev-dbfail");
+    let db = state.db.clone();
+
+    // ① 查无此 run（DB 正常）：必须说「任务不存在」，不得说「任务已结束」
+    let v = serde_json::from_str::<serde_json::Value>(&terminal_event_payload(
+        &state,
+        "no-such-run-id",
+        0,
+    ))
+    .unwrap();
+    assert_eq!(v["terminal"], true, "仍必须是终态事件: {v}");
+    let msg = v["message"].as_str().unwrap_or("");
+    assert_eq!(msg, "任务不存在", "查无此 run 应如实说明: {v}");
+
+    // ② 毒化连接锁 → 之后任何 lock() 都返回 Err
+    let conn = db.0.clone();
+    let _ = std::thread::spawn(move || {
+        let _g = conn.lock().unwrap();
+        panic!("毒化数据库连接锁（测试注入，用于制造读库失败）");
+    })
+    .join();
+
+    // 前置自检：故障注入真的生效了，否则下面的断言只能证明「一切正常」
+    assert!(
+        db.get_run("any").is_err(),
+        "故障注入未生效：get_run 仍然成功，本条用例不成立"
+    );
+
+    // ③ 读库失败：文案必须指向「读取失败」，且不得是「任务已结束」
+    let v2 =
+        serde_json::from_str::<serde_json::Value>(&terminal_event_payload(&state, "any-run", 0))
+            .unwrap();
+    assert_eq!(v2["terminal"], true, "终态语义不变: {v2}");
+    let msg2 = v2["message"].as_str().unwrap_or("");
+    assert_ne!(msg2, "任务已结束", "读库失败不得复述成任务已结束: {v2}");
+    assert!(
+        msg2.contains("读取") && msg2.contains("失败"),
+        "文案必须指向「读取失败」这个真实成因: {v2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：**读库失败时必须就地收尾**，不得让 SSE 的轮询循环永久空转。
+///
+/// 旧判据 `get_run(..).ok().flatten().is_some_and(is_terminal)` 把三种处境压成同一个 `false`：
+/// ① 还在跑（应继续轮询）② 查无此 run ③ **读不到库**（连接锁中毒 / 磁盘 IO 错）。
+/// 后两种会让下面那个 `loop { … sleep(300ms) }` **永不退出**：一条请求就永久占用一个后台
+/// task 与一条 SSE 连接，客户端只看到一行挂着的「执行中」，而服务端不会报任何错。
+///
+/// 三态口径：终态 → 收尾；仍活跃 → 继续；读失败 → 当作终态收尾（理由如实说明）。
+///
+/// 反向对照：把 `sse_stream_should_end` 改回 `get_run(..).ok().flatten().is_some_and(..)`，
+/// 「读库失败」那条断言立刻变红（而且后面取响应体的 `timeout` 会超时——这正是生产的症状）。
+#[tokio::test]
+async fn 读库失败时SSE必须收尾而不是永久空转() {
+    let (state, dir) = crate::test_support::state("sse-db-fail");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "跑着", None).unwrap();
+    db.update_run_status(&run.id, "running").unwrap();
+
+    // ① 健康库 + 活跃 run：**不得**收尾（仍应继续轮询）
+    assert!(
+        !runs::sse_stream_should_end(&state, &run.id),
+        "活跃 run 不得被当成终态：那会让正在跑的任务 SSE 立即断开"
+    );
+    // ② 健康库 + 查无此 run：应收尾（无从推进）
+    assert!(
+        runs::sse_stream_should_end(&state, "no-such-run"),
+        "查无此 run 应收尾，否则同样空转"
+    );
+
+    // ③ 毒化连接锁 → 读库恒失败
+    let conn = db.0.clone();
+    let _ = std::thread::spawn(move || {
+        let _g = conn.lock().unwrap();
+        panic!("毒化数据库连接锁（测试注入，用于制造读库失败）");
+    })
+    .join();
+    assert!(db.get_run(&run.id).is_err(), "故障注入未生效：读库仍成功");
+    assert!(
+        runs::sse_stream_should_end(&state, &run.id),
+        "读库失败必须当终态收尾：否则轮询循环永不退出，单条请求就永久占一个后台 task"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：`outcome` 摘要必须能作为**合法终态事件**被重放。
+///
+/// 这是 `db::finish_run` 不再整表删事件的前提：前端 `subscribeRun` 只认
+/// `type==='done' | 'cancelled' | terminal===true`。若摘要写成 `type="outcome"`
+/// 而不带 `terminal:true`，重放到它的客户端就会卡住不收尾（事件流不结束）。
+#[tokio::test]
+async fn 终态摘要可作为合法终态事件重放() {
+    let (state, dir) = crate::test_support::state("term-replay");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "任务", None).unwrap();
+    // 模拟执行中产生的重型事件 + 终态
+    db.append_run_event(
+        &run.id,
+        r#"{"type":"block_delta","block_id":"b","data":{"text":"hi"}}"#,
+    )
+    .unwrap();
+    db.finish_run(&run.id, "interrupted", Some("进程重启回收"))
+        .unwrap();
+
+    // 从 since=0 订阅：必须收到那条摘要，且它本身就是一个终态事件
+    let resp = runs::run_events(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        HeaderMap::new(),
+        AxumQuery(RunEventsQuery { since: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("\"terminal\":true"), "应重放终态事件: {text}");
+    assert!(
+        text.contains("\"status\":\"interrupted\""),
+        "应如实带中断状态: {text}"
+    );
+    assert!(text.contains("中断"), "中断文案应透传: {text}");
+    // 重型事件不得泄漏回来（它已被终态清理）
+    assert!(
+        !text.contains("\"text\":\"hi\""),
+        "重型流式事件应在终态被清理，不得重放: {text}"
+    );
+
+    // since 已越过摘要（客户端已消费过）→ 仍必须补发终态，不得以空 EOF 结束
+    let seq = db.run_event_max_seq(&run.id).unwrap();
+    let resp2 = runs::run_events(
+        State(state),
+        AxumPath(run.id.clone()),
+        HeaderMap::new(),
+        AxumQuery(RunEventsQuery { since: Some(seq) }),
+    )
+    .await;
+    let raw2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    let text2 = String::from_utf8_lossy(&raw2);
+    assert!(
+        text2.contains("\"terminal\":true"),
+        "起点越过摘要时必须补发终态，否则前端永远收不到 onEnd: {text2}"
+    );
+    assert!(text2.contains("\"status\":\"interrupted\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：会话仍在跑时，`GET /messages` 不得把进行中的工具调用写成中断占位。
+///
+/// 实测（2026-09-21）：进程一直活着，一个长工具尚未返回，刷新会话却看到
+/// 「工具结果缺失：上次任务中断（进程重启/看门狗重启）」——那是 list_messages 无条件
+/// backfill 的产物，不是真重启。
+#[tokio::test]
+async fn 活跃会话拉历史不把进行中工具写成中断() {
+    let (state, dir) = crate::test_support::state("list-msg-active");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "进行中", None).unwrap();
+    db.update_run_status(&run.id, "running").unwrap();
+    let calls =
+        r#"[{"id":"call_live","type":"function","function":{"name":"list_dir","arguments":"{}"}}]"#;
+    db.insert_message(
+        &sid,
+        crate::db::NewMessage::assistant_calls(Some("派发"), calls),
+    )
+    .unwrap();
+
+    let resp = list_messages(
+        State(state.clone()),
+        AxumPath(sid.clone()),
+        AxumQuery(MessagesQuery {
+            include_superseded: true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hist = db.load_history(&sid).unwrap();
+    assert!(
+        hist.iter().all(|m| m.role != "tool"),
+        "活跃会话拉历史不得写中断占位: {:?}",
+        hist.iter().map(|m| &m.role).collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 呈现意图随消息下发（服务端权威）：折叠 / 结论回声 / 展示器键三件都由后端声明。
+///
+/// 为什么必须在**端点层**钉：投影算对了却没接进响应，前端拿到的仍是裸消息——
+/// 纯函数单测全绿、界面照旧（本仓记过「算对了但没接线」的形态两回）。
+/// 反向对照：把 `list_messages` 里的 `annotate` 换回裸 `m` → 本用例四条断言全红。
+#[tokio::test]
+async fn 消息端点下发呈现意图() {
+    let (state, dir) = crate::test_support::state("list-msg-render");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    db.insert_message(&sid, crate::db::NewMessage::user("做个事"))
+        .unwrap();
+    db.insert_message(&sid, crate::db::NewMessage::assistant("我这就去改"))
+        .unwrap();
+    db.insert_message(
+        &sid,
+        crate::db::NewMessage::tool_result(
+            "c1",
+            "finish_task",
+            "{}",
+            r#"{"ok":true,"finished":true,"summary":"结论"}"#,
+        ),
+    )
+    .unwrap();
+    // 后端 `persist_finish_summary` 另落的回声
+    db.insert_message(&sid, crate::db::NewMessage::assistant("结论"))
+        .unwrap();
+    // 模型幻觉出的工具名（`Read-File`）：展示器键必须已归一
+    db.insert_message(
+        &sid,
+        crate::db::NewMessage::tool_result("c2", "Read-File", "{}", r#"{"ok":true,"output":"x"}"#),
+    )
+    .unwrap();
+
+    let resp = list_messages(
+        State(state.clone()),
+        AxumPath(sid.clone()),
+        AxumQuery(MessagesQuery {
+            include_superseded: true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let msgs = v["messages"].as_array().expect("响应必须有 messages 数组");
+    assert_eq!(msgs.len(), 5, "五条消息都要下发: {v}");
+
+    assert_eq!(
+        msgs[1]["render"]["folded"], true,
+        "收尾之前的正文要声明折叠"
+    );
+    assert_eq!(
+        msgs[2]["render"]["view"], "finish_task",
+        "工具行要有展示器键"
+    );
+    assert_eq!(
+        msgs[3]["render"]["echo"], true,
+        "与卡正文逐字相同的行要声明回声"
+    );
+    assert_eq!(
+        msgs[4]["render"]["view"], "read_file",
+        "幻觉名必须在服务端归一到展示器键"
+    );
+    assert!(
+        msgs[0].get("render").is_none(),
+        "没有呈现意图的行不带 render 键（否则每行都多一个空对象）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：include_superseded 接受 0/1/true/false（文档承诺 0/1，旧实现只认
+/// true/false 会 400）；缺省为 true。
+#[tokio::test]
+async fn include_superseded_接受0和1() {
+    let cases: [(&str, bool); 5] = [
+        ("include_superseded=0", false),
+        ("include_superseded=1", true),
+        ("include_superseded=false", false),
+        ("include_superseded=true", true),
+        ("", true), // 缺省
+    ];
+    for (qs, want) in cases {
+        let req = Request::builder().uri(format!("/?{qs}")).body(()).unwrap();
+        let (mut parts, _) = req.into_parts();
+        let q = <Query<MessagesQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &())
+            .await
+            .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
+        assert_eq!(q.include_superseded, want, "qs={qs:?}");
+    }
+}
+
+/// 回归护栏：`/api/runs/:id/status` 必须如实返回 status / seq / terminal。
+///
+/// 这个端点是「浏览器把标签页切到后台 → SSE 被掐断 → 回到前台界面卡住必须 F5」的
+/// 修复基础：前台只在事件流不可信时调用它来取得权威状态与事件游标。三件事必须成立：
+/// ① `seq` 与 `/events?since=` 同源（`runs::run_events.id`），否则重订阅会丢事件或重复；
+/// ② 活跃 run 的 `terminal` 为 false（前端据此重建流而不是收尾）；
+/// ③ 终态 run 的 `terminal` 为 true 且带 `error`（前端据此收尾并展示原因）。
+#[tokio::test]
+async fn 运行状态端点返回权威游标与终态标志() {
+    let (state, dir) = crate::test_support::state("run-status");
+    let db = state.db.clone();
+
+    let session = db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = db.create_run_if_idle(&session.id, "hello", None).unwrap();
+
+    // ① 活跃 run：terminal=false，seq 与 runs::run_events 的 max(id) 一致（未产生事件时为 0）
+    let resp = runs::run_status(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+    )
+    .await;
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["status"], "pending");
+    assert_eq!(v["terminal"], false, "活跃 run 不得报终态");
+    assert_eq!(v["seq"], 0);
+
+    // 产生一条事件后再查：seq 必须跟随 runs::run_events.id
+    let seq = db
+        .append_run_event(
+            &run.id,
+            r#"{"type":"block_delta","block_id":"b","data":{"text":"a"}}"#,
+        )
+        .unwrap();
+    let resp = runs::run_status(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+    )
+    .await;
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["seq"], seq, "seq 必须与 /events?since= 同源");
+
+    // ② 终态 run：terminal=true 且带真实原因
+    db.finish_run(&run.id, "interrupted", Some("进程重启"))
+        .unwrap();
+    let resp = runs::run_status(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+    )
+    .await;
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["status"], "interrupted");
+    assert_eq!(v["terminal"], true);
+    assert_eq!(
+        v["error"], "进程重启",
+        "终态原因必须如实透传，前端据此提示用户"
+    );
+
+    // ③ 不存在的 run：视为终态（无从推进也无从恢复），不得让调用方陷入等待
+    let resp = runs::run_status(
+        axum::extract::State(state.clone()),
+        axum::extract::Path("no-such-run".to_string()),
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["terminal"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：局域网地址枚举必须排除虚拟/代理网卡（Clash fake-ip 保留段
+/// 198.18.0.0/15、VMware/Hyper-V vEthernet 等），只保留真实物理网卡 IPv4。
+#[test]
+fn lan_urls_排除虚拟网卡地址() {
+    let urls = lan_urls();
+    // 物理网卡存在性无法在 CI 保证，但若本机有多网卡，绝不能出现虚拟段
+    for u in &urls {
+        let ip = u.trim_start_matches("http://").split(':').next().unwrap();
+        assert!(!ip.starts_with("198.18."), "Clash fake-ip 不得入选: {u}");
+        assert!(!ip.starts_with("198.19."), "Clash fake-ip 不得入选: {u}");
+    }
+}
+
+/// 回归护栏：盘根判定。`D:\` 必须判为根（父为空串会回到自身）；其子目录 `D:\x`
+/// 不是根；`/` 是根；相对路径既不是根、也不得返回空串父路径（否则前端会导航到 ""）。
+#[test]
+fn 盘根判定与相对路径() {
+    use std::path::Path;
+    // 盘根（Windows）
+    assert!(is_drive_root(Path::new("D:\\")), "D:\\ 应判为盘根");
+    // 盘根的子目录不是根
+    assert!(!is_drive_root(Path::new("D:\\x")), "D:\\x 不是盘根");
+    assert!(!is_drive_root(Path::new("D:\\x\\y")), "D:\\x\\y 不是盘根");
+    // 相对路径：不是根（否则「↑ 上级」会被错误禁用）
+    assert!(
+        !is_drive_root(Path::new("target")),
+        "相对路径不是盘根——此前会误判为根导致上级按钮失效"
+    );
+    // 相对路径的父路径必须是 None（不得是空串，避免前端导航到 ""）
+    let p = Path::new("target");
+    let parent: Option<String> = if p.parent().is_none() || is_drive_root(p) {
+        None
+    } else {
+        p.parent()
+            .map(|q| q.to_string_lossy().into_owned())
+            .filter(|q| !q.is_empty())
+    };
+    assert_eq!(parent, None, "相对路径不应给出空串父路径");
+}
+
+/// 回归护栏：非法 `mode` 必须 **400 拒绝**，而不是静默按默认模式受理。
+///
+/// 为什么这条值得单列：旧实现读库宽松、请求严格；单系统后所有模式值都必须拒绝，
+/// 客户端写错 `"readonly"` / `"Plan"`
+/// 时会拿到一个**能改文件**的任务，而它以为要的是只读。降级方向必须是拒绝而不是放行。
+///
+/// 内部模式 `plan` 也归这条：它的能力由「工作区目录不存在」触发，不由客户端选。
+///
+/// 会话级锁定：**首个任务定格模式**，此后同一会话的轮次一律用它；
+/// 带**不同**显式模式 → 409，带相同/省略 → 沿用锁定值。
+///
+/// 为什么单列：锁定错误不会报错，只会静默给出「用户以为切了、实际没切」的整轮行为。
+/// 另外它同时钉住路由层对 `session_mode_lock` 返回值的映射（`locked=false` 必须是
+/// 「未锁定」而不是「锁定为默认全能力」——写反时**首个**带模式的任务就会被 409 拒）。
+///
+/// 会话级锁定（模板：锁定为默认全能力）——首个任务**不带模式** ⇒ 锁定为默认，
+/// 之后带具体模式必须被 409 拒（否则「锁了个寂寞」）。
+///
+/// 指令预览端点必须**同源地**写出模型事实：它直接调 `build_system_prompt*`，事实按
+/// `kind` / `session_id` 解析——主对话取该会话生效的模型。
+///
+/// 为什么走真路由：`prompt_preview` 里少传一次事实，函数级用例全绿，而设置页的预览里就是没有
+/// 那两行（本项目栽过「登记了却没有渲染分支」的同类跟头）。反向对照：把 `prompt_preview` 的
+/// `model_identity.as_ref()` 换成 `None` → 本用例红。
+#[tokio::test]
+async fn 指令预览写明模型与图片能力() {
+    let (state, dir) = crate::test_support::state("prompt-preview-identity");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let mk = |name: &str, id: &str, vision: bool| crate::settings::ModelCfg {
+        name: name.into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: id.into(),
+        vision,
+        ..crate::settings::ModelCfg::default()
+    };
+    crate::settings::save_models(
+        &state.db,
+        &[
+            mk("看图模型", "vision-model", true),
+            mk("纯文本模型", "text-model", false),
+        ],
+        "看图模型",
+    )
+    .unwrap();
+
+    let app = super::router().with_state(state.clone());
+    let qs = urlencoding(&cwd);
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { get_json(app, uri).await }
+    };
+    let system_of = |v: &serde_json::Value| v["system"].as_str().unwrap_or_default().to_string();
+
+    // ① 默认模型能读图 → 预览里就该这么写
+    let (status, v) = get(format!("/api/prompt?cwd={qs}&session_id={sid}")).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let system = system_of(&v);
+    assert!(
+        system.contains("- 模型：看图模型（上游模型 ID：vision-model；"),
+        "{system}"
+    );
+    assert!(system.contains("- 图片输入：支持"), "{system}");
+
+    // ② 会话级换成不能读图的模型 → 预览跟着变（取的是会话生效值，不是全局默认）
+    crate::session_models::set(&state.db, &sid, "纯文本模型").unwrap();
+    let (_, v) = get(format!("/api/prompt?cwd={qs}&session_id={sid}")).await;
+    let system = system_of(&v);
+    assert!(
+        system.contains("- 模型：纯文本模型（上游模型 ID：text-model；"),
+        "{system}"
+    );
+    assert!(system.contains("- 图片输入：不支持"), "{system}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `GET /api/prompt` 必须如实报出「会话绑的模型没生效」。
+///
+/// 守的真缺陷（2026-11-21 审查）：本端点曾只取 `Resolution.model`，把
+/// `Resolution.problems` 整份丢掉。于是用户给会话绑了一个已删除的模型时，预览显示
+/// 「一切正常」（system 里写的是回落后的默认模型、没有任何提示），而设置页的同源视图
+/// 明确打着「已不在模型列表中」——两处对同一件事给出相反答案，且谁都不报错。
+///
+/// 为什么必须走真路由：`problems` 在 `resolve_model` 里产生、在**本端点的 JSON 装配处**
+/// 被丢弃，函数级用例（直接调 `resolve_model`）全绿也看不见这次丢弃。
+///
+/// 反向对照：把响应里的 `"model_problems": resolution.problems` 换成
+/// `Vec::<String>::new()`（或删掉该字段）→ 本用例第一条断言立刻红。
+#[tokio::test]
+async fn 指令预览如实报出未生效的模型绑定() {
+    let (state, dir) = crate::test_support::state("prompt-preview-problems");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let mk = |name: &str, id: &str| crate::settings::ModelCfg {
+        name: name.into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: id.into(),
+        ..crate::settings::ModelCfg::default()
+    };
+    crate::settings::save_models(&state.db, &[mk("有效模型", "good-model")], "有效模型").unwrap();
+
+    let app = super::router().with_state(state.clone());
+    let qs = urlencoding(&cwd);
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { get_json(app, uri).await }
+    };
+    let problems_of = |v: &serde_json::Value| -> Vec<String> {
+        v["model_problems"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // ① 会话绑了一个不存在的模型 → 必须如实报出来，且 system 里写的是真的会用的那个
+    crate::session_models::set(&state.db, &sid, "早就删掉的模型").unwrap();
+    let (status, v) = get(format!("/api/prompt?cwd={qs}&session_id={sid}")).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(
+        problems_of(&v).iter().any(|p| p.contains("早就删掉的模型")),
+        "会话级绑定已失效必须出现在 model_problems 里: {v}"
+    );
+    assert!(
+        v["system"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("有效模型"),
+        "回落到默认模型后 system 必须写那个真的会用的模型: {v}"
+    );
+    assert_eq!(
+        v["model_source"], "default",
+        "回落来源要如实写（不是 session_override）: {v}"
+    );
+
+    // ② 绑定换成一个存在的模型 → problems 必须清空（判据不能是「有绑定就报」）
+    crate::session_models::set(&state.db, &sid, "有效模型").unwrap();
+    let (_, v) = get(format!("/api/prompt?cwd={qs}&session_id={sid}")).await;
+    assert!(
+        problems_of(&v).is_empty(),
+        "绑定生效时 problems 必须为空: {v}"
+    );
+    assert_eq!(v["model_source"], "session_override", "{v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 内部模式 `plan` 不接受客户端提交：400 且原因里列出真正可用的模式名。
+///
+/// 回归护栏：只读模式必须**穿过队列**活下来。
+///
+/// 反例（很容易写成）：出队时丢掉排队条目携带的字段 —— 用户以 `plan`
+/// 排队的任务会在真正执行时静默升级为全能力，那是**扩大权限**且界面上看不出区别。
+///
+/// 无上限时一次请求即可撑大 DB 与上下文（局域网下同网段设备皆可发）；上限内正常受理。
+#[tokio::test]
+async fn 消息正文与图片有上限() {
+    let (state, dir) = crate::test_support::state("chat-cap");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    // ① 正文超限 → 413，且不创建 run
+    let resp = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: sid.clone(),
+            content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert!(
+        v["error"].as_str().unwrap().contains("过大"),
+        "应说明过大: {v}"
+    );
+
+    // ② 图片总量超限 → 413
+    let resp2 = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: sid.clone(),
+            content: "看图".into(),
+            images: vec![crate::llm::ImagePart {
+                mime: "image/png".into(),
+                data: "A".repeat(MAX_CHAT_IMAGE_BYTES + 1),
+            }],
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let b2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+    assert!(
+        v2["error"].as_str().unwrap().contains("图片"),
+        "应说明图片过大: {v2}"
+    );
+
+    // ③ 上限内 → 202 受理
+    let resp3 = chat(
+        State(state),
+        Json(ChatReq {
+            session_id: sid,
+            content: "正常消息".into(),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp3.status(), StatusCode::ACCEPTED, "上限内应受理");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：`/api/paste` 必须有大小上限——无上限时任何客户端都能反复把超大 body
+/// 写进工作区（`.coder/tmp/` 无自动清理），撑爆磁盘；上限内正常落盘。
+#[tokio::test]
+async fn 粘贴落盘有大小上限() {
+    let (state, dir) = crate::test_support::state("paste-cap");
+    let db = state.db.clone();
+    let session = db.create_session(&dir.to_string_lossy()).unwrap();
+
+    // 超上限 → 413，且不落盘
+    let huge = "x".repeat(MAX_PASTE_BYTES + 1);
+    let resp = save_paste(
+        State(state.clone()),
+        Json(PasteReq {
+            session_id: session.id.clone(),
+            content: huge,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        v["error"].as_str().unwrap().contains("过大"),
+        "应说明过大: {v}"
+    );
+    let tmp = dir.join(".coder").join("tmp");
+    assert!(
+        !tmp.exists() || std::fs::read_dir(&tmp).unwrap().next().is_none(),
+        "超限请求不得落盘"
+    );
+
+    // 上限内 → 200 且写盘
+    let resp2 = save_paste(
+        State(state),
+        Json(PasteReq {
+            session_id: session.id.clone(),
+            content: "正常粘贴内容".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+    let rel = v2["path"].as_str().unwrap();
+    assert!(rel.starts_with(".coder/tmp/paste"), "应返回相对路径: {rel}");
+    assert!(dir.join(rel).is_file(), "上限内应落盘");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：插件保存契约必须同时接受后端 snake_case 与旧前端 camelCase 的
+/// original_name / remove_vars。曾因只认 snake_case、serde 静默丢弃 originalName，
+/// 导致编辑保存被误判为新增同名插件而 400「插件名已存在」。
+#[test]
+fn plugin_upsert_req_接受snake与camel两种字段名() {
+    let snake: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
+        "name": "github",
+        "url": "http://127.0.0.1:1",
+        "original_name": "gh",
+        "remove_vars": ["token"],
+    }))
+    .expect("snake_case 应可解析");
+    assert_eq!(snake.original_name.as_deref(), Some("gh"));
+    assert_eq!(snake.remove_vars, vec!["token"]);
+
+    let camel: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
+        "name": "github",
+        "url": "http://127.0.0.1:1",
+        "originalName": "gh",
+        "removeVars": ["token"],
+    }))
+    .expect("camelCase 应可解析（alias 兼容旧前端）");
+    assert_eq!(camel.original_name.as_deref(), Some("gh"));
+    assert_eq!(camel.remove_vars, vec!["token"]);
+
+    // 新增（两者均缺省）→ original_name 为 None，不会被误判为编辑
+    let fresh: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
+        "name": "github",
+        "url": "http://127.0.0.1:1",
+    }))
+    .expect("缺省字段应可解析");
+    assert_eq!(fresh.original_name, None);
+    assert!(fresh.remove_vars.is_empty());
+}
+
+/// 回归护栏：运行中插入消息的**三个入口共用同一套上限**（避免新入口成为绕过限制的旁路）。
+/// 同时验证：任务不在运行时返回 409（应改用普通提交），运行中返回 202。
+#[tokio::test]
+async fn 插入与排队入口共用输入上限并有运行态校验() {
+    let (state, dir) = crate::test_support::state("input-route");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "任务", None).unwrap();
+
+    // ① 任务未注册为活跃 → 409（不能留下无主输入）
+    let resp = runs::input_to_run(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        Json(InputReq {
+            content: "纠偏".into(),
+            images: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(
+        db.list_run_inputs(&run.id).unwrap().is_empty(),
+        "被拒绝的插入不得入库"
+    );
+
+    // ② 超限正文 → 413（与 /api/chat 同一上限）
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+    let resp2 = runs::input_to_run(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        Json(InputReq {
+            content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
+            images: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        db.list_run_inputs(&run.id).unwrap().is_empty(),
+        "超限不得入库"
+    );
+
+    // ③ 上限内 → 202 且落库
+    let resp3 = runs::input_to_run(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        Json(InputReq {
+            content: "改成读取配置".into(),
+            images: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(resp3.status(), StatusCode::ACCEPTED);
+    assert_eq!(db.list_run_inputs(&run.id).unwrap().len(), 1);
+    assert_eq!(sink.take_inputs().len(), 1);
+
+    // ④ 排队入口：会话空闲时入队后**立即出队执行**（无活跃 run → 立刻创建新 run）
+    state.runs.finish(&run.id);
+    db.finish_run(&run.id, "done", None).unwrap();
+    let resp4 = runs::queue_run(
+        State(state.clone()),
+        AxumPath(sid.clone()),
+        Json(QueueReq {
+            content: "任务B".into(),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp4.status(), StatusCode::ACCEPTED);
+    // 空闲会话入队即执行：队列被清空，且存在一条新的 pending/running run
+    assert!(
+        db.list_queued_runs(&sid).unwrap().is_empty(),
+        "空闲会话入队后应立即出队执行"
+    );
+
+    // ⑤ 撤销排队任务
+    let q = db.enqueue_run(&sid, "任务C", None).unwrap();
+    let resp5 = runs::remove_queue(State(state.clone()), AxumPath((sid.clone(), q.id))).await;
+    assert_eq!(resp5.status(), StatusCode::NO_CONTENT);
+    assert!(db.list_queued_runs(&sid).unwrap().is_empty());
+
+    // ⑥ 队列查询端点
+    let resp6 = runs::list_queue(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(resp6.status(), StatusCode::OK);
+    let body = to_bytes(resp6.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["queue"].as_array().unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：运行中补入输入超上限必须 429（与队列满同口径），不得落到 500。
+#[tokio::test]
+async fn 补入输入超上限返回429() {
+    let (state, dir) = crate::test_support::state("input-full-429");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "任务", None).unwrap();
+    let _sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+    for i in 0..crate::db::Db::MAX_INPUTS_PER_RUN {
+        db.push_run_input(&run.id, &format!("纠偏{i}"), None, None)
+            .unwrap();
+    }
+    let resp = runs::input_to_run(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        Json(InputReq {
+            content: "溢出".into(),
+            images: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        db.list_run_inputs(&run.id).unwrap().len() as i64,
+        crate::db::Db::MAX_INPUTS_PER_RUN,
+        "被拒的条目不得入库"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：会话查询 **DB 故障** 必须 500，不得被 `.ok().flatten()` 塌成 404。
+/// 否则运维会把「库坏了」当成「会话不存在」，外部 watchdog 也看不到。
+#[tokio::test]
+async fn 会话查询失败返回500而非404() {
+    let (state, dir) = crate::test_support::state("session-err-500");
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch("DROP TABLE sessions;").unwrap();
+    }
+    let resp = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: "nope".into(),
+            content: "hi".into(),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DB 故障不得伪装成会话不存在"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：任务查询 **DB 故障** 必须 500，不得塌成「不存在 → 200 + terminal」。
+/// `/api/runs/:id/status` 对缺失 run 返回 200 是前端契约；但对查询失败必须 5xx。
+#[tokio::test]
+async fn 任务查询失败返回500而非终态200() {
+    let (state, dir) = crate::test_support::state("run-err-500");
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch("DROP TABLE runs;").unwrap();
+    }
+    let resp = runs::run_status(State(state.clone()), AxumPath("no-such-run".to_string())).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DB 故障不得伪装成任务不存在的终态 200"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：`.coder/tmp` 的 paste 回收**不能只依赖现存会话的 cwd**。
+///
+/// 缺陷（2026-09-15 实测）：周期维护的 cwd 来源是 `list_sessions_with_runs`，
+/// 一旦产生该 paste 文件的会话被删除（或换过工作目录），其 cwd 不再被枚举，
+/// 该目录下的过期 paste 文件**永不被扫**→ 磁盘单调增长，违反 7x24 有界要求。
+///
+/// 本测试钉住事实：删除会话后 cwd 列表为空，故「按会话枚举」这一路径天然覆盖不到。
+#[test]
+fn paste回收不能只依赖现存会话的cwd() {
+    let dir = std::env::temp_dir().join(format!("coder-paste-cwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".coder").join("tmp")).unwrap();
+    let cwd = dir.to_string_lossy().to_string();
+
+    let db = crate::db::Db::open(&dir).unwrap();
+    let session = db.create_session(&cwd).unwrap();
+    db.create_run_if_idle(&session.id, "任务", None).unwrap();
+
+    // 该会话名下产生过一个 paste 落盘文件。
+    let paste = dir.join(".coder").join("tmp").join("paste-regression.txt");
+    std::fs::write(&paste, "pasted body").unwrap();
+    assert!(paste.exists());
+
+    let enumerated: Vec<String> = db
+        .list_sessions_with_runs()
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s.cwd)
+        .collect();
+    assert!(
+        enumerated.contains(&cwd),
+        "会话存在时其 cwd 应被枚举（这是当前回收路径的唯一来源）"
+    );
+
+    db.delete_session(&session.id).unwrap();
+    let after: Vec<String> = db
+        .list_sessions_with_runs()
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s.cwd)
+        .collect();
+    assert!(
+        !after.contains(&cwd),
+        "会话删除后 cwd 不再被枚举 —— 故按会话枚举无法覆盖其残留 paste，需另设兜底扫描"
+    );
+
+    // 清理函数本身是对的：只要 cwd 被送到它面前，过期文件就会被删。
+    let removed = cleanup_paste_dir(&cwd, std::time::Duration::from_secs(0));
+    assert_eq!(removed, 1, "cwd 可达时过期 paste 应被回收");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：维护任务的 cwd 收集必须**多源**（现存会话 + 置顶 + 当前工作区），
+/// 单靠现存会话会漏掉「会话已删但工作区仍置顶」的残留 paste。
+#[test]
+fn 维护收集的cwd需多源以覆盖孤儿工作区() {
+    let root = std::env::temp_dir().join(format!("coder-paste-multi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 会话仍存在的工作区
+    let live = root.join("live");
+    std::fs::create_dir_all(live.join(".coder").join("tmp")).unwrap();
+    let live_cwd = live.to_string_lossy().to_string();
+
+    // 会话已删除、但工作区仍被置顶的「孤儿」工作区
+    let orphan = root.join("orphan");
+    std::fs::create_dir_all(orphan.join(".coder").join("tmp")).unwrap();
+    let orphan_cwd = orphan.to_string_lossy().to_string();
+    std::fs::write(
+        orphan.join(".coder").join("tmp").join("paste-x.txt"),
+        "body",
+    )
+    .unwrap();
+
+    let db = crate::db::Db::open(&root).unwrap();
+    let session = db.create_session(&live_cwd).unwrap();
+    db.create_run_if_idle(&session.id, "任务", None).unwrap();
+    crate::pins::save(&db, std::slice::from_ref(&orphan_cwd)).unwrap();
+
+    // 多源收集（与 main.rs::spawn_maintenance 同口径）
+    let mut cwds: Vec<String> = db
+        .list_sessions_with_runs()
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s.cwd)
+        .collect();
+    cwds.extend(crate::pins::load(&db).expect("读置顶工作区"));
+    cwds.sort();
+    cwds.dedup();
+
+    assert!(cwds.contains(&live_cwd), "现存会话的 cwd 应在收集结果中");
+    assert!(
+        cwds.contains(&orphan_cwd),
+        "置顶的孤儿工作区也必须在收集结果中，否则其过期 paste 永不被回收"
+    );
+
+    // 用收集结果逐个清理：两个工作区的过期 paste 都应被回收。
+    std::fs::write(live.join(".coder").join("tmp").join("paste-y.txt"), "body").unwrap();
+    let mut removed = 0usize;
+    for cwd in &cwds {
+        removed += cleanup_paste_dir(cwd, std::time::Duration::from_secs(0));
+    }
+    assert_eq!(
+        removed, 2,
+        "多源收集后，live 与 orphan 两个工作区的过期 paste 都应被回收"
+    );
+    assert!(!orphan
+        .join(".coder")
+        .join("tmp")
+        .join("paste-x.txt")
+        .exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 右栏「待办」端点的三种形态：无清单（事实）/ 有清单（含 active 标记）/ 会话不存在。
+///
+/// 为什么走**真 HTTP 栈**而不是直接调 handler：这条端点的关键缺陷形态是「路由没注册」
+/// 或「路径参数个数不符」——直接调 handler 会让那两种完全隐形（本仓已有先例：
+/// handler 单测绿、线上 404）。
+#[tokio::test]
+async fn 会话待办端点三种形态都分开报() {
+    let (state, dir) = crate::test_support::state("session-todos-endpoint");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    // 用 `super::router()` 而不是 `app::http_app`：后者挂着局域网鉴权门，而那道门要
+    // `ConnectInfo<SocketAddr>`——oneshot 构造的请求没有它，会得到一句
+    // `Missing request extension`（不是本用例要测的东西）。这里要验的是**路由注册**。
+    let app = super::router().with_state(state.clone());
+
+    // ① 还没建清单：ok:true + todos:null（**不是** error，也不是空数组）
+    let (code, v) = get_json(app.clone(), format!("/api/sessions/{sid}/todos")).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["todos"].is_null(), "没有清单是事实，不是故障：{v}");
+
+    // ② 有清单且那次 run 已经结束 → active:false（界面要说清「上次任务的清单」）
+    let run = db.create_run(&sid, "t1", None).unwrap();
+    let payload = crate::todo::execute(&serde_json::json!({"todos":[
+        {"content":"第一步","status":"completed"},
+        {"content":"第二步","status":"in_progress"},
+    ]}));
+    db.save_session_todos(&sid, &run.id, &serde_json::to_string(&payload).unwrap())
+        .unwrap();
+    db.finish_run(&run.id, "done", None).unwrap();
+
+    let (code, v) = get_json(app.clone(), format!("/api/sessions/{sid}/todos")).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["todos"]["total"], 2, "{v}");
+    assert_eq!(v["todos"]["completed"], 1, "{v}");
+    assert_eq!(v["run_id"], run.id, "{v}");
+    assert_eq!(
+        v["active"], false,
+        "run 已终态：不得说成正在按这份清单推进：{v}"
+    );
+    assert_eq!(v["run_exists"], true, "{v}");
+
+    // ③ 会话不存在 → 404（客户端拿的是失效 id，与「没有清单」必须分开）
+    let (code, _) = get_json(app, "/api/sessions/nope/todos".to_string()).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 右栏「Git」端点：非仓库目录必须是 `ok:true, repo:false`（事实），
+/// 且路由真的接通（走真 HTTP 栈）。
+#[tokio::test]
+async fn 会话git端点在非仓库目录上不是错误() {
+    if !std::process::Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        eprintln!("跳过：本机没有 git");
+        return;
+    }
+    let (state, dir) = crate::test_support::state("session-git-endpoint");
+    // 临时目录不在任何 git 仓库里（cargo 的 temp 目录不是仓库；
+    // 万一将来它真的落在某个仓库子目录里，本用例的语义就变成「有仓库」，
+    // 于是断言会红——那正是需要人看一眼的信号，不做静默兼容）。
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    // 同 `会话待办端点三种形态都分开报`：用裸 `router()`，绕开需要 ConnectInfo 的鉴权门。
+    let app = super::router().with_state(state.clone());
+
+    let (code, v) = get_json(app.clone(), format!("/api/sessions/{sid}/git")).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "读不到≠没有仓库：非仓库是事实而非故障：{v}");
+    assert_eq!(v["repo"], false, "{v}");
+    assert!(v["root"].is_null(), "{v}");
+
+    let (code, _) = get_json(app, "/api/sessions/nope/git".to_string()).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 会话重命名端点判归属并回显归一化标题() {
+    use axum::response::Response;
+
+    async fn call(
+        state: &crate::state::SharedState,
+        sid: &str,
+        title: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp: Response = rename_session(
+            State(state.clone()),
+            AxumPath(sid.to_string()),
+            Json(SessionRenameReq {
+                title: title.into(),
+            }),
+        )
+        .await;
+        let code = resp.status();
+        let body = serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap_or(serde_json::Value::Null);
+        (code, body)
+    }
+
+    let (state, dir) = crate::test_support::state("rename-session");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    // ① 不存在 → 404，且**不**因为标题合法就变成 200
+    let (code, body) = call(&state, "no-such-session", "任意标题").await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+
+    // ② 纯空白 → 400（DB 层的 bail 文案不该以 500 泄漏出去）
+    let (code, _) = call(&state, &sid, "  \n\t  ").await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        db.get_session(&sid).unwrap().unwrap().title,
+        dir.file_name().unwrap().to_string_lossy(),
+        "被拒绝的请求不得改动标题"
+    );
+
+    // ③ 多行 + 首尾空白：入库与回显都是折叠后的单行
+    let (code, body) = call(&state, &sid, "  修复登录\n  bug  \n").await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["title"], "修复登录 bug",
+        "回显必须是归一化后的值: {body}"
+    );
+    assert_eq!(db.get_session(&sid).unwrap().unwrap().title, "修复登录 bug");
+
+    // ④ 超长被截断，且回显与库内一致（不是「收到的那份」）
+    let long = "一".repeat(200);
+    let (code, body) = call(&state, &sid, &long).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["title"].as_str().unwrap().chars().count(), 60);
+    assert_eq!(db.get_session(&sid).unwrap().unwrap().title, body["title"]);
+
+    // ⑤ DB 故障 → 500，不得伪装成 404
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch("DROP TABLE sessions;").unwrap();
+    }
+    let resp: Response = rename_session(
+        State(state.clone()),
+        AxumPath(sid.to_string()),
+        Json(SessionRenameReq {
+            title: "标题".into(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DB 故障不得伪装成会话不存在"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 会话探针把存在不存在与库故障分成三种答案() {
+    let (state, dir) = crate::test_support::state("session-probe");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = get_session_dto(State(state.clone()), AxumPath("no-such".to_string())).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch("DROP TABLE sessions;").unwrap();
+    }
+    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DB 故障不得伪装成「会话已被删除」"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 会话的两个端点必须有**同一套字段**：单会话与列表都得带 `model`。
+///
+/// # 为何值得一条用例（实施时真的踩到）
+///
+/// 旧实现只有 `list_sessions` 带 `model`（它自己拼 json），而单会话走 `session_dto()`——
+/// 那里没有这个字段。于是同一个会话在 `GET /api/sessions/:id` 上读到的 `model` 是
+/// **undefined**，在 `GET /api/sessions` 上是真实值，两边都不报错。
+/// 真实症状：顶栏模型选择器的探针拿单会话接口当判据，得出「切换没落到后端」的假结论。
+///
+/// 反向对照：把 `get_session_dto` 里的 `crate::session_models::get(...)` 改成 `None`，
+/// 本用例红。
+#[tokio::test]
+async fn 单会话与列表的dto字段必须一致含会话模型() {
+    let (state, dir) = crate::test_support::state("session-dto-model");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    // 未指定时：两个端点都必须**有这个字段**（值为 null），而不是整个键消失。
+    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = crate::test_support::json_body(resp).await;
+    assert!(
+        body.get("model").is_some(),
+        "单会话 DTO 必须带 model 字段（可以为 null，但不能整键缺失）: {body}"
+    );
+    assert!(body["model"].is_null());
+
+    // 指定后：单会话必须回显出这个名字。
+    crate::session_models::set(&state.db, &sid, "GLM-5.3").unwrap();
+    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
+    let body = crate::test_support::json_body(resp).await;
+    assert_eq!(body["model"], "GLM-5.3", "单会话 DTO 必须回显会话级模型");
+
+    // 列表里的同一字段必须一致（两处同源，不得各拼一份）。
+    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let rows = crate::test_support::json_body(resp).await;
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == serde_json::json!(sid))
+        .expect("列表里必须有这个会话");
+    assert_eq!(
+        row["model"], body["model"],
+        "单会话与列表的 model 必须一致（同一个会话不能两个端点算出两个值）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 会话列表必须把「挂起中的提问」标到 `active_run.pending_ask`。
+///
+/// 前端只订阅当前会话的 SSE；其余会话的提问卡不会到达。没有这个字段，
+/// 「别的会话在等人作答」在界面上完全不可见，那个 run 会静默占着活跃位到超时。
+/// 反向对照：把 `list_sessions` 里的 `b.pending_ask = pending_runs.contains(...)` 删掉，
+/// 本用例红（字段恒 false）。
+#[tokio::test]
+async fn 列表把挂起提问标到_active_run_pending_ask() {
+    let (state, dir) = crate::test_support::state("session-pending-ask");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = state.runs.create_with_images(&sid, "hi", None).unwrap();
+    let questions = std::sync::Arc::new(vec![crate::ask::AskQuestion {
+        question: "选哪个？".into(),
+        header: "选择".into(),
+        options: vec![
+            crate::ask::AskOption {
+                label: "A".into(),
+                description: String::new(),
+                preview: None,
+            },
+            crate::ask::AskOption {
+                label: "B".into(),
+                description: String::new(),
+                preview: None,
+            },
+        ],
+        multi_select: false,
+    }]);
+    let waiter = state
+        .tools
+        .ask_registry()
+        .begin("call-1", &run.id, questions)
+        .unwrap();
+
+    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let rows = crate::test_support::json_body(resp).await;
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == serde_json::json!(sid))
+        .expect("列表里必须有这个会话");
+    assert_eq!(
+        row["active_run"]["pending_ask"],
+        serde_json::json!(true),
+        "有挂起提问时必须标 true: {row}"
+    );
+    assert_eq!(
+        row["active_run"]["pending_ask_text"],
+        serde_json::json!("选哪个？"),
+        "通知要用第一个问题的正文: {row}"
+    );
+
+    // 回答/超时/取消后（守卫 drop）必须回到 false
+    drop(waiter);
+    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let rows = crate::test_support::json_body(resp).await;
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == serde_json::json!(sid))
+        .unwrap();
+    assert_eq!(row["active_run"]["pending_ask"], serde_json::json!(false));
+    assert!(
+        row["active_run"].get("pending_ask_text").is_none(),
+        "没有提问时不得残留问题正文: {row}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 未知的 `/api/*` 路径回 JSON 404 且带可读原因；非 API 路径仍回 SPA 页面。
+#[tokio::test]
+async fn 未知接口路径返回404而不是页面() {
+    use axum::http::header::CONTENT_TYPE;
+
+    let ct_of = |resp: &Response| -> String {
+        resp.headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    for uri in [
+        "/api",
+        "/api/nope",
+        "/api/runs/does-not-exist",
+        "/api/sessions/abc/x/y",
+    ] {
+        let resp = assets(Uri::from_static(uri)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri} 应 404");
+        assert!(
+            ct_of(&resp).starts_with("application/json"),
+            "{uri} 应回 JSON，实际 {}",
+            ct_of(&resp)
+        );
+        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("接口不存在")),
+            "{uri} 的 404 应带可读原因：{v}"
+        );
+    }
+
+    // 非 API 路径的 SPA 回退不得受影响（刷新 /sessions/xxx 这类前端路由靠它）
+    for uri in ["/", "/sessions/abc", "/some/spa/route"] {
+        let resp = assets(Uri::from_static(uri)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri} 应回前端页面");
+        assert!(
+            ct_of(&resp).starts_with("text/html"),
+            "{uri} 实际 {}",
+            ct_of(&resp)
+        );
+    }
+}
+
+/// 回归护栏：`/api/rules` 接受 **任一** 工作目录来源（`cwd` 或 `session_id`）。
+///
+/// 缺陷形状：`RulesQuery` 两个字段都是必填 `String`，序列化层在进 handler 之前就把单源请求
+/// 判成 400。而前端恰恰是单源的（`getRules(cwd)`），于是工具弹窗的「项目规则」栏**恒为空**，
+/// `.catch()` 又把错误吞掉——用户只看到 0 条、没有任何报错（线上 7610 实测如此）。
+/// `resolve_query_cwd` 的双源分支与「会话不存在 404」也因此全是死码。
+///
+/// 必须走真实 HTTP 抽取器：早先版本直接在 Rust 里构造 `RulesQuery` 字面量，绕过了 serde，
+/// 摘掉 `#[serde(default)]` 后测试照样绿——那是假测试。
+#[tokio::test]
+async fn 规则端点接受单源查询参数() {
+    let (state, dir) = crate::test_support::state("rules-agents-single-source");
+    let project = dir.join("proj");
+    std::fs::create_dir_all(project.join(".coder/rules")).unwrap();
+    std::fs::write(
+        project.join("AGENTS.md"),
+        "# 工作区约定
+只读优先
+",
+    )
+    .unwrap();
+    std::fs::write(project.join(".coder/rules/x.md"), "规则正文").unwrap();
+    let cwd = project.to_string_lossy().into_owned();
+    let app = super::router().with_state(state.clone());
+    let qs = urlencoding(&cwd);
+
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { get_json(app, uri).await }
+    };
+    let names = |v: &serde_json::Value, key: &str| -> Vec<String> {
+        v[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // ① 只带 cwd（前端 getRules 的真实形态）
+    let (status, v) = get(format!("/api/rules?cwd={qs}")).await;
+    assert_eq!(status, StatusCode::OK, "只带 cwd 不得再被判 400");
+    assert_eq!(v["cwd"], cwd.as_str());
+    assert!(
+        names(&v, "rules").contains(&"AGENTS.md".to_string()),
+        "AGENTS.md 必须在规则清单里: {v}"
+    );
+
+    // ③ 两个都带：cwd 优先（与 resolve_query_cwd 的文档口径一致）
+    let other = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let (_status, v) = get(format!(
+        "/api/rules?cwd={}&session_id={}",
+        qs,
+        urlencoding(&other.id)
+    ))
+    .await;
+    assert_eq!(v["cwd"], cwd.as_str(), "显式 cwd 必须压过 session_id");
+
+    // ④ 两者皆空 → 400（这条判据此前不可能被执行到）
+    let (status, _) = get("/api/rules".to_string()).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "两个来源都不给时必须报错，而不是悄悄用进程 cwd"
+    );
+
+    // ⑤ 会话不存在 → 404，而不是 400/500（前端要能区分「会话没了」）
+    let (status, _) = get("/api/rules?session_id=no-such-session".to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：`/api/skills` 必须按 `cwd` 列出**工作区级**技能，并回显生效的层。
+///
+/// 旧实现不接查询参数（`State` 单一参数），只扫全局目录——工作区里那份技能
+/// 在界面上完全不存在，而 `/` 候选与设置页的「技能」一节都靠这个端点。
+///
+/// 三条断言各守一件事：
+/// ① 只带 `cwd` 不得 400（旧 `RulesQuery` 双字段必填的同类缺陷）；
+/// ② 工作区那一层的条目与 `layer` 必须出现（否则前端只能说「有 1 个技能」，说不出它在哪）；
+/// ③ 两源都不给时仍返回 200（全局那一层照样存在）——设置页没打开会话也要能查。
+#[tokio::test]
+async fn 技能端点按cwd列出工作区层() {
+    let (state, dir) = crate::test_support::state("skills-route");
+    let ws = dir.join("ws");
+    let sdir = ws.join(".coder/skills/proj-only");
+    std::fs::create_dir_all(&sdir).unwrap();
+    std::fs::write(
+        sdir.join("SKILL.md"),
+        "---\nname: proj-only\ndescription: 项目技能\n---\n正文",
+    )
+    .unwrap();
+    // 全局层钉到一个不存在的目录：列出来的那条只可能来自工作区。
+    let empty_global = dir.join("no-such-skills");
+    state
+        .db
+        .set_setting("skills_dir", &empty_global.to_string_lossy())
+        .unwrap();
+    let cwd = ws.to_string_lossy().into_owned();
+    let app = super::router().with_state(state.clone());
+
+    let (status, v) = get_json(
+        app.clone(),
+        format!("/api/skills?cwd={}", urlencoding(&cwd)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "只带 cwd 不得被判 400: {v}");
+    let rows = v["skills"].as_array().cloned().unwrap_or_default();
+    let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
+    assert_eq!(names, vec!["proj-only"], "工作区技能必须被列出: {v}");
+    assert_eq!(
+        rows[0]["layer"], "workspace",
+        "必须如实报出它来自哪一层（同名覆盖后仍要能看出谁生效）: {v}"
+    );
+    // 三层目录清单：顺序即优先级，且 `exists` 是真实探测
+    let dirs = v["dirs"].as_array().cloned().unwrap_or_default();
+    let layers: Vec<&str> = dirs.iter().filter_map(|d| d["layer"].as_str()).collect();
+    assert_eq!(layers, vec!["workspace", "pi", "global"], "{v}");
+    let exists: Vec<bool> = dirs.iter().filter_map(|d| d["exists"].as_bool()).collect();
+    assert_eq!(
+        exists,
+        vec![true, false, false],
+        "`exists` 必须是真探测（只有 .coder/skills 存在）: {v}"
+    );
+
+    // 两源都不给：不报错，只剩全局那一层
+    let (status, v) = get_json(app, "/api/skills".to_string()).await;
+    assert_eq!(status, StatusCode::OK, "没有工作区也必须能查全局层: {v}");
+    assert_eq!(
+        v["dirs"].as_array().map(|a| a.len()),
+        Some(1),
+        "无 cwd 时只有全局那一层: {v}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：待执行条目可在开始前被**编辑**（手机端队列条上的 ✎）。
+///
+/// 三条不变量：
+/// ① 回显必须来自服务端落库的那一份（不是把请求体原样吐回来）；
+/// ② 只改正文 —— `mode`（只读）必须活下来，否则「编辑」就成了静默扩权的入口；
+/// ③ 归属与时效都要判：别的会话的条目 404，已被出队的条目 404（且不凭空造条目）。
+#[tokio::test]
+async fn 编辑排队任务只改正文且校验归属() {
+    let (state, dir) = crate::test_support::state("queue-edit-route");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let other = db
+        .create_session(&dir.join("other").to_string_lossy())
+        .unwrap()
+        .id;
+    let q = db.enqueue_run(&sid, "原正文", None).unwrap();
+
+    // ① 正常编辑：200 + 回显服务端落库的那一份；mode 原样保留
+    let resp = runs::update_queue(
+        State(state.clone()),
+        AxumPath((sid.clone(), q.id)),
+        Json(QueueEditReq {
+            content: "改后的正文".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = crate::test_support::json_body(resp).await;
+    assert_eq!(v["content"], "改后的正文", "回显应来自服务端: {v}");
+    let stored = db.get_queued_run(q.id).unwrap().unwrap();
+    assert_eq!(stored.content, "改后的正文");
+
+    // ② 空正文 → 400（与提交同口径），且库内一个字都没动
+    let resp2 = runs::update_queue(
+        State(state.clone()),
+        AxumPath((sid.clone(), q.id)),
+        Json(QueueEditReq {
+            content: "   ".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        db.get_queued_run(q.id).unwrap().unwrap().content,
+        "改后的正文"
+    );
+
+    // ③ 别的会话的条目 → 404（不得跨会话改别人的待执行任务）
+    let resp3 = runs::update_queue(
+        State(state.clone()),
+        AxumPath((other, q.id)),
+        Json(QueueEditReq {
+            content: "越权".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp3.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        db.get_queued_run(q.id).unwrap().unwrap().content,
+        "改后的正文"
+    );
+
+    // ④ 已被出队（等价于不存在）→ 404，且不凭空造出条目
+    db.remove_queued_run(q.id).unwrap();
+    let resp4 = runs::update_queue(
+        State(state.clone()),
+        AxumPath((sid.clone(), q.id)),
+        Json(QueueEditReq {
+            content: "来晚了".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp4.status(), StatusCode::NOT_FOUND);
+    assert!(db.list_queued_runs(&sid).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 查询参数值转义（测试里手搓，避免为一个断言引入 crate）。
+fn urlencoding(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 模型用途视图（`GET /api/settings` 的 `model_purposes` / `model_references`）
+//
+// 这三条钉住的是「界面看到的生效模型必须与执行期用到的模型同源」：
+// 解析链只有一处实现（`settings::resolve_model`），端点只做投影。
+// 端点若自己再推一遍，就会与执行期实际使用的模型分叉——那是本功能最坏的失效形态。
+// ---------------------------------------------------------------------------
+
+/// 用途视图反映解析链，且每一项都带 `bound` / `effective` / `source`。
+#[tokio::test]
+async fn 设置视图带出各用途的生效模型与来源() {
+    let (state, dir) = crate::test_support::state("settings-purposes");
+    crate::settings::save_models(
+        &state.db,
+        &[
+            settings_model("默认", "http://d"),
+            settings_model("便宜", "http://c"),
+        ],
+        "默认",
+    )
+    .unwrap();
+
+    let body = crate::test_support::json_body(get_settings(State(state.clone())).await).await;
+
+    // 默认模型（主对话）
+    let chat = body["model_purposes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "chat")
+        .unwrap();
+    assert_eq!(chat["bound"], "默认");
+    assert_eq!(chat["effective"], "默认");
+    assert_eq!(chat["source"], "default");
+    assert_eq!(
+        body["model_purposes"].as_array().unwrap().len(),
+        1,
+        "只剩主对话一条用途"
+    );
+
+    // 引用表：删除提示据此生成（少一项就会出现「删了才发现某用途指向它」）
+    assert_eq!(body["model_references"]["默认"][0], "默认模型");
+
+    // 思考可选项与降级状态由后端下发（前端不硬编码等级表/格式表）
+    assert_eq!(body["thinking"]["levels"][0], "off");
+    assert_eq!(body["thinking"]["levels"][6], "max");
+    assert_eq!(body["thinking"]["formats"][0], "auto");
+    assert_eq!(body["thinking"]["effort_modes"][0], "auto");
+    assert!(body["thinking"]["degraded"].is_array());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 场景：前端「修改模型」只发 `llm_models`（不带 `llm_active`）——用户只改了一个模型的
+/// 上下文窗口，`put_settings` 却无条件 `or_else(|| models.first())` 把默认模型换成了
+/// 列表首项。后果不是界面小错位：**后续所有回合都跑在另一个上游上**，额度烧在不该烧的
+/// 账号上，而界面上的「默认」徒标也跟着换了；用户只能看到「额度莫名其妙没了」。
+///
+/// 判据三条（缺一不可）：
+/// ① 不传 `llm_active` 且原值仍在列表里 → **保留原值**；
+/// ② 显式传 `llm_active` → 用它（切默认仍可用）；
+/// ③ 原值已不在列表里（改名/删除）→ 才回落首个（否则默认指向不存在的名字）。
+///
+/// 反向对照（已实测）：把 `active` 算回 `req.llm_active.or_else(|| models.first())`
+/// → ① 立即变红（默认模型变成了 A）。
+#[tokio::test]
+async fn 改模型不得静默重置默认模型() {
+    let (state, dir) = crate::test_support::state("settings-llm-active-keep");
+    let put_models = |models: Vec<crate::settings::ModelCfg>, active: Option<&str>| SettingsPut {
+        skills_dir: None,
+        llm_models: Some(models),
+        llm_active: active.map(str::to_string),
+        lan_enabled: None,
+        ask_timeout_secs: None,
+        pake_path: None,
+        goal_enabled: None,
+        goal_max_token_budget: None,
+    };
+
+    // 初始：两个模型，默认第二个（刻意不是列表首项）
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put_models(
+            vec![
+                settings_model("A", "http://a"),
+                settings_model("B", "http://b"),
+            ],
+            Some("B"),
+        )),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(crate::settings::default_model_name(&state.db), "B");
+
+    // ① 只改模型内容（不带 llm_active）→ 默认必须仍是 B
+    let mut changed = settings_model("B", "http://b");
+    changed.context_window = 123_456;
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put_models(
+            vec![settings_model("A", "http://a"), changed],
+            None,
+        )),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::settings::default_model_name(&state.db),
+        "B",
+        "改一个模型的字段不得把默认模型换成列表首项（真事故：额度烧在另一个上游上）"
+    );
+    assert_eq!(
+        crate::settings::model_by_name(&state.db, "B")
+            .unwrap()
+            .context_window,
+        123_456,
+        "改的那个字段本身当然要落库"
+    );
+
+    // ② 显式切默认 → 必须生效（修缺陷不能把「切默认」一起堵死）
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put_models(
+            vec![
+                settings_model("A", "http://a"),
+                settings_model("B", "http://b"),
+            ],
+            Some("A"),
+        )),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(crate::settings::default_model_name(&state.db), "A");
+
+    // ③ 默认模型被删 → 才回落首个（不能指着不存在的名字）
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put_models(vec![settings_model("B", "http://b")], None)),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::settings::default_model_name(&state.db),
+        "B",
+        "原默认模型已不在列表里时必须回落首个，否则默认指向一个不存在的名字"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 提问超时（`ask_timeout_secs`）必须**能写也能读**，且两侧钳制同口径。
+///
+/// 为什么必须有这一条：设置项曾出现过「只在读侧存在」的形态——读侧一直在读它，
+/// 而 `SettingsPut` 里没有同名字段，于是 PUT 上去被 serde 静默丢掉
+/// 且返回 204。用户改了、刷新又变回去，而日志/响应/界面都没有任何异常。
+/// 那时的测试也全绿：只测了「读缺省值」与「乱写回落默认」，没测「写进去能不能读出来」。
+///
+/// 反向对照：把 `SettingsPut` 的 `ask_timeout_secs` 字段改名（或删掉）→
+/// 本用例在 `assert_eq!(body["ask_timeout_secs"], 42)` 处红。
+#[tokio::test]
+async fn 提问超时可写可读且两侧钳制同口径() {
+    let (state, dir) = crate::test_support::state("settings-ask-timeout");
+    let put = |n: Option<u64>| SettingsPut {
+        skills_dir: None,
+        llm_models: None,
+        llm_active: None,
+        lan_enabled: None,
+        ask_timeout_secs: n,
+        pake_path: None,
+        goal_enabled: None,
+        goal_max_token_budget: None,
+    };
+    let body_of = |state: &crate::state::SharedState| get_settings(State(state.clone()));
+
+    // 缺省：GET 必须如实回显生效值（= 普通对话缺省时限），而不是 0。
+    let body = crate::test_support::json_body(body_of(&state).await).await;
+    assert_eq!(
+        body["ask_timeout_secs"],
+        crate::ask::ANSWER_TIMEOUT_SECS,
+        "GET 必须回显生效值，否则界面只能建一个看着像 0 的输入框"
+    );
+
+    // 写入 → 读回（**这一条就是那个静默丢字的缺口**）
+    let res = put_settings(State(state.clone()), axum::Json(put(Some(42)))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(crate::ask::setting_ask_timeout(&state.db), 42);
+    let body = crate::test_support::json_body(body_of(&state).await).await;
+    assert_eq!(body["ask_timeout_secs"], 42, "写进去必须能读回来");
+
+    // 钳制：低于下限抬到下限（读侧同口径）
+    put_settings(State(state.clone()), axum::Json(put(Some(1)))).await;
+    assert_eq!(
+        crate::ask::setting_ask_timeout(&state.db),
+        crate::ask::ASK_TIMEOUT_MIN_SECS
+    );
+
+    // 钳制：超上限收到硬顶
+    put_settings(
+        State(state.clone()),
+        axum::Json(put(Some(crate::ask::ASK_TIMEOUT_MAX_SECS + 50))),
+    )
+    .await;
+    assert_eq!(
+        crate::ask::setting_ask_timeout(&state.db),
+        crate::ask::ASK_TIMEOUT_MAX_SECS
+    );
+
+    // 省略该字段 = 不动它（前端各分区局部保存互不干扰）
+    put_settings(State(state.clone()), axum::Json(put(Some(60)))).await;
+    put_settings(State(state.clone()), axum::Json(put(None))).await;
+    assert_eq!(
+        crate::ask::setting_ask_timeout(&state.db),
+        60,
+        "省略字段必须是「不动」，否则另一个分区的一次保存会把它重置"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `PUT /api/settings` 必须拒收**未知字段**（422），不得静默丢弃。
+///
+/// 为什么：设置项曾出现过被这样吃掉一次——前端 PUT 了，serde 认不得，
+/// 直接丢，仍然回 204。用户看到的是「改了、刷新又回去」，而三处日志都是空的。
+/// 拒收把它变成一个必现的 422。
+///
+/// 反向对照：去掉 `#[serde(deny_unknown_fields)]` → 本用例在 422 那一行红（得到 204）。
+#[tokio::test]
+async fn 设置写入拒收未知字段而不是静默丢弃() {
+    // 直接走 serde：handler 的参数类型就是它，反序列化点与真实请求同一个。
+    let bad =
+        serde_json::from_value::<SettingsPut>(serde_json::json!({ "ask_timeout_secs_typo": 3 }));
+    assert!(
+        bad.is_err(),
+        "未知字段必须反序列化失败（否则前端写错字段名永远是静默无效）"
+    );
+
+    // 已知字段仍然接受
+    let good = serde_json::from_value::<SettingsPut>(serde_json::json!({ "ask_timeout_secs": 42 }));
+    assert!(good.is_ok(), "认识的字段不得被拒：{:?}", good.err());
+
+    // 省略全部字段是合法请求（PUT 是合并语义）
+    let empty = serde_json::from_value::<SettingsPut>(serde_json::json!({}));
+    assert!(empty.is_ok(), "空对象必须合法（合并语义）");
+}
+
+/// 测试用最小模型配置（字段多了以后不再逐处重复字面量）。
+fn settings_model(name: &str, base: &str) -> crate::settings::ModelCfg {
+    crate::settings::ModelCfg {
+        name: name.into(),
+        base_url: base.into(),
+        model: format!("{name}-id"),
+        ..crate::settings::ModelCfg::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 模型目录端点（`GET /api/model-catalog` / `POST /api/model-catalog/reload`）
+//
+// 这两条钉住的是「设置页的候选列表与后端缓存同源」：端点若自己解析上游 JSON，
+// 就会与常驻维护任务写进缓存的口径分叉（同一个 id 在两处得到不同的上下文窗口）。
+// ---------------------------------------------------------------------------
+
+/// 没有缓存时端点必须**如实报 `ready:false`**，而不是返回空表。
+///
+/// 这两者要做的事不同：前者是「目录还没就绪（首次拉取未完成）」，后者是「目录里没有
+/// 这个模型」。把前者渲染成后者，用户会以为上游没有那个模型而去手填一堆参数。
+#[tokio::test]
+async fn 模型目录端点未就绪时如实报ready为假() {
+    let (state, dir) = crate::test_support::state("catalog-not-ready");
+    assert!(state.catalog.snapshot().is_none(), "测试夹具不该预置目录");
+
+    let body = crate::test_support::json_body(
+        model_catalog_search(
+            State(state.clone()),
+            Query(CatalogQuery {
+                q: Some("glm-5.3".into()),
+                limit: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(body["ready"], false);
+    assert_eq!(body["results"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        body["updated_at"],
+        serde_json::Value::Null,
+        "读不到就是 null"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 有缓存时按查询返回候选，且 `ready:true` 与真实读数（更新时间/条数）一致。
+#[tokio::test]
+async fn 模型目录端点按缓存返回候选() {
+    let (state, dir) = crate::test_support::state("catalog-ready");
+    // 直接放一份快照进内存：端点是纯读侧，不需要真去下载上游。
+    let entries = vec![
+        crate::model_catalog::CatalogEntry {
+            id: "glm-5.3".into(),
+            name: "GLM-5.3".into(),
+            provider: "zai".into(),
+            provider_name: "Z.AI".into(),
+            context: 1_000_000,
+            output: 131_072,
+            reasoning: true,
+            effort: vec!["low".into(), "high".into(), "max".into()],
+            providers: 2,
+            ..crate::model_catalog::CatalogEntry::default()
+        },
+        crate::model_catalog::CatalogEntry {
+            id: "glm-5.3-flash".into(),
+            name: "GLM-5.3-Flash".into(),
+            provider: "zai".into(),
+            context: 200_000,
+            ..crate::model_catalog::CatalogEntry::default()
+        },
+    ];
+    state
+        .catalog
+        .store_for_test(crate::model_catalog::CatalogSnapshot {
+            updated_at: 1_700_000_000,
+            raw_total: 5,
+            entries,
+        });
+
+    let body = crate::test_support::json_body(
+        model_catalog_search(
+            State(state.clone()),
+            Query(CatalogQuery {
+                q: Some("glm-5.3".into()),
+                limit: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(body["ready"], true);
+    assert_eq!(body["updated_at"], 1_700_000_000u64);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "两条都命中（逐字相等 + 前缀）");
+    // 逐字相等必须排第一（排序判据在 model_catalog::search，端点是纯投影）
+    assert_eq!(results[0]["id"], "glm-5.3");
+    assert_eq!(results[0]["context"], 1_000_000u64);
+    assert_eq!(results[0]["output"], 131_072u64);
+    assert_eq!(results[0]["providers"], 2);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 查询参数 `limit` 生效，且空 `q` 返回空表（不是全量）。
+#[tokio::test]
+async fn 模型目录端点尊重limit且空查询不返回全量() {
+    let (state, dir) = crate::test_support::state("catalog-limit");
+    let entries: Vec<crate::model_catalog::CatalogEntry> = (0..30)
+        .map(|i| crate::model_catalog::CatalogEntry {
+            id: format!("glm-{i:02}"),
+            ..crate::model_catalog::CatalogEntry::default()
+        })
+        .collect();
+    state
+        .catalog
+        .store_for_test(crate::model_catalog::CatalogSnapshot {
+            updated_at: 1_700_000_000,
+            raw_total: 30,
+            entries,
+        });
+
+    let body = crate::test_support::json_body(
+        model_catalog_search(
+            State(state.clone()),
+            Query(CatalogQuery {
+                q: Some("glm".into()),
+                limit: Some(3),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(body["results"].as_array().unwrap().len(), 3);
+
+    let body = crate::test_support::json_body(
+        model_catalog_search(
+            State(state.clone()),
+            Query(CatalogQuery {
+                q: Some(String::new()),
+                limit: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        body["results"].as_array().unwrap().len(),
+        0,
+        "空查询不得把整个目录倒给前端"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ------------------------------------------------------------------
+// ask_user_question：回答端点（唤醒阻塞中的工具调用）
+// ------------------------------------------------------------------
+
+/// 挂起一次真实的提问（与 `ask::execute` 走**同一条**注册路径），返回等待端供断言。
+fn pending_ask(state: &SharedState, call_id: &str, run_id: &str) -> crate::ask::AskWaiter {
+    let questions = crate::ask::parse_questions(&serde_json::json!({
+        "questions": [{
+            "question": "用哪种鉴权？",
+            "header": "鉴权",
+            "options": [
+                {"label": "Cookie", "description": "浏览器自动携带"},
+                {"label": "Bearer", "description": "需要显式带上头"},
+            ],
+        }]
+    }))
+    .expect("夹具的问题必须合法");
+    state
+        .tools
+        .ask_registry()
+        .begin(call_id, run_id, std::sync::Arc::new(questions))
+        .expect("登记挂起提问")
+}
+
+/// 回答端点必须真的**唤醒**挂起的工具调用，并把载荷原样投递过去。
+///
+/// 这是「模型提问 → 用户作答」这条链路的唯一交付口：端点若只回 200 却不投递，
+/// 表现就是用户点了提交、卡片转圈、run 一直到超时才继续（最难排查的一种「没用」）。
+#[tokio::test]
+async fn 回答端点把答案投递给挂起的提问() {
+    let (state, dir) = crate::test_support::state("answer-ok");
+    let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = state
+        .db
+        .create_run(&session.id, "帮我定鉴权", None)
+        .unwrap();
+    let mut waiter = pending_ask(&state, "call_ask", &run.id);
+    assert_eq!(state.tools.ask_registry().stats().pending, 1);
+
+    let resp = runs::answer_run(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+        axum::Json(AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: "顺手更新文档".into(),
+            answers: vec![crate::ask::AnswerReq {
+                question_index: 0,
+                selected: vec!["Bearer".into()],
+                custom: String::new(),
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::ACCEPTED,
+        "投递成功应为 202"
+    );
+    let got = waiter.rx.try_recv().expect("等待端必须被唤醒");
+    assert_eq!(got.note, "顺手更新文档");
+    assert_eq!(got.answers[0].selected, vec!["Bearer".to_string()]);
+    assert_eq!(
+        state.tools.ask_registry().stats().pending,
+        0,
+        "投递后条目必须被摘掉（否则守卫之外的路径会残留）"
+    );
+    assert_eq!(state.tools.ask_registry().stats().answered_total, 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 各条拒绝路径的状态码与「不得误摘条目」的保证。
+///
+/// 重点在最后一条：校验失败**必须发生在摘除之前**。否则用户提交一份过期载荷（选项已被
+/// 新一轮修改）会把那条挂起的提问一并毁掉——用户再点一次正确的提交也送不到了。
+#[tokio::test]
+async fn 回答端点拒绝非法载荷但不毁掉挂起的提问() {
+    let (state, dir) = crate::test_support::state("answer-reject");
+    let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = state
+        .db
+        .create_run(&session.id, "帮我定鉴权", None)
+        .unwrap();
+    let mut waiter = pending_ask(&state, "call_ask", &run.id);
+
+    let post = |state: SharedState, run_id: String, req: AnswerReq| async move {
+        runs::answer_run(
+            axum::extract::State(state),
+            axum::extract::Path(run_id),
+            axum::Json(req),
+        )
+        .await
+    };
+    let answer = |selected: Vec<String>| crate::ask::AnswerReq {
+        question_index: 0,
+        selected,
+        custom: String::new(),
+    };
+
+    // ① 任务不存在 → 404（不得把打错的任务 id 说成「提问已过期」）
+    let resp = post(
+        state.clone(),
+        "no-such-run".into(),
+        AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+
+    // ② 空 call_id → 400
+    let resp = post(
+        state.clone(),
+        run.id.clone(),
+        AnswerReq {
+            call_id: "   ".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // ③ 没有该 call_id 的挂起提问 → 409（前端应刷新，而不是重试）
+    let resp = post(
+        state.clone(),
+        run.id.clone(),
+        AnswerReq {
+            call_id: "call-other".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+
+    // ④ 提问属于别的任务 → 409（用**另一个会话**的任务，避免被 idx_runs_one_active 挡住）
+    let session2 = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let other = state
+        .db
+        .create_run(&session2.id, "另一个任务", None)
+        .unwrap();
+    let resp = post(
+        state.clone(),
+        other.id.clone(),
+        AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::CONFLICT,
+        "别的任务的提问不得被本任务回答"
+    );
+    assert_eq!(
+        state.tools.ask_registry().stats().pending,
+        1,
+        "归属不匹配不得摘掉挂起的提问"
+    );
+
+    // ⑤ 载荷非法（选了不存在的选项）→ 400，且**条目仍在**
+    let resp = post(
+        state.clone(),
+        run.id.clone(),
+        AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![answer(vec!["不存在的选项".into()])],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.tools.ask_registry().stats().pending,
+        1,
+        "校验失败不得摘掉挂起的提问（否则用户改对后再提交也送不到）"
+    );
+    assert!(waiter.rx.try_recv().is_err(), "非法载荷不得被投递");
+
+    // ⑥ 改对之后同一个 call_id 仍能投递
+    let resp = post(
+        state.clone(),
+        run.id.clone(),
+        AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![answer(vec!["Cookie".into()])],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::ACCEPTED);
+    let got = waiter.rx.try_recv().expect("修正后必须能送达");
+    assert_eq!(got.answers[0].selected, vec!["Cookie".to_string()]);
+    assert_eq!(state.tools.ask_registry().stats().pending, 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 「取消作答」也是一条合法载荷：投递到，且模型侧会看到拒绝说明（见 `ask::render_answer`）。
+#[tokio::test]
+async fn 回答端点接受取消作答() {
+    let (state, dir) = crate::test_support::state("answer-cancel");
+    let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = state
+        .db
+        .create_run(&session.id, "帮我定鉴权", None)
+        .unwrap();
+    let questions = crate::ask::parse_questions(&serde_json::json!({
+        "questions": [{
+            "question": "用哪种鉴权？",
+            "header": "鉴权",
+            "options": [
+                {"label": "Cookie", "description": "自动携带"},
+                {"label": "Bearer", "description": "显式带头"},
+            ],
+        }]
+    }))
+    .unwrap();
+    let mut waiter = state
+        .tools
+        .ask_registry()
+        .begin("call_ask", &run.id, std::sync::Arc::new(questions))
+        .unwrap();
+    let resp = runs::answer_run(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+        axum::Json(AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: true,
+            note: "先别动这块".into(),
+            answers: vec![],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::ACCEPTED);
+    let got = waiter.rx.try_recv().expect("取消作答同样必须送达");
+    assert!(got.cancelled);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ─── 手动压缩上下文端点（路由层）─────────────────────────────────────────
+//
+// 为什么在 `agent::tests` 已有 9 条的情况下还要补这几条：那 9 条直接调
+// `manual_compact` / `manual_compact_preview`，**证明不了路由存在**。
+// 本项目栽过一模一样的跟头（`catalogTab.test.mjs` 钉的就是「登记了分区但没有渲染分支」）：
+// 函数写对了、`.route(...)` 少写一行、或方法挂错（GET 挂了执行、POST 挂了预览），
+// 单元级用例全部照绿，而前端点按钮得到 404。
+// 这里走真 `router()` + oneshot，断言的是「按 HTTP 语义发一次请求，回来的是什么」。
+
+/// 真路由 + oneshot：只用来验证注册与方法分派，不碰 agent 内部。
+async fn call_compact(
+    method: &str,
+    uri: String,
+    state: &crate::state::SharedState,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let app = super::router().with_state(state.clone());
+    let req = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "{method} 响应体不是 JSON: {e}（{}）",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    (status, json)
+}
+
+/// 会话 id 里有 `/` 时必须能命中路由。
+///
+/// 前端两处都写了 `encodeURIComponent(id)`（`api.js`），那是**契约的一半**；
+/// 另一半是后端确实按路径段解码。
+/// 所以这里把同一形态在新端点上再钉一次：不转义就是 404，而 404 在界面上
+/// 长得和「会话不存在」一模一样，没人会怀疑是转义问题。
+#[tokio::test]
+async fn 压缩端点已注册且同一路径按方法分派() {
+    let (state, dir) = crate::test_support::state("compact-route");
+    let cwd = dir.to_string_lossy().into_owned();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let qs = urlencoding(&sid);
+
+    // ① GET = 预览：只读，必须 200 且给出前端按钮提示要用的全部字段
+    let (status, v) = call_compact("GET", format!("/api/sessions/{qs}/compact"), &state).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET 预览必须命中路由（404 = .route 少写或方法挂错）"
+    );
+    for key in [
+        "est_tokens",
+        "context_window",
+        "auto_threshold_reached",
+        "message_count",
+        "active_run",
+    ] {
+        assert!(
+            v.get(key).is_some(),
+            "预览响应缺 {key}（前端提示会显示 undefined）: {v}"
+        );
+    }
+
+    // ② POST = 执行：空会话压不动，但必须是**业务层的 false**而不是「没有这个接口」
+    let (status, v) = call_compact("POST", format!("/api/sessions/{qs}/compact"), &state).await;
+    assert_eq!(status, StatusCode::OK, "压不动不是 HTTP 错误");
+    assert_eq!(
+        v["compacted"].as_bool(),
+        Some(false),
+        "空会话必须如实返回未压缩: {v}"
+    );
+    assert!(
+        v["reason"].as_str().unwrap_or("").contains("还没有"),
+        "执行响应也必须带原因（前端直接显示这句）: {v}"
+    );
+
+    // ③ 方法没挂错：GET 不写库、POST 才写。压一次之后 GET 的 message_count 要跟着变。
+    //    （空会话压不动，所以这里改判「GET 反复调用不改变库」这条更硬的性质）
+    let before = state.db.list_messages(&sid).unwrap().len();
+    for _ in 0..3 {
+        let (s, _) = call_compact("GET", format!("/api/sessions/{qs}/compact"), &state).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    assert_eq!(
+        state.db.list_messages(&sid).unwrap().len(),
+        before,
+        "GET 预览必须是只读的（重复调用不产生任何行）"
+    );
+
+    // ④ 会话不存在 → 404，而不是 400/500
+    let (status, v) =
+        call_compact("GET", "/api/sessions/no-such/compact".to_string(), &state).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "打错的会话 id 要说 404: {v}");
+    let (status, _) =
+        call_compact("POST", "/api/sessions/no-such/compact".to_string(), &state).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 有任务在跑时，端点必须把「等任务结束」这句人话原样送到响应里。
+///
+/// 这条专门守 `not_found_or_server` 的设计：**不能**图省事用 `server_err`（500）。
+/// 一旦归成 500，前端 `api()` 拿到的 `body.error` 会是通用文案，
+/// 用户看到的就只有「服务器错误」，而他真正需要知道的「是有任务在跑、等一下」被抹掉。
+#[tokio::test]
+async fn 端点把拒绝原因原文送出而不是折成服务器错误() {
+    let (state, dir) = crate::test_support::state("compact-409");
+    let cwd = dir.to_string_lossy().into_owned();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let qs = urlencoding(&sid);
+    state.db.create_run(&sid, "在跑的任务", None).unwrap();
+
+    let (status, v) = call_compact("POST", format!("/api/sessions/{qs}/compact"), &state).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "拒绝是客户端可修正的，不是 500: {v}"
+    );
+    let msg = v["error"].as_str().unwrap_or("");
+    assert!(msg.contains("任务正在执行"), "拒绝理由必须原样可见: {msg}");
+
+    // 预览不拒绝活跃任务（它只读），但仍要把 active_run 报出来供前端禁用按钮
+    let (status, p) = call_compact("GET", format!("/api/sessions/{qs}/compact"), &state).await;
+    assert_eq!(status, StatusCode::OK, "有任务在跑时预览仍要可用: {p}");
+    assert_eq!(p["active_run"].as_bool(), Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 状态码分档：404 / 504 / 400 三档都必须是**实现自己**算出来的。
+///
+/// 为什么直接调 `compact_error_status` 而不经 HTTP 往返：这条判据的真实输入是
+/// 「某种失败被怎么归因」，构造一个真的上游超时要等满时限（生产 120s），
+/// 而 `call_compact` 打的是真 router、传不了短时限。分档逻辑抽成了唯一实现
+/// （`not_found_or_server` 也用它），所以这里断言的就是线上走的那一条。
+///
+/// 反向对照（2026-11-22 实测）：把 `"本次压缩超时"` 那一支删掉 → 本用例精确点名
+/// 「超时必须 504」并打印得到 `400 Bad Request`。
+#[tokio::test]
+async fn 压缩失败的状态码按谁能修正分三档() {
+    use super::settings::compact_error_status;
+
+    // ① 会话打错了 → 404（与「服务端出错」是两回事）
+    let e = anyhow::anyhow!("会话不存在");
+    assert_eq!(compact_error_status(&e), StatusCode::NOT_FOUND);
+
+    // ② 上游慢 → 504。前端 `describeError` 靠这一档说「模型太慢，可重试或换模型」，
+    //    落进 400 就会说成「改改输入再试」——而这个请求的输入（会话 id）根本没问题。
+    for msg in [
+        "本次压缩超时（已等 120.0s，上限 120s）：上游模型响应过慢，会话历史未被改动",
+        "本次压缩超时：本地准备（读历史与装配工具）已用 121.0s，上限 120s；会话历史未被改动",
+    ] {
+        let e = anyhow::anyhow!("{msg}");
+        assert_eq!(
+            compact_error_status(&e),
+            StatusCode::GATEWAY_TIMEOUT,
+            "上游超时必须 504 而不是 400: {msg}"
+        );
+    }
+
+    // ③ 其余（有任务在跑 / 未配置模型 / 摘要失败）→ 400 带原文。
+    //    这一档**不能**升成 5xx：那些原因都是用户可处置的，抹成「服务器错误」
+    //    等于把「等任务结束再压」这句话删掉。
+    let e = anyhow::anyhow!("该会话有任务正在执行，等它结束（或先取消）再压缩上下文");
+    assert_eq!(compact_error_status(&e), StatusCode::BAD_REQUEST);
+    let e = anyhow::anyhow!("未配置可用的模型，无法生成摘要");
+    assert_eq!(compact_error_status(&e), StatusCode::BAD_REQUEST);
+}
+
+/// 单系统之后任何非空 `mode` 都必须 400（不静默降级）；省略 mode 照常受理。
+#[tokio::test]
+async fn 任何模式都被拒绝而不是静默忽略() {
+    let (state, dir) = crate::test_support::state("chat-mode-rejected");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    for bad in ["minimal", "default", "plan", "PLAN", "readonly", "任意值"] {
+        let resp = chat(
+            State(state.clone()),
+            Json(ChatReq {
+                session_id: sid.clone(),
+                content: "查一下".into(),
+                images: Vec::new(),
+                mode: Some(bad.into()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "mode={bad:?}");
+        let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("模式已移除"),
+            "文案必须说清模式已移除: {v}"
+        );
+    }
+    assert!(
+        db.list_runs(Some(&sid), &[], 100).unwrap().is_empty(),
+        "被拒的请求一条 run 都不该创建"
+    );
+
+    let resp = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: sid.clone(),
+            content: "正常干活".into(),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `GET /api/file`：结论卡 `files` 的 `path:line` 点开的那一眼。
+///
+/// 三条都要在：① 只给**窗口**且行号是**绝对行号**（数组下标会让用户对着错位的行号看代码）；
+/// ② 只许工作区内（`..` 逃逸 400）；③ 不存在/不存在会话如实报错（空正文冒充「文件是空的」
+/// 比报错更糟——用户会以为文件真的没内容）。
+#[tokio::test]
+async fn 文件预览端点只给窗口且不出工作区() {
+    let (state, dir) = crate::test_support::state("file-preview-endpoint");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let body: String = (1..=200).map(|i| format!("line{i}\n")).collect();
+    std::fs::write(dir.join("a.txt"), body).unwrap();
+    let app = super::router().with_state(state.clone());
+
+    // 目标第 120 行：窗口从 80 起（前 40 行），第 120 行必须在里面。
+    let (code, v) = get_json(
+        app.clone(),
+        format!("/api/file?session_id={sid}&path=a.txt&line=120"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["first"], 80, "窗口起点必须是绝对行号: {v}");
+    let lines = v["lines"].as_array().unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(lines[0]["n"], 80, "行号是原文绝对行号，不是数组下标: {v}");
+    assert!(
+        lines.iter().any(|l| l["n"] == 120 && l["t"] == "line120"),
+        "目标行必须在窗口里且正文原样: {v}"
+    );
+    assert!(
+        lines.len() < 200,
+        "只给窗口，不是整文件: {} 行",
+        lines.len()
+    );
+
+    // `..` 逃逸：400（这是「只读工作区内」的唯一防线）
+    let (code, v) = get_json(
+        app.clone(),
+        format!("/api/file?session_id={sid}&path=../x.txt"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+
+    // 不存在：400，而不是 ok:true + 空内容
+    let (code, v) = get_json(
+        app.clone(),
+        format!("/api/file?session_id={sid}&path=nope.txt"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+
+    // 会话不存在：404（客户端拿的是失效 id）
+    let (code, _v) = get_json(app, "/api/file?session_id=s_missing&path=a.txt".to_string()).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **回归（2026-11-17）**：粘贴落盘必须走原子写，且不留下临时文件。
+///
+/// 反例：`save_paste` 用裸 `std::fs::write` —— 进程在写入中途被看门狗强杀时
+/// 留下**半截文件**，而那份内容正是用户指望按路径读回来的粘贴原文（最多 5 MiB）。
+/// 其余落盘点早已收敛到 `crate::text::write_atomic*`，这里曾是最后一个漏网者
+/// （见 `.coder/memory/清理与级联的三处静默陷阱.md` §3）。
+///
+/// 本用例能观测的两面（半截文件需要进程中断才能复现，单测里造假崩溃无意义，
+/// 与 `edit_file` 那条同口径）：
+/// ① 内容完整写出来 —— 原子写没有把内容弄丢或截断；
+/// ② 目录里**没有残留的 `.tmp`** —— `rename` 成功路径不泄漏中间产物。
+///
+/// 另有一条**静态**判据（`生产路径不得有裸文件写`）盯住「别处又冒出一个裸写」。
+#[tokio::test]
+async fn 粘贴落盘走原子写且不留临时文件() {
+    let (state, dir) = crate::test_support::state("paste-atomic");
+    let db = state.db.clone();
+    let session = db.create_session(&dir.to_string_lossy()).unwrap();
+
+    // 含多字节字符与换行：截断/编码处理若有偏差，内容就不再逐字节相等
+    let content = "第一行中文\n第二行 emoji 🙂\n第三行".to_string();
+    let resp = save_paste(
+        State(state),
+        Json(PasteReq {
+            session_id: session.id.clone(),
+            content: content.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let rel = v["path"].as_str().unwrap().to_string();
+
+    let written = std::fs::read_to_string(dir.join(&rel)).expect("粘贴内容必须落盘");
+    assert_eq!(written, content, "落盘内容必须与提交的逐字节一致");
+
+    // ① 目录里不得有 `.tmp` 残留（rename 成功后中间产物应已消失）
+    let tmp_dir = dir.join(".coder").join("tmp");
+    let leftovers: Vec<String> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "原子写的临时文件不得残留（rename 失败时才该清理，成功路径更不该有）: {leftovers:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **回归（2026-11-17）**：同一进程内连续两次粘贴必须得到**不同**的路径。
+///
+/// 反例：文件名只由纳秒时间戳决定，而 `duration_since(UNIX_EPOCH)` 失败时
+/// `.unwrap_or(0)` 让每一次都写成 `paste0.txt` —— 后一次静默覆盖前一次，
+/// 而用户拿到的路径看起来完全正常（他会以为两条粘贴都在）。
+/// 系统时钟早于 1970 是真实场景（虚拟机快照回滚、手工改时间）。
+///
+/// 判据是「两条路径必须不同 且 两份内容都在」——只看路径不同不足以证明没覆盖。
+/// 反向对照：去掉 `-{seq:04}` 段 → 本用例在时钟正常时仍可能绿（时间戳不同），
+/// 所以这里**同时**断言序号段存在（静态可判），两者一起才守得住。
+#[tokio::test]
+async fn 连续两次粘贴得到不同文件且内容都在() {
+    let (state, dir) = crate::test_support::state("paste-unique");
+    let db = state.db.clone();
+    let session = db.create_session(&dir.to_string_lossy()).unwrap();
+
+    let mut paths = Vec::new();
+    for i in 0..2 {
+        let resp = save_paste(
+            State(state.clone()),
+            Json(PasteReq {
+                session_id: session.id.clone(),
+                content: format!("第 {i} 次粘贴"),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        paths.push(v["path"].as_str().unwrap().to_string());
+    }
+    assert_ne!(
+        paths[0], paths[1],
+        "两次粘贴不得落到同一个文件（否则后一次静默覆盖）"
+    );
+    // 两份内容都必须真的在
+    assert_eq!(
+        std::fs::read_to_string(dir.join(&paths[0])).unwrap(),
+        "第 0 次粘贴"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(&paths[1])).unwrap(),
+        "第 1 次粘贴"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **回归（2026-11-17）**：`ts = 0`（系统时钟早于 1970）时两次粘贴仍须不同。
+///
+/// 这条**必须**在纯函数上判：端到端用例里系统时钟正常，纳秒时间戳本来就不同，
+/// 把序号去掉反向对照照样绿（实测踩到过）。而 `unwrap_or(0)` 正好只在时钟异常时
+/// 才产生 `ts = 0`——那正是缺陷发生的场景，也是最难在测试里重建的场景。
+///
+/// 反向对照：把 `paste_file_name` 改回 `format!("paste{ts}.txt")` → 本用例红。
+#[test]
+fn 粘贴文件名在时间戳为零时仍按序号区分() {
+    let a = crate::routes::files::paste_file_name(0, 1);
+    let b = crate::routes::files::paste_file_name(0, 2);
+    assert_ne!(
+        a, b,
+        "ts=0 时两次粘贴不得得到同一个文件名（后一次会静默覆盖）: {a}"
+    );
+    assert!(
+        a.starts_with("paste"),
+        "仍须以 paste 开头（tempfiles 的清理规则按它匹配）: {a}"
+    );
+    assert!(a.ends_with(".txt"), "仍须是 .txt: {a}");
+    // 正常时钟下也成立（同一纳秒的并发粘贴）
+    let c = crate::routes::files::paste_file_name(1_700_000_000_000_000_000, 7);
+    let d = crate::routes::files::paste_file_name(1_700_000_000_000_000_000, 8);
+    assert_ne!(c, d, "同一纳秒的两次粘贴也必须不同");
+}

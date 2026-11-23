@@ -1,0 +1,296 @@
+//! system 提示词与首轮上下文的**装配入口**（agent 侧的唯一实现）。
+//!
+//! 从 `agent/mod.rs` 切出（2026-11-15），切分只改位置与可见性、**语义一行未改**。
+//! 装配的规则本身住在 [`crate::prompt_render`] / [`crate::prompt_builtin`] /
+//! [`crate::rules`] / [`crate::memory`]——本模块只负责「按当前会话把它们的产物拼起来」，
+//! 并决定首轮是否发 context 段。
+//!
+//! 为什么值得单独成文件：它被 `routes::prompt`（预览）与 `run_loop`（真实运行）**共用**，
+//! 两处必须同源（预览与线上不一致是「预览看着没问题、跑起来两样」的成因）。
+
+use super::*;
+
+/// 内置 system 模板（编译期内嵌）：把角色 / 行为契约 / 工程事实 / 规则 / 记忆 / 环境编排成 system。
+const SYSTEM_TEMPLATE: &str = crate::prompt_builtin::SYSTEM_TEMPLATE;
+
+/// 组装系统提示词与首轮上下文，返回 `(system, context)`。
+///
+/// - `system`：主 agent 的 system 全文。各变量由 [`render_system`] 装配；
+///   角色可被 `.coder/system.md` / `.pi/system.md` 替换（**只换角色**，其余变量照常注入），
+///   技能 / lazy MCP / 命令清单进 `<capabilities>` 段。
+/// - `context`：**首轮 user 消息**。搬进 `<capabilities>` 之后它只剩「工作区不存在」这类
+///   一次性通知，正常会话里为空串（= 不发该消息）。
+///
+/// `model_identity` 是本轮**实际解析出的那份模型配置**的自述事实，进 `<env>` 段。
+/// `touched` 是本会话「上下文里的文件」（见 [`touched_paths`]），只影响规则 `globs` 档位。
+pub async fn build_system_prompt(
+    cwd: &str,
+    state: &AppState,
+    session: Option<&str>,
+    model_identity: Option<&crate::settings::ModelIdentity>,
+    touched: &[String],
+) -> (String, String) {
+    let ov = crate::identity::load(&state.db, cwd, session);
+    let role = ov
+        .role
+        .as_deref()
+        .unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
+    let system = render_system(
+        cwd,
+        role,
+        ov.append.as_deref(),
+        model_identity,
+        touched,
+        state,
+        session,
+    )
+    .await;
+    let context = build_initial_context(cwd).await;
+    (system, context)
+}
+
+/// 把各变量渲染成 system 全文；`append` 渲染后追加在**最后**。
+///
+/// 规则与记忆只读一次，base 与 append 共用同一份渲染结果（两次读盘会得到两份可能漂移的快照）。
+///
+/// `state` / `session` 是 `<capabilities>` 段的来源：技能清单与 lazy MCP 清单要按会话解析
+/// （`skills::resolve_scope` / `mcp.loadable_servers` 都带 cwd 与会话），
+/// 而 `instruction`（= 未渲染的角色正文）是「要不要列命令清单」的判据
+/// ——**判据用指令模板，不用渲染后的 system**，否则规则里提一句 `use_command` 就会误点亮。
+pub(super) async fn render_system(
+    cwd: &str,
+    role_src: &str,
+    append: Option<&str>,
+    model_identity: Option<&crate::settings::ModelIdentity>,
+    touched: &[String],
+    state: &AppState,
+    session: Option<&str>,
+) -> String {
+    let facts = crate::prompt_render::env_facts(cwd, model_identity);
+    let env = crate::prompt_render::env_text(cwd, model_identity);
+    let rules = crate::rules::render_for_prompt(&crate::rules::collect(cwd), touched);
+    // 记忆索引与它的根目录**同源**（同一个 `items` 算两遍）：与 `<env>` 属性同一口径，
+    // 否则会出现「属性说 A、正文说 B」。
+    let memory_items = crate::memory::collect(cwd);
+    let memory = crate::rules::render_memory(&memory_items);
+    let memory_root = crate::memory::root_dir(&memory_items);
+    let docs_index = crate::internal_docs::render_index(&crate::internal_docs::entries());
+    let docs_root = crate::paths::docs_dir()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let capabilities = capabilities_text(cwd, state, session, role_src).await;
+    // 角色文件可能是用户写的模板片段（`{{ env }}` 之类）；内置角色是常量、不含模板语法，
+    // 走同一个入口不会改变结果。
+    let scope = crate::prompt_render::SystemVars::with_builtins(role_src, &rules, &memory, &env);
+    let role = crate::prompt_render::render_fragment(role_src, &scope);
+    let vars = crate::prompt_render::SystemVars {
+        role: &role,
+        role_source: &crate::identity::role_source(&state.db, cwd, session).label(),
+        rules: &rules,
+        memory: &memory,
+        memory_root: &memory_root,
+        docs_index: &docs_index,
+        docs_root: &docs_root,
+        capabilities: &capabilities,
+        env: &env,
+        cwd: &facts.cwd,
+        os: &facts.os,
+        arch: &facts.arch,
+        shell: &facts.shell,
+        model_name: &facts.model_name,
+        vision: facts.vision_attr(),
+    };
+    let mut out = crate::prompt_render::render(SYSTEM_TEMPLATE, &vars);
+    if let Some(extra) = append {
+        // 追加段同样是模板片段：与角色文件同一契约。
+        let extra = crate::prompt_render::render_fragment(extra, &vars);
+        if !extra.is_empty() {
+            out = if out.is_empty() {
+                extra
+            } else {
+                format!("{out}\n\n{extra}")
+            };
+        }
+    }
+    out
+}
+
+/// 组装 `<capabilities>` 段（技能 / lazy MCP / 命令三份清单）。
+///
+/// **它与工具下发共用同一个 [`Pipeline`]**：凡是段文命令模型去调的工具（`use_skill` /
+/// `mcp_reconnect` / `use_command`），必须先确认它真的会下发——否则就是「提示词叫他调、
+/// 下发的 tools 里却没有」的自相矛盾。
+///
+/// `instruction` 是本轮的**角色指令**（模板的 `role`，**未渲染**）：命令清单按
+/// 「指令是否引用了命令机制」决定要不要列。**判据不能用渲染后的 system**——
+/// 渲染结果里含 AGENTS.md 与工作区规则，工作区里任何一句提到 `use_command` 都会点亮这道门。
+///
+/// # 为什么搬进 system 而不再住首轮 user 消息
+///
+/// 这三份清单决定「这段话该不该先加载某个能力」，是**每轮都在起作用**的前置条件；
+/// 只发一次意味着第 5 轮时模型得回头翻历史才知道有什么可用。搬进 `<capabilities>` 后
+/// 首轮 user 消息只剩「工作区不存在」这类真正一次性的通知。
+pub(crate) async fn capabilities_text(
+    cwd: &str,
+    state: &AppState,
+    session: Option<&str>,
+    instruction: &str,
+) -> String {
+    let pipeline = crate::pipeline::Pipeline::new(cwd);
+    let mut sections: Vec<crate::system_prompt::Section> = Vec::new();
+
+    // 技能段：门过了才列。技能清单与工具装配同一作用域（`skills::resolve_scope`）。
+    if pipeline.check("use_skill", "use_skill").allowed() {
+        let skills =
+            crate::skills::list_in_dirs(&crate::skills::resolve_scope(&state.db, cwd, session));
+        // 直接按值交给构造器：它内部 `into()` 就是转移，这里再 `.iter()` + `clone()` 一遍
+        // 等于把整份清单白复制一次（技能多时是每轮一次）。
+        sections.extend(crate::system_prompt::skills_section(
+            skills.into_iter().map(|s| (s.name, s.description)),
+        ));
+    }
+
+    // 可按需加载的 MCP server 清单：`lazy` 的工具不预先下发，模型必须知道有这些 server
+    // 存在、各自适合什么场景，才能主动 `mcp_reconnect` 取用。
+    // `loadable_servers` 本就返回 `Vec<(String, String, String)>`，按值传入即可。
+    if pipeline.check("mcp_reconnect", "mcp_reconnect").allowed() {
+        let loadable = state.mcp.loadable_servers(cwd).await;
+        sections.extend(crate::system_prompt::mcp_servers_section(loadable));
+    }
+
+    // 命令清单段：**指令引用了命令机制**且 `use_command` 真会下发时才注入。
+    if crate::commands::wanted_in_context(instruction)
+        && pipeline
+            .check(crate::commands::TOOL_NAME, crate::commands::TOOL_NAME)
+            .allowed()
+    {
+        let list = crate::commands::available(cwd);
+        sections.push(crate::system_prompt::Section::new(
+            crate::commands::CONTEXT_TITLE,
+            &crate::commands::catalog_text(&list),
+        ));
+    }
+
+    crate::system_prompt::render_sections(&sections)
+}
+
+/// 组装首轮 user 消息的上下文（空串 = 本轮不发该消息）。
+///
+/// 搬进 `<capabilities>` 之后这里只剩**一次性通知**：工作区目录不存在。
+/// 能力清单不在这里——它们每轮都要参与判断，见 [`capabilities_text`]。
+///
+/// 因此 `state` / `session` / `instruction` 都不再需要：留三个 `Option`/引用参数只为
+/// 「将来可能要用」是纯负担（本仓纪律：不写「以后可能用得上」的抽象）。
+pub(crate) async fn build_initial_context(cwd: &str) -> String {
+    if crate::workspaces::dir_exists(cwd) {
+        return String::new();
+    }
+    let shown = cwd.trim().replace('\\', "/");
+    let section = crate::system_prompt::Section::new(
+        "工作区",
+        &format!(
+            "本会话的工作目录 `{shown}` **不存在**（被删除、改名，或所在盘未挂载）。\
+             它既是相对路径的基准，也是执行命令的起始目录，因此文件读写与命令执行都不会成功；\
+             本次任务的写类工具与命令执行已被宿主强制禁用（只读回退）。\n\
+             不要试图创建这个目录、也不要改用其它绝对路径绕过——那样只是把内容写到无人预期的地方。\
+             请直接告诉用户「工作区目录已不存在」，并说明需要在电脑上重新指定工作区\
+             （新建任务时选择目录，或恢复该目录后重开会话）。"
+        ),
+    );
+    crate::system_prompt::render_sections(&[section])
+}
+
+/// 主 agent 的 system 文本（预览端点用；与运行共用 [`render_system`]）。
+///
+/// `touched` 是本会话「上下文里的文件」（见 [`touched_paths`]），只影响规则 `globs` 档位。
+///
+/// 必须带 `db`：生效角色可能来自当前选中的角色预设，而那是存在 settings 里的。
+/// 必须带 `state` / `session`：`<capabilities>` 段要按会话解析技能与 lazy MCP。
+pub async fn build_system_text(
+    db: &crate::db::Db,
+    state: &AppState,
+    cwd: &str,
+    session: Option<&str>,
+    model_identity: Option<&crate::settings::ModelIdentity>,
+    touched: &[String],
+) -> String {
+    let ov = crate::identity::load(db, cwd, session);
+    let role = ov
+        .role
+        .as_deref()
+        .unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
+    render_system(
+        cwd,
+        role,
+        ov.append.as_deref(),
+        model_identity,
+        touched,
+        state,
+        session,
+    )
+    .await
+}
+
+/// 本会话内「上下文里的文件」（相对工作区、正斜杠），供规则 `globs` 判定。
+///
+/// 取不到（DB 故障）就返回空：规则段退化为「只列介绍行」，而不是整个 system 装配失败
+/// ——规则是附加指引，不该让一轮对话跑不起来。
+pub fn touched_paths(state: &AppState, session_id: &str, cwd: &str) -> Vec<String> {
+    match state.db.tool_touched_paths(session_id) {
+        Ok(raw) => raw
+            .iter()
+            .filter_map(|p| crate::rules::rel_path(cwd, p))
+            .collect(),
+        Err(e) => {
+            tracing::warn!("读取工具访问过的文件失败（规则 globs 本轮不命中）: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// 本轮 system 里「随上下文变化」的正文命中集合：规则 `globs` 档会拿到正文的那些规则名。
+///
+/// # 为什么要有这个类型（而不是在循环里临时算一次）
+///
+/// 轮边界只该问一次「变了没」，而判据必须**建立在刚读到的库状态**上。
+/// 2026-11 实测缺陷：旧代码用**上一轮的** `touched` 重算命中集合，于是
+/// `hit == 上次的 hit` 恒成立（输入没变，输出当然不变）——「模型打开文件后规则才生效」
+/// 这条语义在轮内**从未生效过**，只有磁盘上的规则文件被改时才偶然重渲染。
+///
+/// 技能那一侧不走这里：`SKILL.md` 的 `globs` 命中时补的是一条真实的 `use_skill` 调用对
+/// （见 [`crate::agent::inject_triggered_skills`]），与 system 无关。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ContextHits {
+    /// 排序后的规则名集合（本轮会拿到正文的那些）。
+    pub names: Vec<String>,
+    /// 算出这份命中时用的「上下文里的文件」（相对工作区、正斜杠）。
+    pub touched: Vec<String>,
+}
+
+impl ContextHits {
+    /// 现取一次库里的「上下文里的文件」，再算命中集合。
+    pub fn compute(state: &AppState, cwd: &str, session_id: &str) -> Self {
+        let touched = touched_paths(state, session_id, cwd);
+        Self::of(cwd, touched)
+    }
+
+    /// 用给定的 `touched` 算命中集合（不查库，供测试与已持有 `touched` 的调用方）。
+    pub fn of(cwd: &str, touched: Vec<String>) -> Self {
+        let names = crate::rules::body_rule_names(cwd, &touched);
+        Self { names, touched }
+    }
+
+    /// 轮边界用：**重新取库**再比。
+    ///
+    /// 返回 `true` = 命中集合变了（调用方据此重渲染 system）；`false` = 稳态，system
+    /// 一个字节都不动（上游前缀缓存不被无谓击穿）。
+    ///
+    /// `touched` **无论变没变都刷新**：它是「这条消息读到了哪些文件」的事实，技能注入
+    /// 与规则判定都要用最新那份（只刷新变化时，技能就永远看不到新文件）。
+    pub fn refresh(&mut self, state: &AppState, cwd: &str, session_id: &str) -> bool {
+        let fresh = Self::compute(state, cwd, session_id);
+        let changed = fresh.names != self.names;
+        *self = fresh;
+        changed
+    }
+}

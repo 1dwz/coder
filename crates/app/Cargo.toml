@@ -1,0 +1,69 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "coder"
+path = "src/main.rs"
+
+# 全部模块与测试住在 lib 里（`src/lib.rs`），`main.rs` 只是调用 `coder_app::run` 的薄壳。
+# 名字不用 `app`：crate 内有一个同名模块 `mod app;`，两者同时进命名空间会引起歧义。
+[lib]
+name = "coder_app"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+common = { path = "../common" }
+axum.workspace = true
+tokio.workspace = true
+tokio-stream = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+# `bundled` 编入 SQLite 本体。≥0.39 才带 SQLite ≥3.54.0：更早的 bundled 版本受
+# RUSTSEC-2026-0459（CVE-2026-119375，WAL 页大小不匹配时可能返回未初始化内存）影响。
+rusqlite = { version = "0.41", features = ["bundled"] }
+rust-embed = "8"
+mime_guess = "2"
+base64 = "0.22"
+# Windows 原生通知（Toast）：未打包 exe 要经 WinRT 才能弹系统通知，网页 Notification API
+# 在 WebView2 里不可靠且点击回调拉不起另一个应用的窗口。它是 Pake 壳用的同一套实现。
+tauri-winrt-notification = "0.7"
+rfd = "0.15"
+encoding_rs = "0.8"
+chardetng = "0.1"
+rmcp.workspace = true
+http.workspace = true
+get_if_addrs.workspace = true
+# 局域网访问口令：必须来自系统 CSPRNG（不能是时间/pid 派生）
+getrandom = "0.4"
+# axum::serve 只接受固定 TcpListener，无法满足「局域网开关运行期切换监听地址」。
+# 因此自行驱动 accept 循环，用 hyper 的 auto builder 复用同一套 HTTP/1+HTTP/2 服务栈。
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
+minijinja = "2"
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    # 枚举进程（按可执行文件名找桌面壳）：`CreateToolhelp32Snapshot` 住在这里
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+futures-util.workspace = true
+
+[lints]
+workspace = true

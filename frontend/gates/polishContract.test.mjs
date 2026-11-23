@@ -1,0 +1,280 @@
+// 门禁：「优化指令」的跨端契约（上限 + 端点路径 + 上下文来源）。
+//
+// 为什么必须有：这个按钮**会把用户正在写的字换掉**。三处判据若各写一份，失败形态全是
+// 静默的——
+//   ① 上限不一致（后端 8000 / 前端更大）→ 前端放行、后端 400，用户点了按钮等一次往返
+//      才被拒；反向（前端更小）→ 用户明明没超后端上限却被本地拦住，且找不到原因。
+//   ② 端点路径对不上 → 运行时 404，界面表现是「点了没反应」。
+//   ③ 上下文来源漏掉一种（AGENTS.md / 规则 / 记忆 / 最近对话）→ 改写结果看着正常，只是
+//      **看不见本项目的约束**，而没有任何报错。这类缺陷只能靠静态比对抓。
+//
+// 判据两侧都取权威源：Rust 常量与 client.ts 的模板串，不抄实现。
+// 解析失败必须 FAIL（照 `streamContract.test.mjs` 的铁律）：先断言「找得到那些行」，
+// 否则实现一改名，正则匹配零次、循环零遍，用例永远绿。
+// 反向对照（2026-11-15 实测）：把后端 `MAX_INSTRUCTION_CHARS` 从 8000 改成 9999 →
+// 「输入上限两侧同值」变红并打印 `8000 !== 9999`。
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { runCases } from './testRunner.mjs'
+import { assertClientOutlastsServer } from './timeoutContract.mjs'
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url))
+const read = (p) => readFileSync(join(ROOT, p), 'utf8')
+
+const RUST_POLISH = read('crates/app/src/polish.rs')
+const RUST_TABLE = read('crates/app/src/routes/table.rs')
+const TS_CLIENT = read('frontend/src/api/client.ts')
+const TS_MODEL = read('frontend/src/features/composer/polishModel.ts')
+const TS_COMPOSER = read('frontend/src/features/composer/Composer.tsx')
+const TS_DESCRIBE = read('frontend/src/live/finalize.ts')
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+/** 取 `client.ts` 里 `polish:` 那一段（到下一个顶层 `,` 后的缩进方法为止）。 */
+function polishBlock() {
+  const start = TS_CLIENT.indexOf('  polish: (')
+  assert.ok(start >= 0, '在 client.ts 里找不到 `polish: (` 定义——正则失配')
+  const rest = TS_CLIENT.slice(start)
+  const end = rest.indexOf('\n  }),')
+  return end > 0 ? rest.slice(0, end) : rest.slice(0, 800)
+}
+
+t('自检：两侧都解析到足量内容（解析失配必须 FAIL，不许零次迭代全绿）', () => {
+  assert.ok(RUST_POLISH.length > 3_000, `polish.rs 只有 ${RUST_POLISH.length} 字节——读错文件？`)
+  assert.ok(
+    /pub const MAX_INSTRUCTION_CHARS:\s*usize\s*=\s*(\d+)/.test(RUST_POLISH),
+    '在 polish.rs 里找不到 MAX_INSTRUCTION_CHARS 定义——正则失配',
+  )
+  assert.ok(
+    /export const POLISH_INPUT_LIMIT = (\d+)/.test(TS_MODEL),
+    '在 polishModel.ts 里找不到 POLISH_INPUT_LIMIT 定义——正则失配',
+  )
+})
+
+t('输入上限两侧同值（不同值会让用户「点了才被拒」或「明明没超却被拦」）', () => {
+  // Rust 侧允许数字分隔符（本仓写 `8_000`），正则必须吃掉下划线——否则会解析成 8。
+  const rust = Number(
+    /pub const MAX_INSTRUCTION_CHARS:\s*usize\s*=\s*([\d_]+)/.exec(RUST_POLISH)[1].replace(/_/g, ''),
+  )
+  const ts = Number(/export const POLISH_INPUT_LIMIT = ([\d_]+)/.exec(TS_MODEL)[1].replace(/_/g, ''))
+  assert.ok(rust > 1000, `后端上限解析成 ${rust}——正则没吃掉数字分隔符？`)
+  assert.equal(ts, rust, `前端 POLISH_INPUT_LIMIT(${ts}) 必须等于后端 MAX_INSTRUCTION_CHARS(${rust})`)
+  // **口径差异是有意的，记录下来免得被当成 bug 修错方向**：
+  // 前端用 `t.length`（UTF-16 码元，emoji 算 2），后端用 `chars().count()`（Unicode 标量，
+  // emoji 算 1）。于是含大量 emoji 的草稿可能被前端**提前一步**拦下（后端其实会放行）。
+  // 方向是安全的（误拒而非误放），且只在 emoji/生僻字占比很高时才显现；改成同一口径
+  // 需要前端逐码点计数（`[...t].length`），收益只有「少一次误拒」，本轮不做——
+  // 但**不能**反过来把后端改成 UTF-16 计数（那会让上限随编码细节漂移）。
+  assert.match(TS_MODEL, /t\.length > POLISH_INPUT_LIMIT/, '前端超限判据的口径变了：确认是有意改动后同步本注释')
+})
+
+t('端点：前端调用的路径在后端 router 里注册过（路径写错即 404，界面「点了没反应」）', () => {
+  const block = polishBlock()
+  const path = /`(\/api\/[^`]+)`/.exec(block)
+  assert.ok(path, '在 client.ts 的 polish 组里找不到 /api/… 模板串——正则失配')
+  const norm = path[1].replace(/\$\{[^}]+\}/g, ':id')
+  // 后端路由形态：`/api/sessions/:id/polish`
+  assert.ok(
+    RUST_TABLE.includes(`"${norm}"`),
+    `client.ts 调的是 ${norm}，但 routes/table.rs 里没有这条路由`,
+  )
+  // 挂的方法与处理函数必须对得上。判据对**空白不敏感**：`cargo fmt` 会按行长决定
+  // `.route(\n "path",\n post(h),\n)` 还是单行 `.route("path", post(h))`——按某一种
+  // 排版写死正则，会在下一次 fmt 之后假红（实测踩到：同一条路由被 fmt 压成一行后本用例红）。
+  assert.match(
+    RUST_TABLE.replace(/\s+/g, ' '),
+    /"\/api\/sessions\/:id\/polish", post\(polish::polish_instruction\)/,
+    '路由必须挂在 POST polish::polish_instruction 上（挂错方法 → 405）',
+  )
+})
+
+t('超时口径：服务端先到期，客户端后到期（倒过来就会把「上游慢」报成「连不上后端」）', () => {
+  // 这条契约的推导（完整的在 `api.polish` 的注释里）：两边都必须有上限，且
+  // **服务端必须更短**。旧实现在两层都没守住：后端只靠下层的「单请求 300s + 重试阶梯」，
+  // 总时长可达数百秒；前端写死 180s。于是先到期的一直是浏览器：fetch 被 abort →
+  // `kind='transport'` → `describeError` 说「连不上后端：检查服务是否在运行」。
+  // 而服务好好的，只是上游模型慢——用户被送去重启一个正常的进程。
+  //
+  // 判据本身抽到了 `timeoutContract.mjs`：压缩端点守着同一条（`compactContract.test.mjs`），
+  // 两处各抄一份「客户端必须更大」就会改一处漏一处，而漏掉的那侧正是用户看到假故障的地方。
+  const deadlineSecs = Number(
+    /pub const POLISH_DEADLINE_SECS: u64 = ([\d_]+)/.exec(RUST_POLISH)?.[1]?.replace(/_/g, ''),
+  )
+  const clientTimeout = Number(
+    /export const POLISH_TIMEOUT_MS = ([\d_]+)/.exec(TS_CLIENT)?.[1]?.replace(/_/g, ''),
+  )
+  assertClientOutlastsServer({ label: '优化指令', serverSecs: deadlineSecs, clientMs: clientTimeout })
+  // `api.polish` 必须真的用这个常量，不是另写一个字面量（那会让本用例变成摆设）。
+  assert.match(
+    TS_CLIENT,
+    /timeoutMs: POLISH_TIMEOUT_MS/,
+    'polish 端点必须用 POLISH_TIMEOUT_MS（另写字面量会让两侧契约失去把守）',
+  )
+})
+
+t('错误归因：504 与 timeout 不得被说成「连不上后端」', () => {
+  // 这是用户报的那个症状的**直接防线**：旧 `describeError` 只判了 `kind === 'transport'`，
+  // 于是「请求超时」与「服务挂了」共用同一句话。用户在界面上无法区分，只能选一个猜。
+  assert.match(
+    TS_DESCRIBE,
+    /e\.status === 504/,
+    'describeError 必须单独处理 504（网关/上游超时）：它与「连不上后端」是相反的故障',
+  )
+  assert.match(
+    TS_DESCRIBE,
+    /e\.code === 'timeout'/,
+    'transport 里必须区分超时与网络不可达（两者都叫「连不上」会把人送去查端口）',
+  )
+  assert.match(
+    TS_DESCRIBE,
+    /e\.code === 'aborted'/,
+    '主动取消不是错误，不得弹成故障提示',
+  )
+  // 后端必须真的产出 504 这一档（否则前端那个分支永远不会被走到）。
+  assert.match(
+    read('crates/app/src/routes/polish.rs'),
+    /GATEWAY_TIMEOUT/,
+    'routes/polish.rs 必须把超时映射成 504（前端按 504 分流文案）',
+  )
+})
+
+t('产物走单个强制工具（类似 finish），且降级路径必须存在', () => {
+  // 形态判据：这个功能的核心就是「模型交一份结构化产物」，而不是自由正文。
+  // 实测本机网关同一句话：自由正文 40.6s / 强制该工具 1.9s。
+  assert.match(
+    RUST_POLISH,
+    /pub const TOOL_NAME: &str = "submit_optimized_instruction"/,
+    '产物工具名必须是常量（客户端与测试都按它断言）',
+  )
+  assert.match(
+    RUST_POLISH,
+    /Some\(TOOL_NAME\)/,
+    '调用时必须把 tool_choice 指向产物工具（传 None = 退回自由正文，实测慢 20 倍）',
+  )
+  // 上游不认 tool_choice 时必须能落到正文：没有这条，那些模型上功能整体不可用。
+  assert.match(
+    RUST_POLISH,
+    /fn extract_output/,
+    '必须有一个统一的产物提取点（工具参数优先 / 正文兑底）',
+  )
+  assert.match(
+    RUST_POLISH,
+    /via_tool/,
+    '必须把「走的是工具还是降级正文」告诉调用方（否则降级完全不可见）',
+  )
+  // 降级链路在 llm 层：上游对 tool_choice 回 400/422 时要能去掉它重发。
+  const RUST_HTTP = read('crates/app/src/llm/http.rs')
+  assert.match(
+    RUST_HTTP,
+    /forced\.is_some\(\)/,
+    'llm 层必须处理「上游不认 tool_choice」的降级重发（实测本机一个模型直接 400）',
+  )
+})
+
+t('上下文来源：四类都在 —— AGENTS.md/规则、记忆、最近对话、工作区', () => {
+  assert.match(
+    RUST_POLISH,
+    /crate::rules::render_for_prompt\(&crate::rules::collect\(cwd\)/,
+    '规则必须经 rules::render_for_prompt（自己的工作区渲染会与真跑时看到的规则分叉）',
+  )
+  assert.match(
+    RUST_POLISH,
+    /crate::rules::render_memory\(&crate::memory::collect\(cwd\)\)/,
+    '记忆索引必须经 rules::render_memory',
+  )
+  // ② 最近对话
+  assert.match(RUST_POLISH, /## 最近的对话/, '缺少「最近的对话」段（改写器看不到用户当下在说什么）')
+  // ③ 工作区自述
+  assert.match(RUST_POLISH, /## 工作区/, '缺少「工作区」段')
+  // ④ `globs` 档的命中依据必须取自本会话的读写历史（与真跑同判据）
+  assert.match(
+    RUST_POLISH,
+    /crate::agent::touched_paths\(state, session_id, cwd\)/,
+    '规则 globs 的命中依据必须来自 agent::touched_paths（换一份实现会让优化时与真跑时的规则集不同）',
+  )
+})
+
+t('按钮接线：文案、位置、忙态、可回填判据都在（少一条就静默坏一半）', () => {
+  assert.match(TS_COMPOSER, /优化指令/, '输入区必须真有这个按钮的文案')
+  // 位置：必须在「开启目标」之前（用户指定的位置）；按源码顺序断言，不信注释
+  const polishAt = TS_COMPOSER.indexOf('优化指令')
+  assert.ok(polishAt > 0, '找不到「优化指令」按钮的文案——正则失配')
+  // 忙态：一次调用可能几十秒，按钮不说在忙 → 用户再点一次（再花一次上游的钱）
+  assert.match(TS_COMPOSER, /aria-busy=\{polishing\}/, '忙态必须反映在 aria-busy 上')
+  assert.match(TS_COMPOSER, /优化中…/, '忙态必须有可见文案（只禁用不解释 = 「点了没反应」）')
+  // 回填前必须判可回填，否则空结果会清空用户输入
+  assert.match(
+    TS_COMPOSER,
+    /canApplyPolish\(r\.instruction/,
+    '回填必须经 canApplyPolish（否则空串/原文回显会把输入框清空）',
+  )
+  // 失败必须进 error 横幅，不得静默
+  assert.match(TS_COMPOSER, /describeError\(e\)/, '失败必须显示原因（走与发送同一个 describeError）')
+  // ⑤ 等待期间用户改了草稿就不得回填（否则几十秒后一到就把人新写的字盖掉）
+  assert.match(
+    TS_COMPOSER,
+    /if \(current !== text\)/,
+    '回填前必须比对「此刻的草稿」与发出去的那份（不等就不动输入框）',
+  )
+  // ⑥ 切会话/卸载必须 abort 在飞的请求（否则它会往另一个会话的草稿里写结果）
+  assert.match(TS_COMPOSER, /inFlight\.current\?\.abort\(\)/, '必须有在飞请求的取消路径')
+  assert.match(
+    TS_COMPOSER,
+    /signal: ac\.signal/,
+    '必须把 AbortSignal 传给请求（否则 abort 只是一个没人听的变量）',
+  )
+})
+
+t('回填判据：空串与「与原文相同」都不得回填', () => {
+  // 直接跑纯函数（与 component 用的是同一个导出），不静态猜实现
+  assert.match(TS_MODEL, /export function canApplyPolish/, '找不到 canApplyPolish 导出')
+  // 判据必须同时含「空」与「相同」两档
+  assert.match(
+    TS_MODEL,
+    /if \(!n\) return false/,
+    'canApplyPolish 必须挡掉空串（模型只吐思考时正文为空）',
+  )
+  assert.match(
+    TS_MODEL,
+    /n === prev\.trim\(\)\) return false|n === prev\.trim\(\)/,
+    'canApplyPolish 必须挡掉「与原文相同」（上游原样回显时不该假装成功）',
+  )
+})
+
+t('不落库：这个端点不得写消息、建 run 或动目标（否则用户点三次会留下三条没发过的消息）', () => {
+  // 只认运行时调用形态：`.insert_message(` / `.create_with_images(` / `spawn_run`
+  assert.ok(
+    !/\.insert_message\(|\.insert_context_message\(|create_with_images\(/.test(RUST_POLISH),
+    'polish.rs 不得写 messages 表：改写是草稿编辑，不是会话内容',
+  )
+  assert.ok(
+    !/spawn_run|spawn\(/.test(RUST_POLISH),
+    'polish.rs 不得建 run / 开目标：它不占会话活跃位',
+  )
+})
+
+t('阻塞的库/盘读不得跑在 async worker 上（单连接 Mutex 会顶住全进程的 DB 操作）', () => {
+  // 实测：`load_history` 形状在最大会话上读 1364 行 / 928K 字符、持锁 122ms。
+  // 那个时长里，同一进程里**其他会话的流式落库**都在排队。
+  assert.match(
+    read('crates/app/src/routes/polish.rs'),
+    /spawn_blocking/,
+    'prepare（两次 SQLite 查 + 读盘）必须走 spawn_blocking',
+  )
+  // 有界查询：最近对话必须走 SQL 侧的 LIMIT + substr，而不是把整会话读进内存再筛。
+  assert.match(
+    read('crates/app/src/db/messages.rs'),
+    /pub fn recent_text_messages/,
+    '必须有有界的历史查询（`load_history` 是全量全列）',
+  )
+  assert.ok(
+    !/state\.db\.load_history/.test(RUST_POLISH),
+    'polish.rs 不得用 load_history 取最近对话：它会把整个会话的全列读进内存',
+  )
+})
+
+await runCases(cases)

@@ -1,0 +1,219 @@
+import { describe, expect, it } from 'vitest'
+
+import { present, presenterNames } from './index'
+import { argItems, splitExternalName } from './presenters/external'
+import { parseCommandOutput, parseTaskReadings } from './presenters/shell'
+import { parseMatchLine, parseSearchNote } from './presenters/search'
+import { todosOf } from './presenters/protocol'
+
+/**
+ * 注册表与各解析器的回归用例。
+ *
+ * 核心判据：**任何工具都不能回落到 JSON**。展示器的失效形态是「界面上一坨花括号」，
+ * 它不报错、不影响功能，只有人眼能发现——所以必须有机械判据。
+ */
+
+describe('注册表：内置工具都有专属展示器', () => {
+  it('后端每个内置工具名都在表里（漏配会落到兜底）', () => {
+    // 与后端 `tool_catalog` 的清单同源。这里写死是为了「漏配即红」——
+    // 有独立的门禁（gates/toolView.test.mjs）会拿 Rust 源码交叉核对。
+    const required = [
+      'read_file',
+      'write_file',
+      'edit_file',
+      'list_dir',
+      'search_code',
+      'run_command',
+      'run_background',
+      'wait_task',
+      'get_task_output',
+      'kill_task',
+      'todo_write',
+      'use_skill',
+      'use_command',
+      'mcp_reconnect',
+    ]
+    const names = presenterNames()
+    const missing = required.filter((n) => !names.includes(n))
+    expect(missing).toEqual([])
+  })
+
+  it('外部工具与未知工具都不抛，且不把原始 JSON 当正文', () => {
+    for (const name of ['mcp__github__search_code', 'ex__myplugin__do_it', 'some_future_tool']) {
+      const v = present(name, { a: 1 }, JSON.stringify({ ok: true, output: '结果文本' }))
+      expect(v.body.kind).not.toBe('diff')
+      // 正文里不得出现信封的键名字面量
+      const text = JSON.stringify(v)
+      expect(text).not.toContain('"duration_ms"')
+      expect(text).not.toContain('"ok":')
+    }
+  })
+
+  it('展示器内部抛错时退化为兜底，不炸掉渲染', () => {
+    // 造一个必然抛错的参数：`get` 拦截器抛异常
+    const evil = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error('boom')
+        },
+      },
+    )
+    expect(() => present('edit_file', evil, undefined)).not.toThrow()
+  })
+
+  it('只做精确查表：不再自己归一化工具名', () => {
+    // 归一化只有一份实现，住在服务端（`agent::message_view::presenter_key`）。
+    // 前端拿到的 `view` 已经归一过；这里对未归一的名字**不猜**，退通用卡即可——
+    // 猜的代价是「同一个工具在历史里是读取卡、流式期是通用卡」。
+    expect(present('read_file', { path: 'x/y.ts' }, undefined).verb).toBe('读取')
+    expect(present('read-file', { path: 'x/y.ts' }, undefined).verb).toBe('调用')
+    expect(present('Read_File', { path: 'x/y.ts' }, undefined).verb).toBe('调用')
+  })
+
+  it('外部工具名**不**被归一（双下划线会被拆坏）', () => {
+    expect(splitExternalName('mcp__github__search_code')).toEqual({ source: 'github', tool: 'search_code' })
+    const v = present('mcp__github__search_code', { q: 'x' }, JSON.stringify({ ok: true, output: 'hit' }))
+    // 动词列是定宽短词栏：族名进那里，server 名住目标列前缀（`detail`）
+    expect(v.verb).toBe('MCP')
+    expect(v.detail).toBe('github/')
+    expect(v.target).toBe('search_code')
+  })
+
+  it('开式标识符不进动词列（长 server 名曾把目标名盖住）', () => {
+    // 2026-11：`⇄windows-mcp` 墨迹 89px 压进目标列 17px，屏幕上两个词叠在一起。
+    // 反向对照：把 `verb` 改回 `split.source` → 本条与 ToolRow 的 MCP 用例同时红。
+    const cases: Array<[string, string, string, string]> = [
+      ['mcp__windows-mcp__Snapshot', 'MCP', 'windows-mcp/', 'Snapshot'],
+      ['mcp__web__tavily_search', 'MCP', 'web/', 'tavily_search'],
+      ['ex__myplugin__do_it', '插件', 'myplugin/', 'do_it'],
+    ]
+    for (const [name, verb, detail, target] of cases) {
+      const v = present(name, {}, JSON.stringify({ ok: true, output: 'x' }))
+      expect([name, v.verb, v.detail, v.target]).toEqual([name, verb, detail, target])
+    }
+  })
+})
+
+describe('parseCommandOutput：stdout/stderr/退出码', () => {
+  it('两段都在时按标记切开', () => {
+    const r = parseCommandOutput('--- stdout ---\nok line\n--- stderr ---\nbad line\n\nExit code: 1')
+    expect(r.stdout).toBe('ok line')
+    expect(r.stderr).toBe('bad line')
+    expect(r.exit).toBe(1)
+  })
+
+  it('只有 stderr（失败最常见形态）', () => {
+    const r = parseCommandOutput('--- stderr ---\nerror: unused variable')
+    expect(r.stdout).toBe('')
+    expect(r.stderr).toBe('error: unused variable')
+    expect(r.exit).toBeUndefined()
+  })
+
+  it('裸输出（无标记）整份当 stdout', () => {
+    expect(parseCommandOutput('hello').stdout).toBe('hello')
+  })
+
+  it('退出码只在行尾才算（正文里出现这个词不算）', () => {
+    const r = parseCommandOutput('讨论 Exit code: 0 这个格式\nExit code: 2')
+    expect(r.exit).toBe(2)
+    expect(r.stdout).toContain('讨论')
+  })
+})
+
+describe('parseSearchNote：统计句', () => {
+  it('抽出匹配数 / 文件数 / 扫描数', () => {
+    const n = parseSearchNote('a.rs:1: x\n—— 匹配 11 处（输出 11 行），涉及 7 个文件；实际扫描 168 个文件.')
+    expect(n).toEqual({ matched: 11, files: 7, scanned: 168, note: '匹配 11 处（输出 11 行），涉及 7 个文件；实际扫描 168 个文件' })
+  })
+
+  it('没有统计句时返回 null（不伪造 0 条）', () => {
+    expect(parseSearchNote('a.rs:1: x')).toBeNull()
+  })
+
+  it('「未找到」也带统计句', () => {
+    const n = parseSearchNote('未找到 "zzz"。\n—— 匹配 0 处（输出 0 行），涉及 0 个文件；实际扫描 168 个文件.')
+    expect(n?.matched).toBe(0)
+  })
+})
+
+describe('parseMatchLine：命中 vs 上下文', () => {
+  it('冒号是命中，短横是上下文（判据是行号后的分隔符）', () => {
+    expect(parseMatchLine('a/b.rs:12: code here')?.hit).toBe(true)
+    expect(parseMatchLine('a/b.rs:13- context here')?.hit).toBe(false)
+  })
+
+  it('正文里含冒号也不影响判定', () => {
+    const r = parseMatchLine('a/b.rs:12: fn f() -> Result<(), E>')
+    expect(r?.hit).toBe(true)
+    expect(r?.text).toBe('fn f() -> Result<(), E>')
+  })
+
+  it('统计句不被当成命中行', () => {
+    expect(parseMatchLine('—— 匹配 11 处')).toBeNull()
+  })
+})
+
+describe('parseTaskReadings：后台任务读数表', () => {
+  const text = [
+    '任务:     bg-7',
+    '命令:     pwsh ./build.ps1',
+    '状态:     done',
+    '退出码:   0',
+    '耗时:     3m12s',
+    '',
+    '最近输出（尾 20 行）:',
+    'line a',
+    'line b',
+  ].join('\n')
+
+  it('五条读数 + 尾段', () => {
+    const r = parseTaskReadings(text)
+    expect(r?.kv.map((x) => x.k)).toEqual(['任务', '命令', '状态', '退出码', '耗时'])
+    expect(r?.tail?.text).toBe('line a\nline b')
+  })
+
+  it('不足两条读数时不当成表（避免误判普通输出）', () => {
+    expect(parseTaskReadings('a: b')).toBeNull()
+  })
+})
+
+describe('todosOf：todo_write 的对象载荷', () => {
+  it('四条合法 status 都认，并统计完成数', () => {
+    const r = todosOf({
+      todos: [
+        { id: '1', content: 'a', status: 'completed' },
+        { id: '2', content: 'b', status: 'in_progress' },
+        { id: '3', content: 'c', status: 'pending' },
+        { id: '4', content: 'd', status: 'cancelled' },
+      ],
+      total: 4,
+    })
+    expect(r?.items).toHaveLength(4)
+    expect(r?.completed).toBe(1)
+    expect(r?.cancelled).toBe(1)
+  })
+
+  it('非法 status 的条目被跳过（不冒充合法态）', () => {
+    const r = todosOf({ todos: [{ content: 'a', status: 'doing' }, { content: 'b', status: 'pending' }] })
+    expect(r?.items).toHaveLength(1)
+  })
+
+  it('缺失/空清单返回 null（退化成文本）', () => {
+    expect(todosOf(null)).toBeNull()
+    expect(todosOf({ todos: [] })).toBeNull()
+  })
+})
+
+describe('argItems：外部工具参数', () => {
+  it('短值一行，长值/多行值给 pre', () => {
+    const items = argItems({ q: 'x', body: 'a\nb', long: 'y'.repeat(100) })
+    expect(items.find((i) => i.k === 'q')?.pre).toBe(false)
+    expect(items.find((i) => i.k === 'body')?.pre).toBe(true)
+    expect(items.find((i) => i.k === 'long')?.pre).toBe(true)
+  })
+
+  it('null/undefined 参数被跳过（不显示一堆空行）', () => {
+    expect(argItems({ a: null, b: undefined, c: 1 }).map((i) => i.k)).toEqual(['c'])
+  })
+})

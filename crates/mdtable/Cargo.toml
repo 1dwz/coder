@@ -1,0 +1,21 @@
+[package]
+name = "mdtable"
+version.workspace = true
+edition.workspace = true
+description = "把 Markdown（GFM）表格转成 CSV 的命令行工具"
+
+[[bin]]
+name = "mdtable"
+path = "src/main.rs"
+
+[dependencies]
+# 唯一的第三方依赖：`--encoding gbk` 之类需要 WHATWG 解码表。
+# 不做启发式猜测（见 src/encode.rs 的口径说明）。
+encoding_rs = "0.8"
+
+[dev-dependencies]
+# 集成测试要真文件（-o 落盘、GBK 输入）；该版本已在工作区 Cargo.lock 里
+tempfile = "3"
+
+[lints]
+workspace = true

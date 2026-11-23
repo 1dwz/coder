@@ -1,0 +1,2257 @@
+# coder 配置文档
+
+> **时效说明**：2026-11 已按新树回写前端落点；旧树（`frontend-legacy/`）已整份删除。
+> 现行前端是 `frontend/src/**`（React 19 + TypeScript）；本节其余结论（后端行为、常量、判据）仍然有效。
+
+
+> 文档索引与「docs / `.coder/rules/` / `.coder/memory/` 三者分工」见 [`README.md`](./README.md)。
+
+**章节导航**（新增小节请一并登记本表）：
+
+| § | 主题 |
+| --- | --- |
+| 1 | LLM 配置（模型来源、用途绑定 §1.1.1、思考等级 §1.1.2、模型编辑界面与目录自动填充 §1.1.3、mock、系统提示词 §1.4、监听地址与局域网鉴权 §1.5） |
+| 2 | 上下文压缩（§2.1–2.4，含手动压缩 §2.4）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、单系统提示词（§2.9）、会话与工作区命名（§2.11）、提示音与后台提醒（§2.12）、**运行中插入与排队（§2.13）**、**输入区图片 / `/` 补全 / 会话删除（§2.14）**、**持久目标 `/goal`（§2.15）** |
+| 5 | 规则系统（Rules，含注入强度与目录清单口径 §5.4）、命令（§5.5）、记忆库（§5.6） |
+| 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4） |
+| 7 | MCP 与工具插件（外部工具） |
+| 8 | 环境变量与数据目录布局 |
+| 9 | 构建说明 |
+| 10 | 常用故障排查 |
+
+> 编号有缺口（§2.8、§2.10、§3、§4 没有对应小节）：它们的 §号保留为**空号**，**不要为了连续而重编号**
+> —— `.coder/memory/`、`AGENTS.md` 与源码注释都以字面 §号交叉引用本节（例如 §1.5 被
+> `frontend/gates/uiCopy.test.mjs` 与 `routes/mod.rs` 的注释引用）。新增小节请**补一个未被占用的新号**
+> 并登记上面的导航表。
+
+**界面入口的统一口径**（本文各处只写分区名，不再重复描述形态）：设置是**覆盖式大弹窗**
+（不是全屏页面；会话仍在背后，关掉就能立刻验证），共**七个**分区，键 → 显示名依次为
+`general` 通用、`role` 角色、`models` 模型、`extensions` 扩展、`integrations` 集成、`runtime` 运行、
+`preview` 预览。权威清单在 `frontend/src/features/settings/settingsModel.ts::SETTINGS_TAB_INFO`，
+布局契约与验收方法见 `.coder/memory/前端布局与可读性.md`。
+
+**分区键**：URL 里的 `<tab>` 只认七个分区自身的 key；此外接受「角色」的三种自然说法
+（`preset` / `presets` / `persona` → `role`）。未知 key 一律落 `general`，不白屏。
+
+**每个改动当场落盘**：没有底部保存按钮、没有「未保存」标记（唯一写入路径是
+`frontend/src/state/actions.ts::useSettingsActions().save`，只发改动的项）。
+`PUT /api/settings` 带 `deny_unknown_fields`：写错字段名会**立刻 422**，而不是静默丢掉。
+
+Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配置、上下文压缩、工具系统、MCP 与 HTTP 插件、规则、环境变量与构建说明。
+
+---
+
+## 1. LLM 配置
+
+### 1.1 配置来源
+
+模型配置持久化在 SQLite（`<data_dir>/data.db`）的 `settings` 表中：
+
+| key | 说明 |
+| --- | --- |
+| `llm_models` | JSON 数组，全部模型配置（`ModelCfg`） |
+| `llm_active` | **默认模型**名（对应 `llm_models[].name`） |
+| `skills_dir` | **全局**技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`）；工作区内的 `.coder/skills` / `.pi/skills` 不受它影响且优先于它 |
+
+> 早期版本的单模型字段（`llm_base_url` / `llm_api_key` / `llm_model`）已不再合成、也不再写入：
+> 模型配置只读 `llm_models`。这些键（含已废弃的 `max_iterations` 等）会在**启动时被自动删除**，不需要手工清理。
+
+### 1.1.1 模型「用途」——谁在用哪个模型
+
+同一个模型库被**多个用途**共用，每个用途一条**显式解析链**，全部收敛在
+`settings::resolve_model`（唯一实现）：
+
+| 用途 | 解析链（从左到右优先） |
+| --- | --- |
+| 主对话 | 会话级指定（`session_models`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
+
+- **解析不报错，失效要可见**：候选模型被删/改名/未启用（`base_url` 为空）时**跳过并继续下一层**，
+  同时把「哪个绑定没生效」记进 `GET /api/settings` 的 `model_purposes[].problems`，
+  设置页「模型」分区的**失效引用**一节会列出它并提供逐条清除。
+
+### 1.1.3 模型编辑界面：端点清单 + 一张表单（改完就落盘）
+
+设置页「模型」分区（键 `models`）分三块：**用途绑定**（每用途一行：用途 / 绑定下拉 /
+「实际生效」/ 状态徽标，按列对齐）→ **端点清单**（一行一个模型，主标题是配置名，
+副标题是「协议 · 上游主机 · 上游 Model ID」，再一行是能力标记）→ **失效引用**（逐条可清除）。
+
+**新建与修改共用同一张表单**（参考 Cline 的 Edit endpoint）：
+
+- **新增**：头部「＋ 添加模型」开「添加端点」表单。字段分三组——
+  「连哪个上游」（显示名称 / Model ID + 查候选 / Base URL + **端点预览** / API Key）、
+  「能做什么」（上下文窗口 / 最大输出 / 视觉 / 思考等级 / 思考格式 / 强度模式 /
+  支持的思考等级勾选组）。
+- **修改**：端点行上点「编辑」开同一张表单（标题为「编辑端点 · <名>」），
+  底部多一个 `设为默认`（新建时没有：那条配置还不存在，
+  `llm_active` 指向不存在的名字会让所有用途静默回落）。
+- 表单里的改动**只活在表单自己的草稿里**，点「保存 / 保存修改」才写入；
+  取消（或点 ✕、Esc）等于没发生。
+- **显示名留空时提交会兜底成 Model ID**（否则列表里是一行没有标题的卡）；
+  为此「显示名称不能为空」这一条在校验里对「已填 Model ID」的草稿放行。
+
+**端点预览**：Base URL 下方显示 `<base_url>/chat/completions`——与
+`llm/http.rs::endpoint` 逐字同源（去掉全部尾斜杠再加路径）。它回答的是本仓最高频的
+配置疑问「Base URL 该不该带 `/v1`」：看一眼拼出来的完整地址即可，不必解释。
+
+**能力标记**：端点行的一排徽标来自既有字段——`未填 Base URL`（排最前，它是唯一会让
+这个模型彻底不可用的项）/ `<N>k 上下文` / `最多 <max_tokens>` / `视觉` / `思考 <level>` /
+`格式 <fmt>`（`auto` 不显示）/ `强度 <mode>`（`auto` 不显示）。`0` 一律不显示
+（后端约定 `0` = 未设置）。
+
+**支持的思考等级**（`thinking_map` 的勾选组）：`off` 恒勾选且不可取消——全不勾会被后端
+`normalize_map_spec` 读成「未声明 = 全都支持」，正好相反。勾选结果按等级从低到高写成
+逗号分隔的白名单；手写过的 `等级=上游取值` 映射在改动**其它**等级时保留，
+取消勾选某等级则它的映射随之丢弃（白名单语义）。留空 = 默认支持除 `xhigh` / `max` 外的全部。
+
+**最大输出（`max_tokens`）**：数字输入，`0` = 不发送该字段、由上游决定。
+
+**同名 Model ID 靠上游主机区分**：副标题里始终带 `host:port`（判据是 `model` 字段
+逐字相等，`GLM-5.3` 与 `glm-5.3` 不算重名——上游 id 大小写敏感）。
+
+**思考降级徽标**：`thinking.degraded` 里的元素是**上游 id**（`ModelCfg.model`），
+不是配置名——匹配必须用它（`name="qwen3.8-flash"` / `model="Qwen3.8-Flash"` 时拿 name 比
+永远不命中，而那正是最需要看到徽标的模型）。
+
+**候选列表默认收起**：模型目录一次能匹配十几二十条，展开会盖住要改的能力字段。
+Model ID 输入框右侧「查候选 / 收起候选」按钮切换。
+
+**设置页没有底部保存按钮**：新增/修改之外的操作（用途下拉、失效引用清除、设为默认、删除模型）
+都是**操作即写**；「通用」里的技能目录、提问超时与目标预算上限在**失焦或按 Enter** 时写。
+落盘时机与理由见 `.coder/memory/前端布局与可读性.md` 的「写回时机」一节。
+- 标题生成（`title.rs`）跟随**该会话**的默认模型，固定 `max_tokens` 上限。
+
+#### 模型目录自动填充（models.dev）
+
+Model ID 输入框下方是**模型目录候选列表**，数据来自 `https://models.dev/api.json` 的本地缓存：
+
+| 端点 | 说明 |
+| --- | --- |
+| `GET /api/model-catalog?q=<词>&limit=<n>` | 候选查询。返回 `{ready, updated_at, age_secs, results[]}`；`ready:false` = 缓存还没就绪（首次拉取未完成），**与「查不到这个模型」是两件事**；空 `q` 返回空表（不是全量）；`limit` 缺省 20、上限 50 |
+| `POST /api/model-catalog/reload` | 手动刷新（不必等下一轮维护）；失败返回 500 并**保留**现有缓存 |
+
+三条行为约定：
+
+1. **为空自动填、填过就不动**：输入到与目录条目**逐字相等**时自动补上还空着的字段
+   （上下文窗口 / 最大输出 / 图片 / 思考强度），Base URL 留空时填本机默认网关
+   `http://127.0.0.1:3099/v1`（**不是**供应商官方地址）。用户手改过的字段一律不覆盖。
+   唯一的例外是**目录自己刚写进去的值**：可被后一条目录数据纠正（见下条）。
+2. **候选列表只是建议**：点一条才写入（Model ID 一定写，其余只补空字段）。同一 id 在目录里
+   有上百家供应商、参数并不一致，自动挑一条等于替用户做了他不知道的选择。
+3. **逐字相等才自动填**：输入到一半（`glm-5`）不触发——那会让人以为「这个模型就叫 glm-5」。
+
+#### 逐字符输入下的自动填充（易错：真前缀常是另一个真实 id）
+
+Model ID 要逐字符敲，而**一个 id 的真前缀常常本身就是目录里的另一条真实条目**：
+`GLM-5` 与 `GLM-5.3` 都是独立条目（实测上下文分别是 202752 与 1000000）。敲到 `GLM-5`
+那一刻已逐字相等，旧型号的参数就先写进了草稿；之后敲完 `GLM-5.3` 时，
+「只填空字段」会把正确值挡在门外——界面显示 1,000,000 的候选行，进第 2 步却是 202752。
+
+因此自动填充维护一份**记账**（`settingsModel::catalogAutoMark`）：记下「哪些字段是目录写的、
+写的是什么值」。判据从「字段是不是空的」变成「空 **或** 当前值仍等于上次目录写入的那个值」，
+于是目录写的值可被纠正、用户改过的值仍然一个都不动。三条推论：
+
+- 用户一旦手改过某字段，该字段立即从记账里摘掉，后续目录数据不再碰它；
+- 编辑弹窗的草稿来自**已保存的配置**（用户定过的值），记账视为空 ⇒ 只补真空字段；
+- 点候选行与自动填充共用同一份记账，两条入口不会互相打架。
+
+其它细节：目录条目 `output` 为 0 时不写（0 在 `max_tokens` 里是「上游默认」这种**有语义的值**）；
+`effort` 档位由后端归一后前端直接用，本仓不认识的档位名会被 `levelsToSpec` 过滤掉。
+
+缓存落在数据目录的 `model_catalog.json`（整体覆盖写），刷新挂在周期维护任务里
+（`REFRESH_SECS` = 24 小时，实际是「每 5 分钟检查一次、每天真下载一次」；失败按
+`RETRY_SECS` = 5 分钟重试）；拉取失败**保留**
+上一次快照，绝不清空。`/api/health` 的 `catalog` 段给出 `{ok, updated_at, age_secs, models,
+raw_total}`，**不参与 `status` 判定**（它只是一份可选的便利数据，离线环境不该因此报红）。
+
+归并口径：同一模型 id 出现在多家供应商时合成一条，上下文/输出取**众数**（平票取较大），
+`vision` 取「任一为真」，`reasoning` 取多数，思考档位取并集，`providers` 记家数。
+
+
+### 1.1.2 思考等级（模型能力 × 发送格式）
+
+设计取舍取自 [earendil-works/pi](https://github.com/earendil-works/pi)（`packages/ai/src/models.ts`
+的 `clampThinkingLevel` / `getSupportedThinkingLevels`，`packages/ai/src/api/openai-completions.ts`
+的 `thinkingFormat` 分支）。`ModelCfg` 四个字段（都带 `#[serde(default)]`，老库读回即默认值）：
+
+| 字段 | 取值 | 行为 |
+| --- | --- | --- |
+| `thinking_level` | `""`（默认，不指定）/ `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 空串→**不发任何思考参数**（跟随上游默认）；否则按能力收敛后按格式发送 |
+| `thinking_map` | `""`（未声明）/ `low,high,max` / `low=low1,max` | 该模型支持哪些等级；未声明默认除 `xhigh` / `max` 外全部可用；非空即白名单（`-` 显式声明不支持） |
+| `thinking_format` | `auto`（默认）/ `openai` / `openrouter` / `deepseek` / `together` / `zai` / `qwen` / `string-thinking` / `chat-template` | 思考参数字段写哪种；`auto` 按 `base_url` 与**模型 id** 探测 |
+| `effort_mode` | `auto`（默认）/ `on` / `off` | 是否发送 `reasoning_effort`；`auto` 避开已知不认它的上游（z.ai / GLM / x.ai / moonshot / kimi / together） |
+
+五条硬规则：
+
+1. **等级是单一维度**，不再是「开关 + 等级」两个字段（后者天然产生「等级有值但开关是 off」这种
+   必须靠约定排除的组合，也表达不了「这个模型不支持 xhigh」）。旧字段会被
+   `settings::migrate_legacy_thinking` 迁移一次：旧 `thinking=off` → 新 `off` 等级；
+   旧 `on` + `thinking_effort=X` → 新 `X`。迁移后旧键不再写回（`skip_serializing`）。
+2. **等级先按模型能力收敛**（`thinking::clamp_level`）：请求 `max` 而模型只声明到 `high` 时发
+   `high`；先向上找最近的更高等级，再向下找，都没有则 `off`。
+3. **关闭思考必须发关闭形态**（`thinking.type=disabled` / `reasoning.effort="none"` /
+   `enable_thinking=false` / `chat_template_kwargs.enable_thinking=false`），否则等于「跟随上游默认」。
+   `openai` 与 `string-thinking` 两种格式**没有**公认的关闭值，只在 `thinking_map` 显式写了
+   `off=值` 时才发（凭空发 `reasoning_effort: "off"` 对多数上游是非法值）。
+4. **不发任何思考预算**。`budget_tokens` / `thinking_budget` / `thinking_token_budget`
+   那一套是旧玩法，已整套移除：发一个被静默忽略的字段只会让人以为它生效了。
+5. **历史思考要回传给 DeepSeek 系上游**。DeepSeek 思考模式要求把此前每一轮的
+   `reasoning_content` 原样送回；历史里带 `tool_calls` 却没带它的一轮会让**整份请求**
+   400「The `reasoning_content` in the thinking mode must be passed back to the API」。
+   判据是上游宿主或模型名含 `deepseek`（或 `thinking_format=deepseek` 的显式声明），
+   见 `thinking::replays_reasoning`；其余上游一律不写这个键（别家的思考只是噪声）。
+   没有思考的那一轮（本地注入的上下文工具对、或模型本来就没吐）补一个空格占位，
+   因为实测「键缺失」才 400，`""` 与 `" "` 都被接受。
+   **这一条与上面四条是两条独立的轴**：思考参数管「这一轮要不要想」，回传管
+   「过去想过什么」——上游因回传 400 时去掉思考参数救不了，故该 400 不进
+   `THINKING_REJECTED` 降级名单（否则该模型后续请求会全部静默丢掉思考参数）。
+
+**为什么「不指定」是不发参数**：2026-10-04 对本机 OpenAI 兼容网关逐参数真打实测——
+
+- `thinking.type=disabled` **生效**（reasoning 帧 74 → 0，reasoning_tokens 300 → 0）；
+- `thinking.type=enabled` / `enable_thinking` / `reasoning_effort` / `chat_template_kwargs` /
+  `thinking_budget` 全部被**静默忽略**（HTTP 200、无错、无效果）；
+- 基线下 `deepseek-v4-pro` / `-flash` / `glm-5.3` 等推理模型**默认就思考**。
+
+因此「不指定」= 不干预才是正确默认；`thinking_format = auto` 对这类网关探测出 `deepseek`
+（按模型名命中），于是只发实测有效的 `thinking.type`，不白发 `reasoning_effort`。
+**等级是否真的改变上游行为取决于上游**，设置页文案不得写成承诺。
+
+**参数被拒时的降级**（`llm::post_chat_request`）：带思考参数收到 400/422 时，
+**去掉思考参数再发一次**（只降一次）；第二次仍失败就返回第二次的错误。
+被拒一次即记住（`llm::mark_thinking_rejected`，FIFO 上限 64），后续请求直接按「不发送」构造，
+不再每个请求先白撞一次 4xx；保存模型设置会清掉该记忆（重新给一次机会）。
+降级状态随 `GET /api/settings` 的 `thinking.degraded` 下发，设置页展示为「思考降级」徽标
+（**静默降级必须可见**）。
+
+**另修一处静默丢数据**：部分网关用 `reasoning` 而不是 `reasoning_content` 返回思考，
+客户端现在并列解析两者（`StreamDelta`），否则那些模型的思考内容永远为空、
+思考块不显示——用户会以为「思考配置没反应」。
+
+`ModelCfg` 字段：
+
+```json
+{
+  "name": "deepseek-v3",
+  "base_url": "https://api.deepseek.com/v1",
+  "api_key": "sk-xxxx",
+  "model": "deepseek-chat",
+  "context_window": 65536,
+  "max_tokens": 8192,
+  "vision": false,
+  "thinking_level": "high",
+  "thinking_map": "off,low,medium,high",
+  "thinking_format": "auto",
+  "effort_mode": "auto"
+}
+```
+
+- `context_window`：上下文窗口（tokens），`0` = 未设置（不做历史裁剪、不触发自动压缩）
+- `max_tokens`：最大输出 tokens，`0` = 未设置（不传给上游）
+- `vision`：是否支持图片输入（同时决定 `read_file` 能不能读图，并随系统提示词的环境段告知模型：`- 图片输入：支持 / 不支持`）
+- 四个思考字段：见上面 §1.1.2 的表
+
+**会话级模型选择的生效时机**：**顶栏**的模型下拉只作用**当前会话**
+（`POST /api/sessions/:id/model`）。它的选项固定为两类：
+
+- **每个已配置的模型**——只影响这一个会话；
+- **跟随默认（<默认模型名>）**——提交空串，清除本会话的显式指定，回退到 `llm_active`。
+
+为什么放在顶栏而不是输入区：输入区的每一行都在为「这条消息」服务，而模型是**整会话**的属性，
+放在发送按钮旁容易被误认为「只对这一条生效」。为什么不是设置页：设置页的「模型」分区管的是
+**全局**默认模型（`llm_active`），改一个影响所有会话。
+
+> **顶栏不再有主题选择器**（2026-11）：主题与正文字号的唯一入口是**设置 →「通用 → 外观」**
+> （`#set-theme` / `#set-font`，都是 `localStorage` 本地偏好，不走 `PUT /api/settings`）。
+> 曾经两处并存，而同一个偏好在两处各有一个受控 `<select>` 时值可以不同源。
+
+两个**不撒谎**的细节：①「跟随默认」后面写出默认模型名——否则用户不知道现在实际在用哪个，
+而改全局默认会让所有「跟随默认」的会话一起变；②指定的模型被删/改名/停用后，后端
+`resolve_model` 会**静默跳过它**继续走默认层，因此那个选项会以告警色标出「已失效，实际用默认」——
+不让浏览器把它静默显示成第一个选项（用户会以为它在用另一个模型）。
+
+运行中的任务**从下一个工具轮起**改用新模型，并同步刷新系统提示词里那段自述事实；同一个工具轮内不换。
+因此 `vision`（能否读图）、上下文窗口（压缩阈值）、最大输出与思考档位都随之切换——下一轮起才拿得到
+图片，或反过来开始拿不到。轮内已发出的工具调用照常跑完，不被打断。模型未变时系统提示词逐字节不变
+（上游前缀缓存不受影响）。
+
+### 1.2 HTTP API 配置示例
+
+```bash
+# 保存模型列表并把第一个设为激活模型（llm_active 省略时自动取第一个）
+curl -X PUT http://127.0.0.1:7610/api/settings \
+  -H "Content-Type: application/json" \
+  -d '{
+    "llm_models": [
+      {
+        "name": "deepseek-v3",
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key": "sk-xxxx",
+        "model": "deepseek-chat",
+        "context_window": 65536,
+        "max_tokens": 8192,
+        "vision": false
+      }
+    ]
+  }'
+
+# 仅切换默认模型
+curl -X PUT http://127.0.0.1:7610/api/settings \
+  -H "Content-Type: application/json" \
+  -d '{"llm_active": "deepseek-v3"}'
+
+# 查看当前配置
+# 响应含 model_purposes（各用途的生效模型与来源）/ model_references（谁引用了哪个模型）
+# / thinking（等级表与格式表，前端不硬编码）
+curl http://127.0.0.1:7610/api/settings
+```
+
+兼容任意 OpenAI 格式的中转/代理：`base_url` 填到 `/v1` 为止（服务自动拼接 `/chat/completions`），支持流式（SSE）与非流式，流式请求自动附带 `stream_options.include_usage` 以获取 token 用量。
+
+> **`PUT /api/settings` 是部分更新**：`SettingsPut` 的每个字段都是 `Option`，**没写的字段不动**。
+> 因此不必先 `GET` 再整份回写（那种写法容易把 `api_key` 覆盖成空）。
+> 模型字段名集合以 `crates/app/src/settings/mod.rs::ModelCfg` 为准。
+
+### 1.3 mock 模式
+
+未配置任何模型（`llm_models` 为空或激活模型 `base_url` 为空）时，对话进入 **mock 模式**：agent 不调用 LLM，直接返回一条 `[mock 模式] 未配置 LLM…` 的回复（列出会话工作目录与已注册工具），保证服务开箱可跑。
+
+失败恢复：LLM 调用对可重试错误（网络/超时/429/5xx、**流式响应不完整**，以及网关在 **200 之下**内嵌返回的 `api_error` 等同类上游故障）自动按**固定阶梯重试**：
+等待依次为 **3s / 5s / 10s / 60s / 120s / 300s**（共 6 次重试，即最多 7 次请求）。
+
+- 单次等待 = `max(阶梯档位, 上游建议)`，并受 **300s 上限**封顶（`llm::MAX_RETRY_WAIT_SECS`）：
+  上游说「等 1 小时」也不能把「停止」按钮卡成 1 小时。
+- 上游建议取自 **`Retry-After` 家族**三个头，按**最早到期**取一个：`Retry-After`（秒数或 HTTP-date）、
+  `x-ratelimit-reset-after`（相对秒，向上取整）、`x-ratelimit-reset`（epoch 秒）。
+  **429 与 5xx 一视同仁**（旧实现只在 429 时保留该值，503+`Retry-After` 被静默丢掉）。
+- 阶梯表本身就是次数来源（`llm::RETRY_DELAYS_SECS` 的长度），不另设常量。
+- 重试期间向前端发 `retry` 事件（阶段条显示「第 n/6 次重试，Xs 后重试（原因）」），
+  `runs.phase` 同期为 `retrying`。
+
+上下文溢出走压缩恢复（见第 2 节）——它与上述瞬时故障**不共用配额**。
+
+**响应格式兼容阶梯**（异构中转实测形态，判据在 `llm/reply.rs::parse_reply` / `fallback_events_from_non_sse`）：
+
+| 上游返回 | 处置 |
+| --- | --- |
+| 200 + **纯文本**（非 JSON 非 SSE） | 当作正文用（这才是「200 + 非 JSON」最可能的真相）；旧行为是 `Parse` → 直接判死 |
+| 200 + **网关/代理错误页**（短文本且含 `bad gateway` / `<html` / `cloudflare` 等特征） | 归 `Server`（可重试），**不得**当正文——否则模型会把错误页当用户输入来回答 |
+| 200 + **SSE 正文**（无视 `stream:false`） | 按 `data:` 行折叠出回复（流式/非流式共用 `chunk_to_events`） |
+| 200 + **信封形状**（`{"data":{choices…}}` / `{"result":…}` / `{"response":…}`） | 拆一层后重解析（直接解析会「成功」得到 `choices: []`，故先看解出内容没） |
+| 200 + `choices[].text`（旧版 text-completions） | 取为正文 |
+| 200 + **空体** | 归 `Server`（可重试），不得当成「模型回了空消息」 |
+| 200 + 乱码/二进制 | 归 `Parse`（可读率 < 0.8，重试没用） |
+| 流式请求收到**完整 JSON / 纯文本**（网关无视 `stream:true`） | 拆成等价事件序列下发（正文 → tool_calls → finish_reason → usage → Done），请求侧仍照常发 `stream:true` |
+
+所有片段在上报前脱敏（`redact_secrets`）并截断——错误文本会落库并注入后续每轮请求。
+
+**流式「说完了没」的判据**（`llm::StreamProgress`）：连接关闭**不等于**上游说完了。
+只有拿到协议层结束信号（`finish_reason` **或** `[DONE]`，两者任一即可——大量网关只发其一）才算完成；
+否则先投递 `LlmError::Incomplete`（可重试）再关闭通道。旧实现无条件补一个 `Done`，
+于是半截正文被当成「模型说完了」写进历史——这正是「输出一半就没有了」的根因。
+
+中断后的补救在 `agent::stream_round`，按**已收到多少内容**分两种（两者都记 `RecoveryBudget` 的
+不同计数、都有硬上限，禁止无穷重试）：
+
+- **什么都没收到**（含首包前断开）：重发本轮流，零代价。
+- **已收到部分输出**：**不重发**（前半段已逐 token 转发前端并落了事件，重发会让同一段文字
+  在界面上出现第二遍——`block_delta` 是追加语义）。改为把半截内容留在上下文里、插一条续写
+  提示（`STREAM_BREAK_HINT`），让模型接着写；交付与落库的正文是「半截 + 续写」**拼接后的全文**
+  （否则刷新后正文从中间开始）。
+
+**只输出思考、没有正文**（推理模型把预算花在思考上，或上游在思考阶段收尾）：不能当「空轮」——
+追问文案是 `REASONING_ONLY_HINT`（明确告诉它「思考已收到，现在要正文」），
+旧文案「你没有输出任何内容」与模型看到的事实不符，往往追问后仍不写正文。
+追问次数用尽的三种情形（截断 / 只思考 / 未 finish）一律**以 error 收尾并写明原因**，
+不得落到「按完成结束」那一支（那会把半截或空内容当交付物）。
+
+### 1.4 系统提示词结构
+
+**主 agent 只有一条 system 装配路径**（详见 §2.9）：
+
+```
+system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**六个标签**编排而成
+├─ <role>          内置 DEFAULT_ROLE（身份）；可被 .coder/system.md（优先）、.pi/system.md
+│                  或选中的预设替换（**只换这一段**）
+├─ <rules>         AGENTS.md（全文）+ 全局规则 + 工作区规则中 `alwaysApply: true` 与命中 `globs` 的正文
+├─ <memory>        记忆库介绍行（取 frontmatter 的 description；正文按需 read_file）
+├─ <index>         内置文档索引行（`<数据目录>/docs/coder-*.md`，取该文件 frontmatter 的 `description`）
+├─ <capabilities>  技能清单 + 可按需加载的 MCP server 清单（**只有清单**，正文按需 use_skill）
+└─ <env>           工作目录 + OS/ARCH + 本轮模型
+```
+
+早先的两个变量已先后下沉，**不要再按旧名去找**：`engineering_facts`（路径 / 端口 / 库名 / 编码口径）
+进了内置技能 `coder-update-config`，`mechanism_facts`（规则与记忆怎么工作）进了
+`<数据目录>/docs/coder-MECHANISM-RULES.md` 与 `coder-MECHANISM-MEMORY.md`——两者都只经 `<index>`
+列一行名字，模型按需 `read_file`。
+
+`.coder/append_system.md` 存在且非空时经同一套变量渲染后作为**最后一个非空段**追加。
+
+
+
+- **上下文段**分两类，生命周期不同（`crates/app/src/system_prompt.rs` 只提供 `Section` 与
+  `render_sections`，具体段落由装配点 `agent::system_assembly` 给出）：
+  - **每轮进 `<capabilities>`**：**可用技能清单** + **可按需加载的 MCP 服务器清单** +
+    **可用命令清单**（`capabilities_text`）。它们回答「有什么可加载」，第 5 轮同样需要，
+    只发一次会让模型回头翻历史。
+  - **首轮 user 消息**（落库 `kind='context'`，只在首轮发一次）：**工作区目录不存在提示**
+    （`build_initial_context`）。正常会话里它为空串，于是这条消息整个不发。
+  曾经的「MCP 连接状态 / 工具插件 / 工作区记忆」等旧上下文段已整份移除。
+  MCP 清单（2026-10-11 新增）只列「已启用且当前未连接」的 server，是 `lazy` 按需加载的入口：
+  它的工具不预先下发，模型据此调 `mcp_reconnect` 取用。两道门都过才注入——`external` 为真，
+  且 `mcp_reconnect` 真的可用（工作区不存在时把它当写类工具拒掉，判据走 `Pipeline`）。
+  命令清单段同理有两道门：**本轮那份指令模板里出现过 `use_command`**
+  且该工具真的可用。判据读**指令模板**、不读渲染后的
+  system——后者含共享的项目上下文，工作区里任何一句提到 `use_command` 都会误点亮这道门（实测过）。
+  见 §5.5。
+- 工作区根目录清单**不在文字段里**：注入为一次 `list_dir` 的**工具调用 + 结果**（落库
+  `kind='workspace_files'`，只在首轮注入一次），详见 §5.4。
+- `CONTEXT_BUDGET_CHARS` / `Priority` 的超预算整段丢弃已删除：动态上下文逐段全保留，
+  顺序恒为登记顺序。旧口径是「`CONTEXT_BUDGET_CHARS = 0`（默认不限）时不裁剪」，代码里
+  从未设过非零值，保留它只会让「长度可以拒绝内容」这条路径继续存在。
+
+#### 1.4.1 内置系统指令（代码常量）
+
+内置正文全部是 `crates/app/src/prompt_builtin.rs` 里的**常量**，没有 `.md` 载体、不落盘副本：
+
+| 常量 | 用途 |
+| --- | --- |
+| `DEFAULT_ROLE` | 主 agent 的身份（项目可只替换这一段） |
+| `builtin_skills::BODY` | 工程事实（路径 / 端口 / 库名 / 编码口径 / 工具生态）。**不在 system 里**——它是一条内置技能的正文，模型 `use_skill` 才读 |
+| `SYSTEM_TEMPLATE` | 把六个标签编排成 system 的 minijinja 模板 |
+
+\* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。
+行为要求现在只能住 `AGENTS.md` / `.coder/rules/` / 工具 `description`。
+
+内置正文**不参与规则层叠**、不与用户规则同名冲突、也不可通过文件覆盖（只能改代码）。
+单个工具的使用规则不在这些常量里，而在该工具的 `description`（随请求 `tools` 字段下发）。
+
+**机制事实曾经单列一个常量 `MECHANISM_FACTS`（规则与记忆怎么工作），2026-11-19 已整份删除**：
+它的内容下沉成 `<数据目录>/docs/coder-MECHANISM-RULES.md` 与 `coder-MECHANISM-MEMORY.md`，
+system 里只留 `<index>` 的一行目录。当初让它常驻的理由是「只给一堆索引行、不给判据，模型会把它们
+当背景噪音」；实测这一千多字符**并不是每轮都需要**，于是判据收窄成一句：
+**不告诉它就会误用的，才常驻**。「三档怎么判定」「上限多少」属于查一次就够——
+模型真要改规则时才去读那份文档。
+
+> 2026-10-23 之前它们是 `crates/app/resources/{prompt,rules}/*.md`，其中 `how-to-write-agent`
+> 一份正文不在提示词里、靠启动时落盘到 `<数据目录>/builtin-rules/` 供模型按路径读取。
+> 该目录与整套落盘/覆盖机制已删除（旧副本由启动时的 `paths::purge_legacy_builtin_rules` 清掉）。
+
+- **改文案 = 改常量**：`cargo` 跟踪 `prompt_builtin.rs`，改动自动触发重编，不存在「改了 md 忘了重建」。
+- **工具专属规则下沉到工具 `description`**：`todo_write` / `finish_task` /
+  `run_command` 等的专属纪律写在各自 `ToolDef.description`（随请求 `tools` 字段原生下发）。
+- 契约由测试守（`prompt_builtin::tests` / `prompt_render::tests`）：内置正文**非空、无反斜杠、
+  无时间词**；模板必须引用全部六个变量（漏一个 = 那段正文写了却不下发）；模板写坏时退回固定拼接；
+  空变量不留空行；身份段不得出现 `【…】` 段头引用；
+  内置技能正文里不得出现本仓不存在的载体名（`.Pi/memory` / `INDEX.md`）。
+  跨载体重复由 `frontend/gates/instructionDedup.test.mjs` 守（汉字连续重合 >16 字、英文连续词串
+  ≥8 词即红）。英文与中文之间的**语义**重复仍无机械判据——所以通用行为只住
+  `AGENTS.md` / `.coder/rules/`，别处不复述同一句（同一门禁守被删的中文复述不得回填）。
+- 体积**不设上限**（2026-11 操作者要求整族删除）：system 全长 /
+  alwaysApply 规则合计 / `AGENTS.md` / 记忆索引体量四条棘轮已连同 `frontend/gates/contextBudget.test.mjs`
+  里的断言一起删掉，`rules::collect` 不再截断正文，上下文段渲染（`system_prompt::render_sections`）
+  不再因超预算丢弃段。
+  该门禁文件仍在，但只剩**容量**两项：记忆条数 ≤60 与每条记忆必须有 `description`
+  （那两条守的是「静默丢东西」，不是字节数）。
+- **身份与规则层分家**：`DEFAULT_ROLE` 只写「我是谁」；行为要求一律进 `AGENTS.md` / `.coder/rules/`
+  （`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除）。
+  客观事实（路径 / 端口 / 库名 / 编码口径）只进 `builtin_skills::BODY`，与行为要求不同层；
+  其中**规则与记忆这两套机制怎么用**另住 `<数据目录>/docs/coder-MECHANISM-*.md`（见 §1.4.1）。
+  跨工具**调用形状**住在工作区规则 `.coder/rules/工具调用纪律.md`——它随项目走，
+  不是每个 agent 都必须一样。
+
+**指令来源只有一条路径**：system = minijinja 模板把七个标签编排而成；项目能改的只有 `role`
+（`.coder/system.md` > `.pi/system.md`）与追加段（`.coder/append_system.md`）。
+项目级要求写进 `AGENTS.md` 或 `.coder/rules/` 下的 `*.md`（需要正文每轮注入就标 `alwaysApply: true`）。
+
+---
+
+## 1.5 监听地址与局域网访问鉴权
+
+| 项 | 值 |
+|---|---|
+| 默认监听 | `127.0.0.1:7610`（仅本机；端口可用 `CODER_PORT` 改） |
+| 开启局域网 | 设置 → 通用 → 允许局域网访问（`lan_enabled=1`），绑定 `0.0.0.0:7610` |
+| 生效方式 | **即时**（最迟 2 秒内换监听器，无需重启）；同时自动同步 Windows 防火墙入站规则 |
+| 非本机访问 | 必须出示**访问口令**（见下） |
+
+### 工作目录**不是**沙箱
+
+界面上让你为任务选一个工作区（`sessions.cwd`），它决定的是**相对路径的基准**与
+`run_command` 的**起始目录**，不是权限边界：
+
+- `read_file` / `list_dir` 接受绝对路径并**原样使用**
+  （`crates/app/src/tools/fs/mod.rs` 的 `resolve_path` 不做越界判定）；
+- `run_command` 是 shell，`cd` 出去、或用绝对路径都拦不住；
+- 一切读写都按**服务器进程那个账户**的权限发生。本机跑的就是管理员账户，所以
+  「选一个窄一点的工作目录」约束不了 agent 能碰什么，只约束它默认在哪儿干活。
+
+要真边界就得给进程换账户（受限本地账户 / 容器 / 单独虚拟机），这不是本服务器的能力。
+因此把服务开到局域网时，**唯一的安全措施是访问口令**（见下）+ 你自己的信任判断：
+拿到口令的设备等价于拿到这台机器的命令行。
+
+### 访问口令
+
+`lan_enabled` 打开后，同网段任何设备都能访问这套 API，而 agent 的 `run_command` 是以
+服务器进程身份执行任意命令的。因此**所有非回环来源**都必须先出示口令：
+
+- 口令在**进程启动时**生成并写入 `settings.lan_token`（32 位十六进制，系统 CSPRNG），
+  重启后保持不变。
+- 查看/复制/重新生成：**设置 → 通用 → 局域网访问**卡片。
+- 提交方式二选一：
+  - 浏览器：首次会被挡住，界面弹出口令输入框 → `POST /api/auth` → 下发
+    `coder_session` 会话 Cookie（此后自动携带，`EventSource` 也生效）。
+  - 脚本 / API 客户端：`Authorization: Bearer <口令>`。
+
+```bash
+# 从另一台设备调用 API
+curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
+```
+
+#### 手机扫码登录（免手输口令）
+
+设置 → 通用 → 局域网访问卡片里有一张二维码，手机相机扫一下即可：链接形如
+`http://192.168.1.5:7610/#t=<口令>`，前端读到后自动 `POST /api/auth` 完成登录并重载页面。
+
+- 口令放在 **URL 哈希**里（`#t=`）而不是查询串：哈希只在浏览器本地，永不发给服务端，
+  因此不会进服务端访问日志、`Referer` 或中间代理的请求行；前端读出后立刻用
+  `history.replaceState` 抹掉地址栏里那一份（否则会一并写进浏览历史与书签）。
+- 本机有多张网卡时卡片里可切换二维码对应的地址（`settings.lan_urls`）。
+- 二维码等同于口令：轮换口令后旧码立即失效，此时扫码会落到口令门并提示重新扫码。
+- 二维码由前端自己生成（`frontend/src/text/qr.ts`，零依赖，字节模式 / 纠错等级 M /
+  版本 1..10，上限 213 字节），**不经任何第三方图床**——口令不能寄给外人。
+  正确性由独立实现钉住：基准矩阵来自 python-qrcode（`frontend/scripts/gen-qr-fixtures.py`，
+  `--roundtrip` 会用 ZXing 解码回读），逐模块比对在 `frontend/src/text/qr.test.ts`。
+- 口令门（`frontend/src/features/panels/TokenGate.tsx`）**覆盖整个界面**而不是在各处显示
+  「加载失败」：任一 API 401 都只在 `api/client.ts` 一处广播，调用点不各自分支。
+
+口径与边界：
+
+- **回环（127.0.0.1 / ::1）永不需要口令**，所以本机浏览器与桌面壳不可能被锁在外面。
+- 免鉴权的只有 `/api/auth`（登录入口本身）与非 `/api/` 的静态资源（要能渲染出口令输入框）。
+- 「重新生成」会立即让旧口令失效，并把其它已登录设备下线（它们的 Cookie 里是旧值）；
+  本机回环不受影响。
+- 取不到对端地址时按「需要口令」处理（fail-closed），不会静默放行。
+
+## 2. 上下文压缩（Compaction）
+
+长对话会把上下文窗口撑满。coder 参照 pi 的 compaction 机制实现自动压缩与溢出自恢复。
+
+### 2.1 参数（`CompactionConfig`，内置默认值）
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `reserve_tokens` | 16384 | 为 LLM 响应预留的 token 数 |
+| `keep_recent_tokens` | 20000 | 压缩时保留的近期消息 token 预算 |
+| `enabled` | true | 是否启用自动压缩 |
+
+> 当前版本使用内置默认值，暂未暴露到 settings API。token 数为启发式估算（字符数/2 + 每条固定开销 4），与真实 tokenizer 存在 ±30% 级别误差。
+
+### 2.2 触发条件与流程
+
+**触发**：每轮 LLM 调用前检查 `context_tokens > context_window - reserve_tokens`（即 `needs_compaction`）。仅当模型 `context_window > 0` 且 `enabled=true` 时可能触发；`context_window=0` 表示不限窗口，永不触发。
+
+> **小窗口地板**（反直觉，容易配错）：当 `reserve_tokens > context_window × 15%` 时
+> （典型误配：8K 窗口的模型配默认 16384 预留），朴素公式 `window - reserve` 会塌到 0，
+> 于是**任何内容都触发压缩**、压完还超、每轮空转。此时触发预算改取地板值
+> `context_window × 85%`（实现：`context/mod.rs::trigger_budget`，`needs_compaction` 与
+> 统计共用同一口径）。也就是说**小窗口模型上 `reserve_tokens` 实际不起作用**，
+> 触发点恒为窗口的 85%；想让它在更早的位置触发，得把 `reserve_tokens` 调到窗口 15% 以内。
+
+**压缩流程**：
+
+1. 首部 system 消息原样保留；
+2. 从尾部按「消息组」回退累积，保留约 `keep_recent_tokens` 的近期完整组——assistant（带 tool_calls）与其后所有 tool 消息视为一组，**绝不在组中间切开**，最近一组无条件保留；
+3. 被裁掉的早期消息序列化为标注文本，交给 LLM 按 `SUMMARY_PROMPT` 的六节结构（原始任务/已完成操作/涉及文件/错误与修复/当前状态/下一步待办）生成结构化摘要；
+4. 新消息序列 = `[system, 摘要消息, 保留的近期组]`；
+5. 极端情况兜底：摘要后仍超预算时，执行一次无 LLM 硬裁剪保证确定上界。
+
+**摘要持久化**：压缩成功后，摘要以 `role="summary"` 的消息入库（`content` 为紧凑 JSON）：
+
+```json
+{"summary": "……", "tokens_before": 52000, "tokens_after": 21000, "dropped_count": 37}
+```
+
+历史重建（新开请求/刷新页面后再对话）时，`role="summary"` 的消息被解析回摘要 user 消息，置于最前、紧跟 system。
+
+**降级**：摘要 LLM 调用失败时，自动降级为 `trim_hard` 硬裁剪（无 LLM，按窗口预算 `context_window × 3/4` 直接丢弃早期消息，同样保持消息组完整），并记录 warn 日志。
+
+### 2.3 溢出自恢复
+
+上游返回 `400` 且报文命中溢出关键词（"context length"、"maximum context" 等）时分类为 `LlmError::Overflow`；流式中断错误同样处理：
+
+1. **强制压缩**（忽略阈值判断）；
+2. 压缩成功 → 摘要入库、用压缩后的消息**重试本轮调用**；压缩失败 → 硬裁剪后重试；
+3. 整轮对话内**仅重试一次**（配额标记 `RecoveryBudget::compact_used`），再次失败则向前端发送 error 事件并终止。
+
+> 注意：**流式响应不完整**（`LlmError::Incomplete`）**不走压缩**（见 §1.3）。
+> 它要么重发（无输出时）要么续写（有半截输出时），压缩既无助于传输层故障、还会改历史。
+
+**恢复动作按错误分类分三档**（`LlmError::recovery()`，`agent::try_recover` 的唯一判据）：
+
+| 档 | 触发错误 | 动作 |
+| --- | --- | --- |
+| `Compact` | `Overflow` | 强制压缩后重试（压缩失败降级为硬裁剪） |
+| `RetryAsIs` | `Network` / `Timeout` / `RateLimit` / `Server` / `Incomplete` | **不压缩**，原样重试一次 |
+| `GiveUp` | `Auth` / `Parse` / `Upstream` | 直接如实报 error 事件，不重试 |
+
+> `Incomplete`（流式响应不完整）走 `RetryAsIs` 是在**什么都没收到**时；已收到部分输出时
+> 不重发而走续写（见 §1.3 的流式判据），配额与抖动重试分开计（`RecoveryBudget::stream_continues`，
+> 上限 `agent::MAX_STREAM_CONTINUES`）。
+
+**`Server` 有两个来源，`Upstream` 只有一个**：网关既会用 HTTP 5xx 表达故障，也会
+**在 200 之下**回 `{"error":{"type":"api_error",…}}`（中转网关把上游抖动包装成内嵌错误的常见做法）。
+后者与 5xx 同源，因此同样归入 `Server` → 退避重试；`invalid_request_error` 这类
+「请求本身不合法」仍留在 `Upstream`（重试必然还是同一个错）。判据只有一份
+（`llm::classify_inband_error`），流式与非流式共用 —— 两条路径对同一个上游故障给出不同结论，
+就会出现「对话会重试、摘要调用直接判死」这种没法解释的差异。
+溢出关键词的优先级高于内嵌 code：部分网关把溢出也报成 `api_error`，判成 `Server` 只会原地重试。
+
+> 同一份判据背后还有第二条硬要求：**HTTP 200 但既没有 `choices` 也没有 `error`** 的响应
+> 不得被解析成「模型回了个空消息」（`choices` 是 `#[serde(default)]`，少写这一条就会静默成功，
+> 任务看起来「正常结束」却什么都没有）。这类上游违约按瞬时故障报错。
+> 同理：**200 + 非 JSON 正文**不一律报 `Parse`（那会让一次本可恢复的请求变成任务失败），
+> 按兼容阶梯处理（纯文本当正文 / 错误页归 `Server` / SSE 正文折叠 / 拆信封，见 §1.3）。
+> 护栏：`llm::tests::内嵌api_error在真实重试循环里被救回`（真 axum mock 网关 + 真 `chat_with_retry`，
+> 断言的是**请求次数**：抖一次=2 次请求，请求不合法=1 次请求）；
+> `llm::tests::真实重试循环里纯文本直接当正文`、`llm::tests::流式无结束信号时上报不完整`
+> （后者的反向对照：把「无结束信号就报 `Incomplete`」改回「无条件补 `Done`」→ 用例即红）。
+
+> 为什么必须有第三档：曾经 `try_recover` 对**任何**终态错误都执行第 1–2 步。而强制压缩失败
+> 会降级成**落库的硬裁剪**（把历史行标记 `superseded_by`，替换语义），于是「API key 填错」
+> 这种与上下文长度毫无关系的故障，会在报错之前永久改掉这个会话的活动上下文 ——
+> 重试拿到的还是同一个 401，代价付了、收益为零。护栏：
+> `agent::tests::非溢出错误只报错不动上下文`（把实现改回无条件压缩，该用例会红）。
+>
+> 流式中断后重试，中断前已实时转发给前端的 delta 会随重试重复出现，属可接受的降级表现。
+
+### 2.4 手动压缩上下文（不提交任务也能压）
+
+自动压缩只在**一次 LLM 调用之前**按阈值触发（§2.2），而用户完全有理由在不发任务的时刻压缩：
+任务刚结束、上下文已经涨上去但这一轮不打算继续；或者明知接下来要读一大堆文件，先把旧对话收起来。
+走 `run_exec` 意味着必须提交一个新任务才能触发压缩——那是把副作用（再跑一轮 agent、可能改文件）
+当成「整理上下文」的代价，不成立。因此有独立的入口。
+
+**与自动路径共用实现**：摘要调用与落库分别复用 `compact_with_llm` 与 `commit_compaction`，
+所以手动压缩产生的检查点与自动的**逐字节同构**（同一信封、同一 `role="summary"` 行、
+同一 `superseded_by` 标记），`load_history` 重建时无法也无需区分来源。
+出现第二套压缩实现是这里最容易腐烂的方式：两条路径的信封字段会漂移，
+而漂移要到「重启后重建历史」时才暴露。
+
+**四条边界**（实现：`agent/manual_compaction.rs`，护栏：`agent::tests` 里 11 条 `手动压缩*/压不动*/空会话*/读库失败*/预览*/摘要不缩小*/摘要调用超时*/有任务在跑*/未配置模型*/会话不存在*`）：
+
+| 边界 | 为什么 | 被改坏会怎样 |
+| --- | --- | --- |
+| 会话有活跃任务时**直接拒绝**（`Err`，不是排队） | agent 手里握着一份内存 `messages`/`msg_ids`，此刻在库里标记 superseded 会让内存与 DB 分叉 | 下一轮把已取代的行又发给模型：历史凭空复活 |
+| 压不动时返回 `compacted=false` + 原因，**不降级硬裁剪** | 自动路径「压不动就硬裁剪」是对的（它必须继续发请求）；手动路径照搬就成了「用户点一下按钮，早期对话被无声删掉」 | 丢数据，而且界面显示「已压缩」 |
+| 摘要调用失败时**一条都不改库** | `apply_compaction` 是单事务；半途而废（历史已标记、摘要没写进去）等于直接丢历史 | 用户以为压好了，实际上下文永久变短且摘要缺失 |
+| **整条链路有总时限**（`COMPACT_DEADLINE_SECS = 120`，硬墙包住含重试的整笔摘要调用） | 下层只有「单请求 300s」管不住重试累计量；而这是用户在界面上等着的一次点击，必须有确定上界 | 请求吊在重试阶梯上，前端先到期 → 用户被送去重启一个正常的进程，且这次压缩整份作废 |
+
+判据用 `Db::session_has_active_run`（查 DB 的 `pending`/`running`），**不依赖内存注册表**：
+LAN 上另一台设备提交的任务同样要挡住。
+
+#### HTTP API
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` | `/api/sessions/:id/compact` | **预览**（只估算、不写入、不调用模型）：`{est_tokens, context_window, auto_threshold_reached, message_count, active_run}` |
+| `POST` | `/api/sessions/:id/compact` | 执行压缩：`{compacted, dropped_count, tokens_before, tokens_after, summary_id, reason}` |
+
+两个方法**同一个路径**，只差方法（预览与执行是同一件事的两种强度，拆成两个 URL 会多出两套 404/归属判据）。
+`id` 必须 URL 转义——会话 id 里可能含 `/`，不转义就是 404。
+
+错误语义刻意与全局 `server_err` 不同：会话不存在 → **404**；超时（「本次压缩超时」）→ **504**；
+其他拒绝（「有任务正在执行」「未配置模型」）→ **400 且带原文**。若统一按 500 处理，前端拿到的就是
+「服务器错误」，而用户真正需要知道的「等任务结束再压缩」这句话会被抹掉。
+
+504 单列的理由与「优化指令」按钮那条（§2.14 内的「优化指令」按钮）同一档：连接一直好好的，只是上游模型没在预算内回话，
+正确处置是重试或换一个更快的模型，而不是「改改输入再试」。分档的唯一实现是
+`routes/settings.rs::compact_error_status`（用例直接调它，避免守自己的副本），
+两侧超时口径（`COMPACT_DEADLINE_SECS` ↔ 前端 `COMPACT_TIMEOUT_MS = 150s`）由
+`frontend/gates/compactContract.test.mjs` 把守——**客户端必须更晚到期**，
+否则先到期的是浏览器，`fetch` 被 abort 后前端只能报「服务在期限内没有响应」，
+504 永远发不出去。
+
+`est_tokens` 是**估算**（与 §2.1 同一口径、同一启发式），不是账单数字，所以界面明写「估算」；
+写成真实值会让人拿它跟顶栏（真实 usage）对比，然后怀疑顶栏在骗人。
+`context_window=0`（未配置/不限窗口）时 `auto_threshold_reached` **恒为 false**——
+窗口未知就不得宣称「已到阈值」，否则用户以为不用手动压。没到阈值也**可以**手动压，
+所以它是「状态说明」而不是「按钮启用条件」。
+
+#### 前端
+
+输入框按钮区一个 `🗜 压缩上下文` 胶囊（与「只读」开关同款），状态机在
+`frontend/src/features/composer/compactModel.ts`（纯函数、可单测；`compactModel.test.ts`）。
+
+- **连点**：`compactBegin` 在 `phase==='running'` 时原样返回。后端没有去重，
+  两次并发摘要会把同一批历史压两遍（第二次的 `superseded_range` 已不含第一次折叠掉的行 → 白烧 token 并多一条检查点）。
+- **切会话**：`compactSettled`/`compactRejected` 归属不符即整个丢弃；渲染处再验一次
+  （`isCompactNoteForSession`，与 `isUndoForSession` 同一手法），不靠「每个切换路径都记得清」。
+- **预览过期**：开新回合时 `compactResetForTurn` 作废一次性反馈与旧估算。
+- **超时**：`api.compactNow` 显式传 `COMPACT_TIMEOUT_MS = 150s`（后端 `COMPACT_DEADLINE_SECS = 120`
+  + 30s 回程余量）；`api.compactPreview` **不传**——它只读库 + 估算，用 20s 默认值，
+  给它 150s 只会让一次真的卡住多等两分半才显形。两侧大小关系与「执行端点必须引用常量」
+  由 `frontend/gates/compactContract.test.mjs` 把守（判据实现与「优化指令」共用
+  `frontend/gates/timeoutContract.mjs`）。
+
+脏响应（缺 `compacted` 字段 / 类型不对 / 数组 / 字符串）一律判**失败**而不是「没压成」：
+「没压成」是在断言后端告诉我们它没动历史，而我们根本不知道——不能替后端说一句它没说过的话。
+
+结果那一行（`已折叠 N 条早期消息，估算 180k → 42k` / `没有压缩：<原因>（会话历史未被改动）` /
+`压缩失败：<原因>`）**不跟随任务运行状态隐藏**（与撤销说明相反）：压缩是会话级的一次性事实，
+新任务开始不会让它变成假话，而失败原因更该一直留到用户看见为止。
+失败信息住在 `error` 字段而渲染只有一个位置，所以两处都走 `compactNoteText` 汇成一句话——
+只读 `note` 就会让「点了按钮界面毫无反应」成为常态（本项目反复踩过的静默失败形态）。
+
+#### 回执走全局提示通道（2026-10-31 修）
+
+结果文案经 `state/notify` 的 `notify` 写入、由 `NoticeHost` 渲染（不再是输入区上方自己画的常驻 `<p>`）：
+成功 / 没压成 = `info`（`INFO_NOTICE_MS` 后自动消失），失败 = `error`（常驻到人点 ✕）。
+护栏：`Composer.compact.test.tsx`（组件层，3 条）——**纯函数测得了契约、测不了接线**。
+
+> 那个组件层用例不是锦上添花：`runCompact` 曾把**闭包里的旧 `compact`** 交给 `settle`/`reject`，
+> 而两者的首句都是「不是 running 就原样返回」。首次点击时 `prev === null` → 返回 `null` →
+> 提示**永远写不出来**，而压缩其实成功了（实测 220k → 56.1k）。
+> 操作者原话：「运行了压缩上下文失败了？没有变化 没有反应」。
+> 反向对照：把调用处改回 `compactSettle(compact, …)` → 该文件 2 条变红。
+
+#### `include_superseded` 默认必须是 false（同一轮修）
+
+`GET /api/sessions/:id/messages` 的 `include_superseded` **后端缺省是 `true`**
+（`#[serde(default = "default_true")]`），所以「不传参数」等价于**全量拉取**。
+`api.messages` 旧写法在 `includeSuperseded` 为假时传 `undefined`，前端于是又把已折叠的行全拉回来——
+**压缩在界面上就只多一张卡、老消息一条不少**，看起来就是「点了没反应」。
+实测该会话：库内可见 **89** 行，全量 **2101** 行，DOM 渲染出 1719 行。
+
+现在两端都显式写出（`query: { include_superseded: opts.includeSuperseded === true }`），
+默认只取可见行；审计/排查时显式传 `{ includeSuperseded: true }`。
+护栏：`api.test.ts` 的「api.messages 的 include_superseded 两端都显式写出」。
+（旧树 `api.js::getMessages` 修过同一个坑，新树重建时退回了旧写法。）
+
+#### 检查点落在对话流最上面，因此需要一条「在上方」的去处
+
+检查点行落在被折叠区间的**起点**（`surface_seq = MIN(COALESCE(surface_seq,id)) - 0.5`），
+所以它是对话流的**第一行**，而用户盯着底部——中间隔着整个被折叠区间（实测 343 条）。
+卡片确实渲染了（CDP 探针数出 3 张 `.f-ckpt`），但没人看得到，于是「界面没有任何反馈」。
+
+解法与「运行中插入看不到」**同形**（`useCheckpointLanding`，与 `useInsertedLanding` 并列）：
+不换位置（顺序是后端权威，改成落尾部就是两条时间线），而是给一个能点过去的去处。
+检查点卡带稳定 DOM id（`ck-<messageId>`，靠 `Box` 新增的 `id` 透出）。
+
+**但不许「贴底就直接滚过去」**（2026-11-01 修，操作者报「手动点击压缩上下文 会聚焦跳转到
+🗜 上下文检查点 · 折叠 258 条 · 估算 386k → 33.4k，预期应该继续保持在底部」）：
+压缩**不改流的尾部**，被折的是上方那段历史，用户正要「压完接着说」。
+把人送到对话流第一行等于把这个位置整个挪走。所以现在**任何分支都只出提示条**，
+`focus` 的唯一来源是人点「查看检查点」（那时才滚，并 `markDetached`）。
+这与「运行中插入」故意**不同类**：插入的消息是模型要读的新内容、本就在轮边界，用户没有等价去处。
+
+提示条上的条数取后端信封里的 `dropped`（与卡片头「折叠 N 条」同源，`collapsedCount`），
+**不是**检查点卡个数——一次压缩只产生 1 张卡，写成「已折叠 1 段」而卡片头写「折叠 258 条」
+就是两个数字同屏矛盾。
+
+护栏：`useCheckpointLanding.test.ts`、`Thread.checkpointScroll.test.tsx`（接线层，钉住
+「落地不发起任何滚动」与「点按钮才滚」）。反向对照已实测：在落地分支加回 `setFocus(...)`
+→ 4 条变红（2 条 hook 层 + 2 条接线层）。
+
+#### 后端 → 前端的两处通知
+
+| 事件 / 行为 | 解决什么 |
+| --- | --- |
+| `context_injected`（`ChatEvent::ContextInjected`，带 `message_id`） | 「工作区上下文」卡运行期间不出现、只能 F5。那一行由 agent 在 `run_exec` 开头才落库，而消息列表是提交任务**之前**拿的快照——不发事件，客户端永远不知道库里多了一行 |
+| 压缩成功后 `runActions.compact` 重拉 `messages` | 被折叠的行不再可见、多出一条检查点卡。**重拉必须带 `include_superseded=false`**（前端默认即如此，见上一节）——否则拉回全量，界面看起来「什么都没变」 |
+
+前端收到 `context_injected` 后重拉并用 `mergeServerHistoryWithInflight` **合并**而不是替换：
+直接替换会把正在流式输出的正文气泡抹掉（看起来像输出丢了）；一律拼到末尾会让本轮 user 消息
+显示两遍（refetch 里已有一份、本地乐观气泡又算一份）。判据是「按 id 或 user 正文去重后，
+只补真正未入库的在飞气泡」；assistant **只按 id 认、不按正文认**（流式中的正文每帧都在变，
+按正文去重会误删在飞气泡）。护栏：`contextHistory.test.mjs`。
+
+反直觉的一条：**被取代的上下文段仍算「已注入」**。`has_context_message` 数的是全量
+（含 `superseded_by` 非空的行）而不只可见行——一个会话一辈子只注入一条上下文段，
+若只数可见行，压缩把那条取代掉之后就会「再注入一次」，用户在历史里看到两遍工作区上下文。
+
+---
+
+
+
+## 2.5 任务管理（任务历史 / 重试 / 后台任务）
+
+### 前端「任务」面板
+
+「设置 → 运行」分区里的任务区（两块内容）：
+
+- **任务历史**：按创建时间倒序列出任务（状态徽标 + 单行输入摘要 + 相对时间）。
+  可按状态筛选（全部 / 执行中 / 待执行 / 失败 / 已中断 / 已取消 / 已完成，**服务端过滤**）。
+  每行可「查看」（切到该任务的会话）；**终态任务显示「重试」**，**非终态显示「取消」**。
+- **后台任务**：`run_background` 启动的 shell 进程清单（状态 / 命令 / 耗时），可「终止」（杀整个进程树）。
+  面板如实注明：**后台任务仅保存在内存中**，服务重启后列表清空，空列表不等于从未跑过任务。
+  每行下方显示输出**尾部若干行**：stdout 与 **stderr 分块**（stderr 用错误色）——最常见的一类
+  失败是「stdout 为空、错误全在 stderr」（`cargo build 2>&1 >/dev/null`、git 报错、
+  PowerShell 的 Write-Error），只显示 stdout 时那一行就只剩一个「失败」徽标、读不出原因。
+  任一条被截断时该行标「已截断」。
+  任务进终态后宿主会把结果**回注到所属会话**，在对话流里渲染成一张默认折叠的卡片
+  （不是气泡，口径见 §2.13 末段）。
+
+顶部显示全局读数「执行中 N · 排队 M」（不受筛选与 limit 影响）。
+
+### HTTP API
+
+> **未知路径的口径**：`/api/*` 下没有注册的路径一律 **404 + `{"error":"接口不存在：/api/…"}`**，
+> 不会回前端页面。曾经它返回 **200 + `text/html`**（SPA 回退把所有未匹配路径都接了），
+> 于是 `GET /api/runs/<写错的 id>` 看起来像成功，客户端只能从「JSON 解析失败」里猜原因。
+> 非 `/api/` 路径仍然回 `index.html`（浏览器刷新前端路由靠它）。
+> 注意区分**有意的例外**：已注册的路由按各自契约走，例如 `GET /api/runs/:id/status`
+> 对不存在的 run 仍返回 200 + `terminal:true`（前端契约，见 `.coder/memory/代码质量基线.md`）。
+
+| 端点 | 方法 | 说明 |
+| --- | --- | --- |
+| `/api/runs` | GET | 任务列表。query：`session_id`、`status`（逗号分隔多值）、`limit`（默认 50，夹到 1–200）。返回 `{ runs, limit, stats: { active, queued, active_entries } }`；每条 run 的字段见下 |
+| `/api/runs/:id/retry` | POST | 重试一个**终态**任务：复制其原始输入（正文 + 图片）建新 run。非终态 → 409；不存在 → 404；成功 → 202 `{ run }` |
+| `/api/tasks` | GET | 后台任务清单。query：`status`、`limit`（默认 100，夹到 1–500）。返回 `{ tasks, stats: { total, running }, durable: false }` |
+| `/api/tasks/:id/cancel` | POST | 终止后台任务（整个进程树），幂等；不存在 → 404 |
+
+```bash
+# 最近 20 条失败/被中断的任务
+curl "http://127.0.0.1:7610/api/runs?status=error,interrupted&limit=20"
+
+# 重试一个终态任务（复制原始输入新建 run）
+curl -X POST http://127.0.0.1:7610/api/runs/<run_id>/retry
+
+# 后台任务清单与终止
+curl http://127.0.0.1:7610/api/tasks
+curl -X POST http://127.0.0.1:7610/api/tasks/<task_id>/cancel
+```
+
+**为何值得注意**：在此之前，任务的读取入口只有「单条」与「会话最新一条」两个，于是
+`interrupted` / 已取消 / 已失败的历史任务**写进去就查不到**；后台任务更是完全没有 HTTP 面，
+UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，后台进程仍在跑）。
+
+**任务行不带 `files_touched` / `undoable` 角标**：任务级撤销子系统已删除，
+它们的数据源 `file_snapshots` 表也不存在。
+
+### 2.6 工具图片的保留上限（磁盘与请求体都有界）
+
+`read_file`（读图片文件）与外部工具（如浏览器截图类 MCP）会把图片作为多模态输入附到会话里，
+落库在 `messages.images`（base64 JSON 数组）。**一张全屏截图实测 2.82 MB PNG / 3.75 MB base64**
+（1600x900）。这一列因此必须有上界：
+
+- 每个会话只保留最近 **3** 张工具图片（`db::TOOL_IMAGE_KEEP_LAST`）。
+- 超出的旧图**只回收 base64**，正文保留并在末尾追加一句
+  「（该图片已回收：会话内只保留最近 3 张工具图片。需要这张图请重新执行对应工具。）」——
+  人和模型都看得懂图片为什么没了，而不是凭空少一条消息。
+- 回收同时作用于**库**与**当前任务的内存上下文**：发给模型的是后者，只清库等于没清。
+- **用户上传的图片不在回收范围内**。两者共用 `images` 这一列，区别只在 `messages.kind`：
+  工具图片是 `kind='tool_image'`（重拍一张就有），用户上传的没有 kind（丢了就回不来）。
+  工具图片与用户图片的区分依赖 `kind` 由写入侧直接写入；升级不会回填历史行的 `kind`
+  （升级只补列，见 §8.1 的不变式），因此升级前写入的旧行按「用户上传」对待——宁可少回收，
+  也不误删用户的东西。
+- 触发时机：写入后立即按会话收敛 + 启动维护 + 每小时周期维护（三处同一判据）。
+
+为什么值得较真：此前这一列完全没有上界，两次截图就把库从 160 KB 撑到 10.4 MB，
+而 `/api/health` 的 `messages.bytes` 有意只统计正文，**这笔增长在当时不可观测**。
+
+### 2.7 健康读数
+
+`/api/health` 的相关读数：
+
+| 读数 | 含义 |
+| --- | --- |
+| `status` | `ok` / `degraded`。**`degraded` 时端点返回 503**，但响应体仍是完整读数 |
+| **`degraded_because`** | 触发降级的**判据码**数组（正常时为空数组）：`db_probe_failed` / `integrity_check_failed` / `mcp_failed` / `plugins_failed` / `resident_stalled`。只有一个 `"degraded"` 的报告会让我把性质完全不同的事混成同一条命令：DB 探针失败=数据路径坏了要立刻处理；某个外部 MCP 没连上=少一批工具，进程本身正常（配置指向一个本机不存在的可执行文件时它会**永远**停在 degraded）。**要不要重启进程只取决于这个区分** |
+| **`residents.total` / `.omitted` / `.list`** | 常驻后台任务的**存活读数**（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听）。每项：`{name, interval_secs, age_secs, panics, last_panic?, stalled}`。存在的理由：这些循环停摆时 HTTP 仍正常响应、`uptime_secs` 照样增长，磁盘却不再被回收、配置改了也不再生效——“活着但不可用”只能靠这条读数看出来。`panics > 0` = 至少有一轮没干成事（已被自愈接住，要看原因就看 `last_panic` 或日志）；`stalled` = 已连续三倍间隔没**成功完成**（阈值 `resident::STALL_TICK_MULTIPLE`，心跳取「成功完成」而非「开始执行」，否则持续 panic 的循环会显示健康）。任一 `stalled` 即降级为 `resident_stalled`。`omitted` 是超上限时的省略数（可能不为 0 时必须报出来，读数面板上“少一行”最容易骗人）。设置 → 运行 的「常驻后台任务」块逐项展示它（间隔 / 距上次成功 / panic 次数 / `last_panic`，停摆项标红并计数，`omitted > 0` 时明说「另有 N 个未列出」）；旧版服务器没这个字段时界面显「后端未提供这个读数」并**不**报警，**不**显示成「共 0 个全部正常」 |
+| **`mcp.failed_detail` / `plugins.failed_detail`** | 失败条目的 `[{name, error}]`，按名称有序，最多 20 条、原因截到 200 字符（末尾带 `…`）。计数只回答「坏了几个」，**名字才回答得了「坏的是哪一个」**——没有它就得去翻启动日志，而这条读数的存在意义正是不必翻日志。设置页的「存储与运行状态」卡片把它拼进该行提示（`失败的是：xxx`）。旧版服务器没这个字段时界面退回笼统说法，**不**显示成「没有失败项」 |
+| `runs.active_entries` | 内存活跃订阅数（长期上涨即 entry 未释放） |
+| `runs.queued_total` | 全局待执行队列深度（队列堆积的唯一全局信号） |
+| `messages.total` / `.superseded` | 消息行数 / 其中被压缩取代的行数（替换语义，只增不减） |
+| `messages.bytes` | 正文与工具结果的字符数合计，**不含图片** |
+| **`messages.images_bytes`** | 图片 base64 的字符数合计（见 §2.6）。必须与 `bytes` 分开看 |
+| **`llm.last_call` / `llm.age_secs`** | 最近一次**已结束**的 LLM 调用：`{at_unix_ms, ok, mode, model, attempts, error}`；`null` = 本次进程还没调用过（界面显示 `—`，不得显示成成功或失败）。`mode` 取 `chat`（非流式整次）或 `stream_setup`（**仅**流式建立阶段——正文失败发生在返回通道里，建立成功不等于整轮成功，所以界面写「已连通」）。`attempts` 是**实际发出的请求数**，重试过几次一眼可见。**这条读数不参与 `status` 判定**：它是历史事实，只会被下一次成功盖掉，接进降级判据会让页面在上游早已恢复之后仍长期报红。护栏：`health::tests::最近一次LLM调用进读数但不影响status`。为什么不做主动探测：实测上游 chat 连续报错时 `GET /v1/models` 仍返回 200，探测等于把红说成绿 |
+| **`frontend_build`** | 后端**编译期**的构建标识（`build.rs` 写入的 `CODER_BUILD`）。前端把它与页面里的 `__BUILD__` 比对：不一致 = 页面跑的是旧 bundle，于是**自动装载新版本**（判据实现在 `frontend/src/app/autoReload.ts`）。判据只比提交号（丢 `+dirty`），`dev` / 缺字段一律不触发；有未发送草稿、页面不可见、同一构建已自动刷过一次时不刷（退回顶部那颗按钮） |
+| `db.main_bytes` / `.wal_bytes` / `.wal_dominant` | 物理占用；回收会让它回落，所以容量趋势要看上面两个逻辑读数 |
+| **`catalog`** | models.dev 模型目录缓存（设置页自动填充的上游事实源）：`{ok, updated_at, age_secs, models, raw_total}`。`ok:false` = 还没有可用目录（首次拉取未完成），此时 `updated_at`/`age_secs` 为 `null`。**不参与 `status` 判定**：它只是一份可选的便利数据，拉不到时用户手填一样能配好模型，接进降级判据会让离线环境永远报红 |
+| **`pake`** | 桌面壳（Pake）读数：`{exe, installed, running_pid, has_window}`。`exe` 是设置项 `pake_path` 优先、否则默认安装路径；`running_pid: null` = 确实没在跑（进程枚举过，不是读失败）。存在的理由：「点通知没反应」时用户只看到通知闪了一下，真相在服务端（路径不对 / 没装 / 没权限），而这三者的修法完全不同。**不参与 `status` 判定**——没装壳的机器不是故障 |
+| **`notify`** | 原生通知（Windows Toast）读数：`{supported, enabled, sent_ok, sent_fail, last_error, last_at, last_foreground}`。`sent_*` 是**进程内累计**（重启归零）；`last_error` 只报最近一失败。为何必须有：Toast 发不出去时界面完全看不出（任务正常、界面正常），而它是「人不在时唯一能通知到他的通道」。**不参与 `status` 判定**：没开通知 / 非 Windows 都是正常状态 |
+
+`status: "degraded"` 的常见成因是 MCP/插件的失败连接数或常驻任务停摆，**不代表数据面故障**——
+`db.ok` 与 `db.integrity_ok` 才是。逐条成因看 `degraded_because`。
+
+⚠️ 降级时该端点返回 **HTTP 503**（给外部 watchdog 探测用），但**响应体仍是完整读数**。
+消费它的代码不能按「非 2xx 即失败」处理，否则恰恰在服务器最不正常的时候什么都看不到
+——设置页的读数就是这么踩到的（前端 `api/client.ts` 的健康读取因此刻意绕开通用封装）。
+
+这些读数现在也在**设置 → 运行**里可见（健康读数表 + 后台任务 + 任务历史）。
+---
+
+
+
+## 2.9 单系统提示词（`.coder/system.md` + `.coder/append_system.md`）
+
+主 agent **只有一条 system 装配路径**，没有模式（mode）可选，也不是「整份替换」：
+
+1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**六个标签**编排而成：
+   `<role>` / `<rules>` / `<memory>` / `<index>` / `<capabilities>` / `<env>`。
+   每个变量住哪、为什么这么分，见 `docs/DESIGN-system-instruction.md`。
+2. **角色来源按这条链选一个**（`identity::resolve_role`，命中即停）：
+
+   | 优先级 | 来源 | `role_source` 显示 |
+   | --- | --- | --- |
+   | 1 | 工作区 `.coder/system.md` | `.coder/system.md` |
+   | 2 | 工作区 `.pi/system.md` | `.pi/system.md` |
+   | 3 | **本会话绑定的**预设 `<数据目录>/Models/<id>/system.md` | `Models/<id>/system.md` |
+   | 4 | 内置 `DEFAULT_ROLE` | 空串 |
+
+   **项目文件压过预设**：工作区那份更具体，它存在时预设不再提供角色——
+   但预设的 `skills/` 仍会加载（两者不是同一件事）。
+3. **没有档位（tier）这一维**：内置行为契约已于 2026-11-20 整段删除，没有任何内置正文会被
+   无条件注入。想要「更轻」就把身份本身写轻（那是 `role` 的事，见内置技能 `coder-update-config`）。
+4. 角色文件与追加文件都是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
+   与内置模板用同一套变量（但片段渲染失败时按原文保留，不拖垮整个 system）。
+5. `.coder/append_system.md` 存在且非空 → 渲染后作为**最后一个非空段**追加。
+
+两份项目文件都**只作用于主 agent**；项目级要求仍可写进
+`AGENTS.md` 或 `.coder/rules/`（由 `rules` 变量注入）。
+
+### 角色预设（`<数据目录>/Models/`）
+
+Windows 上是 `%APPDATA%\coder\Models\`。每个子目录是一个预设：
+
+```text
+Models/
+└── 通用对话/
+    ├── system.md     ← 必需。存在且非空才算一个预设；空白文件会被跳过并告警
+    └── skills/       ← 可选。本预设专属技能，优先级最高
+```
+
+- **角色是会话级的，而且一旦开始就不许换。** 一个会话从头到尾只能是同一个角色：
+  换角色要换会话。判据是**库里有没有 user 消息**（不是内存标志，重启 / F5 之后必须一致）。
+  - 会话还没有任何 user 消息 → 可切；
+  - 已有 user 消息 → 锁定，切换请求返回 **409**，文案指向「新建会话」。
+  - 「重置会话」（清空历史）等于新会话，重置后回到未锁定。
+- **全局那个键（`model_preset`）降格为「新会话的默认值」**：首条 user 消息落库时，
+  由 `session_presets::bind_on_first_message` 把它快照进会话级绑定
+  （`settings.session_presets`，JSON `{ "<session_id>": "<preset_id>" }`，
+  与 `session_models` 同一套路，不新增表、不升 `SCHEMA_VERSION`）。
+  空串表示「明确绑定到内置默认」，与「没有绑定行（跟全局走）」是两件事。
+- **启动时播种**：`Models/默认/system.md` 不存在时，把内置 `DEFAULT_ROLE` 写成一份副本。
+  目的是给想改角色的人一个可编辑的起点。**已存在就一个字节都不动**——用户改过的副本是
+  他的资产。目录不可写只告警，不阻塞启动。（`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 删除，
+  副本现在只含身份。）
+  目录名**不是** `default`：切换器里那条「默认」指内置常量（`selected == null`），
+  两者若同名，下拉里会出现两个「默认」而行为并不相同（2026-11-18 修）。
+  删掉这个目录是合法动作，下次启动会重新落一份。
+- **绑定项指向已删除的目录**时回落为「当前全局默认」并告警，不会让整个服务起不来。
+- 端点：
+  - `GET /api/models`（`root` + `selected` + `presets[]`）；带 `?session_id=` 时额外下发
+    `locked`（**只在有会话时下发**，无会话时不编造这个字段）；
+  - `POST /api/models/select`（body `{ id, session_id? }`；**空串 = 回到内置默认**；
+    目录不存在 → **400**；会话已开始 → **409**；会话不存在 → 404）；
+  - `GET /api/models/:id/body`（读正文，给设置页「看正文」）。
+- 界面两处读同一个端点：输入区「角色」切换器（随手切，已锁定时置灰）与设置页「角色」分区
+  （带正文与技能数，改的是**新会话的默认值**）。输入区那个同时给出菜单项上的**技能数**
+  与底部三层摘要（角色带 N 个 · 项目 M 个 · 全局 N 个），数据来自已有的 `GET /api/skills`，
+  不新增端点。
+- **输入区的两个选择器（角色 / 会话模型）共用一套骨架**（`frontend/src/ui/ListPicker.tsx`）：
+  向上展开的 `role="listbox"` 菜单 + 完整键盘可达 + 点外部关闭，触发按钮带 `u-btn--sm`
+  拿到 24px 可点下限（WCAG 2.5.8）。历史缺陷：角色控件原是原生 `<select>`，实测只有
+  **19px** 高，且置灰后第一次点击不生效。判据 `gates/narrowLayout.test.mjs` ⑦″/⑦‴
+  与 `gates/dom-check.mjs`（真浏览器量高度与模型名是否被截）。
+- **落盘的 `Models/默认/` 与内置「默认」是两个不同的选项**：前者是启动时复制的可编辑副本
+  （`models::seed_default`），切换器里显示为「默认（可编辑副本）」。后端目录名是稳定键
+  （`settings.model_preset` / `session_presets` 的值），**不能改**。
+
+边界：
+
+- 只认三个名字：`.coder/system.md`、`.pi/system.md`、`.coder/append_system.md`。
+  `.coder/system_append.md`、数据目录下的 `system.md` / `system_append.md` **一律不读**。
+  预设走的是另一个名字（`Models/<id>/system.md`），与上面三个互不干扰。
+- 编码复用 `encoding::decode_file_bytes`（GBK / UTF-16 自动归一）；二进制与空文件视为「没有」。
+- 正文不截断：写多少下发多少（长度只影响 token 账单）。
+- **`system.md` 写一段身份不会削弱行为约束**：契约与工程事实不在这个变量里。想加项目级
+  要求仍要写 `AGENTS.md` / `.coder/rules/`（需要每轮注入就标 `alwaysApply: true`）。
+- 旧客户端的 `mode` 字段非空 → **400**（文案说明模式已移除），不静默忽略。
+  这与本节的角色预设**不是同一个轴**：那条 `mode` 轴已整份删除，别再拿它解释本功能。
+- 预览：`GET /api/prompt`（主 agent），与真实运行同源。带 `?session_id=` 时按该会话的
+  绑定回答（`role_source` / system 正文都会跟着变）。`role_source` **恒为字符串**，
+  空串表示内置默认。
+- **切角色会废掉整个上游前缀缓存**：system 是请求的第一个 token。会话已经很长时切一次，
+  下一轮全量重新计费——这不是 bug，是结构必然（也是「一旦开始就锁」的一条附带理由）。
+
+> **行为要求写哪里**：需要 agent 遵守的行为写进 `AGENTS.md` 或 `.coder/rules/`；
+> 「在这台机器上用哪个工具查」这类**工具形状**住 `.coder/rules/工具调用纪律.md`。
+> 两份别互相抄——`frontend/gates/instructionDedup.test.mjs` 会拿汉字重合度把它们抓出来
+> （阈值 16 字），英文侧另有 8 词判据。
+
+## 2.11 会话与工作区的命名
+
+两套互相独立的显示名，别混为一谈：**工作区别名**按 `cwd` 共享（改一次，该工作区下所有会话都变），
+**会话标题**属于单条会话。
+
+| 端点 | 返回 | 说明 |
+| --- | --- | --- |
+| `GET /api/workspaces/names` | `{ names: [{cwd, name}] }` | 工作区别名列表 |
+| `POST /api/workspaces/rename` | `{ names }` | body `{cwd, name}`；`name` 去空白后为空 = **清除别名**（回落目录名） |
+| `POST /api/sessions/:id/rename` | `{ ok, title }` | body `{title}`。**先判归属再判内容**：会话不存在 404、DB 故障 500、归一后为空 400。`title` 是**归一化后实际入库**的值 |
+
+### 会话标题的三个来源
+
+1. 建会话时 = 工作目录 basename（`paths::cwd_basename`，与判定默认值共用同一实现）。
+2. 首轮用户消息后由 LLM 自动生成一次（`title::generate_for_session`，后台非阻塞、失败只 warn、
+   不写 messages）。闸门是 `is_default_title(标题 == basename)`，**因此手动改过名后不会被覆盖**。
+   固有歧义（有意接受）：把标题改回恰好等于目录名会被视作「仍是默认值」，可能被重新生成一次。
+   **首轮正文为空的（只发了图片）不生成**：标题模型拿到的预览是空串，它只能对着自己的 system
+   编一个名字（实测把一个纯图片会话命名成「会话标题生成器」），而「只生成一次」会让那个名字永久留着。
+3. 用户手动重命名：侧栏会话行的铅笔图标，或**聊天顶栏的标题**（同样带铅笔），进入内联输入框，
+   Enter/失焦提交、Esc 取消。顶栏也要能改名，是因为侧栏可折叠、窄屏还会整列隐藏 ——
+   「现在在哪条任务上」不该只在侧栏说得出。两处共用一份编辑态，按**发起入口**决定在哪渲染输入框
+   （否则会同时出现两个 `autoFocus` 的框）。
+   **不绑双击**：这里的单击是「打开会话」，会换草稿、断订阅、清撤销条，双击改名等于顺手切走视图。
+
+> **2026-11-02 补接线**：上面这段是设计意图，但新树重建时 `renameSession` 的**调用点为零**
+> （侧栏与顶栏都没有铅笔）。现在由 `features/sidebar/SessionTitleEditor.tsx` 承接：
+> 顶栏 `SessionTitle`（标题 + 铅笔 + 就地输入框）、侧栏 `RenameInput`（编辑态时**替掉整行按钮**，
+> 不倒进按钮里——按钮内不得有交互内容）。两处共用 `state/rename.ts` 的唯一编辑态，
+> 并按 `origin` 决定哪一处渲染输入框（判据在 `state/renameModel.ts::shouldEdit`）。
+> 工作区别名同理走侧栏分组头的铅笔（`POST /api/workspaces/rename`，输入框替掉整个头部按钮行）。
+
+手动标题走 `title::normalize_manual_title`：折叠空白（含换行）为单空格、去首尾、按 **Unicode
+字符**截断到 60。它与清洗模型输出的 `clean_title` 故意不同 —— 剥引号、剥 Markdown 前缀、
+去末尾句号是治模型的习惯性赘余，用户手打的字符是他的原意，不该被改。
+
+### 新建会话与空白工作区
+
+| 入口 | 行为 |
+| --- | --- |
+| 侧栏每个工作区分组头的 `＋` | **直接创建并切过去**，不弹对话框（目录已确定，弹窗唯一输入项恒有值）|
+| 顶部 `＋ 新建会话` → 弹窗 | 选/输目录后建会话（Enter 即建）；「浏览…」走系统文件夹对话框 |
+| 弹窗里的 `新建空白工作区` | **一次点击建完**：`POST /api/new-workspace` 在数据目录下建 `YYYYMMDD-xxxxxx` → 接着建会话 → 关弹窗并切到新会话（两个磁盘副作用都有忙态，防连点）|
+
+空白工作区不再是「建个目录、把路径填进输入框、等用户再点一次创建」：那一步在界面上没有任何
+信息量，而万一用户没点，磁盘上已经多了一个**不可撤销**的空目录（后端没有删除端点）。
+建会话失败时目录仍会回填到输入框，用户点一下「创建会话」就能接着走。
+
+### 改名不改变会话顺序
+
+侧栏按 `sessions.updated_at DESC` 排（意思是「最近聊过」）。`rename_session` **只写 `title`**，
+不刷新 `updated_at`：改名是改元数据，不是活动。否则「给一条三个月前的会话补个标题」会把整条
+顶到列表最前 —— 用户什么也没做却看到列表重排。
+
+---
+
+## 2.12 提示音与「没在看」提醒（桌面通知 / 标题徽标 / 侧栏圆点）
+
+「设置 → 通用」里的**提示音**开关（`任务完成与需要作答时发出提示音`）。两个触发点：
+
+| 时机 | 声音 | 判据 |
+| --- | --- | --- |
+| 任务结束（`done` / `error` / `cancelled` / `interrupted` 都算） | 钟声 `/cue-done.mp3`（1.4s，带衰减尾） | 终态事件到达，且视图属于当前会话；按 run 去重（同一终态可能经事件流 / 慢速自愈 / `/status` 探测三条路到达） |
+| 模型提问（`ask_user_question` 卡片出现） | 极短弹响 `/cue-ask.mp3`（0.8s） | typed `block_start(block_type='tool', data.tool='ask_user_question')` 首次出现；按 `call_id` 去重 |
+
+**两种声音刻意不同**：任务完成是「没事了」，提问是「在等你」——语义相反，用同一个音会让用户
+分不清该不该立刻过来。
+
+实现位置（现行前端 `frontend/src`）：
+
+- `app/sound.ts`：音效常量、开关读写、`shouldPlay` 纯判据、`playCue` / `unlockAudio` 副作用。
+- `app/useAudioUnlock.ts`：应用外壳挂一次，首次 `pointerdown` / `keydown` 解锁。
+- `live/runCue.ts`：收尾音；在 `live/finalize.ts` 的终态分支里调用（ADR-03 唯一收尾入口）。
+- `state/live.ts`：提问音，接在 typed `block_start` 归并之后（旧树的 `tool_start` 事件已删除，
+  按旧事件名接线永远不会响）。
+- `features/settings/sections/General.tsx`：设置里的提示音开关。
+
+几条要点：
+
+- **终态一律响一次**：一条 run 的终态可能经多条路径到达（事件流、慢速自愈、切回时的
+  `/status` 探测），`live/runCue.ts::playDoneCue` 按 run 去重——同一条 run 只响一次。
+- **默认开，不需要任何浏览器授权**（对比桌面通知要 `Notification.requestPermission`）。
+  用内置 mp3 素材 + `HTMLAudioElement`，**不用合成音**：0.18 增益的正弦短音实测在笔记本扬声器上
+  听不见（用户报「太小了」）；素材在 `frontend/public/`（合计约 19 KB），随 Vite 构建进
+  `dist` 再由 rust-embed 编进 exe。
+- **与桌面通知是两个独立开关**（`任务在后台结束或需要作答时发桌面通知` 默认关）：前者不需要授权、任何终态
+  都响；后者需要授权、只在没在前台时才发。把一个当成另一个的替代品会让用户失去其中一种选择。
+- **音效不看前台/后台**：戴着耳机在别的窗口工作时，听觉正是最快的信号，因此终态一律响；
+  「没在看」才计入标题未读徽标/桌面通知。
+- **反直觉（浏览器策略，非缺陷）**：自动播放授权是**按元素**发的。`unlockAudio()` 必须在用户
+  手势调用栈里对**每个** cue 的元素各静音 `play()` 一次（只解锁其中一个，另一个仍会被拦）；
+  若用户**从未**与本页交互过（例如刚打开就切走），浏览器不允许任何声音——此时听不到是浏览器的
+  策略，不是本功能的缺陷，`playCue` 如实返回「没响」、不重试。
+- **节流 250ms，全局共用**：一个回合的终态信号可能连续到达（`done` 后紧跟标题刷新、重连重放），
+  提问与完成也可能相邻出现（作答后任务立刻结束）；没有节流会连响成故障（`sound.ts::MIN_GAP_MS`）。
+- **试听**（`set-sound-test`，开关开着时出现在设置页）：点击是用户手势，先 `unlockAudio()`
+  给**两个** cue 各发一次解锁凭证，再播放完成音。这样用户能当场确认音量/静音键，
+  不必等任务结束（自动化实测：点击前无 `cue-*` 请求，点击后两个 mp3 都被加载）。
+- 开关持久化在 `localStorage` 的 `coder:sound`（只在**关闭**时写 `'0'`，开启时移除键——
+  与 `coder:notifyDesktop` 的方向相反，因为两者的默认值相反）；内存值优先，存储被禁时本次会话
+  切换仍立即生效。
+- 播放失败一律**静默**：它跑在事件处理链上，抛错会打断终端收尾。
+- 契约与反向对照见 `src/app/sound.test.ts`、`src/live/runCue.test.ts`、`src/state/liveCue.test.ts`
+  （含「目标仍会续跑的中间轮不得响」的门控断言——判据是 `live.goalStatus === 'active'`
+  且本轮 `done`，见 §2.15，以及提问卡重放不重复响）。
+
+### 桌面通知与标题未读徽标（「人不在时结束了」）
+
+用途是 7×24 跑的典型用法：**提交任务 → 切去干别的 → 回来看结果**。跑完那一刻若人没在看，
+标题上留 `(n)`；开了通知则再弹一条 **Windows 原生通知**（Toast）。
+
+| | 提示音 | 桌面通知 | 标题徽标 |
+|---|---|---|---|
+| 设置项 | `set-sound` | `set-notify-desktop` | 无（自动） |
+| 默认 | 开 | **关** | 自动 |
+| 谁发 | 前端（`Audio`） | **服务端**（WinRT Toast） | 前端 |
+| 需要授权 | 否 | 否（不经浏览器） | 否 |
+| 触发范围 | 任何终态，前台后台都响 | 终态或提问，且**人不在前台** | 同左（终态或提问） |
+| 开关存哪 | `localStorage`（关时写 `'0'`） | **settings 表**（`notify_desktop`） | — |
+
+### 为什么通知由服务端发，而不是网页发
+
+网页的 `Notification` API 在本仓的实际形态下靠不住，三条各自都足以致命：
+
+1. 页面跑在 **WebView2**（Pake 桌面壳）里时，网页通知要经宿主中介才能落到系统通知中心，
+   多数宿主直接丢弃；
+2. 就算弹出来了，**点击回调只在网页自己那个上下文里生效**——`window.focus()` 拿不到
+   另一个应用进程的窗口；
+3. 通知的意义是「人切走了、回来时任务已经好了」，而那个时刻页面很可能不在前台、
+   被节流甚至被挂起——**网页自己是最不该负责发通知的一方**。
+
+所以通知源在常驻的 `coder.exe`：`crates/app/src/toast.rs` 用 WinRT
+`ToastNotificationManager` 直接弹原生 Toast，点击经 `on_activated` 回到服务端，
+再由 `tools/shell_focus.rs` 把桌面壳（必要时拉起）带到前台。整条链路不经过浏览器。
+
+**通知来源显示为「Windows PowerShell」而不是「Coder」**——这是未打包 exe 的硬约束：
+`CreateToastNotifierWithId` 要求一个**已在开始菜单注册过**的 AppUserModelID，随便编一个
+UUID 会让 Toast **静默不显示而 `Show()` 仍返回成功**。当前取值见 `toast::APP_ID`，
+要改成自己的名字得在安装器里给 `coder.exe` 注册带 AUMID 的开始菜单快捷方式。
+
+### 行为细节
+
+
+**「没在看」的唯一判据是 `isForeground()`（页面可见 *且* 窗口有焦点）**，不是
+`isPageHidden()`。两者刻意不同：轮询只用 hidden（浏览器只节流隐藏页），而提醒要在
+「同屏切到别的应用窗口」时也生效——那时页面仍可见，但用户确实没看到我们。把两者写成
+同一个判据，会得到「切到别的窗口就再也收不到提醒」或「人盯着屏幕还弹通知」。
+
+行为细节：
+
+- **开关住在服务端**（settings 表 `notify_desktop`，缺省关）：发 Toast 的是服务端，它必须
+  自己读得到这个开关。设置页经 `POST /api/notify/settings` 写、`GET /api/notify/settings`
+  读（同时带回能否发送与累计发送成败），**不做乐观写**——写失败回滚显示，否则界面说「已开启」
+  而服务端根本没开。旧的 `localStorage` 键 `coder:notifyDesktop` 已不再决定行为。
+- **不需要任何浏览器权限**：原生 Toast 不经浏览器，「站点设置里放行通知」与它无关。
+- **提问也要提醒**：`ask_user_question` 会**阻塞**这一轮（最长等到提问超时），期间没有终态
+  事件——人切走时任务会静默停住。卡片首次出现且人不在前台 → 计一次未读并（开关开着时）
+  发「需要你作答」；正文取**第一个问题的正文**（折叠空白、截到 60 字符），缺问题字段时只给状态。
+  按 `runId:callId` 去重，与收尾信号**互不挤占**（问完再跑完，两条都会发）。
+- **发送测试通知**：开关开着且平台支持时，设置页出现「发送测试通知」按钮（`set-notify-test`），
+  调 `POST /api/notify/test` 让服务端**真弹一条**。它是唯一不等任务结束就能验证
+  「Toast 能弹 / 点击有回调 / 壳能被叫回来」的入口；与收尾通知用不同 `tag`，不会顶掉真实那条。
+- **通知正文**：`任务完成|任务失败|任务已取消|任务被中断`、`需要你作答` + 会话标题
+  （标题空白时只给状态，不产出「任务完成：（空）」）。
+- **点击通知把桌面端窗口带到前台**，不只是「打开浏览器那一页」——网页做不到这件事，
+  而壳没开时（`hide_on_close` 下关窗即隐藏，也可能根本没启动）更要有人把它拉起来。
+
+- **人不在前台才弹**：前端只上报「状态 + 会话标题 + `foreground`」（`POST /api/notify/event`），
+  是否真的弹由服务端判——服务端**不知道**人的眼睛在哪（客户端可能在任意浏览器里），
+  而 `foreground === true` 时弹通知只是噪声（徽标照计，那不需要任何授权）。
+- **点击通知会落到桌面端窗口**（`POST /api/notify/focus` 是同一条路的「不带通知」入口）：
+  网页里的 `window.focus()` 只能激活自己这个浏览上下文，拿不到另一个应用进程的窗口；
+  这两件事只有活在浏览器进程之外的服务端做得了。
+
+  | 现场 | 响应 `outcome` | 做了什么 |
+  |---|---|---|
+  | 壳在跑且有可见窗口 | `focused` | 还原窗口（托盘态先 `SW_RESTORE`）+ 解锁前台限制后置顶激活 |
+  | 进程在但没窗口（托盘 / 初始化中） | `starting` | **不**重复拉起（单实例应用，第二个只会空转） |
+  | 没在跑 | `launched` | `Start-Process` 拉 `<pake_path 或默认安装路径>` |
+  | 路径不存在 | `missing` | 不 spawn，响应体带 `path` 说明它找的是哪个文件 |
+  | spawn 失败 | `launch_failed` | 响应体带系统给的 `error` |
+
+  - **默认路径** `C:\Program Files\Coder\pake-coder.exe`，可被设置项 `pake_path` 覆盖（空 = 用默认）。
+    设置 → 通用 → 「桌面端」分区的「程序路径」就是写这一项（`PUT /api/settings` 的 `pake_path`，
+    只写不读会让用户以为没保存），`GET /api/settings` 回显的是**原始值**，生效值看 `/api/health` 的 `pake.exe`。
+  - **只允许回环来源**：该端点会 `CreateProcess`，`auth` 的豁免只挡非 `/api/` 路径，挡不住
+    「同机任意网页打本机端口」，故 handler 再判一次对端地址，非回环与取不到来源都是 **403**。
+  - **连点去抖**：真动作（spawn / 抢焦点）之间最少间隔 3 秒（`shell_focus::ACTION_COOLDOWN`），
+    窗口内的请求如实回上一次结局并带 `throttled: true`——「没再做一次」与「做成了」分得开。
+  - 设置页的「带回桌面端窗口」按钮（`set-shell-focus`）走同一个端点、同一套文案；
+    它与通知开关**无关**（不需要任何通知权限）。
+  - 读数：`/api/health` 的 `pake` = `{exe, installed, running_pid, has_window}`。
+    **不参与 `status` 判定**——没装壳的机器不是故障；但「点通知没反应」的答案在这里。
+  - 另一个读数：`/api/health` 的 `notify` =
+    `{supported, enabled, sent_ok, sent_fail, last_error, last_at, last_foreground}`。同样不参与 `status`：
+    Toast 发不出去时界面完全看不出（任务正常、界面正常），而它是「人不在时唯一能通知到他的通道」。
+- **覆盖所有会话，不只当前打开的那条**：当前会话由 `live/finalize.ts` 直接发；其余会话
+  由 `live/runWatch.ts` 在会话列表轮询里检测 `running → 终态` 跳变后补发（首帧只建基线，
+  历史完成项不会在打开/刷新时补弹；会话被删不提醒）。两处共用 `signalRunEnd`，
+  重复到达按 run 去重。
+  会话列表查询必须 `refetchIntervalInBackground: true`：默认在标签页 hidden 时停表，
+  而那正是「切走去干别的」的场景——停表等于此功能只在窗口可见时有效。
+  **别处会话的提问也覆盖**：`/api/sessions` 的 `active_run.pending_ask` 由后端从进程内
+  提问注册表补齐；同一响应还带 `pending_ask_text`（第一个问题正文，后端截到 120 字符）。
+  轮询看到 `false → true` 就发「需要你作答：<问题正文>」，没有正文时回落会话标题
+  （当前会话排除，它的提问由 `cueAsk` 发）。没有 `pending_ask` 时，别的会话在等人作答
+  在界面上完全不可见，那个 run 会静默占着活跃位到超时。
+  **离开前台的那一刻再补一次**（`blur` / `visibilitychange`）：提问可能早在人还看着界面时
+  就出现了（`cueAsk` 的提醒按「人在前台」静默），切走时对所有挂起提问（含当前会话）发一次。
+  这两条路径也会补**提问音**（`playCue(CUE.ASK)`，尊重提示音开关与 250ms 节流）：
+  非当前会话的提问不经过 `cueAsk`，否则只有通知没有声音。
+- **侧栏「?」标记**：哪条会话正在等你作答，那一行显示一个琥珀圆环里的 `?`（字母通道，
+  不只靠颜色），并与运行中的绿点并存（提问是阻塞，不是结束）。读屏与悬停都写「等你作答」。
+  数据来自 `/api/sessions` 的 `active_run.pending_ask`，随会话列表轮询刷新。
+- **侧栏圆点**：哪条会话在「没在看」时结束过，侧栏那一行就有一个琥珀**方形**小点（`data-unseen`，
+  6×6、`border-radius:1px`——用颜色之外的形状通道与运行中的绿圆点区分，色觉障碍下也可辨认）；
+  悬停提示与 `aria-label` 都写明「有未查看的完成结果」。打开该会话即清。它与标题徽标**生命周期不同**：回前台只清标题计数，圆点保留——否则人一回来
+  圆点全没，标题又只说总数，仍要挨个点。运行中的绿点优先（新一轮开始时不显示琥珀点）。
+- **标题徽标**：`(n) 当前会话标题`（没有会话时 `coder`）；0 时**不留** `(0)`。
+  基值取会话标题而不是写死的 `coder`——多标签/多窗口时能从任务栏认出是哪条会话。
+  回到前台即清零——徽标表示「你不在时发生了什么」。
+  清零同时听 `visibilitychange`、`focus` 与 `watchActivation`：`watchActivation` 内部只在
+  focus/visibilitychange 上更新「之前是否激活」，而同屏切到别的应用**只有 blur**，
+  单靠它会让状态停在「一直激活」，回来时不再算跳变——每次 `focus` 都现判 `isForeground()`
+  才覆盖这一档。
+- **徽标与通知互相独立**：关掉通知不影响徽标（后者不需要任何授权）；权限不足只压通知。
+- **按 run 去重**：同一条 run 的终态可能经重连重放/重新订阅到达多次，徽标不能数两次、
+  通知不能弹两次（`live/runEnd.ts` 只记最近一条 run id，内存有界）。
+- 持久化方向与提示音相反（见上表），写反的症状是「关不掉 / 开不起来」且界面看着正常；
+  内存值优先于 `localStorage`，存储被禁时本次会话切换仍立即生效。
+
+实现位置（现行前端 `frontend/src`）：
+
+- `app/notify.ts`：`shouldCountUnseen` / `runEndSignals` / `notificationBody` / `baseTitle` /
+  `titleWithBadge` 纯函数、`sendRunEndNotification`（上报给服务端）、`sendTestNotification`、
+  `shellFocusMessage`。**不再有 `new Notification`**：两套并存会出现「弹两条」且分不清来源。
+- `state/actions.ts`：`useNotifyActions`（读/写开关）、`useShellFocus`（带回桌面壳）。
+  `features/**` 不直接拿 `api`（`archBoundary` 把守）。
+- `state/unseen.ts`：标题计数 `count` + 每会话圆点 `bySession`（Zustand，不表示服务端事实）。
+- `features/sidebar/Sidebar.tsx`：按 `bySession` 给会话行加 `data-unseen` 圆点。
+- `live/runCue.ts::playDoneCue`：提示音的**唯一**入口，按 run 去重（同一条 run 只响一次）。
+- `live/runEnd.ts`：`shouldSignalRunEnd` 门控 + 收尾/提问两条信号 + 按 run（提问按
+  `runId:callId`）去重（有界 Set）。`state/live.ts::cueAsk` 在提问卡首次出现时同时触发。
+- `live/runWatch.ts`：从会话列表轮询补发**其他会话**的收尾（`endedRuns`）与新挂起提问
+  （`newPendingAsks`）+ hook；数据源是 `active_run.pending_ask`（后端 `routes/sessions.rs`
+  从 `AskRegistry::pending_run_ids()` 补齐）。
+- `state/query.ts::useSessions`：`refetchIntervalInBackground: true`（后台轮询是上面那条的来源）。
+- `live/finalize.ts`：终态分支里调用（ADR-03 唯一收尾入口；会话标题取自 sessions 缓存）。
+- `app/App.tsx`：把计数写进 `document.title`，`watchActivation` 回到前台时清零。
+- `features/settings/sections/General.tsx`：通知开关（值来自服务端）、「发送测试通知」
+  （`POST /api/notify/test`）、「带回桌面端窗口」（`set-shell-focus`）与「桌面端」分区的路径字段。
+
+后端（`crates/app/src`）：
+
+- `toast.rs`：WinRT Toast 的**唯一**实现（`APP_ID` / `run_end_message` / `notify_run_end` /
+  `show_with_focus` / `health_json`）。`APP_ID` 不可随意换——见上文「通知来源」那一段。
+- `tools/shell_focus.rs`：探测 / 拉起 / 聚焦三档判据，副作用全经 `ShellIo` 注入（可单测）。
+- `win_dialog.rs::bring_to_front`：还原 + 解锁前台限制的**唯一实现**（原生对话框与桌面壳共用）。
+- `routes/notify.rs`：`/api/notify/{settings,test,event,focus}`，四个都会动本机状态，
+  除读开关外都只允许回环来源。
+
+
+契约与反向对照见 `src/app/notify.test.ts`、`src/live/runEnd.test.ts`、
+`src/live/runCue.test.ts`、`src/live/runWatch.test.ts`（默认值方向、前台不计数、开关门控、
+按 run 去重、标题不残留 `(0)`、跨会话跳变检测与首帧基线，以及
+「收尾链/App/设置页真的接线」静态不变量——纯逻辑全绿但没人调用时它们会红）。
+后端在 `toast::tests`（正文/开关语义）与 `routes::tests::notify`（回环门控、前台不弹、
+开关写读一致）。
+
+**真实验收（自动化做不了，必须人点一下）**：部署后调 `POST /api/notify/test`，把桌面壳先
+最小化，再到系统通知中心点那条通知——壳应被还原并成为前台窗口，且 `/api/health` 的
+`notify.sent_ok` 加一。2026-11-17 逐条实测通过（点击后第 10 秒 `iconic=False`、
+前台句柄 = 壳窗口）。
+
+---
+
+## 2.13 运行中插入与排队（任务跑着的时候再输入）
+
+会话忙时输入区并行给出两个动作，**语义不同、别互为替代**：
+
+| 动作 | 键 | 语义 | 注入时机 |
+| --- | --- | --- | --- |
+| **插入** | `Ctrl+Enter`（按钮 ↩） | 加入**本次任务**（纠偏 / 补充信息） | 当前一轮 LLM 请求完成后的**轮边界** |
+| **排队** | `Enter`（按钮 ≡） | 当作**另一条任务**，当前任务完成后自动开始 | 当前任务终态后 |
+
+空闲时 `Enter` = 发送（忙碌时才变成排队）。
+
+**两档状态必须分开显示（界面上的区分就是「模型到底看到了没有」）**：
+
+- `⏳ 已提交，等待生效`（虚线灰边）：输入已落库（`run_inputs`），但 agent 还没走到轮边界——
+  模型**尚未看到它**。这段窗口可能长达一整轮 LLM 请求（工具多时是几分钟）。
+- `↩ 任务执行中插入`（虚线强调边）：真的已并入上下文（后端已发 `input_inserted` 事件）。
+
+**注入等待一整轮是**设计**，不是延迟缺陷**：注入点固定在「上一轮 assistant 完成、工具结果
+全部入库之后」。插进工具轮中间会落到 assistant(tool_calls) 与其结果之间，上游以 400
+「tool calls and tool results do not match」拒收。
+
+**收尾边界也算轮边界**：模型在某一轮声明结束（`finish_task`）时，只要还有未生效
+的插入，宿主就**先注入再继续**，不会直接结束任务——否则那批输入会落在「模型从未看到、也不再有
+轮边界」的夹缝里（界面已说「已插入」）。若此刻你已按了停止，则以停止为准，输入留在历史里。
+
+其他几条：
+
+- 上限：单任务 100 条（超出 429）；会话队列 100 条（超出 429）。
+- 任务已终态时插入返回 **409**：它不会入库，界面会把正文与图片**回填输入框**并提示改用发送。
+- 刷新不丢：未生效的插入会以「待生效」气泡从服务端回读（`pending_inputs`）。
+- 排队队列可逐条**撤销**（✕）与**编辑**（✎ → 行内 textarea：Enter 保存 / Shift+Enter 换行 /
+  Esc 取消；编辑只改正文，图片与只读标记由服务端保留）。
+
+### 后台任务结果回注：三档都是卡片，不是气泡
+
+`run_background` 的任务进终态后，宿主把结果写进**它所属的会话**（与用户插入走同一个轮边界
+注入点）。它**不是用户说的话**，所以不按上面两档渲染，而是始终一张**默认折叠的卡片**：
+
+- 卡片头一行给出「哪个任务（id）· 什么状态（含退出码）· 跑了多久」，非零退出码标红；
+- 展开后是命令 + 输出尾部（失败时另有错误尾部）；输出被截断时头部多一句「输出有截断」；
+- 尚未走到轮边界时，卡片头部多一枚「等待生效」——它说的是「模型还没看到」，
+  而不是换回气泡（正文在那一刻已经是终态报告，换气泡就会让实时视图与 F5 后长得不一样）。
+
+为什么必须折叠：那条正文上限 6000 字符（命令 + 状态 + 最多 80 行输出尾部），
+铺开会把真正的对话挤下去；而扫一眼只需要知道那三件事。
+
+旧行为（已修）：同一条结果在三个时刻长三种样子——待生效档是「⏳ 已提交，等待生效」气泡、
+实时注入后是「↩ 任务执行中插入」气泡（界面把宿主代写的结果说成了用户插的话）、
+F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插的纠偏）的两档气泡行为不变。
+
+## 2.14 输入区图片、`/` 补全与会话删除
+
+### 图片：三条入口，同一条链路
+
+输入框支持三种方式把图片加入待发送列表，三者**行为完全一致**（同一份压缩、大小校验与提示）：
+
+| 入口 | 操作 |
+| --- | --- |
+| 粘贴 | 在输入框里 `Ctrl+V` 粘贴截图或复制的图片文件 |
+| 拖拽 | 把图片文件拖进整个输入区（拖入时边框高亮） |
+| 「＋」按钮 | 输入框右下的 `＋`，打开文件选择器（**移动端唯一入口**，移动端没有粘贴/拖拽） |
+
+- 支持 png / jpg / jpeg / gif / webp / bmp；GIF 保留动画（跳过压缩）。
+- **两级上限，都在提交前拦截**，给的是可执行的提示而不是后端报错：
+  单图原始文件 ≤ **5 MB**；一条消息的图片 base64 总和 ≤ **8 MB**（含 64 KB 余量，与后端
+  `MAX_CHAT_IMAGE_BYTES` 同判据）。
+- 其余图会被**主动压缩**（长边 ≤ 1568、目标是 1.5 MB 以内）再发送；压缩失败则发原图。
+- **只有图片、不输文字也能发送**（后端接受「空正文 + 有图」）。
+- 发送后图片在**对话流的气泡里**以缩略图显示（点开看原图）；纯图片的消息气泡里只有图，
+  不再是一片空白。图片不进正文，所以气泡渲染必须读 `messages.images` 那一列
+  （实现：`features/thread/MessageImages.tsx`；判据见该文件头部）。
+- **用户说的话一律是四边方框**（2026-11 操作者要求「用方框框住」，并明确「不是输入框，
+  而是消息显示」「包括任务执行中插入」）：普通提问用 `--user-bar` 灰框，运行中插入用
+  `--accent` 蓝框，两者形态相同、只换语义色与角标。模型正文仍只是左侧一条 2px 语义条——
+  「谁在说话」靠**形状**区分，不只靠颜色。图片、正文、插入角标都在方框**内部**
+  （实现：`features.css` 的 `.f-msg--user` / `.f-msg--inserted`；结构判据在
+  `frontend/gates/layoutContract.test.mjs` 的 ⑧ / ⑧′ 与
+  `features/thread/Thread.boxed.test.tsx`）。
+  框边色有硬下限：`--user-bar` 对 `--bg` 与 `--panel-2` 都必须 ≥3:1（WCAG 1.4.11），
+  判据在 `frontend/gates/contrast.test.mjs` 的 ⑥——旧值只有 1.15~1.38:1，等于没画框。
+- 为避免上游把「只有一个 image_url 块」的请求当成空消息，纯图片消息的**请求体**会多一句
+  宿主说明（`llm::http::IMAGE_ONLY_HINT`，只发给模型、**不落库**）：正文与历史里仍然是
+  用户什么都没写的原样。
+- 待发送图片**按会话分桶**：切走再切回来还在，且不会串到别的会话。
+- 一条消息超限时，后端返回 413；界面按「图片」还是「正文」超限给不同提示。
+- 图片随消息落库并进入后续每轮上下文；工具自己产出的图片按 §2.6 的保留上限回收，
+  **用户上传的不在回收范围内**。
+
+### 长文本粘贴：超过消息上限就落盘成文件
+
+后端有两个**差 5 倍**的正文上限：单条消息正文 **1 MiB**（`MAX_CHAT_CONTENT_BYTES`，
+`/api/chat`、`/api/runs/:id/input`、`/api/sessions/:id/queue` 共用），
+而 `POST /api/paste` 是 **5 MiB**（`MAX_PASTE_BYTES`）。
+两者中间那一段内容既发不出去、也没有任何入口——旧实现让用户直接撞 413，
+而那条文案又写着「长文本请改用大文本粘贴」，一个界面上并不存在的功能。
+
+现在粘文本时**先分流**（判据在 `features/composer/pasteModel.ts::decidePaste`，唯一实现）：
+
+| 判据 | 行为 |
+| --- | --- |
+| 字符数 ≤ `PASTE_SPILL_CHARS`（= 1 MiB ÷ 4 = 262144） | 照常贴进输入框（**不拦**原生粘贴，光标与撤销栈保持浏览器行为） |
+| 超过阈值、但 ≤ 5 MiB | 拦下 → `POST /api/paste` 落盘为 `<cwd>/.coder/tmp/paste<纳秒时间戳>.txt` → 在**光标处**插入 `@相对路径 ` |
+| 超过 5 MiB | 当场拒绝（落盘也发不出去，不白写一次盘） |
+
+- 阈值用**字符数**而后端上限是**字节数**，所以取 ÷ 4（JS 字符串按 UTF-16 码元计，
+  一个码元最坏 3 字节 UTF-8、代理对两码元 4 字节）——保证「字符数 ≤ 阈值 ⇒ 字节数 < 上限」，
+  结构上不会出现「前端以为能发、后端 413」。
+- 插入的 `@` 引用带**尾随空格**：否则用户第一句话会粘在路径上，且 `@` 补全的判据
+  `(^|\s)@` 会失效。
+- 落盘文件的回收：`.coder/tmp/` 下的 `paste*.txt` 由周期维护的 `cleanup_paste_dir`
+  按时间窗口删除（只删这个文件名模式，不动该目录下其它文件）。
+- 落盘成功后给一条提示，**说清模型是靠读这个文件拿到内容的**——那意味着它算“引用”
+  而不是“消息正文”，与直接贴进去的语义不完全一样。
+
+### 「优化指令」按钮
+
+输入区底部有一个「优化指令」按钮：把当前草稿交给模型改写一次，
+结果**回填输入框**，发不发送仍由你决定。
+
+- **一次调用**：非流式，不建任务、不写消息、不占用会话活跃位——所以会话正在跑的时候
+  也能先把自己的下一句话改好再排队。
+- **产物走一个强制工具**（`submit_optimized_instruction`，形态类似 `finish_task`）：
+  模型必须把改写结果放进这个工具的参数，而不是自由发挥一段正文。这样前端拿到的
+  就是纯正文，不必从「优化后的指令：」这类前言、代码围栏或思考文本里猜。
+  实测同一句话：自由正文 40.6s，强制该工具 1.9s。
+- **上下文由服务端拼**（前端只发草稿本身）：工作区路径、`AGENTS.md` + 规则正文（含
+  `globs` 档按**本会话**读写过的文件命中，与真实运行同判据）、记忆库索引、最近 8 条
+  user / assistant 正文的尾段（各 1500 字符、合计 4000 字符上限）。首轮注入的上下文段
+  （技能 / MCP / 命令清单）不参与——那不是你说过的话。最近对话只查需要的 8 行，
+  不读整个会话的工具结果（实测最大会话那条路径要读 928K 字符、持库锁 122ms）。
+  **4000 字符的预算从最新往旧分配**：这段的唯一用途是「理解你当前意图」，先拼后截会把
+  最新的那几条砍掉（实测 8×1500 字符时最新一条完全不在上下文里），模型于是拿很久以前
+  的对话去改你当前这句话。
+- **`has_context` 只统计实质内容**（规则 / 记忆 / 最近对话），不含「工作区路径」那一行。
+  没有这三样时它才为 `false`，界面会提示「改写只基于你这句话本身」——因为此时结果可能
+  不符合本项目的约定（比如写出被规则禁止的命令）。路径是定位信息，不是约束或历史；
+  把它算进去会让这个字段在任何真实会话里恒为 `true`，那句提示永远不出现。
+- **改写口径**：忠实原意、不新增需求、标识符（路径 / 命令 / 报错原文）逐字保留、
+  语言跟随你。原文本来就清楚时只做轻微整理。
+- **四项保护**，都在「会改动你正在写的字」这个前提下：
+  结果是空串、或与原文逐字相同（上游原样回显）时**不回填**，并说明原因；
+  失败只弹错误条，输入框内容一个字符都不动；调用期间按钮显示「优化中…」并禁用；
+  **等待期间你继续修改草稿，结果回来时不会覆盖你新写的内容**（会提示「原文已变、未回填」）。
+- **上限**：草稿 ≤ 8000 字符（与后端 `polish::MAX_INSTRUCTION_CHARS` 同值），
+  超了在本地就拦下并给出实际字数。
+- **时限两级**：服务端 90s（`polish::POLISH_DEADLINE_SECS`，超了回 504 并说明是上游慢），
+  客户端 120s（`POLISH_TIMEOUT_MS`，只兜「后端真挂了」）。客户端必须比服务端晚到期——
+  否则先超时的是浏览器，用户会把「上游慢」读成「连不上后端」，进而去重启一个正常的服务。
+  这次调用最多重试 2 次（不是主对话那套 6 档阶梯：那是给要跑几分钟的后台轮设计的）。
+- 版本控制的模型：跟随**该会话**生效的主对话模型（会话级指定优先，回退全局）。
+  未配置可用模型时按钮会返回 400 并说明是模型问题。
+- **降级**：个别上游不认强制工具（实测本机 6 个模型里有 1 个对带 `tool_choice` 的请求回 400）。
+  这类会去掉该参数重发，并改从普通回复取结果；此时界面会提示「结果来自普通回复」。
+  功能不受影响，只是产物可能带多余的前言或围栏，需要手动删除。
+
+**HTTP API**：
+
+```powershell
+curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
+  -H "Content-Type: application/json" `
+  -d '{"instruction": "把 lib.rs 拆一下"}'
+# → {"instruction":"<改写后的指令>","has_context":true,"via_tool":true}
+# has_context=false 表示工作区里没有规则/记忆且会话无历史，结果仅基于这句话本身
+#   （界面会明确提示这一点）。
+# via_tool=false 表示该上游忽略了强制工具，结果来自普通回复（功能可用，但降级可见）。
+# 错误分档：400（空 / 超长 / 未配置模型）、404（会话不存在）、
+#           504（超过时长上限：上游慢，服务本身正常）、502（上游调用失败，带原因）。
+```
+
+> 504 与 502 刻意分开：前者是「上游慢」，后者是「上游拒绝/出错」。两者都不代表
+> 「连不上后端」——那是网络层的 transport 失败，界面文案与之明确区分。
+
+### 删除会话
+
+侧栏每个会话行右侧有删除入口（鼠标悬停或键盘聚焦时显示；触屏设备常显）。
+
+- **两次点击**才真删：第一次把该行置为红色的「确认删除」，再点一次才执行。
+  删除是级联的（会话与它的全部消息一起没了），**不可恢复**。
+- 删除**当前正在看的会话**后，界面自动回到空态（否则会停在一个已不存在的会话上）。
+- 删除失败会如实显示原因，**不会**在界面上假装成功。
+- 置顶按工作区（cwd）保存，**不随会话删除而变**。
+
+### `/` 斜杠补全：流程命令 + 技能
+在**行首**打 `/` 弹出候选，分两组：
+
+| 组 | 来源 | 说明 |
+| --- | --- | --- |
+| 流程命令 | `<数据目录>/commands/*.md`、`<工作区>/.coder/commands/*.md` | 宿主**不内置**任何命令；没有定义文件时这一组为空 |
+| 技能 | `GET /api/skills?cwd=` | 技能清单，与模型侧 `use_skill` 同一份；响应的 `dirs` 给出三层目录的**真实探测**结果 |
+
+- 选中后插入 `/名字 `，继续写正文即可；发送时由后端按「技能优先、命令其次」分发。
+- `↑`/`↓` 移动、`Enter`/`Tab` 选中、`Esc` 关闭。**补全层开着时 `Enter` 不会发送消息**。
+- **行内路径不触发**：`/api/health` 这类含斜杠的内容不算命令（否则 `Enter` 会把整段路径替换掉）。
+- 没有匹配时会给一句「没有匹配…」，不会静默无反应。
+
+## 2.15 持久目标（`/goal`，移植自 codex）
+
+普通任务发一条消息、跑一轮、结束。**目标**给会话一个持久目标：每当一轮结束而目标仍
+`active`，宿主自动开下一轮（续跑提示带目标正文与预算读数），直到完成、暂停、预算耗尽、
+上游额度用尽或轮次出错。
+
+### 怎么用（人机双入口）
+
+| 输入 | 行为 |
+| --- | --- |
+| `/goal <目标正文>` | 设置/替换目标并开一轮；**用户消息就是目标正文**（模型看到的与界面上是同一句） |
+| `/goal`（无参数） | **吃工作区规格书**：按 `.coder/goal.md` → `.pi/goal.md` 的顺序找第一份可读的，按它设置目标并开跑。两份都没有时退化成「查看当前目标」，不建任务 |
+| `/goal view` | 查看当前目标（等同右栏目标条）。**显式查看任何时候都不启动任务** |
+| `/goal pause` | 暂停（停止自动续跑；正在跑的那一轮继续到本轮结束） |
+| `/goal resume` | 恢复；空闲时立即续跑，忙碌时等当前任务结束 |
+| `/goal clear` | 清除目标 |
+
+- **工作区规格书**（`.coder/goal.md`，兼容 `.pi/goal.md`）：这是一份**长程任务规格书**——
+  元信息 + 基线 + 预算 + 一句话目标 + 验收闸门。`/goal` 留空时直接读它，正文逐字作为目标
+  （只剥首尾空白；GBK / UTF-16 自动归一）。上限 20,000 字符：实测两份真实规格书是
+  10,756 / 10,526 字符，codex 原定的 4,000 是按「一句话目标」定的，这里按「规格书」放宽。
+  两种载体都在时 `.coder/` 优先（与 `identity::SYSTEM_FILE` 同一层叠约定）。
+- 输入区上方的**目标条**显示状态、正文、`已用 tokens / 预算 · 耗时`，并给出暂停/恢复/清除按钮。
+- 目标命令**不能排队**（`POST /api/sessions/:id/queue` 返回 400）：队列条目将来只会被当作
+  普通消息执行，目标根本不会设置。忙碌时直接发送——目标会生效，当前任务结束后自动推进。
+- 模型工具：`get_goal`（只读）、`create_goal`（仅显式要求时新建）、`update_goal`
+  （只能标 `complete` / `blocked` / `paused`；`paused` 必须来自用户明确要求）。
+  三个工具在总开关关闭时**完全不下发**。
+
+### 状态与自动续跑
+
+`active` / `paused` / `blocked` / `usage_limited` / `budget_limited` / `complete` 六态。
+只有 `active` 会续跑；`budget_limited` **优先于** `paused` / `blocked`（预算已烧完的事实不能被
+一次暂停洗掉）。迁移规则：
+
+| 触发 | 结果 |
+| --- | --- |
+| 一轮正常结束且目标 active | 保持 active，**队列为空时**自动开下一轮续跑 |
+| 用户点停止（run 终态 `cancelled`） | `paused`（本仓的停止按钮必须真的停下，不能立刻又开一轮） |
+| 轮次出错（重试耗尽/不可重试） | `blocked` |
+| 出错原因是上游限流/额度（`rate_limit`） | `usage_limited` |
+| token 消耗达到预算 | `budget_limited`，本轮注入「收尾」提示，不再开新轮 |
+| 模型 `update_goal(complete)` | `complete`（终态） |
+| 进程重启 | 启动时**续跑**所有 active 目标（与任务恢复同一时机，`recover_runs` 之后） |
+
+- `blocked` 的模型侧门槛是「同一阻塞条件连续三轮」；这条写在工具描述与续跑提示里，
+  宿主不做硬判（它无法替模型判断两个阻塞是不是同一个）。
+- **用户排队的任务优先于自动续跑**：用户显式提交的东西先跑，跑完仍 active 再续目标。
+- 没有可用模型时不续跑，并把目标标成 `blocked`：`run_exec` 的 mock 分支会返回一句
+  「未配置 LLM」并按完成收尾，若继续续跑就是无限 mock 循环。
+- 目标中间轮（仍会续跑的那一轮）**不响提示音、不弹桌面通知、不计未读徽标**：
+  判据是「本轮 `done` 且目标仍 active」，收尾那轮（complete/paused/blocked）照常提醒。
+
+### 预算
+
+- `token_budget` 可省略（无上限）；`create_goal` 未显式给预算时，**取设置上限作为默认预算**
+  （与 codex 同口径）。
+- 计数口径：`输入 - 缓存读 + 输出`（缓存写仍计入——它确实被计费）。与底栏「实收」不同，
+  后者还减掉缓存写。
+- 设置项：
+  - `goal_enabled`（布尔，**缺省开启**）：关闭后三个目标工具不下发、`/goal` 命令返回 400、
+    已有目标保留（重新打开可恢复）。
+  - `goal_max_token_budget`（整数，**0 = 不设上限**）：模型自带预算的硬上限，
+    也是新建目标的默认预算。
+- 耗时按 run 的活跃时长累加（含等待重试），不是墙钟总时长。
+
+### HTTP API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/sessions/:id/goal` | `{goal: {...} \| null}`；`null` 是事实 |
+| `POST` | `/api/sessions/:id/goal` | `{command, token_budget?}`；`Set` 成功开跑回 **202** + `run`，纯状态命令回 200 |
+| `DELETE` | `/api/sessions/:id/goal` | 清除（幂等） |
+
+`POST` 收的是**整条命令原文**（也接受裸参数）：命令词与目标正文的边界只有解析器知道
+（`/goal pause` 与 `/goal pause everything` 只差一个空格）。
+
+### 数据与有界性
+
+- 表 `session_goals`：主键 `session_id`，一行一个会话，规模上限 = 会话数；删会话级联删除。
+- 目标正文上限 4000 字符（与 codex 同值）；非法预算（≤0 或超过上限）400。
+- 没有「最多续跑 N 轮」的硬上限（与 codex 一致）：停下由六个状态负责——完成、用户暂停/清除、
+  预算耗尽、额度用尽、轮次出错。每一次续跑都是一条普通 run，仍受「每会话至多一个活跃 run」约束。
+- 本仓**没有会话分叉**，因此 codex 的「fork 复制目标」不适用。
+
+### 与 codex 的差异（宿主差异，不是语义削减）
+
+- codex 把目标正文作为结构化附加上下文注入；本仓没有那条通道，改成随续跑提示下发
+  `<objective>` 块（它是用户数据，不是更高优先级的指令）。
+- codex 里 `Esc` 只中断当前轮、续跑立刻再来；本仓的停止按钮是用户唯一能停下任务的入口，
+  因此点停止 = 暂停目标。
+- 权限/审批、沙箱等 codex 侧机制不在本移植范围内（见 `docs/DESIGN-codex-parity.md`）。
+
+---
+
+## 5. 规则系统（Rules）
+
+工作区规则自动载入并注入系统提示词，**每次运行时即时读取**，文件改动自动反映到下一轮。
+
+### 5.1 规则来源（按固定顺序）
+
+| 来源 | 说明 |
+| --- | --- |
+| `<工作区>/AGENTS.md` | 社区通用的 agent 指令约定文件，存在即载入（恒全量、不解析 frontmatter） |
+| `<数据目录>/rules/` | **全局层规则**（`paths::rules_dir`）：与工作区规则同一套 frontmatter，本机所有工作区共用 |
+| `<工作区>/.coder/rules/` | 递归收集（深度上限 `MAX_RULE_DEPTH` = 4）全部 `*.md`，按相对路径排序；非 `.md` 扩展名与 `.` 开头的隐藏项忽略 |
+
+**层叠（同名时更具体的一层胜出，不会两份并存）**：内置 < 全局 < 工作区。<br>
+实现分两处：收集期由 `rules::read_rule_dir` 用工作区那份**替换**同名全局那条（位置留在原处）；
+渲染期由 `rules::render_for_prompt` 丢掉与任一自定义规则同名的内置规则。
+两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
+
+`AGENTS.md` 与其它规则的三点不同：**恒全量**（不解析 frontmatter、不参与四档机制）、
+**读在最前**（不会被 `MAX_RULE_COUNT` 挤掉）、
+**不进四档判定**（没有 `alwaysApply` 也不影响它全文在场）。
+
+### 5.2 防失控参数（rules/mod.rs 常量）
+
+| 常量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MAX_RULE_COUNT` | 50 | 规则条数上限（防目录爆炸；**正文长度不设上限**） |
+| `MAX_RULE_DEPTH` | 4 | 规则目录递归深度上限 |
+| `MAX_RULE_DESC_CHARS` | 120 | 规则介绍（`description` / 正文首行）字符上限 |
+| `PREVIEW_CHARS` | 200 | `GET /api/rules` 每条规则的预览字符数 |
+| `db::MAX_TOUCHED_ARGS` | 50 | `globs` 判定回溯的工具消息条数上限 |
+
+**规则正文不设长度上限**：作者写多少就注入多少，长度只影响 token 账单。旧实现有两档字节
+闸（单条 `PER_RULE_MAX_BYTES` = 64 KiB 截断、全部规则合计 `TOTAL_MAX_BYTES` = 256 KiB 后
+忽略后续文件），已按要求整族删除——因此 `/api/rules` 也不再返回 `truncated` 字段。
+
+读取失败 / 二进制文件（含 NUL）自动跳过并记录 warn 日志，绝不阻塞任务执行。
+记忆库的上限（条数 / 名称 / 描述）自成一表，见 §5.6。
+解码与 `agents` / 规则同一口径（支持 BOM / UTF-16 / GBK），因此中文 Windows 上另存成
+ANSI/GBK 的规则文件不会被静默丢弃。
+
+### 5.3 查询 API
+
+```powershell
+# 直接指定工作目录，或传 session_id 反查
+curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
+# → {"cwd":"...","rules":[{"name":"AGENTS.md","description":"","apply":"always",
+#      "alwaysApply":true,"globs":[],"layer":"工作区","source":"...","bytes":46,"preview":"..."}],
+#    "builtin":[{"name":"工程事实","description":"...","apply":"always","alwaysApply":true,"globs":[],"bytes":...}]}
+```
+
+`apply` 是**生效档位**的机读值（`always` / `glob` / `description` / `manual`），
+与前端徽标文案一一对应（见 §5.4）。`globs` 是已拆好的模式数组，`layer` 是 `内置` / `全局` / `工作区`。
+
+前端入口：「⚙ 设置 → 📋 工具与能力」分区的「项目规则（当前工作区）」一节（打开任务会话后可见）。
+
+## 5.5 命令（Commands）：人机双入口的流程指引
+
+命令 = 「当前任务按什么流程推进」的可按需加载指引（你自己写的流程）。
+它与**技能**是两件事，别混：
+
+| | 技能（§5 同层的 `skills`） | 命令（本节） |
+|---|---|---|
+| 回答 | **怎么做**某件领域工作（frida 动态分析、PAKE 打包…） | **按什么流程推进**当前任务（用户自建流程） |
+| 来源 | **只有磁盘**（不内置任何技能） | **只有磁盘**（全局 + 项目级两层） |
+| 触发 | 模型自行 `use_skill`；用户 `/技能名` | 模型按 **`when` 触发条件自行路由**；用户 `/命令名` |
+
+**两个入口共用一份定义**，不存在「两处各写一遍」：
+
+- **模型入口（主要）**：首轮上下文里的「可用命令」段会逐条列出**触发条件**，模型对照用户的话自行路由，
+  命中就调 `use_command(name=命令名)` 把指引读进来，再按指引推进——**用户无需输入任何斜杠命令**。
+  例：用户说「我想添加一个导出功能」→ 命中某条自建命令的触发条件 → 模型先读它再开工。
+- **人的入口**：输入区打 `/` 会列出全部命令（分组「流程命令」），选中即插入 `/命令名 `；发送时该命令的
+  完整指引随消息注入（`/命令名 后面的文字` 就是任务描述）。同名时**技能优先**（你的领域技能优先于命令）。
+
+**两层叠放**（同名以后加载者为准，项目级 > 全局）：
+
+```text
+<数据目录>/commands/*.md          全局：这台机器上所有工作区共用
+<工作区>/.coder/commands/*.md     项目级（最高优先）
+```
+
+文件格式（与技能 / 规则同一套 frontmatter 解析）：
+
+```markdown
+---
+name: specify            # 缺省用文件名去扩展名
+description: 把需求写成规范  # 一行说明（清单展示用）
+when: 用户提出新功能或行为变更时…   # **触发条件**：模型据此主动路由（缺它就只能靠人打斜杠）
+---
+正文 = 给模型的操作指引（阅知全文后按它执行）
+```
+
+| 端点 | 方法 | 作用 |
+| --- | --- | --- |
+| `/api/commands` | GET | 可用命令全量（全局 + 项目级；带 `when`、`source`）。`cwd` 决定项目级那一层 |
+
+- **宿主不内置任何命令**：命令全部由用户自建（全局层或项目级）。这与技能「不内置」的取向一致——
+  宿主只提供机制（`when` 路由、双入口、层叠），不预设流程。
+- **要改某一条**：在 `.coder/commands/<同名>.md`（项目级）或 `<数据目录>/commands/<同名>.md` 写一份，
+  同名覆盖。
+- **单系统后命令恒可用**：判据唯一实现在 `commands::available`，四家消费者
+  （工具装配 / 上下文段 / `use_command` 执行 / `/命令名` 注入）共用。
+- **单条正文上限 32 KiB**，超出截断并提示用 `read_file` 读完整文件；命令名只允许 `[A-Za-z0-9-_.]`。
+
+### 5.4 规则生效方式（Cursor 四档）与目录清单
+
+规则按层叠顺序（全局 < 工作区），全部经 `rules::render_for_prompt` 进 system 模板的 `rules` 变量。
+生效方式**完全沿用 Cursor 的三字段交互表**（判定唯一实现在 `rules::Rule::apply`）：
+
+| `alwaysApply` | `description` | `globs` | 档位 | `apply` 值 | 行为 |
+| --- | --- | --- | --- | --- | --- |
+| `true` | — | — | Always | `always` | 正文每轮进 system（`globs` 与 `description` 被忽略） |
+| `false` | — | 有 | Glob | `glob` | 本轮上下文里有文件命中 `globs` 时正文进 system |
+| `false` | 有 | 无 | Description | `description` | 只列介绍行，模型按需 `read_file` 取正文 |
+| `false` | 无 | 无 | Manual | `manual` | 只列介绍行，需在消息里显式提及才用 |
+
+**`globs` 在无 IDE 的宿主上按什么匹配**：本仓没有编辑器「打开的文件」这维，
+因此用 **工具访问作为代理**——`rules` 的命中输入是**本会话内工具读写过的文件**
+（`db::tool_touched_paths`：`read_file` / `write_file` / `edit_file` 的 `path`，`edit_file` 的
+`files[].path` 也收），归一为相对工作区、正斜杠后逐个与模式比（`glob::matches`）。
+这就是「模型看过那个文件，规则就到它眼前」——与 Cursor 的编辑器上下文同语义。
+
+- **轮间生效**：命中集合在工具轮之间会变（上一轮刚读了某个文件），因此 `agent::run_exec`
+  每个轮边界比一次 `rules::body_rule_names`；变了才重渲染 system（稳态下 system 一个字节不动，
+  不击穿上游前缀缓存）。
+- **回看窗口**：只回看最近 `db::MAX_TOUCHED_ARGS`（50）条工具消息——早已退出上下文窗口的
+  文件不再算「在上下文里」。
+- **预览端点**：带 `session_id` 时用该会话的真实历史；只给 `cwd` 时无历史可查，
+  表现为 Glob 档只列介绍行（与一轮刚开头的真实行为一致）。
+- **`globs` 语义**（`tools/glob.rs`，逐条测试钉住）：`*` 不跨 `/`；`**` 跨任意层且能吞零层
+  （`src/**/*.rs` 命中 `src/main.rs`）；`?` 单字符；逗号分隔多个模式；空模式恒不命中。
+
+规则 frontmatter 字段：`name`（缺省取文件名去扩展名）、`description`（缺省取正文首行，上限
+`MAX_RULE_DESC_CHARS`）、`globs`（逗号分隔，也接 `[a, b]`）、`alwaysApply`（缺省 `false`）。
+`GET /api/rules` 每条返回 `apply` / `alwaysApply` / `globs` / **`layer`**（`内置` / `全局` / `工作区`），
+并单列 `builtin` 内置规则清单（含落盘 `path`）。**本仓 `.coder/rules/*.md` 全部标了 `alwaysApply: true`**
+（否则正文不再每轮送达）。其中 `长期维护规程.md` 是**无人评审场景**的行为门槛：改动闭环、
+架构稳定性（层间依赖方向由 `frontend/gates/archEdges.test.mjs` 守）、质量与文档同步、
+发版与数据安全。规则正文里点名的门禁都必须真实存在——`schemaVersion` / `archEdges` /
+`moduleDocs` 三道就是为「没有第二双眼睛」补的机械判据。
+
+工作区根目录清单**不进上下文文字段**：它由 `rules::collect_root_files` + `rules::render_root_files`
+取到后，在首轮注入为一次 `list_dir` 的**工具调用 + 结果** —— 模型看到的与它自己调 `list_dir`
+得到的结果**同形同源**。落库两行：`assistant`（带 `tool_calls`、`kind='workspace_files'`）+
+`tool`（结果正文），判据即该 `kind` 标记，只在会话首轮注入一次。
+工作区根**一层**条目名（目录带尾随 `/`），只给名称不给大小/时间，上限 `MAX_ROOT_ITEMS` = 200 条；
+目录不存在/不可读 → 清单为空 → 不注入（该场景另有「工作区目录不存在」段说明）。
+
+**记忆索引住在 system（§5.6），不在首轮上下文**：`rules::render_memory` 的产物进 system 模板的
+`memory` 变量（与 `rules` 并列，位置由模板定）。原首轮上下文的「工作区记忆」段**仍不得加回**——两者载体不同，
+别混（见 `.coder/rules/系统指令构建.md`）。
+
+---
+
+### 5.6 记忆库（两层）
+
+记忆 = 跨会话的**事实缓存**（适用条件 + 结论），与规则（「必须怎么做」）是两回事。
+两层按**目录归属**划分，同名条目只保留更具体的工作区层：
+
+| 层 | 目录 | 生命周期与适用范围 |
+| --- | --- | --- |
+| 工作区 | `<工作区>/.coder/memory/` | 本工作区（**会话工作区可能每会话重建**，短命草稿放这里） |
+| 全局 | `<数据目录>/memory/`（默认 `%APPDATA%\coder\memory`） | 跨会话、跨工作区（这台机器的通用事实） |
+
+模式容器层已随模式系统删除；需要跨会话稳定的事实请写全局层。
+
+**注入什么**：只注入**介绍行**（文件名 + 体积 + 描述 + 正文开头一段），正文一律按需 `read_file`
+（与规则里无 `globs` 且非 `alwaysApply` 的那两档同一思想）。因此记忆条数增长不会线性吃掉上下文预算，
+而模型仍知道「库里有什么、该读哪一个」。**装配单点**是 `rules::render_memory`。
+
+**行形态与 `<index>`（文档索引）同构**：一句导语 + 一行一份 `- 文件名（体积）：什么时候读`。
+两个索引在 system 里并排出现，读法必须一致——尤其**行首必须是文件名**，它是 `read_file` 的入参，
+可直接照抄。旧形态 `- 名称: 简介 — 摘要` 要求模型自己把名称推成文件名，推错就读不到且无提示。
+
+介绍行带**正文首段摘要**（`MAX_MEMORY_SUMMARY_CHARS` = 80 字；frontmatter `summary` 可手控）：
+只有「名称 + 一句话」时，模型为了确认内容会一次 `read_file` 五六条，读回来的大部分无关；
+80 字开头把选择成本降一个量级，同时不至于让索引自己长成正文。
+
+介绍行**按层分组**：两层并存时每组先给一次组头（`工作区记忆` / `全局记忆（<目录>）`），条目写
+「文件名（体积, 层）：描述 — 摘要」。只有一层时组头与层标签都省掉（目录在 `<memory path>` 属性里）。
+绝对路径不逐条重复（同一层的 55 条各重复一遍前缀实测占记忆段 3.5K 字符，省掉后
+5534 → 2761 字符，省 50%）；行内的文件名也不再靠「名称 + `.md`」推导（2026-10-26 实测 60 条全满足，
+但推导本身是模型侧的猜测，直接写出来零成本）。
+
+**收录范围**：只收顶层的 `*.md` / `*.txt`（跳过子目录与 `.` 开头的隐藏文件）。
+名称取 frontmatter `name`（缺省用文件名去扩展名），
+描述取 `description`（缺省用正文首行），摘要取 `summary`（缺省取正文首段，跳过 markdown 标题行）。
+
+**frontmatter 只有这三个键有天接收方**（`memory.rs::read_item` 是唯一解析点）：
+`name` / `description` / `summary`。**其余键一律被静默忽略**——想加字段必须先改解析器，
+否则写进去等于进黑洞。这条事实同时写进了内置文档 `coder-MECHANISM-MEMORY.md`，
+并由 `prompt_builtin::tests::记忆元数据事实与解析器一致` 双向核对（事实里点名的键必须真被读、
+解析器真读的键必须在事实里点名）。
+
+**上限**（`crates/app/src/memory.rs`）：条数 `MAX_MEMORY_ITEMS` = 60；名称 `MAX_MEMORY_NAME_CHARS` = 80；
+描述 `MAX_MEMORY_DESC_CHARS` = 120；摘要 `MAX_MEMORY_SUMMARY_CHARS` = 80。
+超上限**不是按目录遍历顺序截断**：按「层优先级 > 文件新鲜度」评分取前 60 条，再按名称排序输出
+（输出必须逐字节稳定，否则每次跑都抖一下上游前缀缓存）。
+
+**触顶前的正确做法是合并，不是继续加**：超限时被挤掉的是哪一条由「层 + mtime」决定，
+写者无从选择——也就是说「我写进去了」与「它还在索引里」是两件事，而后者没有任何告警。
+`frontend/gates/contextBudget.test.mjs` 因此盯住两件：条数（≤60）、每条都有 `description`
+（缺 description 时索引行回退到正文首行且**不剥 markdown**，`# 标题` 会连井号一起进提示词）。
+索引体量阀值（旧 ≤7500 字符）已按要求删除——容量只在**条数**上守，因为超条数会静默驱逐条目，
+而字节多只浪费 token。
+行为口径是内置契约的 `【Memory & Rule Upkeep】`：当轮验证过的事实当轮落一条、逼近上限先合并、
+「每轮必须遵守的」写规则不写记忆。
+
+二进制与读取失败逐条跳过，非 UTF-8 编码（GBK 等）经 `encoding::decode_file_bytes` 正确转码，
+绝不阻塞任务。
+
+**生效方式**：每次组装 system 时重新读取（每个 run 一次），改完**下一个 run** 生效，不必重启。
+新增一条记忆不必登记到任何清单——放一个 `*.md` 进去即出现在 `<memory path="…">` 段（正文一行一条，目录在 `path` 属性里）。
+写不写 frontmatter 都能用：不写就看正文首行当描述、首段当摘要。
+
+---
+
+## 6. 工具系统（Tools）
+
+文件与命令工具为**内置工具**（fs / shell 直接编译进主程序），无外部插件进程。
+「编译进来」不等于「随时可用」：工作区目录不存在时，宿主会强制禁用写类与命令执行
+（`pipeline.rs::Pipeline` 的**唯一**判据）。工具集不再按类型收窄。
+
+### 6.1 工具清单
+
+| 工具 | 说明 |
+| --- | --- |
+| `read_file` / `write_file` / `list_dir` | 文件读写与目录浏览（相对路径基于会话 cwd，绝对路径直接使用）；`read_file` 可选 `start_line` / `end_line`（1 起、双端包含）只取某几行，**读大文件的中段不需要走 shell**。无行范围时按字节上限（256 KiB）截断并给出续读的 `start_line`：截断点落在行中间时，续读从**那一行**重新开始并声明该行不完整（否则余下半行永久丢失）。**能力边界**：`start_line`/`end_line` 是行号，**切不动超长单行**——一行本身超过 256 KiB 时给出该行开头并标明「已达本次字节上限、后面还有未读出的部分」（列范围不受这个上限约束，见 `search_code`）；不会把「装不下」说成「这一行是空的」 | `edit_file` | 定点编辑（增强编辑引擎）：按上下文替换/插入，失败时报出相似片段位置。**歧义一律拒改**：`old_string` 命中多处而未给 `replace_all` / `occurrence` 时返回失败并报出「出现 N 次」；`replace_all=true` 替换**全部**命中（不是只改第一处）；`occurrence` 从 1 起，**`0` 与负数报错**（不静默读成「要求唯一」） |报成 os error 5 / 267） |
+| `edit_file` | 定点编辑（增强编辑引擎）：按上下文替换/插入，失败时报出相似片段位置 |
+| `search_code` | 按内容搜索工作目录（**字面子串**，非正则）：`文件:行号: 内容`；`patterns` 可给多个子串取**或**（取代 `a|b` 正则写法），`context` 可附带命中行前后各 N 行（0-20；**负数报错**，不静默当 0——那会把「要上下文」反转成「不要」）；自动跳过 .git / target / node_modules 等噪声目录与二进制文件；结果默认 100 条、最多扫描 4000 个文件 |
+| `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止、stdin 支持、输出头尾截断 + 全量落盘、**剥除 ANSI 颜色转义**（命令输出里的控制序列不会进结果、不会落库）、可选 **`description`**（一句话说明，显示在命令卡折叠态替代命令原文；完整命令点开仍逐字可见）。`run_background` 同样支持 `description` |
+| `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id |
+| `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止。`get_task_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
+| `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
+| `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status}]` 整份替换上一份；`status` 取 `pending` / `in_progress` / `completed` / `cancelled`，同刻只允许一个 `in_progress`）。多步任务先建清单再动手，每完成一项就更新；一步就能办完的事不建 |
+| `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。`summary` 与 `status` 都在**外层**（`{summary, status, report: {blocks[]}}`，见 §6.4.1），渲染成一张**结论卡**显示在对话末尾（见 §6.4）；同一轮的正文会被折叠成一行「过程叙述」（可展开，库里两份都留） |
+| `use_skill` / `use_command` | `use_skill` 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段；`use_command` 加载命令指引，清单见上下文的「可用命令」段 |
+| `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
+| `get_goal` / `create_goal` / `update_goal` | 持久目标的读写（见 §2.15）：`get_goal` 只读；`create_goal` 只在用户/系统**显式要求**时新建，已有未完成目标时失败；`update_goal` 只能标记 `complete` / `blocked` / `paused`（`paused` 必须来自用户明确要求），恢复与预算状态由用户或宿主控制。三个工具在 `goal_enabled` 关闭时**完全不下发** |
+
+以上即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
+`use_command` / `mcp_reconnect` / `todo_write` / `finish_task` 是**条件性内置工具**，
+由 `tool_assembly::append_conditional_defs` 与其余工具走同一条装配流水线；
+其中 `todo_write` / `finish_task` 是**协议工具**。目标工具同样条件性追加，
+判据是 `goal::enabled`（`tool_assembly::append_goal_defs`）。
+
+### 6.2 查询 API
+
+```powershell
+curl "http://127.0.0.1:7610/api/tools"
+# → {"builtin":true,"tools":[{"name":"read_file",...}],"mcp_tools":[...],"plugin_tools":[...]}
+```
+
+`mcp_tools` 为已连接 MCP server 的工具（`mcp__<server>__<tool>`），`plugin_tools` 为已连接 HTTP 插件的工具
+（`ex__<plugin>__<tool>`）。前端入口：「⚙ 设置 → 📋 工具与能力」分区
+（工具按来源分为内置 / MCP / 插件三组，与技能 / 项目规则同页，各节默认折叠）。
+后台任务仅存于内存，主进程重启后丢失。
+
+### 6.3 用户提问（`ask_user_question`）
+
+模型可以**阻塞式**向用户提 1-4 个选择题，把用户的选择当作工具结果拿到后再继续。
+与「在正文里发问」的区别是后者**不阻塞**——正文发问时模型会按自己的假设继续往下做，
+用户看到问题时改动已经落地了。实现见 `crates/app/src/ask.rs`。
+
+- **参数**：`questions`（1-4 个）；每项 `{ question, header(≤16 字符), options(2-4 个), multiSelect? }`；
+  每个选项 `{ label(≤60 字符), description, preview? }`（`preview` 是选中时展示的 Markdown，仅单选有效）。
+- **校验在代码里做**（不假定 provider 会执行 JSON Schema 的 `maxLength` / `minItems`）：问题数、选项数、
+  各字段长度、重复问题、重复选项名，以及**保留选项名** `其他（自行输入）`——那一行由宿主自动追加，
+  模型自己写同名选项会被拒，并收到一句可读的报错（含该怎么改）。
+- **等待上限可配置**（默认 1800 秒 = 30 分钟）：设置页「通用」分区可改，设置键
+  `ask_timeout_secs`（范围 10–86400 秒）。超时后本次提问作废，模型收到一份**可执行**的说明
+  （按自己的判断继续、把假设写进交付说明），不会被诱导重试同一问题。
+  （跨会话唤醒轮曾用更短的 120 秒上限；该子系统已移除，现在只有这一个上限。）
+- **挂起数上限 64**（`ask::MAX_PENDING_ASKS`）：达到上限时拒绝新提问而**不驱逐**旧提问
+  （驱逐会让那条工具调用永远等不到回答）。挂起数在 `GET /api/health` 的 `ask.pending` 可观测。
+- **进程重启会丢掉挂起中的提问**（注册表只在内存里，与工具调用同寿）：恢复任务时该调用以「结果缺失」占位继续，
+  模型通常会重新提问。
+
+**回答端点**（前端卡片提交用；也是唤醒阻塞中工具调用的唯一入口）：
+
+```powershell
+curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: application/json" -d '{
+  "call_id": "<工具行事件里的 call_id>",
+  "cancelled": false,
+  "note": "顺手把文档也更新一下",
+  "answers": [{"question_index": 0, "selected": ["Bearer"], "custom": ""}]
+}'
+# 202 已投递；400 载荷不合法（越界索引 / 未知选项 / 单选多投）；404 任务不存在；
+# 409 该 call_id 没有挂起的提问（已回答 / 已超时 / 任务已取消 / 服务重启过）
+```
+
+载荷与后端 `ask::Submission` 同形。校验失败**不投递**（一份对不上问题的答案会让模型拿到无法对应的东西），
+且条目在投递成功前不会被摘掉——因此「改对之后用同一个 `call_id` 再提交」一定能送到。
+
+前端：卡片 `frontend/src/features/thread/AskCard.tsx`，数据层 `frontend/src/features/thread/askModel.ts`（保留行标签与后端
+`ask::CUSTOM_LABEL` 逐字一致，两侧各有测试钉住）。
+
+### 6.4 任务结论卡（`finish_task`）
+
+**结论只应出现一次。** `summary` 是一句话结论，`report.blocks` 是**按顺序渲染的块列表**，
+两者一起渲染成一张**结论卡**（`frontend/src/features/thread/FinishCard.tsx`）放在对话末尾；
+同一轮模型写出的正文会被折叠成一行「过程叙述」，点击可展开。
+
+- 为什么这么定：实测（2026-10-08，本机 7 次结束任务）有 **6 次**同轮正文与 `summary` 都非空、
+  各 1200~2500 字、**措辞不同**——界面上因此是「正文气泡 + 工具行摘要 + 工具详情」三份结论。
+  收敛不改库：两份都照常落库（审计事实），只改渲染。
+- 折叠对**两条渲染路径**都生效：本轮实时（UI blocks）与刷新后（`messages`）。
+  只折叠一条会重演「实时看到的与刷新后不一致」。
+- 成功的 `finish_task` 不再渲染工具行（结论就是那张卡）；**失败/未收尾**的调用照常渲染成
+  普通工具行，让用户看见它没成功。判据是结果里的 `ok:true` **且** `finished:true`，
+  与后端 `agent::last_finish_summary` 同口径。
+#### 6.4.1 块列表（v3，2026-10-28）
+
+报告形状**只有一种**：`{summary, status, report: {blocks[]}}`——
+`summary` 与 `status` 都在**外层**（2026-11 起，`status` 不再埋进 `report`），`report` 只装块列表。
+`summary` 是纯文本一句话（**不限字数**：宿主不截断，见下方「内容不截断」），
+`status` 取 `done` / `partial` / `blocked`。
+
+> 模型把 `status` 写进 `report` 里的旧习惯仍然能救（`finish::take_status` 提到外层），
+> 但两处不一致会报错而不是静默二选一；**完全没写**仍是必填错误。
+> `SHAPE_HINT` 是描述与报错共用的唯一一份可照抄形状。
+
+`blocks` **顺序即渲染顺序**（前后端都不排序），块数不设上限。每块的 `t` 是渲染器名：
+
+| `t` | 字段 | 渲染成 |
+| --- | --- | --- |
+| `text` | `v` | 一段正文（行内 `code` 与**粗体**生效） |
+| `list` | `title?`, `items[]`（字符串） | 条目列表 |
+| `checks` | `title?`, `items[]`（`{label, value?, ok?}`） | 带 ✓ / ✗ / · 标记的检查项 |
+| `files` | `title?`, `items[]`（`{path, line?, add?, del?}`） | 改动文件 + 增删行数；`path:line` 可点，点开是该行的**预览窗口**（`FilePeek`） |
+| `kv` | `title?`, `items[]`（`{k, v}` 或两元素数组） | 键值两列（读数/指标） |
+| `table` | `title?`, `head[]`, `rows[][]` | 表格（列数按 `head` 对齐） |
+| `code` | `title?`, `lang?`, `v` | 命令输出/代码块（保留换行，限高滚动） |
+| `md` | `title?`, `v` | Markdown **正文**（不折叠；`title` 渲成小节标题，省略则直接是正文） |
+| `note` | `tone?`（`info`/`ok`/`warn`/`err`）, `v` | 左侧色条的提示条 |
+
+行内 Markdown（`**粗体**` / `` `code` ``）在**所有「一句话」位置**生效：段落、`list` 条目、
+`checks` 的 `value`、`kv` 的值、`table` 的单元格。早先只有 list 条目走渲染，于是同一份报告里
+`kv` 露星号、表格露反引号——看着像坏了。块级 Markdown（`note` / `md`）走完整 `renderMarkdown`。
+
+**`path:line` 点开的是预览窗口**：`GET /api/file?session_id=&path=&line=`
+（`crates/app/src/routes/files.rs::preview_file`，前端 `features/thread/FilePeek.tsx`）。
+只读**该会话工作区内**的文件（`..` 与软链逃逸 400）；只返回目标行前后各 40/120 行的窗口，
+行号是原文**绝对行号**（不是数组下标）；二进制 / 不存在 / 会话失效分别报错，
+不返回空内容冒充「文件是空的」。
+
+**内容不截断（2026-11）**：结论卡的任何内容（`summary`、块标题、条目、单元格、
+`text`/`note`/`md`/`code` 正文）**一律原样落地**——宿主不设字数、条数、块数或列数上限，
+也不在体积超限时丢块。字节层面的上限（`crates/app/src/agent/tool_names.rs` 的
+`cap_tool_result_text`）同样对 `finish_task` 放行。
+
+- **为什么连字节上限也要豁免**：它切的是结果 JSON 字符串，被切一半的 JSON 前端解析不出结论形状，
+  卡片会**静默消失**、退回一行普通工具结果——用户看到的是「模型没交付结论」，而它其实交付了。
+- **为什么取消旧的体积上限**：那套上限（summary 120 字、块 12、条目 20、条 200 字、
+  `text`/`note` 2000 字、`md`/`code` 4000 字、表 8 列、整份 6000 字）曾把一段 314 字的完整说明
+  切在句子中间，而那份 report 序列化后才 2567 字——**没换来任何体积保护，只丢了内容**，
+  用户看到的是「结论说到一半没了」。体积改由模型自己的 `max_tokens` 与上下文压缩兜底。
+- **历史卡片不篡改**：库里已存的旧结果仍带 `truncated` 字段，前端读到 `true` 会给**那张旧卡**
+  挂「已截断」徽标——那是它的真实历史。新卡不再输出这个键。
+
+**为什么是块列表而不是固定分节**（v2 的五个抽屉 `did/check/files/gap/next`）：实测本机
+5 张真实卡片里，同一张出现了两个 `k:"did"`（模型想分两组，只能靠 `title` 硬凑）、
+`files` 撑到 18/20 条、表格与命令输出只能塞进 `check.value` 当字符串。
+块列表把「组合哪些块、按什么顺序」交给模型，把「每种块长什么样」留给前端。
+
+**模型写错时的三种容错**（都不会让任务卡住）：
+
+| 情形 | 处理 |
+| --- | --- |
+| 未知 `t`（如 `chart`） | 不报错，原样保留 `v`/`items`，前端降级渲染并标「未识别的块」 |
+| 条目写成了近似形态（`{v:"…"}` 当 list 条目、字符串当 checks 项、两元素数组当 kv） | 归一成目标形状（比整条丢掉更接近模型本意） |
+| 空块（`items: []` / 空 `v`） | 整块丢弃（留一个空标题比不留更难看） |
+
+**旧形状是明确拒绝，不是静默忽略**：`report.sections` 与顶层 `report.md` 会返回
+`ok:false` 并给出「改用 `blocks`」的改写指引。静默忽略最糟——模型以为写对了，
+用户看到一张只有 `summary` 一行的空卡。
+
+**顶层 `blocks` 同属「明确拒绝」**（`finish::reject_floating_blocks`）：`report:{}` 合法、
+`blocks` 又可缺省，所以它曾被静默丢弃——调用“成功”却产出一张零块卡，用户只看到一行
+`summary`，而模型以为交付了完整结论（丢的是**正文本身**，不是少看几行）。两处都写且不一致
+同样报错，只有**完全一致**才接受（模型重复写了一遍，内容没丢）。
+
+#### 6.4.2 不做旧格式兼容（2026-10-28 操作者要求）
+
+结论卡**只认一种形状**：`report.blocks` 是不是数组。
+
+- 数组 → 按块渲染；
+- 否则（v2 的 `sections`、v1 的 HTML 串、完全没有 `report`）→ 只显示 `summary` 一行
+  加一句「旧版结论卡，只显示结论摘要」。
+
+历史数据**不迁移**：迁移脚本要改写线上 `messages.tool_result`，
+风险高于收益，而旧卡原本也只显示纯文本摘要。因此 `frontend-legacy/` 里那套
+HTML 结论卡渲染器（旧树，已删除——现行结论卡是结构化 JSON 渲染）
+**只服务于已废弃的旧树**，新树不再引用。
+
+#### 6.4.3 前后端清单必须一致（静默失效点）
+
+`finish::BLOCK_TYPES`（模型能写哪些 `t`）与 `FinishCard.tsx::BLOCK_RENDERERS`
+（哪些 `t` 有渲染器）由 `frontend/gates/finishBlockContract.test.mjs` 逐字比对。
+漂移的症状是**静默的**：后端多一种 → 界面上出现「未识别的块」；前端多一种 →
+那个渲染器永远用不上。同一门禁还核对工具 description 里列全了所有块类型
+（模型只读 description，漏一种就永远收不到那一种）。
+
+## 7. MCP 与工具插件（外部工具）
+
+coder 支持两类外部工具来源，**互相独立**：
+
+| | MCP | HTTP 插件 |
+| --- | --- | --- |
+| 协议 | JSON-RPC 双工（stdio / streamable HTTP） | 纯 REST 三端点 |
+| 实现 | `mcp/mod.rs` | `plugins/mod.rs` |
+| 配置 | `<数据目录>/mcp.json` + `<工作区>/.coder/mcp.json` | `<数据目录>/plugins.json` |
+| 工具全名 | `mcp__<server>__<tool>` | `ex__<plugin>__<tool>` |
+| 语言限制 | 需 MCP SDK | **任何语言**（只要能起 HTTP 服务） |
+| **能否使用** | 连接由 `mcp.json` 决定；连接成功后主 agent 可直接使用 | 连接由 `plugins.json` 的 `enabled` 决定 |
+
+### 7.1 MCP server 配置
+
+MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<会话 cwd>/.coder/mcp.json`。
+项目级同名 server **覆盖**全局同名条目（与规则一致的「项目优先、全局兜底」口径）。
+
+**项目级按会话 cwd 解析**（与规则 / 记忆 / 技能同一口径）：两个不同目录的会话在同一进程里
+各自读自己的 `.coder/mcp.json`，互不干扰。`CODER_PROJECT_DIR` 已不参与任何解析。
+两个根不要混用：会话 cwd 与「工具子进程 CWD」（由调用方指定）不是一回事。
+
+内存里的项目层是一张**根注册表**：某个会话的工作区第一次被用到时登记，之后全局文件 + 每个
+已登记根的项目文件各自做指纹热重载；不再被引用的根（不在「有活跃任务的会话 cwd ∪ 置顶工作区」
+里且空闲超过 10 分钟）会被回收，总数据另有 `MAX_PROJECT_ROOTS`(8) 上限——**不随历史会话数增长**。
+全局条目只有一条连接，跨会话共享（不按会话复制）。
+
+格式兼容 pi / Claude Desktop 的 `mcp.json`：
+
+```json
+{
+  "mcpServers": {
+    "ahk":    { "command": "node", "args": ["server.js"], "env": { "K": "V" }, "lifecycle": "lazy",
+                "whenUse": "需要写 / 检查 AutoHotkey 脚本时" },
+    "github": { "url": "https://api.githubcopilot.com/mcp/", "headers": { "Authorization": "Bearer x" } }
+  }
+}
+```
+
+字段闭集（**只认这些，多写的键被静默忽略**）：`command` 与 `url` 二选一（stdio / streamable HTTP）、
+`args`（仅 stdio）、`env`（仅 stdio，追加到子进程环境）、`headers`（仅 HTTP，每个请求发送）、
+`enabled`（默认 true；false 的 server 既不连接也不暴露工具）、
+`lifecycle`（`eager` 默认，启动连接 / `lazy` **按需**——不自动连接，工具也不预先下发，见下）、
+`requestTimeoutMs`（**同时**作用于连接与工具调用；缺省回落 30s 连接 / 60s 调用）、
+`whenUse`（可选字符串，一句话说明「什么时候该连接这个 server」；**只影响展示**——下发给模型的提示与
+设置页卡片，不参与连接决策，见下）。
+
+**`lifecycle: "lazy"` = 按需加载**（2026-10-11 改语义）。工具 schema 只有在 server **连接之后**
+才可能下发（必须先握手 + `tools/list` 才知道它有什么工具），因此 lazy 的 server 在任务开始时
+**也不连接**，其工具不进请求。模型从首轮上下文的「可按需加载的 MCP 服务器」段得知清单，
+调用 `mcp_reconnect(server="名称")` 连接；连接成功后该 server 的工具从**下一个工具轮**起进入
+可用工具列表（同一次 run 内即生效，靠 `McpManager::revision` 驱动每轮的能力边界比较）。
+断开或禁用后，工具从下一个工具轮起消失。
+
+为什么需要这一档：MCP 工具的 schema 是**每个请求固定注入**的上下文开销。实测本机 5 个 server
+（IDA / 逆向工具链 / 浏览器自动化等）共 394 个工具、约 63 万字节 schema ≈ **21 万 token/请求**，
+而多数任务一个都用不到。改前 `lazy` 的语义是「首个任务前连接」——与 `eager` 的实际差别只剩
+晚连几秒，工具一样全量注入。`mcp_reconnect(server="*")` 只重连**当前已连接**的 server，
+不会把未连接的也一并加载（那正是这条设计要避免的）。
+
+**`whenUse` = 给模型的「选型依据」**（2026-10-13 新增）。工具 schema 不在场时，`- 名称（传输）` 说明不了
+「这个任务要不要连它」——写上 `whenUse` 后，首轮上下文段的条目变成 `- 名称（传输）：<提示原文>`，
+段首也点明这句话是适用场景。设置页 MCP 卡片同时显示这一行（单行省略，悬停看全文），因此
+**字段名拼错时能当场发现**（多写的键被静默忽略，没有别的地方会报错）。未配置 / 空串 / 纯空白 = 未配置
+（不留空尾巴）；进上下文前会折叠空白（换行不会撑坏列表）并按 200 字符截断（`mcp::MAX_WHEN_USE_CHARS`）。
+它**不影响**连接、超时与生命周期；改它经 5 秒热重载生效，但只对**新会话**可见（上下文段按会话一次性注入）。
+
+**`requestTimeoutMs: 0` = 不限时**（2026-10-11 新增）。为什么不只是「配一个大数」：有真实耗时的
+MCP 工具（浏览器抓取、IDA 批量分析、跑长测试），任何有限上限都会掐断正在正常干活的调用，
+而大数只是把问题推后、不表达意图。三个取值语义不同，不要混：**未配置** → 回落默认值；
+**正数** → 用它；**`0`** → 全程不套超时。改动前 `0` 会被当成 0 毫秒（近乎必失败），没有「不限时」这一档；
+连接超时 / 工具列表拉取 / 工具调用三处共用 `mcp::run_with_timeout`（单一实现，避免漏改一处）。
+
+> `idleTimeout` 仅为兼容旧配置保留在结构体里，**当前实现不生效**（`#[allow(dead_code)]`），
+> 不要依赖它做空闲回收。
+
+任一 server 连接失败只标记 `failed` 并记录原因，**不阻塞启动、不影响其它 server 与内置工具**；
+每轮任务开始（`ensure_eager_connected`）只对未连接的 **eager** server 重试——`lazy` 是按需的，
+不自动连接也不自动重试（见 §7.1）。排查一律先看 `GET /api/mcp/servers` 的
+`status` 与 `error`，不要凭日志猜。字段级契约的权威在 `.coder/rules/mcp配置字段.md`。
+
+**热重载（文件监测）**：进程每 5 秒检查全局文件与**每个已登记工作区根**的项目文件指纹
+（存在性 + mtime + 大小），任一变化即重读并**差量对账**（新增 / 变更 / 移除 / 不变四类分别处理，
+未变条目保留现有连接、不重连；未变化的根一个连接都不动）。
+因此外部新增、编辑或**恢复**（误删后找回）`mcp.json` 后无需重启进程即可生效；
+删掉某个 server 即断其连接并从工具列表移除；删掉项目文件则**回落全局同名条目**。
+手动触发用 `POST /api/mcp/reload`（可带 `cwd`，不带时重载全局层 + 全部已登记根）。
+
+### 7.2 HTTP 插件配置
+
+```json
+{
+  "plugins": [
+    { "name": "github", "url": "http://127.0.0.1:1234", "vars": { "token": "ghp_xxx" } }
+  ]
+}
+```
+
+插件需实现三端点 REST 契约（`GET /manifest` + `POST /tools/<tool>/invoke`，`GET /health` 可选且
+coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，并追加保留字段 `_coder`
+（`{session_id, cwd, vars}`）；向后兼容仍发送请求头 `X-Coder-Session-Id` / `X-Coder-Cwd`，
+**旧的 `X-Coder-Var-<key>` 变量头已移除**，新插件一律从 `_coder.vars` 读变量。
+**完整契约见 [`docs/PLUGIN-API.md`](./PLUGIN-API.md)**。动态工具快照、MCP/插件生命周期与缓存边界见 [`docs/DESIGN-dynamic-mcp-plugin-lifecycle.md`](./DESIGN-dynamic-mcp-plugin-lifecycle.md)。
+
+### 7.3 管理 API
+
+| 端点 | 方法 | 说明 |
+| --- | --- | --- |
+| `/api/mcp/servers` | GET | MCP server 列表与状态（含全局配置路径 + **当前工作区**的项目配置路径）；每项带 `whenUse`（未配置为空串）与 `configRoot`（项目条目归属的工作区，全局条目为 `null`）。带 `?cwd=` / `?session_id=` 时只看该工作区的视图，不带时只列全局层 |
+| `/api/mcp/reload` | POST | 手动重载 MCP 配置（重读全局与该工作区的项目文件并对账，返回变更摘要）；不带 `cwd` 时重载全局 + 全部已登记根 |
+| `/api/mcp/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | MCP 重连 / 断开 / 启停（启停写回**该条目自己那份文件**：全局条目写全局，项目条目写**它所属工作区**的项目配置）；三个端点都接受 `?cwd=` |
+| `/api/plugins/servers` | GET | 插件列表与状态（只回 vars 键名，不回值） |
+| `/api/plugins/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | 插件重连 / 断开 / 启停（启停写回 plugins.json） |
+
+前端入口：「设置 → MCP 服务器」与「设置 → 工具插件」两个分区（插件卡片可增删改、启停、重连，
+写回 `plugins.json`；详见 `docs/PLUGIN-API.md` §6）。
+
+---
+## 8. 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
+| `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/` 均在此） |
+
+`CODER_PROJECT_DIR` **已移除**：项目级配置（含 `mcp.json`）一律按会话 cwd 解析。
+「一个按项目的配置在启动时加载成单例，它实际上就是全局级」——正是这条修掉的缺陷。
+
+### 8.1 数据目录布局
+
+所有可变配置与数据统一位于**全局配置目录**（默认 `C:\Users\<用户>\AppData\Roaming\coder`）：
+
+```text
+<数据目录>/data.db      SQLite（会话 / 消息 / 任务 / 设置）
+<数据目录>/mcp.json     MCP server 全局配置
+<数据目录>/plugins.json HTTP 工具插件配置
+<数据目录>/skills/      全局技能目录（每个技能一个子目录，含 SKILL.md）
+```
+
+#### 数据库升级：就地迁移，用户数据永不因版本号丢失
+
+`data.db` 里带 `PRAGMA user_version`，进程启动时与代码里的 `SCHEMA_VERSION` 比较，分流三条：
+
+- **相同** → 直接使用；
+- **全新安装**（版本 0 且库里一张表都没有）→ 建表，不落快照；
+- **版本不同、库能被 SQLite 正常打开、且已有数据** → **留一份快照后就地升级**。
+
+「就地升级」意味着 `db/schema.rs` 的 `MIGRATIONS` 版本链逐级跑迁移函数：
+
+| 表类别 | 表 | 升级策略 |
+| --- | --- | --- |
+| **用户数据** | `sessions` / `messages` / `settings` / `compactions` / `session_todos` | 只 `ALTER TABLE ADD COLUMN` 补缺列，**永不删行** |
+| **派生/瞬时** | `runs` / `run_events` / `run_inputs` / `run_queue` / `session_messages` | 列结构不符时整表重建 |
+
+快照是 `data.db.pre-upgrade-<时间戳>`（`VACUUM INTO` 产出的单文件一致快照），
+**按数量不回收**——它是回滚点，不是可丢弃的缓存。
+
+- **文件不是 SQLite、或库被独占锁住** → **拒绝启动并保留原文件**，日志里打
+  `读取 PRAGMA user_version 失败…已保留原文件、拒绝启动`。这类"读不出来"绝不能当成
+  "版本号不同"——那是不可逆的删库。
+
+新增 schema 变更时的做法：`SCHEMA_VERSION += 1`，在 `MIGRATIONS` 里登记一步迁移函数，
+并在版本历史注释里记一行原因。`frontend/gates/schemaVersion.test.mjs` 守这两条
+（改了 DDL 必须升版本号；升了版本号必须登记迁移）。
+
+项目级配置（优先级高于同名全局配置）位于**会话 cwd** 下的 `.coder/`——`mcp.json` / `rules/` /
+`memory/` / `skills/` 全部同一口径（不再有「项目根」这个独立概念）：
+
+```text
+<工作区>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局，自动监测热重载）
+<工作区>/.coder/rules/            项目级规则（递归收 `*.md`）
+<工作区>/.coder/memory/           工作区记忆
+<工作区>/.coder/skills/           项目级技能（同名覆盖全局那份）
+<工作区>/.pi/skills/             兼容的项目级技能目录
+```
+
+解析优先级：`CODER_DATA_DIR` 环境变量（非空即用，最高优先）→ 平台默认：Windows `%APPDATA%\coder`（Roaming，`APPDATA` 缺失时回落 `~/.coder`）/ 类 Unix `$XDG_DATA_HOME/coder`（未设置则 `~/.local/share/coder`）。
+
+> 系统指令固定文案是 `crates/app/src/prompt_builtin.rs` 的常量（见 §1.4.1）。
+> 技能（Skills）分三层，顺序即优先级：`<工作区>/.coder/skills` → `<工作区>/.pi/skills` →
+> 全局（`<数据目录>/skills`，或 `skills_dir` 覆盖）。同名技能以更具体那一层为准；`.coder/system.md`
+> 与 `.pi/system.md` 的「只读前者」**不适用于技能**——技能是可叠加的资产，两层都参与。
+
+**一个技能 = 一个子目录 + `SKILL.md`**。frontmatter 只认三个键（其余键静默忽略，与记忆同口径）：
+
+| 键 | 作用 |
+| --- | --- |
+| `name` | 技能名（缺省用目录名）。`use_skill(name=…)` 与 `/技能名` 都按它寻址 |
+| `description` | 一行适用场景，进首轮上下文的「可用技能」清单（缺省为空，清单里只显示名字） |
+| `globs` | **可选**。逗号分隔的 glob（与规则**同一套语法、同一个拆分实现**）。本会话内工具读写过的文件命中它时，宿主替模型补一条**真实的 `use_skill` 调用对**（`assistant(tool_calls)` + 工具结果），正文由此进入上下文——就像模型自己调了 `use_skill` 一样，前端也渲染成普通工具卡 |
+
+`globs` 的命中依据与规则完全同一份（见 §5.4）：`read_file` / `write_file` / `edit_file` 的 `path`，
+归一为相对工作区后逐条比对。**每轮最多补 `skills::MAX_INJECTED_SKILLS`（3）条**——宽模式
+（`globs: **/*`）会让十来个技能的正文一次性进上下文，那不会报错、只会让每轮请求翻几倍；
+超出的技能仍列在「可用技能」清单里，模型照常能 `use_skill` 取。
+
+**判重按「整条调用对是否还在会话里」**：声明与结果两条都在 → 跳过（不重复塞正文）；
+被压缩或硬裁剪吞掉后，下次碰到同类文件会再补一次。判据在 `agent::skill_inject::already_loaded`
+——只看「调用声明还在」是不够的：压缩会成对吞消息，那会造成「模型手里没正文、宿主却认定已加载」。
+
+```markdown
+---
+name: autohotkey-v2
+description: 写 / 改 AutoHotkey v2 脚本时先读这份
+globs: **/*.ahk,**/*.ahk2
+---
+
+# 正文……
+```
+
+上例的效果：模型一旦 `read_file` 读了任何 `.ahk`，**下一轮请求里就多出一条 `use_skill`
+调用与它的结果**（轮边界会比对命中集合，整条已在上下文里就跳过）。
+`globs` 只由技能自己声明，宿主里没有「某扩展名 → 某技能」的硬编码表。
+
+它跟着「上下文里的文件」走：那份文件的取法是本会话**最近 50 条**工具消息
+（`db::MAX_TOUCHED_ARGS`），所以更早的访问掉出窗口后，技能也不会再被补——
+不想一直背着几千 token 的话，这正是它不该被无限期保留的理由。
+
+示例：
+
+```powershell
+$env:CODER_PORT = "8080"
+$env:CODER_DATA_DIR = "D:\coder-data"
+.\coder.exe
+```
+
+---
+
+## 9. 构建说明
+
+前置要求：Rust（stable，含 MSVC 工具链）、Node.js + npm（仅前端源码变更时需要）。
+
+```powershell
+# 静态门禁（退出码 = 失败步骤数，0 为全绿）
+pwsh ./check.ps1            # 见下方「门禁步骤」（gates.ps1 是唯一实现）
+pwsh ./check.ps1 -Fast      # 只跑 fmt + clippy（边写边查）
+pwsh ./check.ps1 -Backend   # 只跑 Rust 侧步骤
+pwsh ./check.ps1 -Frontend  # 只跑前端步骤
+pwsh ./check.ps1 -E2E       # 追加「端到端（真实网关）」，需本地 LLM 网关在线，故默认不跑
+
+# 开发期单独编译（不部署、不触发重启）
+#   `release` 已开增量编译（见 Cargo.toml 的 [profile.release]）：改一行后重建约 43s（原 97s），
+#   稳态空转 0.3s。注意 `lto = "thin"` 不可增量，剩下的时间基本就是它。
+cargo build -p app            # 产物: target/debug/coder.exe
+cargo build --release -p app  # 产物: target/release/coder.exe
+
+# 内层循环（最快反馈，不做全量优化）
+cargo check -p app --lib            # 类型检查，改一行约 3～6s
+cargo test  -p app --lib <filter>   # 跑筛选用例（带增量，全量 986 个用例约 12s）
+
+# 发布构建与部署：门禁 → 前端(vite) → 后端(release --workspace) → 写产物
+pwsh ./build.ps1
+pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend/dist/index.html）
+```
+
+### 门禁步骤（`gates.ps1` 是唯一实现）
+
+`check.ps1` 与 `build.ps1` 都 dot-source 同一个 `gates.ps1`，两边覆盖的步骤因此不会漂移：
+
+| 步骤 | 命令 | 守什么 |
+| --- | --- | --- |
+| rustfmt | `cargo fmt --all -- --check` | 全仓格式 |
+| clippy | `cargo clippy --workspace --all-targets -- -D warnings` | 零告警 |
+| Rust 测试（app lib） | `cargo test -p app --lib` | 单测；另钉用例数下限（`--bins` 静默跑 0 个会红） |
+| Rust 测试（mdtable） | `cargo test -p mdtable` | workspace 成员，`-p app` 覆盖不到 |
+| 前端类型检查 | `npm run typecheck`（`tsc --noEmit`） | **用了没导入 / 未声明标识符**——`vite build` 只转译不查类型，这条缺了坏代码能直接上线 |
+| 前端契约 + 单测 | `npm test` | 门禁 + vitest |
+| 前端端到端 | `npm run test:e2e` | 重启窗口 → 失联横幅 → 自动收起 |
+| 前端构建 | `npm run build` | vite 产物（rust-embed 在编译期内嵌） |
+| 供应链漏洞 | `cargo audit` | 漏洞直接失败；未安装/离线按「跳过并告警」 |
+| 供应链分流判据 | `pwsh tools/audit-branch-check.ps1` | 上面那条的分档判据本身（七条真实输出） |
+| 供应链漏洞（前端） | `npm run test:audit`（在 `frontend`） | `happy-dom` 曾带 high 漏洞躺了很久而测试全绿；需官方 registry（本机镜像不实现 audit 端点），拿不到报告时 SKIP 并打印原因。**只跑 `npmAudit` 一个门禁**（`--only`），不得改回 `test:online`：后者带 `GATES_ONLINE=1` 跑全部 37 个门禁，与上一步「前端契约 + 单测」重复，且会把别处的红挂在 audit 名下 |
+
+**`build.ps1` 第一步就跑这份表（只是排除「前端构建」——它随后自己会跑一次）；任一失败即中止，
+不继续编译**。所以 `check.ps1; build.ps1` 不会把测试跑两遍。仅诊断时 `build.ps1 -NoGates` 可绕过。
+
+**`build.ps1` 在编译成功后、部署之前还跑一步「真实端到端」**（`tools/e2e/coder-e2e.mjs`）：
+用**刚落盘的这个产物** + 内置 `tools/llm-mock/` 的确定性 mock 跑完整任务链路——普通一轮、
+思考内容落库、错误注入后收尾成终态、编辑重发、重启后数据保留。放在部署**之前**是因为
+这里要验的是新产物（等看门狗替换完再验，验到的可能是另一个二进制）。
+mock 缺失时该步**跳过并告警**（环境没准备好 ≠ 代码坏了），`CODER_E2E_MOCK` 可指向别处。
+
+- **前端已内嵌**：`frontend/dist` 通过 rust-embed 编译进二进制，正常运行无需额外部署前端文件；只有前端源码变更后才需要重跑 `build.ps1`（或 `npm run build` + `cargo build`）。
+- **`build.ps1` 不覆盖 `dist/coder/coder.exe`，也不重启任何进程**：它只把
+  `target/release/coder.exe` 复制为**不被运行进程占用**的 `dist/coder/coder.exe.new`，然后验证看门狗消费产物且新进程已服务 `/api/health`（双判据；看门狗不在位或新进程起不来时如实报错，不再假装完成）。
+  真正的替换与重启由仓库外的 AutoHotkey 看门狗（`hotkey.ahk`，跑在 `AutoHotkey64.exe` 里）完成（约 2 秒内）。因此：
+  **不要手工替换/重启 `coder.exe`**（会与看门狗争抢文件造成重启竞态），也不要「先停服务再编译」。
+  细节、判据与恢复链路见 `.coder/rules/build-test.md`（权威）。
+- 启动方式（首次部署或看门狗不在位时）：`cd dist\coder; .\coder.exe`，访问 `http://127.0.0.1:7610`。
+  数据目录为全局 `%APPDATA%\coder`，与发布目录无关。
+- 前端源码改动**必须跑 `npm run typecheck`**：`vite build` 只做转译、**不做类型检查**，
+  「用了没导入」不会让它失败，只会在浏览器里抛 `ReferenceError` 并炸掉整棵 React 树。
+  这条已进 `gates.ps1`（2026-10-31 补入；此前它只是文档里的一句话，没有任何门禁在执行）。
+
+---
+
+## 10. 常用故障排查
+
+| 现象 | 排查方向 |
+| --- | --- |
+| 回复带 `[mock 模式]` | 未配置模型，见 1.2；`llm_active` 是否指向存在的模型名 |
+| 日志出现「自动压缩失败，降级为硬裁剪」 | 摘要调用失败（网络/额度），已自动降级，无需处理但建议检查模型可用性 |
+| 日志出现「强制压缩后重试」 | 触发溢出自恢复（2.3），上下文超窗口 |
+| 任务一直 running | 先看 `GET /api/health` 的 `uptime_secs`：进程刚起说明发生过重启。**任务重启后由 `recover_runs` 自动续跑**（不会停在 running）。查日志与 `GET /api/runs/:id/status` |
+| 改了 `.coder/system.md` / `.coder/append_system.md` / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）。两份 system 文件在**每轮**装配时读取，下一轮即生效；但首轮 system 已落库的部分不会改写历史。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃） |
+

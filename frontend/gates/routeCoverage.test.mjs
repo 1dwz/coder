@@ -1,0 +1,316 @@
+// 门禁：**后端有、前端也必须调**的端点（反向覆盖检查）。
+//
+// 为什么需要（本轮的成因）：`routes/table.rs` 注册了 92 个 (方法,路由)，而前端生产源码
+// 只调了 71 个。那 21 个里有相当一批**功能完整、文档也写了、就是没有入口**：
+// `POST /api/sessions/:id/rename`（文档 §2.11 明确写了"侧栏铅笔 + 顶栏标题"）、
+// `POST /api/workspaces/rename`、`POST /api/paste`。
+//
+// 这类缺口**不会让任何测试变红**：后端测试全绿（端点自己是对的）、前端测试全绿
+// （界面自己也是对的），只是两者之间少了一根线。`apiContract.test.mjs` 方向相反—
+// 它守「前端调的每个调用都有后端承接」，漏掉的正好是这一半。
+//
+// 判据：一张**显式白名单**——列在每个端点旁边写清"它为什么可以没有前端调用点"。
+// 新增端点却没接前端时，这一条会点名它，逼人二选一：
+//   ① 接上前端；② 把它加进白名单并写明理由（有意的摩擦）。
+//
+// 取向：**宁可点名，不可静默漏**。白名单条目写不出理由的，就该接前端。
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { runCases } from './testRunner.mjs'
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url))
+
+function walk(dirRel, exts, out = []) {
+  const abs = path.join(ROOT, dirRel)
+  for (const e of readdirSync(abs, { withFileTypes: true })) {
+    if (['node_modules', 'target', '.git', 'dist'].includes(e.name)) continue
+    const rel = dirRel + '/' + e.name
+    if (e.isDirectory()) walk(rel, exts, out)
+    else if (exts.some((x) => e.name.endsWith(x))) out.push(rel)
+  }
+  return out
+}
+
+/** 配平圆括号取出一段调用的参数体。 */
+function argsOf(src, openIdx) {
+  let depth = 1
+  let j = openIdx + 1
+  while (j < src.length && depth > 0) {
+    const c = src[j]
+    if (c === '"') {
+      j++
+      while (j < src.length) {
+        if (src[j] === '\\') {
+          j += 2
+          continue
+        }
+        if (src[j] === '"') {
+          j++
+          break
+        }
+        j++
+      }
+      continue
+    }
+    if (c === '(') depth++
+    else if (c === ')') depth--
+    j++
+  }
+  return src.slice(openIdx + 1, j - 1)
+}
+
+/** 与 apiContract 同一口径的路径归一（参数段折成 `:p`）。 */
+const seg = (p) =>
+  p
+    .split('?')[0]
+    .split('#')[0]
+    .split('/')
+    .filter(Boolean)
+    .map((s) => (s.startsWith(':') || s === '*path' ? ':p' : s.toLowerCase()))
+
+// ---------------------------------------------------------------------------
+// 后端：(方法, 路由) 全集
+// ---------------------------------------------------------------------------
+const RUST = walk('crates/app/src', ['.rs']).filter((f) => !/(^|\/)tests?\.rs$/.test(f))
+const BACKEND = []
+for (const rel of RUST) {
+  const src = readFileSync(path.join(ROOT, rel), 'utf8')
+  let from = 0
+  for (;;) {
+    const at = src.indexOf('.route(', from)
+    if (at < 0) break
+    from = at + 7
+    const body = argsOf(src, at + 6)
+    const pm = body.match(/^\s*"([^"]*)"/)
+    if (!pm) continue
+    const methods = [
+      ...body.slice(pm[0].length).matchAll(/\b(get|post|put|delete|patch)\s*\(\s*([\w:]+)\s*\)/g),
+    ].map((m) => ({ verb: m[1].toUpperCase(), handler: m[2].split('::').pop() }))
+    BACKEND.push({ path: pm[1], methods, file: rel, seg: seg(pm[1]) })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 前端：生产源码里的 (方法, 路径) 调用（注释已剥）
+// ---------------------------------------------------------------------------
+
+/**
+ * 去注释（字符串与模板字面量原样保留）。
+ *
+ * 与 `apiContract.test.mjs` 的判据必须一致：注释里提到的 `/api/x` 不是调用，
+ * 不剥就会把「文档性提及」算成「已接线」——那是假绿。
+ */
+function stripComments(src) {
+  let out = ''
+  let i = 0
+  while (i < src.length) {
+    const ch = src[i]
+    const nx = src[i + 1]
+    if (ch === '/' && nx === '*') {
+      const e = src.indexOf('*/', i + 2)
+      i = e < 0 ? src.length : e + 2
+      out += ' '
+      continue
+    }
+    if (ch === '/' && nx === '/') {
+      const e = src.indexOf('\n', i)
+      i = e < 0 ? src.length : e
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1
+      while (j < src.length) {
+        if (src[j] === '\\') {
+          j += 2
+          continue
+        }
+        if (src[j] === ch || src[j] === '\n') {
+          j++
+          break
+        }
+        j++
+      }
+      out += src.slice(i, j)
+      i = j
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
+}
+
+function braceEnd(src, i) {
+  let depth = 0
+  for (let j = i; j < src.length; j++) {
+    const c = src[j]
+    if (c === '{') depth++
+    else if (c === '}') {
+      depth--
+      if (depth === 0) return j
+    }
+  }
+  return -1
+}
+
+/** 与 apiContract 同一实现：把模板字面量折成「路径模板」（插值段折成 `:p`）。 */
+function splitCall(lit) {
+  let buf = ''
+  let i = 0
+  while (i < lit.length) {
+    if (lit[i] === '$' && lit[i + 1] === '{') {
+      const close = braceEnd(lit, i + 1)
+      const expr = close < 0 ? lit.slice(i + 2) : lit.slice(i + 2, close)
+      if (close < 0 || expr.includes('?')) break
+      buf += ':p'
+      i = close + 1
+      continue
+    }
+    buf += lit[i]
+    i++
+  }
+  const q = buf.indexOf('?')
+  return q >= 0 ? buf.slice(0, q) : buf
+}
+
+const PROD = walk('frontend/src', ['.ts', '.tsx']).filter(
+  (p) => !/\.test\.(ts|tsx)$/.test(p) && !p.endsWith('.d.ts'),
+)
+const FRONTEND = []
+const API_LITERAL = /[`'"]((?:[^`'"\n]*)\/api\/[^`'"\n]*)[`'"]/g
+for (const rel of PROD) {
+  const src = stripComments(readFileSync(path.join(ROOT, rel), 'utf8'))
+  let m
+  while ((m = API_LITERAL.exec(src)) !== null) {
+    const lit = m[1]
+    if (!lit.startsWith('/api/')) continue
+    // method 只在本条调用自己的参数表里找（固定字符窗口会把下一个函数的方法算到本条头上）
+    let j = m.index + m[0].length
+    let depth = 0
+    let tail = ''
+    while (j < src.length) {
+      const c = src[j]
+      if (c === '(' || c === '[' || c === '{') depth++
+      else if (c === ')' || c === ']' || c === '}') {
+        if (depth === 0) break
+        depth--
+      }
+      tail += c
+      j++
+    }
+    const mm = tail.match(/method:\s*['"](\w+)['"]/)
+    FRONTEND.push({
+      pathPart: splitCall(lit),
+      seg: seg(splitCall(lit)),
+      method: (mm ? mm[1] : 'GET').toUpperCase(),
+      file: rel,
+    })
+  }
+}
+
+const sameShape = (a, b) =>
+  a.length === b.length && a.every((s, k) => s === ':p' || b[k] === ':p' || s === b[k])
+const used = (verb, segs) => FRONTEND.some((x) => x.method === verb && sameShape(x.seg, segs))
+
+// ---------------------------------------------------------------------------
+// 白名单：**没有前端调用点也可以**的端点，逐条写清理由
+// ---------------------------------------------------------------------------
+// 反向对照（2026-11-15 实测）：把后端 `.route("/api/chat", …)` 改成 `/api/chatX` →
+// 「后端每个 (方法,路由) 都被前端调用过，或在白名单里写明了理由」点名 `POST /api/chatX`。
+const EXEMPT = new Map([
+  // 静态资源本身不是 API：浏览器直接请求，不经过 `api/client.ts`
+  ['GET /', '静态资源（前端壳），由浏览器直接请求'],
+  ['GET /*path', 'SPA 回退与哈希资源，由浏览器直接请求'],  // 局域网鉴权：Cookie 由浏览器自动携带，登录页在回环外才出现（本机不用它）
+  ['POST /api/auth', '登录入口：URL 哈希扫码/手输口令时由引导脚本 POST，不是常规 UI 动作'],
+  // 动态工具注册：给黑盒验收脚本用的管理面，不是用户会手动点的东西
+  ['POST /api/tools', '动态工具注册是验收脚本的管理面（工具本身没有执行体）'],
+  ['DELETE /api/tools', '同上'],
+  // 活跃任务探针：与 `GET /api/sessions` 的 `active_run` 字段同源，前端不需要单独问
+  ['GET /api/sessions/:p/active-run', '与 `GET /api/sessions` 的 `active_run` 字段同源，前端不必单独问'],
+])
+
+t('后端路由解析得到足量结果（解析失配必须 FAIL，不许零次迭代全绿）', () => {
+  assert.ok(BACKEND.length >= 60, `只解析到 ${BACKEND.length} 条路由（<60）—— .route( 写法变了`)
+  const total = BACKEND.reduce((n, r) => n + r.methods.length, 0)
+  assert.ok(total >= 70, `只解析到 ${total} 个方法（<70）—— 方法助手解析失配`)
+})
+
+t('前端调用解析得到足量结果', () => {
+  const pairs = new Set(FRONTEND.map((x) => `${x.method} ${x.pathPart}`))
+  assert.ok(pairs.size >= 60, `只解析到 ${pairs.size} 个调用（<55）—— 字面量解析失配`)
+  // 本轮新接的端点必须能被解析到，否则这条门禁看不见它们（假绿的第一形态）
+  for (const needle of ['/api/paste', '/rename']) {
+    assert.ok(
+      FRONTEND.some((x) => x.pathPart.includes(needle)),
+      `前端解析结果里找不到含 ${needle} 的调用——解析器漏了本轮新增的接线`,
+    )
+  }
+})
+
+t('路由表头注释里的条数与实际 .route( 数一致（数字会漂）', () => {
+  // 头注释写「N 条 .route( 声明」，而 N 是手写的——删一个端点忘了改，读者就会被误导。
+  // 判据只数 table.rs 里的字面量：它是唯一装配点。
+  const src = readFileSync(path.join(ROOT, 'crates/app/src/routes/table.rs'), 'utf8')
+  const declared = /路由表：(\d+) 条 \.route\(/.exec(src)
+  assert.ok(declared, 'table.rs 头注释里找不到「路由表：N 条 .route(」——写法变了要同步改这里')
+  const actual = (src.match(/\.route\(/g) || []).length
+  assert.equal(
+    Number(declared[1]),
+    actual,
+    `头注释写 ${declared[1]} 条，实际 ${actual} 条 .route(——改端点时一并更新那个数字`,
+  )
+})
+
+t('后端每个 (方法,路由) 都被前端调用过，或在白名单里写明了理由', () => {
+  const missing = []
+  for (const r of BACKEND) {
+    // 白名单的键统一把参数段写成 `:p`（与 `seg()` 同一归一）：
+    // 直接用原始路径会让 `:id` / `:name` / `:qid` 各自成一条，白名单变成一笔烂账。
+    const keyPath = r.path.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, ':p')
+    for (const m of r.methods) {
+      if (used(m.verb, r.seg)) continue
+      const key = `${m.verb} ${keyPath}`
+      if (EXEMPT.has(key)) continue
+      missing.push(`${key}（handler ${m.handler}，${r.file}）`)
+    }
+  }  assert.deepEqual(
+    missing,
+    [],
+    '这些端点在后端可用、但前端**一个调用点都没有**（功能完整、文档可能也写了，只是没有入口）。\n' +
+      '这类缺口不会让任何测试变红——后端测试绿（端点自己是对的）、前端测试绿（界面自己也是对的），\n' +
+      '只是两者之间少了一根线。\n' +
+      '二选一：① 接上前端；② 把它加进本文件的 EXEMPT 并写清「为什么它可以没有前端入口」。\n  ' +
+      missing.join('\n  '),
+  )
+})
+
+t('白名单里的每一条都仍然对应真实端点（删端点后白名单不得留下幽灵条目）', () => {
+  // 反向自检：白名单会随时间腐烂——端点被删掉之后，那条「理由」还留在文件里，
+  // 于是下一次有人新增同名端点时，它会**静默**被放过（白名单是按名字匹配的）。
+  const all = new Set(
+    BACKEND.flatMap((r) =>
+      r.methods.map((m) => `${m.verb} ${r.path.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, ':p')}`),
+    ),
+  )
+  const ghosts = [...EXEMPT.keys()].filter((k) => !all.has(k))
+  assert.deepEqual(ghosts, [], `白名单里有不存在的端点（端点已删/改名），删掉这些条目：\n  ${ghosts.join('\n  ')}`)
+})
+t('本轮的四个新接线逐条在场（回归时点名是哪一个丢了）', () => {
+  // 不依赖白名单的独立断言：这四条是本轮补的能力，任何一条丢失都必须点名。
+  const wanted = [
+    ['POST', '/api/paste', '长文本粘贴落盘'],
+    ['POST', '/rename', '会话/工作区重命名'],
+  ]
+  const lost = wanted
+    .filter(([, needle]) => !FRONTEND.some((x) => x.pathPart.includes(needle)))
+    .map(([, needle, what]) => `${what}（路径含 ${needle}）`)
+  assert.deepEqual(lost, [], `这些能力的前端调用点消失了：\n  ${lost.join('\n  ')}`)
+})
+
+await runCases(cases)

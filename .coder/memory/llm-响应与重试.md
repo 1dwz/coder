@@ -1,0 +1,136 @@
+---
+description: LLM 响应兼容与重试：错误分类、溢出识别与限流排除、折叠网关状态、思考回传、指令优化
+summary: 溢出识别必须排除限流（误判会永久改掉活动上下文）；「连接关闭 ≠ 上游说完了」
+---
+
+# LLM 响应兼容与重试
+
+适用条件：改 `llm/` 的响应解析 / 流式读取 / 错误分类、`agent/` 的恢复预算、
+`polish.rs`，或排查「任务莫名结束 / 正文只有一半 / 只有思考没有正文 / 上游 200 却报解析失败」时。
+
+## 正确值（别凭记忆）
+
+- **连接关闭 ≠ 上游说完了**。判据是协议层结束信号：`finish_reason` **或** `[DONE]`，**任一即可**
+  （大量网关只发其一；只看 `[DONE]` 会把正常结束误判成断流、每次请求白重试一轮）。都没有 →
+  `LlmError::Incomplete`（可重试），**不补 `Done`**。
+- **带输出的断流不能重发本轮**：前半段已逐 token 转发并落 `block_delta`（追加语义），重发会出现第二遍。
+  改为留半截 + 插续写提示，**交付物是拼接后的全文**（只交付续写那一段会让刷新后正文从中间开始）。
+- **一次调用的重试是固定阶梯** `RETRY_DELAYS_SECS = [3,5,10,60,120,300]`（表长即次数）；
+  单次等待 = `max(阶梯档位, 上游建议)` 并受封顶（否则「停止」要等上游给多久）。
+- **上游建议来自四个头 + body**，按最早到期取一个：`Retry-After`（秒或 HTTP-date）、`x-ratelimit-reset-after`、
+  `x-ratelimit-reset`（epoch）、**`retry-after-ms`**（OpenAI 官方 429 只发这个）；body 里 Gemini 的
+  `retryDelay: "2s"`、OpenAI 的 `try again in 2 minutes` 也算（白名单单位 ms/s/m，认不出就交给阶梯）。
+  **429 与 5xx 一视同仁**——旧实现把 5xx 的头丢了，`503 + Retry-After` 不被尊重。
+- **重试等待不得改成 spawn 延时任务**：等待被 `stream_round` 的 `select!` 包着，后台任务会让「停止」最长等满封顶值。
+- **200 + 非 JSON 的兼容阶梯**：SSE 正文 → 拆信封（`data`/`result`/`response`）→ 错误页归 `Server`（可重试）
+  → 纯文本当正文 → 都不成立才 `Parse`。`parse_reply` 对信封的处理必须先看解出内容没，再拆信封
+  （所有字段都是 `#[serde(default)]`，`{"data":{choices…}}` 会「成功」解成 `choices: []`）。
+- **流式侧先确认是 SSE 再按空行切**：非 SSE 的正文自己也可能含空行，先切就再也拼不回可解析的整段。
+- **错误页判定要两道闸**：短（≤400 字符）**且**含特征词（`<html` / `bad gateway` / `cloudflare` / …）。
+
+## 溢出识别：词表要全，且必须排除限流
+
+识别不出的代价不是「少认一个词」，而是 `Upstream → GiveUp`：既不压缩也不重试，任务当场判死。
+词表取自 rig-core 的溢出判定表（`rig_core/error/retry.rs::OVERFLOW`），**那批措辞都是被真实上游撞出来的**。
+
+**必须带反向排除**（`says_rate_limit`）：`too many tokens` 也出现在限流正文里，而限流被误判成溢出会触发
+强制压缩 → 压缩失败降级成**落库的硬裁剪**——「等 60 秒就好」的一次抖动会因此**永久改掉该会话的活动上下文**。
+排除词只有四条：`rate limit` / `too many requests` / `Throttling Error:` 前缀 / `Service Unavailable:` 前缀。
+**只说 `too many tokens` 而无限流措辞的仍按溢出**（放宽会漏掉真溢出）。
+
+三处次序缺陷（都已修）：**溢出判定优先于一切**（OpenAI 把溢出报成 `invalid_request_error` + 「maximum context
+length」，旧次序落 GiveUp）；排除限流后必须有独立 `RateLimit` 档接住（否则内嵌限流掉进 `Upstream` GiveUp）；
+`THINKING_REJECTED` 那个进程级静态量要配测试锁（并行跑会随机红，且与词表改动无关）。
+
+## 折叠网关：418 是瞬时、403 是拒绝
+
+本机网关不向客户端泄漏上游状态（一律回 `400 + invalid_request_error`），真实状态只在正文的
+`upstream http error [NNN]` 里，分类入口收敛在 `llm::classify_folded`。
+
+- **`[418]` = 模型服务侧的一次故障**，与 408/5xx 同档（`Server` → 重试）。判成 GiveUp 的代价是
+  **所有已完成的工具轮作废**。取证：同一 `request_id` 连报两次，而同一秒别的会话在同一通道上成功。
+- **`[403]` = 上游拒绝，重试不会恢复**（qoder 的 `code=112` 带 `pricingUrl`：额度/套餐）。
+  判据仍 GiveUp，但**文案要可读**（改前 `runs.error` 是 359 字符的嵌套 JSON，真因埋在第 3 层）。
+- **真实上限 ≈ 780,000 tokens**（实测，不是 512K 也不是 1M）：500k~780,000 全部通过，785,000 起回 403/112。
+  **别用「历史最大成功值」推断上限**——那只是碰巧没跑更大。
+- **上下文窗口该配多少**：`est_tokens = (字符数+4)/2` 与上游真实 `prompt_tokens` 的比值在 0.5×（纯中文）~
+  2×（纯 ASCII）之间漂移，所以**没有任何一个 `context_window` 能保证不撞上限**，它只在「早压」与「撞墙」之间取平衡。
+- `[406] Session blocked, Please clear context` 归 `Overflow`（压缩后重试）。
+
+## 历史思考回传（真实事故，勿回退）
+
+**判据是「键在不在」，不是「内容非空」**：带 `tool_calls` 的历史 assistant 缺 `reasoning_content` 键 → **400**；
+空串与空格都返回 200；不带 `tool_calls` 的 assistant 不要求。
+
+事故形态：`ChatMessage` 根本没这个字段，思考只落 `messages.reasoning` 供前端显示、**重建历史时被丢掉**，
+于是下一轮带着「有 tool_calls、无思考」的 assistant → 400。
+**连带误归因更致命**：这个 400 被当成「上游不支持思考参数」进了降级名单，之后该模型**每个请求都静默丢掉思考参数**。
+现在 `is_reasoning_replay_rejection` 先把它摘出来，直接返回错误、不进降级记忆。
+
+**两条轴必须分开**：思考参数（这一轮要不要想）与历史回传（过去想过什么）互不影响；降级重发时
+`thinking` 换成 `Plan::follow()`，回传**不跟着关**。回传判据 `thinking::replays_reasoning`：
+上游宿主或模型名含 `deepseek`，或用户显式设了 `thinking_format: deepseek`；其余上游不写这个键。
+**token 估算也要算思考**（随历史进上下文，不计会系统性低估）。
+
+## 恢复分档：不要为「大概也是瞬时」顺手重试
+
+| 档 | 错误 | 动作 |
+|---|---|---|
+| `Compact` | `Overflow` | 强制压缩后重试（失败降级硬裁剪） |
+| `RetryAsIs` | `Network` / `Timeout` / `RateLimit` / `Server` | **不压缩**，原样重试一次 |
+| `GiveUp` | `Auth` / `Parse` / `Upstream` | 只发可读 error 事件，不重试 |
+
+旧实现对着**任何**终态错误都执行「强制压缩 → 硬裁剪 → 重试」，而硬裁剪**会落库**（替换语义）：
+API key 填错时上下文的代价付了，故障一模一样。`RetryAsIs` 的集合**复用 `is_retryable()`**，不抄第二份
+（两处各写一份会漂移到「既不可自动重试、又要求原样重试一次」的矛盾态）。
+**未知类型一律 GiveUp**：`invalid_request_error` 与未知 type 重试必然还是同一个错。
+
+## 指令优化（polish）
+
+- **产物走一个强制工具**，不是自由正文：请求只下发 `submit_optimized_instruction` 并 `tool_choice` **具名**指向它
+  （不是 `"required"`）。实测同一句话：自由正文 40.6s 且带前言围栏；强制工具 **1.9s** 且 `content` 恒为空串。
+- **降级必须存在**：某模型对带 `tool_choice` 的请求回 400（去掉该参数就 200）。llm 层在「400/422 且带 forced」
+  时去掉 `tool_choice` 重发一次，且**不**把这次拒绝记进思考降级名单（混进去会让主对话也静默丢思考参数）。
+  `extract_output` 工具参数优先、正文兜底，返回 `via_tool` 让降级可见。
+- **两侧时限是契约**：服务端 90s（超了回 504 + 「服务本身正常」），客户端 120s。
+  **客户端必须比服务端晚到期且至少留 10s**，倒过来就是「先超时的是浏览器 → 提示『连不上后端』→
+  用户去重启一个完全正常的进程」。
+- 重试预算独立（`POLISH_MAX_RETRIES = 2`，不是全局的 6）：全局阶梯是给「本来就要跑几分钟」的后台轮设计的。
+- 三条静默缺陷（都修了，各有反向对照）：**回填覆盖用户新写的字**（判据取 store 里的**现值**仍等于发出去的那份，
+  不是闭包里的 `draft`）；**没有取消路径**（切会话后请求仍在飞，结果回填进另一个会话）；**读整个会话历史拼上下文**
+  （走 `Db::recent_text_messages` 的 SQL 侧 LIMIT + substr，`prepare` 整体进 `spawn_blocking`，`JoinError` 显式转失败）。
+
+## `max_tokens: 0` 的含义（反复踩三次）
+
+`0` 表示「用户没设上限」，`build_request_with` 对它的处置是**不写这个字段**、走上游默认值。
+所以辅助调用里写 `cfg.max_tokens.min(LIMIT)` 是**恒等于 0** 的——最常见配置下那行本意是封顶的代码恰恰取消了上限。
+三处统一为 `if cfg.max_tokens == 0 { LIMIT } else { cfg.max_tokens.min(LIMIT) }`；**新增任何辅助调用按这个形态写**，
+并用「桩网关 + 断言请求体里的 `max_tokens` 等于常量」的用例钉住（手写数字当期望值是假绿源）。
+
+## 异常慢先看网关争用
+
+「polish 很慢」先看 `/api/health` 的 `runs.active_entries` 与日志里的 `est_tokens`，再怀疑本模块：
+实测两个活跃 run 各推约 350k est_tokens 到同一个网关时，直连只要 3–5s 的请求会变成 41s。
+
+## 护栏
+
+`llm::tests::流式无结束信号时上报不完整`、`非JSON纯文本当作正文`、`内嵌api_error在真实重试循环里被救回`
+（真 axum mock + 真 `chat_with_retry`，断言**请求次数**）、`折叠的上游418在真实重试循环里被救回`、
+`折叠的上游403报出可读的额度原因`、`恢复分档与可重试集合不冲突`、`历史缺思考的400不进思考降级记忆`；
+`agent::tests::非溢出错误只报错不动上下文`。每条都有实测过的反向对照（见各用例注释）。
+`polishContract.test.mjs`（11 例）守两侧上限同值、超时口径的大小关系、`describeError` 三档。
+`compactContract.test.mjs`（7 例）守压缩端点同一条超时口径（`COMPACT_DEADLINE_SECS=120` vs
+`COMPACT_TIMEOUT_MS=150s`）、执行端点真的引用该常量、超时映射成 504；两侧「客户端必须更晚到期」
+的判据实现共享在 `timeoutContract.mjs`，不各抄一份。
+
+## 一次点击必须有硬墙（2026-11-22 实测缺陷）
+
+手动压缩曾经两层都没上限：前端 `api.compactNow` 不传 `timeoutMs`（落回 20s 默认值），后端只靠下层
+「单请求 300s × 重试阶梯」。而 485k token 的摘要本身就 `elapsed_ms=19108`，于是**先到期的永远是浏览器**：
+`fetch` 被 abort → `kind='transport'` → 用户看到「请求超时：服务在期限内没有响应（它可能正忙，或上游模型太慢）」，
+被送去重启一个正常的服务；那次压缩整份作废（hyper 在客户端断开时丢弃 handler future，库里没留痕），
+5 分钟后由自动压缩做了同一件事（485266 → 40637）。
+
+结论：**凡「用户在界面上等着的一次点击」都要有两层硬墙**——服务端有总时限（包住整笔含重试）、
+客户端比它更晚到期（留 30s 回程余量），超时映射成 504 而不是 400。参数化版
+`compact_session_within(…, deadline)` 让用例用 300ms 就能验完，不必等 120s。

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>coder</title>
+    <script>
+      // 主题引导：必须在 CSS 之前跑完，否则浅色用户会看到一帧黑底（FOUC）。
+      // 只有主题与字号允许内联在这里——ADR-28：index.html 里不得有任何敏感数据
+      // （静态壳对所有非 /api/ 路径免口令，能公开的就是这几行）。
+      ;(() => {
+        try {
+          const t = localStorage.getItem('coder.theme') || 'system'
+          const dark =
+            t === 'dark' ||
+            (t === 'system' && !window.matchMedia('(prefers-color-scheme: light)').matches)
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+          const size = localStorage.getItem('coder.fontSize')
+          if (size) document.documentElement.style.setProperty('--font-scale', size)
+        } catch {
+          /* 隐私模式下 localStorage 会抛错：保持默认深色即可，不要白屏 */
+        }
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>coder 需要 JavaScript。请启用后刷新页面。</noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

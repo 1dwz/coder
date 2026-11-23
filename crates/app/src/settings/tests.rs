@@ -1,0 +1,243 @@
+//! `settings` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被测试淹没）。
+
+use super::*;
+
+fn model(name: &str, base: &str) -> ModelCfg {
+    ModelCfg {
+        name: name.into(),
+        base_url: base.into(),
+        api_key: String::new(),
+        model: format!("{name}-id"),
+        context_window: 0,
+        max_tokens: 0,
+        vision: false,
+        ..ModelCfg::default()
+    }
+}
+
+fn tmp_db(name: &str) -> (Db, std::path::PathBuf) {
+    crate::test_support::db(name)
+}
+
+/// 会话级模型解析优先级：会话指定优先于默认；未指定回退默认；
+/// 会话指定的模型**已失效**（被删/改名/停用）时回落默认而非返回 None。
+#[test]
+fn 会话级模型解析_优先级与失效回落() {
+    let (db, dir) = tmp_db("coder-test-active-model-session");
+    let models = vec![model("A", "http://a"), model("B", "http://b")];
+    save_models(&db, &models, "A").unwrap();
+    // 未指定会话 → 默认 A
+    assert_eq!(active_model_for_session(&db, Some("s1")).unwrap().name, "A");
+    assert_eq!(active_model(&db).unwrap().name, "A");
+    // 会话 s1 指定 B → 会话级优先
+    crate::session_models::set(&db, "s1", "B").unwrap();
+    assert_eq!(active_model_for_session(&db, Some("s1")).unwrap().name, "B");
+    // 另一会话 s2 不受影响（隔离）
+    assert_eq!(active_model_for_session(&db, Some("s2")).unwrap().name, "A");
+    // 全局仍为 A
+    assert_eq!(active_model(&db).unwrap().name, "A");
+    // 会话指定了不存在的模型名 → 回退默认（不返回 None）
+    crate::session_models::set(&db, "s1", "不存在的模型").unwrap();
+    assert_eq!(active_model_for_session(&db, Some("s1")).unwrap().name, "A");
+    // 会话指定到一个已停用（base_url 为空）的模型 → **跳过它**并回落默认，
+    // 且如实记一条 problem（旧行为是整体视作未配置、返回 None；那会让一处配置写错
+    // 就把整个会话的模型能力抹掉，而用户只会看到「我配了却不生效」）。
+    let models = vec![model("A", "http://a"), model("C", "")];
+    save_models(&db, &models, "A").unwrap();
+    crate::session_models::set(&db, "s1", "C").unwrap();
+    let r = resolve_model(
+        &db,
+        Purpose::Chat {
+            session_id: Some("s1"),
+        },
+    );
+    assert_eq!(r.model.unwrap().name, "A", "停用的会话模型应回落默认");
+    assert_eq!(r.source, Some(ModelSource::Default));
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("C") && p.contains("停用")),
+        "失效绑定必须如实上报: {:?}",
+        r.problems
+    );
+    // None 会话 = 纯全局
+    assert_eq!(active_model_for_session(&db, None).unwrap().name, "A");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 没有任何可用模型时 `resolve_model` 给出 `None`（mock 模式），而不是报错或 panic。
+#[test]
+fn 无可用模型时返回None() {
+    let (db, dir) = tmp_db("coder-test-model-none");
+    assert!(resolve_model(&db, Purpose::Chat { session_id: None })
+        .model
+        .is_none());
+    // 有模型但都被停用 → 同样 None，且不静默（problems 会带出来）
+    save_models(&db, &[model("A", "")], "A").unwrap();
+    let r = resolve_model(&db, Purpose::Chat { session_id: None });
+    assert!(r.model.is_none());
+    assert!(r.source.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 思考字段的归一：等级大小写归一、未知值回落「未指定」，能力声明归一为标准写法。
+/// 宽容是刻意的——这些字段只影响请求体的可选项，写错不该让整个模型不可用。
+#[test]
+fn 思考字段归一与未知值宽容() {
+    let (db, dir) = tmp_db("coder-test-thinking-normalize");
+    db.set_setting(
+        "llm_models",
+        r#"[{"name":"A","base_url":"http://a","thinking_level":"MAX","thinking_map":" high , low=low1 ",
+             "thinking_format":"DEEPSEEK","effort_mode":"乱写"},
+            {"name":"B","base_url":"http://b","thinking_level":"ultra","thinking_map":"随便写的"}]"#,
+    )
+    .unwrap();
+    let models = load_models(&db);
+    assert_eq!(models[0].thinking_level, "max", "等级大小写归一");
+    assert_eq!(
+        models[0].thinking_map, "low=low1,high",
+        "能力声明归一（去空白并按等级从低到高排序）"
+    );
+    assert_eq!(models[0].thinking_format, "deepseek");
+    assert_eq!(models[0].effort_mode, "auto", "未知 effort 模式 → auto");
+    assert_eq!(models[1].thinking_level, "", "未知等级 → 不指定等级");
+    assert_eq!(
+        models[1].thinking_map, "",
+        "能力声明全是非法项 → 回到未声明"
+    );
+    // 老库（没有这些字段）读回来必须是默认值，而不是空串以外的怪值
+    db.set_setting("llm_models", r#"[{"name":"A","base_url":"http://a"}]"#)
+        .unwrap();
+    let m = load_models(&db);
+    assert_eq!(m[0].thinking_level, "");
+    assert_eq!(m[0].thinking_format, "auto");
+    assert_eq!(m[0].effort_mode, "auto");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 旧的「开关 + 等级」两字段已在 2026-10-29 删除（单人本机库里的 `llm_models`
+/// 从来都是新形态，没有任何一条带旧字段；留着迁移代码只是死路径）。
+///
+/// 这里的守卫换成**反向断言**：库里如果还残留旧字段名，读回来的必须是「未指定」
+/// （旧字段已被忽略），而不得被当成 `thinking_level` 的某种映射——
+/// 那会让一个早已停用的字段继续影响请求体。
+#[test]
+fn 已删的旧思考字段不再影响读取() {
+    let (db, dir) = tmp_db("coder-test-thinking-legacy-ignored");
+    db.set_setting(
+        "llm_models",
+        r#"[{"name":"A","base_url":"http://a","thinking":"off","thinking_effort":"max"}]"#,
+    )
+    .unwrap();
+    let models = load_models(&db);
+    assert_eq!(
+        models[0].thinking_level, "",
+        "已停用的旧字段不得再参与归一（它们已不是 ModelCfg 的字段，serde 直接忽略）"
+    );
+    // 落盘也不该把它们写回（结构体里已无这两个字段）
+    save_models(&db, &models, "A").unwrap();
+    let raw = db.get_setting("llm_models").unwrap().unwrap();
+    assert!(!raw.contains("thinking_effort"), "旧字段不得被写回: {raw}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 等级 → 传输计划的每一步（能力收敛 + 格式/effort 探测 + 预算收敛）都由
+/// 模型设置驱动：这条用例钉住「设置里的四个字符串 θ 真的影响了请求计划」。
+#[test]
+fn 模型设置驱动传输计划() {
+    let mut cfg = model("A", "http://127.0.0.1:3099/v1");
+    cfg.model = "deepseek-v4-pro".into();
+    cfg.max_tokens = 4_096;
+    cfg.thinking_level = "max".into();
+    cfg.thinking_map = "off,low,high".into();
+    cfg.thinking_format = "auto".into();
+    cfg.normalize();
+    let plan = cfg.thinking_plan();
+    assert_eq!(
+        plan.level,
+        Some(crate::thinking::Level::High),
+        "max 不在能力集里 → 收敛到 high"
+    );
+    assert_eq!(
+        plan.format,
+        crate::thinking::Format::Deepseek,
+        "按模型名探测出 deepseek 格式"
+    );
+    assert!(plan.effort);
+
+    // 未指定等级 → 完全不干预上游
+    cfg.thinking_level = String::new();
+    cfg.normalize();
+    assert!(cfg.thinking_plan().is_follow());
+}
+
+/// 引用计数：界面据此提示「删这个模型会影响哪些用途」。
+#[test]
+fn 引用计数覆盖各用途() {
+    let (db, dir) = tmp_db("coder-test-model-refs");
+    save_models(&db, &[model("A", "http://a"), model("B", "http://b")], "A").unwrap();
+    let refs = references(&db);
+    assert_eq!(refs.get("A").unwrap(), &vec!["默认模型".to_string()]);
+    // 未被引用的模型不出现在表里（界面据此显示「未被引用」）
+    assert!(!refs.contains_key("B"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 保存斜杠模型名并清理首尾空白() {
+    let (db, dir) = tmp_db("coder-test-model-name-slash");
+    let models = vec![model(" sensenova/deepseek-flash ", "http://example.test")];
+
+    save_models(&db, &models, " sensenova/deepseek-flash ").unwrap();
+
+    let saved = load_models(&db);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].name, "sensenova/deepseek-flash");
+    assert_eq!(get(&db, "llm_active"), "sensenova/deepseek-flash");
+    assert_eq!(active_model(&db).unwrap().name, "sensenova/deepseek-flash");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 旧的「最大迭代次数」（`max_iterations`）设置已**彻底移除**：
+/// 一次对话的调用次数不再设任何上限，也不再提供/读取该设置项。
+/// 库里即使残留旧键也会被忽略（没有任何读取入口），
+/// 且启动迁移会把它删掉（见 `db::tests::启动迁移只删无读者的设置键`）。
+///
+/// 本用例是在 `Db::open` **之后**才写入该键，因此验的是「无读取入口」，
+/// 不是「启动会被删」——后者由上面那条用例负责。
+#[test]
+fn 迭代次数设置已彻底移除() {
+    let (db, dir) = tmp_db("coder-test-max-iter");
+    // 残留旧键不得影响任何设置读取（本测试编译通过本身即证明 API 已删）
+    db.set_setting("max_iterations", "5").unwrap();
+    assert!(load_models(&db).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 自述事实是 `ModelCfg` 的**纯投影**：只 `trim`、原样透传能力位，
+/// 不做任何展示决策（「上游 id 与配置名相同就不写」在渲染侧，见 `prompt_render::env_text`）。
+///
+/// 反向对照：把 `identity()` 里的 `trim` 去掉 → 首条断言即红。
+#[test]
+fn identity投影取配置名与图片能力() {
+    let cfg = ModelCfg {
+        name: " DeepSeek V4.1 Flash ".into(),
+        model: " deepseek-v4.1-flash ".into(),
+        vision: true,
+        ..model("x", "http://x")
+    };
+    let id = cfg.identity();
+    assert_eq!(id.name, "DeepSeek V4.1 Flash");
+    assert_eq!(id.upstream, "deepseek-v4.1-flash");
+    assert!(id.vision);
+
+    // 配置名与上游 id 相同：投影**不合并**（是否省略括号由渲染侧决定，两处各判一次必然漂移）
+    let same = ModelCfg {
+        name: "glm-5.3".into(),
+        model: "glm-5.3".into(),
+        vision: false,
+        ..model("y", "http://y")
+    };
+    assert_eq!(same.identity().name, same.identity().upstream);
+    assert!(!same.identity().vision);
+}

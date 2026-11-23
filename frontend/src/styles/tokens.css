@@ -1,0 +1,349 @@
+/*
+ * 设计令牌：**唯一来源**（ADR-10）。除本文件外，任何 CSS/TSX 里出现颜色字面量都算回归，
+ * 由 `gates/tokens.test.mjs` 机械检查。
+ *
+ * 为什么是「语义令牌 + 主题覆盖」而不是「一套色值 + 若干补丁」：
+ * 终端风格 90% 的观感来自固定色带与对比层级（正文/次要/极弱/强调），这些是**语义**；
+ * 深色与浅色只是同一组语义的不同取值。把语义写死成 #ccc 就等于把主题绑死在深色上。
+ */
+
+@layer tokens {
+  /*
+   * ## 四层色阶（Elevation）
+   *
+   * 深色主题的观感**完全**由「层次」决定：底色、容器、浮层之间如果只差 4 个灰阶，
+   * 一屏下去所有块糊成一片黑（2026-11 操作者截图指出「缺乏深度差」）。四层是
+   * 结构而不是配色偏好：
+   *
+   * | 令牌 | 用途 | 暗色亮度（相对） |
+   * |---|---|---|
+   * | `--bg` | 应用底、输入框、代码块内凹 | 最低 |
+   * | `--panel` | 侧栏 / 右栏 / 顶栏 / 结论卡 | |
+   * | `--panel-2` | 卡内分组、行 hover、条带 | |
+   * | `--panel-3` | 卡片、选中的行、下拉面 | 最高 |
+   * | `--surface-raised` | **弹窗**（浮层） | 在 panel 与 panel-3 之间 + 阴影 |
+   * | `--hover` | 悬浮态底色（在所在层上再提亮一档） | |
+   *
+   * 方向由「亮度单调」这把尺决定，三套主题各自单调递增——`gates/contrast.test.mjs`
+   * 会机械核对，乱填一档就红。
+   *
+   * 层级**不靠颜色单通道**：所有浮层另配 `--shadow-*`，色盲/低亮屏下靠阴影也能分出层。
+   */
+
+  :root {
+    /* 深色（默认）：pi TUI 的观感基线，四层色阶 + AA 达标的文字层级 */
+    --bg: #101216;
+    --panel: #161920;
+    --panel-2: #1c2028;
+    --panel-3: #232833;
+    /* 弹窗浮层：比容器亮、比卡片暗，配 --shadow-modal 才有「浮起来」的观感 */
+    --surface-raised: #1e222b;
+    --hover: #2b313d;
+    --band: #1a2b26; /* 工具输出的淡绿底 */
+    --line: #2c313b;
+    --line2: #454c59;
+    --fg: #e8eaee;
+    --bright: #fcfcfd;
+    --dim: #b3b8c2;
+    --faint: #9ba1ac;
+    --amber: #e2b73c;
+    --mag: #c9a0f0; /* 行内代码：由 #d36ce3 提亮（长读更稳） */
+    --blue: #4fc7b0;
+    --green: #6ecb66;
+    --red: #f57a72;
+
+    /* 实心主色按钮上的文字色（反色）：与 --accent 对比 8.00，AA/AAA 都过 */
+    --accent-ink: #06231d;
+
+    /*
+     * 阴影层级：深色下阴影几乎看不见，所以「浮层」同时靠**亮度**区分（见上表）；
+     * 阴影只在浅色/护眼底真正起作用。
+     */
+    --shadow-modal: 0 16px 48px rgb(0 0 0 / 55%);
+    --shadow-pop: 0 6px 18px rgb(0 0 0 / 45%);
+
+    /* 语义别名：组件只准用这些（改主题时不用逐个改组件） */
+    --text: var(--fg);
+    --text-dim: var(--dim);
+    --text-faint: var(--faint);
+    --accent: var(--blue);
+    --accent-2: var(--mag);
+    --ok: var(--green);
+    --err: var(--red);
+    --warn: var(--amber);
+    --border: var(--line);
+    --border-soft: var(--line2);
+    --border-hover: var(--text-faint);
+
+    /*
+     * 消息语义边界色。
+     *
+     * `--user-bar` 是**唯一**画「这条是人说的」的形状通道：用户提问与运行中插入都靠它
+     * 画四边框 + 3px 左条（见 `features.css` 的 `.f-msg--user`）。
+     *
+     * 取值不是审美结果，是量出来的下限：`gates/contrast.test.mjs` 的 ⑥ 要求它对
+     * `--bg` 与 `--panel-2` 都 ≥3:1（WCAG 1.4.11 非文本对比度）。旧值 `#2a2a2a`
+     * 对深色底只有 **1.15~1.30:1** —— 那等于没有边界，是操作者要求「用方框框住」的起因。
+     */
+    --user-bar: #7c8490;
+    --ai-bar: var(--band);
+    --system-bar: #bc9800;
+
+    /*
+     * diff 的红绿底色、色条、行文与符号色（工具卡的 `edit_file` 展开体）。
+     *
+     * 为什么用 `color-mix` 派生而不是新写几个色值：三套主题各有自己的 `--ok` / `--err`，
+     * 手写色值就等于把 diff 配色绑死在深色上。派生之后三套主题自动跟随，且
+     * **没有新增任何颜色字面量**（`tokens.test.mjs` 把守）。
+     *
+     * ## 底色走「**暗而饱和**」，行文走「**近白**」（2026-11-18 操作者报
+     * 「展开状态颜色不够亮」）
+     *
+     * 旧值是 `color-mix(--ok 13%, --panel)`，它就是被报的那个：13% 绿掺进近黑容器，
+     * 量出来是一块哑光深绿（`#1f2a1d`）；而 `+` 仍用 `--ok` 本身、正文仍用 `--text`，
+     * 三档颜色在屏幕上糊成同一片（实测 `+` 只有 1.27:1、正文 2.11:1）。
+     *
+     * **不能**沿着「底更亮」这条直觉改。实测：红绿掺到 40% 时正文只剩 3.72:1，
+     * 掺到 50%（深浅各半）只剩 2.11~2.69:1——那就是「各自都合法、组合起来读不清」。
+     * GitHub 那种 25% 浅底能成立，是因为行内文字**全部换成了深绿/深红**，不是 `--text`。
+     *
+     * 所以底色取反方向：**压向 `--bg`、靠饱和度与背景分开**；行文取**极值**
+     * （深底用近白、浅底用近黑）。三项全部达标，实测三套主题最差一档：
+     *
+     * | 判据 | 档 | 实测最差 |
+     * |---|---|---|
+     * | 底 / `--bg` | ≥ 3（看得见「这是新增行」） | dark 3.25（del）· light 3.22（add）· paper 3.35 |
+     * | `--diff-add-text` / 底 | ≥ 4.5（AA 正文） | dark 4.62（add）· light 4.82 · paper 4.76 |
+     * | `--diff-add-ink` / 底 | ≥ 3（符号与增删读数） | dark 4.26 · light 4.57 · paper 4.52 |
+     *
+     * 三档互相拉扯，这一组是**唯一同时成立**的解（实测扫过 6%~50% 的色相占比）：
+     * 再亮一档（深色主题 40%）时 add 的正文只剩 4.41；再暗一档则底与背景差不到 3。
+     * 改档前先跑门禁 `gates/contrast.test.mjs` 的 ⑦（它按 WCAG 解这组 mix 并复算）。
+     */
+    --diff-add-bg: color-mix(in srgb, var(--bg) 42%, var(--ok));
+    --diff-del-bg: color-mix(in srgb, var(--bg) 40%, var(--err));
+    /* 色条：比底色再饱和两档，2px 也能看出方向（它才是「哪一行」的主信号） */
+    --diff-add-bar: color-mix(in srgb, var(--bg) 5%, var(--ok));
+    --diff-del-bar: color-mix(in srgb, var(--bg) 5%, var(--err));
+    /* 行文与符号：近白 + 一丁点色相（`--bright` 在暗绿底上只有 3.15:1，不够 AA），
+       用 `#ffffff` 而不是 `--bright` 是因为后者会随主题变：浅色主题下它是 #111。 */
+    --diff-add-text: color-mix(in srgb, #ffffff 92%, var(--ok));
+    --diff-del-text: color-mix(in srgb, #ffffff 88%, var(--err));
+    --diff-add-ink: color-mix(in srgb, #ffffff 80%, var(--ok));
+    --diff-del-ink: color-mix(in srgb, #ffffff 78%, var(--err));
+
+    /* 度量 */
+    --font-sans: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+    --font-mono: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+    /* 图片转 JPEG 时的垫底色（canvas.fillStyle）：必须是不透明中性色，
+       否则 PNG 的透明区域会变成黑块。放在这里是因为 tokens.test 把守
+       「除本文件外不得出现颜色字面量」——它也扫 .ts，canvas 里同样不许手写。 */
+    --img-flatten: #ffffff;
+    /*
+     * 扫码登录二维码的墨色与纸色。
+     *
+     * **三套主题共用同一对值，且刻意不随主题变**：这不是配色选择，是扫码器的物理要求
+     * ——ISO/IEC 18004 要求深模块与浅底达到足够对比度，而浅色/护眼主题的表面色是米白
+     * （`--panel-2: #fbfbf9`），深模块若用 `--text`（深色主题下是 #e9e9ee 的亮色）会直接
+     * 变成反色码，部分相机读不出来。所以固定「绝对黑压绝对白」。
+     *
+     * 为什么还是放令牌而不是在组件里写字面量：`gates/tokens.test.mjs` 把守「除本文件外
+     * 没有颜色字面量」（它连 .ts/.tsx 一起扫），而且这个语义该有个名字。
+     */
+    --qr-ink: #000000;
+    --qr-paper: #ffffff;
+    --fs-11: 11px;
+    --fs-115: 11.5px;
+    --fs-13: 13px;
+    --fs-15: 15px;
+    --lh-body: 1.6;
+    --lh-tool: 1.65;
+    --lh-preview: 1.7;
+    /*
+     * 对话流单行的**最大**宽度。
+     *
+     * 2026-10-27 操作者截图指出「中间右边不该有空白」：当时是 `104ch`（实测 729px），
+     * 而滚动区宽 1047px —— 右侧固定空出 318px。`ch` 单位依赖字体，换算出的像素
+     * 与容器宽度无关，所以窗口越宽空得越多。
+     *
+     * 现在取 `100%`：铺满可用宽度。可读性由**外层**的 `padding`（16px）与
+     * 消息自己的 `padding-left` 保证，不靠人为截断宽度——在 1568px 的窗口里
+     * 留一条 318px 的空白比行长过宽更难看，而用户拉窄窗口时它本来就自适应。
+     *
+     * ## 与 `--prose-width` 的分工（2026-11-19）
+     *
+     * 这一条管的是**行的容器的**宽度（气泡、工具行、提示条、结论卡都跟着它铺满）。
+     * 「正文读起来多宽」是另一件事，由 `--prose-width` 单独管：
+     *
+     * | 令牌 | 管谁 | 为什么分开 |
+     * |---|---|---|
+     * | `--read-width` | 行容器（背景、边框、分隔线） | 铺满才不会在右侧留一条空带 |
+     * | `--prose-width` | **段落文字的行长** | 行长超过 80~90 字符会明显降低回读效率 |
+     *
+     * 分开的理由见 `--prose-width` 的注释：代码块与表格必须保持满宽，只有散文该收。
+     */
+    --read-width: 100%;
+    /*
+     * 散文（段落 / 列表 / 引用）的最大**行长**。
+     *
+     * 为什么不直接把 `--read-width` 改小（2026-11-19）：那样代码块、diff、工具行的
+     * 五列栅格会跟着一起收窄——而它们恰恰是**越宽越好读**的东西（多 20px 就是少折
+     * 一次行、少一次横向滚动）。所以只收散文那一层，结构与数据保持满宽。
+     *
+     * 取值口径：**`58em`（实测 754px）**。
+     *
+     * ## 为什么不用 `ch`（2026-11-19 实测两次踩到）
+     *
+     * 第一版写 `62ch`，实测只有 434px；后来改成 `min(72ch, 46em)`，`72ch` 也只有
+     * **505px** —— 因为 `ch` 等于「`0` 这个字符的宽度」，本机 `--font-sans` 命中
+     * `Microsoft YaHei UI` 时它是 **7.01px**，而一个中文字是 **13px**。
+     * `ch` 描述的是西文 `0`，**与中文正文的字宽毫无关系**，拿它算行长必然偏小。
+     * `min()` 又专挑小的那一个，于是最终落到 505px（39 个中文字/行），
+     * 而容器有 993px —— 正文只占一半，右侧空出 488px，比改前更难看。
+     *
+     * 所以只用 `em`：1em 恰好等于一个中文字宽（13px），与字号天然同步。
+     *
+     * ## 取值权衡（实测，容器 993px / 13px）
+     *
+     * | 值 | 像素 | 中文/行 | 英文/行 | 占容器 |
+     * |---|---|---|---|---|
+     * | 46em | 598 | 46 | 100 | 60% |
+     * | **58em** | **754** | **58** | **126** | **76%** |
+     * | 64em | 832 | 64 | 139 | 84% |
+     * | 100% | 993 | 76 | 166 | 100% |
+     *
+     * 取 58em：中文长文一行 50~60 字是常见舒适区；再宽（64em）英文就到 139 字符，
+     * 超出通用可读区间（60~90）。两侧各留约 120px 余白，既有呼吸感又不把一半宽度空掉。
+     *
+     * **只在有富余宽度时生效**：容器更窄时 `max-width` 不起作用，所以窄屏行为
+     * 与改前逐像素相同（`narrowLayout` 的判据不受影响）。
+     */
+    --prose-width: 58em;
+    --sidebar-w: 252px;
+    --rightbar-w: 268px;
+    /*
+     * 设置弹窗左栅宽度。
+     *
+     * **只用于弹窗**（`.f-set__layout` 的第一列）。旧的两个令牌
+     * `--settings-tree` / `--settings-preview` 已随「全屏设置页」一起删除：
+     * 设置现在是弹窗，没有「预览右栅」这一层，而留着它们的定义会让接手者
+     * 以为那套布局还在（tokens.test 会报「未被引用的令牌」也拦不住，因为
+     * 它只查「引用了没定义」）。
+     */
+    --set-nav: 176px;
+    /*
+     * 分区内栅格的默认值。
+     *
+     * 这两个令牌**必须**在 tokens.css 里定义，即使值总是被调用方内联覆盖：
+     * `gates/tokens.test.mjs` 要求每个 `var(--x)` 都在这里定义过（防「引用了不存在
+     * 的令牌 → 样式静默失效」），而 CSS 里没有「内联没给就用字面量」这种写法。
+     * `--f-set-grid-cols` 的默认 2 与 `Grid` 组件的 `cols={2}` 同值，改一处要改两处
+     * （`gates/layoutContract.test.mjs` 会核对两者）。
+     */
+    --f-set-grid-min: 260px;
+    --f-set-grid-cols: 2;
+    /*
+     * 清单长说明收起时的**限行数**。
+     *
+     * 与 `--f-set-grid-cols` 同一口径：`gates/tokens.test.mjs` 要求每个 `var(--x)`
+     * 都在本文件里定义过（防「引用了不存在的令牌 → 样式静默失效」），而 CSS 没有
+     * 「内联没给就用字面量」这种写法。调用方（`ui.tsx::Clamp`）总会内联覆盖它，
+     * 这里的值只是兜底。
+     */
+    --f-set-clamp-lines: 2;
+    --radius: 6px;
+    --radius-sm: 4px;
+    --sp-1: 4px;
+    --sp-2: 8px;
+    --sp-3: 12px;
+    --sp-4: 16px;
+    --sp-5: 24px;
+    --sp-6: 28px;
+    --font-scale: 1;
+  }
+
+  /* 浅色：同一组语义的不同取值（不是「反色」——反色会破坏色带的语义） */
+  :root[data-theme='light'] {
+    --bg: #eceef1;
+    --panel: #f5f7f9;
+    --panel-2: #f9fafb;
+    --panel-3: #ffffff;
+    --surface-raised: #ffffff;
+    --hover: #e4e8ec;
+    --band: #e0efe9;
+    --line: #d2d7dd;
+    --line2: #b8bfc8;
+    --fg: #232830;
+    --bright: #0d1015;
+    --dim: #535b66;
+    --faint: #5f6771;
+    --amber: #7d5f00;
+    --mag: #7a3e9e;
+    --blue: #0f6f61;
+    --green: #2b7226;
+    --red: #b83030;
+    --accent-ink: #ffffff;
+    --shadow-modal: 0 16px 48px rgb(22 28 36 / 18%);
+    --shadow-pop: 0 6px 18px rgb(22 28 36 / 14%);
+    --user-bar: #767d88;
+    --ai-bar: var(--band);
+    --system-bar: #c8a020;
+    /*
+     * diff 的行文与符号：**在浅色主题里反而要向黑端收**。
+     *
+     * 深色主题那套是「近白 + 色相」；浅底主题直接沿用会掉到 1.7~1.8:1（米白底上掺
+     * 同样比例的绿是一个**中明度**底，近白字在上面看不见）。所以浅底主题的底、行文、
+     * 符号全组独立定档，行文用近黑。
+     * 实测（真机 Chrome 读回计算样式，`gates/contrast.test.mjs` 的 ⑦ 同一口径）：
+     * 正文/底 5.27 & 4.84、底/页底 3.23 & 3.48。
+     */
+    --diff-add-bg: color-mix(in srgb, var(--bg) 25%, var(--ok));
+    --diff-del-bg: color-mix(in srgb, var(--bg) 25%, var(--err));
+    --diff-add-bar: color-mix(in srgb, var(--ok) 70%, #000000);
+    --diff-del-bar: color-mix(in srgb, var(--err) 70%, #000000);
+    --diff-add-text: color-mix(in srgb, #000000 88%, var(--ok));
+    --diff-del-text: color-mix(in srgb, #000000 85%, var(--err));
+    --diff-add-ink: color-mix(in srgb, #000000 80%, var(--ok));
+    --diff-del-ink: color-mix(in srgb, #000000 78%, var(--err));
+  }
+
+  /* 夜晚护眼（A 稿的 paper 调色板）：暖底、低蓝光 */
+  :root[data-theme='paper'] {
+    --bg: #e9ece5;
+    --panel: #f4f6f0;
+    --panel-2: #f9faf5;
+    --panel-3: #fdfef9;
+    --surface-raised: #fdfef9;
+    --hover: #dfe4da;
+    --band: #dfeadb;
+    --line: #cfd5c8;
+    --line2: #b5bdac;
+    --fg: #2f352e;
+    --bright: #14180f;
+    --dim: #586052;
+    --faint: #5f6758;
+    --amber: #6d5300;
+    --mag: #7a3e8f;
+    --blue: #1d6553;
+    --green: #38682e;
+    --red: #a83a2c;
+    --accent-ink: #fdfef9;
+    --shadow-modal: 0 16px 48px rgb(40 48 34 / 20%);
+    --shadow-pop: 0 6px 18px rgb(40 48 34 / 15%);
+    --user-bar: #788072;
+    --ai-bar: var(--band);
+    --system-bar: #b3891d;
+    /* 同浅色主题：深一点的底 + 近黑行文（理由见 `:root[data-theme='light']` 的注） */
+    --diff-add-bg: color-mix(in srgb, var(--bg) 25%, var(--ok));
+    --diff-del-bg: color-mix(in srgb, var(--bg) 25%, var(--err));
+    --diff-add-bar: color-mix(in srgb, var(--ok) 70%, #000000);
+    --diff-del-bar: color-mix(in srgb, var(--err) 70%, #000000);
+    --diff-add-text: color-mix(in srgb, #000000 88%, var(--ok));
+    --diff-del-text: color-mix(in srgb, #000000 85%, var(--err));
+    --diff-add-ink: color-mix(in srgb, #000000 80%, var(--ok));
+    --diff-del-ink: color-mix(in srgb, #000000 78%, var(--err));
+  }
+}
+
+
+
