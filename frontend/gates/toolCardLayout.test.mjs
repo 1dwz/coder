@@ -204,7 +204,7 @@ t('④ 类型层写清了槽位契约、状态档与行范围字段', () => {
   assert.match(TYPES, /export type ToolState/, 'types.ts 缺 `ToolState`（状态胶囊的唯一来源）')
   assert.match(TYPES, /targetRange\?/, 'types.ts 缺 `targetRange`（行范围后缀只能由展示器给）')
   assert.match(TYPES, /info\?/, 'types.ts 缺 `info`（命令说明占折叠行第 3 列）')
-  assert.match(TYPES, /elapsedMs\?/, 'types.ts 缺 `elapsedMs`（历史路径的耗时只能由展示器填）')
+  assert.match(TYPES, /elapsedMs\?/, 'types.ts 缺 `elapsedMs`（耗时只来自 live 的 block 事件；历史行没有这一列）')
   // 旧的 `summary` / `targetTitle` 开关已随「单行 + 省略号」版式删除，留着会让后来者以为还有两种对齐
   assert.doesNotMatch(TYPES, /summary\?:/, 'types.ts 里 `summary` 字段应已删除（单行化之后不再需要两行限高）')
   assert.doesNotMatch(TYPES, /targetTitle\?:/, 'types.ts 里 `targetTitle` 字段应已删除（目标一律左对齐）')

@@ -58,7 +58,8 @@ export type Row =
       result?: string
       /** 该结果行的消息 id（结论卡等需要） */
       resultMsg?: ChatMessage
-      elapsedMs?: number
+      // 注意：**没有** `elapsedMs`。历史行取不到耗时（`messages` 表无此列），
+      // 只有 live 路径的 `Block` 才有。见 `cut.ts` 里的说明。
     }
   | { kind: 'notice'; msg: ChatMessage; key: string }
   /**
@@ -147,14 +148,20 @@ export function parseToolCalls(raw: string | null | undefined): ToolCall[] {
   }
 }
 
-/** 解析 tool 结果里可能带的耗时（结果本身是字符串，耗时不在这里；保留挂点）。 */
-function elapsedOf(_msg: ChatMessage): number | undefined {
-  return undefined
-}
-
 /**
  * 切分。**输入顺序即输出顺序**（不重排、不丢行），只有 tool 结果行会被并入它对应的
  * tool 调用行（否则同一件事会出现两行：一行「调用」一行「结果」）。
+ *
+ * # 历史行的耗时取不到（不是缺陷，是数据形态）
+ *
+ * `messages` 表没有耗时列（`ChatMessage` 类型里也没有），耗时只存在于运行期的
+ * `block_start` / `block_done` 事件里。所以本函数产出的 `Row` **不带** `elapsedMs`，
+ * 只有 live 路径（`Thread.tsx` 的 `block.elapsedMs`）才有。
+ *
+ * 此前这里有一个永远 `return undefined` 的 `elapsedOf(_msg)` 被调了两次，读起来像
+ * 「历史行也有耗时，只是取不到」。恒空桩比不写更糟：后来者会去查它为什么返回空，
+ * 或者以为补上解析就能拿到——而**没有列可读**。真要显历史耗时，得先给 `messages`
+ * 加列并落库（属 schema 变更）。
  */
 export function cut(messages: ChatMessage[]): Row[] {
   const byCallId = new Map<string, ChatMessage>()
@@ -179,7 +186,6 @@ export function cut(messages: ChatMessage[]): Row[] {
         args: safeJson(m.tool_args),
         result: m.tool_result ?? undefined,
         resultMsg: m,
-        elapsedMs: elapsedOf(m),
       })
       continue
     }
@@ -248,7 +254,6 @@ export function cut(messages: ChatMessage[]): Row[] {
           args: c.args,
           result: res?.tool_result ?? undefined,
           resultMsg: res,
-          elapsedMs: res ? elapsedOf(res) : undefined,
         })
       }
       continue

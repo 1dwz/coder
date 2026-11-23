@@ -573,7 +573,7 @@ function RowView({ row, sessionId }: { row: ThreadRow; sessionId: string }) {
       args={row.args}
       result={row.result}
       running={row.result === undefined}
-      elapsedMs={row.elapsedMs}
+      // 历史路径不传 `elapsedMs`：`messages` 表没有耗时列，`Row` 上也就没有这个字段。
       callId={row.callId}
       // 历史路径**不传 runId**（已结束的 run 里的提问无法再作答，后端注册表
       // 条目只在工具调用期间存在，渲染可点按钮只会让用户拿到 409）。

@@ -230,6 +230,10 @@ export type ToolView = {
    *
    * 为什么不显示：一次任务几十个工具调用，耗时那一列把「做了什么」压掉一大截宽度，
    * 而它几乎从不是人扫这一列时要找的东西；真要核代价时点开一次就够。
+   *
+   * **来源只有 live 事件**（`block_start` / `block_done`）。历史行拿不到：
+   * `messages` 表没有耗时列，`cut()` 也就从不填它。所以这个字段在重放路径上恒为
+   * `undefined`——不是「取不到所以留个挂点」，是**数据形态如此**（见 `cut.ts`）。
    */
   elapsedMs?: number
   body: ToolBody
