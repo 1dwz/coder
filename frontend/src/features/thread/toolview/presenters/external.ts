@@ -96,6 +96,14 @@ export function externalView(name: string, args: unknown, result: string | undef
       { text: items.length > 0 ? `${items.length} 个参数` : '' },
       { text: text ? `${text.split('\n').length} 行` : '' },
     ],
+    // 成败只在这里说一次，**胶囊与语义条同源**（同一处 `env.ok`）。
+    //
+    // 2026-11 修：此前本函数只给了 `sev: env.ok ? 0 : 3` 而没有 `state`，于是失败的
+    // MCP / 插件调用渲染成「红色语义条 + 绿色 ok 胶囊」——`resolveState` 在展示器
+    // 没自报时回落成 `ok`，而语义条已经亮了。那正是 `types.ts::ToolState` 与
+    // `.coder/memory/前端展示.md` 反复禁止的「胶囊说 ok、读数说失败」。
+    // 同文件的 `genericView` 一直是对的（同一对判断写在一起），本处漏同步。
+    state: env.ok ? undefined : { label: '失败', tone: 'fail' },
     sev: env.ok ? 0 : 3,
     body: {
       kind: 'text',

@@ -305,6 +305,30 @@ describe('ToolRow：专属卡片分派不被破坏', () => {
   })
 
   /**
+   * **MCP / 插件工具**的失败态必须与未知工具同款（胶囊与语义条同源）。
+   *
+   * 2026-11 实测缺陷：`externalView` 只给了 `sev: env.ok ? 0 : 3` 而漏了 `state`，
+   * 于是失败的 MCP 调用渲染成「红色语义条 + 绿色 ok 胶囊」——`resolveState` 在展示器
+   * 没自报时回落成 `ok`，而语义条已经亮了。`genericView` 是对的，`externalView` 漏同步。
+   *
+   * 反向对照：把 `externalView` 里那行 `state: env.ok ? undefined : {…}` 删掉 → 本条红
+   * （胶囊变回 `ok`，语义条仍是 3）。注意 `error` prop **不传**：`mcp__` 工具失败时
+   * 组件拿不到 `error`（那是内置工具调用失败才有的），全靠展示器自报。
+   */
+  it('MCP 工具失败态：胶囊写失败，语义条亮起（不传 error prop）', () => {
+    const { container } = render(
+      <ToolRow
+        name="mcp__github__search_code"
+        args={{ q: 'x' }}
+        result={JSON.stringify({ ok: false, error: 'boom' })}
+        running={false}
+      />,
+    )
+    expect(container.querySelector('.f-tool__pill--fail')?.textContent).toBe('失败')
+    expect(container.querySelector('.f-tool')?.getAttribute('data-sev')).toBe('3')
+  })
+
+  /**
    * 折叠行**不显示耗时**（2026-11 版式：耗时任何位置都不在工具行上出现）。
    *
    * 反向对照：把 `elapsedMs` 重新渲染回折叠头（例如旧版的 `.f-tool__ms` 列）→ 本条红。
