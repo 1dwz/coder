@@ -377,4 +377,39 @@ t('文档点名的端点都真实存在（单向：文档 → 代码）', () => 
   )
 })
 
+/**
+ * `/api/health` 的 `degraded_because` 判据码：后端产出的集合必须与文档声明的集合一致。
+ *
+ * 为什么需要（2026-11-24）：这些码是给**运维**读的——前端 `Panels.tsx` 直接
+ * `degraded_because.join(', ')` 原样展示，不做文案映射。于是「后端加了第 6 个码、文档
+ * 那份清单没跟」的失效方式是静默的：运维看到陌生码，去文档里查不到它是什么意思，
+ * 而没有任何门禁会红。反方向同样有害：文档列了一个后端早就不产出的码。
+ *
+ * 判据两侧取权威源：后 = `health/mod.rs` 里全部 `reasons.push("…")` 的字面量；
+ * 前 = `CONFIGURATION.md` 里 `degraded_because` 那一行出现的反引号码。双向差集。
+ *
+ * 反向对照（2026-11-24 实测）：在 `health/mod.rs` 加一行
+ * `reasons.push("cache_stale")` → 红并点名 `cache_stale`；还原即绿。
+ */
+t('health 的 degraded_because 判据码与文档声明的集合一致', () => {
+  const rs = readFileSync(path.join(ROOT, 'crates/app/src/health/mod.rs'), 'utf8')
+  const impl = new Set([...rs.matchAll(/reasons\.push\("([a-z_]+)"\)/g)].map((m) => m[1]))
+  assert.ok(impl.size >= 4, `后端只解析到 ${impl.size} 个判据码（<4）—— reasons.push 写法变了`)
+
+  const doc = readFileSync(path.join(ROOT, 'docs/CONFIGURATION.md'), 'utf8')
+  // 按行找那一行。**必须用 `split(/\r?\n/)`**：本仓文档是 CRLF。
+  const line = doc.split(/\r?\n/).find((l) => l.includes('degraded_because'))
+  assert.ok(line, 'CONFIGURATION.md 里找不到 degraded_because 那一行——写法变了，判据已失联')
+  const declared = new Set([...line.matchAll(/`([a-z]+(?:_[a-z]+)+)`/g)].map((m) => m[1]))
+  declared.delete('degraded_because') // 该行还写了字段名自己，不是判据码
+  assert.ok(declared.size >= 4, `文档只解析到 ${declared.size} 个判据码（<4）`)
+
+  const onlyImpl = [...impl].filter((k) => !declared.has(k)).sort()
+  const onlyDoc = [...declared].filter((k) => !impl.has(k)).sort()
+  const msgs = []
+  if (onlyImpl.length) msgs.push('后端产出但文档没写（运维查不到含义）：' + onlyImpl.join(', '))
+  if (onlyDoc.length) msgs.push('文档写了但后端不产出（按它排查会扑空）：' + onlyDoc.join(', '))
+  assert.deepEqual(msgs, [], msgs.join('\n  '))
+})
+
 await runCases(cases)
