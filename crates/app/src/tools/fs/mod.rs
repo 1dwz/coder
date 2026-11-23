@@ -197,7 +197,15 @@ fn image_mime_by_magic(bytes: &[u8]) -> Option<&'static str> {
 pub fn read_image_file(full: &Path, vision: bool) -> ExecuteResponse {
     let bytes = match std::fs::read(full) {
         Ok(b) => b,
-        Err(e) => return ExecuteResponse::err(format!("读取失败: {e}")),
+        // 必须带路径：裸 IO 错误在 Windows 上常只有 `拒绝访问 (os error 5)` /
+        // `系统找不到指定的文件 (os error 2)`，模型不知道是哪个文件——而同一个
+        // 错误码既可能是权限、也可能是目录或路径拼错。带上路径它才诊断得了。
+        Err(e) => {
+            return ExecuteResponse::err(format!(
+                "读取图片失败: {}（{e}）。若是「拒绝访问」请确认它不是目录、且当前账户可读。",
+                full.display()
+            ))
+        }
     };
     let mime = image_mime_by_magic(&bytes)
         .or_else(|| image_mime_by_ext(full))
@@ -359,7 +367,8 @@ pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteRe
             }
             resp
         }
-        Err(e) => ExecuteResponse::err(format!("读取失败: {e}")),
+        // 带路径：裸 IO 错误只报错误码，模型分不清是哪个文件出了什么事。
+        Err(e) => ExecuteResponse::err(format!("读取失败: {}（{e}）", full.display())),
     }
 }
 
@@ -499,7 +508,8 @@ fn read_line_range(
             }
             resp
         }
-        Err(e) => ExecuteResponse::err(format!("读取失败: {e}")),
+        // 带路径：裸 IO 错误只报错误码，模型分不清是哪个文件出了什么事。
+        Err(e) => ExecuteResponse::err(format!("读取失败: {}（{e}）", full.display())),
     }
 }
 
@@ -534,7 +544,10 @@ pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse
     let full = resolve_path(cwd, path);
     if let Some(parent) = full.parent() {
         if let Err(e) = tokio::fs::create_dir_all(parent).await {
-            return ExecuteResponse::err(format!("创建目录失败: {e}"));
+            return ExecuteResponse::err(format!(
+                "创建父目录失败: {}（{e}）。检查路径里是否有已存在的同名文件、或当前账户能否在上级目录建目录。",
+                parent.display()
+            ));
         }
     }
     match crate::text::write_atomic_async(&full, content.as_bytes()).await {
@@ -613,7 +626,12 @@ pub async fn list_dir(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
     }
     let mut rd = match tokio::fs::read_dir(&full).await {
         Ok(rd) => rd,
-        Err(e) => return ExecuteResponse::err(format!("列目录失败: {e}")),
+        Err(e) => {
+            return ExecuteResponse::err(format!(
+                "列目录失败: {}（{e}）。若提示「拒绝访问」请确认它是目录、且当前账户可读。",
+                full.display()
+            ))
+        }
     };
     let mut lines = Vec::new();
     let mut scan_capped = false;

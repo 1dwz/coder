@@ -488,7 +488,14 @@ async fn read_file_缺参数与不存在() {
 
     let missing = read_file(&ctx, &json!({"path": "nope.txt"})).await;
     assert!(!missing.ok);
-    assert!(missing.error.as_deref().unwrap_or("").contains("读取失败"));
+    let msg = missing.error.as_deref().unwrap_or("");
+    assert!(msg.contains("读取失败"), "{msg}");
+    // **必须带路径**（2026-11-24）：裸 IO 错误在 Windows 上常只有
+    // `系统找不到指定的文件 (os error 2)` / `拒绝访问 (os error 5)`，模型不知道是哪个文件，
+    // 同一个错误码还可能既指权限又指目录。带上路径它才诊断得了。
+    //
+    // 反向对照：把该分支改回 `format!("读取失败: {e}")` → 本断言红。
+    assert!(msg.contains("nope.txt"), "读失败文案必须带路径: {msg}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
