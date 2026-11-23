@@ -227,3 +227,16 @@ Server）/ `typescript-client` / `automation` 四个仓库。**只拿到 README 
 **双向**差集。它守的正是 OpenHands 靠代码生成免费获得的那层保证——本仓没有生成，
 就得有一条判据补上。边界如实写明：只覆盖 `json!` 手写键的响应，`#[derive(Serialize)]`
 的仍靠注释。
+
+## 与 Gemini CLI 的对账（2026-11-24，README 层）
+
+只拿到项目结构层（深层架构在 `packages/` 内，网络受限抓不到）。两处可对：
+
+| Gemini CLI | 本仓 | 结论 |
+| --- | --- | --- |
+| `GEMINI.md` **逐级向上收集**（monorepo 每层一份都生效） | `AGENTS.md` **只读工作区根一份**，不向上找项目根、不向下递归子目录 | 差异已记在 `docs/DESIGN-codex-parity.md` ⑤；本仓单工作区模型下够用，monorepo 场景要换工作目录——已知取舍 |
+| `--output-format stream-json`：TUI 消费的事件流**原样外露**给脚本 | 无 CLI headless 模式；但 `GET /api/runs/:id/events` 的 SSE 就是同样的 typed 事件流（`block_start` / `block_delta` / `block_done` / `block_persisted` …），脚本用 `curl` 即可消费 | **同构**。本仓把「事件流」做成了 HTTP 契约而不是 CLI 开关——一处实现，网页与脚本共用 |
+| 内置工具两档（文件/Shell/Web + MCP） | 19 个内置工具 + MCP 客户端 + 插件 | 本仓多一层插件；Web 能力靠 MCP（`docs/DESIGN-codex-parity.md` ⑨ 已记） |
+| checkpointing / token caching | `run_events` 三层回收 + `messages` 表；无独立 token 缓存层 | 本仓的「缓存」由上游前缀缓存承担（system 逐字节稳定），不在进程内另做 |
+
+结论：**不改**。这是第六条排除性结论。
