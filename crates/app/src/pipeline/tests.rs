@@ -73,31 +73,62 @@ fn 拒绝文案可读且含工具名() {
     assert!(reason.contains("工作目录不存在"), "{reason}");
 }
 
-/// 反向护栏：新加内置工具时必须显式归类，否则工作区只读会悄悄放行一个写工具。
+/// 只读内置工具（工作区不存在时仍可下发）。
+///
+/// 与 [`MUTATING_TOOLS`] **合起来必须恰好等于**内置工具全集——见下面的分区断言。
+const READ_ONLY_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "search_code",
+    "wait_task",
+    "get_task_output",
+    "ask_user_question",
+];
+
+/// 反向护栏：每个内置工具必须被**显式**分到写类或只读类，一个都不能漏、也不能两边都在。
+///
+/// 为什么判据是「恰好分区」而不是「在已归类白名单里」（2026-11-24 改）：
+/// 旧判据是一张 `known` 闭包列出全部 11 个名字——它把「哪些是只读」这个判断**隐式吞掉**了。
+/// 新加一个**会写文件**的工具时，只要把名字补进 `known` 就绿了，忘了进 `MUTATING_TOOLS`
+/// 也发现不了；而那正是「工作区只读时悄悄下发一个写工具」的形态。
+/// 现在必须二选一，选哪边是一次落在代码里的显式决定。
+///
+/// 反向对照（2026-11-24 实测）：把 `"write_file"` 从 `MUTATING_TOOLS` 删掉 →
+/// 红并点名「write_file 既不在 MUTATING_TOOLS 也不在 READ_ONLY_TOOLS」；
+/// 把它加进 `READ_ONLY_TOOLS`（两边都有）→ 红并点名「两边都在」。
 #[test]
 fn 内置工具全部被显式分类() {
-    let known = |n: &str| {
-        matches!(
-            n,
-            "read_file"
-                | "list_dir"
-                | "search_code"
-                | "write_file"
-                | "edit_file"
-                | "run_command"
-                | "run_background"
-                | "wait_task"
-                | "get_task_output"
-                | "kill_task"
-                | "ask_user_question"
-        )
-    };
+    use crate::pipeline::MUTATING_TOOLS;
+
+    let mut bad = Vec::new();
     for name in crate::tools::BuiltinTools::builtin_tool_names() {
-        assert!(
-            known(&name),
-            "内置工具未归类，请补进 MUTATING_TOOLS 判据: {name}"
-        );
+        let mutating = MUTATING_TOOLS.contains(&name.as_str());
+        let read_only = READ_ONLY_TOOLS.contains(&name.as_str());
+        match (mutating, read_only) {
+            (false, false) => bad.push(format!(
+                "{name} 既不在 MUTATING_TOOLS 也不在 READ_ONLY_TOOLS——请显式选一边"
+            )),
+            (true, true) => bad.push(format!("{name} 同时出现在两份清单里——它到底会不会写文件？")),
+            _ => {}
+        }
     }
+    // 反方向：只读清单里有、但已经不是内置工具了（删工具后留下的幽灵条目）。
+    //
+    // **只查 `READ_ONLY_TOOLS`**：`MUTATING_TOOLS` 里还有条件性追加的工具
+    // （`mcp_reconnect`），它们不在 `builtin_tool_names()` 里——拿内置全集去比会把
+    // 正确的条目报成幽灵（实测到过）。条件性工具的归类由
+    // `条件性追加的工具也被显式分类` 单独守。
+    let builtin: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names();
+    for listed in READ_ONLY_TOOLS {
+        if !builtin.iter().any(|n| n == listed) {
+            bad.push(format!("{listed} 在只读清单里但已不是内置工具——删掉这一行"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "内置工具分类有问题:\n  {}",
+        bad.join("\n  ")
+    );
 }
 
 /// 反向护栏：**条件性追加**的工具也必须被归类。
