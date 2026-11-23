@@ -248,4 +248,95 @@ t('⑤ 架构文档的 routes 关心点清单与实际文件一致', () => {
   assert.deepEqual(msgs, [], msgs.join('\n  '))
 })
 
+
+/**
+ * 架构文档 §2 的层表必须覆盖 `crates/app/src` 下的**每一个顶层模块**。
+ *
+ * 为什么需要（2026-11-24 实测）：上一轮发现 `routes/` 那行列了 7 个实际有 16 个，
+ * 修完后顺手扫整张表——另有 32 个顶层模块一次都没出现，包括 `llm/`（上游调用）、
+ * `context/`（压缩）、`memory.rs`（记忆）、`git/`（仓库读数）这些**整层能力**。
+ * 新人在「先在表里定位层次」这一步就会走空，而表本身看起来是完整的。
+ *
+ * 判据：`crates/app/src` 的顶层目录 + 顶层 `.rs` ⇄ 层表所有行的反引号名字。
+ * 允许豁免的只有两类，都必须写在下面的 `EXEMPT` 里并给理由：
+ *   ① 模块根与测试辅助（`lib` / `main` / `test_support`）；
+ *   ② 不构成「一层」的小工具（各 1-2 个调用点、无独立职责）。
+ *
+ * 反向对照（2026-11-24 实测）：把层表里 `llm/` 那一格删掉 → 红并点名 `llm`。
+ */
+t('⑥ 架构文档的层表覆盖每个顶层模块', () => {
+  const EXEMPT = new Map([
+    ['lib', '模块根：只放 mod 声明与重导出'],
+    ['main', '二进制入口：一行'],
+    ['test_support', '测试辅助，不是生产层'],
+    // 下面是「够不上单独一层」的小工具：职责单一、无跨模块编排。
+    ['text', '截断与原子落盘的纯函数（被多处引用，但本身不构成一层）'],
+    ['clock', '时间格式化纯函数'],
+    ['http_respond', 'HTTP 错误出口（§2 的 HTTP 面一行已描述）'],
+    ['win_dialog', 'Win32 窗口操作（对话框置前 / 进程枚举），平台绑定'],
+    ['folders', '用户目录与盘符探测，平台绑定'],
+    ['panic_guard', 'panic 钩子安装'],
+    ['tempfiles', '临时文件清理纯函数'],
+    ['logging', '日志双写与轮转（§7 的「可观测性」已描述）'],
+    ['encoding', '编码探测与解码纯函数'],
+    ['frontmatter', 'Markdown frontmatter 解析纯函数'],
+    ['glob', '通配符匹配纯函数'],
+    ['workspaces', '工作区路径归一与存在性判定'],
+    ['pins', '置顶工作区读写'],
+    ['toast', '原生通知发送'],
+    ['title', '会话标题生成'],
+    ['internal_docs', '内置文档落盘'],
+    ['tool_schema', 'JSON Schema 构造辅助'],
+    ['tool_catalog', '工具分组与 schema 缓存'],
+    ['tool_assembly', '工具集合装配'],
+    ['session_models', '会话级模型绑定'],
+    ['session_presets', '会话级预设绑定'],
+    ['ask', '用户提问工具（§2「领域能力」一行已覆盖工具层）'],
+    ['commands', '自定义命令（同上）'],
+    ['finish', '交付契约（同上）'],
+    ['todo', '待办工具（同上）'],
+    ['protocol_tools', '协议工具（同上）'],
+    ['models', '模型配置读写'],
+    ['settings', '设置键读写（§2「外部配置」一行已描述）'],
+    // `event.rs` 在表**外**紧跟着的那段专门讲（「唯一的事件契约来源」），
+    // 单列一行会与那段重复。
+    ['event', '事件契约：§2 表后那段专门描述，不重复列进层表'],
+  ])
+
+  const srcDir = fileURLToPath(new URL('crates/app/src', ROOT))
+  const actual = fs
+    .readdirSync(srcDir, { withFileTypes: true })
+    .map((e) => (e.isDirectory() ? e.name : e.name.endsWith('.rs') ? e.name.slice(0, -3) : null))
+    .filter(Boolean)
+  assert.ok(actual.length >= 50, `顶层模块只有 ${actual.length} 个（<50）——路径或读法变了`)
+
+  const start = doc.indexOf('| 层 | 目录/文件 |')
+  assert.ok(start > 0, '架构文档里找不到层表表头——表格改名后判据已失联')
+  const end = doc.indexOf('\n\n', start)
+  const table = doc.slice(start, end > 0 ? end : undefined)
+
+  const mentioned = new Set()
+  for (const m of table.matchAll(/`([^`]+)`/g)) {
+    let v = m[1].trim()
+    if (v.endsWith('.rs')) v = v.slice(0, -3)
+    if (v.includes('::')) v = v.split('::')[0]
+    if (v.includes('/')) v = v.split('/')[0]
+    if (v) mentioned.add(v)
+  }
+  assert.ok(mentioned.size >= 20, `层表只解析到 ${mentioned.size} 个模块名（<20）`)
+
+  const missing = actual.filter((n) => !mentioned.has(n) && !EXEMPT.has(n))
+  assert.deepEqual(
+    missing,
+    [],
+    '这些顶层模块不在架构文档的层表里（读数：实际 ' +
+      actual.length +
+      ' 个，表里 ' +
+      mentioned.size +
+      ' 个）。\n' +
+      '新增一层就加一行；只是小工具就加进本用例的 EXEMPT 并写清理由。\n  ' +
+      missing.join('\n  '),
+  )
+})
+
 await runCases(cases)
