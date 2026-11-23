@@ -211,3 +211,19 @@ Goose 与 Cursor/Copilot 同赛道，但语言相同（Rust），参考价值最
 结论：**不改架构**。Goose 的可插拔 operation 是为"第三方在它上面搭产品"服务的；
 本仓的显式 loop + 命名函数是为"无人值守自迭代、每条判据都要能被反向对照证明"服务的。
 两者优化目标不同，照搬会丢掉本仓最有价值的东西——可读性。
+
+## 与 OpenHands（已拆为多仓库）的对账（2026-11-24）
+
+OpenHands 现在拆成 `OpenHands`（Canvas 前端）/ `software-agent-sdk`（Python SDK + Agent
+Server）/ `typescript-client` / `automation` 四个仓库。**只拿到 README 层**（其上游仓库内的架构文档与 OpenAPI 契约抓不到，网络受限），但有一处足够清楚：
+
+| OpenHands | 本仓 | 结论 |
+| --- | --- | --- |
+| 服务端 OpenAPI 契约 → **生成** TypeScript 客户端 | **手写**类型（ADR-17 明确不加 schema 导出端点），靠 `apiContract` 门禁 + 注释指回代码 | 架构不同，各自有成体系的门禁；**不照搬**（生成链路会引入 Rust→TS 的构建期依赖，与「单二进制、`cargo build` 即交付」冲突） |
+| REST + **WebSocket** 做流式 | **SSE**（`text/event-stream`） | SSE 单向、自动重连、可穿透中间设备；本仓场景不需要客户端→服务端的高频推送通道，选型正确 |
+| 事件与对话是**服务端一等对象**，客户端订阅 | `run_events` 表 + SSE + `since=seq` 续传 | 同构；本仓多了三层回收（终态清重型事件，只留 `outcome` 摘要） |
+
+**新增的可执行判据**（这条对账唯一的直接产出）：手写响应类型与后端 `json!` 键做
+**双向**差集。它守的正是 OpenHands 靠代码生成免费获得的那层保证——本仓没有生成，
+就得有一条判据补上。边界如实写明：只覆盖 `json!` 手写键的响应，`#[derive(Serialize)]`
+的仍靠注释。
