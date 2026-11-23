@@ -69,7 +69,21 @@ impl DbDiskUsage {
     }
 }
 
-/// messages 行 → Message 结构（列顺序与所有 SELECT 一致）。
+/// `messages` 表全部业务列（顺序即 [`row_to_message`] 的列序，必须与之一致）。
+///
+/// 两处查询（[`Db::list_messages`] 全量 / [`Db::load_history`] 可见集）共用同一份
+/// 列清单。此前两处各自硬编码一遍 21 列，增列时漏改一处就会让 `row_to_message`
+/// 读到错位的列——而 SQLite 不做类型校验，错位只会表现为「字段串了」的脏数据，
+/// 不报错。这是 `RUN_COLUMNS` 早已解决过的同一问题，`messages` 这里漏了。
+///
+/// 注意：本常量**只是列清单**，`WHERE` / `ORDER BY` 仍由各查询自己写
+/// （两者语义不同：全量包含被压缩行，可见集排除）。
+pub(in crate::db) const MESSAGE_COLUMNS: &str = "id, session_id, role, content, tool_calls, \
+     tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, \
+     total_tokens, cache_read_tokens, cache_write_tokens, superseded_by, compacted_at, \
+     surface_seq, images, kind, reasoning, created_at";
+
+/// messages 行 → Message 结构（列顺序与 [`MESSAGE_COLUMNS`] 一致）。
 pub(in crate::db) fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
         id: r.get(0)?,

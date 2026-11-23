@@ -124,12 +124,10 @@ impl Db {
 
     pub fn list_messages(&self, session_id: &str) -> anyhow::Result<Vec<Message>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
-                    prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-                    superseded_by, compacted_at, surface_seq, images, kind, reasoning, created_at
-             FROM messages WHERE session_id=?1 ORDER BY COALESCE(surface_seq, id) ASC, id ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id=?1 \
+             ORDER BY COALESCE(surface_seq, id) ASC, id ASC"
+        ))?;
         let rows = stmt.query_map([session_id], row_to_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -200,13 +198,10 @@ impl Db {
     /// [摘要行 + 未被取代的尾部]，不会出现「全量历史 + 摘要」双重膨胀。
     pub fn load_history(&self, session_id: &str) -> anyhow::Result<Vec<Message>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
-                    prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-                    superseded_by, compacted_at, surface_seq, images, kind, reasoning, created_at
-             FROM messages WHERE session_id=?1 AND superseded_by IS NULL
-             ORDER BY COALESCE(surface_seq, id) ASC, id ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id=?1 AND superseded_by IS NULL \
+             ORDER BY COALESCE(surface_seq, id) ASC, id ASC"
+        ))?;
         let rows = stmt.query_map([session_id], row_to_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
