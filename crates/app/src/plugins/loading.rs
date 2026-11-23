@@ -8,6 +8,21 @@ use crate::hot_reload::ReloadOutcome;
 use std::path::Path;
 use tokio::sync::RwLock;
 impl PluginManager {
+    /// 当前**工具集合代次**（见 [`PluginManager::revision`] 字段）。
+    ///
+    /// 无锁读，供 agent 循环每轮比对用（与 `mcp.revision()` 同一形态）。
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 已连接插件及其工具清单**可能**已变化：代次 +1。
+    ///
+    /// 所有改变连接状态的地方都必须调用——连接写回、断开、禁用、热重载对账。
+    /// 漏一处不会报错，症状是「那个动作之后模型仍看到旧工具清单」。
+    pub(in crate::plugins) fn bump_revision(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     /// 加载 `data_dir/plugins.json`。配置缺失 → 空管理器；配置损坏 → 记录错误，空管理器
     /// （不阻塞服务启动）。`http` 为共享客户端（见 `llm::build_client`）。
     ///
@@ -20,6 +35,7 @@ impl PluginManager {
             plugins: RwLock::new(plugins),
             http,
             fingerprint: std::sync::Mutex::new(crate::hot_reload::fingerprint_of(&path)),
+            revision: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -114,6 +130,11 @@ impl PluginManager {
         }
         if !to_connect.is_empty() {
             self.connect_many(&to_connect).await;
+        }
+        // 增删改都可能改变工具集合（改配置也许换了 url、删掉的插件工具要消失）：
+        // 有变更就递增代次（与 `mcp::reconcile_scope` 同条）。
+        if !added.is_empty() || !changed.is_empty() || !removed.is_empty() {
+            self.bump_revision();
         }
         let outcome = ReloadOutcome {
             added,

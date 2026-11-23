@@ -11,7 +11,7 @@ impl PluginManager {
     /// 断开指定插件（Connected → Idle）。
     pub async fn disconnect(&self, name: &str) -> bool {
         let mut guard = self.plugins.write().await;
-        if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
+        let found = if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
             // **必须递增代次**（2026-11-24 补齐，与 `mcp::disconnect` 对齐）：连接是异步的，
             // 在飞的那次握手回来时 `accepts_connect_result` 会校验代次——不递增的话，
             // 「点了断开，过一会它自己又连上」就会复现。`Plugin::generation` 的文档
@@ -22,7 +22,12 @@ impl PluginManager {
             true
         } else {
             false
+        };
+        if found {
+            // 断开使该插件的工具从下发集合消失：通知每个工具轮重建（与 mcp 侧同条）。
+            self.bump_revision();
         }
+        found
     }
 
     /// 断开并立即重连指定插件。
@@ -54,6 +59,9 @@ impl PluginManager {
             tracing::info!(plugin = %name, "插件已启用，立即连接");
             self.connect_many(&[name.to_string()]).await;
         } else {
+            // 禁用即断开：其工具必须从下一个工具轮起从下发集合消失。连接路径自己会在
+            // 写回 Connected 时递增代次，禁用这条（直接置 Idle）得自己来（与 mcp 侧同条）。
+            self.bump_revision();
             tracing::info!(plugin = %name, "插件已禁用");
         }
         Ok(())

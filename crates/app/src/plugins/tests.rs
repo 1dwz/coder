@@ -780,3 +780,61 @@ async fn 断开与禁用都递增代次() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **工具集合代次**：所有改变连接状态的动作都要递增，否则 agent 循环察觉不到。
+///
+/// 为什么（2026-11-24 实测）：`CapabilitySnapshot` 此前只有 `mcp_revision` 维度，
+/// 插件热重载 / 设置页启用 / 连接完成都不会触发那一轮重建 schemas——模型刚启用插件
+/// 却说「没有那个工具」，要等下一次 run 才生效。
+///
+/// 反向对照：删掉任一处的 `bump_revision()` → 对应用例红。
+#[tokio::test]
+async fn 代次在断开禁用与对账时递增() {
+    let dir = tmp_dir("revision");
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "a", "url": "http://127.0.0.1:1", "enabled": true } ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    let r0 = mgr.revision();
+
+    mgr.disconnect("a").await;
+    let r1 = mgr.revision();
+    assert!(r1 > r0, "断开必须递增工具集合代次: {r0} -> {r1}");
+
+    mgr.set_enabled("a", false).await.expect("禁用应成功");
+    let r2 = mgr.revision();
+    assert!(r2 > r1, "禁用必须递增工具集合代次: {r1} -> {r2}");
+
+    // 对账：配置变更（改 url）也算工具集合可能变化
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "a", "url": "http://127.0.0.1:9", "enabled": false } ] }"#,
+    )
+    .unwrap();
+    mgr.reload_if_changed().await;
+    let r3 = mgr.revision();
+    assert!(r3 > r2, "配置变更对账必须递增工具集合代次: {r2} -> {r3}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 两个维度的代次都要进 `CapabilitySnapshot`，否则那一维度变了也察觉不到。
+///
+/// 反向对照：从 struct 里删掉 `plugins_revision` 字段 → 本用例编译不过（那正是目的：
+/// 让「漏一个维度」变成编译期错误而不是运行期静默）。
+#[test]
+fn 能力快照同时携带两个维度的代次() {
+    use crate::agent::CapabilitySnapshot;
+    let a = CapabilitySnapshot::of(".", 1, 1);
+    let mcp_changed = CapabilitySnapshot::of(".", 2, 1);
+    let plugins_changed = CapabilitySnapshot::of(".", 1, 2);
+    assert_ne!(a, mcp_changed, "MCP 代次变了，快照必须不同");
+    assert_ne!(a, plugins_changed, "插件代次变了，快照必须不同");
+    assert_eq!(
+        a,
+        CapabilitySnapshot::of(".", 1, 1),
+        "两项都没变时快照必须相等"
+    );
+}

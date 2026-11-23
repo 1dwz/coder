@@ -34,7 +34,7 @@ pub(super) async fn run_exec(
     // 任务创建后目录被删、排队中的任务、恢复的旧 run 都在这里兜住：只判创建时不够，
     // 因为这些任务的相对路径基准已经失效，却仍握着写类工具——`write_file` 的
     // `create_dir_all(parent)` 会把目录骨架静默重建出来。
-    let mut caps = CapabilitySnapshot::of(&cwd, state.mcp.revision());
+    let mut caps = CapabilitySnapshot::of(&cwd, state.mcp.revision(), state.plugins.revision());
     if !caps.workspace_exists {
         tracing::warn!(
             session = %session_id,
@@ -354,7 +354,7 @@ pub(super) async fn run_exec(
         // 能力边界**每个工具轮重新确认**：改了模式（设置页「模式」分区保存也算）、工作区被删，
         // 从这一轮起立即生效——下发集合与执行拒绝同时收紧。
         // 位置在注入之后、组装请求之前：此刻重建的 `schemas` 才是本次请求真正下发的那一份。
-        let now = CapabilitySnapshot::of(&cwd, state.mcp.revision());
+        let now = CapabilitySnapshot::of(&cwd, state.mcp.revision(), state.plugins.revision());
         if now != caps {
             caps = now;
             schemas = build_round_tools(state, &cwd, Some(session_id)).await;

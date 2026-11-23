@@ -90,6 +90,9 @@ impl PluginManager {
                         }
                         tracing::info!(plugin = %name, tools = tools.len(), "插件已连接");
                         p.status = PluginStatus::Connected { manifest, tools };
+                        // 工具集合变了：让每个工具轮的能力边界比较察觉
+                        // （与 `mcp` 侧连接成功时同一条，见 `McpManager::bump_revision`）。
+                        self.bump_revision();
                     }
                 }
                 Ok((name, Err(error))) => {

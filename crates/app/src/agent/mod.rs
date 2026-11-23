@@ -417,13 +417,20 @@ pub(super) struct CapabilitySnapshot {
     /// 加载完却看不到自己声明的工具，只能对着结果空转，直到用户再发一条消息。
     /// 代价是一次无锁读；代次不变时不触发任何重建。
     pub(super) mcp_revision: u64,
+    /// 插件工具集合代次（`PluginManager::revision`）。
+    ///
+    /// 与 `mcp_revision` 同因同法：插件热重载 / 设置页启用 / 连接完成，都会改变下发的
+    /// 工具清单。此前这一项**缺失**，于是那些动作要等到下一个 run 才生效——模型刚启用
+    /// 插件却说「没有那个工具」。补上后与 MCP 维度对齐。
+    pub(super) plugins_revision: u64,
 }
 
 impl CapabilitySnapshot {
-    pub(super) fn of(cwd: &str, mcp_revision: u64) -> Self {
+    pub(super) fn of(cwd: &str, mcp_revision: u64, plugins_revision: u64) -> Self {
         Self {
             workspace_exists: crate::workspaces::dir_exists(cwd),
             mcp_revision,
+            plugins_revision,
         }
     }
 }

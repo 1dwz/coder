@@ -109,6 +109,13 @@ pub struct PluginManager {
     /// `plugins.json` 的上次读取指纹（存在性 + mtime + 大小），供热重载判定「变没变」。
     /// 固定长度，不随运行时间增长（7x24 标准）。
     fingerprint: std::sync::Mutex<crate::hot_reload::FileFingerprint>,
+    /// **工具集合代次**：任何可能改变「已连接插件及其工具清单」的动作都 +1。
+    ///
+    /// 与 `mcp::McpManager::revision` 同因同法。agent 循环每轮用它判断「能力边界变了没」
+    /// ——`CapabilitySnapshot` 之前只有 MCP 维度、没有插件维度，于是插件热重载 / 设置页
+    /// 启用插件 / 连接成功，**都不会**让那一轮重建 schemas：模型继续看到旧的工具清单，
+    /// 直到下一次 run 或能力边界的别的维度变化。症状是「刚启用插件，模型说没有那个工具」。
+    revision: std::sync::atomic::AtomicU64,
 }
 
 // 指纹口径（mtime + 大小）见 [`crate::hot_reload::FileFingerprint`]——与 mcp.rs 共用唯一实现。
