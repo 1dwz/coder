@@ -5173,8 +5173,14 @@ fn 主循环必须有轮次上限且超限报error() {
             "run_loop 里没有生效的轮次上限检查（`if rounds_done > MAX_ROUNDS`）——             删掉它不会有编译错误，只会有「一直跑到用户手动停」"
         );
     assert!(
-        src.contains("ChatEvent::error(msg.clone())"),
+        src.contains("ChatEvent::error(msg)"),
         "超限分支必须 emit error 事件，让用户看到原因而不是静默停止"
+    );
+    // **必须返回 `None`**：`finalize_run` 对 `Some` 判 `done`、对 `None` 判 `error`。
+    // 返回 `Some` 会让会话列表把「转圈被截断」显示成成功（2026-11-24 实测到过）。
+    assert!(
+        !src.contains("return Some(msg)"),
+        "超限分支返回了 `Some`——那会被 finalize_run 判成 done，会话列表显示成功"
     );
 }
 

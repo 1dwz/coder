@@ -319,8 +319,12 @@ pub(super) async fn run_exec(
                  请检查最近的对话与工具结果，调整任务描述或先手动完成其中一部分后重新提交。"
             );
             tracing::error!(run = %sink.run_id(), rounds = rounds_done, limit = MAX_ROUNDS, "任务超过轮次上限，停止执行");
-            let _ = sink.emit(&ChatEvent::error(msg.clone()));
-            return Some(msg);
+            let _ = sink.emit(&ChatEvent::error(msg));
+            // **必须返回 `None`**：`finalize_run` 对 `Some` 判 `done`、对 `None` 判
+            // `error`（并从 `sink.last_error()` 取文案，刚 emit 的那条就是它）。
+            // 返回 `Some` 会让会话列表把「转圈被截断」显示成成功——用户以为交付了。
+            // 2026-11-24 实测到过这个不一致：emit 的是 error 事件，落库却是 done。
+            return None;
         }
 
         // 每轮 LLM 调用前的自动压缩检查
