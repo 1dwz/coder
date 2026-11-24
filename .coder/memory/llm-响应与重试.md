@@ -313,6 +313,26 @@ user before proceeding." }`，`isError: true`。那句后缀解决的是真实�
 **结论：不改架构。这是第八条排除性结论。** 新增的判据只有 `run_command` 一条；
 其余 18 个工具的描述里若出现数字，将来同法补。
 
+## 检查点的实际形态（2026-11-24 从生产库核实，别重查）
+
+压缩检查点是一个 **JSON 信封**，`content` 里五个字段（`summary` / `checkpoint` /
+`tokens_before` / `tokens_after` / `dropped_count`）。其中 `checkpoint` 是**给模型的
+完整指令文本**，结构是三段：
+
+1. **英文引导语**（`CHECKPOINT_PREAMBLE`）：说明这是自动生成的检查点、把内容当背景而
+   不是活动指令、「只回应此检查点之后的最新 user 消息」。
+2. `<compacted-summary>…</compacted-summary>`：中文摘要正文，六节结构
+   （Primary Request and Intent / Key Technical Concepts / …）。
+3. `SUMMARY_END_MARKER`：「respond to the message below, not the checkpoint above」。
+
+英文引导语 + 中文摘要**不是语言不一致**：引导语是指令，摘要才是内容。
+
+**消息顺序**（生产库实测）：检查点是**保留序列的第 1 条**，后面紧跟被保留的近期消息。
+所以「respond to the message below」指向的是那些保留消息，不是它自己——若哪天有人
+把检查点挪到最后，模型就会收到「回应下面那条」而下面什么都没有。顺序是这个协议的一部分。
+
+实测压缩效果：`483,952 → 26,552 token`（折叠 93 条）、`602,972 → 548,919`（折叠 16 条）。
+
 ## 与 goose / OpenHands 的故障处理对账（2026-11-24）
 
 读的是 `block/goose` 的 `crates/oi-kit-*` 与 `OpenHands/software-agent-sdk`
