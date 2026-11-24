@@ -417,3 +417,29 @@ SQL 与 Go 类型从一份 schema 生成；本仓是**手写 SQL + 手工 `row_t
 **结论：数据模型不改。** crush 的单列 `Parts` 更适合「读一条消息的全部内容」这一种访问模式，
 本仓的访问模式明显更多（按会话取可见集、取最近 N 条、按 kind 过滤、按工具调用查路径），
 分列是对的。
+
+## 「上下文里的文件」（`touched_paths`）——规则 `globs` 档的唯一输入
+
+**没有独立表**：本会话「碰过哪些文件」是从**消息历史推导**的——
+`db::tool_touched_paths(session_id)` 取最近 `MAX_TOUCHED_ARGS`(50) 条
+`role='tool'` 且 `tool_name IN ('read_file','write_file','edit_file')` 的消息，
+从 `tool_args` JSON 里抽 `path` 与 `edit_file` 的 `files[].path`。
+
+消费方三处：
+- `ContextHits::compute` —— 轮边界比「命中集合变了没」，变了才重渲染 system。
+- `manual_compaction` / `polish` / `routes::prompt` —— 各自取一次。
+- `rules::body_rule_names(cwd, touched)` —— 判哪些规则带 `globs` 且命中，
+  命中的才把**正文**注入 system（未命中的只留索引行）。
+
+**与本仓对账过的 crush 有个语义差别，别照搬它的表**：crush 的 `read_files` 表记的是
+「**读过**」（`session_id + path + read_at`），本仓记的是「工具**参数里出现过**」——
+含 `write_file` / `edit_file`，不只是读。本仓的口径更宽，因为规则 `globs` 关心的是
+「这个文件是不是本轮工作的一部分」，写和改同样算。
+
+**为什么不做独立表**：多一张表就多一处「写入时机」和「会话删除时的级联」要维护
+（见 `数据与回收.md` 的级联清单），而推导版的代价只是每次扫 50 行 + 解析 JSON，
+在轮边界这个频率上不成问题。
+
+**一个已修的坑值得记**：2026-11 旧代码用**上一轮的** `touched` 重算命中集合，
+于是 `hit == 上次的 hit` 恒成立（输入没变，输出当然不变）——「模型打开文件后规则才生效」
+这条语义在轮内**从未生效过**。修法就是 `ContextHits::compute` 每次**重新取库**。
