@@ -312,3 +312,29 @@ user before proceeding." }`，`isError: true`。那句后缀解决的是真实�
 
 **结论：不改架构。这是第八条排除性结论。** 新增的判据只有 `run_command` 一条；
 其余 18 个工具的描述里若出现数字，将来同法补。
+
+## 与 goose / OpenHands 的故障处理对账（2026-11-24）
+
+读的是 `block/goose` 的 `crates/oi-kit-*` 与 `OpenHands/software-agent-sdk`
+（OpenHands 主仓已拆，agent 与 runtime 的故障逻辑都在 SDK 仓里）。
+
+**四条的结论，三条「不适用」、一条挖出了真实缺陷**：
+
+| 面 | 两家怎么做 | 本仓 | 判断 |
+| --- | --- | --- | --- |
+| 崩溃恢复 | 都不做状态机重放。OpenHands 扫未闭合 action 补 `AgentErrorEvent`（`recovery_reason="server_restart"` + `ErrorClassification(kind,retryable)`）；goose 更狠，把「有请求无响应」的 assistant 请求**整条删掉** | `backfill_dangling_tool_results` 补占位行 + `heal_orphan_tool_calls` 读时自愈，**不重跑工具** | **同构**。「工具已执行但结果没落库」这个窗口两家都没解决（goose 丢弃、OpenHands 合成 error），本仓也不必自创重放 |
+| 恢复次数上界 | goose 把 attempts 写在 kickoff 消息的 `metadata` 里（落库，重启不归零）；OpenHands 有 conversation lease 防多实例 | **原先没有** | **已修**（`d4c2080`）：`recover_attempt:<run_id>` 存 settings，超 3 次转 error |
+| 重试上界 | OpenHands 三层：次数(5) + 单次等待超 Retry-After 就停 + **累计耗时 > 2× 单次超时**；goose `MAX_RETRIES=3` + 永久 400 标记 | `RETRY_DELAYS_SECS` 表长即次数(6)，唯一一处定义 | 次数上界本仓更清楚。**「累计耗时预算」值得抄但未做**：本仓最坏 6×300s + 500s 等待 ≈ 2300s 才判死 |
+| 部分成功 | 两家都没有 run 级「部分成功」，靠逐步落库 + 末尾 error 事件 | `finish.rs` 的 `done/partial/blocked` 是**模型自报**，比两家强；但 `runs.status` 无 `interrupted` | 中断的 run 被静默重排队，用户看到「又跑了一遍」而不是「上次断在第 3 步」 |
+| 可观测性 | OpenHands 有 `/alive` `/ready` + `ServerInfo`；goose 是 LLM 驱动的 `/doctor`（会**自动换 provider**） | `health/mod.rs` 的 `degraded_because` 判据码远厚于两家 | **不适用**。goose 那种「探测后自动改写配置」正是本仓「探测会给出假绿」那条注释否决过的 |
+
+**一个值得单列的观察**：OpenHands 的 `error_classification.py` 把 `quota` 与 `auth`
+分开，并要求 `user_action: "none"|"retry"|"settings"`。本仓 `LlmError::kind()` 里额度
+耗尽落到 `upstream`，watchdog 看到 degraded 分不清「该重启」和「该充值」。这是**已知
+的小缺口**，未修——要加得先确认前端是否需要这个分流。
+
+**未做且不打算做的**（写清楚免得下次重议）：
+- OpenHands 的 `StuckDetector`（action/observation 重复模式检测）：本仓 `RecoveryBudget`
+  （压缩 1 次 / 重试 6 次 / 续写 3 次，各自独立）+ `LlmError::recovery()` 三档已在更小
+  的面上解决了「别在同一个错误上转圈」，再引一套模式检测是重复建设。
+- 事件溯源 / conversation lease / 多实例语义：单进程单用户不需要。
