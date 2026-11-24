@@ -443,3 +443,25 @@ SQL 与 Go 类型从一份 schema 生成；本仓是**手写 SQL + 手工 `row_t
 **一个已修的坑值得记**：2026-11 旧代码用**上一轮的** `touched` 重算命中集合，
 于是 `hit == 上次的 hit` 恒成立（输入没变，输出当然不变）——「模型打开文件后规则才生效」
 这条语义在轮内**从未生效过**。修法就是 `ContextHits::compute` 每次**重新取库**。
+
+## 工具 schema 的 DSL（`tool_schema.rs`）：新工具必须用它
+
+**现状**：4 个模块已迁移（`finish.rs` / `polish.rs` / `todo.rs` /
+`routes::tool_registry.rs`），其余内置工具仍是各自手写的 `serde_json::json!`。
+
+**为什么要有它**：手写时「对象 + 显式 `additionalProperties`」这个形状抄了十几遍，
+字段名/必填/开放性的口径各写各的，改一处就要全文检索。
+
+**三个 API**（`crates/app/src/tool_schema.rs`）：
+
+| 函数 | 用途 |
+| --- | --- |
+| `object(props: &[(&str, Schema, bool)])` | 对象节点，第三元是「是否必填」；**始终**显式写 `additionalProperties` |
+| `params_object(props)` | **参数根**专用：与 `object` 只差一处——根节点**不写** `additionalProperties` |
+| `string` / `int` / `bool_` / `array` / `enum_str` | 叶子类型 |
+
+**`params_object` 为什么不能直接用 `object`**：OpenAI 协议里参数根是**开放对象**，
+写死 `additionalProperties: false` 会让带额外键的调用在部分网关上被直接拒收。
+
+**新增工具必须用本 DSL 声明参数**；既有手写 schema 逐批迁移，迁移时保持 `Value` 语义等价
+（`additionalProperties` 当前一律 `true`，因此迁移不改线上行为）。
