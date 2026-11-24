@@ -834,8 +834,12 @@ pub(super) async fn run_exec(
         return Some(text);
     }
 
-    // 循环内所有退出都是 `return`（不设迭代上限、无 `break`），
-    // 故此处不可达；保留一个带原因的收尾以防未来引入 `break` 时静默停住任务。
+    // 循环内所有退出都是 `return`（无 `break`），故此处不可达；保留一个带原因的收尾
+    // 以防未来引入 `break` 时静默停住任务。
+    //
+    // **迭代有上限**（`MAX_ROUNDS`，检查在循环顶部），它走的也是 `return None`，
+    // 所以不影响本段的「不可达」结论。原文此处在 2026-11-24 加轮次上限前写的是
+    // 「不设迭代上限」——那句话现在不成立，已改。
     #[allow(unreachable_code)]
     {
         let _ = sink.emit(&ChatEvent::error(
