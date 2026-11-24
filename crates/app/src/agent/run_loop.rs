@@ -202,6 +202,8 @@ pub(super) async fn run_exec(
     let mut goal_steer: Option<String> = None;
     // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
     let mut empty_round_retried = false;
+    // 已执行的 LLM 轮次数（上限 `MAX_ROUNDS`）：超限即停，见循环顶部的检查。
+    let mut rounds_done = 0u32;
     // 模型只吐正文、未调用 finish_task 就停下来：追问一次，要求它继续干活或显式结束。
     // 整轮限一次，防止模型反复拒绝 finish 时与宿主互相空转。
     let mut finish_nudge_retried = false;
@@ -303,6 +305,22 @@ pub(super) async fn run_exec(
                     "本会话的模型已变化，本轮起即时生效（system 自述事实同步刷新）"
                 );
             }
+        }
+
+        // **轮次上限**：超限即停，并把「它转圈了」变成一条用户看得见的记录。
+        //
+        // 位置在压缩检查**之前**：压缩本身也是 LLM 请求，已经超限就不该再压。
+        // 走 `error` 终态而不是 `done`——任务没完成，标成成功会让用户以为交付了。
+        rounds_done += 1;
+        if rounds_done > MAX_ROUNDS {
+            let msg = format!(
+                "已连续执行 {rounds_done} 轮，超过单任务上限 {MAX_ROUNDS} 轮，已停止。\
+                 这通常意味着模型在同一个问题上反复尝试而无法推进。\
+                 请检查最近的对话与工具结果，调整任务描述或先手动完成其中一部分后重新提交。"
+            );
+            tracing::error!(run = %sink.run_id(), rounds = rounds_done, limit = MAX_ROUNDS, "任务超过轮次上限，停止执行");
+            let _ = sink.emit(&ChatEvent::error(msg.clone()));
+            return Some(msg);
         }
 
         // 每轮 LLM 调用前的自动压缩检查

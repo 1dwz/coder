@@ -5143,3 +5143,49 @@ async fn tool结果落库后广播block_persisted且id与落库行一致() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 主循环必须有轮次上限，且超限走 `error` 终态（不是 `done`）。
+///
+/// 为什么用**源码结构判据**而不是行为测试：`run_exec` 是 810 行的整体函数，
+/// 跑一次要真起 LLM 上游；而这条判据要守的是「那个检查还在不在」——
+/// 被删掉时不会有任何编译错误，只会在真正的死循环里表现为「一直跑到用户手动停」。
+///
+/// 判据三件事：
+///   ① `MAX_ROUNDS` 在 `round_support` 里定义且是正数；
+///   ② `run_loop` 的循环顶部有 `rounds_done > MAX_ROUNDS` 的检查；
+///   ③ 超限分支返回的是 `Some(msg)`（走 `done`）还是 `Some` 里的 error——
+///      这里断言它 `emit(ChatEvent::error(..))`，即**用户能看到原因**。
+///
+/// 反向对照（2026-11-24 实测）：删掉 `run_loop` 里那段 `if rounds_done > MAX_ROUNDS`
+/// → 本用例红并点名「找不到轮次上限检查」。
+#[test]
+fn 主循环必须有轮次上限且超限报error() {
+    let src = include_str!("run_loop.rs");
+    // **不能用裸 `contains("rounds_done > MAX_ROUNDS")`**：那样 `if false && ...`
+    // 也能过——2026-11-24 实测到过这个假绿。必须排除被短路/注释掉的形态。
+    let effective = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .any(|l| l.starts_with("if rounds_done > MAX_ROUNDS"));
+    assert!(
+            effective,
+            "run_loop 里没有生效的轮次上限检查（`if rounds_done > MAX_ROUNDS`）——             删掉它不会有编译错误，只会有「一直跑到用户手动停」"
+        );
+    assert!(
+        src.contains("ChatEvent::error(msg.clone())"),
+        "超限分支必须 emit error 事件，让用户看到原因而不是静默停止"
+    );
+}
+
+/// `MAX_ROUNDS` 的取值必须在一个合理区间内。
+///
+/// 太小会截断正常的长任务（本仓实测复杂任务 20-40 轮）；太大则失去止损意义
+/// （goose 默认 1000，那种量级在一个跑几百轮的对话里等于没有上限）。
+#[test]
+fn 轮次上限取值在合理区间() {
+    assert!(
+        (50..=300).contains(&MAX_ROUNDS),
+        "MAX_ROUNDS={MAX_ROUNDS} 不在 50..=300 之间——太小会截断长任务，太大等于没有上限"
+    );
+}
