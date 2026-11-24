@@ -10,7 +10,7 @@
 
 use super::*;
 
-/// 内置 system 模板（编译期内嵌）：把角色 / 行为契约 / 工程事实 / 规则 / 记忆 / 环境编排成 system。
+/// 内置 system 模板（编译期内嵌）：把角色 / 规则 / 记忆 / 文档索引 / 能力清单 / 环境编排成 system。
 const SYSTEM_TEMPLATE: &str = crate::prompt_builtin::SYSTEM_TEMPLATE;
 
 /// 组装系统提示词与首轮上下文，返回 `(system, context)`。

@@ -65,7 +65,9 @@ function RulesSection({ cwd }: { cwd: string | null }) {
       ) : error || !data ? (
         <LoadError what="规则" error={errText(error)} onRetry={() => void refetch()} />
       ) : data.rules.length === 0 ? (
-        <p className="f-set__hint">这个工作区没有规则文件（只有内置行为契约生效）。</p>
+        <p className="f-set__hint">
+          这个工作区没有规则文件。模型此刻只按内置身份（一句「我是谁」）与各工具自己的说明办事。
+        </p>
       ) : (
         <ul className="f-set__list">
           {data.rules.map((r) => (

@@ -61,7 +61,7 @@ description: 本机配置速查：数据目录 / 端口 / 库名 / 编码口径�
 优先级（命中即停）：`<cwd>/.coder/system.md` > `<cwd>/.pi/system.md` >
 **本会话绑定的**预设 `Models/<id>/system.md` > 内置常量。
 
-- 预设**只替换 `role`**；行为契约、机制事实、规则、记忆、环境照常注入。
+- 预设**只替换 `role`**；规则、记忆、环境照常注入（机制事实与配置事实都不在 role 里）。
 - 角色是**会话级**的：全局键 `model_preset`（空串 = 内置默认）只是「新会话从哪个角色起步」，
   首条 user 消息落库时快照进会话绑定 `session_presets`。
 - **一旦开始就不许换**：会话有 user 消息后 `POST /api/models/select` 返 409，换角色要新建会话。

@@ -54,7 +54,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 主 agent 只有一条装配路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 行为契约 / 工程事实 / 规则 / 记忆 / 环境编排成 system，其中只有 `role` 可被 `.coder/system.md`（优先）/ `.pi/system.md` 替换，`.coder/append_system.md` 追加在末尾 |
+| 提示词 | `identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 主 agent 只有一条装配路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 文档索引 / 能力清单 / 环境编排成 system，其中只有 `role` 可被 `.coder/system.md`（优先）/ `.pi/system.md` 替换，`.coder/append_system.md` 追加在末尾 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
@@ -353,7 +353,7 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 | 想做的事 | 落点 | 别忘了 |
 | --- | --- | --- |
 | 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `pipeline.rs::MUTATING_TOOLS` 分类（有测试守着）、前端工具展示注册表（`features/thread/toolview/`） |
-| 改主 agent 的系统提示词 | 身份：`.coder/system.md`（优先）/ `.pi/system.md`；追加：`.coder/append_system.md`；随版本发布的内置正文：`prompt_builtin.rs` 的常量 | 系统覆盖**只换 `role` 变量**，行为契约 / 工程事实 / 规则 / 记忆 / 环境照常注入；加新段 = 加变量 + 改 `SYSTEM_TEMPLATE` 位置（不在 Rust 里拼） |
+| 改主 agent 的系统提示词 | 身份：`.coder/system.md`（优先）/ `.pi/system.md`；追加：`.coder/append_system.md`；随版本发布的内置正文：`prompt_builtin.rs` 的常量 | 系统覆盖**只换 `role` 变量**，规则 / 记忆 / 环境照常注入；加新段 = 加变量 + 改 `SYSTEM_TEMPLATE` 位置（不在 Rust 里拼） |
 | 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |
 | 加一个 MCP server / 插件 | 配置文件，热重载自动接管 | 两条轴各自独立解析，写错一条不影响另一条 |
 | 加一个事件类型 | `event.rs` + 前端 `subscribeRun` | 终态必须是 `type=done/cancelled` **或** `terminal:true`，否则前端不收尾 |
