@@ -50,3 +50,30 @@ fn 空模式与字面量() {
     assert!(matches("tailwind.config.*", "tailwind.config.ts"));
     assert!(!matches("tailwind.config.*", "sub/tailwind.config.ts"));
 }
+
+/// **Windows 反斜杠路径必须先归一**——`glob::matches` 只认 `/` 作分隔符。
+///
+/// 为什么值得钉（2026-11-24）：本仓在 Windows 上跑，而 `std::path` 给的
+/// `to_string_lossy()` 带 `\`。`matches` 的实现里单星「不跨 `/`」——于是
+/// `*.rs` 对 `src\main.rs` 会**误判为命中**（`\` 对它是普通字符，单星照样吞）。
+///
+/// 目前只有一个调用点（`tools::search::include_matches`），它已经做了
+/// `.replace('\\', "/")` 归一。本用例把「归一前后行为不同」钉下来，
+/// 让将来新增调用点时能看见这个约束。
+///
+/// 反向对照：把 `include_matches` 里的 `.replace('\\', "/")` 删掉 →
+/// `search_code` 按 `*.rs` 过滤在 Windows 上会把 `src\a\b.rs` 也放进来。
+#[test]
+fn 反斜杠路径必须归一再交给matches() {
+    // 归一后：正确
+    assert!(matches("*.rs", "main.rs"));
+    assert!(!matches("*.rs", "src/main.rs"), "单星不跨 /");
+    assert!(matches("src/**/*.rs", "src/a/b/main.rs"));
+
+    // 未归一（`\` 当普通字符）：单星会跨过去——这正是必须先归一的理由
+    assert!(
+        matches("*.rs", "src\\main.rs"),
+        "未归一时 `*.rs` 会命中 `src\\main.rs`——`\\` 对单星是普通字符。\
+         所以任何传给 matches() 的路径都必须先 replace('\\\\', \"/\")"
+    );
+}
