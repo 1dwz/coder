@@ -588,3 +588,54 @@ fn test_trim_hard_keeps_groups() {
         Some(4000)
     );
 }
+
+/// **压缩后的消息序列必须以至少一条保留消息结尾**——检查点是倒数第二条（或更前）。
+///
+/// # 为什么这条是不变量（2026-11-24 写）
+///
+/// 检查点正文里有一句 `SUMMARY_END_MARKER`：
+/// 「respond to the message below, not the checkpoint above」——它**假设**下面还有消息。
+/// 若某次压缩把全部内容都摘要了（`kept` 为空），模型就会收到「回应下面那条」而下面
+/// 什么都没有，行为不可预期（实测里模型会复述检查点或空转）。
+///
+/// 由 `keep_recent_groups` 保证：它**无条件保留最近一组**（见那里的 `if kept.is_empty()`），
+/// 硬裁剪路径也走同一个函数。所以 `kept` 恒非空是结构性质，不是巧合。
+///
+/// 判据用纯函数直接验证，不需要真起 LLM。
+///
+/// 反向对照：把 `keep_recent_groups` 里那段「无条件保留最近一组」删掉 →
+/// 预算为 0 时 `kept` 变空，本用例红。
+#[test]
+fn 保留组永远非空哪怕预算为零() {
+    use crate::llm::ChatMessage;
+    let m = |role: &str, text: &str| ChatMessage {
+        role: role.into(),
+        content: Some(text.into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+        reasoning: None,
+    };
+    let body = vec![
+        m("user", "第一条"),
+        m("assistant", "第二条"),
+        m("user", "第三条"),
+    ];
+    // 预算 0：任何一组都放不下，但最近一组必须留下。
+    let (dropped, kept) = keep_recent_groups(&body, 0);
+    assert!(
+        !kept.is_empty(),
+        "预算为 0 时 kept 不能为空——检查点的「respond to the message below」会落空"
+    );
+    assert!(
+        !dropped.is_empty(),
+        "预算为 0 时至少前面的组要被摘要，否则压缩什么都不做"
+    );
+    // 保留的必须是**最后**一组。
+    let last = kept.last().unwrap().last().unwrap();
+    assert_eq!(
+        last.content.as_deref(),
+        Some("第三条"),
+        "无条件保留的是「最近一组」，不是任意一组"
+    );
+}
