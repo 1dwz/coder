@@ -193,6 +193,18 @@ tree-sitter 是「语法解析」（要维护多语言语法包），LSP 是「�
   另外 LSP 的收益（跳转定义、诊断）在**长会话多轮工程**里的边际价值低于「读 + 搜」，
   因为模型本来就要读全文才能改对。
 
+**2026-11-24 读 `charmbracelet/crush` 的实践，验证了「用户自己装」这个判断**：
+crush 内置 LSP（内部用 Charm 自己的 `powernap` 库托管客户端），但它的接入方式是
+**用户在配置里逐语言声明** `lsp add go --command "gopls"` / `lsp add typescript
+--command "typescript-language-server"`——server 完全由用户提供，crush 只负责拉起与
+会话隔离。也就是说「不做 LSP」的替代品不是「白得一套代码智能」，而是「让用户先装
+一套语言服务器」。
+
+顺带修正一处我写窄了的地方：crush 暴露给模型的能力不止「诊断 + 跳转定义」，还有
+`DocumentSymbols` / `FindReferences` / `Rename` / `PrepareCallHierarchy` /
+`IncomingCalls` / `OutgoingCalls`（`internal/lsp/client.go`）。若将来真要补 LSP，
+能力的预算要按这个全集估，不是按两项。
+
 **已知代价**（写清而不是假装没有）：模型看不到编译器的诊断，只能靠 `run_command` 跑
 `cargo check` 这类命令自查。本仓的 `finish_task` 有 `checks` 块（`{label, value?, ok?}`）
 让模型**自报**检查结果——这是替代方案，不是等价物。
