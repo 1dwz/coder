@@ -365,9 +365,9 @@ fn compaction_summary_keeps_surface_position() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 迁移幂等：对同一库重复 open 不报错，且新增列可读写。
+/// 重复 open 幂等：同一库连开两次不报错，历史与列都可读写。
 #[test]
-fn migration_idempotent_and_columns_present() {
+fn repeated_open_is_idempotent() {
     let dir = std::env::temp_dir().join("coder-test-migrate-idem");
     let _ = std::fs::remove_dir_all(&dir);
     let s_id;
@@ -385,7 +385,7 @@ fn migration_idempotent_and_columns_present() {
         )
         .unwrap();
     }
-    // 第二次 open 触发 migrate_messages（全部列已存在 → 走 duplicate column 分支）
+    // 第二次 open：schema 已匹配，不得重建、也不得丢数据。
     let db = Db::open(&dir).unwrap();
     let msgs = db.list_messages(&s_id).unwrap();
     assert_eq!(msgs.len(), 1);
@@ -1098,97 +1098,17 @@ fn 回退到某条用户消息时截断其后全部历史() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **旧格式库在打开时就地升级：历史会话保留**。
+/// **版本不符：旧库先归档成 `data.db.rebuild-*`，再重建空库**。
 ///
-/// 这是「用户数据永不因版本号丢失」的核心用例。用缺列的旧 schema 造库并写一条会话，
-/// 再 `Db::open`：会话必须还在、新列可用、库结构对齐到权威 DDL。
+/// 这是「删除旧库之前副本必须已落盘」的核心用例。造一个版本号不对、带数据的库，
+/// 再 `Db::open`：新库必须是空的、版本号打到当前，而旧内容必须原样躺在归档副本里
+/// ——副本是唯一的回滚点，`/api/health` 的 `db.last_rebuild_stamp` 指向它。
 ///
-/// 反向对照：把 `Db::open` 的升级分支改回「归档后整库重建」→ 断言 ① 立刻红
-/// （旧会话消失）。
+/// 反向对照：把 `archive_for_rebuild` 改成直接 `remove_db_files`（不先归档）→
+/// 本用例第一条「归档副本存在且含旧会话」立刻红。
 #[test]
-fn 旧格式库在打开时就地升级且保留历史会话() {
-    let dir = std::env::temp_dir().join("coder-test-upgrade-legacy");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    // 模拟旧版 schema（无 token / 压缩列，也没有 user_version）
-    {
-        let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
-        c.execute_batch(
-            "CREATE TABLE sessions(
-                    id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE messages(
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT,
-                    tool_calls TEXT, tool_call_id TEXT, tool_name TEXT,
-                    tool_args TEXT, tool_result TEXT, created_at TEXT NOT NULL);
-             INSERT INTO sessions(id,cwd,title,created_at,updated_at)
-                VALUES('s-old','D:/old','旧会话','2026-01-01','2026-01-01');
-             INSERT INTO messages(session_id,role,content,created_at)
-                VALUES('s-old','user','旧消息正文','2026-01-01');",
-        )
-        .unwrap();
-    }
-    let db = Db::open(&dir).unwrap();
-    // ① 旧会话与旧消息都**还在**（这是本次升级与旧行为的根本区别）
-    let sess = db
-        .get_session("s-old")
-        .unwrap()
-        .expect("升级后旧会话必须保留，不得被清库");
-    assert_eq!(sess.title, "旧会话", "会话标题必须原样保留");
-    let msgs = db.load_history("s-old").unwrap();
-    assert_eq!(msgs.len(), 1, "旧消息必须保留");
-    assert_eq!(msgs[0].content.as_deref(), Some("旧消息正文"));
-    // ② 新列已补上且可用（旧消息的这些列是 NULL）
-    let m = db
-        .insert_message(
-            &sess.id,
-            NewMessage {
-                role: "user",
-                content: Some("hello"),
-                ..NewMessage::default()
-            },
-        )
-        .unwrap();
-    db.set_message_usage(m.id, 10, 5, 15, 0, 0).unwrap();
-    assert_eq!(
-        db.message_token_totals(&sess.id).unwrap(),
-        (10, 5, 10, 0, 0)
-    );
-    // ③ 版本号已打上（再次 open 不再升级、数据仍在）
-    let db2 = Db::open(&dir).unwrap();
-    assert!(
-        db2.get_session(&sess.id).unwrap().is_some(),
-        "版本号已匹配时不得再动数据"
-    );
-    // 旧消息 1 条 + ② 新插入的 1 条
-    assert_eq!(db2.load_history("s-old").unwrap().len(), 2);
-    // ④ 升级前留了一份快照副本（极端情况下可回滚）
-    let snapshots: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains(".pre-upgrade-"))
-        .collect();
-    assert!(
-        !snapshots.is_empty(),
-        "升级必须留下快照（实测: {:?}）",
-        snapshots.iter().map(|e| e.file_name()).collect::<Vec<_>>()
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// **迁移链必须能从任何旧版本一路走到当前版本**，且用户数据保留。
-///
-/// 为什么必须钉住：`MIGRATIONS` 是稀疏登记（只登记「改了结构的那几版」），
-/// 中间版本靠 `align_columns` 补列兜底。若某次改动让「稀疏 + 兜底」不足以对齐结构，
-/// 症状会是**升级成功但运行时报 `no such column`**——启动看起来好好的。
-///
-/// 反向对照：把 `align_columns` 的用户表补列分支注掉 → v1 库升级后本用例红
-/// （`messages` 缺 token 列，`set_message_usage` 报错）。
-#[test]
-fn 任意旧版本库都能升级到当前版本且保留数据() {
-    // 覆盖「有数据的最老形态」：v1（无 token / 压缩 / 图片 / kind / reasoning 列）。
-    let dir = std::env::temp_dir().join("coder-test-upgrade-any-version");
+fn 版本不符时先归档旧库再重建空库() {
+    let dir = std::env::temp_dir().join("coder-test-rebuild-archives-first");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     {
@@ -1196,141 +1116,45 @@ fn 任意旧版本库都能升级到当前版本且保留数据() {
         c.execute_batch(
             "CREATE TABLE sessions(
                 id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE messages(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT,
-                tool_calls TEXT, tool_call_id TEXT, tool_name TEXT,
-                tool_args TEXT, tool_result TEXT, created_at TEXT NOT NULL);
-             CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
         )
         .unwrap();
         c.pragma_update(None, "user_version", 1).unwrap();
         c.execute(
             "INSERT INTO sessions(id,cwd,title,created_at,updated_at)
-             VALUES('s1','D:/x','老会话','t','t')",
-            [],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO messages(session_id,role,content,created_at)
-             VALUES('s1','user','老消息','t')",
-            [],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO settings(key,value) VALUES('llm_active','m')",
+             VALUES('s-old','D:/old','旧会话','2026-01-01','2026-01-01')",
             [],
         )
         .unwrap();
     }
     let db = Db::open(&dir).unwrap();
-    // ① 用户数据全在
-    assert!(db.get_session("s1").unwrap().is_some(), "会话必须保留");
-    assert_eq!(db.load_history("s1").unwrap().len(), 1, "消息必须保留");
-    assert_eq!(
-        db.get_setting("llm_active").unwrap().as_deref(),
-        Some("m"),
-        "设置必须保留"
+    // ① 归档副本已落盘，且旧数据在副本里可读（不是空壳）
+    let archives: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".rebuild-"))
+        .collect();
+    assert_eq!(archives.len(), 1, "必须恰好留一份归档副本");
+    let archived = rusqlite::Connection::open(archives[0].path()).unwrap();
+    let title: String = archived
+        .query_row("SELECT title FROM sessions WHERE id='s-old'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(title, "旧会话", "归档副本里必须是真数据，不是空壳");
+    drop(archived);
+    // ② 新库是空的、版本号已打到当前
+    assert!(
+        db.get_session("s-old").unwrap().is_none(),
+        "重建后的空库不得含旧会话"
     );
-    // ② 结构已对齐：老消息缺的新列可读、新写入的新列可用
-    let m = db
-        .insert_message(
-            "s1",
-            NewMessage {
-                role: "assistant",
-                content: Some("新回复"),
-                ..NewMessage::default()
-            },
-        )
-        .unwrap();
-    db.set_message_usage(m.id, 7, 3, 10, 0, 0).unwrap();
-    assert_eq!(db.message_token_totals("s1").unwrap(), (7, 3, 7, 0, 0));
-    // ③ 版本号已更新到当前
-    {
-        let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
-        let v: i64 = c
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, super::sessions::schema_version(), "必须打到当前版本");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `v6 → v7`：升级必须**真的删掉** `session_messages`，且**不碰用户数据**。
-///
-/// 反向对照：把 `migrate_v6_to_v7` 的 `DROP TABLE` 删掉（只留 log），本用例第一条断言红
-/// ——这正是「登记了迁移步骤但一步都没做」的形态，`schemaVersion.test.mjs` 只查
-/// 「有没有登记」，查不出「登记了却是空函数」。
-#[test]
-fn 升级到v7删掉跨会话信箱表且保留用户数据() {
-    let dir = std::env::temp_dir().join("coder-test-upgrade-v7-drop-inbox");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    // 造一个 v6 库：用户数据表 + 一张带数据的 session_messages。
-    {
-        let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
-        c.execute_batch(
-            "CREATE TABLE sessions(
-                id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE messages(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT,
-                tool_calls TEXT, tool_call_id TEXT, tool_name TEXT,
-                tool_args TEXT, tool_result TEXT, created_at TEXT NOT NULL);
-             CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE session_messages(
-                id INTEGER PRIMARY KEY AUTOINCREMENT, to_session_id TEXT NOT NULL,
-                from_session_id TEXT NOT NULL, from_run_id TEXT, correlation_id TEXT NOT NULL,
-                hops INTEGER NOT NULL DEFAULT 1, mode TEXT NOT NULL, content TEXT NOT NULL,
-                consumed INTEGER NOT NULL DEFAULT 0, message_id INTEGER, created_at TEXT NOT NULL);",
-        )
-        .unwrap();
-        c.pragma_update(None, "user_version", 6).unwrap();
-        c.execute(
-            "INSERT INTO sessions(id,cwd,title,created_at,updated_at)
-             VALUES('s1','D:/x','老会话','t','t')",
-            [],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO messages(session_id,role,content,created_at)
-             VALUES('s1','user','老消息','t')",
-            [],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO session_messages(to_session_id,from_session_id,correlation_id,mode,content,created_at)
-             VALUES('s1','s2','xs-1','mail','一封信','t')",
-            [],
-        )
-        .unwrap();
-    }
-    let db = Db::open(&dir).unwrap();
-    // ① 信箱表已不存在（连索引一起）
-    {
-        let c = db.lock().unwrap();
-        let n: i64 = c
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'session_messages%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n, 0, "v7 必须把 session_messages 及其索引整份删掉");
-    }
-    // ② 用户数据一行不丢
-    assert!(db.get_session("s1").unwrap().is_some(), "会话必须保留");
-    assert_eq!(db.load_history("s1").unwrap().len(), 1, "消息必须保留");
-    // ③ 版本已打到当前
-    {
-        let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
-        let v: i64 = c
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, super::sessions::schema_version());
-    }
+    assert_eq!(db.list_sessions_with_runs().unwrap().len(), 0);
+    // ③ 健康读数指向那份归档（取证入口）
+    let stamp = db
+        .file_stats()
+        .last_rebuild_stamp
+        .expect("重建后必须报出归档时间戳");
+    assert!(archives[0].file_name().to_string_lossy().contains(&stamp));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1375,12 +1199,12 @@ fn 非SQLite文件不得被删除也不得静默重建() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 健康读数必须能回答「库是不是刚被升级过」：升级成功后 `last_rebuild_stamp` 非空。
+/// 健康读数必须能回答「库是不是刚被重建过」，且指向的副本真实存在。
 ///
-/// 为什么必须有：升级是**成功路径**（`Db::open` 返回 Ok），出问题时用户看到的可能只是
-/// 「某些列不对」，而日志里只有一行 INFO。没有这条读数，取证只能靠翻日志与文件时间。
+/// 为什么必须有：重建是**成功路径**（`Db::open` 返回 Ok），日志只有一行 warn，
+/// 而用户看到的是「我的会话全没了」。这条读数让人不必翻日志就能定位归档副本。
 #[test]
-fn 取证读数_升级后能说出最近一次快照时间戳() {
+fn 取证读数_重建后能说出归档时间戳() {
     let dir = std::env::temp_dir().join("coder-test-rebuild-stamp-readout");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1392,7 +1216,7 @@ fn 取证读数_升级后能说出最近一次快照时间戳() {
         "全新库不该报「重建过」"
     );
     drop(db);
-    // 造一个版本号不对的合法库 → open → 走快照 + 就地升级。
+    // 把已建好的库标成旧版本 → 再次 open 会走归档 + 重建。
     {
         let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
         c.pragma_update(None, "user_version", 1).unwrap();
@@ -1401,7 +1225,7 @@ fn 取证读数_升级后能说出最近一次快照时间戳() {
     let stamp = db
         .file_stats()
         .last_rebuild_stamp
-        .expect("升级后必须报出快照时间戳");
+        .expect("重建后必须报出归档时间戳");
     // `%Y%m%d` + `-` + `%H%M%S%3f` = 8 + 1 + 9 = 18 位。
     assert_eq!(
         stamp.len(),
@@ -1413,29 +1237,28 @@ fn 取证读数_升级后能说出最近一次快照时间戳() {
         "时间戳第 9 位必须是日期与时间的分隔符，实际: {stamp}"
     );
     assert!(
-        dir.join(format!("data.db.pre-upgrade-{stamp}")).is_file(),
-        "读数指向的快照文件必须真实存在（否则读数会把人引到空处）"
+        dir.join(format!("data.db.rebuild-{stamp}")).is_file(),
+        "读数指向的归档文件必须真实存在（否则读数会把人引到空处）"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **升级快照永不因数量被回收**：那是这台机器上可能唯一一份含用户数据的副本。
+/// **归档副本永不按数量回收**：那是这台机器上可能唯一一份含用户数据的副本。
 ///
-/// 为什么必须钉住（2026-11-21 实测事故）：旧实现把「重建后留下的空壳归档」的
-/// 保留上限（3 份）套在升级快照上，而两者性质完全不同——空壳归档可以丢，
-/// 升级快照是回滚点。实测那一轮里，7.8 MB 的真实会话数据就差一点被后续升级挤掉。
+/// 为什么必须钉住（2026-11-21 实测事故）：旧实现把「空壳归档保留 3 份」的上限套在
+/// 真数据副本上，实测那一轮里 7.8 MB 的真实会话数据差点被后续升级挤掉。
 ///
-/// 反向对照：把 `archive_snapshot` 末尾加回 `prune_old_db_archives(db_path, 3)`
-/// → 连做 5 轮升级后本用例红（只剩 3 份）。
+/// 反向对照：在 `archive_for_rebuild` 之后加回「只保留最近 3 份」的清理 →
+/// 连做 5 轮重建后本用例红（只剩 3 份）。
 #[test]
-fn 升级快照不因反复升级被回收() {
-    let dir = std::env::temp_dir().join("coder-test-upgrade-snap-keep");
+fn 归档副本不因反复重建被回收() {
+    let dir = std::env::temp_dir().join("coder-test-rebuild-snap-keep");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("data.db");
     // 5 轮足够证明「不回收」：旧实现（上限 3）在此会红。
     let rounds = 5;
-    // 每轮造一个「合法 SQLite 但版本号不对、且有数据」的库 → open 走升级分支。
+    // 每轮造一个「合法 SQLite 但版本号不对、且有数据」的库 → open 走归档 + 重建。
     for i in 0..rounds {
         let _ = std::fs::remove_file(&p);
         {
@@ -1458,11 +1281,11 @@ fn 升级快照不因反复升级被回收() {
     let snapshots = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains(".pre-upgrade-"))
+        .filter(|e| e.file_name().to_string_lossy().contains(".rebuild-"))
         .count();
     assert!(
         snapshots >= rounds,
-        "升级快照必须逐轮保留（实际 {snapshots} 份，期望 ≥ {rounds}）；         删掉它们等于删掉唯一的回滚点"
+        "归档副本必须逐轮保留（实际 {snapshots} 份，期望 ≥ {rounds}）；删掉它们等于删掉唯一的回滚点"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

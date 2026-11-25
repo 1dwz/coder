@@ -1,12 +1,14 @@
 //! 建表 / 建索引 / 会话删除 / 表存在性探测。
 //!
-//! # 没有迁移层（2026-11 起）
+//! # 没有迁移层（2026-11 起，2026-11-25 彻底删除）
 //!
-//! 本仓是单人自托管，没有「旧版二进制 + 旧库」需要并行兼容的部署形态。因此不再保留
-//! 逐次 `ALTER TABLE` 的补列迁移：schema 版本不符时**直接删库重建**
-//! （见 [`super::sessions::Db::open`] 的 `SCHEMA_VERSION` 判定）。
+//! 本仓是单人自托管，没有「旧版二进制 + 旧库」需要并行兼容的部署形态。因此不保留
+//! 逐次 `ALTER TABLE` 的补列迁移：schema 版本不符时**先 `VACUUM INTO` 归档成
+//! `data.db.rebuild-<stamp>`，再删原库、重建空库**（见 [`super::sessions::Db::open`]
+//! 的 `SCHEMA_VERSION` 判定）。归档副本是回滚点，`/api/health` 的
+//! `db.last_rebuild_stamp` 直接报出它的时间戳。
 //!
-//! 代价是升级会丢历史会话；收益是 schema 只有一份权威定义，不存在「幽灵列」
+//! 收益是 schema 只有一份权威定义，不存在「幽灵列」
 //! （`runs.role` / `runs.mode` 这类当年为回滚保留、后来必须再写迁移去删的列），
 //! 也不会出现「新库与旧库列序不同、`row_to_*` 的下标必须同时兼容两者」这种隐性耦合。
 
@@ -15,7 +17,7 @@ use super::*;
 /// 权威 schema（**唯一**事实源）。
 ///
 /// 库在 [`Db::open`](super::sessions::Db::open) 里按 `SCHEMA_VERSION` 判定：
-/// 版本不符即整库重建，因此这里建的永远是全新库。所有语句仍带 `IF NOT EXISTS`
+/// 版本不符即归档后整库重建，因此这里建的永远是全新库。所有语句仍带 `IF NOT EXISTS`
 /// （重建后首次 open 之外的路径、以及测试里重复 open 都不该炸）。
 ///
 /// 设计要点：
@@ -145,197 +147,6 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
 ",
     )?;
     Ok(())
-}
-
-/// 把**已有数据**的旧库就地升级到当前 schema。
-///
-/// # 升级模型：显式的版本链（`v(n) → v(n+1)` 一步一个函数）
-///
-/// 版本不符时**不再整库重建**（那会让每次发版清空历史会话）。改成逐级调用迁移函数：
-///
-/// ```text
-/// 旧库(user_version = 4) ──migrate_v4_to_v5──▶ v5 结构（数据一行不丢）──▶ 打 user_version = 5
-/// ```
-///
-/// 每次改 schema 就 `SCHEMA_VERSION += 1` 并**加一个 `migrate_vN_to_vN+1`**（同时登记到
-/// [`MIGRATIONS`]）。从更旧的库升上来时会依次跑过中间每一步，因此只需保证「每一小步
-/// 自身正确」，不必写 1→N 的跳跃逻辑。这与「json → json 转换」是同一个思路：每步都
-/// 定义「旧形状 → 新形状」，数据跟着转换，而不是丢掉重来。
-///
-/// # 两条硬边界
-///
-/// 1. **用户数据表永不删行**：`sessions` / `messages` / `settings` / `compactions` /
-///    `session_todos` 只允许 `ALTER TABLE ADD COLUMN`（补缺列）或 `UPDATE`（改写值）。
-///    迁移函数里写 `DROP TABLE` 或 `DELETE FROM` 这三张表属于**违规**。
-/// 2. **找不到迁移路径就拒绝启动**（保留原文件），不是「猜一个」。未知版本号说明库来自
-///    别的代码分支，继续跑只会以更隐蔽的方式出错。
-pub(in crate::db) fn upgrade_schema(conn: &Connection, from: i64) -> anyhow::Result<()> {
-    // 版本 0（无版本号的远古库）与已删功能的中间版本都可能存在；统一按「跑遍所有
-    // 比 from 大的迁移步骤」处理，因此 0 直接落到第一步。
-    let mut version = from;
-    for (target, migrate) in MIGRATIONS {
-        if *target <= version {
-            continue;
-        }
-        tracing::info!(from = version, to = target, "升级数据库 schema（数据保留）");
-        migrate(conn)?;
-        version = *target;
-    }
-    // 结构对齐兜底：迁移链覆盖了「已知的旧版本」，但同一版本内加列（发版时忘了升版本号）
-    // 仍是可能的。这里按权威 DDL 补齐缺列，保证 `row_to_*` 不会读到不存在的列。
-    // 只补列、不删行；多出来的历史列无害（所有 SELECT 都写全列名，不依赖列序）。
-    align_columns(conn)?;
-    Ok(())
-}
-
-/// 版本迁移表：`(目标版本, 迁移函数)`，**必须按目标版本升序**。
-///
-/// 新增一步的做法：`SCHEMA_VERSION += 1`，在下面加 `migrate_vN_to_vN1`，并在这里登记一行。
-pub(in crate::db) type Migration = (i64, fn(&Connection) -> anyhow::Result<()>);
-
-/// 升级链本身（见 [`Migration`] 的登记约定）。
-pub(in crate::db) const MIGRATIONS: &[Migration] = &[
-    (5, migrate_v4_to_v5),
-    (6, migrate_v5_to_v6),
-    (7, migrate_v6_to_v7),
-];
-
-/// `v6 → v7`：删除跨会话信箱表（该子系统整份移除）。**派生表，可重建**。
-///
-/// 为什么可以直接 DROP：`session_messages` 的每一行都是一次瞬时投递（一行一次），
-/// 投递完成即被消费、过期即被周期维护回收——它不是用户数据，也不承载任何可回读的
-/// 会话正文。跨会话整份移除后它不再有读写方，留着只是库里的死重。
-///
-/// 用户数据表（`sessions` / `messages` / `settings` / `compactions` / `session_todos` /
-/// `session_goals`）一行不动。
-fn migrate_v6_to_v7(conn: &Connection) -> anyhow::Result<()> {
-    if table_exists(conn, "session_messages")? {
-        tracing::info!(
-            table = "session_messages",
-            "升级：删除已移除功能的派生表（可重建）"
-        );
-        conn.execute("DROP TABLE IF EXISTS session_messages", [])?;
-    }
-    Ok(())
-}
-
-/// `v5 → v6`：新增 `session_goals` 表。**无需搬数据**。
-///
-/// `create_schema` 里的 `CREATE TABLE IF NOT EXISTS session_goals` 会在本函数之后
-/// 立刻执行，旧库里没有这张表时由它建出；这里保留一步是为了让升级链「版本 ⇄ 步骤」
-/// 保持一一对应（`schemaVersion.test.mjs` 的判据），而不是靠对建表顺序的隐含假设。
-fn migrate_v5_to_v6(_conn: &Connection) -> anyhow::Result<()> {
-    tracing::info!("升级：新增 session_goals（/goal 持久目标），旧库数据不受影响");
-    Ok(())
-}
-
-/// `v4 → v5`：删除两份派生表（向量检索整份移除）。用户数据表一律不动。
-///
-/// 向量索引表是纯派生数据（可随时从工作区重建），删掉它们不影响任何会话正文与配置。
-/// 派生表 `runs` / `run_events` / `run_inputs` / `run_queue` 的
-/// 陈旧列由 [`align_columns`] 统一处理（缺列才重建，多列留着）。
-fn migrate_v4_to_v5(conn: &Connection) -> anyhow::Result<()> {
-    for doomed in ["code_chunks", "code_files"] {
-        if table_exists(conn, doomed)? {
-            tracing::info!(table = doomed, "升级：删除已移除功能的派生表（可重建）");
-            conn.execute(&format!("DROP TABLE IF EXISTS {doomed}"), [])?;
-        }
-    }
-    Ok(())
-}
-
-/// 用户数据表：升级时只补列、绝不丢行。
-pub(in crate::db) const USER_DATA_TABLES: &[&str] = &[
-    "sessions",
-    "messages",
-    "settings",
-    "compactions",
-    "session_todos",
-    "session_goals",
-];
-
-/// 派生/瞬时表：列结构过旧时**整表重建**（行描述的是一瞬执行态，重建代价可接受）。
-pub(in crate::db) const DERIVED_TABLES: &[&str] =
-    &["runs", "run_events", "run_inputs", "run_queue"];
-
-/// 按权威 DDL 对齐现有库的列结构：派生表缺列就整表重建；用户数据表只补缺列。
-fn align_columns(conn: &Connection) -> anyhow::Result<()> {
-    let mem = Connection::open_in_memory()?;
-    create_schema(&mem)?;
-
-    for table in DERIVED_TABLES {
-        if !table_exists(conn, table)? {
-            continue;
-        }
-        let want = existing_columns(&mem, table)?;
-        let have = existing_columns(conn, table)?;
-        if want.iter().all(|c| have.contains(c)) {
-            continue; // 列结构已满足；多出来的历史列无害
-        }
-        tracing::warn!(
-            table,
-            ?want,
-            ?have,
-            "派生表列结构过旧，整表重建（不影响 sessions/messages/settings）"
-        );
-        conn.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
-    }
-    for table in USER_DATA_TABLES {
-        if !table_exists(conn, table)? {
-            continue;
-        }
-        let want = existing_columns(&mem, table)?;
-        let have = existing_columns(conn, table)?;
-        for col in want {
-            if have.contains(&col) {
-                continue;
-            }
-            let def = column_definition(&mem, table, &col)?;
-            tracing::info!(table, column = %col, "旧库缺列，就地补上（历史数据保留）");
-            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {def}"), [])?;
-        }
-    }
-    Ok(())
-}
-
-/// 一张表当前的列名集合（`PRAGMA table_info`）。
-fn existing_columns(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let cols = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(cols)
-}
-
-/// 某列在权威 DDL 里的完整定义片段（`name TYPE ...`），供 `ALTER TABLE ADD COLUMN` 使用。
-fn column_definition(
-    conn_with_schema: &Connection,
-    table: &str,
-    column: &str,
-) -> anyhow::Result<String> {
-    let mut stmt = conn_with_schema.prepare(&format!("PRAGMA table_info({table})"))?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(1)?,         // name
-            r.get::<_, String>(2)?,         // type
-            r.get::<_, i64>(3)?,            // notnull
-            r.get::<_, Option<String>>(4)?, // default
-        ))
-    })?;
-    for row in rows {
-        let (name, ty, notnull, default) = row?;
-        if name != column {
-            continue;
-        }
-        let mut def = format!("{name} {ty}");
-        if notnull != 0 {
-            if let Some(d) = &default {
-                def.push_str(&format!(" NOT NULL DEFAULT {d}"));
-            }
-        }
-        return Ok(def);
-    }
-    anyhow::bail!("权威 schema 里找不到 {table}.{column}")
 }
 
 /// 建索引（必须在 [`create_schema`] 之后调用：索引引用的列此刻才保证存在）。

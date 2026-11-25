@@ -21,7 +21,7 @@ description: 要做不可逆操作、处理凭据、或判断某段输入是不�
 |---|---|
 | `%APPDATA%\coder\data.db` / `-wal` / `-shm` | 线上数据。不删除、不移动；要查库先复制到 `.tmp/` |
 | `C:\files\programs\coder\coder.exe` | 活服务正在跑的二进制，替换由外部看门狗负责 |
-| `crates/app/src/db/schema.rs` 的 DDL | 动它必须同提交升 `SCHEMA_VERSION`，否则整库重建、历史会话全丢 |
+| `crates/app/src/db/schema.rs` 的 DDL | 动它必须同提交升 `SCHEMA_VERSION`，否则新库结构与版本号对不上；版本不符时旧库会被归档成 `data.db.rebuild-*` 后重建 |
 | `docs/CONFIGURATION.md` 的文件名与 § 号 | 是交叉引用锚点，改了就静默指向错误章节 |
 
 ## 3. 提交前必查

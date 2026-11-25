@@ -347,11 +347,10 @@ impl Db {
     }
 }
 
-/// 目录里最近一份「库被升级过」的存档时间戳（`data.db.pre-upgrade-<stamp>` 或历史的
-/// `data.db.rebuild-<stamp>`）。
+/// 目录里最近一份「版本不符时归档的旧库」时间戳（`data.db.rebuild-<stamp>`）。
 ///
-/// 判据来自**文件名**而不是 mtime（与 [`crate::db::sessions`] 的归档清理同一口径）：
-/// mtime 会被拷库、改系统时钟污染，时间戳是归档时自己写进去的。
+/// 判据来自**文件名**而不是 mtime：mtime 会被拷库、改系统时钟污染，
+/// 时间戳是归档时自己写进去的（见 [`crate::db::sessions`] 的 `archive_for_rebuild`）。
 fn latest_rebuild_stamp(main: &std::path::Path) -> Option<String> {
     let dir = main.parent()?;
     let base = main.file_name()?.to_string_lossy().into_owned();
@@ -361,9 +360,7 @@ fn latest_rebuild_stamp(main: &std::path::Path) -> Option<String> {
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let rest = name.strip_prefix(&base)?;
-            rest.strip_prefix(".pre-upgrade-")
-                .or_else(|| rest.strip_prefix(".rebuild-"))
-                .map(str::to_string)
+            rest.strip_prefix(".rebuild-").map(str::to_string)
         })
         .collect();
     stamps.sort();

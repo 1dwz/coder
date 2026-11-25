@@ -33,8 +33,10 @@
 
 ### 修复
 
-- 数据库升级到 v7：**会话正文与配置一行不丢**，只删掉 `session_messages`（跨会话信箱，
-  派生数据）。升级前照旧留 `data.db.pre-upgrade-*` 快照。
+- 数据库升级到 v7：只删掉 `session_messages`（跨会话信箱，派生数据），会话正文与配置一行不丢。
+- **移除数据库迁移层**：schema 版本不符时不再逐级补列，改为先 `VACUUM INTO` 归档成
+  `data.db.rebuild-<时间戳>`、再重建空库。**升级会丢历史会话，但旧库永远留一份可读副本**；
+  `/api/health` 的 `db.last_rebuild_stamp` 直接报出归档时间戳。
 
 ### 移除
 

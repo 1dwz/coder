@@ -21,10 +21,9 @@ const MAX_RECOVERIES: u32 = 3;
 
 /// `settings` 表里记「这个 run 因重启被恢复了几次」的键前缀。
 ///
-/// 为什么住 `settings` 而不是给 `runs` 加列：`runs` 在 `DERIVED_TABLES` 里，
-/// `align_columns` 遇到缺列会**DROP 整表重建**——给 `runs` 加列等于让每次升级都丢掉
-/// 全部任务历史。`settings` 是 `USER_DATA_TABLES`（只 `ALTER TABLE ADD COLUMN`，
-/// 永不丢行），存这种进程级的薄状态正合适，而且它本来就是键值表。
+/// 为什么住 `settings` 而不是给 `runs` 加列：`runs` 是任务执行态（一批 run 结束即无用），
+/// 加列会让它随每次 schema 变更变成「需要跟着升版本的形状」，而 `settings` 本来就是
+/// 键值表，存这种进程级的薄状态不需要碰 DDL。
 fn recovery_key(run_id: &str) -> String {
     format!("recover_attempt:{run_id}")
 }

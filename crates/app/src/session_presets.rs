@@ -2,7 +2,7 @@
 //!
 //! 存储与 [`crate::session_models`] 同一套路：settings 表里一个键存 JSON 对象
 //! `{ "<session_id>": "<preset_id>" }`，无需新增表、无需升 `SCHEMA_VERSION`
-//! （升版本会整库重建，历史会话全丢——那条红线见 `db/schema.rs`）。
+//! （升版本会归档旧库并重建空库——那条红线见 `db/schema.rs` 与 `Db::open`）。
 //!
 //! # 为什么角色要会话级，而全局那个键降格成「新会话的默认值」
 //!

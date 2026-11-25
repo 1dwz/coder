@@ -6,13 +6,12 @@ use super::*;
 
 /// 权威 schema 的版本号。**任何**改动 [`create_schema`] / [`create_indexes`] 的提交都必须 +1。
 ///
-/// 版本号是「库结构与代码是否匹配」的唯一判据。但版本不符**不再意味着清库**：
-/// `Db::open` 走「就地升级」——逐级跑 `db::schema::MIGRATIONS` 里的迁移函数，
-/// 用户数据表（`sessions` / `messages` / `settings` / `compactions` / `session_todos`）
-/// 只补缺列、**从不丢行**；派生表（runs / run_events / …）缺列时整表重建。
+/// 版本号是「库结构与代码是否匹配」的唯一判据。**本仓没有迁移层**：版本不符时
+/// 旧库会被**归档成 `data.db.rebuild-<stamp>` 后重建空库**（见 [`Db::open`]），
+/// 不在旧结构上逐列打补丁——那会让 `row_to_*` 读到形状不明的行。
 ///
-/// 升版本时必须同时做两件事：在 `db/schema.rs` 的 `MIGRATIONS` 里登记一步迁移，
-/// 并在下面的版本历史里记一行原因。`frontend/gates/schemaVersion.test.mjs` 守这两条。
+/// 升版本时必须同时做一件事：在下面的版本历史里记一行原因。
+/// `frontend/gates/schemaVersion.test.mjs` 守「改了 DDL 就必须升版本」。
 ///
 /// 版本历史：
 /// - 1：初始版本。
@@ -25,45 +24,48 @@ use super::*;
 /// - 7：删除 `session_messages` 与其三个索引（跨会话投递整份移除；派生表，可重建）。
 const SCHEMA_VERSION: i64 = 7;
 
-/// 当前 schema 版本的**只读**入口（测试用）：让「升级后版本号是否打到当前」可断言。
+/// 归档旧库副本，返回时间戳。
 ///
-/// 为什么不直接 `pub(crate) const`：版本号只该被 `Db::open` 一处写入，
-/// 暴露成普通常量会诱使别处拿它做判据（而唯一判据是那次版本闸门）。
-#[cfg(test)]
-pub(crate) const fn schema_version() -> i64 {
-    SCHEMA_VERSION
-}
-
-/// 升级前留一份一致性副本（**复制**，主库原样保留）。
+/// 用 `VACUUM INTO` 而不是直接改名：它由 SQLite 自己写出一份一致的**单文件**快照
+/// （含 WAL 中已提交但未 checkpoint 的事务），副本本身完整可读，不需要另存 `-wal` / `-shm`。
 ///
-/// 升级直接在原库上做；这份快照只在迁移函数写坏了时用于回滚。
-///
-/// 用 `VACUUM INTO` 而不是手工拷三件套：它由 SQLite 自己写出一份一致的**单文件**
-/// 快照（含 WAL 中已提交但未 checkpoint 的事务），不需要另拷 `-wal` / `-shm`。
-fn archive_snapshot(db_path: &Path) -> anyhow::Result<Option<String>> {
+/// 归档失败**必须上抛**：调用方随后会删除原库，没有副本就删等于静默丢数据。
+/// **不按数量回收**：它可能是这台机器上最后一份含用户数据的副本，是回滚点而非缓存。
+fn archive_for_rebuild(conn: &Connection, db_path: &Path) -> anyhow::Result<String> {
     let stamp = crate::clock::stamp_millis();
     let dest = db_path.with_file_name(format!(
-        "{}.pre-upgrade-{stamp}",
+        "{}.rebuild-{stamp}",
         db_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "data.db".into())
     ));
-    let snap = Connection::open(db_path)
-        .with_context(|| format!("打开数据库以生成升级快照失败: {}", db_path.display()))?;
     let dest_sql = dest.to_string_lossy().replace('\'', "''");
-    if let Err(e) = snap.execute(&format!("VACUUM INTO '{dest_sql}'"), []) {
-        // 快照失败不阻止升级（升级本身保留数据）；但要如实记下来。
-        tracing::warn!(error = %e, "升级前快照失败（升级仍继续，原库数据保留）");
-        return Ok(None);
+    conn.execute(&format!("VACUUM INTO '{dest_sql}'"), [])
+        .with_context(|| format!("归档旧库失败（未删除原库）: {}", dest.display()))?;
+    tracing::info!(snapshot = %dest.display(), "schema 版本不符：旧库已归档");
+    Ok(stamp)
+}
+
+/// 删除库的三个文件（主库 + `-wal` + `-shm`）。
+///
+/// 只在**归档副本已经落盘**之后调用（见 [`archive_for_rebuild`]），且调用前必须
+/// 已 `drop` 连接——Windows 上打开中的文件不能删除。
+///
+/// `-wal` / `-shm` 必须一起删：只删主库会留下一份含旧事务的 WAL，重建出的空库
+/// 打开时可能回放它。文件不存在不算错误。
+fn remove_db_files(db_path: &Path) -> anyhow::Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = db_path.as_os_str().to_owned();
+        p.push(suffix);
+        let p = std::path::PathBuf::from(p);
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("删除旧库文件失败: {}", p.display())),
+        }
     }
-    drop(snap);
-    tracing::info!(snapshot = %dest.display(), "升级前快照已生成");
-    // **不按数量回收升级快照**：它可能是这台机器上最后一份含用户数据的副本。
-    // 以前这里会 `prune_old_db_archives(.., DB_REBUILD_KEEP)`，而那个上限是给
-    // 「重建后留下的空壳归档」定的——用在真数据上，一次升级就会把上一次的真数据挤掉。
-    // 磁盘代价是「每次升级多一份」，而升级是低频动作（1.0 起只在 schema 变化时发生）。
-    Ok(Some(stamp))
+    Ok(())
 }
 
 /// 读 `PRAGMA user_version`，**失败必须上抛**（不能像 [`pragma_i64`] 那样压成 0）。
@@ -133,20 +135,26 @@ impl Db {
         let conn = Connection::open(&db_path)
             .with_context(|| format!("打开数据库失败: {}", db_path.display()))?;
 
-        // — schema 版本闸门：版本不符时**就地升级**，用户数据一行不丢 —
+        // — schema 版本闸门：版本不符时**归档旧库后重建空库** —
         //
         // 四条分流：
         //   ① `user_version == SCHEMA_VERSION` → 直接用；
         //   ② **全新安装**（版本号 0 且库里一张表都没有）→ 直接建表，不落归档；
-        //   ③ 版本不同、能通过 `sqlite_master` 探测、且已有数据 → **留一份快照后就地升级**
-        //      （`upgrade_schema`：跑迁移链、补缺列、重建派生表；用户数据表保留）；
+        //   ③ 版本不同、库能读、且已有数据 → `VACUUM INTO` 归档成
+        //      `data.db.rebuild-<stamp>`，再删原库三件套、重建空库；
         //   ④ 其余（读不出 user_version / 不是 SQLite）→ **Err 上抛并保留原文件**。
         //
-        // ③ 与历史行为的区别：以前是「归档后整库重建」，每次发版历史会话全丢；现在是
-        // 「快照后原库升级」，快照只是多一层保险，用户数据本身仍在。
+        // 为什么不再就地补列：本仓只有一份权威 schema（`create_schema`），没有迁移层。
+        // 版本不符意味着库由别的代码分支写出，就地补列只会让 `row_to_*` 读到形状不明的行，
+        // 而症状是运行期 `no such column` 或静默读错——比启动时明确重建更难查。
         //
-        // 「全新安装」这一支不能省：新库的 `user_version` 天然是 0，若不区分，每次首次启动都会
-        // 给自己造一份 `data.db.pre-upgrade-*` 垃圾快照。
+        // **归档是重建的前置条件，不是可选项**：删除原库之前副本必须已经落盘，
+        // 否则一次失败的归档就等于静默丢数据。归档时间戳由健康读数的
+        // `db.last_rebuild_stamp` 直接报出，用户据此在同目录找回旧库。
+        //
+        // 「全新安装」这一支不能省：新库的 `user_version` 天然是 0，若不区分，
+        // 每次首次启动都会给自己造一份归档垃圾。
+        let mut conn = conn;
         let found = read_user_version(&conn)?;
         let empty_file = found == 0 && is_empty_database(&conn)?;
         if found != SCHEMA_VERSION && !empty_file {
@@ -156,13 +164,18 @@ impl Db {
                     db_path.display()
                 );
             }
+            let stamp = archive_for_rebuild(&conn, &db_path)?;
             tracing::warn!(
                 found,
                 want = SCHEMA_VERSION,
-                "数据库 schema 版本不符（旧版本库），留快照后就地升级（历史会话保留）"
+                snapshot = %stamp,
+                "数据库 schema 版本不符：旧库已归档为 data.db.rebuild-{stamp}，重建空库"
             );
-            let _ = archive_snapshot(&db_path)?;
-            upgrade_schema(&conn, found)?;
+            // 必须先释放连接：Windows 上打开中的文件不能删除。
+            drop(conn);
+            remove_db_files(&db_path)?;
+            conn = Connection::open(&db_path)
+                .with_context(|| format!("重建数据库失败: {}", db_path.display()))?;
         }
 
         // auto_vacuum=INCREMENTAL：让删除会话/清理事件后回收的空闲页可被 incremental_vacuum
