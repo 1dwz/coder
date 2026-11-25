@@ -296,15 +296,17 @@ export const api = {
   /**
    * 收尾/提问时的通知信号（**服务端发 Toast**）。
    *
-   * `foreground` 由前端如实传：只有它知道人是不是正在看这个页面。
-   * 服务端在前台时**不弹**（只记未读）——叠系统通知只是噪声。
+   * 请求体只有客户端唯一知道的那两件事：哪一条 run（`run_id`）与人**是不是正在看**
+   * （`foreground`）。终态、会话标题、提问正文都由服务端从库里读——前端上报它们等于
+   * 让客户端替服务端作证，而它随时可能过期（轮询间隔、切会话、多标签页各自一份视图）。
+   * 服务端在前台时**不弹**（只记未读）：叠系统通知只是噪声。
    */
-  notifyEvent: (body: {
-    status: string
-    title?: string | null
-    session_id?: string | null
-    foreground: boolean
-  }) => request<{ ok: boolean }>('/api/notify/event', { method: 'POST', body }),
+  ///
+  /// 响应类型只声明 `ok`：这个调用是 fire-and-forget，收尾链上没有人读 `sent` / `reason`
+  /// （它们是对外诊断读数，`GET /api/notify/settings` 才是核对入口）。
+  /// `apiContract` 的「声明了就必须有人读」把守着这一条——声明用不上的字段等于假装在用。
+  notifyEvent: (body: { run_id: string; foreground: boolean }) =>
+    request<{ ok: boolean }>('/api/notify/event', { method: 'POST', body }),
 
   /** 读通知开关与能否发送（服务端事实，不发则说明原因）。 */
   notifySettings: (signal?: AbortSignal) =>

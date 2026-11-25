@@ -17,7 +17,7 @@ async function fresh() {
 function harness() {
   const calls: string[] = []
   const bumped: number[] = []
-  const sent: { status: string; title?: string | null; sessionId?: string | null; foreground: boolean }[] = []
+  const sent: { runId: string; foreground: boolean }[] = []
   let sendResult = true
   return {
     calls,
@@ -29,15 +29,12 @@ function harness() {
     opts: {
       sessionId: 'sid-1',
       runId: 'run-1',
-      status: 'done',
-      title: '修复登录',
       foreground: false,
-      notifyOn: true,
       bump: () => {
         calls.push('bump')
         bumped.push(1)
       },
-      send: (o: { status: string; title?: string | null; sessionId?: string | null; foreground: boolean }) => {
+      send: (o: { runId: string; foreground: boolean }) => {
         calls.push('send')
         sent.push(o)
         return sendResult
@@ -47,14 +44,12 @@ function harness() {
 }
 
 describe('signalRunEnd：一条 run 的两条信号', () => {
-  it('后台 + 开关开：计数一次并发送（带状态、会话标题与 foreground）', async () => {
+  it('后台：计数一次并上报 run 身份（终态与标题由服务端自己查）', async () => {
     const { signalRunEnd } = await fresh()
     const h = harness()
     expect(signalRunEnd(h.opts)).toEqual({ countUnseen: true, notified: true })
     expect(h.bumped).toHaveLength(1)
-    expect(h.sent).toEqual([
-      { status: 'done', title: '修复登录', sessionId: 'sid-1', foreground: false },
-    ])
+    expect(h.sent).toEqual([{ runId: 'run-1', foreground: false }])
   })
 
   it('同一条 run 重复收尾只算一次（重连重放/重新订阅不得叠徽标、弹两次）', async () => {
@@ -62,7 +57,7 @@ describe('signalRunEnd：一条 run 的两条信号', () => {
     const h = harness()
     signalRunEnd(h.opts)
     expect(signalRunEnd(h.opts)).toEqual({ countUnseen: false, notified: false })
-    expect(signalRunEnd({ ...h.opts, status: 'error' })).toEqual({
+    expect(signalRunEnd(h.opts)).toEqual({
       countUnseen: false,
       notified: false,
     })
@@ -74,7 +69,7 @@ describe('signalRunEnd：一条 run 的两条信号', () => {
     const { signalRunEnd } = await fresh()
     const h = harness()
     signalRunEnd(h.opts) // run-1
-    signalRunEnd({ ...h.opts, runId: 'run-2', title: '另一个' })
+    signalRunEnd({ ...h.opts, runId: 'run-2' })
     // 列表轮询可能再次看到 run-1 的终态：Set 仍记得它
     expect(signalRunEnd(h.opts)).toEqual({ countUnseen: false, notified: false })
     expect(h.bumped).toHaveLength(2)
@@ -109,9 +104,9 @@ describe('signalRunEnd：一条 run 的两条信号', () => {
     const { signalRunEnd } = await fresh()
     const h = harness()
     signalRunEnd(h.opts)
-    signalRunEnd({ ...h.opts, runId: 'run-2', status: 'cancelled' })
+    signalRunEnd({ ...h.opts, runId: 'run-2' })
     expect(h.bumped).toHaveLength(2)
-    expect(h.sent.map((s) => s.status)).toEqual(['done', 'cancelled'])
+    expect(h.sent.map((s) => s.runId)).toEqual(['run-1', 'run-2'])
   })
 
   it('前台结束：既不计数也不发送（人就盯着屏幕）', async () => {
@@ -125,15 +120,16 @@ describe('signalRunEnd：一条 run 的两条信号', () => {
     expect(h.sent).toHaveLength(0)
   })
 
-  it('通知关闭：徽标照记，但不发送', async () => {
+  /**
+   * 开关**不在前端**：它住在 settings 表（服务端发 Toast，它自己读）。
+   * 所以这里断言的正是「客户端无条件上报、不自己判开关」——旧实现把 `notifyOn` 传进来，
+   * 等于客户端维护一份开关副本，而副本与服务端不同步时症状是「开了却不弹」。
+   */
+  it('不在前端判开关：后台就上报（由服务端读 settings 决定发不发）', async () => {
     const { signalRunEnd } = await fresh()
-    const off = harness()
-    expect(signalRunEnd({ ...off.opts, notifyOn: false })).toEqual({
-      countUnseen: true,
-      notified: false,
-    })
-    expect(off.bumped).toHaveLength(1)
-    expect(off.sent).toHaveLength(0)
+    const h = harness()
+    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: true, notified: true })
+    expect(h.sent).toHaveLength(1)
   })
 
   it('先计数再发送：通知构造失败也不影响徽标', async () => {
@@ -149,7 +145,7 @@ describe('signalRunEnd：一条 run 的两条信号', () => {
 describe('signalRunAsk：提问阻塞时的提醒', () => {
   function askHarness() {
     const bumped: number[] = []
-    const sent: { status: string; title?: string | null; sessionId?: string | null; foreground: boolean }[] = []
+    const sent: { runId: string; foreground: boolean }[] = []
     return {
       bumped,
       sent,
@@ -157,11 +153,9 @@ describe('signalRunAsk：提问阻塞时的提醒', () => {
         sessionId: 'sid-ask',
         runId: 'run-ask',
         callId: 'call-1',
-        detail: '测试提问',
         foreground: false,
-        notifyOn: true,
         bump: () => bumped.push(1),
-        send: (o: { status: string; title?: string | null; sessionId?: string | null; foreground: boolean }) => {
+        send: (o: { runId: string; foreground: boolean }) => {
           sent.push(o)
           return true
         },
@@ -169,14 +163,12 @@ describe('signalRunAsk：提问阻塞时的提醒', () => {
     }
   }
 
-  it('后台 + 开关开 → 计数并发送「需要你作答」', async () => {
+  it('后台 → 计数并上报（正文由服务端从 AskRegistry 现读）', async () => {
     const { signalRunAsk } = await fresh()
     const h = askHarness()
     expect(signalRunAsk(h.opts)).toEqual({ countUnseen: true, notified: true })
     expect(h.bumped).toHaveLength(1)
-    expect(h.sent).toEqual([
-      { status: 'ask', title: '测试提问', sessionId: 'sid-ask', foreground: false },
-    ])
+    expect(h.sent).toEqual([{ runId: 'run-ask', foreground: false }])
   })
 
   it('前台不打扰（卡片就在眼前）', async () => {
@@ -209,7 +201,7 @@ describe('signalRunAsk：提问阻塞时的提醒', () => {
     const orig = document.hasFocus
     document.hasFocus = () => false
     try {
-      signalRunAskNow('sid-x', 'run-x', 'call-x', '测试提问')
+      signalRunAskNow('sid-x', 'run-x', 'call-x')
     } finally {
       document.hasFocus = orig
     }
@@ -224,16 +216,15 @@ describe('signalRunAsk：提问阻塞时的提醒', () => {
     const end = signalRunEnd({
       sessionId: 'sid-ask',
       runId: 'run-ask',
-      status: 'done',
-      title: '会话',
       foreground: false,
-      notifyOn: true,
       bump: h.opts.bump,
       send: h.opts.send,
     })
     expect(end).toEqual({ countUnseen: true, notified: true })
     expect(h.bumped).toHaveLength(2)
-    expect(h.sent.map((s) => s.status)).toEqual(['ask', 'done'])
+    // 两条信号各上报一次同一条 run（去重键不同：按 run vs 按 run:call），
+    // 由服务端按当时的真实状态决定这次该说「在等你」还是「已完成」。
+    expect(h.sent.map((s) => s.runId)).toEqual(['run-ask', 'run-ask'])
   })
 })
 

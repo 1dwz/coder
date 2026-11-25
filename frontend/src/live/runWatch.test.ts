@@ -104,7 +104,8 @@ describe('newPendingAsks：别的会话里新挂起的提问', () => {
       ),
     ]
     expect(newPendingAsks(prev, next, null)).toEqual([
-      { sessionId: 'a', runId: 'r1', title: '修登录', detail: '要发到哪个分支？' },
+      // 不再带 `detail`：提问正文由服务端从 AskRegistry 现读，客户端不转发副本
+      { sessionId: 'a', runId: 'r1', title: '修登录' },
     ])
     // 下一轮仍是 true（人还没答）：不重复
     const now = snapshotSessions(next)
@@ -124,7 +125,7 @@ describe('newPendingAsks：别的会话里新挂起的提问', () => {
         [row('b', { id: 'r2', status: 'running', pending_ask: true, pending_ask_text: '用哪种鉴权？' })],
         null,
       ),
-    ).toEqual([{ sessionId: 'b', runId: 'r2', title: '会话 b', detail: '用哪种鉴权？' }])
+    ).toEqual([{ sessionId: 'b', runId: 'r2', title: '会话 b' }])
   })
 
   it('没有 active_run / 未设置 pending_ask：不报', () => {
@@ -142,7 +143,7 @@ describe('newPendingAsks：别的会话里新挂起的提问', () => {
     expect(newPendingAsks(snapshotSessions(asking), answered, null)).toEqual([])
     // 同一 run 的第二次提问
     expect(newPendingAsks(snapshotSessions(answered), asking, null)).toEqual([
-      { sessionId: 'a', runId: 'r1', title: '会话 a', detail: null },
+      { sessionId: 'a', runId: 'r1', title: '会话 a' },
     ])
   })
 })
@@ -158,7 +159,7 @@ describe('pendingAskTargets：离开前台时的补提醒', () => {
         ),
         row('b', { id: 'r2', status: 'running' }),
       ]),
-    ).toEqual([{ sessionId: 'a', runId: 'r1', title: '会话 A', detail: '选哪个库？' }])
+    ).toEqual([{ sessionId: 'a', runId: 'r1', title: '会话 A' }])
   })
 
   it('没有挂起提问时为空', () => {
@@ -196,7 +197,8 @@ describe('接线不变量（解析函数在、但没人挂上去时纯逻辑用�
     // 别处会话的提问：轮询发现 false→true 后走同一个提问信号（带会话标题）
     expect(src).toContain('newPendingAsks(before, sessions, currentSessionId)')
     expect(src).toContain('signalRunAskNow(')
-    expect(src).toContain('a.detail ?? a.title')
+    // 不再转交提问正文/会话标题副本：服务端自己从 AskRegistry 与库里读
+    expect(src).not.toContain('a.detail')
     // 离开前台时补一次：提问可能早在用户还在界面前时就出现了（提醒被静默）
     expect(src).toContain("window.addEventListener('blur', onLeave)")
     expect(src).toContain('pendingAskTargets(rows)')

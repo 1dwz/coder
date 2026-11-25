@@ -55,8 +55,6 @@ type PendingAsk = {
   runId: string
   /** 会话标题（导航/正文兜底） */
   title: string
-  /** 第一个问题正文（通知正文）；后端没给时回落会话标题 */
-  detail: string | null
 }
 
 /**
@@ -74,7 +72,6 @@ export function pendingAskTargets(rows: SessionRow[]): PendingAsk[] {
         sessionId: row.id,
         runId: run.id,
         title: row.title,
-        detail: run.pending_ask_text ?? null,
       })
     }
   }
@@ -106,7 +103,6 @@ export function newPendingAsks(
       sessionId: row.id,
       runId: run.id,
       title: row.title,
-      detail: run.pending_ask_text ?? null,
     })
   }
   return out
@@ -159,12 +155,7 @@ export function useRunEndWatch(
         // 非当前会话的提问不会走 `cueAsk`；离开前台时补一次提问音（节流 250ms）。
         if (pending.length > 0) playCue(CUE.ASK, { enabled: readSoundEnabled() })
         for (const a of pending) {
-          signalRunAskNow(
-            a.sessionId,
-            a.runId,
-            `leave-${a.runId}-${Date.now()}`,
-            a.detail ?? a.title,
-          )
+          signalRunAskNow(a.sessionId, a.runId, `leave-${a.runId}-${Date.now()}`)
         }
       }, 0)
     }
@@ -185,22 +176,15 @@ export function useRunEndWatch(
     if (asks.length > 0) playCue(CUE.ASK, { enabled: readSoundEnabled() })
     for (const a of asks) {
       // 轮询看不到 call_id（只有 active_run），用每次跳变唯一的 key 交给提问信号：
-      // false→true 本身已是一次性事件，不会再叠；正文优先问题、缺失回落会话标题。
-      signalRunAskNow(
-        a.sessionId,
-        a.runId,
-        `poll-${a.runId}-${Date.now()}`,
-        a.detail ?? a.title,
-      )
+      // false→true 本身已是一次性事件，不会再叠。提问正文由服务端从 `AskRegistry`
+      // 自己取——这里传一份副本只会多一条可能过期的文案。
+      signalRunAskNow(a.sessionId, a.runId, `poll-${a.runId}-${Date.now()}`)
     }
     for (const e of ended) {
       signalRunEnd({
         sessionId: e.sessionId,
         runId: e.runId,
-        status: e.status,
-        title: e.title,
         foreground: isForeground(),
-        notifyOn: true,
         bump: () => useUnseen.getState().bump(e.sessionId),
         send: sendRunEndNotification,
       })

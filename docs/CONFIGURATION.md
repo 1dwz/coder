@@ -1156,9 +1156,13 @@ UUID 会让 Toast **静默不显示而 `Show()` 仍返回成功**。当前取值
 - **点击通知把桌面端窗口带到前台**，不只是「打开浏览器那一页」——网页做不到这件事，
   而壳没开时（`hide_on_close` 下关窗即隐藏，也可能根本没启动）更要有人把它拉起来。
 
-- **人不在前台才弹**：前端只上报「状态 + 会话标题 + `foreground`」（`POST /api/notify/event`），
-  是否真的弹由服务端判——服务端**不知道**人的眼睛在哪（客户端可能在任意浏览器里），
+- **人不在前台才弹**：前端只上报「哪条 run + `foreground`」（`POST /api/notify/event`），
+  终态、会话标题与提问正文全部由服务端自己查（`runs.status` / `sessions.title` /
+  `AskRegistry`）。服务端唯一不知道的是人的眼睛在哪（客户端可能在任意浏览器里）；
   而 `foreground === true` 时弹通知只是噪声（徽标照计，那不需要任何授权）。
+  请求体挂 `deny_unknown_fields`：仍按旧契约上报 `status` / `title` 会当场 **422**，
+  不会「200 但那个字段被静默忽略」。不发时的 `reason` 逐档可辨：`unsupported` /
+  `foreground` / `run_missing` / `not_terminal` / `goal_active` / `disabled_or_failed`。
 - **点击通知会落到桌面端窗口**（`POST /api/notify/focus` 是同一条路的「不带通知」入口）：
   网页里的 `window.focus()` 只能激活自己这个浏览上下文，拿不到另一个应用进程的窗口；
   这两件事只有活在浏览器进程之外的服务端做得了。
@@ -1222,9 +1226,11 @@ UUID 会让 Toast **静默不显示而 `Show()` 仍返回成功**。当前取值
 
 实现位置（现行前端 `frontend/src`）：
 
-- `app/notify.ts`：`shouldCountUnseen` / `runEndSignals` / `notificationBody` / `baseTitle` /
-  `titleWithBadge` 纯函数、`sendRunEndNotification`（上报给服务端）、`sendTestNotification`、
+- `app/notify.ts`：`shouldCountUnseen` / `baseTitle` / `titleWithBadge` 纯函数、
+  `sendRunEndNotification`（只上报 `run_id` + `foreground`）、`sendTestNotification`、
   `shellFocusMessage`。**不再有 `new Notification`**：两套并存会出现「弹两条」且分不清来源。
+  也**不再有终态文案表**与开关副本：`status → 中文标签` 住 `toast.rs::status_label`，
+  开关住 settings 表——前端各存一份就会与服务端漂移。
 - `state/actions.ts`：`useNotifyActions`（读/写开关）、`useShellFocus`（带回桌面壳）。
   `features/**` 不直接拿 `api`（`archBoundary` 把守）。
 - `state/unseen.ts`：标题计数 `count` + 每会话圆点 `bySession`（Zustand，不表示服务端事实）。

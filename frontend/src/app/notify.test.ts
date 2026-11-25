@@ -13,9 +13,6 @@ vi.mock('@/api/client', () => ({ api: { focusShell, notifyEvent, notifyTest } })
 
 import {
   baseTitle,
-  notificationBody,
-  notifyEnabled,
-  runEndSignals,
   shellFocusMessage,
   shouldCountUnseen,
   titleWithBadge,
@@ -72,20 +69,6 @@ async function fresh() {
   return await import('./notify')
 }
 
-describe('开关取值解析（**开关本身已搬到服务端**）', () => {
-  // 只留纯解析：真正的开关住在 settings 表（服务端发 Toast，它必须自己读得到），
-  // 前端这份解析只用于兼容旧值与单测固定语义。
-  it('缺省/脏数据都算关闭，只有显式 1 算开启', () => {
-    expect(notifyEnabled(null)).toBe(false)
-    expect(notifyEnabled(undefined)).toBe(false)
-    expect(notifyEnabled('')).toBe(false)
-    expect(notifyEnabled('0')).toBe(false)
-    expect(notifyEnabled('true')).toBe(false)
-    expect(notifyEnabled('1')).toBe(true)
-  })
-})
-
-
 describe('「没在看」判据', () => {
   it('前台不计数；后台（含同屏切窗口）计数', () => {
     expect(shouldCountUnseen({ foreground: true, ended: true })).toBe(false)
@@ -99,43 +82,8 @@ describe('「没在看」判据', () => {
     expect(shouldCountUnseen({ foreground: false })).toBe(false)
   })
 
-  it('徽标与通知互相独立：关掉通知不影响徽标', () => {
-    // 开关关掉：只计徽标，不发通知（徽标不需要任何授权，也不应被通知偏好牵连）
-    expect(runEndSignals({ notifyOn: false, foreground: false })).toEqual({
-      countUnseen: true,
-      notify: false,
-    })
-    // 开关开着且人没在看：两个都做
-    expect(runEndSignals({ notifyOn: true, foreground: false })).toEqual({
-      countUnseen: true,
-      notify: true,
-    })
-    // 人在前台：两个都不做（再看屏幕还弹通知只是噪声）
-    expect(runEndSignals({ notifyOn: true, foreground: true })).toEqual({
-      countUnseen: false,
-      notify: false,
-    })
-  })
-})
-
-describe('通知正文', () => {
-  it('五种终态各有中文标签，未知状态回落到「已结束」', () => {
-    for (const [status, label] of [
-      ['done', '任务完成'],
-      ['error', '任务失败'],
-      ['cancelled', '任务已取消'],
-      ['interrupted', '任务被中断'],
-      ['ask', '需要你作答'],
-    ] as const) {
-      expect(notificationBody({ status })).toBe(label)
-      expect(notificationBody({ status, detail: ' 修复登录 ' })).toBe(`${label}：修复登录`)
-    }
-    expect(notificationBody({ status: 'whatever' })).toBe('已结束')
-  })
-
-  it('标题缺失/空白时只说状态，不产出「任务完成：（空）」', () => {
-    expect(notificationBody({ status: 'done', detail: null })).toBe('任务完成')
-    expect(notificationBody({ status: 'done', detail: '   ' })).toBe('任务完成')
+  it('前台不计数（徽标不该为「人正看着的那一轮」增长）', () => {
+    expect(shouldCountUnseen({ foreground: true, ended: true })).toBe(false)
   })
 })
 
@@ -163,42 +111,37 @@ describe('标题徽标', () => {
 describe('发送副作用（**服务端**弹原生 Toast）', () => {
   it('把「人不在看」如实交给服务端，而不是自己 new Notification', async () => {
     const n = await fresh()
-    n.sendRunEndNotification({ status: 'done', title: '修复登录', sessionId: 's-1', foreground: false })
+    n.sendRunEndNotification({ runId: 'run-1', foreground: false })
     await flushMicrotasks()
     // 这是本功能的全部意义：通知由常驻服务端弹，网页关掉/被挂起也照样能提醒到人
     expect(notifyEvent).toHaveBeenCalledTimes(1)
-    expect(notifyEvent).toHaveBeenCalledWith({
-      status: 'done',
-      title: '修复登录',
-      session_id: 's-1',
-      foreground: false,
-    })
+    // 只上报 run 身份：终态与标题由服务端从库里读，前端不再替它作证
+    expect(notifyEvent).toHaveBeenCalledWith({ run_id: 'run-1', foreground: false })
     // 网页通知那条路径必须已经彻底不走：两套并存时会出现「弹两条」且谁也说不清是谁弹的
     expect(FakeNotification.instances).toHaveLength(0)
   })
 
   it('前台也照实上报（由服务端决定不弹）——前端不自己截断', async () => {
     const n = await fresh()
-    n.sendRunEndNotification({ status: 'done', title: 'x', sessionId: 's-2', foreground: true })
+    n.sendRunEndNotification({ runId: 'run-2', foreground: true })
     await flushMicrotasks()
     expect(notifyEvent).toHaveBeenCalledWith(expect.objectContaining({ foreground: true }))
   })
 
-  it('标题缺失时不编造空标题', async () => {
+  it('请求体只有 run_id 与 foreground（多一个字段就是客户端在替服务端作证）', async () => {
     const n = await fresh()
-    n.sendRunEndNotification({ status: 'error', title: null, sessionId: null, foreground: false })
+    n.sendRunEndNotification({ runId: 'run-3', foreground: false })
     await flushMicrotasks()
-    expect(notifyEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ title: null, session_id: null, status: 'error' }),
-    )
+    expect(notifyEvent).toHaveBeenCalledWith({ run_id: 'run-3', foreground: false })
+    // 服务端用 `deny_unknown_fields`：多传 `status` / `title` 会当场 400
+    const payload = notifyEvent.mock.calls[0]![0] as Record<string, unknown>
+    expect(Object.keys(payload).sort()).toEqual(['foreground', 'run_id'])
   })
 
   it('服务端不可达时不抛错（跑在收尾链上，抛错会打断终态落库）', async () => {
     notifyEvent.mockRejectedValue(new Error('403 只允许本机请求'))
     const n = await fresh()
-    expect(() =>
-      n.sendRunEndNotification({ status: 'error', foreground: false }),
-    ).not.toThrow()
+    expect(() => n.sendRunEndNotification({ runId: 'run-4', foreground: false })).not.toThrow()
     await flushMicrotasks()
   })
 
@@ -212,12 +155,17 @@ describe('发送副作用（**服务端**弹原生 Toast）', () => {
 })
 
 describe('接线不变量（功能在、但没人调时纯逻辑用例全绿）', () => {
-  it('收尾链真的调用「没在看」信号并传入会话标题', () => {
+  it('收尾链真的调用「没在看」信号，且只上报 run 身份', () => {
     const src = readFileSync(join(ROOT, 'src/live/finalize.ts'), 'utf8')
     expect(src).toContain('signalRunEnd({')
-    expect(src).toContain('.find((s) => s.id === sessionId)?.title')
     expect(src).toContain('sendRunEndNotification')
     expect(src).toContain('isForeground()')
+    // 终态与标题都是服务端事实：收尾链不得再从本地缓存里取它们塞进请求
+    expect(src).not.toContain('.find((s) => s.id === sessionId)?.title')
+    expect(src).not.toContain('notifyOn')
+    // 也不得往消息缓存里写本地构造的行（占位行 = 前端自造服务端事实）
+    expect(src).not.toContain('setQueryData')
+    expect(src).not.toContain('placeholder')
     // 收尾三类信号共用同一个判据：只对仍是当前视图、且**不是目标中间轮**的收尾放行
     // （目标 active 的那一轮结束后会自动续跑，响铃/弹通知会在每个续跑轮刷一次）
     expect(src).toContain('if (current && !goalContinues)')
@@ -228,9 +176,9 @@ describe('接线不变量（功能在、但没人调时纯逻辑用例全绿）'
 
   it('提问卡出现时发「需要你作答」信号（提问会阻塞，期间没有收尾事件）', () => {
     const src = readFileSync(join(ROOT, 'src/state/live.ts'), 'utf8')
-    expect(src).toContain(
-      'signalRunAskNow(next.sessionId, next.runId, callId, askDetail(data.args))',
-    )
+    expect(src).toContain('signalRunAskNow(next.sessionId, next.runId, callId)')
+    // 提问正文由服务端从 AskRegistry 现读，前端不再自己拼一份
+    expect(src).not.toContain('askDetail')
   })
 
   it('App 把未读计数写进标题，并在回到前台时清零', () => {

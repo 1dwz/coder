@@ -6,15 +6,18 @@
  * 现在由 `coder.exe` 用 WinRT 弹 Windows 原生 Toast（`crates/app/src/toast.rs`），
  * 点击经 `on_activated` 回到服务端，再把桌面壳（必要时拉起）带到前台。
  *
- * 本模块保留两侧各自算得对的那一半：
+ * 分工只有一条：**客户端只说「哪条 run」和「人在不在看」，其余全由服务端自己查**。
  *
- * - **前端**回答「何时该提醒」：`isForeground()`（可见**且**有焦点）——不是
- *   `isPageHidden()`（那是轮询/同步的判据）。同屏切到别的窗口时页面仍可见，但人
- *   确实没看到我们，此时才该提醒。只有服务端不知道这一件事。
- * - **服务端**回答「怎么真的送到系统」：弹 Toast 并接收点击。
+ * - 客户端唯一独占的事实是 `isForeground()`（可见**且**有焦点）——同屏切到别的窗口时
+ *   页面仍可见，但人确实没看到我们。服务端无论怎么探测都拿不到这一件事。
+ * - 「这条 run 是什么终态」「会话叫什么」「提问的正文是什么」全在库里 / 进程内注册表里。
+ *   前端**不得**上报这些：那是一份随时过期的副本（轮询间隔、多标签页、切会话），而服务端
+ *   一旦照抄，就会把「前端以为的结果」播成系统通知里的既定事实。
  *
- * 开关也随之搬到服务端（settings 表的 `notify_desktop`）——发通知的是服务端，
- * 它必须自己读得到这个开关。旧的 `localStorage` 键已不再决定行为（开关默认关）。
+ * 开关、正文文案、`status → 中文标签` 的映射都在服务端（`toast.rs`）；这里不再各留一份。
+ *
+ * 标题徽标留在前端（它不需要任何授权，也不需要服务端参与），与通知**互相独立**：
+ * 关掉通知不影响徽标；徽标在回到前台时清零。
  *
  * 标题徽标留在前端（它不需要任何授权，也不需要服务端参与），与通知**互相独立**：
  * 关掉通知不影响徽标；徽标在回到前台时清零。
@@ -24,20 +27,6 @@
  */
 
 import { api } from '@/api/client'
-
-/**
- * 通知开关的**旧**持久化键（`localStorage`）。
- *
- * 已不再决定行为：开关住在服务端（settings 表的 `notify_desktop`），因为发通知的是
- * 服务端。保留这个常量只为两件事：单测还能固定旧语义，以及将来若需要一次性迁移/清理
- * 旧值时有一个唯一的键名可引用。
- */
-export const NOTIFY_STORAGE_KEY = 'coder:notifyDesktop'
-
-/** 读原始值 → 开关状态。缺省/脏数据都算关闭（只有显式 `'1'` 算开）。 */
-export function notifyEnabled(raw: unknown): boolean {
-  return String(raw ?? '') === '1'
-}
 
 /**
  * 这一条**已结束**的任务该不该计入「没被看到」。
@@ -56,31 +45,6 @@ export function shouldCountUnseen({
   return foreground !== true
 }
 
-const STATUS_LABEL: Record<string, string> = {
-  done: '任务完成',
-  error: '任务失败',
-  cancelled: '任务已取消',
-  interrupted: '任务被中断',
-  // 提问卡出现、这一轮在等作答：不提醒的话，人切走后任务会静默停到超时
-  ask: '需要你作答',
-}
-
-/**
- * 通知正文。不带 emoji、不带「Coder」前缀（系统会显示来源）；
- * `detail`（会话标题）缺失时只说状态，不编造成「任务完成：（空）」。
- */
-export function notificationBody({
-  status,
-  detail,
-}: {
-  status: string
-  detail?: string | null
-}): string {
-  const label = STATUS_LABEL[status] || '已结束'
-  const s = typeof detail === 'string' ? detail.trim() : ''
-  return s ? `${label}：${s}` : label
-}
-
 /** 页面标题的基础值（先把上一次的徽标剥掉，别的代码写标题也不会叠成 `(1) (2) x`）。 */
 export function baseTitle(current: unknown): string {
   const t = String(current ?? '').replace(/^\(\d+\)\s*/, '')
@@ -91,24 +55,6 @@ export function baseTitle(current: unknown): string {
 export function titleWithBadge(base: string, count: number): string {
   const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0
   return n > 0 ? `(${n}) ${base}` : base
-}
-
-/**
- * 收尾时两条信号的唯一判据。
- *
- * 徽标只看「没在看」；通知再多要「开关开着」——权限那一道已经不需要了
- * （原生 Toast 不经浏览器）。两者分开返回而不是合成一个布尔：
- * 关掉通知不该连带关掉标题徽标（后者不需要任何授权）。
- */
-export function runEndSignals({
-  notifyOn,
-  foreground,
-}: {
-  notifyOn: boolean
-  foreground: boolean
-}): { countUnseen: boolean; notify: boolean } {
-  const countUnseen = shouldCountUnseen({ foreground, ended: true })
-  return { countUnseen, notify: countUnseen && notifyOn === true }
 }
 
 /**
@@ -132,6 +78,7 @@ export function focusShell(): void {
  * 为什么不再用 `new Notification(...)`：见文件头。网页通知在 WebView2 里不可靠，
  * 而且它点击后的 `window.focus()` 拉不起另一个应用的窗口。
  *
+ * `runId` 是服务端唯一的输入：终态、会话标题、提问正文都由它自己从库里 / 注册表里读。
  * `foreground` 一定要如实传：服务端不知道人在不在看（客户端可能在任何一个浏览器里），
  * 它靠这个字段决定「弹」还是「只记一次未读」。
  *
@@ -139,27 +86,15 @@ export function focusShell(): void {
  * 「请求已交给服务端」，不代表用户看到了（专注模式下系统会丢弃）。
  */
 export function sendRunEndNotification({
-  status,
-  title,
-  sessionId,
+  runId,
   foreground,
 }: {
-  status: string
-  title?: string | null
-  /** 点击通知时由服务端拉起/聚焦桌面壳；前端不再自己导航。 */
-  sessionId?: string | null
+  runId: string
   /** 人是不是正在看这个页面（可见**且**有焦点）。 */
   foreground: boolean
 }): boolean {
   void Promise.resolve()
-    .then(() =>
-      api.notifyEvent({
-        status,
-        title: title ?? null,
-        session_id: sessionId ?? null,
-        foreground,
-      }),
-    )
+    .then(() => api.notifyEvent({ run_id: runId, foreground }))
     .catch(() => undefined)
   // 请求是异步的：只能说「已交给服务端」，不代表发成功（也不该报假成功）
   return true

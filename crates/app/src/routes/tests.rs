@@ -15,6 +15,18 @@ use tower::ServiceExt as _;
 mod bgtask;
 mod notify;
 
+/// 给端点用例造一对「会话 + 一条 pending run」，返回 `(session_id, run_id)`。
+///
+/// 为什么不各用例自己 `create_session` + `create_run`：通知用例要按 **run** 定位
+/// 终态（服务端自己查库），三处都要同一份最小夹具；各写一遍必然有一处漏 `create_run`，
+/// 症状是那条用例永远走 `run_missing` 分支却仍「通过」。
+fn fixture_run(state: &crate::state::SharedState, tag: &str) -> (String, String) {
+    let dir = crate::test_support::fresh_temp_dir(tag);
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = state.db.create_run(&sid, "任务", None).unwrap();
+    (sid, run.id)
+}
+
 /// `GET uri` 并把响应体解析成 JSON，返回 `(状态码, JSON)`（三处端点用例共用）。
 ///
 /// 两份 17~20 行的闭包副本**已经漂移**：一处对解析失败用裸 `unwrap()`，

@@ -2,7 +2,6 @@ import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 
 import { ApiError, api } from '@/api/client'
-import type { ChatMessage, SessionRow } from '@/api/types'
 import { sendRunEndNotification } from '@/app/notify'
 import { signalRunEnd } from '@/live/runEnd'
 import { queryKeys } from '@/state/query'
@@ -10,15 +9,21 @@ import { useLive } from '@/state/live'
 import { useUnseen } from '@/state/unseen'
 import { isForeground } from '@/state/visibility'
 import { playDoneCue } from '@/live/runCue'
-import { hash32 } from '@/text/format'
 
 /**
- * 终态落库（ADR-03 的唯一例外）：把 live 的成果**一次性**合进 Query，然后清 live。
+ * 终态收尾：**只失效、不造假**，等权威重拉完成后再清 live。
  *
- * 两条纪律（都是事故换来的）：
+ * 三条纪律（都是事故换来的）：
  * - **只用终态**。流式期写缓存 → 失败会毒化历史（I2）。这里只在 `status` 进入
  *   `done|cancelled|error` 后动作。
  * - **只清自己那一份**（owner 匹配）。后台另一个会话的 run 不能被顺手清掉。
+ * - **不往消息缓存里写任何本地构造的行**（2026-11-25 改）。此前这里会造一条负数 id 的
+ *   assistant 占位行、用 `new Date()` 编一个 `created_at`，只为盖住「终态到重拉之间」
+ *   那一瞬。问题是它让前端成了服务端事实的第二个作者：这条行没有 DB 里的 `render` 声明、
+ *   没有真实 id 与时间，一旦那次重拉失败（离线、服务重启、请求被 abort），它就会一直
+ *   留在缓存里冒充历史——刷新后又消失，用户看到的是「刚说的话不见了」。
+ *   现在改为**等重拉落地再清 live**：中间那一瞬由 live 自己继续显示正文，它是本回合的
+ *   真实流式来源，不需要伪造一条历史。
  */
 export function useFinalize(sessionId: string | null, runId: string | null) {
   const qc = useQueryClient()
@@ -31,33 +36,33 @@ export function useFinalize(sessionId: string | null, runId: string | null) {
     if (owner !== `${sessionId}:${runId}`) return
     const terminal = live.status === 'done' || live.status === 'cancelled' || live.status === 'error'
     if (!terminal) return
-
-    // 1) 把这一回合的正文补进消息缓存（服务端终态会清掉重型事件，刷新后正文来自 messages 表；
-    //    这里先补一条占位，避免「刚跑完刷新前那一瞬」气泡消失）。
-    const text = lastText(live.blocks)
-    if (text.trim()) {
-      qc.setQueryData<{ messages: ChatMessage[]; pending_inputs: ChatMessage[] }>(
-        queryKeys.messages(sessionId),
-        (old) => {
-          if (!old) return old
-          // 占位 id 用负数：不会与任何真实消息 id 冲突（服务端 pending_inputs 也用负数）
-          const placeholderId = -Math.abs(hash32(live.runId))
-          const withoutOld = old.messages.filter((m) => m.id !== placeholderId)
-          const placeholder: ChatMessage = {
-            id: placeholderId,
-            session_id: sessionId,
-            role: 'assistant',
-            content: text,
-            created_at: new Date().toISOString(),
-            kind: null,
-          }
-          return { ...old, messages: [...withoutOld, placeholder] }
-        },
-      )
-    }
-
-    // 2) 失效：让服务端权威数据覆盖占位（消息、会话列表的运行态/标题、任务面板）
-    void qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })
+    /**
+     * 1) 让服务端权威数据重拉，**成功落地之后**才清 live。
+     *
+     * 为什么必须等：终态之后服务端把重型事件裁成一条 outcome 摘要，界面上这一回合的正文
+     * 此后只可能来自 `messages` 表。旧实现先 `end()` 再重拉，那一次请求还没回来时 live
+     * 已经清空、正文凭空消失一瞬——它为此伪造了一条负数 id 的占位行盖住这一瞬，
+     * 而那正是「客户端替服务端作证」的入口。现在顺序改成
+     * 「权威数据到位 → 才摘流式副本」，中间不需要任何本地历史。
+     *
+     * 失败时**保留 live**：一次重拉失败（离线 / 服务重启 / 请求被 abort）不该把用户刚看到
+     * 的正文抹成空白。live 里是本回合真实的流式内容，留着只是多显示一会儿；
+     * `state/resync.ts` 在回到前台时会再拉一次，那时会自然接上。
+     */
+    void (async () => {
+      let landed = false
+      try {
+        await qc.refetchQueries({ queryKey: queryKeys.messages(sessionId) })
+        // `refetchQueries` 默认不抛错：失败只体现在 query 的 error 状态上，必须自己看。
+        // 不查这一下会在「重拉失败」时照样清 live —— 那正是本函数要避免的空白。
+        landed = qc.getQueryState(queryKeys.messages(sessionId))?.error == null
+      } catch {
+        landed = false
+      }
+      if (!landed) return
+      const cur = useLive.getState()
+      if (cur.owner === `${sessionId}:${runId}`) end()
+    })()
     void qc.invalidateQueries({ queryKey: queryKeys.sessions })
     // token 汇总：这一回合花掉的用量已经落库（`persist_usage` 是同步写），
     // 失效后底栏立刻显示新读数。不失效就要等 30s 轮询——用户会以为统计坏了。
@@ -73,13 +78,10 @@ export function useFinalize(sessionId: string | null, runId: string | null) {
     // 每个续跑轮响一次（目标可以连跑几十轮），而真正的收尾轮（complete/paused/blocked）
     // 的 `goalStatus` 已经离开 active，照常提醒。
     const goalContinues = status === 'done' && live.goalStatus === 'active'
-    const title =
-      qc.getQueryData<SessionRow[]>(queryKeys.sessions)?.find((s) => s.id === sessionId)?.title ??
-      null
     const foreground = isForeground()
-    // 通知开关是**服务端事实**（settings 表 `notify_desktop`）：发 Toast 的是服务端，
-    // 它在前台/关着/发了三种情况上自己判。前端只负责说「人在不在看」。
-    const notifyOn = true
+    // 通知的终态与标题都是**服务端事实**：这里只交出 `runId`，由服务端自己从库里读
+    // 「这条 run 到底成了什么」「会话叫什么」。前端缓存里的标题随时可能过期（多标签页
+    // 刚改过名、轮询还没回来），照抄它等于替服务端作证。
     const current = (() => {
       const s = useLive.getState()
       return s.live === null || s.live.runId === runId
@@ -89,26 +91,13 @@ export function useFinalize(sessionId: string | null, runId: string | null) {
       signalRunEnd({
         sessionId,
         runId,
-        status,
-        title,
         foreground,
-        notifyOn,
         bump: () => useUnseen.getState().bump(sessionId),
         send: sendRunEndNotification,
       })
     }
-
-    // 4) 清掉自己这一份 live
-    end()
+    // live 的清理由上面那次重拉的 `.then` 负责（顺序：权威数据到位 → 摘流式副本）。
   }, [sessionId, runId, live, owner, qc, end])
-}
-
-function lastText(blocks: { kind: string; text?: string }[]): string {
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const b = blocks[i]!
-    if (b.kind === 'text' && b.text && b.text.trim()) return b.text
-  }
-  return ''
 }
 
 /**

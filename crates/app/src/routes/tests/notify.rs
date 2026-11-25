@@ -158,15 +158,14 @@ async fn 前台不弹而返回foreground原因() {
     // 「人在看就不提醒」是这套功能的全部意义：叠一条系统通知只是噪声。
     // 不弹不是错误，所以仍是 200 + `sent:false` + `reason`。
     let (state, dir) = crate::test_support::state("notify-event-foreground");
+    let (sid, run_id) = crate::routes::tests::fixture_run(&state, "notify-fg");
     let app = super::router().with_state(state);
     let (code, v) = post(
         app,
         "/api/notify/event",
         local(),
         Some(serde_json::json!({
-            "status": "done",
-            "title": "修复登录",
-            "session_id": "s-1",
+            "run_id": run_id,
             "foreground": true,
         })),
     )
@@ -175,6 +174,7 @@ async fn 前台不弹而返回foreground原因() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["sent"], false, "前台不该发：{v}");
     assert_eq!(v["reason"], "foreground");
+    let _ = sid;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -183,12 +183,15 @@ async fn 开关关着时后台也不弹且不报错() {
     // 缺省就是关：用户不同意时不该有系统通知弹出来。
     // 但「因开关关而不发」与「发送失败」必须可区分——前者是预期行为，后者是故障。
     let (state, dir) = crate::test_support::state("notify-event-disabled");
+    let (_sid, run_id) = crate::routes::tests::fixture_run(&state, "notify-off");
+    // 置成终态：服务端只对终态发通知，运行中的 run 会走 `not_terminal`。
+    state.db.finish_run(&run_id, "done", None).unwrap();
     let app = super::router().with_state(state);
     let (code, v) = post(
         app,
         "/api/notify/event",
         local(),
-        Some(serde_json::json!({ "status": "done", "title": "x", "foreground": false })),
+        Some(serde_json::json!({ "run_id": run_id, "foreground": false })),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{v}");
@@ -200,5 +203,78 @@ async fn 开关关着时后台也不弹且不报错() {
         v["reason"].as_str().is_some(),
         "不发时必须给出原因，否则用户无从判断是没开还是坏了：{v}",
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 服务端自己判定终态：**不接受客户端上报的 `status` / `title`**。
+///
+/// 为什么这是核心判据：这两项在库里都有权威值（`runs.status` / `sessions.title`），
+/// 让客户端再报一份等于给它一个「改写事实」的入口——前端缓存里那句过期的「任务完成」
+/// 会被原样播成系统通知。`deny_unknown_fields` 让旧契约当场 400，而不是静默忽略。
+#[tokio::test]
+async fn 客户端不得上报状态与标题() {
+    let (state, dir) = crate::test_support::state("notify-self-evidence");
+    let (_sid, run_id) = crate::routes::tests::fixture_run(&state, "notify-fake");
+    state.db.finish_run(&run_id, "done", None).unwrap();
+    let app = super::router().with_state(state);
+
+    for payload in [
+        serde_json::json!({ "run_id": run_id, "foreground": false, "status": "done" }),
+        serde_json::json!({ "run_id": run_id, "foreground": false, "title": "我编的标题" }),
+        serde_json::json!({ "run_id": run_id, "foreground": false, "session_id": "s-x" }),
+    ] {
+        // axum 的反序列化拒绝回的是**纯文本**（不是 JSON），所以这里只取状态码，
+        // 不能复用 `post`（它会把 body 当 JSON 解析）。
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/notify/event")
+            .extension(axum::extract::ConnectInfo(local().unwrap()))
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let code = app.clone().oneshot(req).await.unwrap().status();
+        assert_eq!(
+            code,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "客户端多报服务端事实必须被拒（否则它可以改写播报内容）：{payload}",
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 不存在的 run 必须如实说 `run_missing`，不能当成「已结束」去弹一条通知。
+#[tokio::test]
+async fn 未知run不弹并给出原因() {
+    let (state, dir) = crate::test_support::state("notify-run-missing");
+    let app = super::router().with_state(state);
+    let (code, v) = post(
+        app,
+        "/api/notify/event",
+        local(),
+        Some(serde_json::json!({ "run_id": "run-does-not-exist", "foreground": false })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["sent"], false);
+    assert_eq!(v["reason"], "run_missing", "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 仍在执行的 run 不弹「完成」——那是把 running 当成终态，替服务端编造事实。
+#[tokio::test]
+async fn 运行中的run不弹完成通知() {
+    let (state, dir) = crate::test_support::state("notify-running");
+    let (_sid, run_id) = crate::routes::tests::fixture_run(&state, "notify-running-run");
+    let app = super::router().with_state(state);
+    let (code, v) = post(
+        app,
+        "/api/notify/event",
+        local(),
+        Some(serde_json::json!({ "run_id": run_id, "foreground": false })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["sent"], false);
+    assert_eq!(v["reason"], "not_terminal", "{v}");
     let _ = std::fs::remove_dir_all(&dir);
 }

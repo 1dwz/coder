@@ -109,55 +109,82 @@ pub(in crate::routes) async fn send_test_notification(
     }
 }
 
-/// `POST /api/notify/event`：前端报告「这一轮结束了 / 需要你作答」，由服务端决定发不发 Toast。
+/// `POST /api/notify/event`：前端报告「哪一条 run 需要提醒」，由服务端决定发不发、发什么。
 ///
-/// # 为什么“人在不在看”要由前端告诉服务端
+/// # 请求体只允许「客户端唯一知道的那件事」
 ///
-/// 服务端只知道任务生命周期，**不知道人的眼睛在哪**（客户端可能是任意一个浏览器，甚至
-/// 根本没开）。而「不在前台才提醒」正是这套功能的全部意义：人在前台时再叠一条系统通知
-/// 只是噪声（徽标照计，那不需要任何授权）。
+/// 服务端知道任务生命周期与会话标题（都在库里），**不知道人的眼睛在哪**——客户端可能是
+/// 任意一个浏览器，甚至根本没开。所以请求体只有两个字段：`run_id` 与 `foreground`。
+///
+/// 早先版本让前端上报 `status` 与 `title`，那是一份**客户端自证的服务端事实**：
+/// 服务端只能照抄，前端说「任务完成」它就播「任务完成」，哪怕库里那一条是 error。
+/// 现在的判据全部从库读（`runs.status` / `sessions.title`），提问正文从进程内注册表读
+/// （[`crate::ask::AskRegistry::pending_ask_texts`]）。`deny_unknown_fields` 让仍按旧契约
+/// 上报 `status` / `title` 的客户端**当场 400**，而不是静默被忽略后再弹一条错的状态。
 ///
 /// `foreground === true` 时**不弹**，但仍返回 `ok:true`（不是错误：不弹是正确行为）。
 ///
-/// 开关关着时也不弹，`sent` 为 `false` 且 `reason` 说明原因（缺省原因不编造）。
+/// 不发时的 `reason` 一律说清是哪一档：`unsupported` / `foreground` / `run_missing` /
+/// `not_terminal` / `goal_active` / `disabled_or_failed`。
 pub(in crate::routes) async fn notify_event(
     State(state): State<SharedState>,
     Json(req): Json<NotifyEventReq>,
 ) -> Response {
+    fn no_send(reason: &str) -> Response {
+        Json(serde_json::json!({ "ok": true, "sent": false, "reason": reason })).into_response()
+    }
+
     if !crate::toast::supported() {
-        return Json(serde_json::json!({
-            "ok": true,
-            "sent": false,
-            "reason": "unsupported",
-        }))
-        .into_response();
+        return no_send("unsupported");
     }
     if req.foreground {
-        return Json(serde_json::json!({
-            "ok": true,
-            "sent": false,
-            "reason": "foreground",
-        }))
-        .into_response();
+        return no_send("foreground");
     }
+    // 读失败**不得**塌成「没有这条 run」：那会让一次库故障被报成「任务不存在」。
+    let run = match state.db.get_run(&req.run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return no_send("run_missing"),
+        Err(e) => return crate::http_respond::server_err(e),
+    };
+    // 提问正文取第一个问题（服务端本来就有这份注册表），不收客户端给的文案。
+    let ask_text = state
+        .tools
+        .ask_registry()
+        .pending_ask_texts()
+        .remove(&run.id);
+    // 终态只认库里的值。仍在本轮执行中时，唯一值得提醒的是「在等你作答」；
+    // 其余一律不发——把 running 当成完成去弹一条 Toast 就是替服务端编造事实。
+    let status = match (run.status.as_str(), ask_text) {
+        ("done" | "error" | "cancelled" | "interrupted", _) => run.status.clone(),
+        ("pending" | "running", Some(text)) => {
+            // 提问提醒的正文就是第一个问题本身（与 `toast::run_end_message` 的拼装同源）。
+            return send_notify(state, "ask", Some(text)).await;
+        }
+        ("pending" | "running", None) => return no_send("not_terminal"),
+        _ => return no_send("unknown_status"),
+    };
     // 目标仍会自动续跑：这一轮的收尾只是「本轮结束」，弹通知会在每个续跑轮刷一条。
-    // 判据在后端（`will_continue` 读的是目标行），前端不可能知道得更准。
-    if req
-        .session_id
-        .as_deref()
-        .is_some_and(|sid| crate::goal::engine::will_continue(&state.db, sid))
-    {
-        return Json(serde_json::json!({
-            "ok": true,
-            "sent": false,
-            "reason": "goal_active",
-        }))
-        .into_response();
+    // 判据同样用库里的会话 id，而不是客户端上报的那个。
+    if crate::goal::engine::will_continue(&state.db, &run.session_id) {
+        return no_send("goal_active");
     }
-    // 真的去弹：Toast 是同步 WinRT 调用，放阻塞池。
+    // 会话标题是服务端事实：读不到就只播状态（`run_end_message` 对空标题的处理），
+    // 但**读失败要留痕**——静默丢掉标题会让「通知里没有标题」无从解释。
+    let title = match state.db.get_session(&run.session_id) {
+        Ok(Some(s)) => Some(s.title),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(session = %run.session_id, "读会话标题失败，通知只播状态: {e:#}");
+            None
+        }
+    };
+    send_notify(state, &status, title).await
+}
+
+/// 真正去弹：Toast 是同步 WinRT 调用，放阻塞池。
+async fn send_notify(state: SharedState, status: &str, title: Option<String>) -> Response {
     let db = state.db.clone();
-    let status = req.status.clone();
-    let title = req.title.clone();
+    let status = status.to_string();
     let sent = tokio::task::spawn_blocking(move || {
         crate::toast::notify_run_end(&db, &status, title.as_deref())
     })
@@ -172,17 +199,16 @@ pub(in crate::routes) async fn notify_event(
     .into_response()
 }
 
-/// 前端上报的收尾/提问信号。
+/// 前端上报的收尾/提问信号：**只有客户端才知道的那两件事**。
+///
+/// `deny_unknown_fields` 是有意的：`status` / `title` / `session_id` 曾经住在这里，
+/// 它们是服务端能从库里读到的。留着宽松解析，旧客户端就能继续用一句自证的「任务完成」
+/// 覆盖真实终态，而服务端毫无察觉。
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::routes) struct NotifyEventReq {
-    /// `done` / `error` / `cancelled` / `interrupted` / `ask`（未知值按「已结束」处理）。
-    status: String,
-    /// 会话标题（缺失时不编造「：（空）」）。
-    #[serde(default)]
-    title: Option<String>,
-    /// 所属会话：用于判定「目标仍会续跑」——那种收尾不应弹通知。
-    #[serde(default)]
-    session_id: Option<String>,
+    /// 要提醒的那一条任务。终态、会话、标题都由服务端从它查。
+    run_id: String,
     /// 人是否正在看这个页面（可见**且**有焦点）。前台就不弹。
     #[serde(default)]
     foreground: bool,

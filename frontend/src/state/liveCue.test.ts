@@ -34,7 +34,7 @@ vi.mock('@/api/sse', () => ({
   subscribeRun: vi.fn(() => () => {}),
 }))
 
-import { askDetail, useLive } from './live'
+import { useLive } from './live'
 
 function askStart(runId: string, callId: string): ChatEvent {
   return {
@@ -81,18 +81,8 @@ describe('提问提示音', () => {
     expect(playCue).toHaveBeenCalledWith('ask', { enabled: true })
     // 「需要你作答」的徽标/通知与音效同时接线（前台不打扰由信号内部判）
     expect(signalRunAskNow).toHaveBeenCalledTimes(1)
-    expect(signalRunAskNow).toHaveBeenCalledWith('s', 'ask-run-1', 'call-1', null)
-  })
-
-  it('通知正文取第一个问题（折叠空白、截断），没有问题时为 null', () => {
-    expect(askDetail({ questions: [{ question: '  要发到\n哪个分支？ ' }] })).toBe(
-      '要发到 哪个分支？',
-    )
-    expect(askDetail({ questions: [{ question: 'x'.repeat(80) }] })?.endsWith('…')).toBe(true)
-    expect(askDetail({ questions: [{ question: 'x'.repeat(80) }] })?.length).toBe(61)
-    expect(askDetail({ questions: [] })).toBeNull()
-    expect(askDetail({ questions: [{ header: '无正文' }] })).toBeNull()
-    expect(askDetail(null)).toBeNull()
+    // 只传 run 身份：提问正文由服务端从 `AskRegistry` 现读，客户端不再转发一份副本
+    expect(signalRunAskNow).toHaveBeenCalledWith('s', 'ask-run-1', 'call-1')
   })
 
   it('同一条 block_start 重复投递不重复响、也不重复发提问信号', () => {

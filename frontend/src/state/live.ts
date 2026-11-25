@@ -115,25 +115,6 @@ function withTerminalStatus(live: LiveState, st: RunStatus): LiveState {
 let seenAskRunId: string | null = null
 const seenAskCalls = new Set<string>()
 
-/**
- * 提问正文（通知里要告诉人「问的是什么」，不能只说「需要你作答」）。
- *
- * `args.questions` 的形状由后端 `ask.rs::parse_questions` 定义；这里只取第一个问题的
- * `question`，折叠空白并截到 60 个字符——系统通知的可见宽度有限，长问题会只剩省略号。
- */
-const ASK_DETAIL_MAX = 60
-
-export function askDetail(args: unknown): string | null {
-  const list = (args as { questions?: unknown } | null | undefined)?.questions
-  if (!Array.isArray(list) || list.length === 0) return null
-  const q = (list[0] as { question?: unknown } | null | undefined)?.question
-  if (typeof q !== 'string') return null
-  const s = q.replace(/\s+/g, ' ').trim()
-  if (!s) return null
-  const chars = Array.from(s)
-  return chars.length > ASK_DETAIL_MAX ? `${chars.slice(0, ASK_DETAIL_MAX).join('')}…` : s
-}
-
 function cueAsk(next: LiveState, ev: ChatEvent | TerminalEvent): void {
   // 合成终态事件的 `type` 不是字面量联合，直接比较不会收窄（与 `reduceCore` 同一手法）
   if ((ev as { type?: string }).type !== 'block_start') return
@@ -152,7 +133,10 @@ function cueAsk(next: LiveState, ev: ChatEvent | TerminalEvent): void {
   playCue(CUE.ASK, { enabled: readSoundEnabled() })
   // 提问会**阻塞**这一轮：人切走时没有任何收尾事件，补一次「需要你作答」的徽标/通知。
   // 与音效一样按 call_id 去重（上面已经拦过重复投递）；前台不打扰由信号内部判。
-  signalRunAskNow(next.sessionId, next.runId, callId, askDetail(data.args))
+  //
+  // 只报 `runId`：提问正文服务端本来就有（`AskRegistry::pending_ask_texts`），
+  // 由它在真正发通知时现读——客户端转交一份副本，只会多一处会过期的重复。
+  signalRunAskNow(next.sessionId, next.runId, callId)
 }
 
 export const useLive = create<State & Actions>((set, get) => ({
