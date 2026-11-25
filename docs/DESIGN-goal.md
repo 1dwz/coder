@@ -210,11 +210,11 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 
 ## 7. 与原文的偏差
 
-完整清单（D1–D19，逐条原因）见 [\`DESIGN-goal-qoder.md\`](./DESIGN-goal-qoder.md) §八。最常被问到的三条：
+完整清单（D1–D23，逐条原因）见 [\`DESIGN-goal-qoder.md\`](./DESIGN-goal-qoder.md) §八。最常被问到的三条：
 
 - **D1** 宿主提示的「不计为消息」：Qoder \`isMeta\`，本仓按正文前缀打 \`messages.kind\`。
 - **D4** \`credits\` 只有字段：本仓没有 credits 来源；\`usage_limited\` / \`budget_limited\` 由宿主按
-  \`rate_limit\` / token 预算写入（Qoder 的上游写入方本身待验证，原文 V3）。
+  \`rate_limit\` / token 预算写入。原文 V3 已结案：worker 里只有状态入参，没有「credits 触顶 → 改状态」的写入方，真正的写入在服务端。
 - **D9** 轮次粒度：Qoder 一个 turn = 一次模型回答 + 工具；本仓一次模型调用结一次账。
 
 ### 7.1 本次删除 / 改口径的 codex 遗产
