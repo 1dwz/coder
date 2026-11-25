@@ -394,19 +394,54 @@ async fn finalize_run(
     // 「本会话已有活跃 run 则让位」（`active_run_for_session` 读的是**内存 entry**），
     // 若 entry 未释放就推进，新任务会被这道守卫静默跳过——队列永远不动、标记一直亮着。
     state.runs.finish(run_id);
-    // 任务终态后：若该会话队列还有待执行任务，自动提交下一个（FIFO）。
-    // 队列为空且目标仍 active → 自动续跑目标（用户显式排队的任务优先）。
-    if !promote_queued_run(state, session_id) && goal_may_continue {
-        // `onTurnSettled`（Qoder `flushPendingGoalKickoff`）：收尾窗口里被挂起的续跑在这里重试。
-        // 只有真的挂起过才动——正常收尾（Stop 判定已拒绝续跑）不会在这里再开一轮。
-        //
-        // 收尾段里主动登记一次 pending（Qoder：`startGoalKickoff` 之后再调用方发现
-        // `isTurnFinishing()`，于是记 `pendingGoalKickoff = true`）。没有这一句，
-        // 「/goal 在 run 收尾途中被调用」就会把本轮续跑意图丢掉。
-        crate::goal::stop::kickoff_or_defer(state, session_id, crate::goal::stop::Kickoff::Goal);
-        crate::goal::stop::flush_pending_kickoff(state, session_id);
-    }
+    let _ = settle_after_run(state, session_id, goal_may_continue);
     text
+}
+
+/// run 终态收尾段（`onTurnSettled`；活跃 entry 已释放之后）：先推进会话队列，
+/// 队列没动且收尾时目标仍 active 才放行**已挂起**的续跑。
+///
+/// 两个硬条件缺一不可：
+/// - `goal_may_continue` 只回答「目标还 active」。据此无条件 kickoff，每个正常结束都会
+///   凭空开一轮——未配置 LLM 的 mock 会话实测 350+ 轮自激、`turns_used` 一直不动（mock
+///   分支不走 Stop 判定，永远没人计轮）。
+/// - 「确实挂起过」才是 Qoder `flushPendingGoalKickoff` 的触发条件；挂起由
+///   `goal::stop::continue_if_idle_with` 在收尾窗口里登记，本函数只放行、不登记。
+pub(crate) fn settle_after_run(
+    state: &SharedState,
+    session_id: &str,
+    goal_may_continue: bool,
+) -> Settled {
+    if promote_queued_run(state, session_id) {
+        return Settled::Queued;
+    }
+    if !goal_may_continue {
+        return Settled::Idle;
+    }
+    // 挂起位只记「要续跑」这件事：没有挂起就没有续跑。本 run 在目标之前就开跑
+    // （`goalAtStart` 为空）时正是这种情形——目标仍 active，但不能据此再开一轮。
+    let Some(kickoff) = crate::goal::stop::take_pending_kickoff(state, session_id) else {
+        return Settled::Idle;
+    };
+    // Qoder `queueMicrotask(() => continueGoalIfIdle())`：此刻已空闲（活跃 entry 刚释放、
+    // 本轮已结束），直接按 `startGoalKickoff` 的 `vwt` 版本建 run。
+    if crate::goal::stop::start_pending_kickoff(state, session_id, kickoff) {
+        Settled::KickedOff
+    } else {
+        Settled::Idle
+    }
+}
+
+/// 收尾段做了什么（测试据此断言**走了哪条分支**；只断言「没有新副作用」对错误的实现同样
+/// 成立——实测过：无条件 kickoff 的旧实现让那样的断言保持绿色）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// 队列里还有用户任务，已推进下一个（目标的续跑让位）。
+    Queued,
+    /// 什么都没开：目标不再 active、或没有挂起过续跑。
+    Idle,
+    /// 放行了挂起的续跑，已建出新 run。
+    KickedOff,
 }
 
 /// 供 mock 回复列出的可用工具名单：与真实下发**同源**地汇总全部工具

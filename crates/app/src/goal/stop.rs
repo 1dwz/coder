@@ -5,7 +5,7 @@
 //! | 入口 | Qoder | 什么时候用 | 注入什么 |
 //! | --- | --- | --- | --- |
 //! | Stop 判定（本文件 [`stop_decision`]） | `goal-loop-stop` → `nRo` | **一次用户请求**要以 finish_task/正文收尾时 | 续跑提示（按 cadence 选模板）；动作 `deny` = 同一请求内继续 |
-//! | idle 续跑（[`kickoff_now`] / [`kickoff_or_defer`] / [`flush_pending_kickoff`]） | `continueGoalIfIdle` | 设置/恢复目标之后、收尾完成时（`onTurnSettled`） | kickoff 正文（`vwt` / `dud`）或 `/goal resume` 的 `Goal resumed.` 正文 |
+//! | idle 续跑（[`kickoff_now`] / [`kickoff_now_slash`] / [`kickoff_or_defer`] / [`take_pending_kickoff`] + [`start_pending_kickoff`]） | `continueGoalIfIdle` | 设置/恢复目标之后、收尾完成时（`onTurnSettled`） | kickoff 正文（`vwt` / `dud`）或 `/goal resume` 的 `Goal resumed.` 正文 |
 //!
 //! 本仓与 Qoder 的 turn 口径对应关系：Qoder 的 turn = 模型一次回答 + 工具调用，同一用户请求
 //! 内可多次 `deny` 续跑；本仓同构 = `run_exec` 的一次循环迭代（一个请求 + 它的工具调用），
@@ -363,8 +363,25 @@ pub fn emit_state_changed(change: &manager::GoalChange, turn_budget_extended: bo
 // idle 续跑（Qoder `continueGoalIfIdle` / `flushPendingGoalKickoff` / `startGoalKickoff`）
 // ---------------------------------------------------------------------------
 
-/// Qoder `pendingGoalKickoff` 只挂起、不带正文版本：flush 时按 `Goal` + `vwt` 重试
-/// （Qoder `startGoalKickoff` 的唯一版本）。
+/// Qoder `continueGoalIfIdle`（原文分支顺序，见 `docs/DESIGN-goal-qoder.md` §4.2）：
+///
+/// ```text
+/// terminated            → pendingGoalKickoff=false; return
+/// goal.status ≠ active  → pendingGoalKickoff=false; return
+/// isTurnFinishing()     → pendingGoalKickoff=true; return   // 本轮已出 result、正在收尾
+/// isTurnRunning()       → （不动 pendingGoalKickoff）return // 本轮结束时 Stop 判定接管
+/// queuedUuids().length>0→ pendingGoalKickoff=true; return   // 队列优先
+/// pendingGoalKickoff=false; startGoalKickoff(goal)
+/// ```
+///
+/// 两条让位分支的差别是本函数的**全部内容**：收尾窗口（run 仍活跃）把续跑意图挂起，
+/// 由 `onTurnSettled`（`agent::settle_after_run` → [`take_pending_kickoff`] +
+/// [`start_pending_kickoff`]）放行；本轮正跑则**不**碰挂起位。
+/// 若把前者改成“不挂起”，收尾段就再也看不到续跑意图（目标永不启动）；若让收尾段
+/// 无条件续跑，每个正常结束都会凭空开一轮（mock 会话实测 350+ 轮自激）。
+///
+/// `pendingGoalKickoff` 只挂起「要续跑」这件事、不带正文版本：放行时一律按
+/// [`Kickoff::Goal`] + `vwt` 重试（Qoder `startGoalKickoff` 的唯一版本）。
 fn continue_if_idle_with(
     state: &SharedState,
     session_id: &str,
@@ -385,12 +402,15 @@ fn continue_if_idle_with(
     }
     let running = state.goal.is_turn_running(session_id);
     let finishing = state.runs.active_run_for_session(session_id).is_some();
-    if running || finishing {
-        // Qoder：`isTurnRunning()` → return（本轮结束时 Stop hook 接管）；
-        //        `isTurnFinishing()` → 挂起，延后到 `onTurnSettled` 再试。
-        if !running {
-            super::state::set_kickoff(&state.goal, session_id, kickoff);
-        }
+    if finishing && !running {
+        super::state::set_kickoff(&state.goal, session_id, kickoff);
+        return false;
+    }
+    if running {
+        return false;
+    }
+    if queued_uuids(state, session_id) > 0 {
+        super::state::set_kickoff(&state.goal, session_id, kickoff);
         return false;
     }
     state.goal.clear_kickoff(session_id);
@@ -401,6 +421,20 @@ fn continue_if_idle_with(
         (Kickoff::Goal, false) => super::prompt::kickoff(&goal, &now),
     };
     start_kickoff(state, session_id, &goal, &text)
+}
+
+/// Qoder `queuedUuids().length`：该会话还有排队中的任务 → 续跑让位（用户显式排队的
+/// 任务优先，队列由 `promote_queued_run` 在上一轮收尾时推进）。
+///
+/// 读失败按「没有排队」继续——把数据库故障当成有队列会让目标永久停在挂起位。
+fn queued_uuids(state: &SharedState, session_id: &str) -> usize {
+    match state.db.list_queued_runs(session_id) {
+        Ok(rows) => rows.len(),
+        Err(e) => {
+            tracing::warn!(session = %session_id, "续跑判定读取队列失败，按无排队继续: {e:#}");
+            0
+        }
+    }
 }
 
 /// `startGoalKickoff(goal)`：构造下一轮正文并建 run。
@@ -446,12 +480,29 @@ pub fn take_started_run(state: &SharedState, session_id: &str) -> Option<Started
     super::state::take_started_run(&state.goal, session_id)
 }
 
-/// `flushPendingGoalKickoff`（`onTurnSettled` 时调用）：仅当确实挂起过才重试。
-pub fn flush_pending_kickoff(state: &SharedState, session_id: &str) {
-    let Some(kickoff) = super::state::take_kickoff(&state.goal, session_id) else {
-        return;
+/// 取走挂起位（`pendingGoalKickoff = false`）——不看、不冻结目标状态。
+pub fn take_pending_kickoff(state: &SharedState, session_id: &str) -> Option<Kickoff> {
+    super::state::take_kickoff(&state.goal, session_id)
+}
+
+/// 放行一次挂起的续跑（`continueGoalIfIdle` 走到最后一行 `startGoalKickoff(goal)`）。
+///
+/// 与让位判定分开：本函数据此**不**再判 `isTurnFinishing` / `isTurnRunning` / 队列——收尾段
+/// 调它之前已确认（队列为空、目标仍 active、确有挂起）。目标在挂起期间被暂停/清除时这里
+/// 返回 `false`（`pendingGoalKickoff=false` 已经在取走时完成）。
+pub fn start_pending_kickoff(state: &SharedState, session_id: &str, kickoff: Kickoff) -> bool {
+    let Ok(Some(goal)) = manager::refresh(&state.db, session_id) else {
+        return false;
     };
-    continue_if_idle_with(state, session_id, kickoff, false);
+    if !goal.is_active() {
+        return false;
+    }
+    let now = crate::clock::now_rfc3339();
+    let text = match kickoff {
+        Kickoff::Resume => super::prompt::resumed(&goal, &now),
+        Kickoff::Goal => super::prompt::kickoff(&goal, &now),
+    };
+    start_kickoff(state, session_id, &goal, &text)
 }
 
 /// 设置/恢复目标**之后**立刻判定（Qoder `setGoal` / `resumeGoal` 末尾的 `continueGoalIfIdle()`）。
@@ -460,37 +511,16 @@ pub fn kickoff_now(state: &SharedState, session_id: &str, kickoff: Kickoff) -> b
 }
 
 /// `/goal <objective>` 的首轮：正文用 `dud` 版本（无 `credits budget:` 段），其余与
-/// [`kickoff_now`] 同（空闲才建 run；本轮在跑时由 Stop 判定接管）。
-pub fn kickoff_now_slash(
-    state: &SharedState,
-    session_id: &str,
-    goal: &SessionGoal,
-    slash_body: bool,
-) -> bool {
-    if state.goal.is_turn_running(session_id)
-        || state.runs.active_run_for_session(session_id).is_some()
-    {
-        return false;
-    }
-    let now = crate::clock::now_rfc3339();
-    let text = if slash_body {
-        super::prompt::slash_set(goal, &now)
-    } else {
-        super::prompt::kickoff(goal, &now)
-    };
-    start_kickoff(state, session_id, goal, &text)
+/// [`kickoff_now`] 同（本轮在跑时由 Stop 判定接管；收尾窗口里由
+/// [`continue_if_idle_with`] 挂起）。
+pub fn kickoff_now_slash(state: &SharedState, session_id: &str) -> bool {
+    continue_if_idle_with(state, session_id, Kickoff::Goal, true)
 }
 
-/// Qoder `isTurnFinishing()` 的宿主入口：本轮已结束但 run 仍活跃（`finalize_run` 窗口）
-/// 时记挂起，由 [`flush_pending_kickoff`] 放行；其它情况按 [`kickoff_now`] 处理。
-pub fn kickoff_or_defer(state: &SharedState, session_id: &str, kickoff: Kickoff) {
-    if !state.goal.is_turn_running(session_id)
-        && state.runs.active_run_for_session(session_id).is_some()
-    {
-        super::state::set_kickoff(&state.goal, session_id, kickoff);
-        return;
-    }
-    continue_if_idle_with(state, session_id, kickoff, false);
+/// `isTurnFinishing()` 之外的全部让位情形都交给 [`continue_if_idle_with`]；收尾窗口里
+/// 它自己登记挂起。返回值沿用 Qoder 的语义：是否真的建出了 run。
+pub fn kickoff_or_defer(state: &SharedState, session_id: &str, kickoff: Kickoff) -> bool {
+    continue_if_idle_with(state, session_id, kickoff, false)
 }
 
 /// 启动恢复：Qoder 没有重启后自动续跑（见 `docs/DESIGN-goal-qoder.md` §4.5），

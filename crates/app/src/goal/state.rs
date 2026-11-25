@@ -42,8 +42,10 @@ pub struct StartedRun {
     pub id: String,
 }
 
-pub fn set_kickoff(slot: &GoalSlot, session_id: &str, kickoff: Kickoff) {
-    slot.set_kickoff(session_id, Arc::new(kickoff) as Payload);
+/// 登记挂起（`pendingGoalKickoff = true`）。返回「此前没有挂起」——覆盖写入同值不改变
+/// 状态，测试据此区分「真的登记了」与「什么都没做」。
+pub fn set_kickoff(slot: &GoalSlot, session_id: &str, kickoff: Kickoff) -> bool {
+    slot.set_kickoff(session_id, Arc::new(kickoff) as Payload)
 }
 
 pub fn take_kickoff(slot: &GoalSlot, session_id: &str) -> Option<Kickoff> {

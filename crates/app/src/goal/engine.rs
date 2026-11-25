@@ -619,14 +619,20 @@ pub fn set_goal_and_start(
             }
         }
     }
-    // `continueGoalIfIdle()`（Qoder 紧接在提示之后）：会话没有活跃 run 就立刻开跑。
-    // 有活跃 run（本 run 真在跑一轮）时 `kickoff_now_slash` 让位，由本轮结束时的
-    // Stop 判定接着续跑——与 Qoder 的让位分支同一结果。
-    if super::stop::kickoff_now_slash(state, session_id, &goal, slash_body) {
-        // 只有本命令真的建出了 run 才记（路由据此回 202）。
-        if let Some(id) = state.runs.active_run_for_session(session_id) {
-            state.goal.set_started_run(session_id, &id);
-        }
+    // `continueGoalIfIdle()`（Qoder 紧接在提示之后），四道让位见 `stop::continue_if_idle_with`：
+    // - 空闲 → 立刻开一轮。正文版本按入口：`/goal` 用 `dud`（无 `credits budget:` 段）、
+    //   模型工具建目标用 `vwt`（Qoder `dud` 与 `vwt` 是同名三处正文中的两处）。
+    // - 本轮真在跑 → 目标仍生效，本轮结束时的 Stop 判定接管（不改挂起位）。
+    // - 本轮已出 result、正在收尾（run 仍活跃）→ 登记 `pendingGoalKickoff`，由收尾段
+    //   `onTurnSettled` 放行——但挂起不带正文版本，放行时只能按 `vwt` 重试。
+    //
+    // 所以 `dud` 版本只在「此刻真空闲」时能保证用上；收尾窗口里用户拿到的是 `vwt`。
+    let idle = !state.goal.is_turn_running(session_id)
+        && state.runs.active_run_for_session(session_id).is_none();
+    if idle && slash_body {
+        let _ = super::stop::kickoff_now_slash(state, session_id);
+    } else {
+        let _ = super::stop::kickoff_or_defer(state, session_id, Kickoff::Goal);
     }
     // 回执里的 run 只在**本命令真的建出了 run** 时给出（路由据此回 202）。
     let spawned = started_run(state, session_id);

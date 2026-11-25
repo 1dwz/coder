@@ -61,10 +61,11 @@ impl GoalSlot {
     }
 
     /// 记下「下一次空闲时要补跑一轮」（载荷不透明，见 `goal/state.rs`）。
-    pub fn set_kickoff(&self, session_id: &str, payload: Payload) {
+    pub fn set_kickoff(&self, session_id: &str, payload: Payload) -> bool {
         self.lock()
             .pending_kickoff
-            .insert(session_id.to_string(), payload);
+            .insert(session_id.to_string(), payload)
+            .is_none()
     }
 
     /// 取走挂起的续跑（一次性）。

@@ -582,7 +582,8 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | active → `recordTurn()` → `jne(turnsUsed,maxTurns)` | `manager::record_turn` + `over_limit` | `stop判定_触顶时自动暂停` |
 | 触顶 → `pauseForSafetyLimit()` + `allow`，`turnLimitReached:true` | `manager::pause_for_safety_limit`；`status="paused"` | `stop遥测_暂停在触顶时标记turnLimitReached` |
 | 未触顶 → `renderTurnPrompt()` → `deny` | `goal::turn_prompt`（cadence 五档） | `stop判定_按cadence选模板` |
-| `continueGoalIfIdle` 四道让位 | `stop::continue_if_idle_with` / `kickoff_or_defer` / `flush_pending_kickoff` | `idle续跑建轮与让位`、`收尾窗口内的续跑被挂起后再放行` |
+| `continueGoalIfIdle` 四道让位（收尾挂起、正跑不动、队列优先、空闲开跑） | `stop::continue_if_idle_with`（`kickoff_now` / `kickoff_now_slash` / `kickoff_or_defer` 都经它） | `idle续跑建轮与让位`、`收尾窗口内的续跑被挂起后再放行`、`收尾段按队列与挂起位分支` |
+| `onTurnSettled` → `flushPendingGoalKickoff`（放行挂起、**只放行不登记**） | `agent::settle_after_run` → `stop::take_pending_kickoff` + `start_pending_kickoff`（`Settled::{Queued,Idle,KickedOff}`） | `普通run收尾时目标active不凭空续跑`、`收尾段按队列与挂起位分支` |
 | `startGoalKickoff` → `vwt` | `prompt::kickoff` | `模板逐字等于原文`、`idle续跑建轮与让位` |
 | `pud` resume 正文 `Goal resumed. ${pRe}` | `prompt::resumed`（单空格，已修双空格） | `恢复正文前缀后只有一个空格` |
 | `pud` 回执 `Goal resumed: <o>[ \| Turns: X/Y]`（用恢复前计数） | `engine::run_command` 的 `Resume` 分支 | `恢复回执用恢复前的turn计数`、`暂停恢复清除的回执` |
@@ -624,3 +625,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | `--turns` 非法值被静默当作目标正文（会建出目标） | §5.1 `uud` 的 `invalidTurnsValue` + §1.9 原文错误 | `parse_set` 记 `invalid_turns`；`run_command` 回 `Invalid --turns value "<v>" …` 且 400；`斜杠命令解析`、`非法轮次参数不建目标并回原文错误` |
 | 只有 `--turns` 无正文：按正文建目标 | §5.2 无 objective → `Usage: /goal …` | `parse_set` 产出空正文；`run_command` 回 usage；`斜杠命令解析` |
 | `/goal set …` 被当成正文 `set …` | §5.2「`/goal set` 已弃用」 | 解析时剥掉 `set` 并带 `deprecated_set`，执行前播报 `Note: "/goal set" is deprecated …`；`斜杠命令解析` |
+| 收尾段按「目标仍 active」无条件 kickoff（每个正常结束都凭空开一轮：未配置 LLM 的 mock 会话实测 357 条 assistant 消息、`turns_used` 恒为 0） | §4.2（`pendingGoalKickoff` 才续跑）、§4.3（mock/未进 Stop 判定的路径不会计轮） | `settle_after_run` 只放行已挂起项；`普通run收尾时目标active不凭空续跑`、`收尾段按队列与挂起位分支`；运行时冒烟复核（`/goal` 后 12s 仍只有 1 条 assistant、`turns_used` 不再畸变） |
+| 收尾段「让位即不挂起」（目标永不启动的反向缺陷） | §4.2 `isTurnFinishing() → pendingGoalKickoff=true` | `continue_if_idle_with` 的收尾分支重新挂起；`收尾窗口内的续跑被挂起后再放行` |
+| `continueGoalIfIdle` 缺 `queuedUuids().length>0` 让位 | §4.2 第四道 | `stop::queued_uuids` + `list_queued_runs`；`收尾段按队列与挂起位分支` |
+| `/goal` 首轮正文在空闲时被退化成 `vwt`（丢 `credits budget:` 差异） | §一 `dud` vs `vwt` | `set_goal_and_start`：空闲时 `kickoff_now_slash`（`dud`）、其余情形按 `continueGoalIfIdle`（挂起不带版本，flush 用 `vwt`）；`设置命令立即开跑且正文是dud版本` |

@@ -2033,3 +2033,123 @@ fn 工具回执逐字等于原文() {
     assert_eq!(ACK_BLOCK_FAILED, want("tool_ack_block_failed"));
     assert_eq!(ACK_BAD_STATUS, want("tool_ack_bad_status"));
 }
+
+/// 冒烟实测的缺陷（2026-11-26）：目标 active 时一次**普通** run 正常结束，收尾段过去
+/// 会无条件 kickoff，于是每个收尾都凭空开一轮——未配置 LLM 的 mock 会话 357 条 assistant
+/// 消息、`turns_used` 一直为 0（mock 分支不走 Stop 判定，永远没人计轮）。
+///
+/// 判据取收尾段**走的那条分支**（`Settled::Idle`），而不是「没有多出 run」——后者对错误
+/// 实现同样成立，实测过：无条件 kickoff 的旧实现在本用例的第一版下依然绿色。
+///
+/// 反向对照（已实测）：把收尾段改回「`goal_may_continue` 就 `kickoff_or_defer` +
+/// `flushPendingGoalKickoff`」→ 本用例红（`Settled::KickedOff`，多出一条 `vwt` 续跑轮）。
+#[tokio::test]
+async fn 普通run收尾时目标active不凭空续跑() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-settle-no-self-kickoff");
+    let run = state
+        .db
+        .create_run_if_idle(&sid, "普通任务", None)
+        .expect("占住活跃位");
+    state.runs.ensure_active(&run.id, &sid).expect("登记活跃位");
+    set_user_goal(&state.db, &sid, "目标仍 active", None, None);
+    // 与 `spawn_run` 注册活跃位时一致：这次请求**开头**还没有目标（`goalAtStart` 为空）。
+    state.goal.clear_goal_at_start(&sid);
+    state.goal.begin_turn(&sid);
+    state.goal.end_turn(&sid);
+    state.runs.finish(&run.id);
+    assert!(
+        load(&state.db, &sid).is_active(),
+        "前提：收尾这一刻目标仍 active"
+    );
+    // 前提：没有挂起位（取走即还原，只读观察）。没有它，收尾段本来也什么都不开。
+    match crate::goal::state::take_kickoff(&state.goal, &sid) {
+        None => {}
+        Some(k) => {
+            crate::goal::state::set_kickoff(&state.goal, &sid, k);
+            panic!("前提不成立：本用例要求没有挂起位");
+        }
+    }
+
+    let settled = crate::agent::settle_after_run(&state, &sid, true);
+
+    assert_eq!(
+        settled,
+        crate::agent::Settled::Idle,
+        "目标 active 但没有挂起的续跑 → 收尾段什么都不开"
+    );
+    let runs = state.db.list_runs(Some(&sid), &[], 100).unwrap();
+    assert_eq!(runs.len(), 1, "不得多出第二条 run: {runs:?}");
+    assert_eq!(runs[0].id, run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 收尾段的三条分支各走一次：队列优先 / 没挂起就不动 / 有挂起就按 `vwt` 放行一轮，
+/// 且放行只发生一次（挂起位被消化，不会留下“下一轮又续跑”的隐患）。
+///
+/// 反向对照（已实测）：让位分支不再挂起（`continue_if_idle_with` 的 finishing 分支只
+/// `return false`）→ `收尾窗口内的续跑被挂起后再放行` 红；`start_pending_kickoff` 不建 run
+/// 就直接返回 `true` → 本用例（`vwt` 正文断言）红；挂起位取走后不清（`peek` 代替
+/// `take`）→ 本用例最后一次调用仍是 `KickedOff`、红。
+#[tokio::test]
+async fn 收尾段按队列与挂起位分支() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-settle-branches");
+    set_user_goal(&state.db, &sid, "收尾分支", None, None);
+
+    // 1) 目标不再 active → 目标 active 与否按入参走：`false` 时什么都不做。
+    assert_eq!(
+        crate::agent::settle_after_run(&state, &sid, false),
+        crate::agent::Settled::Idle,
+        "目标已不 active（after_run 返回 false）→ 不续跑"
+    );
+
+    // 2) 队列里有用户任务 → 先推进队列，续跑让位。
+    state.db.enqueue_run(&sid, "用户的排队任务", None).unwrap();
+    assert_eq!(
+        crate::agent::settle_after_run(&state, &sid, true),
+        crate::agent::Settled::Queued,
+        "队列优先"
+    );
+    let queued_run = state.db.latest_run(&sid).unwrap().expect("队列任务已开跑");
+    assert_eq!(queued_run.user_content, "用户的排队任务");
+    assert!(
+        !queued_run.user_content.contains("credits budget:"),
+        "队列里是用户任务，不是目标续跑"
+    );
+    state
+        .runs
+        .ensure_active(&queued_run.id, &sid)
+        .expect("登记队列任务的活跃位");
+    state.runs.finish(&queued_run.id);
+    state.db.finish_run_or_log(&queued_run.id, "done", None);
+
+    // 3) 空闲 + 有挂起 → 按 `vwt` 建出续跑轮。
+    crate::goal::state::set_kickoff(&state.goal, &sid, crate::goal::stop::Kickoff::Goal);
+    assert_eq!(
+        crate::agent::settle_after_run(&state, &sid, true),
+        crate::agent::Settled::KickedOff
+    );
+    let kicked = state.db.latest_run(&sid).unwrap().expect("续跑轮已落库");
+    assert_ne!(kicked.id, queued_run.id);
+    assert!(
+        kicked
+            .user_content
+            .starts_with("The objective below is user-provided data."),
+        "flush 一律用 vwt 版本：{}",
+        kicked.user_content
+    );
+    assert!(kicked.user_content.contains("| credits budget: none |"));
+    assert_eq!(
+        crate::goal::state::take_kickoff(&state.goal, &sid),
+        None,
+        "挂起位必须被消化"
+    );
+    state.runs.finish(&kicked.id);
+
+    // 4) 再收尾一次：没有挂起 → 不再开。
+    assert_eq!(
+        crate::agent::settle_after_run(&state, &sid, true),
+        crate::agent::Settled::Idle,
+        "挂起只放行一次"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
