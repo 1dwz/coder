@@ -18,6 +18,9 @@
   `docs/DESIGN-goal-qoder.md`；逐字原文副本在 `docs/goal-templates.json`，由单测逐字比对。
 - **轮次上限**：设置项「默认轮次上限」（5/10/15/20/50/100/不限，缺省 20），也可用
   `/goal <目标> --turns N` 单次指定；目标条显示 `已用轮次/上限`。
+- **`/goal` 回执与 Stop 判定文案逐字同源于反编译原文**：回执、工具回执、Stop 的五条 `reason`
+  都提成常量并与 `docs/goal-templates.json` 逐字比对（改一个字即门禁红）；顺带修正 `Max turns:`
+  在不限轮次时的措辞与「暂停失败」回执。
 - **`/goal` 参数错误按原文回执**：`--turns` 非法值、只有参数没有正文、`/goal set …`（已弃用）
   都回 Qoder 原文提示，且非法轮次**不再建出目标**。
 - **目标命令回执原文**：`/goal set|resume|pause|clear` 按 Qoder 原文回执；点停止会提示
