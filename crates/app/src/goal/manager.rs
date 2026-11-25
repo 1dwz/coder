@@ -184,15 +184,14 @@ pub fn set_goal(
             crate::goal::validate_credits_budget(credits).map_err(anyhow::Error::msg)?;
         }
         let goal = match (previous.as_ref(), input.objective.as_deref()) {
-            (Some(existing), Some(objective)) if objective != existing.objective => {
-                db.replace_session_goal(
+            (Some(existing), Some(objective)) if objective != existing.objective => db
+                .replace_session_goal(
                     session_id,
                     objective,
                     existing.token_budget,
                     max_turns,
                     input.credits_budget.unwrap_or(existing.credits_budget),
-                )?
-            }
+                )?,
             (Some(existing), Some(_)) | (Some(existing), None) => {
                 let settle = matches!(
                     input.status.as_deref(),
@@ -279,7 +278,10 @@ pub fn account_wall_clock(db: &Db, session_id: &str, since: std::time::Instant) 
     if seconds == 0 {
         return 0;
     }
-    with_lock(db, || db.add_session_goal_run_seconds(session_id, seconds).unwrap_or(0))
+    with_lock(db, || {
+        db.add_session_goal_run_seconds(session_id, seconds)
+            .unwrap_or(0)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -315,11 +317,7 @@ pub fn mark_blocked(
 /// `pauseForInterrupt()` / `pauseForSafetyLimit()` 的共用体：active → paused（先结算耗时）。
 ///
 /// 返回 `None` = 没有可暂停的目标（Qoder 返回 `false`）。
-pub fn pause(
-    db: &Db,
-    session_id: &str,
-    origin: Origin,
-) -> anyhow::Result<Option<GoalChange>> {
+pub fn pause(db: &Db, session_id: &str, origin: Origin) -> anyhow::Result<Option<GoalChange>> {
     with_lock(db, || {
         let Some(previous) = refresh(db, session_id)? else {
             return Ok(None);
@@ -360,7 +358,11 @@ pub fn pause_for_safety_limit(db: &Db, session_id: &str) -> anyhow::Result<Optio
 
 /// `grantFreshTurnBudget()`：已经用满硬上限时，把 `max_turns = turns_used + goalMaxTurns`
 /// （不限则保持不限）。返回是否真的续了预算（Qoder `turnBudgetExtended`）。
-fn grant_fresh_turn_budget(db: &Db, goal: &SessionGoal, default_max_turns: i64) -> anyhow::Result<(SessionGoal, bool)> {
+fn grant_fresh_turn_budget(
+    db: &Db,
+    goal: &SessionGoal,
+    default_max_turns: i64,
+) -> anyhow::Result<(SessionGoal, bool)> {
     if !goal.turns_exhausted() {
         return Ok((goal.clone(), false));
     }
@@ -372,7 +374,13 @@ fn grant_fresh_turn_budget(db: &Db, goal: &SessionGoal, default_max_turns: i64) 
     let updated = db
         // Qoder `blocked = true && setGoal({status:"blocked"})` 走的是同一条「只改传入字段」的
         // 分支：`updateTimeUsed()` → `status="blocked"` → 清 wall-clock，**不碰 maxTurns**。
-        .set_session_goal_fields(goal.session_id.as_str(), Some(GOAL_STATUS_BLOCKED), Some(next), None, true)?
+        .set_session_goal_fields(
+            goal.session_id.as_str(),
+            Some(GOAL_STATUS_BLOCKED),
+            Some(next),
+            None,
+            true,
+        )?
         .unwrap_or_else(|| goal.clone());
     Ok((updated, true))
 }
@@ -424,11 +432,7 @@ pub fn activate_after_resume(
 // ---------------------------------------------------------------------------
 
 /// `clearGoal({reason, triggerSource})`：结算耗时后删除。返回被删的行（无事可做 → `None`）。
-pub fn clear_goal(
-    db: &Db,
-    session_id: &str,
-    origin: Origin,
-) -> anyhow::Result<Option<GoalChange>> {
+pub fn clear_goal(db: &Db, session_id: &str, origin: Origin) -> anyhow::Result<Option<GoalChange>> {
     with_lock(db, || {
         let Some(previous) = refresh(db, session_id)? else {
             return Ok(None);
@@ -457,17 +461,19 @@ pub fn active_after_set(db: &Db, session_id: &str) -> anyhow::Result<Option<Sess
     if goal.status != GOAL_STATUS_ACTIVE {
         return Ok(Some(goal));
     }
-    let exhausted = goal
-        .token_budget
-        .is_some_and(|b| goal.tokens_used >= b)
-        || goal
-            .credits_budget
-            .is_some_and(|b| goal.credits_used >= b);
+    let exhausted = goal.token_budget.is_some_and(|b| goal.tokens_used >= b)
+        || goal.credits_budget.is_some_and(|b| goal.credits_used >= b);
     if !exhausted {
         return Ok(Some(goal));
     }
     Ok(db
-        .set_session_goal_fields(session_id, Some(GOAL_STATUS_BUDGET_LIMITED), None, None, true)?
+        .set_session_goal_fields(
+            session_id,
+            Some(GOAL_STATUS_BUDGET_LIMITED),
+            None,
+            None,
+            true,
+        )?
         .or(Some(goal)))
 }
 

@@ -39,17 +39,17 @@ pub const UNLIMITED_GOAL_TURNS: i64 = -1;
 pub const DEFAULT_GOAL_MAX_TURNS: i64 = 20;
 
 /// 目标状态：进行中。
-pub const GOAL_STATUS_ACTIVE: &'static str = "active";
+pub const GOAL_STATUS_ACTIVE: &str = "active";
 /// 目标状态：用户暂停（模型不能主动暂停）。
-pub const GOAL_STATUS_PAUSED: &'static str = "paused";
+pub const GOAL_STATUS_PAUSED: &str = "paused";
 /// 目标状态：同一阻塞条件连续三轮 / 宿主侧轮次出错。
-pub const GOAL_STATUS_BLOCKED: &'static str = "blocked";
+pub const GOAL_STATUS_BLOCKED: &str = "blocked";
 /// 目标状态：上游额度用尽。
-pub const GOAL_STATUS_USAGE_LIMITED: &'static str = "usage_limited";
+pub const GOAL_STATUS_USAGE_LIMITED: &str = "usage_limited";
 /// 目标状态：token 预算耗尽（优先于 paused / blocked）。
-pub const GOAL_STATUS_BUDGET_LIMITED: &'static str = "budget_limited";
+pub const GOAL_STATUS_BUDGET_LIMITED: &str = "budget_limited";
 /// 目标状态：模型证明目标已达成。
-pub const GOAL_STATUS_COMPLETE: &'static str = "complete";
+pub const GOAL_STATUS_COMPLETE: &str = "complete";
 
 /// 一个会话的当前目标。字段名与 `/api/sessions/:id/goal` 的线上形状同源。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -81,7 +81,8 @@ impl SessionGoal {
 
     /// 对外耗时读数（Qoder `getGoal()` 的 `stored + floor(now - goalStartTime)`）。
     pub fn time_used_display(&self) -> i64 {
-        self.time_used_seconds.saturating_add(self.run_seconds.max(0))
+        self.time_used_seconds
+            .saturating_add(self.run_seconds.max(0))
     }
 
     /// 剩余轮次：`max_turns = -1` 时视为无限（Qoder `Wct` 返回 `Infinity`）。
@@ -389,10 +390,7 @@ impl Db {
         let max_turns = max_turns.unwrap_or(existing.max_turns);
         let credits_budget = credits_budget.unwrap_or(existing.credits_budget);
         let (time_used, run_seconds) = if settle_running {
-            (
-                existing.time_used_seconds + existing.run_seconds.max(0),
-                0,
-            )
+            (existing.time_used_seconds + existing.run_seconds.max(0), 0)
         } else {
             (existing.time_used_seconds, existing.run_seconds)
         };
@@ -415,7 +413,10 @@ impl Db {
     }
 
     /// Qoder `recordTurn()`：仅 active 目标 +1 轮。返回更新后的行（未记录时为原值）。
-    pub fn record_session_goal_turn(&self, session_id: &str) -> anyhow::Result<Option<SessionGoal>> {
+    pub fn record_session_goal_turn(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<SessionGoal>> {
         let conn = self.lock()?;
         let Some(existing) = read_goal(&conn, session_id)? else {
             return Ok(None);
@@ -427,11 +428,7 @@ impl Db {
             "UPDATE session_goals
                 SET turns_used=turns_used+1, updated_at=?2
               WHERE session_id=?1 AND status=?3",
-            rusqlite::params![
-                session_id,
-                crate::clock::now_rfc3339(),
-                GOAL_STATUS_ACTIVE
-            ],
+            rusqlite::params![session_id, crate::clock::now_rfc3339(), GOAL_STATUS_ACTIVE],
         )?;
         read_goal(&conn, session_id)
     }

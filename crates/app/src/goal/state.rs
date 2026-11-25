@@ -75,15 +75,12 @@ impl GoalSlot {
         *seq += 1;
         let seq = *seq;
         let now = Instant::now();
-        inner
-            .written_at
-            .insert(turn_key(session_id, seq), now);
+        inner.written_at.insert(turn_key(session_id, seq), now);
         inner
             .active_turn
             .insert(session_id.to_string(), (session_id.to_string(), seq));
         (seq, now)
     }
-
 
     /// 请求结束（`run_exec` 任一路径 `return` 前）：清掉本轮的起点。
     ///
@@ -95,15 +92,15 @@ impl GoalSlot {
         }
     }
 
-/// 本会话是否还有一轮在跑（`run_exec` 已进入且尚未返回）。
-//
-/// Qoder `isTurnRunning()` 的宿主对应（语义是「正在跑」，不是「没在跑」）：
-// 两个续跑入口的判据本来就不同，名字必须与判据一致。
-///
-pub fn is_turn_running(&self, session_id: &str) -> bool {
-    let g = self.lock();
-    g.active_turn.contains_key(session_id)
-}
+    /// 本会话是否还有一轮在跑（`run_exec` 已进入且尚未返回）。
+    //
+    /// Qoder `isTurnRunning()` 的宿主对应（语义是「正在跑」，不是「没在跑」）：
+    // 两个续跑入口的判据本来就不同，名字必须与判据一致。
+    ///
+    pub fn is_turn_running(&self, session_id: &str) -> bool {
+        let g = self.lock();
+        g.active_turn.contains_key(session_id)
+    }
 
     /// 记下「这次 kickoff 真的建出了 run」。
     pub fn set_started_run(&self, session_id: &str, run_id: &str) {
@@ -119,7 +116,6 @@ pub fn is_turn_running(&self, session_id: &str) -> bool {
             .remove(session_id)
             .map(|id| super::stop::StartedRun { id })
     }
-
 }
 
 fn turn_key(session_id: &str, seq: u64) -> String {

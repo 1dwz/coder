@@ -2077,13 +2077,13 @@ fn 终态落库不被畸形事件卡死() {
     db.finish_run(&run.id, "done", None)
         .expect("畸形事件不得让终态落库失败");
 
-    let status: String =
-        db.lock()
-            .unwrap()
-            .query_row("SELECT status FROM runs WHERE id=?1", [&run.id], |r| {
-                r.get(0)
-            })
-            .unwrap();
+    let status: String = db
+        .lock()
+        .unwrap()
+        .query_row("SELECT status FROM runs WHERE id=?1", [&run.id], |r| {
+            r.get(0)
+        })
+        .unwrap();
     assert_eq!(status, "done", "终态必须真的落库（否则会话被索引锁死）");
     // 畸形历史行必须被清掉：留着它，下一轮维护的 json_extract 仍会被它卡住
     let ev = db.list_run_events(&run.id, 0).unwrap();
@@ -2859,15 +2859,15 @@ fn 畸形事件不得让数据库打不开() {
     }
     // 第二次打开：启动维护必须吃掉坏行而不是让整个库打不开
     let db = Db::open(&dir).expect("一条畸形事件不得让 Db::open 失败（否则进程永久起不来）");
-    let left: i64 =
-        db.lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM run_events WHERE payload NOT LIKE '%\"outcome\":%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+    let left: i64 = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM run_events WHERE payload NOT LIKE '%\"outcome\":%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(left, 0, "终态 run 的畸形行必须被回收，否则下一轮仍会撞上它");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2895,15 +2895,15 @@ fn 畸形事件不得让周期维护失败() {
 
     db.maintain_storage()
         .expect("畸形事件不得让周期维护失败（失败会让重型事件永不回收）");
-    let left: i64 =
-        db.lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM run_events WHERE json_valid(payload)=0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+    let left: i64 = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM run_events WHERE json_valid(payload)=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(left, 0, "维护必须把畸形行一并回收");
     let _ = std::fs::remove_dir_all(&dir);
 }

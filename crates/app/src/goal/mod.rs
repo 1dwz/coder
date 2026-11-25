@@ -171,7 +171,10 @@ pub fn default_max_turns(db: &crate::db::Db) -> i64 {
         },
         Ok(None) => crate::db::DEFAULT_GOAL_MAX_TURNS,
         Err(e) => {
-            tracing::warn!(key = MAX_TURNS_KEY, "读取目标轮次预算失败，按默认值处理: {e:#}");
+            tracing::warn!(
+                key = MAX_TURNS_KEY,
+                "读取目标轮次预算失败，按默认值处理: {e:#}"
+            );
             crate::db::DEFAULT_GOAL_MAX_TURNS
         }
     }

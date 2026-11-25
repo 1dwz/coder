@@ -24,7 +24,6 @@ use crate::runs::RunSink;
 use crate::state::SharedState;
 
 use super::manager::{self, Origin};
-use super::prompt::Cadence;
 
 /// Stop 判定的动作（Qoder `decision`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,8 +170,10 @@ fn decide(
     let (kind, text) = super::turn_prompt(&goal);
     StopDecision {
         action: StopAction::Deny,
-        reason: String::from("Goal still active - model has not called update_goal(status=\"complete\")")
-            .to_string(),
+        reason: String::from(
+            "Goal still active - model has not called update_goal(status=\"complete\")",
+        )
+        .to_string(),
         injection: Some(text),
         continuation_kind: kind.as_str(),
         turns_used: goal.turns_used,
@@ -276,7 +277,6 @@ pub enum Kickoff {
     Resume,
 }
 
-
 /// Qoder `pendingGoalKickoff` 只挂起、不带正文版本：flush 时按 `Goal` + `vwt` 重试
 /// （Qoder `startGoalKickoff` 的唯一版本）。
 fn continue_if_idle_with(
@@ -322,18 +322,13 @@ fn continue_if_idle_with(
 /// 正文三版（Qoder 同名三处）：`Goal`+`vwt` → 设置后的第一轮；`Goal`+`dud` → `/goal` 命令
 /// 的第一轮（少 `credits budget:` 段）；`Resume` → `Goal resumed. …`（恢复后）。都以 `isMeta`
 /// 语义（前缀）注入。
-fn start_kickoff(
-    state: &SharedState,
-    session_id: &str,
-    goal: &SessionGoal,
-    text: &str,
-) -> bool {
+fn start_kickoff(state: &SharedState, session_id: &str, goal: &SessionGoal, text: &str) -> bool {
     // 与 DB 的唯一部分索引同一判据：出向广播按会话取 entry，两条并存会把事件送错 run。
     if state.runs.active_run_for_session(session_id).is_some() {
         tracing::info!(session = %session_id, "会话已有活跃 run，本轮 kickoff 让位");
         return false;
     }
-    let run = match state.runs.create_with_images(session_id, &text, None) {
+    let run = match state.runs.create_with_images(session_id, text, None) {
         Ok(run) => run,
         Err(e) => {
             tracing::info!(session = %session_id, "续跑建 run 失败（并发抢活跃位等正常竞态）: {e}");
@@ -418,4 +413,3 @@ pub fn kickoff_or_defer(state: &SharedState, session_id: &str, kickoff: Kickoff)
 /// 启动恢复：Qoder 没有重启后自动续跑（见 `docs/DESIGN-goal-qoder.md` §4.5），
 /// 本仓保留同样的结论——只能由 Stop 判定或显式 `/goal resume` 驱动。
 pub fn resume_active_goals(_state: &SharedState) {}
-

@@ -199,7 +199,9 @@ fn 正文变了就替换并清零计数() {
 fn 只改状态时保留计数与耗时() {
     let (db, dir) = crate::test_support::db("goal-s3");
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-    let goal = set_user_goal(&db, &sid, "目标", Some(5), None).goal.unwrap();
+    let goal = set_user_goal(&db, &sid, "目标", Some(5), None)
+        .goal
+        .unwrap();
     manager::record_turn(&db, &sid).unwrap();
     manager::record_turn(&db, &sid).unwrap();
     db.account_session_goal(&sid, 3, 40, 0.0, Some(&goal.goal_id))
@@ -226,7 +228,11 @@ fn 只改状态时保留计数与耗时() {
     assert_eq!(g.turns_used, 2, "计数不因改状态归零");
     assert_eq!(g.tokens_used, 40);
     assert_eq!(g.max_turns, 5, "M 没传就不动");
-    assert!(g.time_used_seconds >= 3, "M 耗时已结算：{}", g.time_used_seconds);
+    assert!(
+        g.time_used_seconds >= 3,
+        "M 耗时已结算：{}",
+        g.time_used_seconds
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -313,7 +319,9 @@ fn 只有active才计轮次() {
     let (db, dir) = crate::test_support::db("goal-turn");
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
     set_user_goal(&db, &sid, "目标", None, None);
-    let change = manager::record_turn(&db, &sid).unwrap().expect("active 要记");
+    let change = manager::record_turn(&db, &sid)
+        .unwrap()
+        .expect("active 要记");
     assert_eq!(change.action, "update");
     assert_eq!(change.goal.unwrap().turns_used, 1);
 
@@ -341,13 +349,9 @@ fn 停下时结算运行时长() {
     let before = load(&db, &sid);
     assert_eq!(before.time_used_display(), 4, "对外读数 = 已结算 + 未结算");
 
-    let change = manager::pause(
-        &db,
-        &sid,
-        Origin::new(manager::TRIGGER_SLASH_PAUSE, "user"),
-    )
-    .unwrap()
-    .expect("active 可暂停");
+    let change = manager::pause(&db, &sid, Origin::new(manager::TRIGGER_SLASH_PAUSE, "user"))
+        .unwrap()
+        .expect("active 可暂停");
     assert_eq!(change.action, "pause");
     let g = load(&db, &sid);
     assert_eq!(g.status, db::GOAL_STATUS_PAUSED);
@@ -377,9 +381,12 @@ fn 非active不计运行时长() {
 fn 暂停只从active出发() {
     let (db, dir) = crate::test_support::db("goal-pause");
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-    assert!(manager::pause(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
-        .unwrap()
-        .is_none(), "没有目标时什么都不做");
+    assert!(
+        manager::pause(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
+            .unwrap()
+            .is_none(),
+        "没有目标时什么都不做"
+    );
     seed_status(&db, &sid, db::GOAL_STATUS_BLOCKED);
     assert!(
         manager::pause(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
@@ -524,19 +531,17 @@ fn 清除返回被删的目标() {
     let (db, dir) = crate::test_support::db("goal-clear");
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
     set_user_goal(&db, &sid, "目标", None, None);
-    let change = manager::clear_goal(
-        &db,
-        &sid,
-        Origin::new(manager::TRIGGER_SLASH_CLEAR, "user"),
-    )
-    .unwrap()
-    .expect("有目标时可清除");
+    let change = manager::clear_goal(&db, &sid, Origin::new(manager::TRIGGER_SLASH_CLEAR, "user"))
+        .unwrap()
+        .expect("有目标时可清除");
     assert_eq!(change.action, "clear");
     assert!(change.goal.is_none());
     assert!(db.session_goal(&sid).unwrap().is_none());
-    assert!(manager::clear_goal(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
-        .unwrap()
-        .is_none());
+    assert!(
+        manager::clear_goal(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
+            .unwrap()
+            .is_none()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -558,12 +563,16 @@ fn 删除会话级联删除目标() {
 #[test]
 fn 目标锁在提前返回与panic后都会被放掉() {
     let (db, dir) = crate::test_support::db("goal-lock");
-    let early: Result<(), String> = manager::with_lock(&db, || Err::<(), String>("提前返回".into()));
+    let early: Result<(), String> =
+        manager::with_lock(&db, || Err::<(), String>("提前返回".into()));
     assert!(early.is_err());
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         manager::with_lock(&db, || panic!("闭包里 panic"));
     }));
-    assert!(panicked.is_err(), "panic 必须照常传播（不被锁的 unwrap_or_else 吞掉）");
+    assert!(
+        panicked.is_err(),
+        "panic 必须照常传播（不被锁的 unwrap_or_else 吞掉）"
+    );
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
     set_user_goal(&db, &sid, "锁没有被泄漏", None, None);
     let _ = std::fs::remove_dir_all(&dir);
@@ -734,13 +743,21 @@ fn 宿主注入文本可被识别() {
     };
     let (_, turn) = crate::goal::turn_prompt(&goal);
     assert!(crate::goal::is_goal_prompt(&turn));
-    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::kickoff(&goal, "now")));
-    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::slash_set(&goal, "now")));
-    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::resumed(&goal, "now")));
-    assert!(crate::goal::is_goal_prompt(&crate::goal::objective_updated_prompt(&goal)));
-    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::goal_state_attachment(
+    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::kickoff(
         &goal, "now"
     )));
+    assert!(crate::goal::is_goal_prompt(
+        &crate::goal::prompt::slash_set(&goal, "now")
+    ));
+    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::resumed(
+        &goal, "now"
+    )));
+    assert!(crate::goal::is_goal_prompt(
+        &crate::goal::objective_updated_prompt(&goal)
+    ));
+    assert!(crate::goal::is_goal_prompt(
+        &crate::goal::prompt::goal_state_attachment(&goal, "now")
+    ));
     assert!(!crate::goal::is_goal_prompt("普通消息"));
 }
 
@@ -758,12 +775,14 @@ fn stop判定_active时拒绝收尾并计一轮() {
     let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
     assert_eq!(d.action, crate::goal::stop::StopAction::Deny);
     assert_eq!(
-        d.reason,
-        "Goal still active - model has not called update_goal(status=\"complete\")",
+        d.reason, "Goal still active - model has not called update_goal(status=\"complete\")",
         "Qoder 原文"
     );
     assert_eq!(d.turns_used, 1, "Stop 判定先 recordTurn");
-    assert_eq!(d.continuation_kind, "full", "turns_used=1 → 5 的整数倍+1 → full");
+    assert_eq!(
+        d.continuation_kind, "full",
+        "turns_used=1 → 5 的整数倍+1 → full"
+    );
     let text = d.injection.expect("deny 必须带注入文本");
     assert!(text.starts_with("Continue working toward the active thread goal."));
     assert!(text.contains("<untrusted_objective>\n目标\n</untrusted_objective>"));
@@ -820,7 +839,10 @@ fn stop判定_完成时删除目标() {
     let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
     assert_eq!(d.action, crate::goal::stop::StopAction::Allow);
     assert_eq!(d.reason, "Goal completed via update_goal tool");
-    assert!(state.db.session_goal(&sid).unwrap().is_none(), "complete 是终态，Stop 删掉它");
+    assert!(
+        state.db.session_goal(&sid).unwrap().is_none(),
+        "complete 是终态，Stop 删掉它"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -874,7 +896,7 @@ fn stop判定_按cadence选模板() {
     );
     let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
     assert_eq!(d.continuation_kind, "wrap_up");
-    assert!(d.turn_limit_reached == false);
+    assert!(!d.turn_limit_reached);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -967,7 +989,10 @@ fn 更新工具回执原文() {
         crate::goal::tool::UPDATE_GOAL_TOOL_NAME,
         &json!({ "status": "active" }),
     );
-    assert_eq!(bad, "Error: Only \"complete\" or \"blocked\" status is allowed.");
+    assert_eq!(
+        bad,
+        "Error: Only \"complete\" or \"blocked\" status is allowed."
+    );
 
     let blocked = crate::goal::tool::execute(
         &state,
@@ -1069,10 +1094,7 @@ async fn 关闭开关时不下发目标工具() {
     let mut defs = Vec::new();
     crate::tool_assembly::append_goal_defs(&mut defs, crate::goal::enabled(&state.db));
     assert_eq!(defs.len(), 3, "缺省开启：三个工具都下发");
-    state
-        .db
-        .set_setting(crate::goal::ENABLED_KEY, "0")
-        .unwrap();
+    state.db.set_setting(crate::goal::ENABLED_KEY, "0").unwrap();
     let mut defs = Vec::new();
     crate::tool_assembly::append_goal_defs(&mut defs, crate::goal::enabled(&state.db));
     assert!(defs.is_empty(), "关闭后一个都不下发");
@@ -1099,12 +1121,19 @@ async fn 设置命令立即开跑且正文是dud版本() {
         None,
     )
     .unwrap();
-    assert_eq!(out.notice.as_deref(), Some("Goal set: 重构存储层 | Max turns: 20"));
+    assert_eq!(
+        out.notice.as_deref(),
+        Some("Goal set: 重构存储层 | Max turns: 20")
+    );
     let goal = out.goal.clone().expect("必须有目标");
     assert_eq!(goal.status, db::GOAL_STATUS_ACTIVE);
     let run = out.run.expect("空闲时必须建出一轮");
-    assert!(run.user_content.starts_with("The objective below is user-provided data."));
-    assert!(run.user_content.contains("turn limit: 20 turns — when the limit is reached the goal is force-paused automatically"));
+    assert!(run
+        .user_content
+        .starts_with("The objective below is user-provided data."));
+    assert!(run.user_content.contains(
+        "turn limit: 20 turns — when the limit is reached the goal is force-paused automatically"
+    ));
     assert!(
         !run.user_content.contains("credits budget:"),
         "`/goal` 的版本没有 credits 段（Qoder `dud`）"
@@ -1137,18 +1166,14 @@ async fn 带轮次的设置与工具版正文() {
     .unwrap();
     assert_eq!(out.notice.as_deref(), Some("Goal set: 修绿 | Max turns: 5"));
     let run = out.run.expect("必须开跑");
-    assert!(run.user_content.contains("turn limit: 5 turns — when the limit is reached the goal is force-paused automatically"));
+    assert!(run.user_content.contains(
+        "turn limit: 5 turns — when the limit is reached the goal is force-paused automatically"
+    ));
     state.runs.request_cancel(&run.id);
     state.runs.finish(&run.id);
-    crate::goal::engine::run_command(
-        &state,
-        &sid,
-        crate::goal::Command::Clear,
-        None,
-    )
-    .unwrap();
-    let out = crate::goal::engine::set_goal_and_start(&state, &sid, "工具版", None, None, false)
-        .unwrap();
+    crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Clear, None).unwrap();
+    let out =
+        crate::goal::engine::set_goal_and_start(&state, &sid, "工具版", None, None, false).unwrap();
     let run = out.run.expect("必须开跑");
     assert!(
         run.user_content.contains("| credits budget: none |"),
@@ -1181,11 +1206,19 @@ async fn 忙碌时改目标补入当前任务() {
     let out = crate::goal::engine::set_goal_and_start(&state, &sid, "新目标", None, None, true)
         .expect("设置本身必须成功");
     assert!(out.run.is_none(), "忙碌时不应再建 run");
-    assert!(busy_sink.has_pending_inputs(), "目标更新必须补入正在执行的任务");
+    assert!(
+        busy_sink.has_pending_inputs(),
+        "目标更新必须补入正在执行的任务"
+    );
     let pending = busy_sink.take_inputs();
-    assert!(pending[0].content.starts_with("The active goal objective was edited by the user."));
+    assert!(pending[0]
+        .content
+        .starts_with("The active goal objective was edited by the user."));
     assert!(pending[0].content.contains("新目标"));
-    assert_eq!(pending[0].kind.as_deref(), Some(crate::goal::OBJECTIVE_KIND));
+    assert_eq!(
+        pending[0].kind.as_deref(),
+        Some(crate::goal::OBJECTIVE_KIND)
+    );
     state.db.finish_run_or_log(&busy.id, "cancelled", None);
     state.runs.finish(&busy.id);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1197,8 +1230,8 @@ async fn 忙碌时改目标补入当前任务() {
 #[tokio::test]
 async fn 暂停恢复清除的回执() {
     let (state, dir, sid, _sink) = idle_fixture("goal-cmd-lifecycle");
-    let paused = crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Pause, None)
-        .unwrap();
+    let paused =
+        crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Pause, None).unwrap();
     assert_eq!(paused.notice.as_deref(), Some("No active goal to pause."));
 
     let set = crate::goal::engine::run_command(
@@ -1220,8 +1253,8 @@ async fn 暂停恢复清除的回执() {
     assert_eq!(paused.notice.as_deref(), Some("Goal paused: 目标正文"));
     assert_eq!(paused.goal.unwrap().status, db::GOAL_STATUS_PAUSED);
 
-    let view = crate::goal::engine::run_command(&state, &sid, crate::goal::Command::View, None)
-        .unwrap();
+    let view =
+        crate::goal::engine::run_command(&state, &sid, crate::goal::Command::View, None).unwrap();
     assert_eq!(view.goal.unwrap().status, db::GOAL_STATUS_PAUSED);
     assert!(view.run.is_none(), "查看不建 run");
 
@@ -1232,7 +1265,9 @@ async fn 暂停恢复清除的回执() {
         Some("Goal resumed: 目标正文 | Turns: 0/20")
     );
     let run = resumed.run.expect("恢复后空闲 → 立即开跑");
-    assert!(run.user_content.starts_with("Goal resumed. The objective below is user-provided data."));
+    assert!(run
+        .user_content
+        .starts_with("Goal resumed. The objective below is user-provided data."));
     assert!(run.user_content.contains("turns used 0/20 | current time:"));
     assert!(run.user_content.ends_with("\nContinuing work..."));
     state.runs.request_cancel(&run.id);
@@ -1255,12 +1290,19 @@ async fn 暂停恢复清除的回执() {
 #[tokio::test]
 async fn 额度与预算态不能直接恢复() {
     let (state, dir, sid, _sink) = idle_fixture("goal-cmd-limited");
-    for status in [db::GOAL_STATUS_USAGE_LIMITED, db::GOAL_STATUS_BUDGET_LIMITED] {
+    for status in [
+        db::GOAL_STATUS_USAGE_LIMITED,
+        db::GOAL_STATUS_BUDGET_LIMITED,
+    ] {
         seed_status(&state.db, &sid, status);
         let out =
             crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Resume, None)
                 .unwrap();
-        assert_eq!(out.notice.as_deref(), Some("No paused goal to resume."), "{status}");
+        assert_eq!(
+            out.notice.as_deref(),
+            Some("No paused goal to resume."),
+            "{status}"
+        );
         assert_eq!(load(&state.db, &sid).status, status);
         assert!(out.run.is_none());
     }
@@ -1317,7 +1359,11 @@ fn 超长目标被可读拒绝() {
 async fn idle续跑建轮与让位() {
     let (state, dir, sid, _sink) = idle_fixture("goal-idle");
     set_user_goal(&state.db, &sid, "把 p95 降到 120ms", None, None);
-    assert!(crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal));
+    assert!(crate::goal::stop::kickoff_now(
+        &state,
+        &sid,
+        crate::goal::stop::Kickoff::Goal
+    ));
     let run = state.db.latest_run(&sid).unwrap().expect("必须建出 run");
     assert!(crate::goal::is_goal_prompt(&run.user_content));
     assert!(run.user_content.contains("把 p95 降到 120ms"));
@@ -1327,7 +1373,10 @@ async fn idle续跑建轮与让位() {
         Some(run.id.clone()),
         "建出的 run 必须登记给路由回 202"
     );
-    assert!(crate::goal::stop::take_started_run(&state, &sid).is_none(), "一次性");
+    assert!(
+        crate::goal::stop::take_started_run(&state, &sid).is_none(),
+        "一次性"
+    );
     assert!(
         !crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal),
         "已有活跃 run → 让位"
@@ -1341,9 +1390,17 @@ async fn idle续跑建轮与让位() {
 #[tokio::test]
 async fn idle续跑只对active() {
     let (state, dir, sid, _sink) = idle_fixture("goal-idle-inactive");
-    assert!(!crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal));
+    assert!(!crate::goal::stop::kickoff_now(
+        &state,
+        &sid,
+        crate::goal::stop::Kickoff::Goal
+    ));
     seed_status(&state.db, &sid, db::GOAL_STATUS_PAUSED);
-    assert!(!crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal));
+    assert!(!crate::goal::stop::kickoff_now(
+        &state,
+        &sid,
+        crate::goal::stop::Kickoff::Goal
+    ));
     assert!(state.db.latest_run(&sid).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1365,13 +1422,20 @@ async fn 收尾窗口内的续跑被挂起后再放行() {
 
     // 1) 一轮正在跑 → 让位：Stop 判定会在本轮结束时接管。
     state.goal.begin_turn(&sid);
-    assert!(!crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal), "跑着的这一轮不建 run");
+    assert!(
+        !crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal),
+        "跑着的这一轮不建 run"
+    );
     assert!(state.goal.take_kickoff(&sid).is_none(), "让位不是挂起");
     state.goal.end_turn(&sid);
-    assert!(!state.goal.is_turn_running(&sid), "end_turn 之后这一轮已结束");
+    assert!(
+        !state.goal.is_turn_running(&sid),
+        "end_turn 之后这一轮已结束"
+    );
 
     // 2) 收尾段（run 已出正文、finalize 未完成）：`kickoff_or_defer` 记挂起，不建 run。
-    state.runs
+    state
+        .runs
         .ensure_active(&format!("run-{sid}"), &sid)
         .expect("把本轮 run 登记回活跃位");
     crate::goal::stop::kickoff_or_defer(&state, &sid, crate::goal::stop::Kickoff::Goal);
@@ -1380,13 +1444,23 @@ async fn 收尾窗口内的续跑被挂起后再放行() {
         Some(crate::goal::stop::Kickoff::Goal),
         "收尾段必须记下挂起"
     );
-    assert!(state.db.latest_run(&sid).unwrap().is_none(), "收尾段不得建 run");
+    assert!(
+        state.db.latest_run(&sid).unwrap().is_none(),
+        "收尾段不得建 run"
+    );
     state.goal.end_turn(&sid);
     state.runs.finish(&format!("run-{sid}"));
 
     // 3) 收尾完成、挂起已放行 → 真开一轮，正文是 `vwt`。
-    assert!(crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal), "空闲的 active 目标开一轮");
-    let spawned = state.db.latest_run(&sid).unwrap().expect("kickoff 的 run 已落库");
+    assert!(
+        crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal),
+        "空闲的 active 目标开一轮"
+    );
+    let spawned = state
+        .db
+        .latest_run(&sid)
+        .unwrap()
+        .expect("kickoff 的 run 已落库");
     assert!(
         spawned
             .user_content
@@ -1398,5 +1472,3 @@ async fn 收尾窗口内的续跑被挂起后再放行() {
     state.runs.request_cancel(&spawned.id);
     let _ = std::fs::remove_dir_all(&cwd);
 }
-
-

@@ -28,7 +28,11 @@ pub const UPDATE_GOAL_TOOL_NAME: &str = "update_goal";
 
 /// 三个工具名的唯一清单（装配 / 分发 / 测试共用）。
 pub fn tool_names() -> [&'static str; 3] {
-    [GET_GOAL_TOOL_NAME, CREATE_GOAL_TOOL_NAME, UPDATE_GOAL_TOOL_NAME]
+    [
+        GET_GOAL_TOOL_NAME,
+        CREATE_GOAL_TOOL_NAME,
+        UPDATE_GOAL_TOOL_NAME,
+    ]
 }
 
 const GET_DESCRIPTION: &str =
@@ -161,7 +165,9 @@ fn create_goal(
             super::stop::emit_state_changed(&change, false);
             let goal = match manager::active_after_set(&state.db, session_id) {
                 Ok(Some(g)) => g,
-                Ok(None) => return "cannot create a new goal: goal vanished after write".to_string(),
+                Ok(None) => {
+                    return "cannot create a new goal: goal vanished after write".to_string()
+                }
                 Err(e) => return format!("failed to create goal: {e}"),
             };
             super::emit_updated(sink, Some(&goal));
@@ -186,7 +192,10 @@ fn update_goal(
     sink: &RunSink,
     args: &serde_json::Value,
 ) -> String {
-    let status = args.get("status").and_then(|v| v.as_str()).unwrap_or_default();
+    let status = args
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     let Ok(Some(goal)) = manager::refresh(&state.db, session_id) else {
         return "Error: No active goal to update.".to_string();
     };
@@ -260,7 +269,10 @@ pub fn completion_report(goal: &SessionGoal) -> String {
     if time > 0 {
         parts.push(format!("time used: {time} seconds"));
     }
-    format!("Goal achieved. Report final usage to the user: {}.", parts.join("; "))
+    format!(
+        "Goal achieved. Report final usage to the user: {}.",
+        parts.join("; ")
+    )
 }
 
 #[cfg(test)]
@@ -273,13 +285,23 @@ mod tests {
         let defs = tool_defs();
         let get = defs.iter().find(|d| d.name == GET_GOAL_TOOL_NAME).unwrap();
         assert_eq!(get.description, GET_DESCRIPTION);
-        let create = defs.iter().find(|d| d.name == CREATE_GOAL_TOOL_NAME).unwrap();
+        let create = defs
+            .iter()
+            .find(|d| d.name == CREATE_GOAL_TOOL_NAME)
+            .unwrap();
         assert_eq!(create.description, CREATE_DESCRIPTION);
-        assert!(create.description.contains("Fails if a non-completed goal already exists."));
-        let update = defs.iter().find(|d| d.name == UPDATE_GOAL_TOOL_NAME).unwrap();
+        assert!(create
+            .description
+            .contains("Fails if a non-completed goal already exists."));
+        let update = defs
+            .iter()
+            .find(|d| d.name == UPDATE_GOAL_TOOL_NAME)
+            .unwrap();
         assert_eq!(update.description, UPDATE_DESCRIPTION);
-        assert!(update.description.contains("Recurred") == false);
-        assert!(update.description.contains("at least three consecutive goal turns"));
+        assert!(!update.description.contains("Recurred"));
+        assert!(update
+            .description
+            .contains("at least three consecutive goal turns"));
     }
 
     /// \`update_goal\` 的 enum 只有两个值：\`complete\` / \`blocked\`（Qoder \`ujn\`）。
@@ -304,7 +326,10 @@ mod tests {
             .find(|d| d.name == CREATE_GOAL_TOOL_NAME)
             .unwrap();
         assert_eq!(def.parameters["required"], json!(["objective"]));
-        assert_eq!(def.parameters["properties"]["max_turns"]["type"], json!("integer"));
+        assert_eq!(
+            def.parameters["properties"]["max_turns"]["type"],
+            json!("integer")
+        );
     }
 
     /// 完成报告：有限轮次写 \`of N\`，不限写 \`of unlimited\`，耗时 > 0 才追加。

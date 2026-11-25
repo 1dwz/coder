@@ -154,7 +154,9 @@ pub async fn after_run(
                         super::stop::emit_state_changed(&change, false);
                         super::emit_updated(sink, change.goal.as_ref());
                     }
-                    Err(e) => tracing::warn!(session = %session_id, "目标迁 usage_limited 失败: {e:#}"),
+                    Err(e) => {
+                        tracing::warn!(session = %session_id, "目标迁 usage_limited 失败: {e:#}")
+                    }
                 }
                 return false;
             }
@@ -205,7 +207,12 @@ impl CommandError {
     }
 }
 
-fn emit_change(state: &SharedState, session_id: &str, change: &manager::GoalChange, extended: bool) {
+fn emit_change(
+    state: &SharedState,
+    session_id: &str,
+    change: &manager::GoalChange,
+    extended: bool,
+) {
     super::stop::emit_state_changed(change, extended);
     if let Some(sink) = state.runs.sink_for_session(session_id) {
         super::emit_updated(&sink, change.goal.as_ref());
@@ -254,7 +261,11 @@ pub fn run_command(
                 run: None,
                 notice: Some(format!(
                     "Goal paused: {}",
-                    change.goal.as_ref().map(|g| g.objective.as_str()).unwrap_or("unknown")
+                    change
+                        .goal
+                        .as_ref()
+                        .map(|g| g.objective.as_str())
+                        .unwrap_or("unknown")
                 )),
             })
         }
@@ -481,9 +492,10 @@ pub fn set_goal_and_start(
     if goal.is_active() && state.goal.is_turn_running(session_id) {
         if let Some(run_id) = state.runs.active_run_for_session(session_id) {
             let prompt = super::objective_updated_prompt(&goal);
-            if let Err(e) = state
-                .runs
-                .request_input(&run_id, &prompt, None, Some(super::OBJECTIVE_KIND))
+            if let Err(e) =
+                state
+                    .runs
+                    .request_input(&run_id, &prompt, None, Some(super::OBJECTIVE_KIND))
             {
                 tracing::warn!(session = %session_id, "运行中改写目标的提示未能插入: {e:#}");
             }

@@ -36,9 +36,9 @@ pub(crate) use self::schema::table_exists;
 // 「成对历史」判据的唯一解析实现：数「这条 assistant 声明了几次调用」。
 // 不重新导出的话 `use self::types::*` 的 glob 不会把 `pub(crate)` 项传到 `crate::db` 之外。
 pub use self::goals::{
-    GoalUpdate, SessionGoal, GOAL_STATUS_ACTIVE, GOAL_STATUS_BLOCKED, GOAL_STATUS_BUDGET_LIMITED,
-    GOAL_STATUS_COMPLETE, GOAL_STATUS_PAUSED, GOAL_STATUS_USAGE_LIMITED, DEFAULT_GOAL_MAX_TURNS,
-    UNLIMITED_GOAL_TURNS,
+    GoalUpdate, SessionGoal, DEFAULT_GOAL_MAX_TURNS, GOAL_STATUS_ACTIVE, GOAL_STATUS_BLOCKED,
+    GOAL_STATUS_BUDGET_LIMITED, GOAL_STATUS_COMPLETE, GOAL_STATUS_PAUSED,
+    GOAL_STATUS_USAGE_LIMITED, UNLIMITED_GOAL_TURNS,
 };
 pub(crate) use self::types::parse_tool_call_ids;
 pub use self::types::InputFull;

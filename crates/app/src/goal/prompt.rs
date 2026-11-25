@@ -404,7 +404,9 @@ pub fn turns_used_state(goal: &crate::db::SessionGoal) -> String {
 pub fn kickoff(goal: &crate::db::SessionGoal, now: &str) -> String {
     let limit = match goal.max_turns {
         crate::db::UNLIMITED_GOAL_TURNS => "unlimited".to_string(),
-        n => format!("{n} turns — when the limit is reached the goal is force-paused automatically"),
+        n => {
+            format!("{n} turns — when the limit is reached the goal is force-paused automatically")
+        }
     };
     let credits = match goal.credits_budget {
         Some(b) => format!("{b} credits — the goal stops with a wrap-up turn when exhausted"),
@@ -421,7 +423,9 @@ pub fn kickoff(goal: &crate::db::SessionGoal, now: &str) -> String {
 pub fn slash_set(goal: &crate::db::SessionGoal, now: &str) -> String {
     let limit = match goal.max_turns {
         crate::db::UNLIMITED_GOAL_TURNS => "unlimited".to_string(),
-        n => format!("{n} turns — when the limit is reached the goal is force-paused automatically"),
+        n => {
+            format!("{n} turns — when the limit is reached the goal is force-paused automatically")
+        }
     };
     format!(
         "{}\n\nGoal state: turns used {} | turn limit: {limit} | current time: {now}.\nThe goal is ALREADY registered in the goal system — do NOT call create_goal again. Start working towards this goal now, breaking it down into steps if needed.",
@@ -500,8 +504,9 @@ mod tests {
             "Qoder `N8l` 还原稿的字节长度（改任何一个字符都会红）"
         );
         assert!(CONTINUATION_FULL.starts_with(FULL_PREFIX));
-        assert!(CONTINUATION_FULL.contains("<untried_placeholder_guard_absent>") == false);
-        assert!(CONTINUATION_WRAP_UP.contains("only {{ remaining_turns }} left before the goal is auto-paused."));
+        assert!(!CONTINUATION_FULL.contains("<untried_placeholder_guard_absent>"));
+        assert!(CONTINUATION_WRAP_UP
+            .contains("only {{ remaining_turns }} left before the goal is auto-paused."));
         assert!(OBJECTIVE_UPDATED_PROMPT.starts_with(OBJECTIVE_UPDATED_PREFIX));
         assert!(GOAL_SET_PROMPT.starts_with("A goal has been set."));
         assert!(GOAL_SET_PROMPT.ends_with(PUBLIC_TAIL));
@@ -559,7 +564,9 @@ mod tests {
         let r = resumed(&g, "2026-11-26T00:00:00Z");
         assert!(r.starts_with("Goal resumed. The objective below is user-provided data."));
         assert!(r.contains("<untrusted_objective>\n把 p95 降到 120ms\n</untrusted_objective>"));
-        assert!(r.contains("turns used 3/20 | current time: 2026-11-26T00:00:00Z.\nContinuing work..."));
+        assert!(
+            r.contains("turns used 3/20 | current time: 2026-11-26T00:00:00Z.\nContinuing work...")
+        );
         let k = kickoff(&g, "2026-11-26T00:00:00Z");
         assert!(k.contains("turn limit: 20 turns — when the limit is reached the goal is force-paused automatically"));
         assert!(k.contains("credits budget: none"));

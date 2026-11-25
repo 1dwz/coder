@@ -1958,7 +1958,7 @@ async fn 改模型不得静默重置默认模型() {
         pake_path: None,
         goal_enabled: None,
         goal_max_token_budget: None,
-            goal_max_turns: None,
+        goal_max_turns: None,
     };
 
     // 初始：两个模型，默认第二个（刻意不是列表首项）
@@ -2053,7 +2053,7 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         pake_path: None,
         goal_enabled: None,
         goal_max_token_budget: None,
-            goal_max_turns: None,
+        goal_max_turns: None,
     };
     let body_of = |state: &crate::state::SharedState| get_settings(State(state.clone()));
 
