@@ -4,7 +4,8 @@
 
 **反编译范围**：`resources/app.asar` → `out/main/electronMain.js`（应用服务、输入分发、`/goal` 消费侧）与 `resources/app.asar.unpacked/node_modules/@qoder-ai/qoder-cn-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs`（Agent 引擎：GoalManager、Stop hook、三个工具、`/goal` 命令）。
 
-**字符串还原**：引擎里的用户可见字符串全部经 `_$d1(s) = xor(base64_decode(s), "oO7zeBlyaQzk")` 混淆；本文件中的原文均已还原。机器可读副本：`goal-templates.json`（同目录，按原文符号索引）。
+**第二份二进制对查（2026-11-26）**：本机另有国际版 `%LOCALAPPDATA%\Programs\Qoder\.qoder-versions\0.4.11`。解包其 `app.asar`（`out/main` 40 个 JS 分片）后检索 `continueGoalIfIdle` / `pendingGoalKickoff` / `pauseForInterrupt` / `Goal state:` / `credits budget:` 均**为零命中**——国际版主进程同样不含 Goal 逻辑（Goal 全在 worker 包内），CN 安装目录下的原生二进制（`app.asar.unpacked` 的 `.node`/`.exe` 与本目录 DLL）也检索不到 `goalModeSelected` / `set-goal` / `user_interrupt`。结论：V1/V2/V7 所指的斜杠命令宿主层在本机两份安装里都**不以可检索形式落盘**，仍是待验证项（不按推测实现）。
+引擎里的用户可见字符串全部经 `_$d1(s) = xor(base64_decode(s), "oO7zeBlyaQzk")` 混淆；本文件中的原文均已还原。机器可读副本：`goal-templates.json`（同目录，按原文符号索引）。
 
 **标注**：`原文` = 逐字；`（反推）` = 由压缩代码里的模板拼接与占位符反推出的整段文本（变量与分句已核对）；`（待验证）` = 需要运行实例确认。
 
