@@ -532,7 +532,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | --- | --- | --- | --- |
 | V1 | `/goal` 无参数 | worker 与 electron 均未找到专门解析；斜杠命令在 Claude Code 兼容层 | 运行 Qoder CN 输入 `/goal` 观察 |
 | V2 | `/goal resume` 回执 | 原文片段 `{decision:"continue",reason:"Goal resumed."+objective+"\nContinuing work..."}` 来自斜杠命令处理器，返回形状与 `resumeGoal` 的 goal 结果不同 | 实测 |
-| V3 | `usage_limited` / `budget_limited` 的写入方 | 枚举、SDK `set_goal({status})`、Stop hook 的 allow 分支存在；worker 中没有「额度/预算触顶→改状态」的写入路径（`creditsBudget` 只在 kickoff 文本与 `creditsUsed` 字段出现） | 需要主进程/服务端有额度信息时实测，或在本机抓 `goal_state_changed` 遥测 |
+| V3 | `usage_limited` / `budget_limited` 的写入方 | 枚举、SDK `set_goal({status})`、Stop hook 的 allow 分支存在；worker 中没有「额度/预算触顶→改状态」的写入路径（`creditsBudget` 只在 kickoff 文本与 `creditsUsed` 字段出现） | 需要主进程/服务端有额度信息时实测，或在本机抓 `goal_state_changed` 遥测。**现状**：Coder 由宿主在 `rate_limit` → `usage_limited`、token 预算触顶 → `budget_limited` 时写入（D4），Qoder 侧的写入仍有待实测 |
 | V4 | agent 循环里的终止原因 `terminateReason:"MAX_TURNS"` 与 Goal 的关系 | 两者都存在；Goal 用 Stop hook 硬上限（`recordTurn`），agent loop 的 max turns 是另一条线路，未见联动 | 设 `max_turns` 后观察 goal 状态 |
 | V5 | 端点/UI「目标条」「徽标」 | renderer 中未找到 goal 专用组件；只有 `chatSessions.getGoal` 客户端方法、`goalModeSelected` 开关与计划批准按钮 | 打开 Qoder CN 观察 |
 | V6 | 目标里的「任务对象」（`current_time`、`planWasActive`） | `planWasActive` 只由 `syncPlanState` 记录；`customContext` 原样随身 | — |
@@ -559,7 +559,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | `fud/gud` 经 `pFs` 重播 info 行 | `CommandOutcome.replay` → `engine::announce`（事件或 `kind="goal_notice"` 消息行） | `清除目标的提示落进会话`、`清除与暂停回执走重播` |
 | `mFs.action`：裸 `/goal` → `fFs` 只看状态 | `Command::SetFromFile` → 与 `View` 同义（**删除**了「读 `.coder/goal.md` 自动开跑」的扩展） | `裸goal命令只查看不建run` |
 | 取消 = `pauseForInterrupt` + `Goal paused: …. Use /goal resume to continue.` | `routes::runs::cancel_run` + `after_run` | `取消任务暂停目标并发原文提示` |
-| `qEo` 的 `goalActive` 每请求取一次 | `GoalSlot::goal_at_start`（`spawn_run` 时记，`after_run` 用后清） | `记账只算请求开头就在目标下的轮次`、`请求开头的目标快照可覆盖可清除` |
+| `qEo` 的 `goalActive` 每请求取一次 | `goal::state::goal_at_start`（小槽 `crate::session_slot::GoalSlot`；`spawn_run` 时记，`after_run` 用后清） | `记账只算请求开头就在目标下的轮次`、`请求开头的目标快照可覆盖可清除` |
 | `setGoalMaxTurns(null)` → 20，可选值 `[5,10,15,20,50,100,-1]` | `routes::settings` 的 `goal_max_turns` + 前端下拉 | `默认轮次预算只接受可选项` |
 
 ### 8.2 不可避免的差异（逐条原因）
@@ -576,3 +576,4 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D8 | 目标正文上限 | Qoder `hNn` 不设长度上限；Coder 保留 20,000 字符护栏（防误贴整份日志），超长可读地 400 |
 | D9 | 轮次记账粒度 | Qoder 一个 turn = 一次模型回答 + 工具；Coder 一次模型调用结一次账（可能一请求多轮），`turns_used` 在长任务上增长更快，单位不同但判据（`jne`）一致 |
 | D10 | 目标条与设置项 `goal_enabled` / `goal_max_token_budget` | Qoder 协议层没有这两项（由产品 UI 能力开关隐式表达）；Coder 是宿主设置，默认开、不影响无目标会话 |
+| D11 | `goal_state` 附件的 `time used:` 行 | Qoder 用 `timeUsedSeconds`（含本轮未结算时长）；Coder 用 `time_used_seconds + run_seconds`。行内其余文字逐字一致（`其它模型可见正文与原文一致` 逐行比骨架，仅该行另判） |

@@ -53,7 +53,7 @@ Qoder 有**两个**续跑入口（原文 §4.2 / §4.3），本仓各有一个�
 
 两处接线保证它不会落空：
 
-- 请求开头是否在目标下由 `spawn_run` 记一次（`GoalSlot::goal_at_start`，Qoder `qEo` 的
+- 请求开头是否在目标下由 `spawn_run` 记一次（`goal::state::goal_at_start`，小槽本体是 `crate::session_slot::GoalSlot`；Qoder `qEo` 的
   `goalActive`），取消先于执行也不丢；收尾时 `after_run` 再按同一份快照兜底（否则
   取消信号正好落在收尾窗口时会漏掉暂停）。
 - 提示走 `goal::engine::announce`：有活跃事件流就发 `ChatEvent::Notice`，没有就落一条

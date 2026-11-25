@@ -15,7 +15,7 @@
 
 - **Goal 系统按 Qoder CN 复刻**：续跑由 Stop 判定驱动（收尾前目标仍 active 就拒绝收尾、
   注入续跑提示在同一轮继续），轮次用满自动暂停，`/goal resume` 续轮。行为依据与原文见
-  `docs/DESIGN-goal-qoder.md`。
+  `docs/DESIGN-goal-qoder.md`；逐字原文副本在 `docs/goal-templates.json`，由单测逐字比对。
 - **轮次上限**：设置项「默认轮次上限」（5/10/15/20/50/100/不限，缺省 20），也可用
   `/goal <目标> --turns N` 单次指定；目标条显示 `已用轮次/上限`。
 - **目标命令回执原文**：`/goal set|resume|pause|clear` 按 Qoder 原文回执；点停止会提示
