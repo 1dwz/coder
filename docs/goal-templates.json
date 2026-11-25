@@ -114,5 +114,8 @@
   },
   "tui_auto_paused_head": "Goal auto-paused: reached the turn limit (",
   "tui_auto_paused_tail": " turns). Use /goal resume to continue (grants a fresh block of turns), or /goal clear to drop it.",
-  "tui_auto_paused_reason": "safety-limit"
+  "tui_auto_paused_reason": "safety-limit",
+  "sdk_err_empty_objective": "Goal objective must be a non-empty string.",
+  "sdk_err_max_turns": "Goal maxTurns must be a positive safe integer or -1, received ",
+  "sdk_err_credits_budget": "Goal creditsBudget must be a positive number, received "
 }

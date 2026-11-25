@@ -388,6 +388,16 @@ Yfo: isSubagent || purpose !== "main"          → undefined（不注入）
 
 **Coder 现状**：正文四段已逐字入库（`goal/prompt.rs` 的 `TURN_BUDGET_GUIDANCE` / `remaining_turns_reminder` / `additional_turns_reminder` / `TURN_BUDGET_EXHAUSTED`，由 `turn_budget提醒逐字等于原文` 逐字比对）；**注入点未接入**——Coder 的轮次刹车由 Goal 的 Stop hook 与设置项承担，agent loop 没有 Qoder 那条 `dynamic_turn_budget` 服务端档位表。是否需要接入记在 §8.2 D20。
 
+### 1.15 SDK 入参错误原文（`hNn` / `jct` / `ENn`）
+
+```text
+Goal objective must be a non-empty string.
+Goal maxTurns must be a positive safe integer or -1, received <v>.
+Goal creditsBudget must be a positive number, received <v>.
+```
+
+Coder 的 `/goal` 与工具层把同样的口径换成**自己的原文**（`Invalid --turns value …` / `目标正文过长…`），这三句只在 SDK 门面出现；已入副本（`sdk_err_*`）并由 `sdk入参错误原文入库` 钉住口径（`-1` 唯一合法的非正数）。
+
 ## 二、模块结构与事实来源
 
 | 层 | 位置（反编译符号） | 职责 |

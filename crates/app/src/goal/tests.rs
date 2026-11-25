@@ -1398,6 +1398,41 @@ fn 关闭功能后仍可暂停与清除() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SDK 门面的三条入参错误原文（`hNn` / `jct` / `ENn`）：本仓**不**直接抛给用户，但校验口径必须与它
+/// 同一事实（非空、正整数或 -1、正数），所以把原文入库并由本用例钉住这三句。
+///
+/// 反向对照：把副本里 `-1` 改成 `不限` → 本用例红。
+#[test]
+fn sdk入参错误原文入库() {
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../docs/goal-templates.json"))
+            .expect("原文副本必须是合法 JSON");
+    let want = |k: &str| -> String {
+        golden
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("原文副本缺 {k}"))
+            .to_string()
+    };
+    assert_eq!(
+        want("sdk_err_empty_objective"),
+        "Goal objective must be a non-empty string."
+    );
+    assert_eq!(
+        want("sdk_err_max_turns"),
+        "Goal maxTurns must be a positive safe integer or -1, received "
+    );
+    assert_eq!(
+        want("sdk_err_credits_budget"),
+        "Goal creditsBudget must be a positive number, received "
+    );
+    // 口径与实现一致：`-1` 是唯一合法的非正数（`validate_max_turns`）。
+    assert!(crate::goal::validate_max_turns(-1).is_ok());
+    assert!(crate::goal::validate_max_turns(0).is_err());
+    assert!(crate::goal::validate_max_turns(5).is_ok());
+    assert!(crate::goal::validate_objective("   ").is_err());
+}
+
 /// 超长正文必须**可读地**拒绝；真实规格书量级放得下。
 #[test]
 fn 超长目标被可读拒绝() {
