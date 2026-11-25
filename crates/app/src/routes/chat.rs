@@ -102,14 +102,12 @@ pub(in crate::routes) async fn chat(
     // （用户消息就是目标正文）；纯状态命令**不**创建任务，明确指路到目标端点。
     if let Some(command) = crate::goal::parse_command(&req.content) {
         return match command {
-            crate::goal::Command::Set { objective } => {
-                match crate::goal::engine::set_goal_and_start(
-                    &state,
-                    &req.session_id,
-                    &objective,
-                    /*token_budget*/ None,
-                    images_json.as_deref(),
-                ) {
+            // 目标设置（含 \`--turns\`）与裸 \`/goal\` 都交给 \`run_command\`：首轮正文版本、
+            // 回执与「有没有规格书」只有它知道（与 \`routes::goal\` 同一落点）。
+            crate::goal::Command::Set { .. }
+            | crate::goal::Command::SetWithTurns { .. }
+            | crate::goal::Command::SetFromFile => {
+                match crate::goal::engine::run_command(&state, &req.session_id, command, None) {
                     Ok(outcome) => match outcome.run {
                         Some(run) => (StatusCode::ACCEPTED, Json(run)).into_response(),
                         None => (
@@ -117,35 +115,10 @@ pub(in crate::routes) async fn chat(
                             Json(serde_json::json!({
                                 "error": "目标已设置；当前任务结束后会自动开始推进",
                                 "goal": outcome.goal,
+                                "notice": outcome.notice,
                             })),
                         )
                             .into_response(),
-                    },
-                    Err(crate::goal::engine::CommandError::Invalid(message)) => {
-                        bad_request(message)
-                    }
-                    Err(crate::goal::engine::CommandError::Internal(message)) => {
-                        server_err(anyhow::anyhow!(message))
-                    }
-                }
-            }
-            // 裸 `/goal`（按工作区规格书开跑）与 `Set` 同一条路径：都建一轮任务。
-            // 走 `run_command` 而不是直接 `set_goal_and_start`，是因为「有没有规格书」
-            // 只有它知道（要在会话 cwd 下找文件）。
-            crate::goal::Command::SetFromFile => {
-                match crate::goal::engine::run_command(
-                    &state,
-                    &req.session_id,
-                    crate::goal::Command::SetFromFile,
-                    None,
-                ) {
-                    Ok(outcome) => match outcome.run {
-                        Some(run) => (StatusCode::ACCEPTED, Json(run)).into_response(),
-                        None => Json(serde_json::json!({
-                            "error": "没有找到工作区规格书（.coder/goal.md 或 .pi/goal.md），已退化为查看目标",
-                            "goal": outcome.goal,
-                        }))
-                        .into_response(),
                     },
                     Err(crate::goal::engine::CommandError::Invalid(message)) => {
                         bad_request(message)

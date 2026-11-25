@@ -320,7 +320,7 @@ fn 终态事件不得把读库失败或查无此run复述成任务已结束() {
     assert_eq!(msg, "任务不存在", "查无此 run 应如实说明: {v}");
 
     // ② 毒化连接锁 → 之后任何 lock() 都返回 Err
-    let conn = db.0.clone();
+    let conn = db.conn.clone();
     let _ = std::thread::spawn(move || {
         let _g = conn.lock().unwrap();
         panic!("毒化数据库连接锁（测试注入，用于制造读库失败）");
@@ -379,7 +379,7 @@ async fn 读库失败时SSE必须收尾而不是永久空转() {
     );
 
     // ③ 毒化连接锁 → 读库恒失败
-    let conn = db.0.clone();
+    let conn = db.conn.clone();
     let _ = std::thread::spawn(move || {
         let _g = conn.lock().unwrap();
         panic!("毒化数据库连接锁（测试注入，用于制造读库失败）");
@@ -1958,6 +1958,7 @@ async fn 改模型不得静默重置默认模型() {
         pake_path: None,
         goal_enabled: None,
         goal_max_token_budget: None,
+            goal_max_turns: None,
     };
 
     // 初始：两个模型，默认第二个（刻意不是列表首项）
@@ -2052,6 +2053,7 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         pake_path: None,
         goal_enabled: None,
         goal_max_token_budget: None,
+            goal_max_turns: None,
     };
     let body_of = |state: &crate::state::SharedState| get_settings(State(state.clone()));
 

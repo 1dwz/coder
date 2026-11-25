@@ -61,7 +61,7 @@ fn 读库失败不得把已有别名覆盖掉() {
     let (db, dir) = tmp_db("coder-test-ws-alias-poison");
     set_name(&db, r"D:\ws\keep", "保留").unwrap();
 
-    let conn = db.0.clone();
+    let conn = db.conn.clone();
     let _ = std::thread::spawn(move || {
         let _g = conn.lock().unwrap();
         panic!("毒化数据库连接锁（测试注入，用于制造读库失败）");

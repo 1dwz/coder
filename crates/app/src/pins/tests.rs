@@ -59,7 +59,7 @@ fn 读库失败不得把已有置顶覆盖掉() {
     toggle(&db, r"D:\ws\keep2").unwrap();
 
     // 毒化连接锁（用生产的 lock() 路径，无测试后门）
-    let conn = db.0.clone();
+    let conn = db.conn.clone();
     let _ = std::thread::spawn(move || {
         let _g = conn.lock().unwrap();
         panic!("毒化数据库连接锁（测试注入，用于制造读库失败）");

@@ -169,6 +169,7 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         data_dir: data_dir.clone(),
         residents: Arc::new(resident::ResidentRegistry::new()),
         catalog: Arc::new(model_catalog::ModelCatalog::new()),
+        goal: crate::goal::state::GoalSlot::new(),
     });
 
     // 模型目录缓存（models.dev）：只在启动时读盘一次，缺了不影响任何既有功能，
@@ -227,7 +228,7 @@ pub(crate) async fn recover_after_restart(state: SharedState) {
     recover_runs(state.clone()).await;
     // 目标：被中断的那一轮已在上面重新排队；这里补的是「上一轮已正常结束、进程随即重启」
     // 的 active 目标。`continue_if_idle` 会为已有活跃/排队任务的会话让位。
-    crate::goal::engine::resume_active_goals(&state);
+    crate::goal::stop::resume_active_goals(&state);
 }
 
 /// 维护周期（秒）：回收过期落盘文件、按判据刷新模型目录。

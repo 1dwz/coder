@@ -131,7 +131,7 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
         // 这条 user 消息是不是**宿主提示语**：决定 `messages.kind`，前端据此把它渲染成
         // 默认折叠的卡片而不是右侧大气泡。判据是前缀（不做「该会话开了某功能」的推断——
         // 那会把真实用户输入一起标进去，症状相反：用户自己的话从气泡里消失）。
-        let goal_continuation = crate::goal::is_continuation_prompt(&run.user_content);
+        let goal_continuation = crate::goal::is_goal_prompt(&run.user_content);
         let kind = if goal_continuation {
             Some(crate::goal::CONTINUATION_KIND)
         } else {
@@ -380,7 +380,9 @@ async fn finalize_run(
     // 任务终态后：若该会话队列还有待执行任务，自动提交下一个（FIFO）。
     // 队列为空且目标仍 active → 自动续跑目标（用户显式排队的任务优先）。
     if !promote_queued_run(state, session_id) && goal_may_continue {
-        crate::goal::engine::continue_if_idle(state, session_id);
+        // `onTurnSettled`（Qoder `flushPendingGoalKickoff`）：收尾窗口里被挂起的续跑在这里重试。
+        // 只有真的挂起过才动——正常收尾（Stop 判定已拒绝续跑）不会在这里再开一轮。
+        crate::goal::stop::flush_pending_kickoff(state, session_id);
     }
     text
 }

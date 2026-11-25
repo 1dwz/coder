@@ -218,7 +218,7 @@ pub(super) async fn execute_tool_round(
                         // 不是任务完成。真正结束的那一轮（目标 complete/paused/blocked）
                         // 会照常通知。判据与续跑判定同源（`goal::engine::will_continue`）。
                         if result["ok"] == serde_json::Value::Bool(true)
-                            && !crate::goal::engine::will_continue(&state.db, session_id)
+                            && !crate::goal::stop::will_continue(&state.db, session_id)
                         {
                             let title = state
                                 .db
@@ -240,9 +240,9 @@ pub(super) async fn execute_tool_round(
                     // 执行体需要 `SharedState`（读库、取设置上限）与 `sink`（把状态变化推给
                     // 前端）。目标工具**不进** `MUTATING_TOOLS`：
                     // 它们不改工作区，工作区只读时仍应允许模型报告/完成目标。
-                    Some(name) if crate::goal::tool::tool_names().contains(&name) => Ok(
+                    Some(name) if crate::goal::tool::tool_names().contains(&name) => Ok(serde_json::Value::String(
                         crate::goal::tool::execute(state, session_id, sink, name, &args),
-                    ),
+                    )),
                     _ => {
                         // 外部工具按命名空间前缀归属：插件全名 `ex__<plugin>__<tool>`、
                         // MCP 全名 `mcp__<server>__<tool>`，二者互不重叠（否则同名插件与

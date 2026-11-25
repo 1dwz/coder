@@ -165,7 +165,7 @@ pub(in crate::routes) async fn notify_event(
     };
     // 目标仍会自动续跑：这一轮的收尾只是「本轮结束」，弹通知会在每个续跑轮刷一条。
     // 判据同样用库里的会话 id，而不是客户端上报的那个。
-    if crate::goal::engine::will_continue(&state.db, &run.session_id) {
+    if crate::goal::stop::will_continue(&state.db, &run.session_id) {
         return no_send("goal_active");
     }
     // 会话标题是服务端事实：读不到就只播状态（`run_end_message` 对空标题的处理），

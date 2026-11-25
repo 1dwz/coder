@@ -77,7 +77,12 @@ pub(in crate::routes) async fn goal_command(
     match crate::goal::engine::run_command(&state, &id, command, req.token_budget) {
         Ok(outcome) => {
             let created = outcome.run.is_some();
-            let body = serde_json::json!({ "goal": outcome.goal, "run": outcome.run });
+            // `notice`：Qoder 斜杠命令的立即回执（`Goal set: …` / `Goal paused: …`）。
+            let body = serde_json::json!({
+                "goal": outcome.goal,
+                "run": outcome.run,
+                "notice": outcome.notice,
+            });
             if created {
                 (StatusCode::ACCEPTED, Json(body)).into_response()
             } else {

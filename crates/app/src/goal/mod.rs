@@ -1,4 +1,6 @@
-//! `/goal` 持久目标系统（移植自 codex `ext/goal`）。
+//! `/goal` 持久目标系统（Qoder CN 0.5.18 Goal 系统的逐条复刻）。
+//!
+//! 逆向文档：`docs/DESIGN-goal-qoder.md`（状态转换表 S1–S13、调度协议、模板原文、参数表）。
 //!
 //! # 它解决什么
 //!
@@ -20,23 +22,25 @@
 //! | 用户命令 `/goal …` | 用户 | [`Command`] + `routes::goal` |
 //! | 宿主判定（预算 / 轮次出错 / 重启恢复） | 系统 | `engine.rs` |
 //!
-//! # 与 codex 的差异（全部是宿主差异，不是语义削减）
+//! # 与 Qoder 的差异（只有两类，见 `docs/DESIGN-goal-qoder.md` §八 差异报告）
 //!
-//! - codex 的 `apply_patch` 式上下文注入通道本仓没有：目标正文随续跑提示以
-//!   `<objective>` 块下发（见 `prompt.rs` 模块文档）。
-//! - codex 的「中断轮在空闲时判定空响应」在本仓由 `finalize_run` 直接看到终态：
-//!   用户点停止 = 暂停目标（codex 里停止只中断当前轮，续跑会立刻再来一轮；本仓的
-//!   停止按钮是用户唯一能停下任务的入口，让它立刻重启等于按钮失效）。
-//! - codex 的 fork 会复制目标；本仓没有会话分叉（见 `docs/DESIGN-codex-parity.md` §1 ⑦）。
+//! 1. **宿主通道**：Qoder 用 `isMeta` 消息 + `modelInjection` 通道注入宿主文本；本仓用
+//!    消息前缀判据（[`is_goal_prompt`]）替 `isMeta`，`deny` 后把提示 push 成下一条 user
+//!    消息继续同一轮。文本本身逐字一致。
+//! 2. **事实来源**：Qoder 每会话一个 JSON 文件 + 内存对象；本仓是 `session_goals` 表
+//!    （AGENTS.md「服务器权威」），`refresh()` 等价于读库。
 //!
 //! # 有界性
 //!
 //! 自动续跑由四道闸收口：目标状态必须 `active`；每轮结束才判一次；同一会话至多一个
-//! 活跃 run（`idx_runs_one_active`）；预算/额度/错误任一触发即停下。目标表规模上限 =
-//! 会话数。启动恢复只续 `active` 目标（见 [`engine::resume_active_goals`]）。
+//! 活跃 run（`idx_runs_one_active`）；轮次/额度/错误任一触发即停下。启动恢复**不**自动续跑
+//! （与 Qoder 同一结论：见 [`stop::resume_active_goals`]）。
 
 pub mod engine;
+pub mod manager;
 pub mod prompt;
+pub mod state;
+pub mod stop;
 pub mod tool;
 
 use crate::db;
@@ -116,6 +120,61 @@ pub enum Command {
     /// 与 `View` 分开而不是让 `View` 自己分支：`/goal view` 是**显式**要求查看，
     /// 任何时候都不该启动任务——把「看目标」变成「跑一轮」是最糟的误触。
     SetFromFile,
+    /// `/goal status`：Qoder 斜杠命令的显式子命令（与裸 `/goal` 同义：只显示状态、不启动任务）。
+    Status,
+    /// `/goal <objective> [--turns <n>]`：带轮次预算的设置（Qoder `uud` 的逐字对应）。
+    ///
+    /// `max_turns = None` 时沿用当前设置的默认轮次预算（Qoder `setGoal` 的
+    /// `A.maxTurns ?? this.goalMaxTurns`）。
+    SetWithTurns {
+        objective: String,
+        max_turns: Option<i64>,
+    },
+}
+
+/// Qoder \`setGoalMaxTurns\` 的默认值（设置键 \`chatSession.goalMaxTurns\`，默认 20）。
+pub const MAX_TURNS_KEY: &str = "goal_max_turns";
+
+/// Qoder \`$fe\`：\`chatSession.goalMaxTurns\` 允许的取值（\`-1\` = 不限）。
+pub const MAX_TURNS_CHOICES: [i64; 7] = [5, 10, 15, 20, 50, 100, crate::db::UNLIMITED_GOAL_TURNS];
+
+/// 校验轮次预算（Qoder \`jct\`）：只接受 \`-1\` 或正整数。返回可直接落库的值。
+pub fn validate_max_turns(value: i64) -> Result<i64, String> {
+    if value == crate::db::UNLIMITED_GOAL_TURNS || value > 0 {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Goal maxTurns must be a positive safe integer or -1, received {value}"
+        ))
+    }
+}
+
+/// 校验 credits 预算（Qoder \`ENn\`）：有限且 > 0。
+pub fn validate_credits_budget(value: f64) -> Result<f64, String> {
+    if value.is_finite() && value > 0.0 {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Goal creditsBudget must be a positive number, received {value}"
+        ))
+    }
+}
+
+/// 当前默认轮次预算（设置键 [`MAX_TURNS_KEY]；缺省 [`crate::db::DEFAULT_GOAL_MAX_TURNS`]）。
+///
+/// Qoder \`goalMaxTurns\` 字段的唯一事实：新建目标、\`/goal\` 未给 \`--turns\`、恢复时的续轮预算都用它。
+pub fn default_max_turns(db: &crate::db::Db) -> i64 {
+    match db.get_setting(MAX_TURNS_KEY) {
+        Ok(Some(raw)) => match raw.trim().parse::<i64>() {
+            Ok(v) if v == crate::db::UNLIMITED_GOAL_TURNS || v > 0 => v,
+            _ => crate::db::DEFAULT_GOAL_MAX_TURNS,
+        },
+        Ok(None) => crate::db::DEFAULT_GOAL_MAX_TURNS,
+        Err(e) => {
+            tracing::warn!(key = MAX_TURNS_KEY, "读取目标轮次预算失败，按默认值处理: {e:#}");
+            crate::db::DEFAULT_GOAL_MAX_TURNS
+        }
+    }
 }
 
 /// 目标功能是否开启（**唯一解析入口**：工具下发、续跑、用户命令都问它）。
@@ -140,7 +199,7 @@ pub fn enabled(db: &crate::db::Db) -> bool {
 
 /// 单个目标允许的最大 token 预算（`0` / 空 / 解析失败 = 不设上限）。
 pub fn max_token_budget(db: &crate::db::Db) -> Option<i64> {
-    let raw = match db.get_setting(MAX_TOKEN_BUDGET_KEY) {
+    let raw: String = match db.get_setting(MAX_TOKEN_BUDGET_KEY) {
         Ok(Some(v)) => v,
         Ok(None) => return None,
         Err(e) => {
@@ -204,23 +263,80 @@ pub fn parse_command(content: &str) -> Option<Command> {
     match arg {
         "" => Some(Command::SetFromFile),
         "view" => Some(Command::View),
+        "status" => Some(Command::Status),
         "pause" => Some(Command::Pause),
         "resume" => Some(Command::Resume),
         "clear" => Some(Command::Clear),
-        _ => Some(Command::Set {
-            objective: arg.to_string(),
-        }),
+        _ => Some(parse_set(arg)),
     }
 }
 
-/// 这一轮是不是宿主的自动续跑（`run_dispatch` 据此打 `kind`，前端据此渲染 notice）。
-pub fn is_continuation_prompt(content: &str) -> bool {
-    content.starts_with(prompt::CONTINUATION_PREFIX)
+/// Qoder `uud`：从目标正文里剥出 `--turns <n>`（只认第一处；`-1` 不限；其余必须是正整数）。
+///
+/// \`--turns\` 值非法时**保留原文**（不删这一段）：Qoder 的解析器把非法值记在
+/// \`invalidTurnsValue\` 里、由调用方报错；本仓让目标正文原样带上它，
+/// 读起来仍是一条完整的目标，而不是被截掉尾巴的半句话。
+fn parse_set(arg: &str) -> Command {
+    let Some(pos) = arg.find("--turns") else {
+        return Command::Set {
+            objective: arg.to_string(),
+        };
+    };
+    let after = &arg[pos + "--turns".len()..];
+    let trimmed = after.trim_start();
+    if trimmed.len() == after.len() {
+        // `--turns5` 不是参数：整体当正文。
+        return Command::Set {
+            objective: arg.to_string(),
+        };
+    }
+    // 参数值到下一个空白为止；它后面剩下的原文原样接回去。
+    let value_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let value = &trimmed[..value_len];
+    let tail = &trimmed[value_len..];
+    let valid = value
+        .parse::<i64>()
+        .is_ok_and(|v| v == crate::db::UNLIMITED_GOAL_TURNS || v > 0);
+    let objective = format!("{}{tail}", &arg[..pos]);
+    let objective = objective.trim().to_string();
+    if valid && !objective.is_empty() {
+        Command::SetWithTurns {
+            objective,
+            max_turns: Some(value.parse().unwrap_or(crate::db::DEFAULT_GOAL_MAX_TURNS)),
+        }
+    } else {
+        Command::Set {
+            objective: arg.to_string(),
+        }
+    }
 }
 
-/// 构造一次自动续跑的 user 消息正文（目标必须 `active`）。
-pub fn continuation_prompt(goal: &db::SessionGoal) -> String {
-    prompt::continuation(goal)
+/// 这一轮是不是宿主注入的目标提示（Qoder \`isMeta:true\` 的消息；本仓用前缀判据）。
+///
+/// 覆盖七种宿主文本：Stop hook 续跑（四种 cadence 的首行相同）、运行中目标改写、
+/// \`/goal resume\` 的提交正文、\`/goal\`/kickoff 的提交正文、每轮的 \`goal_state\` 附件。
+/// \`run_dispatch\` 据此给消息打 \`kind\`，前端据此渲染 notice 而不是用户气泡。
+pub fn is_goal_prompt(content: &str) -> bool {
+    let text = content.trim_start();
+    text.starts_with(prompt::FULL_PREFIX)
+        || text.starts_with(prompt::OBJECTIVE_UPDATED_PREFIX)
+        || text.starts_with(prompt::RESUMED_PREFIX)
+        || text.starts_with(prompt::KICKOFF_PREFIX)
+        || text.starts_with(GOAL_STATE_PREFIX)
+}
+
+/// \`goal_state\` 附件的首句（Qoder \`qne.toUserMessages()\` 的原文开头）。
+pub const GOAL_STATE_PREFIX: &str =
+    "An active goal is registered in the goal system — do NOT create it again.";
+
+/// Stop hook 的续跑提示：按 cadence 选模板（Qoder \`renderTurnPrompt()\`）。
+pub fn turn_prompt(goal: &db::SessionGoal) -> (prompt::Cadence, String) {
+    prompt::turn_prompt(goal)
+}
+
+/// 运行中目标被改写时注入的文本（Qoder `zct(s)` / `G8l`）。
+pub fn objective_updated_prompt(goal: &db::SessionGoal) -> String {
+    prompt::objective_updated(goal)
 }
 
 /// 把目标的最新状态发给前端（`GoalUpdated` 事件）。

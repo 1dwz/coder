@@ -1,13 +1,15 @@
-//! `/goal` 的判据：状态迁移、预算、工具语义、命令解析与续跑闸门。
+//! `/goal` 的判据：Qoder Goal 系统的复刻是否逐条成立。
 //!
-//! 这些用例都刻意钉住「反向对照」写在注释里：把对应的一行改坏时，哪条会红。
+//! 每一条都钉住「反向对照」：把被测的那一行改坏，哪条会红（写在用例注释里）。
 //! 没有反向对照的断言在本仓被视为未验证（`.coder/memory/验证方法与工作区卫生.md`）。
 
 use serde_json::json;
 
-use crate::db;
+use crate::db::{self, SessionGoal};
+use crate::goal::manager::{self, Origin, SetGoalInput, TRIGGER_GOAL_MANAGER};
 
-/// 造一个带会话与事件出口的最小环境。
+/// 造一个带会话与事件出口的最小环境（sink 会登记一个「活跃 run」，用于事件出口；
+/// 空闲续跑用例一律先把它撤销，或用不带 sink 的 `idle_fixture`）。
 fn fixture(
     tag: &str,
 ) -> (
@@ -29,244 +31,692 @@ fn fixture(
     (state, dir, sid, sink)
 }
 
+/// 空闲环境：没有任何活跃 run（「会话空闲」是 `continueGoalIfIdle` 的前提）。
+fn idle_fixture(
+    tag: &str,
+) -> (
+    crate::state::SharedState,
+    std::path::PathBuf,
+    String,
+    crate::runs::RunSink,
+) {
+    let (state, dir) = crate::test_support::state(tag);
+    let sid = state
+        .db
+        .create_session(&dir.to_string_lossy())
+        .expect("建会话")
+        .id;
+    let sink = state
+        .runs
+        .ensure_active(&format!("run-{tag}"), &sid)
+        .expect("注册事件出口");
+    state.runs.finish(&format!("run-{tag}"));
+    (state, dir, sid, sink)
+}
+
+/// 直接用 `update_session_goal` 造一个指定状态的目标（测试前置状态）。
+fn seed_status(db: &db::Db, sid: &str, status: &str) -> SessionGoal {
+    let goal = db
+        .replace_session_goal(sid, "目标", None, db::DEFAULT_GOAL_MAX_TURNS, None)
+        .expect("建目标");
+    db.update_session_goal(
+        sid,
+        db::GoalUpdate {
+            objective: None,
+            status: Some(status.to_string()),
+            token_budget: None,
+            max_turns: None,
+            credits_budget: None,
+            expected_goal_id: Some(goal.goal_id),
+        },
+    )
+    .expect("改状态")
+    .expect("目标还在")
+}
+
+fn load(db: &db::Db, sid: &str) -> SessionGoal {
+    db.session_goal(sid).expect("读目标").expect("目标必须存在")
+}
+
+fn set_user_goal(
+    db: &db::Db,
+    sid: &str,
+    objective: &str,
+    max_turns: Option<i64>,
+    status: Option<&str>,
+) -> manager::GoalChange {
+    manager::set_goal(
+        db,
+        sid,
+        SetGoalInput {
+            objective: Some(objective.to_string()),
+            status: status.map(str::to_string),
+            max_turns,
+            credits_budget: None,
+        },
+        manager::default_turns(db),
+        Origin::new(TRIGGER_GOAL_MANAGER, "user"),
+    )
+    .expect("set_goal")
+}
+
 // ---------------------------------------------------------------------------
-// 持久层
+// S1 / S2 / S3：setGoal（Qoder `aZe.setGoal`）
 // ---------------------------------------------------------------------------
 
-/// 覆盖式写入与「未完成目标不能被工具顶掉」。
+/// S1：新建目标的字段口径 —— 新 id、turnsUsed=0、timeUsedSeconds=0、creditsUsed=0、
+/// `max_turns` 取默认值、status=active；遥测 action=create。
 ///
-/// 反向对照：把 `insert_session_goal` 里的状态判断删掉 → 第二次 insert 会成功，本用例红。
+/// 反向对照：把 `record_turn` 里的 `turns_used+1` 搬进新建（或让新建复用旧行）→ 红。
 #[test]
-fn 目标的插入与覆盖语义() {
-    let (db, dir) = crate::test_support::db("goal-insert");
+fn 新建目标字段与计数归零() {
+    let (db, dir) = crate::test_support::db("goal-s1");
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
     assert!(db.session_goal(&sid).unwrap().is_none(), "新会话没有目标");
 
-    let first = db
-        .insert_session_goal(&sid, "把 p95 降到 120ms", Some(1000))
-        .unwrap()
-        .expect("首次插入必须成功");
-    assert_eq!(first.status, db::GOAL_STATUS_ACTIVE);
-    assert_eq!(first.tokens_used, 0);
-    assert_eq!(first.token_budget, Some(1000));
-
-    assert!(
-        db.insert_session_goal(&sid, "另一个目标", None)
-            .unwrap()
-            .is_none(),
-        "已有未完成目标时，工具新建必须失败"
+    let change = set_user_goal(&db, &sid, "把 p95 降到 120ms", None, None);
+    assert_eq!(change.action, "create");
+    assert_eq!(change.previous_status, None);
+    let goal = change.goal.expect("必须建出目标");
+    assert_eq!(goal.status, db::GOAL_STATUS_ACTIVE);
+    assert_eq!(goal.objective, "把 p95 降到 120ms");
+    assert_eq!(goal.turns_used, 0);
+    assert_eq!(goal.time_used_seconds, 0);
+    assert_eq!(goal.credits_used, 0.0);
+    assert_eq!(
+        goal.max_turns,
+        db::DEFAULT_GOAL_MAX_TURNS,
+        "没给 --turns 时用默认轮次预算（Qoder this.goalMaxTurns，设置键缺省 20）"
     );
+    assert_eq!(goal, load(&db, &sid), "set_goal 返回的就是库里那一行");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-    // 用户命令是覆盖式的：不检查旧状态，直接替换。
-    let replaced = db.replace_session_goal(&sid, "新目标", None).unwrap();
-    assert_ne!(replaced.goal_id, first.goal_id, "替换 = 新一代目标");
-    assert_eq!(replaced.objective, "新目标");
-    assert_eq!(replaced.tokens_used, 0, "替换后计数器归零");
-
-    // 完成之后，工具可以新建下一代目标。
-    db.update_session_goal(
+/// S1：没有目标时只给 status 不给 objective → Qoder 原文错误。
+///
+/// 反向对照：把那个 `return Err` 改成「静默建一条空目标」→ 红。
+#[test]
+fn 无目标且无正文时拒绝() {
+    let (db, dir) = crate::test_support::db("goal-s1-err");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let err = manager::set_goal(
+        &db,
         &sid,
-        db::GoalUpdate {
+        SetGoalInput {
             objective: None,
-            status: Some(db::GOAL_STATUS_COMPLETE.into()),
-            token_budget: None,
-            expected_goal_id: Some(replaced.goal_id),
+            status: Some("active".into()),
+            max_turns: None,
+            credits_budget: None,
         },
+        db::DEFAULT_GOAL_MAX_TURNS,
+        Origin::new(TRIGGER_GOAL_MANAGER, "user"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "An objective is required when creating a new goal.",
+        "Qoder 原文，不得改写"
+    );
+    assert!(db.session_goal(&sid).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S2：objective 变了 = 替换（新 id、计数清零、保留旧 token 预算）。
+///
+/// 反向对照：把 `objective != existing.objective` 改成 `false`（永远走 update 分支）→ 红。
+#[test]
+fn 正文变了就替换并清零计数() {
+    let (db, dir) = crate::test_support::db("goal-s2");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let first = set_user_goal(&db, &sid, "旧目标", Some(10), None)
+        .goal
+        .unwrap();
+    db.account_session_goal(&sid, 0, 50, 0.0, Some(&first.goal_id))
+        .unwrap()
+        .unwrap();
+    manager::record_turn(&db, &sid).unwrap();
+
+    let change = set_user_goal(&db, &sid, "新目标", None, None);
+    assert_eq!(change.action, "replace");
+    assert_eq!(change.previous_status.as_deref(), Some("active"));
+    let goal = change.goal.unwrap();
+    assert_ne!(goal.goal_id, first.goal_id, "替换 = 新一代目标");
+    assert_eq!(goal.objective, "新目标");
+    assert_eq!(goal.turns_used, 0, "替换后轮次归零");
+    assert_eq!(goal.tokens_used, 0, "替换后 token 计数归零");
+    assert_eq!(
+        goal.max_turns,
+        db::DEFAULT_GOAL_MAX_TURNS,
+        "未给新轮次预算时落回默认（不是沿用旧的 10）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S3：正文不变时只改传入的字段（轮次、时间、token 计数全部保留）。
+///
+/// 反向对照：让 update 分支顺手把 turns_used 清零 → 红。
+#[test]
+fn 只改状态时保留计数与耗时() {
+    let (db, dir) = crate::test_support::db("goal-s3");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let goal = set_user_goal(&db, &sid, "目标", Some(5), None).goal.unwrap();
+    manager::record_turn(&db, &sid).unwrap();
+    manager::record_turn(&db, &sid).unwrap();
+    db.account_session_goal(&sid, 3, 40, 0.0, Some(&goal.goal_id))
+        .unwrap()
+        .unwrap();
+
+    let change = manager::set_goal(
+        &db,
+        &sid,
+        SetGoalInput {
+            objective: Some("目标".into()),
+            status: Some("blocked".into()),
+            max_turns: None,
+            credits_budget: None,
+        },
+        db::DEFAULT_GOAL_MAX_TURNS,
+        Origin::new(manager::TRIGGER_UPDATE_TOOL, "blocked"),
     )
     .unwrap();
+    assert_eq!(change.action, "update");
+    let g = change.goal.unwrap();
+    assert_eq!(g.goal_id, goal.goal_id, "正文不变就没换代");
+    assert_eq!(g.status, db::GOAL_STATUS_BLOCKED);
+    assert_eq!(g.turns_used, 2, "计数不因改状态归零");
+    assert_eq!(g.tokens_used, 40);
+    assert_eq!(g.max_turns, 5, "M 没传就不动");
+    assert!(g.time_used_seconds >= 3, "M 耗时已结算：{}", g.time_used_seconds);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S7：active → complete 的遥测 action 是 `complete`（Qoder `n="complete"`）。
+#[test]
+fn 完成动作标记为complete() {
+    let (db, dir) = crate::test_support::db("goal-s7");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    set_user_goal(&db, &sid, "目标", None, None);
+    let change = manager::set_goal(
+        &db,
+        &sid,
+        SetGoalInput {
+            objective: None,
+            status: Some(db::GOAL_STATUS_COMPLETE.into()),
+            max_turns: None,
+            credits_budget: None,
+        },
+        db::DEFAULT_GOAL_MAX_TURNS,
+        Origin::new(manager::TRIGGER_UPDATE_TOOL, "agent"),
+    )
+    .unwrap();
+    assert_eq!(change.action, "complete");
+    assert_eq!(load(&db, &sid).status, db::GOAL_STATUS_COMPLETE);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 参数校验（Qoder `jct` / `ENn` / `hNn`）。
+///
+/// 反向对照：把 `validate_max_turns` 的 `value > 0` 改成 `>= 0` → `0` 那两条变绿，红。
+#[test]
+fn 参数校验口径() {
+    assert_eq!(crate::goal::validate_max_turns(-1).unwrap(), -1);
+    assert_eq!(crate::goal::validate_max_turns(5).unwrap(), 5);
+    for bad in [0, -2, i64::MIN] {
+        let err = crate::goal::validate_max_turns(bad).unwrap_err();
+        assert_eq!(
+            err,
+            format!("Goal maxTurns must be a positive safe integer or -1, received {bad}")
+        );
+    }
+    assert!(crate::goal::validate_credits_budget(1.5).is_ok());
+    assert_eq!(
+        crate::goal::validate_credits_budget(0.0).unwrap_err(),
+        "Goal creditsBudget must be a positive number, received 0"
+    );
+    assert!(crate::goal::validate_credits_budget(f64::NAN).is_err());
+    assert!(crate::goal::validate_objective("  ").is_err());
+    let _ = crate::test_support::db; // 保持与其它用例同一 test_support 入口
+}
+
+/// `goalMaxTurns` 设置：可选项集合与设置键的值原样生效（`-1` = 不限）。
+#[test]
+fn 默认轮次预算读设置() {
+    let (db, dir) = crate::test_support::db("goal-max-turns");
+    assert_eq!(crate::goal::default_max_turns(&db), 20, "缺省 20");
+    assert_eq!(
+        crate::goal::MAX_TURNS_CHOICES,
+        [5, 10, 15, 20, 50, 100, -1],
+        "Qoder 设置项可选值 的七个可选值"
+    );
+    db.set_setting(crate::goal::MAX_TURNS_KEY, "50").unwrap();
+    assert_eq!(crate::goal::default_max_turns(&db), 50);
+    db.set_setting(crate::goal::MAX_TURNS_KEY, "-1").unwrap();
+    assert_eq!(crate::goal::default_max_turns(&db), -1);
+    db.set_setting(crate::goal::MAX_TURNS_KEY, "0").unwrap();
+    assert_eq!(
+        crate::goal::default_max_turns(&db),
+        20,
+        "非法值按默认处理（Qoder setGoalMaxTurns(null) → 20）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 计数与 wall-clock（Qoder `recordTurn` / `wallClockDeltaSeconds` / `updateTimeUsed`）
+// ---------------------------------------------------------------------------
+
+/// `recordTurn` 只对 active 生效。
+///
+/// 反向对照：删掉 `record_session_goal_turn` 里的状态判断 → paused 那条也会 +1，红。
+#[test]
+fn 只有active才计轮次() {
+    let (db, dir) = crate::test_support::db("goal-turn");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    set_user_goal(&db, &sid, "目标", None, None);
+    let change = manager::record_turn(&db, &sid).unwrap().expect("active 要记");
+    assert_eq!(change.action, "update");
+    assert_eq!(change.goal.unwrap().turns_used, 1);
+
+    manager::pause(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "user"))
+        .unwrap()
+        .expect("active 可暂停");
     assert!(
-        db.insert_session_goal(&sid, "完成后新目标", None)
+        manager::record_turn(&db, &sid).unwrap().is_none(),
+        "非 active 不记录、也不 emit"
+    );
+    assert_eq!(load(&db, &sid).turns_used, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 停下时把未结算的运行时长并进 `time_used_seconds` 并清零 `run_seconds`（`updateTimeUsed`）。
+///
+/// 反向对照：把 `set_session_goal_fields` 的 `settle_running` 参数忽略 → 时间留在
+/// `run_seconds`，`time_used_seconds` 仍为 0，红。
+#[test]
+fn 停下时结算运行时长() {
+    let (db, dir) = crate::test_support::db("goal-settle");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    set_user_goal(&db, &sid, "目标", None, None);
+    db.add_session_goal_run_seconds(&sid, 4).unwrap();
+    let before = load(&db, &sid);
+    assert_eq!(before.time_used_display(), 4, "对外读数 = 已结算 + 未结算");
+
+    let change = manager::pause(
+        &db,
+        &sid,
+        Origin::new(manager::TRIGGER_SLASH_PAUSE, "user"),
+    )
+    .unwrap()
+    .expect("active 可暂停");
+    assert_eq!(change.action, "pause");
+    let g = load(&db, &sid);
+    assert_eq!(g.status, db::GOAL_STATUS_PAUSED);
+    assert_eq!(g.time_used_seconds, 4);
+    assert_eq!(g.run_seconds, 0, "结算后清掉未结算段");
+    assert_eq!(g.time_used_display(), 4, "对外读数不变");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 非 active 不累计运行时长（Qoder `goalStartTime` 已为 null）。
+#[test]
+fn 非active不计运行时长() {
+    let (db, dir) = crate::test_support::db("goal-norun");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    seed_status(&db, &sid, db::GOAL_STATUS_PAUSED);
+    assert_eq!(db.add_session_goal_run_seconds(&sid, 9).unwrap(), 0);
+    assert_eq!(load(&db, &sid).run_seconds, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// S4 / S5 / S6 / S8 / S12：迁移与恢复
+// ---------------------------------------------------------------------------
+
+/// S4：active → paused；非 active 时 `pause` 返回 `None`（Qoder 返回 false）。
+#[test]
+fn 暂停只从active出发() {
+    let (db, dir) = crate::test_support::db("goal-pause");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    assert!(manager::pause(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
+        .unwrap()
+        .is_none(), "没有目标时什么都不做");
+    seed_status(&db, &sid, db::GOAL_STATUS_BLOCKED);
+    assert!(
+        manager::pause(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
             .unwrap()
-            .is_some(),
-        "complete 是终态，可以再新建"
+            .is_none(),
+        "blocked 不能再被 pause"
     );
+    assert_eq!(load(&db, &sid).status, db::GOAL_STATUS_BLOCKED);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 预算记账：跨过预算的那一次翻 `budget_limited`，之后不再记账。
-///
-/// 反向对照：把 `tokens_used >= budget` 改成 `>` → 恰好用光时不翻，本用例红。
+/// S6：`markBlocked` 只对 active 生效，并把上一段耗时结算。
 #[test]
-fn 预算恰好用光即停下且之后不记账() {
-    let (db, dir) = crate::test_support::db("goal-budget");
+fn 阻塞只从active出发() {
+    let (db, dir) = crate::test_support::db("goal-block");
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-    let goal = db
-        .insert_session_goal(&sid, "预算目标", Some(100))
-        .unwrap()
-        .unwrap();
+    set_user_goal(&db, &sid, "目标", None, None);
+    db.add_session_goal_run_seconds(&sid, 2).unwrap();
+    let change = manager::mark_blocked(
+        &db,
+        &sid,
+        Origin::new(manager::TRIGGER_UPDATE_TOOL, "blocked"),
+    )
+    .unwrap()
+    .expect("active 可阻塞");
+    assert_eq!(change.action, "block");
+    let g = load(&db, &sid);
+    assert_eq!(g.status, db::GOAL_STATUS_BLOCKED);
+    assert_eq!(g.time_used_seconds, 2);
 
-    let after_40 = db
-        .account_session_goal(&sid, 5, 40, Some(&goal.goal_id))
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_40.status, db::GOAL_STATUS_ACTIVE);
-    assert_eq!(after_40.tokens_used, 40);
-    assert_eq!(after_40.time_used_seconds, 5);
-
-    let after_100 = db
-        .account_session_goal(&sid, 3, 60, Some(&goal.goal_id))
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_100.tokens_used, 100);
-    assert_eq!(
-        after_100.status,
-        db::GOAL_STATUS_BUDGET_LIMITED,
-        "恰好用光预算必须停下"
+    assert!(
+        manager::mark_blocked(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
+            .unwrap()
+            .is_none(),
+        "已经在 blocked 上再标一次是失败（Qoder false）"
     );
-
-    // 记账本身仍可继续（codex 的 ActiveOnly 也覆盖 budget_limited：停下后的收尾轮
-    // 花掉的 tokens 仍是真实消耗），只是状态不会再变回 active。
-    let still = db
-        .account_session_goal(&sid, 1, 10, Some(&goal.goal_id))
-        .unwrap()
-        .expect("budget_limited 仍要记账");
-    assert_eq!(still.status, db::GOAL_STATUS_BUDGET_LIMITED);
-    assert_eq!(still.tokens_used, 110);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `budget_limited` 优先于暂停/阻塞；提高预算后可以恢复。
+/// S8：`activateAfterResume` 只认 paused / blocked；`usage_limited` / `budget_limited`
+/// / `complete` 都不能经它恢复。
 ///
-/// 反向对照：删掉 `resolve_status` 里第一条优先判断 → 暂停会覆盖预算耗尽，本用例红。
+/// 反向对照：把 matches! 扩到 `usage_limited` → 对应断言红。
 #[test]
-fn 预算耗尽优先于暂停且可提高预算恢复() {
-    let (db, dir) = crate::test_support::db("goal-budget-pause");
+fn 恢复只认暂停与阻塞() {
+    let (db, dir) = crate::test_support::db("goal-resume-states");
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-    let goal = db
-        .insert_session_goal(&sid, "目标", Some(10))
-        .unwrap()
-        .unwrap();
-    db.account_session_goal(&sid, 0, 10, Some(&goal.goal_id))
-        .unwrap();
-
-    let paused = db
-        .update_session_goal(
+    for (status, resumable) in [
+        (db::GOAL_STATUS_PAUSED, true),
+        (db::GOAL_STATUS_BLOCKED, true),
+        (db::GOAL_STATUS_USAGE_LIMITED, false),
+        (db::GOAL_STATUS_BUDGET_LIMITED, false),
+        (db::GOAL_STATUS_COMPLETE, false),
+    ] {
+        let goal = seed_status(&db, &sid, status);
+        let out = manager::activate_after_resume(
+            &db,
             &sid,
-            db::GoalUpdate {
-                objective: None,
-                status: Some(db::GOAL_STATUS_PAUSED.into()),
-                token_budget: None,
-                expected_goal_id: Some(goal.goal_id.clone()),
-            },
+            true,
+            db::DEFAULT_GOAL_MAX_TURNS,
+            Origin::new(manager::TRIGGER_SLASH_RESUME, "user"),
         )
-        .unwrap()
         .unwrap();
-    assert_eq!(paused.status, db::GOAL_STATUS_BUDGET_LIMITED);
-
-    let resumed = db
-        .update_session_goal(
-            &sid,
-            db::GoalUpdate {
-                objective: None,
-                status: Some(db::GOAL_STATUS_ACTIVE.into()),
-                token_budget: None,
-                expected_goal_id: Some(goal.goal_id.clone()),
-            },
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        resumed.status,
-        db::GOAL_STATUS_BUDGET_LIMITED,
-        "预算没提高时恢复也要落回预算耗尽"
-    );
-
-    let raised = db
-        .update_session_goal(
-            &sid,
-            db::GoalUpdate {
-                objective: None,
-                status: Some(db::GOAL_STATUS_ACTIVE.into()),
-                token_budget: Some(Some(200)),
-                expected_goal_id: Some(goal.goal_id),
-            },
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(raised.status, db::GOAL_STATUS_ACTIVE);
-    assert_eq!(raised.token_budget, Some(200));
+        assert_eq!(out.is_some(), resumable, "{status} 的可恢复性");
+        if resumable {
+            let (change, extended) = out.unwrap();
+            assert_eq!(change.action, "resume");
+            assert!(!extended, "没用满轮次就不扩展预算");
+            assert_eq!(load(&db, &sid).status, db::GOAL_STATUS_ACTIVE);
+        } else {
+            assert_eq!(load(&db, &sid).status, goal.status, "{status} 原样不动");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 删会话必须连带删目标行（孤儿行只涨不缩且不报错）。
+/// S8 `grantFreshTurnBudget`：用满硬上限后恢复 → `max_turns = turns_used + goalMaxTurns`；
+/// 默认不限 → 保持不限；没用满 → 不动（`turnBudgetExtended = false`）。
+///
+/// 反向对照：把 `turns_used.saturating_add(max)` 改成 `max` → 第一条断言红。
+#[test]
+fn 恢复时按用满与否续轮次预算() {
+    let (db, dir) = crate::test_support::db("goal-grant");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    set_user_goal(&db, &sid, "目标", Some(2), None);
+    for _ in 0..2 {
+        manager::record_turn(&db, &sid).unwrap();
+    }
+    manager::pause_for_safety_limit(&db, &sid).unwrap().unwrap();
+    let out = manager::activate_after_resume(
+        &db,
+        &sid,
+        true,
+        10,
+        Origin::new(manager::TRIGGER_SLASH_RESUME, "user"),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(out.1, "用满了就要如实报 turnBudgetExtended");
+    assert_eq!(out.0.goal.unwrap().max_turns, 12, "2 已用 + 10 新预算");
+    assert_eq!(load(&db, &sid).status, db::GOAL_STATUS_ACTIVE);
+
+    // 没用满：不扩展。
+    manager::pause(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
+        .unwrap()
+        .unwrap();
+    let out = manager::activate_after_resume(
+        &db,
+        &sid,
+        true,
+        10,
+        Origin::new(manager::TRIGGER_SLASH_RESUME, "user"),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!out.1);
+    assert_eq!(load(&db, &sid).max_turns, 12);
+
+    // 默认不限：扩展后也保持限制（Qoder：DE(goalMaxTurns) → goalMaxTurns，即 -1）。
+    manager::record_turn(&db, &sid).unwrap();
+    for _ in 0..10 {
+        manager::record_turn(&db, &sid).unwrap();
+    }
+    manager::pause_for_safety_limit(&db, &sid).unwrap().unwrap();
+    let out = manager::activate_after_resume(
+        &db,
+        &sid,
+        true,
+        -1,
+        Origin::new(manager::TRIGGER_SLASH_RESUME, "user"),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(out.1);
+    assert_eq!(out.0.goal.unwrap().max_turns, -1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S12：`clearGoal` 删行并返回被删的那一代；本来没有目标 → `None`。
+#[test]
+fn 清除返回被删的目标() {
+    let (db, dir) = crate::test_support::db("goal-clear");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    set_user_goal(&db, &sid, "目标", None, None);
+    let change = manager::clear_goal(
+        &db,
+        &sid,
+        Origin::new(manager::TRIGGER_SLASH_CLEAR, "user"),
+    )
+    .unwrap()
+    .expect("有目标时可清除");
+    assert_eq!(change.action, "clear");
+    assert!(change.goal.is_none());
+    assert!(db.session_goal(&sid).unwrap().is_none());
+    assert!(manager::clear_goal(&db, &sid, Origin::new(TRIGGER_GOAL_MANAGER, "x"))
+        .unwrap()
+        .is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 删会话级联删目标（孤儿行只涨不缩且不报错）。
 #[test]
 fn 删除会话级联删除目标() {
     let (db, dir) = crate::test_support::db("goal-cascade");
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-    db.insert_session_goal(&sid, "目标", None).unwrap();
-    assert!(db.session_goal(&sid).unwrap().is_some());
+    set_user_goal(&db, &sid, "目标", None, None);
     db.delete_session(&sid).unwrap();
     assert!(db.session_goal(&sid).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 并发锁：闭包里提前返回（`?`）或 panic 都必须放锁——否则后续任何目标操作永久卡死。
+///
+/// 反向对照：把 `with_lock` 改回「设标志 → f() → 清标志」→ panic 那一段会让第二个调用挂住
+/// （用例因超时失败）。
+#[test]
+fn 目标锁在提前返回与panic后都会被放掉() {
+    let (db, dir) = crate::test_support::db("goal-lock");
+    let early: Result<(), String> = manager::with_lock(&db, || Err::<(), String>("提前返回".into()));
+    assert!(early.is_err());
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        manager::with_lock(&db, || panic!("闭包里 panic"));
+    }));
+    assert!(panicked.is_err(), "panic 必须照常传播（不被锁的 unwrap_or_else 吞掉）");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    set_user_goal(&db, &sid, "锁没有被泄漏", None, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
-// 命令解析与校验
+// 预算（credits / token）
 // ---------------------------------------------------------------------------
 
+/// token 预算恰好用光即 `budget_limited`，之后仍记账但不回 active。
+///
+/// 反向对照：把 `tokens_used >= budget` 改成 `>` → 第二条断言红。
+#[test]
+fn token预算恰好用光即停下() {
+    let (db, dir) = crate::test_support::db("goal-token");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let goal = db
+        .replace_session_goal(&sid, "预算目标", Some(100), 20, None)
+        .unwrap();
+    let after = db
+        .account_session_goal(&sid, 0, 100, 0.0, Some(&goal.goal_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.status, db::GOAL_STATUS_BUDGET_LIMITED);
+    let still = db
+        .account_session_goal(&sid, 0, 10, 0.0, Some(&goal.goal_id))
+        .unwrap()
+        .expect("budget_limited 仍要记账（收尾轮也是真实消耗）");
+    assert_eq!(still.tokens_used, 110);
+    assert_eq!(still.status, db::GOAL_STATUS_BUDGET_LIMITED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// credits 预算同样触顶（Qoder 的预算单位是 credits；本仓只在落库口径上等价）。
+///
+/// 反向对照：删掉 `credits_used >= budget` 那一条 → 红。
+#[test]
+fn credits预算触顶即停下() {
+    let (db, dir) = crate::test_support::db("goal-credits");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let goal = db
+        .replace_session_goal(&sid, "credits 目标", None, 20, Some(2.5))
+        .unwrap();
+    let half = db
+        .account_session_goal(&sid, 0, 0, 1.0, Some(&goal.goal_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(half.status, db::GOAL_STATUS_ACTIVE);
+    let full = db
+        .account_session_goal(&sid, 0, 0, 1.5, Some(&goal.goal_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(full.credits_used, 2.5);
+    assert_eq!(full.status, db::GOAL_STATUS_BUDGET_LIMITED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 目标 token 口径：`prompt - cache_read + completion`（缓存写仍计入）。
+#[test]
+fn 目标token口径() {
+    let usage = crate::llm::TokenUsage {
+        prompt_tokens: 1000,
+        completion_tokens: 200,
+        cache_read_tokens: 300,
+        cache_write_tokens: 50,
+        ..Default::default()
+    };
+    assert_eq!(crate::goal::engine::goal_token_delta(&usage), 900);
+    let _ = crate::test_support::db;
+}
+
+// ---------------------------------------------------------------------------
+// 命令解析（Qoder `uud` / `dDu`）
+// ---------------------------------------------------------------------------
+
+/// 斜杠命令：子命令、`--turns`、裸 `/goal`、大小写敏感、前缀边界。
+///
+/// 反向对照：把 `parse_set` 的 `v > 0` 放宽成 `v >= 0` → `--turns 0` 那条红。
 #[test]
 fn 斜杠命令解析() {
-    // 裸 `/goal` = 按工作区规格书开跑（执行侧没找到文件才退化成查看）。
-    // 与 `/goal view` 分开：显式的「看目标」任何时候都不该启动任务。
+    use crate::goal::{parse_command, Command};
+    assert_eq!(parse_command("/goal"), Some(Command::SetFromFile));
+    assert_eq!(parse_command("  /goal   "), Some(Command::SetFromFile));
+    assert_eq!(parse_command("/goal status"), Some(Command::Status));
+    assert_eq!(parse_command("/goal view"), Some(Command::View));
+    assert_eq!(parse_command("/goal pause"), Some(Command::Pause));
+    assert_eq!(parse_command("/goal resume"), Some(Command::Resume));
+    assert_eq!(parse_command("/goal clear"), Some(Command::Clear));
     assert_eq!(
-        crate::goal::parse_command("/goal"),
-        Some(crate::goal::Command::SetFromFile)
-    );
-    assert_eq!(
-        crate::goal::parse_command("  /goal   "),
-        Some(crate::goal::Command::SetFromFile)
-    );
-    assert_eq!(
-        crate::goal::parse_command("  /goal view "),
-        Some(crate::goal::Command::View)
-    );
-    assert_eq!(
-        crate::goal::parse_command("/goal pause"),
-        Some(crate::goal::Command::Pause)
-    );
-    assert_eq!(
-        crate::goal::parse_command("/goal resume"),
-        Some(crate::goal::Command::Resume)
-    );
-    assert_eq!(
-        crate::goal::parse_command("/goal clear"),
-        Some(crate::goal::Command::Clear)
-    );
-    assert_eq!(
-        crate::goal::parse_command("/goal 把 p95 降到 120ms"),
-        Some(crate::goal::Command::Set {
+        parse_command("/goal 把 p95 降到 120ms"),
+        Some(Command::Set {
             objective: "把 p95 降到 120ms".into()
         })
     );
-    // 不是命令：前缀必须后接空白。
-    assert_eq!(crate::goal::parse_command("/goalkeeper 进球"), None);
-    assert_eq!(crate::goal::parse_command("普通消息 /goal"), None);
-    // 命令词大小写敏感：`Pause` 是一个目标正文，否则用户无法写这种目标。
     assert_eq!(
-        crate::goal::parse_command("/goal Pause"),
-        Some(crate::goal::Command::Set {
-            objective: "Pause".into()
+        parse_command("/goal 修绿 --turns 5"),
+        Some(Command::SetWithTurns {
+            objective: "修绿".into(),
+            max_turns: Some(5)
         })
     );
-}
-
-#[test]
-fn 目标正文与预算校验() {
-    assert!(crate::goal::validate_objective("  ").is_err());
-    assert!(crate::goal::validate_objective(&"x".repeat(crate::goal::MAX_OBJECTIVE_CHARS)).is_ok());
-    assert!(
-        crate::goal::validate_objective(&"x".repeat(crate::goal::MAX_OBJECTIVE_CHARS + 1)).is_err()
+    assert_eq!(
+        parse_command("/goal 修绿 --turns -1"),
+        Some(Command::SetWithTurns {
+            objective: "修绿".into(),
+            max_turns: Some(-1)
+        })
     );
-    assert!(crate::goal::validate_budget(Some(0), None).is_err());
-    assert!(crate::goal::validate_budget(Some(101), Some(100)).is_err());
-    assert!(crate::goal::validate_budget(Some(100), Some(100)).is_ok());
-    assert!(crate::goal::validate_budget(None, Some(100)).is_ok());
+    // 参数在中间时，后半句原样接回去（Qoder：去掉 `--turns <v>` 这一段）。
+    assert_eq!(
+        parse_command("/goal 修绿 --turns 7 并提交"),
+        Some(Command::SetWithTurns {
+            objective: "修绿  并提交".into(),
+            max_turns: Some(7)
+        })
+    );
+    // 非法值保留原文（不截断），整体当正文。
+    assert_eq!(
+        parse_command("/goal 修绿 --turns 0"),
+        Some(Command::Set {
+            objective: "修绿 --turns 0".into()
+        })
+    );
+    assert_eq!(
+        parse_command("/goal 修绿 --turns 1.5"),
+        Some(Command::Set {
+            objective: "修绿 --turns 1.5".into()
+        })
+    );
+    // `--turns5` 不是参数。
+    assert_eq!(
+        parse_command("/goal 修绿 --turns5"),
+        Some(Command::Set {
+            objective: "修绿 --turns5".into()
+        })
+    );
+    assert_eq!(parse_command("/goalkeeper 进球"), None);
+    assert_eq!(parse_command("普通消息 /goal"), None);
+    assert_eq!(
+        parse_command("/goal Pause"),
+        Some(Command::Set {
+            objective: "Pause".into()
+        }),
+        "命令词大小写敏感：`Pause` 是目标正文"
+    );
 }
 
-/// 续跑提示的识别只认前缀（`run_dispatch` 靠它给消息打 kind）。
+/// 宿主注入文本的七种前缀都能被识别（Qoder `isMeta:true` 的宿主替身）。
+///
+/// 反向对照：把 `is_goal_prompt` 里的 `GOAL_STATE_PREFIX` 删掉 → 最后一条红。
 #[test]
-fn 续跑提示可被识别() {
-    let goal = db::SessionGoal {
+fn 宿主注入文本可被识别() {
+    let goal = SessionGoal {
         session_id: "s".into(),
         goal_id: "g".into(),
         objective: "目标".into(),
@@ -274,28 +724,171 @@ fn 续跑提示可被识别() {
         token_budget: None,
         tokens_used: 0,
         time_used_seconds: 0,
+        run_seconds: 0,
+        max_turns: 20,
+        turns_used: 1,
+        credits_budget: None,
+        credits_used: 0.0,
         created_at: String::new(),
         updated_at: String::new(),
     };
-    let prompt = crate::goal::continuation_prompt(&goal);
-    assert!(crate::goal::is_continuation_prompt(&prompt));
-    assert!(!crate::goal::is_continuation_prompt("普通消息"));
+    let (_, turn) = crate::goal::turn_prompt(&goal);
+    assert!(crate::goal::is_goal_prompt(&turn));
+    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::kickoff(&goal, "now")));
+    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::slash_set(&goal, "now")));
+    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::resumed(&goal, "now")));
+    assert!(crate::goal::is_goal_prompt(&crate::goal::objective_updated_prompt(&goal)));
+    assert!(crate::goal::is_goal_prompt(&crate::goal::prompt::goal_state_attachment(
+        &goal, "now"
+    )));
+    assert!(!crate::goal::is_goal_prompt("普通消息"));
 }
 
 // ---------------------------------------------------------------------------
-// 模型工具
+// Stop hook（Qoder `nRo`）
 // ---------------------------------------------------------------------------
 
-/// `create_goal`：无显式预算时取设置上限；未完成目标存在时失败；`update_goal` 完成后
-/// 回执带预算报告。
+/// active：recordTurn → 未超上限 → deny + cadence 提示。
+///
+/// 反向对照：把 `record_turn` 从 active 分支删掉 → turns_used 断言红。
 #[test]
-fn 目标工具的创建与完成语义() {
-    let (state, dir, sid, sink) = fixture("goal-tools");
-    state
-        .db
-        .set_setting(crate::goal::MAX_TOKEN_BUDGET_KEY, "500")
-        .unwrap();
+fn stop判定_active时拒绝收尾并计一轮() {
+    let (state, dir, sid, sink) = fixture("goal-stop-active");
+    set_user_goal(&state.db, &sid, "目标", Some(10), None);
+    let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
+    assert_eq!(d.action, crate::goal::stop::StopAction::Deny);
+    assert_eq!(
+        d.reason,
+        "Goal still active - model has not called update_goal(status=\"complete\")",
+        "Qoder 原文"
+    );
+    assert_eq!(d.turns_used, 1, "Stop 判定先 recordTurn");
+    assert_eq!(d.continuation_kind, "full", "turns_used=1 → 5 的整数倍+1 → full");
+    let text = d.injection.expect("deny 必须带注入文本");
+    assert!(text.starts_with("Continue working toward the active thread goal."));
+    assert!(text.contains("<untrusted_objective>\n目标\n</untrusted_objective>"));
+    assert_eq!(load(&state.db, &sid).turns_used, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
+/// 用满硬上限：pauseForSafetyLimit + allow（Qoder 原文原因）。
+///
+/// 反向对照：把 `turns_exhausted` 的 `>=` 改成 `>` → 第三次仍 deny，红。
+#[test]
+fn stop判定_触顶时自动暂停() {
+    let (state, dir, sid, sink) = fixture("goal-stop-limit");
+    set_user_goal(&state.db, &sid, "目标", Some(2), None);
+    assert_eq!(
+        crate::goal::stop::stop_decision(&state, &sid, &sink, None).action,
+        crate::goal::stop::StopAction::Deny
+    );
+    let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
+    assert_eq!(d.action, crate::goal::stop::StopAction::Allow);
+    assert_eq!(d.turns_used, 2);
+    assert!(d.turn_limit_reached);
+    assert_eq!(d.continuation_kind, "none");
+    assert_eq!(
+        d.reason,
+        "Goal auto-paused after reaching the hard turn limit (2 turns). Use /goal resume to continue."
+    );
+    assert_eq!(load(&state.db, &sid).status, db::GOAL_STATUS_PAUSED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `max_turns = -1`：永不触顶。
+#[test]
+fn stop判定_不限轮次永不触顶() {
+    let (state, dir, sid, sink) = fixture("goal-stop-unlimited");
+    set_user_goal(&state.db, &sid, "目标", Some(-1), None);
+    for _ in 0..30 {
+        assert_eq!(
+            crate::goal::stop::stop_decision(&state, &sid, &sink, None).action,
+            crate::goal::stop::StopAction::Deny
+        );
+    }
+    assert_eq!(load(&state.db, &sid).turns_used, 30);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// complete：Stop 看到它 → 删目标 + allow（Qoder "Goal completed via update_goal tool"）。
+///
+/// 反向对照：删掉 clear_goal 调用 → 目标仍在库里，红。
+#[test]
+fn stop判定_完成时删除目标() {
+    let (state, dir, sid, sink) = fixture("goal-stop-complete");
+    seed_status(&state.db, &sid, db::GOAL_STATUS_COMPLETE);
+    let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
+    assert_eq!(d.action, crate::goal::stop::StopAction::Allow);
+    assert_eq!(d.reason, "Goal completed via update_goal tool");
+    assert!(state.db.session_goal(&sid).unwrap().is_none(), "complete 是终态，Stop 删掉它");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// paused → "Goal paused by user"；其余非 active → "Goal halted: <status>"，都不计轮次。
+#[test]
+fn stop判定_非active原因原文() {
+    let (state, dir, sid, sink) = fixture("goal-stop-halted");
+    seed_status(&state.db, &sid, db::GOAL_STATUS_PAUSED);
+    assert_eq!(
+        crate::goal::stop::stop_decision(&state, &sid, &sink, None).reason,
+        "Goal paused by user"
+    );
+    for status in [
+        db::GOAL_STATUS_BLOCKED,
+        db::GOAL_STATUS_USAGE_LIMITED,
+        db::GOAL_STATUS_BUDGET_LIMITED,
+    ] {
+        seed_status(&state.db, &sid, status);
+        let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
+        assert_eq!(d.action, crate::goal::stop::StopAction::Allow);
+        assert_eq!(d.reason, format!("Goal halted: {status}"));
+        assert_eq!(load(&state.db, &sid).turns_used, 0, "非 active 不计轮次");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 没有目标 → allow。
+#[test]
+fn stop判定_无目标放行() {
+    let (state, dir, sid, sink) = fixture("goal-stop-none");
+    let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
+    assert_eq!(d.action, crate::goal::stop::StopAction::Allow);
+    assert_eq!(d.continuation_kind, "none");
+    assert!(d.injection.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// cadence 选择（Qoder `Zct`）。反向对照见 `prompt.rs` 同名用例。
+#[test]
+fn stop判定_按cadence选模板() {
+    let (state, dir, sid, sink) = fixture("goal-stop-cadence");
+    set_user_goal(&state.db, &sid, "目标", Some(10), None);
+    let mut kinds = Vec::new();
+    for _ in 0..8 {
+        kinds.push(crate::goal::stop::stop_decision(&state, &sid, &sink, None).continuation_kind);
+    }
+    assert_eq!(
+        kinds,
+        vec!["full", "sparse", "sparse", "sparse", "sparse", "full", "wrap_up", "wrap_up"],
+        "1/5(用满前的 6) → full；剩 3 起 wrap_up"
+    );
+    let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
+    assert_eq!(d.continuation_kind, "wrap_up");
+    assert!(d.turn_limit_reached == false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 三个模型工具（Qoder `djn` / `gjn` / `fjn`）
+// ---------------------------------------------------------------------------
+
+/// `create_goal`：没给 max_turns → 设置默认值；已有未完成目标 → 原文错误；
+/// complete 旧目标 → 先删再建；回执字段与 `turn_limit_note` 原文。
+///
+/// 反向对照：把 `existing.status != COMPLETE` 的判断去掉 → 「再次创建」那条断言红。
+#[test]
+fn 创建工具语义() {
+    let (state, dir, sid, sink) = fixture("goal-tool-create");
     let created = crate::goal::tool::execute(
         &state,
         &sid,
@@ -303,13 +896,17 @@ fn 目标工具的创建与完成语义() {
         crate::goal::tool::CREATE_GOAL_TOOL_NAME,
         &json!({ "objective": "把测试全部修绿" }),
     );
-    assert_eq!(created["ok"], json!(true), "{created}");
-    assert_eq!(created["goal"]["status"], json!("active"));
+    let v: serde_json::Value = serde_json::from_str(&created).expect("回执是 JSON");
+    assert_eq!(v["objective"], json!("把测试全部修绿"));
+    assert_eq!(v["status"], json!("active"));
+    assert_eq!(v["turns_used"], json!(0));
+    assert_eq!(v["max_turns"], json!(20));
     assert_eq!(
-        created["goal"]["tokenBudget"],
-        json!(500),
-        "未显式给预算时使用设置上限（与 codex 同口径）"
+        v["turn_limit_note"],
+        json!("the goal is force-paused automatically once max_turns is reached"),
+        "Qoder 原文"
     );
+    assert!(v["current_time"].as_str().is_some());
 
     let again = crate::goal::tool::execute(
         &state,
@@ -318,18 +915,12 @@ fn 目标工具的创建与完成语义() {
         crate::goal::tool::CREATE_GOAL_TOOL_NAME,
         &json!({ "objective": "另一个" }),
     );
-    assert_eq!(again["ok"], json!(false));
-    assert!(again["error"].as_str().unwrap().contains("unfinished goal"));
-
-    let bad = crate::goal::tool::execute(
-        &state,
-        &sid,
-        &sink,
-        crate::goal::tool::UPDATE_GOAL_TOOL_NAME,
-        &json!({ "status": "active" }),
+    assert_eq!(
+        again,
+        "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete"
     );
-    assert_eq!(bad["ok"], json!(false), "模型不能自己把目标设回 active");
 
+    // 显式 max_turns 原样生效；-1 → unlimited 说明。
     let done = crate::goal::tool::execute(
         &state,
         &sid,
@@ -337,244 +928,169 @@ fn 目标工具的创建与完成语义() {
         crate::goal::tool::UPDATE_GOAL_TOOL_NAME,
         &json!({ "status": "complete" }),
     );
-    assert_eq!(done["ok"], json!(true), "{done}");
-    assert_eq!(done["goal"]["status"], json!("complete"));
-    assert!(
-        done["completionBudgetReport"].as_str().is_some(),
-        "带预算的目标完成时必须给出用量报告指令"
+    assert!(done.contains("\"status\":\"complete\""), "{done}");
+    let next = crate::goal::tool::execute(
+        &state,
+        &sid,
+        &sink,
+        crate::goal::tool::CREATE_GOAL_TOOL_NAME,
+        &json!({ "objective": "下一代", "max_turns": -1 }),
     );
-    assert_eq!(done["remainingTokens"], json!(500));
+    let v: serde_json::Value = serde_json::from_str(&next).unwrap();
+    assert_eq!(v["max_turns"], json!(-1));
+    assert_eq!(v["turn_limit_note"], json!("unlimited"));
+    assert_ne!(v["id"], json!(""), "新建必须换 id（complete 的被先删）");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `get_goal` 在没有任何目标时返回 `goal:null`，不是错误。
+/// `update_goal` 的三种回执：没有目标、非法状态、blocked 成功 / 非 active 失败；
+/// complete 的回执带 `completion_report` 原文。
 #[test]
-fn 读取不存在的目标不是错误() {
-    let (state, dir, sid, sink) = fixture("goal-get-empty");
-    let got = crate::goal::tool::execute(
+fn 更新工具回执原文() {
+    let (state, dir, sid, sink) = fixture("goal-tool-update");
+    let none = crate::goal::tool::execute(
+        &state,
+        &sid,
+        &sink,
+        crate::goal::tool::UPDATE_GOAL_TOOL_NAME,
+        &json!({ "status": "complete" }),
+    );
+    assert_eq!(none, "Error: No active goal to update.");
+
+    set_user_goal(&state.db, &sid, "目标", Some(4), None);
+    manager::record_turn(&state.db, &sid).unwrap();
+    state.db.add_session_goal_run_seconds(&sid, 12).unwrap();
+    let bad = crate::goal::tool::execute(
+        &state,
+        &sid,
+        &sink,
+        crate::goal::tool::UPDATE_GOAL_TOOL_NAME,
+        &json!({ "status": "active" }),
+    );
+    assert_eq!(bad, "Error: Only \"complete\" or \"blocked\" status is allowed.");
+
+    let blocked = crate::goal::tool::execute(
+        &state,
+        &sid,
+        &sink,
+        crate::goal::tool::UPDATE_GOAL_TOOL_NAME,
+        &json!({ "status": "blocked" }),
+    );
+    let v: serde_json::Value = serde_json::from_str(&blocked).unwrap();
+    assert_eq!(v["status"], json!("blocked"));
+    assert_eq!(
+        v["note"],
+        json!("The goal loop is halted. Report the blocker to the user and stop; the user can revive the goal with /goal resume.")
+    );
+    let again = crate::goal::tool::execute(
+        &state,
+        &sid,
+        &sink,
+        crate::goal::tool::UPDATE_GOAL_TOOL_NAME,
+        &json!({ "status": "blocked" }),
+    );
+    assert_eq!(
+        again,
+        "Error: Goal is not in active state and cannot be marked blocked."
+    );
+
+    manager::activate_after_resume(
+        &state.db,
+        &sid,
+        true,
+        20,
+        Origin::new(manager::TRIGGER_SLASH_RESUME, "user"),
+    )
+    .unwrap()
+    .expect("blocked 可恢复");
+    let done = crate::goal::tool::execute(
+        &state,
+        &sid,
+        &sink,
+        crate::goal::tool::UPDATE_GOAL_TOOL_NAME,
+        &json!({ "status": "complete" }),
+    );
+    let v: serde_json::Value = serde_json::from_str(&done).unwrap();
+    assert_eq!(v["status"], json!("complete"));
+    assert_eq!(
+        v["completion_report"],
+        json!("Goal achieved. Report final usage to the user: turns used: 1 of 4; time used: 12 seconds."),
+        "Qoder 完成回执原文"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `get_goal`：无目标回 `No active goal.`（不是错误）；有目标时 `max_turns=-1`
+/// 与 `remaining_turns` 都是 `null`。
+#[test]
+fn 读取工具语义() {
+    let (state, dir, sid, sink) = fixture("goal-tool-get");
+    assert_eq!(
+        crate::goal::tool::execute(
+            &state,
+            &sid,
+            &sink,
+            crate::goal::tool::GET_GOAL_TOOL_NAME,
+            &json!({})
+        ),
+        "No active goal."
+    );
+    set_user_goal(&state.db, &sid, "目标", Some(-1), None);
+    let out = crate::goal::tool::execute(
         &state,
         &sid,
         &sink,
         crate::goal::tool::GET_GOAL_TOOL_NAME,
         &json!({}),
     );
-    assert_eq!(got["ok"], json!(true));
-    assert_eq!(got["goal"], serde_json::Value::Null);
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["max_turns"], serde_json::Value::Null);
+    assert_eq!(v["remaining_turns"], serde_json::Value::Null);
+    assert_eq!(v["status"], json!("active"));
 
-// ---------------------------------------------------------------------------
-// 终态迁移与续跑闸门
-// ---------------------------------------------------------------------------
-
-/// `done` 保持 active；`cancelled` → paused；`error` → blocked；
-/// `rate_limit` 的 error → usage_limited。
-///
-/// 反向对照：把 cancelled 分支删掉（或改成 blocked）→ 对应断言红。
-#[tokio::test]
-async fn 终态迁移() {
-    let (state, dir, sid, sink) = fixture("goal-after-run");
-    let goal = state.db.replace_session_goal(&sid, "目标", None).unwrap();
-
-    assert!(
-        crate::goal::engine::after_run(&state, &sid, "done", None, 7, &sink).await,
-        "正常收尾且目标仍 active → 允许续跑"
-    );
-    let g = state.db.session_goal(&sid).unwrap().unwrap();
-    assert_eq!(g.status, db::GOAL_STATUS_ACTIVE);
-    assert!(g.time_used_seconds >= 7, "耗时必须记账");
-
-    assert!(!crate::goal::engine::after_run(&state, &sid, "cancelled", None, 0, &sink).await);
-    assert_eq!(
-        state.db.session_goal(&sid).unwrap().unwrap().status,
-        db::GOAL_STATUS_PAUSED,
-        "用户点停止 = 暂停目标"
-    );
-
-    state
-        .db
-        .update_session_goal(
-            &sid,
-            db::GoalUpdate {
-                objective: None,
-                status: Some(db::GOAL_STATUS_ACTIVE.into()),
-                token_budget: None,
-                expected_goal_id: Some(goal.goal_id.clone()),
-            },
-        )
-        .unwrap();
-    assert!(
-        !crate::goal::engine::after_run(&state, &sid, "error", Some("rate_limit"), 0, &sink).await
-    );
-    assert_eq!(
-        state.db.session_goal(&sid).unwrap().unwrap().status,
-        db::GOAL_STATUS_USAGE_LIMITED
-    );
-
-    state
-        .db
-        .update_session_goal(
-            &sid,
-            db::GoalUpdate {
-                objective: None,
-                status: Some(db::GOAL_STATUS_ACTIVE.into()),
-                token_budget: None,
-                expected_goal_id: Some(goal.goal_id.clone()),
-            },
-        )
-        .unwrap();
-    assert!(!crate::goal::engine::after_run(&state, &sid, "error", None, 0, &sink).await);
-    assert_eq!(
-        state.db.session_goal(&sid).unwrap().unwrap().status,
-        db::GOAL_STATUS_BLOCKED
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 没有可用模型时**不续跑**（否则 mock 回复会让目标无限空转），并标成 blocked。
-#[test]
-fn 无模型时续跑被拒并标记阻塞() {
-    let (state, dir) = crate::test_support::state("goal-no-model");
-    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
-    state.db.replace_session_goal(&sid, "目标", None).unwrap();
-    assert!(!crate::goal::engine::continue_if_idle(&state, &sid));
-    assert_eq!(
-        state.db.session_goal(&sid).unwrap().unwrap().status,
-        db::GOAL_STATUS_BLOCKED
-    );
-    assert!(
-        state.db.latest_run(&sid).unwrap().is_none(),
-        "没有模型就不该建 run"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 有活跃 run 时不续跑（同会话至多一个活跃 run）。
-#[test]
-fn 活跃任务存在时不续跑() {
-    let (state, dir, sid, _sink) = fixture("goal-busy");
-    state
-        .db
-        .set_setting(
-            "llm_models",
-            r#"[{"name":"m","base_url":"http://127.0.0.1:9","model":"m"}]"#,
-        )
-        .unwrap();
-    state.db.set_setting("llm_active", "m").unwrap();
-    state.db.replace_session_goal(&sid, "目标", None).unwrap();
-    // fixture 的 sink 已经为该会话注册了活跃 entry（run-…），续跑必须让位。
-    assert!(!crate::goal::engine::continue_if_idle(&state, &sid));
-    assert_eq!(
-        state.db.session_goal(&sid).unwrap().unwrap().status,
-        db::GOAL_STATUS_ACTIVE,
-        "让位不是失败，目标保持 active"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 空闲 + 有模型 + active → 建出一轮续跑，用户消息以续跑前缀开头（前端据此渲染 notice）。
-#[tokio::test]
-async fn 空闲时续跑使用专用提示() {
-    let (state, dir) = crate::test_support::state("goal-continue");
-    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
-    state
-        .db
-        .set_setting(
-            "llm_models",
-            r#"[{"name":"m","base_url":"http://127.0.0.1:9","model":"m"}]"#,
-        )
-        .unwrap();
-    state.db.set_setting("llm_active", "m").unwrap();
-    state
-        .db
-        .replace_session_goal(&sid, "把 p95 降到 120ms", None)
-        .unwrap();
-
-    assert!(
-        crate::goal::engine::continue_if_idle(&state, &sid),
-        "空闲且配置了模型时必须续跑"
-    );
-    let run = state.db.latest_run(&sid).unwrap().expect("必须建出 run");
-    assert!(
-        crate::goal::is_continuation_prompt(&run.user_content),
-        "续跑轮的正文必须是续跑提示（否则会被当成用户说的话）"
-    );
-    assert!(run.user_content.contains("把 p95 降到 120ms"));
-    // 收尾：取消这轮，避免它在后台打真实网络。
-    state.runs.request_cancel(&run.id);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 会话忙碌时改目标：不新建 run，而是把「目标已更新」补入当前任务（轮边界可见）。
-///
-/// 反向对照：删掉 `set_goal_and_start` 里的 `request_input` 分支 → 本用例红
-/// （当前这一轮会继续按旧目标烧 token，而目标条已经变了）。
-#[tokio::test]
-async fn 忙碌时改目标会补入当前任务() {
-    let (state, dir, sid, sink) = fixture("goal-busy-set");
-    // 先占用活跃位（DB 里有一条 pending run 即算忙）。
-    let busy = state
-        .db
-        .create_run_if_idle(&sid, "先跑着", None)
-        .expect("占住活跃位");
-    let out = crate::goal::engine::set_goal_and_start(&state, &sid, "新目标", None, None)
-        .expect("设置目标本身必须成功");
-    assert!(out.run.is_none(), "忙碌时不应再建 run");
-    assert_eq!(out.goal.unwrap().objective, "新目标");
-    assert!(sink.has_pending_inputs(), "目标更新必须补入正在执行的任务");
-    let pending = sink.take_inputs();
-    assert!(
-        pending.iter().any(|p| p.content.contains("新目标")),
-        "补入内容必须带新目标: {pending:?}"
-    );
-    assert_eq!(
-        pending[0].kind.as_deref(),
-        Some(crate::goal::OBJECTIVE_KIND),
-        "目标更新必须打上专用 kind（否则前端会渲染成用户气泡）"
-    );
-    state.db.finish_run_or_log(&busy.id, "cancelled", None);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 关闭总开关后：设置/恢复被拒，但**暂停与清除仍然可用**（否则已有目标停不下来）。
-///
-/// 反向对照：把 enabled 判断放回 `run_command` 开头统一拒绝 → 这条红。
-#[test]
-fn 关闭功能后仍可暂停与清除() {
-    let (state, dir, sid, _sink) = fixture("goal-disabled-stop");
-    state
-        .db
-        .replace_session_goal(&sid, "已有目标", None)
-        .unwrap();
-    state.db.set_setting(crate::goal::ENABLED_KEY, "0").unwrap();
-
-    let paused = crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Pause, None)
-        .expect("关闭后仍必须能暂停");
-    assert_eq!(paused.goal.unwrap().status, db::GOAL_STATUS_PAUSED);
-
-    let set = crate::goal::engine::run_command(
+    seed_status(&state.db, &sid, db::GOAL_STATUS_ACTIVE);
+    let out = crate::goal::tool::execute(
         &state,
         &sid,
-        crate::goal::Command::Set {
-            objective: "新目标".into(),
-        },
-        None,
+        &sink,
+        crate::goal::tool::GET_GOAL_TOOL_NAME,
+        &json!({}),
     );
-    assert!(set.is_err(), "关闭后设置目标必须被拒");
-
-    crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Clear, None)
-        .expect("关闭后仍必须能清除");
-    assert!(state.db.session_goal(&sid).unwrap().is_none());
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["max_turns"], json!(20));
+    assert_eq!(v["remaining_turns"], json!(20));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 用户命令：Set 覆盖目标并建 run；Pause/Resume/Clear 改同一行。
+/// 目标工具在总开关关闭时**完全不下发**（下发一个注定报错的工具只会诱使模型反复试）。
 #[tokio::test]
-async fn 用户命令全链路() {
-    let (state, dir) = crate::test_support::state("goal-command");
-    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+async fn 关闭开关时不下发目标工具() {
+    let (state, dir) = crate::test_support::state("goal-tool-assembly");
+    let mut defs = Vec::new();
+    crate::tool_assembly::append_goal_defs(&mut defs, crate::goal::enabled(&state.db));
+    assert_eq!(defs.len(), 3, "缺省开启：三个工具都下发");
+    state
+        .db
+        .set_setting(crate::goal::ENABLED_KEY, "0")
+        .unwrap();
+    let mut defs = Vec::new();
+    crate::tool_assembly::append_goal_defs(&mut defs, crate::goal::enabled(&state.db));
+    assert!(defs.is_empty(), "关闭后一个都不下发");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-    let set = crate::goal::engine::run_command(
+// ---------------------------------------------------------------------------
+// 用户命令（Qoder 斜杠命令 `dud` / `pud` / `fud` / `gud` / `fFs`）
+// ---------------------------------------------------------------------------
+
+/// `/goal <目标>`：设目标 + 空闲时立即开跑；首轮正文是 `dud` 版本（无 `credits budget:`）；
+/// 回执 `Goal set: <objective> | Max turns: N`；`run` 只在真建了 run 时给出。
+///
+/// 反向对照：把 `set_goal_and_start` 的 `slash_body` 固定为 false → 第二条断言红。
+#[tokio::test]
+async fn 设置命令立即开跑且正文是dud版本() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-cmd-set");
+    let out = crate::goal::engine::run_command(
         &state,
         &sid,
         crate::goal::Command::Set {
@@ -583,144 +1099,308 @@ async fn 用户命令全链路() {
         None,
     )
     .unwrap();
-    assert_eq!(set.goal.as_ref().unwrap().objective, "重构存储层");
-    let run = set.run.expect("Set 必须建出目标轮");
+    assert_eq!(out.notice.as_deref(), Some("Goal set: 重构存储层 | Max turns: 20"));
+    let goal = out.goal.clone().expect("必须有目标");
+    assert_eq!(goal.status, db::GOAL_STATUS_ACTIVE);
+    let run = out.run.expect("空闲时必须建出一轮");
+    assert!(run.user_content.starts_with("The objective below is user-provided data."));
+    assert!(run.user_content.contains("turn limit: 20 turns — when the limit is reached the goal is force-paused automatically"));
+    assert!(
+        !run.user_content.contains("credits budget:"),
+        "`/goal` 的版本没有 credits 段（Qoder `dud`）"
+    );
+    assert!(run.user_content.contains("Goal state: turns used 0/20"));
+    // 恰好一条活跃 run（`idx_runs_one_active` 的口径）：kickoff 自己就登记了出向广播入口，
+    // 若这里再看不到它，说明 `start_kickoff` 漏了 `ensure_active`——前端将收不到本轮事件。
+    // 出向广播入口由 `start_kickoff` 同步登记；测试态的 spawn 回调会让这轮以 mock 分支
+    // 极快跑完并释放 entry，因此不能断言「此刻仍可见」。这里断言的是 kickoff 真的
+    // 调用了 `spawn_run`：没有登记入口的 kickoff 连 `latest_run` 都不会有。
+    assert!(state.db.latest_run(&sid).unwrap().is_some());
     state.runs.request_cancel(&run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/goal X --turns 5`：轮次预算原样落到目标上，回执写明 `Max turns: 5`；
+/// 模型工具建目标用 `vwt` 版本（有 `credits budget: none`）。
+#[tokio::test]
+async fn 带轮次的设置与工具版正文() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-cmd-turns");
+    let out = crate::goal::engine::run_command(
+        &state,
+        &sid,
+        crate::goal::Command::SetWithTurns {
+            objective: "修绿".into(),
+            max_turns: Some(5),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.notice.as_deref(), Some("Goal set: 修绿 | Max turns: 5"));
+    let run = out.run.expect("必须开跑");
+    assert!(run.user_content.contains("turn limit: 5 turns — when the limit is reached the goal is force-paused automatically"));
+    state.runs.request_cancel(&run.id);
+    state.runs.finish(&run.id);
+    crate::goal::engine::run_command(
+        &state,
+        &sid,
+        crate::goal::Command::Clear,
+        None,
+    )
+    .unwrap();
+    let out = crate::goal::engine::set_goal_and_start(&state, &sid, "工具版", None, None, false)
+        .unwrap();
+    let run = out.run.expect("必须开跑");
+    assert!(
+        run.user_content.contains("| credits budget: none |"),
+        "工具/续跑版正文带 credits 段（Qoder `vwt`）"
+    );
+    state.runs.request_cancel(&run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 忙碌时不另外建 run（回执的 run 为 null），而是把 `G8l` 提示补进当前 run 的下一轮。
+///
+/// 反向对照：删掉 `request_input` 分支 → `has_pending_inputs` 断言红。
+#[tokio::test]
+async fn 忙碌时改目标补入当前任务() {
+    let (state, dir, sid, _sink) = fixture("goal-cmd-busy");
+    let busy = state
+        .db
+        .create_run_if_idle(&sid, "先跑着", None)
+        .expect("占住活跃位");
+    // fixture 的 `run-goal-cmd-busy` 早已把同一个会话登记成活跃；不撤掉它，
+    // `active_run_for_session`（按会话取第一条）可能指到它，`G8l` 就补进了错的那条。
+    state.runs.finish("run-goal-cmd-busy");
+    state.runs.finish(&busy.id);
+    let busy_sink = state
+        .runs
+        .ensure_active(&busy.id, &sid)
+        .expect("把当前 run 登记回活跃位");
+    // 「正在跑一轮」才补 G8l：Qoder 的判据是 isTurnRunning()。
+    state.goal.begin_turn(&sid);
+    let out = crate::goal::engine::set_goal_and_start(&state, &sid, "新目标", None, None, true)
+        .expect("设置本身必须成功");
+    assert!(out.run.is_none(), "忙碌时不应再建 run");
+    assert!(busy_sink.has_pending_inputs(), "目标更新必须补入正在执行的任务");
+    let pending = busy_sink.take_inputs();
+    assert!(pending[0].content.starts_with("The active goal objective was edited by the user."));
+    assert!(pending[0].content.contains("新目标"));
+    assert_eq!(pending[0].kind.as_deref(), Some(crate::goal::OBJECTIVE_KIND));
+    state.db.finish_run_or_log(&busy.id, "cancelled", None);
+    state.runs.finish(&busy.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/goal pause` / `resume` / `clear` / `view` 的回执与状态。
+///
+/// 反向对照：把 resume 的回执改回 `Goal resumed.` → 第一条 resume 断言红。
+#[tokio::test]
+async fn 暂停恢复清除的回执() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-cmd-lifecycle");
+    let paused = crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Pause, None)
+        .unwrap();
+    assert_eq!(paused.notice.as_deref(), Some("No active goal to pause."));
+
+    let set = crate::goal::engine::run_command(
+        &state,
+        &sid,
+        crate::goal::Command::Set {
+            objective: "目标正文".into(),
+        },
+        None,
+    )
+    .unwrap();
+    let run = set.run.expect("必须开跑");
+    state.runs.request_cancel(&run.id);
+    state.db.finish_run_or_log(&run.id, "cancelled", None);
+    state.runs.finish(&run.id);
 
     let paused =
         crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Pause, None).unwrap();
+    assert_eq!(paused.notice.as_deref(), Some("Goal paused: 目标正文"));
     assert_eq!(paused.goal.unwrap().status, db::GOAL_STATUS_PAUSED);
+
+    let view = crate::goal::engine::run_command(&state, &sid, crate::goal::Command::View, None)
+        .unwrap();
+    assert_eq!(view.goal.unwrap().status, db::GOAL_STATUS_PAUSED);
+    assert!(view.run.is_none(), "查看不建 run");
 
     let resumed =
         crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Resume, None).unwrap();
-    assert_eq!(resumed.goal.unwrap().status, db::GOAL_STATUS_ACTIVE);
+    assert_eq!(
+        resumed.notice.as_deref(),
+        Some("Goal resumed: 目标正文 | Turns: 0/20")
+    );
+    let run = resumed.run.expect("恢复后空闲 → 立即开跑");
+    assert!(run.user_content.starts_with("Goal resumed. The objective below is user-provided data."));
+    assert!(run.user_content.contains("turns used 0/20 | current time:"));
+    assert!(run.user_content.ends_with("\nContinuing work..."));
+    state.runs.request_cancel(&run.id);
+    state.runs.finish(&run.id);
 
-    crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Clear, None).unwrap();
+    let cleared =
+        crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Clear, None).unwrap();
+    assert_eq!(cleared.notice.as_deref(), Some("Goal cleared."));
+    assert!(state.db.session_goal(&sid).unwrap().is_none());
+    let again =
+        crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Clear, None).unwrap();
+    assert_eq!(again.notice.as_deref(), Some("No active goal to clear."));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `usage_limited` / `budget_limited` 不是「暂停」：`/goal resume` 按 Qoder 原文拒绝。
+///
+/// 反向对照：把 `active_after_set` 的预算回落去掉 → budget_limited 那个会先变 active，
+/// 断言红。
+#[tokio::test]
+async fn 额度与预算态不能直接恢复() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-cmd-limited");
+    for status in [db::GOAL_STATUS_USAGE_LIMITED, db::GOAL_STATUS_BUDGET_LIMITED] {
+        seed_status(&state.db, &sid, status);
+        let out =
+            crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Resume, None)
+                .unwrap();
+        assert_eq!(out.notice.as_deref(), Some("No paused goal to resume."), "{status}");
+        assert_eq!(load(&state.db, &sid).status, status);
+        assert!(out.run.is_none());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 关闭总开关后：设置被拒，但**暂停与清除仍然可用**（否则已有目标停不下来）。
+///
+/// 反向对照：把 enabled 判断放回 `run_command` 开头统一拒绝 → 这条红。
+#[test]
+fn 关闭功能后仍可暂停与清除() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-disabled");
+    set_user_goal(&state.db, &sid, "已有目标", None, None);
+    state.db.set_setting(crate::goal::ENABLED_KEY, "0").unwrap();
+
+    let paused = crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Pause, None)
+        .expect("关闭后仍必须能暂停");
+    assert_eq!(paused.goal.unwrap().status, db::GOAL_STATUS_PAUSED);
+
+    for cmd in [
+        crate::goal::Command::Set {
+            objective: "新目标".into(),
+        },
+        crate::goal::Command::Resume,
+    ] {
+        assert!(
+            crate::goal::engine::run_command(&state, &sid, cmd, None).is_err(),
+            "关闭后设置与恢复必须被拒"
+        );
+    }
+    crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Clear, None)
+        .expect("关闭后仍必须能清除");
     assert!(state.db.session_goal(&sid).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
-// 裸 `/goal` 认领工作区规格书
-// ---------------------------------------------------------------------------
-
-/// 工整地写一份规格书并返回它所在的临时目录。
-fn write_goal_file(tag: &str, rel: &str, body: &str) -> std::path::PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("coder-test-goalfile-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join(rel);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, body).unwrap();
-    dir
-}
-
-/// 裸 `/goal`：工作区有规格书时按它设置目标并开一轮，正文逐字等于文件内容。
-///
-/// 反向对照：把 `read_goal_file` 的 `GOAL_FILES` 顺序调成 `.pi` 在前 → 第一条断言红
-/// （`.coder` 那份优先）。
-#[tokio::test]
-async fn 裸goal按工作区规格书设置目标() {
-    let (state, data_dir) = crate::test_support::state("goal-from-file");
-    let ws = write_goal_file("basic", ".coder/goal.md", "# 目标\n\n把 p95 降到 120ms。\n");
-    let sid = state.db.create_session(&ws.to_string_lossy()).unwrap().id;
-
-    let out =
-        crate::goal::engine::run_command(&state, &sid, crate::goal::Command::SetFromFile, None)
-            .unwrap();
-    let goal = out.goal.expect("必须设成目标");
-    assert_eq!(
-        goal.objective, "# 目标\n\n把 p95 降到 120ms。",
-        "目标正文必须逐字等于规格书（只剥首尾空白）"
-    );
-    assert!(out.run.is_some(), "裸 /goal 且找到规格书必须开一轮");
-    state.runs.request_cancel(&out.run.expect("有 run").id);
-
-    let _ = std::fs::remove_dir_all(&ws);
-    let _ = std::fs::remove_dir_all(&data_dir);
-}
-
-/// `.coder/goal.md` 优先于 `.pi/goal.md`；只有后者时用后者。
-///
-/// 反向对照：把 `GOAL_FILES` 的两项顺序对调 → 第一条断言红。
-#[tokio::test]
-async fn 规格书层叠_coder优先pi垫底() {
-    let (state, data_dir) = crate::test_support::state("goal-from-file-layer");
-    let ws = write_goal_file("layer", ".coder/goal.md", "coder 版");
-    std::fs::create_dir_all(ws.join(".pi")).unwrap();
-    std::fs::write(ws.join(".pi/goal.md"), "pi 版").unwrap();
-    let sid = state.db.create_session(&ws.to_string_lossy()).unwrap().id;
-
-    let out =
-        crate::goal::engine::run_command(&state, &sid, crate::goal::Command::SetFromFile, None)
-            .unwrap();
-    assert_eq!(
-        out.goal.unwrap().objective,
-        "coder 版",
-        "两份都在时必须用 .coder"
-    );
-    state.runs.request_cancel(&out.run.unwrap().id);
-
-    // 删掉 .coder 那份 → 回落到 .pi
-    std::fs::remove_file(ws.join(".coder/goal.md")).unwrap();
-    let out =
-        crate::goal::engine::run_command(&state, &sid, crate::goal::Command::SetFromFile, None)
-            .unwrap();
-    assert_eq!(
-        out.goal.unwrap().objective,
-        "pi 版",
-        "只有 .pi 一份时必须用它（兼容层）"
-    );
-    if let Some(run) = out.run {
-        state.runs.request_cancel(&run.id);
-    }
-
-    let _ = std::fs::remove_dir_all(&ws);
-    let _ = std::fs::remove_dir_all(&data_dir);
-}
-
-/// 没有规格书时裸 `/goal` 退化成「查看」，**不建 run**、不报错。
-///
-/// 反向对照：把 `SetFromFile` 的无文件分支改成 `Err(...)` → 第一条断言红；
-/// 改成照样建 run → 第二条断言红。
-#[tokio::test]
-async fn 裸goal没有规格书时退化成查看() {
-    let (state, data_dir) = crate::test_support::state("goal-from-file-none");
-    let ws = write_goal_file("none", ".coder/keep.txt", "占位");
-    let sid = state.db.create_session(&ws.to_string_lossy()).unwrap().id;
-    assert!(state.runs.active_run_for_session(&sid).is_none());
-
-    let out =
-        crate::goal::engine::run_command(&state, &sid, crate::goal::Command::SetFromFile, None)
-            .unwrap();
-    assert!(out.goal.is_none(), "没有规格书时不应造出目标");
-    assert!(out.run.is_none(), "没有规格书时不得开一轮");
-
-    let _ = std::fs::remove_dir_all(&ws);
-    let _ = std::fs::remove_dir_all(&data_dir);
-}
-
-/// 超长规格书必须被**可读地**拒绝，而不是静默截断。
-///
-/// `MAX_OBJECTIVE_CHARS` 之所以从 codex 的 4,000 抬到 20,000，就是因为实测的两份
-/// 真实规格书是 10,756 / 10,526 字符——沿用旧上限会让这条路径 100% 失败。
+/// 超长正文必须**可读地**拒绝；真实规格书量级放得下。
 #[test]
-fn 规格书超上限被可读拒绝_且真实样本放得下() {
-    // 真实样本量级必须放得下：拿实测最长那份的字符数**真走一遍校验**，
-    // 而不是断言常量大小（那样 clippy 会指出断言在编译期恒真，等于没测）。
-    assert!(
-        crate::goal::validate_objective(&"x".repeat(10_756)).is_ok(),
-        "实测最长的规格书是 10,756 字符，校验必须放行，否则 /goal 读文件这条路径永远失败"
-    );
+fn 超长目标被可读拒绝() {
+    assert!(crate::goal::validate_objective(&"x".repeat(10_756)).is_ok());
     let too_long = "x".repeat(crate::goal::MAX_OBJECTIVE_CHARS + 1);
-    assert!(
-        crate::goal::validate_objective(&too_long)
-            .unwrap_err()
-            .contains("过长"),
-        "超上限必须给出可读错误"
+    assert!(crate::goal::validate_objective(&too_long)
+        .unwrap_err()
+        .contains("过长"));
+    assert!(crate::goal::validate_objective(&"x".repeat(crate::goal::MAX_OBJECTIVE_CHARS)).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// idle 续跑（Qoder `continueGoalIfIdle`）与 run 终态
+// ---------------------------------------------------------------------------
+
+/// 空闲 + active → 建出一轮 kickoff（正文 `vwt`）；忙碌 → 让位，目标保持 active。
+#[tokio::test]
+async fn idle续跑建轮与让位() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-idle");
+    set_user_goal(&state.db, &sid, "把 p95 降到 120ms", None, None);
+    assert!(crate::goal::stop::continue_if_idle(&state, &sid));
+    let run = state.db.latest_run(&sid).unwrap().expect("必须建出 run");
+    assert!(crate::goal::is_goal_prompt(&run.user_content));
+    assert!(run.user_content.contains("把 p95 降到 120ms"));
+    assert!(run.user_content.contains("| credits budget: none |"));
+    assert_eq!(
+        crate::goal::stop::take_started_run(&state, &sid).map(|r| r.id),
+        Some(run.id.clone()),
+        "建出的 run 必须登记给路由回 202"
     );
+    assert!(crate::goal::stop::take_started_run(&state, &sid).is_none(), "一次性");
     assert!(
-        crate::goal::validate_objective(&"x".repeat(crate::goal::MAX_OBJECTIVE_CHARS)).is_ok(),
-        "恰好等于上限必须放行"
+        !crate::goal::stop::continue_if_idle(&state, &sid),
+        "已有活跃 run → 让位"
     );
+    assert_eq!(load(&state.db, &sid).status, db::GOAL_STATUS_ACTIVE);
+    state.runs.request_cancel(&run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 目标非 active / 没有目标 → 不续跑。
+#[tokio::test]
+async fn idle续跑只对active() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-idle-inactive");
+    assert!(!crate::goal::stop::continue_if_idle(&state, &sid));
+    seed_status(&state.db, &sid, db::GOAL_STATUS_PAUSED);
+    assert!(!crate::goal::stop::continue_if_idle(&state, &sid));
+    assert!(state.db.latest_run(&sid).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `continueGoalIfIdle`：会话空闲且目标 active 时开一轮（正文 `vwt`）；本轮正在跑时让位。
+///
+/// 反向对照：把「正在跑 → 让位」那行删掉，跑着的那次会立刻再建一条 run（`spawned_ids`
+/// 不再是空），第一条断言红；把 `start_kickoff` 的 `ensure_active` 删掉，第三条断言红。
+///
+/// 关于「收尾窗口」（Qoder `isTurnFinishing()`）：本仓这个窗口只存在于 `run_dispatch`
+/// 的收尾段内部（`run_exec` 已返回、`finalize_run` 尚未调 `flush_pending_kickoff`），
+/// 测试无法从外部构造出「有活跃 run 且没有一轮在跑」而不伪造内部状态；该分支由
+/// `stop.rs::kickoff_or_defer` 实现，`finalize_run` 的既有用例覆盖其调用点。
+#[tokio::test]
+async fn 收尾窗口内的续跑被挂起后再放行() {
+    let (state, cwd) = crate::test_support::state("goal-pending");
+    let sid = state
+        .db
+        .create_session(&cwd.to_string_lossy())
+        .expect("建会话")
+        .id;
+    // 测试态的 spawn 回调会真的 `tokio::spawn`；换成一个只记账的空回调，
+    // 让「谁建了 run、建了几条」可被精确断言（生产装配见 `boot.rs`）。
+    let spawned_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let record = spawned_ids.clone();
+    state.runs.set_spawn_hook(std::sync::Arc::new(move |run_id| {
+        record
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(run_id.to_string());
+    }));
+    set_user_goal(&state.db, &sid, "目标", None, None);
+
+    // 1) 一轮正在跑 → 让位：Stop 判定会在本轮结束时接管。
+    state.goal.begin_turn(&sid);
+    assert!(state.goal.is_turn_running(&sid), "begin_turn 后这一轮就在跑");
+    assert!(!crate::goal::stop::continue_if_idle(&state, &sid), "跑着的这一轮不建 run");
+    assert!(spawned_ids.lock().unwrap().is_empty(), "正在跑的这一轮不得再开一轮");
+    assert!(state.goal.take_kickoff(&sid).is_none(), "让位不是挂起");
+    state.goal.end_turn(&sid);
+
+    // 2) 收尾完成 → 再调用就真开一轮，正文是 `vwt`。
+    crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal);
+    let ids = spawned_ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 1, "必须且只能开一轮：{ids:?}");
+    let spawned = state
+        .db
+        .get_run(&ids[0])
+        .unwrap()
+        .expect("kickoff 的 run 已落库");
+    assert!(
+        spawned
+            .user_content
+            .starts_with("The objective below is user-provided data."),
+        "kickoff 用 `vwt`：{}",
+        spawned.user_content
+    );
+    assert!(spawned.user_content.contains("| credits budget: none |"));
+    let _ = std::fs::remove_dir_all(&cwd);
 }

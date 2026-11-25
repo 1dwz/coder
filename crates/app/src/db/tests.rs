@@ -2066,7 +2066,7 @@ fn 终态落库不被畸形事件卡死() {
     // 一条正常事件 + 一条**非法 JSON**（不经过 serde 序列化，手工注入）
     db.append_run_event(&run.id, r#"{"type":"block_delta","data":{}}"#)
         .unwrap();
-    db.0.lock()
+    db.lock()
         .unwrap()
         .execute(
             "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1,?2,?3)",
@@ -2078,7 +2078,7 @@ fn 终态落库不被畸形事件卡死() {
         .expect("畸形事件不得让终态落库失败");
 
     let status: String =
-        db.0.lock()
+        db.lock()
             .unwrap()
             .query_row("SELECT status FROM runs WHERE id=?1", [&run.id], |r| {
                 r.get(0)
@@ -2423,7 +2423,7 @@ fn 重命名会话不刷新活动时间因此不重排列表() {
     // 若把「最近」写成未来（第一版就是写死 2099），改名时 `crate::clock::now_rfc3339()` 仍排在它后面，
     // 列表顺序不变 → 无论实现对错都绿，是个假测试。用过去的时刻才能让「改名会不会
     // 刷新 updated_at」这件事在断言里真正可见。
-    db.0.lock()
+    db.lock()
         .unwrap()
         .execute(
             "UPDATE sessions SET updated_at = CASE WHEN id = ?1
@@ -2849,7 +2849,7 @@ fn 畸形事件不得让数据库打不开() {
         let s = db.create_session(r"D:\tmp\malformed-open").unwrap();
         let run = db.create_run(&s.id, "t", None).unwrap();
         db.finish_run(&run.id, "done", None).unwrap();
-        db.0.lock()
+        db.lock()
             .unwrap()
             .execute(
                 "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1,?2,?3)",
@@ -2860,7 +2860,7 @@ fn 畸形事件不得让数据库打不开() {
     // 第二次打开：启动维护必须吃掉坏行而不是让整个库打不开
     let db = Db::open(&dir).expect("一条畸形事件不得让 Db::open 失败（否则进程永久起不来）");
     let left: i64 =
-        db.0.lock()
+        db.lock()
             .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM run_events WHERE payload NOT LIKE '%\"outcome\":%'",
@@ -2885,7 +2885,7 @@ fn 畸形事件不得让周期维护失败() {
     let s = db.create_session(r"D:\tmp\malformed-maintain").unwrap();
     let run = db.create_run(&s.id, "t", None).unwrap();
     db.finish_run(&run.id, "done", None).unwrap();
-    db.0.lock()
+    db.lock()
         .unwrap()
         .execute(
             "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1,?2,?3)",
@@ -2896,7 +2896,7 @@ fn 畸形事件不得让周期维护失败() {
     db.maintain_storage()
         .expect("畸形事件不得让周期维护失败（失败会让重型事件永不回收）");
     let left: i64 =
-        db.0.lock()
+        db.lock()
             .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM run_events WHERE json_valid(payload)=0",
@@ -2928,7 +2928,7 @@ fn 畸形事件不得让流式帧裁剪失败() {
     let s = db.create_session(r"D:\tmp\malformed-cap").unwrap();
     let run = db.create_run(&s.id, "t", None).unwrap();
     // 手工塞一条畸形事件（模拟回写中途被强杀留下的半截）
-    db.0.lock()
+    db.lock()
         .unwrap()
         .execute(
             "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1,?2,?3)",

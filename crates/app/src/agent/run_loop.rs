@@ -18,6 +18,18 @@ pub(super) async fn run_exec(
     user_content: &str,
     sink: &RunSink,
 ) -> Option<String> {
+    let out = run_exec_inner(state, session_id, user_content, sink).await;
+    state.goal.end_turn(session_id);
+    out
+}
+
+/// [\`run_exec\`] 的本体；返回前由包装层清掉本轮起点（配对 \`GoalSlot::begin_turn\`）。
+async fn run_exec_inner(
+    state: &SharedState,
+    session_id: &str,
+    user_content: &str,
+    sink: &RunSink,
+) -> Option<String> {
     let session = match state.db.get_session(session_id) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -30,6 +42,9 @@ pub(super) async fn run_exec(
         }
     };
     let cwd = session.cwd.clone();
+    // 「一次请求」的起点（Qoder \`writtenAt\`）：每次进入本函数（含 Stop 判定 deny 之后的
+    // 续跑轮）重新起算。目标计时在 \`goal::manager::account_wall_clock\` 里累进库列。
+    let (_turn_seq, mut turn_written_at) = state.goal.begin_turn(session_id);
     // 工作区目录不存在 ⇒ 本轮只读（判据唯一实现见 [`crate::workspaces::dir_exists`]）。
     // 任务创建后目录被删、排队中的任务、恢复的旧 run 都在这里兜住：只判创建时不够，
     // 因为这些任务的相对路径基准已经失效，却仍握着写类工具——`write_file` 的
@@ -238,6 +253,72 @@ pub(super) async fn run_exec(
         };
     }
 
+    // Stop 判定（Qoder \`goal-loop-stop\`）：本请求即将以 finish_task / 正文收尾，先问一次目标。
+    //
+    // \`Deny\` = 目标仍 active：把宿主提示作为下一条 user 消息**继续本轮**（Qoder 的
+    // \`retryAsStopHook\`/\`after_hook_continuation\`），不退出 run；\`Allow\` 才真的收尾。
+    //
+    // 提示是宿主文本，不落库（与 \`goal_steer\` / 续写提示同一口径：刷新后不应作为
+    // 「用户说过的话」重放）。本轮时长在 deny 时记进本轮的 wall-clock 起点（Qoder 的
+    // \`writtenAt\` 口径），下次迭代重新起算。
+    macro_rules! stop_check {
+        () => {
+            if crate::goal::stop::has_goal(state, session_id) {
+                let decision = crate::goal::stop::stop_decision(
+                    state,
+                    session_id,
+                    sink,
+                    Some(turn_written_at),
+                );
+                if let Some(text) = decision.injection {
+                    tracing::info!(
+                        run = %sink.run_id(),
+                        kind = decision.continuation_kind,
+                        turns = decision.turns_used,
+                        "目标仍 active：Stop 判定 deny，注入续跑提示继续本轮"
+                    );
+                    messages.push(ChatMessage {
+                        role: "user".into(),
+                        content: Some(text),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        images: Vec::new(),
+                        reasoning: None,
+                    });
+                    msg_ids.push(None);
+                    turn_written_at = std::time::Instant::now(); let _ = turn_written_at;
+                    continue;
+                }
+            }
+        };
+    }
+
+    // 每轮注入 `goal_state` 附件（Qoder `Lmo` → `qne`）：仅当目标 `active`。
+    //
+    // 它是**临时消息**（不落库，msg_ids 记 None）：宿主对「本轮」的事实陈述，刷新后由
+    // 目标行本身重建，不该作为「用户说过的话」出现在历史里。
+    macro_rules! inject_goal_state {
+        () => {
+            if let Ok(Some(goal)) = crate::goal::manager::refresh(&state.db, session_id) {
+                if goal.is_active() {
+                    let text = crate::goal::prompt::goal_state_attachment(
+                        &goal,
+                        &crate::clock::now_rfc3339(),
+                    );
+                    messages.push(ChatMessage {
+                        role: "user".into(),
+                        content: Some(text),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        images: Vec::new(),
+                        reasoning: None,
+                    });
+                    msg_ids.push(None);
+                }
+            }
+        };
+    }
+
     loop {
         // 模型**每个工具轮重新确认**（热切换）：会话级切换是立即写库的
         // （`POST /api/sessions/:id/model`），而历史上它要到下一个 run 才生效——运行中切模型于是
@@ -340,6 +421,14 @@ pub(super) async fn run_exec(
         }
         // 目标预算刚耗尽：让模型知道（收尾这一轮，别开新工作）。临时消息不落库——
         // 它是宿主对**这一轮**的收尾指令，刷新后不该作为「用户说过的话」回放。
+        // 目标 wall-clock：每轮请求前把自上次记账以来走过的秒数累进目标的 `run_seconds`
+        // （Qoder \`wallClockLastAccountedAt\` 的口径；只对 active 目标累加）。
+        {
+            let since = std::mem::replace(&mut turn_written_at, std::time::Instant::now());
+            let _ = crate::goal::manager::account_wall_clock(&state.db, session_id, since);
+        }
+        // 每轮 `goal_state` 附件（Qoder `Lmo`）：位置与补入输入同处轮边界。
+        inject_goal_state!();
         if let Some(steer) = goal_steer.take() {
             messages.push(ChatMessage {
                 role: "user".into(),
@@ -592,6 +681,7 @@ pub(super) async fn run_exec(
                         let absorbed = std::mem::take(&mut carry_blocks);
                         emit_block_persisted(sink, id, &absorbed);
                     }
+                    stop_check!();
                     return Some(text);
                 }
                 continue; // 带着工具结果继续问 LLM
@@ -809,9 +899,11 @@ pub(super) async fn run_exec(
             run = %sink.run_id(),
             "追问后模型仍以正文收尾（未调用 finish_task），按完成结束任务"
         );
+        stop_check!();
         return Some(text);
     }
 
+    // 本函数任一路径返回前清掉本轮起点（配对 \`GoalSlot::begin_turn\`）。
     // 循环内所有退出都是 `return`（无 `break`），故此处不可达；保留一个带原因的收尾
     // 以防未来引入 `break` 时静默停住任务。
     //

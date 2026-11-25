@@ -142,7 +142,14 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             tokens_used INTEGER NOT NULL DEFAULT 0,
             time_used_seconds INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            -- Qoder Goal 协议层（见 `docs/DESIGN-goal-qoder.md` §3）：轮次预算（-1 = 不限）、
+            -- 已用轮次、credits 预算/用量、本段 active 会话已走过但尚未结算的秒数。
+            max_turns INTEGER NOT NULL DEFAULT 20,
+            turns_used INTEGER NOT NULL DEFAULT 0,
+            credits_budget REAL,
+            credits_used REAL NOT NULL DEFAULT 0,
+            run_seconds INTEGER NOT NULL DEFAULT 0
         );
 ",
     )?;

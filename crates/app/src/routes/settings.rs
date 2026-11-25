@@ -48,6 +48,10 @@ pub(in crate::routes) struct SettingsDto {
     /// 单个目标的 token 预算上限（生效值；`0` = 不设上限）。
     #[serde(default)]
     pub(in crate::routes) goal_max_token_budget: i64,
+    /// 新建目标/恢复时默认的轮次预算（生效值；`-1` = 不限；可选值见
+    /// `goal::MAX_TURNS_CHOICES`）。Qoder 设置项 `chatSession.goalMaxTurns`。
+    #[serde(default)]
+    pub(in crate::routes) goal_max_turns: i64,
 }
 
 /// 一个「模型用途」的视图行。
@@ -212,6 +216,7 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         ask_timeout_secs: crate::ask::setting_ask_timeout(&state.db),
         goal_enabled: crate::goal::enabled(&state.db),
         goal_max_token_budget: crate::goal::max_token_budget(&state.db).unwrap_or(0),
+        goal_max_turns: crate::goal::default_max_turns(&state.db),
         // 读失败一律 500：桌面壳路径读不到时回一个空串，等于默默把它改回默认，
         // 而用户明明填过一条——「读不到」不得被陈述成一个事实。
         pake_path: match get(crate::tools::shell_focus::PAKE_PATH_KEY) {
@@ -422,6 +427,10 @@ pub(in crate::routes) struct SettingsPut {
     /// 单个目标的 token 预算上限（`0` = 不设上限；负数按 0 处理）。
     #[serde(default)]
     pub(in crate::routes) goal_max_token_budget: Option<i64>,
+    /// 默认轮次预算。Qoder `setGoalMaxTurns(null)` 恢复默认 20；这里用空/超出
+    /// 可选值集合的值表示「恢复默认」，正整数与 `-1` 原样落库（不重算已有目标）。
+    #[serde(default)]
+    pub(in crate::routes) goal_max_turns: Option<i64>,
 }
 
 pub(in crate::routes) async fn put_settings(
@@ -513,6 +522,17 @@ pub(in crate::routes) async fn put_settings(
             state
                 .db
                 .set_setting(crate::goal::MAX_TOKEN_BUDGET_KEY, &budget)?;
+        }
+        if let Some(turns) = req.goal_max_turns {
+            let turns = if crate::goal::MAX_TURNS_CHOICES.contains(&turns) {
+                turns
+            } else {
+                // Qoder `setGoalMaxTurns(null)` → 默认值；不在可选项里的一律当作 null。
+                crate::db::DEFAULT_GOAL_MAX_TURNS
+            };
+            state
+                .db
+                .set_setting(crate::goal::MAX_TURNS_KEY, &turns.to_string())?;
         }
         Ok(())
     })();

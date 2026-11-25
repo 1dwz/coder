@@ -338,7 +338,7 @@ async fn 连接锁中毒时健康端点必须降级并点名探针失败() {
     assert_eq!(before["db"]["ok"], true, "前置：探针应通过: {before}");
 
     // 毒化：在另一线程持锁后 panic，标准库把该 Mutex 标记为 poisoned。
-    let raw = state.db.0.clone();
+    let raw = state.db.conn.clone();
     let t = std::thread::spawn(move || {
         let _g = raw.lock().unwrap();
         panic!("故意 panic 以毒化连接锁");

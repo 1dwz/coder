@@ -1,7 +1,7 @@
 //! SQLite 持久层：sessions / messages / settings。
 //! 连接包在 std Mutex 中，只做同步小操作，不跨 await 持锁。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
@@ -37,7 +37,8 @@ pub(crate) use self::schema::table_exists;
 // 不重新导出的话 `use self::types::*` 的 glob 不会把 `pub(crate)` 项传到 `crate::db` 之外。
 pub use self::goals::{
     GoalUpdate, SessionGoal, GOAL_STATUS_ACTIVE, GOAL_STATUS_BLOCKED, GOAL_STATUS_BUDGET_LIMITED,
-    GOAL_STATUS_COMPLETE, GOAL_STATUS_PAUSED, GOAL_STATUS_USAGE_LIMITED,
+    GOAL_STATUS_COMPLETE, GOAL_STATUS_PAUSED, GOAL_STATUS_USAGE_LIMITED, DEFAULT_GOAL_MAX_TURNS,
+    UNLIMITED_GOAL_TURNS,
 };
 pub(crate) use self::types::parse_tool_call_ids;
 pub use self::types::InputFull;
@@ -88,13 +89,26 @@ pub(crate) const MESSAGE_STATS_TTL_MS: u128 = 10_000;
 ///
 /// 取值：`0` = 尚未校验（刚起、或校验未及运行），`1` = 通过，`2` = 失败。
 /// 用整数而非 `bool`：需要一个「未知」态与「通过」区分开，前者不应让健康判定变红。
+/// 数据目录的新类型（tuple struct 内的 `pub(crate) name: Type` 形态会让 rustc 报语法错）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DirPath(pub(crate) PathBuf);
 #[derive(Clone)]
-pub struct Db(
-    pub Arc<Mutex<Connection>>,
-    pub(crate) Arc<std::sync::atomic::AtomicU64>,
+pub struct Db {
+    pub conn: Arc<Mutex<Connection>>,
+    pub(crate) changes: Arc<std::sync::atomic::AtomicU64>,
     /// `message_stats` 的 TTL 缓存（见 [`MessageStatsCache`]）。
-    pub(crate) Arc<std::sync::Mutex<MessageStatsCache>>,
-);
+    pub(crate) stats_cache: Arc<std::sync::Mutex<MessageStatsCache>>,
+    /// 数据目录（打开时的那一个）。目标模块的进程级锁按它分键，并行测试互不阻塞。
+    #[allow(dead_code)]
+    pub(crate) dir: DirPath,
+}
+
+impl Db {
+    /// 本库所在的数据目录（见字段文档：只用于进程级锁分键，不作为路径推导入口）。
+    pub(crate) fn data_dir(&self) -> &std::path::Path {
+        self.dir.0.as_path()
+    }
+}
 
 /// 测试专用：完整性读数覆盖值。取值：`-1` = 不覆盖（走实例上的真实读数）、`0` = 强制失败、
 /// `1` = 强制通过、`2` = 强制未知（null）。

@@ -115,7 +115,7 @@ impl Db {
 
     /// 本实例的消息读数缓存单元格。
     pub(crate) fn message_stats_cell(&self) -> &std::sync::Mutex<MessageStatsCache> {
-        &self.2
+        &self.stats_cache
     }
 
     /// 重算 `messages` 表读数并写入缓存（周期维护与启动路径调用）。
@@ -203,7 +203,7 @@ impl Db {
 
     /// 本实例的完整性读数单元格（`Db` 的第二个字段）。维护路径与测试直接用它读写。
     pub(crate) fn integrity_cell(&self) -> &std::sync::atomic::AtomicU64 {
-        &self.1
+        &self.changes
     }
 
     /// 最近一次完整性校验结论：`None` = 尚未校验，`Some(true/false)` = 通过/失败。

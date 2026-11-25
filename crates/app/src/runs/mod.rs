@@ -138,6 +138,10 @@ impl RunManager {
     }
 
     /// 执行入口注册活跃 entry（幂等）：entry 已存在（另一执行者在跑，如重复恢复）→ None。
+    ///
+    /// ⚠️ `active` 按 run id 建键，**不做**会话唯一性检查：同一会话登记两条 entry 时，
+    /// `sink_for_session` / `active_run_for_session`（按会话取第一条）可能指向另一条 run，
+    /// 事件与取消就会送错任务。新增调用点之前先确认「会话此时没有别的活跃 run」。
     /// 成功则返回事件出口 RunSink。
     pub fn ensure_active(&self, run_id: &str, session_id: &str) -> Option<RunSink> {
         let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());

@@ -38,6 +38,9 @@ pub struct AppState {
     /// 而环境变量是**进程级全局**——并行测试会互相把对方的目录改掉，真跑测试时
     /// 快照就可能写进线上数据目录。显式注入后，「写到哪」这件事在构造点就定死了。
     pub data_dir: PathBuf,
+    /// 目标模块的进程内小状态（Qoder `ThreadSession` 的 `pendingGoalKickoff` / `writtenAt`）。
+    /// 见 `goal::state`。测试各装配一个 `SharedState`，因此读数天然按实例隔离。
+    pub goal: crate::goal::state::GoalSlot,
 }
 
 pub type SharedState = Arc<AppState>;

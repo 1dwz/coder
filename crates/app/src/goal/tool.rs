@@ -1,328 +1,340 @@
-//! 目标的三个模型工具：`create_goal` / `update_goal` / `get_goal`。
+//! 目标的三个模型工具：\`get_goal\` / \`create_goal\` / \`update_goal\`（Qoder 的 \`djn\`/\`gjn\`/\`fjn\`）。
 //!
-//! 语义逐条移植自 codex `ext/goal/src/spec.rs` 与 `tool.rs`：
+//! 描述、参数 schema、回执文本**逐字**来自 Qoder CN 0.5.18（原文见
+//! \`docs/DESIGN-goal-qoder.md\` §1.9）。语义：
 //!
-//! - `create_goal` 只应在用户/系统**显式要求**时调用，不从普通任务里推断目标；
-//!   会话已有未完成目标时失败（把「替换」留给用户命令，模型无权顶掉进行中的目标）。
-//! - `update_goal` 只能标记 `complete` / `blocked` / `paused`；恢复与预算/额度状态由
-//!   用户或系统控制。`paused` 必须来自用户的明确要求。
-//! - `get_goal` 无副作用，可并行。
+//! - \`create_goal\`：只在用户/系统**显式要求**时调用；已有未完成目标时失败；
+//!   已有 \`complete\` 目标时**先删再建**（Qoder \`clearGoal({reason:"completed"})\`）。
+//! - \`update_goal\`：只接受 \`complete\` / \`blocked\`。\`blocked\` 只对 active 生效；
+//!   \`complete\` 对任意状态直接改（Qoder \`setGoal({status:"complete"})\`）。
+//!   **恢复不是模型的事**（参数 schema 里根本没有这个取值）。
+//! - \`get_goal\`：只读；没有目标时回 \`No active goal.\`（不是错误）。
 //!
-//! 结果形状（驼峰，与 codex 的 `GoalToolResponse` 一致）：
-//! `{ ok, goal, remainingTokens, completionBudgetReport }`。目标为 `null` 时表示
-//! 当前会话还没有目标（`get_goal` 的正常结果，不是错误）。
+//! 与 Qoder 的差异只有一处（宿主差异）：工具执行后本仓会主动 \`continueGoalIfIdle\`
+//! （Qoder 由 SDK 层在 \`set_goal\` 之后调用）。工具在 run 内执行，此时本 run 正活跃，
+//! 这次调用只会如实落空；真正的续跑由本轮收尾后的 Stop 判定接管。
 
-use crate::db::{self, GoalUpdate, SessionGoal};
+use serde_json::json;
+
+use crate::db::{self, SessionGoal};
+use crate::runs::RunSink;
 use crate::state::SharedState;
+
+use super::manager::{self, Origin};
 
 pub const GET_GOAL_TOOL_NAME: &str = "get_goal";
 pub const CREATE_GOAL_TOOL_NAME: &str = "create_goal";
 pub const UPDATE_GOAL_TOOL_NAME: &str = "update_goal";
 
-/// 三个工具名（装配、分发与测试共用的唯一清单）。
+/// 三个工具名的唯一清单（装配 / 分发 / 测试共用）。
 pub fn tool_names() -> [&'static str; 3] {
-    [
-        GET_GOAL_TOOL_NAME,
-        CREATE_GOAL_TOOL_NAME,
-        UPDATE_GOAL_TOOL_NAME,
-    ]
+    [GET_GOAL_TOOL_NAME, CREATE_GOAL_TOOL_NAME, UPDATE_GOAL_TOOL_NAME]
 }
 
-/// 三个工具的定义（`create` / `update` 的说明逐字移植 codex，含 `blocked` 三轮门槛）。
+const GET_DESCRIPTION: &str =
+    "Retrieve the current active goal, including its objective, status, and turn usage.";
+
+const CREATE_DESCRIPTION: &str = "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks. Set max_turns only when an explicit turn budget is requested. Do NOT call this when a goal already exists — a goal set via /goal is already registered and is surfaced to you in a goal system-reminder. Fails if a non-completed goal already exists.";
+
+const UPDATE_DESCRIPTION: &str = "Update the current goal status. Set to \"complete\" only when the objective is achieved and no required work remains. Set to \"blocked\" only after the same blocking condition has recurred for at least three consecutive goal turns and you cannot make meaningful progress without user input or an external-state change; after a previously blocked goal is resumed, the resumed run starts a fresh blocked audit. Resuming a stopped goal is the user's job — never try to revive it yourself.";
+
+/// 三个工具定义（描述与 schema 逐字来自 Qoder \`cjn\` / \`ljn\` / \`ujn\`）。
 pub fn tool_defs() -> Vec<common::ToolDef> {
     vec![
         common::ToolDef {
             name: GET_GOAL_TOOL_NAME.into(),
-            description:
-                "Get the current goal for this session, including status, budgets, token and \
-                          elapsed-time usage, and remaining token budget."
-                    .into(),
-            parameters: serde_json::json!({
+            description: GET_DESCRIPTION.into(),
+            parameters: json!({
                 "type": "object",
                 "properties": {},
-                "required": []
+                "additionalProperties": false
             }),
         },
         common::ToolDef {
             name: CREATE_GOAL_TOOL_NAME.into(),
-            description: format!(
-                "Create a goal only when explicitly requested by the user or system/developer \
-                 instructions; do not infer goals from ordinary tasks.\n\
-                 Set token_budget only when an explicit token budget is requested. Fails if an \
-                 unfinished goal exists; use {UPDATE_GOAL_TOOL_NAME} only for status."
-            ),
-            parameters: serde_json::json!({
+            description: CREATE_DESCRIPTION.into(),
+            parameters: json!({
                 "type": "object",
                 "properties": {
                     "objective": {
                         "type": "string",
-                        "description": "Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete."
+                        "description": "The objective to achieve."
                     },
-                    "token_budget": {
+                    "max_turns": {
                         "type": "integer",
-                        "description": "Positive token budget for the new goal. Omit unless explicitly requested."
+                        "description": "Optional maximum number of interaction turns for this goal. Omit unless explicitly requested."
                     }
                 },
-                "required": ["objective"]
+                "required": ["objective"],
+                "additionalProperties": false
             }),
         },
         common::ToolDef {
             name: UPDATE_GOAL_TOOL_NAME.into(),
-            description: ("Update the existing goal.\n\
-                 Set status to `paused` only at the user's explicit request to pause this goal, \
-                 never on your own initiative. Ask if unclear; a later resume revokes that \
-                 request. Report the returned status and stop goal work. Budget limits take \
-                 precedence over pausing.\n\
-                 Set status to `complete` only when the objective has actually been achieved and \
-                 no required work remains.\n\
-                 Set status to `blocked` only when the same blocking condition has repeated for \
-                 at least three consecutive goal turns, counting the original/user-triggered \
-                 turn and any automatic continuations, and the agent cannot make meaningful \
-                 progress without user input or an external-state change.\n\
-                 If the user resumes a goal that was previously marked `blocked`, treat the \
-                 resumed run as a fresh blocked audit. If the same blocking condition then \
-                 repeats for at least three consecutive resumed goal turns, set status to \
-                 `blocked` again.\n\
-                 Once the blocked threshold is satisfied, do not keep reporting that you are \
-                 still blocked while leaving the goal active; set status to `blocked`.\n\
-                 Do not use `blocked` merely because the work is hard, slow, uncertain, \
-                 incomplete, or would benefit from clarification.\n\
-                 Do not mark a goal complete merely because its budget is nearly exhausted or \
-                 because you are stopping work.\n\
-                 You cannot use this tool to resume, budget-limit, or usage-limit a goal; those \
-                 status changes are controlled by the user or system.\n\
-                 When marking a budgeted goal achieved with status `complete`, report the final \
-                 token usage from the tool result to the user.")
-                .to_string(),
-            parameters: serde_json::json!({
+            description: UPDATE_DESCRIPTION.into(),
+            parameters: json!({
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": "string",
-                        "enum": ["complete", "blocked", "paused"],
-                        "description": "Required. `paused` requires an explicit user request. Set to `complete` only when the objective is achieved and no required work remains. Set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. After a previously blocked goal is resumed, the resumed run starts a fresh blocked audit."
+                        "enum": ["complete", "blocked"],
+                        "description": "The new status for the goal: \"complete\" to finish it, \"blocked\" when at an impasse per the three-turn rule."
                     }
                 },
-                "required": ["status"]
+                "required": ["status"],
+                "additionalProperties": false
             }),
         },
     ]
 }
 
-/// 执行一个目标工具。
-///
-/// `sink` 用于把状态变化即时推给前端（目标条）并落进事件日志。
+/// 分发一次目标工具调用。返回值直接作为 tool 结果正文（JSON 字符串）。
 pub fn execute(
     state: &SharedState,
     session_id: &str,
-    sink: &crate::runs::RunSink,
-    tool: &str,
+    sink: &RunSink,
+    name: &str,
     args: &serde_json::Value,
-) -> serde_json::Value {
-    // 开关关闭时三个工具**不下发**；模型仍可能幻觉出调用（或旧轮次的调用被重放）。
-    // 这里如实拒绝，而不是让一次「功能已关闭」的操作悄悄改库。
-    if !super::enabled(&state.db) {
-        return error(format!(
-            "目标功能已关闭（设置项 {}）；打开后再试",
-            super::ENABLED_KEY
-        ));
-    }
-    match tool {
-        GET_GOAL_TOOL_NAME => handle_get(state, session_id),
-        CREATE_GOAL_TOOL_NAME => handle_create(state, session_id, sink, args),
-        UPDATE_GOAL_TOOL_NAME => handle_update(state, session_id, sink, args),
-        other => error(format!("未知目标工具: {other}")),
+) -> String {
+    match name {
+        GET_GOAL_TOOL_NAME => get_goal(state, session_id),
+        CREATE_GOAL_TOOL_NAME => create_goal(state, session_id, sink, args),
+        UPDATE_GOAL_TOOL_NAME => update_goal(state, session_id, sink, args),
+        other => format!("未知的目标工具: {other}"),
     }
 }
 
-fn handle_get(state: &SharedState, session_id: &str) -> serde_json::Value {
-    match state.db.session_goal(session_id) {
-        Ok(goal) => response(goal.as_ref(), ReportMode::Omit),
-        Err(e) => error(format!("failed to read goal: {e}")),
+fn get_goal(state: &SharedState, session_id: &str) -> String {
+    match manager::refresh(&state.db, session_id) {
+        Ok(Some(goal)) => json!({
+            "objective": goal.objective,
+            "status": goal.status,
+            "turns_used": goal.turns_used,
+            "max_turns": if goal.is_unlimited_turns() { serde_json::Value::Null } else { json!(goal.max_turns) },
+            "remaining_turns": if goal.is_unlimited_turns() { serde_json::Value::Null } else { json!(goal.remaining_turns()) },
+            "time_used_seconds": goal.time_used_display(),
+        })
+        .to_string(),
+        Ok(None) => "No active goal.".to_string(),
+        Err(e) => format!("Error: failed to read goal: {e}"),
     }
 }
 
-fn handle_create(
+fn create_goal(
     state: &SharedState,
     session_id: &str,
-    sink: &crate::runs::RunSink,
+    sink: &RunSink,
     args: &serde_json::Value,
-) -> serde_json::Value {
+) -> String {
     let objective = args
         .get("objective")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
+        .unwrap_or_default()
         .trim()
         .to_string();
-    if let Err(e) = super::validate_objective(&objective) {
-        return error(e);
+    if objective.is_empty() {
+        return "cannot create a new goal because the objective is empty".to_string();
     }
-    let requested = match args.get("token_budget") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => match v.as_i64() {
-            Some(n) => Some(n),
-            None => return error("token_budget 必须是整数".to_string()),
-        },
-    };
-    let max = super::max_token_budget(&state.db);
-    // 与 codex 同口径：没显式给预算、但设置了上限时，用上限作为默认预算。
-    let token_budget = requested.or(max);
-    if let Err(e) = super::validate_budget(token_budget, max) {
-        return error(e);
-    }
-    match state
-        .db
-        .insert_session_goal(session_id, &objective, token_budget)
-    {
-        Ok(Some(goal)) => {
-            super::emit_updated(sink, Some(&goal));
-            tracing::info!(session = %session_id, goal = %goal.goal_id, "模型新建了目标");
-            response(Some(&goal), ReportMode::Omit)
+    let max_turns = args.get("max_turns").and_then(|v| v.as_i64());
+    if let Ok(Some(existing)) = manager::refresh(&state.db, session_id) {
+        if existing.status != db::GOAL_STATUS_COMPLETE {
+            return "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete".to_string();
         }
-        Ok(None) => error(
-            "cannot create a new goal because this session has an unfinished goal; complete the \
-             existing goal first"
-                .to_string(),
-        ),
-        Err(e) => error(format!("failed to create goal: {e}")),
+        if let Ok(Some(change)) = manager::clear_goal(
+            &state.db,
+            session_id,
+            Origin::new(manager::TRIGGER_CREATE_TOOL, "completed"),
+        ) {
+            super::stop::emit_state_changed(&change, false);
+        }
+        super::emit_updated(sink, None);
+    }
+    let default_turns = manager::default_turns(&state.db);
+    match manager::set_goal(
+        &state.db,
+        session_id,
+        manager::new_goal_input(objective, max_turns, None),
+        default_turns,
+        Origin::new(manager::TRIGGER_CREATE_TOOL, "agent"),
+    ) {
+        Ok(change) => {
+            super::stop::emit_state_changed(&change, false);
+            let goal = match manager::active_after_set(&state.db, session_id) {
+                Ok(Some(g)) => g,
+                Ok(None) => return "cannot create a new goal: goal vanished after write".to_string(),
+                Err(e) => return format!("failed to create goal: {e}"),
+            };
+            super::emit_updated(sink, Some(&goal));
+            json!({
+                "id": goal.goal_id,
+                "objective": goal.objective,
+                "status": goal.status,
+                "turns_used": goal.turns_used,
+                "max_turns": goal.max_turns,
+                "turn_limit_note": if goal.is_unlimited_turns() { "unlimited" } else { "the goal is force-paused automatically once max_turns is reached" },
+                "current_time": crate::clock::now_rfc3339(),
+            })
+            .to_string()
+        }
+        Err(e) => format!("failed to create goal: {e}"),
     }
 }
 
-fn handle_update(
+fn update_goal(
     state: &SharedState,
     session_id: &str,
-    sink: &crate::runs::RunSink,
+    sink: &RunSink,
     args: &serde_json::Value,
-) -> serde_json::Value {
-    let status = match args.get("status").and_then(|v| v.as_str()).unwrap_or("") {
-        "complete" => db::GOAL_STATUS_COMPLETE,
-        "blocked" => db::GOAL_STATUS_BLOCKED,
-        "paused" => db::GOAL_STATUS_PAUSED,
-        _ => {
-            return error(
-                "update_goal can only mark the existing goal complete, blocked, or paused at the \
-                 user's explicit request; resume, budget-limited, and usage-limited status \
-                 changes are controlled by the user or system"
-                    .to_string(),
-            );
-        }
+) -> String {
+    let status = args.get("status").and_then(|v| v.as_str()).unwrap_or_default();
+    let Ok(Some(goal)) = manager::refresh(&state.db, session_id) else {
+        return "Error: No active goal to update.".to_string();
     };
-    // 读库失败不得冒充「没有目标」：同函数末尾的 `update_session_goal` 分支已把
-    // `Err` 与 `Ok(None)` 分开（后者报「no goal」、前者报「failed to update」），
-    // 这一处读取没跟上。压成「no goal」会让模型以为目标不存在，从而**新建一个目标**
-    // 覆盖掉原有进度。
-    let current = match state.db.session_goal(session_id) {
-        Ok(Some(g)) => g,
-        Ok(None) => {
-            return error("cannot update goal because this session has no goal".to_string())
+    if status == db::GOAL_STATUS_BLOCKED {
+        match manager::mark_blocked(
+            &state.db,
+            session_id,
+            Origin::new(manager::TRIGGER_UPDATE_TOOL, "blocked"),
+        ) {
+            Ok(Some(change)) => {
+                super::stop::emit_state_changed(&change, false);
+                if let Some(g) = &change.goal {
+                    super::emit_updated(sink, Some(g));
+                }
+                return json!({
+                    "id": goal.goal_id,
+                    "status": "blocked",
+                    "note": "The goal loop is halted. Report the blocker to the user and stop; the user can revive the goal with /goal resume."
+                })
+                .to_string();
+            }
+            Ok(None) => {
+                return "Error: Goal is not in active state and cannot be marked blocked."
+                    .to_string()
+            }
+            Err(e) => return format!("failed to update goal: {e}"),
         }
-        Err(e) => return error(format!("failed to read goal: {e}")),
-    };
-    match state.db.update_session_goal(
+    }
+    if status != db::GOAL_STATUS_COMPLETE {
+        return "Error: Only \"complete\" or \"blocked\" status is allowed.".to_string();
+    }
+    let change = match manager::set_goal(
+        &state.db,
         session_id,
-        GoalUpdate {
+        manager::SetGoalInput {
             objective: None,
-            status: Some(status.to_string()),
-            token_budget: None,
-            expected_goal_id: Some(current.goal_id),
+            status: Some(db::GOAL_STATUS_COMPLETE.to_string()),
+            max_turns: None,
+            credits_budget: None,
         },
+        manager::default_turns(&state.db),
+        Origin::new(manager::TRIGGER_UPDATE_TOOL, "agent"),
     ) {
-        Ok(Some(goal)) => {
-            super::emit_updated(sink, Some(&goal));
-            tracing::info!(session = %session_id, status = %goal.status, "模型更新了目标状态");
-            response(
-                Some(&goal),
-                if status == db::GOAL_STATUS_COMPLETE {
-                    ReportMode::Include
-                } else {
-                    ReportMode::Omit
-                },
-            )
-        }
-        Ok(None) => error("cannot update goal because this session has no goal".to_string()),
-        Err(e) => error(format!("failed to update goal: {e}")),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReportMode {
-    Include,
-    Omit,
-}
-
-/// 成功回执。`goal` 为 `None` 时是「当前没有目标」（`get_goal` 的正常结果）。
-fn response(goal: Option<&SessionGoal>, report_mode: ReportMode) -> serde_json::Value {
-    let remaining = goal.and_then(SessionGoal::remaining_tokens);
-    let completion_budget_report = match report_mode {
-        ReportMode::Include => goal
-            .filter(|g| g.status == db::GOAL_STATUS_COMPLETE)
-            .and_then(completion_budget_report),
-        ReportMode::Omit => None,
+        Ok(change) => change,
+        Err(e) => return format!("failed to update goal: {e}"),
     };
-    serde_json::json!({
-        "ok": true,
-        "goal": goal.map(goal_json).unwrap_or(serde_json::Value::Null),
-        "remainingTokens": remaining,
-        "completionBudgetReport": completion_budget_report,
-    })
-}
-
-fn goal_json(goal: &SessionGoal) -> serde_json::Value {
-    serde_json::json!({
-        "sessionId": goal.session_id,
-        "goalId": goal.goal_id,
-        "objective": goal.objective,
-        "status": goal.status,
-        "tokenBudget": goal.token_budget,
-        "tokensUsed": goal.tokens_used,
-        "timeUsedSeconds": goal.time_used_seconds,
-        "createdAt": goal.created_at,
-        "updatedAt": goal.updated_at,
-    })
-}
-
-fn completion_budget_report(goal: &SessionGoal) -> Option<String> {
-    if goal.token_budget.is_none() && goal.time_used_seconds <= 0 {
-        return None;
+    super::stop::emit_state_changed(&change, false);
+    if let Some(g) = &change.goal {
+        super::emit_updated(sink, Some(g));
     }
-    Some(
-        "Goal achieved. Report final usage from this tool result's structured goal fields. If \
-         `goal.tokenBudget` is present, include token usage from `goal.tokensUsed` and \
-         `goal.tokenBudget`. If `goal.timeUsedSeconds` is greater than 0, summarize elapsed time \
-         in a concise, human-friendly form appropriate to the response language."
-            .to_string(),
-    )
+    json!({
+        "id": goal.goal_id,
+        "status": "complete",
+        "completion_report": completion_report(&goal),
+    })
+    .to_string()
 }
 
-fn error(message: String) -> serde_json::Value {
-    serde_json::json!({ "ok": false, "error": message })
+/// Qoder \`Jou\`：完成回执里的用量报告指令（逐字）。
+///
+/// 两种形态：有 \`max_turns\` → \`turns used: X of Y\`（\`-1\` 写 \`unlimited\`）；
+/// 没有 → 只写 \`turns used: X\`。\`timeUsedSeconds > 0\` 时追加计时。
+pub fn completion_report(goal: &SessionGoal) -> String {
+    let turns = if goal.is_unlimited_turns() {
+        format!("turns used: {} of unlimited", goal.turns_used)
+    } else {
+        format!("turns used: {} of {}", goal.turns_used, goal.max_turns)
+    };
+    let mut parts = vec![turns];
+    let time = goal.time_used_display();
+    if time > 0 {
+        parts.push(format!("time used: {time} seconds"));
+    }
+    format!("Goal achieved. Report final usage to the user: {}.", parts.join("; "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 三个工具名必须与分发分支一一对应（改名漏一处会变成「未知目标工具」）。
+    /// 描述逐字等于 Qoder 原文（反向对照：改一个字本用例红）。
     #[test]
-    fn 工具名清单与定义一致() {
+    fn 工具描述逐字等于qoder() {
         let defs = tool_defs();
-        let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
-        names.sort();
-        let mut expected: Vec<String> = tool_names().into_iter().map(str::to_string).collect();
-        expected.sort();
-        assert_eq!(names, expected);
+        let get = defs.iter().find(|d| d.name == GET_GOAL_TOOL_NAME).unwrap();
+        assert_eq!(get.description, GET_DESCRIPTION);
+        let create = defs.iter().find(|d| d.name == CREATE_GOAL_TOOL_NAME).unwrap();
+        assert_eq!(create.description, CREATE_DESCRIPTION);
+        assert!(create.description.contains("Fails if a non-completed goal already exists."));
+        let update = defs.iter().find(|d| d.name == UPDATE_GOAL_TOOL_NAME).unwrap();
+        assert_eq!(update.description, UPDATE_DESCRIPTION);
+        assert!(update.description.contains("Recurred") == false);
+        assert!(update.description.contains("at least three consecutive goal turns"));
     }
 
-    /// `update_goal` 的参数 schema 只接受三个状态（`active` 会由模型自己设回来越权）。
+    /// \`update_goal\` 的 enum 只有两个值：\`complete\` / \`blocked\`（Qoder \`ujn\`）。
     #[test]
-    fn 更新工具只允许三个状态() {
+    fn 更新工具只允许完成与阻塞() {
         let def = tool_defs()
             .into_iter()
             .find(|d| d.name == UPDATE_GOAL_TOOL_NAME)
             .expect("update_goal 定义必须在");
         assert_eq!(
             def.parameters["properties"]["status"]["enum"],
-            serde_json::json!(["complete", "blocked", "paused"])
+            json!(["complete", "blocked"])
+        );
+        assert_eq!(def.parameters["additionalProperties"], json!(false));
+    }
+
+    /// \`create_goal\` 的 \`max_turns\` 是可选项，required 只有 objective。
+    #[test]
+    fn 创建工具参数形状() {
+        let def = tool_defs()
+            .into_iter()
+            .find(|d| d.name == CREATE_GOAL_TOOL_NAME)
+            .unwrap();
+        assert_eq!(def.parameters["required"], json!(["objective"]));
+        assert_eq!(def.parameters["properties"]["max_turns"]["type"], json!("integer"));
+    }
+
+    /// 完成报告：有限轮次写 \`of N\`，不限写 \`of unlimited\`，耗时 > 0 才追加。
+    #[test]
+    fn 完成报告原文() {
+        let mut goal = SessionGoal {
+            session_id: "s".into(),
+            goal_id: "g".into(),
+            objective: "o".into(),
+            status: db::GOAL_STATUS_COMPLETE.into(),
+            token_budget: None,
+            tokens_used: 0,
+            time_used_seconds: 12,
+            run_seconds: 0,
+            max_turns: 20,
+            turns_used: 3,
+            credits_budget: None,
+            credits_used: 0.0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            completion_report(&goal),
+            "Goal achieved. Report final usage to the user: turns used: 3 of 20; time used: 12 seconds."
+        );
+        goal.max_turns = db::UNLIMITED_GOAL_TURNS;
+        goal.time_used_seconds = 0;
+        assert_eq!(
+            completion_report(&goal),
+            "Goal achieved. Report final usage to the user: turns used: 3 of unlimited."
         );
     }
 }

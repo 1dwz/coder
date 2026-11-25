@@ -22,7 +22,9 @@ use super::*;
 ///   （向量检索整份移除）；升级改为就地迁移，历史会话保留。
 /// - 6：新增 `session_goals`（`/goal` 持久目标，一行一个会话）。
 /// - 7：删除 `session_messages` 与其三个索引（跨会话投递整份移除；派生表，可重建）。
-const SCHEMA_VERSION: i64 = 7;
+/// - 8：`session_goals` 加 Qoder 协议层字段（轮次预算 / credits / 运行中累计耗时）；
+///   Qoder Goal 引擎整体替代 codex 移植版（见 `docs/DESIGN-goal-qoder.md`）。
+const SCHEMA_VERSION: i64 = 8;
 
 /// 归档旧库副本，返回时间戳。
 ///
@@ -123,7 +125,7 @@ impl Db {
         // 它同时是本仓**唯一**能稳定制造「读库失败」的手段（`health::tests` 与
         // `routes::tests` 各有一条用例靠它；两处注释都写明「用的是生产的 lock() 路径，
         // 没有引入测试专用后门」）。改成自动恢复，那两条降级判据就没有任何用例守了。
-        self.0
+        self.conn
             .lock()
             .map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
     }
@@ -211,11 +213,12 @@ impl Db {
         // 完整性校验（页级结构 + 索引一致性）：`SELECT 1` 探针发现不了断电/部分写造成的页级
         // 损坏，而自迭代构建 + 看门狗重启正是这类中断的高发场景。此处跑一次并把结论缓存，
         // 供健康端点 O(1) 读取（不进每请求路径，代价见 `Db::quick_check`）。
-        let db = Self(
-            Arc::new(Mutex::new(conn)),
-            Arc::new(std::sync::atomic::AtomicU64::new(INTEGRITY_UNKNOWN)),
-            Arc::new(std::sync::Mutex::new(MessageStatsCache::default())),
-        );
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            changes: Arc::new(std::sync::atomic::AtomicU64::new(INTEGRITY_UNKNOWN)),
+            stats_cache: Arc::new(std::sync::Mutex::new(MessageStatsCache::default())),
+            dir: DirPath(data_dir.to_path_buf()),
+        };
         db.quick_check()?;
         Ok(db)
     }
