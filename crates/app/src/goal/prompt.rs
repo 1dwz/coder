@@ -495,24 +495,91 @@ mod tests {
         }
     }
 
-    /// 六份模板逐字等于 Qoder 反编译原文（反向对照：改任何一个字符本用例红）。
+    /// 七份模板与 Qoder 反编译原文**逐字相同**（`docs/goal-templates.json` 是反编译产物，
+    /// 由 `.tmp` 原文导出后入库）。反向对照：改任何一个字符 / 调换两行 → 本用例红。
     #[test]
     fn 模板逐字等于原文() {
-        assert_eq!(
-            CONTINUATION_FULL.len(),
-            3027,
-            "Qoder `N8l` 还原稿的字节长度（改任何一个字符都会红）"
-        );
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/goal-templates.json"))
+                .expect("原文副本必须是合法 JSON");
+        let cases = [
+            ("N8l", CONTINUATION_FULL),
+            ("L8l", GOAL_SET_PROMPT),
+            ("O8l", TURN_LIMIT_PROMPT),
+            ("H8l", CONTINUATION_SPARSE),
+            ("J8l", CONTINUATION_WRAP_UP),
+            ("G8l", OBJECTIVE_UPDATED_PROMPT),
+            ("Olo", PUBLIC_TAIL),
+        ];
+        for (key, ours) in cases {
+            let want = golden[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("原文副本缺少 {key}"));
+            assert_eq!(ours, want, "{key} 与 Qoder 原文不一致");
+        }
         assert!(CONTINUATION_FULL.starts_with(FULL_PREFIX));
-        assert!(!CONTINUATION_FULL.contains("<untried_placeholder_guard_absent>"));
-        assert!(CONTINUATION_WRAP_UP
-            .contains("only {{ remaining_turns }} left before the goal is auto-paused."));
         assert!(OBJECTIVE_UPDATED_PROMPT.starts_with(OBJECTIVE_UPDATED_PREFIX));
         assert!(GOAL_SET_PROMPT.starts_with("A goal has been set."));
-        assert!(GOAL_SET_PROMPT.ends_with(PUBLIC_TAIL));
-        assert!(CONTINUATION_FULL.ends_with(PUBLIC_TAIL));
     }
+    /// 1.9 节其它原文：kickoff 正文（`vwt`）、`goal_state` 附件骨架（`qne`）、resume 前缀。
+    ///
+    /// 反向对照：把 kickoff 的 `| credits budget: ` 段删掉 / 改 `qne` 首句 → 本用例红。
+    #[test]
+    fn 其它模型可见正文与原文一致() {
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/goal-templates.json"))
+                .expect("原文副本必须是合法 JSON");
+        // 键名写成局部量而不是闭包，防止与断言宏里的同名变量互相遮蔽。
+        let s = |k: &str| -> String {
+            golden
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("原文副本缺字符串键 {k}"))
+                .to_string()
+        };
+        let qne_lines = || -> Vec<String> {
+            golden
+                .get("qne_lines")
+                .and_then(|v| v.as_array())
+                .expect("原文副本缺 qne_lines")
+                .iter()
+                .map(|v| v.as_str().expect("qne_lines 必须是字符串数组").to_string())
+                .collect()
+        };
+        assert_eq!(RESUMED_PREFIX, s("resume_prefix"));
 
+        // kickoff（`vwt`）= jqe 头段 + Goal state 尾段，两段都逐字比。
+        let g = goal("目标", -1, 2);
+        let k = kickoff(&g, "T");
+        let head = s("jqe").replace("{{ objective }}", "目标");
+        let tail = s("vwt_tail")
+            .replace("{{turnsUsed}}[{{/maxTurns}}]", "2/unlimited")
+            .replace("{{none|unlimited|N turns — when the limit is reached the goal is force-paused automatically}}", "unlimited")
+            .replace("{{none|N credits — the goal stops with a wrap-up turn when exhausted}}", "none")
+            .replace("{{ISO}}", "T");
+        assert_eq!(k, format!("{head}\n\n{}", tail.trim_end()));
+
+        // `qne`：除 Progress 行外逐行等于原文（Qoder 用 `timeUsedSeconds`，本仓用
+        // `time_used_seconds + 未结算 run_seconds`，见 `goal_state_attachment`）。
+        let qne: Vec<String> = qne_lines();
+        let without_progress: Vec<String> = qne
+            .iter()
+            .filter(|l| !l.is_empty() && !l.starts_with("Progress: "))
+            .map(|l| l.replace("{objective}", "目标"))
+            .collect();
+        let ours: Vec<String> = goal_state_attachment(&g, "T")
+            .lines()
+            .filter(|l| !l.starts_with("Progress: "))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(ours, without_progress, "qne 骨架逐行一致");
+        assert!(goal_state_attachment(&g, "T")
+            .lines()
+            .any(|l| l == "Progress: 2/unlimited turns used | time used: 10s | current time: T."));
+        // 有限轮次且已用满：Progress 追加触顶后缀与 auto-pause 句。
+        assert!(goal_state_attachment(&goal("目标", 5, 5), "T").lines().any(|l| l
+            == "Progress: 5/5 turns used (limit reached — the goal will be auto-paused) | time used: 10s | current time: T. The goal is auto-paused once 5 turns are used; only the user can grant more turns (/goal resume)."));
+    }
     /// cadence 判据（Qoder `Zct`）：0 → turn_limit；1..=3 → wrap_up；turns%5==1 → full；其余 sparse。
     #[test]
     fn cadence判据与qoder一致() {

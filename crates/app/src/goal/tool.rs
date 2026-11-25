@@ -279,7 +279,27 @@ pub fn completion_report(goal: &SessionGoal) -> String {
 mod tests {
     use super::*;
 
-    /// 描述逐字等于 Qoder 原文（反向对照：改一个字本用例红）。
+    /// 三条描述与 Qoder 反编译原文**逐字相同**（`docs/goal-templates.json` 的 `tool_*` 键）。
+    /// 反向对照：改一个字 → 本用例红（下面两条内部一致性断言只是补充）。
+    #[test]
+    fn 工具描述与原文副本逐字一致() {
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/goal-templates.json"))
+                .expect("原文副本必须是合法 JSON");
+        let want = |k: &str| golden.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let defs = tool_defs();
+        let grab = |n: &str| {
+            defs.iter()
+                .find(|d| d.name == n)
+                .map(|d| d.description.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(grab(GET_GOAL_TOOL_NAME), want("tool_get_goal"));
+        assert_eq!(grab(CREATE_GOAL_TOOL_NAME), want("tool_create_goal"));
+        assert_eq!(grab(UPDATE_GOAL_TOOL_NAME), want("tool_update_goal"));
+    }
+
+    /// 描述常量与 `tool_defs()` 下发的一致（反向对照：改一个字本用例红）。
     #[test]
     fn 工具描述逐字等于qoder() {
         let defs = tool_defs();
