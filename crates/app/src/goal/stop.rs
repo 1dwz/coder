@@ -35,12 +35,24 @@ pub enum StopAction {
 }
 
 /// 一次 Stop 判定的完整结果（落进 `goal_stop_decision` 遥测）。
+///
+/// 字段按 Qoder `nRo` 返回的两个东西拆开：`action` / `injection` 是 hook 契约（`decision` /
+/// `modelInjection`），其余是同一个 hook 调 `zme` 留痕时的载荷（`status` / `reason` /
+/// `continuationKind` / 三项计数）。两者不得互相顶替。
 #[derive(Debug, Clone)]
 pub struct StopDecision {
     pub action: StopAction,
-    /// Qoder `reason`：`completed` / `paused` / `<halted status>` / `safety_limit` /
-    /// `active_continue`（allow 分支填 Qoder 的文案）。
+    /// Qoder hook 的 `reason`（原文，也是调用方/模型看到的文案；**不是**遥测的 `goal_stop_reason`）：
+    /// `Goal completed via update_goal tool` / `Goal paused by user` / `Goal halted: <status>` /
+    /// `Goal auto-paused after reaching the hard turn limit (N turns). Use /goal resume to continue.` /
+    /// `Goal still active - model has not called update_goal(status="complete")`。
+    ///
+    /// 本仓没有第二处消费者（hook 返回值由 `action` / `injection` 表达），只做诊断留档。
+    #[allow(dead_code)]
     pub reason: String,
+    /// 遥测 `goal_stop_reason`（Qoder `zme` 的 `reason`）：`completed` / `paused` / `<halted status>` /
+    /// `safety_limit` / `active_continue`——与 [`Self::reason`] 是两个字段，不得混用。
+    pub reason_code: &'static str,
     /// 给下一次请求的 user 文本（仅 `Deny`）。
     pub injection: Option<String>,
     /// `none` / `turn_limit` / `wrap_up` / `full` / `sparse`（Qoder `continuationKind`）。
@@ -48,8 +60,15 @@ pub struct StopDecision {
     pub turns_used: i64,
     pub max_turns: i64,
     pub time_used_seconds: i64,
+    /// Qoder `zme.turnLimitReached`：`jne(turnsUsed, maxTurns)`——**allow 分支也照算**
+    /// （`paused` 写在 `turnsUsed == maxTurns` 时该字段为 `true`）。
     pub turn_limit_reached: bool,
+    /// Qoder `zme.status`：每个分支显式写死的状态字面量（不按既有目标现推——
+    /// complete 分支此刻目标已被删除，现推会得到 `final`）。
+    pub status: &'static str,
     pub goal_id: Option<String>,
+    /// Qoder 只在**有目标**时调 `zme`：无目标分支不发遥测。
+    pub emitted: bool,
 }
 
 /// 读一次目标并在 `Stop` 边界判定（Qoder `nRo` 的逐条对应）。
@@ -91,18 +110,28 @@ fn decide(
         }
     };
     let Some(goal) = goal else {
-        return allow("no_goal", None);
+        // Qoder `nRo`：无目标时直接 `{decision:"allow"}`，**不发** `goal_stop_decision`。
+        return allow(None);
     };
-    let snapshot = |action: StopAction, reason: String, kind: &'static str| StopDecision {
+    // Qoder 在进入状态分支**之前**取一次 `hardTurnLimit()`，之后每个分支都用它。
+    let hard_limit = goal.max_turns;
+    let snapshot = |action: StopAction,
+                    reason: String,
+                    code: &'static str,
+                    kind: &'static str,
+                    status: &'static str| StopDecision {
         action,
         reason,
+        reason_code: code,
         injection: None,
         continuation_kind: kind,
         turns_used: goal.turns_used,
-        max_turns: goal.max_turns,
+        max_turns: hard_limit,
         time_used_seconds: goal.time_used_display(),
-        turn_limit_reached: goal.turns_exhausted(),
+        turn_limit_reached: over_limit(goal.turns_used, hard_limit),
+        status,
         goal_id: Some(goal.goal_id.clone()),
+        emitted: true,
     };
     match goal.status.as_str() {
         GOAL_STATUS_ACTIVE => {}
@@ -118,13 +147,30 @@ fn decide(
             return snapshot(
                 StopAction::Allow,
                 "Goal completed via update_goal tool".to_string(),
+                "completed",
                 "none",
+                "complete",
             );
         }
         crate::db::GOAL_STATUS_PAUSED => {
-            return snapshot(StopAction::Allow, "Goal paused by user".to_string(), "none")
+            return snapshot(
+                StopAction::Allow,
+                "Goal paused by user".to_string(),
+                "paused",
+                "none",
+                "paused",
+            )
         }
-        other => return snapshot(StopAction::Allow, format!("Goal halted: {other}"), "none"),
+        // blocked / usage_limited / budget_limited：遥测 reason 就是状态名本身。
+        other => {
+            return snapshot(
+                StopAction::Allow,
+                format!("Goal halted: {other}"),
+                halted_status(other),
+                "none",
+                halted_status(other),
+            )
+        }
     }
     // active：先计一轮（Qoder `i.recordTurn()`），再判硬上限。
     if let Ok(Some(change)) = manager::record_turn(&state.db, session_id) {
@@ -134,13 +180,13 @@ fn decide(
     }
     let goal = match manager::refresh(&state.db, session_id) {
         Ok(Some(g)) => g,
-        Ok(None) => return allow("no_goal", None),
+        Ok(None) => return allow(None),
         Err(e) => {
             tracing::warn!(session = %session_id, "Stop 判定复读目标失败，按无目标处理: {e:#}");
-            return allow("no_goal", None);
+            return allow(None);
         }
     };
-    if goal.turns_exhausted() {
+    if over_limit(goal.turns_used, hard_limit) {
         // 本请求最后一段耗时先记上（Qoder `pauseForSafetyLimit` 的 wallClockDeltaSeconds）。
         if let Some(start) = written_at {
             let _ = manager::account_wall_clock(&state.db, session_id, start);
@@ -148,23 +194,24 @@ fn decide(
         if let Ok(Some(change)) = manager::pause_for_safety_limit(&state.db, session_id) {
             super::emit_updated(sink, change.goal.as_ref());
         }
-        let paused = manager::refresh(&state.db, session_id)
+        // Qoder：`getGoal() ?? n`——读不到就用触顶前那份快照。
+        let after = manager::refresh(&state.db, session_id)
             .ok()
             .flatten()
             .unwrap_or(goal);
         return StopDecision {
             action: StopAction::Allow,
-            reason: format!(
-                "Goal auto-paused after reaching the hard turn limit ({} turns). Use /goal resume to continue.",
-                paused.max_turns
-            ),
+            reason: format!("Goal auto-paused after reaching the hard turn limit ({hard_limit} turns). Use /goal resume to continue."),
+            reason_code: "safety_limit",
             injection: None,
             continuation_kind: "none",
-            turns_used: paused.turns_used,
-            max_turns: paused.max_turns,
-            time_used_seconds: paused.time_used_display(),
+            turns_used: after.turns_used,
+            max_turns: hard_limit,
+            time_used_seconds: after.time_used_display(),
             turn_limit_reached: true,
-            goal_id: Some(paused.goal_id),
+            status: "paused",
+            goal_id: Some(after.goal_id),
+            emitted: true,
         };
     }
     let (kind, text) = super::turn_prompt(&goal);
@@ -174,27 +221,44 @@ fn decide(
             "Goal still active - model has not called update_goal(status=\"complete\")",
         )
         .to_string(),
+        reason_code: "active_continue",
         injection: Some(text),
         continuation_kind: kind.as_str(),
         turns_used: goal.turns_used,
-        max_turns: goal.max_turns,
+        max_turns: hard_limit,
         time_used_seconds: goal.time_used_display(),
-        turn_limit_reached: goal.turns_exhausted(),
+        turn_limit_reached: over_limit(goal.turns_used, hard_limit),
+        status: "active",
         goal_id: Some(goal.goal_id),
+        emitted: true,
     }
 }
 
-fn allow(reason: &str, goal_id: Option<String>) -> StopDecision {
+/// `blocked` / `usage_limited` / `budget_limited` 的遥测 `reason` 与 `status`：Qoder 两者都填状态名。
+fn halted_status(status: &str) -> &'static str {
+    match status {
+        crate::db::GOAL_STATUS_BLOCKED => "blocked",
+        crate::db::GOAL_STATUS_USAGE_LIMITED => "usage_limited",
+        crate::db::GOAL_STATUS_BUDGET_LIMITED => "budget_limited",
+        _ => "unknown",
+    }
+}
+
+/// Qoder 无目标时的 `{decision:"allow"}`：不带任何目标字段，也不发 `goal_stop_decision`。
+fn allow(goal_id: Option<String>) -> StopDecision {
     StopDecision {
         action: StopAction::Allow,
-        reason: reason.to_string(),
+        reason: String::new(),
+        reason_code: "",
         injection: None,
         continuation_kind: "none",
         turns_used: 0,
         max_turns: 0,
         time_used_seconds: 0,
         turn_limit_reached: false,
+        status: "none",
         goal_id,
+        emitted: false,
     }
 }
 
@@ -206,6 +270,35 @@ pub fn has_goal(state: &SharedState, session_id: &str) -> bool {
     matches!(manager::refresh(&state.db, session_id), Ok(Some(_)))
 }
 
+/// 本次请求开头有没有目标（Qoder hook 上下文里的 `goalActive` / `goalId`，**每次判定只取一次**）。
+///
+/// 与 [`has_goal`] 分开：`complete` 的判定会把目标删掉，收尾后再读就不存在了；
+/// 收尾记录（`done` / `interrupted` 等）要写的是「这次请求跑的时候有没有目标」。
+#[derive(Debug, Clone)]
+pub struct GoalAtStart {
+    pub active: bool,
+    pub status: Option<String>,
+    /// Qoder hook 上下文的 `goalId`（同一请求内只取一次；遥测关联用）。
+    #[allow(dead_code)]
+    pub goal_id: Option<String>,
+}
+
+/// 取一次「请求开头是否在目标模式下」（Qoder `qEo` 的 `goal_active` / `goal_id`）。
+pub fn goal_at_start(state: &SharedState, session_id: &str) -> GoalAtStart {
+    match manager::refresh(&state.db, session_id) {
+        Ok(Some(goal)) => GoalAtStart {
+            active: goal.is_active(),
+            status: Some(goal.status),
+            goal_id: Some(goal.goal_id),
+        },
+        _ => GoalAtStart {
+            active: false,
+            status: None,
+            goal_id: None,
+        },
+    }
+}
+
 /// 目标仍会驱动续跑吗（通知静音等旁路判据；Qoder `isGoalActive` 且轮次未用尽）。
 pub fn will_continue(db: &crate::db::Db, session_id: &str) -> bool {
     match manager::refresh(db, session_id) {
@@ -215,16 +308,21 @@ pub fn will_continue(db: &crate::db::Db, session_id: &str) -> bool {
 }
 
 /// 留痕：`goal_stop_decision` 遥测（Qoder `zme` 的字段逐条对应）。
+///
+/// 无目标分支 Qoder 不发这个事件（`nRo` 直接返回 `{decision:"allow"}`），这里同样不发。
 fn emit_stop_decision(sink: &RunSink, d: &StopDecision) {
+    if !d.emitted {
+        return;
+    }
     let decision = match d.action {
         StopAction::Allow => "allow",
         StopAction::Deny => "deny",
     };
     tracing::info!(
         goal_id = ?d.goal_id,
-        goal_status = ?d.goal_id.as_ref().map(|_| if d.action == StopAction::Deny { "active" } else { "final" }),
+        goal_status = d.status,
         goal_stop_decision = decision,
-        goal_stop_reason = %d.reason,
+        goal_stop_reason = d.reason_code,
         goal_continuation_kind = d.continuation_kind,
         goal_turns_used = d.turns_used,
         goal_max_turns = d.max_turns,
@@ -413,3 +511,8 @@ pub fn kickoff_or_defer(state: &SharedState, session_id: &str, kickoff: Kickoff)
 /// 启动恢复：Qoder 没有重启后自动续跑（见 `docs/DESIGN-goal-qoder.md` §4.5），
 /// 本仓保留同样的结论——只能由 Stop 判定或显式 `/goal resume` 驱动。
 pub fn resume_active_goals(_state: &SharedState) {}
+
+/// 目标轮次是否用尽（Qoder `jne(turnsUsed, maxTurns)`：`maxTurns = -1` 视为无限）。
+fn over_limit(turns_used: i64, max_turns: i64) -> bool {
+    max_turns >= 0 && turns_used >= max_turns
+}

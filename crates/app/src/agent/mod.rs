@@ -105,6 +105,13 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
         tracing::warn!(run = %run_id, "任务已在执行中，跳过重复调度");
         return None;
     };
+    // 请求开头是否在目标模式下（Qoder hook 上下文的 `goalActive` / `goalId`）：注册 entry 后立刻
+    // 取一次。`run_exec` 进入后再取会漏掉「取消先于执行」的收尾，而那条路径同样要计入目标记账
+    // 与 A6 的暂停（Qoder：中止 → `pauseForInterrupt`）。
+    state.goal.note_goal_at_start(
+        &run.session_id,
+        crate::goal::stop::goal_at_start(&state, &run.session_id),
+    );
     // 覆盖「首次读取 pending → cancel_run 落库 → ensure_active 注册」竞态。
     // 此时主动发送一次信号，下面的 finalize 会发 cancelled 事件并释放 entry。
     // 读失败按「没被取消」继续（2026-11-24 加日志）：这里判的是**竞态窗口**——
@@ -133,7 +140,16 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
         // 那会把真实用户输入一起标进去，症状相反：用户自己的话从气泡里消失）。
         let goal_continuation = crate::goal::is_goal_prompt(&run.user_content);
         let kind = if goal_continuation {
-            Some(crate::goal::CONTINUATION_KIND)
+            // 按正文判哪一版宿主提示（Qoder 只打 `isMeta`，模型看到的就是这几段原文）：
+            // `Goal resumed.` 是恢复提示，其余是设置 / 续跑提示。
+            if run
+                .user_content
+                .starts_with(crate::goal::prompt::RESUMED_PREFIX.trim_end())
+            {
+                Some(crate::goal::RESUMED_KIND)
+            } else {
+                Some(crate::goal::CONTINUATION_KIND)
+            }
         } else {
             None
         };

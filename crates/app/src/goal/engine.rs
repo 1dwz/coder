@@ -21,6 +21,17 @@ use crate::state::SharedState;
 use super::manager::{self, Origin};
 use super::stop::Kickoff;
 
+/// 本请求算不算进当前目标（Qoder `qEo` 的 `goal_active` 与 `setGoal` 的 active 守卫）：
+/// 请求**开头**就在目标模式下（hook 上下文的 `goalActive`），且该目标此刻仍 `active`
+/// （不是本轮被 Stop 判定暂停/标完成的那个）。不满足 ⇒ 不记轮次与墙钟。
+fn counts_toward_goal(state: &SharedState, session_id: &str) -> bool {
+    state
+        .goal
+        .goal_at_start(session_id)
+        .is_some_and(|g| g.active)
+        && super::stop::will_continue(&state.db, session_id)
+}
+
 /// 把一轮真实 usage 记到目标头上，返回「本次记账刚好撞上预算」时的收尾提示。
 ///
 /// token 口径沿用本仓既有定义：`输入 - 缓存读 + 输出`（缓存写仍计入——它确实被计费；
@@ -34,6 +45,7 @@ pub fn account_round_usage(
     usage: &TokenUsage,
     sink: &RunSink,
 ) -> Option<String> {
+    let counted = counts_toward_goal(state, session_id);
     let before = match manager::refresh(&state.db, session_id) {
         Ok(Some(g)) => g,
         Ok(None) => return None,
@@ -49,9 +61,25 @@ pub fn account_round_usage(
     if delta <= 0 {
         return None;
     }
+    // 轮次与墙钟（Qoder `recordTurn` + `updateTimeUsed`）与 token 一起结这一轮的账。
+    // 只在本请求计入目标时做：kickoff 那条 run 开头没有目标，它的一笔记账由 Stop 判定做。
+    let elapsed = if counted {
+        state
+            .goal
+            .current_turn_start(session_id)
+            .map(|start| start.elapsed().as_secs() as i64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if counted {
+        if let Ok(Some(change)) = manager::record_turn(&state.db, session_id) {
+            super::emit_updated(sink, change.goal.as_ref());
+        }
+    }
     let updated = match state.db.account_session_goal(
         session_id,
-        /*time_delta_seconds*/ 0,
+        elapsed,
         delta,
         /*credits_delta*/ 0.0,
         Some(&before.goal_id),
@@ -117,9 +145,16 @@ pub async fn after_run(
     sink: &RunSink,
 ) -> bool {
     let _ = elapsed_secs;
+    // Qoder `qEo`：记账以「请求开头是否在目标模式下」（hook 上下文的 `goalActive` / `goalId`）
+    // 为准。开头没有目标、跑着跑着才设上的（kickoff 那条 run）这里**不**记——那条目标的
+    // 第一笔记账由它的 Stop 判定做。
+    let at_start = state.goal.goal_at_start(session_id);
+    state.goal.clear_goal_at_start(session_id);
     let goal = match manager::refresh(&state.db, session_id) {
         Ok(Some(g)) => g,
-        Ok(None) => return false,
+        Ok(None) => {
+            return false;
+        }
         Err(e) => {
             tracing::warn!(session = %session_id, "run 终态读取目标失败，跳过迁移: {e:#}");
             return false;
@@ -127,6 +162,11 @@ pub async fn after_run(
     };
     match run_status {
         "cancelled" => {
+            // Qoder 的中止（`pauseForInterrupt`）只发生在 goal 模式下：请求开头没有目标时，
+            // 这次取消与目标无关，不把「之后才设上的目标」暂停掉。
+            if !at_start.is_some_and(|g| g.active) {
+                return false;
+            }
             if let Ok(Some(change)) = manager::pause_for_interrupt(&state.db, session_id) {
                 super::stop::emit_state_changed(&change, false);
                 super::emit_updated(sink, change.goal.as_ref());
@@ -134,6 +174,9 @@ pub async fn after_run(
             false
         }
         "error" => {
+            if !at_start.is_some_and(|g| g.active) {
+                return false;
+            }
             // Qoder `fEt` 只枚举六个状态；本仓的「额度用尽」由宿主从上游错误直接判定
             // （Qoder 的写入方待验证，见逆向文档 §七 V3）。
             if error_kind == Some("rate_limit") {
@@ -170,7 +213,13 @@ pub async fn after_run(
             }
             false
         }
-        _ => goal.is_active(),
+        // 开头就 `complete` 的目标会被本次 Stop 判定删掉，收尾时已经读不到它；这一类仍算
+        // 「目标在跑」，好让收尾窗口的挂起 kickoff 有机会 flush（Qoder `onTurnSettled` 无条件调用）。
+        _ => {
+            goal.is_active()
+                || at_start
+                    .is_some_and(|g| g.status.as_deref() == Some(crate::db::GOAL_STATUS_COMPLETE))
+        }
     }
 }
 
@@ -181,6 +230,10 @@ pub struct CommandOutcome {
     pub run: Option<crate::db::Run>,
     /// 命令的即时回执（Qoder 斜杠命令的 info 行；`None` = 无回执）。
     pub notice: Option<String>,
+    /// 是否重播回执（Qoder `pFs`）：只有 `clear` / `pause` 走它——在命令自己的 handler 里
+    /// 于 `submit_prompt` 之前 `ui.addItem`，前端据此**必显示**；其余回执由 handler 的返回值决定，
+    /// 命令语义本身不承诺「回执一定显示」。
+    pub replay: bool,
 }
 
 /// 命令失败的两类：用户能自己纠正的（400）与宿主故障（500）。
@@ -222,6 +275,26 @@ fn emit_change(
 /// 执行一条已解析的 `/goal` 命令。
 ///
 /// 回执文案逐字来自 Qoder 斜杠命令（dud / pud / fud / gud / fFs），见逆向文档 §1.9。
+/// 有活跃事件流就把一句话发成 `notice` 事件（前端提示条）；没有就落一条会话提示行。
+pub fn announce(state: &SharedState, session_id: &str, text: &str) {
+    match state.runs.sink_for_session(session_id) {
+        Some(sink) => {
+            let _ = sink.emit(&crate::event::ChatEvent::notice(text.to_string()));
+        }
+        None => {
+            if let Err(e) = state.db.insert_message(
+                session_id,
+                crate::db::NewMessage {
+                    kind: Some(super::NOTICE_KIND),
+                    ..crate::db::NewMessage::user(text)
+                },
+            ) {
+                tracing::warn!(session = %session_id, "目标提示落库失败: {e:#}");
+            }
+        }
+    }
+}
+
 pub fn run_command(
     state: &SharedState,
     session_id: &str,
@@ -240,8 +313,10 @@ pub fn run_command(
                 .map_err(|e| CommandError::internal(format!("读取目标失败: {e}")))?,
             run: None,
             notice: None,
+            replay: false,
         }),
         super::Command::Pause => {
+            // Qoder `fud`：回执 `Goal paused: <objective>`（目标读不到时写 `unknown`），走 `pFs` 重播。
             let Some(change) = manager::pause(
                 db,
                 session_id,
@@ -253,6 +328,7 @@ pub fn run_command(
                     goal: manager::get_goal(db, session_id).ok().flatten(),
                     run: None,
                     notice: Some("No active goal to pause.".to_string()),
+                    replay: true,
                 });
             };
             emit_change(state, session_id, &change, false);
@@ -267,6 +343,7 @@ pub fn run_command(
                         .map(|g| g.objective.as_str())
                         .unwrap_or("unknown")
                 )),
+                replay: true,
             })
         }
         super::Command::Resume => {
@@ -276,6 +353,8 @@ pub fn run_command(
                     super::ENABLED_KEY
                 )));
             }
+            // Qoder `pud` 的逐行对应。原文只认 `paused` / `blocked` 两种可恢复状态：
+            // `usage_limited` / `budget_limited` 也走 `activateAfterResume`，返回 false → 同一个回执。
             let Some(goal) = manager::refresh(db, session_id)
                 .map_err(|e| CommandError::internal(format!("读取目标失败: {e}")))?
             else {
@@ -283,20 +362,24 @@ pub fn run_command(
                     goal: None,
                     run: None,
                     notice: Some("No paused goal to resume.".to_string()),
+                    replay: false,
                 });
             };
+            // 原文用恢复**前**的 turnsUsed / maxTurns 算 `zvt`（`turnsUsed/maxTurns`）。
+            let turns_text = manager::turns_progress_text(&goal);
             if goal.status == crate::db::GOAL_STATUS_ACTIVE {
-                // Qoder \`pud\`：已经是 active 时不再迁移，只提交一次 \`Goal resumed.\` 正文。
+                // 原文：已经是 active 时不再迁移，回执只有 `Goal resumed: <objective>`（不带 Turns），
+                // 仍提交一次 `Goal resumed.` 正文。
                 super::stop::kickoff_now(state, session_id, Kickoff::Resume);
                 return Ok(CommandOutcome {
-                    goal: Some(goal),
+                    goal: Some(goal.clone()),
                     run: started_run(state, session_id),
-                    notice: Some("Goal resumed.".to_string()),
+                    notice: Some(format!("Goal resumed: {}", goal.objective)),
+                    replay: false,
                 });
             }
-            let default_turns = manager::default_turns(db);
-            // \`/goal resume\` 可以覆盖 token 预算（本仓扩展；Qoder 没有 token 预算）。
-            if token_budget.is_some() {
+            // `/goal resume` 可以覆盖 token 预算（本仓扩展；Qoder 没有 token 预算）。
+            let budget_override = if token_budget.is_some() {
                 let budget = filter_budget(token_budget);
                 db.update_session_goal(
                     session_id,
@@ -306,7 +389,11 @@ pub fn run_command(
                     },
                 )
                 .map_err(|e| CommandError::internal(format!("更新预算失败: {e}")))?;
-            }
+                true
+            } else {
+                false
+            };
+            let default_turns = manager::default_turns(db);
             let Some((change, extended)) = manager::activate_after_resume(
                 db,
                 session_id,
@@ -316,31 +403,36 @@ pub fn run_command(
             )
             .map_err(|e| CommandError::internal(format!("恢复目标失败: {e}")))?
             else {
-                // Qoder \`activateAfterResume\` 只认 paused/blocked：其它状态（含
-                // usage_limited / budget_limited）一律视为「没有可恢复的目标」。
                 return Ok(CommandOutcome {
                     goal: manager::get_goal(db, session_id).ok().flatten(),
                     run: None,
                     notice: Some("No paused goal to resume.".to_string()),
+                    replay: false,
                 });
             };
             emit_change(state, session_id, &change, extended);
-            // 预算若仍不够（用户把预算调到了已用量），恢复要落回 budget_limited。
-            let goal = manager::active_after_set(db, session_id)
-                .map_err(|e| CommandError::internal(format!("读取目标失败: {e}")))?;
-            super::stop::kickoff_now(state, session_id, Kickoff::Resume);
+            // 本仓在迁移之后还有一道「预算仍不够」的复核（Qoder 没有 token 预算）：落回
+            // budget_limited 时回执按原文的「没有可恢复的目标」——迁移没有真正生效。
+            let goal = if budget_override {
+                manager::active_after_set(db, session_id)
+                    .map_err(|e| CommandError::internal(format!("读取目标失败: {e}")))?
+            } else {
+                change.goal.clone()
+            };
+            if goal.as_ref().is_some_and(|g| g.is_active()) {
+                super::stop::kickoff_now(state, session_id, Kickoff::Resume);
+            }
             let notice = match &goal {
-                Some(g) if g.is_active() => format!(
-                    "Goal resumed: {} | Turns: {}",
-                    g.objective,
-                    super::manager::turns_progress_text(g)
-                ),
+                Some(g) if g.is_active() => {
+                    format!("Goal resumed: {} | Turns: {turns_text}", g.objective)
+                }
                 _ => "No paused goal to resume.".to_string(),
             };
             Ok(CommandOutcome {
                 goal,
                 run: started_run(state, session_id),
                 notice: Some(notice),
+                replay: false,
             })
         }
         super::Command::Clear => {
@@ -360,12 +452,14 @@ pub fn run_command(
                         goal: None,
                         run: None,
                         notice: Some("Goal cleared.".to_string()),
+                        replay: true,
                     })
                 }
                 None => Ok(CommandOutcome {
                     goal: None,
                     run: None,
                     notice: Some("No active goal to clear.".to_string()),
+                    replay: true,
                 }),
             }
         }
@@ -376,30 +470,15 @@ pub fn run_command(
             objective,
             max_turns,
         } => set_goal_and_start(state, session_id, &objective, max_turns, token_budget, true),
-        super::Command::SetFromFile => {
-            let cwd = match db.get_session(session_id) {
-                Ok(Some(s)) => s.cwd,
-                Ok(None) => return Err(CommandError::invalid(format!("会话不存在: {session_id}"))),
-                Err(e) => return Err(CommandError::internal(format!("读取会话失败: {e}"))),
-            };
-            match super::read_goal_file(&cwd) {
-                Some((objective, path)) => {
-                    tracing::info!(
-                        session = %session_id,
-                        file = %path.display(),
-                        chars = objective.chars().count(),
-                        "裸 /goal 读到工作区规格书，按它设置目标"
-                    );
-                    set_goal_and_start(state, session_id, &objective, None, token_budget, true)
-                }
-                None => Ok(CommandOutcome {
-                    goal: manager::get_goal(db, session_id)
-                        .map_err(|e| CommandError::internal(format!("读取目标失败: {e}")))?,
-                    run: None,
-                    notice: None,
-                }),
-            }
-        }
+        // Qoder `mFs.action`：`/goal` 不带参数（或只有空白）走 `fFs`——**查看状态**，
+        // 从不创建目标（原文没有「裸命令读规格书开跑」这条路；那是本仓此前的扩展）。
+        super::Command::SetFromFile => Ok(CommandOutcome {
+            goal: manager::get_goal(db, session_id)
+                .map_err(|e| CommandError::internal(format!("读取目标失败: {e}")))?,
+            run: None,
+            notice: None,
+            replay: false,
+        }),
     }
 }
 
@@ -515,5 +594,6 @@ pub fn set_goal_and_start(
         goal: Some(goal),
         run: spawned,
         notice: Some(notice),
+        replay: false,
     })
 }

@@ -102,11 +102,10 @@ pub(in crate::routes) async fn chat(
     // （用户消息就是目标正文）；纯状态命令**不**创建任务，明确指路到目标端点。
     if let Some(command) = crate::goal::parse_command(&req.content) {
         return match command {
-            // 目标设置（含 \`--turns\`）与裸 \`/goal\` 都交给 \`run_command\`：首轮正文版本、
-            // 回执与「有没有规格书」只有它知道（与 \`routes::goal\` 同一落点）。
-            crate::goal::Command::Set { .. }
-            | crate::goal::Command::SetWithTurns { .. }
-            | crate::goal::Command::SetFromFile => {
+            // 目标设置（含 \`--turns\`）交给 \`run_command\`：首轮正文版本与回执只有它知道
+            // （与 \`routes::goal\` 同一落点）。裸 \`/goal\` 是**查看**（Qoder \`fFs\`），
+            // 不创建任务，与 pause/resume 等状态命令一样指路到目标端点。
+            crate::goal::Command::Set { .. } | crate::goal::Command::SetWithTurns { .. } => {
                 match crate::goal::engine::run_command(&state, &req.session_id, command, None) {
                     Ok(outcome) => match outcome.run {
                         Some(run) => (StatusCode::ACCEPTED, Json(run)).into_response(),

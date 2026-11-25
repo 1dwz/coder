@@ -164,6 +164,15 @@ pub enum ChatEvent {
     GoalUpdated {
         goal: serde_json::Value,
     },
+    /// 一条**用户可见的状态提示**（Qoder 斜杠命令 / 中断的 `ui.addItem({type:"info"})` 行）。
+    ///
+    /// 只在「命令没有别的通道说这句话」时发：`/goal clear|pause`（Qoder `pFs` 重播）、
+    /// 点停止触发的 `Goal paused: …`。`/goal set|resume|status` 的回执走命令响应或提交的正文，
+    /// 与 Qoder 一样不再额外发一条。不进入 LLM 上下文，也不落库；没有活跃事件流时改写成
+    /// 一条 `kind = "goal_notice"` 的会话提示行（同样不在 LLM 上下文里，刷新后仍在）。
+    Notice {
+        text: String,
+    },
     Done {
         text: String,
     },
@@ -191,6 +200,11 @@ impl ChatEvent {
         Self::Error {
             message: message.into(),
         }
+    }
+
+    /// 一条用户可见的状态提示（见 [`ChatEvent::Notice`]）。
+    pub fn notice(text: impl Into<String>) -> Self {
+        Self::Notice { text: text.into() }
     }
 }
 

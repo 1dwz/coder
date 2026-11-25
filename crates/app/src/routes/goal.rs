@@ -76,12 +76,21 @@ pub(in crate::routes) async fn goal_command(
     };
     match crate::goal::engine::run_command(&state, &id, command, req.token_budget) {
         Ok(outcome) => {
+            // Qoder `pFs`：`clear` / `pause` 的 info 行跟着命令自己的 handler 一起落到会话里
+            // （重播、必显示），不依赖前端怎么解读响应体。
+            if outcome.replay {
+                if let Some(text) = &outcome.notice {
+                    crate::goal::engine::announce(&state, &id, text);
+                }
+            }
             let created = outcome.run.is_some();
             // `notice`：Qoder 斜杠命令的立即回执（`Goal set: …` / `Goal paused: …`）。
+            // `replay`：Qoder `pFs` 重播（只有 clear / pause 走它），前端据此决定提示的呈现。
             let body = serde_json::json!({
                 "goal": outcome.goal,
                 "run": outcome.run,
                 "notice": outcome.notice,
+                "replay": outcome.replay,
             });
             if created {
                 (StatusCode::ACCEPTED, Json(body)).into_response()

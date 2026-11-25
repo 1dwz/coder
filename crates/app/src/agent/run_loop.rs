@@ -45,6 +45,9 @@ async fn run_exec_inner(
     // 「一次请求」的起点（Qoder \`writtenAt\`）：每次进入本函数（含 Stop 判定 deny 之后的
     // 续跑轮）重新起算。目标计时在 \`goal::manager::account_wall_clock\` 里累进库列。
     let (_turn_seq, mut turn_written_at) = state.goal.begin_turn(session_id);
+    // 请求开头是否在目标模式下（Qoder hook 上下文的 `goalActive` / `goalId`）在
+    // `spawn_run` 注册活跃位时已经取过——这里**不**再取：覆盖它会把「取消先于执行」
+    // 那条路径的取值换成执行时的（那时 Stop 判定可能已把 complete 的目标删掉）。
     // 工作区目录不存在 ⇒ 本轮只读（判据唯一实现见 [`crate::workspaces::dir_exists`]）。
     // 任务创建后目录被删、排队中的任务、恢复的旧 run 都在这里兜住：只判创建时不够，
     // 因为这些任务的相对路径基准已经失效，却仍握着写类工具——`write_file` 的

@@ -632,6 +632,37 @@ pub(super) async fn cancel_run(
     State(state): State<SharedState>,
     AxumPath(run_id): AxumPath<String>,
 ) -> Response {
+    // 用户点停止 = 暂停目标（Qoder `cancelOngoingRequest`：`isGoalActive && pauseForInterrupt(...)`），
+    // 提示 `Goal paused: <objective>. Use /goal resume to continue.`（原文）。
+    //
+    // `pauseForInterrupt` 只从 `active` 迁，重复点停止不会把 `paused` 改成别的；目标本已
+    // 不在 `active`（或本 run 不在目标下）时它返回 false，这里什么都不发——与原文同一个守卫。
+    if let Some(run) = state.db.get_run(&run_id).ok().flatten() {
+        let in_goal_mode = state
+            .goal
+            .goal_at_start(&run.session_id)
+            .is_some_and(|g| g.active);
+        if in_goal_mode {
+            if let Ok(Some(change)) =
+                crate::goal::manager::pause_for_interrupt(&state.db, &run.session_id)
+            {
+                crate::goal::stop::emit_state_changed(&change, false);
+                let objective = change
+                    .goal
+                    .as_ref()
+                    .map(|g| g.objective.as_str())
+                    .unwrap_or("unknown");
+                if let Some(sink) = state.runs.sink_for_session(&run.session_id) {
+                    crate::goal::emit_updated(&sink, change.goal.as_ref());
+                }
+                crate::goal::engine::announce(
+                    &state,
+                    &run.session_id,
+                    &format!("Goal paused: {objective}. Use /goal resume to continue."),
+                );
+            }
+        }
+    }
     state.runs.request_cancel(&run_id);
     StatusCode::NO_CONTENT.into_response()
 }

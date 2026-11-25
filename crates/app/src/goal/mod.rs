@@ -52,52 +52,18 @@ pub const ENABLED_KEY: &str = "goal_enabled";
 pub const MAX_TOKEN_BUDGET_KEY: &str = "goal_max_token_budget";
 /// 目标正文的字符上限。
 ///
-/// codex 是 4,000（那是「一句话目标」的量级）。本仓支持 `/goal` 直接吃工作区里的
-/// 规格书文件（`GOAL_FILES`），实测两份真实规格书分别是 10,756 / 10,526 字符——
-/// 沿用 4,000 会让「读文件」这条路径 100% 被拒。取 20,000：约为最长真实样本的 1.9 倍。
+/// Qoder 原文不设字数上限（`hNn` 只要求非空白）；本仓保留这道护栏只为挡住粘贴整份
+/// 日志这类误操作。实测两份长程规格书（10,756 / 10,526 字符）必须放得下，取 20,000。
 pub const MAX_OBJECTIVE_CHARS: usize = 20_000;
-
-/// `/goal`（无参数）时按顺序查找的工作区规格书文件（相对会话 cwd）。
-///
-/// 与 `identity::SYSTEM_FILE` ⇒ `PI_SYSTEM_FILE` 同一层叠约定：`.coder/` 优先，
-/// `.pi/` 是兼容层。操作者已在多个工作区手写 `.pi/goal.md`（元信息 + 基线 + 预算 +
-/// 验收闸门），那份格式本身就是长程任务规格书。
-pub const GOAL_FILES: &[&str] = &[".coder/goal.md", ".pi/goal.md"];
-
-/// 在会话 cwd 下按 [`GOAL_FILES`] 顺序找第一份可读的规格书。
-///
-/// 读不到（不存在 / 读失败 / 非文本）返回 `None`——**绝不阻塞**，与
-/// `identity::read_text` 同一口径：读失败只告警。
-/// 编码复用 `encoding::decode_file_bytes`（GBK / UTF-16 自动归一）。
-pub fn read_goal_file(cwd: &str) -> Option<(String, std::path::PathBuf)> {
-    use std::path::Path;
-    for rel in GOAL_FILES {
-        let path = Path::new(cwd).join(rel);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), "读取目标规格书失败，已跳过: {e}");
-                continue;
-            }
-        };
-        if crate::text::looks_binary(&bytes) {
-            tracing::warn!(path = %path.display(), "目标规格书看起来是二进制，已跳过");
-            continue;
-        }
-        let decoded = crate::encoding::decode_file_bytes(&bytes);
-        let text = decoded.text.trim().to_string();
-        if text.is_empty() {
-            tracing::warn!(path = %path.display(), "目标规格书是空文件，已跳过");
-            continue;
-        }
-        return Some((text, path));
-    }
-    None
-}
 
 /// `messages.kind`：宿主的自动续跑提示（不是用户说的话）。
 pub const CONTINUATION_KIND: &str = "goal_continuation";
+/// `messages.kind`：`/goal resume` 提交的 `Goal resumed. …` 正文（Qoder UI 把它标成信息条
+/// 「Goal resumed: …」；本仓用独立 kind 让前端标成「目标恢复」而不是「目标续跑」）。
+pub const RESUMED_KIND: &str = "goal_resumed";
+/// `messages.kind`：宿主的一句状态提示（Qoder `ui.addItem({type:"info"})` 行，如
+/// `Goal paused: … Use /goal resume to continue.`）。只在没有活跃事件流可发时落成消息行。
+pub const NOTICE_KIND: &str = "goal_notice";
 /// `messages.kind`：用户运行中改写目标时注入的 steering 提示（宿主生成的指令文本，
 /// 不是用户气泡；codex 走隐藏通道，本仓让它可见但折叠）。
 pub const OBJECTIVE_KIND: &str = "goal_objective";
@@ -115,10 +81,11 @@ pub enum Command {
     Clear,
     /// 设置/替换目标并开一轮。
     Set { objective: String },
-    /// 裸 `/goal`（无参数）：工作区里有规格书就按它开跑，没有就退化成 [`Command::View`]。
+    /// 裸 `/goal`（无参数）：Qoder `mFs.action` 里 `arg` 为空时走 `fFs`——只**查看**当前目标
+    /// （`**Goal:** … / **Status:** … / **Turns:** … / **Time:** …`），从不创建目标。
     ///
-    /// 与 `View` 分开而不是让 `View` 自己分支：`/goal view` 是**显式**要求查看，
-    /// 任何时候都不该启动任务——把「看目标」变成「跑一轮」是最糟的误触。
+    /// 与 [`Command::Status`] 分开只是保留两种入口的语义标签（`/goal` 与 `/goal status`）；
+    /// 两者执行同一件事。
     SetFromFile,
     /// `/goal status`：Qoder 斜杠命令的显式子命令（与裸 `/goal` 同义：只显示状态、不启动任务）。
     Status,
@@ -253,8 +220,8 @@ pub fn validate_budget(value: Option<i64>, max: Option<i64>) -> Result<(), Strin
 /// 命令词**逐字匹配且大小写敏感**（与 codex 的斜杠命令一致）：`/goal Pause` 是一个
 /// 目标正文而不是命令——否则用户无法把一个恰好以命令词开头的目标写出来。
 ///
-/// 裸 `/goal` 解析成 [`Command::SetFromFile`]：**是否真的有规格书由执行侧判**
-/// （它才知道会话 cwd）。解析层不碰文件系统——那样单测就没法在纯文本上跑。
+/// 裸 `/goal` 解析成 [`Command::SetFromFile`]（执行侧与 `/goal status` 同义：查看目标）。
+/// 解析层不碰文件系统——否则单测就没法在纯文本上跑。
 pub fn parse_command(content: &str) -> Option<Command> {
     let text = content.trim_start();
     let rest = text.strip_prefix("/goal")?;

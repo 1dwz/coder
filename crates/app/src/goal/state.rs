@@ -24,6 +24,10 @@ struct Inner {
     active_turn: HashMap<String, TurnKey>,
     /// 最近一次 kickoff 建出的 run（`routes::goal` 读一次即清，见 [`super::stop::take_started_run`]）。
     started_run: HashMap<String, String>,
+    /// 请求开头是否在目标模式下（Qoder hook 上下文的 `goalActive` / `goalId`），
+    /// 每轮 `begin_turn` 覆盖一次。run 终态收尾与 `after_run` 用它——不能现读：
+    /// `complete` 的 Stop 判定会把目标删掉，现读就会把「在目标下跑完」的 run 记成普通 run。
+    goal_at_start: HashMap<String, super::stop::GoalAtStart>,
 }
 
 /// 目标槽（可克隆的句柄）。
@@ -82,6 +86,23 @@ impl GoalSlot {
         (seq, now)
     }
 
+    /// 记下本轮开头看到的目标（`run_exec` 取得 run 之后立刻调用，先于任何目标迁移）。
+    pub fn note_goal_at_start(&self, session_id: &str, at_start: super::stop::GoalAtStart) {
+        self.lock()
+            .goal_at_start
+            .insert(session_id.to_string(), at_start);
+    }
+
+    /// 取本轮开头看到的目标（没有记录 = 无目标）。
+    pub fn goal_at_start(&self, session_id: &str) -> Option<super::stop::GoalAtStart> {
+        self.lock().goal_at_start.get(session_id).cloned()
+    }
+
+    /// 收尾用毕即清：下一条请求重新取。
+    pub fn clear_goal_at_start(&self, session_id: &str) {
+        self.lock().goal_at_start.remove(session_id);
+    }
+
     /// 请求结束（`run_exec` 任一路径 `return` 前）：清掉本轮的起点。
     ///
     /// 保留 `turn_seq`（单调查询不到 2^64 次，无需回收），只删不再需要的 `written_at`。
@@ -115,6 +136,13 @@ impl GoalSlot {
             .started_run
             .remove(session_id)
             .map(|id| super::stop::StartedRun { id })
+    }
+
+    /// 当前请求（同一 run 内最近一次 `begin_turn`）的起点。
+    pub fn current_turn_start(&self, session_id: &str) -> Option<Instant> {
+        let inner = self.lock();
+        let (sid, seq) = inner.active_turn.get(session_id)?;
+        inner.written_at.get(&turn_key(sid, *seq)).copied()
     }
 }
 
