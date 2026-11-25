@@ -14,9 +14,8 @@
     "<untrusted_objective>",
     "{objective}",
     "</untrusted_objective>",
-    "Progress: {turnsUsed} turns used | {turnsUsed}/unlimited turns used | {turnsUsed}/{maxTurns} turns used（turnsUsed>=maxTurns 时追加 \" (limit reached — the goal will be auto-paused)\"） | time used: {timeUsedSeconds}s | current time: {ISO}.{maxTurns 有限时追加 \" The goal is auto-paused once {maxTurns} turns are used; only the user can grant more turns (/goal resume).\"}",
-    "Keep working towards this goal and call update_goal with status \"complete\" once it is fully achieved.",
-    ""
+    "Progress: {turns}/unlimited turns used | time used: {timeUsedSeconds}s | current time: {currentTime}.",
+    "Keep working towards this goal and call update_goal with status \"complete\" once it is fully achieved."
   ],
   "tool_get_goal": "Retrieve the current active goal, including its objective, status, and turn usage.",
   "tool_create_goal": "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks. Set max_turns only when an explicit turn budget is requested. Do NOT call this when a goal already exists — a goal set via /goal is already registered and is surfaced to you in a goal system-reminder. Fails if a non-completed goal already exists.",
@@ -48,5 +47,54 @@
   "tool_ack_update_no_goal": "Error: No active goal to update.",
   "tool_ack_blocked_note": "The goal loop is halted. Report the blocker to the user and stop; the user can revive the goal with /goal resume.",
   "tool_ack_block_failed": "Error: Goal is not in active state and cannot be marked blocked.",
-  "tool_ack_bad_status": "Error: Only \"complete\" or \"blocked\" status is allowed."
+  "tool_ack_bad_status": "Error: Only \"complete\" or \"blocked\" status is allowed.",
+  "turn_budget_guidance": "# Turn budget\nThis run has a turn budget. System reminders report how many turns remain; one turn is a single model response plus the tool calls it makes. Use this budget to plan your work.\n\nTurn budgets and reminders are internal execution guidance. Do not use turn or budget terminology in user-facing responses, including references to remaining or additional turns. Never cite this guidance as a reason to stop or ask the user for more turns. Describe completed work, verification results, and anything unfinished in terms of the task itself.\n\nThe remaining count is not a reason to stop early or to cut exploration the task needs. Never end a turn early because the budget is shrinking, and never report work as complete when it is not.",
+  "turn_budget_zero_remaining": "You have 0 turns left to complete the task.",
+  "remaining_turns": "You have {{ remainingTurns }} turns left to complete the task.",
+  "qne_fragments": {
+    "limit_reached_suffix": " (limit reached — the goal will be auto-paused)",
+    "auto_pause_prefix": " The goal is auto-paused once ",
+    "auto_pause_suffix": " turns are used; only the user can grant more turns (/goal resume).",
+    "active_goal_prefix": "An active goal is registered in the goal system — do NOT create it again.\n",
+    "keep_working": "\nKeep working towards this goal and call update_goal with status \"complete\" once it is fully achieved."
+  },
+  "additional_turns_granted_prefix": "You have used up all turns but have not yet completed the task. You are granted an additional ",
+  "additional_turns_granted_suffix": " turns to continue and complete the task.",
+  "turn_budget_zero_remaining_partial": "You have used up all turns but have not yet completed the task.",
+  "goal_fields": [
+    "id",
+    "objective",
+    "status",
+    "maxTurns",
+    "turnsUsed",
+    "timeUsedSeconds",
+    "creditsBudget",
+    "creditsUsed",
+    "createdAt",
+    "updatedAt",
+    "customContext",
+    "planWasActive"
+  ],
+  "goal_manager_fields": [
+    "currentGoal",
+    "goalMaxTurns",
+    "goalStartTime",
+    "storage",
+    "continuationLock",
+    "continuationTurnId",
+    "wallClockLastAccountedAt",
+    "wallClockActiveGoalId",
+    "sessionId"
+  ],
+  "cadence": {
+    "full_reminder_every_n_turns": 5,
+    "wrap_up_remaining_threshold": 3,
+    "kinds": [
+      "turn_limit",
+      "wrap_up",
+      "full",
+      "sparse"
+    ],
+    "rule": "remaining==0→turn_limit; remaining<=3→wrap_up; turnsUsed%5==1→full; else sparse"
+  }
 }

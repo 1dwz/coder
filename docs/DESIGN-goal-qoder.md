@@ -338,7 +338,8 @@ You have used up all turns but have not yet completed the task. You are granted 
 ```
 
 
-### 1.11 主进程与渲染层（`app.asar` 的 `out/main` / `out/renderer`，2026-11-26 实测）
+
+### 1.12 主进程与渲染层（`app.asar` 的 `out/main` / `out/renderer`，2026-11-26 实测）
 
 反编译范围扩展到 `resources/app.asar` 的 `out/main/electronMain.js`（12.2 MB）与 `out/renderer/assets/*.js`。
 结论：**Goal 的状态机与全部模型可见文本都在 worker 里**；宿主侧只有胶水与一个设置项。原文如下（字符串为明文，未混淆）。
@@ -360,6 +361,33 @@ You have used up all turns but have not yet completed the task. You are granted 
 **用户中断 → 暂停目标：本版反编译的宿主代码里找不到直接调用。** `pauseForInterrupt` 在全仓 50 个 un­packed JS 文件与
 `out/` 全部产物中都检索不到；`user_interrupt` 的唯一用途是后台任务挂起的 reason。本仓「点停止 = 暂停目标」
 （§4.4）仍按 worker 侧 `pauseForInterrupt` 的语义实现，但**它的宿主触发点在本版里属待验证**（V7）。
+### 1.14 Turn budget 系统提醒（`_ct` 模块；逐字原文）
+
+由 `Yfo({model, purpose, isSubagent, maxTurns})` 产出的**轮次预算**提醒。与 Goal 是两套独立的东西：Goal 的轮次由 Stop hook 的 `recordTurn` 计（§三/§四），这里走 agent loop 的 turn budget。
+
+```text
+Yfo: isSubagent || purpose !== "main"          → undefined（不注入）
+     VCi(model) = null（无 dynamic_turn_budget 配置） → undefined（不注入）
+     t = Jfo(limits, maxTurns)
+     t → turn => { if (turn === 0)            → [Zne(turn_budget_guidance)]      // 每 run 第一轮
+                   snap = t.getSnapshot(turn)  // 预算档位表：下一个严格大于 turn 的档位
+                   if (snap.exhausted)         → [Wne(turn_budget_exhausted)]    // 没有更大档位
+                   else → [snap.additionalTurns ? Xne(additional_turns) : 无,     // 刚跨过上一档
+                            Kne(remaining_turns)]                                 // 距下一档还有多少轮
+                 }
+```
+
+`Jfo(limits, maxTurns)`（`limits` 来自服务端 feature gate `dynamic_turn_budget`，缺省档位表 `CTc = [24,48,96,192,384]`）：`t = min(limits[last], maxTurns ?? ∞)`，`i = [...limits.filter(x < t), t]`；`getSnapshot(turn)` 取首个 `x > turn`，没有则 `exhausted`；若 `turn` 恰好等于上一档（`i[k-1]`）则 `additionalTurns = i[k] - i[k-1]`。`VCi` 只在 `model.source === al`（内置 Qoder 模型）时可用。
+
+四条正文（原文逐字，`docs/goal-templates.json` 的 `turn_budget_guidance` / `turn_budget_zero_remaining` / `remaining_turns` / `additional_turns_granted_*` / `turn_budget_zero_remaining_partial`）：
+
+- `Zne`（`turn_budget_guidance`）：`# Turn budget` 开头，末尾停在 `and never report work as complete when it is not.`（**没有** Goal 续跑提示里那半句 `no required work remains`）。
+- `Kne`（`remaining_turns`）：`You have ${remainingTurns}` + ` turns left to complete the task.`；**零剩余**是独立整句 `You have 0 turns left to complete the task.`（不是把 0 代进后缀——那会拼出重复的 `left`）。
+- `Xne`（`additional_turns`）：`You have used up all turns but have not yet completed the task. You are granted an additional ${additionalTurns} turns to continue and complete the task.`
+- `Wne`（`turn_budget_exhausted`）：`You have used up all turns but have not yet completed the task.`（`Xne` 前缀与之同句）。
+
+**Coder 现状**：正文四段已逐字入库（`goal/prompt.rs` 的 `TURN_BUDGET_GUIDANCE` / `remaining_turns_reminder` / `additional_turns_reminder` / `TURN_BUDGET_EXHAUSTED`，由 `turn_budget提醒逐字等于原文` 逐字比对）；**注入点未接入**——Coder 的轮次刹车由 Goal 的 Stop hook 与设置项承担，agent loop 没有 Qoder 那条 `dynamic_turn_budget` 服务端档位表。是否需要接入记在 §8.2 D20。
+
 ## 二、模块结构与事实来源
 
 | 层 | 位置（反编译符号） | 职责 |
@@ -571,8 +599,17 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 ## 八、复刻落点与差异报告
 
 > 本节在实现完成后补写。凡与上文原文**不一致**之处逐条列在这里；没有列出的分支即为逐条对应。
+### 1.13 子 Goal 的结论：原文里**没有**（不是待验证）
 
-### 8.1 逐分支落点
+用户目标里列的「子 Goal / 子任务的层级关系与依赖逻辑」在 Qoder 的 Goal 系统里**不存在**，证据三路互相印证：
+
+- **数据模型**：GoalManager 的 `currentGoal` 只有 `{goalId, objective, status, turnsUsed, maxTurns, timeUsedSeconds, tokensUsed, creditsUsed, creditsBudget}` 这一类平铺字段，没有任何 `parent*` / `child*` / `dependen*` 键（§三 的状态表即全部字段）。
+- **工具面**：模型只有 `get_goal` / `create_goal` / `update_goal` 三个工具，`create_goal` 的入参只有 `objective`（+ `max_turns`），没有「挂在某目标下」的参数；也没有任何「列出子目标 / 依赖就绪」的工具。同一会话**至多一个**目标（`create_goal` 遇未完成目标直接 `Goal already exists.`）。
+- **分解是靠提示词而非数据结构**：唯一的「拆分」是 `vwt` 尾句 `breaking it down into steps if needed` 与 N8l 的 `break into ordered steps; check off completed steps`——拆出来的步骤只是模型自己写的待办，回到 GoalManager 里仍是那**一个** goal 的 `turnsUsed` 计数。
+
+一次全文检索（`docs/goal-templates.json` 41 条原文 + 静态关键词扫描）：`child goal` / `sub-goal` / `sub_goal` / `subGoal` / `parentGoal` / `childGoals` / `goalTree` / `dependsOn` / `goalDependencies` / `autoSplit` 全部 0 命中；`dependent` 63 处全是 JSON Schema 的 `dependentSchemas/dependentRequired`、git 的 `--independent` 等无关语境。
+
+**因此**：Coder 侧「同会话至多一个目标 + 无层级字段」与原文同构；**不**额外发明子目标树或依赖调度（那会引入原文没有的状态与分支，属于偏离复刻）。会话之间是天然并列关系（Qoder 无跨会话目标链，Coder 也按会话各存一行）。## 八、复刻落点与差异报告8.1 逐分支落点
 
 | Qoder 原文 | Coder 实现 | 守它的用例（`goal/tests.rs` 等） |
 | --- | --- | --- |
@@ -617,6 +654,9 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D17 | 「目标模式」输入开关 | Qoder 的 composer 有 `goalModeSelected` 开关，选中后首轮输入带 `goalSetInput` + `goalMaxTurns`；Coder 的目标模式就是「设了目标」本身（输入框直接发 `/goal`） | 两种入口落到同一状态机；Coder 没有独立的「仅本轮生效」开关语义 |
 | D18 | 带 `turnId` 的目标改动冲突校验 | Qoder 宿主允许渲染层携带期望的 `turnId`，turn 已换就拒绝（会话冲突） | Coder 的命令端点没有 turn 概念（一次 `/goal` 就是不建 run 的状态改动），因此不复制这条冲突校验 |
 | D19 | `Goal 更新缺少有效参数。` | Qoder 宿主缺参数时抛这句 | Coder 的对应路径是 `/goal` 解析：缺正文回原文 `Usage: …`，非法轮次回 `Invalid --turns value …`（都是 worker 侧原文，见 D 系列上表） |
+
+| D20 | Turn budget 系统提醒（§1.14 的四条正文）只入库、不注入 | Coder 的轮次刹车是 Goal 的 Stop hook（`recordTurn` / `maxTurns`）与设置项；Qoder 的 turn budget 需要服务端 `dynamic_turn_budget` 档位表（`CTc`）与「内置模型」来源，Coder 没有这两者可读。正文已逐字入库并有单测，接入需先有对应的服务端配置来源 |
+| D21 | `Kne` 零剩余走独立整句 | 原文 `remainingTurns === 0` 时命中独立字面量 `You have 0 turns left…`；Coder 的 `remaining_turns_reminder(0)` 同样返回整句（此前若把 0 代进 `+ 后缀` 模板会得到「You have 0 turns left left…」——本轮已按原文修正并用单测钉住） |
 
 ### 8.3 2026-11-26 第二轮对查中修正的偏差（原文 → 实现）
 

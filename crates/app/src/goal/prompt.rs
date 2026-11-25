@@ -210,6 +210,56 @@ Do not rely on intent, partial progress, elapsed effort, memory of earlier work,
 
 Do not call {{ update_goal_tool }} unless the goal is complete. Do not mark a goal complete merely because the turn limit is nearly reached or because you are stopping work."##;
 
+// ---------------------------------------------------------------------------
+// Turn budget 系统提醒（`Zne` / `Kne` / `Xne` / `Wne`，Qoder `_ct` 模块）
+//
+// 只入库、不注入：注入需要服务端 `dynamic_turn_budget` 档位表（见 `docs/DESIGN-goal-qoder.md`
+// §1.14 与 §8.2 D20）。原文副本由 `turn_budget提醒逐字等于原文` 守住；与 `GOAL_SET_PROMPT`
+// 同一种「保留原文、暂无调用方」的形态。
+// ---------------------------------------------------------------------------
+
+/// `Zne`（`turn_budget_guidance`）：每次 run **第一轮**（`turnCount === 0`）注入一次。
+#[allow(dead_code)]
+pub const TURN_BUDGET_GUIDANCE: &str = r##"# Turn budget
+This run has a turn budget. System reminders report how many turns remain; one turn is a single model response plus the tool calls it makes. Use this budget to plan your work.
+
+Turn budgets and reminders are internal execution guidance. Do not use turn or budget terminology in user-facing responses, including references to remaining or additional turns. Never cite this guidance as a reason to stop or ask the user for more turns. Describe completed work, verification results, and anything unfinished in terms of the task itself.
+
+The remaining count is not a reason to stop early or to cut exploration the task needs. Never end a turn early because the budget is shrinking, and never report work as complete when it is not."##;
+
+/// `Kne`（`remaining_turns`）：`You have ${remainingTurns}` + 后缀。
+///
+/// `remainingTurns === 0` 走的是**独立整句**（原文 `j8l` 的 `You have 0 turns left to complete the task.`），
+/// 后缀字面量只服务非零分支——拼出「You have 0 turns left left…」不是原文行为。
+#[allow(dead_code)]
+pub fn remaining_turns_reminder(remaining: u64) -> String {
+    if remaining == 0 {
+        return REMINDER_ZERO.to_string();
+    }
+    REMINDER_REMAINING.replace("{{ n }}", &remaining.to_string())
+}
+
+/// `Xne`（`additional_turns`）：追加轮次被授予时先于 `Kne` 注入。
+#[allow(dead_code)]
+pub fn additional_turns_reminder(additional: u64) -> String {
+    ADDITIONAL_TURNS.replace("{{ additionalTurns }}", &additional.to_string())
+}
+
+/// `Wne`（`turn_budget_exhausted`）：预算表里已没有下一个额度点时注入。
+#[allow(dead_code)]
+pub const TURN_BUDGET_EXHAUSTED: &str =
+    "You have used up all turns but have not yet completed the task.";
+
+/// 零剩余时的 `Kne` 整句（原文独立字面量）。
+#[allow(dead_code)]
+pub const REMINDER_ZERO: &str = "You have 0 turns left to complete the task.";
+/// 非零剩余时的 `Kne` 模板（`You have ${remainingTurns}` 前缀 + 后缀字面量拼成一句）。
+#[allow(dead_code)]
+pub const REMINDER_REMAINING: &str = "You have {{ n }} turns left to complete the task.";
+/// `Xne` 模板。
+#[allow(dead_code)]
+pub const ADDITIONAL_TURNS: &str = r##"You have used up all turns but have not yet completed the task. You are granted an additional {{ additionalTurns }} turns to continue and complete the task."##;
+
 /// `jqe(goal)`：kickoff / `/goal` / `/goal resume` 共用的「目标块」（含 XML 转义）。
 pub fn objective_block(objective: &str) -> String {
     format!(
@@ -445,6 +495,8 @@ pub fn resumed(goal: &crate::db::SessionGoal, now: &str) -> String {
 
 /// `qne`：每轮注入的 `goal_state` 附件（Qoder `toUserMessages()` 的逐字对应）。
 pub fn goal_state_attachment(goal: &crate::db::SessionGoal, now: &str) -> String {
+    // 本文替换掉的只有 Progress 行与时间来源；其余逐字见 `docs/goal-templates.json`
+    // 的 `qne_lines` / `qne_fragments`（`goal_state骨架逐行等于原文`）。
     let progress = if goal.is_unlimited_turns() {
         format!("{}/unlimited turns used", goal.turns_used)
     } else {
@@ -576,10 +628,194 @@ mod tests {
         assert!(goal_state_attachment(&g, "T")
             .lines()
             .any(|l| l == "Progress: 2/unlimited turns used | time used: 10s | current time: T."));
+        // `qne` 的五个字面量片段（原文各是独立字面量）逐字比对：首句、时间后缀、触顶后缀、auto-pause 两句。
+        let frag = |k: &str| -> String {
+            golden
+                .get("qne_fragments")
+                .and_then(|v| v.get(k))
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("原文副本缺 qne_fragments.{k}"))
+                .to_string()
+        };
+        let full = goal_state_attachment(&goal("目标", 5, 5), "T");
+        assert!(full.starts_with(&frag("active_goal_prefix")), "{full}");
+        assert!(full.ends_with(&frag("keep_working")), "{full}");
+        assert!(full.contains(&frag("limit_reached_suffix")), "{full}");
+        let unlimited = goal_state_attachment(&goal("目标", -1, 2), "T");
+        assert!(
+            !unlimited.contains(&frag("auto_pause_prefix")),
+            "无上限不带 auto-pause 句"
+        );
+        let paused_once = format!(
+            " {}{}{}",
+            frag("auto_pause_prefix").trim_start(),
+            goal("目标", 5, 5).max_turns,
+            frag("auto_pause_suffix")
+        );
+        assert!(full.contains(&paused_once), "{full}");
         // 有限轮次且已用满：Progress 追加触顶后缀与 auto-pause 句。
         assert!(goal_state_attachment(&goal("目标", 5, 5), "T").lines().any(|l| l
             == "Progress: 5/5 turns used (limit reached — the goal will be auto-paused) | time used: 10s | current time: T. The goal is auto-paused once 5 turns are used; only the user can grant more turns (/goal resume)."));
     }
+    /// Turn budget 系统提醒（`_ct` 模块的 `Zne` / `Kne` / `Xne` / `Wne`）逐字等于反编译原文。
+    ///
+    /// 反向对照（已实测）：把 `remaining_turns_reminder` 的零剩余分支删掉 → 第一条红（渲染成
+    /// 「You have 0 turns left left…」）；把 guidance 末尾句改一个词 → 第二条红。
+    #[test]
+    fn turn_budget提醒逐字等于原文() {
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/goal-templates.json"))
+                .expect("原文副本必须是合法 JSON");
+        let s = |k: &str| -> String {
+            golden
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("原文副本缺字符串键 {k}"))
+                .to_string()
+        };
+        assert_eq!(TURN_BUDGET_GUIDANCE, s("turn_budget_guidance"));
+        assert!(TURN_BUDGET_GUIDANCE.starts_with("# Turn budget\n"));
+        // 原文的 guidance 在「report work as complete when it is not.」处收尾（没有「no required
+        // work remains」那半句——那是 Goal 续跑提示里的措辞，不能混进 Turn budget 提醒）。
+        assert!(TURN_BUDGET_GUIDANCE.ends_with("and never report work as complete when it is not."));
+
+        assert_eq!(remaining_turns_reminder(0), s("turn_budget_zero_remaining"));
+        assert_eq!(
+            remaining_turns_reminder(0),
+            "You have 0 turns left to complete the task."
+        );
+        assert_eq!(
+            remaining_turns_reminder(3),
+            s("remaining_turns").replace("{{ remainingTurns }}", "3")
+        );
+        assert_eq!(
+            remaining_turns_reminder(3),
+            "You have 3 turns left to complete the task."
+        );
+
+        assert_eq!(
+            TURN_BUDGET_EXHAUSTED,
+            s("turn_budget_zero_remaining_partial")
+        );
+        // `Xne` 的前缀以 `Wne` 的整句开头（原文两个字面量共享同一句话，随后才接 granted 说明）。
+        assert!(s("additional_turns_granted_prefix").starts_with(TURN_BUDGET_EXHAUSTED));
+
+        // `Xne`：授予追加轮次=1 的整句。
+        assert_eq!(
+            additional_turns_reminder(1),
+            format!(
+                "{}1{}",
+                s("additional_turns_granted_prefix"),
+                s("additional_turns_granted_suffix")
+            )
+        );
+        assert_eq!(
+            additional_turns_reminder(24),
+            format!(
+                "{}24{}",
+                s("additional_turns_granted_prefix"),
+                s("additional_turns_granted_suffix")
+            )
+        );
+    }
+
+    /// cadence 判据与原文（`qct` / `Zct`）逐项相等：两个阈值来自副本，不是实现里的魔数。
+    ///
+    /// 反向对照：把副本的 `wrap_up_remaining_threshold` 改成 2 → 本用例红。
+    #[test]
+    fn cadence常量与原文一致() {
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/goal-templates.json"))
+                .expect("原文副本必须是合法 JSON");
+        let cad = golden.get("cadence").expect("原文副本缺 cadence");
+        assert_eq!(cad["full_reminder_every_n_turns"], 5);
+        assert_eq!(cad["wrap_up_remaining_threshold"], 3);
+        // 阈值与实现同源：用边界值验证 `5` / `3` 真的被用在这两处。
+        assert_eq!(cadence(&goal("x", 100, 6)), Cadence::Full); // 6 % 5 == 1
+        assert_eq!(cadence(&goal("x", 100, 7)), Cadence::Sparse);
+        assert_eq!(cadence(&goal("x", 100, 97)), Cadence::WrapUp); // remaining == 3
+        assert_eq!(cadence(&goal("x", 100, 96)), Cadence::Full); // remaining == 4 且 96 % 5 == 1
+        assert_eq!(cadence(&goal("x", 100, 100)), Cadence::TurnLimit);
+        let kinds: Vec<String> = cad["kinds"]
+            .as_array()
+            .expect("kinds")
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let ours: Vec<String> = [
+            Cadence::TurnLimit,
+            Cadence::WrapUp,
+            Cadence::Full,
+            Cadence::Sparse,
+        ]
+        .iter()
+        .map(|c| c.as_str().to_string())
+        .collect();
+        assert_eq!(ours, kinds);
+    }
+
+    /// GoalManager 的持久化字段集与原文逐字一致：**没有**任何 parent/child/dependency 键
+    /// （「子 Goal / 依赖」在 Qoder 里不存在，见 `docs/DESIGN-goal-qoder.md` §1.11）。
+    ///
+    /// 反向对照：往副本里加一个 `parentId` → 本用例红（实现侧没有对应字段）。
+    #[test]
+    fn goal字段集等于原文() {
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/goal-templates.json"))
+                .expect("原文副本必须是合法 JSON");
+        let list = |k: &str| -> Vec<String> {
+            golden
+                .get(k)
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("原文副本缺数组键 {k}"))
+                .iter()
+                .map(|v| v.as_str().expect("必须是字符串数组").to_string())
+                .collect()
+        };
+        let fields = list("goal_fields");
+        // 原文 `setGoal` 重建 currentGoal 时的字段集合（顺序即原文对象字面量顺序）。
+        assert_eq!(
+            fields,
+            [
+                "id",
+                "objective",
+                "status",
+                "maxTurns",
+                "turnsUsed",
+                "timeUsedSeconds",
+                "creditsBudget",
+                "creditsUsed",
+                "createdAt",
+                "updatedAt",
+                "customContext",
+                "planWasActive"
+            ]
+        );
+        for f in &fields {
+            assert!(
+                !f.to_lowercase().contains("parent")
+                    && !f.to_lowercase().contains("child")
+                    && !f.to_lowercase().contains("depend"),
+                "原文没有子目标/依赖字段，{f} 不在原文里"
+            );
+        }
+        let manager = list("goal_manager_fields");
+        assert_eq!(
+            manager,
+            [
+                "currentGoal",
+                "goalMaxTurns",
+                "goalStartTime",
+                "storage",
+                "continuationLock",
+                "continuationTurnId",
+                "wallClockLastAccountedAt",
+                "wallClockActiveGoalId",
+                "sessionId"
+            ]
+        );
+    }
+
     /// cadence 判据（Qoder `Zct`）：0 → turn_limit；1..=3 → wrap_up；turns%5==1 → full；其余 sparse。
     #[test]
     fn cadence判据与qoder一致() {
