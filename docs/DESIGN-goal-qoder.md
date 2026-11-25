@@ -599,6 +599,18 @@ function kind(g){ const r = remaining(g);            // Wct：无 maxTurns 或 -
 
 **对查结论**：Coder 的 `engine.rs` 回执集合（`ACK_SET` / `ACK_RESUMED` / `ACK_RESUMED_TURNS` / `ACK_CLEARED` / `ACK_NO_*` / `DEPRECATED_SET_TEXT` / `USAGE_TEXT` / `invalid_turns_text`）与上表逐字一致，已由 `命令回执逐字等于原文` 钉住；本轮**修掉**一处偏差：`/goal pause` 原先多带了 `Use /goal resume…`（原文只在点停止路径），现拆成 `ACK_PAUSED` 与 `PAUSE_INTERRUPT_SUFFIX` 两段常量（`暂停回执按入口分两句`）。
 
+**计划批准 → 目标（`ExitPlanMode` + `startGoal`，worker 内原文）**：
+
+```text
+approved !== false && params.startGoal:
+  setGoal({ objective: "Execute the approved plan from " + planPath, customContext: cu() },
+           { triggerSource: "exit_plan_mode", reason: "user" })
+  catch → 不中断；把 error 作为 tool 结果追加两行提示：
+    "\n\n⚠ Goal loop activation failed: <err>. You can manually run /goal <objective> to retry."
+```
+
+即：计划批准时**先** exit plan mode + 记批准路径，**再**以「执行已批准的计划」为目标建 goal；建目标失败只是提示，计划批准本身仍算成功。Coder 目前没有计划模式入口（D6），这条分支只记录、不实现。
+
 ### 5.3 遥测事件
 
 ```text
