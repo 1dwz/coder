@@ -67,6 +67,7 @@ const REGISTERED = new Set([
   'reverseControl.test.mjs',
   'routeCoverage.test.mjs',
   'schemaVersion.test.mjs',
+  'serverAuthority.test.mjs',
   'settingsContract.test.mjs',
   'settingsVisualCheck.mjs',
   'stripNoise.test.mjs',
