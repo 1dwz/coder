@@ -428,7 +428,10 @@ async fn run_exec_inner(
         // （Qoder \`wallClockLastAccountedAt\` 的口径；只对 active 目标累加）。
         {
             let since = std::mem::replace(&mut turn_written_at, std::time::Instant::now());
-            let _ = crate::goal::manager::account_wall_clock(&state.db, session_id, since);
+            // 记账失败只少记时长（下一轮会从新的起点继续），不终止本轮；但必须留痕。
+            if let Err(e) = crate::goal::manager::account_wall_clock(&state.db, session_id, since) {
+                tracing::warn!(session = %session_id, "目标墙钟记账失败，本轮时长未计入: {e:#}");
+            }
         }
         // 每轮 `goal_state` 附件（Qoder `Lmo`）：位置与补入输入同处轮边界。
         inject_goal_state!();

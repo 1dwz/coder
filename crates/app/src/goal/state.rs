@@ -1,36 +1,39 @@
-//! 目标模块的进程内小状态（Qoder `ThreadSession` 上的两个字段的逐条对应）。
+//! 目标模块的进程内小状态：一个**通用会话小槽**（Qoder `ThreadSession` 上几个字段的宿主形态）。
 //!
 //! | 本仓 | Qoder | 用途 |
 //! | --- | --- | --- |
-//! | `pending_kickoff[session]` | `pendingGoalKickoff` | `continueGoalIfIdle` 因「正在收尾 / 队列非空」延后时记下，`onTurnSettled`（本仓 [`super::stop::flush_pending_kickoff`]）再试 |
-//! | `written_at[run]` | 参数 `writtenAt`（Stop hook 上下文） | 本轮开始时刻；Stop 判定据此把本轮耗时记到目标上，与库里的 `run_seconds` 记账互不影响（库那份是跨请求的累计） |
+//! | `pending_kickoff[session]` | `pendingGoalKickoff`（布尔） | `continueGoalIfIdle` 因「正在收尾 / 队列非空」延后时记下，`onTurnSettled` 再试；载荷是不透明值，由 `goal` 侧解释 |
+//! | `written_at[run]` | 参数 `writtenAt`（Stop hook 上下文） | 本轮开始时刻；Stop 判定据此把本轮耗时记到目标上，与库里的 `run_seconds` 记账互不影响 |
+//! | `goal_at_start[session]` | hook 上下文的 `goalActive` / `goalId` | 请求开头是否在目标模式下；收尾与记账只能读这一份快照 |
+//! | `started_run[session]` | `startGoalKickoff` 的返回值 | 最近一次 kickoff 建出的 run（命令回执据此回 202） |
 //!
 //! 挂在 `AppState` 而不是进程 static：并行测试各装配一个 `SharedState`（与
 //! `RunManager` / `Db` 读数同一理由）。
+//!
+//! **本文件是通用小槽，不认识 `goal` 的任何业务类型**（载荷都是 `Arc<dyn Any>`，语义由
+//! `goal` 侧在 `goal/session_slot.rs` 里解释）：`state` 是进程装配层，`goal` 要往这里存东西，
+//! 反过来让 `state` 依赖 `goal` 的子模块就会把顶层模块图连成环（`archAcyclic` 门禁）。
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::stop::Kickoff;
-
 type TurnKey = (String, u64);
+/// 不透明载荷：写入方与读取方约定好真实类型（由 `goal` 侧转换）。
+pub type Payload = Arc<dyn Any + Send + Sync>;
 
 #[derive(Default)]
 struct Inner {
-    pending_kickoff: HashMap<String, Kickoff>,
+    pending_kickoff: HashMap<String, Payload>,
     written_at: HashMap<String, Instant>,
     turn_seq: HashMap<String, u64>,
     active_turn: HashMap<String, TurnKey>,
-    /// 最近一次 kickoff 建出的 run（`routes::goal` 读一次即清，见 [`super::stop::take_started_run`]）。
     started_run: HashMap<String, String>,
-    /// 请求开头是否在目标模式下（Qoder hook 上下文的 `goalActive` / `goalId`），
-    /// 每轮 `begin_turn` 覆盖一次。run 终态收尾与 `after_run` 用它——不能现读：
-    /// `complete` 的 Stop 判定会把目标删掉，现读就会把「在目标下跑完」的 run 记成普通 run。
-    goal_at_start: HashMap<String, super::stop::GoalAtStart>,
+    goal_at_start: HashMap<String, Payload>,
 }
 
-/// 目标槽（可克隆的句柄）。
+/// 会话小槽（可克隆的句柄）。
 #[derive(Clone, Default)]
 pub struct GoalSlot {
     inner: Arc<Mutex<Inner>>,
@@ -55,13 +58,15 @@ impl GoalSlot {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn set_kickoff(&self, session_id: &str, kind: Kickoff) {
+    /// 记下「下一次空闲时要补跑一轮」（载荷不透明，见 `goal/session_slot.rs`）。
+    pub fn set_kickoff(&self, session_id: &str, payload: Payload) {
         self.lock()
             .pending_kickoff
-            .insert(session_id.to_string(), kind);
+            .insert(session_id.to_string(), payload);
     }
 
-    pub fn take_kickoff(&self, session_id: &str) -> Option<Kickoff> {
+    /// 取走挂起的续跑（一次性）。
+    pub fn take_kickoff(&self, session_id: &str) -> Option<Payload> {
         self.lock().pending_kickoff.remove(session_id)
     }
 
@@ -86,15 +91,15 @@ impl GoalSlot {
         (seq, now)
     }
 
-    /// 记下本轮开头看到的目标（`run_exec` 取得 run 之后立刻调用，先于任何目标迁移）。
-    pub fn note_goal_at_start(&self, session_id: &str, at_start: super::stop::GoalAtStart) {
+    /// 记下请求开头看到的目标（`spawn_run` 注册活跃位时调用，先于任何目标迁移）。
+    pub fn note_goal_at_start(&self, session_id: &str, snapshot: Payload) {
         self.lock()
             .goal_at_start
-            .insert(session_id.to_string(), at_start);
+            .insert(session_id.to_string(), snapshot);
     }
 
-    /// 取本轮开头看到的目标（没有记录 = 无目标）。
-    pub fn goal_at_start(&self, session_id: &str) -> Option<super::stop::GoalAtStart> {
+    /// 取请求开头看到的目标（没有记录 = 无目标）。
+    pub fn goal_at_start(&self, session_id: &str) -> Option<Payload> {
         self.lock().goal_at_start.get(session_id).cloned()
     }
 
@@ -114,13 +119,11 @@ impl GoalSlot {
     }
 
     /// 本会话是否还有一轮在跑（`run_exec` 已进入且尚未返回）。
-    //
-    /// Qoder `isTurnRunning()` 的宿主对应（语义是「正在跑」，不是「没在跑」）：
-    // 两个续跑入口的判据本来就不同，名字必须与判据一致。
     ///
+    /// Qoder `isTurnRunning()` 的宿主对应（语义是「正在跑」，不是「没在跑」）：
+    /// 两个续跑入口的判据本来就不同，名字必须与判据一致。
     pub fn is_turn_running(&self, session_id: &str) -> bool {
-        let g = self.lock();
-        g.active_turn.contains_key(session_id)
+        self.lock().active_turn.contains_key(session_id)
     }
 
     /// 记下「这次 kickoff 真的建出了 run」。
@@ -131,11 +134,8 @@ impl GoalSlot {
     }
 
     /// 取走刚建出的 run id（一次性）。
-    pub fn take_started_run(&self, session_id: &str) -> Option<super::stop::StartedRun> {
-        self.lock()
-            .started_run
-            .remove(session_id)
-            .map(|id| super::stop::StartedRun { id })
+    pub fn take_started_run(&self, session_id: &str) -> Option<String> {
+        self.lock().started_run.remove(session_id)
     }
 
     /// 当前请求（同一 run 内最近一次 `begin_turn`）的起点。
@@ -154,37 +154,40 @@ fn turn_key(session_id: &str, seq: u64) -> String {
 mod tests {
     use super::*;
 
-    /// 请求开头的目标快照按会话覆盖，收尾取走后不再残留（Qoder hook 上下文每请求只取一次）。
+    /// 请求开头的快照按会话覆盖、收尾取走后不再残留（Qoder hook 上下文每请求只取一次）。
     ///
-    /// 反向对照：把 `clear_goal_at_start` 里的 `remove` 改成空操作 → 第二条断言红。
+    /// 反向对照：把 `clear_goal_at_start` 里的 `remove` 改成空操作 → 最后一条断言红。
     #[test]
-    fn 请求开头的目标快照可覆盖可清除() {
+    fn 请求开头的快照可覆盖可清除() {
         let slot = GoalSlot::new();
         assert!(slot.goal_at_start("s1").is_none());
-        slot.note_goal_at_start(
-            "s1",
-            super::super::stop::GoalAtStart {
-                active: true,
-                status: Some("active".into()),
-                goal_id: Some("g1".into()),
-            },
-        );
+        slot.note_goal_at_start("s1", Arc::new("active".to_string()));
         let got = slot.goal_at_start("s1").expect("刚记下");
-        assert!(got.active);
-        assert_eq!(got.status.as_deref(), Some("active"));
-
-        // 下一次请求开头把它覆盖成「无目标」：读到的必须是新值，而不是旧的 active。
-        slot.note_goal_at_start(
-            "s1",
-            super::super::stop::GoalAtStart {
-                active: false,
-                status: None,
-                goal_id: None,
-            },
+        assert_eq!(
+            got.downcast_ref::<String>().map(String::as_str),
+            Some("active")
         );
-        assert!(!slot.goal_at_start("s1").unwrap().active);
+
+        // 下一次请求开头把它覆盖成「无目标」：读到的必须是新值，而不是旧值。
+        slot.note_goal_at_start("s1", Arc::new("none".to_string()));
+        let got = slot.goal_at_start("s1").unwrap();
+        assert_eq!(
+            got.downcast_ref::<String>().map(String::as_str),
+            Some("none")
+        );
 
         slot.clear_goal_at_start("s1");
         assert!(slot.goal_at_start("s1").is_none());
+    }
+
+    /// 挂起载荷只能被取走一次（Qoder `pendingGoalKickoff` 在 flush 里清零）。
+    ///
+    /// 反向对照：把 `take_kickoff` 的 `remove` 改成 `get().cloned()` → 第二次仍取得到，红。
+    #[test]
+    fn 挂起的续跑只能取走一次() {
+        let slot = GoalSlot::new();
+        slot.set_kickoff("s1", Arc::new(1u8));
+        assert!(slot.take_kickoff("s1").is_some());
+        assert!(slot.take_kickoff("s1").is_none());
     }
 }

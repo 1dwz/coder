@@ -108,7 +108,8 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
     // 请求开头是否在目标模式下（Qoder hook 上下文的 `goalActive` / `goalId`）：注册 entry 后立刻
     // 取一次。`run_exec` 进入后再取会漏掉「取消先于执行」的收尾，而那条路径同样要计入目标记账
     // 与 A6 的暂停（Qoder：中止 → `pauseForInterrupt`）。
-    state.goal.note_goal_at_start(
+    crate::goal::session_slot::note_goal_at_start(
+        &state.goal,
         &run.session_id,
         crate::goal::stop::goal_at_start(&state, &run.session_id),
     );

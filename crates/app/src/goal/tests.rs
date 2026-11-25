@@ -1440,7 +1440,7 @@ async fn 收尾窗口内的续跑被挂起后再放行() {
         .expect("把本轮 run 登记回活跃位");
     crate::goal::stop::kickoff_or_defer(&state, &sid, crate::goal::stop::Kickoff::Goal);
     assert_eq!(
-        state.goal.take_kickoff(&sid),
+        crate::goal::session_slot::take_kickoff(&state.goal, &sid),
         Some(crate::goal::stop::Kickoff::Goal),
         "收尾段必须记下挂起"
     );
@@ -1495,9 +1495,11 @@ async fn 取消任务暂停目标并发原文提示() {
     .unwrap();
     let run = set.run.expect("空闲设置目标必须开跑");
     // 这条 kickoff run 头上有目标（`spawn` 时取的 `goal_active`），停止按钮据此判 goal 模式。
-    state
-        .goal
-        .note_goal_at_start(&sid, crate::goal::stop::goal_at_start(&state, &sid));
+    crate::goal::session_slot::note_goal_at_start(
+        &state.goal,
+        &sid,
+        crate::goal::stop::goal_at_start(&state, &sid),
+    );
 
     let app = crate::routes::router().with_state(state.clone());
     let resp = app
@@ -1532,9 +1534,10 @@ async fn 取消任务暂停目标并发原文提示() {
 
     // 非目标模式下点停止：目标不受影响。
     let plain = state.db.create_run(&sid, "普通任务", None).unwrap();
-    state.goal.note_goal_at_start(
+    crate::goal::session_slot::note_goal_at_start(
+        &state.goal,
         &sid,
-        crate::goal::stop::GoalAtStart {
+        crate::goal::session_slot::GoalAtStart {
             active: false,
             status: None,
             goal_id: None,
@@ -1682,9 +1685,10 @@ fn 记账只算请求开头就在目标下的轮次() {
     let (state, dir, sid, sink) = fixture("goal-account-round");
     set_user_goal(&state.db, &sid, "目标", Some(20), None);
     // ① kickoff 那条 run：开头没有目标（本仓在它跑到一半时才设上的目标）。
-    state.goal.note_goal_at_start(
+    crate::goal::session_slot::note_goal_at_start(
+        &state.goal,
         &sid,
-        crate::goal::stop::GoalAtStart {
+        crate::goal::session_slot::GoalAtStart {
             active: false,
             status: None,
             goal_id: None,
@@ -1699,9 +1703,11 @@ fn 记账只算请求开头就在目标下的轮次() {
     );
 
     // ② 目标模式下的 run：记一轮 + token。
-    state
-        .goal
-        .note_goal_at_start(&sid, crate::goal::stop::goal_at_start(&state, &sid));
+    crate::goal::session_slot::note_goal_at_start(
+        &state.goal,
+        &sid,
+        crate::goal::stop::goal_at_start(&state, &sid),
+    );
     let _ = crate::goal::engine::account_round_usage(&state, &sid, &usage, &sink);
     let g = load(&state.db, &sid);
     assert_eq!(g.turns_used, 1);

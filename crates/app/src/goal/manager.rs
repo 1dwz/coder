@@ -273,15 +273,16 @@ pub fn record_turn(db: &Db, session_id: &str) -> anyhow::Result<Option<GoalChang
 /// 返回累计后的 `run_seconds`；无 active 目标或走过了 0 秒时返回 0（Qoder
 /// `if (e > 0) ...`，且会计掉不足 1 秒的零头——本仓的等价做法是「每次调用重置起点」，
 /// 因此零头会在下一次调用里继续累积，不丢失）。
-pub fn account_wall_clock(db: &Db, session_id: &str, since: std::time::Instant) -> i64 {
+pub fn account_wall_clock(
+    db: &Db,
+    session_id: &str,
+    since: std::time::Instant,
+) -> anyhow::Result<i64> {
     let seconds = i64::try_from(since.elapsed().as_secs()).unwrap_or(i64::MAX);
     if seconds == 0 {
-        return 0;
+        return Ok(0);
     }
-    with_lock(db, || {
-        db.add_session_goal_run_seconds(session_id, seconds)
-            .unwrap_or(0)
-    })
+    with_lock(db, || db.add_session_goal_run_seconds(session_id, seconds))
 }
 
 // ---------------------------------------------------------------------------

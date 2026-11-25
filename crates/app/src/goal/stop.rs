@@ -24,6 +24,7 @@ use crate::runs::RunSink;
 use crate::state::SharedState;
 
 use super::manager::{self, Origin};
+pub use super::session_slot::Kickoff;
 
 /// Stop 判定的动作（Qoder `decision`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +190,9 @@ fn decide(
     if over_limit(goal.turns_used, hard_limit) {
         // 本请求最后一段耗时先记上（Qoder `pauseForSafetyLimit` 的 wallClockDeltaSeconds）。
         if let Some(start) = written_at {
-            let _ = manager::account_wall_clock(&state.db, session_id, start);
+            if let Err(e) = manager::account_wall_clock(&state.db, session_id, start) {
+                tracing::warn!(session = %session_id, "触顶时目标墙钟记账失败: {e:#}");
+            }
         }
         if let Ok(Some(change)) = manager::pause_for_safety_limit(&state.db, session_id) {
             super::emit_updated(sink, change.goal.as_ref());
@@ -270,28 +273,18 @@ pub fn has_goal(state: &SharedState, session_id: &str) -> bool {
     matches!(manager::refresh(&state.db, session_id), Ok(Some(_)))
 }
 
-/// 本次请求开头有没有目标（Qoder hook 上下文里的 `goalActive` / `goalId`，**每次判定只取一次**）。
+/// 取一次「请求开头是否在目标模式下」（Qoder `qEo` 的 `goal_active` / `goal_id`）。
 ///
 /// 与 [`has_goal`] 分开：`complete` 的判定会把目标删掉，收尾后再读就不存在了；
 /// 收尾记录（`done` / `interrupted` 等）要写的是「这次请求跑的时候有没有目标」。
-#[derive(Debug, Clone)]
-pub struct GoalAtStart {
-    pub active: bool,
-    pub status: Option<String>,
-    /// Qoder hook 上下文的 `goalId`（同一请求内只取一次；遥测关联用）。
-    #[allow(dead_code)]
-    pub goal_id: Option<String>,
-}
-
-/// 取一次「请求开头是否在目标模式下」（Qoder `qEo` 的 `goal_active` / `goal_id`）。
-pub fn goal_at_start(state: &SharedState, session_id: &str) -> GoalAtStart {
+pub fn goal_at_start(state: &SharedState, session_id: &str) -> super::session_slot::GoalAtStart {
     match manager::refresh(&state.db, session_id) {
-        Ok(Some(goal)) => GoalAtStart {
+        Ok(Some(goal)) => super::session_slot::GoalAtStart {
             active: goal.is_active(),
             status: Some(goal.status),
             goal_id: Some(goal.goal_id),
         },
-        _ => GoalAtStart {
+        _ => super::session_slot::GoalAtStart {
             active: false,
             status: None,
             goal_id: None,
@@ -364,17 +357,6 @@ pub fn emit_state_changed(change: &manager::GoalChange, turn_budget_extended: bo
 // idle 续跑（Qoder `continueGoalIfIdle` / `flushPendingGoalKickoff` / `startGoalKickoff`）
 // ---------------------------------------------------------------------------
 
-/// 挂起原因（Qoder `pendingGoalKickoff`）：本轮正在收尾或队列有用户任务，延后到下一次 flush。
-///
-/// 挂在 `SharedState` 的目标槽上（按会话），进程内唯一。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kickoff {
-    /// 目标设置/替换后立刻开跑：正文 = `/goal <objective>`（Qoder `startGoalAsTurn` 的 prompt）。
-    Goal,
-    /// 恢复后立刻开跑：正文 = `Goal resumed.`（Qoder `pud` 提交的正文）。
-    Resume,
-}
-
 /// Qoder `pendingGoalKickoff` 只挂起、不带正文版本：flush 时按 `Goal` + `vwt` 重试
 /// （Qoder `startGoalKickoff` 的唯一版本）。
 fn continue_if_idle_with(
@@ -401,7 +383,7 @@ fn continue_if_idle_with(
         // Qoder：`isTurnRunning()` → return（本轮结束时 Stop hook 接管）；
         //        `isTurnFinishing()` → 挂起，延后到 `onTurnSettled` 再试。
         if !running {
-            state.goal.set_kickoff(session_id, kickoff);
+            super::session_slot::set_kickoff(&state.goal, session_id, kickoff);
         }
         return false;
     }
@@ -442,7 +424,7 @@ fn start_kickoff(state: &SharedState, session_id: &str, goal: &SessionGoal, text
         state.runs.finish(&run.id);
         return false;
     }
-    state.goal.set_started_run(session_id, &run.id);
+    super::session_slot::set_started_run(&state.goal, session_id, &run.id);
     tracing::info!(session = %session_id, run = %run.id, goal = %goal.goal_id, "目标续跑已开始");
     true
 }
@@ -451,19 +433,16 @@ fn start_kickoff(state: &SharedState, session_id: &str, goal: &SessionGoal, text
 ///
 /// 记在 [`super::state::GoalSlot`] 而不是「事后查会话的活跃 run」：忙碌时命令同样有活跃 run，
 /// 事后查会把「没有建 run」误报成「建了 run」（HTTP 202 + 前端跳转），而那条 run 是用户的。
-#[derive(Debug, Clone)]
-pub struct StartedRun {
-    pub id: String,
-}
+pub use super::session_slot::StartedRun;
 
 /// 取走并清空「刚刚建出的 kickoff run」（一次性，只属于这条命令的回执）。
 pub fn take_started_run(state: &SharedState, session_id: &str) -> Option<StartedRun> {
-    state.goal.take_started_run(session_id)
+    super::session_slot::take_started_run(&state.goal, session_id)
 }
 
 /// `flushPendingGoalKickoff`（`onTurnSettled` 时调用）：仅当确实挂起过才重试。
 pub fn flush_pending_kickoff(state: &SharedState, session_id: &str) {
-    let Some(kickoff) = state.goal.take_kickoff(session_id) else {
+    let Some(kickoff) = super::session_slot::take_kickoff(&state.goal, session_id) else {
         return;
     };
     continue_if_idle_with(state, session_id, kickoff, false);
@@ -502,7 +481,7 @@ pub fn kickoff_or_defer(state: &SharedState, session_id: &str, kickoff: Kickoff)
     if !state.goal.is_turn_running(session_id)
         && state.runs.active_run_for_session(session_id).is_some()
     {
-        state.goal.set_kickoff(session_id, kickoff);
+        super::session_slot::set_kickoff(&state.goal, session_id, kickoff);
         return;
     }
     continue_if_idle_with(state, session_id, kickoff, false);
