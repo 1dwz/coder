@@ -156,7 +156,14 @@ function Invoke-GateStep($step) {
             return $SkipCode
         }
         # 正向判据：cargo-audit 的汇总行。这是它唯一的「确实发现漏洞」陈述。
-        if ($text -match '\d+ vulnerabilities? found') {
+        #
+        # **必须写成 `vulnerabilit(y|ies)`**（2026-11-26 实测的真漏报）：原写法
+        # `vulnerabilities?` 只匹配复数，cargo-audit 报**单个**漏洞时的原文是
+        # `error: 1 vulnerability found!`（少一个 `ie`），于是这一档不命中，
+        # 紧接着的 `fetch|proxy` 广谱环境判据把日志里的 `Fetching advisory database`
+        # 命中 —— **一个真漏洞被判成 SKIP**，门禁显示全绿。那天 `url 2.5.8`
+        # （RUSTSEC-2026-0592）就是这样躺过去的。
+        if ($text -match '\d+ vulnerabilit(y|ies) found') {
             Write-Host '    ✗ FAIL（发现漏洞，见上方 cargo audit 输出）' -ForegroundColor Red
             return $code
         }

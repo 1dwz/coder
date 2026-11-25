@@ -5144,54 +5144,40 @@ async fn tool结果落库后广播block_persisted且id与落库行一致() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 主循环必须有轮次上限，且超限走 `error` 终态（不是 `done`）。
+/// **主循环不得引入任何「按轮次数掐断」的上限**。
 ///
-/// 为什么用**源码结构判据**而不是行为测试：`run_exec` 是 810 行的整体函数，
-/// 跑一次要真起 LLM 上游；而这条判据要守的是「那个检查还在不在」——
-/// 被删掉时不会有任何编译错误，只会在真正的死循环里表现为「一直跑到用户手动停」。
+/// 2026-11-24 曾加过 `MAX_ROUNDS=120`（照 goose / OpenHands 的量级），2026-11-26 实测把它
+/// 撞上了：一次正常的多文件文档精简跑到第 121 轮被截断成 `error`，`/goal` 因此迁成
+/// `blocked`——任务没做完，也没有任何人手动停过。它截断的是「干得慢」，不是「在转圈」。
 ///
-/// 判据三件事：
-///   ① `MAX_ROUNDS` 在 `round_support` 里定义且是正数；
-///   ② `run_loop` 的循环顶部有 `rounds_done > MAX_ROUNDS` 的检查；
-///   ③ 超限分支返回的是 `Some(msg)`（走 `done`）还是 `Some` 里的 error——
-///      这里断言它 `emit(ChatEvent::error(..))`，即**用户能看到原因**。
+/// 成环的真正判据是**用户可感知的停滞**，不是轮次数：模型完全可以在 300 轮里持续推进
+/// 一个多模块重构，而「反复空转」已被空轮追问、`reasoning_only` 追问、流中断续写
+/// （`MAX_CONTINUES` / `MAX_REASONING_CONTINUES` / `MAX_STREAM_CONTINUES`）各自有界，
+/// 加上取消、`finish_task` 与 `/goal` 的六个状态共同负责停下。
 ///
-/// 反向对照（2026-11-24 实测）：删掉 `run_loop` 里那段 `if rounds_done > MAX_ROUNDS`
-/// → 本用例红并点名「找不到轮次上限检查」。
+/// 用**源码结构判据**而不是行为测试：跑满 120 轮要真起 LLM 上游，而这条判据守的是
+/// 「没人把这个常量加回来」。
+///
+/// 反向对照（2026-11-26 实测）：在 `round_support.rs` 里加回
+/// `pub(super) const MAX_ROUNDS: u32 = 120;` → 本用例红并点名它。
 #[test]
-fn 主循环必须有轮次上限且超限报error() {
-    let src = include_str!("run_loop.rs");
-    // **不能用裸 `contains("rounds_done > MAX_ROUNDS")`**：那样 `if false && ...`
-    // 也能过——2026-11-24 实测到过这个假绿。必须排除被短路/注释掉的形态。
-    let effective = src
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with("//"))
-        .any(|l| l.starts_with("if rounds_done > MAX_ROUNDS"));
-    assert!(
-            effective,
-            "run_loop 里没有生效的轮次上限检查（`if rounds_done > MAX_ROUNDS`）——             删掉它不会有编译错误，只会有「一直跑到用户手动停」"
+fn 主循环不得设轮次上限() {
+    for (name, src) in [
+        ("round_support.rs", include_str!("round_support.rs")),
+        ("run_loop.rs", include_str!("run_loop.rs")),
+    ] {
+        // 只认**代码行**：注释里出现 `MAX_ROUNDS` 是在记录这段历史，不是引入上限。
+        let offending: Vec<&str> = src
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .filter(|l| l.contains("MAX_ROUNDS") || l.contains("rounds_done"))
+            .collect();
+        assert!(
+            offending.is_empty(),
+            "{name} 里又出现了按轮次数掐断的形态（2026-11-26 已删除 MAX_ROUNDS）：{offending:?}\n\
+             这正是把一次正常长任务截断成 error、进而把 /goal 迁成 blocked 的成因。\
+             要止损请用「用户可感知的停滞」判据，不要数轮次。"
         );
-    assert!(
-        src.contains("ChatEvent::error(msg)"),
-        "超限分支必须 emit error 事件，让用户看到原因而不是静默停止"
-    );
-    // **必须返回 `None`**：`finalize_run` 对 `Some` 判 `done`、对 `None` 判 `error`。
-    // 返回 `Some` 会让会话列表把「转圈被截断」显示成成功（2026-11-24 实测到过）。
-    assert!(
-        !src.contains("return Some(msg)"),
-        "超限分支返回了 `Some`——那会被 finalize_run 判成 done，会话列表显示成功"
-    );
-}
-
-/// `MAX_ROUNDS` 的取值必须在一个合理区间内。
-///
-/// 太小会截断正常的长任务（本仓实测复杂任务 20-40 轮）；太大则失去止损意义
-/// （goose 默认 1000，那种量级在一个跑几百轮的对话里等于没有上限）。
-#[test]
-fn 轮次上限取值在合理区间() {
-    assert!(
-        (50..=300).contains(&MAX_ROUNDS),
-        "MAX_ROUNDS={MAX_ROUNDS} 不在 50..=300 之间——太小会截断长任务，太大等于没有上限"
-    );
+    }
 }

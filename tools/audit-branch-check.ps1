@@ -23,7 +23,9 @@ function Get-AuditBranch([string]$text) {
     # 必须排在**最前**。与 gates.ps1::Invoke-GateStep 的 audit 分支同源。
     if ($text -notmatch '(?m)^\s*error:') { return 'FAIL-log-incomplete' }
     if ($text -match 'no such command') { return 'SKIP-missing-tool' }
-    if ($text -match '\d+ vulnerabilities? found') { return 'FAIL-real-vulns' }
+    # `vulnerabilit(y|ies)`：**单个**漏洞的原文是 `1 vulnerability found!`，少一个 `ie`。
+    # 旧写法只认复数，于是「1 个真漏洞」落到网络判据的 `fetch` 分支成 SKIP（2026-11-26 实测）。
+    if ($text -match '\d+ vulnerabilit(y|ies) found') { return 'FAIL-real-vulns' }
     if ($text -match '(?i)advisory database|fetch|couldn''t|could not|Network is unreachable|unable to get local issuer|Io error|IO error occurred|talking to the server|dns error|timed? ?out|proxy') {
         return 'SKIP-network'
     }
@@ -52,6 +54,18 @@ error: 9 vulnerabilities found!
     Fetching advisory database from ...
     Scanning Cargo.lock for vulnerabilities (334 crate dependencies)
 error: 3 vulnerabilities found!
+'@ }
+
+    # 2026-11-26 实测的真漏报：cargo-audit 报**单个**漏洞时原文是
+    # `error: 1 vulnerability found!`（少一个 `ie`）。旧正则只认复数，这一条于是掉进
+    # 后面的 `fetch|proxy` 广谱环境判据被说成 SKIP——**真漏洞被判成环境问题**，
+    # 与上面「不得被 Fetching 劫走」是同一个漏报方向，只是形态更隐蔽。
+    # 反向对照：把 `vulnerabilit(y|ies)` 改回 `vulnerabilities?` → 恰好只有这条变红。
+    @{ name = '单个真漏洞（vulnerability 单数形态）'; want = 'FAIL-real-vulns'
+       body = @'
+    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`
+      Loaded 1568 security advisories
+error: 1 vulnerability found!
 '@ }
 
     @{ name = '未安装 cargo-audit'; want = 'SKIP-missing-tool'

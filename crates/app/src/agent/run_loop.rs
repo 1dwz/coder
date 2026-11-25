@@ -202,8 +202,6 @@ pub(super) async fn run_exec(
     let mut goal_steer: Option<String> = None;
     // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
     let mut empty_round_retried = false;
-    // 已执行的 LLM 轮次数（上限 `MAX_ROUNDS`）：超限即停，见循环顶部的检查。
-    let mut rounds_done = 0u32;
     // 模型只吐正文、未调用 finish_task 就停下来：追问一次，要求它继续干活或显式结束。
     // 整轮限一次，防止模型反复拒绝 finish 时与宿主互相空转。
     let mut finish_nudge_retried = false;
@@ -305,26 +303,6 @@ pub(super) async fn run_exec(
                     "本会话的模型已变化，本轮起即时生效（system 自述事实同步刷新）"
                 );
             }
-        }
-
-        // **轮次上限**：超限即停，并把「它转圈了」变成一条用户看得见的记录。
-        //
-        // 位置在压缩检查**之前**：压缩本身也是 LLM 请求，已经超限就不该再压。
-        // 走 `error` 终态而不是 `done`——任务没完成，标成成功会让用户以为交付了。
-        rounds_done += 1;
-        if rounds_done > MAX_ROUNDS {
-            let msg = format!(
-                "已连续执行 {rounds_done} 轮，超过单任务上限 {MAX_ROUNDS} 轮，已停止。\
-                 这通常意味着模型在同一个问题上反复尝试而无法推进。\
-                 请检查最近的对话与工具结果，调整任务描述或先手动完成其中一部分后重新提交。"
-            );
-            tracing::error!(run = %sink.run_id(), rounds = rounds_done, limit = MAX_ROUNDS, "任务超过轮次上限，停止执行");
-            let _ = sink.emit(&ChatEvent::error(msg));
-            // **必须返回 `None`**：`finalize_run` 对 `Some` 判 `done`、对 `None` 判
-            // `error`（并从 `sink.last_error()` 取文案，刚 emit 的那条就是它）。
-            // 返回 `Some` 会让会话列表把「转圈被截断」显示成成功——用户以为交付了。
-            // 2026-11-24 实测到过这个不一致：emit 的是 error 事件，落库却是 done。
-            return None;
         }
 
         // 每轮 LLM 调用前的自动压缩检查
@@ -837,9 +815,9 @@ pub(super) async fn run_exec(
     // 循环内所有退出都是 `return`（无 `break`），故此处不可达；保留一个带原因的收尾
     // 以防未来引入 `break` 时静默停住任务。
     //
-    // **迭代有上限**（`MAX_ROUNDS`，检查在循环顶部），它走的也是 `return None`，
-    // 所以不影响本段的「不可达」结论。原文此处在 2026-11-24 加轮次上限前写的是
-    // 「不设迭代上限」——那句话现在不成立，已改。
+    // **循环不设轮次上限**（2026-11-26 删除了 `MAX_ROUNDS`：它把一次正常的长任务截断成
+    // error，进而把 `/goal` 迁成 blocked）。退出只由取消、finish_task、以及各类
+    // 「环境没送完 / 模型只想不写」的有界追问负责，它们都走 `return`，不影响本段结论。
     #[allow(unreachable_code)]
     {
         let _ = sink.emit(&ChatEvent::error(
