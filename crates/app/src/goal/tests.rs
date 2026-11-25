@@ -2083,6 +2083,32 @@ async fn 普通run收尾时目标active不凭空续跑() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 另一半：目标仍 active 时收尾**必须**放行一轮——收尾段只放行「登记过的挂起」，
+/// 不能顺手把续跑关掉。挂起由 Stop 判定/让位在收尾前登记，这里直接模拟那一步。
+///
+/// 反向对照：收尾段只判 `goal_may_continue`、不再 `start_pending_kickoff` → 本用例红
+/// （`Settled::Idle`、没有新 run）。
+#[tokio::test]
+async fn 收尾时挂起的续跑会被放行一轮() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-settle-kickoff");
+    set_user_goal(&state.db, &sid, "目标续跑", None, None);
+    assert!(crate::goal::state::set_kickoff(
+        &state.goal,
+        &sid,
+        crate::goal::stop::Kickoff::Goal
+    ));
+
+    assert_eq!(
+        crate::agent::settle_after_run(&state, &sid, true),
+        crate::agent::Settled::KickedOff,
+        "目标 active + 有挂起 → 收尾段放行一轮"
+    );
+    let run = state.db.latest_run(&sid).unwrap().expect("续跑轮已落库");
+    assert!(crate::goal::is_goal_prompt(&run.user_content));
+    assert!(run.user_content.contains("目标续跑"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 收尾段的三条分支各走一次：队列优先 / 没挂起就不动 / 有挂起就按 `vwt` 放行一轮，
 /// 且放行只发生一次（挂起位被消化，不会留下“下一轮又续跑”的隐患）。
 ///
