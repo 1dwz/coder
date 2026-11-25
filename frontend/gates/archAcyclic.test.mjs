@@ -12,13 +12,15 @@
 // - 剥注释与字符串是**必需**的：不剥时注释里的 `crate::x` 会造出几十条假边
 //   （实测 220 条 vs 剥完 186 条）。
 // - 扫描面必须排除测试文件：测试大量跨模块调用，它们不构成生产依赖。
-// 唯一登记的方向 `state -> goal`（见 `ALLOWED_EDGES`）：`AppState` 持有会话小槽，槽的类型
-// 就是 `goal::state::GoalSlot`。登记只放行这一条边，没登记的环照样红。
 //
 // 反向对照（2026-11-15 实测）：给 `event.rs` 加 `use crate::db;` → 契约层出现业务依赖，
 // 同时 `archEdges` 与 `archAcyclic` 都红；把 `db` 指回 `routes` → 本门禁报「顶层模块成环」。
-// 2026-11-26 实测：删掉 `ALLOWED_EDGES` 里那条（或让 `goal` 再长一条未登记的反向边回
-// `state`）→ 本门禁点名 `[goal, state]` 并红。
+// `ALLOWED_EDGES` 现在是**空表**：任何边都不放行。
+// 2026-11-26：会话小槽从 `goal::state` 下沉到仓库根 `session_slot`（进程装配层持有它，
+// `goal` 侧只留类型表 `goal::state`），`state` 与 `goal` 之间只剩 `goal -> state` 一条方向。
+// 保留登记机制是为了以后确有装配层必需边时**只有一处放行口**；放行必须带理由并做反向对照。
+// 反向对照（2026-11-26 实测）：让 `goal` 再长一条回 `state` 的未登记反向边 → 本门禁点名
+// `[goal, state]` 并红；删掉 `ALLOWED_EDGES` 的登记项（若将来有）同样红。
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -170,15 +172,14 @@ const { adj, nodes } = buildGraph()
 const cycles = sccs(adj, nodes).filter((c) => c.length > 1)
 
 /**
- * 已登记的环内边：允许成环的**唯一**依据。
+ * 已登记的环内边：允许成环的**唯一**依据（当前为空——没有任何环被放行）。
  *
- * 为什么需要这一档：`state` 是进程装配层，`AppState` 必须持有各领域模块的手柄（`goal` 的
- * 会话小槽、`runs`、`mcp`……），因此 `state -> <领域>` 天然存在；而 `goal` 又要读
- * `state.goal` 记「本轮挂起了续跑」。`goal::state::GoalSlot` 已不含任何业务载荷，残留的环
- * 只剩这一条装配层的类型引用；真要消掉它得把会话小槽下沉成基础模块并改 `AppState` 的
- * 依赖方向——那是一轮与 Goal 无关的装配层重构。在此之前，这里只登记这一条。
+ * 2026-11-26 之前这里登记过 `state -> goal`：`AppState` 持有 `goal::state::GoalSlot`，而 `goal`
+ * 又处处吃 `SharedState`。当时靠登记放行，代价是 `goal` 与小槽绑在一起。现在小槽下沉成
+ * `crate::session_slot`（两个方向都不依赖），环消失了，登记随之清空。
+ * 若将来确有装配层必需边：登记要写明理由，并做反向对照（删掉登记 → 本门禁必须红）。
  */
-const ALLOWED_EDGES = new Set(['state -> goal'])
+const ALLOWED_EDGES = new Set()
 
 
 const cases = []

@@ -40,7 +40,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     /// 目标模块的进程内小状态（Qoder `ThreadSession` 的 `pendingGoalKickoff` / `writtenAt`）。
     /// 见 `goal::state`。测试各装配一个 `SharedState`，因此读数天然按实例隔离。
-    pub goal: crate::goal::state::GoalSlot,
+    pub goal: crate::session_slot::GoalSlot,
 }
 
 pub type SharedState = Arc<AppState>;

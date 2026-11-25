@@ -39,7 +39,6 @@
 pub mod engine;
 pub mod manager;
 pub mod prompt;
-pub mod session_slot;
 pub mod state;
 pub mod stop;
 pub mod tool;

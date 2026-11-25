@@ -646,8 +646,8 @@ pub(super) async fn cancel_run(
         }
     };
     if let Some(session_id) = session_of_run {
-        let in_goal_mode = crate::goal::session_slot::goal_at_start(&state.goal, &session_id)
-            .is_some_and(|g| g.active);
+        let in_goal_mode =
+            crate::goal::state::goal_at_start(&state.goal, &session_id).is_some_and(|g| g.active);
         if in_goal_mode {
             if let Ok(Some(change)) =
                 crate::goal::manager::pause_for_interrupt(&state.db, &session_id)

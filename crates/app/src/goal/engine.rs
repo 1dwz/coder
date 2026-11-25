@@ -25,7 +25,7 @@ use super::stop::Kickoff;
 /// 请求**开头**就在目标模式下（hook 上下文的 `goalActive`），且该目标此刻仍 `active`
 /// （不是本轮被 Stop 判定暂停/标完成的那个）。不满足 ⇒ 不记轮次与墙钟。
 fn counts_toward_goal(state: &SharedState, session_id: &str) -> bool {
-    super::session_slot::goal_at_start(&state.goal, session_id).is_some_and(|g| g.active)
+    super::state::goal_at_start(&state.goal, session_id).is_some_and(|g| g.active)
         && super::stop::will_continue(&state.db, session_id)
 }
 
@@ -145,7 +145,7 @@ pub async fn after_run(
     // Qoder `qEo`：记账以「请求开头是否在目标模式下」（hook 上下文的 `goalActive` / `goalId`）
     // 为准。开头没有目标、跑着跑着才设上的（kickoff 那条 run）这里**不**记——那条目标的
     // 第一笔记账由它的 Stop 判定做。
-    let at_start = super::session_slot::goal_at_start(&state.goal, session_id);
+    let at_start = super::state::goal_at_start(&state.goal, session_id);
     state.goal.clear_goal_at_start(session_id);
     let goal = match manager::refresh(&state.db, session_id) {
         Ok(Some(g)) => g,

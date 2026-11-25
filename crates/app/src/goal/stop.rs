@@ -24,7 +24,7 @@ use crate::runs::RunSink;
 use crate::state::SharedState;
 
 use super::manager::{self, Origin};
-pub use super::session_slot::Kickoff;
+pub use super::state::Kickoff;
 
 /// Stop 判定的动作（Qoder `decision`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,14 +277,14 @@ pub fn has_goal(state: &SharedState, session_id: &str) -> bool {
 ///
 /// 与 [`has_goal`] 分开：`complete` 的判定会把目标删掉，收尾后再读就不存在了；
 /// 收尾记录（`done` / `interrupted` 等）要写的是「这次请求跑的时候有没有目标」。
-pub fn goal_at_start(state: &SharedState, session_id: &str) -> super::session_slot::GoalAtStart {
+pub fn goal_at_start(state: &SharedState, session_id: &str) -> super::state::GoalAtStart {
     match manager::refresh(&state.db, session_id) {
-        Ok(Some(goal)) => super::session_slot::GoalAtStart {
+        Ok(Some(goal)) => super::state::GoalAtStart {
             active: goal.is_active(),
             status: Some(goal.status),
             goal_id: Some(goal.goal_id),
         },
-        _ => super::session_slot::GoalAtStart {
+        _ => super::state::GoalAtStart {
             active: false,
             status: None,
             goal_id: None,
@@ -383,7 +383,7 @@ fn continue_if_idle_with(
         // Qoder：`isTurnRunning()` → return（本轮结束时 Stop hook 接管）；
         //        `isTurnFinishing()` → 挂起，延后到 `onTurnSettled` 再试。
         if !running {
-            super::session_slot::set_kickoff(&state.goal, session_id, kickoff);
+            super::state::set_kickoff(&state.goal, session_id, kickoff);
         }
         return false;
     }
@@ -424,7 +424,7 @@ fn start_kickoff(state: &SharedState, session_id: &str, goal: &SessionGoal, text
         state.runs.finish(&run.id);
         return false;
     }
-    super::session_slot::set_started_run(&state.goal, session_id, &run.id);
+    super::state::set_started_run(&state.goal, session_id, &run.id);
     tracing::info!(session = %session_id, run = %run.id, goal = %goal.goal_id, "目标续跑已开始");
     true
 }
@@ -433,16 +433,16 @@ fn start_kickoff(state: &SharedState, session_id: &str, goal: &SessionGoal, text
 ///
 /// 记在 [`super::state::GoalSlot`] 而不是「事后查会话的活跃 run」：忙碌时命令同样有活跃 run，
 /// 事后查会把「没有建 run」误报成「建了 run」（HTTP 202 + 前端跳转），而那条 run 是用户的。
-pub use super::session_slot::StartedRun;
+pub use super::state::StartedRun;
 
 /// 取走并清空「刚刚建出的 kickoff run」（一次性，只属于这条命令的回执）。
 pub fn take_started_run(state: &SharedState, session_id: &str) -> Option<StartedRun> {
-    super::session_slot::take_started_run(&state.goal, session_id)
+    super::state::take_started_run(&state.goal, session_id)
 }
 
 /// `flushPendingGoalKickoff`（`onTurnSettled` 时调用）：仅当确实挂起过才重试。
 pub fn flush_pending_kickoff(state: &SharedState, session_id: &str) {
-    let Some(kickoff) = super::session_slot::take_kickoff(&state.goal, session_id) else {
+    let Some(kickoff) = super::state::take_kickoff(&state.goal, session_id) else {
         return;
     };
     continue_if_idle_with(state, session_id, kickoff, false);
@@ -481,7 +481,7 @@ pub fn kickoff_or_defer(state: &SharedState, session_id: &str, kickoff: Kickoff)
     if !state.goal.is_turn_running(session_id)
         && state.runs.active_run_for_session(session_id).is_some()
     {
-        super::session_slot::set_kickoff(&state.goal, session_id, kickoff);
+        super::state::set_kickoff(&state.goal, session_id, kickoff);
         return;
     }
     continue_if_idle_with(state, session_id, kickoff, false);
