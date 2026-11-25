@@ -210,7 +210,7 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 
 ## 7. 与原文的偏差
 
-完整清单（D1–D15，逐条原因）见 [\`DESIGN-goal-qoder.md\`](./DESIGN-goal-qoder.md) §八。最常被问到的三条：
+完整清单（D1–D19，逐条原因）见 [\`DESIGN-goal-qoder.md\`](./DESIGN-goal-qoder.md) §八。最常被问到的三条：
 
 - **D1** 宿主提示的「不计为消息」：Qoder \`isMeta\`，本仓按正文前缀打 \`messages.kind\`。
 - **D4** \`credits\` 只有字段：本仓没有 credits 来源；\`usage_limited\` / \`budget_limited\` 由宿主按

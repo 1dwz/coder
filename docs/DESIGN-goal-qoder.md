@@ -337,6 +337,28 @@ You have used up all turns but have not yet completed the task. You are granted 
 ```
 
 
+### 1.11 主进程与渲染层（`app.asar` 的 `out/main` / `out/renderer`，2026-11-26 实测）
+
+反编译范围扩展到 `resources/app.asar` 的 `out/main/electronMain.js`（12.2 MB）与 `out/renderer/assets/*.js`。
+结论：**Goal 的状态机与全部模型可见文本都在 worker 里**；宿主侧只有胶水与一个设置项。原文如下（字符串为明文，未混淆）。
+
+| 位置（符号） | 原文 | 语义 |
+| --- | --- | --- |
+| `Session.setGoal(e, i, r)` | `if(!o.objective&&!o.status&&o.creditsBudget===void 0)throw new Error("Goal 更新缺少有效参数。")` | 缺参数即拒；`objective` 先 `trim()` |
+| `Session.setGoal(e, i, r)`（`r` = 期望的 `turnId`） | `if((this.activeTurn?.turnId??null)!==r)throw BE("CHAT_SESSION_CONFLICT","中断目标已经失效。")` | 带 `turnId` 的目标改动要求**仍是同一个 turn**，否则会话冲突 |
+| `Session.startGoal` | `const r=(e==="resume"||e.objective===void 0?void 0:HGe(e.objective).trim())??i.displayText??""` | `resume` 不传正文；否则用渲染层给的显示文本 |
+| `Session.resumeGoal` | 先 `sync-runtime-controls{goalMaxTurns:e}`，再 `resume-goal` | 恢复前把设置里的轮次上限同步给 worker（= S8 的 `goalMaxTurns` 来源） |
+| `Session.setGoalMaxTurns(e)` | `if(e!==null&&e!==ZNe&&(!Number.isSafeInteger(e)||e<=0))throw new Error("EXECUTION_GOAL_MAX_TURNS_INVALID")` | `null` = 恢复默认；其余必须是正整数（`-1` 走专门的「不限」哨兵 `ZNe`） |
+| `GRi()`（会话动作视图） | `goalAction: t.goal?.status==="active" ? "pause" : t.goal?.status==="paused" ? "resume" : null` | 界面只给 `active` 提供暂停、只给 `paused` 提供恢复；`blocked` / `limit` / `complete` 不给动作 |
+| 同函数 | `interruptTurnId = activeTurnAction==="interrupt-running" && activeTurn.state==="running" ? turnId : null` | **停止按钮**在 turn 运行中才出现；宿主没有单独的 goal 停止入口 |
+| `stopBackgroundTasksForUserInterrupt()` | `stopBackgroundTasksForSessionSuspension("user_interrupt")` | `user_interrupt` 只用于**后台任务**的挂起原因，不直接改目标状态 |
+| 渲染层 `settings.goalMaxTurns` | `目标驱动执行` / `设置新目标的最大执行轮数。选择“不限”后会持续推进，直到目标完成、阻塞、用量受限或你手动暂停；不会改变当前目标。` / `不限` / `目标驱动执行设置保存失败，请重试。` | 设置项标题、说明、不限取值、失败提示 |
+| 渲染层计划批准 | `以目标模式执行此计划` / `以完成目标为导向，持续执行，并根据结果调整后续步骤。`（`approveWithGoalChoice`） | 计划批准的第二个按钮（= §5.2 的 `ExitPlanMode + startGoal`） |
+| 渲染层 composer | `goalMode` = `目标`；`resourceMenu.goalModeEnabled`（默认 `!0`）与 `goalModeSelected` | 输入框「目标模式」开关；选中后首轮输入带 `goalSetInput` + `goalMaxTurns` |
+
+**用户中断 → 暂停目标：本版反编译的宿主代码里找不到直接调用。** `pauseForInterrupt` 在全仓 50 个 un­packed JS 文件与
+`out/` 全部产物中都检索不到；`user_interrupt` 的唯一用途是后台任务挂起的 reason。本仓「点停止 = 暂停目标」
+（§4.4）仍按 worker 侧 `pauseForInterrupt` 的语义实现，但**它的宿主触发点在本版里属待验证**（V7）。
 ## 二、模块结构与事实来源
 
 | 层 | 位置（反编译符号） | 职责 |
@@ -543,6 +565,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | V4 | agent 循环里的终止原因 `terminateReason:"MAX_TURNS"` 与 Goal 的关系 | 两者都存在；Goal 用 Stop hook 硬上限（`recordTurn`），agent loop 的 max turns 是另一条线路，未见联动 | 设 `max_turns` 后观察 goal 状态 |
 | V5 | 端点/UI「目标条」「徽标」 | renderer 中未找到 goal 专用组件；只有 `chatSessions.getGoal` 客户端方法、`goalModeSelected` 开关与计划批准按钮 | 打开 Qoder CN 观察 |
 | V6 | 目标里的「任务对象」（`current_time`、`planWasActive`） | `planWasActive` 只由 `syncPlanState` 记录；`customContext` 原样随身 | — |
+| V7 | 「点停止 = 暂停目标」的宿主触发点 | 本版 `out/main` + `out/renderer` 全量检索不到 `pauseForInterrupt`；`user_interrupt` 只出现在后台任务挂起。worker 侧函数存在（`pauseForInterrupt({triggerSource:"user_interrupt"})`） | 运行实例点停止后看目标状态；或找是否有未解包的宿主分片 |
 
 ## 八、复刻落点与差异报告
 
@@ -588,6 +611,10 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D13 | Goal 重试 | Qoder 协议层没有 Goal 级重试入口（重试属于 run）；Coder 同样不新增，run 级重试后由 Stop 判定自然续跑（`goal_still_active`） | 与原文一致；记录在此以免被当成遗漏 |
 | D14 | 裸 `/goal` 的 `**Goal:** … **Status:** … **Turns:** … **Time:** …` 状态卡与 `No active goal. Use /goal …` 提示 | 本仓的目标条常驻会话顶部（有目标就显示正文/状态/轮次/token/耗时），没有把同一份信息再渲染成一条聊天卡片；`ACK_NO_GOAL_VIEW` / `ACK_UNDEFINED_GOAL` 两条原文保留并逐字校验，但没有调用方（与 `L8l` 同理） | 前端 `GoalBar` 已覆盖同一信息；补卡片会和目标条重复且两种措辞迟早分叉 |
 | D15 | `create_goal` 已有目标时的 `returnDisplay: "Goal already exists."` | 本仓工具结果只有一段 `tool_result` 文本，没有 Qoder 的 `returnDisplay` 通道 | `ACK_CREATE_EXISTS_DISPLAY` 保留并逐字校验，无调用方（模型看到的是长句，与原文的模型可见文本一致） |
+| D16 | 恢复按钮的可用状态 | Qoder 宿主只给 `paused` 提供恢复（`goalAction`）；Coder 的 `canResume` 还给 `blocked`（worker 的 `activateAfterResume` 本来就接受 paused/blocked） | 差别来自宿主视图层，不是状态机；Coder 直接以状态机为准，`blocked` 也能一键恢复 |
+| D17 | 「目标模式」输入开关 | Qoder 的 composer 有 `goalModeSelected` 开关，选中后首轮输入带 `goalSetInput` + `goalMaxTurns`；Coder 的目标模式就是「设了目标」本身（输入框直接发 `/goal`） | 两种入口落到同一状态机；Coder 没有独立的「仅本轮生效」开关语义 |
+| D18 | 带 `turnId` 的目标改动冲突校验 | Qoder 宿主允许渲染层携带期望的 `turnId`，turn 已换就拒绝（会话冲突） | Coder 的命令端点没有 turn 概念（一次 `/goal` 就是不建 run 的状态改动），因此不复制这条冲突校验 |
+| D19 | `Goal 更新缺少有效参数。` | Qoder 宿主缺参数时抛这句 | Coder 的对应路径是 `/goal` 解析：缺正文回原文 `Usage: …`，非法轮次回 `Invalid --turns value …`（都是 worker 侧原文，见 D 系列上表） |
 
 ### 8.3 2026-11-26 第二轮对查中修正的偏差（原文 → 实现）
 
