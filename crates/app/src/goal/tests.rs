@@ -664,21 +664,25 @@ fn 斜杠命令解析() {
     assert_eq!(
         parse_command("/goal 把 p95 降到 120ms"),
         Some(Command::Set {
-            objective: "把 p95 降到 120ms".into()
+            objective: "把 p95 降到 120ms".into(),
+            deprecated_set: false,
+            invalid_turns: None,
         })
     );
     assert_eq!(
         parse_command("/goal 修绿 --turns 5"),
         Some(Command::SetWithTurns {
             objective: "修绿".into(),
-            max_turns: Some(5)
+            max_turns: Some(5),
+            deprecated_set: false,
         })
     );
     assert_eq!(
         parse_command("/goal 修绿 --turns -1"),
         Some(Command::SetWithTurns {
             objective: "修绿".into(),
-            max_turns: Some(-1)
+            max_turns: Some(-1),
+            deprecated_set: false,
         })
     );
     // 参数在中间时，后半句原样接回去（Qoder：去掉 `--turns <v>` 这一段）。
@@ -686,27 +690,69 @@ fn 斜杠命令解析() {
         parse_command("/goal 修绿 --turns 7 并提交"),
         Some(Command::SetWithTurns {
             objective: "修绿  并提交".into(),
-            max_turns: Some(7)
+            max_turns: Some(7),
+            deprecated_set: false,
         })
     );
-    // 非法值保留原文（不截断），整体当正文。
+    // 非法值：Qoder `uud` 记 `invalidTurnsValue`、由调用方报错（不静默当作正文）。
     assert_eq!(
         parse_command("/goal 修绿 --turns 0"),
         Some(Command::Set {
-            objective: "修绿 --turns 0".into()
+            objective: "修绿 --turns 0".into(),
+            deprecated_set: false,
+            invalid_turns: Some("0".into()),
         })
     );
     assert_eq!(
         parse_command("/goal 修绿 --turns 1.5"),
         Some(Command::Set {
-            objective: "修绿 --turns 1.5".into()
+            objective: "修绿 --turns 1.5".into(),
+            deprecated_set: false,
+            invalid_turns: Some("1.5".into()),
+        })
+    );
+    // 只有 `--turns`、没有正文：回 usage（`Set` 空正文 + 无非法值）。
+    assert_eq!(
+        parse_command("/goal --turns 5"),
+        Some(Command::Set {
+            objective: String::new(),
+            deprecated_set: false,
+            invalid_turns: None,
         })
     );
     // `--turns5` 不是参数。
     assert_eq!(
         parse_command("/goal 修绿 --turns5"),
         Some(Command::Set {
-            objective: "修绿 --turns5".into()
+            objective: "修绿 --turns5".into(),
+            deprecated_set: false,
+            invalid_turns: None,
+        })
+    );
+    // `/goal set …` 已弃用：仍按 `/goal <objective>` 解析，但带回执标记。
+    assert_eq!(
+        parse_command("/goal set 修绿"),
+        Some(Command::Set {
+            objective: "修绿".into(),
+            deprecated_set: true,
+            invalid_turns: None,
+        })
+    );
+    assert_eq!(
+        parse_command("/goal set 修绿 --turns 5"),
+        Some(Command::SetWithTurns {
+            objective: "修绿".into(),
+            max_turns: Some(5),
+            deprecated_set: true,
+        })
+    );
+    // `setting` 不是 `set`：整句是正文。
+    assert_eq!(
+        parse_command("/goal setting up ci"),
+        Some(Command::Set {
+            objective: "setting up ci".into(),
+            deprecated_set: false,
+            invalid_turns: None,
         })
     );
     assert_eq!(parse_command("/goalkeeper 进球"), None);
@@ -714,7 +760,9 @@ fn 斜杠命令解析() {
     assert_eq!(
         parse_command("/goal Pause"),
         Some(Command::Set {
-            objective: "Pause".into()
+            objective: "Pause".into(),
+            deprecated_set: false,
+            invalid_turns: None,
         }),
         "命令词大小写敏感：`Pause` 是目标正文"
     );
@@ -1117,6 +1165,9 @@ async fn 设置命令立即开跑且正文是dud版本() {
         &sid,
         crate::goal::Command::Set {
             objective: "重构存储层".into(),
+
+            deprecated_set: false,
+            invalid_turns: None,
         },
         None,
     )
@@ -1160,6 +1211,8 @@ async fn 带轮次的设置与工具版正文() {
         crate::goal::Command::SetWithTurns {
             objective: "修绿".into(),
             max_turns: Some(5),
+
+            deprecated_set: false,
         },
         None,
     )
@@ -1239,6 +1292,9 @@ async fn 暂停恢复清除的回执() {
         &sid,
         crate::goal::Command::Set {
             objective: "目标正文".into(),
+
+            deprecated_set: false,
+            invalid_turns: None,
         },
         None,
     )
@@ -1325,6 +1381,9 @@ fn 关闭功能后仍可暂停与清除() {
     for cmd in [
         crate::goal::Command::Set {
             objective: "新目标".into(),
+
+            deprecated_set: false,
+            invalid_turns: None,
         },
         crate::goal::Command::Resume,
     ] {
@@ -1489,6 +1548,9 @@ async fn 取消任务暂停目标并发原文提示() {
         &sid,
         crate::goal::Command::Set {
             objective: "目标正文".into(),
+
+            deprecated_set: false,
+            invalid_turns: None,
         },
         None,
     )
@@ -1778,5 +1840,109 @@ fn 恢复正文前缀后只有一个空格() {
         "{r:?}"
     );
     assert!(!r.contains("resumed.  "), "不允许双空格");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 运行中的目标：Qoder 先把 `G8l` 以 `commandMode:"prompt", priority:"next", isMeta:true`
+/// 插进当前 turn，再 `continueGoalIfIdle()`。`isTurnRunning()` 为真时 kickoff 让位，
+/// 所以「目标设了却一轮都没跑」只可能发生在提示**没插进去**的情况——两条必须一起验。
+///
+/// 反向对照：删掉 `request_input` 分支（只补状态）→ 第 1 条红；
+/// 把 `kind` 改成 `"input"` → 第 2 条红。
+#[tokio::test]
+async fn 运行中改目标先插提示再续跑() {
+    let (state, dir, sid, _sink) = fixture("goal-cmd-prompt-first");
+    state.runs.finish("run-goal-cmd-prompt-first");
+    let busy = state
+        .db
+        .create_run_if_idle(&sid, "先跑着", None)
+        .expect("占住活跃位");
+    let active = state
+        .runs
+        .ensure_active(&busy.id, &sid)
+        .expect("把当前 run 登记回活跃位");
+    state.goal.begin_turn(&sid);
+    let out = crate::goal::engine::set_goal_and_start(&state, &sid, "新目标", None, None, true)
+        .expect("设置本身必须成功");
+    assert!(
+        out.run.is_none(),
+        "运行中改目标不另建 run（由本轮 Stop hook 接管）"
+    );
+    let pending = state
+        .db
+        .list_run_inputs(&busy.id)
+        .expect("读补入输入")
+        .into_iter()
+        .next()
+        .expect("运行中改目标必须补一条 G8l 提示，否则目标永远不启动");
+    assert_eq!(
+        pending.content,
+        crate::goal::objective_updated_prompt(&out.goal.clone().unwrap()),
+        "补入的正文就是 G8l 原文（zct 逐字渲染）"
+    );
+    assert_eq!(
+        pending.kind.as_deref(),
+        Some(crate::goal::OBJECTIVE_KIND),
+        "以宿主提示（isMeta 替身）身份插入，前端不显示成用户气泡"
+    );
+    assert!(active.has_pending_inputs(), "内存队列同一份");
+    state.runs.finish(&busy.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Qoder `fud/pud` 的 `continueGoalIfIdle()`：会话空闲时 kickoff 必须真的建出下一轮，
+/// 且正文指向当前目标（续跑正文 = `vwt`/`dud`，不是空轮）。
+///
+/// 反向对照：把 `kickoff_now_slash` 的「已空闲」分支改成直接 `return false` → 本用例红。
+#[tokio::test]
+async fn 空闲后kickoff建出指向目标的续跑轮() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-cmd-kickoff");
+    let out = crate::goal::engine::set_goal_and_start(&state, &sid, "新目标", None, None, true)
+        .expect("设置");
+    let run = out.run.expect("空闲设置必须当场开跑");
+    assert!(run.user_content.contains("新目标"), "首轮正文指向目标");
+    // 测试态的 spawn 回调会让 mock 分支极快跑完并释放 entry：这里验的是「kickoff 真的
+    // 调用了 spawn_run」（没有登记入口的 kickoff 连 latest_run 都不会有）。
+    assert!(state.db.latest_run(&sid).unwrap().is_some());
+    state.runs.request_cancel(&run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/goal` 的固定提示（usage / 非法 `--turns` / `set` 弃用）与原文副本逐字一致。
+///
+/// 反向对照：把 `USAGE_TEXT` 里的 `--turns <number>` 改成 `--turns N` → 本用例红。
+#[test]
+fn 命令提示逐字等于原文() {
+    let golden: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/goal-templates.json"
+    )))
+    .expect("原文副本必须是合法 JSON");
+    let want = |k: &str| golden.get(k).and_then(|v| v.as_str()).unwrap_or("<缺键>");
+    assert_eq!(crate::goal::USAGE_TEXT, want("cmd_usage"));
+    assert_eq!(
+        crate::goal::invalid_turns_text("0"),
+        want("cmd_invalid_turns").replace("<v>", "0")
+    );
+    assert_eq!(crate::goal::DEPRECATED_SET_TEXT, want("cmd_deprecated_set"));
+}
+
+/// 非法 `--turns` 在执行层回 Qoder 原文错误，且**不建目标**。
+///
+/// 反向对照：解析层把非法值静默当正文（旧行为）→ 本用例红（目标会被建出来）。
+#[tokio::test]
+async fn 非法轮次参数不建目标并回原文错误() {
+    let (state, dir, sid, _sink) = idle_fixture("goal-cmd-bad-turns");
+    let command = crate::goal::parse_command("/goal 修绿 --turns 0").expect("是命令");
+    let err = match crate::goal::engine::run_command(&state, &sid, command, None) {
+        Ok(_) => panic!("非法 --turns 必须报错，不得建目标"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        err.to_string(),
+        crate::goal::invalid_turns_text("0"),
+        "Qoder `uud` 原文错误"
+    );
+    assert!(state.db.session_goal(&sid).unwrap().is_none(), "不得建目标");
     let _ = std::fs::remove_dir_all(&dir);
 }

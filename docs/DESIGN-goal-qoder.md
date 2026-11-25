@@ -577,3 +577,14 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D9 | 轮次记账粒度 | Qoder 一个 turn = 一次模型回答 + 工具；Coder 一次模型调用结一次账（可能一请求多轮），`turns_used` 在长任务上增长更快，单位不同但判据（`jne`）一致 |
 | D10 | 目标条与设置项 `goal_enabled` / `goal_max_token_budget` | Qoder 协议层没有这两项（由产品 UI 能力开关隐式表达）；Coder 是宿主设置，默认开、不影响无目标会话 |
 | D11 | `goal_state` 附件的 `time used:` 行 | Qoder 用 `timeUsedSeconds`（含本轮未结算时长）；Coder 用 `time_used_seconds + run_seconds`。行内其余文字逐字一致（`其它模型可见正文与原文一致` 逐行比骨架，仅该行另判） |
+| D12 | 运行中改目标时，Qoder 只「插 `G8l` 提示 + `continueGoalIfIdle()`」；Coder 额外让 kickoff 立刻触发 | 本仓没有 Qoder worker 那种「请求刚提交时 `isTurnRunning()` 为假」的中间态：`is_turn_running` 在整个请求期间为真。只照搬顺序会让适配层**永不插入**提示、目标也永不启动。现在的落点：先 `request_input`（`kind=goal_objective`）追平顺序，再调 kickoff——会话真有活跃 run 时 kickoff 让位给收尾挂起（与 Qoder 让位分支同一结果） |
+| D13 | Goal 重试 | Qoder 协议层没有 Goal 级重试入口（重试属于 run）；Coder 同样不新增，run 级重试后由 Stop 判定自然续跑（`goal_still_active`） | 与原文一致；记录在此以免被当成遗漏 |
+
+### 8.3 2026-11-26 第二轮对查中修正的偏差（原文 → 实现）
+
+| 偏差（修正前） | 原文证据 | 修正后的落点与用例 |
+| --- | --- | --- |
+| 运行中改目标只补提示、从不触发 kickoff（若适配层不插提示则目标永不启动） | §4.1（`setGoal` 后 `continueGoalIfIdle()`）、§4.2 | `engine::set_goal_and_start` 先 `request_input` 再 kickoff；`运行中改目标先插提示再续跑`、`空闲后kickoff建出指向目标的续跑轮` |
+| `--turns` 非法值被静默当作目标正文（会建出目标） | §5.1 `uud` 的 `invalidTurnsValue` + §1.9 原文错误 | `parse_set` 记 `invalid_turns`；`run_command` 回 `Invalid --turns value "<v>" …` 且 400；`斜杠命令解析`、`非法轮次参数不建目标并回原文错误` |
+| 只有 `--turns` 无正文：按正文建目标 | §5.2 无 objective → `Usage: /goal …` | `parse_set` 产出空正文；`run_command` 回 usage；`斜杠命令解析` |
+| `/goal set …` 被当成正文 `set …` | §5.2「`/goal set` 已弃用」 | 解析时剥掉 `set` 并带 `deprecated_set`，执行前播报 `Note: "/goal set" is deprecated …`；`斜杠命令解析` |

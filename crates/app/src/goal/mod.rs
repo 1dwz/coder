@@ -80,7 +80,14 @@ pub enum Command {
     /// 清除目标。
     Clear,
     /// 设置/替换目标并开一轮。
-    Set { objective: String },
+    ///
+    /// `deprecated_set`：输入是 `/goal set <objective>`（Qoder 先回一条弃用提示，再照常执行）。
+    /// `invalid_turns`：`--turns` 的值非法（Qoder 原文错误；不能静默当成目标正文）。
+    Set {
+        objective: String,
+        deprecated_set: bool,
+        invalid_turns: Option<String>,
+    },
     /// 裸 `/goal`（无参数）：Qoder `mFs.action` 里 `arg` 为空时走 `fFs`——只**查看**当前目标
     /// （`**Goal:** … / **Status:** … / **Turns:** … / **Time:** …`），从不创建目标。
     ///
@@ -92,14 +99,27 @@ pub enum Command {
     /// `/goal <objective> [--turns <n>]`：带轮次预算的设置（Qoder `uud` 的逐字对应）。
     ///
     /// `max_turns = None` 时沿用当前设置的默认轮次预算（Qoder `setGoal` 的
-    /// `A.maxTurns ?? this.goalMaxTurns`）。
+    /// `A.maxTurns ?? this.goalMaxTurns`）。`deprecated_set` 同 [`Command::Set`]。
     SetWithTurns {
         objective: String,
         max_turns: Option<i64>,
+        deprecated_set: bool,
     },
 }
 
 /// Qoder \`setGoalMaxTurns\` 的默认值（设置键 \`chatSession.goalMaxTurns\`，默认 20）。
+/// `/goal` 回执原文（Qoder `mFs` 的三个固定提示；文案逐字取自反编译，见 `docs/DESIGN-goal-qoder.md` §1.9）。
+pub const USAGE_TEXT: &str = "Usage: /goal `<description> [--turns <number>]`";
+
+/// `Invalid --turns value "<v>" — expected a positive integer or -1. Usage: …`
+pub fn invalid_turns_text(value: &str) -> String {
+    format!("Invalid --turns value \"{value}\" — expected a positive integer or -1. {USAGE_TEXT}")
+}
+
+/// `/goal set …` 的弃用提示。
+pub const DEPRECATED_SET_TEXT: &str =
+    "Note: \"/goal set\" is deprecated — use \"/goal `<objective>`\" instead.";
+
 pub const MAX_TURNS_KEY: &str = "goal_max_turns";
 
 /// Qoder \`$fe\`：\`chatSession.goalMaxTurns\` 允许的取值（\`-1\` = 不限）。
@@ -247,37 +267,45 @@ pub fn parse_command(content: &str) -> Option<Command> {
 /// \`invalidTurnsValue\` 里、由调用方报错；本仓让目标正文原样带上它，
 /// 读起来仍是一条完整的目标，而不是被截掉尾巴的半句话。
 fn parse_set(arg: &str) -> Command {
+    // `/goal set <objective>`：Qoder 仍执行，但先回一条弃用提示（`Note: "/goal set" …`）。
+    let (arg, deprecated_set) = match arg.strip_prefix("set") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+            (rest.trim(), true)
+        }
+        _ => (arg, false),
+    };
+    let plain = |objective: String, invalid_turns: Option<String>| Command::Set {
+        objective,
+        deprecated_set,
+        invalid_turns,
+    };
     let Some(pos) = arg.find("--turns") else {
-        return Command::Set {
-            objective: arg.to_string(),
-        };
+        return plain(arg.to_string(), None);
     };
     let after = &arg[pos + "--turns".len()..];
     let trimmed = after.trim_start();
     if trimmed.len() == after.len() {
         // `--turns5` 不是参数：整体当正文。
-        return Command::Set {
-            objective: arg.to_string(),
-        };
+        return plain(arg.to_string(), None);
     }
     // 参数值到下一个空白为止；它后面剩下的原文原样接回去。
     let value_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     let value = &trimmed[..value_len];
     let tail = &trimmed[value_len..];
-    let valid = value
-        .parse::<i64>()
-        .is_ok_and(|v| v == crate::db::UNLIMITED_GOAL_TURNS || v > 0);
     let objective = format!("{}{tail}", &arg[..pos]);
     let objective = objective.trim().to_string();
-    if valid && !objective.is_empty() {
-        Command::SetWithTurns {
-            objective,
-            max_turns: Some(value.parse().unwrap_or(crate::db::DEFAULT_GOAL_MAX_TURNS)),
+    match value.parse::<i64>() {
+        Ok(v) if (v == crate::db::UNLIMITED_GOAL_TURNS || v > 0) && !objective.is_empty() => {
+            Command::SetWithTurns {
+                objective,
+                max_turns: Some(v),
+                deprecated_set,
+            }
         }
-    } else {
-        Command::Set {
-            objective: arg.to_string(),
-        }
+        // 只有参数、没有正文：Qoder 回 usage 且不建目标。
+        Ok(_) if objective.is_empty() => plain(String::new(), None),
+        // Qoder `uud`：非法值记在 `invalidTurnsValue`，由调用方报错（不静默当成正文）。
+        _ => plain(arg.to_string(), Some(value.to_string())),
     }
 }
 

@@ -3068,6 +3068,9 @@ async fn 清除目标的提示落进会话() {
         &sid,
         crate::goal::Command::Set {
             objective: "目标正文".into(),
+
+            deprecated_set: false,
+            invalid_turns: None,
         },
         None,
     )

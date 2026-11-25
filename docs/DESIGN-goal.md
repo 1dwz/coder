@@ -144,7 +144,7 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 | 状态 | \`active\` / \`paused\` / \`blocked\` / \`usage_limited\` / \`budget_limited\` / \`complete\` |
 | 工具 | \`get_goal\` / \`create_goal\` / \`update_goal\`（\`goal::tool::tool_defs\`，随总开关追加；描述与参数逐字来自原文） |
 | 端 | \`GET\` / \`POST\` / \`DELETE /api/sessions/:id/goal\`（\`Set\` 成功开跑回 202；\`POST\` 体带 \`notice\` / \`replay\`） |
-| 命令 | \`/goal <目标> [--turns N]\`、\`/goal pause\|resume\|clear\|view\|status\`、裸 \`/goal\`（= 查看，Qoder \`fFs\`）；解析唯一实现 \`goal::parse_command\` |
+| 命令 | \`/goal <目标> [--turns N]\`、\`/goal pause\|resume\|clear\|view\|status\`、裸 \`/goal\`（= 查看，Qoder \`fFs\`）；`--turns` 非法 / 只有参数无正文 / \`set\` 弃用都按原文回执（`goal::USAGE_TEXT` / `invalid_turns_text` / `DEPRECATED_SET_TEXT`）；解析唯一实现 \`goal::parse_command\` |
 | Stop hook | \`goal::stop::stop_decision\`（\`deny\` 注入续跑提示继续本轮；\`allow\` 收尾） |
 | 事件 | \`ChatEvent::GoalUpdated { goal }\`（\`null\` = 清除）、\`ChatEvent::Notice { text }\`（clear/pause 回执与停止提示） |
 | \`messages.kind\` | \`goal_continuation\`（续跑/设置/改写提示）、\`goal_resumed\`（\`Goal resumed.\`）、\`goal_notice\`（状态提示行）、\`goal_objective\`（运行中改写目标的 steering） |
@@ -163,8 +163,9 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
   （\`sdk_set\` / \`sdk_resume\` / \`exit_plan_mode\`）未实现；状态迁移本身已由
   \`/goal\`、工具与 Stop hook 覆盖（差异报告 D6）。
 - **没有目标草稿审批**：\`/goal\` 直接设置并开跑（与原文一致）。
-- **运行中改目标**：会话忙碌时 \`/goal <新目标>\` 不新建 run，而是把 \`G8l\` 原文经
-  既有补入通道送进当前 run 的轮边界（前端显示为「目标更新」折叠条）。
+- **运行中改目标**：会话忙碌时先按原文顺序把 `G8l` 经补入通道送进当前 run 的轮边界
+  （前端显示为「目标更新」折叠条），再走 `continueGoalIfIdle()` 等价的 kickoff——
+  会话真有活跃 run 时让位给收尾挂起（差异报告 D12）。
 - **credits 只有字段没有写入方**（差异报告 D4）。
 - **重启后当前轮的墙钟会丢**：\`Instant\` 存内存；目标总耗时不会倒退，只少记被中断那段。
 
@@ -209,7 +210,7 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 
 ## 7. 与原文的偏差
 
-完整清单（D1–D10，逐条原因）见 [\`DESIGN-goal-qoder.md\`](./DESIGN-goal-qoder.md) §八。最常被问到的三条：
+完整清单（D1–D13，逐条原因）见 [\`DESIGN-goal-qoder.md\`](./DESIGN-goal-qoder.md) §八。最常被问到的三条：
 
 - **D1** 宿主提示的「不计为消息」：Qoder \`isMeta\`，本仓按正文前缀打 \`messages.kind\`。
 - **D4** \`credits\` 只有字段：本仓没有 credits 来源；\`usage_limited\` / \`budget_limited\` 由宿主按

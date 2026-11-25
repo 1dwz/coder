@@ -21,5 +21,10 @@
   "tool_get_goal": "Retrieve the current active goal, including its objective, status, and turn usage.",
   "tool_create_goal": "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks. Set max_turns only when an explicit turn budget is requested. Do NOT call this when a goal already exists — a goal set via /goal is already registered and is surfaced to you in a goal system-reminder. Fails if a non-completed goal already exists.",
   "tool_update_goal": "Update the current goal status. Set to \"complete\" only when the objective is achieved and no required work remains. Set to \"blocked\" only after the same blocking condition has recurred for at least three consecutive goal turns and you cannot make meaningful progress without user input or an external-state change; after a previously blocked goal is resumed, the resumed run starts a fresh blocked audit. Resuming a stopped goal is the user's job — never try to revive it yourself.",
-  "resume_prefix": "Goal resumed. "
+  "resume_prefix": "Goal resumed. ",
+  "cmd_uninitialized": "Goal is unavailable because the session is not initialized.",
+  "cmd_usage": "Usage: /goal `<description> [--turns <number>]`",
+  "cmd_invalid_turns": "Invalid --turns value \"<v>\" — expected a positive integer or -1. Usage: /goal `<description> [--turns <number>]`",
+  "cmd_deprecated_set": "Note: \"/goal set\" is deprecated — use \"/goal `<objective>`\" instead.",
+  "cmd_failed_set": "Failed to set goal: <msg>"
 }

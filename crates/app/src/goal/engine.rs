@@ -460,13 +460,32 @@ pub fn run_command(
                 }),
             }
         }
-        super::Command::Set { objective } => {
+        super::Command::Set {
+            objective,
+            deprecated_set,
+            invalid_turns,
+        } => {
+            if let Some(value) = invalid_turns {
+                return Err(CommandError::invalid(super::invalid_turns_text(&value)));
+            }
+            if objective.trim().is_empty() {
+                return Err(CommandError::invalid(super::USAGE_TEXT));
+            }
+            if deprecated_set {
+                announce(state, session_id, super::DEPRECATED_SET_TEXT);
+            }
             set_goal_and_start(state, session_id, &objective, None, token_budget, true)
         }
         super::Command::SetWithTurns {
             objective,
             max_turns,
-        } => set_goal_and_start(state, session_id, &objective, max_turns, token_budget, true),
+            deprecated_set,
+        } => {
+            if deprecated_set {
+                announce(state, session_id, super::DEPRECATED_SET_TEXT);
+            }
+            set_goal_and_start(state, session_id, &objective, max_turns, token_budget, true)
+        }
         // Qoder `mFs.action`：`/goal` 不带参数（或只有空白）走 `fFs`——**查看状态**，
         // 从不创建目标（原文没有「裸命令读规格书开跑」这条路；那是本仓此前的扩展）。
         super::Command::SetFromFile => Ok(CommandOutcome {
@@ -566,9 +585,10 @@ pub fn set_goal_and_start(
         };
         format!("Goal set: {}{limit}", goal.objective)
     };
-    // 用户运行中改目标：Qoder 注入 `G8l`（`fT({priority:"next"})`），目标状态本身已是新的。
-    // 本仓没有独立的 steering 队列，改为把提示写进当前 run 的下一轮（`request_input`，
-    // 轮边界注入，前缀让前端渲染成 notice 而不是用户气泡）。
+    // 用户运行中改目标：Qoder 注入 `G8l`（`fT({priority:"next", isMeta:true, commandMode:"prompt"})`），
+    // 目标状态本身已是新的；随后 `continueGoalIfIdle()` 决定开跑还是挂起。
+    // 本仓没有独立的 steering 队列，提示以 `request_input`（`kind=goal_objective`）写进当前
+    // run 的下一轮——轮边界注入，前端渲染成 notice 而不是用户气泡。
     // 判据是「这一轮正在跑」。Qoder 里 `setGoal` 每次都会判（`t.objective !== new.objective &&
     // isTurnRunning()`），同一句话重复提交也补一次提示——目标正文不变但用户在跑着的时候
     // 让它再确认一次，比静默丢掉用户的话安全。
@@ -584,14 +604,15 @@ pub fn set_goal_and_start(
             }
         }
     }
-    // 空闲时立刻开跑（Qoder `startGoalAsTurn`）；本 run 正在跑时如实落空。
+    // `continueGoalIfIdle()`（Qoder 紧接在提示之后）：会话没有活跃 run 就立刻开跑。
+    // 有活跃 run（本 run 真在跑一轮）时 `kickoff_now_slash` 让位，由本轮结束时的
+    // Stop 判定接着续跑——与 Qoder 的让位分支同一结果。
     if super::stop::kickoff_now_slash(state, session_id, &goal, slash_body) {
         // 只有本命令真的建出了 run 才记（路由据此回 202）。
         if let Some(id) = state.runs.active_run_for_session(session_id) {
             state.goal.set_started_run(session_id, &id);
         }
     }
-
     // 回执里的 run 只在**本命令真的建出了 run** 时给出（路由据此回 202）。
     let spawned = started_run(state, session_id);
     Ok(CommandOutcome {
