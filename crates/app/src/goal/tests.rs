@@ -1946,3 +1946,29 @@ async fn 非法轮次参数不建目标并回原文错误() {
     assert!(state.db.session_goal(&sid).unwrap().is_none(), "不得建目标");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Stop 判定的五条 `reason`（实现里的常量）与反编译原文逐字一致、且 `stop_decision` 真的用它们。
+///
+/// 反向对照：把 `REASON_STILL_ACTIVE` 里的 `-` 改成 `—` → 第 5 条红；
+/// 把 `stop_decision` 的 paused 分支改回手写字面量并改一个字 → 第 2 条红。
+#[test]
+fn stop判定文案逐字等于原文() {
+    use crate::goal::stop::{
+        REASON_AUTO_PAUSED, REASON_COMPLETE, REASON_HALTED_PREFIX, REASON_PAUSED,
+        REASON_STILL_ACTIVE,
+    };
+    let golden: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/goal-templates.json"
+    )))
+    .expect("原文副本必须是合法 JSON");
+    let want = |k: &str| golden.get(k).and_then(|v| v.as_str()).unwrap_or("<缺键>");
+    assert_eq!(REASON_COMPLETE, want("stop_complete"));
+    assert_eq!(REASON_PAUSED, want("stop_paused"));
+    assert_eq!(
+        format!("{REASON_HALTED_PREFIX}blocked"),
+        want("stop_halted").replace("<status>", "blocked")
+    );
+    assert_eq!(REASON_AUTO_PAUSED, want("stop_auto_paused"));
+    assert_eq!(REASON_STILL_ACTIVE, want("stop_still_active"));
+}

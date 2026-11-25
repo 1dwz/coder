@@ -40,6 +40,15 @@ pub enum StopAction {
 /// 字段按 Qoder `nRo` 返回的两个东西拆开：`action` / `injection` 是 hook 契约（`decision` /
 /// `modelInjection`），其余是同一个 hook 调 `zme` 留痕时的载荷（`status` / `reason` /
 /// `continuationKind` / 三项计数）。两者不得互相顶替。
+/// Stop hook 的 5 条 `reason` 原文（Qoder `nRo/…` 的返回值；`docs/goal-templates.json` 的 `stop_*` 键
+/// 由 `stop判定文案逐字等于原文` 逐字校验）。`N turns` 在 [`REASON_AUTO_PAUSED`] 里是占位符。
+pub const REASON_COMPLETE: &str = "Goal completed via update_goal tool";
+pub const REASON_PAUSED: &str = "Goal paused by user";
+pub const REASON_HALTED_PREFIX: &str = "Goal halted: ";
+pub const REASON_AUTO_PAUSED: &str =
+    "Goal auto-paused after reaching the hard turn limit (N turns). Use /goal resume to continue.";
+pub const REASON_STILL_ACTIVE: &str =
+    "Goal still active - model has not called update_goal(status=\"complete\")";
 #[derive(Debug, Clone)]
 pub struct StopDecision {
     pub action: StopAction,
@@ -147,7 +156,7 @@ fn decide(
             super::emit_updated(sink, None);
             return snapshot(
                 StopAction::Allow,
-                "Goal completed via update_goal tool".to_string(),
+                REASON_COMPLETE.to_string(),
                 "completed",
                 "none",
                 "complete",
@@ -156,7 +165,7 @@ fn decide(
         crate::db::GOAL_STATUS_PAUSED => {
             return snapshot(
                 StopAction::Allow,
-                "Goal paused by user".to_string(),
+                REASON_PAUSED.to_string(),
                 "paused",
                 "none",
                 "paused",
@@ -166,7 +175,7 @@ fn decide(
         other => {
             return snapshot(
                 StopAction::Allow,
-                format!("Goal halted: {other}"),
+                format!("{REASON_HALTED_PREFIX}{other}"),
                 halted_status(other),
                 "none",
                 halted_status(other),
@@ -204,7 +213,7 @@ fn decide(
             .unwrap_or(goal);
         return StopDecision {
             action: StopAction::Allow,
-            reason: format!("Goal auto-paused after reaching the hard turn limit ({hard_limit} turns). Use /goal resume to continue."),
+            reason: REASON_AUTO_PAUSED.replace("N turns", &format!("{hard_limit} turns")),
             reason_code: "safety_limit",
             injection: None,
             continuation_kind: "none",
@@ -220,10 +229,7 @@ fn decide(
     let (kind, text) = super::turn_prompt(&goal);
     StopDecision {
         action: StopAction::Deny,
-        reason: String::from(
-            "Goal still active - model has not called update_goal(status=\"complete\")",
-        )
-        .to_string(),
+        reason: REASON_STILL_ACTIVE.to_string(),
         reason_code: "active_continue",
         injection: Some(text),
         continuation_kind: kind.as_str(),

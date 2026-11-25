@@ -26,5 +26,10 @@
   "cmd_usage": "Usage: /goal `<description> [--turns <number>]`",
   "cmd_invalid_turns": "Invalid --turns value \"<v>\" — expected a positive integer or -1. Usage: /goal `<description> [--turns <number>]`",
   "cmd_deprecated_set": "Note: \"/goal set\" is deprecated — use \"/goal `<objective>`\" instead.",
-  "cmd_failed_set": "Failed to set goal: <msg>"
+  "cmd_failed_set": "Failed to set goal: <msg>",
+  "stop_complete": "Goal completed via update_goal tool",
+  "stop_paused": "Goal paused by user",
+  "stop_halted": "Goal halted: <status>",
+  "stop_auto_paused": "Goal auto-paused after reaching the hard turn limit (N turns). Use /goal resume to continue.",
+  "stop_still_active": "Goal still active - model has not called update_goal(status=\"complete\")"
 }
