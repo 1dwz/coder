@@ -43,7 +43,7 @@
 | `DESIGN-frontend-foreground.md` | 页面可见性判定、三条回前台对齐路径、seq 比对发现静默失效、重启窗口横幅自愈、后台完成提醒 | 现状描述 |
 | `DESIGN-right-panel.md` | 右栏三块读数（待办 / Git / 运行）：为什么工作面在前、待办为什么落表、git 读数为什么在后端、上游重试横幅的归约级修法 | 现状描述 |
 | `DESIGN-dynamic-mcp-plugin-lifecycle.md` | 工具 schema 缓存与 MCP/插件运行期启停 | 现状描述 |
-| `DESIGN-prompt-modularization.md` | system 骨架化：七标签骨架 + 内置文档下沉的判据（哪些内容该常驻、哪些该下沉） | 现状描述（骨架与判据）；实施过程记录在 §8.1 |
+| `DESIGN-prompt-modularization.md` | system 骨架化：六标签骨架 + 内置文档下沉的判据（哪些内容该常驻、哪些该下沉） | 设计依据 + 实施记录（现状口径在 §8.1） |
 | `DESIGN-prompt-docs-format.md` | 释放文档的物理布局与文件格式：为什么只释放到 `<数据目录>/docs/`、YAML frontmatter `description` 约定、`coder-` 前缀与启动覆盖语义 | 现状描述 |
 | `DESIGN-prompt-injection-extract.md` | 规则与记忆的注入提取：frontmatter 键、四档短路判定、`render_for_prompt` 的实际拼装顺序与行形态、上限与静默淘汰 | 现状描述 |
 | `DESIGN-codex-parity.md` | codex 对标矩阵：12 个机制的差距分析与落点、两条「明确不做」的理由 | 设计依据 |

@@ -13,7 +13,7 @@ Windows 上的自托管 AI 编程服务器：Rust（axum + SQLite）后端 + Rea
 ## 快速开始
 
 ```powershell
-pwsh ./check.ps1        # 静态门禁（11 步，见下）：fmt / clippy / Rust 测试 / tsc / 前端契约 / e2e / 构建 / audit
+pwsh ./check.ps1        # 静态门禁（10 步，见下）：fmt / clippy / Rust 测试 / tsc / 前端契约 / e2e / 构建 / audit
 pwsh ./build.ps1        # 先跑同一份门禁，再构建并组装 dist/coder（前端 vite + 后端 release）
 cd dist\coder; .\coder.exe
 ```
@@ -25,7 +25,8 @@ cd dist\coder; .\coder.exe
 
 **门禁步骤只有一份实现**（`gates.ps1`，`check.ps1` 与 `build.ps1` 都 dot-source 它）：
 fmt / clippy / `cargo test -p app --lib` / `cargo test -p mdtable` / `npm run typecheck` /
-`npm test` / `npm run test:e2e` / `npm run build` / `cargo audit` / 供应链分流判据。
+`npm test` / `npm run test:e2e` / `npm run build` / `cargo audit` / 供应链分流判据 /
+`npm run test:audit`（清单与各步守什么见 `docs/CONFIGURATION.md` §9）。
 `build.ps1` 开工第一件事就是跑它（只排除「前端构建」——随后自己会跑一次），**任一失败即中止，
 不编译**。所以 `check.ps1; build.ps1` 不会把测试跑两遍。
 

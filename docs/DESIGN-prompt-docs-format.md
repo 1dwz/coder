@@ -1,26 +1,22 @@
 # 释放文档：物理布局与格式规范
 
-> **状态：部分实施（机制已落地，清单只落了 6 份）**
-> 本文的§1.1 / §1.2 / §3（格式契约）是**现状描述**；下文那套 10 份文件名清单是**当时的计划**，
-> 实际只落 6 份——理由见 `DESIGN-prompt-modularization.md` §8.1（其余与内置技能
-> `coder-update-config` 逐字重复）。新增文档前先看那份表的「不重复」判据。
+> **时效定位**：**现状描述**。§1.1 / §1.2 / §3 的格式契约就是当前实现；
+> §1 的目录树与 §2 的 `<index>` 样例按**实际释放的六份**给出（曾经规划过 10 份，
+> 其余四份与内置技能 `coder-update-config` 逐字重复，见
+> `DESIGN-prompt-modularization.md` §8.1）。
 
 ---
 
 ## 1 · 物理布局：宿主只释放到数据目录，**工作区不放**
 
 ```
-C:/Users/Administrator/AppData/Roaming/coder/docs/     ← 释放目录（用户资产与宿主产物共存）
-├── coder-INDEX.md               文档总索引：所有文件 + 一行用途 + 什么时候读
-├── coder-CHAT-PROTOCOL.md       任务怎么推进、工具怎么调、怎么算完成
-├── coder-ANSWER-STYLE.md        回答口径：语言、无免责句、未知怎么说
-├── coder-MECHANISM-RULES.md     规则三层来源与 frontmatter 四档判定
-├── coder-MECHANISM-MEMORY.md    记忆分层、三键白名单、60 条上限
-├── coder-CONFIG-MAP.md          数据目录/端口/库名/编码口径/端点/何时生效
-├── coder-SECURITY.md            动作分级、不可逆闸、凭据脱敏、注入防护
-├── coder-MODULE-FRONTEND.md     改前端前读：目录分工、状态归属、门禁清单
-├── coder-MODULE-BACKEND.md      改后端前读：分层、依赖方向、常驻任务四约束
-├── coder-DOMAIN-GIT.md          提交粒度、信息前缀、推送身份与失败处置
+<数据目录>/docs/                ← 释放目录（用户资产与宿主产物共存）
+├── coder-INDEX.md             文档总索引：所有文件 + 一行用途 + 什么时候读
+├── coder-CHAT-PROTOCOL.md     任务怎么推进、工具怎么调、怎么算完成
+├── coder-MECHANISM-RULES.md   规则三层来源与 frontmatter 四档判定
+├── coder-MECHANISM-MEMORY.md  记忆分层、三键白名单、条数上限
+├── coder-CONFIG-MAP.md        数据目录/端口/库名/编码口径/端点/何时生效
+├── coder-SECURITY.md          动作分级、不可逆闸、凭据脱敏、注入防护
 ├── （用户自己的文档，宿主永不触碰）my-notes.md
 └── （用户自己的文档，宿主永不触碰）project-x-checklist.md
 ```
@@ -265,5 +261,5 @@ description: 要改 / 读 .coder/rules 下的规则、判断一条规则为什�
 ## 7 · 与另两份文档的关系
 
 - `DESIGN-prompt-modularization.md`：**骨架与下沉清单**（哪些内容该下沉、为什么），§8.1 是实施状态。
-- `DESIGN-system-instruction.md`：**落地后的现状**（七标签、变量、注入判据）。
+- `DESIGN-system-instruction.md`：**落地后的现状**（六标签、变量、注入判据）。
 - **本文**：**释放文档的物理布局与文件格式**（放哪、怎么写、怎么被门禁守）。

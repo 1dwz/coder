@@ -1,63 +1,58 @@
 # DESIGN-prompt-modularization · XML 骨架 + 按需文档
 
-> **状态：部分实施（P0–P2 已落地，P3–P5 未做，见 §8.1）**。
-> 下文 §1–§7 是**设计时的分析**，保留它是因为「为什么这么切」比结果难重建；
-> **与实现冲突时以实现与 §8.1 为准**。
+> **时效定位**：**设计依据 + 实施记录**。§1–§7 是设计时的分析与定案（保留是因为
+> 「为什么这么切」比结果难重建），**§8.1 是当前实现的权威口径**——两者冲突时以 §8.1 与代码为准。
+> 现状的装配口径见 `.coder/rules/系统指令构建.md`。
 
-## 8.1 实施状态（2026-11-19 实测）
+## 8.1 实施状态
 
-四件事情实现与本文设计**不一致**，每一件都是执行中的修正，不要当遗漏补回去：
-
-| 项 | 本文写的 | 实际做的 | 为什么改 |
+| 项 | 本文设计 | 实际做的 | 为什么改 |
 |---|---|---|---|
-| 顶层标签数 | 6（不含 `instructions`） | **6** | 2026-11-20 起 `<instructions>` 与 `DEFAULT_INSTRUCTIONS` 已整段删除，与本文设计一致 |
-| 文档份数 | 10 份 | **6 份** | 只写「内置技能 `coder-update-config` 盖不住」的那部分。配置地图、四档判定、记忆白名单三份与那份技能**逐字重复**，`instructionDedup` 门禁当场判红——正确修法是删重复，不是留两份 |
+| 顶层标签数 | 6 | **6**（`<role>` / `<rules>` / `<memory>` / `<index>` / `<capabilities>` / `<env>`） | `<instructions>` 与 `DEFAULT_INSTRUCTIONS` 已整段删除 |
+| 内嵌文档份数 | 10 份 | **6 份** | 只写「内置技能 `coder-update-config` 盖不住」的那部分。配置地图、四档判定、记忆白名单三份与那份技能**逐字重复**，`instructionDedup` 门禁当场判红——正确修法是删重复，不是留两份 |
 | `MECHANISM_FACTS` 下沉落在哪一步 | P2 | **P1** | 它是最纯粹的「查一次就够」事实，与模板换骨架同一次改动就能做完；拖到 P2 只会让中间态多一份双写 |
-| 体积 | ↓约 10%（至 42–43 KB） | **−14.3%**（40721 字符） | 实施当天先测到 +4.9%（49832），多出来的是「能力清单从首轮 user 搬进 `<capabilities>`」由一次性变每轮（+2400）与新增 `<index>`（+534）。随后规则精简（62955→43981 字节）把它压到基线以下 |
 
-**P2–P5 的状态**：P2（`MECHANISM_FACTS` 下沉）**已并入 P1 完成**，剩下的三步尚未开始：
+**P3 / P5 未做，且已判定不做**（不是遗漏，别按本文补回去）：
 
-- **P3 · 规则介绍行下沉**：`rules::render_for_prompt` 不再输出 `## 全局规则` / `## 工作区规则` 的介绍行，
-  `description` 档与无 frontmatter 两档只贡献 `<index>` 里一行；`alwaysApply` 与命中的 `globs` 正文
-  仍进 `<rules>`（语义不变）。验法：7 条 `alwaysApply` 正文仍在 `<rules>`；把一条改成 `globs` →
-  它从 `<rules>` 移到 `<index>`。
-- **P4 · 行为契约按段下沉**：`Answer Directly` + `Action Scope` + `Verify` → `coder-CHAT-PROTOCOL.md`；
-  `Read-Only Tasks` + 凭据段 → `coder-SECURITY.md`；`Task Continuity` + `Failure Escalation` →
-  `coder-LIFECYCLE.md`（新增）。**2026-11-20 更新**：拒绝域段（原 `【Scope of Task Rejections】`）
-  已按操作者要求整段删除，`DEFAULT_ROLE` 只剩一句身份、不再引用任何段头；下沉清单里已无这一段。
-  **门槛是 A/B 各 10 个真实任务、漏读率不上升**；任一场景上升就把那段写回常驻，其余保留。
-- **P5 · 收尾**：新增 `gates/promptShape.test.mjs`（`<index>` 之外不得有超过 200 字符的行，防文档正文
-  爬回 system）与 `gates/docsFormat.test.mjs`（六条判据见 `DESIGN-prompt-docs-format.md` §5）；
-  方案文档改写为「现状描述」；`CONFIGURATION.md` 的「单系统提示词」一节改写。
+- **P3 · 规则介绍行下沉**：现在 `rules::render_for_prompt` 仍输出介绍行。改动它会同时动
+  `<rules>` 与 `<index>` 两处归属，收益是几 KB，风险是规则命中路径——没有实测支撑就不动。
+- **P5 · 收尾**：方案里点名的两道门禁（`gates/promptShape.test.mjs`、`gates/docsFormat.test.mjs`）
+  均未建；替代它们的是 `instructionDedup.test.mjs`（同一句只住一处）与
+  `refIntegrity.test.mjs`（内嵌文档里的引用必须指得到真东西）。
+
+**P4 的处置**：原计划把 `DEFAULT_INSTRUCTIONS` 按段拆成 docs 文件（半下沉），
+**实际改为整段删除**——行为要求只住 `AGENTS.md` / `.coder/rules/` 或工具 `description`。
 
 ---
 
 ## 0 · 一句话
 
-**system 只留四块骨架**（角色 / 规则 / 记忆 / 索引），**其余全部事实下沉成 `<数据目录>/docs/` 下的文件**，
+**system 只留骨架**（角色 / 规则 / 记忆 / 索引 / 能力 / 环境），**其余全部事实下沉成 `<数据目录>/docs/` 下的文件**，
 模型按需 `read_file` 取；骨架用 XML 标签包裹，让「这是哪一块」有结构通道而不只是靠标题行。
 
 ---
 
-## 1 · 现状盘点（改动前，已读源码核对）
+## 1 · 现状盘点（改动前的基线，**只作历史读**）
 
-| 现在每轮注入什么 | 量级 | 来源 | 模型是否每次都用到 |
+> 下表是 2026-11 改造**之前**的注入构成，保留它是为了看懂当年的取舍；
+> 现在的变量与标签以 `.coder/rules/系统指令构建.md` 与 `prompt_builtin::SYSTEM_TEMPLATE` 为准。
+
+| 当时每轮注入什么 | 量级 | 来源 | 模型是否每次都用到 |
 |---|---|---|---|
 | `role` 身份 | 420 B | `DEFAULT_ROLE` / 预设 | 是（决定人格） |
-| `instructions` 行为契约 | 6.4 KB | ~~`DEFAULT_INSTRUCTIONS`~~（2026-11-20 已删） | 已完成：整个变量与内容均已删除 |
-| `mechanism_facts` 机制事实 | 2.6 KB | `MECHANISM_FACTS` | 只有碰规则/记忆时才要 |
+| `instructions` 行为契约 | 6.4 KB | 旧常量 `DEFAULT_INSTRUCTIONS`（已删） | 已删除：变量与内容都不再存在 |
+| `mechanism_facts` 机制事实 | 2.6 KB | 旧常量 `MECHANISM_FACTS`（已下沉成文件） | 只有碰规则/记忆时才要 |
 | `rules` AGENTS.md + 规则介绍行 | 6 KB + N×行 | `rules::render_for_prompt` | AGENTS.md 是；介绍行是「待选菜单」 |
-| `memory` 记忆索引 | 8 KB（60 条满库） | `memory::render_for_prompt` | 只有查历史结论时 |
+| `memory` 记忆索引 | 8 KB（满库 60 条） | `memory::render_for_prompt` | 只有查历史结论时 |
 | `env` 环境段 | 0.3 KB | `prompt_render::env_text` | 是（工作目录/模型事实上限） |
 
-**已核对的关键事实**（写方案必须踩在上面，不能凭印象）：
+**改动前的三条事实**（写方案时要踩在上面，不能凭印象）：
 
-- `crates/app/src/prompt_builtin.rs` 里 `SYSTEM_TEMPLATE` 是 minijinja 六变量：
+- `prompt_builtin.rs` 里 `SYSTEM_TEMPLATE` 当时是 minijinja 六变量：
   `{{ role }} / {{ instructions }} / {{ mechanism_facts }} / {{ rules }} / {{ memory }} / {{ env }}`。
-- `crates/app/src/prompt_render.rs::render` 失败时退回 `fallback_join`（同样六段固定拼接）。
+- `prompt_render::render` 失败时退回 `fallback_join`（固定拼接，形态必须与模板一致）。
 - 工程事实**已经**下沉过一次：`builtin_skills::BODY`（`coder-update-config` 技能，落盘到
   `<数据目录>/skills/`），这是本方案要扩大执行范围的**先例**。
-- `<数据目录>/docs/` **已经存在**（`C:/Users/Administrator/AppData/Roaming/coder/docs`，当前是空目录）。
 - `crates/app/build.rs` 已经把 `git ls-files` 的每个已跟踪文件都发了 `rerun-if-changed`，
   所以内嵌 docs 的失效判据**不需要新增机制**，只需把内嵌点放进 `crates/app`。
 
@@ -139,20 +134,20 @@
 
 按「这条事实不告诉它会怎样」排序——**会误用已注入内容的留下，只会少做一步的下沉**。
 
-| 文件 | 从哪来 | 为什么可以下沉 | 谁读它 |
+下表是**最终落地的六份**（`coder-` 前缀是释放契约，见 `DESIGN-prompt-docs-format.md`）：
+
+| 文件 | 内容 | 为什么可以下沉 | 谁读它 |
 |---|---|---|---|
-| `INDEX.md` | 新写 | 文档清单本身必须常驻，否则模型不知道有这些文件 | 每轮（就是 `<index>` 的内容） |
-| `CHAT-PROTOCOL.md` | `builtin_skills::BODY` §6/§7 + `DEFAULT_INSTRUCTIONS` 的 `Answer Directly` / `Action Scope` / `Verify Before Saying Done` | 「怎么推进任务」是**流程知识**，模型在明确任务里不会去查——那就说明它不需要 | 模型判断需要时 |
-| `RULES-MECHANISM.md` | `MECHANISM_FACTS` 全文 | 只有**碰规则文件**时才需要知道四档怎么判；平时是噪音 | 改规则 / 读规则行时 |
-| `MEMORY-MECHANISM.md` | `MECHANISM_FACTS` 第 2 节 | 同上；且 `MAX_MEMORY_ITEMS=60` 这类容量事实只在接近上限时才要 | 写记忆时 |
-| `CONFIG-MAP.md` | `builtin_skills::BODY` §1/§2 | 路径 / 端口 / 编码口径 = 查一次就够 | 动配置时 |
-| `PERMISSIONS.md` | `DEFAULT_INSTRUCTIONS` 的 `Read-Only Tasks` / `Action Scope` / `Secrets` | 是「遇到特定场景才激活」的规则 | 只读任务、涉及凭据时 |
-| `LIFECYCLE.md` | `DEFAULT_INSTRUCTIONS` 的 `Task Continuity` / `Failure Escalation` | 同上 | 长任务、卡住时 |
-| `FRONTEND.md` / `BACKEND.md` / `DB.md` | 从 `.coder/rules/*.md` 的正文切出来 | 规则正文里真正「每轮都要」的极少，多数是「改这块时读」 | 改对应模块时 |
+| `coder-INDEX.md` | 文档清单本身 | 清单必须常驻，否则模型不知道有这些文件 | 每轮（就是 `<index>` 的内容） |
+| `coder-CHAT-PROTOCOL.md` | 任务推进、工具调用纪律、当前会话约定 | 「怎么推进任务」是**流程知识**，在明确任务里用不到 | 模型判断需要时 |
+| `coder-MECHANISM-RULES.md` | 规则系统的四档判定与注入口径 | 只有**碰规则文件**时才需要知道四档怎么判；平时是噪音 | 改规则 / 读规则行时 |
+| `coder-MECHANISM-MEMORY.md` | 记忆的键白名单、条数与字符上限 | 同上；容量事实只在接近上限时才要 | 写记忆时 |
+| `coder-CONFIG-MAP.md` | 路径 / 端口 / 编码口径 / 数据目录 | 查一次就够 | 动配置时 |
+| `coder-SECURITY.md` | 凭据处理、不可逆操作、注入判据 | 是「遇到特定场景才激活」的规则 | 涉及凭据与破坏性操作时 |
 
-### 3.1 体积实测（2026-11-18，本机 `GET /api/prompt`）
+### 3.1 体积实测（2026-11-18 本机 `GET /api/prompt`，改造前基线）
 
-按段 offset 差分算出来的**真实**占用，不是估算：
+按段 offset 差分算出来的**真实**占用，不是估算。**这是历史读数**，不是当前体积：
 
 | 段 | 字符数 | 占 system |
 |---|---:|---:|
@@ -162,8 +157,8 @@
 | rules | 36891 | **77.6%** |
 | ├ AGENTS.md | 6014 | 12.7% |
 | ├ 介绍行 + 块头 | 3465 | 7.3% |
-| └ 7 份 `alwaysApply` 正文 | **33426** | **70.3%** |
-| memory 索引（60 条） | 7234 | 15.2% |
+| └ `alwaysApply` 规则正文 | **33426** | **70.3%** |
+| memory 索引（满库 60 条） | 7234 | 15.2% |
 | env | 175 | 0.4% |
 | **合计** | **47523** | 100% |
 
@@ -171,7 +166,7 @@
 
 - 本方案能砍的是 `instructions` + `mechanism_facts` + 介绍行 = **6562 B / 13.8%**，
   再补回 ~1500 B 的 docs 索引，净减约 **5 KB / 10.6%**。
-- **真正的大头是 7 份 `alwaysApply` 规则正文的 33426 B（70.3%）**，而它们**不能砍**——
+- **真正的大头是 `alwaysApply` 规则正文的 33426 B（70.3%）**，而它们**不能砍**——
   它们是 `.coder/rules/` 里被标为「每轮必读」的规则本身。要减只能**改规则的档位**
   （`alwaysApply: true` → `globs`），那是内容治理，不属于本方案。
 - 所以本方案的价值主要是**结构与语义清晰度**（模型不再把查表知识当当前指令），
@@ -265,18 +260,18 @@ common 已经是「共享、零业务依赖」的位置，再加一个 crate 只
 | 位置 | 改动 | 理由 |
 |---|---|---|
 | `prompt_builtin::SYSTEM_TEMPLATE` | 换成 XML 骨架（6 个标签） | 编排只在这里，不散到 Rust |
-| `prompt_render::SystemVars` | 字段 `instructions` / `mechanism_facts` 删除，新增 `docs_index` / `capabilities` | 变量与骨架一一对应 |
+| `prompt_render::SystemVars` | 删 `instructions` / `mechanism_facts`，增 `docs_index` / `capabilities` | 变量与骨架一一对应 |
 | `prompt_render::env_text` | 不动；`refresh_env` 的判据跟着 `<env>` 标签走 | 判据只有一处 |
 | `prompt_render::fallback_join` | 跟着模板改（否则渲染失败时退回旧格式，两套并存） | 兜底也必须是新形态 |
 | `agent::system_assembly::render_system` | 组装 `index` 段（读 `<数据目录>/docs/` 的清单） | 装配入口唯一 |
-| `system_prompt::render_sections`（原 `ContextBuilder`，2026-11-21 拆成纯函数） | 技能 / MCP / 命令三段改成 `<capabilities>` 变量；首轮 user 消息只留工作区不存在通知 | 能力清单每轮都要参与判断 |
-| `rules::render_for_prompt` | 不再输出「介绍行」块；`globs`/`description` 档改由 `index` 渲染 | 一处实现 |
+| `system_prompt::render_sections`（原 `ContextBuilder`，已拆成纯函数） | 技能 / MCP / 命令三段改成 `<capabilities>` 变量；首轮 user 消息只留工作区不存在通知 | 能力清单每轮都要参与判断 |
+| `rules::render_for_prompt` | 介绍行仍在（P3 未做，见 §8.1） | 改它会同时动 `<rules>` 与 `<index>` 的归属 |
 | `memory::render_for_prompt` | 不动（已是索引形态） | 已达标 |
-| `routes/prompt.rs` | 响应里加 `index_files` 字段，便于设置页预览 | 预览与运行同源 |
-| `crates/common/Cargo.toml` | 新增 `rust-embed = "8"` 依赖（workspace 已有同版本） | 只多一个轻依赖，不拉任何代码 |
-| `internal_docs`（计划名，落地时建在 `crates/app/src/` 下） | 内嵌资源 → 启动整份覆盖 `coder-*` → 读清单渲染 `<index>` | 释放与索引同源 |
+| `routes/prompt.rs` | 响应里带 `index_files` 字段，便于设置页预览 | 预览与运行同源 |
+| `crates/common/Cargo.toml` | 新增 `rust-embed` 依赖 | 只多一个轻依赖，不拉任何代码 |
+| `internal_docs` | 内嵌资源 → 启动整份覆盖 `coder-*` → 读清单渲染 `<index>` | 释放与索引同源 |
 
-**首轮上下文（`ContextBuilder`）的归属（已定：方案 A′）**：它本来把「可用技能 / lazy MCP /
+**首轮上下文（原 `ContextBuilder`）的归属（已定：方案 A′）**：它本来把「可用技能 / lazy MCP /
 命令清单」塞成一条 user 消息。它们与 `<index>` 同类（都是「有什么可加载」），
 **但每轮都要参与判断**（技能命中 globs 就要加载、lazy server 要先判断该不该连），
 所以不是进 `<index>` 而是进**独立的 `<capabilities>` 标签**：
@@ -289,42 +284,34 @@ common 已经是「共享、零业务依赖」的位置，再加一个 crate 只
 
 ---
 
-## 6 · 语义变化（必须写进 CHANGELOG，用户可感知）
+## 6 · 语义变化（用户可感知）
 
 | 变化 | 影响 | 风险 |
 |---|---|---|
-| `DEFAULT_INSTRUCTIONS` 不再每轮进 system | system 减少数 KB | **已于 2026-11-20 执行**：契约连同变量删除 |
-| 规则介绍行不再每轮注入 | 模型不知道有哪些 `globs` 规则 | 读文件后仍能命中（`globs` 判定走代码，不靠提示词） |
+| 内置行为契约不再每轮进 system | system 减少数 KB | 已执行：契约连同变量一起删除，行为要求改住 `AGENTS.md` / 规则 / 工具 `description` |
 | docs 改了不生效（权威内嵌） | 用户改文档白改 | 需要 UI 明确标注「只读说明书」 |
 
-**第一条是本方案最大的风险，必须用 A/B 实测回答**，不能靠推理：
+**「行为要求不再内置」是本方案最大的风险，必须用 A/B 实测回答**，不能靠推理：
 
-- 基线（现版本）：跑 10 个真实任务，记录「是否漏读必要约束」「是否臆造路径」。
+- 基线（改造前）：跑 10 个真实任务，记录「是否漏读必要约束」「是否臆造路径」。
 - 方案（下沉后）：同 10 个任务。
 - 判据：**漏读率不上升**。若上升，说明那一段就该常驻——回滚那一段，其余保留。
 
 ---
 
-## 7 · 验证方案（实施时逐条落地）
+## 7 · 验证方案
 
-新增 / 修改的用例，全部带反向对照：
+方案里规划的门禁（`gates/promptShape.test.mjs`、`gates/docsFormat.test.mjs`）**未建**，
+见 §8.1。现在守着这项改造的是既有门禁：
 
 1. `prompt_builtin::tests::骨架标签集合固定` — 数 `SYSTEM_TEMPLATE` 里的 `^<(\w+)` 去重，
    必须恰好等于 `{role, rules, memory, index, capabilities, env}`。
    反向：加第七个标签、或删 `capabilities`，即红。
-2. `prompt_builtin::tests::标签闭合与顺序` — XML 合法性（不引 full XML 解析器，
-   只查「每个 `<x>` 有 `</x>`」且顺序固定）。
-3. `rules::tests::介绍行不再进 system` — 构造一条只有 `description` 的规则，
-   断言 system 里**没有**它的正文，但 `index` 里有它的名字。
-4. `memory::tests::记忆段标签名对齐` — 断言 `<memory>` 存在且内容逐字节等于旧实现。
-5. `internal_docs::tests::落盘不覆盖已有文件` — 同 `models::tests` 的既有形态。
-6. `internal_docs::tests::版本不等时报 stale 而不覆盖`。
-7. `routes::tests::health_含_intern_docs_字段`。
-8. **门禁 `gates/promptShape.test.mjs`**：读 `GET /api/prompt` 的实响应，
-   断言「system 里没有 `<index>` 之外的正文超过 200 字符的行」——防将来把文档内容
-   又内联回 system。反向：临时内联一段 docs 正文即红。
-9. **`instructionDedup.test.mjs` 需要扩大语料**：现在它比的是常量与规则；下沉后
-   docs 文件之间也会有重复，判据要覆盖 `docs/`。
+2. `prompt_builtin::tests::内置正文无红线` — 身份段非空、无反斜杠、无时间词。
+3. `instructionDedup.test.mjs` — 内嵌文档与内置技能正文 / 工具 `description` / `AGENTS.md` /
+   规则两两不得逐句重复（下沉后的唯一防回归手段：内容不许长回两处）。
+4. `refIntegrity.test.mjs` — 内嵌文档与规则里引用的仓库路径、代码符号必须真的存在。
+5. `internal_docs` 的落盘用例 — 整份覆盖 `coder-*`、不动用户文档。
 
 ---
 
@@ -334,32 +321,31 @@ common 已经是「共享、零业务依赖」的位置，再加一个 crate 只
 |---|---|---|---|
 | 1 | `env` 是否独立成标签 | **独立 `<env>`** | 收进 `<role>` 属性只省一个标签，却要把 `refresh_env` 的整段替换判据改成属性级替换 |
 | 2 | 能力清单归属 | **独立 `<capabilities>`** | 与 `<index>` 刻意分开：一个是「有哪些文档」（低频按需），一个是「有哪些能力」（每轮参与决策） |
-| 3 | 用户能否改 `docs/` | **第一版只读**（权威=内嵌）；改文档不生效，只在 health 报 `stale` | 覆盖写会抹掉用户标注，而静默改文档 = 静默改提示词 |
+| 3 | 用户能否改 `docs/` | **只读**（权威 = 内嵌） | 覆盖写会抹掉用户标注，而静默改文档 = 静默改提示词 |
 | 4 | 下沉范围 | **按 P2→P3→P4 顺序推进**，每阶段跑一次真实任务冒烟；P4 的行为 A/B 若显示漏读率上升，把那一段写回 system 常驻 | 顺序本身就是分批验证，不需要先做「半下沉」这个额外决策点 |
 | 5 | 文档源放哪 | **`crates/common/build-in-docs/`** | 见 §4.1：避开 app 的 `rerun-if-changed` 重编范围，也不污染仓库根 `docs/` |
-| 6 | 首部标记形态 | **YAML frontmatter，`description` 键**（2026-11-19 从 `<!Hit:` 首行改过来，与规则/记忆统一） | 操作者要求三套载体同一形态 |
-| 7 | 释放目标目录名 | **`<数据目录>/docs/`**（你的输入） | 与仓库根 `docs/` 的歧义由 §4.1 的物理分离解决 |
+| 6 | 首部标记形态 | **YAML frontmatter，`description` 键**（与规则/记忆统一） | 三套载体同一形态 |
+| 7 | 释放目标目录名 | **`<数据目录>/docs/`** | 与仓库根 `docs/` 的歧义由 §4.1 的物理分离解决 |
 
 **执行口径**：以上七条即最终方案，实施时不再逐项确认；若实施中发现某条站不住，
 改的是方案文档与代码，并在提交信息里写明「推翻了定案第 N 条，因为…」。
 
 **命名**：`docs/` 这个目录名与仓库根 `docs/`（设计文档）**同名不同义**。在数据目录里它就是
-「AI 说明书」，与仓库的「给人读的设计说明」不是一回事。建议 `internal_docs.rs` 的方法文档
-第一句就写清这条，避免后来者把两边内容互相搬。若要更稳，可改叫 `<数据目录>/ai-docs/`——
-但你说的是 `docs`，我按你的输入走，只在代码里区分命名。
+「AI 说明书」，与仓库的「给人读的设计说明」不是一回事。`internal_docs` 的模块文档第一句
+就写了这条，避免后来者把两边内容互相搬。
 
 ---
 
 ## 9 · 分阶段实施（每阶段独立可回滚、独立提交）
 
-| 阶段 | 内容 | 回滚点 | 预估 |
+| 阶段 | 内容 | 回滚点 | 状态 |
 |---|---|---|---|
-| **P0** | `crates/common/build-in-docs/` 建目录 + `internal_docs` 模块（内嵌 / **启动整份覆盖 `coder-*`**）+ 写前 5 份 `coder-*.md` | 删目录与模块；覆盖循环只碰 `coder-` 前缀，删掉即复原 | 半天 |
-| **P1** | 骨架换 XML，**内容一字不改**（纯格式层） | 模板回退常量 | 2 小时 |
-| **P2** | `mechanism_facts` 下沉成 `RULES-MECHANISM.md` / `MEMORY-MECHANISM.md` | 常量写回模板 | 半天 |
-| **P3** | 规则介绍行下沉（`globs`/`description` 档进 `<index>`） | `render_for_prompt` 回退 | 半天 |
-| **P4** | `DEFAULT_INSTRUCTIONS` 按段拆成 docs 文件（半下沉）+ A/B 实测 | **改为直接删除**（2026-11-20 操作者要求） | 已完成 |
-| **P5** | 依 A/B 结果决定是否全下沉；全量门禁 + 真实任务冒烟 | — | 半天 |
+| **P0** | `crates/common/build-in-docs/` 建目录 + `internal_docs` 模块（内嵌 / **启动整份覆盖 `coder-*`**）+ 写 `coder-*.md` | 删目录与模块；覆盖循环只碰 `coder-` 前缀 | 已完成 |
+| **P1** | 骨架换 XML，**内容一字不改**（纯格式层） | 模板回退常量 | 已完成 |
+| **P2** | `mechanism_facts` 下沉成 `coder-MECHANISM-*.md` | 常量写回模板 | 已并入 P1 |
+| **P3** | 规则介绍行下沉（`globs`/`description` 档进 `<index>`） | `render_for_prompt` 回退 | **未做，已判定不做** |
+| **P4** | 行为契约按段拆成 docs 文件 | **改为整段删除** | 已完成（见 §8.1） |
+| **P5** | 全量门禁 + 真实任务冒烟 | — | **未做，已判定不做** |
 
 **P1 单独成阶段是关键**：XML 化是纯格式改动，用 `GET /api/prompt` 前后逐字节 diff
 就能证明「内容没变、只是加了标签」。混进内容改动就再也分不清是谁引起的退化。

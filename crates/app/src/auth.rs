@@ -10,7 +10,7 @@
 //! - 其它来源：`Authorization: Bearer <口令>` 或 Cookie `coder_session=<口令>` 任一命中即放行。
 //! - `/api/auth` 自身必须未鉴权可达（否则无从登录）；非 `/api/` 的静态资源不鉴权
 //!   （前端要先能渲染出口令输入框）。
-//! - 取不到对端地址时按「需要鉴权」处理（fail-closed）。`ConnectInfo` 由 main.rs 的
+//! - 取不到对端地址时按「需要鉴权」处理（fail-closed）。`ConnectInfo` 由 `app.rs` 的
 //!   `serve_swappable` 注入；漏注入会让本机也 401——那是响亮的失败，不是静默放行。
 
 use axum::extract::{ConnectInfo, Request, State};

@@ -5,7 +5,7 @@
 
 
 > 状态：**已实现**（`runs` 表 + `run_events` 事件日志 + `RunManager`/`RunSink`；见
-> `runs/mod.rs`、`db/mod.rs`、`routes/mod.rs`）。
+> `runs/mod.rs`、`db/`、`routes/runs.rs`）。
 > 本文保留为设计记录，描述任务生命周期从「前端连接」迁移到「后端 Run 实体 + DB 事件日志」的方案。
 > 前端只负责提交与订阅渲染；刷新 / 切换会话 / 断网均不影响后台任务。
 >
@@ -57,7 +57,7 @@
 
 **核心不变式：任务是「写库 + 广播」的独立实体；SSE 连接只是它众多消费者之一，断开只影响订阅者，不影响任务。**
 
-## 3. 数据层设计（db/mod.rs）
+## 3. 数据层设计（`db/`）
 
 ```sql
 -- 任务快照（状态机：pending → running → done | error | cancelled | interrupted）
@@ -99,7 +99,7 @@ CREATE INDEX idx_run_events_run ON run_events(run_id, id);
   `interrupted`**，而是由 `runner.rs::recover_runs` 重新 `spawn_run` 继续执行（设计时拟置
   `interrupted`，实施后改为自动续跑）。
 
-## 4. 任务管理器（新模块 runs/mod.rs + state.rs）
+## 4. 任务管理器（`runs/` + `state.rs`）
 
 ```rust
 pub struct RunManager {
@@ -130,7 +130,7 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 > `wait_task`（上限 24h）/ `run_command`（上限 5min）把停止按钮顶到几分钟以后，即用户报的
 > 「点了停止没反应」。现行行为以本节为准；杀整个进程树的强取消仍不做。
 
-## 5. agent/mod.rs 改造（事件通道解耦）
+## 5. `agent/` 改造（事件通道解耦）
 
 - `run_chat(state, session_id, user_content) -> Option<String>` **签名去掉 tx**：
   ```rust
@@ -150,7 +150,7 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
   `db::backfill_dangling_tool_results`（`run_exec` 入口先扫历史）+ 读取侧
   `heal_orphan_tool_calls`（只修内存序列、不写库，幂等）。
 
-## 6. API 契约（routes/mod.rs）
+## 6. API 契约（`routes/runs.rs`）
 
 | 端点 | 方法与行为 |
 |---|---|

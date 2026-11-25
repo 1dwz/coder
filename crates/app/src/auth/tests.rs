@@ -84,7 +84,7 @@ async fn 口令落库后重复读取保持同一个() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---- 中间件端到端：对**真实接线**（main.rs::http_app）发请求 ----
+// ---- 中间件端到端：对**真实接线**（app.rs::http_app）发请求 ----
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

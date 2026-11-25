@@ -1,5 +1,4 @@
-//! 内置工具集：文件操作（fs）+ 命令执行（shell），直接编译进主程序，
-//! 文件与命令执行逻辑直接编译进主程序。
+//! 内置工具集：文件操作（fs）+ 命令执行（shell）+ 检索，直接编译进主程序。
 //!
 //! - [`BuiltinTools`]：持有 Shell 探测结果与后台任务管理器，注册进 AppState；
 //! - `all_defs()`：全部工具定义（LLM 请求体 tools + 系统提示词工具清单共用）；
@@ -265,7 +264,7 @@ impl BuiltinTools {
         self.tm.kill_by_session(session_id)
     }
 
-    /// 登记后台任务终态回调（**装配单点**：`main.rs::bootstrap` 调一次）。
+    /// 登记后台任务终态回调（**装配单点**：`boot.rs::bootstrap` 调一次）。
     ///
     /// 见 [`tasks::TaskManager::set_finish_hook`] 对「为何是回调而不是直接依赖」的说明。
     pub fn set_finish_hook(&self, hook: Arc<tasks::FinishHook>) {

@@ -13,7 +13,7 @@
 //!
 //! `TaskManager` ⊂ `BuiltinTools` ⊂ `AppState`，而投递需要 `AppState`（取 db 与 runs）。
 //! 若让 `TaskManager` 直接持有 `AppState` 就是循环依赖。因此 `TaskManager` 只暴露
-//! `set_finish_hook`，由 `main.rs::bootstrap` 在 `AppState` 建好后把本模块的函数登记进去。
+//! `set_finish_hook`，由 `boot.rs::bootstrap` 在 `AppState` 建好后把本模块的函数登记进去。
 //!
 //! # 投递的两条路径（判据唯一）
 //!
@@ -144,7 +144,7 @@ fn owner_note(f: &TaskFinish) -> String {
 
 /// 投递一个已终结的后台任务（`TaskManager` 的终态回调实现）。
 ///
-/// 这是**回调本体**，由 `main.rs::bootstrap` 登记进 `TaskManager`。它在任务结束的
+/// 这是**回调本体**，由 `boot.rs::bootstrap` 登记进 `TaskManager`。它在任务结束的
 /// 那条异步路径上被同步调用，因此**不得阻塞**：里面只做 DB 读写与 `tokio::spawn`。
 ///
 /// **前提**：调用它之前 `TaskManager::finish` 已裁定「这份终态没有被工具出口认领」

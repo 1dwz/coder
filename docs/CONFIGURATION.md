@@ -2220,7 +2220,7 @@ cargo build --release -p app  # 产物: target/release/coder.exe
 
 # 内层循环（最快反馈，不做全量优化）
 cargo check -p app --lib            # 类型检查，改一行约 3～6s
-cargo test  -p app --lib <filter>   # 跑筛选用例（带增量，全量 986 个用例约 12s）
+cargo test  -p app --lib <filter>   # 跑筛选用例（带增量，全量约 1100 个用例约 13s）
 
 # 发布构建与部署：门禁 → 前端(vite) → 后端(release --workspace) → 写产物
 pwsh ./build.ps1
@@ -2229,7 +2229,7 @@ pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend
 
 ### 门禁步骤（`gates.ps1` 是唯一实现）
 
-`check.ps1` 与 `build.ps1` 都 dot-source 同一个 `gates.ps1`，两边覆盖的步骤因此不会漂移：
+> `check.ps1` 与 `build.ps1` 都 dot-source 同一个 `gates.ps1`，两边覆盖的步骤因此不会漂移：
 
 | 步骤 | 命令 | 守什么 |
 | --- | --- | --- |
@@ -2243,7 +2243,10 @@ pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend
 | 前端构建 | `npm run build` | vite 产物（rust-embed 在编译期内嵌） |
 | 供应链漏洞 | `cargo audit` | 漏洞直接失败；未安装/离线按「跳过并告警」 |
 | 供应链分流判据 | `pwsh tools/audit-branch-check.ps1` | 上面那条的分档判据本身（七条真实输出） |
-| 供应链漏洞（前端） | `npm run test:audit`（在 `frontend`） | `happy-dom` 曾带 high 漏洞躺了很久而测试全绿；需官方 registry（本机镜像不实现 audit 端点），拿不到报告时 SKIP 并打印原因。**只跑 `npmAudit` 一个门禁**（`--only`），不得改回 `test:online`：后者带 `GATES_ONLINE=1` 跑全部 37 个门禁，与上一步「前端契约 + 单测」重复，且会把别处的红挂在 audit 名下 |
+| 供应链漏洞（前端） | `npm run test:audit`（在 `frontend`） | `happy-dom` 曾带 high 漏洞躺了很久而测试全绿；需官方 registry（本机镜像不实现 audit 端点），拿不到报告时 SKIP 并打印原因。**只跑 `npmAudit` 一个门禁**（`--only`），不得改回 `test:online`：后者带 `GATES_ONLINE=1` 跑全部门禁，与上一步「前端契约 + 单测」重复，且会把别处的红挂在 audit 名下 |
+
+`check.ps1 -E2E` 会再追加一步「端到端（真实网关）」（`cargo test -p app --lib -- --ignored`），
+默认不跑：它要打本地 LLM 网关，离线必红。
 
 **`build.ps1` 第一步就跑这份表（只是排除「前端构建」——它随后自己会跑一次）；任一失败即中止，
 不继续编译**。所以 `check.ps1; build.ps1` 不会把测试跑两遍。仅诊断时 `build.ps1 -NoGates` 可绕过。

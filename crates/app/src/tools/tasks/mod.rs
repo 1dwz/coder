@@ -354,7 +354,7 @@ impl TaskManager {
 
     /// 登记终态回调（**幂等**：重复登记以第一次为准）。
     ///
-    /// 由 `main.rs::bootstrap` 在 `AppState` 建好后调用一次。重复登记不报错也不替换：
+    /// 由 `boot.rs::bootstrap` 在 `AppState` 建好后调用一次。重复登记不报错也不替换：
     /// 它意味着装配层写了两条相反的路径，静默替换会把这种错误藏起来
     /// （留有 `warn` 日志可查）。
     pub fn set_finish_hook(&self, hook: Arc<FinishHook>) {

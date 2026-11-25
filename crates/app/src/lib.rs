@@ -15,12 +15,13 @@ mod ask;
 mod auth;
 mod background_inject;
 mod clock;
-/// 命令机制：人机双入口的流程指引（内置 + 全局 + 项目级三层层叠）。
+/// 命令机制：人机双入口的流程指引（全局 + 项目级两层层叠；宿主不内置任何命令）。
 mod commands;
 mod context;
 mod db;
-/// 前后端事件契约（`ChatEvent`）与终态帧构造：跨层契约，不依赖任何业务实现。
+/// 文件读取的编码探测与转换（UTF-8 / BOM / GBK 等）：纯函数，按内容猜不按扩展名猜。
 mod encoding;
+/// 前后端事件契约（`ChatEvent`）与终态帧构造：跨层契约，不依赖任何业务实现。
 mod event;
 mod finish;
 mod folders;

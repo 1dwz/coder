@@ -5,7 +5,7 @@
 //! 事件先落库再广播，连接断开（刷新/切换会话/断网）不影响任务，进程重启后自动恢复执行。
 //!
 //! 集成的模块：
-//! - `prompt_render`：system 装配（minijinja 模板 + 七个变量；内置正文见 `prompt_builtin`）
+//! - `prompt_render`：system 装配（minijinja 模板 + 六个标签；内置正文见 `prompt_builtin`）
 //! - `system_prompt`：上下文段构造（技能清单 / lazy MCP 清单 / 工作区不存在提示；
 //!   每轮进 `<capabilities>`，不在此组装 system）
 //! - `llm`：chat_stream_with_retry 流式调用（mpsc 事件流）+ chat_with_retry 摘要调用

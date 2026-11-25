@@ -40,7 +40,7 @@
 //! （工具装配 / 上下文段注入 / `use_command` 执行 / `/命令名` 注入）——各判一次必然漂移，
 //! 症状是「清单里列着但调用说没有」，且不报错。
 //!
-//! 单系统之后命令恒可用；目录为空就是空清单。
+//! 单系统之后命令恒可用；目录为空就是空清单。`/命令名` 与 `use_command` 共用同一份定义。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -66,10 +66,11 @@ pub const MAX_ITEMS_IN_PROMPT: usize = 40;
 /// 上下文段的标题（`system_prompt::Section` 的段名）。
 pub const CONTEXT_TITLE: &str = "可用命令";
 
-/// 模式指令引用本机制的**标记**：指令里出现它才注入清单段。
+/// 命令指令里引用本机制的**标记**：指令文本出现它才注入清单段。
 ///
-/// 与 lazy MCP 段同一手法：判据挂在**指令文本**上而不是模式名上——
-/// 模式定义可被用户按层覆盖，那时要不要这段只有那份指令自己知道。
+/// 与 lazy MCP 段同一手法：判据挂在**指令文本**上而不是某个模式名上——
+/// 指令可被用户按层覆盖（`.coder/system.md` / `.coder/append_system.md`），
+/// 那时要不要这一段只有那份指令自己知道。
 pub const CONTEXT_MARKER: &str = "use_command";
 
 /// 工具名（与 `tool_def()` 里的字面值同源，供装配与容错匹配引用）。

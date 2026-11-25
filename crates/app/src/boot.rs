@@ -7,8 +7,8 @@ use crate::*;
 
 /// 进程主体：日志与 panic hook → 启动编排 → 服务循环。
 ///
-/// 从 `main.rs` 搬到 lib 里，bin 只留 `#[tokio::main]` 调 [`crate::run`]：这样
-/// `cargo test -p app --lib` 才是完整的单测入口，而 `main.rs` 不再持有任何逻辑。
+/// 住在 lib 里、bin 只留 `#[tokio::main]` 调 [`crate::run`]：这样 `cargo test -p app --lib`
+/// 才是完整的单测入口，而 `main.rs` 不持有任何逻辑。
 pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
     // 瞬时问题（版本 / 用法）在**任何副作用之前**回答：不建日志、不碰数据目录。
     if wants_version(&args) {

@@ -84,7 +84,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/notify/event", post(notify_event))
         .route("/api/notify/focus", post(focus_shell))
         // 模型目录（models.dev）：候选查询 + 手动刷新。缓存与刷新由
-        // `main.rs::spawn_maintenance` 维护，这两个端点只读/触发一次拉取。
+        // `boot.rs::spawn_maintenance` 维护，这两个端点只读/触发一次拉取。
         .route("/api/model-catalog", get(model_catalog_search))
         .route("/api/model-catalog/reload", post(model_catalog_reload))
         .route(

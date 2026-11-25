@@ -1,8 +1,8 @@
 # 架构：系统指令（三层分离 + minijinja 模板）
 
-> 时效定位：**现状描述**（2026-10-23 起；2026-11-18 默认指令精简、
-> `full/lean` 档位轴删除、工程事实改由内置技能按需读取；**2026-11-19** `MECHANISM_FACTS` 整份删除并下沉为
-> `crates/common/build-in-docs/coder-MECHANISM-*.md`，system 定型为**七个 XML 标签**，内置文档以 frontmatter 的 `description` 生成索引）。
+> 时效定位：**现状描述**。历史演进（默认指令精简、`full/lean` 档位轴与 `MECHANISM_FACTS`
+> 删除、内置文档下沉）集中在 §9，不在正文里重复。
+>
 > 本文描述主 agent 的 system 装配、**三类内容的放置判据**、内置正文的载体、规则与记忆注入，以及预览端点。
 > 权威实现：`crates/app/src/prompt_render.rs`、`crates/app/src/prompt_builtin.rs`、
 > `crates/app/src/identity.rs`、`agent/system_assembly.rs::render_system`、
@@ -14,7 +14,7 @@
 ```
                  ┌─ 常驻（每轮都发）─────────────────────────────┐
    prompt_builtin │ DEFAULT_ROLE         身份（可被下面两层替换）     │
-      .rs          │ （DEFAULT_INSTRUCTIONS 已于 2026-11-20 删除）     │
+      .rs          │                                                │
                  └───────────────────────────────────────┘
    identity.rs ─── 角色来源四级（命中即停）
                   .coder/system.md > .pi/system.md > 选中预设 > 内置
@@ -325,5 +325,7 @@ system 里只留 `<index>` 的一行目录。判据不变：**不告诉它就会
   `agent/tier_tests.rs`、界面上的「轻」徽标：2026-11-18 已删除（理由见 §7.1）。
 - `ENGINEERING_FACTS` 常量：2026-11-18 并入内置技能 `coder-update-config`，`engineering_facts`
   变量从模板里移除。
+- `DEFAULT_INSTRUCTIONS` 常量与 `<instructions>` 标签：2026-11-20 整段删除。行为要求改住
+  `AGENTS.md` / `.coder/rules/` 或工具 `description`，身份段只回答「我是谁」。
 - `prompt_render::fill` / `fill_inline`（**已删除**：旧实现只做两处 `str::replace` + 缺段补末尾，模板引擎改造后由 `render` / `render_fragment` 取代）：
   2026-10-23 由 minijinja 模板取代。

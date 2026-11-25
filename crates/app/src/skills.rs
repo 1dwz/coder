@@ -2,8 +2,10 @@
 //! 每个技能 = 一个子目录，内含 SKILL.md（YAML frontmatter: name/description + 正文）。
 //! 技能清单注入 system prompt；LLM 通过内置 `use_skill` 工具按需加载正文。
 //!
-//! 技能**只来自磁盘**：不内置任何技能。coder 自身的用法说明改由 system 段的固定章节承载，
-//! 不占用技能机制——技能是「用户可增删的工作流程」，而程序自身用法属于程序，两者职责不同。
+//! 技能**只来自磁盘**：不内置任何技能。coder 自身的工程事实由内置技能
+//! （`crate::builtin_skills` 的 `coder-update-config`）承载，机制事实由内嵌文档
+//! （`crates/common/build-in-docs/`）承载——它们都不占用技能机制：技能是「用户可增删的
+//! 工作流程」，程序自身用法属于程序，两者职责不同。
 //!
 //! # 来源（四层，越靠前越具体即越优先，同名时先出现者胜出）
 //!
@@ -141,7 +143,7 @@ pub fn resolve_dir(db: &Db) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
-// 模式作用域：本轮到底加载哪些技能（唯一判据）
+// 技能作用域：本轮到底加载哪些技能（唯一判据）
 // ---------------------------------------------------------------------------
 
 /// 本轮生效的技能作用域。
@@ -362,9 +364,9 @@ pub fn tool_def() -> serde_json::Value {
 
 /// 按本轮 [`Scope`] 加载技能正文：名字必须落在 [`list_in_dirs`] 的结果里。
 ///
-/// **必须经 `list_in_dirs` 过滤**，不能直接扫目录找同名文件：`skills` 白名单之外的技能
+/// **必须经 `list_in_dirs` 过滤**，不能直接扫目录找同名文件：不在清单里的技能
 /// 必须连正文都取不到（否则模型可以用 `use_skill` 读到清单里没列的技能，
-/// 「不加载」就只是一句提示词）。
+/// “不在清单”就只是一句提示词）。
 pub fn load_body_in_scope(scope: &Scope, name: &str) -> Option<String> {
     let skill = list_in_dirs(scope).into_iter().find(|s| s.name == name)?;
     read_body_file(&skill.path).map(|t| body(&t))

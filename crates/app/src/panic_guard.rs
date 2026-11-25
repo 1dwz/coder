@@ -3,7 +3,7 @@
 //! ## 为什么单独成模块
 //!
 //! 这段原先住在 `agent/mod.rs`（3699 行的文件）里，但它与「agent 循环」毫无关系：
-//! 它只被 5 处 `catch_unwind` 的收尾路径消费——`agent::spawn_run`、`main.rs` 两处、
+//! 它只被几处 `catch_unwind` 的收尾路径消费——`agent::spawn_run`、`boot.rs` 两处、
 //! `resident.rs` 一处，且只用到这三个函数。
 //! 抽出来的收益不只是行数：位置捕获的语义（装一次 hook / 取用即清空 / 载荷不可 Debug）
 //! 属于「进程级诊断基础设施」，与 agent 的执行循环是两个关注点。
@@ -37,7 +37,7 @@ thread_local! {
 
 /// 安装 panic hook：在 panic 发生瞬间记下 `文件:行:列`，供各收尾路径读取。
 ///
-/// **进程启动时调用一次**（`main.rs`）。不要放进 `spawn_run`：那里每个 run 都
+/// **进程启动时调用一次**（`boot::run`）。不要放进 `spawn_run`：那里每个 run 都
 /// `take_hook`/`set_hook` 会在并发 run 之间互相覆盖、恢复错 hook（且 take 全局 hook
 /// 与并行 await 天然不匹配）。hook 只额外记录位置，随后仍调用原 hook——
 /// 默认 hook 的输出（含 backtrace）行为不变。

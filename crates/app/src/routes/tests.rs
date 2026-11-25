@@ -1258,7 +1258,7 @@ fn 维护收集的cwd需多源以覆盖孤儿工作区() {
     db.create_run_if_idle(&session.id, "任务", None).unwrap();
     crate::pins::save(&db, std::slice::from_ref(&orphan_cwd)).unwrap();
 
-    // 多源收集（与 main.rs::spawn_maintenance 同口径）
+    // 多源收集（与 boot.rs::spawn_maintenance 同口径）
     let mut cwds: Vec<String> = db
         .list_sessions_with_runs()
         .unwrap()

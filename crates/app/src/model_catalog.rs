@@ -13,7 +13,7 @@
 //!   不追加、不累积，因此没有需要回收的过期产物。
 //! - **句柄有界**：下载走共享 `reqwest::Client`（`AppState.http`），单次请求带整体超时
 //!   （[`FETCH_TIMEOUT_SECS`]）与响应体上限（[`MAX_DOWNLOAD_BYTES`]），用完即释放。
-//! - **状态可自愈**：刷新挂在 `main.rs::spawn_maintenance` 的周期轮里（按 [`REFRESH_SECS`]
+//! - **状态可自愈**：刷新挂在 `boot.rs::spawn_maintenance` 的周期轮里（按 [`REFRESH_SECS`]
 //!   判据跳过未过期的轮次），失败只记日志、下轮重试；拉取不到时**保留**上一次的内存
 //!   快照与磁盘缓存，绝不清空（清空会让用户正在用的候选列表突然消失）。
 //! - **故障可观测**：`/api/health` 的 `catalog` 段给出 `{ok, updated_at, models, age_secs}`。

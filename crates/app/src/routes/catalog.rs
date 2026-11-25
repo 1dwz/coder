@@ -86,7 +86,7 @@ pub(in crate::routes) async fn list_tools(
     let (mcp, plugin_tools) = tokio::join!(state.mcp.tool_defs(&cwd), state.plugins.tool_defs());
     let mut builtin = state.tools.status();
     // 条件性内置工具也补进清单：它们由 `tool_catalog::append_conditional_defs` 追加，
-    // 而 `state.tools.status()` 只含内置注册表里的那些，不补会出现「能写进模式白名单、
+    // 而 `state.tools.status()` 只含内置注册表里的那些，不补会出现「能被调用、
     // 清单里却找不到」的空白。
     //
     // **清单必须覆盖全部条件性内置工具**：少一项就意味着「它能被调用，但界面上看不到」。
