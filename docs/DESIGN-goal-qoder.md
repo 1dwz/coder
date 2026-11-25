@@ -290,7 +290,8 @@ Continuing work...
 
 ```text
 get_goal 无目标: "No active goal."
-create_goal 已有目标: "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete"（returnDisplay "Goal already exists."）
+create_goal 已有目标: "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete"（returnDisplay "Goal already exists."）
+
 ### 1.10 原文副本的 `ack_*` 键与 §1.9 的差异（只记文本来源）
 
 - `ack_no_goal_view` / `ack_undefined_goal`：裸 `/goal` 的 `fFs` 两个分支（**仅浏览器宿主**可见；
@@ -355,10 +356,13 @@ You have used up all turns but have not yet completed the task. You are granted 
 | 同函数 | `interruptTurnId = activeTurnAction==="interrupt-running" && activeTurn.state==="running" ? turnId : null` | **停止按钮**在 turn 运行中才出现；宿主没有单独的 goal 停止入口 |
 | `stopBackgroundTasksForUserInterrupt()` | `stopBackgroundTasksForSessionSuspension("user_interrupt")` | `user_interrupt` 只用于**后台任务**的挂起原因，不直接改目标状态 |
 | 渲染层 `settings.goalMaxTurns` | `目标驱动执行` / `设置新目标的最大执行轮数。选择“不限”后会持续推进，直到目标完成、阻塞、用量受限或你手动暂停；不会改变当前目标。` / `不限` / `目标驱动执行设置保存失败，请重试。` | 设置项标题、说明、不限取值、失败提示 |
+| `Session.startGoal`（主进程 → worker 的 resume 路径） | `resumeGoal` 只做 `sync-runtime-controls{goalMaxTurns}` + `resume-goal` 两个 `immediate` 控制消息；`startGoal` 收到 `resume` 时**不传正文** | worker 侧 `pud`（§5.2）：提交的正文是固定模板 `Goal resumed. <objective>\n\nGoal state: …\nContinuing work...`，**不是**渲染层的显示文本；渲染层只收到 info 行 `Goal resumed: <objective>[ | Turns: X/Y]` |
 | 渲染层计划批准 | `以目标模式执行此计划` / `以完成目标为导向，持续执行，并根据结果调整后续步骤。`（`approveWithGoalChoice`） | 计划批准的第二个按钮（= §5.2 的 `ExitPlanMode + startGoal`） |
 | 渲染层 composer | `goalMode` = `目标`；`resourceMenu.goalModeEnabled`（默认 `!0`）与 `goalModeSelected` | 输入框「目标模式」开关；选中后首轮输入带 `goalSetInput` + `goalMaxTurns` |
 
-**用户中断 → 暂停目标：本版反编译的宿主代码里找不到直接调用。** `pauseForInterrupt` 在全仓 50 个 un­packed JS 文件与
+**（2026-11-26 更正，V7 结案）用户中断 → 暂停目标：宿主触发点在 worker 的 TUI 层。** TUI 的 `cancelOngoingRequest` 里有 `g.isGoalActive && g.pauseForInterrupt({triggerSource:"user_interrupt",...})`，成功后 info 行 `Goal paused: <objective>. Use /goal resume to continue.`（两段字符串就在 `qoder-worker-runtime.obf.mjs` 里，明文）。旧结论「`pauseForInterrupt` 在全仓 50 个 unpacked JS 与 `out/` 全部产物里检索不到」是检索口径失误：当时没有把 17 MB 级的渲染层 chunk（`out/renderer/assets/*.js`）逐一纳入检索。Coder 的 `routes::runs::cancel_run` 同语义（`取消任务暂停目标并发原文提示`）。
+
+**更正前原话（保留作记录）**： `pauseForInterrupt` 在全仓 50 个 un­packed JS 文件与
 `out/` 全部产物中都检索不到；`user_interrupt` 的唯一用途是后台任务挂起的 reason。本仓「点停止 = 暂停目标」
 （§4.4）仍按 worker 侧 `pauseForInterrupt` 的语义实现，但**它的宿主触发点在本版里属待验证**（V7）。
 ### 1.14 Turn budget 系统提醒（`_ct` 模块；逐字原文）
@@ -398,6 +402,55 @@ Goal creditsBudget must be a positive number, received <v>.
 
 Coder 的 `/goal` 与工具层把同样的口径换成**自己的原文**（`Invalid --turns value …` / `目标正文过长…`），这三句只在 SDK 门面出现；已入副本（`sdk_err_*`）并由 `sdk入参错误原文入库` 钉住口径（`-1` 唯一合法的非正数）。
 
+### 1.16 桌面目标条（`app.asar` → `out/renderer/assets/CgAXGWHb.js`，2026-11-26 实测；结案 V5）
+
+> 前两轮在 `out/main` 与 worker 里都找不到目标条，是因为它在**渲染层的懒加载 chunk**里：
+> `rg "turnsUsed" out/renderer` 命中 `CgAXGWHb.js`（17.4 MB）。本节是逐函数原文。
+
+**`qMt`（目标条组件）**：一行 flex（`h-9`），从左到右依次是
+
+1. 时钟图标；
+2. `UMt(status)` 状态文案 + ` · ` + `WMt(goal)` 耗时（`aria-label`/`title` 都是 `chatSession.goal.elapsed`）；
+3. `QMt(goal)` 轮次读数（**没有** `turnsUsed` 字段时整段不渲染）；
+4. 目标正文（空白压成单空格、`truncate`，`title` 是全文）；
+5. 三个动作按钮 `W$`：**编辑 / 删除 / 暂停或恢复**（`label = active ? pause : resume`）。
+
+| 判据（原文） | 语义 |
+| --- | --- |
+| `disabled: t\|\|e.status==="complete"`（编辑） | 忙碌或已完成时不可编辑 |
+| `disabled: t`（删除） | 只有忙碌时不可删 |
+| `disabled: t\|\|e.status==="complete"`（暂停/恢复） | 忙碌或已完成时不可用；**不看状态是否为 paused** |
+| `label: h?pause:resume`，`h = status==="active"` | 非 active 一律显示「恢复」（`blocked` / `usage_limited` / `budget_limited` 也在内） |
+| 编辑是弹窗（`ZMt`） | `chatSession.goal.editTitle/editDescription/editPlaceholder/editTextarea`，保存失败 `saveFailed`，链接非法 `invalidLink`；保存即 `onSave(objective)` |
+| 删除 = `onDelete()` | 协议层就是 `clearGoal`（§5.2 的 `clearGoal`），没有二次确认 |
+
+**`QMt`（轮次读数）**：`typeof turnsUsed !== "number"` → 不显示；`maxTurns === null` →
+`turnsUnlimited {used}`；`maxTurns` 是数字 → `turns {used,max}`。
+
+**`UMt`（状态文案）**：`complete` / `active` / `paused` / `blocked` / `usage_limited` / `budget_limited`
+各一句（`chatSession.goal.completed/active/paused/blocked/usageLimited/budgetLimited`）。
+
+**耗时（`WMt` → `GMt` → `KMt` → `YMt`）**：
+
+```text
+WMt(goal): 每 1000ms 重算一次 now，但仅当 status==="active"（effect 依赖 activeElapsedMs/createdAt/lastResumedAt/status/updatedAt）
+GMt(goal, now): base = KMt(goal, now)；status!=="active" → base；否则 base + max(0, now - (lastResumedAt ?? createdAt))
+KMt(goal, now): activeElapsedMs 是有限数字且 >=0 → floor(activeElapsedMs)；否则 status!=="paused" → 0；
+                否则 createdAt 解析失败 → 0；否则 max(0, floor((updatedAt ?? now) - createdAt))
+YMt(sec): h=floor(sec/3600)、m=floor(sec%3600/60)、s=floor(sec%60)；
+          h>0 → durationHoursMinutesSeconds{h,m,s}；m>0 → durationMinutesSeconds{m,s}；否则 durationSeconds{s}
+```
+
+**在本仓反编译范围内、但属于语言包（不在 `app.asar` 可读部分）的只剩文案本身**：
+`durationHoursMinutesSeconds` / `durationMinutesSeconds` / `durationSeconds` 的分隔符与措辞，
+以及 `elapsed` / `turns` / `turnsUnlimited` / 六个状态名与四个动作名。这几个 i18n key 已逐字
+记进 `docs/goal-templates.json` 的 `goal_bar.i18n_keys`（Coder 用中文自己写标签，不冒充原文）。
+
+**目标条与 worker 的关系**：渲染层的目标数据来自 `chatSession.goal` 状态槽（`goalValue`），
+由主进程控制面的 `getGoal` / `setGoal` / `resumeGoal` / `clearGoal` 写入；**渲染层不持有目标状态机**。
+渲染层唯一的额外动作是「编辑正文」（= `setGoal({objective})`，走 S1/S2 的重置分支）与
+「删除」（= `clearGoal`）。
+
 ## 二、模块结构与事实来源
 
 | 层 | 位置（反编译符号） | 职责 |
@@ -412,7 +465,7 @@ Coder 的 `/goal` 与工具层把同样的口径换成**自己的原文**（`Inv
 | 工具 | `djn/uEt`（get_goal）、`gjn/dEt`（create_goal）、`fjn/gEt`（update_goal） | 见第一部分 |
 | 上下文注入 | `Lmo` → `qne`（`goal_state` 附件） | 每轮注入（status 必须为 `active` 才注入） |
 | 遥测 | `lie`（`goal_state_changed`）、`zme`（`goal_stop_decision`） | 两个结构化事件，字段见 §五 |
-| 布局（UI 侧） | **未在 Goal 协议中实现**：Qoder 把 Goal 当普通会话状态呈现，主要经由 `/goal` 斜杠命令与计划模式「以目标模式执行此计划」按钮 | 见 §四 |
+| 目标条（桌面渲染层） | `qMt`（`data-chat-session-goal-bar`）+ `QMt` / `UMt` / `WMt`+`GMt`+`KMt`+`YMt` / `W$`（`out/renderer/assets/CgAXGWHb.js`） | 目标协议之外唯一的可视控件；逐字逻辑见 §1.16 |
 
 ## 三、状态机
 
@@ -645,14 +698,15 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | V2 | `/goal resume` 回执 | **已解**（2026-11-26）：`pud` 原文已逐字纳入 §5.2；返回 `submit_prompt`（`isMeta:true`）+ info 行 `Goal resumed: <o>[ | Turns: X/Y]`；active 时**不迁移**直接提交正文 | 已按原文实现并有 `恢复回执用恢复前的turn计数` |
 | V3 | `usage_limited` / `budget_limited` 的写入方 | **worker 内已确认只有「入参」没有「写入」**（2026-11-26 全量检索）：`setGoal` 接受 `status` 六值、SDK `P6s`/`fEt` 透传六个状态、per-session credits 计量（`Qut`）只累加 `snapshot.totalCredits`，**没有**任何 `currentGoal.creditsUsed +=` 或「触顶 → setGoal(status)」的代码；Stop hook 只是如实照搬这三个状态 → 写入方在**服务端** | 需要服务端额度信息时观测 `goal_state_changed` 遥测。**Coder 现状**：宿主按 `rate_limit` → `usage_limited`、token 预算触顶 → `budget_limited` 写入（D4）——这是适配层行为，不是原文复刻 |
 | V4 | agent 循环里的终止原因 `terminateReason:"MAX_TURNS"` 与 Goal 的关系 | **已解（附一处待实测）**（2026-11-26）：枚举 `CRe` 同时含 GOAL / MAX_TURNS / ABORTED / ERROR_NO_COMPLETE_TASK_CALL 六个终止原因（行内代码只标本文件里需要检索的符号），两者是**并列**的终止原因，代码里没有「MAX_TURNS → 改 goal 状态」的联动；子/后台 agent 以 `terminateReason==="GOAL"` 记为 completed。唯一交汇点：`runTurn` 之后 `terminateReason==="MAX_TURNS"` 时把 `{maxTurns}` 带进终止详情（只用于展示/通知） | 设 `max_turns` 后观察 goal 状态（预期：目标不变，只有 Stop hook 的 `pauseForSafetyLimit` 改状态） |
-| V5 | 端点/UI「目标条」「徽标」 | **部分已解**（2026-11-26）：TUI 层有 `goal-updated` / `goal-cleared` 订阅——目标被暂停且 `reason==="safety-limit"` 时执行 `cancelOngoingRequest()` 并加 info 行 `Goal auto-paused: reached the turn limit (X[/Y]) turns). Use /goal resume to continue (grants a fresh block of turns), or /goal clear to drop it.`（**措辞与 Stop hook 的 `stop_auto_paused` 不同**，两处并存）；**桌面 UI 的条状控件仍未找到** | 打开 Qoder CN 观察桌面端 |
+| V5 | 端点/UI「目标条」「徽标」 | **已解**（2026-11-26）：① TUI 层 `goal-updated` / `goal-cleared` 订阅——目标被暂停且 `reason==="safety-limit"` 时 `cancelOngoingRequest()` 并加 info 行 `Goal auto-paused: reached the turn limit (X[/Y]) turns). Use /goal resume to continue (grants a fresh block of turns), or /goal clear to drop it.`（措辞与 Stop hook 的 `stop_auto_paused` 不同，两处并存）；② 桌面目标条在 `out/renderer/assets/CgAXGWHb.js`（`qMt`），逐函数原文见 §1.16——状态+耗时、轮次读数、正文、编辑/删除/暂停或恢复三个按钮。此前「未找到」是只查了 `out/main` 与 worker | Coder：耗时读数已按 §1.16 的 `WMt/GMt/KMt/YMt` 复刻（`goalElapsedText`，active 每秒刷新）；编辑弹窗与语言包文案按 D25 记差异 |
 | V6 | 目标里的「任务对象」（`current_time`、`planWasActive`） | **已解**（2026-11-26）：`planWasActive` 的唯一写入方是 `notifyPlanStateChanged()` → `GoalManager.syncPlanState(isActive)`（值变了才 `storage.save`），即「进入/退出计划模式」时同步；唯一读者是 `/goal resume`——迁移成功后若 `planWasActive` 为真，则恢复计划模式（权限模式不允许时提示 `Plan mode was not restored. <C4>`）。它**不参与**续跑/暂停判定。`current_time` 不进目标行，只在注入正文时取 `new Date()` | — |
 | V7 | 「点停止 = 暂停目标」的宿主触发点 | **已解**（2026-11-26）：TUI 宿主 `cancelOngoingRequest` 里 `g.isGoalActive && g.pauseForInterrupt({triggerSource:"user_interrupt",reason:"user_interrupt"})`，成功后 info `Goal paused: <o>. Use /goal resume to continue.`。Coder 的 `routes::runs::cancel_run` 同语义（`取消任务暂停目标并发原文提示`） | — |
 
 ## 八、复刻落点与差异报告
 
 > 本节在实现完成后补写。凡与上文原文**不一致**之处逐条列在这里；没有列出的分支即为逐条对应。
-### 1.13 子 Goal 的结论：原文里**没有**（不是待验证）
+
+### 1.13 子 Goal 的结论：原文里**没有**（不是待验证）
 
 用户目标里列的「子 Goal / 子任务的层级关系与依赖逻辑」在 Qoder 的 Goal 系统里**不存在**，证据三路互相印证：
 
@@ -662,7 +716,8 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 
 一次全文检索（`docs/goal-templates.json` 41 条原文 + 静态关键词扫描）：`child goal` / `sub-goal` / `sub_goal` / `subGoal` / `parentGoal` / `childGoals` / `goalTree` / `dependsOn` / `goalDependencies` / `autoSplit` 全部 0 命中；`dependent` 63 处全是 JSON Schema 的 `dependentSchemas/dependentRequired`、git 的 `--independent` 等无关语境。
 
-**因此**：Coder 侧「同会话至多一个目标 + 无层级字段」与原文同构；**不**额外发明子目标树或依赖调度（那会引入原文没有的状态与分支，属于偏离复刻）。会话之间是天然并列关系（Qoder 无跨会话目标链，Coder 也按会话各存一行）。## 八、复刻落点与差异报告8.1 逐分支落点
+**因此**：Coder 侧「同会话至多一个目标 + 无层级字段」与原文同构；**不**额外发明子目标树或依赖调度（那会引入原文没有的状态与分支，属于偏离复刻）。会话之间是天然并列关系（Qoder 无跨会话目标链，Coder 也按会话各存一行）。
+## 八、复刻落点与差异报告8.1 逐分支落点
 
 | Qoder 原文 | Coder 实现 | 守它的用例（`goal/tests.rs` 等） |
 | --- | --- | --- |
@@ -683,6 +738,8 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | 取消 = `pauseForInterrupt` + `Goal paused: …. Use /goal resume to continue.` | `routes::runs::cancel_run` + `after_run` | `取消任务暂停目标并发原文提示` |
 | `qEo` 的 `goalActive` 每请求取一次 | `goal::state::goal_at_start`（小槽 `crate::session_slot::GoalSlot`；`spawn_run` 时记，`after_run` 用后清） | `记账只算请求开头就在目标下的轮次`、`请求开头的目标快照可覆盖可清除` |
 | `setGoalMaxTurns(null)` → 20，可选值 `[5,10,15,20,50,100,-1]` | `routes::settings` 的 `goal_max_turns` + 前端下拉 | `默认轮次预算只接受可选项` |
+| 一次模型调用后 `isOverHardTurnLimit()` → `pauseForSafetyLimit()`（不等下次收尾） | `engine::account_round_usage`：先 `record_turn`，触顶即 `settle_after_turn_limit`（结算墙钟 + `manager::pause_for_safety_limit`），本笔 token 照记但不 emit | `最后一次调用用满轮次即自动暂停且事件先记轮次` |
+| 目标条耗时 `WMt/GMt/KMt/YMt`（§1.16）：三段式、active 每秒刷新、一律 `HH:MM:SS` | 前端 `features/goal/goalModel.ts` 的 `goalElapsedText` / `goalElapsedSeconds` / `formatHoursMinutesSeconds`；`GoalBar` 的 1s interval | `goalModel.test.ts` 的四条（区间相加、paused 回退、非 active 只用余额、恒带小时） |
 
 ### 8.2 不可避免的差异（逐条原因）
 
@@ -703,7 +760,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D13 | Goal 重试 | Qoder 协议层没有 Goal 级重试入口（重试属于 run）；Coder 同样不新增，run 级重试后由 Stop 判定自然续跑（`goal_still_active`） | 与原文一致；记录在此以免被当成遗漏 |
 | D14 | 裸 `/goal` 的 `**Goal:** … **Status:** … **Turns:** … **Time:** …` 状态卡与 `No active goal. Use /goal …` 提示 | 本仓的目标条常驻会话顶部（有目标就显示正文/状态/轮次/token/耗时），没有把同一份信息再渲染成一条聊天卡片；`ACK_NO_GOAL_VIEW` / `ACK_UNDEFINED_GOAL` 两条原文保留并逐字校验，但没有调用方（与 `L8l` 同理） | 前端 `GoalBar` 已覆盖同一信息；补卡片会和目标条重复且两种措辞迟早分叉 |
 | D15 | `create_goal` 已有目标时的 `returnDisplay: "Goal already exists."` | 本仓工具结果只有一段 `tool_result` 文本，没有 Qoder 的 `returnDisplay` 通道 | `ACK_CREATE_EXISTS_DISPLAY` 保留并逐字校验，无调用方（模型看到的是长句，与原文的模型可见文本一致） |
-| D16 | 恢复按钮的可用状态 | Qoder 宿主只给 `paused` 提供恢复（`goalAction`）；Coder 的 `canResume` 还给 `blocked`（worker 的 `activateAfterResume` 本来就接受 paused/blocked） | 差别来自宿主视图层，不是状态机；Coder 直接以状态机为准，`blocked` 也能一键恢复 |
+| D16 | 恢复按钮的可用状态 | Qoder **目标条**（§1.16）只要有目标、不在 `complete`、不忙碌就给「恢复」按钮（`label = active ? pause : resume`），按下去对 `usage_limited` / `budget_limited` 只会得到 `No paused goal to resume.`；Coder 的 `canResume` 只给 `paused` / `blocked`（与 `activateAfterResume` 同一判据），点不到注定失败的按钮 | 按钮是宿主视图，不是状态机；不把「可点的错误按钮」复刻成功能 |
 | D17 | 「目标模式」输入开关 | Qoder 的 composer 有 `goalModeSelected` 开关，选中后首轮输入带 `goalSetInput` + `goalMaxTurns`；Coder 的目标模式就是「设了目标」本身（输入框直接发 `/goal`） | 两种入口落到同一状态机；Coder 没有独立的「仅本轮生效」开关语义 |
 | D18 | 带 `turnId` 的目标改动冲突校验 | Qoder 宿主允许渲染层携带期望的 `turnId`，turn 已换就拒绝（会话冲突） | Coder 的命令端点没有 turn 概念（一次 `/goal` 就是不建 run 的状态改动），因此不复制这条冲突校验 |
 | D19 | `Goal 更新缺少有效参数。` | Qoder 宿主缺参数时抛这句 | Coder 的对应路径是 `/goal` 解析：缺正文回原文 `Usage: …`，非法轮次回 `Invalid --turns value …`（都是 worker 侧原文，见 D 系列上表） |
@@ -715,6 +772,9 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D23 | TUI 的 `Goal auto-paused: reached the turn limit (…)…` info 行 | 与 Stop hook 的 `stop_auto_paused` 是两句不同的原文（前缀都是 `Goal auto-paused`），Coder 的暂停回执走 Stop hook 那句 | 两句都入副本；`stop判定文案逐字等于原文` 断言两句**不相等**，防止被合并 |
 
 | D24 | `recordTurn()` 在原文里**不**先 `refresh()` 取一个新鲜快照，而是沿用 Stop hook 开头 `refresh()` 的那一份 | Qoder 的 `recordTurn(){ if (this.currentGoal && this.currentGoal.status === "active") … }` 只看内存里已刷新的 `currentGoal`；Coder 的 `manager::record_turn` 在 `with_lock` 内再 `refresh` 一次。差别只在「同一时刻另一次写把目标改成 paused/blocked」的竞态窗口：Coder 会按新状态**不记**这一轮（更保守），原文会按旧快照记一轮 | 有锁串行、且 Stop 判定前刚读过，实测窗口依赖并发写；不改 |
+
+| D25 | 目标条（§1.16）：Coder 只复刻「信息 + 耗时 + 轮次 + 状态/动作」；三处未复刻 | ① **编辑弹窗**（`ZMt`，直接改正文 = `setGoal({objective})` 的 S1 重置分支）——Coder 的同等能力是 `/goal <新正文>`，重设即重置（轮次归零、新 id），语义相同，只是入口不同；② **耗时文案**：Qoder 的语言包（`durationHoursMinutesSeconds` 等）不在可读范围，Coder 用 `h:m:s`（恒带小时、不进位成天）；③ **删除按钮无二次确认**——Coder 的「清除」同样一次生效 | 目标协议层（状态机、prompt、调度）已在 D1–D24 之外逐条对应；这里是渲染层控件与文案的取舍，均可在 §1.16 原文里逐条核对 |
+| D26 | `paused` 目标的耗时读数 | Qoder 的 `activeElapsedMs` 由主进程下发（`KMt` 优先用它）；Coder 没有这个字段，按原文的回退分支 `floor((updatedAt - createdAt)/1000)` 计算 | 原文的回退分支本来就在（`typeof e.activeElapsedMs!=="number"` 时 `paused` 走 `updatedAt-createdAt`）；语义「停下那一刻见过的总时长」，与 Coder 的 `time_used_seconds`（只累计 active 段）不同——Coder 的读数因此只在 paused 时可能偏大（含库外等待）。见 `goalModel.test.ts` 的「paused 且没有 activeElapsedMs」用例 |
 
 ### 8.3 2026-11-26 第二轮对查中修正的偏差（原文 → 实现）
 

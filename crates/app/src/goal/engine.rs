@@ -69,6 +69,12 @@ pub fn account_round_usage(
     } else {
         0
     };
+    // 顺序照 Qoder Stop hook：`recordTurn()` 先落一次（emit `goal-updated`），
+    // `pauseForSafetyLimit()` 里的 `wallClockDeltaSeconds()` 后结算墙钟。
+    //
+    // 事件序列由 `最后一次调用用满轮次即自动暂停且事件先记轮次` 钉住：第一次记轮在序列
+    // 首位、触顶后轮次停在 2、最后一条是 `paused`。反向对照：把 `record_turn` 挪到
+    // `account_session_goal` 之后 → 该用例首条断言红（先出现的是结算事件）。
     if counted {
         if let Ok(Some(change)) = manager::record_turn(&state.db, session_id) {
             super::emit_updated(sink, change.goal.as_ref());
@@ -88,6 +94,20 @@ pub fn account_round_usage(
             return None;
         }
     };
+    if counted && over_hard_turn_limit(&before) {
+        // Qoder：`recordTurn()` 之后 `isOverHardTurnLimit()` 为真即 `pauseForSafetyLimit()`
+        // （active → paused，先结算墙钟）。本仓的 Stop 判定只在该轮**收尾**时跑；一个请求里
+        // 最后一次模型调用用完轮次时就不会再走到它，目标会停在 active（事件里的
+        // turnLimitReached 与真实状态对不上）。这一笔 token 结算照做（真实消耗要记账），
+        // 只是不再由它顺手 emit——暂停事件已经带着同一份计数。
+        state
+            .db
+            .account_session_goal(session_id, elapsed, delta, 0.0, Some(&before.goal_id))
+            .ok();
+        settle_after_turn_limit(state, session_id, sink);
+        // 触顶路径不产生预算收尾提示（`Some` 只属于 `budget_limited` 的跨界那一刻）。
+        return None;
+    }
     super::emit_updated(sink, Some(&updated));
     let crossed = updated.status == crate::db::GOAL_STATUS_BUDGET_LIMITED
         && before.status != crate::db::GOAL_STATUS_BUDGET_LIMITED;
@@ -100,6 +120,35 @@ pub fn account_round_usage(
         "目标用量已记账"
     );
     crossed.then(|| budget_wrap_up(&updated))
+}
+
+/// Qoder `isOverHardTurnLimit()`：`recordTurn()` 之后 `turnsUsed >= hardTurnLimit()`。
+///
+/// `before` 是**记轮之前**读到的目标，`turns_used + 1` 才对应 `recordTurn()` 之后的
+/// `currentGoal`；`hardTurnLimit()` 就是目标行自己的 `maxTurns`（不限 = `-1`，永不触顶）。
+/// 判据与 [`crate::db::SessionGoal::turns_exhausted`] 同口径。
+fn over_hard_turn_limit(before: &SessionGoal) -> bool {
+    !before.is_unlimited_turns() && before.turns_used.saturating_add(1) >= before.max_turns
+}
+
+/// Qoder `pauseForSafetyLimit()` 的宿主侧落点（见 `account_round_usage` 里的调用点）。
+///
+/// 先结算本段墙钟（`updateTimeUsed`），再 active → paused，emit `goal-updated`；
+/// 与 Stop 判定那条路径共用 `manager::pause_for_safety_limit`，不另写一份状态迁移。
+fn settle_after_turn_limit(state: &SharedState, session_id: &str, sink: &RunSink) {
+    if let Some(start) = state.goal.current_turn_start(session_id) {
+        if let Err(e) = manager::account_wall_clock(&state.db, session_id, start) {
+            tracing::warn!(session = %session_id, "触顶时目标墙钟记账失败: {e:#}");
+        }
+    }
+    match manager::pause_for_safety_limit(&state.db, session_id) {
+        Ok(Some(change)) => {
+            super::stop::emit_state_changed(&change, false);
+            super::emit_updated(sink, change.goal.as_ref());
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(session = %session_id, "触顶暂停目标失败: {e:#}"),
+    }
 }
 
 /// 目标的 token 口径（`prompt - cache_read + completion`）。

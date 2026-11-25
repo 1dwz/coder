@@ -87,6 +87,84 @@ export function formatTokens(n: number): string {
   return `${trimZero((n / 1_000_000).toFixed(1))}m`
 }
 
+/**
+ * 目标条上的耗时读数（Qoder 渲染层 WMt/GMt/KMt/YMt 的逐行对应）。
+ *
+ * Qoder 的目标条只读**三段**：时 / 分 / 秒，不进位成天（`2d 3h` 那类是本仓旧写法），
+ * 且不足一分钟时也**显示** 0 分（`0m 7s` 而不是 `7s`）。秒数来自目标自身的两个字段，
+ * 不是「已结算时长」：
+ *
+ * - `active`：`floor((now - (lastResumedAt ?? createdAt)) / 1000)` 加上
+ *   `floor(activeElapsedMs / 1000)`——已结算的那一段 + 本段 active 从恢复时刻起的秒数；
+ * - `paused` **且没有** `activeElapsedMs`：`floor((updatedAt - createdAt) / 1000)`；
+ * - 其它状态（或带了 `activeElapsedMs`）：只用 `activeElapsedMs`，缺省按 0。
+ *
+ * data 是 Goal 的超集：`active_elapsed_seconds` 对应 Qoder 的 `activeElapsedMs`，
+ * `last_resumed_at` 对应 `lastResumedAt`；两者缺失时按 null 处理（paused 走
+ * updatedAt - createdAt 回退，与原文 KMt 的 typeof 分支一致）。
+ */
+export function goalElapsedText(
+  data: Pick<Goal, 'status' | 'created_at' | 'updated_at'> & {
+    active_elapsed_seconds?: number | null
+    last_resumed_at?: string | null
+  },
+  now = Date.now(),
+  format: (seconds: number) => string = formatHoursMinutesSeconds,
+): string {
+  return format(goalElapsedSeconds(data, now))
+}
+
+/** 目标条耗时的分支本体（秒，未格式化；便于单测分开断言）。 */
+export function goalElapsedSeconds(
+  data: Pick<Goal, 'status' | 'created_at' | 'updated_at'> & {
+    active_elapsed_seconds?: number | null
+    last_resumed_at?: string | null
+  },
+  now = Date.now(),
+): number {
+  // DTO 单位就是**秒**（命名 `active_elapsed_seconds`）；Qoder 的 `activeElapsedMs` 是毫秒，
+  // 两边在字段边界上换算一次——这里不再除以 1000。
+  const secs = data.active_elapsed_seconds
+  const base =
+    typeof secs === 'number' && Number.isFinite(secs) && secs >= 0 ? Math.floor(secs)
+      : data.status === 'paused'
+        ? pausedFallbackSeconds(data, now)
+        : 0
+  if (data.status !== 'active') return base
+  const from = parseTime(data.last_resumed_at) ?? parseTime(data.created_at) ?? now
+  return base + Math.max(0, Math.floor((now - from) / 1000))
+}
+
+function pausedFallbackSeconds(
+  data: Pick<Goal, 'created_at' | 'updated_at'>,
+  now: number,
+): number {
+  const created = parseTime(data.created_at)
+  if (created === null) return 0
+  const updated = parseTime(data.updated_at) ?? now
+  return Math.floor((updated - created) / 1000)
+}
+
+function parseTime(v: string | null | undefined): number | null {
+  if (!v) return null
+  const t = Date.parse(v)
+  return Number.isFinite(t) ? t : null
+}
+
+/**
+ * 三段式 `时:分:秒`（Qoder YMt 的三个分支：有小时 / 有分钟 / 只有秒）。
+ *
+ * 结构对应：小时恒显示（`0:0:7`），不进位成天。具体分隔符与各分支文案来自 Qoder 语言包
+ * （不在本仓反编译范围内），见 `docs/DESIGN-goal-qoder.md` §1.16 与 §8.2 D25。
+ */
+export function formatHoursMinutesSeconds(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds))
+  const hours = Math.floor(s / 3600)
+  const minutes = Math.floor((s % 3600) / 60)
+  const seconds = s % 60
+  return `${hours}:${minutes}:${seconds}`
+}
+
 /** 紧凑耗时：`45s` / `12m` / `1h 20m` / `2d 3h`。 */
 export function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0s'

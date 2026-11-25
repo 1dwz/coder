@@ -117,5 +117,71 @@
   "tui_auto_paused_reason": "safety-limit",
   "sdk_err_empty_objective": "Goal objective must be a non-empty string.",
   "sdk_err_max_turns": "Goal maxTurns must be a positive safe integer or -1, received ",
-  "sdk_err_credits_budget": "Goal creditsBudget must be a positive number, received "
+  "sdk_err_credits_budget": "Goal creditsBudget must be a positive number, received ",
+  "goal_bar": {
+    "source": "out/renderer/assets/CgAXGWHb.js：qMt（目标条组件）/ QMt（轮次读数）/ UMt（状态文案）/ WMt+GMt+KMt+YMt（耗时读数）/ W$（动作按钮）",
+    "actions_in_order": [
+      "edit",
+      "delete",
+      "pause_or_resume"
+    ],
+    "edit_disabled_when": "busy || status===\"complete\"",
+    "delete_disabled_when": "busy",
+    "pause_or_resume_disabled_when": "busy || status===\"complete\"",
+    "label_pause_when": "status===\"active\"",
+    "label_resume_when": "status!==\"active\" （未禁用时）",
+    "turns_text": {
+      "no_turnsUsed_field": null,
+      "maxTurns_null": "chatSession.goal.turnsUnlimited {used}",
+      "maxTurns_number": "chatSession.goal.turns {used,max}"
+    },
+    "elapsed": {
+      "base": "activeElapsedMs（毫秒，有限且 >=0）→ floor(/1000)；否则 status===\"paused\" → floor((updatedAt-createdAt)/1000)；否则 0",
+      "active_extra": "floor((now-(lastResumedAt??createdAt))/1000)",
+      "tick_ms": 1000,
+      "tick_when": "status===\"active\"",
+      "format_branches": [
+        "hours>0 → durationHoursMinutesSeconds",
+        "minutes>0 → durationMinutesSeconds",
+        "else → durationSeconds"
+      ],
+      "format_texts": "语言包（不在反编译范围内）"
+    },
+    "i18n_keys": {
+      "status": [
+        "chatSession.goal.completed",
+        "chatSession.goal.active",
+        "chatSession.goal.paused",
+        "chatSession.goal.blocked",
+        "chatSession.goal.usageLimited",
+        "chatSession.goal.budgetLimited"
+      ],
+      "turns": [
+        "chatSession.goal.turns",
+        "chatSession.goal.turnsUnlimited"
+      ],
+      "duration": [
+        "chatSession.goal.durationHoursMinutesSeconds",
+        "chatSession.goal.durationMinutesSeconds",
+        "chatSession.goal.durationSeconds"
+      ],
+      "actions": [
+        "chatSession.goal.edit",
+        "chatSession.goal.delete",
+        "chatSession.goal.pause",
+        "chatSession.goal.resume"
+      ],
+      "elapsed": [
+        "chatSession.goal.elapsed"
+      ],
+      "edit_dialog": [
+        "chatSession.goal.editTitle",
+        "chatSession.goal.editDescription",
+        "chatSession.goal.editPlaceholder",
+        "chatSession.goal.editTextarea",
+        "chatSession.goal.saveFailed",
+        "chatSession.goal.invalidLink"
+      ]
+    }
+  }
 }

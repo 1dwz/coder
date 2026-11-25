@@ -1813,6 +1813,81 @@ fn 记账只算请求开头就在目标下的轮次() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 一个请求里最后一次模型调用把轮次用满 → 当场 `pauseForSafetyLimit()`（active → paused）。
+///
+/// Qoder Stop hook：`recordTurn()` 之后 `isOverHardTurnLimit()` 为真即 `pauseForSafetyLimit()`，
+/// 不等下一次收尾。本仓只在「本次调用恰好用满」时走这条（用满但还有下一次调用时，由
+/// Stop 判定在收尾处接管，续跑提示与 `stop_decision` 遥测仍按原路径产生）。
+///
+/// 反向对照：删掉 `account_round_usage` 里的 `settle_after_turn_limit(...)` 调用
+/// → 第一条断言红（目标停在 active，而 `will_continue` 已为假——下个请求的 token 照记，
+/// 轮次不再走 Stop 判定）；把 `record_turn` 挪到它之后 → `goal-updated` 序列的最后一条
+/// 是记轮前的 1 而不是 2。
+#[test]
+fn 最后一次调用用满轮次即自动暂停且事件先记轮次() {
+    let (state, dir, sid, sink) = fixture("goal-limit-on-last-call");
+    set_user_goal(&state.db, &sid, "目标", Some(2), None);
+    crate::goal::state::note_goal_at_start(
+        &state.goal,
+        &sid,
+        crate::goal::stop::goal_at_start(&state, &sid),
+    );
+    let usage = crate::llm::TokenUsage {
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        total_tokens: 15,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: None,
+    };
+    let _ = crate::goal::engine::account_round_usage(&state, &sid, &usage, &sink);
+    let _ = crate::goal::engine::account_round_usage(&state, &sid, &usage, &sink);
+    let g = load(&state.db, &sid);
+    assert_eq!(
+        g.status,
+        db::GOAL_STATUS_PAUSED,
+        "用满即暂停（Qoder pauseForSafetyLimit）"
+    );
+    assert_eq!((g.turns_used, g.max_turns), (2, 2));
+
+    // 只认 `goal_updated` 事件本身（事件日志里的类型名是 snake_case），逐条读 `goal.turns_used`。
+    let turns: Vec<i64> = state
+        .db
+        .list_run_events(sink.run_id(), 0)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.payload).ok())
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("goal_updated"))
+        .filter_map(|v| {
+            v.get("goal")
+                .and_then(|g| g.get("turns_used"))
+                .and_then(|t| t.as_i64())
+        })
+        .collect();
+    assert!(
+        turns.len() >= 2,
+        "每次记轮都要 emit goal-updated（Qoder emitGoalUpdated），实际: {turns:?}"
+    );
+    // `record_turn` 自己 `emit` 一次，调用方（`account_round_usage`）再按变更 emit 一次；
+    // 逐条只断言顺序：触顶前最后一条是记轮后的 2，最后一条是暂停态的 2（轮次不再变）。
+    assert_eq!(turns.first(), Some(&1), "第一次记轮: {turns:?}");
+    assert_eq!(turns.last(), Some(&2), "触顶后轮次停在 2: {turns:?}");
+    assert!(
+        turns.windows(2).all(|w| w[0] <= w[1]),
+        "轮次在事件序列里只能增不能减: {turns:?}"
+    );
+    assert!(
+        turns.len() >= 4,
+        "两次记轮的 emit + 结算 emit 都必须在场: {turns:?}"
+    );
+    let final_goal = load(&state.db, &sid);
+    assert_eq!(
+        (final_goal.status.as_str(), final_goal.turns_used),
+        (db::GOAL_STATUS_PAUSED, 2)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `/goal resume` 的 `Turns:` 用**恢复前**的计数，恢复后把硬上限从已用处重新起算。
 ///
 /// 反向对照：把 `turns_text` 挪到 `activate_after_resume` 之后 → 回执变成 `Turns: 2/4`，红。
