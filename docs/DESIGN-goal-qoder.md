@@ -460,6 +460,21 @@ pEt = 100; // GoalManager 构造时的默认 goalMaxTurns
 │           → continueGoalIfIdle()
 ```
 
+关于「先**挂起**再放行」——此前若把收尾窗口写成「直接 `return`（不挂起）」，“让位”就成了“丢弃”：
+
+```text
+kickoff_or_defer 在收尾窗口 → set_kickoff(=pendingGoalKickoff)，返回 false（不建 run）
+onTurnSettled(settle_after_run) → 仍 active && take_pending_kickoff 命中 → start_pending_kickoff(vwt)
+```
+
+同一件事有三种写法，**只有一种**与原文一致：
+
+| 收尾窗口行为 | 后果 |
+| --- | --- |
+| 只 `return`（不挂起） | 挂起位永远空 → 目标永不启动 |
+| 无条件 `kickoff_or_defer`（不看挂起位） | 每个正常结束都凭空开一轮（mock 会话实测 357 条消息、`turns_used` 恒 0） |
+| **让位时挂起、收尾时只放行已挂起项**（现行） | 与原文 `continueGoalIfIdle` / `flushPendingGoalKickoff` 同构 |
+
 ### 4.2 `continueGoalIfIdle`（worker 侧，原文逻辑）
 
 ```text
