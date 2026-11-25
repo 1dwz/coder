@@ -116,7 +116,16 @@ pub(in crate::routes) async fn clear_goal(
         Err(e) => return server_err(e),
     }
     match crate::goal::engine::run_command(&state, &id, crate::goal::Command::Clear, None) {
-        Ok(_) => Json(serde_json::json!({ "goal": serde_json::Value::Null })).into_response(),
+        Ok(outcome) => {
+            // Qoder `pFs`：`/goal clear` 的 info 行是独立产物，与「有没有目标」无关——
+            // 没有目标时 `clearGoal` 返回 false，但 `No active goal to clear.` 照样显示。
+            if outcome.replay {
+                if let Some(text) = &outcome.notice {
+                    crate::goal::engine::announce(&state, &id, text);
+                }
+            }
+            Json(serde_json::json!({ "goal": serde_json::Value::Null })).into_response()
+        }
         Err(crate::goal::engine::CommandError::Invalid(message)) => bad_request(message),
         Err(crate::goal::engine::CommandError::Internal(message)) => {
             server_err(anyhow::anyhow!(message))

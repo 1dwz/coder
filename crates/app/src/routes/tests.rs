@@ -3011,3 +3011,107 @@ fn 设置写入的每个字段都被处理() {
          但那条设置从不生效（完全静默）：{missing:?}"
     );
 }
+
+/// 设置页的默认轮次预算：可选项原样生效，不在可选项里的一律回默认 20（Qoder `setGoalMaxTurns(null)`）。
+///
+/// 反向对照：把 `put_settings` 里「不在可选项 → 默认」那一句删掉（原样写入 7）→
+/// 最后一条断言读到 7，红。
+#[tokio::test]
+async fn 默认轮次预算只接受可选项() {
+    let (state, dir) = crate::test_support::state("settings-goal-max-turns");
+    let put = |n: Option<i64>| SettingsPut {
+        skills_dir: None,
+        llm_models: None,
+        llm_active: None,
+        lan_enabled: None,
+        ask_timeout_secs: None,
+        pake_path: None,
+        goal_enabled: None,
+        goal_max_token_budget: None,
+        goal_max_turns: n,
+    };
+    let res = put_settings(State(state.clone()), axum::Json(put(Some(10)))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(crate::goal::default_max_turns(&state.db), 10);
+
+    // `-1` 是合法选项（不限）——「在可选项里」的判据必须放行它。
+    let res = put_settings(State(state.clone()), axum::Json(put(Some(-1)))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::goal::default_max_turns(&state.db),
+        crate::db::UNLIMITED_GOAL_TURNS
+    );
+
+    let res = put_settings(State(state.clone()), axum::Json(put(Some(7)))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::goal::default_max_turns(&state.db),
+        crate::db::DEFAULT_GOAL_MAX_TURNS,
+        "7 不在可选项里：按 null 处理回 20"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `clear` / `pause` 命令的提示**落在会话里**（Qoder `pFs` 重播），而不是只回响应体。
+///
+/// 反向对照：把 `goal_command` 里 `outcome.replay` 那段 `announce` 删掉 → 第一条断言红。
+#[tokio::test]
+async fn 清除目标的提示落进会话() {
+    use super::goal::{clear_goal, goal_command, GoalCommandReq};
+    use axum::extract::Path as AxumPath;
+
+    let (state, dir) = crate::test_support::state("goal-cmd-announce");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    // 先设一个目标（会建 run；把它收掉，免得 pause 判据受活跃 run 影响）。
+    let out = crate::goal::engine::run_command(
+        &state,
+        &sid,
+        crate::goal::Command::Set {
+            objective: "目标正文".into(),
+        },
+        None,
+    )
+    .unwrap();
+    if let Some(run) = out.run {
+        state.runs.finish(&run.id);
+    }
+    let notices = |state: &crate::state::SharedState| -> Vec<String> {
+        state
+            .db
+            .list_messages(&sid)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind.as_deref() == Some(crate::goal::NOTICE_KIND))
+            .filter_map(|m| m.content)
+            .collect()
+    };
+
+    let resp = clear_goal(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    assert_eq!(notices(&state), vec!["Goal cleared.".to_string()]);
+
+    // 没有目标时 clear：仍然回 `No active goal to clear.`，同样落进会话。
+    let _ = clear_goal(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(
+        notices(&state),
+        vec![
+            "Goal cleared.".to_string(),
+            "No active goal to clear.".to_string()
+        ]
+    );
+
+    // 响应体仍带 `notice` / `replay`（前端据此即时提示，不依赖刷新）。
+    let resp = goal_command(
+        State(state.clone()),
+        AxumPath(sid.clone()),
+        axum::Json(GoalCommandReq {
+            command: "/goal pause".into(),
+            token_budget: None,
+        }),
+    )
+    .await;
+    let body = crate::test_support::json_body(resp).await;
+    assert_eq!(body["notice"], "No active goal to pause.");
+    assert_eq!(body["replay"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}

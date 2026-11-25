@@ -149,3 +149,42 @@ impl GoalSlot {
 fn turn_key(session_id: &str, seq: u64) -> String {
     format!("{session_id}#{seq}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 请求开头的目标快照按会话覆盖，收尾取走后不再残留（Qoder hook 上下文每请求只取一次）。
+    ///
+    /// 反向对照：把 `clear_goal_at_start` 里的 `remove` 改成空操作 → 第二条断言红。
+    #[test]
+    fn 请求开头的目标快照可覆盖可清除() {
+        let slot = GoalSlot::new();
+        assert!(slot.goal_at_start("s1").is_none());
+        slot.note_goal_at_start(
+            "s1",
+            super::super::stop::GoalAtStart {
+                active: true,
+                status: Some("active".into()),
+                goal_id: Some("g1".into()),
+            },
+        );
+        let got = slot.goal_at_start("s1").expect("刚记下");
+        assert!(got.active);
+        assert_eq!(got.status.as_deref(), Some("active"));
+
+        // 下一次请求开头把它覆盖成「无目标」：读到的必须是新值，而不是旧的 active。
+        slot.note_goal_at_start(
+            "s1",
+            super::super::stop::GoalAtStart {
+                active: false,
+                status: None,
+                goal_id: None,
+            },
+        );
+        assert!(!slot.goal_at_start("s1").unwrap().active);
+
+        slot.clear_goal_at_start("s1");
+        assert!(slot.goal_at_start("s1").is_none());
+    }
+}
