@@ -44,9 +44,25 @@
 
 .app__brand {
   font-family: var(--font-mono);
-  font-weight: 600;
-  color: var(--bright);
+  /*
+   * 品牌是**次要**的一格，会话标题才是这一行要说的事。
+   *
+   * 修前两者都是同一档亮色粗体，而会话标题恰好也叫 `coder`（新会话默认取目录名），
+   * 顶栏于是显示成「coder coder ✎」——看起来像渲染坏了。层级反过来之后，
+   * 同一组文字读成「这是哪个应用 › 在哪条任务上」，重复不再是缺陷而是结构。
+   */
+  color: var(--text-faint);
+  font-weight: 400;
   letter-spacing: 0.02em;
+}
+
+/* 品牌与标题之间的分隔符：只有一个字符，由 `.app__title` 的前置伪元素给出，
+   不新增 DOM 节点（顶栏的每一格宽度都紧张）。编辑态不画（输入框前面挂一个 `›` 只会更乱）。 */
+.app__title:not(.app__title--editing)::before {
+  content: '›';
+  flex: none;
+  margin-right: 6px;
+  color: var(--text-faint);
 }
 
 /*
@@ -64,7 +80,7 @@
   gap: 2px;
   min-width: 0;
   max-width: 40ch;
-  color: var(--text-dim);
+  color: var(--bright);
 }
 
 .app__title-text {
@@ -78,7 +94,14 @@
 .app__title-edit {
   flex: none;
   opacity: 0.55;
+  /* 命中区 24px（WCAG 2.5.8）：修前实测 17×24——图标本身窄，命中区也跟着窄，
+     而「重命名」是顶栏上唯一的可写入口。图标仍按原字号渲染。 */
+  min-width: 24px;
+  min-height: 24px;
   padding: 0 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   line-height: 1;
 }
 
@@ -637,6 +660,13 @@
   /* 品牌与构建标识在窄屏是纯装饰：让位给标题 */
   .app__brand {
     display: none;
+  }
+
+  /* 品牌隐藏时那个 `›` 前缀就成了孤儿（前面什么都没有），一并去掉。
+     选择器必须带上 `:not(.app__title--editing)` 才能压过上面那条
+     （同特异性时后者胜出）——只写 `.app__title::before` 实测无效。 */
+  .app__title:not(.app__title--editing)::before {
+    content: none;
   }
 
   .app__build {

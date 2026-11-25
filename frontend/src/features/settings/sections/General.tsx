@@ -411,7 +411,11 @@ function AskSection({ settings }: { settings: Settings }) {
       title="提问"
       desc="ask_user_question 的等待上限。"
     >
-      <Grid cols={2}>
+      {/* 单字段**不套 2 列栅格**：只有一个子项时它只占半宽（实测 565/1146），
+          与同一页里整宽的「程序路径」并排看就是「这一行怎么短了一截」。
+          真机探针 `ui-polish-check` 的「同一行两个字段 y 相同、x 不同」就是
+          被这一处触发的——它找的是**有内容的**双列行，而这里只有一列。 */}
+      <Grid cols={1}>
         <NumField
           id="set-ask-timeout"
           label="普通对话：提问超时"
@@ -448,7 +452,8 @@ function GoalSection({ settings }: { settings: Settings }) {
         checked={on}
         onChange={(v) => void save({ goal_enabled: v }, '持久目标')}
       />
-      <Grid cols={2}>
+      {/* 同上：单字段不占半宽 */}
+      <Grid cols={1}>
         <NumField
           id="set-goal-budget"
           label="单个目标的 token 预算上限"

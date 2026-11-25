@@ -40,6 +40,7 @@ const SETTINGS_UI = readFileSync(join(ROOT, 'src/features/settings/ui.tsx'), 'ut
 const FINISH_TSX = readFileSync(join(ROOT, 'src/features/thread/FinishCard.tsx'), 'utf8')
 const COMPOSER_TSX = readFileSync(join(ROOT, 'src/features/composer/Composer.tsx'), 'utf8')
 const THREAD_TSX = readFileSync(join(ROOT, 'src/features/thread/Thread.tsx'), 'utf8')
+const APP_CSS = stripCssComments(readFileSync(join(ROOT, 'src/app/app.css'), 'utf8'))
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -722,6 +723,69 @@ t('⑫ 散文收窄到 --prose-width，而代码块与表格保持满宽', () =>
   assert.ok(
     /\d\s*em\b/.test(proseVal[1]),
     `--prose-width 应当用 em（1em = 一个中文字宽，跟随字号）：当前值 ${proseVal[1].trim()}`,
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ⑬ 主界面的**小图标按钮**同样受 24×24 下限约束（WCAG 2.5.8）
+// ---------------------------------------------------------------------------
+
+/**
+ * 为什么需要这一条：`visualPolish` ③ 只守设置弹窗里的五类控件，而主界面（侧栏 /
+ * 顶栏 / 右栏）从来没有被判过。2026-11-25 真机扫描（1440 + 390 两档）实测出一批：
+ *
+ *   `.f-sidebar__ren` 18×11  改名（会话行的唯一改名入口）
+ *   `.f-sidebar__ws-ren` 18×11  工作区改名
+ *   `.f-sidebar__ws-add` 20×20  在该工作区新建会话
+ *   `.f-sidebar__pin` 20×20     置顶
+ *   `.app__title-edit` 17×24    顶栏改名
+ *   `.f-panels__diag > summary` 225×17.6  右栏「诊断」折叠条
+ *
+ * 全部**不会让任何现有用例变红**：功能是对的，只是点在 11px 的高度上极易点空，
+ * 而其中三个是「改名 / 新建 / 置顶」这类高频动作。
+ *
+ * 判据取 `min-height`/`height` 与 `min-width`/`width` 的较大者，两轴都要 ≥ 24：
+ * 只有一轴达标时命中区仍是一条细缝（`.app__title-edit` 修前正是 17×24）。
+ * `::after` 扩大命中区的写法（`.u-field__info`）在这里不算数——那是特例，
+ * 它必须保持 14px 的字形盒子才能与标签基线对齐，见 `ui.css` 那段注释。
+ */
+t('⑬ 主界面小图标按钮的命中区 ≥ 24×24（实测修前 5 个低于下限）', () => {
+  const targets = [
+    ['.f-sidebar__ren', FEATURES],
+    ['.f-sidebar__ws-ren', FEATURES],
+    ['.f-sidebar__ws-add', FEATURES],
+    ['.f-sidebar__pin', FEATURES],
+    ['.f-sidebar__clear', FEATURES],
+    /* 删除按钮：最容易漏的一颗——它默认 `opacity: 0`（悬停才显形），
+       截图与「可见元素」扫描都看不到它，而它是**不可撤销**的动作。 */
+    ['.f-sidebar__del', FEATURES],
+    ['.app__title-edit', APP_CSS],
+  ]
+  const px = (body, prop) => {
+    const m = new RegExp(`(?:^|[;{\\s])${prop}:\\s*([\\d.]+)px`).exec(body)
+    return m ? Number(m[1]) : 0
+  }
+  const bad = []
+  for (const [sel, css] of targets) {
+    const body = block(css, sel)
+    const w = Math.max(px(body, 'width'), px(body, 'min-width'))
+    const h = Math.max(px(body, 'height'), px(body, 'min-height'))
+    if (w < 24 || h < 24) bad.push(`${sel} = ${w}×${h}`)
+  }
+  assert.deepEqual(
+    bad,
+    [],
+    '这些主界面图标的命中区低于 24×24（WCAG 2.5.8）：\n  ' +
+      bad.join('\n  ') +
+      '\n修法：加 width/height（或 min-width/min-height）到 24px，' +
+      '**字号不要跟着放大**——变大的是命中区，不是图标。',
+  )
+
+  // 右栏「诊断」折叠条：`summary` 的行高由 `min-height` 决定
+  const diag = block(FEATURES, '.f-panels__diag > summary')
+  assert.ok(
+    px(diag, 'min-height') >= 24,
+    `右栏「诊断」折叠条的命中高度必须 ≥ 24px（修前实测 17.6）。实际：${diag.replace(/\s+/g, ' ').trim()}`,
   )
 })
 

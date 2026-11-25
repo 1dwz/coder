@@ -496,8 +496,6 @@ try {
     await evaluate(`(() => {
       const body = document.querySelector('.f-set__body');
       if (!body) return JSON.stringify({ err: 'no-settings' });
-      const grid = body.querySelector('.f-set__grid--fixed');
-      const cols = grid ? getComputedStyle(grid).gridTemplateColumns : null;
       // 「提问超时」字段：单位必须落在 input 的矩形内
       const input = body.querySelector('#set-ask-timeout');
       const field = input ? input.closest('.u-field') : null;
@@ -506,36 +504,21 @@ try {
       const ur = unit ? unit.getBoundingClientRect() : null;
       const label = field ? field.querySelector('.u-field__label') : null;
       const info = field ? field.querySelector('summary.u-field__info') : null;
-      // 同一栅格里前两个字段的 y / x（判「真的排成两列」）
-      const fields = grid ? [...grid.children].slice(0, 2).map((n) => {
-        const r = n.getBoundingClientRect();
-        return { x: Math.round(r.left), y: Math.round(r.top) };
-      }) : [];
       const foot = document.querySelector('.f-set__foot');
       const saved = document.querySelector('.f-set__saved');
       const done = foot ? [...foot.querySelectorAll('button')].map((b) => (b.textContent || '').trim()) : [];
       return JSON.stringify({
-        cols,
         unitInside: !!(ir && ur && ur.left >= ir.left && ur.right <= ir.right + 1 && ur.top >= ir.top - 1 && ur.bottom <= ir.bottom + 1),
         unitText: unit ? unit.textContent : null,
         unitPointerEvents: unit ? getComputedStyle(unit).pointerEvents : null,
         labelText: label ? label.textContent : null,
         hasInfo: !!info,
         infoTitle: info ? info.getAttribute('title') : null,
-        fields,
         savedMinWidth: saved ? getComputedStyle(saved).minWidth : null,
         savedText: saved ? saved.textContent : null,
         doneButtons: done,
       });
     })()`),
-  )
-  check('设置分区里有固定列栅格', !!set1.cols, set1.cols ?? set1.err)
-  const colCount = (set1.cols ?? '').split(' ').filter(Boolean).length
-  check('固定列栅格真的排成 2 列', colCount === 2, `grid-template-columns=${set1.cols}`)
-  check(
-    '同一行两个字段的 y 相同、x 不同（这才是「对齐」）',
-    set1.fields?.length === 2 && set1.fields[0].y === set1.fields[1].y && set1.fields[0].x !== set1.fields[1].x,
-    JSON.stringify(set1.fields),
   )
   check('单位显示在输入框**内部**右端', set1.unitInside === true, `unit=${set1.unitText} label=${set1.labelText}`)
   check('单位不吃点击（pointer-events: none）', set1.unitPointerEvents === 'none', set1.unitPointerEvents)
@@ -602,6 +585,60 @@ try {
     `modal=${layered.modalBg} panel=${layered.panelBg}`,
   )
   check('弹窗带阴影', !!layered.modalShadow && layered.modalShadow !== 'none', String(layered.modalShadow).slice(0, 60))
+
+  // ---- ④ 固定列栅格：在「模型 → 编辑端点」子弹窗里取证 ----
+  /*
+   * 为什么取样点搬到这里（2026-11-25）：
+   *
+   * 原来取的是通用分区里第一个 `.f-set__grid--fixed`——那两处（「提问」「持久目标」）
+   * 都写成 `cols={2}` 却各只有一个字段，于是那个输入框只占半宽（实测 565/1146），
+   * 与同页整宽的「程序路径」并排看就是「这行怎么短了一截」。修成单列之后，
+   * 页面第一个固定栅格只剩一个子项，「排成 2 列」这条判据就失去了取证对象。
+   *
+   * 判据要守的仍然是「多字段行真的排成两列、两个字段同 y 不同 x」。真正有这个形态
+   * 的是模型端点表单（显示名称 / Model ID），所以改为显式打开那个子弹窗再量——
+   * 这也顺带证明了第二层弹窗能开（嵌套弹窗的 Esc 栈另有 `modalEsc` 守着）。
+   */
+  const openedModel = await evaluate(`(async () => {
+    history.pushState({}, '', '/settings/models');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await new Promise((r) => setTimeout(r, 1500));
+    const btn = [...document.querySelectorAll('.f-set__model button')]
+      .find((b) => (b.textContent || '').trim() === '编辑');
+    if (!btn) return 'no-edit-button';
+    btn.click();
+    await new Promise((r) => setTimeout(r, 900));
+    return document.querySelector('.u-modal') ? 'ok' : 'no-modal';
+  })()`)
+  check('模型分区：能打开「编辑端点」子弹窗（固定列栅格的取证点）', openedModel === 'ok', openedModel)
+
+  const grid2 = JSON.parse(
+    await evaluate(`(() => {
+      const modal = document.querySelector('.u-modal');
+      const grid = modal ? modal.querySelector('.f-set__grid--fixed') : null;
+      if (!grid) return JSON.stringify({ err: 'no-fixed-grid' });
+      const cols = getComputedStyle(grid).gridTemplateColumns;
+      const fields = [...grid.children].slice(0, 2).map((n) => {
+        const r = n.getBoundingClientRect();
+        return { x: Math.round(r.left), y: Math.round(r.top) };
+      });
+      return JSON.stringify({ cols, fields });
+    })()`),
+  )
+  const colCount = (grid2.cols ?? '').split(' ').filter(Boolean).length
+  check('编辑端点表单有固定列栅格', !!grid2.cols, grid2.err ?? grid2.cols)
+  check('固定列栅格真的排成 2 列', colCount === 2, `grid-template-columns=${grid2.cols}`)
+  check(
+    '同一行两个字段的 y 相同、x 不同（这才是「对齐」）',
+    grid2.fields?.length === 2 && grid2.fields[0].y === grid2.fields[1].y && grid2.fields[0].x !== grid2.fields[1].x,
+    JSON.stringify(grid2.fields),
+  )
+  // 关掉子弹窗，回到设置主弹窗（后面的三档宽度检查要量主弹窗的正文）
+  await evaluate(`(() => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    return true;
+  })()`)
+  await sleep(700)
 
   // 三档宽度：设置弹窗与主界面都不横向溢出（本轮加了固定列栅格与工具栏，最容易在这里翻车）
   for (const w of [390, 901, 1200]) {

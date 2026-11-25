@@ -326,6 +326,16 @@
   .u-field__info {
     display: grid;
     place-items: center;
+    /*
+     * 字形仍是 14px，**命中区靠下面的 `::after` 放大到 24×24**（WCAG 2.5.8）。
+     *
+     * 修前实测 14×14：设置页 7 个 ⓘ 全部低于可点下限，而它是「这条设置到底什么意思」
+     * 的唯一入口。放大走透明覆盖层而不是加宽盒子——加宽会把每个字段的标签行顶高
+     * 10px，整片表单的密度跟着变；这里要修的是「点得到」，不是排版。
+     * 加 `position: relative` 只影响这个 14px 小圆自身；`.u-field__hint` 的定位基准
+     * 是 `.u-field`，所以说明浮层不受影响。
+     */
+    position: relative;
     width: 14px;
     height: 14px;
     border-radius: 50%;
@@ -334,6 +344,12 @@
     line-height: 1;
     cursor: help;
     list-style: none;
+  }
+
+  .u-field__info::after {
+    content: '';
+    position: absolute;
+    inset: -5px;
   }
 
   /* 去掉原生三角：它在深色底上是一条与主题无关的黑线 */

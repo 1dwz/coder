@@ -425,10 +425,23 @@ try {
       }));
     })()`),
   )
+  /*
+   * 分区数**不写死**，与导航项数对照。
+   *
+   * 2026-11 从「通用」里拆出「角色」后分区变成七个，而这里仍写着 `=== 6`：
+   * 探针从此每次都红，红的原因（「图标数不对」）却与真正的改动毫无关系——
+   * 这类「判据自己过期」的红最贵，它训练人忽略这个脚本。写死 7 只是把同一个
+   * 问题推到下次加分区时。
+   *
+   * 判据改成两条各自成立的断言：① 每个导航项都有图标（数量自洽）；
+   * ② 每颗图标都非空。「分区一共几个」由 `settingsContract` ④ 对着
+   * `SETTINGS_TABS` 钉住，不该在这里再抄一份。
+   */
+  const navItems = await evaluate(`document.querySelectorAll('.f-set__nav-item').length`)
   check(
-    '六个导航图标都在（不是空的）',
-    icons.length === 6 && icons.every((i) => i.cp && i.cp !== '0'),
-    JSON.stringify(icons.map((i) => i.ch)),
+    '每个导航项都有一颗图标（数量与导航项自洽）',
+    icons.length > 0 && icons.length === navItems && icons.every((i) => i.cp && i.cp !== '0'),
+    `icons=${icons.length} navItems=${navItems} ${JSON.stringify(icons.map((i) => i.ch))}`,
   )
   check(
     '导航图标不是 emoji（U+1F300+ 是彩色位图，不跟随 color、宽度是符号的两倍）',

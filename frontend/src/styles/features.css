@@ -1582,6 +1582,13 @@
   align-items: center;
   gap: var(--sp-1);
   margin-top: var(--sp-1);
+  /*
+   * 与正文之间一条极淡的分隔：修前「编辑」两个字直接跟在正文下面 4px 处，
+   * 没有任何视觉通道说明它不是消息的一部分——操作者读成「消息末尾有两个字」。
+   * 用上边框而不是间距：间距在长消息里会被读成换行，边框不会被误读。
+   */
+  border-top: 1px solid var(--line);
+  padding-top: var(--sp-1);
 }
 
 /* 编辑并重发：改写框占满气泡宽度，按钮行沿用 `f-msg__meta` 的对齐口径。 */
@@ -1806,7 +1813,12 @@
  */
 .f-sidebar__ren {
   flex: none;
-  width: 18px;
+  /* 24×24：WCAG 2.5.8 可点目标下限。修前实测 18×11——它是「改名」的唯一入口，
+     比删除更常用的动作却有更小的命中区。图标仍是 11px，只是命中区变大。 */
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
   font-size: var(--fs-11);
   line-height: 1;
   color: var(--text-faint);
@@ -1858,7 +1870,10 @@
 /* 工作区别名铅笔：与置顶☆、＋ 同为紧凑图标按钮。 */
 .f-sidebar__ws-ren {
   flex: none;
-  width: 18px;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
   font-size: var(--fs-11);
   line-height: 1;
   color: var(--text-faint);
@@ -2366,11 +2381,11 @@
 
 .f-sidebar__clear {
   position: absolute;
-  right: 3px;
+  right: 2px;
   top: 50%;
   transform: translateY(-50%);
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   border-radius: var(--radius-sm);
@@ -2417,7 +2432,10 @@
   display: flex;
   align-items: center;
   gap: var(--sp-1);
-  padding: 3px 4px;
+  /* min-height 而不是 padding：分组头与右侧的三个 24px 图标按钮同高
+     （修前实测 23.6px，比同一行的 ＋ / ✎ / ☆ 矮半像素，行内基线看着发虚） */
+  min-height: 24px;
+  padding: 0 4px;
   text-align: left;
   color: var(--text-dim);
   font-family: var(--font-mono);
@@ -2455,7 +2473,9 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-1);
-  padding: 3px 4px;
+  /* 与 `.f-sidebar__ws-toggle` 同高：两种分组头形态并排出现时不该差半像素 */
+  min-height: 24px;
+  padding: 0 4px;
   text-align: left;
   color: var(--text-dim);
   font-family: var(--font-mono);
@@ -2479,8 +2499,8 @@
 
 .f-sidebar__pin {
   flex: none;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   border-radius: var(--radius-sm);
@@ -2504,8 +2524,8 @@
  */
 .f-sidebar__ws-add {
   flex: none;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   border-radius: var(--radius-sm);
@@ -2584,8 +2604,10 @@
 
 .f-sidebar__del {
   flex: none;
-  width: 20px;
-  height: 20px;
+  /* 24×24：与同一行的改名铅笔同尺寸。修前 20×20，比它旁边那颗还小，
+     而它是**不可撤销**的动作（两步确认就是为了这个）。 */
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   border-radius: var(--radius-sm);
@@ -2895,6 +2917,10 @@
   color: var(--text-faint);
   font-size: var(--fs-11);
   user-select: none;
+  /* 诊断折叠条 24px：修前实测 225×17.6，右栏里唯一的可点项反而是最矮的 */
+  min-height: 24px;
+  display: flex;
+  align-items: center;
 }
 
 .f-panels__diag > summary:hover {
@@ -4580,8 +4606,12 @@
   justify-self: start;
   color: var(--accent);
   font-size: var(--fs-11);
-  padding: 0;
-  min-height: 16px;
+  /* 可点下限 24px（WCAG 2.5.8）：修前实测 44×17.6，是设置页里唯一低于下限的文字按钮。
+     只抬命中区、不加粗字重——它仍是辅助动作，视觉重量不该变。 */
+  padding: 0 2px;
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
 }
 
 .f-set__clamp-btn:hover {
