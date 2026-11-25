@@ -175,6 +175,9 @@ export function filterSettingsTabs(query: string): SettingsTabInfo[] {
 /** 一个数字输入的可接受范围（与后端 `clamp` 的区间同源，见各常量）。 */
 type NumRange = { min: number; max: number; step?: number; fallback: number }
 
+/** 默认轮次上限的允许取值：Qoder `$fe`（`chatSession.goalMaxTurns`），`-1` = 不限。 */
+export const GOAL_TURNS_CHOICES = [5, 10, 15, 20, 50, 100, -1] as const
+
 export const RANGES = {
   /** `ask::ASK_TIMEOUT_MIN_SECS..=ASK_TIMEOUT_MAX_SECS` */
   askTimeout: { min: 10, max: 86400, fallback: 1800 },

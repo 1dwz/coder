@@ -62,14 +62,34 @@ export type Goal = {
   token_budget: number | null
   tokens_used: number
   time_used_seconds: number
+  /** 硬轮次上限（Qoder `maxTurns`；`-1` = 不限）。本仓新建目标时取设置项 `goal_max_turns`。 */
+  max_turns: number
+  /** 已用轮次（Stop 判定每拒绝一次收尾记一轮）。 */
+  turns_used: number
+  /** 墙钟累计秒数（累加进 `time_used_seconds`，单独留一份便于对照）。 */
+  run_seconds: number
+  /** credits 预算 / 已用（Qoder 口径；本仓没有 credits 来源，通常为 `null` / `0`）。 */
+  credits_budget: number | null
+  credits_used: number
   created_at: string
   updated_at: string
 }
 
 export type GoalResponse = { goal: Goal | null }
 
-/** `POST /api/sessions/:id/goal`：Set 成功开跑时 `run` 非空（HTTP 202）。 */
-export type GoalCommandResponse = { goal: Goal | null; run: RunRow | null }
+/**
+ * `POST /api/sessions/:id/goal`：Set 成功开跑时 `run` 非空（HTTP 202）。
+ *
+ * `notice` 是 Qoder 斜杠命令的原文回执（`Goal set: …` / `No active goal to pause.` …），
+ * `replay` = Qoder `pFs`：只有 `clear` / `pause` 走它（提示已在服务端落进会话，响应体里的
+ * `notice` 是同一句，供即时提示）。
+ */
+export type GoalCommandResponse = {
+  goal: Goal | null
+  run: RunRow | null
+  notice: string | null
+  replay: boolean
+}
 
 // ---- 右栏读数：工作区 git 状态 / 当前待办清单 ----
 //
@@ -582,6 +602,8 @@ export type Settings = {
   goal_enabled?: boolean
   /** 单个目标的 token 预算上限（`0` = 不设上限）。 */
   goal_max_token_budget?: number
+  /** 新建目标的默认轮次上限（Qoder `chatSession.goalMaxTurns`；取值 `5/10/15/20/50/100/-1`，`-1` = 不限）。 */
+  goal_max_turns?: number
 }
 
 /** PUT /api/settings 只接受这些字段（其余字段会被 422 拒收，见 `SettingsPut` 的 `deny_unknown_fields`）。 */
@@ -596,6 +618,7 @@ export type SettingsPatch = Partial<
     | 'pake_path'
     | 'goal_enabled'
     | 'goal_max_token_budget'
+    | 'goal_max_turns'
   >
 >
 
@@ -751,6 +774,11 @@ export type ChatEvent =
    * 前端据此即时刷新目标条，不靠轮询等 5 秒。
    */
   | { type: 'goal_updated'; goal: Goal | null }
+  /**
+   * 一条用户可见的状态提示（后端 `ChatEvent::Notice`）：`/goal clear|pause` 的 Qoder `pFs`
+   * 重播，或点停止时的 `Goal paused: … Use /goal resume to continue.`。
+   */
+  | { type: 'notice'; text: string }
   | {
       type: 'usage'
       prompt_tokens: number

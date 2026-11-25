@@ -78,7 +78,7 @@ const GOAL_CANDIDATES = [
   {
     key: 'goal',
     title: '/goal',
-    hint: '设置并开始一个持久目标：/goal <目标正文>；留空直接用工作区的 .coder/goal.md（或 .pi/goal.md）',
+    hint: '设置并开始一个持久目标：/goal <目标正文> [--turns N]；/goal 单独发只看当前目标（Qoder 原文行为）',
     insert: '/goal ',
     terms: ['goal', '目标', '持久目标', '设置'],
   },

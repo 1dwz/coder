@@ -14,6 +14,7 @@ import { Grid, KV, LoadError, Loading, NumField, RANGES, Section, SelectField, T
 import { loginUrl, pickQrUrl } from '@/state/lanLink'
 import { isImeComposing } from '@/text/keyboard'
 import { useSaveWithNotice } from '@/features/settings/saveNotice'
+import { GOAL_TURNS_CHOICES } from '@/features/settings/settingsModel'
 import { QrCode } from '@/features/settings/QrCode'
 
 /**
@@ -347,6 +348,11 @@ function NotifySection() {
 }
 const ASK_TIMEOUT_OPTIONS = RANGES.askTimeout
 const GOAL_BUDGET_OPTIONS = RANGES.goalBudget
+/** 来自 `settingsModel.ts::GOAL_TURNS_CHOICES`（与后端 `goal::MAX_TURNS_CHOICES` 同表）。 */
+const GOAL_TURNS_OPTIONS = GOAL_TURNS_CHOICES.map((n) => ({
+  value: String(n),
+  label: n === -1 ? '不限' : n === 20 ? '20 轮（默认）' : `${n} 轮`,
+}))
 
 /**
  * 桌面壳路径（`pake_path`）：点通知/按钮「带回桌面端」时去拉哪个 exe。
@@ -431,15 +437,19 @@ function AskSection({ settings }: { settings: Settings }) {
 }
 
 /**
- * `/goal` 持久目标：总开关 + 单目标预算上限。
+ * `/goal` 持久目标：总开关 + 默认轮次上限 + 单目标 token 预算上限。
  *
- * 开关缺省开启（与 codex 的 Feature::Goals 一致）：没有目标时它不产生任何行为，
- * 只有用户显式 `/goal` 之后才会自动续跑。预算上限是**工具新建目标时的默认预算**，
- * 也是模型自带预算的硬上限（后端 `goal::validate_budget`）。
+ * 总开关是本仓的宿主设置（Qoder 没有「关闭 Goal 系统」这一项）：缺省开启，没有目标时
+ * 它不产生任何行为，只有用户显式 `/goal` 之后才会自动续跑。
+ * 轮次上限对齐 Qoder `chatSession.goalMaxTurns`：新建目标 / `/goal` 未给 `--turns` 时用它；
+ * 不会重算已有目标（已有目标靠 `/goal resume` 续轮）。
+ * 预算上限是**工具新建目标时的默认预算**，也是模型自带预算的硬上限（后端 `goal::validate_budget`）。
  */
 function GoalSection({ settings }: { settings: Settings }) {
   const save = useSaveWithNotice()
   const on = settings.goal_enabled !== false
+  // Qoder `$fe` 的可选值；`-1` = 不限。
+  const maxTurns = String(settings.goal_max_turns ?? 20)
   return (
     <Section
       title="持久目标（/goal）"
@@ -454,6 +464,14 @@ function GoalSection({ settings }: { settings: Settings }) {
       />
       {/* 同上：单字段不占半宽 */}
       <Grid cols={1}>
+        <SelectField
+          id="set-goal-max-turns"
+          label="默认轮次上限"
+          value={maxTurns}
+          options={GOAL_TURNS_OPTIONS}
+          onChange={(v) => void save({ goal_max_turns: Number(v) }, '目标轮次上限')}
+          hint="新建目标、或 /goal 未写 --turns 时使用。用满后目标自动暂停（Qoder safety_limit），只有 /goal resume 能续轮；已有目标不会被这条设置重算。"
+        />
         <NumField
           id="set-goal-budget"
           label="单个目标的 token 预算上限"

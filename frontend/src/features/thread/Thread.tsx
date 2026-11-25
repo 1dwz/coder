@@ -537,6 +537,10 @@ function RowView({ row, sessionId }: { row: ThreadRow; sessionId: string }) {
         ? '目标续跑'
         : row.msg.kind === 'goal_objective'
           ? '目标更新'
+          : row.msg.kind === 'goal_resumed'
+            ? '目标恢复'
+            : row.msg.kind === 'goal_notice'
+              ? '目标提示'
           : row.msg.kind === 'background_task'
             ? '后台回注'
             : text.startsWith('⟦ctx⟧')

@@ -11,6 +11,7 @@ import {
   goalObjectiveShort,
   goalStatusLabel,
   goalTone,
+  goalTurnsExhausted,
   goalUsageText,
 } from './goalModel'
 
@@ -50,7 +51,14 @@ export function GoalBar({ sessionId }: { sessionId: string }) {
       <span className="f-goal__objective" title={goal.objective}>
         {goalObjectiveShort(goal)}
       </span>
-      <span className="f-goal__usage" title="本目标的真实 token 消耗与占用时长">
+      <span
+        className="f-goal__usage"
+        title={
+          goalTurnsExhausted(goal)
+            ? '轮次已用满：目标会在本轮收尾时自动暂停，只剩用户可以 /goal resume 续轮（Qoder safety_limit）'
+            : '已用轮次（每次 Stop 判定拒绝收尾记一轮）、真实 token 消耗与占用时长'
+        }
+      >
         {goalUsageText(goal)}
       </span>
       <span className="f-goal__actions">

@@ -9,6 +9,7 @@ import {
   goalObjectiveShort,
   goalStatusLabel,
   goalTone,
+  goalTurnsExhausted,
   goalUsageText,
   isGoalCommand,
 } from './goalModel'
@@ -22,6 +23,11 @@ function goal(p: Partial<Goal> = {}): Goal {
     token_budget: null,
     tokens_used: 0,
     time_used_seconds: 0,
+    max_turns: 20,
+    turns_used: 0,
+    run_seconds: 0,
+    credits_budget: null,
+    credits_used: 0,
     created_at: '2026-11-22T00:00:00Z',
     updated_at: '2026-11-22T00:00:00Z',
     ...p,
@@ -70,9 +76,14 @@ describe('按钮可用性', () => {
     expect(canPause(goal({ status: 'paused' }))).toBe(false)
   })
 
-  it('停下的四种状态都能恢复', () => {
-    for (const status of ['paused', 'blocked', 'usage_limited', 'budget_limited'] as const) {
+  it('只有 paused / blocked 能恢复（Qoder activateAfterResume 的判据）', () => {
+    // 反向对照：把 usage_limited / budget_limited 放回 canResume → 第二个断言红。
+    for (const status of ['paused', 'blocked'] as const) {
       expect(canResume(goal({ status }))).toBe(true)
+    }
+    for (const status of ['usage_limited', 'budget_limited'] as const) {
+      // 原文里这两种状态也走 activateAfterResume，但返回 false → 「No paused goal to resume.」。
+      expect(canResume(goal({ status }))).toBe(false)
     }
     expect(canResume(goal({ status: 'active' }))).toBe(false)
     expect(canResume(goal({ status: 'complete' }))).toBe(false)
@@ -95,16 +106,30 @@ describe('读数格式化', () => {
     expect(formatDuration(2 * 86400 + 3 * 3600)).toBe('2d 3h')
   })
 
-  it('用量读数：无预算时不写分母', () => {
+  it('用量读数：轮次在前，无预算时不写分母', () => {
     // 反向对照：把 `token_budget == null` 也拼成 `/ ∞` → 本用例红。
-    expect(goalUsageText(goal({ tokens_used: 1200, time_used_seconds: 720 }))).toBe(
-      '已用 1.2k tokens · 12m',
-    )
+    expect(
+      goalUsageText(goal({ turns_used: 1, max_turns: 20, tokens_used: 1200, time_used_seconds: 720 })),
+    ).toBe('1/20 轮 · 已用 1.2k tokens · 12m')
     expect(
       goalUsageText(
-        goal({ tokens_used: 1200, token_budget: 50_000, time_used_seconds: 720 }),
+        goal({
+          turns_used: 7,
+          max_turns: 10,
+          tokens_used: 1200,
+          token_budget: 50_000,
+          time_used_seconds: 720,
+        }),
       ),
-    ).toBe('已用 1.2k / 50k tokens · 12m')
+    ).toBe('7/10 轮 · 已用 1.2k / 50k tokens · 12m')
+  })
+
+  it('轮次上限 -1 显示「不限」，且永不触顶', () => {
+    const g = goal({ turns_used: 42, max_turns: -1 })
+    expect(goalUsageText(g)).toBe('42/不限 轮 · 已用 0 tokens')
+    expect(goalTurnsExhausted(g)).toBe(false)
+    expect(goalTurnsExhausted(goal({ turns_used: 20, max_turns: 20 }))).toBe(true)
+    expect(goalTurnsExhausted(goal({ turns_used: 19, max_turns: 20 }))).toBe(false)
   })
 
   it('目标正文压成一行并在超长时截断', () => {

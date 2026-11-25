@@ -356,3 +356,20 @@ describe('不变量：reduce 不改原状态（纯函数）', () => {
     expect(JSON.stringify(s0)).toBe(snapshot)
   })
 })
+
+describe('notice 事件（Qoder ui.addItem info 行）', () => {
+  it('作为独立提示块进对话流；重放同一 seq 不重复建块', () => {
+    // 反向对照：删掉 `notice` 分支 → 块数为 0，第一条断言红。
+    const s = feed([{ type: 'notice', text: 'Goal paused: 目标正文. Use /goal resume to continue.' }])
+    expect(s.blocks).toHaveLength(1)
+    const b = s.blocks[0]!
+    expect(b.kind).toBe('notice')
+    expect(b.kind === 'notice' ? b.text : '').toBe(
+      'Goal paused: 目标正文. Use /goal resume to continue.',
+    )
+
+    const again = reduce(s, { type: 'notice', text: 'same' } as ChatEvent, ctx(1))
+    const replay = reduce(again, { type: 'notice', text: 'same' } as ChatEvent, ctx(1))
+    expect(replay.blocks).toHaveLength(2)
+  })
+})

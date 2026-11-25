@@ -270,6 +270,13 @@ function reduceCore(state: LiveState, ev: ChatEvent | TerminalEvent, ctx: Ctx): 
     case 'goal_updated':
       // 只记状态，不碰 blocks：目标事件不影响对话流。`null` = 目标被清除。
       return { ...state, goalStatus: e.goal?.status ?? null }
+    case 'notice': {
+      // 宿主的瞬时提示（Qoder `ui.addItem({type:"info"})`）：作为独立块进对话流，
+      // 不新增字段——重放（切会话 / F5）时会按 seq 顺序原样再见到它。
+      const block: Block = { id: `notice-${ctx.seq ?? ctx.now}`, kind: 'notice', tone: 'info', text: e.text }
+      if (state.blocks.some((b) => b.id === block.id)) return state
+      return { ...state, blocks: [...state.blocks, block] }
+    }
     case 'block_persisted': {
       // 后端的权威声明：这些块的内容已成历史行。只记下来，摘不摘由渲染层判
       // （渲染层还要看那一行有没有真的进入当前的历史快照——先摘会让内容闪一下再回来）。

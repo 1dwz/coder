@@ -68,14 +68,15 @@ export function canPause(goal: Goal): boolean {
   return goal.status === 'active'
 }
 
-/** 是否允许「恢复」（停下的目标都能恢复；预算耗尽时后端会按预算重新判定）。 */
+/**
+ * 是否允许「恢复」：**只有** `paused` / `blocked`（Qoder `activateAfterResume` 的判据）。
+ *
+ * `usage_limited` / `budget_limited` 的原文同样走它，但返回 false → `/goal resume` 回
+ * `No paused goal to resume.`；本仓把「预算没提高、恢复后仍不够」也落回 `budget_limited`。
+ * 不在这里放行它们：按钮点了只会得到一句「没有可恢复的目标」，比不给按钮更糟。
+ */
 export function canResume(goal: Goal): boolean {
-  return (
-    goal.status === 'paused' ||
-    goal.status === 'blocked' ||
-    goal.status === 'usage_limited' ||
-    goal.status === 'budget_limited'
-  )
+  return goal.status === 'paused' || goal.status === 'blocked'
 }
 
 /** 紧凑 token 数：`999` / `1.2k` / `3.4m`（目标条放不下完整数字，底栏另有精确读数）。 */
@@ -99,16 +100,27 @@ export function formatDuration(seconds: number): string {
 }
 
 /**
- * 目标条的用量读数：`已用 1.2k / 50k · 12m`。
+ * 目标条的用量读数：`1/20 轮 · 已用 1.2k / 50k tokens · 12m`。
  *
- * 未设预算时**不写分母**（`已用 1.2k · 12m`）：把「无上限」画成 `/ 0` 或 `/ ∞`
- * 都会被读成一个数。
+ * - 轮次在前：它是 Stop 判定每轮拒一次就 +1 的那个数，也是「什么时候会被自动暂停」的依据
+ *   （Qoder 的 `Turns: X/Y`）。`max_turns = -1` 显示 `不限`。
+ * - 未设 token 预算时**不写分母**（`已用 1.2k tokens`）：把「无上限」画成 `/ 0` 或 `/ ∞`
+ *   都会被读成一个数。
  */
 export function goalUsageText(goal: Goal): string {
+  const turns = goal.max_turns < 0 ? `${goal.turns_used}/不限 轮` : `${goal.turns_used}/${goal.max_turns} 轮`
   const used = formatTokens(goal.tokens_used)
   const budget = goal.token_budget == null ? '' : ` / ${formatTokens(goal.token_budget)}`
   const time = goal.time_used_seconds > 0 ? ` · ${formatDuration(goal.time_used_seconds)}` : ''
-  return `已用 ${used}${budget} tokens${time}`
+  return `${turns} · 已用 ${used}${budget} tokens${time}`
+}
+
+/**
+ * 轮次是否已用满（Qoder `jne(turnsUsed, maxTurns)`：`maxTurns = -1` 永不触顶）。
+ * 与后端 `SessionGoal::turns_exhausted` 同口径；目标条显示它，用户才知道「为什么停下了」。
+ */
+export function goalTurnsExhausted(goal: Goal): boolean {
+  return goal.max_turns >= 0 && goal.turns_used >= goal.max_turns
 }
 
 /** 目标正文的单行摘要（条上只放一行；全文在 title 与工具提示里）。 */

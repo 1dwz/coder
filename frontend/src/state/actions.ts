@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 
 import { api } from '@/api/client'
 import type { AskSubmission, SettingsPatch } from '@/api/types'
+import { useNotice } from '@/state/notify'
 import { queryKeys } from '@/state/query'
 import { useUi } from '@/state/ui'
 
@@ -150,6 +151,7 @@ export function useSettingsActions() {
  */
 export function useGoalActions() {
   const qc = useQueryClient()
+  const notifyInfo = useNotice((s) => s.notifyInfo)
   const invalidateGoal = async (sessionId: string) => {
     await qc.invalidateQueries({ queryKey: queryKeys.goal(sessionId) })
     await qc.invalidateQueries({ queryKey: queryKeys.sessions })
@@ -157,6 +159,10 @@ export function useGoalActions() {
   return {
     async command(sessionId: string, command: string, tokenBudget?: number | null) {
       const r = await api.goalCommand(sessionId, command, tokenBudget)
+      // Qoder 斜杠命令的 info 行：`/goal set|resume|status` 的回执只走这里（服务端不再另发
+      // 一条 notice）；`clear|pause` 的提示已由服务端落进会话，这里再弹一次就重复了。
+      // 失败与 `Aborted` 由 `notifyError` 分流（取消不弹提示）。
+      if (r.notice && !r.replay) notifyInfo(r.notice)
       await invalidateGoal(sessionId)
       if (r.run) {
         await qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })
