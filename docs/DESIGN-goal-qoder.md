@@ -714,6 +714,8 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D22 | `/goal pause` 回执多带 ` Use /goal resume to continue.` | 原文 `fud` 只回 `Goal paused: <objective>`；后缀只属于点停止（宿主 `cancelOngoingRequest`） | 拆成 `ACK_PAUSED`（`/goal pause`）与 `PAUSE_INTERRUPT_SUFFIX`（点停止）两段，副本新增 `ack_paused` / `pause_interrupt_suffix`；`暂停回执按入口分两句` |
 | D23 | TUI 的 `Goal auto-paused: reached the turn limit (…)…` info 行 | 与 Stop hook 的 `stop_auto_paused` 是两句不同的原文（前缀都是 `Goal auto-paused`），Coder 的暂停回执走 Stop hook 那句 | 两句都入副本；`stop判定文案逐字等于原文` 断言两句**不相等**，防止被合并 |
 
+| D24 | `recordTurn()` 在原文里**不**先 `refresh()` 取一个新鲜快照，而是沿用 Stop hook 开头 `refresh()` 的那一份 | Qoder 的 `recordTurn(){ if (this.currentGoal && this.currentGoal.status === "active") … }` 只看内存里已刷新的 `currentGoal`；Coder 的 `manager::record_turn` 在 `with_lock` 内再 `refresh` 一次。差别只在「同一时刻另一次写把目标改成 paused/blocked」的竞态窗口：Coder 会按新状态**不记**这一轮（更保守），原文会按旧快照记一轮 | 有锁串行、且 Stop 判定前刚读过，实测窗口依赖并发写；不改 |
+
 ### 8.3 2026-11-26 第二轮对查中修正的偏差（原文 → 实现）
 
 | 偏差（修正前） | 原文证据 | 修正后的落点与用例 |
