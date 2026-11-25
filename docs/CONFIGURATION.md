@@ -1479,7 +1479,7 @@ curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
 | --- | --- |
 | `/goal <目标正文> [--turns N]` | 设置/替换目标并开一轮；**用户消息就是目标正文**。`--turns` 给这次目标的轮次上限（`-1` = 不限），不给就用设置里的默认轮次 |
 | `/goal` | **只看当前目标**（与 `/goal view` / `/goal status` 同义）：状态、轮次、耗时。从不创建任务 |
-| `/goal pause` | 暂停（停止自动续跑）；回执 `Goal paused: <目标>` |
+| `/goal pause` | 暂停（停止自动续跑）；回执 `Goal paused: <目标>`（**不带** `Use /goal resume…`，原文如此） |
 | `/goal resume` | 恢复（只对「已暂停 / 已阻塞」有效）；空闲时立即续跑；用满过轮次的目标会按默认轮次续轮 |
 | `/goal clear` | 清除目标 |
 

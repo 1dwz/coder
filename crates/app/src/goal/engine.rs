@@ -243,7 +243,13 @@ pub const ACK_NO_GOAL_VIEW: &str = "No active goal. Use /goal `<description>` to
 pub const ACK_UNDEFINED_GOAL: &str = "No active goal.";
 pub const ACK_CLEARED: &str = "Goal cleared.";
 pub const ACK_NO_GOAL_CLEAR: &str = "No active goal to clear.";
+/// `fud`（`/goal pause`）：**只有**这一句（`pFs(`Goal paused: ${objective}`)`）。
+/// 「`. Use /goal resume to continue.`」只属于**点停止**那条路径（见 `PAUSE_INTERRUPT_SUFFIX`）。
 pub const ACK_PAUSED: &str = "Goal paused: <objective>";
+
+/// 点停止（宿主 `cancelOngoingRequest` → `pauseForInterrupt({triggerSource:"user_interrupt"})`）
+/// 的 info 行尾巴：``Goal paused: ${objective}. Use /goal resume to continue.``。
+pub const PAUSE_INTERRUPT_SUFFIX: &str = ". Use /goal resume to continue.";
 pub const ACK_NO_GOAL_PAUSE: &str = "No active goal to pause.";
 pub const ACK_NO_PAUSED_RESUME: &str = "No paused goal to resume.";
 pub const ACK_RESUMED: &str = "Goal resumed: <objective>";

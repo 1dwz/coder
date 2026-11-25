@@ -96,5 +96,23 @@
       "sparse"
     ],
     "rule": "remaining==0→turn_limit; remaining<=3→wrap_up; turnsUsed%5==1→full; else sparse"
-  }
+  },
+  "pause_interrupt_suffix": ". Use /goal resume to continue.",
+  "cmd_no_goal_to_pause": "No active goal to pause.",
+  "cmd_goal_unavailable": "Goal is unavailable because the session is not initialized.",
+  "cmd_status_card": [
+    "**Goal:** {objective}",
+    "**Status:** {status}",
+    "**Turns:** {turnsUsed}[/{maxTurns}]",
+    "**Time:** {time}"
+  ],
+  "cmd_status_no_goal": "No active goal. Use /goal `<description>` to create one.",
+  "cmd_pause_times_display": {
+    "lt60": "{s}s",
+    "lt3600": "{m}m {s}s",
+    "ge3600": "{h}h {m}m"
+  },
+  "tui_auto_paused_head": "Goal auto-paused: reached the turn limit (",
+  "tui_auto_paused_tail": " turns). Use /goal resume to continue (grants a fresh block of turns), or /goal clear to drop it.",
+  "tui_auto_paused_reason": "safety-limit"
 }

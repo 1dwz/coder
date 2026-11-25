@@ -583,6 +583,22 @@ function kind(g){ const r = remaining(g);            // Wct：无 maxTurns 或 -
 | `input.goalModeSelected` | 布尔 | composer 里「目标模式」开关：仅影响 dispatch 分支与 `composerFeatures.has_goal` |
 | `input.goal = {objective?, status?, creditsBudget?}` | 携带目标设置的首轮输入 | `goalMaxTurns` 必须与 `goal` 同时出现 |
 
+**斜杠命令的其余原文（`_ct` 之外的同一段 worker 代码，2026-11-26 定位、逐字）**：
+
+| 入口 | 原文 | 位置 |
+| --- | --- | --- |
+| 命令元数据 | `goal` / `Set or manage a persistent goal for the current session` / 提示 `<objective> [--turns <number>] | status | clear | pause | resume` / `takesArgs:true` / `autoExecute:false`；子命令 `status`(=fFs)、`clear`(=gud)、`pause`(=fud)、`resume`(=pud，`autoExecute:false`) | `mFs` |
+| 无参 `/goal` | `action` = `args?.trim() ? dud(args) : fFs()` → **无参就是查看状态**（V1 已解） | `mFs.action` |
+| 未初始化 | `Goal is unavailable because the session is not initialized.` | `uFA()` |
+| `dud` 成功 | info `Goal set: <objective>[ | Max turns: N]`，再 `submit_prompt {isMeta:true}` 正文 `jqe + "\n\nGoal state: turns used X[/Y] | turn limit: … | current time: …"`（**无 credits 段**） | `dud` |
+| `fFs`（status / 无参） | `**Goal:** <o>\n**Status:** <s>\n**Turns:** X[/Y]`（空格两侧）`\n**Time:** <12s | 3m 5s | 1h 2m>`；无目标 `No active goal. Use /goal `<description>` to create one.` | `fFs` / `lud` |
+| `gud`（clear） | `Goal cleared.` / `No active goal to clear.` | `gud` |
+| `fud`（pause） | `Goal paused: <objective>` / `No active goal to pause.` | `fud` |
+| 点停止 | info `Goal paused: <objective>` + `. Use /goal resume to continue.`（**只有这条路径带后缀**） | 宿主 `cancelOngoingRequest` |
+| `pud`（resume） | 见 §4.1 与 S8；active 时直接提交 `Goal resumed. …`，回执 `Goal resumed: <objective>`（不带 `/Turns`），paused/blocked 迁移后回执 `Goal resumed: <objective> | Turns: X/Y` | `pud` |
+
+**对查结论**：Coder 的 `engine.rs` 回执集合（`ACK_SET` / `ACK_RESUMED` / `ACK_RESUMED_TURNS` / `ACK_CLEARED` / `ACK_NO_*` / `DEPRECATED_SET_TEXT` / `USAGE_TEXT` / `invalid_turns_text`）与上表逐字一致，已由 `命令回执逐字等于原文` 钉住；本轮**修掉**一处偏差：`/goal pause` 原先多带了 `Use /goal resume…`（原文只在点停止路径），现拆成 `ACK_PAUSED` 与 `PAUSE_INTERRUPT_SUFFIX` 两段常量（`暂停回执按入口分两句`）。
+
 ### 5.3 遥测事件
 
 ```text
@@ -603,13 +619,13 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 
 | # | 项 | 现状与证据 | 需要怎样验证 |
 | --- | --- | --- | --- |
-| V1 | `/goal` 无参数 | worker 与 electron 均未找到专门解析；斜杠命令在 Claude Code 兼容层 | 运行 Qoder CN 输入 `/goal` 观察 |
-| V2 | `/goal resume` 回执 | 原文片段 `{decision:"continue",reason:"Goal resumed."+objective+"\nContinuing work..."}` 来自斜杠命令处理器，返回形状与 `resumeGoal` 的 goal 结果不同 | 实测 |
+| V1 | `/goal` 无参数 | **已解**（2026-11-26）：斜杠命令层就在同一份 worker 包里（`mFs`，`hFs` 模块），`action = args?.trim() ? dud(args) : fFs(A)` → 无参 = 查看状态；Coder 同语义（`Command::SetFromFile` ≡ View） | — |
+| V2 | `/goal resume` 回执 | **已解**（2026-11-26）：`pud` 原文已逐字纳入 §5.2；返回 `submit_prompt`（`isMeta:true`）+ info 行 `Goal resumed: <o>[ | Turns: X/Y]`；active 时**不迁移**直接提交正文 | 已按原文实现并有 `恢复回执用恢复前的turn计数` |
 | V3 | `usage_limited` / `budget_limited` 的写入方 | 枚举、SDK `set_goal({status})`、Stop hook 的 allow 分支存在；worker 中没有「额度/预算触顶→改状态」的写入路径（`creditsBudget` 只在 kickoff 文本与 `creditsUsed` 字段出现） | 需要主进程/服务端有额度信息时实测，或在本机抓 `goal_state_changed` 遥测。**现状**：Coder 由宿主在 `rate_limit` → `usage_limited`、token 预算触顶 → `budget_limited` 时写入（D4），Qoder 侧的写入仍有待实测 |
 | V4 | agent 循环里的终止原因 `terminateReason:"MAX_TURNS"` 与 Goal 的关系 | 两者都存在；Goal 用 Stop hook 硬上限（`recordTurn`），agent loop 的 max turns 是另一条线路，未见联动 | 设 `max_turns` 后观察 goal 状态 |
-| V5 | 端点/UI「目标条」「徽标」 | renderer 中未找到 goal 专用组件；只有 `chatSessions.getGoal` 客户端方法、`goalModeSelected` 开关与计划批准按钮 | 打开 Qoder CN 观察 |
+| V5 | 端点/UI「目标条」「徽标」 | **部分已解**（2026-11-26）：TUI 层有 `goal-updated` / `goal-cleared` 订阅——目标被暂停且 `reason==="safety-limit"` 时执行 `cancelOngoingRequest()` 并加 info 行 `Goal auto-paused: reached the turn limit (X[/Y]) turns). Use /goal resume to continue (grants a fresh block of turns), or /goal clear to drop it.`（**措辞与 Stop hook 的 `stop_auto_paused` 不同**，两处并存）；**桌面 UI 的条状控件仍未找到** | 打开 Qoder CN 观察桌面端 |
 | V6 | 目标里的「任务对象」（`current_time`、`planWasActive`） | `planWasActive` 只由 `syncPlanState` 记录；`customContext` 原样随身 | — |
-| V7 | 「点停止 = 暂停目标」的宿主触发点 | 本版 `out/main` + `out/renderer` 全量检索不到 `pauseForInterrupt`；`user_interrupt` 只出现在后台任务挂起。worker 侧函数存在（`pauseForInterrupt({triggerSource:"user_interrupt"})`） | 运行实例点停止后看目标状态；或找是否有未解包的宿主分片 |
+| V7 | 「点停止 = 暂停目标」的宿主触发点 | **已解**（2026-11-26）：TUI 宿主 `cancelOngoingRequest` 里 `g.isGoalActive && g.pauseForInterrupt({triggerSource:"user_interrupt",reason:"user_interrupt"})`，成功后 info `Goal paused: <o>. Use /goal resume to continue.`。Coder 的 `routes::runs::cancel_run` 同语义（`取消任务暂停目标并发原文提示`） | — |
 
 ## 八、复刻落点与差异报告
 
@@ -672,6 +688,9 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 
 | D20 | Turn budget 系统提醒（§1.14 的四条正文）只入库、不注入 | Coder 的轮次刹车是 Goal 的 Stop hook（`recordTurn` / `maxTurns`）与设置项；Qoder 的 turn budget 需要服务端 `dynamic_turn_budget` 档位表（`CTc`）与「内置模型」来源，Coder 没有这两者可读。正文已逐字入库并有单测，接入需先有对应的服务端配置来源 |
 | D21 | `Kne` 零剩余走独立整句 | 原文 `remainingTurns === 0` 时命中独立字面量 `You have 0 turns left…`；Coder 的 `remaining_turns_reminder(0)` 同样返回整句（此前若把 0 代进 `+ 后缀` 模板会得到「You have 0 turns left left…」——本轮已按原文修正并用单测钉住） |
+
+| D22 | `/goal pause` 回执多带 ` Use /goal resume to continue.` | 原文 `fud` 只回 `Goal paused: <objective>`；后缀只属于点停止（宿主 `cancelOngoingRequest`） | 拆成 `ACK_PAUSED`（`/goal pause`）与 `PAUSE_INTERRUPT_SUFFIX`（点停止）两段，副本新增 `ack_paused` / `pause_interrupt_suffix`；`暂停回执按入口分两句` |
+| D23 | TUI 的 `Goal auto-paused: reached the turn limit (…)…` info 行 | 与 Stop hook 的 `stop_auto_paused` 是两句不同的原文（前缀都是 `Goal auto-paused`），Coder 的暂停回执走 Stop hook 那句 | 两句都入副本；`stop判定文案逐字等于原文` 断言两句**不相等**，防止被合并 |
 
 ### 8.3 2026-11-26 第二轮对查中修正的偏差（原文 → 实现）
 

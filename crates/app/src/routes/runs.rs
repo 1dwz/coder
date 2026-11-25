@@ -664,7 +664,10 @@ pub(super) async fn cancel_run(
                 crate::goal::engine::announce(
                     &state,
                     &session_id,
-                    &format!("Goal paused: {objective}. Use /goal resume to continue."),
+                    &format!(
+                        "Goal paused: {objective}{}",
+                        crate::goal::engine::PAUSE_INTERRUPT_SUFFIX
+                    ),
                 );
             }
         }

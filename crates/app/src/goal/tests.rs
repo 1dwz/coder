@@ -1532,7 +1532,8 @@ async fn 收尾窗口内的续跑被挂起后再放行() {
     let _ = std::fs::remove_dir_all(&cwd);
 }
 /// 点停止（`POST /api/runs/:id/cancel`）= 暂停目标（Qoder `pauseForInterrupt`），
-/// 并发一条原文提示 `Goal paused: <objective>. Use /goal resume to continue.`。
+/// 并发一条原文提示 `Goal paused: <objective>` + `. Use /goal resume to continue.`
+/// （两段原文：前缀与 `/goal pause` 共用，后缀**只**在这条路径上）。
 ///
 /// 反向对照：把 `cancel_run` 里 `in_goal_mode` 判据去掉（无条件暂停）→ 第二条（非目标 run
 /// 不暂停）红；把 `pause_for_interrupt` 删掉 → 第一条（状态变 paused）红。
@@ -1971,6 +1972,22 @@ fn stop判定文案逐字等于原文() {
     );
     assert_eq!(REASON_AUTO_PAUSED, want("stop_auto_paused"));
     assert_eq!(REASON_STILL_ACTIVE, want("stop_still_active"));
+    // TUI 侧的「自动暂停」info 行是**另一句**（与 Stop hook 的 reason 并存，见 §七 V5）。
+    assert_eq!(want("tui_auto_paused_reason"), "safety-limit");
+    assert_eq!(
+        format!(
+            "{}{}{}",
+            want("tui_auto_paused_head"),
+            "3/5",
+            want("tui_auto_paused_tail")
+        ),
+        "Goal auto-paused: reached the turn limit (3/5 turns). Use /goal resume to continue (grants a fresh block of turns), or /goal clear to drop it."
+    );
+    assert_ne!(
+        want("tui_auto_paused_tail"),
+        want("stop_auto_paused"),
+        "两处措辞不同，不能合并成常量"
+    );
 }
 
 /// `/goal` 的回执（实现里的常量）与原文副本逐字一致。
@@ -2032,6 +2049,45 @@ fn 工具回执逐字等于原文() {
     assert_eq!(ACK_BLOCKED_NOTE, want("tool_ack_blocked_note"));
     assert_eq!(ACK_BLOCK_FAILED, want("tool_ack_block_failed"));
     assert_eq!(ACK_BAD_STATUS, want("tool_ack_bad_status"));
+}
+
+/// `/goal pause` 与「点停止」的回执**不是同一句**（原文 `fud` vs 宿主 `cancelOngoingRequest`）：
+///
+/// - `/goal pause` → `pFs(`Goal paused: ${objective}`)`，只有这一句；
+/// - 点停止 → info 行 `Goal paused: ${objective}` + `. Use /goal resume to continue.`。
+///
+/// Coder 此前两条路都带后缀（`/goal pause` 多了一句原文没有的提示）。反向对照：把
+/// `ACK_PAUSED` 改回带后缀的整句 → 本用例第一条红。
+#[test]
+fn 暂停回执按入口分两句() {
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../docs/goal-templates.json"))
+            .expect("原文副本必须是合法 JSON");
+    let want = |k: &str| -> String {
+        golden
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("原文副本缺 {k}"))
+            .to_string()
+    };
+    assert_eq!(crate::goal::engine::ACK_PAUSED, want("ack_paused"));
+    assert_eq!(
+        crate::goal::engine::PAUSE_INTERRUPT_SUFFIX,
+        want("pause_interrupt_suffix")
+    );
+    assert_eq!(
+        format!(
+            "Goal paused: 目标{}",
+            crate::goal::engine::PAUSE_INTERRUPT_SUFFIX
+        ),
+        "Goal paused: 目标. Use /goal resume to continue."
+    );
+    let ack = crate::goal::engine::ACK_PAUSED.replace("<objective>", "目标");
+    assert_eq!(ack, "Goal paused: 目标");
+    assert!(
+        !ack.contains("Use /goal resume"),
+        "原文 /goal pause 回执没有这句，实际: {ack}"
+    );
 }
 
 /// 冒烟实测的缺陷（2026-11-26）：目标 active 时一次**普通** run 正常结束，收尾段过去
