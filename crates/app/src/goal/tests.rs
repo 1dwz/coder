@@ -1972,3 +1972,64 @@ fn stop判定文案逐字等于原文() {
     assert_eq!(REASON_AUTO_PAUSED, want("stop_auto_paused"));
     assert_eq!(REASON_STILL_ACTIVE, want("stop_still_active"));
 }
+
+/// `/goal` 的回执（实现里的常量）与原文副本逐字一致。
+///
+/// 反向对照：把 `ACK_NO_PAUSED_RESUME` 的句号删掉 → 本用例红。
+#[test]
+fn 命令回执逐字等于原文() {
+    use crate::goal::engine::{
+        ACK_CLEARED, ACK_NO_GOAL_CLEAR, ACK_NO_GOAL_PAUSE, ACK_NO_PAUSED_RESUME, ACK_PAUSED,
+        ACK_RESUMED, ACK_RESUMED_TURNS, ACK_SET,
+    };
+    let golden: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/goal-templates.json"
+    )))
+    .expect("原文副本必须是合法 JSON");
+    let want = |k: &str| golden.get(k).and_then(|v| v.as_str()).unwrap_or("<缺键>");
+    assert_eq!(ACK_CLEARED, want("ack_cleared"));
+    assert_eq!(ACK_NO_GOAL_CLEAR, want("ack_no_goal_clear"));
+    assert_eq!(ACK_NO_GOAL_PAUSE, want("ack_no_goal_pause"));
+    assert_eq!(ACK_NO_PAUSED_RESUME, want("ack_no_paused_resume"));
+    assert_eq!(ACK_PAUSED, want("ack_paused"));
+    assert_eq!(ACK_RESUMED, want("ack_resumed"));
+    assert_eq!(ACK_RESUMED_TURNS, want("ack_resumed_turns"));
+    assert_eq!(ACK_SET, want("ack_set"));
+    // 计数视图（仅浏览器宿主可见的分支）也必须与原文一致。
+    assert_eq!(
+        crate::goal::engine::ACK_NO_GOAL_VIEW,
+        want("ack_no_goal_view")
+    );
+    assert_eq!(
+        crate::goal::engine::ACK_UNDEFINED_GOAL,
+        want("ack_undefined_goal")
+    );
+}
+
+/// 工具回执（实现里的常量）与原文副本逐字一致。
+///
+/// 反向对照：把 `ACK_BAD_STATUS` 的引号去掉 → 本用例红。
+#[test]
+fn 工具回执逐字等于原文() {
+    use crate::goal::tool::{
+        ACK_BAD_STATUS, ACK_BLOCKED_NOTE, ACK_BLOCK_FAILED, ACK_CREATE_EXISTS,
+        ACK_CREATE_EXISTS_DISPLAY, ACK_NO_GOAL, ACK_UPDATE_NO_GOAL,
+    };
+    let golden: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/goal-templates.json"
+    )))
+    .expect("原文副本必须是合法 JSON");
+    let want = |k: &str| golden.get(k).and_then(|v| v.as_str()).unwrap_or("<缺键>");
+    assert_eq!(ACK_NO_GOAL, want("tool_ack_no_goal"));
+    assert_eq!(ACK_CREATE_EXISTS, want("tool_ack_create_exists"));
+    assert_eq!(
+        ACK_CREATE_EXISTS_DISPLAY,
+        want("tool_ack_create_exists_display")
+    );
+    assert_eq!(ACK_UPDATE_NO_GOAL, want("tool_ack_update_no_goal"));
+    assert_eq!(ACK_BLOCKED_NOTE, want("tool_ack_blocked_note"));
+    assert_eq!(ACK_BLOCK_FAILED, want("tool_ack_block_failed"));
+    assert_eq!(ACK_BAD_STATUS, want("tool_ack_bad_status"));
+}

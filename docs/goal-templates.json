@@ -31,5 +31,22 @@
   "stop_paused": "Goal paused by user",
   "stop_halted": "Goal halted: <status>",
   "stop_auto_paused": "Goal auto-paused after reaching the hard turn limit (N turns). Use /goal resume to continue.",
-  "stop_still_active": "Goal still active - model has not called update_goal(status=\"complete\")"
+  "stop_still_active": "Goal still active - model has not called update_goal(status=\"complete\")",
+  "ack_no_goal_view": "No active goal. Use /goal `<description>` to create one.",
+  "ack_undefined_goal": "No active goal.",
+  "ack_cleared": "Goal cleared.",
+  "ack_no_goal_clear": "No active goal to clear.",
+  "ack_paused": "Goal paused: <objective>",
+  "ack_no_goal_pause": "No active goal to pause.",
+  "ack_no_paused_resume": "No paused goal to resume.",
+  "ack_resumed": "Goal resumed: <objective>",
+  "ack_resumed_turns": "Goal resumed: <objective> | Turns: X/Y",
+  "ack_set": "Goal set: <objective>[ | Max turns: N|unlimited]",
+  "tool_ack_no_goal": "No active goal.",
+  "tool_ack_create_exists": "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete",
+  "tool_ack_create_exists_display": "Goal already exists.",
+  "tool_ack_update_no_goal": "Error: No active goal to update.",
+  "tool_ack_blocked_note": "The goal loop is halted. Report the blocker to the user and stop; the user can revive the goal with /goal resume.",
+  "tool_ack_block_failed": "Error: Goal is not in active state and cannot be marked blocked.",
+  "tool_ack_bad_status": "Error: Only \"complete\" or \"blocked\" status is allowed."
 }

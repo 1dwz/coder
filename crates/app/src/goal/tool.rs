@@ -26,6 +26,17 @@ pub const GET_GOAL_TOOL_NAME: &str = "get_goal";
 pub const CREATE_GOAL_TOOL_NAME: &str = "create_goal";
 pub const UPDATE_GOAL_TOOL_NAME: &str = "update_goal";
 
+/// 工具回执原文（Qoder `Lko`；`docs/goal-templates.json` 的 `tool_ack_*` 键由 `工具回执逐字等于原文` 校验）。
+pub const ACK_NO_GOAL: &str = "No active goal.";
+pub const ACK_CREATE_EXISTS: &str = "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete";
+/// Qoder 的 `returnDisplay` 通道；本仓工具结果只有一段 `tool_result`（差异报告 D15），原文保留。
+#[allow(dead_code)]
+pub const ACK_CREATE_EXISTS_DISPLAY: &str = "Goal already exists.";
+pub const ACK_UPDATE_NO_GOAL: &str = "Error: No active goal to update.";
+pub const ACK_BLOCKED_NOTE: &str = "The goal loop is halted. Report the blocker to the user and stop; the user can revive the goal with /goal resume.";
+pub const ACK_BLOCK_FAILED: &str =
+    "Error: Goal is not in active state and cannot be marked blocked.";
+pub const ACK_BAD_STATUS: &str = "Error: Only \"complete\" or \"blocked\" status is allowed.";
 /// 三个工具名的唯一清单（装配 / 分发 / 测试共用）。
 pub fn tool_names() -> [&'static str; 3] {
     [
@@ -119,7 +130,7 @@ fn get_goal(state: &SharedState, session_id: &str) -> String {
             "time_used_seconds": goal.time_used_display(),
         })
         .to_string(),
-        Ok(None) => "No active goal.".to_string(),
+        Ok(None) => ACK_NO_GOAL.to_string(),
         Err(e) => format!("Error: failed to read goal: {e}"),
     }
 }
@@ -142,7 +153,7 @@ fn create_goal(
     let max_turns = args.get("max_turns").and_then(|v| v.as_i64());
     if let Ok(Some(existing)) = manager::refresh(&state.db, session_id) {
         if existing.status != db::GOAL_STATUS_COMPLETE {
-            return "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete".to_string();
+            return ACK_CREATE_EXISTS.to_string();
         }
         if let Ok(Some(change)) = manager::clear_goal(
             &state.db,
@@ -197,7 +208,7 @@ fn update_goal(
         .and_then(|v| v.as_str())
         .unwrap_or_default();
     let Ok(Some(goal)) = manager::refresh(&state.db, session_id) else {
-        return "Error: No active goal to update.".to_string();
+        return ACK_UPDATE_NO_GOAL.to_string();
     };
     if status == db::GOAL_STATUS_BLOCKED {
         match manager::mark_blocked(
@@ -213,19 +224,16 @@ fn update_goal(
                 return json!({
                     "id": goal.goal_id,
                     "status": "blocked",
-                    "note": "The goal loop is halted. Report the blocker to the user and stop; the user can revive the goal with /goal resume."
+                    "note": ACK_BLOCKED_NOTE
                 })
                 .to_string();
             }
-            Ok(None) => {
-                return "Error: Goal is not in active state and cannot be marked blocked."
-                    .to_string()
-            }
+            Ok(None) => return ACK_BLOCK_FAILED.to_string(),
             Err(e) => return format!("failed to update goal: {e}"),
         }
     }
     if status != db::GOAL_STATUS_COMPLETE {
-        return "Error: Only \"complete\" or \"blocked\" status is allowed.".to_string();
+        return ACK_BAD_STATUS.to_string();
     }
     let change = match manager::set_goal(
         &state.db,

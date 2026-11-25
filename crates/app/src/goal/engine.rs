@@ -234,6 +234,21 @@ pub struct CommandOutcome {
 }
 
 /// 命令失败的两类：用户能自己纠正的（400）与宿主故障（500）。
+/// `/goal` 命令的回执原文（Qoder 斜杠命令的 info 行；`docs/goal-templates.json` 的 `ack_*` 键
+/// 由 `命令回执逐字等于原文` 逐字校验）。`<objective>` / `N|unlimited` / `X/Y` 是占位符。
+/// 两个 `fFs` 分支只在浏览器宿主里出现（详见差异报告 D14）；Coder 没有状态卡，原文保留供逐字核对。
+#[allow(dead_code)]
+pub const ACK_NO_GOAL_VIEW: &str = "No active goal. Use /goal `<description>` to create one.";
+#[allow(dead_code)]
+pub const ACK_UNDEFINED_GOAL: &str = "No active goal.";
+pub const ACK_CLEARED: &str = "Goal cleared.";
+pub const ACK_NO_GOAL_CLEAR: &str = "No active goal to clear.";
+pub const ACK_PAUSED: &str = "Goal paused: <objective>";
+pub const ACK_NO_GOAL_PAUSE: &str = "No active goal to pause.";
+pub const ACK_NO_PAUSED_RESUME: &str = "No paused goal to resume.";
+pub const ACK_RESUMED: &str = "Goal resumed: <objective>";
+pub const ACK_RESUMED_TURNS: &str = "Goal resumed: <objective> | Turns: X/Y";
+pub const ACK_SET: &str = "Goal set: <objective>[ | Max turns: N|unlimited]";
 #[derive(Debug, Clone)]
 pub enum CommandError {
     Invalid(String),
@@ -313,33 +328,32 @@ pub fn run_command(
             replay: false,
         }),
         super::Command::Pause => {
-            // Qoder `fud`：回执 `Goal paused: <objective>`（目标读不到时写 `unknown`），走 `pFs` 重播。
-            let Some(change) = manager::pause(
+            // Qoder `fud`：`pauseForInterrupt()` 成功才提示 `Goal paused: <objective>`；
+            // 失败（无目标 / 非 active）回 `No active goal to pause.`——不臆造 `unknown`。
+            let change = manager::pause(
                 db,
                 session_id,
                 Origin::new(manager::TRIGGER_SLASH_PAUSE, "user"),
             )
-            .map_err(|e| CommandError::internal(format!("暂停目标失败: {e}")))?
-            else {
+            .map_err(|e| CommandError::internal(format!("暂停目标失败: {e}")))?;
+            let Some(change) = change else {
                 return Ok(CommandOutcome {
                     goal: manager::get_goal(db, session_id).ok().flatten(),
                     run: None,
-                    notice: Some("No active goal to pause.".to_string()),
+                    notice: Some(ACK_NO_GOAL_PAUSE.to_string()),
                     replay: true,
                 });
             };
             emit_change(state, session_id, &change, false);
+            let objective = change
+                .goal
+                .as_ref()
+                .map(|g| g.objective.as_str())
+                .unwrap_or_default();
             Ok(CommandOutcome {
                 goal: change.goal.clone(),
                 run: None,
-                notice: Some(format!(
-                    "Goal paused: {}",
-                    change
-                        .goal
-                        .as_ref()
-                        .map(|g| g.objective.as_str())
-                        .unwrap_or("unknown")
-                )),
+                notice: Some(ACK_PAUSED.replace("<objective>", objective)),
                 replay: true,
             })
         }
@@ -358,7 +372,7 @@ pub fn run_command(
                 return Ok(CommandOutcome {
                     goal: None,
                     run: None,
-                    notice: Some("No paused goal to resume.".to_string()),
+                    notice: Some(ACK_NO_PAUSED_RESUME.to_string()),
                     replay: false,
                 });
             };
@@ -371,7 +385,7 @@ pub fn run_command(
                 return Ok(CommandOutcome {
                     goal: Some(goal.clone()),
                     run: started_run(state, session_id),
-                    notice: Some(format!("Goal resumed: {}", goal.objective)),
+                    notice: Some(ACK_RESUMED.replace("<objective>", &goal.objective)),
                     replay: false,
                 });
             }
@@ -420,10 +434,10 @@ pub fn run_command(
                 super::stop::kickoff_now(state, session_id, Kickoff::Resume);
             }
             let notice = match &goal {
-                Some(g) if g.is_active() => {
-                    format!("Goal resumed: {} | Turns: {turns_text}", g.objective)
-                }
-                _ => "No paused goal to resume.".to_string(),
+                Some(g) if g.is_active() => ACK_RESUMED_TURNS
+                    .replace("<objective>", &g.objective)
+                    .replace("X/Y", &turns_text),
+                _ => ACK_NO_PAUSED_RESUME.to_string(),
             };
             Ok(CommandOutcome {
                 goal,
@@ -448,14 +462,14 @@ pub fn run_command(
                     Ok(CommandOutcome {
                         goal: None,
                         run: None,
-                        notice: Some("Goal cleared.".to_string()),
+                        notice: Some(ACK_CLEARED.to_string()),
                         replay: true,
                     })
                 }
                 None => Ok(CommandOutcome {
                     goal: None,
                     run: None,
-                    notice: Some("No active goal to clear.".to_string()),
+                    notice: Some(ACK_NO_GOAL_CLEAR.to_string()),
                     replay: true,
                 }),
             }
@@ -577,14 +591,15 @@ pub fn set_goal_and_start(
         Ok(None) => return Err(CommandError::internal("设置目标后读不回来")),
         Err(e) => return Err(CommandError::internal(format!("读取目标失败: {e}"))),
     };
-    let notice = {
-        let limit = if goal.is_unlimited_turns() {
-            " | Max turns: unlimited".to_string()
-        } else {
-            format!(" | Max turns: {}", goal.max_turns)
-        };
-        format!("Goal set: {}{limit}", goal.objective)
+    let limit = if goal.is_unlimited_turns() {
+        "unlimited".to_string()
+    } else {
+        goal.max_turns.to_string()
     };
+    let notice = ACK_SET.replace("<objective>", &goal.objective).replace(
+        "[ | Max turns: N|unlimited]",
+        &format!(" | Max turns: {limit}"),
+    );
     // 用户运行中改目标：Qoder 注入 `G8l`（`fT({priority:"next", isMeta:true, commandMode:"prompt"})`），
     // 目标状态本身已是新的；随后 `continueGoalIfIdle()` 决定开跑还是挂起。
     // 本仓没有独立的 steering 队列，提示以 `request_input`（`kind=goal_objective`）写进当前

@@ -289,7 +289,14 @@ Continuing work...
 
 ```text
 get_goal 无目标: "No active goal."
-create_goal 已有目标: "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete"（returnDisplay "Goal already exists."）
+create_goal 已有目标: "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete"（returnDisplay "Goal already exists."）
+### 1.10 原文副本的 `ack_*` 键与 §1.9 的差异（只记文本来源）
+
+- `ack_no_goal_view` / `ack_undefined_goal`：裸 `/goal` 的 `fFs` 两个分支（**仅浏览器宿主**可见；
+  Coder 没有状态卡，见 D14）。
+- `ack_set` 写成 `[ | Max turns: N|unlimited]`，是把原文里的两种形态（`N` 与 `unlimited`）合成一条；
+  实现按轮次预算二选一代入。
+- `ack_*` 里的 `<objective>` / `X/Y` 是占位符，与 `stop_*` 的 `<status>`、`vwt_tail` 的 `{{…}}` 同一约定。
 update_goal 无目标: "Error: No active goal to update."
 update_goal blocked 成功: {id,status:"blocked",note:"The goal loop is halted. Report the blocker to the user and stop; the user can revive the goal with /goal resume."}
 update_goal blocked 失败: "Error: Goal is not in active state and cannot be marked blocked."
@@ -579,6 +586,8 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D11 | `goal_state` 附件的 `time used:` 行 | Qoder 用 `timeUsedSeconds`（含本轮未结算时长）；Coder 用 `time_used_seconds + run_seconds`。行内其余文字逐字一致（`其它模型可见正文与原文一致` 逐行比骨架，仅该行另判） |
 | D12 | 运行中改目标时，Qoder 只「插 `G8l` 提示 + `continueGoalIfIdle()`」；Coder 额外让 kickoff 立刻触发 | 本仓没有 Qoder worker 那种「请求刚提交时 `isTurnRunning()` 为假」的中间态：`is_turn_running` 在整个请求期间为真。只照搬顺序会让适配层**永不插入**提示、目标也永不启动。现在的落点：先 `request_input`（`kind=goal_objective`）追平顺序，再调 kickoff——会话真有活跃 run 时 kickoff 让位给收尾挂起（与 Qoder 让位分支同一结果） |
 | D13 | Goal 重试 | Qoder 协议层没有 Goal 级重试入口（重试属于 run）；Coder 同样不新增，run 级重试后由 Stop 判定自然续跑（`goal_still_active`） | 与原文一致；记录在此以免被当成遗漏 |
+| D14 | 裸 `/goal` 的 `**Goal:** … **Status:** … **Turns:** … **Time:** …` 状态卡与 `No active goal. Use /goal …` 提示 | 本仓的目标条常驻会话顶部（有目标就显示正文/状态/轮次/token/耗时），没有把同一份信息再渲染成一条聊天卡片；`ACK_NO_GOAL_VIEW` / `ACK_UNDEFINED_GOAL` 两条原文保留并逐字校验，但没有调用方（与 `L8l` 同理） | 前端 `GoalBar` 已覆盖同一信息；补卡片会和目标条重复且两种措辞迟早分叉 |
+| D15 | `create_goal` 已有目标时的 `returnDisplay: "Goal already exists."` | 本仓工具结果只有一段 `tool_result` 文本，没有 Qoder 的 `returnDisplay` 通道 | `ACK_CREATE_EXISTS_DISPLAY` 保留并逐字校验，无调用方（模型看到的是长句，与原文的模型可见文本一致） |
 
 ### 8.3 2026-11-26 第二轮对查中修正的偏差（原文 → 实现）
 
