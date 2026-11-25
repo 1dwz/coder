@@ -122,7 +122,7 @@ export function useSessions() {
  * 会话消息。
  *
  * `staleTime: Infinity` 只对**同一次停留期间**成立：历史在流式期间不会变
- * （终态回填由 finalize 显式 setQueryData）。但**切走再切回必须重新向后端对一次**——
+ * （终态由 `live/finalize.ts` 显式重拉覆盖）。但**切走再切回必须重新向后端对一次**——
  * 否则会永久显示旧内容：
  *
  * 实测缺陷（2026-10-28，操作者报「切换会话前端更新不及时，要手动刷新」）：
@@ -142,7 +142,7 @@ export function useMessages(sessionId: string | null) {
     queryKey: queryKeys.messages(sessionId ?? ''),
     queryFn: ({ signal }) => api.messages(sessionId!, { signal }),
     enabled: Boolean(sessionId),
-    // 历史不会变；终态回填由 finalize 显式 setQueryData
+    // 历史不会变；终态由 finalize 显式 refetch 覆盖（它不往缓存写本地构造的行）
     staleTime: Infinity,
     // 但每次进入这个会话（重新挂载）都必须向后端确认一次，见上面的实测缺陷。
     refetchOnMount: 'always',

@@ -72,8 +72,9 @@ const SLOW_HEAL_MS = 10_000
  *
  * 为什么不能写成 `status === 'done' ? 'done' : 'error'`：取消不是失败。
  * 压成 error 后 Thread 会渲染红色「执行失败」并给出「重试」，收尾通知也会说
- * 「任务失败」——而 `notify.ts` 的 STATUS_LABEL 早就为 cancelled 准备了
- * 「任务已取消」。判据与正常 SSE 路径（`reduce.ts` 的 outcome 分支）保持一致：
+ * 「任务失败」——而服务端 `toast::status_label` 早就为 cancelled 准备了
+ * 「任务已取消」（终态文案的唯一作者在服务端）。判据与正常 SSE 路径
+ * （`reduce.ts` 的 outcome 分支）保持一致：
  * cancelled 保持 cancelled；interrupted 仍在协议层归 error（事件流同样用 error
  * 承载，见 `routes/runs.rs` 的 `terminal_payload_json`），但它与普通失败的区别
  * 由 `live.error` 承载（调用方把 `/status` 给的终态原因并入）。
