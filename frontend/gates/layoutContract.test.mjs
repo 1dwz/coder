@@ -787,6 +787,20 @@ t('⑬ 主界面小图标按钮的命中区 ≥ 24×24（实测修前 5 个低�
     px(diag, 'min-height') >= 24,
     `右栏「诊断」折叠条的命中高度必须 ≥ 24px（修前实测 17.6）。实际：${diag.replace(/\s+/g, ' ').trim()}`,
   )
+
+  /*
+   * 设置弹窗里还有两颗**文字型**跨行按钮同样低于下限（2026-11-25 实测）：
+   *   `.f-set__fold-head` 1120×20.4（「▸ 4 个工具」整行是开关）
+   *   `.f-set__link` 285×20.4（任务历史里「打开那个会话」）
+   * 它们没有固定宽高，只能靠 `min-height` 抬命中区。
+   */
+  for (const sel of ['.f-set__fold-head', '.f-set__link', '.f-set__clamp-btn']) {
+    const body = block(FEATURES, sel)
+    assert.ok(
+      px(body, 'min-height') >= 24,
+      `${sel} 必须有 min-height ≥ 24px（修前实测 20.4 / 17.6 高）。实际：${body.replace(/\s+/g, ' ').trim()}`,
+    )
+  }
 })
 
 await runCases(cases)

@@ -3920,6 +3920,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 46ch;
+  /* 命中区 24px（WCAG 2.5.8）：修前实测 20.4 高。任务历史里「打开那个会话」
+     是这一行唯一的动作，不该比一个按钮还矮。
+     **不能**改成 `inline-flex` 来垂直居中：flex 容器上的 `text-overflow: ellipsis`
+     不生效（实测 scrollWidth 366 > clientWidth 285 却没有省略号），而这一格正是
+     靠省略号收住长指令的。用行高居中，保住省略号。 */
+  min-height: 24px;
+  line-height: 24px;
 }
 
 .f-set__link:hover {
@@ -4302,6 +4309,9 @@
   font-size: var(--fs-115);
   text-align: left;
   min-width: 0;
+  /* 命中区 24px（WCAG 2.5.8）：修前实测 1120×20.4。它是「N 个工具」那一行的
+     展开/收起开关，整行都可点——高度不该比一个按钮还矮。 */
+  min-height: 24px;
 }
 
 .f-set__fold-head:hover {
