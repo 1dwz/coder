@@ -1317,7 +1317,7 @@ fn 超长目标被可读拒绝() {
 async fn idle续跑建轮与让位() {
     let (state, dir, sid, _sink) = idle_fixture("goal-idle");
     set_user_goal(&state.db, &sid, "把 p95 降到 120ms", None, None);
-    assert!(crate::goal::stop::continue_if_idle(&state, &sid));
+    assert!(crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal));
     let run = state.db.latest_run(&sid).unwrap().expect("必须建出 run");
     assert!(crate::goal::is_goal_prompt(&run.user_content));
     assert!(run.user_content.contains("把 p95 降到 120ms"));
@@ -1329,7 +1329,7 @@ async fn idle续跑建轮与让位() {
     );
     assert!(crate::goal::stop::take_started_run(&state, &sid).is_none(), "一次性");
     assert!(
-        !crate::goal::stop::continue_if_idle(&state, &sid),
+        !crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal),
         "已有活跃 run → 让位"
     );
     assert_eq!(load(&state.db, &sid).status, db::GOAL_STATUS_ACTIVE);
@@ -1341,22 +1341,18 @@ async fn idle续跑建轮与让位() {
 #[tokio::test]
 async fn idle续跑只对active() {
     let (state, dir, sid, _sink) = idle_fixture("goal-idle-inactive");
-    assert!(!crate::goal::stop::continue_if_idle(&state, &sid));
+    assert!(!crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal));
     seed_status(&state.db, &sid, db::GOAL_STATUS_PAUSED);
-    assert!(!crate::goal::stop::continue_if_idle(&state, &sid));
+    assert!(!crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal));
     assert!(state.db.latest_run(&sid).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `continueGoalIfIdle`：会话空闲且目标 active 时开一轮（正文 `vwt`）；本轮正在跑时让位。
+/// `continueGoalIfIdle` 的分流：本轮正在跑 → 让位；收尾段（run 仍活跃、本轮已结束）→ 挂起；
+/// 空闲 → 立即开一轮（正文 `vwt`）。
 ///
-/// 反向对照：把「正在跑 → 让位」那行删掉，跑着的那次会立刻再建一条 run（`spawned_ids`
-/// 不再是空），第一条断言红；把 `start_kickoff` 的 `ensure_active` 删掉，第三条断言红。
-///
-/// 关于「收尾窗口」（Qoder `isTurnFinishing()`）：本仓这个窗口只存在于 `run_dispatch`
-/// 的收尾段内部（`run_exec` 已返回、`finalize_run` 尚未调 `flush_pending_kickoff`），
-/// 测试无法从外部构造出「有活跃 run 且没有一轮在跑」而不伪造内部状态；该分支由
-/// `stop.rs::kickoff_or_defer` 实现，`finalize_run` 的既有用例覆盖其调用点。
+/// 反向对照：把 `is_turn_running` 那条让位删掉，第一条 `take_kickoff().is_none()` 红；
+/// 把 `kickoff_or_defer` 的挂起分支删掉，第二条 `take_kickoff()` 红。
 #[tokio::test]
 async fn 收尾窗口内的续跑被挂起后再放行() {
     let (state, cwd) = crate::test_support::state("goal-pending");
@@ -1365,42 +1361,42 @@ async fn 收尾窗口内的续跑被挂起后再放行() {
         .create_session(&cwd.to_string_lossy())
         .expect("建会话")
         .id;
-    // 测试态的 spawn 回调会真的 `tokio::spawn`；换成一个只记账的空回调，
-    // 让「谁建了 run、建了几条」可被精确断言（生产装配见 `boot.rs`）。
-    let spawned_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let record = spawned_ids.clone();
-    state.runs.set_spawn_hook(std::sync::Arc::new(move |run_id| {
-        record
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(run_id.to_string());
-    }));
     set_user_goal(&state.db, &sid, "目标", None, None);
 
     // 1) 一轮正在跑 → 让位：Stop 判定会在本轮结束时接管。
     state.goal.begin_turn(&sid);
-    assert!(state.goal.is_turn_running(&sid), "begin_turn 后这一轮就在跑");
-    assert!(!crate::goal::stop::continue_if_idle(&state, &sid), "跑着的这一轮不建 run");
-    assert!(spawned_ids.lock().unwrap().is_empty(), "正在跑的这一轮不得再开一轮");
+    assert!(!crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal), "跑着的这一轮不建 run");
     assert!(state.goal.take_kickoff(&sid).is_none(), "让位不是挂起");
     state.goal.end_turn(&sid);
+    assert!(!state.goal.is_turn_running(&sid), "end_turn 之后这一轮已结束");
 
-    // 2) 收尾完成 → 再调用就真开一轮，正文是 `vwt`。
-    crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal);
-    let ids = spawned_ids.lock().unwrap().clone();
-    assert_eq!(ids.len(), 1, "必须且只能开一轮：{ids:?}");
-    let spawned = state
-        .db
-        .get_run(&ids[0])
-        .unwrap()
-        .expect("kickoff 的 run 已落库");
+    // 2) 收尾段（run 已出正文、finalize 未完成）：`kickoff_or_defer` 记挂起，不建 run。
+    state.runs
+        .ensure_active(&format!("run-{sid}"), &sid)
+        .expect("把本轮 run 登记回活跃位");
+    crate::goal::stop::kickoff_or_defer(&state, &sid, crate::goal::stop::Kickoff::Goal);
+    assert_eq!(
+        state.goal.take_kickoff(&sid),
+        Some(crate::goal::stop::Kickoff::Goal),
+        "收尾段必须记下挂起"
+    );
+    assert!(state.db.latest_run(&sid).unwrap().is_none(), "收尾段不得建 run");
+    state.goal.end_turn(&sid);
+    state.runs.finish(&format!("run-{sid}"));
+
+    // 3) 收尾完成、挂起已放行 → 真开一轮，正文是 `vwt`。
+    assert!(crate::goal::stop::kickoff_now(&state, &sid, crate::goal::stop::Kickoff::Goal), "空闲的 active 目标开一轮");
+    let spawned = state.db.latest_run(&sid).unwrap().expect("kickoff 的 run 已落库");
     assert!(
         spawned
             .user_content
             .starts_with("The objective below is user-provided data."),
-        "kickoff 用 `vwt`：{}",
+        "kickoff 用 vwt 版本：{}",
         spawned.user_content
     );
     assert!(spawned.user_content.contains("| credits budget: none |"));
+    state.runs.request_cancel(&spawned.id);
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
+

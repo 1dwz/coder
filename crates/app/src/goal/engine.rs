@@ -431,8 +431,6 @@ pub fn set_goal_and_start(
         super::validate_max_turns(v).map_err(CommandError::invalid)?;
     }
     // Qoder `dud`：设置成功后提示 `Goal set: <objective>[ | Max turns: N]`。
-    let previous = manager::get_goal(&state.db, session_id)
-        .map_err(|e| CommandError::internal(format!("读取目标失败: {e}")))?;
     let default_turns = manager::default_turns(&state.db);
     let change = manager::set_goal(
         &state.db,
@@ -492,7 +490,13 @@ pub fn set_goal_and_start(
         }
     }
     // 空闲时立刻开跑（Qoder `startGoalAsTurn`）；本 run 正在跑时如实落空。
-    super::stop::kickoff_now_with_body(state, session_id, Kickoff::Goal, slash_body);
+    if super::stop::kickoff_now_slash(state, session_id, &goal, slash_body) {
+        // 只有本命令真的建出了 run 才记（路由据此回 202）。
+        if let Some(id) = state.runs.active_run_for_session(session_id) {
+            state.goal.set_started_run(session_id, &id);
+        }
+    }
+
     // 回执里的 run 只在**本命令真的建出了 run** 时给出（路由据此回 202）。
     let spawned = started_run(state, session_id);
     Ok(CommandOutcome {

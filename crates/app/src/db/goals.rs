@@ -364,16 +364,6 @@ impl Db {
         read_goal(&conn, session_id)
     }
 
-    /// 全部 `active` 目标（启动恢复用）。按更新时间升序，先停久的先续。
-    pub fn list_active_session_goals(&self) -> anyhow::Result<Vec<SessionGoal>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {GOAL_COLUMNS} FROM session_goals WHERE status=?1 ORDER BY updated_at ASC"
-        ))?;
-        let rows = stmt.query_map([GOAL_STATUS_ACTIVE], row_to_goal)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
     /// Qoder `GoalManager::setGoal` 的「状态/计数更新」分支：**不动计数器与 created_at**。
     ///
     /// - `status`：`Some(s)` 时改写；`None` 不动。

@@ -382,6 +382,11 @@ async fn finalize_run(
     if !promote_queued_run(state, session_id) && goal_may_continue {
         // `onTurnSettled`（Qoder `flushPendingGoalKickoff`）：收尾窗口里被挂起的续跑在这里重试。
         // 只有真的挂起过才动——正常收尾（Stop 判定已拒绝续跑）不会在这里再开一轮。
+        //
+        // 收尾段里主动登记一次 pending（Qoder：`startGoalKickoff` 之后再调用方发现
+        // `isTurnFinishing()`，于是记 `pendingGoalKickoff = true`）。没有这一句，
+        // 「/goal 在 run 收尾途中被调用」就会把本轮续跑意图丢掉。
+        crate::goal::stop::kickoff_or_defer(state, session_id, crate::goal::stop::Kickoff::Goal);
         crate::goal::stop::flush_pending_kickoff(state, session_id);
     }
     text
