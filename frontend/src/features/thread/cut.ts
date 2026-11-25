@@ -206,7 +206,9 @@ export function cut(messages: ChatMessage[]): Row[] {
         m.kind === 'context' ||
         m.kind === 'background_task' ||
         m.kind === 'goal_continuation' ||
-        m.kind === 'goal_objective'
+        m.kind === 'goal_objective' ||
+        m.kind === 'goal_resumed' ||
+        m.kind === 'goal_notice'
       ) {
         rows.push({ kind: 'notice', msg: m, key: `n-${m.id}` })
         continue

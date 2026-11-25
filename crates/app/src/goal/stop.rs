@@ -5,7 +5,7 @@
 //! | 入口 | Qoder | 什么时候用 | 注入什么 |
 //! | --- | --- | --- | --- |
 //! | Stop 判定（本文件 [`stop_decision`]） | `goal-loop-stop` → `nRo` | **一次用户请求**要以 finish_task/正文收尾时 | 续跑提示（按 cadence 选模板）；动作 `deny` = 同一请求内继续 |
-//! | idle 续跑（[`continue_if_idle`] / [`flush_pending_kickoff`]） | `continueGoalIfIdle` | SDK `set_goal` / `resume_goal` 之后、收尾完成时（`onTurnSettled`） | kickoff 正文（`vwt`）或 `/goal resume` 的 `Goal resumed.` 正文 |
+//! | idle 续跑（[`kickoff_now`] / [`kickoff_or_defer`] / [`flush_pending_kickoff`]） | `continueGoalIfIdle` | 设置/恢复目标之后、收尾完成时（`onTurnSettled`） | kickoff 正文（`vwt` / `dud`）或 `/goal resume` 的 `Goal resumed.` 正文 |
 //!
 //! 本仓与 Qoder 的 turn 口径对应关系：Qoder 的 turn = 模型一次回答 + 工具调用，同一用户请求
 //! 内可多次 `deny` 续跑；本仓同构 = `run_exec` 的一次循环迭代（一个请求 + 它的工具调用），

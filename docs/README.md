@@ -23,6 +23,7 @@
 - 想改**主 agent 的 system** → `CONFIGURATION.md` §2.9 + [`DESIGN-system-instruction.md`](./DESIGN-system-instruction.md)
 - 想知道**命令机制（`/命令名` / `use_command`）** → `CONFIGURATION.md` §5.5 + [`DESIGN-commands.md`](./DESIGN-commands.md)
 - 想知道**持久目标 `/goal`** → `CONFIGURATION.md` §2.15 + [`DESIGN-goal.md`](./DESIGN-goal.md)
+  （复刻依据与原文：[`DESIGN-goal-qoder.md`](./DESIGN-goal-qoder.md)）
 - 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
 - 想把文档里的 Markdown 表格转成 CSV → [`USAGE-mdtable.md`](./USAGE-mdtable.md)（`cargo build -p mdtable` 产出 `mdtable.exe`）
 - 想看某块**为什么这么设计** → 下表里对应那篇 `DESIGN-*.md`
@@ -37,7 +38,8 @@
 | `DESIGN-architecture.md` | **架构总览**：分层与职责边界、一次任务从提交到收尾的完整链路、事件契约、启动与四个常驻任务、扩展点落点表、三条不变式 | 现状描述 |
 | `DESIGN-system-instruction.md` | 系统指令架构：三类内容的放置判据（常驻 role + 精简纪律 + 机制事实 + env / 预设只换 role / 按需技能）、模板与变量、角色来源四级优先级、预览端点 | 现状描述 |
 | `DESIGN-commands.md` | 命令机制：为什么与技能分开、`when` 触发条件、人机双入口共用一份定义、同名时技能优先、`external` 闸门 | 现状描述 |
-| `DESIGN-goal.md` | 持久目标：目标是服务端事实、续跑挂在 run 终态之后、停止=暂停、预算记账口径、三个模型工具与用户命令共用状态机、启动恢复、边界 | 现状描述 |
+| `DESIGN-goal.md` | 持久目标：目标是服务端事实、Stop hook 驱动续跑、停止=暂停、轮次/预算记账口径、三个模型工具与用户命令共用状态机、边界 | 现状描述 |
+| `DESIGN-goal-qoder.md` | Qoder CN Goal 系统的逆向记录（复刻依据）：七份提示原文、`nRo` Stop hook 分支表与 `zme` 字段、`/goal` 命令回执原文、阈值与接口清单、待验证项、与 Coder 的差异 | 设计依据 |
 | `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置的**决策依据**（为什么单维度等级、为什么不发预算、为什么按用途分解析链） | 现状描述 |
 | `DESIGN-task-persistence.md` | 任务与 SSE 连接解耦、F5 不杀任务、事件日志持久化 | 现状描述 |
 | `DESIGN-frontend-foreground.md` | 页面可见性判定、三条回前台对齐路径、seq 比对发现静默失效、重启窗口横幅自愈、后台完成提醒 | 现状描述 |

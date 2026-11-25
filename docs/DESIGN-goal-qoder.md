@@ -483,7 +483,7 @@ function kind(g){ const r = remaining(g);            // Wct：无 maxTurns 或 -
 | 技能/命令 capability | `goal_v1`、`goal_max_turns_v1`、`goal_max_turns_unlimited_v1`、`goal_resume_v1` | worker 声明能力；主进程按 `productCapabilities.goal` 判可用 |
 | `dispatch` 跳过项 | `goalModeSelected||goalSetInput||goalResume` | 跳过 `freezeMcpAppContext`（应用附件冻结）与 mention（`GZi/MZi`）解析：goal 轮不解析 @ 提及 |
 | `fT` 注入优先级 | `{commandMode:"prompt", priority:"next", isMeta:true}` | 运行中改目标 / SDK 改目标的插入方式 |
-| 错误码 | `APPLICATION_CAPABILITY_UNAVAILABLE` / `CHAT_SESSION_CONFLICT` / `APPLICATION_PERMISSION_DENIED` | Goal 相关 |
+| 错误码（Qoder 原文，仅作记录） | APPLICATION_CAPABILITY_UNAVAILABLE / CHAT_SESSION_CONFLICT / APPLICATION_PERMISSION_DENIED | Goal 相关 |
 | S13 `refresh` 自动 pause | `goal.planWasActive` 同步 | `syncPlanState`（仅记录，无续跑语义） |
 | `turnLimitReached` | `jne(turnsUsed, maxTurns)` | 遥测字段；-1 时永远 false |
 | 遥测截断 | `objective.slice(0, eVt)` | 遥测里的目标先截断 |
@@ -533,6 +533,46 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | V1 | `/goal` 无参数 | worker 与 electron 均未找到专门解析；斜杠命令在 Claude Code 兼容层 | 运行 Qoder CN 输入 `/goal` 观察 |
 | V2 | `/goal resume` 回执 | 原文片段 `{decision:"continue",reason:"Goal resumed."+objective+"\nContinuing work..."}` 来自斜杠命令处理器，返回形状与 `resumeGoal` 的 goal 结果不同 | 实测 |
 | V3 | `usage_limited` / `budget_limited` 的写入方 | 枚举、SDK `set_goal({status})`、Stop hook 的 allow 分支存在；worker 中没有「额度/预算触顶→改状态」的写入路径（`creditsBudget` 只在 kickoff 文本与 `creditsUsed` 字段出现） | 需要主进程/服务端有额度信息时实测，或在本机抓 `goal_state_changed` 遥测 |
-| V4 | agent 循环里的 `MAX_TURNS`（`terminateReason:"MAX_TURNS"`）与 Goal 的关系 | 两者都存在；Goal 用 Stop hook 硬上限（`recordTurn`），agent loop 的 `max_turns` 是另一条线路，未见联动 | 设 `max_turns` 后观察 goal 状态 |
+| V4 | agent 循环里的终止原因 `terminateReason:"MAX_TURNS"` 与 Goal 的关系 | 两者都存在；Goal 用 Stop hook 硬上限（`recordTurn`），agent loop 的 max turns 是另一条线路，未见联动 | 设 `max_turns` 后观察 goal 状态 |
 | V5 | 端点/UI「目标条」「徽标」 | renderer 中未找到 goal 专用组件；只有 `chatSessions.getGoal` 客户端方法、`goalModeSelected` 开关与计划批准按钮 | 打开 Qoder CN 观察 |
 | V6 | 目标里的「任务对象」（`current_time`、`planWasActive`） | `planWasActive` 只由 `syncPlanState` 记录；`customContext` 原样随身 | — |
+
+## 八、复刻落点与差异报告
+
+> 本节在实现完成后补写。凡与上文原文**不一致**之处逐条列在这里；没有列出的分支即为逐条对应。
+
+### 8.1 逐分支落点
+
+| Qoder 原文 | Coder 实现 | 守它的用例（`goal/tests.rs` 等） |
+| --- | --- | --- |
+| `nRo` 无目标 → `{allow}`，**不发** `zme` | `stop::stop_decision` 的 `allow(None)`（`emitted=false`） | `stop遥测字段按qoder逐分支取值` |
+| `complete` → `clearGoal` + `allow` | `decide` 的 `complete` 分支 | `stop判定_完成时删除目标` |
+| `paused` → `allow("Goal paused by user")`，`zme.reason="paused"` | 同左（`reason_code`） | `stop判定_非active原因原文` |
+| `blocked/usage_limited/budget_limited` → `allow("Goal halted: <s>")`，`zme.reason=<s>` | 同左（`halted_status`），`max_turns` 取进分支前的 `hardTurnLimit()` | `stop遥测字段按qoder逐分支取值` |
+| active → `recordTurn()` → `jne(turnsUsed,maxTurns)` | `manager::record_turn` + `over_limit` | `stop判定_触顶时自动暂停` |
+| 触顶 → `pauseForSafetyLimit()` + `allow`，`turnLimitReached:true` | `manager::pause_for_safety_limit`；`status="paused"` | `stop遥测_暂停在触顶时标记turnLimitReached` |
+| 未触顶 → `renderTurnPrompt()` → `deny` | `goal::turn_prompt`（cadence 五档） | `stop判定_按cadence选模板` |
+| `continueGoalIfIdle` 四道让位 | `stop::continue_if_idle_with` / `kickoff_or_defer` / `flush_pending_kickoff` | `idle续跑建轮与让位`、`收尾窗口内的续跑被挂起后再放行` |
+| `startGoalKickoff` → `vwt` | `prompt::kickoff` | `模板逐字等于原文`、`idle续跑建轮与让位` |
+| `pud` resume 正文 `Goal resumed. ${pRe}` | `prompt::resumed`（单空格，已修双空格） | `恢复正文前缀后只有一个空格` |
+| `pud` 回执 `Goal resumed: <o>[ \| Turns: X/Y]`（用恢复前计数） | `engine::run_command` 的 `Resume` 分支 | `恢复回执用恢复前的turn计数`、`暂停恢复清除的回执` |
+| `fud/gud` 经 `pFs` 重播 info 行 | `CommandOutcome.replay` → `engine::announce`（事件或 `kind="goal_notice"` 消息行） | `清除目标的提示落进会话`、`清除与暂停回执走重播` |
+| `mFs.action`：裸 `/goal` → `fFs` 只看状态 | `Command::SetFromFile` → 与 `View` 同义（**删除**了「读 `.coder/goal.md` 自动开跑」的扩展） | `裸goal命令只查看不建run` |
+| 取消 = `pauseForInterrupt` + `Goal paused: …. Use /goal resume to continue.` | `routes::runs::cancel_run` + `after_run` | `取消任务暂停目标并发原文提示` |
+| `qEo` 的 `goalActive` 每请求取一次 | `GoalSlot::goal_at_start`（`spawn_run` 时记，`after_run` 用后清） | `记账只算请求开头就在目标下的轮次`、`请求开头的目标快照可覆盖可清除` |
+| `setGoalMaxTurns(null)` → 20，可选值 `[5,10,15,20,50,100,-1]` | `routes::settings` 的 `goal_max_turns` + 前端下拉 | `默认轮次预算只接受可选项` |
+
+### 8.2 不可避免的差异（逐条原因）
+
+| # | 差异 | 原因 |
+| --- | --- | --- |
+| D1 | 宿主提示的「不进上下文标记」：Qoder 用 `isMeta:true`；Coder 用正文前缀判定 `messages.kind`（`goal_continuation` / `goal_resumed` / `goal_notice`） | Coder 的模型请求只有 `role/content`，没有 Qoder 的 meta 通道；前缀判定读的就是模型看到的原文，语义等价 |
+| D2 | 持久化：Qoder 每会话一个 JSON（原子 rename）；Coder 用 `session_goals` 行 | Coder 的会话/任务状态本来就住 SQLite；行的读写点只有 `db::goals`，仍然是「失去它之后仍知道它的那一侧」（服务端） |
+| D3 | 轮次/墙钟/积分的落点：Qoder 内存 + 每次 `storage.save`；Coder 先记「请求开头是否在目标下」，收尾时 `record_turn` + `account_session_goal` 一次结账 | Coder 的 run 是一次请求（可能跨多轮 LLM 调用），没有逐轮收尾点；结算是同一组数据的等价记账 |
+| D4 | `credits`：Qoder 有 `creditsBudget/creditsUsed` 与 kickoff 的 `credits budget:` 段；Coder 没有 credits 来源 | 字段与提示原文都保留（默认 `none` / `0`），但没有任何写入方；`usage_limited` / `budget_limited` 的**上游写入方**同样待验证（V3），Coder 现由宿主按 `rate_limit` / token 预算写入 |
+| D5 | `L8l`（「A goal has been set.」全文）在 Qoder 协议路径里不可达 | 原文 `jqe`（`L8l`）被 `dud` 与 `vwt` 拼在更短的 Goal state 行里；`GOAL_SET_PROMPT` 仍逐字保留并有单测，但没有任何调用方（与原文一致） |
+| D6 | `sdk_*` 触发器与 `ExitPlanMode + startGoal` | Coder 没有 SDK 门面与计划模式批准入口；对应状态迁移（S1/S3/S8）已由 `/goal`、工具与 Stop hook 覆盖。`exit_plan_mode` 触发器未实现（无入口，不臆造） |
+| D7 | Qoder `pEt = 100`（GoalManager 对象初值）与设置默认 20 | Coder 以设置键 `goal_max_turns` 为**唯一**默认来源，缺省 20（= Qoder `chatSession.goalMaxTurns` 的默认）；构造期 `100` 在 Qoder 里会被设置同步覆盖，Coder 不复制这个不可观测的中间值 |
+| D8 | 目标正文上限 | Qoder `hNn` 不设长度上限；Coder 保留 20,000 字符护栏（防误贴整份日志），超长可读地 400 |
+| D9 | 轮次记账粒度 | Qoder 一个 turn = 一次模型回答 + 工具；Coder 一次模型调用结一次账（可能一请求多轮），`turns_used` 在长任务上增长更快，单位不同但判据（`jne`）一致 |
+| D10 | 目标条与设置项 `goal_enabled` / `goal_max_token_budget` | Qoder 协议层没有这两项（由产品 UI 能力开关隐式表达）；Coder 是宿主设置，默认开、不影响无目标会话 |

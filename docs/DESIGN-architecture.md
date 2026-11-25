@@ -131,7 +131,8 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 
 ```
 goal::engine::after_run(...) → 终态事件 → db.finish_run_or_log(...)
-  → runs.finish(run_id) → promote_queued_run(...) →（队列为空且目标仍 active）goal::engine::continue_if_idle(...)
+  → runs.finish(run_id) → promote_queued_run(...) →（队列为空且目标仍 active）
+    goal::stop::kickoff_or_defer(...) → goal::stop::flush_pending_kickoff(...)
 ```
 
 `runs.finish` 必须早于队列推进：后者第一道守卫读的是**内存 entry**（«本会话已有活跃
@@ -140,7 +141,10 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 目标记账要先于终态事件：它也会往本 run 的事件流里写 `GoalUpdated`，而 `finish_run`
 会把重型事件裁掉、只留 outcome 摘要——终态之后写目标事件会落在「终态已宣告、事件还在
 继续」的非法时序上。续跑则相反，必须在活跃 entry 释放**之后**、且队列真没动时才建。
-停止按钮会把 active 目标迁成 `paused`（判据与全部迁移表见 `docs/DESIGN-goal.md` §2.3）。
+收尾前的 Stop 判定（`goal::stop::stop_decision`）是另一条路径：目标仍 active 时它返回
+`deny`，让 `run_exec` 在同一 run 内继续下一迭代——不经过 `finalize_run`。
+停止按钮会把 active 目标迁成 `paused`（`routes/runs.rs::cancel_run` 直接迁 + 发原文提示，
+`after_run` 按请求开头的快照兜底；判据与全部迁移表见 `docs/DESIGN-goal.md` §2.3）。
 
 `finalize_run` 同时用 `sink.last_error()` 落 `runs.error`，所以**任何**终止路径都必须
 先 emit 一条带原因的 error 事件，否则用户看到的是「任务莫名中断、没有原因」。
@@ -241,8 +245,8 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 （不联网）→ **登记后台任务终态回调**（`background_inject::deliver`，见 §6.4）→
 拉起三个常驻任务（维护 / MCP watch / 插件 watch）。
 
-回到 `main` 后：`recover_runs`（续跑重启前未完成的任务）→ `goal::engine::resume_active_goals`
-（续跑仍 `active` 的目标；有活跃/排队任务的会话会让位）→ 绑监听 → `ensure_token`（口令）
+回到 `main` 后：`recover_runs`（续跑重启前未完成的任务）→ `goal::stop::resume_active_goals`
+（与 Qoder 一致是**空实现**：目标不随重启自动续跑，只能由用户 `/goal resume` 或再发一句话驱动）→ 绑监听 → `ensure_token`（口令）
 → 合并路由并挂鉴权门 → `spawn_lan_supervisor`（第四个常驻任务）→ `serve_swappable` 进入 accept 循环。
 
 ### 6.2 非典型的 HTTP 服务：`serve_swappable`
