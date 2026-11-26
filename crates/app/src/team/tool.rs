@@ -441,8 +441,9 @@ pub fn append_team_defs(
     let Ok(Some(s)) = db.get_session(sid) else {
         return;
     };
-    // `team_id` 已写进 sessions 行才算团队会话（绑定但还没首条消息的不算：那时还没快照）。
-    if s.team_id.is_none() {
+    // 判据走 `effective_team`（含未开始会话的当前选择），与 `identity::team_layer` 同源——
+    // 两处各读一列必然分叉：预览里有团队段、工具却没下发。
+    if crate::team::runtime::effective_team(db, sid).is_none() {
         return;
     }
     let member = s.parent_session_id.is_some();

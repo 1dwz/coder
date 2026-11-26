@@ -65,6 +65,14 @@ fn session_map(db: &crate::db::Db) -> std::collections::BTreeMap<String, String>
 /// 存储与角色绑定同样三分：无绑定行 → 跟全局默认；空串 → 明确选了单 agent；某个 id → 用它
 /// （目录被删时回落全局并告警，不让一次装配失败）。
 pub fn effective_team(db: &crate::db::Db, session_id: &str) -> Option<String> {
+    // `sessions.team_id` 是快照事实，**优先**：它随会话行走、删会话即消失，也是 `identity`
+    // 与工具下发历来读的那一列。没有列值（还没选过 / 老会话）才看 settings 绑定。
+    // 两个来源必须收敛到这一处判定——各读一个必然分叉（实测：直接写列的用例被 settings 判成「没绑」）。
+    if let Ok(Some(s)) = db.get_session(session_id) {
+        if let Some(t) = s.team_id.clone().filter(|t| def::load(t).is_some()) {
+            return Some(t);
+        }
+    }
     let bound = session_map(db).get(session_id).cloned();
     let candidate = match bound {
         None => stored_default(db),
@@ -100,6 +108,12 @@ pub fn select_team(
             anyhow::bail!("本会话已开始，团队已锁定；换团队请新建会话");
         }
         set_session_team(&state.db, sid, selected.as_deref())?;
+        // **立即兑现到 `sessions.team_id`**：`identity::team_layer` / `append_team_defs` 看的是这一列。
+        // 只写 settings 绑定的话，「选好团队还没开口」这个窗口里预览与首轮装配都看不到团队，
+        // 而 `bind_on_first_message` 是幂等的（已有绑定行就不动）——那条绑定永远不会被兑现。
+        // 空串（单 agent）同样要落：用户从团队切回单 agent 时必须把列清掉。
+        let team_col = selected.as_deref().filter(|t| def::load(t).is_some());
+        state.db.set_session_team(sid, None, team_col)?;
     }
     Ok(selected)
 }

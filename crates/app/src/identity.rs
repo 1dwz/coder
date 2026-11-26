@@ -184,7 +184,9 @@ fn team_layer(db: &crate::db::Db, session: Option<&str>) -> Option<TeamLayer> {
             return None;
         }
     };
-    let team_id = s.team_id.clone()?;
+    // 判据走 `effective_team`（三分：无行跟全局 / 空串 = 单 agent / id = 用它），不直接读 `sessions.team_id`：
+    // 那一列是首条消息时的**快照**，而「选好团队还没开口」的窗口里只有 settings 绑定有值。
+    let team_id = crate::team::runtime::effective_team(db, sid)?;
     let team = match crate::team::def::load(&team_id) {
         Some(t) => t,
         None => {

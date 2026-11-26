@@ -374,3 +374,48 @@ async fn 工具下发按身份裁剪() {
     );
     assert!(names(&plain.id).is_empty());
 }
+
+/// **先选团队、还没开口**：选完就要在 `sessions.team_id` 上兑现，预览与工具下发都看得到团队。
+///
+/// 这是 2026-11-26 真机冒烟抓到的 bug：旧实现只写 settings 绑定，而 `bind_on_first_message` 幂等
+/// （已有绑定行就不动）→ 那条绑定永远不会被兑现成 `team_id`，队长第一轮就按普通角色跑。
+///
+/// 反向对照：把 `select_team` 里的 `set_session_team(sid, None, team_col)` 删掉 → 本用例红。
+#[tokio::test]
+async fn 先选团队未开口也立即兑现() {
+    let (state, lead, _guard) = setup("select-before-say");
+    select_team(&state, Some(&lead), "开发队").unwrap();
+    let row = state.db.get_session(&lead).unwrap().unwrap();
+    assert_eq!(
+        row.team_id.as_deref(),
+        Some("开发队"),
+        "选完就要写进 sessions.team_id"
+    );
+    let ov = crate::identity::load(&state.db, "D:/ws", Some(&lead));
+    assert!(
+        ov.role.as_deref().unwrap().contains("你是主控"),
+        "预览已按队长身份装配"
+    );
+    assert!(ov.append.unwrap().contains("<team>"));
+    let mut defs = Vec::new();
+    crate::team::tool::append_team_defs(&mut defs, &state.db, Some(&lead));
+    assert!(
+        defs.iter().any(|d| d.name == "team_delegate_task"),
+        "工具已下发"
+    );
+    // 切回单 agent 也要把列清掉
+    select_team(&state, Some(&lead), "").unwrap();
+    assert!(state
+        .db
+        .get_session(&lead)
+        .unwrap()
+        .unwrap()
+        .team_id
+        .is_none());
+    assert!(crate::identity::load(&state.db, "D:/ws", Some(&lead))
+        .append
+        .is_none());
+    let mut defs = Vec::new();
+    crate::team::tool::append_team_defs(&mut defs, &state.db, Some(&lead));
+    assert!(defs.is_empty());
+}
