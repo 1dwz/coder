@@ -36,16 +36,13 @@ fn 变量按模板位置渲染() {
         out.trim_end().ends_with("</env>"),
         "环境必须是最后一个标签:\n{out}"
     );
-    for tag in [
-        "<role",
-        "<rules",
-        "<memory",
-        "<index",
-        "<capabilities>",
-        "<env",
-    ] {
+    for tag in ["<role", "<rules", "<memory", "<capabilities>", "<env"] {
         assert!(out.contains(tag), "缺少标签 {tag}:\n{out}");
     }
+    assert!(
+        !out.contains("<index"),
+        "`<index>` 标签已随 docs 系统整份删除，不得复活:\n{out}"
+    );
 }
 
 /// 空变量渲染成空串，不留空标题或孤立分隔。

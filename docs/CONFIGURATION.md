@@ -380,20 +380,21 @@ curl http://127.0.0.1:7610/api/settings
 **主 agent 只有一条 system 装配路径**（详见 §2.9）：
 
 ```
-system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**六个标签**编排而成
+system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**五个标签**编排而成
 ├─ <role>          内置 DEFAULT_ROLE（身份）；可被 .coder/system.md（优先）、.pi/system.md
 │                  或选中的预设替换（**只换这一段**）
-├─ <rules>         AGENTS.md（全文）+ 全局规则 + 工作区规则中 `alwaysApply: true` 与命中 `globs` 的正文
+├─ <rules>         AGENTS.md（全文）+ 宿主自带规则 + 全局规则 + 工作区规则里
+│                  `alwaysApply: true` 与命中 `globs` 的正文（其余只列介绍行）
 ├─ <memory>        记忆库介绍行（取 frontmatter 的 description；正文按需 read_file）
-├─ <index>         内置文档索引行（`<数据目录>/docs/coder-*.md`，取该文件 frontmatter 的 `description`）
 ├─ <capabilities>  技能清单 + 可按需加载的 MCP server 清单（**只有清单**，正文按需 use_skill）
 └─ <env>           工作目录 + OS/ARCH + 本轮模型
 ```
 
 早先的两个变量已先后下沉，**不要再按旧名去找**：`engineering_facts`（路径 / 端口 / 库名 / 编码口径）
-进了内置技能 `coder-update-config`，`mechanism_facts`（规则与记忆怎么工作）进了
-`<数据目录>/docs/coder-MECHANISM-RULES.md` 与 `coder-MECHANISM-MEMORY.md`——两者都只经 `<index>`
-列一行名字，模型按需 `read_file`。
+进了内置技能 `coder-update-config`；`mechanism_facts`（规则与记忆怎么工作）先是下沉成文档，
+**2026-11-26 起并入规则系统**——源在 `crates/common/build-in-rules/`，启动释放到
+`<数据目录>/rules/coder-*.md`，与其它规则一样只列一行介绍、正文按需 `read_file`。
+`<index>` 标签随之删除，**不要按旧名去找那一段**。
 
 `.coder/append_system.md` 存在且非空时经同一套变量渲染后作为**最后一个非空段**追加。
 
@@ -428,7 +429,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 | --- | --- |
 | `DEFAULT_ROLE` | 主 agent 的身份（项目可只替换这一段） |
 | `builtin_skills::BODY` | 工程事实（路径 / 端口 / 库名 / 编码口径 / 工具生态）。**不在 system 里**——它是一条内置技能的正文，模型 `use_skill` 才读 |
-| `SYSTEM_TEMPLATE` | 把六个标签编排成 system 的 minijinja 模板 |
+| `SYSTEM_TEMPLATE` | 把五个标签编排成 system 的 minijinja 模板 |
 
 \* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。
 行为要求现在只能住 `AGENTS.md` / `.coder/rules/` / 工具 `description`。
@@ -437,11 +438,13 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 单个工具的使用规则不在这些常量里，而在该工具的 `description`（随请求 `tools` 字段下发）。
 
 **机制事实曾经单列一个常量 `MECHANISM_FACTS`（规则与记忆怎么工作），2026-11-19 已整份删除**：
-它的内容下沉成 `<数据目录>/docs/coder-MECHANISM-RULES.md` 与 `coder-MECHANISM-MEMORY.md`，
-system 里只留 `<index>` 的一行目录。当初让它常驻的理由是「只给一堆索引行、不给判据，模型会把它们
+它的内容先后下沉成独立说明文件，**2026-11-26 起并入规则系统**——源在
+`crates/common/build-in-rules/`，启动释放到 `<数据目录>/rules/coder-*.md`，与其它规则一样
+只列一行介绍、正文按需 `read_file`（`<index>` 标签已随之删除）。
+当初让它常驻的理由是「只给一堆索引行、不给判据，模型会把它们
 当背景噪音」；实测这一千多字符**并不是每轮都需要**，于是判据收窄成一句：
 **不告诉它就会误用的，才常驻**。「三档怎么判定」「上限多少」属于查一次就够——
-模型真要改规则时才去读那份文档。
+模型真要改规则时才去读那份说明。
 
 > 2026-10-23 之前它们是 `crates/app/resources/{prompt,rules}/*.md`，其中 `how-to-write-agent`
 > 一份正文不在提示词里、靠启动时落盘到 `<数据目录>/builtin-rules/` 供模型按路径读取。
@@ -903,8 +906,8 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 主 agent **只有一条 system 装配路径**，没有模式（mode）可选，也不是「整份替换」：
 
-1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**六个标签**编排而成：
-   `<role>` / `<rules>` / `<memory>` / `<index>` / `<capabilities>` / `<env>`。
+1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**五个标签**编排而成：
+   `<role>` / `<rules>` / `<memory>` / `<capabilities>` / `<env>`。
    每个变量住哪、为什么这么分，见 `docs/DESIGN-system-instruction.md`。
 2. **角色来源按这条链选一个**（`identity::resolve_role`，命中即停）：
 
@@ -1736,8 +1739,8 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 （与规则里无 `globs` 且非 `alwaysApply` 的那两档同一思想）。因此记忆条数增长不会线性吃掉上下文预算，
 而模型仍知道「库里有什么、该读哪一个」。**装配单点**是 `rules::render_memory`。
 
-**行形态与 `<index>`（文档索引）同构**：一句导语 + 一行一份 `- 文件名（体积）：什么时候读`。
-两个索引在 system 里并排出现，读法必须一致——尤其**行首必须是文件名**，它是 `read_file` 的入参，
+**行形态与规则清单同构**：一句导语 + 一行一份 `- 文件名（体积）：什么时候读`。
+记忆与规则在 system 里并排出现，读法必须一致——尤其**行首必须是文件名**，它是 `read_file` 的入参，
 可直接照抄。旧形态 `- 名称: 简介 — 摘要` 要求模型自己把名称推成文件名，推错就读不到且无提示。
 
 介绍行带**正文首段摘要**（`MAX_MEMORY_SUMMARY_CHARS` = 80 字；frontmatter `summary` 可手控）：

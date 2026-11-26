@@ -6,9 +6,13 @@
 
 ## 8.1 实施状态
 
+> **2026-11-26 追加**：§3 / §4 里点名的 `build-in-docs` 目录与 `internal_docs` 模块**已删除**，
+> 宿主说明整份并入规则系统（`crates/common/build-in-rules/` → `<数据目录>/rules/` → 经 `<rules>` 下发）。
+> 顶层标签从 6 个降到 **5 个**（`<index>` 随之删除）。下面是当时的记录，读的时候按这条校正。
+
 | 项 | 本文设计 | 实际做的 | 为什么改 |
 |---|---|---|---|
-| 顶层标签数 | 6 | **6**（`<role>` / `<rules>` / `<memory>` / `<index>` / `<capabilities>` / `<env>`） | `<instructions>` 与 `DEFAULT_INSTRUCTIONS` 已整段删除 |
+| 顶层标签数 | 6 | 最初 6 个（含 `<index>`），**2026-11-26 起 5 个** | `<instructions>` 整段删除；`<index>` 随 docs 系统并入规则系统而删除 |
 | 内嵌文档份数 | 10 份 | **6 份** | 只写「内置技能 `coder-update-config` 盖不住」的那部分。配置地图、四档判定、记忆白名单三份与那份技能**逐字重复**，`instructionDedup` 门禁当场判红——正确修法是删重复，不是留两份 |
 | `MECHANISM_FACTS` 下沉落在哪一步 | P2 | **P1** | 它是最纯粹的「查一次就够」事实，与模板换骨架同一次改动就能做完；拖到 P2 只会让中间态多一份双写 |
 
@@ -185,24 +189,26 @@
 
 ## 4 · 释放机制：内嵌 + 落盘 + 漂移对齐
 
-新增一个模块（**计划名 `internal_docs`，落地时建在 `crates/app/src/` 下**；
-文档正文本身住在 **`crates/common/build-in-docs/`**，见 §4.1），职责三件事：
+新增一个模块（**计划名 `internal_docs`，落地时建在 `crates/app/src/` 下**；该模块与它配套的
+`build-in-docs` 目录**已于 2026-11-26 删除**，职责并入 `rules::host`），当时的职责三件事：
 
 ```
-1) 编译期内嵌：文档源在 crates/common/build-in-docs/，由 common crate 用
+1) 编译期内嵌：由 common crate 用
    #[derive(RustEmbed)] #[folder = "build-in-docs"] 内嵌（folder 相对 crate 根，
    与 app 内嵌 frontend/dist 同一手法：#[folder = "../../frontend/dist"]）。
+   现名 `#[folder = "build-in-rules"]`，同一手法不变。
 
 2) 每次启动整份覆盖：<数据目录>/docs/coder-*.md 无条件写入（无条件 = 不需要版本比较）；
    内嵌清单里已删的旧 coder-*.md 一并清掉。
    **不带 coder- 前缀的文件宿主永不读、永不写、永不删**——用户自己的文档与宿主产物共存于
    同一目录，靠前缀划界。详见 DESIGN-prompt-docs-format.md 的 §1.1–§1.2。
 
-3) 渲染 <index>：逐个读 coder-*.md 的 frontmatter description 生成索引行；
-   同目录下不带前缀的用户文档另起一组（有 description 就用，没有就标注按需自行判断）。
+3) 渲染索引：逐个读 coder-*.md 的 frontmatter description 生成索引行（当时是 `<index>` 段）。
+   **2026-11-26 起这一步整段删除**：这些文件现在是普通规则，`description` 由规则系统自己
+   渲染成介绍行，不再需要第二套索引。
 ```
 
-### 4.1 为什么文档源住 `crates/common/build-in-docs/`
+### 4.1 为什么宿主说明住 `crates/common/`（目录已改名 `build-in-rules/`）
 
 三条理由，都能从代码演示：
 
@@ -222,8 +228,9 @@
    与「改产品代码」在编译图上分开，也让将来「单独构建一份文档包」成为可能。
 
 **同名冲突的解决**：`<数据目录>/docs/` 与仓库根 `docs/`（给人读的设计文档）同名不同义。
-把 AI 说明书放 `crates/common/build-in-docs/` 之后，两者物理上也分开了，
-代码里只需要在 `internal_docs` 的模块文档第一句写清这条，不必再靠命名约定防混淆。
+把 AI 说明书放 `crates/common/build-in-rules/` 之后，两者物理上也分开了
+（2026-11-26 起连**运行期目录**都不再叫 `docs`：宿主说明落进 `<数据目录>/rules/`，
+与仓库根的 `docs/` 彻底没有同名问题）。
 
 ### 4.2 为什么不用仓库根 `docs/`
 
@@ -323,7 +330,7 @@ common 已经是「共享、零业务依赖」的位置，再加一个 crate 只
 | 2 | 能力清单归属 | **独立 `<capabilities>`** | 与 `<index>` 刻意分开：一个是「有哪些文档」（低频按需），一个是「有哪些能力」（每轮参与决策） |
 | 3 | 用户能否改 `docs/` | **只读**（权威 = 内嵌） | 覆盖写会抹掉用户标注，而静默改文档 = 静默改提示词 |
 | 4 | 下沉范围 | **按 P2→P3→P4 顺序推进**，每阶段跑一次真实任务冒烟；P4 的行为 A/B 若显示漏读率上升，把那一段写回 system 常驻 | 顺序本身就是分批验证，不需要先做「半下沉」这个额外决策点 |
-| 5 | 文档源放哪 | **`crates/common/build-in-docs/`** | 见 §4.1：避开 app 的 `rerun-if-changed` 重编范围，也不污染仓库根 `docs/` |
+| 5 | 宿主说明放哪 | **`crates/common/build-in-rules/`** | 见 §4.1：避开 app 的 `rerun-if-changed` 重编范围，也不污染仓库根 `docs/` |
 | 6 | 首部标记形态 | **YAML frontmatter，`description` 键**（与规则/记忆统一） | 三套载体同一形态 |
 | 7 | 释放目标目录名 | **`<数据目录>/docs/`** | 与仓库根 `docs/` 的歧义由 §4.1 的物理分离解决 |
 
@@ -340,7 +347,7 @@ common 已经是「共享、零业务依赖」的位置，再加一个 crate 只
 
 | 阶段 | 内容 | 回滚点 | 状态 |
 |---|---|---|---|
-| **P0** | `crates/common/build-in-docs/` 建目录 + `internal_docs` 模块（内嵌 / **启动整份覆盖 `coder-*`**）+ 写 `coder-*.md` | 删目录与模块；覆盖循环只碰 `coder-` 前缀 | 已完成 |
+| **P0** | 建目录 + 释放模块（内嵌 / **启动整份覆盖 `coder-*`**）+ 写 `coder-*.md` | 删目录与模块；覆盖循环只碰 `coder-` 前缀 | 已完成（2026-11-26 并入 `rules::host`） |
 | **P1** | 骨架换 XML，**内容一字不改**（纯格式层） | 模板回退常量 | 已完成 |
 | **P2** | `mechanism_facts` 下沉成 `coder-MECHANISM-*.md` | 常量写回模板 | 已并入 P1 |
 | **P3** | 规则介绍行下沉（`globs`/`description` 档进 `<index>`） | `render_for_prompt` 回退 | **未做，已判定不做** |

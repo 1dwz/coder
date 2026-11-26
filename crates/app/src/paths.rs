@@ -131,8 +131,14 @@ pub const PROJECT_CONFIG_DIR: &str = ".coder";
 
 /// 全局**规则**目录（`<数据目录>/rules`）。
 ///
-/// 与工作区规则（`<工作区>/.coder/rules/`）同一套 frontmatter 与同一套解析，只是层不同：
-/// 优先级 **内置 < 全局 < 工作区**，同名时工作区那份胜出（见 `rules::collect`）。
+/// 与工作区规则（`<工作区>/.coder/rules/`）同一套 frontmatter 与同一套解析，只是层不同。
+/// 这一个目录里住两层的分界只有文件名前缀：
+///
+/// - `coder-*`：**宿主层**，随版本发布、每次启动整份覆盖（源在 `crates/common/build-in-rules/`，
+///   见 `crate::rules::host`）。用户改它没用，下次启动就被盖回。
+/// - 其余：**用户全局层**，宿主永不写、永不删。
+///
+/// 优先级 **宿主 < 全局 < 工作区**，同名时更具体的那层胜出（见 `rules::collect`）。
 /// 用它放「这台机器上所有工作区都适用」的规则，避免每个项目各抄一份。
 pub fn rules_dir() -> PathBuf {
     data_dir().join("rules")
@@ -144,23 +150,6 @@ pub fn rules_dir() -> PathBuf {
 /// 本目录是**跨工作区**那一层（这台机器的通用事实与结论）。
 pub fn memory_dir() -> PathBuf {
     data_dir().join("memory")
-}
-
-/// 内置文档释放目录（`<数据目录>/docs`）。
-///
-/// # 里面有什么
-///
-/// - `coder-*.md`：宿主产物。**每次启动整份覆盖**（见 `crate::internal_docs::release`），
-///   内容随版本发布，用户改了下一次启动就被覆盖。
-/// - 其它 `.md`：用户自己的文档。宿主**永不读、永不写、永不删**——`coder-` 前缀是唯一划界。
-///
-/// # 为什么与仓库根的 `docs/` 同名却不是一回事
-///
-/// 仓库根的 `docs/` 是**给人读**的设计文档（`DESIGN-*.md` / `CONFIGURATION.md`），
-/// 内嵌会把它整份打进二进制（380 KB+），且改动会让门禁收据失效。
-/// 本目录装的是**给模型读**的说明书，源在 `crates/common/build-in-docs/`。
-pub fn docs_dir() -> PathBuf {
-    data_dir().join("docs")
 }
 
 /// 工作区路径归一：统一分隔符、去掉尾部斜杠、统一小写。

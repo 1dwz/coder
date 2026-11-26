@@ -128,11 +128,11 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         tracing::warn!("落盘内置默认预设失败（不影响运行）: {e:#}");
     }
 
-    // 内置文档释放到 `<数据目录>/docs/`：`coder-*` **每次启动整份覆盖**（与上面两条预设
+    // 宿主自带规则释放到 `<数据目录>/rules/`：`coder-*` **每次启动整份覆盖**（与上面两条预设
     // 播种相反——它们是宿主发布的提示词内容，按旧说明书干活比覆盖用户标注贵得多）。
-    // 不带 `coder-` 前缀的文件宿主永不读、永不写、永不删。失败只告警，不阻塞启动。
-    if let Err(e) = crate::internal_docs::release() {
-        tracing::warn!("释放内置文档失败（不影响运行）: {e:#}");
+    // 不带 `coder-` 前缀的文件宿主永不写、永不删。失败只告警，不阻塞启动。
+    if let Err(e) = crate::rules::host::release() {
+        tracing::warn!("释放宿主自带规则失败（不影响运行）: {e:#}");
     }
 
     // 全局共享带连接超时的 HTTP client（LLM 调用共用）

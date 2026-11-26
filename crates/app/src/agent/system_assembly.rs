@@ -74,10 +74,6 @@ pub(super) async fn render_system(
     let memory_items = crate::memory::collect(cwd);
     let memory = crate::rules::render_memory(&memory_items);
     let memory_root = crate::memory::root_dir(&memory_items);
-    let docs_index = crate::internal_docs::render_index(&crate::internal_docs::entries());
-    let docs_root = crate::paths::docs_dir()
-        .to_string_lossy()
-        .replace('\\', "/");
     let capabilities = capabilities_text(cwd, state, session, role_src).await;
     // 角色文件可能是用户写的模板片段（`{{ env }}` 之类）；内置角色是常量、不含模板语法，
     // 走同一个入口不会改变结果。
@@ -89,8 +85,6 @@ pub(super) async fn render_system(
         rules: &rules,
         memory: &memory,
         memory_root: &memory_root,
-        docs_index: &docs_index,
-        docs_root: &docs_root,
         capabilities: &capabilities,
         env: &env,
         cwd: &facts.cwd,

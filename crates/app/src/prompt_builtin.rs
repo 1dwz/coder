@@ -17,40 +17,34 @@
 pub const DEFAULT_ROLE: &str =
     "You are Coder, a local AI assistant directly authorized by the operator.";
 
-// 机制事实（`MECHANISM_FACTS` 常量已删除）住
-// `crates/common/build-in-docs/coder-MECHANISM-RULES.md` / `coder-MECHANISM-MEMORY.md`，
-// 由 `<index>` 列出、模型按需 `read_file` 读取。
-//
-// **为什么能沉**：那两段回答的是「宿主塞给你的规则与记忆长什么样」，只有真要改/读规则或
-// 记忆时才需要；常驻时它们是每轮都在的查表知识，越长越容易被当成当前任务的指令。
-//
-// **为什么护栏没跟着删**：记忆键白名单、条数上限与常量一致这两道守的是「文档说的与解析器
-// 实际读的必须一致」这个漂移风险，与载体是常量还是文件无关——它们现在指向内嵌文档，
-// 见 `prompt_builtin/tests.rs`。
+// 宿主自带的说明文档不再是「另一套机制」：它们是普通规则，源在
+// `crates/common/build-in-rules/`，由 `rules::host` 释放到 `<数据目录>/rules/`，
+// 再与其它规则一起经 `rules` 变量下发（2026-11-26 起 `<index>` 标签与 docs 系统整份删除）。
 
 /// system 编排模板（minijinja 语法）。
 ///
 /// 每个 `{{ … }}` 都是一个**独立变量**，取值见 [`crate::prompt_render::SystemVars`]。
 /// 空变量渲染成空串；整份结果去首尾空白。
 ///
-/// # 六个标签
+/// # 五个标签
 ///
 /// | 标签 | 装什么 | 频率 |
 /// |---|---|---|
 /// | `<role>` | 身份（可被项目/预设替换） | 每轮，必然 |
-/// | `<rules>` | AGENTS.md + `alwaysApply: true` 的正文 | 每轮，必然 |
+/// | `<rules>` | AGENTS.md + 宿主规则 + 全局规则 + 工作区规则（按各自档位） | 每轮，必然 |
 /// | `<memory>` | 记忆索引行（正文按需读；根路径进 `path` 属性） | 每轮，必然 |
-/// | `<index>` | 数据目录 `docs/` 的文档清单（一行一份） | 每轮，必然 |
 /// | `<capabilities>` | 技能 / lazy MCP / 命令清单 | 每轮，参与决策 |
 /// | `<env>` | 工作目录 / OS / 命令执行口径 / 模型事实 | 每轮，必然 |
 ///
-/// **加内容不许加标签，要加就加文件**（写进 `docs/`，让 `<index>` 列出来）。
+/// **加内容不许加标签，要加就加规则**（写进 `.coder/rules/` 或 `<数据目录>/rules/`）。
 /// 判据由 `prompt_builtin::tests::骨架标签集合固定` 守着。
 ///
-/// # `<index>` 与 `<capabilities>` 为什么分两个标签
+/// # 为什么没有「文档索引」标签
 ///
-/// 前者回答「有哪些**文档**可以读」（低频、按需），后者回答「有哪些**能力**能用」
-/// （每轮都要判断该不该加载）。混在一起会让两种动作失去区分度。
+/// 曾经有过 `<index>`：宿主说明是**另一套载体**（`<数据目录>/docs/` + 文档索引），需要单独
+/// 一段告诉模型「有哪些文档可读」。2026-11-26 起那套并进规则系统——规则的 `description`
+/// 就是触发条件，「只列介绍行、正文按需读」就是 `Description` 档。**两种载体做同一件事**
+/// 只会让人不知道该往哪写。
 ///
 /// # 属性与正文同源
 ///
@@ -71,10 +65,6 @@ pub const SYSTEM_TEMPLATE: &str = r#"<role source="{{ role_source }}">
 <memory scope="index" path="{{ memory_root }}">
 {{ memory }}
 </memory>
-
-<index path="{{ docs_root }}">
-{{ docs_index }}
-</index>
 
 <capabilities>
 {{ capabilities }}

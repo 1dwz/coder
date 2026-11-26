@@ -266,36 +266,52 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// 内置正文必须经 **system 模板**注入，不得再经规则层。
+/// 内置正文必须经 **system 模板**注入，不得再经规则层；宿主自带说明必须经**规则层**进场。
 ///
-/// # 载体的四次搬家（判据跟着走，护栏没删）
+/// # 载体的五次搬家（判据跟着走，护栏没删）
 ///
 /// 1. 早期：五份 `.md` 当规则注入；
 /// 2. 2026-11：`prompt_builtin` 的常量（行为契约 / 机制事实 / 角色）；
 /// 3. 2026-11-19：机制事实搬进 `crates/common/build-in-docs/coder-MECHANISM-*.md`（按需读）；
-/// 4. **2026-11-20**：行为契约连同 `<instructions>` 标签整段删除。
+/// 4. **2026-11-20**：行为契约连同 `<instructions>` 标签整段删除；
+/// 5. **2026-11-26**：`build-in-docs` + `<index>` 整份并入规则系统——宿主说明变成
+///    `<数据目录>/rules/coder-*.md` 里的**普通规则**，经 `<rules>` 的「宿主自带规则」块进场。
 ///
-/// 所以现在内置正文只剩**角色**一份。本用例断言两件事：
+/// 所以现在内置正文只剩**角色**一份住在代码里；宿主说明只以规则形态存在。本用例断言三件事：
 /// ① 角色仍在 system 里（经模板的 `role` 变量进场）；
-/// ② 机制事实的**载体**在 `<index>` 里被列出来（正文按需读是预期，不是丢失）。
+/// ② 宿主规则的**介绍行**在 `<rules>` 里（正文按需读是预期，不是丢失）；
+/// ③ docs 那套载体彻底没了（`<index>` 标签不得复活）。
 ///
-/// **反向对照**：把模板里的 `{{ role }}` 变量换成别的名字（渲染出空串），本用例即红。
+/// **反向对照**：把模板里的 `{{ role }}` 换成别的名字（渲染出空串），①即红；
+/// 把 `render_rule_block` 的宿主块删掉，②即红。
 #[test]
-fn 内置正文经模板进场而不经规则层() {
+fn 内置正文经模板进场而宿主说明经规则层() {
     let env = crate::prompt_render::env_text("D:/w", None);
-    let docs = crate::internal_docs::render_index(&[crate::internal_docs::DocEntry {
-        name: "coder-MECHANISM-RULES.md".into(),
-        bytes: 2165,
-        desc: "要改规则、判断规则为什么没生效时读。".into(),
-    }]);
-    let rules_text = crate::rules::render_for_prompt(&[], &[]);
-    let mut vars = crate::prompt_render::SystemVars::with_builtins(
+    let dir = std::env::temp_dir().join("coder-rules-host-via-rules");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_file = dir.join("coder-规则写在哪.md");
+    std::fs::write(
+        &host_file,
+        "---\ndescription: 要改规则时读。\n---\n\n正文不该每轮注入\n",
+    )
+    .unwrap();
+    let rules = vec![crate::rules::Rule {
+        name: "规则写在哪".into(),
+        description: "要改规则时读。".into(),
+        globs: Vec::new(),
+        always_apply: false,
+        source: host_file.to_string_lossy().to_string(),
+        body: "正文不该每轮注入\n".into(),
+        layer: crate::rules::RuleLayer::Host,
+    }];
+    let rules_text = crate::rules::render_for_prompt(&rules, &[]);
+    let vars = crate::prompt_render::SystemVars::with_builtins(
         crate::prompt_builtin::DEFAULT_ROLE,
         &rules_text,
         "",
         &env,
     );
-    vars.docs_index = &docs;
     let out = crate::prompt_render::render(crate::prompt_builtin::SYSTEM_TEMPLATE, &vars);
     // 内置正文现在只有角色一份（工程事实住内置技能，行为契约已删）。
     assert!(
@@ -306,14 +322,18 @@ fn 内置正文经模板进场而不经规则层() {
         !out.contains("<instructions>"),
         "`<instructions>` 标签已删除，不得再出现在 system 里: {out}"
     );
-    // 机制事实的载体现住 docs：正文不该在 system 里，但**必须**在 <index> 被列出来
     assert!(
-        !out.contains("alwaysApply"),
-        "机制事实正文不该再每轮注入（它已下沉为 docs 文件）: {out}"
+        !out.contains("<index"),
+        "`<index>` 标签随 docs 系统整份删除，不得复活: {out}"
+    );
+    // 宿主规则：正文按需读，但**介绍行必须在场**，否则模型不知道有这么一份
+    assert!(
+        out.contains("## 宿主自带规则") && out.contains("规则写在哪"),
+        "宿主规则的介绍行没进 `<rules>`——模型根本不知道有它们可读: {out}"
     );
     assert!(
-        out.contains("coder-MECHANISM-RULES.md"),
-        "机制事实的文档没有进 <index>——模型根本不知道有这么一份可读: {out}"
+        !out.contains("正文不该每轮注入"),
+        "只有 description 的规则不得每轮注入正文: {out}"
     );
     // 而无规则时规则变量本身为空：内置内容不得又跑回规则层
     assert_eq!(
@@ -321,6 +341,8 @@ fn 内置正文经模板进场而不经规则层() {
         "",
         "内置正文不得混入规则变量"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// frontmatter：`name` / `description` / `globs` / `alwaysApply` 生效与缺省值。

@@ -107,11 +107,12 @@ crates/app/src/
   tool_assembly.rs             工具集合装配（条件性追加 / 下发闸门）：编排层职责，
                                认识每个工具定义所在的模块；目录只管命名空间与 schema 缓存
   identity.rs                  主 agent 的 .coder/system.md / append_system.md 读取
-  internal_docs.rs             内置文档的无损释放：`crates/common/build-in-docs/coder-*.md`
-                               → `<数据目录>/docs/`，覆盖式、只碰 `coder-` 前缀
   builtin_skills.rs            内置技能（`coder-update-config`）的落盘与不覆盖语义
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
-  rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引
+  rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
+                               宿主自带说明也在这一层：`rules/host/` 把
+                               `crates/common/build-in-rules/coder-*.md` 释放到
+                               `<数据目录>/rules/`，覆盖式、只碰 `coder-` 前缀
   memory.rs                    记忆库：跨会话的事实缓存，两层（工作区 `.coder/memory/` / 全局）
   skills.rs                    技能（三层：工作区 .coder/skills / .pi/skills / 全局）
   mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）

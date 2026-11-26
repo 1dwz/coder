@@ -4319,9 +4319,9 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
         "db-agent-system-override-data",
     ));
     let (state, _data) = crate::test_support::state("agent-system-override-state");
-    // 与生产同构：`bootstrap` 启动时会释放内置文档，测试态不跑 bootstrap，只能自己补一次。
-    // 不补的话 `<index>` 恒为空——模型就永远不知道机制事实文档存在。
-    crate::internal_docs::release().expect("释放内置文档应成功");
+    // 与生产同构：`bootstrap` 启动时会释放宿主自带规则，测试态不跑 bootstrap，只能自己补一次。
+    // 不补的话宿主那批规则不在 `<rules>` 清单里——模型就永远不知道有它们可读。
+    crate::rules::host::release().expect("释放宿主自带规则应成功");
 
     // 没有项目文件 → 内置角色
     let builtin = build_system_text(&db, &state, &cwd, None, None, &[]).await;
@@ -4338,7 +4338,7 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
     let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
     assert!(got.contains("SYSTEM_OVERRIDE_MARKER"), "{got}");
     // ② 只是角色被换了：规则层仍在（`<instructions>` 已随内置契约整段删除，
-    //    机制事实已下沉为 docs，不经 <index> 就不该在 system 里）。
+    //    宿主说明已并入规则层，仍经 `<rules>` 下发）。
     assert!(
         got.contains("<rules"),
         "覆盖角色不得连带删掉规则层——它不在角色变量里: {got}"
@@ -4347,15 +4347,16 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
         !got.contains("<instructions>"),
         "`<instructions>` 标签已删除，不得再出现在 system 里: {got}"
     );
-    // 机制事实的正文**不该**在 system 里（2026-11 下沉），但它的文档必须被 <index> 列出来
-    // 锚点取正文里的一整句而非 `alwaysApply`：后者会出现在索引的 Hit 行里（那是索引，不是正文）。
+    // 宿主说明的正文**不该**在 system 里（带 `description` 就只留介绍行），
+    // 但它的**介绍行必须在 `<rules>` 里**——否则模型根本不知道有这份可读。
+    // 锚点取正文里的一整句而非 `alwaysApply`：后者会出现在规则清单的档位标注里（那是清单，不是正文）。
     assert!(
         !got.contains("正文原样进入提示词"),
         "机制事实正文不该再每轮注入: {got}"
     );
     assert!(
-        got.contains("coder-MECHANISM-RULES.md"),
-        "机制事实文档没有进 <index>——模型不知道它能读: {got}"
+        got.contains("## 宿主自带规则") && got.contains("coder-INDEX.md"),
+        "宿主规则没有进 `<rules>` 清单——模型不知道它能读: {got}"
     );
     // ③ 追加段在最后
     assert!(got.contains("APPEND_MARKER"), "{got}");
@@ -4486,9 +4487,9 @@ async fn 超长指令原样进入最终system() {
         );
     }
     // ③ 内置段仍在（长度不会把某一段整个排掉）
-    //    机制事实已下沉为 docs（不经 <index> 就不该在 system 里），内置行为契约也已
-    //    随 `<instructions>` 整段删除，所以这里检查的是 `<env>` 与 `<index>` 两个必在场标签。
-    for kept in ["<env cwd=", "<index path="] {
+    //    内置行为契约已随 `<instructions>` 整段删除、docs 索引段也随 `<index>` 整段删除，
+    //    所以这里检查的是 `<rules>` 与 `<env>` 两个必在场标签。
+    for kept in ["<rules scope=", "<env cwd="] {
         assert!(got.contains(kept), "内置段「{kept}」不得因长度消失");
     }
     let _ = std::fs::remove_dir_all(&ws);

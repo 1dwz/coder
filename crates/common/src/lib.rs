@@ -1,25 +1,25 @@
-//! coder 共享类型：内置工具定义与执行结果、内置文档资源。
+//! coder 共享类型：内置工具定义与执行结果、宿主自带规则资源。
 
 use serde::{Deserialize, Serialize};
 
-/// 内置文档（`build-in-docs/coder-*.md`）的编译期内嵌资源。
+/// 宿主自带规则（`build-in-rules/*.md`）的编译期内嵌资源。
 ///
 /// # 为什么住 common 而不是 app
 ///
-/// `crates/app/build.rs` 对 `git ls-files`（在 `crates/app` 子目录下跑）输出的**每个已跟踪
-/// 文件**都发了 `rerun-if-changed`。文档若住 app 内，改一份 md 就会让整个 app crate 重编
-/// ——而 app 是最大的那个 crate，这批文档还会继续长大。住 common 只重编 common。
+/// `crates/app/build.rs` 对 `git ls-files`（在 `crates/app` 子目录下执行）输出的**每个已跟踪
+/// 文件**都发了 `rerun-if-changed`。规则若住 app 内，改一份 md 就会让整个 app crate 重编
+/// ——而 app 是最大的那个 crate。住 common 只重编 common。
 ///
 /// # 读者
 ///
-/// [`crate::EmbeddedDocs`] 只被 `crates/app/src/internal_docs.rs` 消费：启动时把它们整份
-/// 覆盖写到 `<数据目录>/docs/coder-*.md`，再把首部 frontmatter 的 `description` 渲染成
-/// system 的 `<index>` 段（与规则、记忆同一套 frontmatter 语法）。
+/// 只被 `crates/app/src/rules/host.rs` 消费：启动时把它们整份覆盖写到
+/// `<数据目录>/rules/coder-*.md`，随后由**规则系统本身**按普通规则载入（同一套
+/// frontmatter 四键、同一套四档生效方式）。这里不再有第二套「文档 + 索引」机制。
 ///
-/// **不是给用户改的**：`coder-` 前缀是宿主所有权标记，用户自己的文档放在同一目录但不带前缀。
+/// **不是给用户改的**：`coder-` 前缀是宿主所有权标记，用户自己的规则放在同一目录但不带前缀。
 #[derive(rust_embed::RustEmbed)]
-#[folder = "build-in-docs"]
-pub struct EmbeddedDocs;
+#[folder = "build-in-rules"]
+pub struct EmbeddedRules;
 
 /// 单个工具的定义
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -92,15 +92,18 @@ const RULE_FILES = readdirSync(RULES_DIR, { withFileTypes: true })
   .sort()
 
 /**
- * 内嵌文档也是内置语料。
+ * 宿主自带规则也是内置语料。
  *
- * 机制事实（规则四档 / 记忆上限与静默驱逐）2026-11 已从 `prompt_builtin::MECHANISM_FACTS`
- * 下沉成 `crates/common/build-in-docs/coder-*.md`（启动释放到 `<数据目录>/docs/`，system 里只留
- * `<index>` 清单）。它们不再每轮注入，但内容仍是模型按需读到的权威说明，与规则/AGENTS
- * 逐句重复同样会把「改一处漏一处」放进来。动态收集而非手写：新增一份文档忘登记就是静默失保护。
+ * 机制说明（规则四档 / 记忆上限与静默驱逐 / 任务推进 / 本机边界）现在住
+ * `crates/common/build-in-rules/coder-*.md`——它们是**普通规则**，启动释放到
+ * `<数据目录>/rules/`，带 `description` 就只留介绍行（2026-11-26 由 `build-in-docs` +
+ * `<index>` 并入）。它们不每轮注入，但正文仍是模型按需读到的权威说明，与规则 / `AGENTS.md`
+ * 逐句重复同样会把「改一处漏一处」放进来。动态收集而非手写：新增一份忘登记就是静默失保护。
  */
-const DOCS_DIR = fileURLToPath(new URL('../../crates/common/build-in-docs', import.meta.url))
-const DOC_FILES = readdirSync(DOCS_DIR, { withFileTypes: true })
+const HOST_RULES_DIR = fileURLToPath(
+  new URL('../../crates/common/build-in-rules', import.meta.url),
+)
+const HOST_RULE_FILES = readdirSync(HOST_RULES_DIR, { withFileTypes: true })
   .filter((e) => e.isFile() && e.name.endsWith('.md'))
   .map((e) => e.name)
   .sort()
@@ -114,7 +117,10 @@ const CARRIERS = [
   ['read_file.description', read('crates/app/src/tools/fs/mod.rs')],
   ['search_code.description', read('crates/app/src/tools/search.rs')],
   ...RULE_FILES.map((name) => [`.coder/rules/${name}`, read(`.coder/rules/${name}`)]),
-  ...DOC_FILES.map((name) => [`crates/common/build-in-docs/${name}`, read(`crates/common/build-in-docs/${name}`)]),
+  ...HOST_RULE_FILES.map((name) => [
+    `crates/common/build-in-rules/${name}`,
+    read(`crates/common/build-in-rules/${name}`),
+  ]),
 ]
 
 /** 从规则文件的 frontmatter 里读 `alwaysApply`（缺省 false，与 rules::Rule::apply 一致）。 */

@@ -197,11 +197,11 @@ pub(crate) struct RulesQuery {
     pub(crate) session_id: String,
 }
 
-/// 规则列表（AGENTS.md + 全局层 + 工作区层）：名称、介绍、生效档位、globs、层、来源、
-/// 字节数与正文预览。
+/// 规则列表（AGENTS.md + 宿主层 + 全局层 + 工作区层）：名称、介绍、生效档位、globs、层、
+/// 来源、字节数与正文预览。
 ///
-/// 内置规则不在响应里：它们是代码常量（`prompt_builtin`），既不可被用户修改，也不需要
-/// 「按路径读取」——它们已经全量在 system 里。
+/// 宿主层的 `coder-*` 也在响应里、`layer` 报「宿主」：它们是本次重构后的**普通规则**，
+/// 不是另一套载体。用户想在设置页看见「哪些是随版本来的、哪些是自己写的」，这个字段就是判据。
 pub(super) async fn list_rules(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<RulesQuery>,

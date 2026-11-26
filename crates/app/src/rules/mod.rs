@@ -20,20 +20,20 @@
 //! # 来源与层叠
 //!
 //! 1. 工作区根 `AGENTS.md`（社区通用约定文件）——**恒全量**，不解析 frontmatter；
-//! 2. 内置规则正文（[`crate::prompt_builtin`] 里的四个常量，随版本发布、不可被工作区修改）；
-//! 3. 全局层 `<数据目录>/rules/`（[`crate::paths::rules_dir`]）；
-//! 4. 工作区层 `<工作区>/.coder/rules/`。
+//! 2. 宿主层 `<数据目录>/rules/coder-*`（`rules::host` 每次启动整份释放）；
+//! 3. 全局层 `<数据目录>/rules/` 的其余文件（这台机器上所有工作区共用）；
+//! 4. 工作区层 `<工作区>/.coder/rules/` 与子目录 `AGENTS.md`。
 //!
-//! 层叠 **全局 < 工作区**，同名时更具体的一层胜出（见 [`render_for_prompt`]）。
+//! 层叠 **宿主 < 全局 < 工作区**，同名时更具体的一层胜出（见 [`render_for_prompt`]）。
 //! 两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
 //!
-//! # 内置规则为什么不是文件
+//! # 为什么宿主说明也是规则（2026-11-26 起重构）
 //!
-//! 它曾经是 `crates/app/resources/rules/*.md`（`include_str!` 内嵌 + frontmatter 分档 +
-//! 启动时落盘副本 + `GET /api/rules` 的 `builtin` 字段）。文件形态没换来任何可配置性
-//! ——这些正文本来就随版本发布、不可被用户修改——却让「改一句文案」牵动 frontmatter 解析、
-//! 落盘、API 字段、设置页展示四个地方。现在它们是 [`crate::prompt_builtin`] 里的常量，
-//! 由同一份 system 模板注入；工具专属的要求则下沉到各工具的 `description`。
+//! 它曾经是**另一套机制**：`crates/common/build-in-docs/*.md` → 启动释放到
+//! `<数据目录>/docs/` → 扫描成 `<index>` 段。那套机制要单独实现「清单 + 体积 + 触发条件」
+//! 的渲染、单独的 API 与测试，而它做的每一件事规则系统都已经在做（frontmatter 的
+//! `description` 就是触发条件，「只列介绍行、正文按需 `read_file`」就是 `Description` 档）。
+//! 合并后只维护一个载体：**要加一份宿主说明 = 往 `build-in-rules/` 放一个 `.md`**。
 //!
 //! 只认 `*.md`（Cursor 只认 `.mdc`，纯 markdown 走 `AGENTS.md`；本仓的统一扩展名是 `.md`）。
 //! 子目录会被递归收集（与 Cursor 允许 `frontend/components.mdc` 同口径），深度上限
@@ -48,6 +48,9 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+
+/// 宿主自带规则的释放：`crates/common/build-in-rules/coder-*.md` → `<数据目录>/rules/`。
+pub mod host;
 
 /// 工作区根级 agent 指令约定文件
 pub const AGENTS_FILE: &str = "AGENTS.md";
@@ -89,11 +92,13 @@ impl RuleApply {
 
 /// 规则所属的**层**。声明顺序即优先级（越靠前越泛，后者覆盖前者）。
 ///
-/// 内置规则不在这个枚举里：它们的正文是代码常量（[`crate::prompt_builtin`]），
-/// 不参与层叠、也不会和用户规则同名冲突。
+/// 宿主层（`coder-*`）与全局层住在同一个目录，但宿主层先载入：用户在全局目录里放一份
+/// 同名文件即可覆盖宿主的说法，不必去动内嵌资源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RuleLayer {
-    /// 全局：`<数据目录>/rules/`，这台机器上所有工作区共用。
+    /// 宿主：`<数据目录>/rules/coder-*`，随版本发布、每次启动整份覆盖。
+    Host,
+    /// 全局：`<数据目录>/rules/` 的其余文件，这台机器上所有工作区共用。
     Global,
     /// 项目级：`AGENTS.md`、`<工作区>/.coder/rules/`。
     Project,
@@ -103,6 +108,7 @@ impl RuleLayer {
     /// 对外字段值与提示词小标题用的标签。
     pub fn label(self) -> &'static str {
         match self {
+            RuleLayer::Host => "宿主",
             RuleLayer::Global => "全局",
             RuleLayer::Project => "工作区",
         }
@@ -160,7 +166,7 @@ impl Rule {
     }
 }
 
-/// 收集自定义规则：根 `AGENTS.md` + 全局层 + 工作区层（每层按相对路径排序）。
+/// 收集自定义规则：根 `AGENTS.md` + 宿主层 + 全局层 + 工作区层（每层按相对路径排序）。
 /// 任何一步失败都跳过（warn），保证 agent 循环不因规则问题中断。
 pub fn collect(cwd: &str) -> Vec<Rule> {
     let mut out: Vec<Rule> = Vec::new();
@@ -176,9 +182,13 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
         out.push(rule);
     }
 
-    // 2) 全局规则 `<数据目录>/rules/`（先读：工作区同名的那份覆盖它）
-    read_rule_dir(&crate::paths::rules_dir(), RuleLayer::Global, &mut out);
-    // 3) 工作区 `.coder/rules/`（最高优先：同名覆盖全局那条）
+    // 2) `<数据目录>/rules/` 一个目录装两层：`coder-*` 是宿主层（先载入、最易被覆盖），
+    //    其余是用户自己的全局规则。分两遍读同一个目录而不是分两个目录：宿主与用户共处
+    //    一处，用户想改宿主的说法只要放一份同名文件，不必知道内嵌资源存在。
+    let dir = crate::paths::rules_dir();
+    read_rule_dir(&dir, RuleLayer::Host, &mut out);
+    read_rule_dir(&dir, RuleLayer::Global, &mut out);
+    // 3) 工作区 `.coder/rules/`（最高优先：同名覆盖前面所有层）
     read_rule_dir(
         &root.join(".coder").join("rules"),
         RuleLayer::Project,
@@ -187,12 +197,25 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
     if !out.is_empty() {
         let bytes: usize = out.iter().map(|r| r.body.len()).sum();
         tracing::info!(
-            "已载入 {} 条规则（AGENTS.md / 全局 / 工作区，共 {} 字节）",
+            "已载入 {} 条规则（AGENTS.md / 宿主 / 全局 / 工作区，共 {} 字节）",
             out.len(),
             bytes
         );
     }
     out
+}
+
+/// 某一层该收哪些文件。
+///
+/// 宿主层与全局层是**同一个目录的两次扫描**，只有这条判据能把它们分开：
+/// 前缀归宿主、其余归用户。它与 `rules::host::is_host_rule` 是同一个事实，直接复用
+/// ——各写一份的漂移形态是「释放到 A 判据、载入到 B 判据」，表现为文件落了盘却永远不生效。
+fn belongs_to(name: &str, layer: RuleLayer) -> bool {
+    match layer {
+        RuleLayer::Host => host::is_host_rule(name),
+        RuleLayer::Global => !host::is_host_rule(name),
+        RuleLayer::Project => true,
+    }
 }
 
 /// 递归收集一个**自定义规则层**目录（按相对路径排序；跳过隐藏项与非 `*.md`），
@@ -201,9 +224,6 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
 /// **同名跨层覆盖**：本层规则与已在场的低层规则同名时**替换那一条**（位置留在原处），
 /// 而不是并列追加——两条同名规则同时注入就是让模型自己挑，用户改了上面那份却发现
 /// 下面那份还在生效。位置留在原处是有意的：规则清单的顺序表达层级，不因一次覆盖而抖动。
-///
-/// 内置规则不经本函数（[`collect`] 不含内置）：「自定义覆盖内置」发生在渲染期，
-/// 见 [`render_for_prompt`]。
 fn read_rule_dir(dir: &Path, layer: RuleLayer, out: &mut Vec<Rule>) {
     let mut files: Vec<PathBuf> = Vec::new();
     walk_rule_files(dir, 0, &mut files);
@@ -213,6 +233,9 @@ fn read_rule_dir(dir: &Path, layer: RuleLayer, out: &mut Vec<Rule>) {
         let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
+        if !belongs_to(&name, layer) {
+            continue;
+        }
         let Some(rule) = read_rule(&p, &name, false, layer) else {
             continue;
         };
@@ -354,18 +377,16 @@ fn first_line(body: &str) -> String {
     crate::text::truncate_chars(line, MAX_RULE_DESC_CHARS)
 }
 
-/// 渲染 system 的**规则部分**：`AGENTS.md` 全文 → 全局规则 → 工作区规则。
-///
-/// 内置规则不在这里：它们的正文是 [`crate::prompt_builtin`] 里的常量，由
-/// [`crate::prompt_render::render`] 作为独立变量（`rules` 之外）注入 system 模板。
-/// 这条分工是「同一段正文只有一处」的落地——内置正文不再参与规则层叠，也就没有
-/// 「同名覆盖内置」这条特例。
+/// 渲染 system 的**规则部分**：`AGENTS.md` 全文 → 宿主规则 → 全局规则 → 工作区规则。
 ///
 /// `touched` 是本轮「上下文里的文件」（相对工作区、正斜杠），用于 `globs` 判定；
 /// 传空切片等于「没有文件在上下文里」，`Glob` 档规则退化为只列介绍行。
 ///
 /// 每层**先列全部介绍行**（名称 + 档位 + 描述 + 路径 + globs），再把该给正文的附上——
 /// 未展开的规则模型可用 `read_file` 按路径读全文。
+///
+/// **宿主层的自指要说明**：`coder-*` 的介绍行里写的是它自己的绝对路径，不解释一句
+/// 「磁盘上那份是副本、改了会被覆盖」的话，第一个失望的用户就是模型自己。
 pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
     let mut out = String::new();
 
@@ -378,10 +399,22 @@ pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
         }
     }
 
-    // 2) 自定义规则：**全局层与工作区层各自成块**（块名即层名），顺序表达层级——
-    //    全局是这台机器的通用约定，工作区是本项目的细则；越靠后越具体、同名时越优先。
+    // 2) 三层自定义规则：**各自成块**（块名即层名），顺序表达层级——宿主随版本发布、
+    //    全局是本机通用约定、工作区是本项目细则；越靠后越具体、同名时越优先。
     //
     // 排除 AGENTS.md：它已在上面成块，再进这里会重复注入一份。
+    let host_rules: Vec<&Rule> = rules
+        .iter()
+        .filter(|r| r.layer == RuleLayer::Host)
+        .collect();
+    render_rule_block(
+        &mut out,
+        "## 宿主自带规则",
+        "随程序版本发布，每次启动整份覆盖（磁盘上的 `coder-*.md` 是副本，改了会被盖回）。\
+         未展开正文的用 read_file 按给出的路径读取全文：",
+        &host_rules,
+        touched,
+    );
     let global: Vec<&Rule> = rules
         .iter()
         .filter(|r| r.layer == RuleLayer::Global)
@@ -511,13 +544,21 @@ fn display_path(source: &str) -> String {
     source.replace('\\', "/")
 }
 
-/// 规则来源的展示路径：归一为正斜杠后，从 `/.coder/` 起截取（如 `.coder/rules/a.md`）。
+/// 规则来源的展示路径：数据目录里的规则显示成 `rules/<名>`（那正是模型该 `read_file` 的
+/// 相对入口），工作区规则归一为正斜杠后从 `/.coder/` 起截取（如 `.coder/rules/a.md`）。
+///
+/// 为什么不一律给绝对路径：绝对路径带用户名与盘符，既长又会在换机器时变；
+/// 而 `<数据目录>/rules/` 这个前缀在所有规则里都一样长，逐条重复纯属浪费。
 fn rel_source(source: &str) -> String {
     let norm = display_path(source);
-    match norm.find("/.coder/") {
-        Some(i) => norm[i + 1..].to_string(),
-        None => norm,
+    if let Some(i) = norm.find("/.coder/") {
+        return norm[i + 1..].to_string();
     }
+    let root = display_path(&crate::paths::rules_dir().to_string_lossy());
+    if let Some(rest) = norm.strip_prefix(&format!("{root}/")) {
+        return format!("rules/{rest}");
+    }
+    norm
 }
 
 /// 工作区根目录清单的条数上限（防超大目录撑爆上下文段）。

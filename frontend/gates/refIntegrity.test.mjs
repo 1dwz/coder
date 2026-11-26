@@ -344,6 +344,25 @@ const MODULE_SYMBOL =
 const HISTORICAL = /已不存在|已删除|已移除|已删|旧称|不再|已废弃|曾(?:经)?|原名|旧名|找它们|已一并|旧实现/
 
 /**
+ * 设计稿里的**待实现符号**：文档描述「将来会有这个常量 / 表 / 列」，源码里当然找不到。
+ *
+ * 为什么需要这条白名单（2026-11-26 实测）：`docs/DESIGN-db-upgrade.md` 与
+ * `.coder/rules/数据库升级.md` 里的 `MIN_MIGRATABLE_VERSION` / `MAX_MIGRATION_STEPS`
+ * 是**尚未落地的契约**，门禁判红。可选修法只有三条：
+ *   ① 把它们写成「已删除」式的历史声明 —— **语义是错的**（它们不是历史，是待建）；
+ *   ② 删掉符号只留描述 —— 精度丢失，契约就没法被逐字实现；
+ *   ③ 白名单 —— 只有这一条不骗人。
+ *
+ * 维护约定：**迁移链落地时把这两行删掉**（那时它们真在源码里，白名单只会掩盖漂移）。
+ * 不许把关禁判据放宽成「`from` 前缀的常量一律放行」：那会让 `MAX_MIGRATION_STEPS`
+ * 改名后仍然全绿，而白名单是一次性、可追责的。
+ */
+const NOT_YET_IMPLEMENTED = new Set([
+  'MIN_MIGRATABLE_VERSION',
+  'MAX_MIGRATION_STEPS',
+])
+
+/**
  * 环境变量名与**非代码符号**的白名单。
  *
  * 为什么需要：`TAVILY_API_KEYS` / `GIT_INDEX_FILE` / `FIXME` / `MISSING` 这类全大写串
@@ -544,6 +563,7 @@ register('② 记忆/规则/docs 里的代码符号在源码里找得到（历�
         const name = m[1].replace(/\(\)$/, '')
         if (name.length < 5) continue
         if (NON_CODE_UPPER.has(name)) continue // 环境变量 / 脚本文案，不是本仓符号
+        if (NOT_YET_IMPLEMENTED.has(name)) continue // 设计稿里的待实现符号（见下）
         if (!hasSymbol(name)) bad.push(`${path.basename(f)}:${idx + 1}  →  ${m[1]}`)
       }
 

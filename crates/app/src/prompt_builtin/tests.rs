@@ -2,9 +2,9 @@ use super::*;
 
 /// 常量清单：改文案时这张表就是「哪些正文随版本发布」的唯一出处。
 ///
-/// `MECHANISM_FACTS` 已不在表里（2026-11 下沉）：规则与记忆的机制事实搬进了
-/// `crates/common/build-in-docs/coder-MECHANISM-RULES.md` / `-MEMORY.md`，
-/// 由 `<index>` 列出、模型按需读。守它的两道护栏（键白名单、条数上限）跟着搬到文件，
+/// `MECHANISM_FACTS` 已不在表里（2026-11 下沉，2026-11-26 又并入规则系统）：
+/// 规则与记忆的机制说明现在是 `crates/common/build-in-rules/coder-*.md` 里的**普通规则**，
+/// 带 `description` 就只留一行介绍、正文按需读。守它的两道护栏（键白名单、条数上限）
 /// 见 `prompt_builtin/tests.rs` 的 `记忆元数据事实与解析器一致` / `记忆条数上限事实与常量一致`。
 fn all() -> Vec<(&'static str, &'static str)> {
     vec![("DEFAULT_ROLE", DEFAULT_ROLE)]
@@ -39,8 +39,7 @@ fn 模板引用全部变量() {
         "role_source",
         "rules",
         "memory",
-        "docs_index",
-        "docs_root",
+        "memory_root",
         "capabilities",
         "env",
         "cwd",
@@ -65,11 +64,12 @@ fn 模板引用全部变量() {
 ///
 /// 反向对照（已实测）：往模板里加一行 `<notes>…</notes>`，本用例精确点名 `notes`。
 ///
-/// 2026-11-20 起 `<instructions>` 已从集合中移除（它承载的内置契约整段删除）。本用例同时
-/// 守着「不许把它加回来」：加回去就多一个未登记标签，当场点名。
+/// 2026-11-20 起 `<instructions>` 已从集合中移除（它承载的内置契约整段删除）；
+/// 2026-11-26 起 `<index>` 也移除了（宿主说明并入规则系统，不再有文档索引段）。
+/// 本用例同时守着「不许把它们加回来」：加回去就多一个未登记标签，当场点名。
 #[test]
 fn 骨架标签集合固定() {
-    const ALLOWED: [&str; 6] = ["role", "rules", "memory", "index", "capabilities", "env"];
+    const ALLOWED: [&str; 5] = ["role", "rules", "memory", "capabilities", "env"];
     let mut seen: Vec<String> = Vec::new();
     let mut rest = SYSTEM_TEMPLATE;
     while let Some(i) = rest.find('<') {
@@ -96,8 +96,8 @@ fn 骨架标签集合固定() {
         .collect();
     assert!(
         extra.is_empty(),
-        "模板里出现了未登记的标签 {extra:?}：加内容应当写成 docs 文件、由 <index> 列出来，\
-         而不是新增一个标签。当前标签集合：{seen:?}"
+        "模板里出现了未登记的标签 {extra:?}：加内容应当写成规则文件（`.coder/rules/` 或\
+         `<数据目录>/rules/`），而不是新增一个标签。当前标签集合：{seen:?}"
     );
     let missing: Vec<&str> = ALLOWED
         .iter()

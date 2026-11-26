@@ -38,8 +38,6 @@ mod hot_reload;
 /// HTTP 响应构造与错误出口（与路由表无关）：`auth` 与 `routes` 共用，避免两者成环。
 mod http_respond;
 mod identity;
-/// 内置文档释放（`crates/common/build-in-docs/coder-*.md` → `<数据目录>/docs/`）。
-mod internal_docs;
 mod llm;
 mod logging;
 mod mcp;

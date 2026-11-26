@@ -18,12 +18,11 @@
                  └───────────────────────────────────────┘
    identity.rs ─── 角色来源四级（命中即停）
                   .coder/system.md > .pi/system.md > 选中预设 > 内置
-   rules.rs   ─── AGENTS.md + .coder/rules/ + 全局规则（按 frontmatter 四档判定）
-   memory.rs  ─── 记忆索引行（与 internal_docs 索引同形：文件名 + 体积 + 触发条件；正文不进提示词）
-   internal_docs.rs ── 内置文档索引行（取 frontmatter 的 `description`；正文按需 read_file）
+   rules.rs   ─── AGENTS.md + .coder/rules/ + <数据目录>/rules/（宿主 coder-* 与用户全局，按四档判定）
+   memory.rs  ─── 记忆索引行（文件名 + 体积 + 触发条件；正文不进提示词）
    prompt_render::env_text ── cwd / OS / 本轮模型
         ↓
-   SYSTEM_TEMPLATE（minijinja，六个标签）→ render() → system 全文
+   SYSTEM_TEMPLATE（minijinja，五个标签）→ render() → system 全文
 
                  ┌─ 预设（选中才生效）─────────────────────┐
    <数据目录>/Models/<id>/system.md   → 只提供 role          │
@@ -136,7 +135,8 @@ SYSTEM_TEMPLATE        编排模板（六个标签）
 **单个工具的使用规则不在这些常量里**，而在该工具的 `description`——它随请求 `tools` 字段
 原生下发，是模型最可靠的可见面。同一句要求只能住一处：行为要求进 `AGENTS.md` / `.coder/rules/`，
 单工具专属进该工具 `description`，客观事实进 `builtin_skills::BODY`（规则/记忆机制进
-`crates/common/build-in-docs/coder-MECHANISM-*.md`，按需 `read_file`），
+`crates/common/build-in-rules/coder-*.md`，释放到 `<数据目录>/rules/` 后被当作普通规则，
+按需 `read_file`），
 跨工具**调用形状**（同轮批量 / 真依赖分步 / 专用工具优先）进工作区规则
 `.coder/rules/工具调用纪律.md`——它随项目走，不是每个 agent 都必须一样。
 
@@ -194,12 +194,13 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 | **常驻** | 不告诉它，它会**误用已注入的内容** | `DEFAULT_ROLE` / `env` / `rules`（`AGENTS.md` + alwaysApply 规则） | 每轮 |
 | **预设** | 换掉它只是「换一个人来干」，不是「少说一句」 | `Models/<id>/system.md`（只替换 `role`） | 该会话绑定时 |
 | **按需技能** | 不告诉它，它只是**多查一次** | `builtin_skills::BODY`（`coder-update-config`） | 模型 `use_skill` 时 |
-| **按需文档** | 同上，且正文只对特定任务有用 | `<数据目录>/docs/coder-*.md` | 模型 `read_file` 时 |
+| **按需规则** | 同上，且正文只对特定任务有用 | `<数据目录>/rules/coder-*.md`（宿主自带，带 `description`） | 模型 `read_file` 时 |
 
 这条线的由来（2026-11-19 修正）：`MECHANISM_FACTS` **已整份删除**——它原先按「规则与记忆怎么工作」
 每轮都在，理由是只给一堆索引行、不给判据，模型会把它们当背景噪音。但实测这一千多字符
-**不是每轮都需要**，于是下沉成 `coder-MECHANISM-RULES.md` / `coder-MECHANISM-MEMORY.md`，
-system 里只留 `<index>` 的一行目录。判据不变：**不告诉它就会误用的，才常驻**。
+**不是每轮都需要**，于是下沉成独立的说明文件；2026-11-26 起这些文件并入规则系统
+（`crates/common/build-in-rules/` → `<数据目录>/rules/`），system 里只留规则介绍行。
+判据不变：**不告诉它就会误用的，才常驻**。
 而「数据目录在哪、端口多少、改完何时生效」属于**查一次就够**，搬进技能——它不改变行为，
 只影响会不会多调一次工具。
 

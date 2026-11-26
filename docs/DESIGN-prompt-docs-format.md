@@ -1,9 +1,14 @@
 # 释放文档：物理布局与格式规范
 
-> **时效定位**：**现状描述**。§1.1 / §1.2 / §3 的格式契约就是当前实现；
-> §1 的目录树与 §2 的 `<index>` 样例按**实际释放的六份**给出（曾经规划过 10 份，
-> 其余四份与内置技能 `coder-update-config` 逐字重复，见
-> `DESIGN-prompt-modularization.md` §8.1）。
+> **时效定位**：**历史记录（2026-11-26 起已不再落地）**。
+> 本文描述的 `crates/common/build-in-docs/` + `<数据目录>/docs/` + `<index>` 三段链路
+> **整份删除**，宿主说明并入规则系统：源在 `crates/common/build-in-rules/`，启动释放到
+> `<数据目录>/rules/coder-*.md`，由 `rules::collect` 当**普通规则**载入（`description` 就是
+> 触发条件，`Description` 档就是「只列介绍行、正文按需读」）。现行口径见
+> `.coder/rules/系统指令构建.md` 与 `docs/DESIGN-system-instruction.md`。
+>
+> 保留本文的理由只有一条：`coder-` 前缀划界、启动整份覆盖、frontmatter `description`
+> 这三条纪律**原样继承**下来了，写成什么样、为什么这么写的推理在这里。
 
 ---
 

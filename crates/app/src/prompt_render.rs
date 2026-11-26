@@ -1,4 +1,4 @@
-//! system 装配：用 minijinja 把**角色 / 规则 / 记忆 / 文档索引 / 能力清单 / 环境**编排成 system 全文。
+//! system 装配：用 minijinja 把**角色 / 规则 / 记忆 / 能力清单 / 环境**编排成 system 全文。
 //!
 //! # 为什么是模板引擎
 //!
@@ -16,7 +16,6 @@
 //! | `role` | 内置 [`crate::prompt_builtin::DEFAULT_ROLE`]，可被 `.coder/system.md` / `.pi/system.md` 替换 |
 //! | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则（按各自档位） |
 //! | `memory` | 记忆库介绍行（正文按需 `read_file`） |
-//! | `docs_index` / `docs_root` | `<数据目录>/docs/` 的清单与根路径（机制事实已下沉成那里的文档） |
 //! | `capabilities` | 技能 / lazy MCP / 命令三份按需清单 |
 //! | `env` | 工作目录 + OS/ARCH + 本轮模型事实 |
 //!
@@ -55,10 +54,6 @@ pub struct SystemVars<'a> {
     /// 记忆库的根目录（进 `<memory path="…">`）——与 [`Self::memory`] **同源**，
     /// 都取 [`crate::memory::root_dir`] 那一份事实。
     pub memory_root: &'a str,
-    /// 文档索引（`<数据目录>/docs/` 下的文件清单，一行一份）。
-    pub docs_index: &'a str,
-    /// 文档索引的根路径（进 `<index path="…">`）。
-    pub docs_root: &'a str,
     /// 能力清单（技能 / lazy MCP / 命令）。
     pub capabilities: &'a str,
     /// 环境段（工作目录 / OS / 命令执行口径 / 模型事实）。
@@ -89,8 +84,6 @@ impl<'a> SystemVars<'a> {
             rules,
             memory,
             memory_root: "",
-            docs_index: "",
-            docs_root: "",
             capabilities: "",
             env,
             cwd: "",
@@ -244,8 +237,6 @@ pub fn render_fragment(fragment: &str, vars: &SystemVars) -> String {
                 role_source => vars.role_source,
                 rules => vars.rules,
                 memory => vars.memory,
-                docs_index => vars.docs_index,
-                docs_root => vars.docs_root,
                 capabilities => vars.capabilities,
                 env => vars.env,
                 cwd => vars.cwd,
@@ -314,8 +305,6 @@ pub fn render(template: &str, vars: &SystemVars) -> String {
                 rules => vars.rules,
                 memory => vars.memory,
                 memory_root => vars.memory_root,
-                docs_index => vars.docs_index,
-                docs_root => vars.docs_root,
                 capabilities => vars.capabilities,
                 env => vars.env,
                 cwd => vars.cwd,
@@ -386,11 +375,6 @@ fn fallback_join(vars: &SystemVars) -> String {
             "memory",
             &format!(" scope=\"index\" path=\"{}\"", vars.memory_root),
             vars.memory,
-        ),
-        block(
-            "index",
-            &format!(" path=\"{}\"", vars.docs_root),
-            vars.docs_index,
         ),
         block("capabilities", "", vars.capabilities),
         block(

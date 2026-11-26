@@ -100,8 +100,7 @@ description 非空              → Description  只注入一行摘要，正文�
 
 ### 2.2 每层实际拼出什么（`render_for_prompt`）
 
-2026-11 起记忆索引与 `<index>`（文档索引，`internal_docs::render_index`）**同一形态**：
-一句导语 + 一行一份 `- 文件名（体积）：什么时候读`。
+记忆索引与规则清单同一形态：一句导语 + 一行一份 `- 文件名（体积）：什么时候读`。
 
 ```text
 本目录是跨会话积累的技术记忆（工作区 `.coder/memory/` + 全局 `<数据目录>/memory/`）。
@@ -159,19 +158,19 @@ description 非空              → Description  只注入一行摘要，正文�
 
 ## 4 · 三类载体现在共用同一套 frontmatter
 
-**2026-11-19 起，docs 文件也改用 YAML frontmatter**（原先是 `<!Hit:` 首行形态）。于是三处
+**2026-11-19 起，三方载体统一改用 YAML frontmatter**（原先是 `<!Hit:` 首行形态）。于是三处
 解析口径统一到 `frontmatter::split` / `frontmatter::value`：
 
 | 载体 | 取哪个键 | 解析点 |
 |---|---|---|
 | `.coder/rules/*.md` | `alwaysApply` / `globs` / `description` / `name` | `rules::Rule::apply` |
 | `.coder/memory/*.md` | `name` / `description` / `summary`（白名单） | `memory::read_item` |
-| `<数据目录>/docs/*.md` | `description` | `internal_docs::description_of` |
+| `<数据目录>/rules/coder-*.md`（宿主自带） | 同上四键 | 同一个 `rules::read_rule` |
 
 **旧坑已消失**：以前 docs 用 `<!Hit:` 首行，`frontmatter::split` 对它返回 `head = ""`，
 那一行会留在正文里；反过来把 `<!Hit:` 写进规则文件会被当正文注入。两种头部语法并存时，
 「这段该用什么形态」是每次都要查的问题。统一之后只剩一种。
 
-**仍要记住的边界**：docs 文件住在 `<数据目录>/docs/`，既不在 `rules_dir()` 也不在
-`memory_dir()` 下，所以**不会被规则系统误收**；反过来，规则与记忆目录里的文件也不会进 `<index>`。
+**2026-11-26 之后只剩两个目录**：`<数据目录>/docs/` 那套已删除，宿主自带说明落进
+`<数据目录>/rules/`（`coder-` 前缀）——它们走的就是规则系统的解析点，不再有第三套读法。
 三者的隔离靠目录，不靠头部形态。
