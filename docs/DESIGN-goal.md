@@ -215,7 +215,8 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 - **D1** 宿主提示的「不计为消息」：Qoder \`isMeta\`，本仓按正文前缀打 \`messages.kind\`。
 - **D4** \`credits\` 只有字段：本仓没有 credits 来源；\`usage_limited\` / \`budget_limited\` 由宿主按
   \`rate_limit\` / token 预算写入。原文 V3 已结案：worker 里只有状态入参，没有「credits 触顶 → 改状态」的写入方，真正的写入在服务端。
-- **D9** 轮次粒度：Qoder 一个 turn = 一次模型回答 + 工具；本仓一次模型调用结一次账。
+- **D9** 轮次粒度（已消除）：一轮 = 一次模型回答 + 它发起的工具调用，`turns_used` 只由 Stop hook
+  的 `record_turn` 记；`account_round_usage` 只结 token。
 
 ### 7.1 本次删除 / 改口径的 codex 遗产
 

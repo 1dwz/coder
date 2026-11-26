@@ -556,6 +556,12 @@ export type LlmModel = {
   thinking_map?: string
   thinking_format?: string
   effort_mode?: string
+  /**
+   * 轮次预算档位表（可选）。配了它，模型在每次回答后会看到
+   * `You have N turns left to complete the task.`；不配 = 不发提醒。
+   * 与 `/goal` 的轮次上限无关（Qoder 的 turn budget 取 run 级上限，Coder 没有）。
+   */
+  turn_budget_limits?: number[]
 }
 
 export type ModelPurpose = {

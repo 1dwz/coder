@@ -50,11 +50,6 @@ use crate::db;
 pub const ENABLED_KEY: &str = "goal_enabled";
 /// 单个目标的 token 预算上限（settings 键）。`0` / 空 = 不设上限。
 pub const MAX_TOKEN_BUDGET_KEY: &str = "goal_max_token_budget";
-/// 目标正文的字符上限。
-///
-/// Qoder 原文不设字数上限（`hNn` 只要求非空白）；本仓保留这道护栏只为挡住粘贴整份
-/// 日志这类误操作。实测两份长程规格书（10,756 / 10,526 字符）必须放得下，取 20,000。
-pub const MAX_OBJECTIVE_CHARS: usize = 20_000;
 
 /// `messages.kind`：宿主的自动续跑提示（不是用户说的话）。
 pub const CONTINUATION_KIND: &str = "goal_continuation";
@@ -203,17 +198,12 @@ pub fn max_token_budget(db: &crate::db::Db) -> Option<i64> {
     }
 }
 
-/// 校验目标正文（与 codex 同口径：非空、至多 [`MAX_OBJECTIVE_CHARS`] 字符）。
+/// 校验目标正文：**只要求非空白**（Qoder `hNn(obj)`：`if (!obj || obj.trim().length === 0) throw`）。
+///
+/// 不设长度上限：原文没有任何字符/字节护栏，粘贴整份规格书是它的正常用法。
 pub fn validate_objective(objective: &str) -> Result<(), String> {
-    let trimmed = objective.trim();
-    if trimmed.is_empty() {
+    if objective.trim().is_empty() {
         return Err("目标正文不能为空".to_string());
-    }
-    let chars = trimmed.chars().count();
-    if chars > MAX_OBJECTIVE_CHARS {
-        return Err(format!(
-            "目标正文过长：{chars} 字符，上限 {MAX_OBJECTIVE_CHARS} 字符"
-        ));
     }
     Ok(())
 }

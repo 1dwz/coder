@@ -1433,15 +1433,22 @@ fn sdk入参错误原文入库() {
     assert!(crate::goal::validate_objective("   ").is_err());
 }
 
-/// 超长正文必须**可读地**拒绝；真实规格书量级放得下。
+/// 正文校验与 Qoder `hNn` 一致：**只拒非空白，不设长度上限**。
+///
+/// 反向对照：把 `validate_objective` 里加回 `chars > N` 那道护栏 → 第三条断言红
+/// （100,000 字符的规格书是原文的正常用法，不是误操作）。
 #[test]
-fn 超长目标被可读拒绝() {
+fn 目标正文只拒空白不设长度上限() {
+    assert_eq!(
+        crate::goal::validate_objective("  \n\t").unwrap_err(),
+        "目标正文不能为空"
+    );
+    assert!(crate::goal::validate_objective("x").is_ok());
     assert!(crate::goal::validate_objective(&"x".repeat(10_756)).is_ok());
-    let too_long = "x".repeat(crate::goal::MAX_OBJECTIVE_CHARS + 1);
-    assert!(crate::goal::validate_objective(&too_long)
-        .unwrap_err()
-        .contains("过长"));
-    assert!(crate::goal::validate_objective(&"x".repeat(crate::goal::MAX_OBJECTIVE_CHARS)).is_ok());
+    assert!(
+        crate::goal::validate_objective(&"x".repeat(100_000)).is_ok(),
+        "Qoder hNn 只要求非空白：长规格书必须能设成目标"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1766,12 +1773,17 @@ async fn 裸goal命令只查看不建run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 轮次 / 墙钟的记账点：只记「请求开头就在目标下」的那一轮（Qoder `qEo` + `recordTurn`）。
+/// 记账点：`account_round_usage` 只结 token，**不记轮次**（D9：一轮 = 一次模型回答 + 工具，
+/// 由 Stop hook 的 `record_turn` 记）。
 ///
-/// 反向对照：把 `counts_toward_goal` 里的 `goal_at_start` 判据删掉 → kickoff 那条
-/// run 也被记一轮，第二条断言红。
+/// 为什么这条必须单独钉住：本仓一个 run 里可能有多次模型调用（每次带工具），若在模型调用
+/// 处记轮，`turns_used` 会按模型调用数增长，而 `maxTurns` 的语义是 agent turn——两个单位
+/// 混在一起，长任务会在远未到上限时被暂停。
+///
+/// 反向对照：把 `account_round_usage` 里的 `manager::record_turn(...)` 加回去 →
+/// 「两次记账后仍是 0」那条断言红。
 #[test]
-fn 记账只算请求开头就在目标下的轮次() {
+fn 模型调用记账只结token不记轮次() {
     let usage = crate::llm::TokenUsage {
         prompt_tokens: 10,
         completion_tokens: 5,
@@ -1782,56 +1794,20 @@ fn 记账只算请求开头就在目标下的轮次() {
     };
     let (state, dir, sid, sink) = fixture("goal-account-round");
     set_user_goal(&state.db, &sid, "目标", Some(20), None);
-    // ① kickoff 那条 run：开头没有目标（本仓在它跑到一半时才设上的目标）。
-    crate::goal::state::note_goal_at_start(
-        &state.goal,
-        &sid,
-        crate::goal::state::GoalAtStart {
-            active: false,
-            status: None,
-            goal_id: None,
-        },
-    );
     let _ = crate::goal::engine::account_round_usage(&state, &sid, &usage, &sink);
-    assert_eq!(load(&state.db, &sid).turns_used, 0, "不记轮次");
-    assert_eq!(
-        load(&state.db, &sid).tokens_used,
-        15,
-        "token 是真实花掉的，不论在不在目标模式下都记（Qoder 没有 token 记账，本仓口径）"
-    );
-
-    // ② 目标模式下的 run：记一轮 + token。
-    crate::goal::state::note_goal_at_start(
-        &state.goal,
-        &sid,
-        crate::goal::stop::goal_at_start(&state, &sid),
-    );
     let _ = crate::goal::engine::account_round_usage(&state, &sid, &usage, &sink);
     let g = load(&state.db, &sid);
-    assert_eq!(g.turns_used, 1);
-    assert_eq!(g.tokens_used, 30, "两轮各 15");
+    assert_eq!(g.turns_used, 0, "模型调用不是 turn");
+    assert_eq!(g.tokens_used, 30, "两次各 15，token 照记");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 一个请求里最后一次模型调用把轮次用满 → 当场 `pauseForSafetyLimit()`（active → paused）。
+/// 轮次只由 Stop hook 记，且一轮 run 的多次模型调用只产生**一个** turn。
 ///
-/// Qoder Stop hook：`recordTurn()` 之后 `isOverHardTurnLimit()` 为真即 `pauseForSafetyLimit()`，
-/// 不等下一次收尾。本仓只在「本次调用恰好用满」时走这条（用满但还有下一次调用时，由
-/// Stop 判定在收尾处接管，续跑提示与 `stop_decision` 遥测仍按原路径产生）。
-///
-/// 反向对照：删掉 `account_round_usage` 里的 `settle_after_turn_limit(...)` 调用
-/// → 第一条断言红（目标停在 active，而 `will_continue` 已为假——下个请求的 token 照记，
-/// 轮次不再走 Stop 判定）；把 `record_turn` 挪到它之后 → `goal-updated` 序列的最后一条
-/// 是记轮前的 1 而不是 2。
+/// 反向对照：把 `stop::stop_decision` 的 `record_turn` 删掉 → `turns_used` 断言红；
+/// 或者在 `account_round_usage` 里加回记轮 → `turns_used` 变成 3。
 #[test]
-fn 最后一次调用用满轮次即自动暂停且事件先记轮次() {
-    let (state, dir, sid, sink) = fixture("goal-limit-on-last-call");
-    set_user_goal(&state.db, &sid, "目标", Some(2), None);
-    crate::goal::state::note_goal_at_start(
-        &state.goal,
-        &sid,
-        crate::goal::stop::goal_at_start(&state, &sid),
-    );
+fn 一轮run的多次模型调用只记一个turn() {
     let usage = crate::llm::TokenUsage {
         prompt_tokens: 10,
         completion_tokens: 5,
@@ -1840,51 +1816,17 @@ fn 最后一次调用用满轮次即自动暂停且事件先记轮次() {
         cache_write_tokens: 0,
         reasoning_tokens: None,
     };
-    let _ = crate::goal::engine::account_round_usage(&state, &sid, &usage, &sink);
-    let _ = crate::goal::engine::account_round_usage(&state, &sid, &usage, &sink);
-    let g = load(&state.db, &sid);
-    assert_eq!(
-        g.status,
-        db::GOAL_STATUS_PAUSED,
-        "用满即暂停（Qoder pauseForSafetyLimit）"
-    );
-    assert_eq!((g.turns_used, g.max_turns), (2, 2));
-
-    // 只认 `goal_updated` 事件本身（事件日志里的类型名是 snake_case），逐条读 `goal.turns_used`。
-    let turns: Vec<i64> = state
-        .db
-        .list_run_events(sink.run_id(), 0)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.payload).ok())
-        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("goal_updated"))
-        .filter_map(|v| {
-            v.get("goal")
-                .and_then(|g| g.get("turns_used"))
-                .and_then(|t| t.as_i64())
-        })
-        .collect();
-    assert!(
-        turns.len() >= 2,
-        "每次记轮都要 emit goal-updated（Qoder emitGoalUpdated），实际: {turns:?}"
-    );
-    // `record_turn` 自己 `emit` 一次，调用方（`account_round_usage`）再按变更 emit 一次；
-    // 逐条只断言顺序：触顶前最后一条是记轮后的 2，最后一条是暂停态的 2（轮次不再变）。
-    assert_eq!(turns.first(), Some(&1), "第一次记轮: {turns:?}");
-    assert_eq!(turns.last(), Some(&2), "触顶后轮次停在 2: {turns:?}");
-    assert!(
-        turns.windows(2).all(|w| w[0] <= w[1]),
-        "轮次在事件序列里只能增不能减: {turns:?}"
-    );
-    assert!(
-        turns.len() >= 4,
-        "两次记轮的 emit + 结算 emit 都必须在场: {turns:?}"
-    );
-    let final_goal = load(&state.db, &sid);
-    assert_eq!(
-        (final_goal.status.as_str(), final_goal.turns_used),
-        (db::GOAL_STATUS_PAUSED, 2)
-    );
+    let (state, dir, sid, sink) = fixture("goal-one-turn-per-run");
+    set_user_goal(&state.db, &sid, "目标", Some(20), None);
+    // 同一轮 run 里的三次模型调用（工具轮 + 工具轮 + 收尾轮）。
+    for _ in 0..3 {
+        let _ = crate::goal::engine::account_round_usage(&state, &sid, &usage, &sink);
+    }
+    // 该轮 run 收尾时的 Stop 判定：这才是 `recordTurn()`。
+    let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
+    assert_eq!(d.turns_used, 1, "三次模型调用仍是一个 turn");
+    assert_eq!(load(&state.db, &sid).turns_used, 1);
+    assert_eq!(load(&state.db, &sid).tokens_used, 45, "token 按调用数记");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

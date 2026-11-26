@@ -4,9 +4,12 @@
 //! [`super::stop`]。本文件只放三件 Qoder 没有的东西——它们是**本仓形态**的接线，
 //! 不是对 Qoder 语义的改写：
 //!
-//! 1. [`account_round_usage`]：token 记账（Qoder 的预算单位是 credits，本仓没有 credits
-//!    来源，因此只记 token）。触顶即翻 `budget_limited` 并把收尾提示交给调用方在**下一个
-//!    轮边界**注入（不能插在 assistant(tool_calls) 与工具结果之间——上游会 400）。
+//! 1. [`account_round_usage`]：token 记账（Qoder 的预算单位是 credits，本仓没有
+//!    credits 来源，因此只记 token）。**不记轮次**——Qoder 的 `recordTurn()` 只由 Stop hook
+//!    调用，一个 turn = 一次模型回答 + 它发起的工具调用（`goal/stop.rs`）；本仓一轮 run 里
+//!    可能有多次模型调用（每次带工具），在模型调用处记轮会让 `turns_used` 按模型调用数增长，
+//!    与 `maxTurns` 的单位不一致。触顶即翻 `budget_limited` 并把收尾提示交给调用方在
+//!    **下一个轮边界**注入（不能插在 assistant(tool_calls) 与工具结果之间——上游会 400）。
 //! 2. [`after_run`]：run 的**恢复与出错**终态。Qoder 的 Stop hook 看不到「进程被杀」
 //!    与「上游重试耗尽」这两类事件，本仓能直接看到，因此在这里补两条迁移（`cancelled`
 //!    → `paused`、`error` → `blocked` / `usage_limited`）。`done` 不再续跑（续跑由
@@ -21,18 +24,15 @@ use crate::state::SharedState;
 use super::manager::{self, Origin};
 use super::stop::Kickoff;
 
-/// 本请求算不算进当前目标（Qoder `qEo` 的 `goal_active` 与 `setGoal` 的 active 守卫）：
-/// 请求**开头**就在目标模式下（hook 上下文的 `goalActive`），且该目标此刻仍 `active`
-/// （不是本轮被 Stop 判定暂停/标完成的那个）。不满足 ⇒ 不记轮次与墙钟。
-fn counts_toward_goal(state: &SharedState, session_id: &str) -> bool {
-    super::state::goal_at_start(&state.goal, session_id).is_some_and(|g| g.active)
-        && super::stop::will_continue(&state.db, session_id)
-}
-
 /// 把一轮真实 usage 记到目标头上，返回「本次记账刚好撞上预算」时的收尾提示。
 ///
 /// token 口径沿用本仓既有定义：`输入 - 缓存读 + 输出`（缓存写仍计入——它确实被计费；
 /// 缓存读是复用，不算新消耗）。
+///
+/// **轮次不在这里记**（2026-11-26 对齐 D9）：Qoder 的 `recordTurn()` 只有 Stop hook
+/// （`goal/stop.rs`，一个 turn = 一次模型回答 + 它发起的工具调用）调用它；本仓一个 run
+/// 里可能有多轮「模型回答 + 工具调用」，在这里记轮会让 `turns_used` 按模型调用数增长，
+/// 而 `maxTurns` 的语义是 agent turn。这里只结 token。
 ///
 /// 读库失败必须留痕：把 `Err` 塌成 `None` 会让本轮 token **不计账**，于是
 /// `tokens_used` 不再增长、`budget_limited` 永不触发——目标是自动续跑，这就是无上限烧钱。
@@ -42,7 +42,6 @@ pub fn account_round_usage(
     usage: &TokenUsage,
     sink: &RunSink,
 ) -> Option<String> {
-    let counted = counts_toward_goal(state, session_id);
     let before = match manager::refresh(&state.db, session_id) {
         Ok(Some(g)) => g,
         Ok(None) => return None,
@@ -58,31 +57,12 @@ pub fn account_round_usage(
     if delta <= 0 {
         return None;
     }
-    // 轮次与墙钟（Qoder `recordTurn` + `updateTimeUsed`）与 token 一起结这一轮的账。
-    // 只在本请求计入目标时做：kickoff 那条 run 开头没有目标，它的一笔记账由 Stop 判定做。
-    let elapsed = if counted {
-        state
-            .goal
-            .current_turn_start(session_id)
-            .map(|start| start.elapsed().as_secs() as i64)
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    // 顺序照 Qoder Stop hook：`recordTurn()` 先落一次（emit `goal-updated`），
-    // `pauseForSafetyLimit()` 里的 `wallClockDeltaSeconds()` 后结算墙钟。
-    //
-    // 事件序列由 `最后一次调用用满轮次即自动暂停且事件先记轮次` 钉住：第一次记轮在序列
-    // 首位、触顶后轮次停在 2、最后一条是 `paused`。反向对照：把 `record_turn` 挪到
-    // `account_session_goal` 之后 → 该用例首条断言红（先出现的是结算事件）。
-    if counted {
-        if let Ok(Some(change)) = manager::record_turn(&state.db, session_id) {
-            super::emit_updated(sink, change.goal.as_ref());
-        }
-    }
+    // 墙钟**不在这里记**：Qoder 的 `wallClockDeltaSeconds()` 只在暂停/阻塞/替换时结算，
+    // 本仓的等价落点是 `run_loop` 每个轮边界（起点每轮重置）与 `stop` 判定的暂停分支。
+    // 在这个「每次模型调用」的调用点再按本请求起点算一次，会把同一段墙钟重复累进。
     let updated = match state.db.account_session_goal(
         session_id,
-        elapsed,
+        0,
         delta,
         /*credits_delta*/ 0.0,
         Some(&before.goal_id),
@@ -94,20 +74,6 @@ pub fn account_round_usage(
             return None;
         }
     };
-    if counted && over_hard_turn_limit(&before) {
-        // Qoder：`recordTurn()` 之后 `isOverHardTurnLimit()` 为真即 `pauseForSafetyLimit()`
-        // （active → paused，先结算墙钟）。本仓的 Stop 判定只在该轮**收尾**时跑；一个请求里
-        // 最后一次模型调用用完轮次时就不会再走到它，目标会停在 active（事件里的
-        // turnLimitReached 与真实状态对不上）。这一笔 token 结算照做（真实消耗要记账），
-        // 只是不再由它顺手 emit——暂停事件已经带着同一份计数。
-        state
-            .db
-            .account_session_goal(session_id, elapsed, delta, 0.0, Some(&before.goal_id))
-            .ok();
-        settle_after_turn_limit(state, session_id, sink);
-        // 触顶路径不产生预算收尾提示（`Some` 只属于 `budget_limited` 的跨界那一刻）。
-        return None;
-    }
     super::emit_updated(sink, Some(&updated));
     let crossed = updated.status == crate::db::GOAL_STATUS_BUDGET_LIMITED
         && before.status != crate::db::GOAL_STATUS_BUDGET_LIMITED;
@@ -120,35 +86,6 @@ pub fn account_round_usage(
         "目标用量已记账"
     );
     crossed.then(|| budget_wrap_up(&updated))
-}
-
-/// Qoder `isOverHardTurnLimit()`：`recordTurn()` 之后 `turnsUsed >= hardTurnLimit()`。
-///
-/// `before` 是**记轮之前**读到的目标，`turns_used + 1` 才对应 `recordTurn()` 之后的
-/// `currentGoal`；`hardTurnLimit()` 就是目标行自己的 `maxTurns`（不限 = `-1`，永不触顶）。
-/// 判据与 [`crate::db::SessionGoal::turns_exhausted`] 同口径。
-fn over_hard_turn_limit(before: &SessionGoal) -> bool {
-    !before.is_unlimited_turns() && before.turns_used.saturating_add(1) >= before.max_turns
-}
-
-/// Qoder `pauseForSafetyLimit()` 的宿主侧落点（见 `account_round_usage` 里的调用点）。
-///
-/// 先结算本段墙钟（`updateTimeUsed`），再 active → paused，emit `goal-updated`；
-/// 与 Stop 判定那条路径共用 `manager::pause_for_safety_limit`，不另写一份状态迁移。
-fn settle_after_turn_limit(state: &SharedState, session_id: &str, sink: &RunSink) {
-    if let Some(start) = state.goal.current_turn_start(session_id) {
-        if let Err(e) = manager::account_wall_clock(&state.db, session_id, start) {
-            tracing::warn!(session = %session_id, "触顶时目标墙钟记账失败: {e:#}");
-        }
-    }
-    match manager::pause_for_safety_limit(&state.db, session_id) {
-        Ok(Some(change)) => {
-            super::stop::emit_state_changed(&change, false);
-            super::emit_updated(sink, change.goal.as_ref());
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(session = %session_id, "触顶暂停目标失败: {e:#}"),
-    }
 }
 
 /// 目标的 token 口径（`prompt - cache_read + completion`）。

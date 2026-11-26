@@ -1654,6 +1654,103 @@ async fn 收尾边界到达的补入输入仍会被注入() {
 // 「模型只吐正文时任务不会被伪装成 done」。而此前唯一跑通 `run_chat` 的用例
 // 走的是未配置 LLM 的 mock 分支，根本不进循环。
 
+/// 轮次预算提醒的注入点（Qoder `Yfo`）：原文在**发请求之前**用当前 `turnCount` 算提醒，
+/// 所以第一轮（0）只发 `Zne`（`# Turn budget` 指引），第二轮（1）起发 `Kne` 读数；
+/// `turnCount` 按 run 累计，绝不在每个请求里重发 `Zne`。
+///
+/// 为什么必须端到端：`Yfo` 的判据（`Jfo` / `getSnapshot`）在 `goal::prompt` 已有单测，
+/// 但「计数加在哪个 run 上、注入落在哪条轮边界」只有真跑一次 `run_exec` 才看得见。脚本用
+/// `finish_task` 收尾、目标 active 让 Stop 判定 deny：四次模型回答共用**一个** `turnCount`
+/// 与一条 `messages` 历史，于是「第一轮只有指引、之后是读数」在请求体里逐条可查。
+///
+/// 反向对照：把 `run_loop` 里那段注入整块删掉 → 第一次请求就不带 `# Turn budget`；
+/// 把 `turn_count` 换成「回答后 +1 再算」→ 第一次请求就带读数而不是指引。
+#[tokio::test]
+async fn 轮次预算提醒按run累计且第一轮只发指引() {
+    let (state, base) = test_state("agent-turn-budget");
+    // `session_with_run` 只在库里记 cwd，不建目录；工作区不存在时本轮强制只读（且会跳过
+    // 一部分轮边界注入）。与其它端到端用例同口径：建一个真实目录当工作区。
+    let dir = base.join("ws");
+    std::fs::create_dir_all(&dir).unwrap();
+    // 四轮：工具轮 → 三次收尾（每次 finish_task 触发一次 Stop 判定）。目标的 `max_turns = 3`
+    // 让第三次收尾判定落在硬上限上，run 正常结束（不会被 deny 无限续跑）。
+    //
+    // 注意 turn budget 的档位**不**取自目标的 `max_turns`：原文那个 `maxTurns` 是 run 级
+    // 「Max Turns Per Run」设置（§1.14 `Yfo` 的入参），Coder 恒为「未设置」，所以这里走
+    // 缺省档位表 `[24,48,96,192,384]`。
+    let stub = stub_llm(vec![
+        sse_tool_call_id("call_1", "list_dir", serde_json::json!({})),
+        sse_finish_task(None, "第一次收尾"),
+        sse_finish_task(None, "第二次收尾"),
+        sse_finish_task(None, "第三次收尾"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    // 档位表挂在模型配置上（Qoder：服务端按模型下发 `dynamic_turn_budget`）。
+    let mut models = crate::settings::load_models(&state.db);
+    models[0].turn_budget_limits = Some(crate::goal::prompt::DEFAULT_TURN_BUDGET_LIMITS.to_vec());
+    crate::settings::save_models(&state.db, &models, "stub").unwrap();
+    let (sid, run_id) = session_with_run(&state, &dir, "原始任务");
+    // 目标 3 轮：第三次收尾撞上限即暂停，run 就此结束。
+    state
+        .db
+        .replace_session_goal(&sid, "把任务做完", None, 3, None)
+        .unwrap();
+    spawn_run(state.clone(), run_id.clone()).await.unwrap();
+
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 4, "工具轮 + 三次收尾，不应有额外请求");
+    let text_of = |n: usize| {
+        reqs[n]
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .map(|msgs| {
+                msgs.iter()
+                    .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+    let first = text_of(0);
+    assert!(
+        first.contains("# Turn budget"),
+        "turn==0 的那一轮（第一条请求）必须带 Zne 指引"
+    );
+    let second = text_of(1);
+    assert!(
+        second.contains("You have 23 turns left to complete the task."),
+        "turn==1 的读数是缺省档位表首档 24 减去 1"
+    );
+    let third = text_of(2);
+    assert!(
+        third.contains("You have 22 turns left to complete the task."),
+        "turn==2 的读数是 24-2；读数按 run 累计"
+    );
+    let fourth = text_of(3);
+    assert!(
+        fourth.contains("You have 21 turns left to complete the task."),
+        "turn==3 的读数是 24-3"
+    );
+    // 指引只在第一轮出现一次：后续轮次靠 `messages` 历史带着，不重新贴一遍。
+    assert_eq!(
+        fourth.matches("# Turn budget").count(),
+        1,
+        "Zne 只在 turn==0 发一次"
+    );
+    // 轮次按「模型回答 + 工具」计：三次 `finish_task` 收尾 = 3 轮；工具轮本身不算。
+    let goal = crate::goal::manager::refresh(&state.db, &sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.turns_used, 3, "一次模型回答 + 工具 = 一轮");
+    assert_eq!(
+        goal.status,
+        crate::db::GOAL_STATUS_PAUSED,
+        "第三次收尾撞上硬上限 → Stop hook 自动暂停"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 一条正文应答（`finish_reason=stop`，无工具调用）。
 fn sse_text(text: &str) -> String {
     sse_body(&[serde_json::json!({

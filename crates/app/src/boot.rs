@@ -170,6 +170,7 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         residents: Arc::new(resident::ResidentRegistry::new()),
         catalog: Arc::new(model_catalog::ModelCatalog::new()),
         goal: crate::session_slot::GoalSlot::new(),
+        turn_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
     // 模型目录缓存（models.dev）：只在启动时读盘一次，缺了不影响任何既有功能，

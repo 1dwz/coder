@@ -140,13 +140,6 @@ impl GoalSlot {
     pub fn take_started_run(&self, session_id: &str) -> Option<String> {
         self.lock().started_run.remove(session_id)
     }
-
-    /// 当前请求（同一 run 内最近一次 `begin_turn`）的起点。
-    pub fn current_turn_start(&self, session_id: &str) -> Option<Instant> {
-        let inner = self.lock();
-        let (sid, seq) = inner.active_turn.get(session_id)?;
-        inner.written_at.get(&turn_key(sid, *seq)).copied()
-    }
 }
 
 fn turn_key(session_id: &str, seq: u64) -> String {
@@ -202,10 +195,8 @@ mod tests {
         let slot = GoalSlot::new();
         let (n1, _) = slot.begin_turn("s1");
         assert!(slot.is_turn_running("s1"));
-        assert!(slot.current_turn_start("s1").is_some());
         slot.end_turn("s1");
         assert!(!slot.is_turn_running("s1"));
-        assert!(slot.current_turn_start("s1").is_none());
         let (n2, _) = slot.begin_turn("s1");
         assert_eq!(n2, n1 + 1);
         // 别的会话互不影响。

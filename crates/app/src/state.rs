@@ -41,6 +41,12 @@ pub struct AppState {
     /// 目标模块的进程内小状态（Qoder `ThreadSession` 的 `pendingGoalKickoff` / `writtenAt`）。
     /// 见 `goal::state`。测试各装配一个 `SharedState`，因此读数天然按实例隔离。
     pub goal: crate::session_slot::GoalSlot,
+    /// turn-budget 的 `turnCount`（Qoder `Yfo` 的入参）：键 `(session_id, run_id)`，按 run 计数。
+    ///
+    /// 与 `goal` 分开：它不是目标系统的事实（不进库、不跨请求），只是 agent loop 在一个 run
+    /// 内「已完成几次模型回答」的进程内读数；`run_exec` 进入时从 0 起算、run 结束即删。
+    /// 挂状态而非 static：并行测试各装配一个 `SharedState`。
+    pub turn_counts: std::sync::Mutex<std::collections::HashMap<(String, String), u64>>,
 }
 
 pub type SharedState = Arc<AppState>;

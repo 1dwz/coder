@@ -49,6 +49,7 @@ pub fn state_with_dir(dir: &Path) -> SharedState {
         catalog: Arc::new(crate::model_catalog::ModelCatalog::new()),
         data_dir: dir.to_path_buf(),
         goal: crate::session_slot::GoalSlot::new(),
+        turn_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
     // 与 `boot.rs::bootstrap` 同构：登记「怎么启动一个 run」。
     //

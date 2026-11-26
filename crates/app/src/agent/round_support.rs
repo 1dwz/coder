@@ -264,6 +264,17 @@ pub(crate) async fn run_mcp_reconnect(
 }
 /// `/命令名` 的人入口：技能之外还解析命令（见 `augment`）。
 /// `pub(crate)`：测试要从其他模块验「人机双入口读出同一份正文」。
+///
+/// 读取某会话的模型配置本体（会话级模型优先，否则默认模型）。turn budget 要读
+/// `ModelCfg.turn_budget_limits`，与 [`load_llm_config`] 走**同一个**解析入口——
+/// 否则会出现「请求打给 A 模型、预算按 B 模型算」。
+pub(crate) fn load_model_cfg(
+    state: &AppState,
+    session_id: &str,
+) -> Option<crate::settings::ModelCfg> {
+    crate::settings::active_model_for_session(&state.db, Some(session_id))
+}
+
 /// 读取某会话的 LLM 配置：会话级模型优先，否则默认模型。
 ///
 /// 模型选择因此是会话级属性：两个会话可同时使用不同模型；会话未显式指定（或指定的模型已失效）
@@ -275,7 +286,7 @@ pub(crate) async fn load_llm_config(
     state: &AppState,
     session_id: &str,
 ) -> Option<(LlmConfig, crate::settings::ModelIdentity)> {
-    let cfg = crate::settings::active_model_for_session(&state.db, Some(session_id))?;
+    let cfg = load_model_cfg(state, session_id)?;
     // 思考计划要在把字段移进 `LlmConfig` **之前**算：`thinking_plan` 借用整个 cfg，
     // 而下面的结构体字面量会逐个 move 这些 String 字段。
     //

@@ -147,7 +147,8 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
   "thinking_level": "high",
   "thinking_map": "off,low,medium,high",
   "thinking_format": "auto",
-  "effort_mode": "auto"
+  "effort_mode": "auto",
+  "turn_budget_limits": [24, 48, 96, 192, 384]
 }
 ```
 
@@ -155,6 +156,12 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 - `max_tokens`：最大输出 tokens，`0` = 未设置（不传给上游）
 - `vision`：是否支持图片输入（同时决定 `read_file` 能不能读图，并随系统提示词的环境段告知模型：`- 图片输入：支持 / 不支持`）
 - 四个思考字段：见上面 §1.1.2 的表
+- `turn_budget_limits`（可选）：轮次预算档位表。配了它，模型在每次回答后会看到
+  `You have N turns left to complete the task.`（第一次回答后先给一段 `# Turn budget`
+  使用说明，与 Qoder 的 `Yfo` 同文同序），档位按这张表的下一档倒计时。**不配 = 不发**
+  任何预算提醒（Qoder 原文里「服务端没给这个模型下发档位表」的效果）。缺省参考值
+  `[24,48,96,192,384]`；配置了空数组时按缺省表处理。档位只按这张表倒数，**与** `/goal` 的
+  轮次上限是两套东西（Qoder 的 turn budget 取 run 级「Max Turns Per Run」，Coder 没有这个上限，因此不截断档位表）。
 
 **会话级模型选择的生效时机**：**顶栏**的模型下拉只作用**当前会话**
 （`POST /api/sessions/:id/model`）。它的选项固定为两类：

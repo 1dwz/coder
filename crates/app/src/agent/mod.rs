@@ -390,6 +390,8 @@ async fn finalize_run(
     }
     state.db.finish_run_or_log(run_id, status, error.as_deref());
     tracing::info!(run = %run_id, status, "任务结束");
+    // 本 run 的 turn-budget 计数到此为止（Qoder `turnCount` 随 run 结束消亡，不跨请求）。
+    turn_budget::finish(state, session_id, run_id);
     // **释放本 run 的活跃 entry 必须先于队列推进**：`promote_queued_run` 的第一道守卫是
     // 「本会话已有活跃 run 则让位」（`active_run_for_session` 读的是**内存 entry**），
     // 若 entry 未释放就推进，新任务会被这道守卫静默跳过——队列永远不动、标记一直亮着。
@@ -783,6 +785,8 @@ mod system_assembly;
 /// 工具结果的收尾：广播 / 落库 / 回填 / 图片回收（从本文件抽出，见模块文档）。
 mod tool_results;
 mod tool_round;
+/// 轮次预算提醒的注入点（Qoder `Yfo` 的调用侧；判据在 `goal::prompt`）。
+mod turn_budget;
 
 /// 轮边界调用：命中 `SKILL.md` 的 `globs` 且会话里还没有完整的 `use_skill` 调用对时补一条。
 pub(super) use skill_inject::inject_triggered_skills;

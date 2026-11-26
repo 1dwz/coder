@@ -218,6 +218,18 @@ async fn run_exec_inner(
     // 插一条 user 消息会插进「调用 → 结果」配对中间，上游直接 400。在轮边界统一注入
     // （与补入输入同一个位置）则不破坏任何配对。
     let mut goal_steer: Option<String> = None;
+    // turn-budget 提醒（Qoder `Yfo`）：本 run 的 `turnCount` 从 0 起算，每完成一次模型回答
+    // 加一；原文在**发请求之前**用当前 `turnCount` 算提醒，所以第一轮（0）拿到 `Zne`
+    // 指引、第二轮（1）起拿到 `Kne` 读数。注入位置与 `goal_state` 附件、补入输入同一处
+    // 轮边界（紧贴在 assistant(tool_calls) 之后插会把调用与结果拆开）。
+    //
+    // 为什么按 run 计数而非按请求（原文 `turnCount` 也是每次 run 从 0 起）：`Zne` 只发一次，
+    // 续跑轮必须看到累计值，否则每一轮都重新发一遍「This run has a turn budget」。
+    super::turn_budget::reset(state, session_id, sink.run_id());
+    // 上一次注入时用的 `turnCount`（Qoder `zfo` 的 `e !== i.turnCount` 判据）：同一轮内重进
+    // 轮边界（空轮追问 / 续写提示）不再重发同一条提醒——它已经在 `messages` 里了，重发只会
+    // 让同一段正文出现两遍。
+    let mut turn_injected: Option<u64> = None;
     // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
     let mut empty_round_retried = false;
     // 模型只吐正文、未调用 finish_task 就停下来：追问一次，要求它继续干活或显式结束。
@@ -435,6 +447,28 @@ async fn run_exec_inner(
         }
         // 每轮 `goal_state` 附件（Qoder `Lmo`）：位置与补入输入同处轮边界。
         inject_goal_state!();
+        // turn-budget 提醒（Qoder `Yfo`）：按**当前**已完成轮数算，第二轮起是剩余轮次读数。
+        // 临时的 user 消息不落库（`msg_ids` 记 `None`），刷新后由时间线重建。
+        if let Some(cfg) = super::round_support::load_model_cfg(state, session_id) {
+            let turn = super::turn_budget::turn_count(state, session_id, sink.run_id());
+            let steer = if turn_injected == Some(turn) {
+                None
+            } else {
+                turn_injected = Some(turn);
+                super::turn_budget::reminder_messages(&cfg, turn)
+            };
+            if let Some(steer) = steer {
+                messages.push(ChatMessage {
+                    role: "user".into(),
+                    content: Some(steer),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    images: Vec::new(),
+                    reasoning: None,
+                });
+                msg_ids.push(None);
+            }
+        }
         if let Some(steer) = goal_steer.take() {
             messages.push(ChatMessage {
                 role: "user".into(),
@@ -524,8 +558,13 @@ async fn run_exec_inner(
         .await
         {
             Some(m) => m,
-            None => return None, // DB 故障或错误已上报
+            // 结果未知（DB 故障或错误已上报）：这一轮**不**算进 `turnCount`
+            // （原文 `Yfo` 在 `runTurn` 正常返回之后才推进计数）。
+            None => return None,
         };
+        // 一条**完整**的模型回答：`turnCount += 1`（Qoder 每轮请求返回后推进）。下一个轮边界
+        // 读到的就是这个新值——第二轮拿到 `Kne(23)`，与原文一致。
+        super::turn_budget::note_completed(state, session_id, sink.run_id());
         let truncated = finish_reason.as_deref() == Some("length");
         // 上游没给出结束信号就断流（`llm::spawn_stream_reader` 投递 Incomplete）。
         // 与截断同类处置（都不能当成模型说完了），但提示文案不同：
