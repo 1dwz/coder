@@ -1,11 +1,11 @@
 # 数据库升级（迁移链）设计
 
-> 定位：**设计依据 + 待实现契约**。本文描述的是「应当怎样」，不是「现在已经是这样」。
-> 代码落地前的现状口径仍是 `db/schema.rs` 文件头那套（版本不符 → 归档 → 重建空库）。
-> 落地完成后本文转为「现状描述」，并把 `db/schema.rs` 文件头改写为指向本文。
+> 定位：**现状描述**（2026-11-26 落地）。本文描述的迁移链已在 `db/migrations/mod.rs` 实现，
+> `Db::open` 按 §5 的五条分流执行；`db/schema.rs` 的 `create_schema` 仍是唯一的权威 DDL，
+> 迁移只负责「老库缺什么」，迁移后的结构与全新安装逐列一致（由用例把守）。
 >
 > 关联：`DESIGN-architecture.md` §11 三条不变式、`docs/README.md` 的登记表、
-> 门禁 `frontend/gates/schemaVersion.test.mjs`。
+> 门禁 `frontend/gates/schemaVersion.test.mjs`、可执行动作 `.coder/rules/数据库升级.md`。
 
 ---
 
@@ -401,15 +401,14 @@ if found <  SCHEMA_VERSION:
 
 ---
 
-## 13. 落地顺序（供实施时按序执行）
+## 13. 落地记录（2026-11-26）
 
-1. 写 `db/migrations.rs`（`Migration` / `MIGRATIONS` / `migrate_to`），`MIGRATIONS` 先为空数组。
-2. 改 `db/sessions.rs`：拆开 `found != SCHEMA_VERSION` 的判定（分支⑤/⑥），加两个常量，
-   迁移路径不重打版本号（C8）。
-3. 加 `db/admin.rs` + `db/stats.rs` 的两个 stamp 读数与 `/api/health` 字段。
-4. 改 `frontend/gates/schemaVersion.test.mjs`：保留第一条、替换第二条为三条新判据。
-5. 写 §10 的 8 条用例（先红后绿）。
-6. 改 `db/schema.rs` 文件头：不再说「没有迁移层」，改指向本文。
-7. `docs/README.md` 设计文档一览表里登记本文；`docs/DESIGN-architecture.md` §10/§11 提到的
-   「schema 版本不符 → 归档重建」口径同步改成「迁移链，超出范围才重建」。
-8. 跑 `pwsh ./check.ps1` 全绿后，`pwsh ./build.ps1` 部署（不手工替换 exe）。
+按下列顺序已全部落地；日后加版本时只需重复第 1、2、4 步：
+
+1. `db/migrations/mod.rs`（`Migration` / `MIGRATIONS` / `migrate_to` / `add_column_if_missing`），链尾当前为 `8 → 9`（多角色团队）。
+2. `db/sessions.rs`：`SCHEMA_VERSION = 9`、`MIN_MIGRATABLE_VERSION = 8`、`MAX_MIGRATION_STEPS = 10`，
+   五条分流；迁移路径不重打版本号（C8）。
+3. `db/stats.rs::DbFileStats` 加 `last_premigrate_stamp` / `schema_version`；`/api/health` 的 `db` 块下发。
+4. `frontend/gates/schemaVersion.test.mjs`：保留第一条、新增四条（链连续 / 只增不删 / 版本号只在驱动 / 索引在链尾）。
+5. `db/migrations/tests.rs`：§10 清单的 8 条 + `chain` 静态判定 + `user_version` 随事务回滚，共 10 条。
+6. `db/schema.rs` 文件头、`docs/CONFIGURATION.md` §8.1、`README.md`、`.coder/memory/数据与回收.md` 口径已同步。

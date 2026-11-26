@@ -1,16 +1,22 @@
-//! 建表 / 建索引 / 会话删除 / 表存在性探测。
+//! 建表 / 建索引 / 会话删除 / 表存在性探测 / 迁移前磁盘余量闸门。
 //!
-//! # 没有迁移层（2026-11 起，2026-11-25 彻底删除）
+//! # 版本不符时怎么办（2026-11-26 起：逐链迁移，超出范围才重建）
 //!
-//! 本仓是单人自托管，没有「旧版二进制 + 旧库」需要并行兼容的部署形态。因此不保留
-//! 逐次 `ALTER TABLE` 的补列迁移：schema 版本不符时**先 `VACUUM INTO` 归档成
-//! `data.db.rebuild-<stamp>`，再删原库、重建空库**（见 [`super::sessions::Db::open`]
-//! 的 `SCHEMA_VERSION` 判定）。归档副本是回滚点，`/api/health` 的
-//! `db.last_rebuild_stamp` 直接报出它的时间戳。
+//! 权威 schema 只有下面这一份。库在 [`Db::open`](super::sessions::Db::open) 里按
+//! `SCHEMA_VERSION` 判定：旧了且在可迁移范围内就**逐链就地迁移**（`migrations.rs`，
+//! 数据保留）；太旧 / 相距超过上限才 `VACUUM INTO` 归档成 `data.db.rebuild-<stamp>`
+//! 再重建空库；比程序新则拒绝启动。完整契约见 `docs/DESIGN-db-upgrade.md`。
 //!
-//! 收益是 schema 只有一份权威定义，不存在「幽灵列」
-//! （`runs.role` / `runs.mode` 这类当年为回滚保留、后来必须再写迁移去删的列），
-//! 也不会出现「新库与旧库列序不同、`row_to_*` 的下标必须同时兼容两者」这种隐性耦合。
+//! 迁移只负责「老库缺什么」；本文件的 DDL 带 `IF NOT EXISTS`，在迁移过的库上是空操作——
+//! **新装与迁移两条路径最终得到同一份结构**（`db::tests::迁移后的结构与全新安装一致` 守着）。
+//!
+//! 设计要点：
+//! - `messages` 的列序即 [`row_to_message`] 的取值下标，新增列一律追加到末尾
+//!   （`sessions` 同理，见 `SESSION_COLUMNS`）；
+//! - 索引只建真正被查询用到的：`idx_messages_visible` 覆盖 `load_history` 的
+//!   `session_id + superseded_by IS NULL + surface_seq` 过滤与排序，其前缀已能服务
+//!   「按会话取消息」，因此不再单建 `idx_messages_session`（那是纯冗余写入负担）；
+//! - `idx_runs_one_active` 是部分唯一索引，兜底「同一会话至多一个活跃 run」的并发竞态。
 
 use super::*;
 
@@ -35,7 +41,11 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             cwd TEXT NOT NULL,
             title TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            -- v9（多角色团队）：成员子会话回指队长会话；NULL = 普通会话。
+            parent_session_id TEXT,
+            -- v9：本会话绑定的团队 id（`Models/<团队>/team.json`）；NULL = 单 agent。
+            team_id TEXT
         );
         CREATE TABLE IF NOT EXISTS messages(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,6 +161,25 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             credits_used REAL NOT NULL DEFAULT 0,
             run_seconds INTEGER NOT NULL DEFAULT 0
         );
+        -- 团队任务（v9，多角色团队）：队长委派给成员的一项有边界的目标。
+        --
+        -- 为什么独立成表而不是从工具结果里捞：任务状态会被**系统**改写
+        -- （成员 run 结束 → completed/failed、队长取消 → cancelled、重启恢复时
+        -- 把孤儿任务标 failed），那些改写没有对应的模型工具调用；从工具结果反推会把
+        -- 「宿主事实」说成「模型决定」。行数上限由 `team::MAX_TASKS_PER_SESSION` 把守。
+        CREATE TABLE IF NOT EXISTS team_tasks(
+            id TEXT PRIMARY KEY,
+            team_session_id TEXT NOT NULL,
+            member_id TEXT NOT NULL,
+            member_session_id TEXT,
+            task TEXT NOT NULL,
+            status TEXT NOT NULL,
+            result TEXT,
+            error TEXT,
+            run_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
 ",
     )?;
     Ok(())
@@ -172,7 +201,10 @@ pub(in crate::db) fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_run_queue_session ON run_queue(session_id, id);
         -- 启动恢复：只按状态查「还在跑的目标」，一个会话最多一行。
         CREATE INDEX IF NOT EXISTS idx_session_goals_status
-            ON session_goals(status);",
+            ON session_goals(status);
+        -- v9：按父会话找成员子会话（队长会话 → 名册）、按团队会话列任务。
+        CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+        CREATE INDEX IF NOT EXISTS idx_team_tasks_team ON team_tasks(team_session_id, created_at);",
     )?;
     // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
     // （应用层 check-then-insert 非原子，两个并发 /api/chat 可双双通过检查）。
@@ -209,6 +241,9 @@ pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result
     conn.execute("DELETE FROM session_todos WHERE session_id=?1", [id])?;
     // 目标：一行一个会话，随会话一起走。漏删的形态同样是「库只涨不缩、没有报错」。
     conn.execute("DELETE FROM session_goals WHERE session_id=?1", [id])?;
+    // 团队任务：以**队长会话**为归属（`team_session_id`）。成员子会话被单独删时不清任务
+    // ——任务归属队长，成员会话 id 置空由 `team::detach_member_session` 处理。
+    conn.execute("DELETE FROM team_tasks WHERE team_session_id=?1", [id])?;
     conn.execute("DELETE FROM sessions WHERE id=?1", [id])?;
     Ok(())
 }
@@ -221,4 +256,77 @@ pub(crate) fn table_exists(conn: &Connection, table: &str) -> anyhow::Result<boo
         |r| r.get(0),
     )?;
     Ok(n > 0)
+}
+
+/// 迁移前副本的磁盘余量闸门：不足 [`super::migrations::PREMIGRATE_FREE_SPACE_RATIO`] ×
+/// 库大小即拒绝迁移。
+///
+/// 为什么要有：副本是 `VACUUM INTO` 出来的整库快照（体积 ≈ 主库），磁盘写满的后果是
+/// **迁移中途失败且副本残缺**——那时既没有可用的回滚点，也可能连原库的 WAL 都写不进去。
+/// 拒绝并报错比赌一次安全：用户清掉几份 `rebuild-*` 归档再启动即可。
+///
+/// 取不到余量（非 Windows / API 失败）时**放行并告警**：这是尽力而为的保护闸，
+/// 不是正确性判据——真正的安全网是「副本写不出来就不改原库」（`VACUUM INTO` 自己会失败）。
+pub(crate) fn ensure_free_space_for_snapshot(db_path: &Path) -> anyhow::Result<()> {
+    let Some(dir) = db_path.parent() else {
+        return Ok(());
+    };
+    let Some(free) = dir_free_bytes(dir) else {
+        tracing::warn!(
+            dir = %dir.display(),
+            "取不到磁盘余量，跳过迁移前余量检查（副本写失败仍会拒绝改动原库）"
+        );
+        return Ok(());
+    };
+    let size_of = |suffix: &str| -> u64 {
+        let mut p = db_path.as_os_str().to_owned();
+        p.push(suffix);
+        std::fs::metadata(std::path::PathBuf::from(p))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    let (main, wal) = (size_of(""), size_of("-wal"));
+    let need = ((main + wal) as f64 * super::migrations::PREMIGRATE_FREE_SPACE_RATIO) as u64;
+    if free < need {
+        anyhow::bail!(
+            "磁盘余量不足，拒绝迁移：{} 所在卷剩余 {} 字节，迁移前副本需要约 {} 字节\
+             （主库 {} + WAL {} 的 1.2 倍）。请清理数据目录下的 data.db.rebuild-* 归档后重试；\
+             原库未改动",
+            dir.display(),
+            free,
+            need,
+            main,
+            wal
+        );
+    }
+    Ok(())
+}
+
+/// 目录所在卷的可用字节数；取不到返回 `None`（非 Windows 或 API 失败）。
+fn dir_free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = dir
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free: u64 = 0;
+        // SAFETY: 出参是有效的 `u64` 指针；路径以 NUL 结尾。失败时返回 0，不读出参。
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        None
+    }
 }

@@ -17,6 +17,8 @@ mod admin;
 mod goals;
 mod inputs;
 mod messages;
+/// 逐链迁移（`v(n) → v(n+1)`），由 `Db::open` 在启动期调用一次。
+pub(crate) mod migrations;
 mod runs;
 mod schema;
 mod sessions;
@@ -25,6 +27,7 @@ mod storage;
 mod todos;
 mod types;
 
+use self::migrations::{migrate_to, MAX_MIGRATION_STEPS, MIN_MIGRATABLE_VERSION};
 use self::schema::*;
 use self::stats::*;
 use self::storage::*;

@@ -342,16 +342,23 @@ impl Db {
             main_created_ms: created_epoch_ms(&main),
             wal_exists: wal_path.is_file(),
             wal_bytes: std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
-            last_rebuild_stamp: latest_rebuild_stamp(&main),
+            last_rebuild_stamp: latest_snapshot_stamp(&main, ".rebuild-"),
+            last_premigrate_stamp: latest_snapshot_stamp(&main, ".premigrate-"),
+            // 取不到时如实报 `None`：压成 0 会让健康读数把「读失败」说成「全新空库」。
+            schema_version: self
+                .lock()
+                .ok()
+                .and_then(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)).ok()),
         }
     }
 }
 
-/// 目录里最近一份「版本不符时归档的旧库」时间戳（`data.db.rebuild-<stamp>`）。
+/// 目录里最近一份快照的时间戳（`data.db.<prefix><stamp>`）。
 ///
 /// 判据来自**文件名**而不是 mtime：mtime 会被拷库、改系统时钟污染，
-/// 时间戳是归档时自己写进去的（见 [`crate::db::sessions`] 的 `archive_for_rebuild`）。
-fn latest_rebuild_stamp(main: &std::path::Path) -> Option<String> {
+/// 时间戳是落快照时自己写进去的（见 [`crate::db::sessions::snapshot_database`]）。
+/// `prefix` 带前导点与尾随连字符：`.rebuild-` / `.premigrate-`。
+fn latest_snapshot_stamp(main: &std::path::Path, prefix: &str) -> Option<String> {
     let dir = main.parent()?;
     let base = main.file_name()?.to_string_lossy().into_owned();
     let mut stamps: Vec<String> = std::fs::read_dir(dir)
@@ -360,7 +367,7 @@ fn latest_rebuild_stamp(main: &std::path::Path) -> Option<String> {
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let rest = name.strip_prefix(&base)?;
-            rest.strip_prefix(".rebuild-").map(str::to_string)
+            rest.strip_prefix(prefix).map(str::to_string)
         })
         .collect();
     stamps.sort();

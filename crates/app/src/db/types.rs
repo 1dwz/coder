@@ -109,6 +109,15 @@ pub struct Session {
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
+    /// v9：成员子会话回指的**队长会话** id；`None` = 普通会话（单 agent）。
+    ///
+    /// 一个团队会话 = 1 条队长会话 + N 条成员子会话（每成员一条，跨任务复用、有自己的历史）。
+    /// 用户只对队长说话；成员的执行记录在它自己的子会话里。
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    /// v9：本会话绑定的团队 id；`None` = 单 agent（角色由 `session_presets` 决定）。
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

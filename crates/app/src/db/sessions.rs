@@ -6,12 +6,14 @@ use super::*;
 
 /// 权威 schema 的版本号。**任何**改动 [`create_schema`] / [`create_indexes`] 的提交都必须 +1。
 ///
-/// 版本号是「库结构与代码是否匹配」的唯一判据。**本仓没有迁移层**：版本不符时
-/// 旧库会被**归档成 `data.db.rebuild-<stamp>` 后重建空库**（见 [`Db::open`]），
-/// 不在旧结构上逐列打补丁——那会让 `row_to_*` 读到形状不明的行。
+/// 版本号是「库结构与代码是否匹配」的唯一判据。版本不符时（见 [`Db::open`]）：
+/// - 旧了且在可迁移范围内 → **逐链就地迁移**（[`crate::db::migrations`]），数据保留；
+/// - 太旧 / 相距超过上限 → 归档成 `data.db.rebuild-<stamp>` 后重建空库；
+/// - 比程序新 → 拒绝启动（exe 被换回了旧版）。
 ///
-/// 升版本时必须同时做一件事：在下面的版本历史里记一行原因。
-/// `frontend/gates/schemaVersion.test.mjs` 守「改了 DDL 就必须升版本」。
+/// 升版本时必须同时做两件事：在下面的版本历史里记一行原因；**在 `migrations.rs` 的链尾
+/// 追加一步 `from = 旧版本`**（只加列/加表/加索引；索引必须在链的最后一步）。
+/// `frontend/gates/schemaVersion.test.mjs` 守「改了 DDL 就必须升版本」与链的连续性。
 ///
 /// 版本历史：
 /// - 1：初始版本。
@@ -24,7 +26,10 @@ use super::*;
 /// - 7：删除 `session_messages` 与其三个索引（跨会话投递整份移除；派生表，可重建）。
 /// - 8：`session_goals` 加 Qoder 协议层字段（轮次预算 / credits / 运行中累计耗时）；
 ///   Qoder Goal 引擎整体替代 codex 移植版（见 `docs/DESIGN-goal-qoder.md`）。
-const SCHEMA_VERSION: i64 = 8;
+/// - 9：多角色团队。`sessions` 加 `parent_session_id`（成员子会话回指队长）/ `team_id`；
+///   新增 `team_tasks` 表与两个索引。**本版起恢复逐链迁移**（`migrations.rs`）：
+///   v8 库就地升级、数据保留，不再归档重建（见 `docs/DESIGN-db-upgrade.md`）。
+pub(crate) const SCHEMA_VERSION: i64 = 9;
 
 /// 归档旧库副本，返回时间戳。
 ///
@@ -34,9 +39,23 @@ const SCHEMA_VERSION: i64 = 8;
 /// 归档失败**必须上抛**：调用方随后会删除原库，没有副本就删等于静默丢数据。
 /// **不按数量回收**：它可能是这台机器上最后一份含用户数据的副本，是回滚点而非缓存。
 fn archive_for_rebuild(conn: &Connection, db_path: &Path) -> anyhow::Result<String> {
+    snapshot_database(conn, db_path, "rebuild")
+}
+
+/// 落一份迁移前回滚副本 `data.db.premigrate-<stamp>`，返回时间戳。
+///
+/// 与 [`archive_for_rebuild`] **同一实现**，只差命名：`rebuild-*` 意味着「历史已弃」，
+/// `premigrate-*` 意味着「结构变过、数据还在」。混用会让排查者误判，所以两种前缀
+/// 各自对应一条路径，但 `VACUUM INTO` 只写一次。
+fn snapshot_for_migration(conn: &Connection, db_path: &Path) -> anyhow::Result<String> {
+    snapshot_database(conn, db_path, "premigrate")
+}
+
+/// `VACUUM INTO` 一份完整快照到 `<db>.<kind>-<stamp>`（`kind` = `rebuild` / `premigrate`）。
+fn snapshot_database(conn: &Connection, db_path: &Path, kind: &str) -> anyhow::Result<String> {
     let stamp = crate::clock::stamp_millis();
     let dest = db_path.with_file_name(format!(
-        "{}.rebuild-{stamp}",
+        "{}.{kind}-{stamp}",
         db_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -44,8 +63,8 @@ fn archive_for_rebuild(conn: &Connection, db_path: &Path) -> anyhow::Result<Stri
     ));
     let dest_sql = dest.to_string_lossy().replace('\'', "''");
     conn.execute(&format!("VACUUM INTO '{dest_sql}'"), [])
-        .with_context(|| format!("归档旧库失败（未删除原库）: {}", dest.display()))?;
-    tracing::info!(snapshot = %dest.display(), "schema 版本不符：旧库已归档");
+        .with_context(|| format!("落快照失败（未改动原库）: {}", dest.display()))?;
+    tracing::info!(snapshot = %dest.display(), kind, "已落数据库快照");
     Ok(stamp)
 }
 
@@ -137,28 +156,30 @@ impl Db {
         let conn = Connection::open(&db_path)
             .with_context(|| format!("打开数据库失败: {}", db_path.display()))?;
 
-        // — schema 版本闸门：版本不符时**归档旧库后重建空库** —
+        // — schema 版本闸门：相同直接用；旧了就地迁移；太旧/前向不兼容才归档重建 —
         //
-        // 四条分流：
+        // 五条分流（完整契约见 `docs/DESIGN-db-upgrade.md` §5）：
         //   ① `user_version == SCHEMA_VERSION` → 直接用；
         //   ② **全新安装**（版本号 0 且库里一张表都没有）→ 直接建表，不落归档；
-        //   ③ 版本不同、库能读、且已有数据 → `VACUUM INTO` 归档成
-        //      `data.db.rebuild-<stamp>`，再删原库三件套、重建空库；
-        //   ④ 其余（读不出 user_version / 不是 SQLite）→ **Err 上抛并保留原文件**。
+        //   ③ `found > SCHEMA_VERSION`（库比程序新）→ **Err，保留原文件**。
+        //      这只意味着 exe 被换回了旧版——重建会把新版数据全部归档掉，绝不允许；
+        //   ④ 读不出 `user_version` / 不是 SQLite → Err 上抛并保留原文件；
+        //   ⑤ `found < SCHEMA_VERSION`：
+        //      - `found < MIN_MIGRATABLE_VERSION` 或相距超过 `MAX_MIGRATION_STEPS`
+        //        → `VACUUM INTO` 归档成 `data.db.rebuild-<stamp>`，删三件套，重建空库；
+        //      - 否则 → 落 `data.db.premigrate-<stamp>` 回滚副本 → 逐链迁移（数据保留）。
+        //        迁移失败 ⇒ Err、保留原库与副本，**不降级成重建**。
         //
-        // 为什么不再就地补列：本仓只有一份权威 schema（`create_schema`），没有迁移层。
-        // 版本不符意味着库由别的代码分支写出，就地补列只会让 `row_to_*` 读到形状不明的行，
-        // 而症状是运行期 `no such column` 或静默读错——比启动时明确重建更难查。
-        //
-        // **归档是重建的前置条件，不是可选项**：删除原库之前副本必须已经落盘，
-        // 否则一次失败的归档就等于静默丢数据。归档时间戳由健康读数的
-        // `db.last_rebuild_stamp` 直接报出，用户据此在同目录找回旧库。
+        // **归档/副本是改动原库的前置条件，不是可选项**：删除或迁移之前快照必须已经落盘，
+        // 否则一次失败的快照就等于静默丢数据。
         //
         // 「全新安装」这一支不能省：新库的 `user_version` 天然是 0，若不区分，
         // 每次首次启动都会给自己造一份归档垃圾。
         let mut conn = conn;
         let found = read_user_version(&conn)?;
         let empty_file = found == 0 && is_empty_database(&conn)?;
+        // 本进程是否亲手打过版本号（决定末尾还要不要打：迁移路径的版本号由每一步自己写）。
+        let mut version_stamped = false;
         if found != SCHEMA_VERSION && !empty_file {
             if !is_sqlite_database(&conn) {
                 anyhow::bail!(
@@ -166,18 +187,44 @@ impl Db {
                     db_path.display()
                 );
             }
-            let stamp = archive_for_rebuild(&conn, &db_path)?;
-            tracing::warn!(
-                found,
-                want = SCHEMA_VERSION,
-                snapshot = %stamp,
-                "数据库 schema 版本不符：旧库已归档为 data.db.rebuild-{stamp}，重建空库"
-            );
-            // 必须先释放连接：Windows 上打开中的文件不能删除。
-            drop(conn);
-            remove_db_files(&db_path)?;
-            conn = Connection::open(&db_path)
-                .with_context(|| format!("重建数据库失败: {}", db_path.display()))?;
+            if found > SCHEMA_VERSION {
+                anyhow::bail!(
+                    "数据库 schema 版本 v{found} 比程序新（程序期望 v{SCHEMA_VERSION}）：\
+                     可执行文件被换回了旧版。已保留原文件、拒绝启动（重建会把新版数据归档掉）。"
+                );
+            }
+            let steps = SCHEMA_VERSION - found;
+            if found < MIN_MIGRATABLE_VERSION || steps > MAX_MIGRATION_STEPS {
+                let stamp = archive_for_rebuild(&conn, &db_path)?;
+                tracing::warn!(
+                    found,
+                    want = SCHEMA_VERSION,
+                    snapshot = %stamp,
+                    "数据库 schema 版本过旧（低于可迁移基线或相距超过上限）：旧库已归档为 data.db.rebuild-{stamp}，重建空库"
+                );
+                // 必须先释放连接：Windows 上打开中的文件不能删除。
+                drop(conn);
+                remove_db_files(&db_path)?;
+                conn = Connection::open(&db_path)
+                    .with_context(|| format!("重建数据库失败: {}", db_path.display()))?;
+            } else {
+                // 副本写不出来就不许改原库；磁盘余量不足也拒绝（不赌一次写满盘）。
+                ensure_free_space_for_snapshot(&db_path)?;
+                let stamp = snapshot_for_migration(&conn, &db_path)?;
+                tracing::warn!(
+                    found,
+                    want = SCHEMA_VERSION,
+                    snapshot = %stamp,
+                    "数据库 schema 版本不符：已落迁移前副本 data.db.premigrate-{stamp}，开始就地迁移（数据保留）"
+                );
+                migrate_to(&mut conn, found, SCHEMA_VERSION).with_context(|| {
+                    format!(
+                        "数据库迁移失败（库 v{found} → 目标 v{SCHEMA_VERSION}）：原库与迁移前副本 \
+                         data.db.premigrate-{stamp} 均已保留，已拒绝启动"
+                    )
+                })?;
+                version_stamped = true;
+            }
         }
 
         // auto_vacuum=INCREMENTAL：让删除会话/清理事件后回收的空闲页可被 incremental_vacuum
@@ -195,9 +242,15 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
         // 建表 → 建索引（顺序强制：索引引用的列必须先存在）→ 打上版本号。
+        // `IF NOT EXISTS` 让它在迁移过的库上是空操作：迁移已经把 v9 的列/表/索引建好，
+        // 这里只补齐迁移没管的东西（迁移只负责「老库缺什么」，权威 DDL 仍是下面这一份）。
         create_schema(&conn)?;
         create_indexes(&conn)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        // **迁移路径不重打版本号**（C8）：每一步迁移已在自己的事务里写了目标版本。
+        // 这里再盖一次会把一次「中途失败但被 catch 住」的迁移盖章成成功。
+        if !version_stamped {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
 
         // 启动维护：清理终态 run 的重型事件日志（保留 outcome 摘要）。
         // 新建的库上恒为 0 行，跑它是为了「进程中途被杀留下的终态 run」。
@@ -237,23 +290,39 @@ impl Db {
             title,
             created_at: ts.clone(),
             updated_at: ts,
+            parent_session_id: None,
+            team_id: None,
         })
     }
 
     pub fn get_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT id, cwd, title, created_at, updated_at FROM sessions WHERE id=?1")?;
-        let mut rows = stmt.query_map([id], |r| {
-            Ok(Session {
-                id: r.get(0)?,
-                cwd: r.get(1)?,
-                title: r.get(2)?,
-                created_at: r.get(3)?,
-                updated_at: r.get(4)?,
-            })
-        })?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE id=?1"
+        ))?;
+        let mut rows = stmt.query_map([id], row_to_session)?;
         Ok(rows.next().transpose()?)
+    }
+
+    /// 把一个会话标成团队会话（队长）或成员子会话。
+    ///
+    /// `allow(dead_code)`：由 `team` 模块消费（多角色团队第二步落地）；
+    /// 本提交只落迁移层与列，先把数据面备好。
+    #[allow(dead_code)]
+    ///
+    /// 两列一起写：它们描述同一件事——「这个会话在哪个团队里扮什么角色」。
+    /// 成员子会话：`parent` = 队长会话 id、`team` = 团队 id；队长会话：`parent = None`。
+    pub fn set_session_team(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        team: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "UPDATE sessions SET parent_session_id=?2, team_id=?3 WHERE id=?1",
+            rusqlite::params![id, parent, team],
+        )?;
+        Ok(())
     }
 
     /// 删除会话（含级联清理）。
@@ -502,33 +571,32 @@ impl Db {
     }
 
     /// 会话列表（含每个会话最新一条 run 的摘要），按 `updated_at` 倒序。
+    ///
+    /// **不含成员子会话**（`parent_session_id IS NULL`）：它们是团队会话的内部执行记录，
+    /// 混进侧尾会让一个团队任务凭空多出 N 行。成员子会话由 `list_member_sessions` 按队长取。
     pub fn list_sessions_with_runs(&self) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
         let conn = self.lock()?;
         let sql = format!(
-            "SELECT s.id, s.cwd, s.title, s.created_at, s.updated_at,
+            "SELECT {cols},
                     r.id, r.status, r.phase
              FROM sessions s
              LEFT JOIN runs r ON r.id = (
                  SELECT id FROM runs WHERE session_id = s.id
                  ORDER BY created_at DESC, id DESC LIMIT 1
              )
+             WHERE s.parent_session_id IS NULL
              ORDER BY s.updated_at DESC
-             LIMIT {MAX_SESSION_LIST_ROWS}"
+             LIMIT {MAX_SESSION_LIST_ROWS}",
+            cols = prefixed_session_columns("s")
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
-            let s = Session {
-                id: r.get(0)?,
-                cwd: r.get(1)?,
-                title: r.get(2)?,
-                created_at: r.get(3)?,
-                updated_at: r.get(4)?,
-            };
-            let brief = match r.get::<_, Option<String>>(5)? {
+            let s = row_to_session(r)?;
+            let brief = match r.get::<_, Option<String>>(SESSION_ARITY)? {
                 Some(id) => Some(RunBrief {
                     id,
-                    status: r.get(6)?,
-                    phase: r.get(7)?,
+                    status: r.get(SESSION_ARITY + 1)?,
+                    phase: r.get(SESSION_ARITY + 2)?,
                     // 由路由层按进程内注册表补齐（DB 不知道挂起中的提问）
                     pending_ask: false,
                     pending_ask_text: None,
@@ -537,6 +605,17 @@ impl Db {
             };
             Ok((s, brief))
         })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 某个队长会话下的全部成员子会话（按创建顺序）。
+    #[allow(dead_code)]
+    pub fn list_member_sessions(&self, parent: &str) -> anyhow::Result<Vec<Session>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE parent_session_id=?1 ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([parent], row_to_session)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }

@@ -6,9 +6,10 @@ Windows 上的自托管 AI 编程服务器：Rust（axum + SQLite）后端 + Rea
 
 - 版本：`coder --version`（唯一来源 `Cargo.toml`），或 `GET /api/health` 的 `version` 字段。
 - 发版记录：[`CHANGELOG.md`](CHANGELOG.md)。
-- **schema 变动时旧库会被完整归档**：`data.db` 的版本与代码不符时，先 `VACUUM INTO` 出一份
-  `data.db.rebuild-<时间戳>` 副本，再重建空库（本仓没有迁移层）。归档副本永不按数量回收，
-  `/api/health` 的 `db.last_rebuild_stamp` 直接报出它的时间戳。见 `docs/CONFIGURATION.md` §8.1。
+- **schema 变动时旧库就地迁移、不丢历史**：`data.db` 的版本旧于代码且在可迁移范围内时，先 `VACUUM INTO`
+  出一份 `data.db.premigrate-<时间戳>` 回滚副本，再逐链 `v(n) → v(n+1)` 升级（`db/migrations/`），数据保留。
+  低于可迁移基线或相距超过上限才归档重建（`data.db.rebuild-<时间戳>`，历史不保留）；库比程序新则拒绝启动。
+  两种副本均不按数量回收，`/api/health` 的 `db.last_premigrate_stamp` / `db.last_rebuild_stamp` 直接报出。见 `docs/CONFIGURATION.md` §8.1。
 
 ## 快速开始
 
