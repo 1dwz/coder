@@ -385,6 +385,8 @@ async fn 工具下发按身份裁剪() {
 async fn 先选团队未开口也立即兑现() {
     let (state, lead, _guard) = setup("select-before-say");
     select_team(&state, Some(&lead), "开发队").unwrap();
+    // 全局默认预设**压不过**团队层（真机上全局默认是「自主交付助手」，曾让 source 报错）。
+    crate::models::select(&state.db, "编程专家").unwrap();
     let row = state.db.get_session(&lead).unwrap().unwrap();
     assert_eq!(
         row.team_id.as_deref(),

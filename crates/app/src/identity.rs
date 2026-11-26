@@ -231,14 +231,14 @@ fn merge_append(workspace: Option<String>, team: Option<String>) -> Option<Strin
 
 /// 角色正文来自哪里（`None` = 内置默认）。供预览端点与日志说清「角色来自哪」。
 pub fn role_source(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> RoleSource<'static> {
-    // 团队层**只在工作区没有 `.coder/system.md` 时**才换得了角色（`load` 里 `t.role.or(role)`
-    // 的 `role` 此时已是工作区文件）。这里保持同一优先级，否则正文与 source 又会分叉。
-    let (ws_role, ws_source) = resolve_role(db, cwd, session);
-    if ws_role.is_some() {
+    // 与 `load` 同一优先级：**只有工作区文件**（`.coder/system.md` / `.pi/system.md`）压得过团队层；
+    // 全局默认预设压不过（团队选中即队长身份）。判据是 `RoleSource::Project`，不是「有没有角色」——
+    // 真机上全局默认是「自主交付助手」时，正文已是主控的、source 却报预设（2026-11-26 实测）。
+    let ws_source = resolve_role(db, cwd, session).1;
+    if matches!(ws_source, RoleSource::Project(_)) {
         return ws_source;
     }
     match team_layer(db, session) {
-        // 角色目录被删时 `role` 为 None（回落全局默认），source 也要如实回落，不报一个不存在的目录。
         Some(t) if t.role.is_some() => match t.source {
             Some(id) => RoleSource::Preset(id),
             None => ws_source,
