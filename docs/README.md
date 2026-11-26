@@ -49,6 +49,7 @@
 | `DESIGN-prompt-docs-format.md` | 释放文档的物理布局与文件格式：为什么只释放到 `<数据目录>/docs/`、YAML frontmatter `description` 约定、`coder-` 前缀与启动覆盖语义 | 现状描述 |
 | `DESIGN-prompt-injection-extract.md` | 规则与记忆的注入提取：frontmatter 键、四档短路判定、`render_for_prompt` 的实际拼装顺序与行形态、上限与静默淘汰 | 现状描述 |
 | `DESIGN-codex-parity.md` | codex 对标矩阵：12 个机制的差距分析与落点、两条「明确不做」的理由 | 设计依据 |
+| `DESIGN-db-upgrade.md` | **数据库升级（迁移链）**：为什么逐链而非直跳、版本号即结构指纹、单步一事务、哪些变更必须走重建、`premigrate-*` 与 `rebuild-*` 的分工、门禁与用例清单 | 设计依据（待实现） |
 
 ## 命名约定
 
