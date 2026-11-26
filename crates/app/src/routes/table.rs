@@ -1,4 +1,4 @@
-//! 路由表：68 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：72 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -142,6 +142,14 @@ pub fn router() -> Router<SharedState> {
         .route("/api/models", get(models::list_models))
         .route("/api/models/select", post(models::select_model))
         .route("/api/models/:id/body", get(models::model_body))
+        // 团队（多角色）：列表 / 切换 / 编辑 / 删除，以及会话维度的名册与任务。
+        .route("/api/teams", get(teams::list_teams))
+        .route("/api/teams/select", post(teams::select_team))
+        .route(
+            "/api/teams/:id",
+            axum::routing::put(teams::save_team).delete(teams::delete_team),
+        )
+        .route("/api/sessions/:id/team", get(teams::session_team))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/api/dirs", get(list_dirs))

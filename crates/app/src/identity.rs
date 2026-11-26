@@ -26,6 +26,18 @@
 //! - `.pi/system.md`：兼容既有工作区（`.pi/` 是历史遗留目录）。两者同时存在时只读前者，
 //!   并在日志里说清后者被忽略——两份各说一套时模型无从判断听谁。
 //!
+//! # 团队会话（2026-11-26，多角色团队）
+//!
+//! 会话绑定了团队（`sessions.team_id`）时，本模块再叠一层：
+//!
+//! | 会话 | `role` 取自 | `append` 追加 |
+//! |---|---|---|
+//! | 队长会话（`parent_session_id` 为空） | 队长角色的 `system.md`（**覆盖**预设，团队选中即队长身份） | `team::runtime::leader_prompt_append`（协作纪律 + 名册 + 队长任务书） |
+//! | 成员子会话（`parent_session_id` 有值） | 该成员角色的 `system.md` | `team::runtime::member_prompt_append`（成员纪律 + 它的任务书） |
+//!
+//! 团队段是**追加**而不是替换：队长/成员的人设仍由各自角色的 `system.md` 决定，
+//! 团队只回答「在这支团队里怎么协作」。工作区的 `.coder/system.md` 仍优先（项目级比团队更具体）。
+//!
 //! # 不变量
 //!
 //! - 逐字节稳定：同一份文件内容 → 同一段文本（system 是 KV cache 前缀，任何抖动都贵）。
@@ -138,7 +150,75 @@ pub(crate) fn effective_preset(db: &crate::db::Db, session: Option<&str>) -> Opt
 pub fn load(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> SystemOverride {
     let (role, _) = resolve_role(db, cwd, session);
     let append = read_text(&Path::new(cwd).join(APPEND_FILE), "append_system");
-    SystemOverride { role, append }
+    // 团队层：队长/成员的身份与协作纪律。只在本会话绑定了团队时才叠。
+    let team = team_layer(db, session);
+    match team {
+        Some(t) => SystemOverride {
+            // 队长的身份强制取队长角色（团队选中即队长身份）；成员取成员角色。
+            // 工作区 `.coder/system.md` 若有则仍优先（上面 resolve_role 已判）。
+            role: t.role.or(role),
+            append: merge_append(append, t.append),
+        },
+        None => SystemOverride { role, append },
+    }
+}
+
+/// 团队层解析结果：`role` = 队长/成员角色的正文（None = 用默认解析）；`append` = 团队段。
+struct TeamLayer {
+    role: Option<String>,
+    append: Option<String>,
+}
+
+/// 按会话归属解析团队层：队长会话 → 队长身份 + 队长任务书；成员子会话 → 成员身份 + 成员任务书。
+///
+/// 任何一步读不到（团队被删、角色目录被删、库故障）都返回 `None` 并告警：退化为单 agent
+/// 而不是让一次 system 装配失败——但成员子会话退化成单 agent 会丢掉「必须 team_report」
+/// 的纪律，所以成员路径下即使团队读不到也至少补一段最小纪律。
+fn team_layer(db: &crate::db::Db, session: Option<&str>) -> Option<TeamLayer> {
+    let sid = session.map(str::trim).filter(|s| !s.is_empty())?;
+    let s = match db.get_session(sid) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::warn!(session = %sid, "读取会话团队归属失败，按单 agent 装配: {e:#}");
+            return None;
+        }
+    };
+    let team_id = s.team_id.clone()?;
+    let team = match crate::team::def::load(&team_id) {
+        Some(t) => t,
+        None => {
+            tracing::warn!(team = %team_id, session = %sid, "会话绑定的团队已不可用，按单 agent 装配");
+            return None;
+        }
+    };
+    match s.parent_session_id.as_deref() {
+        None => Some(TeamLayer {
+            role: crate::models::role_body(&team.lead),
+            append: Some(crate::team::runtime::leader_prompt_append(&team)),
+        }),
+        Some(_) => {
+            // 成员子会话：成员 id 存在 `title` 里（建子会话时写入）。
+            let member_id = s.title.clone();
+            let role = crate::models::role_body(&member_id);
+            Some(TeamLayer {
+                role,
+                append: crate::team::runtime::member_prompt_append(&team, &member_id),
+            })
+        }
+    }
+}
+
+/// 把工作区的 `append_system.md` 与团队段合并：工作区段在前，团队段在后。
+///
+/// 顺序理由：工作区段是「这个仓库里的额外要求」，团队段是「在这支团队里怎么协作」；
+/// 越具体的越靠后（与规则的层叠同向），模型读到后面时前者已在上下文里。
+fn merge_append(workspace: Option<String>, team: Option<String>) -> Option<String> {
+    match (workspace, team) {
+        (None, None) => None,
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+    }
 }
 
 /// 角色正文来自哪里（`None` = 内置默认）。供预览端点与日志说清「角色来自哪」。

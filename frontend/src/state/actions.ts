@@ -408,3 +408,36 @@ export function useRoleActions() {
     },
   }
 }
+
+/**
+ * 团队写动作（`/api/teams`）。与 `useRoleActions` 同一理由：缓存失效只在这一层做。
+ *
+ * 失效 `teams` + `sessionTeam`（成员子会话与任务随团队变）+ `prompt`（队长 system 变了）
+ * + `sessions`（会话 DTO 的团队归属）。
+ */
+export function useTeamActions() {
+  const qc = useQueryClient()
+  const invalidateAll = async () => {
+    await qc.invalidateQueries({ queryKey: ['teams'] })
+    await qc.invalidateQueries({ queryKey: ['sessionTeam'] })
+    await qc.invalidateQueries({ queryKey: ['prompt'] })
+    await qc.invalidateQueries({ queryKey: ['sessions'] })
+  }
+  return {
+    /** `id` 为空串 = 回到单 agent。 */
+    async select(id: string, sessionId?: string | null) {
+      const r = await api.selectTeam(id, sessionId)
+      await invalidateAll()
+      return r
+    },
+    async save(id: string, body: import('@/api/client').TeamSaveReq) {
+      const r = await api.saveTeam(id, body)
+      await invalidateAll()
+      return r
+    },
+    async remove(id: string) {
+      await api.deleteTeam(id)
+      await invalidateAll()
+    },
+  }
+}

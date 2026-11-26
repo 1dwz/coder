@@ -684,6 +684,39 @@ export const api = {
       { signal },
     ),
 
+  /**
+   * 团队（多角色）：`<数据目录>/Models/<团队>/team.json`。
+   *
+   * `selected` 为 `null` = 单 agent。与 `models` 同一口径：不带 `sessionId` 读全局默认，
+   * 带了才回答「本会话锁没锁」。
+   */
+  teams: (sessionId?: string | null, signal?: AbortSignal) =>
+    request<TeamsResponse>(
+      sessionId ? `/api/teams?session_id=${encodeURIComponent(sessionId)}` : '/api/teams',
+      { signal },
+    ),
+
+  /** 切换团队；`id` 为空串 = 回到单 agent。 */
+  selectTeam: (id: string, sessionId?: string | null) =>
+    request<{ selected: string | null }>('/api/teams/select', {
+      method: 'POST',
+      body: sessionId ? { id, session_id: sessionId } : { id },
+    }),
+
+  /** 新建 / 保存一支团队（后端先校验再落盘）。 */
+  saveTeam: (id: string, body: TeamSaveReq) =>
+    request<TeamRow>(`/api/teams/${encodeURIComponent(id)}`, { method: 'PUT', body }),
+
+  /** 删除团队定义（不动角色目录）。 */
+  deleteTeam: (id: string) =>
+    request<void>(`/api/teams/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  /** 某会话的名册（含各成员忙碌状态）与任务列表。 */
+  sessionTeam: (sessionId: string, signal?: AbortSignal) =>
+    request<SessionTeamResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/team`, {
+      signal,
+    }),
+
   mcpServers: (cwd: string | null, signal?: AbortSignal) =>
     // 项目级 `.coder/mcp.json` 属于**某个工作区**：不带 cwd 时后端只列全局层，
     // 界面会显示「没有配置 MCP server」——而死活找不到的项目配置就在那个工作区的文件里。
@@ -964,6 +997,75 @@ type ModelsResponse = {
    */
   locked?: boolean
   presets: ModelPresetRow[]
+}
+
+/** `GET /api/teams` 的一个成员条目。 */
+export type TeamMemberRow = {
+  /** 角色 id（`Models/` 下的目录名，引用而非复制） */
+  id: string
+  /** 任务书里的团队内职责（空 = 用角色档案的 description） */
+  role: string
+  /** 只给它自己的团队内补充指令（队长的就是工作流） */
+  instructions: string
+  /** 生效职责：任务书优先，空则回落角色档案 */
+  effective_role: string
+  is_lead: boolean
+  /** 它的角色目录还在不在（被删是合法动作，如实报） */
+  agent_exists: boolean
+}
+
+/** `GET /api/teams` 的一支团队。 */
+export type TeamRow = {
+  id: string
+  lead: string
+  description: string
+  members: TeamMemberRow[]
+}
+
+/** `GET /api/teams`。`selected` 为 `null` = 单 agent。 */
+export type TeamsResponse = {
+  root: string
+  selected: string | null
+  /** 只在带 `session_id` 时下发：该会话已开始、团队不可再换 */
+  locked?: boolean
+  teams: TeamRow[]
+}
+
+/** `PUT /api/teams/:id` 的请求体。 */
+export type TeamSaveReq = {
+  lead: string
+  description: string
+  members: { id: string; role: string; instructions: string }[]
+}
+
+/** `GET /api/sessions/:id/team` 的成员运行态。 */
+export type TeamMemberState = {
+  id: string
+  session_id: string
+  /** idle / queued / running */
+  status: string
+  task_id: string | null
+}
+
+export type TeamTaskRow = {
+  id: string
+  member: string
+  status: string
+  task: string
+  result: string | null
+  error: string | null
+  created_at: string
+  updated_at: string
+}
+
+/** `GET /api/sessions/:id/team`。`team` 为 `null` = 该会话不是团队会话（或团队已不存在）。 */
+export type SessionTeamResponse = {
+  team: TeamRow | null
+  missing?: string
+  error?: string
+  is_lead?: boolean
+  members: TeamMemberState[]
+  tasks: TeamTaskRow[]
 }
 
 type McpResponse = {

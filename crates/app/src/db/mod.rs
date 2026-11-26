@@ -24,6 +24,7 @@ mod schema;
 mod sessions;
 mod stats;
 mod storage;
+mod team_tasks;
 mod todos;
 mod types;
 
@@ -36,6 +37,7 @@ use self::types::*;
 // 对外（`crate::db::X`）仍被引用的条目必须重新导出：`pub use` 要求条目本身是 `pub`。
 pub(crate) use self::schema::delete_session_rows;
 pub(crate) use self::schema::table_exists;
+pub(crate) use self::team_tasks::fail_orphan_running_team_tasks;
 // 「成对历史」判据的唯一解析实现：数「这条 assistant 声明了几次调用」。
 // 不重新导出的话 `use self::types::*` 的 glob 不会把 `pub(crate)` 项传到 `crate::db` 之外。
 pub use self::goals::{
@@ -43,6 +45,7 @@ pub use self::goals::{
     GOAL_STATUS_BUDGET_LIMITED, GOAL_STATUS_COMPLETE, GOAL_STATUS_PAUSED,
     GOAL_STATUS_USAGE_LIMITED, UNLIMITED_GOAL_TURNS,
 };
+pub use self::team_tasks::{TeamTask, TeamTaskFull, TEAM_TASK_QUEUED, TEAM_TASK_RUNNING};
 pub(crate) use self::types::parse_tool_call_ids;
 pub use self::types::InputFull;
 pub use self::types::Message;

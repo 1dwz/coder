@@ -69,6 +69,7 @@ mod settings;
 mod skills;
 mod state;
 mod system_prompt;
+mod team;
 /// 临时落盘的按时间窗回收（`out-*.txt` / `paste*.txt`）——**唯一实现**。
 ///
 /// 曾经两份逐行重复的副本在两个模块里各自演化，漏改一侧的症状是

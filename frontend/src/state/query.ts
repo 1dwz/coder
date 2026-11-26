@@ -42,6 +42,8 @@ export const queryKeys = {
    */
   skills: (cwd: string | null) => ['skills', cwd ?? ''] as const,
   models: (sessionId?: string | null) => ['models', sessionId ?? ''] as const,
+  teams: (sessionId?: string | null) => ['teams', sessionId ?? ''] as const,
+  sessionTeam: (sessionId: string) => ['sessionTeam', sessionId] as const,
   commands: (cwd: string) => ['commands', cwd] as const,
   mcp: ['mcp'] as const,
   mcpOf: (cwd: string | null) => ['mcp', cwd ?? ''] as const,
@@ -218,6 +220,33 @@ export function useModels(sessionId?: string | null) {
     staleTime: 30_000,
   })
 }
+/**
+ * 团队清单（`GET /api/teams`）。与 `useModels` 同一口径：`sessionId` 带进去让后端回答「锁没锁」。
+ */
+export function useTeams(sessionId?: string | null) {
+  return useQuery({
+    queryKey: queryKeys.teams(sessionId),
+    queryFn: ({ signal }) => api.teams(sessionId, signal),
+    staleTime: 30_000,
+  })
+}
+
+/**
+ * 某会话的名册与任务（`GET /api/sessions/:id/team`）。
+ *
+ * 轮询：成员状态由后台 run 推进，没有事件流可订阅；3s 足够让「成员条」跟上，
+ * 又不至于让一个开着团队会话却切走的标签页持续打接口（`refetchIntervalInBackground` 默认关）。
+ */
+export function useSessionTeam(sessionId: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.sessionTeam(sessionId ?? ''),
+    queryFn: ({ signal }) => api.sessionTeam(sessionId!, signal),
+    enabled: Boolean(sessionId) && enabled,
+    refetchInterval: 3_000,
+    staleTime: 0,
+  })
+}
+
 export function useMcpServers(cwd: string | null) {
   return useQuery({
     queryKey: queryKeys.mcpOf(cwd),

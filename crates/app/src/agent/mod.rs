@@ -167,6 +167,9 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
                 // 位置必须在这里而不是 `create_with_images`：建会话不锁（用户可能还没选完），
                 // 真正开始才是锁点。幂等：已有绑定行就不动。
                 crate::session_presets::bind_on_first_message(&state.db, &run.session_id);
+                // 团队绑定与角色绑定是**同一个锁点**：首条 user 消息落库即快照全局默认，
+                // 并把团队 id 写进 `sessions.team_id`（`identity::load` 据此装配队长身份）。
+                crate::team::runtime::bind_on_first_message(&state.db, &run.session_id);
                 if let Err(e) = state.db.set_run_user_message(&run_id, m.id) {
                     tracing::warn!(run = %run_id, "回填 user 消息 id 失败: {e:#}");
                 }
@@ -392,6 +395,12 @@ async fn finalize_run(
     tracing::info!(run = %run_id, status, "任务结束");
     // 本 run 的 turn-budget 计数到此为止（Qoder `turnCount` 随 run 结束消亡，不跨请求）。
     turn_budget::finish(state, session_id, run_id);
+    // 团队成员子会话的 run 收尾：没回报就标 failed 并回注队长；车道空出来就启动下一条。
+    // 放在终态落库之后、活跃 entry 释放之前：回注走 `request_input`，要的是**队长**的
+    // 活跃 entry（与此 entry 无关），而 `on_member_run_finished` 本身只读 DB。
+    if crate::team::runtime::is_member_session(&state.db, session_id) {
+        crate::team::runtime::on_member_run_finished(state, session_id, status, error.as_deref());
+    }
     // **释放本 run 的活跃 entry 必须先于队列推进**：`promote_queued_run` 的第一道守卫是
     // 「本会话已有活跃 run 则让位」（`active_run_for_session` 读的是**内存 entry**），
     // 若 entry 未释放就推进，新任务会被这道守卫静默跳过——队列永远不动、标记一直亮着。
@@ -563,6 +572,9 @@ pub(crate) async fn assemble_tool_defs(
     crate::tool_assembly::append_conditional_defs(&mut defs, &skill_names, &command_names);
     // 目标工具：判据唯一实现在 `goal::enabled`（与续跑、用户命令同一函数）。
     crate::tool_assembly::append_goal_defs(&mut defs, crate::goal::enabled(&state.db));
+    // 团队工具：**谁能调哪个由下发集合决定**。队长拿委派/取消，成员拿 team_report；
+    // 对模型而言看不到的工具完全不可见——下发一个只会报错的工具只会诱使它反复试错。
+    crate::team::tool::append_team_defs(&mut defs, &state.db, session);
     // **不做任何裁剪**：`apply_pipeline` 由调用方（[`build_tool_defs`]）执行。
     (defs, skill_names, command_names)
 }

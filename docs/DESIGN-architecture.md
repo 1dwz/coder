@@ -47,14 +47,14 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 层 | 目录/文件 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
 | 进程装配 | `main.rs`（入口）与 `app.rs` / `boot.rs` / `watch.rs` / `runner.rs` / `cli.rs`、`state.rs`、`paths.rs`、`session_slot.rs` | 启动顺序、常驻任务、共享状态、路径解析；`session_slot.rs` 是会话级进程内小槽（`AppState` 持有，`goal` 只经 `goal::state` 存不透明载荷） | 不含业务判定 |
-| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `chat` / `files` / `tasks` / `settings` / `models` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `notify` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `chat` / `files` / `tasks` / `settings` / `models` / `teams` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `notify` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/`、`context/` | 活跃注册表、事件出口、轮次循环、上下文压缩（分组 / 摘要 / 硬裁剪） | 不解析 HTTP |
 | 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
-| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`builtin_skills.rs`、`goal/`、`git/`、`memory.rs`、`thinking/` | 能做什么 | 不管权限（权限在 `pipeline`） |
+| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`builtin_skills.rs`、`goal/`、`team/`、`git/`、`memory.rs`、`thinking/` | 能做什么；`team/` 是多角色团队（`def` 读写 `Models/<团队>/team.json`、`runtime` 管成员子会话与任务、`tool` 是 `team_*` 工具、`seed` 播种内置阵容） | 不管权限（权限在 `pipeline`）；`team` 不反向依赖 `agent`（启动成员 run 经 `RunManager::spawn_run` 回调，收尾由 `agent::finalize_run` 调 `team::runtime::on_member_run_finished`） |
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 主 agent 只有一条装配路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 文档索引 / 能力清单 / 环境编排成 system，其中只有 `role` 可被 `.coder/system.md`（优先）/ `.pi/system.md` 替换，`.coder/append_system.md` 追加在末尾 |
+| 提示词 | `identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 主 agent 只有一条装配路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 文档索引 / 能力清单 / 环境编排成 system，其中只有 `role` 可被 `.coder/system.md`（优先）/ `.pi/system.md` 替换，`.coder/append_system.md` 追加在末尾；会话绑定团队时 `identity::load` 再叠一层（队长 / 成员角色 + 协作纪律与任务书），仍是追加不替换 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |

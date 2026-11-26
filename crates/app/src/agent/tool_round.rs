@@ -235,6 +235,25 @@ pub(super) async fn execute_tool_round(
                         }
                         Ok(result)
                     }
+                    // 团队工具：队长的委派 / 等待 / 查询 / 取消 / 名册，成员的 team_report。
+                    // 身份由**会话归属**判（`parent_session_id`），不由模型自报。
+                    // 不进 `MUTATING_TOOLS`：它们改的是任务表与成员 run，不是工作区。
+                    Some(name) if crate::team::tool::is_team_tool(name) => {
+                        if name == crate::team::tool::WAIT {
+                            Ok(crate::team::tool::wait_async(
+                                state,
+                                session_id,
+                                crate::team::runtime::is_member_session(&state.db, session_id),
+                                &args,
+                                Some(sink.cancel_receiver()),
+                            )
+                            .await)
+                        } else {
+                            Ok(serde_json::Value::String(
+                                crate::team::tool::execute(state, session_id, name, &args),
+                            ))
+                        }
+                    }
                     // 目标工具：`get_goal` / `create_goal` / `update_goal`。
                     //
                     // 执行体需要 `SharedState`（读库、取设置上限）与 `sink`（把状态变化推给

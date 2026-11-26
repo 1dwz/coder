@@ -127,6 +127,11 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
     if let Err(e) = crate::models::seed_default(crate::prompt_builtin::DEFAULT_ROLE) {
         tracing::warn!("落盘内置默认预设失败（不影响运行）: {e:#}");
     }
+    // 内置团队播种（主控 + 编程 / 设计 / 审查专家 + 「设计工作流」团队）：与默认预设同一
+    // 三条边界——不覆盖、失败不阻塞启动、只在缺失时写。
+    if let Err(e) = crate::team::seed::seed_builtin() {
+        tracing::warn!("落盘内置团队失败（不影响运行）: {e:#}");
+    }
 
     // 宿主自带规则释放到 `<数据目录>/rules/`：`coder-*` **每次启动整份覆盖**（与上面两条预设
     // 播种相反——它们是宿主发布的提示词内容，按旧说明书干活比覆盖用户标注贵得多）。
@@ -227,6 +232,9 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
 pub(crate) async fn recover_after_restart(state: SharedState) {
     // 主 run：必须用 spawn_run 重新调度（不能用裸 tokio::spawn，否则 runs.status 永停 running）。
     recover_runs(state.clone()).await;
+    // 团队任务：`running` 的成员 run 已随进程消失 → 如实标 failed（队长会被告知）；
+    // `queued` 的还没跑 → 重新拉起。必须在 recover_runs 之后：拉起成员 run 要用 spawn_run 回调。
+    crate::team::runtime::recover_after_restart(&state);
     // 目标：被中断的那一轮已在上面重新排队；这里补的是「上一轮已正常结束、进程随即重启」
     // 的 active 目标。`continue_if_idle` 会为已有活跃/排队任务的会话让位。
     crate::goal::stop::resume_active_goals(&state);

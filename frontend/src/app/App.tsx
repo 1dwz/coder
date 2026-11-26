@@ -8,6 +8,7 @@ import { useAudioUnlock } from '@/app/useAudioUnlock'
 import { useMediaQuery } from '@/app/useMediaQuery'
 import { Composer } from '@/features/composer/Composer'
 import { GoalBar } from '@/features/goal/GoalBar'
+import { TeamBar } from '@/features/team/TeamBar'
 import { NoticeHost } from '@/features/panels/NoticeHost'
 import { Panels } from '@/features/panels/Panels'
 import { TokenGate } from '@/features/panels/TokenGate'
@@ -481,6 +482,8 @@ function SessionPane({
       {route.view === 'settings' ? null : <NoticeHost />}
       {/* 目标条紧贴输入区上方：它回答「我接下来还会自动干活吗」。无目标时不占高度。 */}
       {route.view === 'settings' ? null : <GoalBar sessionId={sessionId} />}
+      {/* 团队名册条：同样紧贴输入区上方，回答「谁在忙、谁空闲」。非团队会话不占高度。 */}
+      {route.view === 'settings' ? null : <TeamBar sessionId={sessionId} />}
       {session ? <Composer sessionId={sessionId} cwd={session.cwd} /> : null}
     </>
   )

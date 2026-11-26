@@ -306,9 +306,6 @@ impl Db {
 
     /// 把一个会话标成团队会话（队长）或成员子会话。
     ///
-    /// `allow(dead_code)`：由 `team` 模块消费（多角色团队第二步落地）；
-    /// 本提交只落迁移层与列，先把数据面备好。
-    #[allow(dead_code)]
     ///
     /// 两列一起写：它们描述同一件事——「这个会话在哪个团队里扮什么角色」。
     /// 成员子会话：`parent` = 队长会话 id、`team` = 团队 id；队长会话：`parent = None`。
@@ -609,7 +606,6 @@ impl Db {
     }
 
     /// 某个队长会话下的全部成员子会话（按创建顺序）。
-    #[allow(dead_code)]
     pub fn list_member_sessions(&self, parent: &str) -> anyhow::Result<Vec<Session>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&format!(

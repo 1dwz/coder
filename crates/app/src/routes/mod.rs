@@ -44,6 +44,8 @@ mod notify;
 mod sessions;
 mod settings;
 mod table;
+/// 团队（`<数据目录>/Models/<团队>/team.json`）：列表、切换、编辑、删除；会话名册与任务。
+mod teams;
 mod webassets;
 
 pub(in crate::routes) use self::chat::*;
