@@ -397,6 +397,12 @@ async fn 先选团队未开口也立即兑现() {
         "预览已按队长身份装配"
     );
     assert!(ov.append.unwrap().contains("<team>"));
+    // 正文是队长的，`role_source` 就必须说队长——2026-11-26 真机冒烟抓到它报的是全局默认预设。
+    assert_eq!(
+        crate::identity::role_source(&state.db, "D:/ws", Some(&lead)).label(),
+        format!("Models/主控/{}", crate::models::SYSTEM_FILE),
+        "role_source 必须与实际下发的正文一致"
+    );
     let mut defs = Vec::new();
     crate::team::tool::append_team_defs(&mut defs, &state.db, Some(&lead));
     assert!(
@@ -405,6 +411,11 @@ async fn 先选团队未开口也立即兑现() {
     );
     // 切回单 agent 也要把列清掉
     select_team(&state, Some(&lead), "").unwrap();
+    assert_ne!(
+        crate::identity::role_source(&state.db, "D:/ws", Some(&lead)).label(),
+        format!("Models/主控/{}", crate::models::SYSTEM_FILE),
+        "切回单 agent 后 role_source 不再报队长"
+    );
     assert!(state
         .db
         .get_session(&lead)

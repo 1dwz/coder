@@ -167,6 +167,10 @@ pub fn load(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> SystemOverr
 struct TeamLayer {
     role: Option<String>,
     append: Option<String>,
+    /// 团队层把 `role` 换成了谁（队长 / 成员角色 id）。`role_source()` 必须报它——
+    /// 否则会出现「正文是主控的、source 却说来自全局默认预设」的自相矛盾
+    /// （2026-11-26 真机冒烟抓到：`resolve_role().1` 完全绕过团队层）。
+    source: Option<String>,
 }
 
 /// 按会话归属解析团队层：队长会话 → 队长身份 + 队长任务书；成员子会话 → 成员身份 + 成员任务书。
@@ -198,6 +202,7 @@ fn team_layer(db: &crate::db::Db, session: Option<&str>) -> Option<TeamLayer> {
         None => Some(TeamLayer {
             role: crate::models::role_body(&team.lead),
             append: Some(crate::team::runtime::leader_prompt_append(&team)),
+            source: Some(team.lead.clone()),
         }),
         Some(_) => {
             // 成员子会话：成员 id 存在 `title` 里（建子会话时写入）。
@@ -206,6 +211,7 @@ fn team_layer(db: &crate::db::Db, session: Option<&str>) -> Option<TeamLayer> {
             Some(TeamLayer {
                 role,
                 append: crate::team::runtime::member_prompt_append(&team, &member_id),
+                source: Some(member_id),
             })
         }
     }
@@ -225,7 +231,20 @@ fn merge_append(workspace: Option<String>, team: Option<String>) -> Option<Strin
 
 /// 角色正文来自哪里（`None` = 内置默认）。供预览端点与日志说清「角色来自哪」。
 pub fn role_source(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> RoleSource<'static> {
-    resolve_role(db, cwd, session).1
+    // 团队层**只在工作区没有 `.coder/system.md` 时**才换得了角色（`load` 里 `t.role.or(role)`
+    // 的 `role` 此时已是工作区文件）。这里保持同一优先级，否则正文与 source 又会分叉。
+    let (ws_role, ws_source) = resolve_role(db, cwd, session);
+    if ws_role.is_some() {
+        return ws_source;
+    }
+    match team_layer(db, session) {
+        // 角色目录被删时 `role` 为 None（回落全局默认），source 也要如实回落，不报一个不存在的目录。
+        Some(t) if t.role.is_some() => match t.source {
+            Some(id) => RoleSource::Preset(id),
+            None => ws_source,
+        },
+        _ => ws_source,
+    }
 }
 
 /// 读工作区的两个角色文件（`.coder/system.md` 优先，`.pi/system.md` 回落）。
