@@ -3540,6 +3540,29 @@ async fn 只想不写不消耗截断续写的配额() {
         plain.iter().any(|c| c.contains("半截正文")),
         "截断轮交付过的半截正文必须落库（carry 未被消费）：{plain:?}"
     );
+    // **次序**：更早的半截正文必须排在本轮 `finish_task` 工具行**之前**。
+    //
+    // carry 行是收尾分支**新插入**的（id 最大），若按自增 id 排序会落到末尾，F5 之后
+    // 用户读到的顺序是「本轮正文 → 结论卡 → 更早的半截」，与流式期相反（7x24 标准：
+    // 流式期渲染顺序必须与 F5 后的 DB 重建一致）。
+    //
+    // 反向对照：把 `persist_carry` 的 `before` 传 `None`（退回按 id 追加），本断言即红。
+    let pos_carry = msgs.iter().position(|m| {
+        m.role == "assistant" && m.content.as_deref().is_some_and(|c| c.contains("半截正文"))
+    });
+    let pos_finish = msgs
+        .iter()
+        .position(|m| m.role == "tool" && m.tool_name.as_deref() == Some("finish_task"));
+    assert!(
+        pos_carry.is_some() && pos_finish.is_some(),
+        "两行都该在：carry={pos_carry:?} finish={pos_finish:?}"
+    );
+    assert!(
+        pos_carry.unwrap() < pos_finish.unwrap(),
+        "更早的半截正文必须排在结论卡之前（当前 carry={:?} finish={:?}）",
+        pos_carry.unwrap(),
+        pos_finish.unwrap()
+    );
     let finished: Vec<serde_json::Value> = msgs
         .iter()
         .filter(|m| m.role == "tool" && m.tool_name.as_deref() == Some("finish_task"))
@@ -3561,6 +3584,64 @@ async fn 只想不写不消耗截断续写的配额() {
     assert!(
         reqs <= independent_max,
         "追问次数应在「两档独立」的预算内（≤ {independent_max}），实际 {reqs}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **收尾分支不得绕过 `/goal` 的 Stop 判定**。
+///
+/// 形态：截断轮只交出**纯空白**正文（`"\n\n"`——`is_empty()` 为假，所以它会进 `carry`），
+/// 紧接着模型成功调用 `finish_task`。`persist_carry` 对纯空白返回 `None`，旧实现把它
+/// 当成「不必再往下走」，在收尾分支里 `None => return`：Stop 判定整块被跳过——目标仍
+/// active、日志一切正常，run 却以 `done` 结束。对 `/goal` 用户就是**目标被静默终止**。
+///
+/// 判据用**请求数**与 `turns_used`（这两项在两种实现下必然不同，不是「看起来对」）：
+/// 修复后第一次 finish 被 deny → 续跑一次，第二次撞 `max_turns = 2` 自动暂停，共 3 次
+/// 请求、`turns_used == 2`；修复前 2 次请求、`turns_used == 0`、目标仍 active。
+///
+/// 反向对照：把收尾分支改回
+/// `match persist_carry(…) { Some(id) => …, None => return Some(text) }`，本用例即红。
+#[tokio::test]
+async fn 收尾分支的空白carry不得绕过目标判定() {
+    let (state, dir) = test_state("finish-carry-stop-check");
+    let stub = stub_llm(vec![
+        // 截断轮：正文只有空白 → 进 carry，而 `trim()` 后为空
+        sse_truncated("\n\n"),
+        sse_finish_task(None, "第一次收尾"),
+        sse_finish_task(None, "第二次收尾"),
+        // 兜底：实现若算错还会再问，这里给一条，避免用例挂死
+        sse_finish_task(None, "兜底收尾"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "把任务做完");
+    state
+        .db
+        .replace_session_goal(&sid, "把任务做完", None, 2, None)
+        .unwrap();
+
+    spawn_run(state.clone(), run_id.clone()).await.unwrap();
+
+    let reqs = stub.requests().len();
+    let after = state.db.get_run(&run_id).unwrap().unwrap();
+    let goal = crate::goal::manager::refresh(&state.db, &sid)
+        .unwrap()
+        .expect("目标行必须还在");
+    assert!(
+        reqs >= 3,
+        "第一次 finish 必须被 Stop 判定 deny 并续跑（实际 {reqs} 次请求，run={:?}，\
+         goal turns={} status={}）——收尾分支绕过了目标判定",
+        after.status,
+        goal.turns_used,
+        goal.status
+    );
+    assert_eq!(goal.turns_used, 2, "两次收尾各记一轮");
+    assert_eq!(
+        goal.status,
+        crate::db::GOAL_STATUS_PAUSED,
+        "撞上 max_turns = 2 → 自动暂停（而不是无声停在 active）"
     );
 
     stub.server.abort();

@@ -706,15 +706,21 @@ async fn run_exec_inner(
                     // 于事件流里，终态回收一过就再也查不到（用户看到的就是「回答从中途
                     // 开始」）。
                     //
-                    // 处置与循环末尾那条完全一致：作为 assistant 行落库（`persist_carry`），
-                    // 并把那些 live 块报成已落库，避免与历史行重复。
+                    // 两条不变量，改这块时都不能破：
+                    //
+                    // 1. **新行必须排在本轮 assistant 行之前**（`persist_carry` 的 `before`）。
+                    //    它是新插入的、id 最大，按 id 追加会让 F5 后的顺序变成
+                    //    「本轮正文 → 结论卡 → 更早的半截」，与流式期相反。
+                    // 2. **落库失败也照常走下面的 `stop_check!()`**：收尾分支曾在这里
+                    //    `None => return`，于是「carry 只是纯空白」或「DB 写失败」这两种
+                    //    **本可以继续跑**的情形会绕过 `/goal` 的 Stop 判定，目标被静默终止。
                     let mut text = message.content.clone().unwrap_or_default();
                     if !carry.is_empty() {
                         let earlier = std::mem::take(&mut carry);
                         let absorbed = std::mem::take(&mut carry_blocks);
-                        match persist_carry(state, session_id, &earlier) {
-                            Some(id) => emit_block_persisted(sink, id, &absorbed),
-                            None => return Some(format!("{earlier}{text}")),
+                        let anchor = assistant_msg.as_ref().ok().map(|m| m.id);
+                        if let Some(id) = persist_carry(state, session_id, &earlier, anchor) {
+                            emit_block_persisted(sink, id, &absorbed);
                         }
                         text = format!("{earlier}{text}");
                     }

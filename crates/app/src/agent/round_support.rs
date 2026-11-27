@@ -1,4 +1,4 @@
-//! 轮次循环的**配套判据**：续写提示常量、只思考无正文的判定、结论摘要抽取与落库、
+//! 轮次循环的**配套判据**：续写提示常量、只思考无正文的判定、carry（半截正文）的落库、
 //! 以及工作区上下文段的注入标记。
 //!
 //! 从 `agent/mod.rs` 切出（2026-11-15）。切分只改位置与可见性，**语义一行未改**：
@@ -67,7 +67,7 @@ pub(super) const STREAM_BREAK_HINT: &str = "（系统提示：上一条输出在
 /// 旧实现把它当「空轮」——追问的文案是「你没有输出任何内容」，与模型看到的事实不符
 /// （它明明写了很长的思考），于是模型往往再想一遍还是不写正文。这里明确告诉它：
 /// 思考已经收到了，现在要的是正文。
-pub(super) const REASONING_ONLY_HINT: &str = "（系统提示：你已经输出了思考内容，但没有任何正文。请**直接给出正文**：给出结论、或调用相应工具推进任务，不要再输出一次思考。确实已经交付完整结果时，调用 finish_task 给出结论摘要。）";
+pub(super) const REASONING_ONLY_HINT: &str = "（系统提示：你已经输出了思考内容，但没有任何正文。请**直接给出正文**：给出结论、或调用相应工具推进任务，不要再输出一次思考。确实已经交付完整结果时，调用 finish_task 交付结论。）";
 
 /// 「本轮只有思考、没有正文」在 `finish_reason` 里的哨兵值。
 ///
@@ -143,33 +143,52 @@ pub(crate) fn last_finish_result(messages: &[ChatMessage]) -> Option<serde_json:
 }
 
 /// 终态正文落库：把 `carry` 里那几段**流式已交付、但没有自己的历史行**的半截正文
-/// 补写成一条 assistant 消息。
+/// 补写成一条 assistant 消息。`before` 给出时把它放在那条行**之前**。
 ///
 /// 为什么必须补：`finish_run` 在终态时删掉该 run 的全部重型事件，只留一条 `outcome`
 /// 摘要（见 `db::outcome_payload`），前端刷新/重放对终态 run 一律改从 `messages` 表加载。
 /// 不补的话，那段正文只存在于事件流里，**F5 之后在对话流里消失**。
 ///
-/// 结论本身（`finish_task.blocks`）不再落成 assistant 行：它由工具结果行承载，
-/// 前端按 DSL 渲染成结论卡（2026-11 删 summary 后口径）。这里只处理 `carry`。
+/// 为什么是「之前」：这段正文属于**更早**的一轮，而本轮 assistant 行与工具结果行都已
+/// 落库、id 更大。按 id 追加会让 F5 后的顺序变成「本轮正文 → 结论卡 → 更早的半截」，
+/// 与流式期完全相反（`Db::place_message_before` 里有完整判据）。
+///
+/// 结论本身（`finish_task.blocks`）不落成 assistant 行：它由工具结果行承载，
+/// 前端按 DSL 渲染成结论卡。
 ///
 /// 返回新行 id（写了一行才 `Some`）：调用方要拿它发 `BlockPersisted`，
 /// 把被这条正文行吸收掉的 live 块报成「已落库」。
-pub(crate) fn persist_carry(state: &SharedState, session_id: &str, carry: &str) -> Option<i64> {
+pub(crate) fn persist_carry(
+    state: &SharedState,
+    session_id: &str,
+    carry: &str,
+    before: Option<i64>,
+) -> Option<i64> {
     let trimmed = carry.trim();
     if trimmed.is_empty() {
         return None;
     }
-    match state
+    let m = match state
         .db
         .insert_message(session_id, NewMessage::assistant(trimmed))
     {
-        Ok(m) => Some(m.id),
+        Ok(m) => m,
         Err(e) => {
             // 不阻断收尾：Done 事件已带正文，本轮视图正常，只是刷新后那段正文会丢。
             tracing::warn!(session = %session_id, "终态正文落库失败（刷新后少一段）：{e:#}");
-            None
+            return None;
+        }
+    };
+    if let Some(anchor) = before {
+        if let Err(e) = state.db.place_message_before(session_id, m.id, anchor) {
+            // 定位失败只影响刷新后的先后次序（内容仍在），同样不阻断收尾。
+            tracing::warn!(
+                session = %session_id,
+                "终态正文行定位失败（刷新后次序可能与流式期不同）：{e:#}"
+            );
         }
     }
+    Some(m.id)
 }
 // `resolve_builtin_tool` 以 `pub(crate)` 转出（测试与其它模块要判断工具名归一，
 // 不该各自照抄一份容错匹配规则）。

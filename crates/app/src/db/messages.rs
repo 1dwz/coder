@@ -78,6 +78,26 @@ impl Db {
         })
     }
 
+    /// 把一条**已经落库**的消息移到 `anchor_id` 之前（表层顺序 = 前驱与锚点的中值）。
+    ///
+    /// 用途唯一：`agent::round_support::persist_carry` 补写的那行「更早的半截正文」。
+    /// 它是**新插入**的（id 最大），按 id 排序会落到本轮正文与工具卡之后——F5（或任何
+    /// 一次 `list_messages` 重拉）之后用户看到的是「结论 → 更早的半截」，与流式期相反，
+    /// 正是本仓「流式期渲染顺序必须与 F5 后的 DB 重建一致」那条硬要求禁止的形态。
+    /// 按 `surface_seq` 定位后两边得到同一顺序。
+    ///
+    /// 锚点不存在 / 不属于该会话 / 语句失败时**不改动任何行**（顺序退回 id 序）：
+    /// 记错位置只是观感问题，让落库失败才是真丢内容。
+    pub fn place_message_before(
+        &self,
+        session_id: &str,
+        message_id: i64,
+        anchor_id: i64,
+    ) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        place_message_before_conn(&conn, session_id, message_id, anchor_id)
+    }
+
     /// 插入一条「上下文段」消息（`kind='context'`）。
     ///
     /// 用于首轮把技能/规则/记忆/MCP 状态段落库；该标记使「是否已注入」成为

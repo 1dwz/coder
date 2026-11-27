@@ -455,18 +455,9 @@ pub(in crate::db) fn place_message_after_conn(
     message_id: i64,
     anchor_id: i64,
 ) -> anyhow::Result<()> {
-    // 锚点必须属于本会话，否则两端取值会跨会话串味（surface_seq 是全局单调的）。
-    let anchor_seq: Option<Option<f64>> = conn
-        .query_row(
-            "SELECT surface_seq FROM messages WHERE id=?1 AND session_id=?2",
-            rusqlite::params![anchor_id, session_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(anchor_seq) = anchor_seq else {
+    let Some(a) = anchor_seq_of(conn, session_id, anchor_id)? else {
         return Ok(());
     };
-    let a = anchor_seq.unwrap_or(anchor_id as f64);
     // 后继 = 表层顺序严格大于锚点的最近一条；取中值即可保证严格落在两者之间。
     let next: Option<f64> = conn
         .query_row(
@@ -477,10 +468,75 @@ pub(in crate::db) fn place_message_after_conn(
             |r| r.get(0),
         )
         .optional()?;
-    let b = next.unwrap_or(a + 1.0);
-    let mid = (a + b) / 2.0;
-    // 中值退化为端点（浮点精度耗尽）时只能追加到末尾，避免退化成相等而破坏严格次序。
-    let placed = if mid > a && mid < b { mid } else { a + 1.0 };
+    place_between_conn(conn, session_id, message_id, a, next)
+}
+
+/// 把消息放到 `anchor_id` **之前**（表层顺序取前驱与锚点的中值）。
+///
+/// 与 [`place_message_after_conn`] 同一套判据，只是空档取在另一侧。用途唯一：
+/// 「更早的半截正文」那一行必须排在本轮正文之前（见 `Db::place_message_before`）。
+pub(in crate::db) fn place_message_before_conn(
+    conn: &Connection,
+    session_id: &str,
+    message_id: i64,
+    anchor_id: i64,
+) -> anyhow::Result<()> {
+    let Some(b) = anchor_seq_of(conn, session_id, anchor_id)? else {
+        return Ok(());
+    };
+    // 前驱 = 表层顺序严格小于锚点的最近一条。
+    let prev: Option<f64> = conn
+        .query_row(
+            "SELECT COALESCE(surface_seq, CAST(id AS REAL)) AS s FROM messages
+             WHERE session_id=?1 AND COALESCE(surface_seq, CAST(id AS REAL)) < ?2
+             ORDER BY s DESC LIMIT 1",
+            rusqlite::params![session_id, b],
+            |r| r.get(0),
+        )
+        .optional()?;
+    place_between_conn(
+        conn,
+        session_id,
+        message_id,
+        prev.unwrap_or(b - 1.0),
+        Some(b),
+    )
+}
+
+/// 锚点的表层顺序（没定过 `surface_seq` 的行取自身 id）。锚点不存在 / 不属于本会话时
+/// 返回 `None`——锚点必须属于本会话，否则两端取值会跨会话串味（`surface_seq` 全局单调）。
+fn anchor_seq_of(
+    conn: &Connection,
+    session_id: &str,
+    anchor_id: i64,
+) -> anyhow::Result<Option<f64>> {
+    let anchor_seq: Option<Option<f64>> = conn
+        .query_row(
+            "SELECT surface_seq FROM messages WHERE id=?1 AND session_id=?2",
+            rusqlite::params![anchor_id, session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(anchor_seq.map(|s| s.unwrap_or(anchor_id as f64)))
+}
+
+/// 在 `lo` 与 `hi` 之间的空档里给消息定一个表层顺序——**唯一**实现（前/后两个方向共用）。
+///
+/// 中值退化为端点（浮点精度耗尽，需要同一空档被反复二分几十次才会发生）时退回
+/// `lo + 1.0`：次序退化成「与后继相等、按 id 排」，但绝不产生 NaN，也不会退回到与
+/// `lo` 相等而破坏严格次序。
+fn place_between_conn(
+    conn: &Connection,
+    session_id: &str,
+    message_id: i64,
+    lo: f64,
+    hi: Option<f64>,
+) -> anyhow::Result<()> {
+    let mid = hi.map(|b| (lo + b) / 2.0);
+    let placed = match (mid, hi) {
+        (Some(m), Some(b)) if m > lo && m < b => m,
+        _ => lo + 1.0,
+    };
     conn.execute(
         "UPDATE messages SET surface_seq=?2 WHERE id=?1 AND session_id=?3",
         rusqlite::params![message_id, placed, session_id],
