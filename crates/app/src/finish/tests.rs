@@ -244,13 +244,70 @@ fn 空块被保留而不被静默丢弃() {
     assert_eq!(p.report.blocks[2]["v"], "有内容", "只去首尾空白");
 }
 
+/// **整份都没内容**必须被拒——否则「空块保留」+「至少要有一块」互相抵消。
+///
+/// 反向对照：去掉 `parse_finish` 里的 `has_visible_content` 检查，本用例第一段即红
+/// （它会拿到 `ok:true` 与一张一个像素都没有的卡）。
+#[test]
+fn 全部块都没内容时拒绝而不交空白卡() {
+    let e = parse_finish(&ok(json!([{"t": "text"}]))).expect_err("整份无内容必须报错");
+    assert!(
+        e.contains("没有内容") && e.contains("blocks"),
+        "报错要点明「块都没有内容」并指向 blocks：{e}"
+    );
+    // 只有标题也算「没内容」：标题在屏幕上是一行小字，不是交付物。
+    assert!(parse_finish(&ok(json!([{"t": "list", "title": "做了什么"}]))).is_err());
+    // 有一块的 `items` 非空就够——空块（分组标题）本身仍保留。
+    let p = parse_finish(&ok(json!([
+        {"t": "list", "title": "空分类", "items": []},
+        {"t": "list", "items": ["一条"]}
+    ])))
+    .expect("有一块带内容就应通过");
+    assert_eq!(
+        p.report.blocks.len(),
+        2,
+        "空块仍保留：{:?}",
+        p.report.blocks
+    );
+}
+
+/// `report_contract()` 里每一行的示例块都必须**真的能过校验**。
+///
+/// 这是 S7 那条「两份形状描述会漂移」的机械判据：词汇表（`report_contract`）与
+/// 最小形状（`SHAPE_HINT`）本来就是两份文字，只有把它们都喂给同一个解析器，
+/// 漂移才会当场变红而不是等模型照抄被拒（每次拒就是一轮 LLM 请求）。
+#[test]
+fn 词汇表里每一行示例块都能通过校验() {
+    let mut checked = 0;
+    for line in report_contract().lines() {
+        let Some(rest) = line.trim().strip_prefix("- ") else {
+            continue;
+        };
+        let Some((name, body)) = rest.split_once(':') else {
+            panic!("词汇表这一行不是「- 名字: {{…}}」：{line}");
+        };
+        let sample = body.trim_start();
+        let block: Value = serde_json::from_str(sample)
+            .unwrap_or_else(|e| panic!("`{name}` 那行不是合法 JSON: {e}\n{sample}"));
+        assert_eq!(block["t"], name.trim(), "示例的 t 必须等于词汇表里的名字");
+        parse_finish(&ok(json!([block])))
+            .unwrap_or_else(|e| panic!("词汇表里 `{name}` 的示例块通不过校验: {e}"));
+        checked += 1;
+    }
+    assert_eq!(
+        checked,
+        BLOCK_TYPES.len(),
+        "词汇表必须逐行覆盖全部块类型（实际解析到 {checked} 行）"
+    );
+}
+
 #[test]
 fn 条目的容错形态都被接受() {
     let p = parse_finish(&ok(json!([
         {"t": "list", "items": ["a", {"v": "b"}, {"text": "c"}, 42]},
         {"t": "checks", "items": ["只有标签", {"label": "带读数", "value": 3}, {"value": "缺标签"}]},
         {"t": "files", "items": ["src/a.rs", {"path": "src/b.rs", "line": 7}, {"line": 9}]},
-        {"t": "kv", "items": [{"k": "k", "v": 1}, {"k": "k2", "value": "v2"}, {"v": "缺键"}]}
+        {"t": "kv", "items": [{"k": "k", "v": 1}, {"k": "k2", "value": "v2"}, ["内存峰值", "312 MB"], {"v": "缺键"}]}
     ])))
     .unwrap();
     let b = &p.report.blocks;
@@ -275,7 +332,19 @@ fn 条目的容错形态都被接受() {
     );
     assert_eq!(b[3]["items"][0]["v"], "1");
     assert_eq!(b[3]["items"][1]["v"], "v2");
-    assert_eq!(b[3]["items"].as_array().unwrap().len(), 2);
+    // 紧凑形态 `["k", "v"]` 是模型最常写的 kv 写法。
+    //
+    // 反向对照（2026-11 实测缺陷）：删 summary 那次改动里这个分支被误删，而
+    // `normalize_items` 用 `filter_map` 逐项过滤——`None` 就是整条**静默消失**
+    // （`ok:true`、卡片上少一行读数、无日志无报错）。去掉 `Value::Array` 分支本断言即红。
+    assert_eq!(
+        b[3]["items"].as_array().unwrap().len(),
+        3,
+        "两元素数组形态的 kv 条目不得被静默丢弃：{:?}",
+        b[3]["items"]
+    );
+    assert_eq!(b[3]["items"][2]["k"], "内存峰值");
+    assert_eq!(b[3]["items"][2]["v"], "312 MB");
 }
 
 #[test]
@@ -399,7 +468,7 @@ fn 整体体积不设上限_长附属块与尾块都保留() {
 
 #[test]
 fn 描述给的是DSL词汇表加可照抄的示例() {
-    let desc = tool_def().description;
+    let desc = tool_def_def().description;
     // 词汇表：九种块 + 两个外层键都必须出现（模型只读 description 与 schema）。
     for needle in [
         "status", "blocks", "text", "list", "checks", "files", "kv", "table", "code", "md", "note",
@@ -452,7 +521,7 @@ fn json_examples(desc: &str) -> Vec<String> {
 
 #[test]
 fn schema_的_properties_只有_status_与_blocks() {
-    let params = tool_def().parameters.to_string();
+    let params = tool_def_def().parameters.to_string();
     assert!(
         params.contains("\"status\"") || params.contains("status"),
         "{params}"
@@ -470,11 +539,14 @@ fn schema_的_properties_只有_status_与_blocks() {
     // （OpenAI 协议里根是开放对象；写死会让带额外键的调用在部分网关被整体拒收），
     // `required` 精确等于两项必填——多写一个会让模型被迫编造，少写一个会退回试错。
     assert!(
-        tool_def().parameters.get("additionalProperties").is_none(),
+        tool_def_def()
+            .parameters
+            .get("additionalProperties")
+            .is_none(),
         "参数根不得写 additionalProperties（见 tool_schema.rs 头部的约定）"
     );
     assert_eq!(
-        tool_def().parameters["required"],
+        tool_def_def().parameters["required"],
         json!(["status", "blocks"]),
         "两项必填都要写进 schema，不能只写在描述里"
     );
