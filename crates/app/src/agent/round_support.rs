@@ -27,7 +27,7 @@ pub(super) const EMPTY_ROUND_HINT: &str = "（系统提示：你上一轮既没�
 /// 于是任务被记成 error，而答案其实已经交付完）。按实际行为说：再做就调用工具，
 /// 交付完了就 finish_task，否则这段正文就是最终结果。
 pub(super) const FINISH_NUDGE_HINT: &str = "（系统提示：你上一轮只输出了正文、没有调用任何工具。还有未完成的查证/编码/测试就继续调用相应工具；\
-确实已经交付完整结果时，调用 finish_task 给出结论摘要。若下一轮仍然只输出正文，任务将以那段正文作为最终结果结束。）";
+确实已经交付完整结果时，调用 finish_task 交付结论。若下一轮仍然只输出正文，任务将以那段正文作为最终结果结束。）";
 
 /// 输出截断（finish_reason=length）时回填给模型的续写提示。
 pub(super) const TRUNCATION_HINT: &str = "（系统提示：你上一条输出因达到 max_tokens 输出上限被截断，未能完成。请从截断处继续完成任务；如需调用工具请精简参数内容，避免再次截断。完成后调用 finish_task。）";

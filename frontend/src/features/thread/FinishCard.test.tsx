@@ -155,19 +155,54 @@ describe('结论卡：只有一种形状', () => {
     expect(screen.queryByText(/旧版结论卡/)).toBeNull()
   })
 
-  it('v3 历史卡（report.blocks）仍读出块列表；v3 的 summary 不再作为标题渲染', () => {
-    // 读侧兼容的唯一目的是历史卡片不丢内容：块取自 report.blocks，summary 已删除。
+  it('v3 历史卡：块取自 report.blocks，summary 作为结论正文保留（不是标题）', () => {
+    // 2026-11 删 summary 时这里曾断言「summary 不渲染」——那是错的：v3 卡的块往往只有
+    // 分组标题（「做了什么」），结论那句在 summary 里。只渲染 blocks 等于把结论删掉。
+    // 判据用**真实 v3 形状**：summary 是结论，块是分组标题 + 条目。
     const r = renderCard({
       ok: true,
       finished: true,
       v: 3,
-      summary: '旧卡的一句话结论',
+      summary: '修好了重启后成员车道被占住的问题',
       status: 'done',
-      report: { blocks: [{ t: 'text', v: '历史块正文' }] },
+      report: {
+        blocks: [{ t: 'list', title: '做了什么', items: ['成员 run 落 interrupted'] }],
+      },
     } as unknown as FinishResult)
-    expect(screen.getByText('历史块正文')).toBeTruthy()
-    expect(screen.queryByText('旧卡的一句话结论')).toBeNull()
-    expect(r.container.querySelector('.f-finish__headline')).toBeNull()
+    expect(screen.getByText('修好了重启后成员车道被占住的问题')).toBeTruthy()
+    expect(screen.getByText('做了什么')).toBeTruthy()
+    expect(screen.getByText('成员 run 落 interrupted')).toBeTruthy()
+    // summary 放在块之前：历史卡里它就是开头那句结论。
+    const text = r.container.querySelector('.f-finish')?.textContent ?? ''
+    expect(text.indexOf('修好了重启后')).toBeLessThan(text.indexOf('做了什么'))
+    // 有 summary 时不再补「（本轮没有分块内容）」。
+    expect(screen.queryByText('（本轮没有分块内容）')).toBeNull()
+  })
+
+  it('v3 历史卡只有 summary、没有 blocks 时也只显示结论一句', () => {
+    renderCard({
+      ok: true,
+      finished: true,
+      v: 3,
+      summary: '只有一句话的旧卡',
+      status: 'done',
+    } as unknown as FinishResult)
+    expect(screen.getByText('只有一句话的旧卡')).toBeTruthy()
+    expect(screen.queryByText('（本轮没有分块内容）')).toBeNull()
+  })
+
+  it('v4 新卡即使残留 summary 键也不显示它（该字段只在历史形状里才有意义）', () => {
+    // 判据：外层有 `blocks`（哪怕是空数组）就是 v4 —— summary 一律不读。
+    renderCard({
+      ok: true,
+      finished: true,
+      v: 4,
+      status: 'done',
+      summary: '不该出现的旧字段',
+      blocks: [{ t: 'text', v: '新卡正文' }],
+    } as unknown as FinishResult)
+    expect(screen.getByText('新卡正文')).toBeTruthy()
+    expect(screen.queryByText('不该出现的旧字段')).toBeNull()
   })
 
   it('blocks 为空数组时同样走「没有分块内容」而非报错', () => {

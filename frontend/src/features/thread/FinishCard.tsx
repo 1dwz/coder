@@ -21,6 +21,10 @@ import { FilePeek, type PeekTarget } from './FilePeek'
  * 旧卡今天仍能显示：**块列表取哪个键**由 `blocksOf` 一处兜底（v3 的 `report.blocks`），
  * 其余（v1/v2）显示标题栏与「没有分块内容」，不会整张消失。
  *
+ * **v3 卡还带一份 `summary`**（当时的一句话结论）。块列表本身通常只有分组标题
+ * （「做了什么」「验证」），把结论说出来的那句在 `summary` 里——所以历史卡额外渲染
+ * `legacySummaryOf`（v3 且无外层 `blocks` 时才有值）。v4 新卡永远没有它。
+ *
  * 实测依据（2026-11-22 线上库存量快照）：4/4 条 `finish_task` 结果都是外层
  * `status` + 块列表（当时在 `report.blocks` 里）；v4 起块列表直接在外层 `blocks`。
  */
@@ -56,6 +60,8 @@ export type FinishResult = {
   blocks?: FinishBlock[]
   /** 历史形状（v3）的包装层；读块时兜底，不渲染。 */
   report?: FinishReport
+  /** 历史形状（v3）的一句话结论；**只对历史卡**用 `legacySummaryOf` 取，见模块文档。 */
+  summary?: string
   truncated?: boolean
   outcome?: string
   blocked_count?: number
@@ -82,6 +88,7 @@ export function FinishCard({
   // status 只认外层；旧形状在线上库零命中，不做内层回落。
   const status = result.status ?? (result.outcome === 'blocked' ? 'blocked' : 'done')
   const blocks = blocksOf(result)
+  const legacySummary = legacySummaryOf(result)
   const [peek, setPeek] = useState<PeekTarget | null>(null)
 
   return (
@@ -108,6 +115,7 @@ export function FinishCard({
       }
     >
       <div className="f-finish">
+        {legacySummary ? <p className="f-finish__headline">{legacySummary}</p> : null}
         {blocks.length ? (
           blocks.map((b, i) => (
             <Block
@@ -116,9 +124,10 @@ export function FinishCard({
               onPeek={sessionId ? (file) => setPeek({ sessionId, ...file }) : undefined}
             />
           ))
-        ) : (
+        ) : legacySummary ? null : (
           // v4 的 `blocks` 必填非空；走到这里只可能是更早的历史形状（v1/v2）或结果被截断。
           // 不编造一句「旧格式」的解释，只说这一轮没有可显示的块。
+          // v3 历史卡已有 `summary` 作正文时不再补这句——那会变成「结论 + 一行‘没有内容’」。
           <p className="f-finish__headline">（本轮没有分块内容）</p>
         )}
         {result.outcome === 'blocked' && result.blocked_limit ? (
@@ -141,6 +150,24 @@ export function FinishCard({
 export function blocksOf(result: FinishResult): FinishBlock[] {
   if (Array.isArray(result.blocks)) return result.blocks
   return result.report?.blocks ?? []
+}
+
+/**
+ * v3 历史卡的一句话结论；v4 新卡**永远**返回空串。
+ *
+ * 为什么需要（2026-11 删 summary 时漏掉的一处）：v3 卡的结构是
+ * `{summary, status, report:{blocks}}`，`summary` 是「结论」，`blocks` 往往只有
+ * 「做了什么 / 验证」这类**分组标题**。删 summary 后若只渲染 blocks，历史卡就只剩
+ * 一堆小标题、看不到结论——用户回看时读到的是一张「什么都没说」的卡。
+ *
+ * 判据故意写成「没有外层 `blocks` **且** 有 `summary`」而不是「有 summary 就显示」：
+ * 新协议里任何地方都不再产出顶层 summary，这样即使某条历史行里残留了这个键，
+ * 也不会在 v4 卡上冒出一段不该有的文字。
+ */
+export function legacySummaryOf(result: FinishResult): string {
+  if (Array.isArray(result.blocks)) return ''
+  const s = typeof result.summary === 'string' ? result.summary.trim() : ''
+  return s
 }
 
 /**

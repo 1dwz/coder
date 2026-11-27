@@ -87,6 +87,22 @@ fn status写进report里也能救_但两处冲突时报错() {
     .expect_err("内外 status 冲突必须报错");
     assert!(e.contains("不一致"), "{e}");
 
+    // `report.blocks: []`：空数组必须照常报「至少要有一块」。
+    // 旧实现把「内层有没有 blocks」判成 `Option`，空数组与非数组都落进 `None` →
+    // 被当成「缺 blocks」蒙混过去，模型拿到一张 `ok:true` 的**零块卡**。
+    // 两种拒绝理由都算「没蒙混过去」：空数组可报「至少要有一块」，也可报外层型错；
+    // 但**绝不能**落到「缺 blocks」——那说明内层那份内容根本没有被检查。
+    let e = parse_finish(&json!({"status": "done", "report": {"blocks": []}}))
+        .expect_err("旧包装里的空 blocks 也必须报错");
+    assert!(e.contains("至少要有一块") || e.contains("不能为空"), "{e}");
+    let e = parse_finish(&json!({"status": "done", "report": {"blocks": "x"}}))
+        .expect_err("旧包装里的非数组 blocks 也必须报错");
+    assert!(e.contains("必须是数组"), "{e}");
+    // `report.blocks: null` 与没写同义（两者都报「缺 blocks」，不白费一轮重试）。
+    let e = parse_finish(&json!({"status": "done", "report": {"blocks": null}}))
+        .expect_err("null 等同没写");
+    assert!(e.contains("缺 blocks"), "{e}");
+
     // `report` 与顶层 `blocks` 同时出现：层级歧义，不猜。
     let e = parse_finish(&json!({
         "status": "done",
@@ -450,8 +466,19 @@ fn schema_的_properties_只有_status_与_blocks() {
         !params.contains("report"),
         "schema 里不该再有 report 包装：{params}"
     );
+    // 根上的形状与 `tool_schema.rs` 的约定一致：参数根**不写** `additionalProperties`
+    // （OpenAI 协议里根是开放对象；写死会让带额外键的调用在部分网关被整体拒收），
+    // `required` 精确等于两项必填——多写一个会让模型被迫编造，少写一个会退回试错。
+    assert!(
+        tool_def().parameters.get("additionalProperties").is_none(),
+        "参数根不得写 additionalProperties（见 tool_schema.rs 头部的约定）"
+    );
+    assert_eq!(
+        tool_def().parameters["required"],
+        json!(["status", "blocks"]),
+        "两项必填都要写进 schema，不能只写在描述里"
+    );
 }
-
 /// **反向对照**：v3 的 `{status, report:{blocks}}` 传到新解析器时必须**保住 blocks**。
 ///
 /// 这是本次删 `report` 包装时最容易丢的东西：模型照着旧形状写，blocks 是**交付物本身**。

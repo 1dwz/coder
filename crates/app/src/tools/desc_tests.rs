@@ -1,7 +1,8 @@
 //! 工具描述里必须说清「必填项在哪」——这是 45% finish_task 失败率换来的教训。
 //!
-//! 真实数据（本机 data.db，2065 条 tool 行）：
-//! - finish_task 20 次调用 10 次失败，全是必填项漏写 / 放错层级（summary / status / blocks）；
+//! 真实数据（本机 data.db，2065 条 tool 行，**v3 时期**；summary 与 report 包装已在 2026-11 删除，
+//! 但「必填项 / 放错层级」这个失败形态没有消失——v4 只有 status 与 blocks 两层）：
+//! - finish_task 20 次调用 10 次失败，全是必填项漏写 / 放错层级（当时是 summary / status / blocks）；
 //! - edit_file 只传 path 会撞「缺少 edits 或 old_string」，而 schema 的 required 只有 path；
 //! - search_code 的 required 是空数组，只传 path 会撞「缺少 pattern」。
 //!
@@ -80,7 +81,50 @@ fn 后台任务描述必须提醒重启后task_id失效() {
     assert_eq!(checked, 3, "应检查到 3 个后台任务工具，实际 {checked} 个");
 }
 
-/// 描述里不得混进 CR：`\\r` 会把一整行拆成视觉上的两行，且白占体积。
+/// 已删除的契约字段不得出现在**发给模型的文字**里——描述、`items` 说明、续写/追问提示。
+///
+/// 2026-11 删 `summary` 与 `report` 包装时，工具描述已清干净，但收尾追问仍写着
+/// 「调用 finish_task 给出结论摘要」；而旧 v3 形状的报错文案不得不提 `summary`
+/// （那是为了救旧调用）。所以扫描面是「模型每轮都会读到的那几段」，不含报错文案。
+#[test]
+fn 模型可见文字不得再教已删除的字段() {
+    let mut texts: Vec<(String, String)> = vec![
+        (
+            "finish_task.description".into(),
+            finish::tool_def().description,
+        ),
+        (
+            "finish_task.parameters".into(),
+            finish::tool_def().parameters.to_string(),
+        ),
+    ];
+    // 收尾追问 / 续写提示：下一轮原样送回模型，与描述同等地位。
+    //
+    // 它们住在 `agent::round_support`（`pub(super)`，不对外转出）。那边已有
+    // `agent::tests` 守住行为；这里只守**用词**，所以直接读源码里的常量定义。
+    let round_support = include_str!("../agent/round_support.rs");
+    for name in ["FINISH_NUDGE_HINT", "TRUNCATION_HINT"] {
+        let start = round_support
+            .find(&format!("const {name}: &str = \""))
+            .unwrap_or_else(|| panic!("round_support 里找不到 {name} 的定义——改名要同步本用例"));
+        let end = start
+            + round_support[start..]
+                .find(";")
+                .expect("常量定义必须以 ; 结尾");
+        texts.push((name.into(), round_support[start..end].to_string()));
+    }
+
+    for (name, t) in &texts {
+        for stale in ["summary", "report.blocks", "摘要"] {
+            assert!(
+                !t.contains(stale),
+                "{name} 里还留着已删除的字段/说法 {stale:?}——模型会照着写：{t}"
+            );
+        }
+    }
+}
+
+/// 描述里不得混进 CR：`\r` 会把一整行拆成视觉上的两行，且白占体积。
 #[test]
 fn 工具描述不含回车符() {
     for (name, d) in [

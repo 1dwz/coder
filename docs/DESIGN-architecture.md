@@ -175,7 +175,8 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
   `messages` 加载——所以终态正文**必须**也落进 `messages`（`agent::round_support::persist_carry`
   负责把 `carry` 里那几段没有自己历史行的半截正文补成 assistant 行）。
 - **结论只交付一次**：`finish_task` 的结果（`{status, blocks[]}`）由工具行承载，渲染成结论卡
-  （`frontend/src/features/thread/FinishCard.tsx`）；没有 summary、没有 report 包装层，
+  （`frontend/src/features/thread/FinishCard.tsx`；历史 v3 卡的 `summary` 由
+  `legacySummaryOf` 单独兜底显示）；没有 summary、没有 report 包装层，
   第一块就是用户读到的开头。结论是**结构化 DSL**（九种块，见 `finish.rs::report_contract`），
   前端按块渲染；`md` 块做净化后再显示。用户文档见 `CONFIGURATION.md`。
   判据与实测见 `.coder/memory/agent-任务生命周期.md`。

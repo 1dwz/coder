@@ -48,9 +48,11 @@ pub const CONTRACT_VERSION: u64 = 4;
 /// 结论 `status` 的合法取值（在**外层**）。
 pub const STATUSES: [&str; 3] = ["done", "partial", "blocked"];
 
-/// The one complete shape to copy (shared by the error text and the tool description).
+/// 报错文案专用的最小完整形状。
 ///
-/// Two places that each spell it out will drift: the description says this shape, the error says that shape.
+/// **不再用于工具描述**（2026-11）：描述教的是九行块词汇表 + 可照抄示例，
+/// 一份「只有 md 一块」的最小形状会让模型把结论写成一句话。两处各写一份形状会漂移，
+/// 所以这一份只服务报错；`parse_finish` 的每条错误都带它。
 pub const SHAPE_HINT: &str =
     r#"{"status": "done", "blocks": [{"t": "md", "v": "结论正文（Markdown）"}]}"#;
 
@@ -114,7 +116,7 @@ pub fn blocks_schema() -> crate::tool_schema::Schema {
         ("lang", string().desc("code language tag (optional)"), false),
         ("tone", enum_str(&NOTE_TONES).desc("note tone"), false),
     ]))
-    .desc("ordered blocks; the first one opens the conclusion")
+    .desc("按顺序渲染的块；第一块就是结论开头")
 }
 
 /// Why and when to call this tool. One paragraph, no format details.
@@ -239,9 +241,18 @@ pub fn parse_finish(args: &Value) -> Result<ParsedFinish, String> {
                      只保留外层 blocks。正确形状：{SHAPE_HINT}"
                 ));
             }
+            // 内层的三种情形必须走不同的报错，不能一律折成「缺 blocks」：
+            // - **没写**（或 `null`）→ 缺 blocks（`blocks: null` 与没写同义）；
+            // - **空数组** → 「至少要有一块」——折成「缺块」会让 `{report:{blocks:[]}}`
+            //   被当成「一个字都没写」，模型据此以为层级对了，只是内容没送到；
+            // - **非数组**（字符串 / 数字 / 对象）→ 「必须是数组」。静默吞掉它曾让
+            //   `{report:{blocks:"x"}}` 报「缺 blocks」，模型照着改也改不到点上。
             let (cleaned, status) = take_status(report, args)?;
             let nested = match &cleaned {
-                Value::Object(o) => o.get("blocks").cloned(),
+                Value::Object(o) => match o.get("blocks") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.clone()),
+                },
                 _ => None,
             };
             (nested, status)
