@@ -41,9 +41,9 @@ export const queryKeys = {
    * queryKey 同样带 cwd：不带就会出现「切了会话、`/` 候选还是上个工作区的技能」。
    */
   skills: (cwd: string | null) => ['skills', cwd ?? ''] as const,
-  models: (sessionId?: string | null) => ['models', sessionId ?? ''] as const,
-  teams: (sessionId?: string | null) => ['teams', sessionId ?? ''] as const,
-  sessionTeam: (sessionId: string) => ['sessionTeam', sessionId] as const,
+  /** 角色清单：内置角色 + `<数据目录>/Agents/*.md`。 */
+  agents: (sessionId?: string | null) => ['agents', sessionId ?? ''] as const,
+  sessionAgents: (sessionId: string) => ['sessionAgents', sessionId] as const,
   commands: (cwd: string) => ['commands', cwd] as const,
   mcp: ['mcp'] as const,
   mcpOf: (cwd: string | null) => ['mcp', cwd ?? ''] as const,
@@ -203,44 +203,30 @@ export function useCommands(cwd: string | null) {
 }
 
 /**
- * 角色预设清单（`GET /api/models`）。
+ * 角色清单（`GET /api/agents`）。
  *
- * `staleTime` 与技能一样是 30s：预设是磁盘上的目录，不会在运行时自己变——
- * 但用户完全可能刚在资源管理器里新建了一个目录再回来切，所以不能缓存太久。
- * 切换后用 `invalidateQueries` 重拉，不本地改一份（同 `SessionModelPicker` 的理由：
- * 权威值在后端，且目录被删时 `selected` 会回落，那是本地算不出来的）。
+ * 外部子代理住在磁盘上，用户可能刚在资源管理器里新建一个 `.md`，所以缓存 30s；
+ * 切换后由 `invalidateQueries` 重拉——权威值在后端（角色不可用时回落 Worker 是后端算的）。
  *
- * `sessionId` 带进去是为了让**后端**回答「本会话锁没锁」（它才是真判据：有 user 消息就锁）。
- * 不带时读到的是全局默认——设置页与「新会话取哪个角色」用它。
+ * `sessionId` 带进去让**后端**回答「本会话锁没锁」与该会话实际角色。
  */
-export function useModels(sessionId?: string | null) {
+export function useAgents(sessionId?: string | null) {
   return useQuery({
-    queryKey: queryKeys.models(sessionId),
-    queryFn: ({ signal }) => api.models(sessionId, signal),
-    staleTime: 30_000,
-  })
-}
-/**
- * 团队清单（`GET /api/teams`）。与 `useModels` 同一口径：`sessionId` 带进去让后端回答「锁没锁」。
- */
-export function useTeams(sessionId?: string | null) {
-  return useQuery({
-    queryKey: queryKeys.teams(sessionId),
-    queryFn: ({ signal }) => api.teams(sessionId, signal),
+    queryKey: queryKeys.agents(sessionId),
+    queryFn: ({ signal }) => api.agents(sessionId, signal),
     staleTime: 30_000,
   })
 }
 
 /**
- * 某会话的名册与任务（`GET /api/sessions/:id/team`）。
+ * Orchestrator 会话的名册与任务（`GET /api/sessions/:id/agents`）。
  *
- * 轮询：成员状态由后台 run 推进，没有事件流可订阅；3s 足够让「成员条」跟上，
- * 又不至于让一个开着团队会话却切走的标签页持续打接口（`refetchIntervalInBackground` 默认关）。
+ * 轮询：成员状态由后台 run 推进，没有事件流可订阅；3s 足够让「成员条」跟上。
  */
-export function useSessionTeam(sessionId: string | null | undefined, enabled = true) {
+export function useSessionAgents(sessionId: string | null | undefined, enabled = true) {
   return useQuery({
-    queryKey: queryKeys.sessionTeam(sessionId ?? ''),
-    queryFn: ({ signal }) => api.sessionTeam(sessionId!, signal),
+    queryKey: queryKeys.sessionAgents(sessionId ?? ''),
+    queryFn: ({ signal }) => api.sessionAgents(sessionId!, signal),
     enabled: Boolean(sessionId) && enabled,
     refetchInterval: 3_000,
     staleTime: 0,

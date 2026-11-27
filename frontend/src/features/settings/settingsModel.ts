@@ -65,10 +65,10 @@ export const SETTINGS_TAB_INFO: readonly SettingsTabInfo[] = [
     key: 'role',
     ico: '☰',
     label: '角色',
-    desc: '主 agent 现在是谁：内置身份，或一个自带技能、正文不同的预设。',
+    desc: '主代理是谁：内置 Worker / Orchestrator / Task-Acceptance，或 Agents 里的外部子代理。',
     keywords:
-      'role 角色 预设 preset models 人格 persona 身份 identity 模式 mode ' +
-      '学习 learning 对话 chat 轻量 lean system.md 技能 skills',
+      'role 角色 agent agents orchestration 编排 worker orchestrator 验收 acceptance ' +
+      '外部子代理 人格 persona 身份 identity 模式 mode when-use agent-option',
   },
   {
     key: 'models',

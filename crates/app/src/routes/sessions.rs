@@ -20,10 +20,23 @@ pub(in crate::routes) async fn create_session(
     }
     match state.db.create_session(&cwd) {
         // 目录刚在校验里确认过，因此这里是 `true`——用同一构造函数保证载荷同形。
-        // 新会话：还没绑定（`preset` 让前端显示「跟随默认」）、未锁定（可以随意切）。
+        // 新会话立刻绑定「建会话这一刻」的全局默认角色：之后在设置页改默认值只影响
+        // **以后**的新会话；还没开口的会话仍可切换（写的是本条绑定）。
         Ok(s) => {
-            let preset = crate::models::selected(&state.db);
-            Json(session_dto(&s, true, None, preset.as_deref(), false)).into_response()
+            let agent = match crate::session_presets::bind_new_session(&state.db, &s.id) {
+                Ok(()) => {
+                    if let Err(e) = crate::team::runtime::sync_role_binding(&state.db, &s.id) {
+                        tracing::warn!(session = %s.id, "新建会话时派生编排标记失败: {e:#}");
+                    }
+                    crate::session_presets::effective(&state.db, &s.id)
+                }
+                Err(e) => {
+                    tracing::warn!(session = %s.id, "新建会话时绑定角色失败（按全局默认显示）: {e:#}");
+                    None
+                }
+            };
+            let agent = agent.unwrap_or_else(|| crate::roles::selected_id(&state.db));
+            Json(session_dto(&s, true, None, Some(&agent), false)).into_response()
         }
         Err(e) => server_err(e),
     }
@@ -72,7 +85,7 @@ pub(in crate::routes) async fn list_sessions(
                     let model = session_models.get(&s.id);
                     let queued = queued_counts.get(&s.id).copied().unwrap_or(0);
                     let exists = dirs.get(&s.cwd);
-                    let preset = crate::session_presets::effective(&state.db, &s.id);
+                    let agent = crate::session_presets::effective(&state.db, &s.id);
                     let locked = locked_of(&state.db, &s.id);
                     serde_json::json!({
                         "id": s.id,
@@ -82,7 +95,7 @@ pub(in crate::routes) async fn list_sessions(
                         "created_at": s.created_at,
                         "updated_at": s.updated_at,
                         "model": model,
-                        "preset": preset,
+                        "agent": agent,
                         "role_locked": locked,
                         "active_run": brief,
                         "queued": queued,
@@ -118,13 +131,13 @@ pub(in crate::routes) async fn get_session_dto(
             // 任何「先查单会话再显示模型」的消费者（含本次顶栏选择器的探针）都会
             // 读到空值，且 N 无报错。
             let model = crate::session_models::get(&state.db, &s.id);
-            let preset = crate::session_presets::effective(&state.db, &s.id);
+            let agent = crate::session_presets::effective(&state.db, &s.id);
             let locked = crate::session_presets::is_locked(&state.db, &s.id).unwrap_or(false);
             Json(session_dto(
                 &s,
                 exists,
                 model.as_deref(),
-                preset.as_deref(),
+                agent.as_deref(),
                 locked,
             ))
             .into_response()
@@ -144,12 +157,12 @@ pub(in crate::routes) async fn get_session_dto(
 /// **必须与 `list_sessions` 的字段集合一致**——同一个会话在两个端点上形状不同时，
 /// 消费者会在一处读到值、另一处读到 undefined，而两边都不报错。
 ///
-/// `preset`：会话绑定的角色预设（`None` = 内置默认）；`role_locked`：已开始、不可再换。
+/// `agent`：会话绑定的角色 id；`role_locked`：已开始、不可再换。
 pub(super) fn session_dto(
     s: &crate::db::Session,
     cwd_exists: bool,
     model: Option<&str>,
-    preset: Option<&str>,
+    agent: Option<&str>,
     role_locked: bool,
 ) -> serde_json::Value {
     serde_json::json!({
@@ -160,7 +173,7 @@ pub(super) fn session_dto(
         "created_at": s.created_at,
         "updated_at": s.updated_at,
         "model": model,
-        "preset": preset,
+        "agent": agent,
         "role_locked": role_locked,
     })
 }

@@ -115,7 +115,8 @@ pub struct Session {
     /// 用户只对队长说话；成员的执行记录在它自己的子会话里。
     #[serde(default)]
     pub parent_session_id: Option<String>,
-    /// v9：本会话绑定的团队 id；`None` = 单 agent（角色由 `session_presets` 决定）。
+    /// v9 起复用为「本会话在编排」的标记：角色是 Orchestrator 时值恒为 `orchestrator`，
+    /// `None` = 单 agent（角色由 `session_presets` 决定）。
     #[serde(default)]
     pub team_id: Option<String>,
 }

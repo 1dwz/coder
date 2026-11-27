@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+const WORKER = { id: 'worker', name: 'Worker', description: '', when_use: '', selectable: true, builtin: true, source: null, default: true }
+const ORCH = { id: 'orchestrator', name: 'Orchestrator', description: '', when_use: '', selectable: true, builtin: true, source: null, default: false }
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-
 import { Composer } from '@/features/composer/Composer'
 import { useUi } from '@/state/ui'
 
@@ -66,8 +67,8 @@ function renderComposer(sessionId = 's1') {
       if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
       if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
       // 角色切换器会拉它：形状不对（如落到下面的 `{}`）会让整棵 Composer 渲染失败。
-      if (path === '/api/models')
-        return new Response(JSON.stringify({ root: '', selected: null, tier: 'full', presets: [] }), { status: 200 })
+      if (path === '/api/agents')
+        return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
       if (path === '/api/chat' && method === 'POST') {
         sent.push(JSON.parse(String(init?.body)))
         return new Response(
@@ -204,8 +205,8 @@ describe('输入区：/ 命令与技能补全', () => {
         if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [{ name: 'check' }] }), { status: 200 })
-        // 角色切换器会拉 /api/models（预设清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
-        if (path === '/api/models') return new Response(JSON.stringify({ root: '', selected: null, tier: 'full', presets: [] }), { status: 200 })
+        // 角色切换器会拉 /api/agents（角色清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
+        if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
         if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [] }), { status: 200 })
         return new Response(JSON.stringify({}), { status: 200 })
       }),
@@ -298,8 +299,8 @@ describe('输入区：「优化指令」按钮', () => {
         if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
-        // 角色切换器会拉 /api/models（预设清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
-        if (path === '/api/models') return new Response(JSON.stringify({ root: '', selected: null, tier: 'full', presets: [] }), { status: 200 })
+        // 角色切换器会拉 /api/agents（角色清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
+        if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
         if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [] }), { status: 200 })
         return new Response(JSON.stringify({}), { status: 200 })
       }),
@@ -449,8 +450,8 @@ describe('输入区：「优化指令」按钮', () => {
         if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
-        // 角色切换器会拉 /api/models（预设清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
-        if (path === '/api/models') return new Response(JSON.stringify({ root: '', selected: null, tier: 'full', presets: [] }), { status: 200 })
+        // 角色切换器会拉 /api/agents（角色清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
+        if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
         if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [] }), { status: 200 })
         return new Response(JSON.stringify({}), { status: 200 })
       }),
@@ -535,8 +536,8 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
         if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
-        // 角色切换器会拉 /api/models（预设清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
-        if (path === '/api/models') return new Response(JSON.stringify({ root: '', selected: null, tier: 'full', presets: [] }), { status: 200 })
+        // 角色切换器会拉 /api/agents（角色清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
+        if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
         if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [] }), { status: 200 })
         return new Response(JSON.stringify({}), { status: 200 })
       }),
@@ -593,7 +594,7 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
       if (path === '/api/sessions') return new Response(JSON.stringify([sessionRow]), { status: 200 })
       if (path === '/api/settings') return new Response(JSON.stringify(settings), { status: 200 })
       // 给一个角色预设，否则 RoleSwitcher 返回 null，测不到「模式」这一环
-      if (path === '/api/models') return new Response(JSON.stringify({ root: '', selected: null, tier: 'full', presets: [{ id: 'default', name: '默认执行型' }] }), { status: 200 })
+      if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
       if (path === '/api/files') return new Response(JSON.stringify([]), { status: 200 })
       if (path === '/api/commands') return new Response(JSON.stringify({ commands: [] }), { status: 200 })
       return new Response(JSON.stringify({}), { status: 200 })
@@ -632,9 +633,8 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
     // 点击根本不生效。`narrowLayout ⑦″` 静态守同一件事，这条在**渲染产物**上再核一次
     // （静态判据看的是源码里的 className 字面量，两者覆盖的语料不同）。
     //
-    // 自带桩：`renderBox` 的 `/api/models` 给的是空 `presets`，而「一个预设都没有就
-    // 不渲染角色控件」是**有意**的（只剩「默认」的控件点了没反应，像坏了），
-    // 所以这里必须自己给一份预设。
+    // 自带桩：`renderBox` 的 `/api/agents` 给的是角色清单，这里单独再给一份，
+    // 确保断言不依赖共享夹具。
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, refetchInterval: false, staleTime: Infinity } },
     })
@@ -642,13 +642,9 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
       'fetch',
       vi.fn(async (url: string) => {
         const path = String(url).split('?')[0]!
-        if (path === '/api/models')
+        if (path === '/api/agents')
           return new Response(
-            JSON.stringify({
-              root: '',
-              selected: null,
-              presets: [{ id: 'p1', name: '预设一', description: '', skill_count: 0 }],
-            }),
+            JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }),
             { status: 200 },
           )
         if (path === '/api/settings')

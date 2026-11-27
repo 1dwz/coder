@@ -1,0 +1,182 @@
+//! 角色端点：内置角色 / 外部 Agents 的列表、选择、正文预览，以及会话维度的协作名册。
+//!
+//! - `GET  /api/agents`                 → `{ root, selected, agents[], locked? }`
+//! - `POST /api/agents/select`          → `{ selected }`
+//! - `GET  /api/agents/:id/body`        → `{ id, name, body, ... }`
+//! - `GET  /api/sessions/:id/agents`    → 该会话的 Orchestrator 名册、成员状态与任务
+//!
+//! 角色是会话级事实：首条 user 消息落库后锁定，切换返回 409。`agent-option: false`
+//! 的外部子代理与内置 Task-Acceptance 只能由 Orchestrator 委派，不能在这里被选为主代理。
+
+use super::*;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+
+#[derive(Debug, Default, Deserialize)]
+pub(in crate::routes) struct AgentsQuery {
+    #[serde(default)]
+    pub(in crate::routes) session_id: Option<String>,
+}
+
+pub(in crate::routes) async fn list_agents(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<AgentsQuery>,
+) -> Response {
+    let mut body = crate::roles::list_as_json(&state.db);
+    if let Some(sid) = q
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match crate::session_presets::is_locked(&state.db, sid) {
+            Ok(locked) => {
+                if let serde_json::Value::Object(map) = &mut body {
+                    map.insert("locked".into(), serde_json::json!(locked));
+                    map.insert(
+                        "session_selected".into(),
+                        serde_json::json!(crate::session_presets::effective(&state.db, sid)),
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(session = %sid, "读取角色锁定状态失败: {e:#}"),
+        }
+    }
+    Json(body).into_response()
+}
+
+#[derive(Deserialize)]
+pub(in crate::routes) struct SelectAgentReq {
+    #[serde(default)]
+    pub(in crate::routes) id: String,
+    #[serde(default)]
+    pub(in crate::routes) session_id: Option<String>,
+}
+
+pub(in crate::routes) async fn select_agent(
+    State(state): State<SharedState>,
+    Json(req): Json<SelectAgentReq>,
+) -> Response {
+    let sid = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(sid) = sid {
+        match state.db.get_session(sid) {
+            Ok(Some(_)) => {}
+            Ok(None) => return session_not_found(),
+            Err(e) => return server_err(e),
+        }
+        match crate::session_presets::is_locked(&state.db, sid) {
+            Ok(false) => {}
+            Ok(true) => {
+                // 409 文案要说「当初绑的是谁」：用户选过的 id 原样回显（哪怕它的
+                // `Agents/` 文件后来被删），只有确实没绑定过时才回落到实际生效的角色。
+                let bound = crate::session_presets::effective(&state.db, sid)
+                    .or_else(|| crate::session_presets::get(&state.db, sid))
+                    .unwrap_or_else(|| crate::roles::DEFAULT_ID.to_string());
+                return error_response(
+                    StatusCode::CONFLICT,
+                    format!("本会话已开始（角色：{bound}），不能切换角色；换角色请新建会话"),
+                );
+            }
+            Err(e) => return server_err(e),
+        }
+    }
+    match crate::roles::select(&state.db, &req.id) {
+        Ok(selected) => {
+            if let Some(sid) = sid {
+                if let Err(e) = crate::session_presets::set(&state.db, sid, Some(&selected)) {
+                    return server_err(e);
+                }
+                if let Err(e) = crate::team::runtime::sync_role_binding(&state.db, sid) {
+                    return server_err(e);
+                }
+            }
+            tracing::info!(selected = %selected, session = ?sid, "已切换角色");
+            Json(serde_json::json!({ "selected": selected })).into_response()
+        }
+        Err(e) => bad_request(format!("{e:#}")),
+    }
+}
+
+pub(in crate::routes) async fn agent_body(
+    State(_state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some(role) = crate::roles::find(&id) else {
+        return not_found(format!("角色 {id} 不存在"));
+    };
+    Json(serde_json::json!({
+        "id": role.id,
+        "name": role.name,
+        "description": role.description,
+        "when_use": role.when_use,
+        "selectable": role.selectable,
+        "builtin": role.builtin,
+        "source": role.source.map(|p| p.to_string_lossy().to_string()),
+        "body": role.body,
+    }))
+    .into_response()
+}
+
+/// `GET /api/sessions/:id/agents`：Orchestrator 的名册（含忙碌状态）与任务列表。
+pub(in crate::routes) async fn session_agents(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let session = match state.db.get_session(&id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return session_not_found(),
+        Err(e) => return server_err(e),
+    };
+    let leader_id = session
+        .parent_session_id
+        .clone()
+        .unwrap_or_else(|| id.clone());
+    let Some(team_id) = crate::team::runtime::effective_team(&state.db, &leader_id) else {
+        return Json(serde_json::json!({ "team": null, "tasks": [], "members": [] }))
+            .into_response();
+    };
+    let Some(team) = crate::team::def::load(&team_id) else {
+        return Json(serde_json::json!({
+            "team": null,
+            "missing": team_id,
+            "tasks": [],
+            "members": [],
+            "error": "Orchestrator 名册不可用",
+        }))
+        .into_response();
+    };
+    let tasks = match state.db.list_team_tasks(&leader_id) {
+        Ok(t) => t,
+        Err(e) => return server_err(e),
+    };
+    let members: Vec<serde_json::Value> = state
+        .db
+        .list_member_sessions(&leader_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            let task = state.db.active_team_task_for_member(&s.id).ok().flatten();
+            serde_json::json!({
+                "id": s.title,
+                "session_id": s.id,
+                "status": task.as_ref().map(|t| t.status.as_str()).unwrap_or("idle"),
+                "task_id": task.as_ref().map(|t| t.id.clone()),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "team": crate::team::def::to_json(&team_id, &team),
+        "is_lead": session.parent_session_id.is_none(),
+        "members": members,
+        "tasks": tasks.iter().map(|t| serde_json::json!({
+            "id": t.id, "member": t.member_id, "status": t.status, "task": t.task,
+            "result": t.result, "error": t.error, "created_at": t.created_at, "updated_at": t.updated_at,
+        })).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}

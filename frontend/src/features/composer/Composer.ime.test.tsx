@@ -2,6 +2,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+const WORKER = { id: 'worker', name: 'Worker', description: '', when_use: '', selectable: true, builtin: true, source: null, default: true }
+const ORCH = { id: 'orchestrator', name: 'Orchestrator', description: '', when_use: '', selectable: true, builtin: true, source: null, default: false }
+
 import { Composer } from '@/features/composer/Composer'
 import { useUi } from '@/state/ui'
 
@@ -50,9 +53,9 @@ function renderComposer(running: boolean) {
     vi.fn(async (url: string, init?: RequestInit) => {
       const raw = String(url)
       const path = raw.split('?')[0]!
-      // 角色切换器会拉 `/api/models`：不桩它会落到 catch-all 的 `{}`，形状不对会让整棵 Composer 渲染失败。
-      if (path === '/api/models')
-        return new Response(JSON.stringify({ root: '', selected: null, tier: 'full', presets: [] }), { status: 200 })
+      // 角色切换器会拉 `/api/agents`：不桩它会落到 catch-all 的 `{}`，形状不对会让整棵 Composer 渲染失败。
+      if (path === '/api/agents')
+        return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
       const method = init?.method ?? 'GET'
       calls.push({ method, path })
       // 注意：URL 可能带查询串（如 `/api/files?cwd=...`），所以匹配必须按

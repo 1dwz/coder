@@ -607,6 +607,11 @@ impl Db {
     }
 
     /// 某个队长会话下的全部成员子会话（按创建顺序）。
+    /// 某编排者会话下的成员子会话（按创建顺序）。
+    ///
+    /// 判据**只有** `parent_session_id`：成员 id 存在 `title` 里，编排标记存不存都与
+    /// 「它是一条成员子会话」无关。混进 `team_id` 会让任何一条只写父列的路径让成员
+    /// 从名册里消失（2026-11-28 真机实测：委派照常进行，名册条与任务面板空白）。
     pub fn list_member_sessions(&self, parent: &str) -> anyhow::Result<Vec<Session>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&format!(

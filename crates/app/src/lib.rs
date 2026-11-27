@@ -43,8 +43,6 @@ mod logging;
 mod mcp;
 mod memory;
 mod model_catalog;
-/// 角色预设（`<数据目录>/Models/<名字>/system.md` + `skills/`）：可切换的整套人格。
-mod models;
 mod panic_guard;
 mod paths;
 mod pins;
@@ -58,6 +56,8 @@ mod prompt_render;
 /// 协议工具名单（`finish_task` / `todo_write`）：动态注册不得顶掉它们。
 mod protocol_tools;
 mod resident;
+/// 内置角色与 `<数据目录>/Agents/*.md` 外部子代理。
+mod roles;
 mod routes;
 mod rules;
 mod runs;

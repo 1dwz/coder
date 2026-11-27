@@ -7,7 +7,7 @@
 //! ```text
 //! 内置默认                    项目覆盖
 //! ────────────────────────    ────────────────────────
-//! role   ← DEFAULT_ROLE       role   ← .coder/system.md 或 .pi/system.md
+//! role   ← roles/worker.rs     role   ← .coder/system.md 或 .pi/system.md
 //! rules  ← AGENTS.md + 规则    rules  ← 不变
 //! memory ← 记忆库介绍行         memory ← 不变
 //! env    ← 工作目录 + 模型事实   env    ← 不变
@@ -26,17 +26,18 @@
 //! - `.pi/system.md`：兼容既有工作区（`.pi/` 是历史遗留目录）。两者同时存在时只读前者，
 //!   并在日志里说清后者被忽略——两份各说一套时模型无从判断听谁。
 //!
-//! # 团队会话（2026-11-26，多角色团队）
+//! # 编排会话（2026-11-28，角色系统内置化）
 //!
-//! 会话绑定了团队（`sessions.team_id`）时，本模块再叠一层：
+//! 角色是 Orchestrator（`sessions.team_id` 由角色派生为 `orchestrator`）或成员子会话时，
+//! 本模块再叠一层：
 //!
 //! | 会话 | `role` 取自 | `append` 追加 |
 //! |---|---|---|
-//! | 队长会话（`parent_session_id` 为空） | 队长角色的 `system.md`（**覆盖**预设，团队选中即队长身份） | `team::runtime::leader_prompt_append`（协作纪律 + 名册 + 队长任务书） |
-//! | 成员子会话（`parent_session_id` 有值） | 该成员角色的 `system.md` | `team::runtime::member_prompt_append`（成员纪律 + 它的任务书） |
+//! | 编排者会话（`parent_session_id` 为空） | Orchestrator 正文（`roles/orchestrator.rs`） | `team::runtime::leader_prompt_append`（协作纪律 + 名册） |
+//! | 成员子会话（`parent_session_id` 有值） | 该成员角色的正文（内置 `roles/<id>.rs` 或 `Agents/<id>.md`） | `team::runtime::member_prompt_append`（成员纪律） |
 //!
-//! 团队段是**追加**而不是替换：队长/成员的人设仍由各自角色的 `system.md` 决定，
-//! 团队只回答「在这支团队里怎么协作」。工作区的 `.coder/system.md` 仍优先（项目级比团队更具体）。
+//! 编排段是**追加**而不是替换：人设仍由角色正文决定，编排层只回答「在这支名册里怎么协作」。
+//! 工作区的 `.coder/system.md` 仍优先（项目级比编排层更具体）。
 //!
 //! # 不变量
 //!
@@ -67,44 +68,40 @@ pub struct SystemOverride {
     pub append: Option<String>,
 }
 
-/// 角色正文来自哪一份载体（`None` = 内置默认）。
+/// 角色正文来自哪一份载体（内置角色或外部子代理）。
 ///
 /// 独立成一个函数而不是放进 [`SystemOverride`]：消费者只需要正文，
 /// 「来自哪里」只服务于日志与预览展示。
 pub enum RoleSource<'a> {
-    /// 内置常量 [`crate::prompt_builtin::DEFAULT_ROLE`]。
-    Builtin,
     /// 工作区文件（`.coder/system.md` 或 `.pi/system.md`）。
     Project(&'a str),
-    /// 角色预设：`<数据目录>/Models/<id>/system.md`。
-    Preset(String),
+    /// 内置角色（`roles/<id>.rs`）或 `<数据目录>/Agents/<id>.md`。
+    Agent(String),
 }
 
 impl RoleSource<'_> {
     /// 供 `GET /api/prompt` 的 `role_source` 字段与日志使用。
     ///
-    /// 项目文件沿用原来的值（相对路径），预设给 `Models/<id>/system.md`：两者的区别
-    /// 对用户是有意义的——前者随工作区变，后者是全局选中的那个。
+    /// 项目文件沿用原来的值（相对路径），角色给 `内置角色 <id>` 或外部 md 的绝对路径：
+    /// 两者的区别对用户是有意义的——前者随工作区变，后者是选中的那个角色。
     pub fn label(&self) -> String {
         match self {
-            RoleSource::Builtin => String::new(),
             RoleSource::Project(f) => (*f).to_string(),
-            RoleSource::Preset(id) => format!("Models/{id}/{}", crate::models::SYSTEM_FILE),
+            RoleSource::Agent(id) => crate::roles::source_label(id),
         }
     }
 }
 
 /// 解析生效的角色正文（不读追加文件）。
 ///
-/// 优先级（**工作区优先于预设**）：
+/// 优先级（**工作区优先于角色**）：
 /// 1. `<工作区>/.coder/system.md`
 /// 2. `<工作区>/.pi/system.md`
-/// 3. 本会话绑定的角色预设（`None` 时回落到全局默认，见 [`crate::session_presets`]）
-/// 4. 内置默认（返回 `None`，由调用方取常量）
+/// 3. 本会话绑定的角色（`None` 时回落到全局默认，见 [`crate::session_presets`]）
+/// 4. 代码内置的 Worker 默认角色
 ///
-/// 为什么工作区赢：项目级文件是「这个仓库里我就该怎么干活」，比全局选中的预设更具体。
-/// 预设在那种工作区里仍贡献它的**技能层**（见 `skills::resol///
-/// `session` 是**会话级**绑定的预设 id（见 [`crate::session_presets`]）；`None` 时回落到
+/// 为什么工作区赢：项目级文件是「这个仓库里我就该怎么干活」，比全局选中的角色更具体。
+/// `session` 是**会话级**绑定的角色 id（见 [`crate::session_presets`]）；`None` 时回落到
 /// 全局选中的那个（= 新会话的默认值）。角色是会话级的事实，所以这个参数一路从
 /// `run_loop` / 预览端点传进来，而不是在这里再读一次全局——两处读法分叉就会出现
 /// 「界面说富江破甲、实际跑的是默认」。
@@ -118,31 +115,30 @@ fn resolve_role(
         return (Some(text), RoleSource::Project(file.unwrap_or(SYSTEM_FILE)));
     }
     match active_role_for(db, session) {
-        Some((text, id)) => (Some(text), RoleSource::Preset(id)),
-        None => (None, RoleSource::Builtin),
+        Some((text, id)) => (Some(text), RoleSource::Agent(id)),
+        None => (
+            crate::roles::body(crate::roles::DEFAULT_ID),
+            RoleSource::Agent(crate::roles::DEFAULT_ID.into()),
+        ),
     }
 }
 
-/// 按会话解析预设正文，返回 `(正文, 实际生效的 id)`。
-///
-/// **唯一实现**：`identity`(装配) 与 `skills::resolve_scope`（技能层）都走它——角色与它的
-/// 技能层必须是同一个预设，否则会出现「system 说你是 A、可用技能列的是 B 的」。
+/// 按会话解析角色正文，返回 `(正文, 实际生效的 id)`。
 ///
 /// 分工：本模块负责「读哪条绑定」（它是 `session_presets` 的上层），
-/// [`crate::models::existing_or_default`] 负责「这个 id 还能不能用」（它管 `Models/` 目录）。
-/// 把后者压进 `models` 会成环（`archAcyclic` 报 `[session_presets, models]`）。
+/// [`crate::roles::existing_or_default`] 负责「这个 id 还能不能用」。
 fn active_role_for(db: &crate::db::Db, session: Option<&str>) -> Option<(String, String)> {
     let id = effective_preset(db, session)?;
-    let text = crate::models::role_body(&id)?;
+    let text = crate::roles::body(&id)?;
     Some((text, id))
 }
 
-/// 本会话**生效的预设 id**（不读正文）：`role_source` 与技能作用域都要它。
+/// 本会话**生效的角色 id**（不读正文）：`role_source` 与预览展示都要它。
 pub(crate) fn effective_preset(db: &crate::db::Db, session: Option<&str>) -> Option<String> {
     match session.map(str::trim).filter(|s| !s.is_empty()) {
         Some(sid) => crate::session_presets::effective(db, sid),
         // 没有会话：读全局默认（= 新会话会拿到的那个）。
-        None => crate::models::existing_or_default(db, None),
+        None => Some(crate::roles::existing_or_default(db, None)),
     }
 }
 
@@ -150,11 +146,11 @@ pub(crate) fn effective_preset(db: &crate::db::Db, session: Option<&str>) -> Opt
 pub fn load(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> SystemOverride {
     let (role, _) = resolve_role(db, cwd, session);
     let append = read_text(&Path::new(cwd).join(APPEND_FILE), "append_system");
-    // 团队层：队长/成员的身份与协作纪律。只在本会话绑定了团队时才叠。
+    // 编排层：编排者/成员的身份与协作纪律。只在角色是 Orchestrator 或成员子会话时叠。
     let team = team_layer(db, session);
     match team {
         Some(t) => SystemOverride {
-            // 队长的身份强制取队长角色（团队选中即队长身份）；成员取成员角色。
+            // 编排者的身份取 Orchestrator 正文；成员取成员角色。
             // 工作区 `.coder/system.md` 若有则仍优先（上面 resolve_role 已判）。
             role: t.role.or(role),
             append: merge_append(append, t.append),
@@ -163,51 +159,52 @@ pub fn load(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> SystemOverr
     }
 }
 
-/// 团队层解析结果：`role` = 队长/成员角色的正文（None = 用默认解析）；`append` = 团队段。
+/// 编排层解析结果：`role` = 编排者/成员角色的正文（None = 用默认解析）；`append` = 编排段。
 struct TeamLayer {
     role: Option<String>,
     append: Option<String>,
-    /// 团队层把 `role` 换成了谁（队长 / 成员角色 id）。`role_source()` 必须报它——
-    /// 否则会出现「正文是主控的、source 却说来自全局默认预设」的自相矛盾
-    /// （2026-11-26 真机冒烟抓到：`resolve_role().1` 完全绕过团队层）。
+    /// 编排层把 `role` 换成了谁（编排者 / 成员角色 id）。`role_source()` 必须报它——
+    /// 否则会出现「正文是 Orchestrator 的、source 却说来自 Worker」的自相矛盾
+    /// （2026-11-26 真机冒烟抓到：`resolve_role().1` 完全绕过编排层）。
     source: Option<String>,
 }
 
-/// 按会话归属解析团队层：队长会话 → 队长身份 + 队长任务书；成员子会话 → 成员身份 + 成员任务书。
+/// 按会话归属解析编排层：编排者会话 → Orchestrator 正文 + 协作纪律与名册；
+/// 成员子会话 → 成员角色正文 + 成员纪律。
 ///
-/// 任何一步读不到（团队被删、角色目录被删、库故障）都返回 `None` 并告警：退化为单 agent
-/// 而不是让一次 system 装配失败——但成员子会话退化成单 agent 会丢掉「必须 team_report」
-/// 的纪律，所以成员路径下即使团队读不到也至少补一段最小纪律。
+/// 名册由内置角色派生，读不到只可能是库故障：返回 `None` 并告警，退化为角色自己的正文，
+/// 而不是让一次 system 装配失败。成员路径下即使角色正文取不到，`member_prompt_append`
+/// 仍会补上「必须 team_report」的纪律。
 fn team_layer(db: &crate::db::Db, session: Option<&str>) -> Option<TeamLayer> {
     let sid = session.map(str::trim).filter(|s| !s.is_empty())?;
     let s = match db.get_session(sid) {
         Ok(Some(s)) => s,
         Ok(None) => return None,
         Err(e) => {
-            tracing::warn!(session = %sid, "读取会话团队归属失败，按单 agent 装配: {e:#}");
+            tracing::warn!(session = %sid, "读取会话编排归属失败，按单 agent 装配: {e:#}");
             return None;
         }
     };
-    // 判据走 `effective_team`（三分：无行跟全局 / 空串 = 单 agent / id = 用它），不直接读 `sessions.team_id`：
-    // 那一列是首条消息时的**快照**，而「选好团队还没开口」的窗口里只有 settings 绑定有值。
+    // 判据只走 `effective_team` 一处：角色是 Orchestrator（或成员子会话）才有名册，
+    // 不直接读 `sessions.team_id`——那一列是派生快照，可能在首条消息前还没写。
     let team_id = crate::team::runtime::effective_team(db, sid)?;
     let team = match crate::team::def::load(&team_id) {
         Some(t) => t,
         None => {
-            tracing::warn!(team = %team_id, session = %sid, "会话绑定的团队已不可用，按单 agent 装配");
+            tracing::warn!(team = %team_id, session = %sid, "编排名册已不可用，按单 agent 装配");
             return None;
         }
     };
     match s.parent_session_id.as_deref() {
         None => Some(TeamLayer {
-            role: crate::models::role_body(&team.lead),
+            role: crate::roles::body(&team.lead),
             append: Some(crate::team::runtime::leader_prompt_append(&team)),
             source: Some(team.lead.clone()),
         }),
         Some(_) => {
             // 成员子会话：成员 id 存在 `title` 里（建子会话时写入）。
             let member_id = s.title.clone();
-            let role = crate::models::role_body(&member_id);
+            let role = crate::roles::body(&member_id);
             Some(TeamLayer {
                 role,
                 append: crate::team::runtime::member_prompt_append(&team, &member_id),
@@ -217,9 +214,9 @@ fn team_layer(db: &crate::db::Db, session: Option<&str>) -> Option<TeamLayer> {
     }
 }
 
-/// 把工作区的 `append_system.md` 与团队段合并：工作区段在前，团队段在后。
+/// 把工作区的 `append_system.md` 与编排段合并：工作区段在前，编排段在后。
 ///
-/// 顺序理由：工作区段是「这个仓库里的额外要求」，团队段是「在这支团队里怎么协作」；
+/// 顺序理由：工作区段是「这个仓库里的额外要求」，编排段是「在这支名册里怎么协作」；
 /// 越具体的越靠后（与规则的层叠同向），模型读到后面时前者已在上下文里。
 fn merge_append(workspace: Option<String>, team: Option<String>) -> Option<String> {
     match (workspace, team) {
@@ -229,18 +226,17 @@ fn merge_append(workspace: Option<String>, team: Option<String>) -> Option<Strin
     }
 }
 
-/// 角色正文来自哪里（`None` = 内置默认）。供预览端点与日志说清「角色来自哪」。
+/// 角色正文来自哪里。供预览端点与日志说清「角色来自哪」。
 pub fn role_source(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> RoleSource<'static> {
-    // 与 `load` 同一优先级：**只有工作区文件**（`.coder/system.md` / `.pi/system.md`）压得过团队层；
-    // 全局默认预设压不过（团队选中即队长身份）。判据是 `RoleSource::Project`，不是「有没有角色」——
-    // 真机上全局默认是「自主交付助手」时，正文已是主控的、source 却报预设（2026-11-26 实测）。
+    // 与 `load` 同一优先级：**只有工作区文件**（`.coder/system.md` / `.pi/system.md`）压得过编排层；
+    // 全局默认角色压不过（角色是 Orchestrator 即编排身份）。判据是 `RoleSource::Project`。
     let ws_source = resolve_role(db, cwd, session).1;
     if matches!(ws_source, RoleSource::Project(_)) {
         return ws_source;
     }
     match team_layer(db, session) {
         Some(t) if t.role.is_some() => match t.source {
-            Some(id) => RoleSource::Preset(id),
+            Some(id) => RoleSource::Agent(id),
             None => ws_source,
         },
         _ => ws_source,

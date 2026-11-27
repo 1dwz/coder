@@ -1,61 +1,74 @@
-# 架构：多角色团队（队长 + 专家成员协同）
+# 架构：Orchestrator 编排（内置名册 + 外部子代理）
 
-> 时效定位：**现状描述**（2026-11-26 落地）。
+> 时效定位：**现状描述**（2026-11-28 角色系统内置化）。
 >
-> 本文描述团队的定义载体、会话绑定、成员子会话、委派与结论回注、工具下发边界。
-> 权威实现：`crates/app/src/team/`（`def` / `runtime` / `tool` / `seed`）、`db/team_tasks/`、
-> `identity.rs::team_layer`、`routes/teams.rs`；前端 `features/composer/TeamSwitcher.tsx`、
-> `features/team/TeamBar.tsx`。可执行动作与口径见 `.coder/rules/多角色团队.md`。
+> 本文描述内置角色的分工、Orchestrator 的名册、成员子会话、委派与结论回注、工具下发边界。
+> 权威实现：`crates/app/src/roles/`（一个角色一个 `rs`）、`crates/app/src/team/`（`def` /
+> `runtime` / `tool`）、`db/team_tasks/`、`identity.rs::team_layer`、`routes/agents.rs`；
+> 前端 `features/composer/{RoleSwitcher,TeamSwitcher}.tsx`、`features/team/TeamBar.tsx`、
+> `features/settings/sections/Role.tsx`。可执行动作与口径见 `.coder/rules/多角色团队.md`。
 
 ## 0. 全景
 
 ```
-用户 ──→ 队长会话（sessions.team_id = 团队；role = 队长角色 system.md + 团队任务书）
-            │ team_delegate_task(member, task)   ← 异步，立即返回 task id
-            ├──→ 成员 A 子会话（parent_session_id = 队长；role = A 的 system.md + A 的任务书）
-            ├──→ 成员 B 子会话
-            └──→ …
-            ←── team_report(result)   结论写进 team_tasks + 作为公开消息回注队长 inbox
+用户 ──► Orchestrator（主代理，sessions.team_id = "orchestrator"）
+            │ 团队工具：team_list_members / team_delegate_task / team_wait_tasks
+            ├──► worker 子会话           做只读分析，回报
+            ├──► worker 子会话           按计划实现并自测，回报
+            ├──► task-acceptance 子会话  只读验收（PASS / FAIL + 缺陷清单），回报
+            └──► 外部子代理子会话（Agents 目录）   可选的外部专家
+            ◄── team_report(result)      结论落 team_tasks 并作为公开消息回注编排者
+            ▼
+        决策：返工 / 交付（给用户最终报告）
 ```
 
-复刻对象是 open-vetta 的 agent-teams（模型见其 `docs/product/agent-teams.mdx`）。本地化取舍三条：
+角色分工由**代码**定义（`roles/{worker,orchestrator,task_acceptance}.rs`），工作流写在
+Orchestrator 的 `BODY` 里；运行时只提供 `team_*` 原语，不替模型做决策。
 
-| 上游 | 本仓 | 为什么 |
-|---|---|---|
-| `agent-teams/agents/` 与 `agent-teams/teams/` 两棵目录树 | 都放 `Models/` 下，**用文件名区分**（`system.md` = 角色，`team.json` = 团队） | 用户已按 `Models/<角色>/` 建好角色；团队只是「在它们之上再编个组」，另起一棵树会让同一个人设出现两个家 |
-| 成员绑定有「引用 / 复制」两种 | 只做**引用**（`members[].id` = 角色目录名） | 单人自托管没有「团队私有副本」的真实需求，少一种状态就少一处漂移 |
-| 团队会话有独立工作空间、N+1 条对话、事件总线、共享检查点 | 复用既有 `sessions` / `messages` / `runs` / `RunManager`：成员各一条子会话，结论经 `request_input` 回注 | 不另起一套执行引擎；本仓的 run 生命周期、事件日志、重启恢复全部直接复用 |
+## 1. 角色与名册（`roles` + `team/def`）
 
-## 1. 定义载体（`team/def`）
+| id | 文件 | 可否作主代理（`SELECTABLE`） | 职责 |
+| --- | --- | --- | --- |
+| `worker` | `roles/worker.rs` | 是（新会话默认） | 通用执行者；被派发时分析 / 实现 / 自测并 `team_report` |
+| `orchestrator` | `roles/orchestrator.rs` | 是 | 与用户交流、分析、计划、派发、验收决策 |
+| `task-acceptance` | `roles/task_acceptance.rs` | **否** | 只读验收，不与实现者协商降标准 |
+| `<id>` | `<数据目录>/Agents/<id>.md` | 由 `agent-option` 决定 | 用户自定义的外部子代理 |
 
-```
-Models/
-  <角色>/            system.md（角色正文）+ agent/skills/（可选）
-  <团队>/            team.json
-                     { "lead": "主控", "description": "…",
-                       "members": [ { "id": "编程专家", "role": "团队内职责", "instructions": "任务书" } ] }
-```
+- **一个角色一个 `rs` 文件**：`ID` / `NAME` / `DESCRIPTION` / `WHEN_USE` / `SELECTABLE` / `BODY`。
+  这是外置 frontmatter 的代码等价物，`when-use` 供 Orchestrator 选人，`SELECTABLE` 对应
+  `agent-option`。
+- **外部文件契约**（`<数据目录>` 下的 Agents 外部子代理）：
 
-- **队长也是成员**：`lead` 必须恰好在 `members` 里出现一次；成员 id 不得重复。
-- **任务书是增量**：`role`（进全队名册）与 `instructions`（只给它自己）留空就回到角色档案；
-  它们**追加**在角色 `system.md` 之后，不替换它。
-- **流程写在队长的 `instructions` 里**，不写死在代码里：改流程就是改 `team.json` 的那段文字。
-- 读写：`read_team` 走 `encoding::decode_file_bytes`（UTF-8 BOM / UTF-16 都认）；`save` 原子写、
-  UTF-8 无 BOM、两空格缩进、末尾换行（可 diff、可进版本管理）；`validate` 不过**不写盘**。
-- 坏掉的团队在 `list` / `load` 里**跳过并告警**，不让一个坏文件拖垮整个列表。
+  ```text
+  ---
+  name: Example
+  description: 一句话说明
+  when-use: 什么场景该派给它
+  agent-option: true
+  ---
+  角色正文
+  ```
 
-## 2. 会话绑定（`team/runtime`）
+  文件名（去 `.md`）就是 id；与内置 id 冲突、正文为空、二进制、读失败都**跳过并告警**。
+  `agent-option` 缺省 `true`，`false` 时只能被委派。
+- **名册 = Orchestrator + 其它全部角色**（内置在前，外部按 id 排序）。成员的职责取
+  `description` 与 `when_use`（`team::def::roster_role`）。没有 `team.json`，没有团队创建 / 编辑 /
+  删除端点。
+- 启动时只播种 `roles::seed_example`（已存在则一个字节都不动）。
 
-与角色预设**同一套口径**（见 `DESIGN-system-instruction.md` §7.2.1）：
+## 2. 会话绑定（`team/runtime` + `session_presets`）
 
 | 层 | 存哪 | 作用 |
 |---|---|---|
-| 全局默认 | `settings.team_default` | 只决定新会话从哪支团队起步 |
-| 会话绑定 | `settings.session_teams`（`{sid: team_id}`，空串 = 明确单 agent） | 首条 user 消息落库时快照，同时写 `sessions.team_id` |
-| 会话归属 | `sessions.team_id` / `sessions.parent_session_id` | `identity::load` / 工具下发 / 列表过滤的判据 |
+| 全局默认 | `settings.agent_role` | 只决定新会话从哪个**可选**角色起步（缺省 Worker） |
+| 会话绑定 | `settings.session_presets`（`{sid: agent_id}`，空串 = 明确 Worker） | 首条 user 消息落库时快照 |
+| 协作标记 | `sessions.team_id` | 由角色派生：角色是 Orchestrator（或成员子会话）时值为 `"orchestrator"` |
+| 会话归属 | `sessions.parent_session_id` | `identity::load` / 工具下发 / 列表过滤的判据 |
 
-**一旦开始就锁**：判据是库里的 user 消息（`session_presets::is_locked`），`POST /api/teams/select`
-对已开始的会话返 409。绑定的团队被删 → `effective_team` 回落单 agent 并告警（不让一次装配失败）。
+- **一旦开始就锁**：判据是库里的 user 消息（`session_presets::is_locked`），
+  `POST /api/agents/select` 对已开始的会话返 409（文案会原样回显当初绑的 id）。
+- 绑定角色不可用（外部文件被删、旧值指向已删除的 `Models/` 目录）→ 回落当前全局默认可选角色并告警。
+- 成员子会话的父列是**它自己的事实**：`bind_on_first_message` 对成员直接返回，不把父列清成 NULL。
 
 ## 3. 身份装配（`identity::team_layer`）
 
@@ -63,25 +76,27 @@ Models/
 
 | 会话 | `role` | `append` 追加 |
 |---|---|---|
-| 队长会话 | 队长角色的 `system.md` | `leader_prompt_append`：协作纪律 + 全队名册 + 队长任务书（工作流） |
-| 成员子会话 | 该成员角色的 `system.md`（成员 id 存子会话 `title`） | `member_prompt_append`：成员纪律（必须 `team_report`）+ 它的任务书 |
+| Orchestrator 会话 | `roles/orchestrator.rs` 的 `BODY` | `leader_prompt_append`：协作纪律 + 全量名册（含 `when-use`） |
+| 成员子会话 | 该成员角色正文（内置或 `Agents/<id>.md`；成员 id 存子会话 `title`） | `member_prompt_append`：成员纪律（必须 `team_report`） |
 
-团队段进 `append` 变量（与 `.coder/append_system.md` 同一语义：工作区段在前、团队段在后），
-**不替换**队长/成员的人设；工作区的 `.coder/system.md` 仍优先。
+团队段进 `append` 变量（与 `.coder/append_system.md` 同一语义），**不替换**人设；工作区的
+`.coder/system.md` 仍最优先。取不到角色正文时回落 `roles::default_body()`（Worker），
+不再回落旧的 “You are Coder”。
 
 ## 4. 任务与执行（`team/runtime` + `db/team_tasks`）
 
 ```
-queued ──→ running ──→ completed     （只有 team_report 带非空结论才能进）
+queued ──► running ──► completed     （只有 team_report 带非空结论才能进）
   │           │
-  │           ├──→ failed            （成员 run 以 error/cancelled 结束，或成员回报失败，或没回报）
-  └───────────┴──→ cancelled         （队长取消）
+  │           ├──► failed            （成员 run 以 error/cancelled 结束，或成员回报失败，或没回报）
+  └───────────┴──► cancelled         （队长取消）
 ```
 
-- **委派异步**：`team_delegate_task` 建任务 + 建成员子会话 + 立即启动成员 run，马上返回任务 id。
-  互相独立的任务可以一次全派出去再 `team_wait_tasks` 统一等——不同成员**真并行**。
+- **委派异步**：`team_delegate_task` 建任务 + 建（或复用）成员子会话 + 启动成员 run，马上返回
+  任务 id。互相独立的任务可以一次全派出去再 `team_wait_tasks` 统一等——不同成员**真并行**。
 - **一成员一车道**：同一成员的任务按顺序来。「车道忙」= 子会话有活跃 run 或有 `running` 任务
   （**不能**用「有活跃任务」判——刚委派的 `queued` 本身就是活跃的，那会死锁）。
+  启动同步跑完后**只在该任务仍 queued 时**补写 `run_id`，不得用 `running` 覆盖终态。
 - **完成必须带结论**：`complete_team_task` 拒绝空结论；成员 run 结束却没回报 → `failed`
   并如实回注队长（`on_member_run_finished`，由 `agent::finalize_run` 调）。
 - **结论回注**走 `RunManager::request_input`（与后台任务回注同一机制，`kind = team_report`）：
@@ -91,7 +106,7 @@ queued ──→ running ──→ completed     （只有 team_report 带非空
 - **重启恢复**（`boot::recover_after_restart`）：`running` 的标 failed（成员 run 已不在内存），
   `queued` 的重新拉起。
 - 成员子会话**不进侧栏**（`list_sessions_with_runs` 过滤 `parent_session_id IS NULL`），
-  由 `list_member_sessions` 按队长取。
+  由 `list_member_sessions` 按队长取；cwd 与队长相同。
 
 ## 5. 工具（`team/tool`）
 
@@ -111,28 +126,27 @@ queued ──→ running ──→ completed     （只有 team_report 带非空
 ## 6. 依赖方向
 
 ```
-identity ──→ team::def ──→ models
-agent    ──→ team::runtime ──→ db::team_tasks
-routes   ──→ team::{runtime,def}
+agent    ──► roles
+identity ──► roles / team::def
+agent    ──► team::runtime ──► db::team_tasks
+routes   ──► roles / team::{runtime,def}
 team ✗→ agent（启动成员 run 经 RunManager::spawn_run 回调；收尾由 agent::finalize_run 调入）
 ```
 
 `db` 是基础层不依赖 `team`，所以 `team_tasks` 的 SQL 住 `db/team_tasks/`。
 
-## 7. 内置阵容（`team/seed`）
+## 7. 端点
 
-启动时**只在缺失时**落盘（不覆盖、失败不阻塞启动）：四个角色（主控 / 编程专家 / 设计专家 /
-审查专家）+ 一支「设计工作流」团队（主控为队长，工作流写在主控的任务书里：
-设计 → 实现 → 审查 → 有 blocking 缺陷回到实现，最多 3 轮 → 交付）。
+- `GET  /api/agents[?session_id=]` → `{ root, selected, agents[] }`（带会话时含 `locked` /
+  `session_selected`）
+- `POST /api/agents/select` → `{ selected }`（不存在或不可选 400、已开始 409、会话不存在 404）
+- `GET  /api/agents/:id/body` → `{ id, name, description, when_use, selectable, builtin, source, body }`
+- `GET  /api/sessions/:id/agents` → `{ team, is_lead, members[], tasks[] }`（非编排会话 `team: null`）
 
-## 8. 端点
+## 8. 历史
 
-- `GET /api/teams[?session_id=]` → `{ root, selected, teams[] }`（带会话时含 `locked`）
-- `POST /api/teams/select` → `{ selected }`（不存在 400、已开始 409）
-- `PUT /api/teams/:id` → 保存（校验不过 400）
-- `DELETE /api/teams/:id` → 只删 `team.json`，不动角色目录
-- `GET /api/sessions/:id/team` → `{ team, is_lead, members[], tasks[] }`
-
-## 9. 历史
-
-- 2026-11-26：首版落地。数据面随 `SCHEMA_VERSION 8 → 9` 就地迁移（见 `DESIGN-db-upgrade.md`）。
+- 2026-11-26：首版落地，团队定义住在 `Models/<团队>/team.json`，角色住在 `Models/<角色>/system.md`。
+- 2026-11-28：**角色系统内置化**——内置三角色改为 `roles/*.rs`；`Models/` 目录及其
+  `system.md` / `skills/` / `team.json` 读写全部删除；外部扩展只认 `<数据目录>` 下的 Agents 外部子代理；
+  `/api/models`、`/api/teams`、`/api/sessions/:id/team` 删除，改为 `/api/agents` 系列与
+  `/api/sessions/:id/agents`。数据面不变（`settings.session_presets` 与 `sessions.team_id` 继续复用）。

@@ -1,4 +1,4 @@
-//! 路由表：72 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：69 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -136,20 +136,13 @@ pub fn router() -> Router<SharedState> {
         .route("/api/file", get(preview_file))
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
-        // 角色预设：`<数据目录>/Models/<id>/system.md` 的可切换整套人格（见 `crate::models`）。
-        // 放在 /api/prompt 之前（路径顺序）：两者都是「当前的 system 是什么」，
-        // 这条回答「有哪几个可选」、那条回答「具体发了些什么」。
-        .route("/api/models", get(models::list_models))
-        .route("/api/models/select", post(models::select_model))
-        .route("/api/models/:id/body", get(models::model_body))
-        // 团队（多角色）：列表 / 切换 / 编辑 / 删除，以及会话维度的名册与任务。
-        .route("/api/teams", get(teams::list_teams))
-        .route("/api/teams/select", post(teams::select_team))
-        .route(
-            "/api/teams/:id",
-            axum::routing::put(teams::save_team).delete(teams::delete_team),
-        )
-        .route("/api/sessions/:id/team", get(teams::session_team))
+        // 角色：内置角色与 `<数据目录>/Agents/*.md` 外部子代理。
+        // 放在 /api/prompt 之前（路径顺序）：这条回答「有哪几个可选」，
+        // `/api/prompt` 回答「具体发了些什么」。
+        .route("/api/agents", get(agents::list_agents))
+        .route("/api/agents/select", post(agents::select_agent))
+        .route("/api/agents/:id/body", get(agents::agent_body))
+        .route("/api/sessions/:id/agents", get(agents::session_agents))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/api/dirs", get(list_dirs))

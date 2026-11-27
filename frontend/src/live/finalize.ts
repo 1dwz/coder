@@ -112,10 +112,10 @@ export function useSend(sessionId: string | null) {
     void qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })
     void qc.invalidateQueries({ queryKey: queryKeys.sessions })
     // **首条消息会锁定角色**（`session_presets`：库里有 user 消息即锁）。不失效
-    // `models` 的话，输入区那个下拉会一直停在旧值——`staleTime` 是 30s，而这里是
+    // `agents` 的话，输入区那个下拉会一直停在旧值——`staleTime` 是 30s，而这里是
     // 唯一会让它变旧的地方。症状实测：发了消息、后端 `locked=true`，界面上仍可点选，
     // 选了才发现被 409 拒绝。
-    void qc.invalidateQueries({ queryKey: ['models'] })
+    void qc.invalidateQueries({ queryKey: ['agents'] })
     return run
   }
 }

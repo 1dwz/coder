@@ -4628,7 +4628,7 @@ async fn 半截正文被消费后不得残留到下一轮() {
 ///    废掉整套工作区约束，且没有任何报错）；
 /// ③ 追加段仍在最后一个非空段。
 ///
-/// 反向对照：把 `build_system_text` 里的 `ov.role.unwrap_or(DEFAULT_ROLE)` 改回「整份替换模板」
+/// 反向对照：把 `build_system_text` 里的 `ov.role.unwrap_or_else(roles::default_body)` 改回「整份替换模板」
 /// 的旧写法，断言 ② 即红。
 #[tokio::test]
 async fn 单系统覆盖只替换角色且追加恒在末尾() {
@@ -4643,11 +4643,15 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
     // 不补的话宿主那批规则不在 `<rules>` 清单里——模型就永远不知道有它们可读。
     crate::rules::host::release().expect("释放宿主自带规则应成功");
 
-    // 没有项目文件 → 内置角色
+    // 没有项目文件 → 内置 Worker 角色（正文来自 `roles/worker.rs`，随二进制走）
     let builtin = build_system_text(&db, &state, &cwd, None, None, &[]).await;
     assert!(
-        builtin.contains("You are Coder, a local AI assistant"),
-        "{builtin}"
+        builtin.contains(crate::roles::default_body()),
+        "内置角色正文没进 system：{builtin}"
+    );
+    assert!(
+        builtin.contains(r#"<role source="内置角色 worker">"#),
+        "角色来源应如实写成内置角色：{builtin}"
     );
     assert!(!builtin.contains("SYSTEM_OVERRIDE_MARKER"));
 
@@ -4657,6 +4661,10 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
 
     let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
     assert!(got.contains("SYSTEM_OVERRIDE_MARKER"), "{got}");
+    assert!(
+        !got.contains(crate::roles::default_body()),
+        "项目覆盖必须替换掉内置角色正文: {got}"
+    );
     // ② 只是角色被换了：规则层仍在（`<instructions>` 已随内置契约整段删除，
     //    宿主说明已并入规则层，仍经 `<rules>` 下发）。
     assert!(
@@ -4740,7 +4748,7 @@ async fn 只放追加文件时保留内置模板() {
     std::fs::write(ws.join(".coder/append_system.md"), "ONLY_APPEND_MARKER").unwrap();
 
     let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
-    assert!(got.contains("You are Coder, a local AI assistant"), "{got}");
+    assert!(got.contains(crate::roles::default_body()), "{got}");
     assert!(got.trim_end().ends_with("ONLY_APPEND_MARKER"), "{got}");
     let _ = std::fs::remove_dir_all(&ws);
 }

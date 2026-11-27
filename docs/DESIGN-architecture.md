@@ -44,17 +44,19 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 
 本仓按**关心点**分层，不按技术类型分层。新增功能请先判断它属于哪一层：
 
+> 层表覆盖 `crates/app/src` 的每个顶层模块；新增模块必须在这里多一行。
+
 | 层 | 目录/文件 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
 | 进程装配 | `main.rs`（入口）与 `app.rs` / `boot.rs` / `watch.rs` / `runner.rs` / `cli.rs`、`state.rs`、`paths.rs`、`session_slot.rs` | 启动顺序、常驻任务、共享状态、路径解析；`session_slot.rs` 是会话级进程内小槽（`AppState` 持有，`goal` 只经 `goal::state` 存不透明载荷） | 不含业务判定 |
-| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `chat` / `files` / `tasks` / `settings` / `models` / `teams` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `notify` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `chat` / `files` / `tasks` / `settings` / `agents` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `notify` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/`、`context/` | 活跃注册表、事件出口、轮次循环、上下文压缩（分组 / 摘要 / 硬裁剪） | 不解析 HTTP |
 | 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
-| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`team/`、`git/`、`memory.rs`、`thinking/` | 能做什么；`team/` 是多角色团队（`def` 读写 `Models/<团队>/team.json`、`runtime` 管成员子会话与任务、`tool` 是 `team_*` 工具、`seed` 播种内置阵容） | 不管权限（权限在 `pipeline`）；`team` 不反向依赖 `agent`（启动成员 run 经 `RunManager::spawn_run` 回调，收尾由 `agent::finalize_run` 调 `team::runtime::on_member_run_finished`） |
+| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`team/`、`git/`、`memory.rs`、`thinking/` | 能做什么；`team/` 是 Orchestrator 编排（`def` 给内置名册：Orchestrator + Worker + Task-Acceptance + `Agents/*.md`；`runtime` 管成员子会话与任务；`tool` 是 `team_*` 工具） | 不管权限（权限在 `pipeline`）；`team` 不反向依赖 `agent`（启动成员 run 经 `RunManager::spawn_run` 回调，收尾由 `agent::finalize_run` 调 `team::runtime::on_member_run_finished`） |
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 主 agent 只有一条装配路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 文档索引 / 能力清单 / 环境编排成 system，其中只有 `role` 可被 `.coder/system.md`（优先）/ `.pi/system.md` 替换，`.coder/append_system.md` 追加在末尾；会话绑定团队时 `identity::load` 再叠一层（队长 / 成员角色 + 协作纪律与任务书），仍是追加不替换 |
+| 提示词 | `roles/`、`identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 角色内置在 `roles/`（一个角色一个 `rs`：`worker` / `orchestrator` / `task_acceptance`），外部子代理只从 `<数据目录>/Agents/*.md` 读；装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把角色 / 规则 / 记忆 / 能力清单 / 环境编排成 system，`role` 可被 `.coder/system.md`（优先）/ `.pi/system.md` 替换，`.coder/append_system.md` 追加在末尾；角色是 Orchestrator 或成员子会话时 `identity::load` 再叠一层（名册纪律与任务书），仍是追加不替换 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
@@ -398,11 +400,11 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 
 设置（`src/features/settings/`）渲染成 `<Modal size="xl">` 覆在会话之上，URL 仍是
 `/settings/<tab>`（URL 是唯一真相，刷新/前进后退都落回同一分区）。
-六个分区（键 → 显示名）：`"general"` 通用、`"models"` 模型、`"extensions"` 扩展、
-`"integrations"` 集成、`"runtime"` 运行、`"preview"` 预览。这些键名只住在前端
-（`settingsModel.ts::SETTINGS_TABS`），本档用引号包裹而不是写成裸标识符：本节的门禁会拿
-反引号里的裸名字去 `crates/app/src` 里找，前端专有名字写进去会变成假红。
-未知 tab key 一律落 `"general"`（`TAB_ALIAS` 只放当前分区与「角色」同义词）。
+七个分区（键 → 显示名）：`"general"` 通用、`"role"` 角色、`"models"` 模型、
+`"extensions"` 扩展、`"integrations"` 集成、`"runtime"` 运行、`"preview"` 预览。
+这些键名只住在前端（`settingsModel.ts::SETTINGS_TABS`），本档用引号包裹而不是写成裸
+标识符：本节的门禁会拿反引号里的裸名字去 `crates/app/src` 里找，前端专有名字写进去会
+变成假红。未知 tab key 一律落 `"general"`（`TAB_ALIAS` 只放当前分区与「角色」同义词）。
 
 - **形状**：三段式 flex（头 / 唯一滚动区 / 常驻底），弹窗高度恒定。
   只写 `max-height` 而没有固定高度会让切分区时高度跟着内容跳（实测抖 300px）。

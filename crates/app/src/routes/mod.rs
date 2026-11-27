@@ -31,21 +31,19 @@ mod files;
 // `table.rs` 是唯一装配点（68 条 .route( 声明按路径顺序排下来）。
 // handler 段用 `pub(in crate::routes) use self::x::*`：兄弟模块之间只能经父模块的
 // **已提级绑定**互相看到（私有绑定对后代可见、对兄弟不可见——P4 的结论）。
+/// 内置角色 / 外部子代理与 Orchesrator 名册。
+mod agents;
 /// skills / commands / 工具清单端点（从本文件抽出）。
 mod catalog;
 mod chat;
 /// 会话目标（`/goal`）：读、命令、清除。
 mod goal;
 mod health;
-/// 角色预设（`<数据目录>/Models/`）：列表、切换、看正文。
-mod models;
 /// 「点通知 → 落到桌面壳」的收件口（见模块文档：为什么网页自己做不到）。
 mod notify;
 mod sessions;
 mod settings;
 mod table;
-/// 团队（`<数据目录>/Models/<团队>/team.json`）：列表、切换、编辑、删除；会话名册与任务。
-mod teams;
 mod webassets;
 
 pub(in crate::routes) use self::chat::*;
@@ -91,6 +89,6 @@ pub(crate) use crate::http_respond::{
 struct Assets;
 
 #[cfg(test)]
-mod models_tests;
+mod agents_tests;
 #[cfg(test)]
 mod tests;

@@ -32,5 +32,4 @@
 
 pub mod def;
 pub mod runtime;
-pub mod seed;
 pub mod tool;

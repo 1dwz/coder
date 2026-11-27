@@ -174,6 +174,29 @@ fn 空正文拒绝() {
     assert!(db.create_team_task("lead", "dev", None, "   ").is_err());
 }
 
+/// 成员子会话的身份是 `parent_session_id`，**不是** `team_id`。
+///
+/// 2026-11-28 真机实测：名册条与任务面板都空了，而委派其实照常进行——列表判据若混进
+/// `team_id`，任何一条只写父列/只写标记的路径都会让成员从名册里凭空消失。
+/// 本用例直接写「父列有值、编排标记为空」，守这条判据。
+#[test]
+fn 成员列表只认父列不认编排标记() {
+    let db = fresh("members-parent");
+    let lead = db.create_session("D:/x").unwrap();
+    let m = db.create_session("D:/x").unwrap();
+    db.set_session_team(&m.id, Some(&lead.id), None).unwrap();
+    db.rename_session(&m.id, "worker").unwrap();
+    let got = db.get_session(&m.id).unwrap().unwrap();
+    assert_eq!(got.title, "worker");
+    assert_eq!(got.team_id, None);
+    let members = db.list_member_sessions(&lead.id).unwrap();
+    assert_eq!(
+        members.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        vec![m.id.as_str()],
+        "成员身份只看 parent_session_id"
+    );
+}
+
 /// 列表排除成员子会话，`list_member_sessions` 按创建顺序给出。
 #[test]
 fn 会话列表不含成员子会话() {

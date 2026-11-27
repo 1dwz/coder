@@ -1,25 +1,18 @@
 import { describeError } from '@/live/finalize'
-import { useTeams } from '@/state/query'
-import { useTeamActions } from '@/state/actions'
+import { useAgents } from '@/state/query'
+import { useAgentActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
 import { ListPicker, type PickerOption } from '@/ui'
 
 /**
- * 输入区的**团队切换器**（`GET/POST /api/teams`）。
+ * 输入区的**协作开关**。
  *
- * # 与角色切换器的关系
+ * 「团队」已经并入角色：选中 `orchestrator` 时，这个会话就由编排者接管——
+ * 它派 `worker` 实现、派 `task-acceptance` 独立验收。因此这里只剩一个二选一：
+ * **直接执行**（Worker）或 **交给 Orchestrator**。不再有独立可编辑的团队目录。
  *
- * 角色决定「以什么身份答」；团队决定「谁来答」——选了团队，这个会话的答话人就是**队长**，
- * 它会把工作派给各专家成员。两者是不同类的前置条件，所以并排放在工具栏上段。
- *
- * # 团队是会话级的，而且**一旦开始就不许换**
- *
- * 与角色同一理由：system 是请求的第一个 token，而历史里那些轮次是在**另一个编排**下产生的。
- * 「锁没锁」由后端回答（`locked`，判据是库里的 user 消息）；前端置灰只是体验，拦截在后端 409。
- *
- * # 一个团队都没有时不渲染
- *
- * 空控件会让人以为「功能坏了」；内置团队由启动播种落盘，正常情况下至少有一支。
+ * 选中 Orchestrator 与直接切角色走同一个端点（`/api/agents/select`），
+ * 真正写入的是会话角色本身——协作标记由后端从角色派生。
  */
 export function TeamSwitcher({
   sessionId,
@@ -28,57 +21,59 @@ export function TeamSwitcher({
   sessionId?: string | null
   disabled?: boolean
 }) {
-  const { data, error } = useTeams(sessionId)
-  const teamActions = useTeamActions()
+  const { data, error } = useAgents(sessionId)
+  const actions = useAgentActions()
   const notifyError = useNotice((s) => s.notifyError)
 
   if (data === undefined) {
     if (error) {
       return (
         <span className="app__model app__model--empty" title={describeError(error)}>
-          团队读取失败
+          协作模式读取失败
         </span>
       )
     }
     return null
   }
-  const teams = data.teams ?? []
-  if (teams.length === 0) return null
+  const agents = data.agents ?? []
+  if (!agents.some((a) => a.id === 'orchestrator')) return null
 
-  const current = data.selected ?? ''
   const locked = data.locked === true
   const blocked = Boolean(disabled) || locked
+  const current = data.session_selected ?? data.selected ?? 'worker'
   const title = locked
-    ? '本会话已开始，团队已锁定；换团队请新建会话'
-    : '选了团队，这个会话就由队长接管：它把工作派给各专家成员并验收。新会话的默认值；已开始的会话不受影响'
-
-  const active = teams.find((t) => t.id === current)
-  const displayText = active === undefined ? '单 agent' : active.id
+    ? '本会话已开始，协作模式已锁定；更换请新建会话'
+    : '「直接执行」由 Worker 完成；「编排执行」先分析再计划，Worker 实现、Task-Acceptance 独立验收'
 
   const options: PickerOption[] = [
-    { value: '', label: '单 agent', hint: '不组队' },
-    ...teams.map((t) => ({
-      value: t.id,
-      label: t.id,
-      hint: `${t.members.length} 人 · 队长 ${t.lead}`,
-    })),
+    { value: 'worker', label: '直接执行', hint: 'Worker：直接完成并自测' },
+    {
+      value: 'orchestrator',
+      label: '编排执行',
+      hint: 'Orchestrator：分析 → 计划 → Worker → 验收',
+    },
   ]
+  // 当前是外部子代理时如实显示它，避免下拉把人显示成「直接执行」。
+  if (!options.some((o) => o.value === current)) {
+    const custom = agents.find((a) => a.id === current)
+    if (custom) options.unshift({ value: custom.id, label: custom.name, hint: '当前角色' })
+  }
 
   async function commit(next: string) {
     try {
-      await teamActions.select(next, sessionId)
+      await actions.select(next, sessionId)
     } catch (e) {
-      notifyError(`切换团队失败：${describeError(e)}`)
+      notifyError(`切换协作模式失败：${describeError(e)}`)
     }
   }
 
   return (
     <ListPicker
       id="team"
-      label="团队"
+      label="协作"
       value={current}
       options={options}
-      displayText={displayText}
+      displayText={current === 'orchestrator' ? '编排执行' : '直接执行'}
       title={title}
       disabled={blocked}
       onChange={(next) => void commit(next)}

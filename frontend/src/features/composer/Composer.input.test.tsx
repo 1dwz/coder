@@ -2,6 +2,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+const WORKER = { id: 'worker', name: 'Worker', description: '', when_use: '', selectable: true, builtin: true, source: null, default: true }
+const ORCH = { id: 'orchestrator', name: 'Orchestrator', description: '', when_use: '', selectable: true, builtin: true, source: null, default: false }
+
 import { Composer } from '@/features/composer/Composer'
 import { useUi } from '@/state/ui'
 
@@ -45,8 +48,8 @@ function renderRunning(opts: { pendingAfterInsert?: boolean } = {}) {
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
       const path = String(url)
-      // 角色切换器会拉 /api/models：不桩它会落到 catch-all 的 {}，形状不对会让整棵 Composer 渲染失败。
-      if (String(url) === '/api/models') return new Response(JSON.stringify({ root: '', selected: null, tier: 'full', presets: [] }), { status: 200 })
+      // 角色切换器会拉 /api/agents：不桩它会落到 catch-all 的 {}，形状不对会让整棵 Composer 渲染失败。
+      if (String(url) === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
       const method = init?.method ?? 'GET'
       if (path === '/api/sessions') {
         return new Response(JSON.stringify([SESSION_RUNNING]), { status: 200 })

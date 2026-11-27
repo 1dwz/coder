@@ -1,4 +1,4 @@
-//! `team_tasks` 表：团队任务的持久化（多角色团队，v9）。
+//! `team_tasks` 表：编排任务的持久化（Orchestrator 委派，v9）。
 //!
 //! 为什么独立成表而不是从工具结果里捞：任务状态会被**系统**改写（成员 run 结束 →
 //! completed/failed、队长取消 → cancelled、启动恢复时把孤儿任务标 failed），那些改写没有
@@ -49,7 +49,7 @@ pub struct TeamTask {
     pub id: String,
     /// 队长会话 id（任务归属它；删队长会话时级联清任务）。
     pub team_session_id: String,
-    /// 承接成员的角色 id（`Models/` 下的目录名）。
+    /// 承接成员的角色 id（内置角色 id，或 `Agents/<id>.md` 的文件名）。
     pub member_id: String,
     /// 承接成员的子会话 id（委派时创建；为空表示还没建出来）。
     pub member_session_id: Option<String>,

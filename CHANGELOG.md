@@ -8,6 +8,35 @@
 
 ## 未发布
 
+- **角色系统内置化：一个角色一个源文件，`Models/` 目录整份移除**。三个内置角色——`worker`（新会话默认）、
+  `orchestrator`（交流 / 分析 / 计划 / 派发 / 决策）、`task-acceptance`（只读验收，**不能**作主代理）——
+  改为编译进二进制的 `crates/app/src/roles/{worker,orchestrator,task_acceptance}.rs`，正文与
+  「何时使用」/「可否作主代理」元数据都在代码里。旧的外置目录 `%APPDATA%\coder\Models\`
+  （每个角色一个 `system.md` + 专属 `skills/`，以及 `team.json`）与相关的读写、播种、端点全部删除；
+  该目录里已有的用户文件程序不再读取，也不会自动删除，需要自行处理。
+- **可选外部子代理搬到 `%APPDATA%\coder\Agents\`**：一个 `.md` 一个子代理，顶部元数据
+  `name` / `description` / `when-use` / `agent-option`。`when-use` 告诉 Orchestrator 何时该派给它；
+  `agent-option: false` 的条目只能被委派、不出现在新会话的主代理选择器里。首次启动会写一份
+  `example.md`，已存在则一字不动。
+- **编排工作流内置**：选 Orchestrator 后，它先派 `worker` 做只读分析，再制定计划让 `worker` 实现，
+  完成后派 `task-acceptance` 独立验收（红队审查 + P0–P3 缺陷清单），最后决定返工或交付。
+  名册由角色自动派生（内置三名 + 所有外部子代理），不再需要 `team.json` 或团队选择器；
+  会话顶部仍有一条编排名册条显示谁在忙。
+- **端点改名**：`/api/models` → `/api/agents`（列表 / 选择 / 正文预览），会话名册
+  `/api/sessions/:id/team` → `/api/sessions/:id/agents`，团队端点 `/api/teams*` 删除。
+  设置页「角色」改为三个内置角色 + 外部子代理清单（显示 `when-use`、可选性、正文预览）。
+- **修复**：
+  - 默认角色已经内置、但 system 装配仍回落到旧的 “You are Coder” 占位身份，选中角色在 `<role>` 里
+    根本不生效；现在兜底取 Worker 正文。
+  - 新建会话现在**建出来就绑定**当时的默认角色：此前界面按全局默认显示「Orchestrator」，首轮却可能
+    以别的身份运行，结果名册条是空的、`team_*` 工具全部不可用，编排者只能自己动手。
+  - **编排工具一调就报「未知工具」**：`team_*` 六个工具都被下发了，但没登记进内置工具的
+    容错路由表，Orchestrator 派不出去任务、只能自己实现，验收也落空。已补登记，并把
+    `leader_tool_defs()` / `report_tool_def()` 并入既有护栏（反向对照：删一行即红）。
+  - 成员子会话从名册条与任务面板里消失（列表判据混进了编排标记）。
+  - 两个编排回归：任务同步跑完后被补写成 `running` 覆盖终态；成员子会话首条消息会把
+    `parent_session_id` 清空。
+
 - **修复：提问期间宿主重启后任务会「不问自答」继续执行**。`ask_user_question` 等用户作答时，
   进程重启会让那次工具调用只剩「声明了但没有结果」的行，恢复流程把它当成任务中断、补一句
   「结果缺失」，模型于是当作用户没回答继续跑下一条命令——界面上问题卡片还在，后台可能已经在

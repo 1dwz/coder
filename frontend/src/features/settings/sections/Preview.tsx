@@ -13,8 +13,8 @@ import { LoadError, Loading, Section, errText } from '@/features/settings/ui'
  * 1. **必须带 cwd（与 session_id）**：`/api/prompt` 按工作区渲染规则/记忆/AGENTS.md；
  *    没有会话时要如实说「先打开一个会话」，而不是拿空串去请求一份看起来通用、
  *    实际与真实运行不同的 system。
- * 2. **`role_source` 要说出来**：**空串 = 内置默认**（`identity::RoleSource::Builtin`），
- *    否则是生效的那个来源（`.coder/system.md` > `.pi/system.md` > `Models/<id>/system.md`）。
+ * 2. **`role_source` 要说出来**：生效来源（`.coder/system.md` > `.pi/system.md` >
+ *    内置角色 / `<数据目录>/Agents/<id>.md`）。
  *    写了一份 system.md 却发现没生效时，第一个要回答的就是「到底读了哪个」。
  *    注意它是**恒为字符串**的：旧接口给 `null`，现在 `null` 已不存在，别再写成
  *    `data?.role_source ?? '内置默认'`——那样默认档会显示成空白。
@@ -83,7 +83,7 @@ export function PreviewSection({
               <Badge tone="dim">{chars} 字符</Badge>
               <Badge tone="dim">{lines} 行</Badge>
               <Badge tone={data?.role_source ? 'ok' : 'dim'}>
-                角色来源：{data?.role_source || '内置默认'}
+                角色来源：{data?.role_source || '未知'}
               </Badge>
               <Badge tone={modelProblems.length > 0 ? 'err' : 'dim'}>
                 生效模型：{sourceLabel || '无可用模型'}
@@ -102,8 +102,8 @@ export function PreviewSection({
             )}
             <p className="f-set__hint">
               优先级：<code>.coder/system.md</code> &gt; <code>.pi/system.md</code> &gt;
-              选中的角色预设（<code>Models/&lt;id&gt;/system.md</code>）。工作区里有前两个之一时，
-              它会盖过预设——但预设的 <code>skills/</code> 仍会加载。
+              会话绑定的角色（内置 <code>roles/*.rs</code> 或 <code>Agents/&lt;id&gt;.md</code>）。
+              工作区里有前两个之一时，它会盖过角色正文。
             </p>
             <pre className="f-set__pre f-set__pre--tall">{text || '（空：装配返回了空串，这是缺陷，不是配置问题）'}</pre>
           </>

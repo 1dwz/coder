@@ -659,63 +659,38 @@ export const api = {
     request<{ commands: CommandRow[] }>('/api/commands', { signal, query: { cwd } }),
 
   /**
-   * 角色预设（`<数据目录>/Models/<id>/system.md`）：可切换的整套人格。
+   * 角色清单：三个内置角色（Worker / Orchestrator / Task-Acceptance）与
+   * `<数据目录>/Agents/*.md` 外部子代理。
    *
-   * `selected` 为 `null` = 内置默认。**不要**在前端把它归一成某个预设 id：
-   * 「没选」与「选了默认那份」在回退行为上不同（前者不依赖磁盘上那个文件还在）。
+   * `selected` 是**新会话默认**；带 `sessionId` 时后端还回答 `locked` 与该会话实际角色。
+   * 只有 `selectable === true` 的角色能作为主代理；Task-Acceptance 只能被 Orchestrator 委派。
    */
-  models: (sessionId?: string | null, signal?: AbortSignal) =>
-    request<ModelsResponse>(
-      sessionId ? `/api/models?session_id=${encodeURIComponent(sessionId)}` : '/api/models',
+  agents: (sessionId?: string | null, signal?: AbortSignal) =>
+    request<AgentsResponse>(
+      sessionId ? `/api/agents?session_id=${encodeURIComponent(sessionId)}` : '/api/agents',
       { signal },
     ),
 
-  /** 切换角色预设；`id` 为空串 = 回到内置默认。 */
-  selectModel: (id: string, sessionId?: string | null) =>
-    request<{ selected: string | null }>('/api/models/select', {
+  /** 切换角色；`id` 为空串 = 回到默认 Worker。 */
+  selectAgent: (id: string, sessionId?: string | null) =>
+    request<{ selected: string }>('/api/agents/select', {
       method: 'POST',
       body: sessionId ? { id, session_id: sessionId } : { id },
     }),
 
-  /** 某个预设的正文（设置页「看看它写了什么」）。 */
-  modelBody: (id: string, signal?: AbortSignal) =>
-    request<{ id: string; path: string; body: string }>(
-      `/api/models/${encodeURIComponent(id)}/body`,
+  /** 某个角色的正文与元数据（设置页「看看它写了什么」）。 */
+  agentBody: (id: string, signal?: AbortSignal) =>
+    request<AgentBody>(
+      `/api/agents/${encodeURIComponent(id)}/body`,
       { signal },
     ),
 
-  /**
-   * 团队（多角色）：`<数据目录>/Models/<团队>/team.json`。
-   *
-   * `selected` 为 `null` = 单 agent。与 `models` 同一口径：不带 `sessionId` 读全局默认，
-   * 带了才回答「本会话锁没锁」。
-   */
-  teams: (sessionId?: string | null, signal?: AbortSignal) =>
-    request<TeamsResponse>(
-      sessionId ? `/api/teams?session_id=${encodeURIComponent(sessionId)}` : '/api/teams',
+  /** Orchestrator 会话的名册（含各成员忙碌状态）与任务列表。 */
+  sessionAgents: (sessionId: string, signal?: AbortSignal) =>
+    request<SessionAgentsResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/agents`,
       { signal },
     ),
-
-  /** 切换团队；`id` 为空串 = 回到单 agent。 */
-  selectTeam: (id: string, sessionId?: string | null) =>
-    request<{ selected: string | null }>('/api/teams/select', {
-      method: 'POST',
-      body: sessionId ? { id, session_id: sessionId } : { id },
-    }),
-
-  /** 新建 / 保存一支团队（后端先校验再落盘）。 */
-  saveTeam: (id: string, body: TeamSaveReq) =>
-    request<TeamRow>(`/api/teams/${encodeURIComponent(id)}`, { method: 'PUT', body }),
-
-  /** 删除团队定义（不动角色目录）。 */
-  deleteTeam: (id: string) =>
-    request<void>(`/api/teams/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-
-  /** 某会话的名册（含各成员忙碌状态）与任务列表。 */
-  sessionTeam: (sessionId: string, signal?: AbortSignal) =>
-    request<SessionTeamResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/team`, {
-      signal,
-    }),
 
   mcpServers: (cwd: string | null, signal?: AbortSignal) =>
     // 项目级 `.coder/mcp.json` 属于**某个工作区**：不带 cwd 时后端只列全局层，
@@ -921,7 +896,7 @@ type SkillRow = { name: string; description?: string; path?: string; layer?: Ski
 /**
  * 技能来源层（后端 `SkillLayer::label` / serde 同一个值）。
  *
- * `preset` = 当前选中角色预设自带的 `skills/`（**最高优先**）。它排在工作区前面
+ * 旧版的 `preset` 层（角色目录自带技能）已随 `Models/` 一起移除；
  * 是有意的：刚选中的那个预设就是「我此刻要用的那套能力」。
  */
 type SkillLayer = 'preset' | 'workspace' | 'pi' | 'global'
@@ -968,78 +943,47 @@ export type McpServerRow = {
   tools?: string[]
 }
 
-/**
- * 一个角色预设（`<数据目录>/Models/<id>/`）。
- *
- * 预设只替换角色正文；要「完整执行契约」就选承载它的那个预设本身
- * （实测 system 从 19636 字符降到 131）——它回答「这个角色需不需要那套执行纪律」。
- */
-type ModelPresetRow = {
-  /** = `Models/` 下的目录名，也是切换时的键 */
+/** 一个角色：内置（`roles/*.rs`）或外部子代理（`<数据目录>/Agents/<id>.md`）。 */
+export type AgentRow = {
   id: string
-  /** 展示名（`system.md` 首行标题） */
   name: string
-  /** 一句话说明（`<!-- desc: … -->`，可空） */
   description: string
-  /** 自带 Skills 数量（叠加层，不是替换） */
-  skill_count: number
+  /** 何时应该选用它（外部文件的 `when-use:`，内置角色也带一句） */
+  when_use: string
+  /** 能否作为主代理；Task-Acceptance 与 `agent-option: false` 为 false */
+  selectable: boolean
+  builtin: boolean
+  /** 外部文件的绝对路径；内置角色为 null */
+  source: string | null
+  /** 是否为内置默认角色（Worker） */
+  default: boolean
 }
 
-/** `GET /api/models`。 */
-type ModelsResponse = {
-  /** 预设根目录（展示用，方便用户自己去改文件） */
+/** `GET /api/agents`。 */
+export type AgentsResponse = {
+  /** 外部子代理目录 `<数据目录>/Agents` */
   root: string
-  /** 当前选中的预设；`null` = 内置默认 */
-  selected: string | null
-  /**
-   * 该会话是否已锁定（已开始，角色不可再换）。**只在带 `session_id` 时下发**——
-   * 不带时字段缺失，表示「这个问题在这里不成立」，不是 `false`。
-   */
+  /** 新会话默认角色 id（Worker） */
+  selected: string
+  /** 只在带 `session_id` 时下发 */
   locked?: boolean
-  presets: ModelPresetRow[]
+  session_selected?: string | null
+  agents: AgentRow[]
 }
 
-/** `GET /api/teams` 的一个成员条目。 */
-export type TeamMemberRow = {
-  /** 角色 id（`Models/` 下的目录名，引用而非复制） */
+export type AgentBody = {
   id: string
-  /** 任务书里的团队内职责（空 = 用角色档案的 description） */
-  role: string
-  /** 只给它自己的团队内补充指令（队长的就是工作流） */
-  instructions: string
-  /** 生效职责：任务书优先，空则回落角色档案 */
-  effective_role: string
-  is_lead: boolean
-  /** 它的角色目录还在不在（被删是合法动作，如实报） */
-  agent_exists: boolean
-}
-
-/** `GET /api/teams` 的一支团队。 */
-export type TeamRow = {
-  id: string
-  lead: string
+  name: string
   description: string
-  members: TeamMemberRow[]
+  when_use: string
+  selectable: boolean
+  builtin: boolean
+  source: string | null
+  body: string
 }
 
-/** `GET /api/teams`。`selected` 为 `null` = 单 agent。 */
-export type TeamsResponse = {
-  root: string
-  selected: string | null
-  /** 只在带 `session_id` 时下发：该会话已开始、团队不可再换 */
-  locked?: boolean
-  teams: TeamRow[]
-}
-
-/** `PUT /api/teams/:id` 的请求体。 */
-export type TeamSaveReq = {
-  lead: string
-  description: string
-  members: { id: string; role: string; instructions: string }[]
-}
-
-/** `GET /api/sessions/:id/team` 的成员运行态。 */
-export type TeamMemberState = {
+/** `GET /api/sessions/:id/agents` 的成员运行态。 */
+export type AgentMemberState = {
   id: string
   session_id: string
   /** idle / queued / running */
@@ -1047,7 +991,7 @@ export type TeamMemberState = {
   task_id: string | null
 }
 
-export type TeamTaskRow = {
+export type AgentTaskRow = {
   id: string
   member: string
   status: string
@@ -1058,14 +1002,28 @@ export type TeamTaskRow = {
   updated_at: string
 }
 
-/** `GET /api/sessions/:id/team`。`team` 为 `null` = 该会话不是团队会话（或团队已不存在）。 */
-export type SessionTeamResponse = {
-  team: TeamRow | null
+/** `GET /api/sessions/:id/agents`。`team` 为 `null` = 非 Orchestrator 会话。 */
+export type SessionAgentsResponse = {
+  team: {
+    id: string
+    lead: string
+    description: string
+    /** 名册条目，字段见后端 `team::def::to_json` */
+    members: {
+      id: string
+      role: string
+      instructions: string
+      effective_role: string
+      is_lead: boolean
+      agent_exists: boolean
+      builtin: boolean
+    }[]
+  } | null
   missing?: string
   error?: string
   is_lead?: boolean
-  members: TeamMemberState[]
-  tasks: TeamTaskRow[]
+  members: AgentMemberState[]
+  tasks: AgentTaskRow[]
 }
 
 type McpResponse = {

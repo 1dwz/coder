@@ -163,7 +163,7 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
         ) {
             Ok(m) => {
                 // **首条 user 消息落库即锁定角色**：把当前全局默认快照进本会话，
-                // 此后本会话只认这个绑定（`POST /api/models/select` 对它返 409）。
+                // 此后本会话只认这个绑定（`POST /api/agents/select` 对它返 409）。
                 // 位置必须在这里而不是 `create_with_images`：建会话不锁（用户可能还没选完），
                 // 真正开始才是锁点。幂等：已有绑定行就不动。
                 crate::session_presets::bind_on_first_message(&state.db, &run.session_id);

@@ -1,7 +1,7 @@
-//! 会话级角色绑定（每个会话绑定一个角色预设，**一旦开始就不许换**）。
+//! 会话级角色绑定（每个会话绑定一个内置/外部角色，**一旦开始就不许换**）。
 //!
 //! 存储与 [`crate::session_models`] 同一套路：settings 表里一个键存 JSON 对象
-//! `{ "<session_id>": "<preset_id>" }`，无需新增表、无需升 `SCHEMA_VERSION`
+//! `{ "<session_id>": "<agent_id>" }`，无需新增表、无需升 `SCHEMA_VERSION`
 //! （升版本会归档旧库并重建空库——那条红线见 `db/schema.rs` 与 `Db::open`）。
 //!
 //! # 为什么角色要会话级，而全局那个键降格成「新会话的默认值」
@@ -18,9 +18,9 @@
 //! 判据是**库里有没有 user 消息**（[`is_locked`]），不是内存标志：重启、F5、
 //! 看门狗替换进程之后必须给出同一个答案。
 //!
-//! 空预定义（`None` = 内置默认）也是合法绑定值，因此本模块区分两层：
+//! 默认角色（Worker）也是合法绑定值，因此本模块区分两层：
 //! - 「**没有绑定行**」（`get` 返回 `None`）= 还没快照过，读的时候回落到全局；
-//! - 「**绑定到内置默认**」（`get_bound` 返回 `Some(None)`）= 明确绑定到 `default`。
+//! - 「**绑定到空串**」= 明确使用当时的内置默认，不跟随后来的全局变化。
 //!
 //! 两者混同会让「我明明选了默认」在下次读时变回全局值。
 
@@ -54,10 +54,10 @@ fn bound_raw(db: &Db, session_id: &str) -> Option<String> {
     load(db).remove(session_id)
 }
 
-/// 该会话绑定到哪个预设（用于给用户看的文案：`None` = 内置默认）。
+/// 该会话绑定到哪个角色（用于给用户看的文案：`None` = 尚无绑定行，或绑的是内置默认）。
 ///
 /// 与 [`effective`] 的区别：本函数**不校验存在性**，只回答「当初绑的是谁」——
-/// 目录被删后两者不同，而 409 文案要说的是用户当初选的那个名字。
+/// `Agents/` 里的文件被删后两者不同，而 409 文案要说的是用户当初选的那个名字。
 pub fn get(db: &Db, session_id: &str) -> Option<String> {
     bound_raw(db, session_id).and_then(|v| {
         let v = v.trim().to_string();
@@ -65,18 +65,37 @@ pub fn get(db: &Db, session_id: &str) -> Option<String> {
     })
 }
 
-/// 该会话**实际生效**的预设 id（`None` = 内置默认）。
+/// 该会话**实际生效**的角色 id（`None` = 内置默认）。
 ///
 /// 三种情形必须分开（混同会让「我明明选了默认」在下次读时变回全局值）：
 /// - **没有绑定行** → 跟全局走（绑定写失败、老会话还没快照过的情形）；
 /// - **绑定到空串** → 明确选了内置默认，**不跟全局**；
-/// - **绑定到某个 id** → 用它（目录被删时由 `models::existing_or_default` 回落）。
+/// - **绑定到某个 id** → 用它（角色不可用时由 `roles::existing_or_default` 回落）。
 pub fn effective(db: &Db, session_id: &str) -> Option<String> {
     match bound_raw(db, session_id) {
-        None => crate::models::existing_or_default(db, None),
-        Some(v) if v.trim().is_empty() => None,
-        Some(v) => crate::models::existing_or_default(db, Some(v.as_str())),
+        None => Some(crate::roles::existing_or_default(db, None)),
+        Some(v) if v.trim().is_empty() => Some(crate::roles::DEFAULT_ID.to_string()),
+        Some(v) => Some(crate::roles::existing_or_default(db, Some(v.as_str()))),
     }
+}
+
+/// 新建会话时**立刻钉住**当前全局默认可选角色。
+///
+/// 只写角色绑定；编排标记由调用方紧跟着调 `team::runtime::sync_role_binding` 派生——
+/// 本模块不反向依赖 `team`（`session_presets → team` 与 `team → session_presets` 成环），
+/// 同一口径见 [`crate::routes::agents::select_agent`]。
+///
+/// 不能只等首条消息的 [`bind_on_first_message`]：角色下拉与名册条在**开会话时**就用
+/// `effective` 判定身份，未绑定时它会跟随全局。会话一建出来身份就固定，与「会话级、
+/// 一旦开始就锁」同一口径——没开口之前仍可切，切了就是改这一条绑定。
+///
+/// 为什么必须钉住（2026-11-28 真机实测）：新建会话在界面上显示 Orchestrator（它读全局），
+/// 而首轮 user 消息落库后 `bind_on_first_message` 快照的也是全局，看似一致；但只要
+/// 「开会话」与「发首条消息」之间全局默认被改（设置页切换、或另一个窗口），首轮就会
+/// 以**另一个身份**跑：名册为空、`team_*` 工具不下发，Orchestrator 只能自己干活。
+pub fn bind_new_session(db: &Db, session_id: &str) -> anyhow::Result<()> {
+    let global = crate::roles::selected_id(db);
+    set(db, session_id, Some(&global))
 }
 
 /// 该会话是否有**明确的**绑定行（用于区分「跟随默认」与「明确选了默认」的展示）。
@@ -117,7 +136,8 @@ pub fn bind_on_first_message(db: &Db, session_id: &str) {
     if is_bound(db, session_id) {
         return;
     }
-    let global = crate::models::stored(db);
+    // 新会话快照的是**当前实际可用的角色**；默认 Worker 是代码常量，不依赖磁盘。
+    let global = Some(crate::roles::selected_id(db));
     if let Err(e) = set(db, session_id, global.as_deref()) {
         tracing::warn!(session = %session_id, "快照会话角色失败: {e:#}");
     }

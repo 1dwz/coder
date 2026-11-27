@@ -116,18 +116,9 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         );
     }
 
-    // 内置默认预设落盘（`<数据目录>/Models/default/system.md`）：用户有了可编辑的起点。
-    //
-    // **不覆盖**（已存在就一个字节不动）：那份文件一旦被用户改过就是他的资产，
-    // 升级时回滚掉是数据丢失级的缺陷。也不阻塞启动：目录不可写时只告警
-    // （与日志落盘同一原则）。
-    if let Err(e) = crate::models::seed_default(crate::prompt_builtin::DEFAULT_ROLE) {
-        tracing::warn!("落盘内置默认预设失败（不影响运行）: {e:#}");
-    }
-    // 内置团队播种（主控 + 编程 / 设计 / 审查专家 + 「设计工作流」团队）：与默认预设同一
-    // 三条边界——不覆盖、失败不阻塞启动、只在缺失时写。
-    if let Err(e) = crate::team::seed::seed_builtin() {
-        tracing::warn!("落盘内置团队失败（不影响运行）: {e:#}");
+    // 外部子代理示例：只在缺失时写，不覆盖用户修改。内置角色本身是代码常量，不落盘。
+    if let Err(e) = crate::roles::seed_example() {
+        tracing::warn!("创建外部子代理示例失败（不影响运行）: {e:#}");
     }
 
     // 宿主自带规则释放到 `<数据目录>/rules/`：`coder-*` **每次启动整份覆盖**（与上面两条预设

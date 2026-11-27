@@ -6,17 +6,15 @@
 //! （`crates/common/build-in-rules/coder-*.md`，按规则系统的档位进上下文），不占用技能机制：
 //! 技能是「用户可增删的工作流程」，程序自身用法属于程序，两者职责不同。
 //!
-//! # 来源（四层，越靠前越具体即越优先，同名时先出现者胜出）
+//! # 来源（三层，越靠前越具体即越优先，同名时先出现者胜出）
 //!
 //! ```text
-//! <数据目录>/Models/<id>/skills/  角色预设（当前选中预设自带；见 `crate::models`）
 //! <工作区>/.coder/skills/         项目级（本项目自己的技能；随工作区切换，无需设置）
 //! <工作区>/.pi/skills/            兼容层（`pi` 时代的工作区约定，与 `.coder/system.md` 同理）
 //! <数据目录>/skills/              全局（这台机器所有工作区共用；`settings.skills_dir` 非空时整目录替换它）
 //! ```
 //!
-//! 四层的**顺序即优先级**，由 [`resolve_scope`] 一处决定；`list_in_dirs` 只消费它。
-//! 最具体的预设层让一个角色预设自带一整套技能：换预设就换一整套能力面。
+//! 三层的**顺序即优先级**，由 [`resolve_scope`] 一处决定；`list_in_dirs` 只消费它。
 //!
 //! **判据唯一**：[`resolve_scope`] 是「本轮有哪些技能」的唯一实现，四处消费者
 //! （工具装配 / 上下文段注入 / `use_skill` 执行 / `/技能名` 注入）必须共用它——各判一次
@@ -89,10 +87,6 @@ pub const MAX_INJECTED_SKILLS: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SkillLayer {
-    /// 角色预设：`<数据目录>/Models/<id>/skills/`（当前选中预设自带的技能）。
-    ///
-    /// 放最前（最高优先级）见 `resolve_scope` 的说明：它是用户刚刚显式选中的那套能力。
-    Preset,
     /// 工作区：`<工作区>/.coder/skills/`。
     Workspace,
     /// 兼容层：`<工作区>/.pi/skills/`。
@@ -105,7 +99,6 @@ impl SkillLayer {
     /// 对外字段值（`GET /api/skills` 的 `dirs[].layer`，与 `skills[].layer` 的序列化值同源）。
     pub fn label(self) -> &'static str {
         match self {
-            SkillLayer::Preset => "preset",
             SkillLayer::Workspace => "workspace",
             SkillLayer::Pi => "pi",
             SkillLayer::Global => "global",
@@ -160,32 +153,17 @@ pub struct Scope {
 
 /// 算出本轮生效的技能作用域。**唯一实现**（工具装配 / 上下文段 / `use_skill` 执行共用）。
 ///
-/// 顺序 = 优先级，四层（见模块文档）：
-/// ① 当前角色预设的 `skills/`（`<数据目录>/Models/<id>/skills`，最高）
-/// ② `<工作区>/.coder/skills`（项目级）
-/// ③ `<工作区>/.pi/skills`（兼容层）
-/// ④ 全局 [`resolve_dir`]
+/// 顺序 = 优先级，三层（见模块文档）：
+/// ① `<工作区>/.coder/skills`（项目级）
+/// ② `<工作区>/.pi/skills`（兼容层）
+/// ③ 全局 [`resolve_dir`]
 ///
-/// 预设在最前而不是最后：选了一个角色就是「这是我此刻要用的那套能力」，工作区里
-/// 恰好有同名技能时，用户刚显式选中的那个更可能是他要的。不同名则全部保留——
-/// 技能是**叠加层**，不是替换（选中预设不该让工作区技能凭空消失）。
-///
-/// `cwd` 为空 = 没有工作区（设置页在没打开会话时的形态）：只留预设与全局两层。
+/// `cwd` 为空 = 没有工作区（设置页在没打开会话时的形态）：只留全局一层。
 /// **目录不做存在性校验**——不存在的目录由 [`scan_dir`] 返回空，那正是「这一层没技能」。
 ///
-/// `session` 是会话级角色绑定：预设层跟着它走（`None` = 全局默认）。
-fn preset_id(db: &Db, session: Option<&str>) -> Option<String> {
-    // 与 system 装配**同一个实现**（`identity::effective_preset`）：角色与它的技能层
-    // 必须是同一个预设，两处各写一份三分支判断必然分叉。
-    crate::identity::effective_preset(db, session)
-}
-
-pub fn resolve_scope(db: &Db, cwd: &str, session: Option<&str>) -> Scope {
+pub fn resolve_scope(db: &Db, cwd: &str, _session: Option<&str>) -> Scope {
     let cwd = cwd.trim();
-    let mut dirs = Vec::with_capacity(4);
-    for dir in crate::models::skill_dirs_of(preset_id(db, session).as_deref()) {
-        dirs.push((dir, SkillLayer::Preset));
-    }
+    let mut dirs = Vec::with_capacity(3);
     if !cwd.is_empty() {
         let root = Path::new(cwd);
         dirs.push((root.join(PROJECT_SKILLS_DIR), SkillLayer::Workspace));

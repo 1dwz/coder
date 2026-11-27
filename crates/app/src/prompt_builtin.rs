@@ -1,19 +1,19 @@
 //! 内置提示词与内置正文（**代码常量**，无 `.md` 载体）。
 //!
 //! 内容归属与硬红线见 `.coder/rules/系统指令构建.md`；装配唯一实现是
-//! [`crate::prompt_render`]。本文件只放常量：身份 `DEFAULT_ROLE`（唯一可被项目覆盖的一段）
-//! 与把它编排成 system 的 `SYSTEM_TEMPLATE`。
+//! [`crate::prompt_render`]。本文件只放常量：模板自身的占位身份 `DEFAULT_ROLE`
+//! 与把各变量编排成 system 的 `SYSTEM_TEMPLATE`。真正的角色正文在 [`crate::roles`]。
 //!
 //! **system 里没有任何内置行为契约**：`<instructions>` 标签与 `DEFAULT_INSTRUCTIONS` 常量
 //! 均已删除。行为要求只能住 `AGENTS.md` / `.coder/rules/`（在 `<rules>` 里下发）或工具
 //! 自己的 `description`；别把契约写成常量再加回模板——那会让人以为约束还在。
 
-/// 主 agent 的默认身份。`.coder/system.md`（或 `.pi/system.md`）存在时**只替换这一段**，
-/// 其余变量（规则 / 记忆 / 环境）照常注入。
+/// 最后兜底身份（`SYSTEM_TEMPLATE` 直渲染时的 `role` 变量）。
 ///
-/// 身份段只说「我是谁」，不写任何行为要求或拒绝口径。**别把 `【…】` 段头写回这里**——
-/// `models::seed_default` 把身份落成一份 `system.md`，行内段头引用必须在同一份文件里
-/// 有对应定义，否则成死指针（`models::tests` 会红）。
+/// **生产路径不用它**：`agent::system_assembly` 取 `identity::load` 的角色，取不到时回落
+/// [`crate::roles::default_body`]（内置 `roles/worker.rs`）。这个常量只给模板自身的单元
+/// 测试当占位符——「模板 + 任意角色」能渲染成完整 system。
+#[cfg(test)]
 pub const DEFAULT_ROLE: &str =
     "You are Coder, a local AI assistant directly authorized by the operator.";
 

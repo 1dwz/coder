@@ -630,7 +630,7 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
           {/* 团队切换器在角色之前：团队决定「谁来答」（选了团队 = 队长接管），
               角色决定「以什么身份答」。同样是会话级、一开始就锁（后端 409）。 */}
           <TeamSwitcher sessionId={sessionId} />
-          <RoleSwitcher sessionId={sessionId} cwd={cwd} />
+          <RoleSwitcher sessionId={sessionId} />
           {/*
             会话模型切换（2026-11 操作者要求：从右上角顶栏移到输入框上方，向上展开）。
             顺序固定为 **＋ → 模式（角色）→ 模型**：模型紧跟在角色之后。

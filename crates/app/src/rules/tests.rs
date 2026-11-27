@@ -307,7 +307,7 @@ fn 内置正文经模板进场而宿主说明经规则层() {
     }];
     let rules_text = crate::rules::render_for_prompt(&rules, &[]);
     let vars = crate::prompt_render::SystemVars::with_builtins(
-        crate::prompt_builtin::DEFAULT_ROLE,
+        crate::roles::default_body(),
         &rules_text,
         "",
         &env,
@@ -315,7 +315,7 @@ fn 内置正文经模板进场而宿主说明经规则层() {
     let out = crate::prompt_render::render(crate::prompt_builtin::SYSTEM_TEMPLATE, &vars);
     // 内置正文现在只有角色一份（工程事实住内置技能，行为契约已删）。
     assert!(
-        out.contains("You are Coder, a local AI assistant"),
+        out.contains(crate::roles::default_body()),
         "角色正文未进场: {out}"
     );
     assert!(

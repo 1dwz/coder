@@ -44,7 +44,7 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             updated_at TEXT NOT NULL,
             -- v9（多角色团队）：成员子会话回指队长会话；NULL = 普通会话。
             parent_session_id TEXT,
-            -- v9：本会话绑定的团队 id（`Models/<团队>/team.json`）；NULL = 单 agent。
+            -- v9：编排标记（角色为 Orchestrator 时值为 `orchestrator`）；NULL = 单 agent。
             team_id TEXT
         );
         CREATE TABLE IF NOT EXISTS messages(

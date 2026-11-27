@@ -34,7 +34,7 @@ pub async fn build_system_prompt(
     let role = ov
         .role
         .as_deref()
-        .unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
+        .unwrap_or_else(|| crate::roles::default_body());
     let system = render_system(
         cwd,
         role,
@@ -75,7 +75,8 @@ pub(super) async fn render_system(
     let memory = crate::rules::render_memory(&memory_items);
     let memory_root = crate::memory::root_dir(&memory_items);
     let capabilities = capabilities_text(cwd, state, session, role_src).await;
-    // 角色文件可能是用户写的模板片段（`{{ env }}` 之类）；内置角色是常量、不含模板语法，
+    // 角色正文可能是用户写的模板片段（`.coder/system.md` / `Agents/*.md` 的 `{{ env }}`）；
+    // 内置角色是常量、不含模板语法，
     // 走同一个入口不会改变结果。
     let scope = crate::prompt_render::SystemVars::with_builtins(role_src, &rules, &memory, &env);
     let role = crate::prompt_render::render_fragment(role_src, &scope);
@@ -198,7 +199,7 @@ pub(crate) async fn build_initial_context(cwd: &str) -> String {
 ///
 /// `touched` 是本会话「上下文里的文件」（见 [`touched_paths`]），只影响规则 `globs` 档位。
 ///
-/// 必须带 `db`：生效角色可能来自当前选中的角色预设，而那是存在 settings 里的。
+/// 必须带 `db`：生效角色来自会话绑定（`session_presets`）或全局默认，两个都在 settings 里。
 /// 必须带 `state` / `session`：`<capabilities>` 段要按会话解析技能与 lazy MCP。
 pub async fn build_system_text(
     db: &crate::db::Db,
@@ -212,7 +213,7 @@ pub async fn build_system_text(
     let role = ov
         .role
         .as_deref()
-        .unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
+        .unwrap_or_else(|| crate::roles::default_body());
     render_system(
         cwd,
         role,

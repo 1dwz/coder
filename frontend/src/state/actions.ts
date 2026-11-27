@@ -167,7 +167,7 @@ export function useGoalActions() {
       if (r.run) {
         await qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })
         // 首条消息会锁定角色（与 `useSend` 同一条理由）。
-        await qc.invalidateQueries({ queryKey: ['models'] })
+        await qc.invalidateQueries({ queryKey: ['agents'] })
       }
       return r
     },
@@ -196,7 +196,7 @@ export function useRunActions() {
       await qc.invalidateQueries({ queryKey: queryKeys.queue(sessionId) })
       await qc.invalidateQueries({ queryKey: queryKeys.sessions })
       // 排队任务也会写 user 消息（执行时）——但在**开始执行前**会话还不算开始。
-      // 这里不失效 `models`：锁定时机是「消息真正落库」，那由 `useSend` 与事件流
+      // 这里不失效 `agents`：锁定时机是「消息真正落库」，那由 `useSend` 与事件流
       // 的 `onPersisted` 负责；过早失效会让下拉在一个尚未开始的会话上提前置灰。
     },
     /** 撤销一条排队任务（尚未开始执行）。 */
@@ -371,73 +371,36 @@ export function useSessionActions() {
 }
 
 /**
- * 角色预设写动作（`POST /api/models/select`）。
+ * 角色写动作（`POST /api/agents/select`）。
  *
- * 为什么放在 `state/` 而不是组件里：`archBoundary` 要求 `features/**` 不得直接
- * import `api/**` 的运行期值——数据与写动作必须经 `state` 一层。那不是形式主义：
- * 缓存失效（`invalidateQueries`）是「写完以后界面看到什么」的唯一入口，
- * 把它散在组件里，总有一处会漏，而漏掉的表现是「切了但界面没变」。
+ * 放在 `state/` 而不是组件里：缓存失效是「写完以后界面看到什么」的唯一入口，
+ * 散在组件里总有一处会漏，症状是「切了但界面没变」。
  *
- * 失效**整族**键：`models`（所有会话的变体一起失效——切换会同时改全局默认与某个会话的绑定，
- * 只失效其中一个会让另一个显示旧值）与 `prompt`（system 全文变了）。
+ * 失效整族 `agents`（所有会话变体；切换会同时改默认与当前会话）、`sessionAgents`
+ * （Orchestrator 名册随角色出现/消失）、`prompt`（system 正文变了）、`skills`
+ * （工作区/全局技能清单不受角色影响，但输入区技能摘要在同一轮刷新）、`sessions`。
  *
- * `sessionId` 不是可选的修饰：**后端靠它判定「本会话已开始→409」**。不带它时改的是
- * 全局默认（只影响新会话），带它才是「本会话切到 X」。
+ * `sessionId` 不是可选修饰：**后端靠它判定「本会话已开始→409」**；不带时改的是新会话默认值。
  */
-export function useRoleActions() {
-  const qc = useQueryClient()
-  return {
-    /** `id` 为空串 = 回到内置默认（后端契约，同 `setModel`）。 */
-    async select(id: string, sessionId?: string | null) {
-      const r = await api.selectModel(id, sessionId)
-      await qc.invalidateQueries({ queryKey: ['models'] })
-      await qc.invalidateQueries({ queryKey: ['prompt'] })
-      // 技能层跟着预设走（`Models/<id>/skills/`）：不失效它，目录列表会显示上一个角色的技能。
-      await qc.invalidateQueries({ queryKey: ['skills'] })
-      return r
-    },
-    /**
-     * 读一个预设的正文（设置页「看正文」）。
-     *
-     * 按需调用而不是 `useQuery`：它只在用户点开某一条时才需要，
-     * 并且结果不进缓存——预设正文随时可能被用户在外面编辑，
-     * 一份陈旧的副本比「再点一次」更坑。
-     */
-    async body(id: string) {
-      return (await api.modelBody(id)).body
-    },
-  }
-}
-
-/**
- * 团队写动作（`/api/teams`）。与 `useRoleActions` 同一理由：缓存失效只在这一层做。
- *
- * 失效 `teams` + `sessionTeam`（成员子会话与任务随团队变）+ `prompt`（队长 system 变了）
- * + `sessions`（会话 DTO 的团队归属）。
- */
-export function useTeamActions() {
+export function useAgentActions() {
   const qc = useQueryClient()
   const invalidateAll = async () => {
-    await qc.invalidateQueries({ queryKey: ['teams'] })
-    await qc.invalidateQueries({ queryKey: ['sessionTeam'] })
+    await qc.invalidateQueries({ queryKey: ['agents'] })
+    await qc.invalidateQueries({ queryKey: ['sessionAgents'] })
     await qc.invalidateQueries({ queryKey: ['prompt'] })
+    await qc.invalidateQueries({ queryKey: ['skills'] })
     await qc.invalidateQueries({ queryKey: ['sessions'] })
   }
   return {
-    /** `id` 为空串 = 回到单 agent。 */
+    /** `id` 为空串 = 回到默认 Worker。 */
     async select(id: string, sessionId?: string | null) {
-      const r = await api.selectTeam(id, sessionId)
+      const r = await api.selectAgent(id, sessionId)
       await invalidateAll()
       return r
     },
-    async save(id: string, body: import('@/api/client').TeamSaveReq) {
-      const r = await api.saveTeam(id, body)
-      await invalidateAll()
-      return r
-    },
-    async remove(id: string) {
-      await api.deleteTeam(id)
-      await invalidateAll()
+    /** 读一个角色的正文与元数据（设置页「看正文」）。按需调用，结果不进缓存。 */
+    async body(id: string) {
+      return api.agentBody(id)
     },
   }
 }

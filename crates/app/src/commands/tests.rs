@@ -119,7 +119,7 @@ fn 注入判据看模式指令() {
     assert!(!wanted_in_context("你是一名只读模式智能体，只查证不改动"));
     // 内置角色是外部正文的原文，不提命令机制——清单段因此不注入默认角色。
     assert!(
-        !wanted_in_context(crate::prompt_builtin::DEFAULT_ROLE),
+        !wanted_in_context(crate::roles::default_body()),
         "内置角色没提命令机制，不得注入命令清单段"
     );
 }

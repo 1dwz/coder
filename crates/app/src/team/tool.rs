@@ -322,7 +322,7 @@ fn list_members(state: &SharedState, session_id: &str, member: bool) -> serde_js
                 "role": def::effective_role(m),
                 "is_lead": m.id == team.lead,
                 "busy": busy,
-                "agent_exists": crate::models::preset_dir(&m.id).join(crate::models::SYSTEM_FILE).is_file(),
+                "agent_exists": crate::roles::find(&m.id).is_some(),
             })
         })
         .collect();

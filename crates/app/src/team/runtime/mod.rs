@@ -1,6 +1,6 @@
-//! 多角色团队：**运行时**（会话绑定 / 成员子会话 / 委派 / 成员 run 收尾 / 结论回注）。
+//! Orchestrator 协作运行时（绑定 / 成员子会话 / 委派 / 收尾 / 结论回注）。
 //!
-//! 与 [`super::def`] 的分工：`def` 只认磁盘上的 `team.json`；本模块认 `sessions` / `team_tasks`
+//! 与 [`super::def`] 的分工：`def` 只给内置名册；本模块认 `sessions` / `team_tasks`
 //! / `RunManager`。两者都**不**依赖 `agent`：启动成员 run 经 `RunManager::spawn_run` 回调，
 //! 成员 run 的收尾由 `agent::finalize_run` 调 [`on_member_run_finished`]（方向：`agent → team`）。
 
@@ -8,12 +8,6 @@ use crate::db::TeamTask;
 use crate::state::SharedState;
 
 use super::def::{self, Team};
-
-/// settings 里记录「新会话默认用哪支团队」的键。空/不存在 = 单 agent。
-const SELECTED_KEY: &str = "team_default";
-
-/// 会话级团队绑定的 settings 键（JSON `{sid: team_id}`，与 `session_presets` 同一套路）。
-const SESSION_KEY: &str = "session_teams";
 
 /// 回注给队长的成员结论在 `messages.kind` 里的标记。
 ///
@@ -24,130 +18,48 @@ pub const TEAM_REPORT_MESSAGE_KIND: &str = "team_report";
 
 // ---------------------------------------------------------------- 绑定 ----
 
-/// 全局默认团队（`None` = 单 agent）。不校验存在性；要「确实能用的」用 [`effective_team`]。
-pub fn stored_default(db: &crate::db::Db) -> Option<String> {
-    // 读失败**只告警、按「没选」处理**（与 `models::stored` 同一取舍）：它只影响某一次
-    // system 装配，不该让整个请求失败；但不得静默——`.ok().flatten()` 会把「库挂了」
-    // 说成「用户没选过团队」，排查时两者不可区分。
-    match db.get_setting(SELECTED_KEY) {
-        Ok(Some(v)) => {
-            let v = v.trim().to_string();
-            (!v.is_empty()).then_some(v)
-        }
-        Ok(None) => None,
-        Err(e) => {
-            tracing::warn!("读取团队默认值失败，按单 agent 处理: {e:#}");
-            None
-        }
-    }
-}
-
-/// 切换新会话的默认团队。`id` 为空 = 回到单 agent。**必须校验存在性**（与 `models::select` 同纪律）。
-pub fn select_default(db: &crate::db::Db, id: &str) -> anyhow::Result<Option<String>> {
-    let id = id.trim();
-    if id.is_empty() {
-        db.set_setting(SELECTED_KEY, "")?;
-        return Ok(None);
-    }
-    if def::load(id).is_none() {
-        anyhow::bail!("团队 {id} 不存在或不可用（缺或坏了 {}）", def::TEAM_FILE);
-    }
-    db.set_setting(SELECTED_KEY, id)?;
-    Ok(Some(id.to_string()))
-}
-
-fn session_map(db: &crate::db::Db) -> std::collections::BTreeMap<String, String> {
-    crate::settings::kv::map_load(db, SESSION_KEY).unwrap_or_default()
-}
-
-/// 该会话**生效**的团队 id（`None` = 单 agent）。
+/// 该会话**生效**的协作名册 id（`None` = 普通单代理会话）。
 ///
-/// 存储与角色绑定同样三分：无绑定行 → 跟全局默认；空串 → 明确选了单 agent；某个 id → 用它
-/// （目录被删时回落全局并告警，不让一次装配失败）。
+/// 角色是唯一真源：首领会话只有在当前角色是 Orchestrator 时才拥有协作名册；
+/// 成员子会话沿用父会话写入的 `team_id`。不再有独立的团队选择器或 `team_default`。
 pub fn effective_team(db: &crate::db::Db, session_id: &str) -> Option<String> {
-    // `sessions.team_id` 是快照事实，**优先**：它随会话行走、删会话即消失，也是 `identity`
-    // 与工具下发历来读的那一列。没有列值（还没选过 / 老会话）才看 settings 绑定。
-    // 两个来源必须收敛到这一处判定——各读一个必然分叉（实测：直接写列的用例被 settings 判成「没绑」）。
-    if let Ok(Some(s)) = db.get_session(session_id) {
-        if let Some(t) = s.team_id.clone().filter(|t| def::load(t).is_some()) {
-            return Some(t);
-        }
+    let s = db.get_session(session_id).ok().flatten()?;
+    if s.parent_session_id.is_some() {
+        return s
+            .team_id
+            .filter(|t| def::load(t).is_some())
+            .or_else(|| Some(def::ORCHESTRATOR_ID.to_string()));
     }
-    let bound = session_map(db).get(session_id).cloned();
-    let candidate = match bound {
-        None => stored_default(db),
-        Some(v) if v.trim().is_empty() => None,
-        Some(v) => Some(v),
-    };
-    let id = candidate?;
-    if def::load(&id).is_some() {
-        Some(id)
-    } else {
-        tracing::warn!(team = %id, session = %session_id, "绑定的团队已不存在，按单 agent 处理");
-        None
-    }
+    let role = crate::session_presets::effective(db, session_id)
+        .unwrap_or_else(|| crate::roles::selected_id(db));
+    crate::roles::is_orchestrator(&role).then(|| def::ORCHESTRATOR_ID.to_string())
 }
 
-/// 显式给某个**未开始**的会话选团队（空 = 单 agent）。已开始的会话返回 `Err`（调用方 409）。
-pub fn select_team(
-    state: &SharedState,
-    session_id: Option<&str>,
-    id: &str,
-) -> anyhow::Result<Option<String>> {
-    let id = id.trim();
-    if !id.is_empty() && def::load(id).is_none() {
-        anyhow::bail!("团队 {id} 不存在或不可用");
-    }
-    // 先改全局默认（它同时是新会话的起点），再把未锁定的会话同步到它。
-    let selected = select_default(&state.db, id)?;
-    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if state.db.get_session(sid)?.is_none() {
-            anyhow::bail!("会话不存在");
-        }
-        if crate::session_presets::is_locked(&state.db, sid)? {
-            anyhow::bail!("本会话已开始，团队已锁定；换团队请新建会话");
-        }
-        set_session_team(&state.db, sid, selected.as_deref())?;
-        // **立即兑现到 `sessions.team_id`**：`identity::team_layer` / `append_team_defs` 看的是这一列。
-        // 只写 settings 绑定的话，「选好团队还没开口」这个窗口里预览与首轮装配都看不到团队，
-        // 而 `bind_on_first_message` 是幂等的（已有绑定行就不动）——那条绑定永远不会被兑现。
-        // 空串（单 agent）同样要落：用户从团队切回单 agent 时必须把列清掉。
-        let team_col = selected.as_deref().filter(|t| def::load(t).is_some());
-        state.db.set_session_team(sid, None, team_col)?;
-    }
-    Ok(selected)
-}
-
-fn set_session_team(
-    db: &crate::db::Db,
-    session_id: &str,
-    team: Option<&str>,
-) -> anyhow::Result<()> {
-    let mut map = crate::settings::kv::map_load(db, SESSION_KEY)?;
-    map.insert(
-        session_id.to_string(),
-        team.unwrap_or("").trim().to_string(),
-    );
-    crate::settings::kv::map_save(db, SESSION_KEY, &map)
-}
-
-/// 首条 user 消息落库时：把全局默认团队快照进本会话（幂等），并把团队 id 写进 `sessions.team_id`。
+/// 首条 user 消息落库时：根据已锁定的角色写入/清除 `sessions.team_id`。
 ///
-/// 调用点紧随 `session_presets::bind_on_first_message`——两者是同一个锁点。
-/// 队长会话的 `team_id` 一旦写入，`identity::load` 就会按队长身份装配 system。
+/// 调用点紧随 `session_presets::bind_on_first_message`；角色快照先落库，本函数只做派生。
 pub fn bind_on_first_message(db: &crate::db::Db, session_id: &str) {
-    if session_map(db).contains_key(session_id) {
+    // 成员子会话的父列是**它自己的事实**，不能被这里覆盖成 NULL：`identity` 用
+    // `parent_session_id` 区分「队长」与「成员」，`list_member_sessions` 也靠它取名册。
+    // 只有首领/普通会话才在这里同步协作标记。
+    if db
+        .get_session(session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.parent_session_id.is_some())
+    {
         return;
     }
-    let team = stored_default(db);
-    if let Err(e) = set_session_team(db, session_id, team.as_deref()) {
-        tracing::warn!(session = %session_id, "快照会话团队失败: {e:#}");
+    let team = effective_team(db, session_id);
+    if let Err(e) = db.set_session_team(session_id, None, team.as_deref()) {
+        tracing::warn!(session = %session_id, "写入会话协作标记失败: {e:#}");
     }
-    if let Some(t) = team.as_deref().filter(|t| def::load(t).is_some()) {
-        if let Err(e) = db.set_session_team(session_id, None, Some(t)) {
-            tracing::warn!(session = %session_id, "写入会话团队标记失败: {e:#}");
-        }
-    }
+}
+
+/// 角色切换后同步列值；只用于尚未开始的会话（锁定判断在路由层）。
+pub fn sync_role_binding(db: &crate::db::Db, session_id: &str) -> anyhow::Result<()> {
+    let team = effective_team(db, session_id);
+    db.set_session_team(session_id, None, team.as_deref())
 }
 
 /// 这个会话是不是团队成员的子会话（`parent_session_id` 有值）。读库失败按「不是」处理并告警。
@@ -240,11 +152,8 @@ pub fn delegate(
         let ids: Vec<&str> = team.members.iter().map(|m| m.id.as_str()).collect();
         anyhow::bail!("团队里没有成员 `{member_id}`；可用：{}", ids.join("、"));
     };
-    if !crate::models::preset_dir(&member.id)
-        .join(crate::models::SYSTEM_FILE)
-        .is_file()
-    {
-        anyhow::bail!("成员 `{member_id}` 的角色目录不存在（缺 system.md）");
+    if crate::roles::find(&member.id).is_none() {
+        anyhow::bail!("成员 `{member_id}` 的角色不存在");
     }
     // 成员子会话：每成员一条、跨任务复用（它有自己的历史，后续任务能看到自己之前做过什么）。
     let member_session = ensure_member_session(state, leader_session, team_id, &member.id)?;
@@ -274,6 +183,8 @@ fn ensure_member_session(
         }
     }
     let s = state.db.create_session(&leader.cwd)?;
+    // 一次写两列（父会话 + 协作标记）：分两次写时第二次会把第一次写的父列清掉。
+    // 成员子会话不进侧栏，靠这一列找回来。
     state
         .db
         .set_session_team(&s.id, Some(leader_session), Some(team_id))?;
@@ -350,6 +261,19 @@ pub fn start_next_for_member(state: &SharedState, leader_session: &str, member_i
     }
     if !state.runs.spawn_run(&run.id) {
         tracing::error!(run = %run.id, "成员 run 启动回调未登记（装配不完整）");
+    }
+    // 测试里的 mock 成员（未配置 LLM）会**同步**跑完整个 run：`spawn_run` 返回时成员
+    // 子会话可能已经收尾、`on_member_run_finished` 也已经把任务判为 failed。
+    // 此时再补写一次 `running` 会把已落地的终态覆盖回去，任务永远停在 running。
+    // 因此只补「仍是 queued」的那一条，终态一律不动。
+    match state.db.get_team_task(&next.id) {
+        Ok(Some(t)) if t.status == crate::db::TEAM_TASK_QUEUED => {
+            if let Err(e) = state.db.start_team_task(&next.id, &run.id) {
+                tracing::warn!(task = %next.id, "启动成员 run 时登记任务失败: {e:#}");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(task = %next.id, "读任务状态失败，未补写 run id: {e:#}"),
     }
 }
 
