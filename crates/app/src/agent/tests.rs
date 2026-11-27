@@ -2303,6 +2303,12 @@ async fn 正文与摘要重复时不补第二条气泡() {
 #[tokio::test]
 async fn 运行中切模型从下一个工具轮起生效() {
     let (state, dir) = test_state("model-hot-switch");
+    // **必须钉住数据目录**：`build_system_text` 经 `rules::collect` → `paths::data_dir()`
+    // 读的是**进程级** `CODER_DATA_DIR`。不钉的话，两轮 system 之间别的并行用例可能把
+    // 那个变量临时指向它自己的目录（`pin_data_dir` 持锁期间），于是第一轮读到宿主规则、
+    // 第二轮读到空目录，下面「除环境段外逐字节相同」那条断言随机变红。
+    // 实测：同批用例里 `单系统覆盖…` 的持锁窗口变长后，这条稳定复现（2026-11-27）。
+    let _pin = crate::test_support::pin_data_dir("model-hot-switch-data");
     // 闸门：把「第一轮请求在飞」做成确定性窗口，在其中改会话模型
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let stub = stub_llm_gated(
