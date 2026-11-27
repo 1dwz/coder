@@ -109,6 +109,15 @@ fn recover_one(state: &SharedState, run: &crate::db::Run) -> Recovery {
                  同一成员的下一条排队任务会继续执行。",
             ),
         );
+        // 走与 `finalize_run` 相同的成员收尾：标 failed 并回注队长。
+        // `team::runtime::recover_after_restart` 只批量标 failed、**不通知队长**，
+        // 若在这里省掉，队长会一直卡在 `team_wait_tasks` 等一条永远不会到的结论。
+        crate::team::runtime::on_member_run_finished(
+            state,
+            &run.session_id,
+            "interrupted",
+            Some("宿主重启，成员执行被中断"),
+        );
         return Recovery::MemberInterrupted;
     }
     // ② 取本会话的持久化进度边界。读不出来就不恢复：把故障当成「0 进度」
@@ -373,7 +382,8 @@ mod tests {
     }
 
     /// **团队重启一致性**：成员子会话的 run 不得重新调度，必须收成 `interrupted`，
-    /// 让团队恢复把任务标 failed 并释放车道（否则「任务 failed、run 还在跑、queued 永不启动」）。
+    /// 让团队恢复把任务标 failed、回注队长并释放车道
+    /// （否则「任务 failed、run 还在跑、queued 永不启动」，或「任务 failed、队长永远等不到结论」）。
     ///
     /// 反向对照：删掉 `recover_one` 的 `is_member_session` 分支 → 本用例会落到 `Resume`，红。
     #[test]
@@ -408,6 +418,36 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "成员 run 不应消耗普通恢复计数"
+        );
+
+        // 队长正在等结论（有活跃 entry）时，必须收到「任务未完成」回注。
+        // `team::runtime::recover_after_restart` 只批量标 failed、**不通知队长**，
+        // 所以这条回注只能由 `recover_one` 的成员收尾发出。
+        let leader_run = state.db.create_run(&leader.id, "队长在等", None).unwrap();
+        let _leader_sink = state
+            .runs
+            .ensure_active(&leader_run.id, &leader.id)
+            .expect("注册队长活跃 entry");
+        let task = state
+            .db
+            .create_team_task(&leader.id, "dev-member", Some(&member.id), "做事")
+            .unwrap();
+        assert!(state.db.start_team_task(&task.id, &run.id).unwrap());
+        // 让 run 回到 running，再走一遍同一条恢复路径（模拟重启时它正被执行着）。
+        state.db.update_run_status(&run.id, "running").unwrap();
+        assert_eq!(
+            recover_one(&state, &current(&state, &run)),
+            Recovery::MemberInterrupted
+        );
+        assert_eq!(
+            state.db.get_team_task(&task.id).unwrap().unwrap().status,
+            "failed",
+            "成员 run 中断后任务必须 failed（与 recover_after_restart 同一终态）"
+        );
+        let inbox = state.db.list_run_inputs(&leader_run.id).unwrap();
+        assert!(
+            inbox.iter().any(|i| i.content.contains("[团队成员")),
+            "队长必须收到「任务未完成」回注，否则会一直等 team_wait_tasks: {inbox:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

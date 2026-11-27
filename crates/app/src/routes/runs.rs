@@ -555,36 +555,17 @@ pub(super) async fn run_events(
                     }
                 }
             }
-            // 无活跃 entry（任务尚未开始 / 已结束）：轮询 DB 兜底
-            if let Ok(events) = state.db.list_run_events(&run_id, last) {
-                for e in events {
-                    if tx.send((Some(e.id), e.payload)).await.is_err() {
-                        return;
-                    }
-                    last = e.id;
-                }
-            }
-            match sse_end_state(&state, &run_id) {
-                SseEnd::Terminal => {
+            match poll_once(&state, &run_id, &tx, &mut last).await {
+                Poll::Continue => {}
+                Poll::Terminal => {
                     // 与初始重放相同：任务可能在本轮轮询期间完成并清理事件，
                     // 必须发送显式终态而不是空 EOF。
                     let payload = terminal_event_payload(&state, &run_id, last);
                     let _ = tx.send((None, payload)).await;
                     return;
                 }
-                SseEnd::ReadFailed => {
-                    // 轮询期间读库失败：同样按可重连错误收尾（不伪造终态）。
-                    let _ = tx
-                        .send((
-                            None,
-                            stream_retryable_error_payload(
-                                "读取任务状态失败（服务端临时故障），客户端将自动重连",
-                            ),
-                        ))
-                        .await;
-                    return;
-                }
-                SseEnd::Active => {}
+                Poll::ReadFailed => return,
+                Poll::Closed => return,
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
@@ -625,6 +606,71 @@ pub(super) enum SseEnd {
     Active,
     /// 读库失败：发可重连错误并结束本条流（客户端会重连）。
     ReadFailed,
+}
+
+/// 实时段「无活跃 entry」时的单次轮询结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Poll {
+    /// 仍在跑：继续轮询。
+    Continue,
+    /// 已终态：调用方补发终态帧并收尾。
+    Terminal,
+    /// 读库失败：已发可重连错误帧，调用方结束本条流。
+    ReadFailed,
+    /// 客户端已断开：调用方直接退出。
+    Closed,
+}
+
+/// 轮询一步：补发 DB 里 `last` 之后的全部事件，再判定是否应当收尾。
+///
+/// **两步任何一步读库失败都必须立即结束本条流**（发可重连错误帧），不能落到下面的
+/// 终态判定继续循环。理由是 DB 故障是瞬时的：补事件失败、紧接着判终态却成功读到
+/// `Active`，旧实现就会带着一个没跟上的 `last` 每 300ms 全量重放一遍——客户端看到
+/// 的 seq 全 `<= last`，一条都收不到，连接与后台 task 永久挂着（与「读失败当终态」
+/// 之前修的无限占用同一种形态）。抽出本函数是为了让这条判据能被用例直接驱动。
+pub(super) async fn poll_once(
+    state: &SharedState,
+    run_id: &str,
+    tx: &tokio::sync::mpsc::Sender<(Option<i64>, String)>,
+    last: &mut i64,
+) -> Poll {
+    match state.db.list_run_events(run_id, *last) {
+        Ok(events) => {
+            for e in events {
+                if tx.send((Some(e.id), e.payload)).await.is_err() {
+                    return Poll::Closed;
+                }
+                *last = e.id;
+            }
+        }
+        Err(e) => {
+            tracing::error!(run = %run_id, "SSE 轮询补事件时读库失败: {e:#}");
+            let _ = tx
+                .send((
+                    None,
+                    stream_retryable_error_payload(
+                        "读取事件失败（服务端临时故障），客户端将自动重连",
+                    ),
+                ))
+                .await;
+            return Poll::ReadFailed;
+        }
+    }
+    match sse_end_state(state, run_id) {
+        SseEnd::Active => Poll::Continue,
+        SseEnd::Terminal => Poll::Terminal,
+        SseEnd::ReadFailed => {
+            let _ = tx
+                .send((
+                    None,
+                    stream_retryable_error_payload(
+                        "读取任务状态失败（服务端临时故障），客户端将自动重连",
+                    ),
+                ))
+                .await;
+            Poll::ReadFailed
+        }
+    }
 }
 
 pub(super) fn sse_end_state(state: &SharedState, run_id: &str) -> SseEnd {

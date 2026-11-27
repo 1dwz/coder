@@ -1,7 +1,8 @@
 //! `routes` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被 650 行测试淹没）。
 
 use super::runs::{
-    terminal_event_payload, AnswerReq, InputReq, QueueEditReq, QueueReq, RunEventsQuery,
+    poll_once, terminal_event_payload, AnswerReq, InputReq, Poll, QueueEditReq, QueueReq,
+    RunEventsQuery,
 };
 use super::*;
 use crate::event::{stream_error_payload, stream_retryable_error_payload};
@@ -205,6 +206,49 @@ async fn 会话token汇总带上当前生效模型的上下文窗口() {
         v["context_window"].is_number(),
         "未知会话也必须回一个数值型窗口（前端据此决定是否渲染占用率）: {v}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **回归护栏（轮询段无限占用）**：实时段轮询时，补事件与判终态**任何一步**读库失败，
+/// 都必须结束本条流，不能继续循环。
+///
+/// 缺陷形态：补事件失败（被 `if let Ok` 吞掉）→ 判终态时 DB 已恢复、读到 `Active`
+/// → 每 300ms 用没跟上的 `last` 全量重放一遍，客户端按 `seq <= last` 全过滤掉，
+/// 连接与后台 task 永久挂着。
+///
+/// 反向对照：把本文件 `poll_once` 的补事件 `Err` 分支改成「当作空结果继续」→ 本用例红
+/// （返回 `Continue`，且没有发出可重连错误帧）。
+#[tokio::test]
+async fn 轮询补事件失败也必须以可重连错误收尾() {
+    let (state, dir) = crate::test_support::state("sse-poll-list-fail");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "跑着", None).unwrap();
+    db.update_run_status(&run.id, "running").unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Option<i64>, String)>(16);
+    let mut last = 0i64;
+
+    // ① 健康库 + 活跃 run：继续轮询
+    assert_eq!(
+        poll_once(&state, &run.id, &tx, &mut last).await,
+        Poll::Continue
+    );
+
+    // ② 只毒化事件读取（run 表仍可读）→ 必须收尾，而不是继续空转
+    db.lock()
+        .unwrap()
+        .execute_batch("ALTER TABLE run_events RENAME TO run_events_off")
+        .unwrap();
+    assert_eq!(
+        poll_once(&state, &run.id, &tx, &mut last).await,
+        Poll::ReadFailed,
+        "补事件读库失败必须结束本条流（否则每次都用旧 last 全量重放、空转）"
+    );
+    let (_, payload) = rx.try_recv().expect("必须发出可重连错误帧");
+    let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(v["retryable"], true, "必须是可重连错误: {v}");
+    assert!(v.get("terminal").is_none(), "不得伪造终态: {v}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
