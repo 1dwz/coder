@@ -11,6 +11,20 @@
 use crate::finish;
 use crate::tools;
 
+/// 从 `agent/round_support.rs` 源码里取出某个 hint 常量的定义文本。
+///
+/// 为何读源码而不是引用常量：它们都是 `pub(super)`，模块外拿不到；而本文件要守的正是
+/// 「这些文案写给模型看的那几句」。找不到时 panic 并**点名**——改名 / 挪走必须当场暴露，
+/// 否则扫描面静默变空，全绿是假绿。
+fn hint_const(name: &str) -> String {
+    const SRC: &str = include_str!("../agent/round_support.rs");
+    let start = SRC
+        .find(&format!("const {name}: &str = \""))
+        .unwrap_or_else(|| panic!("round_support 里找不到 {name} 的定义——改名要同步本用例"));
+    let end = start + SRC[start..].find(';').expect("常量定义必须以 ; 结尾");
+    SRC[start..end].to_string()
+}
+
 #[test]
 fn 描述必须点明必填项与至少给一个的组合() {
     // finish_task：两项必填都在外层（线上 5/11 失败源于层级/漏写）
@@ -116,17 +130,9 @@ fn 模型可见文字不得再教已删除的字段() {
         "STREAM_BREAK_HINT",
         "REASONING_ONLY_HINT",
     ];
-    let round_support = include_str!("../agent/round_support.rs");
     let mut found = 0;
     for name in HINTS {
-        let start = round_support
-            .find(&format!("const {name}: &str = \""))
-            .unwrap_or_else(|| panic!("round_support 里找不到 {name} 的定义——改名要同步本用例"));
-        let end = start
-            + round_support[start..]
-                .find(";")
-                .expect("常量定义必须以 ; 结尾");
-        texts.push((name.into(), round_support[start..end].to_string()));
+        texts.push((name.into(), hint_const(name)));
         found += 1;
     }
     assert_eq!(found, HINTS.len(), "hint 常量一个都没扫到 = 本用例假绿");
@@ -138,6 +144,58 @@ fn 模型可见文字不得再教已删除的字段() {
                 "{name} 里还留着已删除的字段/说法 {stale:?}——模型会照着写：{t}"
             );
         }
+    }
+}
+
+/// `a` 与 `b` 是否出现在**同一句里**（两个词的出现位置相差不超过 `window` 个字符）。
+///
+/// 为何不能用「全文各出现一次」：文案里本来就有不相干的「重复」——上一版护栏因此
+/// **假绿**过：把「正文里写过的内容不要在 blocks 里重复」改成「…再写一遍」，
+/// 另一句「不要在结论里重复它」让 `contains("重复")` 照样通过（本用例开发时实测）。
+/// 只有同一句里的共现才能代表「这条约束真的在」。
+fn near(text: &str, a: &str, b: &str, window: usize) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let pos = |needle: &str| -> Vec<usize> {
+        let n: Vec<char> = needle.chars().collect();
+        if n.is_empty() || t.len() < n.len() {
+            return Vec::new();
+        }
+        (0..=t.len() - n.len())
+            .filter(|&i| t[i..i + n.len()] == n[..])
+            .collect()
+    };
+    let pa = pos(a);
+    let pb = pos(b);
+    pa.iter()
+        .any(|x| pb.iter().any(|y| x.abs_diff(*y) <= window))
+}
+
+/// 交付只写一次：结论卡（`blocks`）与正文不得各写一遍。
+///
+/// 真实形态（操作者 2026-11 报的「同一个结果输出两遍」）：模型先把完整答案写成正文，
+/// 被收尾追问「没调用 finish_task」后**把同一段答案再写进 `blocks`**——界面上就是
+/// 一遍完整正文 + 一张内容相同的结论卡。两处文案都在往这个方向推：工具描述没说死
+/// 正文与 `blocks` 的边界，追问又写着「调用 finish_task 交付结论」（= 让它重新产出）。
+///
+/// 本用例只能证「两处都写着这条约束」（改一处漏一处是本仓最高频事故），
+/// 证不了模型会遵守——它是软约束，遵守情况只能看线上输出。
+#[test]
+fn 交付不得在正文与结论块里各写一遍() {
+    for (name, t) in [
+        (
+            "finish_task.description".to_string(),
+            finish::tool_def_def().description,
+        ),
+        (
+            "FINISH_NUDGE_HINT".to_string(),
+            hint_const("FINISH_NUDGE_HINT"),
+        ),
+    ] {
+        assert!(
+            near(&t, "blocks", "重复", 24),
+            "{name} 得在同一句里说清「结论写 blocks、别把正文再重复一遍」——\
+             否则模型会把同一段话交付两次：{t}"
+        );
     }
 }
 
