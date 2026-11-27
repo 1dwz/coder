@@ -810,6 +810,14 @@ export type TerminalEvent = {
    * 否则自终止错误帧会被当成可重连断线。
    */
   terminal?: boolean
+  /**
+   * 服务端声明的「这是本机瞬时故障，可以重连」（`event.rs::stream_retryable_error_payload`）。
+   *
+   * 出现在 DB 读失败这类「这条流读不到 run」的情形：run 本身可能仍在跑。
+   * `reduce` 必须保持 `status` 不变（不触发终态收尾/清 live），由 SSE 的 `onEnd`
+   * 走既有退避重连；`/status` 确认真正终态时才收尾。
+   */
+  retryable?: boolean
 }
 
 /**

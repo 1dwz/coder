@@ -24,8 +24,14 @@ summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两�
 **SSE 收尾有两条路径，缺一不可**：重放到摘要（直接收尾）；**起点已越过摘要**（DB 里没有可重放事件）
 时必须由 `routes::terminal_event_payload` **合成**一条终态事件，否则 SSE 以空 EOF 结束、
 浏览器反复重连且前端永远收不到 onEnd。合成文案不得硬编码「任务已结束」——那会丢掉失败原因。
-`stream_error_payload` 的三处自终止错误事件也**必须带 `terminal:true`**（前端收尾判据是
+`stream_error_payload`（**只用于 run 不存在**）也**必须带 `terminal:true`**（前端收尾判据是
 `type==='done'||type==='cancelled'||terminal===true`，**单看 `type==='error'` 不终止**）。
+**DB 读失败不是终态**：`routes::sse_end_state` 的 `ReadFailed` 发 `stream_retryable_error_payload`
+（`retryable:true`、不带 `terminal`），前端保持 status 并重连；标终态会把「服务端暂时读不到」
+说成任务失败，而后端 run 可能还在跑（2026-11-27 修复的假中断）。
+**终态落库失败不再只记日志**：`finish_run_or_log` 把 `(run_id,status,error)` 入有界重试队列
+（`MAX_FINISH_RETRIES=256`），周期维护 `retry_pending_finishes` 重试；run 已删除则放弃。
+没有它时 run 停在 running，`idx_runs_one_active` 锁死会话直到下一次重启。
 
 **终态取值**：`pending → running → done | error | cancelled | interrupted`。
 同一套终态判据在 `GET /api/runs/:id/status` 里复现过一次（`terminal:true`），改状态集合时两处都要改。

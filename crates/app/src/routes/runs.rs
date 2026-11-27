@@ -18,7 +18,7 @@ use crate::agent;
 
 use crate::state::SharedState;
 
-use crate::event::stream_error_payload;
+use crate::event::{stream_error_payload, stream_retryable_error_payload};
 
 use super::{bad_request, error_response, server_err, session_not_found, validate_input};
 
@@ -454,7 +454,11 @@ pub(super) async fn run_events(
         Ok(Some(_)) => {}
         Err(e) => {
             tracing::error!(run = %run_id, "查询任务失败: {e:#}");
-            let payload = stream_error_payload("查询任务失败");
+            // 读库失败**不是** run 的终态：这条流可以重连。标 `retryable` 而不标
+            // `terminal`，前端会走既有重连/慢速自愈；只有 `/status` 确认终态才收尾。
+            let payload = stream_retryable_error_payload(
+                "读取任务状态失败（服务端临时故障），客户端将自动重连",
+            );
             let stream = tokio_stream::once(Ok::<_, Infallible>(SseEvent::default().data(payload)));
             return Sse::new(stream)
                 .keep_alive(KeepAlive::default())
@@ -465,7 +469,6 @@ pub(super) async fn run_events(
     let (tx, rx) = tokio::sync::mpsc::channel::<(Option<i64>, String)>(128);
     tokio::spawn(async move {
         let mut last = since;
-        let is_terminal = |state: &SharedState| -> bool { sse_stream_should_end(state, &run_id) };
 
         // ① DB 重放（起点之后全部历史，无容量问题）
         match state.db.list_run_events(&run_id, since) {
@@ -480,23 +483,47 @@ pub(super) async fn run_events(
             }
             Err(e) => {
                 tracing::error!(run = %run_id, "重放事件失败: {e:#}");
-                // 该兜底错误事件没有真实 seq（id 传 None → 不写 SSE id 字段，保持原行为）
-                let _ = tx.send((None, stream_error_payload("读取事件失败"))).await;
+                // 读库失败可重连：不带 `terminal`，前端会重试而不是把 run 判死。
+                // 该兜底错误事件没有真实 seq（id 传 None → 不写 SSE id 字段，保持原行为）。
+                let _ = tx
+                    .send((
+                        None,
+                        stream_retryable_error_payload(
+                            "读取事件失败（服务端临时故障），客户端将自动重连",
+                        ),
+                    ))
+                    .await;
                 return;
             }
         }
-        if is_terminal(&state) {
-            // 终态 run 的事件已在 `finish_run` 中被清成**只剩一条 outcome 摘要**：
-            // - 重放拿到了它 → 前端按既有终态契约（terminal=true）正常收尾，无需补发；
-            // - `last == since`（即客户端起点已越过那条摘要，或库里没有）→ 必须显式补发，
-            //   否则 SSE 以空 EOF 结束，浏览器 EventSource 会自动重连且前端永远收不到 onEnd。
-            if last == since {
-                let payload = terminal_event_payload(&state, &run_id, last);
-                if tx.send((None, payload)).await.is_err() {
-                    return;
+        match sse_end_state(&state, &run_id) {
+            SseEnd::Terminal => {
+                // 终态 run 的事件已在 `finish_run` 中被清成**只剩一条 outcome 摘要**：
+                // - 重放拿到了它 → 前端按既有终态契约（terminal=true）正常收尾，无需补发；
+                // - `last == since`（即客户端起点已越过那条摘要，或库里没有）→ 必须显式补发，
+                //   否则 SSE 以空 EOF 结束，浏览器 EventSource 会自动重连且前端永远收不到 onEnd。
+                if last == since {
+                    let payload = terminal_event_payload(&state, &run_id, last);
+                    if tx.send((None, payload)).await.is_err() {
+                        return;
+                    }
                 }
+                return;
             }
-            return;
+            SseEnd::ReadFailed => {
+                // 读库失败不是 run 的终态：发可重连错误，让前端按既有退避重连，
+                // 而不是把「服务端暂时读不到」复述成「任务已结束/失败」。
+                let _ = tx
+                    .send((
+                        None,
+                        stream_retryable_error_payload(
+                            "读取任务状态失败（服务端临时故障），客户端将自动重连",
+                        ),
+                    ))
+                    .await;
+                return;
+            }
+            SseEnd::Active => {}
         }
 
         // ② 实时段：广播优先，异动回 DB 补齐
@@ -537,12 +564,27 @@ pub(super) async fn run_events(
                     last = e.id;
                 }
             }
-            if is_terminal(&state) {
-                // 与初始重放相同：任务可能在本轮轮询期间完成并清理事件，
-                // 必须发送显式终态而不是空 EOF。
-                let payload = terminal_event_payload(&state, &run_id, last);
-                let _ = tx.send((None, payload)).await;
-                return;
+            match sse_end_state(&state, &run_id) {
+                SseEnd::Terminal => {
+                    // 与初始重放相同：任务可能在本轮轮询期间完成并清理事件，
+                    // 必须发送显式终态而不是空 EOF。
+                    let payload = terminal_event_payload(&state, &run_id, last);
+                    let _ = tx.send((None, payload)).await;
+                    return;
+                }
+                SseEnd::ReadFailed => {
+                    // 轮询期间读库失败：同样按可重连错误收尾（不伪造终态）。
+                    let _ = tx
+                        .send((
+                            None,
+                            stream_retryable_error_payload(
+                                "读取任务状态失败（服务端临时故障），客户端将自动重连",
+                            ),
+                        ))
+                        .await;
+                    return;
+                }
+                SseEnd::Active => {}
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
@@ -563,25 +605,36 @@ pub(super) async fn run_events(
         .into_response()
 }
 
-/// SSE 轮询是否应当结束（终态 / 查无此 run / **读库失败**）。
+/// SSE 轮询的三态判据（终态 / 仍活跃 / 读库失败）。
 ///
-/// # 为何读库失败也必须收尾（一个真实的无限占用）
+/// # 为何读库失败不能再压成「终态」
 ///
-/// 旧实现是 `get_run(..).ok().flatten().is_some_and(is_terminal)`：读库失败（连接锁中毒 /
-/// 磁盘 IO 错）与「查无此 run」与「还在跑」三者在它眼里都是 `false`。后果是
-/// `run_events` 的轮询循环**永不退出**——它每 300ms 重试一次，每次仍失败，于是一条请求
-/// 永久占用一个后台 task 与一条 SSE 连接（可被反复请求放大，客户端只看到一行挂着的
-/// 「执行中」），而服务端不会报任何错。
+/// 旧实现是 `get_run(..).ok().flatten().is_some_and(is_terminal)`：读库失败与
+/// 「查无此 run」与「还在跑」三者在它眼里都是 `false`，轮询循环会永不退出——所以
+/// 后来改成「读失败也当终态收尾」。那个修法解决了空转，但**把服务端瞬时故障
+/// 复述成了任务的终态**：前端收到 `terminal:true` 后按契约不再重连，界面永远停在
+/// 「执行失败」，而后端 run 可能还在跑（2026-11-27 对账发现的假中断）。
 ///
-/// 三态口径：终态 → 收尾；仍活跃 → 继续轮询；**读失败 → 当作终态收尾，且理由如实说明**
-/// （与同文件 [`terminal_event_payload`] 一致：读库失败是服务端故障，不得复述成「任务已结束」）。
-pub(super) fn sse_stream_should_end(state: &SharedState, run_id: &str) -> bool {
+/// 现在读失败单独一档 [`SseEnd::ReadFailed`]：发**可重连**错误（`retryable`，不带
+/// `terminal`），前端走既有退避重连；只有 `/status` 确认终态才真正收尾。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SseEnd {
+    /// run 已终态或查无此 run：收尾。
+    Terminal,
+    /// run 仍在跑：继续轮询。
+    Active,
+    /// 读库失败：发可重连错误并结束本条流（客户端会重连）。
+    ReadFailed,
+}
+
+pub(super) fn sse_end_state(state: &SharedState, run_id: &str) -> SseEnd {
     match state.db.get_run(run_id) {
-        Ok(Some(r)) => is_terminal_status(&r.status),
-        Ok(None) => true, // 查无此 run：无从推进，按终态收尾（payload 会如实说明）
+        Ok(Some(r)) if is_terminal_status(&r.status) => SseEnd::Terminal,
+        Ok(Some(_)) => SseEnd::Active,
+        Ok(None) => SseEnd::Terminal, // 查无此 run：无从推进，按终态收尾（payload 会如实说明）
         Err(e) => {
-            tracing::error!(run = %run_id, "SSE 轮询判定终态时读库失败，就地收尾: {e:#}");
-            true
+            tracing::error!(run = %run_id, "SSE 轮询判定终态时读库失败，发可重连错误: {e:#}");
+            SseEnd::ReadFailed
         }
     }
 }

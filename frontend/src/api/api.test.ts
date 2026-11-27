@@ -174,6 +174,10 @@ describe('api/sse 帧解析', () => {
       isTerminalEvent({ type: 'error', terminal: true, status: 'error', message: '任务不存在' }),
     ).toBe(true)
     expect(isTerminalEvent({ type: 'error', message: '上游瞬时错误' })).toBe(false)
+    // 服务端瞬时读失败带 retryable 且不带 terminal：必须可重连，不得当终态。
+    expect(
+      isTerminalEvent({ type: 'error', retryable: true, status: 'error', message: '读取事件失败' }),
+    ).toBe(false)
     expect(
       isTerminalEvent({
         type: 'retry', scope: 'llm', attempt: 1, max_attempts: 3, delay_ms: 100,

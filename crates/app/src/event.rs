@@ -220,9 +220,9 @@ impl ChatEvent {
 // 两处形状必须逐字同构（否则「重放能收尾、合成不能」），所以它不能各写一份，
 // 只能整体搬到两者都能依赖、且不依赖任何业务实现的这一层。
 
-/// 构造「流的自终止错误事件」payload（run 不存在 / 查询失败 / 重放失败三处共用）。
+/// 构造「流的**自终止**错误事件」payload（用于 `run 不存在` 这类无从推进的情形）。
 ///
-/// **必须带 `terminal:true`**：这三条事件发出后服务端随即结束该 SSE 流，语义上就是终态。
+/// **必须带 `terminal:true`**：这条事件发出后服务端随即结束该 SSE 流，语义上就是终态。
 /// 而前端收尾判据是 `type === 'done' || type === 'cancelled' || terminal === true`
 /// ——**单看 `type === 'error'` 不终止**。因此若不带 `terminal`，浏览器 EventSource
 /// 会把「服务端正常关闭」当作可重连断线，反复重订阅同一条不存在的 run，前端则持续
@@ -235,6 +235,24 @@ pub fn stream_error_payload(message: &str) -> String {
         "type": "error",
         "terminal": true,
         "status": "error",
+        "message": message,
+    })
+    .to_string()
+}
+
+/// 构造「**可重连**的服务端瞬时错误」payload（DB 读失败等）。
+///
+/// **必须不带 `terminal`**：run 本身的终态没有被确认，只是这条 SSE 流读不到它。
+/// 旧实现把读库失败也标成 `terminal:true`，前端按契约不再重连，界面永远停在
+/// 「执行失败」——而后端任务可能还在跑（2026-11-27 对账发现的假中断）。
+/// 标记 `retryable:true` 让前端在 `reduce` 里保持 `status` 不变（不触发终态收尾），
+/// 由 SSE 的 `onEnd` 走既有重连/慢速自愈；`/status` 探到真正终态时才收尾。
+pub fn stream_retryable_error_payload(message: &str) -> String {
+    serde_json::json!({
+        "seq": 0,
+        "type": "error",
+        "status": "error",
+        "retryable": true,
         "message": message,
     })
     .to_string()

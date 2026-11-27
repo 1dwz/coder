@@ -99,12 +99,32 @@ pub(crate) const MESSAGE_STATS_TTL_MS: u128 = 10_000;
 /// 数据目录的新类型（tuple struct 内的 `pub(crate) name: Type` 形态会让 rustc 报语法错）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirPath(pub(crate) PathBuf);
+
+/// 一次终态落库失败的重试项（[`Db::finish_run_or_log`] 入队，周期维护重试）。
+#[derive(Debug, Clone)]
+pub(crate) struct FinishRetry {
+    pub(crate) run_id: String,
+    pub(crate) status: String,
+    pub(crate) error: Option<String>,
+}
+
+/// 终态落库失败的重试队列上限。
+///
+/// `finish_run` 失败极罕见（SQLITE_BUSY / 磁盘压力 / 连接锁中毒），256 条足够覆盖
+/// 一次故障窗口；超出时丢最旧并记 error——那条 run 仍可由重启恢复兜住。
+pub(crate) const MAX_FINISH_RETRIES: usize = 256;
+
 #[derive(Clone)]
 pub struct Db {
     pub conn: Arc<Mutex<Connection>>,
     pub(crate) changes: Arc<std::sync::atomic::AtomicU64>,
     /// `message_stats` 的 TTL 缓存（见 [`MessageStatsCache`]）。
     pub(crate) stats_cache: Arc<std::sync::Mutex<MessageStatsCache>>,
+    /// 终态落库失败的重试队列（有界），见 [`FinishRetry`]。
+    ///
+    /// 没有它时，`finish_run_or_log` 只记一条日志就继续释放活跃 entry：库里的 run
+    /// 停在 `running`，`idx_runs_one_active` 锁死该会话，只能等下一次进程重启恢复。
+    pub(crate) finish_retries: Arc<Mutex<Vec<FinishRetry>>>,
     /// 数据目录（打开时的那一个）。目标模块的进程级锁按它分键，并行测试互不阻塞。
     #[allow(dead_code)]
     pub(crate) dir: DirPath,

@@ -63,6 +63,12 @@ enum Recovery {
     GiveUp { attempt: u32 },
     /// 重启前用户已请求停止，已落 `cancelled` 终态。
     Cancelled,
+    /// 团队成员子会话的 run：已落 `interrupted`，任务由 `team::runtime` 统一标 failed 并恢复车道。
+    ///
+    /// 不能像普通 run 那样重新调度：成员任务在重启时按设计「running 标 failed」，
+    /// 若仍把它 spawn 起来，成员会带着一个已 failed 的任务继续烧 token，且车道被占住，
+    /// 同成员后面的 `queued` 任务永远轮不到。
+    MemberInterrupted,
     /// 读库失败等：本轮不恢复（也不计数），下次启动再试。
     Skip,
 }
@@ -85,6 +91,25 @@ fn recover_one(state: &SharedState, run: &crate::db::Run) -> Recovery {
             tracing::error!(run = %run.id, "读取停止标记失败，本轮不恢复该任务: {e:#}");
             return Recovery::Skip;
         }
+    }
+    // ①-b 团队成员子会话不重新调度：`team::runtime::recover_after_restart` 会把
+    //     running 的团队任务统一标 failed（设计如此），这里必须先把这个 run 收成
+    //     `interrupted` 释放成员车道；否则「任务已 failed、run 还在跑、queued 永不启动」。
+    if crate::team::runtime::is_member_session(&state.db, &run.session_id) {
+        tracing::info!(
+            run = %run.id,
+            session = %run.session_id,
+            "团队成员 run 在宿主重启时中断，终态落库为 interrupted（任务由团队恢复标 failed）"
+        );
+        state.db.finish_run_or_log(
+            &run.id,
+            "interrupted",
+            Some(
+                "团队成员 run 在宿主重启时中断；团队任务已由恢复流程标记失败，队长会收到说明。\
+                 同一成员的下一条排队任务会继续执行。",
+            ),
+        );
+        return Recovery::MemberInterrupted;
     }
     // ② 取本会话的持久化进度边界。读不出来就不恢复：把故障当成「0 进度」
     //    会让一次 DB 抖动把恢复次数白白推高一格。
@@ -182,7 +207,7 @@ pub(crate) async fn recover_runs(state: SharedState) {
                 agent::spawn_run(state.clone(), run.id);
             }
             Recovery::GiveUp { .. } => given_up += 1,
-            Recovery::Cancelled => {}
+            Recovery::Cancelled | Recovery::MemberInterrupted => {}
             Recovery::Skip => {}
         }
     }
@@ -342,6 +367,47 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "终态落库必须清掉恢复计数"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **团队重启一致性**：成员子会话的 run 不得重新调度，必须收成 `interrupted`，
+    /// 让团队恢复把任务标 failed 并释放车道（否则「任务 failed、run 还在跑、queued 永不启动」）。
+    ///
+    /// 反向对照：删掉 `recover_one` 的 `is_member_session` 分支 → 本用例会落到 `Resume`，红。
+    #[test]
+    fn 团队成员run重启时落interrupted由团队恢复接管() {
+        let (state, dir) = crate::test_support::state("runner-recover-member");
+        let dirs = dir.to_string_lossy().to_string();
+        let leader = state.db.create_session(&dirs).unwrap();
+        let member = state.db.create_session(&dirs).unwrap();
+        state
+            .db
+            .set_session_team(&member.id, Some(&leader.id), Some("dev-team"))
+            .unwrap();
+        let run = state.db.create_run(&member.id, "成员任务", None).unwrap();
+        state.db.update_run_status(&run.id, "running").unwrap();
+
+        let r = recover_one(&state, &current(&state, &run));
+        assert_eq!(
+            r,
+            Recovery::MemberInterrupted,
+            "成员 run 必须交给团队恢复统一处理，而不是重新调度"
+        );
+        let got = current(&state, &run);
+        assert_eq!(got.status, "interrupted");
+        assert!(
+            got.error.unwrap_or_default().contains("团队成员"),
+            "原因必须说明这是团队成员 run"
+        );
+        assert!(
+            state
+                .db
+                .get_setting(&recovery_key(&run.id))
+                .unwrap()
+                .is_none(),
+            "成员 run 不应消耗普通恢复计数"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

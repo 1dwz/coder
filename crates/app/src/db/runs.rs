@@ -180,14 +180,100 @@ impl Db {
     ///
     /// 两者此前都留在表里（`mark_run_input_consumed` 只置 `consumed=1`、从不行删），
     /// 于是每个长命会话的「插入过几次输入」就永久累积几行——违反 7x24 标准的数据有界。
-    /// 终态落库失败时记 `tracing::error!`，不吞掉原因。
+    /// 终态落库失败时记 `tracing::error!` 并入**有界重试队列**（周期维护重试），
+    /// 不吞掉原因；run 已删除的条目在重试时放弃。
     ///
     /// 生产路径禁止 `let _ = db.finish_run(...)`：失败会让 run 停在 pending/running，
     /// `idx_runs_one_active` 锁死该会话。本包装是唯一允许的「尽力而为」出口。
     pub fn finish_run_or_log(&self, id: &str, status: &str, error: Option<&str>) {
         if let Err(e) = self.finish_run(id, status, error) {
-            tracing::error!(run = %id, status, "终态落库失败: {e:#}");
+            tracing::error!(
+                run = %id,
+                status,
+                "终态落库失败（已入重试队列，周期维护会重试）: {e:#}"
+            );
+            self.enqueue_finish_retry(id, status, error);
         }
+    }
+
+    /// 入队一条终态落库重试；同一 run 只保留**最新**意图。
+    fn enqueue_finish_retry(&self, id: &str, status: &str, error: Option<&str>) {
+        let mut q = self
+            .finish_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.retain(|x| x.run_id != id);
+        if q.len() >= MAX_FINISH_RETRIES {
+            let dropped = q.remove(0);
+            tracing::error!(
+                run = %dropped.run_id,
+                status = %dropped.status,
+                "终态重试队列已满，丢弃最旧一条（该 run 需等下一次重启恢复）"
+            );
+        }
+        q.push(FinishRetry {
+            run_id: id.to_string(),
+            status: status.to_string(),
+            error: error.map(str::to_string),
+        });
+    }
+
+    /// 当前待重试的终态落库条数（维护轮日志与测试读数）。
+    pub fn pending_finish_count(&self) -> usize {
+        self.finish_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// 重试所有终态落库失败的 run。由周期维护调用。
+    ///
+    /// 返回 `(attempted, succeeded)`；失败项重新入队，下一轮再试。
+    /// 先取走再逐条重试，避免持队列锁去抢 DB 连接锁（两把锁的嵌套顺序）。
+    /// run 已被删除（例如会话被级联删除）时**放弃**该条，不无限重试。
+    pub fn retry_pending_finishes(&self) -> (usize, usize) {
+        let items = {
+            let mut q = self
+                .finish_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        if items.is_empty() {
+            return (0, 0);
+        }
+        let attempted = items.len();
+        let mut succeeded = 0usize;
+        for it in items {
+            match self.finish_run(&it.run_id, &it.status, it.error.as_deref()) {
+                Ok(()) => {
+                    succeeded += 1;
+                    tracing::info!(
+                        run = %it.run_id,
+                        status = %it.status,
+                        "终态落库重试成功"
+                    );
+                }
+                Err(e) => {
+                    // 「run 已不存在」不是可恢复故障：会话可能已被删除，重试永远不会成功。
+                    // 「读 run 也失败」则是 DB 仍在故障，重新入队等下一轮。
+                    match self.get_run(&it.run_id) {
+                        Ok(None) => {
+                            tracing::info!(run = %it.run_id, "终态重试放弃：run 已不存在");
+                        }
+                        _ => {
+                            tracing::warn!(
+                                run = %it.run_id,
+                                status = %it.status,
+                                "终态落库重试仍失败（下轮再试）: {e:#}"
+                            );
+                            self.enqueue_finish_retry(&it.run_id, &it.status, it.error.as_deref());
+                        }
+                    }
+                }
+            }
+        }
+        (attempted, succeeded)
     }
 
     pub fn finish_run(&self, id: &str, status: &str, error: Option<&str>) -> anyhow::Result<()> {

@@ -224,8 +224,14 @@ function reduceCore(state: LiveState, ev: ChatEvent | TerminalEvent, ctx: Ctx): 
           message: e.message,
         },
       }
-    case 'error':
+    case 'error': {
+      // 服务端瞬时读失败（DB 故障）不是 run 的终态：保持 status 不变，让 SSE 的
+      // onEnd 走重连；把它写成 error 会让 useFinalize 误以为任务结束并清空 live。
+      if ((e as { retryable?: boolean }).retryable === true) {
+        return { ...state, retry: null }
+      }
       return { ...state, status: 'error', error: e.message, retry: null }
+    }
     case 'cancelled':
       return { ...state, status: 'cancelled', retry: null }
     case 'done': {

@@ -238,6 +238,26 @@ describe('终态与状态机', () => {
     expect(can.error).toBeNull()
   })
 
+  /**
+   * 服务端瞬时读失败（`retryable:true`）**不是** run 的终态。
+   *
+   * 旧实现把所有 `type:'error'` 都写成 `status:'error'`，`useFinalize` 随即按终态
+   * 清空 live；而服务端那条错误只是「这条 SSE 读不到库」，run 可能还在跑。
+   * 现在可重连错误保持 `status` 不变（由 SSE `onEnd` 走重连），只有真正的终态错误
+   * （无 `retryable`）才进入 error。
+   *
+   * 反向对照：删掉 `reduce` 的 `retryable` 分支 → 本用例的 `status` 断言红。
+   */
+  it('可重连的服务端瞬时错误不把任务判成终态', () => {
+    const s = feed([
+      { type: 'block_start', block_id: 'b1', block_type: 'text', status: 'running', data: {} },
+      { type: 'error', retryable: true, message: '读取事件失败' } as unknown as ChatEvent,
+    ])
+    // 可重连错误必须保持运行态，让前端继续重连。
+    expect(s.status).toBe('running')
+    expect(s.error).toBeNull()
+  })
+
   it('合成终态 outcome 映射到对应状态', () => {
     expect(feed([{ type: 'outcome', outcome: 'done' }]).status).toBe('done')
     expect(feed([{ type: 'outcome', status: 'cancelled' }]).status).toBe('cancelled')

@@ -139,6 +139,43 @@ fn emit写库失败时记录错误原因() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **回归护栏（终态落库失败不再锁死会话）**：`finish_run_or_log` 失败时把意图入队，
+/// 下一次维护重试成功后 run 进入终态、队列清空。
+///
+/// 反向对照：把 `finish_run_or_log` 的 `enqueue_finish_retry` 删掉 → `pending_finish_count`
+/// 为 0、且恢复表后 run 仍是 pending。
+#[test]
+fn 终态落库失败时入队并由维护重试() {
+    let (db, dir) = crate::test_support::db("finish-retry");
+    let s = db.create_session(r"D:\tmp\finish-retry").unwrap();
+    let run = db.create_run(&s.id, "任务", None).unwrap();
+    let ddl: String = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='run_events'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.lock()
+        .unwrap()
+        .execute_batch("DROP TABLE run_events;")
+        .unwrap();
+    db.finish_run_or_log(&run.id, "done", None);
+    assert_eq!(db.pending_finish_count(), 1, "失败的终态落库必须入队");
+    assert_ne!(
+        db.get_run(&run.id).unwrap().unwrap().status,
+        "done",
+        "故障未恢复时库里应仍是 pending/running"
+    );
+    db.lock().unwrap().execute_batch(&ddl).unwrap();
+    assert_eq!(db.retry_pending_finishes(), (1, 1));
+    assert_eq!(db.get_run(&run.id).unwrap().unwrap().status, "done");
+    assert_eq!(db.pending_finish_count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **回归护栏**：工具结果已落库时，缺口补写必须为 0（配对完整 = 不需要补占位）。
 ///
 /// 这是 `persist_tool_results` 先落库语义的下游不变式：只要结果行在，

@@ -356,6 +356,17 @@ async fn maintenance_round(state: &SharedState) {
         Ok(n) => tracing::info!(count = n, "周期维护：清理不在活跃任务上的恢复/停止标记"),
         Err(e) => tracing::warn!("周期维护：清理恢复/停止标记失败（下轮重试）: {e:#}"),
     }
+    // 终态落库失败的重试：`finish_run_or_log` 入队，这里重试瞬时 DB 故障；
+    // 否则 run 会停在 running，`idx_runs_one_active` 锁死会话直到下次重启。
+    let (finish_attempted, finish_succeeded) = state.db.retry_pending_finishes();
+    if finish_attempted > 0 {
+        tracing::info!(
+            attempted = finish_attempted,
+            succeeded = finish_succeeded,
+            pending = state.db.pending_finish_count(),
+            "周期维护：终态落库重试"
+        );
+    }
     // 模型目录（models.dev）：按 REFRESH_SECS 判据跳过未过期的轮次，因此实际是
     // 「每小时检查一次、每天真下载一次」。失败只记日志，下一轮维护自然重试；
     // 已有快照在失败时**保留**（见 model_catalog 模块文档）。

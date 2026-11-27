@@ -4,7 +4,7 @@ use super::runs::{
     terminal_event_payload, AnswerReq, InputReq, QueueEditReq, QueueReq, RunEventsQuery,
 };
 use super::*;
-use crate::event::stream_error_payload;
+use crate::event::{stream_error_payload, stream_retryable_error_payload};
 use axum::body::to_bytes;
 use axum::extract::FromRequestParts;
 use axum::extract::Query;
@@ -43,28 +43,46 @@ async fn get_json(app: axum::Router, uri: String) -> (StatusCode, serde_json::Va
     (status, crate::test_support::json_body(resp).await)
 }
 
-/// **回归护栏（前端卡「执行中」）**：SSE 流自终止的三条错误事件必须带
+/// **回归护栏（前端卡「执行中」）**：`run 不存在`的自终止错误事件必须带
 /// `terminal:true`，否则前端 `subscribeRun` 的终态判据
 /// （`type==='done' || type==='cancelled' || terminal===true`）不成立：
 /// EventSource 会把「服务端正常关闭」当作可重连断线而反复重订阅，
 /// 输入框持续显示「Agent 执行中」并保留停止按钮，直到 15 秒心跳兜底。
 ///
-/// 三条来源：run 不存在、查询 run 失败、重放事件失败，均由 `stream_error_payload`
-/// 统一构造。变异验证：去掉该函数里的 `"terminal": true` → 本用例失败。
+/// 变异验证：去掉 `stream_error_payload` 里的 `"terminal": true` → 本用例失败。
 #[test]
 fn 流自终止错误事件带terminal标记() {
-    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
-    for msg in ["任务不存在", "查询任务失败", "读取事件失败"] {
-        let v = parse(&stream_error_payload(msg));
-        assert_eq!(v["type"], "error", "协议层仍是 error 类型: {v}");
-        assert_eq!(
-            v["terminal"], true,
-            "必须带 terminal:true，否则前端不收尾、输入框永久显示执行中: {v}"
-        );
-        assert_eq!(v["status"], "error", "需给出结构化 status 供前端区分: {v}");
-        assert_eq!(v["message"], msg, "必须透传可读原因: {v}");
-        assert_eq!(v["seq"], 0, "无真实事件行 id 时 seq 为 0: {v}");
-    }
+    let v: serde_json::Value = serde_json::from_str(&stream_error_payload("任务不存在")).unwrap();
+    assert_eq!(v["type"], "error", "协议层仍是 error 类型: {v}");
+    assert_eq!(
+        v["terminal"], true,
+        "必须带 terminal:true，否则前端不收尾、输入框永久显示执行中: {v}"
+    );
+    assert_eq!(v["status"], "error", "需给出结构化 status 供前端区分: {v}");
+    assert_eq!(v["message"], "任务不存在", "必须透传可读原因: {v}");
+    assert_eq!(v["seq"], 0, "无真实事件行 id 时 seq 为 0: {v}");
+}
+
+/// **回归护栏（假中断）**：DB 读失败是服务端瞬时故障，**不得**标 `terminal`。
+///
+/// 旧实现把「查询 run 失败 / 重放事件失败 / 轮询时读库失败」也标成 `terminal:true`，
+/// 前端按契约收尾后不再重连，界面永远停在「执行失败」——而后端 run 可能还在跑。
+/// 现在这类帧带 `retryable:true`、不带 `terminal`，前端保持 `status` 不变并重连。
+///
+/// 变异验证：把 `stream_retryable_error_payload` 改成带 `terminal:true` → 本用例失败。
+#[test]
+fn 服务端瞬时读失败事件可重连而不是终态() {
+    let v: serde_json::Value =
+        serde_json::from_str(&stream_retryable_error_payload("读取事件失败")).unwrap();
+    assert_eq!(v["type"], "error", "协议层仍是 error 类型: {v}");
+    assert_eq!(v["retryable"], true, "必须标记可重连: {v}");
+    assert!(
+        v.get("terminal").is_none(),
+        "不得带 terminal，否则前端停止重连、把瞬时故障说成任务终态: {v}"
+    );
+    assert_eq!(v["status"], "error", "需给出结构化 status: {v}");
+    assert_eq!(v["message"], "读取事件失败", "必须透传可读原因: {v}");
+    assert_eq!(v["seq"], 0, "无真实事件行 id 时 seq 为 0: {v}");
 }
 
 /// 回归护栏：新建工作区目录名为 `YYYYMMDD-<六位随机字符>`，且**每次点击都不复用**。
@@ -348,33 +366,33 @@ fn 终态事件不得把读库失败或查无此run复述成任务已结束() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 回归护栏：**读库失败时必须就地收尾**，不得让 SSE 的轮询循环永久空转。
+/// 回归护栏：SSE 三态判据必须把「读库失败」与「终态」分开。
 ///
-/// 旧判据 `get_run(..).ok().flatten().is_some_and(is_terminal)` 把三种处境压成同一个 `false`：
-/// ① 还在跑（应继续轮询）② 查无此 run ③ **读不到库**（连接锁中毒 / 磁盘 IO 错）。
-/// 后两种会让下面那个 `loop { … sleep(300ms) }` **永不退出**：一条请求就永久占用一个后台
-/// task 与一条 SSE 连接，客户端只看到一行挂着的「执行中」，而服务端不会报任何错。
+/// 旧判据 `get_run(..).ok().flatten().is_some_and(is_terminal)` 把三种处境压成同一个
+/// `false`，轮询循环永不退出；后来改成「读失败也当终态」解决了空转，却让前端把服务端
+/// 瞬时故障当成任务终态、停止重连（假中断）。现在三态：
+/// ① 还在跑 → `Active`（继续轮询）② 查无此 run → `Terminal` ③ 读不到库 → `ReadFailed`
+/// （发可重连错误，结束本条流；客户端会退避重连）。
 ///
-/// 三态口径：终态 → 收尾；仍活跃 → 继续；读失败 → 当作终态收尾（理由如实说明）。
-///
-/// 反向对照：把 `sse_stream_should_end` 改回 `get_run(..).ok().flatten().is_some_and(..)`，
-/// 「读库失败」那条断言立刻变红（而且后面取响应体的 `timeout` 会超时——这正是生产的症状）。
+/// 反向对照：把 `sse_end_state` 的 `Err` 分支改回 `Terminal` → 第 ③ 条断言红。
 #[tokio::test]
-async fn 读库失败时SSE必须收尾而不是永久空转() {
+async fn 读库失败时SSE发可重连错误而不是伪造终态() {
     let (state, dir) = crate::test_support::state("sse-db-fail");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
     let run = db.create_run(&sid, "跑着", None).unwrap();
     db.update_run_status(&run.id, "running").unwrap();
 
-    // ① 健康库 + 活跃 run：**不得**收尾（仍应继续轮询）
-    assert!(
-        !runs::sse_stream_should_end(&state, &run.id),
+    // ① 健康库 + 活跃 run：继续轮询
+    assert_eq!(
+        runs::sse_end_state(&state, &run.id),
+        runs::SseEnd::Active,
         "活跃 run 不得被当成终态：那会让正在跑的任务 SSE 立即断开"
     );
-    // ② 健康库 + 查无此 run：应收尾（无从推进）
-    assert!(
-        runs::sse_stream_should_end(&state, "no-such-run"),
+    // ② 健康库 + 查无此 run：收尾（无从推进）
+    assert_eq!(
+        runs::sse_end_state(&state, "no-such-run"),
+        runs::SseEnd::Terminal,
         "查无此 run 应收尾，否则同样空转"
     );
 
@@ -386,9 +404,10 @@ async fn 读库失败时SSE必须收尾而不是永久空转() {
     })
     .join();
     assert!(db.get_run(&run.id).is_err(), "故障注入未生效：读库仍成功");
-    assert!(
-        runs::sse_stream_should_end(&state, &run.id),
-        "读库失败必须当终态收尾：否则轮询循环永不退出，单条请求就永久占一个后台 task"
+    assert_eq!(
+        runs::sse_end_state(&state, &run.id),
+        runs::SseEnd::ReadFailed,
+        "读库失败必须发可重连错误，而不是伪造任务终态"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
