@@ -7,7 +7,7 @@ alwaysApply: true
 
 四档生效方式（`alwaysApply` > `globs` > `description` > 都没有）、三层来源与同名覆盖、
 以及 `globs` 只匹配「本会话内工具读写过的文件」——事实在 `coder-config-facts.md`，
-实现以 `rules/mod.rs` 为准。
+实际收集到什么看 `GET /api/rules?cwd=<路径>`。
 
 剩下这个问题靠查表答不了：**面对一条新要求，该写在哪**。
 

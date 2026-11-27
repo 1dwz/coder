@@ -5,7 +5,7 @@ alwaysApply: true
 ---
 # 记忆怎么写
 
-键名、来源层、条数上限这些**事实**住 `coder-config-facts.md`，具体数值以 `memory.rs` 为准。
+键名、来源层、条数上限这些**事实**住 `coder-config-facts.md`，这里不重复。
 
 本文件只讲那份速查表里没有的判断：**什么该记、怎么写、怎么不把库撑爆**。
 

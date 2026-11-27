@@ -73,7 +73,7 @@ frontmatter 只认 4 个字段，按顺序**短路**判定：
 - **正文永不进 system**：提示词里只有索引行；正文必须 `read_file` 读。
 - frontmatter 白名单只有三个键（其余**静默忽略**，要加字段得先改解析器）：
   `name`（缺省=文件名去后缀）、`description`（缺省=正文首行，**不剥 markdown**）、
-  `summary`（缺省=首段跳过标题）。具体字符上限以 `memory.rs` 为准。
+  `summary`（缺省=首段跳过标题）。具体字符上限以宿主的记忆实现为准。
 - 条数上限 `MAX_MEMORY_ITEMS`（当前 60，两层合计）。超限按「层优先级 + mtime」评分
   **静默剔除**，无告警。逼近上限先合并同主题文件。
 
@@ -91,7 +91,7 @@ frontmatter 只认 4 个字段，按顺序**短路**判定：
 | `system.md`（项目或预设）、`append_system.md`、`AGENTS.md`、`.coder/rules/`、记忆文件 | 下一个任务 |
 | `.coder/mcp.json` / 全局 `mcp.json` | 指纹周期任务自动重载，或 `POST /api/mcp/reload` |
 | 设置项（`settings` 表，含模型列表） | 下一个任务（端口类需重启） |
-| 宿主规则 / `prompt_builtin.rs` 等 Rust 常量 | 改源码并重新构建部署 |
+| 宿主自带的提示词与规则 | 改它们就是改版本，需重新构建部署 |
 
 预览与真实运行同源：`GET /api/prompt?cwd=<路径>` 返回的 system 就是这一轮会发出去的那份
 （响应里的 `role_source` 恒为字符串，空串 = 内置角色）。
