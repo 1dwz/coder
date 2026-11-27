@@ -6,7 +6,7 @@ use super::*;
 /// `coder-config-facts.md`，随后操作者把那份速查与模型列表页删掉了（规则/记忆上限这类读数
 /// 不再进提示词）。现在事实分散在几份 alwaysApply 规则里，判据跟着剩下的文本走。
 const CONFIG_FACTS: &str = concat!(
-    include_str!("../../../common/build-in-rules/coder-where-rules-live.md"),
+    include_str!("../../../common/build-in-rules/coder-rules-architecture.md"),
     "\n",
     include_str!("../../../common/build-in-rules/coder-memory-authoring.md"),
 );
@@ -143,7 +143,7 @@ fn 身份段不含段头引用() {
 ///
 /// # 载体：注入规则（`build-in-rules/coder-*.md`）
 ///
-/// 「东西在哪」的说明住注入规则里（`coder-where-rules-live.md` 的路径表 +
+/// 「东西在哪」的说明住注入规则里（`coder-rules-architecture.md` 的路径表 +
 /// `coder-memory-authoring.md` 的记忆位置）。反向对照：把 `.coder\memory` 改成
 /// `.Pi/memory`，本用例即红。
 #[test]
