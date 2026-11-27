@@ -1,10 +1,15 @@
 use super::*;
 
-/// 配置事实的载体：宿主规则 `coder-config-facts.md`。
+/// 注入规则的载体：宿主规则目录里剩下的那几份（`build-in-rules/coder-*.md`）。
 ///
-/// 2026-11 内置技能整族删除（`builtin_skills::BODY` → 本文件）：事实从 `use_skill` 按需加载的
-/// 技能正文搬到按 `description` 触发的宿主规则，**判据一条没改**——漂移风险跟载体搬家无关。
-const CONFIG_FACTS: &str = include_str!("../../../common/build-in-rules/coder-config-facts.md");
+/// 2026-11 的沿革：事实先住内置技能正文（`builtin_skills::BODY`），技能删除后搬到按需的
+/// `coder-config-facts.md`，随后操作者把那份速查与模型列表页删掉了（规则/记忆上限这类读数
+/// 不再进提示词）。现在事实分散在几份 alwaysApply 规则里，判据跟着剩下的文本走。
+const CONFIG_FACTS: &str = concat!(
+    include_str!("../../../common/build-in-rules/coder-where-rules-live.md"),
+    "\n",
+    include_str!("../../../common/build-in-rules/coder-memory-authoring.md"),
+);
 
 /// 常量清单：改文案时这张表就是「哪些正文随版本发布」的唯一出处。
 ///
@@ -134,24 +139,21 @@ fn 身份段不含段头引用() {
     );
 }
 
-/// 载体与路径必须是本仓真实的：写着不存在的目录，模型就会照它去创建。
+/// 载体与路径必须是真实的：写着不存在的目录，模型就会照它去创建。
 ///
-/// # 载体：宿主规则 `coder-config-facts.md`
+/// # 载体：注入规则（`build-in-rules/coder-*.md`）
 ///
-/// 「东西在哪」的说明住宿主规则 `crates/common/build-in-rules/coder-config-facts.md`
-/// （按 `description` 触发，模型按需 `read_file`）。2026-11 内置技能整族删除后，
-/// 事实从技能正文搬到这份规则里，**判据一条没改**——漂移风险跟载体搬家无关。
-///
-/// 反向对照：把规则里的 `.coder/memory/` 改成 `.Pi/memory/`，本用例即红。
+/// 「东西在哪」的说明住注入规则里（`coder-where-rules-live.md` 的路径表 +
+/// `coder-memory-authoring.md` 的记忆位置）。反向对照：把 `.coder\memory` 改成
+/// `.Pi/memory`，本用例即红。
 #[test]
 fn 契约引用的载体与仓库实况一致() {
     let body = CONFIG_FACTS;
     for needle in [
-        "`<cwd>/.coder/system.md`",
-        "`<cwd>/.coder/memory/`",
-        "`<数据目录>/memory/`",
-        "`<cwd>/AGENTS.md`",
-        "`<cwd>/.coder/rules/*.md`",
+        "<工作区>\\.coder\\rules\\*.md",
+        "<工作区>\\AGENTS.md",
+        "<数据目录>\\rules\\coder-*.md",
+        "%APPDATA%\\coder\\memory\\*.md",
     ] {
         assert!(
             body.contains(needle),
@@ -223,145 +225,53 @@ fn 记忆元数据事实与解析器一致() {
          这道门禁已变成假绿"
     );
 
-    // ① 解析器读的每个键，事实里都要点名，否则模型不知道能写它。
+    // ① 解析器读的每个键，文档里都要点名，否则模型不知道能写它。
     let missing: Vec<&&str> = parsed
         .iter()
-        .filter(|k| !facts.contains(&format!("`{k}`")))
+        .filter(|k| !facts.contains(&format!("`{k}`")) && !facts.contains(&format!("{k}:")))
         .collect();
     assert!(
         missing.is_empty(),
-        "这些键解析器会读、但内置技能正文里没写（模型不知道能写它们）：{missing:?}"
+        "这些键解析器会读、但注入规则里没写（模型不知道能写它们）：{missing:?}"
     );
 
-    // ② 事实里点名的键，解析器必须真的读——否则就是「写了进黑洞」的指导。
+    // ② 文档里点名的键，解析器必须真的读——否则就是「写了进黑洞」的指导。
     //
-    //    只收**紧跟白名单标题行之后的几行**（现版是三键一张缩进列表）。
-    //    `TAKE` 取 8：三键清单本身占 1 标题 + 3 项，后面还有一行「上限」说明；
-    //    多取的几行靠下面的 `is_key`（小写标识符）过滤掉，`MAX_MEMORY_ITEMS` 这类常量名不进集合。
-    let lines: Vec<&str> = facts.lines().collect();
-    let head = lines
-        .iter()
-        .position(|l| l.contains("三个键") || l.contains("解析白名单") || l.contains("写成什么"))
-        .expect("内置技能正文里找不到记忆 frontmatter 白名单标题——文案被改写，判据已失联");
-    let block: String = lines
-        .iter()
-        .skip(head + 1)
-        .take(8)
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !block.is_empty(),
-        "白名单标题行后没有内容——键名清单没了，模型不知道能写哪些键"
-    );
-    // **全小写**才算键：常量名（`MAX_MEMORY_ITEMS`）也是合法标识符，
-    // 只按「像标识符」过滤会把它当成一个键收进来，于是判据对着它假红（实测）。
+    //    扫描面是**行首 `key:`** 的写法（frontmatter 模板块本身就是这种形状）。
+    //    只认全小写标识符：常量名（`MAX_MEMORY_ITEMS`）也是合法标识符，
+    //    不区分就会把它当成一个键收进来，于是判据对着它假红（实测）。
     let is_key = |s: &str| {
         !s.is_empty()
             && s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
             && s.chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
     };
-    let claimed: Vec<&str> = block
-        .split('`')
-        .skip(1)
-        .step_by(2) // 奇数段 = 反引号内的内容
-        .filter(|s| is_key(s))
+    let claimed: Vec<String> = facts
+        .lines()
+        .filter_map(|l| {
+            let (k, _) = l.split_once(':')?;
+            let k = k.trim();
+            is_key(k).then(|| k.to_string())
+        })
         .collect();
     assert!(
         !claimed.is_empty(),
-        "没从事实那一块里认出任何键名——文案被改写，判据已失联"
+        "没从注入规则里认出任何 `key:` 形式的记忆键——文案被改写，判据已失联"
     );
-    let bogus: Vec<&&str> = claimed.iter().filter(|k| !parsed.contains(k)).collect();
+    let bogus: Vec<&String> = claimed
+        .iter()
+        .filter(|k| !parsed.contains(&k.as_str()))
+        .collect();
     assert!(
         bogus.is_empty(),
         "文档里写了这些记忆键，但解析器不读它们（写进去等于被静默忽略）：{bogus:?}"
     );
 }
 
-/// 机制事实里写的**记忆条数上限**必须与 `memory.rs` 的常量逐字一致。
-///
-/// 为什么需要：这一句是模型判断「还能不能新增一条」的唯一依据，而它描述的是一
-/// 个代码事实（`MAX_MEMORY_ITEMS`）。两者分开改没有任何编译器会报错，症状是
-/// 「事实说 60，代码其实 80」——模型据此提前合并，或反过来照写导致静默驱逐。
-///
-/// 载体是宿主规则 `coder-config-facts.md`。它跟着机制事实一起搬过两次，
-/// 但「上限多少」这个读数始终只有它一份——判据不变，只是换了读的地方。
-///
-/// 判据是**数出来的**：从 `memory.rs` 源码里抽 `MAX_MEMORY_ITEMS: usize = N;` 的 N，
-/// 再要求事实里出现同一个数字。反向对照：把常量改成 61 而事实仍写 60，本用例即红。
-#[test]
-fn 记忆条数上限事实与常量一致() {
-    let facts = CONFIG_FACTS;
-    let src = include_str!("../memory.rs");
-    let marker = "pub const MAX_MEMORY_ITEMS: usize =";
-    let start = src
-        .find(marker)
-        .expect("memory.rs 里找不到 MAX_MEMORY_ITEMS——常量名漂移，判据已失联");
-    let rest = &src[start + marker.len()..];
-    let digits: String = rest
-        .chars()
-        .skip_while(|c| c.is_whitespace())
-        .take_while(char::is_ascii_digit)
-        .collect();
-    assert!(
-        !digits.is_empty(),
-        "MAX_MEMORY_ITEMS 后面没解析到数字，判据已失联"
-    );
-
-    let line = facts
-        .lines()
-        .find(|l| l.contains("MAX_MEMORY_ITEMS"))
-        .expect("文档里没有提 MAX_MEMORY_ITEMS 的那条——文案被删掉了，判据已失联");
-    assert!(
-        line.contains(&digits),
-        "事实里写的条数上限与常量不一致：常量是 {digits}，事实那一行是「{line}」"
-    );
-    // 「静默丢弃」这条要求在**紧接着的几行**里找，不钉同一行：文案排版会换行，而判据
-    // 要守的是「说过这件事」，不是「挤在多少字符以内」。钉死一行会让一次纯排版调整
-    // 变成假红（2026-11 实测踩到）。
-    let para_start = facts
-        .lines()
-        .position(|l| l.contains("MAX_MEMORY_ITEMS"))
-        .unwrap_or(0);
-    let para: String = facts
-        .lines()
-        .skip(para_start)
-        .take(3)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        para.contains("静默") || para.contains("丢弃"),
-        "事实必须写明超限是**静默丢弃**（不写的话模型会以为超限会报错）：{para}"
-    );
-}
-
-/// 工程事实里提到的 MCP 工具前缀与「按需连接」工具名必须在本仓真实存在。
-///
-/// 判据同样是数出来的：前缀取自 `mcp::TOOL_PREFIX`，工具名取自 `mcp_reconnect`
-/// 的工具定义。反向对照：把事实里的 `mcp_reconnect` 改成别的名字，本用例即红
-/// ——那句指导会指向一个模型调不出来的工具（「提示词叫他调、tools 里却没有」）。
-///
-/// **判据用「反引号包住的完整词」而不是 `contains(名字)`**：实测 `contains` 在
-/// 名字后多写一个后缀（`mcp_reconnect_now`）时**仍然通过**——那就是一次假绿，
-/// 而假绿会让人以为这句指导是可信的。所以这里要求事实里出现 `` `名字` `` 的整段。
-#[test]
-fn 检索入口事实与工具定义一致() {
-    let prefix = crate::mcp::TOOL_PREFIX;
-    let reconnect = crate::tools::mcp_reconnect::mcp_reconnect_tool_def_def().name;
-    let quoted = |s: &str| format!("`{s}`");
-    assert!(
-        CONFIG_FACTS.contains(&quoted(prefix)) || CONFIG_FACTS.contains(prefix),
-        "事实里没提 MCP 工具前缀 `{prefix}`——模型无从判断哪些工具来自 MCP"
-    );
-    assert!(
-        CONFIG_FACTS.contains(&quoted(&reconnect)),
-        "事实里没有以反引号包住的 `{reconnect}`——写成一个更长的词（例如加后缀）时，\
-         模型照抄的会是那个不存在的工具名。原文里找的是 {}",
-        quoted(&reconnect)
-    );
-    assert!(
-        CONFIG_FACTS.contains("eager"),
-        "事实必须点明哪个 server 是 eager（启动即连）——否则「工具在哪」无从判断"
-    );
-}
+// 2026-11 删掉的两道护栏：`记忆条数上限事实与常量一致` 与 `检索入口事实与工具定义一致`。
+//
+// 它们守的是「注入规则里写的读数 / 工具名与代码一致」。操作者把那份配置事实页
+// （`coder-config-facts.md`，含记忆条数上限与 MCP 命名空间）连同模型列表页一并删掉了，
+// 这两条事实不再出现在任何注入文本里——没有载体就没有可比的第二份，硬留会变成
+// 「对着不存在的段落判红」的假红。**读数本身仍以代码为准**（`memory.rs::MAX_MEMORY_ITEMS`）。
+// 将来若把这类事实重新写进注入规则，这两道判据要跟着一起回来。

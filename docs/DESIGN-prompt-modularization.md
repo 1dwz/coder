@@ -56,7 +56,7 @@
   `{{ role }} / {{ instructions }} / {{ mechanism_facts }} / {{ rules }} / {{ memory }} / {{ env }}`。
 - `prompt_render::render` 失败时退回 `fallback_join`（固定拼接，形态必须与模板一致）。
 - 工程事实**已经**下沉过一次：内置技能正文（`coder-update-config`，落盘到
-  `<数据目录>/skills/`；2026-11 技能整族删除，同一份正文改住宿主规则 `coder-config-facts.md`），
+  `<数据目录>/skills/`；2026-11 技能整族删除，配置事实后来也不再写进提示词），
   这是本方案要扩大执行范围的**先例**。
 - `crates/app/build.rs` 已经把 `git ls-files` 的每个已跟踪文件都发了 `rerun-if-changed`，
   所以内嵌 docs 的失效判据**不需要新增机制**，只需把内嵌点放进 `crates/app`。

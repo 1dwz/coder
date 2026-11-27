@@ -223,7 +223,7 @@ description: 要改 / 读 .coder/rules 下的规则、判断一条规则为什�
 
 另四份（`coder-ANSWER-STYLE.md` / `coder-MODULE-FRONTEND.md` / `coder-MODULE-BACKEND.md` /
 `coder-DOMAIN-GIT.md`）只出现在设计里，**落地时没有建**：它们的内容与内置技能
-`coder-update-config`（已删除配置事实现住宿主规则 `coder-config-facts.md`）、与 `AGENTS.md` 逐字重复，`instructionDedup` 当场判红。
+`coder-update-config`（已删除；那些事实现在以代码为准）、与 `AGENTS.md` 逐字重复，`instructionDedup` 当场判红。
 **十份是设计值，六份是落地值**——别照旧表把它们补回来。
 
 ---

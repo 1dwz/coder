@@ -391,7 +391,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 ```
 
 早先的两个变量已先后下沉，**不要再按旧名去找**：`engineering_facts`（路径 / 端口 / 库名 / 编码口径）
-进了宿主规则 `coder-config-facts.md`；`mechanism_facts`（规则与记忆怎么工作）先是下沉成文档，
+进了注入规则（`crates/common/build-in-rules/coder-*.md`）；`mechanism_facts`（规则与记忆怎么工作）先是下沉成文档，
 **2026-11-26 起并入规则系统**——源在 `crates/common/build-in-rules/`，启动释放到
 `<数据目录>/rules/coder-*.md`，与其它规则一样只列一行介绍、正文按需 `read_file`。
 `<index>` 标签随之删除，**不要按旧名去找那一段**。
@@ -428,7 +428,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 | 常量 | 用途 |
 | --- | --- |
 | `DEFAULT_ROLE` | 主 agent 的身份（项目可只替换这一段） |
-| `crates/common/build-in-rules/coder-config-facts.md` | 工程事实（路径 / 端口 / 库名 / 编码口径 / 工具生态）。**不在 system 里**——按 `description` 触发，正文按需 `read_file` |
+| `crates/common/build-in-rules/coder-*.md` | 注入规则（行为条款 + 本机真实边界）。它们随规则档位进上下文——现阶段全是 `alwaysApply: true`，即每轮整段注入 |
 | `SYSTEM_TEMPLATE` | 把五个标签编排成 system 的 minijinja 模板 |
 
 \* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。
@@ -468,7 +468,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
   （那两条守的是「静默丢东西」，不是字节数）。
 - **身份与规则层分家**：`DEFAULT_ROLE` 只写「我是谁」；行为要求一律进 `AGENTS.md` / `.coder/rules/`
   （`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除）。
-  客观事实（路径 / 端口 / 库名 / 编码口径）只进 `coder-config-facts.md`，与行为要求不同层；
+  客观事实（路径 / 端口 / 库名 / 编码口径）以代码与实测为准，不写进提示词；
   其中**规则与记忆这两套机制怎么用**另住 `<数据目录>/docs/coder-MECHANISM-*.md`（见 §1.4.1）。
   跨工具**调用形状**住在工作区规则 `.coder/rules/工具调用纪律.md`——它随项目走，
   不是每个 agent 都必须一样。
@@ -921,7 +921,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    **项目文件压过预设**：工作区那份更具体，它存在时预设不再提供角色——
    但预设的 `skills/` 仍会加载（两者不是同一件事）。
 3. **没有档位（tier）这一维**：内置行为契约已于 2026-11-20 整段删除，没有任何内置正文会被
-   无条件注入。想要「更轻」就把身份本身写轻（那是 `role` 的事，见 `coder-config-facts.md`）。
+   无条件注入。想要「更轻」就把身份本身写轻（那是 `role` 的事，读数类事实以代码为准）。
 4. 角色文件与追加文件都是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
    与内置模板用同一套变量（但片段渲染失败时按原文保留，不拖垮整个 system）。
 5. `.coder/append_system.md` 存在且非空 → 渲染后作为**最后一个非空段**追加。

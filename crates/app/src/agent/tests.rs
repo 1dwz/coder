@@ -4466,21 +4466,22 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
         !got.contains("<instructions>"),
         "`<instructions>` 标签已删除，不得再出现在 system 里: {got}"
     );
-    // 宿主规则里只有 `coder-config-facts.md` / `coder-model-list.md` 是 `description` 档：
-    // 它们的**介绍行必须在 `<rules>` 里**（否则模型不知道有这两份可读），正文不注入。
-    // 其余几份是 `alwaysApply: true`，正文整段就在 `<rules>` 里。
+    // 宿主规则全部是 `alwaysApply: true`：正文整段就在 `<rules>` 里，没有「只在清单里」的那类。
     assert!(
-        got.contains("## 宿主自带规则") && got.contains("coder-config-facts.md"),
-        "按需宿主规则的介绍行没进 `<rules>` 清单——模型不知道它能读: {got}"
-    );
-    assert!(
-        !got.contains("## 1. 路径与端口"),
-        "按需宿主规则的正文不该每轮注入: {got}"
+        got.contains("## 宿主自带规则"),
+        "宿主规则的来源说明没进 `<rules>`：{got}"
     );
     assert!(
         got.contains("结论交给用户只有一个出口"),
         "alwaysApply 宿主规则的正文必须每轮注入: {got}"
     );
+    // 已删的旧规则名不得再出现在清单里（不然模型会去 `read_file` 一个不存在的文件）。
+    for gone in ["coder-config-facts", "coder-model-list", "coder-INDEX"] {
+        assert!(
+            !got.contains(gone),
+            "清单里残留了已删除的规则 {gone}: {got}"
+        );
+    }
     // ③ 追加段在最后
     assert!(got.contains("APPEND_MARKER"), "{got}");
     assert!(

@@ -1,7 +1,7 @@
 # 工作区约定（coder）
 
-> 客观事实**以 `crates/common/build-in-rules/coder-config-facts.md` 为准**（宿主规则，
-> 按 `description` 触发、正文按需 `read_file`）。行为要求只能住本文件与 `.coder/rules/`。
+> 客观事实以代码与实测为准；宿主侧的路径 / 端口这类事实住注入规则
+> （`crates/common/build-in-rules/coder-*.md`）。行为要求只能住本文件与 `.coder/rules/`。
 > 本文件只写**本工作区特有**的路径、命令与门槛；不要把同一句要求抄两份——抄两份就会改一处漏一处。
 
 ## 核心规则：服务器权威

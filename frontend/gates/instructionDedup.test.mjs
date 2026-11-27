@@ -55,7 +55,8 @@ const builtinSrc = read('crates/app/src/prompt_builtin.rs')
 const BUILTIN_CONSTS = [
   ['DEFAULT_ROLE', 'prompt_builtin::DEFAULT_ROLE（身份）'],
   // 2026-11-20: `DEFAULT_INSTRUCTIONS` 已随 `<instructions>` 整段删除，不在此表。
-  // 2026-11 内置技能整族删除（`builtin_skills::BODY` → 宿主规则 `coder-config-facts.md`）：
+  // 2026-11 内置技能整族删除（`builtin_skills::BODY`）；随后操作者把配置事实页也删了：
+  // 事实现在只住代码与实测，注入规则里不再有这类正文，因此这里也不再有对应常量。
   // 事实不再是一份内置常量，而是 `build-in-rules/` 下的普通规则，**已被下面的
   // `HOST_RULE_FILES` 动态收集**——再单列一行会让同一份正文被比两遍。
 ]
@@ -174,7 +175,7 @@ function assertNoDup(pairA, pairB) {
       `同一句行为要求只能住一处：单工具专属规则 → 该工具 description；` +
       `行为要求 → \`AGENTS.md\` / \`.coder/rules/\`（内置契约已于 2026-11-20 删除）；` +
       `全局行为契约 → \`crates/common/build-in-rules/coder-*.md\`；` +
-      `客观事实 → \`coder-config-facts.md\`。删掉重复的那份。`,
+      `客观事实 → 代码与实测（读数不写进提示词）。删掉重复的那份。`,
   )
 }
 

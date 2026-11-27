@@ -1,4 +1,4 @@
-//! `rules::host` 的判定口径测试：前缀划界 / 覆盖幂等 / 清理旧文件 / 规则系统按普通规则载入。
+//! `rules::host` 的判定口径测试：前缀划界 / 先删后写 / 用户文件不受影响 / 规则系统按普通规则载入。
 //!
 //! 这一组都**不碰**真实数据目录：`pin_data_dir_at` 把 `CODER_DATA_DIR` 指向临时目录，
 //! 而 `rules_dir()` 是 `data_dir()/rules`——于是测试里释放的规则不会漏到用户机器上。
@@ -12,7 +12,7 @@ use crate::test_support::fresh_temp_dir;
 
 /// 释放：`coder-*` 落盘、**用户规则一个字节都不动**、返回值是写出的文件名。
 ///
-/// 反向对照：把 [`sweep_stale`] 里的 `!is_host_rule(&name)` 条件去掉（无差别删），
+/// 反向对照：把 [`clear_host_rules`] 里的 `is_host_rule` 条件去掉（无差别删），
 /// 本用例的「用户规则仍在」断言即红——那是把用户资产当垃圾清的缺陷。
 #[test]
 fn 释放只覆盖宿主规则且不动用户规则() {
@@ -29,7 +29,7 @@ fn 释放只覆盖宿主规则且不动用户规则() {
 
     let written = release().expect("释放应成功");
     assert!(
-        written.iter().any(|n| n == "coder-config-facts.md"),
+        written.iter().any(|n| n == "coder-delivery-and-tools.md"),
         "{written:?}"
     );
     assert!(
@@ -38,7 +38,7 @@ fn 释放只覆盖宿主规则且不动用户规则() {
     );
 
     // 宿主规则真的落盘，且首部是 frontmatter（与普通规则同一形态）
-    let idx = std::fs::read_to_string(dir.join("coder-config-facts.md")).unwrap();
+    let idx = std::fs::read_to_string(dir.join("coder-delivery-and-tools.md")).unwrap();
     assert!(idx.starts_with("---"), "首部必须是 frontmatter: {idx}");
     assert!(
         idx.contains("description:"),
@@ -63,7 +63,7 @@ fn 重复释放覆盖宿主规则() {
     let _pin = crate::test_support::pin_data_dir_at(&data);
     release().unwrap();
 
-    let path = crate::paths::rules_dir().join("coder-config-facts.md");
+    let path = crate::paths::rules_dir().join("coder-delivery-and-tools.md");
     std::fs::write(&path, "---\ndescription: 被改坏了\n---\n旧内容\n").unwrap();
     release().unwrap();
 
@@ -76,7 +76,9 @@ fn 重复释放覆盖宿主规则() {
 
 /// 内嵌清单里已删的旧 `coder-*` 要被清掉；不带前缀的文件绝不删。
 ///
-/// 反向对照：去掉 `is_host_rule` 判断 → `stale-user.md` 被删 → 本用例红。
+/// 启动同步是**先删后写**：即使这份旧文件还在内嵌清单里，也会先被删再按新内容写回。
+/// 反向对照：去掉 `clear_host_rules` 调用 → `coder-已废弃.md` 仍在 → 本用例红；
+/// 去掉 `is_host_rule` 判断 → `stale-user.md` 被删 → 本用例也红。
 #[test]
 fn 清理只针对宿主前缀() {
     let data = fresh_temp_dir("host-rules-sweep");
@@ -98,7 +100,7 @@ fn 清理只针对宿主前缀() {
 /// 前缀判据**只**看 `coder-`（大小写敏感、不看目录）。
 #[test]
 fn 前缀判据只看coder前缀() {
-    assert!(is_host_rule("coder-config-facts.md"));
+    assert!(is_host_rule("coder-delivery-and-tools.md"));
     assert!(!is_host_rule("my-coder-note.md"), "前缀在中间不算");
     assert!(!is_host_rule("CODER-CONFIG.md"), "大小写敏感");
     assert!(!is_host_rule("coderX.md"), "必须带连字符");
@@ -108,13 +110,13 @@ fn 前缀判据只看coder前缀() {
 ///
 /// 两条断言各守一半：
 ///
-/// - **条数**（`written.len() >= 5`）：`common` 的 `#[folder = "build-in-rules"]` 是
+/// - **条数**（`written.len() >= 4`）：`common` 的 `#[folder = "build-in-rules"]` 是
 ///   **编译期内嵌**——新增一份 md 不会触发 `common` 重编，旧 rlib 里只有旧清单，于是落盘
 ///   少几份，而现象是「宿主说明凭空消失」。反向对照：新增一份 md 后只跑 `cargo test -p app`
 ///   （不重编 common）→ 本断言红并点名实际条数。
 /// - **description**（逐份解析）：内嵌目录里混进一份没写 frontmatter、或写了但 `description`
 ///   为空的文件，那份说明就既不在 system 里、也不在介绍行里——**静默消失**，而落盘与清理
-///   都一切正常。反向对照：删掉 `build-in-rules/任务推进.md` 首部的 `description` → 本断言
+///   都一切正常。反向对照：删掉任一份 `build-in-rules/*.md` 首部的 `description` → 本断言
 ///   红并点名该文件。
 #[test]
 fn 释放出的每份宿主规则都有description() {
@@ -122,7 +124,7 @@ fn 释放出的每份宿主规则都有description() {
     let _pin = crate::test_support::pin_data_dir_at(&data);
     let written = release().unwrap();
     assert!(
-        written.len() >= 5,
+        written.len() >= 4,
         "只释放出 {} 份宿主规则（{}）——`common` 的内嵌清单是编译期快照，\
          新增 md 后必须重编它（`touch crates/common/src/lib.rs` 或 `cargo test --workspace`）",
         written.len(),
@@ -148,7 +150,7 @@ fn 释放出的每份宿主规则都有description() {
     );
     // 落盘的文件名与规则名一致（`name` 缺省取文件名去扩展名）
     assert!(
-        dir.join("coder-config-facts.md").is_file(),
+        dir.join("coder-delivery-and-tools.md").is_file(),
         "配置事实速查必须落盘（{}）",
         dir.display()
     );
