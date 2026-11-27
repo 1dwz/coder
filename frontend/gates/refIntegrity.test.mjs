@@ -1017,6 +1017,54 @@ register('⑪ 已删除子系统的符号不得出现在「当前状态」描述
   )
 })
 
+// ---------------------------------------------------------------------------
+// 记忆 / 文档的 Markdown 结构本身
+//
+// 为什么需要（2026-11 实测事故）：一次「改一句」的编辑把 `.coder/memory/前端展示.md`
+// 整份重写成**隔行空行**（105 行 → 210 行，128 行是空行）——frontmatter 里夹空行、
+// 表格被拆成「每行一个段落」（`|---|---|` 单独成段），Markdown 从此不再渲染那张表，
+// 而 `git blame` 也失去意义。它不报错、不影响任何功能用例，所以只能靠结构判据抓。
+//
+// 判据只取**两种不可能是有意的形态**（不猜「空行多不多」——列表之间夹空行是合法的）：
+//   ① frontmatter（文件开头的 `---` … `---`）内部不得有空行；
+//   ② 表格分隔行（`|---|` / `| --- | --- |`）上一行不得为空行——空行意味着表格被拆开。
+// ---------------------------------------------------------------------------
+
+register('记忆与 docs 的 Markdown 结构不得被打散（frontmatter / 表格不得夹空行）', () => {
+  const bad = []
+  for (const f of [...MEM_FILES, ...DOC_FILES]) {
+    const lines = readFileSync(path.join(ROOT, f), 'utf8').split(/\r?\n/)
+    // ① frontmatter：首行 `---`，下一个 `---` 收尾。
+    if (lines[0]?.trim() === '---') {
+      const end = lines.findIndex((l, i) => i > 0 && l.trim() === '---')
+      if (end > 0) {
+        for (let i = 1; i < end; i += 1) {
+          if (lines[i].trim() === '') {
+            bad.push(`${f}:${i + 1} frontmatter 里夹了空行（整块 frontmatter 会失效）`)
+            break
+          }
+        }
+      }
+    }
+    // ② 表格分隔行必须紧跟表头行。
+    lines.forEach((line, idx) => {
+      if (!/^\s*\|[\s:|-]+\|\s*$/.test(line)) return
+      if (!line.includes('-')) return
+      const prev = lines[idx - 1]
+      if (prev === undefined || prev.trim() === '') {
+        bad.push(`${f}:${idx + 1} 表格分隔行 ${line.trim()} 与表头之间夹了空行——表格不会被渲染`)
+      }
+    })
+  }
+  assert.deepEqual(
+    bad,
+    [],
+    'Markdown 结构被打散（夹空行让 frontmatter / 表格失效）。\n' +
+      '修法：还原成连续的行，不要整份重写；只需要改的那一行做精确替换。\n  ' +
+      bad.join('\n  '),
+  )
+})
+
 await runCases(cases)
 
 // 实测记录（2026-10-18，勿重复调查）：
