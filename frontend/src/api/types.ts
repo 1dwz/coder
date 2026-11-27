@@ -804,6 +804,12 @@ export type TerminalEvent = {
   message?: string
   text?: string
   error?: string
+  /**
+   * 服务端声明的「收到它就不该再重连」（`event.rs::stream_error_payload` /
+   * `terminal_payload` 都写 `terminal:true`）。`isTerminalEvent` 必须认它，
+   * 否则自终止错误帧会被当成可重连断线。
+   */
+  terminal?: boolean
 }
 
 /**

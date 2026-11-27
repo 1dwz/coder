@@ -3,6 +3,19 @@
 //! 同一类型的 `impl Db` 可以分散在多个文件里，本文件只放它这一段职责的方法。
 
 use super::*;
+
+/// 进程重启恢复的计数键前缀（值为 JSON `{attempt, progress}`；旧库是纯整数字符串）。
+///
+/// 键只在 run **活跃**期间有意义：`finish_run` 在同一终态事务里删掉它，
+/// 周期维护另有兜底清扫（见 [`Db::prune_run_control_keys`]）。
+pub const RECOVERY_KEY_PREFIX: &str = "recover_attempt:";
+
+/// 用户已请求停止、但进程在终态落库前被杀时留下的持久标记。
+///
+/// 没有它，一次「点停止 → 进程恰好重启」会让 run 以 `running` 留在库里，
+/// 启动恢复把它当成未完成任务继续跑——用户已经做出的停止决定被静默撤销。
+pub const CANCEL_REQUESTED_KEY_PREFIX: &str = "cancel_requested:";
+
 impl Db {
     /// 进程重启后需恢复的任务（pending/running）。
     pub fn list_recoverable_runs(&self) -> anyhow::Result<Vec<Run>> {
@@ -227,6 +240,15 @@ impl Db {
             }
         }
         tx.execute("DELETE FROM run_inputs WHERE run_id=?1", [id])?;
+        // 恢复计数与停止标记只为**活跃** run 服务：终态之后它们的唯一读者
+        // （`runner::recover_runs`）再也不会看这条 run。不删会随「每次重启恢复一条 run」
+        // 在 settings 里无界累积（实测本机 5 个键里有 3 个属于早已 done 的 run）。
+        for prefix in [RECOVERY_KEY_PREFIX, CANCEL_REQUESTED_KEY_PREFIX] {
+            tx.execute(
+                "DELETE FROM settings WHERE key=?1",
+                [format!("{prefix}{id}")],
+            )?;
+        }
         // 终态清理：删掉该 run 的**全部事件**，再插入一条紧凑的 outcome 摘要。
         //
         // 为何不能整表不删：`tool_result` / `block_done` 把整份工具输出**再存一遍**
@@ -255,6 +277,27 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// 清掉**不属于活跃 run** 的恢复/停止标记。
+    ///
+    /// `finish_run` 已在终态事务里精确删除这两个键；这里兜住两类残留：
+    /// ① `request_cancel` 与终态落库并发时可能后写进去的键（极小窗口）；
+    /// ② 本次修复之前已经累积在 `settings` 里的历史键（实测本机 5 个键里 3 个属于 done 的 run）。
+    ///
+    /// 7x24 标准要求 `settings` 不随运行时间无界增长，因此启动恢复与周期维护各扫一次。
+    /// 返回删除条数。
+    pub fn prune_run_control_keys(&self) -> anyhow::Result<usize> {
+        let conn = self.lock()?;
+        let n = conn.execute(
+            "DELETE FROM settings
+              WHERE (key LIKE ?1 || '%' OR key LIKE ?2 || '%')
+                AND substr(key, instr(key, ':') + 1) NOT IN (
+                    SELECT id FROM runs WHERE status IN ('pending','running')
+                )",
+            rusqlite::params![RECOVERY_KEY_PREFIX, CANCEL_REQUESTED_KEY_PREFIX],
+        )?;
+        Ok(n)
     }
 
     /// 追加事件日志，返回单调递增 seq。

@@ -348,6 +348,14 @@ async fn maintenance_round(state: &SharedState) {
     if stale > 0 {
         tracing::warn!("周期维护：回收孤儿活跃 entry {stale} 个");
     }
+    // 恢复/停止标记的兜底清扫：正常路径由 `finish_run` 在同一终态事务里删掉，
+    // 这里覆盖「request_cancel 与终态落库并发」的极小窗口与历史残留。
+    // `settings` 不随运行时间无界增长（7x24 有界性）。
+    match state.db.prune_run_control_keys() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "周期维护：清理不在活跃任务上的恢复/停止标记"),
+        Err(e) => tracing::warn!("周期维护：清理恢复/停止标记失败（下轮重试）: {e:#}"),
+    }
     // 模型目录（models.dev）：按 REFRESH_SECS 判据跳过未过期的轮次，因此实际是
     // 「每小时检查一次、每天真下载一次」。失败只记日志，下一轮维护自然重试；
     // 已有快照在失败时**保留**（见 model_catalog 模块文档）。

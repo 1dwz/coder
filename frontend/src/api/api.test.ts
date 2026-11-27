@@ -164,10 +164,16 @@ describe('api/sse 帧解析', () => {
     expect(parseFrame('null')).toBeNull()
   })
 
-  it('终态判定：done / cancelled / outcome 是终态，retry 不是', () => {
+  it('终态判定：done / cancelled / outcome / terminal=true 是终态，retry 不是', () => {
     expect(isTerminalEvent({ type: 'done', text: '' })).toBe(true)
     expect(isTerminalEvent({ type: 'cancelled' })).toBe(true)
     expect(isTerminalEvent({ type: 'outcome', outcome: 'done' })).toBe(true)
+    // 服务端的三条自终止错误帧用 `{type:'error', terminal:true}` 表达终态。
+    // 不认它 → 前端把服务端正常关闭当成可重连断线，界面一直「执行中」。
+    expect(
+      isTerminalEvent({ type: 'error', terminal: true, status: 'error', message: '任务不存在' }),
+    ).toBe(true)
+    expect(isTerminalEvent({ type: 'error', message: '上游瞬时错误' })).toBe(false)
     expect(
       isTerminalEvent({
         type: 'retry', scope: 'llm', attempt: 1, max_attempts: 3, delay_ms: 100,

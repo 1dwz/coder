@@ -157,7 +157,7 @@ impl RunManager {
             RunEntry {
                 session_id: session_id.to_string(),
                 bcast: bcast.clone(),
-                cancel: cancel_tx,
+                cancel: cancel_tx.clone(),
                 inbox: inbox.clone(),
                 started_at,
             },
@@ -166,6 +166,7 @@ impl RunManager {
             run_id: run_id.to_string(),
             bcast,
             cancel: cancel_rx,
+            cancel_keepalive: cancel_tx,
             db: self.db.clone(),
             last_error: Arc::new(Mutex::new(None)),
             last_retry_kind: Arc::new(Mutex::new(None)),
@@ -193,6 +194,7 @@ impl RunManager {
             run_id: run_id.clone(),
             bcast: entry.bcast.clone(),
             cancel: entry.cancel.subscribe(),
+            cancel_keepalive: entry.cancel.clone(),
             db: self.db.clone(),
             last_error: Arc::new(Mutex::new(None)),
             last_retry_kind: Arc::new(Mutex::new(None)),
@@ -214,6 +216,7 @@ impl RunManager {
             run_id: run_id.to_string(),
             bcast: entry.bcast.clone(),
             cancel: entry.cancel.subscribe(),
+            cancel_keepalive: entry.cancel.clone(),
             db: self.db.clone(),
             last_error: Arc::new(Mutex::new(None)),
             last_retry_kind: Arc::new(Mutex::new(None)),
@@ -279,20 +282,45 @@ impl RunManager {
     }
 
     /// 协作式取消。活跃 entry 存在 → 发信号；否则（pending 未启动/已终态）直接落终态 cancelled（幂等，仅覆盖非终态）。
+    ///
+    /// **先持久化停止请求再发信号**：进程可能在 `finalize_run` 之前被杀，而重启恢复
+    /// 必须尊重用户已经做出的停止决定。键在 `finish_run` 的终态事务里删除；异常残留
+    /// （并发窗口）由 `prune_run_control_keys` 周期清扫。
     pub fn request_cancel(&self, run_id: &str) -> bool {
-        let signalled = {
+        // 只在**内存里仍有 entry** 时先写标记：终态 run 没有 entry，写进去没人清理。
+        let cancel_tx = {
             let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(run_id)
-                .map(|e| e.cancel.send(true).is_ok())
-                .unwrap_or(false)
+            map.get(run_id).map(|e| e.cancel.clone())
+        };
+        let signalled = match cancel_tx {
+            Some(tx) => {
+                if let Err(e) = self.db.set_setting(
+                    &format!("{}{run_id}", crate::db::CANCEL_REQUESTED_KEY_PREFIX),
+                    "1",
+                ) {
+                    tracing::error!(
+                        run = %run_id,
+                        "持久化停止请求失败（若进程重启，该停止可能丢失）: {e:#}"
+                    );
+                }
+                tx.send(true).is_ok()
+            }
+            None => false,
         };
         tracing::debug!(run = %run_id, signalled, "request_cancel 信号已投递");
         if signalled {
             return true;
         }
-        // 无活跃 entry：pending（未启动）直接终态化；running 但 entry 消失（异常）同样落库
+        // 无活跃 entry：pending（未启动）直接终态化；running 但 entry 消失（异常）同样落库。
+        // 先写停止标记：若终态落库失败，重启恢复仍会按「用户要求停止」收尾，而不是续跑。
         match self.db.get_run(run_id) {
             Ok(Some(run)) if run.status == "pending" || run.status == "running" => {
+                if let Err(e) = self.db.set_setting(
+                    &format!("{}{run_id}", crate::db::CANCEL_REQUESTED_KEY_PREFIX),
+                    "1",
+                ) {
+                    tracing::error!(run = %run_id, "持久化停止请求失败: {e:#}");
+                }
                 self.db.finish_run_or_log(run_id, "cancelled", None);
             }
             Ok(_) => {}
@@ -359,6 +387,15 @@ pub struct RunSink {
     run_id: String,
     bcast: broadcast::Sender<BcastItem>,
     cancel: watch::Receiver<bool>,
+    /// 取消通道的**保活端**。
+    ///
+    /// `RunEntry` 可能先于 agent 被移除（`prune_stale_entries`、终态落库与 entry 释放的
+    /// 极小窗口、异常收尾）。没有这一端时 watch 通道会关闭，`cancelled_changed()` 的
+    /// `changed()` 立刻返回 `Err`——而所有调用点都把「这个分支完成」当成取消，
+    /// 于是 agent 在**没人点停止**的情况下自行退出，终态再落成 `error`（甚至无原因）。
+    /// 持有发送端使通道保持打开：只有真的 `send(true)` 才会唤醒等待者。
+    #[allow(dead_code)]
+    cancel_keepalive: watch::Sender<bool>,
     db: Db,
     /// 最近一条 Error 事件的文案（共享）：agent 以 None 结束（错误/超限）时，
     /// finalize 把它落进 `runs.error`，使失败原因在重启/会话列表里仍可查——
@@ -479,6 +516,10 @@ impl RunSink {
     }
 
     /// 等待取消信号。使用独立 receiver，避免与同步状态检查争用 watch receiver。
+    ///
+    /// **只有真的 `send(true)` 才会让本 future 完成**：`cancel_keepalive` 保证
+    /// `RunEntry` 被提前移除时 watch 通道不会关闭（否则 `changed()` 立刻返回 `Err`，
+    /// 所有 `select!` 调用点都会把它当成「已取消」）。丢弃 entry 不等于用户点了停止。
     pub async fn cancelled_changed(&self) -> bool {
         let mut cancel = self.cancel.clone();
         if *cancel.borrow() {

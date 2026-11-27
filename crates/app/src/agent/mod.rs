@@ -355,16 +355,17 @@ async fn finalize_run(
     text: Option<String>,
     session_id: &str,
 ) -> Option<String> {
+    // 取消状态**只读一次并冻结**：`after_run` 是 await 点，期间用户仍可能点停止。
+    // 旧实现在算 status 时读一次、发终态事件时再读一次，于是「after_run 期间取消」
+    // 会出现事件是 Cancelled、库里却写 error（或反过来）的分叉。
+    let cancelled = sink.cancelled();
     let (status, error): (&str, Option<String>) = match &text {
         Some(_) => ("done", None),
+        None if cancelled => ("cancelled", None),
         None => {
-            if sink.cancelled() {
-                ("cancelled", None)
-            } else {
-                // 落库失败原因：事件流里有 Error，但 run 记录此前只写 status=error、
-                // error=NULL，重启/会话列表都看不出「为何失败」。取最近一条 Error 事件文案落库。
-                ("error", sink.last_error())
-            }
+            // 落库失败原因：事件流里有 Error，但 run 记录此前只写 status=error、
+            // error=NULL，重启/会话列表都看不出「为何失败」。取最近一条 Error 事件文案落库。
+            ("error", sink.last_error())
         }
     };
     // **目标记账与状态迁移要先于终态事件**：它们也往本 run 的事件流里写 `GoalUpdated`，
@@ -386,7 +387,7 @@ async fn finalize_run(
         Some(t) => {
             sink.emit(&ChatEvent::Done { text: t.clone() });
         }
-        None if sink.cancelled() => {
+        None if cancelled => {
             sink.emit(&ChatEvent::Cancelled);
         }
         None => {}

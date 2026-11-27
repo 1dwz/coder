@@ -5,33 +5,161 @@
 
 use crate::*;
 
-/// 同一个 run 最多被「因进程重启而重新调度」几次；超过即转 `error` 终态。
+/// 同一个 run 最多被「因进程重启而**没有进展**地重新调度」几次；超过即转 `interrupted` 终态。
 ///
-/// # 为什么必须有这个上界（2026-11-24，对照 goose / OpenHands 之后发现的洞）
+/// # 为什么是「没有进展」而不是「总次数」（2026-11-27 修正）
 ///
-/// `recover_runs` 原先无条件把 `pending`/`running` 的任务全部重新调度。当进程**反复**
-/// 被看门狗拉起（自迭代构建、崩溃循环、机器休眠唤醒）时，同一个 run 会被无限重排队：
-/// 每次重启都从最后一个完整边界继续，每次都消耗上游 token，而**没有任何读数**说明
-/// 它在循环。用户只看到「这个会话一直在跑」。
+/// 旧实现无条件按总次数累计：同一个 run 只要跨过 4 次进程重启就转 `error`，
+/// **不管它在两次重启之间做了多少活**。实测（本机 2026-11-26 19:34–19:51）：
+/// 两次 `build.ps1` 部署之间，任务各自落了 10+ 条 assistant/tool 消息（正常推进），
+/// 仍被记成「累计恢复 4 次」并强杀——用户看到的就是「任务运行中自动中断」。
 ///
-/// 3 次：够覆盖「构建重启」这类正常中断（本仓实测一次自迭代通常重启 1-2 次），
-/// 又能在真正的崩溃循环里及时止损。超限后写 `error` 终态并说明原因——把「反复失败」
-/// 变成一条用户看得见的记录，而不是继续烧钱。
+/// 现在的判据是：**两次重启之间是否产生了新的持久化消息行**（`messages.id` 增长）。
+/// - 有进展 → 计数清零（构建/看门狗重启是预期行为，长任务应当活下来）；
+/// - 没有进展 → 计数 +1，连续 4 次才放弃（真正的崩溃循环在启动后立刻死，攒得很快）。
+///
+/// 上界仍为 3 次（第 4 次放弃）：够覆盖正常构建重启，又能让「启动即崩」的循环及时止损。
 const MAX_RECOVERIES: u32 = 3;
 
-/// `settings` 表里记「这个 run 因重启被恢复了几次」的键前缀。
+/// 恢复计数的持久形态。
 ///
-/// 为什么住 `settings` 而不是给 `runs` 加列：`runs` 是任务执行态（一批 run 结束即无用），
-/// 加列会让它随每次 schema 变更变成「需要跟着升版本的形状」，而 `settings` 本来就是
-/// 键值表，存这种进程级的薄状态不需要碰 DDL。
+/// `attempt` = **连续**无进展的重启次数；`progress` = 上次恢复时该会话的最大消息 id。
+/// 旧库只存过纯整数（`"1"`），解析失败时按 `attempt` 兼容、`progress` 记 0。
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct RecoveryState {
+    attempt: u32,
+    #[serde(default)]
+    progress: i64,
+}
+
 fn recovery_key(run_id: &str) -> String {
-    format!("recover_attempt:{run_id}")
+    format!("{}{run_id}", crate::db::RECOVERY_KEY_PREFIX)
+}
+
+fn cancel_key(run_id: &str) -> String {
+    format!("{}{run_id}", crate::db::CANCEL_REQUESTED_KEY_PREFIX)
+}
+
+fn parse_recovery_state(raw: Option<&str>) -> RecoveryState {
+    let Some(raw) = raw else {
+        return RecoveryState::default();
+    };
+    if let Ok(state) = serde_json::from_str::<RecoveryState>(raw) {
+        return state;
+    }
+    // 兼容旧库的纯整数形态；坏值按 0（不知情）处理，至少不会误判成已触顶。
+    RecoveryState {
+        attempt: raw.trim().parse().unwrap_or(0),
+        progress: 0,
+    }
+}
+
+/// 单条 run 的恢复裁定（真实副作用在 [`recover_one`] 内完成）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    /// 继续重新调度；`attempt` 是**本轮连续计数**（用于日志）。
+    Resume { attempt: u32 },
+    /// 连续无进展超过上限，已落 `interrupted` 终态。
+    GiveUp { attempt: u32 },
+    /// 重启前用户已请求停止，已落 `cancelled` 终态。
+    Cancelled,
+    /// 读库失败等：本轮不恢复（也不计数），下次启动再试。
+    Skip,
+}
+
+/// 对一条未完成 run 做恢复裁定，并完成必要的终态/计数落库。
+///
+/// 同步实现：只做 DB 读写，不 spawn。这样「超过上限」「有进展清零」「停止优先」
+/// 三条判据都能在单测里直接驱动，不必让后台 agent 任务与用例抢同一个库。
+fn recover_one(state: &SharedState, run: &crate::db::Run) -> Recovery {
+    // ① 重启前已请求停止：用户决定优先于自动续跑。否则「点停止 → 进程恰好被杀」
+    //    会让任务在重启后自己跑回来（写终态失败时更是如此）。
+    match state.db.get_setting(&cancel_key(&run.id)) {
+        Ok(Some(_)) => {
+            tracing::info!(run = %run.id, "重启前已请求停止，恢复时终态落库为 cancelled");
+            state.db.finish_run_or_log(&run.id, "cancelled", None);
+            return Recovery::Cancelled;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::error!(run = %run.id, "读取停止标记失败，本轮不恢复该任务: {e:#}");
+            return Recovery::Skip;
+        }
+    }
+    // ② 取本会话的持久化进度边界。读不出来就不恢复：把故障当成「0 进度」
+    //    会让一次 DB 抖动把恢复次数白白推高一格。
+    let progress = match state.db.max_message_id(&run.session_id) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(run = %run.id, "读取会话消息进度失败，本轮不恢复该任务: {e:#}");
+            return Recovery::Skip;
+        }
+    };
+    // ③ 读上一次的恢复状态。
+    let key = recovery_key(&run.id);
+    let prior = match state.db.get_setting(&key) {
+        Ok(raw) => parse_recovery_state(raw.as_deref()),
+        Err(e) => {
+            tracing::error!(run = %run.id, "读取恢复次数失败，本轮不恢复该任务: {e:#}");
+            return Recovery::Skip;
+        }
+    };
+    // ④ 两次重启之间真的落过新消息 → 清零。这是与旧实现的唯一行为差异：
+    //    「跑过活的重启」不再累计成崩溃次数。
+    let mut attempt = prior.attempt;
+    if prior.attempt > 0 && progress > prior.progress {
+        tracing::info!(
+            run = %run.id,
+            prior_attempt = prior.attempt,
+            prior_progress = prior.progress,
+            progress,
+            "两次重启之间任务已推进（有新消息落库），连续恢复次数清零"
+        );
+        attempt = 0;
+    }
+    attempt = attempt.saturating_add(1);
+    // ⑤ 先记一次再判上限——**顺序不可颠倒**：若先判后记，第一次恢复时计数仍是 0，
+    //    永远达不到上界。记不上就不恢复（宁可这一个 run 停着，也不要绕过上界）。
+    let encoded = serde_json::json!({
+        "attempt": attempt,
+        "progress": progress,
+    })
+    .to_string();
+    if let Err(e) = state.db.set_setting(&key, &encoded) {
+        tracing::error!(run = %run.id, "记录恢复次数失败，本轮不恢复该任务: {e:#}");
+        return Recovery::Skip;
+    }
+    if attempt > MAX_RECOVERIES {
+        tracing::error!(
+            run = %run.id,
+            attempt,
+            limit = MAX_RECOVERIES,
+            "同一任务连续 {attempt} 次因进程重启被恢复且没有新消息进度，超过上限，转为 interrupted 终态"
+        );
+        state.db.finish_run_or_log(
+            &run.id,
+            "interrupted",
+            Some(&format!(
+                "任务连续 {attempt} 次因进程重启被重新调度，且两次重启之间没有产生新的消息进度（上限 {MAX_RECOVERIES}）。\
+                 这通常意味着任务启动后立刻失败/崩溃，而不是正常的构建重启（后者只要任务有推进就会清零计数）。\
+                 请检查最近的日志，修好之后重新提交任务。"
+            )),
+        );
+        return Recovery::GiveUp { attempt };
+    }
+    Recovery::Resume { attempt }
 }
 
 /// 启动自动恢复：上次进程中断遗留的 running/pending 任务重新调度执行。
 /// 任务上下文由 DB 消息重建（user 消息幂等插入，工具循环缺口由 heal_orphan_tool_calls 自愈），
 /// 因此“继续执行”从最后一个完整边界恢复，不重复已完成的工具结果。
 pub(crate) async fn recover_runs(state: SharedState) {
+    // 先清掉不属于活跃 run 的历史键（本次修复前累积的、以及并发窗口里漏删的）。
+    match state.db.prune_run_control_keys() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "重启恢复：清理不属于活跃任务的恢复/停止标记"),
+        Err(e) => tracing::warn!("重启恢复：清理恢复/停止标记失败（不影响本轮恢复）: {e:#}"),
+    }
     let pending = match state.db.list_recoverable_runs() {
         Ok(r) => r,
         Err(e) => {
@@ -48,51 +176,18 @@ pub(crate) async fn recover_runs(state: SharedState) {
     );
     let mut given_up = 0usize;
     for run in pending {
-        // 先记一次「恢复尝试」，再判断是否超限——**顺序不可颠倒**：若先判后记，
-        // 第一次恢复时计数仍是 0，永远达不到上界。
-        let key = recovery_key(&run.id);
-        // 「读不出来」与「还没有这一行」必须分流：前者是 DB 故障，把计数当 0 会让
-        // 崩溃循环里的次数永远清零、上界形同虚设。所以读失败**直接跳过本次恢复**
-        // （下次启动再试），而不是当成第一次。
-        let prior: u32 = match state.db.get_setting(&key) {
-            Ok(Some(s)) => s.trim().parse().unwrap_or(0),
-            Ok(None) => 0,
-            Err(e) => {
-                tracing::error!(run = %run.id, "读取恢复次数失败，本轮不恢复该任务: {e:#}");
-                continue;
+        match recover_one(&state, &run) {
+            Recovery::Resume { attempt } => {
+                tracing::info!(run = %run.id, attempt, "恢复未完成任务（第 {attempt} 次）");
+                agent::spawn_run(state.clone(), run.id);
             }
-        };
-        let attempt = prior.saturating_add(1);
-        if let Err(e) = state.db.set_setting(&key, &attempt.to_string()) {
-            // 记不上就不恢复：宁可这一个 run 停着（下次启动再试），也不要绕过上界。
-            tracing::error!(run = %run.id, "记录恢复次数失败，本轮不恢复该任务: {e:#}");
-            continue;
+            Recovery::GiveUp { .. } => given_up += 1,
+            Recovery::Cancelled => {}
+            Recovery::Skip => {}
         }
-        if attempt > MAX_RECOVERIES {
-            tracing::error!(
-                run = %run.id,
-                attempt,
-                limit = MAX_RECOVERIES,
-                "同一任务已因进程重启被恢复 {attempt} 次，超过上限，转为 error 终态"
-            );
-            state.db.finish_run_or_log(
-                &run.id,
-                "error",
-                Some(&format!(
-                    "任务在启动恢复时已累计被重新调度 {attempt} 次（上限 {MAX_RECOVERIES}）。\
-                     这通常意味着进程正在反复重启。请检查最近的日志，修好之后重新提交任务。"
-                )),
-            );
-            given_up += 1;
-            continue;
-        }
-        // 恢复调度同样要兜 panic：重启后自动续跑的任务若 panic，必须留下可解释的
-        // error 终态并释放活跃位，否则用户既看不到原因、也无法再提交新任务。
-        tracing::info!(run = %run.id, attempt, "恢复未完成任务（第 {attempt} 次）");
-        agent::spawn_run(state.clone(), run.id);
     }
     if given_up > 0 {
-        tracing::warn!(given_up, "本轮有任务因超过恢复上限被放弃");
+        tracing::warn!(given_up, "本轮有任务因连续无进展超过恢复上限被放弃");
     }
 }
 
@@ -100,45 +195,190 @@ pub(crate) async fn recover_runs(state: SharedState) {
 mod tests {
     use super::*;
 
-    /// 同一个 run 因进程重启被反复恢复时，第 `MAX_RECOVERIES + 1` 次必须转 `error` 终态。
-    ///
-    /// 为什么（2026-11-24，对照 goose / OpenHands 之后发现的洞）：`recover_runs` 原先
-    /// 无条件重新调度全部 `pending`/`running`。进程被看门狗反复拉起时，同一个 run 会
-    /// 无限重排队——每次消耗上游 token，而**没有任何读数**说明它在循环。
-    ///
-    /// 判据：连续调 `recover_runs` 超过上限后，该 run 的 `status` 从 `running` 变成
-    /// `error`，且 `error` 文案里带次数与上限（用户能据此判断「进程在反复重启」）。
-    ///
-    /// 反向对照：把 `MAX_RECOVERIES` 的检查去掉（恢复前不判断）→ 本用例红，
-    /// run 会一直停在 running。
-    #[tokio::test]
-    async fn 反复重启恢复超过上限即转error() {
-        let (state, dir) = crate::test_support::state("runner-recover-limit");
+    fn setup(tag: &str) -> (SharedState, crate::db::Run, std::path::PathBuf) {
+        let (state, dir) = crate::test_support::state(tag);
         let dirs = dir.to_string_lossy().to_string();
         let s = state.db.create_session(&dirs).unwrap();
         let run = state.db.create_run(&s.id, "任务", None).unwrap();
+        (state, run, dir)
+    }
 
-        // 每轮都让它回到 running（模拟「每次启动时它都是未完成任务」）。
+    fn current(state: &SharedState, run: &crate::db::Run) -> crate::db::Run {
+        state.db.get_run(&run.id).unwrap().expect("run 应存在")
+    }
+
+    /// **回归护栏（「任务运行中自动中断」的根因）**：连续两次重启之间**没有新消息**时，
+    /// 第 `MAX_RECOVERIES + 1` 次必须转 `interrupted`。
+    ///
+    /// 反向对照：去掉 `attempt > MAX_RECOVERIES` 检查 → 本用例红，run 会一直停在 running。
+    #[test]
+    fn 连续无进展的反复重启超过上限即转interrupted() {
+        let (state, run, dir) = setup("runner-recover-limit");
+
         for _ in 0..MAX_RECOVERIES {
             state.db.update_run_status(&run.id, "running").unwrap();
-            recover_runs(state.clone()).await;
-            let got = state.db.get_run(&run.id).unwrap().unwrap();
-            assert_eq!(got.status, "running", "上限内的恢复应保持 running");
+            let r = recover_one(&state, &current(&state, &run));
+            assert!(
+                matches!(r, Recovery::Resume { .. }),
+                "上限内的恢复应继续执行，实际: {r:?}"
+            );
+            assert_eq!(
+                current(&state, &run).status,
+                "running",
+                "上限内的恢复应保持 running"
+            );
         }
 
-        // 第 MAX_RECOVERIES + 1 次：必须被放弃。
         state.db.update_run_status(&run.id, "running").unwrap();
-        recover_runs(state.clone()).await;
-        let got = state.db.get_run(&run.id).unwrap().unwrap();
+        let r = recover_one(&state, &current(&state, &run));
+        assert!(
+            matches!(r, Recovery::GiveUp { attempt: 4 }),
+            "第 4 次必须放弃，实际: {r:?}"
+        );
+        let got = current(&state, &run);
         assert_eq!(
-            got.status, "error",
-            "超过恢复上限必须转 error 终态，否则进程反复重启会无限烧 token"
+            got.status, "interrupted",
+            "连续无进展的重启必须如实标为 interrupted（而不是 error）"
         );
         let err = got.error.unwrap_or_default();
         assert!(
             err.contains(&MAX_RECOVERIES.to_string()),
             "error 文案必须写明上限，用户才能判断是「进程在反复重启」: {err}"
         );
+        assert!(
+            err.contains("没有产生新的消息进度"),
+            "文案必须说明判据是「没有进展」，避免用户误以为所有重启都会被杀: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **回归护栏（本次真实事故）**：两次重启之间只要有**新消息落库**，恢复次数就清零。
+    ///
+    /// 实测场景：用户在自迭代构建，`build.ps1` 每 6 分钟重启一次进程；任务每轮都在落
+    /// assistant/tool 消息，却因为旧实现按总次数累计，在第 4 次构建时被强杀。
+    ///
+    /// 反向对照：去掉 `progress > prior.progress` 的清零分支 → 本用例在「清零后仍为 1」
+    /// 的断言处红（会得到 2）。
+    #[test]
+    fn 两次重启之间有新消息则恢复次数清零() {
+        let (state, run, dir) = setup("runner-recover-progress");
+
+        state.db.update_run_status(&run.id, "running").unwrap();
+        assert_eq!(
+            recover_one(&state, &current(&state, &run)),
+            Recovery::Resume { attempt: 1 }
+        );
+
+        // 模拟任务在两次构建之间完成了一轮：落一条 assistant 消息。
+        state
+            .db
+            .insert_message(
+                &run.session_id,
+                crate::db::NewMessage::assistant("中间进度"),
+            )
+            .unwrap();
+
+        state.db.update_run_status(&run.id, "running").unwrap();
+        assert_eq!(
+            recover_one(&state, &current(&state, &run)),
+            Recovery::Resume { attempt: 1 },
+            "有进度时必须清零后重新计数（实际旧实现会得到 2）"
+        );
+
+        // 之后不再有任何新消息：连续 2、3、4 次 → 放弃。
+        for expected in [2, 3] {
+            state.db.update_run_status(&run.id, "running").unwrap();
+            assert_eq!(
+                recover_one(&state, &current(&state, &run)),
+                Recovery::Resume { attempt: expected }
+            );
+        }
+        state.db.update_run_status(&run.id, "running").unwrap();
+        assert_eq!(
+            recover_one(&state, &current(&state, &run)),
+            Recovery::GiveUp { attempt: 4 }
+        );
+        assert_eq!(current(&state, &run).status, "interrupted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **回归护栏**：用户已经点过停止、进程在终态落库前被杀时，重启恢复必须落
+    /// `cancelled`，而不是把任务重新跑起来。
+    ///
+    /// 反向对照：去掉 `recover_one` 的停止标记分支 → 本用例会走到 `Resume`，断言红。
+    #[test]
+    fn 重启前已请求停止的任务恢复为取消而不是续跑() {
+        let (state, run, dir) = setup("runner-recover-cancel");
+        let _sink = state
+            .runs
+            .ensure_active(&run.id, &run.session_id)
+            .expect("注册活跃 entry");
+
+        assert!(state.runs.request_cancel(&run.id), "活跃 entry 应可发信号");
+        // 模拟进程在 finalize 之前被杀：内存 entry 消失，DB 仍是 running。
+        state.runs.finish(&run.id);
+        state.db.update_run_status(&run.id, "running").unwrap();
+
+        assert_eq!(
+            recover_one(&state, &current(&state, &run)),
+            Recovery::Cancelled,
+            "持久化的停止请求必须优先于自动续跑"
+        );
+        assert_eq!(current(&state, &run).status, "cancelled");
+        assert!(
+            state
+                .db
+                .get_setting(&cancel_key(&run.id))
+                .unwrap()
+                .is_none(),
+            "终态落库必须清掉停止标记"
+        );
+        assert!(
+            state
+                .db
+                .get_setting(&recovery_key(&run.id))
+                .unwrap()
+                .is_none(),
+            "终态落库必须清掉恢复计数"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `finish_run` 必须在同一终态事务里清掉两个控制键；历史残留由
+    /// `prune_run_control_keys` 兜底（7x24：settings 不得无界增长）。
+    #[test]
+    fn 终态与周期维护都会清理恢复和停止标记() {
+        let (state, run, dir) = setup("runner-recover-cleanup");
+
+        state.db.set_setting(&recovery_key(&run.id), "2").unwrap();
+        state.db.set_setting(&cancel_key(&run.id), "1").unwrap();
+        state.db.finish_run(&run.id, "done", None).unwrap();
+        assert!(
+            state
+                .db
+                .get_setting(&recovery_key(&run.id))
+                .unwrap()
+                .is_none(),
+            "finish_run 必须删掉恢复计数"
+        );
+        assert!(
+            state
+                .db
+                .get_setting(&cancel_key(&run.id))
+                .unwrap()
+                .is_none(),
+            "finish_run 必须删掉停止标记"
+        );
+
+        // 历史残留：run 已不存在（或被删）的键由维护清扫删掉。
+        let stale = format!("{}run-已不存在", crate::db::RECOVERY_KEY_PREFIX);
+        state.db.set_setting(&stale, "1").unwrap();
+        let n = state.db.prune_run_control_keys().unwrap();
+        assert!(n >= 1, "维护清扫必须删掉不属于活跃 run 的键");
+        assert!(state.db.get_setting(&stale).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

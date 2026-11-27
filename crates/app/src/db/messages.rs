@@ -122,6 +122,21 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// 会话已落库的最大消息 id（没有消息时为 0）。
+    ///
+    /// 用途：`runner::recover_runs` 判断「两次进程重启之间任务是否真的推进过」。
+    /// 消息行是**持久化进度**的边界——完成至少一轮工具/回答才会多一行；仅流式的
+    /// token 帧没有落库，重启后本来就要重做，不能算作这个任务在健康推进。
+    pub fn max_message_id(&self, session_id: &str) -> anyhow::Result<i64> {
+        let conn = self.lock()?;
+        let v = conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id=?1",
+            [session_id],
+            |r| r.get::<_, i64>(0),
+        )?;
+        Ok(v)
+    }
+
     pub fn list_messages(&self, session_id: &str) -> anyhow::Result<Vec<Message>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&format!(

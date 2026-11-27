@@ -42,12 +42,18 @@ export function parseFrame(data: string): ChatEvent | TerminalEvent | null {
   }
 }
 
-/** 该事件是否是终态（收到它就不该再重连）。 */
+/**
+ * 该事件是否是终态（收到它就不该再重连）。
+ *
+ * **必须认 `terminal: true`**：服务端的三条自终止错误帧（run 不存在 / 查询失败 /
+ * 重放失败）用 `{type:'error', terminal:true}` 表达终态（见 `event.rs::stream_error_payload`）。
+ * 只认 `done/cancelled/outcome` 时，前端会把服务端正常关闭当成可重连断线而反复重订阅，
+ * 输入框一直显示「执行中」——与后端注释写明的契约不一致（2026-11-27 对账发现）。
+ */
 export function isTerminalEvent(ev: ChatEvent | TerminalEvent): boolean {
   const t = (ev as { type?: string }).type
-  if (t === 'done' || t === 'cancelled') return true
-  if (t === 'outcome') return true
-  return false
+  if (t === 'done' || t === 'cancelled' || t === 'outcome') return true
+  return (ev as { terminal?: boolean }).terminal === true
 }
 
 /**

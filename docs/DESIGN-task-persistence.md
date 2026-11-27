@@ -95,9 +95,14 @@ CREATE INDEX idx_run_events_run ON run_events(run_id, id);
 - **不预先合并 block_delta**：重放更精确、实现更简单（SQLite 本地写入毫秒级）。但活跃 run 的
   逐 token 帧必须有上界（否则单次长输出实测可积累两万余行 / 2.5MB，违反 7x24 的「磁盘有界」），
   现行回收见 §8「事件量」行与 `.coder/memory/数据与回收.md`。
-- 旧库自动迁移：`CREATE TABLE IF NOT EXISTS` 幂等。进程重启遗留的 `pending/running` **不置
+- 旧库自动迁移：`CREATE TABLE IF NOT EXISTS` 幂等。进程重启遗留的 `pending/running` 默认**不置
   `interrupted`**，而是由 `runner.rs::recover_runs` 重新 `spawn_run` 继续执行（设计时拟置
   `interrupted`，实施后改为自动续跑）。
+  **2026-11-27 补一条例外**：连续**无进展**的重启（`MAX_RECOVERIES=3`，两次重启之间没有新的
+  `messages` 行）超过上限时，`recover_one` 写 `interrupted` 终态并说明原因；两次重启之间
+  只要有新消息，计数就清零（正常构建重启不会误杀长任务）。恢复计数与停止标记
+  （`recover_attempt:*` / `cancel_requested:*`）在 `finish_run` 的终态事务里删除，
+  周期维护另有 `prune_run_control_keys` 兜底清扫。
 
 ## 4. 任务管理器（`runs/` + `state.rs`）
 

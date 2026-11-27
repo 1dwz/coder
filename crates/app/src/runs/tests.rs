@@ -246,6 +246,29 @@ async fn 取消信号到达sink() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **回归护栏（「无人点停止、任务却自己退出」的根因）**：`RunEntry` 被提前移除时，
+/// 取消通道不得关闭——否则所有 `select!` 分支把 `cancelled_changed()` 的 `Err` 完成
+/// 当成取消，agent 自行退出并落成无原因的 error。
+///
+/// 反向对照：去掉 `RunSink::cancel_keepalive` → `changed()` 立刻返回 Err，本用例在
+/// `timeout(...).is_err()` 处红。
+#[tokio::test]
+async fn entry被移除不会伪造取消信号() {
+    let (rm, sink, _db, run_id, _sid, dir) = active_run("keepalive");
+    rm.finish(&run_id); // 模拟 prune_stale_entries / 终态后 entry 提前释放
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(120),
+        sink.cancelled_changed(),
+    )
+    .await;
+    assert!(
+        waited.is_err(),
+        "丢弃 entry 不等于用户点停止：cancelled_changed() 必须保持挂起而不是完成"
+    );
+    assert!(!sink.cancelled(), "也没有任何取消值被写入");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 运行中补入输入：`request_input` 先落库再进内存队列，`take_inputs` 排空后不重复。
 /// 无活跃 entry（任务未启动/已结束）时必须返回 Ok(None) 且**不入库**——
 /// 否则会留下永远无人消费的孤儿输入。

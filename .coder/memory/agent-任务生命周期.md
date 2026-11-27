@@ -30,15 +30,21 @@ summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两�
 **终态取值**：`pending → running → done | error | cancelled | interrupted`。
 同一套终态判据在 `GET /api/runs/:id/status` 里复现过一次（`terminal:true`），改状态集合时两处都要改。
 
-> **`interrupted` 生产侧零写入**（2026-11-24 核实，此前这条记忆写错了）。原先记的是
-> 「唯一写入者是 `recover_runs`」——**不对**：`recover_runs` 走的是**自动续跑**（重新
-> `spawn_run`），不是写 `interrupted`。`docs/DESIGN-task-persistence.md` 写得很清楚：
-> 「设计时拟置 `interrupted`，**实施后改为自动续跑**」。
+> **`interrupted` 的唯一生产写入者**（2026-11-27 修正，此前记「零写入」）：
+> `runner::recover_one` 在**连续** `MAX_RECOVERIES + 1` 次进程重启之间都没有新消息进度时，
+> 把它作为终态写入（`runs.error` 说明「连续 N 次无进展」）。普通重启仍然自动续跑，不写它。
+> 读取侧（`event.rs` 拼「任务已中断：…」、`routes` 的 `is_terminal_status`、`toast` 文案、
+> 前端收尾）照旧兼容历史行。
 >
-> 保留这个取值的理由只有两条，都别删：① 读取侧兼容可能存在的历史行
-> （`event.rs` 拼「任务已中断：…」、`routes` 的 `is_terminal_status`、`toast` 的文案）；
-> ② 前端 `DESIGN-frontend-foreground.md` 据它显示「收尾 + 提示重发」。
-> 实测本机库（快照到 `.tmp/` 查）4 行 runs，状态只有 done/error/cancelled，无 `interrupted`。
+> **恢复计数按「进展」清零**：`recover_attempt:<run_id>` 存 JSON `{attempt, progress}`，
+> `progress = messages.max(id)`；两次重启之间落过新消息就清零。没有这条，正常构建重启
+> 会把长任务误判成崩溃循环（2026-11-26 实测：19:34–19:51 四次部署，任务每轮都落消息，
+> 仍在第 4 次被强杀）。
+>
+> 两个控制键（`recover_attempt:*` / `cancel_requested:*`）都在 `finish_run` 的终态事务里删除，
+> 周期维护另有 `prune_run_control_keys` 兜底清扫（settings 不得无界增长）。
+> `request_cancel` 会先落 `cancel_requested:<run_id>` 再发信号——进程在 finalize 前被杀时，
+> 重启恢复按 `cancelled` 收尾而不是把任务跑回来。
 
 ## 取消是协作式的
 
@@ -51,6 +57,15 @@ await 点主动读标志。**工具执行期间的 `.await` 曾是盲区**（`wa
 `select! { sleep / ctx.cancelled() }`。取消信号经 `RunSink::cancel_receiver()` → `ToolContext::with_cancel(rx)`；
 它是**带外通道**，外部 MCP / 插件工具拿不到，只能靠 ① 被 drop。
 **语义边界**：取消的是**本次 run 的等待**，不是用户的后台任务（返回文案明示「任务本身仍在运行」）。
+
+**`RunSink` 必须持有取消通道的保活端**（`cancel_keepalive`）：`RunEntry` 被提前移除
+（`prune_stale_entries`、终态释放窗口）时 watch 通道不会关闭。没有它，`cancelled_changed()`
+的 `changed()` 立刻返回 `Err`，而所有 `select!` 调用点都把「分支完成」当成取消——
+agent 会在**没人点停止**时自行退出，终态写成无原因的 error。
+护栏：`runs::tests::entry被移除不会伪造取消信号`（反向对照：去掉保活端 → 用例红）。
+
+`finalize_run` 的取消状态**只读一次并冻结**：`after_run` 是 await 点，期间用户仍可能点停止；
+旧实现读两次，会出现「事件 Cancelled / 库里 error」的分叉。
 
 前端：`activeRunRef` 为空时先 `getActiveRun(sid)` 兜底解析 run id；取消请求失败时**不**乐观复位 `busy`。
 
