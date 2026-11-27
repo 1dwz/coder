@@ -104,45 +104,6 @@
   font-size: var(--fs-115);
 }
 
-/**
- * 折叠的「过程叙述」：一行摘要 + 可展开的完整正文。
- *
- * ## 字号必须与正文同一档（2026-10-30 操作者报「有两种字体大小」）
- *
- * 这里曾经是 `font-size: var(--fs-115)`（11.5px）。折叠态本身没问题，**错的是它与
- * 流式期不是同一档**：同一条正文在流式期走 `LiveBlock`（13px 完整展开），落库后
- * 变成这一行 11.5px 的摘要 —— 用户刷新一下，同一段字就「变小了」。
- *
- * 折叠表达的是「这段可收」，不是「这段更次要」：它承载的仍是模型写下的正文。
- * 所以字号与颜色都跟正文对齐，可折叠性由**行数与 ▸ 指示符**表达，不由缩字号表达。
- *
- * 注：真正的成因是折叠判据过宽（一度把真实会话 91.9% 的正文折掉），已在
- * `cut.ts::decorateProcessText` 收窄；这里是把「即便折了也不该看起来像另一种字体」补上。
- */
-.f-msg--folded > summary {
-  cursor: pointer;
-  color: var(--text-dim);
-  font-size: inherit;
-  list-style: none;
-  /* 与正文同一个 `overflow-wrap`：摘要里会带长路径，窄屏不许把它撑出去 */
-  overflow-wrap: anywhere;
-}
-
-/* 自绘折叠指示符（`list-style: none` 去掉了原生三角，只剩「点得开」这一个视觉线索）。 */
-.f-msg--folded > summary::before {
-  content: '▸';
-  color: var(--text-faint);
-  margin-right: var(--sp-1);
-}
-
-.f-msg--folded[open] > summary::before {
-  content: '▾';
-}
-
-.f-msg--folded > summary:hover {
-  color: var(--text);
-}
-
 .f-msg__body {
   min-width: 0;
   overflow-wrap: anywhere;

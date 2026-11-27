@@ -32,7 +32,6 @@ function assistantRow(id: number): Row {
     kind: 'assistant',
     msg: msg({ id, role: 'assistant', content: `a${id}` }),
     key: `a-${id}`,
-    processText: false,
   }
 }
 

@@ -100,8 +100,8 @@ async fn run_exec_inner(
             },
         );
         // 不吞失败（`let _ =` 已删，2026-11-24）：与真实路径同一条纪律——正文没落库，
-        // 刷新后这一轮就是空会话。见 `round_support::persist_finish_summary` 与主循环
-        // 对 `assistant_msg` 的处理，两处都记日志。
+        // 刷新后这一轮就是空会话。见主循环对 `assistant_msg` 的处理与
+        // `round_support::persist_carry`，两处都记日志。
         if let Err(e) = state
             .db
             .insert_message(session_id, NewMessage::assistant(&reply))
@@ -692,16 +692,12 @@ async fn run_exec_inner(
                 }
                 // 收尾边界上仍有未注入的补入输入 → 先注入再继续本轮（判据与说明见 `inject_before_finish!`）
                 inject_before_finish!();
-                // finish_task 的显式收尾优先于正文：模型调了它，本轮就以它的 summary 结束。
-                if let Some(summary) = last_finish_summary(&messages) {
-                    // 显式且成功的 finish_task：非空 summary 优先，否则回落到本轮正文。
-                    let body = message.content.clone().unwrap_or_default();
-                    // 正文气泡只放 headline：完整报告由前端结论卡渲染，铺两遍是重复。
-                    let headline = if summary.trim().is_empty() {
-                        body.clone()
-                    } else {
-                        summary
-                    };
+                // finish_task 的显式收尾优先于正文：模型成功调用它，本轮就在这里结束。
+                //
+                // **不再有 summary**（2026-11 删除）：结论由工具结果行里的 `blocks` 承载，
+                // 前端按 DSL 渲染成结论卡；Done 事件只带上模型本轮写过的正文，不再用一句
+                // 摘要顶替它。用户读到的过程与卡片都在，没有任何一段被浓缩或折叠。
+                if last_finish_result(&messages).is_some() {
                     // **carry 必须在这里一起消费**（2026-11-21 修）。
                     //
                     // `carry` 是「之前某轮被截断 / 断流时已经流式交付给前端、但没有落成
@@ -710,21 +706,17 @@ async fn run_exec_inner(
                     // 于事件流里，终态回收一过就再也查不到（用户看到的就是「回答从中途
                     // 开始」）。
                     //
-                    // 处置与循环末尾那条完全一致：拼进去就等于消费掉（`std::mem::take`），
-                    // 不留「下一轮再拼一遍」的机会。carry 在前——它属于更早的那一段。
-                    let text = if carry.is_empty() {
-                        headline
-                    } else {
-                        format!("{}{headline}", std::mem::take(&mut carry))
-                    };
-                    // 结论行同时吸收了 `carry` 里那几段半截正文（它们没有自己的历史行），
-                    // 所以它的落库声明必须把那些块的 id 一并报上——否则那几段 live 副本
-                    // 永远摘不掉，与结论行里的同一段文字重复。本轮正文块已归 assistant 行，
-                    // 不在这里再报一次。
-                    let summary_id = persist_finish_summary(state, session_id, &text, &body);
-                    if let Some(id) = summary_id {
+                    // 处置与循环末尾那条完全一致：作为 assistant 行落库（`persist_carry`），
+                    // 并把那些 live 块报成已落库，避免与历史行重复。
+                    let mut text = message.content.clone().unwrap_or_default();
+                    if !carry.is_empty() {
+                        let earlier = std::mem::take(&mut carry);
                         let absorbed = std::mem::take(&mut carry_blocks);
-                        emit_block_persisted(sink, id, &absorbed);
+                        match persist_carry(state, session_id, &earlier) {
+                            Some(id) => emit_block_persisted(sink, id, &absorbed),
+                            None => return Some(format!("{earlier}{text}")),
+                        }
+                        text = format!("{earlier}{text}");
                     }
                     stop_check!();
                     return Some(text);

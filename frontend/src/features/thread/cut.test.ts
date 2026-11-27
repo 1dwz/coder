@@ -186,31 +186,26 @@ describe('parseToolCalls', () => {
 })
 
 /**
- * 呈现意图：`cut` **只抄后端声明**，不做任何推断。
- *
- * 为什么这些用例的判据是「有声明才生效」而不是「看内容像不像」：三个判断原先都在前端
- * （扫 finish 往回走 / 正文全等 / 工具名归一），各自都留下过实测缺陷，而依据全在服务端。
- * 判据搬到 `crates/app/src/agent/message_view.rs` 之后，前端这一侧的契约只剩一条：
- * **声明说什么就是什么，没有声明就什么都不做**。这里钉的就是这条契约。
- *
- * 判据的行为口径（哪些行会被声明成 `folded` / `echo`）由 Rust 侧那组用例守着，
- * 两边的分工见 `message_view.rs` 的模块文档。
+ * 判据搬回服务端之后，前端这一侧的契约只剩一条：**展示器键只读后端声明**。
+ * 过程叙述折叠与结论回声已随 summary 一起删除（2026-11 操作者要求）：正文一律
+ * 原样显示，没有任何 `folded` / `echo` 输入能让它被收起或藏掉。
  */
 describe('呈现意图：只读后端声明（不推断）', () => {
-  it('assistant 行的 processText / conclusionEcho 直接取自 render', () => {
+  it('assistant 行不折叠、不藏：即使消息里带着旧的 render.folded / render.echo', () => {
+    // 旧库/旧声明不得让正文消失：`cut` 不再读这两个键。
     seq = 1
+    const legacy = { folded: true, echo: true } as unknown as ChatMessage['render']
     const rows = cut([
-      msg({ role: 'assistant', content: '过程交代', render: { folded: true } }),
-      msg({ role: 'assistant', content: '结论正文', render: { echo: true } }),
+      msg({ role: 'assistant', content: '过程交代', render: legacy }),
+      msg({ role: 'assistant', content: '结论正文', render: { ...legacy } }),
     ])
-    const a = rows[0]!
-    const b = rows[1]!
-    expect(a.kind === 'assistant' && a.processText).toBe(true)
-    expect(b.kind === 'assistant' && b.conclusionEcho).toBe(true)
+    expect(rows[0]!.kind).toBe('assistant')
+    expect(rows[1]!.kind).toBe('assistant')
+    expect(rows[0]!.kind === 'assistant' && 'processText' in rows[0]!).toBe(false)
+    expect(rows[1]!.kind === 'assistant' && 'conclusionEcho' in rows[1]!).toBe(false)
   })
 
-  it('没有 render 时一律不折、不藏——哪怕内容形态与真实收尾一模一样', () => {
-    // 反向对照：把 `cut` 改成「按 finish 往回扫」或「正文与 summary 全等就藏」→ 本用例红。
+  it('收尾前后的正文都原样成为行——不按内容形态推断', () => {
     seq = 1
     const rows = cut([
       msg({ role: 'user', content: '做个事' }),
@@ -219,13 +214,17 @@ describe('呈现意图：只读后端声明（不推断）', () => {
         role: 'tool',
         tool_call_id: 'f1',
         tool_name: 'finish_task',
-        tool_result: JSON.stringify({ ok: true, finished: true, summary: '做完了，一句话交代' }),
+        tool_result: JSON.stringify({
+          ok: true,
+          finished: true,
+          v: 4,
+          status: 'done',
+          blocks: [{ t: 'md', v: '做完了，一句话交代' }],
+        }),
       }),
       msg({ role: 'assistant', content: '做完了，一句话交代' }),
     ])
-    const assistants = rows.filter((r) => r.kind === 'assistant')
-    expect(assistants.map((r) => r.kind === 'assistant' && r.processText)).toEqual([false, false])
-    expect(assistants.map((r) => r.kind === 'assistant' && !!r.conclusionEcho)).toEqual([false, false])
+    expect(rows.filter((r) => r.kind === 'assistant')).toHaveLength(2)
   })
 
   it('工具行的 view 取自**结果行**的声明', () => {
@@ -265,8 +264,8 @@ describe('呈现意图：只读后端声明（不推断）', () => {
     seq = 1
     const input = [
       msg({ role: 'user', content: 'u' }),
-      msg({ role: 'assistant', content: 'a1', render: { folded: true } }),
-      msg({ role: 'assistant', content: 'a2', render: { echo: true } }),
+      msg({ role: 'assistant', content: 'a1' }),
+      msg({ role: 'assistant', content: 'a2' }),
       msg({ role: 'tool', tool_call_id: 'c1', tool_name: 'x', tool_result: 'r', render: { view: 'read_file' } }),
     ]
     expect(cut(input)).toHaveLength(input.length)

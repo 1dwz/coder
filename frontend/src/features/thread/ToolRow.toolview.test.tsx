@@ -276,13 +276,13 @@ describe('ToolRow：专属卡片分派不被破坏', () => {
     const raw = JSON.stringify({
       ok: true,
       finished: true,
-      v: 3,
-      summary: '结论一句',
+      v: 4,
       status: 'done',
-      report: { blocks: [{ t: 'text', v: '正文' }] },
+      blocks: [{ t: 'text', v: '结论一句' }, { t: 'text', v: '正文' }],
     })
     const { container } = render(<ToolRow name="finish_task" args={{}} result={raw} running={false} />)
     expect(screen.getByText('结论一句')).toBeTruthy()
+    expect(screen.getByText('正文')).toBeTruthy()
     // 普通工具卡的特征不该出现
     expect(container.querySelector('.f-tool')).toBeNull()
   })

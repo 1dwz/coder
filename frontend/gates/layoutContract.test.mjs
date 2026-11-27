@@ -458,47 +458,25 @@ t('⑥′ 发送是主操作：实心色底 + 反色字，且箭头不进可访�
 })
 
 /**
- * ⑦ 折叠的过程叙述必须与正文**同字号**，且折叠态自身要给出可展开的线索。
+ * ⑦ 正文不折叠（2026-11 操作者要求）。
  *
- * 真实缺陷（2026-10-30 操作者报「有两种字体大小 下面大的刷新后变成上年展示的小字体了」）：
- * 同一条正文在流式期走 `LiveBlock`（`f-msg--live`，继承 body 的 13px 完整展开），
- * 落库后走 `.f-msg--folded > summary`（曾是 11.5px 的一行摘要）。用户刷一下，
- * 同一段字就变小了——「刷新后字体变小」不是错觉，是两条渲染路径的字号不同。
+ * 旧规则钉的是「折叠行与正文同字号」。现在折叠本身被删除：模型写出来的过程就是
+ * 内容，收成一行会让「输出了一大段最后变成一小点」。这条守住删除结果——样式表里
+ * 不得再出现 `.f-msg--folded`（组件与 `cut` 也已不再产出它），否则那套视觉会以
+ * 死规则的形式长回来，下一次有人按它接线就会把折叠带回来。
  *
- * 两层防护缺一不可：
- * - **判据侧**（`cut.ts::decorateProcessText`）：不再把「回合内除最后一条」全折
- *   （实测那一版折掉 91.9% 的正文），只在成功 finish 之前收窄地折；
- * - **样式侧**（本条）：即便折了，它承载的仍是模型正文，字号与颜色跟正文对齐，
- *   可折叠性由行数与 `▸` 指示符表达，不由缩字号表达。
- *
- * 反向对照（实测）：把 `font-size: inherit` 改回 `var(--fs-115)` → 本用例红。
+ * 反向对照：在 `features.css` 里加回一条 `.f-msg--folded > summary { … }` → 本用例红。
  */
-t('⑦ 折叠的过程叙述必须与正文同字号（不得小于正文一档）', () => {
-  const sum = block(FEATURES, '.f-msg--folded > summary')
+t('⑦ 正文不再有折叠样式（`.f-msg--folded` 必须已删除）', () => {
   assert.ok(
-    /font-size:\s*inherit/.test(sum),
-    '.f-msg--folded > summary 必须 font-size: inherit —— 它承载的是正文，' +
-      '缩一档会让「流式期 13px、刷新后 11.5px」（2026-10-30 操作者报的「两种字体大小」）重新出现',
+    !/\.f-msg--folded\b/.test(FEATURES),
+    'features.css 里还有 .f-msg--folded 规则——折叠已删除，留着它只会让下一个人按它接线',
   )
+  const thread = readFileSync(join(ROOT, 'src/features/thread/Thread.tsx'), 'utf8')
   assert.ok(
-    !/font-size:\s*var\(--fs-(11|115)\)/.test(sum),
-    '.f-msg--folded > summary 不得使用比正文更小的字号令牌（--fs-11 / --fs-115）',
+    !/f-msg--folded|processText/.test(thread),
+    'Thread.tsx 里还有折叠分支——正文必须原样渲染',
   )
-  // 颜色可以弱一档（它是「这条可收」的提示），但不能是 --text-faint 那档——
-  // 与 11.5px 叠在一起时，实测那才是「看起来像换了种字体、还读不清」的组合。
-  assert.ok(
-    /color:\s*var\(--text-dim\)/.test(sum),
-    '.f-msg--folded > summary 的颜色用 --text-dim（弱一档但仍达 AA）；--text-faint + 小字号是读不清的组合',
-  )
-})
-
-t('⑦′ 折叠态必须有自绘的展开指示符（`list-style: none` 去掉了原生三角）', () => {
-  const before = /\.f-msg--folded\s*>\s*summary::before\s*\{([^}]*)\}/.exec(FEATURES)
-  assert.ok(before, '找不到 .f-msg--folded > summary::before —— 折叠态没有可展开的视觉线索')
-  assert.match(before[1], /content:\s*'▸'/, 'summary::before 必须画 ▸（折叠态）')
-  const open = /\.f-msg--folded\[open\]\s*>\s*summary::before\s*\{([^}]*)\}/.exec(FEATURES)
-  assert.ok(open, '找不到 .f-msg--folded[open] > summary::before —— 展开后指示符不会变成 ▾')
-  assert.match(open[1], /content:\s*'▾'/, '展开态必须变成 ▾（否则开合两态在界面上无法区分）')
 })
 
 /**

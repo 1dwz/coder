@@ -86,9 +86,8 @@ describe('历史重建：思考过程不得丢失', () => {
    * 判据：这些行必须是**正常**行（`.f-msg--ai`，思考可展开），不是折叠行；
    * 且没有正文时不得渲染空的 `.f-msg__body`。
    *
-   * 折叠判据 2026-11 已搬到服务端（`agent::message_view`）：「正文为空不折」那一档
-   * 由 `message_view::tests::只思考无正文的轮次不得被折成空行` 钉住。本用例继续守
-   * **渲染侧**：即使收到 `folded`，没有正文时也不得出现空 summary / 空 body
+   * 2026-11：服务端的折叠判据与渲染侧的折叠分支都已删除（正文一律原样显示）。
+   * 本用例守的是**留下的那部分**：只有思考、没有正文的轮次不得出现空的 `.f-msg__body`
    * （反向对照：把 `AssistantText` 的 `hasText` 判断去掉 → `.f-msg__body` 计数变红）。
    */
   it('成功收尾之后，「只思考无正文」的轮次也不得折成空行', () => {
@@ -103,10 +102,10 @@ describe('历史重建：思考过程不得丢失', () => {
       msg({
         id: 5,
         role: 'tool',
-        content: '{"ok":true,"finished":true,"summary":"结论"}',
+        content: '{"ok":true,"finished":true,"status":"done","blocks":[{"t":"text","v":"结论"}]}',
         tool_call_id: 'f1',
         tool_name: 'finish_task',
-        tool_result: '{"ok":true,"finished":true,"summary":"结论"}',
+        tool_result: '{"ok":true,"finished":true,"status":"done","blocks":[{"t":"text","v":"结论"}]}',
       } as Partial<ChatMessage>),
     ])
 

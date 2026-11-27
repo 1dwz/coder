@@ -1,7 +1,7 @@
 //! 工具描述里必须说清「必填项在哪」——这是 45% finish_task 失败率换来的教训。
 //!
 //! 真实数据（本机 data.db，2065 条 tool 行）：
-//! - finish_task 20 次调用 10 次失败，全是必填项漏写（summary / report.status）；
+//! - finish_task 20 次调用 10 次失败，全是必填项漏写 / 放错层级（summary / status / blocks）；
 //! - edit_file 只传 path 会撞「缺少 edits 或 old_string」，而 schema 的 required 只有 path；
 //! - search_code 的 required 是空数组，只传 path 会撞「缺少 pattern」。
 //!
@@ -12,14 +12,14 @@ use crate::tools;
 
 #[test]
 fn 描述必须点明必填项与至少给一个的组合() {
-    // finish_task：三个必填项都在外层（线上 5/11 失败源于层级/漏写）
+    // finish_task：两项必填都在外层，且明确「没有 summary」（线上 5/11 失败源于层级/漏写）
     let f = finish::tool_def();
     assert!(
         f.description.contains("必填"),
         "finish_task 描述必须点明必填项：{}",
         f.description
     );
-    for k in ["summary", "status", "report.blocks"] {
+    for k in ["status", "blocks"] {
         assert!(
             f.description.contains(k),
             "finish_task 描述必须点明 `{k}` 是必填项"

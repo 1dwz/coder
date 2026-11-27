@@ -172,18 +172,18 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
   `Lagged` 时回 DB 补齐；无活跃 entry 时退化为 DB 轮询。
 - **终态收敛**：`finish_run` 在**同一事务**里删掉该 run 的重型事件、只留一条紧凑
   `outcome` 摘要（带 `terminal: true`，使重放本身就能收尾）。前端对终态 run 一律改从
-  `messages` 加载——所以终态正文**必须**也落进 `messages`（`persist_finish_summary`
-  就是为「模型只把结论写进 `finish_task.summary`」补的那条）。
-- **结论只显示一次**：`finish_task.summary` 是唯一交付结论，渲染成结论卡
-  （`frontend/src/features/thread/FinishCard.tsx`）；同一轮的正文折叠成一行「过程叙述」。
-  折叠对**两条渲染路径**都做（本轮实时 UI blocks / 刷新后 `messages`），只做一条会重演
-  「实时看到的与刷新后不一致」。结论是**结构化 JSON**（`{status, sections?, md?}`，见
-  `CONFIGURATION.md` 的 finish 契约），前端按块渲染；`md` 块做净化后再显示。用户文档见 `CONFIGURATION.md` §6.4，
+  `messages` 加载——所以终态正文**必须**也落进 `messages`（`agent::round_support::persist_carry`
+  负责把 `carry` 里那几段没有自己历史行的半截正文补成 assistant 行）。
+- **结论只交付一次**：`finish_task` 的结果（`{status, blocks[]}`）由工具行承载，渲染成结论卡
+  （`frontend/src/features/thread/FinishCard.tsx`）；没有 summary、没有 report 包装层，
+  第一块就是用户读到的开头。结论是**结构化 DSL**（九种块，见 `finish.rs::report_contract`），
+  前端按块渲染；`md` 块做净化后再显示。用户文档见 `CONFIGURATION.md`。
   判据与实测见 `.coder/memory/agent-任务生命周期.md`。
+- **正文不折叠、不藏**（2026-11）：模型的每段正文都原样进入对话流；没有「过程叙述折叠」，
+  也没有「结论回声」。这两条判据与对应渲染已删除，旧数据照常全文显示。
 - **呈现意图是服务端事实**（`agent::message_view`）：`GET /api/sessions/:id/messages` 给每行
-  附一个 `render`（`{view?, folded?, echo?}`，缺席即该意图不成立），声明「这一行怎么显示」。
-  三个判断——哪条正文是过程叙述、哪条是结论回声、这次工具调用用哪种展示器——的依据全在
-  服务端（回合结构 / 与卡正文判等 / 工具名归一），客户端只消费声明，不得再从内容反推。
+  附一个 `render`（`{view?}`，缺席即无意图），声明「这次工具调用用哪种展示器」。依据在
+  服务端（工具名归一），客户端只消费声明，不得再从内容反推。
   运行期同名字段走 `block_start.data.view`（同一归一化实现），因此流式期与 F5 之后选中同一张卡。
   **投影在读时算而不是落库**：它是「当前可见行集合」的函数，压缩与 `include_superseded`
   会改变可见集，写死的标记会变成过期事实。

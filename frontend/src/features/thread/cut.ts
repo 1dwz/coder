@@ -18,7 +18,7 @@ import type { ChatMessage } from '@/api/types'
  * ## 行类型
  *
  * - `user`：用户气泡（含 pending 补入）；
- * - `assistant`：正文气泡（`processText` 表示「本轮过程叙述」，可折叠成一行）；
+ * - `assistant`：正文气泡（不折叠：过程与结论都是正文）；
  * - `tool`：工具行（assistant 的 tool_calls 与 tool 结果配对后合并成一行）；
  * - `notice`：系统/上下文卡片（kind=context / background_task）。
  */
@@ -31,7 +31,7 @@ type ToolCall = {
 
 export type Row =
   | { kind: 'user'; msg: ChatMessage; key: string }
-  | { kind: 'assistant'; msg: ChatMessage; key: string; processText: boolean; conclusionEcho?: boolean }
+  | { kind:'assistant'; msg: ChatMessage; key: string }
   /**
    * 运行中插入的消息（`kind='input'`）：**只在模型真的看到它之后**才存在。
    *
@@ -237,9 +237,7 @@ export function cut(messages: ChatMessage[]): Row[] {
           kind: 'assistant',
           msg: m,
           key: `a-${m.id}`,
-          // 三个判断全部只读后端声明（见文件头「只做映射，不做判断」）。
-          processText: m.render?.folded === true,
-          conclusionEcho: m.render?.echo === true,
+          // 只做映射：正文不起折叠，展示器键由后端声明（见文件头）。
         })
       }
       for (const c of calls) {

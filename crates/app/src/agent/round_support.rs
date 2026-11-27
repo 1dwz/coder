@@ -119,7 +119,7 @@ pub(crate) fn reasoning_only_finish(
 ///   解析必须吃得下带换行的 JSON）；
 /// - 命中后返回**第一个**（即最新的那个）——同轮多个同种结果时取最后一个，
 ///   正是 `iter().rev()` 的结果。
-fn last_tool_result(messages: &[ChatMessage]) -> Option<serde_json::Value> {
+pub(crate) fn last_finish_result(messages: &[ChatMessage]) -> Option<serde_json::Value> {
     for m in messages.iter().rev() {
         if m.role != "tool" {
             if m.role == "assistant" {
@@ -142,56 +142,38 @@ fn last_tool_result(messages: &[ChatMessage]) -> Option<serde_json::Value> {
     None
 }
 
-/// 从本轮已回填的 tool 结果里抽出 finish_task 的 summary（可空）。
+/// 终态正文落库：把 `carry` 里那几段**流式已交付、但没有自己的历史行**的半截正文
+/// 补写成一条 assistant 消息。
 ///
-/// 调用点在 `execute_tool_round` 之后，messages 末尾已是本轮全部 tool 结果。
-/// 同轮多个 finish_task（模型幻觉）取最后一个成功结果。
-pub(crate) fn last_finish_summary(messages: &[ChatMessage]) -> Option<String> {
-    let v = last_tool_result(messages)?;
-    Some(
-        v.get("summary")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string(),
-    )
-}
-
-/// 终态结论落库：模型只把结论写进 `finish_task.summary`、本轮没吐任何正文时补一条 assistant 消息。
+/// 为什么必须补：`finish_run` 在终态时删掉该 run 的全部重型事件，只留一条 `outcome`
+/// 摘要（见 `db::outcome_payload`），前端刷新/重放对终态 run 一律改从 `messages` 表加载。
+/// 不补的话，那段正文只存在于事件流里，**F5 之后在对话流里消失**。
 ///
-/// 为什么必须补：`finish_run` 在终态时删掉该 run 的全部重型事件，只留一条 `outcome` 摘要
-/// （见 `db::outcome_payload`），前端刷新/重放对终态 run 一律改从 `messages` 表加载。
-/// 于是若结论只存在于 `Done` 事件与折叠的工具卡里，**F5 之后用户在对话流里看不到答案正文**。
-///
-/// 正文与 summary 相同（模型自己说过一遍）时不补，避免同一段话出现两条气泡。
+/// 结论本身（`finish_task.blocks`）不再落成 assistant 行：它由工具结果行承载，
+/// 前端按 DSL 渲染成结论卡（2026-11 删 summary 后口径）。这里只处理 `carry`。
 ///
 /// 返回新行 id（写了一行才 `Some`）：调用方要拿它发 `BlockPersisted`，
-/// 把被这条结论行吸收掉的 live 块（`carry` 里那几段）报成「已落库」。
-pub(crate) fn persist_finish_summary(
-    state: &SharedState,
-    session_id: &str,
-    text: &str,
-    body: &str,
-) -> Option<i64> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed == body.trim() {
+/// 把被这条正文行吸收掉的 live 块报成「已落库」。
+pub(crate) fn persist_carry(state: &SharedState, session_id: &str, carry: &str) -> Option<i64> {
+    let trimmed = carry.trim();
+    if trimmed.is_empty() {
         return None;
     }
     match state
         .db
-        .insert_message(session_id, NewMessage::assistant(text))
+        .insert_message(session_id, NewMessage::assistant(trimmed))
     {
         Ok(m) => Some(m.id),
         Err(e) => {
-            // 不阻断收尾：Done 事件已带正文，本轮视图正常，只是刷新后这条结论只剩工具卡。
-            tracing::warn!(session = %session_id, "终态结论落库失败（刷新后只剩工具卡）: {e:#}");
+            // 不阻断收尾：Done 事件已带正文，本轮视图正常，只是刷新后那段正文会丢。
+            tracing::warn!(session = %session_id, "终态正文落库失败（刷新后少一段）：{e:#}");
             None
         }
     }
 }
-
 // `resolve_builtin_tool` 以 `pub(crate)` 转出（测试与其它模块要判断工具名归一，
 // 不该各自照抄一份容错匹配规则）。
-// 其余三个只在 agent 内部使用，保持私有导入。
+// 其余两个只在 agent 内部使用，保持私有导入。
 
 // 工具调用序列自愈（归位 / 孤儿修补 / 占位构造）已抽到 `agent/tool_calls.rs`——
 // 那四条只操作 `Vec<ChatMessage>`，不碰 AppState / DB / LLM 客户端。

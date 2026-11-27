@@ -559,11 +559,14 @@ async fn 活跃会话拉历史不把进行中工具写成中断() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 呈现意图随消息下发（服务端权威）：折叠 / 结论回声 / 展示器键三件都由后端声明。
+/// 呈现意图随消息下发（服务端权威）：展示器键由后端声明。
 ///
 /// 为什么必须在**端点层**钉：投影算对了却没接进响应，前端拿到的仍是裸消息——
 /// 纯函数单测全绿、界面照旧（本仓记过「算对了但没接线」的形态两回）。
-/// 反向对照：把 `list_messages` 里的 `annotate` 换回裸 `m` → 本用例四条断言全红。
+/// 反向对照：把 `list_messages` 里的 `annotate` 换回裸 `m` → 本用例的 view 断言全红。
+///
+/// 2026-11：折叠（`folded`）与结论回声（`echo`）随 summary 一起删除——收尾前的正文
+/// 是正文、与卡正文相同的行也是正文，后端不再声明任何「该藏起来」的意图。
 #[tokio::test]
 async fn 消息端点下发呈现意图() {
     let (state, dir) = crate::test_support::state("list-msg-render");
@@ -579,11 +582,10 @@ async fn 消息端点下发呈现意图() {
             "c1",
             "finish_task",
             "{}",
-            r#"{"ok":true,"finished":true,"summary":"结论"}"#,
+            r#"{"ok":true,"finished":true,"v":4,"status":"done","blocks":[{"t":"md","v":"结论"}]}"#,
         ),
     )
     .unwrap();
-    // 后端 `persist_finish_summary` 另落的回声
     db.insert_message(&sid, crate::db::NewMessage::assistant("结论"))
         .unwrap();
     // 模型幻觉出的工具名（`Read-File`）：展示器键必须已归一
@@ -608,16 +610,8 @@ async fn 消息端点下发呈现意图() {
     assert_eq!(msgs.len(), 5, "五条消息都要下发: {v}");
 
     assert_eq!(
-        msgs[1]["render"]["folded"], true,
-        "收尾之前的正文要声明折叠"
-    );
-    assert_eq!(
         msgs[2]["render"]["view"], "finish_task",
         "工具行要有展示器键"
-    );
-    assert_eq!(
-        msgs[3]["render"]["echo"], true,
-        "与卡正文逐字相同的行要声明回声"
     );
     assert_eq!(
         msgs[4]["render"]["view"], "read_file",
@@ -627,6 +621,13 @@ async fn 消息端点下发呈现意图() {
         msgs[0].get("render").is_none(),
         "没有呈现意图的行不带 render 键（否则每行都多一个空对象）"
     );
+    for i in [1usize, 3] {
+        let r = &msgs[i]["render"];
+        assert!(
+            r["folded"].is_null() && r["echo"].is_null(),
+            "第 {i} 行不得再有折叠/回声声明：{r}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

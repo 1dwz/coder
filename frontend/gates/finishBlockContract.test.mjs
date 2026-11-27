@@ -1,4 +1,4 @@
-// 门禁：结论卡的**块清单**必须前后端逐字一致（ADR：结论卡 v3）。
+// 门禁：结论卡的**块清单**必须前后端逐字一致（结论卡 v4 DSL：`{status, blocks}`）。
 //
 // 为什么必须有：后端 `finish::BLOCK_TYPES` 是「模型能写哪些 t」的白名单，前端
 // `FinishCard.tsx::BLOCK_RENDERERS` 是「哪些 t 有专门渲染器」。两边漂移的症状是
@@ -10,7 +10,8 @@
 // 判据（照 `askContract.test.mjs` 的范式：解析 Rust 源码，不靠人记得同步）：
 //   ① `BLOCK_TYPES` 的字符串集合 == `BLOCK_RENDERERS` 的键集合
 //   ② 两侧都解析到了足量结果（否则正则失配会让本门禁静默变绿）
-//   ③ 工具 description 里列的块类型也必须覆盖同一集合（模型只读 description）
+//   ③ `report_contract`（模型读的唯一契约）必须与 `BLOCK_TYPES` 逐项一致——两个方向：
+//      契约少一种 → 模型不会写；契约多一种 → 模型写出一个后端不认的渲染器名
 //   ④ `files` 条目点开的预览窗口（`FilePeek`）：目标行两条通道、行号列不塌、
 //      限高内滚、行号用后端给的绝对行号——这四条都是「不报错、只是显示不对」的静默退化。
 import assert from 'node:assert/strict'
@@ -97,15 +98,15 @@ t('块清单前后端逐字一致（后端加一种而前端没渲染器 = 静�
   )
 })
 
-t('工具描述里列出的块类型覆盖同一集合（模型只读 description）', () => {
-  // `report_contract()` 是模型看到的唯一说明。它漏一种，模型就不会写那一种——
-  // 而渲染器还在那里等着，看起来「支持」，实际永远收不到。
-  const missing = rustBlockTypes().filter((t2) => {
-    // 契约里每种块形如 `· text   {t, v}`；用「行首的 `· name`」判，避免被
-    // 正文里的普通单词误命中（例如 `note` 会出现在句子里）。
-    return !new RegExp(`·\\s*${t2}\\b`).test(rust)
-  })
-  assert.deepEqual(missing, [], `report_contract 没有列出这些块类型：${missing.join(', ')}`)
+t('结构契约与 BLOCK_TYPES 逐项一致（模型只读 description，多余的类型同样有害）', () => {
+  // `report_contract()` 是模型看到的唯一说明。漏一种它就不会写，多一种它就会写一个
+  // 后端（以及前端）不认的渲染器名。所以这里要求**集合相等**，而不是「至少覆盖」。
+  // 契约里每种块形如 `- text: {t, v}`；用行首的 `- name:` 认，避免被正文里的普通单词误命中。
+  const listed = [...rust.matchAll(/^\s*- ([a-z]+): \{/gm)].map((m) => m[1])
+  assert.ok(listed.length >= 9, `report_contract 只解析到 ${listed.length} 个块类型（期望 ≥9）——正则失配`)
+  const a = [...new Set(rustBlockTypes())].sort()
+  const b = [...new Set(listed)].sort()
+  assert.deepEqual(b, a, `report_contract 与 BLOCK_TYPES 不一致：契约=${b.join(',')} 白名单=${a.join(',')}`)
 })
 
 t('前端只认 blocks 一种形状（连旧版判据也不留）', () => {

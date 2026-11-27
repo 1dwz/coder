@@ -85,9 +85,11 @@ agent 会在**没人点停止**时自行退出，终态写成无原因的 error�
   「请重试」——那不是失败，还诱导用户重跑已成功的任务。
 - 无工具 + 无正文：追问一次（`EMPTY_ROUND_HINT`），仍空轮则 error。
 - `finished:true` 但 `ok:false` **不得**收尾。同轮混发其它工具时，本轮全跑完再结束。
-- **终态结论必须落进 `messages`**（`agent::persist_finish_summary`）：模型常只在 `summary` 里写结论、
-  那一轮不吐正文，而前端对终态 run 一律从 `messages` 加载——不补这条 assistant 消息，**F5 之后看不到答案**。
-- 复述的两行正文**保留在库里**（审计事实），只在渲染层折叠（见 `.coder/memory/前端流式与消息流.md`）。
+- **终态正文必须落进 `messages`**（`agent::round_support::persist_carry`）：`carry` 里那几段被截断 /
+  断流时已流式交付、但没有自己的 assistant 行的半截正文，必须在收尾时补成一条消息——前端对终态 run
+  一律从 `messages` 加载，不补就 **F5 之后丢一段**。结论本身由 `finish_task` 的工具行承载，不另落气泡。
+- **正文不折叠、不藏**（2026-11 删除）：过程叙述折叠与结论回声的判据与渲染都已移除，旧数据照常全文显示
+  （见 `.coder/memory/前端流式与消息流.md`）。
 
 **五个恢复配额必须分开计数**（`RecoveryBudget` 是结构体不是 bool）：`compact_used`（溢出压缩）、
 `retry_used`（抖动重试）、`stream_continues`（流中断续写，3）、`continues_used`（截断续写，2）、
@@ -98,13 +100,14 @@ agent 会在**没人点停止**时自行退出，终态写成无原因的 error�
 
 ## `finish_task` 的结论契约
 
-- `summary`：一句话结论，**纯文本、不限字数**，含 HTML 标签**直接拒绝**（转义会让模型以为写对了）。
-- 结果形状 `{summary, status, report:{blocks[]}}`：块 `t ∈ text|list|checks|files|kv|table|code|md|note`
+- **没有 summary**（2026-11 删除）：一段浓缩摘要既不是正文、又会与结论卡抢位置；`blocks` 的第一块就是开头。
+- 结果形状 `{status, blocks[]}`（v4）：块 `t ∈ text|list|checks|files|kv|table|code|md|note`
   （白名单 `finish.rs::BLOCK_TYPES`，**未知 `t` 放行**，前端降级渲染并标「未识别的块」）。
-- **任何字段都不限长度**（见 `.coder/memory/前端展示.md`）。**唯一校验点** `finish.rs::validate_report`。
-- **旧形状明确拒绝，不静默忽略**：`report.sections`、顶层 `report.md`、顶层 `blocks` 都返回 `ok:false`
-  并给改写指引——静默忽略会让模型以为写对了、用户看到空卡。
-- 模型把 HTML 包进 ```html 围栏时 `unwrapCodeFence` 剥外壳，否则渲染成一整块源码。
+- **任何字段都不限长度**（见 `.coder/memory/前端展示.md`）。**唯一校验点** `finish.rs::validate_blocks`；
+  空块（空正文 / 空条目）**保留**，静默丢块曾导致正常正文一起消失。
+- **旧形状**：v3 的 `{summary, status, report:{blocks}}` 传到 `report` 里时**救它的 blocks**（不丢交付物），
+  但带 `summary` 的调用明确拒绝并给改写指引；`report.sections`、顶层 `report.md` 同样返回 `ok:false`。
+- 渲染器按 `t` 渲染；旧卡（v3）的块列表由前端 `blocksOf` 一处兜底读出。
 
 ## 队列推进与终态的顺序（强制）
 

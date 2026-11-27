@@ -7,20 +7,22 @@ import { renderMarkdown } from '@/text/markdown'
 import { FilePeek, type PeekTarget } from './FilePeek'
 
 /**
- * 结论卡：`finish_task` 的**唯一**交付结论（v3 块列表）。
+ * 结论卡：`finish_task` 的**唯一**交付结论（v4 DSL：`{status, blocks[]}`）。
  *
- * 协议只有一种形状：`{summary, status, report: {blocks[]}}`——
- * `status` 与 `summary` 都在**外层**，`report` 只剩块列表。
+ * 协议只有一种形状：`status` 与 `blocks` 都在**外层**。没有 summary（2026-11 删除），
+ * 也没有 `report` 包装层；第一块就是用户读到的开头。
  * 每块 `t` 是渲染器名。九种块住在本文件末尾的 `BLOCK_RENDERERS` 注册表里——
  * **加一种块只改那里与后端 `finish::BLOCK_TYPES` 两处**
  * （`finishBlockContract.test.mjs` 有一条跨语言守卫比对两侧清单，漏改即红）。
  *
- * **只做一种形状，不做旧格式兼容**（2026-10-28 决定）：`report.blocks` 必须是数组。
- * v1（HTML 串）、v2（`sections`）与「`status` 住在 `report` 里」都只属于历史形状，
- * 没有专门渲染路径，也不迁移线上 `messages.tool_result`（改写风险高于收益）。
+ * **只做一种形状，不做旧格式兼容**（2026-10-28 决定）：`blocks` 必须是数组。
+ * v1（HTML 串）、v2（`sections`）、v3（`{summary, status, report:{blocks}}`）都只属于
+ * 历史形状，没有专门渲染路径，也不迁移线上 `messages.tool_result`（改写风险高于收益）。
+ * 旧卡今天仍能显示：**块列表取哪个键**由 `blocksOf` 一处兜底（v3 的 `report.blocks`），
+ * 其余（v1/v2）显示标题栏与「没有分块内容」，不会整张消失。
  *
  * 实测依据（2026-11-22 线上库存量快照）：4/4 条 `finish_task` 结果都是外层
- * `status` + `report.blocks`，旧形状零命中。
+ * `status` + 块列表（当时在 `report.blocks` 里）；v4 起块列表直接在外层 `blocks`。
  */
 
 type FinishCheck = { label?: string; value?: string; ok?: boolean }
@@ -40,6 +42,7 @@ type FinishBlock = {
   open?: boolean
 }
 
+/** v3 历史形状的包装层（只用于读出块列表，不渲染）。 */
 type FinishReport = {
   blocks?: FinishBlock[]
 }
@@ -48,9 +51,10 @@ export type FinishResult = {
   ok?: boolean
   finished?: boolean
   v?: number
-  summary?: string
-  /** `done | partial | blocked`（与 summary 平级，2026-11 起） */
+  /** `done | partial | blocked`（外层，与 blocks 平级） */
   status?: string
+  blocks?: FinishBlock[]
+  /** 历史形状（v3）的包装层；读块时兜底，不渲染。 */
   report?: FinishReport
   truncated?: boolean
   outcome?: string
@@ -75,11 +79,9 @@ export function FinishCard({
   /** 文件预览按会话定位工作区；没有它时 `files` 只显示路径、不给可点入口。 */
   sessionId?: string
 }) {
-  const summary = typeof result.summary === 'string' ? result.summary : ''
-  const report = result.report
   // status 只认外层；旧形状在线上库零命中，不做内层回落。
   const status = result.status ?? (result.outcome === 'blocked' ? 'blocked' : 'done')
-  const blocks = report?.blocks ?? []
+  const blocks = blocksOf(result)
   const [peek, setPeek] = useState<PeekTarget | null>(null)
 
   return (
@@ -106,7 +108,6 @@ export function FinishCard({
       }
     >
       <div className="f-finish">
-        {summary ? <p className="f-finish__headline">{summary}</p> : null}
         {blocks.length ? (
           blocks.map((b, i) => (
             <Block
@@ -116,8 +117,8 @@ export function FinishCard({
             />
           ))
         ) : (
-          // 没有块不等于「旧版」：新版也可以只给 summary（`blocks: []`）。
-          // 这里不编造一句「旧格式」的解释，避免把正常情况说成异常。
+          // v4 的 `blocks` 必填非空；走到这里只可能是更早的历史形状（v1/v2）或结果被截断。
+          // 不编造一句「旧格式」的解释，只说这一轮没有可显示的块。
           <p className="f-finish__headline">（本轮没有分块内容）</p>
         )}
         {result.outcome === 'blocked' && result.blocked_limit ? (
@@ -130,6 +131,16 @@ export function FinishCard({
       {peek ? <FilePeek target={peek} onClose={() => setPeek(null)} /> : null}
     </Box>
   )
+}
+
+/**
+ * 从结果里读块列表：v4 在 `result.blocks`，v3 历史形状在 `result.report.blocks`。
+ *
+ * 读侧兼容的目的只有一个——**历史卡片仍能显示它的块**。写入侧只产出 v4（`finish.rs`）。
+ */
+export function blocksOf(result: FinishResult): FinishBlock[] {
+  if (Array.isArray(result.blocks)) return result.blocks
+  return result.report?.blocks ?? []
 }
 
 /**

@@ -558,14 +558,9 @@ function RowView({ row, sessionId }: { row: ThreadRow; sessionId: string }) {
     )
   }
   if (row.kind === 'assistant') {
-    // 结论回声：本轮结论已由上面的结论卡承载（后端 `persist_finish_summary` 另落的那条
-    // assistant 消息与卡正文逐字相同）。渲染出来就是「卡片一遍、下面又一遍」。
-    // 判据在后端（`agent::message_view`，读时投影），这里只消费 `render.echo` 声明。
-    if (row.conclusionEcho) return null
     return (
       <AssistantText
         text={row.msg.content ?? ''}
-        folded={row.processText}
         reasoning={row.msg.reasoning ?? null}
       />
     )
@@ -614,28 +609,17 @@ function ReasoningBlock({ text, elapsedMs }: { text: string; elapsedMs?: number 
 
 function AssistantText({
   text,
-  folded,
   reasoning,
 }: {
   text: string
-  folded: boolean
   reasoning: string | null
 }) {
   const html = useMemo(() => renderMarkdown(text), [text])
   // 没有正文就不渲染 `.f-msg__body`：一个空的 markdown 容器在界面上是一条空白行
   // （实测一个 40 轮的会话有 108 个空 body 框）。只有思考的轮次由 `ReasoningBlock` 表达。
   const hasText = text.trim().length > 0
-  if (folded) {
-    const firstLine = text.split('\n').find((l) => l.trim()) ?? ''
-    return (
-      <details className="f-msg f-msg--ai f-msg--folded">
-        <summary>{firstLine.slice(0, 100)}{firstLine.length > 100 ? '…' : ''}</summary>
-        {/* 思考块在折叠气泡内部也要保留：折叠的是「过程冗长」，不该顺手把思考删掉。 */}
-        <ReasoningBlock text={reasoning ?? ''} />
-        <div className="f-msg__body" dangerouslySetInnerHTML={{ __html: html }} />
-      </details>
-    )
-  }
+  // **正文不折叠**（2026-11 操作者要求）：模型写出来的过程就是内容，收成一行会让
+  // 「输出了一大段最后变成一小点」。结论在 `finish_task` 的工具卡里，那一块另有渲染器。
   return (
     <div className="f-msg f-msg--ai">
       <ReasoningBlock text={reasoning ?? ''} />

@@ -16,8 +16,12 @@ import { ToolRow } from './ToolRow'
  * 必须有一条从 `ToolRow` 入口走「工具名 → 结论卡」的接线用例。
  */
 
-function result(report: FinishResult['report'], extra: Partial<FinishResult> = {}): FinishResult {
-  return { ok: true, finished: true, v: 3, summary: '一句话结论', report, ...extra }
+/** v4 形状：`{status, blocks}`（没有 summary、没有 report 包装）。 */
+function result(report: { blocks?: FinishResult['blocks'] }, extra: Partial<FinishResult> = {}): FinishResult {
+  // `extra` 放在后面：用例要能覆盖 status / outcome（`result({ blocks: [] }, { status: 'blocked' })`）。
+  // `status` 只在调用方没给时才默认 done：`outcome` 回落的用例需要「外层真的缺 status」。
+  const base: FinishResult = { ok: true, finished: true, v: 4, blocks: report.blocks }
+  return { ...base, ...extra, status: extra.status ?? ('outcome' in extra ? undefined : 'done') }
 }
 
 function renderCard(r: FinishResult) {
@@ -134,9 +138,8 @@ describe('结论卡：块列表渲染', () => {
 
 describe('结论卡：只有一种形状', () => {
   it('没有 blocks 的卡不报错，也不谎称「旧格式」', () => {
-    // 情形一：完全没有 report
-    const a = renderCard({ ok: true, finished: true, summary: '只有一句结论' })
-    expect(screen.getByText('只有一句结论')).toBeTruthy()
+    // 情形一：完全没有 blocks（v4 的 blocks 必填非空，这里只防历史/截断结果）
+    const a = renderCard({ ok: true, finished: true, v: 4, status: 'done' })
     expect(screen.getByText('（本轮没有分块内容）')).toBeTruthy()
     expect(screen.queryByText(/旧版/)).toBeNull()
     a.unmount()
@@ -145,13 +148,26 @@ describe('结论卡：只有一种形状', () => {
     const b = renderCard({
       ok: true,
       finished: true,
-      summary: '旧卡的一句话结论',
       report: { sections: [{ k: 'did', items: ['不该被渲染出来'] }] } as never,
     })
-    expect(screen.getByText('旧卡的一句话结论')).toBeTruthy()
     expect(screen.queryByText('不该被渲染出来')).toBeNull()
     expect(b.container.querySelectorAll('.f-finish__sec').length).toBe(0)
     expect(screen.queryByText(/旧版结论卡/)).toBeNull()
+  })
+
+  it('v3 历史卡（report.blocks）仍读出块列表；v3 的 summary 不再作为标题渲染', () => {
+    // 读侧兼容的唯一目的是历史卡片不丢内容：块取自 report.blocks，summary 已删除。
+    const r = renderCard({
+      ok: true,
+      finished: true,
+      v: 3,
+      summary: '旧卡的一句话结论',
+      status: 'done',
+      report: { blocks: [{ t: 'text', v: '历史块正文' }] },
+    } as unknown as FinishResult)
+    expect(screen.getByText('历史块正文')).toBeTruthy()
+    expect(screen.queryByText('旧卡的一句话结论')).toBeNull()
+    expect(r.container.querySelector('.f-finish__headline')).toBeNull()
   })
 
   it('blocks 为空数组时同样走「没有分块内容」而非报错', () => {
@@ -302,9 +318,12 @@ describe('结论卡：接线（ToolRow → FinishCard）', () => {
     const raw = JSON.stringify({
       ok: true,
       finished: true,
-      v: 3,
-      summary: '接线用例',
-      report: { blocks: [{ t: 'list', title: '做了什么', items: ['从 ToolRow 进来'] }] },
+      v: 4,
+      status: 'done',
+      blocks: [
+        { t: 'text', v: '接线用例' },
+        { t: 'list', title: '做了什么', items: ['从 ToolRow 进来'] },
+      ],
     })
     render(<ToolRow name="finish_task" args={{}} result={raw} running={false} />)
     expect(screen.getByText('接线用例')).toBeTruthy()
@@ -314,7 +333,7 @@ describe('结论卡：接线（ToolRow → FinishCard）', () => {
   })
 
   it('失败的 finish 调用仍渲染成普通工具行（让用户看见它没成功）', () => {
-    const raw = JSON.stringify({ ok: false, error: 'summary 必须纯文本' })
+    const raw = JSON.stringify({ ok: false, error: 'summary 已删除：把内容写进 blocks' })
     render(<ToolRow name="finish_task" args={{}} result={raw} running={false} />)
     // 普通工具行特征：工具名 + 状态胶囊（先版是 `ok` / `fail` 英文徽标，
     // 2026-11 版式统一成中文，失败档读「失败」）
@@ -329,7 +348,7 @@ describe('结论卡：接线（ToolRow → FinishCard）', () => {
  * 1. 表格单元格 / `checks` 读数 / `kv` 值必须走**行内 Markdown**（此前只有 list 条目走，
  *    同一份报告里一半渲染、一半露星号）；
  * 3. `files` 的 `path:line` 可点，点开是这一行的预览窗口；
- * 4. `status` 在外层（与 `summary` 平级），旧卡不参与渲染。
+ * 4. `status` 在外层（与 `blocks` 平级），旧卡不参与渲染。
  */
 describe('结论卡：五条落地项', () => {
   afterEach(() => {
@@ -356,18 +375,18 @@ describe('结论卡：五条落地项', () => {
   })
 
   it('status 只读外层，缺省按 outcome 回落', () => {
-    const top = render(<FinishCard result={{ ...result({ blocks: [] }), status: 'blocked' }} />)
+    const top = render(<FinishCard result={result({ blocks: [] }, { status: 'blocked' })} />)
     // 两处都写「受阻」：标题栏文本 + 右侧徽标
     expect(top.getAllByText('受阻').length).toBeGreaterThanOrEqual(1)
     top.unmount()
 
     const fallback = render(
-      <FinishCard result={{ ...result({ blocks: [] }), outcome: 'blocked' }} />,
+      <FinishCard result={result({ blocks: [] }, { outcome: 'blocked' })} />,
     )
     expect(fallback.getAllByText('受阻').length).toBeGreaterThanOrEqual(1)
     fallback.unmount()
 
-    render(<FinishCard result={{ ...result({ blocks: [] }), status: 'partial' }} />)
+    render(<FinishCard result={result({ blocks: [] }, { status: 'partial' })} />)
     expect(screen.getAllByText('部分完成').length).toBeGreaterThanOrEqual(1)
   })
 

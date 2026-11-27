@@ -763,8 +763,7 @@ pub(super) use tool_calls::{heal_orphan_tool_calls, hoist_tool_block_interlopers
 // 配套判据住在 `round_support`（见那里的模块文档）。子模块一律 `use super::*`，
 // 所以这里重导出——否则 `run_loop` / `stream_round` 一行都编译不过。
 pub(crate) use round_support::{
-    last_finish_summary, load_llm_config, persist_finish_summary, reasoning_only_finish,
-    run_mcp_reconnect,
+    last_finish_result, load_llm_config, persist_carry, reasoning_only_finish, run_mcp_reconnect,
 };
 // 常量只在本模块树内使用：普通 `use` 就够了——子模块的 `use super::*` 能拿到父模块的
 // 私有绑定，不需要（也不应该）再放宽可见性。

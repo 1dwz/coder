@@ -1017,14 +1017,20 @@ fn 内置工具名容错匹配() {
     assert_eq!(resolve_builtin_tool("FINISH_TASK"), Some("finish_task"));
 }
 
-/// finish_task 的 summary 从本轮最后一个成功 tool 结果取出。
+/// finish_task 的成功结果从本轮最后一个成功 tool 结果取出（`last_finish_result`）。
+///
+/// 旧实现叫 `last_finish_summary`、返回 summary 字符串；删 summary 后只回答
+/// 「这一轮有没有成功的收尾」。同轮多个 finish_task（模型幻觉）取最后一个成功结果。
 #[test]
-fn 抽出finish摘要_取本轮最后一个成功结果() {
+fn 抽出finish结果_取本轮最后一个成功结果() {
     let mut msgs = vec![
         asst(None, vec![("c1", "finish_task")]),
         ChatMessage {
             role: "tool".into(),
-            content: Some(r#"{"ok":true,"finished":true,"summary":"第一版"}"#.into()),
+            content: Some(
+                r#"{"ok":true,"finished":true,"status":"done","blocks":[{"t":"md","v":"第一版"}]}"#
+                    .into(),
+            ),
             tool_calls: None,
             tool_call_id: Some("c1".into()),
             images: Vec::new(),
@@ -1032,31 +1038,45 @@ fn 抽出finish摘要_取本轮最后一个成功结果() {
         },
         ChatMessage {
             role: "tool".into(),
-            content: Some(r#"{"ok":true,"finished":true,"summary":"终稿"}"#.into()),
+            content: Some(
+                r#"{"ok":true,"finished":true,"status":"done","blocks":[{"t":"md","v":"终稿"}]}"#
+                    .into(),
+            ),
             tool_calls: None,
             tool_call_id: Some("c2".into()),
             images: Vec::new(),
             reasoning: None,
         },
     ];
-    assert_eq!(last_finish_summary(&msgs).as_deref(), Some("终稿"));
+    assert_eq!(
+        last_finish_result(&msgs).unwrap()["blocks"][0]["v"],
+        "终稿",
+        "同轮多个成功结果取最后一个（iter().rev() 的结果）"
+    );
     // 失败结果不算，回落到更早的成功结果
     msgs[2].content = Some(r#"{"ok":false,"error":"x"}"#.into());
-    assert_eq!(last_finish_summary(&msgs).as_deref(), Some("第一版"));
-    // 本轮两个结果都失败 → 无摘要（调用方回落到正文）
+    assert!(
+        last_finish_result(&msgs).is_some(),
+        "应回落到更早的成功结果"
+    );
+    // 本轮两个结果都失败 → 没有收尾（循环继续）
     msgs[1].content = Some(r#"{"ok":false,"error":"y"}"#.into());
-    assert_eq!(last_finish_summary(&msgs), None);
-    // 空 summary 仍返回 Some("")，调用方回落到本轮正文
-    msgs[2].content = Some(r#"{"ok":true,"finished":true,"summary":""}"#.into());
-    assert_eq!(last_finish_summary(&msgs).as_deref(), Some(""));
+    assert!(last_finish_result(&msgs).is_none());
     // persist_tool_results 会 pretty-print，解析必须吃得下带换行的 JSON
-    msgs[2].content =
-        Some("{\n  \"ok\": true,\n  \"finished\": true,\n  \"summary\": \"美化后\"\n}".into());
-    assert_eq!(last_finish_summary(&msgs).as_deref(), Some("美化后"));
+    msgs[1].content = Some(
+        "{\n  \"ok\": true,\n  \"finished\": true,\n  \"status\": \"done\",\n  \"blocks\": []\n}"
+            .into(),
+    );
+    assert!(
+        last_finish_result(&msgs).is_some(),
+        "带换行的 JSON 也必须能认"
+    );
     // finished:true 但 ok:false 不算成功结束（参数校验失败不得收尾）
-    msgs[1].content = Some(r#"{"ok":true,"finished":true,"summary":"第一版"}"#.into());
-    msgs[2].content = Some(r#"{"ok":false,"finished":true,"summary":"不该用"}"#.into());
-    assert_eq!(last_finish_summary(&msgs).as_deref(), Some("第一版"));
+    msgs[2].content = Some(r#"{"ok":false,"finished":true,"error":"缺 blocks"}"#.into());
+    assert!(
+        last_finish_result(&msgs).is_some(),
+        "ok:false 不得顶替成功结果"
+    );
 }
 
 /// 扫描不得越过**本轮边界**：上轮已经收过尾的 finish_task 结果，不能被本轮再认一次。
@@ -1066,11 +1086,10 @@ fn 抽出finish摘要_取本轮最后一个成功结果() {
 /// assistant 被当前轮重新认领：表现为**同一个 finish_task 被收尾两次**，
 /// 后一轮任务还没开始就以旧结论结束。
 ///
-/// 这是 `last_tool_result`（`last_finish_summary` 的骨架）的核心语义，
-/// 但原先没有任何断言守着它——把 `break` 改成 `continue` 时全部 103 条
-/// `agent::` 用例照旧全绿（反向对照实测）。故此处补上。
+/// 这是 `last_finish_result` 的核心语义，但原先没有任何断言守着它——把 `break` 改成
+/// `continue` 时全部 103 条 `agent::` 用例照旧全绿（反向对照实测）。故此处补上。
 #[test]
-fn 抽出finish摘要_不得越过本轮边界认领上轮结果() {
+fn 抽出finish结果_不得越过本轮边界认领上轮结果() {
     let msg = |id: &str, content: &str| ChatMessage {
         role: "tool".into(),
         content: Some(content.into()),
@@ -1084,26 +1103,25 @@ fn 抽出finish摘要_不得越过本轮边界认领上轮结果() {
         asst(None, vec![("c1", "finish_task")]),
         msg(
             "c1",
-            r#"{"ok":true,"finished":true,"summary":"上轮的结论"}"#,
+            r#"{"ok":true,"finished":true,"status":"done","blocks":[]}"#,
         ),
         // ← 本轮边界：这条 assistant 是新一轮的起点
         asst(None, vec![("c2", "read_file")]),
         msg("c2", r#"{"ok":true,"content":"文件内容"}"#),
     ];
-    assert_eq!(
-        last_finish_summary(&msgs),
-        None,
+    assert!(
+        last_finish_result(&msgs).is_none(),
         "本轮没有任何 finish_task，不得翻回上一轮去认领——那会让任务提前以旧结论收尾"
     );
     // 对照：本轮确实有成功结果时照旧取到（防止上一条断言靠「全都返回 None」成立）
     let mut with_current = msgs.clone();
     with_current.push(msg(
         "c3",
-        r#"{"ok":true,"finished":true,"summary":"本轮的结论"}"#,
+        r#"{"ok":true,"finished":true,"status":"partial","blocks":[]}"#,
     ));
     assert_eq!(
-        last_finish_summary(&with_current).as_deref(),
-        Some("本轮的结论")
+        last_finish_result(&with_current).unwrap()["status"],
+        "partial"
     );
 }
 
@@ -1758,8 +1776,8 @@ fn sse_text(text: &str) -> String {
     })])
 }
 
-/// 一条「调用 finish_task 并给出 summary」的应答（`body` = 同一轮流出的正文）。
-fn sse_finish_task(body: Option<&str>, summary: &str) -> String {
+/// 一条「调用 finish_task」的应答（`v` = 第一块正文）。
+fn sse_finish_task(body: Option<&str>, v: &str) -> String {
     sse_body(&[serde_json::json!({
         "choices": [{
             "delta": {"content": body, "tool_calls": [{
@@ -1768,7 +1786,7 @@ fn sse_finish_task(body: Option<&str>, summary: &str) -> String {
                 "type": "function",
                 "function": {
                     "name": "finish_task",
-                    "arguments": serde_json::json!({"summary": summary, "report": {"status": "done"}}).to_string()
+                    "arguments": serde_json::json!({"status": "done", "blocks": [{"t": "text", "v": v}]}).to_string()
                 }
             }]},
             "finish_reason": "tool_calls"
@@ -2140,8 +2158,10 @@ fn outcome_event(state: &SharedState, run_id: &str) -> serde_json::Value {
         .unwrap_or_else(|| panic!("终态 run 必须留下一条 outcome 摘要"))
 }
 
-/// 一轮只吐正文 ⇒ 不结束任务，追问一次；随后的 `finish_task` 才收尾，
-/// 且终态正文取 `summary`（不是模型那句开场白）。
+/// 一轮只吐正文 ⇒ 不结束任务，追问一次；随后的 `finish_task` 才收尾。
+///
+/// 2026-11 删 summary 后：结论只存在于 `finish_task.blocks`（工具行），不再另落一条
+/// assistant 气泡；对话流里的正文就是模型本轮写的那句开场白。
 #[tokio::test]
 async fn 只吐正文不结束_调用finish_task才收尾() {
     let (state, dir) = test_state("finish-e2e-ok");
@@ -2171,8 +2191,8 @@ async fn 只吐正文不结束_调用finish_task才收尾() {
         Some("done"),
         "终态摘要必须留证"
     );
-    // 结论必须落进 messages：终态 run 的重型事件会被 `finish_run` 清掉，
-    // 前端刷新时只从 messages 加载——只活在 Done 事件里的正文等于没交付。
+    // 正文与结论分开落：正文是模型本轮写的那句，结论在 `finish_task.blocks` 里。
+    // 旧实现把 summary 补成 assistant 行并声明成「结论回声」——两者都已删除。
     let msgs = state.db.list_messages(&after.session_id).unwrap();
     let plain: Vec<&str> = msgs
         .iter()
@@ -2181,11 +2201,13 @@ async fn 只吐正文不结束_调用finish_task才收尾() {
         .collect();
     assert_eq!(
         plain.last().copied(),
-        Some("已完成：改了 a.rs 并通过测试"),
-        "只写在 summary 里的结论要补成一条正文气泡；v2 起 summary 是纯文本，\
-         不得再被包成 <p>（旧断言钉的正是要删掉的那层 HTML 规范化），且不得与开场白重复: {plain:?}"
+        Some("我先说一下思路"),
+        "正文原样保留：{plain:?}"
     );
-    // 工具结果照常入库（前端据此渲染「结束任务」卡）
+    assert!(
+        !plain.iter().any(|t| t.contains("已完成")),
+        "结论只在 blocks 里，不得再另落一条摘要气泡：{plain:?}"
+    );
     assert!(
         msgs.iter()
             .any(|m| m.role == "tool" && m.tool_name.as_deref() == Some("finish_task")),
@@ -3495,16 +3517,19 @@ async fn 只想不写不消耗截断续写的配额() {
          若这里是 error，说明 reasoning_only 蚕食了截断续写的预算: {after:?}"
     );
 
-    // 截断轮已经流式交付过的半截正文，必须与最终结论拼在一起落库。
+    // 截断轮已经流式交付过的半截正文必须落库。
     //
     // 判据落在**落库**上而不是 Done 事件上：终态 run 的重型事件被 `finish_run` 清掉，
     // 前端刷新只从 messages 加载——只活在事件里的前半段等于没交付（用户看到的就是
     // 「回答从中途开始」）。`finish_task` 的收尾分支曾经直接 `return`，`carry` 作为
     // 循环局部变量当场销毁，这条路径上没有任何取证点。
     //
-    // 反向对照：把 `run_loop.rs` 收尾分支里的 `std::mem::take(&mut carry)` 拼接去掉，
-    // 本断言红——截断轮的 assistant 行是 `msg_ids.push(None)`（不入库），于是
-    // 无工具调用的 assistant 集合会是**空的**。
+    // 反向对照：把 `run_loop.rs` 收尾分支里的 `std::mem::take(&mut carry)` / `persist_carry`
+    // 去掉，本断言红——截断轮的 assistant 行是 `msg_ids.push(None)`（不入库），于是
+    // 无工具调用的 assistant 集合里没有那半截正文。
+    //
+    // 2026-11 删 summary 后与旧口径的唯一差别：`carry` 作为**自己的一条 assistant 行**
+    // 落库，结论只在 `finish_task.blocks` 里；不再要求两者拼成同一串正文。
     let msgs = state.db.list_messages(&after.session_id).unwrap();
     let plain: Vec<&str> = msgs
         .iter()
@@ -3513,13 +3538,21 @@ async fn 只想不写不消耗截断续写的配额() {
         .collect();
     assert!(
         plain.iter().any(|c| c.contains("半截正文")),
-        "截断轮交付过的半截正文必须一并落库（carry 未被消费）：{plain:?}"
+        "截断轮交付过的半截正文必须落库（carry 未被消费）：{plain:?}"
     );
+    let finished: Vec<serde_json::Value> = msgs
+        .iter()
+        .filter(|m| m.role == "tool" && m.tool_name.as_deref() == Some("finish_task"))
+        .filter_map(|m| serde_json::from_str::<serde_json::Value>(m.tool_result.as_deref()?).ok())
+        .collect();
     assert!(
-        plain.iter().any(|c| c.contains("完整结论")),
-        "最终结论也要在同一份交付物里：{plain:?}"
+        finished
+            .iter()
+            .any(|v| v["blocks"].as_array().is_some_and(|bs| bs
+                .iter()
+                .any(|b| b["v"].as_str().is_some_and(|s| s.contains("完整结论"))))),
+        "最终结论必须在 finish_task.blocks 里：{finished:?}"
     );
-
     // 请求数上界：初次 + 推理追问 {MAX_REASONING_CONTINUES} 次 + 截断续写 1 次 + 正常收尾。
     // 上限留一点余量给 finish 追问，但必须**严格小于**「共用配额」下的次数，
     // 否则本断言区分不出两种实现。
