@@ -237,7 +237,14 @@ function reduceCore(state: LiveState, ev: ChatEvent | TerminalEvent, ctx: Ctx): 
     case 'done': {
       // I1：权威全文覆盖。找最后一个文本块替换它的正文（不要新增块，否则 F5 前后
       // 气泡数量不一致）。没有文本块（纯工具轮）就造一个，保证结论文本可见。
+      //
+      // **空正文不覆盖任何东西**：删掉 summary（2026-11）之后，「只调 finish_task、
+      // 本轮一个字正文都不写」是正常收尾形态，`done.text` 就是空串。照旧把它当成
+      // 「权威全文」会把最后一个正文块——通常是**更早那一轮**的正文——替换成空串，
+      // 表现为正文闪一下再回来（那一行还没进历史快照时更明显）。没有权威全文，
+      // 就没有需要覆盖的东西。
       const authoritative = e.text ?? ''
+      if (!authoritative) return { ...state, status: 'done', retry: null }
       for (let i = state.blocks.length - 1; i >= 0; i--) {
         const b = state.blocks[i]!
         if (b.kind === 'text') {
@@ -249,7 +256,6 @@ function reduceCore(state: LiveState, ev: ChatEvent | TerminalEvent, ctx: Ctx): 
           }
         }
       }
-      if (!authoritative) return { ...state, status: 'done', retry: null }
       return {
         ...state,
         status: 'done',

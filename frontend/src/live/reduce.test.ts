@@ -185,6 +185,23 @@ describe('终态与状态机', () => {
     expect(s.blocks.map((b) => b.kind)).toEqual(['tool', 'text'])
   })
 
+  it('done 的正文为空时不清空已有的正文块', () => {
+    // 反向对照：把 `if (!authoritative) return …` 挪到循环之后（旧实现），最后一个
+    // 正文块会被替换成空串——而它属于**更早那一轮**（那一行还没进历史快照时，
+    // 用户看到正文闪一下再回来）。删 summary 后 done.text 为空是正常形态。
+    const s = feed([
+      { type: 'block_start', block_id: 'b', block_type: 'text', status: 'running', data: {} },
+      { type: 'block_delta', block_id: 'b', data: { text: '已经写完的正文' } },
+      { type: 'block_done', block_id: 'b', block_type: 'text', status: 'ok', data: {} },
+      { type: 'done', text: '' },
+    ])
+    expect(s.status).toBe('done')
+    expect(s.blocks).toHaveLength(1)
+    expect(s.blocks[0]!.kind === 'text' ? (s.blocks[0] as { text: string }).text : '').toBe(
+      '已经写完的正文',
+    )
+  })
+
   describe('block_persisted（live 块 ↔ 历史行的权威声明）', () => {
     it('记录块到消息行的映射，并触发一次消息重拉', () => {
       const s = feed([
