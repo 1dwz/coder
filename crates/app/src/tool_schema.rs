@@ -33,14 +33,10 @@ pub enum Schema {
         props: Vec<(String, Schema, bool)>,
         description: Option<String>,
     },
-    /// 布尔。
-    ///
-    /// 为什么必须补这一档：结论卡的 `ok` 与 `open` 是布尔，而本 DSL 原先只有
-    /// Str/Arr/Obj——它们在 schema 里根本不存在，前端只能靠运行期猜，模型也只能
-    /// 从 description 的散文里推。
-    Bool { description: Option<String> },
-    /// 整数。`add` / `del` 这类行数计数用它；不提供浮点，工具参数里没有场景。
-    Int { description: Option<String> },
+    /// 任意 JSON。用于「同一数组里元素形态随兄弟字段而定」的位置（结论卡的 `items`：
+    /// `list` 是字符串、`checks`/`files`/`kv` 是对象）。写成具体类型会与契约打架，
+    /// 模型按 `type` 而非 description 作答。
+    Any { description: Option<String> },
 }
 
 impl Schema {
@@ -50,8 +46,7 @@ impl Schema {
             Schema::Str { description, .. } => description,
             Schema::Arr { description, .. } => description,
             Schema::Obj { description, .. } => description,
-            Schema::Bool { description } => description,
-            Schema::Int { description } => description,
+            Schema::Any { description } => description,
         };
         *slot = Some(d.to_string());
         self
@@ -76,13 +71,8 @@ impl Schema {
                 put_desc(&mut v, description);
                 v
             }
-            Schema::Bool { description } => {
-                let mut v = json!({ "type": "boolean" });
-                put_desc(&mut v, description);
-                v
-            }
-            Schema::Int { description } => {
-                let mut v = json!({ "type": "integer" });
+            Schema::Any { description } => {
+                let mut v = json!({});
                 put_desc(&mut v, description);
                 v
             }
@@ -124,22 +114,19 @@ pub fn string() -> Schema {
     }
 }
 
-/// 布尔节点。
-pub fn bool_() -> Schema {
-    Schema::Bool { description: None }
-}
-
-/// 整数节点。
-pub fn int() -> Schema {
-    Schema::Int { description: None }
-}
-
 /// 取值为固定集合的字符串节点。
 pub fn enum_str(values: &[&str]) -> Schema {
     Schema::Str {
         description: None,
         enum_values: Some(values.iter().map(|s| s.to_string()).collect()),
     }
+}
+
+/// 任意 JSON 节点（编译成 `{}`）：只给 description，不约束形状。
+///
+/// 用在「元素类型由兄弟字段决定」的数组里——写成具体类型会让 schema 与契约自相矛盾。
+pub fn any() -> Schema {
+    Schema::Any { description: None }
 }
 
 /// 数组节点。

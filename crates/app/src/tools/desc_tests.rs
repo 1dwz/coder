@@ -12,7 +12,7 @@ use crate::tools;
 
 #[test]
 fn 描述必须点明必填项与至少给一个的组合() {
-    // finish_task：两项必填都在外层，且明确「没有 summary」（线上 5/11 失败源于层级/漏写）
+    // finish_task：两项必填都在外层（线上 5/11 失败源于层级/漏写）
     let f = finish::tool_def();
     assert!(
         f.description.contains("必填"),

@@ -382,8 +382,9 @@ fn 整体体积不设上限_长附属块与尾块都保留() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 描述教的是唯一一种形状且点名没有summary() {
+fn 描述给的是DSL词汇表加可照抄的示例() {
     let desc = tool_def().description;
+    // 词汇表：九种块 + 两个外层键都必须出现（模型只读 description 与 schema）。
     for needle in [
         "status", "blocks", "text", "list", "checks", "files", "kv", "table", "code", "md", "note",
     ] {
@@ -391,15 +392,46 @@ fn 描述教的是唯一一种形状且点名没有summary() {
     }
     assert!(desc.contains("必填"), "描述必须点明必填项：{desc}");
     assert!(
-        desc.contains("没有 summary"),
-        "描述必须明确告诉模型不要再写 summary：{desc}"
+        desc.contains("第一块是开头"),
+        "描述必须说明阅读顺序：{desc}"
     );
-    for stale in ["fcon-", "var(--", "<body>", "CSS", "sections", "report.md"] {
-        assert!(
-            !desc.contains(stale),
-            "描述里还留着旧契约片段 {stale:?}——模型会照着写"
-        );
+
+    // 正向：**不再出现 summary 这个词**。旧指令写着「没有 summary」，模型反而容易照抄它；
+    // 现在只教「有什么」。错误文案里仍会提 summary——那是为了救旧调用，不发给模型。
+    assert!(
+        !desc.contains("summary"),
+        "工具描述不得再出现 summary 字样（连否定句也会诱导模型写它）：{desc}"
+    );
+
+    // 示例必须能直接当调用：模型最常做的就是照抄示例。
+    let examples = json_examples(&desc);
+    assert!(
+        examples.len() >= 2,
+        "描述至少要给两个 ```json 示例，实际 {} 个",
+        examples.len()
+    );
+    for ex in examples {
+        let v: Value =
+            serde_json::from_str(&ex).unwrap_or_else(|e| panic!("示例不是合法 JSON: {e}\n{ex}"));
+        if let Err(e) = parse_finish(&v) {
+            panic!("示例本身通不过校验（模型照抄会被拒）: {e}\n{ex}");
+        }
     }
+}
+
+/// 抽 description 里所有 ```json 围栏的内容（顺序即出现顺序）。
+fn json_examples(desc: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = desc;
+    while let Some(start) = rest.find("```json") {
+        let body = &rest[start + "```json".len()..];
+        let Some(end) = body.find("```") else {
+            break;
+        };
+        out.push(body[..end].trim().to_string());
+        rest = &body[end + 3..];
+    }
+    out
 }
 
 #[test]

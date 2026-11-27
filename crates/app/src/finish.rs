@@ -65,23 +65,23 @@ pub const BLOCK_TYPES: [&str; 9] = [
     "text", "list", "checks", "files", "kv", "table", "code", "md", "note",
 ];
 
-/// The one DSL contract the model reads. Each block type and its fields are spelled out either here or in `blocks_schema`; the two together are what the model relies on.
+/// The compact DSL reference the model reads: one line per block type, each line a
+/// **complete, copyable block**. Keep it to one line per type — the examples in the tool
+/// description carry the composition, this carries the vocabulary.
 pub fn report_contract() -> &'static str {
-    "Conclude in three parts, all spelled out below: status and blocks at the TOP LEVEL (side by side, not nested), then the blocks themselves.\n\
-     status (required): done | partial | blocked.\n\
-     blocks (required): an ordered array; the first block is the opening line the user reads. Each block is an object with t = its type, an optional title, and the type's own fields:\n\
-     - text: {t, v} paragraph text (inline code and bold allowed)\n\
-     - list: {t, title?, items[]} bullet list, items are strings\n\
-     - checks: {t, title?, items[]} checks, each item {label, value?, ok?}\n\
-     - files: {t, title?, items[]} changed files, each item {path, line?, add?, del?}\n\
-     - kv: {t, title?, items[]} readings, each item {k, v}\n\
-     - table: {t, title?, head[], rows[][]} first row of a table's column names, then its data rows\n\
-     - code: {t, title?, lang?, v} command output or code\n\
-     - md: {t, title?, v} Markdown body, never collapsed; title renders as a section heading\n\
-     - note: {t, tone?, v} callout, tone is info, ok, warn or err\n\
-     No summary and no report wrapper: everything the user should read goes into blocks. Use md or text blocks with title when you need sub-headings.\n\
-     The card is never truncated, there is no length cap: decide length by information density.\n\
-     Combine blocks as the content needs, and never state the same conclusion twice."
+    "必填两项，都在外层：status（done | partial | blocked）与 blocks（非空数组）。\n\
+     每块是一个对象，t 决定渲染器；下面每行就是一个可以直接照抄的块：\n\
+     - text: {\"t\":\"text\",\"v\":\"一段正文，支持 `行内代码` 与 **粗体**\"}\n\
+     - list: {\"t\":\"list\",\"title\":\"做了什么\",\"items\":[\"条目一\",\"条目二\"]}\n\
+     - checks: {\"t\":\"checks\",\"title\":\"验证\",\"items\":[{\"label\":\"cargo test\",\"value\":\"1195 passed\",\"ok\":true}]}\n\
+     - files: {\"t\":\"files\",\"title\":\"改动\",\"items\":[{\"path\":\"src/a.rs\",\"line\":12,\"add\":8,\"del\":2}]}\n\
+     - kv: {\"t\":\"kv\",\"items\":[{\"k\":\"耗时\",\"v\":\"1.2s\"}]}\n\
+     - table: {\"t\":\"table\",\"head\":[\"项\",\"值\"],\"rows\":[[\"内存\",\"312 MB\"]]}\n\
+     - code: {\"t\":\"code\",\"lang\":\"text\",\"v\":\"$ cargo test\"}\n\
+     - md: {\"t\":\"md\",\"title\":\"细节\",\"v\":\"Markdown 正文\"}\n\
+     - note: {\"t\":\"note\",\"tone\":\"warn\",\"v\":\"需要注意的一句\"}\n\
+     title 可选；tone 取 info | ok | warn | err。items 的写法随 t 变：list 直接写字符串，\
+     checks / files / kv 写对象（字段见上）。"
 }
 
 /// The structured schema for the `blocks` array.
@@ -91,7 +91,7 @@ pub fn report_contract() -> &'static str {
 /// `t` enum already pins the legal values. The real shape check is `normalize_block`, which
 /// dispatches on `t`; this schema only has to be readable to the model.
 pub fn blocks_schema() -> crate::tool_schema::Schema {
-    use crate::tool_schema::{array, bool_, enum_str, int, object, string};
+    use crate::tool_schema::{any, array, enum_str, object, string};
     array(object(&[
         (
             "t",
@@ -104,19 +104,8 @@ pub fn blocks_schema() -> crate::tool_schema::Schema {
         ("v", string().desc("body of text/note/code/md"), false),
         (
             "items",
-            array(object(&[
-                ("v", string().desc("list item text / kv value"), false),
-                ("label", string().desc("checks label"), false),
-                ("value", string().desc("checks reading or verdict"), false),
-                ("ok", bool_().desc("checks passed?"), false),
-                ("path", string().desc("files: path relative to the workspace"), false),
-                ("line", int().desc("files: line number (optional, used by the preview)"), false),
-                ("add", int().desc("files: added lines"), false),
-                ("del", int().desc("files: removed lines"), false),
-                ("k", string().desc("kv: key"), false),
-            ]))
-            .desc(
-                "list: string array; checks: {label, value?, ok?}; files: {path, line?, add?, del?}; kv: {k, v}",
+            array(any()).desc(
+                "list：字符串数组（[\"a\",\"b\"]）；checks：{label, value?, ok?}；files：{path, line?, add?, del?}；kv：{k, v}",
             ),
             false,
         ),
@@ -128,36 +117,57 @@ pub fn blocks_schema() -> crate::tool_schema::Schema {
     .desc("ordered blocks; the first one opens the conclusion")
 }
 
+/// Why and when to call this tool. One paragraph, no format details.
+const PURPOSE: &str = "结束当前任务，并交付一份结构化结论。\n\
+     调用它，本轮才正常收尾；只输出正文、不调用它，任务会继续。\n\
+     已交付完整结果、简单问答、或确实无法继续时才调用；还有未完成的查证 / 编码 / 测试 / 关联改动时不要调用。";
+
+/// Example 1 — a plain answer. Kept tiny so the model sees the floor, not the ceiling.
+const EXAMPLE_PLAIN: &str = "示例 1（简单问答）：\n\
+     ```json\n\
+     {\"status\":\"done\",\"blocks\":[{\"t\":\"md\",\"v\":\"`cargo test -p app --lib` 只跑库内用例。\"}]}\n\
+     ```";
+
+/// Example 2 — a real delivery: opening line, what changed, how it was verified, which files.
+const EXAMPLE_DELIVERED: &str = "示例 2（交付 + 验证）：\n\
+     ```json\n\
+     {\"status\":\"done\",\"blocks\":[\n\
+       {\"t\":\"text\",\"v\":\"修好了重启后成员车道被占住的问题。\"},\n\
+       {\"t\":\"list\",\"title\":\"做了什么\",\"items\":[\"成员 run 落 interrupted\",\"任务标 failed 并回注队长\"]},\n\
+       {\"t\":\"checks\",\"title\":\"验证\",\"items\":[{\"label\":\"cargo test -p app --lib\",\"value\":\"1195 passed\",\"ok\":true}]},\n\
+       {\"t\":\"files\",\"title\":\"改动\",\"items\":[{\"path\":\"crates/app/src/runner.rs\",\"add\":12,\"del\":0}]}\n\
+     ]}\n\
+     ```";
+
+/// The composition rules. Everything here is a rule the examples cannot show.
+const WRITING_RULES: &str = "写作规则：\n\
+     - 顺序就是阅读顺序：第一块是开头，先给结论，再给依据 / 验证 / 改动。\n\
+     - 小节用 md / text 块的 title，不要在正文里再拼一层 Markdown 标题。\n\
+     - 不限长度：宿主不截断任何正文或条目，按信息密度写全，同一结论只写一次。\n\
+     - 只用上面列出的字段；不要发明新的键或新的嵌套层。";
+
 pub fn tool_def() -> common::ToolDef {
     use crate::tool_schema::{enum_str, params_object};
+    let description = [
+        PURPOSE,
+        report_contract(),
+        EXAMPLE_PLAIN,
+        EXAMPLE_DELIVERED,
+        WRITING_RULES,
+    ]
+    .join("\n\n");
     common::ToolDef {
         name: TOOL_NAME.into(),
-        description: format!(
-            "结束当前任务。只有调用本工具后会话才会正常收尾；\
-             只输出正文、不调用本工具时任务会继续。\
-             已交付完整结果、简单问答或确实无法继续时才调用；\
-             还有未完成的查证/编码/测试/关联改动时禁止调用。\n\n\
-             ## 必填两项，都在**外层**（缺一个就会被整份拒收）\n\
-             - `status`：done | partial | blocked。\n\
-             - `blocks`：块数组（见下）。第一块就是用户读到的结论开头。\n\n\
-             **没有 summary**：不要再写一句浓缩总结；要说的全写进 blocks。\n\n\
-             照抄这个外层结构（只替换内容，别改动层级）：\n\
-             ```json\n\
-             {shape}\n\
-             ```\n\n\
-             {contract}",
-            shape = SHAPE_HINT,
-            contract = report_contract(),
-        ),
+        description,
         parameters: params_object(&[
             (
                 "status",
-                enum_str(&STATUSES).desc("done | partial | blocked。**最外层必填**"),
+                enum_str(&STATUSES).desc("done | partial | blocked。最外层必填"),
                 true,
             ),
             (
                 "blocks",
-                blocks_schema().desc("结构化结论块（最外层，与 status 平级）"),
+                blocks_schema().desc("结构化结论块，最外层，与 status 平级；第一块是开头"),
                 true,
             ),
         ]),

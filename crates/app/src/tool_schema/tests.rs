@@ -48,3 +48,14 @@ fn 与手写schema语义等价_plan形状() {
         .remove("additionalProperties");
     assert_eq!(normalized, manual);
 }
+
+#[test]
+fn 任意节点编译成空对象且可带描述() {
+    let node = any().desc("元素形态由兄弟字段决定").to_json();
+    assert_eq!(node["description"], json!("元素形态由兄弟字段决定"));
+    assert!(node.get("type").is_none(), "Any 不得声明类型：{node}");
+
+    let list = array(any()).to_json();
+    assert_eq!(list["type"], json!("array"));
+    assert_eq!(list["items"], json!({}), "数组元素必须是空 schema（{{}}）");
+}
