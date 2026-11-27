@@ -3328,6 +3328,201 @@ async fn 提问工具阻塞等待回答并把回答交给模型() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **回归护栏（2026-11-27 真实事故）**：宿主重启时任务正停在提问上 → 必须**接着等**，
+/// 不得把那次提问当成「任务中断」继续执行。
+///
+/// 现场还原：用户看到问题卡片还在屏幕上，后台已经在跑下一条命令（截图与日志：提问
+/// 8 秒后看门狗重启，`recover_runs` 恢复该 run，`backfill_dangling_tool_results` 给那条
+/// 提问补了「工具结果缺失」，模型于是当作「用户没回答」继续执行）。
+///
+/// 反向对照：删掉 `run_loop` 入口处的 `ask_resume::resume_pending_ask` 调用 → 本用例在
+/// 「提问未作答时不得请求模型」处红（假上游会立刻被调用，`pending` 永远到不了 1）。
+#[tokio::test]
+async fn 重启后任务继续等提问而不是继续执行() {
+    let (state, dir) = test_state("ask-resume-restart");
+    enable_all_tools(&dir);
+    // 假上游：**只要被调用**就 finish——这正是「继续执行」的可见证据。
+    let stub = stub_llm(vec![sse_finish_task(None, "不问自答已完成")]).await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "帮我定一个鉴权方式");
+
+    // 还原「进程在等待作答时被杀」的现场：历史里有一条 assistant 声明了提问却没有
+    // 结果行，标记里记着截止时刻（与 `execute_tool_round` 写下的形态一致）。
+    let ask_args = serde_json::json!({
+        "questions": [{
+            "question": "用哪种鉴权？",
+            "header": "鉴权",
+            "options": [
+                {"label": "Cookie", "description": "浏览器自动携带"},
+                {"label": "Bearer", "description": "需要显式带上头"}
+            ]
+        }]
+    });
+    let calls = serde_json::json!([{
+        "id": "call_ask",
+        "type": "function",
+        "function": {"name": "ask_user_question", "arguments": ask_args.to_string()}
+    }])
+    .to_string();
+    state
+        .db
+        .insert_message(&sid, crate::db::NewMessage::assistant_calls(None, &calls))
+        .unwrap();
+    state
+        .db
+        .set_blocked_ask(
+            &run_id,
+            &crate::db::BlockedAsk {
+                call_id: "call_ask".into(),
+                deadline_unix: crate::clock::unix_secs() + crate::ask::ANSWER_TIMEOUT_SECS,
+            },
+        )
+        .unwrap();
+
+    let running = spawn_run(state.clone(), run_id.clone());
+
+    // ── 窗口一：重启后必须重新挂起等待，且**不得**请求模型 ─────────────
+    let reg = std::sync::Arc::clone(state.tools.ask_registry());
+    for _ in 0..300 {
+        if reg.stats().pending == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(reg.stats().pending, 1, "重启后必须重新挂起等待作答");
+    assert!(
+        stub.requests().is_empty(),
+        "提问未作答时不得请求模型（旧行为把提问当中断，模型随即继续执行）: 已请求 {} 次",
+        stub.requests().len()
+    );
+    // 也不得把那条调用写成「结果缺失」占位：写了等于宣告这次提问已经结束。
+    let before: Vec<crate::db::Message> = state.db.list_messages(&sid).unwrap();
+    assert!(
+        !before
+            .iter()
+            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_ask")),
+        "作答之前不得有该调用的工具结果行"
+    );
+
+    // ── 窗口二：作答 → 任务继续跑完，答案以工具结果落到消息里 ──────────
+    reg.submit(
+        "call_ask",
+        &run_id,
+        &crate::ask::Submission {
+            answers: vec![crate::ask::AnswerReq {
+                question_index: 0,
+                selected: vec!["Bearer".into()],
+                custom: String::new(),
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("回答必须被投递给续等的提问");
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("作答后任务必须继续跑完")
+        .expect("任务不应 panic");
+    assert_eq!(
+        state.db.get_run(&run_id).unwrap().unwrap().status,
+        "done",
+        "任务应以正常终态结束"
+    );
+    let after = state.db.list_messages(&sid).unwrap();
+    let row = after
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_ask"))
+        .expect("应有提问的工具结果行");
+    let body = row.tool_result.clone().unwrap_or_default();
+    assert!(
+        body.contains("Bearer"),
+        "工具结果必须是**用户的回答**，而不是「结果缺失」占位: {body}"
+    );
+    assert!(
+        !body.contains("工具结果缺失"),
+        "重启续等的结果不得是中断占位: {body}"
+    );
+    // 提问有结论后标记必须清掉，否则下一次重启会再等一遍。
+    assert!(
+        state.db.blocked_ask(&run_id).unwrap().is_none(),
+        "提问有结论后必须清掉挂起标记"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 宿主重启时**已过截止时刻**的提问：不再等，直接以「超时」结论落成工具结果，
+/// 让模型拿到与正常超时逐字相同的说明（而不是一句「结果缺失」）。
+///
+/// 反向对照：`remaining_timeout` 若忽略标记里的截止时刻（一律给完整时限），本用例会在
+/// 「超时后立刻继续」处红（会卡住等满 30 分钟直到测试超时）。
+#[tokio::test]
+async fn 重启时提问已过期则按超时结论继续() {
+    let (state, dir) = test_state("ask-resume-expired");
+    enable_all_tools(&dir);
+    let stub = stub_llm(vec![sse_finish_task(None, "按自己的判断继续了")]).await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "帮我定一个鉴权方式");
+
+    let ask_args = serde_json::json!({
+        "questions": [{
+            "question": "用哪种鉴权？",
+            "header": "鉴权",
+            "options": [
+                {"label": "Cookie", "description": "浏览器自动携带"},
+                {"label": "Bearer", "description": "需要显式带上头"}
+            ]
+        }]
+    });
+    let calls = serde_json::json!([{
+        "id": "call_ask",
+        "type": "function",
+        "function": {"name": "ask_user_question", "arguments": ask_args.to_string()}
+    }])
+    .to_string();
+    state
+        .db
+        .insert_message(&sid, crate::db::NewMessage::assistant_calls(None, &calls))
+        .unwrap();
+    state
+        .db
+        .set_blocked_ask(
+            &run_id,
+            &crate::db::BlockedAsk {
+                call_id: "call_ask".into(),
+                // 截止时刻在过去（重启前就已经等超时了）。
+                deadline_unix: crate::clock::unix_secs().saturating_sub(1),
+            },
+        )
+        .unwrap();
+
+    let running = spawn_run(state.clone(), run_id.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("已过截止时刻的提问必须立刻按超时结论继续")
+        .expect("任务不应 panic");
+
+    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let row = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_ask"))
+        .expect("应有提问的工具结果行");
+    let body = row.tool_result.clone().unwrap_or_default();
+    assert!(
+        body.contains("超时"),
+        "过期提问的结论必须是「等待用户回答超时」: {body}"
+    );
+    assert!(
+        !body.contains("工具结果缺失"),
+        "过期提问不得落成中断占位: {body}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // 端到端：真实 `run_chat` + 假上游，验证「输出不完整」被补救
 // ---------------------------------------------------------------------------

@@ -610,6 +610,26 @@ pub(crate) use manual_compaction::{
     compact_session as manual_compact, preview as manual_compact_preview,
 };
 
+/// 「有调用无结果」缺口落盘时写进占位结果的中断原因。
+///
+/// `run_loop` 的通用补写（`backfill_dangling_tool_results`）与 `ask_resume` 的同轮补齐
+/// （`settle_dangling_round`）共用一份文案：同一件事不该在历史里留下两种说法。
+pub(super) const INTERRUPT_REASON: &str = "上次任务中断（进程重启/看门狗重启）";
+
+/// 模型给的工具名 → **规范名**（下发、执行、展示三处共用的唯一判据）。
+///
+/// 顺序不可颠倒：先查特殊内置工具容错表（`use_skill` / `finish_task` / 目标工具 …），
+/// 未命中再按 fs/shell 名单归一化（`read-file` / `Read_File` / `ask_user_question` …）。
+///
+/// 为什么必须抽成一处：判据在工具轮里出现过三份（块下发、执行期闸门、提问标记），
+/// 任何一份漏掉 `ask_user_question` 这类「在 fs/shell 名单里而不在容错表里」的名字，
+/// 症状都是静默的——要么卡片拿不到 `view`，要么提问标记永远不落、重启恢复认不出它。
+pub(super) fn canonical_tool_name(name: &str) -> String {
+    resolve_builtin_tool(name)
+        .map(str::to_string)
+        .unwrap_or_else(|| normalize_fs_tool_name(name))
+}
+
 /// 一次工具调用的 live 块 id（`block_start` 与 `block_done` 两处共用）。
 ///
 /// 与 `stream_round::round_block_ids` 同一理由：id 在**下发**与**落库声明**两边都要用，
@@ -786,6 +806,8 @@ mod tool_calls;
 /// 模型从「工具名幻觉变体」到规范名的唯一归一实现。
 mod tool_names;
 
+/// 重启恢复：停在「等用户作答」上的任务继续等（见模块文档）。
+mod ask_resume;
 /// 轮次循环的配套判据（续写提示 / carry 落库 / 注入标记），见模块文档。
 mod round_support;
 mod run_loop;

@@ -20,6 +20,17 @@
 //!    交互通道（前端只订阅主会话的事件流），它们拿不到 [`AskHandle`]
 //!    （`ToolContext.ask == None`），工具会**如实说明**并给出替代做法，而不是白等到超时。
 //!
+//! # 重启之后：接着等，不当作已结束（2026-11-27）
+//!
+//! 提问只活在**进程内存**里（注册表），进程重启时它必然一起消失；而那次工具调用留在
+//! 历史里。恢复流程若给它补一句「结果缺失」，模型就会当作「用户没回答」继续执行——
+//! 实测形态是：问题卡片还在屏幕上，后台已经在跑下一条命令，而那条命令可能正是用户在
+//! 犹豫要不要授权的那一个。
+//!
+//! 因此提问**一开始就落一枚只记截止时刻的标记**（[`crate::db::BlockedAsk`]），重启恢复
+//! 在重建上下文之前把它当成同一件事接着等（[`resume_wait`]），拿到答案或超时后再落成
+//! **真实的工具结果行**：用户看到的问题卡片在重启后仍然可以作答，超时也仍然按原时限算。
+//!
 //! # 与前端的分工
 //!
 //! 后端不做任何 UI 假设：卡片从 `tool_start` 事件的 `args.questions` 渲染，用户提交后
@@ -932,6 +943,33 @@ pub async fn execute(
         Ok(q) => Arc::new(q),
         Err(e) => return common::ExecuteResponse::err(e.message()),
     };
+    wait_for_submission(handle, questions, timeout).await
+}
+
+/// 重启恢复：接着等一次**已经挂起**的提问（问题清单来自历史里那次调用的参数）。
+///
+/// 与 [`execute`] 的差别只有「不再解析参数」这一处：那份参数当初已经校验过，卡片上
+/// 呈现给用户的也正是它。参数若已损坏（升级改过字段之类），由调用方
+/// （`agent::ask_resume`）如实记录并放弃续等，而不是在这里换一份与卡片对不上的问题。
+///
+/// **为什么必须续等而不是当作已结束**：进程在等待期间被重启（本项目自迭代构建时看门狗
+/// 重启正是这种情形）时，工具调用没有结果，重启恢复会给它补一条「结果缺失」占位，
+/// 模型于是**按自己的假设继续执行**——用户看到的是「问题卡片还在屏幕上，后台已经在跑
+/// 下一条命令」，而那条命令可能正是他在犹豫要不要授权的那一个。
+pub async fn resume_wait(
+    handle: &AskHandle,
+    questions: Vec<AskQuestion>,
+    timeout: Duration,
+) -> common::ExecuteResponse {
+    wait_for_submission(handle, Arc::new(questions), timeout).await
+}
+
+/// 登记等待 → 等回答 / 超时 → 渲染成模型看到的正文（两条入口的唯一实现）。
+async fn wait_for_submission(
+    handle: &AskHandle,
+    questions: Arc<Vec<AskQuestion>>,
+    timeout: Duration,
+) -> common::ExecuteResponse {
     let mut waiter =
         match handle
             .registry

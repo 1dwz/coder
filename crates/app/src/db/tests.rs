@@ -726,6 +726,160 @@ fn 覆盖误标的中断占位为真实结果() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **回归护栏（2026-11-27）**：悬空调用查询必须给出「谁在等」，且**已答复的调用不得出现**
+/// ——重启恢复靠它区分「提问还没答」与「提问早就答了」。
+///
+/// 反向对照：去掉 `scan_dangling_calls` 里的 `!answered.contains(cid)` 过滤 → 已答复的
+/// `call_done` 会冒出来，本用例红。
+#[test]
+fn 悬空工具调用只报真的缺结果的() {
+    let dir = std::env::temp_dir().join("coder-test-dangling-calls");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\dangling").unwrap();
+
+    let calls_json = r#"[{"id":"call_done","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}},
+                        {"id":"call_ask","type":"function","function":{"name":"ask_user_question","arguments":"{\"questions\":[]}"}}]"#;
+    let assistant = db
+        .insert_message(&s.id, NewMessage::assistant_calls(Some("执行"), calls_json))
+        .unwrap();
+    // 只答复了第一个：第二个（提问）仍在等。
+    db.insert_message(
+        &s.id,
+        NewMessage::tool_result("call_done", "read_file", "{}", "内容"),
+    )
+    .unwrap();
+
+    let dangling = db.dangling_tool_calls(&s.id).unwrap();
+    assert_eq!(dangling.len(), 1, "只有提问还悬空: {dangling:?}");
+    assert_eq!(dangling[0].call_id, "call_ask");
+    assert_eq!(dangling[0].tool_name, "ask_user_question");
+    assert_eq!(
+        dangling[0].assistant_row_id, assistant.id,
+        "必须给出声明它的那一行（同一轮补齐按它定位）"
+    );
+    assert!(
+        dangling[0].args.contains("questions"),
+        "原始参数必须原样带出来（问题清单的唯一来源）: {}",
+        dangling[0].args
+    );
+
+    // 答复之后不再悬空
+    db.insert_message(
+        &s.id,
+        NewMessage::tool_result("call_ask", "ask_user_question", "{}", "回答"),
+    )
+    .unwrap();
+    assert!(
+        db.dangling_tool_calls(&s.id).unwrap().is_empty(),
+        "已答复即不再悬空"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **同一轮补齐必须按声明顺序落座**：提问落真实结果，同轮其它调用补占位。
+///
+/// 顺序不能漂的理由见 `agent::tool_results` 的注释（模型读到的结果顺序必须与它声明的
+/// 调用顺序一致）。提问恰好排在其它调用**之前**时，这条最容易坏。
+///
+/// 反向对照：把 `settle_dangling_round` 的 `anchor = new_id` 改回 `anchor = assistant_row_id`
+/// → 第二行与第一行挤向同一中值，`load_history` 里的顺序断言红。
+#[test]
+fn 同轮补齐按声明顺序落座() {
+    let dir = std::env::temp_dir().join("coder-test-settle-round");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\settle").unwrap();
+
+    let calls_json = r#"[{"id":"call_ask","type":"function","function":{"name":"ask_user_question","arguments":"{}"}},
+                        {"id":"call_cmd","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"dir\"}"}}]"#;
+    let assistant = db
+        .insert_message(
+            &s.id,
+            NewMessage::assistant_calls(Some("先问再跑"), calls_json),
+        )
+        .unwrap();
+
+    let row = db
+        .settle_dangling_round(&s.id, assistant.id, "call_ask", "用户已回答", "测试中断")
+        .unwrap()
+        .expect("提问那条必须落成真实结果行");
+    assert!(row > 0);
+
+    let hist = db.load_history(&s.id).unwrap();
+    let tools: Vec<(&str, &str)> = hist
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| {
+            (
+                m.tool_call_id.as_deref().unwrap_or(""),
+                m.tool_result.as_deref().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(tools.len(), 2, "两个调用都要有结果: {tools:?}");
+    assert_eq!(tools[0].0, "call_ask", "顺序必须与声明一致: {tools:?}");
+    assert_eq!(tools[0].1, "用户已回答", "提问落真实结果，不是占位");
+    assert_eq!(tools[1].0, "call_cmd");
+    assert!(
+        tools[1].1.contains("工具结果缺失"),
+        "同轮未执行的那条按中断补占位: {}",
+        tools[1].1
+    );
+    // 幂等：再调一次没有悬空调用可补
+    assert_eq!(
+        db.settle_dangling_round(&s.id, assistant.id, "call_ask", "重复", "测试中断")
+            .unwrap(),
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 挂起提问标记：可读回、终态与周期维护都会清理（7x24：settings 不得无界增长）。
+#[test]
+fn 挂起提问标记读写与清理() {
+    let dir = std::env::temp_dir().join("coder-test-blocked-ask");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\blocked-ask").unwrap();
+    let run = db.create_run(&s.id, "问一下", None).unwrap();
+    db.update_run_status(&run.id, "running").unwrap();
+
+    let marker = BlockedAsk {
+        call_id: "call_ask".into(),
+        deadline_unix: 1_800,
+    };
+    db.set_blocked_ask(&run.id, &marker).unwrap();
+    assert_eq!(db.blocked_ask(&run.id).unwrap(), Some(marker));
+
+    // 终态事务里精确删除
+    db.finish_run(&run.id, "done", None).unwrap();
+    assert!(
+        db.blocked_ask(&run.id).unwrap().is_none(),
+        "终态必须删掉挂起提问标记"
+    );
+
+    // 周期维护兜底：不属于活跃 run 的残留键也要清
+    let stale = format!("{}run-已不存在", super::runs::BLOCKED_ASK_KEY_PREFIX);
+    db.set_setting(&stale, r#"{"call_id":"c"}"#).unwrap();
+    assert!(db.prune_run_control_keys().unwrap() >= 1);
+    assert!(db.get_setting(&stale).unwrap().is_none());
+
+    // 坏值按「没有标记」处理（不 panic、不把故障当成事实）
+    let run2 = db.create_run(&s.id, "再问一次", None).unwrap();
+    db.set_setting(
+        &format!("{}{}", super::runs::BLOCKED_ASK_KEY_PREFIX, run2.id),
+        "{坏",
+    )
+    .unwrap();
+    assert_eq!(db.blocked_ask(&run2.id).unwrap(), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+///
 /// 中断缺口落盘：assistant 声明了工具调用但没有对应结果时，补写占位 tool 行。
 ///
 /// 覆盖 2026-09-16 引入的 `backfill_dangling_tool_results`：

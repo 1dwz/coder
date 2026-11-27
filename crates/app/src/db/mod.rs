@@ -35,7 +35,7 @@ use self::storage::*;
 use self::types::*;
 
 // 对外（`crate::db::X`）仍被引用的条目必须重新导出：`pub use` 要求条目本身是 `pub`。
-pub use self::runs::{CANCEL_REQUESTED_KEY_PREFIX, RECOVERY_KEY_PREFIX};
+pub use self::runs::{BlockedAsk, DanglingCall, CANCEL_REQUESTED_KEY_PREFIX, RECOVERY_KEY_PREFIX};
 pub(crate) use self::schema::delete_session_rows;
 pub(crate) use self::schema::table_exists;
 pub(crate) use self::team_tasks::fail_orphan_running_team_tasks;

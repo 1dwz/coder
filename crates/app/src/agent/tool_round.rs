@@ -44,9 +44,7 @@ pub(super) async fn execute_tool_round(
             serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::json!({}));
         // 规范名只算一次：`view`（展示器键）与 `presentation`（卡片形态）都从它出发。
         // 各算一次就会在容错规则变化时出现「展示器键是新的、卡片还是旧的」。
-        let canonical = resolve_builtin_tool(&call.function.name)
-            .map(str::to_string)
-            .unwrap_or_else(|| normalize_fs_tool_name(&call.function.name));
+        let canonical = canonical_tool_name(&call.function.name);
         // 工具开始**只发 typed 一条**（早先还同时发一条 `tool_start`，前端靠
         // `claimKeyOf` 按 `call_id` 认领才不出两张卡；`data` 已含 `call_id`，见下）。
         if !sink.emit(&ChatEvent::BlockStart {
@@ -93,9 +91,7 @@ pub(super) async fn execute_tool_round(
     // - 原始名：MCP 的分发按原始全名精确路由。
     let pipeline = crate::pipeline::Pipeline::new(cwd);
     let verdict = |tool_name: &str| -> Option<String> {
-        let canonical = resolve_builtin_tool(tool_name)
-            .map(str::to_string)
-            .unwrap_or_else(|| normalize_fs_tool_name(tool_name));
+        let canonical = canonical_tool_name(tool_name);
         pipeline.check(&canonical, tool_name).reason
     };
 
@@ -110,6 +106,8 @@ pub(super) async fn execute_tool_round(
     // **在循环外算一次**：设置读取是一次 DB 查询，而工具轮内可能有多条调用；放在循环里
     // 会让每条调用都查一遍库（本文件开头的注释说的就是「每工具轮读一次」）。
     let ask_timeout = crate::ask::setting_ask_timeout(&state.db);
+    // 本轮是否登记过挂起提问（登记了就要在结果落库之后清标记，见循环末尾）。
+    let mut ask_waited = false;
     for (i, call) in calls.iter().enumerate() {
         // 协作式取消：同一轮可能有多条工具调用，每执行前检查一次。
         // 否则模型一轮发 N 条长命令时，Stop 要等到全部跑完（可达数分钟）才生效。
@@ -169,6 +167,30 @@ pub(super) async fn execute_tool_round(
             })
             // 提问时限用本轮开头算好的那个（`ask_timeout`）：`ask::execute` 只读 `ctx` 里的值。
             .with_ask_timeout(ask_timeout);
+        // 提问前落一枚「正停在提问上」的持久标记（含截止时刻）。
+        //
+        // 为什么必须在**进入等待之前**写：进程在等待期间被杀（本项目自迭代构建时看门狗
+        // 重启正是这种情形）时，历史里只剩一条「声明了调用却没有结果」的 assistant 行，
+        // 重启恢复会给它补「结果缺失」占位，模型于是当作「用户没回答」继续执行——用户
+        // 看到的是「问题卡片还在屏幕上，后台已经在跑下一条命令」（2026-11-27 实测）。
+        // 标记只补「截止时刻」这一项查不出来的事实：是不是停在提问上，由历史判（见
+        // `db::Db::dangling_tool_calls`），所以写失败也只是按完整时限重新计时，仍会续等。
+        if canonical_tool_name(&tool_name) == crate::ask::TOOL_NAME {
+            match state.db.set_blocked_ask(
+                sink.run_id(),
+                &crate::db::BlockedAsk {
+                    call_id: call.id.clone(),
+                    // Unix 秒：与本仓其它复用标记同口径（重启后仍可比）。
+                    deadline_unix: crate::clock::unix_secs() + ask_timeout,
+                },
+            ) {
+                Ok(()) => ask_waited = true,
+                Err(e) => tracing::warn!(
+                    run = %sink.run_id(),
+                    "挂起提问标记写入失败（重启后按完整时限续等）: {e:#}"
+                ),
+            }
+        }
         let result = tokio::select! {
             biased;
             _ = sink.cancelled_changed() => {
@@ -304,6 +326,18 @@ pub(super) async fn execute_tool_round(
         state, session_id, sink, calls, &results, &elapsed, messages, msg_ids,
     ) {
         return false; // DB 故障：以 error 收尾
+    }
+    // 提问已有结论（答了 / 超时 / 放弃 / 参数校验失败）：标记必须清掉。
+    // 顺序不可颠倒——**结果落库之后**才清，反过来会留下「有结论但没落库」的空档，
+    // 那时重启恢复会按标记再等一次，用户得重复作答。落库失败时不清（本轮以 error 收尾，
+    // `finish_run` 会在终态事务里删掉它）。
+    if ask_waited {
+        if let Err(e) = state.db.clear_blocked_ask(sink.run_id()) {
+            tracing::warn!(
+                run = %sink.run_id(),
+                "清理挂起提问标记失败（终态与周期维护会兜底）: {e:#}"
+            );
+        }
     }
     true
 }

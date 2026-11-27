@@ -362,7 +362,10 @@ impl BuiltinTools {
 /// 裁剪放在**转 JSON 之后**：`output` 字段里装的是人读的正文，`ok` / `error` /
 /// 其余键是判定所需的结构化信息——按字段名切「output」比按字节切整串安全得多
 /// （旧实现切整串，会把 `{"ok":false,"err…` 切成半截 JSON，模型连成败都读不出来）。
-fn results_to_json(resp: common::ExecuteResponse, tool: &str) -> serde_json::Value {
+///
+/// `pub(crate)`：重启恢复要落一条「提问的真实结果」工具行（`agent::ask_resume`），
+/// 它必须与正常路径**逐字节同形**——形状分叉的后果是模型读得懂一种、读不懂另一种。
+pub(crate) fn results_to_json(resp: common::ExecuteResponse, tool: &str) -> serde_json::Value {
     let mut v = if resp.ok {
         serde_json::json!({ "ok": true, "output": resp.output.unwrap_or_default() })
     } else if let Some(err) = resp.error {

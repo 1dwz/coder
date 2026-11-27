@@ -154,6 +154,15 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 - “断开补插”分支删除（事件日志已覆盖），但**进程被杀留下的缺口仍要补**：现行实现是写入侧
   `db::backfill_dangling_tool_results`（`run_exec` 入口先扫历史）+ 读取侧
   `heal_orphan_tool_calls`（只修内存序列、不写库，幂等）。
+- **例外：缺口是「正在等用户作答」时不能补占位**（2026-11-27 实测事故）。提问
+  （`ask_user_question`）挂起在进程内注册表上，进程重启后那次调用没有结果，但它缺失的
+  语义是「用户在作答」而不是「中断」——补占位等于宣告提问结束，模型随即按自己的假设
+  继续执行（用户看到的是「问题卡片还在屏幕上，后台已经在跑下一条命令」）。
+  因此 `run_exec` 入口在统一补写**之前**先调 `agent::ask_resume::resume_pending_ask`：
+  判据是历史（最后一条悬空调用是提问 = 没结论），重启后**接着等**，拿到回答 / 超时后经
+  `Db::settle_dangling_round` 落成真实工具结果行（同轮其它调用按声明顺序补占位）。
+  「这次等多久」查不出来，落在一枚只记截止时刻的标记上（`Db::set_blocked_ask`，
+  `settings` 键 `blocked_ask:<run>`，终态与周期维护都清理）；标记丢了按完整时限重新计时。
 
 ## 6. API 契约（`routes/runs.rs`）
 
@@ -224,7 +233,7 @@ export function subscribeRun(runId, onEvent) {
 | F5 / 切会话 / 关标签页 | 任务继续，事件持续写库；回来即可恢复 | 本次核心目标 |
 | 网络抖动 / 电脑睡眠 | EventSource 自动重连 + Last-Event-ID 续传 | 免费获得 |
 | 切换期间任务已完成 | 重放 or messages API 都能看到完整归档 | DB 双来源一致 |
-| **后端进程重启** | **自动恢复**：启动时把 pending/running 任务重新调度执行；上下文由 DB 消息重建（user 消息幂等插入、工具缺口由 heal_orphan_tool_calls 自愈），从最后一个完整边界继续；正在执行中的工具结果丢失时 LLM 收到占位说明自行决策 | 已实现（recover_runs） |
+| **后端进程重启** | **自动恢复**：启动时把 pending/running 任务重新调度执行；上下文由 DB 消息重建（user 消息幂等插入、工具缺口由 heal_orphan_tool_calls 自愈），从最后一个完整边界继续；**唯一例外是那次调用正在等用户作答**——重启后接着等（`agent::ask_resume`），不落「结果缺失」占位；其余执行中的工具结果丢失时 LLM 收到占位说明自行决策 | 已实现（recover_runs + ask_resume） |
 | 同会话并发 | 同 session 同时只允许一个活跃 run（create 409/409 Conflict），多会话天然并行 | 与现有前端 busy 语义对齐 |
 | 取消 | 协作式：正在执行的工具与取消信号竞速（取消即 drop future，子进程随之被杀）；终态发 cancelled 事件 | 不做杀进程树级强取消 |
 | 事件量 | **已有三层回收**（旧写法「不清理，可后续加保留策略」已作废，别据此重复造轮子）：① 活跃 run 每次追加后裁到窗口（`ACTIVE_RUN_STREAM_CAP` = 2000 帧，每 64 条裁一次）；② `finish_run` 终态只留一条 `outcome` 摘要（与写终态同事务）；③ 周期维护按窗口清旧终态 run 的事件 + `VACUUM`/WAL 截断。数值与理由见 `.coder/memory/数据与回收.md` | — |

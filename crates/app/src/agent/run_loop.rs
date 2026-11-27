@@ -61,6 +61,16 @@ async fn run_exec_inner(
         );
     }
 
+    // **重启恢复：上一轮停在「等用户作答」上必须接着等**（2026-11-27）。
+    //
+    // 必须**先于**下面那次缺口落盘：`backfill_dangling_tool_results` 会把「声明了调用却
+    // 没有结果」一律补成「上次任务中断」占位，而其中一种缺口的语义完全不同——那次调用是
+    // `ask_user_question`，它没结果是因为**用户在作答**，不是因为中断。先补占位，模型就会
+    // 当作「用户没回答」继续执行（用户看到的是「问题卡片还在，后台已经在跑下一条命令」）。
+    //
+    // 续等成功后结果已落成真实工具行，下面的缺口落盘自然找不到它。
+    super::ask_resume::resume_pending_ask(state, session_id, sink).await;
+
     // **中断缺口落盘（入口处，先于任何 early-return）**：工具循环里 assistant(tool_calls)
     // 先入库、tool 结果后入库，进程在两者之间被杀（本项目自迭代构建时看门狗重启正是这种
     // 情形）会在 DB 留下「有调用无结果」缺口。
@@ -69,7 +79,7 @@ async fn run_exec_inner(
     // 历史重建前就 `return`，放在后面则该路径永远不落盘。
     if let Err(e) = state
         .db
-        .backfill_dangling_tool_results(session_id, "上次任务中断（进程重启/看门狗重启）")
+        .backfill_dangling_tool_results(session_id, INTERRUPT_REASON)
     {
         // 补写失败不阻断本轮：内存自愈（heal_orphan_tool_calls）仍能修复本次序列，
         // 只是缺口不会落盘成持久事实。告警便于排查 DB 故障。
