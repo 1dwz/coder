@@ -101,9 +101,23 @@ t('块清单前后端逐字一致（后端加一种而前端没渲染器 = 静�
 t('结构契约与 BLOCK_TYPES 逐项一致（模型只读 description，多余的类型同样有害）', () => {
   // `report_contract()` 是模型看到的唯一说明。漏一种它就不会写，多一种它就会写一个
   // 后端（以及前端）不认的渲染器名。所以这里要求**集合相等**，而不是「至少覆盖」。
-  // 契约里每种块形如 `- text: {t, v}`；用行首的 `- name:` 认，避免被正文里的普通单词误命中。
-  const listed = [...rust.matchAll(/^\s*- ([a-z]+): \{/gm)].map((m) => m[1])
-  assert.ok(listed.length >= 9, `report_contract 只解析到 ${listed.length} 个块类型（期望 ≥9）——正则失配`)
+  // 契约里每种块形如 `- text: {"t":"text",…}`；用行首的 `- name: {` 认，避免被正文里的普通单词误命中。
+  //
+  // **扫描面必须收窄到 `report_contract()` 的函数体**：整个文件里任何一处行首 `- x: {`
+  // （例如将来在函数上方的说明里举例）都会被算成「契约多了一种」，让本门禁报一个
+  // 与被测行为无关的红；反过来，函数体被绕开后也不会静默变绿。
+  const fnStart = rust.indexOf('pub fn report_contract()')
+  assert.ok(fnStart >= 0, 'finish.rs 里找不到 report_contract()——改名要同步本门禁')
+  const fnEnd = rust.indexOf('\n}', fnStart)
+  assert.ok(fnEnd > fnStart, 'report_contract() 的函数体没有按 \n} 闭合')
+  const body = rust.slice(fnStart, fnEnd)
+  const listed = [...body.matchAll(/^\s*- ([a-z]+): \{/gm)].map((m) => m[1])
+  // 自检只拦「**一个都没解析到**」（那才是正则失配）。不能要求 ≥9：契约少写一种时，
+  // 下面那条集合相等的断言才是该报的红；若这里先按「失配」失败，维护者会被引去查正则。
+  assert.ok(
+    listed.length > 0,
+    `report_contract 里一个块类型都没解析到——函数体边界或正则失配（见本用例开头）`,
+  )
   const a = [...new Set(rustBlockTypes())].sort()
   const b = [...new Set(listed)].sort()
   assert.deepEqual(b, a, `report_contract 与 BLOCK_TYPES 不一致：契约=${b.join(',')} 白名单=${a.join(',')}`)
