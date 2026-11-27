@@ -121,9 +121,6 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
     // **不覆盖**（已存在就一个字节不动）：那份文件一旦被用户改过就是他的资产，
     // 升级时回滚掉是数据丢失级的缺陷。也不阻塞启动：目录不可写时只告警
     // （与日志落盘同一原则）。
-    if let Err(e) = crate::builtin_skills::seed() {
-        tracing::warn!("落盘内置技能失败（不影响运行）: {e:#}");
-    }
     if let Err(e) = crate::models::seed_default(crate::prompt_builtin::DEFAULT_ROLE) {
         tracing::warn!("落盘内置默认预设失败（不影响运行）: {e:#}");
     }

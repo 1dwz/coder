@@ -48,20 +48,16 @@ function longestCommonRun(a, b) {
 // 载体
 // ---------------------------------------------------------------------------
 
-/** 内置提示词与内置规则的源码（唯一出处：常量全在这里）。 */
-const builtinSrc =
-  read('crates/app/src/prompt_builtin.rs') +
-  '\n' +
-  // 内置技能的正文也是内置语料（`coder-update-config`），同样要与规则/AGENTS 比重复。
-  read('crates/app/src/builtin_skills.rs')
+/** 内置提示词源码（唯一出处：常量全在这里）。 */
+const builtinSrc = read('crates/app/src/prompt_builtin.rs')
 
 /** 内置正文常量名 → 人读标签。表里少一个，对应正文就不再被任何重复对覆盖。 */
 const BUILTIN_CONSTS = [
   ['DEFAULT_ROLE', 'prompt_builtin::DEFAULT_ROLE（身份）'],
   // 2026-11-20: `DEFAULT_INSTRUCTIONS` 已随 `<instructions>` 整段删除，不在此表。
-  // 工程事实已搬进内置技能正文（`coder-update-config`）：它仍是一份独立语料，
-  // 仍然要与规则/AGENTS 比重复，只是不再随 system 每轮注入。
-  ['BODY', 'builtin_skills::BODY（内置技能 coder-update-config）'],
+  // 2026-11 内置技能整族删除（`builtin_skills::BODY` → 宿主规则 `coder-config-facts.md`）：
+  // 事实不再是一份内置常量，而是 `build-in-rules/` 下的普通规则，**已被下面的
+  // `HOST_RULE_FILES` 动态收集**——再单列一行会让同一份正文被比两遍。
 ]
 
 /**
@@ -177,7 +173,8 @@ function assertNoDup(pairA, pairB) {
       `  「${run}」\n` +
       `同一句行为要求只能住一处：单工具专属规则 → 该工具 description；` +
       `行为要求 → \`AGENTS.md\` / \`.coder/rules/\`（内置契约已于 2026-11-20 删除）；` +
-      `客观事实 → builtin_skills::BODY。删掉重复的那份。`,
+      `全局行为契约 → \`crates/common/build-in-rules/coder-*.md\`；` +
+      `客观事实 → \`coder-config-facts.md\`。删掉重复的那份。`,
   )
 }
 

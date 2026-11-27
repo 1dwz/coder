@@ -50,7 +50,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `chat` / `files` / `tasks` / `settings` / `models` / `teams` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `notify` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/`、`context/` | 活跃注册表、事件出口、轮次循环、上下文压缩（分组 / 摘要 / 硬裁剪） | 不解析 HTTP |
 | 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
-| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`builtin_skills.rs`、`goal/`、`team/`、`git/`、`memory.rs`、`thinking/` | 能做什么；`team/` 是多角色团队（`def` 读写 `Models/<团队>/team.json`、`runtime` 管成员子会话与任务、`tool` 是 `team_*` 工具、`seed` 播种内置阵容） | 不管权限（权限在 `pipeline`）；`team` 不反向依赖 `agent`（启动成员 run 经 `RunManager::spawn_run` 回调，收尾由 `agent::finalize_run` 调 `team::runtime::on_member_run_finished`） |
+| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`team/`、`git/`、`memory.rs`、`thinking/` | 能做什么；`team/` 是多角色团队（`def` 读写 `Models/<团队>/team.json`、`runtime` 管成员子会话与任务、`tool` 是 `team_*` 工具、`seed` 播种内置阵容） | 不管权限（权限在 `pipeline`）；`team` 不反向依赖 `agent`（启动成员 run 经 `RunManager::spawn_run` 回调，收尾由 `agent::finalize_run` 调 `team::runtime::on_member_run_finished`） |
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |

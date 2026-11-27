@@ -28,14 +28,17 @@ fn 释放只覆盖宿主规则且不动用户规则() {
     std::fs::write(&mine_txt, "等等\n").unwrap();
 
     let written = release().expect("释放应成功");
-    assert!(written.iter().any(|n| n == "coder-INDEX.md"), "{written:?}");
+    assert!(
+        written.iter().any(|n| n == "coder-config-facts.md"),
+        "{written:?}"
+    );
     assert!(
         written.iter().all(|n| is_host_rule(n)),
         "只应写出宿主规则: {written:?}"
     );
 
     // 宿主规则真的落盘，且首部是 frontmatter（与普通规则同一形态）
-    let idx = std::fs::read_to_string(dir.join("coder-INDEX.md")).unwrap();
+    let idx = std::fs::read_to_string(dir.join("coder-config-facts.md")).unwrap();
     assert!(idx.starts_with("---"), "首部必须是 frontmatter: {idx}");
     assert!(
         idx.contains("description:"),
@@ -60,7 +63,7 @@ fn 重复释放覆盖宿主规则() {
     let _pin = crate::test_support::pin_data_dir_at(&data);
     release().unwrap();
 
-    let path = crate::paths::rules_dir().join("coder-INDEX.md");
+    let path = crate::paths::rules_dir().join("coder-config-facts.md");
     std::fs::write(&path, "---\ndescription: 被改坏了\n---\n旧内容\n").unwrap();
     release().unwrap();
 
@@ -95,9 +98,9 @@ fn 清理只针对宿主前缀() {
 /// 前缀判据**只**看 `coder-`（大小写敏感、不看目录）。
 #[test]
 fn 前缀判据只看coder前缀() {
-    assert!(is_host_rule("coder-INDEX.md"));
+    assert!(is_host_rule("coder-config-facts.md"));
     assert!(!is_host_rule("my-coder-note.md"), "前缀在中间不算");
-    assert!(!is_host_rule("CODER-INDEX.md"), "大小写敏感");
+    assert!(!is_host_rule("CODER-CONFIG.md"), "大小写敏感");
     assert!(!is_host_rule("coderX.md"), "必须带连字符");
 }
 
@@ -145,8 +148,8 @@ fn 释放出的每份宿主规则都有description() {
     );
     // 落盘的文件名与规则名一致（`name` 缺省取文件名去扩展名）
     assert!(
-        dir.join("coder-INDEX.md").is_file(),
-        "索引文件必须落盘（{}）",
+        dir.join("coder-config-facts.md").is_file(),
+        "配置事实速查必须落盘（{}）",
         dir.display()
     );
 }

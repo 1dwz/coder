@@ -109,7 +109,6 @@ crates/app/src/
                                认识每个工具定义所在的模块；目录只管命名空间与 schema 缓存
   identity.rs                  主 agent 的 .coder/system.md / append_system.md 读取
   team/                        多角色团队：team.json 读写 / 成员子会话与任务 / team_* 工具 / 内置阵容播种
-  builtin_skills.rs            内置技能（`coder-update-config`）的落盘与不覆盖语义
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
                                宿主自带说明也在这一层：`rules/host/` 把

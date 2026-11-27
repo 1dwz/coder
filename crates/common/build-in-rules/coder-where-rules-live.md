@@ -1,13 +1,13 @@
 ---
 name: 规则写在哪
-description: 要新增 / 改一条规则、判断一条规则为什么没生效、或纠结「这段该写规则还是 AGENTS.md」时读
-alwaysApply: false
+description: 一条新要求该写规则、AGENTS.md 还是技能；以及写了却没生效按什么顺序查
+alwaysApply: true
 ---
 # 规则写在哪
 
 四档生效方式（`alwaysApply` > `globs` > `description` > 都没有）、三层来源与同名覆盖、
-以及 `globs` 只匹配「本会话内工具读写过的文件」——事实部分在内置技能 `coder-update-config` 里
-（`use_skill` 读），实现以 `rules/mod.rs` 为准。
+以及 `globs` 只匹配「本会话内工具读写过的文件」——事实在 `coder-config-facts.md`，
+实现以 `rules/mod.rs` 为准。
 
 剩下这个问题靠查表答不了：**面对一条新要求，该写在哪**。
 
@@ -15,7 +15,7 @@ alwaysApply: false
 
 | 诉求 | 落点 |
 |---|---|
-| 每轮都得在场，漏一次就出事（停损纪律、破坏性操作前先确认） | 工作区 `.coder/rules/` + `alwaysApply: true` |
+| 每轮都得在场，漏一次就出事（停损纪律、破坏性操作前先确认） | 规则文件 + `alwaysApply: true` |
 | 只跟某类文件有关（改 Rust 时要看的、改前端时要看的） | 规则文件 + `globs` |
 | 只跟某个子项目有关 | 该子目录的 `AGENTS.md` |
 | 「记得有这么个东西，用到再说」 | 规则文件 + `description`（只进介绍行，正文按需 `read_file`） |

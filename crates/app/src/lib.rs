@@ -97,7 +97,6 @@ mod workspaces;
 // 没有 `use super::*` 这条链——这一点与目录里的 `mod.rs` 不同。
 mod app;
 mod boot;
-mod builtin_skills;
 mod cli;
 mod runner;
 mod watch;

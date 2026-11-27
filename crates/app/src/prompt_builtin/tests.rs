@@ -1,5 +1,11 @@
 use super::*;
 
+/// 配置事实的载体：宿主规则 `coder-config-facts.md`。
+///
+/// 2026-11 内置技能整族删除（`builtin_skills::BODY` → 本文件）：事实从 `use_skill` 按需加载的
+/// 技能正文搬到按 `description` 触发的宿主规则，**判据一条没改**——漂移风险跟载体搬家无关。
+const CONFIG_FACTS: &str = include_str!("../../../common/build-in-rules/coder-config-facts.md");
+
 /// 常量清单：改文案时这张表就是「哪些正文随版本发布」的唯一出处。
 ///
 /// `MECHANISM_FACTS` 已不在表里（2026-11 下沉，2026-11-26 又并入规则系统）：
@@ -130,16 +136,16 @@ fn 身份段不含段头引用() {
 
 /// 载体与路径必须是本仓真实的：写着不存在的目录，模型就会照它去创建。
 ///
-/// # 载体说明从契约搬到了内置技能
+/// # 载体：宿主规则 `coder-config-facts.md`
 ///
-/// `2026-11` 默认指令精简后，契约只管行为，不再罗列载体。那些「东西在哪」的说明住
-/// `builtin_skills::BODY`（`coder-update-config`，模型按需 `use_skill` 读取）。
-/// 判据因此跟着载体走：**写字的那一份才需要核**，而不是继续钉在一份已经不写它的常量上。
+/// 「东西在哪」的说明住宿主规则 `crates/common/build-in-rules/coder-config-facts.md`
+/// （按 `description` 触发，模型按需 `read_file`）。2026-11 内置技能整族删除后，
+/// 事实从技能正文搬到这份规则里，**判据一条没改**——漂移风险跟载体搬家无关。
 ///
-/// 反向对照：把技能正文里的 `.coder/memory/` 改成 `.Pi/memory/`，本用例即红。
+/// 反向对照：把规则里的 `.coder/memory/` 改成 `.Pi/memory/`，本用例即红。
 #[test]
 fn 契约引用的载体与仓库实况一致() {
-    let body = crate::builtin_skills::BODY;
+    let body = CONFIG_FACTS;
     for needle in [
         "`<cwd>/.coder/system.md`",
         "`<cwd>/.coder/memory/`",
@@ -186,12 +192,12 @@ fn 待办工具说明含强制使用要求() {
 /// `frontmatter::value(` 的第二个实参，再逐个到那份文件里找 `` `键` ``。
 /// 因此新增/删除一个解析键而忘了改事实，本用例立刻红。反向对照（已实测）：
 /// 把 `summary` 那次读取注释掉 → 本用例报「事实里写了但解析器不读」。
-/// 载体现为 `builtin_skills::BODY`（`coder-update-config` 技能）。
+/// 载体现为宿主规则 `coder-config-facts.md`（曾住内置技能正文）。
 /// 2026-11 两次搬家：先 `ENGINEERING_FACTS` → 技能正文（它不再每轮注入），再 `MECHANISM_FACTS`
-/// → 内嵌文档。判断「还能不能新增一条记忆」所需的事实**仍且只在技能正文里**，这里就钓它。
+/// → 内嵌文档；内置技能删除后，剩下的那份事实住宿主规则里。
 #[test]
 fn 记忆元数据事实与解析器一致() {
-    let facts = crate::builtin_skills::BODY;
+    let facts = CONFIG_FACTS;
     // 解析键的唯一来源：memory.rs 源码本身（不在测试里复制一份清单）。
     let src = include_str!("../memory.rs");
     let mut parsed: Vec<&str> = Vec::new();
@@ -279,14 +285,14 @@ fn 记忆元数据事实与解析器一致() {
 /// 个代码事实（`MAX_MEMORY_ITEMS`）。两者分开改没有任何编译器会报错，症状是
 /// 「事实说 60，代码其实 80」——模型据此提前合并，或反过来照写导致静默驱逐。
 ///
-/// 载体是 `builtin_skills::BODY`（`coder-update-config` 技能）。它跟着机制事实一起搬过两次，
+/// 载体是宿主规则 `coder-config-facts.md`。它跟着机制事实一起搬过两次，
 /// 但「上限多少」这个读数始终只有它一份——判据不变，只是换了读的地方。
 ///
 /// 判据是**数出来的**：从 `memory.rs` 源码里抽 `MAX_MEMORY_ITEMS: usize = N;` 的 N，
 /// 再要求事实里出现同一个数字。反向对照：把常量改成 61 而事实仍写 60，本用例即红。
 #[test]
 fn 记忆条数上限事实与常量一致() {
-    let facts = crate::builtin_skills::BODY;
+    let facts = CONFIG_FACTS;
     let src = include_str!("../memory.rs");
     let marker = "pub const MAX_MEMORY_ITEMS: usize =";
     let start = src
@@ -345,18 +351,17 @@ fn 检索入口事实与工具定义一致() {
     let reconnect = crate::tools::mcp_reconnect::mcp_reconnect_tool_def_def().name;
     let quoted = |s: &str| format!("`{s}`");
     assert!(
-        crate::builtin_skills::BODY.contains(&quoted(prefix))
-            || crate::builtin_skills::BODY.contains(prefix),
+        CONFIG_FACTS.contains(&quoted(prefix)) || CONFIG_FACTS.contains(prefix),
         "事实里没提 MCP 工具前缀 `{prefix}`——模型无从判断哪些工具来自 MCP"
     );
     assert!(
-        crate::builtin_skills::BODY.contains(&quoted(&reconnect)),
+        CONFIG_FACTS.contains(&quoted(&reconnect)),
         "事实里没有以反引号包住的 `{reconnect}`——写成一个更长的词（例如加后缀）时，\
          模型照抄的会是那个不存在的工具名。原文里找的是 {}",
         quoted(&reconnect)
     );
     assert!(
-        crate::builtin_skills::BODY.contains("eager"),
+        CONFIG_FACTS.contains("eager"),
         "事实必须点明哪个 server 是 eager（启动即连）——否则「工具在哪」无从判断"
     );
 }

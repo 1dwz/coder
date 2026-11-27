@@ -31,9 +31,8 @@
 
                  ┌─ 按需（模型自己决定读不读）─────────────┐
    <capabilities>：技能清单 + 可按需加载的 MCP server 清单        │
-   builtin_skills::BODY（`coder-update-config`）             │
-   <数据目录>/docs/coder-*.md（每次启动覆盖释放，只 `coder-` 前缀） │
-        → 模型 `use_skill` / `read_file` 才把正文拉进来             │
+   <rules> 的 description 档：`coder-config-facts.md` 等         │
+        → 模型 `read_file` / `use_skill` 才把正文拉进来             │
                  └───────────────────────────────────────┘
 ```
 
@@ -117,8 +116,9 @@ SYSTEM_TEMPLATE        编排模板（六个标签）
 `身份段不含段头引用`。行为要求现在只能住 `AGENTS.md` / `.coder/rules/` / 工具 `description`。
 
 2026-11-18 之前还有 `ENGINEERING_FACTS`（路径 / 端口 / 库名 / 编码口径 / 工具命名空间），
-它与后来拆出的机制事实一起迁到了 `crates/app/src/builtin_skills.rs`——
-即内置技能 `coder-update-config`，按需读取，见 §7.4。
+它与后来拆出的机制事实一起迁到了宿主规则
+`crates/common/build-in-rules/coder-config-facts.md`（当时是内置技能正文，2026-11 技能整族删除后改为规则），
+按需读取，见 §7.4。
 
 **字数 / 体积不设上限**（2026-11 操作者要求整族删除，2026-11-20 又删了契约那一项）：
 目前只剩 system 全长、alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条，
@@ -134,13 +134,13 @@ SYSTEM_TEMPLATE        编排模板（六个标签）
 
 **单个工具的使用规则不在这些常量里**，而在该工具的 `description`——它随请求 `tools` 字段
 原生下发，是模型最可靠的可见面。同一句要求只能住一处：行为要求进 `AGENTS.md` / `.coder/rules/`，
-单工具专属进该工具 `description`，客观事实进 `builtin_skills::BODY`（规则/记忆机制进
+单工具专属进该工具 `description`，客观事实进 `coder-config-facts.md`（规则/记忆机制进
 `crates/common/build-in-rules/coder-*.md`，释放到 `<数据目录>/rules/` 后被当作普通规则，
 按需 `read_file`），
 跨工具**调用形状**（同轮批量 / 真依赖分步 / 专用工具优先）进工作区规则
 `.coder/rules/工具调用纪律.md`——它随项目走，不是每个 agent 都必须一样。
 
-**唯一一份「全局行为契约」住宿主规则**：`crates/common/build-in-rules/coder-交付与工具调用.md`
+**唯一一份「全局行为契约」住宿主规则**：`crates/common/build-in-rules/coder-delivery-and-tools.md`
 带 `alwaysApply: true`，正文**每轮整段注入** `<rules>`（紧跟 `<role>`，所有工作区、
 所有角色、含团队成员 run）。它取代的是当年 `<instructions>` 的位置，但载体不同：
 仍是普通规则文件，改一句话不需要动模板，也不会与规则系统成为两套机制。
@@ -200,7 +200,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 |---|---|---|---|
 | **常驻** | 不告诉它，它会**误用已注入的内容** | `DEFAULT_ROLE` / `env` / `rules`（`AGENTS.md` + alwaysApply 规则） | 每轮 |
 | **预设** | 换掉它只是「换一个人来干」，不是「少说一句」 | `Models/<id>/system.md`（只替换 `role`） | 该会话绑定时 |
-| **按需技能** | 不告诉它，它只是**多查一次** | `builtin_skills::BODY`（`coder-update-config`） | 模型 `use_skill` 时 |
+| **按需事实页** | 不告诉它，它只是**多查一次** | `coder-config-facts.md` | 模型 `read_file` 时 |
 | **按需规则** | 同上，且正文只对特定任务有用 | `<数据目录>/rules/coder-*.md`（宿主自带，带 `description`） | 模型 `read_file` 时 |
 
 这条线的由来（2026-11-19 修正）：`MECHANISM_FACTS` **已整份删除**——它原先按「规则与记忆怎么工作」
@@ -279,20 +279,23 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 `routes/models.rs`（三个端点）、`frontend/src/features/composer/RoleSwitcher.tsx` +
 `features/settings/sections/Role.tsx`。用户视角的语义见 `docs/CONFIGURATION.md` §2.9。
 
-### 7.4 内置技能（`coder-update-config`）
+### 7.4 配置事实页（`coder-config-facts.md`）
 
-`crates/app/src/builtin_skills.rs` 里的一个常量 + 一次播种：
+`crates/common/build-in-rules/coder-config-facts.md`：一份 `alwaysApply: false` 的宿主规则——
+首轮 `<rules>` 里只有一行 `description`，正文靠 `read_file` 按需读。
 
-- 启动时（`boot.rs`）写入 `<数据目录>/skills/coder-update-config/SKILL.md`，**已存在就一个字节
-  不动**（用户可能照着它写了自己的版本）；目录不可写只告警，不阻塞启动。
-- 它落在**全局技能层**，所以首轮 user 上下文的技能清单里会出现名字 + 一句 `description`；
-  模型判断需要时才 `use_skill` 读正文。
-- 正文覆盖：数据目录 / 端口 / 库名 / 编码口径 / 角色四级优先级 / 规则 frontmatter 三档 /
+- 它落在**宿主层**（启动时释放到 `<数据目录>/rules/`），对所有工作区生效，随版本覆盖。
+- 正文覆盖：数据目录 / 端口 / 库名 / 编码口径 / 角色四级优先级 / 规则四档 /
   记忆白名单与上限 / MCP 与插件命名空间 / 相关端点 / **改完何时生效**。
+- 模型列表怎么改单独一份：`coder-model-list.md`（触发条件是「用户要动模型列表」）。
 
-判据为什么落在技能而不是常驻：它描述的是「东西在哪、改完什么时候生效」，模型不需要它也能
-继续对话；需要时会去读（而且读得到，因为清单里有）。反向的成本才是灾难——常驻段每加 1k 字符，
+判据为什么落在按需规则而不是常驻：它描述的是「东西在哪、改完什么时候生效」，模型不需要它也能
+继续对话；需要时会去读（而且读得到，因为介绍行里有）。反向的成本才是灾难——常驻段每加 1k 字符，
 **每一轮**都多付 1k。
+
+**沿革**：这份正文先是 `ENGINEERING_FACTS` 常量（每轮注入）→ 2026-11-18 搬进内置技能
+`coder-update-config`（`use_skill` 读取）→ 2026-11 内置技能整族删除，改为这篇宿主规则。
+三轮搬家判据一条没改，只换了「读它的动作」。
 
 ### 7.5 事实与行为的分工（改文案前先判这一格）
 
@@ -304,7 +307,8 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 | 环境（cwd / OS / 模型） | `prompt_render::env_text` |
 | 规则本体 | `AGENTS.md` + `.coder/rules/` |
 | 记忆本体 | `.coder/memory/`（正文按需读） |
-| 配置速查（路径 / 端口 / 生效时机） | 内置技能 `coder-update-config` |
+| 配置速查（路径 / 端口 / 生效时机） | `coder-config-facts.md`（按需读） |
+| 模型列表怎么改 | `coder-model-list.md`（按需读） |
 | 单个工具的用法 | 该工具的 `description` |
 
 **同一句要求只能住一处。** 抄两份就会改一处漏一处，而模型看到的是并集；
@@ -331,8 +335,8 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
   2026-10-23 整份删除。
 - `full` / `lean` 两档位、预设里的 `<!-- tier: … -->` 声明、`models::Tier`、
   `agent/tier_tests.rs`、界面上的「轻」徽标：2026-11-18 已删除（理由见 §7.1）。
-- `ENGINEERING_FACTS` 常量：2026-11-18 并入内置技能 `coder-update-config`，`engineering_facts`
-  变量从模板里移除。
+- `ENGINEERING_FACTS` 常量：2026-11-18 并入内置技能正文，`engineering_facts` 变量从模板里移除；
+  2026-11 内置技能整族删除后，同一份正文改住宿主规则 `coder-config-facts.md`。
 - `DEFAULT_INSTRUCTIONS` 常量与 `<instructions>` 标签：2026-11-20 整段删除。行为要求改住
   `AGENTS.md` / `.coder/rules/` 或工具 `description`，身份段只回答「我是谁」。
 - `prompt_render::fill` / `fill_inline`（**已删除**：旧实现只做两处 `str::replace` + 缺段补末尾，模板引擎改造后由 `render` / `render_fragment` 取代）：

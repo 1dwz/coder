@@ -2424,6 +2424,11 @@ fn new_identity() -> crate::settings::ModelIdentity {
 /// token 账单上升，而两边都不报错。反向对照：把轮边界改成「每轮无条件重建 system」→ 本用例红。
 #[tokio::test]
 async fn 未改模型时多轮system逐字节一致() {
+    // 钉住数据目录并先把宿主规则释放一次：`<rules>` 段的内容来自 `<数据目录>/rules/`，
+    // 不钉就会被并行用例抢掉进程级环境变量——那时前几轮拿到一份、后几轮拿到另一份，
+    // 本用例报「system 不一致」而代码完全正确（2026-11 实测：宿主规则正文变长后必现）。
+    let _pin = crate::test_support::pin_data_dir("model-steady-system-data");
+    crate::rules::host::release().expect("释放宿主自带规则应成功");
     let (state, dir) = test_state("model-steady-system");
     let stub = stub_llm(vec![
         sse_tool_call_id("call_1", "list_dir", serde_json::json!({})),
@@ -4461,16 +4466,20 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
         !got.contains("<instructions>"),
         "`<instructions>` 标签已删除，不得再出现在 system 里: {got}"
     );
-    // 宿主说明的正文**不该**在 system 里（带 `description` 就只留介绍行），
-    // 但它的**介绍行必须在 `<rules>` 里**——否则模型根本不知道有这份可读。
-    // 锚点取正文里的一整句而非 `alwaysApply`：后者会出现在规则清单的档位标注里（那是清单，不是正文）。
+    // 宿主规则里只有 `coder-config-facts.md` / `coder-model-list.md` 是 `description` 档：
+    // 它们的**介绍行必须在 `<rules>` 里**（否则模型不知道有这两份可读），正文不注入。
+    // 其余几份是 `alwaysApply: true`，正文整段就在 `<rules>` 里。
     assert!(
-        !got.contains("正文原样进入提示词"),
-        "机制事实正文不该再每轮注入: {got}"
+        got.contains("## 宿主自带规则") && got.contains("coder-config-facts.md"),
+        "按需宿主规则的介绍行没进 `<rules>` 清单——模型不知道它能读: {got}"
     );
     assert!(
-        got.contains("## 宿主自带规则") && got.contains("coder-INDEX.md"),
-        "宿主规则没有进 `<rules>` 清单——模型不知道它能读: {got}"
+        !got.contains("## 1. 路径与端口"),
+        "按需宿主规则的正文不该每轮注入: {got}"
+    );
+    assert!(
+        got.contains("结论交给用户只有一个出口"),
+        "alwaysApply 宿主规则的正文必须每轮注入: {got}"
     );
     // ③ 追加段在最后
     assert!(got.contains("APPEND_MARKER"), "{got}");

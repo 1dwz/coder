@@ -13,7 +13,7 @@
 | 项 | 本文设计 | 实际做的 | 为什么改 |
 |---|---|---|---|
 | 顶层标签数 | 6 | 最初 6 个（含 `<index>`），**2026-11-26 起 5 个** | `<instructions>` 整段删除；`<index>` 随 docs 系统并入规则系统而删除 |
-| 内嵌文档份数 | 10 份 | **6 份** | 只写「内置技能 `coder-update-config` 盖不住」的那部分。配置地图、四档判定、记忆白名单三份与那份技能**逐字重复**，`instructionDedup` 门禁当场判红——正确修法是删重复，不是留两份 |
+| 内嵌文档份数 | 10 份 | **6 份** | 只写「配置速查正文（当时的 `coder-update-config` 技能）盖不住」的那部分。配置地图、四档判定、记忆白名单三份与那份速查**逐字重复**，`instructionDedup` 门禁当场判红——正确修法是删重复，不是留两份 |
 | `MECHANISM_FACTS` 下沉落在哪一步 | P2 | **P1** | 它是最纯粹的「查一次就够」事实，与模板换骨架同一次改动就能做完；拖到 P2 只会让中间态多一份双写 |
 
 **P3 / P5 未做，且已判定不做**（不是遗漏，别按本文补回去）：
@@ -55,8 +55,9 @@
 - `prompt_builtin.rs` 里 `SYSTEM_TEMPLATE` 当时是 minijinja 六变量：
   `{{ role }} / {{ instructions }} / {{ mechanism_facts }} / {{ rules }} / {{ memory }} / {{ env }}`。
 - `prompt_render::render` 失败时退回 `fallback_join`（固定拼接，形态必须与模板一致）。
-- 工程事实**已经**下沉过一次：`builtin_skills::BODY`（`coder-update-config` 技能，落盘到
-  `<数据目录>/skills/`），这是本方案要扩大执行范围的**先例**。
+- 工程事实**已经**下沉过一次：内置技能正文（`coder-update-config`，落盘到
+  `<数据目录>/skills/`；2026-11 技能整族删除，同一份正文改住宿主规则 `coder-config-facts.md`），
+  这是本方案要扩大执行范围的**先例**。
 - `crates/app/build.rs` 已经把 `git ls-files` 的每个已跟踪文件都发了 `rerun-if-changed`，
   所以内嵌 docs 的失效判据**不需要新增机制**，只需把内嵌点放进 `crates/app`。
 

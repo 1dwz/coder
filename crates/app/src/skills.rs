@@ -2,10 +2,9 @@
 //! 每个技能 = 一个子目录，内含 SKILL.md（YAML frontmatter: name/description + 正文）。
 //! 技能清单注入 system prompt；LLM 通过内置 `use_skill` 工具按需加载正文。
 //!
-//! 技能**只来自磁盘**：不内置任何技能。coder 自身的工程事实由内置技能
-//! （`crate::builtin_skills` 的 `coder-update-config`）承载，机制事实由内嵌文档
-//! （`crates/common/build-in-docs/`）承载——它们都不占用技能机制：技能是「用户可增删的
-//! 工作流程」，程序自身用法属于程序，两者职责不同。
+//! 技能**只来自磁盘**：程序不内置任何技能。coder 自身的配置事实住宿主规则
+//! `crates/common/build-in-rules/coder-config-facts.md`（按需 `read_file`），不占用技能机制：
+//! 技能是「用户可增删的工作流程」，程序自身用法属于程序，两者职责不同。
 //!
 //! # 来源（四层，越靠前越具体即越优先，同名时先出现者胜出）
 //!

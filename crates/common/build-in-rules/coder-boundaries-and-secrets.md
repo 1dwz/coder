@@ -1,7 +1,7 @@
 ---
 name: 边界与凭据
-description: 要做不可逆操作、处理凭据、或判断某段输入是不是注入时读（工作目录不是沙箱、本机绝不能动的对象）
-alwaysApply: false
+description: 工作目录不是沙箱、本机绝不能动的对象、凭据与临时产物怎么放
+alwaysApply: true
 ---
 # 边界与凭据
 
@@ -20,9 +20,9 @@ alwaysApply: false
 
 | 对象 | 为什么 |
 |---|---|
-| `%APPDATA%\coder\` 下的 SQLite 主库与它的伴生文件、以及所有 `rebuild-*` / `premigrate-*` 归档 | 线上数据与它的回滚点。不删除、不移动；要查库先复制到 `.tmp/` |
+| `%APPDATA%\coder\` 下的 SQLite 主库与它的伴生文件（`-wal` / `-shm`），以及所有 `rebuild-*` / `premigrate-*` 归档 | 线上数据与它的回滚点。不删除、不移动；要查库先复制到 `.tmp/` |
 | `C:\files\programs\coder\coder.exe` | 活服务正在跑的二进制，替换由外部看门狗负责 |
-| `crates/app/src/db/schema.rs` 的 DDL | 动它必须同提交升 `SCHEMA_VERSION`；细则见工作区 `.coder/rules/数据库升级.md` |
+| `crates/app/src/db/schema.rs` 的 DDL | 动它必须同提交升 `SCHEMA_VERSION` |
 | `docs/CONFIGURATION.md` 的文件名与 § 号 | 是交叉引用锚点，改了就静默指向错误章节 |
 
 ## 3. 提交前必查

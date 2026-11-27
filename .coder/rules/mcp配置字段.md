@@ -4,7 +4,7 @@ alwaysApply: true
 ---
 # MCP 配置字段
 
-位置与生效方式见 `builtin_skills::BODY`（内置技能 `coder-update-config` 的正文，
+位置与生效方式见 `crates/common/build-in-rules/coder-config-facts.md`（宿主规则，
 每轮作为 `<capabilities>` 的条目列出，按需 `use_skill` 读取）。
 
 字段（多写忽略；实现 `mcp/config.rs::McpServerConfig`）：
