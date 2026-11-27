@@ -8,6 +8,14 @@
 
 ## 未发布
 
+- **交付规则与工具规则拆成两份**：`coder-delivery-and-tools.md` → `coder-delivery.md`（交付：
+  唯一出口、块怎么排、凭什么说做完了）＋ `coder-tool-usage.md`（工具：命令脚本化、破坏性操作、
+  读文件还是搜索、什么时候该问人）。工具侧补上「读文件切片 vs `search_code` 定位」、
+  「无依赖的多调用同轮批量」与 `ask_user_question` 的该问 / 不该问 / 拒答默认值。
+- **宿主规则介绍行只给未展开正文的规则**：正文已在场时不再重复列一遍（全 `alwaysApply` 时
+  连引导语一起省）；数据目录层的规则路径改给**绝对路径**——原来写成 `rules/<名>`，而 `read_file`
+  按会话 cwd 解析，这条路径必然失败，「按路径读全文」是空头支票。
+
 - **注入规则重新整理**：`crates/common/build-in-rules/` 下的 `coder-*` 统一改英文名、全部
   `alwaysApply: true`（每轮整段进 `<rules>`，紧跟 `<role>`，所有工作区 / 所有角色生效），
   内容写成行为条款与本机真实边界。

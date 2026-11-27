@@ -140,9 +140,10 @@ SYSTEM_TEMPLATE        编排模板（六个标签）
 跨工具**调用形状**（同轮批量 / 真依赖分步 / 专用工具优先）进工作区规则
 `.coder/rules/工具调用纪律.md`——它随项目走，不是每个 agent 都必须一样。
 
-**唯一一份「全局行为契约」住宿主规则**：`crates/common/build-in-rules/coder-delivery-and-tools.md`
-带 `alwaysApply: true`，正文**每轮整段注入** `<rules>`（紧跟 `<role>`，所有工作区、
-所有角色、含团队成员 run）。它取代的是当年 `<instructions>` 的位置，但载体不同：
+**「全局行为契约」住宿主规则**：`crates/common/build-in-rules/coder-delivery.md`（交付）与
+`coder-tool-usage.md`（工具使用）带 `alwaysApply: true`，正文**每轮整段注入** `<rules>`
+（紧跟 `<role>`，所有工作区、所有角色、含团队成员 run）。两者**分家**：交付格式与工具纪律
+是两种读者、两种改因，混在一份里改一处要翻过整段才找得到。它取代的是当年 `<instructions>` 的位置，但载体不同：
 仍是普通规则文件，改一句话不需要动模板，也不会与规则系统成为两套机制。
 **不要为了「加一段总是要看的要求」去改 `SYSTEM_TEMPLATE`**：模板里的固定段只能是身份，
 其余靠规则层（`alwaysApply` 就是其「每轮注入」档）。

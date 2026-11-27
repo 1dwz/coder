@@ -382,8 +382,9 @@ fn first_line(body: &str) -> String {
 /// `touched` 是本轮「上下文里的文件」（相对工作区、正斜杠），用于 `globs` 判定；
 /// 传空切片等于「没有文件在上下文里」，`Glob` 档规则退化为只列介绍行。
 ///
-/// 每层**先列全部介绍行**（名称 + 档位 + 描述 + 路径 + globs），再把该给正文的附上——
-/// 未展开的规则模型可用 `read_file` 按路径读全文。
+/// 每层**只给未展开正文的规则列介绍行**（名称 + 档位 + 描述 + 路径 + globs），
+/// 正文该附的直接附上；介绍行的唯一用途是「按路径 `read_file` 读全文」，
+/// 正文已经在场时再列一遍是纯重复。
 ///
 /// **宿主层的自指要说明**：`coder-*` 的介绍行里写的是它自己的绝对路径，不解释一句
 /// 「磁盘上那份是副本、改了会被覆盖」的话，第一个失望的用户就是模型自己。
@@ -441,7 +442,7 @@ pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
     out.trim_end().to_string()
 }
 
-/// 渲染一个规则块：先列介绍行（名称 + 档位 + 描述 + 路径 + globs），再附该给正文的。
+/// 渲染一个规则块：先给未展开的列介绍行（名称 + 档位 + 描述 + 路径 + globs），再附该给正文的。
 ///
 /// 两个层共用它：口径必须一致，各写一份必然漂移，而漂移不报错。
 /// 收 `&[&Rule]` 而不是 `&[Rule]`：两层都是筛出来的引用（不复制整条规则）。
@@ -457,26 +458,35 @@ fn render_rule_block(
     }
     out.push_str(title);
     out.push('\n');
-    out.push_str(intro);
-    out.push('\n');
-    for r in items {
-        out.push_str("- ");
-        out.push_str(&r.name);
-        if !r.description.is_empty() {
-            out.push_str(": ");
-            out.push_str(&r.description);
+    // 只给「本轮不展开正文」的规则列介绍行。全展开时（例如全是 `alwaysApply`）
+    // 连引导语一起省掉——那行字只对未展开的规则有意义，否则是同一份内容读两遍。
+    let pending: Vec<&Rule> = items
+        .iter()
+        .filter(|r| !r.wants_body(touched))
+        .copied()
+        .collect();
+    if !pending.is_empty() {
+        out.push_str(intro);
+        out.push('\n');
+        for r in pending {
+            out.push_str("- ");
+            out.push_str(&r.name);
+            if !r.description.is_empty() {
+                out.push_str(": ");
+                out.push_str(&r.description);
+            }
+            let mut meta: Vec<String> = vec![apply_label_cn(r.apply()).to_string()];
+            if !r.globs.is_empty() {
+                meta.push(format!("globs: {}", r.globs.join(", ")));
+            }
+            out.push_str(&format!(
+                "（{}；{}）\n",
+                meta.join("；"),
+                rel_source(&r.source)
+            ));
         }
-        let mut meta: Vec<String> = vec![apply_label_cn(r.apply()).to_string()];
-        if !r.globs.is_empty() {
-            meta.push(format!("globs: {}", r.globs.join(", ")));
-        }
-        out.push_str(&format!(
-            "（{}；{}）\n",
-            meta.join("；"),
-            rel_source(&r.source)
-        ));
+        out.push('\n');
     }
-    out.push('\n');
     for r in items.iter().filter(|r| r.wants_body(touched)) {
         out.push_str(&format!("### {}\n{}\n\n", r.name, r.body.trim()));
     }
@@ -544,11 +554,12 @@ fn display_path(source: &str) -> String {
     source.replace('\\', "/")
 }
 
-/// 规则来源的展示路径：数据目录里的规则显示成 `rules/<名>`（那正是模型该 `read_file` 的
-/// 相对入口），工作区规则归一为正斜杠后从 `/.coder/` 起截取（如 `.coder/rules/a.md`）。
+/// 规则来源的展示路径：工作区规则归一为正斜杠后从 `/.coder/` 起截取（如
+/// `.coder/rules/a.md`，相对 cwd 能解析）；数据目录里的规则给**绝对路径**。
 ///
-/// 为什么不一律给绝对路径：绝对路径带用户名与盘符，既长又会在换机器时变；
-/// 而 `<数据目录>/rules/` 这个前缀在所有规则里都一样长，逐条重复纯属浪费。
+/// 为什么两者不同：`read_file` 按**会话 cwd** 解析，而 cwd 是工作区、不是数据目录——
+/// 写成 `rules/<名>` 时这条路径必然解析失败（实测 `os error 3`），
+/// 「未展开正文的按路径读全文」这句话就成了空头支票。
 fn rel_source(source: &str) -> String {
     let norm = display_path(source);
     if let Some(i) = norm.find("/.coder/") {

@@ -504,7 +504,13 @@ fn 全局层规则参与注入且工作区同名覆盖() {
     // 渲染：两块各自成段，全局块只列全局那条（被覆盖那条不得再出现）
     let out = render_for_prompt(&rules, &[]);
     assert!(out.contains("## 全局规则"), "{out}");
-    assert!(out.contains("- g-only: 全局层独有"), "{out}");
+    assert!(out.contains("### g-only"), "{out}");
+    assert!(out.contains("全局层独有。"), "{out}");
+    // 正文已展开的规则不再列介绍行：介绍行只服务「按路径 `read_file` 读全文」
+    assert!(
+        !out.contains("- g-only:"),
+        "`alwaysApply` 的正文已经在场，再列一遍介绍行是纯重复: {out}"
+    );
     assert!(out.contains("## 工作区规则"), "{out}");
     assert!(
         !out.contains("全局层的版本。"),

@@ -1,9 +1,8 @@
 ---
 name: 规则写在哪
-description: 规则文件的实际路径、一条新要求该写规则还是 AGENTS.md 还是技能、以及写了却没生效按什么顺序查
+description: 规则写在哪、写了却没生效怎么查
 alwaysApply: true
 ---
-# 规则写在哪
 
 **路径速查**（`<数据目录>` 默认 `%APPDATA%\coder\`，可用 `CODER_DATA_DIR` 覆盖）：
 

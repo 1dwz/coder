@@ -29,8 +29,12 @@ fn 释放只覆盖宿主规则且不动用户规则() {
 
     let written = release().expect("释放应成功");
     assert!(
-        written.iter().any(|n| n == "coder-delivery-and-tools.md"),
+        written.iter().any(|n| n == "coder-delivery.md"),
         "{written:?}"
+    );
+    assert!(
+        written.iter().any(|n| n == "coder-tool-usage.md"),
+        "交付与工具两个载体都必须释放: {written:?}"
     );
     assert!(
         written.iter().all(|n| is_host_rule(n)),
@@ -38,7 +42,7 @@ fn 释放只覆盖宿主规则且不动用户规则() {
     );
 
     // 宿主规则真的落盘，且首部是 frontmatter（与普通规则同一形态）
-    let idx = std::fs::read_to_string(dir.join("coder-delivery-and-tools.md")).unwrap();
+    let idx = std::fs::read_to_string(dir.join("coder-delivery.md")).unwrap();
     assert!(idx.starts_with("---"), "首部必须是 frontmatter: {idx}");
     assert!(
         idx.contains("description:"),
@@ -63,7 +67,7 @@ fn 重复释放覆盖宿主规则() {
     let _pin = crate::test_support::pin_data_dir_at(&data);
     release().unwrap();
 
-    let path = crate::paths::rules_dir().join("coder-delivery-and-tools.md");
+    let path = crate::paths::rules_dir().join("coder-tool-usage.md");
     std::fs::write(&path, "---\ndescription: 被改坏了\n---\n旧内容\n").unwrap();
     release().unwrap();
 
@@ -100,7 +104,7 @@ fn 清理只针对宿主前缀() {
 /// 前缀判据**只**看 `coder-`（大小写敏感、不看目录）。
 #[test]
 fn 前缀判据只看coder前缀() {
-    assert!(is_host_rule("coder-delivery-and-tools.md"));
+    assert!(is_host_rule("coder-delivery.md"));
     assert!(!is_host_rule("my-coder-note.md"), "前缀在中间不算");
     assert!(!is_host_rule("CODER-CONFIG.md"), "大小写敏感");
     assert!(!is_host_rule("coderX.md"), "必须带连字符");
@@ -150,8 +154,8 @@ fn 释放出的每份宿主规则都有description() {
     );
     // 落盘的文件名与规则名一致（`name` 缺省取文件名去扩展名）
     assert!(
-        dir.join("coder-delivery-and-tools.md").is_file(),
-        "配置事实速查必须落盘（{}）",
+        dir.join("coder-delivery.md").is_file() && dir.join("coder-tool-usage.md").is_file(),
+        "交付规则与工具使用两个载体都必须落盘（{}）",
         dir.display()
     );
 }
