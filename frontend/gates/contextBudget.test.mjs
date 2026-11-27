@@ -85,7 +85,7 @@ t(`记忆条目数 ≤ ${MEMORY_ITEMS_LIMIT}（超限会被静默驱逐）`, () 
     total <= MEMORY_ITEMS_LIMIT,
     `记忆共 ${total} 条（工作区 ${ws.length} + 全局 ${global}），上限 ${MEMORY_ITEMS_LIMIT}。\n` +
       `超限时 \`memory.rs::collect\` 会按「层优先级 + mtime」保留前 ${MEMORY_ITEMS_LIMIT} 条，\n` +
-      `其余**静默丢弃**——新增的条目可能把旧的挤掉，而没有任何告警。先合并同主题条目。`,
+      `其余整条丢弃——新增的条目可能把旧的挤掉，日志里只有一行 warn，界面不提示。先合并同主题条目。`,
   )
 })
 
