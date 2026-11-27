@@ -1946,7 +1946,11 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 `report` 包装层（2026-11 操作者要求删除）。`status` 取 `done` / `partial` / `blocked`，
 `blocks` 是非空数组，**第一块就是用户读到的开头**。
 
-> 模型写到 `report.blocks` 的旧习惯仍能救出块（`finish::take_status` 搬 `status`），
+`blocks` 里的块**整体都没内容**（正文、条目、表头、行全空）时同样会被拒：空块本身保留
+（带 `title` 的空分组是有意的分组标题），但一份渲染出来一个像素都没有的卡不算交付。
+
+> 模型写到 `report.blocks` 的旧习惯仍能救出块（`finish::parse_finish` 的 `report` 分支；
+> `finish::take_status` 只负责把 `status` 从 `report` 里搬到外层），
 > 但 `report` 与外层 `blocks` 同时出现会报错而不是静默二选一；带 `summary` 的新调用
 > 明确拒绝并给出改写指引。`SHAPE_HINT` 只用于报错文案。
 >

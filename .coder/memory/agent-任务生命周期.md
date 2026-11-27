@@ -88,6 +88,10 @@ agent 会在**没人点停止**时自行退出，终态写成无原因的 error�
 - **终态正文必须落进 `messages`**（`agent::round_support::persist_carry`）：`carry` 里那几段被截断 /
   断流时已流式交付、但没有自己的 assistant 行的半截正文，必须在收尾时补成一条消息——前端对终态 run
   一律从 `messages` 加载，不补就 **F5 之后丢一段**。结论本身由 `finish_task` 的工具行承载，不另落气泡。
+  改这块时两条不变量：① 补出来的行经 `Db::place_message_before` 落在**本轮 assistant 行之前**
+  （新行 id 最大，按 id 追加会得到「本轮正文 → 结论卡 → 更早的半截」，与流式期相反）；
+  ② 落库失败 / 纯空白 carry 也**照常走 `stop_check!()`**——早期 `None => return` 会让 `/goal`
+  在 DB 写失败时被静默终止（没有 error、日志一切正常）。
 - **正文不折叠、不藏**（2026-11 删除）：过程叙述折叠与结论回声的判据与渲染都已移除，旧数据照常全文显示
   （见 `.coder/memory/前端流式与消息流.md`）。
 

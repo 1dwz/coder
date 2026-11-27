@@ -79,7 +79,7 @@ crates/app/src/
   cli.rs                       CLI 参数（--version / --help；已删参数报错退出）
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、压缩 compaction；子模块按关心点切：
-                               round_support（续写提示 / 结论摘要 / 注入标记）、
+                               round_support（续写提示 / 收尾结果判定与 carry 落库 / 注入标记）、
                                system_assembly（system 与首轮上下文的装配入口）、
                                context_assembly（历史重建 / 上下文段与插入消息注入）
   system_prompt.rs             上下文段（Section + render_sections）：技能 / lazy MCP / 命令三段
