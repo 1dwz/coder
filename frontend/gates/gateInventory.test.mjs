@@ -34,6 +34,7 @@ const REGISTERED = new Set([
   'askContract.test.mjs',
   'bodyFieldContract.test.mjs',
   'buildId.test.mjs',
+  'builtinRuleScope.test.mjs',
   'chatEventCoverage.test.mjs',
   'checkpointEnvelope.test.mjs',
   'compactContract.test.mjs',
