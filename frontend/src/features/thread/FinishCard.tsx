@@ -43,7 +43,6 @@ type FinishBlock = {
   rows?: string[][]
   lang?: string
   tone?: string
-  open?: boolean
 }
 
 /** v3 历史形状的包装层（只用于读出块列表，不渲染）。 */
@@ -54,6 +53,7 @@ type FinishReport = {
 export type FinishResult = {
   ok?: boolean
   finished?: boolean
+  /** 结果形状版本（4 = 当前形状）。**只用于人读调试**：渲染判据一律看 `blocks` 在不在，不看它。 */
   v?: number
   /** `done | partial | blocked`（外层，与 blocks 平级） */
   status?: string
@@ -87,8 +87,7 @@ export function FinishCard({
 }) {
   // status 只认外层；旧形状在线上库零命中，不做内层回落。
   const status = result.status ?? (result.outcome === 'blocked' ? 'blocked' : 'done')
-  const blocks = blocksOf(result)
-  const legacySummary = legacySummaryOf(result)
+  const { blocks, legacySummary } = shapeOf(result)
   const [peek, setPeek] = useState<PeekTarget | null>(null)
 
   return (
@@ -143,31 +142,45 @@ export function FinishCard({
 }
 
 /**
+ * 解出「这张卡是什么形状」：块列表 + 历史卡的一句话结论。**唯一判据**。
+ *
+ * 之前这份判断写了两遍（`blocksOf` 判一次 `Array.isArray(blocks)`、`legacySummaryOf`
+ * 再判一次），组件里又用 `blocks.length ? … : legacySummary ? …` 判第三次：同一张卡
+ * 被三个地方各判一次形状，加一种形状就要改三处，漏一处就会「块显示了、句子也显示了」。
+ *
+ * 两条分支的含义：
+ * - 外层 `blocks` 是数组 → v4 卡，`legacySummary` 恒为空串。这样即使某条历史行里
+ *   残留了 `summary` 键，也不会在 v4 卡上冒出一段不该有的文字；
+ * - 否则是 v3 历史卡：块在 `report.blocks` 里，结论那句话在 `summary` 里。
+ */
+export function shapeOf(result: FinishResult): {
+  blocks: FinishBlock[]
+  legacySummary: string
+} {
+  if (Array.isArray(result.blocks)) return { blocks: result.blocks, legacySummary: '' }
+  const s = typeof result.summary === 'string' ? result.summary.trim() : ''
+  return { blocks: result.report?.blocks ?? [], legacySummary: s }
+}
+
+/**
  * 从结果里读块列表：v4 在 `result.blocks`，v3 历史形状在 `result.report.blocks`。
  *
  * 读侧兼容的目的只有一个——**历史卡片仍能显示它的块**。写入侧只产出 v4（`finish.rs`）。
  */
 export function blocksOf(result: FinishResult): FinishBlock[] {
-  if (Array.isArray(result.blocks)) return result.blocks
-  return result.report?.blocks ?? []
+  return shapeOf(result).blocks
 }
 
 /**
- * v3 历史卡的一句话结论；v4 新卡**永远**返回空串。
+ * v3 历史卡的一句话结论；v4 新卡**永远**返回空串（判据见 [`shapeOf`]）。
  *
  * 为什么需要（2026-11 删 summary 时漏掉的一处）：v3 卡的结构是
  * `{summary, status, report:{blocks}}`，`summary` 是「结论」，`blocks` 往往只有
  * 「做了什么 / 验证」这类**分组标题**。删 summary 后若只渲染 blocks，历史卡就只剩
  * 一堆小标题、看不到结论——用户回看时读到的是一张「什么都没说」的卡。
- *
- * 判据故意写成「没有外层 `blocks` **且** 有 `summary`」而不是「有 summary 就显示」：
- * 新协议里任何地方都不再产出顶层 summary，这样即使某条历史行里残留了这个键，
- * 也不会在 v4 卡上冒出一段不该有的文字。
  */
 export function legacySummaryOf(result: FinishResult): string {
-  if (Array.isArray(result.blocks)) return ''
-  const s = typeof result.summary === 'string' ? result.summary.trim() : ''
-  return s
+  return shapeOf(result).legacySummary
 }
 
 /**
@@ -467,8 +480,6 @@ const BLOCK_RENDERERS: Record<string, (b: FinishBlock, ctx: BlockCtx) => ReactNo
    * **也不换成限高内滚**：本仓既有硬结论是「结论卡正文一律不限高、不内滚」
    * （`前端窄屏布局` 记忆 + `narrowLayout.test.mjs`，反向对照做过三组）。
    * 折叠与内滚都把内容挡在二次操作后面；纵向溢出交给会话流自己滚。
-   *
-   * `open` 字段保留解析（旧卡片数据里可能有），但**不再影响渲染**。
    */
   md: (b) => (
     <Sec block={b} tone="heading">

@@ -55,26 +55,28 @@ function rustBlockTypes() {
   return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1])
 }
 
+/** 从 `from` 起按大括号配对数出代码块边界（含大括号本身）。两处判据共用这一份。 */
+function braceBody(src, from, what) {
+  const open = src.indexOf('{', from)
+  assert.ok(open >= 0, `${what} 里找不到 \`{\`——结构被改写？`)
+  let depth = 0
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++
+    else if (src[i] === '}') {
+      depth--
+      if (depth === 0) return src.slice(open, i + 1)
+    }
+  }
+  assert.fail(`${what} 的大括号没有配对——无法确定它的边界`)
+}
+
 /** 前端侧：`const BLOCK_RENDERERS: Record<string, …> = { text: …, list: … }` 的键。 */
 function tsBlockRenderers() {
   const start = tsx.indexOf('const BLOCK_RENDERERS')
   if (start < 0) return []
   // 从声明处按大括号配对数到闭合位置——不能用贪婪正则，否则会把文件末尾的
   // 其它对象字面量一起吞进来（那样任何一个键都能「找到」）。
-  let depth = 0
-  let end = -1
-  for (let i = tsx.indexOf('{', start); i < tsx.length; i++) {
-    if (tsx[i] === '{') depth++
-    else if (tsx[i] === '}') {
-      depth--
-      if (depth === 0) {
-        end = i
-        break
-      }
-    }
-  }
-  assert.ok(end > start, 'BLOCK_RENDERERS 的大括号没有配对——无法确定它的边界')
-  const body = tsx.slice(start, end)
+  const body = braceBody(tsx, start, 'BLOCK_RENDERERS')
   return [...body.matchAll(/^\s{2}([a-z][a-z0-9_]*):\s*\(/gm)].map((x) => x[1])
 }
 
@@ -106,12 +108,15 @@ t('结构契约与 BLOCK_TYPES 逐项一致（模型只读 description，多余�
   // **扫描面必须收窄到 `report_contract()` 的函数体**：整个文件里任何一处行首 `- x: {`
   // （例如将来在函数上方的说明里举例）都会被算成「契约多了一种」，让本门禁报一个
   // 与被测行为无关的红；反过来，函数体被绕开后也不会静默变绿。
+  // 边界**按大括号配对取**，不用 `indexOf('\n}')`：后者依赖缩进格式，函数体里出现
+  // 「行首 `}`」（多行字符串里很常见）就会提前截断——截断后词表项变少，报出来的却是
+  // 「契约与白名单不一致」，把维护者引去查词表。
   const fnStart = rust.indexOf('pub fn report_contract()')
   assert.ok(fnStart >= 0, 'finish.rs 里找不到 report_contract()——改名要同步本门禁')
-  const fnEnd = rust.indexOf('\n}', fnStart)
-  assert.ok(fnEnd > fnStart, 'report_contract() 的函数体没有按 \n} 闭合')
-  const body = rust.slice(fnStart, fnEnd)
-  const listed = [...body.matchAll(/^\s*- ([a-z]+): \{/gm)].map((m) => m[1])
+  const body = braceBody(rust, fnStart, 'report_contract()')
+  // 块名用 `[\w]+` 而不是 `[a-z]+`：将来加 `repl_link` / `diff2` 这类名字时，后者会
+  // 静默不匹配 → 词表少一项 → 报成「契约缺项」（假红指向错误的原因）。
+  const listed = [...body.matchAll(/^\s*- ([\w]+): \{/gm)].map((m) => m[1])
   // 自检只拦「**一个都没解析到**」（那才是正则失配）。不能要求 ≥9：契约少写一种时，
   // 下面那条集合相等的断言才是该报的红；若这里先按「失配」失败，维护者会被引去查正则。
   assert.ok(
