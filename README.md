@@ -108,7 +108,9 @@ crates/app/src/
   tool_assembly.rs             工具集合装配（条件性追加 / 下发闸门）：编排层职责，
                                认识每个工具定义所在的模块；目录只管命名空间与 schema 缓存
   identity.rs                  主 agent 的 .coder/system.md / append_system.md 读取
-  roles/                       内置角色：一个角色一个 rs（worker / orchestrator / task_acceptance）+ Agents/*.md
+  roles/                       内置角色：一个角色一个 rs（身份 worker / orchestrator / task_acceptance，
+                               成员 planner / debugger / security_auditor / doc_writer / release_engineer）
+                               + Agents/*.md
   team/                        Orchestrator 编排：名册 / 成员子会话与任务 / team_* 工具
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。

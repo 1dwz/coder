@@ -13,8 +13,12 @@
 ```
 用户 ──► Orchestrator（主代理，sessions.team_id = "orchestrator"）
             │ 团队工具：team_list_members / team_delegate_task（派一批 + 等到这批结束）
-            ├──► worker 子会话           做只读分析，回报
+            ├──► planner 子会话          只读分析：影响面、拆解、风险（不改文件）
             ├──► worker 子会话           按计划实现并自测，回报
+            ├──► debugger 子会话         复现、根因与证据链
+            ├──► security-auditor 子会话 只读审计（只看不修）
+            ├──► doc-writer 子会话       文档、规则与契约同步
+            ├──► release-engineer 子会话 构建、部署、冒烟与回滚验证
             ├──► task-acceptance 子会话  只读验收（PASS / FAIL + 缺陷清单），回报
             └──► 外部子代理子会话（Agents 目录）   可选的外部专家
             ◄── team_report(result)      结论落 team_tasks 并作为公开消息回注编排者
@@ -22,16 +26,25 @@
         决策：返工 / 交付（给用户最终报告）
 ```
 
-角色分工由**代码**定义（`roles/{worker,orchestrator,task_acceptance}.rs`），工作流写在
-Orchestrator 的 `BODY` 里；运行时只提供 `team_*` 原语，不替模型做决策。
+角色分工由**代码**定义（`roles/*.rs`，一个角色一个文件），工作流写在 Orchestrator 的 `BODY` 里；
+运行时只提供 `team_*` 原语，不替模型做决策。
+
+内置名册共**八个**角色（3 个身份 + 5 个专家成员）；Orchestrator 的工作流按阶段推进
+（复述目标 → 只读分析 → 计划 → 分批实现 → 独立验收 → 返工决策 → 交付报告）；只读角色的
+工具白名单在装配期由服务端裁剪，执行期以同一判据再拒一次。
 
 ## 1. 角色与名册（`roles` + `team/def`）
 
 | id | 文件 | 可否作主代理（`SELECTABLE`） | 职责 |
 | --- | --- | --- | --- |
-| `worker` | `roles/worker.rs` | 是（新会话默认） | 通用执行者；被派发时分析 / 实现 / 自测并 `team_report` |
+| `worker` | `roles/worker.rs` | 是（新会话默认） | 通用执行者；被派发时实现 / 自测并 `team_report` |
 | `orchestrator` | `roles/orchestrator.rs` | 是 | 与用户交流、分析、计划、派发、验收决策 |
 | `task-acceptance` | `roles/task_acceptance.rs` | **否** | 只读验收，不与实现者协商降标准 |
+| `planner` | `roles/planner.rs` | **否** | 只读规划：事实分析、影响面梳理与任务拆解（工具白名单：read_file / search_code / list_dir / todo_write / use_skill） |
+| `debugger` | `roles/debugger.rs` | **否** | 排查定位：最小复现、根因与证据链（白名单空 = 不限，要跑命令） |
+| `security-auditor` | `roles/security_auditor.rs` | **否** | 安全审计：凭据、越权、注入面与危险动作，只看不修（read_file / search_code / list_dir / run_command / use_skill） |
+| `doc-writer` | `roles/doc_writer.rs` | **否** | 文档同步：规则、docs 与契约一致性（read_file / search_code / list_dir / write_file / edit_file / use_skill） |
+| `release-engineer` | `roles/release_engineer.rs` | **否** | 构建、部署、真机冒烟与回滚验证（白名单空 = 不限） |
 | `<id>` | `<数据目录>/Agents/<id>.md` | 由 `agent-option` 决定 | 用户自定义的外部子代理 |
 
 - **一个角色一个 `rs` 文件**：`ID` / `NAME` / `DESCRIPTION` / `WHEN_USE` / `SELECTABLE` / `BODY`。
@@ -115,7 +128,8 @@ queued ──► running ──► completed     （只有 team_report 带非空
   `acceptance_exhausted` / `scope` / `rounds`。**按 scope 独立、非重置**：轮次只增不减，
   别的目标用不完的额度挪不过来，一次「通过」也不回滚。
 - **完成必须带结论**：`complete_team_task` 拒绝空结论；成员 run 结束却没回报 → `failed`
-  并如实回注队长（`on_member_run_finished`，由 `agent::finalize_run` 调）。
+  并如实回注队长（`finish_member_run`，由 `agent::finalize_run` 调；内部按「任务终态 →
+  释放活跃 entry → 推进车道」执行）。
   **收尾判据是 `run_id`**（`team_task_of_run`），不是「这个成员当前最活跃的任务」：
   车道忙时新委派的任务停在 `queued`，它比 `running` 那条建得晚，「取最新活跃」必然认错对象，
   会把排队那条判失败、真正跑完那条永远 `running`（该成员车道就此永久卡死）。
@@ -249,3 +263,22 @@ team ✗→ agent（启动成员 run 经 RunManager::spawn_run 回调；收尾�
   ③ 返工预算按 `scope` 独立计数且非重置（`acceptance_rounds`，达上限拒绝委派）；
   ④ 角色元数据加工具白名单与可委派白名单（`Roles` 字段 + `tool_assembly::apply_role_tools`
   + `delegate` 处校验）。四条都由「模型自觉」改为「服务端拒绝」。
+- 2026-11-28（第五版）：**内置团队扩容 + 工作流阶段化**。内置角色 3 → 8：新增五个纯专家成员
+  `planner` / `debugger` / `security-auditor` / `doc-writer` / `release-engineer`，
+  全部 `SELECTABLE = false`（只能被委派，不进主代理选择器）。`roles::builtin_member` 让成员
+  角色可以声明工具白名单（`finish_task` 与全部 `team_*` 工具仍不受裁剪，所以裁掉 `team_report`
+  这种事不会发生）；只读的规划者与审计者因此拿不到写类工具——边界由服务端裁剪，不写在提示词里。
+  Orchestrator 正文改写为七阶段工作流（复述目标 → 只读分析 → 计划 → 分批实现 → 独立验收 →
+  返工决策 → 交付报告）+ 成员选择 + 反模式；Worker 补齐被委派时的六要素与结论四要素；
+  Task-Acceptance 升级为红队审阅。护栏 `内置角色正文与元数据满足契约` 逐条钉住标题、
+  反斜杠、时间词、description / when_use 长度、白名单工具名真实性、不可选角色必须在名册里。
+- 2026-11-28（第六版）：**边界真正落到执行期**。`agent::execute_tool_round` 增加 `role_verdict`：
+  角色工具白名单此前只在装配期裁「模型看得到什么」，执行期只问 `Pipeline`（工作区只读回退），
+  于是模型照规则 / 技能正文 / 历史里的名字直调一个没被下发的工具时会被真的执行——「只读角色」
+  只是提示词承诺。现在两条判据在同一出口并列，例外仍只有 `finish_task` 与全部 `team_*`。
+  只读角色（planner / security-auditor / doc-writer / task-acceptance）的白名单补上 `use_skill`
+  ——它只读技能正文，漏掉等于「只读」被误解成「连手册都看不了」。
+  另修两件事：① `team::runtime::heal_queued_tasks` 接进 `boot::maintenance_round`——任务的推进
+  只有委派尾部 / 成员收尾 / 取消三个触发点，「建行成功但启动没发生」那条路径无人负责，任务会
+  永久停在 `queued`（实机抓到：建行 12 分钟后另一条任务被取消才偶然推进）；② Orchestrator
+  正文加一条等待纪律（`wait_secs` 不超过 600 秒，超时是常态、先做别的）。

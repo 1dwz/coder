@@ -929,15 +929,22 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 两份项目文件都**只作用于主 agent**；项目级要求仍可写进
 `AGENTS.md` 或 `.coder/rules/`（由 `rules` 变量注入）。
 
-### 角色：三个内置角色 + 可选外部子代理
+### 角色：八个内置角色 + 可选外部子代理
 
 **内置角色住在代码里**（`crates/app/src/roles/`，一个角色一个 `rs` 文件），随二进制发布：
 
 | id | 名字 | 能不能当主代理 | 干什么 |
 | --- | --- | --- | --- |
 | `worker` | Worker | 能（**新会话默认**） | 通用执行者：直接做，或被执行者派发后有边界地实现、自测并回报 |
-| `orchestrator` | Orchestrator | 能 | 与用户交流、分析需求、制定计划、派发 Worker / Task-Acceptance，并做最终决策 |
-| `task-acceptance` | Task-Acceptance | **不能** | 独立验收：只读审查实现，按 P0–P3 出结论；只能由 Orchestrator 委派 |
+| `orchestrator` | Orchestrator | 能 | 与用户交流、分析需求、制定计划、派发专家成员与验收者，并做最终决策 |
+| `task-acceptance` | Task-Acceptance | **不能** | 独立验收：只读红队审查实现，按 P0–P3 出结论；只能由 Orchestrator 委派 |
+| `planner` | Planner | **不能** | 只读规划：事实分析、影响面梳理与任务拆解；没有写类工具 |
+| `debugger` | Debugger | **不能** | 排查定位：先复现再下结论，给根因与证据链 |
+| `security-auditor` | Security-Auditor | **不能** | 安全审计：凭据、越权、注入面与危险动作；只看不修 |
+| `doc-writer` | Doc-Writer | **不能** | 文档同步：规则、docs 与契约一致性维护 |
+| `release-engineer` | Release-Engineer | **不能** | 交付工程师：构建、部署、真机冒烟与回滚验证 |
+
+五个专家成员全部 `SELECTABLE = false`：它们只出现在编排名册里，由 Orchestrator 按关注点委派。
 
 - **角色是会话级的，而且一旦开始就不许换。** 一个会话从头到尾只能是同一个角色：
   换角色要换会话。判据是**库里有没有 user 消息**（不是内存标志，重启 / F5 之后必须一致）。
@@ -960,7 +967,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
     会话已开始 → **409**；会话不存在 → 404）；
   - `GET /agents/:id/body`（读正文与元数据，给设置页「看正文」）。
 - 界面两处读同一个端点：输入区「角色」切换器（只列可选角色，已锁定时置灰）与设置页
-  **角色**（三个内置角色 + 外部子代理清单，显示 `when-use`、是否可选、正文预览）。
+  **角色**（八个内置角色 + 外部子代理清单，显示 `when-use`、是否可选、正文预览）。
   **输入区只有角色一个身份入口**：不再有独立的「协作 / 团队」选择器；执行模式由角色派生，
   显示在触发器旁（`worker` → 直接执行，`orchestrator` → 编排）。带会话切换只绑定该会话，
   不带会话才改全局默认（设置页走后者）。
@@ -993,9 +1000,14 @@ can-delegate-to: worker, task-acceptance
 - `agent-option` 缺省 `true`；设为 `false` 时**只能由 Orchestrator 委派**，不出现在主代理
   选择器里（与内置 Task-Acceptance 同一语义）。
 - `tools`（可选）：该角色**能用哪些工具**，逗号或空白分隔。**不写 = 不限**。
-  写了的名字之外的工具不会出现在它的工具清单里（看不到，也就不会去试）。
+  写了的名字之外的工具不会出现在它的工具清单里（看不到，也就不会去试），
+  **执行期也以同一判据拒绝**——模型照着规则或历史里的名字直接调一个没被下发的工具时，
+  会收到「不在本角色的能力边界内（该角色可调用：…）」。
   `finish_task` 与团队工具**不受它约束**——裁掉前者这个角色永远交不了货，
   后者由身份（队长 / 成员）决定。
+  内置专家成员的白名单在同一处声明（`roles::builtins()` 的 `builtin_member` 末参数）：
+  `planner` / `security-auditor` / `doc-writer` / `task-acceptance` 都带 `use_skill`
+  ——它只读技能正文，漏掉就等于「只读」被误解成「连手册都看不了」。
 - `can-delegate-to`（可选）：**只对编排者角色有意义**——它可以把任务派给哪些成员。
   不写 = 名册全员。派给名单外的人会被拒绝，并列出「可派给谁」。
 - `Agents/` 下所有子代理都会自动加入 Orchestrator 的委派名册；不在这里定义「团队」，
@@ -1032,22 +1044,26 @@ can-delegate-to: worker, task-acceptance
 
 一个会话默认是**单 agent**：选中一个角色（§2.9）自己做完全部工作。把角色切到
 **Orchestrator** 之后，这个会话的答话人变成编排者：它把工作拆成有边界的任务派给
-Worker / Task-Acceptance（以及 `Agents/` 里的外部子代理），成员在各自的子会话里执行并把
-结论回报，编排者验收后交付。
+专家成员（`worker` / `planner` / `debugger` / `security-auditor` / `doc-writer` /
+`release-engineer`，以及 `Agents/` 里的外部子代理），成员在各自的子会话里执行并把
+结论回报，编排者交 `task-acceptance` 独立验收后交付。
 
 ### 名册是代码事实，不是文件
 
 ```text
-user ──► Orchestrator ──► Worker（分析）──► Orchestrator（计划）
-                │                                │
-                ├──► Worker（实现）──────────────┤
-                ├──► Task-Acceptance（验收）      │
-                ▼                                ▼
-        最终报告 / 返工至 Worker ◄───────── 决策
+user ──► Orchestrator ──► planner（只读分析）──► Orchestrator（计划）
+                │                                   │
+                ├──► worker / debugger（实现与定位）──┤
+                ├──► doc-writer / release-engineer    │
+                ├──► security-auditor（按需审计）      │
+                ├──► task-acceptance（独立验收）       │
+                ▼                                   ▼
+        最终报告 / 返工至实现者 ◄───────────── 决策
 ```
 
-- 名册 = Orchestrator（首领）+ 其它全部角色（内置 Worker / Task-Acceptance + `Agents/*.md`，
-  按 id 排序）。成员条目的职责来自角色的 `description` 与 `when-use`。
+- 名册 = Orchestrator（首领）+ 其它全部角色（内置七个 + `Agents/*.md`，内置在前、外部按 id
+  排序）。成员条目的职责来自角色的 `description` 与 `when-use`；**名册不按可选性过滤**——
+  不可选恰恰等于「只能被编排者委派」。
 - 不再有 `team.json`、`PUT/DELETE /teams`、团队选择器。`sessions.team_id` 仍复用为
   「本会话在编排」的标记（值恒为 `orchestrator`），由角色派生，不是用户可写的绑定。
 - 成员的子会话由委派自动创建（不可见于侧栏），每个成员每个编排会话一条、跨任务复用；

@@ -13,8 +13,11 @@
 
 ```
                  ┌─ 常驻（每轮都发）─────────────────────────────┐
-   roles/*.rs   │ 角色正文：worker / orchestrator / task_acceptance │
-                │ （一个角色一个 rs；外部 Agents/<id>.md 同层）      │
+   roles/*.rs   │ 角色正文：8 个内置角色，一个角色一个 rs          │
+                │ 身份：worker / orchestrator / task-acceptance     │
+                │ 成员：planner / debugger / security-auditor       │
+                │       doc-writer / release-engineer               │
+                │ （外部 Agents/<id>.md 同层，只提供 role）          │
                 └───────────────────────────────────────┘
    identity.rs ─── 角色来源四级（命中即停）
                   .coder/system.md > .pi/system.md > 会话绑定角色 > 内置 Worker
@@ -276,7 +279,8 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 ——同一个词指两个已删/在用的机制，只会让后来人把死路当活路。
 
 实现落点：`roles/mod.rs`（注册表 / 外部 `Agents/*.md` 解析 / 全局默认 / `existing_or_default`）、
-`roles/{worker,orchestrator,task_acceptance}.rs`（一个角色一个文件）、
+`roles/<id>.rs`（一个角色一个文件：身份三个 `worker` / `orchestrator` / `task_acceptance`，
+成员五个 `planner` / `debugger` / `security_auditor` / `doc_writer` / `release_engineer`）、
 `session_presets.rs`（会话级绑定 + 锁定判据 + 首条消息快照）、
 `identity.rs::resolve_role`（优先级）、`agent/system_assembly.rs::render_system`（变量取值与追加段）、
 `routes/agents.rs`（三个端点）、`frontend/src/features/composer/RoleSwitcher.tsx` +
