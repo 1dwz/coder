@@ -111,54 +111,6 @@ export type MatchRow = { no: number; text: string; hit: boolean }
 /** 待办项。 */
 export type TodoItem = { id: string; content: string; status: 'pending' | 'in_progress' | 'completed' | 'cancelled' }
 
-/**
- * 一位成员在这次委派里的执行读数（`team_delegate_task` 展开体的第 2/3 层）。
- *
- * `tools` 是**服务端投影**的工具流水（跟 `/api/sessions/:id/agents` 的 `tool_calls`
- * 同一份形状、同一份来源），前端只渲染，不自己汇总。
- */
-export type TeamAgent = {
-  /**
-   * 任务 id（`team_tasks.id`）。
-   *
-   * ⚠️ **骨架行上它不是任务 id**（那时结果还没回来，只有成员名）。判据是 `draft`：
-   * 生产端（`presenters/protocol.ts`）在骨架分支打 `draft: true`，消费端不许自己猜。
-   */
-  id: string
-  member: string
-  /** 任务正文（展开体的第 2 层显示它的第一行） */
-  task: string
-  /** queued / running / completed / failed / cancelled */
-  status: string
-  /** 成员发布的结论（completed 时才有） */
-  result: string | null
-  /** 失败原因（failed 时才有） */
-  error: string | null
-  /** 这次执行调用过的工具（最多 12 条；运行中由轮询覆盖成更新的那一份） */
-  tools: TeamToolLine[]
-  /** 骨架行：`id` 是成员名不是任务 id，且这条来自**参数**而不是结果 */
-  draft?: boolean
-}
-
-/** 一条工具流水（与服务端 `ToolCallBrief` 同形）。 */
-export type TeamToolLine = {
-  tool: string
-  /** 归一化后的展示器键（`read_file` / `run_command` …） */
-  view: string
-  /** 目标：命令 / 路径 / 模式（通用卡片没有这一格） */
-  target: string
-  /** running / ok / fail */
-  state: string
-  elapsed_ms?: number | null
-  /**
-   * 这次调用的稳定 id（按需取参数 / 结果原文的键）。
-   *
-   * **旧记录可能没有**（`call_id` 是后加的）：那时本条不可点开，而不是拿摘要或缓存
-   * 顶上——服务端是事实的唯一作者。
-   */
-  call_id?: string
-}
-
 /** 展开体的形态。渲染层按 `kind` 分派，**不再解析任何字符串**。 */
 type ToolBody =
   | { kind: 'diff'; rows: DiffRow[]; add: number; del: number; anchor?: number; files: string[] }
@@ -168,20 +120,6 @@ type ToolBody =
   | { kind: 'matches'; groups: Array<{ path: string; rows: MatchRow[] }>; note?: string }
   | { kind: 'todos'; items: TodoItem[]; completed: number; total: number; cancelled: number }
   | { kind: 'kv'; items: Array<{ k: string; v: string; pre?: boolean }>; tail?: { label: string; text: string } }
-  | {
-      kind: 'team'
-      agents: TeamAgent[]
-      /** 这次等待花了多久（秒；服务端读数） */
-      elapsedSecs?: number
-      /** 时限内没等完（**不是失败**，任务仍在跑） */
-      timedOut?: boolean
-      /** 等待被用户停止（任务未受影响） */
-      cancelled?: boolean
-      /** 还没结束的成员数（服务端给） */
-      pending?: number
-      /** 一个任务都没派出去时的拒收原因（每项一条） */
-      rejected?: Array<{ member: string; error: string }>
-    }
   | { kind: 'text'; text: string }
 
 /**

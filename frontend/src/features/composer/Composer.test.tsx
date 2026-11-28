@@ -1,6 +1,4 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-const WORKER = { id: 'worker', name: 'Worker', description: '', when_use: '', selectable: true, builtin: true, source: null, default: true }
-const ORCH = { id: 'orchestrator', name: 'Orchestrator', description: '', when_use: '', selectable: true, builtin: true, source: null, default: false }
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Composer } from '@/features/composer/Composer'
@@ -66,9 +64,6 @@ function renderComposer(sessionId = 's1') {
       if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
       if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
       if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
-      // 角色切换器会拉它：形状不对（如落到下面的 `{}`）会让整棵 Composer 渲染失败。
-      if (path === '/api/agents')
-        return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
       if (path === '/api/chat' && method === 'POST') {
         sent.push(JSON.parse(String(init?.body)))
         return new Response(
@@ -205,8 +200,6 @@ describe('输入区：/ 命令与技能补全', () => {
         if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [{ name: 'check' }] }), { status: 200 })
-        // 角色切换器会拉 /api/agents（角色清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
-        if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
         if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [] }), { status: 200 })
         return new Response(JSON.stringify({}), { status: 200 })
       }),
@@ -299,8 +292,6 @@ describe('输入区：「优化指令」按钮', () => {
         if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
-        // 角色切换器会拉 /api/agents（角色清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
-        if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
         if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [] }), { status: 200 })
         return new Response(JSON.stringify({}), { status: 200 })
       }),
@@ -450,8 +441,6 @@ describe('输入区：「优化指令」按钮', () => {
         if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
-        // 角色切换器会拉 /api/agents（角色清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
-        if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
         if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [] }), { status: 200 })
         return new Response(JSON.stringify({}), { status: 200 })
       }),
@@ -536,8 +525,6 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
         if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/files')) return new Response(JSON.stringify([]), { status: 200 })
         if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
-        // 角色切换器会拉 /api/agents（角色清单）：不桩它会打到真实 fetch，整棵 Composer 渲染不出来。
-        if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
         if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [] }), { status: 200 })
         return new Response(JSON.stringify({}), { status: 200 })
       }),
@@ -570,12 +557,9 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
     )
   })
 
-  it('工具栏顺序是 ＋ → 模式 → 模型（2026-11 操作者指定的顺序）', async () => {
-    // 反向对照：把 <SessionModelPicker> 挪到 <RoleSwitcher> 之前 → 本用例红。
-    // 判据取真实 DOM 顺序：＋ 附件按钮 → 角色切换器 → 模型触发按钮，
-    // 三者依次出现在 .f-composer__box > .u-toolbar 里，且都在 textarea 之前。
-    // 2026-11 起**两个控件都是** button + 向上弹出的 listbox（共用 `ui/ListPicker`），
-    // 所以取序不能再靠 `select`——旧写法在换控件后会让 order[1] 变成 -1 而**假红/假绿**。
+  it('工具栏顺序是 ＋ → 模型', async () => {
+    // 判据取真实 DOM 顺序：＋ 附件按钮 → 模型触发按钮，二者依次出现在
+    // .f-composer__box > .u-toolbar 里，且都在 textarea 之前。
     const settings = {
       skills_dir: '', llm_models: [{ name: 'glm-5.3', base_url: 'http://x', api_key: '', model: 'glm-5.3' }],
       llm_active: 'glm-5.3', model_purposes: [], model_references: {},
@@ -593,8 +577,6 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
       const path = String(url).split('?')[0]!
       if (path === '/api/sessions') return new Response(JSON.stringify([sessionRow]), { status: 200 })
       if (path === '/api/settings') return new Response(JSON.stringify(settings), { status: 200 })
-      // 给一个角色预设，否则 RoleSwitcher 返回 null，测不到「模式」这一环
-      if (path === '/api/agents') return new Response(JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }), { status: 200 })
       if (path === '/api/files') return new Response(JSON.stringify([]), { status: 200 })
       if (path === '/api/commands') return new Response(JSON.stringify({ commands: [] }), { status: 200 })
       return new Response(JSON.stringify({}), { status: 200 })
@@ -605,17 +587,15 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
       </QueryClientProvider>,
     )
     const trigger = (await screen.findByLabelText('会话模型')) as HTMLButtonElement
-    const roleBtn = (await screen.findByLabelText('角色')) as HTMLButtonElement
     const attachBtn = (await screen.findByLabelText('添加图片')) as HTMLButtonElement
     const toolbar = container.querySelector('.f-composer__box > .u-toolbar') as HTMLElement
     expect(toolbar).toBeTruthy()
     expect(toolbar.contains(trigger)).toBe(true)
-    // 真实 DOM 顺序必须是 ＋ → 模式（角色）→ 模型
-    const order = [attachBtn, roleBtn, trigger].map((el) =>
+    // 真实 DOM 顺序必须是 ＋ → 模型
+    const order = [attachBtn, trigger].map((el) =>
       [...toolbar.querySelectorAll('button, select, input:not([type="file"])')].indexOf(el),
     )
     expect(order[0]).toBeLessThan(order[1]!)
-    expect(order[1]).toBeLessThan(order[2]!)
     expect(order.every((i) => i >= 0)).toBe(true)
     // 且在输入框之前
     const box = container.querySelector('.f-composer__box') as HTMLElement
@@ -625,16 +605,8 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
     )
   })
 
-  it('两个选择器共用一套骨架：都不是原生 select，且都带 24px 档的 u-btn--sm', async () => {
+  it('模型选择器不是原生 select，且带 24px 档的 u-btn--sm', async () => {
     // 反向对照：把 `ListPicker` 里的 `u-btn u-btn--sm` 换成裸 button → 本用例红。
-    //
-    // 为什么这条值得单列：角色控件曾是原生 `<select>`，实测只有 **19px** 高，是整条
-    // 工具栏里唯一低于 WCAG 2.5.8 可点下限（24px）的目标；而它会置灰，置灰后第一次
-    // 点击根本不生效。`narrowLayout ⑦″` 静态守同一件事，这条在**渲染产物**上再核一次
-    // （静态判据看的是源码里的 className 字面量，两者覆盖的语料不同）。
-    //
-    // 自带桩：`renderBox` 的 `/api/agents` 给的是角色清单，这里单独再给一份，
-    // 确保断言不依赖共享夹具。
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, refetchInterval: false, staleTime: Infinity } },
     })
@@ -642,11 +614,6 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
       'fetch',
       vi.fn(async (url: string) => {
         const path = String(url).split('?')[0]!
-        if (path === '/api/agents')
-          return new Response(
-            JSON.stringify({ root: '', selected: 'worker', agents: [WORKER, ORCH] }),
-            { status: 200 },
-          )
         if (path === '/api/settings')
           return new Response(
             JSON.stringify({
@@ -680,14 +647,9 @@ describe('输入区：动作分排（2026-11 操作者要求）', () => {
       </QueryClientProvider>,
     )
     expect(container.querySelector('select')).toBeNull()
-    for (const name of ['角色', '会话模型']) {
-      const el = (await screen.findByLabelText(name)) as HTMLButtonElement
-      expect(
-        el.className,
-        `${name} 必须带 u-btn--sm（它的 min-height 是 24px 的唯一来源）`,
-      ).toContain('u-btn--sm')
-      expect(el.getAttribute('aria-haspopup')).toBe('listbox')
-    }
+    const el = (await screen.findByLabelText('会话模型')) as HTMLButtonElement
+    expect(el.className).toContain('u-btn--sm')
+    expect(el.getAttribute('aria-haspopup')).toBe('listbox')
   })
 
   it('发送是实心主按钮，但可访问名仍是「发送」（箭头 aria-hidden）', () => {

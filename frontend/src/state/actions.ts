@@ -166,8 +166,6 @@ export function useGoalActions() {
       await invalidateGoal(sessionId)
       if (r.run) {
         await qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })
-        // 首条消息会锁定角色（与 `useSend` 同一条理由）。
-        await qc.invalidateQueries({ queryKey: ['agents'] })
       }
       return r
     },
@@ -195,9 +193,6 @@ export function useRunActions() {
       await api.queue.add(sessionId, text, images)
       await qc.invalidateQueries({ queryKey: queryKeys.queue(sessionId) })
       await qc.invalidateQueries({ queryKey: queryKeys.sessions })
-      // 排队任务也会写 user 消息（执行时）——但在**开始执行前**会话还不算开始。
-      // 这里不失效 `agents`：锁定时机是「消息真正落库」，那由 `useSend` 与事件流
-      // 的 `onPersisted` 负责；过早失效会让下拉在一个尚未开始的会话上提前置灰。
     },
     /** 撤销一条排队任务（尚未开始执行）。 */
     async removeQueued(sessionId: string, qid: number) {
@@ -366,41 +361,6 @@ export function useSessionActions() {
     async newWorkspace() {
       const r = await api.newWorkspace()
       return r.cwd
-    },
-  }
-}
-
-/**
- * 角色写动作（`POST /api/agents/select`）。
- *
- * 放在 `state/` 而不是组件里：缓存失效是「写完以后界面看到什么」的唯一入口，
- * 散在组件里总有一处会漏，症状是「切了但界面没变」。
- *
- * 失效整族 `agents`（所有会话变体；切换会同时改默认与当前会话）、`sessionAgents`
- * （Orchestrator 名册随角色出现/消失）、`prompt`（system 正文变了）、`skills`
- * （工作区/全局技能清单不受角色影响，但输入区技能摘要在同一轮刷新）、`sessions`。
- *
- * `sessionId` 不是可选修饰：**后端靠它判定「本会话已开始→409」**；不带时改的是新会话默认值。
- */
-export function useAgentActions() {
-  const qc = useQueryClient()
-  const invalidateAll = async () => {
-    await qc.invalidateQueries({ queryKey: ['agents'] })
-    await qc.invalidateQueries({ queryKey: ['sessionAgents'] })
-    await qc.invalidateQueries({ queryKey: ['prompt'] })
-    await qc.invalidateQueries({ queryKey: ['skills'] })
-    await qc.invalidateQueries({ queryKey: ['sessions'] })
-  }
-  return {
-    /** `id` 为空串 = 回到默认 Worker。 */
-    async select(id: string, sessionId?: string | null) {
-      const r = await api.selectAgent(id, sessionId)
-      await invalidateAll()
-      return r
-    },
-    /** 读一个角色的正文与元数据（设置页「看正文」）。按需调用，结果不进缓存。 */
-    async body(id: string) {
-      return api.agentBody(id)
     },
   }
 }

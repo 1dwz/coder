@@ -13,23 +13,14 @@
 
 ```
                  ┌─ 常驻（每轮都发）─────────────────────────────┐
-   roles/*.rs   │ 角色正文：8 个内置角色，一个角色一个 rs          │
-                │ 身份：worker / orchestrator / task-acceptance     │
-                │ 成员：planner / debugger / security-auditor       │
-                │       doc-writer / release-engineer               │
-                │ （外部 Agents/<id>.md 同层，只提供 role）          │
-                └───────────────────────────────────────┘
-   identity.rs ─── 角色来源四级（命中即停）
-                  .coder/system.md > .pi/system.md > 会话绑定角色 > 内置 Worker
+   identity.rs   │ 身份正文：内置 Worker（prompt_builtin::DEFAULT_ROLE）│
+                 │ 项目覆盖：.coder/system.md > .pi/system.md          │
+                 └───────────────────────────────────────┘
    rules.rs   ─── AGENTS.md + .coder/rules/ + <数据目录>/rules/（宿主 coder-* 与用户全局，按四档判定）
    memory.rs  ─── 记忆索引行（文件名 + 体积 + 触发条件；正文不进提示词）
    prompt_render::env_text ── cwd / OS / 本轮模型
         ↓
    SYSTEM_TEMPLATE（minijinja，五个标签）→ render() → system 全文
-
-                 ┌─ 可选外部子代理（选中或委派才生效）─────────┐
-   <数据目录>/Agents/<id>.md → frontmatter + 正文，只提供 role  │
-                 └───────────────────────────────────────┘
 
                  ┌─ 按需（模型自己决定读不读）─────────────┐
    <capabilities>：技能清单 + 可按需加载的 MCP server 清单        │
@@ -40,16 +31,16 @@
 
 **三条不变式**（改任何一处前先对一下）：
 
-1. **编排只在模板里**：加一段内容 = 加一个变量并在 `SYSTEM_TEMPLATE` 里放位置，不在 Rust 里拼字符串。
-2. **项目/角色只换 `role`**：行为纪律、机制事实、规则、记忆、环境由宿主统一注入，不交给文件去关。
+1. **装配只在模板里**：加一段内容 = 加一个变量并在 `SYSTEM_TEMPLATE` 里放位置，不在 Rust 里拼字符串。
+2. **项目覆盖只换 `role`**：行为纪律、机制事实、规则、记忆、环境由宿主统一注入，不交给文件去关。
 3. **同一句话只住一处**：按 §7.5 的表判归属，跨载体重复由 `instructionDedup` 抓。
 
 ## 1. 目标
 
 主 agent **只有一条 system 装配路径**，且装配知识只在模板里：
 
-1. `prompt_builtin::SYSTEM_TEMPLATE` 是一份 minijinja 模板，把六个标签（`role` /
-   `rules` / `memory` / `index` / `capabilities` / `env`）编排成 system；
+1. `prompt_builtin::SYSTEM_TEMPLATE` 是一份 minijinja 模板，把五个标签（`role` /
+   `rules` / `memory` / `capabilities` / `env`）装配成 system；
 2. `prompt_render::render(template, vars)` 渲染整份模板，失败时退回固定拼接并 `error!`
    （空 system 会让模型完全失去约束，是最难发现的一类故障）；
 3. `.coder/system.md`（优先）或 `.pi/system.md` 只替换 `role` 变量，其余变量照常注入；
@@ -63,20 +54,20 @@
 「缺段补在末尾」。两个后果：
 
 - 想加一段新的系统内容，就得改 Rust 拼接代码——装配知识散在 `agent::render_system` 里；
-- 「角色 / 规则 / 记忆」的相对位置由代码定死，作者无法表达。
+- 「身份 / 规则 / 记忆」的相对位置由代码定死，作者无法表达。
 
-现在加一段内容 = 加一个变量并在模板里放位置。判据是**编排只在模板里**：Rust 只负责取值与渲染。
+现在加一段内容 = 加一个变量并在模板里放位置。判据是**装配只在模板里**：Rust 只负责取值与渲染。
 
 另一处是 `.coder/system.md` 的语义：旧实现「整份替换内置模板」，于是项目要自己写
 `{{project_context}}` 兜底，写漏了规则与记忆整份消失（静默）。现在项目只回答
-「你是什么角色」，规则与工作区事实由宿主统一注入——项目覆盖不需要、也不应该承担
+「你是什么身份」，规则与工作区事实由宿主统一注入——项目覆盖不需要、也不应该承担
 「维护规则与事实」的职责。
 
 ## 3. 变量
 
 | 变量 | 来源 | 可否被项目覆盖 |
 |---|---|---|
-| `role` | `prompt_builtin::DEFAULT_ROLE`，或工作区文件 / 选中的预设 | **可以**（见 §7.1 的四级优先级） |
+| `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Worker），或工作区文件 | **可以**（见 §7.2） |
 | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则 | 通过写文件 |
 | `memory` | 记忆库介绍行（取 frontmatter 的 `description`） | 通过写文件 |
 | `index` | `<数据目录>/docs/` 内置文档的索引行（取 frontmatter 的 `description`） | 不可以 |
@@ -97,9 +88,9 @@ system 每分钟变化一次，击穿上游 KV cache 前缀复用。模型事实
 ## 4. 模板源与变量值是两种契约
 
 `render` 接收的**变量值按字面保留**，不会被再求值；`render_fragment` 渲染**片段**
-（项目提供的角色段 / 追加段），片段里的 `{{ … }}` 会求值。
+（项目提供的身份段 / 追加段），片段里的 `{{ … }}` 会求值。
 
-两者不能合并：把变量值当模板再渲染一次，作者在角色里写一句 `{{ env }}` 就会意外插进环境段；
+两者不能合并：把变量值当模板再渲染一次，作者在身份正文里写一句 `{{ env }}` 就会意外插进环境段；
 反过来把项目文件按字面拼进去，作者就失去了用变量的能力。失败策略也不同——整份模板失败要
 退回固定拼接（不能产出空 system），片段失败按原文保留（丢一段比丢整个 system 代价小）。
 
@@ -109,7 +100,7 @@ system 每分钟变化一次，击穿上游 KV cache 前缀复用。模型事实
 
 ```text
 DEFAULT_ROLE           身份：我是谁
-SYSTEM_TEMPLATE        编排模板（六个标签）
+SYSTEM_TEMPLATE        装配模板（六个标签）
 ```
 
 **`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除**（连同 `<instructions>` 标签），
@@ -144,7 +135,7 @@ SYSTEM_TEMPLATE        编排模板（六个标签）
 
 **「全局行为契约」住宿主规则**：`crates/common/build-in-rules/coder-delivery.md`（交付）与
 `coder-tool-usage.md`（工具使用）带 `alwaysApply: true`，正文**每轮整段注入** `<rules>`
-（紧跟 `<role>`，所有工作区、所有角色、含团队成员 run）。两者**分家**：交付格式与工具纪律
+（紧跟 `<role>`，所有工作区）。两者**分家**：交付格式与工具纪律
 是两种读者、两种改因，混在一份里改一处要翻过整段才找得到。它取代的是当年 `<instructions>` 的位置，但载体不同：
 仍是普通规则文件，改一句话不需要动模板，也不会与规则系统成为两套机制。
 **不要为了「加一段总是要看的要求」去改 `SYSTEM_TEMPLATE`**：模板里的固定段只能是身份，
@@ -158,7 +149,7 @@ SYSTEM_TEMPLATE        编排模板（六个标签）
 **拒绝域已于 2026-11-20 整段删除**（操作者要求「彻底删除」）：`DEFAULT_ROLE` 现只剩一句
 身份，`【Scope of Task Rejections】` 段与守它的 `身份段的拒绝口径与拒绝域一致` 一并移除。
 取而代之的是 `身份段不含段头引用` 里那一条：身份段不得出现任何 `【…】` 段头
-引用——角色正文在 `roles/<id>.rs` 里是编译期常量，**不存在**「引用没定义」的落盘副本问题
+引用——身份正文在 `prompt_builtin::DEFAULT_ROLE` 里是编译期常量，**不存在**「引用没定义」的落盘副本问题
 （旧的 `Models/` 播种机制已随目录一起删除）。
 
 ## 6. 规则与记忆
@@ -203,7 +194,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 | 类别 | 判据 | 载体 | 何时进场 |
 |---|---|---|---|
 | **常驻** | 不告诉它，它会**误用已注入的内容** | `DEFAULT_ROLE` / `env` / `rules`（`AGENTS.md` + alwaysApply 规则） | 每轮 |
-| **角色** | 换掉它只是「换一个人来干」，不是「少说一句」 | `roles/<id>.rs` 或 `Agents/<id>.md`（只替换 `role`） | 该会话绑定时 |
+| **身份** | 换掉它只是「换一个人来干」，不是「少说一句」 | `prompt_builtin::DEFAULT_ROLE`，可被 `.coder/system.md` / `.pi/system.md` 替换 | 每轮按来源解析 |
 | **注入规则** | 不告诉它，它只是**多查一次** | `crates/common/build-in-rules/coder-*.md` | 随规则档位（现全是 `alwaysApply`） |
 | **按需规则** | 同上，且正文只对特定任务有用 | `<数据目录>/rules/coder-*.md`（宿主自带，带 `description`） | 模型 `read_file` 时 |
 
@@ -218,73 +209,29 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 ### 7.1 为什么没有「档位」
 
 2026-11-18 曾有过 `full` / `lean` 两档（由预设声明，lean 不注入行为契约与工程事实）。
-实测下来它解决的是**默认指令本身太重**（16,865 字符，执行型），而不是「需要两种档位」：
+实测下来它解决的是**默认指令本身太重**，而不是「需要两种档位」：默认已经精简，档位不再有职责；
+档位与身份来源叠在一起时行为不可复现。因此档位轴整份删除（见 §9），承载「原版整份指令」的
+`Models/原版/system.md` 也随 `Models/` 目录一起删除。
 
-- 默认已经精简，档位不再有职责；
-- 档位与预设叠在一起时，「同一份角色文件在两种档位下行为不同」不可复现；
-- 用户看到的下拉里多一个「轻」徽标，只会问「这是什么」。
-
-因此改为**把重量搬到载体上**。档位轴整份删除（见 §9）；曾经承载「原版整份指令」的
-`Models/原版/system.md` 也随 `Models/` 目录一起删除。旧角色文件里的
-`<!-- tier: lean -->` / `<!-- tier: full -->` 标记行不再有任何读取路径，程序也不会再去摘它
-——那些文件已不在加载链里。
-
-### 7.2 角色来源四级（`identity::resolve_role`，命中即停）
+### 7.2 Worker 身份来源（`identity::load`，命中即停）
 
 1. `<cwd>/.coder/system.md`
 2. `<cwd>/.pi/system.md`
-3. **本会话绑定的**角色：内置 `roles/<id>.rs`，或外部 `<数据目录>/Agents/<id>.md`
-4. 内置默认角色 Worker（`roles/worker.rs`；`prompt_builtin::SYSTEM_TEMPLATE` 的占位常量
-   `DEFAULT_ROLE` 只用于模板自身的单测，生产路径不会回落到它）
+3. 内置 Worker（`prompt_builtin::DEFAULT_ROLE`）
 
 工作区文件赢，因为它更具体（「这个仓库里我就该怎么干活」）。它赢的时候**只贡献 `role`**；
-角色不再携带 `skills/` 层（角色专属技能的旧机制已删除），技能只来自工作区 / `.pi` / 全局三层。
+技能只来自工作区 / `.pi` / 全局三层，不再有角色专属技能层。
 
-### 7.2.1 角色是会话级的，而且一旦开始就锁
-
-第 3 级不是「全局选中的那个」，而是**本会话的绑定**。两层：
-
-| 层 | 存哪 | 谁改 | 作用 |
-|---|---|---|---|
-| 全局默认 | `settings.agent_role` | 设置页「角色」/ 未打开会话时的输入区下拉 | **只决定新会话从哪个可选角色起步** |
-| 会话绑定 | `settings.session_presets`（JSON `{sid: agent_id}`） | 首条 user 消息落库时自动快照 | 该会话此后只认它 |
-
-**为什么锁**：system 是请求的第一个 token，而历史里那些轮次是在**另一个身份**下产生的。
-中途换掉，新角色会继承一段「不是我说的」对话，且没有任何东西告诉它这件事发生过。
-代价是被锁的会话只能新建，但这远小于「同一串对话前后两个身份」。
-
-**判据必须是库里的 user 消息**（`session_presets::is_locked`），不是内存标志：
-进程重启、F5、看门狗替换二进制之后必须给出同一个答案。`POST /api/agents/select`
-对已开始的会话返 **409**（不是 400：请求合法、状态不允许），前端置灰只是体验。
-
-**三种绑定值必须分开**（混同会让「我明明选了默认」在下次读时变回全局值）：
-
-| 存储值 | 含义 | `effective` 的结果 |
-|---|---|---|
-| 键不存在 | 还没快照过 / 写失败 | 跟全局默认 |
-| 空串 | **明确绑定到内置默认** | 内置默认，**不跟全局变** |
-| 某个 id | 绑定到它 | 用它；`Agents/<id>.md` 被删则回落全局默认 |
-
-**为什么 `roles` 不许引用 `session_presets`**：依赖方向是 `session_presets → roles`
-（绑定值要靠 `roles` 校验角色还在不在、可不可选）。第一版把解析压进模块里，`archAcyclic`
-当场报环。正确切法是**返回数据、调用方执行副作用**：
-`roles::existing_or_default(db, bound: Option<&str>)` 只接受一个值、不查任何会话；
-「读哪条绑定」留在上层（`identity::effective_preset` 与 `agent::run_loop` 的会话快照），
-两者都委托 `session_presets::effective` 这一处唯一实现。
-
-### 7.3 不重建旧 `mode` 轴
+### 7.3 不重建旧 `mode` / 多角色轴
 
 旧的多模式系统已于 2026-10-22 整份删除（见 §9），API 上的 `mode` 字段至今**非空即 400**。
-本功能走 `agents` 端点与 `roles/` 内置角色，与那条轴无关；界面文案一律用「角色」，不用「模式」
-——同一个词指两个已删/在用的机制，只会让后来人把死路当活路。
+多角色团队与 Orchestrator 编排已于 2026-11-28 整份删除：没有角色选择器、外部子代理、
+成员子会话、`team_*` 工具或编排端点。会话恒用内置 Worker，`identity` 只负责选一份
+身份正文；界面文案不再使用「角色」「编排」「团队」描述运行模式。
 
-实现落点：`roles/mod.rs`（注册表 / 外部 `Agents/*.md` 解析 / 全局默认 / `existing_or_default`）、
-`roles/<id>.rs`（一个角色一个文件：身份三个 `worker` / `orchestrator` / `task_acceptance`，
-成员五个 `planner` / `debugger` / `security_auditor` / `doc_writer` / `release_engineer`）、
-`session_presets.rs`（会话级绑定 + 锁定判据 + 首条消息快照）、
-`identity.rs::resolve_role`（优先级）、`agent/system_assembly.rs::render_system`（变量取值与追加段）、
-`routes/agents.rs`（三个端点）、`frontend/src/features/composer/RoleSwitcher.tsx` +
-`features/settings/sections/Role.tsx`。用户视角的语义见 `docs/CONFIGURATION.md` §2.9。
+实现落点：`identity.rs`（按优先级读取身份正文与来源）、`agent/system_assembly.rs`
+（变量取值与追加段）、`prompt_builtin::DEFAULT_ROLE`（内置 Worker 正文）。
+用户视角的语义见 `docs/CONFIGURATION.md` §2.9。
 
 ### 7.4 注入规则（`crates/common/build-in-rules/`）
 
@@ -292,7 +239,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 写回的就是普通规则文件，按规则系统自己的档位进上下文：
 
 - 当前全部是 `alwaysApply: true`：正文每轮整段进 `<rules>`，紧跟 `<role>`，
-  对所有工作区与所有角色（含团队成员 run）生效。
+  对所有工作区生效。
 - 内容只写**行为条款**与**本机真实边界**（工作目录不是沙箱、数据目录不可动、凭据不外带等）。
 - **读数类事实不进提示词**：数据目录 / 端口 / 库名 / 记忆上限 / 模型列表这些以代码与实测为准；
   曾经有一份配置事实页与一份模型列表页，2026-11 由操作者整份删除。反向的成本很具体：
@@ -306,7 +253,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 | 内容 | 住哪 |
 |---|---|
-| 身份 | `DEFAULT_ROLE`（可被工作区文件 / 预设替换） |
+| 身份 | `DEFAULT_ROLE`（可被 `.coder/system.md` / `.pi/system.md` 替换） |
 | 行为纪律 | `AGENTS.md` + `.coder/rules/`（`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 删除） |
 | 规则与记忆怎么工作 | `<数据目录>/docs/coder-MECHANISM-*.md`（启动释放，按需 `read_file`） |
 | 环境（cwd / OS / 模型） | `prompt_render::env_text` |
@@ -321,7 +268,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 ## 8. 预览端点
 
 - `GET /api/prompt?cwd=|session_id=`：主 agent 的 system + 首轮上下文 + `role_source`
-  （**恒为字符串**；空串 = 内置角色，否则是生效的那个来源）。
+  （**恒为字符串**；空串 = 内置 Worker，否则是生效的那个来源）。
 
 `GET /api/prompt` 与运行**同源**：直接调 `agent::build_system_prompt`，
 不另写装配，避免「预览说一套、实际发一套」。
@@ -331,17 +278,18 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 - 多模式、会话级模式锁定、模式专属技能容器（`.coder/modes/<名>/skills/`）、
   `plan` 内部只读模式、`external = false` 极简模式：2026-10-22 整份删除。
 - `.coder/system.md` 曾是「默认模式模板的前置身份」，后改为「整份替换内置模板」，
-  2026-10-23 起改为**只替换角色变量**。
+  2026-10-23 起改为**只替换身份变量**。
 - `.pi/system.md` / `system_append.md` / 全局 `system.md` 通道已于 2026-10-21 删除；
-  2026-10-23 起 `.pi/system.md` 作为**角色覆盖的兼容路径**恢复（`.coder/system.md` 优先），
+  2026-10-23 起 `.pi/system.md` 作为**身份覆盖的兼容路径**恢复（`.coder/system.md` 优先），
   其余旧通道不恢复。
 - 内置提示词与内置规则的 `.md` 载体、`how-to-write-agent` 的落盘副本与按路径读取：
   2026-10-23 整份删除。
-- `full` / `lean` 两档位、角色文件里的 `<!-- tier: … -->` 声明、`models::Tier`、
+- `full` / `lean` 两档位、身份文件里的 `<!-- tier: … -->` 声明、`models::Tier`、
   `agent/tier_tests.rs`、界面上的「轻」徽标：2026-11-18 已删除（理由见 §7.1）。
-- 外置角色目录 `<数据目录>/Models/`（`<id>/system.md` + `skills/`）、`models` 模块、
-  角色技能层、`/api/models` 三个端点：2026-11-28 已删除，角色改为内置 `roles/*.rs`，
-  外部扩展只认 `<数据目录>/Agents/*.md`。
+- 外置身份目录 `<数据目录>/Models/`（`<id>/system.md` + `skills/`）、`models` 模块、
+  身份技能层、`/api/models` 三个端点：2026-11-28 已删除。
+- 多角色团队、Orchestrator 编排、外部子代理、成员子会话与全部 `team_*` 工具：2026-11-28
+  整份删除；会话恒用内置 Worker，不再有角色选择或编排端点。
 - `ENGINEERING_FACTS` 常量：2026-11-18 并入内置技能正文，`engineering_facts` 变量从模板里移除；
   2026-11 技能整族删除后改为注入规则，随后事实页也被操作者删除。
 - `DEFAULT_INSTRUCTIONS` 常量与 `<instructions>` 标签：2026-11-20 整段删除。行为要求改住

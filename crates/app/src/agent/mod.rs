@@ -83,27 +83,11 @@ pub fn spawn_run(state: SharedState, run_id: String) -> tokio::task::JoinHandle<
     })
 }
 
-/// `spawn_run` 捕获到 panic 后的**收尾唯一入口**。
-///
-/// 成员 run 必须走 `finish_member_run`：只释放 entry 会把任务永久留在 `running`，
-/// 而 `heal_queued_tasks` 只看 `queued`、并把 `running` 当作车道忙——同成员后续任务
-/// 会永久卡在排队。非成员 run / 读不到 run 时只释放活跃 entry。
+/// `spawn_run` 捕获到 panic 后的**收尾唯一入口**：落终态并释放活跃 entry。
 fn finalize_panicked_run(state: &SharedState, run_id: &str, detail: &str) {
     state.db.finish_run_or_log(run_id, "error", Some(detail));
-    match state.db.get_run(run_id) {
-        Ok(Some(run)) if crate::team::runtime::is_member_session(&state.db, &run.session_id) => {
-            crate::team::runtime::finish_member_run(
-                state,
-                &run.session_id,
-                run_id,
-                "error",
-                Some(detail),
-            );
-        }
-        // 非成员 run / 读不到 run：释放活跃 entry，保证 idx_runs_one_active 放行、
-        // active_count 回落。
-        _ => state.runs.finish(run_id),
-    }
+    // 释放活跃 entry，保证 idx_runs_one_active 放行、active_count 回落。
+    state.runs.finish(run_id);
 }
 
 // panic 位置捕获已抽到 `crate::panic_guard`（进程级诊断基础设施，与 agent 循环无关）。
@@ -183,14 +167,6 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
             },
         ) {
             Ok(m) => {
-                // **首条 user 消息落库即锁定角色**：把当前全局默认快照进本会话，
-                // 此后本会话只认这个绑定（`POST /api/agents/select` 对它返 409）。
-                // 位置必须在这里而不是 `create_with_images`：建会话不锁（用户可能还没选完），
-                // 真正开始才是锁点。幂等：已有绑定行就不动。
-                crate::session_presets::bind_on_first_message(&state.db, &run.session_id);
-                // 团队绑定与角色绑定是**同一个锁点**：首条 user 消息落库即快照全局默认，
-                // 并把团队 id 写进 `sessions.team_id`（`identity::load` 据此装配队长身份）。
-                crate::team::runtime::bind_on_first_message(&state.db, &run.session_id);
                 if let Err(e) = state.db.set_run_user_message(&run_id, m.id) {
                     tracing::warn!(run = %run_id, "回填 user 消息 id 失败: {e:#}");
                 }
@@ -210,25 +186,6 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
         // 没有任何读数说明为什么。`.coder/rules/长期维护规程.md` 三禁止 `let _ = db.xxx(...)`。
         if let Err(e) = state.db.touch_session(&run.session_id) {
             tracing::warn!(session = %run.session_id, "刷新会话 updated_at 失败: {e:#}");
-        }
-        // **轮首补上「队长不在本轮时到达的成员结论」**：推送路径（`deliver_report`）只对
-        // 活跃 run 生效，队长本轮结束时到达的结论不会被推。这里在真正开始跑之前把它并进
-        // 本轮上下文——否则那些结论只能等下一次委派才被读到（委派结果只带这一批的任务），
-        // 用户那边也永远看不到结果。
-        if crate::team::runtime::effective_team(&state.db, &run.session_id).is_some() {
-            if let Some(text) =
-                crate::team::runtime::take_undelivered_reports(&state, &run.session_id)
-            {
-                if let Err(e) = state.db.insert_message(
-                    &run.session_id,
-                    NewMessage {
-                        kind: Some(crate::team::runtime::TEAM_REPORT_MESSAGE_KIND),
-                        ..NewMessage::user(text.as_str())
-                    },
-                ) {
-                    tracing::warn!(run = %run_id, "注入未读成员结论失败: {e:#}");
-                }
-            }
         }
         // 首轮用户消息落地后，后台生成会话标题。
         // 仅当会话仍是默认标题时才生成（见 title 模块），且失败不影响主任务。
@@ -432,34 +389,12 @@ async fn finalize_run(
         }
         None => {}
     }
-    // **成员工具流水要在终态落库之前落库**：`finish_run` 会把本 run 的重型事件
-    // （含工具块 `block_start` / `block_done`）收敛成一条摘要，之后就再也重建不出
-    // 「这个成员读了哪些文件、跑了什么命令」。委派卡片的三层展开与刷新后的回看都读那份快照。
-    if crate::team::runtime::is_member_session(&state.db, session_id) {
-        crate::team::runtime::capture_member_tool_calls(state, run_id);
-    }
     state.db.finish_run_or_log(run_id, status, error.as_deref());
     tracing::info!(run = %run_id, status, "任务结束");
     // 本 run 的 turn-budget 计数到此为止（Qoder `turnCount` 随 run 结束消亡，不跨请求）。
     turn_budget::finish(state, session_id, run_id);
-    // 团队成员子会话的 run 收尾：没回报就标 failed 并回注队长；车道空出来就启动下一条。
-    //
-    // **顺序不能反**：先释放本 run 的活跃 entry，再推进同成员车道。`start_next_for_member`
-    // 的「车道忙」判据读内存 entry；entry 未释放时它必然让位，同一成员的第二条任务会
-    // 永远停在 `queued`（2026-11-28 真机：第一条 18:58 完成，第二条直到 18:59 用户取消
-    // 委派都没启动，编排者看起来像卡死）。`finish_member_run` 内部按这个顺序收尾。
-    // 非成员 run 同样要先释放 entry，才能让会话队列的 `promote_queued_run` 放行。
-    if crate::team::runtime::is_member_session(&state.db, session_id) {
-        crate::team::runtime::finish_member_run(
-            state,
-            session_id,
-            run_id,
-            status,
-            error.as_deref(),
-        );
-    } else {
-        state.runs.finish(run_id);
-    }
+    // 先释放本 run 的活跃 entry，才能让会话队列的 `promote_queued_run` 放行。
+    state.runs.finish(run_id);
     let _ = settle_after_run(state, session_id, goal_may_continue);
     text
 }
@@ -590,9 +525,6 @@ pub(crate) async fn build_tool_defs(
     session: Option<&str>,
 ) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
     let (mut defs, skill_names, command_names) = assemble_tool_defs(state, cwd, session).await;
-    // 角色白名单先于工作区闸门：两者的判据互相独立（一个是角色的能力边界，
-    // 一个是工作区是否可写），谁先谁后只影响日志里的剔除条数。
-    crate::tool_assembly::apply_role_tools(&mut defs, &state.db, cwd, session);
     crate::tool_assembly::apply_pipeline(&mut defs, cwd);
     (defs, skill_names, command_names)
 }
@@ -630,9 +562,6 @@ pub(crate) async fn assemble_tool_defs(
     crate::tool_assembly::append_conditional_defs(&mut defs, &skill_names, &command_names);
     // 目标工具：判据唯一实现在 `goal::enabled`（与续跑、用户命令同一函数）。
     crate::tool_assembly::append_goal_defs(&mut defs, crate::goal::enabled(&state.db));
-    // 团队工具：**谁能调哪个由下发集合决定**。队长拿委派/取消，成员拿 team_report；
-    // 对模型而言看不到的工具完全不可见——下发一个只会报错的工具只会诱使它反复试错。
-    crate::team::tool::append_team_defs(&mut defs, &state.db, session);
     // **不做任何裁剪**：`apply_pipeline` 由调用方（[`build_tool_defs`]）执行。
     (defs, skill_names, command_names)
 }

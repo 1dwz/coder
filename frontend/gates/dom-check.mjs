@@ -367,20 +367,19 @@ try {
     )
   const nav = await navOf()
   /*
-    六个分区 → **七个**：2026-11 从「通用」里拆出了「角色」（`settingsModel.ts` 的
-    section 表与 `sections/Role.tsx`）。这份清单与 `REQUIRED` 必须跟着分区表走，
-    否则导航一变就红——**红的是这条过期的期望，不是产品**（本轮就是这么红的：
-    「实际 7 项：通用/角色/模型/扩展/集成/运行/预览」，而界面上没有任何问题）。
+    六个分区：`settingsModel.ts` 的注册表与 `REQUIRED` 必须跟着分区表走，
+    否则导航一变就红——**红的是这条过期的期望，不是产品**。
 
     仍然保留反向断言：`模式` 与 `工具与能力` 是**已删除**的分区，谁把它们加回来就红
     （「模式」那套轴 2026-10-22 已整份删除，别让深链或旧记忆把它招回来）。
   */
-  const REQUIRED = ['通用', '角色', '模型', '扩展', '集成', '运行', '预览']
+  const REQUIRED = ['通用', '模型', '扩展', '集成', '运行', '预览']
   const navLabels = nav.map((n) => n.label)
   const missing = REQUIRED.filter((l) => !navLabels.includes(l))
   check(
-    '导航含全部七个分区（且不含已删除的「模式」「工具与能力」）',
-    missing.length === 0 && nav.length === REQUIRED.length && !navLabels.includes('模式') && !navLabels.includes('工具与能力'),
+    '导航含全部六个分区（且不含已删除的「角色」「模式」「工具与能力」）',
+    missing.length === 0 && nav.length === REQUIRED.length && !navLabels.includes('角色') &&
+      !navLabels.includes('模式') && !navLabels.includes('工具与能力'),
     `实际 ${nav.length} 项：${navLabels.join('/')}${missing.length ? ` | 缺 ${missing.join('/')}` : ''}`,
   )
 
@@ -494,7 +493,7 @@ try {
   // 也不会报错，只有人眼发现（操作者两次截图都是这么发现的）。
   //
   // 实测历史读数（1280×900，11px Cascadia Mono）：
-  //   角色 select 107×**19**（整条工具栏唯一的 19px，也是唯一会置灰的控件）
+  //   会话模型 select 107×**19**（整条工具栏唯一的 19px）
   //   .app__model-hint 的 16ch = 103px，而 deepseek-v4.1-flash 要 **122.5px**
   await escKey()
   await sleep(400)

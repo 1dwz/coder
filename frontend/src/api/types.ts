@@ -275,11 +275,7 @@ export type RenderIntent = {
   view?: string
 }
 
-/**
- * 会话 token 汇总（`routes/sessions.rs::session_tokens`）。
- *
- * 顶层四个字段与 `main` 同值（`main` 是底栏取值的稳定形状）。
- */
+/** 会话 token 汇总（`routes/sessions.rs::session_tokens`）。 */
 export type SessionTokens = {
   prompt_tokens: number
   completion_tokens: number
@@ -297,8 +293,11 @@ export type SessionTokens = {
    * 它按**会话**解析（会话可单独指定模型，不同模型窗口实测差 5 倍）。
    */
   context_window: number
-  /** 缓存命中率，**千分比整数**（875 = 87.5%）——不是百分比，别直接加 % */
+  /**
+   * 缓存命中率，**千分比整数**（875 = 87.5%）——不是百分比，别直接加 %。
+   */
   cache_hit_permille: number
+  /** 与前五个字段同值的明细对象（底栏按它取值） */
   main: TokenBreakdown
 }
 

@@ -63,12 +63,6 @@ enum Recovery {
     GiveUp { attempt: u32 },
     /// 重启前用户已请求停止，已落 `cancelled` 终态。
     Cancelled,
-    /// 团队成员子会话的 run：已落 `interrupted`，任务由 `team::runtime` 统一标 failed 并恢复车道。
-    ///
-    /// 不能像普通 run 那样重新调度：成员任务在重启时按设计「running 标 failed」，
-    /// 若仍把它 spawn 起来，成员会带着一个已 failed 的任务继续烧 token，且车道被占住，
-    /// 同成员后面的 `queued` 任务永远轮不到。
-    MemberInterrupted,
     /// 读库失败等：本轮不恢复（也不计数），下次启动再试。
     Skip,
 }
@@ -91,28 +85,6 @@ fn recover_one(state: &SharedState, run: &crate::db::Run) -> Recovery {
             tracing::error!(run = %run.id, "读取停止标记失败，本轮不恢复该任务: {e:#}");
             return Recovery::Skip;
         }
-    }
-    // ①-b 团队成员子会话**不在这里重新调度**：它由 `team::runtime::recover_after_restart`
-    //     统一接管（同一个子会话、同一段任务正文，起一个新 run 接着做）。
-    //
-    //     这里只把**旧 run** 收成 `interrupted` 释放成员车道——旧 run 的对象已经不存在了
-    //     （它的 sink、取消通道、inbox 全随进程消失），留着 `running` 会让
-    //     `active_run_for_session` 一直认为车道被占。**任务本身不标 failed**：
-    //     旧语义「重启即作废、由队长重派」已改为「就地续跑、不丢任务」。
-    if crate::team::runtime::is_member_session(&state.db, &run.session_id) {
-        tracing::info!(
-            run = %run.id,
-            session = %run.session_id,
-            "团队成员 run 在宿主重启时中断，终态落库为 interrupted；任务由团队恢复就地续跑"
-        );
-        state.db.finish_run_or_log(
-            &run.id,
-            "interrupted",
-            Some(
-                "团队成员 run 在宿主重启时中断；任务会在团队恢复中就地续跑（同一子会话、接着做）。",
-            ),
-        );
-        return Recovery::MemberInterrupted;
     }
     // ② 取本会话的持久化进度边界。读不出来就不恢复：把故障当成「0 进度」
     //    会让一次 DB 抖动把恢复次数白白推高一格。
@@ -210,7 +182,7 @@ pub(crate) async fn recover_runs(state: SharedState) {
                 agent::spawn_run(state.clone(), run.id);
             }
             Recovery::GiveUp { .. } => given_up += 1,
-            Recovery::Cancelled | Recovery::MemberInterrupted => {}
+            Recovery::Cancelled => {}
             Recovery::Skip => {}
         }
     }
@@ -370,146 +342,6 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "终态落库必须清掉恢复计数"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// **团队重启一致性**：成员子会话的 run 不得重新调度，必须收成 `interrupted` 释放车道，
-    /// 而**任务保持 `running`**——由 `team::runtime::recover_after_restart` 就地续跑。
-    ///
-    /// 反向对照：删掉 `recover_one` 的 `is_member_session` 分支 → 本用例会落到 `Resume`，红。
-    /// 另一条反向对照：把 `recover_one` 的成员分支改回「调 `on_member_run_finished` 把任务标
-    /// failed」（旧语义）→ 「任务必须仍是 running」红，而那正是「一次部署作废全部在跑任务」的形态。
-    #[test]
-    fn 团队成员run重启时落interrupted且任务保留待续跑() {
-        let (state, dir) = crate::test_support::state("runner-recover-member");
-        let dirs = dir.to_string_lossy().to_string();
-        let leader = state.db.create_session(&dirs).unwrap();
-        let member = state.db.create_session(&dirs).unwrap();
-        state
-            .db
-            .set_session_team(&member.id, Some(&leader.id), Some("orchestrator"))
-            .unwrap();
-        state
-            .db
-            .rename_session(&member.id, crate::roles::DEFAULT_ID)
-            .unwrap();
-        let run = state.db.create_run(&member.id, "成员任务", None).unwrap();
-        state.db.update_run_status(&run.id, "running").unwrap();
-
-        let leader_run = state.db.create_run(&leader.id, "队长在等", None).unwrap();
-        let _leader_sink = state
-            .runs
-            .ensure_active(&leader_run.id, &leader.id)
-            .expect("注册队长活跃 entry");
-        let task = state
-            .db
-            .create_team_task(
-                &leader.id,
-                crate::roles::DEFAULT_ID,
-                Some(&member.id),
-                "做事",
-                None,
-            )
-            .unwrap();
-        assert!(state.db.claim_team_task(&task.id, &run.id).unwrap());
-
-        let r = recover_one(&state, &current(&state, &run));
-        assert_eq!(
-            r,
-            Recovery::MemberInterrupted,
-            "成员 run 必须交给团队恢复统一处理，而不是重新调度"
-        );
-        let got = current(&state, &run);
-        assert_eq!(got.status, "interrupted");
-        assert!(
-            got.error.unwrap_or_default().contains("团队成员"),
-            "原因必须说明这是团队成员 run"
-        );
-        assert!(
-            state
-                .db
-                .get_setting(&recovery_key(&run.id))
-                .unwrap()
-                .is_none(),
-            "成员 run 不应消耗普通恢复计数"
-        );
-        // **任务不标 failed、也不回注「未完成」**：它要接着跑。
-        let t = state.db.get_team_task(&task.id).unwrap().unwrap();
-        assert_eq!(
-            t.status, "running",
-            "重启后任务必须保持 running 等待就地续跑（旧语义在这里标 failed）"
-        );
-        assert_eq!(
-            t.run_id.as_deref(),
-            Some(run.id.as_str()),
-            "续跑尚未开始时仍指向旧 run（换绑发生在续跑那一刻）"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// **就地续跑**：重启恢复给 `running` 的任务起一个新 run 接着做，任务不丢失。
-    ///
-    /// 反向对照：把 `recover_after_restart` 改回旧的「批量标 failed」→ 本用例红。
-    #[tokio::test]
-    async fn 重启后运行中的成员任务就地续跑() {
-        let (state, dir) = crate::test_support::state("runner-team-resume");
-        let dirs = dir.to_string_lossy().to_string();
-        let leader = state.db.create_session(&dirs).unwrap();
-        crate::session_presets::set(&state.db, &leader.id, Some(crate::roles::ORCHESTRATOR_ID))
-            .unwrap();
-        crate::team::runtime::sync_role_binding(&state.db, &leader.id).unwrap();
-        let member = state.db.create_session(&dirs).unwrap();
-        state
-            .db
-            .set_session_team(
-                &member.id,
-                Some(&leader.id),
-                Some(crate::roles::ORCHESTRATOR_ID),
-            )
-            .unwrap();
-        state
-            .db
-            .rename_session(&member.id, crate::roles::DEFAULT_ID)
-            .unwrap();
-        let old = state.db.create_run(&member.id, "上一次执行", None).unwrap();
-        let task = state
-            .db
-            .create_team_task(
-                &leader.id,
-                crate::roles::DEFAULT_ID,
-                Some(&member.id),
-                "把测试跑通",
-                None,
-            )
-            .unwrap();
-        assert!(state.db.claim_team_task(&task.id, &old.id).unwrap());
-        // 模拟：进程重启前那个 run 还在跑，重启后它已被收成 interrupted。
-        state.db.finish_run_or_log(&old.id, "interrupted", None);
-
-        crate::team::runtime::recover_after_restart(&state);
-
-        let t = state.db.get_team_task(&task.id).unwrap().unwrap();
-        assert_eq!(t.status, "running", "任务必须仍在执行中，不得被判失败");
-        assert!(t.error.is_none(), "续跑不得留下失败原因");
-        let new_run = t.run_id.clone().expect("必须换绑到新 run");
-        assert_ne!(new_run, old.id, "续跑必须是一个新 run");
-        let run = state
-            .db
-            .get_run(&new_run)
-            .unwrap()
-            .expect("新 run 必须落库");
-        assert_eq!(run.session_id, member.id, "必须在同一个成员子会话里续跑");
-        assert!(
-            run.user_content.contains("接着做"),
-            "续跑提示必须让成员「接着做」而不是从头重做: {}",
-            run.user_content
-        );
-        assert!(
-            run.user_content.contains(&task.task),
-            "续跑提示必须重述原任务，否则成员不知道要做的是哪件事"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

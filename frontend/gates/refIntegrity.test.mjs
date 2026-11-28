@@ -896,9 +896,6 @@ register('⑩ 反引号里的路径前缀必须真的存在于仓库里（目录
   const NON_REPO_PREFIXES = new Set([
     // 运行期用户可能创建的位置（「现在不存在」是正常状态，见 RUNTIME_PATHS）
     '.pi', '.qoder', '.claude', '.cursor', '.github', 'specs', 'home', 'tmp', 'var', 'usr',
-    // 角色预设住 `<数据目录>/Models/`（Windows: `%APPDATA%/coder/Models/`）：
-    // 用户资产、不入仓，与 `.coder/` 下的项目文件是两回事。
-    'Models',
     // 构建生成物：本仓 `.gitignore` 掉、从不入库，写到它们不是死链
     'dist', 'target', 'node_modules',
     // 一次性探针脚本的落点（`AGENTS.md` 要求写在 `.tmp/`、同一轮清理干净）：

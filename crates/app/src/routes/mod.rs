@@ -31,8 +31,6 @@ mod files;
 // `table.rs` 是唯一装配点（68 条 .route( 声明按路径顺序排下来）。
 // handler 段用 `pub(in crate::routes) use self::x::*`：兄弟模块之间只能经父模块的
 // **已提级绑定**互相看到（私有绑定对后代可见、对兄弟不可见——P4 的结论）。
-/// 内置角色 / 外部子代理与 Orchesrator 名册。
-mod agents;
 /// skills / commands / 工具清单端点（从本文件抽出）。
 mod catalog;
 mod chat;
@@ -78,9 +76,7 @@ mod respond;
 // 各路由模块共用同一响应出口：状态码口径必须唯一。**实现在 `crate::http_respond`**
 // （`auth` 中间件也要用它；留在 routes 里会让 auth → routes 成环），这里只做转发，
 // 使全部既有 `use super::{bad_request, ..}` 调用点保持一行不变。
-pub(crate) use crate::http_respond::{
-    bad_request, error_response, not_found, server_err, session_not_found,
-};
+pub(crate) use crate::http_respond::{bad_request, error_response, server_err, session_not_found};
 
 // ---------- 内嵌前端静态资源 ----------
 
@@ -88,7 +84,5 @@ pub(crate) use crate::http_respond::{
 #[folder = "../../frontend/dist"]
 struct Assets;
 
-#[cfg(test)]
-mod agents_tests;
 #[cfg(test)]
 mod tests;

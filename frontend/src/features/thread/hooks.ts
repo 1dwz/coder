@@ -84,9 +84,6 @@ export function useLiveStream(sessionId: string | null) {
        */
       onPersisted: (type) => {
         void qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })
-        // 落库事件包括**首条 user 消息**（排队任务开始执行时就是它）——角色锁定的
-        // 判据正是那句。不失效 `agents` 时，从队列开始跑的会话会一直显示「可切」。
-        void qc.invalidateQueries({ queryKey: ['agents'] })
         // 目标事件不落消息，只改目标行：单独失效目标，不必等 5s 轮询。
         if (type === 'goal_updated') {
           void qc.invalidateQueries({ queryKey: queryKeys.goal(sessionId) })

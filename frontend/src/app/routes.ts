@@ -10,7 +10,7 @@
  * - `/settings` / `/settings/<tab>` → **设置弹窗**（覆盖在会话之上，见 `SettingsModal`）
  *
  * 2026-10-29：设置从「全屏页面」改成「大弹窗」，URL 形状**不变**——老书签
- * （`/settings/models`、`/settings/agents`…）继续可用，旧 tab key 由
+ * （`/settings/models` 等）继续可用，旧 tab key 由
  * `features/settings/settingsModel.ts::parseSettingsTab` 映射到新的六个分区。
  *
  * 2026-10-27：删掉 `/tasks` 路由——它只指向占位页。老书签落到未知

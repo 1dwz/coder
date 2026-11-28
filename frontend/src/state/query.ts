@@ -41,17 +41,6 @@ export const queryKeys = {
    * queryKey 同样带 cwd：不带就会出现「切了会话、`/` 候选还是上个工作区的技能」。
    */
   skills: (cwd: string | null) => ['skills', cwd ?? ''] as const,
-  /** 角色清单：内置角色 + `<数据目录>/Agents/*.md`。 */
-  agents: (sessionId?: string | null) => ['agents', sessionId ?? ''] as const,
-  sessionAgents: (sessionId: string) => ['sessionAgents', sessionId] as const,
-  /**
-   * 一条委派任务的**按需工具原文**（参数与结果）。
-   *
-   * 带齐 (会话, 任务 id)：同一个任务 id 在不同会话下不该共用一份缓存（端点只允许
-   * 队长会话读自己的任务，另一个会话拿到的是 404）。
-   */
-  teamTaskTools: (sessionId: string, taskId: string) =>
-    ['teamTaskTools', sessionId, taskId] as const,
   commands: (cwd: string) => ['commands', cwd] as const,
   mcp: ['mcp'] as const,
   mcpOf: (cwd: string | null) => ['mcp', cwd ?? ''] as const,
@@ -207,71 +196,6 @@ export function useCommands(cwd: string | null) {
     queryFn: ({ signal }) => api.commands(cwd!, signal),
     enabled: Boolean(cwd),
     staleTime: 30_000,
-  })
-}
-
-/**
- * 角色清单（`GET /api/agents`）。
- *
- * 外部子代理住在磁盘上，用户可能刚在资源管理器里新建一个 `.md`，所以缓存 30s；
- * 切换后由 `invalidateQueries` 重拉——权威值在后端（角色不可用时回落 Worker 是后端算的）。
- *
- * `sessionId` 带进去让**后端**回答「本会话锁没锁」与该会话实际角色。
- */
-export function useAgents(sessionId?: string | null) {
-  return useQuery({
-    queryKey: queryKeys.agents(sessionId),
-    queryFn: ({ signal }) => api.agents(sessionId, signal),
-    staleTime: 30_000,
-  })
-}
-
-/**
- * Orchestrator 会话的名册与任务（`GET /api/sessions/:id/agents`）。
- *
- * 轮询：成员状态由后台 run 推进，没有事件流可订阅；3s 足够让「成员条」跟上。
- */
-export function useSessionAgents(sessionId: string | null | undefined, enabled = true) {
-  return useQuery({
-    queryKey: queryKeys.sessionAgents(sessionId ?? ''),
-    queryFn: ({ signal }) => api.sessionAgents(sessionId!, signal),
-    enabled: Boolean(sessionId) && enabled,
-    refetchInterval: 3_000,
-    staleTime: 0,
-  })
-}
-
-/**
- * 一条委派任务的**按需工具原文**（`GET /api/sessions/:id/team-tasks/:taskId/tools`）。
- *
- * 六条口径，每条都对应一种会静默出错的形态：
- *
- * - `enabled` 由调用方决定：只有用户**点开**某条调用时才为 true。它是「按需」的全部含义，
- *   缺了这一步就变成「每条调用都预取」，而那份载荷最坏可达数百 KB。
- * - `staleTime: 3_000`：收起再点开、或点开同一任务的第二条调用时**不重下整份任务原文**
- *   （一份响应最坏 12 条 × 单字段 16k 字符）。3 秒的取舍是「手速内重开复用、超过 3 秒重开
- *   就当用户想要新的」——成员还在跑时原文确实会变，等 3 秒再看是刻意的**取舍**，
- *   不是「缓存永远新鲜」。
- * - **不设 `refetchInterval`**：这是用户主动发起的一次读取，不是轮询。挂成轮询会让
- *   「点开看一眼」变成持续拉原文，八位成员同时跑时等于把名册的负担放大一个量级。
- * - `retry: 0`：404 是**语义**（任务不属于这个会话 / 任务已不存在），重试只是把同一句
- *   话再问三遍，而用户看到的是转圈。
- * - `gcTime: 60_000`：默认 5 分钟会让一份数百 KB 的响应在关掉卡片后长期占内存；
- *   一分钟足够覆盖「收了又展开一次」。
- * - 键带 `sessionId`：端点只允许队长会话读自己的任务，跨会话共用缓存会拿到别人的 404。
- */
-export function useTeamTaskTools(
-  sessionId: string | null | undefined,
-  taskId: string | null | undefined,
-  enabled = true,
-) {
-  return useQuery({
-    queryKey: queryKeys.teamTaskTools(sessionId ?? '', taskId ?? ''),
-    queryFn: ({ signal }) => api.teamTaskTools(sessionId!, taskId!, signal),
-    enabled: Boolean(sessionId && taskId && enabled),
-    staleTime: 3_000,
-    retry: 0,
-    gcTime: 60_000,
   })
 }
 

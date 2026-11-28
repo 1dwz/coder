@@ -117,10 +117,7 @@ describe('设置 · 分区别名', () => {
     for (const k of SETTINGS_TABS) expect(parseSettingsTab(k)).toBe(k)
   })
 
-  it('「角色」的三种自然说法落到 role；未知 key 落 general 而不是白屏', () => {
-    expect(parseSettingsTab('preset')).toBe('role')
-    expect(parseSettingsTab('presets')).toBe('role')
-    expect(parseSettingsTab('persona')).toBe('role')
+  it('未知 key 统一回落 general，不白屏', () => {
     expect(parseSettingsTab('nope')).toBe('general')
     expect(parseSettingsTab('')).toBe('general')
   })

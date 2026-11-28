@@ -58,20 +58,16 @@ mod prompt_render;
 /// 协议工具名单（`finish_task` / `todo_write`）：动态注册不得顶掉它们。
 mod protocol_tools;
 mod resident;
-/// 内置角色与 `<数据目录>/Agents/*.md` 外部子代理。
-mod roles;
 mod routes;
 mod rules;
 mod runs;
 mod session_models;
-mod session_presets;
 /// 会话小槽：一次请求/一轮的进程内小状态（进程装配层持有，仓库根独立模块，两个方向都不依赖）。
 mod session_slot;
 mod settings;
 mod skills;
 mod state;
 mod system_prompt;
-mod team;
 /// 临时落盘的按时间窗回收（`out-*.txt` / `paste*.txt`）——**唯一实现**。
 ///
 /// 曾经两份逐行重复的副本在两个模块里各自演化，漏改一侧的症状是

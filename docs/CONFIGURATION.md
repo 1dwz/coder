@@ -11,7 +11,7 @@
 | § | 主题 |
 | --- | --- |
 | 1 | LLM 配置（模型来源、用途绑定 §1.1.1、思考等级 §1.1.2、模型编辑界面与目录自动填充 §1.1.3、mock、系统提示词 §1.4、监听地址与局域网鉴权 §1.5） |
-| 2 | 上下文压缩（§2.1–2.4，含手动压缩 §2.4）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、单系统提示词（§2.9）、**多角色团队（§2.10）**、会话与工作区命名（§2.11）、提示音与后台提醒（§2.12）、**运行中插入与排队（§2.13）**、**输入区图片 / `/` 补全 / 会话删除（§2.14）**、**持久目标 `/goal`（§2.15）** |
+| 2 | 上下文压缩（§2.1–2.4，含手动压缩 §2.4）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、单系统提示词（§2.9）、会话与工作区命名（§2.11）、提示音与后台提醒（§2.12）、**运行中插入与排队（§2.13）**、**输入区图片 / `/` 补全 / 会话删除（§2.14）**、**持久目标 `/goal`（§2.15）** |
 | 5 | 规则系统（Rules，含注入强度与目录清单口径 §5.4）、命令（§5.5）、记忆库（§5.6） |
 | 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4） |
 | 7 | MCP 与工具插件（外部工具） |
@@ -26,12 +26,12 @@
 
 **界面入口的统一口径**（本文各处只写分区名，不再重复描述形态）：设置是**覆盖式大弹窗**
 （不是全屏页面；会话仍在背后，关掉就能立刻验证），共**七个**分区，键 → 显示名依次为
-`general` 通用、`role` 角色、`models` 模型、`extensions` 扩展、`integrations` 集成、`runtime` 运行、
+`general` 通用、`models` 模型、`extensions` 扩展、`integrations` 集成、`runtime` 运行、
 `preview` 预览。权威清单在 `frontend/src/features/settings/settingsModel.ts::SETTINGS_TAB_INFO`，
 布局契约与验收方法见 `.coder/memory/前端布局与可读性.md`。
 
-**分区键**：URL 里的 `<tab>` 只认七个分区自身的 key；此外接受「角色」的三种自然说法
-（`preset` / `presets` / `persona` → `role`）。未知 key 一律落 `general`，不白屏。
+**分区键**：URL 里的 `<tab>` 只认六个分区自身的 key。已删除分区的旧书签与未知 key
+一律落 `general`，不白屏。
 
 **每个改动当场落盘**：没有底部保存按钮、没有「未保存」标记（唯一写入路径是
 `frontend/src/state/actions.ts::useSettingsActions().save`，只发改动的项）。
@@ -380,7 +380,7 @@ curl http://127.0.0.1:7610/api/settings
 **主 agent 只有一条 system 装配路径**（详见 §2.9）：
 
 ```
-system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**五个标签**编排而成
+system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**五个标签**装配而成
 ├─ <role>          内置 DEFAULT_ROLE（身份）；可被 .coder/system.md（优先）、.pi/system.md
 │                  或选中的预设替换（**只换这一段**）
 ├─ <rules>         AGENTS.md（全文）+ 宿主自带规则 + 全局规则 + 工作区规则里
@@ -429,7 +429,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 | --- | --- |
 | `DEFAULT_ROLE` | 主 agent 的身份（项目可只替换这一段） |
 | `crates/common/build-in-rules/coder-*.md` | 注入规则（行为条款 + 本机真实边界）。它们随规则档位进上下文——现阶段全是 `alwaysApply: true`，即每轮整段注入 |
-| `SYSTEM_TEMPLATE` | 把五个标签编排成 system 的 minijinja 模板 |
+| `SYSTEM_TEMPLATE` | 把五个标签装配成 system 的 minijinja 模板 |
 
 \* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。
 行为要求现在只能住 `AGENTS.md` / `.coder/rules/` / 工具 `description`。
@@ -473,7 +473,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
   跨工具**调用形状**住在工作区规则 `.coder/rules/工具调用纪律.md`——它随项目走，
   不是每个 agent 都必须一样。
 
-**指令来源只有一条路径**：system = minijinja 模板把七个标签编排而成；项目能改的只有 `role`
+**指令来源只有一条路径**：system = minijinja 模板把五个标签装配而成；项目能改的只有 `role`
 （`.coder/system.md` > `.pi/system.md`）与追加段（`.coder/append_system.md`）。
 项目级要求写进 `AGENTS.md` 或 `.coder/rules/` 下的 `*.md`（需要正文每轮注入就标 `alwaysApply: true`）。
 
@@ -904,195 +904,37 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 ## 2.9 单系统提示词（`.coder/system.md` + `.coder/append_system.md`）
 
-主 agent **只有一条 system 装配路径**，没有模式（mode）可选，也不是「整份替换」：
+主 agent **只有一条 system 装配路径**，身份固定为内置 Worker，没有角色选择器、预设或编排模式：
 
-1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**五个标签**编排而成：
+1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**五个标签**装配而成：
    `<role>` / `<rules>` / `<memory>` / `<capabilities>` / `<env>`。
    每个变量住哪、为什么这么分，见 `docs/DESIGN-system-instruction.md`。
-2. **角色来源按这条链选一个**（`identity::resolve_role`，命中即停）：
+2. **身份来源按这条链选一个**（`identity::load`，命中即停）：
 
    | 优先级 | 来源 | `role_source` 显示 |
    | --- | --- | --- |
    | 1 | 工作区 `.coder/system.md` | `.coder/system.md` |
    | 2 | 工作区 `.pi/system.md` | `.pi/system.md` |
-   | 3 | **本会话绑定的**角色：内置 `roles/<id>.rs`，或外部 `<数据目录>/Agents/<id>.md` | `内置角色 <id>` / 该 md 的绝对路径 |
-   | 4 | 内置默认角色 Worker（同一份 `roles/worker.rs`） | `内置角色 worker` |
+   | 3 | 内置 Worker（`prompt_builtin::DEFAULT_ROLE`） | `内置 Worker` |
 
-   **项目文件压过角色**：工作区那份更具体，它存在时选中的角色只影响名册与可见性，
-   不再提供 `role` 正文。
-3. **没有档位（tier）这一维**：内置行为契约已于 2026-11-20 整段删除，没有任何内置正文会被
-   无条件注入。想要「更轻」就把身份本身写轻（那是 `role` 的事，读数类事实以代码为准）。
-4. 角色文件与追加文件都是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
+   **项目文件压过内置正文**：工作区那份更具体，它存在时只替换 `role`，规则 / 记忆 / 能力清单 / 环境照常注入。
+3. **没有档位（tier）这一维**：没有任何内置行为契约会被无条件注入。想要「更轻」就把身份本身写轻；
+   读数类事实以代码与实测为准。
+4. 身份文件与追加文件都是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
    与内置模板用同一套变量（但片段渲染失败时按原文保留，不拖垮整个 system）。
 5. `.coder/append_system.md` 存在且非空 → 渲染后作为**最后一个非空段**追加。
 
 两份项目文件都**只作用于主 agent**；项目级要求仍可写进
 `AGENTS.md` 或 `.coder/rules/`（由 `rules` 变量注入）。
 
-### 角色：八个内置角色 + 可选外部子代理
+> 2026-11-28 起只保留默认 Worker。不存在角色绑定、会话锁定、`/api/agents` 端点或
+> `<数据目录>/Agents/*.md` 外部子代理；旧书签落到普通设置页即可，不再有可写路径。
 
-**内置角色住在代码里**（`crates/app/src/roles/`，一个角色一个 `rs` 文件），随二进制发布：
+## 2.10 多角色团队与编排模式（已移除）
 
-| id | 名字 | 能不能当主代理 | 干什么 |
-| --- | --- | --- | --- |
-| `worker` | Worker | 能（**新会话默认**） | 通用执行者：直接做，或被执行者派发后有边界地实现、自测并回报 |
-| `orchestrator` | Orchestrator | 能 | 与用户交流、分析需求、制定计划、派发专家成员与验收者，并做最终决策 |
-| `task-acceptance` | Task-Acceptance | **不能** | 独立验收：只读红队审查实现，按 P0–P3 出结论；只能由 Orchestrator 委派 |
-| `planner` | Planner | **不能** | 只读规划：事实分析、影响面梳理与任务拆解；没有写类工具 |
-| `debugger` | Debugger | **不能** | 排查定位：先复现再下结论，给根因与证据链 |
-| `security-auditor` | Security-Auditor | **不能** | 安全审计：凭据、越权、注入面与危险动作；只看不修 |
-| `doc-writer` | Doc-Writer | **不能** | 文档同步：规则、docs 与契约一致性维护 |
-| `release-engineer` | Release-Engineer | **不能** | 交付工程师：构建、部署、真机冒烟与回滚验证 |
-
-五个专家成员全部 `SELECTABLE = false`：它们只出现在编排名册里，由 Orchestrator 按关注点委派。
-
-- **角色是会话级的，而且一旦开始就不许换。** 一个会话从头到尾只能是同一个角色：
-  换角色要换会话。判据是**库里有没有 user 消息**（不是内存标志，重启 / F5 之后必须一致）。
-  - 会话还没有任何 user 消息 → 可切；
-  - 已有 user 消息 → 锁定，切换请求返回 **409**，文案指向「新建会话」。
-  - 「重置会话」（清空历史）等于新会话，重置后回到未锁定。
-- **全局默认（`settings.agent_role`）只决定「新会话从哪个角色起步」**：首条 user 消息落库时，
-  由 `session_presets::bind_on_first_message` 把它快照进会话级绑定
-  （`settings.session_presets`，JSON `{ "<session_id>": "<agent_id>" }`，
-  与 `session_models` 同一套路，不新增表、不升 `SCHEMA_VERSION`）。
-  空串表示「明确绑定到内置默认（Worker）」，与「没有绑定行（跟全局走）」是两件事。
-  存储里看到的旧值（`settings.model_preset` 指向已删除的 `Models/` 目录）在读取时按「不可用」
-  回落 Worker，并告警，不会让服务起不来。
-- **工作区 `.coder/system.md` 仍然最优先**：它存在时只替换角色正文，其余照常注入（见上一条链）。
-- 端点（前面带 `/api`）：
-  - `GET /agents`（`root` + `selected` + `agents[]`）；带 `?session_id=` 时额外下发
-    `locked` 与 `session_selected`（**只在有会话时下发**，无会话时不编造这些字段）；
-  - `POST /agents/select`（body `{ id, session_id? }`；空串 = 回到内置默认 Worker；
-    角色不存在 → **400**；`agent-option: false` / 内置 Task-Acceptance → **400**；
-    会话已开始 → **409**；会话不存在 → 404）；
-  - `GET /agents/:id/body`（读正文与元数据，给设置页「看正文」）。
-- 界面两处读同一个端点：输入区「角色」切换器（只列可选角色，已锁定时置灰）与设置页
-  **角色**（八个内置角色 + 外部子代理清单，显示 `when-use`、是否可选、正文预览）。
-  **输入区只有角色一个身份入口**：不再有独立的「协作 / 团队」选择器；执行模式由角色派生，
-  显示在触发器旁（`worker` → 直接执行，`orchestrator` → 编排）。带会话切换只绑定该会话，
-  不带会话才改全局默认（设置页走后者）。
-- **输入区的两个选择器（角色 / 会话模型）共用一套骨架**（`frontend/src/ui/ListPicker.tsx`）：
-  向上展开的 `role="listbox"` 菜单 + 完整键盘可达 + 点外部关闭，触发按钮带 `u-btn--sm`
-  拿到 24px 可点下限（WCAG 2.5.8）。历史缺陷：角色控件原是原生 `<select>`，实测只有
-  **19px** 高，且置灰后第一次点击不生效。判据 `gates/narrowLayout.test.mjs` ⑦″/⑦‴
-  与 `gates/dom-check.mjs`（真浏览器量高度与模型名是否被截）。
-
-### 外部子代理（`<数据目录>/Agents/*.md`，可选）
-
-Windows 上是 `%APPDATA%\coder\Agents\`。启动时若 `example.md` 不存在就写一份示例；
-**已存在的文件一个字节都不动**（用户改过的就是他的资产）。一个文件就是一个子代理：
-
-```text
----
-name: Example
-description: 一句话说明
-when-use: 什么场景该派给它
-agent-option: true
-tools: read_file, search_code
-can-delegate-to: worker, task-acceptance
----
-角色正文（Markdown）
-```
-
-- 文件名（去 `.md`）就是 id，**不能与内置 id 冲突**（冲突时跳过并告警）。
-- `when-use` 会进名册与设置页，让 Orchestrator 知道何时该派给谁（等价于 Zoo Code 的
-  `whenToUse`）。
-- `agent-option` 缺省 `true`；设为 `false` 时**只能由 Orchestrator 委派**，不出现在主代理
-  选择器里（与内置 Task-Acceptance 同一语义）。
-- `tools`（可选）：该角色**能用哪些工具**，逗号或空白分隔。**不写 = 不限**。
-  写了的名字之外的工具不会出现在它的工具清单里（看不到，也就不会去试），
-  **执行期也以同一判据拒绝**——模型照着规则或历史里的名字直接调一个没被下发的工具时，
-  会收到「不在本角色的能力边界内（该角色可调用：…）」。
-  `finish_task` 与团队工具**不受它约束**——裁掉前者这个角色永远交不了货，
-  后者由身份（队长 / 成员）决定。
-  内置专家成员的白名单在同一处声明（`roles::builtins()` 的 `builtin_member` 末参数）：
-  `planner` / `security-auditor` / `doc-writer` / `task-acceptance` 都带 `use_skill`
-  ——它只读技能正文，漏掉就等于「只读」被误解成「连手册都看不了」。
-- `can-delegate-to`（可选）：**只对编排者角色有意义**——它可以把任务派给哪些成员。
-  不写 = 名册全员。派给名单外的人会被拒绝，并列出「可派给谁」。
-- `Agents/` 下所有子代理都会自动加入 Orchestrator 的委派名册；不在这里定义「团队」，
-  也没再有一份 `team.json`。
-- 外部文件坏掉（空正文、二进制、读失败）只跳过该文件并告警，不影响启动。
-
-> 旧目录 `<数据目录>/Models/`（每个子目录一个 `system.md` + `skills/`，以及 `team.json`）
-> **已删除**：不再读写，也不再播种；角色技能层（`skills/`）随之删除。目录里留下的用户文件
-> 需要自行处理，程序不会去动它。
-
-边界：
-
-- 只认三个名字：`.coder/system.md`、`.pi/system.md`、`.coder/append_system.md`。
-  `.coder/system_append.md`、数据目录下的 `system.md` / `system_append.md` **一律不读**。
-  外部子代理走的是另一个名字（`Agents/<id>.md`），与上面三个互不干扰。
-- 编码复用 `encoding::decode_file_bytes`（GBK / UTF-16 自动归一）；二进制与空文件视为「没有」。
-- 正文不截断：写多少下发多少（长度只影响 token 账单）。
-- **`system.md` 写一段身份不会削弱行为约束**：契约与工程事实不在这个变量里。想加项目级
-  要求仍要写 `AGENTS.md` / `.coder/rules/`（需要每轮注入就标 `alwaysApply: true`）。
-- 旧客户端的 `mode` 字段非空 → **400**（文案说明模式已移除），不静默忽略。
-  这与本节的角色**不是同一个轴**：那条 `mode` 轴已整份删除，别再拿它解释本功能。
-- 预览：`GET /api/prompt`（主 agent），与真实运行同源。带 `?session_id=` 时按该会话的
-  绑定回答（`role_source` / system 正文都会跟着变）。`role_source` **恒为字符串**，
-  空串表示内置默认。
-- **切角色会废掉整个上游前缀缓存**：system 是请求的第一个 token。会话已经很长时切一次，
-  下一轮全量重新计费——这不是 bug，是结构必然（也是「一旦开始就锁」的一条附带理由）。
-
-> **行为要求写哪里**：需要 agent 遵守的行为写进 `AGENTS.md` 或 `.coder/rules/`；
-> 「在这台机器上用哪个工具查」这类**工具形状**住 `.coder/rules/工具调用纪律.md`。
-> 两份别互相抄——`frontend/gates/instructionDedup.test.mjs` 会拿汉字重合度把它们抓出来
-> （阈值 16 字），英文侧另有 8 词判据。
-
-## 2.10 Orchestrator 编排（内置，无团队文件）
-
-一个会话默认是**单 agent**：选中一个角色（§2.9）自己做完全部工作。把角色切到
-**Orchestrator** 之后，这个会话的答话人变成编排者：它把工作拆成有边界的任务派给
-专家成员（`worker` / `planner` / `debugger` / `security-auditor` / `doc-writer` /
-`release-engineer`，以及 `Agents/` 里的外部子代理），成员在各自的子会话里执行并把
-结论回报，编排者交 `task-acceptance` 独立验收后交付。
-
-### 名册是代码事实，不是文件
-
-```text
-user ──► Orchestrator ──► planner（只读分析）──► Orchestrator（计划）
-                │                                   │
-                ├──► worker / debugger（实现与定位）──┤
-                ├──► doc-writer / release-engineer    │
-                ├──► security-auditor（按需审计）      │
-                ├──► task-acceptance（独立验收）       │
-                ▼                                   ▼
-        最终报告 / 返工至实现者 ◄───────────── 决策
-```
-
-- 名册 = Orchestrator（首领）+ 其它全部角色（内置七个 + `Agents/*.md`，内置在前、外部按 id
-  排序）。成员条目的职责来自角色的 `description` 与 `when-use`；**名册不按可选性过滤**——
-  不可选恰恰等于「只能被编排者委派」。
-- 不再有 `team.json`、`PUT/DELETE /teams`、团队选择器。`sessions.team_id` 仍复用为
-  「本会话在编排」的标记（值恒为 `orchestrator`），由角色派生，不是用户可写的绑定。
-- 成员的子会话由委派自动创建（不可见于侧栏），每个成员每个编排会话一条、跨任务复用；
-  它继承父会话的工作目录，所以文件是真正的共享工作台，对话历史互不可见。
-- **实现与验收必须是不同子代理**：Task-Acceptance 是只读验收者，不出现在主代理选择器里。
-
-### 怎么用
-
-1. 新会话在输入区把角色切到 **Orchestrator**（或全局默认改成它），直接写目标。
-2. 会话顶部的**编排名册条**显示各成员忙碌状态；成员的结论以 `team_report` 卡片回到编排者
-   的时间线，再由编排者决定返工或交付。
-3. 把验收标准写进第一句话：编排者按你给的目标派活与验收。显式点名某成员 id 也会照办。
-
-### 生效时机与锁定
-
-- 角色是**会话级**的：首条 user 消息落库时快照并锁定（已开始时切换返回 409）。
-  理由与其它角色相同：system 是请求的第一个 token，历史里那些轮次是在另一个身份下产生的。
-- 改 `Agents/<id>.md` 或角色正文：**下一轮**生效（每个 run 开始时重新装配），不用重启；
-  正在跑的成员 run 不受影响。删掉一个 `Agents/` 文件：名册里不再出现它，已派出的任务
-  照常收尾。
-- 名册永远可用：内置角色在二进制里，不依赖磁盘。
-
-### 端点
-
-- `GET  /api/sessions/:id/agents` → `{ team, is_lead, members[], tasks[] }`
-  （非编排会话 `team: null`，名册条不占高度）
-- 角色列表 / 选择 / 正文见 §2.9（`/api/agents` 系列）。
-
-完整的工作流与运行时依赖方向见 [`DESIGN-multi-agent.md`](./DESIGN-multi-agent.md)。
+2026-11-28 已整份删除：Orchestrator、角色名册、委派工具、成员子会话、验收轮与前端名册条都不再存在。
+会话固定使用默认 Worker，没有团队配置、角色选择、编排开关或相关端点。旧数据库里的历史表与列
+仅为迁移兼容保留，当前运行时不写入、不读取，也没有任何用户可配置项。
 
 ## 2.11 会话与工作区的命名
 
@@ -2032,9 +1874,8 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 
 - 模型**写了的**那一份会被**整块替换**（不并存、不忽略）；没写就追加到末尾；
   本次任务没有文件改动时一块都不留。
-- **编排模式下范围是全队**：队长的交付包含每位成员在本任务期间的改动。判据是
-  「本会话的全部成员子会话 + 不早于本 run 创建时刻」——成员子会话跨任务复用，
-  时间窗才能把「这件活」与「这位成员上一件活」分开。
+- **范围只认本 run**：交付包含本次 run 这一条执行链产生的改动；历史 run 或其它会话的记账
+  不并入。
 - **只有这两个工具算数**：`run_command` 里跑脚本写出的文件不在账上（宿主看不到其它进程的
   每一次写）；`dryRun` / 编辑未命中 / 写入被拒不产生记录。宁可少算，也不猜。
 

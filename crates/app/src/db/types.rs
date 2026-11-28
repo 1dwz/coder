@@ -109,14 +109,11 @@ pub struct Session {
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
-    /// v9：成员子会话回指的**队长会话** id；`None` = 普通会话（单 agent）。
-    ///
-    /// 一个团队会话 = 1 条队长会话 + N 条成员子会话（每成员一条，跨任务复用、有自己的历史）。
-    /// 用户只对队长说话；成员的执行记录在它自己的子会话里。
+    /// v9 历史列：旧编排功能留下的成员子会话回指；`None` = 普通会话。
+    /// 当前代码只把它当作「隐藏历史子会话」的判据，不再创建子会话。
     #[serde(default)]
     pub parent_session_id: Option<String>,
-    /// v9 起复用为「本会话在编排」的标记：角色是 Orchestrator 时值恒为 `orchestrator`，
-    /// `None` = 单 agent（角色由 `session_presets` 决定）。
+    /// 已移除的编排功能留下的历史列。当前代码不写入；保留列只为旧库迁移兼容。
     #[serde(default)]
     pub team_id: Option<String>,
 }

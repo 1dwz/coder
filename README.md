@@ -105,13 +105,9 @@ crates/app/src/
                                唯一判据（装配期在 tool_assembly::apply_pipeline）
   encoding.rs / glob.rs / tool_schema.rs   通用小工具：编码探测与转换、Glob 匹配、
                                工具参数 schema DSL——纯函数，不依赖任何业务模块
-  tool_assembly.rs             工具集合装配（条件性追加 / 下发闸门）：编排层职责，
-                               认识每个工具定义所在的模块；目录只管命名空间与 schema 缓存
-  identity.rs                  主 agent 的 .coder/system.md / append_system.md 读取
-  roles/                       内置角色：一个角色一个 rs（身份 worker / orchestrator / task_acceptance，
-                               成员 planner / debugger / security_auditor / doc_writer / release_engineer）
-                               + Agents/*.md
-  team/                        Orchestrator 编排：名册 / 成员子会话与任务 / team_* 工具
+  tool_assembly.rs             工具集合装配（条件性追加 / 下发闸门）：认识每个工具定义
+                               所在的模块；目录只管命名空间与 schema 缓存
+  identity.rs                  主 agent 身份正文：.coder/system.md / .pi/system.md / 内置 Worker
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
                                宿主自带说明也在这一层：`rules/host/` 把

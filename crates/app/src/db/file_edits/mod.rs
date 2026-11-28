@@ -14,12 +14,7 @@
 //! 用 `(run_id, path)` 而不是只 `(session_id, path)`：一个会话跑很多次任务，
 //! 交付只看**本次**任务的改动。
 //!
-//! # 交付范围的聚合（编排模式）
-//!
-//! 成员的改动发生在**成员子会话**、另一个 run 里。队长的交付要把它们算进来，判据是
-//! 「本会话的全部成员子会话（`parent_session_id`）+ 不早于本 run 创建时刻的记账行」——
-//! 见 [`Db::file_edits_for_delivery`]。时间窗而不是 `owner_run_id` 列：成员 run 的重启
-//! 续跑会换 run id，而「成员为本次任务所做的一切」这件事本身没有 id，只有时间。
+//! 交付范围只认**本 run** 的记账行；会话里别的 run 的改动不属于本次交付。
 //!
 //! # 有界性
 //!
@@ -90,31 +85,21 @@ impl Db {
 
     /// 一次交付（`run_id`）应当展示的全部改动，按「改动量降序、路径升序」。
     ///
-    /// 范围 = ①本 run 自己的记账行 + ②本会话全部成员子会话里、`created_at` 不早于本 run
-    /// 创建时刻的记账行。②是编排模式的「主 agent + 下发任务 agent」：成员在另一个会话的
-    /// 另一个 run 里干活，只有时间窗能把「本次任务期间」与「这个成员上一件活」分开
-    /// （成员子会话跨任务复用）。
-    ///
-    /// 本 run 不存在时 `(SELECT created_at FROM runs WHERE id=?)` 为 `NULL`，
-    /// ②恒不匹配——**宁可少算，也不把上一个任务的改动算进本次交付**。
+    /// 范围 = **本 run 自己的记账行**。同会话其它 run（包括旧库里的历史子会话）一律不计入，
+    /// 避免把「上一件活」的改动算进本次交付。
     pub fn file_edits_for_delivery(
         &self,
-        session_id: &str,
+        _session_id: &str,
         run_id: &str,
     ) -> anyhow::Result<Vec<FileEdit>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT path, SUM(add_lines), SUM(del_lines) FROM (
-                 SELECT path, add_lines, del_lines FROM run_file_edits WHERE run_id = ?2
-                 UNION ALL
-                 SELECT path, add_lines, del_lines FROM run_file_edits
-                  WHERE session_id IN (SELECT id FROM sessions WHERE parent_session_id = ?1)
-                    AND created_at >= (SELECT created_at FROM runs WHERE id = ?2)
-             )
+            "SELECT path, SUM(add_lines), SUM(del_lines) FROM run_file_edits
+              WHERE run_id = ?1
              GROUP BY path
              ORDER BY SUM(add_lines) + SUM(del_lines) DESC, path ASC",
         )?;
-        let rows = stmt.query_map(rusqlite::params![session_id, run_id], |r| {
+        let rows = stmt.query_map([run_id], |r| {
             Ok(FileEdit {
                 path: r.get(0)?,
                 add: r.get(1)?,

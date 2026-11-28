@@ -77,7 +77,7 @@ where
 ///
 /// 与 [`kv_load`] 同一口径：读库失败上抛为 `Err`，解析失败回落空表并 `warn`。
 ///
-/// **唯一实现**：`session_models` 与 `session_presets` 曾各持一份逐字相同的版本
+/// **唯一实现**：`session_models` 等读写点共用这一份
 /// （其中一处注释还写着「与另一处完全同源」）。这类重复的漂移不报错，只表现为
 /// 「一处改了 `warn` 文案、另一处没改」。
 pub fn map_load(db: &Db, key: &str) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
@@ -110,7 +110,7 @@ pub fn map_save(
 /// 从 JSON 对象键里删掉一个会话的条目（无则 no-op，**不写库**）。
 ///
 /// 「读—改—写回整份」的第三条腿，与 [`map_load`] / [`map_save`] 同住：`session_models`
-/// 与 `session_presets` 曾各持一份逐字相同的 `remove`，两处都是
+/// 与其它会话级设置曾各持一份逐字相同的 `remove`，两处都是
 /// 「`load_checked` → `map.remove` → 有变化才 `map_save`」。
 ///
 /// 两条判据都不可省：

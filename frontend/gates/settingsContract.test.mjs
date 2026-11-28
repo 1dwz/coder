@@ -303,7 +303,7 @@ t('④ 分区注册表与 SETTINGS_TABS 一致，且每个 key 都有内容分�
   const tabs = /export const SETTINGS_TABS = \[([^\]]+)\]/.exec(model)
   assert.ok(tabs, 'settingsModel.ts 里找不到 SETTINGS_TABS')
   const keys = [...tabs[1].matchAll(/'(\w+)'/g)].map((m) => m[1])
-  assert.equal(keys.length, 7, `分区数应为 7，实际 ${keys.length}`)
+  assert.equal(keys.length, 6, `分区数应为 6，实际 ${keys.length}`)
 
   // 注册表里每一项都要有一条 info（导航标签 + 标题 + 说明三处同源）
   for (const k of keys) {
@@ -316,13 +316,12 @@ t('④ 分区注册表与 SETTINGS_TABS 一致，且每个 key 都有内容分�
   assert.deepEqual(missing, [], `这些分区在 Settings.tsx 里没有渲染分支：${missing.join(', ')}`)
 })
 
-t('④′ 分区别名表只认当前分区 + 「角色」同义词（不再背历史 key）', () => {
+t('④′ 分区别名表只认当前六个分区（不再背历史 key）', () => {
   const model = readFileSync(join(SRC, 'features/settings/settingsModel.ts'), 'utf8')
   const block = /export const TAB_ALIAS[^=]*=\s*\{([^}]*)\}/.exec(model)
   assert.ok(block, 'settingsModel.ts 里找不到 TAB_ALIAS')
   const keys = [...block[1].matchAll(/(\w+)\s*:/g)].map((m) => m[1])
-  const allowed = new Set(['general', 'role', 'preset', 'presets', 'persona', 'models',
-    'extensions', 'integrations', 'runtime', 'preview'])
+  const allowed = new Set(['general', 'models', 'extensions', 'integrations', 'runtime', 'preview'])
   const stray = keys.filter((k) => !allowed.has(k))
   assert.deepEqual(stray, [], `TAB_ALIAS 里出现了当前分区之外的 key：${stray.join(', ')}`)
 })

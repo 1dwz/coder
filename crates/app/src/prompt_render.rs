@@ -13,7 +13,7 @@
 //!
 //! | 变量 | 来源 |
 //! |---|---|
-//! | `role` | [`crate::roles::default_body`]（内置 Worker），可被 `.coder/system.md` / `.pi/system.md` 替换 |
+//! | `role` | [`crate::prompt_builtin::DEFAULT_ROLE`]（内置 Worker），可被 `.coder/system.md` / `.pi/system.md` 替换 |
 //! | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则（按各自档位） |
 //! | `memory` | 记忆库介绍行（正文按需 `read_file`） |
 //! | `capabilities` | 技能 / lazy MCP / 命令三份按需清单 |
@@ -42,7 +42,7 @@ use minijinja::Environment;
 pub struct SystemVars<'a> {
     /// 角色定义（内置默认，或项目覆盖）。
     pub role: &'a str,
-    /// 角色的来源标签（进 `<role source="…">`）：`builtin` / `project` / `内置角色 <id>` / 外部 md 路径。
+    /// 身份来源标签（进 `<role source="…">`）：项目文件路径 / `内置 Worker`。
     ///
     /// 只影响属性，不改任何正文——`identity::load` 已经决定了「用哪一份」，
     /// 这里只是把它记下来，让模型与排查者看得见「现在生效的是哪一档」。

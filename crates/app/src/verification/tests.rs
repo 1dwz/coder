@@ -149,36 +149,6 @@ fn blocked交付放行而partial不放行() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 编排模式：成员在另一条会话里跑过，队长的交付同样算数。
-///
-/// 反向对照：把 `exec_count_for_delivery` 的子查询去掉（只认 `run_id = ?2`）→ 本用例红。
-#[test]
-fn 成员的执行计入队长交付() {
-    let (db, dir) = fresh("member-exec");
-    let lead = db.create_session("D:/ws").unwrap();
-    let member = db.create_session("D:/ws").unwrap();
-    db.set_session_team(&member.id, Some(&lead.id), Some("orchestrator"))
-        .unwrap();
-    let lead_run = db.create_run(&lead.id, "修 bug", None).unwrap();
-    // 队长自己没跑，改动与执行都在成员那边。
-    edits(&db, "run-member", &member.id, "src/a.rs");
-    let args = serde_json::json!({"command": "cargo test"});
-    record(
-        &db,
-        &member.id,
-        "run-member",
-        "run_command",
-        command_of(&args),
-        &ok_result(),
-    );
-    assert_eq!(
-        gate(&db, &lead.id, &lead_run.id, "done"),
-        Ok(()),
-        "成员本次任务期间跑过的命令必须算进队长的交付"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 非执行类工具不构成验证：读文件 / 写文件都不是「跑过」。
 #[test]
 fn 只有执行类工具才算验证() {
@@ -186,7 +156,7 @@ fn 只有执行类工具才算验证() {
     assert!(is_exec("run_background"));
     assert!(!is_exec("read_file"), "读文件证明读过，不证明跑过");
     assert!(!is_exec("write_file"), "写文件证明写过，不证明跑过");
-    assert!(!is_exec("team_delegate_task"));
+    assert!(!is_exec("mcp__ci__run"));
 }
 
 /// 记执行事实时命令明细被提取（给回模型认人的依据），取不到也不丢记录。

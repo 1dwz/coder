@@ -16,7 +16,6 @@ import { ExtensionsSection } from '@/features/settings/sections/Extensions'
 import { IntegrationsSection } from '@/features/settings/sections/Integrations'
 import { RuntimeSection } from '@/features/settings/sections/Runtime'
 import { PreviewSection } from '@/features/settings/sections/Preview'
-import { RoleSection } from '@/features/settings/sections/Role'
 
 /**
  * 「已自动保存」回执的可见时长。
@@ -181,7 +180,6 @@ export function Settings({
               {tab === 'general' ? (
                 <GeneralSection settings={settings} isLoading={isLoading} error={error} refetch={() => void refetch()} />
               ) : null}
-              {tab === 'role' ? <RoleSection /> : null}
               {tab === 'models' ? (
                 <ModelsSection
                   settings={settings}

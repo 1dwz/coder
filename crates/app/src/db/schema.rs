@@ -42,9 +42,9 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             title TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            -- v9（多角色团队）：成员子会话回指队长会话；NULL = 普通会话。
+            -- v9 历史列（已移除的编排功能）：旧成员子会话回指；NULL = 普通会话。
             parent_session_id TEXT,
-            -- v9：编排标记（角色为 Orchestrator 时值为 `orchestrator`）；NULL = 单 agent。
+            -- v9 历史列（已移除的编排功能）：旧编排标记；当前代码不再写入。
             team_id TEXT
         );
         CREATE TABLE IF NOT EXISTS messages(
@@ -161,26 +161,9 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             credits_used REAL NOT NULL DEFAULT 0,
             run_seconds INTEGER NOT NULL DEFAULT 0
         );
-        -- 团队任务（v9，多角色团队）：队长委派给成员的一项有边界的目标。
-        --
-        -- 为什么独立成表而不是从工具结果里捞：任务状态会被**系统**改写
-        -- （成员 run 结束 → completed/failed、队长取消 → cancelled、重启恢复时
-        -- 把孤儿任务标 failed），那些改写没有对应的模型工具调用；从工具结果反推会把
-        -- 「宿主事实」说成「模型决定」。行数上限由 `team::MAX_TASKS_PER_SESSION` 把守。
-        --
-        -- v10 追加三列（**列序就是 `row_to_team_task` 的取值下标，只能追加到末尾**）：
-        --   delivered_at  队长已消费这条结论的时刻；NULL = 还没被任何一轮读到。
-        --   progress      成员最近一条进度摘要（一句话，例如「正在执行 run_command」）。
-        --   progress_at   上一条的写入时刻（前端据此显示「多久没动静」）。
-        --
-        -- v12 再追加两列（同样只能在末尾）：
-        --   claimed_at    这条任务被**哪一个执行认领**的时刻。`NULL` = 还在队列里没人认领。
-        --                 认领与状态迁移在**同一个条件 UPDATE** 里完成（`claim_team_task`）：
-        --                 两个调度者同时拉起同一张 `queued` 任务时只有一个能成功，另一个
-        --                 拿到 0 行受影响——而不是两边各建一个 run。
-        --   scope_id      返工计数的作用域键（`<队长会话>:<目标>`）。验收不通过的次数记在
-        --                 这个键上，一个目标一份预算、互不资助（见 `MAX_ACCEPTANCE_ROUNDS`）。
-        --                 `NULL` = 该任务没有落进任何返工链，永远不计数。
+        -- team_tasks：已移除的多角色编排功能留下的历史表（v9–v13）。
+        -- 当前代码不写入、不读取；保留建表语句只为旧库迁移兼容与级联删除。
+        -- 列序只能追加到末尾（旧版本回滚时仍要按原顺序读取）。
         CREATE TABLE IF NOT EXISTS team_tasks(
             id TEXT PRIMARY KEY,
             team_session_id TEXT NOT NULL,
@@ -198,9 +181,7 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             progress_at TEXT,
             claimed_at TEXT,
             scope_id TEXT,
-            -- tools_json：成员这次执行调用过的工具（JSON 数组，v13）。**成员 run 收尾时落一次**：
-            -- 那一刻 run_events 即将被收敛成一条摘要，之后再没人能重建「它到底动了什么」。
-            -- 只带工具名 / 目标 / 成败 / 耗时，不带参数与结果正文（面板是读数，不是卡片）。
+            -- tools_json：历史列（v13，旧成员工具流水）。当前代码不再写入。
             tools_json TEXT
         );
         -- 写类工具（`write_file` / `edit_file`）每次落盘带来的增删行数（v11）：
@@ -208,9 +189,8 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
         --
         -- 主键 `(run_id, path)`：同一 run 里同一文件的多次编辑**累加**——用户要看的是
         -- 「这次任务动了这个文件多少行」，而不是最后一次调用的 diff。
-        -- `session_id` 冗余存一份是为了编排模式的交付聚合：成员的改动发生在成员子会话、
-        -- 另一个 run 里，队长交付时要按「本会话的全部成员子会话」把它们算进来
-        -- （判据见 `Db::file_edits_for_delivery`）。
+        -- `session_id` 冗余存一份是为了按会话回收与历史查询；
+        -- 交付只认 `run_id`（判据见 `Db::file_edits_for_delivery`）。
         --
         -- 规模 = 每个 run 改过的文件数；回收走 `prune_file_edits`（保留窗口 + 孤儿行），
         -- 挂周期维护，不依赖启动期。
@@ -246,13 +226,8 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             created_at TEXT NOT NULL,
             PRIMARY KEY(run_id, tool, detail)
         );
-        -- 验收返工的按 scope 计数（v12）。
-        --
-        -- 一个 scope（`<队长会话>:<目标名>`）一条行，`rounds` 只增不减：返工预算
-        -- **非重置**——别的 scope 用不完的轮次不能挪给这个 scope，一次「通过」也不会
-        -- 把用掉的轮次还回来（否则反复打回可以无限续命）。
-        -- 达上限后委派直接拒绝（`team::runtime::delegate`），队长据此向用户交付阻塞，
-        -- 而不是第 N 次重派同一个目标。
+        -- acceptance_rounds：已移除的编排功能留下的历史表（v12）。
+        -- 当前代码不写入、不读取；保留建表语句只为旧库迁移兼容与级联删除。
         CREATE TABLE IF NOT EXISTS acceptance_rounds(
             scope_id TEXT PRIMARY KEY,
             team_session_id TEXT NOT NULL,
@@ -281,14 +256,14 @@ pub(in crate::db) fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
         -- 启动恢复：只按状态查「还在跑的目标」，一个会话最多一行。
         CREATE INDEX IF NOT EXISTS idx_session_goals_status
             ON session_goals(status);
-        -- v9：按父会话找成员子会话（队长会话 → 名册）、按团队会话列任务。
+        -- v9 历史索引：旧成员子会话与编排任务（当前代码只用于隐藏历史会话与级联删）。
         CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
         CREATE INDEX IF NOT EXISTS idx_team_tasks_team ON team_tasks(team_session_id, created_at);
-        -- v11：交付聚合按「会话树 + 本次任务的创建时刻」筛成员会话的改动行。
+        -- v11：按会话回收 / 历史查询改动行（交付本身只认 run_id）。
         CREATE INDEX IF NOT EXISTS idx_file_edits_session ON run_file_edits(session_id, created_at);
-        -- v12：验证门禁按「会话树 + 本次任务的创建时刻」筛成功执行行（口径与上面那条同源）。
+        -- v12：按会话回收 / 历史查询成功执行行（门禁本身只认 run_id）。
         CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
-        -- v12：返工计数按队长会话筛（级联删与过期清理都按这一列）。
+        -- v12 历史索引：旧返工计数按会话筛（当前只用于级联删与过期清理）。
         CREATE INDEX IF NOT EXISTS idx_acceptance_team ON acceptance_rounds(team_session_id, updated_at);",
     )?;
     // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
@@ -331,8 +306,7 @@ pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result
     conn.execute("DELETE FROM session_todos WHERE session_id=?1", [id])?;
     // 目标：一行一个会话，随会话一起走。漏删的形态同样是「库只涨不缩、没有报错」。
     conn.execute("DELETE FROM session_goals WHERE session_id=?1", [id])?;
-    // 团队任务：以**队长会话**为归属（`team_session_id`）。成员子会话被单独删时不清任务
-    // ——任务归属队长，成员会话 id 置空由 `team::detach_member_session` 处理。
+    // 已移除编排功能的两个历史表：仍按旧归属列级联删，避免旧库留下孤儿行。
     conn.execute("DELETE FROM team_tasks WHERE team_session_id=?1", [id])?;
     // 返工计数：同样以队长会话为归属。漏删的后果是「同一个 scope 名在新会话里继续吃
     // 上一个会话的预算」，而且没有任何报错——只能靠这条。

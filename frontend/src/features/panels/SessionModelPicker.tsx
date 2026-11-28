@@ -41,7 +41,7 @@ import { ListPicker, type PickerOption } from '@/ui'
  * # 控件骨架住在 `ui/ListPicker`
  *
  * 键盘可达 / 点外部关闭 / 读屏语义 / 向上展开 / 24px 可点尺寸都在那一份实现里
- * （与角色切换器共用）。这里只负责**选项从哪来、选完往哪写**。
+ * 这里只负责**选项从哪来、选完往哪写**。
  */
 export function SessionModelPicker({
   session,

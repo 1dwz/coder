@@ -8,8 +8,6 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-/// 按 scope 的验收返工轮次（`acceptance_rounds` 表），返工预算的唯一载体。
-mod acceptance_rounds;
 mod admin;
 /// 写类工具的改动读数（`run_file_edits` 表），交付里 `files` 块的唯一来源。
 mod file_edits;
@@ -30,7 +28,6 @@ mod schema;
 mod sessions;
 mod stats;
 mod storage;
-mod team_tasks;
 mod todos;
 mod types;
 
@@ -51,9 +48,7 @@ pub use self::goals::{
     GOAL_STATUS_BUDGET_LIMITED, GOAL_STATUS_COMPLETE, GOAL_STATUS_PAUSED,
     GOAL_STATUS_USAGE_LIMITED, UNLIMITED_GOAL_TURNS,
 };
-pub use self::team_tasks::{TeamTask, TeamTaskFull, TEAM_TASK_QUEUED, TEAM_TASK_RUNNING};
 // 维护轮已经持有连接，必须走 `_on` 变体（`Db` 的那把锁不可重入，见 `prune_file_edits`）。
-pub(crate) use self::acceptance_rounds::prune_acceptance_rounds_on;
 pub(crate) use self::file_edits::{prune_file_edits_on, FileEdit};
 pub(crate) use self::run_execs::prune_run_execs_on;
 pub(crate) use self::types::parse_tool_call_ids;

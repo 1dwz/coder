@@ -11,17 +11,16 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { isImeComposing } from '@/text/keyboard'
 
 /**
- * 工具栏里的**向上展开选择控件**（会话模型 / 角色预设共用这一份骨架）。
+ * 工具栏里的**向上展开选择控件**（当前用于会话模型选择）。
  *
  * # 为什么不是原生 `<select>`
  *
  * 输入区贴着屏幕底部，原生 `<select>` 的弹出方向由浏览器/OS 决定、CSS 管不到，
  * 向下弹会被视口裁掉。所以菜单必须自己画：`bottom: 100%` 锚在触发按钮上方。
  *
- * # 为什么抽成一份而不是两个组件各写一遍
+ * # 为什么抽成一份而不是每次各写一遍
  *
- * 两个选择器（「谁来答」的模型、「以什么身份答」的角色）行为要求完全相同，
- * 逐条抄一份就会各自漂移：一边补了「换会话收起」，另一边忘了，症状是
+ * 同类选择器的行为要求完全相同，逐条抄一份就会各自漂移：一边补了「换会话收起」，另一边忘了，症状是
  * 「A 会话开着的菜单挂在 B 会话上」——不报错、不影响任何功能用例，只有人眼能发现。
  * 本仓的纪律是**同一判据只许一处实现**（见 `.coder/rules/长期维护规程.md`）。
  *
@@ -38,7 +37,7 @@ import { isImeComposing } from '@/text/keyboard'
  * # 高度由 `.u-btn--sm` 接管
  *
  * 触发按钮必须带 `u-btn u-btn--sm`：那条规则的 `min-height: 24px` 是可点尺寸下限
- * （WCAG 2.5.8）。历史缺陷：角色切换器曾是原生 `<select>`，实测只有 **19px** 高，
+ * （WCAG 2.5.8）。历史缺陷：旧控件曾是原生 `<select>`，实测只有 **19px** 高，
  * 而它是任务运行中唯一会**置灰仍可聚焦**的控件——点下去没反应只会被当成坏了。
  */
 
@@ -49,11 +48,11 @@ export type PickerOption = {
   label: string
   /** 不可选（失效项 / 缺 Base URL 的模型）：仍然渲染，让用户看见真相。 */
   disabled?: boolean
-  /** 右侧补充说明（`角色带来 3 个技能` / `默认：glm-5.3`）。 */
+  /** 右侧补充说明（如 `默认：glm-5.3`）。 */
   hint?: string
 }
 
-/** 菜单底部那行**不可选**摘要（如「角色带来 3 个技能 · 项目 5 个」）。 */
+/** 菜单底部那行**不可选**摘要（如当前生效的模型名）。 */
 type PickerSummary = { text: string; title?: string }
 
 export function ListPicker({
@@ -263,7 +262,7 @@ export function ListPicker({
           ))}
           {/*
             摘要行**不是 option**：它不可选、不进 ↑/↓ 的循环。
-            写在这里是因为它是"选之前先知道会得到什么"的那一行（角色带几个技能）。
+            写在这里是因为它是"选之前先知道会得到什么"的那一行（当前生效值）。
           */}
           {summary ? (
             <li className="app__model-menu-note" role="presentation" title={summary.title}>

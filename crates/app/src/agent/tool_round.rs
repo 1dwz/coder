@@ -94,42 +94,6 @@ pub(super) async fn execute_tool_round(
         let canonical = canonical_tool_name(tool_name);
         pipeline.check(&canonical, tool_name).reason
     };
-    // 角色工具白名单（第二道判断，与装配期同源）。
-    //
-    // 为什么执行期必须再判一次：装配期 `tool_assembly::apply_role_tools` 只是**从下发集合
-    // 里裁掉**，对模型而言「看不见」。可名字是可以在别处读到的——本仓规则、技能正文、
-    // 历史对话里就写着 `write_file`，模型完全可能照着历史里的名字直接调一个自己没被下发的
-    // 工具。那一刻如果执行期不问白名单，裁掉的就只是「提示」，`planner` 说的「只读」
-    // 会立刻变成一句空话。
-    //
-    // 这一条与 `Pipeline` 的关系是**并列**而不是嵌套：两者怀疑的是不同的事（一个怀疑
-    // "这个工作区能不能写"，一个怀疑 "这个角色该不该有这个能力"），谁先拦都只影响日志里的
-    // 拒绝条数，不影响结论。两条都接在同一个 `verdict` 出口上，所以拒绝形态、结果回投、
-    // 前端卡片完全一致。
-    //
-    // 唯一判据是 `identity::tool_whitelist`（`None` = 不裁剪），这里**不复制任何名单**。
-    let role_tools = crate::identity::tool_whitelist(&state.db, cwd, Some(session_id));
-    let role_verdict = |tool_name: &str| -> Option<String> {
-        let allow = role_tools.as_ref()?;
-        let canonical = canonical_tool_name(tool_name);
-        // 两类工具不受白名单约束（与 `apply_role_tools` 的例外逐条同源）：
-        // 收尾工具裁掉会让该角色永远交不了货；团队工具由**身份**（队长 / 成员）
-        // 决定，不由角色声明决定。
-        if canonical == crate::finish::TOOL_NAME || crate::team::tool::is_team_tool(&canonical) {
-            return None;
-        }
-        if allow.iter().any(|a| a == &canonical) {
-            return None;
-        }
-        // 拒绝文案必须**列出可用工具**：模型只有看到替代项才会改做法。只被告知「不行」
-        // 会诱使它换个措辞重试同一个调用，白烧一轮。
-        Some(format!(
-            "工具 `{canonical}` 不在本角色的能力边界内（该角色可调用：{}）。\
-             这是角色白名单，不是工具坏了 —— 换个做法，或把需要它的部分交回编排者。",
-            allow.join("、")
-        ))
-    };
-
     // 阶段二：普通工具顺序执行。
     //
     // results/elapsed 按原始下标回填，最终按 calls 顺序统一入库，保证 DB 顺序确定。
@@ -166,14 +130,6 @@ pub(super) async fn execute_tool_round(
         let canonical_name = canonical_tool_name(&tool_name);
         // 执行事实的「跑的是什么」必须在**工具执行之前**取出：`args` 随后被移动进工具。
         let exec_command = crate::verification::command_of(&args).map(str::to_string);
-        // **成员进度上报**：把「我现在在干什么」写成一句话，落 `team_tasks.progress`。
-        //
-        // 为什么必须在这里做：委派是一个**阻塞等待**（`team_delegate_task` 等这一批全部结束），
-        // 队长自己的 run 在这段时间里没有任何事件可发。名册条与任务面板据此显示
-        // 「这位成员在干什么、多久没动静」——那是模型上下文之外的读数，不占 token。
-        //
-        // 只报工具名不报参数：参数里可能有整段文件内容或命令行，逐条外发会把这一列撑成日志。
-        report_member_progress(state, sink, &tool_name);
         // **第二道保险**（判据与下发侧同一函数）：工作区目录不存在时，写类与执行类一律拒绝。
         // 受限工具本就不在下发的 `tools` 数组里，但模型仍可能幻觉出同名调用（或它的变形名，
         // 如 `write-file`）。这里必须显式拒绝——否则会落到下面的正常分发路径去改本机文件 /
@@ -183,24 +139,6 @@ pub(super) async fn execute_tool_round(
                 run = %sink.run_id(),
                 tool = %tool_name,
                 "工作区目录不存在（只读回退），拒绝执行写类工具"
-            );
-            results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
-            continue;
-        }
-        // **第二道判断：角色能力边界**（与 `verdict` 并列，不是嵌套）。
-        //
-        // 为什么不能只靠下发集合裁剪：裁掉对模型而言只是「看不到这个工具名」，而名字
-        // 到处都在——本仓规则里写着 `write_file`、技能正文里写着 `run_command`、历史对话
-        // 里还留着它自己调过的记录。模型照着历史调一个自己没被下发的工具是完全可能的，
-        // 那一刻若执行期不问白名单，`planner` 的「只读」就只是提示词里的一句承诺。
-        //
-        // 判据与装配期同源（`identity::tool_whitelist`），例外也同源（`finish_task` +
-        // 全部 `team_*`，见 `tool_assembly::apply_role_tools` 的文档）。
-        if let Some(reason) = role_verdict(&tool_name) {
-            tracing::info!(
-                run = %sink.run_id(),
-                tool = %tool_name,
-                "工具不在本角色的白名单内，拒绝执行"
             );
             results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
             continue;
@@ -324,24 +262,6 @@ pub(super) async fn execute_tool_round(
                             }
                         }
                     }
-                    // 团队工具：队长的委派（**派一批并阻塞等这批结束**）/ 查询 / 取消 / 名册，
-                    // 成员的 team_report。身份由**会话归属**判（`parent_session_id`），不由模型自报。
-                    // 不进 `MUTATING_TOOLS`：它们改的是任务表与成员 run，不是工作区。
-                    Some(name) if crate::team::tool::is_team_tool(name) => {
-                        if name == crate::team::tool::DELEGATE {
-                            Ok(crate::team::tool::delegate_async(
-                                state,
-                                session_id,
-                                &args,
-                                Some(sink.cancel_receiver()),
-                            )
-                            .await)
-                        } else {
-                            Ok(serde_json::Value::String(
-                                crate::team::tool::execute(state, session_id, name, &args),
-                            ))
-                        }
-                    }
                     // 目标工具：`get_goal` / `create_goal` / `update_goal`。
                     //
                     // 执行体需要 `SharedState`（读库、取设置上限）与 `sink`（把状态变化推给
@@ -440,8 +360,8 @@ fn finish_ok(
 ) -> serde_json::Value {
     let mut result = crate::finish::execute(args);
     // **交付里的「改动」块由宿主生成**：模型看不到真实行数，它写的数字是估算
-    // （实测常差一个量级）。这里用写类工具的真实记账替换掉它，编排模式下连同每位成员的
-    // 全部改动（判据见 `file_edits` 模块文档）。
+    // （实测常差一个量级）。这里用本 run 写类工具的真实记账替换掉它
+    // （判据见 `file_edits` 模块文档）。
     //
     // 放在 `execute` 之后、返回之前：结果里的 `blocks` 既是模型下一轮看到的形态，
     // 也是落库、渲染成结论卡的那一份——一处装配，三处同源。
@@ -473,60 +393,4 @@ fn finish_ok(
         );
     }
     result
-}
-
-/// 成员执行时的进度上报：把「我正在执行 X」写成一句话落 `team_tasks.progress`。
-///
-/// # 为什么只落库、不再注入对话流
-///
-/// 旧实现还把这句话作为一条公开消息推进队长的 run（`kind = team_progress`）。那样做的
-/// 后果是**对话流被进度刷屏**：一轮实现动辄十几个工具，实测一次委派在界面上留下七八张
-/// `[团队进度]` 卡片，而里面没有一条是结论。现在委派是一段完整的等待（`team_delegate_task`
-/// 阻塞到这批结束），「在干什么」由委派卡片自己的三层展开回答：它读的是服务端投影的
-/// 工具流水，比一句话准，也不会在对话流里留垃圾。
-///
-/// 这一列仍然有价值：名册条（`GET /api/sessions/:id/agents`）与任务面板据此显示
-/// 「多久没动静」，那是在**模型上下文之外**的读数，不占 token。
-///
-/// # 三条边界
-///
-/// - **只有成员子会话上报**：队长自己的工具轮不该把自己的工具名当成「成员进度」。
-/// - **只报工具名**：参数里可能是整段文件内容或命令行，逐条外发会把这一列撑成日志。
-/// - **每 3 秒最多一条**：一轮任务几十个工具轮，不限频就是在给自己刷屏。
-fn report_member_progress(state: &crate::state::AppState, sink: &crate::runs::RunSink, tool: &str) {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-
-    static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
-
-    let member_session = sink.session_id();
-    let Ok(Some(member)) = state.db.get_session(&member_session) else {
-        return;
-    };
-    // 不是成员子会话（`parent_session_id` 为空）就完全不上报：队长自己的工具轮
-    // 不该把自己的工具名当成「成员进度」。
-    if member.parent_session_id.is_none() {
-        return;
-    }
-    // 只对「正在执行的任务」上报：任务已被回报/取消时，任务行不在活跃态，
-    // 继续写进度会让界面显示「已完成但还在跑 cargo test」。
-    let Ok(Some(task)) = state.db.team_task_of_run(sink.run_id()) else {
-        return;
-    };
-    let text = format!("`{}` · 正在执行 {}", member.title, tool);
-    {
-        let mut guard = match LAST.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        if let Some((last_run, at)) = guard.as_ref() {
-            if last_run == sink.run_id() && at.elapsed() < Duration::from_secs(3) {
-                return;
-            }
-        }
-        *guard = Some((sink.run_id().to_string(), Instant::now()));
-    }
-    if let Err(e) = state.db.set_team_task_progress(&task.id, &text) {
-        tracing::warn!(task = %task.id, "写入成员进度失败: {e:#}");
-    }
 }

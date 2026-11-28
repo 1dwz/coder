@@ -7,12 +7,12 @@ import type { LlmModel, Settings, SettingsPatch } from '@/api/types'
  * ① 导航项；② 内容区标题与一句话说明；③ 搜索匹配。
  * 散在 JSX 里必然出现「搜得到但点进去没有说明」这类不一致。
  *
- * 设置是覆盖式大弹窗，**七个分区**：`general` / `role` / `models` / `extensions` /
+ * 设置是覆盖式大弹窗，**六个分区**：`general` / `models` / `extensions` /
  * `integrations` / `runtime` / `preview`。只读清单归 `preview`（看），能改的按
- * 「改什么」归其余六个（改）——用户找「改什么」时不必先分辨哪个入口是只读的。
+ * 「改什么」归其余五个（改）——用户找「改什么」时不必先分辨哪个入口是只读的。
  */
 
-export const SETTINGS_TABS = ['general', 'role', 'models', 'extensions', 'integrations', 'runtime', 'preview'] as const
+export const SETTINGS_TABS = ['general', 'models', 'extensions', 'integrations', 'runtime', 'preview'] as const
 
 export type SettingsTab = (typeof SETTINGS_TABS)[number]
 
@@ -62,16 +62,6 @@ export const SETTINGS_TAB_INFO: readonly SettingsTabInfo[] = [
       '跨会话 cross-session cross session 唤醒 wake 收件 发件',
   },
   {
-    key: 'role',
-    ico: '☰',
-    label: '角色',
-    desc: '主代理是谁：默认 Worker 直接执行，Orchestrator 负责拆解与验收；其余内置专家成员仅可由编排者委派。',
-    keywords:
-      'role 角色 agent agents orchestration 编排 worker orchestrator 验收 acceptance ' +
-      'planner debugger security-auditor doc-writer release-engineer 专家 expert ' +
-      '外部子代理 人格 persona 身份 identity 模式 mode when-use agent-option 工具 tools 白名单',
-  },
-  {
     key: 'models',
     ico: '✦',
     label: '模型',
@@ -111,7 +101,7 @@ export const SETTINGS_TAB_INFO: readonly SettingsTabInfo[] = [
     ico: '◉',
     label: '预览',
     desc: '主 agent 的 system 全文（与真实运行同源）与当前可用的工具清单。',
-    keywords: 'preview 预览 系统提示词 system prompt 工具 tools 清单 catalog 只读 角色 role',
+    keywords: 'preview 预览 系统提示词 system prompt 工具 tools 清单 catalog 只读 身份 identity',
   },
 ] as const
 
@@ -122,16 +112,11 @@ function isSettingsTab(v: string): v is SettingsTab {
 /**
  * 别名表：`/settings/<tab>` 的 key → 合法分区。
  *
- * `1.0` 只认当前六个分区的 key 本身；此外保留「角色」的三种自然说法
- * （`preset` / `presets` / `persona`），它们是用户能猜到的同义词而不是历史残留。
- * 未知 key 一律落 `general`，不白屏。
+ * 只认当前六个分区的 key 本身；任何已删除的旧分区都会被
+ * `parseSettingsTab` 的兜底统一送回 `general`，老书签不白屏。
  */
 export const TAB_ALIAS: Readonly<Record<string, SettingsTab>> = {
   general: 'general',
-  role: 'role',
-  preset: 'role',
-  presets: 'role',
-  persona: 'role',
   models: 'models',
   extensions: 'extensions',
   integrations: 'integrations',

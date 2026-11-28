@@ -323,24 +323,6 @@ impl Db {
         Ok(rows.next().transpose()?)
     }
 
-    /// 把一个会话标成团队会话（队长）或成员子会话。
-    ///
-    ///
-    /// 两列一起写：它们描述同一件事——「这个会话在哪个团队里扮什么角色」。
-    /// 成员子会话：`parent` = 队长会话 id、`team` = 团队 id；队长会话：`parent = None`。
-    pub fn set_session_team(
-        &self,
-        id: &str,
-        parent: Option<&str>,
-        team: Option<&str>,
-    ) -> anyhow::Result<()> {
-        self.lock()?.execute(
-            "UPDATE sessions SET parent_session_id=?2, team_id=?3 WHERE id=?1",
-            rusqlite::params![id, parent, team],
-        )?;
-        Ok(())
-    }
-
     /// 删除会话（含级联清理）。
     ///
     /// 级联顺序：run_inputs → run_queue → run_events → runs → messages → compactions → sessions。
@@ -588,8 +570,8 @@ impl Db {
 
     /// 会话列表（含每个会话最新一条 run 的摘要），按 `updated_at` 倒序。
     ///
-    /// **不含成员子会话**（`parent_session_id IS NULL`）：它们是团队会话的内部执行记录，
-    /// 混进侧尾会让一个团队任务凭空多出 N 行。成员子会话由 `list_member_sessions` 按队长取。
+    /// **只列用户可见会话**（`parent_session_id IS NULL`）。已移除的编排功能留下的成员子会话
+    /// 仍留在历史库中，但不能重新出现在侧栏；它们没有入口可访问。
     pub fn list_sessions_with_runs(&self) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
         let conn = self.lock()?;
         let sql = format!(
@@ -621,21 +603,6 @@ impl Db {
             };
             Ok((s, brief))
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// 某个队长会话下的全部成员子会话（按创建顺序）。
-    /// 某编排者会话下的成员子会话（按创建顺序）。
-    ///
-    /// 判据**只有** `parent_session_id`：成员 id 存在 `title` 里，编排标记存不存都与
-    /// 「它是一条成员子会话」无关。混进 `team_id` 会让任何一条只写父列的路径让成员
-    /// 从名册里消失（2026-11-28 真机实测：委派照常进行，名册条与任务面板空白）。
-    pub fn list_member_sessions(&self, parent: &str) -> anyhow::Result<Vec<Session>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions WHERE parent_session_id=?1 ORDER BY created_at, id"
-        ))?;
-        let rows = stmt.query_map([parent], row_to_session)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }

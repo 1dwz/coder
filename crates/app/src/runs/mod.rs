@@ -534,22 +534,6 @@ impl RunSink {
         &self.run_id
     }
 
-    /// 本 run 所属的会话 id（成员进度上报据此判「这是不是成员子会话」）。
-    ///
-    /// 读库失败不能叫「不是成员」——那会让进度静默不上报。这里退化成空串并告警：
-    /// 空串在 `get_session` 里查不到，调用方（进度上报）会直接返回，行为与「不是成员」
-    /// 相同但**日志里有原因**。
-    pub fn session_id(&self) -> String {
-        match self.db.get_run(&self.run_id) {
-            Ok(Some(r)) => r.session_id,
-            Ok(None) => String::new(),
-            Err(e) => {
-                tracing::warn!(run = %self.run_id, "读 run 所属会话失败: {e:#}");
-                String::new()
-            }
-        }
-    }
-
     /// 本 run 已执行多少秒（目标计费用）。
     ///
     /// 不叫「用时」而叫「已执行」：它从活跃 entry 注册起算，含排队与等待重试的时间；

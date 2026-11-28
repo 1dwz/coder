@@ -116,11 +116,6 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         );
     }
 
-    // 外部子代理示例：只在缺失时写，不覆盖用户修改。内置角色本身是代码常量，不落盘。
-    if let Err(e) = crate::roles::seed_example() {
-        tracing::warn!("创建外部子代理示例失败（不影响运行）: {e:#}");
-    }
-
     // 宿主自带规则释放到 `<数据目录>/rules/`：`coder-*` **每次启动整份覆盖**（与上面两条预设
     // 播种相反——它们是宿主发布的提示词内容，按旧说明书干活比覆盖用户标注贵得多）。
     // 不带 `coder-` 前缀的文件宿主永不写、永不删。失败只告警，不阻塞启动。
@@ -219,12 +214,7 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
 /// 必须在 `bootstrap()` **之后**调用：恢复要读写 `runs` 表，而建表在 bootstrap 里。
 pub(crate) async fn recover_after_restart(state: SharedState) {
     // 主 run：必须用 spawn_run 重新调度（不能用裸 tokio::spawn，否则 runs.status 永停 running）。
-    // 成员子会话的 run 由这里收成 interrupted 释放车道，**任务本身不丢**。
     recover_runs(state.clone()).await;
-    // 团队任务：`running` 的就地续跑（同一个成员子会话、接着做）、`queued` 的重新拉起。
-    // 必须在 recover_runs 之后：拉起成员 run 要用 spawn_run 回调，
-    // 而 recover_runs 已把旧成员 run 收成 interrupted，车道这时才是空的。
-    crate::team::runtime::recover_after_restart(&state);
     // 目标：被中断的那一轮已在上面重新排队；这里补的是「上一轮已正常结束、进程随即重启」
     // 的 active 目标。`continue_if_idle` 会为已有活跃/排队任务的会话让位。
     crate::goal::stop::resume_active_goals(&state);
@@ -337,21 +327,6 @@ async fn maintenance_round(state: &SharedState) {
     let stale = state.runs.prune_stale_entries();
     if stale > 0 {
         tracing::warn!("周期维护：回收孤儿活跃 entry {stale} 个");
-    }
-    // **团队排队任务自愈**：委派尾部 / 成员收尾 / 取消是唯三推进车道的触发点，
-    // 「建行成功但启动没发生」那条路径没有任何人会去补——任务会永久停在 queued，
-    // 用户看到「派了任务没反应」（2026-11-28 实机抓到：建行 12 分钟后另一条任务被取消
-    // 才偶然推进）。维护轮是唯一按时间推进的地方，所以把它接进来。
-    //
-    // 逐项独立成败在 `heal_queued_tasks` 内部完成（它不用 `?`，失败只计数 + warn），
-    // 因此这里即使出错也只影响这一项，不会让本轮的回收步骤整轮中止。
-    let (healed, heal_failed) = crate::team::runtime::heal_queued_tasks(state);
-    if healed > 0 || heal_failed > 0 {
-        tracing::warn!(
-            started = healed,
-            failed = heal_failed,
-            "周期维护：团队排队任务自愈有动作（正常路径不该有排队残留）"
-        );
     }
     // 恢复/停止标记的兜底清扫：正常路径由 `finish_run` 在同一终态事务里删掉，
     // 这里覆盖「request_cancel 与终态落库并发」的极小窗口与历史残留。

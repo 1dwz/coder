@@ -20,24 +20,7 @@ pub(in crate::routes) async fn create_session(
     }
     match state.db.create_session(&cwd) {
         // 目录刚在校验里确认过，因此这里是 `true`——用同一构造函数保证载荷同形。
-        // 新会话立刻绑定「建会话这一刻」的全局默认角色：之后在设置页改默认值只影响
-        // **以后**的新会话；还没开口的会话仍可切换（写的是本条绑定）。
-        Ok(s) => {
-            let agent = match crate::session_presets::bind_new_session(&state.db, &s.id) {
-                Ok(()) => {
-                    if let Err(e) = crate::team::runtime::sync_role_binding(&state.db, &s.id) {
-                        tracing::warn!(session = %s.id, "新建会话时派生编排标记失败: {e:#}");
-                    }
-                    crate::session_presets::effective(&state.db, &s.id)
-                }
-                Err(e) => {
-                    tracing::warn!(session = %s.id, "新建会话时绑定角色失败（按全局默认显示）: {e:#}");
-                    None
-                }
-            };
-            let agent = agent.unwrap_or_else(|| crate::roles::selected_id(&state.db));
-            Json(session_dto(&s, true, None, Some(&agent), false)).into_response()
-        }
+        Ok(s) => Json(session_dto(&s, true, None)).into_response(),
         Err(e) => server_err(e),
     }
 }
@@ -85,8 +68,6 @@ pub(in crate::routes) async fn list_sessions(
                     let model = session_models.get(&s.id);
                     let queued = queued_counts.get(&s.id).copied().unwrap_or(0);
                     let exists = dirs.get(&s.cwd);
-                    let agent = crate::session_presets::effective(&state.db, &s.id);
-                    let locked = locked_of(&state.db, &s.id);
                     serde_json::json!({
                         "id": s.id,
                         "cwd": s.cwd,
@@ -95,8 +76,6 @@ pub(in crate::routes) async fn list_sessions(
                         "created_at": s.created_at,
                         "updated_at": s.updated_at,
                         "model": model,
-                        "agent": agent,
-                        "role_locked": locked,
                         "active_run": brief,
                         "queued": queued,
                     })
@@ -131,16 +110,7 @@ pub(in crate::routes) async fn get_session_dto(
             // 任何「先查单会话再显示模型」的消费者（含本次顶栏选择器的探针）都会
             // 读到空值，且 N 无报错。
             let model = crate::session_models::get(&state.db, &s.id);
-            let agent = crate::session_presets::effective(&state.db, &s.id);
-            let locked = crate::session_presets::is_locked(&state.db, &s.id).unwrap_or(false);
-            Json(session_dto(
-                &s,
-                exists,
-                model.as_deref(),
-                agent.as_deref(),
-                locked,
-            ))
-            .into_response()
+            Json(session_dto(&s, exists, model.as_deref())).into_response()
         }
         Ok(None) => session_not_found(),
         Err(e) => server_err(e),
@@ -157,13 +127,10 @@ pub(in crate::routes) async fn get_session_dto(
 /// **必须与 `list_sessions` 的字段集合一致**——同一个会话在两个端点上形状不同时，
 /// 消费者会在一处读到值、另一处读到 undefined，而两边都不报错。
 ///
-/// `agent`：会话绑定的角色 id；`role_locked`：已开始、不可再换。
 pub(super) fn session_dto(
     s: &crate::db::Session,
     cwd_exists: bool,
     model: Option<&str>,
-    agent: Option<&str>,
-    role_locked: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "id": s.id,
@@ -173,24 +140,7 @@ pub(super) fn session_dto(
         "created_at": s.created_at,
         "updated_at": s.updated_at,
         "model": model,
-        "agent": agent,
-        "role_locked": role_locked,
     })
-}
-
-/// 会话角色是否已锁定（列表用）。
-///
-/// 读库失败时**不编造**：`false` 会让锁住的会话看起来可切（用户点了才吃到 409），
-/// `true` 会让所有会话都切不动。两边都错，所以只能当「未知」——前端拿不到锁定态时
-/// 仍以后端 409 为最终判据（它才是那个真正拒绝切换的地方）。
-fn locked_of(db: &crate::db::Db, session_id: &str) -> Option<bool> {
-    match crate::session_presets::is_locked(db, session_id) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            tracing::warn!(session = %session_id, "读取会话角色锁定状态失败: {e:#}");
-            None
-        }
-    }
 }
 
 /// 工作区目录存在性缓存（键为归一路径）。
@@ -373,13 +323,10 @@ pub(in crate::routes) async fn delete_session(
     match state.db.delete_session(&id) {
         Ok(()) => {
             // 置顶按工作区（cwd）保存，不随会话删除而变——无需清理。
-            // 同步剔除会话级模型选择与角色绑定的残留。失败只告警：主删除已成功，
+            // 同步剔除会话级模型选择的残留。失败只告警：主删除已成功，
             // 残留行只是脏数据，不该把整个删除请求判为失败。
             if let Err(e) = crate::session_models::remove(&state.db, &id) {
                 tracing::warn!(session = %id, "会话已删除，但会话级模型残留剔除失败: {e:#}");
-            }
-            if let Err(e) = crate::session_presets::remove(&state.db, &id) {
-                tracing::warn!(session = %id, "会话已删除，但会话级角色绑定残留剔除失败: {e:#}");
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -510,7 +457,17 @@ fn pending_run_inputs_json(state: &SharedState, session_id: &str) -> Vec<serde_j
         .collect()
 }
 
-/// 会话 token 汇总：合计 + 缓存命中率 + 上下文窗口。
+/// 会话 token 汇总：**合计（主会话 + 成员子会话）**、缓存命中率与上下文窗口。
+///
+/// # 两条口径不要混
+///
+/// - `prompt_tokens` / `completion_tokens` / `prompt_tokens_billed` / `cache_read_tokens` /
+///   `cache_write_tokens` 是**合计**（主会话 + 全部成员子会话），底栏「↑输入 ↓输出」用它；
+///   `main` / `children` 是同形的分项，供 hover 明细。实收是**求和之后**才算一次
+///   （`prompt - cache_read - cache_write` 截零），不是各会话各自截零再相加。
+/// - `current_prompt_tokens` / `context_window` 是**单会话口径（只算主会话）**，
+///   **不可相加**：每条会话有自己独立的上下文窗口，把几个会话的最新输入加起来
+///   不对应任何真实窗口，分母 `context_window` 也没有对应的「合并窗口」。
 ///
 /// 缓存命中率 = 缓存读 / 全部输入（缓存读 + 实收 + 缓存写），以**千分比整数**返回，
 /// 避免浮点误差；分母为 0 时返回 0（无输入 → 无命中率可言）。
@@ -529,7 +486,6 @@ pub(in crate::routes) async fn session_tokens(
     let current_prompt = state.db.last_prompt_tokens(&id);
     match (main, current_prompt) {
         (Ok(main), Ok(current_prompt)) => {
-            let (p0, c0, b0, r0, w0) = main;
             // `current_prompt` 读失败走上面的 `Err` 分支：它会被前端渲染成
             // 「上下文占用 N / M」——压成 0 就是一句**假读数**（用户会以为上下文是空的，
             // 从而判断「还能塞很多」）。同一响应里的另两个读数读失败都是报错，
@@ -539,7 +495,7 @@ pub(in crate::routes) async fn session_tokens(
             let context_window = crate::settings::active_model_for_session(&state.db, Some(&id))
                 .map(|m| m.context_window)
                 .unwrap_or(0);
-            let (prompt, completion, billed, cache_read, cache_write) = (p0, c0, b0, r0, w0);
+            let (prompt, completion, billed, cache_read, cache_write) = main;
             let input_total = cache_read + billed + cache_write;
             let hit_permille = if input_total > 0 {
                 cache_read * 1000 / input_total
@@ -557,13 +513,13 @@ pub(in crate::routes) async fn session_tokens(
                 "context_window": context_window,
                 // 缓存命中率（千分比整数，如 875 = 87.5%）
                 "cache_hit_permille": hit_permille,
-                // 主会话明细（与前四个顶层字段同值；保留它是因为底栏按它取值）
+                // 主会话明细（与顶层字段同值；保留它是因为底栏按它取值）
                 "main": {
-                    "prompt_tokens": p0,
-                    "completion_tokens": c0,
-                    "prompt_tokens_billed": b0,
-                    "cache_read_tokens": r0,
-                    "cache_write_tokens": w0,
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion,
+                    "prompt_tokens_billed": billed,
+                    "cache_read_tokens": cache_read,
+                    "cache_write_tokens": cache_write,
                 },
             }))
             .into_response()

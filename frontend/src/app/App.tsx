@@ -6,9 +6,9 @@ import { titleWithBadge } from '@/app/notify'
 import { navigate, parseRoute, subscribeRoute, type Route } from '@/app/routes'
 import { useAudioUnlock } from '@/app/useAudioUnlock'
 import { useMediaQuery } from '@/app/useMediaQuery'
+import { TokenStats } from '@/app/TokenStats'
 import { Composer } from '@/features/composer/Composer'
 import { GoalBar } from '@/features/goal/GoalBar'
-import { TeamBar } from '@/features/team/TeamBar'
 import { NoticeHost } from '@/features/panels/NoticeHost'
 import { Panels } from '@/features/panels/Panels'
 import { TokenGate } from '@/features/panels/TokenGate'
@@ -23,11 +23,10 @@ import { useRunEndWatch } from '@/live/runWatch'
 import { useAuthGate } from '@/state/auth'
 import { useConnectionBridge, useConnectionStore } from '@/state/connection'
 import { useForegroundResync } from '@/state/resync'
-import { useSessionTokens, useSessions } from '@/state/query'
+import { useSessions } from '@/state/query'
 import { useUi } from '@/state/ui'
 import { useUnseen } from '@/state/unseen'
 import { isForeground, watchActivation } from '@/state/visibility'
-import { fmtContextPercent, fmtContextUsage, fmtPermille, fmtToken } from '@/text/format'
 import { isImeComposing } from '@/text/keyboard'
 import { Badge, Bar, Button, Row } from '@/ui'
 
@@ -405,46 +404,6 @@ export function App() {
 }
 
 /**
- * 底栏 token 统计（输入 / 输出 / 缓存命中率）。
- *
- * 三条口径（写错任何一条都会让读数变成谎话）：
- *
- * 1. **顶层 `prompt_tokens` / `completion_tokens` 就是本会话的合计**，直接用它们；
- *    不要再与 `main` 相加——那是同一组数的副本，加了会显示成两倍。
- * 2. `cache_hit_permille` 是**千分比整数**（875 = 87.5%），必须经 `fmtPermille`
- *    换算，否则显示 `875%`。
- * 3. 读不到数据时**什么都不显示**，不显示 `0` / `0k`。`0` 会被读成
- *    「这个会话没花过 token」，而事实是「还没读到」——7x24 标准里
- *    「读不到 ≠ 0」的同一条道理。
- */
-function TokenStats({ sessionId }: { sessionId: string }) {
-  const { data } = useSessionTokens(sessionId)
-  if (!data) return null
-  // 上下文占用：窗口未知（0）时整段不渲染（只显示 `100/` 会让人去猜分母）
-  const ctxUsage = fmtContextUsage(data.current_prompt_tokens, data.context_window)
-  const ctxPct = fmtContextPercent(data.current_prompt_tokens, data.context_window)
-  return (
-    <span
-      className="app__mono app__tokens"
-      title={
-        `输入 ${data.prompt_tokens} / 输出 ${data.completion_tokens}\n` +
-        `缓存命中率 ${fmtPermille(data.cache_hit_permille)}（命中 ${data.cache_read_tokens}，` +
-        `实收 ${data.prompt_tokens_billed}，新写 ${data.cache_write_tokens}）\n` +
-        (ctxUsage
-          ? `上下文占用 ${data.current_prompt_tokens} / ${data.context_window}（${ctxPct}）`
-          : '上下文占用：当前模型未配置窗口大小')
-      }
-    >
-      ↑{fmtToken(data.prompt_tokens)} ↓{fmtToken(data.completion_tokens)}
-      {/* 上下文占用：`100/200k` + 百分比。两项都来自同一个窗口（按会话解析的
-          当前生效模型），所以分母与百分比必然自洽。 */}
-      {ctxUsage ? ` · 上下文 ${ctxUsage} (${ctxPct})` : ''}
-      {data.cache_hit_permille > 0 ? ` · 缓存 ${fmtPermille(data.cache_hit_permille)}` : ''}
-    </span>
-  )
-}
-
-/**
  * 一条会话的全部面板：正文 + 提示条 + 输入区。
  *
  * **它是一个独立组件而不是内联 Fragment**，唯一理由是 key 的归属：
@@ -482,8 +441,6 @@ function SessionPane({
       {route.view === 'settings' ? null : <NoticeHost />}
       {/* 目标条紧贴输入区上方：它回答「我接下来还会自动干活吗」。无目标时不占高度。 */}
       {route.view === 'settings' ? null : <GoalBar sessionId={sessionId} />}
-      {/* 团队名册条：同样紧贴输入区上方，回答「谁在忙、谁空闲」。非团队会话不占高度。 */}
-      {route.view === 'settings' ? null : <TeamBar sessionId={sessionId} />}
       {session ? <Composer sessionId={sessionId} cwd={session.cwd} /> : null}
     </>
   )

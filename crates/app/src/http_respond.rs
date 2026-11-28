@@ -28,14 +28,6 @@ pub(crate) fn bad_request(message: impl Into<String>) -> Response {
     error_response(StatusCode::BAD_REQUEST, message.into())
 }
 
-/// 404 + 自定义文案（「某个非会话资源不存在」）。
-///
-/// 与 [`session_not_found`] 分开：那条的文案是固定的「会话不存在」，而这里的资源
-/// 可能是预设、文件、任务——把它们的名字写进文案，用户才知道到底哪个不见了。
-pub(crate) fn not_found(message: impl Into<String>) -> Response {
-    error_response(StatusCode::NOT_FOUND, message.into())
-}
-
 /// 内部错误的统一出口：**详情只进日志，不回客户端**。
 ///
 /// 原始 `e.to_string()` 可能带 DB 路径、锁状态（"数据库连接锁已中毒"）、SQL 片段等

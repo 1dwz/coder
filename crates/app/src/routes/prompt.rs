@@ -70,17 +70,8 @@ pub(super) async fn main_prompt(
         &touched,
     )
     .await;
-    // 角色来源：`null` = 内置默认；否则是生效的那个文件（`.coder/system.md` 优先于 `.pi/system.md`）。
-    // 两个候选同时存在时只说「用了哪个」不够——用户会先怀疑自己的文件没被读到。
-    // 角色来源：空串 = 内置默认；否则是生效的那份正文的载体。
-    // 项目文件给相对路径（`.coder/system.md` 优先于 `.pi/system.md`），角色预设给
-    // `Models/<id>/system.md`——两者的区别对用户有意义：前者随工作区变，后者是全局选中的那个。
-    let role_source = crate::identity::role_source(
-        &state.db,
-        &cwd,
-        (!session_id.is_empty()).then_some(session_id),
-    )
-    .label();
+    // 角色来源：`.coder/system.md` / `.pi/system.md`，或内置 Worker。
+    let role_source = crate::identity::role_source(&cwd).label();
     Json(serde_json::json!({
         "system": system,
         "context": context,

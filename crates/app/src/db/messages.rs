@@ -4,18 +4,6 @@
 
 use super::*;
 
-use std::collections::HashMap;
-
-/// 一条工具结果行里**给详情卡看**的两段原文。
-///
-/// 与 [`Message`] 分开：详情端点只按 `call_id` 取参数与结果，没必要把整行
-/// （图片、reasoning、token 用量）搬进响应。字段保留原文，截断属于端点层。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolResultText {
-    pub args: Option<String>,
-    pub result: Option<String>,
-}
-
 impl Db {
     /// 插入一条消息，返回落库后的完整行。
     ///
@@ -178,55 +166,6 @@ impl Db {
         ))?;
         let rows = stmt.query_map([session_id], row_to_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// 按 `tool_call_id` 取成员会话里的工具参数与结果。
-    ///
-    /// 这是委派卡片「按需详情」的读取入口：摘要流水（`ToolCallBrief`）每次轮询都很小，
-    /// 用户点开某位成员时才按这批 `call_id` 取原文。匹配键必须用 `call_id` 而不是顺序：
-    /// 一个成员会话会承接多条任务，顺序对齐会把上一次调用的结果贴到这一次上。
-    ///
-    /// 同一 `call_id` 出现多行时取**最后一行**（成员会话内正常不会重复；重复时后写入的
-    /// 才是当前状态）。没带 `call_id` 的旧消息不参与。
-    pub fn tool_results_by_call_ids(
-        &self,
-        session_id: &str,
-        call_ids: &[String],
-    ) -> anyhow::Result<HashMap<String, ToolResultText>> {
-        if call_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let conn = self.lock()?;
-        let placeholders = (0..call_ids.len())
-            .map(|i| format!("?{}", i + 2))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT tool_call_id, tool_args, tool_result FROM messages \
-             WHERE session_id=?1 AND role='tool' AND tool_call_id IN ({placeholders}) \
-             ORDER BY COALESCE(surface_seq, id), id"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(call_ids.len() + 1);
-        params.push(&session_id);
-        for id in call_ids {
-            params.push(id);
-        }
-        let rows = stmt.query_map(params.as_slice(), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                ToolResultText {
-                    args: r.get(1)?,
-                    result: r.get(2)?,
-                },
-            ))
-        })?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (call_id, text) = row?;
-            out.insert(call_id, text);
-        }
-        Ok(out)
     }
 
     /// 会话消息（可按需包含/排除被压缩取代的行）。

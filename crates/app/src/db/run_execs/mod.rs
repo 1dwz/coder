@@ -15,11 +15,7 @@
 //! `detail` 只存命令的**前缀**（[`MAX_DETAIL_CHARS`]）：它的作用是人读「跑的是什么」，
 //! 不是复现命令。整段命令行可能有几 KB（内联脚本），存进去等于给表引入无界字段。
 //!
-//! # 交付范围的聚合（编排模式）
-//!
-//! 与 [`crate::db::FileEdit`] 同一条口径：本 run 自己的行 + 本会话全部成员子会话里
-//! `created_at` 不早于本 run 创建时刻的行。成员在另一个会话的另一个 run 里干活，
-//! 它的验证对队长的交付同样算数——否则队长一交付就被判「没跑过」。
+//! 交付范围只认**本 run** 自己的行；会话里别的 run 的执行记录不属于本次交付。
 //!
 //! # 有界性
 //!
@@ -64,17 +60,12 @@ impl Db {
     /// 一次交付（`run_id`）范围内的成功执行条数。
     ///
     /// 范围与 `Db::file_edits_for_delivery` **逐字同口径**（两处必须一起改）：
-    /// ①本 run 自己的行 + ②本会话全部成员子会话里、`created_at` 不早于本 run 创建时刻的行。
-    /// 本 run 不存在时子查询为 `NULL`，②恒不匹配——宁可少算，也不把上一件任务的验证
-    /// 算进这次的交付。
-    pub fn exec_count_for_delivery(&self, session_id: &str, run_id: &str) -> anyhow::Result<i64> {
+    /// 只认本 run 自己的行，别的 run 的执行记录不算本次交付的验证证据。
+    pub fn exec_count_for_delivery(&self, _session_id: &str, run_id: &str) -> anyhow::Result<i64> {
         let conn = self.lock()?;
         let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM run_execs
-              WHERE run_id = ?2
-                 OR (session_id IN (SELECT id FROM sessions WHERE parent_session_id = ?1)
-                     AND created_at >= (SELECT created_at FROM runs WHERE id = ?2))",
-            rusqlite::params![session_id, run_id],
+            "SELECT COUNT(*) FROM run_execs WHERE run_id = ?1",
+            [run_id],
             |r| r.get(0),
         )?;
         Ok(n)

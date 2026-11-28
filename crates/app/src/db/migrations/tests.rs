@@ -94,7 +94,7 @@ fn 迁移保留全部数据并打到新版本() {
 /// 或「一升级就满屏重复结论」——两者都不会有任何报错。
 ///
 /// 反向对照：把 `v10_orchestration_visibility` 里的 `add_column_if_missing` 删掉一条 →
-/// 「新列存在」断言红（`row_to_team_task` 会直接 `no such column`）。
+/// 「新列存在」断言红（查询会直接 `no such column`）。
 #[test]
 fn 迁移到v10保留团队任务且新列取默认值() {
     let dir = std::env::temp_dir().join("coder-test-migrate-v10-tasks");
@@ -131,14 +131,19 @@ fn 迁移到v10保留团队任务且新列取默认值() {
     }
     let db = Db::open(&dir).unwrap();
     assert_eq!(user_version(&dir), SCHEMA_VERSION, "迁移后必须到达当前版本");
-    let t = db.get_team_task(task_id).unwrap().expect("老任务必须还在");
-    assert_eq!(t.result.as_deref(), Some("做完了"), "结论一条都不能少");
-    assert_eq!(
-        t.delivered_at, None,
-        "老任务必须算「未投递」，不能凭空变成已读"
-    );
-    assert_eq!(t.progress, None, "老任务没有进度摘要");
-    assert_eq!(t.progress_at, None);
+    let row: (String, Option<String>, Option<String>, Option<String>) = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT result, delivered_at, progress, progress_at FROM team_tasks WHERE id=?1",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("老任务必须还在");
+    assert_eq!(row.0, "做完了", "结论一条都不能少");
+    assert_eq!(row.1, None, "老任务必须算「未投递」，不能凭空变成已读");
+    assert_eq!(row.2, None, "老任务没有进度摘要");
+    assert_eq!(row.3, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

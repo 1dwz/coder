@@ -1,4 +1,4 @@
-//! 路由表：70 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：65 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -136,17 +136,6 @@ pub fn router() -> Router<SharedState> {
         .route("/api/file", get(preview_file))
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
-        // 角色：内置角色与 `<数据目录>/Agents/*.md` 外部子代理。
-        // 放在 /api/prompt 之前（路径顺序）：这条回答「有哪几个可选」，
-        // `/api/prompt` 回答「具体发了些什么」。
-        .route("/api/agents", get(agents::list_agents))
-        .route("/api/agents/select", post(agents::select_agent))
-        .route("/api/agents/:id/body", get(agents::agent_body))
-        .route("/api/sessions/:id/agents", get(agents::session_agents))
-        .route(
-            "/api/sessions/:id/team-tasks/:task_id/tools",
-            get(agents::team_task_tool_details),
-        )
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/api/dirs", get(list_dirs))

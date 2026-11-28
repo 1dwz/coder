@@ -229,9 +229,8 @@ t('③ 所有可点控件的高度 ≥ 24px（实测修前有 17 个低于它）
     ['.f-set__switch', FEATURES],
     ['.f-set__nav-suggest', FEATURES],
     /*
-      工具栏里的两个选择器（角色 / 会话模型）在 2026-11 之前是**原生 `<select>`**，
-      实测只有 **19px** 高——它们不在上面任何一条规则的覆盖范围内，于是这条门禁一直是绿的。
-      而那正是整条工具栏里唯一低于 24px 的可点目标，且它会置灰（会话开始后角色就锁了），
+      工具栏里的会话模型选择器在 2026-11 之前是**原生 `<select>`**，实测只有 **19px** 高
+      ——它不在上面任何一条规则的覆盖范围内，于是这条门禁一直是绿的。
       置灰后第一次点击不生效（实测 Playwright 报 `element is not enabled`）。
 
       现在它们与 `.u-btn--sm` 共用同一个触发按钮类，所以断言「那个类真的带 min-height」
@@ -408,7 +407,7 @@ t('⑦ 导航图标只用普通符号字形，不用 emoji（U+1F300+）', () =>
    * 判据：注册表里每个 `ico` 的码点都必须 < 0x1F000。
    */
   const icons = [...MODEL.matchAll(/ico:\s*'([^']+)'/g)].map((m) => m[1])
-  assert.ok(icons.length === 7, `应解析到 7 个图标，实际 ${icons.length}（判据已失联）`)
+  assert.ok(icons.length === 6, `应解析到 6 个图标，实际 ${icons.length}（判据已失联）`)
   const bad = icons.filter((c) => [...c].some((ch) => (ch.codePointAt(0) ?? 0) >= 0x1f000))
   assert.deepEqual(
     bad,

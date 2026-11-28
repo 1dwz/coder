@@ -274,7 +274,9 @@ fn token读数读失败不得压成零() {
         !seg.contains("unwrap_or(0)"),
         "`current_prompt_tokens` 读失败被压成 0——前端会渲染成「上下文是空的」:\n{seg}"
     );
-    // 它必须作为 match 的一个臂参与（与 `message_token_totals` 同等对待），而不是被就地降级。
+    // 它必须作为 match 的一个臂参与（与合计查询同等对待），而不是被就地降级。
+    //
+    // 两个读数仍在**同一个 match** 里，谁失败都报错。
     assert!(
         src.contains("(Ok(main), Ok(current_prompt))"),
         "两个读数必须同进 match，谁失败都报错"

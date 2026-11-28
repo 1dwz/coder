@@ -118,16 +118,6 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "update_goal" => Some(crate::goal::tool::UPDATE_GOAL_TOOL_NAME),
         "get_goal" => Some(crate::goal::tool::GET_GOAL_TOOL_NAME),
 
-        // 编排工具：**必须在这里登记**。`append_team_defs` 会把它们下发给编排者/成员，
-        // 漏一行就落到「未知工具」——工具清单里明明列着 `team_delegate_task`，
-        // 模型一调却报不存在（2026-11-28 真机实测：Orchestrator 六次调用全部失败，
-        // 只能自己实现，委派与独立验收整条链失效）。护栏：`条件性追加的内置工具都能被容错表认出来`。
-        "team_delegate_task" => Some(crate::team::tool::DELEGATE),
-        "team_get_task" => Some(crate::team::tool::GET_TASK),
-        "team_cancel_task" => Some(crate::team::tool::CANCEL),
-        "team_list_members" => Some(crate::team::tool::LIST_MEMBERS),
-        "team_report" => Some(crate::team::tool::REPORT),
-
         _ => None,
     }
 }
@@ -213,10 +203,6 @@ mod tests {
             description: String::new(),
             parameters: serde_json::json!({}),
         });
-        // 编排工具：编排者 5 个 + 成员 `team_report`。它们由 `append_team_defs` 条件性
-        // 追加（依赖会话角色），所以上面那两个清单逼不出来——必须在这里显式并入。
-        defs.extend(crate::team::tool::leader_tool_defs());
-        defs.push(crate::team::tool::report_tool_def());
         // 只检查**内置**工具：外部工具走 MCP / 插件的命名空间路由，本就不该进这张表。
         for d in defs.iter().filter(|d| !d.name.contains("__")) {
             let resolved = resolve_builtin_tool(&d.name);

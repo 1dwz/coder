@@ -12,7 +12,6 @@ import { useRunActions, usePasteActions } from '@/state/actions'
 import { canApplyPolish, validatePolishInput } from '@/features/composer/polishModel'
 import { useNotice } from '@/state/notify'
 import { QueueBar } from '@/features/composer/QueueBar'
-import { RoleSwitcher } from '@/features/composer/RoleSwitcher'
 import {
   begin as compactBegin,
   compactNoteText,
@@ -620,21 +619,8 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
             ＋
           </Button>
           {/*
-            角色切换器：与会话模型切换相邻但**不同类**——模型决定「谁来答」、
-            角色决定「以什么身份答」。放进工具栏上段（对草稿本身做的事）而不是
-            下段（对会话提交做的事）：它不改任何服务端任务状态，只改装配。
-
-            带 `sessionId`：角色是会话级的，且该会话一开始就锁（后端 409）。
-          */}
-          {/* 角色是**唯一**的身份入口：Worker 直接执行，Orchestrator 进入编排
-              （它再把 Worker / Task-Acceptance 派到各自子会话）。不再有第二个
-              「协作 / 团队」选择器——两个控件写的是同一个会话绑定，只会让
-              「当前是谁」出现两处真相。会话级、一开始就锁（后端 409）。 */}
-          <RoleSwitcher sessionId={sessionId} />
-          {/*
             会话模型切换（2026-11 操作者要求：从右上角顶栏移到输入框上方，向上展开）。
-            顺序固定为 **＋ → 模式（角色）→ 模型**：模型紧跟在角色之后。
-            角色决定「以什么身份答」、模型决定「谁来答」，两者相邻但不同类。
+            顺序固定为 **＋ → 模型**。会话固定使用内置 Worker，不再有身份选择器。
             自定义菜单向上弹出，避免被贴底的屏幕边缘裁掉。
             没有会话行时（首帧读数未到）不渲染，避免出现一个无法切换的空控件。
           */}

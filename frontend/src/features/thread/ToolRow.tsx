@@ -124,7 +124,6 @@ export function ToolRow({
       running={running}
       error={error}
       callId={callId}
-      sessionId={sessionId}
     />
   )
 }

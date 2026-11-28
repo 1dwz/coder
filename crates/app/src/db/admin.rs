@@ -320,15 +320,6 @@ impl Db {
                     failed.push("执行记录回收");
                 }
             }
-            // 返工预算（`acceptance_rounds`）：过期行 + 队长会话已不存在的孤儿行。
-            match prune_acceptance_rounds_on(&conn, keep_secs) {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(count = n, "维护：回收过期的返工预算"),
-                Err(e) => {
-                    tracing::warn!("周期维护：返工预算回收失败（下轮重试）: {e:#}");
-                    failed.push("返工预算回收");
-                }
-            }
         }
         // 完整性校验同样独立成项：它的代价是扫全库，失败（如库被独占）不应
         // 让上面四项的成果被看作没发生。

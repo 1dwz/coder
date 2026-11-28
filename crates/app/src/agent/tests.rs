@@ -127,83 +127,6 @@ async fn panic_后强制收尾并释放活跃位() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 成员 run 的 panic 必须走**完整**车道收尾：任务 failed、entry 释放、同成员下一条启动。
-///
-/// 反向对照：把 `finalize_panicked_run` 的成员分支删掉（只 `runs.finish`）→ 任务仍
-/// `running`、B 仍 `queued`，本用例两条断言都红。2026-11-28 独立验收指出的验证缺口。
-#[tokio::test]
-async fn 成员run的panic收尾会失败任务并推进车道() {
-    let (state, dir) = test_state("panic-member");
-    let dirs = dir.to_string_lossy().to_string();
-    let lead = state.db.create_session(&dirs).unwrap();
-    let member = state.db.create_session(&dirs).unwrap();
-    state
-        .db
-        .set_session_team(&member.id, Some(&lead.id), Some("orchestrator"))
-        .unwrap();
-    state
-        .db
-        .rename_session(&member.id, crate::roles::DEFAULT_ID)
-        .unwrap();
-
-    let a = state
-        .db
-        .create_team_task(
-            &lead.id,
-            crate::roles::DEFAULT_ID,
-            Some(&member.id),
-            "A",
-            None,
-        )
-        .unwrap();
-    let run = state
-        .db
-        .create_run(&member.id, "会 panic 的成员任务", None)
-        .unwrap();
-    assert!(state.db.claim_team_task(&a.id, &run.id).unwrap());
-    let b = state
-        .db
-        .create_team_task(
-            &lead.id,
-            crate::roles::DEFAULT_ID,
-            Some(&member.id),
-            "B",
-            None,
-        )
-        .unwrap();
-    assert_eq!(b.status, "queued", "前置：同一成员的第二条必须排队");
-
-    let _sink = state
-        .runs
-        .ensure_active(&run.id, &member.id)
-        .expect("注册成员活跃 entry");
-    state.db.update_run_status(&run.id, "running").unwrap();
-
-    finalize_panicked_run(&state, &run.id, "任务执行内部错误（panic）: 测试");
-
-    let a_after = state.db.get_team_task(&a.id).unwrap().unwrap();
-    assert_eq!(a_after.status, "failed", "panic 的任务必须收成 failed");
-    assert!(
-        a_after
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("panic")),
-        "失败原因应保留 panic 文案: {:?}",
-        a_after.error
-    );
-    let b_after = state.db.get_team_task(&b.id).unwrap().unwrap();
-    assert_eq!(
-        b_after.status, "running",
-        "成员 panic 后车道必须释放，同成员下一条必须启动"
-    );
-    if let Some(rid) = b_after.run_id {
-        state.runs.request_cancel(&rid);
-        state.runs.finish(&rid);
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 // 「panic 位置可被捕获并取出」的用例已随实现迁到 `crate::panic_guard::tests`
 // （`位置可被捕获并取出且取用即清空`）：那里是唯一实现所在，守它的人应该在同一处。
 // 本文件只保留**端到端**的那条——panic 发生后 `runs.error` 落库且活跃位释放。
@@ -3242,9 +3165,9 @@ async fn 重试期间向前端发出retry事件并最终成功() {
 /// 已随项目级工具开关删除，但「执行期必须拦」这个保证不能跟着消失——现在它由
 /// `crate::pipeline::Pipeline` 承担。
 ///
-/// 单系统没有模式：**system 由 `prompt_builtin::SYSTEM_TEMPLATE` 的六个标签编排**。
+/// 单系统没有模式：**system 由 `prompt_builtin::SYSTEM_TEMPLATE` 的五个标签装配**。
 ///
-/// 覆盖的验收点：六标签齐且有序；MCP 状态 / 工具插件 / 工作区记忆不再各自成段；
+/// 覆盖的验收点：五标签齐且有序；MCP 状态 / 工具插件 / 工作区记忆不再各自成段；
 /// 段注入判据按需生效。
 ///
 /// 系统提示词必须写明**本轮用的模型是谁、能不能读图**：模型对自己的能力只能靠这两行，
@@ -4705,7 +4628,7 @@ async fn 半截正文被消费后不得残留到下一轮() {
 ///    废掉整套工作区约束，且没有任何报错）；
 /// ③ 追加段仍在最后一个非空段。
 ///
-/// 反向对照：把 `build_system_text` 里的 `ov.role.unwrap_or_else(roles::default_body)` 改回「整份替换模板」
+/// 反向对照：把 `build_system_text` 里的 `ov.role.unwrap_or(prompt_builtin::DEFAULT_ROLE)` 改回「整份替换模板」
 /// 的旧写法，断言 ② 即红。
 #[tokio::test]
 async fn 单系统覆盖只替换角色且追加恒在末尾() {
@@ -4720,15 +4643,15 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
     // 不补的话宿主那批规则不在 `<rules>` 清单里——模型就永远不知道有它们可读。
     crate::rules::host::release().expect("释放宿主自带规则应成功");
 
-    // 没有项目文件 → 内置 Worker 角色（正文来自 `roles/worker.rs`，随二进制走）
+    // 没有项目文件 → 内置 Worker（正文来自 `prompt_builtin::DEFAULT_ROLE`，随二进制走）
     let builtin = build_system_text(&db, &state, &cwd, None, None, &[]).await;
     assert!(
-        builtin.contains(crate::roles::default_body()),
-        "内置角色正文没进 system：{builtin}"
+        builtin.contains(crate::prompt_builtin::DEFAULT_ROLE),
+        "内置 Worker 正文没进 system：{builtin}"
     );
     assert!(
-        builtin.contains(r#"<role source="内置角色 worker">"#),
-        "角色来源应如实写成内置角色：{builtin}"
+        builtin.contains(r#"<role source="内置 Worker">"#),
+        "身份来源应如实写成内置 Worker：{builtin}"
     );
     assert!(!builtin.contains("SYSTEM_OVERRIDE_MARKER"));
 
@@ -4739,8 +4662,8 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
     let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
     assert!(got.contains("SYSTEM_OVERRIDE_MARKER"), "{got}");
     assert!(
-        !got.contains(crate::roles::default_body()),
-        "项目覆盖必须替换掉内置角色正文: {got}"
+        !got.contains(crate::prompt_builtin::DEFAULT_ROLE),
+        "项目覆盖必须替换掉内置 Worker 正文: {got}"
     );
     // ② 只是角色被换了：规则层仍在（`<instructions>` 已随内置契约整段删除，
     //    宿主说明已并入规则层，仍经 `<rules>` 下发）。
@@ -4825,7 +4748,7 @@ async fn 只放追加文件时保留内置模板() {
     std::fs::write(ws.join(".coder/append_system.md"), "ONLY_APPEND_MARKER").unwrap();
 
     let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
-    assert!(got.contains(crate::roles::default_body()), "{got}");
+    assert!(got.contains(crate::prompt_builtin::DEFAULT_ROLE), "{got}");
     assert!(got.trim_end().ends_with("ONLY_APPEND_MARKER"), "{got}");
     let _ = std::fs::remove_dir_all(&ws);
 }
@@ -5768,175 +5691,4 @@ async fn 交付的改动块由宿主按真实工具调用生成() {
 
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// **角色工具白名单在执行期也生效**（不只是装配期裁掉下发集合）。
-///
-/// # 为什么必须有这一条
-///
-/// 装配期 `tool_assembly::apply_role_tools` 只是从 `tools` 数组里删掉——对模型而言
-/// 「看不见」。可名字到处都在：本仓规则里写着 `write_file`、技能正文里写着 `run_command`、
-/// 历史对话里还留着它自己调过的记录。模型照着那些名字调一个自己没被下发的工具是完全可能的，
-/// 那一刻若执行期不问白名单，`planner` 的「只读」就只是提示词里的一句承诺。
-///
-/// # 四条判据（一次跑完，各自独立有效）
-///
-/// 1. 白名单角色调白名单外的工具 → 被拒，且拒绝文案**列出它可用的工具**（模型只有看到
-///    替代项才会改做法）；
-/// 2. 同一角色调 `finish_task` → **放行**（裁掉收尾工具会让它永远交不了货）；
-/// 3. 同一角色调 `team_report` → **放行**（团队工具由身份决定，不由角色声明决定）；
-/// 4. 无白名单角色（Worker）写文件 → 与引入这条判据之前**完全一致**（不新增拦截）。
-///
-/// # 反向对照（各自单独红）
-///
-/// - 删掉 `tool_round.rs` 里 `role_verdict` 那道 `if let` → 第 1 条红（write_file 被真的执行）；
-/// - 把 `role_verdict` 的例外分支里 `crate::finish::TOOL_NAME` 去掉 → 第 2 条红；
-/// - 去掉 `crate::team::tool::is_team_tool` → 第 3 条红；
-/// - 把 `identity::tool_whitelist` 改成无条件返回白名单 → 第 4 条红。
-///
-/// 判据走 `execute_tool_round` 本体（不是另写一个 helper）：这样「装配期裁、执行期也拒」
-/// 这条同源关系只在**真实链路**上被证明。
-#[tokio::test]
-async fn 角色白名单在执行期同样生效() {
-    use crate::agent::tool_round::execute_tool_round;
-    use crate::llm::{ToolCall, ToolCallFunction};
-
-    // 外部角色：只给 read_file。用 `Agents/` 而不是内置角色，是为了让「白名单」这件事
-    // 由数据驱动（内置专家成员的白名单走的是同一条 `roles::allowed_tools`）。
-    let guard = crate::test_support::pin_data_dir("agent-role-whitelist");
-    std::fs::create_dir_all(crate::roles::root()).unwrap();
-    std::fs::write(
-        crate::roles::root().join("只读员.md"),
-        "---\nname: Reader\ntools: read_file\n---\n\n只读。\n",
-    )
-    .unwrap();
-
-    let (state, dir) = test_state("agent-role-whitelist-ws");
-    let cwd = dir.to_string_lossy().to_string();
-    let sid = state.db.create_session(&cwd).unwrap().id;
-    crate::session_presets::set(&state.db, &sid, Some("只读员")).unwrap();
-    let run = state.db.create_run(&sid, "白名单", None).unwrap();
-    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
-
-    // 四次独立的工具轮：每次一条调用，读回归上下文里那条工具结果。
-    let round = |name: &'static str, args: String| {
-        let sink = sink.clone();
-        let state = &state;
-        let sid = sid.clone();
-        let cwd = cwd.clone();
-        async move {
-            let calls = vec![ToolCall {
-                id: format!("call-{name}"),
-                r#type: "function".into(),
-                function: ToolCallFunction {
-                    name: name.into(),
-                    arguments: args,
-                },
-            }];
-            let mut messages = Vec::new();
-            let mut ids = Vec::new();
-            assert!(
-                execute_tool_round(
-                    state,
-                    &sid,
-                    &cwd,
-                    &sink,
-                    &calls,
-                    false,
-                    &mut messages,
-                    &mut ids
-                )
-                .await,
-                "工具轮不该因广播失败而中止"
-            );
-            let msg = messages.last().expect("必须有工具结果消息").clone();
-            msg.content.unwrap_or_default()
-        }
-    };
-
-    // ① 白名单外的写工具：拒绝，且文案列出可用项。
-    let out = round(
-        "write_file",
-        r#"{"path":"blocked.txt","content":"x"}"#.to_string(),
-    )
-    .await;
-    assert!(
-        out.contains("不在本角色的能力边界内"),
-        "白名单外的工具必须在执行期被拒（不能只靠下发集合裁掉）：{out}"
-    );
-    assert!(
-        out.contains("read_file"),
-        "拒绝文案必须列出该角色可用的工具，否则模型只会换个措辞重试：{out}"
-    );
-    assert!(
-        !dir.join("blocked.txt").exists(),
-        "被拒的写入绝不能落盘——那正是这道判据要挡的东西"
-    );
-
-    // ② 收尾工具：白名单里没有，但必须放行（否则该角色永远交不了货）。
-    let out = round(
-        "finish_task",
-        serde_json::json!({"summary": "只读员交付", "status": "blocked"}).to_string(),
-    )
-    .await;
-    assert!(
-        !out.contains("不在本角色的能力边界内"),
-        "finish_task 不受角色白名单约束：{out}"
-    );
-
-    // ③ 团队工具：同样放行（由身份决定，不由角色声明决定）。
-    let out = round("team_list_members", "{}".to_string()).await;
-    assert!(
-        !out.contains("不在本角色的能力边界内"),
-        "team_* 不受角色白名单约束：{out}"
-    );
-
-    // ④ 无白名单的 Worker：写文件与以前完全一致。
-    let worker_sid = state.db.create_session(&cwd).unwrap().id;
-    crate::session_presets::set(&state.db, &worker_sid, Some(crate::roles::DEFAULT_ID)).unwrap();
-    let worker_run = state.db.create_run(&worker_sid, "写文件", None).unwrap();
-    let worker_sink = state
-        .runs
-        .ensure_active(&worker_run.id, &worker_sid)
-        .expect("注册 entry");
-    let calls = vec![ToolCall {
-        id: "call-w".into(),
-        r#type: "function".into(),
-        function: ToolCallFunction {
-            name: "write_file".into(),
-            arguments: r#"{"path":"allowed.txt","content":"ok"}"#.to_string(),
-        },
-    }];
-    let mut messages = Vec::new();
-    let mut ids = Vec::new();
-    assert!(
-        execute_tool_round(
-            &state,
-            &worker_sid,
-            &cwd,
-            &worker_sink,
-            &calls,
-            false,
-            &mut messages,
-            &mut ids
-        )
-        .await
-    );
-    assert!(
-        !messages
-            .last()
-            .and_then(|m| m.content.clone())
-            .unwrap_or_default()
-            .contains("不在本角色的能力边界内"),
-        "没声明白名单的角色不得被这条判据拦截"
-    );
-    assert!(
-        dir.join("allowed.txt").exists(),
-        "Worker 的写入必须照常落盘（这条判据只约束声明了白名单的角色）"
-    );
-
-    state.runs.finish(&run.id);
-    state.runs.finish(&worker_run.id);
-    let _ = std::fs::remove_dir_all(&dir);
-    drop(guard);
 }

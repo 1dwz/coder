@@ -34,43 +34,6 @@ pub fn apply_pipeline(defs: &mut Vec<common::ToolDef>, cwd: &str) {
     }
 }
 
-/// 按**角色白名单**（`Agents/*.md` 的 `tools:` 字段）裁剪下发集合。
-///
-/// 判据由 [`crate::identity::tool_whitelist`] 给出（`None` = 不裁剪）。这不是「提示词里的
-/// 一句请求」：裁掉之后模型完全看不到那个工具，也就不存在「换一种说法绕过去」。
-///
-/// # 两类工具不受白名单约束
-///
-/// - `finish_task`：裁掉它等于让这个角色永远无法交付——它会一直干下去；
-/// - 团队工具（`team_delegate_task` / `team_get_task` / `team_report` …）：由**身份**
-///   （队长 / 成员）决定，不由角色声明决定，两者是不同维度。
-///
-/// 白名单只写工具名、不写通配：`tools: read_file, search_code` 就是这两个。写成通配
-/// （`*`）会让「声明了等于没声明」，那是这个字段最不需要的一种能力。
-pub fn apply_role_tools(
-    defs: &mut Vec<common::ToolDef>,
-    db: &crate::db::Db,
-    cwd: &str,
-    session: Option<&str>,
-) {
-    let Some(allow) = crate::identity::tool_whitelist(db, cwd, session) else {
-        return;
-    };
-    let before = defs.len();
-    defs.retain(|d| {
-        allow.iter().any(|a| a == &d.name)
-            || d.name == crate::finish::TOOL_NAME
-            || crate::team::tool::is_team_tool(&d.name)
-    });
-    if defs.len() != before {
-        tracing::debug!(
-            removed = before - defs.len(),
-            role_allowed = allow.len(),
-            "下发闸门：已按角色工具白名单剔除工具"
-        );
-    }
-}
-
 /// 追加条件性内置工具。
 ///
 /// 追加条件：
