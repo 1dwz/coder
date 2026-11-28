@@ -72,6 +72,23 @@
  * （卡内图片解码完成），它与流式增长在信号上不可区分，按原有语义跟随——那是改动前
  * 的行为，不是本轮引入的回归。
  *
+ * # 第五条：**行数变化不得无条件贴底**（2026-11-29 操作者报）
+ *
+ * 原话：「ui 界面往上滚的时候，工具输出页面更新后会自动强制滚回底部」。
+ *
+ * 成因：`deps`（`renderRows.length` / `liveBlocks.length`）**一变就无条件贴底**那段代码。
+ * 而这两个数在流式过程中几乎每条工具事件都会变——工具开始（新 live 块）、
+ * 工具结果落库（新历史行）。于是「用户翻上去读刚才那段输出」与「来了一条新工具输出」
+ * 撞在一起时，视口被强行拽回底部，滚轮白转。
+ *
+ * 判据（本文件唯一实现）：**无条件贴底只属于「整体替换」**——首次挂载与切会话
+ * （`sessionKey` 变了）。行数变化只做两件事：重新观察子项集合、以及**贴底时**补一次跟随。
+ * 用户翻上去时，内容增长一律不动他的视口（这条与第一条不变量同一个方向）。
+ *
+ * 这条曾经由一条**写在测试里的错误契约**守着（`deps 变化（换会话 / 新行）时重新贴底，
+ * 即使之前脱底`）——测试把缺陷当成了预期，于是它长期全绿。所以现在那条用例被拆成两条：
+ * 换会话必须贴底、**新行绝不许动视口**。
+ *
  * # 为什么「是否贴底」用 ref 而不是只用 state
  *
  * 内容增长的回调（ResizeObserver / scroll）不在 React 事件流里，读 state 会拿到
@@ -94,15 +111,32 @@ type StickApi = {
 }
 
 /**
- * @param deps 渲染内容的标识（行数、live 块数、会话 id）。变化时要**重新观察**
- *             子项集合（子项是动态增删的），并补一次贴底。
+ * @param deps 渲染内容的标识（行数、live 块数）。变化时**重新观察**子项集合
+ *             （子项是动态增删的），并补一次跟随——**但只在贴底时**。
+ * @param sessionKey 会话标识。**只有它变了**（或首次挂载）才无条件贴底：
+ *             整体替换时旧滚动位置已无意义。行数变化**不算**整体替换——那正是
+ *             「往上翻读历史时被工具输出拽回底部」的成因（见下）。
  */
-export function useStickToBottom(deps: readonly unknown[]): StickApi {
+export function useStickToBottom(deps: readonly unknown[], sessionKey?: unknown): StickApi {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const pinnedRef = useRef(true)
   /** 上一次观察到的 `scrollTop`，用于识别「用户真的往上翻了」。 */
   const prevTopRef = useRef(0)
   const [pinned, setPinnedState] = useState(true)
+  /**
+   * 上一次「无条件贴底」对应的会话标识，以及本效果是否已经跑过。
+   *
+   * 为什么必须有：`deps` 里含着行数，而**行数变化几乎都发生在流式过程中**
+   * （工具结果落库 → 新工具行；工具开始 → 新 live 块）。旧实现是「`deps` 一变就
+   * 无条件贴底」，于是用户往上翻读历史时，只要来一条工具输出，视口就被强制拽回底部
+   * （2026-11-29 操作者报：「ui 界面往上滚的时候，工具输出页面更新后会自动强制
+   * 滚回底部」）。
+   *
+   * 无条件贴底只该发生在**整体替换**的时刻：首次挂载与切会话。内容增长本身由
+   * `ResizeObserver` 的 `follow` 负责，而它只在贴底时动手（用户翻上去就不动）。
+   */
+  const sessionRef = useRef<unknown>(undefined)
+  const startedRef = useRef(false)
 
   /** 同步 ref 与 state：判据读 ref（当前值），渲染读 state。 */
   const setPinned = useCallback((v: boolean) => {
@@ -237,25 +271,36 @@ export function useStickToBottom(deps: readonly unknown[]): StickApi {
     mo.observe(el, { childList: true })
 
     // 首屏 / 切会话 = 整体替换：旧滚动位置已无意义，无条件贴底。
-    pinnedRef.current = true
-    setPinnedState(true)
-    stick()
-    // 下一帧再贴一次：首次提交时布局还没结算完，`scrollTop = scrollHeight` 会被钳到 0
-    // （实测 1137 条消息的会话里 `scrollTop` 恒为 0，就是漏了这一步）。
-    const raf1 = requestAnimationFrame(() => {
+    //
+    // **判据只有「第一次跑」与「会话变了」两种**。行数变化不算整体替换：它是流式推进，
+    // 用户可能正因为要看刚才那段输出而翻了上去——那时把他拽回底部就是在抢他的滚动位置
+    // （2026-11-29 操作者报的「往上滚时工具输出更新后被强制拉回底部」）。
+    // 内容增长本身由上面的 `follow`（`ResizeObserver`）负责，而它只在贴底时动手。
+    const sessionChanged = !startedRef.current || sessionRef.current !== sessionKey
+    startedRef.current = true
+    sessionRef.current = sessionKey
+    let raf1 = 0
+    if (sessionChanged) {
+      pinnedRef.current = true
+      setPinnedState(true)
       stick()
-      // 第二帧：图片/字体等异步撑高后再贴一次，成本可忽略
-      requestAnimationFrame(stick)
-    })
+      // 下一帧再贴一次：首次提交时布局还没结算完，`scrollTop = scrollHeight` 会被钳到 0
+      // （实测 1137 条消息的会话里 `scrollTop` 恒为 0，就是漏了这一步）。
+      raf1 = requestAnimationFrame(() => {
+        stick()
+        // 第二帧：图片/字体等异步撑高后再贴一次，成本可忽略
+        requestAnimationFrame(stick)
+      })
+    }
 
     return () => {
-      cancelAnimationFrame(raf1)
+      if (raf1) cancelAnimationFrame(raf1)
       mo.disconnect()
       ro.disconnect()
       el.removeEventListener('scroll', onScroll)
       el.removeEventListener('click', onFoldClick, true)
     }
-  }, [stick, setPinned, ...deps])
+  }, [stick, setPinned, sessionKey, ...deps])
 
   return { scrollRef, pinned, jumpToLatest, markDetached }
 }

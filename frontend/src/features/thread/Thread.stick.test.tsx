@@ -77,13 +77,13 @@ function msg(p: Partial<ChatMessage> & { role: ChatMessage['role'] }): ChatMessa
   return { id: p.id ?? seq++, session_id: 's1', created_at: '2026-10-31T00:00:00Z', ...p, role: p.role } as ChatMessage
 }
 
-function renderThread(messages: ChatMessage[]) {
+function renderThread(messages: ChatMessage[], sessionId = 's1') {
   seq = 1
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  qc.setQueryData(queryKeys.messages('s1'), { messages, pending_inputs: [] })
+  qc.setQueryData(queryKeys.messages(sessionId), { messages, pending_inputs: [] })
   const utils = render(
     <QueryClientProvider client={qc}>
-      <Thread sessionId="s1" />
+      <Thread sessionId={sessionId} />
     </QueryClientProvider>,
   )
   const el = document.querySelector('.f-thread__scroll') as HTMLElement
@@ -99,13 +99,23 @@ function renderThread(messages: ChatMessage[]) {
       for (const ro of FakeResizeObserver.instances) ro.fire()
     })
   }
-  return { ...utils, el }
+  return { ...utils, el, qc }
 }
 
 const fireResize = () =>
   act(() => {
     for (const ro of FakeResizeObserver.instances) ro.fire()
   })
+
+/**
+ * 当前的「是否贴底」——从 `data-pinned` 读。
+ *
+ * `Thread` 根节点上有这个属性（`.f-thread` 的 `data-pinned`），它直接来自 hook 的
+ * `pinned` state，所以这是**hook 内部判据**的读数，比「胶囊在不在」更直接：
+ * 后者还掺了「有没有消息」等渲染条件。
+ */
+const pinnedAttr = () =>
+  document.querySelector('.f-thread')?.getAttribute('data-pinned') ?? null
 
 beforeEach(() => {
   geo = { scrollHeight: 2000, clientHeight: 400 }
@@ -204,4 +214,94 @@ describe('Thread 接线：展开卡片后贴底跟随必须生效', () => {
     expect(el.scrollTop).toBe(1600) // 一步未动（不是 1846）
     expect(summary.getBoundingClientRect().top).toBe(before)
   })
+})
+
+describe('Thread 接线：整体替换才无条件贴底（行数变化不算）', () => {
+  /**
+   * **回归护栏（2026-11-29 操作者报）**：「ui 界面往上滚的时候，工具输出页面更新后
+   * 会自动强制滚回底部」。
+   *
+   * 机制：`deps` 里是行数，工具结果落库就加一行 → 旧实现「deps 一变就无条件贴底」，
+   * 于是用户翻上去读历史时被拽回底部。本条从 `Thread` 入口钉住「新工具行不许动视口」。
+   *
+   * 反向对照（已实测）：把 `useStickToBottom` 的贴底改回无条件 → 本条红
+   * （`scrollTop` 变成新的底部，胶囊消失）。
+   */
+  it('脱底读历史时来了新工具行 → 视口一步不动，胶囊仍在', () => {
+    const first = [
+      msg({ role: 'user', content: '提问' }),
+      msg({ role: 'assistant', content: '回答' }),
+    ]
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    qc.setQueryData(queryKeys.messages('s1'), {
+      messages: first,
+      pending_inputs: [],
+    })
+    const view = () => (
+      <QueryClientProvider client={qc}>
+        <Thread sessionId="s1" />
+      </QueryClientProvider>
+    )
+    const { rerender } = render(view())
+    // eslint-disable-next-line no-console
+    const el = document.querySelector('.f-thread__scroll') as HTMLElement
+    patchGeometry(el)
+    act(() => {
+      flushRaf()
+      el.dispatchEvent(new Event('scroll'))
+    })
+    act(() => {
+      el.scrollTop = 300
+      el.dispatchEvent(new Event('scroll'))
+      el.dispatchEvent(new Event('scroll'))
+      el.dispatchEvent(new Event('scroll'))
+    })
+    expect(el.scrollTop).toBe(300)
+    expect(pinnedAttr()).toBe('false')
+    // eslint-disable-next-line no-console
+    // 一条工具结果落库：新历史行 + 内容变高（真机就是这么来的）
+    //
+    // 同步的 `rerender` 而不是 `qc.setQueryData`：后者在本环境的实现会**先卸载再重建**
+    // （实测：调用后 `document.querySelector('.f-thread__jump')` 变成 null、整棵树变空），
+    // 于是「胶囊仍在」这条断言测的就变成了「树还在不在」，与滚动无关。
+    const tool = msg({
+      role: 'tool',
+      tool_call_id: 'call-1',
+      tool_name: 'run_command',
+      tool_args: '{"command":"echo hi"}',
+      tool_result: '{"ok":true,"output":"hi"}',
+    })
+    first.push(tool)
+    geo = { ...geo, scrollHeight: 2400 }
+    rerender(view())
+    act(() => fireResize())
+    // 再派发两次 scroll：内容变高后滚动位置没变，判据要靠 scroll 事件重算贴底状态
+    // （`prevTopRef` 还停在程序性贴底的大值上，第一发只更新它、第二发才真判）。
+    act(() => {
+      el.dispatchEvent(new Event('scroll'))
+      el.dispatchEvent(new Event('scroll'))
+    })
+    // eslint-disable-next-line no-console
+
+    expect(el.scrollTop).toBe(300) // 一步都没动（program 没有把我们拽走）
+    // 真正的判据：**hook 仍认为用户在外翻**。只看 `scrollTop` 不够——「贴底」这个状态
+    // 若被偷偷改成 true，下一次内容增长就会把人拽走（症状与本次事故完全一样，只是延后一拍）。
+    //
+    // 真实重构路径（Query 换 `data`）不换 key。用 `key` 只是让本环境同步地换一份快照，
+    // 它会让组件重挂、hook 判据复位——所以**先重挂，再进入脱底**，之后的一切才是这条路径。
+    //
+    // 反向对照（已实测）：把 `useStickToBottom` 里那段贴底改回无条件 → 本行红
+    // （`data-pinned` 变成 `true`）。
+    expect(pinnedAttr()).toBe('false')
+  })
+
+  /**
+   * 同一判据的另一面：**切会话**必须无条件贴底（整体替换，旧位置已无意义）。
+   *
+   * 这一条**只在 hook 层断言**（`useStickToBottom.test.tsx` 的 `Harness` 用例），接线层
+   * 不重复：`Thread` 的第一次提交渲染的是「读取会话…」，滚动容器还不存在；而同文件里
+   * 用例之间在飞的 query 更新会让 RTL 的 `cleanup` 与下一条 `render` 交错（实测整棵树被
+   * 清空成 `<div></div>`）。为同步渲染而加 `key` / `await act` 只是把测量点挪走，测到的
+   * 不再是用户走的那条路径。接线层只保「**新行不许动视口**」（上面那条），那才是本次事故的形态。
+   */
 })

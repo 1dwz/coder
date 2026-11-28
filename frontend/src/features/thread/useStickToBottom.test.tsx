@@ -99,8 +99,14 @@ function patchGeometry(el: HTMLElement) {
   })
 }
 
-function Harness({ deps = [] as unknown[] }: { deps?: unknown[] }) {
-  const stick = useStickToBottom(deps)
+function Harness({
+  deps = [] as unknown[],
+  sessionKey,
+}: {
+  deps?: unknown[]
+  sessionKey?: unknown
+}) {
+  const stick = useStickToBottom(deps, sessionKey)
   return (
     <div className="f-thread">
       <div
@@ -248,16 +254,58 @@ describe('贴底跟随：内容增长（展开卡片）后必须跟上', () => {
   })
 })
 
-describe('首屏 / 切会话：整体替换时无条件贴底', () => {
-  it('deps 变化（换会话 / 新行）时重新贴底，即使之前脱底', () => {
-    const { rerender } = render(<Harness deps={['s1', 0]} />)
+describe('首屏 / 切会话：整体替换时无条件贴底，行数变化不算', () => {
+  it('切会话（sessionKey 变了）时重新贴底，即使之前脱底', () => {
+    const { rerender } = render(<Harness deps={[0]} sessionKey="s1" />)
     const el = scroller()
     scrollUpTo(100)
     expect(pinnedOf()).toBe('false')
 
     geo = { scrollHeight: 3000, clientHeight: 400 }
-    rerender(<Harness deps={['s2', 0]} />)
+    rerender(<Harness deps={[0]} sessionKey="s2" />)
     expect(el.scrollTop).toBe(2600)
+    expect(pinnedOf()).toBe('true')
+  })
+
+  /**
+   * **回归护栏（2026-11-29 操作者报）**：「ui 界面往上滚的时候，工具输出页面更新后
+   * 会自动强制滚回底部」。
+   *
+   * 成因就是「`deps` 一变就无条件贴底」：`deps` 里是行数，而工具开始（新 live 块）与
+   * 工具结果落库（新历史行）都会改它——用户在翻读历史时，每来一条工具输出就被拽回底部。
+   *
+   * 反向对照（已实测）：把 `useStickToBottom` 里那段贴底改回「无条件执行」（去掉
+   * `if (sessionChanged)`）→ 本条即红（`scrollTop` 变 600，胶囊消失）。
+   */
+  it('同一会话里来了新行 / 新工具块（deps 变）→ 绝不动视口，仍为脱底', () => {
+    const { rerender } = render(<Harness deps={[1]} sessionKey="s1" />)
+    const el = scroller()
+    scrollUpTo(200)
+    expect(pinnedOf()).toBe('false')
+
+    // 工具开始 → live 块 +1；工具结果落库 → 历史行 +1：内容也随之上移变高
+    geo = { scrollHeight: 1246, clientHeight: 400 }
+    rerender(<Harness deps={[2]} sessionKey="s1" />)
+    rerender(<Harness deps={[3]} sessionKey="s1" />)
+
+    expect(el.scrollTop).toBe(200) // 一步都没动
+    expect(pinnedOf()).toBe('false')
+    expect(document.querySelector('.f-thread__jump')).toBeTruthy()
+  })
+
+  /** 同一会话里新行到达，但用户本就贴底 → 照常跟到新底部（别把跟随一起弄坏）。 */
+  it('贴底时来了新行 → 跟到新底部', () => {
+    const { rerender } = render(<Harness deps={[1]} sessionKey="s1" />)
+    const el = scroller()
+    expect(el.scrollTop).toBe(600) // 1000 - 400
+
+    geo = { scrollHeight: 1246, clientHeight: 400 }
+    rerender(<Harness deps={[2]} sessionKey="s1" />)
+    // 真实浏览器：新子项被观察后，RO 会对它派发一次初始通知 → 跟随。
+    // 本测试的假 RO 不会自己回调，所以这里显式补一发（不补就是「跟着测了个假的」）。
+    fireResize()
+
+    expect(el.scrollTop).toBe(846)
     expect(pinnedOf()).toBe('true')
   })
 })

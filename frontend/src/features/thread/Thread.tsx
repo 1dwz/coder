@@ -94,9 +94,13 @@ export function Thread({ sessionId }: { sessionId: string }) {
    * 新内容堆到下方、浮动胶囊浮出并压在正文上（操作者报的「滚动重叠」）。
    *
    * 现在跟随改由**内容实际高度**驱动（`ResizeObserver` 观察每一行），
-   * 而那两个 length 只充当「子项集合变了，重新观察并补一次贴底」的信号。
+   * 而那两个 length 只充当「子项集合变了，重新观察」的信号。
+   *
+   * `sessionId` 走**第二个参数**而不是塞进 deps：它是「整体替换」的唯一判据——
+   * 只有切会话才无条件贴底。行数变化不能触发无条件贴底，否则用户往上翻读历史时，
+   * 来一条工具输出就会被拽回底部（2026-11-29 操作者报的缺陷）。
    */
-  const stick = useStickToBottom([renderRows.length, liveBlocks.length, sessionId])
+  const stick = useStickToBottom([renderRows.length, liveBlocks.length], sessionId)
   const pinned = stick.pinned
 
   /**
@@ -251,7 +255,7 @@ export function Thread({ sessionId }: { sessionId: string }) {
   }
 
   return (
-    <div className="f-thread">
+    <div className="f-thread" data-pinned={String(pinned)}>
       <div
         className="f-thread__scroll"
         ref={stick.scrollRef}
