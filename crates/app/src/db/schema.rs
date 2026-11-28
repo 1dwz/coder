@@ -167,6 +167,11 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
         -- （成员 run 结束 → completed/failed、队长取消 → cancelled、重启恢复时
         -- 把孤儿任务标 failed），那些改写没有对应的模型工具调用；从工具结果反推会把
         -- 「宿主事实」说成「模型决定」。行数上限由 `team::MAX_TASKS_PER_SESSION` 把守。
+        --
+        -- v10 追加三列（**列序就是 `row_to_team_task` 的取值下标，只能追加到末尾**）：
+        --   delivered_at  队长已消费这条结论的时刻；NULL = 还没被任何一轮读到。
+        --   progress      成员最近一条进度摘要（一句话，例如「正在执行 run_command」）。
+        --   progress_at   上一条的写入时刻（前端据此显示「多久没动静」）。
         CREATE TABLE IF NOT EXISTS team_tasks(
             id TEXT PRIMARY KEY,
             team_session_id TEXT NOT NULL,
@@ -178,7 +183,10 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             error TEXT,
             run_id TEXT,
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            delivered_at TEXT,
+            progress TEXT,
+            progress_at TEXT
         );
 ",
     )?;

@@ -29,7 +29,11 @@ use super::*;
 /// - 9：多角色团队。`sessions` 加 `parent_session_id`（成员子会话回指队长）/ `team_id`；
 ///   新增 `team_tasks` 表与两个索引。**本版起恢复逐链迁移**（`migrations.rs`）：
 ///   v8 库就地升级、数据保留，不再归档重建（见 `docs/DESIGN-db-upgrade.md`）。
-pub(crate) const SCHEMA_VERSION: i64 = 9;
+/// - 10：编排可见性。`team_tasks` 加 `delivered_at`（队长已消费的结论投递标记）与
+///   `progress` / `progress_at`（成员最近一条进度摘要与时刻）。前两列让「队长本轮结束时
+///   到达的结论」不再永久丢失，后两列让名册条能显示成员在干什么。
+///   三列都是**可空、追加在表末尾**（`row_to_team_task` 的取值下标同步）。
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 
 /// 归档旧库副本，返回时间戳。
 ///

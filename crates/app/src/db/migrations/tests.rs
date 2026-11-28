@@ -87,6 +87,61 @@ fn 迁移保留全部数据并打到新版本() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 用例 1c：**v9 → v10 迁移保留已有团队任务**，新列取默认值（未投递 / 无进度）。
+///
+/// 为什么单独一条：v10 的三列是「结论投递」与「进度显示」的唯一载体，
+/// 老库里的任务若在迁移中丢失或新列读到非 NULL 值，表现是「历史任务凭空消失」
+/// 或「一升级就满屏重复结论」——两者都不会有任何报错。
+///
+/// 反向对照：把 `v10_orchestration_visibility` 里的 `add_column_if_missing` 删掉一条 →
+/// 「新列存在」断言红（`row_to_team_task` 会直接 `no such column`）。
+#[test]
+fn 迁移到v10保留团队任务且新列取默认值() {
+    let dir = std::env::temp_dir().join("coder-test-migrate-v10-tasks");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let task_id = "tt-legacy-0001";
+    {
+        let db = Db::open(&dir).unwrap();
+        db.create_session("D:/tmp/migrate").unwrap();
+        // 直接写一行「老形状」的任务：v9 表没有 delivered_at / progress / progress_at。
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO team_tasks(id, team_session_id, member_id, member_session_id, task, \
+                 status, result, error, run_id, created_at, updated_at) \
+                 VALUES(?1,'lead','worker','m','做事','completed','做完了',NULL,NULL,'2026-01-01','2026-01-01')",
+                [task_id],
+            )
+            .unwrap();
+        }
+        drop(db);
+    }
+    // 打回 v9：删掉 v10 加的三列（结构倒回）。
+    {
+        let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+        c.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             ALTER TABLE team_tasks DROP COLUMN delivered_at;
+             ALTER TABLE team_tasks DROP COLUMN progress;
+             ALTER TABLE team_tasks DROP COLUMN progress_at;
+             PRAGMA user_version = 9;",
+        )
+        .unwrap();
+    }
+    let db = Db::open(&dir).unwrap();
+    assert_eq!(user_version(&dir), SCHEMA_VERSION, "迁移后必须到达当前版本");
+    let t = db.get_team_task(task_id).unwrap().expect("老任务必须还在");
+    assert_eq!(t.result.as_deref(), Some("做完了"), "结论一条都不能少");
+    assert_eq!(
+        t.delivered_at, None,
+        "老任务必须算「未投递」，不能凭空变成已读"
+    );
+    assert_eq!(t.progress, None, "老任务没有进度摘要");
+    assert_eq!(t.progress_at, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 用例 1b（R5，最重要的一条）：**迁移后的结构 == 全新安装建出的结构**。
 ///
 /// 逐表逐列比对 `PRAGMA table_info` 与索引名集合。迁移与 `create_schema` 两处描述同一结构，
@@ -181,7 +236,7 @@ fn 版本号落后于结构时重放迁移不报错() {
 
 /// 用例 4：**事务原子性 + 失败不降级成重建**。
 ///
-/// 注入一个必定失败的迁移体：`migrate_to` 返回 `Err`，`user_version` 仍是 8，
+/// 注入一个必定失败的迁移体：`migrate_to` 返回 `Err`，`user_version` 停在**失败那一步的起点**，
 /// **没有** `rebuild-*` 产出（失败被吞成重建正是要防的事故形态）。
 ///
 /// 反向对照：让 `Db::open` 在迁移失败时 fallthrough 到归档重建 → 「没有 rebuild」红。
@@ -201,18 +256,20 @@ fn 迁移失败时保留原库且不降级成重建() {
         )
         .unwrap();
     }
-    // 这个库缺 messages/runs 等表，迁移第一步 `ALTER TABLE sessions ADD COLUMN` 会成功，
-    // 第二步 `CREATE TABLE team_tasks` 也会成功……所以用「只读」让它在中途失败：
-    // 把库设为 query_only 后，第一条 DDL 就报错。
+    // 这个库缺 messages/runs 等表，v9 的 `ALTER TABLE sessions ADD COLUMN` 与
+    // `CREATE TABLE team_tasks` 都会成功（DDL 都是幂等形态），所以要让它失败在**链的最后一步**：
+    // 把 team_tasks 换成视图，`CREATE INDEX … ON team_tasks` 就会报错。
+    //
+    // 断言「版本号停在 9」而不是 8：失败发生在 v10 那一步，v9 已在它自己的事务里提交——
+    // 「一步一事务」正是这个形状，回滚的是**失败那一步**，不是整条链。
+    // 旧实现把索引放在 v9（唯一的步）里，所以那时停在 8；判据没有变，变的是注入点。
     let err = {
         // 先让 Db::open 跑过一次以验证前置：它应当成功（表都在，DDL 都是 IF NOT EXISTS/ADD COLUMN）。
-        // 然后把版本打回 8 并把库设成只读，再 open：迁移体第一条 DDL 即失败。
+        // 然后把版本打回 8 并把 team_tasks 换成视图，再 open：链尾那条 CREATE INDEX 即失败。
         let db = Db::open(&dir).unwrap();
         drop(db);
         let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
         c.pragma_update(None, "user_version", 8).unwrap();
-        // 用一个会撞名字的手法：把 team_tasks 改成一个视图，`CREATE TABLE IF NOT EXISTS` 不报错
-        // 但 `CREATE INDEX … ON team_tasks` 会失败——这正好落在链的最后一步。
         c.execute_batch(
             "DROP TABLE team_tasks;
              CREATE VIEW team_tasks AS SELECT 1 AS id;",
@@ -227,7 +284,11 @@ fn 迁移失败时保留原库且不降级成重建() {
         err.contains("迁移失败"),
         "错误文案必须点名「迁移失败」，实际: {err}"
     );
-    assert_eq!(user_version(&dir), 8, "失败的迁移不得写版本号（事务回滚）");
+    assert_eq!(
+        user_version(&dir),
+        SCHEMA_VERSION - 1,
+        "失败那一步不得写版本号（事务回滚），前面的步骤保持已提交"
+    );
     assert!(
         files_with(&dir, ".rebuild-").is_empty(),
         "迁移失败**不得**降级成归档重建"

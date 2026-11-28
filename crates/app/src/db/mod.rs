@@ -38,7 +38,6 @@ use self::types::*;
 pub use self::runs::{BlockedAsk, DanglingCall, CANCEL_REQUESTED_KEY_PREFIX, RECOVERY_KEY_PREFIX};
 pub(crate) use self::schema::delete_session_rows;
 pub(crate) use self::schema::table_exists;
-pub(crate) use self::team_tasks::fail_orphan_running_team_tasks;
 // 「成对历史」判据的唯一解析实现：数「这条 assistant 声明了几次调用」。
 // 不重新导出的话 `use self::types::*` 的 glob 不会把 `pub(crate)` 项传到 `crate::db` 之外。
 pub use self::goals::{

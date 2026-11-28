@@ -64,10 +64,22 @@ pub struct TeamTask {
     pub run_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// 队长已消费这条结论的时刻；`None` = 还没被任何一轮读到（v10 投递标记）。
+    ///
+    /// 「队长本轮结束时到达的成员结论永久丢失」的修法就落在这列上：投递路径是
+    /// `request_input`（只对活跃 run 生效），队长不活跃时结论只落库、这列保持 `NULL`；
+    /// 下一轮的 `team_wait_tasks` 与轮首注入都以「未投递」为判据，而不是靠
+    /// 「相对调用时刻变了」——已完成的结论在快照里不算变化。
+    pub delivered_at: Option<String>,
+    /// 成员最近一条进度摘要（`None` = 还没报过进度）。
+    pub progress: Option<String>,
+    /// `progress` 的写入时刻（前端据此显示「多久没动静」）。
+    pub progress_at: Option<String>,
 }
 
 const TEAM_TASK_COLUMNS: &str = "id, team_session_id, member_id, member_session_id, task, status, \
-                                  result, error, run_id, created_at, updated_at";
+                                  result, error, run_id, created_at, updated_at, \
+                                  delivered_at, progress, progress_at";
 
 fn row_to_team_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTask> {
     Ok(TeamTask {
@@ -82,6 +94,9 @@ fn row_to_team_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTask> {
         run_id: r.get(8)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
+        delivered_at: r.get(11)?,
+        progress: r.get(12)?,
+        progress_at: r.get(13)?,
     })
 }
 
@@ -128,6 +143,9 @@ impl Db {
             run_id: None,
             created_at: ts.clone(),
             updated_at: ts,
+            delivered_at: None,
+            progress: None,
+            progress_at: None,
         })
     }
 
@@ -169,7 +187,18 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// 某成员子会话**当前活跃**的任务（queued/running）。一个成员一条车道，至多一条。
+    /// 某成员子会话**当前正在执行**的任务（`running` 优先）。
+    ///
+    /// # 为什么不能只写 `ORDER BY created_at DESC`
+    ///
+    /// 车道忙时新委派的任务只能停在 `queued`（`start_next_for_member` 让位），而 `queued`
+    /// 一定比 `running` 那条**创建得更晚**——按创建时间倒序取第一条，拿到的永远是**
+    /// 排队的那条**，而不是刚跑完的那条。名册条据此把正在执行的成员显示成「排队中」，
+    /// 更严重的是 `on_member_run_finished` 曾用它定位要收尾的任务（2026-11-28 实测缺陷，
+    /// 见该函数文档）。判据因此改成「`running` 在前，其次按创建顺序」。
+    ///
+    /// 收尾路径**不该**再用本函数定位任务（它按 `run_id` 查，见
+    /// [`Db::team_task_of_run`]）；本函数只服务「这个成员现在在跑什么」这类展示与调度判断。
     pub fn active_team_task_for_member(
         &self,
         member_session_id: &str,
@@ -178,10 +207,96 @@ impl Db {
         let mut stmt = conn.prepare(&format!(
             "SELECT {TEAM_TASK_COLUMNS} FROM team_tasks \
              WHERE member_session_id=?1 AND status IN ('queued','running') \
-             ORDER BY created_at DESC LIMIT 1"
+             ORDER BY (status='running') DESC, created_at ASC LIMIT 1"
         ))?;
         let mut rows = stmt.query_map([member_session_id], row_to_team_task)?;
         Ok(rows.next().transpose()?)
+    }
+
+    /// 某次执行（`runs.id`）承接的任务。**收尾路径的唯一判据**。
+    ///
+    /// 一次成员 run 只对应一条任务，而「这个成员当前活跃任务」可能有多条（running + 排队的），
+    /// 用后者反推收尾对象会在存在排队任务时认错对象：把排队的那条判 failed，真正跑完的
+    /// 那条永远停在 `running`，于是该成员的车道被「有 running 任务」永久拦住。
+    /// 判据只有一个：这条 run 当初登记在哪个任务上（`team_tasks.run_id`）。
+    pub fn team_task_of_run(&self, run_id: &str) -> anyhow::Result<Option<TeamTask>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TEAM_TASK_COLUMNS} FROM team_tasks WHERE run_id=?1 \
+             AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1"
+        ))?;
+        let mut rows = stmt.query_map([run_id], row_to_team_task)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// 记一条成员进度（一句话），供名册条与任务面板显示「在干什么、多久没动静」。
+    ///
+    /// 只对活跃任务生效：终态任务上再写进度会让界面显示「已完成但还在跑 cargo test」。
+    /// 进度是**可覆盖的当前值**，不追加历史（追加历史等于给表引入无界增长的第二条维度）。
+    pub fn set_team_task_progress(&self, id: &str, progress: &str) -> anyhow::Result<bool> {
+        let progress = progress.trim();
+        if progress.is_empty() {
+            return Ok(false);
+        }
+        let ts = crate::clock::now_rfc3339();
+        let n = self.lock()?.execute(
+            "UPDATE team_tasks SET progress=?2, progress_at=?3, updated_at=?3 \
+             WHERE id=?1 AND status IN ('queued','running')",
+            rusqlite::params![id, progress, ts],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 该队长会话里**还没被读过**的终态结论（`delivered_at IS NULL`），按创建顺序。
+    ///
+    /// 这就是「队长本轮结束时到达的成员结论」的拉取入口。旧实现只有推（`request_input`
+    /// 到活跃 run），队长那一刻不在活跃 run 里结论就再也不会被任何人读到：下一轮
+    /// `team_wait_tasks` 的快照基线取**调用时**的状态，已完成的结论不算「变化」，
+    /// 于是它等满超时返回「这段时间内没有新变化」。
+    pub fn undelivered_team_reports(&self, team_session_id: &str) -> anyhow::Result<Vec<TeamTask>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TEAM_TASK_COLUMNS} FROM team_tasks \
+             WHERE team_session_id=?1 AND delivered_at IS NULL \
+               AND status IN ('completed','failed','cancelled') \
+             ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([team_session_id], row_to_team_task)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 同上，但只收「成功完成」的那类（`completed`）。
+    ///
+    /// 轮首注入只该搬**结论**：失败/取消的原因已经由 `deliver_report` 在发生时推给队长了
+    /// （或留在大盘里可见），把它们在下一轮再重复一遍会占上下文又不带新信息。
+    pub fn undelivered_completed_reports(
+        &self,
+        team_session_id: &str,
+    ) -> anyhow::Result<Vec<TeamTask>> {
+        Ok(self
+            .undelivered_team_reports(team_session_id)?
+            .into_iter()
+            .filter(|t| t.status == TEAM_TASK_COMPLETED)
+            .collect())
+    }
+
+    /// 标记这些结论已被队长消费（幂等；已标记的保持原时刻）。
+    pub fn mark_team_reports_delivered(&self, ids: &[String]) -> anyhow::Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ts = crate::clock::now_rfc3339();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut n = 0usize;
+        for id in ids {
+            n += tx.execute(
+                "UPDATE team_tasks SET delivered_at=?2 WHERE id=?1 AND delivered_at IS NULL",
+                rusqlite::params![id, ts],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     /// 标记进入执行（已建出成员 run）。只对 `queued` 生效——已取消的任务不得复活。
@@ -195,6 +310,9 @@ impl Db {
     }
 
     /// 完成：**必须带一条非空结论**。没有结论的「完成」不接受（见模块文档）。
+    ///
+    /// 只接受 `queued` / `running` 的任务：终态任务不能再被改写（一次迟到的回报不该覆盖
+    /// 已完成或已取消的结论）。
     pub fn complete_team_task(&self, id: &str, result: &str) -> anyhow::Result<bool> {
         let result = result.trim();
         if result.is_empty() {
@@ -215,6 +333,22 @@ impl Db {
             "UPDATE team_tasks SET status=?2, error=?3, updated_at=?4 \
              WHERE id=?1 AND status IN ('queued','running')",
             rusqlite::params![id, TEAM_TASK_FAILED, error, ts],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 把一条仍在 `running` 的任务换绑到新的执行（宿主重启后就地续跑）。
+    ///
+    /// 为什么必须换绑：`team_task_of_run` 是收尾的唯一判据，续跑起的是**新 run id**，
+    /// 不换绑的话新 run 收尾时按 run 查不到任务，那条任务会永远停在 `running`——
+    /// 而它占着成员车道，该成员后面所有 `queued` 任务都不再启动。
+    ///
+    /// 只对 `running` 生效：终态任务不得被一次续跑复活。
+    pub fn rebind_team_task_run(&self, id: &str, run_id: &str) -> anyhow::Result<bool> {
+        let ts = crate::clock::now_rfc3339();
+        let n = self.lock()?.execute(
+            "UPDATE team_tasks SET run_id=?2, updated_at=?3 WHERE id=?1 AND status=?4",
+            rusqlite::params![id, run_id, ts, TEAM_TASK_RUNNING],
         )?;
         Ok(n > 0)
     }
@@ -249,24 +383,6 @@ impl Db {
         )?;
         Ok(Some(run_id))
     }
-}
-
-/// 启动恢复：进程重启后，所有还停在 `running` 的任务其成员 run 已不在内存——
-/// 如实标成 failed（原因写明「宿主重启」），由队长决定要不要重派。
-///
-/// `queued` 的任务不动：它们还没有 run，由 `team::runtime::resume_queued` 重新拉起。
-pub fn fail_orphan_running_team_tasks(conn: &Connection) -> anyhow::Result<usize> {
-    let ts = crate::clock::now_rfc3339();
-    let n = conn.execute(
-        "UPDATE team_tasks SET status=?1, error=?2, updated_at=?3 WHERE status=?4",
-        rusqlite::params![
-            TEAM_TASK_FAILED,
-            "宿主重启，执行被中断；可重新委派",
-            ts,
-            TEAM_TASK_RUNNING
-        ],
-    )?;
-    Ok(n)
 }
 
 /// 任务 id：`tt-<毫秒时间戳>-<随机后缀>`。可读、可排序、不撞车。

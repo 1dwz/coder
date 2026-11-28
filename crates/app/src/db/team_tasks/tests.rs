@@ -1,6 +1,5 @@
 //! `team_tasks` 的判定口径。
 
-use super::fail_orphan_running_team_tasks;
 use super::*;
 
 fn fresh(tag: &str) -> Db {
@@ -73,17 +72,106 @@ fn 取消返回关联run且终态任务不可取消() {
     assert!(db.cancel_team_task("nope").is_err(), "不存在 → Err，不编造");
 }
 
-/// 一个成员一条车道：`active_team_task_for_member` 只返回活跃的那条。
+/// 一个成员一条车道：`active_team_task_for_member` 只返回**正在执行**的那条。
+///
+/// 反向对照（2026-11-28 实测）：把 SQL 改回 `ORDER BY created_at DESC` → 会返回刚建的
+/// `queued` 那条，本用例红。这个错误曾导致收尾打在排队任务上、真正跑完的那条永远
+/// `running`、车道永久卡死（见 `team::runtime::tests::成员收尾只动本次执行对应的任务`）。
 #[test]
-fn 成员车道只看活跃任务() {
+fn 成员车道优先返回正在执行的任务() {
     let db = fresh("lane");
     let a = db.create_team_task("lead", "dev", Some("m"), "A").unwrap();
     assert_eq!(
         db.active_team_task_for_member("m").unwrap().unwrap().id,
         a.id
     );
-    db.complete_team_task(&a.id, "done").unwrap();
+    assert!(db.start_team_task(&a.id, "run-a").unwrap());
+    // 车道忙时新委派只能排队。**把 A 钉成较旧的、B 钉成较新的**：
+    // 「按创建时间取最新活跃」这个错误判据只有在 running 那条不是最新时才暴露，
+    // 而 id 带毫秒+序号，同一毫秒建两条时排序不稳——写死时刻让断言不依赖时钟精度。
+    let b = db.create_team_task("lead", "dev", Some("m"), "B").unwrap();
+    assert_eq!(b.status, TEAM_TASK_QUEUED);
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE team_tasks SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",
+            [&a.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE team_tasks SET created_at='2099-01-01T00:00:00Z' WHERE id=?1",
+            [&b.id],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        db.active_team_task_for_member("m").unwrap().unwrap().id,
+        a.id,
+        "「当前执行」必须是 running 的那条，不是最新建的那条"
+    );
+    // 收尾判据是 run_id，与「最新活跃」无关。
+    assert_eq!(
+        db.team_task_of_run("run-a").unwrap().unwrap().id,
+        a.id,
+        "按 run 必须查到它承接的那条任务"
+    );
+    assert!(
+        db.team_task_of_run("run-b").unwrap().is_none(),
+        "B 还没有 run，按 run 查不到"
+    );
+    // 收尾只动 run-a 承接的那条：先按 run 查到任务，再判失败。
+    let of_run = db.team_task_of_run("run-a").unwrap().unwrap();
+    assert_eq!(of_run.id, a.id, "按 run 必须查到它承接的那条任务");
+    assert!(db.fail_team_task(&of_run.id, "没发布结论").unwrap());
+    assert_eq!(
+        db.get_team_task(&a.id).unwrap().unwrap().status,
+        TEAM_TASK_FAILED
+    );
+    assert_eq!(
+        db.get_team_task(&b.id).unwrap().unwrap().status,
+        TEAM_TASK_QUEUED,
+        "排队的那条一个字都不能动"
+    );
+    db.complete_team_task(&b.id, "done").unwrap();
     assert!(db.active_team_task_for_member("m").unwrap().is_none());
+}
+
+/// 进度只写在活跃任务上；未投递结论按「队长会话」取，取走后不再重复。
+#[test]
+fn 进度写活跃任务且结论投递可标记() {
+    let db = fresh("progress");
+    let t = db.create_team_task("lead", "dev", Some("m"), "A").unwrap();
+    assert!(db.start_team_task(&t.id, "run-g").unwrap());
+    assert!(db
+        .set_team_task_progress(&t.id, "正在执行 run_command")
+        .unwrap());
+    let got = db.get_team_task(&t.id).unwrap().unwrap();
+    assert_eq!(got.progress.as_deref(), Some("正在执行 run_command"));
+    assert!(
+        got.progress_at.is_some(),
+        "进度必须自带时刻，否则界面无法显示「多久没动静」"
+    );
+    assert!(db.complete_team_task(&t.id, "做完了").unwrap());
+    assert!(
+        !db.set_team_task_progress(&t.id, "还在跑").unwrap(),
+        "终态任务不得再写进度（否则界面显示「已完成但还在跑」）"
+    );
+
+    let pending = db.undelivered_completed_reports("lead").unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, t.id);
+    assert_eq!(
+        db.mark_team_reports_delivered(std::slice::from_ref(&t.id))
+            .unwrap(),
+        1
+    );
+    assert!(db.undelivered_completed_reports("lead").unwrap().is_empty());
+    assert_eq!(
+        db.mark_team_reports_delivered(std::slice::from_ref(&t.id))
+            .unwrap(),
+        0,
+        "重复标记不得把时刻改掉（幂等）"
+    );
 }
 
 /// 有界性：活跃任务达上限拒绝（`TeamTaskFull`）；终态任务达上限时淘汰最老的。
@@ -121,25 +209,31 @@ fn 活跃达上限拒绝_终态超限淘汰最老() {
     );
 }
 
-/// 启动恢复：running 的任务如实标 failed，queued 不动。
+/// 重启恢复的**新语义**：`running` 的任务不再被标 failed，而是换绑到新 run 继续执行。
+///
+/// 反向对照：把 `recover_after_restart` 改回「批量标 failed」（旧实现
+/// `fail_orphan_running_team_tasks`）→ 本用例红。旧语义下一次 `build.ps1` 部署就会把
+/// 正在执行的成员任务全部作废，用户看到「重启后任务失败」并被迫重新委派。
 #[test]
-fn 孤儿running任务恢复时标失败() {
-    let db = fresh("orphan");
+fn 续跑时任务换绑到新run且不标失败() {
+    let db = fresh("rebind");
     let a = db.create_team_task("lead", "dev", None, "A").unwrap();
-    let b = db.create_team_task("lead", "dev", None, "B").unwrap();
-    db.start_team_task(&a.id, "run-a").unwrap();
-    {
-        let conn = db.lock().unwrap();
-        assert_eq!(fail_orphan_running_team_tasks(&conn).unwrap(), 1);
-    }
-    let a = db.get_team_task(&a.id).unwrap().unwrap();
-    assert_eq!(a.status, TEAM_TASK_FAILED);
-    assert!(a.error.as_deref().unwrap().contains("宿主重启"));
-    assert_eq!(
-        db.get_team_task(&b.id).unwrap().unwrap().status,
-        TEAM_TASK_QUEUED,
-        "queued 不动"
+    assert!(db.start_team_task(&a.id, "run-old").unwrap());
+    // 旧 run 在重启后已不存在；新 run 起跑时把任务换绑过去。
+    assert!(
+        db.rebind_team_task_run(&a.id, "run-new").unwrap(),
+        "running 的任务必须能换绑"
     );
+    let t = db.get_team_task(&a.id).unwrap().unwrap();
+    assert_eq!(t.status, TEAM_TASK_RUNNING, "续跑期间任务仍是 running");
+    assert_eq!(t.run_id.as_deref(), Some("run-new"));
+    assert!(t.error.is_none(), "续跑不得留下「宿主重启」的失败原因");
+    // 收尾判据跟着换绑：按新 run 能查到任务，按旧 run 查不到。
+    assert_eq!(db.team_task_of_run("run-new").unwrap().unwrap().id, a.id);
+    assert!(db.team_task_of_run("run-old").unwrap().is_none());
+    // 终态任务不得被一次续跑复活。
+    assert!(db.complete_team_task(&a.id, "做完了").unwrap());
+    assert!(!db.rebind_team_task_run(&a.id, "run-late").unwrap());
 }
 
 /// 删队长会话级联清任务；删成员子会话不动任务（任务归属队长）。
