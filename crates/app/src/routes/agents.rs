@@ -296,8 +296,8 @@ pub(in crate::routes) async fn team_task_tool_details(
                 "target": b.target,
                 "state": b.state,
                 "elapsed_ms": b.elapsed_ms,
-                "args": d.and_then(|x| x.args.as_deref()).map(|s| clip_detail(s)),
-                "result": d.and_then(|x| x.result.as_deref()).map(|s| clip_detail(s)),
+                "args": d.and_then(|x| x.args.as_deref()).map(clip_detail),
+                "result": d.and_then(|x| x.result.as_deref()).map(clip_detail),
             })
         })
         .collect();
