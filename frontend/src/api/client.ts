@@ -989,6 +989,19 @@ export type AgentMemberState = {
   /** idle / queued / running */
   status: string
   task_id: string | null
+  /**
+   * 成员最近一条进度摘要（v10）。`null` = 还没报过（刚开跑的前几秒是正常的）。
+   *
+   * 这是「成员是不是活着」的唯一可见证据：没有它，名册条上只有 `running` 三个字，
+   * 用户无法区分「在写代码」与「卡死了」。
+   */
+  progress?: string | null
+  /** `progress` 的写入时刻（RFC3339）；前端据此算「多久没动静」。 */
+  progress_at?: string | null
+  /** 当前任务的创建时刻（算「这一项跑了多久」）。 */
+  since?: string | null
+  /** 成员当前 run 的阶段（thinking / tool / …），没有活跃 run 时为 `null`。 */
+  run_phase?: string | null
 }
 
 export type AgentTaskRow = {
@@ -998,6 +1011,8 @@ export type AgentTaskRow = {
   task: string
   result: string | null
   error: string | null
+  /** 成员最近一条进度摘要（v10）。 */
+  progress?: string | null
   created_at: string
   updated_at: string
 }
@@ -1024,6 +1039,8 @@ export type SessionAgentsResponse = {
   is_lead?: boolean
   members: AgentMemberState[]
   tasks: AgentTaskRow[]
+  /** 「进行中 / 排队」的计数（后端算好，避免前端再从任务数组里 filter 一遍正文）。 */
+  counts?: { running: number; queued: number }
 }
 
 type McpResponse = {

@@ -135,3 +135,82 @@ export function mcpReconnectView(args: unknown, result: string | undefined): Too
   }
 }
 
+/**
+ * `team_wait_tasks`——**编排里最容易让人干等的那个工具**。
+ *
+ * 队长在这一行阻塞时（默认 120s、上限 600s），它自己的 run 没有任何事件可发；
+ * 旧的折叠行只有「等待」两字，于是用户盯着一片空白，不知道成员是活着、卡住了，
+ * 还是早就做完了在等超时。这里把三件事直接摆到行上：
+ *
+ * - ① `已等 N 秒` 或 `等了 N 秒超时`：这是「它真的在等」的唯一可见证据；
+ * - ② `M 项在跑`：等待期间还有多少任务在执行；
+ * - ③ `N 项有结果`：这次等待拿到了什么。
+ *
+ * 读数是**结果给的**（`elapsed_secs` / `pending` / `tasks`），不是前端自己计时：
+ * 前端自己数秒会在重连、切会话后与后端分叉，而「等了多久」是服务端事实
+ * （见「服务器权威」：能查就不传，也不要客户端造一份）。
+ */
+export function teamWaitView(args: unknown, result: string | undefined): ToolView {
+  const a = argsOf(args)
+  const env = parseEnvelope(result)
+  const raw = env.raw ?? {}
+  const n = (k: string): number | undefined =>
+    typeof raw[k] === 'number' && Number.isFinite(raw[k]) ? (raw[k] as number) : undefined
+  const elapsed = n('elapsed_secs')
+  const pending = n('pending')
+  const tasks = Array.isArray(raw.tasks) ? raw.tasks : []
+  const timedOut = raw.timed_out === true
+  const cancelled = raw.cancelled === true
+  const timeoutSecs = (() => {
+    const v = a.timeout_secs
+    return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+  })()
+
+  const headline = cancelled
+    ? '等待被停止 · 任务未受影响'
+    : timedOut
+      ? `这段时间没有新变化${elapsed !== undefined ? `（已等 ${elapsed} 秒）` : ''}`
+      : `${tasks.length} 项有新结果`
+
+  const stats: Stat[] = [
+    {
+      text:
+        elapsed === undefined
+          ? ''
+          : timedOut
+            ? `等了 ${elapsed}s`
+            : `已等 ${elapsed}s`,
+    },
+    { text: pending === undefined ? '' : `${pending} 项在跑` },
+  ]
+
+  // 正文：把每个任务的成员与状态逐条列出（等待的产出就是这个）。
+  const lines: string[] = []
+  if (headline) lines.push(headline)
+  if (timeoutSecs !== undefined && !cancelled) lines.push(`本次等待上限 ${timeoutSecs} 秒`)
+  for (const t of tasks) {
+    if (!t || typeof t !== 'object') continue
+    const o = t as Record<string, unknown>
+    const id = typeof o.id === 'string' ? o.id : ''
+    const member = typeof o.member === 'string' ? o.member : ''
+    const status = typeof o.status === 'string' ? o.status : ''
+    lines.push(`- ${id} · ${member} · ${status}`)
+  }
+  return {
+    glyph: '⏳',
+    verb: '等成员',
+    target: headline,
+    role: 'row',
+    stats,
+    // 超时**不是失败**：它是「这段时间没有新变化」，胶囊给 run（进行中）而不是 fail。
+    // 用户点过停止时也不该报错——任务并没有被取消。
+    state: cancelled
+      ? { label: '已停止', tone: 'ok' }
+      : timedOut
+        ? { label: '超时', tone: 'ok' }
+        : { label: '有结果', tone: 'ok' },
+    sev: 0,
+    body: { kind: 'text', text: lines.join('\n') || bodyText(env) || '（无内容）' },
+  }
+}
+
