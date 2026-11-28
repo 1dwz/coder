@@ -94,9 +94,9 @@ pub(crate) fn add_column_if_missing(
 ///
 /// 加列与建表是元数据操作（1～4 ms，不随行数增长）。
 ///
-/// **v10/v11 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
-/// 那两个索引已挪到 [`v11_file_edit_stats`]。v9 库升到 v11 时会补建（`IF NOT EXISTS`），
-/// 因此不存在「v9 现场漏了索引」的形态。
+/// **v12 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
+/// 那两个索引已挪到链尾的 [`v12_exec_gate_and_claim`]。v9 库升到 v12 时会补建
+/// （`IF NOT EXISTS`），因此不存在「v9 现场漏了索引」的形态。
 fn v9_multi_agent(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "sessions", "parent_session_id", "TEXT")?;
     add_column_if_missing(tx, "sessions", "team_id", "TEXT")?;
@@ -127,8 +127,9 @@ fn v9_multi_agent(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///   - `progress` / `progress_at`：成员最近一条进度摘要与写入时刻。
 ///     名册条据此显示「在干什么、多久没动静」，而不是只有 `running` 三个字。
 ///
-/// **v11 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
-/// 那两个索引已挪到 [`v11_file_edit_stats`]（`IF NOT EXISTS`，v9/v10 库升到 v11 时补齐）。
+/// **v12 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
+/// 那两个索引已挪到链尾的 [`v12_exec_gate_and_claim`]（`IF NOT EXISTS`，v9/v10 库升到
+/// v12 时补齐）。
 fn v10_orchestration_visibility(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "team_tasks", "delivered_at", "TEXT")?;
     add_column_if_missing(tx, "team_tasks", "progress", "TEXT")?;
@@ -136,18 +137,16 @@ fn v10_orchestration_visibility(tx: &Transaction<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// v10 → v11：交付里「改动」块的记账表（**当前是链的最后一步，全部索引在这里建**）。
+/// v10 → v11：交付里「改动」块的记账表。
 ///
 /// - 新表 `run_file_edits`：`write_file` / `edit_file` 每次落盘带来的增删行数，
 ///   主键 `(run_id, path)`（同一 run 内同一文件累加）。模型在 `finish_task` 里自报的
 ///   数字是估算，改动量由宿主在工具执行处测量——表是这份读数唯一的持久化载体
 ///   （内存账本会被本仓每次部署的重启清空，而任务会续跑）。
-/// - 索引 `idx_file_edits_session`：交付聚合按「会话树 + 本次任务创建时刻」筛行。
-/// - 补建 v9 的两个索引（`idx_sessions_parent` / `idx_team_tasks_team`）：链尾是它们
-///   唯一的家（门禁 `indexLast`），v9/v10 的库升到 v11 时在这里补齐。
 ///
-/// 索引随行数线性增长（≈3.4 µs/行），是链条上唯一的量级开销——所以统一放最后一步：
-/// 中途失败时此前没有付过这笔代价。新表此刻是空的，给空表建索引同样是元数据操作。
+/// **v12 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
+/// 这一步曾经是链尾所以建过；v12 接上链尾后，索引全部由 [`v12_exec_gate_and_claim`]
+/// 以 `IF NOT EXISTS` 补建（v10 / v11 库升到 v12 时都会补齐，不存在漏建形态）。
 fn v11_file_edit_stats(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS run_file_edits(
@@ -159,7 +158,41 @@ fn v11_file_edit_stats(tx: &Transaction<'_>) -> anyhow::Result<()> {
              created_at TEXT NOT NULL,
              updated_at TEXT NOT NULL,
              PRIMARY KEY(run_id, path)
+         );",
+    )?;
+    Ok(())
+}
+
+/// v11 → v12：交付验证的机械判据 + 任务显式认领 + 返工按 scope 计数（**当前链尾，索引都在这里**）。
+///
+/// - `team_tasks` 追加两列（可空、常量默认 → 不随行数增长）：
+///   - `claimed_at`：这条任务被哪个执行认领的时刻。`NULL` = 还在队列里。认领与
+///     `queued → running` 在同一个条件 `UPDATE` 里完成，两个调度者并发时只有一个拿到 1 行。
+///   - `scope_id`：返工计数的作用域键（`<队长会话>:<目标>`）。一个目标一份预算。
+/// - 新表 `run_execs`：本 run 里**成功执行过**的执行类工具调用。`finish_task` 的验证门禁
+///   据此判「改了代码到底跑没跑过」——在此之前那句话只写在提示词里。
+/// - 新表 `acceptance_rounds`：按 scope 的返工轮次，只增不减（非重置预算）。
+/// - 两个索引与补建 v11 的 `idx_file_edits_session`（链尾是索引唯一的家，门禁 `indexLast`）。
+fn v12_exec_gate_and_claim(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    add_column_if_missing(tx, "team_tasks", "claimed_at", "TEXT")?;
+    add_column_if_missing(tx, "team_tasks", "scope_id", "TEXT")?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS run_execs(
+             run_id TEXT NOT NULL,
+             session_id TEXT NOT NULL,
+             tool TEXT NOT NULL,
+             detail TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             PRIMARY KEY(run_id, tool, detail)
          );
+         CREATE TABLE IF NOT EXISTS acceptance_rounds(
+             scope_id TEXT PRIMARY KEY,
+             team_session_id TEXT NOT NULL,
+             rounds INTEGER NOT NULL DEFAULT 0,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
+         CREATE INDEX IF NOT EXISTS idx_acceptance_team ON acceptance_rounds(team_session_id, updated_at);
          CREATE INDEX IF NOT EXISTS idx_file_edits_session ON run_file_edits(session_id, created_at);
          CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
          CREATE INDEX IF NOT EXISTS idx_team_tasks_team ON team_tasks(team_session_id, created_at);",
@@ -184,6 +217,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         from: 10,
         why: "新增 run_file_edits 表与索引（交付里 files 块的宿主记账）",
         apply: v11_file_edit_stats,
+    },
+    Migration {
+        from: 11,
+        why: "team_tasks 加 claimed_at / scope_id；新增 run_execs（验证门禁）与 acceptance_rounds（返工预算）",
+        apply: v12_exec_gate_and_claim,
     },
 ];
 

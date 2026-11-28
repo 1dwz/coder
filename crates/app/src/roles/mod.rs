@@ -11,12 +11,18 @@
 //! description: 一句话说明
 //! when-use: 什么场景该选它
 //! agent-option: true
+//! tools: read_file, search_code, run_command
+//! can-delegate-to: worker, task-acceptance
 //! ---
 //! 角色正文
 //! ```
 //!
 //! `agent-option` 缺省为 `true`；为 `false` 时只能由 Orchestrator 委派，不出现在主代理选择器。
 //! 文件名（去 `.md`）就是 id，必须与内置 id 不冲突。
+//!
+//! `tools` / `can-delegate-to` 都是**可选白名单**，缺省 = 不限（见 [`Role::allowed_tools`]）：
+//! 它们是能力边界，服务端据此裁剪下发集合与委派目标，而不是写在提示词里等模型自觉。
+//! 写成提示词的话，模型换一种说法就能绕过去。
 
 mod orchestrator;
 mod task_acceptance;
@@ -59,6 +65,17 @@ pub struct Role {
     pub builtin: bool,
     pub source: Option<PathBuf>,
     pub body: String,
+    /// 该角色可用的工具白名单。**空 = 不限**（缺省即空）。
+    ///
+    /// 判据落成 `Role` 上的数据而不是提示词里的一句话：工具集由服务端裁剪，
+    /// 模型看不到被裁掉的工具，也就不会去试一个它本来就用不了的调用。
+    /// 空向量的语义是「没声明」，不是「一个工具都不许」——后者会让新角色开局全盲。
+    pub allowed_tools: Vec<String>,
+    /// 该角色可以把任务派给哪些成员（只对编排者有意义）。**空 = 名册全员**。
+    ///
+    /// 与 [`Self::allowed_tools`] 同一形态：判据是数据，服务端在委派处拒绝，
+    /// 而不是在提示词里写「请不要派给 X」。
+    pub can_delegate_to: Vec<String>,
 }
 
 fn builtin(
@@ -78,6 +95,10 @@ fn builtin(
         builtin: true,
         source: None,
         body: body.trim().to_string(),
+        // 内置角色不设白名单：它们的工具集由身份层（队长 / 成员）决定，
+        // 早于角色元数据。留空 = 不限，行为与引入白名单之前完全一致。
+        allowed_tools: Vec::new(),
+        can_delegate_to: Vec::new(),
     }
 }
 
@@ -179,6 +200,16 @@ fn external_at(path: &Path) -> Option<Role> {
             .or_else(|| crate::frontmatter::value(fm.head, "agent_option")),
     )
     .unwrap_or(true);
+    let allowed_tools = parse_list(
+        crate::frontmatter::value(fm.head, "tools")
+            .or_else(|| crate::frontmatter::value(fm.head, "allowed-tools"))
+            .or_else(|| crate::frontmatter::value(fm.head, "allowed_tools")),
+    );
+    let can_delegate_to = parse_list(
+        crate::frontmatter::value(fm.head, "can-delegate-to")
+            .or_else(|| crate::frontmatter::value(fm.head, "can_delegate_to"))
+            .or_else(|| crate::frontmatter::value(fm.head, "controllable")),
+    );
     Some(Role {
         id,
         name,
@@ -188,7 +219,22 @@ fn external_at(path: &Path) -> Option<Role> {
         builtin: false,
         source: Some(path.to_path_buf()),
         body: body.to_string(),
+        allowed_tools,
+        can_delegate_to,
     })
+}
+
+/// 解析逗号 / 空白分隔的白名单字段。
+///
+/// 两种分隔符都收：`tools: a, b` 与 `tools: a b` 都有人写，而前一种更常见。
+/// 空串 → 空向量（= 没声明 = 不限），不是「全都不许」。
+fn parse_list(v: Option<String>) -> Vec<String> {
+    v.unwrap_or_default()
+        .split([',', '，', ' ', '\t'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// 全部角色：内置在前，外部按 id 稳定排序。
@@ -229,6 +275,37 @@ pub fn is_selectable(id: &str) -> bool {
 
 pub fn is_orchestrator(id: &str) -> bool {
     id.trim() == ORCHESTRATOR_ID
+}
+
+/// 编排者能否把任务派给 `member_id`（`can-delegate-to` 白名单；空 = 名册全员）。
+///
+/// 返回 `Err(理由)` 时调用方（`team::runtime::delegate`）直接拒绝，不再建任务。
+/// 理由里必须列出**允许的目标**：模型只有看到替代项才会改做法，只被告知「不行」
+/// 会诱使它换个措辞重试。
+pub fn can_delegate_to(lead_id: &str, member_id: &str) -> Result<(), String> {
+    let Some(role) = find(lead_id) else {
+        return Ok(()); // 角色不存在：交给调用方的角色校验报更准确的错
+    };
+    if role.can_delegate_to.is_empty() {
+        return Ok(());
+    }
+    if role.can_delegate_to.iter().any(|m| m == member_id) {
+        return Ok(());
+    }
+    Err(format!(
+        "角色 `{lead_id}` 的可委派目标只有：{}；`{member_id}` 不在其中（`can-delegate-to` 白名单）",
+        role.can_delegate_to.join("、")
+    ))
+}
+
+/// 该角色的工具白名单（`None` = 不限）。
+///
+/// 「没声明」与「声明了空」在 frontmatter 里无法区分（都解析成空向量），
+/// 统一按「不限」处理：让一个刚建的角色因为少写一行 frontmatter 就全盲，
+/// 比放过一次过宽的工具集更糟。
+pub fn allowed_tools(id: &str) -> Option<Vec<String>> {
+    let role = find(id)?;
+    (!role.allowed_tools.is_empty()).then_some(role.allowed_tools)
 }
 
 pub fn stored(db: &Db) -> Option<String> {
@@ -304,6 +381,10 @@ fn role_json(r: &Role) -> serde_json::Value {
         "builtin": r.builtin,
         "source": r.source.as_ref().map(|p| p.to_string_lossy().to_string()),
         "default": r.id == DEFAULT_ID,
+        // 两个白名单原样给出（空数组 = 没声明 = 不限）：设置页与名册据此能说清
+        // 「这个角色能做什么、能派给谁」，而不是让用户去读 Agents 文件的 frontmatter。
+        "allowed_tools": r.allowed_tools,
+        "can_delegate_to": r.can_delegate_to,
     })
 }
 

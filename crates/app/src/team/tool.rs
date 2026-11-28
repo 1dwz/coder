@@ -74,10 +74,11 @@ pub fn leader_tool_defs() -> Vec<common::ToolDef> {
     vec![
         def_(
             DELEGATE,
-            "Delegate a bounded task to a team member by id. Returns a task id immediately (asynchronous): the member works in its own session in parallel. Task text must be self-contained (goal, acceptance criteria, relevant files) — the member cannot see this conversation. Delegate independent tasks in one turn, then use team_wait_tasks.",
+            "Delegate a bounded task to a team member by id. Returns a task id immediately (asynchronous): the member works in its own session in parallel. Task text must be self-contained (goal, acceptance criteria, relevant files) — the member cannot see this conversation. Delegate independent tasks in one turn, then use team_wait_tasks.\n\n`scope` names the deliverable this task belongs to (e.g. \"login-fix\"). Every task for the SAME deliverable must reuse the SAME scope: acceptance failures are counted per scope with a hard cap, so a re-assignment after a failed review belongs to the same scope. Omit it for one-off tasks (each task then has its own independent budget).",
             json!({
                 "member": {"type": "string", "description": "Member id from team_list_members."},
-                "task": {"type": "string", "description": "Self-contained task: goal, acceptance criteria, relevant files."}
+                "task": {"type": "string", "description": "Self-contained task: goal, acceptance criteria, relevant files."},
+                "scope": {"type": "string", "description": "Name of the deliverable this task belongs to. Reuse the same name when reassigning work for the same deliverable after a failed review; omit for one-off tasks."}
             }),
             &["member", "task"],
         ),
@@ -203,21 +204,39 @@ fn delegate(state: &SharedState, session_id: &str, args: &serde_json::Value) -> 
         Ok(t) => t.to_string(),
         Err(e) => return json!({"ok": false, "error": e}),
     };
+    // `scope` 可选：缺省 = 这张任务独立成链、不与别人共享返工预算。
+    let scope = args
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let Some((team_id, _)) = team_of(state, session_id) else {
         return json!({"ok": false, "error": "本会话没有绑定团队；用 team_list_members 确认"});
     };
-    match runtime::delegate(state, session_id, &team_id, &member, &task) {
+    match runtime::delegate(state, session_id, &team_id, &member, &task, scope) {
         Ok(t) => json!({
             "ok": true,
             "task_id": t.id,
             "status": t.status,
             "member": t.member_id,
+            "scope": t.scope_id,
             "note": "已受理，成员正在并行执行；用 team_wait_tasks 等结果，或先派下一项。"
         }),
         Err(e) => {
             let msg = format!("{e:#}");
             let full = e.chain().any(|c| c.is::<crate::db::TeamTaskFull>());
-            json!({"ok": false, "error": msg, "task_limit_reached": full})
+            // 返工预算用尽必须与「任务满了」「参数错了」区分开：它是**按规则拒绝**，
+            // 模型该据此向用户交付阻塞，而不是换个措辞重试。
+            let exhausted = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<runtime::AcceptanceExhausted>());
+            let mut out = json!({"ok": false, "error": msg, "task_limit_reached": full});
+            if let Some(x) = exhausted {
+                out["acceptance_exhausted"] = json!(true);
+                out["scope"] = json!(x.scope);
+                out["rounds"] = json!(x.rounds);
+            }
+            out
         }
     }
 }
@@ -279,6 +298,18 @@ fn report(state: &SharedState, session_id: &str, args: &serde_json::Value) -> se
     if !changed {
         return json!({"ok": false, "error": "任务已不处于进行中（可能已被取消），结论未被记录"});
     }
+    // **返工预算**已在 `fail_team_task` 里消耗（唯一判据：任务变成 failed 就消耗一轮，
+    // 覆盖成员回报失败 / run 出错 / 重启起不动全部路径）。这里只把读数带回去，
+    // 让模型知道还剩几轮——不知道预算，它就会一直重派。
+    let mut scope_rounds: Option<(String, i64)> = None;
+    if !done {
+        if let Some(scope) = task.scope_id.clone() {
+            match state.db.acceptance_rounds(&scope) {
+                Ok(n) => scope_rounds = Some((scope, n)),
+                Err(e) => tracing::warn!(task = %id, "读取返工轮次失败（预算仍按规则生效）: {e:#}"),
+            }
+        }
+    }
     let member_id = task.member_id.clone();
     let text = format!(
         "[团队成员 `{member_id}` {}] 任务 {id}\n{result}",
@@ -289,8 +320,14 @@ fn report(state: &SharedState, session_id: &str, args: &serde_json::Value) -> se
         }
     );
     runtime::deliver_report(state, &leader, &[id.to_string()], &text);
-    json!({"ok": true, "task_id": id, "status": if done {"completed"} else {"failed"},
-           "note": "结论已公开发布给队长。"})
+    let mut out = json!({"ok": true, "task_id": id, "status": if done {"completed"} else {"failed"},
+           "note": "结论已公开发布给队长。"});
+    if let Some((scope, rounds)) = scope_rounds {
+        out["scope"] = json!(scope);
+        out["rounds"] = json!(rounds);
+        out["rounds_left"] = json!((runtime::MAX_ACCEPTANCE_ROUNDS - rounds).max(0));
+    }
+    out
 }
 
 fn get_task(state: &SharedState, session_id: &str, args: &serde_json::Value) -> serde_json::Value {

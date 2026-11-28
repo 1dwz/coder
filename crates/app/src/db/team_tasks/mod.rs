@@ -75,11 +75,22 @@ pub struct TeamTask {
     pub progress: Option<String>,
     /// `progress` 的写入时刻（前端据此显示「多久没动静」）。
     pub progress_at: Option<String>,
+    /// 这条任务被**哪一个执行认领**的时刻（v12）。`None` = 还在队列里没人认领。
+    ///
+    /// 认领与 `queued → running` 在**同一个条件 UPDATE** 里完成（[`Db::claim_team_task`]）：
+    /// 两个调度者同时拉起同一张排队任务时，只有一个能拿到 1 行受影响，另一个拿到 0 ——
+    /// 而不是两边各建一个 run、各花一次 LLM 调用跑同一件事。
+    pub claimed_at: Option<String>,
+    /// 返工计数的作用域键（v12，`<队长会话>:<目标>`；`None` = 不计数）。
+    ///
+    /// 验收不通过的轮次记在这个键上：**一个目标一份预算**，不同目标互不资助、
+    /// 已用轮次不因某次通过而回滚（见 `crate::db::Db::bump_acceptance_rounds`）。
+    pub scope_id: Option<String>,
 }
 
 const TEAM_TASK_COLUMNS: &str = "id, team_session_id, member_id, member_session_id, task, status, \
                                   result, error, run_id, created_at, updated_at, \
-                                  delivered_at, progress, progress_at";
+                                  delivered_at, progress, progress_at, claimed_at, scope_id";
 
 fn row_to_team_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTask> {
     Ok(TeamTask {
@@ -97,6 +108,8 @@ fn row_to_team_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTask> {
         delivered_at: r.get(11)?,
         progress: r.get(12)?,
         progress_at: r.get(13)?,
+        claimed_at: r.get(14)?,
+        scope_id: r.get(15)?,
     })
 }
 
@@ -104,12 +117,17 @@ impl Db {
     /// 新建一条 `queued` 任务。满了返回 [`TeamTaskFull`]。
     ///
     /// 先淘汰最老的终态任务再判满：终态任务是历史，让位给新委派比拒绝新委派合理。
+    ///
+    /// `scope_id` 是返工预算的作用域键（`None` = 这张任务不进任何返工链、不计数）。
+    /// 由调用方（`team::runtime::delegate`）给出：**它是「同一个交付物」的身份**，
+    /// 服务端无法从任务正文里猜出来（每轮修复的正文都不一样），只能由队长声明。
     pub fn create_team_task(
         &self,
         team_session_id: &str,
         member_id: &str,
         member_session_id: Option<&str>,
         task: &str,
+        scope_id: Option<&str>,
     ) -> anyhow::Result<TeamTask> {
         if task.trim().is_empty() {
             anyhow::bail!("任务正文不能为空");
@@ -127,8 +145,8 @@ impl Db {
         }
         conn.execute(
             "INSERT INTO team_tasks(id, team_session_id, member_id, member_session_id, task, status, \
-             created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
-            rusqlite::params![id, team_session_id, member_id, member_session_id, task.trim(), TEAM_TASK_QUEUED, ts],
+             created_at, updated_at, scope_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8)",
+            rusqlite::params![id, team_session_id, member_id, member_session_id, task.trim(), TEAM_TASK_QUEUED, ts, scope_id],
         )?;
         self.evict_finished_team_tasks_on(&conn, team_session_id)?;
         Ok(TeamTask {
@@ -146,6 +164,8 @@ impl Db {
             delivered_at: None,
             progress: None,
             progress_at: None,
+            claimed_at: None,
+            scope_id: scope_id.map(str::to_string),
         })
     }
 
@@ -299,11 +319,24 @@ impl Db {
         Ok(n)
     }
 
-    /// 标记进入执行（已建出成员 run）。只对 `queued` 生效——已取消的任务不得复活。
-    pub fn start_team_task(&self, id: &str, run_id: &str) -> anyhow::Result<bool> {
+    /// **认领**：把一条排队任务绑定到一次执行上，返回是否认领成功。
+    ///
+    /// 认领 = `queued → running` **加上** `claimed_at` / `run_id` 的写入，三者在一个条件
+    /// `UPDATE` 里完成。判据是「行是否真的变了」：
+    /// - 1 行 → 这次执行拿到了这张任务；
+    /// - 0 行 → 别人先认领了（或任务已被取消）。**调用方据此放弃自己刚建出的 run**，
+    ///   而不是让两个 run 跑同一件事。
+    ///
+    /// 为什么不能先 `SELECT … WHERE status='queued'` 再 `UPDATE`：两个调度者可以同时读到
+    /// `queued`，各建一个成员 run、各花一次 LLM 调用，症状是「同一个任务做了两遍、两份
+    /// 结论重复投递」，而库里看不出冲突——两次 UPDATE 都成功。
+    ///
+    /// `claimed_at IS NULL` 也进判据：字段已写而状态没跟上的历史残行不得被再次认领。
+    pub fn claim_team_task(&self, id: &str, run_id: &str) -> anyhow::Result<bool> {
         let ts = crate::clock::now_rfc3339();
         let n = self.lock()?.execute(
-            "UPDATE team_tasks SET status=?2, run_id=?3, updated_at=?4 WHERE id=?1 AND status=?5",
+            "UPDATE team_tasks SET status=?2, run_id=?3, claimed_at=?4, updated_at=?4 \
+             WHERE id=?1 AND status=?5 AND claimed_at IS NULL",
             rusqlite::params![id, TEAM_TASK_RUNNING, run_id, ts, TEAM_TASK_QUEUED],
         )?;
         Ok(n > 0)
@@ -327,14 +360,45 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// 任务以失败收尾。
+    ///
+    /// **返工预算在这里消耗**，而不是在各调用点各自记一次：任务变成 `failed` 就是
+    /// 「这一轮产出不可用」这个事实本身，无论它来自成员的 `status=failed`、成员 run
+    /// 出错、还是重启时起不动。把计数挂在「谁调用了我」上，会漏掉最常见的一种
+    /// （成员直接崩掉、没来得及回报）——那时预算永远不消耗，返工可以无限循环。
+    ///
+    /// 取消（`cancelled`）**不**消耗轮次：那是队长的决定，不是一次失败的尝试。
+    ///
+    /// 三件事在**同一个临界区**里完成（读 scope → 改状态 → 累加轮次）：
+    /// 分两次锁会在这把非重入锁上死锁，分两个事务则会留下「任务已失败但预算没扣」的窗口。
     pub fn fail_team_task(&self, id: &str, error: &str) -> anyhow::Result<bool> {
         let ts = crate::clock::now_rfc3339();
-        let n = self.lock()?.execute(
+        let conn = self.lock()?;
+        let scope: Option<(Option<String>, String)> = conn
+            .query_row(
+                "SELECT scope_id, team_session_id FROM team_tasks WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let n = conn.execute(
             "UPDATE team_tasks SET status=?2, error=?3, updated_at=?4 \
              WHERE id=?1 AND status IN ('queued','running')",
             rusqlite::params![id, TEAM_TASK_FAILED, error, ts],
         )?;
-        Ok(n > 0)
+        if n == 0 {
+            return Ok(false);
+        }
+        if let Some((Some(scope), team_session_id)) = scope {
+            // 轮次写失败只告警：任务已经是终态，这里判错会让调用方以为收尾失败、
+            // 进而重复处理同一条任务。少记一轮的代价是「多允许一次重派」。
+            if let Err(e) =
+                super::acceptance_rounds::bump_rounds_on(&conn, &scope, &team_session_id, &ts)
+            {
+                tracing::warn!(task = %id, scope = %scope, "记录返工轮次失败（预算未消耗）: {e:#}");
+            }
+        }
+        Ok(true)
     }
 
     /// 把一条仍在 `running` 的任务换绑到新的执行（宿主重启后就地续跑）。
@@ -346,8 +410,10 @@ impl Db {
     /// 只对 `running` 生效：终态任务不得被一次续跑复活。
     pub fn rebind_team_task_run(&self, id: &str, run_id: &str) -> anyhow::Result<bool> {
         let ts = crate::clock::now_rfc3339();
+        // `claimed_at` 一起换：它是「这条任务现在归哪个执行」的唯一可见读数，
+        // 只换 `run_id` 会让面板显示「已认领」却指不出是谁在跑（续跑起的是新 run）。
         let n = self.lock()?.execute(
-            "UPDATE team_tasks SET run_id=?2, updated_at=?3 WHERE id=?1 AND status=?4",
+            "UPDATE team_tasks SET run_id=?2, claimed_at=?3, updated_at=?3 WHERE id=?1 AND status=?4",
             rusqlite::params![id, run_id, ts, TEAM_TASK_RUNNING],
         )?;
         Ok(n > 0)

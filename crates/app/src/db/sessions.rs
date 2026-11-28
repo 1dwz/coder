@@ -37,7 +37,12 @@ use super::*;
 ///   增删行数，主键 `(run_id, path)`）与索引：模型的数字是估算，改动量是可测量的事实。
 ///   交付聚合按「会话树 + 本次任务创建时刻」，因此编排模式下成员的改动自动计入队长交付
 ///   （见 `crate::file_edits`）。
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+/// - 12：交付验证与返工的机械判据。`team_tasks` 加 `claimed_at`（任务被认领的时刻，
+///   认领与 `queued → running` 在同一个条件 UPDATE 里完成）与 `scope_id`（返工预算的作用域）；
+///   新增 `run_execs`（本 run 里成功执行过的命令，`finish_task` 据此判「改了代码跑没跑过」）
+///   与 `acceptance_rounds`（按 scope 的返工轮次，只增不减）。
+///   索引全部落在迁移链尾（`v12_exec_gate_and_claim`）。
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 
 /// 归档旧库副本，返回时间戳。
 ///

@@ -96,7 +96,18 @@ queued ──► running ──► completed     （只有 team_report 带非空
   任务 id。互相独立的任务可以一次全派出去再 `team_wait_tasks` 统一等——不同成员**真并行**。
 - **一成员一车道**：同一成员的任务按顺序来。「车道忙」= 子会话有活跃 run 或有 `running` 任务
   （**不能**用「有活跃任务」判——刚委派的 `queued` 本身就是活跃的，那会死锁）。
-  启动同步跑完后**只在该任务仍 queued 时**补写 `run_id`，不得用 `running` 覆盖终态。
+- **认领是原子的**（v12）：`claim_team_task` 用一个条件 `UPDATE` 同时写
+  `queued → running` / `run_id` / `claimed_at`（`WHERE id AND status='queued' AND claimed_at IS NULL`），
+  判据是「行是否真的变了」。拿到 0 行的调用方**取消自己刚建出的 run**、不启动。
+  这一步在 `spawn_run` **之前**完成，因此旧实现里「同步跑完后要判断是否仍 queued 才能补写 `run_id`」
+  那段已经整个删掉——不再有任何补写。
+- **返工预算按 scope 计数**（v12）：`team_delegate_task` 的 `scope` 参数声明「这是同一个交付物」，
+  `team_tasks.scope_id` 记下归一化键（`<队长会话>:<scope>`）。**失败消耗一轮**
+  （唯一实现 `fail_team_task` 内的 `bump_rounds_on`：任务变成 `failed` 就是「这一轮不可用」，
+  覆盖成员回报失败 / run 出错 / 重启起不动全部路径；取消不消耗）。达
+  `MAX_ACCEPTANCE_ROUNDS`（3）后委派返回 `AcceptanceExhausted` → 工具层给出
+  `acceptance_exhausted` / `scope` / `rounds`。**按 scope 独立、非重置**：轮次只增不减，
+  别的目标用不完的额度挪不过来，一次「通过」也不回滚。
 - **完成必须带结论**：`complete_team_task` 拒绝空结论；成员 run 结束却没回报 → `failed`
   并如实回注队长（`on_member_run_finished`，由 `agent::finalize_run` 调）。
   **收尾判据是 `run_id`**（`team_task_of_run`），不是「这个成员当前最活跃的任务」：
@@ -145,13 +156,37 @@ queued ──► running ──► completed     （只有 team_report 带非空
 对模型而言看不到的工具完全不可见。执行期仍再判一次，兜住幻觉出的同名调用。
 `team_wait_tasks` 是唯一 async 的工具，`agent` 工具轮把它分流到 `wait_async` 并与取消信号竞速。
 
+`team_delegate_task` 的可选参数 `scope` 是**交付物身份**：同一目标重派时必须复用同一个值，
+否则每次都是一份新预算（返工上限失效）。
+
+## 5.5 交付验证门禁（`verification`）
+
+`finish_task` 在解析参数**之前**先过 `verification::gate`：
+
+```
+本次交付范围内有写类改动  ∧  没有任何一次成功的 run_command / run_background  ⇒  拒绝
+```
+
+- **判据来源**：`run_execs` 表（`Db::record_exec`），写入点在 `agent::execute_tool_round`
+  ——与改动统计同一位置（那一层同时拿到归一化工具名、原始参数、真实结果与 run id）。
+  **只记 `ok:true` 的调用**：失败的执行不证明任何事。
+- **范围与 `files` 块同口径**（本 run + 本次任务期间成员子会话）：两个判据必须同源，
+  否则编排模式下队长交付会被自己的门禁拦下（成员跑过、队长没跑）。
+- **三条边界**：没有写类改动不要求执行（纯问答/调研）；`status=blocked` 放行
+  （如实报告阻塞是正确行为）；库读失败时**降级放行并 `warn!`**——门禁的价值是挡
+  「明知没跑却交付」，不是让一次读库失败把任务永久卡死。
+- **`run_execs` 有界**：主键 `(run_id, tool, detail)` 去重即天然上界，`detail` 截到
+  `MAX_DETAIL_CHARS`（200）；回收走 `prune_run_execs_on`（孤儿行 + 保留窗口），挂周期维护。
+
 ## 6. 依赖方向
 
 ```
-agent    ──► roles
-identity ──► roles / team::def
-agent    ──► team::runtime ──► db::team_tasks
-routes   ──► roles / team::{runtime,def}
+agent        ──► roles
+agent        ──► verification ──► db::run_execs / db::file_edits
+identity     ──► roles / team::def
+tool_assembly ──► identity::tool_whitelist / roles / team::tool
+agent        ──► team::runtime ──► db::team_tasks / db::acceptance_rounds
+routes       ──► roles / team::{runtime,def}
 team ✗→ agent（启动成员 run 经 RunManager::spawn_run 回调；收尾由 agent::finalize_run 调入）
 ```
 
@@ -179,3 +214,9 @@ team ✗→ agent（启动成员 run 经 RunManager::spawn_run 回调；收尾�
   （排队任务被误判失败 → 车道永久卡死）；② 队长不在活跃 run 时的结论改为「未读」，由
   `team_wait_tasks` 与轮首注入补齐（此前永久丢失）；③ 重启恢复由「标 failed 等重派」
   改为「就地续跑」（此前一次部署作废全部在跑任务）。前端加成员车道面板与「等成员」读数。
+- 2026-11-28（第三版）：**纪律从提示词搬到服务端**。`SCHEMA_VERSION` 11 → 12。四件事：
+  ① `finish_task` 增加交付验证门禁（改过文件就必须有一次成功执行，`run_execs` 是证据）；
+  ② 任务**认领**显式化并前移到 `spawn_run` 之前（`claimed_at`，删掉事后补写 `run_id`）；
+  ③ 返工预算按 `scope` 独立计数且非重置（`acceptance_rounds`，达上限拒绝委派）；
+  ④ 角色元数据加工具白名单与可委派白名单（`Roles` 字段 + `tool_assembly::apply_role_tools`
+  + `delegate` 处校验）。四条都由「模型自觉」改为「服务端拒绝」。

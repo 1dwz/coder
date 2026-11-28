@@ -129,6 +129,8 @@ pub(super) async fn execute_tool_round(
         // 规范名只算一次：下面的「是不是提问工具」「是不是写类文件工具」都判它。
         // 各算一次会在容错规则变化时出现「一处认出来、另一处没认出来」。
         let canonical_name = canonical_tool_name(&tool_name);
+        // 执行事实的「跑的是什么」必须在**工具执行之前**取出：`args` 随后被移动进工具。
+        let exec_command = crate::verification::command_of(&args).map(str::to_string);
         // **成员进度上报**：把「我现在在干什么」写成一句话，落 `team_tasks.progress`
         // 并作为一条公开消息推进队长会话的流。
         //
@@ -249,47 +251,28 @@ pub(super) async fn execute_tool_round(
                         ))
                     }
                     Some(name) if name == crate::finish::TOOL_NAME => {
-                        let mut result = crate::finish::execute(&args);
-                        // **交付里的「改动」块由宿主生成**：模型看不到真实行数，它写的数字
-                        // 是估算（实测常差一个量级）。这里用写类工具的真实记账替换掉它，
-                        // 编排模式下连同每位成员的全部改动（判据见 `file_edits` 模块文档）。
+                        // **交付闸门先跑**：本次任务改过文件、却没有任何一次成功的执行类
+                        // 工具调用时，直接拒绝——不解析参数、不装配改动块。
                         //
-                        // 放在 `execute` 之后、返回之前：结果里的 `blocks` 既是模型下一轮
-                        // 看到的形态，也是落库、渲染成结论卡的那一份——一处装配，三处同源。
-                        crate::file_edits::attach_files_block(
+                        // 为什么在 `finish::execute` 之前：门禁的判据是「跑没跑过」，
+                        // 与结论文本无关；先拒可以省掉一次解析，也让模型看到的错误只有
+                        // 一条（「先跑验证」），而不是先被告知「block 的 v 字段为空」。
+                        let requested = args
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        match crate::verification::gate(
                             &state.db,
                             session_id,
                             sink.run_id(),
-                            &mut result,
-                        );
-                        // 任务真的结束了（`finish_task` 成功）：弹一条 **Windows 原生通知**。
-                        //
-                        // 为什么在这里而不是前端：网页的 `Notification` API 在 WebView2 里不可靠，
-                        // 且点击回调 `window.focus()` 拿不到另一个应用的窗口；而人切走的那一刻
-                        // 页面很可能已被节流/挂起——发通知这件事不该依赖网页活着。
-                        //
-                        // 为什么**不**在这里判断「人在不在前台」：服务端不知道（客户端可能在任意
-                        // 一个浏览器里）。那个判断归前端：它在可见且有焦点时不调本接口。
-                        // 目标仍会续跑时**不弹**：中间轮的 finish_task 只是「这一轮结束」，
-                        // 不是任务完成。真正结束的那一轮（目标 complete/paused/blocked）
-                        // 会照常通知。判据与续跑判定同源（`goal::engine::will_continue`）。
-                        if result["ok"] == serde_json::Value::Bool(true)
-                            && !crate::goal::stop::will_continue(&state.db, session_id)
-                        {
-                            let title = state
-                                .db
-                                .get_session(session_id)
-                                .ok()
-                                .flatten()
-                                .map(|s| s.title)
-                                .unwrap_or_default();
-                            crate::toast::notify_run_end(
-                                &state.db,
-                                result["status"].as_str().unwrap_or("done"),
-                                Some(&title),
-                            );
+                            requested,
+                        ) {
+                            Err(msg) => Ok(serde_json::json!({ "ok": false, "error": msg })),
+                            Ok(()) => {
+                                let result = finish_ok(state, session_id, sink, &args);
+                                Ok(result)
+                            }
                         }
-                        Ok(result)
                     }
                     // 团队工具：队长的委派 / 等待 / 查询 / 取消 / 名册，成员的 team_report。
                     // 身份由**会话归属**判（`parent_session_id`），不由模型自报。
@@ -358,9 +341,22 @@ pub(super) async fn execute_tool_round(
         if let Some(snap) = &file_snapshot {
             crate::file_edits::record(&state.db, session_id, sink.run_id(), snap);
         }
-        results[i] = Some(
-            result.unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()})),
+        let outcome =
+            result.unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}));
+        // **执行事实**：成功的 `run_command` / `run_background` 落库，作为 `finish_task`
+        // 验证门禁的唯一判据来源（见 `crate::verification`）。
+        //
+        // 为什么在这里：与改动统计同一个位置——只有这一层同时拿到归一化工具名、原始参数、
+        // 真实结果与 run id。放进工具内部会让每个执行类工具各记一份（第二份判据）。
+        crate::verification::record(
+            &state.db,
+            session_id,
+            sink.run_id(),
+            &canonical_name,
+            exec_command.as_deref(),
+            &outcome,
         );
+        results[i] = Some(outcome);
     }
     if !persist_tool_results(
         state, session_id, sink, calls, &results, &elapsed, messages, msg_ids,
@@ -380,6 +376,54 @@ pub(super) async fn execute_tool_round(
         }
     }
     true
+}
+
+/// `finish_task` **成功路径**的收尾：解析 → 装配权威「改动」块 → 结束通知。
+///
+/// 为什么单独成函数：验证门禁（[`crate::verification::gate`]）必须在**解析之前**拦一次，
+/// 而这三件事只有「交付真的被接受」时才该发生。挤在 `match` 分支里，那次 `match` 会变成
+/// 两层缩进加一百行旁支，改门禁的人极易漏掉后面的装配与通知。
+fn finish_ok(
+    state: &crate::state::SharedState,
+    session_id: &str,
+    sink: &crate::runs::RunSink,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let mut result = crate::finish::execute(args);
+    // **交付里的「改动」块由宿主生成**：模型看不到真实行数，它写的数字是估算
+    // （实测常差一个量级）。这里用写类工具的真实记账替换掉它，编排模式下连同每位成员的
+    // 全部改动（判据见 `file_edits` 模块文档）。
+    //
+    // 放在 `execute` 之后、返回之前：结果里的 `blocks` 既是模型下一轮看到的形态，
+    // 也是落库、渲染成结论卡的那一份——一处装配，三处同源。
+    crate::file_edits::attach_files_block(&state.db, session_id, sink.run_id(), &mut result);
+    // 任务真的结束了（`finish_task` 成功）：弹一条 **Windows 原生通知**。
+    //
+    // 为什么在这里而不是前端：网页的 `Notification` API 在 WebView2 里不可靠，
+    // 且点击回调 `window.focus()` 拿不到另一个应用的窗口；而人切走的那一刻
+    // 页面很可能已被节流/挂起——发通知这件事不该依赖网页活着。
+    //
+    // 为什么**不**在这里判断「人在不在前台」：服务端不知道（客户端可能在任意一个浏览器里）。
+    // 那个判断归前端：它在可见且有焦点时不调本接口。
+    // 目标仍会续跑时**不弹**：中间轮的 finish_task 只是「这一轮结束」，不是任务完成。
+    // 判据与续跑判定同源（`goal::stop::will_continue`）。
+    if result["ok"] == serde_json::Value::Bool(true)
+        && !crate::goal::stop::will_continue(&state.db, session_id)
+    {
+        let title = state
+            .db
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.title)
+            .unwrap_or_default();
+        crate::toast::notify_run_end(
+            &state.db,
+            result["status"].as_str().unwrap_or("done"),
+            Some(&title),
+        );
+    }
+    result
 }
 
 /// 成员执行时的进度上报：写 `team_tasks.progress` + 推给队长会话的流。

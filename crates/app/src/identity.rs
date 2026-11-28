@@ -243,6 +243,29 @@ pub fn role_source(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> Role
     }
 }
 
+/// 本会话生效角色的**工具白名单**（`None` = 不裁剪）。
+///
+/// 判据只有一处实现，且必须与角色来源同源：
+/// - 工作区 `.coder/system.md` 接管了角色正文时 → `None`：白名单描述的是「哪个角色」，
+///   而此刻跑的不是任何一个内置/外部角色的定义，按预设的白名单裁会裁掉用户自己想要的能力。
+/// - 成员子会话 → 成员角色（id 存在 `title` 里，判据与 [`team_layer`] 同一处）；
+///   编排者会话 → 名册首领；普通会话 → 会话绑定角色 / 全局默认。
+/// - 角色没声明 `tools` → `None`（不限），见 [`crate::roles::allowed_tools`]。
+pub(crate) fn tool_whitelist(
+    db: &crate::db::Db,
+    cwd: &str,
+    session: Option<&str>,
+) -> Option<Vec<String>> {
+    if matches!(resolve_role(db, cwd, session).1, RoleSource::Project(_)) {
+        return None;
+    }
+    let id = match team_layer(db, session) {
+        Some(t) => t.source?,
+        None => effective_preset(db, session)?,
+    };
+    crate::roles::allowed_tools(&id)
+}
+
 /// 读工作区的两个角色文件（`.coder/system.md` 优先，`.pi/system.md` 回落）。
 ///
 /// 注意：两个文件都没读到正文时返回 `None`——不能因为「试过 `.pi/system.md`」

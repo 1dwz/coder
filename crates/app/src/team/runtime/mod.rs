@@ -132,7 +132,34 @@ pub fn member_prompt_append(team: &Team, member_id: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- 委派 ----
 
-/// 队长委派一项任务给某位成员：建 `team_tasks` 行 → 建成员子会话 → 立即返回任务。
+/// 同一个 scope 最多允许的返工轮次（验收不通过的次数）。
+///
+/// 取 3：一次「实现 → 验收不通过 → 修复 → 再验收」循环已经耗掉两整次成员执行；
+/// 三轮之后还没通过，问题通常不在执行质量（需求没对齐、验收标准本身有歧义、
+/// 或者这个目标根本做不动），继续重派只是把同一笔开销再付一次。
+///
+/// **按 scope 独立计数、不重置**：别的目标用不完的轮次挪不过来，某次「通过」也不把
+/// 用掉的轮次还回来（见 `crate::db::Db::bump_acceptance_rounds`）。
+pub const MAX_ACCEPTANCE_ROUNDS: i64 = 3;
+
+/// 某个 scope 的返工预算已用尽时 `delegate` 返回的错误（调用方据此 409 / 结构化提示，
+/// 不是 500——它是「按规则拒绝」，不是故障）。
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "目标 `{scope}` 已经返工 {rounds} 轮（上限 {MAX_ACCEPTANCE_ROUNDS}），不再接受新的委派。\
+     请把当前状态如实交付给用户（status=blocked 或 partial + 说明卡在哪），\
+     而不是第 {next} 次重派同一个目标",
+    next = rounds + 1
+)]
+pub struct AcceptanceExhausted {
+    pub scope: String,
+    pub rounds: i64,
+}
+
+/// 委派一项任务给某位成员：建 `team_tasks` 行 → 建成员子会话 → 立即返回任务。
+///
+/// `scope` = 返工预算的作用域名（同一个交付物的所有任务用同一个名字）。
+/// `None` 表示这次委派不进任何返工链——**每个任务各自独立**，不共享预算。
 ///
 /// **异步**：这里不启动成员 run（启动由 [`start_next_for_member`] 在队长本轮工具结果
 /// 落库后统一做——成员 run 需要队长 run 已注册活跃位，而 `spawn_run` 回调在同一时刻可用）。
@@ -144,6 +171,7 @@ pub fn delegate(
     team_id: &str,
     member_id: &str,
     task: &str,
+    scope: Option<&str>,
 ) -> anyhow::Result<TeamTask> {
     let Some(team) = def::load(team_id) else {
         anyhow::bail!("团队 {team_id} 不存在或不可用");
@@ -162,12 +190,35 @@ pub fn delegate(
     if crate::roles::find(&member.id).is_none() {
         anyhow::bail!("成员 `{member_id}` 的角色不存在");
     }
+    // 角色的**可委派白名单**（`can-delegate-to`，空 = 名册全员）。判据住角色元数据，
+    // 不写在提示词里：写在提示词里的话，模型换一种说法就能绕过去。
+    if let Err(reason) = crate::roles::can_delegate_to(&team.lead, &member.id) {
+        anyhow::bail!("{reason}");
+    }
+    // 返工预算：达上限的目标不再接受新委派。判据读库（不是读内存计数），
+    // 因此跨重启仍然生效——本仓每次部署都会重启进程，而任务会续跑。
+    let scope_name = scope.map(str::trim).filter(|s| !s.is_empty());
+    let scope_id = scope_name.map(|s| format!("{leader_session}:{s}"));
+    if let Some(sid) = scope_id.as_deref() {
+        let rounds = state.db.acceptance_rounds(sid)?;
+        if rounds >= MAX_ACCEPTANCE_ROUNDS {
+            return Err(AcceptanceExhausted {
+                scope: scope_name.unwrap_or_default().to_string(),
+                rounds,
+            }
+            .into());
+        }
+    }
     // 成员子会话：每成员一条、跨任务复用（它有自己的历史，后续任务能看到自己之前做过什么）。
     let member_session = ensure_member_session(state, leader_session, team_id, &member.id)?;
-    let t = state
-        .db
-        .create_team_task(leader_session, &member.id, Some(&member_session), task)?;
-    tracing::info!(task = %t.id, member = %member.id, "已委派团队任务");
+    let t = state.db.create_team_task(
+        leader_session,
+        &member.id,
+        Some(&member_session),
+        task,
+        scope_id.as_deref(),
+    )?;
+    tracing::info!(task = %t.id, member = %member.id, scope = ?scope_id, "已委派团队任务");
     start_next_for_member(state, leader_session, &member.id);
     Ok(t)
 }
@@ -269,27 +320,21 @@ pub fn start_next_for_member(
             return None;
         }
     };
-    if !state.db.start_team_task(&next.id, &run.id).unwrap_or(false) {
-        // 刚被取消：run 已建但不该跑。取消它，不留孤儿。
+    if !state.db.claim_team_task(&next.id, &run.id).unwrap_or(false) {
+        // 没认领到：要么刚被取消，要么另一个调度者先认领了。run 已建但不该跑——
+        // 取消它，不留一个「跑了但没人认账」的孤儿执行。
         state.runs.request_cancel(&run.id);
+        tracing::info!(task = %next.id, run = %run.id, "任务未被认领到（已取消或已被他人认领），放弃本次执行");
         return None;
     }
     if !state.runs.spawn_run(&run.id) {
         tracing::error!(run = %run.id, "成员 run 启动回调未登记（装配不完整）");
     }
-    // 测试里的 mock 成员（未配置 LLM）会**同步**跑完整个 run：`spawn_run` 返回时成员
-    // 子会话可能已经收尾、`on_member_run_finished` 也已经把任务判为 failed。
-    // 此时再补写一次 `running` 会把已落地的终态覆盖回去，任务永远停在 running。
-    // 因此只补「仍是 queued」的那一条，终态一律不动。
-    match state.db.get_team_task(&next.id) {
-        Ok(Some(t)) if t.status == crate::db::TEAM_TASK_QUEUED => {
-            if let Err(e) = state.db.start_team_task(&next.id, &run.id) {
-                tracing::warn!(task = %next.id, "启动成员 run 时登记任务失败: {e:#}");
-            }
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!(task = %next.id, "读任务状态失败，未补写 run id: {e:#}"),
-    }
+    // 这里**不再补写** `run_id` / `running`：认领（`claim_team_task`）在 `spawn_run`
+    // 之前就完成了，状态与 run 归属已经是权威值。
+    //
+    // 旧实现在 `spawn_run` 之后补写一次，须靠「仍是 queued 才写」来避开「mock 成员同步
+    // 跑完后覆盖终态」的坑；认领前移之后这个坑整体消失——补写本身就没有存在的理由了。
     Some(run.id)
 }
 

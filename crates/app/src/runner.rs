@@ -410,9 +410,10 @@ mod tests {
                 crate::roles::DEFAULT_ID,
                 Some(&member.id),
                 "做事",
+                None,
             )
             .unwrap();
-        assert!(state.db.start_team_task(&task.id, &run.id).unwrap());
+        assert!(state.db.claim_team_task(&task.id, &run.id).unwrap());
 
         let r = recover_one(&state, &current(&state, &run));
         assert_eq!(
@@ -481,9 +482,10 @@ mod tests {
                 crate::roles::DEFAULT_ID,
                 Some(&member.id),
                 "把测试跑通",
+                None,
             )
             .unwrap();
-        assert!(state.db.start_team_task(&task.id, &old.id).unwrap());
+        assert!(state.db.claim_team_task(&task.id, &old.id).unwrap());
         // 模拟：进程重启前那个 run 还在跑，重启后它已被收成 interrupted。
         state.db.finish_run_or_log(&old.id, "interrupted", None);
 

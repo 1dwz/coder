@@ -15,15 +15,15 @@ fn fresh(tag: &str) -> Db {
 fn 任务从排队到完成且完成必须带结论() {
     let db = fresh("lifecycle");
     let t = db
-        .create_team_task("lead", "dev", Some("m-dev"), "写登录页")
+        .create_team_task("lead", "dev", Some("m-dev"), "写登录页", None)
         .unwrap();
     assert_eq!(t.status, TEAM_TASK_QUEUED);
     assert!(
-        db.start_team_task(&t.id, "run-1").unwrap(),
+        db.claim_team_task(&t.id, "run-1").unwrap(),
         "queued 才能进 running"
     );
     assert!(
-        !db.start_team_task(&t.id, "run-2").unwrap(),
+        !db.claim_team_task(&t.id, "run-2").unwrap(),
         "running 不得再 start 一次"
     );
     assert!(
@@ -48,7 +48,7 @@ fn 任务从排队到完成且完成必须带结论() {
 #[test]
 fn 取消返回关联run且终态任务不可取消() {
     let db = fresh("cancel");
-    let q = db.create_team_task("lead", "dev", None, "A").unwrap();
+    let q = db.create_team_task("lead", "dev", None, "A", None).unwrap();
     assert_eq!(
         db.cancel_team_task(&q.id).unwrap(),
         Some(None),
@@ -59,11 +59,11 @@ fn 取消返回关联run且终态任务不可取消() {
         TEAM_TASK_CANCELLED
     );
     assert!(
-        !db.start_team_task(&q.id, "r").unwrap(),
+        !db.claim_team_task(&q.id, "r").unwrap(),
         "已取消的任务不得复活"
     );
-    let r = db.create_team_task("lead", "dev", None, "B").unwrap();
-    db.start_team_task(&r.id, "run-9").unwrap();
+    let r = db.create_team_task("lead", "dev", None, "B", None).unwrap();
+    db.claim_team_task(&r.id, "run-9").unwrap();
     assert_eq!(
         db.cancel_team_task(&r.id).unwrap(),
         Some(Some("run-9".into()))
@@ -80,16 +80,20 @@ fn 取消返回关联run且终态任务不可取消() {
 #[test]
 fn 成员车道优先返回正在执行的任务() {
     let db = fresh("lane");
-    let a = db.create_team_task("lead", "dev", Some("m"), "A").unwrap();
+    let a = db
+        .create_team_task("lead", "dev", Some("m"), "A", None)
+        .unwrap();
     assert_eq!(
         db.active_team_task_for_member("m").unwrap().unwrap().id,
         a.id
     );
-    assert!(db.start_team_task(&a.id, "run-a").unwrap());
+    assert!(db.claim_team_task(&a.id, "run-a").unwrap());
     // 车道忙时新委派只能排队。**把 A 钉成较旧的、B 钉成较新的**：
     // 「按创建时间取最新活跃」这个错误判据只有在 running 那条不是最新时才暴露，
     // 而 id 带毫秒+序号，同一毫秒建两条时排序不稳——写死时刻让断言不依赖时钟精度。
-    let b = db.create_team_task("lead", "dev", Some("m"), "B").unwrap();
+    let b = db
+        .create_team_task("lead", "dev", Some("m"), "B", None)
+        .unwrap();
     assert_eq!(b.status, TEAM_TASK_QUEUED);
     {
         let conn = db.lock().unwrap();
@@ -140,8 +144,10 @@ fn 成员车道优先返回正在执行的任务() {
 #[test]
 fn 进度写活跃任务且结论投递可标记() {
     let db = fresh("progress");
-    let t = db.create_team_task("lead", "dev", Some("m"), "A").unwrap();
-    assert!(db.start_team_task(&t.id, "run-g").unwrap());
+    let t = db
+        .create_team_task("lead", "dev", Some("m"), "A", None)
+        .unwrap();
+    assert!(db.claim_team_task(&t.id, "run-g").unwrap());
     assert!(db
         .set_team_task_progress(&t.id, "正在执行 run_command")
         .unwrap());
@@ -181,11 +187,11 @@ fn 进度写活跃任务且结论投递可标记() {
 fn 活跃达上限拒绝_终态超限淘汰最老() {
     let db = fresh("bounded");
     for i in 0..MAX_TASKS_PER_SESSION {
-        db.create_team_task("lead", "dev", None, &format!("活跃{i}"))
+        db.create_team_task("lead", "dev", None, &format!("活跃{i}"), None)
             .unwrap();
     }
     let err = db
-        .create_team_task("lead", "dev", None, "溢出")
+        .create_team_task("lead", "dev", None, "溢出", None)
         .unwrap_err();
     assert!(
         err.is::<TeamTaskFull>(),
@@ -197,7 +203,9 @@ fn 活跃达上限拒绝_终态超限淘汰最老() {
     for t in &all {
         db.complete_team_task(&t.id, "ok").unwrap();
     }
-    let extra = db.create_team_task("lead", "dev", None, "新的").unwrap();
+    let extra = db
+        .create_team_task("lead", "dev", None, "新的", None)
+        .unwrap();
     assert_ne!(extra.id, oldest);
     assert!(
         db.get_team_task(&oldest).unwrap().is_none(),
@@ -217,8 +225,8 @@ fn 活跃达上限拒绝_终态超限淘汰最老() {
 #[test]
 fn 续跑时任务换绑到新run且不标失败() {
     let db = fresh("rebind");
-    let a = db.create_team_task("lead", "dev", None, "A").unwrap();
-    assert!(db.start_team_task(&a.id, "run-old").unwrap());
+    let a = db.create_team_task("lead", "dev", None, "A", None).unwrap();
+    assert!(db.claim_team_task(&a.id, "run-old").unwrap());
     // 旧 run 在重启后已不存在；新 run 起跑时把任务换绑过去。
     assert!(
         db.rebind_team_task_run(&a.id, "run-new").unwrap(),
@@ -245,7 +253,8 @@ fn 删队长会话级联清任务() {
     db.set_session_team(&s.id, None, Some("dev-team")).unwrap();
     db.set_session_team(&m.id, Some(&s.id), Some("dev-team"))
         .unwrap();
-    db.create_team_task(&s.id, "dev", Some(&m.id), "A").unwrap();
+    db.create_team_task(&s.id, "dev", Some(&m.id), "A", None)
+        .unwrap();
     db.delete_session(&m.id).unwrap();
     assert_eq!(
         db.list_team_tasks(&s.id).unwrap().len(),
@@ -265,7 +274,79 @@ fn 删队长会话级联清任务() {
 #[test]
 fn 空正文拒绝() {
     let db = fresh("misc");
-    assert!(db.create_team_task("lead", "dev", None, "   ").is_err());
+    assert!(db
+        .create_team_task("lead", "dev", None, "   ", None)
+        .is_err());
+}
+
+/// 认领把「时刻」与「执行」一起写下来：`claimed_at` 是这条事实唯一的可见读数。
+///
+/// 反向对照：把 `claim_team_task` 的 `claimed_at=?4` 去掉 → 「认领必须留下时刻」红。
+#[test]
+fn 认领记录时刻且不可重复认领() {
+    let db = fresh("claim");
+    let t = db
+        .create_team_task("lead", "dev", Some("m"), "A", None)
+        .unwrap();
+    assert!(t.claimed_at.is_none(), "刚建出来的任务还没被认领");
+    assert!(db.claim_team_task(&t.id, "run-1").unwrap());
+    let got = db.get_team_task(&t.id).unwrap().unwrap();
+    assert_eq!(got.status, TEAM_TASK_RUNNING);
+    assert_eq!(got.run_id.as_deref(), Some("run-1"));
+    assert!(got.claimed_at.is_some(), "认领必须留下时刻：{got:?}");
+    assert!(
+        !db.claim_team_task(&t.id, "run-2").unwrap(),
+        "已被认领的任务不得被第二个执行抢走（并发调度的唯一防线）"
+    );
+}
+
+/// **失败消耗返工预算**，取消不消耗，且不同 scope 各算各的。
+///
+/// 判据落在 `fail_team_task` 上而不是各个回报路径上：成员直接崩掉、没来得及回报时
+/// 只有这条路径会跑——计数挂在回报上的话，最常见的那种失败永远不会消耗预算。
+///
+/// 反向对照：删掉 `fail_team_task` 里那段 `bump_rounds_on` → 「一次失败 = 一轮」红。
+#[test]
+fn 失败消耗返工预算而取消不消耗() {
+    let db = fresh("budget");
+    let scope = "lead:登录页";
+    let a = db
+        .create_team_task("lead", "dev", Some("m"), "第一轮", Some(scope))
+        .unwrap();
+    db.fail_team_task(&a.id, "没做完").unwrap();
+    assert_eq!(db.acceptance_rounds(scope).unwrap(), 1, "一次失败 = 一轮");
+
+    let b = db
+        .create_team_task("lead", "dev", Some("m"), "第二轮", Some(scope))
+        .unwrap();
+    db.cancel_team_task(&b.id).unwrap();
+    assert_eq!(
+        db.acceptance_rounds(scope).unwrap(),
+        1,
+        "取消是队长的决定，不算一次失败的尝试"
+    );
+
+    let c = db
+        .create_team_task("lead", "dev", Some("m"), "别的目标", Some("lead:注册页"))
+        .unwrap();
+    db.fail_team_task(&c.id, "也不顺").unwrap();
+    assert_eq!(
+        db.acceptance_rounds(scope).unwrap(),
+        1,
+        "另一个 scope 的失败不得消耗这个 scope 的预算"
+    );
+    assert_eq!(db.acceptance_rounds("lead:注册页").unwrap(), 1);
+
+    // 没有 scope 的任务不进任何返工链。
+    let d = db
+        .create_team_task("lead", "dev", Some("m"), "一次性任务", None)
+        .unwrap();
+    db.fail_team_task(&d.id, "失败").unwrap();
+    assert_eq!(
+        db.acceptance_rounds(scope).unwrap(),
+        1,
+        "无 scope 的任务不消耗任何预算"
+    );
 }
 
 /// 成员子会话的身份是 `parent_session_id`，**不是** `team_id`。

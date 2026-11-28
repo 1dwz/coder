@@ -172,6 +172,15 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
         --   delivered_at  队长已消费这条结论的时刻；NULL = 还没被任何一轮读到。
         --   progress      成员最近一条进度摘要（一句话，例如「正在执行 run_command」）。
         --   progress_at   上一条的写入时刻（前端据此显示「多久没动静」）。
+        --
+        -- v12 再追加两列（同样只能在末尾）：
+        --   claimed_at    这条任务被**哪一个执行认领**的时刻。`NULL` = 还在队列里没人认领。
+        --                 认领与状态迁移在**同一个条件 UPDATE** 里完成（`claim_team_task`）：
+        --                 两个调度者同时拉起同一张 `queued` 任务时只有一个能成功，另一个
+        --                 拿到 0 行受影响——而不是两边各建一个 run。
+        --   scope_id      返工计数的作用域键（`<队长会话>:<目标>`）。验收不通过的次数记在
+        --                 这个键上，一个目标一份预算、互不资助（见 `MAX_ACCEPTANCE_ROUNDS`）。
+        --                 `NULL` = 该任务没有落进任何返工链，永远不计数。
         CREATE TABLE IF NOT EXISTS team_tasks(
             id TEXT PRIMARY KEY,
             team_session_id TEXT NOT NULL,
@@ -186,7 +195,9 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             updated_at TEXT NOT NULL,
             delivered_at TEXT,
             progress TEXT,
-            progress_at TEXT
+            progress_at TEXT,
+            claimed_at TEXT,
+            scope_id TEXT
         );
         -- 写类工具（`write_file` / `edit_file`）每次落盘带来的增删行数（v11）：
         -- 交付里 `files` 块的**唯一来源**，不再由模型估算（见 `crate::file_edits`）。
@@ -208,6 +219,41 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             PRIMARY KEY(run_id, path)
+        );
+        -- 本 run 里**成功执行过**的执行类工具调用（v12）。
+        --
+        -- 为什么需要它：`finish_task` 的交付要求「改了代码就实际跑过验证」，而在此之前
+        -- 那句话只写在提示词里——模型完全可以改完文件直接交付，卡片上一切正常。
+        -- 「跑过没有」是可查的事实（工具真的执行了、结果 `ok`），所以由宿主记账，
+        -- 交付时据此判一次，而不是信任模型的叙述。
+        --
+        -- 主键 `(run_id, tool, detail)`：同一条命令在一次 run 里重复执行只留一行
+        -- （去重即天然有界，行数 ≤ 一次 run 里不同命令的条数）。
+        -- `detail` 只存命令的**前缀**（上限 `crate::verification::MAX_DETAIL_CHARS`）：
+        -- 它的作用是人读「跑的是什么」，不是复现命令。
+        --
+        -- 回收：孤儿行（run 已不存在）+ 超过保留窗口的行，挂周期维护
+        -- （`Db::maintain_storage`），不只挂启动期。
+        CREATE TABLE IF NOT EXISTS run_execs(
+            run_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            tool TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(run_id, tool, detail)
+        );
+        -- 验收返工的按 scope 计数（v12）。
+        --
+        -- 一个 scope（`<队长会话>:<目标名>`）一条行，`rounds` 只增不减：返工预算
+        -- **非重置**——别的 scope 用不完的轮次不能挪给这个 scope，一次「通过」也不会
+        -- 把用掉的轮次还回来（否则反复打回可以无限续命）。
+        -- 达上限后委派直接拒绝（`team::runtime::delegate`），队长据此向用户交付阻塞，
+        -- 而不是第 N 次重派同一个目标。
+        CREATE TABLE IF NOT EXISTS acceptance_rounds(
+            scope_id TEXT PRIMARY KEY,
+            team_session_id TEXT NOT NULL,
+            rounds INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
         );
 ",
     )?;
@@ -235,7 +281,11 @@ pub(in crate::db) fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
         CREATE INDEX IF NOT EXISTS idx_team_tasks_team ON team_tasks(team_session_id, created_at);
         -- v11：交付聚合按「会话树 + 本次任务的创建时刻」筛成员会话的改动行。
-        CREATE INDEX IF NOT EXISTS idx_file_edits_session ON run_file_edits(session_id, created_at);",
+        CREATE INDEX IF NOT EXISTS idx_file_edits_session ON run_file_edits(session_id, created_at);
+        -- v12：验证门禁按「会话树 + 本次任务的创建时刻」筛成功执行行（口径与上面那条同源）。
+        CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
+        -- v12：返工计数按队长会话筛（级联删与过期清理都按这一列）。
+        CREATE INDEX IF NOT EXISTS idx_acceptance_team ON acceptance_rounds(team_session_id, updated_at);",
     )?;
     // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
     // （应用层 check-then-insert 非原子，两个并发 /api/chat 可双双通过检查）。
@@ -265,6 +315,8 @@ pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result
     // 写类工具的改动读数（`run_file_edits`）：按会话列删，而不是按 run 子查询——
     // 成员子会话的 run 属于成员会话，删成员会话时它们要在同一条路径上一起走。
     conn.execute("DELETE FROM run_file_edits WHERE session_id=?1", [id])?;
+    // 成功执行记录（`run_execs`）：与上面同一条口径（按会话列删）。
+    conn.execute("DELETE FROM run_execs WHERE session_id=?1", [id])?;
     conn.execute("DELETE FROM runs WHERE session_id=?1", [id])?;
     conn.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
     conn.execute("DELETE FROM compactions WHERE session_id=?1", [id])?;
@@ -278,6 +330,12 @@ pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result
     // 团队任务：以**队长会话**为归属（`team_session_id`）。成员子会话被单独删时不清任务
     // ——任务归属队长，成员会话 id 置空由 `team::detach_member_session` 处理。
     conn.execute("DELETE FROM team_tasks WHERE team_session_id=?1", [id])?;
+    // 返工计数：同样以队长会话为归属。漏删的后果是「同一个 scope 名在新会话里继续吃
+    // 上一个会话的预算」，而且没有任何报错——只能靠这条。
+    conn.execute(
+        "DELETE FROM acceptance_rounds WHERE team_session_id=?1",
+        [id],
+    )?;
     conn.execute("DELETE FROM sessions WHERE id=?1", [id])?;
     Ok(())
 }

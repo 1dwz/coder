@@ -91,6 +91,8 @@ mod tool_catalog;
 /// 工具参数 schema DSL：纯 JSON 构造，供工具定义与插件注册共用。
 mod tool_schema;
 mod tools;
+/// 交付前的验证门禁：改了文件就必须真跑过命令（`run_execs` 是唯一判据来源）。
+mod verification;
 mod win_dialog;
 mod workspaces;
 

@@ -42,6 +42,7 @@ async fn 委派创建成员子会话且没回报则失败() {
         def::ORCHESTRATOR_ID,
         roles::DEFAULT_ID,
         "实现登录页，验收：能输入账号密码",
+        None,
     )
     .unwrap();
     assert_eq!(t.status, crate::db::TEAM_TASK_QUEUED);
@@ -115,7 +116,7 @@ async fn 成员必须发布结论且不能越权() {
 
     let t = state
         .db
-        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "写登录页")
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "写登录页", None)
         .unwrap();
     let denied: serde_json::Value = serde_json::from_str(&crate::team::tool::execute(
         &state,
@@ -159,7 +160,7 @@ async fn 成员必须发布结论且不能越权() {
 #[tokio::test]
 async fn 委派不存在的成员明确拒绝() {
     let (state, lead, _guard) = setup("bad-member");
-    let e = delegate(&state, &lead, def::ORCHESTRATOR_ID, "不存在的人", "x").unwrap_err();
+    let e = delegate(&state, &lead, def::ORCHESTRATOR_ID, "不存在的人", "x", None).unwrap_err();
     assert!(format!("{e:#}").contains("没有成员"));
     assert!(state.db.list_team_tasks(&lead).unwrap().is_empty());
 }
@@ -325,12 +326,12 @@ async fn 成员收尾只动本次执行对应的任务() {
 
     let a = state
         .db
-        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "A 正在跑")
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "A 正在跑", None)
         .unwrap();
-    assert!(state.db.start_team_task(&a.id, "run-a").unwrap());
+    assert!(state.db.claim_team_task(&a.id, "run-a").unwrap());
     let b = state
         .db
-        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "B 在排队")
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "B 在排队", None)
         .unwrap();
     assert_eq!(b.status, "queued", "前置：车道忙时新任务必须排队");
     // **让 B 成为「最新活跃」。** 「按创建时间取最新活跃」这个错误判据只有在
@@ -402,9 +403,9 @@ async fn 队长不在本轮时结论留作未投递并在下一轮取走() {
         .unwrap();
     let t = state
         .db
-        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "做点事")
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "做点事", None)
         .unwrap();
-    assert!(state.db.start_team_task(&t.id, "run-x").unwrap());
+    assert!(state.db.claim_team_task(&t.id, "run-x").unwrap());
     // 队长此刻没有活跃 run（本轮已结束）——这正是「结论永久丢失」的现场。
     deliver_report(&state, &lead, std::slice::from_ref(&t.id), "结论正文");
     assert!(
@@ -448,9 +449,9 @@ async fn 等待任务会返回已完成但未读的结论() {
         .unwrap();
     let t = state
         .db
-        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "做点事")
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "做点事", None)
         .unwrap();
-    assert!(state.db.start_team_task(&t.id, "run-y").unwrap());
+    assert!(state.db.claim_team_task(&t.id, "run-y").unwrap());
     assert!(state.db.complete_team_task(&t.id, "已经做完了").unwrap());
 
     let out = crate::team::tool::wait_async(
@@ -478,6 +479,60 @@ async fn 等待任务会返回已完成但未读的结论() {
     );
 }
 
+/// 返工预算：同一 scope 三轮失败后**委派被拒**；别的 scope 不受影响。
+///
+/// 反向对照：把 `delegate` 里 `rounds >= MAX_ACCEPTANCE_ROUNDS` 那段删掉 →
+/// 「第四轮被拒」红（会一直重派同一个目标，正是这条规则要挡的形态）。
+#[tokio::test]
+async fn 返工预算用尽后拒绝再委派() {
+    let (state, lead, _guard) = setup("acceptance-exhausted");
+    let scope = "登录页";
+    let scope_id = format!("{lead}:{scope}");
+    for i in 1..=MAX_ACCEPTANCE_ROUNDS {
+        let t = delegate(
+            &state,
+            &lead,
+            def::ORCHESTRATOR_ID,
+            roles::DEFAULT_ID,
+            &format!("第 {i} 轮：实现登录页"),
+            Some(scope),
+        )
+        .unwrap();
+        // mock 成员不会回报结论 → 任务以 failed 收尾 → 消耗一轮预算。
+        let done = wait_task(&state, &t.id).await;
+        assert_eq!(done.status, "failed", "第 {i} 轮应当以失败收尾");
+        assert_eq!(
+            state.db.acceptance_rounds(&scope_id).unwrap(),
+            i,
+            "第 {i} 轮失败后预算应累计到 {i}（非重置）"
+        );
+    }
+    let e = delegate(
+        &state,
+        &lead,
+        def::ORCHESTRATOR_ID,
+        roles::DEFAULT_ID,
+        "第 4 轮：再改一遍登录页",
+        Some(scope),
+    )
+    .unwrap_err();
+    assert!(
+        e.chain().any(|c| c.is::<AcceptanceExhausted>()),
+        "达上限必须按规则拒绝（不是 500，也不是静默再派一次）：{e:#}"
+    );
+    // 另一个目标有自己的预算：不能被上一个目标用掉的轮次拖累。
+    let t = delegate(
+        &state,
+        &lead,
+        def::ORCHESTRATOR_ID,
+        roles::DEFAULT_ID,
+        "实现注册页",
+        Some("注册页"),
+    )
+    .unwrap();
+    assert_eq!(t.scope_id, Some(format!("{lead}:注册页")));
+}
+
 /// 不能把任务派给编排者自己（会造出一个「次生编排者」子会话，工具集却是成员那套）。
 #[tokio::test]
 async fn 委派给自己被明确拒绝() {
@@ -488,6 +543,7 @@ async fn 委派给自己被明确拒绝() {
         def::ORCHESTRATOR_ID,
         roles::ORCHESTRATOR_ID,
         "自己干",
+        None,
     )
     .unwrap_err();
     assert!(format!("{e:#}").contains("不能把任务派给自己"), "{e:#}");
@@ -503,7 +559,7 @@ async fn 取消别的会话的任务被拒绝() {
     sync_role_binding(&state.db, &other.id).unwrap();
     let t = state
         .db
-        .create_team_task(&other.id, roles::DEFAULT_ID, None, "别人的任务")
+        .create_team_task(&other.id, roles::DEFAULT_ID, None, "别人的任务", None)
         .unwrap();
     let out: serde_json::Value = serde_json::from_str(&crate::team::tool::execute(
         &state,

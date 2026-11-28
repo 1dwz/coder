@@ -561,6 +561,9 @@ pub(crate) async fn build_tool_defs(
     session: Option<&str>,
 ) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
     let (mut defs, skill_names, command_names) = assemble_tool_defs(state, cwd, session).await;
+    // 角色白名单先于工作区闸门：两者的判据互相独立（一个是角色的能力边界，
+    // 一个是工作区是否可写），谁先谁后只影响日志里的剔除条数。
+    crate::tool_assembly::apply_role_tools(&mut defs, &state.db, cwd, session);
     crate::tool_assembly::apply_pipeline(&mut defs, cwd);
     (defs, skill_names, command_names)
 }
