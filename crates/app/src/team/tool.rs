@@ -226,6 +226,14 @@ fn cancel(state: &SharedState, session_id: &str, args: &serde_json::Value) -> se
     let Ok(id) = str_arg(args, "task_id") else {
         return json!({"ok": false, "error": "参数 task_id 必须是非空字符串"});
     };
+    // 归属校验：任务 id 不是授权凭据。`report` / `get_task` 都校验了，
+    // 这里漏掉意味着任何编排会话都能取消别的会话的任务。
+    match state.db.get_team_task(id) {
+        Ok(Some(t)) if t.team_session_id == session_id => {}
+        Ok(Some(_)) => return json!({"ok": false, "error": "这个任务不属于本会话的团队"}),
+        Ok(None) => return json!({"ok": false, "error": format!("任务 {id} 不存在")}),
+        Err(e) => return json!({"ok": false, "error": format!("{e:#}")}),
+    }
     match state.db.cancel_team_task(id) {
         Ok(Some(run_id)) => {
             if let Some(run) = run_id.as_deref() {
@@ -280,7 +288,7 @@ fn report(state: &SharedState, session_id: &str, args: &serde_json::Value) -> se
             "报告失败"
         }
     );
-    runtime::deliver_report(state, &leader, &text);
+    runtime::deliver_report(state, &leader, &[id.to_string()], &text);
     json!({"ok": true, "task_id": id, "status": if done {"completed"} else {"failed"},
            "note": "结论已公开发布给队长。"})
 }
@@ -333,7 +341,19 @@ fn list_members(state: &SharedState, session_id: &str, member: bool) -> serde_js
 /// 有界等待：轮询任务状态，直到有变化 / 超时 / 取消。**超时不是失败**。
 ///
 /// 用 `tokio::select!` 与取消信号竞速：用户点停止时立刻返回，不空等到超时。
-/// `snapshot` = 调用时刻各任务的状态，返回「相对它变了的」。`snapshot` = 调用时刻各任务的状态，返回「相对它变了的」。
+///
+/// # 两种「有新东西」必须都返回
+///
+/// 1. **相对调用时刻发生了变化**的任务（`before` 快照比对）；
+/// 2. **还没被任何一轮读到的终态结论**（`delivered_at IS NULL`）。
+///
+/// 第 2 条是「队长本轮结束时到达的结论永久丢失」的修法核心：推送路径只对活跃 run 生效，
+/// 队长不在活跃 run 里时结论只落库；若本工具只报「相对调用时刻变了」，那条早已完成的
+/// 结论在快照里不算变化，于是它等满超时返回「这段时间内没有新变化」，
+/// 模型据此判断「成员还没做完」，用户那边也永远看不到结果。
+///
+/// 返回里的 `elapsed_secs` / `pending` 让「等待本身」可见：调用方（前端工具行）
+/// 能显示「已等 N 秒、仍有 M 项在执行」，而不是一段纯空白。
 pub async fn wait_async(
     state: &SharedState,
     session_id: &str,
@@ -360,39 +380,54 @@ pub async fn wait_async(
         Some(l) => l,
         None => return json!({"ok": false, "error": "找不到队长会话"}),
     };
+    let mine = |t: &crate::db::TeamTask| {
+        only.as_ref().is_none_or(|o| o.contains(&t.id))
+            && (!member || t.member_session_id.as_deref() == Some(session_id))
+    };
     let snapshot = || -> Vec<crate::db::TeamTask> {
         state
             .db
             .list_team_tasks(&leader)
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| only.as_ref().is_none_or(|o| o.contains(&t.id)))
-            .filter(|t| !member || t.member_session_id.as_deref() == Some(session_id))
+            .filter(mine)
+            .collect()
+    };
+    // 未读的终态结论：与快照比对**并行**取（它们不算「变化」，必须单独判）。
+    let undelivered = || -> Vec<crate::db::TeamTask> {
+        state
+            .db
+            .undelivered_team_reports(&leader)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(mine)
             .collect()
     };
     let before: std::collections::BTreeMap<String, (String, Option<String>)> = snapshot()
         .into_iter()
         .map(|t| (t.id.clone(), (t.status.clone(), t.result.clone())))
         .collect();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let started = tokio::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(timeout_secs);
     let mut cancelled = false;
     let mut changed: Vec<crate::db::TeamTask>;
+    let mut fresh: Vec<crate::db::TeamTask>;
     loop {
-        let now = snapshot();
-        changed = now
+        changed = snapshot()
             .into_iter()
             .filter(|t| {
                 before
                     .get(&t.id)
                     .is_none_or(|b| b != &(t.status.clone(), t.result.clone()))
             })
-            .take(limit)
             .collect();
-        if !changed.is_empty() {
+        fresh = undelivered();
+        if !changed.is_empty() || !fresh.is_empty() {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
             changed.clear();
+            fresh.clear();
             break;
         }
         // 与取消信号竞速；无 run 上下文（测试）时只睡眠。
@@ -405,6 +440,7 @@ pub async fn wait_async(
                     if *rx.borrow() {
                         cancelled = true;
                         changed = Vec::new();
+                        fresh = Vec::new();
                         break;
                     }
                 }
@@ -414,15 +450,54 @@ pub async fn wait_async(
             sleep.await;
         }
     }
+    let elapsed_secs = started.elapsed().as_secs();
     if cancelled {
-        return json!({"ok": true, "cancelled": true, "tasks": [], "note": "等待被停止；任务未受影响"});
+        return json!({
+            "ok": true,
+            "cancelled": true,
+            "tasks": [],
+            "elapsed_secs": elapsed_secs,
+            "note": "等待被停止；任务未受影响",
+        });
     }
-    let timed_out = changed.is_empty();
+    // 合并：未投递的终态结论排在前（它们本来就是「你已经错过的东西」）。
+    let mut merged: Vec<crate::db::TeamTask> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for t in fresh.into_iter().chain(changed) {
+        if seen.insert(t.id.clone()) {
+            merged.push(t);
+        }
+    }
+    let has_news = !merged.is_empty();
+    let tasks: Vec<serde_json::Value> = merged.iter().take(limit).map(task_json).collect();
+    // 读过的才标已投递：只标真正返回给模型的那些（被 limit 截掉的留到下次）。
+    let delivered_ids: Vec<String> = merged
+        .iter()
+        .take(limit)
+        .filter(|t| matches!(t.status.as_str(), "completed" | "failed" | "cancelled"))
+        .map(|t| t.id.clone())
+        .collect();
+    if !delivered_ids.is_empty() {
+        if let Err(e) = state.db.mark_team_reports_delivered(&delivered_ids) {
+            tracing::warn!("标记成员结论已投递失败（下次会重复读到）: {e:#}");
+        }
+    }
+    // 「仍在执行」的条数：给「等待中还有什么在跑」一个可读读数。
+    let pending = snapshot()
+        .into_iter()
+        .filter(|t| matches!(t.status.as_str(), "queued" | "running"))
+        .count();
     json!({
         "ok": true,
-        "timed_out": timed_out,
-        "tasks": changed.iter().map(task_json).collect::<Vec<_>>(),
-        "note": if timed_out { "这段时间内没有新变化。这不是失败，也没有取消任何任务；成员仍在执行。" } else { "" },
+        "timed_out": !has_news,
+        "tasks": tasks,
+        "pending": pending,
+        "elapsed_secs": elapsed_secs,
+        "note": if has_news {
+            ""
+        } else {
+            "这段时间内没有新变化。这不是失败，也没有取消任何任务；成员仍在执行。"
+        },
     })
 }
 

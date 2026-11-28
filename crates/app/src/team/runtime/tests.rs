@@ -299,6 +299,227 @@ async fn 工具下发按首领成员与普通会话裁剪() {
     assert!(names(&plain.id).is_empty());
 }
 
+/// **同一成员的车道上存在排队任务时，收尾必须动「正在跑的那条」**。
+///
+/// 2026-11-28 实测缺陷（本用例的反向对照已实测）：旧实现用
+/// `active_team_task_for_member`（按创建时间倒序取最新活跃）定位收尾对象。
+/// 车道忙时新委派的任务只能停在 `queued`，而它一定比 `running` 那条创建得晚——
+/// 于是收尾永远打在排队的那条上：B 被判 failed（理由「没发布结论」，可它根本没跑），
+/// A 永远停在 `running`，此后「有 running 任务」判据恒为真，
+/// **该成员的车道永久卡死**，后续委派全堆在 `queued` 直到进程重启。
+///
+/// 反向对照：把 `on_member_run_finished` 的 `team_task_of_run` 换回
+/// `active_team_task_for_member` → 本用例两条断言同时红。
+#[tokio::test]
+async fn 成员收尾只动本次执行对应的任务() {
+    let (state, lead, _guard) = setup("lane-finish");
+    let member = state.db.create_session("D:/ws").unwrap();
+    state
+        .db
+        .set_session_team(&member.id, Some(&lead), Some(def::ORCHESTRATOR_ID))
+        .unwrap();
+    state
+        .db
+        .rename_session(&member.id, roles::DEFAULT_ID)
+        .unwrap();
+
+    let a = state
+        .db
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "A 正在跑")
+        .unwrap();
+    assert!(state.db.start_team_task(&a.id, "run-a").unwrap());
+    let b = state
+        .db
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "B 在排队")
+        .unwrap();
+    assert_eq!(b.status, "queued", "前置：车道忙时新任务必须排队");
+    // **让 B 成为「最新活跃」。** 「按创建时间取最新活跃」这个错误判据只有在
+    // running 那条**不是**最新时才暴露；而 id 里带毫秒+序号、同一毫秒内建两条时
+    // 排序不稳，所以这里显式钉住 `created_at`，让用例不依赖时钟精度。
+    //
+    // 真实场景同样是这个顺序：A 先被委派并开跑，随后车道忙时 B 才被委派、只能排队。
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute(
+            "UPDATE team_tasks SET created_at=?2 WHERE id=?1",
+            rusqlite::params![a.id, "2000-01-01T00:00:00Z"],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE team_tasks SET created_at=?2 WHERE id=?1",
+            rusqlite::params![b.id, "2099-01-01T00:00:00Z"],
+        )
+        .unwrap();
+    }
+
+    // 名册条读「当前在执行」的必须是 running 的那条，不是最新建的那条。
+    let current = state
+        .db
+        .active_team_task_for_member(&member.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.id, a.id, "「当前执行中」必须是 running 的那条");
+
+    on_member_run_finished(&state, &member.id, "run-a", "done", None);
+
+    let a_after = state.db.get_team_task(&a.id).unwrap().unwrap();
+    let b_after = state.db.get_team_task(&b.id).unwrap().unwrap();
+    println!(
+        "诊断: a={} err={:?} / b={} err={:?}",
+        a_after.status, a_after.error, b_after.status, b_after.error
+    );
+    assert_eq!(
+        a_after.status, "failed",
+        "没回报结论的那条（A）必须判 failed"
+    );
+    assert!(
+        b_after.error.is_none(),
+        "排队中的 B 不得被误判失败（旧实现给它记的理由是「没发布结论」，可它根本没跑）: {:?}",
+        b_after.error
+    );
+    assert_ne!(b_after.status, "failed", "排队中的 B 不得被判失败");
+    assert_eq!(
+        b_after.status, "running",
+        "A 结束后车道空出来，B 必须被启动（这正是不再卡死的证据）"
+    );
+}
+
+/// 队长不在活跃 run 时到达的结论必须**留在库里且标为未投递**，并能被下一轮取走。
+///
+/// 反向对照：把 `deliver_report` 的「无活跃 run」分支改回只打日志（不落 `delivered_at`
+/// 语义、也不让 `take_undelivered_reports` 有东西可取）→ 本用例红。
+#[tokio::test]
+async fn 队长不在本轮时结论留作未投递并在下一轮取走() {
+    let (state, lead, _guard) = setup("undelivered");
+    let member = state.db.create_session("D:/ws").unwrap();
+    state
+        .db
+        .set_session_team(&member.id, Some(&lead), Some(def::ORCHESTRATOR_ID))
+        .unwrap();
+    state
+        .db
+        .rename_session(&member.id, roles::DEFAULT_ID)
+        .unwrap();
+    let t = state
+        .db
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "做点事")
+        .unwrap();
+    assert!(state.db.start_team_task(&t.id, "run-x").unwrap());
+    // 队长此刻没有活跃 run（本轮已结束）——这正是「结论永久丢失」的现场。
+    deliver_report(&state, &lead, std::slice::from_ref(&t.id), "结论正文");
+    assert!(
+        state
+            .db
+            .get_team_task(&t.id)
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_none(),
+        "队长不在活跃 run 时不得标已投递"
+    );
+
+    assert!(state.db.complete_team_task(&t.id, "结论正文").unwrap());
+    let pending = state.db.undelivered_completed_reports(&lead).unwrap();
+    assert_eq!(pending.len(), 1, "完成的结论必须落进「未投递」清单");
+
+    let text = take_undelivered_reports(&state, &lead).expect("下一轮必须能取到它");
+    assert!(text.contains("结论正文"), "{text}");
+    assert!(
+        state
+            .db
+            .undelivered_completed_reports(&lead)
+            .unwrap()
+            .is_empty(),
+        "取走之后必须标已投递（否则每轮都重复注入同一段）"
+    );
+}
+
+/// `team_wait_tasks` 必须**返回已完成的未读结论**，而不是只在「相对调用时刻变了」时返回。
+///
+/// 反向对照：把 `wait_async` 里的 `undelivered()` 去掉 → 本用例会等满超时并返回
+/// `timed_out: true`，断言红。这是「队长下一轮空等 120 秒、模型以为成员没做完」的现场。
+#[tokio::test]
+async fn 等待任务会返回已完成但未读的结论() {
+    let (state, lead, _guard) = setup("wait-undelivered");
+    let member = state.db.create_session("D:/ws").unwrap();
+    state
+        .db
+        .set_session_team(&member.id, Some(&lead), Some(def::ORCHESTRATOR_ID))
+        .unwrap();
+    let t = state
+        .db
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "做点事")
+        .unwrap();
+    assert!(state.db.start_team_task(&t.id, "run-y").unwrap());
+    assert!(state.db.complete_team_task(&t.id, "已经做完了").unwrap());
+
+    let out = crate::team::tool::wait_async(
+        &state,
+        &lead,
+        false,
+        &serde_json::json!({ "timeout_secs": 5 }),
+        None,
+    )
+    .await;
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["timed_out"], false, "已有完成结论时不得报超时: {out}");
+    let tasks = out["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{out}");
+    assert_eq!(tasks[0]["id"], t.id.as_str());
+    assert!(
+        state
+            .db
+            .get_team_task(&t.id)
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_some(),
+        "返回给模型后必须标已投递"
+    );
+}
+
+/// 不能把任务派给编排者自己（会造出一个「次生编排者」子会话，工具集却是成员那套）。
+#[tokio::test]
+async fn 委派给自己被明确拒绝() {
+    let (state, lead, _guard) = setup("delegate-self");
+    let e = delegate(
+        &state,
+        &lead,
+        def::ORCHESTRATOR_ID,
+        roles::ORCHESTRATOR_ID,
+        "自己干",
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("不能把任务派给自己"), "{e:#}");
+    assert!(state.db.list_team_tasks(&lead).unwrap().is_empty());
+}
+
+/// 取消别的会话的任务必须被拒绝（任务 id 不是授权凭据）。
+#[tokio::test]
+async fn 取消别的会话的任务被拒绝() {
+    let (state, lead, _guard) = setup("cancel-foreign");
+    let other = state.db.create_session("D:/ws").unwrap();
+    crate::session_presets::set(&state.db, &other.id, Some(roles::ORCHESTRATOR_ID)).unwrap();
+    sync_role_binding(&state.db, &other.id).unwrap();
+    let t = state
+        .db
+        .create_team_task(&other.id, roles::DEFAULT_ID, None, "别人的任务")
+        .unwrap();
+    let out: serde_json::Value = serde_json::from_str(&crate::team::tool::execute(
+        &state,
+        &lead,
+        crate::team::tool::CANCEL,
+        &serde_json::json!({ "task_id": t.id }),
+    ))
+    .unwrap();
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(
+        state.db.get_team_task(&t.id).unwrap().unwrap().status,
+        "queued",
+        "别的会话的任务不得被取消"
+    );
+}
+
 #[test]
 fn 重启恢复只处理仍有协作标记的会话() {
     // 纯函数路径的轻量守卫：名册 id 固定，恢复逻辑靠 `sessions.team_id` 判断。

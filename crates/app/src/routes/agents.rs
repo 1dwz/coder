@@ -168,22 +168,55 @@ pub(in crate::routes) async fn session_agents(
         .unwrap_or_default()
         .into_iter()
         .map(|s| {
-            let task = state.db.active_team_task_for_member(&s.id).ok().flatten();
+            // 读库失败**不能**塌成「这个成员空闲」：那会让名册条谎称没人在干活。
+            // 用 `match` 分流，失败如实记日志（成员条退化成 idle 但日志里有原因）。
+            let task = match state.db.active_team_task_for_member(&s.id) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(session = %s.id, "读成员当前任务失败: {e:#}");
+                    None
+                }
+            };
+            // 该成员**当前执行**的那个 run：前端据此显示「跑了多久」与「在干什么」。
+            // 这比任务状态细一档：任务是「派了什么」，run 是「现在做到哪」。
+            let phase = match task.as_ref().and_then(|t| t.run_id.as_deref()) {
+                Some(rid) => match state.db.get_run(rid) {
+                    Ok(r) => r.and_then(|r| r.phase),
+                    Err(e) => {
+                        tracing::warn!(run = %rid, "读成员当前 run 失败: {e:#}");
+                        None
+                    }
+                },
+                None => None,
+            };
             serde_json::json!({
                 "id": s.title,
                 "session_id": s.id,
                 "status": task.as_ref().map(|t| t.status.as_str()).unwrap_or("idle"),
                 "task_id": task.as_ref().map(|t| t.id.clone()),
+                // v10：进度摘要与它写入的时刻（「多久没动静」由前端读时刻算，
+                // 服务端不给相对时间——相对时间是读数，不是事实）。
+                "progress": task.as_ref().and_then(|t| t.progress.clone()),
+                "progress_at": task.as_ref().and_then(|t| t.progress_at.clone()),
+                // 当前任务的创建时刻：前端据此算「这一项跑了多久」。
+                "since": task.as_ref().map(|t| t.created_at.clone()),
+                "run_phase": phase,
             })
         })
         .collect();
+    // 「进行中 / 排队」的计数在这里一并给出：名册条顶部只用这两个数，
+    // 让它从任务数组里自己 filter 会在任务多时白搬一遍正文。
+    let running = tasks.iter().filter(|t| t.status == "running").count();
+    let queued = tasks.iter().filter(|t| t.status == "queued").count();
     Json(serde_json::json!({
         "team": crate::team::def::to_json(&team_id, &team),
         "is_lead": session.parent_session_id.is_none(),
         "members": members,
+        "counts": { "running": running, "queued": queued },
         "tasks": tasks.iter().map(|t| serde_json::json!({
             "id": t.id, "member": t.member_id, "status": t.status, "task": t.task,
-            "result": t.result, "error": t.error, "created_at": t.created_at, "updated_at": t.updated_at,
+            "result": t.result, "error": t.error, "progress": t.progress,
+            "created_at": t.created_at, "updated_at": t.updated_at,
         })).collect::<Vec<_>>(),
     }))
     .into_response()

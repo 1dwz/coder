@@ -126,6 +126,17 @@ pub(super) async fn execute_tool_round(
         }
         let tool_name = call.function.name.clone();
         let args = prepared_args[i].clone();
+        // **成员进度上报**：把「我现在在干什么」写成一句话，落 `team_tasks.progress`
+        // 并作为一条公开消息推进队长会话的流。
+        //
+        // 为什么必须在这里做：队长在 `team_wait_tasks` 里阻塞时（默认 120s、上限 600s），
+        // 它自己的 run 没有任何事件可发，界面上就是一段纯空白——用户只能看到「运行中」。
+        // 而成员真正干活的全过程在**另一条会话**的 run 里，前端只订阅当前会话一条流，
+        // 结构上不可能看到。所以唯一的通路是把它搬进队长会话的上下文。
+        //
+        // 只报工具名不报参数：参数里可能有整段文件内容或命令行，逐条外发只会把
+        // 队长上下文灌满，而用户要的是「它还活着、在干什么」。
+        report_member_progress(state, sink, &tool_name);
         // **第二道保险**（判据与下发侧同一函数）：工作区目录不存在时，写类与执行类一律拒绝。
         // 受限工具本就不在下发的 `tools` 数组里，但模型仍可能幻觉出同名调用（或它的变形名，
         // 如 `write-file`）。这里必须显式拒绝——否则会落到下面的正常分发路径去改本机文件 /
@@ -340,4 +351,69 @@ pub(super) async fn execute_tool_round(
         }
     }
     true
+}
+
+/// 成员执行时的进度上报：写 `team_tasks.progress` + 推给队长会话的流。
+///
+/// # 为什么需要它
+///
+/// 队长在 `team_wait_tasks` 里阻塞时（默认 120s、上限 600s）自身没有任何事件可发；
+/// 成员真正干活的全过程在**另一条会话**的 run 里，而前端只订阅当前会话一条流
+/// （`state/live.ts` 的 `owner` 模型按会话隔离），结构上看不到。于是用户面对的是
+/// 一段纯空白——不知道成员是活着、卡住了，还是早就做完了在等超时。
+///
+/// 这条通路把「在干什么」搬进队长会话的上下文：落库（`progress` 列，名册条据此显示）
+/// 与注入（`request_input`，队长本轮就能看到）。
+///
+/// # 三条边界
+///
+/// - **只有成员子会话上报**：队长自己的工具轮不该把自己的工具名当成「成员进度」。
+/// - **只报工具名**：参数里可能是整段文件内容或命令行，逐条外发会把队长上下文灌满。
+/// - **每 3 秒最多一条**：一轮任务里一个工具轮可能跑好几条工具、几十个工具轮，
+///   不限频就是在给队长刷屏（每条都要进它的上下文，等于自己烧 token）。
+fn report_member_progress(state: &crate::state::AppState, sink: &crate::runs::RunSink, tool: &str) {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+    let member_session = sink.session_id();
+    let Ok(Some(member)) = state.db.get_session(&member_session) else {
+        return;
+    };
+    let Some(leader) = member.parent_session_id.clone() else {
+        return; // 不是成员子会话：队长自己的工具轮不上报
+    };
+    // 只对「正在执行的任务」上报：任务已被回报/取消时，任务行不在活跃态，
+    // 继续写进度会让界面显示「已完成但还在跑 cargo test」。
+    let Ok(Some(task)) = state.db.team_task_of_run(sink.run_id()) else {
+        return;
+    };
+    let text = format!("`{}` · 正在执行 {}", member.title, tool);
+    {
+        let mut guard = match LAST.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some((last_run, at)) = guard.as_ref() {
+            if last_run == sink.run_id() && at.elapsed() < Duration::from_secs(3) {
+                return;
+            }
+        }
+        *guard = Some((sink.run_id().to_string(), Instant::now()));
+    }
+    if let Err(e) = state.db.set_team_task_progress(&task.id, &text) {
+        tracing::warn!(task = %task.id, "写入成员进度失败: {e:#}");
+    }
+    // 注入走与结论同一条通路（`kind = team_progress`，前端据此区分「过程」与「结论」）。
+    if let Some(run_id) = state.runs.active_run_for_session(&leader) {
+        if let Err(e) = state.runs.request_input(
+            &run_id,
+            &format!("[团队进度] {text}"),
+            None,
+            Some("team_progress"),
+        ) {
+            tracing::debug!(run = %run_id, "推送成员进度失败（进度已落库，名册条仍可见）: {e:#}");
+        }
+    }
 }

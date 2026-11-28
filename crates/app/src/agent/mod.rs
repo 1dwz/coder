@@ -190,6 +190,25 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
         if let Err(e) = state.db.touch_session(&run.session_id) {
             tracing::warn!(session = %run.session_id, "刷新会话 updated_at 失败: {e:#}");
         }
+        // **轮首补上「队长不在本轮时到达的成员结论」**：推送路径（`deliver_report`）只对
+        // 活跃 run 生效，队长本轮结束时到达的结论不会被推。这里在真正开始跑之前把它并进
+        // 本轮上下文——否则模型的 `team_wait_tasks` 永远等不到它（那条工具报的是「相对
+        // 调用时刻变了」的状态，早已完成的结论不算变化），用户那边也永远看不到结果。
+        if crate::team::runtime::effective_team(&state.db, &run.session_id).is_some() {
+            if let Some(text) =
+                crate::team::runtime::take_undelivered_reports(&state, &run.session_id)
+            {
+                if let Err(e) = state.db.insert_message(
+                    &run.session_id,
+                    NewMessage {
+                        kind: Some(crate::team::runtime::TEAM_REPORT_MESSAGE_KIND),
+                        ..NewMessage::user(text.as_str())
+                    },
+                ) {
+                    tracing::warn!(run = %run_id, "注入未读成员结论失败: {e:#}");
+                }
+            }
+        }
         // 首轮用户消息落地后，后台生成会话标题。
         // 仅当会话仍是默认标题时才生成（见 title 模块），且失败不影响主任务。
         //
@@ -400,7 +419,13 @@ async fn finalize_run(
     // 放在终态落库之后、活跃 entry 释放之前：回注走 `request_input`，要的是**队长**的
     // 活跃 entry（与此 entry 无关），而 `on_member_run_finished` 本身只读 DB。
     if crate::team::runtime::is_member_session(&state.db, session_id) {
-        crate::team::runtime::on_member_run_finished(state, session_id, status, error.as_deref());
+        crate::team::runtime::on_member_run_finished(
+            state,
+            session_id,
+            run_id,
+            status,
+            error.as_deref(),
+        );
     }
     // **释放本 run 的活跃 entry 必须先于队列推进**：`promote_queued_run` 的第一道守卫是
     // 「本会话已有活跃 run 则让位」（`active_run_for_session` 读的是**内存 entry**），

@@ -219,9 +219,11 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
 /// 必须在 `bootstrap()` **之后**调用：恢复要读写 `runs` 表，而建表在 bootstrap 里。
 pub(crate) async fn recover_after_restart(state: SharedState) {
     // 主 run：必须用 spawn_run 重新调度（不能用裸 tokio::spawn，否则 runs.status 永停 running）。
+    // 成员子会话的 run 由这里收成 interrupted 释放车道，**任务本身不丢**。
     recover_runs(state.clone()).await;
-    // 团队任务：`running` 的成员 run 已随进程消失 → 如实标 failed（队长会被告知）；
-    // `queued` 的还没跑 → 重新拉起。必须在 recover_runs 之后：拉起成员 run 要用 spawn_run 回调。
+    // 团队任务：`running` 的就地续跑（同一个成员子会话、接着做）、`queued` 的重新拉起。
+    // 必须在 recover_runs 之后：拉起成员 run 要用 spawn_run 回调，
+    // 而 recover_runs 已把旧成员 run 收成 interrupted，车道这时才是空的。
     crate::team::runtime::recover_after_restart(&state);
     // 目标：被中断的那一轮已在上面重新排队；这里补的是「上一轮已正常结束、进程随即重启」
     // 的 active 目标。`continue_if_idle` 会为已有活跃/排队任务的会话让位。
