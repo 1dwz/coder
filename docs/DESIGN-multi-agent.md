@@ -99,12 +99,34 @@ queued ──► running ──► completed     （只有 team_report 带非空
   启动同步跑完后**只在该任务仍 queued 时**补写 `run_id`，不得用 `running` 覆盖终态。
 - **完成必须带结论**：`complete_team_task` 拒绝空结论；成员 run 结束却没回报 → `failed`
   并如实回注队长（`on_member_run_finished`，由 `agent::finalize_run` 调）。
+  **收尾判据是 `run_id`**（`team_task_of_run`），不是「这个成员当前最活跃的任务」：
+  车道忙时新委派的任务停在 `queued`，它比 `running` 那条建得晚，「取最新活跃」必然认错对象，
+  会把排队那条判失败、真正跑完那条永远 `running`（该成员车道就此永久卡死）。
 - **结论回注**走 `RunManager::request_input`（与后台任务回注同一机制，`kind = team_report`）：
-  队长有活跃 run → 并入本轮上下文；没有 → 只落任务表，不另开一轮。
+  队长有活跃 run → 并入本轮上下文并标 `delivered_at`；没有 → **不另开一轮**，
+  结论留在 `team_tasks` 且 `delivered_at` 仍为 `NULL`（= 未读）。
+  未读结论由两处补齐：`team_wait_tasks` 每次都把「未投递的终态结论」一起返回；
+  队长下一轮开口时 `take_undelivered_reports` 把它们并进上下文。
+  旧实现两条路都只推不存，队长那一刻不在活跃 run 里结论就再也没人读到——
+  而 `team_wait_tasks` 的快照基线取调用时刻，早已完成的结论不算「变化」，
+  于是它白等满超时并返回「这段时间内没有新变化」。
+- **执行进度可见**（v10）：成员每个工具轮开跑前把「正在执行 X」写进
+  `team_tasks.progress` / `progress_at`（每 3 秒最多一条），并作为 `kind = team_progress`
+  注入队长会话的活跃 run。这是「队长在 `team_wait_tasks` 里阻塞时界面一片空白」的唯一通路：
+  成员的过程在**另一条会话**的 run 里，而前端按会话单流订阅（`state/live.ts` 的 `owner`），
+  结构上看不到第二条流。
+- **重启恢复就地续跑**（不丢任务）：`running` 的任务**保持 `running`**，由
+  `resume_running_task` 用同一个成员子会话（历史都在）新建一个 run 接着做，并把
+  `team_tasks.run_id` 换绑到新 run（收尾判据跟着换绑）；`queued` 的照旧拉起。
+  成员 run 自身由 `runner::recover_one` 收成 `interrupted` 释放车道——它的 sink、取消通道、
+  inbox 随进程消失了，留着 `running` 会让 `active_run_for_session` 一直认为车道被占。
+  只有「成员角色已删 / 子会话不在」才标 failed 并回注。旧语义是「重启即作废、由队长重派」，
+  代价是一次部署就把所有在跑任务作废。
 - **有界**：一个队长会话最多 200 条任务（`MAX_TASKS_PER_SESSION`），满了淘汰最老的终态；
   全是活跃任务时拒绝新委派（`TeamTaskFull` → 409）。
-- **重启恢复**（`boot::recover_after_restart`）：`running` 的标 failed（成员 run 已不在内存），
-  `queued` 的重新拉起。
+- **重启恢复**（`boot::recover_after_restart`）：`running` 的**就地续跑**（同一个成员子会话、
+  同一段任务正文、换绑新 run），`queued` 的重新拉起。旧 run 由 `runner::recover_one`
+  收成 `interrupted` 释放车道。**不丢任务**：只有成员角色已删 / 子会话不在才标 failed。
 - 成员子会话**不进侧栏**（`list_sessions_with_runs` 过滤 `parent_session_id IS NULL`），
   由 `list_member_sessions` 按队长取；cwd 与队长相同。
 
@@ -141,7 +163,9 @@ team ✗→ agent（启动成员 run 经 RunManager::spawn_run 回调；收尾�
   `session_selected`）
 - `POST /api/agents/select` → `{ selected }`（不存在或不可选 400、已开始 409、会话不存在 404）
 - `GET  /api/agents/:id/body` → `{ id, name, description, when_use, selectable, builtin, source, body }`
-- `GET  /api/sessions/:id/agents` → `{ team, is_lead, members[], tasks[] }`（非编排会话 `team: null`）
+- `GET  /api/sessions/:id/agents` → `{ team, is_lead, members[], counts, tasks[] }`（非编排会话 `team: null`；
+  `members[]` 逐成员给 `status` / `progress` / `progress_at` / `since` / `run_phase`，
+  `counts` 给「进行中 / 排队」两个数——名册条与车道面板都读它）
 
 ## 8. 历史
 
@@ -150,3 +174,8 @@ team ✗→ agent（启动成员 run 经 RunManager::spawn_run 回调；收尾�
   `system.md` / `skills/` / `team.json` 读写全部删除；外部扩展只认 `<数据目录>` 下的 Agents 外部子代理；
   `/api/models`、`/api/teams`、`/api/sessions/:id/team` 删除，改为 `/api/agents` 系列与
   `/api/sessions/:id/agents`。数据面不变（`settings.session_presets` 与 `sessions.team_id` 继续复用）。
+- 2026-11-28（第二版）：**编排可见性与存活性**。`SCHEMA_VERSION` 9 → 10（`team_tasks` 加
+  `delivered_at` / `progress` / `progress_at`）。修三件事：① 收尾判据改为 `run_id`
+  （排队任务被误判失败 → 车道永久卡死）；② 队长不在活跃 run 时的结论改为「未读」，由
+  `team_wait_tasks` 与轮首注入补齐（此前永久丢失）；③ 重启恢复由「标 failed 等重派」
+  改为「就地续跑」（此前一次部署作废全部在跑任务）。前端加成员车道面板与「等成员」读数。
