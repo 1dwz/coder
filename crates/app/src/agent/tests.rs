@@ -4675,7 +4675,6 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
         !got.contains("<instructions>"),
         "`<instructions>` 标签已删除，不得再出现在 system 里: {got}"
     );
-    // 宿主规则全部是 `alwaysApply: true`：正文整段就在 `<rules>` 里，没有「只在清单里」的那类。
     assert!(
         got.contains("## 宿主自带规则"),
         "宿主规则的来源说明没进 `<rules>`：{got}"
@@ -4685,6 +4684,12 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
     assert!(
         got.contains("## 唯一出口"),
         "alwaysApply 宿主规则的正文必须每轮注入: {got}"
+    );
+    // 2026-11-29 拆出的纪律住宿主规则，就是为了这一幕：项目覆盖身份后它们仍在场。
+    // 探针同样取小节标题——措辞会重写，标题代表「这份规则正文在场」。
+    assert!(
+        got.contains("## 开工即跑到底") && got.contains("## 按影响面分类，不按目录分类"),
+        "项目覆盖身份后，任务承诺与动作边界两份 alwaysApply 规则必须仍在: {got}"
     );
     // 已删的旧规则名不得再出现在清单里（不然模型会去 `read_file` 一个不存在的文件）。
     for gone in ["coder-config-facts", "coder-model-list", "coder-INDEX"] {

@@ -49,7 +49,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 层 | 目录/文件 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
 | 进程装配 | `main.rs`（入口）与 `app.rs` / `boot.rs` / `watch.rs` / `runner.rs` / `cli.rs`、`state.rs`、`paths.rs`、`session_slot.rs` | 启动顺序、常驻任务、共享状态、路径解析；`session_slot.rs` 是会话级进程内小槽（`AppState` 持有，`goal` 只经 `goal::state` 存不透明载荷） | 不含业务判定 |
-| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `chat` / `files` / `tasks` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `notify` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `notify` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/`、`context/` | 活跃注册表、事件出口、轮次循环、上下文压缩（分组 / 摘要 / 硬裁剪） | 不解析 HTTP |
 | 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`git/`、`memory.rs`、`thinking/` | 能做什么 | 不管权限（权限在 `pipeline`） |
@@ -58,7 +58,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 交付门禁 | `verification.rs`（+ `db/run_execs/`） | **改了文件就必须真跑过**：成功的 `run_command` / `run_background` 落 `run_execs`，`finish_task` 在解析参数前据此判一次（只认本 run）；`status=blocked` 放行，读不出读数时降级放行并告警 | 不解析结论文本、不猜意图：只回答「跑没跑过」，不问「跑通了没有」（后者由模型在 `checks` 块里按真实结果陈述） |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 身份固定为内置 Worker；装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system，身份可被 `.coder/system.md`（优先）/ `.pi/system.md` 替换，`.coder/append_system.md` 追加在末尾 |
+| 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。身份优先级：`.coder/system.md` > `.pi/system.md` > 会话角色（`Agents/*.md`）> 内置 Worker；`.coder/append_system.md` 追加在末尾 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |

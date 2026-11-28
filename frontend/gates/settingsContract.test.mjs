@@ -9,7 +9,7 @@
 //    就等于绕开「错误常驻到人点 ✕」与「aborted 不弹」两条语义。
 // ③ **每个设置改动必须自己写回**：只 `setState` 不调 `save` 的症状是
 //    「改了看着生效、刷新就回退」，而界面上完全看不出区别。
-// ④ **六个分区与路由注册表同源**：`SETTINGS_TABS` 少一个分区，导航里就少一项，
+// ④ **分区与路由注册表同源**：`SETTINGS_TABS` 少一个分区，导航里就少一项，
 //    而没有任何东西会报错。
 //
 // 反向对照（每条都实测过，见各用例注释里的「反向对照」）。
@@ -303,7 +303,8 @@ t('④ 分区注册表与 SETTINGS_TABS 一致，且每个 key 都有内容分�
   const tabs = /export const SETTINGS_TABS = \[([^\]]+)\]/.exec(model)
   assert.ok(tabs, 'settingsModel.ts 里找不到 SETTINGS_TABS')
   const keys = [...tabs[1].matchAll(/'(\w+)'/g)].map((m) => m[1])
-  assert.equal(keys.length, 6, `分区数应为 6，实际 ${keys.length}`)
+  // 2026-11-29 恢复「角色」分区（团队编排删除时被误伤）：6 → 7。
+  assert.equal(keys.length, 7, `分区数应为 7，实际 ${keys.length}`)
 
   // 注册表里每一项都要有一条 info（导航标签 + 标题 + 说明三处同源）
   for (const k of keys) {
@@ -316,12 +317,16 @@ t('④ 分区注册表与 SETTINGS_TABS 一致，且每个 key 都有内容分�
   assert.deepEqual(missing, [], `这些分区在 Settings.tsx 里没有渲染分支：${missing.join(', ')}`)
 })
 
-t('④′ 分区别名表只认当前六个分区（不再背历史 key）', () => {
+t('④′ 分区别名表只认当前分区（不再背历史 key）', () => {
   const model = readFileSync(join(SRC, 'features/settings/settingsModel.ts'), 'utf8')
   const block = /export const TAB_ALIAS[^=]*=\s*\{([^}]*)\}/.exec(model)
   assert.ok(block, 'settingsModel.ts 里找不到 TAB_ALIAS')
   const keys = [...block[1].matchAll(/(\w+)\s*:/g)].map((m) => m[1])
-  const allowed = new Set(['general', 'models', 'extensions', 'integrations', 'runtime', 'preview'])
+  // 允许集合从 `SETTINGS_TABS` 读，**不再手写第二份**：加一个分区忘改这里，会变成
+  // 「注册表有、别名表被判定为非法 key」的假红（2026-11-29 恢复 role 时就这样红过）。
+  const tabs = /export const SETTINGS_TABS = \[([^\]]+)\]/.exec(model)
+  assert.ok(tabs, 'settingsModel.ts 里找不到 SETTINGS_TABS')
+  const allowed = new Set([...tabs[1].matchAll(/'(\w+)'/g)].map((m) => m[1]))
   const stray = keys.filter((k) => !allowed.has(k))
   assert.deepEqual(stray, [], `TAB_ALIAS 里出现了当前分区之外的 key：${stray.join(', ')}`)
 })

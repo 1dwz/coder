@@ -7,6 +7,7 @@ import { useCommands, useFiles, useMessages, useQueue, useSessions, useSkills } 
 import { useUi, type PendingImage } from '@/state/ui'
 import { Bar, Button, Row, Toolbar } from '@/ui'
 import { SessionModelPicker } from '@/features/panels/SessionModelPicker'
+import { RoleSwitcher } from '@/features/composer/RoleSwitcher'
 import { useComposerActions } from '@/features/thread/hooks'
 import { useRunActions, usePasteActions } from '@/state/actions'
 import { canApplyPolish, validatePolishInput } from '@/features/composer/polishModel'
@@ -625,6 +626,7 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
             没有会话行时（首帧读数未到）不渲染，避免出现一个无法切换的空控件。
           */}
           {session ? <SessionModelPicker session={session} /> : null}
+          <RoleSwitcher sessionId={sessionId} />
           <span className="f-composer__grow" />
           {/*
             「优化指令」：它是发送前的整理动作。

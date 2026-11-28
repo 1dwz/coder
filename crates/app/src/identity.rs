@@ -1,7 +1,18 @@
-//! 主 agent 的身份覆盖：`.coder/system.md`（项目级，优先）或 `.pi/system.md`（兼容）。
+//! 主 agent 的身份正文：工作区覆盖（`.coder/system.md` 优先，`.pi/system.md` 兼容）、
+//! 会话绑定的角色（`<数据目录>/Agents/<id>.md`），或内置 Worker。
 //!
-//! 两份文件**只替换 system 模板里的 `role` 变量**，其余变量照常注入。没有项目覆盖时
-//! 恒用内置 Worker 正文；不再有角色选择、外部子代理或团队编排。
+//! 三者都**只替换 system 模板里的 `role` 变量**，其余变量照常注入。没有项目覆盖、也没有
+//! 选定角色时用内置 Worker 正文。团队编排（成员子会话、委派）已于 2026-11-29 删除；
+//! 角色是那次删除里被误伤、随后恢复的独立功能（见 [`crate::roles`]）。
+//!
+//! # 优先级
+//!
+//! 1. `<工作区>/.coder/system.md`
+//! 2. `<工作区>/.pi/system.md`
+//! 3. 会话绑定角色 → 全局默认角色（见 [`crate::session_roles`]）
+//! 4. 内置 Worker
+//!
+//! 工作区文件压过角色：它描述「在这个仓库里怎么干活」，比「我是谁」更具体。
 //!
 //! # 不变量
 //!
@@ -34,8 +45,8 @@ pub struct SystemOverride {
 pub enum RoleSource<'a> {
     /// 工作区文件（`.coder/system.md` 或 `.pi/system.md`）。
     Project(&'a str),
-    /// 内置 Worker。
-    Worker,
+    /// 角色（内置默认 `worker` 或 `<数据目录>/Agents/<id>.md`）。
+    Agent(String),
 }
 
 impl RoleSource<'_> {
@@ -43,36 +54,61 @@ impl RoleSource<'_> {
     pub fn label(&self) -> String {
         match self {
             RoleSource::Project(f) => (*f).to_string(),
-            RoleSource::Worker => "内置 Worker".to_string(),
+            RoleSource::Agent(id) if id == crate::roles::DEFAULT_ID => "内置 Worker".to_string(),
+            RoleSource::Agent(id) => format!("角色 {id}"),
         }
     }
 }
 
 /// 解析生效的身份正文（不读追加文件）。
 ///
-/// 优先级：`.coder/system.md` → `.pi/system.md` → 内置 Worker。
-fn resolve_role(cwd: &str) -> (String, RoleSource<'static>) {
+/// 优先级：`.coder/system.md` → `.pi/system.md` → 会话角色 → 内置 Worker。
+fn resolve_role(
+    db: &crate::db::Db,
+    cwd: &str,
+    session: Option<&str>,
+) -> (String, RoleSource<'static>) {
     match read_role(cwd) {
         (Some(text), Some(file)) => (text, RoleSource::Project(file)),
-        _ => (
-            crate::prompt_builtin::DEFAULT_ROLE.to_string(),
-            RoleSource::Worker,
-        ),
+        _ => {
+            let id = role_id_for(db, session);
+            match crate::roles::body(&id) {
+                Some(body) => (body, RoleSource::Agent(id)),
+                None => (
+                    crate::prompt_builtin::DEFAULT_ROLE.to_string(),
+                    RoleSource::Agent(crate::roles::DEFAULT_ID.to_string()),
+                ),
+            }
+        }
+    }
+}
+
+/// 该会话实际生效的角色 id（没有会话 = 全局默认）。
+///
+/// 会话存在性不在这里校验：不存在的会话 id 拿到全局默认角色，与「预览一个还没建的会话」
+/// 时一致；写入绑定前由路由层拒绝不存在的会话。
+fn role_id_for(db: &crate::db::Db, session: Option<&str>) -> String {
+    match session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => crate::session_roles::effective(db, id),
+        None => crate::roles::selected_id(db),
     }
 }
 
 /// 读取工作区下的覆盖/追加文件。不存在 / 空白 / 二进制 / 读失败都当作「无」。
-pub fn load(cwd: &str) -> SystemOverride {
-    let (role, source) = resolve_role(cwd);
+pub fn load(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> SystemOverride {
+    let (role, _source) = resolve_role(db, cwd, session);
     SystemOverride {
-        role: matches!(&source, RoleSource::Project(_)).then_some(role),
+        // 三种来源都产出正文：装配方只关心「用什么身份」，来源只服务于日志与预览。
+        // 以前只有项目覆盖才填 `role`、其余回落常量，是因为当时角色正文是内置常量；
+        // 现在角色可以是 `Agents/<id>.md`，回落常量会把选中的角色悄悄换掉。
+        role: Some(role),
         append: read_text(&Path::new(cwd).join(APPEND_FILE), "append_system"),
     }
 }
 
 /// 身份正文来自哪里。供预览端点与日志说清「身份来自哪」。
-pub fn role_source(cwd: &str) -> RoleSource<'static> {
-    resolve_role(cwd).1
+pub fn role_source(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> RoleSource<'static> {
+    resolve_role(db, cwd, session).1
 }
 
 /// 读工作区的两个身份文件（`.coder/system.md` 优先，`.pi/system.md` 回落）。

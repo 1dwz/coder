@@ -123,6 +123,10 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         tracing::warn!("释放宿主自带规则失败（不影响运行）: {e:#}");
     }
 
+    // 角色目录：`<数据目录>/Agents/` 为空时落一份示例。已有文件则一字不动——
+    // 这里不是预设播种，只是让「一角色一个 md」这件事在首次使用时有可照抄的形状。
+    crate::roles::ensure_example();
+
     // 全局共享带连接超时的 HTTP client（LLM 调用共用）
     let http = llm::build_client();
     let tools = Arc::new(tools::BuiltinTools::new());

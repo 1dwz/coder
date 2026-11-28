@@ -381,8 +381,8 @@ curl http://127.0.0.1:7610/api/settings
 
 ```
 system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**五个标签**装配而成
-├─ <role>          内置 DEFAULT_ROLE（身份）；可被 .coder/system.md（优先）、.pi/system.md
-│                  或选中的预设替换（**只换这一段**）
+├─ <role>          内置 DEFAULT_ROLE（身份，正文住 prompt_builtin/worker.md）；可被
+│                  .coder/system.md（优先）或 .pi/system.md 替换（**只换这一段**）
 ├─ <rules>         AGENTS.md（全文）+ 宿主自带规则 + 全局规则 + 工作区规则里
 │                  `alwaysApply: true` 与命中 `globs` 的正文（其余只列介绍行）
 ├─ <memory>        记忆库介绍行（取 frontmatter 的 description；正文按需 read_file）
@@ -423,12 +423,14 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 
 #### 1.4.1 内置系统指令（代码常量）
 
-内置正文全部是 `crates/app/src/prompt_builtin.rs` 里的**常量**，没有 `.md` 载体、不落盘副本：
+内置正文是 `crates/app/src/prompt_builtin.rs` 里的**常量**；身份正文经 `include_str!` 取自同目录的
+`prompt_builtin/worker.md`（2026-11-29 整份移植 Pi 指令），不落盘副本、不参与规则层叠：
 
 | 常量 | 用途 |
 | --- | --- |
-| `DEFAULT_ROLE` | 主 agent 的身份（项目可只替换这一段） |
-| `crates/common/build-in-rules/coder-*.md` | 注入规则（行为条款 + 本机真实边界）。它们随规则档位进上下文——现阶段全是 `alwaysApply: true`，即每轮整段注入 |
+| `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `worker.md`（项目可只替换这一段） |
+| `prompt_builtin/worker.md` | 身份正文（人格 / 角色锚定 / 防注入 / 连续性 / 交付形态） |
+| `crates/common/build-in-rules/coder-*.md` | 注入规则（行为条款 + 本机真实边界）。八份 `alwaysApply: true` 每轮整段注入；其余按 `description` 只列介绍行 |
 | `SYSTEM_TEMPLATE` | 把五个标签装配成 system 的 minijinja 模板 |
 
 \* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。
@@ -450,13 +452,15 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 > 一份正文不在提示词里、靠启动时落盘到 `<数据目录>/builtin-rules/` 供模型按路径读取。
 > 该目录与整套落盘/覆盖机制已删除（旧副本由启动时的 `paths::purge_legacy_builtin_rules` 清掉）。
 
-- **改文案 = 改常量**：`cargo` 跟踪 `prompt_builtin.rs`，改动自动触发重编，不存在「改了 md 忘了重建」。
+- **改文案 = 改常量**：`cargo` 跟踪 `prompt_builtin.rs` 与 `worker.md`（`include_str!`），改动自动触发重编，
+  不存在「改了 md 忘了重建」；但**没重新构建部署就等于没改**（用户在跑旧二进制）。
 - **工具专属规则下沉到工具 `description`**：`todo_write` / `finish_task` /
   `run_command` 等的专属纪律写在各自 `ToolDef.description`（随请求 `tools` 字段原生下发）。
 - 契约由测试守（`prompt_builtin::tests` / `prompt_render::tests`）：内置正文**非空、无反斜杠、
-  无时间词**；模板必须引用全部六个变量（漏一个 = 那段正文写了却不下发）；模板写坏时退回固定拼接；
-  空变量不留空行；身份段不得出现 `【…】` 段头引用；
-  内置技能正文里不得出现本仓不存在的载体名（`.Pi/memory` / `INDEX.md`）。
+  无时间词**；模板必须引用全部内置变量（漏一个 = 那段正文写了却不下发）；模板写坏时退回固定拼接；
+  空变量不留空行；身份段不得出现 `【…】` 段头引用；`worker.md` 不得残留上游名字 `Pi`；
+  拆出去的五份规则必须真的编译进宿主内嵌清单且档位不变；
+  载体说明里不得出现本仓不存在的名字（`.Pi/memory` / `INDEX.md`）。
   跨载体重复由 `frontend/gates/instructionDedup.test.mjs` 守（汉字连续重合 >16 字、英文连续词串
   ≥8 词即红）。英文与中文之间的**语义**重复仍无机械判据——所以通用行为只住
   `AGENTS.md` / `.coder/rules/`，别处不复述同一句（同一门禁守被删的中文复述不得回填）。
@@ -466,10 +470,11 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
   不再因超预算丢弃段。
   该门禁文件仍在，但只剩**容量**两项：记忆条数 ≤60 与每条记忆必须有 `description`
   （那两条守的是「静默丢东西」，不是字节数）。
-- **身份与规则层分家**：`DEFAULT_ROLE` 只写「我是谁」；行为要求一律进 `AGENTS.md` / `.coder/rules/`
-  （`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除）。
+- **身份与规则层分家**：`DEFAULT_ROLE` 只写「我是谁、我怎么说话」；行为要求一律进 `AGENTS.md` /
+  `.coder/rules/` / `crates/common/build-in-rules/coder-*.md`（`DEFAULT_INSTRUCTIONS` 已于 2026-11-20
+  整段删除；2026-11-29 移植指令时把操作性条款拆进宿主规则，正是为了让项目覆盖身份时纪律不丢）。
   客观事实（路径 / 端口 / 库名 / 编码口径）以代码与实测为准，不写进提示词；
-  其中**规则与记忆这两套机制怎么用**另住 `<数据目录>/docs/coder-MECHANISM-*.md`（见 §1.4.1）。
+  其中**规则与记忆这两套机制怎么用**住宿主规则 `coder-rules-architecture.md` / `coder-memory-authoring.md`。
   跨工具**调用形状**住在工作区规则 `.coder/rules/工具调用纪律.md`——它随项目走，
   不是每个 agent 都必须一样。
 
@@ -904,7 +909,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 ## 2.9 单系统提示词（`.coder/system.md` + `.coder/append_system.md`）
 
-主 agent **只有一条 system 装配路径**，身份固定为内置 Worker，没有角色选择器、预设或编排模式：
+主 agent **只有一条 system 装配路径**；身份可以选，但没有预设或编排模式（团队编排已删除）：
 
 1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**五个标签**装配而成：
    `<role>` / `<rules>` / `<memory>` / `<capabilities>` / `<env>`。
@@ -915,9 +920,12 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    | --- | --- | --- |
    | 1 | 工作区 `.coder/system.md` | `.coder/system.md` |
    | 2 | 工作区 `.pi/system.md` | `.pi/system.md` |
-   | 3 | 内置 Worker（`prompt_builtin::DEFAULT_ROLE`） | `内置 Worker` |
+   | 3 | 会话绑定的角色（`<数据目录>/Agents/<id>.md`，按会话锁定） | `角色 <id>` |
+   | 4 | 内置 Worker（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/worker.md`） | `内置 Worker` |
 
    **项目文件压过内置正文**：工作区那份更具体，它存在时只替换 `role`，规则 / 记忆 / 能力清单 / 环境照常注入。
+   内置身份只含人格与说话方式；任务承诺、动作边界、证据止损、工具获取、记忆沉淀这些纪律住宿主规则，
+   所以换掉 `role` 不会让它们一起消失。
 3. **没有档位（tier）这一维**：没有任何内置行为契约会被无条件注入。想要「更轻」就把身份本身写轻；
    读数类事实以代码与实测为准。
 4. 身份文件与追加文件都是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
@@ -927,13 +935,23 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 两份项目文件都**只作用于主 agent**；项目级要求仍可写进
 `AGENTS.md` 或 `.coder/rules/`（由 `rules` 变量注入）。
 
-> 2026-11-28 起只保留默认 Worker。不存在角色绑定、会话锁定、`/api/agents` 端点或
-> `<数据目录>/Agents/*.md` 外部子代理；旧书签落到普通设置页即可，不再有可写路径。
+**角色**（2026-11-29 恢复）：一个角色 = `<数据目录>/Agents/` 下的一份 `.md`，文件名即 id，
+正文整份替换 `role`。放进去下一次装配即生效，没有热重载也不需要重启。
+
+   - `GET /api/agents?session_id=` 给清单、全局默认与本会话的 `session_selected` / `locked`；
+     `POST /api/agents/select` 带 `session_id` 改这一条会话，不带则改新会话的默认值；
+     `GET /api/agents/:id/body` 取正文。
+   - **会话级且开口即锁**：首条 user 消息落库后切换返回 409——system 是请求的第一个 token，
+     历史是在另一个身份下生成的。
+   - 换角色只影响 `role`；规则 / 记忆 / 能力清单 / 环境照常注入，工作区 `.coder/system.md`
+     仍压过它。**团队编排没有恢复**：没有成员子会话、委派工具或名册。
+
+> 2026-11-28 的删除把「角色」与「团队编排」一起移除了；2026-11-29 只恢复角色这一半。
 
 ## 2.10 多角色团队与编排模式（已移除）
 
 2026-11-28 已整份删除：Orchestrator、角色名册、委派工具、成员子会话、验收轮与前端名册条都不再存在。
-会话固定使用默认 Worker，没有团队配置、角色选择、编排开关或相关端点。旧数据库里的历史表与列
+会话没有团队配置、编排开关或相关端点（角色选择是独立功能，见 §2.9；它不是编排）。旧数据库里的历史表与列
 仅为迁移兼容保留，当前运行时不写入、不读取，也没有任何用户可配置项。
 
 ## 2.11 会话与工作区的命名
@@ -1696,7 +1714,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 **frontmatter 只有这三个键有天接收方**（`memory.rs::read_item` 是唯一解析点）：
 `name` / `description` / `summary`。**其余键一律被静默忽略**——想加字段必须先改解析器，
-否则写进去等于进黑洞。这条事实同时写进了内置文档 `coder-MECHANISM-MEMORY.md`，
+否则写进去等于进黑洞。这条事实同时写进了宿主规则 `coder-memory-authoring.md`，
 并由 `prompt_builtin::tests::记忆元数据事实与解析器一致` 双向核对（事实里点名的键必须真被读、
 解析器真读的键必须在事实里点名）。
 

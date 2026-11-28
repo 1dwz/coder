@@ -58,10 +58,12 @@ mod prompt_render;
 /// 协议工具名单（`finish_task` / `todo_write`）：动态注册不得顶掉它们。
 mod protocol_tools;
 mod resident;
+mod roles;
 mod routes;
 mod rules;
 mod runs;
 mod session_models;
+mod session_roles;
 /// 会话小槽：一次请求/一轮的进程内小状态（进程装配层持有，仓库根独立模块，两个方向都不依赖）。
 mod session_slot;
 mod settings;

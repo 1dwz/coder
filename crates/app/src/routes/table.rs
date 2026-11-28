@@ -1,4 +1,4 @@
-//! 路由表：65 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：68 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -13,6 +13,11 @@ pub fn router() -> Router<SharedState> {
         .route("/api/auth/rotate", post(crate::auth::rotate))
         .route("/api/session", post(create_session))
         .route("/api/sessions", get(list_sessions))
+        // 角色：一角色一份 Markdown（`<数据目录>/Agents/*.md`），只替换 system 的 role 段。
+        // 与团队编排无关——编排已删除，角色是独立身份功能。
+        .route("/api/agents", get(agents::list_agents))
+        .route("/api/agents/select", post(agents::select_agent))
+        .route("/api/agents/:id/body", get(agents::agent_body))
         .route(
             "/api/sessions/:id",
             get(get_session_dto).delete(delete_session),

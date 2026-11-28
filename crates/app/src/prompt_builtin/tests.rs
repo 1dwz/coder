@@ -168,6 +168,70 @@ fn 契约引用的载体与仓库实况一致() {
     }
 }
 
+/// 身份正文的位置与归属：`worker.md` 是整份移植的正文，`DEFAULT_ROLE` 只加一段 Coder 开篇。
+///
+/// 这一组的目的是让「身份换掉 = 执行纪律也换掉」这件事在改动时立刻可见：
+/// 移植来源是另一套 agent 的系统提示词（Pi `APPEND_SYSTEM.md`），残留它的名字、
+/// 段头记号 `【…】` 或反斜杠路径，都会让模型去读本机不存在的东西。
+///
+/// 反向对照（已实测）：把 `worker.md` 里任何一处 `Coder` 改回 `Pi` → 第一条红；
+/// 把 `## Role Anchoring` 改成 `【Role Anchoring】` → 第二条红（`身份段不含段头引用` 也会红）。
+#[test]
+fn 身份正文来自移植后的worker且无上游残留() {
+    let body = include_str!("worker.md");
+    for bad in ["Pi", "【", "】", "\\"] {
+        assert!(
+            !body.contains(bad),
+            "worker.md 里残留了 `{bad}`——身份正文必须只说本机的 Coder"
+        );
+    }
+    // 顶层标题由 `DEFAULT_ROLE` 的开篇提供。`worker.md` 再自带一个 `# Coder`，
+    // 渲染后 `<role>` 里就是两个同名标题——实测读起来像两段身份。
+    assert!(
+        !body.trim_start().starts_with('#'),
+        "worker.md 不得自带 `#` 标题：顶层标题是 `DEFAULT_ROLE` 的开篇"
+    );
+    assert!(
+        DEFAULT_ROLE.starts_with("# Coder\n\n"),
+        "DEFAULT_ROLE 的开篇必须是 `# Coder`"
+    );
+    assert!(
+        DEFAULT_ROLE.ends_with(body),
+        "DEFAULT_ROLE 必须整份包含 worker.md，而不是另写一份"
+    );
+    assert_eq!(
+        DEFAULT_ROLE.matches("\n# Coder\n").count(),
+        0,
+        "`<role>` 里只许有一个 `# Coder` 标题"
+    );
+}
+
+/// 拆出来的操作性条款必须真的随宿主规则下发。
+///
+/// 为什么不能只断言文件存在：`common` 的内嵌清单是**编译期快照**，只改 md 不重编，
+/// 仓库里文件齐全而二进制里没有——现象是「规则写了等于没写」。这里对着编译进本 crate
+/// 的内嵌资源断言，正是为了把那种状态判红。
+#[test]
+fn 身份拆出的规则都随宿主下发() {
+    let rules: [(&str, bool); 5] = [
+        ("coder-task-commitment.md", true),
+        ("coder-blast-radius.md", true),
+        ("coder-evidence-and-limits.md", true),
+        ("coder-tool-acquisition-and-chain.md", false),
+        ("coder-memory-distillation.md", false),
+    ];
+    for (name, always) in rules {
+        let src = crate::rules::host::embedded(name)
+            .unwrap_or_else(|| panic!("{name} 不在宿主内嵌清单里——重编 `common` 后再跑"));
+        assert!(src.starts_with("---"), "{name} 首部必须是 frontmatter");
+        let has_always = src.lines().any(|l| l.trim() == "alwaysApply: true");
+        assert_eq!(
+            has_always, always,
+            "{name} 的档位变了：每轮注入的条款必须 alwaysApply: true，按需的保持 description 档"
+        );
+    }
+}
+
 /// 要求使用 `todo_write` 这条指令必须落在 `todo_write` 自己的说明里。
 #[test]
 fn 待办工具说明含强制使用要求() {

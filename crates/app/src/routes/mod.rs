@@ -31,6 +31,7 @@ mod files;
 // `table.rs` 是唯一装配点（68 条 .route( 声明按路径顺序排下来）。
 // handler 段用 `pub(in crate::routes) use self::x::*`：兄弟模块之间只能经父模块的
 // **已提级绑定**互相看到（私有绑定对后代可见、对兄弟不可见——P4 的结论）。
+mod agents;
 /// skills / commands / 工具清单端点（从本文件抽出）。
 mod catalog;
 mod chat;

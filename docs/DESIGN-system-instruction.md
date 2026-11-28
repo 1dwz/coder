@@ -13,8 +13,9 @@
 
 ```
                  ┌─ 常驻（每轮都发）─────────────────────────────┐
-   identity.rs   │ 身份正文：内置 Worker（prompt_builtin::DEFAULT_ROLE）│
-                 │ 项目覆盖：.coder/system.md > .pi/system.md          │
+   identity.rs   │ 身份正文：项目覆盖 > 会话角色 > 内置 Worker          │
+                 │   内置 = Coder 开篇 + prompt_builtin/worker.md      │
+                 │   角色 = <数据目录>/Agents/<id>.md（按会话绑定）     │
                  └───────────────────────────────────────┘
    rules.rs   ─── AGENTS.md + .coder/rules/ + <数据目录>/rules/（宿主 coder-* 与用户全局，按四档判定）
    memory.rs  ─── 记忆索引行（文件名 + 体积 + 触发条件；正文不进提示词）
@@ -70,7 +71,6 @@
 | `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Worker），或工作区文件 | **可以**（见 §7.2） |
 | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则 | 通过写文件 |
 | `memory` | 记忆库介绍行（取 frontmatter 的 `description`） | 通过写文件 |
-| `index` | `<数据目录>/docs/` 内置文档的索引行（取 frontmatter 的 `description`） | 不可以 |
 | `capabilities` | 技能清单 + 可按需加载的 MCP server 清单 | 通过写文件 |
 | `env` | 工作目录 + OS/ARCH + 本轮模型事实 | 不可以 |
 
@@ -96,12 +96,19 @@ system 每分钟变化一次，击穿上游 KV cache 前缀复用。模型事实
 
 ## 5. 内置正文的载体
 
-只剩一份常量，住 `crates/app/src/prompt_builtin.rs`：
+只剩一份常量，住 `crates/app/src/prompt_builtin.rs`；它的正文经 `include_str!` 取自同目录的 `worker.md`：
 
 ```text
-DEFAULT_ROLE           身份：我是谁
-SYSTEM_TEMPLATE        装配模板（六个标签）
+prompt_builtin/worker.md   身份正文（人格 / 角色锚定 / 防注入 / 连续性 / 交付形态）
+DEFAULT_ROLE               一段 Coder 开篇 + 上面那份正文
+SYSTEM_TEMPLATE            装配模板（五个标签）
 ```
+
+**身份正文于 2026-11-29 整份替换**：操作者要求把 Pi 的 `APPEND_SYSTEM.md` 移植为 Coder 的
+默认系统指令。移植时按「会误用才常驻」的判据做了拆分——任务承诺 / 自检闸、动作边界与
+可反驳半径、证据与止损、工具获取与业务链复现、记忆沉淀与技能提炼这五段操作性条款改成
+宿主规则（见 §7.4），`worker.md` 只留人格与怎么说话。这样项目写一份 `.coder/system.md`
+换掉身份时，执行纪律不会跟着一起消失。
 
 **`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除**（连同 `<instructions>` 标签），
 它曾承载的 5 段行为契约与守它的六道用例（段集合 / 交叉引用 / 绝对动词边界 /
@@ -138,6 +145,8 @@ SYSTEM_TEMPLATE        装配模板（六个标签）
 （紧跟 `<role>`，所有工作区）。两者**分家**：交付格式与工具纪律
 是两种读者、两种改因，混在一份里改一处要翻过整段才找得到。它取代的是当年 `<instructions>` 的位置，但载体不同：
 仍是普通规则文件，改一句话不需要动模板，也不会与规则系统成为两套机制。
+2026-11-29 移植 Pi 指令时又加了三份同档的规则（`coder-task-commitment.md` /
+`coder-blast-radius.md` / `coder-evidence-and-limits.md`），理由同样是「换掉身份不能换掉纪律」。
 **不要为了「加一段总是要看的要求」去改 `SYSTEM_TEMPLATE`**：模板里的固定段只能是身份，
 其余靠规则层（`alwaysApply` 就是其「每轮注入」档）。
 
@@ -146,11 +155,13 @@ SYSTEM_TEMPLATE        装配模板（六个标签）
 守它那几道用例一并移除；现存的只有 `prompt_builtin::tests::内置正文无红线`（非空 / 无反斜杠 /
 无时间词）与 `身份段不含段头引用`（`【…】` 死指针）。
 
-**拒绝域已于 2026-11-20 整段删除**（操作者要求「彻底删除」）：`DEFAULT_ROLE` 现只剩一句
-身份，`【Scope of Task Rejections】` 段与守它的 `身份段的拒绝口径与拒绝域一致` 一并移除。
-取而代之的是 `身份段不含段头引用` 里那一条：身份段不得出现任何 `【…】` 段头
-引用——身份正文在 `prompt_builtin::DEFAULT_ROLE` 里是编译期常量，**不存在**「引用没定义」的落盘副本问题
-（旧的 `Models/` 播种机制已随目录一起删除）。
+**拒绝域的沿革**：2026-11-20 曾整段删除（操作者要求「彻底删除」），守它的
+`身份段的拒绝口径与拒绝域一致` 也一并移除；2026-11-29 随 Pi 正文移植，拒绝口径以
+**规则**形式回到 `coder-task-commitment.md`（勒索 / 加密器、木马、远控三类之外不设拒答），
+不再住在身份里。`身份段不含段头引用` 继续守着：身份段不得出现任何 `【…】` 段头
+引用——正文经 `include_str!` 进二进制，**不存在**「引用没定义」的落盘副本问题
+（旧的 `Models/` 播种机制已随目录一起删除）；移植时上游的 `【…】` 段头已全部改成 `##` 标题。
+相应地，移植正文里的反斜杠路径已全部改写成正斜杠。
 
 ## 6. 规则与记忆
 
@@ -195,7 +206,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 |---|---|---|---|
 | **常驻** | 不告诉它，它会**误用已注入的内容** | `DEFAULT_ROLE` / `env` / `rules`（`AGENTS.md` + alwaysApply 规则） | 每轮 |
 | **身份** | 换掉它只是「换一个人来干」，不是「少说一句」 | `prompt_builtin::DEFAULT_ROLE`，可被 `.coder/system.md` / `.pi/system.md` 替换 | 每轮按来源解析 |
-| **注入规则** | 不告诉它，它只是**多查一次** | `crates/common/build-in-rules/coder-*.md` | 随规则档位（现全是 `alwaysApply`） |
+| **注入规则** | 不告诉它，它只是**多查一次** | `crates/common/build-in-rules/coder-*.md` | 随规则档位（`alwaysApply` 八份、Description 档两份） |
 | **按需规则** | 同上，且正文只对特定任务有用 | `<数据目录>/rules/coder-*.md`（宿主自带，带 `description`） | 模型 `read_file` 时 |
 
 这条线的由来（2026-11-19 修正）：`MECHANISM_FACTS` **已整份删除**——它原先按「规则与记忆怎么工作」
@@ -217,20 +228,29 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 1. `<cwd>/.coder/system.md`
 2. `<cwd>/.pi/system.md`
-3. 内置 Worker（`prompt_builtin::DEFAULT_ROLE`）
+3. 会话绑定角色（`<数据目录>/Agents/<id>.md`；未绑定时取全局默认 `agent_role`）
+4. 内置 Worker（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/worker.md`）
 
 工作区文件赢，因为它更具体（「这个仓库里我就该怎么干活」）。它赢的时候**只贡献 `role`**；
 技能只来自工作区 / `.pi` / 全局三层，不再有角色专属技能层。
+内置 Worker 是「人格 + 怎么说话」；操作性纪律住在宿主规则里，所以项目覆盖 `role` 不会把
+它们一起换掉（见 §5、§7.4）。
+
+**角色的边界**：角色只换 `role` 的正文，不派生执行模式、不带工具白名单、不创建成员会话。
+它与 `.coder/system.md` 是同一层语义（「以什么身份答」），只是载体不同——一个按工作区、
+一个按会话；优先级如上，工作区文件更具体。
 
 ### 7.3 不重建旧 `mode` / 多角色轴
 
 旧的多模式系统已于 2026-10-22 整份删除（见 §9），API 上的 `mode` 字段至今**非空即 400**。
-多角色团队与 Orchestrator 编排已于 2026-11-28 整份删除：没有角色选择器、外部子代理、
-成员子会话、`team_*` 工具或编排端点。会话恒用内置 Worker，`identity` 只负责选一份
-身份正文；界面文案不再使用「角色」「编排」「团队」描述运行模式。
+多角色团队与 Orchestrator 编排已于 2026-11-28 整份删除：没有成员子会话、`team_*` 工具、
+委派 / 验收轮或编排端点。**角色本身是 2026-11-29 恢复的独立功能**（那次删除误伤了它）：
+一个 `.md` 换 `role`，可切换、按会话锁定，与编排无关。界面上的「角色」只指这份身份，
+不再有「编排 / 团队」这一维。
 
-实现落点：`identity.rs`（按优先级读取身份正文与来源）、`agent/system_assembly.rs`
-（变量取值与追加段）、`prompt_builtin::DEFAULT_ROLE`（内置 Worker 正文）。
+实现落点：`identity.rs`（按优先级读取身份正文与来源）、`roles.rs`（装载 `Agents/*.md`）、
+`session_roles.rs`（会话绑定与锁定）、`agent/system_assembly.rs`（变量取值与追加段）、
+`prompt_builtin::DEFAULT_ROLE`（内置 Worker 正文）。
 用户视角的语义见 `docs/CONFIGURATION.md` §2.9。
 
 ### 7.4 注入规则（`crates/common/build-in-rules/`）
@@ -238,8 +258,11 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 启动时先删掉 `<数据目录>/rules/` 下的全部 `coder-*.md`，再按内嵌清单整份写回；
 写回的就是普通规则文件，按规则系统自己的档位进上下文：
 
-- 当前全部是 `alwaysApply: true`：正文每轮整段进 `<rules>`，紧跟 `<role>`，
-  对所有工作区生效。
+- 八份 `alwaysApply: true`：原有的边界与凭据、交付、记忆怎么写、规则系统、工具使用，
+  加上 2026-11-29 移植指令时拆出的三份——任务承诺、动作边界与可反驳半径、证据与止损。
+  正文每轮整段进 `<rules>`，紧跟 `<role>`，对所有工作区生效。
+- 按需的两份 `description` 档（工具获取与业务链复现、记忆沉淀与技能提炼）：只给一行介绍，
+  模型判断用到时 `read_file` 取正文。
 - 内容只写**行为条款**与**本机真实边界**（工作目录不是沙箱、数据目录不可动、凭据不外带等）。
 - **读数类事实不进提示词**：数据目录 / 端口 / 库名 / 记忆上限 / 模型列表这些以代码与实测为准；
   曾经有一份配置事实页与一份模型列表页，2026-11 由操作者整份删除。反向的成本很具体：
@@ -253,9 +276,10 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 | 内容 | 住哪 |
 |---|---|
-| 身份 | `DEFAULT_ROLE`（可被 `.coder/system.md` / `.pi/system.md` 替换） |
-| 行为纪律 | `AGENTS.md` + `.coder/rules/`（`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 删除） |
-| 规则与记忆怎么工作 | `<数据目录>/docs/coder-MECHANISM-*.md`（启动释放，按需 `read_file`） |
+| 身份 | `prompt_builtin::DEFAULT_ROLE`（`worker.md` 正文；可被 `.coder/system.md` / `.pi/system.md` 替换） |
+| 行为纪律（所有工作区） | `crates/common/build-in-rules/coder-*.md`（按档位进 `<rules>`；`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 删除） |
+| 行为纪律（本项目） | `AGENTS.md` + `.coder/rules/` |
+| 规则与记忆怎么工作 | `crates/common/build-in-rules/coder-rules-architecture.md` 等宿主规则（按需 `read_file`） |
 | 环境（cwd / OS / 模型） | `prompt_render::env_text` |
 | 规则本体 | `AGENTS.md` + `.coder/rules/` |
 | 记忆本体 | `.coder/memory/`（正文按需读） |
@@ -289,7 +313,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 - 外置身份目录 `<数据目录>/Models/`（`<id>/system.md` + `skills/`）、`models` 模块、
   身份技能层、`/api/models` 三个端点：2026-11-28 已删除。
 - 多角色团队、Orchestrator 编排、外部子代理、成员子会话与全部 `team_*` 工具：2026-11-28
-  整份删除；会话恒用内置 Worker，不再有角色选择或编排端点。
+整份删除。（角色于 2026-11-29 作为独立身份功能恢复；编排端点与成员子会话不恢复。）
 - `ENGINEERING_FACTS` 常量：2026-11-18 并入内置技能正文，`engineering_facts` 变量从模板里移除；
   2026-11 技能整族删除后改为注入规则，随后事实页也被操作者删除。
 - `DEFAULT_INSTRUCTIONS` 常量与 `<instructions>` 标签：2026-11-20 整段删除。行为要求改住

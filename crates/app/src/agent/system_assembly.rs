@@ -30,14 +30,18 @@ pub async fn build_system_prompt(
     model_identity: Option<&crate::settings::ModelIdentity>,
     touched: &[String],
 ) -> (String, String) {
-    let ov = crate::identity::load(cwd);
+    let ov = crate::identity::load(&state.db, cwd, session);
+    let role_source = crate::identity::role_source(&state.db, cwd, session);
     let role = ov
         .role
         .as_deref()
         .unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
     let system = render_system(
         cwd,
-        role,
+        RoleInput {
+            body: role,
+            source: &role_source.label(),
+        },
         ov.append.as_deref(),
         model_identity,
         touched,
@@ -57,15 +61,23 @@ pub async fn build_system_prompt(
 /// （`skills::resolve_scope` / `mcp.loadable_servers` 都带 cwd 与会话），
 /// 而 `instruction`（= 未渲染的角色正文）是「要不要列命令清单」的判据
 /// ——**判据用指令模板，不用渲染后的 system**，否则规则里提一句 `use_command` 就会误点亮。
+/// 角色的两件事：正文与它来自哪里。合成一个参数是为了让 `render_system` 不再多一个位置参数
+/// （八个参数会触发 `too_many_arguments`，而它们本来就是同一件事）。
+pub(super) struct RoleInput<'a> {
+    pub(super) body: &'a str,
+    pub(super) source: &'a str,
+}
+
 pub(super) async fn render_system(
     cwd: &str,
-    role_src: &str,
+    role_input: RoleInput<'_>,
     append: Option<&str>,
     model_identity: Option<&crate::settings::ModelIdentity>,
     touched: &[String],
     state: &AppState,
     session: Option<&str>,
 ) -> String {
+    let role_src = role_input.body;
     let facts = crate::prompt_render::env_facts(cwd, model_identity);
     let env = crate::prompt_render::env_text(cwd, model_identity);
     let rules = crate::rules::render_for_prompt(&crate::rules::collect(cwd), touched);
@@ -82,7 +94,7 @@ pub(super) async fn render_system(
     let role = crate::prompt_render::render_fragment(role_src, &scope);
     let vars = crate::prompt_render::SystemVars {
         role: &role,
-        role_source: &crate::identity::role_source(cwd).label(),
+        role_source: role_input.source,
         rules: &rules,
         memory: &memory,
         memory_root: &memory_root,
@@ -202,21 +214,25 @@ pub(crate) async fn build_initial_context(cwd: &str) -> String {
 /// 必须带 `db`：规则、记忆与技能作用域仍按工作区/会话解析。
 /// 必须带 `state` / `session`：`<capabilities>` 段要按会话解析技能与 lazy MCP。
 pub async fn build_system_text(
-    _db: &crate::db::Db,
+    db: &crate::db::Db,
     state: &AppState,
     cwd: &str,
     session: Option<&str>,
     model_identity: Option<&crate::settings::ModelIdentity>,
     touched: &[String],
 ) -> String {
-    let ov = crate::identity::load(cwd);
+    let ov = crate::identity::load(db, cwd, session);
+    let role_source = crate::identity::role_source(db, cwd, session);
     let role = ov
         .role
         .as_deref()
         .unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
     render_system(
         cwd,
-        role,
+        RoleInput {
+            body: role,
+            source: &role_source.label(),
+        },
         ov.append.as_deref(),
         model_identity,
         touched,

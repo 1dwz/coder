@@ -127,8 +127,10 @@ fn 释放出的每份宿主规则都有description() {
     let data = fresh_temp_dir("host-rules-payload");
     let _pin = crate::test_support::pin_data_dir_at(&data);
     let written = release().unwrap();
+    // 下限只防「内嵌清单整个没重编」，不每次新增规则都跟着调：
+    // 2026-11-29 移植指令时拆出五份，清单从 5 份变成 10 份。
     assert!(
-        written.len() >= 4,
+        written.len() >= 8,
         "只释放出 {} 份宿主规则（{}）——`common` 的内嵌清单是编译期快照，\
          新增 md 后必须重编它（`touch crates/common/src/lib.rs` 或 `cargo test --workspace`）",
         written.len(),

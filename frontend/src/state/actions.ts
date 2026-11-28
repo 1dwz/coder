@@ -298,6 +298,25 @@ export function useWorkspaceActions() {
 }
 
 /** 会话生命周期动作（新建 / 删除 / 选择工作区）。features 通过它触发，不直接摸 api。 */
+/**
+ * 角色读写：清单走 query（`useAgents`），这里只放写动作。
+ *
+ * 失效面必须一起刷：`agents`（选中态与锁定）与 `prompt`（预览里的 role 段）——
+ * 只刷前者会出现「切换器已经变了、预览还是旧身份」。
+ */
+export function useAgentActions() {
+  const qc = useQueryClient()
+  return {
+    select: async (id: string, sessionId?: string | null) => {
+      const r = await api.selectAgent(id, sessionId)
+      await qc.invalidateQueries({ queryKey: ['agents'] })
+      await qc.invalidateQueries({ queryKey: ['prompt'] })
+      return r
+    },
+    body: (id: string) => api.agentBody(id),
+  }
+}
+
 export function useSessionActions() {
   const qc = useQueryClient()
   return {

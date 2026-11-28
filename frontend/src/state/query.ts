@@ -41,6 +41,11 @@ export const queryKeys = {
    * queryKey 同样带 cwd：不带就会出现「切了会话、`/` 候选还是上个工作区的技能」。
    */
   skills: (cwd: string | null) => ['skills', cwd ?? ''] as const,
+  /**
+   * 角色清单。**必须带会话**：同一个角色清单在不同会话里 `session_selected` 与 `locked`
+   * 不同；只按全局分桶会让切会话后仍显示上一个会话的角色。
+   */
+  agents: (sessionId: string | null) => ['agents', sessionId ?? ''] as const,
   commands: (cwd: string) => ['commands', cwd] as const,
   mcp: ['mcp'] as const,
   mcpOf: (cwd: string | null) => ['mcp', cwd ?? ''] as const,
@@ -187,6 +192,14 @@ export function useSkills(cwd: string | null) {
     queryKey: queryKeys.skills(cwd),
     queryFn: ({ signal }) => api.skills(cwd, signal),
     staleTime: 30_000,
+  })
+}
+
+export function useAgents(sessionId?: string | null) {
+  return useQuery({
+    queryKey: queryKeys.agents(sessionId ?? null),
+    queryFn: ({ signal }) => api.agents(sessionId, signal),
+    staleTime: 10_000,
   })
 }
 

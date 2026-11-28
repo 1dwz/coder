@@ -655,6 +655,29 @@ export const api = {
       query: { cwd: cwd ?? undefined },
     }),
 
+  /**
+   * 角色清单（`<数据目录>/Agents/*.md`，一角色一份 Markdown）。
+   *
+   * 带 `session_id` 时后端额外回答本会话的 `session_selected` 与 `locked`：角色是会话级事实，
+   * 锁定判据在服务端（库里有没有 user 消息），前端不自己猜。
+   */
+  agents: (sessionId?: string | null, signal?: AbortSignal) =>
+    request<AgentsResponse>('/api/agents', {
+      signal,
+      query: { session_id: sessionId ?? undefined },
+    }),
+
+  /** 选角色：带 `session_id` = 改这条会话；不带 = 改新会话的默认值。 */
+  selectAgent: (id: string, sessionId?: string | null) =>
+    request<{ selected: string }>('/api/agents/select', {
+      method: 'POST',
+      body: { id, session_id: sessionId ?? undefined },
+    }),
+
+  /** 角色正文预览（设置页「看正文」）。 */
+  agentBody: (id: string, signal?: AbortSignal) =>
+    request<AgentBody>(`/api/agents/${encodeURIComponent(id)}/body`, { signal }),
+
   commands: (cwd: string, signal?: AbortSignal) =>
     request<{ commands: CommandRow[] }>('/api/commands', { signal, query: { cwd } }),
 
@@ -888,6 +911,40 @@ export type CommandRow = {
   /** 定义来源文件绝对路径 */
   source?: string
 }
+
+/** 一个角色：内置默认 `worker`，或 `<数据目录>/Agents/<id>.md`。 */
+export type AgentRow = {
+  id: string
+  name: string
+  description?: string
+  selectable: boolean
+  builtin: boolean
+  /** 是否是当前的全局默认（新会话从它起步） */
+  default?: boolean
+  /** 外部角色的源文件绝对路径；内置角色为 null */
+  source?: string | null
+}
+
+/** `GET /api/agents`。`session_selected` / `locked` 只在带 `session_id` 时出现。 */
+export type AgentsResponse = {
+  /** `<数据目录>/Agents` */
+  root: string
+  selected: string
+  session_selected?: string | null
+  locked?: boolean
+  agents: AgentRow[]
+}
+
+/** `GET /api/agents/:id/body` */
+export type AgentBody = {
+  id: string
+  name: string
+  description?: string
+  builtin: boolean
+  source?: string | null
+  body: string
+}
+
 export type McpServerRow = {
   name: string
   transport?: string

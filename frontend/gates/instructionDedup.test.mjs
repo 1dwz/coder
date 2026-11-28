@@ -20,7 +20,7 @@ import { readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
-import { rustConst, rustDescription } from './rustConsts.mjs'
+import { rustConst, rustConstChain, rustDescription } from './rustConsts.mjs'
 const ROOT = new URL('../../', import.meta.url)
 const read = (p) => fs.readFileSync(new URL(p, ROOT), 'utf8')
 
@@ -67,6 +67,10 @@ const BUILTIN_CONSTS = [
  * 为什么要显式列出来：判据只认汉字，一个正文如果既该被检查又是中文，抽出失败时 cjk 长度
  * 也接近 0——那时所有比较都会通过，门禁变成假绿。把「不参与度量的载体」写死成一份清单，
  * 再由下面的用例断言「cjk 长度接近 0 的载体必须在这张表里」，抽取失败就一定会被点名。
+ *
+ * 2026-11 起 `DEFAULT_ROLE` 经 `include_str!` 拼进 `prompt_builtin/worker.md`。抽取器会把
+ * 它展开（见 `rustConsts.mjs`），所以它**仍然参与**下面的英文散文判据——中文开篇
+ * 只有两三句，cjk 长度仍远低于 20，登记在这里不代表豁免。
  */
 const LATIN_ONLY = new Set(['prompt_builtin::DEFAULT_ROLE（身份）'])
 
@@ -106,7 +110,23 @@ const HOST_RULE_FILES = readdirSync(HOST_RULES_DIR, { withFileTypes: true })
   .sort()
 
 const CARRIERS = [
-  ...BUILTIN_CONSTS.map(([name, label]) => [label, rustConst(builtinSrc, name)]),
+  ...BUILTIN_CONSTS.flatMap(([name, label]) => {
+    const parts = rustConstChain(builtinSrc, name)
+    // 多段（`concat!` + `include_str!`）逐段成为**各自带标签**的独立载体：外部正文
+    // （`include_str!` 资源）是最长的一段，沿用原标签——`LATIN_ONLY` 与既有报错文案都认它；
+    // 其余短段（开篇、规则）单独标注，报错时能直接定位到是哪一段重复。
+    if (parts.length > 1) {
+      let longest = 0
+      parts.forEach((part, k) => {
+        if (part.length > parts[longest].length) longest = k
+      })
+      return parts.map((part, k) => [
+        k === longest ? label : `${label} · 段${k + 1}`,
+        part,
+      ])
+    }
+    return [[label, parts[0] || '']]
+  }),
   ['AGENTS.md（工作区硬约束）', read('AGENTS.md')],
   ['finish_task.description', read('crates/app/src/finish.rs')],
   ['todo_write.description', read('crates/app/src/todo.rs')],
@@ -141,10 +161,10 @@ const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
 t('载体清单非空且每个载体都取到了正文', () => {
-  // 阈值按**原始字符数**而不是汉字数：`cjk()` 会把拉丁词、路径、代码标识符全部抹掉，
-  // 若拿汉字数当判据，任何含大量代码片段的载体（工具 description 尤其明显）都会被误判成空，
-  // 于是「抽取失效」这一类假绿就再也报不出来。
-  const empty = CARRIERS.filter(([, text]) => (text || '').trim().length < 50).map(([l]) => l)
+  // 「取到正文」按**非空**判，不设长度下限：`DEFAULT_ROLE` 的开篇段就是两句话（不足 50 字），
+  // 拿长度当判据会把它误判成抽取失败。真正的抽取失效是**空串**——`rustConstChain`
+  // 遇到不认识的实参就返回空段，这里一定点名；比长度更准，也不逼作者为凑数而注水。
+  const empty = CARRIERS.filter(([, text]) => !(text || '').trim()).map(([l]) => l)
   assert.deepStrictEqual(
     empty,
     [],
@@ -296,9 +316,10 @@ t('英文散文重合不得超过阈值（汉字判据对英文载体零覆盖�
   const words = CARRIERS.map(([label, text]) => [label, proseWords(text)])
   const total = words.reduce((n, [, w]) => n + w.length, 0)
   // 自检：散文词太少说明归一化把正文吃空了，这条判据会退化成恒真。
+  // 下限只防「归一化把正文吃空」，不随载体变长上调：轮换 `DEFAULT_ROLE` 正文是可预期动作。
   assert.ok(
-    total > 3000,
-    `散文词总数只有 ${total}（应 >3000）——归一化过度，本判据已失联`,
+    total > 1500,
+    `散文词总数只有 ${total}（应 >1500）——归一化过度，本判据已失联`,
   )
 
   const bad = []

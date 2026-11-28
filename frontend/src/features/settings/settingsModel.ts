@@ -7,12 +7,12 @@ import type { LlmModel, Settings, SettingsPatch } from '@/api/types'
  * ① 导航项；② 内容区标题与一句话说明；③ 搜索匹配。
  * 散在 JSX 里必然出现「搜得到但点进去没有说明」这类不一致。
  *
- * 设置是覆盖式大弹窗，**六个分区**：`general` / `models` / `extensions` /
+ * 设置是覆盖式大弹窗，**七个分区**：`general` / `role` / `models` / `extensions` /
  * `integrations` / `runtime` / `preview`。只读清单归 `preview`（看），能改的按
  * 「改什么」归其余五个（改）——用户找「改什么」时不必先分辨哪个入口是只读的。
  */
 
-export const SETTINGS_TABS = ['general', 'models', 'extensions', 'integrations', 'runtime', 'preview'] as const
+export const SETTINGS_TABS = ['general', 'role', 'models', 'extensions', 'integrations', 'runtime', 'preview'] as const
 
 export type SettingsTab = (typeof SETTINGS_TABS)[number]
 
@@ -43,7 +43,7 @@ type SettingsTabInfo = {
 }
 
 /**
- * 六个分区。
+ * 七个分区。
  *
  * `keywords` 是**搜索**的唯一数据源：找「思考强度」的人会输入 `reasoning` 或 `强度`，
  * 两者都必须命中，否则用户只能靠翻。
@@ -60,6 +60,15 @@ export const SETTINGS_TAB_INFO: readonly SettingsTabInfo[] = [
       '提示音 sound 声音 音频 audio 桌面通知 notification 通知 未读 badge 徽标 ' +
       '外观 主题 theme 深色 浅色 护眼 字号 font 字体 大小 ' +
       '跨会话 cross-session cross session 唤醒 wake 收件 发件',
+  },
+  {
+    key: 'role',
+    ico: '☰',
+    label: '角色',
+    desc: '主代理以什么身份答：内置默认，或 Agents 目录下的一份 Markdown。',
+    keywords:
+      'role agent 角色 身份 identity worker Agents md 切换 switch 新会话 default ' +
+      '人格 persona 系统提示词 system prompt',
   },
   {
     key: 'models',
@@ -112,11 +121,12 @@ function isSettingsTab(v: string): v is SettingsTab {
 /**
  * 别名表：`/settings/<tab>` 的 key → 合法分区。
  *
- * 只认当前六个分区的 key 本身；任何已删除的旧分区都会被
+ * 只认当前七个分区的 key 本身；任何已删除的旧分区都会被
  * `parseSettingsTab` 的兜底统一送回 `general`，老书签不白屏。
  */
 export const TAB_ALIAS: Readonly<Record<string, SettingsTab>> = {
   general: 'general',
+  role: 'role',
   models: 'models',
   extensions: 'extensions',
   integrations: 'integrations',

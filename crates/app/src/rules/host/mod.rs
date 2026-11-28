@@ -43,6 +43,21 @@ pub fn is_host_rule(file_name: &str) -> bool {
     file_name.starts_with(PREFIX)
 }
 
+/// 取一份宿主规则的内嵌原文（`file_name` 是落盘用的文件名，不带目录）。
+///
+/// 与 [`release`] 同一口径：只认 `coder-*.md`，取不到就是 `None`。测试用它核对
+/// 「这份规则真的编译进了二进制」——内嵌清单是编译期快照，只看仓库里的文件会判绿。
+#[cfg(test)]
+pub fn embedded(base: &str) -> Option<String> {
+    if !is_host_rule(base) || !base.to_ascii_lowercase().ends_with(EXT) {
+        return None;
+    }
+    EmbeddedRules::iter()
+        .find(|path| file_name(path).as_deref() == Some(base))
+        .and_then(|path| EmbeddedRules::get(&path))
+        .and_then(|file| String::from_utf8(file.data.into_owned()).ok())
+}
+
 /// 内嵌路径的文件名部分（`a/b/c.md` → `c.md`）。rust-embed 一律用 `/`。
 ///
 /// 释放循环用它取落盘名：`get()` 要的是**完整路径**，而落盘与判据用**文件名**，

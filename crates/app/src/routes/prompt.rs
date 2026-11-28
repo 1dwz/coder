@@ -70,8 +70,13 @@ pub(super) async fn main_prompt(
         &touched,
     )
     .await;
-    // 角色来源：`.coder/system.md` / `.pi/system.md`，或内置 Worker。
-    let role_source = crate::identity::role_source(&cwd).label();
+    // 角色来源：`.coder/system.md` / `.pi/system.md`、会话角色，或内置 Worker。
+    let role_source = crate::identity::role_source(
+        &state.db,
+        &cwd,
+        (!session_id.is_empty()).then_some(session_id),
+    )
+    .label();
     Json(serde_json::json!({
         "system": system,
         "context": context,
