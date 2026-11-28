@@ -5,7 +5,7 @@
 > 本文描述内置角色的分工、Orchestrator 的名册、成员子会话、委派与结论回注、工具下发边界。
 > 权威实现：`crates/app/src/roles/`（一个角色一个 `rs`）、`crates/app/src/team/`（`def` /
 > `runtime` / `tool`）、`db/team_tasks/`、`identity.rs::team_layer`、`routes/agents.rs`；
-> 前端 `features/composer/{RoleSwitcher,TeamSwitcher}.tsx`、`features/team/TeamBar.tsx`、
+> 前端 `features/composer/RoleSwitcher.tsx`、`features/team/TeamBar.tsx`、
 > `features/settings/sections/Role.tsx`。可执行动作与口径见 `.coder/rules/多角色团队.md`。
 
 ## 0. 全景

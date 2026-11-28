@@ -91,6 +91,53 @@ async fn 切到orchestrator立即写入协作标记() {
     );
 }
 
+/// 有会话时只绑定这一条会话，不得顺带改掉「新会话的默认角色」。
+///
+/// 2026-11-28 重设计：输入区删掉「协作」选择器后，角色是唯一入口；两种作用域
+/// （本会话 / 全局默认）必须分开，否则「在 A 会话里换个角色」会悄悄改掉以后所有新会话。
+#[tokio::test]
+async fn 会话内切换不改全局默认() {
+    let (state, _pin) = fixture("session-scope");
+    crate::roles::select(&state.db, crate::roles::DEFAULT_ID).unwrap();
+    let s = state.db.create_session("D:/ws").unwrap();
+    let resp = select_agent(
+        State(state.clone()),
+        Json(SelectAgentReq {
+            id: crate::roles::ORCHESTRATOR_ID.into(),
+            session_id: Some(s.id.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        crate::session_presets::effective(&state.db, &s.id).as_deref(),
+        Some(crate::roles::ORCHESTRATOR_ID)
+    );
+    assert_eq!(
+        crate::roles::selected_id(&state.db),
+        crate::roles::DEFAULT_ID,
+        "会话内切换不得改全局默认"
+    );
+}
+
+#[tokio::test]
+async fn 无会话时改全局默认() {
+    let (state, _pin) = fixture("global-scope");
+    let resp = select_agent(
+        State(state.clone()),
+        Json(SelectAgentReq {
+            id: crate::roles::ORCHESTRATOR_ID.into(),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        crate::roles::selected_id(&state.db),
+        crate::roles::ORCHESTRATOR_ID
+    );
+}
+
 #[tokio::test]
 async fn 正文端点返回元数据且不含frontmatter() {
     let (state, _pin) = fixture("body");

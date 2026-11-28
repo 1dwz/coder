@@ -270,7 +270,12 @@ pub fn existing_or_default(db: &Db, bound: Option<&str>) -> String {
     }
 }
 
-pub fn select(db: &Db, id: &str) -> anyhow::Result<String> {
+/// 校验「它能不能作为主代理」并返回规范 id（空串 = 默认 Worker）。
+///
+/// **只校验、不写库**：会话内切换角色只应改这一条会话的绑定，不该顺带改掉
+/// 「新会话的默认角色」——那是设置页的职责。2026-11-28 重设计：输入区只有角色一个
+/// 入口，两种作用域必须分开（带 `session_id` = 本会话，不带 = 全局默认）。
+pub fn selectable_id(id: &str) -> anyhow::Result<String> {
     let id = id.trim();
     let id = if id.is_empty() { DEFAULT_ID } else { id };
     let Some(role) = find(id) else {
@@ -279,8 +284,14 @@ pub fn select(db: &Db, id: &str) -> anyhow::Result<String> {
     if !role.selectable {
         anyhow::bail!("角色 {} 仅可由 Orchestrator 调用，不能作为主代理", role.id);
     }
-    db.set_setting(SELECTED_KEY, &role.id)?;
     Ok(role.id)
+}
+
+/// 改**全局默认角色**（只影响以后的新会话）。设置页与「未打开会话时」的输入区用它。
+pub fn select(db: &Db, id: &str) -> anyhow::Result<String> {
+    let id = selectable_id(id)?;
+    db.set_setting(SELECTED_KEY, &id)?;
+    Ok(id)
 }
 
 fn role_json(r: &Role) -> serde_json::Value {

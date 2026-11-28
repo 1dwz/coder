@@ -5,14 +5,21 @@ import { useNotice } from '@/state/notify'
 import { ListPicker, type PickerOption } from '@/ui'
 
 /**
- * 输入区的**角色切换器**（`GET/POST /api/agents`）。
+ * 输入区的**角色切换器**（`GET/POST /api/agents`）。这是身份唯一的入口。
  *
- * 角色决定「以什么身份答」：
- * - `worker`：通用执行者，新会话默认；
- * - `orchestrator`：先分析再计划，派 Worker 实现、Task-Acceptance 独立验收；
- * - `task-acceptance` 不出现在这里（`selectable: false`），只能由 Orchestrator 委派。
+ * 角色决定「以什么身份答」，同时也就决定了执行模式：
+ * - `worker`：直接执行——完成并自测；被 Orchestrator 派发时按任务边界实现；
+ * - `orchestrator`：编排——先分析再计划，派 Worker 实现、Task-Acceptance 独立验收；
+ * - 外部子代理：以 `when-use` 说明它适合什么任务。
  *
- * 外部子代理由 `<数据目录>/Agents/*.md` 提供；`agent-option: false` 的同样只做子代理。
+ * `task-acceptance` 不出现在这里（`selectable: false`），只能由 Orchestrator 委派。
+ *
+ * # 为什么只有一个控件
+ *
+ * 2026-11-28 之前输入区还有一个「协作」选择器（直接执行 / 编排执行），它与角色写的是
+ * **同一个** `session_presets` 绑定：两个控件各自显示、各自提交，用户看到两处「当前是谁」。
+ * 现在模式不再是独立维度——它由角色派生，触发器旁那行 `note` 就是它的唯一展示，
+ * 编排中的成员名册由 `TeamBar` 负责。
  *
  * # 角色是会话级的，而且一旦开始就不许换
  *
@@ -21,6 +28,19 @@ import { ListPicker, type PickerOption } from '@/ui'
  * - 打开了还没说话的会话 = 可切，且立刻落到这个会话；
  * - 已经开始 = 置灰。锁定判据由后端回答（`locked`），真正的拦截也在后端（409）。
  */
+
+/** 内置角色的执行模式：触发器旁唯一的一处说明（外部子代理没有模式）。 */
+const BUILTIN_MODE: Record<string, { mode: string; hint: string }> = {
+  worker: {
+    mode: '直接执行',
+    hint: '直接执行：完成并自测；也可被 Orchestrator 派发',
+  },
+  orchestrator: {
+    mode: '编排',
+    hint: '编排：分析 → 计划 → Worker 实现 → Task-Acceptance 独立验收',
+  },
+}
+
 export function RoleSwitcher({
   sessionId,
   disabled,
@@ -60,16 +80,22 @@ export function RoleSwitcher({
   const blocked = Boolean(disabled) || locked
   const title = locked
     ? '本会话已开始，角色已锁定；换角色请新建会话'
-    : '新会话的默认角色；已开始的会话不受影响'
+    : sessionId
+      ? '本会话的角色；发出第一条消息后锁定'
+      : '新会话的默认角色；已开始的会话不受影响'
 
   const active = agents.find((a) => a.id === current)
   const displayText = active?.name ?? current
+  const builtinMode = BUILTIN_MODE[current]
 
-  const options: PickerOption[] = selectable.map((a) => ({
-    value: a.id,
-    label: a.name,
-    hint: a.when_use || a.description || undefined,
-  }))
+  const options: PickerOption[] = selectable.map((a) => {
+    const builtin = BUILTIN_MODE[a.id]
+    return {
+      value: a.id,
+      label: a.name,
+      hint: builtin ? builtin.hint : a.when_use || a.description || undefined,
+    }
+  })
 
   async function commit(next: string) {
     try {
@@ -86,6 +112,7 @@ export function RoleSwitcher({
       value={current}
       options={options}
       displayText={displayText}
+      note={builtinMode?.mode}
       title={title}
       disabled={blocked}
       onChange={(next) => void commit(next)}

@@ -13,7 +13,6 @@ import { canApplyPolish, validatePolishInput } from '@/features/composer/polishM
 import { useNotice } from '@/state/notify'
 import { QueueBar } from '@/features/composer/QueueBar'
 import { RoleSwitcher } from '@/features/composer/RoleSwitcher'
-import { TeamSwitcher } from '@/features/composer/TeamSwitcher'
 import {
   begin as compactBegin,
   compactNoteText,
@@ -627,9 +626,10 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
 
             带 `sessionId`：角色是会话级的，且该会话一开始就锁（后端 409）。
           */}
-          {/* 团队切换器在角色之前：团队决定「谁来答」（选了团队 = 队长接管），
-              角色决定「以什么身份答」。同样是会话级、一开始就锁（后端 409）。 */}
-          <TeamSwitcher sessionId={sessionId} />
+          {/* 角色是**唯一**的身份入口：Worker 直接执行，Orchestrator 进入编排
+              （它再把 Worker / Task-Acceptance 派到各自子会话）。不再有第二个
+              「协作 / 团队」选择器——两个控件写的是同一个会话绑定，只会让
+              「当前是谁」出现两处真相。会话级、一开始就锁（后端 409）。 */}
           <RoleSwitcher sessionId={sessionId} />
           {/*
             会话模型切换（2026-11 操作者要求：从右上角顶栏移到输入框上方，向上展开）。

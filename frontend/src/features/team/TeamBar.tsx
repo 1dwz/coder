@@ -4,7 +4,7 @@ import { useSessionAgents } from '@/state/query'
 /**
  * Orchestrator 会话顶部的**成员名册条**。
  *
- * 选了编排执行之后，用户只对 Orchestrator 说话，Worker / Task-Acceptance 在各自的
+ * 选了 Orchestrator 之后，用户只对编排者说话，Worker / Task-Acceptance 在各自的
  * 子会话里干活——界面上看不到它们就会以为「派了任务没反应」。这条回答「谁在忙、谁空闲」。
  *
  * 数据来源 `GET /api/sessions/:id/agents`（3s 轮询）。非编排会话返回 `team: null`，
@@ -28,7 +28,7 @@ export function TeamBar({ sessionId }: { sessionId: string }) {
         <div className="f-team f-team--broken" data-testid="team-bar">
           <span className="f-team__badge">编排</span>
           <span className="f-team__objective" title={data.error}>
-            协作名册「{data.missing}」已不存在
+            编排名册「{data.missing}」已不存在
           </span>
         </div>
       )

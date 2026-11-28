@@ -85,21 +85,29 @@ pub(in crate::routes) async fn select_agent(
             Err(e) => return server_err(e),
         }
     }
-    match crate::roles::select(&state.db, &req.id) {
-        Ok(selected) => {
-            if let Some(sid) = sid {
-                if let Err(e) = crate::session_presets::set(&state.db, sid, Some(&selected)) {
-                    return server_err(e);
-                }
-                if let Err(e) = crate::team::runtime::sync_role_binding(&state.db, sid) {
-                    return server_err(e);
-                }
+    let selected = match crate::roles::selectable_id(&req.id) {
+        Ok(id) => id,
+        Err(e) => return bad_request(format!("{e:#}")),
+    };
+    // 作用域必须分开：带会话 = 只绑定这一条会话（全局默认保持不动）；不带 = 改全局默认。
+    // 旧实现两条路径都先写全局，于是「在 A 会话里换个角色」会悄悄换掉以后所有新会话的身份。
+    match sid {
+        Some(sid) => {
+            if let Err(e) = crate::session_presets::set(&state.db, sid, Some(&selected)) {
+                return server_err(e);
             }
-            tracing::info!(selected = %selected, session = ?sid, "已切换角色");
-            Json(serde_json::json!({ "selected": selected })).into_response()
+            if let Err(e) = crate::team::runtime::sync_role_binding(&state.db, sid) {
+                return server_err(e);
+            }
         }
-        Err(e) => bad_request(format!("{e:#}")),
+        None => {
+            if let Err(e) = crate::roles::select(&state.db, &selected) {
+                return server_err(e);
+            }
+        }
     }
+    tracing::info!(selected = %selected, session = ?sid, "已切换角色");
+    Json(serde_json::json!({ "selected": selected })).into_response()
 }
 
 pub(in crate::routes) async fn agent_body(

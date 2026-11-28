@@ -93,6 +93,40 @@ describe('RoleSwitcher', () => {
     expect(screen.getByRole('button', { name: '角色' }).textContent).not.toContain('Orchestrator')
   })
 
+  it('触发器旁用一行标注执行模式（替代已删除的协作选择器）', () => {
+    state.agents = {
+      data: { root: '', selected: 'worker', agents: AGENTS },
+      error: null,
+    }
+    const first = renderSwitcher()
+    expect(screen.getByText('直接执行')).toBeTruthy()
+    first.unmount()
+    document.body.innerHTML = ''
+    state.agents = {
+      data: { root: '', selected: 'orchestrator', agents: AGENTS },
+      error: null,
+    }
+    renderSwitcher()
+    expect(screen.getByText('编排')).toBeTruthy()
+  })
+
+  it('标题区分本会话角色与全局默认', () => {
+    state.agents = {
+      data: { root: '', selected: 'worker', agents: AGENTS },
+      error: null,
+    }
+    const first = renderSwitcher({ sessionId: 's1' })
+    expect((screen.getByRole('button', { name: '角色' }) as HTMLButtonElement).title).toContain(
+      '本会话的角色',
+    )
+    first.unmount()
+    document.body.innerHTML = ''
+    renderSwitcher()
+    expect((screen.getByRole('button', { name: '角色' }) as HTMLButtonElement).title).toContain(
+      '新会话的默认角色',
+    )
+  })
+
   it('切换调用 action 并带上会话 id', async () => {
     state.agents = {
       data: { root: '', selected: 'worker', agents: AGENTS },
@@ -100,7 +134,7 @@ describe('RoleSwitcher', () => {
     }
     renderSwitcher({ sessionId: 's1' })
     fireEvent.click(screen.getByRole('button', { name: '角色' }))
-    fireEvent.click(screen.getByRole('option', { name: /Orchestrator/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Orchestrator/ }))
     await waitFor(() => expect(selectSpy).toHaveBeenCalledTimes(1))
     expect(selectSpy).toHaveBeenCalledWith('orchestrator', 's1')
   })
@@ -125,7 +159,7 @@ describe('RoleSwitcher', () => {
     selectSpy.mockRejectedValueOnce(new Error('409 conflict'))
     renderSwitcher()
     fireEvent.click(screen.getByRole('button', { name: '角色' }))
-    fireEvent.click(screen.getByRole('option', { name: /Orchestrator/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Orchestrator/ }))
     await waitFor(() => expect(notifyError).toHaveBeenCalled())
     expect(String(notifyError.mock.calls[0]![0])).toContain('切换角色失败')
   })
