@@ -998,6 +998,8 @@ export type AgentBody = {
 
 /** 成员 run 里一次工具调用的紧凑投影（后端读事件日志折出来，见 `Db::recent_tool_calls`）。 */
 export type AgentToolCall = {
+  /** 这次调用的稳定 id（用于按需取参数 / 结果） */
+  call_id?: string
   /** 模型给的原始工具名 */
   tool: string
   /** 后端归一化后的展示器键（`read_file` / `run_command` …） */
@@ -1008,6 +1010,19 @@ export type AgentToolCall = {
   state: string
   /** 工具自报耗时（ms）；还在跑或没报为 `null` */
   elapsed_ms?: number | null
+}
+
+/** 委派卡片按需取回的单条工具原文（`GET /api/sessions/:id/team-tasks/:taskId/tools`）。 */
+export type AgentToolDetail = AgentToolCall & {
+  /** 原始参数 JSON 字符串；还没落库时为 null */
+  args?: string | null
+  /** 工具结果原文；还在跑或没落库时为 null */
+  result?: string | null
+}
+
+export type TeamTaskToolsResponse = {
+  task_id: string
+  tools: AgentToolDetail[]
 }
 
 /** `GET /api/sessions/:id/agents` 的成员运行态。 */

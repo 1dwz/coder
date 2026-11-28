@@ -244,3 +244,75 @@ pub(in crate::routes) async fn session_agents(
     }))
     .into_response()
 }
+
+/// `GET /api/sessions/:id/team-tasks/:task_id/tools`：某条委派任务的**按需详情**。
+///
+/// # 为什么单独一个端点
+///
+/// 名册轮询每 3 秒一次，若把每条工具的参数与结果一并塞进 `tool_calls`，一位成员
+/// 12 条调用就可能带出几十 KB，八位成员同时跑时轮询本身会变成负担。摘要留在名册，
+/// 原文只在用户**展开某位成员**时来取——这是「按需」而不是「偷偷少给」。
+///
+/// `args` / `result` 来自成员会话的 `messages`（`tool_args` / `tool_result`），
+/// 用 `call_id` 对齐摘要；没有对应结果行的调用（正在跑）返回 `null`，前端照实显示。
+#[allow(clippy::type_complexity)]
+pub(in crate::routes) async fn team_task_tool_details(
+    State(state): State<SharedState>,
+    AxumPath((id, task_id)): AxumPath<(String, String)>,
+) -> Response {
+    let task = match state.db.get_team_task(&task_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return not_found("团队任务不存在"),
+        Err(e) => return server_err(e),
+    };
+    // 只允许队长会话读自己的任务：任务 id 可猜，跨会话读会让「任务详情」变成侧信道。
+    if task.team_session_id != id {
+        return not_found("团队任务不存在");
+    }
+    let briefs = match state.db.team_task_tools(&task) {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
+    };
+    let call_ids: Vec<String> = briefs
+        .iter()
+        .map(|b| b.call_id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let details = match task.member_session_id.as_deref() {
+        Some(session_id) => match state.db.tool_results_by_call_ids(session_id, &call_ids) {
+            Ok(v) => v,
+            Err(e) => return server_err(e),
+        },
+        None => Default::default(),
+    };
+    let tools: Vec<serde_json::Value> = briefs
+        .into_iter()
+        .map(|b| {
+            let d = details.get(&b.call_id);
+            serde_json::json!({
+                "call_id": b.call_id,
+                "tool": b.tool,
+                "view": b.view,
+                "target": b.target,
+                "state": b.state,
+                "elapsed_ms": b.elapsed_ms,
+                "args": d.and_then(|x| x.args.as_deref()).map(|s| clip_detail(s)),
+                "result": d.and_then(|x| x.result.as_deref()).map(|s| clip_detail(s)),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "task_id": task.id, "tools": tools })).into_response()
+}
+
+/// 详情端点的单字段字符上限。工具结果本身可能是一整份文件；详情卡是「看现场」，
+/// 不是第二份日志，超过这个量请去成员会话里看完整历史。
+const MAX_DETAIL_CHARS: usize = 16_000;
+
+fn clip_detail(s: &str) -> String {
+    if s.chars().count() <= MAX_DETAIL_CHARS {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(MAX_DETAIL_CHARS).collect();
+    out.push_str("\n…（详情过长，已截断；完整内容见成员会话）");
+    out
+}

@@ -58,6 +58,13 @@ pub struct DanglingCall {
 /// 文件内容，而面板是一行一条的流水，不是卡片（完整内容在成员会话的历史里）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCallBrief {
+    /// 这次调用的稳定 id（模型给的 `tool_call_id`）。
+    ///
+    /// 流水本身只需要「哪个工具、打在哪」，但按需详情（参数 / 结果）必须有一条
+    /// **可对齐的键**：同一位成员会跨多条任务复用同一个会话，只按顺序对齐会把
+    /// 上一次任务的参数贴到这一次上。旧事件没带 `call_id` 时留空，前端退回摘要。
+    #[serde(default)]
+    pub call_id: String,
     /// 模型给的原始工具名
     pub tool: String,
     /// 后端归一化后的展示器键（`block_start.data.view`；缺省回落 `tool`）
@@ -804,6 +811,11 @@ fn recent_tool_calls_on(conn: &Connection, run_id: &str) -> anyhow::Result<Vec<T
                 calls.push((
                     block_id,
                     ToolCallBrief {
+                        call_id: data
+                            .get("call_id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
                         tool,
                         view,
                         target: presentation_target(&data),

@@ -143,6 +143,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/agents/select", post(agents::select_agent))
         .route("/api/agents/:id/body", get(agents::agent_body))
         .route("/api/sessions/:id/agents", get(agents::session_agents))
+        .route(
+            "/api/sessions/:id/team-tasks/:task_id/tools",
+            get(agents::team_task_tool_details),
+        )
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/api/dirs", get(list_dirs))

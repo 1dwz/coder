@@ -213,6 +213,7 @@ fn task_json(t: &crate::db::TeamTask) -> serde_json::Value {
     json!({
         "id": t.id,
         "member": t.member_id,
+        "member_session_id": t.member_session_id,
         "status": t.status,
         "task": t.task,
         "result": t.result,
