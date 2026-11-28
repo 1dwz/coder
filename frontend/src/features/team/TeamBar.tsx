@@ -21,9 +21,16 @@ import { useSessionAgents } from '@/state/query'
  * 分不清成员是在写代码、卡住了，还是早就做完了在等超时（2026-11-28 操作者报
  * 「结果都出来了还在等」）。
  *
- * 展开态把服务端已有的三样读数摆出来：**当前任务、最近一条进度、已经跑了多久**。
- * 三个都是服务端事实（`GET /api/sessions/:id/agents` 的 `progress` / `since`），
- * 前端只做展示映射与「多久没动静」的时间换算，不自己造进度。
+ * 展开态把服务端已有的读数摆出来：**当前任务、最近一条进度、已经跑了多久、
+ * 以及最近调用了哪些工具**。四个都是服务端事实（`GET /api/sessions/:id/agents` 的
+ * `progress` / `since` / `tool_calls`），前端只做展示映射与时间换算，不自己造进度。
+ *
+ * # 工具流水为什么仍然由服务端给
+ *
+ * 成员的过程在**另一条会话**的 run 里，而 `state/live.ts` 的 `owner` 是按会话隔离的
+ * 单流模型，结构上不该再开第二条订阅。所以「调了什么工具」不由前端汇总，而由后端从
+ * 该 run 的事件日志**读时投影**（`Db::recent_tool_calls`）——权威记录本来就在那里，
+ * 前端只渲染，刷新与重连都天然一致。
  *
  * 数据来源 `GET /api/sessions/:id/agents`（3s 轮询）。非编排会话返回 `team: null`，
  * 本条**不占高度**。状态字面量由后端给，本组件只做展示映射。
@@ -100,7 +107,7 @@ export function TeamBar({ sessionId }: { sessionId: string }) {
         className="f-team__toggle"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        title={open ? '收起成员车道' : '展开成员车道：谁在做什么、做了多久'}
+        title={open ? '收起成员车道' : '展开成员车道：谁在做什么、调了哪些工具、做了多久'}
       >
         {open ? '收起' : '车道'}
       </button>
@@ -133,6 +140,29 @@ export function TeamBar({ sessionId }: { sessionId: string }) {
                   {m.status === 'running' ? '已跑 ' + since(m.since) : stateLabel(m.status)}
                   {m.progress_at ? ' · 上报 ' + since(m.progress_at) + '前' : ''}
                 </span>
+                {/**
+                 * 工具调用流水：**服务端投影**的最近若干条（`tool_calls`），前端不自己汇总、
+                 * 不自己造进度。`progress` 只说「正在执行 X」这一句——用户看不到它到底动了
+                 * 哪些工具，而「看不见过程」正是这条面板要解决的第一个问题。
+                 */}
+                {m.tool_calls && m.tool_calls.length > 0 ? (
+                  <ol className="f-team__tools" data-testid={`member-tools-${m.id}`} data-run={m.run_id ?? ''}>
+                    {m.tool_calls.map((c, i) => (
+                      <li key={`${i}:${c.view}`} className={`f-team__tool is-${toolTone(c.state)}`}>
+                        <span className="f-team__tool-dot" aria-hidden="true" />
+                        <code className="f-team__tool-name">{c.view || c.tool}</code>
+                        {c.target ? (
+                          <span className="f-team__tool-target" title={c.target}>
+                            {c.target}
+                          </span>
+                        ) : null}
+                        {c.elapsed_ms != null ? (
+                          <span className="f-team__tool-ms">{duration(c.elapsed_ms)}</span>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ol>
+                ) : null}
               </div>
             )
           })}
@@ -153,6 +183,24 @@ function laneTone(st: string): string {
   if (st === 'running') return 'is-running'
   if (st === 'queued') return 'is-queued'
   return 'is-idle'
+}
+
+/**
+ * 工具流水的色调：后端只给 `running` / `ok` / `fail` 三个字面量，这里只做展示映射。
+ *
+ * **不做「未知值当成成功」**：后端新增状态时宁可退化成中性（`is-pending`），
+ * 也不能把「还没结束」画成绿色对勾——那是把未知压成成功。
+ */
+function toolTone(st: string): string {
+  if (st === 'fail') return 'fail'
+  if (st === 'running') return 'run'
+  return st === 'ok' ? 'ok' : 'pending'
+}
+
+/** 工具耗时（ms → `12ms` / `1.4s`）。 */
+function duration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  return `${(ms / 1000).toFixed(1)}s`
 }
 
 /** 任务正文的第一行（任务书是多段 Markdown，车道里只放最前面那点信息）。 */

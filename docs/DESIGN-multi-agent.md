@@ -126,6 +126,15 @@ queued ──► running ──► completed     （只有 team_report 带非空
   注入队长会话的活跃 run。这是「队长在 `team_wait_tasks` 里阻塞时界面一片空白」的唯一通路：
   成员的过程在**另一条会话**的 run 里，而前端按会话单流订阅（`state/live.ts` 的 `owner`），
   结构上看不到第二条流。
+- **工具调用流水**：`GET /api/sessions/:id/agents` 的成员条目额外带
+  `run_id` 与 `tool_calls`——`Db::recent_tool_calls(run_id)` 从该成员 run 的 `run_events`
+  里**读时投影**出最近 `RECENT_TOOL_CALLS_CAP`(12) 次工具调用（`block_start` /
+  `block_done` 按 `block_id` 折叠成一条：工具名、展示目标、`running/ok/fail`、耗时）。
+  为什么走读时投影而不是再开一条写路径：工具块事件本来就是「这次调用确实发生过」的权威
+  记录，另立一列 / 一张表就要两处写、两处清理，而两者之间总会有一个时刻对不上。
+  **不带参数与结果正文**——那条流水是一行一条的读数，不是卡片；完整内容在成员会话历史里。
+  终态 run 的重型事件由 `finish_run` 收敛成摘要，因此成员一完成流水就自然清空（面板改看任务
+  状态与结论）。前端只做展示映射（`TeamBar` 的展开态），不自己汇总、不自己造进度。
 - **重启恢复就地续跑**（不丢任务）：`running` 的任务**保持 `running`**，由
   `resume_running_task` 用同一个成员子会话（历史都在）新建一个 run 接着做，并把
   `team_tasks.run_id` 换绑到新 run（收尾判据跟着换绑）；`queued` 的照旧拉起。

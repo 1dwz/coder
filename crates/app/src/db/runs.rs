@@ -52,6 +52,24 @@ pub struct DanglingCall {
     pub args: String,
 }
 
+/// 一次工具调用的紧凑投影（[`Db::recent_tool_calls`] 的元素）。
+///
+/// 只带「哪个工具、打在哪、成了没有」三件事：**不带参数与结果正文**——那两样可能是整份
+/// 文件内容，而面板是一行一条的流水，不是卡片（完整内容在成员会话的历史里）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ToolCallBrief {
+    /// 模型给的原始工具名
+    pub tool: String,
+    /// 后端归一化后的展示器键（`block_start.data.view`；缺省回落 `tool`）
+    pub view: String,
+    /// 展示目标：`presentation` 里的命令 / 路径 / 模式（没有则为空）
+    pub target: String,
+    /// `running` / `ok` / `fail`（由同一条调用的 `block_done.status` 收口）
+    pub state: String,
+    /// 工具自报耗时（ms）；还在跑或没报则为 `None`
+    pub elapsed_ms: Option<i64>,
+}
+
 impl Db {
     /// 进程重启后需恢复的任务（pending/running）。
     pub fn list_recoverable_runs(&self) -> anyhow::Result<Vec<Run>> {
@@ -593,6 +611,21 @@ impl Db {
         })
     }
 
+    /// 成员 run 最近一次工具调用的流水（读时投影，供编排面板显示「子代理在调什么」）。
+    ///
+    /// 为什么**读事件**而不是另开一张表 / 让成员主动上报：工具块事件本来就随 run 落库
+    /// （`block_start` / `block_done`），它是「这次调用确实发生过」的唯一权威记录。
+    /// 另立一张表就要在两处写、两处清理，而两者之间总会有一个时刻对不上。
+    ///
+    /// 读不到（库故障）时返回 `Err` 由调用方**如实降级并 warn**：面板少一段流水是
+    /// 可以接受的，把故障压成「这个成员没调过工具」不行。
+    ///
+    /// 条数上限 [`RECENT_TOOL_CALLS_CAP`]：面板只展示最近若干条，超出的按发生顺序丢最老的。
+    pub fn recent_tool_calls(&self, run_id: &str) -> anyhow::Result<Vec<ToolCallBrief>> {
+        self.lock()
+            .and_then(|conn| recent_tool_calls_on(&conn, run_id))
+    }
+
     // `update_run_event_payload` 已删除（2026-11-21）。它曾是 `RunSink::emit` 里
     // 「拿到 seq 后把 seq 注入 payload 再 UPDATE 回去」的一步，而 seq 的真实出口是
     // 广播元组与 SSE 的 `id:` 行——payload 里的那个字段没有消费者。
@@ -709,6 +742,125 @@ struct ToolRow<'a> {
     text: &'a str,
     /// 表层顺序锚点（声明它的 assistant 行，或同一轮上一条结果行）。
     anchor_id: i64,
+}
+
+/// 编排面板展示的「成员最近工具调用」条数上限。
+///
+/// 面板是**读数**而不是日志：用户要看的是「这一刻在干什么」，条数越多越没人看得完。
+/// 12 条覆盖一次典型的实现动作（读文件 → 改文件 → 跑命令 → 看结果）。
+/// 它同时是 `/api/sessions/:id/agents` 每次轮询的体积上限（每条只带工具名与一个目标）。
+pub const RECENT_TOOL_CALLS_CAP: usize = 12;
+
+/// [`ToolCallBrief`] 的实现：把该 run 的工具块事件折成「每次调用一条」。
+///
+/// 三条判据：
+/// - **只认工具块**（`block_type == "tool"`）：正文 / 思考块的增量事件不参与，否则一条
+///   流水会被逐 token 的 `block_delta` 淹掉；
+/// - **按发生顺序**返回（最后落在面板最下面），超上限时丢最老的；
+/// - **畸形 payload 跳过**而不是上抛：历史里可能有半截行（见 `db/storage.rs` 的注释），
+///   一行坏数据不该让整块面板读不出来。
+fn recent_tool_calls_on(conn: &Connection, run_id: &str) -> anyhow::Result<Vec<ToolCallBrief>> {
+    let ty = payload_json("$.type");
+    let bt = payload_json("$.block_type");
+    // 一次调用最多两条事件（start + done）：多取一截再折，保证 LIMIT 不会把最后那条
+    // 调用切成「只有 done 没有 start」。
+    let fetch = (RECENT_TOOL_CALLS_CAP * 2 + 4) as i64;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT payload FROM run_events
+          WHERE run_id=?1 AND {bt}='tool' AND ({ty}='block_start' OR {ty}='block_done')
+          ORDER BY id DESC LIMIT ?2"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params![run_id, fetch], |r| r.get::<_, String>(0))?;
+    let mut payloads: Vec<String> = rows.collect::<Result<_, _>>()?;
+    payloads.reverse(); // 取的时候是倒序（要最近的），折叠要按发生顺序
+
+    let mut calls: Vec<(String, ToolCallBrief)> = Vec::new();
+    for payload in payloads {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        let block_id = v
+            .get("block_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if block_id.is_empty() {
+            continue;
+        }
+        match v.get("type").and_then(|x| x.as_str()) {
+            Some("block_start") => {
+                let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
+                let tool = data
+                    .get("tool")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let view = data
+                    .get("view")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| tool.clone());
+                calls.push((
+                    block_id,
+                    ToolCallBrief {
+                        tool,
+                        view,
+                        target: presentation_target(&data),
+                        state: "running".into(),
+                        elapsed_ms: None,
+                    },
+                ));
+            }
+            Some("block_done") => {
+                // 块可能已被上一轮的裁剪挤掉（`ACTIVE_RUN_STREAM_CAP` 只裁流式帧，
+                // 这里理论上不会发生）；找不到就只更新能更新的部分，不新建条目。
+                if let Some(pos) = calls.iter().rposition(|(id, _)| *id == block_id) {
+                    let brief = &mut calls[pos].1;
+                    // 成败只认 `status`：`data.result` 里的 `ok` 说的是「工具执行成功」，
+                    // 而这里要回答的是「这条调用结束了还是炸了」——两回事，别混。
+                    brief.state = match v.get("status").and_then(|x| x.as_str()) {
+                        Some("error") => "fail".into(),
+                        Some("done") => "ok".into(),
+                        _ => brief.state.clone(),
+                    };
+                    brief.elapsed_ms = v
+                        .get("data")
+                        .and_then(|d| d.get("elapsed_ms"))
+                        .and_then(|x| x.as_i64());
+                }
+            }
+            _ => {}
+        }
+    }
+    let skip = calls.len().saturating_sub(RECENT_TOOL_CALLS_CAP);
+    Ok(calls.into_iter().skip(skip).map(|(_, b)| b).collect())
+}
+
+/// 展示目标（`presentation` 里的命令 / 路径 / 模式）。
+///
+/// 取值**只来自后端自己声明的展示元数据**（`tools::presentation::presentation_of`），
+/// 不在数据库层再猜一遍参数名：两份判据会在新增工具时分叉，而症状只是「流水里少一段目标」。
+fn presentation_target(data: &serde_json::Value) -> String {
+    let p = data.get("presentation");
+    for key in ["command", "path", "pattern", "query"] {
+        if let Some(s) = p.and_then(|p| p.get(key)).and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return clip_chars(s, 200);
+            }
+        }
+    }
+    String::new()
+}
+
+/// 按**字符**截断（不是字节）：路径里有中文时按字节切会切出半个字符。
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
 }
 
 /// 插入一条 tool 结果行，并按**表层顺序**锚定在 `row.anchor_id` 之后。

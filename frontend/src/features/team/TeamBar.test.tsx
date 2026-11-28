@@ -150,6 +150,72 @@ describe('TeamBar', () => {
     expect(lanes.textContent).toContain('上报 3s前')
   })
 
+  /**
+   * 工具流水：展开车道后必须能看到「这个成员动了哪些工具」，且状态如实（跑中 / 成功 / 失败）。
+   *
+   * 为什么钉这条：`progress` 那一列只有一句「正在执行 X」，用户仍然不知道子代理到底调了
+   * 什么——「子代理执行完全不透明」正是这条面板要解决的第一件事。这条流水完全由服务端
+   * 投影（`tool_calls`），前端只渲染，所以断言的是「后端给的三条各自出现在该成员的车道里」。
+   *
+   * 反向对照：把 `m.tool_calls && …` 那段 JSX 删掉 → 本用例红；
+   * 把 `toolTone` 的 `fail` 分支去掉 → `is-fail` 断言红（状态被压成成功）。
+   */
+  it('展开车道后显示成员最近调用过的工具与状态', () => {
+    const started = new Date(Date.now() - 10_000).toISOString()
+    state.sessionAgents = {
+      data: {
+        team: TEAM,
+        is_lead: true,
+        members: [
+          {
+            id: 'worker',
+            session_id: 'm1',
+            status: 'running',
+            task_id: 't1',
+            progress: '`worker` · 正在执行 run_command',
+            progress_at: started,
+            since: started,
+            run_id: 'r1',
+            tool_calls: [
+              { tool: 'read_file', view: 'read_file', target: 'crates/app/src/agent/mod.rs', state: 'ok', elapsed_ms: 8 },
+              { tool: 'run_command', view: 'run_command', target: 'cargo test -p app --lib', state: 'fail', elapsed_ms: 1200 },
+              { tool: 'edit_file', view: 'edit_file', target: 'frontend/src/features/team/TeamBar.tsx', state: 'running', elapsed_ms: null },
+            ],
+          },
+        ],
+        tasks: [
+          {
+            id: 't1',
+            member: 'worker',
+            status: 'running',
+            task: '把测试跑通',
+            result: null,
+            error: null,
+            created_at: started,
+            updated_at: started,
+          },
+        ],
+        counts: { running: 1, queued: 0 },
+      },
+      error: null,
+    }
+    renderBar()
+    // 折叠态不显示流水（面板不占高度）
+    expect(screen.queryByTestId('member-tools-worker')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '车道' }))
+    const tools = screen.getByTestId('member-tools-worker')
+    expect(tools.getAttribute('data-run')).toBe('r1')
+    const items = Array.from(tools.querySelectorAll('.f-team__tool'))
+    expect(items).toHaveLength(3)
+    // 顺序就是服务端给的顺序（= 发生顺序），前端不重排
+    expect(items[0]!.textContent).toContain('read_file')
+    expect(items[0]!.textContent).toContain('crates/app/src/agent/mod.rs')
+    expect(items[0]!.className).toContain('is-ok')
+    expect(items[1]!.className).toContain('is-fail')
+    expect(items[1]!.textContent).toContain('1.2s')
+    expect(items[2]!.className).toContain('is-run')
+  })
+
   it('没有进度时回落到任务正文而不是空白', () => {
     state.sessionAgents = {
       data: {

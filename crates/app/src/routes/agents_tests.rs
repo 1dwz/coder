@@ -211,3 +211,89 @@ async fn 会话名册端点返回内置协作成员() {
         .iter()
         .any(|m| m["id"] == crate::roles::TASK_ACCEPTANCE_ID));
 }
+
+/// 名册的成员条目必须带**工具调用流水**（`run_id` + `tool_calls`）。
+///
+/// 为什么钉在端点这一层而不是只钉 `Db::recent_tool_calls`：数据算对了、没接上响应，
+/// 面板照样是一片空白，而这时**没有任何报错**。2026-11 操作者报的「子代理执行完全不透明」
+/// 就是这条链路断了的表现。
+///
+/// 反向对照：把 `session_agents` 里的 `"tool_calls": tool_calls` 删掉 → 本用例红。
+#[tokio::test]
+async fn 会话名册的成员带工具调用流水() {
+    let (state, _pin) = fixture("session-tools");
+    let lead = state.db.create_session("D:/ws").unwrap();
+    crate::session_presets::set(&state.db, &lead.id, Some(crate::roles::ORCHESTRATOR_ID)).unwrap();
+    crate::team::runtime::sync_role_binding(&state.db, &lead.id).unwrap();
+
+    // 成员子会话：身份只由 `parent_session_id` 判，成员 id 存 `title`
+    let member = state.db.create_session("D:/ws").unwrap();
+    state
+        .db
+        .set_session_team(&member.id, Some(&lead.id), None)
+        .unwrap();
+    state.db.rename_session(&member.id, "worker").unwrap();
+
+    // 正在执行的任务 + 它的 run
+    let task = state
+        .db
+        .create_team_task(&lead.id, "worker", Some(&member.id), "把测试跑通", None)
+        .unwrap();
+    let run = state.db.create_run(&member.id, "把测试跑通", None).unwrap();
+    assert!(
+        state.db.claim_team_task(&task.id, &run.id).unwrap(),
+        "首次认领必须成功，否则这个成员看起来是空闲的"
+    );
+
+    // 一次工具调用：start 建条目，done 收口状态与耗时
+    state
+        .db
+        .append_run_event(
+            &run.id,
+            &serde_json::json!({
+                "type": "block_start",
+                "block_id": "run:r:tool:call-1",
+                "block_type": "tool",
+                "status": "running",
+                "data": {
+                    "call_id": "call-1",
+                    "run_id": run.id.clone(),
+                    "tool": "run_command",
+                    "view": "run_command",
+                    "presentation": { "card": "terminal", "command": "cargo test -p app --lib" },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+    state
+        .db
+        .append_run_event(
+            &run.id,
+            &serde_json::json!({
+                "type": "block_done",
+                "block_id": "run:r:tool:call-1",
+                "block_type": "tool",
+                "status": "done",
+                "data": { "call_id": "call-1", "elapsed_ms": 5 },
+                "error": null,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    let resp = session_agents(State(state), AxumPath(lead.id)).await;
+    let v = crate::test_support::json_body(resp).await;
+    let members = v["members"].as_array().unwrap();
+    let m = members
+        .iter()
+        .find(|m| m["id"] == "worker")
+        .expect("成员必须出现在名册里（按父列找）");
+    assert_eq!(m["run_id"], run.id, "成员条目必须带当前 run 的 id");
+    let calls = m["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1, "流水条数应与事件日志一致");
+    assert_eq!(calls[0]["view"], "run_command");
+    assert_eq!(calls[0]["target"], "cargo test -p app --lib");
+    assert_eq!(calls[0]["state"], "ok", "block_done=done 必须收口成 ok");
+    assert_eq!(calls[0]["elapsed_ms"], 5);
+}

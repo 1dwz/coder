@@ -5284,8 +5284,82 @@
 .f-team__lane {
   grid-template-areas:
     'head meta'
-    'body body';
+    'body body'
+    'tools tools';
   grid-template-columns: minmax(0, 1fr) max-content;
+}
+
+/*
+ * 工具流水：成员 run 最近调用过什么（服务端从事件日志投影，最多 12 条）。
+ *
+ * 为什么限高并允许滚动：面板是**读数**，不是日志查看器。流水会随成员持续干活变长，
+ * 不限高就会把对话区顶下去（本仓「浮层/面板不得遮正文」的同一判据）。8 行 ≈ 一次
+ * 典型动作链，超出部分在块内滚动。
+ */
+.f-team__tools {
+  grid-area: tools;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 8.4em;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.f-team__tool {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  color: var(--text-dim);
+}
+
+.f-team__tool-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--line2);
+}
+
+.f-team__tool.is-run .f-team__tool-dot {
+  background: var(--accent);
+}
+
+.f-team__tool.is-ok .f-team__tool-dot {
+  background: var(--ok);
+}
+
+.f-team__tool.is-fail .f-team__tool-dot {
+  background: var(--err);
+}
+
+.f-team__tool-name {
+  flex: none;
+  color: var(--bright);
+  font-size: 11px;
+}
+
+.f-team__tool.is-fail .f-team__tool-name {
+  color: var(--err);
+}
+
+.f-team__tool-target {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-team__tool-ms {
+  flex: none;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
 }
 
 .f-team__lane-head {

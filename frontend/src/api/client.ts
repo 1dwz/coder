@@ -982,6 +982,20 @@ export type AgentBody = {
   body: string
 }
 
+/** 成员 run 里一次工具调用的紧凑投影（后端读事件日志折出来，见 `Db::recent_tool_calls`）。 */
+export type AgentToolCall = {
+  /** 模型给的原始工具名 */
+  tool: string
+  /** 后端归一化后的展示器键（`read_file` / `run_command` …） */
+  view: string
+  /** 展示目标：命令 / 路径 / 模式；通用卡片没有这一格（空串） */
+  target: string
+  /** `running` / `ok` / `fail` */
+  state: string
+  /** 工具自报耗时（ms）；还在跑或没报为 `null` */
+  elapsed_ms?: number | null
+}
+
 /** `GET /api/sessions/:id/agents` 的成员运行态。 */
 export type AgentMemberState = {
   id: string
@@ -1002,6 +1016,15 @@ export type AgentMemberState = {
   since?: string | null
   /** 成员当前 run 的阶段（thinking / tool / …），没有活跃 run 时为 `null`。 */
   run_phase?: string | null
+  /** 成员当前 run 的 id；没有活跃 run 时为 `null`。 */
+  run_id?: string | null
+  /**
+   * 成员 run 最近的工具调用（最多 `Db::RECENT_TOOL_CALLS_CAP` 条，按发生顺序）。
+   *
+   * `progress` 只说「正在执行 X」这一句，用户看不到「它到底动了哪些工具」；
+   * 这一格是服务端从该 run 的事件日志**读时投影**出来的，前端只做展示映射。
+   */
+  tool_calls?: AgentToolCall[]
 }
 
 export type AgentTaskRow = {

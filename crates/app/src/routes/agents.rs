@@ -179,7 +179,8 @@ pub(in crate::routes) async fn session_agents(
             };
             // 该成员**当前执行**的那个 run：前端据此显示「跑了多久」与「在干什么」。
             // 这比任务状态细一档：任务是「派了什么」，run 是「现在做到哪」。
-            let phase = match task.as_ref().and_then(|t| t.run_id.as_deref()) {
+            let run_id = task.as_ref().and_then(|t| t.run_id.clone());
+            let phase = match run_id.as_deref() {
                 Some(rid) => match state.db.get_run(rid) {
                     Ok(r) => r.and_then(|r| r.phase),
                     Err(e) => {
@@ -188,6 +189,24 @@ pub(in crate::routes) async fn session_agents(
                     }
                 },
                 None => None,
+            };
+            // 工具调用流水：从该 run 的事件日志**读时投影**（`Db::recent_tool_calls`）。
+            //
+            // 为什么不靠成员自己上报：`progress` 那一列是限频的一句话（「正在执行 X」），
+            // 而用户要看的是「它到底动了哪些工具」。事件日志本来就是这次执行的权威记录，
+            // 在这里折出最近若干条即可，不必再引入一条写路径与一份需要清理的副本。
+            //
+            // 读失败**不塌成「这个成员没调过工具」**：那会让面板谎称流水为空。如实记日志、
+            // 流水为空，其余读数照常返回。
+            let tool_calls = match run_id.as_deref() {
+                Some(rid) => match state.db.recent_tool_calls(rid) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(run = %rid, "读成员工具调用流水失败: {e:#}");
+                        Vec::new()
+                    }
+                },
+                None => Vec::new(),
             };
             serde_json::json!({
                 "id": s.title,
@@ -201,6 +220,10 @@ pub(in crate::routes) async fn session_agents(
                 // 当前任务的创建时刻：前端据此算「这一项跑了多久」。
                 "since": task.as_ref().map(|t| t.created_at.clone()),
                 "run_phase": phase,
+                // 成员当前 run 的 id：前端据此对齐「这条流水属于哪次执行」。
+                "run_id": run_id,
+                // 最近若干次工具调用（读时投影，见 `Db::recent_tool_calls`）。
+                "tool_calls": tool_calls,
             })
         })
         .collect();
