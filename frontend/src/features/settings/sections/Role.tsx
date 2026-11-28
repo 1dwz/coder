@@ -8,12 +8,15 @@ import { Badge, Button, Row } from '@/ui'
 import { LoadError, Loading, Section } from '@/features/settings/ui'
 
 /**
- * 「角色」分区：选**新会话**用哪个角色，并说明每个角色何时使用。
+ * 「角色」分区：选**新会话**用哪个角色，并说明每个角色何时使用、能用什么。
  *
- * 三个内置角色住在代码里（`crates/app/src/roles/*.rs`，一个角色一个文件）：
- * - Worker：新会话默认；直接完成或被委派后实现；
- * - Orchestrator：分析 → 计划 → Worker 实现 → Task-Acceptance 验收；
- * - Task-Acceptance：只验收，不可作为主代理。
+ * 内置角色住在代码里（`crates/app/src/roles/*.rs`，一个角色一个文件），分两类：
+ * - **身份**：Worker（新会话默认，直接完成或被委派后实现）与 Orchestrator（分析 → 计划 →
+ *   派发专家成员 → 独立验收，做最终决策）；
+ * - **纯专家成员**：只由编排者按关注点委派，不可作为主代理。
+ *
+ * **具体有哪些角色、各自能用什么工具，一律由后端回答**（`GET /api/agents` 的 `agents[]`），
+ * 这个组件不写死数量与名单——加一个内置角色不该需要改前端。
  *
  * 需要更多专家时，在 `<数据目录>/Agents/` 下放一份带 frontmatter 的 `.md`
  * （`when-use` 描述何时选用，`agent-option` 决定能否成为主代理）。
@@ -109,6 +112,26 @@ export function RoleSection() {
           </p>
         ) : null}
         {a.source ? <p className="f-set__dim">来源：<code>{a.source}</code></p> : null}
+        {/*
+          能力边界：**空 = 不限**，此时整行不渲染。
+
+          为什么不写「不限」占位：每张卡都多一行「可调用：不限」只是噪声，而真正有边界的角色
+          （只读的规划者与审计者）恰恰要靠这一行才看得出来——「没有这一行」与「写了一行不限」
+          在扫一眼时的区分度差得远。数据由后端给（`allowed_tools` / `can_delegate_to`），
+          前端不判断哪个角色该有什么。
+        */}
+        {a.allowed_tools && a.allowed_tools.length > 0 ? (
+          <p className="f-set__dim">
+            <strong>可调用：</strong>
+            {a.allowed_tools.join('、')}
+          </p>
+        ) : null}
+        {a.can_delegate_to && a.can_delegate_to.length > 0 ? (
+          <p className="f-set__dim">
+            <strong>可委派：</strong>
+            {a.can_delegate_to.join('、')}
+          </p>
+        ) : null}
         {peek === a.id ? <pre className="f-set__pre">{peekBody}</pre> : null}
       </div>
     )
@@ -117,7 +140,7 @@ export function RoleSection() {
   return (
     <Section
       title="角色"
-      desc="新会话用哪个角色：Worker 直接执行，Orchestrator 负责分析、规划、派发与验收。"
+      desc="新会话用哪个角色：默认 Worker 直接执行，Orchestrator 负责拆解、派发与验收；其余内置专家成员仅可由编排者委派。"
       actions={
         <Button size="sm" tone="ghost" onClick={() => void refetch()}>
           刷新

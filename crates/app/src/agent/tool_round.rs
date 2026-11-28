@@ -84,7 +84,7 @@ pub(super) async fn execute_tool_round(
     //
     // 判据唯一实现在 [`crate::pipeline::Pipeline`]：装配期 `apply_pipeline` 与这里
     // 共用同一份逻辑。旧版把两处各写一份（这里一个闭包、装配期两个函数），
-    // 曾导致执行期漏掉拦截——「闸门拦了却依然能跑」。
+    // 曾导致执行期漏掉拦截——「闸门拦了却真的能跑」。
     //
     // 两个名字都问一次：
     // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
@@ -93,6 +93,41 @@ pub(super) async fn execute_tool_round(
     let verdict = |tool_name: &str| -> Option<String> {
         let canonical = canonical_tool_name(tool_name);
         pipeline.check(&canonical, tool_name).reason
+    };
+    // 角色工具白名单（第二道判断，与装配期同源）。
+    //
+    // 为什么执行期必须再判一次：装配期 `tool_assembly::apply_role_tools` 只是**从下发集合
+    // 里裁掉**，对模型而言「看不见」。可名字是可以在别处读到的——本仓规则、技能正文、
+    // 历史对话里就写着 `write_file`，模型完全可能照着历史里的名字直接调一个自己没被下发的
+    // 工具。那一刻如果执行期不问白名单，裁掉的就只是「提示」，`planner` 说的「只读」
+    // 会立刻变成一句空话。
+    //
+    // 这一条与 `Pipeline` 的关系是**并列**而不是嵌套：两者怀疑的是不同的事（一个怀疑
+    // "这个工作区能不能写"，一个怀疑 "这个角色该不该有这个能力"），谁先拦都只影响日志里的
+    // 拒绝条数，不影响结论。两条都接在同一个 `verdict` 出口上，所以拒绝形态、结果回投、
+    // 前端卡片完全一致。
+    //
+    // 唯一判据是 `identity::tool_whitelist`（`None` = 不裁剪），这里**不复制任何名单**。
+    let role_tools = crate::identity::tool_whitelist(&state.db, cwd, Some(session_id));
+    let role_verdict = |tool_name: &str| -> Option<String> {
+        let allow = role_tools.as_ref()?;
+        let canonical = canonical_tool_name(tool_name);
+        // 两类工具不受白名单约束（与 `apply_role_tools` 的例外逐条同源）：
+        // 收尾工具裁掉会让该角色永远交不了货；团队工具由**身份**（队长 / 成员）
+        // 决定，不由角色声明决定。
+        if canonical == crate::finish::TOOL_NAME || crate::team::tool::is_team_tool(&canonical) {
+            return None;
+        }
+        if allow.iter().any(|a| a == &canonical) {
+            return None;
+        }
+        // 拒绝文案必须**列出可用工具**：模型只有看到替代项才会改做法。只被告知「不行」
+        // 会诱使它换个措辞重试同一个调用，白烧一轮。
+        Some(format!(
+            "工具 `{canonical}` 不在本角色的能力边界内（该角色可调用：{}）。\
+             这是角色白名单，不是工具坏了 —— 换个做法，或把需要它的部分交回编排者。",
+            allow.join("、")
+        ))
     };
 
     // 阶段二：普通工具顺序执行。
@@ -148,6 +183,24 @@ pub(super) async fn execute_tool_round(
                 run = %sink.run_id(),
                 tool = %tool_name,
                 "工作区目录不存在（只读回退），拒绝执行写类工具"
+            );
+            results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
+            continue;
+        }
+        // **第二道判断：角色能力边界**（与 `verdict` 并列，不是嵌套）。
+        //
+        // 为什么不能只靠下发集合裁剪：裁掉对模型而言只是「看不到这个工具名」，而名字
+        // 到处都在——本仓规则里写着 `write_file`、技能正文里写着 `run_command`、历史对话
+        // 里还留着它自己调过的记录。模型照着历史调一个自己没被下发的工具是完全可能的，
+        // 那一刻若执行期不问白名单，`planner` 的「只读」就只是提示词里的一句承诺。
+        //
+        // 判据与装配期同源（`identity::tool_whitelist`），例外也同源（`finish_task` +
+        // 全部 `team_*`，见 `tool_assembly::apply_role_tools` 的文档）。
+        if let Some(reason) = role_verdict(&tool_name) {
+            tracing::info!(
+                run = %sink.run_id(),
+                tool = %tool_name,
+                "工具不在本角色的白名单内，拒绝执行"
             );
             results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
             continue;

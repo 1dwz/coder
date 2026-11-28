@@ -110,6 +110,49 @@ fn 成员子会话使用自己的角色与回报纪律() {
     assert!(append.contains("独立验收"));
 }
 
+/// 成员白名单必须与**最终生效的角色正文**同源。
+///
+/// 反向对照：把 `load` 的 `t.role.or(role)` 改回无条件优先（即项目覆盖存在时仍用成员
+/// 正文）→ 本用例第一条红；把 `tool_whitelist` 的 `RoleSource::Project` 早退删掉 →
+/// 第二条红（项目正文下仍会裁剪）。
+#[test]
+fn 成员白名单与最终角色正文同源() {
+    let (_pin, db) = isolated("member-whitelist");
+    let lead = db.create_session("D:/ws").unwrap();
+    let member = db.create_session("D:/ws").unwrap();
+    db.set_session_team(&member.id, Some(&lead.id), Some("orchestrator"))
+        .unwrap();
+    db.rename_session(&member.id, crate::roles::TASK_ACCEPTANCE_ID)
+        .unwrap();
+
+    // 没有项目覆盖：正文是成员角色，白名单按该角色裁剪。
+    let got = load(&db, "D:/ws", Some(&member.id));
+    assert!(got.role.unwrap().starts_with("# Task-Acceptance"));
+    let tools = tool_whitelist(&db, "D:/ws", Some(&member.id)).expect("验收者必须有白名单");
+    assert!(tools.iter().any(|t| t == "read_file"));
+    assert!(
+        !tools.iter().any(|t| t == "write_file"),
+        "只读角色的白名单不得含写文件工具: {tools:?}"
+    );
+
+    // 项目覆盖存在：正文是项目文件，白名单必须与它一致地「不裁剪」。
+    let ws = tmp("member-whitelist-ws");
+    write(&ws.join(SYSTEM_FILE), "项目角色");
+    let ws = ws.to_string_lossy().to_string();
+    let got = load(&db, &ws, Some(&member.id));
+    assert_eq!(
+        got.role.as_deref(),
+        Some("项目角色"),
+        "项目级覆盖必须优先于成员角色（与 role_source / tool_whitelist 同一优先级）"
+    );
+    assert_eq!(role_source(&db, &ws, Some(&member.id)).label(), SYSTEM_FILE);
+    assert_eq!(
+        tool_whitelist(&db, &ws, Some(&member.id)),
+        None,
+        "项目接管正文时不得再按成员角色裁剪"
+    );
+}
+
 #[test]
 fn worker会话不叠协作段() {
     let (_pin, db) = isolated("plain");

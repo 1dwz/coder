@@ -215,6 +215,30 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// 全库范围内**排在车队里**的成员：所有仍有 `queued` 任务的 `(队长会话, 成员 id)`。
+    ///
+    /// # 为什么需要它（这是「孤儿 queued 任务」自愈的输入）
+    ///
+    /// 任务的推进有三个触发点：委派尾部、成员 run 收尾、取消。三者都只在**事件发生的
+    /// 那一刻**推开车道。于是存在一条没有任何人会去补的路径：建行成功但启动没有发生
+    /// （进程恰在两步之间被杀、`spawn_run` 回调返回 false、或启动路径上任何一次 `return`），
+    /// 该任务就永远停在 `queued`——用户看到的是「派了任务没反应」，直到下一次任意事件
+    /// 或重启才偶然被推进（2026-11-28 实机抓到：18:28 建行，18:40 另一条任务被取消才触发）。
+    ///
+    /// 周期维护要的正是「现在还有谁在排队」这一条读，而不是逐会话全量扫描任务表：
+    /// 返回去重后的成员集合，调用方对每个成员调一次 `start_next_for_member`（幂等，
+    /// 车道忙时它自己让位）。判据只认 `status='queued'`：终态与 `running` 不在射程内，
+    /// 于是有界——排队的成员数最多等于名册规模。
+    pub fn queued_team_members(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT team_session_id, member_id FROM team_tasks WHERE status='queued' \
+             ORDER BY team_session_id, member_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// 某成员子会话**当前正在执行**的任务（`running` 优先）。
     ///
     /// # 为什么不能只写 `ORDER BY created_at DESC`

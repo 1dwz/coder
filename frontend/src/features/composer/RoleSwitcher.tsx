@@ -9,10 +9,11 @@ import { ListPicker, type PickerOption } from '@/ui'
  *
  * 角色决定「以什么身份答」，同时也就决定了执行模式：
  * - `worker`：直接执行——完成并自测；被 Orchestrator 派发时按任务边界实现；
- * - `orchestrator`：编排——先分析再计划，派 Worker 实现、Task-Acceptance 独立验收；
+ * - `orchestrator`：编排——先分析再计划，派专家成员实现、Task-Acceptance 独立验收；
  * - 外部子代理：以 `when-use` 说明它适合什么任务。
  *
- * `task-acceptance` 不出现在这里（`selectable: false`），只能由 Orchestrator 委派。
+ * 只有 `selectable: true` 的角色出现在这里；验收者与内置专家成员只能由 Orchestrator 委派，
+ * 具体有哪些由后端回答（本组件不写死名单与数量）。
  *
  * # 为什么只有一个控件
  *
@@ -37,7 +38,7 @@ const BUILTIN_MODE: Record<string, { mode: string; hint: string }> = {
   },
   orchestrator: {
     mode: '编排',
-    hint: '编排：分析 → 计划 → Worker 实现 → Task-Acceptance 独立验收',
+    hint: '编排：分析 → 计划 → 派专家成员实现 → 独立验收',
   },
 }
 

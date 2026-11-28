@@ -659,11 +659,12 @@ export const api = {
     request<{ commands: CommandRow[] }>('/api/commands', { signal, query: { cwd } }),
 
   /**
-   * 角色清单：三个内置角色（Worker / Orchestrator / Task-Acceptance）与
+   * 角色清单：内置角色（身份 + 专家成员，**数量由后端决定**，前端不写死）与
    * `<数据目录>/Agents/*.md` 外部子代理。
    *
    * `selected` 是**新会话默认**；带 `sessionId` 时后端还回答 `locked` 与该会话实际角色。
-   * 只有 `selectable === true` 的角色能作为主代理；Task-Acceptance 只能被 Orchestrator 委派。
+   * 只有 `selectable === true` 的角色能作为主代理；其余（验收者与专家成员）只能被编排者委派，
+   * 但同样出现在编排名册里。
    */
   agents: (sessionId?: string | null, signal?: AbortSignal) =>
     request<AgentsResponse>(
@@ -950,13 +951,26 @@ export type AgentRow = {
   description: string
   /** 何时应该选用它（外部文件的 `when-use:`，内置角色也带一句） */
   when_use: string
-  /** 能否作为主代理；Task-Acceptance 与 `agent-option: false` 为 false */
+  /** 能否作为主代理；`agent-option: false` 与内置专家成员为 false（只能被编排者委派） */
   selectable: boolean
   builtin: boolean
   /** 外部文件的绝对路径；内置角色为 null */
   source: string | null
   /** 是否为内置默认角色（Worker） */
   default: boolean
+  /**
+   * 该角色**能调用**哪些工具（`tools:`，内置专家成员由 `builtins()` 声明）。
+   *
+   * **缺省或空数组 = 不限**。后端恒下发数组（空数组表示「没声明」），写成可选是为了兼容
+   * 旧快照与其它实现。`finish_task` 与全部 `team_*` 工具不受它约束——裁掉前者这个角色
+   * 永远交不了货，后者由身份（队长 / 成员）决定。
+   */
+  allowed_tools?: string[]
+  /**
+   * 该角色**能把任务派给**哪些成员（`can-delegate-to`）。只对编排者角色有意义；
+   * 缺省或空数组 = 名册全员。
+   */
+  can_delegate_to?: string[]
 }
 
 /** `GET /api/agents`。 */

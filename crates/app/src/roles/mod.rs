@@ -24,7 +24,12 @@
 //! 它们是能力边界，服务端据此裁剪下发集合与委派目标，而不是写在提示词里等模型自觉。
 //! 写成提示词的话，模型换一种说法就能绕过去。
 
+mod debugger;
+mod doc_writer;
 mod orchestrator;
+mod planner;
+mod release_engineer;
+mod security_auditor;
 mod task_acceptance;
 mod worker;
 
@@ -78,6 +83,10 @@ pub struct Role {
     pub can_delegate_to: Vec<String>,
 }
 
+/// 内置角色的构造器：六个元数据字段 + 空白的两个能力边界（= 不限）。
+///
+/// 白名单留空不是「还没想好」，而是对 Worker / Orchestrator 的正确语义：它们的工具集由
+/// **身份层**（队长 / 成员）决定，早于角色元数据。纯专家成员走 [`builtin_member`]。
 fn builtin(
     id: &str,
     name: &str,
@@ -95,13 +104,44 @@ fn builtin(
         builtin: true,
         source: None,
         body: body.trim().to_string(),
-        // 内置角色不设白名单：它们的工具集由身份层（队长 / 成员）决定，
-        // 早于角色元数据。留空 = 不限，行为与引入白名单之前完全一致。
         allowed_tools: Vec::new(),
         can_delegate_to: Vec::new(),
     }
 }
 
+/// 纯专家成员：可声明工具白名单。**当前全部成员都不可选**（`SELECTABLE = false`）。
+///
+/// # 为什么白名单只在这里可用
+///
+/// 可选的内置角色只有 Worker 与 Orchestrator，它们的工具集由**身份**（队长 / 成员）决定；
+/// 白名单只对成员角色有意义——成员子会话的工具集完全由
+/// `tool_assembly::apply_role_tools` 按这里的声明裁剪（`finish_task` 与全部 `team_*`
+/// 工具不受裁剪，见该函数的文档，所以裁掉 `team_report` 这种事不会发生）。
+///
+/// `selectable` 照旧由角色自己的常量给，不在这里写死：常量是「这个角色能不能当主代理」的
+/// 唯一出处，构造器再写一份 `false` 会让「可选性」出现两个作者。
+///
+/// 传空切片 = 不设边界（= 不限），与 [`builtin`] 完全一致。要不要设边界只看一件事：
+/// 这个角色**不该有的能力**被裁掉之后，它还能不能完成本职。
+fn builtin_member(
+    id: &str,
+    name: &str,
+    description: &str,
+    when_use: &str,
+    selectable: bool,
+    body: &str,
+    allowed_tools: &'static [&'static str],
+) -> Role {
+    let mut role = builtin(id, name, description, when_use, selectable, body);
+    role.allowed_tools = allowed_tools.iter().map(|t| (*t).to_string()).collect();
+    role
+}
+
+/// 内置角色表。**顺序就是展示顺序**（设置页、输入区选择器、编排名册），
+/// 也是 `roles/tests.rs` 里 ids 断言的唯一事实源。
+///
+/// 前三个是身份（Worker 直接执行 / Orchestrator 编排 / Task-Acceptance 验收），
+/// 其后全部是**纯专家成员**：只能由 Orchestrator 委派，不出现在主代理选择器里。
 pub fn builtins() -> Vec<Role> {
     vec![
         builtin(
@@ -120,13 +160,94 @@ pub fn builtins() -> Vec<Role> {
             orchestrator::SELECTABLE,
             orchestrator::BODY,
         ),
-        builtin(
+        // 验收者也是只读的：正文要求它亲自重跑关键验证，所以留 `run_command`；
+        // 写类工具不在白名单里——「实现与验收必须是不同子代理」这句话因此不只是正文里的一句
+        // 承诺，而是服务端会拒绝的能力边界（执行期同判据，见 `agent::execute_tool_round`）。
+        //
+        // `use_skill` 必须给：它只**读**技能正文（检查清单往往就住在技能里），不给就等于
+        // 「只读」被误解成「连手册都看不了」——白名单漏掉它时该角色调 `use_skill` 会被
+        // 执行期直接拒绝，而症状只是「它没按我说的清单做」。
+        builtin_member(
             TASK_ACCEPTANCE_ID,
             task_acceptance::NAME,
             task_acceptance::DESCRIPTION,
             task_acceptance::WHEN_USE,
             task_acceptance::SELECTABLE,
             task_acceptance::BODY,
+            &[
+                "read_file",
+                "search_code",
+                "list_dir",
+                "run_command",
+                "use_skill",
+            ],
+        ),
+        // 只读：规划与审计都不该有写类工具——裁掉之后它们连「顺手改一下」都做不到。
+        builtin_member(
+            planner::ID,
+            planner::NAME,
+            planner::DESCRIPTION,
+            planner::WHEN_USE,
+            planner::SELECTABLE,
+            planner::BODY,
+            &[
+                "read_file",
+                "search_code",
+                "list_dir",
+                "todo_write",
+                "use_skill",
+            ],
+        ),
+        // 排查要跑命令、要临时改一处再还原：裁成只读会让它在最需要动手的环节停下。
+        builtin_member(
+            debugger::ID,
+            debugger::NAME,
+            debugger::DESCRIPTION,
+            debugger::WHEN_USE,
+            debugger::SELECTABLE,
+            debugger::BODY,
+            &[],
+        ),
+        builtin_member(
+            security_auditor::ID,
+            security_auditor::NAME,
+            security_auditor::DESCRIPTION,
+            security_auditor::WHEN_USE,
+            security_auditor::SELECTABLE,
+            security_auditor::BODY,
+            &[
+                "read_file",
+                "search_code",
+                "list_dir",
+                "run_command",
+                "use_skill",
+            ],
+        ),
+        // 文档同步的判据是「按清单对账」，不是「跑一遍看看」：给写文件，不给跑命令。
+        builtin_member(
+            doc_writer::ID,
+            doc_writer::NAME,
+            doc_writer::DESCRIPTION,
+            doc_writer::WHEN_USE,
+            doc_writer::SELECTABLE,
+            doc_writer::BODY,
+            &[
+                "read_file",
+                "search_code",
+                "list_dir",
+                "write_file",
+                "edit_file",
+                "use_skill",
+            ],
+        ),
+        builtin_member(
+            release_engineer::ID,
+            release_engineer::NAME,
+            release_engineer::DESCRIPTION,
+            release_engineer::WHEN_USE,
+            release_engineer::SELECTABLE,
+            release_engineer::BODY,
+            &[],
         ),
     ]
 }

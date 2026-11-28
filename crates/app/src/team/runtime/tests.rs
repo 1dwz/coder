@@ -96,6 +96,113 @@ async fn 编排工具经容错路由后能真正委派() {
     );
 }
 
+/// **孤儿 `queued` 任务的自愈**：建行成功但启动没发生时，维护轮必须把它推起来。
+///
+/// # 这个缺陷是真机上抓到的（2026-11-28）
+///
+/// 任务的推进只有三个触发点：委派尾部、成员 run 收尾、取消——都只在「事件发生的那一刻」
+/// 推开车道。于是「建行成功但启动没发生」（进程恰好被杀、`spawn_run` 回调返回 false、
+/// 或启动路径上任何一次提前 `return`）那条路径没人补，任务永久停在 `queued`。
+/// 实测：18:28 建行，`started_at` / `run_id` 全空，直到 18:40 另一条任务被取消才偶然推进。
+///
+/// # 三条判据
+///
+/// 1. 有 `queued` 任务、车道空闲 → 自愈后任务变 `running` 且 `run_id` 非空；
+/// 2. 车道已有活跃 run → **不抢占**（任务仍 `queued`），自愈是幂等的；
+/// 3. 一条成员启动失败不影响同轮其它成员（汇总计数，不整轮中止）。
+///
+/// # 反向对照（各自单独红）
+///
+/// - 把 `heal_queued_tasks` 从 `maintenance_round` 里删掉、或改成只 warn 不调
+///   `start_next_for_member` → 第 1 条红（任务永远 queued）；
+/// - 把 `start_next_for_member` 的「有活跃 run 就让位」分支删掉 → 第 2 条红（抢占）；
+/// - 把 `heal_queued_tasks` 的逐项 `for` 改成遇错 `?` 返回 → 第 3 条红。
+#[tokio::test]
+async fn 孤儿排队任务由维护轮自愈() {
+    let (state, lead, _guard) = setup("heal-queued");
+    // 成员子会话：身份只由 `parent_session_id` 判，成员 id 存 `title`。
+    let member = state.db.create_session("D:/ws").unwrap();
+    state
+        .db
+        .set_session_team(&member.id, Some(&lead), Some(def::ORCHESTRATOR_ID))
+        .unwrap();
+    state
+        .db
+        .rename_session(&member.id, roles::DEFAULT_ID)
+        .unwrap();
+
+    // ① 孤儿现场：建了行，但从不调 `start_next_for_member`。
+    let t = state
+        .db
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "孤儿任务", None)
+        .unwrap();
+    assert_eq!(t.status, "queued", "前置：刚建出来的任务是 queued");
+    assert!(t.run_id.is_none(), "前置：孤儿任务没有 run");
+
+    let (started, failed) = heal_queued_tasks(&state);
+    assert_eq!(
+        (started, failed),
+        (1, 0),
+        "自愈必须启动恰好一条、且不报失败"
+    );
+    let healed = state.db.get_team_task(&t.id).unwrap().unwrap();
+    assert_eq!(healed.status, "running", "自愈后任务必须进入 running");
+    assert!(healed.run_id.is_some(), "自愈必须建出 run 并认领");
+
+    // ② 车道已忙：再来一条排队任务，自愈不得抢占（幂等，不双开）。
+    let t2 = state
+        .db
+        .create_team_task(
+            &lead,
+            roles::DEFAULT_ID,
+            Some(&member.id),
+            "排队的第二条",
+            None,
+        )
+        .unwrap();
+    let (started2, failed2) = heal_queued_tasks(&state);
+    assert_eq!(
+        (started2, failed2),
+        (0, 0),
+        "车道忙时自愈必须让位，既不该启动也不该记失败"
+    );
+    assert_eq!(
+        state.db.get_team_task(&t2.id).unwrap().unwrap().status,
+        "queued",
+        "抢占会让同一成员并行跑两条任务——这正是要挡的"
+    );
+
+    // ③ 换个成员再建一条：上一个成员车道忙不应阻塞这个成员的自愈。
+    let other = state.db.create_session("D:/ws").unwrap();
+    state
+        .db
+        .set_session_team(&other.id, Some(&lead), Some(def::ORCHESTRATOR_ID))
+        .unwrap();
+    state
+        .db
+        .rename_session(&other.id, roles::TASK_ACCEPTANCE_ID)
+        .unwrap();
+    let t3 = state
+        .db
+        .create_team_task(
+            &lead,
+            roles::TASK_ACCEPTANCE_ID,
+            Some(&other.id),
+            "另一条车道",
+            None,
+        )
+        .unwrap();
+    let (started3, _failed3) = heal_queued_tasks(&state);
+    assert_eq!(started3, 1, "另一条车道必须被推进（逐成员独立成败）");
+    assert_eq!(
+        state.db.get_team_task(&t3.id).unwrap().unwrap().status,
+        "running"
+    );
+    let _ = t2;
+
+    state.runs.finish(&healed.run_id.unwrap());
+}
+
 #[tokio::test]
 async fn 成员必须发布结论且不能越权() {
     let (state, lead, _guard) = setup("report");
@@ -350,7 +457,7 @@ async fn 成员收尾只动本次执行对应的任务() {
         .unwrap();
     assert_eq!(current.id, a.id, "「当前执行中」必须是 running 的那条");
 
-    on_member_run_finished(&state, &member.id, "run-a", "done", None);
+    finish_member_run(&state, &member.id, "run-a", "done", None);
 
     let a_after = state.db.get_team_task(&a.id).unwrap().unwrap();
     let b_after = state.db.get_team_task(&b.id).unwrap().unwrap();
@@ -372,6 +479,63 @@ async fn 成员收尾只动本次执行对应的任务() {
         b_after.status, "running",
         "A 结束后车道空出来，B 必须被启动（这正是不再卡死的证据）"
     );
+}
+
+/// **同一成员车道的真实收尾顺序**：活跃 entry 释放之后，下一条 `queued` 才能启动。
+///
+/// 2026-11-28 真机（数据面可复核）：同一成员在同一批里被派了两条任务，第一条
+/// `18:58:20` 完成，第二条从 `18:51:42` 起一直停在 `queued`，编排者在
+/// `team_delegate_task` 里等到 `18:59:26` 用户取消——看起来就是「调用子代理卡死」。
+/// 根因是 `finalize_run` 在 `state.runs.finish` **之前**调成员收尾，而
+/// `start_next_for_member` 的「车道忙」判据读内存 entry，于是必然让位。
+///
+/// 反向对照：把 `finish_member_run` 里的 `state.runs.finish(run_id)` 挪到
+/// `start_next_for_member` 之后（或删掉）→ B 永远 `queued`，本用例红。
+#[tokio::test]
+async fn 同一成员的下一条任务在活跃entry释放后启动() {
+    let (state, lead, _guard) = setup("lane-release");
+    let member = state.db.create_session("D:/ws").unwrap();
+    state
+        .db
+        .set_session_team(&member.id, Some(&lead), Some(def::ORCHESTRATOR_ID))
+        .unwrap();
+    state
+        .db
+        .rename_session(&member.id, roles::DEFAULT_ID)
+        .unwrap();
+
+    let a = state
+        .db
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "A 正在跑", None)
+        .unwrap();
+    assert!(state.db.claim_team_task(&a.id, "run-a").unwrap());
+    let b = state
+        .db
+        .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "B 在排队", None)
+        .unwrap();
+    assert_eq!(b.status, "queued", "前置：同一成员的第二条必须排队");
+
+    // 关键：让 run-a 像生产一样处于活跃 entry。旧测试没有这一步，于是
+    // `start_next_for_member` 读到「车道空闲」，假绿。
+    let _sink = state
+        .runs
+        .ensure_active("run-a", &member.id)
+        .expect("注册 run-a 的活跃 entry");
+    // `finalize_run` 的真实前半段：DB 终态先落库，内存 entry 还没释放。
+    state.db.finish_run_or_log("run-a", "done", None);
+
+    // 生产唯一收尾入口：任务收尾 → 释放 entry → 推进车道。
+    finish_member_run(&state, &member.id, "run-a", "done", None);
+
+    let b_after = state.db.get_team_task(&b.id).unwrap().unwrap();
+    assert_eq!(
+        b_after.status, "running",
+        "entry 释放后，同一成员的下一条任务必须立刻启动（否则委派会一直等到超时）"
+    );
+    assert!(b_after.run_id.is_some(), "启动后必须建出 run 并认领");
+    if let Some(run_id) = b_after.run_id {
+        state.runs.finish(&run_id);
+    }
 }
 
 /// 队长不在活跃 run 时到达的结论必须**留在库里且标为未投递**，并能被下一轮取走。

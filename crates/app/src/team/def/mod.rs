@@ -67,7 +67,7 @@ pub fn built_in() -> Team {
     }
     Team {
         lead: roles::ORCHESTRATOR_ID.to_string(),
-        description: "Orchestrator 分析并规划，Worker 实现，Task-Acceptance 独立验收；可追加 Agents 外部子代理。".into(),
+        description: "Orchestrator 按关注点派专家成员（规划 / 排查 / 审计 / 文档 / 交付），Task-Acceptance 做独立验收。".into(),
         members,
     }
 }

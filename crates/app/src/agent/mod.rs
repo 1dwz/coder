@@ -78,11 +78,32 @@ pub fn spawn_run(state: SharedState, run_id: String) -> tokio::task::JoinHandle<
                     "任务执行时发生内部错误（panic），已中止：{reason}。这是宿主缺陷，请附上该任务 id 反馈"
                 )));
             }
-            state.db.finish_run_or_log(&run_id, "error", Some(&detail));
-            // 释放活跃 entry：保证 idx_runs_one_active 放行、active_count 回落
-            state.runs.finish(&run_id);
+            finalize_panicked_run(&state, &run_id, &detail);
         }
     })
+}
+
+/// `spawn_run` 捕获到 panic 后的**收尾唯一入口**。
+///
+/// 成员 run 必须走 `finish_member_run`：只释放 entry 会把任务永久留在 `running`，
+/// 而 `heal_queued_tasks` 只看 `queued`、并把 `running` 当作车道忙——同成员后续任务
+/// 会永久卡在排队。非成员 run / 读不到 run 时只释放活跃 entry。
+fn finalize_panicked_run(state: &SharedState, run_id: &str, detail: &str) {
+    state.db.finish_run_or_log(run_id, "error", Some(detail));
+    match state.db.get_run(run_id) {
+        Ok(Some(run)) if crate::team::runtime::is_member_session(&state.db, &run.session_id) => {
+            crate::team::runtime::finish_member_run(
+                state,
+                &run.session_id,
+                run_id,
+                "error",
+                Some(detail),
+            );
+        }
+        // 非成员 run / 读不到 run：释放活跃 entry，保证 idx_runs_one_active 放行、
+        // active_count 回落。
+        _ => state.runs.finish(run_id),
+    }
 }
 
 // panic 位置捕获已抽到 `crate::panic_guard`（进程级诊断基础设施，与 agent 循环无关）。
@@ -422,21 +443,23 @@ async fn finalize_run(
     // 本 run 的 turn-budget 计数到此为止（Qoder `turnCount` 随 run 结束消亡，不跨请求）。
     turn_budget::finish(state, session_id, run_id);
     // 团队成员子会话的 run 收尾：没回报就标 failed 并回注队长；车道空出来就启动下一条。
-    // 放在终态落库之后、活跃 entry 释放之前：回注走 `request_input`，要的是**队长**的
-    // 活跃 entry（与此 entry 无关），而 `on_member_run_finished` 本身只读 DB。
+    //
+    // **顺序不能反**：先释放本 run 的活跃 entry，再推进同成员车道。`start_next_for_member`
+    // 的「车道忙」判据读内存 entry；entry 未释放时它必然让位，同一成员的第二条任务会
+    // 永远停在 `queued`（2026-11-28 真机：第一条 18:58 完成，第二条直到 18:59 用户取消
+    // 委派都没启动，编排者看起来像卡死）。`finish_member_run` 内部按这个顺序收尾。
+    // 非成员 run 同样要先释放 entry，才能让会话队列的 `promote_queued_run` 放行。
     if crate::team::runtime::is_member_session(&state.db, session_id) {
-        crate::team::runtime::on_member_run_finished(
+        crate::team::runtime::finish_member_run(
             state,
             session_id,
             run_id,
             status,
             error.as_deref(),
         );
+    } else {
+        state.runs.finish(run_id);
     }
-    // **释放本 run 的活跃 entry 必须先于队列推进**：`promote_queued_run` 的第一道守卫是
-    // 「本会话已有活跃 run 则让位」（`active_run_for_session` 读的是**内存 entry**），
-    // 若 entry 未释放就推进，新任务会被这道守卫静默跳过——队列永远不动、标记一直亮着。
-    state.runs.finish(run_id);
     let _ = settle_after_run(state, session_id, goal_may_continue);
     text
 }

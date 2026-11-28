@@ -144,7 +144,12 @@ pub(crate) fn effective_preset(db: &crate::db::Db, session: Option<&str>) -> Opt
 
 /// 读取工作区下的覆盖/追加文件。不存在 / 空白 / 二进制 / 读失败都当作「无」。
 pub fn load(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> SystemOverride {
-    let (role, _) = resolve_role(db, cwd, session);
+    let (role, source) = resolve_role(db, cwd, session);
+    // 项目级覆盖最优先；没有项目文件时，编排层（Orchestrator / 成员角色）压过
+    // 会话预设。这两个分支必须与 `role_source` / `tool_whitelist` 同一优先级：
+    // 旧实现无条件用 `t.role.or(role)`，于是项目文件存在时正文仍是成员角色，
+    // 白名单却按 `RoleSource::Project` 返回「不裁剪」——只读角色的工具边界被整条绕过。
+    let project_override = matches!(source, RoleSource::Project(_));
     let append = read_text(&Path::new(cwd).join(APPEND_FILE), "append_system");
     // 编排层：编排者/成员的身份与协作纪律。只在角色是 Orchestrator 或成员子会话时叠。
     let team = team_layer(db, session);
@@ -152,7 +157,11 @@ pub fn load(db: &crate::db::Db, cwd: &str, session: Option<&str>) -> SystemOverr
         Some(t) => SystemOverride {
             // 编排者的身份取 Orchestrator 正文；成员取成员角色。
             // 工作区 `.coder/system.md` 若有则仍优先（上面 resolve_role 已判）。
-            role: t.role.or(role),
+            role: if project_override {
+                role.or(t.role)
+            } else {
+                t.role.or(role)
+            },
             append: merge_append(append, t.append),
         },
         None => SystemOverride { role, append },

@@ -65,10 +65,11 @@ export const SETTINGS_TAB_INFO: readonly SettingsTabInfo[] = [
     key: 'role',
     ico: '☰',
     label: '角色',
-    desc: '主代理是谁：内置 Worker / Orchestrator / Task-Acceptance，或 Agents 里的外部子代理。',
+    desc: '主代理是谁：默认 Worker 直接执行，Orchestrator 负责拆解与验收；其余内置专家成员仅可由编排者委派。',
     keywords:
       'role 角色 agent agents orchestration 编排 worker orchestrator 验收 acceptance ' +
-      '外部子代理 人格 persona 身份 identity 模式 mode when-use agent-option',
+      'planner debugger security-auditor doc-writer release-engineer 专家 expert ' +
+      '外部子代理 人格 persona 身份 identity 模式 mode when-use agent-option 工具 tools 白名单',
   },
   {
     key: 'models',

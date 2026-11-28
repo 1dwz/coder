@@ -338,6 +338,21 @@ async fn maintenance_round(state: &SharedState) {
     if stale > 0 {
         tracing::warn!("周期维护：回收孤儿活跃 entry {stale} 个");
     }
+    // **团队排队任务自愈**：委派尾部 / 成员收尾 / 取消是唯三推进车道的触发点，
+    // 「建行成功但启动没发生」那条路径没有任何人会去补——任务会永久停在 queued，
+    // 用户看到「派了任务没反应」（2026-11-28 实机抓到：建行 12 分钟后另一条任务被取消
+    // 才偶然推进）。维护轮是唯一按时间推进的地方，所以把它接进来。
+    //
+    // 逐项独立成败在 `heal_queued_tasks` 内部完成（它不用 `?`，失败只计数 + warn），
+    // 因此这里即使出错也只影响这一项，不会让本轮的回收步骤整轮中止。
+    let (healed, heal_failed) = crate::team::runtime::heal_queued_tasks(state);
+    if healed > 0 || heal_failed > 0 {
+        tracing::warn!(
+            started = healed,
+            failed = heal_failed,
+            "周期维护：团队排队任务自愈有动作（正常路径不该有排队残留）"
+        );
+    }
     // 恢复/停止标记的兜底清扫：正常路径由 `finish_run` 在同一终态事务里删掉，
     // 这里覆盖「request_cancel 与终态落库并发」的极小窗口与历史残留。
     // `settings` 不随运行时间无界增长（7x24 有界性）。

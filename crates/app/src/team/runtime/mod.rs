@@ -2,7 +2,7 @@
 //!
 //! 与 [`super::def`] 的分工：`def` 只给内置名册；本模块认 `sessions` / `team_tasks`
 //! / `RunManager`。两者都**不**依赖 `agent`：启动成员 run 经 `RunManager::spawn_run` 回调，
-//! 成员 run 的收尾由 `agent::finalize_run` 调 [`on_member_run_finished`]（方向：`agent → team`）。
+//! 成员 run 的收尾由 `agent::finalize_run` 调 [`finish_member_run`]（方向：`agent → team`）。
 
 use crate::db::TeamTask;
 use crate::state::SharedState;
@@ -181,11 +181,26 @@ pub fn delegate(
         let ids: Vec<&str> = team.members.iter().map(|m| m.id.as_str()).collect();
         anyhow::bail!("团队里没有成员 `{member_id}`；可用：{}", ids.join("、"));
     };
-    // 委派给自己会造出一个「次生编排者」子会话：它的正文说「你不亲自实现、要派 worker」，
+    // 委派给自己会造出一个「次生编排者」子会话：它的正文说「你不亲自实现、要派成员」，
     // 而工具集是成员那套（没有 `team_delegate_task`），于是必然空转并白白吃掉一条任务额度。
+    //
+    // 文案里的可派目标**按名册现算**，不写死名单：名册由角色派生（`def::built_in`），
+    // 写死一份「worker / task-acceptance」会在新增成员那天变成假话，而模型只有看到
+    // 真实可派项才会改做法。
     if member.id == team.lead {
+        let others: Vec<&str> = team
+            .members
+            .iter()
+            .map(|m| m.id.as_str())
+            .filter(|id| *id != team.lead)
+            .collect();
         anyhow::bail!(
-            "不能把任务派给自己（`{member_id}` 是本会话的编排者身份）；请派给 worker / task-acceptance 或外部子代理"
+            "不能把任务派给自己（`{member_id}` 是本会话的编排者身份）；可派给：{}",
+            if others.is_empty() {
+                "（名册里没有其它成员）".to_string()
+            } else {
+                others.join("、")
+            }
         );
     }
     if crate::roles::find(&member.id).is_none() {
@@ -329,7 +344,25 @@ pub fn start_next_for_member(
         return None;
     }
     if !state.runs.spawn_run(&run.id) {
-        tracing::error!(run = %run.id, "成员 run 启动回调未登记（装配不完整）");
+        // 认领已经成功（任务= running、run 已建），但执行器回调没登记 → 这条 run
+        // 永远不会有人跑。若只打日志就返回，任务会永久占着车道：后续委派全堆在
+        // `queued`，`team_delegate_task` 一直等到超时/取消——又是一种「调用子代理卡死」。
+        // 这里把 run 落成 error、任务落成 failed，让委派立即拿到可解释的失败。
+        let reason = "成员 run 启动回调未登记（装配不完整）";
+        tracing::error!(run = %run.id, task = %next.id, "{reason}");
+        state.db.finish_run_or_log(&run.id, "error", Some(reason));
+        if state.db.fail_team_task(&next.id, reason).unwrap_or(false) {
+            deliver_report(
+                state,
+                leader_session,
+                std::slice::from_ref(&next.id),
+                &format!(
+                    "[团队成员 `{member_id}` 的任务未能启动] 任务 {}：{reason}",
+                    next.id
+                ),
+            );
+        }
+        return None;
     }
     // 这里**不再补写** `run_id` / `running`：认领（`claim_team_task`）在 `spawn_run`
     // 之前就完成了，状态与 run 归属已经是权威值。
@@ -507,7 +540,9 @@ pub fn take_undelivered_reports(state: &SharedState, leader_session: &str) -> Op
     Some(s)
 }
 
-/// 成员 run 收尾（由 `agent::finalize_run` / `runner::recover_one` 在终态落库之后调用）。
+/// 成员任务收尾（由 `agent::finalize_run` 在终态落库之后调用，panic 兜底也走
+/// [`finish_member_run`]）。`runner::recover_one` **不**调用它：成员 run 被收成
+/// `interrupted` 后，任务保持 `running`，由 [`recover_after_restart`] 就地续跑。
 ///
 /// 三种情形：
 /// - 成员已 `team_report` → 任务已 `completed`，这里无事；
@@ -524,8 +559,13 @@ pub fn take_undelivered_reports(state: &SharedState, leader_session: &str) -> Op
 ///
 /// 判据因此只有一个：这条 run 当初登记在哪个任务上（`team_tasks.run_id`）。
 ///
-/// 每种失败都如实回注队长（结论先落库、标未投递，队长在不在活跃 run 里都不会丢），
-/// 然后把该成员车道上的下一条 `queued` 任务启动起来。
+/// 每种失败都如实回注队长（结论先落库、标未投递，队长在不在活跃 run 里都不会丢）。
+///
+/// # 它**不**推进车道
+///
+/// 推进在 [`finish_member_run`] 里、释放活跃 entry **之后**做。这里推进会被
+/// `start_next_for_member` 的「有活跃 run 就让位」判据静默挡掉——2026-11-28 真机
+/// 就是这条顺序让同一成员的第二条任务永远停在 `queued`。
 pub fn on_member_run_finished(
     state: &SharedState,
     member_session: &str,
@@ -548,9 +588,9 @@ pub fn on_member_run_finished(
             None
         }
     };
+    // 该 run 没有对应的活跃任务（已被回报收尾 / 已被取消）时无事可做；
+    // 车道推进统一由 `finish_member_run` 在 entry 释放后完成。
     let Some(task) = task else {
-        // 该 run 没有对应的活跃任务（已被回报收尾 / 已被取消）：只推进车道。
-        start_next_for_member(state, leader, &member_id);
         return;
     };
     let reason = match status {
@@ -579,7 +619,37 @@ pub fn on_member_run_finished(
             );
         }
     }
-    start_next_for_member(state, leader, &member_id);
+}
+
+/// 成员 run 收尾的**完整顺序**：任务终态 / 结论回注 → 释放本 run 的活跃 entry →
+/// 推进该成员车道的下一条 `queued` 任务。
+///
+/// # 为什么三条必须在这个函数里
+///
+/// 顺序是判据本身，散在两个调用点就会再次写反：
+/// - 先落任务终态，`team_task_of_run` 才能按 `run_id` 找对收尾对象；
+/// - 再释放 entry：`start_next_for_member` 的「车道忙」读的是内存 entry（不是 DB
+///   状态），entry 未释放时它必然让位；
+/// - 最后推进：此时 `create_with_images` 与 `ensure_active` 都不会被旧 entry 挡住。
+///
+/// 2026-11-28 真机缺陷：旧顺序把「成员收尾」放在 `state.runs.finish` 之前，同一成员
+/// 的第二条任务从 18:51 一直停在 `queued`，编排者在 `team_delegate_task` 里等到用户
+/// 取消——看起来就是「调用子代理卡死」。
+pub fn finish_member_run(
+    state: &SharedState,
+    member_session: &str,
+    run_id: &str,
+    status: &str,
+    error: Option<&str>,
+) {
+    on_member_run_finished(state, member_session, run_id, status, error);
+    state.runs.finish(run_id);
+    // 释放 entry 之后再推进。成员可能已被删除（没有父会话）：那时没有车道可推。
+    if let Ok(Some(member)) = state.db.get_session(member_session) {
+        if let Some(leader) = member.parent_session_id.as_deref() {
+            start_next_for_member(state, leader, &member.title);
+        }
+    }
 }
 
 /// 重启恢复入口（`boot::recover_after_restart` 调用一次）。
@@ -660,6 +730,84 @@ fn resume_running_and_queued(state: &SharedState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 周期维护入口：把**所有还有排队任务的成员车道**推一次（孤儿 `queued` 任务的自愈）。
+///
+/// # 为什么必须有它
+///
+/// 排队任务的推进只有三个触发点：委派尾部、成员 run 收尾、取消。三者都只在**事件发生的
+/// 那一刻**推开车道。于是「建行成功但启动没发生」——进程在两行之间被杀、`spawn_run`
+/// 回调返回 false、或启动路径上任何一次提前 `return`——该任务就永久停在 `queued`，
+/// 用户看到「派了任务没反应」，直到下一次无关事件或重启才偶然被推进
+/// （2026-11-28 实机抓到：建行 12 分钟后另一条任务被取消才触发推进）。
+///
+/// 这不是「再加一道检查」，而是补上「没有人负责的那一刻」：维护轮是唯一按时间推进的地方。
+///
+/// # 三条硬要求（7x24 标准的同一套）
+///
+/// - **逐项独立成败**：某个成员启动失败只累加计数并 `warn`，不影响其余成员，也不用 `?`
+///   让整轮中止——维护里任何一处 `?` 都是「一项坏了、什么都不做」。
+/// - **有界**：查询只取 `status='queued'` 且对 `(队长会话, 成员)` 去重（
+///   [`crate::db::Db::queued_team_members`]），排队的成员数天然不超过名册规模；
+///   终态与 `running` 不在射程内，因此不会重复启动已在跑的任务。
+/// - **幂等**：车道忙时 [`start_next_for_member`] 自己 `return None`（有活跃 run 或
+///   `running` 任务），所以重复调用不会双开。
+///
+/// 返回 `(启动数, 失败数)`，供调用方汇总。
+pub fn heal_queued_tasks(state: &SharedState) -> (usize, usize) {
+    let members = match state.db.queued_team_members() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("维护：读取排队中的团队任务失败（下轮重试）: {e:#}");
+            return (0, 1);
+        }
+    };
+    let mut started = 0usize;
+    let mut failed = 0usize;
+    for (leader, member) in members {
+        // 每个成员独立成败：一个启动失败不能让其余车道跟着停摆。
+        if start_next_for_member(state, &leader, &member).is_some() {
+            started += 1;
+            continue;
+        }
+        // 没启动：**先判是不是「车道忙」**（正常，占绝大多数），再判失败。
+        // 判据只有一处——`start_next_for_member` 让位的两条理由（有活跃 run / 有 running 任务）
+        // 在这里原样重算一次，而不是另发明一个近似（近似必然与它分叉）。
+        let Some(sess) = member_session_of(&state.db, &leader, &member) else {
+            // 没有成员子会话：`start_next_for_member` 第一行就返回了 None。
+            // 这是委派路径留下的残缺行（建行与建子会话之间被杀），不是「车道忙」——
+            // 如实计数，让「维护每轮都在报这条」可见，而不是把它混进正常让位里静默。
+            failed += 1;
+            tracing::warn!(leader = %leader, member = %member, "维护：成员子会话不存在，排队任务无法启动");
+            continue;
+        };
+        let busy = state.runs.active_run_for_session(&sess).is_some()
+            || state
+                .db
+                .list_team_tasks(&leader)
+                .map(|v| {
+                    v.iter()
+                        .any(|t| t.member_id == member && t.status == crate::db::TEAM_TASK_RUNNING)
+                })
+                .unwrap_or(false);
+        if !busy {
+            failed += 1;
+            tracing::warn!(
+                leader = %leader,
+                member = %member,
+                "维护：车道空闲却没能启动排队任务（下轮重试）"
+            );
+        }
+    }
+    if started > 0 || failed > 0 {
+        tracing::info!(
+            started,
+            failed,
+            "维护：团队排队任务自愈（逐成员推进，车道忙时自动让位）"
+        );
+    }
+    (started, failed)
+}
+
 /// 一条**已登记 run 的** `running` 任务在重启后的续跑。
 ///
 /// 三种情况必须分开，混同会让任务永久停在 `running`（无人执行却占着车道）：
@@ -728,7 +876,31 @@ fn resume_running_task(
         tracing::warn!(task = %task.id, "续跑时换绑 run 失败（收尾会按旧 run 找不到任务）: {e:#}");
     }
     if !state.runs.spawn_run(&run.id) {
-        anyhow::bail!("成员 run 启动回调未登记（装配不完整）");
+        // 换绑已经发生（任务 → 新 run），但执行器回调没登记：再 `bail!` 只会让任务
+        // 永久停在 `running`，维护轮又把它当「车道忙」跳过。这里按「起不动」如实收尾，
+        // 让队长立刻拿到可解释的失败，车道也能继续推进。
+        let reason = "成员 run 启动回调未登记（装配不完整）";
+        tracing::error!(run = %run.id, task = %task.id, "{reason}");
+        state.db.finish_run_or_log(&run.id, "error", Some(reason));
+        match state.db.fail_team_task(&task.id, reason) {
+            Ok(true) => deliver_report(
+                state,
+                leader_session,
+                std::slice::from_ref(&task.id),
+                &format!(
+                    "[团队成员 `{}` 的任务未能续跑] 任务 {}：{reason}",
+                    task.member_id, task.id
+                ),
+            ),
+            Ok(false) => tracing::warn!(
+                task = %task.id,
+                "续跑启动失败，但任务已不在可失败状态（可能已被取消/收尾）"
+            ),
+            Err(e) => {
+                tracing::warn!(task = %task.id, "续跑启动失败，标记任务 failed 也失败: {e:#}")
+            }
+        }
+        return Ok(false);
     }
     tracing::info!(
         task = %task.id,
