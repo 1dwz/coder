@@ -981,6 +981,8 @@ name: Example
 description: 一句话说明
 when-use: 什么场景该派给它
 agent-option: true
+tools: read_file, search_code
+can-delegate-to: worker, task-acceptance
 ---
 角色正文（Markdown）
 ```
@@ -990,6 +992,12 @@ agent-option: true
   `whenToUse`）。
 - `agent-option` 缺省 `true`；设为 `false` 时**只能由 Orchestrator 委派**，不出现在主代理
   选择器里（与内置 Task-Acceptance 同一语义）。
+- `tools`（可选）：该角色**能用哪些工具**，逗号或空白分隔。**不写 = 不限**。
+  写了的名字之外的工具不会出现在它的工具清单里（看不到，也就不会去试）。
+  `finish_task` 与团队工具**不受它约束**——裁掉前者这个角色永远交不了货，
+  后者由身份（队长 / 成员）决定。
+- `can-delegate-to`（可选）：**只对编排者角色有意义**——它可以把任务派给哪些成员。
+  不写 = 名册全员。派给名单外的人会被拒绝，并列出「可派给谁」。
 - `Agents/` 下所有子代理都会自动加入 Orchestrator 的委派名册；不在这里定义「团队」，
   也没再有一份 `team.json`。
 - 外部文件坏掉（空正文、二进制、读失败）只跳过该文件并告警，不影响启动。
