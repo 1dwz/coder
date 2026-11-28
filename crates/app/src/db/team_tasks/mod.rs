@@ -292,13 +292,19 @@ impl Db {
 
     /// 落一份「成员这次执行调用过哪些工具」的快照（成员 run 收尾、清事件之前）。
     ///
-    /// 只对**仍在活跃**的任务写：终态任务再被写一次会让刷新后的回看显示「已完成但流水变了」。
-    /// 写失败由调用方告警——它只影响面板的一段读数，不该拦住收尾（结论与状态才是主事实）。
+    /// # 为什么**不限任务状态**
+    ///
+    /// 快照只有一次写入机会：紧接着 `finish_run` 就把该 run 的重型事件收敛成一条摘要。
+    /// 而最常见的成功路径是「成员用 `team_report` 回报 → 任务变 `completed` → run 结束 →
+    /// 收尾快照」——那时任务**已经是终态**。旧写法按「只写活跃任务」过滤，于是成功路径一次
+    /// 都写不进去，卡片上的工具流水只能靠「事件还没被回收」这个时间窗碰运气（2026-11-28 真机
+    /// 冒烟实测：同一个 batch 里 worker 的流水为空、task-acceptance 有 12 条，纯粹是轮询时序差异）。
+    ///
+    /// 重复写入是幂等的（同一次执行的同一份投影），所以不必再判一次状态。
     pub fn set_team_task_tools(&self, id: &str, tools_json: &str) -> anyhow::Result<bool> {
         let ts = crate::clock::now_rfc3339();
         let n = self.lock()?.execute(
-            "UPDATE team_tasks SET tools_json=?2, updated_at=?3 \
-             WHERE id=?1 AND status IN ('queued','running')",
+            "UPDATE team_tasks SET tools_json=?2, updated_at=?3 WHERE id=?1",
             rusqlite::params![id, tools_json, ts],
         )?;
         Ok(n > 0)

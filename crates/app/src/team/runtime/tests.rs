@@ -496,6 +496,9 @@ async fn 成员收尾把工具流水落成快照且清事件后仍可读() {
         .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "做点事", None)
         .unwrap();
     assert!(state.db.claim_team_task(&t.id, &run.id).unwrap());
+    // **先让任务进入终态**：真实成功路径就是「成员用 team_report 回报 → 任务 completed →
+    // run 才结束 → 收尾快照」。快照若不接受终态任务，这条最常走的路一次都写不进去。
+    assert!(state.db.complete_team_task(&t.id, "做完了").unwrap());
     state
         .db
         .append_run_event(
