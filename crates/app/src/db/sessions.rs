@@ -42,7 +42,12 @@ use super::*;
 ///   新增 `run_execs`（本 run 里成功执行过的命令，`finish_task` 据此判「改了代码跑没跑过」）
 ///   与 `acceptance_rounds`（按 scope 的返工轮次，只增不减）。
 ///   索引全部落在迁移链尾（`v12_exec_gate_and_claim`）。
-pub(crate) const SCHEMA_VERSION: i64 = 12;
+/// - 13：成员执行的**工具流水**落库。`team_tasks` 加 `tools_json`（可空、追加在表末尾）：
+///   成员 run 收尾时把「这次执行调用过哪些工具」写一次，因为紧接着 `finish_run` 会把这批
+///   `run_events` 收敛成一条摘要，之后谁也重建不出来。委派卡片的三层展开（谁在做什么 /
+///   每个人调了什么）与刷新后的回看都读这一列，不再靠「事件还没被回收」这个时间窗。
+///   索引从 v12 那一步整段搬到链尾 `v13_member_tool_calls`（`indexLast` 门禁）。
+pub(crate) const SCHEMA_VERSION: i64 = 13;
 
 /// 归档旧库副本，返回时间戳。
 ///

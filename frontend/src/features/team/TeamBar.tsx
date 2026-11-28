@@ -1,5 +1,6 @@
 import { useState } from 'react'
 
+import { toolTone } from '@/features/thread/toolview/toolTone'
 import { describeError } from '@/live/finalize'
 import { useSessionAgents } from '@/state/query'
 
@@ -14,8 +15,8 @@ import { useSessionAgents } from '@/state/query'
  *
  * # 为什么必须能展开
  *
- * 队长在 `team_wait_tasks` 里阻塞时（默认 120s、上限 600s）自身没有任何事件可发，
- * 而成员的过程全在**另一条会话**的 run 里——前端只订阅当前会话一条流
+ * 队长在委派里阻塞时（`team_delegate_task` 等这一批成员跑完，可能十几分钟）自身没有事件
+ * 可发，而成员的过程全在**另一条会话**的 run 里——前端只订阅当前会话一条流
  * （`state/live.ts` 的 `owner` 模型按会话隔离），结构上看不到。旧版这条只有
  * `idle / queued / running` 三种字面量，于是用户面对的是「运行中」三个字加一片空白，
  * 分不清成员是在写代码、卡住了，还是早就做完了在等超时（2026-11-28 操作者报
@@ -186,18 +187,8 @@ function laneTone(st: string): string {
 }
 
 /**
- * 工具流水的色调：后端只给 `running` / `ok` / `fail` 三个字面量，这里只做展示映射。
- *
- * **不做「未知值当成成功」**：后端新增状态时宁可退化成中性（`is-pending`），
- * 也不能把「还没结束」画成绿色对勾——那是把未知压成成功。
+ * 工具耗时（ms → `12ms` / `1.4s`）。
  */
-function toolTone(st: string): string {
-  if (st === 'fail') return 'fail'
-  if (st === 'running') return 'run'
-  return st === 'ok' ? 'ok' : 'pending'
-}
-
-/** 工具耗时（ms → `12ms` / `1.4s`）。 */
 function duration(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`
   return `${(ms / 1000).toFixed(1)}s`

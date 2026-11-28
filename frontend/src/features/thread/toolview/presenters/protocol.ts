@@ -14,7 +14,10 @@ import {
   parseEnvelope,
   strArg,
   type Stat,
+  type TeamAgent,
+  type TeamToolLine,
   type TodoItem,
+  type ToolState,
   type ToolView,
 } from '@/features/thread/toolview/types'
 
@@ -136,81 +139,172 @@ export function mcpReconnectView(args: unknown, result: string | undefined): Too
 }
 
 /**
- * `team_wait_tasks`——**编排里最容易让人干等的那个工具**。
+ * `team_delegate_task`——**一次调用就是一段完整的委派**（派一或多个目标 + 阻塞等这批结束）。
  *
- * 队长在这一行阻塞时（默认 120s、上限 600s），它自己的 run 没有任何事件可发；
- * 旧的折叠行只有「等待」两字，于是用户盯着一片空白，不知道成员是活着、卡住了，
- * 还是早就做完了在等超时。这里把三件事直接摆到行上：
+ * 折叠态是**一行压缩状态**（`委派 2 个成员 · 1 完成 1 进行中`），展开后是三层：
+ * 1. 这一行本身：派了几个、几个完成、几个在跑、耗时；
+ * 2. 展开体逐条列出每位成员：成员、任务首行、状态、它此刻在做什么；
+ * 3. 每条成员再展开：**它调用过的工具**（工具名 + 路径/命令 + 成败 + 耗时）与它发布的结论。
  *
- * - ① `已等 N 秒` 或 `等了 N 秒超时`：这是「它真的在等」的唯一可见证据；
- * - ② `M 项在跑`：等待期间还有多少任务在执行；
- * - ③ `N 项有结果`：这次等待拿到了什么。
+ * # 数据从哪来
  *
- * 读数是**结果给的**（`elapsed_secs` / `pending` / `tasks`），不是前端自己计时：
- * 前端自己数秒会在重连、切会话后与后端分叉，而「等了多久」是服务端事实
- * （见「服务器权威」：能查就不传，也不要客户端造一份）。
+ * 三层都由服务端给：任务状态与结论在工具结果里（`tasks[].status/result`），工具流水在
+ * `tasks[].tools`（收尾快照）——运行中则由 `TeamView` 用 `GET /api/sessions/:id/agents`
+ * 的轮询覆盖成更新的那一份。前端**不自己汇总**、不自己估进度：实时与刷新后读的是同一份
+ * 投影，只是时刻不同。
+ *
+ * # 超时不是失败
+ *
+ * `timed_out: true` 只说明这批没在时限内全部结束：任务继续跑、结论下一轮补上。
+ * 胶囊给 `run`（进行中）或 `ok`，**不给 fail**——那会把「还在干活」显示成「干坏了」。
  */
-export function teamWaitView(args: unknown, result: string | undefined): ToolView {
+export function teamDelegateView(args: unknown, result: string | undefined): ToolView {
   const a = argsOf(args)
   const env = parseEnvelope(result)
   const raw = env.raw ?? {}
-  const n = (k: string): number | undefined =>
+  const num = (k: string): number | undefined =>
     typeof raw[k] === 'number' && Number.isFinite(raw[k]) ? (raw[k] as number) : undefined
-  const elapsed = n('elapsed_secs')
-  const pending = n('pending')
-  const tasks = Array.isArray(raw.tasks) ? raw.tasks : []
+
+  const agents = agentsOf(raw, a, Boolean(result && result.trim()))
+  const rejected = rejectedOf(raw)
+  const total = agents.length
+  const done = agents.filter((x) => x.status === 'completed').length
+  const failed = agents.filter((x) => x.status === 'failed').length
+  const live = agents.filter((x) => x.status === 'running' || x.status === 'queued').length
   const timedOut = raw.timed_out === true
   const cancelled = raw.cancelled === true
-  const timeoutSecs = (() => {
-    const v = a.timeout_secs
-    return typeof v === 'number' && Number.isFinite(v) ? v : undefined
-  })()
+  const elapsedSecs = num('elapsed_secs')
 
-  const headline = cancelled
-    ? '等待被停止 · 任务未受影响'
-    : timedOut
-      ? `这段时间没有新变化${elapsed !== undefined ? `（已等 ${elapsed} 秒）` : ''}`
-      : `${tasks.length} 项有新结果`
+  const headline =
+    total === 0
+      ? rejected.length > 0
+        ? `没有派出任务（${rejected.length} 项被拒）`
+        : '没有任务'
+      : `${total} 个成员${live > 0 ? ` · ${live} 进行中` : ''}${failed > 0 ? ` · ${failed} 失败` : ''}`
 
+  // 两格定长读数：`[0]` 完成进度，`[1]` 等待读数（让「它真的在等」有可见证据）。
   const stats: Stat[] = [
+    { text: total > 0 ? `${done}/${total} 完成` : '' },
     {
-      text:
-        elapsed === undefined
-          ? ''
-          : timedOut
-            ? `等了 ${elapsed}s`
-            : `已等 ${elapsed}s`,
+      text: cancelled
+        ? '已停止'
+        : elapsedSecs !== undefined
+          ? timedOut
+            ? `等了 ${elapsedSecs}s 未齐`
+            : `耗时 ${elapsedSecs}s`
+          : '',
     },
-    { text: pending === undefined ? '' : `${pending} 项在跑` },
   ]
 
-  // 正文：把每个任务的成员与状态逐条列出（等待的产出就是这个）。
-  const lines: string[] = []
-  if (headline) lines.push(headline)
-  if (timeoutSecs !== undefined && !cancelled) lines.push(`本次等待上限 ${timeoutSecs} 秒`)
-  for (const t of tasks) {
-    if (!t || typeof t !== 'object') continue
-    const o = t as Record<string, unknown>
-    const id = typeof o.id === 'string' ? o.id : ''
-    const member = typeof o.member === 'string' ? o.member : ''
-    const status = typeof o.status === 'string' ? o.status : ''
-    lines.push(`- ${id} · ${member} · ${status}`)
-  }
+  const state: ToolState | undefined = cancelled
+    ? { label: '已停止', tone: 'ok' }
+    : timedOut
+      ? { label: '超时', tone: 'ok' }
+      : failed > 0
+        ? { label: '有失败', tone: 'fail' }
+        : undefined
+
   return {
-    glyph: '⏳',
-    verb: '等成员',
+    glyph: '⚑',
+    verb: '委派',
     target: headline,
     role: 'row',
     stats,
-    // 超时**不是失败**：它是「这段时间没有新变化」，胶囊给 run（进行中）而不是 fail。
-    // 用户点过停止时也不该报错——任务并没有被取消。
-    state: cancelled
-      ? { label: '已停止', tone: 'ok' }
-      : timedOut
-        ? { label: '超时', tone: 'ok' }
-        : { label: '有结果', tone: 'ok' },
-    sev: 0,
-    body: { kind: 'text', text: lines.join('\n') || bodyText(env) || '（无内容）' },
+    state,
+    sev: failed > 0 ? 3 : 0,
+    body: {
+      kind: 'team',
+      agents,
+      elapsedSecs,
+      timedOut,
+      cancelled,
+      pending: num('pending'),
+      rejected,
+    },
   }
+}
+
+/**
+ * 从工具结果（优先）或参数（结果还没到时）取出成员执行读数。
+ *
+ * 结果没到之前只能按参数画**骨架**：成员、任务正文、状态 `running`。这不是「造数据」——
+ * 骨架里的每一项都来自这次调用自己的参数，且它只是「已经派出去了」这一事实的展示；
+ * 真实的进度与结论只从服务端的 `tasks[]` 来。
+ */
+function agentsOf(
+  raw: Record<string, unknown>,
+  args: Record<string, unknown>,
+  hasResult: boolean,
+): TeamAgent[] {
+  const out: TeamAgent[] = []
+  const rows = Array.isArray(raw.tasks) ? raw.tasks : []
+  for (const x of rows) {
+    if (!x || typeof x !== 'object') continue
+    const o = x as Record<string, unknown>
+    const id = typeof o.id === 'string' ? o.id : ''
+    if (!id) continue
+    out.push({
+      id,
+      member: typeof o.member === 'string' ? o.member : '',
+      task: typeof o.task === 'string' ? o.task : '',
+      status: typeof o.status === 'string' ? o.status : '',
+      result: typeof o.result === 'string' ? o.result : null,
+      error: typeof o.error === 'string' ? o.error : null,
+      tools: toolsOf(o.tools),
+    })
+  }
+  if (out.length > 0) return out
+  // **结果已经回来了但一个任务都没有**：那就是「一个都没派出去」，不许再拿参数画骨架
+  // ——否则界面会显示「1 个成员 · 进行中」，而事实是这项委派根本没成行。
+  if (hasResult) return out
+  // 结果还没到：按参数画骨架（`tasks` 数组或单任务简写）
+  const items = Array.isArray(args.tasks) ? args.tasks : [args]
+  for (const x of items) {
+    if (!x || typeof x !== 'object') continue
+    const o = x as Record<string, unknown>
+    const member = typeof o.member === 'string' ? o.member : ''
+    if (!member) continue
+    out.push({
+      id: `${member}`,
+      member,
+      task: typeof o.task === 'string' ? o.task : '',
+      status: 'running',
+      result: null,
+      error: null,
+      tools: [],
+    })
+  }
+  return out
+}
+
+function toolsOf(v: unknown): TeamToolLine[] {
+  if (!Array.isArray(v)) return []
+  const out: TeamToolLine[] = []
+  for (const x of v) {
+    if (!x || typeof x !== 'object') continue
+    const o = x as Record<string, unknown>
+    out.push({
+      tool: typeof o.tool === 'string' ? o.tool : '',
+      view: typeof o.view === 'string' ? o.view : '',
+      target: typeof o.target === 'string' ? o.target : '',
+      state: typeof o.state === 'string' ? o.state : '',
+      elapsed_ms: typeof o.elapsed_ms === 'number' ? o.elapsed_ms : null,
+    })
+  }
+  return out
+}
+
+function rejectedOf(raw: Record<string, unknown>): Array<{ member: string; error: string }> {
+  if (!Array.isArray(raw.rejected)) return []
+  const out: Array<{ member: string; error: string }> = []
+  for (const x of raw.rejected) {
+    if (!x || typeof x !== 'object') continue
+    const o = x as Record<string, unknown>
+    out.push({
+      member: typeof o.member === 'string' ? o.member : '',
+      error: typeof o.error === 'string' ? o.error : '',
+    })
+  }
+  return out
 }
 

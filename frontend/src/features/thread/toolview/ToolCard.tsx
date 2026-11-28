@@ -1,6 +1,7 @@
 import { useState } from 'react'
 
 import type { ToolState, ToolView } from '@/features/thread/toolview/types'
+import { TeamView } from '@/features/thread/toolview/TeamView'
 import { CodeView, DiffView, EntriesView, KvView, MatchesView, TerminalView, TextView, TodoView } from '@/features/thread/toolview/views'
 
 /**
@@ -72,6 +73,7 @@ export function ToolCard({
   running,
   error,
   callId,
+  sessionId,
   defaultOpen = false,
 }: {
   /** 原始工具名（**机器事实**，展开体首行原样给出，不做美化）。 */
@@ -81,6 +83,11 @@ export function ToolCard({
   error?: boolean
   /** 这次工具调用的 id（展开体首行的机器事实）。 */
   callId?: string
+  /**
+   * 所属会话：`team_delegate_task` 的展开体据此轮询成员执行读数
+   * （`GET /api/sessions/:id/agents`）。别的展示器用不到它。
+   */
+  sessionId?: string
   defaultOpen?: boolean
 }) {
   const [open, setOpen] = useState(defaultOpen)
@@ -181,7 +188,7 @@ export function ToolCard({
             <code>{name}</code>
             {callId ? <span>call_id={callId}</span> : null}
           </div>
-          <Body view={view} />
+          <Body view={view} sessionId={sessionId} running={running} />
         </div>
       ) : null}
     </div>
@@ -194,7 +201,15 @@ export function ToolCard({
  * `matches` 从 `view` 里取搜索词——它由展示器塞进 `body`（不是重新解析一遍），
  * 保证高亮用的词与实际搜索的词**同源**。
  */
-function Body({ view }: { view: ToolView }) {
+function Body({
+  view,
+  sessionId,
+  running,
+}: {
+  view: ToolView
+  sessionId?: string
+  running?: boolean
+}) {
   const b = view.body
   switch (b.kind) {
     case 'diff':
@@ -209,6 +224,19 @@ function Body({ view }: { view: ToolView }) {
       return <MatchesView groups={b.groups} note={b.note} needles={needlesOf(view)} />
     case 'todos':
       return <TodoView items={b.items} completed={b.completed} total={b.total} />
+    case 'team':
+      return (
+        <TeamView
+          agents={b.agents}
+          elapsedSecs={b.elapsedSecs}
+          timedOut={b.timedOut}
+          cancelled={b.cancelled}
+          pending={b.pending}
+          rejected={b.rejected}
+          sessionId={sessionId}
+          running={running}
+        />
+      )
     case 'kv':
       return <KvView items={b.items} tail={b.tail} />
     case 'text':

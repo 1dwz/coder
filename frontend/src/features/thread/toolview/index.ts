@@ -28,7 +28,7 @@
 
 import { genericView, externalView, splitExternalName } from '@/features/thread/toolview/presenters/external'
 import { editFileView, listDirView, readFileView, writeFileView } from '@/features/thread/toolview/presenters/fs'
-import { mcpReconnectView, teamWaitView, todoView, useCommandView, useSkillView } from '@/features/thread/toolview/presenters/protocol'
+import { mcpReconnectView, teamDelegateView, todoView, useCommandView, useSkillView } from '@/features/thread/toolview/presenters/protocol'
 import { commandView } from '@/features/thread/toolview/presenters/shell'
 import { searchView } from '@/features/thread/toolview/presenters/search'
 import { parseEnvelope } from '@/features/thread/toolview/types'
@@ -62,9 +62,10 @@ export const PRESENTERS: Record<string, Presenter> = {
   use_command: useCommandView,
   mcp_reconnect: mcpReconnectView,
 
-  // 编排工具：`team_wait_tasks` 是唯一会长时间阻塞的工具，必须有专属读数——
-  // 否则等待期间折叠行上只有一个「等待」二字，用户完全看不出成员是死是活。
-  team_wait_tasks: teamWaitView,
+  // 编排工具：`team_delegate_task` 是唯一会长时间阻塞（等一批成员跑完）的工具，
+  // 必须有专属卡片——否则折叠行上只有一个「委派」二字，用户看不到成员在做什么。
+  // 它的展开体是三层（这一行 / 每位成员一条 / 每条成员的调用流水与结论），见 `TeamView`。
+  team_delegate_task: teamDelegateView,
 }
 
 /**

@@ -56,7 +56,7 @@ pub struct DanglingCall {
 ///
 /// 只带「哪个工具、打在哪、成了没有」三件事：**不带参数与结果正文**——那两样可能是整份
 /// 文件内容，而面板是一行一条的流水，不是卡片（完整内容在成员会话的历史里）。
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCallBrief {
     /// 模型给的原始工具名
     pub tool: String,

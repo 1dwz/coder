@@ -192,8 +192,8 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
         }
         // **轮首补上「队长不在本轮时到达的成员结论」**：推送路径（`deliver_report`）只对
         // 活跃 run 生效，队长本轮结束时到达的结论不会被推。这里在真正开始跑之前把它并进
-        // 本轮上下文——否则模型的 `team_wait_tasks` 永远等不到它（那条工具报的是「相对
-        // 调用时刻变了」的状态，早已完成的结论不算变化），用户那边也永远看不到结果。
+        // 本轮上下文——否则那些结论只能等下一次委派才被读到（委派结果只带这一批的任务），
+        // 用户那边也永远看不到结果。
         if crate::team::runtime::effective_team(&state.db, &run.session_id).is_some() {
             if let Some(text) =
                 crate::team::runtime::take_undelivered_reports(&state, &run.session_id)
@@ -410,6 +410,12 @@ async fn finalize_run(
             sink.emit(&ChatEvent::Cancelled);
         }
         None => {}
+    }
+    // **成员工具流水要在终态落库之前落库**：`finish_run` 会把本 run 的重型事件
+    // （含工具块 `block_start` / `block_done`）收敛成一条摘要，之后就再也重建不出
+    // 「这个成员读了哪些文件、跑了什么命令」。委派卡片的三层展开与刷新后的回看都读那份快照。
+    if crate::team::runtime::is_member_session(&state.db, session_id) {
+        crate::team::runtime::capture_member_tool_calls(state, run_id);
     }
     state.db.finish_run_or_log(run_id, status, error.as_deref());
     tracing::info!(run = %run_id, status, "任务结束");

@@ -94,9 +94,10 @@ pub fn leader_prompt_append(team: &Team) -> String {
         s.push_str(&format!("- `{}`：{}{who}\n", m.id, def::effective_role(m)));
     }
     s.push_str("\n## 协作纪律\n");
-    s.push_str("- 用 `team_delegate_task` 把一项**有边界的目标**派给某位成员：它立刻返回任务 id，不等它做完；互相独立的任务可以一次全派出去，再用 `team_wait_tasks` 统一等。\n");
+    s.push_str("- 用 `team_delegate_task` 把**有边界的目标**派给成员：一次可以派一个或多个（互相独立的任务放在同一次调用里，成员**并行**执行），它**阻塞到这一批全部结束**才返回，返回里带每位成员的结论与它实际调用过的工具。\n");
     s.push_str("- 成员只看得到你给它的任务正文和它自己的工作区，**看不到你的对话历史**——任务正文要自足（目标、验收标准、相关文件）。\n");
-    s.push_str("- 成员的结论会作为公开消息回到这里；**只有公开发布的结论才是全队共享的**，藏在某位成员中间过程里的判断不会传下去。\n");
+    s.push_str("- 成员的结论会随委派结果回到你这里；**只有公开发布的结论才是全队共享的**，藏在某位成员中间过程里的判断不会传下去。\n");
+    s.push_str("- 返回 `timed_out: true` 表示这批没在时限内全部结束：**这不是失败、也没有取消任何任务**。仍在执行的成员会继续工作，它们的结论作为公开消息送到下一轮；这时可以先做别的，不要原地重派。\n");
     s.push_str("- 成员失败或超时：看失败原因再决定重派、换人还是放弃；不要盲目重试同一个任务。\n");
     s.push_str("- 你**不**亲自执行成员的专业工作；你做拆解、分派、验收与最终交付。\n");
     if !team.description.trim().is_empty() {
@@ -338,29 +339,118 @@ pub fn start_next_for_member(
     Some(run.id)
 }
 
+// ---------------------------------------------------------- 工具流水快照 ----
+
+/// 正在 `team_delegate_task` 里等待的队长 run。
+///
+/// 为什么需要它：等待期间成员结论会**同时**有两条送达通路——工具结果（delegate 自己
+/// 收集并返回）与对话流注入（`deliver_report` 的 `request_input`）。两条都走的话，
+/// 同一份结论在界面上会多一张 `[团队成员 x 发布了结论]` 卡片、在模型上下文里多读一遍。
+/// 等待窗口内只保留前者：那是用户正在看的卡片，也是模型这一轮真正要读的那一份。
+///
+/// 有界与自愈：一个活跃 run 至多一条，随 guard 的 `Drop` 摘除（含取消与 panic）；
+/// 进程重启后整份表自然清空——它只是「此刻有谁在等」的瞬时读数，不是持久事实。
+static WAITING_RUNS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// 登记「这个 run 正在等待成员」，返回的 guard 掉出作用域即摘除。
+pub struct WaitGuard(String);
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = WAITING_RUNS.lock() {
+            g.retain(|x| x != &self.0);
+        }
+    }
+}
+
+pub fn register_wait(run_id: &str) -> WaitGuard {
+    if let Ok(mut g) = WAITING_RUNS.lock() {
+        if !g.iter().any(|x| x == run_id) {
+            g.push(run_id.to_string());
+        }
+    }
+    WaitGuard(run_id.to_string())
+}
+
+/// 该 run 是否正在等待成员结论（见 [`WAITING_RUNS`]）。
+pub fn is_waiting(run_id: &str) -> bool {
+    WAITING_RUNS
+        .lock()
+        .map(|g| g.iter().any(|x| x == run_id))
+        .unwrap_or(false)
+}
+
+/// 成员 run 收尾**之前**把「这次执行调用过哪些工具」落进 `team_tasks.tools_json`。
+///
+/// 调用点只有一个：`agent::finalize_run` 里、`finish_run` 之前。那个顺序是全部意义所在——
+/// 终态事务会把该 run 的 `run_events` 收敛成一条摘要，工具块事件随之消失，之后再想回答
+/// 「这个成员到底读了哪些文件、跑了什么命令」就只剩猜。
+///
+/// 按 `run_id` 找任务，且**不受任务状态限制**：成员正常回报时任务早已是 `completed`，
+/// 若只在活跃任务里找，最常见的成功路径反而拿不到流水。
+///
+/// 失败只告警：它是面板的一段读数，不该拦住收尾（结论与状态才是主事实）。
+pub fn capture_member_tool_calls(state: &SharedState, run_id: &str) {
+    let task = match state.db.team_task_of_run_any(run_id) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(run = %run_id, "读取本次执行对应的团队任务失败（工具流水未落库）: {e:#}");
+            return;
+        }
+    };
+    let Some(task) = task else {
+        return;
+    };
+    let calls = match state.db.recent_tool_calls(run_id) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(run = %run_id, task = %task.id, "读取成员工具流水失败（面板将为空）: {e:#}");
+            return;
+        }
+    };
+    if calls.is_empty() {
+        return; // 这个成员一次工具都没调：不写空数组，读取侧会回落到事件日志
+    }
+    let Ok(json) = serde_json::to_string(&calls) else {
+        tracing::warn!(task = %task.id, "序列化成员工具流水失败（面板将为空）");
+        return;
+    };
+    if let Err(e) = state.db.set_team_task_tools(&task.id, &json) {
+        tracing::warn!(task = %task.id, "写入成员工具流水失败: {e:#}");
+    }
+}
+
 // ---------------------------------------------------------- 结论回注 ----
 
 /// 把一条成员结论作为**公开消息**送回队长的 inbox（与后台任务回注同一机制）。
 ///
-/// 队长有活跃 run → 并入本轮上下文（它正等着 `team_wait_tasks`），并**立刻标已投递**；
+/// 队长有活跃 run → 并入本轮上下文，并**立刻标已投递**；
 /// 没有 → 不另开一轮（队长没在等就是用户没在用，悄悄开一轮会凭空烧 token），
 /// 结论留在 `team_tasks` 里且 `delivered_at` 仍为 `NULL`。
 ///
+/// 例外：队长**正在 `team_delegate_task` 里等**时只落库不注入（见 [`is_waiting`]）——
+/// 那条结论会随该工具的结果送达，同一份事实不该有两条通路。
+///
 /// # 为什么「没注入」不等于「不标记就完了」
 ///
-/// 旧实现两条路都只推不存：队长那一刻不在活跃 run 里，结论就再也没人读到——
-/// 下一轮 `team_wait_tasks` 的快照基线取**调用时**的状态，已完成的结论不算「变化」，
-/// 于是它等满超时返回「这段时间内没有新变化」，模型据此判断「还没做完」。
-/// 现在「未投递」是一个持久事实：下一轮 `team_wait_tasks`（以及轮首注入）按
+/// 旧实现两条路都只推不存：队长那一刻不在活跃 run 里，结论就再也没人读到。
+/// 现在「未投递」是一个持久事实：轮首注入按
 /// [`crate::db::Db::undelivered_team_reports`] 把它们补上，读完才标已投递。
 pub fn deliver_report(state: &SharedState, leader_session: &str, task_ids: &[String], text: &str) {
     let Some(run_id) = state.runs.active_run_for_session(leader_session) else {
         tracing::info!(
             leader = %leader_session,
-            "队长当前无活跃任务，成员结论标为未投递（下一轮 team_wait_tasks / 轮首注入补齐）"
+            "队长当前无活跃任务，成员结论标为未投递（下一轮 / 轮首注入补齐）"
         );
         return;
     };
+    // 队长正在 `team_delegate_task` 里等：结论会作为**工具结果**直接返回（同一份数据，
+    // 还带着成员的工具流水）。此刻再注入一遍就是同一事实两条通路——界面上多一张卡片、
+    // 模型上下文里多读一遍。不标投递：由等待路径在返回结果时标。
+    if is_waiting(&run_id) {
+        tracing::debug!(run = %run_id, "队长正在等待成员，结论由工具结果送达（不注入对话流）");
+        return;
+    }
     match state
         .runs
         .request_input(&run_id, text, None, Some(TEAM_REPORT_MESSAGE_KIND))
@@ -383,9 +473,9 @@ pub fn deliver_report(state: &SharedState, leader_session: &str, task_ids: &[Str
 
 /// 队长**轮首**把还没读过的成员结论并进本轮上下文（由 `agent` 在装配首轮输入时调用）。
 ///
-/// 为什么需要它：`deliver_report` 的推送只在队长有活跃 run 时生效。队长本轮结束时
-/// 到达的结论必须在下一次开口时**主动**补上，否则它会一直停在「未投递」且模型永远
-/// 等不到 `team_wait_tasks` 的变化通知（那条工具只报「相对调用时刻变了」的状态）。
+/// 为什么需要它：`deliver_report` 的推送只在队长有活跃 run 时生效，且**等待窗口内不注入**
+/// （结论随委派结果走）。队长本轮结束时到达的结论必须在下一次开口时**主动**补上，
+/// 否则它会一直停在「未投递」——而委派结果只带它自己那一批任务。
 pub fn take_undelivered_reports(state: &SharedState, leader_session: &str) -> Option<String> {
     let tasks = match state.db.undelivered_completed_reports(leader_session) {
         Ok(t) => t,

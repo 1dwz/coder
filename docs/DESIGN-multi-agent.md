@@ -12,7 +12,7 @@
 
 ```
 用户 ──► Orchestrator（主代理，sessions.team_id = "orchestrator"）
-            │ 团队工具：team_list_members / team_delegate_task / team_wait_tasks
+            │ 团队工具：team_list_members / team_delegate_task（派一批 + 等到这批结束）
             ├──► worker 子会话           做只读分析，回报
             ├──► worker 子会话           按计划实现并自测，回报
             ├──► task-acceptance 子会话  只读验收（PASS / FAIL + 缺陷清单），回报
@@ -92,8 +92,14 @@ queued ──► running ──► completed     （只有 team_report 带非空
   └───────────┴──► cancelled         （队长取消）
 ```
 
-- **委派异步**：`team_delegate_task` 建任务 + 建（或复用）成员子会话 + 启动成员 run，马上返回
-  任务 id。互相独立的任务可以一次全派出去再 `team_wait_tasks` 统一等——不同成员**真并行**。
+- **委派是「派一批 + 等到这批结束」**：`team_delegate_task` 一次可带 1～8 个任务（`tasks`
+  数组，或单任务简写 `member`+`task`），建任务 + 建（或复用）成员子会话 + 启动成员 run，
+  **然后阻塞到这一批全部进入终态**才返回：不同成员**真并行**，同一成员按车道排队。
+  返回里每项带 `status` / `result` / `tools`（这次执行调用过的工具）。
+  旧形状是「派发立刻返回 + 另调 `team_wait_tasks` 等」，代价是模型要自己维护账本、用户看到
+  两张互不相干的卡片（委派那张只有一行 ok，等待那张只有「已等 3s」）；等待并入委派后，
+  一次调用就是一段完整工作，卡片三层展开就能答完「派了什么 / 谁做到哪 / 每个人调了什么」。
+  等待有界（`wait_secs`，默认 900s、上限 3600s）：**`timed_out: true` 不是失败、不取消任何任务**。
 - **一成员一车道**：同一成员的任务按顺序来。「车道忙」= 子会话有活跃 run 或有 `running` 任务
   （**不能**用「有活跃任务」判——刚委派的 `queued` 本身就是活跃的，那会死锁）。
 - **认领是原子的**（v12）：`claim_team_task` 用一个条件 `UPDATE` 同时写
@@ -116,25 +122,29 @@ queued ──► running ──► completed     （只有 team_report 带非空
 - **结论回注**走 `RunManager::request_input`（与后台任务回注同一机制，`kind = team_report`）：
   队长有活跃 run → 并入本轮上下文并标 `delivered_at`；没有 → **不另开一轮**，
   结论留在 `team_tasks` 且 `delivered_at` 仍为 `NULL`（= 未读）。
-  未读结论由两处补齐：`team_wait_tasks` 每次都把「未投递的终态结论」一起返回；
-  队长下一轮开口时 `take_undelivered_reports` 把它们并进上下文。
-  旧实现两条路都只推不存，队长那一刻不在活跃 run 里结论就再也没人读到——
-  而 `team_wait_tasks` 的快照基线取调用时刻，早已完成的结论不算「变化」，
-  于是它白等满超时并返回「这段时间内没有新变化」。
+  **队长正在 `team_delegate_task` 里等时不注入**（`runtime::is_waiting`）：那条结论会随该工具的
+  结果一起返回，同一份事实不该有两条通路（对话流里多一张卡、模型多读一遍）。
+  未读结论由两处补齐：委派等待结束时它自己那一批会被标已投递；
+  队长下一轮开口时 `take_undelivered_reports` 把剩下的并进上下文。
 - **执行进度可见**（v10）：成员每个工具轮开跑前把「正在执行 X」写进
-  `team_tasks.progress` / `progress_at`（每 3 秒最多一条），并作为 `kind = team_progress`
-  注入队长会话的活跃 run。这是「队长在 `team_wait_tasks` 里阻塞时界面一片空白」的唯一通路：
-  成员的过程在**另一条会话**的 run 里，而前端按会话单流订阅（`state/live.ts` 的 `owner`），
-  结构上看不到第二条流。
-- **工具调用流水**：`GET /api/sessions/:id/agents` 的成员条目额外带
-  `run_id` 与 `tool_calls`——`Db::recent_tool_calls(run_id)` 从该成员 run 的 `run_events`
-  里**读时投影**出最近 `RECENT_TOOL_CALLS_CAP`(12) 次工具调用（`block_start` /
-  `block_done` 按 `block_id` 折叠成一条：工具名、展示目标、`running/ok/fail`、耗时）。
-  为什么走读时投影而不是再开一条写路径：工具块事件本来就是「这次调用确实发生过」的权威
-  记录，另立一列 / 一张表就要两处写、两处清理，而两者之间总会有一个时刻对不上。
-  **不带参数与结果正文**——那条流水是一行一条的读数，不是卡片；完整内容在成员会话历史里。
-  终态 run 的重型事件由 `finish_run` 收敛成摘要，因此成员一完成流水就自然清空（面板改看任务
-  状态与结论）。前端只做展示映射（`TeamBar` 的展开态），不自己汇总、不自己造进度。
+  `team_tasks.progress` / `progress_at`（每 3 秒最多一条）。它只服务**模型上下文之外**的读数
+  （名册条、任务面板显示「在干什么、多久没动静」），**不再作为 `team_progress` 注入对话流**：
+  一轮实现十几个工具，注入会让界面上堆出一串 `[团队进度]` 卡片而里面没有一条是结论。
+  成员过程在另一条会话的 run 里、前端也订不到第二条流，所以要「看过程」看的是下面这份流水。
+- **工具调用流水**（两段来源、一个投影）：
+  - 运行中：`GET /api/sessions/:id/agents` 的成员条目带 `run_id` 与 `tool_calls`——
+    `Db::recent_tool_calls(run_id)` 从该 run 的 `run_events` 里**读时投影**出最近
+    `RECENT_TOOL_CALLS_CAP`(12) 次调用（`block_start` / `block_done` 按 `block_id` 折叠成
+    一条：工具名、展示目标、`running/ok/fail`、耗时）；
+  - 收尾后：`agent::finalize_run` 在 `finish_run`（把该 run 的事件收敛成一条摘要）**之前**调
+    `runtime::capture_member_tool_calls`，把同一份投影写进 `team_tasks.tools_json`（v13）。
+    这一步不能省：事件一旦被回收，「这个成员到底读了哪些文件、跑了什么命令」就永久丢失。
+  读取入口只有 `Db::team_task_tools`（快照优先、否则读事件日志），卡片第 3 层与结果里的
+  `tasks[].tools` 都走它。**不带参数与结果正文**——那是卡片的事，这份流水是「一行一条」的读数。
+- **委派卡片是三层**：折叠行一行压缩状态（几个成员 / 几个完成 / 耗时）→ 展开列出每位成员
+  （任务首行或此刻的进度）→ 每条成员再展开看它调用过的工具与发布的结论（`TeamView`）。
+  成员还在跑时，第 3 层用 `/agents` 的 3s 轮询覆盖成更新的一份；刷新后由 `tools_json` 重建，
+  形状一致、只是时刻不同。
 - **重启恢复就地续跑**（不丢任务）：`running` 的任务**保持 `running`**，由
   `resume_running_task` 用同一个成员子会话（历史都在）新建一个 run 接着做，并把
   `team_tasks.run_id` 换绑到新 run（收尾判据跟着换绑）；`queued` 的照旧拉起。
@@ -154,8 +164,7 @@ queued ──► running ──► completed     （只有 team_report 带非空
 
 | 工具 | 作用 | 谁能用 |
 |---|---|---|
-| `team_delegate_task` | 把有边界的目标派给成员，立即返回任务 id | 仅队长 |
-| `team_wait_tasks` | 有界等待（默认 120s，上限 600s）；**超时 ≠ 失败、不取消** | 全体 |
+| `team_delegate_task` | 派 1～8 个目标并**阻塞到这批全部结束**；返回每项的结论与工具流水 | 仅队长 |
 | `team_get_task` | 读任务状态与已发布结果 | 全体（成员只能看自己的） |
 | `team_cancel_task` | 取消一项委派（停掉成员 run） | 仅队长 |
 | `team_list_members` | 名册：id、生效职责、忙碌状态 | 全体 |
@@ -163,10 +172,14 @@ queued ──► running ──► completed     （只有 team_report 带非空
 
 **谁能调哪个由下发集合决定**（`append_team_defs` 按会话归属裁剪），不由执行期拒绝决定：
 对模型而言看不到的工具完全不可见。执行期仍再判一次，兜住幻觉出的同名调用。
-`team_wait_tasks` 是唯一 async 的工具，`agent` 工具轮把它分流到 `wait_async` 并与取消信号竞速。
+`team_delegate_task` 是唯一 async 的工具，`agent` 工具轮把它分流到 `delegate_async` 并与
+取消信号竞速（用户点停止 → 立刻返回 `cancelled: true`，任务本身不受影响）。
+**旧的 `team_wait_tasks` 已删除**：等待并进了委派，`WAIT` 常量、定义、容错表条目、
+`wait_async` 一并移除——留着它只会让模型继续「派完再等」的老路。
 
 `team_delegate_task` 的可选参数 `scope` 是**交付物身份**：同一目标重派时必须复用同一个值，
-否则每次都是一份新预算（返工上限失效）。
+否则每次都是一份新预算（返工上限失效）。`tasks` 里个别任务被拒（额度满 / 返工预算用尽）时，
+其余任务照常跑，结果里的 `rejected` 逐条给出原因。
 
 ## 5.5 交付验证门禁（`verification`）
 
@@ -223,6 +236,13 @@ team ✗→ agent（启动成员 run 经 RunManager::spawn_run 回调；收尾�
   （排队任务被误判失败 → 车道永久卡死）；② 队长不在活跃 run 时的结论改为「未读」，由
   `team_wait_tasks` 与轮首注入补齐（此前永久丢失）；③ 重启恢复由「标 failed 等重派」
   改为「就地续跑」（此前一次部署作废全部在跑任务）。前端加成员车道面板与「等成员」读数。
+  **该版新增的 `team_wait_tasks` 已在第四版删除**（并入委派），此段保留历史原样。
+- 2026-11-28（第四版）：**委派自带等待 + 过程可见**。`SCHEMA_VERSION` 12 → 13
+  （`team_tasks` 加 `tools_json`）。三件事：① 删掉 `team_wait_tasks`，`team_delegate_task`
+  改为一次派 1～8 个任务并**阻塞到这批全部结束**（可被打断，超时不算失败）；
+  ② 成员 run 收尾时把工具流水落进 `tools_json`（清事件之后仍可重建）；
+  ③ 进度不再注入对话流，成员过程改为「委派卡片三层展开」里看（折叠行 / 每位成员 / 每条成员的
+  工具与结论）。
 - 2026-11-28（第三版）：**纪律从提示词搬到服务端**。`SCHEMA_VERSION` 11 → 12。四件事：
   ① `finish_task` 增加交付验证门禁（改过文件就必须有一次成功执行，`run_execs` 是证据）；
   ② 任务**认领**显式化并前移到 `spawn_run` 之前（`claimed_at`，删掉事后补写 `run_id`）；

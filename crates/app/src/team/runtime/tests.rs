@@ -69,7 +69,7 @@ async fn 委派创建成员子会话且没回报则失败() {
 }
 
 /// 委派走**真实的两个入口**：`team_delegate_task` 工具名先经 `resolve_builtin_tool`
-/// 归一化，再由 `tool_round` 的 `is_team_tool` 分支分发到 `team::tool::execute`。
+/// 归一化，再由 `tool_round` 的 `is_team_tool` 分支分发到 `team::tool::delegate_async`。
 ///
 /// 2026-11-28 真机实测缺陷：`team_*` 被下发、清单里列着，但没登记进容错表 →
 /// 每次调用都回「未知工具」，编排者只能自己实现，委派与独立验收整条链失效。
@@ -79,21 +79,16 @@ async fn 编排工具经容错路由后能真正委派() {
     let (state, lead, _guard) = setup("route");
     let name = crate::agent::resolve_builtin_tool("Team-Delegate-Task").expect("容错表必须认得出");
     assert_eq!(name, crate::team::tool::DELEGATE);
-    let out: serde_json::Value = serde_json::from_str(&crate::team::tool::execute(
+    // 分发形态与 `agent::tool_round` 一致：委派走**异步**入口（它派完会等这批结束）。
+    let out = crate::team::tool::delegate_async(
         &state,
         &lead,
-        name,
         &serde_json::json!({"member": roles::DEFAULT_ID, "task": "只读分析：列出目录结构"}),
-    ))
-    .unwrap();
-    assert_eq!(out["ok"], true, "{out}");
-    assert_eq!(out["member"], roles::DEFAULT_ID);
-    let t = wait_task(&state, out["task_id"].as_str().unwrap()).await;
-    assert!(
-        matches!(t.status.as_str(), "completed" | "failed"),
-        "任务必须收敛到终态，实际 {}",
-        t.status
-    );
+        None,
+    )
+    .await;
+    assert_eq!(out["ok"], true, "容错路由必须真的走到委派: {out}");
+    assert_eq!(out["tasks"].as_array().map(|a| a.len()), Some(1), "{out}");
     assert_eq!(
         state.db.list_member_sessions(&lead).unwrap().len(),
         1,
@@ -284,18 +279,12 @@ async fn 工具下发按首领成员与普通会话裁剪() {
             "team_cancel_task",
             "team_delegate_task",
             "team_get_task",
-            "team_list_members",
-            "team_wait_tasks"
+            "team_list_members"
         ]
     );
     assert_eq!(
         names(&member.id),
-        vec![
-            "team_get_task",
-            "team_list_members",
-            "team_report",
-            "team_wait_tasks"
-        ]
+        vec!["team_get_task", "team_list_members", "team_report"]
     );
     assert!(names(&plain.id).is_empty());
 }
@@ -435,47 +424,167 @@ async fn 队长不在本轮时结论留作未投递并在下一轮取走() {
     );
 }
 
-/// `team_wait_tasks` 必须**返回已完成的未读结论**，而不是只在「相对调用时刻变了」时返回。
+/// `team_delegate_task` 是**阻塞**的：派完之后等到这一批全部进入终态才返回，
+/// 并把每位成员的状态、结论与工具流水一起带回；返回的终态任务随即标为已投递。
 ///
-/// 反向对照：把 `wait_async` 里的 `undelivered()` 去掉 → 本用例会等满超时并返回
-/// `timed_out: true`，断言红。这是「队长下一轮空等 120 秒、模型以为成员没做完」的现场。
+/// 为什么要钉死「阻塞」：这是用户提的「点一次就等它跑完，别让我自己盯着」的全部实现。
+/// 若派完立刻返回（旧形状），这一行工具就会停在「进行中」而成员还在跑，用户又得靠
+/// 另一个工具去等——那正是被删掉的 `team_wait_tasks`。
+///
+/// 反向对照：把 `delegate_async` 里的等待循环换成「派完直接进收尾读数」→ 断言
+/// `status` 落在 queued/running 上即红。
 #[tokio::test]
-async fn 等待任务会返回已完成但未读的结论() {
-    let (state, lead, _guard) = setup("wait-undelivered");
+async fn 委派阻塞到这批结束并带回成员读数() {
+    let (state, lead, _guard) = setup("delegate-blocking");
+    let out = crate::team::tool::delegate_async(
+        &state,
+        &lead,
+        &serde_json::json!({
+            "tasks": [{ "member": roles::DEFAULT_ID, "task": "读一下 README 并复述" }]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(
+        out["timed_out"], false,
+        "mock 成员会很快结束，不该报超时: {out}"
+    );
+    let tasks = out["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{out}");
+    let st = tasks[0]["status"].as_str().unwrap();
+    assert!(
+        matches!(st, "completed" | "failed" | "cancelled"),
+        "返回时必须已到终态，实际 {st}: {out}"
+    );
+    assert!(
+        tasks[0].get("tools").is_some(),
+        "结果必须带成员的工具流水字段（卡片第 3 层读它）: {out}"
+    );
+    let id = tasks[0]["id"].as_str().unwrap();
+    assert!(
+        state
+            .db
+            .get_team_task(id)
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_some(),
+        "随结果返回给模型的结论必须标已投递（否则下一轮会重复读到）"
+    );
+}
+
+/// 成员收尾时把**工具流水**落成快照：`finish_run` 把它的事件收敛成摘要之后，
+/// 「这个成员调了什么」仍然读得出来。
+///
+/// 为什么必须钉死：委派卡片的第 3 层与刷新后的回看都读这一列。没有它，用户只能在
+/// **成员正在跑**的那段时间里看到流水，刷新一次就永久丢失（事件已被回收，磁盘有界）。
+///
+/// 反向对照：把 `finalize_run` 里 `capture_member_tool_calls` 那一行删掉 →
+/// 本用例第二条断言红（`tools_json` 为空，`team_task_tools` 回落读事件得到空）。
+#[tokio::test]
+async fn 成员收尾把工具流水落成快照且清事件后仍可读() {
+    let (state, lead, _guard) = setup("tools-snapshot");
     let member = state.db.create_session("D:/ws").unwrap();
     state
         .db
         .set_session_team(&member.id, Some(&lead), Some(def::ORCHESTRATOR_ID))
         .unwrap();
+    let run = state.db.create_run(&member.id, "干活", None).unwrap();
     let t = state
         .db
         .create_team_task(&lead, roles::DEFAULT_ID, Some(&member.id), "做点事", None)
         .unwrap();
-    assert!(state.db.claim_team_task(&t.id, "run-y").unwrap());
-    assert!(state.db.complete_team_task(&t.id, "已经做完了").unwrap());
+    assert!(state.db.claim_team_task(&t.id, &run.id).unwrap());
+    state
+        .db
+        .append_run_event(
+            &run.id,
+            &serde_json::json!({
+                "type": "block_start",
+                "block_id": "run:r:tool:c1",
+                "block_type": "tool",
+                "status": "running",
+                "data": {
+                    "call_id": "c1",
+                    "tool": "read_file",
+                    "view": "read_file",
+                    "presentation": { "card": "read", "path": "src/a.ts" },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+    state
+        .db
+        .append_run_event(
+            &run.id,
+            &serde_json::json!({
+                "type": "block_done",
+                "block_id": "run:r:tool:c1",
+                "block_type": "tool",
+                "status": "done",
+                "data": { "call_id": "c1", "elapsed_ms": 3 },
+                "error": null,
+            })
+            .to_string(),
+        )
+        .unwrap();
 
-    let out = crate::team::tool::wait_async(
-        &state,
-        &lead,
-        false,
-        &serde_json::json!({ "timeout_secs": 5 }),
-        None,
-    )
-    .await;
-    assert_eq!(out["ok"], true, "{out}");
-    assert_eq!(out["timed_out"], false, "已有完成结论时不得报超时: {out}");
-    let tasks = out["tasks"].as_array().unwrap();
-    assert_eq!(tasks.len(), 1, "{out}");
-    assert_eq!(tasks[0]["id"], t.id.as_str());
+    crate::team::runtime::capture_member_tool_calls(&state, &run.id);
+    let snap = state.db.get_team_task(&t.id).unwrap().unwrap();
     assert!(
-        state
-            .db
-            .get_team_task(&t.id)
-            .unwrap()
-            .unwrap()
-            .delivered_at
-            .is_some(),
-        "返回给模型后必须标已投递"
+        snap.tools_json
+            .as_deref()
+            .is_some_and(|s| s.contains("src/a.ts")),
+        "收尾快照必须带上这次执行的工具流水: {:?}",
+        snap.tools_json
+    );
+
+    // 终态事务会把该 run 的重型事件收敛成一条摘要：快照必须仍在。
+    state.db.finish_run(&run.id, "done", None).unwrap();
+    let tools = state.db.team_task_tools(&snap).unwrap();
+    assert_eq!(tools.len(), 1, "清事件后仍必须能重建流水，实际 {tools:?}");
+    assert_eq!(tools[0].view, "read_file");
+    assert_eq!(tools[0].target, "src/a.ts");
+}
+
+/// 委派参数两种形态都要收：`tasks` 批量（并行派发）与单任务简写；批量超过上限拒绝。
+///
+/// 反向对照：把 `MAX_DELEGATE_BATCH` 判断删掉 → 「超额被拒」红；把单任务回落删掉 →
+/// 「简写可用」红（模型只派一件事时会得到「参数 member 必须是非空字符串」）。
+#[test]
+fn 委派参数支持批量与单任务简写() {
+    let batch = serde_json::json!({
+        "tasks": [
+            { "member": "worker", "task": "A", "scope": "s1" },
+            { "member": "task-acceptance", "task": "B" }
+        ]
+    });
+    let reqs = crate::team::tool::parse_delegate_reqs(&batch).unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].member, "worker");
+    assert_eq!(reqs[0].scope.as_deref(), Some("s1"));
+    assert_eq!(reqs[1].task, "B");
+    assert_eq!(reqs[1].scope, None);
+
+    let single = serde_json::json!({ "member": "worker", "task": "只有一件事" });
+    let reqs = crate::team::tool::parse_delegate_reqs(&single).unwrap();
+    assert_eq!(reqs.len(), 1, "单任务简写必须也能用");
+    assert_eq!(reqs[0].task, "只有一件事");
+
+    let too_many = serde_json::json!({
+        "tasks": (0..crate::team::tool::MAX_DELEGATE_BATCH + 1)
+            .map(|i| serde_json::json!({ "member": "worker", "task": format!("t{i}") }))
+            .collect::<Vec<_>>()
+    });
+    let err = crate::team::tool::parse_delegate_reqs(&too_many).expect_err("超额必须被拒");
+    assert!(err.contains("最多"), "{err}");
+
+    let empty = serde_json::json!({ "tasks": [] });
+    assert!(
+        crate::team::tool::parse_delegate_reqs(&empty).is_err(),
+        "空数组且没有单任务字段时必须报参数错误，而不是派一个空任务"
     );
 }
 

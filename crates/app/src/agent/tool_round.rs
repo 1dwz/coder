@@ -131,16 +131,13 @@ pub(super) async fn execute_tool_round(
         let canonical_name = canonical_tool_name(&tool_name);
         // 执行事实的「跑的是什么」必须在**工具执行之前**取出：`args` 随后被移动进工具。
         let exec_command = crate::verification::command_of(&args).map(str::to_string);
-        // **成员进度上报**：把「我现在在干什么」写成一句话，落 `team_tasks.progress`
-        // 并作为一条公开消息推进队长会话的流。
+        // **成员进度上报**：把「我现在在干什么」写成一句话，落 `team_tasks.progress`。
         //
-        // 为什么必须在这里做：队长在 `team_wait_tasks` 里阻塞时（默认 120s、上限 600s），
-        // 它自己的 run 没有任何事件可发，界面上就是一段纯空白——用户只能看到「运行中」。
-        // 而成员真正干活的全过程在**另一条会话**的 run 里，前端只订阅当前会话一条流，
-        // 结构上不可能看到。所以唯一的通路是把它搬进队长会话的上下文。
+        // 为什么必须在这里做：委派是一个**阻塞等待**（`team_delegate_task` 等这一批全部结束），
+        // 队长自己的 run 在这段时间里没有任何事件可发。名册条与任务面板据此显示
+        // 「这位成员在干什么、多久没动静」——那是模型上下文之外的读数，不占 token。
         //
-        // 只报工具名不报参数：参数里可能有整段文件内容或命令行，逐条外发只会把
-        // 队长上下文灌满，而用户要的是「它还活着、在干什么」。
+        // 只报工具名不报参数：参数里可能有整段文件内容或命令行，逐条外发会把这一列撑成日志。
         report_member_progress(state, sink, &tool_name);
         // **第二道保险**（判据与下发侧同一函数）：工作区目录不存在时，写类与执行类一律拒绝。
         // 受限工具本就不在下发的 `tools` 数组里，但模型仍可能幻觉出同名调用（或它的变形名，
@@ -274,15 +271,14 @@ pub(super) async fn execute_tool_round(
                             }
                         }
                     }
-                    // 团队工具：队长的委派 / 等待 / 查询 / 取消 / 名册，成员的 team_report。
-                    // 身份由**会话归属**判（`parent_session_id`），不由模型自报。
+                    // 团队工具：队长的委派（**派一批并阻塞等这批结束**）/ 查询 / 取消 / 名册，
+                    // 成员的 team_report。身份由**会话归属**判（`parent_session_id`），不由模型自报。
                     // 不进 `MUTATING_TOOLS`：它们改的是任务表与成员 run，不是工作区。
                     Some(name) if crate::team::tool::is_team_tool(name) => {
-                        if name == crate::team::tool::WAIT {
-                            Ok(crate::team::tool::wait_async(
+                        if name == crate::team::tool::DELEGATE {
+                            Ok(crate::team::tool::delegate_async(
                                 state,
                                 session_id,
-                                crate::team::runtime::is_member_session(&state.db, session_id),
                                 &args,
                                 Some(sink.cancel_receiver()),
                             )
@@ -426,24 +422,24 @@ fn finish_ok(
     result
 }
 
-/// 成员执行时的进度上报：写 `team_tasks.progress` + 推给队长会话的流。
+/// 成员执行时的进度上报：把「我正在执行 X」写成一句话落 `team_tasks.progress`。
 ///
-/// # 为什么需要它
+/// # 为什么只落库、不再注入对话流
 ///
-/// 队长在 `team_wait_tasks` 里阻塞时（默认 120s、上限 600s）自身没有任何事件可发；
-/// 成员真正干活的全过程在**另一条会话**的 run 里，而前端只订阅当前会话一条流
-/// （`state/live.ts` 的 `owner` 模型按会话隔离），结构上看不到。于是用户面对的是
-/// 一段纯空白——不知道成员是活着、卡住了，还是早就做完了在等超时。
+/// 旧实现还把这句话作为一条公开消息推进队长的 run（`kind = team_progress`）。那样做的
+/// 后果是**对话流被进度刷屏**：一轮实现动辄十几个工具，实测一次委派在界面上留下七八张
+/// `[团队进度]` 卡片，而里面没有一条是结论。现在委派是一段完整的等待（`team_delegate_task`
+/// 阻塞到这批结束），「在干什么」由委派卡片自己的三层展开回答：它读的是服务端投影的
+/// 工具流水，比一句话准，也不会在对话流里留垃圾。
 ///
-/// 这条通路把「在干什么」搬进队长会话的上下文：落库（`progress` 列，名册条据此显示）
-/// 与注入（`request_input`，队长本轮就能看到）。
+/// 这一列仍然有价值：名册条（`GET /api/sessions/:id/agents`）与任务面板据此显示
+/// 「多久没动静」，那是在**模型上下文之外**的读数，不占 token。
 ///
 /// # 三条边界
 ///
 /// - **只有成员子会话上报**：队长自己的工具轮不该把自己的工具名当成「成员进度」。
-/// - **只报工具名**：参数里可能是整段文件内容或命令行，逐条外发会把队长上下文灌满。
-/// - **每 3 秒最多一条**：一轮任务里一个工具轮可能跑好几条工具、几十个工具轮，
-///   不限频就是在给队长刷屏（每条都要进它的上下文，等于自己烧 token）。
+/// - **只报工具名**：参数里可能是整段文件内容或命令行，逐条外发会把这一列撑成日志。
+/// - **每 3 秒最多一条**：一轮任务几十个工具轮，不限频就是在给自己刷屏。
 fn report_member_progress(state: &crate::state::AppState, sink: &crate::runs::RunSink, tool: &str) {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -454,9 +450,11 @@ fn report_member_progress(state: &crate::state::AppState, sink: &crate::runs::Ru
     let Ok(Some(member)) = state.db.get_session(&member_session) else {
         return;
     };
-    let Some(leader) = member.parent_session_id.clone() else {
-        return; // 不是成员子会话：队长自己的工具轮不上报
-    };
+    // 不是成员子会话（`parent_session_id` 为空）就完全不上报：队长自己的工具轮
+    // 不该把自己的工具名当成「成员进度」。
+    if member.parent_session_id.is_none() {
+        return;
+    }
     // 只对「正在执行的任务」上报：任务已被回报/取消时，任务行不在活跃态，
     // 继续写进度会让界面显示「已完成但还在跑 cargo test」。
     let Ok(Some(task)) = state.db.team_task_of_run(sink.run_id()) else {
@@ -477,16 +475,5 @@ fn report_member_progress(state: &crate::state::AppState, sink: &crate::runs::Ru
     }
     if let Err(e) = state.db.set_team_task_progress(&task.id, &text) {
         tracing::warn!(task = %task.id, "写入成员进度失败: {e:#}");
-    }
-    // 注入走与结论同一条通路（`kind = team_progress`，前端据此区分「过程」与「结论」）。
-    if let Some(run_id) = state.runs.active_run_for_session(&leader) {
-        if let Err(e) = state.runs.request_input(
-            &run_id,
-            &format!("[团队进度] {text}"),
-            None,
-            Some("team_progress"),
-        ) {
-            tracing::debug!(run = %run_id, "推送成员进度失败（进度已落库，名册条仍可见）: {e:#}");
-        }
     }
 }

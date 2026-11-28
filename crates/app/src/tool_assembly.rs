@@ -42,7 +42,7 @@ pub fn apply_pipeline(defs: &mut Vec<common::ToolDef>, cwd: &str) {
 /// # 两类工具不受白名单约束
 ///
 /// - `finish_task`：裁掉它等于让这个角色永远无法交付——它会一直干下去；
-/// - 团队工具（`team_delegate_task` / `team_wait_tasks` / `team_report` …）：由**身份**
+/// - 团队工具（`team_delegate_task` / `team_get_task` / `team_report` …）：由**身份**
 ///   （队长 / 成员）决定，不由角色声明决定，两者是不同维度。
 ///
 /// 白名单只写工具名、不写通配：`tools: read_file, search_code` 就是这两个。写成通配

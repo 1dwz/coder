@@ -1,15 +1,23 @@
-//! 多角色团队：模型工具（队长的委派 / 等待 / 查询 / 取消 / 名册；成员的回报）。
+//! 多角色团队：模型工具（队长的委派 / 查询 / 取消 / 名册；成员的回报）。
 //!
 //! 工具名与语义复刻 open-vetta 的 `team_*`，裁到本仓需要的子集：
 //!
 //! | 工具 | 作用 | 谁能用 |
 //! |---|---|---|
-//! | `team_delegate_task` | 把一项有边界的目标交给某位成员，**立刻**返回任务 id | 仅队长 |
-//! | `team_wait_tasks` | 等最多 N 项任务出现状态变化，可设超时；超时 ≠ 失败 | 队长（成员也可查自己的） |
+//! | `team_delegate_task` | **一次派一或多个目标，并阻塞到这一批全部结束**，返回每位成员的结论与它调用过的工具 | 仅队长 |
 //! | `team_get_task` | 读某项任务的当前状态与已发布结果 | 全体 |
 //! | `team_cancel_task` | 取消派给他人的一项任务 | 仅队长 |
 //! | `team_list_members` | 读当前名册：职责、可用状态 | 全体 |
 //! | `team_report` | 成员发布结论；**只有它能让任务进入 completed** | 仅成员 |
+//!
+//! # 为什么没有 `team_wait_tasks`
+//!
+//! 老形状是「派发立刻返回 + 另调一个工具等」。代价有两个：模型每轮要自己维护
+//! 「我派了哪些、还差哪些」；**用户看到的是两张互不相干的卡片**——委派那张只有一行
+//! 「ok」，等待那张只有「已等 3s」。把等待并进委派之后，一次调用就是一段完整的工作：
+//! 派了什么、每个成员做到哪一步、结论是什么，全在同一张卡片的同一次展开里。
+//!
+//! 超时语义原样保留：**超时不是失败、不取消任何任务**，未完成的结论由下一轮或轮首注入补齐。
 //!
 //! # 谁能调哪个由**下发集合**决定，不由执行期拒绝决定
 //!
@@ -25,15 +33,25 @@ use super::def;
 use super::runtime::{self, is_member_session};
 
 pub const DELEGATE: &str = "team_delegate_task";
-pub const WAIT: &str = "team_wait_tasks";
 pub const GET_TASK: &str = "team_get_task";
 pub const CANCEL: &str = "team_cancel_task";
 pub const LIST_MEMBERS: &str = "team_list_members";
 pub const REPORT: &str = "team_report";
 
+/// 一次委派最多带几个任务。
+///
+/// 取 8：一支团队同时在飞的任务通常两三个，8 足够一次把一轮并行工作全派出去，
+/// 又不至于让一次工具结果（每项都带结论与工具流水）大到吞掉上下文。
+pub const MAX_DELEGATE_BATCH: usize = 8;
+
+/// 默认等待上限（秒）。超时**不是失败**：任务继续跑，未完成的结论下一轮补上。
+pub const DEFAULT_WAIT_SECS: u64 = 900;
+/// 等待上限的硬顶（秒）。
+pub const MAX_WAIT_SECS: u64 = 3600;
+
 /// 模型可能调到的全部团队工具名（含两边共用的）。
-pub fn all_tool_names() -> [&'static str; 6] {
-    [DELEGATE, WAIT, GET_TASK, CANCEL, LIST_MEMBERS, REPORT]
+pub fn all_tool_names() -> [&'static str; 5] {
+    [DELEGATE, GET_TASK, CANCEL, LIST_MEMBERS, REPORT]
 }
 
 /// 是不是团队工具（`agent` 工具轮据此分流）。
@@ -42,13 +60,13 @@ pub fn is_team_tool(name: &str) -> bool {
 }
 
 /// 队长工具名清单（装配 / 分发 / 测试共用）。
-pub fn leader_tool_names() -> [&'static str; 5] {
-    [DELEGATE, WAIT, GET_TASK, CANCEL, LIST_MEMBERS]
+pub fn leader_tool_names() -> [&'static str; 4] {
+    [DELEGATE, GET_TASK, CANCEL, LIST_MEMBERS]
 }
 
 /// 成员工具名清单。
-pub fn member_tool_names() -> [&'static str; 4] {
-    [WAIT, GET_TASK, LIST_MEMBERS, REPORT]
+pub fn member_tool_names() -> [&'static str; 3] {
+    [GET_TASK, LIST_MEMBERS, REPORT]
 }
 
 fn def_(
@@ -69,26 +87,30 @@ fn def_(
     }
 }
 
-/// 队长的五个工具定义。
+/// 队长的四个工具定义。
 pub fn leader_tool_defs() -> Vec<common::ToolDef> {
     vec![
         def_(
             DELEGATE,
-            "Delegate a bounded task to a team member by id. Returns a task id immediately (asynchronous): the member works in its own session in parallel. Task text must be self-contained (goal, acceptance criteria, relevant files) — the member cannot see this conversation. Delegate independent tasks in one turn, then use team_wait_tasks.\n\n`scope` names the deliverable this task belongs to (e.g. \"login-fix\"). Every task for the SAME deliverable must reuse the SAME scope: acceptance failures are counted per scope with a hard cap, so a re-assignment after a failed review belongs to the same scope. Omit it for one-off tasks (each task then has its own independent budget).",
+            "Delegate one or more bounded tasks to team members, then WAIT until every task in this call has finished. Members work in their own sessions **in parallel**, so put independent work in the same call (up to 8 tasks) instead of calling this repeatedly. The result carries, per task: status, the member's published conclusion, and the tools that member actually ran (path/command + success).\n\nTask text must be self-contained (goal, acceptance criteria, relevant files) — the member cannot see this conversation.\n\n`scope` names the deliverable a task belongs to (e.g. \"login-fix\"). Every task for the SAME deliverable must reuse the SAME scope: acceptance failures are counted per scope with a hard cap, so a re-assignment after a failed review belongs to the same scope. Omit it for one-off tasks.\n\nWaiting is bounded (`wait_secs`, default 900). `timed_out: true` is NOT a failure and nothing was cancelled: the members are still working and their conclusions arrive as public messages (next turn, or at the start of your next message).",
             json!({
-                "member": {"type": "string", "description": "Member id from team_list_members."},
-                "task": {"type": "string", "description": "Self-contained task: goal, acceptance criteria, relevant files."},
-                "scope": {"type": "string", "description": "Name of the deliverable this task belongs to. Reuse the same name when reassigning work for the same deliverable after a failed review; omit for one-off tasks."}
-            }),
-            &["member", "task"],
-        ),
-        def_(
-            WAIT,
-            "Wait for up to `limit` team tasks to change status, with a bounded timeout. A timeout is NOT a failure and does NOT cancel anything: tasks keep running and their results will arrive as public messages. Only tasks that changed since the call are returned.",
-            json!({
-                "task_ids": {"type": "array", "items": {"type": "string"}, "description": "Restrict to these task ids; omit for all tasks of this team."},
-                "timeout_secs": {"type": "integer", "description": "Max seconds to wait (default 120, max 600)."},
-                "limit": {"type": "integer", "description": "Max tasks to return (default 8)."}
+                "tasks": {
+                    "type": "array",
+                    "description": "Tasks to delegate in this call (1-8). They run in parallel.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "member": {"type": "string", "description": "Member id from team_list_members."},
+                            "task": {"type": "string", "description": "Self-contained task: goal, acceptance criteria, relevant files."},
+                            "scope": {"type": "string", "description": "Deliverable name; reuse it when reassigning the same deliverable after a failed review."}
+                        },
+                        "required": ["member", "task"]
+                    }
+                },
+                "wait_secs": {"type": "integer", "description": "Max seconds to wait for this batch (default 900, max 3600). A timeout is not a failure."},
+                "member": {"type": "string", "description": "Shorthand for a single-task call: member id (use `tasks` to delegate more than one)."},
+                "task": {"type": "string", "description": "Shorthand for a single-task call: the task text."},
+                "scope": {"type": "string", "description": "Shorthand for a single-task call: deliverable name."}
             }),
             &[],
         ),
@@ -150,10 +172,15 @@ pub fn execute(
         .to_string();
     }
     let out = match name {
-        DELEGATE if !member => delegate(state, session_id, args),
+        // 委派必须走异步通道：它派完一批之后**阻塞等待**这些任务结束（见 [`delegate_async`]）。
+        // 同步表里给一条明确的错误，而不是在这里假装派完就返回——那会让模型以为
+        // 「已经拿到结果」，而实际上一个成员都还没开始。
+        DELEGATE if !member => json!({
+            "ok": false,
+            "error": "team_delegate_task 必须经异步通道执行（它派完会等待这批任务结束）"
+        }),
         CANCEL if !member => cancel(state, session_id, args),
         REPORT if member => report(state, session_id, args),
-        WAIT => json!({"ok": false, "error": "team_wait_tasks 必须经 wait_async 执行"}),
         GET_TASK => get_task(state, session_id, args),
         LIST_MEMBERS => list_members(state, session_id, member),
         _ => json!({"ok": false, "error": format!("未知团队工具: {name}")}),
@@ -195,50 +222,275 @@ fn task_json(t: &crate::db::TeamTask) -> serde_json::Value {
     })
 }
 
-fn delegate(state: &SharedState, session_id: &str, args: &serde_json::Value) -> serde_json::Value {
-    let member = match str_arg(args, "member") {
-        Ok(m) => m.to_string(),
-        Err(e) => return json!({"ok": false, "error": e}),
+/// 一项目标（`tasks` 数组的一项，或单任务模式的简写）。
+#[derive(Debug)]
+pub(crate) struct DelegateReq {
+    pub(crate) member: String,
+    pub(crate) task: String,
+    pub(crate) scope: Option<String>,
+}
+
+/// 解析委派参数：`tasks` 数组优先，其次单任务简写（`member` + `task`）。
+///
+/// 两种形态都收：`tasks` 是一次派多个的正路（同一调用内并行、一次等完），
+/// 单任务简写保留是为了让模型在「只派一件事」时不至于因为少写一层数组就失败。
+pub(crate) fn parse_delegate_reqs(args: &serde_json::Value) -> Result<Vec<DelegateReq>, String> {
+    let scope_of = |v: &serde_json::Value| {
+        v.get("scope")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     };
-    let task = match str_arg(args, "task") {
-        Ok(t) => t.to_string(),
-        Err(e) => return json!({"ok": false, "error": e}),
-    };
-    // `scope` 可选：缺省 = 这张任务独立成链、不与别人共享返工预算。
-    let scope = args
-        .get("scope")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some((team_id, _)) = team_of(state, session_id) else {
-        return json!({"ok": false, "error": "本会话没有绑定团队；用 team_list_members 确认"});
-    };
-    match runtime::delegate(state, session_id, &team_id, &member, &task, scope) {
-        Ok(t) => json!({
-            "ok": true,
-            "task_id": t.id,
-            "status": t.status,
-            "member": t.member_id,
-            "scope": t.scope_id,
-            "note": "已受理，成员正在并行执行；用 team_wait_tasks 等结果，或先派下一项。"
-        }),
-        Err(e) => {
-            let msg = format!("{e:#}");
-            let full = e.chain().any(|c| c.is::<crate::db::TeamTaskFull>());
-            // 返工预算用尽必须与「任务满了」「参数错了」区分开：它是**按规则拒绝**，
-            // 模型该据此向用户交付阻塞，而不是换个措辞重试。
-            let exhausted = e
-                .chain()
-                .find_map(|c| c.downcast_ref::<runtime::AcceptanceExhausted>());
-            let mut out = json!({"ok": false, "error": msg, "task_limit_reached": full});
-            if let Some(x) = exhausted {
-                out["acceptance_exhausted"] = json!(true);
-                out["scope"] = json!(x.scope);
-                out["rounds"] = json!(x.rounds);
-            }
-            out
+    let mut out: Vec<DelegateReq> = Vec::new();
+    if let Some(items) = args.get("tasks").and_then(|v| v.as_array()) {
+        for (i, item) in items.iter().enumerate() {
+            let member = item
+                .get("member")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("tasks[{i}].member 必须是非空字符串"))?;
+            let task = item
+                .get("task")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("tasks[{i}].task 必须是非空字符串"))?;
+            out.push(DelegateReq {
+                member: member.to_string(),
+                task: task.to_string(),
+                scope: scope_of(item),
+            });
         }
     }
+    if out.is_empty() {
+        // 单任务简写
+        let member = str_arg(args, "member")?;
+        let task = str_arg(args, "task")?;
+        out.push(DelegateReq {
+            member: member.to_string(),
+            task: task.to_string(),
+            scope: scope_of(args),
+        });
+    }
+    if out.len() > MAX_DELEGATE_BATCH {
+        return Err(format!(
+            "一次最多派 {MAX_DELEGATE_BATCH} 个任务（本次 {} 个）；多出来的请下一轮再派",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// 把一条任务的执行读数带进结果：状态、结论、它这次调用过哪些工具。
+///
+/// `tools` 是**服务端读时投影**（`Db::team_task_tools`：收尾快照优先、运行中读事件日志），
+/// 不是模型自报——卡片三层展开的第 3 层就是它。
+fn task_result_json(state: &SharedState, t: &crate::db::TeamTask) -> serde_json::Value {
+    let tools = match state.db.team_task_tools(t) {
+        Ok(v) => v,
+        Err(e) => {
+            // 读不出来如实降级：面板少一段流水，但**不能**谎称「它没调过工具」。
+            tracing::warn!(task = %t.id, "读取成员工具流水失败（结果里按空给出）: {e:#}");
+            Vec::new()
+        }
+    };
+    json!({
+        "id": t.id,
+        "member": t.member_id,
+        "status": t.status,
+        "task": t.task,
+        "result": t.result,
+        "error": t.error,
+        "tools": tools,
+        "created_at": t.created_at,
+        "updated_at": t.updated_at,
+    })
+}
+
+/// `team_delegate_task`：**派一批 + 阻塞等这批全部结束**。
+///
+/// # 一次调用就是一段完整工作
+///
+/// 派出去的任务在**不同成员的会话里并行执行**（同一成员按车道排队）。派完之后这里等
+/// 它们全部进入终态（completed / failed / cancelled），再一次性把结果交回去：
+/// 每个成员的状态、已发布的结论、以及它这次**实际调用过的工具**。
+///
+/// # 三条边界
+///
+/// - **超时不是失败**：`timed_out: true` 表示这批没在时限内结束，任务继续跑、
+///   不取消任何东西；未完成的结论由下一轮或轮首注入补齐（`delivered_at IS NULL`）。
+/// - **可被打断**：与取消信号竞速，用户点停止时立刻返回（`cancelled: true`），
+///   任务本身不受影响。
+/// - **窗口内不重复投递结论**：等待期间登记 `runtime::register_wait`，`deliver_report`
+///   见到它就只落库不注入——结论会作为本工具的结果送达，同一事实不该有两条通路。
+pub async fn delegate_async(
+    state: &SharedState,
+    session_id: &str,
+    args: &serde_json::Value,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> serde_json::Value {
+    // 身份兜底：本函数被 `agent` 的工具轮直接调用，绕过了 `execute` 的那道检查。
+    // 成员再派任务会造出「成员指挥成员」的链，而那套子会话的工具集里根本没有这个工具。
+    if is_member_session(&state.db, session_id) {
+        return json!({ "ok": false, "error": "team_delegate_task 只有编排者可用" });
+    }
+    let reqs = match parse_delegate_reqs(args) {
+        Ok(v) => v,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let Some((team_id, _)) = team_of(state, session_id) else {
+        return json!({ "ok": false, "error": "本会话没有绑定团队；用 team_list_members 确认" });
+    };
+    let wait_secs = args
+        .get("wait_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_WAIT_SECS)
+        .clamp(1, MAX_WAIT_SECS);
+
+    // ① 逐个派发。个别失败不推倒整批：把失败项如实列在 `rejected` 里，
+    //    成功的那些仍然并行跑——「一个成员忙/额度满」不该废掉另外三个人的工作。
+    let mut ids: Vec<String> = Vec::new();
+    let mut rejected: Vec<serde_json::Value> = Vec::new();
+    for req in &reqs {
+        match runtime::delegate(
+            state,
+            session_id,
+            &team_id,
+            &req.member,
+            &req.task,
+            req.scope.as_deref(),
+        ) {
+            Ok(t) => ids.push(t.id),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let full = e.chain().any(|c| c.is::<crate::db::TeamTaskFull>());
+                // 返工预算用尽必须与「任务满了」「参数错了」区分开：它是**按规则拒绝**，
+                // 模型该据此向用户交付阻塞，而不是换个措辞重试。
+                let exhausted = e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<runtime::AcceptanceExhausted>());
+                let mut item = json!({
+                    "ok": false, "member": req.member, "error": msg, "task_limit_reached": full,
+                });
+                if let Some(x) = exhausted {
+                    item["acceptance_exhausted"] = json!(true);
+                    item["scope"] = json!(x.scope);
+                    item["rounds"] = json!(x.rounds);
+                }
+                rejected.push(item);
+            }
+        }
+    }
+    if ids.is_empty() {
+        let first_error = rejected
+            .first()
+            .and_then(|v| v.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("没有任务被派出")
+            .to_string();
+        let mut out = json!({
+            "ok": false, "error": first_error, "rejected": rejected,
+            "note": "一个任务都没派出去；先按上面的原因修正，再重派。",
+        });
+        if let Some(x) = rejected
+            .iter()
+            .find(|v| v.get("acceptance_exhausted") == Some(&json!(true)))
+        {
+            out["acceptance_exhausted"] = json!(true);
+            out["scope"] = x["scope"].clone();
+            out["rounds"] = x["rounds"].clone();
+        }
+        return out;
+    }
+
+    // ② 等这批全部终态。**登记等待**：这期间成员结论不注入对话流（见 `register_wait`）。
+    let _wait = state
+        .runs
+        .active_run_for_session(session_id)
+        .map(|rid| runtime::register_wait(&rid));
+    let started = tokio::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(wait_secs);
+    let mut cancelled = false;
+    loop {
+        let tasks = match state.db.list_team_tasks(session_id) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(leader = %session_id, "读取团队任务失败（继续等待）: {e:#}");
+                Vec::new()
+            }
+        };
+        let pending = tasks
+            .iter()
+            .filter(|t| ids.iter().any(|id| id == &t.id))
+            .filter(|t| matches!(t.status.as_str(), "queued" | "running"))
+            .count();
+        if pending == 0 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        // 与取消信号竞速；无 run 上下文（测试）时只睡眠。
+        let sleep = tokio::time::sleep(std::time::Duration::from_millis(400));
+        if let Some(rx) = cancel.as_ref() {
+            let mut rx = rx.clone();
+            tokio::select! {
+                biased;
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                _ = sleep => {}
+            }
+        } else {
+            sleep.await;
+        }
+    }
+    let elapsed_secs = started.elapsed().as_secs();
+
+    // ③ 收尾读数：按派发顺序给每一项（顺序稳定，模型与卡片都按同一顺序读）。
+    let all = state.db.list_team_tasks(session_id).unwrap_or_default();
+    let mut out_tasks: Vec<serde_json::Value> = Vec::new();
+    let mut pending = 0usize;
+    let mut delivered: Vec<String> = Vec::new();
+    for id in &ids {
+        let Some(t) = all.iter().find(|t| &t.id == id) else {
+            continue;
+        };
+        if matches!(t.status.as_str(), "queued" | "running") {
+            pending += 1;
+        } else {
+            // 已经在本结果里交出去的结论，不必再在下一轮重复注入。
+            delivered.push(t.id.clone());
+        }
+        out_tasks.push(task_result_json(state, t));
+    }
+    if !delivered.is_empty() {
+        if let Err(e) = state.db.mark_team_reports_delivered(&delivered) {
+            tracing::warn!("标记成员结论已投递失败（下轮会重复读到）: {e:#}");
+        }
+    }
+    let timed_out = pending > 0 && !cancelled;
+    json!({
+        "ok": true,
+        "cancelled": cancelled,
+        "timed_out": timed_out,
+        "elapsed_secs": elapsed_secs,
+        "pending": pending,
+        "tasks": out_tasks,
+        "rejected": rejected,
+        "note": if cancelled {
+            "等待被停止；已派出的任务未受影响，会继续跑到结束。"
+        } else if timed_out {
+            "这批没在时限内全部结束。这不是失败、也没有取消任何任务；仍在执行的成员会继续工作，它们的结论会作为公开消息送到下一轮。"
+        } else {
+            "这一批全部结束。"
+        },
+    })
 }
 
 fn cancel(state: &SharedState, session_id: &str, args: &serde_json::Value) -> serde_json::Value {
@@ -375,170 +627,7 @@ fn list_members(state: &SharedState, session_id: &str, member: bool) -> serde_js
     json!({"ok": true, "team": team_id, "members": members})
 }
 
-/// 有界等待：轮询任务状态，直到有变化 / 超时 / 取消。**超时不是失败**。
-///
-/// 用 `tokio::select!` 与取消信号竞速：用户点停止时立刻返回，不空等到超时。
-///
-/// # 两种「有新东西」必须都返回
-///
-/// 1. **相对调用时刻发生了变化**的任务（`before` 快照比对）；
-/// 2. **还没被任何一轮读到的终态结论**（`delivered_at IS NULL`）。
-///
-/// 第 2 条是「队长本轮结束时到达的结论永久丢失」的修法核心：推送路径只对活跃 run 生效，
-/// 队长不在活跃 run 里时结论只落库；若本工具只报「相对调用时刻变了」，那条早已完成的
-/// 结论在快照里不算变化，于是它等满超时返回「这段时间内没有新变化」，
-/// 模型据此判断「成员还没做完」，用户那边也永远看不到结果。
-///
-/// 返回里的 `elapsed_secs` / `pending` 让「等待本身」可见：调用方（前端工具行）
-/// 能显示「已等 N 秒、仍有 M 项在执行」，而不是一段纯空白。
-pub async fn wait_async(
-    state: &SharedState,
-    session_id: &str,
-    member: bool,
-    args: &serde_json::Value,
-    cancel: Option<tokio::sync::watch::Receiver<bool>>,
-) -> serde_json::Value {
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(120)
-        .clamp(1, 600);
-    let limit = args
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(8)
-        .clamp(1, 50) as usize;
-    let only: Option<Vec<String>> = args.get("task_ids").and_then(|v| v.as_array()).map(|a| {
-        a.iter()
-            .filter_map(|x| x.as_str().map(str::to_string))
-            .collect()
-    });
-    let leader = match leader_session_of(state, session_id) {
-        Some(l) => l,
-        None => return json!({"ok": false, "error": "找不到队长会话"}),
-    };
-    let mine = |t: &crate::db::TeamTask| {
-        only.as_ref().is_none_or(|o| o.contains(&t.id))
-            && (!member || t.member_session_id.as_deref() == Some(session_id))
-    };
-    let snapshot = || -> Vec<crate::db::TeamTask> {
-        state
-            .db
-            .list_team_tasks(&leader)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(mine)
-            .collect()
-    };
-    // 未读的终态结论：与快照比对**并行**取（它们不算「变化」，必须单独判）。
-    let undelivered = || -> Vec<crate::db::TeamTask> {
-        state
-            .db
-            .undelivered_team_reports(&leader)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(mine)
-            .collect()
-    };
-    let before: std::collections::BTreeMap<String, (String, Option<String>)> = snapshot()
-        .into_iter()
-        .map(|t| (t.id.clone(), (t.status.clone(), t.result.clone())))
-        .collect();
-    let started = tokio::time::Instant::now();
-    let deadline = started + std::time::Duration::from_secs(timeout_secs);
-    let mut cancelled = false;
-    let mut changed: Vec<crate::db::TeamTask>;
-    let mut fresh: Vec<crate::db::TeamTask>;
-    loop {
-        changed = snapshot()
-            .into_iter()
-            .filter(|t| {
-                before
-                    .get(&t.id)
-                    .is_none_or(|b| b != &(t.status.clone(), t.result.clone()))
-            })
-            .collect();
-        fresh = undelivered();
-        if !changed.is_empty() || !fresh.is_empty() {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            changed.clear();
-            fresh.clear();
-            break;
-        }
-        // 与取消信号竞速；无 run 上下文（测试）时只睡眠。
-        let sleep = tokio::time::sleep(std::time::Duration::from_millis(400));
-        if let Some(rx) = cancel.as_ref() {
-            let mut rx = rx.clone();
-            tokio::select! {
-                biased;
-                _ = rx.changed() => {
-                    if *rx.borrow() {
-                        cancelled = true;
-                        changed = Vec::new();
-                        fresh = Vec::new();
-                        break;
-                    }
-                }
-                _ = sleep => {}
-            }
-        } else {
-            sleep.await;
-        }
-    }
-    let elapsed_secs = started.elapsed().as_secs();
-    if cancelled {
-        return json!({
-            "ok": true,
-            "cancelled": true,
-            "tasks": [],
-            "elapsed_secs": elapsed_secs,
-            "note": "等待被停止；任务未受影响",
-        });
-    }
-    // 合并：未投递的终态结论排在前（它们本来就是「你已经错过的东西」）。
-    let mut merged: Vec<crate::db::TeamTask> = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for t in fresh.into_iter().chain(changed) {
-        if seen.insert(t.id.clone()) {
-            merged.push(t);
-        }
-    }
-    let has_news = !merged.is_empty();
-    let tasks: Vec<serde_json::Value> = merged.iter().take(limit).map(task_json).collect();
-    // 读过的才标已投递：只标真正返回给模型的那些（被 limit 截掉的留到下次）。
-    let delivered_ids: Vec<String> = merged
-        .iter()
-        .take(limit)
-        .filter(|t| matches!(t.status.as_str(), "completed" | "failed" | "cancelled"))
-        .map(|t| t.id.clone())
-        .collect();
-    if !delivered_ids.is_empty() {
-        if let Err(e) = state.db.mark_team_reports_delivered(&delivered_ids) {
-            tracing::warn!("标记成员结论已投递失败（下次会重复读到）: {e:#}");
-        }
-    }
-    // 「仍在执行」的条数：给「等待中还有什么在跑」一个可读读数。
-    let pending = snapshot()
-        .into_iter()
-        .filter(|t| matches!(t.status.as_str(), "queued" | "running"))
-        .count();
-    json!({
-        "ok": true,
-        "timed_out": !has_news,
-        "tasks": tasks,
-        "pending": pending,
-        "elapsed_secs": elapsed_secs,
-        "note": if has_news {
-            ""
-        } else {
-            "这段时间内没有新变化。这不是失败，也没有取消任何任务；成员仍在执行。"
-        },
-    })
-}
-
-/// 按会话归属把团队工具追加进下发集合：队长 5 个、成员 4 个、非团队会话 0 个。
+/// 按会话归属把团队工具追加进下发集合：队长 4 个、成员 3 个、非团队会话 0 个。
 ///
 /// 与 `tool_assembly::append_goal_defs` 同一形态：先去重（MCP / 插件可能恰好注册了同名工具，
 /// 上游对重名以 400 拒收）。
@@ -562,7 +651,7 @@ pub fn append_team_defs(
     let all = leader_tool_defs();
     let add: Vec<common::ToolDef> = if member {
         all.into_iter()
-            .filter(|d| matches!(d.name.as_str(), WAIT | GET_TASK | LIST_MEMBERS))
+            .filter(|d| matches!(d.name.as_str(), GET_TASK | LIST_MEMBERS))
             .chain(std::iter::once(report_tool_def()))
             .collect()
     } else {

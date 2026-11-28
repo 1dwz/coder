@@ -123,7 +123,6 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         // 模型一调却报不存在（2026-11-28 真机实测：Orchestrator 六次调用全部失败，
         // 只能自己实现，委派与独立验收整条链失效）。护栏：`条件性追加的内置工具都能被容错表认出来`。
         "team_delegate_task" => Some(crate::team::tool::DELEGATE),
-        "team_wait_tasks" => Some(crate::team::tool::WAIT),
         "team_get_task" => Some(crate::team::tool::GET_TASK),
         "team_cancel_task" => Some(crate::team::tool::CANCEL),
         "team_list_members" => Some(crate::team::tool::LIST_MEMBERS),

@@ -124,6 +124,7 @@ fn v9_multi_agent(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///   - `delivered_at`：队长已消费这条结论的时刻。`NULL` = 还没被任何一轮读到。
 ///     「队长本轮结束时到达的成员结论永久丢失」的修法就落在这列上：
 ///     `team_wait_tasks` 与轮首注入都以「未投递」为判据，而不是靠「相对调用时刻变了」。
+///     （`team_wait_tasks` 已在 v13 并入 `team_delegate_task` 的阻塞等待；判据不变。）
 ///   - `progress` / `progress_at`：成员最近一条进度摘要与写入时刻。
 ///     名册条据此显示「在干什么、多久没动静」，而不是只有 `running` 三个字。
 ///
@@ -163,7 +164,7 @@ fn v11_file_edit_stats(tx: &Transaction<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// v11 → v12：交付验证的机械判据 + 任务显式认领 + 返工按 scope 计数（**当前链尾，索引都在这里**）。
+/// v11 → v12：交付验证的机械判据 + 任务显式认领 + 返工按 scope 计数。
 ///
 /// - `team_tasks` 追加两列（可空、常量默认 → 不随行数增长）：
 ///   - `claimed_at`：这条任务被哪个执行认领的时刻。`NULL` = 还在队列里。认领与
@@ -172,7 +173,9 @@ fn v11_file_edit_stats(tx: &Transaction<'_>) -> anyhow::Result<()> {
 /// - 新表 `run_execs`：本 run 里**成功执行过**的执行类工具调用。`finish_task` 的验证门禁
 ///   据此判「改了代码到底跑没跑过」——在此之前那句话只写在提示词里。
 /// - 新表 `acceptance_rounds`：按 scope 的返工轮次，只增不减（非重置预算）。
-/// - 两个索引与补建 v11 的 `idx_file_edits_session`（链尾是索引唯一的家，门禁 `indexLast`）。
+///
+/// **索引不在这里**：它们随链尾前移到了 `v13_member_tool_calls`（`indexLast` 门禁要求
+/// `CREATE INDEX` 只出现在链的最后一步，接新链尾时必须把旧链尾的索引整段搬过去）。
 fn v12_exec_gate_and_claim(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "team_tasks", "claimed_at", "TEXT")?;
     add_column_if_missing(tx, "team_tasks", "scope_id", "TEXT")?;
@@ -190,8 +193,23 @@ fn v12_exec_gate_and_claim(tx: &Transaction<'_>) -> anyhow::Result<()> {
              team_session_id TEXT NOT NULL,
              rounds INTEGER NOT NULL DEFAULT 0,
              updated_at TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
+         );",
+    )?;
+    Ok(())
+}
+
+/// v12 → v13：成员执行的工具流水（**当前链尾，索引都在这里**）。
+///
+/// - `team_tasks` 追加 `tools_json`（可空、常量默认 → 不随行数增长）：成员 run 收尾时把
+///   「这次执行调用过哪些工具」写一次。它必须落在这个时刻，因为紧接着 `finish_run` 会把
+///   该 run 的 `run_events`（含工具块事件）收敛成一条摘要——之后再没有任何地方能重建
+///   「成员到底动了什么」。委派卡片与刷新后的回看都读这一列。
+/// - 索引从 v12 整段搬来（全部 `IF NOT EXISTS`）：老库升上来时自然补齐，新库由
+///   `create_indexes` 建好，这里只是让「索引只在链尾」这条判据继续成立。
+fn v13_member_tool_calls(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    add_column_if_missing(tx, "team_tasks", "tools_json", "TEXT")?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
          CREATE INDEX IF NOT EXISTS idx_acceptance_team ON acceptance_rounds(team_session_id, updated_at);
          CREATE INDEX IF NOT EXISTS idx_file_edits_session ON run_file_edits(session_id, created_at);
          CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
@@ -222,6 +240,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         from: 11,
         why: "team_tasks 加 claimed_at / scope_id；新增 run_execs（验证门禁）与 acceptance_rounds（返工预算）",
         apply: v12_exec_gate_and_claim,
+    },
+    Migration {
+        from: 12,
+        why: "team_tasks 加 tools_json（成员执行的工具流水）；索引随链尾前移",
+        apply: v13_member_tool_calls,
     },
 ];
 

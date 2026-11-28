@@ -70,6 +70,7 @@ pub struct TeamTask {
     /// `request_input`（只对活跃 run 生效），队长不活跃时结论只落库、这列保持 `NULL`；
     /// 下一轮的 `team_wait_tasks` 与轮首注入都以「未投递」为判据，而不是靠
     /// 「相对调用时刻变了」——已完成的结论在快照里不算变化。
+    /// （`team_wait_tasks` 已并入 `team_delegate_task` 的阻塞等待；这列的语义不变。）
     pub delivered_at: Option<String>,
     /// 成员最近一条进度摘要（`None` = 还没报过进度）。
     pub progress: Option<String>,
@@ -86,11 +87,16 @@ pub struct TeamTask {
     /// 验收不通过的轮次记在这个键上：**一个目标一份预算**，不同目标互不资助、
     /// 已用轮次不因某次通过而回滚（见 `crate::db::Db::bump_acceptance_rounds`）。
     pub scope_id: Option<String>,
+    /// 成员这次执行调用过的工具（v13，JSON 数组，元素见 [`ToolCallBrief`]）。
+    ///
+    /// 落库时刻是**成员 run 收尾**：再晚一步，`finish_run` 就把这批 `run_events`
+    /// 收敛成一条摘要，谁也重建不出「它到底动了什么」。读取走 [`Db::team_task_tools`]。
+    pub tools_json: Option<String>,
 }
 
 const TEAM_TASK_COLUMNS: &str = "id, team_session_id, member_id, member_session_id, task, status, \
                                   result, error, run_id, created_at, updated_at, \
-                                  delivered_at, progress, progress_at, claimed_at, scope_id";
+                                  delivered_at, progress, progress_at, claimed_at, scope_id, tools_json";
 
 fn row_to_team_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTask> {
     Ok(TeamTask {
@@ -110,6 +116,7 @@ fn row_to_team_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTask> {
         progress_at: r.get(13)?,
         claimed_at: r.get(14)?,
         scope_id: r.get(15)?,
+        tools_json: r.get(16)?,
     })
 }
 
@@ -166,6 +173,7 @@ impl Db {
             progress_at: None,
             claimed_at: None,
             scope_id: scope_id.map(str::to_string),
+            tools_json: None,
         })
     }
 
@@ -249,6 +257,21 @@ impl Db {
         Ok(rows.next().transpose()?)
     }
 
+    /// 某次执行（`runs.id`）承接的任务，**不限状态**。
+    ///
+    /// 收尾快照（`runtime::capture_member_tool_calls`）专用：成员正常回报时任务已经是
+    /// `completed`，而 [`Db::team_task_of_run`] 只看活跃任务——用它会让最常见的成功路径
+    /// 拿不到工具流水。其余判据（收尾归属）仍然只认活跃态的版本。
+    pub fn team_task_of_run_any(&self, run_id: &str) -> anyhow::Result<Option<TeamTask>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TEAM_TASK_COLUMNS} FROM team_tasks WHERE run_id=?1 \
+             ORDER BY created_at DESC LIMIT 1"
+        ))?;
+        let mut rows = stmt.query_map([run_id], row_to_team_task)?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// 记一条成员进度（一句话），供名册条与任务面板显示「在干什么、多久没动静」。
     ///
     /// 只对活跃任务生效：终态任务上再写进度会让界面显示「已完成但还在跑 cargo test」。
@@ -267,12 +290,52 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// 落一份「成员这次执行调用过哪些工具」的快照（成员 run 收尾、清事件之前）。
+    ///
+    /// 只对**仍在活跃**的任务写：终态任务再被写一次会让刷新后的回看显示「已完成但流水变了」。
+    /// 写失败由调用方告警——它只影响面板的一段读数，不该拦住收尾（结论与状态才是主事实）。
+    pub fn set_team_task_tools(&self, id: &str, tools_json: &str) -> anyhow::Result<bool> {
+        let ts = crate::clock::now_rfc3339();
+        let n = self.lock()?.execute(
+            "UPDATE team_tasks SET tools_json=?2, updated_at=?3 \
+             WHERE id=?1 AND status IN ('queued','running')",
+            rusqlite::params![id, tools_json, ts],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 某条任务的工具流水（`tools_json` 优先，其次读该 run 的事件日志）。
+    ///
+    /// 两条来源是**同一个投影**的两个时刻：
+    /// - 任务还在跑 → `run_events` 里有工具块事件，读时投影最即时；
+    /// - 任务已收尾 → 那批事件已被 `finish_run` 收敛，只剩收尾时落的 `tools_json`。
+    ///
+    /// 调用方不需要知道当下是哪种（面板与委派结果都只关心「它调了什么」），
+    /// 判据只在这一处。
+    pub fn team_task_tools(
+        &self,
+        task: &TeamTask,
+    ) -> anyhow::Result<Vec<super::runs::ToolCallBrief>> {
+        if let Some(raw) = task.tools_json.as_deref().filter(|s| !s.trim().is_empty()) {
+            // 坏形状按空处理并告警：一份读不懂的快照不该让整块面板读不出来。
+            match serde_json::from_str::<Vec<super::runs::ToolCallBrief>>(raw) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    tracing::warn!(task = %task.id, "读取任务工具流水失败（按空处理）: {e:#}")
+                }
+            }
+        }
+        match task.run_id.as_deref() {
+            Some(rid) => self.recent_tool_calls(rid),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// 该队长会话里**还没被读过**的终态结论（`delivered_at IS NULL`），按创建顺序。
     ///
     /// 这就是「队长本轮结束时到达的成员结论」的拉取入口。旧实现只有推（`request_input`
-    /// 到活跃 run），队长那一刻不在活跃 run 里结论就再也不会被任何人读到：下一轮
-    /// `team_wait_tasks` 的快照基线取**调用时**的状态，已完成的结论不算「变化」，
-    /// 于是它等满超时返回「这段时间内没有新变化」。
+    /// 到活跃 run），队长那一刻不在活跃 run 里结论就再也不会被任何人读到：下一次委派只带
+    /// 它自己那一批任务，很早以前完成的那条没有任何一处会再提到它。
     pub fn undelivered_team_reports(&self, team_session_id: &str) -> anyhow::Result<Vec<TeamTask>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&format!(

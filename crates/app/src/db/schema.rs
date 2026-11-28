@@ -197,7 +197,11 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             progress TEXT,
             progress_at TEXT,
             claimed_at TEXT,
-            scope_id TEXT
+            scope_id TEXT,
+            -- tools_json：成员这次执行调用过的工具（JSON 数组，v13）。**成员 run 收尾时落一次**：
+            -- 那一刻 run_events 即将被收敛成一条摘要，之后再没人能重建「它到底动了什么」。
+            -- 只带工具名 / 目标 / 成败 / 耗时，不带参数与结果正文（面板是读数，不是卡片）。
+            tools_json TEXT
         );
         -- 写类工具（`write_file` / `edit_file`）每次落盘带来的增删行数（v11）：
         -- 交付里 `files` 块的**唯一来源**，不再由模型估算（见 `crate::file_edits`）。

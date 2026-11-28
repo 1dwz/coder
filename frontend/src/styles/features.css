@@ -5362,6 +5362,172 @@
   font-variant-numeric: tabular-nums;
 }
 
+/*
+ * 委派工具的展开体（三层）：成员列表 + 每条的调用流水与结论。
+ *
+ * 版式约束与工具行一致：整块是**流内**的（不浮层、不遮正文），限高滚动，
+ * 每层只用一个缩进层次表达归属——第 2 层是成员条，第 3 层是它下面缩进的流水。
+ */
+.f-teamv {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.f-teamv__note {
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+.f-teamv__agent {
+  border-left: 2px solid var(--line);
+  padding-left: 6px;
+}
+
+.f-teamv__agent[data-state='running'] {
+  border-left-color: var(--accent);
+}
+
+.f-teamv__agent[data-state='failed'] {
+  border-left-color: var(--err);
+}
+
+.f-teamv__head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.f-teamv__member {
+  flex: none;
+  color: var(--bright);
+  font-weight: 600;
+}
+
+.f-teamv__state {
+  flex: none;
+  color: var(--text-faint);
+}
+
+.f-teamv__state--run {
+  color: var(--accent);
+}
+
+.f-teamv__state--fail {
+  color: var(--err);
+}
+
+.f-teamv__task {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-teamv__count {
+  flex: none;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.f-teamv__body {
+  padding: 2px 0 6px 14px;
+}
+
+/* 第 3 层：这次执行调用过的工具。限高滚动，避免一条成员把页面顶下去。 */
+.f-teamv__tools {
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 9em;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.f-teamv__tool {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.f-teamv__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--line2);
+}
+
+.f-teamv__tool.is-run .f-teamv__dot {
+  background: var(--accent);
+}
+
+.f-teamv__tool.is-ok .f-teamv__dot {
+  background: var(--ok);
+}
+
+.f-teamv__tool.is-fail .f-teamv__dot {
+  background: var(--err);
+}
+
+.f-teamv__tool-name {
+  flex: none;
+  color: var(--bright);
+  font-size: 11px;
+}
+
+.f-teamv__tool.is-fail .f-teamv__tool-name {
+  color: var(--err);
+}
+
+.f-teamv__tool-target {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-teamv__ms {
+  flex: none;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.f-teamv__result {
+  max-height: 18em;
+  overflow-y: auto;
+}
+
+.f-teamv__rejected {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.f-teamv__reject {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+
 .f-team__lane-head {
   grid-area: head;
 }
