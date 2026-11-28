@@ -693,6 +693,22 @@ export const api = {
       { signal },
     ),
 
+  /**
+   * 某条委派任务的**按需详情**：每条工具调用的参数与结果原文。
+   *
+   * 摘要（工具名 / 目标 / 成败）住在名册轮询的 `tool_calls` 里，原文不跟它一起下发：
+   * 一位成员 12 条调用就可能带出几十 KB，而名册是 3 秒一次的轮询。原文只在用户
+   * **点开单条调用**时来取——这是「按需」而不是「少给」。
+   *
+   * 路径必须写成**整串模板字面量**：`gates/routeCoverage.test.mjs` 靠解析字面量
+   * 判断「这个后端端点有没有前端调用点」，拆成拼接它仍然会报「没有入口」。
+   */
+  teamTaskTools: (sessionId: string, taskId: string, signal?: AbortSignal) =>
+    request<TeamTaskToolsResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/team-tasks/${encodeURIComponent(taskId)}/tools`,
+      { signal },
+    ),
+
   mcpServers: (cwd: string | null, signal?: AbortSignal) =>
     // 项目级 `.coder/mcp.json` 属于**某个工作区**：不带 cwd 时后端只列全局层，
     // 界面会显示「没有配置 MCP server」——而死活找不到的项目配置就在那个工作区的文件里。

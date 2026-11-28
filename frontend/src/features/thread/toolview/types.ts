@@ -118,7 +118,12 @@ export type TodoItem = { id: string; content: string; status: 'pending' | 'in_pr
  * 同一份形状、同一份来源），前端只渲染，不自己汇总。
  */
 export type TeamAgent = {
-  /** 任务 id（`team_tasks.id`） */
+  /**
+   * 任务 id（`team_tasks.id`）。
+   *
+   * ⚠️ **骨架行上它不是任务 id**（那时结果还没回来，只有成员名）。判据是 `draft`：
+   * 生产端（`presenters/protocol.ts`）在骨架分支打 `draft: true`，消费端不许自己猜。
+   */
   id: string
   member: string
   /** 任务正文（展开体的第 2 层显示它的第一行） */
@@ -131,6 +136,8 @@ export type TeamAgent = {
   error: string | null
   /** 这次执行调用过的工具（最多 12 条；运行中由轮询覆盖成更新的那一份） */
   tools: TeamToolLine[]
+  /** 骨架行：`id` 是成员名不是任务 id，且这条来自**参数**而不是结果 */
+  draft?: boolean
 }
 
 /** 一条工具流水（与服务端 `ToolCallBrief` 同形）。 */
@@ -143,6 +150,13 @@ export type TeamToolLine = {
   /** running / ok / fail */
   state: string
   elapsed_ms?: number | null
+  /**
+   * 这次调用的稳定 id（按需取参数 / 结果原文的键）。
+   *
+   * **旧记录可能没有**（`call_id` 是后加的）：那时本条不可点开，而不是拿摘要或缓存
+   * 顶上——服务端是事实的唯一作者。
+   */
+  call_id?: string
 }
 
 /** 展开体的形态。渲染层按 `kind` 分派，**不再解析任何字符串**。 */

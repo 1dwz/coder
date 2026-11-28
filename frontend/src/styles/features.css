@@ -5523,6 +5523,98 @@
   overflow-y: auto;
 }
 
+/* 有一条调用点开了原文：放开 9em 的限高。
+   细节块自己已经限高滚动（`.f-teamv__detail-raw`），外面再套一层 9em 会变成双层滚动条——
+   用户滚半天只挪动一行。`:has` 不被支持时退回上面的 9em（仍可读，只是要滚）。 */
+.f-teamv__tools:has(.f-teamv__detail) {
+  max-height: 26em;
+}
+
+/* 可点开的单条调用：整行是一个按钮（`min-height: 24px` 是可点下限）。
+   `.f-teamv__tool` 仍是 flex 行——不可点开时它的子项直接是那四个 span，
+   可点开时子项是 `[按钮, 详情块]`，详情块靠 `flex: 1 1 100%` 掉到下一行。 */
+.f-teamv__tool {
+  flex-wrap: wrap;
+}
+
+.f-teamv__tool-btn {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.f-teamv__tool-btn:hover .f-teamv__tool-name {
+  color: var(--accent);
+}
+
+.f-teamv__tool-btn:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 按需详情块：流内展开（不浮层、不遮正文），缩进到与目标列对齐。 */
+.f-teamv__detail {
+  flex: 1 1 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 4px 10px;
+  padding-left: 8px;
+  border-left: 1px dashed var(--line2);
+}
+
+.f-teamv__detail--dim {
+  color: var(--text-faint);
+}
+
+.f-teamv__detail-raw {
+  margin: 0;
+  padding: 3px 6px;
+  background: var(--panel);
+  border-radius: 2px;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.45;
+  /* 原文里的缩进与换行是它的一部分（缩进过的 JSON、diff、命令输出）：保留，但要能折行 */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 18em;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.f-teamv__detail-refresh {
+  margin-left: 6px;
+  padding: 0 4px;
+  min-height: 24px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.f-teamv__detail-refresh:hover:not(:disabled) {
+  color: var(--bright);
+  border-color: var(--line2);
+}
+
+.f-teamv__detail-refresh:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
 .f-teamv__rejected {
   display: flex;
   flex-direction: column;

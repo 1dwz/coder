@@ -265,6 +265,8 @@ function agentsOf(
     const member = typeof o.member === 'string' ? o.member : ''
     if (!member) continue
     out.push({
+      // 骨架里的 `id` 只能是**成员名**（参数里没有任务 id），`draft` 就是这件事的声明：
+      // 消费端据此知道「这不是任务 id」，不许拿它去拼按需详情端点，也不许按它匹配任务。
       id: `${member}`,
       member,
       task: typeof o.task === 'string' ? o.task : '',
@@ -272,6 +274,7 @@ function agentsOf(
       result: null,
       error: null,
       tools: [],
+      draft: true,
     })
   }
   return out
@@ -289,6 +292,9 @@ function toolsOf(v: unknown): TeamToolLine[] {
       target: typeof o.target === 'string' ? o.target : '',
       state: typeof o.state === 'string' ? o.state : '',
       elapsed_ms: typeof o.elapsed_ms === 'number' ? o.elapsed_ms : null,
+      // 原样透传：空串**不写**（写成 `undefined` 让「没有这个事实」与「有但为空」可区分）。
+      // 旧记录没有 `call_id`，那时那条不可点开——由消费端如实降级，不在这里补一个。
+      ...(typeof o.call_id === 'string' && o.call_id ? { call_id: o.call_id } : {}),
     })
   }
   return out
