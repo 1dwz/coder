@@ -256,7 +256,12 @@ impl Db {
     /// 顺带再跑一次 [`prune_stale_run_events`]：常规终态路径（`finish_run`）已在同事务内
     /// 回收，但**清理不得只挂在启动期**（7x24 标准明令禁止）。若某条 run 因异常（进程被杀、
     /// 写库失败）留下终态行与重型事件不一致的残留，只有周期任务能兜住它。
-    pub fn maintain_storage(&self) -> anyhow::Result<()> {
+    ///
+    /// `keep_secs` = 落盘/记账数据的保留窗口，由调用方（`boot::maintenance_round`）传入
+    /// `MAINTENANCE_KEEP_SECS`。**窗口值只有一个作者**（`boot`），数据库侧不另存一份常量：
+    /// 抄一份就会在两处各自演进，而症状是「清理删得太早（交付里少了几行改动）」——
+    /// 不报错、只少数据。
+    pub fn maintain_storage(&self, keep_secs: u64) -> anyhow::Result<()> {
         // 逐项**独立成败**，最后汇总。两个要求同时成立：
         //
         // ① **每一项都要被尝试**，不能因为前面某项失败就跳过后面。它们彼此无依赖，
@@ -290,6 +295,19 @@ impl Db {
                 Err(e) => {
                     tracing::warn!("周期维护：工具图片回收失败（下轮重试）: {e:#}");
                     failed.push("工具图片回收");
+                }
+            }
+            // 写类工具的改动读数（`run_file_edits`）：孤儿行 + 超过保留窗口的行。
+            //
+            // 窗口与落盘文件同一个（`keep_secs` = `boot::MAINTENANCE_KEEP_SECS` = 24h）：
+            // 短于一次任务的生命周期就会在交付之前把读数删掉，症状是「改动块比实际少」
+            // 且没有任何报错。
+            match prune_file_edits_on(&conn, keep_secs) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "维护：回收过期的文件改动读数"),
+                Err(e) => {
+                    tracing::warn!("周期维护：文件改动读数回收失败（下轮重试）: {e:#}");
+                    failed.push("改动读数回收");
                 }
             }
         }

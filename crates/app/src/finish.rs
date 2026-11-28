@@ -20,6 +20,9 @@
 //!   （`text/list/checks/files/kv/table/code/md/note`）。这是模型要遵守的 DSL：
 //!   自由度是「组合哪些块、按什么顺序」，不是「发明新语法」。
 //!   没有「标题」层：每块自带可选 `title`，长文用 `md` / `text` 块承载小节。
+//! - **`files` 块不归模型写**：改动量是可测量的事实（写类工具执行前后的文件对比），
+//!   由宿主在交付时装配（[`apply_system_files_block`] + `crate::file_edits`）。模型即便
+//!   写了一块，也会被权威读数整块替换——模型看不到真实行数，它的数字只能是估算。
 //!
 //! `report` 包装层已删除（2026-11）：它只套着一层 `blocks`，模型每轮都要多记一层层级，
 //! 而落在 `report` 里的 `status` 恰恰是最常见的失败。现在 `blocks` 直接在外层。
@@ -81,6 +84,7 @@ pub fn report_contract() -> &'static str {
      - list: {\"t\":\"list\",\"title\":\"做了什么\",\"items\":[\"条目一\",\"条目二\"]}\n\
      - checks: {\"t\":\"checks\",\"title\":\"验证\",\"items\":[{\"label\":\"cargo test\",\"value\":\"1195 passed\",\"ok\":true}]}\n\
      - files: {\"t\":\"files\",\"title\":\"改动\",\"items\":[{\"path\":\"src/a.rs\",\"line\":12,\"add\":8,\"del\":2}]}\n\
+     （**files 块不要自己写**：条目与增删行数由宿主按 write_file / edit_file 的真实改动生成）\n\
      - kv: {\"t\":\"kv\",\"items\":[{\"k\":\"耗时\",\"v\":\"1.2s\"}]}\n\
      - table: {\"t\":\"table\",\"head\":[\"项\",\"值\"],\"rows\":[[\"内存\",\"312 MB\"]]}\n\
      - code: {\"t\":\"code\",\"lang\":\"text\",\"v\":\"$ cargo test\"}\n\
@@ -111,7 +115,7 @@ pub fn blocks_schema() -> crate::tool_schema::Schema {
         (
             "items",
             array(any()).desc(
-                "list：字符串数组（[\"a\",\"b\"]）；checks：{label, value?, ok?}；files：{path, line?, add?, del?}；kv：{k, v}",
+                "list：字符串数组（[\"a\",\"b\"]）；checks：{label, value?, ok?}；files：**由宿主按真实工具改动生成，不要自己写**；kv：{k, v}",
             ),
             false,
         ),
@@ -134,14 +138,17 @@ const EXAMPLE_PLAIN: &str = "示例 1（简单问答）：\n\
      {\"status\":\"done\",\"blocks\":[{\"t\":\"md\",\"v\":\"`cargo test -p app --lib` 只跑库内用例。\"}]}\n\
      ```";
 
-/// Example 2 — a real delivery: opening line, what changed, how it was verified, which files.
+/// Example 2 — a real delivery: opening line, what changed, how it was verified.
+///
+/// **示例里刻意没有 `files` 块**：那一块由宿主按工具的真实改动生成（见
+/// [`apply_system_files_block`]）。示例只要出现一次，模型就会照着抄一次，然后它的估算
+/// 被替换——白写一轮，还容易让用户误以为卡片上的数字是它算的。
 const EXAMPLE_DELIVERED: &str = "示例 2（交付 + 验证）：\n\
      ```json\n\
      {\"status\":\"done\",\"blocks\":[\n\
        {\"t\":\"text\",\"v\":\"修好了重启后成员车道被占住的问题。\"},\n\
        {\"t\":\"list\",\"title\":\"做了什么\",\"items\":[\"成员 run 落 interrupted\",\"任务标 failed 并回注队长\"]},\n\
-       {\"t\":\"checks\",\"title\":\"验证\",\"items\":[{\"label\":\"cargo test -p app --lib\",\"value\":\"1195 passed\",\"ok\":true}]},\n\
-       {\"t\":\"files\",\"title\":\"改动\",\"items\":[{\"path\":\"crates/app/src/runner.rs\",\"add\":12,\"del\":0}]}\n\
+       {\"t\":\"checks\",\"title\":\"验证\",\"items\":[{\"label\":\"cargo test -p app --lib\",\"value\":\"1195 passed\",\"ok\":true}]}\n\
      ]}\n\
      ```";
 
@@ -150,6 +157,8 @@ const WRITING_RULES: &str = "写作规则：\n\
      - 顺序就是阅读顺序：第一块是开头，先给结论，再给依据 / 验证 / 改动。\n\
      - 小节用 md / text 块的 title，不要在正文里再拼一层 Markdown 标题。\n\
      - 不限长度：宿主不截断任何正文或条目，按信息密度写全，同一结论只写一次。\n\
+     - **不要自己写 files 块**：宿主按写类工具（write_file / edit_file）的真实改动生成它，\n\
+     编排模式下还包括每位成员的全部改动；你写的数字会被丢掉，不必估算。\n\
      - **交付走 blocks**：需要用户读到的内容写在 blocks 里；你在正文里写的散文只作过程中的说明\
      （读到什么、下一步打算怎么做）。同一段话不要在正文与 blocks 里重复——那会让用户把同一段话读两遍。\n\
      - 只用上面列出的字段；不要发明新的键或新的嵌套层。";
@@ -185,6 +194,48 @@ pub fn tool_def_def() -> common::ToolDef {
             ),
         ]),
     }
+}
+
+/// 用宿主统计的改动**替换**模型写的 `files` 块（唯一装配处）。
+///
+/// # 为什么是「替换」而不是「并存」或「拒绝」
+///
+/// - **拒绝**会让模型为了一个本来可以自动填的字段白花一轮请求；
+/// - **并存**会让用户看到两份互相矛盾的数字，而其中一份（模型的）永远是估算；
+/// - **替换**让权威读数就位，且模型能在工具结果里看到最终形态（结果里带 `blocks`），
+///   下一轮它就知道不用自己填了。
+///
+/// # 两条判据
+///
+/// - `items` 非空 → 摘掉模型写的那几个 `files` 块，在**第一个被摘掉的位置**放回权威块
+///   （位置跟着模型的排版走）；模型没写就追加到末尾。多个 `files` 块合并成一个。
+/// - `items` 为空 → **只删不补**：本次任务没有文件改动（或读不出权威读数）。
+///   模型写的块也不会留下——它报的是估算，把估算当事实展示正是本次要消灭的形态。
+///
+/// 返回是否放置了权威块（只用于日志与测试，不构成判据）。
+pub fn apply_system_files_block(result: &mut Value, title: &str, items: Vec<Value>) -> bool {
+    let Some(blocks) = result.get_mut("blocks").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut at: Option<usize> = None;
+    let mut i = 0;
+    while i < blocks.len() {
+        if blocks[i].get("t").and_then(Value::as_str) == Some("files") {
+            blocks.remove(i);
+            if at.is_none() {
+                at = Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if items.is_empty() {
+        return false;
+    }
+    let block = json!({ "t": "files", "title": title, "items": items });
+    let idx = at.unwrap_or(blocks.len()).min(blocks.len());
+    blocks.insert(idx, block);
+    true
 }
 
 /// 校验后的结论：**只剩块**。`status` 在结果的外层（见 [SHAPE_HINT]）。

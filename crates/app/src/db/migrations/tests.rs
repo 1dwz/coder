@@ -258,21 +258,24 @@ fn 迁移失败时保留原库且不降级成重建() {
     }
     // 这个库缺 messages/runs 等表，v9 的 `ALTER TABLE sessions ADD COLUMN` 与
     // `CREATE TABLE team_tasks` 都会成功（DDL 都是幂等形态），所以要让它失败在**链的最后一步**：
-    // 把 team_tasks 换成视图，`CREATE INDEX … ON team_tasks` 就会报错。
+    // 把 v11 新建的 `run_file_edits` 换成视图，链尾那条 `CREATE INDEX … ON run_file_edits`
+    // 就会报错（视图不能被索引；`CREATE TABLE IF NOT EXISTS` 遇到同名视图是 no-op）。
     //
-    // 断言「版本号停在 9」而不是 8：失败发生在 v10 那一步，v9 已在它自己的事务里提交——
+    // 断言「版本号停在 10」而不是 8：失败发生在 v11 那一步，v9/v10 已在各自的事务里提交——
     // 「一步一事务」正是这个形状，回滚的是**失败那一步**，不是整条链。
-    // 旧实现把索引放在 v9（唯一的步）里，所以那时停在 8；判据没有变，变的是注入点。
+    //
+    // 注入点随链尾移动：索引只许出现在链的最后一步（门禁 `indexLast`），因此每次升版本
+    // 都要把这里指向**新的链尾表**，否则失败会落到链中某一步，版本号断言随之失准。
     let err = {
         // 先让 Db::open 跑过一次以验证前置：它应当成功（表都在，DDL 都是 IF NOT EXISTS/ADD COLUMN）。
-        // 然后把版本打回 8 并把 team_tasks 换成视图，再 open：链尾那条 CREATE INDEX 即失败。
+        // 然后把版本打回 8 并把链尾表换成视图，再 open：链尾那条 CREATE INDEX 即失败。
         let db = Db::open(&dir).unwrap();
         drop(db);
         let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
         c.pragma_update(None, "user_version", 8).unwrap();
         c.execute_batch(
-            "DROP TABLE team_tasks;
-             CREATE VIEW team_tasks AS SELECT 1 AS id;",
+            "DROP TABLE run_file_edits;
+             CREATE VIEW run_file_edits AS SELECT 1 AS path;",
         )
         .unwrap();
         match Db::open(&dir) {

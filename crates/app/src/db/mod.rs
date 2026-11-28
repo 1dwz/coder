@@ -9,6 +9,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 mod admin;
+/// 写类工具的改动读数（`run_file_edits` 表），交付里 `files` 块的唯一来源。
+mod file_edits;
 // 本模块只留 `Db` 结构体、跨仓引用的常量与装配；各关心点的方法在下面子模块里。
 // 导入是双侧 glob：子模块 `use super::*` 能看到父模块的私有绑定（它是后代），
 // 所以 `Db` / `Connection` / 各 DTO 不必在每个子文件里各写一遍。
@@ -46,6 +48,8 @@ pub use self::goals::{
     GOAL_STATUS_USAGE_LIMITED, UNLIMITED_GOAL_TURNS,
 };
 pub use self::team_tasks::{TeamTask, TeamTaskFull, TEAM_TASK_QUEUED, TEAM_TASK_RUNNING};
+// 维护轮已经持有连接，必须走 `_on` 变体（`Db` 的那把锁不可重入，见 `prune_file_edits`）。
+pub(crate) use self::file_edits::{prune_file_edits_on, FileEdit};
 pub(crate) use self::types::parse_tool_call_ids;
 pub use self::types::InputFull;
 pub use self::types::Message;

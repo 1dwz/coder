@@ -1,5 +1,5 @@
 ---
-description: agent 任务生命周期：终态与事件回收、取消语义、finish 收尾判据、队列推进与 panic 隔离
+description: agent 任务生命周期：终态与事件回收、取消语义、finish 收尾判据与交付改动读数、队列推进与 panic 隔离
 summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两个来源；所有 run 派发必须走 spawn_run
 ---
 
@@ -117,6 +117,29 @@ agent 会在**没人点停止**时自行退出，终态写成无原因的 error�
 - **旧形状**：v3 的 `{summary, status, report:{blocks}}` 传到 `report` 里时**救它的 blocks**（不丢交付物），
   但带 `summary` 的调用明确拒绝并给改写指引；`report.sections`、顶层 `report.md` 同样返回 `ok:false`。
 - 渲染器按 `t` 渲染；旧卡（v3）的块列表由前端 `blocksOf` 一处兜底读出。
+
+## 「改动」块由宿主算，不由模型估算（v11）
+
+适用条件：改 `finish_task` 的 `files` 块、写类工具（`write_file` / `edit_file`）、或排查
+「卡片上的改动比实际少 / 数字对不上」时。
+
+- **模型看不见真实行数**，它写的 `add` / `del` 只能是估算（实测常差一个量级）。改动量因此
+  由宿主在**工具执行处**测量：`agent::execute_tool_round` 里执行前后各拍一次文件快照
+  （`file_edits::snapshot` / `record`），差异落 `run_file_edits`（主键 `(run_id, path)`，
+  同一 run 同一路径**累加**）。交付时 `file_edits::attach_files_block` 把它装成 `files` 块，
+  并**整块替换**模型写的那一份（不并存、不忽略）。
+- **口径**：累计改动（先加 5 行再删 5 行 = `+5 −5`，不是净 0）；只统计这两个工具——
+  `run_command` 写出的文件不在账上；内容没变（`dryRun` / 未命中 / 被拒）**不产生记录**，
+  读不出内容（二进制 / 超 4 MiB）不计入并记 debug。行级差异先剥公共前后缀再做 LCS
+  （`MAX_DIFF_CELLS` = 4000000 格），避免「整篇重写只改两行」被报成 `+800 −800`。
+- **编排模式**：成员在成员子会话的另一个 run 里干活，聚合判据是「本会话全部成员子会话 +
+  `created_at` 不早于本 run 创建时刻」。**时间窗而不是 owner_run_id**：成员 run 重启续跑会
+  换 run id，且成员子会话跨任务复用，只有时间能把「这件活」与「上一件活」分开。
+- **为什么落库而不是内存账本**：本仓每次部署都重启进程，任务会续跑；内存账本一重启就清零，
+  症状是「改动比实际少」且没有任何报错。
+- **坑**：`add` / `del` 是 SQLite 关键字（`ALTER TABLE … ADD COLUMN`），拿它当列名建表直接
+  `near "add": syntax error`（整库建表失败 = 进程起不来）。库里叫 `add_lines` / `del_lines`，
+  对外 JSON 仍是 `add` / `del`。
 
 ## 队列推进与终态的顺序（强制）
 

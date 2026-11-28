@@ -23,6 +23,8 @@ mod db;
 mod encoding;
 /// 前后端事件契约（`ChatEvent`）与终态帧构造：跨层契约，不依赖任何业务实现。
 mod event;
+/// 交付里「改动」块的唯一来源：写类工具执行前后的文件对比（见模块文档）。
+mod file_edits;
 mod finish;
 mod folders;
 mod frontmatter;

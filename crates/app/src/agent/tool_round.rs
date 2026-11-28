@@ -126,6 +126,9 @@ pub(super) async fn execute_tool_round(
         }
         let tool_name = call.function.name.clone();
         let args = prepared_args[i].clone();
+        // 规范名只算一次：下面的「是不是提问工具」「是不是写类文件工具」都判它。
+        // 各算一次会在容错规则变化时出现「一处认出来、另一处没认出来」。
+        let canonical_name = canonical_tool_name(&tool_name);
         // **成员进度上报**：把「我现在在干什么」写成一句话，落 `team_tasks.progress`
         // 并作为一条公开消息推进队长会话的流。
         //
@@ -186,7 +189,7 @@ pub(super) async fn execute_tool_round(
         // 看到的是「问题卡片还在屏幕上，后台已经在跑下一条命令」（2026-11-27 实测）。
         // 标记只补「截止时刻」这一项查不出来的事实：是不是停在提问上，由历史判（见
         // `db::Db::dangling_tool_calls`），所以写失败也只是按完整时限重新计时，仍会续等。
-        if canonical_tool_name(&tool_name) == crate::ask::TOOL_NAME {
+        if canonical_name == crate::ask::TOOL_NAME {
             match state.db.set_blocked_ask(
                 sink.run_id(),
                 &crate::db::BlockedAsk {
@@ -202,6 +205,14 @@ pub(super) async fn execute_tool_round(
                 ),
             }
         }
+        // 写类文件工具的**改动统计**（交付里 `files` 块的唯一来源，见 `crate::file_edits`）：
+        // 执行前拍一份文件快照，执行后由 `record` 重读并算行级差异。
+        //
+        // 为什么放在这里（而不是工具内部）：`write_file` / `edit_file` 是两个不同的实现，
+        // 而「怎么算改动」必须只有一份判据；这一层同时拿到 cwd、args、session 与 run，
+        // 也是唯一能一次覆盖两者的位置。快照只在受统计的工具上拍，其余工具零开销。
+        let file_snapshot = crate::file_edits::is_tracked(&canonical_name)
+            .then(|| crate::file_edits::snapshot(std::path::Path::new(cwd), &args));
         let result = tokio::select! {
             biased;
             _ = sink.cancelled_changed() => {
@@ -238,7 +249,19 @@ pub(super) async fn execute_tool_round(
                         ))
                     }
                     Some(name) if name == crate::finish::TOOL_NAME => {
-                        let result = crate::finish::execute(&args);
+                        let mut result = crate::finish::execute(&args);
+                        // **交付里的「改动」块由宿主生成**：模型看不到真实行数，它写的数字
+                        // 是估算（实测常差一个量级）。这里用写类工具的真实记账替换掉它，
+                        // 编排模式下连同每位成员的全部改动（判据见 `file_edits` 模块文档）。
+                        //
+                        // 放在 `execute` 之后、返回之前：结果里的 `blocks` 既是模型下一轮
+                        // 看到的形态，也是落库、渲染成结论卡的那一份——一处装配，三处同源。
+                        crate::file_edits::attach_files_block(
+                            &state.db,
+                            session_id,
+                            sink.run_id(),
+                            &mut result,
+                        );
                         // 任务真的结束了（`finish_task` 成功）：弹一条 **Windows 原生通知**。
                         //
                         // 为什么在这里而不是前端：网页的 `Notification` API 在 WebView2 里不可靠，
@@ -329,6 +352,12 @@ pub(super) async fn execute_tool_round(
             } => r,
         };
         elapsed[i] = started.elapsed().as_millis() as u64;
+        // 改动统计在这里补记「之后」并落库。**不看工具成败**：判据是文件内容是否真的变了
+        // （`record` 自己比对前后差异）——失败调用、`dryRun`、未命中的编辑都不会产生记录，
+        // 而「工具报错但已经写了一部分」这种形态反而会被如实算进去。
+        if let Some(snap) = &file_snapshot {
+            crate::file_edits::record(&state.db, session_id, sink.run_id(), snap);
+        }
         results[i] = Some(
             result.unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()})),
         );

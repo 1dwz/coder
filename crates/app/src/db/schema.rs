@@ -188,6 +188,27 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             progress TEXT,
             progress_at TEXT
         );
+        -- 写类工具（`write_file` / `edit_file`）每次落盘带来的增删行数（v11）：
+        -- 交付里 `files` 块的**唯一来源**，不再由模型估算（见 `crate::file_edits`）。
+        --
+        -- 主键 `(run_id, path)`：同一 run 里同一文件的多次编辑**累加**——用户要看的是
+        -- 「这次任务动了这个文件多少行」，而不是最后一次调用的 diff。
+        -- `session_id` 冗余存一份是为了编排模式的交付聚合：成员的改动发生在成员子会话、
+        -- 另一个 run 里，队长交付时要按「本会话的全部成员子会话」把它们算进来
+        -- （判据见 `Db::file_edits_for_delivery`）。
+        --
+        -- 规模 = 每个 run 改过的文件数；回收走 `prune_file_edits`（保留窗口 + 孤儿行），
+        -- 挂周期维护，不依赖启动期。
+        CREATE TABLE IF NOT EXISTS run_file_edits(
+            run_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            add_lines INTEGER NOT NULL DEFAULT 0,
+            del_lines INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(run_id, path)
+        );
 ",
     )?;
     Ok(())
@@ -212,7 +233,9 @@ pub(in crate::db) fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
             ON session_goals(status);
         -- v9：按父会话找成员子会话（队长会话 → 名册）、按团队会话列任务。
         CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
-        CREATE INDEX IF NOT EXISTS idx_team_tasks_team ON team_tasks(team_session_id, created_at);",
+        CREATE INDEX IF NOT EXISTS idx_team_tasks_team ON team_tasks(team_session_id, created_at);
+        -- v11：交付聚合按「会话树 + 本次任务的创建时刻」筛成员会话的改动行。
+        CREATE INDEX IF NOT EXISTS idx_file_edits_session ON run_file_edits(session_id, created_at);",
     )?;
     // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
     // （应用层 check-then-insert 非原子，两个并发 /api/chat 可双双通过检查）。
@@ -239,6 +262,9 @@ pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result
         [id],
     )?;
     conn.execute("DELETE FROM run_queue WHERE session_id=?1", [id])?;
+    // 写类工具的改动读数（`run_file_edits`）：按会话列删，而不是按 run 子查询——
+    // 成员子会话的 run 属于成员会话，删成员会话时它们要在同一条路径上一起走。
+    conn.execute("DELETE FROM run_file_edits WHERE session_id=?1", [id])?;
     conn.execute("DELETE FROM runs WHERE session_id=?1", [id])?;
     conn.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
     conn.execute("DELETE FROM compactions WHERE session_id=?1", [id])?;

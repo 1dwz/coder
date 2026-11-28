@@ -380,9 +380,10 @@ async fn maintenance_round(state: &SharedState) {
     // （否则期间所有任务的事件写入都会被这一轮维护卡住）。内部按空闲页占比把关，
     // 多数轮次是廉价的 early-return。
     let db = state.db.clone();
+    let keep_secs = MAINTENANCE_KEEP_SECS;
     // `spawn_blocking` 的 `JoinError` 必须显式处理：`let _ = ...` 会把    // 「阻塞任务 panic/被取消」与「正常完成」抹成同一种结果，而这一轮维护实际什么都没做。
     match tokio::task::spawn_blocking(move || {
-        if let Err(e) = db.maintain_storage() {
+        if let Err(e) = db.maintain_storage(keep_secs) {
             tracing::warn!("周期维护：数据库空间回收失败: {e:#}");
         }
     })

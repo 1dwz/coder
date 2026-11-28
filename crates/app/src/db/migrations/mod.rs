@@ -94,8 +94,8 @@ pub(crate) fn add_column_if_missing(
 ///
 /// 加列与建表是元数据操作（1～4 ms，不随行数增长）。
 ///
-/// **v10 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
-/// 那两个索引已挪到 [`v10_orchestration_visibility`]。v9 库升到 v10 时会补建（`IF NOT EXISTS`），
+/// **v10/v11 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
+/// 那两个索引已挪到 [`v11_file_edit_stats`]。v9 库升到 v11 时会补建（`IF NOT EXISTS`），
 /// 因此不存在「v9 现场漏了索引」的形态。
 fn v9_multi_agent(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "sessions", "parent_session_id", "TEXT")?;
@@ -118,7 +118,7 @@ fn v9_multi_agent(tx: &Transaction<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// v9 → v10：编排可见性（**当前是链的最后一步，全部索引在这里建**）。
+/// v9 → v10：编排可见性。
 ///
 /// - `team_tasks` 追加三列（可空、常量默认 → 不随行数增长）：
 ///   - `delivered_at`：队长已消费这条结论的时刻。`NULL` = 还没被任何一轮读到。
@@ -126,16 +126,42 @@ fn v9_multi_agent(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///     `team_wait_tasks` 与轮首注入都以「未投递」为判据，而不是靠「相对调用时刻变了」。
 ///   - `progress` / `progress_at`：成员最近一条进度摘要与写入时刻。
 ///     名册条据此显示「在干什么、多久没动静」，而不是只有 `running` 三个字。
-/// - 补建 v9 的两个索引：它们现在是链尾的职责（v9 库升到 v10 时在这里补齐，`IF NOT EXISTS`）。
 ///
-/// 索引随行数线性增长（≈3.4 µs/行），是链条上唯一的量级开销——所以它在最后一步：
-/// 中途失败时此前没有付过这笔代价。
+/// **v11 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
+/// 那两个索引已挪到 [`v11_file_edit_stats`]（`IF NOT EXISTS`，v9/v10 库升到 v11 时补齐）。
 fn v10_orchestration_visibility(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "team_tasks", "delivered_at", "TEXT")?;
     add_column_if_missing(tx, "team_tasks", "progress", "TEXT")?;
     add_column_if_missing(tx, "team_tasks", "progress_at", "TEXT")?;
+    Ok(())
+}
+
+/// v10 → v11：交付里「改动」块的记账表（**当前是链的最后一步，全部索引在这里建**）。
+///
+/// - 新表 `run_file_edits`：`write_file` / `edit_file` 每次落盘带来的增删行数，
+///   主键 `(run_id, path)`（同一 run 内同一文件累加）。模型在 `finish_task` 里自报的
+///   数字是估算，改动量由宿主在工具执行处测量——表是这份读数唯一的持久化载体
+///   （内存账本会被本仓每次部署的重启清空，而任务会续跑）。
+/// - 索引 `idx_file_edits_session`：交付聚合按「会话树 + 本次任务创建时刻」筛行。
+/// - 补建 v9 的两个索引（`idx_sessions_parent` / `idx_team_tasks_team`）：链尾是它们
+///   唯一的家（门禁 `indexLast`），v9/v10 的库升到 v11 时在这里补齐。
+///
+/// 索引随行数线性增长（≈3.4 µs/行），是链条上唯一的量级开销——所以统一放最后一步：
+/// 中途失败时此前没有付过这笔代价。新表此刻是空的，给空表建索引同样是元数据操作。
+fn v11_file_edit_stats(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+        "CREATE TABLE IF NOT EXISTS run_file_edits(
+             run_id TEXT NOT NULL,
+             session_id TEXT NOT NULL,
+             path TEXT NOT NULL,
+             add_lines INTEGER NOT NULL DEFAULT 0,
+             del_lines INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             PRIMARY KEY(run_id, path)
+         );
+         CREATE INDEX IF NOT EXISTS idx_file_edits_session ON run_file_edits(session_id, created_at);
+         CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
          CREATE INDEX IF NOT EXISTS idx_team_tasks_team ON team_tasks(team_session_id, created_at);",
     )?;
     Ok(())
@@ -153,6 +179,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         from: 9,
         why: "team_tasks 加 delivered_at / progress / progress_at；补建两个索引",
         apply: v10_orchestration_visibility,
+    },
+    Migration {
+        from: 10,
+        why: "新增 run_file_edits 表与索引（交付里 files 块的宿主记账）",
+        apply: v11_file_edit_stats,
     },
 ];
 

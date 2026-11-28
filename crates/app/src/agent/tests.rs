@@ -5596,3 +5596,90 @@ fn 主循环不得设轮次上限() {
         );
     }
 }
+
+/// **交付里的「改动」块由宿主按真实工具调用生成**（不再由模型估算）。
+///
+/// 场景与线上一致：模型先 `write_file` 写一个新文件，再 `finish_task`，而它的 `files`
+/// 块报了一组估算数字。宿主要做三件事：
+/// ① 工具执行处记账（前后对比 → `run_file_edits`）；
+/// ② 交付时用权威读数**替换**模型那块（不是并存、也不是忽略）；
+/// ③ 落库的 tool 结果就是最终形态（前端结论卡只能读到这一份）。
+///
+/// 反向对照（三处，各自单独红）：
+/// - 去掉 `execute_tool_round` 里的 `file_edits::record` → 报告里没有 files 块（估数字被摘掉）；
+/// - 去掉 `attach_files_block` 的调用 → files 块仍是模型的 999；
+/// - 把 upsert 改成 `INSERT OR REPLACE` → 两次写同一文件时第二个断言（累加）红。
+#[tokio::test]
+async fn 交付的改动块由宿主按真实工具调用生成() {
+    let (state, dir) = test_state("finish-files-block");
+    let stub = stub_llm(vec![
+        sse_tool_call_id(
+            "call_write",
+            "write_file",
+            serde_json::json!({"path": "src/new.rs", "content": "fn a() {}\nfn b() {}\n"}),
+        ),
+        sse_tool_call_id(
+            "call_edit",
+            "edit_file",
+            serde_json::json!({
+                "path": "src/new.rs",
+                "old_string": "fn b() {}",
+                "new_string": "fn b() { /* 改动 */ }"
+            }),
+        ),
+        // 模型自报一组估算数字：必须被宿主的读数整块替换
+        sse_tool_call_id(
+            "call_finish",
+            "finish_task",
+            serde_json::json!({
+                "status": "done",
+                "blocks": [
+                    {"t": "text", "v": "写好了"},
+                    {"t": "files", "title": "改动", "items": [{"path": "src/new.rs", "add": 999, "del": 999}]}
+                ]
+            }),
+        ),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "新建一个文件再改一行");
+
+    spawn_run(state.clone(), run_id).await.unwrap();
+
+    let msgs = state.db.load_history(&sid).unwrap();
+    let finished: Vec<serde_json::Value> = msgs
+        .iter()
+        .filter(|m| m.role == "tool" && m.tool_name.as_deref() == Some(crate::finish::TOOL_NAME))
+        .filter_map(|m| serde_json::from_str::<serde_json::Value>(m.tool_result.as_deref()?).ok())
+        .collect();
+    assert_eq!(finished.len(), 1, "本次任务应有且只有一张结论卡");
+    let blocks = finished[0]["blocks"]
+        .as_array()
+        .expect("结论卡必须有 blocks");
+    let files: Vec<&serde_json::Value> = blocks
+        .iter()
+        .filter(|b| b["t"].as_str() == Some("files"))
+        .collect();
+    assert_eq!(files.len(), 1, "files 块必须恰好一块：{blocks:#?}");
+    let items = files[0]["items"].as_array().expect("files 块必须有条目");
+    assert_eq!(items.len(), 1, "同一个文件只该出现一行：{items:#?}");
+    assert_eq!(
+        items[0]["path"], "src/new.rs",
+        "路径必须是相对工作区的形态：{items:#?}"
+    );
+    assert_eq!(
+        items[0]["add"], 3,
+        "新建 2 行 + 就地改 1 行 = 累计新增 3 行（同一文件多次编辑要累加）：{items:#?}"
+    );
+    assert_eq!(
+        items[0]["del"], 1,
+        "就地替换掉的那一行必须计为删除：{items:#?}"
+    );
+    assert_ne!(
+        items[0]["add"], 999,
+        "模型自报的估算数字必须被宿主读数替换：{items:#?}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

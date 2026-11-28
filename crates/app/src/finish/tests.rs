@@ -566,3 +566,84 @@ fn 旧report包装里的blocks不丢() {
     assert_eq!(p.status, "done");
     assert_eq!(p.report.blocks[0]["v"], "旧包装里的结论");
 }
+
+// ---------------------------------------------------------------------------
+// 交付里的 `files` 块：宿主装配（`apply_system_files_block`）
+// ---------------------------------------------------------------------------
+
+/// 宿主读数**原位**替换模型写的块：位置跟着模型的排版走，多个 files 块合成一个。
+///
+/// 反向对照：把 `apply_system_files_block` 改成「只追加、不摘除」→ 「只剩一个 files 块」
+/// 与「位置不变」两条断言红；改成「空 items 也插入」→ 最后一条断言红。
+#[test]
+fn 宿主读数原位替换模型写的改动块() {
+    let mut result = json!({
+        "ok": true, "blocks": [
+            {"t": "text", "v": "开头"},
+            {"t": "files", "items": [{"path": "a.rs", "add": 1, "del": 1}]},
+            {"t": "md", "v": "细节"},
+            {"t": "files", "items": [{"path": "b.rs", "add": 2, "del": 2}]}
+        ]
+    });
+    let placed = apply_system_files_block(
+        &mut result,
+        "改动",
+        vec![json!({"path": "src/a.rs", "add": 8, "del": 2})],
+    );
+    assert!(placed);
+    let blocks = result["blocks"].as_array().unwrap();
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|b| b["t"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["text", "files", "md"],
+        "多个 files 块合成一个，位置取第一个被摘掉的位置：{blocks:#?}"
+    );
+    assert_eq!(
+        blocks[1]["items"],
+        json!([{"path": "src/a.rs", "add": 8, "del": 2}])
+    );
+    assert_eq!(blocks[1]["title"], json!("改动"));
+}
+
+/// 模型没写 files 块 → 追加到末尾（交付仍然要显示改动）。
+#[test]
+fn 模型没写改动块时追加到末尾() {
+    let mut result = json!({"ok": true, "blocks": [{"t": "text", "v": "只有正文"}]});
+    assert!(apply_system_files_block(
+        &mut result,
+        "改动",
+        vec![json!({"path": "a.rs", "add": 1, "del": 0})]
+    ));
+    let blocks = result["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[1]["t"], "files");
+}
+
+/// 本次任务没有改动（或读不出权威读数）：**只删不补**——估算不得当事实展示。
+#[test]
+fn 没有权威读数时只删不补() {
+    let mut result = json!({
+        "ok": true,
+        "blocks": [{"t": "files", "items": [{"path": "ghost.rs", "add": 9}]}]
+    });
+    assert!(!apply_system_files_block(&mut result, "改动", Vec::new()));
+    assert_eq!(
+        result["blocks"].as_array().unwrap().len(),
+        0,
+        "模型写的估算块必须被摘掉"
+    );
+}
+
+/// 失败的收尾（参数不合法）没有 blocks：不动结果，也不 panic。
+#[test]
+fn 失败的收尾不动结果() {
+    let mut result = json!({"ok": false, "error": "缺 status"});
+    assert!(!apply_system_files_block(
+        &mut result,
+        "改动",
+        vec![json!({"path": "a.rs", "add": 1, "del": 0})]
+    ));
+    assert_eq!(result, json!({"ok": false, "error": "缺 status"}));
+}

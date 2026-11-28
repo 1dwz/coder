@@ -54,6 +54,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`team/`、`git/`、`memory.rs`、`thinking/` | 能做什么；`team/` 是 Orchestrator 编排（`def` 给内置名册：Orchestrator + Worker + Task-Acceptance + `Agents/*.md`；`runtime` 管成员子会话与任务；`tool` 是 `team_*` 工具） | 不管权限（权限在 `pipeline`）；`team` 不反向依赖 `agent`（启动成员 run 经 `RunManager::spawn_run` 回调，收尾由 `agent::finalize_run` 调 `team::runtime::on_member_run_finished`） |
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
+| 交付读数 | `file_edits.rs`（+ `db/file_edits/`） | 写类工具（`write_file` / `edit_file`）执行前后的文件对比 → 增删行数；交付时装配 `finish_task` 的 `files` 块（含编排模式下成员的全部改动，判据是「会话树 + 本 run 创建时刻」） | 不自己跑工具、不估算：读不出的文件（二进制 / 超上限）不计入并记日志；`run_command` 里写出的文件不在账上 |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
 | 提示词 | `roles/`、`identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 角色内置在 `roles/`（一个角色一个 `rs`：`worker` / `orchestrator` / `task_acceptance`），外部子代理只从 `<数据目录>/Agents/*.md` 读；装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把角色 / 规则 / 记忆 / 能力清单 / 环境编排成 system，`role` 可被 `.coder/system.md`（优先）/ `.pi/system.md` 替换，`.coder/append_system.md` 追加在末尾；角色是 Orchestrator 或成员子会话时 `identity::load` 再叠一层（名册纪律与任务书），仍是追加不替换 |
@@ -183,6 +184,9 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
   `legacySummaryOf` 单独兜底显示）；没有 summary、没有 report 包装层，
   第一块就是用户读到的开头。结论是**结构化 DSL**（九种块，见 `finish.rs::report_contract`），
   前端按块渲染；`md` 块做净化后再显示。用户文档见 `CONFIGURATION.md`。
+  **其中 `files` 块不归模型写**：写类工具的改动由 `file_edits.rs` 在工具执行处记账
+  （`db/file_edits` 表的 `run_file_edits`，同一 run 同一路径累加），交付时装配并替换掉
+  模型那一份——模型看不到真实行数，它写的只能是估算。
   判据与实测见 `.coder/memory/agent-任务生命周期.md`。
 - **正文不折叠、不藏**（2026-11）：模型的每段正文都原样进入对话流；没有「过程叙述折叠」，
   也没有「结论回声」。这两条判据与对应渲染已删除，旧数据照常全文显示。

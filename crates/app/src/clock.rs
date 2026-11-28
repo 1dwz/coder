@@ -26,6 +26,20 @@ pub fn now_rfc3339_after_secs(secs: u64) -> String {
     (Local::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339()
 }
 
+/// 现在 - `secs` 秒的 RFC3339 时间戳（与 [`now_rfc3339`] 同口径）。
+///
+/// 给「超过保留窗口就该回收」这类判据用：截止时刻必须与落库值**同格式同精度**，
+/// 否则字符串比较即时间比较的前提失效（清理要么永不动手，要么一次清空）。
+pub fn now_rfc3339_before_secs(secs: u64) -> String {
+    // 溢出只可能来自调用方传入荒谬的秒数：夹到 i64 能表示的范围内再减，
+    // 减不动时退回「现在」（保守方向：宁可这轮不清理，也不清掉不该清的）。
+    let back = chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX / 1000));
+    Local::now()
+        .checked_sub_signed(back)
+        .unwrap_or_else(Local::now)
+        .to_rfc3339()
+}
+
 /// 两个 RFC3339 时间戳之间的距离（毫秒）。
 ///
 /// `YYYYMMDD-HHMMSSmmm` 形式的时间戳（毫秒精度），用于拼接人可读的 id。

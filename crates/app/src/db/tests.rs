@@ -127,7 +127,7 @@ fn 维护_无空闲页时仍截断wal() {
     let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     assert!(wal_before > 0, "前置条件：WAL 应已增长，实测 {wal_before}");
 
-    db.maintain_storage().unwrap();
+    db.maintain_storage(24 * 3600).unwrap();
 
     let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     assert!(
@@ -1708,7 +1708,7 @@ fn quick_check_通过并缓存结论() {
         "校验结论应被缓存供健康端点读取"
     );
     // 周期维护也应刷新结论（不改变结果）
-    db.maintain_storage().unwrap();
+    db.maintain_storage(24 * 3600).unwrap();
     assert_eq!(db.integrity_status(), Some(true));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2105,7 +2105,7 @@ fn 周期维护兜底回收终态run的重型事件() {
         "前置条件：残留着一条重型事件"
     );
 
-    db.maintain_storage().unwrap();
+    db.maintain_storage(24 * 3600).unwrap();
     assert_eq!(
         db.list_run_events(&run.id, 0).unwrap().len(),
         0,
@@ -2492,8 +2492,9 @@ fn maintain_storage_运行期回收空闲页() {
         "前置条件：删除后应产生空闲页"
     );
 
-    // 周期维护应收紧文件
-    db.maintain_storage().unwrap();
+    // 周期维护应收紧文件（保留窗口取 24h，与 `boot::MAINTENANCE_KEEP_SECS` 同值；
+    // 本用例关心的是「维护会不会动手」，窗口值不影响判据）
+    db.maintain_storage(24 * 3600).unwrap();
     let pages_after = pragma_i64(&db.lock().unwrap(), "page_count");
     assert!(
         pages_after < pages_before,
@@ -2513,7 +2514,7 @@ fn maintain_storage_运行期回收空闲页() {
 
     // 幂等且廉价：空闲页已为 0 时再次调用不得报错、不改变页数
     let pages_settled = pragma_i64(&db.lock().unwrap(), "page_count");
-    db.maintain_storage().unwrap();
+    db.maintain_storage(24 * 3600).unwrap();
     assert_eq!(
         pragma_i64(&db.lock().unwrap(), "page_count"),
         pages_settled,
@@ -2711,7 +2712,7 @@ fn 维护单项失败不连坐其余回收() {
 
     // ③ 维护：必须报出未完成项（不静默吞掉）
     let err = db
-        .maintain_storage()
+        .maintain_storage(24 * 3600)
         .expect_err("有项未完成时必须如实报错，不得静默返回 Ok");
     let msg = err.to_string();
     assert!(
@@ -3047,7 +3048,7 @@ fn 畸形事件不得让周期维护失败() {
         )
         .unwrap();
 
-    db.maintain_storage()
+    db.maintain_storage(24 * 3600)
         .expect("畸形事件不得让周期维护失败（失败会让重型事件永不回收）");
     let left: i64 = db
         .lock()
