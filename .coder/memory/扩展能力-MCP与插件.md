@@ -64,10 +64,17 @@ MCP `mcp__<server>__<tool>`，插件 `ex__<plugin>__<tool>`，`TOOL_SEPARATOR = 
   Chrome profile 独占）。**不要** `taskkill /IM chrome.exe` 清场（会杀掉用户自己的浏览器）——
   给它独立 `user_data_dir` 并 headless 启动；工具报 `Transport closed` 后要先 `mcp_reconnect`。
   **`browser_evaluate` 会跑到别的标签页**：结果可疑时先 `browser_list_pages` 确认 index 再 switch。
-- **`ida-pro-mcp`**（lazy）：路径**和** `--stdio` 两个都不能错（都踩过）；配置指向不存在的可执行文件时
-  `/api/health` 会**永远** 503 `degraded`（这正是 `degraded_because` 判据码存在的理由）。
+- **`ida-pro-mcp`**（lazy）：路径**和** `--stdio` 两个都不能错（都踩过）。配置指向不存在的可执行文件时
+  它只是 `mcp.failed` / `failed_detail` 里的永久失败（`kind: permanent`），
+  **不再**让 `/api/health` 永远 503（2026-12 起 MCP 失败不参与 `status` 判定）。
 
 用前先 `mcp_reconnect(server="名字")`，用完不必手关。三者都是重资源，**别为「可能会用」提前拉起**。
+
+**lazy 条目失败的三个事实**（2026-12 实测）：① 它的失败**没有自动重试路径**
+（`ensure_eager_connected` 只重试 eager），除重启进程或手动 `mcp_reconnect` 外会一直挂在
+`GET /api/mcp/servers` 的 `status: failed` 上；② 因此它**不**参与健康降级判定——
+否则一次握手失败就能让界面永久挂着「后端降级」（本机实测 `win-mcp` 挂了 95 分钟）；
+③ 判断「外部能力到底行不行」只看 `mcp.failed` / `failed_detail`，**不要**看 HTTP 状态码。
 
 ## 测试设计（写这类时序测试前先读）
 

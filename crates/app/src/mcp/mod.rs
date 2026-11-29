@@ -209,11 +209,14 @@ pub enum McpStatus {
         /// 失败能不能靠「等一等 / 修配置 / 装依赖」自己好起来。
         ///
         /// 为什么必须分类而不是只记一句错误文本：`Failed` 同时装着两件性质不同的事——
-        /// ① **永久**失败（`command` 指向的可执行文件不存在、只有 `url`/`command` 都没配），
+        /// ① **永久**失败（`command` 指向的可执行文件不存在、`url`/`command` 都没配），
         ///    重连一万次结果一字不差；② **瞬态**失败（握手超时、子进程崩了一次），
-        ///    下一轮可能就好了。此前两者在健康读数里长得一模一样，于是「配置写错了一个路径」
-        ///    会**永远**让 `/api/health` 停在 degraded（本仓真实发生过：ida-pro-mcp 少写
-        ///    `--stdio`、browser 的 `dist/` 没构建），而人只能去翻启动日志才知道该改哪儿。
+        ///    下一轮可能就好了。两者的可执行动作完全不同（改配置 vs 再等等），
+        ///    而错误文本本身答不了这个问题（本仓真实发生过：ida-pro-mcp 少写 `--stdio`、
+        ///    browser 的 `dist/` 没构建），人只能去翻启动日志猜。
+        ///
+        /// 这个分类**不进** `/api/health` 的 `degraded_because`：MCP 失败整族都不参与
+        /// `status` 判定（见 `health::snapshot`），它只经 `failed_detail[].kind` 外显。
         kind: McpFailureKind,
     },
 }
@@ -229,7 +232,7 @@ pub enum McpFailureKind {
 }
 
 impl McpFailureKind {
-    /// 展示用的判据码（与 `degraded_because` 同一套命名口径：小写下划线）。
+    /// 展示用的判据码（小写下划线，`failed_detail[].kind` 直接发它）。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Permanent => "permanent",

@@ -126,16 +126,30 @@ fn mcp_failed_detail(
 
 /// 健康自省快照（JSON）。`/api/health` 直接返回。
 ///
-/// `status` 为总判定：`ok` = HTTP、DB 探针、完整性校验与外部工具（MCP / 插件）均正常；
-/// `degraded` = HTTP 活着但 DB 探针失败、完整性校验未通过，**或 MCP / 插件存在连接失败**
-/// （前者对外服务大多会 500，后者数据已不可信/工具集残缺，外部 watchdog 都应据此重启或告警）。
+/// `status` 回答的是**一个**问题：**这个进程还能不能对外服务、要不要重启它**。
+/// `ok` = 能；`degraded` = 不能（DB 探针失败 / 完整性校验未通过 / 常驻任务停摆），
+/// 路由据此返回 503。**外部能力缺失（MCP / 插件连不上）不算**——理由见下面的判据分族。
 ///
 /// 降级时 `degraded_because` 给出**触发的判据码**（`db_probe_failed` /
-/// `integrity_check_failed` / `mcp_failed` / `plugins_failed`），正常时是空数组。
-/// 加它是因为一个光秃秃的 `"degraded"` 会把两件性质完全不同的事长得一样：
-/// 「DB 探针失败」= 数据路径坏了，必须立刻处理；「某个外部 MCP 没连上」= 少一批工具，
-/// 进程本身好好的（配置里指向一个本机不存在的可执行文件时，它会**永远**停在 degraded）。
-/// 而「要不要重启这个进程」恰恰只取决于这两者的区分。
+/// `integrity_check_failed` / `resident_stalled`），正常时是空数组。加它是因为一个光秃秃的
+/// `"degraded"` 答不了「该做什么」：DB 探针失败要立刻查数据路径，常驻任务停摆要看是哪个循环死了。
+///
+/// **为什么 MCP / 插件失败不在这份清单里**（2026-12 修正，本机真实事故）：
+/// 判据码分两族，只有第一族能进 `status`——
+/// - **进程可用性**（`db_probe_failed` / `integrity_check_failed` / `resident_stalled`）：
+///   坏了就是「活着但不可用」，重启进程是有意义的处方（或重启后仍坏 → 报警）。
+/// - **外部能力缺失**（MCP / 插件连不上）：进程本身**完全可用**——HTTP、DB、SSE、任务都在跑，
+///   坏的是我们自己起的一个子进程 / 一个外部 HTTP 服务。重启进程对它是**错误处方**：
+///   重启既修不好外部程序，还会打断正在跑的任务。
+///
+/// 第一版的错误是把两族都压进 `status`，于是本机出现过这样的死局：一个 `lazy` MCP server
+/// 被按需连接过一次、握手失败（`connection closed`），此后**没有任何自动重试路径**
+/// （`connect::ensure_eager_connected` 只重试 eager），`status` 就永远停在 `degraded`——
+/// 界面顶部那条「后端降级：mcp_failed」挂了 95 分钟，而进程一切正常。它不会自愈、
+/// 重启也白搭，唯一效果是训练用户忽略**所有**降级提示。
+/// 可见性没有丢：谁失败了、为什么、是永久还是瞬态，仍由 `mcp` / `plugins` 分区的
+/// `failed` / `failed_detail` 与 `GET /api/mcp/servers` 点名；外部监控要盯外部能力就读那两个读数，
+/// **不要**拿 HTTP 状态码当「MCP 是否健康」的代理。
 ///
 /// 完整性读数是**缓存值**（见 [`crate::db::Db::integrity_status`]）：刚启动、或校验尚未
 /// 运行过时为 `null`，此时不参与判定——「未知」不等于「坏」，不应误判为降级。
@@ -165,25 +179,21 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     let plugins_failed_detail = failed_detail(state.plugins.failed_summaries().await);
     // 失败**能不能自己好**：永久失败（配置指向不存在的可执行文件）重连一万次也一样，
     // 瞬态失败（握手超时、子进程崩了一次）下一轮可能就好。两者的可执行动作完全不同
-    // ——「改配置」 vs 「再等等」——而以前它们在 `degraded_because` 里压成同一个码。
+    // ——「改配置」 vs 「再等等」——所以 `failed_detail[].kind` 必须分开给。
     let (mcp_permanent, mcp_transient) = state.mcp.failure_kinds().await;
     // 子代理（外部 codex CLI 进程）的并发占用：它是本进程起的子进程，无上限会撞满机器。
     // 它**不**参与 `status` 判定：子代理跑完就没了，不是「当前状态坏了」。
     let subagent_running = crate::subagent::running_count();
-    // MCP / 插件失败即降级：「配置了但连不上」是能力缺失（工具集残缺），
-    // 且不会自行恢复，必须让 watchdog 可见。idle/lazy 未连不算 failed。
+    // **只收「进程可用性」判据**（见 `snapshot` 的文档：外部能力缺失属于另一族）。
+    // `mcp.failed` / `plugins.failed` 照旧如实报在各自分区里，但它们不进 `status`：
+    // 一个按需加载的外部工具没连上，既不需要、也不能靠重启这个进程解决，
+    // 而 `status` 与 HTTP 503 是同一件事——那是给「重启 / 不重启」的回答。
     let mut reasons: Vec<&'static str> = Vec::new();
     if !db_ok {
         reasons.push("db_probe_failed");
     }
     if integrity == Some(false) {
         reasons.push("integrity_check_failed");
-    }
-    if mcp_failed > 0 {
-        reasons.push("mcp_failed");
-    }
-    if plugins_failed > 0 {
-        reasons.push("plugins_failed");
     }
     // 常驻任务停摆也必须降级（见 `resident` 模块）：周期维护 / MCP 热重载 /
     // 插件热重载 / 局域网监听一旦静默死掉，服务「活着」但已不再回收磁盘、
@@ -194,6 +204,10 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         reasons.push("resident_stalled");
     }
     let degraded = !reasons.is_empty();
+    // 外部能力（MCP / 插件）的失败**只**报在各自的 `mcp` / `plugins` 分区（`failed` +
+    // `failed_detail` 点名），这里不另造一个汇总布尔：那是同一件事实的第二个作者。
+    // 要盯外部能力的外部监控直接读 `mcp.failed` / `plugins.failed`，
+    // **不要**拿 `status` / HTTP 状态码当它的代理——那两件东西回答的不是同一个问题。
     // 最近一次 LLM 调用：**被动**记录的真实结果，不参与 `status` 判定。
     // 两条理由：① 它是历史事实而不是当前状态 —— 一次失败会一直留在这里直到被下一次成功
     //   盖掉，拿它判 degraded 会让体检页在上游早已恢复之后仍长期报红；
@@ -209,9 +223,9 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     });
     json!({
         "status": if degraded { "degraded" } else { "ok" },
-        // 到底是**哪一条**判据触发了降级。只有 `status: "degraded"` 的体检报告等于没报告：
-        // 「DB 探针失败」（数据路径坏了，必须立刻处理）与「一个外部 MCP 没连上」（少一批工具，
-        // 进程本身好好的）在这里长得一模一样，而「该不该重启」只取决于这个区分。
+        // 到底是**哪一条**判据让 `status` 变成 `degraded`（只有进程可用性那一族会出现在这里）。
+        // 只有 `status: "degraded"` 的体检报告等于没报告：数据路径坏了、后台维护死光了、
+        // 完整性校验没过——三件该做的事完全不同。
         // 计数不在这里重复报一遍 —— 它们已在各自分区（`db.ok` / `mcp.failed` / `plugins.failed`）。
         "degraded_because": reasons,
         // 构建标识（ADR-19）：前端与后端用**同一条 git 命令**算，前端每 60s 比一次。
@@ -306,14 +320,15 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         "mcp": {
             // MCP server 规模与连接状态：反映「MCP 活着但全不可用」这类半死状态。
             // total 为配置条目数（含 disabled），connected/idle/failed 为运行时计数。
+            // **`failed > 0` 不影响 `status`**（见 `snapshot` 的判据分族）：它是「外部能力缺一块」，
+            // 不是「进程坏了」。要盯它就看这个读数，别去看 HTTP 状态码。
             "total": mcp_total,
             "connected": mcp_connected,
             "idle": mcp_idle,
             "failed": mcp_failed,
             // 失败按「能不能自愈」拆开：`failed_permanent` = 改配置才有用（可执行文件不存在 /
             // 配置缺字段），`failed_transient` = 下一轮重连可能就好。两者之和恒于 `failed`
-            // （这是拆分数，不是另一份计数口径）。`degraded_because` 仍只给一个 `mcp_failed`，
-            // 因为「要不要重启进程」对两种都是一样的「不靠重启解决」。
+            // （这是拆分数，不是另一份计数口径）。
             "failed_permanent": mcp_permanent,
             "failed_transient": mcp_transient,
             // 失败的是**哪一个**、为什么：只有计数时人还得去翻启动日志。
@@ -321,7 +336,7 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         },
         "plugins": {
             // 插件（`ex__<plugin>__<tool>`）规模与连接状态。total 为配置条目数（含 disabled）；
-            // connected/idle/failed 只统计启用条目，failed > 0 时 status 为 degraded。
+            // connected/idle/failed 只统计启用条目。与 `mcp` 同一口径：`failed > 0` 不改 `status`。
             "total": plugins_total,
             "connected": plugins_connected,
             "idle": plugins_idle,

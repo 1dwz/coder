@@ -12,7 +12,9 @@ import { useLive } from '@/state/live'
  *
  * 四个状态的判据：
  * - `online`：最近一次 health 探测成功；
- * - `degraded`：health 返回 `degraded`（DB 探针失败 / MCP 连不上 / 完整性校验没过）；
+ * - `degraded`：health 返回 `degraded`（DB 探针失败 / 完整性校验没过 / 常驻任务停摆）；
+ *   **MCP / 插件连不上不算**——那是外部能力缺一块，进程本身完全可用（见后端
+ *   `health::snapshot` 的判据分族），它们的失败由「运行」面板的 MCP / 插件读数与设置页点名；
  * - `offline`：health 探测失败（传输层）；
  * - `reconnecting`：SSE 断流后正在重连（由 live store 的 reconnects 驱动）。
  */

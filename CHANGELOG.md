@@ -8,6 +8,16 @@
 
 ## 未发布
 
+- **`/api/health` 的 `degraded` 不再由 MCP / 插件连不上触发**：`status` 与 HTTP 状态码现在只回答
+  「这个进程还能不能对外服务、要不要重启它」——判据限为 `db_probe_failed` /
+  `integrity_check_failed` / `resident_stalled`。外部工具连不上只报在 `mcp` / `plugins` 分区的
+  `failed` / `failed_detail` 里（「运行」面板与设置页的 MCP / 插件分区同步显示失败数）。
+  **症状**（本机实测）：一个 `lazy` MCP server 被按需连接过一次、握手失败后再无自动重试路径，
+  界面顶部会**永久**挂着「后端降级：mcp_failed」（当时挂了 95 分钟）——而进程一切正常，
+  那条提示既不会自愈、重启也修不好（坏的是外部程序），唯一效果是训练人忽略所有降级提示。
+  **后果**：`GET /api/health` 不再因为外部工具连不上返回 503。要监控 MCP / 插件失败请读
+  `mcp.failed` / `plugins.failed`，**不要**拿状态码当它的代理。
+
 - **新增 `run_subagent` 工具：把任务派给外部 codex CLI 执行**。模型可以在需要独立多步探索 /
   改造时把任务交给 `codex exec`（非交互模式），本会话只等结果。子代理**不共享**本会话的
   对话历史，只在父会话工作目录里自己读写文件，只交付一段最终正文。
@@ -21,7 +31,7 @@
   `failed_permanent` / `failed_transient`，`failed_detail` 每条多一个 `kind` 字段。
   配置指向不存在的可执行文件（`ENOENT`）、或缺 `command`/`url` 归为 `permanent`（改配置才有用）；
   握手超时、子进程异常退出归为 `transient`（下一轮重连可能就好）。
-  以前两者在 `degraded_because` 里都是同一个 `mcp_failed`，运维只能翻启动日志才知道该改哪儿。
+  以前两者长得一模一样（健康读数里就一个 `failed` 计数），运维只能翻启动日志才知道该改哪儿。
 
 - **移除 `.coder/system.md` 与 `.pi/system.md` 两个身份覆盖文件**：工作区身份文件不再被读取，
   写了不生效也不告警。主 agent 的身份只剩一条来源——角色文件（`<数据目录>/Agents/<id>.md`，

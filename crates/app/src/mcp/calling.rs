@@ -191,9 +191,9 @@ impl McpManager {
 
     /// 失败条目的种类计数 `(永久, 瞬态)`，供健康读数区分「修配置就好」与「等等就好」。
     ///
-    /// 为什么需要它：`degraded_because` 里的 `mcp_failed` 以前把这两种情况压成同一件事。
-    /// 一个把 `command` 写成不存在路径的条目会**永远**让 `/api/health` 停在 degraded，
-    /// 而外部 watchdog 看到的只是「一直降级」，无从判断它是「该改配置」还是「该重启」。
+    /// 为什么需要它：该改什么只能由这份拆分回答（改配置 vs 再等等）。
+    /// MCP 失败**不再参与** `/api/health` 的 `status` 判定（见 `health::snapshot` 的判据分族：
+    /// 外部能力缺失不等于进程不可用），因此这里与 `failed_detail[].kind` 是这份区分的唯一出口。
     pub async fn failure_kinds(&self) -> (usize, usize) {
         let guard = self.servers.read().await;
         let mut permanent = 0usize;

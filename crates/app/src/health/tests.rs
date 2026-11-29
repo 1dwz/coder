@@ -132,12 +132,21 @@ async fn 快照插件total为真实配置条目数() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// MCP 连接失败必须使健康判定降级——与插件失败同一语义，外部 watchdog 据此重启/告警。
-/// idle/lazy 未连不算 failed：只写配置、尚未 connect 时不得误判。
+/// MCP 连接失败**不**改变 `status`，但失败条目必须被点名。
+/// idle/lazy 未连也不算 failed：只写配置、尚未 connect 时不得误判。
+///
+/// 为何不降级（2026-12 修正，推翻原用例的旧断言）：`status` 与 HTTP 503 是**同一件事**，
+/// 回答的是「该不该重启这个进程」。MCP server 是本进程起的外部程序，它连不上时进程本身
+/// （HTTP / DB / SSE / 任务）全正常，重启进程既修不好它、又会打断在跑的任务。
+/// 本机真实死局：一个 `lazy` server 被按需连接过一次、握手失败，此后无任何自动重试
+/// （`ensure_eager_connected` 只重试 eager），界面顶部「后端降级：mcp_failed」挂了 95 分钟。
+///
+/// 反向对照：把 `reasons.push("mcp_failed")` 加回 `snapshot` → 本次 `status == "ok"`
+/// 与 `degraded_because == []` 两条断言立刻变红（实测）。
 #[tokio::test]
-async fn mcp失败时快照降级() {
+async fn mcp失败不改状态但点名() {
     let _guard = INTEGRITY_TEST_LOCK.lock().await;
-    let dir = crate::test_support::fresh_temp_dir("coder-health-mcp-degraded");
+    let dir = crate::test_support::fresh_temp_dir("coder-health-mcp-failed");
     std::fs::write(
         dir.join("mcp.json"),
         r#"{ "mcpServers": {
@@ -158,20 +167,23 @@ async fn mcp失败时快照降级() {
     state.mcp.connect_eager().await;
     let after = snapshot(&state).await;
     assert_eq!(
-        after["status"], "degraded",
-        "MCP 失败必须降级（路由据此返回 503）: {after}"
+        after["status"], "ok",
+        "外部 MCP 连不上不是「进程不可用」：拿 503 判重启对它既无益又打断在跑的任务: {after}"
     );
     assert_eq!(
         after["degraded_because"],
-        serde_json::json!(["mcp_failed"]),
-        "降级必须说清是哪条判据触发的：DB 探针失败与外部 MCP 没连上该做的事完全不同: {after}"
+        serde_json::json!([]),
+        "`status: ok` 与空判据数组必须同源（否则「为什么降级」与「降级了没」互相矛盾）: {after}"
     );
     assert!(
         after["mcp"]["failed"].as_u64().unwrap() >= 1,
         "failed 为真实读数: {after}"
     );
     assert_eq!(after["mcp"]["total"], 2);
-    assert_eq!(after["db"]["ok"], true, "降级只因 MCP 失败");
+    assert_eq!(
+        after["db"]["ok"], true,
+        "DB 读数仍正常：外部能力与进程可用性是两件事"
+    );
 
     // 「哪一个失败了」必须写在读数里：只有计数时，多个 server 里坏的是哪一个得去翻启动日志，
     // 而这条读数存在的意义就是让人不必去翻日志。顺序稳定，便于逐次比对。
@@ -241,10 +253,10 @@ fn 失败详情按条目数与原因长度设限() {
     assert_eq!(failed_detail(Vec::new()), serde_json::json!([]));
 }
 
-/// 插件连接失败必须使健康判定降级——外部 watchdog 据此重启/告警。
-/// 同时验证 `plugins.failed` 与 `total` 为真实读数。
+/// 插件连接失败同样不改 `status`（与 MCP 同一口径：外部能力缺失 ≠ 进程不可用），
+/// 但 `plugins.failed` / `total` 必须是真实读数。
 #[tokio::test]
-async fn 插件失败时快照降级() {
+async fn 插件失败不改状态但读数真实() {
     let _guard = INTEGRITY_TEST_LOCK.lock().await;
     let (state, dir) = tmp_state_with(
         "coder-health-plugins-degraded",
@@ -263,18 +275,26 @@ async fn 插件失败时快照降级() {
     state.plugins.connect_eager().await;
     let after = snapshot(&state).await;
     assert_eq!(
-        after["status"], "degraded",
-        "插件失败必须降级（路由据此返回 503）: {after}"
+        after["status"], "ok",
+        "插件连不上是外部能力缺失，不是进程不可用: {after}"
+    );
+    assert_eq!(
+        after["degraded_because"],
+        serde_json::json!([]),
+        "ok 时判据数组必须为空: {after}"
     );
     assert_eq!(after["plugins"]["failed"], 1, "failed 为真实读数");
     assert_eq!(after["plugins"]["total"], 1);
     assert_eq!(after["plugins"]["idle"], 0);
-    assert_eq!(after["db"]["ok"], true, "降级只因插件失败");
-    assert_eq!(
-        after["degraded_because"],
-        serde_json::json!(["plugins_failed"]),
-        "判据码要指名道姓，别把插件失败混报成 MCP 失败: {after}"
-    );
+    assert_eq!(after["db"]["ok"], true, "一切读数正常，只是插件连不上");
+    // 失败仍必须点名（从 `status` 里拿掉后，这是唯一看得见它的地方）
+    let names: Vec<&str> = after["plugins"]["failed_detail"]
+        .as_array()
+        .expect("failed_detail 应为数组")
+        .iter()
+        .map(|v| v["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, vec!["bad"], "失败条目要被点名: {after}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -449,9 +449,11 @@ function RuntimeBlock({
             而用户会据此判断「我提交的排队内容没进去」。 */}
         <dd>{data.runs?.queued_total ?? '读不到'}</dd>
         <dt>MCP</dt>
-        <dd>{data.mcp ? `${data.mcp.connected}/${data.mcp.total} 已连` : '读不到'}</dd>
+        {/* 失败数必须报出来：MCP 连不上**不再**降级（外部能力缺失 ≠ 进程不可用，
+            见后端 `health::snapshot` 的判据分族），这里就是它在界面上唯一的总览入口。 */}
+        <dd>{data.mcp ? `${data.mcp.connected}/${data.mcp.total} 已连${data.mcp.failed ? ` · ${data.mcp.failed} 失败` : ''}` : '读不到'}</dd>
         <dt>插件</dt>
-        <dd>{data.plugins ? `${data.plugins.connected}/${data.plugins.total} 已连` : '读不到'}</dd>
+        <dd>{data.plugins ? `${data.plugins.connected}/${data.plugins.total} 已连${data.plugins.failed ? ` · ${data.plugins.failed} 失败` : ''}` : '读不到'}</dd>
       </dl>
 
       {/*

@@ -85,7 +85,9 @@ function serve() {
       const url = (req.url ?? '/').split('?')[0]
       if (url === '/api/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ status: 'degraded', degraded_because: ['mcp_failed'], uptime_secs: 5 }))
+        // 判据码必须是后端真会产出的那些（见 `health/mod.rs` 的 `reasons.push`）：
+        // `mcp_failed` 已不再降级，写它会让这个探针测一个真实世界里不存在的状态。
+        res.end(JSON.stringify({ status: 'degraded', degraded_because: ['db_probe_failed'], uptime_secs: 5 }))
         return
       }
       let file = url === '/' ? '/index.html' : url

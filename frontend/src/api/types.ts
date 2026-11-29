@@ -377,7 +377,13 @@ export type RunStatus = {
 // ---- 健康（routes/health.rs + ADR-19） ----
 
 export type Health = {
+  /**
+   * 进程可用性，不是「一切是否完美」。`degraded` 只由「这个进程能不能对外服务 /
+   * 该不该重启它」的判据触发（DB 探针失败 / 完整性失败 / 常驻任务停摆）；
+   * 外部能力（MCP / 插件）连不上**不**降级，它们的失败看下面的 `mcp` / `plugins` 读数。
+   */
   status: 'ok' | 'degraded' | string
+  /** 触发 `status: degraded` 的判据码（`ok` 时恒为空数组） */
   degraded_because: string[]
   /** 构建标识：与前端 `__BUILD__` 比对（ADR-19） */
   frontend_build?: string

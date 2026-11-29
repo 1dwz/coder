@@ -392,13 +392,17 @@ t('文档点名的端点都真实存在（单向：文档 → 代码）', () => 
  * 判据两侧取权威源：后 = `health/mod.rs` 里全部 `reasons.push("…")` 的字面量；
  * 前 = `CONFIGURATION.md` 里 `degraded_because` 那一行出现的反引号码。双向差集。
  *
+ * 下限写 3（而不是 4）是因为实现里真的只剩三个码（2026-12：MCP / 插件的失败不再
+ * 把进程判成降级，它们是外部能力缺失，见 `health::snapshot` 的判据分族）。这条下限
+ * 守的只是「正则没失联」——真实数量由上面的双向差集说了算。
+ *
  * 反向对照（2026-11-24 实测）：在 `health/mod.rs` 加一行
  * `reasons.push("cache_stale")` → 红并点名 `cache_stale`；还原即绿。
  */
 t('health 的 degraded_because 判据码与文档声明的集合一致', () => {
   const rs = readFileSync(path.join(ROOT, 'crates/app/src/health/mod.rs'), 'utf8')
   const impl = new Set([...rs.matchAll(/reasons\.push\("([a-z_]+)"\)/g)].map((m) => m[1]))
-  assert.ok(impl.size >= 4, `后端只解析到 ${impl.size} 个判据码（<4）—— reasons.push 写法变了`)
+  assert.ok(impl.size >= 3, `后端只解析到 ${impl.size} 个判据码（<3）—— reasons.push 写法变了`)
 
   const doc = readFileSync(path.join(ROOT, 'docs/CONFIGURATION.md'), 'utf8')
   // 按行找那一行。**必须用 `split(/\r?\n/)`**：本仓文档是 CRLF。
@@ -406,7 +410,7 @@ t('health 的 degraded_because 判据码与文档声明的集合一致', () => {
   assert.ok(line, 'CONFIGURATION.md 里找不到 degraded_because 那一行——写法变了，判据已失联')
   const declared = new Set([...line.matchAll(/`([a-z]+(?:_[a-z]+)+)`/g)].map((m) => m[1]))
   declared.delete('degraded_because') // 该行还写了字段名自己，不是判据码
-  assert.ok(declared.size >= 4, `文档只解析到 ${declared.size} 个判据码（<4）`)
+  assert.ok(declared.size >= 3, `文档只解析到 ${declared.size} 个判据码（<3）`)
 
   const onlyImpl = [...impl].filter((k) => !declared.has(k)).sort()
   const onlyDoc = [...declared].filter((k) => !impl.has(k)).sort()

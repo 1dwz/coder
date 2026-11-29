@@ -720,8 +720,8 @@ fn 握手超时与子进程崩判为瞬态() {
 /// 端到端：配置指向不存在的可执行文件 → 连接失败被标成**永久**，
 /// 且健康读数把两种失败分开报（`failed_permanent` / `failed_transient`）。
 ///
-/// 这条守的是「`degraded_because` 只有 `mcp_failed` 一个码」时无法回答的问题：
-/// 到底是该改配置，还是再等等。
+/// 这条守的是「只给一个汇总数」时无法回答的问题：到底是该改配置，还是再等等。
+/// （MCP 失败不再影响 `/api/health.status`：外部能力缺失不等于进程不可用。）
 #[tokio::test]
 async fn 不存在的可执行文件被标为永久失败() {
     let data = tmp_mcp_dir("perm-data");

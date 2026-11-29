@@ -358,9 +358,9 @@ describe('右栏 · 四块读数', () => {
   })
 
   it('降级时给出判据码，而不是只说「降级」', async () => {
-    renderPanels({ health: { ...HEALTHY, status: 'degraded', degraded_because: ['mcp_failed', 'db_slow'] } })
+    renderPanels({ health: { ...HEALTHY, status: 'degraded', degraded_because: ['db_probe_failed', 'resident_stalled'] } })
     await waitFor(() => expect(screen.getByText(/降级/)).toBeTruthy())
-    expect(screen.getByText(/mcp_failed, db_slow/)).toBeTruthy()
+    expect(screen.getByText(/db_probe_failed, resident_stalled/)).toBeTruthy()
   })
 
   it('没有打开的会话：各块各自说清（而不是整栏空白）', async () => {
