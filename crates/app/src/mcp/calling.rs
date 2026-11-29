@@ -4,8 +4,8 @@
 //! `impl` 块（Rust 允许）：`implHead` / `implTail` 显式声明接缝，不靠猜。
 
 use crate::mcp::{
-    result_to_json, run_with_timeout, split_full_name, strip_private_args, McpManager, McpStatus,
-    DEFAULT_CALL_TIMEOUT,
+    result_to_json, run_with_timeout, split_full_name, strip_private_args, McpFailureKind,
+    McpManager, McpStatus, DEFAULT_CALL_TIMEOUT,
 };
 
 use rmcp::model::CallToolRequestParams;
@@ -150,7 +150,7 @@ impl McpManager {
                         None,
                         tools.iter().map(|t| t.name.clone()).collect(),
                     ),
-                    McpStatus::Failed { error } => ("failed", Some(error.clone()), Vec::new()),
+                    McpStatus::Failed { error, .. } => ("failed", Some(error.clone()), Vec::new()),
                 };
                 serde_json::json!({
                     "name": s.name,
@@ -189,18 +189,33 @@ impl McpManager {
         (total, connected, idle, failed)
     }
 
-    /// 失败条目的 `(名称, 原因)`，供 `/api/health` **点名**。
+    /// 失败条目的种类计数 `(永久, 瞬态)`，供健康读数区分「修配置就好」与「等等就好」。
     ///
-    /// 为什么不只给计数：`failed: 1` 只说明「配置了但连不上」，而 5 个 server 里到底是
-    /// 哪一个才是人要的答案 —— 没有名字就得去翻启动日志。
-    /// 计数口径与 [`health_stats`] 保持一致（都覆盖全部条目，含 disabled），
-    /// 否则名字数与 `failed` 对不上会让人以为读数坏了。
-    pub async fn failed_summaries(&self) -> Vec<(String, String)> {
+    /// 为什么需要它：`degraded_because` 里的 `mcp_failed` 以前把这两种情况压成同一件事。
+    /// 一个把 `command` 写成不存在路径的条目会**永远**让 `/api/health` 停在 degraded，
+    /// 而外部 watchdog 看到的只是「一直降级」，无从判断它是「该改配置」还是「该重启」。
+    pub async fn failure_kinds(&self) -> (usize, usize) {
         let guard = self.servers.read().await;
-        let mut out: Vec<(String, String)> = guard
+        let mut permanent = 0usize;
+        let mut transient = 0usize;
+        for s in guard.iter() {
+            if let McpStatus::Failed { kind, .. } = &s.status {
+                match kind {
+                    McpFailureKind::Permanent => permanent += 1,
+                    McpFailureKind::Transient => transient += 1,
+                }
+            }
+        }
+        (permanent, transient)
+    }
+
+    /// 失败条目的 `(名称, 原因, 种类)`，供 `/api/health` 点名并说明该改什么。
+    pub async fn failed_details(&self) -> Vec<(String, String, McpFailureKind)> {
+        let guard = self.servers.read().await;
+        let mut out: Vec<(String, String, McpFailureKind)> = guard
             .iter()
             .filter_map(|s| match &s.status {
-                McpStatus::Failed { error } => Some((s.name.clone(), error.clone())),
+                McpStatus::Failed { error, kind } => Some((s.name.clone(), error.clone(), *kind)),
                 _ => None,
             })
             .collect();

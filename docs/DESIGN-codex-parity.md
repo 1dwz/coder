@@ -34,6 +34,23 @@ codex 侧事实的唯一来源是 `.tmp/codex-mechanisms.md`（a–l 十二节�
 
 ---
 
+## 3. 子代理（2026-11-29 新增，与 codex 的 subagent 不同构）
+
+本仓的 `run_subagent`（`crates/app/src/subagent/`）**不自研 agent 循环**，而是把任务派给
+外部 `codex exec` 进程。理由与边界：
+
+- **取舍**：不共享父会话历史、不把中间事件流回注父会话——只交付一段最终正文。
+  codex 侧用 parent-history 引用与 zstd 压缩会话日志做同一件事，但那是它的内部实现，
+  本仓既拿不到也不该抄（抄一半就是第二套上下文装配，那正是 2026-11-28 删除的成因）。
+- **为什么必须另起进程**：`idx_runs_one_active` 决定「同一会话至多一个活跃 run」，
+  子代理若复用父会话就必然与父 run 抢槽（见 `.coder/memory/agent-任务生命周期.md`）。
+- **不开放 `danger-full-access`**：`sandbox` 只接受 `read-only` / `workspace-write`。
+  §2.1 已判定本仓不做 OS 级沙箱；把 full-access 开放给模型在运行期选，等于绕过那个结论。
+- **四个实测陷阱**（`.cmd` 包装 / stdin 必须 null / 正文取事件流非空尾条 / 非 git 需
+  `--skip-git-repo-check`）记在 `.coder/memory/codex-CLI子代理调用.md`，改之前先读。
+
+---
+
 ## 2. 明确不做
 
 两条都是**决定过的不做**，不是「还没做」。每条写清理由、替代方案与重新评估条件——否则下一个人会把它当成遗漏重做一遍。

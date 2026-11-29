@@ -117,6 +117,10 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "create_goal" => Some(crate::goal::tool::CREATE_GOAL_TOOL_NAME),
         "update_goal" => Some(crate::goal::tool::UPDATE_GOAL_TOOL_NAME),
         "get_goal" => Some(crate::goal::tool::GET_GOAL_TOOL_NAME),
+        // 子代理：模型常写成 `run-subagent`、并把 `_tool` 后缀带上（上半段的归一已处理）。
+        // 漏这一行会让它落到「未知工具」，而模型只看到「未知工具」时通常改成试
+        // 一个更模糊的名字，而不是回头读工具说明。
+        "run_subagent" => Some(crate::subagent::TOOL_RUN),
 
         _ => None,
     }

@@ -8,6 +8,21 @@
 
 ## 未发布
 
+- **新增 `run_subagent` 工具：把任务派给外部 codex CLI 执行**。模型可以在需要独立多步探索 /
+  改造时把任务交给 `codex exec`（非交互模式），本会话只等结果。子代理**不共享**本会话的
+  对话历史，只在父会话工作目录里自己读写文件，只交付一段最终正文。
+  - `sandbox` 缺省 `read-only`，要它改文件**必须显式**传 `workspace-write`；
+  - `timeout_secs` 缺省 600s、最大 3600s，超时会**终止整棵进程树**并如实报告（不留后台进程）；
+  - 同时运行上限 4，超限**立即拒绝**而不是排队；
+  - 本机找不到 codex 时该工具**完全不下发**（不会让模型去试一个注定失败的调用）。
+  - 可用 `CODER_CODEX_BIN` 指定 codex 路径。
+
+- **MCP 连接失败现在区分「永久」与「瞬态」**：`/api/health` 的 `mcp` 分区新增
+  `failed_permanent` / `failed_transient`，`failed_detail` 每条多一个 `kind` 字段。
+  配置指向不存在的可执行文件（`ENOENT`）、或缺 `command`/`url` 归为 `permanent`（改配置才有用）；
+  握手超时、子进程异常退出归为 `transient`（下一轮重连可能就好）。
+  以前两者在 `degraded_because` 里都是同一个 `mcp_failed`，运维只能翻启动日志才知道该改哪儿。
+
 - **移除 `.coder/system.md` 与 `.pi/system.md` 两个身份覆盖文件**：工作区身份文件不再被读取，
   写了不生效也不告警。主 agent 的身份只剩一条来源——角色文件（`<数据目录>/Agents/<id>.md`，
   会话级绑定或全局默认）或内置 Default。项目能改 system 的只剩追加段 `.coder/append_system.md`。

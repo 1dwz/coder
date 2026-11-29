@@ -3,7 +3,9 @@
 //! **`impl McpManager` 在原文件里是一整块**，切分后每个承载它的文件各写一个同类型
 //! `impl` 块（Rust 允许）：`implHead` / `implTail` 显式声明接缝，不靠猜。
 
-use crate::mcp::{connect_server, EntryKey, McpManager, McpServer, McpStatus};
+use crate::mcp::{
+    classify_failure, connect_server, EntryKey, McpFailureKind, McpManager, McpServer, McpStatus,
+};
 
 use std::sync::Arc;
 
@@ -166,14 +168,21 @@ impl McpManager {
                 }
                 Ok((addr, Err(error))) => {
                     claimed.push(addr.clone());
-                    tracing::error!(server = %addr.name, "MCP server 连接失败: {error}");
+                    // 分类只在这里做一次：错误串由 `connect_server` 拼装，种类由
+                    // `classify_failure` 判定，两处都不重复实现对方的那一半。
+                    let kind = classify_failure(&error);
+                    tracing::error!(
+                        server = %addr.name,
+                        kind = kind.as_str(),
+                        "MCP server 连接失败: {error}"
+                    );
                     let mut guard = self.servers.write().await;
                     if let Some(s) = guard.iter_mut().find(|s| s.matches(&addr)) {
                         // 同样要校验：被断开/禁用的 server 不应该因为一个失败的
                         // 在飞连接而被标成 Failed（那会让它出现在健康降级里，
                         // 而它实际上是用户主动关掉的）。
                         if Self::accepts_connect_result(s, &want_generation) {
-                            s.status = McpStatus::Failed { error };
+                            s.status = McpStatus::Failed { error, kind };
                         }
                     }
                 }
@@ -196,6 +205,8 @@ impl McpManager {
                                 if Self::accepts_connect_result(s, &want_generation) {
                                     s.status = McpStatus::Failed {
                                         error: format!("连接任务异常终止: {e}"),
+                                        // 任务被 panic/取消不是配置错误，下一轮重连有意义。
+                                        kind: McpFailureKind::Transient,
                                     };
                                 }
                             }
@@ -232,6 +243,8 @@ impl McpManager {
                 tracing::error!(server = %s.name, "MCP 连接未返回结果，标记为失败");
                 s.status = McpStatus::Failed {
                     error: "连接未返回结果（任务异常终止）".to_string(),
+                    // 同上：终止不等于配置坏，重试有意义。
+                    kind: McpFailureKind::Transient,
                 };
             }
         }

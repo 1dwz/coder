@@ -69,6 +69,11 @@ mod session_slot;
 mod settings;
 mod skills;
 mod state;
+/// 子代理：把一件独立的事派给外部 codex CLI 执行，**不自实现 agent 循环**。
+///
+/// 放在这里而不是归入 `tools`：它有自己的子进程 / 沙箱 / 并发名额判据，
+/// 而 `tools` 是「模型能调的内置工具」的集合；它对进程级副作用（起 codex）负责。
+mod subagent;
 mod system_prompt;
 /// 临时落盘的按时间窗回收（`out-*.txt` / `paste*.txt`）——**唯一实现**。
 ///

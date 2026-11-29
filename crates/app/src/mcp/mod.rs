@@ -203,8 +203,70 @@ pub enum McpStatus {
         running: Arc<RunningService<rmcp::RoleClient, ClientConfig>>,
         tools: Vec<common::ToolDef>,
     },
-    /// 连接失败（记录原因；后续任务会重试）
-    Failed { error: String },
+    /// 连接失败（记录原因与**失败种类**；后续任务会重试）
+    Failed {
+        error: String,
+        /// 失败能不能靠「等一等 / 修配置 / 装依赖」自己好起来。
+        ///
+        /// 为什么必须分类而不是只记一句错误文本：`Failed` 同时装着两件性质不同的事——
+        /// ① **永久**失败（`command` 指向的可执行文件不存在、只有 `url`/`command` 都没配），
+        ///    重连一万次结果一字不差；② **瞬态**失败（握手超时、子进程崩了一次），
+        ///    下一轮可能就好了。此前两者在健康读数里长得一模一样，于是「配置写错了一个路径」
+        ///    会**永远**让 `/api/health` 停在 degraded（本仓真实发生过：ida-pro-mcp 少写
+        ///    `--stdio`、browser 的 `dist/` 没构建），而人只能去翻启动日志才知道该改哪儿。
+        kind: McpFailureKind,
+    },
+}
+
+/// MCP 连接失败的**种类**：决定「要不要再试」与「该给人什么动作」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum McpFailureKind {
+    /// 永久失败：配置本身决定了它不可能连上（可执行文件不存在 / 配置缺字段）。
+    /// 重连无意义，修的是配置或环境。
+    Permanent,
+    /// 瞬态失败：握手超时、子进程异常退出等，下一轮重连有意义。
+    Transient,
+}
+
+impl McpFailureKind {
+    /// 展示用的判据码（与 `degraded_because` 同一套命名口径：小写下划线）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Permanent => "permanent",
+            Self::Transient => "transient",
+        }
+    }
+}
+
+/// 把一条连接错误**按可自愈性**归类（唯一实现，`connect_many` 与测试共用）。
+///
+/// 判据是「重试有没有意义」，不是「错误文本好不好看」：
+/// - `command` 指向的路径根本不存在（Windows `ENOENT` 表现为退出码 `-4058`，
+///   错误串里同时带 `ENOENT` 与 `program not found`）→ 永久；
+/// - 配置缺 `command` 与 `url`、或字段为空 → 永久（这是配置校验错误，不是网络抖动）；
+/// - 其余（超时 / 握手被拒 / 子进程启动后立刻关闭）→ 瞬态，下一轮再试有意义。
+///
+/// **宁可把瞬态误判成瞬态**：把一次真实超时标成永久会让用户以为配置坏了去乱改配置。
+/// 反过来（永久标成瞬态）只是多一次必然失败的重试，代价是一次握手超时。
+pub(in crate::mcp) fn classify_failure(error: &str) -> McpFailureKind {
+    // 配置校验错误：`build_transport` 的原话。
+    if error.contains("配置缺少 command 或 url")
+        || error.contains("command 为空")
+        || error.contains("url 为空")
+    {
+        return McpFailureKind::Permanent;
+    }
+    // 可执行文件 / 命令不存在：node 的 `ENOENT`、Windows 的 `program not found`、
+    // Rust `std::io` 的 `entity not found`。
+    let lower = error.to_lowercase();
+    if lower.contains("enoent")
+        || lower.contains("program not found")
+        || lower.contains("entity not found")
+        || lower.contains("no such file")
+    {
+        return McpFailureKind::Permanent;
+    }
+    McpFailureKind::Transient
 }
 
 impl McpServer {

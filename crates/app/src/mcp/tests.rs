@@ -667,6 +667,84 @@ fn write_json(path: &Path, body: &str) {
     std::fs::write(path, body).unwrap();
 }
 
+/// 失败分类的**唯一判据**：重试还有没有意义。
+///
+/// 反向对照（改坏即红）：把 `classify_failure` 的 `ENOENT` 分支删掉，
+/// `可执行文件不存在判为永久` 会从 Permanent 变成 Transient 而失败；
+/// 把 `配置缺少 command 或 url` 那句删掉，`配置缺字段判为永久` 跟着红。
+#[test]
+fn 可执行文件不存在判为永久() {
+    // node 在 Windows 上对不存在的 exe 报 ENOENT + 退出码 -4058（本机实测）；
+    // 这条串是实测抓到的原形，不是编的。
+    assert_eq!(
+        classify_failure("ERROR: ENOENT spawn C:/definitely/not/exist/node.exe ENOENT"),
+        McpFailureKind::Permanent
+    );
+    assert_eq!(
+        classify_failure("启动子进程 xxx 失败: program not found"),
+        McpFailureKind::Permanent
+    );
+    assert_eq!(
+        classify_failure("spawn error: entity not found"),
+        McpFailureKind::Permanent
+    );
+}
+
+#[test]
+fn 配置缺字段判为永久() {
+    assert_eq!(
+        classify_failure("配置缺少 command 或 url"),
+        McpFailureKind::Permanent
+    );
+    assert_eq!(classify_failure("command 为空"), McpFailureKind::Permanent);
+}
+
+/// 瞬态：这些下一次重连**有**意义，绝不能标成永久——
+/// 把一次真实超时标成永久会让用户以为配置坏了去乱改配置。
+#[test]
+fn 握手超时与子进程崩判为瞬态() {
+    assert_eq!(
+        classify_failure("握手失败（Auto: 握手失败: connection closed: discover response）"),
+        McpFailureKind::Transient
+    );
+    assert_eq!(
+        classify_failure("连接超时（>30s）"),
+        McpFailureKind::Transient
+    );
+    assert_eq!(
+        classify_failure("list_all_tools 失败: transport closed"),
+        McpFailureKind::Transient
+    );
+}
+
+/// 端到端：配置指向不存在的可执行文件 → 连接失败被标成**永久**，
+/// 且健康读数把两种失败分开报（`failed_permanent` / `failed_transient`）。
+///
+/// 这条守的是「`degraded_because` 只有 `mcp_failed` 一个码」时无法回答的问题：
+/// 到底是该改配置，还是再等等。
+#[tokio::test]
+async fn 不存在的可执行文件被标为永久失败() {
+    let data = tmp_mcp_dir("perm-data");
+    let proj = tmp_mcp_dir("perm-proj");
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": { "ghost": { "command": "definitely-not-real-binary-xyz" } } }"#,
+    );
+    let (mgr, root) = manager(&data, &proj);
+    mgr.ensure_eager_connected(&root).await;
+    let details = mgr.failed_details().await;
+    assert_eq!(details.len(), 1, "ghost 应当以失败告终");
+    assert_eq!(details[0].0, "ghost");
+    assert_eq!(
+        details[0].2,
+        McpFailureKind::Permanent,
+        "不存在的可执行文件是永久失败，重连一万次结果一样"
+    );
+    assert_eq!(mgr.failure_kinds().await, (1, 0), "永久 1、瞬态 0");
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
 /// 项目级 `mcp.json` 同名覆盖全局条目，未声明的仍取全局条目。
 /// 这是「全局与项目两处配置」的核心语义。
 #[test]

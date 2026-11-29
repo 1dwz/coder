@@ -98,6 +98,32 @@ fn failed_detail(items: Vec<(String, String)>) -> serde_json::Value {
     serde_json::Value::from(list)
 }
 
+/// MCP 失败条目：在 `(名称, 原因)` 之上多给一个 **`kind`**。
+///
+/// 为什么不能只给原因串：人要看的是「该做什么」——`permanent` = 改配置（可执行文件不存在 /
+/// 缺字段），`transient` = 下一轮重连可能就好。原因串本身答不了这个问题，
+/// 得靠人从一长串 `connection closed` 里猜。
+fn mcp_failed_detail(
+    items: Vec<(String, String, crate::mcp::McpFailureKind)>,
+) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = items
+        .into_iter()
+        .take(FAILED_DETAIL_MAX)
+        .map(|(name, error, kind)| {
+            let mut reason: String = error.chars().take(FAILED_REASON_MAX_CHARS).collect();
+            if error.chars().count() > FAILED_REASON_MAX_CHARS {
+                reason.push('…')
+            }
+            serde_json::json!({
+                "name": name,
+                "error": reason,
+                "kind": kind.as_str(),
+            })
+        })
+        .collect();
+    serde_json::Value::from(list)
+}
+
 /// 健康自省快照（JSON）。`/api/health` 直接返回。
 ///
 /// `status` 为总判定：`ok` = HTTP、DB 探针、完整性校验与外部工具（MCP / 插件）均正常；
@@ -133,8 +159,17 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     let (plugins_total, plugins_connected, plugins_idle, plugins_failed) =
         state.plugins.health_stats().await;
     // 「哪一个失败了」比「有几个失败了」有用：计数只能触发告警，名字才回答得了问题。
-    let mcp_failed_detail = failed_detail(state.mcp.failed_summaries().await);
+    // MCP 侧连失败种类一起给（永久 = 改配置 / 瞬态 = 再等等），插件侧不需要这个区分
+    // （插件是 HTTP，连不上几乎总是「服务没起」，重试本来就有意义）。
+    let mcp_failed_detail = mcp_failed_detail(state.mcp.failed_details().await);
     let plugins_failed_detail = failed_detail(state.plugins.failed_summaries().await);
+    // 失败**能不能自己好**：永久失败（配置指向不存在的可执行文件）重连一万次也一样，
+    // 瞬态失败（握手超时、子进程崩了一次）下一轮可能就好。两者的可执行动作完全不同
+    // ——「改配置」 vs 「再等等」——而以前它们在 `degraded_because` 里压成同一个码。
+    let (mcp_permanent, mcp_transient) = state.mcp.failure_kinds().await;
+    // 子代理（外部 codex CLI 进程）的并发占用：它是本进程起的子进程，无上限会撞满机器。
+    // 它**不**参与 `status` 判定：子代理跑完就没了，不是「当前状态坏了」。
+    let subagent_running = crate::subagent::running_count();
     // MCP / 插件失败即降级：「配置了但连不上」是能力缺失（工具集残缺），
     // 且不会自行恢复，必须让 watchdog 可见。idle/lazy 未连不算 failed。
     let mut reasons: Vec<&'static str> = Vec::new();
@@ -275,6 +310,12 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "connected": mcp_connected,
             "idle": mcp_idle,
             "failed": mcp_failed,
+            // 失败按「能不能自愈」拆开：`failed_permanent` = 改配置才有用（可执行文件不存在 /
+            // 配置缺字段），`failed_transient` = 下一轮重连可能就好。两者之和恒于 `failed`
+            // （这是拆分数，不是另一份计数口径）。`degraded_because` 仍只给一个 `mcp_failed`，
+            // 因为「要不要重启进程」对两种都是一样的「不靠重启解决」。
+            "failed_permanent": mcp_permanent,
+            "failed_transient": mcp_transient,
             // 失败的是**哪一个**、为什么：只有计数时人还得去翻启动日志。
             "failed_detail": mcp_failed_detail,
         },
@@ -286,6 +327,12 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "idle": plugins_idle,
             "failed": plugins_failed,
             "failed_detail": plugins_failed_detail,
+        },
+        "subagent": {
+            // 正在跑的外部 codex 进程数。上限见 `subagent::MAX_CONCURRENT`，超限时
+            // 派发会被**立即拒绝**（不是排队）——这里报出来是为了让「模型总说派不出去」
+            // 有一个可查的现场，而不是只能靠翻日志。
+            "running": subagent_running,
         },
         "llm": {
             // null = 本次进程还没调用过 LLM（不等于「好的」，也不等于「坏的」）。

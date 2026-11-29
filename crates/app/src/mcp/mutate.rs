@@ -67,7 +67,7 @@ impl McpManager {
                     "tools": names, "tools_count": names.len(),
                 })
             }
-            McpStatus::Failed { error } => {
+            McpStatus::Failed { error, .. } => {
                 serde_json::json!({ "ok": false, "name": name, "status": "failed", "error": error })
             }
             _ => {

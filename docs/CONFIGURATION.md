@@ -1678,12 +1678,14 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `use_skill` / `use_command` | `use_skill` 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段；`use_command` 加载命令指引，清单见上下文的「可用命令」段 |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 | `get_goal` / `create_goal` / `update_goal` | 持久目标的读写（见 §2.15）：`get_goal` 只读；`create_goal` 只在用户/系统**显式要求**时新建，已有未完成目标时失败；`update_goal` 只能标记 `complete` / `blocked` / `paused`（`paused` 必须来自用户明确要求），恢复与预算状态由用户或宿主控制。三个工具在 `goal_enabled` 关闭时**完全不下发** |
+| `run_subagent` | 把一个可独立完成的任务派给**外部 codex CLI** 执行（`codex exec` 非交互模式），默认等它跑完并返回它的最终正文。它**不共享**本会话对话历史，只在父会话 cwd 里自己读写文件；`sandbox` 缺省 `read-only`，要它改文件**必须显式**传 `workspace-write`；`timeout_secs` 缺省 600、最大 3600，超时会终止子进程树并如实报告；同时运行上限 4，超限**立刻拒绝**而不是排队。本机没有 codex 时该工具**完全不下发**（判据 `tool_assembly::append_subagent_defs`） |
 
 以上即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
 `use_command` / `mcp_reconnect` / `todo_write` / `finish_task` 是**条件性内置工具**，
 由 `tool_assembly::append_conditional_defs` 与其余工具走同一条装配流水线；
 其中 `todo_write` / `finish_task` 是**协议工具**。目标工具同样条件性追加，
-判据是 `goal::enabled`（`tool_assembly::append_goal_defs`）。
+判据是 `goal::enabled`（`tool_assembly::append_goal_defs`）；子代理工具按
+「本机能否找到 codex 可执行文件」追加（`tool_assembly::append_subagent_defs`）。
 
 ### 6.2 查询 API
 
