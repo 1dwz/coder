@@ -12,6 +12,13 @@
   `Default.md`，代码内嵌、文档、规则与记忆里的全部引用同步。**只有文件名变了**：常量仍是
   `DEFAULT_ROLE`，角色 id 仍是 `worker`，已存的 `agent_role` 设置与接口路径照旧，正文一个字没动。
 
+- **内置默认身份不再承载行为纪律**（2026-12）：`Default.md` 里原有的
+  「Secrets & Sensitive Data」「No Fabricated Completion」「Failure Escalation & Stop-Loss」
+  「Delivery Quality」四段与内置规则的中文条款语义重复，已整段删除——项目一写
+  `.coder/system.md` 就整份换掉它，纪律写在这里会在那一刻与仍在生效的规则打架。
+  身份正文现在只留「我是谁、我怎么说、我有哪些工具与记忆」；行为纪律的唯一载体是内置规则
+  （`coder-boundaries-and-secrets` / `coder-evidence-and-limits` / `coder-delivery` 等）。
+
 - **不再接受「汇报进度后问要不要继续」**：内置规则要求一个任务从开工到收尾连续做完，只有
   不可逆删除 / 凭据 / 对外发布这三件事允许停下来问人；交付状态 `partial` 只留给「被外部挡住」
   （缺凭据、缺授权、缺只有你知道的值），「还剩几步要不要继续」不属于它。模型写到
@@ -22,6 +29,11 @@
   `内置 Worker` 变成 `内置 Default`（两处同源，不会出现「下拉叫 Default、身份来源叫 Worker」）。
   **只有显示名变了**：id 仍是 `worker`，已存的 `agent_role` 设置与接口路径 `/api/agents/worker/body`
   都照旧，角色文件与项目 `.coder/system.md` 的优先级不变。
+
+- **结论卡必须能被单独读懂**：内置交付规则新增一节——把结论卡单独拿给别人看，他得能回答
+  「做成了什么 / 凭什么信 / 还剩什么没解决」，跑过但失败的那次也要上卡（`ok:false`），
+  按默认值拍板的地方要点名，需要人接手才生效的动作（迁移、重启、重新部署、手填配置）
+  写在卡上，不可逆动作写明回滚方式。交付状态 `done` 允许带缺口，但缺口必须写出来。
 
 - **移除 Windows 原生通知与桌面壳联动**：任务结束 / 模型提问时不再弹系统通知，
   `POST /api/notify/{settings,test,event,focus}` 四个端点、`/api/health` 的 `pake` 与 `notify`

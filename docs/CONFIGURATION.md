@@ -429,7 +429,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 | 常量 | 用途 |
 | --- | --- |
 | `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `Default.md`（项目可只替换这一段） |
-| `prompt_builtin/Default.md` | 身份正文（人格 / 角色锚定 / 防注入 / 连续性 / 交付形态） |
+| `prompt_builtin/Default.md` | 身份正文（人格 / 角色锚定 / 工具获取 / 业务链复现 / 连续性 / 记忆与技能沉淀）。**只有身份**：行为纪律一律住内置规则 |
 | `crates/common/build-in-rules/coder-*.md` | 注入规则（行为条款 + 本机真实边界）。八份 `alwaysApply: true` 每轮整段注入；其余按 `description` 只列介绍行 |
 | `SYSTEM_TEMPLATE` | 把五个标签装配成 system 的 minijinja 模板 |
 
