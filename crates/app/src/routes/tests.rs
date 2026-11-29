@@ -1887,14 +1887,14 @@ async fn 技能端点按cwd列出工作区层() {
         rows[0]["layer"], "workspace",
         "必须如实报出它来自哪一层（同名覆盖后仍要能看出谁生效）: {v}"
     );
-    // 三层目录清单：顺序即优先级，且 `exists` 是真实探测
+    // 两层目录清单：顺序即优先级，且 `exists` 是真实探测
     let dirs = v["dirs"].as_array().cloned().unwrap_or_default();
     let layers: Vec<&str> = dirs.iter().filter_map(|d| d["layer"].as_str()).collect();
-    assert_eq!(layers, vec!["workspace", "pi", "global"], "{v}");
+    assert_eq!(layers, vec!["workspace", "global"], "{v}");
     let exists: Vec<bool> = dirs.iter().filter_map(|d| d["exists"].as_bool()).collect();
     assert_eq!(
         exists,
-        vec![true, false, false],
+        vec![true, false],
         "`exists` 必须是真探测（只有 .coder/skills 存在）: {v}"
     );
 

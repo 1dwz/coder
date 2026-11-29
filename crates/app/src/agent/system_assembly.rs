@@ -16,8 +16,9 @@ const SYSTEM_TEMPLATE: &str = crate::prompt_builtin::SYSTEM_TEMPLATE;
 /// 组装系统提示词与首轮上下文，返回 `(system, context)`。
 ///
 /// - `system`：主 agent 的 system 全文。各变量由 [`render_system`] 装配；
-///   角色可被 `.coder/system.md` / `.pi/system.md` 替换（**只换角色**，其余变量照常注入），
-///   技能 / lazy MCP / 命令清单进 `<capabilities>` 段。
+///   角色取自会话绑定 / 全局默认的 `Agents/<id>.md`（**只换角色**，其余变量照常注入），
+///   技能 / lazy MCP / 命令清单进 `<capabilities>` 段。项目级只剩 `.coder/append_system.md`
+///   追加段；`.coder/system.md` / `.pi/system.md` 两个身份覆盖通道已删除。
 /// - `context`：**首轮 user 消息**。搬进 `<capabilities>` 之后它只剩「工作区不存在」这类
 ///   一次性通知，正常会话里为空串（= 不发该消息）。
 ///
@@ -31,7 +32,7 @@ pub async fn build_system_prompt(
     touched: &[String],
 ) -> (String, String) {
     let ov = crate::identity::load(&state.db, cwd, session);
-    let role_source = crate::identity::role_source(&state.db, cwd, session);
+    let role_source = crate::identity::role_source(&state.db, session);
     let role = ov
         .role
         .as_deref()
@@ -222,7 +223,7 @@ pub async fn build_system_text(
     touched: &[String],
 ) -> String {
     let ov = crate::identity::load(db, cwd, session);
-    let role_source = crate::identity::role_source(db, cwd, session);
+    let role_source = crate::identity::role_source(db, session);
     let role = ov
         .role
         .as_deref()

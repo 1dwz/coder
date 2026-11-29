@@ -8,14 +8,25 @@
 
 ## 未发布
 
+- **移除 `.coder/system.md` 与 `.pi/system.md` 两个身份覆盖文件**：工作区身份文件不再被读取，
+  写了不生效也不告警。主 agent 的身份只剩一条来源——角色文件（`<数据目录>/Agents/<id>.md`，
+  会话级绑定或全局默认）或内置 Default。项目能改 system 的只剩追加段 `.coder/append_system.md`。
+  `GET /api/prompt` 的 `role_source` 不再可能回一个文件路径。
+
+- **移除 `.pi/skills` 兼容层**：技能只剩两层（工作区 `.coder/skills` / 全局 `<数据目录>/skills`），
+  放在 `.pi/skills` 里的技能不再被发现，`GET /api/skills` 的 `dirs` 也只有两层。
+  操作者要求**不再兼容其它编程工具的配置**，这两条是同一决定的两半。
+  **需要动作**：若某个工作区依赖 `.pi/system.md` 或 `.pi/skills/`，把身份改写成
+  `<数据目录>/Agents/<id>.md`，把技能目录移进 `.coder/skills/`。
+
 - **内置默认身份的文件名跟显示名对齐**：`crates/app/src/prompt_builtin/worker.md` 改名为
   `Default.md`，代码内嵌、文档、规则与记忆里的全部引用同步。**只有文件名变了**：常量仍是
   `DEFAULT_ROLE`，角色 id 仍是 `worker`，已存的 `agent_role` 设置与接口路径照旧，正文一个字没动。
 
 - **内置默认身份不再承载行为纪律**（2026-12）：`Default.md` 里原有的
   「Secrets & Sensitive Data」「No Fabricated Completion」「Failure Escalation & Stop-Loss」
-  「Delivery Quality」四段与内置规则的中文条款语义重复，已整段删除——项目一写
-  `.coder/system.md` 就整份换掉它，纪律写在这里会在那一刻与仍在生效的规则打架。
+  「Delivery Quality」四段与内置规则的中文条款语义重复，已整段删除——用户换一份角色文件
+  就整份换掉它，纪律写在这里会在那一刻与仍在生效的规则打架。
   身份正文现在只留「我是谁、我怎么说、我有哪些工具与记忆」；行为纪律的唯一载体是内置规则
   （`coder-boundaries-and-secrets` / `coder-evidence-and-limits` / `coder-delivery` 等）。
 
@@ -27,10 +38,8 @@
 - **内置默认角色的显示名改为 `Default`**：设置页「角色」分区与输入区的角色切换器里，
   原来叫 `Worker` 的那一项现在叫 `Default`；`GET /api/prompt` 的 `role_source` 也从
   `内置 Worker` 变成 `内置 Default`（两处同源，不会出现「下拉叫 Default、身份来源叫 Worker」）。
-  **只有显示名变了**：id 仍是 `worker`，已存的 `agent_role` 设置与接口路径 `/api/agents/worker/body`
-  都照旧，角色文件与项目 `.coder/system.md` 的优先级不变。
-
-- **结论卡必须能被单独读懂**：内置交付规则新增一节——把结论卡单独拿给别人看，他得能回答
+  **  **只有显示名变了**：id 仍是 `worker`，已存的 `agent_role` 设置与接口路径 `/api/agents/worker/body`
+  都照旧，角色文件的优先级不变（工作区身份文件已在同一批删除）。**结论卡必须能被单独读懂**：内置交付规则新增一节——把结论卡单独拿给别人看，他得能回答
   「做成了什么 / 凭什么信 / 还剩什么没解决」，跑过但失败的那次也要上卡（`ok:false`），
   按默认值拍板的地方要点名，需要人接手才生效的动作（迁移、重启、重新部署、手填配置）
   写在卡上，不可逆动作写明回滚方式。交付状态 `done` 允许带缺口，但缺口必须写出来。

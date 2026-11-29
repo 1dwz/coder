@@ -18,7 +18,8 @@ import { LoadError, Loading, Section } from '@/features/settings/ui'
  * # 它改的是「新会话的默认值」
  *
  * 会话一旦发出第一条消息就锁定角色：system 是请求的第一个 token，历史里那些轮次是在
- * 另一个身份下产生的。换角色要新建会话。工作区若存在 `.coder/system.md`，它会盖过这里的选择。
+ * 另一个身份下产生的。换角色要新建会话。**角色是身份的唯一来源**：工作区身份文件
+ * （`.coder/system.md` / `.pi/system.md`）已删除，不会再盖过这里的选择。
  */
 export function RoleSection() {
   const { data, isLoading, error, refetch } = useAgents()
@@ -90,7 +91,8 @@ export function RoleSection() {
       </p>
       <p className="f-set__hint">
         角色是<strong>会话级</strong>的：发出第一条消息后锁定。想让已有对话换角色，请新建会话。
-        工作区里若存在 <code>.coder/system.md</code>，它会盖过这里的选择。
+        换身份只有这一条路：工作区身份文件（<code>.coder/system.md</code> /
+        <code>.pi/system.md</code>）已不再支持。
       </p>
       {agents.length === 0 ? <p className="f-set__hint">没有可选角色（后端未返回清单）。</p> : null}
       {agents.map((a) => {

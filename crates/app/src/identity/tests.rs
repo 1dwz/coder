@@ -1,4 +1,7 @@
-//! `identity` 的身份来源：工作区覆盖、会话角色与内置 Default。
+//! `identity` 的身份来源：会话角色与内置 Default。
+//!
+//! 反向对照（曾经的故障形态）：把 `.coder/system.md` / `.pi/system.md` 重新接回
+//! [`load`] 的解析链 → 「工作区身份文件必须不再生效」那条用例即红。
 
 use super::*;
 
@@ -18,68 +21,89 @@ fn db(tag: &str) -> (crate::db::Db, crate::paths::EnvGuard) {
 }
 
 #[test]
-fn 无项目覆盖时使用内置worker() {
+fn 无角色时使用内置worker() {
     let (db, _guard) = db("worker");
     let ws = tmp("worker");
     let got = load(&db, ws.to_string_lossy().as_ref(), None);
     assert_eq!(
         got.role.as_deref(),
         Some(crate::prompt_builtin::DEFAULT_ROLE),
-        "没有覆盖、没有角色时就是内置正文"
+        "没有角色时就是内置正文"
     );
     assert!(got.append.is_none());
     assert_eq!(
-        role_source(&db, ws.to_string_lossy().as_ref(), None).label(),
+        role_source(&db, None).label(),
         format!("内置 {}", crate::roles::DEFAULT_NAME),
         "身份来源标签必须用同一个显示名，不得另写一份字面量"
     );
 }
 
+/// 工作区身份文件（两个路径都是）**不再生效**：写了也不读，更不得出现在来源里。
+///
+/// 反向对照：把 `read_role` 加回 `resolve_role` → 第一、二条断言即红。
 #[test]
-fn coder覆盖优先且角色来源指向文件() {
-    let (db, _guard) = db("coder");
-    let ws = tmp("coder");
-    write(&ws.join(SYSTEM_FILE), "项目角色");
-    write(&ws.join(APPEND_FILE), "追加正文");
-    let got = load(&db, ws.to_string_lossy().as_ref(), None);
-    assert_eq!(got.role.as_deref(), Some("项目角色"));
-    assert_eq!(got.append.as_deref(), Some("追加正文"));
-    assert_eq!(
-        role_source(&db, ws.to_string_lossy().as_ref(), None).label(),
-        SYSTEM_FILE
-    );
-}
-
-#[test]
-fn pi路径在coder缺席时生效() {
-    let (db, _guard) = db("pi");
-    let ws = tmp("pi");
-    write(&ws.join(PI_SYSTEM_FILE), "PI 角色");
-    let got = load(&db, ws.to_string_lossy().as_ref(), None);
-    assert_eq!(got.role.as_deref(), Some("PI 角色"));
-    assert_eq!(
-        role_source(&db, ws.to_string_lossy().as_ref(), None).label(),
-        PI_SYSTEM_FILE
-    );
-}
-
-#[test]
-fn 空白与二进制角色文件按无处理() {
-    let (db, _guard) = db("empty");
-    let ws = tmp("empty");
-    write(&ws.join(SYSTEM_FILE), "  \n\t ");
-    std::fs::create_dir_all(ws.join(".pi")).unwrap();
-    std::fs::write(ws.join(PI_SYSTEM_FILE), [0u8, 159, 146, 150, 0]).unwrap();
+fn 工作区身份文件不再生效() {
+    let (db, _guard) = db("gone");
+    let ws = tmp("gone");
+    write(&ws.join(".coder/system.md"), "旧的项目角色");
+    write(&ws.join(".pi/system.md"), "旧的 PI 角色");
     let got = load(&db, ws.to_string_lossy().as_ref(), None);
     assert_eq!(
         got.role.as_deref(),
-        Some(crate::prompt_builtin::DEFAULT_ROLE)
+        Some(crate::prompt_builtin::DEFAULT_ROLE),
+        "两个身份文件都已移除支持，存在也不得生效"
+    );
+    assert_eq!(
+        role_source(&db, None).label(),
+        format!("内置 {}", crate::roles::DEFAULT_NAME)
     );
 }
 
-/// 会话角色压过内置、被工作区文件压过：优先级链唯一的实现是 `resolve_role`。
+#[test]
+fn 追加文件仍然生效() {
+    let (db, _guard) = db("append");
+    let ws = tmp("append");
+    write(&ws.join(APPEND_FILE), "追加正文");
+    let got = load(&db, ws.to_string_lossy().as_ref(), None);
+    assert_eq!(got.append.as_deref(), Some("追加正文"));
+    assert_eq!(
+        got.role.as_deref(),
+        Some(crate::prompt_builtin::DEFAULT_ROLE),
+        "追加段不得影响身份来源"
+    );
+}
+
+#[test]
+fn 空白与二进制追加文件按无处理() {
+    let (_db, _guard) = db("empty");
+    // 每个工作区**独立 tag**：`fresh_temp_dir` 只保证进程内唯一，两个断言单元共用一个 tag
+    // 会在夹具里互相 `remove_dir_all` 对方的目录。
+    let bin = [0u8, 159, 146, 150, 0];
+    for (tag, content) in [("empty", Some("  \n\t ")), ("empty-binary", None)] {
+        let ws = tmp(tag);
+        std::fs::create_dir_all(&ws).unwrap();
+        let path = ws.join(APPEND_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match content {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::write(&path, bin).unwrap(),
+        }
+        let got = load(&_db, ws.to_string_lossy().as_ref(), None);
+        assert!(
+            got.append.is_none(),
+            "{tag}：空白或二进制内容必须当作「无」，不得被当成正文下发"
+        );
+        assert_eq!(
+            got.role.as_deref(),
+            Some(crate::prompt_builtin::DEFAULT_ROLE)
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}
+
+/// 会话角色压过内置：优先级链唯一的实现是 `resolve_role`。
 ///
-/// 反向对照：把 `read_role` 的成功分支改成先去查角色 → 第二条断言即红。
+/// 反向对照：把 `role_id_for` 改回「先查全局默认、再看会话」→ 第二条断言即红。
 #[test]
 fn 角色与会话绑定按优先级生效() {
     let (db, guard) = db("role");
@@ -90,10 +114,7 @@ fn 角色与会话绑定按优先级生效() {
     crate::roles::select(&db, "reviewer").unwrap();
     let got = load(&db, ws.to_string_lossy().as_ref(), None);
     assert_eq!(got.role.as_deref(), Some("只评不改。"));
-    assert_eq!(
-        role_source(&db, ws.to_string_lossy().as_ref(), None).label(),
-        "角色 reviewer"
-    );
+    assert_eq!(role_source(&db, None).label(), "角色 reviewer");
 
     // 会话绑定优先于全局默认
     crate::roles::select(&db, crate::roles::DEFAULT_ID).unwrap();
@@ -102,13 +123,10 @@ fn 角色与会话绑定按优先级生效() {
     let got = load(&db, ws.to_string_lossy().as_ref(), Some(&sid));
     assert_eq!(got.role.as_deref(), Some("只评不改。"));
 
-    // 工作区文件压过角色
-    write(&ws.join(SYSTEM_FILE), "项目角色");
+    // 工作区里旧的身份文件不再插手：不论会话绑了什么，都是角色赢。
+    write(&ws.join(".coder/system.md"), "旧的项目角色");
     let got = load(&db, ws.to_string_lossy().as_ref(), Some(&sid));
-    assert_eq!(got.role.as_deref(), Some("项目角色"));
-    assert_eq!(
-        role_source(&db, ws.to_string_lossy().as_ref(), Some(&sid)).label(),
-        SYSTEM_FILE
-    );
+    assert_eq!(got.role.as_deref(), Some("只评不改。"));
+    assert_eq!(role_source(&db, Some(&sid)).label(), "角色 reviewer");
     drop(guard);
 }

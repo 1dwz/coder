@@ -6,15 +6,17 @@
 //! （`crates/common/build-in-rules/coder-*.md`，按规则系统的档位进上下文），不占用技能机制：
 //! 技能是「用户可增删的工作流程」，程序自身用法属于程序，两者职责不同。
 //!
-//! # 来源（三层，越靠前越具体即越优先，同名时先出现者胜出）
+//! # 来源（两层，越靠前越具体即越优先，同名时先出现者胜出）
 //!
 //! ```text
 //! <工作区>/.coder/skills/         项目级（本项目自己的技能；随工作区切换，无需设置）
-//! <工作区>/.pi/skills/            兼容层（`pi` 时代的工作区约定，与 `.coder/system.md` 同理）
 //! <数据目录>/skills/              全局（这台机器所有工作区共用；`settings.skills_dir` 非空时整目录替换它）
 //! ```
 //!
-//! 三层的**顺序即优先级**，由 [`resolve_scope`] 一处决定；`list_in_dirs` 只消费它。
+//! `.pi/skills/` 兼容层**已删除**（操作者要求不再兼容其它编程工具的配置）：放在那里的
+//! 技能不再被发现，也不会出现在 `GET /api/skills` 里。
+//!
+//! 两层的**顺序即优先级**，由 [`resolve_scope`] 一处决定；`list_in_dirs` 只消费它。
 //!
 //! **判据唯一**：[`resolve_scope`] 是「本轮有哪些技能」的唯一实现，四处消费者
 //! （工具装配 / 上下文段注入 / `use_skill` 执行 / `/技能名` 注入）必须共用它——各判一次
@@ -50,13 +52,6 @@ const DEFAULT_BODY_LIMIT: usize = 30 * 1024;
 /// 项目级技能目录（相对工作区根）。**最高优先**——本项目自己的技能，随工作区切换。
 pub const PROJECT_SKILLS_DIR: &str = ".coder/skills";
 
-/// 兼容的项目级技能目录（相对工作区根）。
-///
-/// `.pi/` 是历史遗留的工作区约定（与 `identity::PI_SYSTEM_FILE` 同源）。两者同时存在时
-/// **两份都参与扫描**（不同于身份文件「只读前者」）：技能是**可叠加**的资产，同名才覆盖；
-/// 用户把技能放在 `.pi/skills` 里，没有理由因为 `.coder/skills` 也存在就整层消失。
-pub const PI_SKILLS_DIR: &str = ".pi/skills";
-
 /// 技能清单进上下文段的条数上限（防技能目录膨胀挤占预算；超出会在段内声明省略数）。
 pub const MAX_SKILLS_IN_PROMPT: usize = 40;
 /// 技能清单中单条描述的字符上限（超出截断补省略号）。
@@ -89,8 +84,6 @@ pub const MAX_INJECTED_SKILLS: usize = 3;
 pub enum SkillLayer {
     /// 工作区：`<工作区>/.coder/skills/`。
     Workspace,
-    /// 兼容层：`<工作区>/.pi/skills/`。
-    Pi,
     /// 全局：`settings.skills_dir`，未设置则 `<数据目录>/skills/`。
     Global,
 }
@@ -100,7 +93,6 @@ impl SkillLayer {
     pub fn label(self) -> &'static str {
         match self {
             SkillLayer::Workspace => "workspace",
-            SkillLayer::Pi => "pi",
             SkillLayer::Global => "global",
         }
     }
@@ -123,7 +115,7 @@ pub struct Skill {
 
 /// **全局**技能目录：settings.skills_dir 优先，默认 `<数据目录>/skills`（`%APPDATA%\coder\skills`）。
 ///
-/// 只回答全局那一层——工作区两级由 [`resolve_scope`] 拼装（它需要 `cwd`）。
+/// 只回答全局那一层——工作区那层由 [`resolve_scope`] 拼装（它需要 `cwd`）。
 /// 设置页的「技能目录」字段对应的正是本函数，改动它不影响工作区内的 `.coder/skills`。
 pub fn resolve_dir(db: &Db) -> PathBuf {
     if let Ok(Some(custom)) = db.get_setting("skills_dir") {
@@ -153,21 +145,19 @@ pub struct Scope {
 
 /// 算出本轮生效的技能作用域。**唯一实现**（工具装配 / 上下文段 / `use_skill` 执行共用）。
 ///
-/// 顺序 = 优先级，三层（见模块文档）：
+/// 顺序 = 优先级，两层（见模块文档）：
 /// ① `<工作区>/.coder/skills`（项目级）
-/// ② `<工作区>/.pi/skills`（兼容层）
-/// ③ 全局 [`resolve_dir`]
+/// ② 全局 [`resolve_dir`]
 ///
 /// `cwd` 为空 = 没有工作区（设置页在没打开会话时的形态）：只留全局一层。
 /// **目录不做存在性校验**——不存在的目录由 [`scan_dir`] 返回空，那正是「这一层没技能」。
 ///
 pub fn resolve_scope(db: &Db, cwd: &str, _session: Option<&str>) -> Scope {
     let cwd = cwd.trim();
-    let mut dirs = Vec::with_capacity(3);
+    let mut dirs = Vec::with_capacity(2);
     if !cwd.is_empty() {
         let root = Path::new(cwd);
         dirs.push((root.join(PROJECT_SKILLS_DIR), SkillLayer::Workspace));
-        dirs.push((root.join(PI_SKILLS_DIR), SkillLayer::Pi));
     }
     dirs.push((resolve_dir(db), SkillLayer::Global));
     Scope { dirs, only: None }
@@ -237,7 +227,7 @@ pub fn scan_dir(dir: &Path, layer: SkillLayer) -> Vec<Skill> {
 /// 按 [`Scope`] 扫描多个目录，得到本轮真正可用的技能清单。
 ///
 /// 三个不可省的语义：
-/// 1. **先出现者获胜**：同名技能以**更具体那一层**为准（工作区 `.coder/skills` > `.pi/skills` > 全局）
+/// 1. **先出现者获胜**：同名技能以**更具体那一层**为准（工作区 `.coder/skills` > 全局）
 ///    ——用户在本项目里放一份同名技能，意图就是「这个项目用我这份」。后出现的同名项整条丢弃，
 ///    否则清单里会出现两个同名项而 `use_skill` 只命中前者，列表与可加载集合当场不一致。
 /// 2. **`only` 名单之外的技能不出现**。

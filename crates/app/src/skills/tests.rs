@@ -59,7 +59,7 @@ fn 技能目录不存在时清单为空() {
 }
 
 // ---------------------------------------------------------------------------
-// 工作区级技能（`.coder/skills` / `.pi/skills`）：三层优先级
+// 工作区级技能（`.coder/skills`）：两层优先级
 // ---------------------------------------------------------------------------
 
 /// 层标签与序列化名**必须一致**。
@@ -70,7 +70,7 @@ fn 技能目录不存在时清单为空() {
 /// → 本用例红。
 #[test]
 fn 层标签与序列化名一致() {
-    for l in [SkillLayer::Workspace, SkillLayer::Pi, SkillLayer::Global] {
+    for l in [SkillLayer::Workspace, SkillLayer::Global] {
         let j = serde_json::to_value(l).unwrap();
         assert_eq!(
             j.as_str(),
@@ -80,13 +80,13 @@ fn 层标签与序列化名一致() {
     }
 }
 
-/// 作用域的三层顺序：`.coder/skills` → `.pi/skills` → 全局；`cwd` 为空只剩全局。
+/// 作用域的两层顺序：`.coder/skills` → 全局；`cwd` 为空只剩全局。
 ///
 /// 这个顺序**就是**优先级（`list_in_dirs` 先出现者获胜），因此必须单独钉住：
 /// 顺序写反的症状是「项目里那份技能不生效，模型用着全局的旧版」，而清单里名字一模一样，
 /// 界面上完全看不出区别。
 #[test]
-fn 作用域顺序是工作区包pi再包全局() {
+fn 作用域顺序是工作区包全局() {
     let global = make_skill_dir("scope-order", &["g"]);
     let (db, data) = db_with_skills("scope-order", &global);
     let ws = std::env::temp_dir().join(format!("coder-skills-ws-order-{}", std::process::id()));
@@ -107,7 +107,7 @@ fn 作用域顺序是工作区包pi再包全局() {
             .iter()
             .map(|(_, l)| l.label())
             .collect::<Vec<_>>(),
-        vec!["workspace", "pi", "global"],
+        vec!["workspace", "global"],
         "层顺序即优先级，写反会让项目级技能静默失效: {:?}",
         layers(&scope)
     );
@@ -117,7 +117,7 @@ fn 作用域顺序是工作区包pi再包全局() {
         layers(&scope)
     );
     assert!(
-        scope.dirs[2].0 == global,
+        scope.dirs[1].0 == global,
         "最后一层必须是全局技能目录: {:?}",
         layers(&scope)
     );
@@ -132,7 +132,7 @@ fn 作用域顺序是工作区包pi再包全局() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
-/// 三层**叠加**且同名时更具体的那层胜出；不同的技能全都保留。
+/// 两层**叠加**且同名时更具体的那层胜出；不同的技能全都保留。
 ///
 /// 反向对照（已实测会红）：把 `resolve_scope` 的 `dirs` 顺序改成全局在前 → 同名项的
 /// `layer` 变成 `global`、`body` 取到全局那份，本用例两条断言同时红。
@@ -160,7 +160,7 @@ fn 工作区技能覆盖同名全局技能且不同的都保留() {
     assert_eq!(
         names,
         vec!["only-global", "only-ws", "shared"],
-        "三层叠加后不得丢技能，也不得出同名两份"
+        "两层叠加后不得丢技能，也不得出同名两份"
     );
 
     // 同名那份必须是项目级的
@@ -184,67 +184,51 @@ fn 工作区技能覆盖同名全局技能且不同的都保留() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
-/// `.pi/skills` 是**兼容层**：它参与叠加，但优先级低于 `.coder/skills`。
+/// `.pi/skills` 兼容层**已删除**：放在那里的技能不再被发现。
 ///
-/// 与身份文件（`.coder/system.md` **整份压过** `.pi/system.md`）不同：技能是可叠加的资产，
-/// `.pi/skills` 里那些不该因为项目也建了 `.coder/skills` 就整层消失。
+/// 这是与「身份文件只剩 `.coder/system.md`」同一次改动的一部分（操作者要求不再兼容
+/// 其它编程工具的配置）。反向对照：把 `PI_SKILLS_DIR` 那行加回 `resolve_scope`
+/// → `only-pi` 重新出现在清单里，本用例即红。
 #[test]
-fn pi技能目录参与叠加且让位给coder() {
-    let global = make_skill_dir("pi-layer", &["g"]);
-    let (db, data) = db_with_skills("pi-layer", &global);
+fn pi技能目录不再被发现() {
+    let global = make_skill_dir("pi-gone", &["g"]);
+    let (db, data) = db_with_skills("pi-gone", &global);
     let ws = std::env::temp_dir().join(format!("coder-skills-ws-pi-{}", std::process::id()));
-    for base in [".coder/skills", ".pi/skills"] {
-        for (name, body) in [
-            ("dup", &format!("{base} 的正文")),
-            ("only", &format!("{base} 独有")),
-        ] {
-            let d = ws.join(base).join(name);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(
-                d.join("SKILL.md"),
-                format!("---\nname: {name}\n---\n{body}"),
-            )
-            .unwrap();
-        }
-    }
-    // `.pi` 那份改成不同名字，才能验证「两层都参与」
-    std::fs::rename(ws.join(".pi/skills/only"), ws.join(".pi/skills/only-pi")).unwrap();
-    std::fs::write(
-        ws.join(".pi/skills/only-pi/SKILL.md"),
-        "---\nname: only-pi\n---\n.pi/skills 独有",
-    )
-    .unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+    let d = ws.join(".pi/skills/legacy");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("SKILL.md"), "---\nname: legacy\n---\n旧的兼容层").unwrap();
 
     let cwd = ws.to_string_lossy().into_owned();
-    let all = list_in_dirs(&resolve_scope(&db, &cwd, None));
-    let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+    let scope = resolve_scope(&db, &cwd, None);
     assert_eq!(
-        names,
-        vec!["dup", "g", "only", "only-pi"],
-        ".pi 层必须参与（only-pi 在场），且同名只留一条"
+        scope.dirs.len(),
+        2,
+        "作用域只剩工作区与全局两层: {:?}",
+        scope
+            .dirs
+            .iter()
+            .map(|(p, l)| (p.to_string_lossy().into_owned(), l.label()))
+            .collect::<Vec<_>>()
     );
-    // 同名 `dup` 与 `only` 都归 `.coder/skills`（它先扫）
-    for n in ["dup", "only"] {
-        assert_eq!(
-            all.iter().find(|s| s.name == n).unwrap().layer,
-            SkillLayer::Workspace,
-            "`.coder/skills` 必须压过 `.pi/skills`: {n}"
-        );
-    }
     assert!(
-        all.iter()
-            .any(|s| s.name == "g" && s.layer == SkillLayer::Global),
-        "全局层仍须在场"
+        !scope
+            .dirs
+            .iter()
+            .any(|(p, _)| p.to_string_lossy().contains(".pi")),
+        ".pi/skills 不得再参与扫描"
     );
+    let names: Vec<String> = list_in_dirs(&scope).into_iter().map(|s| s.name).collect();
+    assert!(!names.iter().any(|n| n == "legacy"), "{names:?}");
 
     let _ = std::fs::remove_dir_all(&global);
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&data);
 }
 
-/// `skills_dir` 只覆盖**全局**那一层，工作区两级不受它影响。
+/// `skills_dir` 只覆盖**全局**那一层，工作区那层不受它影响。
 ///
-/// 这条是把「三层」与「设置页那个字段」的职责边界钉死：设置一个绝对路径就把整个技能
+/// 这条是把「两层」与「设置页那个字段」的职责边界钉死：设置一个绝对路径就把整个技能
 /// 发现范围搬到机器别处，是很容易在不报错的情况下发生的事故。
 #[test]
 fn 设置里的技能目录只覆盖全局层() {
@@ -257,8 +241,8 @@ fn 设置里的技能目录只覆盖全局层() {
 
     let cwd = ws.to_string_lossy().into_owned();
     let scope = resolve_scope(&db, &cwd, None);
-    assert_eq!(scope.dirs.len(), 3, "覆盖设置不得减少层数");
-    assert_eq!(scope.dirs[2].0, global, "全局那一层必须仍是 skills_dir");
+    assert_eq!(scope.dirs.len(), 2, "覆盖设置不得减少层数");
+    assert_eq!(scope.dirs[1].0, global, "全局那一层必须仍是 skills_dir");
 
     let names: Vec<String> = list_in_dirs(&scope).into_iter().map(|s| s.name).collect();
     assert!(

@@ -128,11 +128,11 @@ describe('输入区：/ 命令与技能补全', () => {
   /**
    * 技能清单必须带 `cwd` 请求。
    *
-   * 三层技能（工作区 `.coder/skills` / `.pi/skills` / 全局）里，前两层**只由 cwd 决定**。
+   * 两层技能（工作区 `.coder/skills` / 全局）里，工作区那层**只由 cwd 决定**。
    * 不带它 → 后端只返回全局那一层 → 用户在项目里放的技能在 `/` 候选与设置页里
    * 凭空不存在，且没有任何报错（旧命令清单就踩过一次完全同形的坑）。
    */
-  it('技能清单必须带 cwd 请求（项目级那两层只由 cwd 决定）', async () => {
+  it('技能清单必须带 cwd 请求（工作区那层只由 cwd 决定）', async () => {
     const { skillsRequests } = renderWith([], [{ name: 'proj-only' }])
     await waitFor(() => expect(skillsRequests.length).toBeGreaterThan(0))
     const q = new URLSearchParams(skillsRequests[0]!.split('?')[1] ?? '')

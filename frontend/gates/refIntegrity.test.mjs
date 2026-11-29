@@ -18,8 +18,10 @@
 //     是有意保留旧名（本仓规则明确要求保留它们，否则读者会到处找）。
 //   · 文件路径：按仓库根解析（前端文件额外试 `frontend/` 前缀），markdown 相对链接按
 //     所在目录解析。**排除「运行期用户可能创建的位置」**（`.coder/system*.md`、`.coder/mcp.json`、
-//     `.coder/tools.json`、`.coder/modes/`、`.coder/agents/`、`.coder/tmp/`、`.pi/`、`specs/`）
+//     `.coder/tools.json`、`.coder/modes/`、`.coder/agents/`、`.coder/tmp/`、`specs/`）
 //     ——它们「现在不存在」是正常状态，不是断链。
+//     注意 `.pi/` 已从白名单删除：兼容层整份移除后，仍写 `.pi/...` 就是指向一个
+//     本仓**不支持**的路径，应当判红（否则旧说明会永久残留而无人发现）。
 //
 // 取向：**宁可漏报，不可误报**（误报会让人直接把这条门禁关掉，等于没有）。
 // 因此对所有可疑形态（通配 `*`、花括号展开、省略号、占位符 `<..>`）一律跳过。
@@ -157,7 +159,10 @@ const CODE_SRC = [
 
 /** 运行期用户可能创建的位置——「现在不存在」是正常状态。 */
 const RUNTIME_PATHS = [
-  '.coder/system', '.coder/append_system', '.coder/mcp.json', '.coder/tools.json',
+  // `.coder/system` / `.coder/append_system` 里只剩**追加段**（`.coder/append_system.md`）：
+  // 身份覆盖 `.coder/system.md` 已删除，如实写它的旧说明应当被判成断链，
+  // 所以那条前缀不再豁免。
+  '.coder/append_system', '.coder/mcp.json', '.coder/tools.json',
   '.coder/modes/', '.coder/agents/',
   // `.coder/tmp` 不带尾斜杠：记忆里既有 `<cwd>/.coder/tmp/paste*.txt`，也有裸写成
   // `.coder/tmp` 的（「其 `.coder/tmp` 下的过期文件」）。写成带尾斜杠时后者匹配不上，
@@ -167,9 +172,9 @@ const RUNTIME_PATHS = [
   // 与 `.coder/agents/` 同性质：**每个工作区各自一份**，不能（也不应）在本仓里存一份。
   '.coder/skills',
   // 目标规格书（`/goal` 留空时读它）：与上面同一性质——它是**用户在某工作区里手写**的
-  // 长程任务规格书，本仓自己不产生也不需要存一份。`.pi/` 已整条豁免，故只补 `.coder/` 那份。
+  // 长程任务规格书，本仓自己不产生也不需要存一份。
   '.coder/goal',
-  '.pi/', 'specs/',
+  'specs/',
 ]
 
 const isPlaceholder = (s) => /[*{}<>…[\]]/.test(s)

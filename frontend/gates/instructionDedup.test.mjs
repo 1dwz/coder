@@ -391,7 +391,9 @@ const RETIRED = [
   ['共享资源即使在工作区内也不属于你', 'are not exclusively yours'],
   ['失败后别盲目重推同一做法', 'mean the approach is wrong'],
   // `Handing work back` 条目（改写后仍限定「只能问外部东西」）。
-  ['项目级要求写文件而不是写进对话', 'a project-level role goes in `.coder/system.md`'],
+  // 锚点里的身份载体已从 `.coder/system.md` 改为角色文件——工作区身份文件已删除，
+  // 台账必须指向仍然存在的载体，否则下一个人会去追一个已删的路径。
+  ['项目级要求写文件而不是写进对话', 'a project-level role goes in'],
 ]
 
 // 权威指针用例已于 2026-11-20 删除：它守的是 `AGENTS.md` 里那一行指向

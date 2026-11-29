@@ -21,7 +21,6 @@
 //! <项目根>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局）
 //! <项目根>/.coder/rules/            项目级规则
 //! <项目根>/.coder/skills/           项目级技能（同名覆盖全局那份）
-//! <项目根>/.pi/skills/             兼容的项目级技能目录（`.pi/` 是历史工作区约定）
 //! <项目根>/.coder/memory/           工作区记忆（**可能每会话重建**，见 `crate::memory`）
 //! ```
 //!
@@ -116,7 +115,7 @@ fn user_home() -> Result<PathBuf, ()> {
 
 /// 全局技能目录（`<数据目录>/skills`）。
 ///
-/// 只回答全局那一层：工作区内的 `.coder/skills` / `.pi/skills` 由
+/// 只回答全局那一层：工作区内的 `.coder/skills` 由
 /// [`crate::skills::resolve_scope`] 拼装（它需要 `cwd`）。
 pub fn skills_dir() -> PathBuf {
     data_dir().join("skills")

@@ -44,10 +44,11 @@
    `rules` / `memory` / `capabilities` / `env`）装配成 system；
 2. `prompt_render::render(template, vars)` 渲染整份模板，失败时退回固定拼接并 `error!`
    （空 system 会让模型完全失去约束，是最难发现的一类故障）；
-3. `.coder/system.md`（优先）或 `.pi/system.md` 只替换 `role` 变量，其余变量照常注入；
+3. 身份只来自角色文件（`Agents/<id>.md`）或内置 Default，只替换 `role` 变量，其余变量照常注入；
 4. `.coder/append_system.md` 渲染后作为最后一个非空段追加。
 
-这两份文件只作用于主 agent。
+这两条是项目能改 system 的**全部**手段：`.coder/system.md` 与 `.pi/system.md`
+两个工作区身份文件已于 2026-12 删除（操作者要求不再兼容其它编程工具的配置）。
 
 ## 2. 为什么改成模板引擎
 
@@ -59,16 +60,16 @@
 
 现在加一段内容 = 加一个变量并在模板里放位置。判据是**装配只在模板里**：Rust 只负责取值与渲染。
 
-另一处是 `.coder/system.md` 的语义：旧实现「整份替换内置模板」，于是项目要自己写
-`{{project_context}}` 兜底，写漏了规则与记忆整份消失（静默）。现在项目只回答
-「你是什么身份」，规则与工作区事实由宿主统一注入——项目覆盖不需要、也不应该承担
-「维护规则与事实」的职责。
+另一处是身份覆盖的语义：旧实现「整份替换内置模板」，于是项目要自己写
+`{{project_context}}` 兜底，写漏了规则与记忆整份消失（静默）。现在身份只回答
+「你是什么身份」──由角色文件提供──规则与工作区事实由宿主统一注入，身份载体
+不需要、也不应该承担「维护规则与事实」的职责。
 
 ## 3. 变量
 
 | 变量 | 来源 | 可否被项目覆盖 |
 |---|---|---|
-| `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Default，id 仍是 `worker`），或工作区文件 | **可以**（见 §7.2） |
+| `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Default，id 仍是 `worker`），或会话绑定 / 全局默认角色（`Agents/<id>.md`） | **可以**（选角色，见 §7.2） |
 | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则 | 通过写文件 |
 | `memory` | 记忆库介绍行（取 frontmatter 的 `description`） | 通过写文件 |
 | `capabilities` | 技能清单 + 可按需加载的 MCP server 清单 | 通过写文件 |
@@ -88,7 +89,7 @@ system 每分钟变化一次，击穿上游 KV cache 前缀复用。模型事实
 ## 4. 模板源与变量值是两种契约
 
 `render` 接收的**变量值按字面保留**，不会被再求值；`render_fragment` 渲染**片段**
-（项目提供的身份段 / 追加段），片段里的 `{{ … }}` 会求值。
+（角色提供的身份段 / 追加段），片段里的 `{{ … }}` 会求值。
 
 两者不能合并：把变量值当模板再渲染一次，作者在身份正文里写一句 `{{ env }}` 就会意外插进环境段；
 反过来把项目文件按字面拼进去，作者就失去了用变量的能力。失败策略也不同——整份模板失败要
@@ -107,8 +108,8 @@ SYSTEM_TEMPLATE            装配模板（五个标签）
 **身份正文于 2026-11-29 整份替换**：操作者要求把 Pi 的 `APPEND_SYSTEM.md` 移植为 Coder 的
 默认系统指令。移植时按「会误用才常驻」的判据做了拆分——任务承诺 / 自检闸、动作边界与
 可反驳半径、证据与止损、工具获取与业务链复现、记忆沉淀与技能提炼这五段操作性条款改成
-宿主规则（见 §7.4），`Default.md` 只留人格与怎么说话。这样项目写一份 `.coder/system.md`
-换掉身份时，执行纪律不会跟着一起消失。
+宿主规则（见 §7.4），`Default.md` 只留人格与怎么说话。这样用户换一份角色
+（`Agents/<id>.md`）替换身份时，执行纪律不会跟着一起消失。
 
 **`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除**（连同 `<instructions>` 标签），
 它曾承载的 5 段行为契约与守它的六道用例（段集合 / 交叉引用 / 绝对动词边界 /
@@ -150,7 +151,7 @@ SYSTEM_TEMPLATE            装配模板（五个标签）
 **不要为了「加一段总是要看的要求」去改 `SYSTEM_TEMPLATE`**：模板里的固定段只能是身份，
 其余靠规则层（`alwaysApply` 就是其「每轮注入」档）。
 
-**身份与别的载体必须分家**（原因见 §2）：把行为要求并进身份后，项目写一份 `system.md` 就会
+**身份与别的载体必须分家**（原因见 §2）：把行为要求并进身份后，换一份角色就会
 顺手把它们整段换掉，且没有任何报错。**这道判据现已没有机械门禁**——契约 2026-11-20 删除时，
 守它那几道用例一并移除；现存的只有 `prompt_builtin::tests::内置正文无红线`（非空 / 无反斜杠 /
 无时间词）与 `身份段不含段头引用`（`【…】` 死指针）。
@@ -205,7 +206,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 | 类别 | 判据 | 载体 | 何时进场 |
 |---|---|---|---|
 | **常驻** | 不告诉它，它会**误用已注入的内容** | `DEFAULT_ROLE` / `env` / `rules`（`AGENTS.md` + alwaysApply 规则） | 每轮 |
-| **身份** | 换掉它只是「换一个人来干」，不是「少说一句」 | `prompt_builtin::DEFAULT_ROLE`，可被 `.coder/system.md` / `.pi/system.md` 替换 | 每轮按来源解析 |
+| **身份** | 换掉它只是「换一个人来干」，不是「少说一句」 | 角色文件 `Agents/<id>.md`，缺省回落 `prompt_builtin::DEFAULT_ROLE` | 每轮按来源解析 |
 | **注入规则** | 不告诉它，它只是**多查一次** | `crates/common/build-in-rules/coder-*.md` | 随规则档位（`alwaysApply` 八份、Description 档两份） |
 | **按需规则** | 同上，且正文只对特定任务有用 | `<数据目录>/rules/coder-*.md`（宿主自带，带 `description`） | 模型 `read_file` 时 |
 
@@ -226,20 +227,17 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 ### 7.2 内置 Default 身份来源（`identity::load`，命中即停）
 
-1. `<cwd>/.coder/system.md`
-2. `<cwd>/.pi/system.md`
-3. 会话绑定角色（`<数据目录>/Agents/<id>.md`；未绑定时取全局默认 `agent_role`）
-4. 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；
+1. 会话绑定角色（`<数据目录>/Agents/<id>.md`；未绑定时取全局默认 `agent_role`）
+2. 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；
    显示名是 `roles::DEFAULT_NAME`，id 仍是 `worker`）
 
-工作区文件赢，因为它更具体（「这个仓库里我就该怎么干活」）。它赢的时候**只贡献 `role`**；
-技能只来自工作区 / `.pi` / 全局三层，不再有角色专属技能层。
-内置 Default 是「人格 + 怎么说话」；操作性纪律住在宿主规则里，所以项目覆盖 `role` 不会把
+**身份只有这条链**：`.coder/system.md` / `.pi/system.md` 两个工作区身份文件已删除，
+不再参与解析。角色只贡献 `role`；技能只来自工作区 / 全局两层，没有角色专属技能层。
+内置 Default 是「人格 + 怎么说话」；操作性纪律住在宿主规则里，所以换角色不会把
 它们一起换掉（见 §5、§7.4）。
 
 **角色的边界**：角色只换 `role` 的正文，不派生执行模式、不带工具白名单、不创建成员会话。
-它与 `.coder/system.md` 是同一层语义（「以什么身份答」），只是载体不同——一个按工作区、
-一个按会话；优先级如上，工作区文件更具体。
+它是身份**唯一**的可配置载体，按会话生效与锁定。
 
 ### 7.3 不重建旧 `mode` / 多角色轴
 
@@ -277,7 +275,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 | 内容 | 住哪 |
 |---|---|
-| 身份 | `prompt_builtin::DEFAULT_ROLE`（`Default.md` 正文；可被 `.coder/system.md` / `.pi/system.md` 替换） |
+| 身份 | `prompt_builtin::DEFAULT_ROLE`（`Default.md` 正文；可被角色文件 `Agents/<id>.md` 替换） |
 | 行为纪律（所有工作区） | `crates/common/build-in-rules/coder-*.md`（按档位进 `<rules>`；`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 删除） |
 | 行为纪律（本项目） | `AGENTS.md` + `.coder/rules/` |
 | 规则与记忆怎么工作 | `crates/common/build-in-rules/coder-rules-architecture.md` 等宿主规则（按需 `read_file`） |
@@ -304,10 +302,11 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 - 多模式、会话级模式锁定、模式专属技能容器（`.coder/modes/<名>/skills/`）、
   `plan` 内部只读模式、`external = false` 极简模式：2026-10-22 整份删除。
 - `.coder/system.md` 曾是「默认模式模板的前置身份」，后改为「整份替换内置模板」，
-  2026-10-23 起改为**只替换身份变量**。
+  2026-10-23 起改为**只替换身份变量**；2026-12 连同 `.pi/system.md` 整份删除。
 - `.pi/system.md` / `system_append.md` / 全局 `system.md` 通道已于 2026-10-21 删除；
-  2026-10-23 起 `.pi/system.md` 作为**身份覆盖的兼容路径**恢复（`.coder/system.md` 优先），
-  其余旧通道不恢复。
+  2026-10-23 起 `.pi/system.md` 作为**身份覆盖的兼容路径**恢复（`.coder/system.md` 优先）；
+  2026-12 操作者要求不再兼容其它编程工具的配置，两个工作区身份文件一并删除，
+  身份只剩角色文件一条来源。`.pi/skills` 兼容层同批删除。
 - 内置提示词与内置规则的 `.md` 载体、`how-to-write-agent` 的落盘副本与按路径读取：
   2026-10-23 整份删除。
 - `full` / `lean` 两档位、身份文件里的 `<!-- tier: … -->` 声明、`models::Tier`、

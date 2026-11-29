@@ -58,7 +58,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 交付门禁 | `verification.rs`（+ `db/run_execs/`） | **改了文件就必须真跑过**：成功的 `run_command` / `run_background` 落 `run_execs`，`finish_task` 在解析参数前据此判一次（只认本 run）；`status=blocked` 放行，读不出读数时降级放行并告警 | 不解析结论文本、不猜意图：只回答「跑没跑过」，不问「跑通了没有」（后者由模型在 `checks` 块里按真实结果陈述） |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。身份优先级：`.coder/system.md` > `.pi/system.md` > 会话角色（`Agents/*.md`）> 内置 Default；`.coder/append_system.md` 追加在末尾 |
+| 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。身份优先级：会话角色（`Agents/*.md`）> 内置 Default；`.coder/append_system.md` 追加在末尾（工作区身份文件 `.coder/system.md` / `.pi/system.md` 已删除） |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
@@ -351,8 +351,8 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 `model_catalog.json`（models.dev 模型目录缓存，整体覆盖写）。
 
 **项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`rules/`、
-`memory/`、`commands/`、`skills/`（兼容层 `.pi/skills/`）。项目级 system 定制只走
-`.coder/system.md`（只换身份）+ `.coder/append_system.md`（追加在末尾）；其余要求走
+`memory/`、`commands/`、`skills/`。项目级 system 定制只剩 `.coder/append_system.md`
+（追加在末尾）；身份只能选角色（`<数据目录>/Agents/<id>.md`）。其余要求走
 `AGENTS.md` 或 `rules/`。
 
 **按会话 cwd 解析**是一条纪律：规则/记忆/MCP 都以**当前会话的
@@ -371,7 +371,7 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 | 想做的事 | 落点 | 别忘了 |
 | --- | --- | --- |
 | 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `pipeline.rs::MUTATING_TOOLS` 分类（有测试守着）、前端工具展示注册表（`features/thread/toolview/`） |
-| 改主 agent 的系统提示词 | 身份：`.coder/system.md`（优先）/ `.pi/system.md`；追加：`.coder/append_system.md`；随版本发布的内置正文：`prompt_builtin.rs` 的常量 | 系统覆盖**只换 `role` 变量**，规则 / 记忆 / 环境照常注入；加新段 = 加变量 + 改 `SYSTEM_TEMPLATE` 位置（不在 Rust 里拼） |
+| 改主 agent 的系统提示词 | 身份：角色文件 `<数据目录>/Agents/<id>.md`；追加：`.coder/append_system.md`；随版本发布的内置正文：`prompt_builtin.rs` 的常量 | 身份只换 `role` 变量，规则 / 记忆 / 环境照常注入；加新段 = 加变量 + 改 `SYSTEM_TEMPLATE` 位置（不在 Rust 里拼） |
 | 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |
 | 加一个 MCP server / 插件 | 配置文件，热重载自动接管 | 两条轴各自独立解析，写错一条不影响另一条 |
 | 加一个事件类型 | `event.rs` + 前端 `subscribeRun` | 终态必须是 `type=done/cancelled` **或** `terminal:true`，否则前端不收尾 |

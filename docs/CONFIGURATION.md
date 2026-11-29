@@ -51,7 +51,7 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | --- | --- |
 | `llm_models` | JSON 数组，全部模型配置（`ModelCfg`） |
 | `llm_active` | **默认模型**名（对应 `llm_models[].name`） |
-| `skills_dir` | **全局**技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`）；工作区内的 `.coder/skills` / `.pi/skills` 不受它影响且优先于它 |
+| `skills_dir` | **全局**技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`）；工作区内的 `.coder/skills` 不受它影响且优先于它 |
 
 > 早期版本的单模型字段（`llm_base_url` / `llm_api_key` / `llm_model`）已不再合成、也不再写入：
 > 模型配置只读 `llm_models`。这些键（含已废弃的 `max_iterations` 等）会在**启动时被自动删除**，不需要手工清理。
@@ -382,7 +382,7 @@ curl http://127.0.0.1:7610/api/settings
 ```
 system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**五个标签**装配而成
 ├─ <role>          内置 DEFAULT_ROLE（身份，正文住 prompt_builtin/Default.md）；可被
-│                  .coder/system.md（优先）或 .pi/system.md 替换（**只换这一段**）
+│                  角色文件（`<数据目录>/Agents/<id>.md`）替换（**只换这一段**）
 ├─ <rules>         AGENTS.md（全文）+ 宿主自带规则 + 全局规则 + 工作区规则里
 │                  `alwaysApply: true` 与命中 `globs` 的正文（其余只列介绍行）
 ├─ <memory>        记忆库介绍行（取 frontmatter 的 description；正文按需 read_file）
@@ -478,8 +478,9 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
   跨工具**调用形状**住在工作区规则 `.coder/rules/工具调用纪律.md`——它随项目走，
   不是每个 agent 都必须一样。
 
-**指令来源只有一条路径**：system = minijinja 模板把五个标签装配而成；项目能改的只有 `role`
-（`.coder/system.md` > `.pi/system.md`）与追加段（`.coder/append_system.md`）。
+**指令来源只有一条路径**：system = minijinja 模板把五个标签装配而成；项目能改的只有
+追加段（`.coder/append_system.md`）。身份只能选角色（`Agents/<id>.md`），
+`.coder/system.md` / `.pi/system.md` 两个工作区身份文件**已删除**。
 项目级要求写进 `AGENTS.md` 或 `.coder/rules/` 下的 `*.md`（需要正文每轮注入就标 `alwaysApply: true`）。
 
 ---
@@ -906,7 +907,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 
 
-## 2.9 单系统提示词（`.coder/system.md` + `.coder/append_system.md`）
+## 2.9 单系统提示词（角色 + `.coder/append_system.md`）
 
 主 agent **只有一条 system 装配路径**；身份可以选，但没有预设或编排模式（团队编排已删除）：
 
@@ -917,21 +918,21 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
    | 优先级 | 来源 | `role_source` 显示 |
    | --- | --- | --- |
-   | 1 | 工作区 `.coder/system.md` | `.coder/system.md` |
-   | 2 | 工作区 `.pi/system.md` | `.pi/system.md` |
-   | 3 | 会话绑定的角色（`<数据目录>/Agents/<id>.md`，按会话锁定） | `角色 <id>` |
-   | 4 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；显示名是 `roles::DEFAULT_NAME`，id 仍是 `worker`） | `内置 Default` |
+   | 1 | 会话绑定的角色（`<数据目录>/Agents/<id>.md`，按会话锁定） | `角色 <id>` |
+   | 2 | 全局默认角色（同一目录，`agent_role` 设置） | `角色 <id>` |
+   | 3 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；显示名是 `roles::DEFAULT_NAME`，id 仍是 `worker`） | `内置 Default` |
 
-   **项目文件压过内置正文**：工作区那份更具体，它存在时只替换 `role`，规则 / 记忆 / 能力清单 / 环境照常注入。
+   **身份只有这一条来源链**：`.coder/system.md` 与 `.pi/system.md` 两个工作区身份文件
+   已删除（操作者要求不再兼容其它编程工具的配置），写了也不生效。
    内置身份只含人格与说话方式；任务承诺、动作边界、证据止损、工具获取、记忆沉淀这些纪律住宿主规则，
    所以换掉 `role` 不会让它们一起消失。
 3. **没有档位（tier）这一维**：没有任何内置行为契约会被无条件注入。想要「更轻」就把身份本身写轻；
    读数类事实以代码与实测为准。
-4. 身份文件与追加文件都是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
+4. 追加文件是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
    与内置模板用同一套变量（但片段渲染失败时按原文保留，不拖垮整个 system）。
 5. `.coder/append_system.md` 存在且非空 → 渲染后作为**最后一个非空段**追加。
 
-两份项目文件都**只作用于主 agent**；项目级要求仍可写进
+追加文件**只作用于主 agent**；项目级要求仍可写进
 `AGENTS.md` 或 `.coder/rules/`（由 `rules` 变量注入）。
 
 **角色**（2026-11-29 恢复）：一个角色 = `<数据目录>/Agents/` 下的一份 `.md`，文件名即 id，
@@ -942,8 +943,8 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      `GET /api/agents/:id/body` 取正文。
    - **会话级且开口即锁**：首条 user 消息落库后切换返回 409——system 是请求的第一个 token，
      历史是在另一个身份下生成的。
-   - 换角色只影响 `role`；规则 / 记忆 / 能力清单 / 环境照常注入，工作区 `.coder/system.md`
-     仍压过它。**团队编排没有恢复**：没有成员子会话、委派工具或名册。
+   - 换角色只影响 `role`；规则 / 记忆 / 能力清单 / 环境照常注入，**没有东西能压过它**
+     （工作区身份文件已删除）。**团队编排没有恢复**：没有成员子会话、委派工具或名册。
 
 > 2026-11-28 的删除把「角色」与「团队编排」一起移除了；2026-11-29 只恢复角色这一半。
 
@@ -2052,15 +2053,14 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 <工作区>/.coder/rules/            项目级规则（递归收 `*.md`）
 <工作区>/.coder/memory/           工作区记忆
 <工作区>/.coder/skills/           项目级技能（同名覆盖全局那份）
-<工作区>/.pi/skills/             兼容的项目级技能目录
 ```
 
 解析优先级：`CODER_DATA_DIR` 环境变量（非空即用，最高优先）→ 平台默认：Windows `%APPDATA%\coder`（Roaming，`APPDATA` 缺失时回落 `~/.coder`）/ 类 Unix `$XDG_DATA_HOME/coder`（未设置则 `~/.local/share/coder`）。
 
 > 系统指令固定文案是 `crates/app/src/prompt_builtin.rs` 的常量（见 §1.4.1）。
-> 技能（Skills）分三层，顺序即优先级：`<工作区>/.coder/skills` → `<工作区>/.pi/skills` →
-> 全局（`<数据目录>/skills`，或 `skills_dir` 覆盖）。同名技能以更具体那一层为准；`.coder/system.md`
-> 与 `.pi/system.md` 的「只读前者」**不适用于技能**——技能是可叠加的资产，两层都参与。
+> 技能（Skills）分两层，顺序即优先级：`<工作区>/.coder/skills` →
+> 全局（`<数据目录>/skills`，或 `skills_dir` 覆盖），同名技能以更具体那一层为准。
+> `.pi/skills` 兼容层已删除（不再兼容其它编程工具的配置）。
 
 **一个技能 = 一个子目录 + `SKILL.md`**。frontmatter 只认三个键（其余键静默忽略，与记忆同口径）：
 
@@ -2186,5 +2186,6 @@ mock 缺失时该步**跳过并告警**（环境没准备好 ≠ 代码坏了）
 | 日志出现「自动压缩失败，降级为硬裁剪」 | 摘要调用失败（网络/额度），已自动降级，无需处理但建议检查模型可用性 |
 | 日志出现「强制压缩后重试」 | 触发溢出自恢复（2.3），上下文超窗口 |
 | 任务一直 running | 先看 `GET /api/health` 的 `uptime_secs`：进程刚起说明发生过重启。**任务重启后由 `recover_runs` 自动续跑**（不会停在 running）。查日志与 `GET /api/runs/:id/status` |
-| 改了 `.coder/system.md` / `.coder/append_system.md` / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）。两份 system 文件在**每轮**装配时读取，下一轮即生效；但首轮 system 已落库的部分不会改写历史。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃） |
+| 改了 `.coder/append_system.md` / 角色文件 / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）。追加段在**每轮**装配时读取，下一轮即生效；但首轮 system 已落库的部分不会改写历史。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃） |
+| 写了 `.coder/system.md` / `.pi/system.md` 不生效 | 这两条身份覆盖通道**已删除**（不再兼容其它编程工具的配置）。换身份只能写角色文件 `<数据目录>/Agents/<id>.md` 再选它（见 §2.9） |
 

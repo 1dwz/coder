@@ -107,14 +107,14 @@ crates/app/src/
                                工具参数 schema DSL——纯函数，不依赖任何业务模块
   tool_assembly.rs             工具集合装配（条件性追加 / 下发闸门）：认识每个工具定义
                                所在的模块；目录只管命名空间与 schema 缓存
-  identity.rs                  主 agent 身份正文：.coder/system.md / .pi/system.md / 内置 Default（id worker）
+  identity.rs                  主 agent 身份正文：角色（Agents/<id>.md）/ 内置 Default（id worker）
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
                                宿主自带说明也在这一层：`rules/host/` 把
                                `crates/common/build-in-rules/coder-*.md` 释放到
                                `<数据目录>/rules/`，覆盖式、只碰 `coder-` 前缀
   memory.rs                    记忆库：跨会话的事实缓存，两层（工作区 `.coder/memory/` / 全局）
-  skills.rs                    技能（三层：工作区 .coder/skills / .pi/skills / 全局）
+  skills.rs                    技能（两层：工作区 .coder/skills / 全局）
   mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）
   ask/ finish/ todo.rs         阻塞式提问；结束任务；结构化待办（右栏「待办」块的数据源）
   goal/                        /goal 持久目标（移植自 codex）：状态机、自动续跑、预算记账、
@@ -150,7 +150,6 @@ frontend/                      React 19 + TypeScript 前端（vite）——**唯
 docs/                          面向人的文档；索引与分层职责见 docs/README.md
 .coder/rules/                  规则（祈使句，每轮注入）
 .coder/memory/                 跨会话事实缓存（提示词里只注入介绍行，正文按需读）
-.coder/system.md               项目级主 agent system（整份替换内置模板）
 .coder/append_system.md        追加在 system 末尾（只作用于主 agent）
 ```
 

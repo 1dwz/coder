@@ -593,7 +593,7 @@ export const api = {
     }),
 
   skills: (cwd: string | null, signal?: AbortSignal) =>
-    // 技能分三层（工作区 `.coder/skills` / `.pi/skills` / 全局）：带 cwd 才能列出工作区那两层。
+    // 技能分两层（工作区 `.coder/skills` / 全局）：带 cwd 才能列出工作区那一层。
     // 旧实现不带参数，于是「项目里放的技能界面上完全不存在」（而后端本来就能给）。
     request<{ skills: SkillRow[]; dir?: string; dirs?: SkillDirRow[] }>('/api/skills', {
       signal,
@@ -830,11 +830,11 @@ type SkillRow = { name: string; description?: string; path?: string; layer?: Ski
 /**
  * 技能来源层（后端 `SkillLayer::label` / serde 同一个值）。
  *
- * 旧版的外置身份目录已移除；
- * 是有意的：刚选中的那个预设就是「我此刻要用的那套能力」。
+ * 只剩两层：工作区 `.coder/skills` 与全局。`.pi/skills` 兼容层已删除，`pi` 不再是合法值；
+ * 旧版的外置身份目录（`preset`）也已移除。
  */
-type SkillLayer = 'preset' | 'workspace' | 'pi' | 'global'
-/** `GET /api/skills` 的 `dirs`：本轮参与扇描的三层，顺序即优先级。 */
+type SkillLayer = 'workspace' | 'global'
+/** `GET /api/skills` 的 `dirs`：本轮参与扇描的两层，顺序即优先级。 */
 type SkillDirRow = { path: string; layer: SkillLayer; exists: boolean }
 /**
  * 一条命令（`commands::Command`，逐字段对齐）。

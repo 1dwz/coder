@@ -156,9 +156,10 @@ function CatalogSection({ cwd }: { cwd: string | null }) {
               <p className="f-set__hint">技能目录下没有任何 SKILL.md。</p>
             ) : null}
             <SkillList rows={skills.data?.skills ?? []} />
-            {/* 三层目录的**真实探测**（顺序即优先级）：只列存在的那些，
-                否则「我把技能放在 .pi/skills 里为何不生效」这个问题在界面上永远无从回答。
-                不带 cwd 时后端只回全局一层，这里也就只显示一行。 */}
+            {/* 两层目录的**真实探测**（顺序即优先级）：只列存在的那些，
+                否则「我把技能放在 .coder/skills 里为何不生效」这个问题在界面上永远无从回答。
+                不带 cwd 时后端只回全局一层，这里也就只显示一行。
+                （`.pi/skills` 兼容层已删除，不再出现在这个清单里。） */}
             {(skills.data?.dirs ?? []).filter((d) => d.exists).length > 0 ? (
               <ul className="f-set__list">
                 {(skills.data?.dirs ?? [])
@@ -270,7 +271,6 @@ function SkillList({ rows }: { rows: { name: string; description?: string; path?
 /** 技能层的中文字面（值是后端 `SkillLayer::label`，别自己拼）。 */
 const LAYER_LABEL: Record<string, string> = {
   workspace: '项目',
-  pi: '.pi（兼容）',
   global: '全局',
 }
 

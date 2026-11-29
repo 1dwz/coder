@@ -4620,18 +4620,20 @@ async fn 半截正文被消费后不得残留到下一轮() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `.coder/system.md` 只替换**角色变量**（规则 / 记忆 / 环境照常注入）；`.coder/append_system.md` 恒在末尾。
+/// 角色文件只替换**角色变量**（规则 / 记忆 / 环境照常注入）；`.coder/append_system.md` 恒在末尾。
 ///
-/// 这里守着三件事，任一错都是静默凝失：
+/// 这里守着四件事，任一错都是静默凝失：
 /// ① 角色真的被换掉（内置身份不在场）；
-/// ② 换掉的只是角色——规则层 / `<index>` / `<env>` **仍然在场**（否则项目写一份身份就等于
-///    废掉整套工作区约束，且没有任何报错）；
-/// ③ 追加段仍在最后一个非空段。
+/// ② 换掉的只是角色——规则层 / `<env>` **仍然在场**（否则换一份身份就等于废掉整套工作区约束，
+///    且没有任何报错）；
+/// ③ 追加段仍在最后一个非空段；
+/// ④ 已删除的工作区身份文件 `.coder/system.md` / `.pi/system.md` **不再有任何效果**
+///    （写了也不读，既不进 `<role>` 也不出现在追加位置）。
 ///
 /// 反向对照：把 `build_system_text` 里的 `ov.role.unwrap_or(prompt_builtin::DEFAULT_ROLE)` 改回「整份替换模板」
-/// 的旧写法，断言 ② 即红。
+/// 的旧写法，断言 ② 即红；把 `identity::read_role` 接回去，断言 ④ 即红。
 #[tokio::test]
-async fn 单系统覆盖只替换角色且追加恒在末尾() {
+async fn 角色文件只替换角色且追加恒在末尾() {
     let ws = crate::test_support::fresh_temp_dir("agent-system-override");
     let cwd = ws.to_string_lossy().to_string();
     let _pin = crate::test_support::pin_data_dir("agent-system-override-data");
@@ -4643,7 +4645,7 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
     // 不补的话宿主那批规则不在 `<rules>` 清单里——模型就永远不知道有它们可读。
     crate::rules::host::release().expect("释放宿主自带规则应成功");
 
-    // 没有项目文件 → 内置 Default（正文来自 `prompt_builtin::DEFAULT_ROLE`，随二进制走）
+    // 没有角色、没有项目文件 → 内置 Default（正文来自 `prompt_builtin::DEFAULT_ROLE`，随二进制走）
     let builtin = build_system_text(&db, &state, &cwd, None, None, &[]).await;
     assert!(
         builtin.contains(crate::prompt_builtin::DEFAULT_ROLE),
@@ -4656,17 +4658,25 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
         )),
         "身份来源应如实写成「内置 <显示名>」，且显示名取自 roles::DEFAULT_NAME：{builtin}"
     );
-    assert!(!builtin.contains("SYSTEM_OVERRIDE_MARKER"));
+    assert!(!builtin.contains("ROLE_FILE_MARKER"));
 
+    // 角色文件：`<数据目录>/Agents/<id>.md` 是**唯一**的身份来源
+    let data = std::path::PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap());
+    std::fs::create_dir_all(data.join("Agents")).unwrap();
+    std::fs::write(
+        data.join("Agents/tester.md"),
+        "---\nname: Tester\n---\nROLE_FILE_MARKER",
+    )
+    .unwrap();
+    crate::roles::select(&db, "tester").unwrap();
     std::fs::create_dir_all(ws.join(".coder")).unwrap();
-    std::fs::write(ws.join(".coder/system.md"), "SYSTEM_OVERRIDE_MARKER").unwrap();
     std::fs::write(ws.join(".coder/append_system.md"), "APPEND_MARKER").unwrap();
 
     let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
-    assert!(got.contains("SYSTEM_OVERRIDE_MARKER"), "{got}");
+    assert!(got.contains("ROLE_FILE_MARKER"), "{got}");
     assert!(
         !got.contains(crate::prompt_builtin::DEFAULT_ROLE),
-        "项目覆盖必须替换掉内置 Default 正文: {got}"
+        "选中的角色必须替换掉内置 Default 正文: {got}"
     );
     // ② 只是角色被换了：规则层仍在（`<instructions>` 已随内置契约整段删除，
     //    宿主说明已并入规则层，仍经 `<rules>` 下发）。
@@ -4688,11 +4698,11 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
         got.contains("## 唯一出口"),
         "alwaysApply 宿主规则的正文必须每轮注入: {got}"
     );
-    // 2026-11-29 拆出的纪律住宿主规则，就是为了这一幕：项目覆盖身份后它们仍在场。
+    // 2026-11-29 拆出的纪律住宿主规则，就是为了这一幕：换掉身份后它们仍在场。
     // 探针同样取小节标题——措辞会重写，标题代表「这份规则正文在场」。
     assert!(
         got.contains("## 开工即跑到底") && got.contains("## 按影响面分类，不按目录分类"),
-        "项目覆盖身份后，任务承诺与动作边界两份 alwaysApply 规则必须仍在: {got}"
+        "换掉身份后，任务承诺与动作边界两份 alwaysApply 规则必须仍在: {got}"
     );
     // 已删的旧规则名不得再出现在清单里（不然模型会去 `read_file` 一个不存在的文件）。
     for gone in ["coder-config-facts", "coder-model-list", "coder-INDEX"] {
@@ -4707,7 +4717,23 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
         got.trim_end().ends_with("APPEND_MARKER"),
         "append 必须是最后一个非空段: {got}"
     );
-    // 角色文件里的模板记号会被渲染（append 也一样）：写 `{{ env }}` 就嵌环境段
+    // ④ 已删除的工作区身份文件不再有任何效果：写了也不得出现在 system 里。
+    //    反向对照：把 `identity::read_role` 接回 `resolve_role` → 这里即红。
+    std::fs::write(ws.join(".coder/system.md"), "GONE_SYSTEM_FILE_MARKER").unwrap();
+    std::fs::create_dir_all(ws.join(".pi")).unwrap();
+    std::fs::write(ws.join(".pi/system.md"), "GONE_PI_FILE_MARKER").unwrap();
+    let after = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    for gone in ["GONE_SYSTEM_FILE_MARKER", "GONE_PI_FILE_MARKER"] {
+        assert!(
+            !after.contains(gone),
+            "`{gone}` 来自已删除的身份文件路径，不得再进 system"
+        );
+    }
+    assert!(
+        after.contains("ROLE_FILE_MARKER"),
+        "角色文件仍是唯一身份来源: {after}"
+    );
+    crate::roles::select(&db, crate::roles::DEFAULT_ID).unwrap();
     let _ = std::fs::remove_dir_all(&ws);
 }
 
@@ -4723,8 +4749,12 @@ async fn 项目文件里的模板变量会被渲染() {
         "db-agent-system-tpl-data",
     ));
     let (state, _data) = crate::test_support::state("agent-system-tpl-state");
+    // 角色文件：`{{ env }}` 会被渲染（身份来源只剩这一条）
+    let data = std::path::PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap());
+    std::fs::create_dir_all(data.join("Agents")).unwrap();
+    std::fs::write(data.join("Agents/tpl.md"), "角色头\n\n{{ env }}").unwrap();
+    crate::roles::select(&db, "tpl").unwrap();
     std::fs::create_dir_all(ws.join(".coder")).unwrap();
-    std::fs::write(ws.join(".coder/system.md"), "角色头\n\n{{ env }}").unwrap();
     std::fs::write(ws.join(".coder/append_system.md"), "尾巴\n\n{{ env }}").unwrap();
 
     let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
@@ -4739,6 +4769,7 @@ async fn 项目文件里的模板变量会被渲染() {
         got.trim_end().ends_with("操作系统") || got.trim_end().contains("尾巴"),
         "append 仍应在最后: {got}"
     );
+    crate::roles::select(&db, crate::roles::DEFAULT_ID).unwrap();
     let _ = std::fs::remove_dir_all(&ws);
 }
 

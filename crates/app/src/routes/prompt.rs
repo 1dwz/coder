@@ -70,13 +70,10 @@ pub(super) async fn main_prompt(
         &touched,
     )
     .await;
-    // 角色来源：`.coder/system.md` / `.pi/system.md`、会话角色，或内置 Default。
-    let role_source = crate::identity::role_source(
-        &state.db,
-        &cwd,
-        (!session_id.is_empty()).then_some(session_id),
-    )
-    .label();
+    // 角色来源：会话绑定 / 全局默认角色，或内置 Default（工作区身份文件已删除）。
+    let role_source =
+        crate::identity::role_source(&state.db, (!session_id.is_empty()).then_some(session_id))
+            .label();
     Json(serde_json::json!({
         "system": system,
         "context": context,

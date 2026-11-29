@@ -294,7 +294,7 @@ function SkillsDirSection({ settings }: { settings: Settings }) {
   return (
     <Section
       title="全局技能目录"
-      desc="这里设的是**全局**技能目录（SKILL.md）。各工作区自己的 .coder/skills 与 .pi/skills 不受它影响，且优先于它。留空使用默认（数据目录下的 skills）。"
+      desc="这里设的是**全局**技能目录（SKILL.md）。各工作区自己的 .coder/skills 不受它影响，且优先于它。留空使用默认（数据目录下的 skills）。"
     >
       <Field
         label="目录"

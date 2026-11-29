@@ -138,6 +138,18 @@ fn 身份段不含段头引用() {
     );
 }
 
+#[test]
+fn 身份正文不再引用已删除的工作区身份文件() {
+    let body = include_str!("Default.md");
+    for gone in [".coder/system.md", ".pi", "system.md"] {
+        assert!(
+            !body.contains(gone),
+            "Default.md 仍在提已删除的工作区身份文件 `{gone}`：模型会以为它还有效，\
+             写了却发现不生效。工作区身份文件已整份删除（`.coder/append_system.md` 追加段仍在）"
+        );
+    }
+}
+
 /// 载体与路径必须是真实的：写着不存在的目录，模型就会照它去创建。
 ///
 /// # 载体：注入规则（`build-in-rules/coder-*.md`）

@@ -69,7 +69,7 @@ const ANCHORS = [
   // 门禁单一判据
   ['pipeline::Pipeline::check', 'crates/app/src/pipeline.rs', 'pub fn check'],
   ['pipeline::MUTATING_TOOLS（工作区不存在⇒只读）', 'crates/app/src/pipeline.rs', 'pub const MUTATING_TOOLS'],
-  ['identity::load（.coder/system.md + append_system.md）', 'crates/app/src/identity.rs', 'pub fn load'],
+  ['identity::load（角色 + append_system.md）', 'crates/app/src/identity.rs', 'pub fn load'],
   // 持久化（P4 起 `db/` 也是目录：types/sessions/runs/inputs/messages/stats/storage/schema）
   ['db::create_run_if_idle', 'crates/app/src/db', 'fn create_run_if_idle'],
   ['db::finish_run_or_log', 'crates/app/src/db', 'fn finish_run_or_log'],

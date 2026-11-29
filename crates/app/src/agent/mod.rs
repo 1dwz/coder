@@ -540,8 +540,8 @@ pub(crate) async fn assemble_tool_defs(
     cwd: &str,
     session: Option<&str>,
 ) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
-    // 技能作用域：工作区 `.coder/skills` / `.pi/skills` + 全局（`skills_dir` 可覆盖全局那一层）。
-    // 预设层跟着**会话级角色绑定**走（`session`）：技能必须与本轮身份同一个预设。
+    // 技能作用域：工作区 `.coder/skills` + 全局（`skills_dir` 可覆盖全局那一层）。
+    // 会话只作为解析入参透传（同名优先级不变）。
     let scope = crate::skills::resolve_scope(&state.db, cwd, session);
     let skill_names: Vec<String> = crate::skills::list_in_dirs(&scope)
         .into_iter()

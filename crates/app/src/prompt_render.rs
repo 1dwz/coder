@@ -13,17 +13,20 @@
 //!
 //! | 变量 | 来源 |
 //! |---|---|
-//! | `role` | [`crate::prompt_builtin::DEFAULT_ROLE`]（内置 Default），可被 `.coder/system.md` / `.pi/system.md` 替换 |
+//! | `role` | [`crate::prompt_builtin::DEFAULT_ROLE`]（内置 Default），可被角色文件（`Agents/<id>.md`）替换 |
 //! | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则（按各自档位） |
 //! | `memory` | 记忆库介绍行（正文按需 `read_file`） |
 //! | `capabilities` | 技能 / lazy MCP / 命令三份按需清单 |
 //! | `env` | 工作目录 + OS/ARCH + 本轮模型事实 |
 //!
-//! # 项目覆盖只替换角色
+//! # 身份只替换角色
 //!
-//! `.coder/system.md`（或 `.pi/system.md`）**只替换 `role` 这一个变量**，规则 / 记忆 / 环境
-//! 照常注入。这是有意的：项目要定制的是「你是什么角色、怎么称呼、怎么交付」，而工作区事实
-//! 是工作区自己的职责，把它们一起换掉等于让项目覆盖同时承担「维护事实」的职责——两份必然漂移。
+//! 角色文件**只替换 `role` 这一个变量**，规则 / 记忆 / 环境照常注入。这是有意的：角色要定制的
+//! 是「你是什么角色、怎么称呼、怎么交付」，而工作区事实是工作区自己的职责，把它们一起换掉
+//! 等于让角色同时承担「维护事实」的职责——两份必然漂移。
+//!
+//! **工作区身份文件 `.coder/system.md` / `.pi/system.md` 已删除**：身份只剩角色一条来源。
+//! 项目能改的只有角色选择与 `.coder/append_system.md` 追加段。
 //!
 //! **行为契约变量 `instructions` 已于 2026-11-20 删除**（连同 `<instructions>` 标签）：
 //! 行为要求现在只能住 `AGENTS.md` 与 `.coder/rules/`（经 `rules` 变量下发）。
