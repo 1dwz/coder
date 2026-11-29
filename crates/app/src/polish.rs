@@ -214,22 +214,8 @@ pub fn prepare(
         )
     };
     let messages = vec![
-        ChatMessage {
-            role: "system".into(),
-            content: Some(system),
-            tool_calls: None,
-            tool_call_id: None,
-            images: Vec::new(),
-            reasoning: None,
-        },
-        ChatMessage {
-            role: "user".into(),
-            content: Some(raw.to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-            images: Vec::new(),
-            reasoning: None,
-        },
+        ChatMessage::text("system", system),
+        ChatMessage::text("user", raw.to_string()),
     ];
     Ok(Prepared {
         llm_cfg,

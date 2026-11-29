@@ -484,15 +484,7 @@ pub(super) async fn run_events(
             Err(e) => {
                 tracing::error!(run = %run_id, "重放事件失败: {e:#}");
                 // 读库失败可重连：不带 `terminal`，前端会重试而不是把 run 判死。
-                // 该兜底错误事件没有真实 seq（id 传 None → 不写 SSE id 字段，保持原行为）。
-                let _ = tx
-                    .send((
-                        None,
-                        stream_retryable_error_payload(
-                            "读取事件失败（服务端临时故障），客户端将自动重连",
-                        ),
-                    ))
-                    .await;
+                send_retryable_error(&tx, "读取事件失败（服务端临时故障），客户端将自动重连").await;
                 return;
             }
         }
@@ -513,13 +505,7 @@ pub(super) async fn run_events(
             SseEnd::ReadFailed => {
                 // 读库失败不是 run 的终态：发可重连错误，让前端按既有退避重连，
                 // 而不是把「服务端暂时读不到」复述成「任务已结束/失败」。
-                let _ = tx
-                    .send((
-                        None,
-                        stream_retryable_error_payload(
-                            "读取任务状态失败（服务端临时故障），客户端将自动重连",
-                        ),
-                    ))
+                send_retryable_error(&tx, "读取任务状态失败（服务端临时故障），客户端将自动重连")
                     .await;
                 return;
             }
@@ -645,14 +631,7 @@ pub(super) async fn poll_once(
         }
         Err(e) => {
             tracing::error!(run = %run_id, "SSE 轮询补事件时读库失败: {e:#}");
-            let _ = tx
-                .send((
-                    None,
-                    stream_retryable_error_payload(
-                        "读取事件失败（服务端临时故障），客户端将自动重连",
-                    ),
-                ))
-                .await;
+            send_retryable_error(tx, "读取事件失败（服务端临时故障），客户端将自动重连").await;
             return Poll::ReadFailed;
         }
     }
@@ -660,17 +639,24 @@ pub(super) async fn poll_once(
         SseEnd::Active => Poll::Continue,
         SseEnd::Terminal => Poll::Terminal,
         SseEnd::ReadFailed => {
-            let _ = tx
-                .send((
-                    None,
-                    stream_retryable_error_payload(
-                        "读取任务状态失败（服务端临时故障），客户端将自动重连",
-                    ),
-                ))
-                .await;
+            send_retryable_error(tx, "读取任务状态失败（服务端临时故障），客户端将自动重连").await;
             Poll::ReadFailed
         }
     }
+}
+
+/// 往 SSE 流补一条**可重连**错误帧：不写 SSE `id`（没有真实 seq），标 `retryable` 不标
+/// `terminal` —— 读库失败不是 run 的终态，前端应按既有退避重连而不是把任务判死。
+///
+/// 发送结果**故意忽略**：`Err` 只意味着客户端已经断开，而调用方紧接着就是要结束这条流，
+/// 那正是目的（与 `tx.send(...).await.is_err() → return` 的那些正常路径不同）。
+async fn send_retryable_error(
+    tx: &tokio::sync::mpsc::Sender<(Option<i64>, String)>,
+    message: &str,
+) {
+    let _ = tx
+        .send((None, stream_retryable_error_payload(message)))
+        .await;
 }
 
 pub(super) fn sse_end_state(state: &SharedState, run_id: &str) -> SseEnd {

@@ -302,14 +302,7 @@ async fn run_exec_inner(
                         turns = decision.turns_used,
                         "目标仍 active：Stop 判定 deny，注入续跑提示继续本轮"
                     );
-                    messages.push(ChatMessage {
-                        role: "user".into(),
-                        content: Some(text),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        images: Vec::new(),
-                        reasoning: None,
-                    });
+                    messages.push(ChatMessage::text("user", text));
                     msg_ids.push(None);
                     turn_written_at = std::time::Instant::now(); let _ = turn_written_at;
                     continue;
@@ -330,14 +323,7 @@ async fn run_exec_inner(
                         &goal,
                         &crate::clock::now_rfc3339(),
                     );
-                    messages.push(ChatMessage {
-                        role: "user".into(),
-                        content: Some(text),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        images: Vec::new(),
-                        reasoning: None,
-                    });
+                    messages.push(ChatMessage::text("user", text));
                     msg_ids.push(None);
                 }
             }
@@ -468,26 +454,12 @@ async fn run_exec_inner(
                 super::turn_budget::reminder_messages(&cfg, turn)
             };
             if let Some(steer) = steer {
-                messages.push(ChatMessage {
-                    role: "user".into(),
-                    content: Some(steer),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    images: Vec::new(),
-                    reasoning: None,
-                });
+                messages.push(ChatMessage::text("user", steer));
                 msg_ids.push(None);
             }
         }
         if let Some(steer) = goal_steer.take() {
-            messages.push(ChatMessage {
-                role: "user".into(),
-                content: Some(steer),
-                tool_calls: None,
-                tool_call_id: None,
-                images: Vec::new(),
-                reasoning: None,
-            });
+            messages.push(ChatMessage::text("user", steer));
             msg_ids.push(None);
         }
         // 能力边界**每个工具轮重新确认**：改了模式（设置页「模式」分区保存也算）、工作区被删，
@@ -614,14 +586,7 @@ async fn run_exec_inner(
                         used = continues_used,
                         "工具调用未完成（截断/上游中断），丢弃不完整调用并提示模型重发"
                     );
-                    messages.push(ChatMessage {
-                        role: "user".into(),
-                        content: Some(continue_hint.into()),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        images: Vec::new(),
-                        reasoning: None,
-                    });
+                    messages.push(ChatMessage::text("user", continue_hint.to_string()));
                     msg_ids.push(None); // 临时提示消息不入库
                     continue;
                 }
@@ -757,14 +722,7 @@ async fn run_exec_inner(
                     run = %sink.run_id(),
                     "本轮既无工具调用也无正文（空轮），追问模型续写（仅一次）"
                 );
-                messages.push(ChatMessage {
-                    role: "user".into(),
-                    content: Some(EMPTY_ROUND_HINT.into()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    images: Vec::new(),
-                    reasoning: None,
-                });
+                messages.push(ChatMessage::text("user", EMPTY_ROUND_HINT.to_string()));
                 msg_ids.push(None); // 临时提示不入库
                 continue;
             }
@@ -824,14 +782,7 @@ async fn run_exec_inner(
                     max,
                     "本轮输出未完成，已提示模型接着写"
                 );
-                messages.push(ChatMessage {
-                    role: "user".into(),
-                    content: Some(continue_hint.into()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    images: Vec::new(),
-                    reasoning: None,
-                });
+                messages.push(ChatMessage::text("user", continue_hint.to_string()));
                 msg_ids.push(None);
                 continue;
             }
@@ -925,14 +876,7 @@ async fn run_exec_inner(
                 run = %sink.run_id(),
                 "本轮无工具调用（未调用 finish_task），追问模型继续或显式结束（仅一次）"
             );
-            messages.push(ChatMessage {
-                role: "user".into(),
-                content: Some(FINISH_NUDGE_HINT.into()),
-                tool_calls: None,
-                tool_call_id: None,
-                images: Vec::new(),
-                reasoning: None,
-            });
+            messages.push(ChatMessage::text("user", FINISH_NUDGE_HINT.to_string()));
             msg_ids.push(None);
             continue;
         }

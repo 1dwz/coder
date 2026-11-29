@@ -109,6 +109,25 @@ pub struct ChatMessage {
     pub reasoning: Option<String>,
 }
 
+impl ChatMessage {
+    /// 一条**纯文本**消息：`content` 有值，其余字段全空。
+    ///
+    /// 全仓 40+ 处构造点里绝大多数都是这一种（系统提示、用户输入、上下文段、续跑提示、
+    /// 工具结果摘要……），逐字段写满 8 行不但噪音大，还容易漏字段——例如漏了
+    /// `images: Vec::new()` 就得靠编译器补，漏写 `reasoning: None` 则会带上别人的旧思考。
+    /// 需要工具调用 / 图片 / 思考原文的那几处仍写完整字面量（那才是它们该显眼的地方）。
+    pub fn text(role: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: role.to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: None,
+        }
+    }
+}
+
 /// 一张随消息发送的图片（base64 + MIME，不含 data URL 前缀）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImagePart {

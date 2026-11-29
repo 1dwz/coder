@@ -41,14 +41,7 @@ pub(crate) fn rebuild_messages_from_history(
     system_text: String,
     context_text: &str,
 ) -> (Vec<ChatMessage>, Vec<Option<i64>>, Option<i64>) {
-    let mut messages = vec![ChatMessage {
-        role: "system".into(),
-        content: Some(system_text),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-        reasoning: None,
-    }];
+    let mut messages = vec![ChatMessage::text("system", system_text)];
     // 与 `messages` 严格等长：每条消息对应的 messages.id（system 与临时/占位消息为 None）。
     // 压缩落库时靠它把「被替换的后缀区间（位置）」翻译成真实的 DB 行 id 来打 superseded 标记。
     let mut msg_ids: Vec<Option<i64>> = vec![None];
@@ -111,47 +104,13 @@ fn replay_history(
                     summary_messages.push((cm, m.id));
                 }
             }
-            "user" => body_messages.push((
-                ChatMessage {
-                    role: "user".into(),
-                    content: m.content.clone(),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    // 历史重建带回图片：多模态上下文在重开/重启后仍可见
-                    images: parse_message_images(m.images.as_deref()),
-                    reasoning: None,
-                },
-                m.id,
-            )),
-            "assistant" => body_messages.push((
-                ChatMessage {
-                    role: "assistant".into(),
-                    content: m.content.clone(),
-                    tool_calls: m
-                        .tool_calls
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str(s).ok()),
-                    tool_call_id: None,
-                    images: Vec::new(),
-                    // 思考随历史回放：DeepSeek 思考模式要求此前每一轮的思考原样送回，
-                    // 带 tool_calls 却缺它的一轮会让整份请求 400。是否真的写进请求体
-                    // 由 `llm::http::message_to_json` 按上游判定，这里只带回事实。
-                    reasoning: m.reasoning.clone(),
-                },
-                m.id,
-            )),
-            "tool" => body_messages.push((
-                ChatMessage {
-                    role: "tool".into(),
-                    content: m.tool_result.clone(),
-                    tool_calls: None,
-                    tool_call_id: m.tool_call_id.clone(),
-                    images: Vec::new(),
-                    reasoning: None,
-                },
-                m.id,
-            )),
-            _ => {}
+            // 历史回放（图片 / 思考原文 / tool_calls）的唯一实现在
+            // `super::replay_message_of`——摘要请求与真实请求必须看到逐字相同的前缀。
+            _ => {
+                if let Some(cm) = super::replay_message_of(m) {
+                    body_messages.push((cm, m.id));
+                }
+            }
         }
     }
     for (cm, id) in summary_messages {
@@ -186,14 +145,7 @@ fn inject_context_segment(
             None
         }
     };
-    messages.push(ChatMessage {
-        role: "user".into(),
-        content: Some(ctx_msg),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-        reasoning: None,
-    });
+    messages.push(ChatMessage::text("user", ctx_msg));
     msg_ids.push(id);
     id
 }

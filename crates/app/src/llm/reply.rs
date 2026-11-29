@@ -336,14 +336,7 @@ fn compat_reply_from_non_json(
     }
     if let Some(text) = usable_plain_text(trimmed) {
         return Ok(ChatReply {
-            message: ChatMessage {
-                role: "assistant".into(),
-                content: Some(text),
-                tool_calls: None,
-                tool_call_id: None,
-                images: Vec::new(),
-                reasoning: None,
-            },
+            message: ChatMessage::text("assistant", text),
             usage: None,
             // 没有协议层结束原因：留空（上层按「有正文」处理）
             finish_reason: None,

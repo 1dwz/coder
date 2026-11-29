@@ -423,14 +423,7 @@ pub(super) fn apply_hard_trim(
     if summary_id.is_some() {
         trimmed.insert(
             system_len,
-            ChatMessage {
-                role: "user".into(),
-                content: Some(context::make_summary_message_text(body)),
-                tool_calls: None,
-                tool_call_id: None,
-                images: Vec::new(),
-                reasoning: None,
-            },
+            ChatMessage::text("user", context::make_summary_message_text(body)),
         );
     }
 

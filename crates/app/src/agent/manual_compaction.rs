@@ -313,50 +313,14 @@ async fn rebuild_visible(
         &touched,
     )
     .await;
-    let mut messages = vec![ChatMessage {
-        role: "system".into(),
-        content: Some(system_text),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-        reasoning: None,
-    }];
+    let mut messages = vec![ChatMessage::text("system", system_text)];
     let mut ids: Vec<Option<i64>> = vec![None];
     for m in &history {
         let cm = match m.role.as_str() {
             "summary" => super::parse_summary_message(m),
-            "user" => Some(ChatMessage {
-                role: "user".into(),
-                content: m.content.clone(),
-                tool_calls: None,
-                tool_call_id: None,
-                // 图片随消息带上：摘要请求回放的是同一份前缀，去掉图片会让多模态
-                // 消息与真实请求不一致（上游按内容哈希缓存时整段落空）。
-                images: super::parse_message_images(m.images.as_deref()),
-                reasoning: None,
-            }),
-            "assistant" => Some(ChatMessage {
-                role: "assistant".into(),
-                content: m.content.clone(),
-                tool_calls: m
-                    .tool_calls
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok()),
-                tool_call_id: None,
-                images: Vec::new(),
-                // 与 `replay_history` 同一口径：摘要请求回放同一份前缀，思考也要带上，
-                // 否则 DeepSeek 思考模式下这次请求会被 400（前缀也就谈不上复用了）。
-                reasoning: m.reasoning.clone(),
-            }),
-            "tool" => Some(ChatMessage {
-                role: "tool".into(),
-                content: m.tool_result.clone(),
-                tool_calls: None,
-                tool_call_id: m.tool_call_id.clone(),
-                images: Vec::new(),
-                reasoning: None,
-            }),
-            _ => None,
+            // 历史回放走与 `replay_history` 同一个入口：摘要请求回放的是同一份前缀，
+            // 两处各写一遍时最容易分叉的正是「图片带不带、思考带不带」。
+            _ => super::replay_message_of(m),
         };
         if let Some(cm) = cm {
             messages.push(cm);

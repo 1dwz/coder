@@ -679,11 +679,57 @@ pub(super) fn persist_usage(
 
 /// 历史重建：把 messages.images 列的 JSON 数组解析为图片列表（解析失败或空 → 空列表）。
 /// 用于多模态上下文重建：重开会话/重启后 user 消息的图片仍随之发给模型。
-fn parse_message_images(raw: Option<&str>) -> Vec<ImagePart> {
+///
+/// `pub(crate)`：`ChatMessage::from_stored_row`（历史回放的唯一实现）在 llm 层，
+/// 它必须与这里同一份解析口径，否则「重放的图片」与「落库的图片」会分叉。
+pub(crate) fn parse_message_images(raw: Option<&str>) -> Vec<ImagePart> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Vec::new();
     };
     serde_json::from_str::<Vec<ImagePart>>(s).unwrap_or_default()
+}
+
+/// 从**持久化的历史行**重建一条回放消息（`replay_history` 与手动压缩共用，唯一实现）。
+///
+/// 两处回放口径必须逐字一致——否则「摘要请求看到的前缀」与「真实请求看到的前缀」不同，
+/// 压缩结果就对不上实际上下文：
+/// - `user`：带图片（多模态上下文重开/重启后仍可见，且上游按内容哈希缓存）；
+/// - `assistant`：带 `tool_calls` 与**思考原文**（DeepSeek 思考模式要求此前每轮的思考
+///   原样送回，带 `tool_calls` 却缺它的一轮会让整份请求 400）；不带图片；
+/// - `tool`：带 `tool_call_id`（与 assistant 的 `tool_calls` 配对，缺了上游 400）。
+///
+/// `None` = 未知角色，由调用方跳过（`summary` 另走 [`parse_summary_message`]）。
+pub(crate) fn replay_message_of(m: &crate::db::Message) -> Option<ChatMessage> {
+    match m.role.as_str() {
+        "user" => Some(ChatMessage {
+            role: "user".into(),
+            content: m.content.clone(),
+            tool_calls: None,
+            tool_call_id: None,
+            images: parse_message_images(m.images.as_deref()),
+            reasoning: None,
+        }),
+        "assistant" => Some(ChatMessage {
+            role: "assistant".into(),
+            content: m.content.clone(),
+            tool_calls: m
+                .tool_calls
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: m.reasoning.clone(),
+        }),
+        "tool" => Some(ChatMessage {
+            role: "tool".into(),
+            content: m.tool_result.clone(),
+            tool_calls: None,
+            tool_call_id: m.tool_call_id.clone(),
+            images: Vec::new(),
+            reasoning: None,
+        }),
+        _ => None,
+    }
 }
 
 /// 历史重建：把 role=="summary" 的消息解析回摘要 user 消息（前缀与 compact 生成时一致）。
@@ -707,14 +753,7 @@ fn parse_summary_message(m: &crate::db::Message) -> Option<ChatMessage> {
     if text.trim().is_empty() {
         return None;
     }
-    Some(ChatMessage {
-        role: "user".into(),
-        content: Some(text),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-        reasoning: None,
-    })
+    Some(ChatMessage::text("user", text))
 }
 
 // `mcp_reconnect` 的定义住在工具层（`crate::tools::mcp_reconnect`）：定义属于工具、

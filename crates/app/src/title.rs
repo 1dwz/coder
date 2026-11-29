@@ -177,22 +177,8 @@ pub async fn generate_for_session(
 
     let preview: String = user_content.chars().take(INPUT_PREVIEW_CHARS).collect();
     let messages = vec![
-        ChatMessage {
-            role: "system".into(),
-            content: Some(TITLE_SYSTEM.to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-            images: Vec::new(),
-            reasoning: None,
-        },
-        ChatMessage {
-            role: "user".into(),
-            content: Some(preview),
-            tool_calls: None,
-            tool_call_id: None,
-            images: Vec::new(),
-            reasoning: None,
-        },
+        ChatMessage::text("system", TITLE_SYSTEM.to_string()),
+        ChatMessage::text("user", preview),
     ];
 
     let reply = match crate::llm::chat_with_retry(&state.http, &llm_cfg, &messages, &[]).await {

@@ -316,14 +316,7 @@ impl SummarizationInput {
             messages.push(s.clone());
         }
         messages.extend(region_messages.iter().cloned());
-        messages.push(ChatMessage {
-            role: "user".into(),
-            content: Some(SUMMARY_PROMPT.to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-            images: Vec::new(),
-            reasoning: None,
-        });
+        messages.push(ChatMessage::text("user", SUMMARY_PROMPT.to_string()));
         Self {
             tools: tools.to_vec(),
             messages,
@@ -360,14 +353,7 @@ pub fn make_summary_message_text(summary: &str) -> String {
 
 /// 构造**替换用**摘要消息（role="user"）。
 fn make_summary_message(summary: &str) -> ChatMessage {
-    ChatMessage {
-        role: "user".into(),
-        content: Some(make_summary_message_text(summary)),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-        reasoning: None,
-    }
+    ChatMessage::text("user", make_summary_message_text(summary))
 }
 
 /// 压缩结果。
