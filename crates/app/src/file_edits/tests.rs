@@ -142,6 +142,60 @@ fn 展示路径是相对工作区的正斜杠形式() {
     assert_eq!(display_path(cwd, outside), "E:/other/b.rs");
 }
 
+/// 临时产物（`.tmp/` 等）不计入改动统计——**探针脚本不是交付内容**。
+///
+/// 反向对照：删掉 `snapshot` 里的 `if is_scratch_path(&display) { continue }` →
+/// 下面「.tmp 下的写不产生记录」红（交付里会多出一条 `.tmp/probe.ps1`）。
+///
+/// 同时守反方向：`src/tmp/` 与 `.coder/rules/` 是**要进版本库**的，必须照常记账。
+/// 只守「排除」不守「不误排除」的门禁，改成一个 `contains(".tmp")` 或
+/// `starts_with('.')` 也照样绿。
+#[test]
+fn 临时产物不计入改动统计() {
+    // 判据本身
+    for scratch in [".tmp/a.ps1", "tmp/x.txt", ".tmp-iso/out.bin", ".tmp"] {
+        assert!(is_scratch_path(scratch), "{scratch} 应判为临时产物");
+    }
+    for real in [
+        "src/a.rs",
+        "src/tmp/a.rs", // 源码树里的 tmp 目录是合法的
+        ".coder/rules/x.md",
+        ".github/workflows/ci.yml",
+        "docs/.tmpx/a.md",
+        "a.tmp", // 文件名带 .tmp 不算目录
+    ] {
+        assert!(!is_scratch_path(real), "{real} 是真实交付物，不得排除");
+    }
+
+    // 端到端：`.tmp/` 下的写不入账，同一次调用里根下的写照常入账。
+    let dir = temp_dir("scratch");
+    let db = Db::open(&dir.join("data")).unwrap();
+    let s = db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = db.create_run(&s.id, "任务", None).unwrap();
+    std::fs::create_dir_all(dir.join(".tmp")).unwrap();
+    std::fs::write(dir.join(".tmp/probe.ps1"), "旧\n").unwrap();
+    std::fs::write(dir.join("real.rs"), "旧\n").unwrap();
+
+    let snap = snapshot(
+        &dir,
+        &serde_json::json!({
+            "files": [{"path": ".tmp/probe.ps1"}, {"path": "real.rs"}]
+        }),
+    );
+    std::fs::write(dir.join(".tmp/probe.ps1"), "旧\n新\n").unwrap();
+    std::fs::write(dir.join("real.rs"), "旧\n新\n").unwrap();
+    record(&db, &s.id, &run.id, &snap);
+
+    let got = db.file_edits_for_delivery(&s.id, &run.id).unwrap();
+    let paths: Vec<&str> = got.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["real.rs"],
+        "只有真实交付物入账，.tmp 下的探针脚本不得出现：{got:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 只有 `write_file` / `edit_file` 计入改动（其余工具一律零开销）。
 #[test]
 fn 只统计两个写类工具() {

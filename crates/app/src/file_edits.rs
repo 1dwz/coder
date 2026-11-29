@@ -23,6 +23,10 @@
 //!   失败调用因此不会伪造出改动。
 //! - 读不出内容（二进制、超过 [`MAX_DIFF_BYTES`]）→ 不记账并记一条 debug 日志：
 //!   少算一条，比报一个假数字好。
+//! - **临时产物不计入**（[`is_scratch_path`]）：`.tmp/` 下的探针脚本、粘贴缓冲、日志这类
+//!   东西是过程的副产品，不是交付内容。它们进「改动」块会让用户在一份「改了 13 个文件」的
+//!   报告里看到三个自己从没见过的脚本，还得自己去核对那几个是不是真实交付物。
+//!   判据与 `.gitignore` 同源——**版本库不收的东西，交付里也不该出现**。
 //!
 //! # 跨重启
 //!
@@ -56,6 +60,20 @@ const MAX_DIFF_CELLS: usize = 4_000_000;
 
 /// 交付块的小节标题（宿主生成，不接受模型指定）。
 const BLOCK_TITLE: &str = "改动";
+
+/// 临时产物的目录名（**根下第一段**匹配即算）。与 `.gitignore` 的忽略项保持一致。
+///
+/// 为什么按「根下第一段」而不是「路径里包含」判：`src/tmp/` 这种合法源码目录不该被排除，
+/// 而 `.tmp/`、`tmp/` 这类约定俗成的目录**只可能在根上**（工作区级临时目录）。
+/// 也不按「以 `.` 开头」泛化：`.coder/` 与 `.github/` 是**要进版本库的**，一刀切会把
+/// 真实的规则与 CI 改动从交付里抹掉。
+const SCRATCH_DIRS: [&str; 3] = [".tmp", "tmp", ".tmp-iso"];
+
+/// 该文件是否属于临时产物（不进改了动统计）。`display` 是 [`display_path`] 的输出。
+fn is_scratch_path(display: &str) -> bool {
+    let first = display.split('/').next().unwrap_or("");
+    SCRATCH_DIRS.contains(&first)
+}
 
 /// 该工具是否计入改动统计。
 pub fn is_tracked(tool: &str) -> bool {
@@ -104,8 +122,13 @@ pub fn snapshot(cwd: &Path, args: &Value) -> Snapshot {
         if targets.iter().any(|t| t.full == full) {
             continue;
         }
-        let before = read_text(&full);
+        // 临时产物在**拍快照时**就排除，而不是在装配时过滤：这样 `.tmp/` 里的写根本不
+        // 产生记账行，`record` / 入库 / 交付三处都不需要知道这条规则（判据只住一处）。
         let display = display_path(cwd, &full);
+        if is_scratch_path(&display) {
+            continue;
+        }
+        let before = read_text(&full);
         targets.push(Target {
             display,
             full,
