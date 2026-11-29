@@ -24,11 +24,11 @@ import {
 } from '@/state/renameModel'
 
 describe('归一化', () => {
-  it('折叠空白（含换行）为单空格并去首尾', () => {
-    expect(normalizeTitle('  a   b  ')).toBe('a b')
-    expect(normalizeTitle('a\n\nb')).toBe('a b')
-    expect(normalizeTitle('\t x \r\n y \t')).toBe('x y')
-  })
+  // 原先这里还有一条「折叠空白（含换行）为单空格并去首尾」。已删：它判的是
+  // `normalizeTitle` 的空白处理，而该字段的真实调用链由
+  // `SessionTitleEditor.test.tsx::Enter 提交：POST ... body 为归一化后的 title` 与
+  // 后端用例 `title::manual_title_tests::归一化_折叠空白与截断`（同一个归一化口径）覆盖。
+  // 下面两条是本文件唯一独有的判据：**不许截断**、**不许改用户的字符**。
 
   it('**不做截断**（截断只在后端一处定义）', () => {
     // 反向对照：在这里加 `.slice(0, 60)` → 本用例红。
@@ -93,10 +93,8 @@ describe('编辑态的归属', () => {
 })
 
 describe('提交载荷', () => {
-  it('与当前标题逐字相同 → 不提交（否则用户没改也会看到侧栏重排）', () => {
-    const s = setDraft(open(null, 's1', 'head', '同一个'), 's1', '同一个')
-    expect(submitPayload(s, 's1', '同一个')).toBeNull()
-  })
+  // 「与当前标题逐字相同 → 不提交」已并到下面那条（只补空格也算没改，
+  // 逐字相同的判据必然更强）。原先它们各自一条、输入只差空格。
 
   it('归一后相同也算"没改"（只补了个空格不该写库）', () => {
     const s = setDraft(open(null, 's1', 'head', '同一个'), 's1', '  同一个  ')

@@ -53,13 +53,14 @@ describe('AskCard：阻塞提问必须有作答入口', () => {
     expect(screen.getByText('暂不回答')).toBeTruthy()
     // 「等待回答」必须明确写出来：否则用户不知道是模型在等他
     expect(screen.getByText('等待回答')).toBeTruthy()
+    // 未作答时提交必须禁用（空提交语义是「拒绝」，走「暂不回答」那个独立按钮）。
+    // 这条原先是独立用例，并进这里：同一个渲染、同一个判据，省掉一次完整挂载。
+    expect((screen.getByText('提交回答') as HTMLButtonElement).disabled).toBe(true)
   })
 
-  it('未作答时「提交回答」禁用（空提交语义是拒绝，走独立按钮）', () => {
-    wrap(<AskCard runId="r1" callId="c1" args={ARGS} />)
-    const submit = screen.getByText('提交回答') as HTMLButtonElement
-    expect(submit.disabled).toBe(true)
-  })
+  // 已删：`已有结果时收起为只读摘要`。同一行为在**历史回看**的真实入口上由
+  // `ToolRow.test.tsx::缺 runId 但已作答 → 显示只读摘要` 断言（历史路径唯一到达卡片的
+  // 方式，且断言的是同样两条：`询问用户` 在、`提交回答` 不在）。
 
   it('点选后「提交回答」启用，且提交载荷带上 call_id', async () => {
     const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 202 }))
@@ -90,9 +91,7 @@ describe('AskCard：阻塞提问必须有作答入口', () => {
     expect(container.innerHTML).toBe('')
   })
 
-  it('已有结果时收起为只读摘要（不再可点）', () => {
-    wrap(<AskCard runId="r1" callId="c1" args={ARGS} answered />)
-    expect(screen.getByText('询问用户')).toBeTruthy()
-    expect(screen.queryByText('提交回答')).toBeNull()
-  })
+  // 已删：`已有结果时收起为只读摘要`。同一行为在**历史回看**的真实入口上由
+  // `ToolRow.test.tsx::缺 runId 但已作答 → 显示只读摘要` 断言（那是历史路径唯一到达卡片的
+  // 方式）；本文件另写一遍等于为 `answered` prop 单独守一份形态。
 })

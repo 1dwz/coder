@@ -106,9 +106,9 @@ describe('readFileView', () => {
     if (v.body.kind === 'code') expect(v.body.lines[0]).toEqual({ no: 1, text: 'a\tb\tc' })
   })
 
-  it('缺 path 不抛，也不产出空 target 之外的怪东西', () => {
-    expect(() => readFileView({}, undefined)).not.toThrow()
-  })
+  // 已删：`缺 path 不抛，也不产出空 target 之外的怪东西`（只断言 `.not.toThrow()`，
+  // 而 `readFileView` 没有任何可抛分支）。「非字符串参数与缺字段」的真实解析路径由
+  // `toolview/index.test.ts::null/undefined 参数被跳过（不显示一堆空行）` 覆盖。
 })
 
 describe('writeFileView：不假装是 diff', () => {

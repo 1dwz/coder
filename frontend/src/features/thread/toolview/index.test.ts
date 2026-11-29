@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { present, presenterNames } from './index'
+import { present } from './index'
 import { argItems, splitExternalName } from './presenters/external'
 import { parseCommandOutput, parseTaskReadings } from './presenters/shell'
 import { parseMatchLine, parseSearchNote } from './presenters/search'
@@ -14,29 +14,10 @@ import { todosOf } from './presenters/protocol'
  */
 
 describe('注册表：内置工具都有专属展示器', () => {
-  it('后端每个内置工具名都在表里（漏配会落到兜底）', () => {
-    // 与后端 `tool_catalog` 的清单同源。这里写死是为了「漏配即红」——
-    // 有独立的门禁（gates/toolView.test.mjs）会拿 Rust 源码交叉核对。
-    const required = [
-      'read_file',
-      'write_file',
-      'edit_file',
-      'list_dir',
-      'search_code',
-      'run_command',
-      'run_background',
-      'wait_task',
-      'get_task_output',
-      'kill_task',
-      'todo_write',
-      'use_skill',
-      'use_command',
-      'mcp_reconnect',
-    ]
-    const names = presenterNames()
-    const missing = required.filter((n) => !names.includes(n))
-    expect(missing).toEqual([])
-  })
+  // 原先这里另有一条「后端每个内置工具名都在表里」，手写 14 个工具名做断言。
+  // 已删：`toolview/statSlots.test.ts::① 每个内置展示器都注册在表里` 用 `SAMPLES` → `PRESENTERS`
+  // 做同一判定，样本与实现同源；另一侧由 `frontend/gates/toolView.test.mjs` 拿 Rust 源码交叉核对
+  // （本文件头也写着「有独立的门禁会拿 Rust 源码交叉核对」）。三处守同一个集合，删掉手抄的那一份。
 
   it('外部工具与未知工具都不抛，且不把原始 JSON 当正文', () => {
     for (const name of ['mcp__github__search_code', 'ex__myplugin__do_it', 'some_future_tool']) {
