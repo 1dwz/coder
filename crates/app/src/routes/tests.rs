@@ -1521,7 +1521,10 @@ async fn 会话探针把存在不存在与库故障分成三种答案() {
     let rows = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
     let rows = crate::test_support::json_body(rows).await;
     assert!(
-        rows.as_array().unwrap().iter().any(|r| r["id"] == serde_json::json!(sid)),
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == serde_json::json!(sid)),
         "新建的会话必须出现在列表里"
     );
 
