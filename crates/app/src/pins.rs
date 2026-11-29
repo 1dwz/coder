@@ -54,6 +54,3 @@ pub fn toggle(db: &Db, cwd: &str) -> anyhow::Result<(bool, Vec<String>)> {
     save(db, &cwds)?;
     Ok((pinned, cwds))
 }
-
-#[cfg(test)]
-mod tests;

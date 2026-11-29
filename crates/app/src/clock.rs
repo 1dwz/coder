@@ -40,8 +40,6 @@ pub fn now_rfc3339_before_secs(secs: u64) -> String {
         .to_rfc3339()
 }
 
-/// 两个 RFC3339 时间戳之间的距离（毫秒）。
-///
 /// `YYYYMMDD-HHMMSSmmm` 形式的时间戳（毫秒精度），用于拼接人可读的 id。
 ///
 /// 不含时区标记，只作可读前缀；唯一性由调用方附带的进程内单调序号保证。

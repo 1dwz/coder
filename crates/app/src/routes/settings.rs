@@ -100,9 +100,13 @@ fn purpose_views(state: &SharedState) -> Vec<PurposeView> {
     let db = &state.db;
     let chat =
         crate::settings::resolve_model(db, crate::settings::Purpose::Chat { session_id: None });
+    // 默认模型名只读一次：它是两个字段的共同事实源，读两遍时中间若有一次读库抖动，
+    // `bound` 与 `configured` 会对同一件事给出相反答案（一个空、一个非空）。
+    let bound = crate::settings::default_model_name(db);
+    let configured = !bound.is_empty();
     vec![PurposeView {
         kind: "chat".into(),
-        bound: crate::settings::default_model_name(db),
+        bound,
         effective: chat
             .model
             .as_ref()
@@ -110,7 +114,7 @@ fn purpose_views(state: &SharedState) -> Vec<PurposeView> {
             .unwrap_or_default(),
         source: chat.source,
         problems: chat.problems,
-        configured: !crate::settings::default_model_name(db).is_empty(),
+        configured,
     }]
 }
 

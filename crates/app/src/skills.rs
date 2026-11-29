@@ -397,5 +397,4 @@ pub fn execute_use_skill(scope: &Scope, args: &serde_json::Value) -> ExecuteResp
 /// 生产路径（`agent` 的工具轮）必须用 [`execute_use_skill`] 并传入本轮作用域。
 /// 标 `#[cfg(test)]` 的理由同 [`load_body_in_scope`]：不给「绕开作用域」留一个顺手可用的入口。
 #[cfg(test)]
-#[cfg(test)]
 mod tests;
