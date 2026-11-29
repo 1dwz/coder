@@ -620,13 +620,12 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
             ＋
           </Button>
           {/*
-            会话模型切换（2026-11 操作者要求：从右上角顶栏移到输入框上方，向上展开）。
-            顺序固定为 **＋ → 模型**。会话固定使用内置 Worker，不再有身份选择器。
-            自定义菜单向上弹出，避免被贴底的屏幕边缘裁掉。
+            顺序固定为 **＋ → 角色 → 模型**：角色紧跟在附件入口后面，模型标识在后。
+            两者都向上弹出，避免被贴底的屏幕边缘裁掉。
             没有会话行时（首帧读数未到）不渲染，避免出现一个无法切换的空控件。
           */}
-          {session ? <SessionModelPicker session={session} /> : null}
           <RoleSwitcher sessionId={sessionId} />
+          {session ? <SessionModelPicker session={session} /> : null}
           <span className="f-composer__grow" />
           {/*
             「优化指令」：它是发送前的整理动作。
