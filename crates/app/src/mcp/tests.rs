@@ -690,6 +690,38 @@ fn 可执行文件不存在判为永久() {
     );
 }
 
+/// **中文 locale 下的同一个事实没有 `ENOENT` 字样**：完整路径不存在时，Rust 的报错是
+/// `系统找不到指定的路径。 (os error 3)`（开头的串是 `transport.rs` 拼的 spawn 失败）。
+/// 只认英文字面量会把它归成 `transient`，于是一个已经确认的配置错误被报成「再等等」。
+///
+/// 下面的串是**实测抓到的原形**（隔离实例 + `command` 指向不存在的路径，`/api/health`
+/// 的 `failed_detail[0].error`）。
+///
+/// 反向对照：把 `启动子进程` + `(os error 2/3)` 那个分支删掉，本用例变红（实测）。
+#[test]
+fn 中文报错的路径不存在也判为永久() {
+    assert_eq!(
+        classify_failure(
+            "启动子进程 D:/definitely/not/exist/nothing.exe 失败: 系统找不到指定的路径。 (os error 3)"
+        ),
+        McpFailureKind::Permanent,
+        "完整路径不存在 = 配置错，重试一万次结果一样"
+    );
+    // 同目录下缺文件：Windows 是 `(os error 2)`
+    assert_eq!(
+        classify_failure("启动子进程 node 失败: 系统找不到指定的文件。 (os error 2)"),
+        McpFailureKind::Permanent
+    );
+
+    // **不得扩成全局匹配 `os error N`**：同样的错误码出现在握手 / 工具列表阶段
+    // （子进程起来了但通信坏了）不是配置错，判成永久会让人去乱改配置。
+    assert_eq!(
+        classify_failure("握手失败（Auto）: connection closed (os error 3)"),
+        McpFailureKind::Transient,
+        "没有 spawn 前缀就不能当成路径不存在"
+    );
+}
+
 #[test]
 fn 配置缺字段判为永久() {
     assert_eq!(
@@ -741,6 +773,106 @@ async fn 不存在的可执行文件被标为永久失败() {
         "不存在的可执行文件是永久失败，重连一万次结果一样"
     );
     assert_eq!(mgr.failure_kinds().await, (1, 0), "永久 1、瞬态 0");
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
+/// **隔离护栏**：一个 server 失效 / 连接报错，**不得**牵连其它 server。
+///
+/// 三件事一起守（任一条断了，用户看到的就是「一个 MCP 坏了，别的 MCP 也用不了」）：
+/// 1. 只连 `bad-perm` 时，另两个条目仍是 `idle`（没被拖成 `connecting` / `failed`）；
+/// 2. 三个都尝试过之后，各自记**自己的**错误与种类（不会「后写的盖掉前一个」）；
+/// 3. 失败的条目不影响「可按需加载清单」与「已配置名字」——模型仍能看见并连接别的 server。
+///
+/// 反向对照：把 `connect_many` 的写回从「按 `EntryKey`（根 + 名字）定位」改成「遍历所有条目整体置失败」，
+/// 第一条（`bad-http` 仍为 idle）即红；把错误/种类写回改成共享一个全局串，
+/// 第二条（三个条目各自的 `kind`）即红。
+#[tokio::test]
+async fn 单个server失效不牵连其他server() {
+    let data = tmp_mcp_dir("isolate-data");
+    let proj = tmp_mcp_dir("isolate-proj");
+    // 三种失败各一份：可执行文件不存在（永久）、HTTP 端口没人听（瞬态）、另一个路径不存在。
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": {
+            "bad-perm": { "command": "definitely-not-real-binary-xyz" },
+            "bad-http": { "url": "http://127.0.0.1:1" },
+            "also-missing": { "command": "also-not-a-real-binary-abc" }
+        } }"#,
+    );
+    let (mgr, root) = manager(&data, &proj);
+
+    // ① 只连一个：其余两个必须原样停在 idle。
+    mgr.connect_many(&[EntryKey {
+        root: None,
+        name: "bad-perm".into(),
+    }])
+    .await;
+    let status = mgr.status(&root).await;
+    let st = |n: &str| {
+        status
+            .iter()
+            .find(|s| s["name"] == n)
+            .unwrap_or_else(|| panic!("缺条目 {n}: {status:?}"))["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(st("bad-perm"), "failed");
+    assert_eq!(
+        st("bad-http"),
+        "idle",
+        "只连了 bad-perm，bad-http 不得被拖进连接/失败"
+    );
+    assert_eq!(st("also-missing"), "idle", "同理，不得牵连第三个条目");
+
+    // ② 三个都尝试过：各自的失败原因与种类归各自的条目。
+    mgr.ensure_eager_connected(&root).await;
+    let details = mgr.failed_details().await;
+    let names: Vec<&str> = details.iter().map(|d| d.0.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["also-missing", "bad-http", "bad-perm"],
+        "每个失败条目都要单独点名（按名稳定排序）"
+    );
+    let kind_of = |n: &str| details.iter().find(|d| d.0 == n).map(|d| d.2).unwrap();
+    assert_eq!(kind_of("bad-perm"), McpFailureKind::Permanent);
+    assert_eq!(
+        kind_of("bad-http"),
+        McpFailureKind::Transient,
+        "端口没人听是瞬态（下一轮重连可能就好）"
+    );
+    assert_eq!(kind_of("also-missing"), McpFailureKind::Permanent);
+    for d in &details {
+        assert!(
+            !d.1.is_empty(),
+            "失败原因必须归属到具体条目，不能混成一句话: {d:?}"
+        );
+    }
+    assert_eq!(mgr.failure_kinds().await, (2, 1), "永久 2、瞬态 1");
+    assert_eq!(
+        mgr.health_stats().await,
+        (3, 0, 0, 3),
+        "三个都失败：total 3 / connected 0 / idle 0 / failed 3"
+    );
+
+    // ③ 失败条目不得让别的 server 从「可按需加载」里消失。
+    let loadable: Vec<String> = mgr
+        .loadable_servers(&root)
+        .await
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .collect();
+    assert_eq!(
+        loadable,
+        vec!["also-missing", "bad-http", "bad-perm"],
+        "连不上不等于从清单里隐藏，否则模型连试都没法试"
+    );
+    assert_eq!(
+        mgr.configured_names(&root).await,
+        vec!["also-missing", "bad-http", "bad-perm"]
+    );
+
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&proj);
 }

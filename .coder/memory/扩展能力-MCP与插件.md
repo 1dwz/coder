@@ -76,6 +76,13 @@ MCP `mcp__<server>__<tool>`，插件 `ex__<plugin>__<tool>`，`TOOL_SEPARATOR = 
 否则一次握手失败就能让界面永久挂着「后端降级」（本机实测 `win-mcp` 挂了 95 分钟）；
 ③ 判断「外部能力到底行不行」只看 `mcp.failed` / `failed_detail`，**不要**看 HTTP 状态码。
 
+**隔离不变量（一个坏不牵连别的）**：连接是按 `EntryKey`（根 + 名字）逐条写回的，只改本次目标条目的状态；
+一个 server 连不上不会把别的拨成 `connecting` / `failed`，也不会把它们从
+`loadable_servers` / `configured_names` 里隐去。护栏 `mcp::tests::单个server失效不牵连其他server`
+（反向对照：把写回条件改成「遍历所有条目」即红）。
+路径不存在的错误在**中文 locale** 下没有 `ENOENT` 字样（是 `(os error 3)`），
+分类器靠「`启动子进程` 前缀 + os error 2/3」才认得出它是永久失败——只认英文字面量会误报成瞬态。
+
 ## 测试设计（写这类时序测试前先读）
 
 - 进程级单例上**不要做精确断言**（并发用例会互相踩）。

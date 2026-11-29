@@ -246,6 +246,8 @@ impl McpFailureKind {
 /// 判据是「重试有没有意义」，不是「错误文本好不好看」：
 /// - `command` 指向的路径根本不存在（Windows `ENOENT` 表现为退出码 `-4058`，
 ///   错误串里同时带 `ENOENT` 与 `program not found`）→ 永久；
+/// - **子进程根本没起来且 OS 错误码是 2 / 3** → 永久（见下面那段注释：中文 locale 下
+///   没有 `ENOENT` 字样，只靠英文字面量会把它误判成瞬态）；
 /// - 配置缺 `command` 与 `url`、或字段为空 → 永久（这是配置校验错误，不是网络抖动）；
 /// - 其余（超时 / 握手被拒 / 子进程启动后立刻关闭）→ 瞬态，下一轮再试有意义。
 ///
@@ -266,6 +268,17 @@ pub(in crate::mcp) fn classify_failure(error: &str) -> McpFailureKind {
         || lower.contains("program not found")
         || lower.contains("entity not found")
         || lower.contains("no such file")
+    {
+        return McpFailureKind::Permanent;
+    }
+    // **子进程没起来 + OS 错误码 2 / 3 = 配置里的路径不存在**，而中文 locale 下这条错误
+    // 长这样：`启动子进程 D:/…/nothing.exe 失败: 系统找不到指定的路径。 (os error 3)`
+    // ——上面那几个**英文字面量**一个都不含，于是「配置写错了一个路径」被报成 `transient`，
+    // 等于告诉人去「再等等」（实测：本轮隔离探针抓到的原形）。
+    // 只认 `启动子进程` 这个前缀（`transport.rs` 拼的 spawn 失败），不全局匹配 `os error N`：
+    // 同样的错误码若出现在握手 / 工具列表阶段，那不是配置错，判成永久会让用户去乱改配置。
+    if error.contains("启动子进程")
+        && (error.contains("(os error 2)") || error.contains("(os error 3)"))
     {
         return McpFailureKind::Permanent;
     }
