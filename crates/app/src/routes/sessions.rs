@@ -184,10 +184,8 @@ pub(in crate::routes) async fn set_session_model(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<SessionModelReq>,
 ) -> Response {
-    match state.db.get_session(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return session_not_found(),
-        Err(e) => return server_err(e),
+    if let Err(resp) = super::respond::assert_session_exists(&state, &id) {
+        return *resp;
     }
     let model = req.model.trim();
     if !model.is_empty() {
@@ -221,10 +219,8 @@ pub(in crate::routes) async fn rename_session(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<SessionRenameReq>,
 ) -> Response {
-    match state.db.get_session(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return session_not_found(),
-        Err(e) => return server_err(e),
+    if let Err(resp) = super::respond::assert_session_exists(&state, &id) {
+        return *resp;
     }
     let title = crate::title::normalize_manual_title(&req.title);
     if title.is_empty() {

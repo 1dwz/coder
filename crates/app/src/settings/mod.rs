@@ -118,8 +118,7 @@ impl ModelCfg {
         !self.base_url.trim().is_empty()
     }
 
-    /// 投影出提示词用的**自述事实**（见 [`ModelIdentity`]）。
-    ///
+    /// 投影出提示词用的**自述事实**（见 [`ModelIdentity`]）。    ///
     /// **纯投影**：只 `trim`，不做任何展示决策（「上游 id 与配置名相同就不写」那类判断属于渲染侧，
     /// 见 [`crate::prompt_render::env_text`]）。
     pub fn identity(&self) -> ModelIdentity {
@@ -127,6 +126,33 @@ impl ModelCfg {
             name: self.name.trim().to_string(),
             upstream: self.model.trim().to_string(),
             vision: self.vision,
+        }
+    }
+
+    /// 投影成**调用配置** `LlmConfig` 的公共部分（四个模型字段 + 图片能力 + 思考计划）。
+    ///
+    /// **唯一实现**：主对话（`agent::load_llm_config`）、标题生成（`title`）与指令优化
+    /// （`polish`）三处都要把这份配置搬进 `LlmConfig`，而字段搬错（例如漏了 `vision`
+    /// 或 `context_window`）不会报错，只会表现为「模型明明支持图片却报错」这类静默分叉。
+    ///
+    /// `max_tokens` 由调用方给：它按用途各有上限，**且 `0` 的语义两边相反**——
+    /// 主对话用模型原值（0 = 不写该字段），标题 / 指令优化则回退到各自的短输出常量。
+    /// `session_id` 也由调用方填（主对话填当前会话，辅助调用留空以免污染渠道粘性），
+    /// 这里固定留空只是为了少一个必填参数。
+    pub(crate) fn to_llm_config(
+        &self,
+        max_tokens: u64,
+        thinking: crate::thinking::Plan,
+    ) -> crate::llm::LlmConfig {
+        crate::llm::LlmConfig {
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            context_window: self.context_window,
+            max_tokens,
+            vision: self.vision,
+            session_id: String::new(),
+            thinking,
         }
     }
 }

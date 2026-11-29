@@ -182,6 +182,34 @@ pub struct BoundedRead {
     pub truncated: bool,
 }
 
+/// 读文件**前缀**（最多 `max_bytes` 字节）与文件总长，`EINTR` 重试。
+///
+/// **唯一实现**：本模块的 [`read_text_file_bounded`]（解码用）与 `tools::fs::peek_head`
+/// （魔数判定用）需要同一条循环。此前两份副本各写一遍，差别只在错误怎么处理
+/// （`Err` 还是 `None`）——那本来该由调用方决定，而不是把循环抄两遍。
+///
+/// `max_bytes` 是**字节级**上界，不做对齐补偿：切在多字节字符中间时宁可少返几个字节
+/// （最多 3），由 [`repair_tail`] 退回。总长取 `metadata`，失败按 0（调用方只会因此
+/// 判「未截断」）。
+pub fn read_head(path: &Path, max_bytes: usize) -> std::io::Result<(Vec<u8>, u64)> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)?;
+    let total_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let want = max_bytes.min(usize::try_from(total_bytes).unwrap_or(usize::MAX));
+    let mut buf = vec![0u8; want];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    buf.truncate(filled);
+    Ok((buf, total_bytes))
+}
+
 /// 只读文件**前缀**并解码（内存占用上界 ≈ `max_bytes`）。
 ///
 /// 为什么要它：`read_file` 面向任意用户路径，而它只需要返回前 256KB。旧实现先
@@ -195,25 +223,9 @@ pub struct BoundedRead {
 /// 先把尾部不完整的编码单元退回（[`repair_tail`]），再交给 [`decode_file_bytes`] 判定。
 /// 退回只影响末尾几个字节，远小于提示里那 256KB。
 pub fn read_text_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<BoundedRead> {
-    use std::io::Read as _;
-    let mut f = std::fs::File::open(path)?;
-    let total_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
-    // 读多少就多少：`max_bytes` 是**字节级**上界，读满就不再读。
-    // 不做 `+4` 之类的对齐补偿——那样返回值可能超出调用方声明要的上限；
-    // 切在多字节字符中间时宁可少返几个字节（最多 3），由 `repair_tail` 退回。
-    let want = max_bytes.min(usize::try_from(total_bytes).unwrap_or(usize::MAX));
-    let mut buf = vec![0u8; want];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match f.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    buf.truncate(filled);
-    let truncated = total_bytes > filled as u64;
+    // 前缀读取与总长判定收在 [`read_head`]（`tools::fs::peek_head` 用同一份实现）。
+    let (mut buf, total_bytes) = read_head(path, max_bytes)?;
+    let truncated = total_bytes > buf.len() as u64;
     if truncated {
         buf.truncate(repair_tail(&buf));
     }

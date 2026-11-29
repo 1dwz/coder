@@ -85,36 +85,29 @@ pub(in crate::routes) async fn list_tools(
     let _ = state.mcp.ensure_root(&cwd).await;
     let (mcp, plugin_tools) = tokio::join!(state.mcp.tool_defs(&cwd), state.plugins.tool_defs());
     let mut builtin = state.tools.status();
-    // 条件性内置工具也补进清单：它们由 `tool_catalog::append_conditional_defs` 追加，
-    // 而 `state.tools.status()` 只含内置注册表里的那些，不补会出现「能被调用、
+    // 条件性内置工具与目标工具也补进清单：它们由 `tool_catalog::append_conditional_defs`
+    // 追加，而 `state.tools.status()` 只含内置注册表里的那些，不补会出现「能被调用、
     // 清单里却找不到」的空白。
     //
     // **清单必须覆盖全部条件性内置工具**：少一项就意味着「它能被调用，但界面上看不到」。
-    for d in [
+    // 目标工具同样**不按功能开关过滤**（清单回答「有哪些能力」，与「本轮给不给它」是两件事）。
+    let extras = [
         crate::skills::tool_def_def(),
         crate::commands::tool_def_def(),
         crate::tools::mcp_reconnect::mcp_reconnect_tool_def_def(),
         crate::todo::tool_def_def(),
         crate::finish::tool_def_def(),
-    ] {
-        if builtin
+    ]
+    .into_iter()
+    .chain(crate::goal::tool::tool_defs());
+    for d in extras {
+        // 内置注册表里已有的不重复追加（动态注册可能已占用同名）。
+        let known = builtin
             .iter()
-            .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(d.name.as_str()))
-        {
-            continue;
+            .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(d.name.as_str()));
+        if !known {
+            builtin.push(serde_json::json!({ "name": d.name, "description": d.description }));
         }
-        builtin.push(serde_json::json!({ "name": d.name, "description": d.description }));
-    }
-    // 目标工具（`get_goal` / `create_goal` / `update_goal`）：同样从 `tool_defs()` 遍历。
-    // **不按功能开关过滤**（清单回答「有哪些能力」，与「本轮给不给它」是两件事）。
-    for d in crate::goal::tool::tool_defs() {
-        if builtin
-            .iter()
-            .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(d.name.as_str()))
-        {
-            continue;
-        }
-        builtin.push(serde_json::json!({ "name": d.name, "description": d.description }));
     }
     // 逐条补上：动态注册标记（前端/黑盒据此区分「内置」与「运行期注册」）与分组。
     for v in builtin.iter_mut() {

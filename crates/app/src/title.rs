@@ -12,7 +12,7 @@
 //! - **前缀稳定**：system 固定不变（无时间戳），便于上游 KV cache 复用。
 //! - **行数安全**：截断到单行、去除引号/标点包裹、限制字符数。
 
-use crate::llm::{ChatMessage, LlmConfig};
+use crate::llm::ChatMessage;
 use crate::state::SharedState;
 
 /// 生成标题调用的输出上限（tokens）：标题很短，给足余量但避免异常长输出。
@@ -159,29 +159,21 @@ pub async fn generate_for_session(
     if cfg.base_url.trim().is_empty() {
         return None; // 未配置模型（mock 模式）：跳过
     }
-    let llm_cfg = LlmConfig {
-        base_url: cfg.base_url,
-        api_key: cfg.api_key,
-        model: cfg.model,
-        context_window: cfg.context_window,
+    let llm_cfg = cfg.to_llm_config(
         // `max_tokens == 0` 表示「用户没设上限」，**不是**「上限为 0」。`build_request_with`
         // 对 0 的处理是**不写这个字段**（走上游默认值），所以 `0.min(64)` 等于「标题调用
         // 没有任何输出上限」——与 `TITLE_MAX_TOKENS` 的用途正好相反，而这条路径在后台
         // spawn、没人在看。`polish::prepare` 对同一个 0 是显式回退到常量，两处口径一致。
-        max_tokens: if cfg.max_tokens == 0 {
+        if cfg.max_tokens == 0 {
             TITLE_MAX_TOKENS
         } else {
             cfg.max_tokens.min(TITLE_MAX_TOKENS)
         },
-        vision: cfg.vision,
-        // 标题调用与主对话**不是同一个上游前缀**（独立 system + 独立 messages），
-        // 若沿用会话 id 会让中转把它当作同会话请求而牵动主对话的渠道粘性；留空即不发该头。
-        session_id: String::new(),
         // 标题生成是**辅助调用**：max_tokens 很小，主动要求思考只会挤占输出（甚至把标题
         // 挤成空）。因此这里固定「不发送思考参数」——注意这不等于「不思考」：
         // 实测基线默认就思考的模型仍会思考，那是上游默认行为，本地不干预。
-        thinking: crate::thinking::Plan::follow(),
-    };
+        crate::thinking::Plan::follow(),
+    );
 
     let preview: String = user_content.chars().take(INPUT_PREVIEW_CHARS).collect();
     let messages = vec![

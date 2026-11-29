@@ -35,6 +35,14 @@ fn normalize_command(raw: &str) -> String {
     format!("/goal {text}")
 }
 
+/// 会话不存在 → 404；读库失败 → 500。三个 handler 共用的前置校验（口径见
+/// [`super::respond::assert_session_exists`]，此处只是把 `Err` 直接变成返回值）。
+fn require_session(state: &SharedState, id: &str) -> Option<Response> {
+    super::respond::assert_session_exists(state, id)
+        .err()
+        .map(|boxed| *boxed)
+}
+
 /// `GET /api/sessions/:id/goal`：`{goal: {...} | null}`。
 ///
 /// `goal:null` 是**事实**（这个会话还没设过目标），不是故障：前端据此隐藏目标条。
@@ -42,10 +50,8 @@ pub(in crate::routes) async fn get_goal(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    match state.db.get_session(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return session_not_found(),
-        Err(e) => return server_err(e),
+    if let Some(resp) = require_session(&state, &id) {
+        return resp;
     }
     match state.db.session_goal(&id) {
         Ok(goal) => Json(serde_json::json!({ "goal": goal })).into_response(),
@@ -65,10 +71,8 @@ pub(in crate::routes) async fn goal_command(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<GoalCommandReq>,
 ) -> Response {
-    match state.db.get_session(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return session_not_found(),
-        Err(e) => return server_err(e),
+    if let Some(resp) = require_session(&state, &id) {
+        return resp;
     }
     let text = normalize_command(&req.command);
     let Some(command) = crate::goal::parse_command(&text) else {
@@ -110,10 +114,8 @@ pub(in crate::routes) async fn clear_goal(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    match state.db.get_session(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return session_not_found(),
-        Err(e) => return server_err(e),
+    if let Some(resp) = require_session(&state, &id) {
+        return resp;
     }
     match crate::goal::engine::run_command(&state, &id, crate::goal::Command::Clear, None) {
         Ok(outcome) => {

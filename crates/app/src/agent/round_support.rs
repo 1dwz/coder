@@ -305,20 +305,10 @@ pub(crate) async fn load_llm_config(
     let thinking = cfg.thinking_plan();
     // 自述事实必须在把字段 move 进 `LlmConfig` **之前**投影（`identity()` 借用整个 cfg）。
     let identity = cfg.identity();
-    Some((
-        LlmConfig {
-            base_url: cfg.base_url,
-            api_key: cfg.api_key,
-            model: cfg.model,
-            context_window: cfg.context_window,
-            max_tokens: cfg.max_tokens,
-            vision: cfg.vision,
-            thinking,
-            // 会话 id 由调用方（run_exec）按当前会话填充；此处是「与具体请求无关」的模型配置。
-            session_id: String::new(),
-        },
-        identity,
-    ))
+    let mut llm = cfg.to_llm_config(cfg.max_tokens, thinking);
+    // 会话 id 由调用方（run_exec）按当前会话填充。
+    llm.session_id = String::new();
+    Some((llm, identity))
 }
 
 #[cfg(test)]

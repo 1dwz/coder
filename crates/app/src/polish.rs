@@ -179,30 +179,23 @@ pub fn prepare(
     let cfg = crate::settings::active_model_for_session(&state.db, Some(session_id))
         .filter(|c| !c.base_url.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("未配置可用的模型，无法优化指令（请先在设置页配置模型）"))?;
-    // 思考计划要在把字段 move 进 `LlmConfig` **之前**算（与 `agent::load_llm_config` 同一顺序）。
+    // 思考计划要在把字段搬进 `LlmConfig` **之前**算（与 `agent::load_llm_config` 同一顺序）。
     //
     // 为什么不是旧的「固定 `Plan::follow()`」：那是为了「改写不需要思考」而写的，但它表达
     // 错了——`follow()` 是「不发思考字段」，对基线就思考的模型等于**关不掉**（旧注释自己
     // 写的担心正是「思考会挤占输出预算、把正文挤空」，而 `follow()` 一点也没防止这件事）。
     // 现在显式要求 `off`：归一与「这个格式怎么发关闭值」全在 `crate::thinking`，本模块不判规则。
     let thinking = off_thinking(&cfg);
-    let llm_cfg = LlmConfig {
-        base_url: cfg.base_url,
-        api_key: cfg.api_key,
-        model: cfg.model,
-        context_window: cfg.context_window,
+    let llm_cfg = cfg.to_llm_config(
         // 0（未设置）时用一个明确上限，而不是「不传」：改写是短输出任务，
         // 不设上限只会让模型偶尔吐一大段解释。
-        max_tokens: if cfg.max_tokens == 0 {
+        if cfg.max_tokens == 0 {
             POLISH_MAX_TOKENS
         } else {
             cfg.max_tokens.min(POLISH_MAX_TOKENS)
         },
-        vision: cfg.vision,
-        // 与主对话不是同一个上游前缀，别让中转把这次调用算进会话的渠道粘性。
-        session_id: String::new(),
         thinking,
-    };
+    );
 
     // `has_context` 只统计**实质内容**（规则 / 记忆 / 最近对话），不含「## 工作区」那一行路径。
     //

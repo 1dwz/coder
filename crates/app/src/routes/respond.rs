@@ -12,6 +12,22 @@ use super::RulesQuery;
 
 pub(crate) use crate::http_respond::{bad_request, error_response, server_err, session_not_found};
 
+/// 会话存在性校验（三个 goal 端点共用）：不存在 → 404，读库失败 → 500，存在 → `Ok(())`。
+///
+/// 与 [`crate::routes::respond::require_session`] 同一口径（那个给拿 `Response` 直接
+/// 返回的 async handler 用，结果在 `Err` 里以便 `?`），两个入口不合并是因为
+/// `http_respond` 刻意不认 `Db`。
+pub(super) fn assert_session_exists(
+    state: &SharedState,
+    session_id: &str,
+) -> Result<(), Box<Response>> {
+    match state.db.get_session(session_id) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(Box::new(session_not_found())),
+        Err(e) => Err(Box::new(server_err(e))),
+    }
+}
+
 /// 解析 `cwd`/`session_id` 双源查询参数（`RulesQuery`）为工作目录。
 ///
 /// 列表端点（`/api/rules` / `/api/skills` / `/api/commands` 等）共用同一语义：

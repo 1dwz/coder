@@ -895,10 +895,8 @@ pub(super) async fn session_todos(
         Err(e) => return server_err(e),
     };
     // 会话本身必须存在：一个已删会话的残留行不该被当成「这个会话的清单」。
-    match state.db.get_session(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return session_not_found(),
-        Err(e) => return server_err(e),
+    if let Err(resp) = super::respond::assert_session_exists(&state, &id) {
+        return *resp;
     }
     let Some(row) = row else {
         return Json(serde_json::json!({ "ok": true, "todos": serde_json::Value::Null }))

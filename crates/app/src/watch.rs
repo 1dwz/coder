@@ -23,6 +23,24 @@ const PLUGIN_WATCH_INTERVAL_SECS: u64 = 5;
 /// 取 2s：设置页保存后最迟 2 秒内生效，且远小于人类「保存后立刻用手机打开」的间隔。
 const LAN_WATCH_INTERVAL_SECS: u64 = 2;
 
+/// 把「每轮做一次的活」挂到常驻任务表并启动。
+///
+/// 三个巡检任务的脚手架此前逐行相同：注册句柄 → 克隆注册表 → `tokio::spawn` +
+/// [`resident::drive`]，循环体每轮拿到一份 `SharedState` 克隆。收在一处后，新增一项只写
+/// 循环体——少一步就少一种「忘了注册 → `/api/health` 里看不到它停摆」的沉默故障。
+fn spawn_resident<F, Fut>(state: &SharedState, name: &'static str, interval_secs: u64, mut body: F)
+where
+    F: FnMut(SharedState) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let handle = state.residents.register(name, interval_secs);
+    let registry = state.residents.clone();
+    let initial = state.clone();
+    tokio::spawn(async move {
+        resident::drive(registry, handle, move || body(initial.clone())).await;
+    });
+}
+
 /// 局域网开关的**唯一持有者**：常驻任务，按固定间隔读取 `lan_enabled` 并就地切换监听器。
 ///
 /// 为何需要：`lan_enabled` 原先只在进程启动时读一次，设置页保存后必须重启服务器才生效。
@@ -50,17 +68,15 @@ const LAN_WATCH_INTERVAL_SECS: u64 = 2;
 pub(crate) fn spawn_lan_supervisor(state: SharedState, port: u16, initial: bool) {
     // 共享监听器：`serve_swappable` 每轮从它取「当前」监听器，本任务负责替换。
     let listener = lan_listener();
-    let handle = state
-        .residents
-        .register(RESIDENT_LAN_SUPERVISOR, LAN_WATCH_INTERVAL_SECS);
-    let registry = state.residents.clone();
-    tokio::spawn(async move {
-        // `current` 必须放在 `Arc<AtomicBool>` 里跨轮共享：`drive` 的闭包每轮返回一个
-        // `async move` 块，而 `bool` 是 `Copy` 的——把状态留在闭包局部变量里会被每轮的
-        // 异步块**拷贝一份**，块内的写入下一轮就看不见了（结果：每轮都重新 bind 一次）。
-        let current = Arc::new(std::sync::atomic::AtomicBool::new(initial));
-        resident::drive(registry, handle, move || {
-            let state = state.clone();
+    // `current` 必须放在 `Arc<AtomicBool>` 里跨轮共享：`drive` 的闭包每轮返回一个
+    // `async move` 块，而 `bool` 是 `Copy` 的——把状态留在闭包局部变量里会被每轮的
+    // 异步块**拷贝一份**，块内的写入下一轮就看不见了（结果：每轮都重新 bind 一次）。
+    let current = Arc::new(std::sync::atomic::AtomicBool::new(initial));
+    spawn_resident(
+        &state,
+        RESIDENT_LAN_SUPERVISOR,
+        LAN_WATCH_INTERVAL_SECS,
+        move |state| {
             let listener = listener.clone();
             let current = current.clone();
             async move {
@@ -103,9 +119,8 @@ pub(crate) fn spawn_lan_supervisor(state: SharedState, port: u16, initial: bool)
                     }
                 }
             }
-        })
-        .await;
-    });
+        },
+    );
 }
 
 /// 共享监听器类型：`None` 表示尚未安装（启动早期）。
@@ -139,14 +154,11 @@ pub(crate) fn lan_listener() -> LanListener {
 /// 不会每轮重复触发；真 panic 由 [`resident::drive`] 隔离并计入 `/api/health` 读数
 /// ——热重载停摆的表现是「改了配置却不生效」，没有读数时完全无法与「配置写错了」区分。
 pub(crate) fn spawn_mcp_watch(state: SharedState) {
-    let handle = state
-        .residents
-        .register(RESIDENT_MCP_WATCH, MCP_WATCH_INTERVAL_SECS);
-    let registry = state.residents.clone();
-    tokio::spawn(async move {
-        let st = state.clone();
-        resident::drive(registry, handle, move || {
-            let state = st.clone();
+    spawn_resident(
+        &state,
+        RESIDENT_MCP_WATCH,
+        MCP_WATCH_INTERVAL_SECS,
+        |state| {
             async move {
                 // 每轮重算活跃根：它由「有活跃任务的会话 cwd ∪ 置顶工作区」决定，
                 // 不是增量追加的集合（追加就会随历史增长）。
@@ -164,9 +176,8 @@ pub(crate) fn spawn_mcp_watch(state: SharedState) {
                     None => {}
                 }
             }
-        })
-        .await;
-    });
+        },
+    );
 }
 
 /// 插件配置监测任务：周期检查 `plugins.json` 的指纹，变化即热重载。
@@ -181,29 +192,23 @@ pub(crate) fn spawn_mcp_watch(state: SharedState) {
 ///
 /// 单轮失败的处理与读数口径同 [`spawn_mcp_watch`]。
 pub(crate) fn spawn_plugin_watch(state: SharedState) {
-    let handle = state
-        .residents
-        .register(RESIDENT_PLUGIN_WATCH, PLUGIN_WATCH_INTERVAL_SECS);
-    let registry = state.residents.clone();
-    tokio::spawn(async move {
-        let st = state.clone();
-        resident::drive(registry, handle, move || {
-            let state = st.clone();
-            async move {
-                if let Some(outcome) = state.plugins.reload_if_changed().await {
-                    if outcome.has_changes() {
-                        tracing::info!(
-                            added = outcome.added.len(),
-                            changed = outcome.changed.len(),
-                            removed = outcome.removed.len(),
-                            "插件配置文件变化，已热重载"
-                        );
-                    } else {
-                        tracing::debug!("插件配置文件指纹变化但条目无差异");
-                    }
+    spawn_resident(
+        &state,
+        RESIDENT_PLUGIN_WATCH,
+        PLUGIN_WATCH_INTERVAL_SECS,
+        |state| async move {
+            if let Some(outcome) = state.plugins.reload_if_changed().await {
+                if outcome.has_changes() {
+                    tracing::info!(
+                        added = outcome.added.len(),
+                        changed = outcome.changed.len(),
+                        removed = outcome.removed.len(),
+                        "插件配置文件变化，已热重载"
+                    );
+                } else {
+                    tracing::debug!("插件配置文件指纹变化但条目无差异");
                 }
             }
-        })
-        .await;
-    });
+        },
+    );
 }

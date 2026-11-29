@@ -245,20 +245,10 @@ const MAGIC_PEEK_BYTES: usize = 12;
 /// 只读文件头 `MAGIC_PEEK_BYTES` 字节用于魔数判定；文件比这短就返回实际读到的。
 /// 打不开（不存在/无权限）时返回 `None`，由调用方走常规文本路径给出可读错误。
 fn peek_head(path: &Path) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; MAGIC_PEEK_BYTES];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match f.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
-    buf.truncate(filled);
-    Some(buf)
+    // 与 `error::read_text_file_bounded` 共用同一条「有界前缀读」循环。
+    crate::encoding::read_head(path, MAGIC_PEEK_BYTES)
+        .ok()
+        .map(|(head, _total)| head)
 }
 
 /// 解析行号参数：缺省 → `None`；整数或纯数字字符串 → `Some(n)`；其它 → `Err`。

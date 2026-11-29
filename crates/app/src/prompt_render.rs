@@ -215,6 +215,37 @@ pub fn env_facts(cwd: &str, model: Option<&crate::settings::ModelIdentity>) -> E
     }
 }
 
+/// 把变量按模板渲染成字符串；**渲染与去空行只此一处**。
+///
+/// [`render`] 与 [`render_fragment`] 的差别只在「失败怎么办」（整份退回固定拼接 vs
+/// 片段按原文保留），失败处理由调用方在自己那条链上做，渲染这半段不该抄两份：
+/// 两份副本各自演进时，漏改一侧的表现是「片段里某变量不生效」这种静默缺内容。
+/// 变量集合也在这里定义一次——`memory_root` 只有整份模板用得上，片段里取到空串即可。
+fn render_vars(template: &str, vars: &SystemVars) -> Result<String, String> {
+    let mut env = Environment::new();
+    env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
+    let out = env
+        .template_from_str(template)
+        .map_err(|e| e.to_string())?
+        .render(minijinja::context! {
+            role => vars.role,
+            role_source => vars.role_source,
+            rules => vars.rules,
+            memory => vars.memory,
+            memory_root => vars.memory_root,
+            capabilities => vars.capabilities,
+            env => vars.env,
+            cwd => vars.cwd,
+            os => vars.os,
+            arch => vars.arch,
+            shell => vars.shell,
+            model_name => vars.model_name,
+            vision => vars.vision,
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(collapse_blank_runs(&out))
+}
+
 /// 把一个**片段**按变量渲染（不补任何缺失段）。
 ///
 /// 与 [`render`] 的分工：
@@ -226,29 +257,8 @@ pub fn env_facts(cwd: &str, model: Option<&crate::settings::ModelIdentity>) -> E
 /// 而 [`render`] 接收的变量值本身必须按字面保留（否则变量值里的 `{{` 会被意外展开）。
 /// 两者不是同一个契约，不能合并。
 pub fn render_fragment(fragment: &str, vars: &SystemVars) -> String {
-    let mut env = Environment::new();
-    env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
-    let out = env
-        .template_from_str(fragment)
-        .map_err(|e| e.to_string())
-        .and_then(|t| {
-            t.render(minijinja::context! {
-                role => vars.role,
-                role_source => vars.role_source,
-                rules => vars.rules,
-                memory => vars.memory,
-                capabilities => vars.capabilities,
-                env => vars.env,
-                cwd => vars.cwd,
-                os => vars.os,
-                arch => vars.arch,
-                model_name => vars.model_name,
-                vision => vars.vision,
-            })
-            .map_err(|e| e.to_string())
-        });
-    match out {
-        Ok(s) => collapse_blank_runs(&s),
+    match render_vars(fragment, vars) {
+        Ok(s) => s,
         Err(e) => {
             tracing::warn!("模板片段渲染失败，按原文保留: {e}");
             fragment.trim().to_string()
@@ -289,35 +299,9 @@ fn one_line(s: &str) -> String {
 /// 渲染失败**不返回空串**——空 system 会让模型完全失去约束，而这是最难发现的一种故障。
 /// 失败时退回「角色 + 规则 + 记忆 + 环境」的固定拼接并 `error!` 告警：顺序与内置模板一致，
 /// 作者的自定义编排丢了但内容没丢。
-///
-/// `auto_escape` 显式关掉：模板没有文件扩展名，minijinja 本不会转义，但把它写成显式设置
-/// 是为了防止将来有人给模板起了个 `.html` 名字——那会把提示词里的 `<` `>` 全变成实体。
 pub fn render(template: &str, vars: &SystemVars) -> String {
-    let mut env = Environment::new();
-    env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
-    let rendered = env
-        .template_from_str(template)
-        .map_err(|e| e.to_string())
-        .and_then(|t| {
-            t.render(minijinja::context! {
-                role => vars.role,
-                role_source => vars.role_source,
-                rules => vars.rules,
-                memory => vars.memory,
-                memory_root => vars.memory_root,
-                capabilities => vars.capabilities,
-                env => vars.env,
-                cwd => vars.cwd,
-                os => vars.os,
-                arch => vars.arch,
-                shell => vars.shell,
-                model_name => vars.model_name,
-                vision => vars.vision,
-            })
-            .map_err(|e| e.to_string())
-        });
-    match rendered {
-        Ok(out) => collapse_blank_runs(&out),
+    match render_vars(template, vars) {
+        Ok(out) => out,
         Err(e) => {
             tracing::error!("system 模板渲染失败，退回固定拼接: {e}");
             fallback_join(vars)
