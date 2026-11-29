@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useState } from 'react'
 
-import type { QueueItem } from "@/api/client";
-import { describeError } from "@/live/finalize";
-import { useRunActions } from "@/state/actions";
-import { isImeComposing } from "@/text/keyboard";
-import { Button, Bar } from "@/ui";
+import type { QueueItem } from '@/api/client'
+import { describeError } from '@/live/finalize'
+import { useRunActions } from '@/state/actions'
+import { isImeComposing } from '@/text/keyboard'
+import { Button, Bar } from '@/ui'
 
 /**
  * 超过这个长度就折叠成 3 行 + 展开按钮。
@@ -14,12 +14,12 @@ import { Button, Bar } from "@/ui";
  * 120 字符 ≈ 主区常见宽度下 3 行的容量（中文约 60 字/行），宁可多给一个按钮，
  * 也不要让 767 字符的指令在首帧铺满一屏（实测那条真指令就是 767 字符）。
  */
-const CLAMP_CHARS = 120;
+const CLAMP_CHARS = 120
 
 /** 是否值得折叠：字符数超阀，或者本身就是多段落（3 行夹不住）。 */
 export function isLongContent(s: string): boolean {
-  if (s.trim().length > CLAMP_CHARS) return true;
-  return s.split("\n").filter((l) => l.trim()).length > 3;
+  if (s.trim().length > CLAMP_CHARS) return true
+  return s.split('\n').filter((l) => l.trim()).length > 3
 }
 
 /**
@@ -54,8 +54,8 @@ export function QueueBar({
   error: loadError,
   activeRunId,
 }: {
-  sessionId: string;
-  items: QueueItem[];
+  sessionId: string
+  items: QueueItem[]
   /**
    * 队列读失败的原因（`useQueue` 的 `error`）。
    *
@@ -63,7 +63,7 @@ export function QueueBar({
    * 时整条带子 `return null` —— `/api/queue` 一次失败就与「真的没有排队」长得一模一样。
    * 用户刚点过「排队」，看到带子消失 ⇒ 以为提交丢了 ⇒ 再发一遍。
    */
-  error?: unknown;
+  error?: unknown
   /**
    * 当前会话正在运行的 run id；没有在跑时为 `null`。
    *
@@ -71,57 +71,57 @@ export function QueueBar({
    * **正在执行的那一轮**（模型在下一个工具轮看到它）；没有在跑的轮时那个端点回 409。
    * 所以按钮的可用性必须跟这个值走，而不是「点了再报错」。
    */
-  activeRunId?: string | null;
+  activeRunId?: string | null
 }) {
-  const actions = useRunActions();
+  const actions = useRunActions()
   const [editing, setEditing] = useState<{ id: number; text: string } | null>(
     null,
-  );
-  const [busy, setBusy] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  )
+  const [busy, setBusy] = useState<number | null>(null)
+  const [error, setError] = useState<string | null>(null)
   /** 已展开的条目（按 id）。默认全部折叠：一条排队指令实测 767 字符，全展开会吃掉整屏。 */
-  const [openIds, setOpenIds] = useState<ReadonlySet<number>>(() => new Set());
+  const [openIds, setOpenIds] = useState<ReadonlySet<number>>(() => new Set())
 
   // 读失败时必须说出来，即使队列恰好是空的
   if (items.length === 0) {
-    if (!loadError) return null;
+    if (!loadError) return null
     return (
-      <Bar tone="warn" role="status">
+      <Bar tone='warn' role='status'>
         待执行队列读取失败：这里可能还有排队的任务没有显示（刚提交的内容未必丢了）。
       </Bar>
-    );
+    )
   }
 
   const remove = async (id: number) => {
-    setBusy(id);
-    setError(null);
+    setBusy(id)
+    setError(null)
     try {
-      await actions.removeQueued(sessionId, id);
+      await actions.removeQueued(sessionId, id)
     } catch (e) {
-      setError(describeError(e));
+      setError(describeError(e))
     } finally {
-      setBusy(null);
+      setBusy(null)
     }
-  };
+  }
 
   const saveEdit = async () => {
-    if (!editing) return;
-    const text = editing.text.trim();
+    if (!editing) return
+    const text = editing.text.trim()
     if (!text) {
-      setError("排队内容不能为空");
-      return;
+      setError('排队内容不能为空')
+      return
     }
-    setBusy(editing.id);
-    setError(null);
+    setBusy(editing.id)
+    setError(null)
     try {
-      await actions.editQueued(sessionId, editing.id, text);
-      setEditing(null);
+      await actions.editQueued(sessionId, editing.id, text)
+      setEditing(null)
     } catch (e) {
-      setError(describeError(e));
+      setError(describeError(e))
     } finally {
-      setBusy(null);
+      setBusy(null)
     }
-  };
+  }
 
   /**
    * 把这条排队内容**立即插入当前正在执行的一轮**，并把它从队列里撤掉。
@@ -134,50 +134,50 @@ export function QueueBar({
    */
   const insertNow = async (item: QueueItem) => {
     if (!activeRunId) {
-      setError("当前没有正在执行的任务：这条只能等队列轮到它");
-      return;
+      setError('当前没有正在执行的任务：这条只能等队列轮到它')
+      return
     }
-    setBusy(item.id);
-    setError(null);
+    setBusy(item.id)
+    setError(null)
     try {
-      await actions.input(sessionId, activeRunId, item.content);
-      await actions.removeQueued(sessionId, item.id);
+      await actions.input(sessionId, activeRunId, item.content)
+      await actions.removeQueued(sessionId, item.id)
     } catch (e) {
-      setError(describeError(e));
+      setError(describeError(e))
     } finally {
-      setBusy(null);
+      setBusy(null)
     }
-  };
+  }
 
   const toggleOpen = (id: number) =>
     setOpenIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
 
   return (
-    <div className="f-queue">
-      <div className="f-queue__head">
-        <span className="f-queue__count">≡ 待执行 {items.length} 条</span>
-        <span className="f-queue__hint">当前任务结束后依次开始</span>
+    <div className='f-queue'>
+      <div className='f-queue__head'>
+        <span className='f-queue__count'>≡ 待执行 {items.length} 条</span>
+        <span className='f-queue__hint'>当前任务结束后依次开始</span>
       </div>
       {error ? (
-        <Bar tone="err" role="alert">
+        <Bar tone='err' role='alert'>
           {error}
         </Bar>
       ) : null}
-      <ul className="f-queue__list">
+      <ul className='f-queue__list'>
         {items.map((item, i) => {
-          const long = isLongContent(item.content);
-          const open = openIds.has(item.id);
+          const long = isLongContent(item.content)
+          const open = openIds.has(item.id)
           return (
-            <li key={item.id} className="f-queue__item">
-              <span className="f-queue__idx">{i + 1}</span>
+            <li key={item.id} className='f-queue__item'>
+              <span className='f-queue__idx'>{i + 1}</span>
               {editing?.id === item.id ? (
                 <input
-                  className="u-input f-queue__input"
+                  className='u-input f-queue__input'
                   value={editing.text}
                   autoFocus
                   aria-label={`编辑第 ${i + 1} 条排队内容`}
@@ -187,14 +187,14 @@ export function QueueBar({
                   onKeyDown={(e) => {
                     // 输入法组字期间不接管：排队内容多半是中文，Enter 是「上屏候选词」。
                     // 不拦就会把半截话 PATCH 进库（而失焦那条路径又会再提交一次）。
-                    if (isImeComposing(e)) return;
+                    if (isImeComposing(e)) return
                     // Enter 保存 / Shift+Enter 换行 / Esc 取消（与旧实现同口径）
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      void saveEdit();
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      setEditing(null);
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault()
+                      void saveEdit()
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setEditing(null)
                     }
                   }}
                   onBlur={() => void saveEdit()}
@@ -202,7 +202,7 @@ export function QueueBar({
               ) : (
                 <>
                   <span
-                    className={`f-queue__text${open ? " f-queue__text--open" : ""}`}
+                    className={`f-queue__text${open ? ' f-queue__text--open' : ''}`}
                     // 短指令给全文 tooltip；长指令靠展开，不塞一个几百字的巨幅 tooltip
                     title={long ? undefined : item.content}
                   >
@@ -210,13 +210,13 @@ export function QueueBar({
                   </span>
                   {long ? (
                     <button
-                      type="button"
-                      className="f-queue__more"
+                      type='button'
+                      className='f-queue__more'
                       aria-expanded={open}
-                      aria-label={`${open ? "收起" : "展开"}第 ${i + 1} 条排队内容`}
+                      aria-label={`${open ? '收起' : '展开'}第 ${i + 1} 条排队内容`}
                       onClick={() => toggleOpen(item.id)}
                     >
-                      {open ? "收起" : "展开"}
+                      {open ? '收起' : '展开'}
                     </button>
                   ) : null}
                 </>
@@ -231,13 +231,13 @@ export function QueueBar({
                     放到带子头部就会变成「把全部排队都插进去」这种没人要的语义。
                   */}
                   <Button
-                    size="sm"
-                    tone="ghost"
+                    size='sm'
+                    tone='ghost'
                     aria-label={`立刻插入第 ${i + 1} 条到当前任务`}
                     title={
                       activeRunId
-                        ? "立刻插入到当前正在执行的任务（不等它跑完）"
-                        : "当前没有执行中的任务；这条会等队列轮到它"
+                        ? '立刻插入到当前正在执行的任务（不等它跑完）'
+                        : '当前没有执行中的任务；这条会等队列轮到它'
                     }
                     disabled={busy === item.id || !activeRunId}
                     onClick={() => void insertNow(item)}
@@ -245,10 +245,10 @@ export function QueueBar({
                     ↑
                   </Button>
                   <Button
-                    size="sm"
-                    tone="ghost"
+                    size='sm'
+                    tone='ghost'
                     aria-label={`编辑第 ${i + 1} 条排队内容`}
-                    title="编辑（只改正文，图片由服务端保留）"
+                    title='编辑（只改正文，图片由服务端保留）'
                     disabled={busy === item.id}
                     onClick={() =>
                       setEditing({ id: item.id, text: item.content })
@@ -257,10 +257,10 @@ export function QueueBar({
                     ✎
                   </Button>
                   <Button
-                    size="sm"
-                    tone="ghost"
+                    size='sm'
+                    tone='ghost'
                     aria-label={`撤销第 ${i + 1} 条排队任务`}
-                    title="撤销这条排队任务"
+                    title='撤销这条排队任务'
                     disabled={busy === item.id}
                     onClick={() => void remove(item.id)}
                   >
@@ -269,9 +269,9 @@ export function QueueBar({
                 </>
               )}
             </li>
-          );
+          )
         })}
       </ul>
     </div>
-  );
+  )
 }
