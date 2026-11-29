@@ -1,6 +1,29 @@
 import { create } from 'zustand'
 
 /**
+ * 这一条**已结束**的任务该不该计入「没被看到」。
+ *
+ * `ended` 恒为真由调用方保证；`foreground === true` 时不计数——人就盯着屏幕，
+ * 再叠徽标是噪声。
+ */
+export function shouldCountUnseen({
+  foreground,
+  ended,
+}: {
+  foreground?: boolean
+  ended?: boolean
+}): boolean {
+  if (!ended) return false
+  return foreground !== true
+}
+
+/** 把未读计数写进标题。0 时**原样返回**基础标题（不留 `(0)` 这种残留）。 */
+export function titleWithBadge(base: string, count: number): string {
+  const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0
+  return n > 0 ? `(${n}) ${base}` : base
+}
+
+/**
  * 「没被看到就结束了」的计数：标题徽标 + 侧栏每会话的小圆点。
  *
  * 两个读数**生命周期不同**，别合并：

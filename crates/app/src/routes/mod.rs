@@ -38,8 +38,6 @@ mod chat;
 /// 会话目标（`/goal`）：读、命令、清除。
 mod goal;
 mod health;
-/// 「点通知 → 落到桌面壳」的收件口（见模块文档：为什么网页自己做不到）。
-mod notify;
 mod sessions;
 mod settings;
 mod table;
@@ -47,7 +45,6 @@ mod webassets;
 
 pub(in crate::routes) use self::chat::*;
 pub(in crate::routes) use self::health::*;
-pub(in crate::routes) use self::notify::*;
 pub(in crate::routes) use self::sessions::*;
 pub(in crate::routes) use self::settings::*;
 pub use self::table::router;

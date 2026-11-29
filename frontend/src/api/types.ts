@@ -426,68 +426,7 @@ export type Health = {
       stalled: boolean
     }[]
   }
-  /**
-   * 桌面壳（Pake）读数。**不参与 `status` 判定**（没装壳的机器不是故障），
-   * 但它回答得了「点通知为什么没反应」：路径不对 / 没装 / 没在跑，在这里一眼看得出。
-   * 旧后端不提供时为 `undefined`。
-   */
-  pake?: ShellHealth
   [key: string]: unknown
-}
-
-// ---- 桌面壳（`POST /api/notify/focus`） ----
-
-/**
- * 「把桌面壳带到前台」的结局。
- *
- * `ok` 为假**不是异常**：没装壳、路径不对都是正常情形，服务端如实回报。
- * 判定与文案分开：这里只说发生了什么，文案在 `app/notify.ts`。
- */
-export type ShellFocus = {
-  /** 真的聚焦了、或真的拉起过（`starting` 不算成功：窗口还没出现）。 */
-  ok: boolean
-  /** `focused` | `launched` | `starting` | `missing` | `launch_failed` */
-  outcome: string
-  /** 冷却窗口内没有真的再动一次（连点去抖，仍回上一次的结局）。 */
-  throttled?: boolean
-  /** `focused` / `starting` 时为壳进程的 pid。 */
-  pid?: number
-  /** 会去拉 / 已经拉的 exe 路径。 */
-  path?: string
-  /** 只在前 `launch_failed` 时出现：系统给的原因。 */
-  error?: string
-}
-
-/** `/api/health` 的 `pake` 读数：桌面壳装没装、在不在跑。 */
-type ShellHealth = {
-  exe: string
-  installed: boolean
-  running_pid: number | null
-  has_window: boolean
-}
-
-// ---- 原生通知（`/api/notify/*`） ----
-
-/**
- * 通知开关与发送读数（`GET/POST /api/notify/settings`）。
- *
- * `enabled` 是**服务端事实**（settings 表），不是浏览器里的偏好：
- * 发 Toast 的是服务端，所以开关必须存在它读得到的地方。
- *
- * `sent_ok` / `sent_fail` 是进程内累计：Toast 发不出去时界面完全看不出，
- * 这两个数就是「到底有没有发成功」的读数。
- */
-export type NotifyHealth = {
-  /** 本平台能不能发原生通知（非 Windows 为 false）。 */
-  supported: boolean
-  enabled: boolean
-  sent_ok: number
-  sent_fail: number
-  /** 最近一次失败的原因；从未失败过为 null。 */
-  last_error: string | null
-  /** 最近一次发送时刻（Unix 秒）；本进程未发过为 null。 */
-  last_at: number | null
-  last_foreground: boolean
 }
 
 // ---- 工具（GET /api/tools） ----
@@ -591,12 +530,6 @@ export type Settings = {
   lan_urls: string[]
   lan_token: string
   ask_timeout_secs: number
-  /**
-   * 桌面壳 exe 路径（**原始值**）。空串 = 用默认安装路径；生效值在 `/api/health` 的 `pake.exe`。
-   *
-   * 旧后端不提供这个字段时为 `undefined`（不能当成「用户没配」去写回一个空串）。
-   */
-  pake_path?: string
   /** `/goal` 持久目标总开关（生效值）。关闭时目标工具不下发、续跑停止。 */
   goal_enabled?: boolean
   /** 单个目标的 token 预算上限（`0` = 不设上限）。 */
@@ -614,7 +547,6 @@ export type SettingsPatch = Partial<
     | 'llm_active'
     | 'lan_enabled'
     | 'ask_timeout_secs'
-    | 'pake_path'
     | 'goal_enabled'
     | 'goal_max_token_budget'
     | 'goal_max_turns'

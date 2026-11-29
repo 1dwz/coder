@@ -9,7 +9,7 @@ afterEach(() => {
   vi.resetModules()
 })
 
-/** 重新加载模块：`lastSignaledRunId` 是模块内防重状态，会跨用例携带。 */
+/** 重新加载模块：去重集合是模块内状态，会跨用例携带。 */
 async function fresh() {
   return await import('./runEnd')
 }
@@ -17,15 +17,9 @@ async function fresh() {
 function harness() {
   const calls: string[] = []
   const bumped: number[] = []
-  const sent: { runId: string; foreground: boolean }[] = []
-  let sendResult = true
   return {
     calls,
     bumped,
-    sent,
-    setSendResult(v: boolean) {
-      sendResult = v
-    },
     opts: {
       sessionId: 'sid-1',
       runId: 'run-1',
@@ -34,35 +28,25 @@ function harness() {
         calls.push('bump')
         bumped.push(1)
       },
-      send: (o: { runId: string; foreground: boolean }) => {
-        calls.push('send')
-        sent.push(o)
-        return sendResult
-      },
     },
   }
 }
 
-describe('signalRunEnd：一条 run 的两条信号', () => {
-  it('后台：计数一次并上报 run 身份（终态与标题由服务端自己查）', async () => {
+describe('signalRunEnd：一条 run 的「没在看」信号', () => {
+  it('后台：计数一次', async () => {
     const { signalRunEnd } = await fresh()
     const h = harness()
-    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: true, notified: true })
+    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: true })
     expect(h.bumped).toHaveLength(1)
-    expect(h.sent).toEqual([{ runId: 'run-1', foreground: false }])
   })
 
-  it('同一条 run 重复收尾只算一次（重连重放/重新订阅不得叠徽标、弹两次）', async () => {
+  it('同一条 run 重复收尾只算一次（重连重放/重新订阅不得叠徽标）', async () => {
     const { signalRunEnd } = await fresh()
     const h = harness()
     signalRunEnd(h.opts)
-    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: false, notified: false })
-    expect(signalRunEnd(h.opts)).toEqual({
-      countUnseen: false,
-      notified: false,
-    })
+    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: false })
+    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: false })
     expect(h.bumped).toHaveLength(1)
-    expect(h.sent).toHaveLength(1)
   })
 
   it('多条 run 并发收尾后，先结束的那条再次到达也不重复（不是只记最近一条）', async () => {
@@ -71,9 +55,8 @@ describe('signalRunEnd：一条 run 的两条信号', () => {
     signalRunEnd(h.opts) // run-1
     signalRunEnd({ ...h.opts, runId: 'run-2' })
     // 列表轮询可能再次看到 run-1 的终态：Set 仍记得它
-    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: false, notified: false })
+    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: false })
     expect(h.bumped).toHaveLength(2)
-    expect(h.sent).toHaveLength(2)
   })
 
   /**
@@ -95,80 +78,49 @@ describe('signalRunEnd：一条 run 的两条信号', () => {
     signalRunEnd({ ...h.opts, runId: 'run-64' })
     expect(h.bumped).toHaveLength(65)
     // run-0 已被淘汰 → 再次到达时重新计数（这次又把它加回去，于是淘汰下一条最旧的 run-1）
-    expect(signalRunEnd({ ...h.opts, runId: 'run-0' })).toEqual({ countUnseen: true, notified: true })
+    expect(signalRunEnd({ ...h.opts, runId: 'run-0' })).toEqual({ countUnseen: true })
     // 因此 run-1 现在已被淘汰；run-2 仍在（只淘汰最旧一条，没有清空）
-    expect(signalRunEnd({ ...h.opts, runId: 'run-2' })).toEqual({ countUnseen: false, notified: false })
+    expect(signalRunEnd({ ...h.opts, runId: 'run-2' })).toEqual({ countUnseen: false })
   })
 
-  it('换了 run 就重新计（只记最近一条，内存有界）', async () => {
+  it('换了 run 就重新计', async () => {
     const { signalRunEnd } = await fresh()
     const h = harness()
     signalRunEnd(h.opts)
     signalRunEnd({ ...h.opts, runId: 'run-2' })
     expect(h.bumped).toHaveLength(2)
-    expect(h.sent.map((s) => s.runId)).toEqual(['run-1', 'run-2'])
   })
 
-  it('前台结束：既不计数也不发送（人就盯着屏幕）', async () => {
+  it('前台结束：不计数（人就盯着屏幕）', async () => {
     const { signalRunEnd } = await fresh()
     const h = harness()
     expect(signalRunEnd({ ...h.opts, foreground: true })).toEqual({
       countUnseen: false,
-      notified: false,
     })
     expect(h.bumped).toHaveLength(0)
-    expect(h.sent).toHaveLength(0)
-  })
-
-  /**
-   * 开关**不在前端**：它住在 settings 表（服务端发 Toast，它自己读）。
-   * 所以这里断言的正是「客户端无条件上报、不自己判开关」——旧实现把 `notifyOn` 传进来，
-   * 等于客户端维护一份开关副本，而副本与服务端不同步时症状是「开了却不弹」。
-   */
-  it('不在前端判开关：后台就上报（由服务端读 settings 决定发不发）', async () => {
-    const { signalRunEnd } = await fresh()
-    const h = harness()
-    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: true, notified: true })
-    expect(h.sent).toHaveLength(1)
-  })
-
-  it('先计数再发送：通知构造失败也不影响徽标', async () => {
-    const { signalRunEnd } = await fresh()
-    const h = harness()
-    h.setSendResult(false)
-    expect(signalRunEnd(h.opts)).toEqual({ countUnseen: true, notified: false })
-    expect(h.calls).toEqual(['bump', 'send'])
-    expect(h.bumped).toHaveLength(1)
   })
 })
 
 describe('signalRunAsk：提问阻塞时的提醒', () => {
   function askHarness() {
     const bumped: number[] = []
-    const sent: { runId: string; foreground: boolean }[] = []
     return {
       bumped,
-      sent,
       opts: {
         sessionId: 'sid-ask',
         runId: 'run-ask',
         callId: 'call-1',
         foreground: false,
         bump: () => bumped.push(1),
-        send: (o: { runId: string; foreground: boolean }) => {
-          sent.push(o)
-          return true
-        },
       },
     }
   }
 
-  it('后台 → 计数并上报（正文由服务端从 AskRegistry 现读）', async () => {
+  it('后台 → 计数一次', async () => {
     const { signalRunAsk } = await fresh()
     const h = askHarness()
-    expect(signalRunAsk(h.opts)).toEqual({ countUnseen: true, notified: true })
+    expect(signalRunAsk(h.opts)).toEqual({ countUnseen: true })
     expect(h.bumped).toHaveLength(1)
-    expect(h.sent).toEqual([{ runId: 'run-ask', foreground: false }])
   })
 
   it('前台不打扰（卡片就在眼前）', async () => {
@@ -176,10 +128,8 @@ describe('signalRunAsk：提问阻塞时的提醒', () => {
     const h = askHarness()
     expect(signalRunAsk({ ...h.opts, foreground: true })).toEqual({
       countUnseen: false,
-      notified: false,
     })
     expect(h.bumped).toHaveLength(0)
-    expect(h.sent).toHaveLength(0)
   })
 
   it('同一 run+call 只提醒一次；同一 run 的另一个提问仍要提醒', async () => {
@@ -189,7 +139,6 @@ describe('signalRunAsk：提问阻塞时的提醒', () => {
     signalRunAsk(h.opts)
     signalRunAsk({ ...h.opts, callId: 'call-2' })
     expect(h.bumped).toHaveLength(2)
-    expect(h.sent).toHaveLength(2)
   })
 
   it('signalRunAskNow：后台提问按会话记圆点（真实接线，不再是注入桩）', async () => {
@@ -197,7 +146,6 @@ describe('signalRunAsk：提问阻塞时的提醒', () => {
     // `vi.resetModules()` 后动态取 store：与 runEnd 内部拿到的是**同一个新实例**
     const { useUnseen } = await import('@/state/unseen')
     useUnseen.setState({ count: 0, bySession: {} })
-    localStorage.removeItem('coder:notifyDesktop')
     const orig = document.hasFocus
     document.hasFocus = () => false
     try {
@@ -209,7 +157,7 @@ describe('signalRunAsk：提问阻塞时的提醒', () => {
     expect(useUnseen.getState().bySession).toEqual({ 'sid-x': 1 })
   })
 
-  it('与收尾互不挤掉：先提问后跑完，两条信号都要发', async () => {
+  it('与收尾互不挤掉：先提问后跑完，两条信号各自计数', async () => {
     const { signalRunAsk, signalRunEnd } = await fresh()
     const h = askHarness()
     signalRunAsk(h.opts)
@@ -218,13 +166,8 @@ describe('signalRunAsk：提问阻塞时的提醒', () => {
       runId: 'run-ask',
       foreground: false,
       bump: h.opts.bump,
-      send: h.opts.send,
     })
-    expect(end).toEqual({ countUnseen: true, notified: true })
+    expect(end).toEqual({ countUnseen: true })
     expect(h.bumped).toHaveLength(2)
-    // 两条信号各上报一次同一条 run（去重键不同：按 run vs 按 run:call），
-    // 由服务端按当时的真实状态决定这次该说「在等你」还是「已完成」。
-    expect(h.sent.map((s) => s.runId)).toEqual(['run-ask', 'run-ask'])
   })
 })
-

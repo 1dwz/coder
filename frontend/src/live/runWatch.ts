@@ -1,7 +1,6 @@
 import { useEffect, useRef } from 'react'
 
 import type { SessionRow } from '@/api/types'
-import { sendRunEndNotification } from '@/app/notify'
 import { CUE, playCue, readSoundEnabled } from '@/app/sound'
 import { signalRunAskNow, signalRunEnd } from '@/live/runEnd'
 import { useUnseen } from '@/state/unseen'
@@ -186,7 +185,6 @@ export function useRunEndWatch(
         runId: e.runId,
         foreground: isForeground(),
         bump: () => useUnseen.getState().bump(e.sessionId),
-        send: sendRunEndNotification,
       })
     }
   }, [sessions, currentSessionId])

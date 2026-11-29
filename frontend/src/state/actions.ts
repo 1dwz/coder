@@ -14,39 +14,6 @@ import { useUi } from '@/state/ui'
  * 这一层只做「调用 + 失效相关缓存」，不含任何 UI 逻辑。
  */
 
-/**
- * 通知开关（**服务端事实**）的读写入口。
- *
- * 为何放在 state 层而不在组件里直接调 `api`：`features/**` 不直接拿 `api`（`archBoundary` 把守）；
- * 而且开关是服务端状态，放同一处才能保证多个入口（设置页、将来可能的面板）不会各存一份。
- *
- * 写操作返回服务端回显的**权威读数**：调用方不得乐观写本地值——否则写失败时
- * 界面显示「已开启」而服务端根本没开，用户永远不知道。
- */
-export function useNotifyActions() {
-  return {
-    load: () => api.notifySettings(),
-    save: (enabled: boolean) => api.putNotifySettings(enabled),
-  }
-}
-
-/**
- * 把桌面壳（`pake-coder.exe`）带到前台，必要时拉起它（`POST /api/notify/focus`）。
- *
- * 为什么不进 `useSettingsActions`：它**不改任何服务端状态**（不写库、不改配置），
- * 只让服务端动一下自己的窗口。挂进设置动作会让「谁改了服务端状态」多出一个假条目。
- * 但它仍然是副作用（会 `CreateProcess`），所以同样过 state 层：
- * `features/**` 不直接拿 `api`。
- *
- * 失败**不吞**：调用方（设置页按钮）要按错误文案区分「局域网来源被拒（403）」
- * 与「壳没装（ok:false 但 200 成功返回）」。
- */
-export function useShellFocus() {
-  return {
-    focus: () => api.focusShell(),
-  }
-}
-
 export function useSettingsActions() {
   const qc = useQueryClient()
   const markSaved = useUi((s) => s.markSettingsSaved)

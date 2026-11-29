@@ -35,12 +35,6 @@ pub(in crate::routes) struct SettingsDto {
     /// 普通对话里 `ask_user_question` 的等待上限（秒）。超时即作废本次提问、由模型自行决策。
     #[serde(default)]
     pub(in crate::routes) ask_timeout_secs: u64,
-    /// 桌面壳 exe 路径（**原始值**：空 = 用默认安装路径）。
-    ///
-    /// 回显原始值而不是生效值：用户得看得见自己写的那一条，否则「空串 = 默认」
-    /// 与「手填了默认路径」在界面上无从分辨，改错了也看不出来。生效值在 `/api/health` 的 `pake.exe`。
-    #[serde(default)]
-    pub(in crate::routes) pake_path: String,
     /// `/goal` 持久目标总开关（生效值）。关闭时三个目标工具不再下发、
     /// 自动续跑停止、`/goal` 命令返回 400。
     #[serde(default)]
@@ -217,12 +211,6 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         goal_enabled: crate::goal::enabled(&state.db),
         goal_max_token_budget: crate::goal::max_token_budget(&state.db).unwrap_or(0),
         goal_max_turns: crate::goal::default_max_turns(&state.db),
-        // 读失败一律 500：桌面壳路径读不到时回一个空串，等于默默把它改回默认，
-        // 而用户明明填过一条——「读不到」不得被陈述成一个事实。
-        pake_path: match get(crate::tools::shell_focus::PAKE_PATH_KEY) {
-            Ok(v) => v,
-            Err(e) => return server_err(e),
-        },
     })
     .into_response()
 }
@@ -408,10 +396,6 @@ pub(in crate::routes) fn compact_error_status(e: &anyhow::Error) -> StatusCode {
 #[serde(deny_unknown_fields)]
 pub(in crate::routes) struct SettingsPut {
     pub(in crate::routes) skills_dir: Option<String>,
-    /// 桌面壳 exe 路径（「点通知拉起壳」用）。空串 = 回落到默认安装路径；
-    /// `None` = 本次不改。
-    #[serde(default)]
-    pub(in crate::routes) pake_path: Option<String>,
     pub(in crate::routes) llm_models: Option<Vec<crate::settings::ModelCfg>>,
     pub(in crate::routes) llm_active: Option<String>,
     /// 局域网监听开关（保存后立即生效，无需重启）
@@ -445,10 +429,6 @@ pub(in crate::routes) async fn put_settings(
     };
     let result = (|| -> anyhow::Result<()> {
         put("skills_dir", &req.skills_dir)?;
-        // 桌面壳 exe 路径（「点通知拉起壳」用的）：空串 = 回落到默认安装路径，
-        // 不是「留着一个空路径然后每次拉起都失败」。与 `skills_dir` 同一套 `put`
-        // 口径（`None` = 本次不改）。
-        put(crate::tools::shell_focus::PAKE_PATH_KEY, &req.pake_path)?;
         if let Some(lan) = req.lan_enabled {
             // 局域网监听开关：写 settings；常驻的 `spawn_lan_supervisor` 会在 ≤2s 内读到并
             // 就地切换监听地址（无需重启）。

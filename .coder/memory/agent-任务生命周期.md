@@ -39,7 +39,7 @@ summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两�
 > **`interrupted` 的唯一生产写入者**（2026-11-27 修正，此前记「零写入」）：
 > `runner::recover_one` 在**连续** `MAX_RECOVERIES + 1` 次进程重启之间都没有新消息进度时，
 > 把它作为终态写入（`runs.error` 说明「连续 N 次无进展」）。普通重启仍然自动续跑，不写它。
-> 读取侧（`event.rs` 拼「任务已中断：…」、`routes` 的 `is_terminal_status`、`toast` 文案、
+> 读取侧（`event.rs` 拼「任务已中断：…」、`routes` 的 `is_terminal_status`、
 > 前端收尾）照旧兼容历史行。
 >
 > **恢复计数按「进展」清零**：`recover_attempt:<run_id>` 存 JSON `{attempt, progress}`，

@@ -1,4 +1,4 @@
-//! 路由表：68 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：64 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -78,16 +78,6 @@ pub fn router() -> Router<SharedState> {
         .route("/api/tasks", get(tasks::list_tasks))
         .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
         .route("/api/settings", get(get_settings).put(put_settings))
-        // 原生通知（Windows Toast）：开关 / 发一条测试通知 / 把桌面壳带回前台。
-        // 为何不靠网页的 Notification API 见 `crate::toast` 的模块文档。
-        .route(
-            "/api/notify/settings",
-            get(get_notify_settings).post(put_notify_settings),
-        )
-        .route("/api/notify/test", post(send_test_notification))
-        // 前端上报「没在看时结束了」：由服务端弹原生 Toast（详见 crate::toast）。
-        .route("/api/notify/event", post(notify_event))
-        .route("/api/notify/focus", post(focus_shell))
         // 模型目录（models.dev）：候选查询 + 手动刷新。缓存与刷新由
         // `boot.rs::spawn_maintenance` 维护，这两个端点只读/触发一次拉取。
         .route("/api/model-catalog", get(model_catalog_search))

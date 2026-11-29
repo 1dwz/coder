@@ -14,19 +14,6 @@ use axum::http::Request;
 use tower::ServiceExt as _;
 
 mod bgtask;
-mod notify;
-
-/// 给端点用例造一对「会话 + 一条 pending run」，返回 `(session_id, run_id)`。
-///
-/// 为什么不各用例自己 `create_session` + `create_run`：通知用例要按 **run** 定位
-/// 终态（服务端自己查库），三处都要同一份最小夹具；各写一遍必然有一处漏 `create_run`，
-/// 症状是那条用例永远走 `run_missing` 分支却仍「通过」。
-fn fixture_run(state: &crate::state::SharedState, tag: &str) -> (String, String) {
-    let dir = crate::test_support::fresh_temp_dir(tag);
-    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
-    let run = state.db.create_run(&sid, "任务", None).unwrap();
-    (sid, run.id)
-}
 
 /// `GET uri` 并把响应体解析成 JSON，返回 `(状态码, JSON)`（三处端点用例共用）。
 ///
@@ -2021,7 +2008,6 @@ async fn 改模型不得静默重置默认模型() {
         llm_active: active.map(str::to_string),
         lan_enabled: None,
         ask_timeout_secs: None,
-        pake_path: None,
         goal_enabled: None,
         goal_max_token_budget: None,
         goal_max_turns: None,
@@ -2116,7 +2102,6 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         llm_active: None,
         lan_enabled: None,
         ask_timeout_secs: n,
-        pake_path: None,
         goal_enabled: None,
         goal_max_token_budget: None,
         goal_max_turns: None,
@@ -3091,7 +3076,6 @@ async fn 默认轮次预算只接受可选项() {
         llm_active: None,
         lan_enabled: None,
         ask_timeout_secs: None,
-        pake_path: None,
         goal_enabled: None,
         goal_max_token_budget: None,
         goal_max_turns: n,

@@ -2,7 +2,6 @@ import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 
 import { ApiError, api } from '@/api/client'
-import { sendRunEndNotification } from '@/app/notify'
 import { signalRunEnd } from '@/live/runEnd'
 import { queryKeys } from '@/state/query'
 import { useLive } from '@/state/live'
@@ -93,7 +92,6 @@ export function useFinalize(sessionId: string | null, runId: string | null) {
         runId,
         foreground,
         bump: () => useUnseen.getState().bump(sessionId),
-        send: sendRunEndNotification,
       })
     }
     // live 的清理由上面那次重拉的 `.then` 负责（顺序：权威数据到位 → 摘流式副本）。

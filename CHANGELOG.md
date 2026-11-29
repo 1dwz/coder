@@ -8,6 +8,14 @@
 
 ## 未发布
 
+- **移除 Windows 原生通知与桌面壳联动**：任务结束 / 模型提问时不再弹系统通知，
+  `POST /api/notify/{settings,test,event,focus}` 四个端点、`/api/health` 的 `pake` 与 `notify`
+  两个读数、设置页的「桌面通知」与「桌面端」两个分区、设置项 `pake_path` 全部删除。
+  `GET /api/settings` 不再返回 `pake_path`，`PUT /api/settings` 传它会 422。
+  **后果**：人不在电脑前时任务结束不再有任何外部提醒，只剩回到页面时的标题徽标与侧栏圆点。
+  需要强提醒就自己轮询 `GET /api/health`（进程是否活着）或 `/api/runs`。
+  库里残留的 `notify_desktop` 键不再被读取，可留可删（不升 schema、不重建库）。
+
 - **恢复「角色」切换（团队编排仍然没有）**：一个角色 = `<数据目录>/Agents/` 下的一份 `.md`，
   文件名即 id，正文整份替换 system 的 `role` 段；设置页新增「角色」分区，输入区恢复切换器。
   角色是会话级的，发出第一条消息后锁定（409）；不带会话选择时改的是新会话的默认值。

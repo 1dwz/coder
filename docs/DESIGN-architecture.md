@@ -49,7 +49,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 层 | 目录/文件 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
 | 进程装配 | `main.rs`（入口）与 `app.rs` / `boot.rs` / `watch.rs` / `runner.rs` / `cli.rs`、`state.rs`、`paths.rs`、`session_slot.rs` | 启动顺序、常驻任务、共享状态、路径解析；`session_slot.rs` 是会话级进程内小槽（`AppState` 持有，`goal` 只经 `goal::state` 存不透明载荷） | 不含业务判定 |
-| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `notify` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/`、`context/` | 活跃注册表、事件出口、轮次循环、上下文压缩（分组 / 摘要 / 硬裁剪） | 不解析 HTTP |
 | 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`git/`、`memory.rs`、`thinking/` | 能做什么 | 不管权限（权限在 `pipeline`） |

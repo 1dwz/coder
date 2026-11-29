@@ -26,21 +26,10 @@ import { useNotice } from '@/state/notify'
 import { useUi } from '@/state/ui'
 import type { LlmModel, Settings, SettingsPatch } from '@/api/types'
 
-const { playCue, unlockAudio, notifySettings, notifyTest } = vi.hoisted(() => ({
+const { playCue, unlockAudio } = vi.hoisted(() => ({
   playCue: vi.fn(() => true),
   unlockAudio: vi.fn(),
-  notifySettings: vi.fn(),
-  notifyTest: vi.fn(),
 }))
-// 通知开关与测试通知都住在**服务端**（发 Toast 的是 coder.exe）：这里替身它们的副作用，
-// 只断言「设置页真的走服务端」与「状态文案跟着服务端读数」。
-vi.mock('@/api/client', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/api/client')>()
-  return {
-    ...actual,
-    api: { ...actual.api, notifySettings, notifyTest, focusShell: vi.fn() },
-  }
-})
 // 只替身副作用：试听要断言「先解锁再播放」，不真的去建 Audio 元素
 vi.mock('@/app/sound', () => ({
   CUE: { DONE: 'done', ASK: 'ask' },
@@ -307,53 +296,13 @@ describe('设置 · 数值字段的停靠与易用性（2026-11 操作者要求�
     expect(playCue).toHaveBeenCalledWith('done', { enabled: true })
   })
 
-  it('通知开关的权威值在服务端：设置页读到 true 才显示开启', async () => {
-    // 开关住在 settings 表（发 Toast 的是服务端）。旧的 localStorage 键已不再决定行为。
-    notifySettings.mockResolvedValue({
-      supported: true,
-      enabled: true,
-      sent_ok: 2,
-      sent_fail: 0,
-      last_error: null,
-      last_at: null,
-      last_foreground: false,
-    })
+  it('设置页不再有桌面通知与桌面端两个分区（子系统已整份移除）', () => {
     const { container } = renderGeneral(seed())
-    await act(async () => {})
-    const toggle = container.querySelector('#set-notify-desktop') as HTMLElement | null
-    // Toggle 是 `role="switch"` 的按钮，状态在 `aria-checked`（不是 checkbox.checked）
-    expect(toggle?.getAttribute('aria-checked'), '服务端 enabled=true 时必须显示为开启').toBe('true')
-    expect(toggle?.hasAttribute('disabled'), '读到服务端读数后不再禁用').toBe(false)
-  })
-
-  it('开关开着且平台支持时才出现「发送测试通知」，点击走服务端原生 Toast', async () => {
-    notifySettings.mockResolvedValue({
-      supported: true,
-      enabled: true,
-      sent_ok: 0,
-      sent_fail: 0,
-      last_error: null,
-      last_at: null,
-      last_foreground: false,
-    })
-    notifyTest.mockResolvedValue({ ok: true })
-    const { container } = renderGeneral(seed())
-    await act(async () => {})
-    const btn = container.querySelector('#set-notify-test') as HTMLButtonElement | null
-    expect(btn, '开关开着 + 平台支持时应显示测试按钮').toBeTruthy()
-    await act(async () => {
-      fireEvent.click(btn!)
-    })
-    // 真弹的是服务端的 Windows 原生通知（不再是网页 new Notification）
-    expect(notifyTest).toHaveBeenCalledTimes(1)
-    expect(btn!.textContent).toContain('已发送')
-  })
-
-  it('权限被拒绝时没有测试按钮（摆出来也必然失败）', () => {
-    vi.stubGlobal('Notification', { permission: 'denied', requestPermission: vi.fn() })
-    localStorage.removeItem('coder:notifyDesktop')
-    const { container } = renderGeneral(seed())
-    expect(container.querySelector('#set-notify-test')).toBeNull()
+    // 三个 id 都是已删分区的入口：留任一个都说明「删了一半」
+    for (const id of ['#set-notify-desktop', '#set-notify-test', '#set-shell-focus']) {
+      expect(container.querySelector(id), `${id} 仍存在，说明通知子系统没删干净`).toBeNull()
+    }
+    expect(container.querySelector('#set-pake-path')).toBeNull()
   })
 
   it('步进按钮把值加减一档并立即写回', async () => {

@@ -28,9 +28,6 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 rust-embed = "8"
 mime_guess = "2"
 base64 = "0.22"
-# Windows 原生通知（Toast）：未打包 exe 要经 WinRT 才能弹系统通知，网页 Notification API
-# 在 WebView2 里不可靠且点击回调拉不起另一个应用的窗口。它是 Pake 壳用的同一套实现。
-tauri-winrt-notification = "0.7"
 rfd = "0.15"
 encoding_rs = "0.8"
 chardetng = "0.1"

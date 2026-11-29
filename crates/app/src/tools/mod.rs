@@ -16,8 +16,6 @@ pub mod presentation;
 pub mod registry;
 pub mod search;
 pub mod shell;
-/// 桌面壳（`pake-coder.exe`）的探测 / 拉起 / 带回前台：点通知要落到壳窗口。
-pub mod shell_focus;
 /// 装不下的工具结果落盘（超预算的原文写临时文件，模型按路径回读）。
 pub mod spill;
 pub mod tasks;

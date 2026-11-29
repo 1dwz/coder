@@ -2,7 +2,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { SessionRow } from '@/api/types'
 import { useAutoReload } from '@/app/autoReload'
-import { titleWithBadge } from '@/app/notify'
+import { titleWithBadge } from '@/state/unseen'
 import { navigate, parseRoute, subscribeRoute, type Route } from '@/app/routes'
 import { useAudioUnlock } from '@/app/useAudioUnlock'
 import { useMediaQuery } from '@/app/useMediaQuery'

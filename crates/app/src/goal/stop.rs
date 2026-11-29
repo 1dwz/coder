@@ -298,14 +298,6 @@ pub fn goal_at_start(state: &SharedState, session_id: &str) -> super::state::Goa
     }
 }
 
-/// 目标仍会驱动续跑吗（通知静音等旁路判据；Qoder `isGoalActive` 且轮次未用尽）。
-pub fn will_continue(db: &crate::db::Db, session_id: &str) -> bool {
-    match manager::refresh(db, session_id) {
-        Ok(Some(goal)) => goal.is_active() && !goal.turns_exhausted(),
-        _ => false,
-    }
-}
-
 /// 留痕：`goal_stop_decision` 遥测（Qoder `zme` 的字段逐条对应）。
 ///
 /// 无目标分支 Qoder 不发这个事件（`nRo` 直接返回 `{decision:"allow"}`），这里同样不发。

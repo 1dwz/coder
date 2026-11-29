@@ -7,7 +7,6 @@ import type {
   Health,
   MessagesResponse,
   ModelCatalogResponse,
-  NotifyHealth,
   RunRow,
   RunStatus,
   RunsResponse,
@@ -16,7 +15,6 @@ import type {
   SessionTokens,
   Settings,
   SettingsPatch,
-  ShellFocus,
   TasksResponse,
   ToolsResponse,
 } from '@/api/types'
@@ -271,50 +269,6 @@ export const api = {
 
   /** 系统目录选择框（后端拉起原生对话框；无桌面会话时返回 {cwd:null}）。 */
   pickWorkspace: () => request<{ cwd: string | null }>('/api/pick-workspace', { method: 'POST' }),
-
-  /**
-   * 把桌面壳（`pake-coder.exe`）带到前台，必要时拉起它。
-   *
-   * 为什么必须走服务端：网页里的 `window.focus()` 只能激活**自己这个浏览上下文**,
-   * 拿不到另一个应用进程的窗口；而壳没开时更要有人把它拉起来，那份能力只有活在
-   * 浏览器进程之外的服务端才有。
-   *
-   * 响应体 `ok:false` 不是异常（如“还没装”），因此**不抛错**——调用方按 `outcome`
-   * 决定提示文案。只有回环来源能拿到 200，局域网打开时这里会得到 403。
-   */
-  focusShell: () => request<ShellFocus>('/api/notify/focus', { method: 'POST' }),
-
-  /**
-   * 请服务端弹一条**真的 Windows 原生通知**（测试入口）。
-   *
-   * 为什么不是前端 `new Notification`：网页通知在 WebView2 里不可靠，
-   * 而且它点击后拉不起另一个应用的窗口。服务端用 WinRT 弹 Toast，
-   * 点击会把桌面壳（必要时拉起）带到前台。
-   */
-  notifyTest: () => request<{ ok: boolean }>('/api/notify/test', { method: 'POST' }),
-
-  /**
-   * 收尾/提问时的通知信号（**服务端发 Toast**）。
-   *
-   * 请求体只有客户端唯一知道的那两件事：哪一条 run（`run_id`）与人**是不是正在看**
-   * （`foreground`）。终态、会话标题、提问正文都由服务端从库里读——前端上报它们等于
-   * 让客户端替服务端作证，而它随时可能过期（轮询间隔、切会话、多标签页各自一份视图）。
-   * 服务端在前台时**不弹**（只记未读）：叠系统通知只是噪声。
-   */
-  ///
-  /// 响应类型只声明 `ok`：这个调用是 fire-and-forget，收尾链上没有人读 `sent` / `reason`
-  /// （它们是对外诊断读数，`GET /api/notify/settings` 才是核对入口）。
-  /// `apiContract` 的「声明了就必须有人读」把守着这一条——声明用不上的字段等于假装在用。
-  notifyEvent: (body: { run_id: string; foreground: boolean }) =>
-    request<{ ok: boolean }>('/api/notify/event', { method: 'POST', body }),
-
-  /** 读通知开关与能否发送（服务端事实，不发则说明原因）。 */
-  notifySettings: (signal?: AbortSignal) =>
-    request<NotifyHealth>('/api/notify/settings', { signal }),
-
-  /** 写通知开关。服务端发通知，它必须自己读得到这个开与关。 */
-  putNotifySettings: (enabled: boolean) =>
-    request<NotifyHealth>('/api/notify/settings', { method: 'POST', body: { enabled } }),
 
   /** 新建默认工作区（数据目录下 `YYYYMMDD-xxxxxx`），返回 {cwd}。 */
   newWorkspace: () => request<{ cwd: string }>('/api/new-workspace', { method: 'POST' }),

@@ -366,31 +366,5 @@ fn finish_ok(
     // 放在 `execute` 之后、返回之前：结果里的 `blocks` 既是模型下一轮看到的形态，
     // 也是落库、渲染成结论卡的那一份——一处装配，三处同源。
     crate::file_edits::attach_files_block(&state.db, session_id, sink.run_id(), &mut result);
-    // 任务真的结束了（`finish_task` 成功）：弹一条 **Windows 原生通知**。
-    //
-    // 为什么在这里而不是前端：网页的 `Notification` API 在 WebView2 里不可靠，
-    // 且点击回调 `window.focus()` 拿不到另一个应用的窗口；而人切走的那一刻
-    // 页面很可能已被节流/挂起——发通知这件事不该依赖网页活着。
-    //
-    // 为什么**不**在这里判断「人在不在前台」：服务端不知道（客户端可能在任意一个浏览器里）。
-    // 那个判断归前端：它在可见且有焦点时不调本接口。
-    // 目标仍会续跑时**不弹**：中间轮的 finish_task 只是「这一轮结束」，不是任务完成。
-    // 判据与续跑判定同源（`goal::stop::will_continue`）。
-    if result["ok"] == serde_json::Value::Bool(true)
-        && !crate::goal::stop::will_continue(&state.db, session_id)
-    {
-        let title = state
-            .db
-            .get_session(session_id)
-            .ok()
-            .flatten()
-            .map(|s| s.title)
-            .unwrap_or_default();
-        crate::toast::notify_run_end(
-            &state.db,
-            result["status"].as_str().unwrap_or("done"),
-            Some(&title),
-        );
-    }
     result
 }

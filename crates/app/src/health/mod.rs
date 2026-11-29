@@ -158,16 +158,6 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     if residents.iter().any(|r| r.stalled) {
         reasons.push("resident_stalled");
     }
-    // 桌面壳读数：**只报事实，不参与降级判定**。
-    //
-    // 为什么不能算进 `status`：壳是可选的外壳，没装它的机器（服务端自己跑得好好的）
-    // 会永远报 degraded，降级码就失去意义了。而它又必须可见——「点通知拉起壳」失败时，
-    // 用户看到的只是通知闪了一下，而真相在服务端（路径不对 / 没装 / 没权限）。
-    // `path` + `installed` 并列报出，才能回答「它到底去拉哪个文件」。
-    let shell = shell_readout(state);
-    // 原生通知读数（只报事实，不参与 `status`）：发不出去时界面完全看不出，
-    // 而它是「人不在时唯一能通知到他的通道」。
-    let notify = crate::toast::health_json(&state.db);
     let degraded = !reasons.is_empty();
     // 最近一次 LLM 调用：**被动**记录的真实结果，不参与 `status` 判定。
     // 两条理由：① 它是历史事实而不是当前状态 —— 一次失败会一直留在这里直到被下一次成功
@@ -308,39 +298,6 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         // 不参与 `status` 判定：它只是一份**可选**的便利数据 —— 拉不到时用户手填
         // 一样能配好模型，把它接进降级判据会让离线环境永远报红。
         "catalog": state.catalog.health_json(),
-        // 桌面壳（Pake）：点通知要把它带回前台，它的安装路径与是否在跑是排障的第一手读数。
-        "pake": shell,
-        // 原生通知（Windows Toast）：开关 / 累计发送成败 / 最近一次失败原因。
-        "notify": notify,
-    })
-}
-
-/// 桌面壳读数：进程是否在跑 + 它会去拉哪个 exe（设置项优先，缺省为安装路径）。
-///
-/// `running_pid` 为 `null` 表示**确实没在跑**（枚举过进程）；取不到不是这种情况，
-/// 这里没有“读失败”分支——进程枚举失败在 Windows 上就是“没有”。
-fn shell_readout(state: &SharedState) -> serde_json::Value {
-    use crate::tools::shell_focus;
-    // `get_setting` 返回 `Result<Option<String>>`：读失败与“没配”在这里同义——
-    // 都用默认安装路径，健康读数不因一次读库失败变成「壳不在」（与 `snapshots` 的 null 口径同源）。
-    let configured = state
-        .db
-        .get_setting(shell_focus::PAKE_PATH_KEY)
-        .ok()
-        .flatten();
-    let exe = shell_focus::exe_path(configured.as_deref());
-    #[cfg(windows)]
-    let (running_pid, has_window) = match shell_focus::WindowsShellIo.running() {
-        Some((pid, hwnd)) => (serde_json::json!(pid), hwnd != 0),
-        None => (serde_json::Value::Null, false),
-    };
-    #[cfg(not(windows))]
-    let (running_pid, has_window) = (serde_json::Value::Null, false);
-    json!({
-        "exe": exe.to_string_lossy(),
-        "installed": exe.is_file(),
-        "running_pid": running_pid,
-        "has_window": has_window,
     })
 }
 

@@ -1,13 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
-import type { NotifyHealth, Settings } from '@/api/types'
-import { describeError } from '@/live/finalize'
-import { useNotifyActions, useSessionActions, useSettingsActions, useShellFocus } from '@/state/actions'
-import { NOTICE_KIND } from '@/state/notice'
+import type { Settings } from '@/api/types'
+import { useSessionActions, useSettingsActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
 import { themeBadgeLabel, useThemeControl } from '@/app/themeControl'
 import type { ToolDensity } from '@/app/theme'
-import { sendTestNotification, shellFocusMessage } from '@/app/notify'
 import { CUE, playCue, readSoundEnabled, unlockAudio, writeSoundEnabled } from '@/app/sound'
 import { Button, Field, Row } from '@/ui'
 import { Grid, KV, LoadError, Loading, NumField, RANGES, Section, SelectField, Toggle, errText } from '@/features/settings/ui'
@@ -48,8 +45,6 @@ export function GeneralSection({
     <>
       <AppearanceSection />
       <SoundSection />
-      <NotifySection />
-      <ShellPathSection settings={settings} />
       <AskSection settings={settings} />
       <GoalSection settings={settings} />
       <SkillsDirSection settings={settings} />
@@ -202,150 +197,6 @@ function SoundSection() {
   )
 }
 
-/**
- * 桌面通知（**Windows 原生 Toast**）。
- *
- * 发通知的是**服务端**（`crates/app/src/toast.rs`），不是网页：网页的 `Notification` API
- * 在 WebView2（Pake 桌面壳）里不可靠，而且点击回调拉不起另一个应用的窗口；人切走时
- * 页面还可能被节流或挂起。所以开关也住在服务端（settings 表），这个分区只是它的界面。
- *
- * 与提示音**默认值相反**：这里默认关。发系统通知会打断人，不该在用户没同意时就开始弹。
- *
- * 只覆盖「人不在前台」的收尾：前台跑完不弹通知（`foreground` 随信号交给服务端）。
- */
-function NotifySection() {
-  // 开关的权威值在服务端：先读一次，写的时候以返回值覆盖本地（不乐观改）。
-  const [state, setState] = useState<NotifyHealth | null>(null)
-  const [test, setTest] = useState<'idle' | 'busy' | 'sent' | 'failed'>('idle')
-  // 带回桌面端的按钮：结局是服务端的事实（focused / launched / missing …），
-  // 本地只记「按钮是否在跑」，不自己编一个乐观成功。
-  const [shellBusy, setShellBusy] = useState(false)
-  const notify = useNotice((s) => s.notify)
-  const notifyError = useNotice((s) => s.notifyError)
-  const shell = useShellFocus()
-  const actions = useNotifyActions()
-
-  useEffect(() => {
-    let alive = true
-    // 包一层 `Promise.resolve()`：`load()` 的实现（及其替身）不保证总是返回 Promise，
-    // 而这里必须同时容忍「真实 api」与「测试替身返回 undefined/同步值」两种情况。
-    void Promise.resolve()
-      .then(() => actions.load())
-      .then((v) => {
-        if (alive) setState(v ?? null)
-      })
-      .catch(() => {
-        // 读不到就保持 null：界面显示「读取中/不可用」，绝不假装「已关闭」
-      })
-    return () => {
-      alive = false
-    }
-  }, [actions])
-
-  const on = state?.enabled === true
-  const supported = state?.supported !== false
-  return (
-    <Section
-      title="桌面通知"
-      desc="你不在前台时，任务结束或模型提问会发一条 Windows 原生通知；点它会切到对应会话，
-      并把桌面端窗口带回前台——没开就拉起它。开关存在服务端（发通知的是服务端）。"
-    >
-      <Toggle
-        id="set-notify-desktop"
-        label="任务在后台结束或需要作答时发送系统通知"
-        hint={
-          state === null
-            ? '正在读取服务端设置…'
-            : supported
-              ? '默认关闭。发的是 Windows 原生通知（来源显示为 Windows PowerShell：本程序没有注册自己的通知身份）。'
-              : '本平台不支持系统通知（仅 Windows）。'
-        }
-        checked={on}
-        disabled={state === null || !supported}
-        onChange={(v) => {
-          // 写失败要如实回滚显示：乐观改会让用户以为开了，而服务端其实没开
-          void actions
-            .save(v)
-            .then((next) => setState(next))
-            .catch((e: unknown) => {
-              notifyError(e, '保存通知开关失败')
-              void actions.load().then(setState).catch(() => undefined)
-            })
-        }}
-      />
-      {/* 测试入口：不发就必然失败的状态下不摆出来（摆出来只会让用户以为坏了）。 */}
-      {on && supported ? (
-        <Row>
-          <Button
-            size="sm"
-            tone="ghost"
-            id="set-notify-test"
-            disabled={test === 'busy'}
-            onClick={() => {
-              setTest('busy')
-              void sendTestNotification()
-                .then(() => {
-                  setTest('sent')
-                })
-                .catch((e: unknown) => {
-                  setTest('failed')
-                  // 失败原因（专注模式不会报错；真报错是通知平台/权限层面的问题）
-                  notify(`发送系统通知失败：${describeError(e)}`)
-                })
-                .finally(() => window.setTimeout(() => setTest('idle'), 2500))
-            }}
-          >
-            {test === 'idle' ? '发送测试通知' : test === 'busy' ? '正在发送…' : test === 'sent' ? '已发送' : '发送失败'}
-          </Button>
-          <span className="f-set__hint">
-            没弹出？检查系统通知中心、专注模式与「通知」总开关——这是唯一不等任务结束就能验证的入口。
-          </span>
-        </Row>
-      ) : null}
-      {state !== null && (state.sent_ok > 0 || state.sent_fail > 0) ? (
-        <KV
-          rows={[
-            { k: '已发出', v: String(state.sent_ok) },
-            { k: '发送失败', v: String(state.sent_fail) },
-            { k: '最近失败原因', v: state.last_error ?? '—' },
-          ]}
-        />
-      ) : null}
-      {/*
-        带回桌面端：与上面的开关**无关**（它不需要通知权限）。它的用途正是
-        「网页里跑完任务、壳没开」——那时通知开关多半是关的（默认关）。
-        结果一律按服务端回报的 outcome 说话，不在前端自己编。
-      */}
-      <Row>
-        <Button
-          size="sm"
-          tone="ghost"
-          id="set-shell-focus"
-          disabled={shellBusy}
-          onClick={() => {
-            setShellBusy(true)
-            void shell
-              .focus()
-              .then((r) => {
-                const msg = shellFocusMessage(r)
-                if (msg) notify(msg.text, msg.tone === 'ok' ? NOTICE_KIND.INFO : NOTICE_KIND.ERROR)
-              })
-              .catch((e: unknown) => {
-                // 局域网打开时这里会得到 403：如实说清是来源限制，不归因到「没装壳」
-                notify(`无法带回桌面端：${describeError(e)}`)
-              })
-              .finally(() => setShellBusy(false))
-          }}
-        >
-          {shellBusy ? '正在带回…' : '带回桌面端窗口'}
-        </Button>
-        <span className="f-set__hint">
-          桌面端没开时会拉起安装目录下的 pake-coder.exe；点桌面通知也会做同样的事（仅本机访问时生效）。
-        </span>
-      </Row>
-    </Section>
-  )
-}
 const ASK_TIMEOUT_OPTIONS = RANGES.askTimeout
 const GOAL_BUDGET_OPTIONS = RANGES.goalBudget
 /** 来自 `settingsModel.ts::GOAL_TURNS_CHOICES`（与后端 `goal::MAX_TURNS_CHOICES` 同表）。 */
@@ -353,62 +204,6 @@ const GOAL_TURNS_OPTIONS = GOAL_TURNS_CHOICES.map((n) => ({
   value: String(n),
   label: n === -1 ? '不限' : n === 20 ? '20 轮（默认）' : `${n} 轮`,
 }))
-
-/**
- * 桌面壳路径（`pake_path`）：点通知/按钮「带回桌面端」时去拉哪个 exe。
- *
- * 为什么做成可编辑字段而不是写死常量：`Coder.msi` 装到哪个目录是安装时的选择，
- * 写死一个默认路径就等于让用户改过安装位置后「点通知拉起壳」**静默失效**——
- * 而失败现场（通知闪一下就没了）在界面上看不出任何原因。
- *
- * 空值 = 用默认安装路径（不是「不启用」）；实际生效值在提示行里写清。
- */
-function ShellPathSection({ settings }: { settings: Settings }) {
-  const save = useSaveWithNotice()
-  const current = settings.pake_path ?? ''
-  const [text, setText] = useState(current)
-  // `settings` 可能会在保存后重取（权威值回来），这里跟着刷新一次；
-  // 不跟就会出现「保存成功但输入框还是旧值」——用户会以为没保存上。
-  useEffect(() => setText(current), [current])
-  return (
-    <Section
-      title="桌面端"
-      desc="任务结束时点桌面通知会把 Coder 桌面端窗口带回前台；没开就拉起它。这里指定装在哪里的 pake-coder.exe。留空使用默认安装路径。"
-    >
-      <Field
-        label="程序路径"
-        id="set-pake-path"
-        hint="填 exe 的绝对路径。改完下一次点通知即生效（不需要重启）：服务端每次现读这项配置。"
-        control={
-          <input
-            className="u-input"
-            id="set-pake-path"
-            value={text}
-            placeholder="（默认 C:\\Program Files\\Coder\\pake-coder.exe）"
-            onChange={(e) => setText(e.target.value)}
-            onBlur={() => {
-              if (text.trim() === current.trim()) return
-              void save({ pake_path: text.trim() }, '桌面端路径')
-            }}
-            onKeyDown={(e) => {
-              // 与技能目录同一理由：路径里可能有中文目录名，组字期间的 Enter 是选词。
-              if (isImeComposing(e)) return
-              if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
-            }}
-          />
-        }
-      />
-      <Row>
-        <Button size="sm" tone="ghost" onClick={() => setText(current)} disabled={text === current}>
-          还原
-        </Button>
-        <span className="f-set__hint">
-          实际生效：{current.trim() ? current : '（默认安装路径）'}（可在「运行」分区的健康读数里看到解析结果）
-        </span>
-      </Row>
-    </Section>
-  )
-}
 
 function AskSection({ settings }: { settings: Settings }) {
   const save = useSaveWithNotice()

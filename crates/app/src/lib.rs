@@ -80,8 +80,6 @@ mod test_support;
 mod text;
 mod thinking;
 mod title;
-/// Windows 原生通知（Toast）：任务结束/需要作答时弹系统通知，点它把桌面壳带回前台。
-mod toast;
 mod todo;
 /// 工具集合的装配（条件性追加 / 下发闸门）：编排层职责，认识每个工具定义所在的模块。
 mod tool_assembly;

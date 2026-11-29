@@ -11,7 +11,7 @@
 | § | 主题 |
 | --- | --- |
 | 1 | LLM 配置（模型来源、用途绑定 §1.1.1、思考等级 §1.1.2、模型编辑界面与目录自动填充 §1.1.3、mock、系统提示词 §1.4、监听地址与局域网鉴权 §1.5） |
-| 2 | 上下文压缩（§2.1–2.4，含手动压缩 §2.4）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、单系统提示词（§2.9）、会话与工作区命名（§2.11）、提示音与后台提醒（§2.12）、**运行中插入与排队（§2.13）**、**输入区图片 / `/` 补全 / 会话删除（§2.14）**、**持久目标 `/goal`（§2.15）** |
+| 2 | 上下文压缩（§2.1–2.4，含手动压缩 §2.4）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、单系统提示词（§2.9）、会话与工作区命名（§2.11）、提示音与未读徽标（§2.12；桌面通知已移除）、**运行中插入与排队（§2.13）**、**输入区图片 / `/` 补全 / 会话删除（§2.14）**、**持久目标 `/goal`（§2.15）** |
 | 5 | 规则系统（Rules，含注入强度与目录清单口径 §5.4）、命令（§5.5）、记忆库（§5.6） |
 | 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4） |
 | 7 | MCP 与工具插件（外部工具） |
@@ -892,8 +892,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 | **`frontend_build`** | 后端**编译期**的构建标识（`build.rs` 写入的 `CODER_BUILD`）。前端把它与页面里的 `__BUILD__` 比对：不一致 = 页面跑的是旧 bundle，于是**自动装载新版本**（判据实现在 `frontend/src/app/autoReload.ts`）。判据只比提交号（丢 `+dirty`），`dev` / 缺字段一律不触发；有未发送草稿、页面不可见、同一构建已自动刷过一次时不刷（退回顶部那颗按钮） |
 | `db.main_bytes` / `.wal_bytes` / `.wal_dominant` | 物理占用；回收会让它回落，所以容量趋势要看上面两个逻辑读数 |
 | **`catalog`** | models.dev 模型目录缓存（设置页自动填充的上游事实源）：`{ok, updated_at, age_secs, models, raw_total}`。`ok:false` = 还没有可用目录（首次拉取未完成），此时 `updated_at`/`age_secs` 为 `null`。**不参与 `status` 判定**：它只是一份可选的便利数据，拉不到时用户手填一样能配好模型，接进降级判据会让离线环境永远报红 |
-| **`pake`** | 桌面壳（Pake）读数：`{exe, installed, running_pid, has_window}`。`exe` 是设置项 `pake_path` 优先、否则默认安装路径；`running_pid: null` = 确实没在跑（进程枚举过，不是读失败）。存在的理由：「点通知没反应」时用户只看到通知闪了一下，真相在服务端（路径不对 / 没装 / 没权限），而这三者的修法完全不同。**不参与 `status` 判定**——没装壳的机器不是故障 |
-| **`notify`** | 原生通知（Windows Toast）读数：`{supported, enabled, sent_ok, sent_fail, last_error, last_at, last_foreground}`。`sent_*` 是**进程内累计**（重启归零）；`last_error` 只报最近一失败。为何必须有：Toast 发不出去时界面完全看不出（任务正常、界面正常），而它是「人不在时唯一能通知到他的通道」。**不参与 `status` 判定**：没开通知 / 非 Windows 都是正常状态 |
+| **`pake`** / **`notify`** | **已移除**（2026-12 整份删除桌面通知与桌面壳联动子系统）：两者都不参与 `status` 判定，删后没有降级码变化 |
 
 `status: "degraded"` 的常见成因是 MCP/插件的失败连接数或常驻任务停摆，**不代表数据面故障**——
 `db.ok` 与 `db.integrity_ok` 才是。逐条成因看 `degraded_because`。
@@ -1010,7 +1009,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 ---
 
-## 2.12 提示音与「没在看」提醒（桌面通知 / 标题徽标 / 侧栏圆点）
+## 2.12 提示音与「没在看」提醒（标题徽标 / 侧栏圆点；桌面通知已移除）
 
 「设置 → 通用」里的**提示音**开关（`任务完成与需要作答时发出提示音`）。两个触发点：
 
@@ -1035,14 +1034,13 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 - **终态一律响一次**：一条 run 的终态可能经多条路径到达（事件流、慢速自愈、切回时的
   `/status` 探测），`live/runCue.ts::playDoneCue` 按 run 去重——同一条 run 只响一次。
-- **默认开，不需要任何浏览器授权**（对比桌面通知要 `Notification.requestPermission`）。
+- **默认开，不需要任何浏览器授权**。
   用内置 mp3 素材 + `HTMLAudioElement`，**不用合成音**：0.18 增益的正弦短音实测在笔记本扬声器上
   听不见（用户报「太小了」）；素材在 `frontend/public/`（合计约 19 KB），随 Vite 构建进
   `dist` 再由 rust-embed 编进 exe。
-- **与桌面通知是两个独立开关**（`任务在后台结束或需要作答时发桌面通知` 默认关）：前者不需要授权、任何终态
-  都响；后者需要授权、只在没在前台时才发。把一个当成另一个的替代品会让用户失去其中一种选择。
-- **音效不看前台/后台**：戴着耳机在别的窗口工作时，听觉正是最快的信号，因此终态一律响；
-  「没在看」才计入标题未读徽标/桌面通知。
+- **提示音是唯一的「主动提醒」通道**：任何终态都响，不需要任何授权。
+  「没在看」只体现在标题徽标与侧栏圆点（下文），不会额外发声或弹窗。
+- **音效不看前台/后台**：戴着耳机在别的窗口工作时，听觉正是最快的信号，因此终态一律响。
 - **反直觉（浏览器策略，非缺陷）**：自动播放授权是**按元素**发的。`unlockAudio()` 必须在用户
   手势调用栈里对**每个** cue 的元素各静音 `play()` 一次（只解锁其中一个，另一个仍会被拦）；
   若用户**从未**与本页交互过（例如刚打开就切走），浏览器不允许任何声音——此时听不到是浏览器的
@@ -1052,123 +1050,40 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 - **试听**（`set-sound-test`，开关开着时出现在设置页）：点击是用户手势，先 `unlockAudio()`
   给**两个** cue 各发一次解锁凭证，再播放完成音。这样用户能当场确认音量/静音键，
   不必等任务结束（自动化实测：点击前无 `cue-*` 请求，点击后两个 mp3 都被加载）。
-- 开关持久化在 `localStorage` 的 `coder:sound`（只在**关闭**时写 `'0'`，开启时移除键——
-  与 `coder:notifyDesktop` 的方向相反，因为两者的默认值相反）；内存值优先，存储被禁时本次会话
-  切换仍立即生效。
+- 开关持久化在 `localStorage` 的 `coder:sound`（只在**关闭**时写 `'0'`，开启时移除键）；
+  内存值优先，存储被禁时本次会话切换仍立即生效。
 - 播放失败一律**静默**：它跑在事件处理链上，抛错会打断终端收尾。
 - 契约与反向对照见 `src/app/sound.test.ts`、`src/live/runCue.test.ts`、`src/state/liveCue.test.ts`
   （含「目标仍会续跑的中间轮不得响」的门控断言——判据是 `live.goalStatus === 'active'`
   且本轮 `done`，见 §2.15，以及提问卡重放不重复响）。
 
-### 桌面通知与标题未读徽标（「人不在时结束了」）
+### 标题未读徽标与侧栏圆点（「人不在时结束了」）
 
 用途是 7×24 跑的典型用法：**提交任务 → 切去干别的 → 回来看结果**。跑完那一刻若人没在看，
-标题上留 `(n)`；开了通知则再弹一条 **Windows 原生通知**（Toast）。
-
-| | 提示音 | 桌面通知 | 标题徽标 |
-|---|---|---|---|
-| 设置项 | `set-sound` | `set-notify-desktop` | 无（自动） |
-| 默认 | 开 | **关** | 自动 |
-| 谁发 | 前端（`Audio`） | **服务端**（WinRT Toast） | 前端 |
-| 需要授权 | 否 | 否（不经浏览器） | 否 |
-| 触发范围 | 任何终态，前台后台都响 | 终态或提问，且**人不在前台** | 同左（终态或提问） |
-| 开关存哪 | `localStorage`（关时写 `'0'`） | **settings 表**（`notify_desktop`） | — |
-
-### 为什么通知由服务端发，而不是网页发
-
-网页的 `Notification` API 在本仓的实际形态下靠不住，三条各自都足以致命：
-
-1. 页面跑在 **WebView2**（Pake 桌面壳）里时，网页通知要经宿主中介才能落到系统通知中心，
-   多数宿主直接丢弃；
-2. 就算弹出来了，**点击回调只在网页自己那个上下文里生效**——`window.focus()` 拿不到
-   另一个应用进程的窗口；
-3. 通知的意义是「人切走了、回来时任务已经好了」，而那个时刻页面很可能不在前台、
-   被节流甚至被挂起——**网页自己是最不该负责发通知的一方**。
-
-所以通知源在常驻的 `coder.exe`：`crates/app/src/toast.rs` 用 WinRT
-`ToastNotificationManager` 直接弹原生 Toast，点击经 `on_activated` 回到服务端，
-再由 `tools/shell_focus.rs` 把桌面壳（必要时拉起）带到前台。整条链路不经过浏览器。
-
-**通知来源显示为「Windows PowerShell」而不是「Coder」**——这是未打包 exe 的硬约束：
-`CreateToastNotifierWithId` 要求一个**已在开始菜单注册过**的 AppUserModelID，随便编一个
-UUID 会让 Toast **静默不显示而 `Show()` 仍返回成功**。当前取值见 `toast::APP_ID`，
-要改成自己的名字得在安装器里给 `coder.exe` 注册带 AUMID 的开始菜单快捷方式。
-
-### 行为细节
-
+标题上留 `(n)`，侧栏那一行留一个琥珀方点。
 
 **「没在看」的唯一判据是 `isForeground()`（页面可见 *且* 窗口有焦点）**，不是
 `isPageHidden()`。两者刻意不同：轮询只用 hidden（浏览器只节流隐藏页），而提醒要在
-「同屏切到别的应用窗口」时也生效——那时页面仍可见，但用户确实没看到我们。把两者写成
-同一个判据，会得到「切到别的窗口就再也收不到提醒」或「人盯着屏幕还弹通知」。
+「同屏切到别的应用窗口」时也生效——那时页面仍可见，但用户确实没看到我们。
 
 行为细节：
 
-- **开关住在服务端**（settings 表 `notify_desktop`，缺省关）：发 Toast 的是服务端，它必须
-  自己读得到这个开关。设置页经 `POST /api/notify/settings` 写、`GET /api/notify/settings`
-  读（同时带回能否发送与累计发送成败），**不做乐观写**——写失败回滚显示，否则界面说「已开启」
-  而服务端根本没开。旧的 `localStorage` 键 `coder:notifyDesktop` 已不再决定行为。
-- **不需要任何浏览器权限**：原生 Toast 不经浏览器，「站点设置里放行通知」与它无关。
-- **提问也要提醒**：`ask_user_question` 会**阻塞**这一轮（最长等到提问超时），期间没有终态
-  事件——人切走时任务会静默停住。卡片首次出现且人不在前台 → 计一次未读并（开关开着时）
-  发「需要你作答」；正文取**第一个问题的正文**（折叠空白、截到 60 字符），缺问题字段时只给状态。
-  按 `runId:callId` 去重，与收尾信号**互不挤占**（问完再跑完，两条都会发）。
-- **发送测试通知**：开关开着且平台支持时，设置页出现「发送测试通知」按钮（`set-notify-test`），
-  调 `POST /api/notify/test` 让服务端**真弹一条**。它是唯一不等任务结束就能验证
-  「Toast 能弹 / 点击有回调 / 壳能被叫回来」的入口；与收尾通知用不同 `tag`，不会顶掉真实那条。
-- **通知正文**：`任务完成|任务失败|任务已取消|任务被中断`、`需要你作答` + 会话标题
-  （标题空白时只给状态，不产出「任务完成：（空）」）。
-- **点击通知把桌面端窗口带到前台**，不只是「打开浏览器那一页」——网页做不到这件事，
-  而壳没开时（`hide_on_close` 下关窗即隐藏，也可能根本没启动）更要有人把它拉起来。
-
-- **人不在前台才弹**：前端只上报「哪条 run + `foreground`」（`POST /api/notify/event`），
-  终态、会话标题与提问正文全部由服务端自己查（`runs.status` / `sessions.title` /
-  `AskRegistry`）。服务端唯一不知道的是人的眼睛在哪（客户端可能在任意浏览器里）；
-  而 `foreground === true` 时弹通知只是噪声（徽标照计，那不需要任何授权）。
-  请求体挂 `deny_unknown_fields`：仍按旧契约上报 `status` / `title` 会当场 **422**，
-  不会「200 但那个字段被静默忽略」。不发时的 `reason` 逐档可辨：`unsupported` /
-  `foreground` / `run_missing` / `not_terminal` / `goal_active` / `disabled_or_failed`。
-- **点击通知会落到桌面端窗口**（`POST /api/notify/focus` 是同一条路的「不带通知」入口）：
-  网页里的 `window.focus()` 只能激活自己这个浏览上下文，拿不到另一个应用进程的窗口；
-  这两件事只有活在浏览器进程之外的服务端做得了。
-
-  | 现场 | 响应 `outcome` | 做了什么 |
-  |---|---|---|
-  | 壳在跑且有可见窗口 | `focused` | 还原窗口（托盘态先 `SW_RESTORE`）+ 解锁前台限制后置顶激活 |
-  | 进程在但没窗口（托盘 / 初始化中） | `starting` | **不**重复拉起（单实例应用，第二个只会空转） |
-  | 没在跑 | `launched` | `Start-Process` 拉 `<pake_path 或默认安装路径>` |
-  | 路径不存在 | `missing` | 不 spawn，响应体带 `path` 说明它找的是哪个文件 |
-  | spawn 失败 | `launch_failed` | 响应体带系统给的 `error` |
-
-  - **默认路径** `C:\Program Files\Coder\pake-coder.exe`，可被设置项 `pake_path` 覆盖（空 = 用默认）。
-    设置 → 通用 → 「桌面端」分区的「程序路径」就是写这一项（`PUT /api/settings` 的 `pake_path`，
-    只写不读会让用户以为没保存），`GET /api/settings` 回显的是**原始值**，生效值看 `/api/health` 的 `pake.exe`。
-  - **只允许回环来源**：该端点会 `CreateProcess`，`auth` 的豁免只挡非 `/api/` 路径，挡不住
-    「同机任意网页打本机端口」，故 handler 再判一次对端地址，非回环与取不到来源都是 **403**。
-  - **连点去抖**：真动作（spawn / 抢焦点）之间最少间隔 3 秒（`shell_focus::ACTION_COOLDOWN`），
-    窗口内的请求如实回上一次结局并带 `throttled: true`——「没再做一次」与「做成了」分得开。
-  - 设置页的「带回桌面端窗口」按钮（`set-shell-focus`）走同一个端点、同一套文案；
-    它与通知开关**无关**（不需要任何通知权限）。
-  - 读数：`/api/health` 的 `pake` = `{exe, installed, running_pid, has_window}`。
-    **不参与 `status` 判定**——没装壳的机器不是故障；但「点通知没反应」的答案在这里。
-  - 另一个读数：`/api/health` 的 `notify` =
-    `{supported, enabled, sent_ok, sent_fail, last_error, last_at, last_foreground}`。同样不参与 `status`：
-    Toast 发不出去时界面完全看不出（任务正常、界面正常），而它是「人不在时唯一能通知到他的通道」。
-- **覆盖所有会话，不只当前打开的那条**：当前会话由 `live/finalize.ts` 直接发；其余会话
-  由 `live/runWatch.ts` 在会话列表轮询里检测 `running → 终态` 跳变后补发（首帧只建基线，
-  历史完成项不会在打开/刷新时补弹；会话被删不提醒）。两处共用 `signalRunEnd`，
+- **提问也计数**：`ask_user_question` 会**阻塞**这一轮（最长等到提问超时），期间没有终态
+  事件——人切走时任务会静默停住。卡片首次出现且人不在前台 → 计一次未读。
+  按 `runId:callId` 去重，与收尾信号**互不挤占**（问完再跑完，两条各记一次）。
+- **覆盖所有会话，不只当前打开的那条**：当前会话由 `live/finalize.ts` 直接记；其余会话
+  由 `live/runWatch.ts` 在会话列表轮询里检测 `running → 终态` 跳变后补记（首帧只建基线，
+  历史完成项不会在打开/刷新时补记；会话被删不记录）。两处共用 `signalRunEnd`，
   重复到达按 run 去重。
   会话列表查询必须 `refetchIntervalInBackground: true`：默认在标签页 hidden 时停表，
   而那正是「切走去干别的」的场景——停表等于此功能只在窗口可见时有效。
   **别处会话的提问也覆盖**：`/api/sessions` 的 `active_run.pending_ask` 由后端从进程内
   提问注册表补齐；同一响应还带 `pending_ask_text`（第一个问题正文，后端截到 120 字符）。
-  轮询看到 `false → true` 就发「需要你作答：<问题正文>」，没有正文时回落会话标题
-  （当前会话排除，它的提问由 `cueAsk` 发）。没有 `pending_ask` 时，别的会话在等人作答
-  在界面上完全不可见，那个 run 会静默占着活跃位到超时。
+  没有 `pending_ask` 时，别的会话在等人作答在界面上完全不可见，那个 run 会静默占着活跃位到超时。
   **离开前台的那一刻再补一次**（`blur` / `visibilitychange`）：提问可能早在人还看着界面时
-  就出现了（`cueAsk` 的提醒按「人在前台」静默），切走时对所有挂起提问（含当前会话）发一次。
+  就出现了（`cueAsk` 的提醒按「人在前台」静默），切走时对所有挂起提问（含当前会话）再判一次。
   这两条路径也会补**提问音**（`playCue(CUE.ASK)`，尊重提示音开关与 250ms 节流）：
-  非当前会话的提问不经过 `cueAsk`，否则只有通知没有声音。
+  非当前会话的提问不经过 `cueAsk`，否则只有声音没有计数。
 - **侧栏「?」标记**：哪条会话正在等你作答，那一行显示一个琥珀圆环里的 `?`（字母通道，
   不只靠颜色），并与运行中的绿点并存（提问是阻塞，不是结束）。读屏与悬停都写「等你作答」。
   数据来自 `/api/sessions` 的 `active_run.pending_ask`，随会话列表轮询刷新。
@@ -1183,56 +1098,55 @@ UUID 会让 Toast **静默不显示而 `Show()` 仍返回成功**。当前取值
   focus/visibilitychange 上更新「之前是否激活」，而同屏切到别的应用**只有 blur**，
   单靠它会让状态停在「一直激活」，回来时不再算跳变——每次 `focus` 都现判 `isForeground()`
   才覆盖这一档。
-- **徽标与通知互相独立**：关掉通知不影响徽标（后者不需要任何授权）；权限不足只压通知。
-- **按 run 去重**：同一条 run 的终态可能经重连重放/重新订阅到达多次，徽标不能数两次、
-  通知不能弹两次（`live/runEnd.ts` 只记最近一条 run id，内存有界）。
-- 持久化方向与提示音相反（见上表），写反的症状是「关不掉 / 开不起来」且界面看着正常；
-  内存值优先于 `localStorage`，存储被禁时本次会话切换仍立即生效。
+- **徽标与提示音互相独立**：关掉提示音不影响徽标（后者不需要任何授权）。
+- **按 run 去重**：同一条 run 的终态可能经重连重放/重新订阅到达多次，徽标不能数两次
+  （`live/runEnd.ts` 的 `signaledRuns` 记最近 64 条 run id，内存有界）。
+- 持久化：徽标与圆点是**进程内状态**（Zustand），不落库、不跨设备；刷新页面即归零。
 
 实现位置（现行前端 `frontend/src`）：
 
-- `app/notify.ts`：`shouldCountUnseen` / `baseTitle` / `titleWithBadge` 纯函数、
-  `sendRunEndNotification`（只上报 `run_id` + `foreground`）、`sendTestNotification`、
-  `shellFocusMessage`。**不再有 `new Notification`**：两套并存会出现「弹两条」且分不清来源。
-  也**不再有终态文案表**与开关副本：`status → 中文标签` 住 `toast.rs::status_label`，
-  开关住 settings 表——前端各存一份就会与服务端漂移。
-- `state/actions.ts`：`useNotifyActions`（读/写开关）、`useShellFocus`（带回桌面壳）。
-  `features/**` 不直接拿 `api`（`archBoundary` 把守）。
-- `state/unseen.ts`：标题计数 `count` + 每会话圆点 `bySession`（Zustand，不表示服务端事实）。
+- `state/unseen.ts`：标题计数 `count` + 每会话圆点 `bySession`（Zustand），以及
+  `shouldCountUnseen` / `titleWithBadge` 两个纯函数。
 - `features/sidebar/Sidebar.tsx`：按 `bySession` 给会话行加 `data-unseen` 圆点。
 - `live/runCue.ts::playDoneCue`：提示音的**唯一**入口，按 run 去重（同一条 run 只响一次）。
-- `live/runEnd.ts`：`shouldSignalRunEnd` 门控 + 收尾/提问两条信号 + 按 run（提问按
-  `runId:callId`）去重（有界 Set）。`state/live.ts::cueAsk` 在提问卡首次出现时同时触发。
-- `live/runWatch.ts`：从会话列表轮询补发**其他会话**的收尾（`endedRuns`）与新挂起提问
+- `live/runEnd.ts`：收尾/提问两条信号 + 按 run（提问按 `runId:callId`）去重（有界 Set）。
+  `state/live.ts::cueAsk` 在提问卡首次出现时同时触发。
+- `live/runWatch.ts`：从会话列表轮询补记**其他会话**的收尾（`endedRuns`）与新挂起提问
   （`newPendingAsks`）+ hook；数据源是 `active_run.pending_ask`（后端 `routes/sessions.rs`
   从 `AskRegistry::pending_run_ids()` 补齐）。
 - `state/query.ts::useSessions`：`refetchIntervalInBackground: true`（后台轮询是上面那条的来源）。
 - `live/finalize.ts`：终态分支里调用（ADR-03 唯一收尾入口；会话标题取自 sessions 缓存）。
 - `app/App.tsx`：把计数写进 `document.title`，`watchActivation` 回到前台时清零。
-- `features/settings/sections/General.tsx`：通知开关（值来自服务端）、「发送测试通知」
-  （`POST /api/notify/test`）、「带回桌面端窗口」（`set-shell-focus`）与「桌面端」分区的路径字段。
+- `features/settings/sections/General.tsx`：只有提示音开关（`set-sound`）；没有通知开关。
 
-后端（`crates/app/src`）：
+契约与反向对照见 `src/state/unseen.test.ts`、`src/live/runEnd.test.ts`、
+`src/live/runCue.test.ts`、`src/live/runWatch.test.ts`（前台不计数、按 run 去重、
+标题不残留 `(0)`、跨会话跳变检测与首帧基线，以及「收尾链 / App 真的接线」静态不变量
+——纯逻辑全绿但没人调用时它们会红）。
 
-- `toast.rs`：WinRT Toast 的**唯一**实现（`APP_ID` / `run_end_message` / `notify_run_end` /
-  `show_with_focus` / `health_json`）。`APP_ID` 不可随意换——见上文「通知来源」那一段。
-- `tools/shell_focus.rs`：探测 / 拉起 / 聚焦三档判据，副作用全经 `ShellIo` 注入（可单测）。
-- `win_dialog.rs::bring_to_front`：还原 + 解锁前台限制的**唯一实现**（原生对话框与桌面壳共用）。
-- `routes/notify.rs`：`/api/notify/{settings,test,event,focus}`，四个都会动本机状态，
-  除读开关外都只允许回环来源。
+### 桌面通知与桌面壳联动（**已移除**，2026-12）
 
+原来由服务端用 WinRT 弹 Windows 原生 Toast，点击经 `on_activated` 回到 `coder.exe`，再由
+`tools/shell_focus.rs` 把桌面壳 `pake-coder.exe`（必要时拉起）带到前台。整条链路连同它的
+读数一起删掉了：
 
-契约与反向对照见 `src/app/notify.test.ts`、`src/live/runEnd.test.ts`、
-`src/live/runCue.test.ts`、`src/live/runWatch.test.ts`（默认值方向、前台不计数、开关门控、
-按 run 去重、标题不残留 `(0)`、跨会话跳变检测与首帧基线，以及
-「收尾链/App/设置页真的接线」静态不变量——纯逻辑全绿但没人调用时它们会红）。
-后端在 `toast::tests`（正文/开关语义）与 `routes::tests::notify`（回环门控、前台不弹、
-开关写读一致）。
+| 删掉的东西 | 原位置 |
+|---|---|
+| 端点 `/api/notify/{settings,test,event,focus}` | `routes/notify.rs` |
+| WinRT Toast 实现与开关（settings 键 `notify_desktop`） | `toast.rs` |
+| 桌面壳探测 / 拉起 / 聚焦 | `tools/shell_focus.rs` |
+| 设置项 `pake_path` 与设置页「桌面通知」「桌面端」两个分区 | `PUT /api/settings`、`sections/General.tsx` |
+| 健康读数 `pake` / `notify` 两个分区 | `/api/health` |
+| 前端 `app/notify.ts`、`useNotifyActions` / `useShellFocus`、`api.notify*` 五个方法 | `frontend/src` |
 
-**真实验收（自动化做不了，必须人点一下）**：部署后调 `POST /api/notify/test`，把桌面壳先
-最小化，再到系统通知中心点那条通知——壳应被还原并成为前台窗口，且 `/api/health` 的
-`notify.sent_ok` 加一。2026-11-17 逐条实测通过（点击后第 10 秒 `iconic=False`、
-前台句柄 = 壳窗口）。
+**用户可感知的后果**：人不在电脑前时，任务结束**不再有任何外部提醒**——标签页关掉或浏览器
+不在前台时就完全静默，只剩回到页面时的标题徽标与侧栏圆点。需要强提醒就自己盯 `GET /api/health`
+或另装外部看门狗轮询 `/api/runs`。
+
+**为什么不再做**：这条链路的输出是「一条系统通知」，而输入是三层平台耦合——未注册 AUMID 会让
+Toast 静默消失（`Show()` 仍返回成功）、壳的默认安装路径要跟着 MSI 走、点击回调还要抢前台焦点。
+维护成本落在「每次平台变化都要人肉复测」上，而它对任务本身零贡献。
+
 
 ---
 
@@ -1478,7 +1392,7 @@ curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
   宿主不做硬判（它无法替模型判断两个阻塞是不是同一个）。
 - **用户排队的任务优先于续跑**：用户显式提交的东西先跑，跑完仍 active 再续目标。
 - 没有可用模型（mock 分支）时以 error 收尾，目标按上表迁 `blocked`，不会无限 mock 循环。
-- 目标中间轮（仍会续跑的那一轮）**不响提示音、不弹桌面通知、不计未读徽标**：
+- 目标中间轮（仍会续跑的那一轮）**不响提示音、不计未读徽标**：
   判据是「本轮 done 且目标仍 active」，收尾那轮（complete/paused/blocked）照常提醒。
 
 ### 轮次与预算

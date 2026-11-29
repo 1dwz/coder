@@ -121,7 +121,6 @@ crates/app/src/
                                get_goal / create_goal / update_goal 三个工具；表在 db/goals.rs
   workspaces.rs folders.rs pins.rs title.rs   工作区、目录、置顶别名、会话标题生成
   git/                         工作区 git 读数（右栏「Git」块的数据源，只读、有界、不写盘）
-  toast.rs                     Windows 原生通知（任务结束 / 需要作答；点它把桌面壳带回前台）
   polish.rs                    指令优化：输入区「优化指令」按钮的后端（一次非流式调用，
                                上下文 = AGENTS.md + 规则 + 记忆索引 + 最近对话尾段）
   resident.rs                  常驻后台任务的自愈与存活观测（panic 接管 + 停摆判据）
