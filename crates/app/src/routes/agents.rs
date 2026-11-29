@@ -37,7 +37,7 @@ fn row(role: &crate::roles::Role, selected: &str) -> serde_json::Value {
 fn builtin_row(selected: &str) -> serde_json::Value {
     serde_json::json!({
         "id": crate::roles::DEFAULT_ID,
-        "name": "Worker",
+        "name": crate::roles::DEFAULT_NAME,
         "description": "内置默认身份；未选择其它角色、也没有工作区覆盖时生效。",
         "selectable": true,
         "builtin": true,
@@ -142,7 +142,7 @@ pub(in crate::routes) async fn agent_body(
     if id.trim() == crate::roles::DEFAULT_ID {
         return Json(serde_json::json!({
             "id": crate::roles::DEFAULT_ID,
-            "name": "Worker",
+            "name": crate::roles::DEFAULT_NAME,
             "description": "内置默认身份。",
             "builtin": true,
             "source": serde_json::Value::Null,

@@ -1598,6 +1598,58 @@ async fn 列表dto必须带会话模型且与session_dto同源() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 内置角色的**显示名**只有一个来源（`roles::DEFAULT_NAME`），清单与正文两处必须一致。
+///
+/// # 为何值得一条用例
+///
+/// 曾经 `list_agents` 与 `agent_body` 各写一份字面量 `"Worker"`：改名时漏改一处，
+/// 症状是「下拉里叫 Default、点开正文页却叫 Worker」——两个端各自都自洽，没有任何报错。
+/// 本用例走**两个真实端点**比对，而不是断言常量等于某个字符串（后者改两处也照样绿）。
+///
+/// 反向对照：把 `builtin_row` 的 `name` 改回字面量 `"Worker"` → 本用例红；
+/// 只改 `agent_body` 那处同理。
+#[tokio::test]
+async fn 内置角色的显示名在清单与正文两处一致() {
+    let (state, dir) = crate::test_support::state("agent-default-name");
+
+    let resp = crate::routes::agents::list_agents(
+        State(state.clone()),
+        Query(crate::routes::agents::AgentsQuery::default()),
+    )
+    .await;
+    let body = crate::test_support::json_body(resp).await;
+    let builtin = body["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["builtin"] == serde_json::json!(true))
+        .expect("内置角色必须出现在清单里")
+        .clone();
+    assert_eq!(
+        builtin["id"],
+        serde_json::json!(crate::roles::DEFAULT_ID),
+        "内置角色的 id 是 setting 里存的值，改名会让已存的绑定失效"
+    );
+    assert_eq!(
+        builtin["name"],
+        serde_json::json!(crate::roles::DEFAULT_NAME),
+        "显示名必须取自 `roles::DEFAULT_NAME`"
+    );
+
+    let resp = crate::routes::agents::agent_body(
+        State(state.clone()),
+        axum::extract::Path(crate::roles::DEFAULT_ID.to_string()),
+    )
+    .await;
+    let body = crate::test_support::json_body(resp).await;
+    assert_eq!(
+        body["name"], builtin["name"],
+        "正文页与下拉清单的显示名必须一致，否则改名会漏掉一处而无人发现"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 会话列表必须把「挂起中的提问」标到 `active_run.pending_ask`。
 ///
 /// 前端只订阅当前会话的 SSE；其余会话的提问卡不会到达。没有这个字段，

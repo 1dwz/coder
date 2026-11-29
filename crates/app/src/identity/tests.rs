@@ -30,7 +30,8 @@ fn 无项目覆盖时使用内置worker() {
     assert!(got.append.is_none());
     assert_eq!(
         role_source(&db, ws.to_string_lossy().as_ref(), None).label(),
-        "内置 Worker"
+        format!("内置 {}", crate::roles::DEFAULT_NAME),
+        "身份来源标签必须用同一个显示名，不得另写一份字面量"
     );
 }
 

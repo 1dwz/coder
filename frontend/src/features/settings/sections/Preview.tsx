@@ -14,10 +14,10 @@ import { LoadError, Loading, Section, errText } from '@/features/settings/ui'
  *    没有会话时要如实说「先打开一个会话」，而不是拿空串去请求一份看起来通用、
  *    实际与真实运行不同的 system。
  * 2. **`role_source` 要说出来**：生效来源（`.coder/system.md` > `.pi/system.md` >
- *    内置 Worker）。
+ *    内置 Default）。
  *    写了一份 system.md 却发现没生效时，第一个要回答的就是「到底读了哪个」。
  *    注意它是**恒为字符串**的：旧接口给 `null`，现在 `null` 已不存在，别再写成
- *    `data?.role_source ?? '内置 Worker'`——那样默认档会显示成空白。
+ *    `data?.role_source ?? '内置 Default'`——那样默认档会显示成空白。
  * 3. **不截断隐藏**：全文可读、可选中复制。折叠只用于「首轮上下文」那一段
  *    （它是注入给模型的另一份东西，与 system 本体不同）。
  * 4. **`model_problems` 要说出来**：它是「我配的模型为什么没生效」的唯一答案
@@ -102,7 +102,7 @@ export function PreviewSection({
             )}
             <p className="f-set__hint">
               优先级：<code>.coder/system.md</code> &gt; <code>.pi/system.md</code> &gt;
-              内置 Worker。工作区里有前两个之一时，它会盖过内置正文。
+              内置 Default。工作区里有前两个之一时，它会盖过内置正文。
             </p>
             <pre className="f-set__pre f-set__pre--tall">{text || '（空：装配返回了空串，这是缺陷，不是配置问题）'}</pre>
           </>

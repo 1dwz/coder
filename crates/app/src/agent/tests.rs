@@ -4650,8 +4650,11 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
         "内置 Worker 正文没进 system：{builtin}"
     );
     assert!(
-        builtin.contains(r#"<role source="内置 Worker">"#),
-        "身份来源应如实写成内置 Worker：{builtin}"
+        builtin.contains(&format!(
+            r#"<role source="内置 {}">"#,
+            crate::roles::DEFAULT_NAME
+        )),
+        "身份来源应如实写成「内置 <显示名>」，且显示名取自 roles::DEFAULT_NAME：{builtin}"
     );
     assert!(!builtin.contains("SYSTEM_OVERRIDE_MARKER"));
 

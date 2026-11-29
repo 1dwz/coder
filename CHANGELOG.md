@@ -8,6 +8,12 @@
 
 ## 未发布
 
+- **内置默认角色的显示名改为 `Default`**：设置页「角色」分区与输入区的角色切换器里，
+  原来叫 `Worker` 的那一项现在叫 `Default`；`GET /api/prompt` 的 `role_source` 也从
+  `内置 Worker` 变成 `内置 Default`（两处同源，不会出现「下拉叫 Default、身份来源叫 Worker」）。
+  **只有显示名变了**：id 仍是 `worker`，已存的 `agent_role` 设置与接口路径 `/api/agents/worker/body`
+  都照旧，角色文件与项目 `.coder/system.md` 的优先级不变。
+
 - **移除 Windows 原生通知与桌面壳联动**：任务结束 / 模型提问时不再弹系统通知，
   `POST /api/notify/{settings,test,event,focus}` 四个端点、`/api/health` 的 `pake` 与 `notify`
   两个读数、设置页的「桌面通知」与「桌面端」两个分区、设置项 `pake_path` 全部删除。
@@ -27,7 +33,7 @@
   其中任务承诺、动作边界与可反驳半径、证据与止损三块操作性条款改成**每轮注入的内置规则**——
   项目用 `.coder/system.md` 换掉身份时，这些纪律不会再跟着消失；工具获取与业务链复现、记忆沉淀与
   技能提炼两块按需读。内置的身份里不再自带一套「不许提问、必须验证」的短契约。
-  `GET /api/prompt` 的 `role_source` 仍是 `内置 Worker`。
+  `GET /api/prompt` 的 `role_source` 仍是 `内置 Worker`（该显示名后续改为 `内置 Default`，见「未发布」）。
 
 - **彻底移除多角色团队与编排模式**：不再有 Orchestrator、角色选择器、会话角色绑定、外部子代理、
   成员子会话、委派 / 验收工具或 `/api/agents` 系列端点。所有会话固定使用内置 Worker；

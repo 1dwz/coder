@@ -920,7 +920,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    | 1 | 工作区 `.coder/system.md` | `.coder/system.md` |
    | 2 | 工作区 `.pi/system.md` | `.pi/system.md` |
    | 3 | 会话绑定的角色（`<数据目录>/Agents/<id>.md`，按会话锁定） | `角色 <id>` |
-   | 4 | 内置 Worker（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/worker.md`） | `内置 Worker` |
+   | 4 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/worker.md`；显示名是 `roles::DEFAULT_NAME`，id 仍是 `worker`） | `内置 Default` |
 
    **项目文件压过内置正文**：工作区那份更具体，它存在时只替换 `role`，规则 / 记忆 / 能力清单 / 环境照常注入。
    内置身份只含人格与说话方式；任务承诺、动作边界、证据止损、工具获取、记忆沉淀这些纪律住宿主规则，

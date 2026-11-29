@@ -54,7 +54,11 @@ impl RoleSource<'_> {
     pub fn label(&self) -> String {
         match self {
             RoleSource::Project(f) => (*f).to_string(),
-            RoleSource::Agent(id) if id == crate::roles::DEFAULT_ID => "内置 Worker".to_string(),
+            // 显示名取自 `roles::DEFAULT_NAME`（唯一来源）：只改角色清单不改这里，设置页会
+            // 出现「角色叫 Default、身份来源写内置 Worker」——同一个东西两个名字。
+            RoleSource::Agent(id) if id == crate::roles::DEFAULT_ID => {
+                format!("内置 {}", crate::roles::DEFAULT_NAME)
+            }
             RoleSource::Agent(id) => format!("角色 {id}"),
         }
     }

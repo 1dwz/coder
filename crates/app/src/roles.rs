@@ -48,7 +48,18 @@ use std::path::{Path, PathBuf};
 use crate::db::Db;
 
 /// 内置默认角色的 id（也是「没有绑定」时实际生效的那个）。
+///
+/// **id 与显示名是两个东西**：id 是 setting 里存的值、是接口路径参数，也是
+/// 「与内置同名的角色文件要被忽略」的判据（[`crate::roles::list`]）——改它等于让已存的
+/// `agent_role=worker` 全部失效。显示名只影响界面与 `/api/agents` 的 `name` 字段。
 pub const DEFAULT_ID: &str = "worker";
+
+/// 内置默认角色的**显示名**。
+///
+/// 唯一来源：`/api/agents` 的清单与正文两处都用它，不要再写字面量（曾经两处各写一份
+/// `"Worker"`，改名时漏一处就会出现「清单叫 Default、点开叫 Worker」）。
+/// 与 `DEFAULT_ID` 分开是有意的——见 [`DEFAULT_ID`] 的注释。
+pub const DEFAULT_NAME: &str = "Default";
 
 /// 全局默认角色存放在 settings 里的键（值就是角色 id 本身）。
 pub const DEFAULT_KEY: &str = "agent_role";
