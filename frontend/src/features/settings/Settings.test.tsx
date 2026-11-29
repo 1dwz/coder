@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { parseRoute, routePath, SETTINGS_TABS } from '@/app/routes'
+import { SETTINGS_TABS } from '@/app/routes'
 import { THEMES } from '@/app/theme'
 import {
   SETTINGS_TAB_INFO,
@@ -112,28 +112,10 @@ describe('设置 · 分区别名', () => {
   })
 })
 
-describe('设置 · 路由', () => {
-  it('设置路由仍是 URL 唯一真相，且与弹窗共用同一套 tab', () => {
-    expect(parseRoute('/settings')).toEqual({ view: 'settings', tab: 'general' })
-    expect(parseRoute('/settings/models')).toEqual({ view: 'settings', tab: 'models' })
-    // 未知 key 不白屏，落 general
-    expect(parseRoute('/settings/nope')).toEqual({ view: 'settings', tab: 'general' })
-  })
-
-  it('每个路由状态都能还原成 URL 再解析回来', () => {
-    const routes = [
-      { view: 'thread' as const, sessionId: null },
-      { view: 'thread' as const, sessionId: 'x-1' },
-      ...SETTINGS_TABS.map((tab) => ({ view: 'settings' as const, tab })),
-    ]
-    for (const r of routes) expect(parseRoute(routePath(r))).toEqual(r)
-  })
-
-  it('general 的 URL 不带 tab 段', () => {
-    expect(routePath({ view: 'settings', tab: 'general' })).toBe('/settings')
-    expect(routePath({ view: 'settings', tab: 'runtime' })).toBe('/settings/runtime')
-  })
-})
+// 已删「设置 · 路由」整组（3 条）：那三条判的是 `parseRoute` / `routePath` 的
+// `/settings`、`/settings/<tab>`、未知 tab 回落、general 不带 tab 段，与
+// `src/app/routes.test.ts` 的「settings 视图」与「general 的 URL 不带 tab 段」逐条同值
+// ——同一个函数、同一批分支、同样的期望值。URL ↔ 路由的唯一在场者留在 `routes.test.ts`。
 
 describe('设置 · 数值输入', () => {
   it('空串不提交（清空输入框不该把 0 写进库）', () => {

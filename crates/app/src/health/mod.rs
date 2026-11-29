@@ -301,11 +301,5 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     })
 }
 
-/// 首次访问时惰性记录起点（幂等）。测试用。
-#[cfg(test)]
-fn ensure_started() {
-    mark_start();
-}
-
 #[cfg(test)]
 mod tests;

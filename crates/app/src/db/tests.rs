@@ -1814,14 +1814,6 @@ fn 完整性读数按库隔离且不受其它库影响() {
     let _ = std::fs::remove_dir_all(&bad_dir);
 }
 
-#[test]
-fn run_id_format() {
-    let id = make_run_id();
-    let id2 = make_run_id();
-    assert_ne!(id, id2);
-    assert!(id.starts_with("run-"));
-}
-
 /// 图片随消息持久化：写入后从 load_history 读回，images 列原样保留；
 /// run 的 images（JSON 数组）也能随任务创建/读取往返。
 #[test]

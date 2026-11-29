@@ -41,16 +41,6 @@ fn 纯函数可重放() {
     assert_eq!(a, b);
 }
 
-/// 缺参不得 panic：模型可能给空参数对象（展示层绝不能因此炸掉整轮）。
-#[test]
-fn 缺参不panic() {
-    for t in [
-        "run_command",
-        "write_file",
-        "read_file",
-        "search_code",
-        "nope",
-    ] {
-        let _ = presentation_of(t, &json!({}), true);
-    }
-}
+// 已删：`缺参不panic`。它只调用 `presentation_of(t, &json!({}), true)` 而不作任何断言，
+// 唯一的判据是「不崩」；而 `presentation_of` 的第一件事就是写入 `card` 字段，
+// 空参数分支没有独立的行为可判。真要不崩由 `纯函数可重放` 等调用点连带覆盖。

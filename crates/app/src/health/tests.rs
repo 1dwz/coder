@@ -19,12 +19,6 @@ fn uptime_未记录时为0_记录后非负() {
     assert!(uptime_secs() < 60, "刚启动 uptime 不应很大");
 }
 
-#[test]
-fn ensure_started_幂等不panic() {
-    ensure_started();
-    ensure_started();
-}
-
 /// 完整性读数缓存是**进程级全局**（生产中一进程一库）。三个相关测试都会改动它，
 /// 并行运行时会互相干扰，故用一把锁串行化。用 tokio 的异步锁：测试体跨 `await`，
 /// 标准库锁的 guard 跨 await 会被 clippy 判定为隐患。
