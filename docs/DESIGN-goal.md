@@ -184,7 +184,7 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 | \`goal::tests::stop判定_*\` | \`nRo\` 的每个分支与 cadence 五档 |
 | \`goal::tests::stop遥测字段按qoder逐分支取值\` / \`stop遥测_暂停在触顶时标记turnLimitReached\` | \`zme\` 的 \`status\` / \`reason\` / \`turnLimitReached\`，以及无目标不发事件 |
 | \`goal::tests::取消任务暂停目标并发原文提示\` | 取消 = \`pauseForInterrupt\` + 原文提示；非目标 run 不碰目标 |
-| \`goal::tests::记账只算请求开头就在目标下的轮次\` / \`goal::state::tests::请求开头的目标快照可覆盖可清除\` | \`qEo\` 的 \`goalActive\` 快照 |
+| \`goal::tests::记账只算请求开头就在目标下的轮次\` / \`goal::state::tests::类型表往返\` | \`qEo\` 的 \`goalActive\` 快照 |
 | \`goal::tests::裸goal命令只查看不建run\` | \`fFs\`：裸 \`/goal\` 只看状态 |
 | \`goal::tests::暂停恢复清除的回执\` / \`恢复回执用恢复前的turn计数\` / \`清除与暂停回执走重播\` | \`dud\`/\`pud\`/\`fud\`/\`gud\`/\`pFs\` 的回执原文与重播标记 |
 | \`goal::tests::idle续跑建轮与让位\` / \`收尾窗口内的续跑被挂起后再放行\` | \`continueGoalIfIdle\` 的四道让位与 \`onTurnSettled\` 的 flush |

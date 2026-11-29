@@ -736,7 +736,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | `fud/gud` 经 `pFs` 重播 info 行 | `CommandOutcome.replay` → `engine::announce`（事件或 `kind="goal_notice"` 消息行） | `清除目标的提示落进会话`、`清除与暂停回执走重播` |
 | `mFs.action`：裸 `/goal` → `fFs` 只看状态 | `Command::SetFromFile` → 与 `View` 同义（**删除**了「读 `.coder/goal.md` 自动开跑」的扩展） | `裸goal命令只查看不建run` |
 | 取消 = `pauseForInterrupt` + `Goal paused: …. Use /goal resume to continue.` | `routes::runs::cancel_run` + `after_run` | `取消任务暂停目标并发原文提示` |
-| `qEo` 的 `goalActive` 每请求取一次 | `goal::state::goal_at_start`（小槽 `crate::session_slot::GoalSlot`；`spawn_run` 时记，`after_run` 用后清） | `模型调用记账只结token不记轮次`、`请求开头的目标快照可覆盖可清除` |
+| `qEo` 的 `goalActive` 每请求取一次 | `goal::state::goal_at_start`（小槽 `crate::session_slot::GoalSlot`；`spawn_run` 时记，`after_run` 用后清） | `模型调用记账只结token不记轮次`、`类型表往返` |
 | `setGoalMaxTurns(null)` → 20，可选值 `[5,10,15,20,50,100,-1]` | `routes::settings` 的 `goal_max_turns` + 前端下拉 | `默认轮次预算只接受可选项` |
 
 | `Yfo({model,purpose,isSubagent,maxTurns})` 的 turn-budget 提醒（§1.14）：`turn===0` → `Zne`，否则 `[Xne?]+Kne`，`exhausted` → `Wne`；`turnCount` 按 run 累计 | `goal::prompt` 的 `TurnBudget::{new,snapshot}` + `turn_budget_messages`；`agent::turn_budget` 的 `reset/turn_count/note_completed/finish/reminder_messages`；`run_loop` 在每次模型回答后 `note_completed`、在**请求前**按当前 `turnCount` 注入（同 turn 只注入一次）。`Jfo` 的 `maxTurns` 参数（run 级上限）在 Coder 恒为 `None`（见 D9 / `RUN_TURN_LIMIT`） | `turn_budget快照按原文档位分段`、`turn_budget注入顺序与原文一致`、`没有档位表就一条都不注入`、`轮次计数按会话与run隔离`、`轮次预算提醒按run累计且第一轮只发指引` |

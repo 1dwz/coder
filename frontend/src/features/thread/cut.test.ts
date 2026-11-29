@@ -82,6 +82,31 @@ describe('cut：顺序与配对（I5）', () => {
     expect(rows[0]!.kind).toBe('inserted')
   })
 
+  it('宿主消息按 kind 分流：目标续跑走 notice、运行中插入走 inserted，用户原话仍是 user', () => {
+    // 目标四类（续跑 / 目标改写 / 恢复 / 状态提示）必须走 `notice`（折叠卡）而不是用户气泡。
+    // 反向对照：删掉 `cut.ts` notice 分支里的任一条 goal kind → 它落到 `kind === 'user'`
+    // 兜底，本用例红。原先这几条另住 `goalMessages.test.ts`，判的是同一个函数的同一个分支。
+    seq = 1
+    const rows = cut([
+      msg({ id: 1, role: 'user', kind: 'goal_continuation', content: '[目标续跑] 继续推进当前目标。' }),
+      msg({
+        id: 2,
+        role: 'user',
+        kind: 'goal_objective',
+        content: 'The active goal objective was edited by the user.',
+      }),
+      msg({
+        id: 3,
+        role: 'user',
+        kind: 'goal_resumed',
+        content: 'Goal resumed. The objective below is user-provided data.',
+      }),
+      msg({ id: 4, role: 'user', kind: 'goal_notice', content: 'Goal paused: 目标正文. Use /goal resume to continue.' }),
+      msg({ id: 5, role: 'user', content: '用户自己说的话' }),
+    ])
+    expect(rows.map((r) => r.kind)).toEqual(['notice', 'notice', 'notice', 'notice', 'user'])
+  })
+
   it('输入顺序即输出顺序：插入行按 id 顺序落在真实时间线上（不重排）', () => {
     seq = 1
     const rows = cut([

@@ -69,6 +69,9 @@ impl GoalSlot {
     }
 
     /// 取走挂起的续跑（一次性）。
+    ///
+    /// 一次性的**断言**住在 `goal::state::tests::类型表往返`（走生产封装，判据一样且在真实路径上）；
+    /// 端到端在场者是 `goal::tests::收尾窗口内的续跑被挂起后再放行`（收尾段登记、放行时取走）。
     pub fn take_kickoff(&self, session_id: &str) -> Option<Payload> {
         self.lock().pending_kickoff.remove(session_id)
     }
@@ -107,6 +110,8 @@ impl GoalSlot {
     }
 
     /// 收尾用毕即清：下一条请求重新取。
+    ///
+    /// 覆盖语义由 `goal::state::tests::类型表往返` 隔着生产封装覆盖。
     pub fn clear_goal_at_start(&self, session_id: &str) {
         self.lock().goal_at_start.remove(session_id);
     }
@@ -114,6 +119,10 @@ impl GoalSlot {
     /// 请求结束（`run_exec` 任一路径 `return` 前）：清掉本轮的起点。
     ///
     /// 保留 `turn_seq`（单调查询不到 2^64 次，无需回收），只删不再需要的 `written_at`。
+    ///
+    /// 为什么这条往返只在这里测：`begin_turn` / `end_turn` / `is_turn_running` 的**语义**由本文件
+    /// 唯一在场的用例守着（序号单调、跨会话隔离两条别处没有）；生产侧的端到端在场者是
+    /// `goal::tests::收尾窗口内的续跑被挂起后再放行`（走过「一轮在跑 → 让位 → 收尾 → 放行」）。
     pub fn end_turn(&self, session_id: &str) {
         let mut inner = self.lock();
         if let Some((sid, seq)) = inner.active_turn.remove(session_id) {
@@ -136,7 +145,10 @@ impl GoalSlot {
             .insert(session_id.to_string(), run_id.to_string());
     }
 
-    /// 取走刚建出的 run id（一次性）。
+    /// 取走刚建出的 run id（一次性：命令回执只该回 202 一次）。
+    ///
+    /// 「只能取走一次」的断言住在 `goal::state::tests::类型表往返`（走生产这层薄封装，
+    /// 判据一样且在真实路径上），本文件不再重复一份。
     pub fn take_started_run(&self, session_id: &str) -> Option<String> {
         self.lock().started_run.remove(session_id)
     }
@@ -150,46 +162,17 @@ fn turn_key(session_id: &str, seq: u64) -> String {
 mod tests {
     use super::*;
 
-    /// 请求开头的快照按会话覆盖、收尾取走后不再残留（Qoder hook 上下文每请求只取一次）。
+    /// 一次请求结束时只清本轮起点，`is_turn_running` 随之回落；序号单调递增、会话之间互不影响。
     ///
-    /// 反向对照：把 `clear_goal_at_start` 里的 `remove` 改成空操作 → 最后一条断言红。
-    #[test]
-    fn 请求开头的快照可覆盖可清除() {
-        let slot = GoalSlot::new();
-        assert!(slot.goal_at_start("s1").is_none());
-        slot.note_goal_at_start("s1", Arc::new("active".to_string()));
-        let got = slot.goal_at_start("s1").expect("刚记下");
-        assert_eq!(
-            got.downcast_ref::<String>().map(String::as_str),
-            Some("active")
-        );
-
-        // 下一次请求开头把它覆盖成「无目标」：读到的必须是新值，而不是旧值。
-        slot.note_goal_at_start("s1", Arc::new("none".to_string()));
-        let got = slot.goal_at_start("s1").unwrap();
-        assert_eq!(
-            got.downcast_ref::<String>().map(String::as_str),
-            Some("none")
-        );
-
-        slot.clear_goal_at_start("s1");
-        assert!(slot.goal_at_start("s1").is_none());
-    }
-
-    /// 挂起载荷只能被取走一次（Qoder `pendingGoalKickoff` 在 flush 里清零）。
+    /// **为什么这条留在这里而不是并进 `goal`**：序号单调与「别的会话不受影响」两条判据
+    /// 在别处没有任何在场者（`goal` 侧的端到端用例只走同一个会话）。其余槽语义
+    /// （快照覆盖/清除、挂起续跑与建出 run 的一次性取走）已并到
+    /// `goal::state::tests::类型表往返` —— 那边走的是生产封装，判据相同而在真实路径上，
+    /// 这里再写一遍就是同一份语义两处守护、改一处漏一处。
     ///
-    /// 反向对照：把 `take_kickoff` 的 `remove` 改成 `get().cloned()` → 第二次仍取得到，红。
-    #[test]
-    fn 挂起的续跑只能取走一次() {
-        let slot = GoalSlot::new();
-        slot.set_kickoff("s1", Arc::new(1u8));
-        assert!(slot.take_kickoff("s1").is_some());
-        assert!(slot.take_kickoff("s1").is_none());
-    }
-
-    /// 一次请求结束时只清本轮起点，`is_turn_running` 随之回落；序号单调递增。
-    ///
-    /// 反向对照：`end_turn` 不清 `active_turn` → 第二条断言红。
+    /// 反向对照：`end_turn` 不清 `active_turn` → 第二条断言红；把 `begin_turn` 的
+    /// `*seq += 1` 改成 `*seq += 2` → 序号断言红；把 `is_turn_running` 换成不按会话过滤的
+    /// 判据（恒返回 `!active_turn.is_empty()`）→ 最后一条「别会话互不影响」红。
     #[test]
     fn 请求结束清本轮起点且序号单调() {
         let slot = GoalSlot::new();
@@ -201,14 +184,5 @@ mod tests {
         assert_eq!(n2, n1 + 1);
         // 别的会话互不影响。
         assert!(!slot.is_turn_running("s2"));
-    }
-
-    /// 建出的 run id 一次性取走（命令回执只该回 202 一次）。
-    #[test]
-    fn 建出的run只能取走一次() {
-        let slot = GoalSlot::new();
-        slot.set_started_run("s1", "run-1");
-        assert_eq!(slot.take_started_run("s1").as_deref(), Some("run-1"));
-        assert!(slot.take_started_run("s1").is_none());
     }
 }

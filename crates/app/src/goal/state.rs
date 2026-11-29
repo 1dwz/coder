@@ -80,11 +80,27 @@ mod tests {
     /// 写入的载荷读回来必须还是同一个值（类型表接错时读到 `None`，而不是静默变成别的）。
     ///
     /// 反向对照：把 `take_kickoff` 的 downcast 改成 `GoalAtStart` → 第一条断言红。
+    ///
+    /// 「一次性取走」与「清除后读不到」这两条判据**只在这里**断言（原先另有一份在
+    /// `crate::session_slot::tests`，与这里判据相同而走的是生产封装之外的直接调用路径，
+    /// 属于同一语义两处守护）。改坏 `GoalSlot::take_kickoff` / `clear_goal_at_start` 的
+    /// `remove` → 对应断言立刻红。
     #[test]
     fn 类型表往返() {
         let slot = GoalSlot::new();
-        set_kickoff(&slot, "s1", Kickoff::Resume);
+        assert!(
+            set_kickoff(&slot, "s1", Kickoff::Resume),
+            "首次登记是「此前没有」"
+        );
         assert_eq!(take_kickoff(&slot, "s1"), Some(Kickoff::Resume));
+        assert_eq!(take_kickoff(&slot, "s1"), None, "挂起位只能被取走一次");
+        // 覆盖写入：同会话再登记一次，返回「此前已有」（调用方可据此区分新登记与重复登记）。
+        assert!(set_kickoff(&slot, "s1", Kickoff::Goal));
+        assert!(
+            !set_kickoff(&slot, "s1", Kickoff::Goal),
+            "重复登记不是新登记"
+        );
+        assert_eq!(take_kickoff(&slot, "s1"), Some(Kickoff::Goal));
 
         note_goal_at_start(
             &slot,
@@ -106,5 +122,13 @@ mod tests {
             Some("run-1")
         );
         assert!(take_started_run(&slot, "s1").is_none(), "一次性");
+
+        // 收尾用毕即清：下一条请求重新取时必须读不到（Qoder `qEo` 每请求取一次）。
+        // 生产里由 `goal::engine` 的收尾段直接调这个方法（没有薄封装），此处即真实调用路径。
+        slot.clear_goal_at_start("s1");
+        assert!(
+            goal_at_start(&slot, "s1").is_none(),
+            "清除后不得再读出旧快照"
+        );
     }
 }
