@@ -18,10 +18,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/agents", get(agents::list_agents))
         .route("/api/agents/select", post(agents::select_agent))
         .route("/api/agents/:id/body", get(agents::agent_body))
-        .route(
-            "/api/sessions/:id",
-            get(get_session_dto).delete(delete_session),
-        )
+        // 单会话读：**只有 DELETE**。`GET /api/sessions/:id` 已删除——它曾是给
+        // 「当前会话是否还在列表里」做的探针，而列表 DTO 与它同形，前端从列表就能
+        // 回答同一个问题（`routeCoverage` 会把「后端有、前端零调用点」判红）。
+        .route("/api/sessions/:id", delete(delete_session))
         .route("/api/sessions/:id/model", post(set_session_model))
         .route("/api/sessions/:id/rename", post(rename_session))
         // 指令优化（输入区按钮）：一次调用改写草稿并回填，不建 run、不写消息。
@@ -133,6 +133,9 @@ pub fn router() -> Router<SharedState> {
         .route("/api/rules", get(list_rules))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
+        // 单目录浏览：**保留但不接前端**——`routeCoverage.test.mjs` 的 EXEMPT 里有一条
+        // 写明了理由（当前 UI 只用系统对话框选择工作区）。删它会同时删掉白名单那一条；
+        // 接它则等于给一个「文档说能用、界面里找不到」的端点补入口，两件事都不该顺手做。
         .route("/api/dirs", get(list_dirs))
         .route("/api/paste", post(save_paste))
 }

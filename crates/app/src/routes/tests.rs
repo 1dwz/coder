@@ -1513,59 +1513,47 @@ async fn 会话探针把存在不存在与库故障分成三种答案() {
     let (state, dir) = crate::test_support::state("session-probe");
     let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
 
-    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let resp = get_session_dto(State(state.clone()), AxumPath("no-such".to_string())).await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // 列表里有它 = 存在；列表里没有它 = 不存在；读库失败 = 500。
+    //
+    // 判据走列表而**不是**单会话端点：`GET /api/sessions/:id` 已删除（前端零调用点），
+    // 「当前会话还在不在」这个问题由列表 DTO 回答——它与被删端点同形，且是前端
+    // 本来就在轮询的那一份数据。
+    let rows = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let rows = crate::test_support::json_body(rows).await;
+    assert!(
+        rows.as_array().unwrap().iter().any(|r| r["id"] == serde_json::json!(sid)),
+        "新建的会话必须出现在列表里"
+    );
 
     {
         let conn = state.db.lock().unwrap();
         conn.execute_batch("DROP TABLE sessions;").unwrap();
     }
-    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
+    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
     assert_eq!(
         resp.status(),
         StatusCode::INTERNAL_SERVER_ERROR,
-        "DB 故障不得伪装成「会话已被删除」"
+        "DB 故障不得伪装成「一个会话都没有」"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 会话的两个端点必须有**同一套字段**：单会话与列表都得带 `model`。
+/// 列表 DTO 必须带 `model`（会话级模型），且与 `session_dto` 是同一份实现。
 ///
 /// # 为何值得一条用例（实施时真的踩到）
 ///
-/// 旧实现只有 `list_sessions` 带 `model`（它自己拼 json），而单会话走 `session_dto()`——
-/// 那里没有这个字段。于是同一个会话在 `GET /api/sessions/:id` 上读到的 `model` 是
-/// **undefined**，在 `GET /api/sessions` 上是真实值，两边都不报错。
-/// 真实症状：顶栏模型选择器的探针拿单会话接口当判据，得出「切换没落到后端」的假结论。
+/// 旧实现只有 `list_sessions` 带 `model`（它自己拼 json），而单会话端点走
+/// `session_dto()`——那里没有这个字段。于是同一个会话在两个端点上读到两个值，
+/// 两边都不报错。现在单会话端点已删除，判据改成「列表必须带、且与 `session_dto` 同源」。
 ///
-/// 反向对照：把 `get_session_dto` 里的 `crate::session_models::get(...)` 改成 `None`，
-/// 本用例红。
+/// 反向对照：把 `list_sessions` 里的 `"model": model,` 删掉 → 本用例红。
 #[tokio::test]
-async fn 单会话与列表的dto字段必须一致含会话模型() {
+async fn 列表dto必须带会话模型且与session_dto同源() {
     let (state, dir) = crate::test_support::state("session-dto-model");
     let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
 
-    // 未指定时：两个端点都必须**有这个字段**（值为 null），而不是整个键消失。
-    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = crate::test_support::json_body(resp).await;
-    assert!(
-        body.get("model").is_some(),
-        "单会话 DTO 必须带 model 字段（可以为 null，但不能整键缺失）: {body}"
-    );
-    assert!(body["model"].is_null());
-
-    // 指定后：单会话必须回显出这个名字。
-    crate::session_models::set(&state.db, &sid, "GLM-5.3").unwrap();
-    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
-    let body = crate::test_support::json_body(resp).await;
-    assert_eq!(body["model"], "GLM-5.3", "单会话 DTO 必须回显会话级模型");
-
-    // 列表里的同一字段必须一致（两处同源，不得各拼一份）。
+    // 未指定时：字段必须**存在**（值为 null），而不是整个键消失。
     let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
     let rows = crate::test_support::json_body(resp).await;
     let row = rows
@@ -1573,11 +1561,36 @@ async fn 单会话与列表的dto字段必须一致含会话模型() {
         .unwrap()
         .iter()
         .find(|r| r["id"] == serde_json::json!(sid))
-        .expect("列表里必须有这个会话");
-    assert_eq!(
-        row["model"], body["model"],
-        "单会话与列表的 model 必须一致（同一个会话不能两个端点算出两个值）"
+        .expect("列表里必须有这个会话")
+        .clone();
+    assert!(
+        row.get("model").is_some(),
+        "列表 DTO 必须带 model 字段（可以为 null，但不能整键缺失）: {row}"
     );
+    assert!(row["model"].is_null());
+
+    // 指定后：列表必须回显出这个名字。
+    crate::session_models::set(&state.db, &sid, "GLM-5.3").unwrap();
+    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let rows = crate::test_support::json_body(resp).await;
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == serde_json::json!(sid))
+        .expect("列表里必须有这个会话")
+        .clone();
+    assert_eq!(row["model"], "GLM-5.3", "列表 DTO 必须回显会话级模型");
+
+    // 与 `session_dto` 逐字段同源（同一个会话不能两个入口算出两个值）。
+    let s = state.db.get_session(&sid).unwrap().expect("会话应存在");
+    let dto = session_dto(&s, crate::workspaces::dir_exists(&s.cwd), Some("GLM-5.3"));
+    assert_eq!(
+        row["model"], dto["model"],
+        "列表与 `session_dto` 的 model 必须一致"
+    );
+    assert_eq!(row["cwd_exists"], dto["cwd_exists"]);
+    assert_eq!(row["title"], dto["title"]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

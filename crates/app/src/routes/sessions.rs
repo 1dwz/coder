@@ -94,35 +94,6 @@ pub(in crate::routes) async fn list_sessions(
     }
 }
 
-/// 单会话的读取 / **存在性探针**（`GET /api/sessions/:id`）。
-///
-/// 存在的理由：前端轮询到「当前打开的会话不在列表里」时，需要区分三种情况
-/// ——「它在别处被删了」「它刚创建还没来得及进这一轮列表」「它在 500 行上限之外」。
-/// 光靠列表回答不了，必须有逐个问的能力。
-///
-/// 状态码严格分流（同本模块其它会话端点）：不存在 **404**、DB 故障 **500**。
-/// 把 500 塌成 404 会让前端在「后端失联」时误判成「会话被删」，然后清掉用户正在看的视图。
-///
-/// 载荷与列表行**同形**（含 `cwd_exists`）：前端在这条路径上也会复用它来刷新当前会话，
-/// 两处字段不一致会让界面在刷新前后显示不同的只读状态。
-pub(in crate::routes) async fn get_session_dto(
-    State(state): State<SharedState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    match state.db.get_session(&id) {
-        Ok(Some(s)) => {
-            let exists = crate::workspaces::dir_exists(&s.cwd);
-            // 会话级模型：与**列表接口同一个 DTO**（`list_sessions` 也走这里）。
-            // 旧实现只有列表带 `model`，单会话不带——同一个会话在两个端点上形状不同，
-            // 任何「先查单会话再显示模型」的消费者（含本次顶栏选择器的探针）都会
-            // 读到空值，且 N 无报错。
-            let model = crate::session_models::get(&state.db, &s.id);
-            Json(session_dto(&s, exists, model.as_deref())).into_response()
-        }
-        Ok(None) => session_not_found(),
-        Err(e) => server_err(e),
-    }
-}
 /// 会话 DTO：`Session` 的全部字段 + **工作区目录是否仍在** + 会话级模型。
 ///
 /// 为什么把「目录还在不在」放在会话 DTO 里：工作区目录被删除后该会话的写类工具与命令执行

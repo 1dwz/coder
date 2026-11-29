@@ -17,7 +17,6 @@ export type { CommandRow } from '@/api/client'
 export const queryKeys = {
   health: ['health'] as const,
   sessions: ['sessions'] as const,
-  session: (id: string) => ['session', id] as const,
   messages: (id: string) => ['messages', id] as const,
   runStatus: (id: string) => ['run', id] as const,
   /**

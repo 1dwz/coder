@@ -229,8 +229,6 @@ export const api = {
   sessions: (signal?: AbortSignal) =>
     request<SessionRow[]>('/api/sessions', { signal }),
 
-  session: (id: string, signal?: AbortSignal) => request<SessionRow>(`/api/sessions/${id}`, { signal }),
-
   /**
    * 取会话消息。`includeSuperseded` **默认为 false**（只看可见上下文）。
    *
@@ -368,13 +366,6 @@ export const api = {
       body: { session_id: sessionId, content },
       // 一次最多 5 MiB 正文：默认 20s 在慢盘 / UNC 工作区上会把正常写入误报为网络故障。
       timeoutMs: 60_000,
-    }),
-
-  /** 目录浏览（用于「浏览目录…」之外的纯前端树；当前 UI 只用系统对话框）。 */
-  dirs: (path: string, signal?: AbortSignal) =>
-    request<{ path: string; dirs: string[]; parent?: string | null }>('/api/dirs', {
-      signal,
-      query: { path },
     }),
 
   /**

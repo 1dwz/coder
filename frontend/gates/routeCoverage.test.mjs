@@ -233,6 +233,10 @@ const EXEMPT = new Map([
   ['DELETE /api/tools', '同上'],
   // 活跃任务探针：与 `GET /api/sessions` 的 `active_run` 字段同源，前端不需要单独问
   ['GET /api/sessions/:p/active-run', '与 `GET /api/sessions` 的 `active_run` 字段同源，前端不必单独问'],
+  // 单目录浏览：当前 UI 的工作区选择走系统对话框（`POST /api/pick-workspace`），
+  // 网页内置选择器没有接上。端点本身是完整的（含盘符枚举与父目录），接前端是一件事、
+  // 删端点是一件事，两件都不该顺手做——`/api/dirs` 是 `docs/CONFIGURATION.md` 里点名的端点。
+  ['GET /api/dirs', '当前 UI 用系统对话框选工作区；网页内置选择器未接线'],
 ])
 
 t('后端路由解析得到足量结果（解析失配必须 FAIL，不许零次迭代全绿）', () => {
