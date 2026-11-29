@@ -20,7 +20,7 @@
 
 - 想知道**能配什么、怎么配** → [`CONFIGURATION.md`](./CONFIGURATION.md)（唯一入口，按 § 分主题）
 - 想知道**代码怎么分层、一次任务怎么跑完、该往哪改** → [`DESIGN-architecture.md`](./DESIGN-architecture.md)（**改代码前先读这篇**）
-- 想改**主 agent 的 system / 内置 Worker 身份** → `CONFIGURATION.md` §2.9 + [`DESIGN-system-instruction.md`](./DESIGN-system-instruction.md)
+- 想改**主 agent 的 system / 内置 Default 身份** → `CONFIGURATION.md` §2.9 + [`DESIGN-system-instruction.md`](./DESIGN-system-instruction.md)
 - 想知道**命令机制（`/命令名` / `use_command`）** → `CONFIGURATION.md` §5.5 + [`DESIGN-commands.md`](./DESIGN-commands.md)
 - 想知道**持久目标 `/goal`** → `CONFIGURATION.md` §2.15 + [`DESIGN-goal.md`](./DESIGN-goal.md)
   （复刻依据与原文：[`DESIGN-goal-qoder.md`](./DESIGN-goal-qoder.md)）
@@ -36,7 +36,7 @@
 | 文件 | 讲什么 | 定位 |
 | --- | --- | --- |
 | `DESIGN-architecture.md` | **架构总览**：分层与职责边界、一次任务从提交到收尾的完整链路、事件契约、启动与四个常驻任务、扩展点落点表、三条不变式 | 现状描述 |
-| `DESIGN-system-instruction.md` | 系统指令架构：三类内容的放置判据（常驻身份 + 内置规则纪律 + env / 项目覆盖只换身份 / 按需技能）、身份正文 `prompt_builtin/worker.md`、模板与变量、Worker 来源优先级、预览端点 | 现状描述 |
+| `DESIGN-system-instruction.md` | 系统指令架构：三类内容的放置判据（常驻身份 + 内置规则纪律 + env / 项目覆盖只换身份 / 按需技能）、身份正文 `prompt_builtin/Default.md`、模板与变量、内置 Default（id `worker`）来源优先级、预览端点 | 现状描述 |
 | `DESIGN-commands.md` | 命令机制：为什么与技能分开、`when` 触发条件、人机双入口共用一份定义、同名时技能优先、`external` 闸门 | 现状描述 |
 | `DESIGN-goal.md` | 持久目标：目标是服务端事实、Stop hook 驱动续跑、停止=暂停、轮次/预算记账口径、三个模型工具与用户命令共用状态机、边界 | 现状描述 |
 | `DESIGN-goal-qoder.md` | Qoder CN Goal 系统的逆向记录（复刻依据）：七份提示原文、`nRo` Stop hook 分支表与 `zme` 字段、`/goal` 命令回执原文、阈值与接口清单、待验证项、与 Coder 的差异 | 设计依据 |

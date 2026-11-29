@@ -70,7 +70,7 @@ pub(super) async fn main_prompt(
         &touched,
     )
     .await;
-    // 角色来源：`.coder/system.md` / `.pi/system.md`、会话角色，或内置 Worker。
+    // 角色来源：`.coder/system.md` / `.pi/system.md`、会话角色，或内置 Default。
     let role_source = crate::identity::role_source(
         &state.db,
         &cwd,

@@ -1,4 +1,4 @@
-//! `identity` 的身份来源：工作区覆盖、会话角色与内置 Worker。
+//! `identity` 的身份来源：工作区覆盖、会话角色与内置 Default。
 
 use super::*;
 

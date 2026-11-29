@@ -125,7 +125,7 @@ fn 骨架标签集合固定() {
 ///
 /// 2026-11-20：`<instructions>` 与 `DEFAULT_INSTRUCTIONS` 已整段删除，身份段现在是
 /// 内置正文的唯一一份。本用例因此只守一条真事：**身份里不得出现 `【…】` 段头引用**——
-/// 内置 Worker 正文就是 `DEFAULT_ROLE`；它不承载段头引用。
+/// 内置 Default 正文就是 `DEFAULT_ROLE`；它不承载段头引用。
 ///
 /// 反向对照（已实测）：往 `DEFAULT_ROLE` 末尾拼一句 `See 【Answer Directly】.`，本用例即红。
 #[test]
@@ -168,28 +168,31 @@ fn 契约引用的载体与仓库实况一致() {
     }
 }
 
-/// 身份正文的位置与归属：`worker.md` 是整份移植的正文，`DEFAULT_ROLE` 只加一段 Coder 开篇。
+/// 身份正文的位置与归属：`Default.md` 是整份移植的正文，`DEFAULT_ROLE` 只加一段 Coder 开篇。
+///
+/// 文件名跟着内置显示名走（2026-11 显示名由 Worker 改为 Default），只改文件名与引用，
+/// 正文一个字没动——身份正文换名字不该换人格。
 ///
 /// 这一组的目的是让「身份换掉 = 执行纪律也换掉」这件事在改动时立刻可见：
 /// 移植来源是另一套 agent 的系统提示词（Pi `APPEND_SYSTEM.md`），残留它的名字、
 /// 段头记号 `【…】` 或反斜杠路径，都会让模型去读本机不存在的东西。
 ///
-/// 反向对照（已实测）：把 `worker.md` 里任何一处 `Coder` 改回 `Pi` → 第一条红；
+/// 反向对照（已实测）：把 `Default.md` 里任何一处 `Coder` 改回 `Pi` → 第一条红；
 /// 把 `## Role Anchoring` 改成 `【Role Anchoring】` → 第二条红（`身份段不含段头引用` 也会红）。
 #[test]
-fn 身份正文来自移植后的worker且无上游残留() {
-    let body = include_str!("worker.md");
+fn 身份正文来自移植后的Default且无上游残留() {
+    let body = include_str!("Default.md");
     for bad in ["Pi", "【", "】", "\\"] {
         assert!(
             !body.contains(bad),
-            "worker.md 里残留了 `{bad}`——身份正文必须只说本机的 Coder"
+            "Default.md 里残留了 `{bad}`——身份正文必须只说本机的 Coder"
         );
     }
-    // 顶层标题由 `DEFAULT_ROLE` 的开篇提供。`worker.md` 再自带一个 `# Coder`，
+    // 顶层标题由 `DEFAULT_ROLE` 的开篇提供。`Default.md` 再自带一个 `# Coder`，
     // 渲染后 `<role>` 里就是两个同名标题——实测读起来像两段身份。
     assert!(
         !body.trim_start().starts_with('#'),
-        "worker.md 不得自带 `#` 标题：顶层标题是 `DEFAULT_ROLE` 的开篇"
+        "Default.md 不得自带 `#` 标题：顶层标题是 `DEFAULT_ROLE` 的开篇"
     );
     assert!(
         DEFAULT_ROLE.starts_with("# Coder\n\n"),
@@ -197,7 +200,7 @@ fn 身份正文来自移植后的worker且无上游残留() {
     );
     assert!(
         DEFAULT_ROLE.ends_with(body),
-        "DEFAULT_ROLE 必须整份包含 worker.md，而不是另写一份"
+        "DEFAULT_ROLE 必须整份包含 Default.md，而不是另写一份"
     );
     assert_eq!(
         DEFAULT_ROLE.matches("\n# Coder\n").count(),

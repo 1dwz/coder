@@ -1,7 +1,7 @@
 //! 内置提示词与内置正文（代码常量 + 代码内的 `include_str!` 资源）。
 //!
 //! 内容归属与硬红线见 `.coder/rules/系统指令构建.md`；装配唯一实现是
-//! [`crate::prompt_render`]。本文件只放常量：内置 Worker 身份 [`DEFAULT_ROLE`]
+//! [`crate::prompt_render`]。本文件只放常量：内置 Default 身份 [`DEFAULT_ROLE`]
 //! 与把各变量编排成 system 的 `SYSTEM_TEMPLATE`。
 //!
 //! **行为条款住在规则层**：`<instructions>` 标签与 `DEFAULT_INSTRUCTIONS` 常量已删除；
@@ -9,9 +9,9 @@
 //! 本文件的 [`DEFAULT_ROLE`] 只承载身份本身——项目可用 `.coder/system.md` 整份替换它，
 //! 但规则 / 记忆 / 能力清单 / 环境照常注入，所以别把行为要求写回这里。
 
-/// 内置 Worker 身份：没有项目级 `.coder/system.md` 覆盖时，主 agent 的唯一身份。
+/// 内置 Default 身份：没有项目级 `.coder/system.md` 覆盖时，主 agent 的唯一身份。
 ///
-/// 正文住 `prompt_builtin/worker.md`（纯 Markdown，整份移植自 Pi `APPEND_SYSTEM.md`）；
+/// 正文住 `prompt_builtin/Default.md`（纯 Markdown，整份移植自 Pi `APPEND_SYSTEM.md`）；
 /// 这里只加一个短的 Coder 开篇，让「你是 Coder」有一个确定的落点。
 ///
 /// **行为条款不写在这里**：项目一份 `.coder/system.md` 就能整份换掉它，所以需要每轮生效的
@@ -21,7 +21,7 @@ pub const DEFAULT_ROLE: &str = concat!(
     "# Coder\n\n",
     "你是 Coder，本机由操作者直接授权的编码代理。执行纪律、安全边界与交付要求由内置规则下发；",
     "仓库里的 `AGENTS.md` / `.coder/rules/` 与内置规则是行为约束，冲突时更具体的规则优先。\n\n",
-    include_str!("prompt_builtin/worker.md"),
+    include_str!("prompt_builtin/Default.md"),
 );
 
 // 宿主自带的说明文档不再是「另一套机制」：它们是普通规则，源在

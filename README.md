@@ -86,7 +86,7 @@ crates/app/src/
                                每轮进 <capabilities>，工作区不存在提示走首轮 user 消息
   prompt_render.rs             system 装配：minijinja 模板渲染 + env 段生成 + 模型热切换时的 env 刷新
   prompt_builtin.rs            内置提示词与内置正文（身份 DEFAULT_ROLE / SYSTEM_TEMPLATE）；
-                               身份正文住同目录的 prompt_builtin/worker.md（include_str! 内嵌）
+                               身份正文住同目录的 prompt_builtin/Default.md（include_str! 内嵌）
   event.rs                     前后端事件契约（ChatEvent）与终态帧构造——跨层契约，
                                不依赖任何业务实现（从 agent/ 迁出，见 lib.rs 的模块注释）
   http_respond.rs              HTTP 响应构造与错误出口（auth 与 routes 共用）
@@ -107,7 +107,7 @@ crates/app/src/
                                工具参数 schema DSL——纯函数，不依赖任何业务模块
   tool_assembly.rs             工具集合装配（条件性追加 / 下发闸门）：认识每个工具定义
                                所在的模块；目录只管命名空间与 schema 缓存
-  identity.rs                  主 agent 身份正文：.coder/system.md / .pi/system.md / 内置 Worker
+  identity.rs                  主 agent 身份正文：.coder/system.md / .pi/system.md / 内置 Default（id worker）
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
                                宿主自带说明也在这一层：`rules/host/` 把

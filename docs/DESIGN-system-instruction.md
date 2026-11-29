@@ -13,8 +13,8 @@
 
 ```
                  ┌─ 常驻（每轮都发）─────────────────────────────┐
-   identity.rs   │ 身份正文：项目覆盖 > 会话角色 > 内置 Worker          │
-                 │   内置 = Coder 开篇 + prompt_builtin/worker.md      │
+   identity.rs   │ 身份正文：项目覆盖 > 会话角色 > 内置 Default         │
+                 │   内置 = Coder 开篇 + prompt_builtin/Default.md     │
                  │   角色 = <数据目录>/Agents/<id>.md（按会话绑定）     │
                  └───────────────────────────────────────┘
    rules.rs   ─── AGENTS.md + .coder/rules/ + <数据目录>/rules/（宿主 coder-* 与用户全局，按四档判定）
@@ -68,7 +68,7 @@
 
 | 变量 | 来源 | 可否被项目覆盖 |
 |---|---|---|
-| `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Worker），或工作区文件 | **可以**（见 §7.2） |
+| `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Default，id 仍是 `worker`），或工作区文件 | **可以**（见 §7.2） |
 | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则 | 通过写文件 |
 | `memory` | 记忆库介绍行（取 frontmatter 的 `description`） | 通过写文件 |
 | `capabilities` | 技能清单 + 可按需加载的 MCP server 清单 | 通过写文件 |
@@ -96,10 +96,10 @@ system 每分钟变化一次，击穿上游 KV cache 前缀复用。模型事实
 
 ## 5. 内置正文的载体
 
-只剩一份常量，住 `crates/app/src/prompt_builtin.rs`；它的正文经 `include_str!` 取自同目录的 `worker.md`：
+只剩一份常量，住 `crates/app/src/prompt_builtin.rs`；它的正文经 `include_str!` 取自同目录的 `Default.md`：
 
 ```text
-prompt_builtin/worker.md   身份正文（人格 / 角色锚定 / 防注入 / 连续性 / 交付形态）
+prompt_builtin/Default.md   身份正文（人格 / 角色锚定 / 防注入 / 连续性 / 交付形态）
 DEFAULT_ROLE               一段 Coder 开篇 + 上面那份正文
 SYSTEM_TEMPLATE            装配模板（五个标签）
 ```
@@ -107,7 +107,7 @@ SYSTEM_TEMPLATE            装配模板（五个标签）
 **身份正文于 2026-11-29 整份替换**：操作者要求把 Pi 的 `APPEND_SYSTEM.md` 移植为 Coder 的
 默认系统指令。移植时按「会误用才常驻」的判据做了拆分——任务承诺 / 自检闸、动作边界与
 可反驳半径、证据与止损、工具获取与业务链复现、记忆沉淀与技能提炼这五段操作性条款改成
-宿主规则（见 §7.4），`worker.md` 只留人格与怎么说话。这样项目写一份 `.coder/system.md`
+宿主规则（见 §7.4），`Default.md` 只留人格与怎么说话。这样项目写一份 `.coder/system.md`
 换掉身份时，执行纪律不会跟着一起消失。
 
 **`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除**（连同 `<instructions>` 标签），
@@ -224,16 +224,17 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 档位与身份来源叠在一起时行为不可复现。因此档位轴整份删除（见 §9），承载「原版整份指令」的
 `Models/原版/system.md` 也随 `Models/` 目录一起删除。
 
-### 7.2 Worker 身份来源（`identity::load`，命中即停）
+### 7.2 内置 Default 身份来源（`identity::load`，命中即停）
 
 1. `<cwd>/.coder/system.md`
 2. `<cwd>/.pi/system.md`
 3. 会话绑定角色（`<数据目录>/Agents/<id>.md`；未绑定时取全局默认 `agent_role`）
-4. 内置 Worker（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/worker.md`）
+4. 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；
+   显示名是 `roles::DEFAULT_NAME`，id 仍是 `worker`）
 
 工作区文件赢，因为它更具体（「这个仓库里我就该怎么干活」）。它赢的时候**只贡献 `role`**；
 技能只来自工作区 / `.pi` / 全局三层，不再有角色专属技能层。
-内置 Worker 是「人格 + 怎么说话」；操作性纪律住在宿主规则里，所以项目覆盖 `role` 不会把
+内置 Default 是「人格 + 怎么说话」；操作性纪律住在宿主规则里，所以项目覆盖 `role` 不会把
 它们一起换掉（见 §5、§7.4）。
 
 **角色的边界**：角色只换 `role` 的正文，不派生执行模式、不带工具白名单、不创建成员会话。
@@ -250,7 +251,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 实现落点：`identity.rs`（按优先级读取身份正文与来源）、`roles.rs`（装载 `Agents/*.md`）、
 `session_roles.rs`（会话绑定与锁定）、`agent/system_assembly.rs`（变量取值与追加段）、
-`prompt_builtin::DEFAULT_ROLE`（内置 Worker 正文）。
+`prompt_builtin::DEFAULT_ROLE`（内置 Default 正文）。
 用户视角的语义见 `docs/CONFIGURATION.md` §2.9。
 
 ### 7.4 注入规则（`crates/common/build-in-rules/`）
@@ -276,7 +277,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 | 内容 | 住哪 |
 |---|---|
-| 身份 | `prompt_builtin::DEFAULT_ROLE`（`worker.md` 正文；可被 `.coder/system.md` / `.pi/system.md` 替换） |
+| 身份 | `prompt_builtin::DEFAULT_ROLE`（`Default.md` 正文；可被 `.coder/system.md` / `.pi/system.md` 替换） |
 | 行为纪律（所有工作区） | `crates/common/build-in-rules/coder-*.md`（按档位进 `<rules>`；`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 删除） |
 | 行为纪律（本项目） | `AGENTS.md` + `.coder/rules/` |
 | 规则与记忆怎么工作 | `crates/common/build-in-rules/coder-rules-architecture.md` 等宿主规则（按需 `read_file`） |

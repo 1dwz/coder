@@ -88,7 +88,7 @@ pub(super) async fn render_system(
     let memory_root = crate::memory::root_dir(&memory_items);
     let capabilities = capabilities_text(cwd, state, session, role_src).await;
     // 角色正文可能是用户写的模板片段（`.coder/system.md` 的 `{{ env }}`）；
-    // 内置 Worker 是常量、不含模板语法，
+    // 内置 Default 是常量、不含模板语法，
     // 走同一个入口不会改变结果。
     let scope = crate::prompt_render::SystemVars::with_builtins(role_src, &rules, &memory, &env);
     let role = crate::prompt_render::render_fragment(role_src, &scope);

@@ -58,7 +58,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 交付门禁 | `verification.rs`（+ `db/run_execs/`） | **改了文件就必须真跑过**：成功的 `run_command` / `run_background` 落 `run_execs`，`finish_task` 在解析参数前据此判一次（只认本 run）；`status=blocked` 放行，读不出读数时降级放行并告警 | 不解析结论文本、不猜意图：只回答「跑没跑过」，不问「跑通了没有」（后者由模型在 `checks` 块里按真实结果陈述） |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。身份优先级：`.coder/system.md` > `.pi/system.md` > 会话角色（`Agents/*.md`）> 内置 Worker；`.coder/append_system.md` 追加在末尾 |
+| 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。身份优先级：`.coder/system.md` > `.pi/system.md` > 会话角色（`Agents/*.md`）> 内置 Default；`.coder/append_system.md` 追加在末尾 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |

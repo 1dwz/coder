@@ -381,7 +381,7 @@ curl http://127.0.0.1:7610/api/settings
 
 ```
 system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**五个标签**装配而成
-├─ <role>          内置 DEFAULT_ROLE（身份，正文住 prompt_builtin/worker.md）；可被
+├─ <role>          内置 DEFAULT_ROLE（身份，正文住 prompt_builtin/Default.md）；可被
 │                  .coder/system.md（优先）或 .pi/system.md 替换（**只换这一段**）
 ├─ <rules>         AGENTS.md（全文）+ 宿主自带规则 + 全局规则 + 工作区规则里
 │                  `alwaysApply: true` 与命中 `globs` 的正文（其余只列介绍行）
@@ -424,12 +424,12 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 #### 1.4.1 内置系统指令（代码常量）
 
 内置正文是 `crates/app/src/prompt_builtin.rs` 里的**常量**；身份正文经 `include_str!` 取自同目录的
-`prompt_builtin/worker.md`（2026-11-29 整份移植 Pi 指令），不落盘副本、不参与规则层叠：
+`prompt_builtin/Default.md`（2026-11-29 整份移植 Pi 指令），不落盘副本、不参与规则层叠：
 
 | 常量 | 用途 |
 | --- | --- |
-| `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `worker.md`（项目可只替换这一段） |
-| `prompt_builtin/worker.md` | 身份正文（人格 / 角色锚定 / 防注入 / 连续性 / 交付形态） |
+| `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `Default.md`（项目可只替换这一段） |
+| `prompt_builtin/Default.md` | 身份正文（人格 / 角色锚定 / 防注入 / 连续性 / 交付形态） |
 | `crates/common/build-in-rules/coder-*.md` | 注入规则（行为条款 + 本机真实边界）。八份 `alwaysApply: true` 每轮整段注入；其余按 `description` 只列介绍行 |
 | `SYSTEM_TEMPLATE` | 把五个标签装配成 system 的 minijinja 模板 |
 
@@ -452,13 +452,13 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 > 一份正文不在提示词里、靠启动时落盘到 `<数据目录>/builtin-rules/` 供模型按路径读取。
 > 该目录与整套落盘/覆盖机制已删除（旧副本由启动时的 `paths::purge_legacy_builtin_rules` 清掉）。
 
-- **改文案 = 改常量**：`cargo` 跟踪 `prompt_builtin.rs` 与 `worker.md`（`include_str!`），改动自动触发重编，
+- **改文案 = 改常量**：`cargo` 跟踪 `prompt_builtin.rs` 与 `Default.md`（`include_str!`），改动自动触发重编，
   不存在「改了 md 忘了重建」；但**没重新构建部署就等于没改**（用户在跑旧二进制）。
 - **工具专属规则下沉到工具 `description`**：`todo_write` / `finish_task` /
   `run_command` 等的专属纪律写在各自 `ToolDef.description`（随请求 `tools` 字段原生下发）。
 - 契约由测试守（`prompt_builtin::tests` / `prompt_render::tests`）：内置正文**非空、无反斜杠、
   无时间词**；模板必须引用全部内置变量（漏一个 = 那段正文写了却不下发）；模板写坏时退回固定拼接；
-  空变量不留空行；身份段不得出现 `【…】` 段头引用；`worker.md` 不得残留上游名字 `Pi`；
+  空变量不留空行；身份段不得出现 `【…】` 段头引用；`Default.md` 不得残留上游名字 `Pi`；
   拆出去的五份规则必须真的编译进宿主内嵌清单且档位不变；
   载体说明里不得出现本仓不存在的名字（`.Pi/memory` / `INDEX.md`）。
   跨载体重复由 `frontend/gates/instructionDedup.test.mjs` 守（汉字连续重合 >16 字、英文连续词串
@@ -920,7 +920,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    | 1 | 工作区 `.coder/system.md` | `.coder/system.md` |
    | 2 | 工作区 `.pi/system.md` | `.pi/system.md` |
    | 3 | 会话绑定的角色（`<数据目录>/Agents/<id>.md`，按会话锁定） | `角色 <id>` |
-   | 4 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/worker.md`；显示名是 `roles::DEFAULT_NAME`，id 仍是 `worker`） | `内置 Default` |
+   | 4 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；显示名是 `roles::DEFAULT_NAME`，id 仍是 `worker`） | `内置 Default` |
 
    **项目文件压过内置正文**：工作区那份更具体，它存在时只替换 `role`，规则 / 记忆 / 能力清单 / 环境照常注入。
    内置身份只含人格与说话方式；任务承诺、动作边界、证据止损、工具获取、记忆沉淀这些纪律住宿主规则，
@@ -1753,6 +1753,12 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
   （旧文案写「调用 finish_task 交付结论」，等于要求它重新产出）。
   两句都是**软约束**（模型可以不听），机械判据只到「两处都写着」：
   `crates/app/src/tools/desc_tests.rs` 的「交付不得在正文与结论块里各写一遍」。
+- **进度汇报不是交付**：模型写到「已完成 A，还剩 B，要不要继续？」就停时，收尾追问只拉回一次
+  （`agent/round_support.rs::FINISH_NUDGE_HINT`），拉不回来那段正文就是最终结果——所以「一次做完」
+  必须落在模型侧：`coder-task-commitment.md` 的「进度不是交付」与追问文案点名同一批句式，
+  并把「允许停下来问人」收窄到不可逆删除 / 凭据 / 对外发布三件事；`coder-delivery.md` 同时把
+  `partial` 限死为「被外部挡住」，「还剩几步」不算。两处同在场由 `crates/app/src/tools/desc_tests.rs`
+  的「进度汇报不得当交付」守着（反向对照：删掉任一侧的标记即红）。
 - 成功的 `finish_task` 不再渲染工具行（结论就是那张卡）；**失败/未收尾**的调用照常渲染成
   普通工具行，让用户看见它没成功。判据是结果里的 `ok:true` **且** `finished:true`，
   与后端 `agent::last_finish_result` 同口径。

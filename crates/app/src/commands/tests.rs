@@ -117,9 +117,9 @@ fn 清单段必须带触发条件与两条入口() {
 fn 注入判据看模式指令() {
     assert!(wanted_in_context("命中触发条件时先 use_command 读取指引"));
     assert!(!wanted_in_context("你是一名只读模式智能体，只查证不改动"));
-    // 内置 Worker 是外部正文的原文，不提命令机制——清单段因此不注入默认身份。
+    // 内置 Default 是外部正文的原文，不提命令机制——清单段因此不注入默认身份。
     assert!(
         !wanted_in_context(crate::prompt_builtin::DEFAULT_ROLE),
-        "内置 Worker 没提命令机制，不得注入命令清单段"
+        "内置 Default 没提命令机制，不得注入命令清单段"
     );
 }

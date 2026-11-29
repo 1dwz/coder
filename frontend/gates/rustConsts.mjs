@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 /** 抽出 Rust 常量正文：`const NAME: &str = r#"..."#;` 或 `"..."` 两种形态。
  *
  * **链式拼接**（`concat!("…", include_str!("…"), …)`）按段递归展开，规则与普通字符串两种
- * 常量形态都走同一套扫描。2026-11 起内置身份正文住 `prompt_builtin/worker.md`，由
+ * 常量形态都走同一套扫描。2026-11 起内置身份正文住 `prompt_builtin/Default.md`，由
  * `include_str!` 拼进 `DEFAULT_ROLE`——只看源码里的字面量会抽到**只有短开篇**的残段，
  * 而残段照样非空、照样过得了「载体非空」，去重与体积统计却对正文零覆盖（实测过的假绿）。
  *

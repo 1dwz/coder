@@ -68,7 +68,7 @@ const BUILTIN_CONSTS = [
  * 也接近 0——那时所有比较都会通过，门禁变成假绿。把「不参与度量的载体」写死成一份清单，
  * 再由下面的用例断言「cjk 长度接近 0 的载体必须在这张表里」，抽取失败就一定会被点名。
  *
- * 2026-11 起 `DEFAULT_ROLE` 经 `include_str!` 拼进 `prompt_builtin/worker.md`。抽取器会把
+ * 2026-11 起 `DEFAULT_ROLE` 经 `include_str!` 拼进 `prompt_builtin/Default.md`。抽取器会把
  * 它展开（见 `rustConsts.mjs`），所以它**仍然参与**下面的英文散文判据——中文开篇
  * 只有两三句，cjk 长度仍远低于 20，登记在这里不代表豁免。
  */

@@ -199,6 +199,41 @@ fn 交付不得在正文与结论块里各写一遍() {
     }
 }
 
+/// 「一次做完」：进度汇报不得当成交付——这条要求必须同时住在规则与收尾追问里。
+///
+/// 真实形态（操作者 2026-11 反复报的敷衍）：模型做完一半就发一段「已完成 A，还剩 B，
+/// 要不要继续？」然后停下等人回话。收尾追问只拉回一次（`FINISH_NUDGE_HINT`），拉不回来时
+/// 那段正文就成了最终结果——所以两处必须同口径：只改一处，等于这条要求不存在。
+///
+/// 判据是两条**共现标记**，缺一条即红：
+///   - 「要不要继续」：点名那种句式本身，而不是泛泛说「做完再交」；
+///   - 「对外发布」：能停下问人的三件事必须与规则里那张清单对齐（改清单要两处一起改）。
+///
+/// 反向对照（已实测，两个方向）：把 `coder-task-commitment.md` 里「要不要继续」那句删掉
+/// → 本用例点名该文件；把 `FINISH_NUDGE_HINT` 里的同一句删掉 → 点名 `FINISH_NUDGE_HINT`。
+/// `embedded` 取不到规则时直接 panic 点名，不会对着空集判绿。
+#[test]
+fn 进度汇报不得当交付() {
+    let rule = crate::rules::host::embedded("coder-task-commitment.md")
+        .expect("coder-task-commitment.md 不在宿主内嵌清单里——重编 `common` 后再跑");
+    // 两侧都取 `String`：一边是内嵌全文，一边是从源码里抽出来的常量定义片段。
+    let hint = hint_const("FINISH_NUDGE_HINT");
+    for (name, t) in [
+        ("coder-task-commitment.md".to_string(), rule),
+        ("FINISH_NUDGE_HINT".to_string(), hint),
+    ] {
+        for (mark, what) in [
+            ("要不要继续", "「要不要继续」这类请示不算交付"),
+            ("对外发布", "允许停下来问人的三件事（与规则同口径）"),
+        ] {
+            assert!(
+                t.contains(mark),
+                "{name} 缺少{what}——模型写完进度汇报就停，那段汇报会被当成最终结果：\n{t}"
+            );
+        }
+    }
+}
+
 /// 描述里不得混进 CR：`\r` 会把一整行拆成视觉上的两行，且白占体积。
 #[test]
 fn 工具描述不含回车符() {

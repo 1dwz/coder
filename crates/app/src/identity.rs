@@ -1,8 +1,8 @@
 //! 主 agent 的身份正文：工作区覆盖（`.coder/system.md` 优先，`.pi/system.md` 兼容）、
-//! 会话绑定的角色（`<数据目录>/Agents/<id>.md`），或内置 Worker。
+//! 会话绑定的角色（`<数据目录>/Agents/<id>.md`），或内置 Default。
 //!
 //! 三者都**只替换 system 模板里的 `role` 变量**，其余变量照常注入。没有项目覆盖、也没有
-//! 选定角色时用内置 Worker 正文。团队编排（成员子会话、委派）已于 2026-11-29 删除；
+//! 选定角色时用内置 Default 正文。团队编排（成员子会话、委派）已于 2026-11-29 删除；
 //! 角色是那次删除里被误伤、随后恢复的独立功能（见 [`crate::roles`]）。
 //!
 //! # 优先级
@@ -10,7 +10,7 @@
 //! 1. `<工作区>/.coder/system.md`
 //! 2. `<工作区>/.pi/system.md`
 //! 3. 会话绑定角色 → 全局默认角色（见 [`crate::session_roles`]）
-//! 4. 内置 Worker
+//! 4. 内置 Default（id 仍是 `worker`：显示名改了，标识符不能改）
 //!
 //! 工作区文件压过角色：它描述「在这个仓库里怎么干活」，比「我是谁」更具体。
 //!
@@ -35,7 +35,7 @@ pub const APPEND_FILE: &str = ".coder/append_system.md";
 /// 一次读取的结果。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SystemOverride {
-    /// 替换 `role` 变量的正文；`None` = 使用内置 Worker。
+    /// 替换 `role` 变量的正文；`None` = 使用内置 Default。
     pub role: Option<String>,
     /// 追加在最终 system 末尾的正文。
     pub append: Option<String>,
@@ -66,7 +66,7 @@ impl RoleSource<'_> {
 
 /// 解析生效的身份正文（不读追加文件）。
 ///
-/// 优先级：`.coder/system.md` → `.pi/system.md` → 会话角色 → 内置 Worker。
+/// 优先级：`.coder/system.md` → `.pi/system.md` → 会话角色 → 内置 Default。
 fn resolve_role(
     db: &crate::db::Db,
     cwd: &str,

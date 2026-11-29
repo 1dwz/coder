@@ -4643,11 +4643,11 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
     // 不补的话宿主那批规则不在 `<rules>` 清单里——模型就永远不知道有它们可读。
     crate::rules::host::release().expect("释放宿主自带规则应成功");
 
-    // 没有项目文件 → 内置 Worker（正文来自 `prompt_builtin::DEFAULT_ROLE`，随二进制走）
+    // 没有项目文件 → 内置 Default（正文来自 `prompt_builtin::DEFAULT_ROLE`，随二进制走）
     let builtin = build_system_text(&db, &state, &cwd, None, None, &[]).await;
     assert!(
         builtin.contains(crate::prompt_builtin::DEFAULT_ROLE),
-        "内置 Worker 正文没进 system：{builtin}"
+        "内置 Default 正文没进 system：{builtin}"
     );
     assert!(
         builtin.contains(&format!(
@@ -4666,7 +4666,7 @@ async fn 单系统覆盖只替换角色且追加恒在末尾() {
     assert!(got.contains("SYSTEM_OVERRIDE_MARKER"), "{got}");
     assert!(
         !got.contains(crate::prompt_builtin::DEFAULT_ROLE),
-        "项目覆盖必须替换掉内置 Worker 正文: {got}"
+        "项目覆盖必须替换掉内置 Default 正文: {got}"
     );
     // ② 只是角色被换了：规则层仍在（`<instructions>` 已随内置契约整段删除，
     //    宿主说明已并入规则层，仍经 `<rules>` 下发）。
