@@ -10,7 +10,7 @@ import { SessionModelPicker } from '@/features/panels/SessionModelPicker'
 import { RoleSwitcher } from '@/features/composer/RoleSwitcher'
 import { useComposerActions } from '@/features/thread/hooks'
 import { useRunActions, usePasteActions } from '@/state/actions'
-import { canApplyPolish, validatePolishInput } from '@/features/composer/polishModel'
+import { canApplyPolish, polishNotes, validatePolishInput } from '@/features/composer/polishModel'
 import { useNotice } from '@/state/notify'
 import { QueueBar } from '@/features/composer/QueueBar'
 import {
@@ -418,29 +418,13 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
       /*
        * 两条「结果可用但有代价」的说明，**合成一条**提示写出。
        *
-       * `useNotice` 只有一个槽（`notice: Notice | null`）：先写 `has_context` 那条再写
-       * `via_tool` 那条，后写的那条立刻把前一条盖掉（`notify` 是 `set`，不是队列）——
-       * 用户只会看到一半，且看到的哪一半取决于两次写的先后。所以在这里拼好再写一次。
-       *
-       * `has_context === false` 是一个**真实的降级**：这次改写只看得到用户这句话，
-       * 看不到本工作区的 AGENTS.md / 规则 / 记忆 / 最近对话。结果可能违反项目纪律
-       * （比如把「用 taskkill /IM」当建议写进指令），而用户在界面上没有任何线索。
-       * 后端一直诚实报这个字段，但旧前端**从来没读过它**（`client.ts` 里声明了类型，
-       * 没有任何组件消费）——字段在、读数对，人却看不见。
+       * `useNotice` 只有一个槽（`notice: Notice | null`）：分两次写，后写的立刻把前一条
+       * 盖掉（`notify` 是 `set`，不是队列）——用户只会看到一半，且看到的哪一半取决于
+       * 两次写的先后。拼装规则因此抽到 `polishNotes`（纯函数，有单测）：它同时覆盖
+       * 「上下文为空」「上游不认强制工具」「有句子被当成提问删掉」三类降级，
+       * 三者都是真实降级，旧实现里前两类白报、第三类根本不报。
        */
-      const notes: string[] = []
-      if (r.has_context === false) {
-        notes.push(
-          '这个会话还没有规则、记忆或历史可供参考，改写只基于你这句话本身；结果可能不符合本项目的约定',
-        )
-      }
-      if (r.via_tool === false) {
-        // 降级不是失败（结果可用），但要说清代价：这次的内容来自自由正文而不是结构化产物，
-        // 可能带着围栏或前言（已由后端清理，但不能保证每次都干净）。
-        // 走提示条（info = 5s 自动消失），不进 `error` 横幅——那两级语义不同：
-        // info 是「刚发生的一件事」，error 常驻到人点 ✕（见 `state/notify.ts`）。
-        notes.push('该模型的上游忽略了强制工具，本次结果来自普通回复；如有多余的围栏或前言请手动删掉')
-      }
+      const notes = polishNotes(r)
       if (notes.length > 0) writeNotice(notes.join('。另有：'), 'info')
     } catch (e) {
       // 主动取消不是错误：切会话时那个横幅会弹在**新会话**上，纯噪声。

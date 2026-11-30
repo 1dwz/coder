@@ -15,6 +15,10 @@
 //!   链头是**自己的绑定**（`llm_title_model`），因为标题生成是每次新建会话都要跑的
 //!   一次短输出调用：让它跟主对话走同一个（往往是最大最贵的那个）模型，既慢又贵，
 //!   而它只需要「读一句话、写一句话」的能力。
+//! - [`Purpose::Polish`]（输入区「优化指令」）：优化模型 → 默认模型 → 首个可用模型。
+//!   同样是自己一条绑定（`llm_polish_model`）：这是一次**非流式短输出**调用，
+//!   而主对话模型常是能力最强、最慢的一个；弱模型在这件事上反而更好（短输出、
+//!   要求「只改写不思考」），用户有权为它单独挑一个便宜、快的模型。
 //!
 //! # 两条宽容原则（与 `tool_policy` 同口径）
 //!
@@ -184,6 +188,10 @@ pub enum Purpose<'a> {
     /// 会话标题生成（`title::generate_for_session`）。**没有会话级指定**：
     /// 标题是会话的属性，用哪个模型写它是全局偏好，不按会话分叉。
     Title,
+    /// 输入区「优化指令」（`polish::prepare`）。同样**没有会话级指定**：
+    /// 改写器的输出质量取决于模型是否肯听「只输出指令」这条约束，
+    /// 那是用户对模型的偏好，不是会话的属性。
+    Polish,
 }
 
 /// 生效值来自哪一层（界面据此显示「→ X（来自默认）」）。
@@ -304,6 +312,13 @@ pub fn active_model_for_session(db: &Db, session_id: Option<&str>) -> Option<Mod
 /// 用户有权让它走一个更便宜/更快的模型，而默认模型是主对话的。
 pub const TITLE_MODEL_KEY: &str = "llm_title_model";
 
+/// 「优化指令」用途绑定的设置键。
+///
+/// 与 `llm_title_model` 同一形态：空串 = 跟随默认模型。
+/// **单独一个键而不是复用 `llm_title_model`**：两件事的输出形态完全不同
+/// （标题是一句话、改写是完整指令），合用一个键就必然有一边被牺牲。
+pub const POLISH_MODEL_KEY: &str = "llm_polish_model";
+
 /// 标题生成用途解析出的模型名（空 = 跟随默认模型）。
 ///
 /// 读库失败时返回空串，**只用于展示**；执行期走 [`resolve_model`]，那边把读失败
@@ -316,6 +331,14 @@ pub fn title_model_name(db: &Db) -> String {
 /// 标题生成用途的解析（内部走统一的 [`resolve_model`]）。
 pub fn title_model(db: &Db) -> Option<ModelCfg> {
     resolve_model(db, Purpose::Title).model
+}
+
+/// 「优化指令」用途解析出的模型名（空 = 跟随默认模型）。读库失败时返回空串，只用于展示。
+///
+/// 执行期不调它，只调 [`resolve_model`]（`Purpose::Polish`）——因为只有那里能同时给出
+/// 「值从哪一层来」与「哪条绑定失效了」。本函数只供展示层与用例使用。
+pub fn polish_model_name(db: &Db) -> String {
+    get(db, POLISH_MODEL_KEY).trim().to_string()
 }
 
 /// 解析某个用途应当使用的模型（**唯一实现**，每条链条在此显式展开）。
@@ -372,6 +395,14 @@ pub fn resolve_model(db: &Db, purpose: Purpose<'_>) -> Resolution {
                 &mut result,
             );
         }
+        Purpose::Polish => {
+            // 与标题同一取向：绑定失效只记 problem 并回落，按钮仍然可用。
+            take(
+                &polish_model_name(db),
+                ModelSource::PurposeBinding,
+                &mut result,
+            );
+        }
     }
 
     if result.model.is_some() {
@@ -418,6 +449,10 @@ pub fn references(db: &Db) -> std::collections::BTreeMap<String, Vec<String>> {
     let title = title_model_name(db);
     if !title.trim().is_empty() {
         out.entry(title).or_default().push("会话标题".to_string());
+    }
+    let polish = polish_model_name(db);
+    if !polish.trim().is_empty() {
+        out.entry(polish).or_default().push("指令优化".to_string());
     }
     out
 }

@@ -14,6 +14,12 @@ pub(in crate::routes) struct SettingsDto {
     /// 更便宜的模型，而默认模型是主对话的。执行期只看 `Purpose::Title` 那条链。
     #[serde(default)]
     pub(in crate::routes) llm_title_model: String,
+    /// 「优化指令」（输入区那个按钮）专用的模型名（空 = 跟随默认模型）。
+    ///
+    /// 与 `llm_title_model` 并列：两者都是**短输出**辅助调用，而主对话模型往往是最慢的
+    /// 那个；用户有权为它们各挑一个便宜、快的。执行期只看 `Purpose::Polish` 那条链。
+    #[serde(default)]
+    pub(in crate::routes) llm_polish_model: String,
     /// **各用途的解析结果**（主对话 / 默认模型）：界面据此显示
     /// 「这个用途实际在用哪个模型、值来自哪一层、哪条绑定失效了」。
     ///
@@ -110,10 +116,12 @@ fn purpose_views(state: &SharedState) -> Vec<PurposeView> {
     let chat =
         crate::settings::resolve_model(db, crate::settings::Purpose::Chat { session_id: None });
     let title = crate::settings::resolve_model(db, crate::settings::Purpose::Title);
+    let polish = crate::settings::resolve_model(db, crate::settings::Purpose::Polish);
     // 绑定名只读一次：它是两个字段的共同事实源，读两遍时中间若有一次读库抖动，
     // `bound` 与 `configured` 会对同一件事给出相反答案（一个空、一个非空）。
     let bound = crate::settings::default_model_name(db);
     let title_bound = crate::settings::title_model_name(db);
+    let polish_bound = crate::settings::polish_model_name(db);
     vec![
         PurposeView {
             kind: "chat".into(),
@@ -140,6 +148,18 @@ fn purpose_views(state: &SharedState) -> Vec<PurposeView> {
             source: title.source,
             problems: title.problems,
             configured: !title_bound.is_empty(),
+        },
+        PurposeView {
+            kind: "polish".into(),
+            bound: polish_bound.clone(),
+            effective: polish
+                .model
+                .as_ref()
+                .map(|m| m.name.clone())
+                .unwrap_or_default(),
+            source: polish.source,
+            problems: polish.problems,
+            configured: !polish_bound.is_empty(),
         },
     ]
 }
@@ -227,6 +247,10 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         Ok(v) => v,
         Err(e) => return server_err(e),
     };
+    let llm_polish_model = match get(crate::settings::POLISH_MODEL_KEY) {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
+    };
     // 探测放最后：`lan_urls()` 要起一次 `netstat -rn` 子进程并枚举网卡，而上面任何一次
     // 读库失败都会以 500 收场。先做完所有可能失败的读，再付这笔开销——否则 DB 故障时
     // 每次打开设置页都白跑一个子进程（见 `.coder/rules/7x24服务器标准.md` 的有界性要求）。
@@ -236,6 +260,7 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         llm_models: crate::settings::load_models(&state.db),
         llm_active,
         llm_title_model,
+        llm_polish_model,
         model_purposes: purpose_views(&state),
         model_references: crate::settings::references(&state.db),
         thinking: ThinkingOptions::current(),
@@ -440,6 +465,10 @@ pub(in crate::routes) struct SettingsPut {
     /// 这里只认「显式传了才写」，并且写完不再做任何推导。
     #[serde(default)]
     pub(in crate::routes) llm_title_model: Option<String>,
+    /// 「优化指令」专用的模型名（空串 = 清除绑定、回到跟随默认模型）。与 `llm_title_model`
+    /// 同一条形态：只认「显式传了才写」，不在写入时重算任何东西。
+    #[serde(default)]
+    pub(in crate::routes) llm_polish_model: Option<String>,
     /// 局域网监听开关（保存后立即生效，无需重启）
     #[serde(default)]
     pub(in crate::routes) lan_enabled: Option<bool>,
@@ -531,6 +560,11 @@ pub(in crate::routes) async fn put_settings(
             state
                 .db
                 .set_setting(crate::settings::TITLE_MODEL_KEY, title_model.trim())?;
+        }
+        if let Some(polish_model) = &req.llm_polish_model {
+            state
+                .db
+                .set_setting(crate::settings::POLISH_MODEL_KEY, polish_model.trim())?;
         }
         // 提问设置：钳制到合法范围后写库。钳制（而不是 400 拒绝）
         // 与其它设置的宽容口径一致：写错一个数字不该让整份设置存不进去。

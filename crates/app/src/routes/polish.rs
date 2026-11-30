@@ -15,7 +15,12 @@ pub(in crate::routes) struct PolishReq {
     pub(in crate::routes) instruction: String,
 }
 
-/// `POST /api/sessions/:id/polish` → `{ "instruction": "…", "has_context": true, "via_tool": true }`
+/// `POST /api/sessions/:id/polish` → `{ "instruction": "…", "has_context": true, "via_tool": true,
+/// "repaired": false, "requests": 1, "removed_pending": 0 }`
+///
+/// `repaired` / `requests` 是「这次点击花了几次上游」的现场读数（`requests` > 1 就是
+/// 补救追问过）；`removed_pending` 是被确定性删除的待询问句条数——删除是有代价的，
+/// 不报出来用户就再也归因不了「结果怎么少了一半」。
 ///
 /// 错误分档（客户端据此决定是「改输入」还是「稍后重试」）：
 /// - 400：指令为空 / 超长、未配置可用模型——用户能自己处理；
@@ -66,6 +71,9 @@ pub(in crate::routes) async fn polish_instruction(
             "instruction": v.instruction,
             "has_context": v.has_context,
             "via_tool": v.via_tool,
+            "repaired": v.repaired,
+            "requests": v.requests,
+            "removed_pending": v.removed_pending,
         }))
         .into_response(),
         Err(e) => {

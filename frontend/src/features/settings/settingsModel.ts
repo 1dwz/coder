@@ -282,6 +282,7 @@ function configuredReferences(settings: Settings): Map<string, string[]> {
   }
   add(settings.llm_active, '默认模型')
   add(settings.llm_title_model ?? '', '会话标题')
+  add(settings.llm_polish_model ?? '', '指令优化')
   return out
 }
 

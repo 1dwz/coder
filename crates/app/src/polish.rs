@@ -7,6 +7,17 @@
 //!   代码围栏、思考文本里去猜哪里是指令。实测本机网关：自由正文 40.6s / 强制该工具 1.9s
 //!   （同一个模型、同一句话）。上游还会把 `thinking` 的内容混进 `content`，正文路径
 //!   必然出现「把思考当指令回填」这类难查缺陷。
+//! - **产物必须是「已决策」的指令**：草稿里含糊的地方由改写器自己选一个合理做法、写成事实，
+//!   **不得把选择丢回用户**（问句 / 「是否需要…」/「由你决定」）。这条不只靠提示词：
+//!   [`finish`] 会判定产物里还有没有这类句子，有一次追问补救，最后还有一道确定性删除兜底
+//!   （[`decide`]）。旧版的 `RULES` 把「含糊处写成『待确认：…』」当成正确写法教给模型，
+//!   于是用户拿到的往往是一条自己还得再做决定才能执行的草稿。
+//! - **弱模型的不合格要补救**：小参数量模型最常见的两种不合格是「产物为空 / 参数被截断」
+//!   与「产物里还留着提问」。一次追问（[`REPAIR_EMPTY`] / [`REPAIR_QUESTIONS`]）能用极小的
+//!   额外开销把成功率拉回来；追问同样受同一个硬墙约束，且最多一次（[`POLISH_MAX_REPAIRS`]）。
+//! - **用哪个模型由用户定**：`settings::Purpose::Polish` 那条链（优化模型 → 默认模型 →
+//!   首个可用模型），绑定键是 `llm_polish_model`。它是短输出辅助调用，不该被迫跑在主对话
+//!   那个最大最慢的模型上。
 //! - **只读**：本模块不改库、不写消息、不建 run。用户点按钮只是「改写草稿」，改写结果回填
 //!   输入框，发不发送仍由用户决定。若这里落库，用户点三次「优化」就会在会话里留下三条他
 //!   从没发过的消息。
@@ -23,20 +34,17 @@
 //! - **前缀稳定以外的一切都不重要**：这个 system 每次请求都不同（含工作区上下文），
 //!   因此不复用会话的 `session_id` 头（见 [`LlmConfig::session_id`]），避免牵动主对话的渠道粘性。
 
-use crate::llm::{ChatMessage, LlmConfig, ToolSchema};
+use crate::llm::{ChatMessage, ChatReply, LlmConfig, ToolSchema};
 use crate::state::SharedState;
 
 /// 单条指令的字符上限。与前端 `POLISH_INPUT_LIMIT` 同口径（那里先挡一次，这里再挡一次：
 /// 前端校验只是体验，端点必须自己守住）。
 pub const MAX_INSTRUCTION_CHARS: usize = 8_000;
-/// 模型输出的字符上限。改写后的指令**不应**比原文长一个数量级；超限截断而不是报错——
-/// 用户已经等了一次调用，此时把结果丢掉比给一份被截断的结果更糟。
+/// 模型输出的字符上限。
 ///
-/// **实际生效的封顶是 [`POLISH_MAX_TOKENS`]，不是这一条**：2048 token 远小于 20 000 字符
-/// （中文约 1:1、英文约 1:3~4，即约 2k~8k 字符）。这条是**防御性兜底**——若将来把
-/// `POLISH_MAX_TOKENS` 调大，它才会真正开始截断。留着而不是删掉：删了就没有第二道闸。
-/// 它也不做用户可见的「已截断」提示（[`crate::text::truncate_chars`] 会补 `…`），
-/// 因为按当前上限它触发不了；真触发时再补提示，不要为一个不可能发生的路径预先堆代码。
+/// **这是唯一的输出上限**（旧版的 `POLISH_MAX_TOKENS = 2048` 已删，理由见 `prepare` 里的注释）：请求里不再给 token 封顶，超过这个字符数就截断。
+/// 超限截断而不是报错——用户已经等了一次调用，此时把结果丢掉比给一份被截断的结果更糟。
+/// 它不做用户可见的「已截断」提示（[`crate::text::truncate_chars`] 会补 `…`）。
 pub const MAX_OUTPUT_CHARS: usize = 20_000;
 /// 拼进 system 的「规则 + 记忆索引」部分的上限（字符）。
 const MAX_RULE_CONTEXT_CHARS: usize = 12_000;
@@ -46,8 +54,6 @@ const MAX_RECENT_CHARS: usize = 4_000;
 const RECENT_MESSAGES: usize = 8;
 /// 每条历史消息的截断长度（字符）。
 const PER_MESSAGE_CHARS: usize = 1_500;
-/// 本次调用的输出 token 上限。
-const POLISH_MAX_TOKENS: u64 = 2_048;
 
 /// **整笔**优化调用的硬时限（秒）：含重试等待与上游响应，从此算起。
 ///
@@ -65,6 +71,15 @@ pub const POLISH_DEADLINE_SECS: u64 = 90;
 /// 设计的（那一轮本来就要跑几分钟）。对一次点击，「抖两次不成就如实报错」比
 /// 「把按钮吊住八分钟」有用得多。
 pub const POLISH_MAX_RETRIES: u32 = 2;
+
+/// 追问补救的次数上限（不含首次调用）。
+///
+/// 只给一次：第二次还不合格就是模型能力/上游形状的问题，再追问只是把用户继续吊在按钮上，
+/// 而每一次追问都是**真实计费**的上游请求。
+const POLISH_MAX_REPAIRS: u32 = 1;
+
+/// 剩余预算少于这个秒数就不再做追问：一次必然被硬墙砍断的调用既费钱又拿不到结果。
+const MIN_REPAIR_REMAIN_SECS: u64 = 5;
 
 /// 产物工具的函数名：本请求**唯一**下发的工具，也是 `tool_choice` 强制的那一个。
 pub const TOOL_NAME: &str = "submit_optimized_instruction";
@@ -104,14 +119,30 @@ pub fn tool_def() -> ToolSchema {
 /// 那条降级后的正文仍需要同一套约束。
 const RULES: &str = "\
 改写要求：
-- **忠实原意**：不新增用户没提的需求、不做取舍、不替用户拍板。含糊之处保留含糊，\
-最多把它写成明确的一句「待确认：…」，不要自己给出答案。
+- **忠实原意**：不新增用户没提的需求，不改用户已经说清楚的取舍。
+- **必须已决策**：草稿里含糊的地方，由你自己选一个最合理的做法写成明确要求，\
+并把选择写成事实（例如「按 X 处理」）。不得把选择丢回用户：不写问句或反问，\
+不写「是否需要…」「要不要…」「请你确认…」，也不写「待确认」「由你决定」「任选其一」。
 - **只补执行所需要素**：目标物（指名到具体文件 / 模块 / 命令）、验收方式（怎么判断做完了）、\
 边界（不做什么）。上下文里能推出的就写成事实，推不出的不要编。
 - **保留原文的标识符**：路径、命令、函数名、参数、报错原文、URL 一律逐字保留，不要翻译、\
 不要改写大小写、不要补全成你以为的样子。
 - **语言跟随用户**：用户用中文就写中文，用英文就写英文。
 - **长度**：通常比原文略长即可；原文本来就清楚时，只做轻微整理，不要为了显得用力而膨胀。";
+
+/// 「上一版什么都没交」时的追问正文。
+///
+/// 写入常量而不是拼在调用处：弱模型的两类不合格需要**两句不同的纠正**，\
+/// 而两处的判据必须与 [`judge`] 同源——各自拼一句就会演变成「判据改了、文案没改」。
+const REPAIR_EMPTY: &str = "\
+上一版没有交回可用的改写正文。请只调用一次 `submit_optimized_instruction`，\
+把改写后的指令正文放进 `instruction` 参数；不要解释、不要提问、不要留空。";
+
+/// 「上一版里还留着提问 / 待确认」时的追问正文。
+const REPAIR_QUESTIONS: &str = "\
+上一版结果里还有向用户提问、或把选择丢回给用户的句子。请重写一遍：每一处含糊都由你选一个\
+最合理的做法写成明确要求，不得出现问号，不得写「是否需要…」「要不要…」「请你确认…」\
+「待确认」「由你决定」这类句子，只调用一次 `submit_optimized_instruction`。";
 
 /// 改写器 system 的固定部分（不含工作区上下文）。
 const POLISH_SYSTEM: &str = "\
@@ -131,6 +162,15 @@ pub struct Optimized {
     /// 的唯一现场证据。降级不是故障（结果可用），但也不该说成成功——
     /// 日志里它是 `false` 而本应永远是 `true`，就指向「该上游不支持强制工具」这个事实。
     pub via_tool: bool,
+    /// 产物是否经过一次「追问补救」（首版为空 / 首版里还留着提问时）。
+    pub repaired: bool,
+    /// 这次点击一共发了几个上游请求（1 = 首版就合格，没花钱补救）。
+    pub requests: u32,
+    /// 被确定性删除的「待询问句」条数（0 = 产物本身没有把选择丢回用户）。
+    ///
+    /// 为什么要把这个数告诉调用方：删除是有代价的（用户看不到模型原本想问什么），
+    /// 而它在界面上完全不可见——不报出来的话，「结果少了一半」就再也归因不了。
+    pub removed_pending: usize,
 }
 
 /// 「准备阶段」的产物：所有**阻塞**工作（两次 SQLite 查 + 读盘拼上下文）的结果。
@@ -176,7 +216,13 @@ pub fn prepare(
         );
     }
 
-    let cfg = crate::settings::active_model_for_session(&state.db, Some(session_id))
+    // 走 **`Purpose::Polish` 那条链**（优化模型 → 默认模型 → 首个可用模型）。
+    //
+    // 为什么不再用 `active_model_for_session`（= 主对话的链）：改写是短输出辅助调用，
+    // 而主对话模型往往是最强、最慢、最贵的那一个；用户还可能给会话指定了一个更大的模型。
+    // 一条用途一条链是 `settings` 的既有模型（标题早就是这么做的），调用点不再各自决定。
+    let cfg = crate::settings::resolve_model(&state.db, crate::settings::Purpose::Polish)
+        .model
         .filter(|c| !c.base_url.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("未配置可用的模型，无法优化指令（请先在设置页配置模型）"))?;
     // 思考计划要在把字段搬进 `LlmConfig` **之前**算（与 `agent::load_llm_config` 同一顺序）。
@@ -187,13 +233,13 @@ pub fn prepare(
     // 现在显式要求 `off`：归一与「这个格式怎么发关闭值」全在 `crate::thinking`，本模块不判规则。
     let thinking = off_thinking(&cfg);
     let llm_cfg = cfg.to_llm_config(
-        // 0（未设置）时用一个明确上限，而不是「不传」：改写是短输出任务，
-        // 不设上限只会让模型偶尔吐一大段解释。
-        if cfg.max_tokens == 0 {
-            POLISH_MAX_TOKENS
-        } else {
-            cfg.max_tokens.min(POLISH_MAX_TOKENS)
-        },
+        // **不给自己设 token 上限**，直接用模型配置里的 `max_tokens`（`0` = 不写这个字段）。
+        //
+        // 旧实现封顶 2048，并写着「不设上限会让模型偶尔吐一大段解释」；但这个取舍实际代价更大：
+        // 基线就思考的模型会先把预算吃光，回来的正文是空串——用户看到的是
+        // 「模型没有返回任何内容」，而模型其实已经把改写写完了（只是被预算截在思考里）。
+        // 输出长度真正由 [`MAX_OUTPUT_CHARS`] 在**字符**层面封顶，不需要用 token 去卡。
+        cfg.max_tokens,
         thinking,
     );
 
@@ -253,48 +299,73 @@ pub async fn finish(
         started,
     } = prepared;
     let tools = vec![tool_def()];
-    let spent = started.elapsed();
-    // 预算已经在读库/拼上下文上烧完：当场如实报错，不要再发一个注定越墙的上游请求
-    //（那既费钱又只会换来一个更难归因的超时）。
-    if spent >= deadline {
-        anyhow::bail!(
-            "本次优化在调用模型前的本地准备已耗尽时限（{}s，上限 {}s）：\
-             工作区上下文或历史过大，请新建会话或先「压缩上下文」后重试",
-            spent.as_secs(),
-            deadline.as_secs()
-        );
-    }
-    let remain = deadline - spent;
-    let reply = match tokio::time::timeout(
-        remain,
-        crate::llm::chat_with_retry_budget(
-            &state.http,
-            &llm_cfg,
-            &messages,
-            &tools,
-            Some(TOOL_NAME),
-            POLISH_MAX_RETRIES,
-            remain.as_secs().max(1),
-        ),
-    )
-    .await
-    {
-        Ok(r) => r.map_err(|e| {
-            anyhow::anyhow!("上游调用失败（耗时 {}s）：{e}", started.elapsed().as_secs())
-        })?,
-        Err(_) => anyhow::bail!(
-            "本次优化超时（已等 {}s，上限 {}s）：上游模型响应过慢，\
-             可重试或换一个更快的模型；服务本身正常（这与「连不上后端」是两回事）",
-            started.elapsed().as_secs(),
-            // 说**实际生效的那个上限**，不是说常量：常量在带 deadline 参数的调用里
-            // 与真实上限可以不同（用例传 300ms），文案写常量就是在撒谎。
-            deadline.as_secs().max(1)
-        ),
-    };
 
-    // 产物优先取工具参数，取不到才兑到正文（上游忽略 `tool_choice` 时走这条）。
-    let (body, via_tool) = extract_output(&reply);
-    let out = clean_output(&body);
+    // ① 首版：正常调用（含下层重试预算与硬墙）。
+    let mut reply = ask(
+        state,
+        &llm_cfg,
+        &messages,
+        &tools,
+        started,
+        deadline,
+        POLISH_MAX_RETRIES,
+    )
+    .await?;
+    let (body, mut via_tool) = extract_output(&reply);
+    let mut out = clean_output(&body);
+    let mut issue = judge(&out);
+    let mut repaired = false;
+    let mut requests = 1u32;
+    let mut repairs = 0u32;
+
+    // ② 补救：首版不合格（空 / 还留着提问）时追问一次。
+    //
+    // 为什么值得多花一次调用：这两类不合格在小参数量模型上占失败的大头，而它们与「模型
+    // 根本不会写」不同——只要把「你上一版不合格、改这一处」说给它听，多数模型能自己修好。
+    // 代价有界：最多 [`POLISH_MAX_REPAIRS`] 次、同一条硬墙、剩余预算不足
+    // [`MIN_REPAIR_REMAIN_SECS`] 时直接放弃。
+    while issue.needs_repair() && repairs < POLISH_MAX_REPAIRS {
+        let enough =
+            remaining(started, deadline).is_some_and(|r| r.as_secs() >= MIN_REPAIR_REMAIN_SECS);
+        if !enough {
+            tracing::warn!(session = %session_id, "剩余时限不足，放弃追问补救");
+            break;
+        }
+        repairs += 1;
+        // 追问**不贴回 assistant 的 tool_calls**：那要求下一条消息是配对的 tool 结果，
+        // 而本模块不跑多轮工具循环。把上一版当引文塞进一条 user 消息，所有上游都接受。
+        let mut msgs = messages.clone();
+        msgs.push(ChatMessage::text(
+            "user",
+            repair_prompt(&out, repair_nudge(issue)),
+        ));
+        // 追问只给**一次**尝试（`max_retries = 0`）：它的目的是纠正产出，不是抗网络抖动。
+        // 抗抖动已经由首版那 2 次重试与硬墙承担。
+        match ask(state, &llm_cfg, &msgs, &tools, started, deadline, 0).await {
+            Ok(r2) => {
+                requests += 1;
+                let (b2, v2) = extract_output(&r2);
+                let out2 = clean_output(&b2);
+                let issue2 = judge(&out2);
+                if issue2.is_better_than(issue) {
+                    tracing::info!(
+                        session = %session_id,
+                        pending_before = issue.pending,
+                        pending_after = issue2.pending,
+                        "首版不合格，追问一次后已修正"
+                    );
+                    reply = r2;
+                    out = out2;
+                    via_tool = v2;
+                    issue = issue2;
+                    repaired = true;
+                }
+            }
+            // 追问失败不上抛：首版产物（如果有）仍然可用，如实降级比把整次点击弄丢更有用。
+            Err(e) => tracing::warn!(session = %session_id, "追问补救失败，沿用首版产物: {e:#}"),
+        }
+    }
+
     if out.is_empty() {
         // 两类成因在界面上完全同形（都是「没有正文」）但对策不同，所以分文案：
         // `tool_calls` 有但参数为空 = 模型真的交了一份空产物；什么都没有 = 上游回了
@@ -309,6 +380,28 @@ pub async fn finish(
         }
         anyhow::bail!("模型没有返回任何内容（原文为空或只有解释性文字），请重试");
     }
+
+    // ③ 确定性兜底：追问后仍把选择丢回用户的句子一律删掉。
+    //
+    // 为什么必须有这一道而不是「提示词写了就够了」：用户要的是一份**能直接执行**的草稿，
+    // 而小模型的服从度不可靠；既然“这条句子是提问”是可判定的，就不必把这种残次品交出去。
+    // 只删这类句子，不动其余内容（判据见 [`is_pending_sentence`]）。
+    let (decided, removed_pending) = decide(&out);
+    if decided.is_empty() {
+        anyhow::bail!(
+            "模型交回的改写里只有「待确认 / 是否要…」这类提问，没有可执行的内容；\
+             请在草稿里补上关键信息后重试"
+        );
+    }
+    if removed_pending > 0 {
+        tracing::warn!(
+            session = %session_id,
+            removed = removed_pending,
+            "产物里有把选择丢回用户的句子，已按「自己拍板」口径删除"
+        );
+    }
+    let out = decided;
+
     if !via_tool {
         // 降级不是故障（结果可用），但必须可见：它是「这个上游不响 tool_choice」的现场证据。
         tracing::warn!(
@@ -323,6 +416,9 @@ pub async fn finish(
         out_chars = out.chars().count(),
         has_context,
         via_tool,
+        repaired,
+        requests,
+        removed_pending,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "指令优化完成"
     );
@@ -330,7 +426,75 @@ pub async fn finish(
         instruction: out,
         has_context,
         via_tool,
+        repaired,
+        requests,
+        removed_pending,
     })
+}
+
+/// 把剩余预算算成一个可用的等待时长；已经用完时返回 `None`。
+///
+/// 抽成函数而不是在调用点减：`Duration` 减法在超时时会 **panic**，而这里恰好是
+/// 「上下文太大把预算吃光」那条真实路径（`prepare` 的读库 + 读盘都在计时以内）。
+fn remaining(
+    started: std::time::Instant,
+    deadline: std::time::Duration,
+) -> Option<std::time::Duration> {
+    deadline
+        .checked_sub(started.elapsed())
+        .filter(|r| !r.is_zero())
+}
+
+/// 发一次辅助调用，并把「预算烧在本地准备上」与「上游慢」两类失败分开报。
+///
+/// **每一轮都要重算剩余预算**：否则首版能跑满 [`POLISH_DEADLINE_SECS`]，追问再跑满一遍，
+/// 总量翻倍——而前端只等 120s，先到期的会是浏览器，于是错误归因又回到「连不上后端」。
+/// `max_retries` 由调用方给：首版用 [`POLISH_MAX_RETRIES`]，追问用 0（见 `finish` 里的理由）。
+async fn ask(
+    state: &SharedState,
+    llm_cfg: &LlmConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolSchema],
+    started: std::time::Instant,
+    deadline: std::time::Duration,
+    max_retries: u32,
+) -> anyhow::Result<ChatReply> {
+    // 预算已经在读库/拼上下文上烧完：当场如实报错，不要再发一个注定越墙的上游请求
+    //（那既费钱又只会换来一个更难归因的超时）。
+    let Some(remain) = remaining(started, deadline) else {
+        anyhow::bail!(
+            "本次优化在调用模型前的本地准备已耗尽时限（{}s，上限 {}s）：\
+             工作区上下文或历史过大，请新建会话或先「压缩上下文」后重试",
+            started.elapsed().as_secs(),
+            deadline.as_secs()
+        );
+    };
+    match tokio::time::timeout(
+        remain,
+        crate::llm::chat_with_retry_budget(
+            &state.http,
+            llm_cfg,
+            messages,
+            tools,
+            Some(TOOL_NAME),
+            max_retries,
+            remain.as_secs().max(1),
+        ),
+    )
+    .await
+    {
+        Ok(r) => r.map_err(|e| {
+            anyhow::anyhow!("上游调用失败（耗时 {}s）：{e}", started.elapsed().as_secs())
+        }),
+        Err(_) => anyhow::bail!(
+            "本次优化超时（已等 {}s，上限 {}s）：上游模型响应过慢，\
+             可重试或换一个更快的模型；服务本身正常（这与「连不上后端」是两回事）",
+            started.elapsed().as_secs(),
+            // 说**实际生效的那个上限**，不是说常量：常量在带 deadline 参数的调用里
+            // 与真实上限可以不同（用例传 300ms），文案写常量就是在撒谎。
+            deadline.as_secs().max(1)
+        ),
+    }
 }
 
 /// 一次走完两段。
@@ -375,9 +539,13 @@ pub(crate) fn off_thinking(cfg: &crate::settings::ModelCfg) -> crate::thinking::
 
 /// 从一次回复里取出「可用的改写产物」，并回答它是不是从工具参数来的。
 ///
-/// 优先级：工具参数 > 正文。两个方跑的都是同一条 [`clean_output`]：降级（上游不认
-/// `tool_choice`）后走的仍是正文路径，那边旧写法堆的「剥围栏 / 剥前言」必须保留。
-fn extract_output(reply: &crate::llm::ChatReply) -> (String, bool) {
+/// 优先级：工具参数 > 正文。两边跑的都是同一条 [`clean_output`]：降级（上游不认
+/// `tool_choice`）后走的仍是正文路径，那边「剥围栏 / 剥前言」必须保留。
+///
+/// 旧实现只认「整份 JSON 能解析 + 只有一个固定键名」，于是**弱模型**（小参数量、输出易被
+/// 截断、爱自己换键名）在参数形态上就会失败——用户看到的是「模型没有返回任何内容」，
+/// 而模型其实已经把正文写完了。宽容判据见 [`instruction_from_arguments`]。
+fn extract_output(reply: &ChatReply) -> (String, bool) {
     if let Some(args) = reply
         .message
         .tool_calls
@@ -385,9 +553,7 @@ fn extract_output(reply: &crate::llm::ChatReply) -> (String, bool) {
         .and_then(|calls| calls.iter().find(|c| c.function.name == TOOL_NAME))
         .map(|c| c.function.arguments.as_str())
     {
-        // 工具的 `arguments` 是一个 JSON 字符串。解析失败不当即报错：那可能正是
-        // 「上游把正文塑成了奇怪的 arguments」，退回正文还有得救。
-        if let Some(text) = argument_text(args) {
+        if let Some(text) = instruction_from_arguments(args) {
             if !text.trim().is_empty() {
                 return (text, true);
             }
@@ -398,32 +564,322 @@ fn extract_output(reply: &crate::llm::ChatReply) -> (String, bool) {
             "工具参数里没有可用的 instruction，回落正文"
         );
     }
-    (
-        reply
-            .message
-            .content
-            .as_deref()
-            .unwrap_or_default()
-            .to_string(),
-        false,
-    )
+    let content = reply.message.content.as_deref().unwrap_or_default();
+    (instruction_from_content(content), false)
 }
 
-/// 从 `arguments` JSON 里取 `instruction` 的文本。
+/// 产物可能出现的键名（按优先级）；旧实现只认第一个。
 ///
-/// 为什么手写而不是 `serde_json::from_value::<struct>`：上游给的是一个**字符串**，
-/// 里面可能不是合法 JSON（网关截断、模型自己编了一段），一个临时结构体反序列化
-/// 会把「取一个字段」这件小事变成「必须整体合法」。这里只取需要的键，其余宽容。
+/// 为什么要兼容这些：小参数模型拿到 `{instruction: string}` 的 schema 后，实际输出里
+/// 写成 `text` / `content` / `optimized_instruction` 的比例实测很高——它们交的是**正确内容**，
+/// 只是键名不合契约。把它当「没有产物」丢掉，用户只能重试碰运气。
+const INSTRUCTION_KEYS: [&str; 8] = [
+    "instruction",
+    "optimized_instruction",
+    "optimizedInstruction",
+    "text",
+    "content",
+    "result",
+    "rewritten",
+    "prompt",
+];
+
+/// 从工具 `arguments` 里取改写正文，**尽量宽容**。
 ///
-/// 容忍上游把值写成非字符串（数组 / 对象）：按 `to_string()` 取。那是「上游形状不守契约」
-/// 而不是「没有产物」，直接把可用内容丢掉会比多一步处理对用户更糟。
-fn argument_text(args: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(args).ok()?;
-    match v.get("instruction")? {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Null => None,
-        other => Some(other.to_string()),
+/// 实测的三种不合契约形态（它们在旧实现里都等于「没有产物」）：
+/// ① 参数被截断（`{"instruction": "把 A 改成 B`）：整份反序列化失败，但正文是完整的；
+/// ② 键名写成 `text` / `content` / `optimized_instruction`；
+/// ③ 直接把纯正文塞进 arguments（根本不写 JSON）。
+///
+/// 宽容的代价只是「多一轮尝试」，而反方向的代价是「用户重试一次、再花一次钱」。
+fn instruction_from_arguments(args: &str) -> Option<String> {
+    let raw = strip_whole_fence(args.trim());
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
     }
+    // ① 整份是合法 JSON
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        // 整份就是一个 JSON 字符串（`"把 A 改成 B"`）：去掉那对引号与转义。
+        if let serde_json::Value::String(s) = &v {
+            if !s.trim().is_empty() {
+                return Some(s.clone());
+            }
+        }
+        if let Some(t) = text_from_json(&v) {
+            return Some(t);
+        }
+    }
+    // ② 前后有垃圾（模型把 JSON 包在说明里）：只取第一个 `{` 到最后一个 `}`
+    if let Some(t) = text_from_braced(raw) {
+        return Some(t);
+    }
+    // ③ 括号都没闭合（被截断）：从键名后面把字符串读出来
+    if let Some(t) = text_from_raw_key(raw) {
+        return Some(t);
+    }
+    // ④ 完全不是 JSON：模型把正文直接写进了 arguments，那它就是产物
+    if !raw.starts_with('{') {
+        return Some(raw.to_string());
+    }
+    None
+}
+
+/// 从已解析的 JSON 里取正文：先按 [`INSTRUCTION_KEYS`] 找，再接受「只有一个字符串值」的对象。
+fn text_from_json(v: &serde_json::Value) -> Option<String> {
+    let obj = v.as_object()?;
+    for key in INSTRUCTION_KEYS {
+        if let Some(x) = obj.get(key) {
+            match x {
+                serde_json::Value::String(s) if !s.trim().is_empty() => return Some(s.clone()),
+                serde_json::Value::String(_) | serde_json::Value::Null => {}
+                // 非字符串（数组 / 对象）也算「上游形状不守契约」：to_string 出来的内容
+                // 至少可读；直接丢掉会让用户以为模型什么都没交。
+                other => return Some(other.to_string()),
+            }
+        }
+    }
+    // 只含一个字符串字段时（`{"value": "…"}`）也接受；多个时无法判断哪个是产物，放弃。
+    let mut strings = obj
+        .values()
+        .filter_map(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let first = strings.next()?;
+    if strings.next().is_none() {
+        return Some(first.to_string());
+    }
+    None
+}
+
+/// 只取第一个 `{` 到最后一个 `}` 之间的那段再解析（容忍前后夹带说明文字）。
+fn text_from_braced(raw: &str) -> Option<String> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    text_from_json(&v)
+}
+
+/// 从**未闭合**的 JSON 串里把 `"instruction": "…"` 读出来。
+///
+/// 弱模型最常见的硬失败是「输出被 max_tokens 或网关截断」：JSON 后半截没了，但正文本身
+/// 完整。旧实现整份解析失败即放弃——把已经写好的正文连同用户的时间一起丢掉。
+fn text_from_raw_key(raw: &str) -> Option<String> {
+    for key in INSTRUCTION_KEYS {
+        let needle = format!("\"{key}\"");
+        let Some(i) = raw.find(&needle) else { continue };
+        let rest = raw[i + needle.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix(':').map(str::trim_start) else {
+            continue;
+        };
+        let Some(mut it) = rest.strip_prefix('"').map(str::chars) else {
+            continue;
+        };
+        let mut out = String::new();
+        while let Some(c) = it.next() {
+            match c {
+                '\\' => match it.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('u') => {
+                        let hex: String = (0..4).filter_map(|_| it.next()).collect();
+                        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                            Some(ch) => out.push(ch),
+                            None => out.push_str(&format!("\\u{hex}")),
+                        }
+                    }
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                },
+                '"' => return Some(out),
+                c => out.push(c),
+            }
+        }
+        // 被截断在半截：已读到的部分就是正文，别再丢掉
+        if !out.trim().is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// 正文整段就是那段 JSON 时，取 `instruction` 而不是把 JSON 当指令回填。
+///
+/// 有的模型不调工具，却把 `{"instruction": "…"}` 写进 `content`（实测于小参数模型）。
+/// 直接回填那段 JSON，用户还得自己把壳剥掉。
+fn instruction_from_content(content: &str) -> String {
+    let trimmed = strip_whole_fence(content.trim()).trim();
+    if trimmed.starts_with('{') {
+        if let Some(text) = text_from_braced(trimmed) {
+            if !text.trim().is_empty() {
+                return text;
+            }
+        }
+    }
+    content.to_string()
+}
+
+/// 一次产物的可用性判定：[`finish`] 的补救与报错都只看它。
+///
+/// 两个维度刻意**不分级**：空串是「没有产物」，待决语句是「产物不能用」，两者都需要
+/// 追问一次；而判据一旦分档，下一步就会有人给它们各写一套处理，最后还是合并回来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputIssue {
+    empty: bool,
+    pending: usize,
+}
+
+impl OutputIssue {
+    fn needs_repair(self) -> bool {
+        self.empty || self.pending > 0
+    }
+
+    /// 新产物是否**严格更好**：空串最差，其次按待决语句数。
+    ///
+    /// 「不更差就不换」是有意的：追问回来的东西往往换了措辞，拿持平的一组去替换只会
+    /// 让用户看到与首版不同的文本，却得不到任何改善。
+    fn is_better_than(self, old: Self) -> bool {
+        if self.empty {
+            return false;
+        }
+        if old.empty {
+            return true;
+        }
+        self.pending < old.pending
+    }
+}
+
+/// 判定一次产物：空串？还留着几处待询问句？
+fn judge(out: &str) -> OutputIssue {
+    OutputIssue {
+        empty: out.trim().is_empty(),
+        pending: decide(out).1,
+    }
+}
+
+/// 追问正文的**唯一入口**（判据与文案同处一函数，防止「判据改了、文案没改」）。
+fn repair_nudge(issue: OutputIssue) -> &'static str {
+    if issue.empty {
+        REPAIR_EMPTY
+    } else {
+        REPAIR_QUESTIONS
+    }
+}
+
+/// 把上一版（可能为空）如实贴回去 + 一条针对性的纠正要求。
+///
+/// **不带 assistant 的 `tool_calls`**：那要求下一条消息是配对的 tool 结果，而本模块不跑
+/// 多轮工具循环；把它当引文塞进一条 user 消息，所有上游都接受。
+fn repair_prompt(prev: &str, nudge: &str) -> String {
+    let prev = prev.trim();
+    if prev.is_empty() {
+        format!("上一版没有返回任何可用的正文。\n\n{nudge}")
+    } else {
+        format!(
+            "上一版结果不合格，原文如下：\n<<<\n{}\n>>>\n\n{nudge}",
+            crate::text::truncate_chars(prev, MAX_OUTPUT_CHARS)
+        )
+    }
+}
+
+/// 一个句子是否「把选择丢回用户」（待决语句）——**唯一判据**。
+///
+/// 三条命中其一即算：
+/// ① 去掉尾部空白与收尾括号/引号后**以 `？` / `?` 结束**；
+/// ② 句子里含「把选择丢回用户」的措辞（`由你决定` / `任选其一` / `请你选择` …）；
+/// ③ 句子以确认请求开头（`待确认` / `请确认` / `是否需要` / `需要我` …）。
+///
+/// **刻意不按「含『是否』」判**：`验收是否通过以 cargo test 为准` 是一条事实要求，
+/// 按词删会把内容改坏（那比多说一句更糟）。
+fn is_pending_sentence(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    // 问号常被收尾括号包着：`…吗？」`、`…吗？」）`
+    let core = t.trim_end_matches(|c: char| "」』”\"')）】 \t\u{3000}".contains(c));
+    if core.ends_with('？') || core.ends_with('?') {
+        return true;
+    }
+    const HANDS_BACK: [&str; 8] = [
+        "由你决定",
+        "由你来定",
+        "由你选择",
+        "请你选择",
+        "请自行选择",
+        "任选其一",
+        "你来定",
+        "你来选",
+    ];
+    if HANDS_BACK.iter().any(|k| t.contains(k)) {
+        return true;
+    }
+    const ASK: [&str; 6] = [
+        "待确认",
+        "请确认",
+        "请你确认",
+        "是否需要",
+        "需要我",
+        "要不要",
+    ];
+    ASK.iter()
+        .any(|k| t.starts_with(k) || t.contains(&format!("{k}：")) || t.contains(&format!("{k}:")))
+}
+
+/// 删掉产物里「把选择丢回用户」的句子，并回答删了几处。
+///
+/// 为什么是「删」而不是「改写」：把问句改写成一句结论需要理解语义，机械改写只会编出
+/// 一个与草稿无关的假定；而这类句子本来就是「用户还得自己填的空白」，删掉后剩余正文
+/// 仍是可执行的。交付时把删除数报给调用方（[`Optimized::removed_pending`]），
+/// 用户至少知道模型原本想问什么。
+///
+/// 按行 → 按句切分，**保留其它句子的原样**（包括行结构）：用户可能已经在草稿里写了多条要求。
+pub fn decide(text: &str) -> (String, usize) {
+    let mut out: Vec<String> = Vec::new();
+    let mut removed = 0usize;
+    for line in text.split('\n') {
+        if line.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut kept = String::new();
+        let mut buf = String::new();
+        let mut line_removed = 0usize;
+        for ch in line.chars() {
+            buf.push(ch);
+            if matches!(ch, '。' | '？' | '！' | '?' | '!') {
+                if is_pending_sentence(&buf) {
+                    line_removed += 1;
+                } else {
+                    kept.push_str(&buf);
+                }
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            if is_pending_sentence(&buf) {
+                line_removed += 1;
+            } else {
+                kept.push_str(&buf);
+            }
+        }
+        removed += line_removed;
+        // 整行都是待询问句时不保留空行（模型常把「待确认：…？」单独写一行）
+        if line_removed > 0 && kept.trim().is_empty() {
+            continue;
+        }
+        out.push(kept.trim_end().to_string());
+    }
+    (out.join("\n").trim().to_string(), removed)
 }
 
 /// 拼进 system 的上下文 + 「里面有没有实质内容」。

@@ -111,6 +111,62 @@ fn 标题模型绑定_写入生效与失效回落() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 「优化指令」用途绑定：与标题同一条形态（空 = 跟随默认、绑定生效、失效回落并报 problem），
+/// 但**是独立的一条链**——两条用途各绑各的模型时不得互相影响。
+///
+/// 反向对照（已实测）：把 `Purpose::Polish` 分支从 `resolve_model` 里删掉 →
+/// 第 ② 条立即变红（优化走到了默认模型）。
+#[test]
+fn 优化模型绑定_生效且与标题互不影响() {
+    let (db, dir) = tmp_db("coder-test-polish-model");
+    let polish = |db: &Db| resolve_model(db, Purpose::Polish).model;
+    save_models(
+        &db,
+        &[
+            model("A", "http://a"),
+            model("便宜", "http://c"),
+            model("快", "http://f"),
+        ],
+        "A",
+    )
+    .unwrap();
+
+    // ① 未绑定 → 跟随默认模型
+    assert_eq!(polish(&db).unwrap().name, "A");
+    assert_eq!(polish_model_name(&db), "");
+
+    // ② 绑定后生效，来源是「用途绑定」
+    db.set_setting(POLISH_MODEL_KEY, "快").unwrap();
+    let r = resolve_model(&db, Purpose::Polish);
+    assert_eq!(r.model.unwrap().name, "快");
+    assert_eq!(r.source, Some(ModelSource::PurposeBinding));
+
+    // ③ 两条辅助用途互不影响：标题绑「便宜」，优化仍是「快」
+    db.set_setting(TITLE_MODEL_KEY, "便宜").unwrap();
+    assert_eq!(polish(&db).unwrap().name, "快");
+    assert_eq!(title_model(&db).unwrap().name, "便宜");
+    assert_eq!(active_model(&db).unwrap().name, "A", "主对话不受影响");
+
+    // ④ 失效绑定 → 跳过 + 回落默认 + 如实报 problem（按钮仍然可用）
+    db.set_setting(POLISH_MODEL_KEY, "不存在的模型").unwrap();
+    let r = resolve_model(&db, Purpose::Polish);
+    assert_eq!(r.model.unwrap().name, "A");
+    assert!(
+        r.problems.iter().any(|p| p.contains("不存在的模型")),
+        "失效绑定必须如实上报: {:?}",
+        r.problems
+    );
+
+    // ⑤ 引用表说得出「谁在用这个模型」（删模型时的提示靠它）
+    db.set_setting(POLISH_MODEL_KEY, "快").unwrap();
+    assert_eq!(
+        references(&db).get("快").unwrap(),
+        &vec!["指令优化".to_string()]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn 无可用模型时返回None() {
     let (db, dir) = tmp_db("coder-test-model-none");

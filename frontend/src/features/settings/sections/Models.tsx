@@ -41,8 +41,10 @@ import {
  *
  * ## 与「用途绑定」的关系
  *
- * 用途绑定有两处：主对话（`llm_active`）与会话标题生成（`llm_title_model`）。
- * 两者都是**独立的一条库值**，不互相推导——标题那一项留空就是「跟随默认模型」。
+ * 用途绑定有三处：主对话（`llm_active`）、会话标题生成（`llm_title_model`）与
+ * 「优化指令」（`llm_polish_model`）。三者都是**独立的一条库值**，不互相推导——
+ * 后两项留空就是「跟随默认模型」。后两个都是短输出辅助调用，不该被迫跑在主对话那个
+ * 最大最慢的模型上。
  */
 export function ModelsSection({
   settings,
@@ -76,7 +78,7 @@ export function ModelsSection({
 /**
  * 一行用途绑定的显示名。
  *
- * 已知 kind：`chat`（主对话）/ `title`（会话标题）。**未知 kind 原样回显**，
+ * 已知 kind：`chat`（主对话）/ `title`（会话标题）/ `polish`（指令优化）。**未知 kind 原样回显**，
  * 不猜分类——猜法在字段改名后会静默走错分支。
  *
  * 为什么要在前端写这张表：`kind` 是后端给的稳定标识（存不进库、也不参与解析），
@@ -86,21 +88,25 @@ export function ModelsSection({
 function purposeLabel(p: ModelPurpose): string {
   if (p.kind === 'chat') return '主对话'
   if (p.kind === 'title') return '会话标题'
+  if (p.kind === 'polish') return '指令优化'
   return p.kind
 }
 
 /**
  * 每个用途绑定的**写入字段**（`SettingsPatch` 的键）。
  *
- * 为什么要有这张表而不是在 `pick` 里写 `if`：主对话与标题是两条互不相干的链
- * （`llm_active` / `llm_title_model`），而写错字段名的后果是 **PUT 422 或静默无效**
- * （后者更糟：界面提示「已保存」，刷新又回去）。一张表让「新增一个用途要同时改哪两处」
- * 变成一件看得见的事：这里 + `purposeLabel`。未知 kind 返回 `undefined`，
+ * 为什么要有这张表而不是在 `pick` 里写 `if`：主对话与两个辅助用途是三条互不相干的链
+ * （`llm_active` / `llm_title_model` / `llm_polish_model`），而写错字段名的后果是
+ * **PUT 422 或静默无效**（后者更糟：界面提示「已保存」，刷新又回去）。一张表让「新增一个
+ * 用途要同时改哪两处」变成一件看得见的事：这里 + `purposeLabel`。未知 kind 返回 `undefined`，
  * 导入器据此把下拉置灰（而不是猜一个字段去写）。
  */
-function purposeField(kind: string): 'llm_active' | 'llm_title_model' | undefined {
+function purposeField(
+  kind: string,
+): 'llm_active' | 'llm_title_model' | 'llm_polish_model' | undefined {
   if (kind === 'chat') return 'llm_active'
   if (kind === 'title') return 'llm_title_model'
+  if (kind === 'polish') return 'llm_polish_model'
   return undefined
 }
 
@@ -110,6 +116,7 @@ function sourceLabel(p: ModelPurpose): string {
   if (!src) return ''
   const map: Record<string, string> = {
     session_override: '会话指定',
+    purpose_binding: '用途绑定',
     default: '默认模型',
     first_available: '首个可用模型',
     none: '无可用模型',
@@ -1070,10 +1077,12 @@ function DanglingSection({ settings }: { settings: Settings }) {
 
   const clear = async (name: string) => {
     try {
-      // 清掉所有指向这个名字的绑定（目前只剩主对话这一处）：
-      // 只清一处会剩下一条仍然失效的引用，用户以为点过就没了。
+      // 清掉**所有**指向这个名字的绑定：只清一处会剩下一条仍然失效的引用，
+      // 用户以为点过就没了（新增一个用途就多一处漏点，所以按同一个判据逐项看）。
       const patch: Parameters<typeof actions.save>[0] = {}
       if (settings.llm_active === name) patch.llm_active = ''
+      if (settings.llm_title_model === name) patch.llm_title_model = ''
+      if (settings.llm_polish_model === name) patch.llm_polish_model = ''
       await actions.save(patch)
       notifyInfo(`已清除指向 ${name} 的失效引用`)
     } catch (e) {

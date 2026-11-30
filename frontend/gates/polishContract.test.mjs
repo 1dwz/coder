@@ -13,6 +13,11 @@
 // 否则实现一改名，正则匹配零次、循环零遍，用例永远绿。
 // 反向对照（2026-11-15 实测）：把后端 `MAX_INSTRUCTION_CHARS` 从 8000 改成 9999 →
 // 「输入上限两侧同值」变红并打印 `8000 !== 9999`。
+//
+// 2026-11-30 新增两组判据（「优化模型绑定」与「产物必须已决策 / 弱模型补救」）的反向对照：
+// ・把 `polish::prepare` 改回 `active_model_for_session` → 绑定用例红；
+// ・把 `RULES` 里「必须已决策」那一条删掉 → 已决策用例红；
+// ・把 `finish` 里的 `decide(&out)` 改成 `(out, 0)` → 已决策用例红。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -275,6 +280,100 @@ t('阻塞的库/盘读不得跑在 async worker 上（单连接 Mutex 会顶住�
     !/state\.db\.load_history/.test(RUST_POLISH),
     'polish.rs 不得用 load_history 取最近对话：它会把整个会话的全列读进内存',
   )
+})
+
+t('优化模型绑定：设置页有入口，后端端点真的用它（配了不生效 = 最坏的失效形态）', () => {
+  // 这是用户直接提的需求之一：「支持配置默认优化模型」。三处必须同时存在——
+  // 设置项键（唯一常量）、端点写/读、设置页入口；少一处就是「配了没反应」。
+  const SETTINGS_MOD = read('crates/app/src/settings/mod.rs')
+  assert.match(
+    SETTINGS_MOD,
+    /pub const POLISH_MODEL_KEY: &str = "llm_polish_model"/,
+    '绑定键必须是常量（字面量只住 settings 一处，终点/设置页都引用它）',
+  )
+  // 端点必须走**用途链**，不得再用主对话的解析（那会让绑定完全无效）。
+  assert.match(
+    RUST_POLISH,
+    /crate::settings::Purpose::Polish/,
+    'polish::prepare 必须走 Purpose::Polish 那条链（否则「优化模型」配了不生效）',
+  )
+  // 判据只认**调用形态**（`active_model_for_session(`）：注释里出现名字是为了解释为什么不用它，
+  // 按裸字面量判会把一条正当注释判成违规（实测触发过一次）。
+  assert.ok(
+    !/active_model_for_session\s*\(/.test(RUST_POLISH),
+    'polish.rs 不得再调 active_model_for_session（那是主对话的链，不是优化指令的）',
+  )
+  const ROUTES_SETTINGS = read('crates/app/src/routes/settings.rs')
+  assert.match(
+    ROUTES_SETTINGS,
+    /crate::settings::POLISH_MODEL_KEY/,
+    '设置端点必须读写 POLISH_MODEL_KEY（否则界面上的绑定存不进库）',
+  )
+  assert.match(
+    ROUTES_SETTINGS,
+    /kind: "polish"/,
+    'purpose_views 必须给出 polish 这一行（否则设置页里没有它的绑定入口）',
+  )
+  const MODELS_TSX = read('frontend/src/features/settings/sections/Models.tsx')
+  assert.match(
+    MODELS_TSX,
+    /kind === 'polish'\) return 'llm_polish_model'/,
+    '设置页必须把 polish 这一行写到 llm_polish_model（未知 kind 会静默置灰）',
+  )
+  assert.match(
+    MODELS_TSX,
+    /kind === 'polish'\) return '指令优化'/,
+    '设置页必须给 polish 一个人类可读的用途名',
+  )
+})
+
+t('产物必须已决策：提示词禁问句 + 追问补救 + 确定性删除（三道闶门缺一即降级）', () => {
+  // 用户报的症状：「优化结果里包含疑问、未决策、甚至反问」。单靠提示词在弱模型上靠不住，
+  // 单靠后处理会在成品上砍句子——三处都在才算真的做了。
+  assert.match(
+    RUST_POLISH,
+    /\*\*必须已决策\*\*/,
+    '改写约束（RULES）必须明写「必须已决策」',
+  )
+  assert.match(
+    RUST_POLISH,
+    /不得把选择丢回用户/,
+    '约束必须点明「不得把选择丢回用户」',
+  )
+  assert.ok(
+    !/待确认：…」/.test(RUST_POLISH),
+    '不得再把「写成『待确认：…』」当正确写法教给模型（那正是产出入提问的根因）',
+  )
+  assert.match(
+    RUST_POLISH,
+    /fn decide\(text: &str\)/,
+    '必须有确定性的「待决句删除」实现（decide）',
+  )
+  assert.match(
+    RUST_POLISH,
+    /let \(decided, removed_pending\) = decide\(&out\)/,
+    'finish 必须真的调 decide（否则那只是一个大字断函数）',
+  )
+  // 弱模型：产物为空 / 带提问时必须追问一次（而且次数有界）。
+  assert.match(RUST_POLISH, /const POLISH_MAX_REPAIRS: u32 = 1/, '追问次数必须有上限')
+  assert.match(RUST_POLISH, /while issue\.needs_repair\(\)/, 'finish 必须真的进入补救循环')
+  assert.match(RUST_POLISH, /const REPAIR_EMPTY/, '必须有「产物为空」的纠正文案')
+  assert.match(RUST_POLISH, /const REPAIR_QUESTIONS/, '必须有「产物带提问」的纠正文案')
+  // 补救必须同受硬时限：追问前必须重算剩余预算。
+  assert.match(
+    RUST_POLISH,
+    // `cargo fmt` 会把长签名折行，判据对空白不敏感（否则一次 fmt 就假红）
+    /fn remaining\(\s*started: std::time::Instant/,
+    '必须有统一的剩余预算计算（否则追问会把总时长翻倍）',
+  )
+  // 响应必须把「删了几处」报给前端（删了什么是用户有权知道的）。
+  assert.match(
+    read('crates/app/src/routes/polish.rs'),
+    /"removed_pending": v\.removed_pending/,
+    '端点必须回报 removed_pending（否则「结果怎么少了一半」无法归因）',
+  )
+  assert.match(TS_MODEL, /export function polishNotes/, '代价提示必须有一个可单测的纯函数')
+  assert.match(TS_COMPOSER, /polishNotes\(r\)/, 'Composer 必须真的用它（否则字段在、人看不见）')
 })
 
 await runCases(cases)

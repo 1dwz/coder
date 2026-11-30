@@ -2038,8 +2038,8 @@ async fn 设置视图带出各用途的生效模型与来源() {
     assert_eq!(chat["source"], "default");
     assert_eq!(
         body["model_purposes"].as_array().unwrap().len(),
-        2,
-        "两条用途：主对话 + 会话标题"
+        3,
+        "三条用途：主对话 + 会话标题 + 指令优化"
     );
 
     // 引用表：删除提示据此生成（少一项就会出现「删了才发现某用途指向它」）
@@ -2093,6 +2093,7 @@ async fn 改模型不得静默重置默认模型() {
         goal_max_token_budget: None,
         goal_max_turns: None,
         llm_title_model: None,
+        llm_polish_model: None,
     };
 
     // 初始：两个模型，默认第二个（刻意不是列表首项）
@@ -2188,6 +2189,7 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         goal_max_token_budget: None,
         goal_max_turns: None,
         llm_title_model: None,
+        llm_polish_model: None,
     };
     let body_of = |state: &crate::state::SharedState| get_settings(State(state.clone()));
 
@@ -2259,6 +2261,7 @@ async fn 标题模型可写可读且不影响默认模型() {
         goal_max_token_budget: None,
         goal_max_turns: None,
         llm_title_model: title.map(str::to_string),
+        llm_polish_model: None,
     };
 
     // 先写入两个模型，默认是 A
@@ -3372,6 +3375,7 @@ async fn 默认轮次预算只接受可选项() {
         goal_max_token_budget: None,
         goal_max_turns: n,
         llm_title_model: None,
+        llm_polish_model: None,
     };
     let res = put_settings(State(state.clone()), axum::Json(put(Some(10)))).await;
     assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);

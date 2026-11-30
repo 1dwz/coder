@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { POLISH_INPUT_LIMIT, canApplyPolish, validatePolishInput } from '@/features/composer/polishModel'
+import { POLISH_INPUT_LIMIT, canApplyPolish, polishNotes, validatePolishInput } from '@/features/composer/polishModel'
 
 /**
  * 「优化指令」的纯函数判据。
@@ -42,5 +42,27 @@ describe('优化指令：回填判据', () => {
 
   it('真正改写过则回填', () => {
     expect(canApplyPolish('把 A 改成 B，并跑测试', '把 A 改成 B')).toBe(true)
+  })
+})
+
+describe('优化指令：结果可用的代价提示', () => {
+  const base = { instruction: '把 A 改成 B', has_context: true, via_tool: true }
+
+  it('一切正常时不给任何提示（没有降级就不该噪声）', () => {
+    expect(polishNotes(base)).toEqual([])
+  })
+
+  it('三类降级各一条：上下文为空 / 上游忽略强制工具 / 有提问被删', () => {
+    expect(polishNotes({ ...base, has_context: false })).toHaveLength(1)
+    expect(polishNotes({ ...base, via_tool: false })).toHaveLength(1)
+    const removed = polishNotes({ ...base, removed_pending: 2 })
+    expect(removed).toHaveLength(1)
+    // 条数必须说出来：用户要知道结果里少了几处，否则无法归因「怎么少了一半」
+    expect(removed[0]).toContain('2')
+  })
+
+  it('同时发生多条时必须给全（提示槽只有一个，只能拼成一条）', () => {
+    const notes = polishNotes({ ...base, has_context: false, via_tool: false, removed_pending: 1 })
+    expect(notes).toHaveLength(3)
   })
 })

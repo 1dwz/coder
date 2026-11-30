@@ -31,3 +31,49 @@ export function canApplyPolish(next: string, prev: string): boolean {
   if (n === prev.trim()) return false
   return true
 }
+
+/**
+ * 后端返回的一次优化结果（`api.polish` 的响应形状）。
+ *
+ * 除了产物本身，还有三个**「这次干了什么」**的读数：它们都是降级或代价，
+ * 不说出来用户永远无法归因（「结果怎么少了一半」「为什么等了两轮」）。
+ */
+export type PolishResult = {
+  instruction: string
+  has_context: boolean
+  via_tool: boolean
+  /** 首版不合格、后端追问过一次 */
+  repaired?: boolean
+  /** 这次点击一共发了几个上游请求（1 = 没补救） */
+  requests?: number
+  /** 被后端删掉的「把选择丢回用户」的句子数 */
+  removed_pending?: number
+}
+
+/**
+ * 「结果可用但有代价」的提示文案。空数组 = 不需要提示。
+ *
+ * 为什么要抽成纯函数：调用方（`Composer`）只有一个提示槽（后写覆盖先写），
+ * 所以多条说明必须**拼成一条**再写；拼装规则放在这里才能被单测固定住，
+ * 而写在组件里就只能靠人读代码。
+ */
+export function polishNotes(r: PolishResult): string[] {
+  const notes: string[] = []
+  if (r.has_context === false) {
+    notes.push(
+      '这个会话还没有规则、记忆或历史可供参考，改写只基于你这句话本身；结果可能不符合本项目的约定',
+    )
+  }
+  if (r.via_tool === false) {
+    // 降级不是失败（结果可用），但要说清代价：内容来自自由正文而不是结构化产物，
+    // 可能带着围栏或前言（后端已清理，但不能保证每次都干净）。
+    notes.push('该模型的上游忽略了强制工具，本次结果来自普通回复；如有多余的围栏或前言请手动删掉')
+  }
+  if ((r.removed_pending ?? 0) > 0) {
+    notes.push(
+      `结果里有 ${r.removed_pending} 处「待确认 / 是否要…」这类把选择交回给你的句子，已自动删掉；` +
+        '这些取舍现在由模型替你定了，要改哪一条直接改那一句',
+    )
+  }
+  return notes
+}

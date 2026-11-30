@@ -140,21 +140,20 @@ fn point_title_model_at(state: &SharedState, base_url: &str, max_tokens: u64) {
     crate::settings::save_models(&state.db, &[cfg], "stub").unwrap();
 }
 
-/// **模型未设置 `max_tokens`（= 0，缺省状态）时，标题调用仍必须有输出上限。**
+/// **不给自己设 token 上限**（实测缺陷，2026-11-30 操作者报「重新生成标题直接失败」）。
 ///
-/// 反向对照：把 `cfg.max_tokens.min(TITLE_MAX_TOKENS)` 改回原样（0.min(64) == 0），
-/// 请求体里就没有 `max_tokens` 字段，本用例红。
+/// 旧实现把标题调用封顶 64 token，以为「标题很短、给足余量」。实际后果相反：基线就思考的
+/// 模型会先把这 64 token 吃光，回来的 `content` 是空串——用户只看到
+/// 「上游未返回可用标题」，而限预算的初衷（防止跑偏）一点也没实现。
 ///
-/// 为什么：`build_request_with` 在 `max_tokens == 0` 时**不写这个字段**（走上游默认值，
-/// 见 `llm/http.rs`），而不是发 `max_tokens: 0`。所以 `cfg.max_tokens.min(64)` 在
-/// 「用户没设上限」这个**最常见的缺省状态**下等于「标题调用没有任何输出上限」——与
-/// `TITLE_MAX_TOKENS` 的注释（「标题很短，给足余量但避免异常长输出」）正好相反。
-/// 一个跑偏的标题调用可以吐满上游的默认长度，而这条路径在后台 spawn、没有人在看。
+/// 现在的契约是：
+/// ① 模型未设上限（= 0）→ 请求体**不写** `max_tokens` 字段，走上游默认；
+/// ② 模型设了上限 → **原样透传**，不拿辅助调用的常量去压它。
 ///
-/// 同类对照：`polish` 的 `prepare` 对同一个「未设置 = 0」是**显式回退到常量**
-/// （`if cfg.max_tokens == 0 { POLISH_MAX_TOKENS }`），两处的口径本该一致。
+/// 长度真正的封顶在字符层（[`TITLE_MAX_CHARS`]）。
+/// 反向对照：把 `cfg.max_tokens` 改回 `TITLE_MAX_TOKENS` 封顶 → 第 ② 条红（8192 → 64）。
 #[tokio::test]
-async fn 未设置max_tokens时标题调用仍有输出上限() {
+async fn 未设max_tokens时不发该字段而不是自己填一个小上限() {
     let (state, dir) = crate::test_support::state("title-maxtokens");
     let cwd = dir.to_string_lossy().to_string();
     let sid = state.db.create_session(&cwd).unwrap().id;
@@ -166,22 +165,16 @@ async fn 未设置max_tokens时标题调用仍有输出上限() {
 
     let sent = bodies.lock().unwrap();
     assert_eq!(sent.len(), 1, "一次生成只发一个请求");
-    let mt = sent[0].get("max_tokens");
     assert!(
-        mt.is_some(),
-        "必须显式给出输出上限（0 = 不写该字段 = 走上游默认值 = 没有上限）: {}",
+        sent[0].get("max_tokens").is_none(),
+        "没设上限时不得自己填一个（那正是「标题生成不出来」的成因）: {}",
         serde_json::to_string_pretty(&sent[0]).unwrap_or_default()
-    );
-    assert_eq!(
-        mt.and_then(|v| v.as_u64()),
-        Some(TITLE_MAX_TOKENS),
-        "没设上限时应回退到 TITLE_MAX_TOKENS（与 polish 对同一个 0 的处理一致）"
     );
 }
 
-/// 用户**设了**更大的上限时，标题调用仍按 `TITLE_MAX_TOKENS` 封顶（它不该跟着主对话走）。
+/// 用户**设了**上限时原样透传（不跟主对话走，也不被辅助调用的常量压小）。
 #[tokio::test]
-async fn 用户设的上限更大时标题调用仍按自己的上限封顶() {
+async fn 用户设的上限原样透传而不被常量封顶() {
     let (state, dir) = crate::test_support::state("title-maxtokens-cap");
     let cwd = dir.to_string_lossy().to_string();
     let sid = state.db.create_session(&cwd).unwrap().id;
@@ -192,12 +185,12 @@ async fn 用户设的上限更大时标题调用仍按自己的上限封顶() {
     let sent = bodies.lock().unwrap();
     assert_eq!(
         sent[0]["max_tokens"].as_u64(),
-        Some(TITLE_MAX_TOKENS),
-        "标题调用必须按自己的小上限封顶，不跟主对话的 8192"
+        Some(8192),
+        "模型配的上限必须原样透传：把它压成 64 会让思考模型回空正文"
     );
 }
 
-/// 用户设了**更小**的上限时，取更小的那个（尊重用户的省钱设置）。
+/// 用户设了较小的上限时原样透传（尊重用户自己的省钱设置）。
 #[tokio::test]
 async fn 用户设的上限更小时取更小的() {
     let (state, dir) = crate::test_support::state("title-maxtokens-small");

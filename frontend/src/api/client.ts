@@ -392,9 +392,13 @@ export const api = {
    * 为什么单独一个端点而不是「先发一条消息再让它回复」：那会在会话里留下两条用户从没发过的
    * 消息、占掉会话活跃位（`idx_runs_one_active`），用户还要手动清理。
    *
-   * 后端拼的上下文是 AGENTS.md + 规则 + 记忆索引 + 最近对话尾段；它**不改库**。
+   * 后端的上下文是 AGENTS.md + 规则 + 记忆索引 + 最近对话尾段；它**不改库**。
    * 返回的 `via_tool` 说明产物是不是从强制工具的参数拿到的（`false` = 该上游忽略了
    * `tool_choice`，结果从正文兑底——结果仍可用，但那是「这个上游不守约定」的现场证据）。
+   *
+   * `repaired` / `requests` / `removed_pending` 是「这次点击干了什么」的读数：
+   * 首版不合格（空 / 还留着提问）时后端会追问一次（`requests` 2）；仍把选择丢回用户的
+   * 句子会被删掉并计入 `removed_pending`——删了什么是用户有权知道的。
    *
    * # 超时为什么是 120s，而不是旧的 180s
    *
@@ -410,7 +414,14 @@ export const api = {
    * `signal` 由调用方传（切会话 / 卸载 / 用户主动取消）：不传就只能等到超时。
    */
   polish: (sessionId: string, instruction: string, signal?: AbortSignal) =>
-    request<{ instruction: string; has_context: boolean; via_tool: boolean }>(
+    request<{
+      instruction: string
+      has_context: boolean
+      via_tool: boolean
+      repaired?: boolean
+      requests?: number
+      removed_pending?: number
+    }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/polish`,
       {
         method: 'POST',

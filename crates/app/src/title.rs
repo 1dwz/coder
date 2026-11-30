@@ -19,9 +19,10 @@
 use crate::llm::ChatMessage;
 use crate::state::SharedState;
 
-/// 生成标题调用的输出上限（tokens）：标题很短，给足余量但避免异常长输出。
-const TITLE_MAX_TOKENS: u64 = 64;
-/// 标题最大字符数（按 Unicode 字符计，中文/emoji 安全）。
+/// 标题的**字符**上限（生成的标题与手改的权威模式一致）。
+///
+/// 标题调用的输出**不设 token 上限**（见 `generate_and_write` 的注释），真正的长度上限
+/// 在这里：超过它就在写入前截断。
 /// 与 `MANUAL_TITLE_MAX_CHARS` 是同一个值是有意的：自动生成的标题会被用户接着手改，
 /// 「生成完比手改的还长」本身就会让人以为手改被截断了。
 const TITLE_MAX_CHARS: usize = 24;
@@ -229,19 +230,17 @@ async fn generate_and_write(
         return None; // 未配置模型（mock 模式）：跳过
     }
     let llm_cfg = cfg.to_llm_config(
-        // `max_tokens == 0` 表示「用户没设上限」，**不是**「上限为 0」。`build_request_with`
-        // 对 0 的处理是**不写这个字段**（走上游默认值），所以 `0.min(64)` 等于「标题调用
-        // 没有任何输出上限」——与 `TITLE_MAX_TOKENS` 的用途正好相反，而这条路径在后台
-        // spawn、没人在看。`polish::prepare` 对同一个 0 是显式回退到常量，两处口径一致。
-        if cfg.max_tokens == 0 {
-            TITLE_MAX_TOKENS
-        } else {
-            cfg.max_tokens.min(TITLE_MAX_TOKENS)
-        },
-        // 标题是**短输出**任务：思考会先把那 64 token 的预算吃光，模型于是回一段空的
-        // `content`（侧栏什么都不变，日志里只有一条「生成失败」）。这里显式要求
-        // 「关闭」，而不是旧的 `Plan::follow()`（= 不发送思考字段）——后者对基线就
-        // 思考的模型等于**关不掉**。归一与「这个格式怎么发关闭值」全在 `crate::thinking`。
+        // **不给自己设 token 上限**：直接用模型配置里的 `max_tokens`（`0` = 不写这个字段，
+        // 走上游默认）。
+        //
+        // 旧实现封顶 64 token，实测的后果是「重新生成标题直接失败」：基线就思考的模型会先把
+        // 那 64 token 的预算吃光，回来的 `content` 是空串，于是用户看到
+        // 「上游未返回可用标题」——限了预算反而一个字都拿不到。标题的长短由
+        // [`TITLE_MAX_CHARS`] 在字符层面封顶，不需要拿 token 去卡。
+        cfg.max_tokens,
+        // 思考仍需**显式关闭**：不是为了省 token（现在没有上限了），而是为了不让标题跟着
+        // 一段推理走——思考完再输出会让侧栏标题晚几秒才出现。发不发得出去由
+        // `crate::thinking` 按格式探测决定（某些格式没有公认的关闭值）。
         crate::polish::off_thinking(&cfg),
     );
 

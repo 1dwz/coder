@@ -531,6 +531,13 @@ export type Settings = {
    * `llm_active` 并列：标题生成是辅助调用，可以单独指一个更便宜的模型。
    */
   llm_title_model?: string
+  /**
+   * 「优化指令」（输入区那个按钮）专用的模型名（空 = 跟随默认模型）。
+   *
+   * 后端字段名就是 `llm_polish_model`（`routes/settings.rs::SettingsDto`）：改写是一次
+   * 短输出辅助调用，不该被迫跑在主对话那个最大最慢的模型上。
+   */
+  llm_polish_model?: string
   model_purposes: ModelPurpose[]
   model_references: Record<string, string[]>
   thinking: {
@@ -559,6 +566,7 @@ export type SettingsPatch = Partial<
     | 'llm_models'
     | 'llm_active'
     | 'llm_title_model'
+    | 'llm_polish_model'
     | 'lan_enabled'
     | 'ask_timeout_secs'
     | 'goal_enabled'

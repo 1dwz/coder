@@ -4025,7 +4025,9 @@ async fn compactable_session(
 /// 恰好取消了那个上限。摘要输出可以长到上游默认长度，而压缩是由上下文将满触发的：
 /// 那份超长摘要连同原历史一起进下一轮请求，正好会把窗口撑破。
 ///
-/// 同一个 0 在 `polish::prepare` 与 `title` 里都已显式回退到常量，这里对齐。
+/// 同一个 0 在辅助调用（`title` / `polish`）里现在是**透传**（不自己封顶，长度改由字符层限制）；
+/// **压缩不一样**，它必须自己封顶：摘要会和原历史一起进下一轮请求，一段超长摘要会把窗口
+/// 撑破——「不能跟着上游默认长度」在这条路径上是硬约束，不是为了好看。
 #[tokio::test]
 async fn 摘要调用在未设置max_tokens时仍按摘要上限封顶() {
     let (state, dir, stub, sid, _ids) = compactable_session("mc-summary-maxtokens").await;

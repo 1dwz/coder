@@ -163,8 +163,8 @@ pub(super) async fn compact_with_llm(
     // `max_tokens == 0` 表示「用户没设」，而 `build_request_with` 对 0 是**不写该字段**
     // （走上游默认值）——`0.min(8192) == 0`，于是在最常见的配置下这里等于「摘要没有任何
     // 输出上限」，与这行要防的事正好相反。压缩本就由上下文将满触发，一份超长摘要会连同
-    // 原历史一起进下一轮请求，正好把窗口撑破。`polish::prepare` 与 `title` 对同一个 0
-    // 都是显式回退到常量，三处口径一致。
+    // 原历史一起进下一轮请求，正好把窗口撑破。这与辅助调用（`title` / `polish`）的口径不同：
+    // 那两个**透传**配置值，因为它们的输出由字符数封顶、不会把窗口撑破。
     cfg.max_tokens = if cfg.max_tokens == 0 {
         SUMMARY_MAX_TOKENS
     } else {
