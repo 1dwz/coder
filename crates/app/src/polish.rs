@@ -48,12 +48,37 @@ pub const MAX_INSTRUCTION_CHARS: usize = 8_000;
 pub const MAX_OUTPUT_CHARS: usize = 20_000;
 /// 拼进 system 的「规则 + 记忆索引」部分的上限（字符）。
 const MAX_RULE_CONTEXT_CHARS: usize = 12_000;
-/// 拼进 system 的「最近对话」部分的上限（字符）。
+/// 拼进 system 的「会话上下文」预算（字符）。
+///
+/// 为什么是 4000：它要装下 [`RECENT_TURNS`] 轮的「用户说过的 + 提问决策 + 交付摘要」，
+/// 而每项已按 [`PER_ITEM_CHARS`] 截过。实测本机一段三轮对话拼出来 1.5k～3k 字符。
+/// 名字保留 `MAX_RECENT_CHARS`（上一版叫这个）：它是同一笔预算，只是粒度从「条」改成了「轮」。
 const MAX_RECENT_CHARS: usize = 4_000;
-/// 最近对话最多取几条（只看 user / assistant 的正文）。
-const RECENT_MESSAGES: usize = 8;
-/// 每条历史消息的截断长度（字符）。
-const PER_MESSAGE_CHARS: usize = 1_500;
+/// 会话上下文最多回溯多少轮「用户输入」（一轮 = 一条 user 正文及其后的工具与结论）。
+/// 不按消息条数取：一轮里可能夹着几十条工具消息，按条数取会让「最近几轮」变成
+/// 「最近半轮」。按轮取才是「当前意图」的正确粒度。
+const RECENT_TURNS: usize = 3;
+/// 每轮最多带几条附带事实（提问决策 / 结论 / 助手正文）。
+const PER_TURN_ITEMS: usize = 4;
+/// 每条附带事实的截断长度（字符）：提问的选项、结论卡的块都可能很长。
+const PER_ITEM_CHARS: usize = 600;
+/// 会话上下文的总预算（字符）。与 [`MAX_RECENT_CHARS`] 同值，分两处是因为语义不同：
+/// 后者是上一版的名字（预算口径），前者是裁剪侧实际用的那个名字。
+#[cfg(test)]
+pub(super) const MAX_SESSION_CONTEXT_CHARS: usize = MAX_RECENT_CHARS;
+/// 会话上下文的**行数上限**（防御性兜底）。
+///
+/// 真正的选择依据是「轮」，行数只防一个极端：一轮里的提问 / 结论异常多时不要把整段历史
+/// 读回来。超过它时 `recent_context_messages` 的 `LIMIT` 会截断。
+const MAX_SESSION_ROWS: usize = RECENT_TURNS * (PER_TURN_ITEMS + 1) * 4;
+/// 一次改写最多附带几张历史图（含当前草稿里的）。
+///
+/// 取 4：多数「看图改指令」的场景是一两张截图 + 一两条补充，而 4 张大图的请求体已经是
+/// 几 MB 量级。超过就只取**最近的**几张（信息密度最高的那几张）。
+pub const MAX_CONTEXT_IMAGES: usize = 4;
+/// 「## 用户原始指令」段的上限（字符）。它通常就是输入框里那句话（已限 8000），
+/// 这里再兜一道，避免调用方绕过 `MAX_INSTRUCTION_CHARS` 直接调 `build_context`。
+const MAX_RAW_CHARS: usize = MAX_INSTRUCTION_CHARS;
 
 /// **整笔**优化调用的硬时限（秒）：含重试等待与上游响应，从此算起。
 ///
@@ -186,6 +211,12 @@ pub struct Prepared {
     llm_cfg: LlmConfig,
     messages: Vec<ChatMessage>,
     has_context: bool,
+    /// 这次拼的是哪种场景的上下文（新会话 / 会话中）。
+    ///
+    /// 落到 `finish` 的日志里：用户报「改得不准」时，第一件事就是分清「它到底看不看得见
+    /// 前面的对话」——而这个字段是唯一能回答的现场读数（`has_context` 回答不了，
+    /// 新会话有规则时它也是 true）。
+    scene: Scene,
     in_chars: usize,
     session_id: String,
     started: std::time::Instant,
@@ -199,6 +230,7 @@ pub fn prepare(
     state: &SharedState,
     session_id: &str,
     instruction: &str,
+    images: &[crate::llm::ImagePart],
 ) -> anyhow::Result<Prepared> {
     let started = std::time::Instant::now();
     let session = state
@@ -206,7 +238,8 @@ pub fn prepare(
         .get_session(session_id)?
         .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
     let raw = instruction.trim();
-    if raw.is_empty() {
+    // **只有图片也算有指令**：用户先拖进截图再点「优化」，是很正常的一次点击。
+    if raw.is_empty() && images.is_empty() {
         anyhow::bail!("指令为空");
     }
     if raw.chars().count() > MAX_INSTRUCTION_CHARS {
@@ -243,14 +276,11 @@ pub fn prepare(
         thinking,
     );
 
-    // `has_context` 只统计**实质内容**（规则 / 记忆 / 最近对话），不含「## 工作区」那一行路径。
-    //
-    // 为什么必须分开算：`build_context` 在 `cwd` 非空时**总会**拼出那一行，而 `cwd` 又
-    // 总是非空（`POST /api/sessions` 拒空 cwd）。于是 `!context.is_empty()` 恒为 true，
-    // 「上下文为空，结果仅供参考」那条用户可见提示永远不出现——一个无规则无历史的会话
-    // 与一个满配规则的会话在回执上完全同形。路径是定位信息，不是「约束或历史」。
-    let context = build_context(&session.cwd, state, session_id);
+    // `has_context` 只统计**实质内容**（规则 / 记忆 / 会话上下文），不含「## 工作区」那一行路径，
+    // 也不含「## 用户原始指令」——后者就是用户这句话本身（详 [`ContextParts`] 的注释）。
+    let context = build_context(&session.cwd, state, session_id, raw);
     let has_context = context.substantive;
+    let scene = context.scene;
     let system = if context.text.is_empty() {
         POLISH_SYSTEM.to_string()
     } else {
@@ -261,12 +291,41 @@ pub fn prepare(
     };
     let messages = vec![
         ChatMessage::text("system", system),
-        ChatMessage::text("user", raw.to_string()),
+        ChatMessage {
+            role: "user".into(),
+            content: Some(raw.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            // **把图片也交给模型**（操作者要求：用户输入带图时要能看见图）。
+            //
+            // 两张来源合并、总数受 [`MAX_CONTEXT_IMAGES`] 封顶：
+            // ① 草稿里**此刻**拖进来、还没发出去的图（`images` 参数）——优先级最高，
+            //    它就是用户指着的那个「这个」；
+            // ② 历史里最近几条用户输入带的图（仅会话中）。
+            //
+            // 为什么不按「有没有图」决定而是按**模型能力**决定：`image_url` 对不支持视觉的
+            // 上游是 400，而改写是一次点击动作——静默丢掉图比直说「换个支持视觉的模型」更糟。
+            images: if llm_cfg.vision {
+                let mut all: Vec<crate::llm::ImagePart> =
+                    images.iter().take(MAX_CONTEXT_IMAGES).cloned().collect();
+                for img in recent_user_images(state, session_id, scene) {
+                    if all.len() >= MAX_CONTEXT_IMAGES {
+                        break;
+                    }
+                    all.push(img);
+                }
+                all
+            } else {
+                Vec::new()
+            },
+            reasoning: None,
+        },
     ];
     Ok(Prepared {
         llm_cfg,
         messages,
         has_context,
+        scene,
         in_chars: raw.chars().count(),
         session_id: session_id.to_string(),
         started,
@@ -294,6 +353,7 @@ pub async fn finish(
         llm_cfg,
         messages,
         has_context,
+        scene,
         in_chars,
         session_id,
         started,
@@ -415,6 +475,7 @@ pub async fn finish(
         in_chars,
         out_chars = out.chars().count(),
         has_context,
+        scene = scene.as_str(),
         via_tool,
         repaired,
         requests,
@@ -509,7 +570,18 @@ pub async fn optimize(
     session_id: &str,
     instruction: &str,
 ) -> anyhow::Result<Optimized> {
-    let prepared = prepare(state, session_id, instruction)?;
+    optimize_with_images(state, session_id, instruction, &[]).await
+}
+
+/// 同 [`optimize`]，但带一批图片（验「看图改指令」的那几条用例走这里）。
+#[cfg(test)]
+pub async fn optimize_with_images(
+    state: &SharedState,
+    session_id: &str,
+    instruction: &str,
+    images: &[crate::llm::ImagePart],
+) -> anyhow::Result<Optimized> {
+    let prepared = prepare(state, session_id, instruction, images)?;
     finish(
         state,
         prepared,
@@ -884,8 +956,8 @@ pub fn decide(text: &str) -> (String, usize) {
 
 /// 拼进 system 的上下文 + 「里面有没有实质内容」。
 ///
-/// 两件事**一次算出来**：判据要复用同一批渲染结果（规则 / 记忆 / 最近对话），
-/// 各算一遍就是三次读盘 + 两次查库（`render_recent` 走 SQL），而 `prepare` 在
+/// 两件事**一次算出来**：判据要复用同一批渲染结果（规则 / 记忆 / 会话上下文 / 原始指令），
+/// 各算一遍就是三次读盘 + 两次查库（会话上下文走 SQL），而 `prepare` 在
 /// `spawn_blocking` 里跑、持着单连接锁。
 ///
 /// 返回的 bool 只统计**实质内容**，不含「## 工作区」那一行路径——详见 [`Optimized::has_context`]。
@@ -893,112 +965,112 @@ pub fn decide(text: &str) -> (String, usize) {
 pub struct ContextParts {
     pub text: String,
     pub substantive: bool,
+    /// 这次给模型看的是哪种场景（`New` / `InSession`），供日志与调用方读数。
+    pub scene: Scene,
 }
 
-/// 拼接工作区上下文：工作区路径 → `AGENTS.md` + 规则 → 记忆索引 → 最近对话尾段。
+/// 两种上下文场景——**判据是「这个会话有没有历史」，不是「输入框里有没有字」**。
 ///
-/// 四段都用**与真实运行同源**的渲染函数（规则与记忆的措辞、档位说明、路径提示因此完全一致），
-/// 再按上限截断。同时给出「里面有没有实质内容」的判据（见 [`ContextParts::substantive`]）。
-///
-/// 只有这一个入口、没有「只要正文」的重载：两件事各写一个函数就等于把同一批读盘/查库
-/// 跑两遍，而调用方（`prepare`）两样都要。
-pub fn build_context(cwd: &str, state: &SharedState, session_id: &str) -> ContextParts {
-    let mut out = String::new();
-    // `globs` 档的命中依据取**本会话**读写过的文件：与真实运行同一判据
-    // （`agent::touched_paths`），否则「优化时看到的规则集」与「跑起来看到的」不一样。
-    let touched = crate::agent::touched_paths(state, session_id, cwd);
-    let rules = crate::rules::render_for_prompt(&crate::rules::collect(cwd), &touched);
-    let memory = crate::rules::render_memory(&crate::memory::collect(cwd));
-
-    if !cwd.trim().is_empty() {
-        out.push_str(&format!("## 工作区\n{}\n\n", cwd.trim().replace('\\', "/")));
-    }
-    if !rules.is_empty() {
-        out.push_str("## AGENTS.md 与规则\n");
-        out.push_str(&crate::text::truncate_chars(&rules, MAX_RULE_CONTEXT_CHARS));
-        out.push_str("\n\n");
-    }
-    if !memory.is_empty() {
-        out.push_str(&crate::text::truncate_chars(
-            &memory,
-            MAX_RULE_CONTEXT_CHARS,
-        ));
-        out.push_str("\n\n");
-    }
-    let recent = render_recent(state, session_id);
-    if !recent.is_empty() {
-        out.push_str("## 最近的对话（尾段，仅供理解用户当前意图）\n");
-        out.push_str(&recent);
-        out.push('\n');
-    }
-    // 判据与正文**同一次计算**：三样里有任何一样非空，就是「不只是这句话本身」。
-    // 「## 工作区」那行路径不计入（它是定位信息，任何真实会话都有）。
-    let substantive = !rules.is_empty() || !memory.is_empty() || !recent.is_empty();
-    ContextParts {
-        text: out.trim_end().to_string(),
-        substantive,
-    }
+/// 分开的理由：新开会话时用户打的往往是第一句话，多塞任何东西都是噪声；而会话中
+/// 用户打的往往是「接着说」的半句话，缺了前几轮就有歧义。两者的段集合因此不同，
+/// 但**公共部分（工作区 / 规则 / 记忆 / 原始指令）完全同一份实现**——不复制粘贴。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scene {
+    /// 新开会话：`AGENTS.md` + 规则 + 记忆 + 用户原始指令。
+    #[default]
+    New,
+    /// 会话中：上面四样 + **会话上下文**（最近几轮用户输入 / 提问决策 / 结论）。
+    InSession,
 }
 
-/// 最近几条 user / assistant 正文（**只要正文**）。
-///
-/// 三个刻意的设计：
-/// 1. **取法走 SQL 而不是内存筛**（见 [`Db::recent_text_messages`]）：旧实现先 `load_history`
-///    把整个会话的全列读进来再倒着取 8 条。实测本机最大会话：那会读 1364 行 / 928K 字符
-///    （其中 928K 几乎全是 `tool_result`），在单连接的 `Mutex<Connection>` 里跑 122ms，
-///    而同一进程里所有其他 DB 操作（含正在流的会话落库）都在等这把锁。
-/// 2. **排除注入段**（kind 非 NULL）：首轮上下文段（技能/MCP/命令清单）不是「人说过的话」，
-///    混进来只会误导改写器。
-/// 3. 取不到历史时返回空串——优化仍然可用，只是少了这一层参考。
-/// 4. **预算从最新往回分配**（见函数体）：这段上下文的用途是「理解当前意图」，
-///    先拼后截会把最新的那几条砍掉。
-fn render_recent(state: &SharedState, session_id: &str) -> String {
-    let rows = match state
-        .db
-        .recent_text_messages(session_id, RECENT_MESSAGES, PER_MESSAGE_CHARS)
-    {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(session = %session_id, "读取历史失败，指令优化不带最近对话: {e:#}");
-            return String::new();
+impl Scene {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scene::New => "new",
+            Scene::InSession => "in_session",
         }
-    };
-    // **预算从最新往回分配**：这段上下文的唯一用途是「理解用户当前意图」（本函数的
-    // 文档、`build_context` 里那节标题都写明了）。而 `truncate_chars` 保留的是**前缀**
-    // ——先把 8 条按时间顺序拼好再截，一超预算被砍掉的恰恰是最后（最新）那几条，
-    // 模型于是拿「很久以前聊的内容」去改写用户当前这句话，表现为「优化结果跑题」
-    // 且不报错（实测：8×1500 字符时最新一条完全不在上下文里）。
-    //
-    // 所以倒着累加：最新的先占预算，装不下的那些是更早的消息。最后再倒回时间顺序，
-    // 让提示里的对话读起来自然。单条超预算时截它自己（`PER_MESSAGE_CHARS` 已先截过一遍，
-    // 这里只兜「一条就吃掉全部预算」的极端情况）。
-    let mut picked: Vec<String> = Vec::new();
-    let mut used = 0usize;
-    for (role, body) in rows.iter().rev() {
-        let label = match role.as_str() {
-            "user" => "用户",
-            _ => "助手",
-        };
-        let line = format!(
-            "- {label}：{}",
-            crate::text::truncate_chars(body.trim(), PER_MESSAGE_CHARS)
-        );
-        let cost = line.chars().count() + 1; // +1 = 换行
-        if used + cost > MAX_RECENT_CHARS {
-            // 一条都还没装上：截这一条，别让整段为空（那等于白读了库）。
-            if picked.is_empty() {
-                picked.push(crate::text::truncate_chars(
-                    &line,
-                    MAX_RECENT_CHARS.saturating_sub(1),
-                ));
+    }
+}
+
+/// 会话上下文原料的一行（形状定义在 db::types，查询也在 db）。
+pub use crate::db::ContextRow;
+
+/// 会话上下文里可以出现的一类事实。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextItemKind {
+    /// 用户输入（一轮的开头）
+    UserInput,
+    /// `ask_user_question` 的问与答（用户替模型做的**决定**）
+    Ask,
+    /// `finish_task` 交出的结论（上一轮交付了什么）
+    Finish,
+    /// 助手的普通正文（没调工具就直接回车的那句）
+    AssistantText,
+}
+
+/// 一条已裁剪的历史事实（只留渲染需要的部分）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextItem {
+    pub kind: ContextItemKind,
+    pub body: String,
+}
+
+impl ContextItem {
+    fn render(&self) -> String {
+        match self.kind {
+            ContextItemKind::UserInput => format!("- 用户：{}", self.body),
+            ContextItemKind::Ask => format!("- 提问与决策：{}", self.body),
+            ContextItemKind::Finish => format!("- 上一轮交付：{}", self.body),
+            ContextItemKind::AssistantText => format!("- 助手：{}", self.body),
+        }
+    }
+}
+
+impl ContextRow {
+    /// 这一行能不能成为会话上下文的一项；不能则返回 `None`（工具结果、注入段等）。
+    fn as_context_item(&self) -> Option<ContextItem> {
+        match self.role.as_str() {
+            "user" => Some(ContextItem {
+                kind: ContextItemKind::UserInput,
+                body: context::render_user_input(self)?,
+            }),
+            "assistant" => {
+                let body = self.content.trim();
+                if body.is_empty() {
+                    return None;
+                }
+                Some(ContextItem {
+                    kind: ContextItemKind::AssistantText,
+                    body: crate::text::truncate_chars(body, PER_ITEM_CHARS),
+                })
             }
-            break;
+            "tool" => {
+                // 只收两类工具：提问（用户做的决定）与收尾（上一轮交付了什么）。
+                // 其它工具（读文件 / 跑命令）的结果对「改写这句话」没有信息量，且体积最大。
+                let name = self.tool_name.as_deref().unwrap_or_default();
+                let body = if name == crate::ask::TOOL_NAME {
+                    context::render_ask_pair(
+                        self.tool_args.as_deref(),
+                        self.tool_result.as_deref(),
+                    )?
+                } else if name == crate::finish::TOOL_NAME {
+                    context::render_finish(self.tool_args.as_deref())?
+                } else {
+                    return None;
+                };
+                let kind = if name == crate::ask::TOOL_NAME {
+                    ContextItemKind::Ask
+                } else {
+                    ContextItemKind::Finish
+                };
+                Some(ContextItem {
+                    kind,
+                    body: crate::text::truncate_chars(&body, PER_ITEM_CHARS),
+                })
+            }
+            _ => None,
         }
-        used += cost;
-        picked.push(line);
     }
-    picked.reverse();
-    picked.join("\n")
 }
 
 /// 清理模型输出，得到「可以直接回填输入框」的正文。
@@ -1084,5 +1156,14 @@ fn strip_whole_fence(s: &str) -> &str {
     body.trim()
 }
 
+mod context;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use context::render_session_context;
+/// 上下文组装的两个入口与「最近用户图片」。
+///
+/// 只有 `pub(crate)` 级：外部消费者只调 `prepare` / `finish`，没人该直接从外面拼上下文
+/// （那会绕开 `has_context` 与 `scene` 的判据）。
+pub(crate) use context::{build_context, recent_user_images};

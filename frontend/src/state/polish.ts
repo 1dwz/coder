@@ -22,8 +22,11 @@ import { api, isAborted } from '@/api/client'
  */
 export function usePolishAction(sessionId: string) {
   return useMutation({
-    mutationFn: (args: { instruction: string; signal?: AbortSignal }) =>
-      api.polish(sessionId, args.instruction, args.signal),
+    mutationFn: (args: {
+      instruction: string
+      images?: { mime: string; data: string }[]
+      signal?: AbortSignal
+    }) => api.polish(sessionId, args.instruction, args.images, args.signal),
   })
 }
 

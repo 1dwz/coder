@@ -52,6 +52,7 @@ pub use self::goals::{
 pub(crate) use self::file_edits::{prune_file_edits_on, FileEdit};
 pub(crate) use self::run_execs::prune_run_execs_on;
 pub(crate) use self::types::parse_tool_call_ids;
+pub use self::types::ContextRow;
 pub use self::types::InputFull;
 pub use self::types::Message;
 pub use self::types::NewMessage;

@@ -242,43 +242,57 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// 会话内**最近的几条正文消息**（只看 user / assistant，排除上下文段）。
+    /// 会话内**最近的几行会话上下文原料**（给「优化指令」的会话上下文裁剪用）。
     ///
-    /// 为何单独一条 SQL 而不是「`load_history` 后在内存里倒着取前 N 条」：
-    /// 前者只读需要的行与需要的列，后者会把**整个会话的全列**读进内存。
-    /// 实测本机最大会话：`load_history` 形状读 1364 行 / 928K 字符正文，
-    /// 而本查询只读 8 行——且它在 `std::sync::Mutex<Connection>` 里跑，
-    /// 长查询会把同一进程里所有其他 DB 操作（含其他会话的流式落库）一起顶住。
+    /// 只取「改写用户这句话需要知道的事实」：用户说了什么、你替他做过哪些决定
+    /// （提问 + 答案）、上一轮交付了什么。**不取其他工具结果**：它们体积最大、信息密度最低。
     ///
-    /// 口径与 [`Db::load_history`] 一致：只看 `superseded_by IS NULL`（被压缩折叠的行不再可见）、
-    /// 排序取 `COALESCE(surface_seq, id)`。`kind IS NULL` 排除所有注入段
-    /// （`context` / `workspace_files` / `background_task`）——那不是「人说过的话」。
+    /// 三条硬约束：
+    /// 1. **不看 `superseded_by`**：被压缩折叠的轮次仍然是「用户当时说过的话」，而这里要的
+    ///    是最近几轮；按可见集取会让一条聊了很久、刚被压过的会话取不到任何东西。
+    /// 2. **排除注入段**（`kind IS NULL`）：技能 / MCP / 命令清单不是人说的话。
+    /// 3. `substr` 在 SQL 层截断：不让一条几百 KB 的工具结果被读进来再丢掉。
     ///
-    /// `substr` 在 SQL 层就截断（按**字符**而非字节，SQLite 的 `substr` 对 TEXT 是字符语义），
-    /// 于是取不到「一条 400K 的工具结果被读进来又丢掉」这种隐形代价。
-    pub fn recent_text_messages(
+    /// 纯图无正文的用户消息**也要进来**：它是「用户当时给我看了什么」的唯一线索，
+    /// 而渲染侧会把它写成「（只有图片）」并如实报张数。
+    ///
+    /// `limit` 是**行数**上限；真正的「取几轮」由调用方按 `role == 'user'` 切分。
+    pub fn recent_context_messages(
         &self,
         session_id: &str,
         limit: usize,
-        per_message_chars: usize,
-    ) -> anyhow::Result<Vec<(String, String)>> {
+    ) -> anyhow::Result<Vec<ContextRow>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT role, substr(COALESCE(content,''), 1, ?2) FROM messages
-             WHERE session_id=?1 AND superseded_by IS NULL AND kind IS NULL
-               AND role IN ('user','assistant') AND TRIM(COALESCE(content,'')) <> ''
+            "SELECT role, substr(COALESCE(content,''), 1, 2000), tool_name,
+                    substr(COALESCE(tool_args,''), 1, 4000), substr(COALESCE(tool_result,''), 1, 4000),
+                    COALESCE(images,'[]')
+             FROM messages
+             WHERE session_id=?1 AND kind IS NULL
+               AND (
+                    (role IN ('user','assistant') AND TRIM(COALESCE(content,'')) <> '')
+                 OR (role='tool' AND tool_name IN ('ask_user_question','finish_task'))
+                 -- 纯图无正文的用户消息也要进来：它是「用户当时给我看了什么」的唯一线索
+                 OR (role='user' AND COALESCE(images,'[]') NOT IN ('', '[]'))
+               )
              ORDER BY COALESCE(surface_seq, id) DESC, id DESC
-             LIMIT ?3",
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(
-            rusqlite::params![session_id, per_message_chars as i64, limit as i64],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id, limit as i64], |r| {
+            Ok(ContextRow {
+                role: r.get::<_, String>(0)?,
+                content: r.get::<_, String>(1)?,
+                tool_name: r.get::<_, Option<String>>(2)?,
+                tool_args: r.get::<_, Option<String>>(3)?,
+                tool_result: r.get::<_, Option<String>>(4)?,
+                images: r.get::<_, Option<String>>(5)?,
+            })
+        })?;
         let mut out = rows.collect::<Result<Vec<_>, _>>()?;
-        // SQL 侧是「最近的在前」，调用方要的是时间顺序。
+        // SQL 侧是「最近的在前」，调用方按时间顺序渲染。
         out.reverse();
         Ok(out)
     }
@@ -290,7 +304,7 @@ impl Db {
     /// 那一步已经没有首轮 run 了。若改成「取当前最后一条消息」，同一会话在不同时间点会
     /// 得到题材完全不同的标题——而标题是「这条会话在讲什么」的稳定标识，不是「最近在讲什么」。
     ///
-    /// 口径三条，与 [`Db::recent_text_messages`] 对齐：
+    /// 三条口径，与 [`Db::recent_context_messages`] 对齐：
     /// - 排除注入段（`kind IS NULL`）：首轮上下文段不是人说过的话；
     /// - 不看 `superseded_by`：压缩会把早期消息折叠掉，而「第一句话」的语义在压缩前后不变
     ///   （按折叠后的可见集取会让一条聊了很久、已压过几次的会话取不到任何东西）；

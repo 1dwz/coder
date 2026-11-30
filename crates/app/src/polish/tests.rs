@@ -396,7 +396,7 @@ fn 上下文包含工作区规则与记忆索引() {
     .unwrap();
     let sid = state.db.create_session(&cwd).unwrap().id;
 
-    let ctx = build_context(&cwd, &state, &sid).text;
+    let ctx = build_context(&cwd, &state, &sid, "把 A 改成 B").text;
     assert!(
         ctx.contains("GIT_INDEX_FILE"),
         "AGENTS.md 必须在上下文里: {ctx}"
@@ -412,7 +412,7 @@ fn 空会话不产生空的最近对话段() {
     let (state, dir) = mk_state("polish-ctx-empty");
     let cwd = dir.to_string_lossy().to_string();
     let sid = state.db.create_session(&cwd).unwrap().id;
-    let ctx = build_context(&cwd, &state, &sid).text;
+    let ctx = build_context(&cwd, &state, &sid, "把 A 改成 B").text;
     assert!(!ctx.contains("最近的对话"), "没有历史时不得留空段: {ctx}");
 }
 
@@ -435,7 +435,7 @@ fn 最近对话只取正文且跳过上下文段() {
         .insert_message(&sid, crate::db::NewMessage::assistant("好的，我先看依赖"))
         .unwrap();
 
-    let ctx = build_context(&cwd, &state, &sid).text;
+    let ctx = build_context(&cwd, &state, &sid, "把 A 改成 B").text;
     assert!(ctx.contains("把 lib.rs 拆一下"), "用户原话要在: {ctx}");
     assert!(ctx.contains("好的，我先看依赖"), "助手回应要在: {ctx}");
     assert!(
@@ -892,7 +892,7 @@ async fn 超时在预算内返回并说清与连接无关() {
     let (base, _bodies) = stub_gateway(StubMode::Slow, 30).await;
     point_model_at(&state, &base, "deepseek-v4");
 
-    let prepared = prepare(&state, &sid, "把 A 改成 B").unwrap();
+    let prepared = prepare(&state, &sid, "把 A 改成 B", &[]).unwrap();
     let started = std::time::Instant::now();
     let err = finish(&state, prepared, std::time::Duration::from_millis(400))
         .await
@@ -912,148 +912,307 @@ async fn 超时在预算内返回并说清与连接无关() {
 
 // ── 有界历史查询 ─────────────────────────────────────────────────────────
 
-/// 最近对话必须走**有界 SQL**，不能把整会话全列读进内存。
+// ── 会话上下文裁剪（「会话中」场景） ──────────────────────────────
+
+/// **新开会话与会话中拼的东西不同**：新会话不能把历史塞进去，会话中必须带上最近几轮。
 ///
-/// 实测依据：本机最大会话 `load_history` 形状读 1364 行 / 928K 字符（几乎全是
-/// `tool_result`），在单连接 `Mutex<Connection>` 里跑 122ms；本查询只读 8 行。
-/// 反向对照：把 `render_recent` 改回 `load_history` + 内存筛 → 下面的「不读工具结果」
-/// 结构断言红（`load_history` 的 SELECT 里有 `tool_result`）。
+/// 反向对照：把 `build_context` 里的 `session_ctx` 删掉（永远只给新会话那四段）→
+/// 本用例第 ② 段红（会话中就看不到「之前聊过的事」了）。
 #[test]
-fn 最近对话只读正文且跳过注入段() {
-    let (state, dir) = mk_state("polish-recent-bounded");
+fn 新会话不带历史而会话中只取最近几轮() {
+    // 必须钉住 `CODER_DATA_DIR`：`rules::collect` 会读全局层 `<数据目录>/rules/*.md`，
+    // 本机那个目录里确实有规则——不钉住时下面的 `!c.substantive` 测到的是「这台机器的配置」。
+    let _pin = crate::test_support::pin_data_dir("polish-scene");
+    let (state, dir) = mk_state("polish-scene");
     let cwd = dir.to_string_lossy().to_string();
     let sid = state.db.create_session(&cwd).unwrap().id;
-    // 注入段（kind='context'）不该出现
-    state
-        .db
-        .insert_context_message(&sid, "## 可用技能\n- 一堆清单")
-        .unwrap();
-    for i in 0..20 {
+
+    // ① 新会话：没有历史→场景是 New，且没有会话上下文 / 原始指令段以外的对话段
+    let c = build_context(&cwd, &state, &sid, "把 A 改成 B");
+    assert_eq!(c.scene, Scene::New, "没有历史时必须判成新会话");
+    assert!(
+        !c.text.contains("## 会话上下文"),
+        "新会话不得带会话上下文: {}",
+        c.text
+    );
+    assert!(
+        c.text.contains("## 用户原始指令") && c.text.contains("把 A 改成 B"),
+        "原始指令必须在上下文里: {}",
+        c.text
+    );
+    assert!(
+        !c.substantive,
+        "只有工作区路径 + 原始指令时不算实质上下文（否则 `has_context` 恒为 true）"
+    );
+
+    // ② 会话中：写入**超过** RECENT_TURNS 轮的历史，最后取到的只有最近几轮
+    for i in 0..(RECENT_TURNS + 3) {
         state
             .db
-            .insert_message(&sid, crate::db::NewMessage::user(&format!("用户第{i}条")))
+            .insert_message(&sid, crate::db::NewMessage::user(&format!("第{i}轮要求")))
+            .unwrap();
+        state
+            .db
+            .insert_message(
+                &sid,
+                crate::db::NewMessage::assistant(&format!("第{i}轮回应")),
+            )
             .unwrap();
     }
-    let rows = state
-        .db
-        .recent_text_messages(&sid, RECENT_MESSAGES, PER_MESSAGE_CHARS)
-        .unwrap();
-    assert_eq!(rows.len(), RECENT_MESSAGES, "必须按上限截断");
-    // 时间顺序（旧的在前）
+    let c = build_context(&cwd, &state, &sid, "接着说");
+    assert_eq!(c.scene, Scene::InSession, "有历史时必须判成会话中");
+    assert!(c.substantive, "有历史时是实质上下文");
+    let last = RECENT_TURNS + 3 - 1;
     assert!(
-        rows[0].1.contains("用户第12条"),
-        "取到的是最近 8 条: {:?}",
-        rows[0]
+        c.text.contains(&format!("第{last}轮要求")),
+        "最新的那轮必须在: {}",
+        c.text
     );
     assert!(
-        rows.iter().all(|(_, body)| !body.contains("一堆清单")),
-        "注入段不是人说的话，不得混进最近对话"
+        !c.text.contains("第0轮要求"),
+        "超出 RECENT_TURNS 的早期轮次必须被裁掉（不整段塞历史）: {}",
+        c.text
     );
-    assert!(rows.iter().all(|(role, _)| role == "user"));
 }
 
-/// **`has_context` 必须真的反映「拼进去的上下文是否有内容」，不能恒为 true。**
+/// 会话上下文只收三类东西：用户输入、提问决策（`ask_user_question`）、结论（`finish_task`）。
 ///
-/// 反向对照：把 `prepare` 里的 `has_context: !context.is_empty()` 改成 `true`，本用例红。
+/// 工具结果（读文件 / 跑命令）**一个都不进**：它们体积最大、对「改写这句话」零信息量，
+/// 而把整段历史塞进来会让最近几轮反而看不见。
 ///
-/// 为什么：`Optimized::has_context` 的文档与 `docs/CONFIGURATION.md` 都写着
-/// 「`has_context=false` 表示工作区里没有规则/记忆且会话无历史，结果仅基于这句话本身」，
-/// 前端据此提示「上下文为空，结果仅供参考」。而 `build_context` 在 `cwd` 非空时**总会**
-/// 拼一行「## 工作区」——`cwd` 又总是非空（`POST /api/sessions` 拒空 cwd）。于是这个字段
-/// 在任何真实会话里恒为 true，那句用户可见的提示**永远不会出现**：一个规则的会话
-/// （无 AGENTS.md、无规则、无记忆、无历史）与一个满配规则的会话，在回执上完全同形。
-///
-/// 判据：`has_context` 只统计**规则 / 记忆 / 最近对话**这三样实质内容，不含「工作区路径」
-/// 那一行——路径是定位信息，不是「约束或历史」。
-///
-/// **必须钉住 `CODER_DATA_DIR`**：`rules::collect` 会读全局层 `<数据目录>/rules/*.md`，
-/// 而默认 `state()` 只把数据目录挂进 `AppState.data_dir`、不碰进程级环境变量。本机
-/// `%APPDATA%\coder\rules` 里确实有全局规则——不钉住时这些用例测到的是「这台机器的
-/// 全局配置」，本用例第一次跑就因此红了（`substantive` 恒为 true，与代码无关）。
+/// 反向对照：把 `ContextRow::as_context_item` 的 `"tool"` 分支改成「所有工具都收」→
+/// 本用例中「读文件内容不得出现」那条红。
 #[test]
-fn 上下文为空时has_context才是false() {
-    let _pin = crate::test_support::pin_data_dir("polish-has-context");
-    let (state, dir) = mk_state("polish-has-context");
+fn 会话上下文只收用户输入提问决策与结论() {
+    const ASK_ARGS: &str = r#"{"questions":[{"question":"用哪个方案？","header":"方案","options":[{"label":"A","description":"甲"}]}]}"#;
+    const FINISH_ARGS: &str = r#"{"blocks":[{"t":"text","v":"登录跳转已修好"}]}"#;
+    let (state, dir) = mk_state("polish-scene-items");
     let cwd = dir.to_string_lossy().to_string();
     let sid = state.db.create_session(&cwd).unwrap().id;
-    // `prepare` 在未配置模型时会先返回「未配置可用的模型」——那是另一个缺陷，
-    // 与本条无关。给一个能过校验的配置（不会真的发请求，本用例只调 `prepare`）。
-    point_model_at(&state, "http://127.0.0.1:1/v1", "deepseek-v4");
 
-    // 空工作区 + 空会话：没有任何规则 / 记忆 / 历史。
-    // 注意 `.coder` 目录本身可能由测试夹具建出，但里面没有 rules/memory 内容。
-    let ctx = build_context(&cwd, &state, &sid).text;
-    assert!(
-        !ctx.contains("AGENTS.md 与规则") && !ctx.contains("最近的对话"),
-        "前提：这个工作区确实没有规则/记忆/历史（否则用例判的是别的东西）: {ctx}"
-    );
-
-    let prepared = prepare(&state, &sid, "把 A 改成 B").expect("准备阶段不该失败");
-    assert!(
-        !prepared.has_context,
-        "没有规则/记忆/历史时必须报 has_context=false（前端靠它提示「结果仅供参考」）"
-    );
-
-    // 加上一条历史后必须变 true。
     state
         .db
-        .insert_message(&sid, crate::db::NewMessage::user("之前聊过的事"))
+        .insert_message(&sid, crate::db::NewMessage::user("把登录页改一下"))
         .unwrap();
-    let prepared2 = prepare(&state, &sid, "把 A 改成 B").expect("准备阶段不该失败");
-    assert!(prepared2.has_context, "有历史之后必须变成 true");
-}
-
-/// 空会话 / 没有正文时返回空表（不要返回「一条空串」那种假数据）。
-#[test]
-fn 最近对话对空会话返回空表() {
-    let (state, dir) = mk_state("polish-recent-empty");
-    let cwd = dir.to_string_lossy().to_string();
-    let sid = state.db.create_session(&cwd).unwrap().id;
-    let rows = state
+    // 一个普通工具结果：绝不该进上下文
+    state
         .db
-        .recent_text_messages(&sid, RECENT_MESSAGES, PER_MESSAGE_CHARS)
+        .insert_message(
+            &sid,
+            crate::db::NewMessage {
+                role: "tool",
+                tool_call_id: Some("c1"),
+                tool_name: Some("read_file"),
+                tool_args: Some(r#"{"path":"src/login.ts"}"#),
+                tool_result: Some("这是一大段文件内容不该进上下文"),
+                ..crate::db::NewMessage::user("")
+            },
+        )
         .unwrap();
-    assert!(rows.is_empty(), "{rows:?}");
+    // 提问 + 用户选择
+    state
+        .db
+        .insert_message(
+            &sid,
+            crate::db::NewMessage {
+                role: "tool",
+                tool_call_id: Some("c2"),
+                tool_name: Some(crate::ask::TOOL_NAME),
+                tool_args: Some(ASK_ARGS),
+                tool_result: Some("用户已回答你的提问：\n- \"用哪个方案？\" = \"A\""),
+                ..crate::db::NewMessage::user("")
+            },
+        )
+        .unwrap();
+    // 上一轮结论
+    state
+        .db
+        .insert_message(
+            &sid,
+            crate::db::NewMessage {
+                role: "tool",
+                tool_call_id: Some("c3"),
+                tool_name: Some(crate::finish::TOOL_NAME),
+                tool_args: Some(FINISH_ARGS),
+                tool_result: Some("{\"ok\":true}"),
+                ..crate::db::NewMessage::user("")
+            },
+        )
+        .unwrap();
+
+    let c = build_context(&cwd, &state, &sid, "那接着把测试补上");
+    assert!(
+        c.text.contains("把登录页改一下"),
+        "用户输入必须在: {}",
+        c.text
+    );
+    assert!(
+        c.text.contains("用哪个方案？") && c.text.contains("提问与决策"),
+        "提问与用户的决策必须在（改写器必须知道已定过的取舍）: {}",
+        c.text
+    );
+    assert!(
+        c.text.contains("登录跳转已修好"),
+        "上一轮交付的内容必须在: {}",
+        c.text
+    );
+    assert!(
+        !c.text.contains("这是一大段文件内容不该进上下文"),
+        "普通工具结果不得进会话上下文: {}",
+        c.text
+    );
 }
 
-/// **超出字符预算时，必须保住「最新」那几条，而不是「最旧」那几条。**
+/// 会话上下文**超预算时保住最新的几轮**，而不是最旧的（与旧 `render_recent` 同一条原理）。
 ///
-/// 反向对照：把 `render_recent` 末尾的 `truncate_chars(&joined, MAX_RECENT_CHARS)`
-/// 换成保留尾部（或干脆去掉上限），本用例红。
-///
-/// 为什么：这段上下文的唯一用途是「理解用户**当前**意图」（函数名 `render_recent`、
-/// 段标题「最近的对话（尾段，仅供理解用户当前意图）」）。而 `truncate_chars` 保留的是
-/// **前缀**——8 条各 1500 字符的消息拼起来最多 12000 字符，一超预算被砍掉的正是最后
-/// （最新）那几条，模型于是拿着「很久以前聊的内容」去改写用户当前这句话。用户看到的是
-/// 「优化结果跑题」，且没有任何报错。
+/// 反向对照：把 `render_session_context` 里的倒着累加改成先拼后截 → 本用例第 ② 条红。
 #[test]
-fn 最近对话超预算时保住最新的几条() {
-    let (state, dir) = mk_state("polish-recent-budget");
+fn 会话上下文超预算时保住最新的几轮() {
+    let (state, dir) = mk_state("polish-scene-budget");
     let cwd = dir.to_string_lossy().to_string();
     let sid = state.db.create_session(&cwd).unwrap().id;
-    // 8 条各 1500 字符 → 12000+ 字符，远超 MAX_RECENT_CHARS(4000)。
-    for i in 0..RECENT_MESSAGES {
-        let body = format!("第{i}条开头|{}|第{i}条结尾", "填".repeat(PER_MESSAGE_CHARS));
+    // 每轮都写满 `PER_ITEM_CHARS`，3 轮就能把 4000 字符预算吃光。
+    // **必须远超 `RECENT_TURNS`**：预算挤爆与「轮数上限」是两条不同的裁剪路径，
+    // 只用 3 轮时先命中的是后者（怎么排都只剩 3 条），测不到「超预算时保最新」这件事。
+    for i in 0..(RECENT_TURNS + 2) {
+        let body = format!("第{i}轮开头|{}|尾巴", "填".repeat(PER_ITEM_CHARS));
         state
             .db
             .insert_message(&sid, crate::db::NewMessage::user(&body))
             .unwrap();
     }
-    let out = render_recent(&state, &sid);
+    let out = render_session_context(&state, &sid);
     assert!(
-        out.chars().count() <= MAX_RECENT_CHARS,
-        "不得超预算（模型输入的每一段都有上限）"
-    );
-    let last = RECENT_MESSAGES - 1;
-    assert!(
-        out.contains(&format!("第{last}条开头")),
-        "最新的那条必须在（否则改写器拿旧意图改当前这句话）: {}",
-        &out[out.len().saturating_sub(300)..]
+        out.chars().count() <= MAX_SESSION_CONTEXT_CHARS,
+        "不得超预算: {} 字符",
+        out.chars().count()
     );
     assert!(
-        !out.contains("第0条开头"),
-        "最旧的那条该被挤出去（预算优先给最近的对话）。实际首 200 字符: {}",
-        &out[..out.len().min(200)]
+        out.contains(&format!("第{}轮开头", RECENT_TURNS + 1)),
+        "最新那轮必须在（否则改写器拿旧意图改当前这句话）: {out}"
+    );
+    assert!(
+        !out.contains("第0轮开头"),
+        "最旧那轮该被挤出去（预算优先给最近的对话）: {out}"
+    );
+}
+
+/// 空会话时 `render_session_context` 返回空串（不是「一条空行」那种假数据）。
+#[test]
+fn 会话上下文对空会话返回空串() {
+    let (state, dir) = mk_state("polish-context-empty");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    assert!(render_session_context(&state, &sid).is_empty());
+}
+
+/// **图片也要交给模型**（操作者要求）：草稿里的图与历史里的图都进 `image_url` 块。
+///
+/// 三条判据，每一条都对应一个具体错误实现：
+/// ① 模型**支持视觉**时，请求体的 user 消息必须是数组，且带 `image_url` 块（否则模型只看得到
+///    「按这个改」而不知道「这个」是什么）；
+/// ② 模型**不支持视觉**时**一张都不发**（`image_url` 对它是 400，而改写是一次点击动作，
+///    与其让上游报错不如不发）；
+/// ③ 总数有上限（[`MAX_CONTEXT_IMAGES`]）：图像块直接计入请求体积，不当兜底会失控。
+///
+/// 反向对照：把 `prepare` 里的 `images:` 改成 `Vec::new()` → 第 ① 条红。
+#[tokio::test]
+async fn 图片随草稿一起交给模型() {
+    let (state, dir) = mk_state("polish-images");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let (base, bodies) = stub_gateway(StubMode::Tool, 0).await;
+    let mut cfg = crate::settings::ModelCfg {
+        name: "stub".into(),
+        base_url: base.clone(),
+        api_key: "k".into(),
+        model: "deepseek-v4".into(),
+        vision: true,
+        ..crate::settings::ModelCfg::default()
+    };
+    crate::settings::save_models(&state.db, &[cfg.clone()], "stub").unwrap();
+
+    let img = crate::llm::ImagePart {
+        mime: "image/png".into(),
+        data: "aGVsbG8=".into(),
+    };
+    let many: Vec<crate::llm::ImagePart> =
+        (0..(MAX_CONTEXT_IMAGES + 3)).map(|_| img.clone()).collect();
+    optimize_with_images(&state, &sid, "按这个截图改登录页", &many)
+        .await
+        .unwrap();
+
+    // 断言完立刻取完 / 丢锁：下面还要再 await 一次桩网关，持锁跨 await 会让 clippy 报错
+    // （而它报得对：真实代码里持锁跨 await 会顶住整个进程的 DB 操作）。
+    let (part_count, img_count, first_url) = {
+        let sent = bodies.lock().unwrap();
+        let user = sent[0]["messages"]
+            .as_array()
+            .and_then(|a| a.iter().rev().find(|m| m["role"] == "user"))
+            .expect("必须有 user 消息");
+        let parts = user["content"]
+            .as_array()
+            .expect("带图时 content 必须是块数组");
+        let imgs: Vec<&serde_json::Value> =
+            parts.iter().filter(|p| p["type"] == "image_url").collect();
+        assert!(!imgs.is_empty(), "图必须发过去: {user}");
+        (
+            parts.len(),
+            imgs.len(),
+            imgs[0]["image_url"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    };
+    assert_eq!(
+        img_count, MAX_CONTEXT_IMAGES,
+        "总数必须受 MAX_CONTEXT_IMAGES 封顶（图像块直接计入请求体积）"
+    );
+    assert!(part_count > img_count, "文本块也必须在（不能只剩图）");
+    assert!(
+        first_url.starts_with("data:image/png;base64,"),
+        "必须是 data URL（否则上游收不到图）: {first_url}"
+    );
+    // ② 模型不支持视觉：一张都不发
+    let (base2, bodies2) = stub_gateway(StubMode::Tool, 0).await;
+    cfg.base_url = base2;
+    cfg.vision = false;
+    crate::settings::save_models(&state.db, &[cfg], "stub").unwrap();
+    optimize_with_images(&state, &sid, "接着改", &many)
+        .await
+        .unwrap();
+    let sent2 = bodies2.lock().unwrap();
+    let user2 = sent2[0]["messages"]
+        .as_array()
+        .and_then(|a| a.iter().rev().find(|m| m["role"] == "user"))
+        .unwrap();
+    assert!(
+        !serde_json::to_string(user2)
+            .unwrap_or_default()
+            .contains("image_url"),
+        "不支持视觉的模型一张图都不得收到（那会让上游 400）: {user2}"
+    );
+}
+
+/// 只有图片也能点「优化」：草稿一个字没写、只拖了一张图，是正常的一次点击。
+///
+/// 反向对照：把 `prepare` 的判据改回 `raw.is_empty()` → 本用例红（报「指令为空」）。
+#[test]
+fn 只有图片时也允许优化() {
+    let (state, dir) = mk_state("polish-image-only");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    point_model_at(&state, "http://127.0.0.1:1/v1", "deepseek-v4");
+
+    let img = crate::llm::ImagePart {
+        mime: "image/png".into(),
+        data: "aGVsbG8=".into(),
+    };
+    prepare(&state, &sid, "", &[img]).expect("只有图片时不得报「指令为空」");
+    assert!(
+        prepare(&state, &sid, "  ", &[]).is_err(),
+        "连图带字都没有时仍然要拒（那是一次空点击）"
     );
 }
 

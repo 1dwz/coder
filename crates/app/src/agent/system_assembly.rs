@@ -248,16 +248,10 @@ pub async fn build_system_text(
 /// 取不到（DB 故障）就返回空：规则段退化为「只列介绍行」，而不是整个 system 装配失败
 /// ——规则是附加指引，不该让一轮对话跑不起来。
 pub fn touched_paths(state: &AppState, session_id: &str, cwd: &str) -> Vec<String> {
-    match state.db.tool_touched_paths(session_id) {
-        Ok(raw) => raw
-            .iter()
-            .filter_map(|p| crate::rules::rel_path(cwd, p))
-            .collect(),
-        Err(e) => {
-            tracing::warn!("读取工具访问过的文件失败（规则 globs 本轮不命中）: {e:#}");
-            Vec::new()
-        }
-    }
+    // **实现已下沉**到 `crate::touched`（`polish` 也要同一份判据，而 `polish -> agent`
+    // 会与既有的 `agent -> title -> polish` 组成环）。这里保留同名转发只是为了
+    // `agent` 内部的调用点不必改名。
+    crate::touched::touched_paths(state, session_id, cwd)
 }
 
 /// 本轮 system 里「随上下文变化」的正文命中集合：规则 `globs` 档会拿到正文的那些规则名。

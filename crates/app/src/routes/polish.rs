@@ -13,6 +13,13 @@ pub(in crate::routes) struct PolishReq {
     /// 输入框里的草稿（原样提交，不做前端截断——截断会在用户不知情时改掉他的字）。
     #[serde(default)]
     pub(in crate::routes) instruction: String,
+    /// 草稿里待发送的图片（base64，不含 data URL 前缀）。
+    ///
+    /// 为什么要收：用户往往先拖进一张截图再打「按这个改」——只发文字时模型不知道
+    /// 「这个」是什么，改写只能是猜。上限与体积校验在 [`crate::polish::prepare`] 与
+    /// `MAX_REQUEST_BODY_BYTES` 两层把守。
+    #[serde(default)]
+    pub(in crate::routes) images: Vec<crate::llm::ImagePart>,
 }
 
 /// `POST /api/sessions/:id/polish` → `{ "instruction": "…", "has_context": true, "via_tool": true,
@@ -42,12 +49,13 @@ pub(in crate::routes) async fn polish_instruction(
     // 事件重放）。与 `Db::maintain_storage` 同一取向（见 `.coder/rules/7x24服务器标准.md`）。
     let sid = id.clone();
     let instruction = req.instruction;
+    let images = req.images;
     let outcome = {
         // 线程池里那份是**副本**（`Arc` 不 `Copy`，move 后外层就没了）；
         // `finish` 仍用原的一份——它只读 `http` 客户端。
         let block_state = state.clone();
         let blocking = tokio::task::spawn_blocking(move || {
-            crate::polish::prepare(&block_state, &sid, &instruction)
+            crate::polish::prepare(&block_state, &sid, &instruction, &images)
         });
         // `spawn_blocking` 的 JoinError = 阻塞线程 panic。它必须是一种**可观测的失败**，
         // 不得 `let _ =` 吞掉（那等于「这一轮实际没做却报了完成」）。

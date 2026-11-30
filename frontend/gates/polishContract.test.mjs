@@ -30,6 +30,11 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const read = (p) => readFileSync(join(ROOT, p), 'utf8')
 
 const RUST_POLISH = read('crates/app/src/polish.rs')
+// 上下文组装已拆到子模块（`polish.rs` 撞过 1200 行上限）：门禁必须**连它一起读**，
+// 否则「段还在不在」这类判据会变成对着主文件空转的假绿（2026-12 切分后实测踩到）。
+const RUST_POLISH_CTX = read('crates/app/src/polish/context.rs')
+/// `polish` 两条链的合体：要搜「拼进上下文的东西」时用这一份。
+const RUST_POLISH_ALL = RUST_POLISH + '\n' + RUST_POLISH_CTX
 const RUST_TABLE = read('crates/app/src/routes/table.rs')
 const TS_CLIENT = read('frontend/src/api/client.ts')
 const TS_MODEL = read('frontend/src/features/composer/polishModel.ts')
@@ -182,24 +187,26 @@ t('产物走单个强制工具（类似 finish），且降级路径必须存在'
 
 t('上下文来源：四类都在 —— AGENTS.md/规则、记忆、最近对话、工作区', () => {
   assert.match(
-    RUST_POLISH,
+    RUST_POLISH_ALL,
     /crate::rules::render_for_prompt\(&crate::rules::collect\(cwd\)/,
     '规则必须经 rules::render_for_prompt（自己的工作区渲染会与真跑时看到的规则分叉）',
   )
   assert.match(
-    RUST_POLISH,
+    RUST_POLISH_ALL,
     /crate::rules::render_memory\(&crate::memory::collect\(cwd\)\)/,
     '记忆索引必须经 rules::render_memory',
   )
-  // ② 最近对话
-  assert.match(RUST_POLISH, /## 最近的对话/, '缺少「最近的对话」段（改写器看不到用户当下在说什么）')
+  // ② 会话上下文（旧名「最近的对话」；2026-12 改成按轮裁剪）
+  assert.match(RUST_POLISH_ALL, /## 会话上下文/, '缺少「会话上下文」段（改写器看不到用户当下在说什么）')
   // ③ 工作区自述
-  assert.match(RUST_POLISH, /## 工作区/, '缺少「工作区」段')
+  assert.match(RUST_POLISH_ALL, /## 工作区/, '缺少「工作区」段')
   // ④ `globs` 档的命中依据必须取自本会话的读写历史（与真跑同判据）
+  // 2026-12：实现下沉到 `crate::touched`（`polish -> agent` 会成环），判据从「哪个模块」
+  // 改成了「哪份实现」——两份各算一遍才是真的要防的事。
   assert.match(
-    RUST_POLISH,
-    /crate::agent::touched_paths\(state, session_id, cwd\)/,
-    '规则 globs 的命中依据必须来自 agent::touched_paths（换一份实现会让优化时与真跑时的规则集不同）',
+    RUST_POLISH_ALL,
+    /crate::touched::touched_paths\(state, session_id, cwd\)/,
+    '规则 globs 的命中依据必须来自 crate::touched::touched_paths（换一份实现会让优化时与真跑时的规则集不同）',
   )
 })
 
@@ -270,10 +277,10 @@ t('阻塞的库/盘读不得跑在 async worker 上（单连接 Mutex 会顶住�
     /spawn_blocking/,
     'prepare（两次 SQLite 查 + 读盘）必须走 spawn_blocking',
   )
-  // 有界查询：最近对话必须走 SQL 侧的 LIMIT + substr，而不是把整会话读进内存再筛。
+  // 有界查询：会话上下文必须走 SQL 侧的 LIMIT + substr，而不是把整会话读进内存再筛。
   assert.match(
     read('crates/app/src/db/messages.rs'),
-    /pub fn recent_text_messages/,
+    /pub fn recent_context_messages/,
     '必须有有界的历史查询（`load_history` 是全量全列）',
   )
   assert.ok(
@@ -374,6 +381,40 @@ t('产物必须已决策：提示词禁问句 + 追问补救 + 确定性删除�
   )
   assert.match(TS_MODEL, /export function polishNotes/, '代价提示必须有一个可单测的纯函数')
   assert.match(TS_COMPOSER, /polishNotes\(r\)/, 'Composer 必须真的用它（否则字段在、人看不见）')
+})
+
+t('上下文按两种场景组装：新会话无历史、会话中只取最近几轮（不整段塞历史）', () => {
+  // 用户的两类真实输入：新开会话时打的是第一句话（多塞任何东西都是噪声）；会话中打的是
+  // 「接着说」的半句话（缺了前几轮就有歧义）。两者公共部分同一份实现，差异只在会话上下文段。
+  assert.match(RUST_POLISH_ALL, /## AGENTS\.md 与规则/, '缺少工作区规则段');
+  assert.match(RUST_POLISH_ALL, /render_memory\(&crate::memory::collect\(cwd\)\)/, '缺少记忆索引段');
+  assert.match(RUST_POLISH_ALL, /## 用户原始指令/, '缺少「用户原始指令」段（两种场景都要有）');
+  assert.match(
+    RUST_POLISH_ALL,
+    /## 会话上下文/, '缺少「会话上下文」段（会话中看不到前几轮 → 改写拿不到当前意图）',
+  );
+  // 光有字面量不算：该段必须**真的被拼进 system**。2026-12 反向对照实测：
+  // 只把 `push_str` 改成条件恒假，上一条靠字面量的断言仍然全绿——门禁成了摆设。
+  assert.match(
+    RUST_POLISH_ALL,
+    /out\.push_str\("## 会话上下文/, '「会话上下文」段必须真的拼进上下文（只写字符串是假绿）',
+  );
+  // 裁剪粒度必须是「轮」而不是「条」：按条取会让「最近几轮」退化成「最近半轮」。
+  assert.match(RUST_POLISH_ALL, /const RECENT_TURNS: usize = \d+/, '必须有轮数上限常量');
+  assert.match(
+    RUST_POLISH_ALL,
+    /recent_context_messages/, '会话上下文必须走有界 SQL（不得 load_history 后内存筛）',
+  );
+  // 三类事实才进会话上下文：用户输入、提问决策、结论。
+  assert.match(RUST_POLISH_ALL, /crate::ask::TOOL_NAME/, '提问与用户的决策必须进会话上下文');
+  assert.match(RUST_POLISH_ALL, /crate::finish::TOOL_NAME/, '上一轮结论必须进会话上下文');
+  // 图片：用户输入带图时必须让模型看得见。
+  assert.match(RUST_POLISH_ALL, /MAX_CONTEXT_IMAGES/, '图片必须有上限常量（图像块直接计入体积）');
+  assert.match(RUST_POLISH_ALL, /llm_cfg\.vision/, '必须按模型视觉能力决定发不发图');
+  assert.match(
+    read('crates/app/src/routes/polish.rs'),
+    /images: Vec<crate::llm::ImagePart>/, '端点必须收草稿里的图（否则「按这个截图改」无从谈起）',
+  );
 })
 
 await runCases(cases)

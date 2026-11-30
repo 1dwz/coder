@@ -391,7 +391,9 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
    */
   const polishDraft = async () => {
     const text = draft.trim()
-    const invalid = validatePolishInput(text)
+    // 只有图片没文字时也要允许优化（用户往往先拖进截图再打「按这个改」）。
+    // 判据与 `submit` 同形：`validatePolishInput` 只看文字，所以空文字 + 有图这里直接放行。
+    const invalid = text ? validatePolishInput(text) : images.length > 0 ? null : '先写点内容再优化'
     if (invalid) {
       setError(invalid)
       return
@@ -402,7 +404,13 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
     const ac = new AbortController()
     inFlight.current = ac
     try {
-      const r = await polish.mutateAsync({ instruction: text, signal: ac.signal })
+      // **草稿里的图一起交**：截图 + 「按这个改」是最常见的用法，只发文字时模型
+      // 根本不知道「这个」是什么。`url` 只是本地预览用，只传 `mime` / `data`。
+      const r = await polish.mutateAsync({
+        instruction: text,
+        images: images.map(({ mime, data }) => ({ mime, data })),
+        signal: ac.signal,
+      })
       if (!canApplyPolish(r.instruction, text)) {
         setError('模型没有给出可用的改写（返回空或与原文相同），输入框内容未改动')
         return

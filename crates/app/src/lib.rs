@@ -87,6 +87,12 @@ mod tool_catalog;
 /// 工具参数 schema DSL：纯 JSON 构造，供工具定义与插件注册共用。
 mod tool_schema;
 mod tools;
+/// 本会话「上下文里的文件」（规则 `globs` 判定的唯一实现）。
+///
+/// 两个消费者：`agent`（真跑的 system 装配）与 `polish`（优化指令看到的规则集必须与真跑
+/// 同一批）。住仓库根是为了两个方向都不依赖（否则 `polish -> agent` 会与
+/// `agent -> title -> polish` 组成环）。
+mod touched;
 /// 交付前的验证门禁：改了文件就必须真跑过命令（`run_execs` 是唯一判据来源）。
 mod verification;
 mod win_dialog;

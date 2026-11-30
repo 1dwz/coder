@@ -413,7 +413,19 @@ export const api = {
    *
    * `signal` 由调用方传（切会话 / 卸载 / 用户主动取消）：不传就只能等到超时。
    */
-  polish: (sessionId: string, instruction: string, signal?: AbortSignal) =>
+  /**
+   * 指令优化：把输入框草稿（**连同草稿里的图片**）交后端改写一次，结果回填输入框。
+   *
+   * 为什么图片也要一起交（2026-12 操作者要求）：用户往往先拖进一张截图再打一句
+   * 「按这个改」——只发文字时模型根本不知道「这个」是什么，改写必然隔空猜。
+   * 后端侧有 [`crate::polish::MAX_CONTEXT_IMAGES`] 的上限且只在该模型支持视觉时才发。
+   */
+  polish: (
+    sessionId: string,
+    instruction: string,
+    images?: { mime: string; data: string }[],
+    signal?: AbortSignal,
+  ) =>
     request<{
       instruction: string
       has_context: boolean
@@ -425,7 +437,7 @@ export const api = {
       `/api/sessions/${encodeURIComponent(sessionId)}/polish`,
       {
         method: 'POST',
-        body: { instruction },
+        body: { instruction, ...(images?.length ? { images } : {}) },
         signal,
         timeoutMs: POLISH_TIMEOUT_MS,
       },

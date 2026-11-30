@@ -177,6 +177,12 @@ const cycles = sccs(adj, nodes).filter((c) => c.length > 1)
  * 2026-11-26 之前这里登记过 `state -> goal`：`AppState` 持有 `goal::state::GoalSlot`，而 `goal`
  * 又处处吃 `SharedState`。当时靠登记放行，代价是 `goal` 与小槽绑在一起。现在小槽下沉成
  * `crate::session_slot`（两个方向都不依赖），环消失了，登记随之清空。
+ *
+ * 2026-12 也**不走登记**：「优化指令的会话上下文」曾短时间让 `db -> polish` 长出来（
+ * 查询定义在 `db`、行形状定义在 `polish`），环是 `[polish, db]`。修法用的是**下沉**：
+ * 把 `ContextRow` 搬进 `db::types`，查询搬进 `db/messages.rs`，业务判断（哪些工具算
+ * 上下文）留在 `polish`。于是 `db -> polish` 消失，环也没了。
+ *
  * 若将来确有装配层必需边：登记要写明理由，并做反向对照（删掉登记 → 本门禁必须红）。
  */
 const ALLOWED_EDGES = new Set()

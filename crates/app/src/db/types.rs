@@ -319,6 +319,24 @@ pub struct RunInput {
     pub kind: Option<String>,
 }
 
+/// 会话上下文原料的一行（`Db::recent_context_messages` 的形状）。
+///
+/// **形状定义在 db 而不是 polish**：它是查询结果，查询在 `db`，于是类型也必须在 `db`。
+/// 定义在 `polish` 会让 `db -> polish` 成为一条只为类型而存在的依赖边，把两个原本
+/// 单向的模块连成一个环（实测被 `archAcyclic.test.mjs` 抓到）。
+///
+/// 只有「这一行是什么」这个判断留在 `polish`（它知道 `ask_user_question` 与 `finish_task`
+/// 的语义），本结构只挑列、不做任何业务判断。
+#[derive(Debug, Clone, Default)]
+pub struct ContextRow {
+    pub role: String,
+    pub content: String,
+    pub tool_name: Option<String>,
+    pub tool_args: Option<String>,
+    pub tool_result: Option<String>,
+    /// 随消息附带的图片（JSON 数组 `[{"mime":…,"data":…}]`，仅 user 消息会有）。
+    pub images: Option<String>,
+}
 /// 会话任务队列中的一条待执行输入（当前任务完成后自动作为新任务提交）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedRun {
