@@ -157,19 +157,14 @@ pub(super) async fn compact_with_llm(
     schemas: &[ToolSchema],
 ) -> anyhow::Result<context::CompactionResult> {
     let http = state.http.clone();
-    let mut cfg = llm_cfg.clone();
-    // 摘要不需要与主对话等量的输出预算；上限 8192 与 pi 一致，避免摘要调用本身挤爆窗口。
+    let cfg = llm_cfg.clone();
+    // **不给自己设 token 上限**（与 `title` / `polish` 一致，2026-11-30 操作者要求）：直接透传
+    // 模型配置的 `max_tokens`（`0` = 不写该字段，走上游默认）。
     //
-    // `max_tokens == 0` 表示「用户没设」，而 `build_request_with` 对 0 是**不写该字段**
-    // （走上游默认值）——`0.min(8192) == 0`，于是在最常见的配置下这里等于「摘要没有任何
-    // 输出上限」，与这行要防的事正好相反。压缩本就由上下文将满触发，一份超长摘要会连同
-    // 原历史一起进下一轮请求，正好把窗口撑破。这与辅助调用（`title` / `polish`）的口径不同：
-    // 那两个**透传**配置值，因为它们的输出由字符数封顶、不会把窗口撑破。
-    cfg.max_tokens = if cfg.max_tokens == 0 {
-        SUMMARY_MAX_TOKENS
-    } else {
-        cfg.max_tokens.min(SUMMARY_MAX_TOKENS)
-    };
+    // 旧实现把它封顶 8192（前三次修的是「0.min(8192) == 0 等于没封顶」，方向恰好相反）。最后
+    // 一次实测表明这个封顶的代价是真实的：摘要输出被截断 → `finish_reason=length` → 本函数
+    // `bail!` → 压缩整次作废并降级到硬裁剪。封顶的初衷（防撑破窗口）由别的闸门守着：
+    // 折叠后的长度仍受原对话本身的预算约束（`CompactionConfig`），而摘要永远比原文短。
     let summarize: context::SummarizeFn = Box::new(move |input: context::SummarizationInput| {
         Box::pin(async move {
             // 回放前缀与原对话请求共用同一份 tools（`input.tools`，由 context::compact
@@ -177,7 +172,9 @@ pub(super) async fn compact_with_llm(
             let reply =
                 crate::llm::chat_with_retry(&http, &cfg, &input.messages, &input.tools).await?;
             if reply.finish_reason.as_deref() == Some("length") {
-                anyhow::bail!("摘要输出被 max_tokens 截断（finish_reason=length）");
+                // 仍然保留：现在本地不再发 `max_tokens`，但**上游自己**也有默认上限。
+                // 被上游默认值截断的半截摘要不能当检查点用。
+                anyhow::bail!("摘要输出被上游的输出上限截断（finish_reason=length）");
             }
             reply
                 .message
@@ -188,12 +185,6 @@ pub(super) async fn compact_with_llm(
     });
     context::compact(messages, &CompactionConfig::default(), schemas, summarize).await
 }
-
-/// 摘要调用的输出上限（tokens）：不随主对话 max_tokens 放大，避免压缩调用自身撑爆窗口。
-///
-/// `pub(super)` 是为了让 `agent::tests` 能断言请求体里的值**来自这个常量**——手写 8192
-/// 会让「改了常量而用例没跟」变成假绿。
-pub(super) const SUMMARY_MAX_TOKENS: u64 = 8192;
 
 /// 压缩结果按**替换语义**落库（自动、溢出自恢复、手动三条路径**共用**的唯一入口）。
 ///

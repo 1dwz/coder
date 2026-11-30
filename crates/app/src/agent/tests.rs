@@ -4014,38 +4014,30 @@ async fn compactable_session(
     (state, dir, stub, sid, ids)
 }
 
-/// **摘要调用必须带 `max_tokens`，即使模型配置没设（0）。**
+/// **摘要调用也不自己设 token 上限**（与 `title` / `polish` 同一口径，2026-11-30 操作者要求）。
 ///
-/// 反向对照：把 `compact_with_llm` 里的 `cfg.max_tokens = cfg.max_tokens.min(...)`
-/// 改回原样（0.min(8192) == 0），请求体里就没有该字段，本用例红。
+/// 反向对照：把 `compact_with_llm` 里那句 `cfg.max_tokens` 封顶加回去（或改回回退到常量）
+/// → 本用例红（请求体里会出现 `max_tokens`）。
 ///
-/// 为什么：`build_request_with` 对 `max_tokens == 0` 的处理是**不写这个字段**
-/// （走上游默认值，见 `llm/http.rs`）。`SUMMARY_MAX_TOKENS` 的注释写着「避免摘要调用
-/// 本身挤爆窗口」——而 `0.min(8192) == 0` 在「用户没设上限」这个**最常见**的配置下
-/// 恰好取消了那个上限。摘要输出可以长到上游默认长度，而压缩是由上下文将满触发的：
-/// 那份超长摘要连同原历史一起进下一轮请求，正好会把窗口撑破。
+/// 旧口径恰好相反：前三轮修的都是「0.min(8192) == 0 等于没封顶」，于是给摘要调用硬填 8192。
+/// 实测的代价是：摘要被截断 → `finish_reason=length` → `compact_with_llm` 报错 → 整次压缩作废
+/// 并降级到硬裁剪。而封顶要防的「摘要撑破窗口」另有一道闸：折叠后的长度仍受原对话本身的
+/// 预算约束（`CompactionConfig`），摘要永远比原文短。
 ///
-/// 同一个 0 在辅助调用（`title` / `polish`）里现在是**透传**（不自己封顶，长度改由字符层限制）；
-/// **压缩不一样**，它必须自己封顶：摘要会和原历史一起进下一轮请求，一段超长摘要会把窗口
-/// 撑破——「不能跟着上游默认长度」在这条路径上是硬约束，不是为了好看。
+/// **`finish_reason == "length"` 的 fail-closed 保留**：本地不发 `max_tokens` 了，但上游自己
+/// 也有默认上限，被它截断的半截摘要仍然不能当检查点用。
 #[tokio::test]
-async fn 摘要调用在未设置max_tokens时仍按摘要上限封顶() {
+async fn 摘要调用不自己设max_tokens上限() {
     let (state, dir, stub, sid, _ids) = compactable_session("mc-summary-maxtokens").await;
     let out = crate::agent::manual_compact(&state, &sid).await.unwrap();
     assert!(out.compacted, "前提：这次压缩真的走到了摘要调用: {out:?}");
 
     let reqs = stub.requests();
     assert!(!reqs.is_empty(), "摘要调用必须真的发出请求");
-    let mt = reqs[0].get("max_tokens");
     assert!(
-        mt.is_some(),
-        "0 = 不写该字段 = 走上游默认值 = 摘要没有上限（与 SUMMARY_MAX_TOKENS 的用途相反）: {}",
-        serde_json::to_string_pretty(&reqs[0]).unwrap_or_default()
-    );
-    assert_eq!(
-        mt.and_then(|v| v.as_u64()),
-        Some(super::compaction::SUMMARY_MAX_TOKENS),
-        "没设上限时应回退到 SUMMARY_MAX_TOKENS"
+        reqs[0].get("max_tokens").is_none(),
+        "摘要调用不得自己设 token 上限（模型未设 = 不写该字段）: {:?}",
+        reqs[0].get("max_tokens")
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
