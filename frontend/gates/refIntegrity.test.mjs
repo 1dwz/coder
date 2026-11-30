@@ -983,7 +983,13 @@ register('⑪ 已删除子系统的符号不得出现在「当前状态」描述
    * 带「已删除/已移除/历史」等措辞的行按既有 `inHistoricalContext` 口径排除。
    */
   // 已整份删除的子系统 → 只属于它的符号。往这张表加词前先确认真的删干净了。
-  const REMOVED_SYMBOLS = ['decideRunEnd', 'submit_goal_draft', 'finish_goal', 'get_goal_status']
+  // `run_subagent` / `append_subagent_defs` / `find_codex` 属于 2026-12 整份移除的子代理
+  // （`subagent` 模块 + 宿主内置规则 `coder-subagent-delegation.md`）：要走外部执行器直接
+  // `run_command` 跑 `codex exec`，没有中间层可写。
+  const REMOVED_SYMBOLS = [
+    'decideRunEnd', 'submit_goal_draft', 'finish_goal', 'get_goal_status',
+    'run_subagent', 'append_subagent_defs', 'find_codex',
+  ]
   const bad = []
   for (const f of [...DOC_FILES, ...MEM_FILES]) {
     const lines = readFileSync(path.join(ROOT, f), 'utf8').split(/\r?\n/)
@@ -1075,3 +1081,8 @@ await runCases(cases)
 //   · 「历史声明被正确排除」也单独验过：带「已删除」的旧名注入**不报**（那是预期行为）。
 //   · 首次上线时它抓到过什么：`modeSuffix`（函数从未存在）、`EXPECTED_BYTES`（已随重构消失）、
 //     两处已删的 `toolsTab/toolsLive` 测试、`check-unused-imports` 缺 `.mjs` 后缀。
+//   · 用例 ⑪（已删除子系统的符号）反向对照（2026-12，删子代理时补）：
+//     往 `docs/CONFIGURATION.md` §6.1 的表格注入一行 ``| `run_subagent` | … |``（不带任何历史措辞）
+//     → 红并点名 `docs/CONFIGURATION.md:1704 引用了已删除的符号 run_subagent`；删掉该行即复绿。
+//     带「曾有」/「已整份移除」的行与历史小节按既有口径放行，也验过（本仓 DESIGN-codex-parity §3
+//     与 `.coder/memory/codex-CLI用法.md` 正靠这条活着）。
