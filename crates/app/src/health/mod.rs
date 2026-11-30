@@ -181,9 +181,6 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     // 瞬态失败（握手超时、子进程崩了一次）下一轮可能就好。两者的可执行动作完全不同
     // ——「改配置」 vs 「再等等」——所以 `failed_detail[].kind` 必须分开给。
     let (mcp_permanent, mcp_transient) = state.mcp.failure_kinds().await;
-    // 子代理（外部 codex CLI 进程）的并发占用：它是本进程起的子进程，无上限会撞满机器。
-    // 它**不**参与 `status` 判定：子代理跑完就没了，不是「当前状态坏了」。
-    let subagent_running = crate::subagent::running_count();
     // **只收「进程可用性」判据**（见 `snapshot` 的文档：外部能力缺失属于另一族）。
     // `mcp.failed` / `plugins.failed` 照旧如实报在各自分区里，但它们不进 `status`：
     // 一个按需加载的外部工具没连上，既不需要、也不能靠重启这个进程解决，
@@ -342,12 +339,6 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "idle": plugins_idle,
             "failed": plugins_failed,
             "failed_detail": plugins_failed_detail,
-        },
-        "subagent": {
-            // 正在跑的外部 codex 进程数。上限见 `subagent::MAX_CONCURRENT`，超限时
-            // 派发会被**立即拒绝**（不是排队）——这里报出来是为了让「模型总说派不出去」
-            // 有一个可查的现场，而不是只能靠翻日志。
-            "running": subagent_running,
         },
         "llm": {
             // null = 本次进程还没调用过 LLM（不等于「好的」，也不等于「坏的」）。

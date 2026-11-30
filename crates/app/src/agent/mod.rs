@@ -562,9 +562,6 @@ pub(crate) async fn assemble_tool_defs(
     crate::tool_assembly::append_conditional_defs(&mut defs, &skill_names, &command_names);
     // 目标工具：判据唯一实现在 `goal::enabled`（与续跑、用户命令同一函数）。
     crate::tool_assembly::append_goal_defs(&mut defs, crate::goal::enabled(&state.db));
-    // 子代理工具：本机装得了 codex CLI 才下发（否则下发一个注定报
-    // 「找不到 codex」的工具，只会诱使模型反复试）。
-    crate::tool_assembly::append_subagent_defs(&mut defs);
     // **不做任何裁剪**：`apply_pipeline` 由调用方（[`build_tool_defs`]）执行。
     (defs, skill_names, command_names)
 }

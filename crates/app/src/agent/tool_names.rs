@@ -117,10 +117,6 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "create_goal" => Some(crate::goal::tool::CREATE_GOAL_TOOL_NAME),
         "update_goal" => Some(crate::goal::tool::UPDATE_GOAL_TOOL_NAME),
         "get_goal" => Some(crate::goal::tool::GET_GOAL_TOOL_NAME),
-        // 子代理：模型常写成 `run-subagent`、并把 `_tool` 后缀带上（上半段的归一已处理）。
-        // 漏这一行会让它落到「未知工具」，而模型只看到「未知工具」时通常改成试
-        // 一个更模糊的名字，而不是回头读工具说明。
-        "run_subagent" => Some(crate::subagent::TOOL_RUN),
 
         _ => None,
     }
@@ -184,9 +180,6 @@ mod tests {
     /// `BuiltinTools::execute` 报「未知工具」。三道门禁全绿也拦不住这件事：
     /// 装配测试只看 defs 里有名字、单元测试直接调目标函数绕过了这张表、
     /// clippy 更不会说话。只有真任务会报——而它报得跟「工具不存在」一模一样。
-    ///
-    /// （原文这里写的是「单元测试直接调 `run_subagent`」，而本仓从来没有那个函数——
-    /// 2026-11-24 核对时才发现是写注释时的笔误，且同一句在前一段重复了一遍。）
     ///
     /// 判据取「`tool_assembly` 实际会追加的那些定义」作为**唯一事实源**，
     /// 而不是手写一份名字清单（手写清单自己会漂）。

@@ -97,7 +97,6 @@ pub(in crate::routes) async fn list_tools(
         crate::tools::mcp_reconnect::mcp_reconnect_tool_def_def(),
         crate::todo::tool_def_def(),
         crate::finish::tool_def_def(),
-        crate::subagent::tool_def(),
     ]
     .into_iter()
     .chain(crate::goal::tool::tool_defs());

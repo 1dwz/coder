@@ -52,7 +52,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/`、`context/` | 活跃注册表、事件出口、轮次循环、上下文压缩（分组 / 摘要 / 硬裁剪） | 不解析 HTTP |
 | 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
-| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`git/`、`memory.rs`、`thinking/`、`subagent/` | 能做什么 | 不管权限（权限在 `pipeline`）。`subagent/` 只负责派外部 `codex exec` 与有界等待，**不自实现 agent 循环**（见 `DESIGN-codex-parity.md` §3） |
+| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`git/`、`memory.rs`、`thinking/` | 能做什么 | 不管权限（权限在 `pipeline`） |
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
 | 交付读数 | `file_edits.rs`（+ `db/file_edits/`） | 写类工具（`write_file` / `edit_file`）执行前后的文件对比 → 增删行数；交付时装配 `finish_task` 的 `files` 块（只认本 run 的记账） | 不自己跑工具、不估算：读不出的文件（二进制 / 超上限）不计入并记日志；`run_command` 里写出的文件不在账上 |
 | 交付门禁 | `verification.rs`（+ `db/run_execs/`） | **改了文件就必须真跑过**：成功的 `run_command` / `run_background` 落 `run_execs`，`finish_task` 在解析参数前据此判一次（只认本 run）；`status=blocked` 放行，读不出读数时降级放行并告警 | 不解析结论文本、不猜意图：只回答「跑没跑过」，不问「跑通了没有」（后者由模型在 `checks` 块里按真实结果陈述） |

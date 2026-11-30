@@ -227,18 +227,6 @@ pub(super) async fn execute_tool_round(
                     )
                     .unwrap_or_default()),
                     Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, cwd, &args).await),
-                    // 子代理：把任务派给外部 codex CLI。这里只传 cwd 与取消信号——
-                    // 子代理**不共享本会话的历史与上下文**，它自己是一个完整 agent。
-                    Some(name) if name == crate::subagent::TOOL_RUN => Ok(
-                        crate::subagent::to_json(
-                            crate::subagent::execute(
-                                std::path::Path::new(cwd),
-                                &args,
-                                Some(call_ctx.cancel.clone()).flatten(),
-                            )
-                            .await,
-                        ),
-                    ),
                     Some(name) if name == crate::todo::TOOL_NAME => {
                         // 校验 + **落一份到 `session_todos`**（右栏「待办」块的数据源）。
                         // 为什么不在读侧去捞 messages：压缩会把较早的工具行藏起来，

@@ -84,22 +84,5 @@ pub fn append_goal_defs(defs: &mut Vec<common::ToolDef>, enabled: bool) {
     }
 }
 
-/// 追加子代理工具（`run_subagent`）：**本机真的能用** 时才下发。
-///
-/// 为什么判据是「找得到 codex 可执行文件」而不是「配置里开了开关」：
-/// 下发一个注定报「找不到 codex」的工具，等于诱使模型反复试错、白烧轮次
-/// （与 `append_conditional_defs` 里「无技能可加载就不给 `use_skill`」同一条纪律）。
-/// 用户看到的是工具**不存在**，而不是「有个工具但每次都失败」。
-pub fn append_subagent_defs(defs: &mut Vec<common::ToolDef>) {
-    if crate::subagent::find_codex().is_none() {
-        return;
-    }
-    let has = |defs: &Vec<common::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
-    let d = crate::subagent::tool_def();
-    if !has(defs, &d.name) {
-        defs.push(d);
-    }
-}
-
 #[cfg(test)]
 mod tests;
