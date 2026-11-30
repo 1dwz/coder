@@ -203,6 +203,49 @@ pub(in crate::routes) async fn rename_session(
     }
 }
 
+/// 重新生成会话标题（`POST /api/sessions/:id/title`）。
+///
+/// # 为什么要有这个端点（用户需求：标题生成应可配置、可重来）
+///
+/// 自动生成的标题有两个「一次就定死」的问题：原文是**首轮**那一句话（后来改了方向也不会
+/// 重算），而失败一次就永远停在目录名。用户手上唯一的补救是手打一个标题——但那正是
+/// 他想让模型替他做的事。这条端点把「再生成一次」变成一个动作。
+///
+/// 语义上就是「用户显式要求重新命名」，因此与自动生成只有一条差别：**不要求会话仍是
+/// 默认标题**（见 `title::regenerate_for_session`）。原文仍取会话的第一条 user 正文，
+/// 同一会话反复生成因此得到同一个题材的标题，而不是「最近在讲什么」。
+///
+/// 返回 `{ ok, title }`，`title` 是**确实入库**的那个值。
+///
+/// 错误分档（与 `polish` 同一口径：客户端据此决定是「改输入」还是「稍后重试」）：
+/// - 404：会话不存在；
+/// - 400：会话里还没有可概括的文字 / 未配置可用模型 / 上游没给出可用标题（原标题已保留）。
+///   这一档是「用户能自己处理」，与「服务端坏了」必须分开。
+pub(in crate::routes) async fn regenerate_title(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match crate::title::regenerate_for_session(&state, &id).await {
+        Ok(title) => {
+            // 通知已订阅该会话的前端刷新列表（与自动生成那条路径同一个事件）。
+            if let Some(sink) = state.runs.sink_for_session(&id) {
+                sink.emit(&crate::event::ChatEvent::SessionTitle {
+                    session_id: id.clone(),
+                });
+            }
+            Json(serde_json::json!({ "ok": true, "title": title })).into_response()
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("会话不存在") {
+                session_not_found()
+            } else {
+                bad_request(crate::text::truncate_chars(&msg, 500))
+            }
+        }
+    }
+}
+
 /// 置顶工作区列表（侧栏「置顶」分组）。返回 `{pins: [cwd...]}`。
 ///
 /// 置顶是**工作区级**的：置顶的工作区即使没有任何会话也应在侧栏常驻，

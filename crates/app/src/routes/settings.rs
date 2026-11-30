@@ -8,6 +8,12 @@ pub(in crate::routes) struct SettingsDto {
     pub(in crate::routes) skills_dir: String,
     pub(in crate::routes) llm_models: Vec<crate::settings::ModelCfg>,
     pub(in crate::routes) llm_active: String,
+    /// 会话标题生成专用的模型名（空 = 跟随默认模型）。
+    ///
+    /// 与 `llm_active` **并列**而不是共用：标题生成是辅助调用，用户有权让它走一个
+    /// 更便宜的模型，而默认模型是主对话的。执行期只看 `Purpose::Title` 那条链。
+    #[serde(default)]
+    pub(in crate::routes) llm_title_model: String,
     /// **各用途的解析结果**（主对话 / 默认模型）：界面据此显示
     /// 「这个用途实际在用哪个模型、值来自哪一层、哪条绑定失效了」。
     ///
@@ -96,26 +102,46 @@ impl ThinkingOptions {
 }
 
 /// 组装各用途的解析视图。
+///
+/// 每一项都是 `settings::resolve_model` 的**投影**，不在这里重算任何东西：
+/// 前端再推一遍必然与执行期分叉，而分叉的表现是「界面说 A、实际用 B」。
 fn purpose_views(state: &SharedState) -> Vec<PurposeView> {
     let db = &state.db;
     let chat =
         crate::settings::resolve_model(db, crate::settings::Purpose::Chat { session_id: None });
-    // 默认模型名只读一次：它是两个字段的共同事实源，读两遍时中间若有一次读库抖动，
+    let title = crate::settings::resolve_model(db, crate::settings::Purpose::Title);
+    // 绑定名只读一次：它是两个字段的共同事实源，读两遍时中间若有一次读库抖动，
     // `bound` 与 `configured` 会对同一件事给出相反答案（一个空、一个非空）。
     let bound = crate::settings::default_model_name(db);
-    let configured = !bound.is_empty();
-    vec![PurposeView {
-        kind: "chat".into(),
-        bound,
-        effective: chat
-            .model
-            .as_ref()
-            .map(|m| m.name.clone())
-            .unwrap_or_default(),
-        source: chat.source,
-        problems: chat.problems,
-        configured,
-    }]
+    let title_bound = crate::settings::title_model_name(db);
+    vec![
+        PurposeView {
+            kind: "chat".into(),
+            bound: bound.clone(),
+            effective: chat
+                .model
+                .as_ref()
+                .map(|m| m.name.clone())
+                .unwrap_or_default(),
+            source: chat.source,
+            problems: chat.problems,
+            configured: !bound.is_empty(),
+        },
+        // 标题这一行的 `bound` 为空时前端会显示「跟随上一层」——那正是真实语义
+        // （标题链的第二层就是默认模型）。
+        PurposeView {
+            kind: "title".into(),
+            bound: title_bound.clone(),
+            effective: title
+                .model
+                .as_ref()
+                .map(|m| m.name.clone())
+                .unwrap_or_default(),
+            source: title.source,
+            problems: title.problems,
+            configured: !title_bound.is_empty(),
+        },
+    ]
 }
 
 #[derive(Deserialize)]
@@ -197,6 +223,10 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         Ok(v) => v,
         Err(e) => return server_err(e),
     };
+    let llm_title_model = match get(crate::settings::TITLE_MODEL_KEY) {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
+    };
     // 探测放最后：`lan_urls()` 要起一次 `netstat -rn` 子进程并枚举网卡，而上面任何一次
     // 读库失败都会以 500 收场。先做完所有可能失败的读，再付这笔开销——否则 DB 故障时
     // 每次打开设置页都白跑一个子进程（见 `.coder/rules/7x24服务器标准.md` 的有界性要求）。
@@ -205,6 +235,7 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         skills_dir,
         llm_models: crate::settings::load_models(&state.db),
         llm_active,
+        llm_title_model,
         model_purposes: purpose_views(&state),
         model_references: crate::settings::references(&state.db),
         thinking: ThinkingOptions::current(),
@@ -402,6 +433,13 @@ pub(in crate::routes) struct SettingsPut {
     pub(in crate::routes) skills_dir: Option<String>,
     pub(in crate::routes) llm_models: Option<Vec<crate::settings::ModelCfg>>,
     pub(in crate::routes) llm_active: Option<String>,
+    /// 会话标题生成专用的模型名（空串 = 清除绑定、回到跟随默认模型）。
+    ///
+    /// 与 `llm_active` **分开处理**：改模型列表时不得连带重置它（那条路径上的 2026-10-29
+    /// 事故就是这么来的——`llm_active` 被无条件 `or_else(|| models.first())` 静默换掉）。
+    /// 这里只认「显式传了才写」，并且写完不再做任何推导。
+    #[serde(default)]
+    pub(in crate::routes) llm_title_model: Option<String>,
     /// 局域网监听开关（保存后立即生效，无需重启）
     #[serde(default)]
     pub(in crate::routes) lan_enabled: Option<bool>,
@@ -483,6 +521,16 @@ pub(in crate::routes) async fn put_settings(
         } else if let Some(active) = &req.llm_active {
             // 仅切换当前模型
             state.db.set_setting("llm_active", active)?;
+        }
+        // 标题模型绑定：**原样写入**（含空串 = 清除绑定、跟随默认）。
+        //
+        // 不做「名字不在列表里就回落默认」这类推导：那会让「先改绑、后加模型」的两步操作
+        // 中的第一步静默失效；而失效绑定本身由 `resolve_model` 跳过并记 problem，
+        // 界面上的「N 处失效」徽标会如实显示。
+        if let Some(title_model) = &req.llm_title_model {
+            state
+                .db
+                .set_setting(crate::settings::TITLE_MODEL_KEY, title_model.trim())?;
         }
         // 提问设置：钳制到合法范围后写库。钳制（而不是 400 拒绝）
         // 与其它设置的宽容口径一致：写错一个数字不该让整份设置存不进去。

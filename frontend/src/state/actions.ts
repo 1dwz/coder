@@ -344,6 +344,20 @@ export function useSessionActions() {
       await qc.invalidateQueries({ queryKey: queryKeys.sessions })
       return r
     },
+    /**
+     * 重新生成会话标题（`POST /api/sessions/:id/title`）。
+     *
+     * 与 `rename` 共用同一个失效面（只刷 `sessions`）：它改的也是元数据，不是一次活动
+     * （写入走 `rename_session_if_default`，不碰 `updated_at`，所以列表顺序不变）。
+     *
+     * **不做乐观更新**：新标题是上游模型写的，前端猜不出来——猜一个放上去就是伪造服务端
+     * 事实，F5 后会凭空消失。等待期间由调用方的忙态说话。
+     */
+    async regenerateTitle(id: string) {
+      const r = await api.regenerateTitle(id)
+      await qc.invalidateQueries({ queryKey: queryKeys.sessions })
+      return r
+    },
     async newWorkspace() {
       const r = await api.newWorkspace()
       return r.cwd

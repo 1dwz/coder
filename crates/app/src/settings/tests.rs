@@ -65,7 +65,52 @@ fn 会话级模型解析_优先级与失效回落() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 没有任何可用模型时 `resolve_model` 给出 `None`（mock 模式），而不是报错或 panic。
+/// 标题模型绑定：该写进去、该读出来、失效时跳过并如实报 problem。
+///
+/// 为什么必须单独有一条：它是一条**新长出来的解析分支**，而失败的形态全是静默的——
+/// 写进去没生效（用户改了刷新又变回去）、或者写了一个不存在的名字后标题干脆不再生成
+/// （侧栏永远停在目录名，而任务照跑、日志也无法归因）。
+///
+/// 反向对照（已实测）：把 `Purpose::Title` 分支从 `resolve_model` 里删掉 →
+/// 第 ① 条立即变红（标题走到了默认模型）。
+#[test]
+fn 标题模型绑定_写入生效与失效回落() {
+    let (db, dir) = tmp_db("coder-test-title-model");
+    let models = vec![model("A", "http://a"), model("便宜", "http://c")];
+    save_models(&db, &models, "A").unwrap();
+
+    // 未绑定 → 跟随默认模型（链条第二层），而不是「无可用模型」
+    let r = resolve_model(&db, Purpose::Title);
+    assert_eq!(r.model.unwrap().name, "A");
+    assert_eq!(r.source, Some(ModelSource::Default));
+
+    // 绑定后 → 就是它，来源如实是「用途绑定」
+    db.set_setting(TITLE_MODEL_KEY, "便宜").unwrap();
+    let r = resolve_model(&db, Purpose::Title);
+    assert_eq!(r.model.unwrap().name, "便宜");
+    assert_eq!(r.source, Some(ModelSource::PurposeBinding));
+    // 主对话**不受影响**：两个用途各走各的链
+    assert_eq!(active_model(&db).unwrap().name, "A");
+
+    // 绑定到一个不存在的名字 → 跳过并回落默认，**且如实报 problem**
+    db.set_setting(TITLE_MODEL_KEY, "不存在的模型").unwrap();
+    let r = resolve_model(&db, Purpose::Title);
+    assert_eq!(r.model.unwrap().name, "A");
+    assert!(
+        r.problems.iter().any(|p| p.contains("不存在的模型")),
+        "失效绑定必须如实上报: {:?}",
+        r.problems
+    );
+
+    // 引用表要能说出「谁在用这个模型」（删模型时的提示靠它）
+    db.set_setting(TITLE_MODEL_KEY, "便宜").unwrap();
+    let refs = references(&db);
+    assert_eq!(refs.get("便宜").unwrap(), &vec!["会话标题".to_string()]);
+    assert_eq!(refs.get("A").unwrap(), &vec!["默认模型".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn 无可用模型时返回None() {
     let (db, dir) = tmp_db("coder-test-model-none");
@@ -180,6 +225,21 @@ fn 引用计数覆盖各用途() {
     assert_eq!(refs.get("A").unwrap(), &vec!["默认模型".to_string()]);
     // 未被引用的模型不出现在表里（界面据此显示「未被引用」）
     assert!(!refs.contains_key("B"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 文案口径：同一模型同时是默认模型又绑了标题时，两个用途都要列出来。
+#[test]
+fn 同一个模型被两个用途引用时都列出来() {
+    let (db, dir) = tmp_db("coder-test-model-refs-same");
+    save_models(&db, &[model("A", "http://a")], "A").unwrap();
+    db.set_setting(TITLE_MODEL_KEY, "A").unwrap();
+    let refs = references(&db);
+    assert_eq!(
+        refs.get("A").unwrap(),
+        &vec!["默认模型".to_string(), "会话标题".to_string()],
+        "删掉这个模型会同时影响两处，提示必须说全"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -2038,12 +2038,25 @@ async fn 设置视图带出各用途的生效模型与来源() {
     assert_eq!(chat["source"], "default");
     assert_eq!(
         body["model_purposes"].as_array().unwrap().len(),
-        1,
-        "只剩主对话一条用途"
+        2,
+        "两条用途：主对话 + 会话标题"
     );
 
     // 引用表：删除提示据此生成（少一项就会出现「删了才发现某用途指向它」）
     assert_eq!(body["model_references"]["默认"][0], "默认模型");
+
+    // 用途视图里有「会话标题」这一行：它的绑定为空时**跟随默认模型**（链的第二层），
+    // 而不是报成「无可用模型」——这两件事在界面上完全同形，用户会去排查一个不存在的故障。
+    let title = body["model_purposes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "title")
+        .expect("用途视图必须含会话标题这一行（否则设置页里没有它的绑定入口）");
+    assert_eq!(title["bound"], "", "未绑定时 binding 为空 = 跟随默认模型");
+    assert_eq!(title["configured"], false);
+    assert_eq!(title["effective"], "默认", "未绑定时生效值就是默认模型");
+    assert_eq!(title["source"], "default", "来源必须如实说是「默认模型」");
 
     // 思考可选项与降级状态由后端下发（前端不硬编码等级表/格式表）
     assert_eq!(body["thinking"]["levels"][0], "off");
@@ -2079,6 +2092,7 @@ async fn 改模型不得静默重置默认模型() {
         goal_enabled: None,
         goal_max_token_budget: None,
         goal_max_turns: None,
+        llm_title_model: None,
     };
 
     // 初始：两个模型，默认第二个（刻意不是列表首项）
@@ -2173,6 +2187,7 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         goal_enabled: None,
         goal_max_token_budget: None,
         goal_max_turns: None,
+        llm_title_model: None,
     };
     let body_of = |state: &crate::state::SharedState| get_settings(State(state.clone()));
 
@@ -2217,6 +2232,215 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         60,
         "省略字段必须是「不动」，否则另一个分区的一次保存会把它重置"
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `llm_title_model`（会话标题模型）：**能写也能读**，且**不影响**默认模型。
+///
+/// 为什么必须有一条「写进去能不能读出来」：这个项目已经踩过一次「只在读侧存在」的
+/// 形态——写侧没有同名字段，PUT 被 serde 静默丢掉并返回 204，用户改了刷新又变回去，
+/// 而日志/响应/界面都没任何异常。
+///
+/// 第二条判据同样重要：它是一条**辅助用途**的绑定，不得在写时被「改成默认模型」
+/// 那类推导顺手重算（2026-10-29 那次默认模型被静默重置的事故同形）。
+///
+/// 反向对照（已实测）：把 `put_settings` 里写这个键的那一段删掉 → 第一条红（读到空串）。
+#[tokio::test]
+async fn 标题模型可写可读且不影响默认模型() {
+    let (state, dir) = crate::test_support::state("settings-title-model");
+    let put = |title: Option<&str>, models: Option<Vec<crate::settings::ModelCfg>>| SettingsPut {
+        skills_dir: None,
+        llm_models: models,
+        llm_active: None,
+        lan_enabled: None,
+        ask_timeout_secs: None,
+        goal_enabled: None,
+        goal_max_token_budget: None,
+        goal_max_turns: None,
+        llm_title_model: title.map(str::to_string),
+    };
+
+    // 先写入两个模型，默认是 A
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put(
+            None,
+            Some(vec![
+                settings_model("A", "http://a"),
+                settings_model("便宜", "http://c"),
+            ]),
+        )),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(crate::settings::default_model_name(&state.db), "A");
+
+    // ① 写绑定 → GET 如实回显
+    let res = put_settings(State(state.clone()), axum::Json(put(Some("便宜"), None))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    let body = crate::test_support::json_body(get_settings(State(state.clone())).await).await;
+    assert_eq!(body["llm_title_model"], "便宜", "写进去必须能读出来");
+    assert_eq!(
+        body["model_purposes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["kind"] == "title")
+            .unwrap()["effective"],
+        "便宜",
+        "用途视图必须反映绑定（否则界面说 A、实际用 B）"
+    );
+    assert_eq!(
+        crate::settings::default_model_name(&state.db),
+        "A",
+        "改标题模型不得连带改默认模型"
+    );
+
+    // ② 空串 = 清除绑定、回到跟随默认（不是 400，也不是保留旧值）
+    let res = put_settings(State(state.clone()), axum::Json(put(Some(""), None))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(crate::settings::title_model_name(&state.db), "");
+    assert_eq!(
+        crate::settings::title_model(&state.db).unwrap().name,
+        "A",
+        "清除绑定后应回到默认模型"
+    );
+
+    // ③ 省略该字段 = 不动它（各分区局部保存互不干扰）
+    put_settings(State(state.clone()), axum::Json(put(Some("便宜"), None))).await;
+    put_settings(State(state.clone()), axum::Json(put(None, None))).await;
+    assert_eq!(
+        crate::settings::title_model_name(&state.db),
+        "便宜",
+        "省略字段必须是「不动」，否则别的分区保存一次就会把它重置"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 重新生成标题的端点：**不要求会话仍是默认标题**，原文取第一条 user 正文。
+///
+/// 三条判据（每一条都对应一个具体的错误实现）：
+/// ① 已手改过的标题也能被重新生成（否则用户只好手打，而这就是他想让模型做的事）；
+/// ② 原文**固定取第一条** user 正文（取「最后一条」会让同一会话反复生成出不同题材的标题）；
+/// ③ 没有正文时回 **400 + 可执行文案**，且**不发上游请求**（否则模型对着 system 编一个，
+///    正是「会话标题生成器」那个线上缺陷）。
+///
+/// 反向对照（已实测）：把 `regenerate_for_session` 里的 `first_user_content` 换成
+/// 「取最后一条」→ ② 变红；把它改回「先过 `is_default_title`」→ ① 变红。
+#[tokio::test]
+async fn 重新生成标题用第一条user正文且不受默认标题闸门限制() {
+    use axum::extract::State as AxumState;
+    use axum::routing::post;
+    use axum::Router;
+
+    let (state, dir) = crate::test_support::state("title-regenerate");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    // 用户已经手改过标题：自动生成的闸门（`is_default_title`）会拒绝，重新生成不该拒绝。
+    state.db.rename_session(&sid, "用户手改的标题").unwrap();
+
+    use crate::db::NewMessage;
+    let m1 = state
+        .db
+        .insert_message(&sid, NewMessage::user("把登录页面的跳转修一下"))
+        .unwrap();
+    state
+        .db
+        .insert_message(&sid, NewMessage::user("顺便看看侧栏的排序"))
+        .unwrap();
+    let _ = m1;
+
+    // 桩网关记录收到的 user 正文，回一个固定标题
+    #[derive(Clone)]
+    struct St {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+    async fn handler(
+        AxumState(st): AxumState<St>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::Json<serde_json::Value> {
+        st.seen.lock().unwrap().push(body);
+        axum::Json(serde_json::json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "修复登录跳转"},
+                "finish_reason": "stop"
+            }]
+        }))
+    }
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler))
+        .with_state(St { seen: seen.clone() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 标题用途单独绑一个模型：证明端点走的是 `Purpose::Title` 那条链，而不是主对话的。
+    let cfg = crate::settings::ModelCfg {
+        name: "标题模型".into(),
+        base_url: format!("http://{addr}/v1"),
+        api_key: "k".into(),
+        model: "title-m".into(),
+        ..crate::settings::ModelCfg::default()
+    };
+    crate::settings::save_models(&state.db, &[cfg], "标题模型").unwrap();
+    state
+        .db
+        .set_setting(crate::settings::TITLE_MODEL_KEY, "标题模型")
+        .unwrap();
+
+    let resp = regenerate_title(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let body = crate::test_support::json_body(resp).await;
+    assert_eq!(body["title"], "修复登录跳转", "必须如实返回入库的那个值");
+    assert_eq!(
+        state.db.get_session(&sid).unwrap().unwrap().title,
+        "修复登录跳转",
+        "用户手改过的标题也必须能被重新生成覆盖（这就是这个功能的意义）"
+    );
+
+    // ② 原文是**第一条** user 正文。
+    //    取一份副本再释放锁：下面还要 `.await`，而 `MutexGuard` 跨 `await` 持着会被
+    //    clippy 拦（`await_holding_lock`），也确实可能在 await 期间卡住别的读者。
+    let (sent_len, text) = {
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 1, "一次生成只发一个请求");
+        let user = sent[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .expect("请求里必须有 user 消息");
+        (
+            sent.len(),
+            user["content"].as_str().unwrap_or("").to_string(),
+        )
+    };
+    assert_eq!(sent_len, 1);
+    assert!(
+        text.contains("登录页面的跳转"),
+        "重新生成固定用第一条 user 正文（否则同一会话每次得到不同题材的标题）: {text}"
+    );
+    assert!(!text.contains("侧栏的排序"), "不得用最后一条消息: {text}");
+
+    // ③ 没有正文的会话：400 + 可执行文案，且**不发上游请求**
+    let sid2 = state.db.create_session(&cwd).unwrap().id;
+    let before = seen.lock().unwrap().len();
+    let resp = regenerate_title(State(state.clone()), AxumPath(sid2.clone())).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        before,
+        "没有正文时不得发上游请求（发了就会拿到模型自己编的名字）"
+    );
+
+    // 会话不存在 → 404（不是 400：客户端据此走「会话已删」分支）
+    let resp = regenerate_title(State(state.clone()), AxumPath("__nope__".to_string())).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3147,6 +3371,7 @@ async fn 默认轮次预算只接受可选项() {
         goal_enabled: None,
         goal_max_token_budget: None,
         goal_max_turns: n,
+        llm_title_model: None,
     };
     let res = put_settings(State(state.clone()), axum::Json(put(Some(10)))).await;
     assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);

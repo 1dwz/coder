@@ -11,6 +11,10 @@
 //! [`resolve_model`] 一个函数里（每个用途一条显式链条，不散落在调用点）：
 //!
 //! - [`Purpose::Chat`]（主对话）：会话级指定 → 默认模型 → 首个可用模型。
+//! - [`Purpose::Title`]（会话标题生成）：标题模型 → 默认模型 → 首个可用模型。
+//!   链头是**自己的绑定**（`llm_title_model`），因为标题生成是每次新建会话都要跑的
+//!   一次短输出调用：让它跟主对话走同一个（往往是最大最贵的那个）模型，既慢又贵，
+//!   而它只需要「读一句话、写一句话」的能力。
 //!
 //! # 两条宽容原则（与 `tool_policy` 同口径）
 //!
@@ -177,6 +181,9 @@ pub struct ModelIdentity {
 pub enum Purpose<'a> {
     /// 主对话。`session_id` 为 `None` 时等价于「纯默认模型」。
     Chat { session_id: Option<&'a str> },
+    /// 会话标题生成（`title::generate_for_session`）。**没有会话级指定**：
+    /// 标题是会话的属性，用哪个模型写它是全局偏好，不按会话分叉。
+    Title,
 }
 
 /// 生效值来自哪一层（界面据此显示「→ X（来自默认）」）。
@@ -185,6 +192,8 @@ pub enum Purpose<'a> {
 pub enum ModelSource {
     /// 该会话显式指定（`session_models`）。
     SessionOverride,
+    /// 该用途显式绑定的模型（`llm_title_model` 等专用绑定键）。
+    PurposeBinding,
     /// 默认模型（`llm_active`）。
     Default,
     /// 未配置默认模型时取到的首个可用模型。
@@ -289,6 +298,26 @@ pub fn active_model_for_session(db: &Db, session_id: Option<&str>) -> Option<Mod
     resolve_model(db, Purpose::Chat { session_id }).model
 }
 
+/// 标题生成用途绑定的设置键。
+///
+/// 与 `llm_active`（默认模型）**并列**而不是复用它：标题生成是辅助调用，
+/// 用户有权让它走一个更便宜/更快的模型，而默认模型是主对话的。
+pub const TITLE_MODEL_KEY: &str = "llm_title_model";
+
+/// 标题生成用途解析出的模型名（空 = 跟随默认模型）。
+///
+/// 读库失败时返回空串，**只用于展示**；执行期走 [`resolve_model`]，那边把读失败
+/// 与「没配」分开处理（读失败会让 `load_models` 返回空表 → 无可用模型 → 跳过标题生成，
+/// 而不是静默换一个模型去冒用别人的额度）。
+pub fn title_model_name(db: &Db) -> String {
+    get(db, TITLE_MODEL_KEY).trim().to_string()
+}
+
+/// 标题生成用途的解析（内部走统一的 [`resolve_model`]）。
+pub fn title_model(db: &Db) -> Option<ModelCfg> {
+    resolve_model(db, Purpose::Title).model
+}
+
 /// 解析某个用途应当使用的模型（**唯一实现**，每条链条在此显式展开）。
 pub fn resolve_model(db: &Db, purpose: Purpose<'_>) -> Resolution {
     let models = load_models(db);
@@ -334,6 +363,15 @@ pub fn resolve_model(db: &Db, purpose: Purpose<'_>) -> Resolution {
                 take(&name, ModelSource::SessionOverride, &mut result);
             }
         }
+        Purpose::Title => {
+            // 标题专用绑定：同样「失效就跳过并记 problem」，不因为一个写错的名字
+            // 就让会话标题彻底不生成（那时侧栏会永远停在目录名）。
+            take(
+                &title_model_name(db),
+                ModelSource::PurposeBinding,
+                &mut result,
+            );
+        }
     }
 
     if result.model.is_some() {
@@ -376,6 +414,10 @@ pub fn references(db: &Db) -> std::collections::BTreeMap<String, Vec<String>> {
     let name = default_model_name(db);
     if !name.trim().is_empty() {
         out.entry(name).or_default().push("默认模型".to_string());
+    }
+    let title = title_model_name(db);
+    if !title.trim().is_empty() {
+        out.entry(title).or_default().push("会话标题".to_string());
     }
     out
 }

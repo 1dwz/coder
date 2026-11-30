@@ -51,6 +51,7 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | --- | --- |
 | `llm_models` | JSON 数组，全部模型配置（`ModelCfg`） |
 | `llm_active` | **默认模型**名（对应 `llm_models[].name`） |
+| `llm_title_model` | **会话标题生成**专用模型名（空 = 跟随默认模型；用途见 §1.1） |
 | `skills_dir` | **全局**技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`）；工作区内的 `.coder/skills` 不受它影响且优先于它 |
 
 > 早期版本的单模型字段（`llm_base_url` / `llm_api_key` / `llm_model`）已不再合成、也不再写入：
@@ -64,6 +65,13 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | 用途 | 解析链（从左到右优先） |
 | --- | --- |
 | 主对话 | 会话级指定（`session_models`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
+| 会话标题 | **标题模型**（`llm_title_model`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
+
+**为什么标题要单独一条链**：自动标题是每次新建会话都要跑一次的短输出调用（64 token 封顶），
+让它跑在用户为「写代码」选的（往往是最大最贵的）模型上，既慢又贵，而它只需要「读一句话、
+写一句话」的能力。设置页「模型 → 用途绑定」里有一行「会话标题」，留空就是跟随默认。
+标题调用的重试与总时限也独立于主对话（2 次 / 120s，见 `title::TITLE_MAX_RETRIES`）：
+它在后台跑、没人在等，抖两次不成就保留原标题。
 
 - **解析不报错，失效要可见**：候选模型被删/改名/未启用（`base_url` 为空）时**跳过并继续下一层**，
   同时把「哪个绑定没生效」记进 `GET /api/settings` 的 `model_purposes[].problems`，
@@ -309,6 +317,14 @@ curl -X PUT http://127.0.0.1:7610/api/settings \
 curl -X PUT http://127.0.0.1:7610/api/settings \
   -H "Content-Type: application/json" \
   -d '{"llm_active": "deepseek-v3"}'
+
+# 会话标题生成单独指定一个便宜的模型（否则跟随默认模型）；空串 = 清除绑定
+curl -X PUT http://127.0.0.1:7610/api/settings \
+  -H "Content-Type: application/json" \
+  -d '{"llm_title_model": "deepseek-v3"}'
+
+# 让某条会话重新生成标题（取它的第一条 user 正文；已手改过的也会被覆盖）
+curl -X POST http://127.0.0.1:7610/api/sessions/<id>/title
 
 # 查看当前配置
 # 响应含 model_purposes（各用途的生效模型与来源）/ model_references（谁引用了哪个模型）
@@ -964,15 +980,23 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 | `GET /api/workspaces/names` | `{ names: [{cwd, name}] }` | 工作区别名列表 |
 | `POST /api/workspaces/rename` | `{ names }` | body `{cwd, name}`；`name` 去空白后为空 = **清除别名**（回落目录名） |
 | `POST /api/sessions/:id/rename` | `{ ok, title }` | body `{title}`。**先判归属再判内容**：会话不存在 404、DB 故障 500、归一后为空 400。`title` 是**归一化后实际入库**的值 |
+| `POST /api/sessions/:id/title` | `{ ok, title }` | **重新生成标题**（无 body）。取本会话**第一条** user 正文（从库里查），用「用途绑定 → 会话标题」那个模型重算。**不要求**会话仍是默认标题——这条就是给「已手改过但想重来」准备的。会话不存在 404；没有可概括的文字 / 上游没给出可用标题 400（原标题保留） |
 
 ### 会话标题的三个来源
 
 1. 建会话时 = 工作目录 basename（`paths::cwd_basename`，与判定默认值共用同一实现）。
 2. 首轮用户消息后由 LLM 自动生成一次（`title::generate_for_session`，后台非阻塞、失败只 warn、
-   不写 messages）。闸门是 `is_default_title(标题 == basename)`，**因此手动改过名后不会被覆盖**。
+   不写 messages）。**用哪个模型**由 `llm_title_model` 决定（未绑定则跟随默认模型，见 §1.1）。
+   闸门是 `is_default_title(标题 == basename)`，**因此手动改过名后不会被覆盖**。
    固有歧义（有意接受）：把标题改回恰好等于目录名会被视作「仍是默认值」，可能被重新生成一次。
    **首轮正文为空的（只发了图片）不生成**：标题模型拿到的预览是空串，它只能对着自己的 system
    编一个名字（实测把一个纯图片会话命名成「会话标题生成器」），而「只生成一次」会让那个名字永久留着。
+2′. **手动重新生成**：顶栏标题旁的 `↻`（`POST /api/sessions/:id/title`）。
+   自动生成只有一次机会，而且失败一次就永远停在目录名；用户唯一的手动补救是手打一个，
+   而那正是他想让模型替他做的事。这条**不要求**会话仍是默认标题，原文仍取**第一条** user 正文
+   （不取「最近在讲什么」）——否则同一会话在不同时间点会得到题材完全不同的标题。
+   写入仍走 `rename_session_if_default(新值, 发起时的旧值)`：上游调用的几秒里用户又手改了一次，
+   他的字不会被换掉。
 3. 用户手动重命名：侧栏会话行的铅笔图标，或**聊天顶栏的标题**（同样带铅笔），进入内联输入框，
    Enter/失焦提交、Esc 取消。顶栏也要能改名，是因为侧栏可折叠、窄屏还会整列隐藏 ——
    「现在在哪条任务上」不该只在侧栏说得出。两处共用一份编辑态，按**发起入口**决定在哪渲染输入框

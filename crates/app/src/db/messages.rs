@@ -283,6 +283,42 @@ impl Db {
         Ok(out)
     }
 
+    /// 会话内**第一条** user 正文（`kind IS NULL`，即人真正说过的话）。
+    ///
+    /// 为什么需要它（2026-12，加「重新生成标题」时）：`title::generate_for_session` 的原文
+    /// 来自**首轮** run 的 `user_content`（内存里的那份），而重新生成发生在会话任意时刻，
+    /// 那一步已经没有首轮 run 了。若改成「取当前最后一条消息」，同一会话在不同时间点会
+    /// 得到题材完全不同的标题——而标题是「这条会话在讲什么」的稳定标识，不是「最近在讲什么」。
+    ///
+    /// 口径三条，与 [`Db::recent_text_messages`] 对齐：
+    /// - 排除注入段（`kind IS NULL`）：首轮上下文段不是人说过的话；
+    /// - 不看 `superseded_by`：压缩会把早期消息折叠掉，而「第一句话」的语义在压缩前后不变
+    ///   （按折叠后的可见集取会让一条聊了很久、已压过几次的会话取不到任何东西）；
+    /// - `substr` 在 SQL 层截断，不要一条几十万字符的首轮需求整个读进内存。
+    ///
+    /// 无正文时返回 `Ok(None)`（不是错误）：调用方据此给出「这个会话还没有可概括的文字」。
+    pub fn first_user_content(
+        &self,
+        session_id: &str,
+        max_chars: usize,
+    ) -> anyhow::Result<Option<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT substr(COALESCE(content,''), 1, ?2) FROM messages
+             WHERE session_id=?1 AND kind IS NULL AND role='user'
+               AND TRIM(COALESCE(content,'')) <> ''
+             ORDER BY COALESCE(surface_seq, id) ASC, id ASC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(rusqlite::params![session_id, max_chars as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
+        match rows.next() {
+            Some(v) => Ok(Some(v?)),
+            None => Ok(None),
+        }
+    }
+
     /// 压缩落库（单事务）：插入摘要行，并把被取代的历史行标记为 `superseded_by`。
     ///
     /// - `summary_content` 已是 JSON 信封（`{summary, checkpoint, tokens_before, tokens_after, dropped_count}`），

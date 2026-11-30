@@ -39,7 +39,10 @@ import {
  *
  * ## 与「用途绑定」的关系
  *
- * 用途绑定只有主对话一处（`llm_active`）。
+ * ## 与「用途绑定」的关系
+ *
+ * 用途绑定有两处：主对话（`llm_active`）与会话标题生成（`llm_title_model`）。
+ * 两者都是**独立的一条库值**，不互相推导——标题那一项留空就是「跟随默认模型」。
  */
 export function ModelsSection({
   settings,
@@ -73,11 +76,32 @@ export function ModelsSection({
 /**
  * 一行用途绑定的显示名。
  *
- * `kind` 目前只有 `chat`；未知 kind 原样回显，
+ * 已知 kind：`chat`（主对话）/ `title`（会话标题）。**未知 kind 原样回显**，
  * 不猜分类——猜法在字段改名后会静默走错分支。
+ *
+ * 为什么要在前端写这张表：`kind` 是后端给的稳定标识（存不进库、也不参与解析），
+ * 而显示名是界面文案，属于本层。后端加一个新用途时，这里会因为它自动回显为同一个词
+ * （`foo`），一眼就能看出漏翻译——比猜成「主对话」安全得多。
  */
 function purposeLabel(p: ModelPurpose): string {
-  return p.kind === 'chat' ? '主对话' : p.kind
+  if (p.kind === 'chat') return '主对话'
+  if (p.kind === 'title') return '会话标题'
+  return p.kind
+}
+
+/**
+ * 每个用途绑定的**写入字段**（`SettingsPatch` 的键）。
+ *
+ * 为什么要有这张表而不是在 `pick` 里写 `if`：主对话与标题是两条互不相干的链
+ * （`llm_active` / `llm_title_model`），而写错字段名的后果是 **PUT 422 或静默无效**
+ * （后者更糟：界面提示「已保存」，刷新又回去）。一张表让「新增一个用途要同时改哪两处」
+ * 变成一件看得见的事：这里 + `purposeLabel`。未知 kind 返回 `undefined`，
+ * 导入器据此把下拉置灰（而不是猜一个字段去写）。
+ */
+function purposeField(kind: string): 'llm_active' | 'llm_title_model' | undefined {
+  if (kind === 'chat') return 'llm_active'
+  if (kind === 'title') return 'llm_title_model'
+  return undefined
 }
 
 /** 值来自哪一层的说明（`source` 由后端给出，可能缺席）。 */
@@ -100,12 +124,14 @@ function PurposeSection({ settings }: { settings: Settings }) {
   const names = settings.llm_models.map((m) => m.name)
   const [busy, setBusy] = useState<string | null>(null)
 
-  /** 设一个用途的模型。目前只有主对话（写回 `llm_active`）。 */
+  /** 设一个用途的模型。字段由 `purposeField` 决定（主对话 `llm_active` / 标题 `llm_title_model`）。 */
   const pick = async (p: ModelPurpose, model: string) => {
     const key = p.kind
+    const field = purposeField(p.kind)
+    if (!field) return
     setBusy(key)
     try {
-      await actions.save({ llm_active: model })
+      await actions.save({ [field]: model })
       notifyInfo(`${purposeLabel(p)}的模型已保存`)
     } catch (e) {
       notifyError(e, `${purposeLabel(p)}保存失败`)
@@ -168,7 +194,7 @@ function PurposeSection({ settings }: { settings: Settings }) {
                   className="u-input f-set__select"
                   aria-label={`${purposeLabel(p)}使用的模型`}
                   value={p.bound}
-                  disabled={busy === key || names.length === 0}
+                  disabled={busy === key || names.length === 0 || purposeField(p.kind) === undefined}
                   onChange={(e) => void pick(p, e.target.value)}
                 >
                   {optionsFor(p).map((o) => (

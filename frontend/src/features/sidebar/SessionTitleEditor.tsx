@@ -162,6 +162,15 @@ export function SessionTitle({ session }: { session: SessionRow }) {
       <span className="app__title-text" title={title}>
         {title}
       </span>
+      {/**
+       * 两个图标按钮：✎ 手改、↻ 让模型重算。
+       *
+       * 为什么必须有「重算」：自动生成的标题只发生一次（首轮），而且失败一次就永远停在
+       * 目录名；用户唯一的手动补救是手打一个——但那正是他想让模型替他做的事。
+       * 服务端端点见 `routes/sessions.rs::regenerate_title`。
+       *
+       * 只在**顶栏**放（侧栏那一行是 `<button>`，按钮里不得套按钮）。
+       */}
       <Button
         size="sm"
         tone="ghost"
@@ -172,7 +181,49 @@ export function SessionTitle({ session }: { session: SessionRow }) {
       >
         ✎
       </Button>
+      <RegenerateTitleButton session={session} />
     </span>
+  )
+}
+
+/**
+ * 「重新生成标题」按钮（顶栏）。
+ *
+ * 三条行为都是刻意的：
+ * 1. **忙态可见**（`↻` / `生成中…` + `aria-busy`）：一次调用可能要几秒到十几秒，
+ *    只禁用不说明就是「点了没反应」。
+ * 2. **失败进全局提示通道**（`notifyError`），不在顶栏画一行常驻错误——顶栏那一格
+ *    高度固定，多一行会把标题挤走。
+ * 3. **成功后不自己写标题**：`sessions` 缓存被失效，界面用的是后端重拉回来的事实。
+ */
+function RegenerateTitleButton({ session }: { session: SessionRow }) {
+  const actions = useSessionActions()
+  const notifyError = useNotice((s) => s.notifyError)
+  const notifyInfo = useNotice((s) => s.notifyInfo)
+  const [busy, setBusy] = useState(false)
+  return (
+    <Button
+      size="sm"
+      tone="ghost"
+      className="app__title-edit"
+      aria-label="重新生成会话标题"
+      aria-busy={busy}
+      title="用模型重新生成标题（取本会话第一句话）"
+      disabled={busy}
+      onClick={async () => {
+        setBusy(true)
+        try {
+          const r = await actions.regenerateTitle(session.id)
+          notifyInfo(`标题已重新生成为「${r.title}」`)
+        } catch (e) {
+          notifyError(e, '重新生成标题失败')
+        } finally {
+          setBusy(false)
+        }
+      }}
+    >
+      {busy ? '…' : '↻'}
+    </Button>
   )
 }
 

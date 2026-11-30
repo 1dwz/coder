@@ -300,6 +300,24 @@ export const api = {
     }),
 
   /**
+   * 重新生成会话标题（`POST /api/sessions/:id/title`）。
+   *
+   * 服务端取本会话**第一条** user 正文重算一次（`title::regenerate_for_session`），
+   * 用的模型是设置里「用途绑定 → 会话标题」那个（未绑定时跟随默认模型）。
+   * 它**不要求**会话仍是默认标题——这条就是给「已手改过但想重来」准备的。
+   *
+   * 返回的 `title` 是**确实入库**的值，调用方直接用，不要自己拼一个。
+   *
+   * 等待上限沿用 `POLISH_TIMEOUT_MS`（120s）：两者都是「用户在界面上等一次辅助模型调用」，
+   * 而服务端各自的硬时限（`TITLE_DEADLINE_SECS` 120s 含重试）都不超过它。
+   */
+  regenerateTitle: (id: string) =>
+    request<{ ok: boolean; title: string }>(`/api/sessions/${id}/title`, {
+      method: 'POST',
+      timeoutMs: POLISH_TIMEOUT_MS,
+    }),
+
+  /**
    * 工作区的 git 读数（右栏「Git」块）。
    *
    * ⚠️ **`ok:false` 不是 HTTP 失败**：后端对「读不到」（git 不在 / 超时 / 输出过大）

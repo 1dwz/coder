@@ -42,6 +42,9 @@ function renderTitle(s: SessionRow = session()) {
       if (path.endsWith('/rename')) {
         return new Response(JSON.stringify({ ok: true, title: '新标题' }), { status: 200 })
       }
+      if (path.endsWith('/title')) {
+        return new Response(JSON.stringify({ ok: true, title: '模型取的标题' }), { status: 200 })
+      }
       return new Response(JSON.stringify([]), { status: 200 })
     }),
   )
@@ -186,5 +189,35 @@ describe('两处入口共用一份编辑态', () => {
     const st = useRenameStore.getState().state
     expect(st?.sessionId).toBe('sess-2')
     expect(st?.draft).toBe('B 旧')
+  })
+})
+
+describe('重新生成标题（顶栏 ↻）', () => {
+  beforeEach(() => {
+    CALLS.length = 0
+    useRenameStore.setState({ state: null })
+  })
+
+  /**
+   * 接线判据：真的 POST 到 `/api/sessions/:id/title`（不是 `/rename`）。
+   *
+   * 两个端点的语义**相反**：`/rename` 写用户打的字，`/title` 让模型覆盖现有标题。
+   * 接错一个不会报任何错——用户点了↻，界面上出现的是他刚敲过的那个标题。
+   */
+  it('点 ↻ 真的调用 /title，而不是 /rename', async () => {
+    renderTitle()
+    fireEvent.click(screen.getByRole('button', { name: '重新生成会话标题' }))
+    await waitFor(() => expect(CALLS.length).toBeGreaterThan(0))
+    const posts = CALLS.filter((c) => c.method === 'POST')
+    expect(posts).toHaveLength(1)
+    expect(posts[0]!.path).toContain('/api/sessions/sess-1/title')
+    expect(renameCalls()).toHaveLength(0)
+  })
+
+  /** 未进入编辑态时 ↻ 就在，不需要先点铅笔（它是独立动作，不是编辑态的一个子步骤）。 */
+  it('平时就有 ↻ 按钮，且不在编辑框里', () => {
+    renderTitle()
+    expect(screen.getByRole('button', { name: '重新生成会话标题' })).toBeTruthy()
+    expect(screen.queryByLabelText('会话标题')).toBeNull()
   })
 })

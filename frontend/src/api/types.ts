@@ -524,6 +524,13 @@ export type Settings = {
   skills_dir: string
   llm_models: LlmModel[]
   llm_active: string
+  /**
+   * 会话标题生成专用的模型名（空 = 跟随默认模型）。
+   *
+   * 后端字段名就是 `llm_title_model`（`routes/settings.rs::SettingsDto`），与
+   * `llm_active` 并列：标题生成是辅助调用，可以单独指一个更便宜的模型。
+   */
+  llm_title_model?: string
   model_purposes: ModelPurpose[]
   model_references: Record<string, string[]>
   thinking: {
@@ -551,6 +558,7 @@ export type SettingsPatch = Partial<
     | 'skills_dir'
     | 'llm_models'
     | 'llm_active'
+    | 'llm_title_model'
     | 'lan_enabled'
     | 'ask_timeout_secs'
     | 'goal_enabled'

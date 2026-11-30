@@ -1,4 +1,4 @@
-//! 路由表：64 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：65 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -24,6 +24,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/sessions/:id/model", post(set_session_model))
         .route("/api/sessions/:id/rename", post(rename_session))
+        // 重新生成会话标题：一次辅助 LLM 调用（`settings::Purpose::Title` 那条链），
+        // 不建 run、不写消息。与 `/rename` 分开是因为两者语义相反——`/rename` 写用户
+        // 打的字，这条**覆盖**已有标题。
+        .route("/api/sessions/:id/title", post(regenerate_title))
         // 指令优化（输入区按钮）：一次调用改写草稿并回填，不建 run、不写消息。
         // 放在 sessions 段是因为它按**会话**取上下文（AGENTS.md / 规则 / 记忆 / 最近对话）。
         .route("/api/sessions/:id/polish", post(polish::polish_instruction))
