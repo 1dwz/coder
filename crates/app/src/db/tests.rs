@@ -2118,7 +2118,7 @@ fn 活跃run流式帧有上限且保留结构性事件() {
         texts.len()
     );
 
-    // 上界的实质断言：总行数远小于灌入量（8256 帧），且与 CAP 同量级
+    // 上界的实质断言：总行数远小于灌入量（`total + 2` 行），且与 CAP 同量级
     assert!(
         (all.len() as i64) <= ACTIVE_RUN_STREAM_CAP + STREAM_PRUNE_STRIDE + 8,
         "活跃 run 的事件条数必须有上界，实测 {}",
