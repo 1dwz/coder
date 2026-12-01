@@ -9,11 +9,14 @@
 //   node tools/theme-probe.mjs http://127.0.0.1:7610/
 //   node tools/theme-probe.mjs http://localhost:5174/
 //
-// 判据（17 项）：
+// 判据（18 项）：
 //   ① 顶栏没有任何主题控件（`.app__theme*` / aria-label 含「主题」的下拉），
-//      且**打开会话后**顶栏只剩「会话模型」一个下拉（自检：不许以「零个下拉」空调通过）；
+//      且**打开会话后**顶栏仍是**零个下拉**（会话模型切换 2026-11 已移到输入区工具栏）；
+//      另有一条正判据：输入区里那个会话模型控件（`.app__model`）必须在，否则「零下拉」在
+//      整页没渲染时也成立（空集假绿）；
 //   ② 设置 →「外观」里有 `#set-theme`（四选项与 THEMES 同源、默认跟随系统）与 `#set-font`；
-//   ③ 弹窗里**只有一个**主题下拉（不存在第二个入口）；
+//   ③ 弹窗里**只有一个主题入口**（判据是「选项集 = system/dark/light/paper 的 select」；
+//      弹窗里其它下拉（模型、思考等级…）不算）；
 //   ④ 切到「浅色」→ `<html data-theme>` 与 `localStorage` 同步，Esc 关掉弹窗后仍是浅色，
 //      重开时回显已存值；最后切回「跟随系统」还原。
 //
@@ -161,17 +164,28 @@ try {
     await new Promise((r) => setTimeout(r, 3000));
     return 'ok';
   })()`)
-  check('能打开一个会话（会话级模型下拉要在场）', opened === 'ok', opened)
+  check('能打开一个会话（会话级模型控件要在场）', opened === 'ok', opened)
+  // 2026-12 修正：这条原先断言「顶栏**只剩**会话模型一个下拉」。而会话模型切换已在
+  // 2026-11 移到输入区上方的工具栏（`Composer.tsx` 的 `SessionModelPicker`，源码守卫在
+  // `frontend/src/app/App.test.tsx`）——顶栏现在应当是**零个下拉**。
+  // 于是判据拆成两条：顶栏零下拉（主题没借道回来），且**输入区里那个会话模型控件确实在**
+  // （否则「零下拉」在整页没渲染时也成立，是空集假绿）。
   const headAfter = JSON.parse(
     await evaluate(`(() => JSON.stringify({
       selectors: [...document.querySelectorAll('.app__head select')].map((s) => s.getAttribute('aria-label') || '(无)'),
       themeStill: document.querySelectorAll('.app__theme, .app__theme-now').length,
+      composerModel: document.querySelectorAll('.app__model').length,
     }))()`),
   )
   check(
-    '打开会话后顶栏只剩「会话模型」一个下拉（主题没有借道回来）',
-    headAfter.selectors.length === 1 && headAfter.selectors[0].includes('模型') && headAfter.themeStill === 0,
-    `顶栏下拉：${headAfter.selectors.join('/') || '(无)'}`,
+    '打开会话后顶栏没有下拉（会话模型已移到输入区工具栏，主题没借道回来）',
+    headAfter.selectors.length === 0 && headAfter.themeStill === 0,
+    `顶栏下拉：${headAfter.selectors.join('/') || '(无)'}，主题节点：${headAfter.themeStill}`,
+  )
+  check(
+    '会话模型控件在输入区（顶栏零下拉不是空集假绿）',
+    headAfter.composerModel > 0,
+    `.app__model 节点数：${headAfter.composerModel}`,
   )
 
   // ---- 打开设置 → 通用（默认分区就是通用） ----
@@ -198,9 +212,16 @@ try {
         range: rng ? { min: rng.min, max: rng.max, step: rng.step, value: rng.value, type: rng.type } : null,
         selectSection: sel ? nameOf(sectionOf(sel)) : '',
         rangeSection: rng ? nameOf(sectionOf(rng)) : '',
-        // 设置弹窗里不能再出现第二个主题下拉（唯一入口）
-        themeSelectsInModal: document.querySelectorAll('.u-modal select').length +
-          [...document.querySelectorAll('.u-modal [role="combobox"]')].length,
+        // 设置弹窗里不能再出现**第二个主题入口**。
+        //
+        // 2026-12 修正：旧判据数的是「弹窗里所有 select + role=combobox」，而设置页本来就
+        // 有别的下拉（模型、思考等级…），于是它从设置页扩容那天起一直红着（实测 3）。
+        // 现在只数**选项集就是那四个主题值**的 select——那才是「主题入口」的定义。
+        themeSelectsInModal: [...document.querySelectorAll('.u-modal select')].filter((s) => {
+          const vals = [...s.options].map((o) => o.value).sort().join(',');
+          return vals === 'dark,light,paper,system';
+        }).length,
+        modalSelects: document.querySelectorAll('.u-modal select').length,
       });
     })()`),
   )
@@ -223,7 +244,11 @@ try {
     appearance.selectSection === '外观' && appearance.rangeSection === '外观',
     `主题在「${appearance.selectSection}」/ 字号在「${appearance.rangeSection}」`,
   )
-  check('设置弹窗里只有一个主题下拉（不存在第二个入口）', appearance.themeSelectsInModal === 1, String(appearance.themeSelectsInModal))
+  check(
+    '设置弹窗里只有一个主题入口（不存在第二个入口）',
+    appearance.themeSelectsInModal === 1,
+    `主题下拉 ${appearance.themeSelectsInModal} 个（弹窗内 select 共 ${appearance.modalSelects} 个，多出来的是模型/思考等）`,
+  )
 
   // ---- ③ 真的切得动：浅色 → DOM + localStorage，关掉弹窗后仍是浅色 ----
   const pick = async (value) => {
