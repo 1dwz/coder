@@ -270,9 +270,18 @@ async fn generate_and_write(
     let raw = reply.message.content.unwrap_or_default();
     let title = clean_title(&raw);
     if title.is_empty() {
+        // **别猜，把上游这次真正说的读出来**：旧文案写的是「思考吃掉了输出预算？」，
+        // 而三个辅助调用早已不设输出上限（见 `docs/CONFIGURATION.md` 的用途绑定），
+        // 「预算被吃光」是最不可能的一种解释。6 次生产 WARN 里一条读数都没有，排查
+        // 只能靠猜。这三项足够把「上游自己截断（`length`）」「只回了思考（completion
+        // 全是 reasoning）」「真回了空串」分开——它们下一步的处置完全不同。
         tracing::warn!(
             session = %session_id,
-            "标题模型没有给出可用标题（思考吃掉了输出预算？），原标题保留"
+            finish_reason = ?reply.finish_reason,
+            raw_len = raw.len(),
+            completion_tokens = reply.usage.as_ref().map(|u| u.completion_tokens),
+            reasoning_tokens = reply.usage.as_ref().and_then(|u| u.reasoning_tokens),
+            "标题模型没有给出可用标题，原标题保留"
         );
         return None;
     }
