@@ -1,4 +1,4 @@
-//! `run_execs` 的判定口径：去重、截断、交付范围、回收。
+//! `run_execs` 的判定口径：去重、截断、交付范围、成功/尝试两向、回收。
 
 use super::*;
 
@@ -21,18 +21,47 @@ fn details(db: &Db) -> Vec<String> {
 fn 同一命令重复执行只留一行() {
     let (db, dir) = fresh("dedup");
     assert_eq!(
-        db.record_exec("run-1", "s", "run_command", "cargo test")
+        db.record_exec("run-1", "s", "run_command", "cargo test", true)
             .unwrap(),
         1
     );
     assert_eq!(
-        db.record_exec("run-1", "s", "run_command", "cargo test")
+        db.record_exec("run-1", "s", "run_command", "cargo test", true)
             .unwrap(),
-        0
+        0,
+        "成功后再成功：不产生新行，也不刷新 created_at"
     );
-    db.record_exec("run-1", "s", "run_command", "npm run build")
+    db.record_exec("run-1", "s", "run_command", "npm run build", true)
         .unwrap();
     assert_eq!(db.exec_count_for_delivery("s", "run-1").unwrap(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 成功 / 尝试是**两向**判据：`ok` 决定这一行算哪一边，且失败后跑通会把同一行抬到 `ok=1`。
+///
+/// 反向对照：把 `record_exec` 的 `DO UPDATE … WHERE excluded.ok > run_execs.ok`
+/// 改回 `DO NOTHING` → 第三条断言红（失败的那行永远停在 `ok=0`，交付被判没跑过）。
+#[test]
+fn 失败也算尝试但只有成功构成证据() {
+    let (db, dir) = fresh("attempts");
+    db.record_exec("run-1", "s", "run_command", "cargo test", false)
+        .unwrap();
+    assert_eq!(
+        db.exec_count_for_delivery("s", "run-1").unwrap(),
+        0,
+        "失败的行不是「跑通过」的证据"
+    );
+    assert_eq!(
+        db.failed_exec_count_for_delivery("s", "run-1").unwrap(),
+        1,
+        "但它是「试过」的证据（blocked 逃生口的第二判据）"
+    );
+    // 同一条命令重跑成功：同一行被抬到 ok=1，不多出一行。
+    db.record_exec("run-1", "s", "run_command", "cargo test", true)
+        .unwrap();
+    assert_eq!(db.exec_count_for_delivery("s", "run-1").unwrap(), 1);
+    assert_eq!(db.failed_exec_count_for_delivery("s", "run-1").unwrap(), 0);
+    assert_eq!(details(&db).len(), 1, "不得多出一行");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -40,7 +69,8 @@ fn 同一命令重复执行只留一行() {
 fn 命令明细被截断到上限() {
     let (db, dir) = fresh("truncate");
     let long = "x".repeat(MAX_DETAIL_CHARS * 3);
-    db.record_exec("run-1", "s", "run_command", &long).unwrap();
+    db.record_exec("run-1", "s", "run_command", &long, true)
+        .unwrap();
     assert_eq!(details(&db)[0].chars().count(), MAX_DETAIL_CHARS);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -50,9 +80,9 @@ fn 命令明细被截断到上限() {
 fn 交付只聚合本run() {
     let (db, dir) = fresh("delivery");
     let s = db.create_session("D:/ws").unwrap();
-    db.record_exec("run-1", &s.id, "run_command", "git status")
+    db.record_exec("run-1", &s.id, "run_command", "git status", true)
         .unwrap();
-    db.record_exec("run-2", &s.id, "run_command", "cargo test")
+    db.record_exec("run-2", &s.id, "run_command", "cargo test", true)
         .unwrap();
     assert_eq!(db.exec_count_for_delivery(&s.id, "run-1").unwrap(), 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -63,11 +93,11 @@ fn 回收孤儿行与过期行() {
     let (db, dir) = fresh("prune");
     let s = db.create_session("D:/ws").unwrap();
     let run = db.create_run(&s.id, "任务", None).unwrap();
-    db.record_exec(&run.id, &s.id, "run_command", "fresh-cmd")
+    db.record_exec(&run.id, &s.id, "run_command", "fresh-cmd", true)
         .unwrap();
-    db.record_exec(&run.id, &s.id, "run_command", "stale-cmd")
+    db.record_exec(&run.id, &s.id, "run_command", "stale-cmd", true)
         .unwrap();
-    db.record_exec("run-gone", &s.id, "run_command", "orphan-cmd")
+    db.record_exec("run-gone", &s.id, "run_command", "orphan-cmd", true)
         .unwrap();
     {
         let conn = db.lock().unwrap();
@@ -88,7 +118,7 @@ fn 删会话级联清记录() {
     let (db, dir) = fresh("cascade");
     let s = db.create_session("D:/ws").unwrap();
     let run = db.create_run(&s.id, "任务", None).unwrap();
-    db.record_exec(&run.id, &s.id, "run_command", "cargo test")
+    db.record_exec(&run.id, &s.id, "run_command", "cargo test", true)
         .unwrap();
     db.delete_session(&s.id).unwrap();
     let left: i64 = db

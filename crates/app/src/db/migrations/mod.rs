@@ -198,16 +198,29 @@ fn v12_exec_gate_and_claim(tx: &Transaction<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// v12 → v13：成员执行的工具流水（**当前链尾，索引都在这里**）。
+/// v12 → v13：成员执行的工具流水。
 ///
 /// - `team_tasks` 追加 `tools_json`（可空、常量默认 → 不随行数增长）：成员 run 收尾时把
 ///   「这次执行调用过哪些工具」写一次。它必须落在这个时刻，因为紧接着 `finish_run` 会把
 ///   该 run 的 `run_events`（含工具块事件）收敛成一条摘要——之后再没有任何地方能重建
 ///   「成员到底动了什么」。委派卡片与刷新后的回看都读这一列。
-/// - 索引从 v12 整段搬来（全部 `IF NOT EXISTS`）：老库升上来时自然补齐，新库由
-///   `create_indexes` 建好，这里只是让「索引只在链尾」这条判据继续成立。
+/// - **索引不在这里**：它们随链尾前移到了 `v14_exec_attempts`（`indexLast` 门禁要求
+///   `CREATE INDEX` 只出现在链的最后一步）。
 fn v13_member_tool_calls(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "team_tasks", "tools_json", "TEXT")?;
+    Ok(())
+}
+
+/// v13 → v14：验证门禁的逃生口不再是自报（**当前链尾，索引都在这里**）。
+///
+/// - `run_execs` 追加 `ok`（常量默认 1 → 不随行数增长，老库里那些行本来就是「成功执行过」
+///   才写的，默认 1 与史实一致）：`done` / `partial` 取「至少一条 `ok=1`」，`blocked` 取
+///   「至少一条尝试（含 `ok=0`）」。没有这一列，「被环境挡住」与「一次都没试」在库里
+///   长得一模一样——`blocked` 就退化成「模型自报即放行」。
+/// - 索引从 v13 整段搬来（全部 `IF NOT EXISTS`）：老库升上来时自然补齐，新库由
+///   `create_indexes` 建好，这里只是让「索引只在链尾」这条判据继续成立。
+fn v14_exec_attempts(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    add_column_if_missing(tx, "run_execs", "ok", "INTEGER NOT NULL DEFAULT 1")?;
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
          CREATE INDEX IF NOT EXISTS idx_acceptance_team ON acceptance_rounds(team_session_id, updated_at);
@@ -243,8 +256,13 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         from: 12,
-        why: "team_tasks 加 tools_json（成员执行的工具流水）；索引随链尾前移",
+        why: "team_tasks 加 tools_json（成员执行的工具流水）",
         apply: v13_member_tool_calls,
+    },
+    Migration {
+        from: 13,
+        why: "run_execs 加 ok（blocked 逃生口的第二判据）；索引随链尾前移",
+        apply: v14_exec_attempts,
     },
 ];
 

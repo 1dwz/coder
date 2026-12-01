@@ -346,22 +346,41 @@ impl RunManager {
     /// `idx_runs_one_active` 锁死该会话且 `active_count()` 单调上升。以 DB 状态为事实源：
     /// run 已不在 pending/running 却仍有 entry = 兕底异常，移除。
     /// 返回移除的 entry 数（0 = 健康），供周期任务记日志。
+    ///
+    /// **两阶段**：先只取键名就放锁，查库在锁外，再短暂加锁删。
+    /// 为什么不能一边持锁一边查库：`self.db.get_run()` 是**同步** DB 调用（`busy_timeout`
+    /// 5 s，其它写者持锁时真会等上几秒），而 `active` 是热路径上的全局锁——`ensure_active` /
+    /// `finish` / `subscribe` / `active_run_for_session` 全部靠它。持锁查库就等于「维护轮把
+    /// SSE 订阅与任务推进一并冻住数秒」，且用户侧只能看到「消息卡住不动」而无任何读数。
+    /// 代价是「判定与删除之间可能新增 entry」，所以第二段要再确认一次（只删刚拿到的那批键）。
     pub fn prune_stale_entries(&self) -> usize {
-        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let stale: Vec<String> = map
-            .keys()
+        let ids: Vec<String> = {
+            let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            map.keys().cloned().collect()
+        };
+        if ids.is_empty() {
+            return 0;
+        }
+        let stale: Vec<String> = ids
+            .into_iter()
             .filter(|id| {
                 matches!(
                     self.db.get_run(id).map(|r| r.map(|r| r.status)),
                     Ok(Some(status)) if status != "pending" && status != "running"
                 )
             })
-            .cloned()
             .collect();
-        let n = stale.len();
+        if stale.is_empty() {
+            return 0;
+        }
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = 0;
         for id in stale {
-            map.remove(&id);
-            tracing::warn!(run = %id, "回收孤儿活跃 entry（DB 已非 pending/running）");
+            // 锁外那一轮之后 entry 可能已被 `finish` 释放（正常路径），那就不算本方法回收的。
+            if map.remove(&id).is_some() {
+                n += 1;
+                tracing::warn!(run = %id, "回收孤儿活跃 entry（DB 已非 pending/running）");
+            }
         }
         n
     }

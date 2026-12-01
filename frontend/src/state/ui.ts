@@ -11,6 +11,15 @@ import { create } from 'zustand'
 export type PendingImage = { mime: string; data: string; url: string }
 
 /**
+ * 会话列表的首页条数与硬上限。
+ *
+ * 与服务端 `db::DEFAULT_SESSION_LIST_ROWS` / `db::MAX_SESSION_LIST_ROWS` **同口径**：
+ * 服务端会把超界的 `limit` 夹回硬上限，所以两边漂移不会出错，只是「点了没加多少」。
+ */
+export const SESSION_LIST_PAGE_ROWS = 500
+export const SESSION_LIST_MAX_ROWS = 5000
+
+/**
  * 纯 UI 状态（ARCHITECTURE §3）：草稿、待发送图片、折叠集合、弹层。
  *
  * 为什么按 sessionId 分桶：切会话不能丢草稿（用户会切过去看一眼再切回来），
@@ -41,6 +50,16 @@ type UiState = {
   /** 侧栏是否收起（窄屏） */
   sidebarOpen: boolean
   setSidebarOpen: (v: boolean) => void
+
+  /**
+   * 会话列表本次要多少条（侧栏底部的「显示更早的会话」翻倍）。
+   *
+   * 为什么需要它：后端单次返回有硬上限（内存有界），而写死的上限会让第 501 条以后的
+   * 会话在界面上**永久不可达**——侧栏看不到，也没有按 id 直达的读端点。这不是容量问题，
+   * 是可访问性问题。
+   */
+  sessionLimit: number
+  growSessionLimit: () => void
 
   /**
    * 最近一次「设置已自动保存」的时间戳（ms，0 = 从未保存过）。
@@ -129,6 +148,10 @@ export const useUi = create<UiState>((set) => ({
     writeSidebarOpen(v)
     set({ sidebarOpen: v })
   },
+
+  sessionLimit: SESSION_LIST_PAGE_ROWS,
+  growSessionLimit: () =>
+    set((s) => ({ sessionLimit: Math.min(s.sessionLimit * 2, SESSION_LIST_MAX_ROWS) })),
 
   settingsSavedAt: 0,
   markSettingsSaved: () => set({ settingsSavedAt: Date.now() }),

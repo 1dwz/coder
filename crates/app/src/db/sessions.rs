@@ -47,7 +47,11 @@ use super::*;
 ///   `run_events` 收敛成一条摘要，之后谁也重建不出来。委派卡片的三层展开（谁在做什么 /
 ///   每个人调了什么）与刷新后的回看都读这一列，不再靠「事件还没被回收」这个时间窗。
 ///   索引从 v12 那一步整段搬到链尾 `v13_member_tool_calls`（`indexLast` 门禁）。
-pub(crate) const SCHEMA_VERSION: i64 = 13;
+/// - 14：验证门禁的**逃生口**不再是自报。`run_execs` 加 `ok`（常量默认 1，不随行数增长）：
+///   `done` / `partial` 取「至少一条 `ok=1`」，`blocked` 取「至少一条尝试（含 `ok=0`）」。
+///   在此之前 `blocked` 由模型自己填，改完文件一次命令都不跑也能绕过整条门禁。
+///   索引从 v13 那一步整段搬到新链尾 `v14_exec_attempts`（`indexLast` 门禁）。
+pub(crate) const SCHEMA_VERSION: i64 = 14;
 
 /// 归档旧库副本，返回时间戳。
 ///
@@ -572,7 +576,16 @@ impl Db {
     ///
     /// **只列用户可见会话**（`parent_session_id IS NULL`）。已移除的编排功能留下的成员子会话
     /// 仍留在历史库中，但不能重新出现在侧栏；它们没有入口可访问。
-    pub fn list_sessions_with_runs(&self) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
+    ///
+    /// `limit` 是**本次请求要多少条**（`GET /api/sessions` 的 `?limit=`）：
+    /// 0 或超界都夹到 [`MAX_SESSION_LIST_ROWS`]，缺省由调用方传 [`DEFAULT_SESSION_LIST_ROWS`]。
+    /// 为何有参数而不再写死：写死一个上限 = 之后的会话在界面上永久不可达（不是容量问题，
+    /// 是可访问性问题）。
+    pub fn list_sessions_with_runs(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
+        let limit = limit.clamp(1, MAX_SESSION_LIST_ROWS);
         let conn = self.lock()?;
         let sql = format!(
             "SELECT {cols},
@@ -584,7 +597,7 @@ impl Db {
              )
              WHERE s.parent_session_id IS NULL
              ORDER BY s.updated_at DESC
-             LIMIT {MAX_SESSION_LIST_ROWS}",
+             LIMIT {limit}",
             cols = prefixed_session_columns("s")
         );
         let mut stmt = conn.prepare(&sql)?;

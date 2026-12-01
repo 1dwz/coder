@@ -62,10 +62,10 @@ fn 有改动无执行时拒绝并给出可执行指引() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 失败的执行不算数：只有 `ok:true` 才落库。
+/// 失败的执行不构成验证：`done` / `partial` 只认 `ok=1` 的行。
 ///
-/// 反向对照：把 `record` 里那行 `if result.get("ok") != Some(true) { return }` 删掉
-/// → 本用例从「拒绝」变成「放行」，红。
+/// 反向对照：把 `exec_count_for_delivery` 里的 `AND ok = 1` 删掉
+/// （= 失败的行也算「跑通过」）→ 本用例从「拒绝」变成「放行」，红。
 #[test]
 fn 失败的执行不构成验证() {
     let (db, dir) = fresh("failed-exec");
@@ -128,23 +128,46 @@ fn 成功执行后放行() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `blocked` 是逃生口：真的做不动时如实交付阻塞，不该被拦成「必须假装跑过」。
+/// `blocked` 是逃生口，但**不是自报即放行**：必须有「试过但没成功」的可查痕迹。
 ///
-/// 反向对照：把开头那句 `requested_status == "blocked"` 删掉 → 本用例红。
+/// 为什么：「blocked 由模型自己填」= 把整条门禁的判据交回给被约束方（改完文件、
+/// 一条命令都不跑，写个 `blocked` 就绕过）。而「试过一次然后失败」是模型不做就会
+/// 不存在的真实行。
+///
+/// 反向对照：把 `if blocked { … }` 整段删掉（回到自报即放行）→ 第一条断言红；
+/// 把 `attempts > 0` 改成 `attempts >= 0`（恒真）→ 同样红。
 #[test]
-fn blocked交付放行而partial不放行() {
+fn blocked必须有尝试痕迹才放行() {
     let (db, dir) = fresh("blocked");
     let s = db.create_session("D:/ws").unwrap();
     let run = db.create_run(&s.id, "缺依赖的任务", None).unwrap();
     edits(&db, &run.id, &s.id, "src/a.rs");
+    // ① 零次尝试：不是阻塞，是没做
+    let err = gate(&db, &s.id, &run.id, "blocked").expect_err("一次都没试过就声称阻塞，必须拒绝");
+    assert!(err.contains("run_command"), "文案必须给出可执行指引: {err}");
+    // ② 真的试过并失败 → 放行（如实报告阻塞是正确行为）
+    let args = serde_json::json!({"command": "cargo test"});
+    record(
+        &db,
+        &s.id,
+        &run.id,
+        "run_command",
+        command_of(&args),
+        &serde_json::json!({"ok": false, "error": "not found"}),
+    );
     assert_eq!(
         gate(&db, &s.id, &run.id, "blocked"),
         Ok(()),
-        "如实报告阻塞是正确行为"
+        "试过并失败 → 阻塞有痕迹，应放行"
+    );
+    // ③ 失败的尝试仍不构成 `done` / `partial` 的证据（两条判据取两向，不得合并）
+    assert!(
+        gate(&db, &s.id, &run.id, "done").is_err(),
+        "失败的行不是「跑通过」的证据"
     );
     assert!(
         gate(&db, &s.id, &run.id, "partial").is_err(),
-        "partial 是「有遗留」，同样必须有跑过的证据"
+        "partial 是「有遗留」，同样必须有成功跑过的证据"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

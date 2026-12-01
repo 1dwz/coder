@@ -1255,7 +1255,7 @@ fn paste回收不能只依赖现存会话的cwd() {
     assert!(paste.exists());
 
     let enumerated: Vec<String> = db
-        .list_sessions_with_runs()
+        .list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
         .unwrap()
         .into_iter()
         .map(|(s, _)| s.cwd)
@@ -1267,7 +1267,7 @@ fn paste回收不能只依赖现存会话的cwd() {
 
     db.delete_session(&session.id).unwrap();
     let after: Vec<String> = db
-        .list_sessions_with_runs()
+        .list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
         .unwrap()
         .into_iter()
         .map(|(s, _)| s.cwd)
@@ -1313,7 +1313,7 @@ fn 维护收集的cwd需多源以覆盖孤儿工作区() {
 
     // 多源收集（与 boot.rs::spawn_maintenance 同口径）
     let mut cwds: Vec<String> = db
-        .list_sessions_with_runs()
+        .list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
         .unwrap()
         .into_iter()
         .map(|(s, _)| s.cwd)
@@ -1508,6 +1508,41 @@ async fn 会话重命名端点判归属并回显归一化标题() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 会话列表必须能**多要**（`GET /api/sessions?limit=`）：写死的上限等于把第 N 条以后的
+/// 会话从界面上永久拿掉——侧栏看不到，也没有按 id 直达的读端点。
+///
+/// 反向对照：把 `list_sessions` 里那句 `q.limit.unwrap_or(…)` 改回恒定用
+/// `DEFAULT_SESSION_LIST_ROWS`（不读参数）→ 第二条断言红。
+#[tokio::test]
+async fn 会话列表可以按limit多要() {
+    let (state, dir) = crate::test_support::state("sessions-limit");
+    for i in 0..3 {
+        let cwd = dir.join(format!("ws{i}")).to_string_lossy().to_string();
+        state.db.create_session(&cwd).unwrap();
+    }
+    let one = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: Some(1) }),
+    )
+    .await;
+    let one = crate::test_support::json_body(one).await;
+    assert_eq!(one.as_array().unwrap().len(), 1, "limit=1 必须真的只给一条");
+
+    let two = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: Some(2) }),
+    )
+    .await;
+    let two = crate::test_support::json_body(two).await;
+    assert_eq!(
+        two.as_array().unwrap().len(),
+        2,
+        "limit=2 必须给两条（参数要真的生效）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn 会话探针把存在不存在与库故障分成三种答案() {
     let (state, dir) = crate::test_support::state("session-probe");
@@ -1518,7 +1553,11 @@ async fn 会话探针把存在不存在与库故障分成三种答案() {
     // 判据走列表而**不是**单会话端点：`GET /api/sessions/:id` 已删除（前端零调用点），
     // 「当前会话还在不在」这个问题由列表 DTO 回答——它与被删端点同形，且是前端
     // 本来就在轮询的那一份数据。
-    let rows = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let rows = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: None }),
+    )
+    .await;
     let rows = crate::test_support::json_body(rows).await;
     assert!(
         rows.as_array()
@@ -1532,7 +1571,11 @@ async fn 会话探针把存在不存在与库故障分成三种答案() {
         let conn = state.db.lock().unwrap();
         conn.execute_batch("DROP TABLE sessions;").unwrap();
     }
-    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let resp = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: None }),
+    )
+    .await;
     assert_eq!(
         resp.status(),
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1557,7 +1600,11 @@ async fn 列表dto必须带会话模型且与session_dto同源() {
     let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
 
     // 未指定时：字段必须**存在**（值为 null），而不是整个键消失。
-    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let resp = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: None }),
+    )
+    .await;
     let rows = crate::test_support::json_body(resp).await;
     let row = rows
         .as_array()
@@ -1574,7 +1621,11 @@ async fn 列表dto必须带会话模型且与session_dto同源() {
 
     // 指定后：列表必须回显出这个名字。
     crate::session_models::set(&state.db, &sid, "GLM-5.3").unwrap();
-    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let resp = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: None }),
+    )
+    .await;
     let rows = crate::test_support::json_body(resp).await;
     let row = rows
         .as_array()
@@ -1684,7 +1735,11 @@ async fn 列表把挂起提问标到_active_run_pending_ask() {
         .begin("call-1", &run.id, questions)
         .unwrap();
 
-    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let resp = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: None }),
+    )
+    .await;
     let rows = crate::test_support::json_body(resp).await;
     let row = rows
         .as_array()
@@ -1705,7 +1760,11 @@ async fn 列表把挂起提问标到_active_run_pending_ask() {
 
     // 回答/超时/取消后（守卫 drop）必须回到 false
     drop(waiter);
-    let resp = list_sessions(State(state.clone()), Query(ListSessionsQuery {})).await;
+    let resp = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: None }),
+    )
+    .await;
     let rows = crate::test_support::json_body(resp).await;
     let row = rows
         .as_array()

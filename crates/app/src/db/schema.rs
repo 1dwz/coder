@@ -204,15 +204,19 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             updated_at TEXT NOT NULL,
             PRIMARY KEY(run_id, path)
         );
-        -- 本 run 里**成功执行过**的执行类工具调用（v12）。
+        -- 本 run 里**执行过**的执行类工具调用（v12；v14 加 `ok`）。
         --
         -- 为什么需要它：`finish_task` 的交付要求「改了代码就实际跑过验证」，而在此之前
         -- 那句话只写在提示词里——模型完全可以改完文件直接交付，卡片上一切正常。
         -- 「跑过没有」是可查的事实（工具真的执行了、结果 `ok`），所以由宿主记账，
         -- 交付时据此判一次，而不是信任模型的叙述。
         --
-        -- 主键 `(run_id, tool, detail)`：同一条命令在一次 run 里重复执行只留一行
-        -- （去重即天然有界，行数 ≤ 一次 run 里不同命令的条数）。
+        -- `ok`（v14）：门禁的**两条**判据各取一侧——`done` / `partial` 要求至少一条 `ok=1`；
+        -- `blocked` 要求至少一条**尝试**（`ok=0` 也算）。没有它，「被环境挡住」与「一次都
+        -- 没试」在库里长得一模一样，`blocked` 自然就退化成「自报即放行」。
+        --
+        -- 主键 `(run_id, tool, detail)`：同一条命令在一次 run 里只留一行（失败后重跑成功
+        -- 会把 `ok` 抬到 1，而不会多出一行）。去重即天然有界，行数 ≤ 一次 run 里不同命令的条数。
         -- `detail` 只存命令的**前缀**（上限 `crate::verification::MAX_DETAIL_CHARS`）：
         -- 它的作用是人读「跑的是什么」，不是复现命令。
         --
@@ -224,6 +228,7 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             tool TEXT NOT NULL,
             detail TEXT NOT NULL,
             created_at TEXT NOT NULL,
+            ok INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY(run_id, tool, detail)
         );
         -- acceptance_rounds：已移除的编排功能留下的历史表（v12）。

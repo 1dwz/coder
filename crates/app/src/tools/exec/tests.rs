@@ -265,21 +265,47 @@ fn decode_非powershell_回退GBK() {
     assert!(!ps.contains("中文"), "PowerShell 分支不应做 GBK 猜测: {ps}");
 }
 
-/// decode 探查边界的回归：前 [`DECODE_SNIFF_BYTES`] 字节恰好切在多字节字符中间时，
-/// 必须判为合法 UTF-8（尾部不完整 ≠ 序列非法），不得误回退 GBK 而把整段解成乱码。
+/// decode 的**整段**判据：前缀是纯 ASCII、后半段是 GBK 中文时，必须整段按 GBK 解码。
+///
+/// 这是真实形状：中文 Windows 上 `cmd /c git …` / `java` / 旧工具的报错就是
+/// 「英文前缀 + GBK 中文」。旧实现只看前 4KB 是否合法 UTF-8，前缀是 ASCII 就整段按 UTF-8
+/// 宽容解码，于是中文全变 `����`，不报错不告警。
+///
+/// 反向对照：把 `decode` 改成只探前缀（回到 `&bytes[..4096]` 那个判据）→ 本用例红。
 #[test]
-fn decode_前缀截断在多字节字符中间不误判() {
-    // 构造前缀长度恰好落在某个 3 字节汉字中间的输入
-    let filler = "a".repeat(DECODE_SNIFF_BYTES - 1);
-    let s = format!("{filler}中文字符");
-    let bytes = s.as_bytes();
+fn decode_纯ASCII前缀后的GBK中文不静默乱码() {
+    let mut bytes = b"error: ".to_vec();
+    // 4KB 以内的 ASCII 前缀不足以证明整段是 UTF-8
+    bytes.extend(vec![b'.'; 512]);
+    // 「中文GBK测试」的 GBK 字节
+    bytes.extend([
+        0xD6, 0xD0, 0xCE, 0xC4, 0x47, 0x42, 0x4B, 0xB2, 0xE2, 0xCA, 0xD4,
+    ]);
+    let got = decode(&bytes, false);
     assert!(
-        std::str::from_utf8(bytes).is_ok(),
-        "前置条件：整体应为合法 UTF-8"
+        got.ends_with("中文GBK测试"),
+        "英文前缀之后的 GBK 中文必须按 GBK 解码，实际: {got}"
     );
-    // 前 4096 字节结尾落在「中」的第 2 个字节上
-    assert!(std::str::from_utf8(&bytes[..DECODE_SNIFF_BYTES]).is_err());
-    assert_eq!(decode(bytes, false), s, "不得因前缀截断误判为 GBK");
+    assert!(!got.contains('\u{FFFD}'), "不得散布 U+FFFD: {got}");
+}
+
+/// 尾部不完整（`error_len() == None`）不得判成 GBK：输出被 `MAX_CAPTURE_BYTES` 截断、
+/// 恰好切在多字节字符中间时就是这个形状，判成 GBK 会把前面整段 UTF-8 打乱。
+///
+/// 反向对照：把 `Err(e) if e.error_len().is_none()` 那条分支删掉 → 本用例红。
+#[test]
+fn decode_尾部截断在多字节字符中间不误判() {
+    let s = "中文字符串";
+    let bytes = s.as_bytes();
+    // 截在「文」的第 2 个字节上：只有完整字符的部分是合法 UTF-8，尾部是不完整序列
+    let cut = &bytes[..4];
+    let e = std::str::from_utf8(cut).unwrap_err();
+    assert!(
+        e.error_len().is_none(),
+        "前置条件：必须是尾部不完整而非非法序列"
+    );
+    let got = decode(cut, false);
+    assert!(got.starts_with("中"), "完整字符部分必须保留，实际: {got}");
 }
 
 /// clamp_timeout 的三条分支：None 取默认、下界抬到 1、上界压到 max。

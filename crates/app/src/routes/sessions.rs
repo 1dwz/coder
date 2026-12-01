@@ -55,8 +55,8 @@ pub(in crate::routes) async fn list_sessions(
     // 前端只订阅当前会话，其余会话的提问卡永远到不了；没有这个字段就完全看不见。
     let pending_runs = state.tools.ask_registry().pending_run_ids();
     let pending_texts = state.tools.ask_registry().pending_ask_texts();
-    let _ = &q;
-    match state.db.list_sessions_with_runs() {
+    let limit = q.limit.unwrap_or(crate::db::DEFAULT_SESSION_LIST_ROWS);
+    match state.db.list_sessions_with_runs(limit) {
         Ok(rows) => {
             // 工作区目录存在性：按归一路径**去重后**各判一次。几十条会话通常只落在少数几个
             // 工作区，逐个 stat 是白费；而同一工作区的多条会话必须给出**同一答案**。
@@ -355,7 +355,15 @@ pub(in crate::routes) async fn delete_session(
 }
 
 #[derive(Debug, Deserialize)]
-pub(in crate::routes) struct ListSessionsQuery {}
+pub(in crate::routes) struct ListSessionsQuery {
+    /// 本次要多少条（缺省 / 缺字段 = 首页默认 500；超界由 DB 层夹到硬上限）。
+    ///
+    /// 为什么需要它：写死一个 `LIMIT 500` 会让第 501 条以后的会话在界面上**永久不可达**
+    /// （侧栏看不到，也没有按 id 直达的读端点）。它不是容量问题，是可访问性问题。
+    /// 侧栏底部的「显示更早的会话」就靠这个参数把窗口撑大。
+    #[serde(default)]
+    pub(in crate::routes) limit: Option<usize>,
+}
 
 #[derive(Debug, Deserialize)]
 pub(in crate::routes) struct MessagesQuery {

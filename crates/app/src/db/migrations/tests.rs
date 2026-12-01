@@ -80,7 +80,9 @@ fn 迁移保留全部数据并打到新版本() {
     assert_eq!(msgs.len(), 3, "三条消息一条都不能少");
     assert_eq!(msgs[0].content.as_deref(), Some("你好"));
     assert_eq!(
-        db.list_sessions_with_runs().unwrap().len(),
+        db.list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
+            .unwrap()
+            .len(),
         1,
         "会话列表里必须还能看到它"
     );

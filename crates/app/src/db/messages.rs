@@ -485,8 +485,12 @@ impl Db {
     /// 那条消息不该以任何形式留在历史里（否则模型会看到「两种版本的我」）。
     ///
     /// 同时清掉派生状态：`runs`（那些轮次已不属于当前历史）、`run_events`、`run_inputs`、
-    /// `run_queue`、`session_todos`（清单里的进度引用了被删的步骤）。
+    /// `run_queue`、`session_todos`（清单里的进度引用了被删的步骤）、`session_goals`。
     /// `sessions` / `settings` 不动。
+    ///
+    /// **目标必须一并清**（与 `delete_session_rows` 同口径）：回退后目标若仍是 `active`，
+    /// 它记着的 `turns_used` 属于已被删除的轮次，下一次重启 `resume_active_goals` 会为它
+    /// 续跑——用户看到「我清掉了历史，agent 又开始自己跑」，而且模型只能对着半截上下文往前跑。
     ///
     /// 返回被删的消息条数。调用方必须先确认该会话没有活跃 run（截断正在跑的任务
     /// 会让内存里的上下文与库分叉）。
@@ -506,7 +510,12 @@ impl Db {
             )
             .optional()?;
         if exists.is_none() {
-            anyhow::bail!("消息 {message_id} 不属于会话 {session_id}");
+            // **类型化**错误：路由层靠 `err.is::<MessageNotInSession>()` 判 404，
+            // 不靠文案（改一句文案就会变成 500，且无测试会红）。
+            return Err(anyhow::Error::new(MessageNotInSession {
+                message_id,
+                session_id: session_id.to_string(),
+            }));
         }
         let deleted = tx.execute(
             "DELETE FROM messages WHERE session_id=?1 AND id>=?2",
@@ -525,6 +534,12 @@ impl Db {
         tx.execute("DELETE FROM run_queue WHERE session_id=?1", [session_id])?;
         tx.execute(
             "DELETE FROM session_todos WHERE session_id=?1",
+            [session_id],
+        )?;
+        // 目标（`session_goals`）：与 `delete_session_rows` 同一条口径——回退后历史里
+        // 已无那些轮次，留着 active 目标等于留一个用户没请求的自动执行。
+        tx.execute(
+            "DELETE FROM session_goals WHERE session_id=?1",
             [session_id],
         )?;
         tx.commit()?;

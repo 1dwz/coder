@@ -12,8 +12,9 @@ import {
 } from '@/features/sidebar/workspaceModel'
 import { describeError } from '@/live/finalize'
 import { useSessionActions, useWorkspaceActions } from '@/state/actions'
-import { usePins, useSessions, useWorkspaceNames } from '@/state/query'
+import { usePins, useSessionListLimit, useSessions, useWorkspaceNames } from '@/state/query'
 import { useRenameStore } from '@/state/rename'
+import { SESSION_LIST_MAX_ROWS, useUi } from '@/state/ui'
 import { useUnseen } from '@/state/unseen'
 import { isImeComposing } from '@/text/keyboard'
 import { Badge, Button } from '@/ui'
@@ -68,6 +69,23 @@ export function Sidebar({
   const [renamingWs, setRenamingWs] = useState<string | null>(null)
   const [wsDraft, setWsDraft] = useState('')
   const { data: sessions, isLoading, error, refetch } = useSessions()
+  /**
+   * 「还有更早的会话」的判据。
+   *
+   * 为何需要：`GET /api/sessions` 单次返回有硬上限（内存有界），而**写死的上限**等于
+   * 把第 N 条以后的会话从界面上永久拿掉——侧栏看不到，也没有按 id 直达的读端点。
+   * 这里用「拿满一页」当作「可能还有」：准确值后端没有下（它不额外查一次 count），
+   * 而多显示一个按钮的代价远小于让历史会话不可达。
+   */
+  const sessionLimit = useSessionListLimit()
+  const growSessionLimit = useUi((s) => s.growSessionLimit)
+  const hasMore = (sessions?.length ?? 0) >= sessionLimit && sessionLimit < SESSION_LIST_MAX_ROWS
+  const loadMore = () => {
+    growSessionLimit()
+    // `refetch` 即可：`useSessions` 的 queryFn 在**取数时**读 store 里的 limit
+    // （见那里的注释：读闭包会用到上一渲染的旧值，症状是「点了没反应」）。
+    void refetch()
+  }
   /**
    * 置顶与工作区别名两份读数也要看**失败**。
    *
@@ -541,6 +559,11 @@ export function Sidebar({
         {pinned.map(renderGroup)}
         {rest.length > 0 ? <div className="f-sidebar__section">工作区</div> : null}
         {rest.map(renderGroup)}
+        {hasMore ? (
+          <button type="button" className="f-sidebar__retry" onClick={loadMore}>
+            显示更早的会话
+          </button>
+        ) : null}
         {groups.length === 0 && !isLoading && !error ? (
           <p className="f-sidebar__hint">
             还没有会话。

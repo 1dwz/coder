@@ -108,14 +108,22 @@ fn 输出被裁剪时提示可查完整输出() {
 #[test]
 fn 无归属与不存在的会话都不投递() {
     let (state, dir) = crate::test_support::state("bginject-nosess");
-    let before = state.db.list_sessions_with_runs().unwrap().len();
+    let before = state
+        .db
+        .list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
+        .unwrap()
+        .len();
     // ① 无归属
     let mut f = finish("completed", Some(0));
     f.session_id = None;
     deliver(&state, f);
     // ② 有归属但会话不存在
     deliver(&state, finish("completed", Some(0)));
-    let after = state.db.list_sessions_with_runs().unwrap().len();
+    let after = state
+        .db
+        .list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
+        .unwrap()
+        .len();
     assert_eq!(
         before, after,
         "投递不得凭空创建会话（会话 s-1 不存在，应安静失败）"

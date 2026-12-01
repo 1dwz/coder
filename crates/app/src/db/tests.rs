@@ -1252,6 +1252,79 @@ fn 回退到某条用户消息时截断其后全部历史() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 回退历史时必须把**会话目标**一并清掉（与 `delete_session_rows` 同口径）。
+///
+/// 为什么：回退后那些轮次已不在历史里，而目标若仍 `active`，`turns_used` 记的是已被删的
+/// 轮次；进程重启后 `resume_active_goals` 会为它续跑——用户看到「我清掉了历史，agent 又
+/// 开始自己跑」，而模型只能对着半截上下文往前跑。
+///
+/// 反向对照：删掉 `truncate_from_message` 事务里那句
+/// `DELETE FROM session_goals WHERE session_id=?1` → 本用例红。
+#[test]
+fn 回退历史同时清掉会话目标() {
+    let dir = std::env::temp_dir().join("coder-test-rewind-goals");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session("D:/ws").unwrap();
+    let m = db
+        .insert_message(
+            &s.id,
+            NewMessage {
+                role: "user",
+                content: Some("开个目标"),
+                ..NewMessage::default()
+            },
+        )
+        .unwrap();
+    db.replace_session_goal(&s.id, "把仓库推到商业级", None, 20, None)
+        .unwrap();
+    assert!(
+        db.session_goal(&s.id)
+            .unwrap()
+            .is_some_and(|g| g.is_active()),
+        "前置条件：目标处于 active"
+    );
+
+    db.truncate_from_message(&s.id, m.id).unwrap();
+    assert!(
+        db.session_goal(&s.id).unwrap().is_none(),
+        "回退后目标必须随之消失；留着 active 目标 = 用户没请求的自动执行"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 控制键前缀匹配不得把 `_` 当成通配符。
+///
+/// `recover_attempt:` / `cancel_requested:` / `blocked_ask:` 都含 `_`，而 `_` 在 SQL `LIKE`
+/// 里是「任意单字符」：用 `key LIKE ?1 || '%'` 时，任何形如 `recoverXattempt:<id>` 的键
+/// 都会被当成同一个前缀而被删掉。判据现已改成 `substr(...) = ?`（无通配语义）。
+///
+/// 反向对照：把 `prune_run_control_keys` 的判据改回 `key LIKE ?1 || '%'` 那三条 → 本用例红。
+#[test]
+fn 控制键前缀不得把下划线当通配() {
+    let dir = std::env::temp_dir().join("coder-test-prune-prefix-wildcard");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    // 不是三个真实前缀的键：`_` 位置换成了别的字符，且 run 早已不存在（= 本该被删的窗口）
+    let lookalike = "recoverXattempt:run-gone";
+    db.set_setting(lookalike, "1").unwrap();
+    // 真实前缀 + 不存在的 run：必须被清（判据没被改成「什么都不删」）
+    let real = format!("{}run-gone", super::runs::RECOVERY_KEY_PREFIX);
+    db.set_setting(&real, "1").unwrap();
+
+    let n = db.prune_run_control_keys().unwrap();
+    assert_eq!(
+        db.get_setting(lookalike).unwrap().as_deref(),
+        Some("1"),
+        "形近键不是控制键，不得被前缀匹配误删（n={n}）"
+    );
+    assert!(
+        db.get_setting(&real).unwrap().is_none(),
+        "真正的控制键仍须被清掉"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **版本不符：旧库先归档成 `data.db.rebuild-*`，再重建空库**。
 ///
 /// 这是「删除旧库之前副本必须已落盘」的核心用例。造一个版本号不对、带数据的库，
@@ -1302,7 +1375,12 @@ fn 版本不符时先归档旧库再重建空库() {
         db.get_session("s-old").unwrap().is_none(),
         "重建后的空库不得含旧会话"
     );
-    assert_eq!(db.list_sessions_with_runs().unwrap().len(), 0);
+    assert_eq!(
+        db.list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
+            .unwrap()
+            .len(),
+        0
+    );
     // ③ 健康读数指向那份归档（取证入口）
     let stamp = db
         .file_stats()
@@ -1679,7 +1757,9 @@ fn run_crud_and_events() {
     assert_eq!(rec.len(), 1);
     assert_eq!(rec[0].id, run2.id);
     // list_sessions_with_runs：最新 run 是 run2（pending）
-    let list = db.list_sessions_with_runs().unwrap();
+    let list = db
+        .list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
+        .unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].1.as_ref().unwrap().id, run2.id);
     assert_eq!(list[0].1.as_ref().unwrap().status, "pending");
@@ -2579,7 +2659,7 @@ fn 重命名会话不刷新活动时间因此不重排列表() {
         )
         .unwrap();
     let order = |db: &Db| -> Vec<String> {
-        db.list_sessions_with_runs()
+        db.list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
             .unwrap()
             .into_iter()
             .map(|(s, _)| s.id)

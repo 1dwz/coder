@@ -55,11 +55,14 @@ pub(crate) use self::types::parse_tool_call_ids;
 pub use self::types::ContextRow;
 pub use self::types::InputFull;
 pub use self::types::Message;
+pub use self::types::MessageNotInSession;
 pub use self::types::NewMessage;
 pub use self::types::QueueFull;
 pub use self::types::Run;
 pub use self::types::RunInput;
 pub use self::types::Session;
+pub use self::types::SessionBusy;
+pub use self::types::SessionGone;
 
 /// `messages` 读数的缓存单元：值 + 生成时刻。
 ///
@@ -235,11 +238,22 @@ pub const TOOL_IMAGE_KEEP_LAST: i64 = 3;
 pub const TOOL_IMAGE_RECLAIMED_NOTE: &str =
     "\n（该图片已回收：会话内只保留最近 3 张工具图片。需要这张图请重新执行对应工具。）";
 
-/// 会话列表单次返回的**硬上限**（条）。侧栏只需要近期会话；无上限时
-/// `list_sessions_with_runs` 会把整个 sessions 表拉进内存并序列化给前端，
-/// 随运行时间线性增长（7x24 要求内存有界）。取 500：远超实际使用量，
-/// 又不至于因为历史会话累积而让单次请求内存不受控。
-const MAX_SESSION_LIST_ROWS: usize = 500;
+/// 会话列表单次返回的**默认**条数（侧栏首屏）。
+///
+/// 无上限时 `list_sessions_with_runs` 会把整个 sessions 表拉进内存并序列化给前端，
+/// 随运行时间线性增长（7x24 要求内存有界）。但**有上限不等于有分页**：一个写死的
+/// `LIMIT 500` 会让第 501 条以后的会话在界面上**永久不可达**（侧栏看不到，也没有
+/// 按 id 直达的读端点）——那不是容量问题，是可访问性问题。
+///
+/// 所以默认页与硬上限分开：请求可以带 `?limit=` 要更多（`GET /api/sessions`），
+/// 侧栏底部因此能给出「显示更早的会话」。
+pub(crate) const DEFAULT_SESSION_LIST_ROWS: usize = 500;
+/// 会话列表单次返回的**硬上限**（条）。
+///
+/// 取 5000：仍然是一份有界的内存与响应体（每行只有会话元数据 + 一条 run 摘要），
+/// 同时远超真实使用量。`limit` 超界时**夹到这值**而不是报错：这里要防的是「一次请求
+/// 拉太多」，而报错会让那个用户彻底看不到更早的会话。
+pub(crate) const MAX_SESSION_LIST_ROWS: usize = 5000;
 
 #[cfg(test)]
 mod tests;

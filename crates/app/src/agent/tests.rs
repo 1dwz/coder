@@ -127,6 +127,56 @@ async fn panic_后强制收尾并释放活跃位() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// panic 收尾必须和正常收尾承担**同一套责任**：队列推进、轮次计数清理、活跃位释放。
+///
+/// 旧实现只做「落终态 + 释放 entry」，于是那次 panic 的代价一直持续到进程重启：
+/// - 该会话的队列**永远不再推进**（`promote_queued_run` 只有两个调用点，都在别处），
+///   用户看到的是「任务报错结束，排队中的下一条永远排队中」；
+/// - `AppState.turn_counts` 的键含 run id（永不复用），随 panic 次数**单调泄漏**，
+///   违反 7x24 的「长期存活的 HashMap 必须有清理」。
+///
+/// 反向对照：删掉 `finalize_panicked_run` 里的 `settle_after_run` 那一行 → 队列断言红；
+/// 删掉 `turn_budget::finish` → 计数断言红。
+#[tokio::test]
+async fn panic_收尾必须推进队列并清掉轮次计数() {
+    let (state, dir) = test_state("panic-finalize");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "会 panic 的任务", None).unwrap();
+    let sink = state
+        .runs
+        .ensure_active(&run.id, &sid)
+        .expect("注册活跃 entry");
+    db.update_run_status(&run.id, "running").unwrap();
+    // 造一个「本轮已计过轮次」的现场（模拟 panic 发生在轮次初始化之后）
+    turn_budget::note_completed(&state, &sid, &run.id);
+    assert_eq!(turn_budget::turn_count(&state, &sid, &run.id), 1);
+    // 队列里排着下一条
+    db.enqueue_run(&sid, "排队任务", None).unwrap();
+
+    finalize_panicked_run(&state, &run.id, "模拟 panic", Some(&sink)).await;
+
+    assert_eq!(
+        db.get_run(&run.id).unwrap().unwrap().status,
+        "error",
+        "panic 仍必须落 error 终态"
+    );
+    assert_eq!(state.runs.active_count(), 0, "活跃位必须释放");
+    assert_eq!(
+        turn_budget::turn_count(&state, &sid, &run.id),
+        0,
+        "轮次计数必须清掉（不清就随 panic 次数单调泄漏）"
+    );
+    assert!(
+        db.list_queued_runs(&sid).unwrap().is_empty(),
+        "队列必须被推进，不得停在「排队中」"
+    );
+    let latest = db.latest_run(&sid).unwrap().unwrap();
+    assert_ne!(latest.id, run.id, "必须真的开出了下一条 run");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // 「panic 位置可被捕获并取出」的用例已随实现迁到 `crate::panic_guard::tests`
 // （`位置可被捕获并取出且取用即清空`）：那里是唯一实现所在，守它的人应该在同一处。
 // 本文件只保留**端到端**的那条——panic 发生后 `runs.error` 落库且活跃位释放。

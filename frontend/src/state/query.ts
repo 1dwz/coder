@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 
 import { api } from '@/api/client'
+import { SESSION_LIST_PAGE_ROWS, useUi } from '@/state/ui'
 
 export type { CommandRow } from '@/api/client'
 
@@ -101,7 +102,15 @@ export function healthRefetchInterval(q: { state: { data?: unknown; error?: unkn
 export function useSessions() {
   return useQuery({
     queryKey: queryKeys.sessions,
-    queryFn: ({ signal }) => api.sessions(signal),
+    // `limit` 走 `getState()` 而不是闭包：`invalidateQueries` 触发的重拉可能仍带着**上一次
+    // 渲染**的 queryFn，读闭包就会用旧 limit 再拉一遍，症状是「点了显示更早的会话没反应」。
+    // store 是唯一事实源（`useSessionListLimit` 只负责让侧栏重渲染）。
+    //
+    // 首页默认值不带参数：URL 形状与这条端点一直以来的样子保持一致（见 `api.sessions`）。
+    queryFn: ({ signal }) => {
+      const limit = useUi.getState().sessionLimit
+      return api.sessions(limit > SESSION_LIST_PAGE_ROWS ? limit : undefined, signal)
+    },
     staleTime: 10_000,
     // 运行态要持续可见：进行中的任务用轮询兜底（SSE 只覆盖当前会话）
     refetchInterval: (q) => {
@@ -119,6 +128,17 @@ export function useSessions() {
      */
     refetchIntervalInBackground: true,
   })
+}
+
+/**
+ * 会话列表本次要多少条（订阅它才会在「显示更早的会话」后重渲染）。
+ *
+ * 为何住 UI 状态而不是本地 state：会话列表是**单一**查询，所有消费者（侧栏 / 输入区 /
+ * 右栏 / 标题追踪）必须看到同一份数据——各自分页就会出现「侧栏能看见、但输入区找不到
+ * 这条会话」的漂移。
+ */
+export function useSessionListLimit() {
+  return useUi((s) => s.sessionLimit)
 }
 
 /**

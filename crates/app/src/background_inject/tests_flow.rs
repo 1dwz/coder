@@ -129,9 +129,17 @@ fn 失败态如实呈现() {
 #[test]
 fn 会话不存在时安静失败() {
     let (state, dir) = crate::test_support::state("bginject-gone");
-    let before_sessions = state.db.list_sessions_with_runs().unwrap().len();
+    let before_sessions = state
+        .db
+        .list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
+        .unwrap()
+        .len();
     deliver(&state, finish_for("s-does-not-exist", "completed", Some(0)));
-    let after_sessions = state.db.list_sessions_with_runs().unwrap().len();
+    let after_sessions = state
+        .db
+        .list_sessions_with_runs(crate::db::DEFAULT_SESSION_LIST_ROWS)
+        .unwrap()
+        .len();
     assert_eq!(before_sessions, after_sessions, "不得凭空建会话");
     let _ = std::fs::remove_dir_all(&dir);
 }

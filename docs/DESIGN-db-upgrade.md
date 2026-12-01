@@ -28,7 +28,7 @@
 
 ## 1. 现状与动机
 
-今天（`SCHEMA_VERSION = 13`）的启动闸门在 `Db::open`（`db/sessions.rs`）里有五条分流：
+今天（`SCHEMA_VERSION = 14`）的启动闸门在 `Db::open`（`db/sessions.rs`）里有五条分流：
 
 | 分支 | 条件 | 行为 |
 |---|---|---|
@@ -406,7 +406,7 @@ if found <  SCHEMA_VERSION:
 按下列顺序已全部落地；日后加版本时只需重复第 1、2、4 步：
 
 1. `db/migrations/mod.rs`（`Migration` / `MIGRATIONS` / `migrate_to` / `add_column_if_missing`），链尾当前为 `9 → 10`（编排可见性）。
-2. `db/sessions.rs`：`SCHEMA_VERSION = 13`、`MIN_MIGRATABLE_VERSION = 8`、`MAX_MIGRATION_STEPS = 10`，
+2. `db/sessions.rs`：`SCHEMA_VERSION = 14`、`MIN_MIGRATABLE_VERSION = 8`、`MAX_MIGRATION_STEPS = 10`，
    五条分流；迁移路径不重打版本号（C8）。
 3. `db/stats.rs::DbFileStats` 加 `last_premigrate_stamp` / `schema_version`；`/api/health` 的 `db` 块下发。
 4. `frontend/gates/schemaVersion.test.mjs`：保留第一条、新增四条（链连续 / 只增不删 / 版本号只在驱动 / 索引在链尾）。

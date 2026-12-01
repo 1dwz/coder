@@ -301,8 +301,13 @@ async fn maintenance_round(state: &SharedState) {
     let mut cwds: Vec<String> = Vec::new();
     // 专用去重查询（只取 cwd）：不必为「要一个 cwd 集合」而把整张会话表
     // 连同每个会话的最新 run 摘要全量拉进内存。
-    if let Ok(session_cwds) = state.db.distinct_session_cwds() {
-        cwds.extend(session_cwds);
+    // 读失败不得静默跳过：来源少了现存会话的 cwd，那些目录下的过期 paste 本轮
+    // 一个都不会被扫（磁盘单调增长），而一条日志都不留。与下面 `pins` 分支同形。
+    match state.db.distinct_session_cwds() {
+        Ok(session_cwds) => cwds.extend(session_cwds),
+        Err(e) => {
+            tracing::warn!("维护：读取会话 cwd 失败，本轮将漏掉它们的 paste 回收: {e:#}")
+        }
     }
     // `pins` 读失败不得静默跳过：来源少了置顶工作区，那些孤儿 cwd 下的过期 paste
     // 就本永远不被扫（磁盘单调增长）。所以失败时显式告警，让“回收漏了一批”可被看见。

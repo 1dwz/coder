@@ -489,9 +489,15 @@ impl Db {
     /// 返回删除条数。
     pub fn prune_run_control_keys(&self) -> anyhow::Result<usize> {
         let conn = self.lock()?;
+        // 前缀匹配用 `substr(...) = ?`，**不用 `LIKE ? || '%'`**：三个前缀都含 `_`
+        // （`recover_attempt:` / `cancel_requested:` / `blocked_ask:`），而 `_` 在 LIKE 里是
+        // 「任意单字符」通配——将来任何形如 `recoverXattempt:<id>` 的键都会被误删，
+        // 且没有人会想到去查这条语句。`substr` 没有通配语义，比给 LIKE 加 ESCAPE 更难写错。
         let n = conn.execute(
             "DELETE FROM settings
-              WHERE (key LIKE ?1 || '%' OR key LIKE ?2 || '%' OR key LIKE ?3 || '%')
+              WHERE (substr(key,1,length(?1)) = ?1
+                  OR substr(key,1,length(?2)) = ?2
+                  OR substr(key,1,length(?3)) = ?3)
                 AND substr(key, instr(key, ':') + 1) NOT IN (
                     SELECT id FROM runs WHERE status IN ('pending','running')
                 )",
@@ -533,7 +539,8 @@ impl Db {
     /// 为同一会话创建两个 pending run 的竞态。部分唯一索引 `idx_runs_one_active`
     /// 作为最后一道防线（即便逻辑回归也不会插入第二个活跃 run）。
     ///
-    /// 返回 `Err` 的消息面向用户（HTTP 409 直接透出）。
+    /// 返回 `Err` 的消息面向用户（HTTP 409 直接透出），且**按类型分流**：
+    /// [`SessionGone`] / [`SessionBusy`] 是客户端错（404 / 409），其余才是服务端故障。
     pub fn create_run_if_idle(
         &self,
         session_id: &str,
@@ -555,7 +562,7 @@ impl Db {
             |r| r.get(0),
         )?;
         if session_exists == 0 {
-            anyhow::bail!("会话不存在（可能已被删除），无法为它创建任务");
+            return Err(anyhow::Error::new(SessionGone));
         }
         // 事务内检查 ②：与索引同条件（pending/running 视为活跃）
         let active: Option<String> = tx
@@ -567,7 +574,11 @@ impl Db {
             )
             .optional()?;
         if let Some(active_id) = active {
-            anyhow::bail!("该会话已有任务在运行中（{active_id}），请等待完成或取消后再发送");
+            // **类型化**错误：调用方据 `err.is::<SessionBusy>()` 分辨 409（真的是会话忙）
+            // 与 500（DB 故障），不靠文案。
+            return Err(anyhow::Error::new(SessionBusy {
+                active_run_id: active_id,
+            }));
         }
         tx.execute(
             INSERT_RUN_SQL,

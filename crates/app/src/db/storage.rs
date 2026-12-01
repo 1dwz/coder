@@ -155,19 +155,37 @@ pub(in crate::db) fn cap_active_run_events(conn: &Connection, run_id: &str) -> a
     // 变成「该 run 此后每次追加事件都失败」——而调用方 `RunSink::emit` 把 append 失败
     // 当作 DB 故障并**终止任务**，于是脏行会废掉整条任务。
     let is_delta = payload_json("$.type");
+    // 保留窗口的**下界**：倒序数第 `CAP + 1` 条 `block_delta` 的 id。`id < 它`的帧全在窗口外。
+    //
+    // 为什么要先算一条边界，而不是直接 `DELETE … WHERE id NOT IN (SELECT … ORDER BY id DESC LIMIT CAP)`：
+    // 旧写法要让 DELETE 对**本 run 的每一行**做一次「是否在那 2000 个 id 里」的判定，
+    // 成本 O(本 run 行数)；而流式帧是逐 token 累积的（一次长输出实测 11,211 行），
+    // 于是一个 run 的总成本 ≈ 行数² / 节流步长（1.2 万行 ≈ 190 次扫描、平均扫 6000 行）。
+    // 按边界删只有「倒序数 CAP+1 条」的固定开销（走 idx_run_events_run 的反向扫，
+    // 数够了就停）加一次范围删，与 run 总行数无关。
+    let boundary: Option<i64> = conn
+        .query_row(
+            &format!(
+                "SELECT id FROM run_events
+                  WHERE run_id=?1 AND {is_delta} = 'block_delta'
+                  ORDER BY id DESC LIMIT 1 OFFSET ?2"
+            ),
+            rusqlite::params![run_id, ACTIVE_RUN_STREAM_CAP],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // 窗口还没满（`block_delta` 不足 CAP+1 条）：什么都不用做。
+    let Some(boundary) = boundary else {
+        return Ok(());
+    };
     let removed = conn.execute(
         &format!(
             "DELETE FROM run_events
                WHERE run_id=?1
-                 AND {is_delta} = 'block_delta'
-                 AND id NOT IN (
-                     SELECT id FROM run_events
-                      WHERE run_id=?1
-                        AND {is_delta} = 'block_delta'
-                      ORDER BY id DESC LIMIT ?2
-                 )"
+                 AND id < ?2
+                 AND {is_delta} = 'block_delta'"
         ),
-        rusqlite::params![run_id, ACTIVE_RUN_STREAM_CAP],
+        rusqlite::params![run_id, boundary],
     )?;
     if removed > 0 {
         tracing::debug!(run = %run_id, count = removed, "事件日志：裁剪过量的流式帧");

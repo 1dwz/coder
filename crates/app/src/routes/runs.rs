@@ -123,10 +123,10 @@ pub(super) async fn rewind_session(
     match state.db.truncate_from_message(&session_id, req.message_id) {
         Ok(n) => Json(serde_json::json!({ "deleted": n })).into_response(),
         Err(e) => {
-            // 「不属于该会话」是客户端错误，不是服务端故障。
-            let msg = format!("{e:#}");
-            if msg.contains("不属于会话") {
-                error_response(StatusCode::NOT_FOUND, &msg)
+            // 「不属于该会话」是客户端错误，不是服务端故障。判据是**错误类型**，
+            // 不是文案（`crate::db::MessageNotInSession` 的文档里写了踩过的坑）。
+            if e.is::<crate::db::MessageNotInSession>() {
+                error_response(StatusCode::NOT_FOUND, format!("{e:#}"))
             } else {
                 server_err(e)
             }
@@ -361,13 +361,19 @@ pub(super) async fn retry_run(
             .create_run_if_idle(&old.session_id, &old.user_content, old.images.as_deref())
         {
             Ok(r) => r,
-            Err(e) => {
+            // 只有「会话忙 / 会话已没」是客户端错；其余（含 DB 故障）必须如实报 500——
+            // 否则 DB 抖动时用户看到「会话已有任务在运行」，按提示等下去永远等不到。
+            Err(e) if e.is::<crate::db::SessionBusy>() => {
                 return (
                     StatusCode::CONFLICT,
                     Json(serde_json::json!({"error": e.to_string()})),
                 )
                     .into_response()
             }
+            Err(e) if e.is::<crate::db::SessionGone>() => {
+                return error_response(StatusCode::NOT_FOUND, e.to_string())
+            }
+            Err(e) => return server_err(e),
         };
     agent::spawn_run(state.clone(), new_run.id.clone());
     (StatusCode::ACCEPTED, Json(new_run)).into_response()

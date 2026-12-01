@@ -73,21 +73,87 @@ pub fn spawn_run(state: SharedState, run_id: String) -> tokio::task::JoinHandle<
             tracing::error!(run = %run_id, location = ?location, "任务执行 panic，已强制收尾为 error: {reason}");
             // 尽力而为的收尾：recover 路径要求 entry 已注册才拿得到 sink；
             // 若 panic 发生在 `ensure_active` 之前，则没有 sink 可发事件，直接落库。
-            if let Some(sink) = state.runs.sink_for_run(&run_id) {
+            //
+            // sink **先取一次留住**：`finalize_panicked_run` 也需要它（目标结算要往本 run
+            // 的事件流里写 `GoalUpdated`，且需要 `last_retry_kind` / `elapsed_secs`），
+            // 而它自己会先 `runs.finish` 释放 entry——那时再取就是 None。
+            let sink = state.runs.sink_for_run(&run_id);
+            if let Some(sink) = &sink {
                 let _ = sink.emit(&ChatEvent::error(format!(
                     "任务执行时发生内部错误（panic），已中止：{reason}。这是宿主缺陷，请附上该任务 id 反馈"
                 )));
             }
-            finalize_panicked_run(&state, &run_id, &detail);
+            finalize_panicked_run(&state, &run_id, &detail, sink.as_ref()).await;
         }
     })
 }
 
-/// `spawn_run` 捕获到 panic 后的**收尾唯一入口**：落终态并释放活跃 entry。
-fn finalize_panicked_run(state: &SharedState, run_id: &str, detail: &str) {
+/// `spawn_run` 捕获到 panic 后的**收尾唯一入口**：落终态、结算目标、清理轮次计数、
+/// 推进会话队列、释放活跃 entry。
+///
+/// 为什么不能只做「落终态 + 释放 entry」：`finalize_run` 还做另外三件事，而它们都不是
+/// 可选的收尾装饰——
+/// - `goal::engine::after_run`：目标记账与状态迁移（`error` → `usage_limited` / `blocked`）。
+///   漏了它，目标会**永久停在 active 且轮次/耗时永不结算**，重启后 `resume_active_goals`
+///   还会为它续跑；
+/// - `turn_budget::finish`：`AppState.turn_counts` 的键含 `run_id`（永不复用），
+///   漏了就随 panic 次数**单调泄漏**，违反 7x24 的「长期存活的 HashMap 必须有清理」；
+/// - `settle_after_run`：`promote_queued_run` 的**唯一**两个调用点之一（另一个是
+///   `queue_run` 端点）。漏了它，一次 panic 就让该会话的任务队列**永远不再推进**，
+///   用户看到的是「任务报错结束，排队中的下一条永远排队中」。
+///
+/// 与 `finalize_run` 的两处刻意差异：
+/// 1. **不发 `Done` / `Cancelled`**——错误已经由 `spawn_run` 发的 `Error` 事件说明，
+///    多一条 `Done` 会让前端把一次失败的 run 渲染成正常收尾；
+/// 2. `settle_after_run` 的第二参恒为 `false`：panic 不是目标的正常结束，不该据此
+///    kickoff 下一轮（队列推进仍会发生，那是第一件优先事项）。
+///
+/// `sink` 为 `None` 表示 panic 发生在 `ensure_active` 之前（entry 未注册）：此时既没有
+/// 事件流可写，也没有 `goal_at_start` 记账可结算，跳过目标结算并告警。
+async fn finalize_panicked_run(
+    state: &SharedState,
+    run_id: &str,
+    detail: &str,
+    sink: Option<&RunSink>,
+) {
+    let session_id = match state.db.get_run(run_id) {
+        Ok(Some(run)) => Some(run.session_id),
+        Ok(None) => {
+            tracing::warn!(run = %run_id, "panic 收尾：任务行不存在，跳过目标结算与队列推进");
+            None
+        }
+        // 读库失败也要把终态与 entry 释放做掉：那两件事是「僵尸任务」的唯一出路，
+        // 不能因为一次读库失败退回去。只是本轮的目标结算与队列推进跳过。
+        Err(e) => {
+            tracing::error!(run = %run_id, "panic 收尾：读取任务失败，本轮跳过目标结算与队列推进: {e:#}");
+            None
+        }
+    };
+    // 目标记账与状态迁移要先于终态落库：它也往本 run 的事件流里写 `GoalUpdated`，
+    // 而 `finish_run` 会把重型事件裁掉（与 `finalize_run` 的同名注释同一个理由）。
+    if let (Some(session_id), Some(sink)) = (session_id.as_deref(), sink) {
+        let error_kind = sink.last_retry_kind();
+        let _ = crate::goal::engine::after_run(
+            state,
+            session_id,
+            "error",
+            error_kind.as_deref(),
+            sink.elapsed_secs(),
+            sink,
+        )
+        .await;
+    }
     state.db.finish_run_or_log(run_id, "error", Some(detail));
-    // 释放活跃 entry，保证 idx_runs_one_active 放行、active_count 回落。
+    tracing::info!(run = %run_id, status = "error", "任务结束（panic 兜底）");
+    if let Some(session_id) = session_id.as_deref() {
+        turn_budget::finish(state, session_id, run_id);
+    }
+    // 释放活跃 entry，保证 idx_runs_one_active 放行、active_count 回落；
+    // 必须在 `settle_after_run` 之前——`promote_queued_run` 依赖本会话已无活跃任务。
     state.runs.finish(run_id);
+    if let Some(session_id) = session_id.as_deref() {
+        let _ = settle_after_run(state, session_id, false);
+    }
 }
 
 // panic 位置捕获已抽到 `crate::panic_guard`（进程级诊断基础设施，与 agent 循环无关）。
@@ -96,9 +162,22 @@ pub use crate::panic_guard::{install_panic_location_hook, panic_message, take_pa
 
 /// 统一执行入口：加载 run → 注册活跃 entry → 幂等插入 user 消息 → 执行 → 终态落库。
 async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
-    let Ok(Some(run)) = state.db.get_run(&run_id) else {
-        tracing::warn!(run = %run_id, "任务不存在，跳过执行");
-        return None;
+    // 「查不到」与「读不出来」必须分开报：两者都跳过本次执行，但排查方向完全相反——
+    // 前者是任务真的不存在（调用方给错了 id / 已被删），后者是 DB 故障（任务仍停在
+    // pending，下一次恢复调度会接上）。抹成同一条 warn 会把后者指向前者。
+    let run = match state.db.get_run(&run_id) {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            tracing::warn!(run = %run_id, "任务不存在，跳过执行");
+            return None;
+        }
+        Err(e) => {
+            tracing::error!(
+                run = %run_id,
+                "读取任务失败，本次跳过执行（任务仍停在 pending，恢复调度会接上）: {e:#}"
+            );
+            return None;
+        }
     };
     // 停止按钮可能先于后台 spawn 生效；已取消的 pending run 不得再启动。
     if run.status == "cancelled" {

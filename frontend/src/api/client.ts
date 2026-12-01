@@ -226,8 +226,18 @@ export const api = {
   health: (signal?: AbortSignal) =>
     request<Health>('/api/health', { signal, timeoutMs: 5_000, okStatuses: [503] }),
 
-  sessions: (signal?: AbortSignal) =>
-    request<SessionRow[]>('/api/sessions', { signal }),
+  /**
+   * 会话列表（侧栏）。
+   *
+   * `limit` **只在撑大窗口时才传**（缺省 = 首页 500 条，与服务端缺省同值）：
+   * 默认请求的 URL 保持 `/api/sessions` 原样——它是一条被搌测试、搌日志、搌探针到处
+   * 匹配的路径，改形状会让所有按路径精确比对的桩静默落到默认分支。
+   *
+   * 为何需要这个参数：后端单次返回有硬上限（内存有界），而**写死的上限**会让第 501 条
+   * 以后的会话在界面上永久不可达（侧栏看不到、也没有按 id 直达的读端点）。
+   */
+  sessions: (limit: number | undefined, signal?: AbortSignal) =>
+    request<SessionRow[]>(limit ? `/api/sessions?limit=${limit}` : '/api/sessions', { signal }),
 
   /**
    * 取会话消息。`includeSuperseded` **默认为 false**（只看可见上下文）。

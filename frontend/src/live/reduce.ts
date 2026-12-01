@@ -284,7 +284,14 @@ function reduceCore(state: LiveState, ev: ChatEvent | TerminalEvent, ctx: Ctx): 
       return { ...state, goalStatus: e.goal?.status ?? null }
     case 'notice': {
       // 宿主的瞬时提示（Qoder `ui.addItem({type:"info"})`）：作为独立块进对话流，
-      // 不新增字段——重放（切会话 / F5）时会按 seq 顺序原样再见到它。
+      // 不新增字段。
+      //
+      // **存活窗口只到本 run 终态**：`Notice` 不落消息表（`event.rs` 的 Notice 文档：
+      // 不进入 LLM 上下文，也不落库），而终态时 `finish_run` 会把该 run 的整个
+      // `run_events` 收敛成一条 outcome 摘要。所以在**活跃 run 期间**切会话 / F5 会按 seq
+      // 原样再见到它，**终态之后**就再也不会有——那一小类需要长期可见的提示，服务端会
+      // 改写成 `kind = "goal_notice"` 的消息行（同一条文档的后半句），它走历史快照而不是
+      // 走本分支。
       const block: Block = { id: `notice-${ctx.seq ?? ctx.now}`, kind: 'notice', tone: 'info', text: e.text }
       if (state.blocks.some((b) => b.id === block.id)) return state
       return { ...state, blocks: [...state.blocks, block] }

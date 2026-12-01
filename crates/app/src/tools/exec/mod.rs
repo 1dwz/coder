@@ -15,18 +15,6 @@ use tokio::sync::Mutex;
 
 use super::shell::ShellInfo;
 
-/// 解码前用于「是否为合法 UTF-8」探查的字节数上限。
-///
-/// 上限存在的理由：`decode` 对非 PowerShell shell 要做「先试 UTF-8、失败再回退 GBK」的判定。
-/// 朴素写法把整个缓冲（可达 `MAX_CAPTURE_BYTES` = 8MB）先解码一次仅为了问一句「是不是 UTF-8」，
-/// 成功后再整体复制成 `String`——同一份数据被搬运三遍，且这一步在命令执行的关键路径上。
-/// 只探查前缀即可判定：UTF-8 的多字节序列最长 4 字节，前 4KB 足以让「含中文/日文等
-/// 非 ASCII 内容」的输入暴露非法序列；纯 ASCII 前缀则无论多长都是合法 UTF-8。
-/// 边界情况：若前 4KB 恰好在多字节字符中间被截断，`from_utf8` 会报 `error_len() == None`
-/// （即「尾部不完整」而非「序列非法」）——这种情况按合法处理，交由调用方的
-/// `from_utf8_lossy` 兜底，不会误判成 GBK。
-const DECODE_SNIFF_BYTES: usize = 4096;
-
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const SYNC_DEFAULT_TIMEOUT: u64 = 60;
 pub const SYNC_HARD_LIMIT: u64 = 300;
@@ -248,16 +236,23 @@ pub fn kill_tree(pid: u32) {
 
 /// 输出解码：PowerShell 已强制 UTF-8；其他 shell 先试 UTF-8，失败回退 GBK（中文 Windows 控制台）。
 ///
-/// 非 PowerShell 分支的判定只看前 [`DECODE_SNIFF_BYTES`] 字节（理由见该常量文档）：
-/// 输入合法时直接引用同一份缓冲零拷贝返回 `Cow::Borrowed`，不再整体复制一次 `String`。
+/// 非 PowerShell 分支的判据是**整段**合法 UTF-8：`from_utf8` 成功时直接借用同一份缓冲
+/// 零拷贝返回 `Cow::Borrowed`（**单遍扫描**，比「拷贝一次再 `String`」更省）。
+///
+/// 不要把它改回「只探查前缀」。曾经的实现只看前 4KB 是否合法 UTF-8，注释里写着
+/// 「纯 ASCII 前缀则无论多长都是合法 UTF-8」——**这条推理是错的**：前缀是 ASCII 并不蕴含
+/// 后缀是 UTF-8，它只说明「前 4KB 没给出 GBK 的证据」。于是中文 Windows 上
+/// `cmd /c git …` / `java` / 旧工具那种「英文前缀 + GBK 中文报错」的形状会被整段按 UTF-8
+/// 宽容解码，中文全变成 `����`，不报错、不告警，而模型与用户都靠这段输出判断失败原因。
+/// 判据是「整段合法 UTF-8 才按 UTF-8」，没有第二种说法。
 pub fn decode<'a>(bytes: &'a [u8], is_powershell: bool) -> std::borrow::Cow<'a, str> {
     if is_powershell {
         return String::from_utf8_lossy(bytes);
     }
-    let head_len = bytes.len().min(DECODE_SNIFF_BYTES);
-    match std::str::from_utf8(&bytes[..head_len]) {
-        Ok(_) => String::from_utf8_lossy(bytes),
-        // 尾部不完整（error_len()==None）不是「非法序列」，按合法 UTF-8 处理。
+    match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        // 尾部不完整（`error_len() == None`）不是「非法序列」，按合法 UTF-8 宽容解码：
+        // 输出被 `MAX_CAPTURE_BYTES` 截断时正是这个形状，判成 GBK 会把前面整段 UTF-8 打乱。
         Err(e) if e.error_len().is_none() => String::from_utf8_lossy(bytes),
         Err(_) => encoding_rs::GBK.decode(bytes).0,
     }

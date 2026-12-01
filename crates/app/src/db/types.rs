@@ -382,6 +382,60 @@ impl std::fmt::Display for QueueFull {
 
 impl std::error::Error for QueueFull {}
 
+/// 「某条消息不属于该会话」——回退历史里唯一的客户端错误。
+///
+/// 与 [`QueueFull`] 同构：用**独立类型**而非字符串匹配，HTTP 层靠
+/// `err.is::<MessageNotInSession>()` 把它映射成 404。此前的实现是
+/// `msg.contains("不属于会话")`——改一句文案，客户端错误就变成
+/// 500「服务端内部错误」（用户看到「服务器坏了」），而且没有任何测试会红。
+#[derive(Debug, Clone)]
+pub struct MessageNotInSession {
+    pub message_id: i64,
+    pub session_id: String,
+}
+
+impl std::fmt::Display for MessageNotInSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "消息 {} 不属于会话 {}", self.message_id, self.session_id)
+    }
+}
+
+impl std::error::Error for MessageNotInSession {}
+
+/// 「该会话已有活跃任务」——**客户端**错（HTTP 409），不是服务端故障。
+///
+/// 与 [`QueueFull`] 同构：路由层靠 `err.is::<SessionBusy>()` 分流。此前 `retry_run` 把
+/// `create_run_if_idle` 的**所有** `Err` 一律映射成 409，于是 DB 抖动时用户看到
+/// 「会话已有任务在运行」，按提示等下去永远等不到。
+#[derive(Debug, Clone)]
+pub struct SessionBusy {
+    pub active_run_id: String,
+}
+
+impl std::fmt::Display for SessionBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "该会话已有任务在运行中（{}），请等待完成或取消后再发送",
+            self.active_run_id
+        )
+    }
+}
+
+impl std::error::Error for SessionBusy {}
+
+/// 「会话已不存在」——同样是客户端错（HTTP 404），不是服务端故障。
+#[derive(Debug, Clone)]
+pub struct SessionGone;
+
+impl std::fmt::Display for SessionGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "会话不存在（可能已被删除），无法为它创建任务")
+    }
+}
+
+impl std::error::Error for SessionGone {}
+
 /// 单个 run 的运行中补入输入上限（见 [`Db::MAX_INPUTS_PER_RUN`]）。
 ///
 /// 与 [`QueueFull`] 同构：HTTP 层靠 `err.is::<InputFull>()` 映射成 429。

@@ -138,13 +138,19 @@ pub(in crate::routes) async fn chat(
             .create_with_images(&req.session_id, &req.content, images_json.as_deref())
         {
             Ok(r) => r,
-            Err(e) => {
+            // 与 `retry_run` 同口径：类型分流，不把所有 Err 压成 409
+            // （DB 故障报成「会话忙」会让用户一直等一个永远不来的空闲）。
+            Err(e) if e.is::<crate::db::SessionBusy>() => {
                 return (
                     StatusCode::CONFLICT,
                     Json(serde_json::json!({"error": e.to_string()})),
                 )
                     .into_response()
             }
+            Err(e) if e.is::<crate::db::SessionGone>() => {
+                return error_response(StatusCode::NOT_FOUND, e.to_string())
+            }
+            Err(e) => return server_err(e),
         };
     // 经由 `agent::spawn_run` 而非裸 spawn：任务 future panic 时能补一次终态收尾，
     // 避免 run 永久停在 running / 活跃 entry 泄漏，把会话永久锁死（见 spawn_run 文档）。
