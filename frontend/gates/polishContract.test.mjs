@@ -22,8 +22,13 @@
 // 2026-12 两条判据的读取面扩到子模块后的反向对照（实测：判据必须跟着实现搬家）：
 // ・把 `RUST_POLISH_DECIDE` 改回读主文件 → `fn decide` 那条红（主文件里只剩 `pub use`）；
 // ・把 `RUST_POLISH_CTX` 从 `RUST_POLISH_ALL` 里去掉 → 「会话上下文段」等三条红。
+//
+// 2026-12 再进一步：读**整个模块目录**而不是枚举文件名（两次撞 1200 行上限各拆走一段，
+// 每次都靠人记得补一行 `read()`；漏了就是「对着主文件空转的假绿」）。
+// 反向对照：把新子模块里的任一符号挪到另一个 `.rs` 文件 → 判据仍然命中（旧写法会红）；
+// 把 `readPolishModule()` 的目录改成 `crates/app/src`（不存在的拼法）→ 自检长度断言红。
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -33,16 +38,36 @@ import { assertClientOutlastsServer } from './timeoutContract.mjs'
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const read = (p) => readFileSync(join(ROOT, p), 'utf8')
 
+/// 读一个 Rust 模块的**全部生产源码**：`<mod>.rs` + `<mod>/*.rs`（跳过各层 `tests.rs`）。
+///
+/// 为什么不枚举文件名：`polish` 两次撞 1200 行上限，各拆走一段；每次拆完都得记得在这里补一行
+/// `read()`，漏一行就退化成「判据对着主文件空转，永远绿」（2026-12 实测踩到一次）。
+/// 判据读的是**实现**，而实现住哪几个文件是实现自己的事。
+const readRustModule = (mod) => {
+  const main = read(`crates/app/src/${mod}.rs`)
+  const dir = `crates/app/src/${mod}`
+  let subs = []
+  try {
+    subs = readdirSync(join(ROOT, dir))
+      .filter((f) => f.endsWith('.rs') && !f.endsWith('tests.rs'))
+      .sort()
+      .map((f) => read(join(dir, f)))
+  } catch {
+    subs = []
+  }
+  return [main, ...subs].join('\n')
+}
+
+const RUST_POLISH_ALL = readRustModule('polish')
+// 自检：目录读错（拼错路径 / 子模块全被过滤掉）时，下面所有「有没有这段」的判据都会变成
+// 对着一份残缺文本空转。这里用一个与文件数无关的下限把它变成响亮的失败。
+// （`polish.rs` 单独就有 ~40 KB，加两个子模块约 60 KB；下限取一半留余量。）
+assert.ok(
+  RUST_POLISH_ALL.length > 20_000,
+  `读到的 polish 模块只有 ${RUST_POLISH_ALL.length} 字节——readRustModule 的路径或过滤写错了`,
+)
+// 主文件本体：只给「必须住在主文件里」的判据用（如 `finish` 的调用点）。
 const RUST_POLISH = read('crates/app/src/polish.rs')
-// 上下文组装已拆到子模块（`polish.rs` 撞过 1200 行上限）：门禁必须**连它一起读**，
-// 否则「段还在不在」这类判据会变成对着主文件空转的假绿（2026-12 切分后实测踩到）。
-const RUST_POLISH_CTX = read('crates/app/src/polish/context.rs')
-// 「待决句判据与确定性删除」同样拆出去了（2026-12 再撞上限）：`decide` / `decide_with_removed`
-// 与判据函数都在这里。**同一条纪律**——判据要连子模块一起读，否则「有没有真的调 decide」
-// 会对着主文件空转（主文件里只剩 `pub use`）。
-const RUST_POLISH_DECIDE = read('crates/app/src/polish/decide.rs')
-/// `polish` 两条链的合体：要搜「拼进上下文的东西」时用这一份。
-const RUST_POLISH_ALL = RUST_POLISH + '\n' + RUST_POLISH_CTX
 const RUST_TABLE = read('crates/app/src/routes/table.rs')
 const TS_CLIENT = read('frontend/src/api/client.ts')
 const TS_MODEL = read('frontend/src/features/composer/polishModel.ts')
@@ -360,9 +385,9 @@ t('产物必须已决策：提示词禁问句 + 追问补救 + 确定性删除�
     '不得再把「写成『待确认：…』」当正确写法教给模型（那正是产出入提问的根因）',
   )
   assert.match(
-    RUST_POLISH_DECIDE,
+    RUST_POLISH_ALL,
     /fn decide\(text: &str\)/,
-    '必须有确定性的「待决句删除」实现（decide；实现已拆到 polish/decide.rs）',
+    '必须有确定性的「待决句删除」实现（decide；读的是整个 polish 模块）',
   )
   assert.match(
     RUST_POLISH,
