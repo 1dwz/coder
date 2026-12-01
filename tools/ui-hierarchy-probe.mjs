@@ -120,6 +120,15 @@ try {
   await sleep(3500)
 
   // ---- ① 命令卡折叠态：单行摘要（本轮主修） ----
+  //
+  // 2026-12 修正：这里原先断言 `f-tool__target--summary` 这个修饰类，而工具行改成
+  // **五列定长栅格**之后那个类已经不存在了（现在只有 `.f-tool__target` 与 `--info`）——
+  // 于是这条探针从改造那天起每次都红，而它是「本轮取证」工具、不在门禁里，没人发现。
+  // 判据换成**当前契约的两件事**：卡默认收起（`data-open="false"`）且折叠行只有一行文字。
+  //
+  // 注意：`cdp.eval` 的入参是**模板字符串**，里面不能再出现反引号（一次实测：把
+  // 「消息里打印原始属性值」的说明写进行内注释，反引号直接终止了模板串，
+  // 报 `SyntaxError: missing ) after argument list`）。
   const cmdCard = await cdp.eval(`(() => {
     const cards = [...document.querySelectorAll('.f-tool[data-tool="run_command"]')]
     if (!cards.length) return { skipped: true, reason: '本页没有 run_command 卡片' }
@@ -127,10 +136,12 @@ try {
     const t = c.querySelector('.f-tool__target')
     if (!t) return { error: '找不到 .f-tool__target' }
     const r = t.getBoundingClientRect()
+    // openAttr 交回**原始属性值**：只报「判定结果的取反」时，判据自己写反也看不出来。
     return {
       text: t.textContent || '',
       lines: Math.round(r.height / parseFloat(getComputedStyle(t).lineHeight || '18')),
-      hasSummaryClass: t.classList.contains('f-tool__target--summary'),
+      collapsed: c.dataset.open === 'false',
+      openAttr: c.dataset.open ?? '(缺失)',
       heightPx: Math.round(r.height),
     }
   })()`)
@@ -140,7 +151,11 @@ try {
   } else if (cmdCard?.error) {
     check('① 命令卡折叠态是摘要', false, cmdCard.error)
   } else {
-    check('① 折叠态带 summary 类', cmdCard.hasSummaryClass, `class=${cmdCard.hasSummaryClass}`)
+    check(
+      '① 折叠态默认收起',
+      cmdCard.collapsed,
+      `data-open=${cmdCard.openAttr} → collapsed=${cmdCard.collapsed}`,
+    )
     check(
       '① 折叠态最多两行',
       cmdCard.lines <= 2,
