@@ -98,7 +98,7 @@ export function RoleSection() {
       {agents.map((a) => {
         const active = selected === a.id
         return (
-          <div key={a.id} className="f-set__role">
+          <div key={a.id} className={`f-set__role${active ? ' f-set__role--active' : ''}`}>
             <Row wrap>
               <Button
                 size="sm"
@@ -117,9 +117,14 @@ export function RoleSection() {
                 {peek === a.id ? '收起正文' : '看正文'}
               </Button>
             </Row>
-            <p className="f-set__hint">{a.description || '（没有说明）'}</p>
+            {/*
+              说明用 `f-set__role-desc`（11.5px / `--text-dim`）而不是 `f-set__hint`：
+              它是这一行的**内容**（「这个角色是什么人」），不是脚注；
+              而来源路径才是脚注，继续用 `f-set__dim`。
+            */}
+            <p className="f-set__role-desc">{a.description || '（没有说明）'}</p>
             {a.source ? (
-              <p className="f-set__dim">
+              <p className="f-set__dim f-set__role-src">
                 来源：<code>{a.source}</code>
               </p>
             ) : null}

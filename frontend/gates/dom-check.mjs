@@ -15,13 +15,13 @@
 // 判据（页面健康 + 设置弹窗的关键交互，文案即契约）：
 //   ① #root 挂载、零 onerror / unhandledrejection / console.error / pageError；
 //   ② 设置**能当弹窗打开**：`.u-modal` 在场、背后会话仍渲染、无第二层遮罩；
-//   ③ 六个分区逐一点开：标题与导航同源、正文非空、不横向溢出；
+//   ③ 全部分区逐一点开：标题与导航同源、正文非空、不横向溢出；
 //   ④ Esc 关得掉、焦点回到打开前的元素；
 //   ⑤ 只读字段读数不撒谎（「读不到」显示 —，不显示 0）。
 //
 // 退出码：0 全过；1 有失败项（可直接接进门禁）。
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -357,7 +357,7 @@ try {
   check('设置不再占用整块页面（旧的全屏页样式已删）', m1.fullPageSettings === false && m1.ghost === false, JSON.stringify(m1))
   check('弹窗是**覆盖**而非替换：背后的会话输入框仍在', m1.composerBehind === true, JSON.stringify(m1))
 
-  // ---- ③ 六个分区逐一点开 ----
+  // ---- ③ 全部分区逐一点开（分区数从注册表读，不写死） ----
   const navOf = async () =>
     JSON.parse(
       await evaluate(`JSON.stringify([...document.querySelectorAll('.f-set__nav-item')].map((b) => ({
@@ -367,20 +367,34 @@ try {
     )
   const nav = await navOf()
   /*
-    六个分区：`settingsModel.ts` 的注册表与 `REQUIRED` 必须跟着分区表走，
-    否则导航一变就红——**红的是这条过期的期望，不是产品**。
+    分区清单**从注册表读**，不在这里再拄一份。
+
+    2026-11-29 本节曾写死 `REQUIRED = ['通用','模型','扩展','集成','运行','预览']` 并附带
+    `!navLabels.includes('角色')`，理由写的是「角色分区已删除」。而 `settingsModel.ts`
+    在同一天把角色恢回来了（6 → 7）——于是这条断言从此**恒红**，而它红的原因
+    （「分区数不对」）与任何真实缺陷无关。这类「判据自己过期」的红最贵：
+    它训练人忽略这个脚本。修法不是把 6 改成 7（下次加分区就又红一次），
+    而是把期望搬到唯一真相（`SETTINGS_TAB_INFO`）上。
 
     仍然保留反向断言：`模式` 与 `工具与能力` 是**已删除**的分区，谁把它们加回来就红
     （「模式」那套轴 2026-10-22 已整份删除，别让深链或旧记忆把它招回来）。
   */
-  const REQUIRED = ['通用', '模型', '扩展', '集成', '运行', '预览']
+  const modelSrc = readFileSync(
+    new URL('../src/features/settings/settingsModel.ts', import.meta.url),
+    'utf8',
+  )
+  const REQUIRED = [...modelSrc.matchAll(/key: '(\w+)',\s*ico: '[^']*',\s*label: '([^']+)'/g)].map(
+    (m) => m[2],
+  )
+  const FORBIDDEN = ['模式', '工具与能力']
   const navLabels = nav.map((n) => n.label)
-  const missing = REQUIRED.filter((l) => !navLabels.includes(l))
   check(
-    '导航含全部六个分区（且不含已删除的「角色」「模式」「工具与能力」）',
-    missing.length === 0 && nav.length === REQUIRED.length && !navLabels.includes('角色') &&
-      !navLabels.includes('模式') && !navLabels.includes('工具与能力'),
-    `实际 ${nav.length} 项：${navLabels.join('/')}${missing.length ? ` | 缺 ${missing.join('/')}` : ''}`,
+    '导航项与分区注册表逐项一致（数量与顺序都算，且不含已删除的「模式」「工具与能力」）',
+    REQUIRED.length > 0 &&
+      navLabels.length === REQUIRED.length &&
+      navLabels.every((l, i) => l === REQUIRED[i]) &&
+      !navLabels.some((l) => FORBIDDEN.includes(l)),
+    `注册表 ${REQUIRED.length} 项 / 实际 ${navLabels.length} 项：${navLabels.join('/')}`,
   )
 
   const openTab = async (label) => {
@@ -428,7 +442,7 @@ try {
     heights.add(p.modalH)
   }
   // 切分区时弹窗高度必须恒定（旧事故：只写 max-height 时抖动 300px）
-  check('切换六个分区时弹窗高度恒定（不跟着内容跳）', heights.size === 1, `高度集合：${[...heights].join(' / ')}`)
+  check(`切换 ${REQUIRED.length} 个分区时弹窗高度恒定（不跟着内容跳）`, heights.size === 1, `高度集合：${[...heights].join(' / ')}`)
 
   // ---- ④ Esc 关闭 + 焦点还原 ----
   const escKey = async () => {
@@ -478,7 +492,7 @@ try {
     }
     const pageOverflow = await evaluate('document.documentElement.scrollWidth - window.innerWidth')
     check(
-      `${w}px：六个分区都不横向溢出，整页也不横滚`,
+      `${w}px：${REQUIRED.length} 个分区都不横向溢出，整页也不横滚`,
       bad.length === 0 && pageOverflow <= 0,
       bad.length ? bad.join(' | ') : `page overflow=${pageOverflow}`,
     )

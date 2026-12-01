@@ -138,8 +138,8 @@ function CatalogSection({ cwd }: { cwd: string | null }) {
         desc="技能用 use_skill 按需加载正文；命令是流程指引，人用 /命令名，模型用 use_command。"
       >
         <Grid min="280px">
-          <div>
-            <Row between>
+          <div className="f-set__col">
+            <Row between className="f-set__col-head">
               <span className="f-set__strong">技能</span>
               {skills.error ? (
                 <Badge tone="err">—</Badge>
@@ -175,8 +175,8 @@ function CatalogSection({ cwd }: { cwd: string | null }) {
               </ul>
             ) : null}
           </div>
-          <div>
-            <Row between>
+          <div className="f-set__col">
+            <Row between className="f-set__col-head">
               <span className="f-set__strong">命令</span>
               {commands.error ? (
                 <Badge tone="err">—</Badge>
@@ -251,7 +251,7 @@ function SkillList({ rows }: { rows: { name: string; description?: string; path?
   for (const r of rows) counts.set(r.name, (counts.get(r.name) ?? 0) + 1)
   if (rows.length === 0) return null
   return (
-    <ul className="f-set__list">
+    <ul className="f-set__list f-set__skills">
       {rows.map((r) => (
         <li key={r.path ?? r.name} className="f-set__row f-set__row--wrap">
           <span className="f-set__strong" title={r.path}>

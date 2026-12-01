@@ -142,14 +142,6 @@ function McpCard({
         <span className="f-set__strong">{s.name}</span>
         {stateBadge(s.status)}
         {s.enabled ? null : <Badge tone="dim">已禁用</Badge>}
-        <Badge tone="dim">{s.transport === 'http' ? 'HTTP' : 'stdio'}</Badge>
-        {s.lifecycle === 'lazy' ? <Badge tone="warn">按需加载</Badge> : null}
-        {s.source ? <span className="f-set__dim">{s.source}</span> : null}
-        {s.configRoot ? (
-          <span className="f-set__dim" title={`来自工作区 ${s.configRoot} 的 .coder/mcp.json`}>
-            项目根：{s.configRoot}
-          </span>
-        ) : null}
         <span className="f-set__spacer" />
         <Button
           size="sm"
@@ -178,6 +170,19 @@ function McpCard({
         >
           {busy === `${s.name}:enable` || busy === `${s.name}:disable` ? '…' : s.enabled ? '禁用' : '启用'}
         </Button>
+      </div>
+      {/*
+        管道信息单独一行（`.f-set__card-meta`）：传输 / 生命周期 / 配置来源。
+
+        为什么拆出来：它们与上面四个动作按钮同排时，换行点随名字长短变化，
+        390px 实测同一列表里两张卡的动作一个落在第 2 行左端、一个落在右端。
+        拆开后第一行恒为「名字 + 状态 + 动作」，用户靠位置就能找到按钮。
+      */}
+      <div className="f-set__card-meta">
+        <Badge tone="dim">{s.transport === 'http' ? 'HTTP' : 'stdio'}</Badge>
+        {s.lifecycle === 'lazy' ? <Badge tone="warn">按需加载</Badge> : null}
+        {s.source ? <span>{s.source}</span> : null}
+        {s.configRoot ? <span title={`来自工作区 ${s.configRoot} 的 .coder/mcp.json`}>项目根：{s.configRoot}</span> : null}
       </div>
       {s.whenUse ? (
         <p className="f-set__card-hint">
@@ -411,9 +416,6 @@ function PluginCard({
         <span className="f-set__strong">{p.name}</span>
         {stateBadge(p.status)}
         {p.enabled ? null : <Badge tone="dim">已禁用</Badge>}
-        <span className="f-set__dim f-set__url" title={p.url}>
-          {p.url ?? '（无地址）'}
-        </span>
         <span className="f-set__spacer" />
         <Button
           size="sm"
@@ -454,6 +456,12 @@ function PluginCard({
         >
           {confirming ? '确认删除' : '删除'}
         </Button>
+      </div>
+      {/* 地址是管道信息，与 MCP 卡同一个位置：第一行名字+状态+动作，第二行原样铺开 */}
+      <div className="f-set__card-meta">
+        <span className="f-set__url" title={p.url}>
+          {p.url ?? '（无地址）'}
+        </span>
       </div>
       {p.error ? <p className="f-set__err">{p.error}</p> : null}
       {(p.vars_keys?.length ?? 0) > 0 ? (

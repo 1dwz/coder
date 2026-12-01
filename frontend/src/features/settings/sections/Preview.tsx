@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 
 import type { Settings } from '@/api/types'
+import { navigate } from '@/app/routes'
 import { usePromptPreview } from '@/state/query'
 import { Badge, Button, Row } from '@/ui'
 import { LoadError, Loading, Section, errText } from '@/features/settings/ui'
@@ -53,11 +54,18 @@ export function PreviewSection({
   if (!cwd) {
     return (
       <Section title="系统提示词" desc="与真实运行同源（同一个装配实现）。">
-        <p className="f-set__hint">
-          先打开一个会话：system 按工作区渲染（规则 / 记忆 / AGENTS.md 都来自那个目录）。
-          <br />
-          没有会话时这里显示不出「真实将会发出的那一份」，所以不显示。
-        </p>
+        {/*
+          空态必须给一个出口。修前这里只有一段说明，页面到此为止 ——
+          用户唯一能做的是按 Esc，而他想知道的是「那我要怎么才能看到它」。
+          出口就是回会话界面建一个（会话一打开，本分区就有东西可渲染）。
+        */}
+        <div className="f-set__empty">
+          <p className="f-set__hint f-set__empty-text">
+            还没有打开的会话，就没有可渲染的工作区：system 里的规则、记忆与 AGENTS.md 都按会话所在的
+            目录渲染。拿一份通用的来显示会和真实发出的那一份对不上，所以这里不显示。
+          </p>
+          <Button onClick={() => navigate({ view: 'thread', sessionId: null })}>返回会话界面</Button>
+        </div>
       </Section>
     )
   }

@@ -212,6 +212,15 @@ try {
           sum: sum ? sum.textContent : null,
           maxHeight: fcs ? fcs.maxHeight : null,
           overflowY: fcs ? fcs.overflowY : null,
+          /*
+           * notePresent 与 noteTag 必须分开：
+           * 一张结论卡**完全可以没有 note 块**（模型只交了正文/清单）。缺块时
+           * noteTag 为 null，于是这条判据报红，而它想验的是「有 note 时必须带
+           * 语气徽标」——一条 note 不存在的红属于探针自己把数据状态当缺陷。
+           * 同一族教训见本文件头的「空闲会话不存在时明确跳过」。
+           * 注意：这段注释在**模板字符串里**，不能出现反引号（它会终止字符串）。
+           */
+          notePresent: !!note,
           noteTag: tag ? tag.textContent : null,
           noteHasList: note ? !!note.querySelector('.f-md li') : null,
           noteTagDim: tag ? tag.className.includes('u-badge--dim') : null,
@@ -223,7 +232,15 @@ try {
     } else {
       check('files 块默认收起或展开且带汇总读数', !!card.sum, `sum=${card.sum} open=${card.open}`)
       check('files 列表限高并自己滚', parseFloat(card.maxHeight) > 0 && card.overflowY === 'auto', `maxHeight=${card.maxHeight} overflow=${card.overflowY}`)
-      check('note 有语气徽标（不只靠颜色）', !!card.noteTag, card.noteTag)
+      if (!card.notePresent) {
+        console.log('  --  note 语气徽标：这张结论卡没有 note 块，跳过（属数据状态）')
+      } else {
+        check(
+          'note 有语气徽标（不只靠颜色）',
+          !!card.noteTag,
+          `tag=${card.noteTag}`,
+        )
+      }
     }
   }
 } catch (e) {

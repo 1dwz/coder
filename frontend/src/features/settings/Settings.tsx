@@ -27,6 +27,15 @@ import { RoleSection } from '@/features/settings/sections/Role'
 const SAVED_FLASH_MS = 2500
 
 /**
+ * 会写回服务端的分区。
+ *
+ * 只有它们面前那句「改动即时生效，无需保存」是**真的**；运行与预览全是只读读数
+ * （唯一能按的是重试 / 刷新），在那里说「改动即时生效」是一句空话，
+ * 也会让「这里是不是有个隐藏的保存步骤」重新变成疑问。
+ */
+const WRITE_TABS: readonly SettingsTab[] = ['general', 'role', 'models']
+
+/**
  * 设置：**一个大弹窗**（覆盖在会话之上），不是全屏页面。
  *
  * ## 为什么从「全屏页面」改回「弹窗」（2026-10-29 操作者要求）
@@ -105,7 +114,9 @@ export function Settings({
       open
       size="xl"
       className="f-set"
-      title={`设置 · ${info.label}`}
+      // 弹窗自己的名字只说「设置」：分区名由正文的 h2 承担（它就在下方 30px 处，
+      // 而且常驻不滚）。修前这里是「设置 · 通用」，与 h2「通用」四字连着重两遍。
+      title="设置"
       labelledBy="settings-title"
       onClose={onClose}
       // 误点背景就关掉会丢掉正在填的表单（模型/插件那两个子表单尤其贵）
@@ -127,8 +138,13 @@ export function Settings({
             39 个字，在 1440px 下占 681px（超过底栏的一半），在窄屏要折成三行。
             而它要说的事只有一件：你不用找保存按钮。现在 8 个字说完。
             完整机制仍住在「通用」分区的说明与 docs 里；底栏不该是它的位置。
+
+            只读分区（运行 / 预览）换一句：那里的东西没有一项会落盘，
+            说「改动即时生效」既没对象，又会让人去找那个不存在的保存步骤。
           */}
-          <span className="f-set__foot-note">改动即时生效，无需保存。</span>
+          <span className="f-set__foot-note">
+            {WRITE_TABS.includes(tab) ? '改动即时生效，无需保存。' : '只读分区：读数来自服务端。'}
+          </span>
           <span className="f-set__spacer" />
           <span className="f-set__foot-hint">Esc 关闭</span>
           {/*

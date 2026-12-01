@@ -3271,6 +3271,16 @@
   color: var(--accent);
 }
 
+/*
+ * 导航项的键盘焦点环单列一档（2px）而不是沿用全局的 1px。
+ * 实测（settingsVisualCheck 的真实 Tab）：弹窗打开后键盘的第一个落点就是导航，
+ * 而 1px 的强调色环在深色侧栏上几乎看不见（对比 .u-input 与 .f-set__range 的 2px）。
+ */
+.f-set__nav-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .f-set__nav-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3768,6 +3778,50 @@
   align-self: center;
 }
 
+/*
+ * 散文行长（2026-11-29 截图实测）。
+ *
+ * 修前：设置弹窗正文宽 1288px，所有说明文字都铺满它 —— `.f-set__sec-desc` 实测
+ * 一行 120+ 个汉字，`.f-set__role` 的角色说明更长。回读时要靠手指找行首，而这段文字
+ * 恰恰是「这一项到底干什么」的唯一说明。
+ *
+ * 口径与对话流完全一致（`tokens.css` 的 `--prose-width` = `58em`）：
+ * **只收散文这一层，结构与数据保持满宽** —— 卡片、下拉、数字框、模型行越宽越好用，
+ * 收窄它们只会换来横向挤压。
+ *
+ * 为什么用 em 不用 ch：`ch` 量的是「0」的宽度，本机 `--font-sans` 命中
+ * Microsoft YaHei UI 时它只有中文宽的一半（`62ch` 实测只剩 434px）——
+ * 同一条结论已经写在 `tokens.css` 的 `--prose-width` 注释里，不重复踩。
+ */
+.f-set__head-desc,
+.f-set__sec-desc,
+.f-set__hint,
+.f-set__card-hint,
+.f-set__toggle-hint,
+.f-set__role-desc,
+.f-set__empty-text {
+  max-width: var(--prose-width);
+}
+
+/*
+ * 字段与开关：**控制件也共享同一个行宽**。
+ *
+ * 实测（1440×900）：一张卡片内部宽 1130px，而「主题」下拉只有四个选项、
+ * 「提问超时」输入框里只有 4 个数字——它们各自铺满 1130px（截图里三个控件
+ * 三条对齐的长横杠，是整个设置页最「未设计」的一处）。
+ *
+ * 收到的分寸与散文一致（`--prose-width`）：只收单列字段（多列栅格的单元本身比它窄，
+ * 不受影响），卡片、列表、表、模型行继续铺满 —— 那些是数据，越宽越好用。
+ *
+ * 附带修掉的一处关联：开关行原本是「标签在左、开关在 900px 之外的右端」，
+ * 中间空得让人无法确认那个开关属于哪一行。收窄到行宽后开关退到 638px 处，
+ * 与它的说明文字在同一视野内。
+ */
+.f-set__body .u-field,
+.f-set__body .f-set__toggle {
+  max-width: var(--prose-width);
+}
+
 /* 键值表 */
 .f-set__kv {
   display: grid;
@@ -3775,23 +3829,35 @@
   min-width: 0;
 }
 
+/*
+ * 读数行：标签列**定宽 9em**（≈104px），不再按百分比分。
+ *
+ * 修前 `minmax(100px, 32%)` 在 1440px 下把标签列撑到 412px，读数被推到半屏之外
+ * （截图实测：「连接」在 x≈118，它的读数在 x≈500）—— 一行里的两个半边隔着 380px
+ * 空白，眼睛要来回跳。定宽后标签与读数挨着，剩下的宽度留给读数本身折行。
+ *
+ * `dt` 用等宽字：这一列是**索引**（固定资产名），等宽让四五个字的名字占同样的格子，
+ * 读数的左缘就此对齐成一列。正文的字族留给读数（它才是内容）。
+ */
 .f-set__kv-row {
   display: grid;
-  grid-template-columns: minmax(100px, 32%) minmax(0, 1fr);
-  gap: var(--sp-2);
+  grid-template-columns: minmax(88px, 9em) minmax(0, 1fr);
+  gap: var(--sp-3);
   align-items: baseline;
   min-width: 0;
+  padding: 2px 0;
 }
 
 .f-set__kv-row dt {
   color: var(--text-faint);
+  font-family: var(--font-mono);
   font-size: var(--fs-11);
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
 .f-set__kv-row dd {
-  color: var(--text-dim);
+  color: var(--text);
   font-size: var(--fs-115);
   min-width: 0;
   overflow-wrap: anywhere;
@@ -4039,6 +4105,114 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/*
+ * 卡片头的第二行：传输协议 / 生命周期 / 配置来源这类**管道信息**。
+ *
+ * 修前它们与状态徽标、四个动作按钮挤在同一行（`.f-set__card-head`），换行点取决于
+ * 名字长短：390px 实测 `browser` 那张卡的重连/断开/禁用落在第 2 行**左端**，
+ * `ida-pro-mcp` 那张卡却落在同一行的**右端**（`global` 被挤下去）—— 同一个列表里
+ * 每张卡的动作位置都不一样，用户没法靠位置找按钮。
+ * 分成两行后位置是恒定的：第一行永远是「名字 + 状态 + 动作」，第二行永远是管道信息。
+ */
+.f-set__card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) 6px;
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  min-width: 0;
+}
+
+/*
+ * 角色行（`sections/Role.tsx` 的 `.f-set__role`）。
+ *
+ * 这个类**此前没有任何样式**（2026-11-29 截图实测）：四个角色是一条连续的文字墙，
+ * 名字、id、徽标、说明、来源路径共用一块背景，块与块之间只有 3px 行距 ——
+ * 「我现在选的是哪个」只能靠按钮里那个 ✓ 去找。
+ *
+ * 现在每条是一张 `--panel-2` 卡（与 MCP / 插件卡同一档底色），选中那条再叠两条通道：
+ * 左侧 2px 强调条 + 一点点强调色底。左条是形状通道，色弱/低亮屏下仍然读得出。
+ */
+.f-set__role {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-left: 2px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  min-width: 0;
+}
+
+.f-set__role--active {
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--panel-2));
+}
+
+.f-set__role-desc {
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * 来源路径必须能断行。
+ *
+ * `C:\Users\Administrator\AppData\Roaming\coder\Agents\architect.md` 没有空格，
+ * 浏览器不会在 `\` 前断行 ⇒ 它的 min-content 实测 463px。而角色卡是栅格（
+ * `.f-set__role`），栅格轨道按 min-content 算 —— 整张卡在 390px 下被撑到 498px，
+ * 把说明与按钮一起顶出容器（`dom-check` 的 390px 判据实测 `scroll=498 client=330`）。
+ *
+ * `overflow-wrap: anywhere` 与 `break-word` 的区别就在这里：前者会**参与** min-content
+ * 的计算，后者不会——用后者时路径能折行但仍然把轨道撑宽，看起来就像没生效。
+ */
+.f-set__role-src code {
+  overflow-wrap: anywhere;
+}
+
+/*
+ * 空态（预览分区「还没有会话」）：说明 + 一个出口。
+ *
+ * 修前这里只有一段两行的说明，页面到此为止 —— 空态没有下一步，用户只能按 Esc。
+ */
+.f-set__empty {
+  display: grid;
+  gap: var(--sp-2);
+  justify-items: start;
+  min-width: 0;
+}
+
+/*
+ * 两栏清单（扩展分区的技能 / 命令）里每一栏的表头。
+ *
+ * 两栏之间只有 16px 白，而两栏的标题字号、颜色与条目完全相同 —— 截图上
+ * 「技能」与「命令」两块谁属于谁只能靠水平位置猜（右侧那一栏可能整栏只有一个空态
+ * 提示，看起来就像左栏的尾巴）。一条 hairline 把栏头与栏体分开，
+ * 与分区卡片的表头是同一套语法（标题 = 表头），也不需另加一个媒体查询。
+ */
+.f-set__col {
+  min-width: 0;
+}
+
+.f-set__col-head {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 4px;
+  margin-bottom: var(--sp-1);
+}
+
+/*
+ * 技能清单的行间距单列一档（`--sp-2`）。
+ *
+ * 每条技能是「名字 + 两行说明 + 展开全文」三行，默认的 2px 行距让下一条的名字
+ * 紧贴着上一条的「展开全文」—— 截图里那个名字看起来像是链接的第二行。
+ * 8px 刚好把两条分开，又不会让清单松成两张卡。
+ */
+.f-set__skills {
+  gap: var(--sp-2);
 }
 
 .f-set__model-name {
