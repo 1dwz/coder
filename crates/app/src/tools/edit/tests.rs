@@ -224,6 +224,43 @@ async fn 精确匹配为子串且不动行尾空白() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// 同一次调用里的多条编辑必须**按位置**应用，不能按 `edits[]` 的书写顺序倒着应用。
+///
+/// 事故形态（生产日志实测 5 次 `编辑范围非法`，2026-11-30 ~ 12-01）：`replacements` 从不排序，
+/// 应用循环只做 `.iter().rev()`——那是「按**书写顺序**倒过来」，不是「按**位置**倒过来」。
+/// 模型自上而下写两条编辑、前一条会改变长度时，后一条的偏移就落在被改写过的另一处：
+/// 轻则撞字符边界被整份拒写（用户看到的是「编辑失败」），重则**改错位置且不报错**。
+///
+/// 反向对照：删掉 `apply_file` 里那句 `replacements.sort_by_key` → 本用例内容断言红
+/// （实测得到 `A-bb---b`，期望 `A---bbbb`）。
+#[tokio::test]
+async fn 多条编辑按位置而非书写顺序应用() {
+    let d = std::env::temp_dir().join(format!("coder-edit-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("t.txt"), "aaaa-bbbb\n").unwrap();
+
+    let r = run(
+        &d,
+        &json!({
+            "path": "t.txt",
+            "edits": [
+                // 书写顺序 = 文档顺序（先改靠后的 `-`，再改靠前的 `aaaa`）
+                {"oldText": "-", "newText": "---"},
+                {"oldText": "aaaa", "newText": "A"}
+            ]
+        }),
+    )
+    .await;
+    assert!(r.ok, "两条编辑都应成功: {:?}", r.error);
+    assert_eq!(
+        std::fs::read_to_string(d.join("t.txt")).unwrap(),
+        "A---bbbb\n",
+        "两条编辑都必须落在各自原来的位置（顺序错误会把 `---` 插进 bbbb 中间）"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `similar`：匹配失败时要指出「最相似的第几行」，这是模型自我纠错的关键线索。
 /// 此前该分支从未被执行过（所有测试的 oldText 都能匹配上）。
 #[test]
