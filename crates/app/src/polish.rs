@@ -446,7 +446,8 @@ pub async fn finish(
     // 为什么必须有这一道而不是「提示词写了就够了」：用户要的是一份**能直接执行**的草稿，
     // 而小模型的服从度不可靠；既然“这条句子是提问”是可判定的，就不必把这种残次品交出去。
     // 只删这类句子，不动其余内容（判据见 [`is_pending_sentence`]）。
-    let (decided, removed_pending) = decide(&out);
+    let (decided, removed) = decide_with_removed(&out);
+    let removed_pending = removed.len();
     if decided.is_empty() {
         anyhow::bail!(
             "模型交回的改写里只有「待确认 / 是否要…」这类提问，没有可执行的内容；\
@@ -454,9 +455,19 @@ pub async fn finish(
         );
     }
     if removed_pending > 0 {
+        // **把删掉的原文写进日志**：只报条数时，判据一旦误伤（把代码当问句删掉）就无从
+        // 定位——部署后真机实测撞过一次，产物开头是「`;`，由该行透传错误。」而日志里
+        // 只有「删了 1 处」。取前两条、各截 80 字符，够看出删的是什么。
+        let sample = removed
+            .iter()
+            .take(2)
+            .map(|s| crate::text::truncate_chars(s, 80))
+            .collect::<Vec<_>>()
+            .join(" | ");
         tracing::warn!(
             session = %session_id,
             removed = removed_pending,
+            sample = %sample,
             "产物里有把选择丢回用户的句子，已按「自己拍板」口径删除"
         );
     }
@@ -863,126 +874,6 @@ fn repair_prompt(prev: &str, nudge: &str) -> String {
     }
 }
 
-/// 这一段更像**代码**而不是人话吗（只用于保护 `?` 运算符不被当成问句）。
-///
-/// 判据取「代码符号 + 代码开头关键词」，不取「有没有中文」：草稿里中文句子夹一行 Rust
-/// 是最常见的形态（本仓自己的草稿就这样），而英文提问（`Should I use Redis?`）一个
-/// 标记都不含、仍会被判成待决。
-///
-/// 只列**不可能出现在自然语言句尾**的符号：`;` `{` `}` `=>` `->` `::` `==` `//`。
-/// 刻意不含 `(` `)` `=` 单独出现——`Should I call foo(x)?` 是问句而不是代码，
-/// 把它当代码放过去只会多留一句问句，代价远小于删掉一行代码。
-fn looks_like_code(s: &str) -> bool {
-    const MARKERS: [&str; 8] = ["=>", "->", "::", "==", ";", "{", "}", "//"];
-    if MARKERS.iter().any(|m| s.contains(m)) {
-        return true;
-    }
-    const HEADS: [&str; 8] = [
-        "let ", "fn ", "pub ", "use ", "impl ", "struct ", "enum ", "#",
-    ];
-    let head = s.trim_start();
-    HEADS.iter().any(|k| head.starts_with(k))
-}
-
-/// 一个句子是否「把选择丢回用户」（待决语句）——**唯一判据**。
-///
-/// 三条命中其一即算：
-/// ① 去掉尾部空白与收尾括号/引号后**以 `？` / `?` 结束**；
-/// ② 句子里含「把选择丢回用户」的措辞（`由你决定` / `任选其一` / `请你选择` …）；
-/// ③ 句子以确认请求开头（`待确认` / `请确认` / `是否需要` / `需要我` …）。
-///
-/// **刻意不按「含『是否』」判**：`验收是否通过以 cargo test 为准` 是一条事实要求，
-/// 按词删会把内容改坏（那比多说一句更糟）。
-fn is_pending_sentence(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() {
-        return false;
-    }
-    // 问号常被收尾括号包着：`…吗？」`、`…吗？」）`
-    let core = t.trim_end_matches(|c: char| "」』”\"')）】 \t\u{3000}".contains(c));
-    if core.ends_with('？') || core.ends_with('?') {
-        // **代码行里的 `?` 不是问号**：Rust 的 `?` 运算符就在行尾（`let v = load()?;`），
-        // 而 `decide` 正是在 `？?!` 处断句——那一小段与「先改哪一处？」在后缀上无法区分，
-        // 只能看整句像不像代码。实测：一行 `let v = load()?;` 会被整句删掉，产物里只剩
-        // 一颗孤零零的 `;`，而唯一痕迹是一条 warn 与一个计数。
-        // 取舍与下面「刻意不按『是否』判」一致：宁可漏删一句真问句（用户看得见、再点一次
-        // 就行），也不能删掉用户草稿里的一行代码。
-        if !looks_like_code(core) {
-            return true;
-        }
-    }
-    const HANDS_BACK: [&str; 8] = [
-        "由你决定",
-        "由你来定",
-        "由你选择",
-        "请你选择",
-        "请自行选择",
-        "任选其一",
-        "你来定",
-        "你来选",
-    ];
-    if HANDS_BACK.iter().any(|k| t.contains(k)) {
-        return true;
-    }
-    const ASK: [&str; 6] = [
-        "待确认",
-        "请确认",
-        "请你确认",
-        "是否需要",
-        "需要我",
-        "要不要",
-    ];
-    ASK.iter()
-        .any(|k| t.starts_with(k) || t.contains(&format!("{k}：")) || t.contains(&format!("{k}:")))
-}
-
-/// 删掉产物里「把选择丢回用户」的句子，并回答删了几处。
-///
-/// 为什么是「删」而不是「改写」：把问句改写成一句结论需要理解语义，机械改写只会编出
-/// 一个与草稿无关的假定；而这类句子本来就是「用户还得自己填的空白」，删掉后剩余正文
-/// 仍是可执行的。交付时把删除数报给调用方（[`Optimized::removed_pending`]），
-/// 用户至少知道模型原本想问什么。
-///
-/// 按行 → 按句切分，**保留其它句子的原样**（包括行结构）：用户可能已经在草稿里写了多条要求。
-pub fn decide(text: &str) -> (String, usize) {
-    let mut out: Vec<String> = Vec::new();
-    let mut removed = 0usize;
-    for line in text.split('\n') {
-        if line.trim().is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let mut kept = String::new();
-        let mut buf = String::new();
-        let mut line_removed = 0usize;
-        for ch in line.chars() {
-            buf.push(ch);
-            if matches!(ch, '。' | '？' | '！' | '?' | '!') {
-                if is_pending_sentence(&buf) {
-                    line_removed += 1;
-                } else {
-                    kept.push_str(&buf);
-                }
-                buf.clear();
-            }
-        }
-        if !buf.is_empty() {
-            if is_pending_sentence(&buf) {
-                line_removed += 1;
-            } else {
-                kept.push_str(&buf);
-            }
-        }
-        removed += line_removed;
-        // 整行都是待询问句时不保留空行（模型常把「待确认：…？」单独写一行）
-        if line_removed > 0 && kept.trim().is_empty() {
-            continue;
-        }
-        out.push(kept.trim_end().to_string());
-    }
-    (out.join("\n").trim().to_string(), removed)
-}
-
 /// 拼进 system 的上下文 + 「里面有没有实质内容」。
 ///
 /// 两件事**一次算出来**：判据要复用同一批渲染结果（规则 / 记忆 / 会话上下文 / 原始指令），
@@ -1186,8 +1077,14 @@ fn strip_whole_fence(s: &str) -> &str {
 }
 
 mod context;
+mod decide;
 #[cfg(test)]
 mod tests;
+
+/// 「待决句」判据与确定性删除的唯一实现（搬进子模块是因为 `polish.rs` 撞过 1200 行上限）。
+///
+/// 外部（`routes::polish` 与测试）只认这两个导出，子模块内部细节不外露。
+pub use decide::{decide, decide_with_removed};
 
 #[cfg(test)]
 pub(crate) use context::render_session_context;

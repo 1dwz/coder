@@ -311,6 +311,31 @@ fn 代码行末尾的问号不算待决问句() {
     );
 }
 
+/// 行内代码段里的 `?` 同样是代码（部署后真打 `/polish` 端点时实测的形状）。
+///
+/// 模型把草稿原样抄成「…透传错误：`let v = load()?`」，句首是中文、`looks_like_code`
+/// 看不见（`let` 不在句首），于是整句被当问句删掉，结果以「`;`，由该行透传错误。」开头。
+///
+/// 反向对照：把 `question_belongs_to_code` 里「反引号个数为奇数」那条删掉 → 本用例红。
+#[test]
+fn 行内代码段里的问号不算待决问句() {
+    let raw = "把返回值改成 `Result`，并让调用点透传错误：`let v = load()?`";
+    let (out, removed) = decide(raw);
+    assert_eq!(removed, 0, "行内代码段里的 ? 是代码，不是问句: {out}");
+    assert!(out.contains("`let v = load()?`"), "整句必须原样保留: {out}");
+}
+
+/// 但**真问句**不能因此被放过：闭合的代码段（反引号成对）+ 句末问号仍是待决。
+///
+/// 这条守的是「不矫枉过正」——只认「尚未闭合的行内代码段」。
+#[test]
+fn 闭合代码段后的句末问号仍算待决() {
+    let raw = "要不要用 `serde_json::Value`？";
+    let (out, removed) = decide(raw);
+    assert_eq!(removed, 1, "这是真问句: {out}");
+    assert!(out.is_empty(), "整句都是待决句: {out}");
+}
+
 /// 解构后的产物不得凭空多出空行（用户可以原样回填后直接发）。
 #[test]
 fn 删掉待决句不留空行() {
