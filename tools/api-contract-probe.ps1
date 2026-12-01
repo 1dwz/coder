@@ -9,8 +9,22 @@
 #   pwsh ./tools/api-contract-probe.ps1 -Base http://127.0.0.1:7610
 # 退出码：0 全过；1 有失败项。
 #
-# 代价：会真实调用模型（三四个极小任务，约 40~60 秒），且会**自己建会话并在结束时删掉**。
-# 不碰任何既有会话。判据全部只读服务端可查的事实（run 终态 / 消息行 / 队列清单 / 健康读数）。
+# 六组判据：
+#   ① 排队 —— A 跑着时排 B，B 自动开跑且两条用户消息**各恰好一次**；
+#   ② 运行中补入 —— 补入正文**恰好落成一条**用户消息，任务正常收尾；
+#   ③ 回退 —— 活跃任务 409 / 越权消息 404 / 会话不存在 404 / 正常回退 deleted>0；
+#   ④ 提问卡片 —— 挂起可观测（health + 会话列表）→ 409 / 400 / 400 → 202 → 继续并收尾；
+#   ⑤ 大文本粘贴 —— 落盘字节如实、两次不覆盖、5 MiB 上限 413、单条正文 1 MiB 上限 413、空内容 400；
+#   ⑥ 持久目标 —— null → active（`--turns` 生效）→ paused（回执原文）→ active → null。
+#
+# 代价：会真实调用模型（三四个极小任务，约 3~5 分钟），且会**自己建会话并在结束时删掉**。
+# 不碰任何既有会话。判据全部只读服务端可查的事实（状态码 / run 终态 / 消息行 / 队列清单 / 健康读数）。
+#
+# 两条**自己踩过的坑**（写在这里，免得下次又把探针的锅记到产品头上）：
+#   1. 成功路径的状态码不能用 `Invoke-RestMethod` 的默认值：它不抛异常时一律「200」，
+#      而本仓有 202（已投递）/ 204（无内容）这类契约 —— 用 `-StatusCodeVariable` 读真实值。
+#   2. 已经序列化好的 JSON 字符串**不能再 `ConvertTo-Json` 一次**：那会把它包成 JSON 字符串
+#      字面量，后端 `Json` 提取器回 **422**，看起来像「上限坏了」（实测把 413/400 全错报成 422）。
 param(
     [string]$Base = 'http://127.0.0.1:7610'
 )
@@ -30,7 +44,10 @@ function StatusOf($method, $uri, $body) {
         $args = @{ Method = $method; Uri = $uri; TimeoutSec = 25; StatusCodeVariable = 'sc' }
         if ($null -ne $body) {
             $args['ContentType'] = 'application/json'
-            $args['Body'] = ($body | ConvertTo-Json -Depth 6)
+            # **已经序列化好的 JSON 字符串必须原样发**：再 `ConvertTo-Json` 一次会把它包成
+            # 一个 JSON 字符串字面量，后端的 `Json` 提取器于是回 **422**——实测把 413 / 400
+            # 全错报成 422，看起来像「服务端上限坏了」（探针自己的锅）。
+            $args['Body'] = if ($body -is [string]) { $body } else { $body | ConvertTo-Json -Depth 6 }
         }
         Invoke-RestMethod @args | Out-Null
         return [int]$sc
@@ -153,6 +170,66 @@ if ($pending) {
         $all = ((Messages $sid) | ForEach-Object { [string]$_.content }) -join "`n"
         Check '提问：所选真的进了工具结果' ($all -match '继续') ''
     }
+}
+Invoke-RestMethod -Method Delete -Uri "$Base/api/sessions/$sid" -TimeoutSec 15 | Out-Null
+
+# ---------- ⑤ 大文本粘贴：落盘、字节如实、两次不覆盖、两条正文上限 ----------
+Write-Host '⑤ 大文本粘贴'
+$ws = Join-Path $env:TEMP 'coder-paste-probe'
+if (Test-Path $ws) { Remove-Item -LiteralPath $ws -Recurse -Force }
+New-Item -ItemType Directory -Path $ws -Force | Out-Null
+$sid = (Invoke-RestMethod -Method Post -Uri "$Base/api/session" -ContentType 'application/json' `
+        -Body (@{ cwd = $ws } | ConvertTo-Json) -TimeoutSec 15).id
+$big = ('A' * 1024) * 1536   # 1.5 MiB（大于单条消息的 1 MiB 上限、小于粘贴的 5 MiB 上限）
+$pasteBody = @{ session_id = $sid; content = $big } | ConvertTo-Json -Compress
+$p1 = Invoke-RestMethod -Method Post -Uri "$Base/api/paste" -ContentType 'application/json' -Body $pasteBody -TimeoutSec 90
+$p2 = Invoke-RestMethod -Method Post -Uri "$Base/api/paste" -ContentType 'application/json' -Body $pasteBody -TimeoutSec 90
+Check '粘贴：返回 bytes 与原文一致' ([int]$p1.bytes -eq $big.Length) "bytes=$($p1.bytes) 期望=$($big.Length)"
+Check '粘贴：路径是 .coder/tmp/paste*.txt' ($p1.path -match '^\.coder/tmp/paste\d+-\d+\.txt$') "path=$($p1.path)"
+Check '粘贴：文件真的落盘且大小一致' ((Test-Path -LiteralPath $p1.abs_path) -and ((Get-Item -LiteralPath $p1.abs_path).Length -eq $big.Length)) "size=$((Get-Item -LiteralPath $p1.abs_path).Length)"
+Check '粘贴：两次不互相覆盖' ($p1.path -ne $p2.path) "p1=$($p1.path) p2=$($p2.path)"
+$code = StatusOf 'Post' "$Base/api/paste" (@{ session_id = $sid; content = (('B' * 1024) * 5121) } | ConvertTo-Json -Compress)
+Check '粘贴：超过 5 MiB → 413' ($code -eq 413) "HTTP $code"
+$code = StatusOf 'Post' "$Base/api/chat" (@{ session_id = $sid; content = (('C' * 1024) * 1025) } | ConvertTo-Json -Compress)
+Check '正文上限：单条消息超过 1 MiB → 413' ($code -eq 413) "HTTP $code"
+$code = StatusOf 'Post' "$Base/api/paste" (@{ session_id = $sid; content = '' } | ConvertTo-Json -Compress)
+Check '粘贴：空 content → 400' ($code -eq 400) "HTTP $code"
+Invoke-RestMethod -Method Delete -Uri "$Base/api/sessions/$sid" -TimeoutSec 15 | Out-Null
+Remove-Item -LiteralPath $ws -Recurse -Force
+
+# ---------- ⑥ 持久目标状态机：null → active → paused → active → null ----------
+Write-Host '⑥ 持久目标'
+$sid = New-Session
+$g0 = Invoke-RestMethod -Uri "$Base/api/sessions/$sid/goal" -TimeoutSec 15
+Check '目标：无目标时 GET 回 null（事实，不是空对象）' ($null -eq $g0.goal) 'goal=null'
+# `--turns 1` 钉住轮次，避免目标自激刷跑。
+function GoalCmd($sid, $command) {
+    Invoke-RestMethod -Method Post -Uri "$Base/api/sessions/$sid/goal" -ContentType 'application/json' `
+        -Body (@{ command = $command } | ConvertTo-Json) -TimeoutSec 40
+}
+function GoalOf($sid) { (Invoke-RestMethod -Uri "$Base/api/sessions/$sid/goal" -TimeoutSec 15).goal }
+$null = GoalCmd $sid '/goal 读 crates/app/src/text.rs 的第 1 到第 5 行，复述第 1 行原文。--turns 1'
+Start-Sleep -Milliseconds 800
+$g1 = GoalOf $sid
+Check '目标：set 之后 active 且 --turns 生效' ($g1.status -eq 'active' -and [int]$g1.max_turns -eq 1) "status=$($g1.status) turns=$($g1.turns_used)/$($g1.max_turns)"
+$pause = GoalCmd $sid 'pause'
+$g2 = GoalOf $sid
+Check '目标：pause 之后 paused（点停止同款语义）' ($g2.status -eq 'paused') "status=$($g2.status) notice=$($pause.notice)"
+$ar = Invoke-RestMethod -Uri "$Base/api/sessions/$sid/active-run" -TimeoutSec 10
+if ($null -ne $ar.run -and -not $ar.run.terminal) {
+    Invoke-RestMethod -Method Post -Uri "$Base/api/runs/$($ar.run.id)/cancel" -TimeoutSec 20 | Out-Null
+    Start-Sleep -Seconds 2
+}
+$null = GoalCmd $sid 'resume'
+Start-Sleep -Milliseconds 800
+$g3 = GoalOf $sid
+Check '目标：resume 之后不再 paused' ($null -ne $g3 -and $g3.status -ne 'paused') "status=$($g3.status)"
+$null = GoalCmd $sid 'clear'
+$g4 = GoalOf $sid
+Check '目标：clear 之后 GET 回 null' ($null -eq $g4) 'goal=null'
+$ar = Invoke-RestMethod -Uri "$Base/api/sessions/$sid/active-run" -TimeoutSec 10
+if ($null -ne $ar.run -and -not $ar.run.terminal) {
+    Invoke-RestMethod -Method Post -Uri "$Base/api/runs/$($ar.run.id)/cancel" -TimeoutSec 20 | Out-Null
 }
 Invoke-RestMethod -Method Delete -Uri "$Base/api/sessions/$sid" -TimeoutSec 15 | Out-Null
 
