@@ -275,8 +275,10 @@ fn decode_非powershell_回退GBK() {
 #[test]
 fn decode_纯ASCII前缀后的GBK中文不静默乱码() {
     let mut bytes = b"error: ".to_vec();
-    // 4KB 以内的 ASCII 前缀不足以证明整段是 UTF-8
-    bytes.extend(vec![b'.'; 512]);
+    // 前缀必须**超过 4KB**：这个缺陷的形状是「前 4KB 全 ASCII、GBK 中文在后面」——
+    // 前缀短于 4KB 时，探测本身就看得见那串 GBK，旧实现也会落进 GBK 分支，用例就成了假绿
+    // （实测：前缀 519 字节时，把实现改回只探前 4KB，本用例依然结结实实通过）。
+    bytes.extend(vec![b'.'; 5000]);
     // 「中文GBK测试」的 GBK 字节
     bytes.extend([
         0xD6, 0xD0, 0xCE, 0xC4, 0x47, 0x42, 0x4B, 0xB2, 0xE2, 0xCA, 0xD4,
