@@ -155,7 +155,9 @@ pub(in crate::db) fn cap_active_run_events(conn: &Connection, run_id: &str) -> a
     // 变成「该 run 此后每次追加事件都失败」——而调用方 `RunSink::emit` 把 append 失败
     // 当作 DB 故障并**终止任务**，于是脏行会废掉整条任务。
     let is_delta = payload_json("$.type");
-    // 保留窗口的**下界**：倒序数第 `CAP + 1` 条 `block_delta` 的 id。`id < 它`的帧全在窗口外。
+    // 保留窗口的**下界**：倒序数第 `CAP + 1` 条 `block_delta` 的 id。它是窗口外最近的一条，
+    // 所以判据是 `id <= 它`（含）——写成 `id <` 会把它留下，窗口变成 CAP+1 条：
+    // 不是上界事故，但「保留最新 N 条」这句承诺就与实现对不上了，而多出来的那条没有任何读者。
     //
     // 为什么要先算一条边界，而不是直接 `DELETE … WHERE id NOT IN (SELECT … ORDER BY id DESC LIMIT CAP)`：
     // 旧写法要让 DELETE 对**本 run 的每一行**做一次「是否在那 2000 个 id 里」的判定，
@@ -182,7 +184,7 @@ pub(in crate::db) fn cap_active_run_events(conn: &Connection, run_id: &str) -> a
         &format!(
             "DELETE FROM run_events
                WHERE run_id=?1
-                 AND id < ?2
+                 AND id <= ?2
                  AND {is_delta} = 'block_delta'"
         ),
         rusqlite::params![run_id, boundary],

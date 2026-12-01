@@ -2017,6 +2017,13 @@ fn prune_removes_all_stale_events_keeps_active() {
 /// 为何必须有：流式帧逐 token 写入且此前只增不减，实测单 run 22,422 行 / 2.5 MB。
 /// 终态 run 由 `finish_run` 收敛为一条摘要，但运行中的 run 没有任何上界，
 /// 违反 7x24 标准的「磁盘有界」。
+///
+/// 反向对照（裁剪改成「按边界删」之后必须重验，因为窗口语义换了实现）：
+/// - `cap_active_run_events` 的 `id <= ?2` 改成 `id < ?2`（= 把窗口外那条也留下）→
+///   窗口变成 CAP+1 条，「精确保留 CAP 条」红（实测：这是本改动真实引入的偏移）；
+/// - 边界查询的 `OFFSET ?2` 改成 `OFFSET 0`（= 拿最新一条当边界）→ 几乎全删，
+///   「最新一条流式帧」与「精确保留 CAP 条」同时红；
+/// - 三条断言缺一不可：只留「上界」时，多删一位与少删一位都仍然绿。
 #[test]
 fn 活跃run流式帧有上限且保留结构性事件() {
     let dir = std::env::temp_dir().join("coder-test-active-run-cap");
@@ -2028,8 +2035,14 @@ fn 活跃run流式帧有上限且保留结构性事件() {
     // 结构性骨架：每个块一条 start + 一条 done（done 带完整正文）
     db.append_run_event(&run.id, r#"{"type":"block_start","block_id":"b1"}"#)
         .unwrap();
-    // 灌入远超上限的流式帧（现在只有 `block_delta` 一种流式帧，legacy `delta` 已随双发删除）
-    let total = ACTIVE_RUN_STREAM_CAP * 2 + STREAM_PRUNE_STRIDE * 2;
+    // 灌入远超上限的流式帧（现在只有 `block_delta` 一种流式帧，legacy `delta` 已随双发删除）。
+    //
+    // 条数**刻意让最后一条 delta 的 seq 恰好落在节流点上**（`seq % STREAM_PRUNE_STRIDE == 0`，
+    // 而 seq = 1 + total）：裁剪只在这一刻发生，所以收尾时的保留窗口是一个**确定的数**
+    // （=`ACTIVE_RUN_STREAM_CAP`）。否则最后几条落在节流点之后的帧会带来 0~STRIDE 条浮动，
+    // 「多删了一条」就淹没在浮动里——实测把边界判据从 `id < ?2` 改成 `id <= ?2` 时，
+    // 用浮动条数写的断言**依然全绿**。
+    let total = ((ACTIVE_RUN_STREAM_CAP * 2) / STREAM_PRUNE_STRIDE + 1) * STREAM_PRUNE_STRIDE - 1;
     for i in 0..total {
         db.append_run_event(
             &run.id,
@@ -2067,19 +2080,42 @@ fn 活跃run流式帧有上限且保留结构性事件() {
         stream_rows <= ACTIVE_RUN_STREAM_CAP + STREAM_PRUNE_STRIDE,
         "流式帧必须有上界，实测 {stream_rows}"
     );
-    // 最新的那条流式帧必须保留（id 最大的流式行 == 灌入的最后一批）
-    let last_stream_id = all
+    // 最新的那条流式帧必须保留（id 最大的流式行 == 灌入的最后一批）。
+    //
+    // 旧写法是 `last_stream_id = all.iter()…max()` 之后断言 `all.iter().any(|e| e.id == last_stream_id)`
+    // ——**恒真**：id 本身就是从 `all` 里取出来的，换成任何实现都绿。真正的判据只能从
+    // **灌入的序列**回答，所以这里解析每帧的 `data.text`（就是灌入时的 `i`）。
+    let mut texts: Vec<i64> = all
         .iter()
-        .filter(|e| {
-            let v: serde_json::Value = serde_json::from_str(&e.payload).unwrap();
-            matches!(v["type"].as_str(), Some("block_delta"))
+        .filter_map(|e| {
+            let v: serde_json::Value = serde_json::from_str(&e.payload).ok()?;
+            if v["type"].as_str() != Some("block_delta") {
+                return None;
+            }
+            v["data"]["text"].as_str()?.parse::<i64>().ok()
         })
-        .map(|e| e.id)
-        .max()
-        .expect("应有保留的流式帧");
-    assert!(
-        all.iter().any(|e| e.id == last_stream_id),
-        "最新流式帧必须在保留窗口内"
+        .collect();
+    texts.sort_unstable();
+    assert_eq!(
+        texts.last().copied(),
+        Some(total - 1),
+        "最新一条流式帧必须在保留窗口内（断线重连靠它重放刚发生的增量）"
+    );
+    assert_eq!(
+        texts.len() as i64,
+        ACTIVE_RUN_STREAM_CAP,
+        "裁剪必须**精确**保留 CAP 条（窗口与「保留最新 N 条」的承诺、以及旧实现的语义一致）"
+    );
+    // 保留的必须是**连续的最新尾巴**：从 text=first 一直到 text=total-1，一条不缺。
+    // 这一条守的是「按边界删」不得挖洞（`DELETE … id < boundary` 的边界值取错一位时，
+    // 中间会空出一条而总条数与上界断言都还过得去）。
+    let first = texts[0];
+    assert_eq!(
+        texts.len() as i64,
+        total - first,
+        "保留的必须是从 text={first} 到 {} 的连续尾巴，实测 {} 条（缺洞 = 边界值算错）",
+        total - 1,
+        texts.len()
     );
 
     // 上界的实质断言：总行数远小于灌入量（8256 帧），且与 CAP 同量级
