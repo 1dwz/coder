@@ -129,8 +129,8 @@ fn v9_multi_agent(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///     名册条据此显示「在干什么、多久没动静」，而不是只有 `running` 三个字。
 ///
 /// **v12 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
-/// 那两个索引已挪到链尾的 [`v12_exec_gate_and_claim`]（`IF NOT EXISTS`，v9/v10 库升到
-/// v12 时补齐）。
+/// 那两个索引现在住在链尾 [`v14_exec_attempts`]（`IF NOT EXISTS`，任何旧库升上来时补齐）。
+/// 链尾换过一次名字就跟着换这里——上一轮接 v14 时漏了，注释指着早已不建索引的 `v12`。
 fn v10_orchestration_visibility(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "team_tasks", "delivered_at", "TEXT")?;
     add_column_if_missing(tx, "team_tasks", "progress", "TEXT")?;
@@ -146,8 +146,8 @@ fn v10_orchestration_visibility(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///   （内存账本会被本仓每次部署的重启清空，而任务会续跑）。
 ///
 /// **v12 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
-/// 这一步曾经是链尾所以建过；v12 接上链尾后，索引全部由 [`v12_exec_gate_and_claim`]
-/// 以 `IF NOT EXISTS` 补建（v10 / v11 库升到 v12 时都会补齐，不存在漏建形态）。
+/// 这一步曾经是链尾所以建过；之后每接一次新链尾，索引都由**当时的链尾**以 `IF NOT EXISTS`
+/// 补建（现住在 [`v14_exec_attempts`]；v10 / v11 库升上来时都会补齐，不存在漏建形态）。
 fn v11_file_edit_stats(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS run_file_edits(
@@ -204,7 +204,7 @@ fn v12_exec_gate_and_claim(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///   「这次执行调用过哪些工具」写一次。它必须落在这个时刻，因为紧接着 `finish_run` 会把
 ///   该 run 的 `run_events`（含工具块事件）收敛成一条摘要——之后再没有任何地方能重建
 ///   「成员到底动了什么」。委派卡片与刷新后的回看都读这一列。
-/// - **索引不在这里**：它们随链尾前移到了 `v14_exec_attempts`（`indexLast` 门禁要求
+/// - **索引不在这里**：它们随链尾前移到了 [`v14_exec_attempts`]（`indexLast` 门禁要求
 ///   `CREATE INDEX` 只出现在链的最后一步）。
 fn v13_member_tool_calls(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "team_tasks", "tools_json", "TEXT")?;

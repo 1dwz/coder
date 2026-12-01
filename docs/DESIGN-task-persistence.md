@@ -172,7 +172,7 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 | `GET /api/runs/:id/events?since=N` | **SSE 事件流（唯一订阅口）**：① 重放 DB `id > since`（含 `Last-Event-ID` 头支持）；② 之后走 broadcast 实时；`seq <= replay_max` 跳过；Lagged → 回 DB 补齐；客户端断开 → 只断订阅，任务不受影响。每条 `event: id=<seq>`、`data: {seq, ...ChatEvent}` |
 | `POST /api/runs/:id/cancel` | 取消 → 204 |
 | `GET /api/sessions/:id/active-run` | `{ run: {...} \| null, max_seq }`：前端挂载/切会话恢复入口 |
-| `GET /api/sessions` | 每条 Session 附 `active_run: {id,status,phase} \| null`（联查最新 run），侧栏渲染运行标记 |
+| `GET /api/sessions` | 每条 Session 附 `active_run: {id,status,phase} \| null`（联查最新 run），侧栏渲染运行标记。`?limit=` 可要多条（缺省 500、硬上限 5000；侧栏底部的「显示更早的会话」用它撑大窗口——写死的上限会让第 N 条以后的会话在界面上永久不可达） |
 | 已删除 | 单会话 GET 端点（2026-12）：它曾是「当前会话还在不在列表里」的探针，而列表 DTO 与它同形、前端零调用点。存在性由 `GET /api/sessions` 回答 |
 | `DELETE /api/sessions/:id` | 先 cancel 该会话活跃 run + 删 runs/run_events，再删原表 |
 
