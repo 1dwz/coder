@@ -131,23 +131,30 @@ pub fn gate(db: &Db, session_id: &str, run_id: &str, requested_status: &str) -> 
     if execs > 0 {
         return Ok(());
     }
+    // 「尝试」读数只读一次，两条分支共用：`blocked` 用它判放行，其余分支用它决定
+    // **文案该说什么**——两种状态的下一步动作完全不同（试过失败：修好重跑；一次没跑：
+    // 先跑一条），而旧文案对两者都写「用 `status=blocked` 交付，不会被这条门禁拦下」，
+    // 在「零次尝试」下是**假承诺**：那个 `blocked` 交付必定被下面的第二判据拒绝。
+    let attempts: Option<i64> = match db.failed_exec_count_for_delivery(session_id, run_id) {
+        Ok(n) => Some(n),
+        Err(e) => {
+            tracing::warn!(
+                run = %run_id,
+                "读取执行尝试记录失败，跳过验证门禁（本次交付未被校验）: {e:#}"
+            );
+            None
+        }
+    };
     // `blocked` 的**第二判据**：必须有「试过但没成功」的痕迹。
     // 为什么不能直接放行：`requested_status` 是模型自己填的，一条不跑就写 `blocked`
     // 等于把整条门禁的判据交回给被约束方。而「试过一次然后失败」是模型不做就会
     // 不存在的真实行——它也是阻塞真相的可查证据。
     if blocked {
-        let attempts = match db.failed_exec_count_for_delivery(session_id, run_id) {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::warn!(
-                    run = %run_id,
-                    "读取执行尝试记录失败，跳过验证门禁（本次交付未被校验）: {e:#}"
-                );
-                return Ok(());
-            }
-        };
-        if attempts > 0 {
-            return Ok(());
+        match attempts {
+            // 零次尝试：不是阻塞，是没做。
+            Some(0) => {}
+            // 试过并失败（`Some(n)`），或读数不可用（`None`，已告警降级）：放行。
+            _ => return Ok(()),
         }
         return Err(format!(
             "本次任务改动了 {} 个文件，却**一次执行类工具调用都没有过**\
@@ -164,17 +171,39 @@ pub fn gate(db: &Db, session_id: &str, run_id: &str, requested_status: &str) -> 
         .take(HINT_EXECS)
         .map(|e| e.path.clone())
         .collect();
-    Err(format!(
-        "本次任务改动了 {} 个文件（{}），但**没有任何一次成功的执行类工具调用**\
-         （`run_command` / `run_background`）。改动没有被实际跑过——结论卡上写「已验证」\
-         却拿不出一次真实执行，正是这条门禁要挡的形态。\n\
-         两种正确做法：\n\
-         1. 现在执行能证明结果的命令（测试 / 构建 / 类型检查 / 脚本），成功后再调用 finish_task；\n\
-         2. 确实无法执行时（缺依赖、无权限、环境不允许），用 `status=blocked` 交付，\
-         并在结论里说清卡在哪——如实报告阻塞是正确行为，不会被这条门禁拦下。",
-        edits.len(),
-        files.join("、")
-    ))
+    let list = files.join("、");
+    Err(match attempts {
+        // 一次都没跑：原文案 + 一条**如实**的提醒（`blocked` 也要求尝试痕迹）。
+        Some(0) => format!(
+            "本次任务改动了 {} 个文件（{list}），但**没有任何一次执行类工具调用**\
+             （`run_command` / `run_background`）。改动没有被实际跑过——结论卡上写「已验证」\
+             却拿不出一次真实执行，正是这条门禁要挡的形态。\n\
+             两种正确做法：\n\
+             1. 现在执行能证明结果的命令（测试 / 构建 / 类型检查 / 脚本），成功后再调用 finish_task；\n\
+             2. 确实无法执行时（缺依赖、无权限、环境不允许），先真的跑一条命令确认它失败，\
+             再按 `status=blocked` 交付并在结论里说清卡在哪——`blocked` 同样要求本 run 里\
+             至少有过一次执行尝试，零次尝试会被这条门禁拒绝。",
+            edits.len()
+        ),
+        // 试过、但都失败了：下一步是「修好后重跑」，而不是「换个 status 试试」。
+        Some(_) => format!(
+            "本次任务改动了 {} 个文件（{list}），但**没有任何一次成功的执行**：\
+             你已经执行过命令，它失败了。\n\
+             两种正确做法：\n\
+             1. 修好后重跑一条能证明结果的命令（测试 / 构建 / 类型检查 / 脚本），成功后再调用 finish_task；\n\
+             2. 确实修不好时（缺依赖、无权限、环境不允许），用 `status=blocked` 交付，\
+             并在结论里说清卡在哪——如实报告阻塞是正确行为，这条门禁不会拦它。",
+            edits.len()
+        ),
+        // 读数不可用：不断言「跑过几次」（那会是编造的事实），只陈述已确证的那一半。
+        None => format!(
+            "本次任务改动了 {} 个文件（{list}），但没有读到任何一次**成功**的执行\
+             （执行读数读取失败，本次交付未被校验）。\n\
+             若你确实还没跑过：现在执行一条能证明结果的命令再调用 finish_task；\
+             若已经跑过并成功，宿主这次没读到——把命令与结果写进结论卡。",
+            edits.len()
+        ),
+    })
 }
 
 #[cfg(test)]

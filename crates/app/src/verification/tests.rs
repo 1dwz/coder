@@ -208,3 +208,49 @@ fn 命令明细被提取且缺字段时不丢记录() {
     assert_eq!(details(&db).len(), 2, "两条记录都必须落库");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 拒绝文案必须**按现场**分岔：零次尝试与「试过但失败」的下一步动作不同，而旧文案
+/// 对两者都写「用 `status=blocked` 交付……不会被这条门禁拦下」——在零次尝试下那是
+/// **假承诺**：同一份门禁的第二判据会当场拒绝，模型白丢一轮。
+///
+/// 反向对照：把零次尝试那段里的「`blocked` 同样要求本 run 里至少有过一次执行尝试」
+/// 删掉 → 第一条断言红。
+#[test]
+fn 拒绝文案按有没有尝试痕迹分岔() {
+    let (db, dir) = fresh("hint-branches");
+    let s = db.create_session("D:/ws").unwrap();
+    let run = db.create_run(&s.id, "改了代码没跑", None).unwrap();
+    edits(&db, &run.id, &s.id, "src/a.rs");
+
+    // ① 零次尝试：必须如实说明 `blocked` 也要求尝试痕迹（否则模型照着做会被拒第二次）。
+    let err = gate(&db, &s.id, &run.id, "done").expect_err("零次执行必须拒绝");
+    assert!(
+        err.contains("零次尝试会被这条门禁拒绝"),
+        "零次尝试的文案必须点明 blocked 同样会被拒: {err}"
+    );
+    assert!(
+        !err.contains("这条门禁不会拦它"),
+        "零次尝试时不得承诺 blocked 一定放行: {err}"
+    );
+
+    // ② 试过并失败：文案换成「修好后重跑」，且不再提「一次都没跑」。
+    let args = serde_json::json!({"command": "cargo test"});
+    record(
+        &db,
+        &s.id,
+        &run.id,
+        "run_command",
+        command_of(&args),
+        &serde_json::json!({"ok": false, "error": "not found"}),
+    );
+    let err = gate(&db, &s.id, &run.id, "done").expect_err("只有失败执行仍不构成 done 的证据");
+    assert!(
+        err.contains("你已经执行过命令"),
+        "试过失败时文案要说「修好后重跑」: {err}"
+    );
+    assert!(
+        !err.contains("零次尝试会被这条门禁拒绝"),
+        "试过失败时不该再说「零次尝试」: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
