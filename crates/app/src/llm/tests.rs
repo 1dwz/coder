@@ -1715,13 +1715,26 @@ fn sse增量扫描_等价于全量重扫() {
     }
 }
 
-/// 端到端验证（需本地网关 127.0.0.1:3099 在线）：deepseek-v4-pro 应在流式响应中
-/// 逐块返回 Reasoning 事件（reasoning_content），验证 llm 层正确解析思考通道。
-/// 运行：cargo test -p app -- --ignored reasoning
+/// 端到端验证（需本地网关 127.0.0.1:3099 在线）：**显式要求思考**时，上游真的返回
+/// Reasoning 事件（`reasoning_content`），且 llm 层逐块解析正确。
+/// 运行：cargo test -p app --lib -- --ignored reasoning
+///
+/// **必须显式要求思考**（2026-12-01 直连网关实测，curl 同一条消息）：
+/// 不带任何思考参数时上游**一个 reasoning 帧都不发**（正文 83 段 / reasoning 0 段），
+/// 而 `{"reasoning_effort":"high"}` 才有真实思考流（475 处命中）。
+///
+/// 旧写法用 `Plan::follow()`（= 一个思考参数都不发），断言「上游默认会给 reasoning」——
+/// 那段默认行为变了之后它就一直红着，而它不在门禁里（需要网关），所以没人看见。
+/// 现在走产品里同一个入口 [`crate::thinking::plan`]（等级 high），验的是用户真的会遇到的那条路。
 #[tokio::test]
 #[ignore = "需要本地网关 + deepseek-v4-pro，手动运行"]
 async fn 端到端_真实网关reasoning事件() {
-    let cfg = gateway_cfg("deepseek-v4-pro");
+    let mut cfg = gateway_cfg("deepseek-v4-pro");
+    cfg.thinking = crate::thinking::plan("high", "", "", "", &cfg.base_url, &cfg.model);
+    assert!(
+        cfg.thinking.level.is_some(),
+        "前置：思考等级必须解析出来（否则请求里一个参数都不发，本用例测不到解析）"
+    );
     let client = build_client();
     let messages = vec![ChatMessage {
         role: "user".into(),
