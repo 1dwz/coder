@@ -863,6 +863,27 @@ fn repair_prompt(prev: &str, nudge: &str) -> String {
     }
 }
 
+/// 这一段更像**代码**而不是人话吗（只用于保护 `?` 运算符不被当成问句）。
+///
+/// 判据取「代码符号 + 代码开头关键词」，不取「有没有中文」：草稿里中文句子夹一行 Rust
+/// 是最常见的形态（本仓自己的草稿就这样），而英文提问（`Should I use Redis?`）一个
+/// 标记都不含、仍会被判成待决。
+///
+/// 只列**不可能出现在自然语言句尾**的符号：`;` `{` `}` `=>` `->` `::` `==` `//`。
+/// 刻意不含 `(` `)` `=` 单独出现——`Should I call foo(x)?` 是问句而不是代码，
+/// 把它当代码放过去只会多留一句问句，代价远小于删掉一行代码。
+fn looks_like_code(s: &str) -> bool {
+    const MARKERS: [&str; 8] = ["=>", "->", "::", "==", ";", "{", "}", "//"];
+    if MARKERS.iter().any(|m| s.contains(m)) {
+        return true;
+    }
+    const HEADS: [&str; 8] = [
+        "let ", "fn ", "pub ", "use ", "impl ", "struct ", "enum ", "#",
+    ];
+    let head = s.trim_start();
+    HEADS.iter().any(|k| head.starts_with(k))
+}
+
 /// 一个句子是否「把选择丢回用户」（待决语句）——**唯一判据**。
 ///
 /// 三条命中其一即算：
@@ -880,7 +901,15 @@ fn is_pending_sentence(s: &str) -> bool {
     // 问号常被收尾括号包着：`…吗？」`、`…吗？」）`
     let core = t.trim_end_matches(|c: char| "」』”\"')）】 \t\u{3000}".contains(c));
     if core.ends_with('？') || core.ends_with('?') {
-        return true;
+        // **代码行里的 `?` 不是问号**：Rust 的 `?` 运算符就在行尾（`let v = load()?;`），
+        // 而 `decide` 正是在 `？?!` 处断句——那一小段与「先改哪一处？」在后缀上无法区分，
+        // 只能看整句像不像代码。实测：一行 `let v = load()?;` 会被整句删掉，产物里只剩
+        // 一颗孤零零的 `;`，而唯一痕迹是一条 warn 与一个计数。
+        // 取舍与下面「刻意不按『是否』判」一致：宁可漏删一句真问句（用户看得见、再点一次
+        // 就行），也不能删掉用户草稿里的一行代码。
+        if !looks_like_code(core) {
+            return true;
+        }
     }
     const HANDS_BACK: [&str; 8] = [
         "由你决定",

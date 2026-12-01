@@ -289,6 +289,28 @@ fn 事实句里的是否不算提问() {
     assert_eq!(out, raw);
 }
 
+/// **不得误伤代码**：草稿里夹 Rust 时，以 `?` 运算符结尾的行不是「把选择丢回用户」。
+///
+/// 事故形态：`decide` 在 `？?!` 处断句，而 Rust 的 `?` 运算符恰好以它结尾——
+/// `let v = load()?;` 被断成「let v = load()?」，命中「以问号结束即待决」，整句删掉，
+/// 输出里只剩一颗孤零零的 `;`。用户看到的是一份「少了半行代码」的草稿，而唯一的痕迹
+/// 是一条 warn 与一个计数。
+///
+/// 反向对照：把 `is_pending_sentence` 里那句 `if looks_like_code(core) { return false }`
+/// 删掉 → 本用例红（`out` 不再包含 `let v = load()?;`）。
+#[test]
+fn 代码行末尾的问号不算待决问句() {
+    let raw = "把 crates/app/src/a.rs 的返回值改成 Result，并让调用点透传错误：\n\
+               let v = load()?;\n\
+               完成后跑 cargo test -p app --lib。";
+    let (out, removed) = decide(raw);
+    assert_eq!(removed, 0, "代码行不是待决问句: {out}");
+    assert!(
+        out.contains("let v = load()?;"),
+        "代码行必须原样保留（删掉它就是改坏用户草稿）: {out}"
+    );
+}
+
 /// 解构后的产物不得凭空多出空行（用户可以原样回填后直接发）。
 #[test]
 fn 删掉待决句不留空行() {
