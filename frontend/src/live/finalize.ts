@@ -131,6 +131,13 @@ export function useRewindAndSend(sessionId: string | null) {
     // 若提交失败，用户需要看到「历史已经回退」这个事实，而不是旧消息还挂着。
     void qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })
     void qc.invalidateQueries({ queryKey: queryKeys.sessions })
+    // **目标与待办必须跟着失效**：回退事务会把 `session_goals` / `session_todos` 一并删掉
+    // （`Db::truncate_from_message`：回退后那些轮次已不在历史里）。只失效消息时，目标条
+    // 会继续显示一个服务端已经删掉的目标——`useGoal` 只在 `status === 'active'` 时轮询，
+    // 非 active 的目标**不会自愈**，用户点「恢复」才撞上「No paused goal」。
+    // 目标条是服务端事实的读视图，副本必须能被重拉覆盖（`.coder/rules/服务器权威.md`）。
+    void qc.invalidateQueries({ queryKey: queryKeys.goal(sessionId) })
+    void qc.invalidateQueries({ queryKey: queryKeys.todos(sessionId) })
     return send(content)
   }
 }
