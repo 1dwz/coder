@@ -17,7 +17,11 @@
 // 2026-11-30 新增两组判据（「优化模型绑定」与「产物必须已决策 / 弱模型补救」）的反向对照：
 // ・把 `polish::prepare` 改回 `active_model_for_session` → 绑定用例红；
 // ・把 `RULES` 里「必须已决策」那一条删掉 → 已决策用例红；
-// ・把 `finish` 里的 `decide(&out)` 改成 `(out, 0)` → 已决策用例红。
+// ・把 `finish` 里的 `decide_with_removed(&out)` 改成 `(out.clone(), vec![])` → 已决策用例红。
+//
+// 2026-12 两条判据的读取面扩到子模块后的反向对照（实测：判据必须跟着实现搬家）：
+// ・把 `RUST_POLISH_DECIDE` 改回读主文件 → `fn decide` 那条红（主文件里只剩 `pub use`）；
+// ・把 `RUST_POLISH_CTX` 从 `RUST_POLISH_ALL` 里去掉 → 「会话上下文段」等三条红。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -33,6 +37,10 @@ const RUST_POLISH = read('crates/app/src/polish.rs')
 // 上下文组装已拆到子模块（`polish.rs` 撞过 1200 行上限）：门禁必须**连它一起读**，
 // 否则「段还在不在」这类判据会变成对着主文件空转的假绿（2026-12 切分后实测踩到）。
 const RUST_POLISH_CTX = read('crates/app/src/polish/context.rs')
+// 「待决句判据与确定性删除」同样拆出去了（2026-12 再撞上限）：`decide` / `decide_with_removed`
+// 与判据函数都在这里。**同一条纪律**——判据要连子模块一起读，否则「有没有真的调 decide」
+// 会对着主文件空转（主文件里只剩 `pub use`）。
+const RUST_POLISH_DECIDE = read('crates/app/src/polish/decide.rs')
 /// `polish` 两条链的合体：要搜「拼进上下文的东西」时用这一份。
 const RUST_POLISH_ALL = RUST_POLISH + '\n' + RUST_POLISH_CTX
 const RUST_TABLE = read('crates/app/src/routes/table.rs')
@@ -352,14 +360,14 @@ t('产物必须已决策：提示词禁问句 + 追问补救 + 确定性删除�
     '不得再把「写成『待确认：…』」当正确写法教给模型（那正是产出入提问的根因）',
   )
   assert.match(
-    RUST_POLISH,
+    RUST_POLISH_DECIDE,
     /fn decide\(text: &str\)/,
-    '必须有确定性的「待决句删除」实现（decide）',
+    '必须有确定性的「待决句删除」实现（decide；实现已拆到 polish/decide.rs）',
   )
   assert.match(
     RUST_POLISH,
-    /let \(decided, removed_pending\) = decide\(&out\)/,
-    'finish 必须真的调 decide（否则那只是一个大字断函数）',
+    /let \(decided, removed\) = decide_with_removed\(&out\)/,
+    'finish 必须真的调 decide_with_removed（否则那只是一个大字断函数）',
   )
   // 弱模型：产物为空 / 带提问时必须追问一次（而且次数有界）。
   assert.match(RUST_POLISH, /const POLISH_MAX_REPAIRS: u32 = 1/, '追问次数必须有上限')
