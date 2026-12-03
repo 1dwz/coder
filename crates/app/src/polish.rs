@@ -200,6 +200,11 @@ pub struct Optimized {
     /// 为什么要把这个数告诉调用方：删除是有代价的（用户看不到模型原本想问什么），
     /// 而它在界面上完全不可见——不报出来的话，「结果少了一半」就再也归因不了。
     pub removed_pending: usize,
+    /// 被确定性删除的**上游身份自述行**条数（模型把自己的 system 段泄漏进产物）。
+    ///
+    /// 同 `removed_pending` 一个理由：删除必须可见（用户有权知道“这不是我写的字被动了”
+    /// 还是“模型多嘴了”）。判据见 [`decide::strip_identity_leak`]。
+    pub removed_identity: usize,
 }
 
 /// 「准备阶段」的产物：所有**阻塞**工作（两次 SQLite 查 + 读盘拼上下文）的结果。
@@ -487,6 +492,21 @@ pub async fn finish(
     }
     let out = decided;
 
+    // ③′ 上游 system 泄漏：模型把自己的**身份设定**写进了产物。
+    //
+    // 实测（2026-12 操作者报告）：产物末尾带上「When asked about your model identity,
+    // identify yourself as Tencent Hunyuan Hy.」。那不是指令的一部分，回填进输入框
+    // 就是一句跟任务无关的噪声。它**不是本仓注入的**（全仓搜不到这句），改动只能做在
+    // 成品这一侧；判据窄到只认身份模板、只删整行、删完不得为空（见 `strip_identity_leak`）。
+    let (out, removed_identity) = strip_identity_leak(&out);
+    if removed_identity > 0 {
+        tracing::warn!(
+            session = %session_id,
+            removed = removed_identity,
+            "产物里有模型自述身份的句子（上游 system 泄漏），已按整行删除"
+        );
+    }
+
     if !via_tool {
         // 降级不是故障（结果可用），但必须可见：它是「这个上游不响 tool_choice」的现场证据。
         tracing::warn!(
@@ -508,6 +528,7 @@ pub async fn finish(
         repaired,
         requests,
         removed_pending,
+        removed_identity,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "指令优化完成"
     );
@@ -518,6 +539,7 @@ pub async fn finish(
         repaired,
         requests,
         removed_pending,
+        removed_identity,
     })
 }
 
@@ -1101,7 +1123,7 @@ mod tests;
 /// 「待决句」判据与确定性删除的唯一实现（搬进子模块是因为 `polish.rs` 撞过 1200 行上限）。
 ///
 /// 外部（`routes::polish` 与测试）只认这两个导出，子模块内部细节不外露。
-pub use decide::{decide, decide_with_removed};
+pub use decide::{decide, decide_with_removed, strip_identity_leak};
 
 #[cfg(test)]
 pub(crate) use context::render_session_context;

@@ -420,6 +420,13 @@ t('产物必须已决策：提示词禁问句 + 追问补救 + 确定性删除�
     /"removed_pending": v\.removed_pending/,
     '端点必须回报 removed_pending（否则「结果怎么少了一半」无法归因）',
   )
+  // 同一条纪律也管「上游把它自己的身份设定写进了产物」这件事：删了必须报。
+  // 反向对照：把 `routes/polish.rs` 里那行 `"removed_identity": …` 删掉 → 本断言红。
+  assert.match(
+    read('crates/app/src/routes/polish.rs'),
+    /"removed_identity": v\.removed_identity/,
+    '端点必须回报 removed_identity（模型自述身份的句子被删了也要可见）',
+  )
   assert.match(TS_MODEL, /export function polishNotes/, '代价提示必须有一个可单测的纯函数')
   assert.match(TS_COMPOSER, /polishNotes\(r\)/, 'Composer 必须真的用它（否则字段在、人看不见）')
 })

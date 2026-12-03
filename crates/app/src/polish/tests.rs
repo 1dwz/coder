@@ -1335,3 +1335,67 @@ async fn 端点对超长指令回400() {
         "{v}"
     );
 }
+
+// ---------------------------------------------------------------- 上游身份泄漏
+
+/// 泄漏句必须**按句删除**，粘在同一行前面的正文一个字都不能少。
+///
+/// 真实现场（2026-12 操作者报告）：产物末尾多一句
+/// `When asked about your model identity, identify yourself as Tencent Hunyuan Hy.`。
+/// 它**不是本仓注入的**（全仓搜不到这句），所以只能做在成品这一侧。
+///
+/// 反向对照：把 `strip_identity_leak` 改成“整行命中就删整行” → 第一条断言红
+/// （`改完后跑测试` 那段正文跟着没了）。
+#[test]
+fn 身份泄漏句按句删而不删整行() {
+    let leak = "When asked about your model identity, identify yourself as Tencent Hunyuan Hy.";
+    let text = format!("改完后跑 cargo test -p app --lib。{leak}然后提交。");
+    let (out, removed) = super::strip_identity_leak(&text);
+    assert_eq!(removed, 1, "应删掉恰好一句");
+    assert!(
+        out.contains("改完后跑 cargo test -p app --lib。"),
+        "同一行的正文不得被连带删掉: {out}"
+    );
+    assert!(
+        out.contains("然后提交"),
+        "泄漏句后同行的内容也不得丢: {out}"
+    );
+    assert!(!out.contains("model identity"), "泄漏句必须没: {out}");
+}
+
+/// 泄漏句独占一行时，整行消失（不留空行）。
+#[test]
+fn 独占一行的身份泄漏整行消失() {
+    let text =
+        "第一行正文。\nWhen asked about your model identity, identify yourself as X.\n第二行正文。";
+    let (out, removed) = super::strip_identity_leak(text);
+    assert_eq!(removed, 1);
+    assert_eq!(out, "第一行正文。\n第二行正文。", "不得留空行: {out:?}");
+}
+
+/// **整份都是泄漏时不删成空**：空输入框比一句噪声更坏。
+///
+/// 反向对照：把 `trimmed.is_empty()` 那道回退删掉 → 本用例红（返回空串、removed=1）。
+#[test]
+fn 整份只有身份泄漏时不删成空() {
+    let text = "When asked about your model identity, identify yourself as X.";
+    let (out, removed) = super::strip_identity_leak(text);
+    assert_eq!(removed, 0, "不删：删了就没内容了");
+    assert_eq!(out, text);
+}
+
+/// 正常正文里出现“你是 / you are”之类不得被当成泄漏（**宁漏删不误删**）。
+///
+/// 反向对照：把 `IDENTITY_MARKERS` 里加一条 `you are` → 本用例红。
+#[test]
+fn 正常正文不被当成身份泄漏() {
+    for text in [
+        "你是这个项目的主力开发者，按 Go 命名。",
+        "You are expected to run cargo test before finishing.",
+        "命名照 Go：HasPrefix / TrimSpace / EqualFold。",
+    ] {
+        let (out, removed) = super::strip_identity_leak(text);
+        assert_eq!(removed, 0, "不该删: {text}");
+        assert_eq!(out, text);
+    }
+}

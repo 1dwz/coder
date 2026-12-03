@@ -145,3 +145,98 @@ pub fn decide_with_removed(text: &str) -> (String, Vec<String>) {
     }
     (out.join("\n").trim().to_string(), removed)
 }
+
+// ---------------------------------------------------------------- 上游身份泄漏
+
+/// 身份自述句允许的最大字符数：超过它就不再当“自述句”，而是正文。
+///
+/// 门槛落在**句**而不是行上：泄漏那句本身很短（~80 字），而一行正文可能很长。
+const IDENTITY_MAX_CHARS: usize = 300;
+
+/// 这一句该不该删：命中模板特征且**短到像是自述**。
+fn should_drop_sentence(s: &str) -> bool {
+    s.chars().count() <= IDENTITY_MAX_CHARS && line_has_identity_marker(s)
+}
+
+/// 身份自述句的模板特征（**小写、ASCII**，比较前两边都小写化）。
+///
+/// 只收“不可能是正常指令”的片段：
+/// - `model identity` / `identify yourself as` / `identify myself as`：上游身份模板的原句；
+/// - `<model_identity>`：模型把自己的 system 段连标签一起吐出来的形态；
+/// - 具体的厂牌名（`tencent hunyuan`）：实测泄漏的就是它。
+///
+/// **不收**“你是”“you are”：它们在任何一份正常草稿里都可能出现，删一句就改坏了内容。
+const IDENTITY_MARKERS: [&str; 5] = [
+    "model identity",
+    "identify yourself as",
+    "identify myself as",
+    "<model_identity>",
+    "tencent hunyuan",
+];
+
+/// 删掉产物里的**身份泄漏句**，返回 `(新文本, 删掉的句数)`。
+///
+/// 三条硬约束：
+/// 1. **按句删，不按行删**：实测泄漏常粘在一行正文的后面（`…。When asked about your
+///    model identity, identify yourself as …`）——整行删会把用户要的正文一起删掉；
+/// 2. 句末终止符包括 `.` / `!` / `?` 与中文的 `。` / `！` / `？` / `；` / `;`：
+///    上游那句是英文句号结尾的，只认中文标点会一句也删不掉；
+/// 3. **删完不得变空**：如果整份产物就只剩这一句，那说明模型什么也没改写，
+///    原样交回去（让调用方走「模型没有给出可用改写」那一档），
+///    而不是给用户一个空输入框。
+pub fn strip_identity_leak(text: &str) -> (String, usize) {
+    let mut kept_lines: Vec<String> = Vec::with_capacity(text.lines().count());
+    let mut removed = 0usize;
+    for line in text.split('\n') {
+        if !line_has_identity_marker(line) {
+            kept_lines.push(line.to_string());
+            continue;
+        }
+        let mut kept = String::new();
+        let mut buf = String::new();
+        let mut line_removed = 0usize;
+        for ch in line.chars() {
+            buf.push(ch);
+            if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？' | ';' | '；') {
+                if should_drop_sentence(&buf) {
+                    line_removed += 1;
+                } else {
+                    kept.push_str(&buf);
+                }
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            if should_drop_sentence(&buf) {
+                line_removed += 1;
+            } else {
+                kept.push_str(&buf);
+            }
+        }
+        removed += line_removed;
+        // 整行都是泄漏时不保留空行（与 `decide_with_removed` 同一取向）。
+        if line_removed > 0 && kept.trim().is_empty() {
+            continue;
+        }
+        kept_lines.push(kept.trim_end().to_string());
+    }
+    if removed == 0 {
+        return (text.to_string(), 0);
+    }
+    let trimmed = kept_lines.join("\n");
+    let trimmed = trimmed.trim().to_string();
+    if trimmed.is_empty() {
+        // 整份都是泄漏：不删（空产物比一句噪声更糟）。
+        return (text.to_string(), 0);
+    }
+    (trimmed, removed)
+}
+
+/// 一段文字里是否出现了身份自述的模板特征（**只看特征，不看长度**）。
+///
+/// 拆成两层是为了让“整行预判”（快）与“按句判定”（准）共用**同一份** [`IDENTITY_MARKERS`]。
+/// 两处各写一份特征表时，加一个标记只改一处 → 另一处静默失效。
+fn line_has_identity_marker(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    IDENTITY_MARKERS.iter().any(|m| lower.contains(m))
+}

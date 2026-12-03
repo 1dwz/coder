@@ -366,8 +366,64 @@ describe('输入区：「优化指令」按钮', () => {
   })
 
 
-  it('空草稿时按钮禁用（否则只是白花一次上游调用）', () => {
-    renderPolish({ instruction: 'x', has_context: true })
+  /**
+   * **切到别的会话不得中止在飞的优化**（2026-12 操作者报告：「切一下就中断」）。
+   *
+   * 旧实现把 abort 挂在 `useEffect(..., [sessionId])` 的清理里，于是点完优化去干别的
+   * = 把这次几十秒的调用连同结果一起扔掉（上游钱花了，切回来草稿还是旧的）。
+   * 而“回填会写进另一个会话”这个理由不成立：回填按 `sessionId` 分桶。
+   *
+   * 反向对照：把那个 `useEffect(..., [sessionId]) => abort` 挂回去 → 第一条断言红
+   * （`signal.aborted === true`）。
+   */
+  it('切会话不中止优化；结果回填到发起会话的草稿', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const signals: AbortSignal[] = []
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchInterval: false, staleTime: Infinity } },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = String(url)
+        if (path.includes('/polish')) {
+          if (init?.signal) signals.push(init.signal as AbortSignal)
+          await gate
+          return new Response(
+            JSON.stringify({ instruction: '改写后的指令', has_context: true, via_tool: true }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify([]), { status: 200 })
+      }),
+    )
+    const wrap = (sid: string) => (
+      <QueryClientProvider client={client}>
+        <Composer sessionId={sid} cwd="D:\\ws\\demo" />
+      </QueryClientProvider>
+    )
+    const view = render(wrap('s1'))
+    const ta = screen.getByRole('textbox', { name: '输入消息' }) as HTMLTextAreaElement
+    fireEvent.change(ta, { target: { value: 'A 改 B' } })
+    fireEvent.click(screen.getByRole('button', { name: '优化指令' }))
+    // 先确认真的进了「等待」态：否则这条用例会因「请求还没发出」而假绿
+    await waitFor(() => expect(screen.getByRole('button', { name: '优化中…' })).toBeTruthy())
+
+    // 用户切到另一个会话（同一个组件实例换 prop：旧实现正是在这条路径上 abort）
+    view.rerender(wrap('s2'))
+    await waitFor(() => expect(signals.length).toBe(1))
+    expect(signals[0]?.aborted, '切会话不得中止在飞的优化').toBe(false)
+
+    release()
+    // 结果回填到**发起**会话的草稿，当前会话一个字都没动
+    await waitFor(() => expect(useUi.getState().drafts['s1']).toBe('改写后的指令'))
+    expect(useUi.getState().drafts['s2'] ?? '', '不得把结果写进另一个会话').toBe('')
+  })
+
+  it('空草稿时按钮禁用（否则只是白花一次上游调用）', () => {    renderPolish({ instruction: 'x', has_context: true })
     expect((screen.getByRole('button', { name: '优化指令' }) as HTMLButtonElement).disabled).toBe(true)
   })
 

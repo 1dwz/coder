@@ -176,23 +176,26 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
   const ta = useRef<HTMLTextAreaElement | null>(null)
   const fileInput = useRef<HTMLInputElement | null>(null)
   /**
-   * 在飞的「优化指令」请求的取消句柄。
+   * 在飞的「优化指令」请求的取消句柄——**只给「再点一次」用**。
    *
-   * 为什么需要它（2026-11 实测缺陷）：这次调用可能几十秒，而用户随时会切会话。旧实现
-   * 没有取消路径，于是：① 上游额度在用户早已切走后仍被消耗；② 结果回来时回填到
-   * **当前**会话的草稿——那是另一个会话，一个字都不该动。
-   * 用 `useRef` 而不是 state：它只在事件处理与卸载清理里读写，不参与渲染。
+   * 2026-12 操作者报告：「切会话会把优化请求中断」。旧实现把 abort 挂在
+   * `useEffect(..., [sessionId])` 的清理里，于是「点完优化 → 去看另一个会话」等于把这次
+   * 几十秒的调用直接扔掉：上游钱花了、结果没了，切回来草稿还是旧的。而当初挂 abort 的
+   * 理由（“回填会写进另一个会话”）并不成立：回填走的是 `setDraft(发起时的 sessionId, …)`，
+   * 草稿本来就按会话分桶。所以切会话不再中止，只保留「重开一次时取消上一次」。
+   *
+   * 用 `useRef` 而不是 state：它只在事件处理里读写，不参与渲染。
    */
   const inFlight = useRef<AbortController | null>(null)
-  // 卸载 / 切会话：abort 掉在飞的优化请求。依赖里有 `sessionId` 与 `abort`，
-  // 因此切会话时也会执行（清理函数用的是**旧**闭包里的那个 controller，语义正确）。
-  useEffect(() => {
-    return () => {
-      inFlight.current?.abort()
-      inFlight.current = null
-    }
-  }, [sessionId])
-
+  /**
+   * 「用户此刻在看哪个会话」的快照（每渲染更新）。
+   *
+   * 回填发生在 `await` 之后，那时闭包里的 `sessionId` 是**发起优化那一刻**的那个，
+   * 而用户可能已经在别处。用它分两种情形：同一个会话 → 就地报错/提示；已切走 → 改用
+   * 全局提示（否则一个属于别的会话的错误会弹在你当前正在做的事上）。
+   */
+  const sessionNow = useRef(sessionId)
+  sessionNow.current = sessionId
   // 自增高：最多 40vh，再高就内部滚动（否则输入区会把对话区顶没）
   useEffect(() => {
     const el = ta.current
@@ -386,9 +389,23 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
    *    的快照）与结果比较后直接 `setDraft`。而这次调用可能几十秒——用户等不及、继续往下写，
    *    结果一到就把**他新写的字整段覆盖掉**，且没有任何提示（界面表现是「字自己变了」）。
    *    判据取「此刻的草稿仍等于快照」：不等就**不动输入框**，只说明「原文已变，结果未回填」。
-   * 6. **可中止**：切会话 / 组件卸载时 abort 掉在飞的请求，否则一次几十秒的调用会在用户
-   *    早已切走之后仍占用上游额度，且回填时把结果写进**另一个会话**的草稿。
+   * 6. **切会话不中止**（2026-12 操作者报告）：旧实现把 abort 挂在 `[sessionId]` 的清理里，
+   *    于是「点完优化 → 去看另一个会话」就把这次几十秒的调用连同结果一起扔掉。改为：请求
+   *    跑完，结果回填到**发起优化的那个会话**（草稿按 `sessionId` 分桶，不会串会话），
+   *    用户不在那儿时用一条全局提示说一句。中止只剩一个入口：再点一次按钮。
    */
+  /**
+   * 把「这次点击的结果不如预期」告诉用户——**说在对的地方**。
+   *
+   * 用户可能在等结果时切走了：那时把横幅弹在当前组件上，等于把一个属于别的会话的失败
+   * 算在他正在做的事头上（而且他根本不知道那是哪一次点击的回声）。切走了就转成全局提示，
+   * 并点名它来自「优化指令」。
+   */
+  const failToUser = (msg: string) => {
+    if (sessionNow.current === sessionId) setError(msg)
+    else writeNotice(`「优化指令」：${msg}`, 'info')
+  }
+
   const polishDraft = async () => {
     const text = draft.trim()
     // 只有图片没文字时也要允许优化（用户往往先拖进截图再打「按这个改」）。
@@ -400,6 +417,7 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
     }
     setError(null)
     // 每次点击一个新的 controller：同时只允许一个（按钮已禁用，这是兵底）。
+    // **这是唯一的 abort 入口**：切会话 / 卸载都不再中止（见 `inFlight` 的注释）。
     inFlight.current?.abort()
     const ac = new AbortController()
     inFlight.current = ac
@@ -412,32 +430,38 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
         signal: ac.signal,
       })
       if (!canApplyPolish(r.instruction, text)) {
-        setError('模型没有给出可用的改写（返回空或与原文相同），输入框内容未改动')
+        failToUser('模型没有给出可用的改写（返回空或与原文相同），输入框内容未改动')
         return
       }
       // 判据 5：此刻的草稿必须仍是发出去的那份（trim 后），否则用户已经改过了。
       // 读的是 store 里的**现值**而不是闭包里的 `draft`：闭包可能是几秒前的渲染帧。
+      // 注意读的是**发起会话**的草稿（`sessionId` 是闭包里的旧值）：用户切走过也不影响。
       const current = (useUi.getState().drafts[sessionId] ?? '').trim()
       if (current !== text) {
-        setError('等待期间你已经改过草稿，改写结果没有回填（避免覆盖你新写的内容）')
+        failToUser('等待期间你已经改过草稿，改写结果没有回填（避免覆盖你新写的内容）')
         return
       }
       setDraft(sessionId, r.instruction)
       /*
-       * 两条「结果可用但有代价」的说明，**合成一条**提示写出。
+       * 「结果可用但有代价」的说明，**合成一条**提示写出。
        *
        * `useNotice` 只有一个槽（`notice: Notice | null`）：分两次写，后写的立刻把前一条
        * 盖掉（`notify` 是 `set`，不是队列）——用户只会看到一半，且看到的哪一半取决于
-       * 两次写的先后。拼装规则因此抽到 `polishNotes`（纯函数，有单测）：它同时覆盖
-       * 「上下文为空」「上游不认强制工具」「有句子被当成提问删掉」三类降级，
-       * 三者都是真实降级，旧实现里前两类白报、第三类根本不报。
+       * 两次写的先后。拼装规则因此抽到 `polishNotes`（纯函数，有单测）：它覆盖
+       * 「上下文为空」「上游不认强制工具」「有句子被当成提问删掉」「有模型自述身份行被删」
+       * 四类降级，都是真实降级，不该白报。
        */
       const notes = polishNotes(r)
+      // 用户已经切到别的会话：结果仍然回填到**发起优化的那个会话**（草稿按会话分桶），
+      // 但必须说出来——否则「点了按钮什么也没发生」与「结果跑到别的会话」不可区分。
+      if (sessionNow.current !== sessionId) {
+        notes.push('改写已完成并回填到发起优化的那个会话的输入框（你当前在看另一个会话）')
+      }
       if (notes.length > 0) writeNotice(notes.join('。另有：'), 'info')
     } catch (e) {
-      // 主动取消不是错误：切会话时那个横幅会弹在**新会话**上，纯噪声。
+      // 主动取消不是错误（用户点了第二次按钮会让旧的作废）。
       if (isPolishAborted(e)) return
-      setError(describeError(e))
+      failToUser(describeError(e))
     } finally {
       if (inFlight.current === ac) inFlight.current = null
     }

@@ -466,6 +466,8 @@ export const api = {
       repaired?: boolean
       requests?: number
       removed_pending?: number
+      /** 被后端删掉的模型自述身份行数（上游 system 泄漏） */
+      removed_identity?: number
     }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/polish`,
       {

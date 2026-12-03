@@ -48,6 +48,20 @@ describe('优化指令：回填判据', () => {
 describe('优化指令：结果可用的代价提示', () => {
   const base = { instruction: '把 A 改成 B', has_context: true, via_tool: true }
 
+  /**
+   * 上游身份泄漏被删之后必须说出来（2026-12 操作者报告）。
+   *
+   * 不说的话，用户看到的是「结果比我预期的少了一句」而无法归因——他既可能以为模型改错了，
+   * 也可能以为自己记错了。要同时说清**条数**与**归因**（那是上游把它自己的设定写进了回复）。
+   */
+  it('身份泄漏行被删时报条数并点名归因（不是你的内容被改）', () => {
+    const notes = polishNotes({ ...base, removed_identity: 1 })
+    expect(notes).toHaveLength(1)
+    expect(notes[0]).toContain('1 行')
+    expect(notes[0]).toContain('上游')
+    // 反向对照：把 `removed_identity` 那条分支删掉 → 本用例红（拿到空数组）
+  })
+
   it('一切正常时不给任何提示（没有降级就不该噪声）', () => {
     expect(polishNotes(base)).toEqual([])
   })
@@ -56,8 +70,7 @@ describe('优化指令：结果可用的代价提示', () => {
     expect(polishNotes({ ...base, has_context: false })).toHaveLength(1)
     expect(polishNotes({ ...base, via_tool: false })).toHaveLength(1)
     const removed = polishNotes({ ...base, removed_pending: 2 })
-    expect(removed).toHaveLength(1)
-    // 条数必须说出来：用户要知道结果里少了几处，否则无法归因「怎么少了一半」
+    expect(removed).toHaveLength(1)    // 条数必须说出来：用户要知道结果里少了几处，否则无法归因「怎么少了一半」
     expect(removed[0]).toContain('2')
   })
 

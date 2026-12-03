@@ -48,6 +48,13 @@ export type PolishResult = {
   requests?: number
   /** 被后端删掉的「把选择丢回用户」的句子数 */
   removed_pending?: number
+  /**
+   * 被后端删掉的「模型自述身份」行数（上游 system 泄漏，不是本仓注入的）。
+   *
+   * 典型形态：产物末尾多一句 `When asked about your model identity, identify
+   * yourself as Tencent Hunyuan Hy.`——它不是指令的一部分，留在输入框里就是噪声。
+   */
+  removed_identity?: number
 }
 
 /**
@@ -73,6 +80,14 @@ export function polishNotes(r: PolishResult): string[] {
     notes.push(
       `结果里有 ${r.removed_pending} 处「待确认 / 是否要…」这类把选择交回给你的句子，已自动删掉；` +
         '这些取舍现在由模型替你定了，要改哪一条直接改那一句',
+    )
+  }
+  if ((r.removed_identity ?? 0) > 0) {
+    // 删除必须可见：用户会看到“结果比我预期的少了一句”，不说明的话只会归因为“模型出错”。
+    // 同时说清归因：那是**上游**把它自己的身份设定写进了回复，不是你的草稿里原有内容。
+    notes.push(
+      `结果里有 ${r.removed_identity} 行模型自述身份的文字（上游把它自己的系统设定写进了回复），已删掉；` +
+        '那不是你写的内容',
     )
   }
   return notes
