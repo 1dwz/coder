@@ -126,6 +126,50 @@ pub(in crate::db) fn prune_stale_run_events(conn: &Connection) -> anyhow::Result
     Ok(())
 }
 
+/// 单轮孤儿行回收上限（事件 / 消息各自计数）。
+///
+/// 取 200：正常形态下这个队列是个位数，而一条 `block_delta` 事件不大；即使一次积下
+/// 上千条，五轮维护也就清完了，却不会出现「一轮扫全表」卡住心跳。
+pub(in crate::db) const ORPHAN_SWEEP_LIMIT: usize = 200;
+
+/// 孤儿行回收：**run 已不存在的事件**与**会话已不存在的消息**。
+///
+/// # 为什么会有孤儿（实测 2026-12-04）
+///
+/// 用户在任务跑着时删会话：`delete_session_rows` 删掉 `runs` / `messages` / `run_events`，
+/// 但执行器要到**下一个协作点**才因取消信号停下；中间它还会 `insert_message` +
+/// `append_run_event`。本仓没有开 `PRAGMA foreign_keys`，这些写会**成功**，于是留下
+/// 永远没有读者的行（会话没了：历史列表不会列、事件重放不会读）。
+/// 本机实测那一轮留下 2 条消息 + 8 条事件（时间戳全簇在 100 ms 内，与日志里两条
+/// `终态落库失败 … Query returned no rows` 同一时刻）。
+///
+/// [`prune_stale_run_events`] 盖不到它们：它的判据要求 run **仍在** `runs` 里。
+///
+/// # 有界
+///
+/// 单轮最多删 `limit` 条（按 id 升序，可预测）：一次意外残留是**个位数**，
+/// 真出现大批量时靠多轮扫完，不让一轮维护扫全表（心跳会在扫完前假报 stalled）。
+pub(in crate::db) fn prune_orphan_rows_on(
+    conn: &Connection,
+    limit: usize,
+) -> anyhow::Result<(usize, usize)> {
+    let events = conn.execute(
+        "DELETE FROM run_events WHERE id IN (
+             SELECT id FROM run_events
+              WHERE run_id NOT IN (SELECT id FROM runs)
+              ORDER BY id LIMIT ?1)",
+        [limit as i64],
+    )?;
+    let messages = conn.execute(
+        "DELETE FROM messages WHERE id IN (
+             SELECT id FROM messages
+              WHERE session_id NOT IN (SELECT id FROM sessions)
+              ORDER BY id LIMIT ?1)",
+        [limit as i64],
+    )?;
+    Ok((events, messages))
+}
+
 /// 活跃 run 允许保留的**流式帧**（`block_delta`）条数上限。
 ///
 /// 为什么需要：流式帧是逐 token 累积的（正文每 token 一条 `block_delta`），

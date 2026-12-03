@@ -286,6 +286,20 @@ impl Db {
                 tracing::warn!("周期维护：终态任务重型事件回收失败（下轮重试）: {e:#}");
                 failed.push("终态事件回收");
             }
+            // 孤儿行：run 已不存在的事件、会话已不存在的消息。删会话时执行器要到下一个协作点
+            // 才停下，中间它仍会往已删会话写消息与事件（未开 foreign_keys，那些写不报错）——
+            // 实测 2026-12-04 一轮留下 2 条消息 + 8 条事件。上面的 `prune_stale_run_events`
+            // 盖不到它们（它的判据要求 run 仍在 runs 里）。单轮上限 `ORPHAN_SWEEP_LIMIT`。
+            match prune_orphan_rows_on(&conn, ORPHAN_SWEEP_LIMIT) {
+                Ok((0, 0)) => {}
+                Ok((events, messages)) => {
+                    tracing::info!(events, messages, "维护：回收孤儿行（任务/会话已被删除）")
+                }
+                Err(e) => {
+                    tracing::warn!("周期维护：孤儿行回收失败（下轮重试）: {e:#}");
+                    failed.push("孤儿行回收");
+                }
+            }
             // 回收超出保留上限的**工具图片**（单张全屏截图 base64 约 4.98 MB，且历史重建会
             // 逐条重新发给模型）。写入侧每会话已即时收敛，这里兜住异常残留（写入侧收敛失败、
             // 或进程在收敛前被杀）。

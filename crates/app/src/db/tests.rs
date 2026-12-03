@@ -3208,3 +3208,140 @@ fn 畸形事件不得让流式帧裁剪失败() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- 孤儿行回收
+
+/// 造一条「会话已删、但执行器还在写」的残局：先建会话与 run，删会话（级联清空），
+/// 再往已不存在的 session / run 里补写——那正是线上真实发生过的那 100 ms窗口。
+fn seed_orphans(db: &Db, tag: &str) -> (String, String) {
+    let s = db.create_session(&format!(r"D:\tmp\{tag}")).unwrap();
+    let run = db.create_run(&s.id, "任务", None).unwrap();
+    db.delete_session(&s.id).expect("删会话失败");
+    // 未开 `PRAGMA foreign_keys`：这两句写会成功（就是孤儿行的来源）。
+    db.insert_message(
+        &s.id,
+        NewMessage {
+            role: "tool",
+            content: Some("迟到的工具结果"),
+            ..Default::default()
+        },
+    )
+    .expect("孤儿消息（模拟删除后仍在写）");
+    db.append_run_event(&run.id, r#"{"type":"block_done"}"#)
+        .expect("孤儿事件（模拟删除后仍在写）");
+    (s.id, run.id)
+}
+
+fn count_where(db: &Db, sql: &str, id: &str) -> i64 {
+    db.lock()
+        .unwrap()
+        .query_row(sql, [id], |r| r.get(0))
+        .unwrap()
+}
+
+/// 孤儿行（run 已不存在的事件 / 会话已不存在的消息）必须由维护轮回收，且**不得误删正常行**。
+///
+/// 真实现象（2026-12-04 实测）：删会话时执行器要到下一个协作点才因取消信号停下，中间仍会
+/// `insert_message` + `append_run_event`；本仓没开 `foreign_keys`，这些写**不报错**。
+/// 当轮留下 2 条消息 + 8 条事件，且 `prune_stale_run_events` 盖不到它们（它的判据要求
+/// run 仍在 `runs` 里）——于是一直躺着，库只涨不缩且无任何报错。
+///
+/// 反向对照：把 `maintain_storage` 里 `prune_orphan_rows_on` 那一段整段删掉 → 本用例红
+/// （两个孤儿计数停在 1）。
+#[test]
+fn 维护轮回收孤儿消息与事件() {
+    let (db, dir) = crate::test_support::db("orphan-sweep");
+    let (orphan_session, orphan_run) = seed_orphans(&db, "orphan-a");
+
+    // 正常行：会话与**活跃** run 都在——不得被这一项误删。
+    let alive = db.create_session(r"D:\tmp\orphan-alive").unwrap();
+    let live_run = db.create_run(&alive.id, "还在跑", None).unwrap();
+    db.insert_message(
+        &alive.id,
+        NewMessage {
+            role: "user",
+            content: Some("正常消息"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.append_run_event(&live_run.id, r#"{"type":"block_delta"}"#)
+        .unwrap();
+
+    db.maintain_storage(24 * 3600).expect("维护轮应完成");
+
+    assert_eq!(
+        count_where(
+            &db,
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1",
+            &orphan_session
+        ),
+        0,
+        "会话已不存在的消息必须被回收（否则库只涨不缩且无报错）"
+    );
+    assert_eq!(
+        count_where(
+            &db,
+            "SELECT COUNT(*) FROM run_events WHERE run_id=?1",
+            &orphan_run
+        ),
+        0,
+        "run 已不存在的事件必须被回收"
+    );
+    assert_eq!(
+        count_where(
+            &db,
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1",
+            &alive.id
+        ),
+        1,
+        "正常消息不得被误删"
+    );
+    assert_eq!(
+        count_where(
+            &db,
+            "SELECT COUNT(*) FROM run_events WHERE run_id=?1",
+            &live_run.id
+        ),
+        1,
+        "活跃 run 的事件不得被误删（删掉会丢流式帧）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 孤儿行回收**单轮有界**：`limit=1` 时一次只删一条，剩下的下一轮继续。
+///
+/// 为什么要有界：一次意外残留是个位数，但真出现大批量时不得让一轮维护扫全表——
+/// 心跳取「最近一次成功完成」，扫爆了先报 `resident_stalled`（外部看门狗会重启进程）。
+///
+/// 反向对照：把 `prune_orphan_rows_on` 的 `LIMIT ?1` 去掉 → 第一轮就删光 3 条，第一条断言红。
+#[test]
+fn 孤儿行回收单轮有界() {
+    let (db, dir) = crate::test_support::db("orphan-sweep-limit");
+    for i in 0..3 {
+        seed_orphans(&db, &format!("orphan-limit-{i}"));
+    }
+    let conn = db.lock().unwrap();
+    assert_eq!(
+        super::storage::prune_orphan_rows_on(&conn, 1).unwrap(),
+        (1, 1),
+        "一轮只允许删 limit 条"
+    );
+    assert_eq!(
+        super::storage::prune_orphan_rows_on(&conn, 1).unwrap(),
+        (1, 1),
+        "下一轮再删一条"
+    );
+    assert_eq!(
+        super::storage::prune_orphan_rows_on(&conn, 1).unwrap(),
+        (1, 1),
+        "第三轮清完最后一条"
+    );
+    assert_eq!(
+        super::storage::prune_orphan_rows_on(&conn, 1).unwrap(),
+        (0, 0),
+        "清完之后是幂等的 0"
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
