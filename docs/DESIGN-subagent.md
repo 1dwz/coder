@@ -39,17 +39,25 @@
 等待超时**不是失败**：它返回 `ok: true` + `running: true`，与 `wait_task` 同一语义
 （把控制权交回模型，而不是诱导它原地重试）。
 
-## 3. 三个出口，结论只交付一次
+## 3. 四个出口，结论只交付一次
 
 | 出口 | 触发者 | 谁看到 |
 |---|---|---|
 | `wait_subagent` 的工具结果 | 模型主动等 | 父任务上下文 |
 | 终态回注（`messages.kind = subagent_result`） | 子代理跑完、没人等 | 父会话历史（`notice` 折叠卡，标签「子代理交付」） |
+| 维护轮自愈（`subagent::heal_undelivered`，每 `MAINTENANCE_INTERVAL_SECS`） | 终态了但前两个出口都没跑过 | 父会话历史（同上一条形态） |
 | 右栏「子代理」块 | 用户 | 只读投影，**不参与交付** |
 
 前两者**只能发生一个**。裁定在库里：`Db::claim_subagent_delivery` 是对
 `settings`（键 `subagent_delivery:<child_run_id>`）的一次原子 `INSERT OR IGNORE`，
 主键冲突即已被别人认领。
+
+第三行不是冗余：写终态的路径有六条，而回注只挂在 `agent::finalize_run` 一处。panic 兜底、
+首轮 user 消息落库失败、重启恢复的 `cancelled`/`interrupted`、无活跃 entry 的取消、
+`spawn_run` 回调未登记——这五条会绕开回注，子代理结论**静默丢掉**（没消息、没日志）。
+所以「终态 + 无交付认领」被当成一份待办清单交给维护轮补齐（`Db::undelivered_subagent_runs`，
+单轮 `HEAL_BATCH` 条）。自愈窗口必须与标记保留窗口**同值**：窗口更宽时标记回收后会把同一条
+结论再交付一遍。
 
 **为什么裁定不进内存**：本仓每次部署都会重启进程，内存标记一重启就清零，症状是同一份
 结论在历史里出现两遍——而两边都不报错。标记的回收走周期维护
@@ -104,6 +112,9 @@ assistant 正文。为什么必须这样（2026-12 真实任务实测）：子�
 
 **删派发者会话会一并删掉它的子代理会话**（`Db::delete_session`）。子代理会话不进侧栏，
 用户没有单独的删除入口；父会话被删后它们会变成「既看不见也删不掉」的孤儿，库只涨不缩。
+同一步还必须**取消子代理会话里的 run**（`routes/sessions.rs::delete_session` 逐个
+`cancel_session_runs`）：`cancel_session_runs` 只按 `entry.session_id` 匹配，不逐个取消
+就会出现「父会话删了、子代理继续改文件」，而它的停止入口已经随父会话消失。
 深度上限是 1，所以级联只做一层。
 
 ## 7. 已知边界（刻意不做）
