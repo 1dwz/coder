@@ -196,6 +196,59 @@ async fn drive成功轮次推进心跳() {
     assert_eq!(list[0].panics, 0);
 }
 
+/// 最近一轮的**耗时**必须进读数，且只由**成功**轮次刷新。
+///
+/// 为什么需要这个读数（`stalled` 单独回答不了）：停摆只说「最近没有成功完成」，而原因可能是
+/// 卡死，也可能是这一轮本来就很慢——例如 300s 间隔的维护轮跑了 250s，离心跳阈值（900s）
+/// 还有余量但已在风险区。没有耗时读数就只能等它真撞线后看一个 `stalled:true` 去猜。
+///
+/// 反向对照：把 `drive` 里的 `round_started.elapsed()` 换回固定 `0` →
+/// 第一段断言（耗时要 ≥ 注入的 30ms）即红。
+#[tokio::test]
+async fn drive记下最近一轮耗时_且只由成功轮次刷新() {
+    let (r, h) = reg("drive-duration", 1);
+    let r2 = r.clone();
+    let task = tokio::spawn(async move {
+        drive(r2, h, move || async move {
+            // 人为让这一轮真的花时间（低于 interval 上限，不影响后续 tick）
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        })
+        .await;
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while r.snapshot().0[0].last_round_ms == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (list, _) = r.snapshot();
+    task.abort();
+    assert!(
+        list[0].last_round_ms >= 30,
+        "最近一轮耗时必须是真测出来的（注入 30ms）: {list:?}"
+    );
+
+    // panic 轮次不得刷新耗时（它没干成事）：把 panic 的耗时写成「最近一轮」与
+    // 「每轮 panic 也推进心跳」是同一类谎。
+    let (r, h) = reg("drive-duration-panic", 1);
+    let r2 = r.clone();
+    let task = tokio::spawn(async move {
+        drive(r2, h, move || async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            panic!("注入");
+        })
+        .await;
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while r.snapshot().0[0].panics < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (list, _) = r.snapshot();
+    task.abort();
+    assert!(
+        list[0].last_round_ms == 0,
+        "panic 轮次不得写入耗时（否则看起来像跑完了一次）: {list:?}"
+    );
+}
+
 /// 间隔 0 必须在**注册处**就被钳成 1（停摆判据与 ticker 共用同一个事实）。
 ///
 /// 反例（2026-11-17 修）：`drive` 的 ticker 用 `interval_secs.max(1)` 兜 0，而

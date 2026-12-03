@@ -55,6 +55,8 @@ struct Entry {
     panics: u64,
     /// 最近一次 panic 的载荷（截断后）
     last_panic: Option<String>,
+    /// 最近一次**成功完成**轮次的墙钟耗时（毫秒）
+    last_round_ms: u64,
 }
 
 /// 常驻任务的对外读数（`/api/health` 的 `residents` 段直接序列化它）。
@@ -72,6 +74,13 @@ pub struct ResidentStatus {
     /// 是否已停摆（`age_secs` 超过 `interval_secs × STALL_TICK_MULTIPLE`）。
     /// 该判据被 `/api/health` 汇总为 `resident_stalled` 降级码。
     pub stalled: bool,
+    /// 最近一次**成功完成**轮次花了多少毫秒（本进程还没跑完过一轮时为 0）。
+    ///
+    /// 为什么必须有（`stalled` 单独回答不了）：它只说「最近没成功完成」，而原因可能是
+    /// 「卡死了」也可能是「这轮本来就很慢」。有了耗时就能拿 `interval_secs` 做对照：
+    /// 例如 `MAINTENANCE_INTERVAL_SECS` = 300s 的维护轮跑 250s，离心跳阈值（900s）还有余量，
+    /// 但已经在风险区——没有这个读数就只能等它真撑爆后看一个 `stalled:true` 去猜。
+    pub last_round_ms: u64,
 }
 
 /// 常驻任务注册表。
@@ -105,6 +114,7 @@ impl ResidentRegistry {
             last_tick_secs: crate::clock::unix_secs(),
             panics: 0,
             last_panic: None,
+            last_round_ms: 0,
         });
         // 注册已存在时不改写 interval：后者要么是同名误注册（应修调用点），
         // 要么是测试重复注册；无论哪种，静默改掉间隔都会让心跳判据失去参照。
@@ -134,6 +144,7 @@ impl ResidentRegistry {
                     panics: e.panics,
                     last_panic: e.last_panic.clone(),
                     stalled: age > e.interval_secs.saturating_mul(STALL_TICK_MULTIPLE),
+                    last_round_ms: e.last_round_ms,
                 }
             })
             .collect();
@@ -146,11 +157,15 @@ impl ResidentRegistry {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// 记录一轮成功完成（推进心跳）。
-    fn complete_round(&self, name: &'static str) {
+    /// 记录一轮成功完成（推进心跳，并记下这一轮的耗时）。
+    ///
+    /// `round_ms` 是**成功**轮次的耗时：panic 轮次不经过这里（原因同心跳——
+    /// 它没干成事，把它当成一次「耗时读数」会让人以为这一轮跑完了）。
+    fn complete_round(&self, name: &'static str, round_ms: u64) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = map.get_mut(name) {
             e.last_tick_secs = crate::clock::unix_secs();
+            e.last_round_ms = round_ms;
         }
     }
 
@@ -221,7 +236,7 @@ impl ResidentHandle {
     /// 与将来需要手工驱动循环的调用点（`cfg(test)`：避免在生产 bin 里报 dead_code）。
     #[cfg(test)]
     pub fn complete(&self, registry: &ResidentRegistry) {
-        registry.complete_round(self.name);
+        registry.complete_round(self.name, 0);
     }
 
     /// 记录一次 panic（同上）。
@@ -247,11 +262,14 @@ where
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
+        let round_started = std::time::Instant::now();
         // `AssertUnwindSafe`：循环体捕获的都是 `Arc` 句柄与自身局部状态，
         // 单轮 panic 后不再使用它们，因此不存在「继续使用可能不一致状态」的风险
         // （与 `agent::spawn_run` 的用法同一判断）。
         match std::panic::AssertUnwindSafe(body()).catch_unwind().await {
-            Ok(()) => registry.complete_round(handle.name),
+            Ok(()) => {
+                registry.complete_round(handle.name, round_started.elapsed().as_millis() as u64)
+            }
             Err(panic) => {
                 let reason = crate::agent::panic_message(&panic);
                 tracing::error!(

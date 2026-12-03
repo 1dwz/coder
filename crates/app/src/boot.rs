@@ -239,7 +239,9 @@ pub(crate) async fn recover_after_restart(state: SharedState) {
 ///
 /// 实测这一轮目前离 900s 很远（`VACUUM` 在 11k 行库上是秒级，见 `db/storage.rs`），
 /// 所以它是**边界说明**而不是已知缺陷。加新步骤（大目录对账、带重试的网络链路、
-/// 逐文件镜像）时把这条算一下：它的最坏耗时决定了这条心跳还准不准。
+/// 逐文件镜像）时把这条算一下：它的最坏耗时决定了这条心跳还准不准——
+/// **验证靠 `/api/health` 的 `residents[name=maintenance].last_round_ms`**（最近一次
+/// **成功**轮次的耗时），不必靠猜，也不必把 `stalled` 当真耗时读。
 pub(crate) const MAINTENANCE_INTERVAL_SECS: u64 = 300;
 /// 落盘文件保留窗口：超过即回收。与启动维护一致（24h）。
 const MAINTENANCE_KEEP_SECS: u64 = 24 * 3600;
