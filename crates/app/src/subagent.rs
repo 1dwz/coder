@@ -12,16 +12,22 @@
 //! 「每会话至多一个活跃 run」写死在库里，同会话再开一个会被数据库直接拒绝。
 //! 所以「必须有自己的会话」是约束，不是偏好。
 //!
-//! # 三个出口，结论只能交付一次
+//! # 四个出口，结论只能交付一次
 //!
 //! | 出口 | 谁触发 | 判据 |
 //! |---|---|---|
 //! | `wait_subagent` 的工具结果 | 模型主动等 | 认领成功者交付 |
 //! | 终态回注成 `messages.kind = subagent_result` | 子代理跑完、没人等 | 认领成功者交付 |
+//! | 维护轮自愈（[`heal_undelivered`]） | 终态了但两个出口都没跑过 | 认领成功者交付 |
 //! | 右栏「子代理」读数 | 用户在界面看 | **只读投影，不参与交付**（可随时重拉） |
 //!
 //! 认领裁定住在库里（[`Db::claim_subagent_delivery`]）而不是内存：本仓每次部署都会重启进程，
 //! 内存标记一重启就清零，症状是同一份结论在历史里出现两遍。
+//!
+//! **第三行不是冗余**：写终态的路径有六条，而回注入口只挂在 `finalize_run` 那一处（panic 兜底、
+//! 首轮 user 消息落库失败、重启恢复的 `cancelled`/`interrupted`、无活跃 entry 的取消、
+//! `spawn_run` 回调未登记）。那些路径上子代理的结论会**静默丢掉**——没有消息、没有日志。
+//! 所以“终态 + 无认领”被当成一份待办清单交给维护轮，判据只此一处。
 //!
 //! # 上限（实验性功能的代价必须可算）
 //!
@@ -76,6 +82,13 @@ const TITLE_MAX_CHARS: usize = 40;
 const POLL_START_MS: u64 = 400;
 /// 等待轮询的间隔上限（毫秒）：指数退避封顶，避免长等待变成高频查库。
 const POLL_MAX_MS: u64 = 5_000;
+
+/// 维护轮一次最多补交付几条子代理结论。
+///
+/// 有界不是为了省事：一轮维护的最坏耗时必须远小于心跳窗口（`boot` 的
+/// `MAINTENANCE_INTERVAL_SECS × 3`），而每次补交付都会回注一条消息、必要时开一轮新任务。
+/// 取 8：正常形态下这个队列本来就是空的，只有重启/panic 残留时才会一次冒出几条。
+pub const HEAL_BATCH: usize = 8;
 
 // ---------------------------------------------------------------- 工具定义
 
@@ -509,29 +522,34 @@ fn is_terminal(status: &str) -> bool {
 
 /// 子代理 run 收尾后的回注入口（由 `agent::finalize_run` 在**终态落库之后**调用）。
 ///
+/// 返回 `true` = 本次**真的交付了**（认领成功且已投递）。
+///
 /// 三件事按顺序，缺一即错：
 /// ① 只处理子代理会话（普通会话的 run 结束与这里无关）；
 /// ② 父会话必须仍存在——删会话是异步的，用户可能在子代理跑的过程中删掉它。
 ///    此时**安静**记日志，不报错、不把父会话重建出来（与后台任务回注同一取向）；
 /// ③ **先认领再投递**：裁剪权在库里（[`Db::claim_subagent_delivery`]），
 ///    `wait_subagent` 已经交付过的那一份不会再出现在历史里。
+///
+/// 返回值的用途：维护轮的自愈（[`heal_undelivered`]）要如实报出「本轮补了几条」，
+/// 而不是「扫到了几条」——后者在父会话已删时会把 0 交付报成正数。
 pub fn on_child_finished(
     state: &SharedState,
     child_session: &str,
     run_id: &str,
     status: &str,
     error: Option<&str>,
-) {
+) -> bool {
     let child = match state.db.get_session(child_session) {
         Ok(Some(s)) => s,
-        Ok(None) => return,
+        Ok(None) => return false,
         Err(e) => {
             tracing::warn!(child = %child_session, "回注子代理结论前读取会话失败: {e:#}");
-            return;
+            return false;
         }
     };
     let Some(parent_id) = child.parent_session_id.clone() else {
-        return; // 普通会话：不是子代理
+        return false; // 普通会话：不是子代理
     };
     match state.db.get_session(&parent_id) {
         Ok(Some(_)) => {}
@@ -541,19 +559,19 @@ pub fn on_child_finished(
                 parent = %parent_id,
                 "子代理已结束，但它的派发会话已被删除，结论不再回注"
             );
-            return;
+            return false;
         }
         Err(e) => {
             tracing::warn!(parent = %parent_id, "回注子代理结论前读取父会话失败: {e:#}");
-            return;
+            return false;
         }
     }
     match state.db.claim_subagent_delivery(run_id, "inject") {
         Ok(true) => {}
-        Ok(false) => return, // 已由 `wait_subagent` 交付
+        Ok(false) => return false, // 已由 `wait_subagent` 交付
         Err(e) => {
             tracing::error!(run = %run_id, "认领子代理回注失败（本次不回注）: {e:#}");
-            return;
+            return false;
         }
     }
     let summary = state.db.subagent_summary(&child.id).unwrap_or_else(|e| {
@@ -576,6 +594,62 @@ pub fn on_child_finished(
         &text,
         &format!("子代理 {run_id}"),
     );
+    true
+}
+
+/// 维护轮的自愈：把「已终态但从未交付」的子代理结论补回派发者。
+///
+/// # 为什么需要它（真实缺口，2026-12 审计）
+///
+/// 回注入口 [`on_child_finished`] 只有一个调用点：`agent::finalize_run`。但写终态的路径
+/// 不止一条，其余六条全部绕开它——panic 兜底、首轮 user 消息落库失败、重启恢复的
+/// `cancelled` 与 `interrupted`、无活跃 entry 时的取消、`spawn_run` 回调未登记。那些路径上
+/// 子代理的结论**永远不会**回到派发者，也没有任何日志：用户看到的是「子代理跑完了但父任务
+/// 像没发生过」。
+///
+/// 修法选择：不去每条路径上各接一次（漏一处就再丢一次，而「漏了」在这件事上不可观测），
+/// 而是把判据放进库里——「终态 + 没有交付认领」就是一份待办清单，由维护轮凭它补齐。
+/// 于是将来再加一条终态路径也不会漏（`.coder/rules/服务器权威.md`）。
+///
+/// `keep_secs` 必须与交付标记的保留窗口同值（见 [`crate::db::Db::undelivered_subagent_runs`]）：
+/// 自愈窗口更宽时，标记回收后会把同一条结论再交付一遍。
+///
+/// 单轮条数由 [`HEAL_BATCH`] 封顶；读库失败只告警并返回 0（下一轮维护自然重试）。
+pub fn heal_undelivered(state: &SharedState, keep_secs: u64) -> usize {
+    let rows: Vec<crate::db::UndeliveredChild> = match state
+        .db
+        .undelivered_subagent_runs(keep_secs as i64, HEAL_BATCH)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("周期维护：读取未交付的子代理结论失败（下轮重试）: {e:#}");
+            return 0;
+        }
+    };
+    let mut delivered = 0usize;
+    for row in rows {
+        if on_child_finished(
+            state,
+            &row.child_session,
+            &row.run_id,
+            &row.status,
+            row.error.as_deref(),
+        ) {
+            delivered += 1;
+        } else {
+            // 没交付的三种成因都不该静默：父会话已删（拿真实理由）、已被 `wait_subagent`
+            // 交付过、认领失败。前两种是正常形态，第三种已在 `on_child_finished` 里记 error。
+            tracing::debug!(
+                run = %row.run_id,
+                child = %row.child_session,
+                "自愈：这条子代理结论本轮未交付（父会话已删 / 已由 wait_subagent 交付）"
+            );
+        }
+    }
+    if delivered > 0 {
+        tracing::info!(count = delivered, "周期维护：补交付未回注的子代理结论");
+    }
+    delivered
 }
 
 // ---------------------------------------------------------------- 服务端读数

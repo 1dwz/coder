@@ -53,7 +53,7 @@ pub use self::goals::{
 // 维护轮已经持有连接，必须走 `_on` 变体（`Db` 的那把锁不可重入，见 `prune_file_edits`）。
 pub(crate) use self::file_edits::{prune_file_edits_on, FileEdit};
 pub(crate) use self::run_execs::prune_run_execs_on;
-pub(crate) use self::subagent::prune_subagent_delivery_on;
+pub(crate) use self::subagent::{prune_subagent_delivery_on, UndeliveredChild};
 pub(crate) use self::types::parse_tool_call_ids;
 pub use self::types::ContextRow;
 pub use self::types::InputFull;

@@ -480,6 +480,11 @@ async fn finalize_run(
     // 回注是另一条独立投递，不该抢在子会话自己的排队任务之前。
     // exactly-once 由库里的认领裁定（`Db::claim_subagent_delivery`），`wait_subagent`
     // 已经交付过的那一份不会再出现在历史里。
+    //
+    // **这一行不是唯一的回注入口**：本仓写终态的路径另有五条（panic 兜底 / 首轮消息落库
+    // 失败 / 重启恢复的 cancelled 与 interrupted / 无活跃 entry 的取消），它们都绕开这里。
+    // 那些路径由维护轮按“终态 + 无认领”从库里补齐（`subagent::heal_undelivered`）——
+    // 所以新增终态路径时**不必**在这里之外再接一次，也不得删掉那个自愈环节。
     crate::subagent::on_child_finished(state, session_id, run_id, status, error.as_deref());
     text
 }

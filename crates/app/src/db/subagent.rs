@@ -178,6 +178,57 @@ impl Db {
         Ok(rows.next().transpose()?)
     }
 
+    /// 已终态、却**没有任何交付认领**的子代理 run（周期维护自愈的输入）。
+    ///
+    /// 存在的理由：`on_child_finished` 只在 `agent::finalize_run` 里被调用，而写终态的路径
+    /// 不止一条——panic 兜底、首轮 user 消息落库失败、重启恢复的 `cancelled`/`interrupted`、
+    /// 「无活跃 entry 时取消 pending」。那些路径上子代理的结论**永远不会**回到派发者，
+    /// 也没有任何日志点名（用户只看到「子代理跑完了但没回话」）。
+    ///
+    /// 所以判据放在库里、由维护轮补齐，而不是在每条路径上各接一次：判据只此一处，
+    /// 将来再加一条终态路径也不会漏（`.coder/rules/服务器权威.md`：事实住库）。
+    ///
+    /// **`keep_secs` 必须与 [`prune_subagent_delivery_on`] 的窗口同值**：自愈窗口比标记的
+    /// 保留窗口更宽时，标记被回收之后自愈会把同一条结论**再交付一遍**（历史里两条一模一样的
+    /// 结果）。两者都由调用方传 `boot::MAINTENANCE_KEEP_SECS`。
+    ///
+    /// `limit` 有界：一轮只补固定条数，剩下的下一轮继续（7x24「单轮工作量有界」）。
+    pub fn undelivered_subagent_runs(
+        &self,
+        keep_secs: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<UndeliveredChild>> {
+        // 截止时刻与 `runs.finished_at` 必须**同格式同精度**再比较：落库值全是 `clock`
+        // 的本地偏移 RFC3339，这里也走同一个模块生成（理由同 `prune_subagent_delivery_on`）。
+        let cutoff_text = crate::clock::now_rfc3339_before_secs(keep_secs.max(0) as u64);
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.id, r.id, r.status, r.error
+               FROM runs r
+               JOIN sessions s ON s.id = r.session_id
+              WHERE s.parent_session_id IS NOT NULL
+                AND r.status IN ('done','error','cancelled','interrupted')
+                AND r.finished_at IS NOT NULL AND r.finished_at >= ?2
+                AND NOT EXISTS (
+                    SELECT 1 FROM settings st WHERE st.key = ?1 || r.id
+                )
+              ORDER BY r.finished_at ASC
+              LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![SUBAGENT_DELIVERY_KEY_PREFIX, cutoff_text, limit as i64],
+            |r| {
+                Ok(UndeliveredChild {
+                    child_session: r.get(0)?,
+                    run_id: r.get(1)?,
+                    status: r.get(2)?,
+                    error: r.get(3)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// 子代理交付标记的回收（**只给测试**的自带锁入口）。
     ///
     /// 生产维护轮必须用 [`prune_subagent_delivery_on`]：`Db::maintain_storage` 已持有连接，
@@ -187,6 +238,15 @@ impl Db {
         let conn = self.lock()?;
         prune_subagent_delivery_on(&conn, keep_secs)
     }
+}
+
+/// 一条「终态但未交付」的子代理 run（[`Db::undelivered_subagent_runs`] 的行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndeliveredChild {
+    pub child_session: String,
+    pub run_id: String,
+    pub status: String,
+    pub error: Option<String>,
 }
 
 /// 子代理交付标记的回收：`settings` 不得随运行时间无界增长。

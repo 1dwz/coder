@@ -554,3 +554,131 @@ fn 派发者会话不存在时不回注也不建会话() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- 维护轮自愈
+
+/// 终态但没有交付认领的子代理结论，由维护轮补交付——**且只补一次**。
+///
+/// 缺陷形态（2026-12 审计，静态可演示）：`on_child_finished` 只有一个调用点
+/// （`agent::finalize_run`），而写终态的路径有六条。panic 兜底、首轮 user 消息落库失败、
+/// 重启恢复的 `cancelled` / `interrupted`、无活跃 entry 的取消、`spawn_run` 回调未登记——
+/// 这五条全部绕开它：子代理的结论**永远不会**回到派发者，也没有任何日志
+/// （用户看到的是「子代理跑完了，父任务像没发生过」）。
+///
+/// 修法不是在那五条上各接一次（漏一处就再丢一次，而「漏了」不可观测），而是把判据放进库里：
+/// 「终态 + 没有交付认领」就是一份待办清单，由维护轮凭它补齐（`subagent::heal_undelivered`）。
+/// 本用例直接造出那五条路径留下的库状态（终态 + 无认领），再让维护轮跑一遍。
+///
+/// 反向对照（已跑过并实录）：初稿把反向对照写成「去掉查询里的 `NOT EXISTS … settings`」，
+/// 实测**不会变红**——真正保证 only-once 的是 `on_child_finished` 里那次原子认领，
+/// `NOT EXISTS` 只是减少重复扫描。所以本用例真正钉住的是「维持轮会把漏道的结论补上」，
+/// 反向对照就是它的反面：把 `heal_undelivered` 里的 `on_child_finished` 调用（或维护轮里那一步）
+/// 删掉 → 第一条断言拿到 0 且父会话没有任何回注消息。
+#[tokio::test]
+async fn 终态未回注的子代理由维护轮补交付且只交一次() {
+    let (state, parent, dir) = with_parent("sub-heal-once");
+    let (child, run_id) = seed_active_child(&state, &parent, "跑完了没人收");
+    state
+        .db
+        .insert_message(
+            &child,
+            crate::db::NewMessage {
+                role: "assistant",
+                content: Some("子任务做完了，结论是 B"),
+                ..Default::default()
+            },
+        )
+        .expect("写子代理结论失败");
+    // 五条绕开回注的路径都只做到这一步：写终态、不调 `on_child_finished`。
+    state.db.finish_run_or_log(&run_id, "done", None);
+
+    assert_eq!(
+        super::heal_undelivered(&state, 24 * 3600),
+        1,
+        "终态且无认领的子代理必须被补交付"
+    );
+    let msgs = state.db.load_history(&parent).unwrap_or_default();
+    let injected: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.kind.as_deref() == Some(crate::db::SUBAGENT_RESULT_MESSAGE_KIND))
+        .collect();
+    assert_eq!(injected.len(), 1, "必须补交付恰好一条");
+    assert!(
+        injected[0]
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("结论是 B"),
+        "补交付必须带子代理的结论正文"
+    );
+
+    // 第二轮不得再交（认领已存在）：否则历史里两条一模一样的结论，用户无从判断哪条是真的。
+    assert_eq!(
+        super::heal_undelivered(&state, 24 * 3600),
+        0,
+        "已交付的结论不得再补一遍"
+    );
+    assert_eq!(
+        state
+            .db
+            .load_history(&parent)
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| m.kind.as_deref() == Some(crate::db::SUBAGENT_RESULT_MESSAGE_KIND))
+            .count(),
+        1,
+        "两轮维护之后仍只能有一条回注"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 超过交付标记保留窗口的旧子代理**不再补交付**。
+///
+/// 为什么必须有这条：认领标记（`subagent_delivery:<run_id>`）过期会被
+/// `prune_subagent_delivery_on` 删掉。若自愈的窗口比标记的保留窗口**更宽**，标记一删，
+/// 自愈就会把同一条结论再交付一遍——历史里出现两条一模一样的结果，且没有任何报错。
+/// 两个窗口必须同一个值（调用方都传 `boot::MAINTENANCE_KEEP_SECS`）。
+///
+/// 反向对照：把 `heal_undelivered` 的窗口调成比保留窗口宽（如 `keep_secs * 10`）
+/// → 标记被回收后第一条断言拿到 1，而 30h 前的旧结论**不得**在这时复活。
+#[tokio::test]
+async fn 超过保留窗口的旧子代理不再补交付() {
+    let (state, parent, dir) = with_parent("sub-heal-window");
+    let (_child, run_id) = seed_active_child(&state, &parent, "很久以前跑完的");
+    state.db.finish_run_or_log(&run_id, "done", None);
+    // 把终态时间推回 30h 之前（保留窗口 24h 之外），模拟「标记已被回收」的那一刻。
+    let old = crate::clock::now_rfc3339_before_secs(30 * 3600);
+    state
+        .db
+        .lock()
+        .expect("取库锁失败")
+        .execute(
+            "UPDATE runs SET finished_at=?2 WHERE id=?1",
+            rusqlite::params![run_id, old],
+        )
+        .expect("改终态时间失败");
+    // 先前已交付过（认领标记在场），随后被回收。
+    assert!(state.db.claim_subagent_delivery(&run_id, "inject").unwrap());
+    state
+        .db
+        .prune_subagent_delivery(24 * 3600)
+        .expect("标记回收失败");
+
+    assert_eq!(
+        super::heal_undelivered(&state, 24 * 3600),
+        0,
+        "保留窗口之外的旧结论不得补交付（否则标记回收后会重复交付）"
+    );
+    assert_eq!(
+        state
+            .db
+            .load_history(&parent)
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| m.kind.as_deref() == Some(crate::db::SUBAGENT_RESULT_MESSAGE_KIND))
+            .count(),
+        0,
+        "旧结论一个字节也不该补进父会话"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

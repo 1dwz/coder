@@ -356,6 +356,15 @@ async fn maintenance_round(state: &SharedState) {
             "周期维护：终态落库重试"
         );
     }
+    // 子代理结论的自愈：`on_child_finished` 只在 `finalize_run` 里调用，而写终态的路径不止一条
+    // （panic 兜底 / 首轮 user 消息落库失败 / 重启恢复的 cancelled 与 interrupted / 无活跃 entry
+    // 的取消）。那些路径上子代理的结论永远不会回到派发者，也没有任何日志——这里按库里的
+    // 「终态 + 无交付认领」补齐，判据只此一处。`keep_secs` 与交付标记的保留窗口同一个值
+    // （自愈窗口更宽的话，标记回收之后会把同一条结论再交付一遍）。
+    let healed = subagent::heal_undelivered(state, MAINTENANCE_KEEP_SECS);
+    if healed > 0 {
+        tracing::info!(count = healed, "周期维护：子代理结论自愈完成");
+    }
     // 模型目录（models.dev）：按 REFRESH_SECS 判据跳过未过期的轮次，因此实际是
     // 「每小时检查一次、每天真下载一次」。失败只记日志，下一轮维护自然重试；
     // 已有快照在失败时**保留**（见 model_catalog 模块文档）。
