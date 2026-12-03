@@ -146,7 +146,10 @@ function ResidentsSection() {
               {x.name}
             </code>
             <span className="f-set__dim">
-              间隔 {x.interval_secs}s · 距上次成功 {x.age_secs}s
+              间隔 {x.interval_secs}s · 距上次成功 {x.age_secs}s ·{' '}
+              上次一轮{' '}
+              {/* “读不到 ≠ 0”：旧后端没这个字段时显示 —（0 会被读成“一眨眼就跑完了”） */}
+              {x.last_round_ms === undefined ? '—' : `${x.last_round_ms}ms`}
               {x.panics > 0 ? ` · panic ${x.panics} 次（已自愈）` : ''}
             </span>
             {x.last_panic ? <span className="f-set__err">{x.last_panic}</span> : null}

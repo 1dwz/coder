@@ -59,7 +59,14 @@ describe('运行分区：常驻任务心跳', () => {
       total: 2,
       omitted: 0,
       list: [
-        { name: 'maintenance', interval_secs: 300, age_secs: 4000, panics: 0, stalled: true },
+        {
+          name: 'maintenance',
+          interval_secs: 300,
+          age_secs: 4000,
+          panics: 0,
+          stalled: true,
+          last_round_ms: 50,
+        },
         {
           name: 'mcp_watch',
           interval_secs: 5,
@@ -92,5 +99,28 @@ describe('运行分区：常驻任务心跳', () => {
     await waitFor(() => expect(screen.getByText(/后端未提供这个读数/)).toBeTruthy())
     // 「0 个」会被读成「确实没有常驻任务」——那是把读不到显示成 0
     expect(screen.queryByText(/共 0 个/)).toBeNull()
+  })
+
+  /**
+   * 最近一轮的耗时必须显示：`stalled` 只说「最近没成功完成」，分不出「卡死」与「这轮本来就很慢」。
+   * 旧后端没有这个字段时必须显示 `—`，**不得**显示 0（0 会被读成「一眨眼就跑完了」）。
+   *
+   * 反向对照：删掉 `Runtime.tsx` 里 `上次一轮` 那段 → 第一条断言红；
+   * 把缺字段分支改成 `?? 0` → 第二条断言红（那是把读不到显示成 0）。
+   */
+  it('显示最近一轮耗时；缺字段显示 — 而不是 0', async () => {
+    const { container } = renderRuntime(stalledHealth)
+    await waitFor(() => expect(screen.getByText('maintenance')).toBeTruthy())
+    const rows = [...container.querySelectorAll('.f-set__list li')].map((n) =>
+      (n.textContent ?? '').replace(/\s+/g, ' '),
+    )
+    expect(
+      rows.some((t) => t.includes('上次一轮 50ms')),
+      `有耗时的项必须显示出来: ${JSON.stringify(rows)}`,
+    ).toBe(true)
+    expect(
+      rows.some((t) => t.includes('上次一轮 —')),
+      `缺字段必须显示 —（不得显示 0）: ${JSON.stringify(rows)}`,
+    ).toBe(true)
   })
 })

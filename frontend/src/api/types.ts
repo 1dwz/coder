@@ -469,6 +469,14 @@ export type Health = {
       panics: number
       last_panic?: string
       stalled: boolean
+      /**
+       * 最近一次**成功**轮次花了多少毫秒（旧后端没有这个字段）。
+       *
+       * 为什么前端必须读它：`stalled` 只说「最近没有成功完成」，而
+       * `boot` 的验收条件是「单轮最坏耗时 < `interval × 3`」——没这个读数就只能告诉你「停了」，
+       * 告诉不了你「它是不是一直很慢」。缺字段时显示 `—`，**不得**显示 0。
+       */
+      last_round_ms?: number
     }[]
   }
   [key: string]: unknown
