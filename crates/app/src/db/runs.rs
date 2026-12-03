@@ -291,7 +291,8 @@ impl Db {
     /// 两者此前都留在表里（`mark_run_input_consumed` 只置 `consumed=1`、从不行删），
     /// 于是每个长命会话的「插入过几次输入」就永久累积几行——违反 7x24 标准的数据有界。
     /// 终态落库失败时记 `tracing::error!` 并入**有界重试队列**（周期维护重试），
-    /// 不吞掉原因；run 已删除的条目在重试时放弃。
+    /// 不吞掉原因；**行已不存在（会话被删）不算失败**：那一条直接跳过、不入队
+    /// （见 [`Db::finish_run`] 里 `UPDATE … == 0` 那条分支），已入队的旧条目在重试时放弃。
     ///
     /// 生产路径禁止 `let _ = db.finish_run(...)`：失败会让 run 停在 pending/running，
     /// `idx_runs_one_active` 锁死该会话。本包装是唯一允许的「尽力而为」出口。
@@ -389,7 +390,7 @@ impl Db {
     pub fn finish_run(&self, id: &str, status: &str, error: Option<&str>) -> anyhow::Result<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        tx.execute(
+        let updated = tx.execute(
             // `phase` 必须一起清空：它是「**正在**做什么」（thinking / tool / 等），
             // 终态之后再说「thinking」是假读数。`list_sessions` 会把 brief 的 status 与
             // phase 一并交给模型（实测 2026-11-05：修完 `busy` 后同屏出现
@@ -398,6 +399,23 @@ impl Db {
             "UPDATE runs SET status=?2, error=?3, phase=NULL, updated_at=?4, finished_at=?4 WHERE id=?1",
             rusqlite::params![id, status, error, crate::clock::now_rfc3339()],
         )?;
+        // 行已不存在 = 会话被级联删掉了（用户在任务跑着时删了会话，或子代理父会话被删）。
+        //
+        // 这不是故障，也不该入重试队列：行永远不会回来，重试必然失败。旧实现在下面那一句
+        // `SELECT session_id … WHERE id=?1` 上抛 `Query returned no rows`，于是线上日志里出现
+        // `ERROR … 终态落库失败（已入重试队列）`——把「本来就没什么可写」报成「写库坏了」，
+        // 而且多一次必然失败的重试（实测 2026-12-04：删会话后两条 cancelled run 各报一次）。
+        //
+        // 返回 `Ok(())` 不是「把错压成成功」：终态要表达的那个事实（这个任务不再活跃）已经成立
+        // ——库里连这条 run 都没有了。
+        if updated == 0 {
+            tracing::info!(
+                run = %id,
+                status,
+                "终态落库跳过：任务行已不存在（会话被删），无需重试"
+            );
+            return Ok(()); // 事务随 `tx` 一起回滚，没有任何东西被改动
+        }
         // 终态前把尚未关联真实消息的输入补写为 user 消息，再删除副本。
         // 这一步必须和终态更新、run_inputs 清理处于同一事务：否则进程在两者之间退出
         // 会让用户已经提交的输入既不在消息历史里，也不再有活跃消费者可以恢复。

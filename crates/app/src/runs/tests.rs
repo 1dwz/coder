@@ -176,6 +176,41 @@ fn 终态落库失败时入队并由维护重试() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **回归护栏**：会话已被删时，任务收尾不得报「终态落库失败」、也不得入重试队列。
+///
+/// 真实现象（2026-12-04 本机日志）：删会话时两条 `cancelled` run 各报一次
+/// `ERROR … 终态落库失败（已入重试队列）: Query returned no rows`。但那条 run 行**已
+/// 被级联删掉了**（删会话 → `DELETE FROM runs …`），而 `finish_run` 在 UPDATE 之后仍去
+/// `SELECT session_id FROM runs WHERE id=?1`，于是拿 `Query returned no rows`。
+/// 那不是「库坏了」，是「本来就没什么可写」：入队后的重试永远不可能成功。
+///
+/// 反向对照：去掉 `finish_run` 里 `if updated == 0 { … return Ok(()) }` 那段 → 第一条断言
+/// 拿到 1（入队了一条永远不可能成功的重试）且日志里出现那句误导人的 ERROR。
+#[test]
+fn 会话已删时终态落库不算失败也不入队() {
+    let (db, dir) = crate::test_support::db("finish-run-gone");
+    let s = db.create_session(r"D:\tmp\finish-gone").unwrap();
+    let run = db.create_run(&s.id, "任务", None).unwrap();
+    db.delete_session(&s.id).expect("删会话失败");
+
+    db.finish_run_or_log(&run.id, "cancelled", None);
+    assert_eq!(
+        db.pending_finish_count(),
+        0,
+        "行已删除不是可重试故障：入队只会多一次必然失败的重试"
+    );
+    // 反证：真故障仍然入队（不然上面那条断言可以靠「什么都不入队」蒙对）
+    let s2 = db.create_session(r"D:\tmp\finish-gone-2").unwrap();
+    let run2 = db.create_run(&s2.id, "任务2", None).unwrap();
+    db.lock()
+        .unwrap()
+        .execute_batch("DROP TABLE run_events;")
+        .unwrap();
+    db.finish_run_or_log(&run2.id, "done", None);
+    assert_eq!(db.pending_finish_count(), 1, "真故障必须仍然入队");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **回归护栏**：工具结果已落库时，缺口补写必须为 0（配对完整 = 不需要补占位）。
 ///
 /// 这是 `persist_tool_results` 先落库语义的下游不变式：只要结果行在，
