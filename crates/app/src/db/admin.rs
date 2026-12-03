@@ -320,6 +320,23 @@ impl Db {
                     failed.push("执行记录回收");
                 }
             }
+            // 子代理交付标记（`settings` 表 `subagent_delivery:<run_id>`）：`settings` 不得随
+            // 运行时间无界增长，而这一族键每派发一个子代理就多一条。
+            //
+            // **不能删得太早**：它是子代理结论 exactly-once 的唯一判据，删早了同一份结论会在
+            // 历史里出现两遍。窗口用 `keep_secs`（24h）——重放只发生在进程重启后的恢复路径上，
+            // 分钟级即可发生完，24h 足够宽裕。
+            //
+            // 必须走 `_on` 变体：本函数已持有连接，而 `Db` 的锁是 std Mutex（不可重入），
+            // 在这里再 `self.lock()` 会死锁——不是报错，是整进程 DB 访问永久卡住。
+            match prune_subagent_delivery_on(&conn, keep_secs as i64) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "维护：回收过期的子代理交付标记"),
+                Err(e) => {
+                    tracing::warn!("周期维护：子代理交付标记回收失败（下轮重试）: {e:#}");
+                    failed.push("子代理交付标记回收");
+                }
+            }
         }
         // 完整性校验同样独立成项：它的代价是扫全库，失败（如库被独占）不应
         // 让上面四项的成果被看作没发生。

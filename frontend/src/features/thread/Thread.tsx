@@ -547,9 +547,11 @@ function RowView({ row, sessionId }: { row: ThreadRow; sessionId: string }) {
               ? '目标提示'
           : row.msg.kind === 'background_task'
             ? '后台回注'
-            : text.startsWith('⟦ctx⟧')
-              ? '工作区上下文'
-              : '后台回注'
+            : row.msg.kind === 'subagent_result'
+              ? '子代理交付'
+              : text.startsWith('⟦ctx⟧')
+                ? '工作区上下文'
+                : '后台回注'
     const firstLine = text.split('\n').find((l) => l.trim()) ?? '（空上下文）'
     return (
       <details className="f-msg f-msg--notice f-notice-fold">

@@ -28,6 +28,8 @@ mod schema;
 mod sessions;
 mod stats;
 mod storage;
+/// 子代理的持久层读数（子会话 / 并发计数 / 交付认领），见其模块文档。
+mod subagent;
 mod todos;
 mod types;
 
@@ -51,6 +53,7 @@ pub use self::goals::{
 // 维护轮已经持有连接，必须走 `_on` 变体（`Db` 的那把锁不可重入，见 `prune_file_edits`）。
 pub(crate) use self::file_edits::{prune_file_edits_on, FileEdit};
 pub(crate) use self::run_execs::prune_run_execs_on;
+pub(crate) use self::subagent::prune_subagent_delivery_on;
 pub(crate) use self::types::parse_tool_call_ids;
 pub use self::types::ContextRow;
 pub use self::types::InputFull;
@@ -206,6 +209,22 @@ pub const TOOL_IMAGE_MESSAGE_KIND: &str = "tool_image";
 ///
 /// 内容由 `crate::background_inject::render_finish_text` 生成（含状态/退出码/输出尾部）。
 pub const BACKGROUND_TASK_MESSAGE_KIND: &str = "background_task";
+
+/// 子代理终态时回注的那条消息（`messages.kind`）。
+///
+/// 与 `background_task` 分开的理由相同：界面必须说准**这是谁说的话**。
+/// 它是子代理的交付，既不是用户中途插入的纠偏，也不是后台命令的结束通知。
+pub const SUBAGENT_RESULT_MESSAGE_KIND: &str = "subagent_result";
+
+/// 子代理交付标记的键前缀（`settings` 表：`subagent_delivery:<child_run_id>`）。
+///
+/// 值只记「谁赢了这次交付」（`tool` = `wait_subagent` 已交付 / `inject` = 已回注成消息），
+/// 判据与回收见 [`Db::claim_subagent_delivery`] 与 [`Db::prune_subagent_delivery`]。
+///
+/// **常量住 db 而不是 `crate::subagent`**：交付裁定是持久层的事（跨进程有效），
+/// 而 `subagent` 模块依赖 `db`。常量放在上层模块会让 `db ⇄ subagent` 成环
+/// （`archAcyclic.test.mjs` 的红线）。
+pub const SUBAGENT_DELIVERY_KEY_PREFIX: &str = "subagent_delivery:";
 
 /// 规则 `globs` 判定回溯的工具消息条数上限。
 ///

@@ -475,6 +475,12 @@ async fn finalize_run(
     // 先释放本 run 的活跃 entry，才能让会话队列的 `promote_queued_run` 放行。
     state.runs.finish(run_id);
     let _ = settle_after_run(state, session_id, goal_may_continue);
+    // 子代理终态回注：本 run 若属于**子代理会话**，结论要送回它的派发者。
+    // 位置要求：终态已落库（`finish_run_or_log` 之后）、本会话的队列已推进（上面一行之后）——
+    // 回注是另一条独立投递，不该抢在子会话自己的排队任务之前。
+    // exactly-once 由库里的认领裁定（`Db::claim_subagent_delivery`），`wait_subagent`
+    // 已经交付过的那一份不会再出现在历史里。
+    crate::subagent::on_child_finished(state, session_id, run_id, status, error.as_deref());
     text
 }
 
@@ -641,6 +647,13 @@ pub(crate) async fn assemble_tool_defs(
     crate::tool_assembly::append_conditional_defs(&mut defs, &skill_names, &command_names);
     // 目标工具：判据唯一实现在 `goal::enabled`（与续跑、用户命令同一函数）。
     crate::tool_assembly::append_goal_defs(&mut defs, crate::goal::enabled(&state.db));
+    // 子代理工具：判据「本会话不是子代理会话」（子代理不得再派，深度上限 `MAX_DEPTH`）。
+    // `session` 为 `None`（无会话上下文：工具清单 / 预览）时按「允许」处理——那份清单回答
+    // 「有哪些能力」，与「本轮给不给它」是两件事（与目标工具同一取向）。
+    crate::tool_assembly::append_subagent_defs(
+        &mut defs,
+        session.is_none_or(|s| crate::subagent::can_dispatch(&state.db, s)),
+    );
     // **不做任何裁剪**：`apply_pipeline` 由调用方（[`build_tool_defs`]）执行。
     (defs, skill_names, command_names)
 }

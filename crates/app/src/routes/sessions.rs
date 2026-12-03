@@ -75,17 +75,21 @@ pub(in crate::routes) async fn list_sessions(
                     let model = session_models.get(&s.id);
                     let queued = queued_counts.get(&s.id).copied().unwrap_or(0);
                     let exists = dirs.get(&s.cwd);
-                    serde_json::json!({
-                        "id": s.id,
-                        "cwd": s.cwd,
-                        "cwd_exists": exists,
-                        "title": s.title,
-                        "created_at": s.created_at,
-                        "updated_at": s.updated_at,
-                        "model": model,
-                        "active_run": brief,
-                        "queued": queued,
-                    })
+                    // **复用 `session_dto`**，只额外追加列表专属的两个字段。
+                    //
+                    // 为什么必须复用：这两处原先各手写一份 `json!`，于是给会话加一个字段时
+                    // 只要漏掉一处，同一个会话在两个端点上形状就不同——消费者在一处读到值、
+                    // 另一处读到 `undefined`，而两边都不报错（`parent_session_id` 曾这样漏过，
+                    // 症状是侧栏把子代理会话当成用户建的会话列出来）。
+                    let mut dto = session_dto(&s, exists, model.map(|m| m.as_str()));
+                    if let Some(obj) = dto.as_object_mut() {
+                        obj.insert(
+                            "active_run".into(),
+                            serde_json::to_value(brief).unwrap_or(serde_json::Value::Null),
+                        );
+                        obj.insert("queued".into(), serde_json::json!(queued));
+                    }
+                    dto
                 })
                 .collect();
             Json(dtos).into_response()
@@ -118,6 +122,11 @@ pub(super) fn session_dto(
         "created_at": s.created_at,
         "updated_at": s.updated_at,
         "model": model,
+        // 派发者会话（`sessions.parent_session_id`）：非空 = 子代理会话。
+        // 前端据此把侧栏过滤成「只显示顶层会话」，并让右栏不把子代理当成用户建的会话。
+        // **必须与 `list_sessions` 的内联 DTO 同形**（同一会话两处形状不同 = 一处读到值、
+        // 另一处读到 undefined，而两边都不报错）。
+        "parent_session_id": s.parent_session_id,
     })
 }
 

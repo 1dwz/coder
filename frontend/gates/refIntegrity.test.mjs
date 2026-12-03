@@ -983,12 +983,18 @@ register('⑪ 已删除子系统的符号不得出现在「当前状态」描述
    * 带「已删除/已移除/历史」等措辞的行按既有 `inHistoricalContext` 口径排除。
    */
   // 已整份删除的子系统 → 只属于它的符号。往这张表加词前先确认真的删干净了。
-  // `run_subagent` / `append_subagent_defs` / `find_codex` 属于 2026-12 整份移除的子代理
+  //
+  // `run_subagent` / `find_codex` 属于 2026-12 整份移除的旧 codex 版子代理
   // （`subagent` 模块 + 宿主内置规则 `coder-subagent-delegation.md`）：要走外部执行器直接
   // `run_command` 跑 `codex exec`，没有中间层可写。
+  //
+  // `append_subagent_defs` **已从本名单移除**（2026-12 重新实现的子代理）：它现在是
+  // `tool_assembly` 里真实存在的装配函数（`dispatch_subagent` / `wait_subagent` 的定义
+  // 由它按会话归属条件性追加）。留在名单里会把「文档引用一个现行符号」误判成文档漂移，
+  // 而 ⑪ 的判据是「读者会去找一个不存在的东西」——那个前提此刻不成立。
   const REMOVED_SYMBOLS = [
     'decideRunEnd', 'submit_goal_draft', 'finish_goal', 'get_goal_status',
-    'run_subagent', 'append_subagent_defs', 'find_codex',
+    'run_subagent', 'find_codex',
   ]
   const bad = []
   for (const f of [...DOC_FILES, ...MEM_FILES]) {

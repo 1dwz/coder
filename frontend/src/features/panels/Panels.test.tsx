@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { Panels } from '@/features/panels/Panels'
@@ -92,7 +92,15 @@ const OPEN_TODOS = {
   run_exists: true,
 }
 
-type Overrides = Partial<Record<'health' | 'sessions' | 'git' | 'todos', unknown>>
+const EMPTY_SUBAGENTS = {
+  subagents: [],
+  active: 0,
+  limits: { max_concurrent: 4, max_depth: 1 },
+}
+
+type Overrides = Partial<
+  Record<'health' | 'sessions' | 'git' | 'todos' | 'subagents', unknown>
+>
 
 function renderPanels(overrides: Overrides = {}, sessionId: string | null = 's1') {
   const table: Record<string, unknown> = {
@@ -100,6 +108,7 @@ function renderPanels(overrides: Overrides = {}, sessionId: string | null = 's1'
     '/api/sessions': [SESSION],
     '/api/sessions/s1/git': CLEAN_GIT,
     '/api/sessions/s1/todos': { ok: true, todos: null },
+    '/api/sessions/s1/subagents': EMPTY_SUBAGENTS,
     ...Object.fromEntries(
       Object.entries(overrides).map(([k, v]) => [
         {
@@ -107,6 +116,7 @@ function renderPanels(overrides: Overrides = {}, sessionId: string | null = 's1'
           sessions: '/api/sessions',
           git: '/api/sessions/s1/git',
           todos: '/api/sessions/s1/todos',
+          subagents: '/api/sessions/s1/subagents',
         }[k]!,
         v,
       ]),
@@ -134,16 +144,133 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('右栏 · 四块读数', () => {
-  it('三块都在：待办 / Git / 运行（顺序即「先看什么」）', async () => {
+/**
+ * 子代理块：它是这个功能在界面上的**唯一可见面**。
+ *
+ * 子代理跑在独立会话里，而那个会话不进侧栏——所以「派出去之后主视图一无所知」是这条
+ * 功能的默认状态。这组用例守的就是「用户到底看得见什么」：
+ *
+ * | 用例 | 挡住的谎话 |
+ * |---|---|
+ * | 空态说清「什么会出现在这里」 | 把「还没派过」显示成一块空白（读不出是没派还是没读到） |
+ * | 在跑的子代理不显示「结论」 | 把过程稿当结论（用户以为它已经做完了） |
+ * | 停止真的 POST 到 `cancel` | 按钮看着能点、点了什么都没发生 |
+ */
+describe('右栏 · 子代理', () => {
+  it('空态说清「什么会出现在这里」并给出并发上限（不是一块空白）', async () => {
     const { container } = renderPanels()
-    await waitFor(() => expect(container.querySelectorAll('.u-box')).toHaveLength(3))
+    await waitFor(() => expect(screen.getByText(/还没派过子代理/)).toBeTruthy())
+    // 上限是服务端给的读数（`limits.max_concurrent`），界面不得自己写死一个数字
+    expect(screen.getByText(/同时最多 4 个/)).toBeTruthy()
+    expect(container.querySelectorAll('.f-subagents__item')).toHaveLength(0)
+  })
+
+  it('在跑的子代理只报进展、不给结论；跑完的才给结论', async () => {
+    const { container } = renderPanels({
+      subagents: {
+        subagents: [
+          {
+            session_id: 'c1',
+            title: '子代理 · 核对构建脚本',
+            created_at: '2026-11-01T00:00:00+08:00',
+            updated_at: '2026-11-01T00:00:00+08:00',
+            run_id: 'r2',
+            status: 'running',
+            phase: 'tool',
+            summary: '这一行是过程稿，不该被当成结论',
+          },
+          {
+            session_id: 'c2',
+            title: '子代理 · 查一个报错',
+            created_at: '2026-11-01T00:00:00+08:00',
+            updated_at: '2026-11-01T00:00:00+08:00',
+            run_id: 'r3',
+            status: 'done',
+            phase: null,
+            summary: '结论：报错来自缺一个字段',
+          },
+        ],
+        active: 1,
+        limits: { max_concurrent: 4, max_depth: 1 },
+      },
+    })
+    await waitFor(() => expect(screen.getByText('子代理 · 核对构建脚本')).toBeTruthy())
+    // 标题栏给出「N 在跑」（服务端算的 active，不是前端 filter 的长度）
+    expect(screen.getByText('1 在跑')).toBeTruthy()
+    const items = [...container.querySelectorAll('.f-subagents__item')]
+    expect(items).toHaveLength(2)
+    // 状态是**词**（不只是颜色）：色盲用户与读屏都靠它。
+    // 必须按条目取而不是全局 `getByText('运行中')`——右栏「运行」块也有一个同名标签。
+    expect(items[0]?.textContent).toContain('运行中')
+    expect(items[1]?.textContent).toContain('完成')
+    // 在跑的那条不给结论；跑完的那条给
+    expect(items[0]?.textContent).not.toContain('这一行是过程稿')
+    expect(items[0]?.textContent).toContain('还在跑')
+    expect(items[1]?.textContent).toContain('结论：报错来自缺一个字段')
+  })
+
+  it('运行清单不重复列子代理会话（那里已有专门的子代理块）', async () => {
+    // 子代理会话在 `/api/sessions` 里**存在**（否则点开它时读数会退化成「会话不存在」），
+    // 但侧栏与「运行」块都按 `parent_session_id` 把它排除：它由「子代理」块呈现。
+    // 反向对照：删掉 `Panels.tsx` 里 `running` 过滤的 `!s.parent_session_id` → 本用例红。
+    renderPanels({
+      sessions: [
+        { ...SESSION, id: 's1', title: '我的会话' },
+        {
+          ...SESSION,
+          id: 'c1',
+          title: '子代理 · 核对脚本',
+          parent_session_id: 's1',
+          active_run: { id: 'r9', status: 'running' },
+        },
+      ],
+    })
+    await waitFor(() => expect(screen.getByText('我的会话')).toBeTruthy())
+    expect(screen.queryByText('子代理 · 核对脚本')).toBeNull()
+  })
+
+  it('「停止」真的 POST 到 /api/runs/:id/cancel（不是只改本地状态）', async () => {
+    renderPanels({
+      subagents: {
+        subagents: [
+          {
+            session_id: 'c1',
+            title: '子代理 · 跑得很久',
+            created_at: '2026-11-01T00:00:00+08:00',
+            updated_at: '2026-11-01T00:00:00+08:00',
+            run_id: 'r2',
+            status: 'running',
+            phase: 'thinking',
+            summary: null,
+          },
+        ],
+        active: 1,
+        limits: { max_concurrent: 4, max_depth: 1 },
+      },
+    })
+    const stop = await waitFor(() => screen.getByText('停止'))
+    fireEvent.click(stop)
+    await waitFor(() => {
+      const urls = vi
+        .mocked(globalThis.fetch)
+        .mock.calls.map(([u]) => String(u))
+      expect(urls).toContain('/api/runs/r2/cancel')
+    })
+  })
+})
+
+describe('右栏 · 四块读数', () => {
+  it('四块都在：待办 / 子代理 / Git / 运行（顺序即「先看什么」）', async () => {
+    const { container } = renderPanels()
+    await waitFor(() => expect(container.querySelectorAll('.u-box')).toHaveLength(4))
     const titles = [...container.querySelectorAll('.u-box__title')].map((n) =>
       (n.textContent ?? '').replace(/\s+/g, ' ').trim(),
     )
     expect(titles[0]).toContain('待办')
-    expect(titles[1]).toContain('Git')
-    expect(titles[2]).toContain('运行')
+    // 子代理紧跟待办：两者都是「这件事的进度面」（待办是计划，子代理是分出去的活）。
+    expect(titles[1]).toContain('子代理')
+    expect(titles[2]).toContain('Git')
+    expect(titles[3]).toContain('运行')
   })
 
   it('待办：三档状态各有字形与 aria 状态词（色盲用户靠字形，读屏靠 label）', async () => {
@@ -401,7 +528,8 @@ describe('右栏 · 四块读数', () => {
       </QueryClientProvider>,
     )
 
-    await waitFor(() => expect(screen.getAllByText(/会话不存在（可能已被删除）/).length).toBe(2))
+    // 三块（待办 / 子代理 / Git）说同一句话：右栏自己没有矛盾的说法。
+    await waitFor(() => expect(screen.getAllByText(/会话不存在（可能已被删除）/).length).toBe(3))
     // 反证：两处都不得说「后端不可达」——那是另一种故障，且会把人送去重启一个正常的服务
     expect(screen.queryByText(/后端可能不可达/)).toBeNull()
     expect(screen.queryByText(/待办清单读取失败/)).toBeNull()

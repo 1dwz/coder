@@ -15,6 +15,7 @@ import type {
   SessionTokens,
   Settings,
   SettingsPatch,
+  SubagentsResponse,
   TasksResponse,
   ToolsResponse,
 } from '@/api/types'
@@ -351,6 +352,17 @@ export const api = {
    */
   sessionTodos: (sessionId: string, signal?: AbortSignal) =>
     request<SessionTodosResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/todos`, { signal }),
+
+  /**
+   * 会话派出的子代理（`GET /api/sessions/:id/subagents`，右栏「子代理」块的唯一数据源）。
+   *
+   * 状态 / 结论 / 活跃数**全部由服务端算**：前端只按载荷渲染，不自己从会话列表或
+   * 工具结果里推——两份判据会在「界面说在跑、库里已结束」时分叉，而两边都不报错。
+   */
+  sessionSubagents: (sessionId: string, signal?: AbortSignal) =>
+    request<SubagentsResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/subagents`, {
+      signal,
+    }),
 
   /**
    * 会话当前目标（`GET /api/sessions/:id/goal`）。

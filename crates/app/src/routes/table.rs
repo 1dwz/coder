@@ -1,4 +1,4 @@
-//! 路由表：65 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：66 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -52,6 +52,9 @@ pub fn router() -> Router<SharedState> {
         // 而它们回答的都是「这个会话周围现在是什么样」。
         .route("/api/sessions/:id/git", get(runs::session_git))
         .route("/api/sessions/:id/todos", get(runs::session_todos))
+        // 子代理读数：派出的子代理与它们的真实状态（右栏「子代理」块的数据源）。
+        // 服务端算，客户端只投影——状态、结论、活跃数都由库里的行得出。
+        .route("/api/sessions/:id/subagents", get(runs::session_subagents))
         // 会话目标（`/goal`）：GET 读、POST 执行一条命令（Set 成功时 202 + run）、
         // DELETE 清除。目标条与 composer 的 `/goal` 都走这三条。
         .route(

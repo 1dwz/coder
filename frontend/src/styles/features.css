@@ -3072,6 +3072,116 @@
   color: var(--err);
 }
 
+/* ---- 子代理块 ---- */
+
+/*
+ * 一条一个子代理。行间 1px 分隔、与工具行同一密度取向：右栏只有 268px 宽，
+ * 每条都要在一眼之内说完「谁、什么状态、能不能点」。
+ */
+.f-subagents {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-115);
+}
+
+.f-subagents__item {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 0;
+  border-top: 1px solid var(--panel-3);
+}
+
+.f-subagents__item:first-child {
+  border-top: none;
+}
+
+/* 头部：状态胶囊 + 标题按钮。标题是按钮（点开子代理会话），所以要有可点的视觉。 */
+.f-subagents__head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.f-subagents__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-subagents__title:hover {
+  color: var(--bright);
+  text-decoration: underline;
+}
+
+.f-subagents__meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+}
+
+/* 「停止」是**真动作**（`POST /api/runs/:id/cancel`），所以它长得像一个按钮而不是文字链接；
+ * 悬停用 `--err` 提示它不可撤销。 */
+.f-subagents__act {
+  margin-left: auto;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.f-subagents__act:hover:not(:disabled) {
+  color: var(--err);
+  border-color: var(--err);
+}
+
+.f-subagents__act:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/*
+ * 结论折叠：默认一行，点开看全文。
+ *
+ * `<pre>` 而不是 Markdown：结论里常含代码块与路径，转 Markdown 会把缩进吃掉
+ * （与 `ReasoningBlock` / `CheckpointCard` 同一取向）。`overflow-wrap: anywhere`
+ * 保证一长串路径不会把 268px 的右栏撑出横向滚动条。
+ */
+.f-subagents__summary > summary {
+  cursor: pointer;
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+}
+
+.f-subagents__summary > pre {
+  margin: 2px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-dim);
+}
+
 /* ---- Git 块 ---- */
 
 .f-panels__git-head {

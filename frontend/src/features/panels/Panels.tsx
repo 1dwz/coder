@@ -1,26 +1,42 @@
-import { useMemo } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { useMemo, useState } from 'react'
 
 import { navigate } from '@/app/routes'
-import type { GitChange, GitReport, GitRepoReport, TodoItem } from '@/api/types'
+import type { GitChange, GitReport, GitRepoReport, SubagentRow, TodoItem } from '@/api/types'
 import { describeError } from '@/live/finalize'
-import { useGitStatus, useHealth, useSessions, useSessionTodos } from '@/state/query'
+import { useRunActions } from '@/state/actions'
+import {
+  queryKeys,
+  useGitStatus,
+  useHealth,
+  useSessions,
+  useSessionTodos,
+  useSubagents,
+} from '@/state/query'
 import { Badge, Box } from '@/ui'
 
 /**
- * 右栏：**三块读数**，按「影响我现在做什么」排序（2026-11 操作者要求）。
+ * 右栏：**四块读数**，按「影响我现在做什么」排序（2026-11 操作者要求）。
  *
  * | 块 | 回答的问题 | 数据源 |
  * |---|---|---|
  * | **待办** | 这次任务还剩哪几步？ | `GET /api/sessions/:id/todos`（`todo_write` 的落库副本） |
+ * | **子代理** | 我派出去的活跑得怎样了？ | `GET /api/sessions/:id/subagents`（服务端算的状态与结论） |
  * | **Git** | 我的工作区现在有未提交改动吗？ | `GET /api/sessions/:id/git`（`git status --porcelain=v2`） |
  * | **运行** | 服务还健康吗？跑着几个任务？ | `/api/health` + `/api/sessions` |
  *
+ * ## 为什么子代理紧跟在待办之后
+ *
+ * 两者都是「这件事的进度面」：待办是模型自己写下的计划，子代理是它真的分出去的活。
+ * 用户抬头看右栏时问的第一句话是「还要多久」——而分出去的那几条（可能并行跑着）
+ * 恰恰不在对话流里（它们有自己的会话），只能靠这块读数看见。
+ *
  * ## 为什么是这个顺序
  *
- * 前两块是**这次任务的工作面**——它们随任务变化，是用户一分钟内会看很多次的东西；
- * 最后一块是**机器面**（内存 / 运行时长 / 库体积 / MCP / 构建号），几分钟才需要瞄一眼。
- * 旧实现把「机器面」放在最上面（三张指标卡），于是每次抬头第一眼看到的都是
- * 「内存 110 MB」——一个从不变化、也不影响任何决策的数字。
+ * 待办与子代理是**这次任务的工作面**——它们随任务变化，是用户一分钟内会看很多次的东西；
+ * Git 是**工作区面**；最后一块是**机器面**（内存 / 运行时长 / 库体积 / MCP / 构建号），
+ * 几分钟才需要瞄一眼。旧实现把「机器面」放在最上面（三张指标卡），于是每次抬头第一眼
+ * 看到的都是「内存 110 MB」——一个从不变化、也不影响任何决策的数字。
  *
  * ## 三条贯穿全块的纪律
  *
@@ -28,7 +44,7 @@ import { Badge, Box } from '@/ui'
  *    （0 的含义是「确实没有」，与「不知道」正相反）。
  * 2. **事实与故障分开**：「这个目录不是 git 仓库」是事实（`repo:false`）；
  *    「git 超时」是故障（`ok:false`）。两者在界面上必须是两句话。
- * 3. **不新开协议**：四块全部复用既有端点，前端只做投影。
+ * 3. **不新开协议**：全部复用既有端点，前端只做投影。
  */
 export function Panels({ sessionId }: { sessionId: string | null }) {
   const { data: sessions } = useSessions()
@@ -52,12 +68,23 @@ export function Panels({ sessionId }: { sessionId: string | null }) {
   const sessionExists = Boolean(sessionId && session)
   const sessionMissing = Boolean(sessionId && sessionsLoaded && !session)
   const running = useMemo(
-    () => (sessions ?? []).filter((s) => s.active_run && s.active_run.status === 'running'),
+    () =>
+      (sessions ?? []).filter(
+        // 子代理会话在跑时不进这份清单：它已经有专门的「子代理」块（那里能看状态、能停、
+        // 能点开），在这里再列一次会让用户看到一个「自己没建过的会话」，
+        // 而侧栏已经把它过滤掉了——两处口径必须一致。
+        (s) => s.active_run && s.active_run.status === 'running' && !s.parent_session_id,
+      ),
     [sessions],
   )
   return (
     <aside className="f-panels" aria-label="状态">
       <TodoBlock sessionId={sessionId} sessionExists={sessionExists} sessionMissing={sessionMissing} />
+      <SubagentBlock
+        sessionId={sessionId}
+        sessionExists={sessionExists}
+        sessionMissing={sessionMissing}
+      />
       <GitBlock sessionId={sessionId} cwd={session?.cwd ?? null} sessionMissing={sessionMissing} />
       <RuntimeBlock sessionId={sessionId} running={running} />
     </aside>
@@ -189,6 +216,201 @@ function TodoRow({ item }: { item: TodoItem }) {
         {mark}
       </span>
       <span className="f-todos__text">{item.content}</span>
+    </li>
+  )
+}
+
+/**
+ * 「子代理」块：本会话派出去的子代理（`dispatch_subagent` 派发的那些）。
+ *
+ * ## 为什么它必须存在
+ *
+ * 子代理跑在**独立会话**里，那个会话不进侧栏（侧栏只列顶层会话）。也就是说：派出去之后，
+ * 用户在主视图里看不到它的任何进展——除非这里有一块读数。这不是「锦上添花」的附加面板，
+ * 它是这个功能在界面上的**唯一可见面**。
+ *
+ * ## 三种形态分开说（不得合并）
+ *
+ * - 没派过 → 一句话说明「什么会出现在这里」；
+ * - 在跑 → 标题 + 状态 + 相位 + 「停止」（停止是真动作：`POST /api/runs/:id/cancel`）；
+ * - 跑完 → 标题 + 状态 + 结论；结论**默认折叠**（一次子任务能带出几万字，
+ *   展开渲染会把整块右栏推走）。
+ *
+ * ## 状态与结论都来自服务端
+ *
+ * `status` / `summary` / `active` 全部是 `GET /api/sessions/:id/subagents` 的读数。
+ * 前端不自己数、不自己推：两份判据会在「界面说在跑、库里已结束」时分叉，而两边都不报错。
+ */
+function SubagentBlock({
+  sessionId,
+  sessionExists,
+  sessionMissing,
+}: {
+  sessionId: string | null
+  sessionExists: boolean
+  sessionMissing: boolean
+}) {
+  const { data, error } = useSubagents(sessionExists ? sessionId : null)
+  const { cancel } = useRunActions()
+  const qc = useQueryClient()
+  const [stopping, setStopping] = useState<string | null>(null)
+  const [actErr, setActErr] = useState<string | null>(null)
+  const rows = data?.subagents ?? []
+  const active = data?.active ?? 0
+  // 坏形状（老后端 / 代理返回空对象）时降级成 0 而不是崩：`limits` 是**附加说明**，
+  // 它缺失不该让整块右栏白掉（`data?.limits.x` 在 `limits` 缺失时会抛 TypeError）。
+  const maxConcurrent = data?.limits?.max_concurrent ?? 0
+
+  return (
+    <Box
+      tone="flat"
+      title={
+        <span className="f-panels__title">
+          子代理
+          {active > 0 ? <span className="f-panels__title-meta">{active} 在跑</span> : null}
+        </span>
+      }
+    >
+      {!sessionId ? (
+        <p className="f-panels__hint">没有打开的会话</p>
+      ) : sessionMissing ? (
+        // 与另外两块同一句话、同一判据：右栏三处各说各的会自相矛盾。
+        <p className="f-panels__hint">会话不存在（可能已被删除）</p>
+      ) : error ? (
+        // 原因按错误类型说（404 说会话不存在、transport 说连不上），不写死一句「读取失败」。
+        <p className="f-panels__err">{describeError(error)}</p>
+      ) : !data ? (
+        <p className="f-panels__hint">读取中…</p>
+      ) : rows.length === 0 ? (
+        <p className="f-panels__hint">
+          还没派过子代理。模型把一件自包含的活分出去时，它的进度和结论会出现在这里
+          {maxConcurrent > 0 ? `（同时最多 ${maxConcurrent} 个）` : ''}。
+        </p>
+      ) : (
+        <>
+          <ul className="f-subagents">
+            {rows.map((s) => (
+              <SubagentRowView
+                key={s.session_id}
+                row={s}
+                active={s.session_id === sessionId}
+                stopping={stopping === s.run_id}
+                onOpen={() => navigate({ view: 'thread', sessionId: s.session_id })}
+                onStop={() => {
+                  if (!s.run_id) return
+                  setActErr(null)
+                  setStopping(s.run_id)
+                  void cancel(s.run_id)
+                    // 停止成功**立刻按权威重拉**：轮询窗口是 4 秒，靠它等会把「点了停止却
+                    // 还在转圈」呈现给用户。这里不自己把状态改成「已取消」——那是在客户端
+                    // 编一条服务端事实（`.coder/rules/服务器权威.md`）。
+                    .then(() =>
+                      sessionId
+                        ? qc.invalidateQueries({ queryKey: queryKeys.subagents(sessionId) })
+                        : undefined,
+                    )
+                    .catch((e: unknown) => setActErr(describeError(e)))
+                    .finally(() => setStopping(null))
+                }}
+              />
+            ))}
+          </ul>
+          {actErr ? <p className="f-panels__err">{actErr}</p> : null}
+        </>
+      )}
+    </Box>
+  )
+}
+
+/**
+ * 一个子代理：状态徽标 + 标题 + 操作 + 结论（折叠）。
+ *
+ * 状态文案用**词**而不是只有颜色：色盲用户分不出「运行中」与「完成」，
+ * 而这两者恰好是「要不要等它」的判据。`aria-label` 同时带上状态词。
+ */
+function SubagentRowView({
+  row,
+  active,
+  stopping,
+  onOpen,
+  onStop,
+}: {
+  row: SubagentRow
+  /** 当前打开的就是这个子代理会话（用 `aria-current` 标出来）。 */
+  active: boolean
+  stopping: boolean
+  onOpen: () => void
+  onStop: () => void
+}) {
+  const status = row.status ?? null
+  const running = status === 'pending' || status === 'running'
+  const tone = running ? 'warn' : status === 'done' ? 'ok' : status === 'cancelled' ? 'dim' : 'err'
+  const label =
+    status === 'pending'
+      ? '排队中'
+      : status === 'running'
+        ? '运行中'
+        : status === 'done'
+          ? '完成'
+          : status === 'cancelled'
+            ? '已取消'
+            : status === 'interrupted'
+              ? '已中断'
+              : status === null
+                ? '未开始'
+                : '失败'
+  // 相位只在运行中有意义（`thinking` / `tool` / `retrying`）：跑完之后读它没有信息量。
+  const phase =
+    running && row.phase
+      ? row.phase === 'tool'
+        ? '工具'
+        : row.phase === 'retrying'
+          ? '重试中'
+          : '思考'
+      : null
+  return (
+    <li className="f-subagents__item" aria-current={active ? 'true' : undefined}>
+      <div className="f-subagents__head">
+        <Badge tone={tone}>{label}</Badge>
+        <button
+          type="button"
+          className="f-subagents__title"
+          title="打开这个子代理的会话（看它的完整过程）"
+          onClick={onOpen}
+        >
+          {row.title || row.session_id.slice(0, 8)}
+        </button>
+      </div>
+      <div className="f-subagents__meta">
+        {phase ? <span className="f-panels__dim">当前：{phase}</span> : null}
+        {running && row.run_id ? (
+          <button
+            type="button"
+            className="f-subagents__act"
+            disabled={stopping}
+            onClick={onStop}
+            title="停止这个子代理（它自己的会话仍在，可打开查看）"
+          >
+            {stopping ? '停止中…' : '停止'}
+          </button>
+        ) : null}
+      </div>
+      {/*
+        运行中优先：**即使载荷里带了正文也不把它当结论展示**。
+        服务端在运行中对 `summary` 一律返回 null（那是过程稿），但界面不能只靠这一条——
+        后果是把半成品当结论给用户看（用户会以为它做完了）。判据在渲染处再判一次，
+        代价是一次 `running` 判断，收益是这条谎话不可能成立。
+      */}
+      {running ? (
+        <p className="f-panels__dim">还在跑，跑完会有结论（也可以先结束本轮，它会回注一条消息）。</p>
+      ) : row.summary ? (
+        <details className="f-subagents__summary">
+          <summary>结论</summary>
+          {/* 与 `CheckpointCard` 同一取向：结论正文按纯文本展示，不做 Markdown——
+              子代理的结论里常含代码块与路径，转 Markdown 会把缩进吃掉。 */}
+          <pre>{row.summary}</pre>
+        </details>
+      ) : null}
     </li>
   )
 }

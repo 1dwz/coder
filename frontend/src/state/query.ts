@@ -69,6 +69,13 @@ export const queryKeys = {
   /** 会话当前目标（`/goal` 目标条）——按会话分桶。 */
   goal: (sid: string) => ['goal', sid] as const,
   /**
+   * 会话派出的子代理（右栏「子代理」块）——按会话分桶。
+   *
+   * 只按会话分：子代理是「这个会话派出去的」这一条归属关系的内容，
+   * 与当前打开哪个子代理会话无关（切到子会话时父会话那份仍然有效）。
+   */
+  subagents: (sid: string) => ['subagents', sid] as const,
+  /**
    * 文件预览窗口（结论卡 `files` 的 `path:line` 点开）。
    *
    * key 带齐 (会话, 路径, 行)：同一目标反复点开共用一份缓存，换目标自然换 key；
@@ -380,6 +387,27 @@ export function useSessionTodos(sessionId: string | null) {
     enabled: Boolean(sessionId),
     staleTime: 2_000,
     refetchInterval: sessionId ? 5_000 : false,
+    retry: 0,
+  })
+}
+
+/**
+ * 会话派出的子代理（右栏「子代理」块）。
+ *
+ * 轮询 4s：子代理的状态变化**不会**给父会话发事件（它跑在自己的会话里，父会话的 SSE
+ * 只覆盖父 run）。所以这条读数只能靠轮询——把它做成事件需要一条「跨会话」的广播，
+ * 而那个广播的订阅方只有右栏一处，代价远大于一次 4 秒的小查询。
+ *
+ * 无子代理时也照常轮询：**离线渲染是错的**（用户刚派出的那一个必须尽快出现），
+ * 而子代理是低频动作，空转的代价是一个空的单行结果。
+ */
+export function useSubagents(sessionId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.subagents(sessionId ?? ''),
+    queryFn: ({ signal }) => api.sessionSubagents(sessionId!, signal),
+    enabled: Boolean(sessionId),
+    staleTime: 1_500,
+    refetchInterval: sessionId ? 4_000 : false,
     retry: 0,
   })
 }

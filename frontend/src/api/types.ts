@@ -34,6 +34,45 @@ export type SessionRow = {
   active_run?: ActiveRunBrief | null
   /** 队列里待执行的条数 */
   queued?: number
+  /**
+   * 派发者会话 id（`sessions.parent_session_id`）。缺席 = 顶层会话。
+   *
+   * 后端口径：**子代理会话也在列表里**（否则点开它时 cwd / 存在性读数会退化成
+   * 「会话不存在」）。侧栏据此把它们过滤出「顶层项」，缩进/过滤是呈现决定。
+   */
+  parent_session_id?: string | null
+}
+
+/**
+ * 一个子代理（`GET /api/sessions/:id/subagents` 的一行）。
+ *
+ * 字段**全部由服务端算**：`status` 取 `runs.status`、`title` 取 `sessions.title`、
+ * `summary` 取子会话最后一条 assistant 正文。前端不得自己推状态——两份判据会在
+ * 「界面说在跑、库里已结束」这类分叉上互相矛盾，而且两边都返回成功。
+ */
+export type SubagentRow = {
+  session_id: string
+  title: string
+  created_at: string
+  updated_at: string
+  /** 子代理最新一条 run 的 id（还没建出来时为 null） */
+  run_id?: string | null
+  /** `pending` / `running` / `done` / `error` / `cancelled` / `interrupted`；null = 还没建 run */
+  status?: string | null
+  /** 运行相位（`thinking` / `tool` / `retrying`），仅运行中有意义 */
+  phase?: string | null
+  /**
+   * 结论正文：**只有终态才给**。还在跑时服务端返回 null——那条「最后一条 assistant
+   * 正文」是过程稿，把它当结论展示会让人读到一个半成品。
+   */
+  summary?: string | null
+}
+
+export type SubagentsResponse = {
+  subagents: SubagentRow[]
+  /** 正在跑（pending/running）的条数（服务端算，不是前端 filter 的长度） */
+  active: number
+  limits: { max_concurrent: number; max_depth: number }
 }
 
 // ---- 会话目标（`/goal`） ----

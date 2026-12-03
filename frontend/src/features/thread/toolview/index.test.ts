@@ -52,6 +52,47 @@ describe('注册表：内置工具都有专属展示器', () => {
     expect(present('Read_File', { path: 'x/y.ts' }, undefined).verb).toBe('调用')
   })
 
+  it('子代理两个工具：三态分明（还在跑 / 已交付过 / 失败）', () => {
+    // 「还在跑」如果被画成失败，用户会去重试一个正在正常推进的子代理；
+    // 「已交付过」如果被画成一次新的交付，模型会把同一份结论当两件事。
+    const dispatched = present(
+      'dispatch_subagent',
+      { task: '核对构建脚本', title: '核对脚本' },
+      JSON.stringify({
+        ok: true,
+        output: '已派发',
+        subagent: { session_id: 'abcdef123456', run_id: 'r2', title: '核对脚本', status: 'pending' },
+      }),
+    )
+    expect(dispatched.verb).toBe('派子代理')
+    expect(dispatched.target).toBe('核对脚本')
+    // 子会话 id 必须在折叠行上可见：它是 `wait_subagent` 的唯一入参
+    expect(dispatched.stats[0]?.text).toContain('子会话')
+
+    const waiting = present(
+      'wait_subagent',
+      { subagent: 'abc' },
+      JSON.stringify({ ok: true, running: true, output: '还在跑' }),
+    )
+    expect(waiting.state?.label).toBe('还在跑')
+    expect(waiting.state?.tone).toBe('run')
+
+    const already = present(
+      'wait_subagent',
+      { subagent: 'abc' },
+      JSON.stringify({ ok: true, already_delivered: true, output: '已交付过' }),
+    )
+    expect(already.state?.label).toBe('已交付过')
+
+    const failed = present(
+      'wait_subagent',
+      { subagent: 'abc' },
+      JSON.stringify({ ok: false, error: '子代理失败', subagent: { status: 'error' } }),
+    )
+    expect(failed.state?.label).toBe('失败')
+    expect(failed.state?.tone).toBe('fail')
+  })
+
   it('外部工具名**不**被归一（双下划线会被拆坏）', () => {
     expect(splitExternalName('mcp__github__search_code')).toEqual({ source: 'github', tool: 'search_code' })
     const v = present('mcp__github__search_code', { q: 'x' }, JSON.stringify({ ok: true, output: 'hit' }))

@@ -1,0 +1,226 @@
+//! 子代理的持久层读数：子会话、并发计数、结论摘要、**交付认领**。
+//!
+//! # 为什么子代理需要独立的持久层方法
+//!
+//! 子代理不是新的一类实体：它就是**一个普通会话**（`sessions.parent_session_id` 回指派发者）
+//! 加它自己的 run。所以这里没有任何新表，全部是在既有两张表上做**服务端侧**的投影——
+//! 状态、并发数、结论都从库里算（`.coder/rules/服务器权威.md`：服务端持有事实，
+//! 客户端只读可重拉覆盖的视图）。
+//!
+//! `team_id` 保持 `NULL`：它属于已删除的团队编排功能，复用会把两件事混成一个标记。
+//!
+//! # 交付认领（exactly-once）
+//!
+//! 子代理结束后的结论有两个出口（工具 `wait_subagent` 直接读 / 终态回注成一条消息），
+//! 与后台任务同一形态，**只能交付一次**。裁定点住在库里而不是内存：
+//! 本仓每次部署都会重启进程，内存标记一重启就清零，症状是同一份结果在历史里出现两遍。
+//! 实现是 `settings` 表上的一次原子 `INSERT OR IGNORE`（主键冲突 = 已被别人认领），
+//! 见 [`Db::claim_subagent_delivery`]。
+
+use super::*;
+
+impl Db {
+    /// 建一个**子代理会话**：`parent_session_id` 回指派发者。
+    ///
+    /// `cwd` 由调用方从父会话取（子代理与父代理在**同一个工作区**里干活——允许模型
+    /// 指定别的目录等于给它一个越出授权的写入面）。
+    pub fn create_subagent_session(
+        &self,
+        parent_id: &str,
+        cwd: &str,
+        title: &str,
+    ) -> anyhow::Result<Session> {
+        let id = make_session_id(cwd);
+        let title = if title.trim().is_empty() {
+            crate::paths::cwd_basename(cwd).to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let ts = crate::clock::now_rfc3339();
+        self.lock()?.execute(
+            "INSERT INTO sessions(id, cwd, title, created_at, updated_at, parent_session_id)
+             VALUES(?1,?2,?3,?4,?4,?5)",
+            rusqlite::params![id, cwd, title, ts, parent_id],
+        )?;
+        Ok(Session {
+            id,
+            cwd: cwd.into(),
+            title,
+            created_at: ts.clone(),
+            updated_at: ts,
+            parent_session_id: Some(parent_id.to_string()),
+            // 已删除的团队编排标记：不得复用（见模块文档）。
+            team_id: None,
+        })
+    }
+
+    /// 某会话派出的子代理（按创建时间升序），带各自**最新一条 run** 的摘要。
+    ///
+    /// 排序取升序：子代理是「派发顺序」的时间线，用户读的是「第一个派出去的现在怎样」，
+    /// 与侧栏会话列表的「最近有人说话在上」是两种语义。
+    pub fn subagent_children(
+        &self,
+        parent_id: &str,
+    ) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {cols},
+                    r.id, r.status, r.phase
+             FROM sessions s
+             LEFT JOIN runs r ON r.id = (
+                 SELECT id FROM runs WHERE session_id = s.id
+                 ORDER BY created_at DESC, id DESC LIMIT 1
+             )
+             WHERE s.parent_session_id = ?1
+             ORDER BY s.created_at ASC, s.id ASC",
+            cols = prefixed_session_columns("s")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([parent_id], |r| {
+            let s = row_to_session(r)?;
+            let brief = match r.get::<_, Option<String>>(SESSION_ARITY)? {
+                Some(id) => Some(RunBrief {
+                    id,
+                    status: r.get(SESSION_ARITY + 1)?,
+                    phase: r.get(SESSION_ARITY + 2)?,
+                    // 与侧栏列表同一口径：挂起中的提问由路由层按进程内注册表补齐。
+                    pending_ask: false,
+                    pending_ask_text: None,
+                }),
+                None => None,
+            };
+            Ok((s, brief))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 某会话名下**此刻还在跑**的子代理 run 数（并发闸门的唯一判据）。
+    ///
+    /// 用 JOIN 而不是先拉子会话再逐个查 run：后者是 N+1，而这个判据在每次派发前都要跑一次。
+    pub fn count_active_children(&self, parent_id: &str) -> anyhow::Result<i64> {
+        let conn = self.lock()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions s
+               JOIN runs r ON r.session_id = s.id
+             WHERE s.parent_session_id = ?1 AND r.status IN ('pending','running')",
+            [parent_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// 认领一个子代理 run 的交付权：返回 `true` 表示**本次**调用赢得交付。
+    ///
+    /// 实现是 `settings` 上的一次 `INSERT OR IGNORE`（主键 `key` 即判据）：
+    /// 并发/跨进程的两条交付路径里只有一条能把行插进去，另一条必然返回 `false`。
+    /// 不用「先查再写」——那中间有窗口，而窗口内的重复交付在界面上是**两条一模一样的
+    /// 结果消息**，用户无从判断哪条是真的。
+    ///
+    /// `by` 只用于排查（`tool` = `wait_subagent` 已交付，`inject` = 已回注成消息）。
+    pub fn claim_subagent_delivery(&self, child_run_id: &str, by: &str) -> anyhow::Result<bool> {
+        let key = format!("{SUBAGENT_DELIVERY_KEY_PREFIX}{child_run_id}");
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES(?1, ?2)",
+            rusqlite::params![key, by],
+        )?;
+        Ok(conn.changes() == 1)
+    }
+
+    /// 子代理某次工具调用的结果原文（按 `tool_name` 取**最后一条**），没有则 `None`。
+    ///
+    /// 为什么不在这里写死工具名：`db` 是基础层，**不得依赖领域层**（`archEdges.test.mjs`
+    /// 的红线）。工具名是业务契约，由调用方（`crate::subagent`）传入——它才认识
+    /// `crate::finish::TOOL_NAME`。
+    ///
+    /// 为什么必须单独读结论卡（2026-12 真实任务实测）：子代理常常**只调 `finish_task` 交付**、
+    /// 不写 assistant 正文，于是父代理通过 [`Db::subagent_summary`] 拿到的结论是空的——
+    /// 那份真实交付物（结论卡里的 `blocks`）明明在库里，却没人搬过去，父代理只能自己再
+    /// 核对一遍产物（实测它就那么做了，并如实写进了 `note` 块）。
+    ///
+    /// 只取**最后一条**：同一会话可能被复用（用户点进去接着说一句），早期那张卡是历史。
+    pub fn last_tool_result(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT tool_result FROM messages
+              WHERE session_id = ?1 AND role = 'tool' AND tool_name = ?2
+                AND tool_result IS NOT NULL AND superseded_by IS NULL
+              ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(rusqlite::params![session_id, tool_name], |r| {
+            r.get::<_, String>(0)
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// 子代理的**结论正文**：它最后一次落库的 assistant 正文（不看被压缩取代的行）。
+    ///
+    /// 为什么取「最后一条 assistant 正文」而不是拼全部：交付要回答的是「这个子代理做完
+    /// 之后说了什么」，而模型通常把结论写在这一条里。取整段历史会把中间过程一并塞进
+    /// 父会话的上下文，实测一次 20 轮子任务能带出三万字符。
+    ///
+    /// 结论卡（`finish_task` 的 tool_result）不在这里读：它已经在子会话的历史里，
+    /// 父会话拿到的是「它说了什么 + 去哪看全文」，不重复搬一份结构化载荷。
+    pub fn subagent_summary(&self, child_session_id: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT content FROM messages
+              WHERE session_id = ?1 AND role = 'assistant'
+                AND superseded_by IS NULL
+                AND content IS NOT NULL AND trim(content) <> ''
+              ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map([child_session_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// 子代理交付标记的回收（**只给测试**的自带锁入口）。
+    ///
+    /// 生产维护轮必须用 [`prune_subagent_delivery_on`]：`Db::maintain_storage` 已持有连接，
+    /// 而 `Db` 的锁是 `std::sync::Mutex`（不可重入）——在里面再 `self.lock()` 会死锁。
+    #[cfg(test)]
+    pub fn prune_subagent_delivery(&self, keep_secs: i64) -> anyhow::Result<usize> {
+        let conn = self.lock()?;
+        prune_subagent_delivery_on(&conn, keep_secs)
+    }
+}
+
+/// 子代理交付标记的回收：`settings` 不得随运行时间无界增长。
+///
+/// `_on` 变体：**维护轮已经持有连接**（`Db::maintain_storage` 的锁是 `std::sync::Mutex`，
+/// 不可重入），在里面再调 `Db::prune_subagent_delivery` 会**死锁**——不是报错，是整个
+/// 进程的每一次 DB 访问永久卡住。这一族的每个 prune 都有 `_on` 版本，理由相同。
+///
+/// 判据（两段，缺一即漏）：
+/// ① 标记指向的 run **已不存在** → 删（会话/任务被删干净了，没人会再交付）；
+/// ② run 已终态且 `finished_at` 早于 `keep_secs` → 删。
+///
+/// 为什么留着不立即删：交付标记是**唯一**的 exactly-once 判据，删早了第二次交付
+/// 就会成功（同一条结论在历史里出现两遍）。保留窗口只需覆盖「最后一次可能的重放」，
+/// 而重放只发生在进程重启后的恢复路径上，24h（`MAINTENANCE_KEEP_SECS`）足够宽。
+pub(crate) fn prune_subagent_delivery_on(
+    conn: &Connection,
+    keep_secs: i64,
+) -> anyhow::Result<usize> {
+    let prefix = SUBAGENT_DELIVERY_KEY_PREFIX;
+    // 保留窗口的截止时刻必须与 `runs.finished_at` **同格式同精度**再比较：
+    // 落库值全是 `clock` 的本地偏移 RFC3339，所以这里也走同一个模块生成，
+    // 而不是自己拼一份（格式一旦分叉，字符串比较即时间比较的前提就失效——
+    // 症状是「清理要么永不动手，要么一次清空」）。
+    let cutoff_text = crate::clock::now_rfc3339_before_secs(keep_secs.max(0) as u64);
+    let n = conn.execute(
+        "DELETE FROM settings
+          WHERE substr(key, 1, length(?1)) = ?1
+            AND NOT EXISTS (
+                SELECT 1 FROM runs r
+                 WHERE r.id = substr(key, length(?1) + 1)
+                   AND (r.finished_at IS NULL OR r.finished_at >= ?2)
+            )",
+        rusqlite::params![prefix, cutoff_text],
+    )?;
+    Ok(n)
+}

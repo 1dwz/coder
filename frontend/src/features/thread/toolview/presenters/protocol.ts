@@ -135,3 +135,102 @@ export function mcpReconnectView(args: unknown, result: string | undefined): Too
   }
 }
 
+/** 子代理返回体里的 `subagent` 子对象（坏形状给 null，退化成纯文本）。 */
+function subagentOf(raw: Record<string, unknown> | null): Record<string, unknown> | null {
+  const sub = raw?.subagent
+  if (!sub || typeof sub !== 'object' || Array.isArray(sub)) return null
+  return sub as Record<string, unknown>
+}
+
+/** run / 会话 id 的短形态（折叠行只有一格宽，完整 id 在展开体里）。 */
+function shortId(v: unknown): string {
+  return typeof v === 'string' && v.length > 10 ? `${v.slice(0, 6)}…` : typeof v === 'string' ? v : ''
+}
+
+/**
+ * 派发子代理（`dispatch_subagent`）。
+ *
+ * 折叠行要说清三件事：**派了什么**（标题）、**派给谁**（子会话短 id）、**成没成**（胶囊）。
+ * 子会话 id 是后面 `wait_subagent` 的唯一入参，所以它必须在折叠行上可见——
+ * 只放在展开体里，模型/用户要展开一次才能抄。
+ */
+export function dispatchSubagentView(args: unknown, result: string | undefined): ToolView {
+  const a = argsOf(args)
+  const env = parseEnvelope(result)
+  const sub = subagentOf(env.raw)
+  const title = typeof sub?.title === 'string' ? sub.title : ''
+  const task = strArg(a, 'task') ?? ''
+  const firstTaskLine = task.split('\n').find((l) => l.trim()) ?? ''
+  const target = title || firstTaskLine.slice(0, 60) || '（未给出任务）'
+  const child = shortId(sub?.session_id)
+  const text = bodyText(env)
+  return {
+    glyph: '⇢',
+    verb: '派子代理',
+    target,
+    role: 'row',
+    stats: [{ text: child ? `子会话 ${child}` : '' }, { text: '' }],
+    state: env.ok ? { label: '已派发', tone: 'ok' } : { label: '派发失败', tone: 'fail' },
+    sev: env.ok ? 0 : 3,
+    body: { kind: 'text', text },
+  }
+}
+
+/**
+ * 等子代理（`wait_subagent`）。
+ *
+ * 三态**不得合并**（它们对用户的含义完全不同）：
+ * - `running: true` → 「还在跑」，这是**进展读数**而不是失败（超时即返回它）；
+ * - `already_delivered` → 「已交付过」，结论在回注的那条消息里，不再重复给；
+ * - 其余 → 正常交付（带结论正文）。
+ */
+export function waitSubagentView(args: unknown, result: string | undefined): ToolView {
+  const a = argsOf(args)
+  const env = parseEnvelope(result)
+  const raw = env.raw ?? {}
+  const sub = subagentOf(raw)
+  const status = typeof sub?.status === 'string' ? sub.status : ''
+  const running = raw.running === true
+  const already = raw.already_delivered === true
+  const text = bodyText(env)
+  const state = running
+    ? { label: '还在跑', tone: 'run' as const }
+    : already
+      ? { label: '已交付过', tone: 'ok' as const }
+      : env.ok
+        ? { label: '已交付', tone: 'ok' as const }
+        : { label: '失败', tone: 'fail' as const }
+  return {
+    glyph: '⌛',
+    verb: '等子代理',
+    target: strArg(a, 'subagent') ?? '（未指定）',
+    role: 'row',
+    // 两格：状态词在前、结论行数在后（与其它行的读数列同形；空位也要占位）
+    stats: [
+      { text: status ? statusWord(status) : '' },
+      { text: text ? `${text.split('\n').length} 行` : '' },
+    ],
+    state,
+    sev: env.ok ? 0 : 3,
+    body: { kind: 'text', text },
+  }
+}
+
+/** `runs.status` → 人读词（与右栏「子代理」块的用词保持一致）。 */
+function statusWord(status: string): string {
+  switch (status) {
+    case 'pending':
+      return '排队中'
+    case 'running':
+      return '运行中'
+    case 'done':
+      return '完成'
+    case 'cancelled':
+      return '已取消'
+    case 'interrupted':
+      return '已中断'
+    default:
+      return '失败'
+  }
+}
+

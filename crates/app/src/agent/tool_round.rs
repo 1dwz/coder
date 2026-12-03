@@ -32,7 +32,13 @@ pub(super) async fn execute_tool_round(
     // 与 `with_cancel` 同属带外上下文——两者都从 sink / 调用参数就地取，不额外查库。
     let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
         .with_cancel(sink.cancel_receiver())
-        .with_owner(session_id, sink.run_id());
+        .with_owner(session_id, sink.run_id())
+        // 子代理层级：本会话是不是子代理会话（`sessions.parent_session_id` 非空）。
+        // 每工具轮查一次（与下面的 `skill_scope` 同一数量级），不是每个工具调用一次。
+        // 判据住 `subagent::is_subagent_session`：下发侧（`tool_assembly`）与这里同源。
+        .with_subagent_depth(u8::from(crate::subagent::is_subagent_session(
+            &state.db, session_id,
+        )));
     // 技能作用域：与下发侧、上下文段**同一个判据**（`skills::resolve_scope`）。
     // 执行期必须再算一次而不是信任下发侧：`use_skill` 的名字由模型给出，
     // 而作用域可能在任务中途被用户改（设置页 `skills_dir`）。这里算出的集合既是「能读到的技能」
@@ -227,6 +233,15 @@ pub(super) async fn execute_tool_round(
                     )
                     .unwrap_or_default()),
                     Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, cwd, &args).await),
+                    // 子代理：派发是**同步**的（建会话 + 建 run + spawn_run 立刻返回），
+                    // 等待是本模块唯一会长时间挂起的内置工具之外的第二处（有界，见
+                    // `subagent::WAIT_DEFAULT_SECS`），由外层 `select!` 保证取消可取。
+                    Some(name) if name == crate::subagent::DISPATCH_TOOL => Ok(
+                        crate::subagent::dispatch(state, session_id, call_ctx.subagent_depth, &args),
+                    ),
+                    Some(name) if name == crate::subagent::WAIT_TOOL => {
+                        Ok(crate::subagent::wait(state, session_id, &args).await)
+                    }
                     Some(name) if name == crate::todo::TOOL_NAME => {
                         // 校验 + **落一份到 `session_todos`**（右栏「待办」块的数据源）。
                         // 为什么不在读侧去捞 messages：压缩会把较早的工具行藏起来，

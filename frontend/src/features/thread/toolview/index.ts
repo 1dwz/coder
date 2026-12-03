@@ -28,7 +28,14 @@
 
 import { genericView, externalView, splitExternalName } from '@/features/thread/toolview/presenters/external'
 import { editFileView, listDirView, readFileView, writeFileView } from '@/features/thread/toolview/presenters/fs'
-import { mcpReconnectView, todoView, useCommandView, useSkillView } from '@/features/thread/toolview/presenters/protocol'
+import {
+  dispatchSubagentView,
+  mcpReconnectView,
+  todoView,
+  useCommandView,
+  useSkillView,
+  waitSubagentView,
+} from '@/features/thread/toolview/presenters/protocol'
 import { commandView } from '@/features/thread/toolview/presenters/shell'
 import { searchView } from '@/features/thread/toolview/presenters/search'
 import { parseEnvelope } from '@/features/thread/toolview/types'
@@ -61,6 +68,8 @@ export const PRESENTERS: Record<string, Presenter> = {
   use_skill: useSkillView,
   use_command: useCommandView,
   mcp_reconnect: mcpReconnectView,
+  dispatch_subagent: dispatchSubagentView,
+  wait_subagent: waitSubagentView,
 
 }
 

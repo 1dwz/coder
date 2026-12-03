@@ -3524,3 +3524,31 @@ async fn 清除目标的提示落进会话() {
     assert_eq!(body["replay"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 会话 DTO 必须带出**派发者**（`parent_session_id`），否则前端无法把子代理会话从侧栏
+/// 与「运行」清单里区分出来——症状是用户看到一个自己没建过的会话（2026-12 实测：
+/// 列表与单会话两处 DTO 各手写一份 `json!`，子代理那次两处都漏了这个字段）。
+///
+/// 反向对照：删掉 `session_dto` 里的 `parent_session_id` → 本用例红。
+#[test]
+fn 会话dto带出派发者以便前端过滤子代理会话() {
+    let s = crate::db::Session {
+        id: "s1".into(),
+        cwd: "C:/w".into(),
+        title: "t".into(),
+        created_at: "2026-01-01T00:00:00+08:00".into(),
+        updated_at: "2026-01-01T00:00:00+08:00".into(),
+        parent_session_id: Some("parent-1".into()),
+        team_id: None,
+    };
+    let dto = super::sessions::session_dto(&s, true, None);
+    assert_eq!(dto["parent_session_id"], "parent-1");
+    // 顶层会话：字段必须**存在且为 null**，不是缺席——缺席让前端分不清「旧后端」与
+    // 「这是个顶层会话」，而两种情况该有的处理正相反。
+    let top = crate::db::Session {
+        parent_session_id: None,
+        ..s
+    };
+    let dto2 = super::sessions::session_dto(&top, true, None);
+    assert_eq!(dto2["parent_session_id"], serde_json::Value::Null);
+}

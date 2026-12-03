@@ -84,5 +84,23 @@ pub fn append_goal_defs(defs: &mut Vec<common::ToolDef>, enabled: bool) {
     }
 }
 
+/// 追加子代理工具（`dispatch_subagent` / `wait_subagent`）的定义。
+///
+/// 判据是「**本会话不是子代理会话**」——子代理不得再派（`subagent::MAX_DEPTH`）。
+/// 与 [`append_goal_defs`] 同一取向：不下发一个注定被拒的工具。区别只在判据来源：
+/// 目标的开关是用户设置，这里由会话归属（`sessions.parent_session_id`）决定，
+/// 调用方用 [`crate::subagent::can_dispatch`] 算出布尔值。
+pub fn append_subagent_defs(defs: &mut Vec<common::ToolDef>, allowed: bool) {
+    if !allowed {
+        return;
+    }
+    let has = |defs: &Vec<common::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
+    for d in crate::subagent::tool_defs() {
+        if !has(defs, &d.name) {
+            defs.push(d);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

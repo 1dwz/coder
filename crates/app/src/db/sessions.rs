@@ -329,13 +329,24 @@ impl Db {
 
     /// 删除会话（含级联清理）。
     ///
-    /// 级联顺序：run_inputs → run_queue → run_events → runs → messages → compactions → sessions。
+    /// 级联顺序：子代理会话 → run_inputs → run_queue → run_events → runs → messages →
+    /// compactions → sessions（唯一实现见 [`delete_session_rows`]）。
     ///
-    /// 级联的**唯一实现**是 [`delete_session_rows`]：各模块不得自己拼 DELETE（漏一张表，
-    /// 尤其不带外键的 `messages`，库只涨不缩且没有任何报错）。
+    /// **子代理会话随派发者一起删**：它们不进侧栏（`groupByWorkspace` 按
+    /// `parent_session_id` 过滤），用户没有单独的删除入口；父会话被删后它们会变成
+    /// 「既看不见也删不掉」的孤儿，库只涨不缩。深度上限是 1（子代理不能再派），
+    /// 所以一层就够——多一层递归只会掩盖「深度上限被改坏」这件事。
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        let children: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM sessions WHERE parent_session_id=?1")?;
+            let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for child in children {
+            delete_session_rows(&tx, &child)?;
+        }
         delete_session_rows(&tx, id)?;
         tx.commit()?;
         Ok(())
@@ -574,8 +585,17 @@ impl Db {
 
     /// 会话列表（含每个会话最新一条 run 的摘要），按 `updated_at` 倒序。
     ///
-    /// **只列用户可见会话**（`parent_session_id IS NULL`）。已移除的编排功能留下的成员子会话
-    /// 仍留在历史库中，但不能重新出现在侧栏；它们没有入口可访问。
+    /// **列的是「顶层会话 + 子代理会话」**，判据是 `parent_session_id IS NULL OR team_id IS NULL`：
+    /// - 顶层会话：`parent_session_id` 为 `NULL`，恒在；
+    /// - 子代理会话：`parent_session_id` 回指派发者、`team_id` 保持 `NULL`（见
+    ///   [`Db::create_subagent_session`]）。它们必须**能被读到**，否则点开子代理会话时
+    ///   其它读数（cwd / 存在性）会全部退化成「会话不存在」——把一条真会话说成不存在，
+    ///   是本仓最忌讳的那类谎话；
+    /// - 已删除的团队编排留下的成员子会话：`team_id` 非空 → 继续隐藏（那一版功能已整体移除，
+    ///   它们既没有入口也没有归属，重新露面只会让侧栏出现一堆无法解释的旧会话）。
+    ///
+    /// 前端侧栏按 `parent_session_id` 过滤成「只显示顶层」，缩进/过滤是**呈现**决定，
+    /// 后端不替它做取舍（`服务器权威.md`：服务端给事实，界面做投影）。
     ///
     /// `limit` 是**本次请求要多少条**（`GET /api/sessions` 的 `?limit=`）：
     /// 0 或超界都夹到 [`MAX_SESSION_LIST_ROWS`]，缺省由调用方传 [`DEFAULT_SESSION_LIST_ROWS`]。
@@ -595,7 +615,7 @@ impl Db {
                  SELECT id FROM runs WHERE session_id = s.id
                  ORDER BY created_at DESC, id DESC LIMIT 1
              )
-             WHERE s.parent_session_id IS NULL
+             WHERE s.parent_session_id IS NULL OR s.team_id IS NULL
              ORDER BY s.updated_at DESC
              LIMIT {limit}",
             cols = prefixed_session_columns("s")

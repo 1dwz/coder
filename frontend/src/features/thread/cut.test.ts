@@ -63,14 +63,17 @@ describe('cut：顺序与配对（I5）', () => {
     expect(rows[0]!.kind).toBe('tool')
   })
 
-  it('context / background_task 走 notice 而不是用户气泡', () => {
+  it('context / background_task / subagent_result 走 notice 而不是用户气泡', () => {
+    // 子代理交付是**宿主回注的结论**，不是用户说的话：混进 `user` 气泡会让用户以为
+    // 自己发过那段文字（与 `background_task` 同一取向）。
     seq = 1
     const rows = cut([
       msg({ role: 'user', content: 'ctx', kind: 'context' }),
       msg({ role: 'user', content: 'bg', kind: 'background_task' }),
+      msg({ role: 'user', content: '[子代理结束] 结论', kind: 'subagent_result' }),
       msg({ role: 'user', content: '正常' }),
     ])
-    expect(rows.map((r) => r.kind)).toEqual(['notice', 'notice', 'user'])
+    expect(rows.map((r) => r.kind)).toEqual(['notice', 'notice', 'notice', 'user'])
   })
 
   it('kind=input 走 inserted（运行中插入），不冒充普通提问', () => {

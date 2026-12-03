@@ -154,65 +154,69 @@ pub fn deliver(state: &SharedState, f: TaskFinish) {
     let Some(session_id) = f.session_id.clone() else {
         return;
     };
+    let text = render_finish_text(&f);
+    inject(
+        state,
+        &session_id,
+        BACKGROUND_TASK_MESSAGE_KIND,
+        &text,
+        &format!("后台任务 {}{}", f.id, owner_note(&f)),
+    );
+}
+
+/// 把一段**宿主生成的文本**投递进某个会话（回注的统一实现）。
+///
+/// 唯一的两个调用方：后台任务终态（[`deliver`]）与子代理终态（`crate::subagent`）。
+/// 抽成一份的理由是判据必须在**一处**——「有活跃 run 就并入、空闲就开新轮」这条
+/// 若是各写一份，任何一份漏了兜底（`Ok(None)` 退出、`Err` 队列满）都会让结论永久丢失，
+/// 而且两边看起来都「正常返回值」。
+///
+/// `kind` 是落库时的 `messages.kind`（`background_task` / `subagent_result`）：
+/// **不得**退化成 `input`——那会把系统回注陈述成「用户中途插入」。
+/// `what` 只用于日志（谁回注了什么）。
+pub(crate) fn inject(state: &SharedState, session_id: &str, kind: &str, text: &str, what: &str) {
     // 会话必须仍然存在：删会话是异步的（用户可能在任务跑的过程中删），
     // 此时投递失败必须**安静**——不报错给用户、不重建会话（spec FR-006）。
-    match state.db.get_session(&session_id) {
+    match state.db.get_session(session_id) {
         Ok(Some(_)) => {}
         Ok(None) => {
-            tracing::info!(
-                task = %f.id,
-                "后台任务已结束，但其会话已被删除，结果不再回注{}",
-                owner_note(&f)
-            );
+            tracing::info!(%what, "会话已被删除，回注的结论不再投递");
             return;
         }
         Err(e) => {
-            tracing::warn!(
-                err = %format!("{e:#}"),
-                "投递后台任务结果前查询会话失败{}",
-                owner_note(&f)
-            );
+            tracing::warn!(%what, "投递前查询会话失败: {e:#}");
             return;
         }
     }
-
-    let text = render_finish_text(&f);
     // 判据唯一：当前有没有活跃 run（有 → 并入；无 → 开新轮）。
-    if let Some(run_id) = state.runs.active_run_for_session(&session_id) {
-        // kind 传 `background_task`（不是 None）：None 会退化为 `input`，
-        // 前台就会把「系统回注的任务结果」陈述成「用户中途插入」——两回事。
-        match state
-            .runs
-            .request_input(&run_id, &text, None, Some(BACKGROUND_TASK_MESSAGE_KIND))
-        {
+    if let Some(run_id) = state.runs.active_run_for_session(session_id) {
+        // kind 必须显式传：`None` 会退化为 `input`，前台就会把「系统回注的结论」
+        // 陈述成「用户中途插入」——两回事。
+        match state.runs.request_input(&run_id, text, None, Some(kind)) {
             Ok(Some(_)) => {
-                tracing::info!(
-                    task = %f.id, run = %run_id,
-                    "后台任务结果已并入活跃任务上下文{}",
-                    owner_note(&f)
-                );
+                tracing::info!(%what, run = %run_id, "结论已并入活跃任务上下文");
             }
             Ok(None) => {
                 // 活跃 entry 在两次调用之间消失（任务刚好结束）：退回「开新轮」路径。
                 // 这条竞态窗口很窄，但静默丢弃会让结果**永久丢失**，所以必须兜住。
-                tracing::info!(task = %f.id, run = %run_id, "活跃任务刚好结束，改为新起一轮");
-                start_new_round(state, &session_id, &text, &f);
+                tracing::info!(%what, run = %run_id, "活跃任务刚好结束，改为新起一轮");
+                start_new_round(state, session_id, kind, text, what);
             }
             Err(e) => {
                 // 队列满（`MAX_INPUTS_PER_RUN`）等：结果不能丢，改为开新轮。
-                tracing::warn!(task = %f.id, run = %run_id, "并入活跃任务失败，改为新起一轮: {e:#}");
-                start_new_round(state, &session_id, &text, &f);
+                tracing::warn!(%what, run = %run_id, "并入活跃任务失败，改为新起一轮: {e:#}");
+                start_new_round(state, session_id, kind, text, what);
             }
         }
         return;
     }
-    start_new_round(state, &session_id, &text, &f);
+    start_new_round(state, session_id, kind, text, what);
 }
 
-/// 会话空闲时新起一轮，让模型接着处理后台任务的结果。
+/// 会话空闲时新起一轮，让模型接着处理刚回注的结论。
 ///
 /// 工作区目录不存在时写类工具由执行期闸门强制禁用，与人工提交同源。
-fn start_new_round(state: &SharedState, session_id: &str, text: &str, f: &TaskFinish) {
+fn start_new_round(state: &SharedState, session_id: &str, kind: &str, text: &str, what: &str) {
     // **先落消息、再建 run**（顺序不可颠倒）。
     //
     // 为何一定要先落：结果落库是 spec FR-002 的硬要求，而建 run 可能失败
@@ -221,13 +225,13 @@ fn start_new_round(state: &SharedState, session_id: &str, text: &str, f: &TaskFi
     let msg_id = match state.db.insert_message(
         session_id,
         NewMessage {
-            kind: Some(BACKGROUND_TASK_MESSAGE_KIND),
+            kind: Some(kind),
             ..NewMessage::user(text)
         },
     ) {
         Ok(m) => m.id,
         Err(e) => {
-            tracing::warn!(task = %f.id, session = %session_id, "后台任务结果落库失败: {e:#}");
+            tracing::warn!(%what, session = %session_id, "回注结论落库失败: {e:#}");
             return;
         }
     };
@@ -236,25 +240,32 @@ fn start_new_round(state: &SharedState, session_id: &str, text: &str, f: &TaskFi
         Err(e) => {
             // 最常见的两种：会话刚被删（外键）、或并发提交占了活跃位。
             // 两种都不该报错给用户——结果已在上面那条消息里落库了。
-            tracing::info!(task = %f.id, session = %session_id, "已落结果消息，但自动开轮失败: {e:#}");
+            tracing::info!(%what, session = %session_id, "已落结果消息，但自动开轮失败: {e:#}");
             return;
         }
     };
     // 回填 user 消息 id：`run_exec` 按 `user_message_id` 幂等插入（`is_none()` 才插），
-    // 回填后它就跳过插入——于是历史上只有**一条**消息（上面那条 kind=background_task），
+    // 回填后它就跳过插入——于是历史上只有**一条**消息（上面那条带 kind 的回注），
     // 而不是「系统消息 + 普通 user 消息」两条重复内容。
     //
     // 回填失败只告警：最坏结果是同内容出现两条（第一条带 kind 标记），
     // 比丢掉结果轻得多。必须在 `spawn_run` **之前**做，否则会与 run_exec 的插入赛跑。
     if let Err(e) = state.db.set_run_user_message(&run.id, msg_id) {
-        tracing::warn!(run = %run.id, "回填后台任务结果的消息 id 失败: {e:#}");
+        tracing::warn!(run = %run.id, "回填回注消息 id 失败: {e:#}");
     }
-    tracing::info!(task = %f.id, session = %session_id, run = %run.id, "后台任务结果已开新一轮");
-    let st = state.clone();
-    let rid = run.id.clone();
-    // 用 `spawn_run` 而非裸 `tokio::spawn(run_chat)`：前者带 panic 兜底（会补终态收尾），
-    // 否则一次 panic 会让 runs.status 永久停在 running，把会话锁死。
-    crate::agent::spawn_run(st, rid);
+    tracing::info!(%what, session = %session_id, run = %run.id, "结论已开新一轮");
+    // 用 `RunManager::spawn_run`（登记的实现是 `agent::spawn_run`，带 panic 兜底）而非裸
+    // `tokio::spawn(run_chat)`：否则一次 panic 会让 runs.status 永久停在 running，把会话锁死。
+    //
+    // 为什么经 `RunManager` 而不直接调 `crate::agent::spawn_run`：子代理模块也回注
+    // （`subagent::on_child_finished`），而 `agent` 已经依赖 `subagent`——这里直接反向调用
+    // 会把 `agent ⇄ background_inject ⇄ subagent` 连成一个环（`archAcyclic.test.mjs` 红线）。
+    if !state.runs.spawn_run(&run.id) {
+        tracing::error!(
+            %what, session = %session_id, run = %run.id,
+            "run 启动回调未登记（装配不完整）：回注结果已落库，但这一轮没有开起来"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -930,3 +930,24 @@ pub(super) async fn session_todos(
     }))
     .into_response()
 }
+
+/// 会话派出的子代理清单（`GET /api/sessions/:id/subagents`）。
+///
+/// 载荷**全部由服务端算**（[`crate::subagent::list`]）：状态取 `runs.status`、标题取
+/// `sessions.title`、结论取子会话最后一条 assistant 正文。前端只做投影——浏览器自己拼
+/// 状态就会出现「界面说在跑、库里已经结束」的分叉，而两边都返回成功、都不报错
+/// （`.coder/rules/服务器权威.md`）。
+///
+/// 失败分档与会话级读数同口径：会话不存在 → 404；DB 故障 → 500。
+pub(super) async fn session_subagents(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = super::respond::assert_session_exists(&state, &id) {
+        return *resp;
+    }
+    match crate::subagent::list(&state, &id) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => server_err(e),
+    }
+}

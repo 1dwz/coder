@@ -69,6 +69,8 @@ mod session_slot;
 mod settings;
 mod skills;
 mod state;
+/// 子代理分发与执行（实验性）：独立会话里的普通 run，结论有两个出口且 exactly-once。
+mod subagent;
 mod system_prompt;
 /// 临时落盘的按时间窗回收（`out-*.txt` / `paste*.txt`）——**唯一实现**。
 ///

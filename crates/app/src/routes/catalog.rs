@@ -99,7 +99,9 @@ pub(in crate::routes) async fn list_tools(
         crate::finish::tool_def_def(),
     ]
     .into_iter()
-    .chain(crate::goal::tool::tool_defs());
+    .chain(crate::goal::tool::tool_defs())
+    // 子代理工具同样**不按会话归属过滤**：清单回答「有哪些能力」（同上一条注释）。
+    .chain(crate::subagent::tool_defs());
     for d in extras {
         // 内置注册表里已有的不重复追加（动态注册可能已占用同名）。
         let known = builtin

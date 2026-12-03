@@ -83,6 +83,11 @@ export function groupByWorkspace(
   type Bucket = { key: string; cwd: string; rows: SessionRow[] }
   const buckets = new Map<string, Bucket>()
   for (const r of rows) {
+    // **子代理会话不进侧栏**：它们由父会话右栏的「子代理」块呈现（那里可以点开）。
+    // 列表本身仍带回它们——否则点开子代理会话时，cwd 与「会话是否还在」的读数会退化
+    // 成「会话不存在」（把一条真会话说成不存在）。所以过滤只发生在**呈现**这一层，
+    // 数据层不做取舍（见 `.coder/rules/服务器权威.md`）。
+    if (r.parent_session_id) continue
     const key = normalizeWorkspace(r.cwd)
     if (!key) continue
     const b = buckets.get(key) ?? { key, cwd: r.cwd, rows: [] }

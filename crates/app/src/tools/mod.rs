@@ -80,6 +80,15 @@ pub struct ToolContext {
     /// 用途：后台任务归属的**追溯**（日志、任务面板），不参与「结果送到哪」的决策——
     /// 那个只看 `session_id`（run 结束不影响会话仍在）。
     pub run_id: Option<String>,
+    /// 本会话的**子代理层级**：`0` = 主会话（可派子代理），`1` = 子代理会话（不可再派）。
+    ///
+    /// 为什么放在带外上下文：它不是「模型该提供的调用参数」，而是一个由会话归属决定的
+    /// 宿主事实（`sessions.parent_session_id` 非空即子代理）。放进 args 会让模型能自称是
+    /// 主会话从而绕过深度上限，也会被外部 MCP / 插件工具原样收到。
+    ///
+    /// 取值来自唯一构造点 `agent::execute_tool_round`（按会话查库一次），判据只在
+    /// `subagent::MAX_DEPTH` 一处。
+    pub subagent_depth: u8,
 }
 
 impl ToolContext {
@@ -92,6 +101,7 @@ impl ToolContext {
             ask_timeout_secs: crate::ask::ANSWER_TIMEOUT_SECS,
             session_id: None,
             run_id: None,
+            subagent_depth: 0,
         }
     }
 
@@ -121,6 +131,12 @@ impl ToolContext {
     /// 写入 `ask_user_question` 的等待上限（链式，唯一构造点每工具轮调用一次）。
     pub fn with_ask_timeout(mut self, secs: u64) -> Self {
         self.ask_timeout_secs = secs;
+        self
+    }
+
+    /// 写入本会话的子代理层级（链式，唯一构造点每工具轮调用一次）。
+    pub fn with_subagent_depth(mut self, depth: u8) -> Self {
+        self.subagent_depth = depth;
         self
     }
 

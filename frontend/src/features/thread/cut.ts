@@ -192,8 +192,8 @@ export function cut(messages: ChatMessage[]): Row[] {
 
     if (m.role === 'user') {
       // 四类 user 行，四种身份（判据是 `kind`，不是正文嗅探）：
-      // - `context` / `background_task`：
-      //   不是对话内容 → notice 卡
+      // - `context` / `background_task` / `subagent_result`：
+      //   不是对话内容 → notice 卡（子代理交付同样不是「我说过的话」）
       // - `input`：**运行中插入**，模型已在某一轮看到它 → inserted（带插入徽标）
       // - 其余：普通提问
       //
@@ -205,6 +205,7 @@ export function cut(messages: ChatMessage[]): Row[] {
       if (
         m.kind === 'context' ||
         m.kind === 'background_task' ||
+        m.kind === 'subagent_result' ||
         m.kind === 'goal_continuation' ||
         m.kind === 'goal_objective' ||
         m.kind === 'goal_resumed' ||
