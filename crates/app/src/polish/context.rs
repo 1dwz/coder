@@ -9,8 +9,7 @@
 
 use super::{
     ContextItemKind, ContextParts, ContextRow, Scene, MAX_CONTEXT_IMAGES, MAX_RAW_CHARS,
-    MAX_RECENT_CHARS, MAX_RULE_CONTEXT_CHARS, MAX_SESSION_ROWS, PER_ITEM_CHARS, PER_TURN_ITEMS,
-    RECENT_TURNS,
+    MAX_RECENT_CHARS, MAX_SESSION_ROWS, PER_ITEM_CHARS, PER_TURN_ITEMS, RECENT_TURNS,
 };
 use crate::state::SharedState;
 
@@ -21,7 +20,9 @@ use crate::state::SharedState;
 /// | [`Scene::New`] | 工作区 → `AGENTS.md` + 规则 → 记忆索引 → 用户原始指令 |
 /// | [`Scene::InSession`] | 上面四段 + 会话上下文（最近 [`RECENT_TURNS`] 轮的用户输入、提问决策、结论） |
 ///
-/// 四段公共部分都用**与真实运行同源**的渲染函数（规则与记忆的措辞、档位说明因此完全一致）。
+/// 四段公共部分用的收集口径与真实运行**同一份**（`rules::collect` / `memory::collect`），
+/// 但**渲染档位不同**：polish 给全量正文（`render_full_for_prompt`），主对话给「索引 +
+/// 按需读取」那一档。差异是有意的——polish 点一次付一次，主对话每个 run 都要付。
 ///
 /// **用户原始指令**总是最后一段、且逐字带上：契约上它同时是 `messages` 里的那条 user 消息
 /// （见 `super::Prepared`），重复是有意的——system 里那份让模型看到「要改的就是这段、它排在哪」，
@@ -33,25 +34,25 @@ pub(crate) fn build_context(
     instruction: &str,
 ) -> ContextParts {
     let mut out = String::new();
-    // `globs` 档的命中依据取**本会话**读写过的文件：与真实运行同一判据
-    // （`crate::touched`），否则「优化时看到的规则集」与「跑起来看到的」不一样。
-    let touched = crate::touched::touched_paths(state, session_id, cwd);
-    let rules = crate::rules::render_for_prompt(&crate::rules::collect(cwd), &touched);
-    let memory = crate::rules::render_memory(&crate::memory::collect(cwd));
+    // **全量正文**（不截断、不按档位退化成介绍行）：polish 是「点一次付一次」，与主对话
+    // 每轮付费不是同一件事。两条链共用同一份收集结果（`collect`），只有渲染档位不同——
+    // 差异是有意的，取舍与实测见 `docs/DESIGN-system-instruction.md`。
+    //
+    // 不再取 `touched`：全量档把每条规则的正文都展开，不存在「未命中的 `globs`」这一档，
+    // 也就不需要「本会话读过哪些文件」来判命中（主对话那条仍按 `touched` 判）。
+    let rules = crate::rules::render_full_for_prompt(&crate::rules::collect(cwd));
+    let memory = crate::memory::render_full_for_prompt(&crate::memory::collect(cwd));
 
     if !cwd.trim().is_empty() {
         out.push_str(&format!("## 工作区\n{}\n\n", cwd.trim().replace('\\', "/")));
     }
     if !rules.is_empty() {
         out.push_str("## AGENTS.md 与规则\n");
-        out.push_str(&crate::text::truncate_chars(&rules, MAX_RULE_CONTEXT_CHARS));
+        out.push_str(&rules);
         out.push_str("\n\n");
     }
     if !memory.is_empty() {
-        out.push_str(&crate::text::truncate_chars(
-            &memory,
-            MAX_RULE_CONTEXT_CHARS,
-        ));
+        out.push_str(&memory);
         out.push_str("\n\n");
     }
 

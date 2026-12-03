@@ -342,3 +342,97 @@ fn 二进制跳过与空工作区参数() {
     // cwd 为空：不收工作区层（否则 `Path::new("").join(...)` 会变成进程 cwd 下的相对路径）
     assert!(collect("   ").is_empty());
 }
+
+/// 全量渲染（给「优化指令」用的那一档）：**同一批记忆两次逐字相同**，且与 mtime 无关。
+///
+/// 为什么这是硬要求而不是「顺手加的稳定性」：这笔上下文是十几万 token，上游前缀缓存按
+/// **逐字节前缀**命中。顺序随 mtime 抖一次就整份 prefill 重算（实测同一份 20s 变 59s）。
+///
+/// 反向对照（已实测）：把 `render_full_for_prompt` 里的
+/// `sort_unstable_by(|a, b| a.path.cmp(&b.path))` 换成 `sort_by_key(Reverse(score()))`
+/// → 本用例红（第二次渲染把刚碰过 mtime 的那条排到最前）。
+#[test]
+fn 全量渲染逐字稳定且与mtime无关() {
+    let f = fixture("full-stable");
+    write_in(
+        &f.ws_dir(),
+        "a.md",
+        "---\nname: A\ndescription: 甲\n---\n\n甲正文\n",
+    );
+    write_in(
+        &f.ws_dir(),
+        "b.md",
+        "---\nname: B\ndescription: 乙\n---\n\n乙正文\n",
+    );
+    write_in(
+        &f.ws_dir(),
+        "c.md",
+        "---\nname: C\ndescription: 丙\n---\n\n丙正文\n",
+    );
+    let items = f.collect();
+    assert_eq!(items.len(), 3, "夹具没造够记忆: {items:?}");
+
+    let first = render_full_for_prompt(&items);
+    let second = render_full_for_prompt(&items);
+    assert_eq!(first, second, "同一批记忆两次渲染必须逐字相同");
+    // 全量意味着「正文在场」，不是索引行（索引行只有 description）
+    for body in ["甲正文", "乙正文", "丙正文"] {
+        assert!(
+            first.contains(body),
+            "全量渲染必须带上正文，缺 {body}:\n{first}"
+        );
+    }
+    // 顺序按 path 字典序。`pos` 找不到就 panic：用 `Option` 比较会让
+    // `None < Some(_)` 恒成立，那是最典型的假绿（缺一条也照样绿）。
+    let pos = |s: &str, name: &str| {
+        s.find(&format!("# FILE: {name}"))
+            .unwrap_or_else(|| panic!("找不到 {name} 的小节头:\n{s}"))
+    };
+    assert!(
+        pos(&first, "a.md") < pos(&first, "b.md") && pos(&first, "b.md") < pos(&first, "c.md"),
+        "必须按 path 字典序输出:\n{first}"
+    );
+
+    // 触碰 b 的 mtime（模拟「刚改过这条」）后重收一次：**顺序不得变**。
+    // 文件系统的 mtime 精度只到秒，睡 1.1s 才能制造出可观测的差异。
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write_in(
+        &f.ws_dir(),
+        "b.md",
+        "---\nname: B\ndescription: 乙（改过）\n---\n\n乙正文\n",
+    );
+    let third = render_full_for_prompt(&f.collect());
+    assert!(
+        pos(&third, "a.md") < pos(&third, "b.md") && pos(&third, "b.md") < pos(&third, "c.md"),
+        "顺序必须与 mtime 无关（否则前缀缓存每次都失效）:\n{third}"
+    );
+    assert!(
+        third.contains("乙（改过）"),
+        "内容变了要如实反映（顺序稳定 ≠ 内容冻结）:\n{third}"
+    );
+}
+
+/// 空清单返回空串；正文读不出来的那一条**只跳过它**，不拖垮整体。
+#[test]
+fn 全量渲染跳过读不出来的条目() {
+    assert_eq!(render_full_for_prompt(&[]), "");
+    let f = fixture("full-skip");
+    write_in(&f.ws_dir(), "keep.md", "保留正文\n");
+    write_in(&f.ws_dir(), "gone.md", "会被删掉的正文\n");
+    let mut items = f.collect();
+    assert_eq!(items.len(), 2, "夹具没造够记忆: {items:?}");
+    // 删掉其中一个文件的正文，但保留它的 item（模拟「索引读到了、正文读不到」）
+    let gone = items
+        .iter()
+        .position(|m| m.file_name() == "gone.md")
+        .expect("找不到 gone.md 的条目");
+    std::fs::remove_file(&items[gone].path).unwrap();
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let out = render_full_for_prompt(&items);
+    assert!(out.contains("保留正文"), "读得出来的必须照常渲染:\n{out}");
+    assert!(
+        !out.contains("会被删掉的正文"),
+        "读不出来的正文不得凭空出现:\n{out}"
+    );
+}

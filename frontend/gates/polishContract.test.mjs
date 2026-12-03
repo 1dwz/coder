@@ -27,6 +27,12 @@
 // 每次都靠人记得补一行 `read()`；漏了就是「对着主文件空转的假绿」）。
 // 反向对照：把新子模块里的任一符号挪到另一个 `.rs` 文件 → 判据仍然命中（旧写法会红）；
 // 把 `readPolishModule()` 的目录改成 `crates/app/src`（不存在的拼法）→ 自检长度断言红。
+//
+// 2026-12「优化指令改全量上下文」后的反向对照（已实测）：
+// ・把 `polish/context.rs` 的 `render_full_for_prompt` 改回 `render_for_prompt` →
+//   「上下文来源」这条红（判据与实现同搬家）；
+// ・把 `memory::render_full_for_prompt` 里的 `sort_unstable_by(path)` 换回 `score` 降序 →
+//   `memory::tests::全量渲染逐字稳定且与mtime无关` 红（前缀缓存的前提，见那条用例的注释）。
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -219,27 +225,29 @@ t('产物走单个强制工具（类似 finish），且降级路径必须存在'
 })
 
 t('上下文来源：四类都在 —— AGENTS.md/规则、记忆、最近对话、工作区', () => {
+  // 2026-12 起 polish 走**全量档**：规则与记忆都是正文全文，不截断、不按档位退化。
+  // 判据跟着实现搬（同一个 `collect`，不同渲染函数）——两条链的口径差异写在
+  // `docs/DESIGN-system-instruction.md`：polish 点一次付一次，主对话每个 run 都要付。
   assert.match(
     RUST_POLISH_ALL,
-    /crate::rules::render_for_prompt\(&crate::rules::collect\(cwd\)/,
-    '规则必须经 rules::render_for_prompt（自己的工作区渲染会与真跑时看到的规则分叉）',
+    /crate::rules::render_full_for_prompt\(&crate::rules::collect\(cwd\)\)/,
+    '规则必须经 rules::render_full_for_prompt（全量档；collect 与主对话同源）',
   )
   assert.match(
     RUST_POLISH_ALL,
-    /crate::rules::render_memory\(&crate::memory::collect\(cwd\)\)/,
-    '记忆索引必须经 rules::render_memory',
+    /crate::memory::render_full_for_prompt\(&crate::memory::collect\(cwd\)\)/,
+    '记忆必须经 memory::render_full_for_prompt（全量正文，不是索引行）',
   )
   // ② 会话上下文（旧名「最近的对话」；2026-12 改成按轮裁剪）
   assert.match(RUST_POLISH_ALL, /## 会话上下文/, '缺少「会话上下文」段（改写器看不到用户当下在说什么）')
   // ③ 工作区自述
   assert.match(RUST_POLISH_ALL, /## 工作区/, '缺少「工作区」段')
-  // ④ `globs` 档的命中依据必须取自本会话的读写历史（与真跑同判据）
-  // 2026-12：实现下沉到 `crate::touched`（`polish -> agent` 会成环），判据从「哪个模块」
-  // 改成了「哪份实现」——两份各算一遍才是真的要防的事。
-  assert.match(
-    RUST_POLISH_ALL,
-    /crate::touched::touched_paths\(state, session_id, cwd\)/,
-    '规则 globs 的命中依据必须来自 crate::touched::touched_paths（换一份实现会让优化时与真跑时的规则集不同）',
+  // ④ 全量档**不依赖** `touched`：每条规则正文都展开，不存在「未命中的 globs」这一档。
+  //    这条判据的方向与上一版相反（曾经要求它必须在场），因为档位变了：
+  //    按「本会话读过哪些文件」筛规则，会把 `globs` / `description` 档又退回介绍行。
+  assert.ok(
+    !/crate::touched::touched_paths\(state, session_id, cwd\)/.test(RUST_POLISH_ALL),
+    '全量档不得再按 touched 筛规则（那会把未命中的 globs 档退化成介绍行）',
   )
 })
 
@@ -420,7 +428,11 @@ t('上下文按两种场景组装：新会话无历史、会话中只取最近�
   // 用户的两类真实输入：新开会话时打的是第一句话（多塞任何东西都是噪声）；会话中打的是
   // 「接着说」的半句话（缺了前几轮就有歧义）。两者公共部分同一份实现，差异只在会话上下文段。
   assert.match(RUST_POLISH_ALL, /## AGENTS\.md 与规则/, '缺少工作区规则段');
-  assert.match(RUST_POLISH_ALL, /render_memory\(&crate::memory::collect\(cwd\)\)/, '缺少记忆索引段');
+  assert.match(
+    RUST_POLISH_ALL,
+    /render_full_for_prompt\(&crate::memory::collect\(cwd\)\)/,
+    '缺少记忆段（全量档走 memory::render_full_for_prompt）',
+  );
   assert.match(RUST_POLISH_ALL, /## 用户原始指令/, '缺少「用户原始指令」段（两种场景都要有）');
   assert.match(
     RUST_POLISH_ALL,

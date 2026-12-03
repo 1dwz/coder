@@ -446,6 +446,65 @@ pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
     out.trim_end().to_string()
 }
 
+/// 渲染**全部规则的正文**（只有「优化指令」用：点一次付一次，宁可多给）。
+///
+/// 与 [`render_for_prompt`] 的差别只有一处：**每一条规则的正文都展开**，不再按档位
+/// （`description` / 未命中的 `globs`）退化成介绍行。块结构与块标题沿用同一套
+/// （`AGENTS.md` 全文 → 宿主 → 全局 → 工作区），但引导语去掉——那行说的是
+/// 「未展开的用 `read_file` 读」，而这里没有未展开的规则了。
+///
+/// # 为什么主对话不这么做
+///
+/// 主对话每个 run 都要付这份 token，polish 是「点一次付一次」，量级完全不同。
+/// **这个差异是有意的**，不是两处口径漂移：两条链共用同一份收集结果
+/// （[`collect`]），只是渲染档位不同。
+///
+/// # 顺序必须稳定
+///
+/// 层顺序固定、层内沿用 [`collect`] 的排序（目录内按路径）。这笔上下文是十万 token
+/// 量级，重排一次就是整份 prefill 重算——上游前缀缓存按**逐字节前缀**命中。
+pub fn render_full_for_prompt(rules: &[Rule]) -> String {
+    let mut out = String::new();
+    // 30 万字符量级：按正文总长一次预留，省掉多次扩容与拷贝。
+    out.reserve(rules.iter().map(|r| r.body.len() + 64).sum::<usize>());
+
+    // 1) AGENTS.md（工作区硬约束）：仍然单独成块、不套 `###`，与主对话的口径一致。
+    if let Some(agents) = rules.iter().find(|r| r.name == AGENTS_FILE) {
+        let body = agents.body.trim();
+        if !body.is_empty() {
+            out.push_str(body);
+            out.push_str("\n\n");
+        }
+    }
+
+    // 2) 三层规则：块标题与 [`render_for_prompt`] 逐字一致（同一层在两种口径下叫同一个名字）。
+    for (title, layer) in [
+        ("## 宿主自带规则", RuleLayer::Host),
+        ("## 全局规则", RuleLayer::Global),
+        ("## 工作区规则", RuleLayer::Project),
+    ] {
+        // 排除 AGENTS.md：它已在上面成块，再进这里会注入两份。
+        let items: Vec<&Rule> = rules
+            .iter()
+            .filter(|r| r.layer == layer && r.name != AGENTS_FILE)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        out.push_str(title);
+        out.push('\n');
+        for r in items {
+            out.push_str("### ");
+            out.push_str(&r.name);
+            out.push('\n');
+            out.push_str(r.body.trim());
+            out.push_str("\n\n");
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
 /// 渲染一个规则块：先给未展开的列介绍行（名称 + 档位 + 描述 + 路径 + globs），再附该给正文的。
 ///
 /// 两个层共用它：口径必须一致，各写一份必然漂移，而漂移不报错。

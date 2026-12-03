@@ -198,6 +198,24 @@ SYSTEM_TEMPLATE            装配模板（五个标签）
   在那之前的判据只比 `::` 后的最后一段符号名，于是「函数搬去别处」「模块整体删除」两类
   漂移全部绿灯（实测积了 47 处）。
 
+### 6.2 「优化指令」是唯一走全量档的调用点（2026-12）
+
+两条链共用**同一份收集结果**（`rules::collect` / `memory::collect`），渲染档位却不同：
+
+| 调用点 | 规则 | 记忆 | 为什么 |
+|---|---|---|---|
+| 主对话（每 run、每工具轮） | `rules::render_for_prompt`：`alwaysApply` / 命中 `globs` 给正文，其余给介绍行 | `memory::render_for_prompt`：只给索引行，正文按需 `read_file` | 每个 run 都要付这份 token，上下文必须窄 |
+| 优化指令（用户点一次） | `rules::render_full_for_prompt`：**每一条的正文都展开** | `memory::render_full_for_prompt`：**每一份的正文都读进来** | 点一次付一次；操作者明确要求「免费模型，不在乎消耗」 |
+
+**这不是口径漂移，别把它当 bug 修回去。** 判据在 `frontend/gates/polishContract.test.mjs`
+的「上下文来源」：把 polish 改回索引档，那条立刻变红。
+
+全量档有一条不显眼的前提：**输出顺序必须确定**。`memory::render_full_for_prompt` 按
+`path` 字典序排（不是 `MemoryItem::score` 的层 + mtime），因为这笔上下文是十几万 token，
+而上游前缀缓存按**逐字节前缀**命中——顺序随文件 mtime 抖一次，整份 prefill 重算
+（实测同一份上下文：顺序稳定时第二次 4.0s，随机顺序时 59.1s）。
+护栏：`memory::tests::全量渲染逐字稳定且与mtime无关`。
+
 ## 7. 三类内容的放置判据（常驻 / 预设 / 按需）
 
 system 里每多一段，都是**每一轮**都付的 token，而且内容越长越容易被模型当成行为要求去逐条

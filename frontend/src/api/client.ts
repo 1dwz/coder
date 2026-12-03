@@ -66,7 +66,17 @@ const DEFAULT_TIMEOUT_MS = 20_000
  * 写在 `client.ts` 而不是 `polishModel.ts`：它是**传输层**的口径（多久算没响应），
  * 不是业务校验（多长算太长）——后者才住 polishModel。
  */
-export const POLISH_TIMEOUT_MS = 120_000
+export const POLISH_TIMEOUT_MS = 320_000
+
+/**
+ * 「重新生成会话标题」的等待上限（毫秒）。
+ *
+ * 它**曾经复用** `POLISH_TIMEOUT_MS`（两者都是「用户在界面上等一次辅助模型调用」），
+ * 但优化指令改成全量上下文后那一个是 320s，而标题的服务端硬时限仍是 `TITLE_DEADLINE_SECS`
+ * （120s）：让一个 120s 就必然结束的调用等 320s，代价是失败时用户多盯 200 秒。
+ * 拆成两个常量，各自与自己的服务端时限对齐。
+ */
+export const TITLE_TIMEOUT_MS = 120_000
 
 /**
  * 「压缩上下文」的等待上限（毫秒）。与后端 `manual_compaction::COMPACT_DEADLINE_SECS`
@@ -319,13 +329,14 @@ export const api = {
    *
    * 返回的 `title` 是**确实入库**的值，调用方直接用，不要自己拼一个。
    *
-   * 等待上限沿用 `POLISH_TIMEOUT_MS`（120s）：两者都是「用户在界面上等一次辅助模型调用」，
-   * 而服务端各自的硬时限（`TITLE_DEADLINE_SECS` 120s 含重试）都不超过它。
+   * 等待上限沿用 `TITLE_TIMEOUT_MS`（120s）：服务端硬时限 `TITLE_DEADLINE_SECS` 同样 120s
+   * 却含重试，所以客户端必须留出回程余量——两者一起由 `polishContract.test.mjs` 的
+   * 同一个判据（客户端晚于服务端到期）把守。
    */
   regenerateTitle: (id: string) =>
     request<{ ok: boolean; title: string }>(`/api/sessions/${id}/title`, {
       method: 'POST',
-      timeoutMs: POLISH_TIMEOUT_MS,
+      timeoutMs: TITLE_TIMEOUT_MS,
     }),
 
   /**

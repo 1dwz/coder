@@ -402,6 +402,63 @@ pub fn render_for_prompt(items: &[MemoryItem]) -> String {
     out.trim_end().to_string()
 }
 
+/// 渲染**全部记忆的正文**（只有「优化指令」用）。
+///
+/// 与 [`render_for_prompt`]（索引行：文件名 + 层 + 体积 + 什么时候读）的差别是：
+/// 这里真的把每一份记忆的正文读进来。主对话仍走索引 + 按需 `read_file`——它每个 run
+/// 都要付这份 token，而 polish 点一次付一次，**差异是有意的**。
+///
+/// # 三条硬要求（任何一条破了都静默出错）
+///
+/// 1. **顺序确定化**：按 `path` 字典序输出，**不用** [`MemoryItem::score`]（层 + mtime）。
+///    上游前缀缓存按**逐字节前缀**命中，而这笔上下文是十几万 token：顺序随 mtime 抖一次，
+///    整份 prefill 重算（实测 20s → 59s）。同一批记忆两次渲染必须逐字相同。
+/// 2. **解码走 [`crate::encoding::decode_file_bytes`]**，不用 `String::from_utf8_lossy`：
+///    后者会把「无 BOM 的 UTF-16」当成含 NUL 的 UTF-8，整份静默作废（踩过的坑）。
+/// 3. **单条失败只跳过这一条**（`warn!` 点名）：一份读不出来的记忆不该让整个按钮报错，
+///    与 [`collect`] 的容错口径一致。
+///
+/// 每条前面写 `# FILE: <文件名>`（两层并存时带层标签）作为分隔，正文原样保留
+/// （含 frontmatter：那是作者写的「什么时候该读」，模型看到无妨）。
+pub fn render_full_for_prompt(items: &[MemoryItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    // 按 path 排序：同一批里 path 唯一（一个文件一条），因此稳定排序与不稳定排序同果。
+    let mut sorted: Vec<&MemoryItem> = items.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    // 层标签只在两层并存时才写（与索引行同一口径：单层时它由上下文给出）。
+    let multi_layer = {
+        let first = sorted[0].layer;
+        sorted.iter().any(|m| m.layer != first)
+    };
+    let mut out = String::new();
+    for m in sorted {
+        let text = match std::fs::read(&m.path) {
+            Ok(bytes) => crate::encoding::decode_file_bytes(&bytes).text,
+            Err(e) => {
+                tracing::warn!(path = %m.path, "读取记忆正文失败，跳过这一条: {e:#}");
+                continue;
+            }
+        };
+        let body = text.trim();
+        if body.is_empty() {
+            continue;
+        }
+        out.push_str("# FILE: ");
+        out.push_str(&m.file_name());
+        if multi_layer {
+            out.push('（');
+            out.push_str(m.layer.label());
+            out.push('）');
+        }
+        out.push('\n');
+        out.push_str(body);
+        out.push_str("\n\n");
+    }
+    out.trim_end().to_string()
+}
+
 /// 一条记忆的**体积**，与文档索引同一口径（一位小数 KB）。
 ///
 /// 记忆索引里它是「值不值得展开」的第二个信号：一份 12 KB 的记忆与一份 500 字节的备忘

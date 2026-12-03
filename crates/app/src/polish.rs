@@ -22,14 +22,14 @@
 //!   输入框，发不发送仍由用户决定。若这里落库，用户点三次「优化」就会在会话里留下三条他
 //!   从没发过的消息。
 //! - **上下文由宿主拼**：模型不该自己探索工作区（那要工具、要多轮、要几十秒）。宿主把
-//!   `AGENTS.md` + 规则 + 记忆索引 + 最近对话尾段一次性拼进 system，一次调用拿到结果。
-//!   拼接口径直接复用 system 装配的同一批函数（[`crate::rules::render_for_prompt`] /
-//!   [`crate::rules::render_memory`]）——「优化时看到的规则」与「真跑时看到的规则」不会分叉。
-//! - **有界，且总时限在调用方兜住**：输入指令、拼进去的上下文、模型输出三处都有字符上限；
-//!   调用侧再叠一层重试预算与 [`POLISH_DEADLINE_SECS`] 硬墙（见 [`optimize`] 里的 `deadline`）。
-//!   这是局域网可达的端点（`bind 0.0.0.0` 时同网段可发），没有上限就等于把一份超大 prompt
-//!   直接转成上游账单；而没有硬墙，一次上游挂起就能把按钮吊住几分钟，前端先超时就把
-//!   「上游慢」错报成「连不上后端」（本模块修的正是这条）。
+//!   `AGENTS.md` + 全部规则正文 + 全部记忆正文 + 最近对话尾段一次性拼进 system，一次调用
+//!   拿到结果。收集口径与主对话同一份（`rules::collect` / `memory::collect`），但
+//!   **渲染档位是有意不同的**：polish 给全量正文，主对话给「索引 + 按需读取」——
+//!   前者点一次付一次，后者每个 run 都要付（见 `docs/DESIGN-system-instruction.md`）。
+//! - **输入与输出有界，上下文不再截断**：输入指令与模型输出各有一道字符上限；拼进去的
+//!   规则与记忆是**全量**（2026-12 起，操作者明确要求「免费模型不在乎消耗」），因此总时限
+//!   由调用侧兜住（[`POLISH_DEADLINE_SECS`] 硬墙，见 [`optimize`] 里的 `deadline`）。
+//!   一次性、有硬墙，是它敢全量的前提。
 //! - **不携带其他工具**：只带这一个产物工具，模型没有其他可做的事。
 //! - **前缀稳定以外的一切都不重要**：这个 system 每次请求都不同（含工作区上下文），
 //!   因此不复用会话的 `session_id` 头（见 [`LlmConfig::session_id`]），避免牵动主对话的渠道粘性。
@@ -46,8 +46,6 @@ pub const MAX_INSTRUCTION_CHARS: usize = 8_000;
 /// 超限截断而不是报错——用户已经等了一次调用，此时把结果丢掉比给一份被截断的结果更糟。
 /// 它不做用户可见的「已截断」提示（[`crate::text::truncate_chars`] 会补 `…`）。
 pub const MAX_OUTPUT_CHARS: usize = 20_000;
-/// 拼进 system 的「规则 + 记忆索引」部分的上限（字符）。
-const MAX_RULE_CONTEXT_CHARS: usize = 12_000;
 /// 拼进 system 的「会话上下文」预算（字符）。
 ///
 /// 为什么是 4000：它要装下 [`RECENT_TURNS`] 轮的「用户说过的 + 提问决策 + 交付摘要」，
@@ -86,9 +84,15 @@ const MAX_RAW_CHARS: usize = MAX_INSTRUCTION_CHARS;
 /// 两者都不封顶总量（最坏可达数百秒）。而这是一个**用户在界面上等**的动作：
 /// 超过前端等待上限后，浏览器会先 abort，而 `describeError` 把 transport 失败一律
 /// 说成「连不上后端」——用户于是看到一个与本故障无关的原因（上游慢 ≠ 服务挂了）。
-/// 取 90s，与前端 `POLISH_TIMEOUT_MS` 的关系由 `gates/polishContract.test.mjs` 把守：
+/// 取 280s，与前端 `POLISH_TIMEOUT_MS` 的关系由 `gates/polishContract.test.mjs` 把守：
 /// **服务端必须比客户端早完**，否则错误归因永远错。
-pub const POLISH_DEADLINE_SECS: u64 = 90;
+///
+/// # 为什么从 90s 抬到 280s（2026-12）
+///
+/// 上下文改成**全量**（约 28 万字符 / 14 万 token）后，冷缓存一次实测 **59.1s**——
+/// 90s 墙只剩 30s 余量，而记忆还会继续增长。280s 仍小于下层单请求上限 300s，
+/// 「单请求先到期」这条遮蔽关系不变；热缓存（同前缀）实测 4s 量级，日常几乎碰不到这堵墙。
+pub const POLISH_DEADLINE_SECS: u64 = 280;
 
 /// 优化调用的重试次数上限（不含首次）。
 ///
@@ -217,7 +221,15 @@ pub struct Prepared {
     /// 前面的对话」——而这个字段是唯一能回答的现场读数（`has_context` 回答不了，
     /// 新会话有规则时它也是 true）。
     scene: Scene,
+    /// 用户那条草稿的字符数（**不是**上下文大小）。
     in_chars: usize,
+    /// 拼进 system 的**上下文段**字符数（规则 + 记忆 + 会话上下文 + 工作区那行）。
+    ///
+    /// 为什么要它：`in_chars` 只回答「草稿多长」，而「这次到底注入了多少」在这条链上是
+    /// 另一个事实——全量档（2026-12 起）把规则与记忆的正文全塞进来，量级从一万多涨到
+    /// 二十多万，之后还会随记忆增长。只有这个读数能在日志里回答「为什么这次慢」，
+    /// 也是验收「全量真的生效」的唯一现场证据。
+    ctx_chars: usize,
     session_id: String,
     started: std::time::Instant,
 }
@@ -327,6 +339,7 @@ pub fn prepare(
         has_context,
         scene,
         in_chars: raw.chars().count(),
+        ctx_chars: context.text.chars().count(),
         session_id: session_id.to_string(),
         started,
     })
@@ -355,6 +368,7 @@ pub async fn finish(
         has_context,
         scene,
         in_chars,
+        ctx_chars,
         session_id,
         started,
     } = prepared;
@@ -484,6 +498,9 @@ pub async fn finish(
     tracing::info!(
         session = %session_id,
         in_chars,
+        // 上下文段的真实体量：全量档（规则 + 记忆正文）下它是十几万字符，
+        // 也是「这次为什么慢」与「全量是否真的生效」的唯一现场读数。
+        ctx_chars,
         out_chars = out.chars().count(),
         has_context,
         scene = scene.as_str(),
