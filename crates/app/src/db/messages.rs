@@ -488,6 +488,13 @@ impl Db {
     /// `run_queue`、`session_todos`（清单里的进度引用了被删的步骤）、`session_goals`。
     /// `sessions` / `settings` 不动。
     ///
+    /// **被取代的历史要放回去**：压缩会把旧行标上 `superseded_by = 摘要行 id`（`load_history`
+    /// 会过滤这些行——它们由摘要代表）。回退点只要落在**被压缩区间里**，摘要行也会被删，
+    /// 于是那些旧行既不在历史里、也没有替代品：那段对话对用户**永久消失**，而且没有任何报错。
+    /// 正常用户流碰不到（前端只能对可见消息点「编辑」，其 id 必然大于摘要行），
+    /// 但接口是开放的——客户端直接传一个被压缩区间的 id 就能进这个分支。
+    /// 所以与 `compactions` 审计记录同一条口径：**摘要没了就解除取代、过期审计就地删**。
+    ///
     /// **目标必须一并清**（与 `delete_session_rows` 同口径）：回退后目标若仍是 `active`，
     /// 它记着的 `turns_used` 属于已被删除的轮次，下一次重启 `resume_active_goals` 会为它
     /// 续跑——用户看到「我清掉了历史，agent 又开始自己跑」，而且模型只能对着半截上下文往前跑。
@@ -540,6 +547,24 @@ impl Db {
         // 已无那些轮次，留着 active 目标等于留一个用户没请求的自动执行。
         tx.execute(
             "DELETE FROM session_goals WHERE session_id=?1",
+            [session_id],
+        )?;
+        // 摘要行若也被删了，靠它代表的那段历史就既不可见也没有替代品——把取代标记解掉，
+        // 让那些行重新出现在历史里（丢一次「压缩」远轻于丢一段对话）。
+        tx.execute(
+            "UPDATE messages SET superseded_by = NULL, compacted_at = NULL
+              WHERE session_id = ?1 AND superseded_by IS NOT NULL
+                AND superseded_by NOT IN (SELECT id FROM messages)",
+            [session_id],
+        )?;
+        // 压缩审计记录（`compactions`）：区间端点或摘要行指向已不存在的消息时，它记的是
+        // 一件已经不成立的事。生产侧没有读者（`list_compactions` 只在测试里），但它会被
+        // 将来的读数或报表当真——不要留一份指向空 id 的账。
+        tx.execute(
+            "DELETE FROM compactions WHERE session_id = ?1 AND (
+                 (summary_message_id IS NOT NULL
+                  AND summary_message_id NOT IN (SELECT id FROM messages))
+                 OR (end_id IS NOT NULL AND end_id NOT IN (SELECT id FROM messages)))",
             [session_id],
         )?;
         tx.commit()?;

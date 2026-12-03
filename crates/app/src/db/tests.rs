@@ -3209,6 +3209,82 @@ fn 畸形事件不得让流式帧裁剪失败() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---------------------------------------------------------------- 回退与压缩的交叉
+
+/// 回退点落在**已被压缩的区间里**时，被取代的历史必须**回到可见**，压缩审计也不得指向已删消息。
+///
+/// 缺陷形态（2026-12 审计，静态可演示）：`load_history` 会过滤 `superseded_by` 非空的行（它们由
+/// 摘要行代表）；回退直接 `DELETE ... id >= ?`，连摘要行一起删。于是比回退点早、但曾被摘要
+/// 取代的那些行既不可见、也没有替代品——**那段对话对用户永久消失，且不报任何错**。
+/// 正常用户流碰不到（前端只能对可见消息点编辑，其 id 必然大于摘要行），但接口是开放的。
+///
+/// 反向对照（两条，分别对应两段修复）：
+/// - 去掉 `truncate_from_message` 里那条 `UPDATE messages SET superseded_by = NULL` → 第一条断言红；
+/// - 去掉那条 `DELETE FROM compactions …` → 第二条断言红。
+#[test]
+fn 回退到压缩区间不吞掉历史() {
+    let (db, dir) = crate::test_support::db("rewind-into-compacted");
+    let s = db.create_session(r"D:\tmp\rewind-compacted").unwrap();
+    let m1 = db
+        .insert_message(
+            &s.id,
+            NewMessage {
+                role: "user",
+                content: Some("第一句：要做三件事"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let m2 = db
+        .insert_message(
+            &s.id,
+            NewMessage {
+                role: "assistant",
+                content: Some("第一答"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // 压缩前两条：它们被标为 `superseded_by = 摘要行`
+    let summary = db
+        .apply_compaction(
+            &s.id,
+            r#"{"summary":"早先聊过","checkpoint":""}"#,
+            &[m1.id, m2.id],
+            2,
+            100,
+            10,
+        )
+        .expect("压缩落库失败");
+    assert!(
+        db.load_history(&s.id)
+            .unwrap()
+            .iter()
+            .all(|m| m.id == summary),
+        "前置：压缩后历史里只剩摘要行"
+    );
+    assert_eq!(
+        db.list_compactions(&s.id).unwrap().len(),
+        1,
+        "前置：有一条审计记录"
+    );
+
+    // 从**被压缩区间里**的第二条起回退：删掉 m2 与摘要行，只剩 m1（它仍指着已删的摘要）。
+    let deleted = db.truncate_from_message(&s.id, m2.id).expect("回退失败");
+    assert!(deleted >= 2, "应删掉 m2 与摘要行，实际 {deleted}");
+
+    let visible = db.load_history(&s.id).unwrap();
+    assert!(
+        visible.iter().any(|m| m.id == m1.id),
+        "被取代且摘要已删的历史必须回到可见，否则那段对话永久消失: {visible:?}"
+    );
+    assert!(
+        db.list_compactions(&s.id).unwrap().is_empty(),
+        "审计记录不得指向已删的消息"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------- 孤儿行回收
 
 /// 造一条「会话已删、但执行器还在写」的残局：先建会话与 run，删会话（级联清空），
