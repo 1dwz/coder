@@ -518,6 +518,29 @@ fn 删父会话一并删掉子代理会话() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 子代理会话**不挂提问通道**。
+///
+/// 结构判据（跑真实工具轮要起执行器，成本远大于这条不变量）：子代理的问题卡片落在
+/// **它自己的**会话里，而那个会话不进侧栏——用户在主视图看不到，只会挂到超时。
+/// 修法是执行期不给 `AskHandle`（`ask::execute` 的 `None` 分支当场如实拒绝）。
+///
+/// 反向对照（已实测）：把 `tool_round.rs` 里 `if subagent_depth == 0 { … }` 的包裹去掉
+/// → 第一处 `expect` 就红（找不到深度闸门）。
+#[test]
+fn 子代理会话不挂提问通道() {
+    let src = include_str!("../agent/tool_round.rs");
+    let guard = src
+        .find("if subagent_depth == 0 {")
+        .expect("找不到深度闸门：提问通道必须只给主会话");
+    let ask = src
+        .find(".with_ask(")
+        .expect("找不到 with_ask 调用点——本判据需要跟着实现更新");
+    assert!(
+        guard < ask,
+        "提问通道必须包在深度闸门里：子代理会话拿不到 AskHandle，否则它的问题会挂到超时"
+    );
+}
+
 #[test]
 fn 派发者会话不存在时不回注也不建会话() {
     let (state, parent, dir) = with_parent("sub-parent-gone");

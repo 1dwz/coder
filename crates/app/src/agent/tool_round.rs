@@ -30,15 +30,16 @@ pub(super) async fn execute_tool_round(
     // 归属信息：后台任务（`run_background`）据此记住自己属于哪个会话，
     // 结束时才能把结果送回正确的会话、删会话时才能判断哪些进程是它的。
     // 与 `with_cancel` 同属带外上下文——两者都从 sink / 调用参数就地取，不额外查库。
+    // 子代理层级：本会话是不是子代理会话（`sessions.parent_session_id` 非空）。
+    // 每工具轮查一次（与下面的 `skill_scope` 同一数量级），不是每个工具调用一次。
+    // 判据住 `subagent::is_subagent_session`：下发侧（`tool_assembly`）与这里同源。
+    // 两个用途共用这一个值：`ToolContext`（`dispatch_subagent` 的深度闸门）与提问通道
+    // （子代理拿不到 `AskHandle`，见下面构造 `call_ctx` 处）。
+    let subagent_depth = u8::from(crate::subagent::is_subagent_session(&state.db, session_id));
     let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
         .with_cancel(sink.cancel_receiver())
         .with_owner(session_id, sink.run_id())
-        // 子代理层级：本会话是不是子代理会话（`sessions.parent_session_id` 非空）。
-        // 每工具轮查一次（与下面的 `skill_scope` 同一数量级），不是每个工具调用一次。
-        // 判据住 `subagent::is_subagent_session`：下发侧（`tool_assembly`）与这里同源。
-        .with_subagent_depth(u8::from(crate::subagent::is_subagent_session(
-            &state.db, session_id,
-        )));
+        .with_subagent_depth(subagent_depth);
     // 技能作用域：与下发侧、上下文段**同一个判据**（`skills::resolve_scope`）。
     // 执行期必须再算一次而不是信任下发侧：`use_skill` 的名字由模型给出，
     // 而作用域可能在任务中途被用户改（设置页 `skills_dir`）。这里算出的集合既是「能读到的技能」
@@ -168,15 +169,20 @@ pub(super) async fn execute_tool_round(
         // 工具调用**，而 `call_id` 是每次调用独有的（同一个 ctx 无法表达）。其余字段
         // 原样继承，工具看到的行为与之前完全一致。
         //
-        let call_ctx = tool_ctx
-            .clone()
-            .with_ask(crate::ask::AskHandle {
+        let mut call_ctx = tool_ctx.clone();
+        // 子代理会话**不给提问通道**（判据：深度 ≥ 1 即子代理会话）：它的问题卡片落在
+        // **它自己的**会话里，而那个会话不进侧栏——用户在主视图里根本看不到，只会挂到超时
+        // 才由超时文案收场。让它当场如实拒绝（`ask::execute` 的 `None` 分支），模型就会把
+        // 「需要用户拍板」这件事带回父会话（`dispatch_subagent` 的描述里也这么要求）。
+        if subagent_depth == 0 {
+            call_ctx = call_ctx.with_ask(crate::ask::AskHandle {
                 registry: std::sync::Arc::clone(state.tools.ask_registry()),
                 run_id: sink.run_id().to_string(),
                 call_id: call.id.clone(),
-            })
-            // 提问时限用本轮开头算好的那个（`ask_timeout`）：`ask::execute` 只读 `ctx` 里的值。
-            .with_ask_timeout(ask_timeout);
+            });
+        }
+        // 提问时限用本轮开头算好的那个（`ask_timeout`）：`ask::execute` 只读 `ctx` 里的值。
+        let call_ctx = call_ctx.with_ask_timeout(ask_timeout);
         // 提问前落一枚「正停在提问上」的持久标记（含截止时刻）。
         //
         // 为什么必须在**进入等待之前**写：进程在等待期间被杀（本项目自迭代构建时看门狗
