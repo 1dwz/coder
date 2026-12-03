@@ -345,6 +345,36 @@ pub(in crate::routes) async fn delete_session(
         tracing::info!(session = %id, count = killed, "已随会话删除终止其后台任务");
     }
     // 取消该会话所有活跃任务（协作式信号），再删库（任务若仍在跑，其后续事件成为孤儿记录，可接受）
+    //
+    // **子代理会话的 run 不在 `id` 名下**：它们在 `parent_session_id = id` 的子会话里，
+    // 而 `cancel_session_runs` 只按 `entry.session_id` 匹配。不逐个取消的后果不是「少发一个信号」：
+    // 子代理会继续跑（继续调工具改文件、继续 `run_command`），继续往即将被级联删除的会话写库
+    // （本仓**没有**开 `PRAGMA foreign_keys`，那些行不报错，只成为孤儿），而它的停止按钮
+    // 随父会话一起消失——用户删了会话却发现工作还在动，且找不到地方停。
+    // 递归只做一层：深度上限就是 1（`subagent::MAX_DEPTH`），多一层只会掩盖「上限被改坏」。
+    match state.db.subagent_children(&id) {
+        Ok(children) => {
+            for (child, _) in children {
+                // 后台任务先杀（最慢的一步先开始），再投取消信号——与下面父会话同一顺序。
+                let killed = state.tools.kill_background_tasks_of_session(&child.id);
+                if killed > 0 {
+                    tracing::info!(
+                        session = %child.id,
+                        parent = %id,
+                        count = killed,
+                        "已随父会话删除终止其子代理会话的后台任务"
+                    );
+                }
+                state.runs.cancel_session_runs(&child.id);
+            }
+        }
+        // 读不到子会话就不知道要取消谁：删库是用户意图，不能因此失败，但**必须**留下读数——
+        // 否则「子代理还在跑」这件事只能靠用户事后发现。
+        Err(e) => tracing::error!(
+            session = %id,
+            "删会话前读取子代理会话失败，它们的任务不会被取消（可能继续运行并写已删会话）: {e:#}"
+        ),
+    }
     state.runs.cancel_session_runs(&id);
     match state.db.delete_session(&id) {
         Ok(()) => {

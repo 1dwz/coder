@@ -169,6 +169,57 @@ async fn 待生效的后台任务回注带真实kind() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 删父会话必须一并**取消子代理会话里的 run**。
+///
+/// 缺陷形态（2026-12 审计，静态可演示）：`cancel_session_runs` 只匹配
+/// `entry.session_id == 被删会话`，而子代理的 run 挂在**子会话**名下；`Db::delete_session`
+/// 又把子会话连同它的 runs 行一起级联删掉。于是删父会话之后：子代理继续跑（继续调工具改文件）、
+/// 继续往已被删的会话写库（本仓没开 `PRAGMA foreign_keys`，那些行不报错，只成为孤儿），
+/// 而它的停止按钮已经随父会话消失。
+///
+/// 反向对照：去掉 `delete_session` 路由里那段「逐个取消子会话」的循环 → 第一条断言红；
+/// 把循环里的会话过滤写成「取消全部」→ 第二条断言红。
+#[tokio::test]
+async fn 删父会话一并取消子代理会话的任务() {
+    let (state, dir) = crate::test_support::state("del-parent-cancels-child");
+    let cwd = dir.to_string_lossy().to_string();
+    let parent = state.db.create_session(&cwd).unwrap();
+    let child = state
+        .db
+        .create_subagent_session(&parent.id, &cwd, "子代理")
+        .expect("建子会话失败");
+    let child_run = state.db.create_run(&child.id, "子任务", None).unwrap();
+    let child_sink = state
+        .runs
+        .ensure_active(&child_run.id, &child.id)
+        .expect("注册子代理 run 的活跃 entry");
+    // 无关会话：它的 run 不得被牵连。
+    let other = state.db.create_session(&cwd).unwrap();
+    let other_run = state.db.create_run(&other.id, "别的任务", None).unwrap();
+    let other_sink = state
+        .runs
+        .ensure_active(&other_run.id, &other.id)
+        .expect("注册无关 run 的活跃 entry");
+    assert!(!child_sink.cancelled(), "前置：删除前不应已取消");
+
+    let app = super::super::router().with_state(state.clone());
+    let status = delete(app, &format!("/api/sessions/{}", parent.id)).await;
+    assert!(status.is_success(), "删除会话应成功，实际 {status:?}");
+
+    assert!(
+        child_sink.cancelled(),
+        "子代理 run 必须收到取消信号（否则父会话删了它还在改文件，而且没有停止入口）"
+    );
+    assert!(
+        !other_sink.cancelled(),
+        "无关会话的 run 不得被误取消（这是「按会话过滤」的反面）"
+    );
+
+    state.runs.finish(&child_run.id);
+    state.runs.finish(&other_run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 删一个没有后台任务的会话：行为与今天一致（无副作用、不报错）。
 #[tokio::test]
 async fn 删无后台任务的会话无副作用() {
