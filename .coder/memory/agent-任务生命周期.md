@@ -32,6 +32,9 @@ summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两�
 **终态落库失败不再只记日志**：`finish_run_or_log` 把 `(run_id,status,error)` 入有界重试队列
 （`MAX_FINISH_RETRIES=256`），周期维护 `retry_pending_finishes` 重试；run 已删除则放弃。
 没有它时 run 停在 running，`idx_runs_one_active` 锁死会话直到下一次重启。
+**「行已不存在」与「写库失败」在 `finish_run` 里必须分开**（2026-12-04）：删会话会级联删
+`runs` 行，而任务协作式取消后仍会收尾一次；UPDATE 影响 0 行时直接记 info 返回 Ok（**不入队**，
+行永不回来），不再让后面的 `SELECT session_id` 抛 `Query returned no rows` 冒充「写库坏了」。
 
 **终态取值**：`pending → running → done | error | cancelled | interrupted`。
 同一套终态判据在 `GET /api/runs/:id/status` 里复现过一次（`terminal:true`），改状态集合时两处都要改。
