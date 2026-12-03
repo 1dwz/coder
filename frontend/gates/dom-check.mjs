@@ -479,6 +479,31 @@ try {
     runtime.text.slice(0, 160),
   )
 
+  // ---- ⑤″ 常驻任务：每行都报「上次一轮」耗时 ----
+  //
+  // 为什么这条必须在真浏览器里：后端的 `last_round_ms` 已经在 `/api/health` 里（文档与
+  // 单测都过），但「界面到底有没有把它显示出来」只能看真实渲染——jsdom 用例只证明
+  // 组件在给定载荷下会渲染这句文案，证明不了部署后的产物里还在。
+  //
+  // 判据两道：行数 > 0（否则一个没渲染的空列表会让「全部包含」空集真空），
+  // 且每一行都含「上次一轮」+ 一个具体读数或 `—`（旧后端降级形态也合法）。
+  //
+  // 行选择器必须**按文本特征筛**（「间隔 Ns · 距上次成功」），不能裸取 `.f-set__list li`：
+  // 同一分区下面还有「后台任务」列表，它的行没有这些字段，裸取会得到一条假红。
+  const residents = JSON.parse(
+    await evaluate(`(() => {
+      const rows = [...document.querySelectorAll('.f-set__list li')]
+        .map((n) => (n.textContent || '').replace(/\\s+/g, ' ').trim())
+        .filter((t) => /间隔 \\d+s · 距上次成功/.test(t));
+      return JSON.stringify({ rows });
+    })()`),
+  )
+  check(
+    '运行分区：常驻任务每行都显示「上次一轮」耗时（不是只给判据码）',
+    residents.rows.length > 0 && residents.rows.every((t) => /上次一轮\s*(\d+ms|—)/.test(t)),
+    JSON.stringify(residents.rows).slice(0, 300),
+  )
+
   // ---- ⑤′ 窄屏：三个宽度都不横向溢出 ----
   const widths = [390, 901, 1200]
   for (const w of widths) {
