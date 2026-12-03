@@ -1739,12 +1739,15 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `use_skill` / `use_command` | `use_skill` 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段；`use_command` 加载命令指引，清单见上下文的「可用命令」段 |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 | `get_goal` / `create_goal` / `update_goal` | 持久目标的读写（见 §2.15）：`get_goal` 只读；`create_goal` 只在用户/系统**显式要求**时新建，已有未完成目标时失败；`update_goal` 只能标记 `complete` / `blocked` / `paused`（`paused` 必须来自用户明确要求），恢复与预算状态由用户或宿主控制。三个工具在 `goal_enabled` 关闭时**完全不下发** |
+| `dispatch_subagent` / `wait_subagent` | **子代理**（实验性，取舍见 `docs/DESIGN-subagent.md`）：`dispatch_subagent` 把一件**自包含**的任务派给一个独立会话里的子代理，立刻返回 `subagent: {session_id, run_id, title}`；`wait_subagent` 有界等待它的结论（缺省 120s、上限 900s——超时返回 `running:true` 的**进展读数**，不是失败）。结论有两条出口且**只交付一次**：本任务里等到，或者它跑完自动回注一条「子代理交付」消息。上限：每个会话同时 4 个、子代理不能再派、任务正文 ≤ 8000 字节。子代理**看不到本对话、也看不到别的子代理**，且**不能向你提问**（需要拍板的事必须留在主会话里做）。它跑在自己的会话里，进度与结论在右栏「子代理」块（可停止、可点开看完整过程）；那个会话不进侧栏 |
 
 以上即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
 `use_command` / `mcp_reconnect` / `todo_write` / `finish_task` 是**条件性内置工具**，
 由 `tool_assembly::append_conditional_defs` 与其余工具走同一条装配流水线；
 其中 `todo_write` / `finish_task` 是**协议工具**。目标工具同样条件性追加，
-判据是 `goal::enabled`（`tool_assembly::append_goal_defs`）。
+判据是 `goal::enabled`（`tool_assembly::append_goal_defs`）；子代理工具也一样，
+判据是「**本会话不是子代理会话**」（`subagent::can_dispatch`，`append_subagent_defs`）——
+子代理不得再派子代理，所以它自己看不到这两个工具。
 
 ### 6.2 查询 API
 
