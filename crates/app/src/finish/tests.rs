@@ -19,6 +19,81 @@ fn types(p: &ParsedFinish) -> Vec<&str> {
 }
 
 // ---------------------------------------------------------------------------
+// 形状抖动：双重编码的 blocks / items
+// ---------------------------------------------------------------------------
+
+/// `blocks` 被写成**转义过的 JSON 字符串**时，在本地解开而不是拒掉。
+///
+/// 真实现场（2026-12-04，库里 5 条「blocks 必须是数组」全是这一形态）：整份参数是合法 JSON，
+/// 只有 `blocks` 那一格是 `"[{\"t\":\"text\",\"v\":\"…\"}]"`；同一段内容模型下一轮就写成
+/// 正常数组。为一次双重编码拒掉一轮（真实上游请求）不划算。
+///
+/// 反向对照：把 `validate_blocks` 里的 `as_array_lenient` 换回裸 `v.as_array()`
+/// → 本用例第一条断言红（报「必须是数组」）。
+#[test]
+fn 字符串化的blocks在本地解开而不是拒掉() {
+    let inner = r#"[{"t":"text","v":"结论正文"},{"t":"list","items":["甲","乙"]}]"#;
+    let p = parse_finish(&json!({ "status": "done", "blocks": inner }))
+        .expect("字符串化的 blocks 应被解开，而不是让模型重跑一轮");
+    assert_eq!(types(&p), vec!["text", "list"]);
+    assert_eq!(p.report.blocks[0]["v"], "结论正文");
+    assert_eq!(p.report.blocks[1]["items"], json!(["甲", "乙"]));
+
+    // 两层转义（`"\"[…]\""`）也救：这是同一个抖动的多一层。
+    let twice = serde_json::to_string(inner).unwrap();
+    let p = parse_finish(&json!({ "status": "done", "blocks": twice })).expect("两层转义也应解开");
+    assert_eq!(types(&p), vec!["text", "list"]);
+
+    // 走**生产入口** `execute`（工具装配走的就是它）：模型拿到的是 ok:true，
+    // 而不是一句形状报错再白跑一轮。
+    let out = execute(&json!({ "status": "done", "blocks": inner }));
+    assert_eq!(out["ok"], true, "生产入口必须真的接受它: {out}");
+    assert_eq!(out["finished"], true);
+    assert_eq!(out["blocks"][0]["v"], "结论正文");
+}
+
+/// `blocks` 写成一个**单个块对象**（忘了包数组）时，当作一块。
+///
+/// 反向对照：同上（裸 `v.as_array()` → 本用例红）。
+#[test]
+fn 单个块对象当数组的唯一条目() {
+    let p = parse_finish(&json!({
+        "status": "done",
+        "blocks": {"t": "text", "v": "一句话结论"}
+    }))
+    .expect("单个块对象应被当作一块");
+    assert_eq!(types(&p), vec!["text"]);
+    assert_eq!(p.report.blocks[0]["v"], "一句话结论");
+}
+
+/// `items` 同样被写成字符串化数组时解开（同一抖动的下一层）。
+#[test]
+fn 字符串化的items在本地解开() {
+    let p = parse_finish(&json!({
+        "status": "done",
+        "blocks": [{"t": "list", "items": "[\"甲\",\"乙\"]"}]
+    }))
+    .expect("字符串化的 items 应被解开");
+    assert_eq!(p.report.blocks[0]["items"], json!(["甲", "乙"]));
+}
+
+/// **解不开的字符串仍报原错**：容忍只能到「形状抖动」为止。
+///
+/// 反向对照：把 `as_array_lenient` 写成「字符串一律当成一项」（如 `Some(vec![v.clone()])`）
+/// → 本用例红（乱码被当内容而不是报错）。
+#[test]
+fn 解不开的blocks字符串仍然报错() {
+    for bad in ["x", "[{这不是 JSON", "123", "null"] {
+        let e = parse_finish(&json!({ "status": "done", "blocks": bad }))
+            .expect_err(&format!("解不开的 blocks 必须报错: {bad}"));
+        assert!(
+            e.contains("必须是数组") || e.contains("至少") || e.contains("不能为空"),
+            "报错要说清是形状问题: {bad} → {e}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 外层形状
 // ---------------------------------------------------------------------------
 

@@ -43,6 +43,17 @@
 //! **形状校验与归一**（按 `t` 取字段、去首尾空白），不做任何长度裁剪。
 //!
 //! 唯一校验点是 [`validate_blocks`]，`finish_task` 使用。
+//!
+//! ## 一处容忍：形状抖动不报错（2026-12-04）
+//!
+//! 线上实测：本会话 5 次 `finish_task` 被拒全是同一条「blocks 必须是数组」。看库里的原文，
+//! 它们都是 `{"status":"done","blocks":"[{…}]"}`——整份参数是合法 JSON，**只有 `blocks`
+//! 那一格是被转义过的 JSON 文本**（以及偶发的「只写了一个块对象、没包数组」）。而同一段内容
+//! 模型下一轮就写成了正常数组。
+//!
+//! 所以这不是「模型不会写」，是一次双重编码抖动；为此拒掉一次、让模型再跑一轮（真实上游请求）
+//! 代价高得多。容忍只做到「形状」为止（[`as_array_lenient`]）：能解析成 JSON 的字符串就解开、
+//! 单个块对象就当作一块；**解不开的字符串仍报原错**——把乱码当内容比让模型重写一次坏得多。
 
 use serde_json::{json, Map, Value};
 
@@ -91,7 +102,8 @@ pub fn report_contract() -> &'static str {
      - md: {\"t\":\"md\",\"title\":\"细节\",\"v\":\"Markdown 正文\"}\n\
      - note: {\"t\":\"note\",\"tone\":\"warn\",\"v\":\"需要注意的一句\"}\n\
      title 可选；tone 取 info | ok | warn | err。items 的写法随 t 变：list 直接写字符串，\
-     checks / files / kv 写对象（字段见上）。"
+     checks / files / kv 写对象（字段见上）。\n\
+     **blocks 直接写成 JSON 数组**：不要再把它包成字符串，也不要只写一个块对象。"
 }
 
 /// The structured schema for the `blocks` array.
@@ -434,16 +446,58 @@ pub fn validate_status(status: &str) -> Result<(), String> {
 /// - 空块（空正文 / 空条目）**保留**：它在屏幕上只是一行空，而静默丢掉会让模型
 ///   以为自己写对了、用户看到少了一段。整份都没内容由 [`parse_finish`] 单独拦。
 fn validate_blocks(v: &Value) -> Result<Report, String> {
-    let list = match v {
-        Value::Array(list) => list,
-        Value::Null => return Err("blocks 不能为空数组或 null".into()),
-        _ => return Err("blocks 必须是数组（每个块是 {t, …}）".into()),
+    // 「形状」的两类真实抱死先在这里救，不报错：
+    // ① `blocks` 是一段**转义过的 JSON 文本**（模型双重编码）；
+    // ② `blocks` 是一个**单个块对象**（忘了包数组）。
+    // 两者在库里的现场与「模型下一轮就写对了」一一对应（2026-12-04 查到 5 条全是这个样子），
+    // 所以它们不是「不会写」，而是抖动——为此拒掉一次、让模型再跑一轮（真实上游请求）贵得多。
+    let list = match as_array_lenient(v) {
+        Some(list) => {
+            if !v.is_array() {
+                tracing::warn!(
+                    kind = if v.is_string() { "string" } else { "object" },
+                    "finish_task 的 blocks 不是一个数组（模型把 JSON 写成了字符串/单块），已在本地按容忍规则解开"
+                );
+            }
+            list
+        }
+        None if v.is_null() => return Err("blocks 不能为空数组或 null".into()),
+        // 解不出来就报原本那条错：**把乱码当内容**比让模型重写一次坏得多。
+        None => return Err("blocks 必须是数组（每个块是 {t, …}）".into()),
     };
     let mut blocks: Vec<Value> = Vec::with_capacity(list.len());
-    for raw in list {
+    for raw in &list {
         blocks.push(normalize_block(raw)?);
     }
     Ok(Report { blocks })
+}
+
+/// 把「被当成字符串又塞回来的 JSON」解开（最多两层）。
+///
+/// 只在**能解析成 JSON** 时才替换；解析失败原样返回，让调用方报它本来该报的错。
+/// 两层是上限：`"\"[…]\""` → `"[…]"` → `[…]`，再多就不是抖动而是另一回事了。
+fn unescape_json(v: &Value) -> Value {
+    let mut cur = v.clone();
+    for _ in 0..2 {
+        let Value::String(s) = &cur else { break };
+        let Ok(parsed) = serde_json::from_str::<Value>(s.trim()) else {
+            break;
+        };
+        cur = parsed;
+    }
+    cur
+}
+
+/// 宽容取数组：解一层字符串化 JSON，并把「单个对象」当成只有一个元素。
+///
+/// 返回 `None` 表示**确实不是数组**（数字 / 布尔 / 解不开的字符串），由调用方报错——
+/// 「宽容」只能宽到「形状抖动」为止，不得宽到「猜模型的意图」。
+fn as_array_lenient(v: &Value) -> Option<Vec<Value>> {
+    match unescape_json(v) {
+        Value::Array(list) => Some(list),
+        obj @ Value::Object(_) => Some(vec![obj]),
+        _ => None,
+    }
 }
 
 /// 归一化单个块：`t` 必填非空；其余字段按 `t` 分派。
@@ -620,30 +674,39 @@ where
 fn take_table(obj: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<(), String> {
     let head: Vec<Value> = match obj.get("head") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(list)) => list
-            .iter()
-            .map(|c| Value::String(norm_text(&value_text(c))))
-            .collect(),
-        Some(_) => return Err("blocks[].head 必须是字符串数组".into()),
+        Some(v) => match as_array_lenient(v) {
+            Some(list) => list
+                .iter()
+                .map(|c| Value::String(norm_text(&value_text(c))))
+                .collect(),
+            None => return Err("blocks[].head 必须是字符串数组".into()),
+        },
     };
     let cols = head.len();
     let rows: Vec<Value> = match obj.get("rows") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(list)) => list
-            .iter()
-            .map(|row| match row {
-                Value::Array(cells) => Value::Array(
-                    cells
-                        .iter()
-                        .take(if cols > 0 { cols } else { usize::MAX })
-                        .map(|c| Value::String(norm_text(&value_text(c))))
-                        .collect(),
-                ),
-                // 单值行：当作单列表格，避免整行被丢。
-                other => Value::Array(vec![Value::String(norm_text(&value_text(other)))]),
-            })
-            .collect(),
-        Some(_) => return Err("blocks[].rows 必须是二维数组".into()),
+        Some(v) => match as_array_lenient(v) {
+            None => return Err("blocks[].rows 必须是二维数组".into()),
+            Some(list) => list
+                .iter()
+                .map(|row| match row {
+                    // 行本身也可能是字符串化的一维数组（同一个抖动）。
+                    Value::Array(_) | Value::String(_) => {
+                        let cells = as_array_lenient(row)
+                            .unwrap_or_else(|| vec![Value::String(norm_text(&value_text(row)))]);
+                        Value::Array(
+                            cells
+                                .iter()
+                                .take(if cols > 0 { cols } else { usize::MAX })
+                                .map(|c| Value::String(norm_text(&value_text(c))))
+                                .collect(),
+                        )
+                    }
+                    // 单值行：当作单列表格，避免整行被丢。
+                    other => Value::Array(vec![Value::String(norm_text(&value_text(other)))]),
+                })
+                .collect(),
+        },
     };
     out.insert("head".into(), Value::Array(head));
     out.insert("rows".into(), Value::Array(rows));
@@ -692,8 +755,11 @@ where
 {
     match obj.get("items") {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(list)) => Ok(list.iter().filter_map(&f).collect()),
-        Some(_) => Err("blocks[].items 必须是数组".into()),
+        // 与 `blocks` 同一类抖动：`items` 整段写成转义过的 JSON 文本。
+        Some(v) => match as_array_lenient(v) {
+            Some(list) => Ok(list.iter().filter_map(&f).collect()),
+            None => Err("blocks[].items 必须是数组".into()),
+        },
     }
 }
 
