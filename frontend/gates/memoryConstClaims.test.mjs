@@ -141,8 +141,7 @@ const SKIP = new Map([
   ['配置与装配.md:MAX_MEMORY_DESC_CHARS', '同上'],
   ['工具层与输出上限.md:MAX_BYTES', '只写「唯一来源」，不给数值'],
   ['命令与提问.md:ANSWER_TIMEOUT_SECS', '只列举常量名，不给数值'],
-  ['后台任务计时契约.md:ASYNC_HARD_LIMIT', '只列举常量名，不给数值'],
-  ['后台任务计时契约.md:SSE_IDLE_TIMEOUT_SECS', '只列举常量名，不给数值'],
+  ['agent-任务生命周期.md:ASYNC_HARD_LIMIT', '只列举常量名，不给数值'],
   ['7x24有界性.md:MAX_TASKS', '只写「总量上限」，数值在下一行叙述里'],
 ])
 

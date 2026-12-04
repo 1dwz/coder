@@ -515,3 +515,27 @@ SQL 与 Go 类型从一份 schema 生成；本仓是**手写 SQL + 手工 `row_t
 
 **同类问题的判据**：任何「像 JSON 但其实是字符串」的字段报错，先去看库里那次
 `tool_calls` 的原文，判断是「模型不会写」还是「双重编码抖动」——两者的处置相反。
+
+## 优化指令（polish）的全量上下文（原 `指令优化全量上下文.md`，2026-12-05 合并）
+
+适用条件：改 `crates/app/src/polish*`、`rules::render_full_for_prompt`、
+`memory::render_full_for_prompt`，或排查「点优化很慢 / 注入到底多大 / 缓存有没有命中」。
+设计取舍见 `docs/DESIGN-system-instruction.md` §6.2 与 `docs/CONFIGURATION.md`。
+
+- **两档渲染不是一份**：主对话每 run 用 `rules::render_for_prompt(touched)` + `memory::render_for_prompt`
+  （索引行）；polish 用 `rules::render_full_for_prompt` + `memory::render_full_for_prompt`（正文）。
+  两条链共用 `collect`，只有渲染函数不同；`frontend/gates/polishContract.test.mjs` 的「上下文来源」
+  读的是**全量那两个函数名**，改回索引档立刻红。
+- **全量档 28.4 万字符 / `input_token` 13.9 万**；同前缀第二次 `cache_read_token` 13.888 万
+  （**99.93% 命中**），而端到端只从 40.3s 降到 37.0s——**瓶颈是输出生成，不是 prefill**。
+  别用耗时判断缓存，查网关 `request_logs.cache_read_token`。
+- **`in_chars` 不是上下文大小**：它是用户那条草稿的字符数（实测 52）；注入量看 `ctx_chars`。
+- **顺序稳定是缓存的前提**：`memory::render_full_for_prompt` 按 `path` 字典序排，不用
+  `MemoryItem::score`（层 + mtime）——顺序抖一次整份 prefill 就得重算。
+  护栏 `memory::tests::全量渲染逐字稳定且与mtime无关`。
+- **超时两级必须成对改**：服务端 `POLISH_DEADLINE_SECS = 280` < 下层 `REQUEST_TIMEOUT_SECS` 300；
+  客户端 `POLISH_TIMEOUT_MS = 320_000`（晚于服务端到期，回程余量 ≥ 10s）。标题用独立常量
+  `TITLE_TIMEOUT_MS = 120_000`（与 `TITLE_DEADLINE_SECS` 对齐），不共用 polish 那个。
+- **上游泄漏身份模板不是本仓缺陷**：flash-lite 会把 `<model_identity>` 段粘在产物末尾；
+  处置在成品侧 `decide::strip_identity_leak`（按**句**删，只认五个特征串，不收「你是」/「you are」），
+  删完不得为空，条数经 `removed_identity` 回前端。
