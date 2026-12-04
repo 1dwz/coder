@@ -1171,6 +1171,13 @@
   color: var(--text-faint);
 }
 
+/* 文件名与目录之间的分隔符：两段直接相邻会读成 `files.rscrates/app/…`。 */
+.f-peek__sep {
+  flex: none;
+  color: var(--text-faint);
+  opacity: 0.7;
+}
+
 .f-peek__at {
   flex: none;
   color: var(--accent);

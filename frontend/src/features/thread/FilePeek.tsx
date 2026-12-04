@@ -73,9 +73,13 @@ export function FilePeek({ target, onClose }: { target: PeekTarget | null; onClo
     <span className="f-peek__title">
       <span className="f-peek__name">{name}</span>
       {dir ? (
-        <span className="f-peek__dir" title={dir}>
-          {dir}
-        </span>
+        <>
+          {/* 分隔符不可省：两段直接相邻会读成 `files.rscrates/app/…`（真机标题栏就是这样）。 */}
+          <span className="f-peek__sep">·</span>
+          <span className="f-peek__dir" title={dir}>
+            {dir}
+          </span>
+        </>
       ) : null}
       {target.line ? <span className="f-peek__at">:{target.line}</span> : null}
     </span>
