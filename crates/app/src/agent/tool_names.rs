@@ -147,6 +147,8 @@ pub(crate) fn normalize_fs_tool_name(name: &str) -> String {
         "edit_file",
         "list_dir",
         "search_code",
+        // AHK 静态诊断：工具名里含下划线，模型会写成 `ahk-diagnostics` / `ahkDiagnostics`
+        "ahk_diagnostics",
         "run_command",
         "run_background",
         "wait_task",

@@ -47,6 +47,10 @@ pub fn external_full_name(prefix: &str, source: &str, separator: &str, tool: &st
 pub fn group_of(name: &str) -> &'static str {
     match name {
         "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" => "文件",
+        // AHK 静态诊断：只读、输出是一张文件清单——与文件类工具同类
+        // （子串匹配而不是引用常量：`tool_catalog → tools` 是登记在案的架构债，
+        // 不再加一条反向边）。
+        "ahk_diagnostics" => "文件",
         "run_command" | "run_background" | "wait_task" | "get_task_output" | "kill_task" => "命令",
         // 与人交互的工具单独成组：它不改变本机任何状态，能力属性与「文件 / 命令」都不同，
         // 混进「扩展能力」会让用户以为它和 MCP / 技能是一类东西（要不要让它提问，

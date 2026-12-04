@@ -183,6 +183,7 @@ const KNOWN_REVERSE_EDGES = new Map([
   ['tools -> workspaces', '工作区存在性判据'],
   ['tools -> tempfiles', '命令执行的临时落盘要按时间窗回收'],
   ['tools -> text', '工具实现的截断/安全落盘'],
+  ['tools -> paths', 'AHK 语言服务的解包目标住在数据目录下（唯一实现 `paths::data_dir`），工具要把它落盘'],
   ['rules -> tools', '规则正文要过工具下发同一判据（见 `.coder/rules/系统指令构建.md`）'],
   ['memory -> tools', '同上：记忆索引的注入判据与工具下发同源'],
   ['finish -> tools', '协议工具的参数 schema 用 tools::schema DSL'],

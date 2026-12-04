@@ -5,6 +5,7 @@
 //! - `execute()`：统一分发，**执行上下文**（cwd / vision）经 [`ToolContext`] 带外传入，
 //!   不进入工具参数 args——外部 MCP 工具因此天然不会收到私有键（见 [`ToolContext`] 文档）。
 
+pub mod ahk_lsp;
 pub mod edit;
 pub mod exec;
 pub mod fs;
@@ -208,6 +209,7 @@ impl BuiltinTools {
             .into_iter()
             .chain(std::iter::once(edit::def()))
             .chain(std::iter::once(search::def()))
+            .chain(std::iter::once(ahk_lsp::def()))
             .chain(shell_defs())
             .chain(std::iter::once(crate::ask::tool_def_def()))
             .collect()
@@ -311,7 +313,15 @@ impl BuiltinTools {
         ctx: &ToolContext,
     ) -> serde_json::Value {
         let started = std::time::Instant::now();
-        let mut resp = self.dispatch(tool, args, ctx).await;
+        let mut resp = self.dispatch(tool, &args, ctx).await;
+        // 写 AHK 脚本之后**自动**跑一次静态诊断，把结果接在同一条工具结果后面。
+        //
+        // 位置选在这里的理由：`execute` 是全部内置工具调用的唯一漏斗（手动工具、子代理、
+        // 任何调用方都经过它），因此「改了 .ahk 就一定有诊断」是一个结构性保证，
+        // 而不是「模型记得调 ahk_diagnostics」这种靠自觉的约定。判据与文案住 `ahk_lsp`。
+        if matches!(tool, "write_file" | "edit_file") {
+            ahk_lsp::after_write(ctx, tool, &args, &mut resp).await;
+        }
         resp.duration_ms = Some(started.elapsed().as_millis() as u64);
         results_to_json(resp, tool)
     }
@@ -319,23 +329,24 @@ impl BuiltinTools {
     async fn dispatch(
         &self,
         tool: &str,
-        args: serde_json::Value,
+        args: &serde_json::Value,
         ctx: &ToolContext,
     ) -> common::ExecuteResponse {
         // cwd 走带外上下文（不再从 args 提取）：内置工具的执行隔离目录由 agent 循环注入 ctx，
         // 与模型提供的调用参数彻底解耦（旧实现 `args.get("cwd")` 是私有键污染工具参数的根源）。
         let cwd = ctx.cwd().to_path_buf();
         match tool {
-            "read_file" => fs::read_file(ctx, &args).await,
-            "write_file" => fs::write_file(&cwd, &args).await,
-            "edit_file" => edit::run(&cwd, &args).await,
-            "list_dir" => fs::list_dir(&cwd, &args).await,
-            "search_code" => search::run(ctx, &args).await,
-            "run_command" => exec::run_command(cwd, &args, &self.sh).await,
-            "run_background" => tasks::run_background(&self.tm, &self.sh, cwd, &args, ctx).await,
-            "wait_task" => tasks::wait_task(&self.tm, &args, ctx).await,
-            "get_task_output" => tasks::get_task_output(&self.tm, &args).await,
-            "kill_task" => tasks::kill_task(&self.tm, &args).await,
+            "read_file" => fs::read_file(ctx, args).await,
+            "write_file" => fs::write_file(&cwd, args).await,
+            "edit_file" => edit::run(&cwd, args).await,
+            "list_dir" => fs::list_dir(&cwd, args).await,
+            "search_code" => search::run(ctx, args).await,
+            ahk_lsp::TOOL_NAME => ahk_lsp::run(ctx, args).await,
+            "run_command" => exec::run_command(cwd, args, &self.sh).await,
+            "run_background" => tasks::run_background(&self.tm, &self.sh, cwd, args, ctx).await,
+            "wait_task" => tasks::wait_task(&self.tm, args, ctx).await,
+            "get_task_output" => tasks::get_task_output(&self.tm, args).await,
+            "kill_task" => tasks::kill_task(&self.tm, args).await,
             // 交互式工具：会一直等到用户作答（或超时/取消）。
             // 时限取自 `ctx.ask_timeout_secs`——由唯一构造点按设置 `ask_timeout_secs` 写入
             // （见 `ask::setting_ask_timeout`）。这里读 ctx 而不是直接读常量：
@@ -344,7 +355,7 @@ impl BuiltinTools {
             crate::ask::TOOL_NAME => {
                 crate::ask::execute(
                     ctx.ask.as_ref(),
-                    &args,
+                    args,
                     std::time::Duration::from_secs(ctx.ask_timeout_secs),
                 )
                 .await
@@ -358,7 +369,7 @@ impl BuiltinTools {
                 if self.is_dynamic_tool(other) {
                     common::ExecuteResponse::ok(format!(
                         "动态工具 {other} 已执行（未绑定执行体）：{}",
-                        serde_json::to_string(&args).unwrap_or_default()
+                        serde_json::to_string(args).unwrap_or_default()
                     ))
                 } else {
                     common::ExecuteResponse::err(format!("未知工具: {other}"))

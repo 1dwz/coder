@@ -10,6 +10,8 @@ fn dispatch_covers_all_defs() {
         "list_dir",
         "edit_file",
         "search_code",
+        // AHK 静态诊断：插在 search_code 之后、shell 系列之前（与 builtin_defs 的串联顺序一致）
+        "ahk_diagnostics",
         "run_command",
         "run_background",
         "wait_task",
