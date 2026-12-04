@@ -7,12 +7,12 @@ import type { LlmModel, Settings, SettingsPatch } from '@/api/types'
  * ① 导航项；② 内容区标题与一句话说明；③ 搜索匹配。
  * 散在 JSX 里必然出现「搜得到但点进去没有说明」这类不一致。
  *
- * 设置是覆盖式大弹窗，**七个分区**：`general` / `role` / `models` / `extensions` /
- * `integrations` / `runtime` / `preview`。只读清单归 `preview`（看），能改的按
- * 「改什么」归其余五个（改）——用户找「改什么」时不必先分辨哪个入口是只读的。
+ * 设置是覆盖式大弹窗，**八个分区**：`general` / `role` / `models` / `extensions` /
+ * `integrations` / `schedules` / `runtime` / `preview`。只读清单归 `preview`（看），能改的按
+ * 「改什么」归其余六个（改）——用户找「改什么」时不必先分辨哪个入口是只读的。
  */
 
-export const SETTINGS_TABS = ['general', 'role', 'models', 'extensions', 'integrations', 'runtime', 'preview'] as const
+export const SETTINGS_TABS = ['general', 'role', 'models', 'extensions', 'integrations', 'schedules', 'runtime', 'preview'] as const
 
 export type SettingsTab = (typeof SETTINGS_TABS)[number]
 
@@ -97,6 +97,16 @@ export const SETTINGS_TAB_INFO: readonly SettingsTabInfo[] = [
       '工具 tool 注入 lifecycle lazy whenUse 重载 reload',
   },
   {
+    key: 'schedules',
+    ico: '⟳',
+    label: '定时',
+    desc: '按「工作目录 + 指令 + 排期」自动开跑的任务：列表、启停、立即运行。',
+    keywords:
+      '定时 schedule scheduled cron 排期 计划 自动化 automation 周期 interval ' +
+      '定时任务 到点 触发 trigger 启动 start 工作目录 cwd 指令 prompt 立即运行 run now ' +
+      '每天 每小时 工作日 定时跑',
+  },
+  {
     key: 'runtime',
     ico: '◷',
     label: '运行',
@@ -130,6 +140,7 @@ export const TAB_ALIAS: Readonly<Record<string, SettingsTab>> = {
   models: 'models',
   extensions: 'extensions',
   integrations: 'integrations',
+  schedules: 'schedules',
   runtime: 'runtime',
   preview: 'preview',
 }

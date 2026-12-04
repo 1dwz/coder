@@ -38,6 +38,8 @@ mod chat;
 /// 会话目标（`/goal`）：读、命令、清除。
 mod goal;
 mod health;
+/// 定时任务（`/api/schedules`）：列表 / 新建 / 改 / 删 / 立即运行。
+mod schedules;
 mod sessions;
 mod settings;
 mod table;

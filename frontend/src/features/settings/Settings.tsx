@@ -15,6 +15,7 @@ import { ModelsSection } from '@/features/settings/sections/Models'
 import { ExtensionsSection } from '@/features/settings/sections/Extensions'
 import { IntegrationsSection } from '@/features/settings/sections/Integrations'
 import { RuntimeSection } from '@/features/settings/sections/Runtime'
+import { SchedulesSection } from '@/features/settings/sections/Schedules'
 import { PreviewSection } from '@/features/settings/sections/Preview'
 import { RoleSection } from '@/features/settings/sections/Role'
 
@@ -32,8 +33,23 @@ const SAVED_FLASH_MS = 2500
  * 只有它们面前那句「改动即时生效，无需保存」是**真的**；运行与预览全是只读读数
  * （唯一能按的是重试 / 刷新），在那里说「改动即时生效」是一句空话，
  * 也会让「这里是不是有个隐藏的保存步骤」重新变成疑问。
+ * 「定时」不在这张表里：它有显式保存按钮（见 `footNote`）。
  */
 const WRITE_TABS: readonly SettingsTab[] = ['general', 'role', 'models']
+
+/**
+ * 底栏那一句说明（**三种口径**，不能只有两种）。
+ *
+ * 「改了就落盘」与「读完就没别的事」是两回事，而「定时」既不是前者也不是后者：
+ * 它的读数是服务端的，但新建/修改有**显式保存按钮**（一条定时任务有五个字段，
+ * 边打边存会把半截配置写成真的排期）。所以它必须有自己的说法——
+ * 说「改动即时生效」会让人打完标题就走，说「只读」会让人以为没法新增。
+ */
+function footNote(tab: SettingsTab): string {
+  if (WRITE_TABS.includes(tab)) return '改动即时生效，无需保存。'
+  if (tab === 'schedules') return '服务端读数；新建与修改需点保存。'
+  return '只读分区：读数来自服务端。'
+}
 
 /**
  * 设置：**一个大弹窗**（覆盖在会话之上），不是全屏页面。
@@ -143,7 +159,7 @@ export function Settings({
             说「改动即时生效」既没对象，又会让人去找那个不存在的保存步骤。
           */}
           <span className="f-set__foot-note">
-            {WRITE_TABS.includes(tab) ? '改动即时生效，无需保存。' : '只读分区：读数来自服务端。'}
+            {footNote(tab)}
           </span>
           <span className="f-set__spacer" />
           <span className="f-set__foot-hint">Esc 关闭</span>
@@ -208,6 +224,7 @@ export function Settings({
               ) : null}
               {tab === 'extensions' ? <ExtensionsSection cwd={cwd} /> : null}
               {tab === 'integrations' ? <IntegrationsSection cwd={cwd} /> : null}
+              {tab === 'schedules' ? <SchedulesSection cwd={cwd} /> : null}
               {tab === 'runtime' ? <RuntimeSection sessionId={sessionId} /> : null}
               {tab === 'preview' ? (
                 <PreviewSection cwd={cwd} sessionId={sessionId} settings={settings} />

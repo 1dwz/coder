@@ -239,6 +239,41 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             rounds INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL
         );
+        -- 定时任务（v15）：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
+        --
+        -- 为什么不把「这次跑成没成功」抄一列进来：run 的状态只有 `runs` 一个作者，
+        -- 抄一份的结果是两边都不报错而界面说错（`服务器权威.md`）。列表查询现取。
+        --
+        -- 时间列的口径：`next_run_at` / `last_run_at` / `last_skip_at` 是**整数纪元秒**
+        -- （cron 运算是整数运算，不需要时区解释，也不参与字符串比较）；
+        -- `created_at` / `updated_at` 仍按全仓口径存本地偏移 RFC3339。
+        --
+        -- 规模上限 = 用户手工创建的条数（插入语句里同一 SQL 把关），随
+        -- `delete_scheduled_task` 精确删除，不存在只增不删的路径。
+        CREATE TABLE IF NOT EXISTS scheduled_tasks(
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            -- 任务的工作目录（会话 cwd）：规则 / 记忆 / 技能 / MCP 项目层都按它解析
+            cwd TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            -- 'cron'（spec = 5 字段表达式）或 'interval'（spec = 秒数）
+            kind TEXT NOT NULL,
+            spec TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            -- 下一次触发的 Unix 秒；0 = 尚未计算
+            next_run_at INTEGER NOT NULL DEFAULT 0,
+            -- 该任务专属会话：首次触发时创建，之后每次触发都复用它（用户点得进去）
+            session_id TEXT,
+            last_run_at INTEGER,
+            last_run_id TEXT,
+            -- 最近一次**触发**失败的原因（建会话/建 run 失败、排期解析失败）
+            last_error TEXT,
+            last_skip_at INTEGER,
+            last_skip_reason TEXT,
+            run_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
 ",
     )?;
     Ok(())
@@ -269,7 +304,10 @@ pub(in crate::db) fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
         -- v12：按会话回收 / 历史查询成功执行行（门禁本身只认 run_id）。
         CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
         -- v12 历史索引：旧返工计数按会话筛（当前只用于级联删与过期清理）。
-        CREATE INDEX IF NOT EXISTS idx_acceptance_team ON acceptance_rounds(team_session_id, updated_at);",
+        CREATE INDEX IF NOT EXISTS idx_acceptance_team ON acceptance_rounds(team_session_id, updated_at);
+        -- v15：到点触发每 `schedule::TICK_SECS` 跑一次的过滤与排序（`enabled` + `next_run_at`）。
+        CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due
+            ON scheduled_tasks(enabled, next_run_at);",
     )?;
     // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
     // （应用层 check-then-insert 非原子，两个并发 /api/chat 可双双通过检查）。
@@ -311,6 +349,14 @@ pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result
     conn.execute("DELETE FROM session_todos WHERE session_id=?1", [id])?;
     // 目标：一行一个会话，随会话一起走。漏删的形态同样是「库只涨不缩、没有报错」。
     conn.execute("DELETE FROM session_goals WHERE session_id=?1", [id])?;
+    // 定时任务指向该会话的引用：会话被删后那个 id 就是个悬空指针（本库没开
+    // `PRAGMA foreign_keys`，不会自动清）。清成 NULL 后下次到点会新建一条会话；
+    // 不清也不会崩（`schedule::resolve_session` 会看会话是否还在），但库里留着一批
+    // 悬空 id 会让「这个任务上次跑在哪」永远指向一条打不开的会话。
+    conn.execute(
+        "UPDATE scheduled_tasks SET session_id=NULL WHERE session_id=?1",
+        [id],
+    )?;
     // 已移除编排功能的两个历史表：仍按旧归属列级联删，避免旧库留下孤儿行。
     conn.execute("DELETE FROM team_tasks WHERE team_session_id=?1", [id])?;
     // 返工计数：同样以队长会话为归属。漏删的后果是「同一个 scope 名在新会话里继续吃

@@ -51,6 +51,13 @@ export const queryKeys = {
   mcpOf: (cwd: string | null) => ['mcp', cwd ?? ''] as const,
   plugins: ['plugins'] as const,
   tasks: ['tasks'] as const,
+  /**
+   * 定时任务清单。
+   *
+   * 全局读数（不分工作区）：一条任务自带它自己的工作目录，与「当前会话在哪个工作区」无关。
+   * 下一次触发时刻会在跑完一轮后被推进，所以这个 key 有轮询（见 `useSchedules`）。
+   */
+  schedules: ['schedules'] as const,
   runs: (sessionId: string) => ['runs', sessionId] as const,
   modelCatalog: (q: string) => ['modelCatalog', q] as const,
   pins: ['pins'] as const,
@@ -291,8 +298,7 @@ export function useBackgroundTasks() {
   })
 }
 
-/** 任务历史（全部会话；只取最近 50 条）。 */
-export function useRuns(sessionId: string | null) {
+/** 任务历史（全部会话；只取最近 50 条）。 */export function useRuns(sessionId: string | null) {
   return useQuery({
     queryKey: queryKeys.runs(sessionId ?? ''),
     queryFn: ({ signal }) => api.runs({ sessionId: sessionId ?? undefined, limit: 50, signal }),
@@ -456,6 +462,26 @@ export function useSessionTokens(sessionId: string | null) {
     refetchInterval: sessionId ? 30_000 : false,
     // token 统计是**读数**：读失败就显示上次的读数（或空），不必惊动用户。
     // 它不影响任何操作，弹错误只会让人以为任务坏了。
+    retry: 0,
+  })
+}
+
+/**
+ * 定时任务清单（设置弹窗「定时」分区）。
+ *
+ * 轮询 15s：`next_run_at` 是**服务端**推进的（到点检查每 20 秒一轮），
+ * 而前端收不到任何「它跑了一轮」的事件——不轮询的话，界面上的「下次触发」
+ * 会一直停在上一次的读数，看起来像排期没生效。
+ *
+ * 有待跑任务时更快（5s）：用户盯着「还有 10 秒」那几行，慢一拍就像卡住了。
+ * 没有任务时完全不轮询：空表不会自己变出内容（要变是用户新建，那条路径会失效本 key）。
+ */
+export function useSchedules() {
+  return useQuery({
+    queryKey: queryKeys.schedules,
+    queryFn: ({ signal }) => api.schedules(signal),
+    staleTime: 5_000,
+    refetchInterval: (q) => ((q.state.data?.tasks.length ?? 0) > 0 ? 15_000 : false),
     retry: 0,
   })
 }

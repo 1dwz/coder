@@ -242,6 +242,71 @@ export type SessionTodosResponse = {
   run_exists?: boolean
 }
 
+// ---- 定时任务（`db::ScheduledTask` 的序列化形状） ----
+
+/** 排期种类：5 字段 cron 表达式，或固定间隔（`spec` 是秒数）。 */
+export type ScheduleKind = 'cron' | 'interval'
+
+/**
+ * 一条定时任务（`GET /api/schedules` 的 `tasks[]`）。
+ *
+ * 三条来自服务端的约定，界面不要自己推翻：
+ * - `next_run_at` / `last_run_at` / `last_skip_at` 是**整数纪元秒**（不是 ISO 字符串，
+ *   也不是本地时间文本）：显示时自己格式化成当地时间，别把毫秒乘错；
+ * - `last_run_status` / `last_run_error` 是 `runs` 表的**投影**（后端现取），
+ *   不是这个任务自己的字段——所以「最近一次跑成没成」永远与任务历史一致；
+ * - `session_id` 是服务端为它开的那条会话（首触发时创建）。它可能因为用户删了会话
+ *   而暂时为空，下一次触发会自动重建，界面不需要猜。
+ */
+export type ScheduledTask = {
+  id: string
+  title: string
+  /** 任务的工作目录（会话 cwd） */
+  cwd: string
+  /** 每次到点提交的任务指令 */
+  prompt: string
+  kind: ScheduleKind
+  /** cron 表达式（`kind==='cron'`）或间隔秒数字符串（`kind==='interval'`） */
+  spec: string
+  enabled: boolean
+  next_run_at: number
+  session_id?: string
+  last_run_at?: number
+  last_run_id?: string
+  /** 最近一次**触发**失败的原因（建会话/建 run 失败、排期无法解析） */
+  last_error?: string
+  last_skip_at?: number
+  last_skip_reason?: string
+  run_count: number
+  created_at: string
+  updated_at: string
+  last_run_status?: string
+  last_run_error?: string
+}
+
+/** `GET /api/schedules`：全部任务 + 服务端给的条数上限（界面不硬编码）。 */
+export type SchedulesResponse = {
+  tasks: ScheduledTask[]
+  limit: number
+}
+
+/** 新建/更新时提交的字段（服务端 `deny_unknown_fields`：多带字段会 422）。 */
+export type ScheduleDraft = {
+  title: string
+  cwd: string
+  prompt: string
+  kind: ScheduleKind
+  spec: string
+  enabled: boolean
+}
+
+/** `POST /api/schedules/:id/run` 的回执（202）。 */
+export type ScheduleRunResponse = {
+  ok: boolean
+  run_id: string
+  session_id: string
+}
+
 // ---- 消息（db::Message 的序列化形状） ----
 
 /**

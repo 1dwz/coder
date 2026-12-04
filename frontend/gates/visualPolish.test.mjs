@@ -408,7 +408,7 @@ t('⑦ 导航图标只用普通符号字形，不用 emoji（U+1F300+）', () =>
    */
   const icons = [...MODEL.matchAll(/ico:\s*'([^']+)'/g)].map((m) => m[1])
   // 数字只守「解析没失联」：分区增删时跟着改这里，别让它变成分区数的第二作者。
-  assert.ok(icons.length === 7, `应解析到 7 个图标，实际 ${icons.length}（判据已失联）`)
+  assert.ok(icons.length === 8, `应解析到 8 个图标，实际 ${icons.length}（判据已失联）`)
   const bad = icons.filter((c) => [...c].some((ch) => (ch.codePointAt(0) ?? 0) >= 0x1f000))
   assert.deepEqual(
     bad,

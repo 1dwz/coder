@@ -14,6 +14,7 @@ use axum::http::Request;
 use tower::ServiceExt as _;
 
 mod bgtask;
+mod schedules;
 
 /// `GET uri` 并把响应体解析成 JSON，返回 `(状态码, JSON)`（三处端点用例共用）。
 ///

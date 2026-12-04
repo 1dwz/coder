@@ -1,0 +1,274 @@
+//! 定时任务端点的契约：校验文案、状态码、合并式更新与「不叠加」。
+//!
+//! 为什么在路由层再验一遍（领域层已有单测）：状态码与文案是**界面唯一能读到的东西**
+//! ——400/404/409 混用会让前端把「参数写错」显示成「服务器坏了」。这里逐条钉住。
+
+use super::*;
+use axum::body::Body;
+
+/// 发一条请求，返回 `(状态码, JSON)`；204 时体为 `Value::Null`。
+async fn send(
+    app: axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let builder = Request::builder().method(method).uri(uri);
+    let req = match body {
+        Some(v) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string())),
+        None => builder.body(Body::empty()),
+    }
+    .expect("构造请求失败");
+    let resp = app.oneshot(req).await.expect("路由未响应");
+    let status = resp.status();
+    if status == StatusCode::NO_CONTENT {
+        return (status, serde_json::Value::Null);
+    }
+    let bytes = to_bytes(resp.into_body(), 256 * 1024)
+        .await
+        .expect("读响应体失败");
+    // 抽取器层面的拒绝（422）在本测试里是**纯文本**：`jsonify_extractor_errors`
+    // 挂在 `app::http_app` 上，而这里走的是裸 `routes::router()`（鉴权门要
+    // `ConnectInfo`，oneshot 拿不到）。所以解析失败时把原文塞进 `raw` 而不是 panic
+    // ——那条用例要断言的正是「服务端点名了哪个字段」。
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, json)
+}
+
+fn body(dir: &std::path::Path, kind: &str, spec: &str) -> serde_json::Value {
+    serde_json::json!({
+        "title": "每日巡检",
+        "cwd": dir.to_string_lossy(),
+        "prompt": "看一遍构建日志",
+        "kind": kind,
+        "spec": spec,
+        "enabled": true,
+    })
+}
+
+/// 非法草稿：400 + 文案点出要改哪里（不是「参数错误」这种没法行动的话）。
+#[tokio::test]
+async fn 新建校验失败给400与可执行文案() {
+    let (state, dir) = crate::test_support::state("sched-api-validate");
+    let app = crate::routes::router().with_state(state);
+
+    // 相对路径
+    let mut b = body(&dir, "cron", "0 9 * * *");
+    b["cwd"] = serde_json::json!("relative/path");
+    let (status, v) = send(app.clone(), "POST", "/api/schedules", Some(b)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("绝对路径"),
+        "文案要点出是路径问题: {v}"
+    );
+
+    // 坏 cron
+    let (status, v) = send(
+        app.clone(),
+        "POST",
+        "/api/schedules",
+        Some(body(&dir, "cron", "0 9 * *")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("5 段"),
+        "文案要点出段数问题: {v}"
+    );
+
+    // 未知字段：**当场 422**，不静默忽略（静默忽略的表现是「设置了却不生效」）
+    let mut b = body(&dir, "cron", "0 9 * * *");
+    b["next_run_at"] = serde_json::json!(123);
+    let (status, v) = send(app, "POST", "/api/schedules", Some(b)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "服务端事实（next_run_at）由服务端算，前端带上就该被拒: {v}"
+    );
+    assert!(
+        v["raw"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("next_run_at"),
+        "拒绝文案要点名是哪一段多余: {v}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 建 → 列 → 改 → 删 全链路的状态码与形状。
+#[tokio::test]
+async fn 定时任务增删改查往返() {
+    let (state, dir) = crate::test_support::state("sched-api-crud");
+    let app = crate::routes::router().with_state(state);
+
+    let (status, created) = send(
+        app.clone(),
+        "POST",
+        "/api/schedules",
+        Some(body(&dir, "cron", "0 9 * * *")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("必须返回 id").to_string();
+    assert_eq!(created["enabled"], true);
+    assert!(
+        created["next_run_at"].as_u64().unwrap_or(0) > 0,
+        "服务端要算出下一次触发时刻: {created}"
+    );
+
+    let (status, listed) = send(app.clone(), "GET", "/api/schedules", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["tasks"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!(
+        listed["limit"].as_i64(),
+        Some(crate::schedule::MAX_SCHEDULES),
+        "上限要由服务端给出，界面不硬编码"
+    );
+
+    // 只改标题：其余字段保持原值（合并语义），且下一次触发时刻仍在未来
+    let patch = serde_json::json!({ "title": "改名后的巡检" });
+    let (status, updated) = send(
+        app.clone(),
+        "PATCH",
+        &format!("/api/schedules/{id}"),
+        Some(patch),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["title"], "改名后的巡检");
+    assert_eq!(updated["spec"], "0 9 * * *", "没发的字段必须保持原值");
+    assert_eq!(updated["prompt"], "看一遍构建日志");
+
+    // 改排期：下一次触发时刻必须跟着重算（否则「改了排期按旧时刻跑」）
+    let before = updated["next_run_at"].as_u64().unwrap_or(0);
+    let patched_at = crate::clock::unix_secs();
+    let patch = serde_json::json!({ "kind": "interval", "spec": "3600" });
+    let (status, updated) = send(
+        app.clone(),
+        "PATCH",
+        &format!("/api/schedules/{id}"),
+        Some(patch),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["kind"], "interval");
+    assert_eq!(updated["spec"], "3600");
+    let after = updated["next_run_at"].as_u64().unwrap_or(0);
+    assert_ne!(after, before, "换了排期就必须重算下一次（不能用旧时刻）");
+    assert!(
+        after >= patched_at + 3600 && after <= patched_at + 3600 + 5,
+        "间隔 1 小时的下一次应约等于「现在 + 3600」：{after} vs {}",
+        patched_at + 3600
+    );
+
+    // 不存在的 id：404（三种动词都要一致，不能一个 404 一个 200）
+    for (method, uri_suffix, payload) in [
+        ("PATCH", "", Some(serde_json::json!({ "title": "x" }))),
+        ("DELETE", "", None),
+        ("POST", "/run", None),
+    ] {
+        let (status, v) = send(
+            app.clone(),
+            method,
+            &format!("/api/schedules/nope{uri_suffix}"),
+            payload,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri_suffix}: {v}");
+    }
+
+    let (status, v) = send(app.clone(), "DELETE", &format!("/api/schedules/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{v}");
+    let (_, listed) = send(app, "GET", "/api/schedules", None).await;
+    assert_eq!(listed["tasks"].as_array().map(|a| a.len()), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 立即运行：202 + 真的建出 run；会话里已有活跃任务时 409（不叠加）。
+#[tokio::test]
+async fn 立即运行建出任务且忙时返回409() {
+    let (state, dir) = crate::test_support::state("sched-api-run");
+    let cwd = dir.to_string_lossy().to_string();
+    let (status, created) = send(
+        crate::routes::router().with_state(state.clone()),
+        "POST",
+        "/api/schedules",
+        Some(body(&dir, "interval", "3600")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap_or_default().to_string();
+
+    let (status, ran) = send(
+        crate::routes::router().with_state(state.clone()),
+        "POST",
+        &format!("/api/schedules/{id}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ran}");
+    let run_id = ran["run_id"].as_str().expect("要返回 run id").to_string();
+    let session_id = ran["session_id"]
+        .as_str()
+        .expect("要返回会话 id")
+        .to_string();
+    assert!(
+        state.db.get_run(&run_id).expect("读 run").is_some(),
+        "返回的 run 必须真实落库"
+    );
+    let task = state
+        .db
+        .get_scheduled_task(&id)
+        .expect("读回")
+        .expect("行还在");
+    assert_eq!(task.session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(task.run_count, 1, "立即运行也要记账");
+    let before_next = task.next_run_at;
+
+    // 手工登记一条活跃 entry 模拟「上一次还在跑」：本次必须 409，且**不**建新 run
+    let busy_session = state
+        .db
+        .create_scheduled_session(&cwd, "定时 · 忙")
+        .expect("建会话");
+    assert!(state
+        .runs
+        .ensure_active("run-manual-busy", &busy_session.id)
+        .is_some());
+    state
+        .db
+        .bind_scheduled_session(&id, &busy_session.id)
+        .expect("绑定");
+    let (status, v) = send(
+        crate::routes::router().with_state(state.clone()),
+        "POST",
+        &format!("/api/schedules/{id}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("还在跑"),
+        "409 的文案要说清是「上一次还没跑完」: {v}"
+    );
+    assert!(
+        state
+            .db
+            .latest_run(&busy_session.id)
+            .expect("查最新")
+            .is_none(),
+        "忙的时候不得悄悄建一条排队任务"
+    );
+    let after = state
+        .db
+        .get_scheduled_task(&id)
+        .expect("读回")
+        .expect("行还在");
+    assert_eq!(after.next_run_at, before_next, "立即运行不推进排期");
+    assert_eq!(after.run_count, 1, "被拒的那次不算跑过");
+
+    state.runs.finish("run-manual-busy");
+    let _ = std::fs::remove_dir_all(&dir);
+}

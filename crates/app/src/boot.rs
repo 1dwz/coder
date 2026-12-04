@@ -92,9 +92,9 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
 
 /// 启动序列：打开数据库 → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP client →
 /// 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` →
-/// 拉起三个常驻任务（周期维护 / MCP 热重载 / 插件热重载）。
+/// 拉起四个常驻任务（周期维护 / 定时任务到点检查 / MCP 热重载 / 插件热重载）。
 ///
-/// 局域网监听切换（第四个常驻任务）与 accept 循环不在本函数，见 [`spawn_lan_supervisor`]。
+/// 局域网监听切换（第五个常驻任务）与 accept 循环不在本函数，见 [`spawn_lan_supervisor`]。
 pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
     let data_dir = paths::data_dir();
 
@@ -202,6 +202,9 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
     // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
     spawn_maintenance(state.clone());
 
+    // 定时任务：到点检查（见 `spawn_schedule_runner` 的间隔理由）。
+    spawn_schedule_runner(state.clone());
+
     // MCP 配置监测：外部编辑/恢复 `mcp.json`（全局或项目级）后无需重启即可生效。
     spawn_mcp_watch(state.clone());
 
@@ -254,6 +257,46 @@ pub(crate) const RESIDENT_MAINTENANCE: &str = "maintenance";
 pub(crate) const RESIDENT_MCP_WATCH: &str = "mcp_watch";
 pub(crate) const RESIDENT_PLUGIN_WATCH: &str = "plugin_watch";
 pub(crate) const RESIDENT_LAN_SUPERVISOR: &str = "lan_supervisor";
+/// 定时任务的到点检查。名字进 `/api/health` 的 `residents[].name`（读数契约，只此一处）。
+pub(crate) const RESIDENT_SCHEDULE: &str = "schedule";
+
+/// 启动**定时任务**的到点检查：每 `schedule::TICK_SECS`（20s）看一眼有没有该跑的任务。
+///
+/// 三条设计取舍：
+/// - **间隔 20s 而不是 60s**：`interval` 排期的下限是 60 秒，检查周期再大就会把
+///   「每 60 秒」跑成「每 120 秒」。20 秒相对 60 秒留三倍余量，而每轮只是一条
+///   索引查询（`idx_scheduled_tasks_due`），代价可忽略。
+/// - **单轮有界**：一次最多触发 `schedule::MAX_TRIGGER_PER_ROUND` 条。进程停机一天后
+///   会有很多条同时到点，一次全触发等于给自己造一波惊群，剩下的下一轮继续。
+/// - **逐条独立成败**：`run_due` 内部对每条任务单独记成败，一条坏排期不影响其余任务；
+///   真 panic 由 [`resident::drive`] 隔离，心跳与 panic 次数进 `/api/health`。
+fn spawn_schedule_runner(state: SharedState) {
+    let handle = state
+        .residents
+        .register(RESIDENT_SCHEDULE, crate::schedule::TICK_SECS);
+    let registry = state.residents.clone();
+    tokio::spawn(async move {
+        let st = state.clone();
+        resident::drive(registry, handle, move || {
+            let state = st.clone();
+            async move {
+                let report = crate::schedule::run_due(&state);
+                // 只有真发生了事才打一行：每 20 秒一条「什么都没发生」的日志会把有用
+                // 的记录淹掉（`fired` / `skipped` / `failed` / `disabled` 全 0 = 无动作）。
+                if report != crate::schedule::RoundReport::default() {
+                    tracing::info!(
+                        fired = report.fired,
+                        skipped = report.skipped,
+                        failed = report.failed,
+                        disabled = report.disabled,
+                        "定时任务：本轮到点检查完成"
+                    );
+                }
+            }
+        })
+        .await;
+    });
+}
 
 /// 启动**常驻维护任务**：周期回收命令输出落盘文件（`%TEMP%`）与各会话工作区的
 /// 粘贴落盘文件（`.coder/tmp`）。

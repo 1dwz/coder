@@ -122,6 +122,10 @@ crates/app/src/
   ask/ finish/ todo.rs         阻塞式提问；结束任务；结构化待办（右栏「待办」块的数据源）
   goal/                        /goal 持久目标（移植自 codex）：状态机、自动续跑、预算记账、
                                get_goal / create_goal / update_goal 三个工具；表在 db/goals.rs
+  schedule/                    定时任务：「路径 + 指令 + 排期」到点开一轮普通任务。
+                               cron/ 是 5 字段表达式的解析与下一次时刻（含单测），
+                               run_due 到点建会话 + 建 run（经 RunManager 派发）；
+                               常驻循环在 boot.rs，表在 db/scheduled.rs
   workspaces.rs folders.rs pins.rs title.rs   工作区、目录、置顶别名、会话标题生成
   git/                         工作区 git 读数（右栏「Git」块的数据源，只读、有界、不写盘）
   polish.rs                    指令优化：输入区「优化指令」按钮的后端（一次非流式调用，

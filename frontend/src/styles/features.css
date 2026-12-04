@@ -4048,6 +4048,37 @@
   overflow-wrap: anywhere;
 }
 
+/*
+ * 「定时」分区（`Schedules.tsx`）的表单与列表。
+ *
+ * 表单用 grid 单列：五个字段里有三个是长文本（路径 / cron / 指令），并排会把
+ * 「路径只显示前 20 个字符」变成常态——而路径与指令正是用户要**核对**的内容。
+ * 窄屏不需要另写断点：单列本来就不溢出。
+ */
+.f-set__sched-form {
+  display: grid;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+  padding-bottom: var(--sp-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.f-set__sched-title {
+  font-size: var(--fs-115);
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 指令输入框：3 行起步，长指令可拖高；不允许横向撑破面板。 */
+.f-set__sched-prompt {
+  resize: vertical;
+  width: 100%;
+  min-height: 4.5rem;
+  font-family: inherit;
+  line-height: 1.5;
+}
+
 /* 列表行 */
 .f-set__list {
   display: grid;

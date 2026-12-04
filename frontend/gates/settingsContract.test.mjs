@@ -304,7 +304,8 @@ t('④ 分区注册表与 SETTINGS_TABS 一致，且每个 key 都有内容分�
   assert.ok(tabs, 'settingsModel.ts 里找不到 SETTINGS_TABS')
   const keys = [...tabs[1].matchAll(/'(\w+)'/g)].map((m) => m[1])
   // 2026-11-29 恢复「角色」分区（团队编排删除时被误伤）：6 → 7。
-  assert.equal(keys.length, 7, `分区数应为 7，实际 ${keys.length}`)
+  // 2026-12 新增「定时」分区（定时任务）：7 → 8。
+  assert.equal(keys.length, 8, `分区数应为 8，实际 ${keys.length}`)
 
   // 注册表里每一项都要有一条 info（导航标签 + 标题 + 说明三处同源）
   for (const k of keys) {

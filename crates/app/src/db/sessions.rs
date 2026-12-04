@@ -51,7 +51,11 @@ use super::*;
 ///   `done` / `partial` 取「至少一条 `ok=1`」，`blocked` 取「至少一条尝试（含 `ok=0`）」。
 ///   在此之前 `blocked` 由模型自己填，改完文件一次命令都不跑也能绕过整条门禁。
 ///   索引从 v13 那一步整段搬到新链尾 `v14_exec_attempts`（`indexLast` 门禁）。
-pub(crate) const SCHEMA_VERSION: i64 = 14;
+/// - 15：定时任务。新增 `scheduled_tasks` 表（一条「路径 + 指令 + 排期」，到点建一条普通
+///   会话 + 一轮普通任务）与索引 `idx_scheduled_tasks_due`（到点查询每 20 秒跑一次）。
+///   run 的状态**不抄进本表**（只有 `runs` 一个作者），列表查询现取。
+///   索引从 v14 那一步整段搬到新链尾 `v15_scheduled_tasks`（`indexLast` 门禁）。
+pub(crate) const SCHEMA_VERSION: i64 = 15;
 
 /// 归档旧库副本，返回时间戳。
 ///

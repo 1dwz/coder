@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 
 import { api } from '@/api/client'
-import type { AskSubmission, SettingsPatch } from '@/api/types'
+import type { AskSubmission, ScheduleDraft, SettingsPatch } from '@/api/types'
 import { useNotice } from '@/state/notify'
 import { queryKeys } from '@/state/query'
 import { useUi } from '@/state/ui'
@@ -102,6 +102,45 @@ export function useSettingsActions() {
     async cancelTask(id: string) {
       const r = await api.cancelTask(id)
       await qc.invalidateQueries({ queryKey: queryKeys.tasks })
+      return r
+    },
+  }
+}
+
+/**
+ * 定时任务的写动作。
+ *
+ * 与其他写动作同一纪律：`features/**` 不直接摸 `api`，缓存失效只在这里做一次。
+ *
+ * 每个动作之后都要失效 `sessions`：一次触发会**建出一条会话**（首次触发时）并改变
+ * 它的活跃态，只刷 `schedules` 会让侧栏停在旧列表上——用户点「立即运行」后侧栏没反应，
+ * 只能以为没生效。
+ */
+export function useScheduleActions() {
+  const qc = useQueryClient()
+  const invalidate = async () => {
+    await qc.invalidateQueries({ queryKey: queryKeys.schedules })
+    await qc.invalidateQueries({ queryKey: queryKeys.sessions })
+  }
+  return {
+    async create(draft: ScheduleDraft) {
+      const task = await api.createSchedule(draft)
+      await invalidate()
+      return task
+    },
+    async update(id: string, patch: Partial<ScheduleDraft>) {
+      const task = await api.updateSchedule(id, patch)
+      await invalidate()
+      return task
+    },
+    async remove(id: string) {
+      await api.deleteSchedule(id)
+      await invalidate()
+    },
+    /** 立即跑一次；返回新建的 run / 会话 id（调用方据此给回执）。 */
+    async runNow(id: string) {
+      const r = await api.runScheduleNow(id)
+      await invalidate()
       return r
     },
   }

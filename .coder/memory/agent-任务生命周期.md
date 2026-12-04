@@ -1,6 +1,6 @@
 ---
-description: agent 任务生命周期：终态与事件回收、取消语义、finish 收尾判据与交付改动读数、队列推进与 panic 隔离，以及后台任务（run_background）的计时与 exactly-once 交付契约
-summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两个来源；所有 run 派发必须走 spawn_run
+description: agent 任务生命周期：终态与事件回收、取消语义、finish 收尾判据与交付改动读数、队列推进与 panic 隔离、后台任务（run_background）的计时与 exactly-once 交付契约，以及定时任务（到点自动开跑 / cron / 跳过与不补跑）
+summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两个来源；所有 run 派发必须走 spawn_run；定时任务到点必推进排期、忙则跳过、不补跑
 ---
 
 # agent 任务生命周期
@@ -240,3 +240,34 @@ agent 会在**没人点停止**时自行退出，终态写成无原因的 error�
   ③ 输出只有 `max_lines` 没有字节上限 → 每行几千字符的构建日志能产出几 MB（见 `工具层与输出上限.md`）。
 - 改这里的检查清单：两出口仍 exactly-once；等待有界且可被打断；计时用 `started_at`；
   字节与行数预算并存；「没读到」与「真的是 0」可区分。
+
+## 定时任务（原 `定时任务.md`，本次合并）
+
+适用条件：改 / 排查定时任务（设置页「定时」分区、`/api/schedules`、`schedule::run_due`、cron 解析）。
+
+- **形态**：一条任务 = 工作目录 + 指令 + 排期。到点时服务端开一条**专属会话**、提交一轮**普通 run**
+  ——与手工提交走同一套事件、终态、恢复、交付。没有第二种执行方式，也没有第二套状态机。
+  表 `scheduled_tasks`（schema v15）读写住 `db/scheduled.rs`，领域逻辑住 `schedule/`
+  （`cron.rs` 只管表达式，`mod.rs` 管校验与触发），常驻循环 `spawn_schedule_runner`
+  （`boot.rs`，resident 名 `schedule`，间隔 20 秒，单轮最多 20 条，`/api/health` 可查）。
+  前端**没有任何定时器**：浏览器关掉照跑。
+- **五条触发语义**（改实现时要一起守住）：① **到点必推进排期**（成功/跳过/失败都算下一次，
+  否则那一行每 20 秒被捡起一次）；② **不叠加、不排队**（同任务会话已有活跃 run → 跳过，
+  原因进 `last_skip_reason`）；③ **停机期间错过的时刻不补跑**（重启后从「现在」重算）；
+  ④ **坏排期自动停用**（`enabled=0` + 原因进 `last_error`，不再每轮重试）；
+  ⑤ **路径必须已存在**（创建时校验绝对路径 + 目录存在：没人看着它失败）。
+- **服务器权威**：`last_run_status` / `last_run_error` 是列表查询 `LEFT JOIN runs` **现取**的投影，
+  不落库成列（抄一份就是 run 失败后表里还写着「运行中」，两边都不报错而界面说错）。
+  触发本身失败才是 `last_error`。`next_run_at` / `last_run_at` / `last_skip_at` 是**整数纪元秒**，
+  不是本仓其它表用的 RFC3339。
+- **cron 口径**：5 字段 `分 时 日 月 周`、本机时区；支持 `*` / `n` / `a-b` / `*/n` / `a-b/n` / `a/n` /
+  逗号枚举；周字段 `0` 与 `7` 都是周日；**日与周都限定时取「或」**（Vixie 语义）。
+  窗口 `MAX_SCAN_DAYS` 取 8 年（`0 0 29 2 *` 最远要等 8 年）；按天扫描再在命中的天里遍历时/分。
+  前端**不自带第二份 cron 判据**（两份分叉的表现是「界面说能存、点了却 400」）。
+- **会话归属**：首触发时 `create_scheduled_session` 建会话（标题 `定时 · <标题>`），之后复用；
+  用户删了那条会话 → 下次到点重建。`delete_session_rows` 把 `session_id` 置 NULL
+  （本库没开 `PRAGMA foreign_keys`，不清就留下指向不存在会话的悬空 id）。
+- **改动完整性**：改 DDL 必须同提交 `SCHEMA_VERSION += 1` 且 `CREATE INDEX` 只许在**链尾**；
+  新顶层模块要进 `docs/DESIGN-architecture.md` 层表、新 `routes/*.rs` 要进「HTTP 面」那行；
+  新端点必须接前端（`routeCoverage`）；设置分区数由 `settingsContract` ④ 对着 `SETTINGS_TABS`
+  钉住（当前 8 个，`visualPolish` ⑦ 的图标数同步）；设置分区里不得裸 `setError`。

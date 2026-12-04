@@ -129,7 +129,7 @@ fn v9_multi_agent(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///     名册条据此显示「在干什么、多久没动静」，而不是只有 `running` 三个字。
 ///
 /// **v12 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
-/// 那两个索引现在住在链尾 [`v14_exec_attempts`]（`IF NOT EXISTS`，任何旧库升上来时补齐）。
+/// 那两个索引现在住在链尾 [`v15_scheduled_tasks`]（`IF NOT EXISTS`，任何旧库升上来时补齐）。
 /// 链尾换过一次名字就跟着换这里——上一轮接 v14 时漏了，注释指着早已不建索引的 `v12`。
 fn v10_orchestration_visibility(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "team_tasks", "delivered_at", "TEXT")?;
@@ -147,7 +147,7 @@ fn v10_orchestration_visibility(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///
 /// **v12 起本步不再建索引**：`CREATE INDEX` 只许出现在链的最后一步（门禁 `indexLast`），
 /// 这一步曾经是链尾所以建过；之后每接一次新链尾，索引都由**当时的链尾**以 `IF NOT EXISTS`
-/// 补建（现住在 [`v14_exec_attempts`]；v10 / v11 库升上来时都会补齐，不存在漏建形态）。
+/// 补建（现住在 [`v15_scheduled_tasks`]；v10 / v11 库升上来时都会补齐，不存在漏建形态）。
 fn v11_file_edit_stats(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS run_file_edits(
@@ -174,7 +174,7 @@ fn v11_file_edit_stats(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///   据此判「改了代码到底跑没跑过」——在此之前那句话只写在提示词里。
 /// - 新表 `acceptance_rounds`：按 scope 的返工轮次，只增不减（非重置预算）。
 ///
-/// **索引不在这里**：它们随链尾前移到了 `v13_member_tool_calls`（`indexLast` 门禁要求
+/// **索引不在这里**：它们随链尾前移到了 [`v15_scheduled_tasks`]（`indexLast` 门禁要求
 /// `CREATE INDEX` 只出现在链的最后一步，接新链尾时必须把旧链尾的索引整段搬过去）。
 fn v12_exec_gate_and_claim(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "team_tasks", "claimed_at", "TEXT")?;
@@ -204,29 +204,59 @@ fn v12_exec_gate_and_claim(tx: &Transaction<'_>) -> anyhow::Result<()> {
 ///   「这次执行调用过哪些工具」写一次。它必须落在这个时刻，因为紧接着 `finish_run` 会把
 ///   该 run 的 `run_events`（含工具块事件）收敛成一条摘要——之后再没有任何地方能重建
 ///   「成员到底动了什么」。委派卡片与刷新后的回看都读这一列。
-/// - **索引不在这里**：它们随链尾前移到了 [`v14_exec_attempts`]（`indexLast` 门禁要求
+/// - **索引不在这里**：它们随链尾前移到了 [`v15_scheduled_tasks`]（`indexLast` 门禁要求
 ///   `CREATE INDEX` 只出现在链的最后一步）。
 fn v13_member_tool_calls(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "team_tasks", "tools_json", "TEXT")?;
     Ok(())
 }
 
-/// v13 → v14：验证门禁的逃生口不再是自报（**当前链尾，索引都在这里**）。
+/// v13 → v14：验证门禁的逃生口不再是自报。
 ///
 /// - `run_execs` 追加 `ok`（常量默认 1 → 不随行数增长，老库里那些行本来就是「成功执行过」
 ///   才写的，默认 1 与史实一致）：`done` / `partial` 取「至少一条 `ok=1`」，`blocked` 取
 ///   「至少一条尝试（含 `ok=0`）」。没有这一列，「被环境挡住」与「一次都没试」在库里
 ///   长得一模一样——`blocked` 就退化成「模型自报即放行」。
-/// - 索引从 v13 整段搬来（全部 `IF NOT EXISTS`）：老库升上来时自然补齐，新库由
-///   `create_indexes` 建好，这里只是让「索引只在链尾」这条判据继续成立。
+/// - **索引不在这里**：它们随链尾前移到了 [`v15_scheduled_tasks`]（`indexLast` 门禁要求
+///   `CREATE INDEX` 只出现在链的最后一步）。
 fn v14_exec_attempts(tx: &Transaction<'_>) -> anyhow::Result<()> {
     add_column_if_missing(tx, "run_execs", "ok", "INTEGER NOT NULL DEFAULT 1")?;
+    Ok(())
+}
+
+/// v14 → v15：定时任务（**当前链尾，索引都在这里**）。
+///
+/// - 新表 `scheduled_tasks`：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
+///   run 的状态**不抄进本表**（只有 `runs` 一个作者），列表查询用 `LEFT JOIN` 现取。
+/// - 索引从 v14 整段搬来（全部 `IF NOT EXISTS`），另加 `idx_scheduled_tasks_due`：
+///   到点查询每 `crate::schedule::TICK_SECS` 秒跑一次，按 `enabled + next_run_at` 过滤排序。
+fn v15_scheduled_tasks(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
+        "CREATE TABLE IF NOT EXISTS scheduled_tasks(
+             id TEXT PRIMARY KEY,
+             title TEXT NOT NULL,
+             cwd TEXT NOT NULL,
+             prompt TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             spec TEXT NOT NULL,
+             enabled INTEGER NOT NULL DEFAULT 1,
+             next_run_at INTEGER NOT NULL DEFAULT 0,
+             session_id TEXT,
+             last_run_at INTEGER,
+             last_run_id TEXT,
+             last_error TEXT,
+             last_skip_at INTEGER,
+             last_skip_reason TEXT,
+             run_count INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
          CREATE INDEX IF NOT EXISTS idx_acceptance_team ON acceptance_rounds(team_session_id, updated_at);
          CREATE INDEX IF NOT EXISTS idx_file_edits_session ON run_file_edits(session_id, created_at);
          CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
-         CREATE INDEX IF NOT EXISTS idx_team_tasks_team ON team_tasks(team_session_id, created_at);",
+         CREATE INDEX IF NOT EXISTS idx_team_tasks_team ON team_tasks(team_session_id, created_at);
+         CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due ON scheduled_tasks(enabled, next_run_at);",
     )?;
     Ok(())
 }
@@ -261,8 +291,13 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         from: 13,
-        why: "run_execs 加 ok（blocked 逃生口的第二判据）；索引随链尾前移",
+        why: "run_execs 加 ok（blocked 逃生口的第二判据）",
         apply: v14_exec_attempts,
+    },
+    Migration {
+        from: 14,
+        why: "新增 scheduled_tasks 表与到点索引（定时任务）；索引随链尾前移",
+        apply: v15_scheduled_tasks,
     },
 ];
 

@@ -49,11 +49,12 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 层 | 目录/文件 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
 | 进程装配 | `main.rs`（入口）与 `app.rs` / `boot.rs` / `watch.rs` / `runner.rs` / `cli.rs`、`state.rs`、`paths.rs`、`session_slot.rs`、`touched.rs` | 启动顺序、常驻任务、共享状态、路径解析；`session_slot.rs` 是会话级进程内小槽（`AppState` 持有，`goal` 只经 `goal::state` 存不透明载荷）；`touched.rs` 是本会话「上下文里的文件」的**唯一实现**（`agent` 与 `polish` 共用，确保优化时与真跑时看到的规则集同一批） | 不含业务判定 |
-| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `schedules` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/`、`context/`、`subagent.rs` | 活跃注册表、事件出口、轮次循环、上下文压缩（分组 / 摘要 / 硬裁剪）；`subagent.rs` 是**子代理**（`dispatch_subagent` / `wait_subagent` 两个工具 + 终态回注）：子代理就是独立会话里的一个普通 run，生命周期 / 终态摘要 / `done` 判据全部复用本层，不另建一套 | 不解析 HTTP；`subagent` 不得直接依赖 `agent`（会成环），派发经 `RunManager::spawn_run` 的登记回调 |
 | 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`git/`、`memory.rs`、`thinking/` | 能做什么 | 不管权限（权限在 `pipeline`） |
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
+| 定时任务 | `schedule/`（+ `db/scheduled.rs`） | 一条「路径 + 指令 + 排期」的到点触发：`schedule/cron.rs` 解析 5 字段表达式并算出下一次时刻，`schedule::run_due` 到点建一条专属会话 + 一轮**普通** run | 不自己执行任务（经 `RunManager::spawn_run` 交给执行器）；不抄 run 的状态（`runs` 是唯一作者，列表查询现取） |
 | 交付读数 | `file_edits.rs`（+ `db/file_edits/`） | 写类工具（`write_file` / `edit_file`）执行前后的文件对比 → 增删行数；交付时装配 `finish_task` 的 `files` 块（只认本 run 的记账） | 不自己跑工具、不估算：读不出的文件（二进制 / 超上限）不计入并记日志；`run_command` 里写出的文件不在账上 |
 | 交付门禁 | `verification.rs`（+ `db/run_execs/`） | **改了文件就必须真跑过**：成功的 `run_command` / `run_background` 落 `run_execs`，`finish_task` 在解析参数前据此判一次（只认本 run）；`status=blocked` 放行，读不出读数时降级放行并告警 | 不解析结论文本、不猜意图：只回答「跑没跑过」，不问「跑通了没有」（后者由模型在 `checks` 块里按真实结果陈述） |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
@@ -405,8 +406,8 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 
 设置（`src/features/settings/`）渲染成 `<Modal size="xl">` 覆在会话之上，URL 仍是
 `/settings/<tab>`（URL 是唯一真相，刷新/前进后退都落回同一分区）。
-| 六个分区（键 → 显示名）：`"general"` 通用、`"models"` 模型、
-`"extensions"` 扩展、`"integrations"` 集成、`"runtime"` 运行、`"preview"` 预览。
+| 八个分区（键 → 显示名）：`"general"` 通用、`"role"` 角色、`"models"` 模型、
+`"extensions"` 扩展、`"integrations"` 集成、`"schedules"` 定时、`"runtime"` 运行、`"preview"` 预览。
 这些键名只住在前端（`settingsModel.ts::SETTINGS_TABS`），本档用引号包裹而不是写成裸
 标识符：本节的门禁会拿反引号里的裸名字去 `crates/app/src` 里找，前端专有名字写进去会
 变成假红。未知 tab key 一律落 `"general"`。

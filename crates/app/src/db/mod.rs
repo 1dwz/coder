@@ -24,6 +24,8 @@ mod messages;
 /// 逐链迁移（`v(n) → v(n+1)`），由 `Db::open` 在启动期调用一次。
 pub(crate) mod migrations;
 mod runs;
+/// 定时任务（`scheduled_tasks` 表）：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
+mod scheduled;
 mod schema;
 mod sessions;
 mod stats;
@@ -55,6 +57,11 @@ pub(crate) use self::file_edits::{prune_file_edits_on, FileEdit};
 pub(crate) use self::run_execs::prune_run_execs_on;
 pub(crate) use self::subagent::{prune_subagent_delivery_on, UndeliveredChild};
 pub(crate) use self::types::parse_tool_call_ids;
+// 定时任务：表读写 + DTO（路由与领域模块 `crate::schedule` 都经 `crate::db::X` 使用）。
+pub use self::scheduled::{
+    NewScheduledTask, ScheduleFull, ScheduledTask, ScheduledTaskPatch, KIND_CRON, KIND_INTERVAL,
+};
+
 pub use self::types::ContextRow;
 pub use self::types::InputFull;
 pub use self::types::Message;

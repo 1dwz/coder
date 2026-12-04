@@ -1,4 +1,4 @@
-//! 路由表：66 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：69 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -84,6 +84,18 @@ pub fn router() -> Router<SharedState> {
         )
         .route("/api/tasks", get(tasks::list_tasks))
         .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
+        // 定时任务：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
+        // 五个端点都接前端（设置弹窗「定时」分区）；`/run` 是「立即跑一次」，
+        // 不推进排期——到点那次照常会来。
+        .route(
+            "/api/schedules",
+            get(schedules::list_schedules).post(schedules::create_schedule),
+        )
+        .route(
+            "/api/schedules/:id",
+            delete(schedules::delete_schedule).patch(schedules::update_schedule),
+        )
+        .route("/api/schedules/:id/run", post(schedules::run_schedule_now))
         .route("/api/settings", get(get_settings).put(put_settings))
         // 模型目录（models.dev）：候选查询 + 手动刷新。缓存与刷新由
         // `boot.rs::spawn_maintenance` 维护，这两个端点只读/触发一次拉取。

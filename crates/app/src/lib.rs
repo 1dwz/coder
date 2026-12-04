@@ -62,6 +62,9 @@ mod roles;
 mod routes;
 mod rules;
 mod runs;
+/// 定时任务：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
+/// 排期解析在 `schedule/cron`，到点触发在 `schedule::run_due`（常驻循环在 `boot.rs`）。
+mod schedule;
 mod session_models;
 mod session_roles;
 /// 会话小槽：一次请求/一轮的进程内小状态（进程装配层持有，仓库根独立模块，两个方向都不依赖）。

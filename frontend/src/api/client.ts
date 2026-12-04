@@ -10,6 +10,10 @@ import type {
   RunRow,
   RunStatus,
   RunsResponse,
+  ScheduleDraft,
+  ScheduleRunResponse,
+  SchedulesResponse,
+  ScheduledTask,
   SessionRow,
   SessionTodosResponse,
   SessionTokens,
@@ -819,6 +823,55 @@ export const api = {
     request<RunsResponse>('/api/runs', {
       signal: opts.signal,
       query: { session_id: opts.sessionId, status: opts.status, limit: opts.limit },
+    }),
+
+  // ---- 定时任务（设置弹窗「定时」分区） ----
+  // 五个端点必须全部接前端：`gates/routeCoverage.test.mjs` 会点名「后端有、前端没人调」
+  // 的端点——那类缺口的症状是「功能完整、文档也写了，就是没有入口」。
+
+  /** 定时任务清单（含服务端算好的下一次触发时刻与最近一次 run 的状态）。 */
+  schedules: (signal?: AbortSignal) =>
+    request<SchedulesResponse>('/api/schedules', { signal }),
+
+  /**
+   * 新建定时任务（201 + 落库后的行）。
+   *
+   * 成功响应的 `next_run_at` 是**服务端算的**，界面要用它回显，不要自己按 spec 推一遍
+   * （两份实现必然分叉，而分叉的表现是「界面说明天 9 点、实际今晚就跑」）。
+   * 校验失败是 400 + 可执行文案（例如「工作目录不存在」「cron 需要 5 段」），
+   * 条数到上限是 409。
+   */
+  createSchedule: (draft: ScheduleDraft) =>
+    request<ScheduledTask>('/api/schedules', { method: 'POST', body: draft }),
+
+  /**
+   * 改一条定时任务（合并语义：只发改动过的字段）。
+   *
+   * 服务端会把合并后的整份重新校验并重算 `next_run_at`——所以「改了排期」之后
+   * 到点时刻一定跟着变，这是后端保证的，前端不需要再补一次计算。
+   */
+  updateSchedule: (id: string, patch: Partial<ScheduleDraft>) =>
+    request<ScheduledTask>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: patch,
+    }),
+
+  /** 删除一条定时任务（204；**不**删它跑出来的会话与历史）。 */
+  deleteSchedule: (id: string) =>
+    request<void>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      allowEmpty: true,
+    }),
+
+  /**
+   * 立即跑一次（不等到点）。返回 202 + 新建的 run 与会话 id。
+   *
+   * 会话里已有活跃任务时 **409**：同一任务不叠加、不排队（文案会说清是
+   * 「上一次还没跑完」）。这个错误是**正常现象**，界面按 info 级别提示即可。
+   */
+  runScheduleNow: (id: string) =>
+    request<ScheduleRunResponse>(`/api/schedules/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
     }),
 
   /**
