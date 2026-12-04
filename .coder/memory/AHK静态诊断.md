@@ -22,6 +22,11 @@ summary: thqby 的 AHK2 语言服务随仓分发在 crates/app/resources/ahk-lsp
 自建产物与官方扩展的 `server/dist/server.js` **sha256 相同**（`14FC05E8…8829`）——上游构建可复现。
 重建：`npm ci && node esbuild.mjs`（`build-cli` 构建的是格式化 CLI，与诊断无关）。
 
+**换了包内布局却不升 `BUNDLE_VERSION`，旧文件不会被清理**（解包只「缺了才写」，没有删除路径）：
+2026-12-05 从「只放 `server.js`」改成还原扩展目录布局后，`<解包目录>/server.js` 就留成了
+一个 470 KB 的孤文件——不影响行为，但要手工删一次。**真正换版本时升 `BUNDLE_VERSION` 即可**
+（目录名变了，旧的整个目录成死数据，可手工清）。
+
 ## 四条实测结论（违反任何一条都会得到「看起来在跑、实际误报」）
 
 1. **必须还原扩展的目录布局**。`server.js` 用 `resolve(__dirname, "../..")` 当上下文目录，
