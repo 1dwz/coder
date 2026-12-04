@@ -204,7 +204,7 @@ describe('ui/Modal（I10：焦点陷阱 + Esc）', () => {
 
   it('Esc 触发 onClose；点遮罩也关闭，点面板内部不关', () => {
     const onClose = vi.fn()
-    const { container } = render(
+    render(
       <Modal open title="确认" onClose={onClose}>
         <p>内容</p>
       </Modal>,
@@ -212,13 +212,38 @@ describe('ui/Modal（I10：焦点陷阱 + Esc）', () => {
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(onClose).toHaveBeenCalledTimes(1)
 
-    const scrim = container.querySelector('.u-modal-scrim') as HTMLElement
+    // 弹窗 portal 到 `document.body`，所以从 `document` 上查（`container` 里永远找不到）。
+    const scrim = document.querySelector('.u-modal-scrim') as HTMLElement
     fireEvent.mouseDown(scrim)
     expect(onClose).toHaveBeenCalledTimes(2)
 
-    const panel = container.querySelector('.u-modal') as HTMLElement
+    const panel = document.querySelector('.u-modal') as HTMLElement
     fireEvent.mouseDown(panel)
     expect(onClose).toHaveBeenCalledTimes(2)
+  })
+
+  /*
+   * 遮罩必须直接挂在 `document.body` 上（2026-12 真机实测的缺陷）。
+   *
+   * 反例是文件预览：它挂在对话流的一行里，而 `.f-thread__scroll` 带
+   * `content-visibility: auto`（≡ `contain: layout style paint`）。那时
+   * `position: fixed` 相对的是那个容器并且跟着内容一起滚——实测点一下
+   * 「↓ 跳到最新」，遮罩的 `top` 从 33 变成 −7657，弹窗视觉上消失而 state 仍开着。
+   * 所以这条用例刻意把 Modal 放进一个“滚动容器”里渲染，断言它的父节点仍是 body。
+   * 反向对照：去掉 `createPortal` 后父节点就是那个容器，立刻红。
+   */
+  it('遮罩 portal 到 body：不受宿主子树的 contain / 滚动上下文影响', () => {
+    const { container } = render(
+      <div className="host-scroll" style={{ overflow: 'auto', height: 200 }}>
+        <Modal open title="嵌套" onClose={() => {}}>
+          <p>内容</p>
+        </Modal>
+      </div>,
+    )
+    const scrim = document.querySelector('.u-modal-scrim') as HTMLElement
+    expect(scrim.parentElement).toBe(document.body)
+    // 宿主容器里一个弹窗节点都不该有
+    expect(container.querySelector('.u-modal-scrim')).toBeNull()
   })
 
   it('Tab 在最后一个元素上回到第一个（焦点不跑到背后的页面）', () => {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 
 import { isImeComposing } from '@/text/keyboard'
 
@@ -164,7 +165,25 @@ export function Modal({
   }, [open])
 
   if (!open) return null
-  return (
+  /*
+   * **必须 portal 到 `document.body`**（2026-12 真机实测的缺陷）。
+   *
+   * 原实现把 `.u-modal-scrim`（`position: fixed; inset: 0`）直接当成调用方子树里的一个
+   * 元素渲染。它一直“能用”，直到调用方把它渲染到**滚动容器**里——文件预览（`FilePeek`）
+   * 就挂在对话流的一行上，而 `.f-thread__scroll` 带着 `content-visibility: auto`
+   * （等价于 `contain: layout style paint`）。那玩意一上，`position: fixed` 就不再相对
+   * 视口，而是相对那个容器，并且**跟着内容一起滚**。
+   *
+   * 实测（headless Chrome 1440×900，`.tmp` 里的探针）：
+   * 打开预览时 scrim 的 rect 是 `{top:33,left:253,w:893,h:569}`（而视口是 1424×805）；
+   * 点一下「↓ 跳到最新」后变成 `{top:−7657,…}` —— 整个弹窗被滚到视口上方七千多像素，
+   * 而它的 React state 仍是“开着”，于是再点别的文件路径什么也看不见，
+   * 用户读到的就是「打不开」。
+   *
+   * portal 之后 scrim 是 `document.body` 的直接子项（下面有用例把守），
+   * 宿主子树里的 `contain` / `transform` / 滚动上下文一概影响不到它。
+   */
+  return createPortal(
     <div
       className="u-modal-scrim"
       onMouseDown={(e) => {
@@ -191,6 +210,7 @@ export function Modal({
         <div className="u-modal__body">{children}</div>
         {footer ? <footer className="u-modal__foot">{footer}</footer> : null}
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

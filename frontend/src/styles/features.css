@@ -1130,22 +1130,84 @@
   color: var(--bright);
 }
 
-/* ---- 文件预览（FilePeek）：带行号的窗口，目标行高亮 ---- */
+/* ---- 文件预览（FilePeek）：工具栏 + 带行号的窗口，目标行高亮 ---- */
+/*
+ * 版式是 `flex` 列：工具栏固定、代码区自己滚。
+ *
+ * 为何工具栏不做 sticky：真正的滚动区是 `.u-modal__body`，sticky 要跨两层滚动祖先才生效，
+ * 而那层祖先一旦带 `contain` / `transform` 就静默失灵（同一个根因已经在
+ * `ui/Modal.tsx` 里把弹窗整体 portal 掉了）。把工具栏放在滚动区**外面**是零依赖的。
+ */
+.f-peek {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3) var(--sp-3);
+}
+
 .f-peek__title {
   display: inline-flex;
   align-items: baseline;
-  gap: 2px;
+  gap: var(--sp-1);
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: var(--fs-115);
 }
 
+/* 文件名优先：长路径先让位（省略号落在目录上，文件名不截）。 */
+.f-peek__name {
+  flex: none;
+  color: var(--bright);
+  font-weight: 600;
+}
+
+.f-peek__dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+}
+
 .f-peek__at {
+  flex: none;
   color: var(--accent);
+}
+
+.f-peek__bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  /* 窄屏宁可换行，也不把未两个按钮挤到框外（行内按钮行在全宽度都允许换行）。 */
+  flex-wrap: wrap;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+}
+
+.f-peek__pos {
+  white-space: nowrap;
+}
+
+.f-peek__enc {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* 动作组贴右：用 `margin-left:auto` 而不是 `justify-content:space-between`——
+   窄屏换行后第二行也要从左边开始，否则两个按钮会散到两端。 */
+.f-peek__actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: var(--sp-1);
+  flex-wrap: wrap;
 }
 
 .f-peek__hint {
   margin: 0;
-  padding: var(--sp-3);
   color: var(--text-faint);
   font-size: var(--fs-115);
 }
@@ -1154,31 +1216,26 @@
   color: var(--err);
 }
 
-.f-peek__meta {
+/* 失败态：原因 + 出口居中一屏，不再是一个空荡荡的大弹窗。 */
+.f-peek__fail {
+  flex: 1;
+  min-height: 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
   gap: var(--sp-2);
-  margin-bottom: var(--sp-1);
-  color: var(--text-faint);
-  font-family: var(--font-mono);
-  font-size: var(--fs-11);
+  text-align: center;
 }
 
-.f-peek__meta-right {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-1);
-}
-
-.f-peek__enc {
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-/* 限高内滚：预览是「看一眼那几行」，不该把弹窗顶成整屏。 */
+/*
+ * 代码区：自己滚（弹窗已是固定高度 86vh，不再需要 `max-height` 二次限高）。
+ * `flex: 1` + `min-height: 0` 两条缺一不可：flex 子项默认 `min-height: auto`
+ * 会被内容撑高，于是它不滚、把工具栏顶出弹窗。
+ */
 .f-peek__code {
-  max-height: 60vh;
+  flex: 1;
+  min-height: 0;
   overflow: auto;
   background: var(--panel-2);
   border: 1px solid var(--line);
@@ -1197,18 +1254,29 @@
   overflow-wrap: anywhere;
 }
 
+/* 悬停一行整行提亮：读代码时眼睛靠行定位， 40+ 行同底色时容易串行。 */
+.f-peek__line:hover {
+  background: var(--hover);
+}
+
 /* 目标行必须能一眼找到：整行底色 + 左侧色条，不靠颜色单一维度。 */
 .f-peek__line--target {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
+.f-peek__line--target:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+/* 行号：右对齐 + 等宽数字（不等宽会让整列数字跳），不可选中（复制内容不该带上行号）。 */
 .f-peek__n {
   flex: none;
   min-width: 3.5ch;
   text-align: right;
   color: var(--text-faint);
   user-select: none;
+  font-variant-numeric: tabular-nums;
 }
 
 .f-peek__t {

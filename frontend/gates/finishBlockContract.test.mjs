@@ -38,12 +38,15 @@ const FEATURES_CSS = stripCssComments(
   readFileSync(join(ROOT, 'frontend/src/styles/features.css'), 'utf8'),
 )
 const PEEK_TSX = readFileSync(join(ROOT, 'frontend/src/features/thread/FilePeek.tsx'), 'utf8')
+const UI_CSS = stripCssComments(readFileSync(join(ROOT, 'frontend/src/ui/ui.css'), 'utf8'))
 
 /** 取一条规则的正文；找不到即红（改名/删掉都要当场暴露，不能静默放过）。 */
 function cssRule(css, selector) {
   const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   // 只认「行首 selector {」：否则查 `.f-peek__line` 会命中 `.f-peek__line--target`。
-  const m = new RegExp(`(?:^|\\n)${esc}\\s*\\{([^}]*)\\}`, 'm').exec(css)
+  // 允许行首缩进：`ui.css` 整份包在 `@layer` 里，选择器带 2 空格缩进（写死不缩进会让
+  // 查 `.u-modal--xl` 时报“改名或删掉”——而它明明在）。
+  const m = new RegExp(`(?:^|\\n)[ \\t]*${esc}\\s*\\{([^}]*)\\}`, 'm').exec(css)
   assert.ok(m, `features.css 里找不到规则 ${selector}（改名或删掉都要同步本门禁）`)
   return m[1]
 }
@@ -170,10 +173,32 @@ t('预览窗口行号列不得被压缩、正文列可换行（flex 行里的已
   assert.match(body, /min-width\s*:\s*0/, '正文列必须 min-width:0，长行才能换行而不是把弹窗撑宽')
 })
 
-t('预览窗口限高内滚且保留缩进（不得把弹窗顶成整屏）', () => {
+/*
+ * 限高判据的**上界住在哪**（2026-12 版式改造后的口径）。
+ *
+ * 旧版式：预览直接挂在会无限长高的弹窗正文里，所以判据要求 `.f-peek__code` 自己带
+ * `max-height`。新版式：预览弹窗是 `.u-modal--xl`（`height: 86vh` **固定**），代码区
+ * `flex: 1; min-height: 0` 在父级高度里分配，“长文件不许把弹窗顶成整屏”因此由父级把守。
+ * 判据改成两条通道，任一成立即可——**两条都真能失效**：
+ *   · A：代码区自己有 `max-height`；
+ *   · B：代码区 `flex: 1` + `min-height: 0`（缺了 `min-height: 0`，flex 子项按内容
+ *        撑高、根本不滚），且 `.u-modal--xl` 宣布了固定 `height`。
+ *
+ * 反向对照（2026-12 实测）：删 `min-height: 0` → 红（“没有上界”）；
+ * 把 `.u-modal--xl` 的 `height` 改回 `max-height` → 红（弹窗高度会跟着内容长）。
+ */
+t('预览窗口有上界且内滚、保留缩进（不得把弹窗顶成整屏）', () => {
   const code = cssRule(FEATURES_CSS, '.f-peek__code')
-  assert.match(code, /max-height\s*:/, '缺少 max-height：长文件会把弹窗顶成整屏')
   assert.match(code, /overflow\s*:\s*auto/, '缺少 overflow:auto：窗口内滚不动')
+  const selfCap = /max-height\s*:/.test(code)
+  const modalFixedHeight = /(?:^|[\s;])height\s*:\s*\d+(?:\.\d+)?vh/.test(
+    cssRule(UI_CSS, '.u-modal--xl'),
+  )
+  const flexCap = /flex\s*:\s*1/.test(code) && /min-height\s*:\s*0/.test(code) && modalFixedHeight
+  assert.ok(
+    selfCap || flexCap,
+    '代码区没有任何上界：要么自己写 max-height，要么 flex:1 + min-height:0 且弹窗有固定 height',
+  )
   const line = cssRule(FEATURES_CSS, '.f-peek__line')
   assert.match(
     line,
