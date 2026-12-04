@@ -1735,6 +1735,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `read_file` / `write_file` / `list_dir` | 文件读写与目录浏览（相对路径基于会话 cwd，绝对路径直接使用）；`read_file` 可选 `start_line` / `end_line`（1 起、双端包含）只取某几行，**读大文件的中段不需要走 shell**。无行范围时按字节上限（256 KiB）截断并给出续读的 `start_line`：截断点落在行中间时，续读从**那一行**重新开始并声明该行不完整（否则余下半行永久丢失）。**能力边界**：`start_line`/`end_line` 是行号，**切不动超长单行**——一行本身超过 256 KiB 时给出该行开头并标明「已达本次字节上限、后面还有未读出的部分」（列范围不受这个上限约束，见 `search_code`）；不会把「装不下」说成「这一行是空的」 | `edit_file` | 定点编辑（增强编辑引擎）：按上下文替换/插入，失败时报出相似片段位置。**歧义一律拒改**：`old_string` 命中多处而未给 `replace_all` / `occurrence` 时返回失败并报出「出现 N 次」；`replace_all=true` 替换**全部**命中（不是只改第一处）；`occurrence` 从 1 起，**`0` 与负数报错**（不静默读成「要求唯一」） |报成 os error 5 / 267） |
 | `edit_file` | 定点编辑（增强编辑引擎）：按上下文替换/插入，失败时报出相似片段位置 |
 | `search_code` | 按内容搜索工作目录（**字面子串**，非正则）：`文件:行号: 内容`；`patterns` 可给多个子串取**或**（取代 `a|b` 正则写法），`context` 可附带命中行前后各 N 行（0-20；**负数报错**，不静默当 0——那会把「要上下文」反转成「不要」）；自动跳过 .git / target / node_modules 等噪声目录与二进制文件；结果默认 100 条、最多扫描 4000 个文件 |
+| `ahk_diagnostics` | **AutoHotkey v2 静态诊断**（内置语言服务，不需要真的执行脚本）：返回 `行:列 严重级 消息`——语法错误、未赋值变量、参数个数不符、缺失的 `#Include`。`path` **必填**（`.ahk` / `.ah2` / `.ahk2` 文件或目录；目录扫两层、缺省诊断 20 个、最多 50 个）；`min_severity` 缺省 2（只报错误与警告，hint 默认隐藏并报出隐藏条数）。**写完 `.ahk` 之后宿主已经自动跑过一次**并把结果接在写入结果后面，故通常无需手动调用。需要 Node ≥ 18（`CODER_NODE` 见 §8）；「超时未判定」与「无诊断」是两种结论，不会混作一谈。设计取舍见 `DESIGN-ahk-lsp.md` |
 | `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止、stdin 支持、输出头尾截断 + 全量落盘、**剥除 ANSI 颜色转义**（命令输出里的控制序列不会进结果、不会落库）、可选 **`description`**（一句话说明，显示在命令卡折叠态替代命令原文；完整命令点开仍逐字可见）。`run_background` 同样支持 `description` |
 | `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id |
 | `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止。`get_task_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
@@ -2068,6 +2069,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 | `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
 | `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/` 均在此） |
 | `CODER_TOOL_OUTPUT_DIR` | `<系统临时目录>/coder-tool-output` | 工具结果全文的落盘目录。**仅供测试隔离**：`cargo test` 并行时回收用例需要一个「只有自己文件」的目录，否则会互相删掉对方的落盘文件。生产环境不需要设置 |
+| `CODER_NODE` | `node`（按 `PATH` 解析） | `ahk_diagnostics` 与「写完 `.ahk` 自动诊断」用的 Node 可执行文件。**只在 Node 不在 `PATH` 上时才需要设置**（nvm / 非标准安装路径）；只写可执行文件路径，不带参数 |
 
 代码里读的其余环境变量是**平台约定**而非本仓配置（`APPDATA` / `USERPROFILE` / `HOME` / `XDG_DATA_HOME`）
 与进程继承的 `PATH` / `COMSPEC`，不属于本节。

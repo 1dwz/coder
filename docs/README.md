@@ -26,6 +26,7 @@
   （复刻依据与原文：[`DESIGN-goal-qoder.md`](./DESIGN-goal-qoder.md)）
 - 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
 - 想把文档里的 Markdown 表格转成 CSV → [`USAGE-mdtable.md`](./USAGE-mdtable.md)（`cargo build -p mdtable` 产出 `mdtable.exe`）
+- 想知道**模型改完 `.ahk` 为什么会自动报语法错误** → [`DESIGN-ahk-lsp.md`](./DESIGN-ahk-lsp.md)
 - 想看某块**为什么这么设计** → 下表里对应那篇 `DESIGN-*.md`
 
 ## 设计文档一览
@@ -51,6 +52,7 @@
 | `DESIGN-prompt-injection-extract.md` | 规则与记忆的注入提取：frontmatter 键、四档短路判定、`render_for_prompt` 的实际拼装顺序与行形态、上限与静默淘汰 | 现状描述 |
 | `DESIGN-codex-parity.md` | codex 对标矩阵：12 个机制的差距分析与落点、两条「明确不做」的理由 | 设计依据 |
 | `DESIGN-db-upgrade.md` | **数据库升级（迁移链）**：为什么逐链而非直跳、版本号即结构指纹、单步一事务、哪些变更必须走重建、`premigrate-*` 与 `rebuild-*` 的分工、门禁与用例清单 | 现状描述（2026-11-26 落地） |
+| `DESIGN-ahk-lsp.md` | **AHK 静态诊断**：为什么内置语言服务而不是用机器上已装的扩展、为什么必须还原扩展的目录布局（少一个文件就静默误报）、协议层三条实测细节、一文件一进程、自动挂载点与上限 | 现状描述（2026-12-05 落地） |
 
 ## 命名约定
 

@@ -134,7 +134,13 @@ crates/app/src/
                                局域网口令与访问令牌、时钟、系统对话框
   logging.rs                   日志落盘：stdout + `<数据目录>/logs/coder.log` 双写，
                                按天轮转、按 LOG_KEEP_DAYS 由周期维护删除（磁盘有界）
+  tools/ahk_lsp/               AHK v2 静态诊断（内置语言服务）：assets 解包随仓分发的产物，
+                               client 是 LSP 会话，mod 是工具定义与「写完 .ahk 自动报诊断」
   （各模块的 #[cfg(test)] mod tests 与 test_support.rs 为测试脚手架）
+
+crates/app/resources/          不在 src 里的随二进制分发的运行时资源
+  ahk-lsp/                     第三方产物（thqby 的 AutoHotkey v2 语言服务，LGPL-3.0）：
+                               来源 / 提交号 / 校验值与义务见其中 NOTICE.md
 
 frontend/                      React 19 + TypeScript 前端（vite）——**唯一**前端树
   src/app/                     应用外壳（App.tsx）与路由（routes.ts：URL 是唯一真相）
@@ -170,6 +176,14 @@ docs/                          面向人的文档；索引与分层职责见 doc
 同一事实只保留一个权威位置：会漂移的具体值（端口、端点、常量、界面入口）以代码与
 `.coder/memory/` 为准，`docs/` 只留设计与契约。改完代码要回工作区检索旧值并同步，
 见 `.coder/rules/规则与记忆时效性.md`。
+
+## 第三方组件
+
+| 组件 | 版本 / 提交 | 许可证 | 用途与义务 |
+| --- | --- | --- | --- |
+| [thqby/vscode-autohotkey2-lsp](https://github.com/thqby/vscode-autohotkey2-lsp) | `v3.1.2`（`67c53b2`） | **LGPL-3.0** | `ahk_diagnostics` 与「写完 `.ahk` 自动诊断」用的语言服务产物，原样分发、未修改。许可证全文随仓分发；来源、校验值、重建命令与 LGPL 义务的履行方式见 [`crates/app/resources/ahk-lsp/NOTICE.md`](crates/app/resources/ahk-lsp/NOTICE.md) |
+
+Rust / npm 依赖的许可证由各自的清单与锁文件给出，不在此表逐条罗列。
 
 ## 运行与部署的特别注意
 
