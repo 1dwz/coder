@@ -11,6 +11,8 @@ import type {
   RunStatus,
   RunsResponse,
   ScheduleDraft,
+  ScheduleKind,
+  SchedulePreviewResponse,
   ScheduleRunResponse,
   SchedulesResponse,
   ScheduledTask,
@@ -861,6 +863,20 @@ export const api = {
     request<void>(`/api/schedules/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       allowEmpty: true,
+    }),
+
+  /**
+   * 只算不存：这条排期接下来什么时候跑（`POST /api/schedules/preview`）。
+   *
+   * 为什么它值得一个端点而不是前端自己算：cron 的语义只有一处实现（后端），
+   * 前端再算一遍必然分叉，而分叉的表现是「界面说明天 9 点、实际今晚就跑」——
+   * 没有任何东西会报错。`valid:false` 是**正常结果**（用户正在打字），
+   * 文案在 `message` 里，界面把它显示在排期输入框下面。
+   */
+  previewSchedule: (kind: ScheduleKind, spec: string) =>
+    request<SchedulePreviewResponse>('/api/schedules/preview', {
+      method: 'POST',
+      body: { kind, spec },
     }),
 
   /**

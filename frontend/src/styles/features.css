@@ -4079,6 +4079,61 @@
   line-height: 1.5;
 }
 
+/* 时间输入：`type="time"` 自带选择器，宽度不必撑满列（撑满会显得像个文本框）。 */
+.f-set__sched-time {
+  width: auto;
+  min-width: 8.5rem;
+}
+
+/*
+ * 排期预览行（「接下来：…」/ 非法原因）。
+ *
+ * **常驻一行高度**：这条读数会在「正在确认…」与「接下来：…」之间切换，高度跟着变
+ * 会让下面的字段在用户打字时上下抽动（设置分区里每抖一次都要重新找位置）。
+ */
+.f-set__sched-preview {
+  min-height: 1.25rem;
+  display: flex;
+  align-items: center;
+}
+
+/*
+ * 列表里的一条任务：**两行排版**。
+ *
+ * 旧版把 8 个信息点塞进一个 flex 行 + 6 个按钮，宽屏上勉强能读、窄屏上完全糊在一起。
+ * 现在第一行回答「任务是什么 / 什么时候跑」（标题与下次时间），第二行回答
+ * 「它现在怎样」（排期 / 目录 / 次数 / 最近一次），按钮单独一行靠右。
+ */
+.f-set__sched-item {
+  display: grid;
+  gap: 2px;
+  padding: 0.45rem 0;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.f-set__sched-item:first-child {
+  border-top: none;
+}
+
+.f-set__sched-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+/* 「下次 …」推到行右端：标题长度不定，靠它对齐才好扫读 */
+.f-set__sched-when-text {
+  margin-left: auto;
+  min-width: 0;
+}
+
+.f-set__sched-actions {
+  margin-top: 2px;
+}
+
 /* 列表行 */
 .f-set__list {
   display: grid;

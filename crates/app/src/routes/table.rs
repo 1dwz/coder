@@ -1,4 +1,4 @@
-//! 路由表：69 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：70 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -91,6 +91,8 @@ pub fn router() -> Router<SharedState> {
             "/api/schedules",
             get(schedules::list_schedules).post(schedules::create_schedule),
         )
+        // 只算不存：「这条排期接下来什么时候跑」。放在 `:id` 之前声明（静态段优先）。
+        .route("/api/schedules/preview", post(schedules::preview_schedule))
         .route(
             "/api/schedules/:id",
             delete(schedules::delete_schedule).patch(schedules::update_schedule),

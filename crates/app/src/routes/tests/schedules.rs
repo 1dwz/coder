@@ -187,6 +187,83 @@ async fn 定时任务增删改查往返() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 预览端点：合法排期给接下来三次时刻；非法排期是**正常结果**（`valid:false` + 原因），
+/// 不是请求失败（用户正在打字，那不是错误）。
+///
+/// 反向对照：把 `preview_schedule` 里的 `next_run_at` 换成硬编码 `now + 3600`
+/// → 「预览的下一次必须与真实触发同一个判据」那条红。
+#[tokio::test]
+async fn 预览给接下来三次且非法排期不报错() {
+    let (state, dir) = crate::test_support::state("sched-api-preview");
+    let app = crate::routes::router().with_state(state);
+
+    // 每天 9:00 → 三次都在 9:00，彼此相隔一天
+    let (status, v) = send(
+        app.clone(),
+        "POST",
+        "/api/schedules/preview",
+        Some(serde_json::json!({ "kind": "cron", "spec": "0 9 * * *" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["valid"], true, "{v}");
+    let runs: Vec<u64> = v["next_runs"]
+        .as_array()
+        .expect("要给 next_runs")
+        .iter()
+        .map(|x| x.as_u64().unwrap_or(0))
+        .collect();
+    assert_eq!(runs.len(), 3, "给三次是为了看出节奏：{v}");
+    // 相邻两次相差一天（本机时区下夏令时也没有，直接比秒差）
+    assert_eq!(
+        runs[1] - runs[0],
+        86400,
+        "每天 9:00 的间隔必须是 24 小时：{runs:?}"
+    );
+    assert_eq!(runs[2] - runs[1], 86400, "{runs:?}");
+    assert!(
+        runs[0] > crate::clock::unix_secs(),
+        "第一次必须在未来：{runs:?}"
+    );
+
+    // 间隔排期：三次等距
+    let (status, v) = send(
+        app.clone(),
+        "POST",
+        "/api/schedules/preview",
+        Some(serde_json::json!({ "kind": "interval", "spec": "3600" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"], "3600", "归一后的形态要回给界面: {v}");
+
+    // 非法排期：200 + valid:false（不是 4xx——用户正在输入，那是正常状态）
+    let (status, v) = send(
+        app.clone(),
+        "POST",
+        "/api/schedules/preview",
+        Some(serde_json::json!({ "kind": "cron", "spec": "0 9 * *" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["valid"], false, "{v}");
+    assert!(
+        v["message"].as_str().unwrap_or_default().contains("5 段"),
+        "预览的拒绝文案要与保存时同一句话: {v}"
+    );
+
+    // `:id` 与 `preview` 同级不冲突：静态段优先。DELETE 落在 `preview` 上是
+    // **405（此路径只接受 POST）**——这正好证明它没有被 `/api/schedules/:id` 吞掉
+    // （被吞掉的话会走删除分支、返回 404「定时任务不存在」）。
+    let (status, _v) = send(app, "DELETE", "/api/schedules/preview", None).await;
+    assert_eq!(
+        status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "静态段必须先命中：被 `:id` 吞掉就说明预览路径落到了删除分支"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 立即运行：202 + 真的建出 run；会话里已有活跃任务时 409（不叠加）。
 #[tokio::test]
 async fn 立即运行建出任务且忙时返回409() {

@@ -307,6 +307,24 @@ export type ScheduleRunResponse = {
   session_id: string
 }
 
+/**
+ * `POST /api/schedules/preview` 的回执：**只算不存**。
+ *
+ * `valid:false` 是**正常结果**（用户正在打字），不是请求失败——所以它用 `message`
+ * 而不是 `error` 字段：`api/client.ts` 会把带 `error` 的非 GET 响应当成业务失败抛出，
+ * 那会让「正在输入」变成一片红横幅。
+ *
+ * `next_runs` 是**服务端**算的下三次时刻（纪元秒），界面只负责格式化：
+ * 同一份 cron 判断绝不在这里重算一遍。
+ */
+export type SchedulePreviewResponse = {
+  valid: boolean
+  message?: string
+  kind?: ScheduleKind
+  spec?: string
+  next_runs?: number[]
+}
+
 // ---- 消息（db::Message 的序列化形状） ----
 
 /**

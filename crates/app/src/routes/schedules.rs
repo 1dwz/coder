@@ -189,6 +189,67 @@ pub(in crate::routes) async fn run_schedule_now(
     }
 }
 
+/// `POST /api/schedules/preview`：只算不存——把「这条排期接下来会在什么时候跑」
+/// 当场告诉界面。
+///
+/// 为什么必须有它（这是体验上最要紧的一条）：cron 表达式写错了**保存才知道**，
+/// 而用户唯一能判断「我写对了吗」的依据就是「下次几点」。没有预览，普通人只能靠
+/// 反复保存、看列表、再改——每次都是一次真实写库。
+///
+/// 判据与真实触发**同一实现**（[`crate::schedule::normalize_spec`] +
+/// `next_run_at`）：预览说会跑，到点就一定会跑；前端不另写一份 cron 解析。
+///
+/// 响应形状刻意**不用 `error` 字段**：排期非法在这里是**正常结果**（用户正在打字），
+/// 不是请求失败。`valid:false` + `message` 让界面把话显示在输入框旁边，
+/// 而 `request()` 也不会把它当成异常抛出来。
+pub(in crate::routes) async fn preview_schedule(Json(req): Json<SchedulePreviewReq>) -> Response {
+    let kind = match crate::schedule::normalize_kind(&req.kind) {
+        Ok(k) => k,
+        Err(message) => {
+            return Json(serde_json::json!({ "valid": false, "message": message })).into_response()
+        }
+    };
+    let spec = match crate::schedule::normalize_spec(kind, &req.spec) {
+        Ok(s) => s,
+        Err(message) => {
+            return Json(serde_json::json!({ "valid": false, "message": message })).into_response()
+        }
+    };
+    // 接下来三次：只给一次的话「每周一 9:00」与「每天 9:00」看起来一样，
+    // 用户还是要自己推理。三次足以看出节奏（含跨周末 / 跨月）。
+    let mut next_runs: Vec<u64> = Vec::new();
+    let mut cursor = crate::clock::unix_secs();
+    for _ in 0..3 {
+        match crate::schedule::next_run_at(kind, &spec, cursor) {
+            Ok(n) => {
+                next_runs.push(n);
+                // 往前挪一秒再算，避免同一次时刻被算两遍（cron 是分钟粒度，
+                // 推进到下一分钟由 `next_after` 自己保证；这里只保证游标前进）。
+                cursor = n;
+            }
+            Err(message) => {
+                return Json(serde_json::json!({ "valid": false, "message": message }))
+                    .into_response()
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "valid": true,
+        "kind": kind,
+        "spec": spec,
+        "next_runs": next_runs,
+    }))
+    .into_response()
+}
+
+/// 预览请求体（只要排期本身：工作目录 / 标题与「什么时候跑」无关）。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::routes) struct SchedulePreviewReq {
+    pub(in crate::routes) kind: String,
+    pub(in crate::routes) spec: String,
+}
+
 /// 「定时任务不存在」的唯一出口：一律 404。
 fn schedule_not_found() -> Response {
     error_response(StatusCode::NOT_FOUND, "定时任务不存在（可能已被删除）")

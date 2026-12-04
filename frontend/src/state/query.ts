@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 
 import { api } from '@/api/client'
+import type { ScheduleKind } from '@/api/types'
 import { SESSION_LIST_PAGE_ROWS, useUi } from '@/state/ui'
 
 export type { CommandRow } from '@/api/client'
@@ -58,6 +59,13 @@ export const queryKeys = {
    * 下一次触发时刻会在跑完一轮后被推进，所以这个 key 有轮询（见 `useSchedules`）。
    */
   schedules: ['schedules'] as const,
+  /**
+   * 排期预览（`POST /api/schedules/preview`）。
+   *
+   * key 带 (kind, spec)：同一串排期在两次输入之间反复命中时不会重复问服务端；
+   * 换一个字符就是一次新查询（组件侧另有 300ms 防抖，不会逐键发请求）。
+   */
+  schedulePreview: (kind: string, spec: string) => ['schedulePreview', kind, spec] as const,
   runs: (sessionId: string) => ['runs', sessionId] as const,
   modelCatalog: (q: string) => ['modelCatalog', q] as const,
   pins: ['pins'] as const,
@@ -462,6 +470,23 @@ export function useSessionTokens(sessionId: string | null) {
     refetchInterval: sessionId ? 30_000 : false,
     // token 统计是**读数**：读失败就显示上次的读数（或空），不必惊动用户。
     // 它不影响任何操作，弹错误只会让人以为任务坏了。
+    retry: 0,
+  })
+}
+
+/**
+ * 排期预览：这条 cron / 间隔接下来什么时候跑。
+ *
+ * `enabled` 由调用方给（排期为空 / 表单收起时不发请求）。`staleTime` 放长：同一条
+ * 排期的「接下来三次」在几秒内不会变，反复切回来不该重新问一遍。
+ * `retry: 0`：预览失败就是排期不合法（`valid:false` 是 200，不会走到 retry）。
+ */
+export function useSchedulePreview(kind: ScheduleKind, spec: string, enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.schedulePreview(kind, spec),
+    queryFn: () => api.previewSchedule(kind, spec),
+    enabled: enabled && spec.trim().length > 0,
+    staleTime: 30_000,
     retry: 0,
   })
 }
