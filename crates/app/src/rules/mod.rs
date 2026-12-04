@@ -46,8 +46,9 @@
 //! 规则在每次 agent 运行时即时读取（同一条
 //! `build_system_prompt` 路径），无需任何人工操作；文件有改动自动反映到下一轮对话。
 //!
-//! 防失控：规则总数设上限 [`MAX_RULE_COUNT`]（防目录爆炸）；**正文不设长度上限**——
-//! 作者写多少就注入多少，长度只影响 token 账单。读取失败（权限/编码）跳过并 warn，
+//! **条数与正文长度都不设上限**：作者放多少份、每份写多长，就注入多少，两者只影响
+//! token 账单。`MAX_RULE_COUNT` 已于 2026-12 整族删除——截断式上限的症状是「写了却不生效」，
+//! 改由 [`MAX_RULE_DEPTH`] 守着目录嵌套这一件真会失控的事。读取失败（权限/编码）跳过并 warn，
 //! 绝不阻塞任务执行。
 
 use serde::Serialize;
@@ -58,8 +59,6 @@ pub mod host;
 
 /// 工作区根级 agent 指令约定文件
 pub const AGENTS_FILE: &str = "AGENTS.md";
-/// 规则条数上限（防目录爆炸：条数是集合大小，不是正文长度）
-pub const MAX_RULE_COUNT: usize = 50;
 /// 前端预览截断长度（字符）
 pub const PREVIEW_CHARS: usize = 200;
 /// 规则介绍（描述）的字符上限（frontmatter `description` 超长时截断）。
@@ -222,8 +221,9 @@ fn belongs_to(name: &str, layer: RuleLayer) -> bool {
     }
 }
 
-/// 递归收集一个**自定义规则层**目录（按相对路径排序；跳过隐藏项与非 `*.md`），
-/// 带条数防失控上限（正文不设长度上限）。
+/// 递归收集一个**自定义规则层**目录（按相对路径排序；跳过隐藏项与非 `*.md`）。
+///
+/// **条数与正文长度都不截断**：目录里的每份规则都要进来，少一份就是「写了却不生效」。
 ///
 /// **同名跨层覆盖**：本层规则与已在场的低层规则同名时**替换那一条**（位置留在原处），
 /// 而不是并列追加——两条同名规则同时注入就是让模型自己挑，用户改了上面那份却发现
@@ -247,10 +247,6 @@ fn read_rule_dir(dir: &Path, layer: RuleLayer, out: &mut Vec<Rule>) {
             tracing::info!(rule = %rule.name, layer = layer_label, "同名规则覆盖低层那份");
             *slot = rule;
             continue;
-        }
-        if out.len() >= MAX_RULE_COUNT {
-            tracing::warn!("规则数达到上限 {MAX_RULE_COUNT}，忽略 {layer_label} 层剩余文件");
-            break;
         }
         out.push(rule);
     }

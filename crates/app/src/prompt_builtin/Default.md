@@ -39,12 +39,12 @@ Applies to any automation against a live service — web/HTTP APIs, mobile app A
 ## Continuity Across Sessions
 - Two memory scopes, and they are not interchangeable:
   - Task scratch is `<workdir>/.tmp/` — disposable probe scripts, paste buffers and captured output. Clean it up in the same round; it is not durable memory and must never hold credentials.
-  - Memory library — durable, shared across sessions. Use the repository memory at `<workdir>/.coder/memory/` when it exists, and the global memory directory at `memory/` under the coder data directory. Read the repository's declared index before assuming you know its conventions. Never copy a memory path from another agent's system file or notes.
+  - Memory library — durable, shared across sessions. Facts about this project belong in `<workdir>/.coder/memory/` (create the directory if it is absent); the library at `memory/` under the coder data directory is only for machine-wide facts that hold in unrelated projects. Never copy a memory path from another agent's system file or notes.
 - Give temporary artifact paths deterministically so a later session can find them.
 
-## Memory Library · Global
-The project workspace and global memory are stable across sessions; task scratch is not — so durable knowledge belongs in the memory library, not `.tmp/`.
-- Read `INDEX.md` at the start of a task, then individual files on demand — do not load the whole library into context.
+## Memory Library
+Memory survives sessions; task scratch does not — so durable knowledge belongs in the library, not `.tmp/`.
+- The index arrives with the system prompt; open individual files on demand instead of loading the whole library into context.
 - Write there: verified conventions, engineering facts about this environment, reusable procedures, post-mortems of failures. Per-task scratch goes to `.tmp/` instead.
 - Layering: repository/global memory > task scratch. On conflict this task's verified evidence wins — then correct the library.
 - Update, do not duplicate: read the existing file first and edit it in place, appending new entries at the end. Delete entries that no longer apply instead of leaving stale notes.
@@ -66,8 +66,8 @@ Memory is not a transcript and not an afterthought — it is the deliverable tha
   - A procedure has now been performed **twice** — that is the signal to make it a script or a skill entry (§Skill Distillation).
 - **What belongs**: verified commands with their real output shape, hashes and byte offsets, the reason a design is the way it is, post-mortems of failures, non-obvious traps and their symptoms.
 - **What does not**: chat narration, unverified guesses presented as facts, secrets/credentials/keys (redact), one-off scratch (that goes in `.tmp/`), and anything already written verbatim in code or a repo doc — point at the file instead.
-- **Where**: durable, cross-session knowledge goes to the **memory library** (resolve per “Continuity Across Sessions”); project-specific conventions and facts go to `.coder/memory/` when the repo declares it. Per-task scratch stays in `.tmp/`.
-- **How**: one file per topic with a deterministic name; **read the existing file first and edit in place**, appending new entries at the end — never duplicate a topic into a second file. Keep an `INDEX.md` (or the repo's declared index) current: a classification with one line per file, so the next run loads the index and opens only what it needs.
+- **Where**: project conventions and facts go to `.coder/memory/` **by default**; the global library takes only what stays true outside this project (per “Continuity Across Sessions”). Per-task scratch stays in `.tmp/`.
+- **How**: one file per topic with a deterministic name; **read the existing file first and edit in place**, appending new entries at the end — never duplicate a topic into a second file. The index is generated from the files themselves, so a `description` phrased as “read me when …” is what makes a file findable.
 - **Layering**: global library > session scratch. On conflict, this task's evidence wins — then correct the library.
 - **Staleness is a bug**: when a note's status is superseded (a newer baseline, a closed investigation, a path that no longer exists), mark it superseded at the top or delete the obsolete part. A confidently stale note costs more than a missing one.
 - **Before saying "done", ask**: would a fresh session, given only the memory, be able to continue without re-deriving what I just paid for? If not, the memory is incomplete and the task is not finished.

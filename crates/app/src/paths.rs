@@ -21,7 +21,7 @@
 //! <项目根>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局）
 //! <项目根>/.coder/rules/            项目级规则
 //! <项目根>/.coder/skills/           项目级技能（同名覆盖全局那份）
-//! <项目根>/.coder/memory/           工作区记忆（**可能每会话重建**，见 `crate::memory`）
+//! <项目根>/.coder/memory/           工作区记忆（项目事实的默认层，见 `crate::memory`）
 //! ```
 //!
 //! # 覆盖优先级
