@@ -1871,9 +1871,11 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 
 **`path:line` 点开的是预览窗口**：`GET /api/file?session_id=&path=&line=`
 （`crates/app/src/routes/files.rs::preview_file`，前端 `features/thread/FilePeek.tsx`）。
-只读**该会话工作区内**的文件（`..` 与软链逃逸 400）；只返回目标行前后各 40/120 行的窗口，
-行号是原文**绝对行号**（不是数组下标）；二进制 / 不存在 / 会话失效分别报错，
-不返回空内容冒充「文件是空的」。
+只读**三类位置**：会话工作区、数据目录（`skills/` / `memory/` / `Agents/` / `logs/`——技能与记忆
+由 agent 直接改，天然在工作区外）、以及本会话内工具真正读写过的路径（`Db::tool_touched_paths`）。
+判据是 canonicalize 后的**真实路径**：其余位置与 `..` / 软链逃逸一律 400，且文案点名这三类。
+只返回目标行前后各 40/120 行的窗口，行号是原文**绝对行号**（不是数组下标）；打开即把目标行
+滚到中间；二进制 / 不存在 / 会话失效分别报错，不返回空内容冒充「文件是空的」。
 
 **`files` 块的数字由宿主算，模型不写**：模型看不到真实的行数变化，它写的 `add` / `del`
 只能是估算（实测常差一个量级）。`write_file` / `edit_file` 每次调用**前后**由宿主重读文件

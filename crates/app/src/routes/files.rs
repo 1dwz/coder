@@ -82,15 +82,63 @@ pub(super) async fn list_files(
     Json(files).into_response()
 }
 
-/// 行范围读取时是否越过工作区（拒绝软链/`..` 逃逸）。
-fn resolve_in_cwd(cwd: &str, rel: &str) -> Result<std::path::PathBuf, String> {
-    let root = std::fs::canonicalize(cwd).map_err(|e| format!("工作区不可访问: {e}"))?;
-    let abs =
-        std::fs::canonicalize(root.join(rel)).map_err(|_| format!("文件不存在或不可读: {rel}"))?;
-    if !abs.starts_with(&root) {
-        return Err("只能预览工作区内的文件".into());
+/// 越界时的文案：**必须说出允许的三类位置**。只说「不许」时用户看得到路径、
+/// 却不知道能看什么，也只能反复点同一个条目（2026-12 操作者截图）。
+pub(in crate::routes) const PREVIEW_SCOPE_ERR: &str = "只能预览工作区、数据目录或本会话改过的文件";
+
+/// 预览范围的三类位置。**判据是「这次会话真的碰到过」**，不是「整块磁盘」：
+///
+/// - `root`：会话工作区（调用方已 canonicalize）；
+/// - `data_root`：数据目录（`skills/` / `memory/` / `Agents/` / `logs/` 都住这里）。技能与
+///   记忆由 agent 直接改，而它们**天然在工作区外**——只放行工作区时，交付卡片里
+///   `C:/Users/…/AppData/Roaming/coder/skills/<技能>/references/<文件>.md` 点开只会得到
+///   一句「只能预览工作区内的文件」；
+/// - `touched`：本会话内工具真正读写过的路径（`Db::tool_touched_paths`）。用户交给 agent
+///   的仓库可以落在任何位置，交付里列出的那些路径必须点得开。
+///
+/// 三者都是**已 canonicalize 的绝对路径**，被查的路径同样先 canonicalize：软链与 `..`
+/// 在这一步被解析成真实位置，判据是真实位置，不是字符串前缀。
+pub(in crate::routes) fn resolve_preview_path(
+    root: &std::path::Path,
+    data_root: Option<&std::path::Path>,
+    touched: &[std::path::PathBuf],
+    raw: &str,
+) -> Result<std::path::PathBuf, String> {
+    let asked = std::path::Path::new(raw);
+    let target = if asked.is_absolute() {
+        asked.to_path_buf()
+    } else {
+        root.join(asked)
+    };
+    let abs = std::fs::canonicalize(&target).map_err(|_| format!("文件不存在或不可读: {raw}"))?;
+    let in_data = data_root.is_some_and(|d| abs.starts_with(d));
+    if abs.starts_with(root) || in_data || touched.contains(&abs) {
+        Ok(abs)
+    } else {
+        Err(PREVIEW_SCOPE_ERR.into())
     }
-    Ok(abs)
+}
+
+/// 把工具记账里的原始路径（相对 / 绝对、正反斜杠、可能已被删）规范成绝对路径清单。
+///
+/// 解析不出来的跳过：交付卡片里可能有已删除的文件，它本来就预览不到，不该让整次
+/// 预览因此失败。相对路径按工作区解析（与工具当时的解析口径一致）。
+fn canonical_paths(root: &std::path::Path, raw: &[String]) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for p in raw {
+        let asked = std::path::Path::new(p);
+        let joined = if asked.is_absolute() {
+            asked.to_path_buf()
+        } else {
+            root.join(asked)
+        };
+        if let Ok(abs) = std::fs::canonicalize(&joined) {
+            if !out.contains(&abs) {
+                out.push(abs);
+            }
+        }
+    }
+    out
 }
 
 /// 预览窗口：目标行前后各取多少行（结论卡里点开的那一眼，不是全文阅读器）。
@@ -121,7 +169,8 @@ pub(super) struct PreviewQuery {
 ///
 /// 结论卡里的 `files` 条目是 `path:line`，点开就得能看见那几行——这是本端点存在的
 /// **唯一**理由。三条约束缺一不可：
-/// - 只读**会话工作区内**的文件（`resolve_in_cwd` 挡 `..` 与软链逃逸）；
+/// - 只读**工作区 / 数据目录 / 本会话改过**这三类位置（`resolve_preview_path`，
+///   按 canonicalize 后的真实路径判定，软链与 `..` 逃逸都落在范围外）；
 /// - 只返回窗口（目标行前后各若干行），大文件也有界（`read_text_file_lines` 流式扫）；
 /// - 二进制/不存在/越界都如实报错，不返回空内容冒充「文件是空的」。
 pub(super) async fn preview_file(
@@ -137,7 +186,21 @@ pub(super) async fn preview_file(
     if rel.is_empty() {
         return bad_request("path 不能为空");
     }
-    let path = match resolve_in_cwd(&session.cwd, &rel) {
+    let root = match std::fs::canonicalize(&session.cwd) {
+        Ok(p) => p,
+        Err(e) => return bad_request(format!("工作区不可访问: {e}")),
+    };
+    // 数据目录可能还不存在（全新安装、`CODER_DATA_DIR` 指了别的盘）——不存在就等于没有
+    // 这一档，而不是把预览整个拒掉。
+    let data_root = std::fs::canonicalize(crate::paths::data_dir()).ok();
+    // 记账读不出来时**不静默缩小范围**：那样一句「只能预览…」就成了谎话，而用户会反复
+    // 点同一个条目找原因。读库失败按服务端故障如实报。
+    let touched_raw = match state.db.tool_touched_paths(&q.session_id) {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
+    };
+    let touched = canonical_paths(&root, &touched_raw);
+    let path = match resolve_preview_path(&root, data_root.as_deref(), &touched, &rel) {
         Ok(p) => p,
         Err(e) => return bad_request(e),
     };
@@ -555,6 +618,52 @@ pub(super) fn next_available_dir(base: &std::path::Path, stem: &str) -> std::pat
 mod preview_tests {
     use super::*;
 
+    /// 一份隔离的磁盘布局：`<tmp>/ws`（工作区）、`<tmp>/data`（数据目录）、`<tmp>/other`（范围外）。
+    /// 三个目录都拿 canonicalize 后的真实路径——判据就是拿它们比；`temp_dir()` 在 Windows 上
+    /// 可能带短名（`ADMINI~1`），拿未规范的路径比会假红。
+    struct Layout {
+        base: std::path::PathBuf,
+        ws: std::path::PathBuf,
+        data: std::path::PathBuf,
+        other: std::path::PathBuf,
+    }
+
+    impl Layout {
+        fn new(tag: &str) -> Self {
+            let base =
+                std::env::temp_dir().join(format!("coder-peek-{}-{tag}", std::process::id()));
+            let ws = base.join("ws");
+            let data = base.join("data");
+            let other = base.join("other");
+            for d in [&ws, &data, &other] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+            std::fs::write(data.join("SKILL.md"), "---\nname: x\n---\n").unwrap();
+            std::fs::write(other.join("outside.txt"), "secret\n").unwrap();
+            Self {
+                base,
+                ws: canon(&ws),
+                data: canon(&data),
+                other: canon(&other),
+            }
+        }
+    }
+
+    impl Drop for Layout {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn canon(p: &std::path::Path) -> std::path::PathBuf {
+        std::fs::canonicalize(p).unwrap()
+    }
+
+    fn s(p: &std::path::Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
     /// 目标行必须落在窗口里，且 `start` 恒 ≥1（`read_text_file_lines` 是 1 起）。
     #[test]
     fn 预览窗口边界() {
@@ -569,32 +678,91 @@ mod preview_tests {
         assert_eq!(end - start, PREVIEW_BEFORE_LINES + PREVIEW_AFTER_LINES);
     }
 
-    /// 工作区外的路径一律拒绝：`..` 逃逸、绝对路径、以及指向外部的软链。
+    /// 工作区内放行；`..` 逃逸、范围外绝对路径、不存在的文件都拒绝。
     #[test]
-    fn 只允许工作区内的文件() {
-        let root = std::env::temp_dir().join(format!("coder-peek-{}", std::process::id()));
-        let inside = root.join("a.txt");
-        let outside = std::env::temp_dir().join("coder-peek-outside.txt");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(&inside, "hello\n").unwrap();
-        std::fs::write(&outside, "secret\n").unwrap();
+    fn 工作区内放行而越界拒绝() {
+        let l = Layout::new("scope");
 
-        let root_s = root.to_string_lossy().to_string();
-        assert!(resolve_in_cwd(&root_s, "a.txt").is_ok(), "工作区内应放行");
         assert!(
-            resolve_in_cwd(&root_s, "../coder-peek-outside.txt").is_err(),
+            resolve_preview_path(&l.ws, Some(&l.data), &[], "a.txt").is_ok(),
+            "工作区内的文件应放行"
+        );
+        assert!(
+            resolve_preview_path(&l.ws, Some(&l.data), &[], "./a.txt").is_ok(),
+            "相对写法同样按工作区解析"
+        );
+        assert_eq!(
+            resolve_preview_path(&l.ws, Some(&l.data), &[], "../other/outside.txt").unwrap_err(),
+            PREVIEW_SCOPE_ERR,
             "`..` 逃逸必须拒绝"
         );
-        assert!(
-            resolve_in_cwd(&root_s, &outside.to_string_lossy()).is_err(),
-            "绝对路径指向工作区外必须拒绝"
+        assert_eq!(
+            resolve_preview_path(&l.ws, Some(&l.data), &[], &s(&l.other.join("outside.txt")))
+                .unwrap_err(),
+            PREVIEW_SCOPE_ERR,
+            "指向范围外的绝对路径必须拒绝"
         );
+        let err = resolve_preview_path(&l.ws, Some(&l.data), &[], "missing.txt").unwrap_err();
+        assert!(err.starts_with("文件不存在"), "不存在要如实报错: {err}");
+    }
+
+    /// 数据目录放行（技能 / 记忆 / 角色都在那里）；拿不到数据目录时不得因此放行一切。
+    #[test]
+    fn 数据目录内的技能与记忆放行() {
+        let l = Layout::new("data");
+        let skill = s(&l.data.join("SKILL.md"));
+
         assert!(
-            resolve_in_cwd(&root_s, "missing.txt").is_err(),
-            "不存在要报错"
+            resolve_preview_path(&l.ws, Some(&l.data), &[], &skill).is_ok(),
+            "数据目录内的文件应放行"
+        );
+        assert_eq!(
+            resolve_preview_path(&l.ws, None, &[], &skill).unwrap_err(),
+            PREVIEW_SCOPE_ERR,
+            "数据目录不可用时这一档不存在，不能因此变成全放行"
+        );
+    }
+
+    /// 本会话改过的路径（工作区外的绝对路径）放行——这是操作者点开 skills/… 那个文件的真实形状。
+    /// **反向对照**：同一路径不在记账里就必须拒，否则这个用例对「去掉 `touched` 判据」不敏感。
+    #[test]
+    fn 本会话改过的路径放行而没碰过的仍拒() {
+        let l = Layout::new("touched");
+        let outside = s(&l.other.join("outside.txt"));
+        let touched = canonical_paths(&l.ws, std::slice::from_ref(&outside));
+
+        assert!(
+            resolve_preview_path(&l.ws, Some(&l.data), &touched, &outside).is_ok(),
+            "记账里有它就必须能点开（正斜杠写法也算）"
+        );
+        assert_eq!(
+            resolve_preview_path(&l.ws, Some(&l.data), &[], &outside).unwrap_err(),
+            PREVIEW_SCOPE_ERR,
+            "没碰过的相同路径仍要拒"
+        );
+    }
+
+    /// 记账里的相对路径按工作区解析，已删除的条目跳过（交付卡片里可能有已删文件）。
+    #[test]
+    fn 记账路径按工作区解析并跳过不存在的() {
+        let l = Layout::new("archived");
+        let touched = canonical_paths(
+            &l.ws,
+            &[
+                "a.txt".to_string(),
+                "missing.txt".to_string(),
+                "../other/outside.txt".to_string(),
+            ],
         );
 
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_file(&outside);
+        assert!(
+            touched.contains(&canon(&l.ws.join("a.txt"))),
+            "相对路径按工作区解析"
+        );
+        assert!(
+            touched.contains(&canon(&l.other.join("outside.txt"))),
+            "`..` 写法的记账同样解析成真实路径"
+        );
+        assert_eq!(touched.len(), 2, "不存在的条目跳过，而不是让整次预览失败");
     }
 }
