@@ -204,18 +204,18 @@ export function draftFromTask(t: ScheduledTask): ScheduleDraft {
 }
 
 /**
- * 客户端预检：只判「一定不可能成立」的几项，返回可读原因（空数组 = 可以提交）。
+ * 逐字段的「缺了没有」（表单标红与提交前检查的**同一判据**）。
  *
- * **不含 cron 语法**：那是服务端的判据。这里拦的不过是一次注定失败的往返，
- * 用户看到的更细原因（哪一段写错了、下次什么时候跑）一律来自服务端预览。
+ * 为什么不返回文案列表就完事：文案要显示在**对应字段下面**，用户才知道该改哪一格；
+ * 一列汇总在按钮旁边（第一版就是这么做的）时，缺三项时它挤成一行小字，
+ * 而且和字段名对不上（字段叫「工作目录」，提示写「请选择工作目录」）。
  */
-export function draftProblems(d: ScheduleDraft): string[] {
-  const out: string[] = []
-  if (!d.title.trim()) out.push('标题不能为空')
-  if (!d.cwd.trim()) out.push('请选择工作目录')
-  if (!d.prompt.trim()) out.push('任务指令不能为空')
-  if (!d.spec.trim()) out.push(d.kind === 'cron' ? '排期不能为空' : '间隔秒数不能为空')
-  return out
+export function missingFields(d: ScheduleDraft): { title: boolean; cwd: boolean; prompt: boolean } {
+  return {
+    title: !d.title.trim(),
+    cwd: !d.cwd.trim(),
+    prompt: !d.prompt.trim(),
+  }
 }
 
 // ---------------------------------------------------------------------------

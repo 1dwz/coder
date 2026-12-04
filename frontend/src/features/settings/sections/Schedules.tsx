@@ -22,7 +22,6 @@ import {
   type ScheduleForm,
   WEEKDAY_LABELS,
   composeSpec,
-  draftProblems,
   draftFromTask,
   emptyDraft,
   emptyForm,
@@ -31,6 +30,7 @@ import {
   fmtShortLocal,
   formFromSchedule,
   lastRunTone,
+  missingFields,
   splitTime,
   specSummary,
 } from '@/features/settings/schedulesModel'
@@ -38,19 +38,20 @@ import {
 /**
  * 「定时」分区：到点按「工作目录 + 指令 + 排期」自动开跑。
  *
- * # 三条体验判据（这一版是按操作者的反馈重做的）
+ * # 五条体验判据（第一版按操作者反馈重做过一次，下面是重做后的口径）
  *
- * 1. **不让人写 cron**。排期交给六个预设（每天 / 工作日 / 每周某天 / 每月某日 /
- *    每隔 N / 自定义），时间用原生 `type="time"`。手写 cron 是逃生口，不是入口——
- *    因为 cron 写错**保存也能成功**：`0 9 * * 5` 与 `0 9 * * 1-5` 只差几个字符，
- *    一个每周五、一个工作日每天，而界面上看不出区别。
- * 2. **写的时候就知道会什么时候跑**。「接下来」三行由服务端算（同一个 cron 判据），
- *    输入停顿 300ms 就刷新；非法排期把服务端那句原因直接显示在输入框下方。
- *    没有它，用户唯一的验证方式是「保存 → 看列表 → 再改」，每一步都是一次真实写库。
- * 3. **读得懂当前状态**。列表每行两行排版：第一行是「任务是什么」（标题 + 启停 +
- *    下次时间），第二行是「它现在怎样」（排期摘要 / 目录 / 已跑次数 / 最近一次结果）。
- *    三类「没跑成」分开说：触发失败、到点被跳过、执行失败——混成一句会让用户
- *    去改一个根本没错的排期。
+ * 1. **不让人写 cron**。排期入口是六个预设（每天 / 工作日 / 每周某天 / 每月某日 /
+ *    每隔 N / 自定义），手写只是逃生口。理由不是「难记」，而是 cron **写错也能保存成功**：
+ *    `0 9 * * 5` 与 `0 9 * * 1-5` 只差几个字符，一个每周五、一个工作日每天。
+ * 2. **默认只让人填三件事**。标题 / 工作目录 / 指令是每个人都要填的；排期有合理默认
+ *    （每天 09:00）且以**一行摘要**呈现，点「修改排期」才展开控件——否则表单 7 项、
+ *    首屏就要滚动，而大多数人根本不需要改排期。
+ * 3. **写的时候就知道会什么时候跑**。「下次」由服务端算（同一个 cron 判据），
+ *    输入停顿 300ms 刷新；非法排期把服务端那句原因显示出来。
+ * 4. **按钮不假灰**。第一版缺项时把「创建」置灰，旁边一行小字列三个原因——用户点不动
+ *    也不知道差什么。现在按钮始终可点：点了缺项就**在对应字段下面标红**并把焦点移过去。
+ * 5. **读得懂当前状态**。列表两行排版：「是什么 / 什么时候跑」+「现在怎样」，
+ *    三类「没跑成」（触发失败 / 到点被跳过 / 执行失败）分开展示。
  *
  * # 它自己不做任何执行
  *
@@ -68,6 +69,10 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
   const [draft, setDraft] = useState<ScheduleDraft | null>(null)
   /** 排期表单（预设 + 各自的控件），与草稿分开：它比草稿多几个只用于编辑的字段。 */
   const [form, setForm] = useState<ScheduleForm>(emptyForm())
+  /** 排期控件是否展开（默认收起：大多数人只用默认的「每天 09:00」）。 */
+  const [showWhen, setShowWhen] = useState(false)
+  /** 用户点过「创建/保存」没有——决定要不要开始标红缺项（一打开就一片红很吓人）。 */
+  const [tried, setTried] = useState(false)
   /** 正在编辑的行 id（`null` = 新建）。 */
   const [editingId, setEditingId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -78,7 +83,6 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
   const tasks = data?.tasks ?? []
   const used = tasks.length
   const limit = data?.limit ?? 0
-  const problems = useMemo(() => (draft ? draftProblems(draft) : []), [draft])
 
   // 预设 → spec 是纯函数（可单测）；草稿里的 kind/spec 始终跟着表单走，
   // 这样「保存」提交的一定是**屏幕上显示的那条排期**。
@@ -90,8 +94,8 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
   /**
    * 预览用的排期：**输入停顿 300ms** 才问服务端。
    *
-   * 不防抖的话，手写 cron 的每个人都会让服务端按字符数被问 10 次；而服务端虽然便宜，
-   * 但那 10 次里 9 次是「语法不全」的噪声，界面会闪一片红。
+   * 不防抖的话，手写 cron 的每个人都会让服务端按字符被问十几次，其中九次是
+   * 「语法不全」的噪声，界面会闪一片红。
    */
   const [debounced, setDebounced] = useState(composed)
   useEffect(() => {
@@ -102,15 +106,24 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
   const nextRuns = preview.data?.valid ? (preview.data.next_runs ?? []) : []
   const previewProblem = preview.data && !preview.data.valid ? (preview.data.message ?? '排期不合法') : null
 
+  /** 字段级缺项（只在 `tried` 之后标红）。判据与提交前的最后一道检查同源。 */
+  const missing = draft
+    ? missingFields(draft)
+    : { title: false, cwd: false, prompt: false }
+
   const startCreate = () => {
-    const f = emptyForm()
     setEditingId(null)
-    setForm(f)
-    setDraft({ ...emptyDraft(cwd), ...composeSpec(f) })
+    setTried(false)
+    setShowWhen(false)
+    setForm(emptyForm())
+    setDraft({ ...emptyDraft(cwd), ...composeSpec(emptyForm()) })
   }
 
   const startEdit = (t: ScheduledTask) => {
     setEditingId(t.id)
+    setTried(false)
+    // 编辑时展开排期：点了「编辑」的人多半就是想改它
+    setShowWhen(true)
     setForm(formFromSchedule(t.kind, t.spec))
     setDraft(draftFromTask(t))
   }
@@ -118,11 +131,26 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
   const cancel = () => {
     setDraft(null)
     setEditingId(null)
+    setTried(false)
+    setShowWhen(false)
     setConfirmDelete(null)
   }
 
   const save = async () => {
     if (!draft) return
+    const firstMissing = missing.title
+      ? 'sched-title'
+      : missing.cwd
+        ? 'sched-cwd'
+        : missing.prompt
+          ? 'sched-prompt'
+          : null
+    if (firstMissing) {
+      // 不把按钮置灰（灰按钮没有任何反馈路径）：点了才标红，并把焦点送到第一个缺项
+      setTried(true)
+      document.getElementById(firstMissing)?.focus()
+      return
+    }
     setSaving(true)
     try {
       if (editingId) {
@@ -142,7 +170,7 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
     }
   }
 
-  const toggle = async (t: { id: string; title: string; enabled: boolean }) => {
+  const toggle = async (t: ScheduledTask) => {
     setBusy(t.id)
     try {
       await actions.update(t.id, { enabled: !t.enabled })
@@ -154,7 +182,7 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
     }
   }
 
-  const runNow = async (t: { id: string; title: string }) => {
+  const runNow = async (t: ScheduledTask) => {
     setBusy(t.id)
     try {
       const r = await actions.runNow(t.id)
@@ -170,7 +198,7 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
     }
   }
 
-  const remove = async (t: { id: string; title: string }) => {
+  const remove = async (t: ScheduledTask) => {
     if (confirmDelete !== t.id) {
       setConfirmDelete(t.id)
       return
@@ -190,7 +218,7 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
   return (
     <Section
       title="定时任务"
-      desc="到点按「工作目录 + 指令」自动开一轮普通任务。触发在服务端，关掉浏览器照跑。"
+      desc="到点自动开一轮普通任务；触发在服务端，关掉浏览器照跑。"
       actions={
         <Row wrap>
           <Badge tone={limit > 0 && used >= limit ? 'warn' : 'dim'}>
@@ -216,13 +244,16 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
               <Field
                 label="标题"
                 id="sched-title"
-                hint="它同时是该任务专属会话的标题（会话列表里显示成「定时 · 标题」）。"
+                // 标题同时也是会话标题，这一点不写出来没人知道
+                hint="会话列表里显示成「定时 · 标题」。"
+                error={tried && missing.title ? '标题不能为空' : undefined}
                 control={
                   <input
                     className="u-input"
                     id="sched-title"
                     value={draft.title}
                     placeholder="每日构建巡检"
+                    aria-invalid={tried && missing.title ? true : undefined}
                     onChange={(e) => setDraft({ ...draft, title: e.target.value })}
                   />
                 }
@@ -231,6 +262,7 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
                 label="工作目录"
                 id="sched-cwd"
                 hint="任务的会话 cwd：规则 / 记忆 / 技能 / 项目级 MCP 都按它解析。必须是已存在的绝对路径。"
+                error={tried && missing.cwd ? '请填写工作目录（可点右上「选择…」）' : undefined}
                 labelAside={
                   <Button
                     size="sm"
@@ -253,163 +285,201 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
                     id="sched-cwd"
                     value={draft.cwd}
                     placeholder="D:\\work\\my-project"
+                    aria-invalid={tried && missing.cwd ? true : undefined}
                     onChange={(e) => setDraft({ ...draft, cwd: e.target.value })}
                   />
                 }
               />
 
-              {/* ---- 什么时候跑：预设优先，手写 cron 是逃生口 ---- */}
-              <SelectField
-                label="什么时候跑"
-                id="sched-mode"
-                value={form.mode}
-                options={MODE_OPTIONS}
-                onChange={(mode) => setForm({ ...form, mode })}
-              />
-
-              {form.mode === 'weekly' ? (
-                <Grid cols={2}>
-                  <SelectField
-                    label="星期几"
-                    id="sched-weekday"
-                    value={String(form.weekday)}
-                    options={WEEKDAY_LABELS.map((label, i) => ({ value: String(i), label }))}
-                    onChange={(v) => setForm({ ...form, weekday: Number(v) })}
-                  />
-                  <TimeField id="sched-time-weekly" value={form.time} onChange={(time) => setForm({ ...form, time })} />
-                </Grid>
-              ) : null}
-
-              {form.mode === 'monthly' ? (
-                <Grid cols={2}>
-                  <SelectField
-                    label="每月几号"
-                    id="sched-dom"
-                    value={String(form.dayOfMonth)}
-                    options={Array.from({ length: 31 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} 日` }))}
-                    onChange={(v) => setForm({ ...form, dayOfMonth: Number(v) })}
-                  />
-                  <TimeField id="sched-time-monthly" value={form.time} onChange={(time) => setForm({ ...form, time })} />
-                </Grid>
-              ) : null}
-
-              {form.mode === 'daily' || form.mode === 'weekdays' ? (
-                <Grid cols={2}>
-                  <TimeField
-                    id={`sched-time-${form.mode}`}
-                    value={form.time}
-                    onChange={(time) => setForm({ ...form, time })}
-                    label={form.mode === 'daily' ? '几点' : '几点（周一至周五）'}
-                  />
-                </Grid>
-              ) : null}
-
-              {form.mode === 'every' ? (
-                <Grid cols={2}>
-                  <Field
-                    label="间隔"
-                    id="sched-every-n"
-                    hint="最少 1 分钟。服务端每 20 秒检查一次，所以实际误差在 20 秒以内。"
-                    control={
-                      <input
-                        className="u-input"
-                        id="sched-every-n"
-                        inputMode="numeric"
-                        value={String(form.everyN)}
-                        onChange={(e) => {
-                          const digits = e.target.value.replace(/[^\d]/g, '')
-                          setForm({ ...form, everyN: digits === '' ? 1 : Number(digits) })
-                        }}
-                      />
-                    }
-                  />
-                  <SelectField
-                    label="单位"
-                    id="sched-every-unit"
-                    value={form.everyUnit}
-                    options={EVERY_UNITS}
-                    onChange={(everyUnit) => setForm({ ...form, everyUnit })}
-                  />
-                </Grid>
-              ) : null}
-
-              {form.mode === 'custom' ? (
-                <Grid cols={2}>
-                  <SelectField
-                    label="排期种类"
-                    id="sched-kind"
-                    value={form.kind}
-                    options={KIND_FIELD_OPTIONS}
-                    onChange={(kind) => setForm({ ...form, kind })}
-                  />
-                  <Field
-                    label={form.kind === 'cron' ? 'cron 表达式' : '间隔（秒）'}
-                    id="sched-spec"
-                    hint={
-                      form.kind === 'cron'
-                        ? '分 时 日 月 周（本机时区）。支持 *、a-b、*/n、a-b/n 与逗号枚举；日与周都限定时取「或」。'
-                        : '秒数，最少 60。'
-                    }
-                    control={
-                      <input
-                        className="u-input"
-                        id="sched-spec"
-                        value={form.spec}
-                        placeholder={form.kind === 'cron' ? '0 9 * * 1-5' : '3600'}
-                        onChange={(e) => setForm({ ...form, spec: e.target.value })}
-                      />
-                    }
-                  />
-                </Grid>
-              ) : null}
-
-              {/* 下次什么时候跑：服务端算（同一个 cron 判据），非法排期在这里说清原因 */}
-              <div className="f-set__sched-preview" role="status" aria-live="polite">
-                {previewProblem ? (
-                  <span className="f-set__err">排期不合法：{previewProblem}</span>
-                ) : nextRuns.length > 0 ? (
-                  <span className="f-set__dim">
-                    接下来：{fmtShortLocal(nextRuns[0]!)}（{fmtCountdown(nextRuns[0]!, nowSecs)}）
-                    {nextRuns.length > 1 ? ` · ${fmtShortLocal(nextRuns[1]!)}` : ''}
-                    {nextRuns.length > 2 ? ` · ${fmtShortLocal(nextRuns[2]!)}` : ''}
-                  </span>
-                ) : (
-                  <span className="f-set__hint">正在确认排期…</span>
-                )}
+              {/* ---- 排期：默认一行摘要，点开才展开控件 ---- */}
+              <div className="f-set__sched-when-row">
+                <div className="f-set__sched-when-summary">
+                  <span className="f-set__sched-when-label">什么时候跑</span>
+                  <strong className="f-set__sched-when-value">
+                    {previewProblem ? '排期不合法' : specSummary(composed.kind, composed.spec)}
+                  </strong>
+                  {!previewProblem && nextRuns[0] ? (
+                    <span className="f-set__dim">
+                      下次 {fmtShortLocal(nextRuns[0])}（{fmtCountdown(nextRuns[0], nowSecs)}）
+                    </span>
+                  ) : null}
+                </div>
+                <Button
+                  size="sm"
+                  tone="ghost"
+                  aria-expanded={showWhen}
+                  onClick={() => setShowWhen((v) => !v)}
+                >
+                  {showWhen ? '收起' : '修改排期'}
+                </Button>
               </div>
+              {previewProblem ? (
+                <span className="f-set__err" role="status" aria-live="polite">
+                  排期不合法：{previewProblem}
+                </span>
+              ) : null}
+
+              {showWhen ? (
+                <div className="f-set__sched-when-panel">
+                  <SelectField
+                    label="重复方式"
+                    id="sched-mode"
+                    value={form.mode}
+                    options={MODE_OPTIONS}
+                    onChange={(mode) => setForm({ ...form, mode })}
+                  />
+
+                  {form.mode === 'daily' || form.mode === 'weekdays' ? (
+                    <TimeField
+                      id={`sched-time-${form.mode}`}
+                      value={form.time}
+                      onChange={(time) => setForm({ ...form, time })}
+                      label={form.mode === 'daily' ? '几点' : '几点（周一至周五）'}
+                    />
+                  ) : null}
+
+                  {form.mode === 'weekly' ? (
+                    <Grid cols={2}>
+                      <SelectField
+                        label="星期几"
+                        id="sched-weekday"
+                        value={String(form.weekday)}
+                        options={WEEKDAY_LABELS.map((label, i) => ({ value: String(i), label }))}
+                        onChange={(v) => setForm({ ...form, weekday: Number(v) })}
+                      />
+                      <TimeField
+                        id="sched-time-weekly"
+                        value={form.time}
+                        onChange={(time) => setForm({ ...form, time })}
+                      />
+                    </Grid>
+                  ) : null}
+
+                  {form.mode === 'monthly' ? (
+                    <Grid cols={2}>
+                      <SelectField
+                        label="每月几号"
+                        id="sched-dom"
+                        // 只到 28：29/30/31 在某些月份永不触发，用户看不出为什么
+                        options={Array.from({ length: 28 }, (_, i) => ({
+                          value: String(i + 1),
+                          label: `${i + 1} 日`,
+                        }))}
+                        value={String(Math.min(form.dayOfMonth, 28))}
+                        onChange={(v) => setForm({ ...form, dayOfMonth: Number(v) })}
+                      />
+                      <TimeField
+                        id="sched-time-monthly"
+                        value={form.time}
+                        onChange={(time) => setForm({ ...form, time })}
+                      />
+                    </Grid>
+                  ) : null}
+
+                  {form.mode === 'every' ? (
+                    <Grid cols={2}>
+                      <Field
+                        label="每隔"
+                        id="sched-every-n"
+                        hint="最少 1 分钟。服务端每 20 秒检查一次。"
+                        control={
+                          <input
+                            className="u-input"
+                            id="sched-every-n"
+                            inputMode="numeric"
+                            value={String(form.everyN)}
+                            onChange={(e) => {
+                              const digits = e.target.value.replace(/[^\d]/g, '')
+                              setForm({ ...form, everyN: digits === '' ? 1 : Number(digits) })
+                            }}
+                          />
+                        }
+                      />
+                      <SelectField
+                        label="单位"
+                        id="sched-every-unit"
+                        value={form.everyUnit}
+                        options={EVERY_UNITS}
+                        onChange={(everyUnit) => setForm({ ...form, everyUnit })}
+                      />
+                    </Grid>
+                  ) : null}
+
+                  {form.mode === 'custom' ? (
+                    <div className="f-set__sched-when-panel">
+                      <SelectField
+                        label="排期种类"
+                        id="sched-kind"
+                        value={form.kind}
+                        options={KIND_FIELD_OPTIONS}
+                        onChange={(kind) => setForm({ ...form, kind })}
+                      />
+                      <Field
+                        label={form.kind === 'cron' ? 'cron 表达式' : '间隔（秒）'}
+                        id="sched-spec"
+                        hint={
+                          form.kind === 'cron'
+                            ? '分 时 日 月 周（本机时区）。支持 *、a-b、*/n、a-b/n 与逗号枚举；日与周都限定时取「或」。'
+                            : '秒数，最少 60。'
+                        }
+                        control={
+                          <input
+                            className="u-input"
+                            id="sched-spec"
+                            value={form.spec}
+                            placeholder={form.kind === 'cron' ? '0 9 * * 1-5' : '3600'}
+                            onChange={(e) => setForm({ ...form, spec: e.target.value })}
+                          />
+                        }
+                      />
+                    </div>
+                  ) : null}
+
+                  {!previewProblem && nextRuns.length > 0 ? (
+                    <span className="f-set__dim" role="status" aria-live="polite">
+                      接下来：{fmtShortLocal(nextRuns[0]!)}
+                      {nextRuns[1] ? ` · ${fmtShortLocal(nextRuns[1])}` : ''}
+                      {nextRuns[2] ? ` · ${fmtShortLocal(nextRuns[2])}` : ''}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
 
               <Field
                 label="任务指令"
                 id="sched-prompt"
-                hint="每次到点都会把它当作一条新的用户消息提交给 agent。写清「做什么 + 什么算做完」。"
+                hint="每次到点都当作一条新的用户消息提交给 agent。写清「做什么 + 什么算做完」。"
+                error={tried && missing.prompt ? '任务指令不能为空' : undefined}
                 control={
                   <textarea
                     className="u-input f-set__sched-prompt"
                     id="sched-prompt"
                     rows={3}
                     value={draft.prompt}
+                    aria-invalid={tried && missing.prompt ? true : undefined}
                     placeholder="例：看一遍最近一次构建日志，把失败的步骤与原因列出来；没有失败就只回一行「构建正常」。"
                     onChange={(e) => setDraft({ ...draft, prompt: e.target.value })}
                   />
                 }
               />
 
-              <Toggle
-                label="启用"
-                id="sched-enabled"
-                hint="停用后到点不会触发，配置保留（下次启用从「现在」重新排期）。"
-                checked={draft.enabled}
-                onChange={(v) => setDraft({ ...draft, enabled: v })}
-              />
-
-              <Row wrap>
-                <Button tone="primary" onClick={() => void save()} disabled={saving || problems.length > 0}>
-                  {saving ? '保存中…' : editingId ? '保存修改' : '创建'}
-                </Button>
-                <Button tone="ghost" onClick={cancel} disabled={saving}>
-                  取消
-                </Button>
-                {problems.length > 0 ? <span className="f-set__hint">{problems.join(' · ')}</span> : null}
+              {/* 按钮与「启用」同一行：省掉一整行的垂直空间，扫描路径也更短 */}
+              <Row wrap between>
+                <Row wrap>
+                  <Button tone="primary" onClick={() => void save()} disabled={saving}>
+                    {saving ? '保存中…' : editingId ? '保存修改' : '创建'}
+                  </Button>
+                  <Button tone="ghost" onClick={cancel} disabled={saving}>
+                    取消
+                  </Button>
+                </Row>
+                <Toggle
+                  label="启用"
+                  id="sched-enabled"
+                  hint="停用后到点不触发，配置保留（下次启用从「现在」重新排期）。"
+                  checked={draft.enabled}
+                  onChange={(v) => setDraft({ ...draft, enabled: v })}
+                />
               </Row>
             </div>
           ) : null}
@@ -427,11 +497,9 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
                     <strong className="f-set__sched-title">{t.title}</strong>
                     <span className="f-set__sched-when-text">
                       {t.enabled ? (
-                        <>
-                          <span className="f-set__dim">
-                            下次 {fmtLocal(t.next_run_at)}（{fmtCountdown(t.next_run_at, nowSecs)}）
-                          </span>
-                        </>
+                        <span className="f-set__dim">
+                          下次 {fmtLocal(t.next_run_at)}（{fmtCountdown(t.next_run_at, nowSecs)}）
+                        </span>
                       ) : (
                         <span className="f-set__dim">已停用，不会触发</span>
                       )}
@@ -466,7 +534,8 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
                   {t.last_skip_reason ? (
                     <div className="f-set__sched-line">
                       <span className="f-set__dim">
-                        上次到点被跳过（{t.last_skip_at ? fmtLocal(t.last_skip_at) : '时间未知'}）：{t.last_skip_reason}
+                        上次到点被跳过（{t.last_skip_at ? fmtLocal(t.last_skip_at) : '时间未知'}）：
+                        {t.last_skip_reason}
                       </span>
                     </div>
                   ) : null}
@@ -504,9 +573,7 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
             </ul>
           )}
           <p className="f-set__hint">
-            触发时的任务与手工提交的完全一样（同一套事件、终态、恢复）。上一次还在跑时会
-            <strong>跳过</strong>
-            本次而不是排队；停机期间错过的时刻不补跑——重启后从「现在」重算下一次。
+            上一次还在跑时会<strong>跳过</strong>本次而不是排队；停机期间错过的时刻不补跑。
           </p>
         </>
       )}
@@ -544,4 +611,3 @@ function TimeField({
     />
   )
 }
-

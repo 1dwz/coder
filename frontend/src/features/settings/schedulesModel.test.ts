@@ -6,7 +6,6 @@ import {
   WEEKDAY_LABELS,
   composeSpec,
   draftFromTask,
-  draftProblems,
   emptyDraft,
   emptyForm,
   fmtCountdown,
@@ -16,6 +15,7 @@ import {
   formFromSchedule,
   kindLabel,
   lastRunTone,
+  missingFields,
   splitTime,
   specSummary,
 } from '@/features/settings/schedulesModel'
@@ -165,20 +165,20 @@ describe('草稿', () => {
     })
   })
 
-  it('缺项逐条点名，只有空白也算空', () => {
+  it('缺项逐字段判（表单标红与提交前检查同一判据）', () => {
     const bad = emptyDraft(null)
-    expect(draftProblems(bad)).toEqual(['标题不能为空', '请选择工作目录', '任务指令不能为空'])
-    expect(draftProblems({ ...bad, title: 't', cwd: 'D:\\w', prompt: 'p' })).toEqual([])
-    expect(draftProblems({ ...bad, title: '  ', cwd: 'D:\\w', prompt: '\n' })).toEqual([
-      '标题不能为空',
-      '任务指令不能为空',
-    ])
-  })
-
-  it('排期为空时按种类给不同说法', () => {
-    const base = { ...emptyDraft('D:\\w'), title: 't', prompt: 'p', spec: ' ' }
-    expect(draftProblems({ ...base, kind: 'cron' })).toContain('排期不能为空')
-    expect(draftProblems({ ...base, kind: 'interval' })).toContain('间隔秒数不能为空')
+    expect(missingFields(bad)).toEqual({ title: true, cwd: true, prompt: true })
+    expect(missingFields({ ...bad, title: 't', cwd: 'D:\\w', prompt: 'p' })).toEqual({
+      title: false,
+      cwd: false,
+      prompt: false,
+    })
+    // 只有空白也算空
+    expect(missingFields({ ...bad, title: '  ', cwd: 'D:\\w', prompt: '\n' })).toEqual({
+      title: true,
+      cwd: false,
+      prompt: true,
+    })
   })
 })
 

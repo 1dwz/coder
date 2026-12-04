@@ -4079,22 +4079,57 @@
   line-height: 1.5;
 }
 
+/*
+ * 排期摘要行：「什么时候跑 · 每天 09:00 · 下次 …」+「修改排期」。
+ *
+ * 为什么默认收起：排期控件（重复方式 + 时间/星期/日 + 预览）占掉大半个表单高度，
+ * 而大多数人用默认的「每天 09:00」——摊开后首屏放不下「任务指令」与「创建」，
+ * 一打开就要滚动。摘要行把这条信息压成一句，控件点开才出现。
+ */
+.f-set__sched-when-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: 0.35rem 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.f-set__sched-when-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.f-set__sched-when-label {
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+}
+
+/* 「修改排期」推到行右端：与列表行里「下次 …」靠右同一读法 */
+.f-set__sched-when-row > .u-btn {
+  margin-left: auto;
+}
+
+.f-set__sched-when-value {
+  color: var(--text);
+  font-size: var(--fs-115);
+}
+
+/* 展开后的控件组：与摘要行左侧标签对齐，不额外缩进（缩进会让字段左缘与上方错开） */
+.f-set__sched-when-panel {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
 /* 时间输入：`type="time"` 自带选择器，宽度不必撑满列（撑满会显得像个文本框）。 */
 .f-set__sched-time {
   width: auto;
   min-width: 8.5rem;
-}
-
-/*
- * 排期预览行（「接下来：…」/ 非法原因）。
- *
- * **常驻一行高度**：这条读数会在「正在确认…」与「接下来：…」之间切换，高度跟着变
- * 会让下面的字段在用户打字时上下抽动（设置分区里每抖一次都要重新找位置）。
- */
-.f-set__sched-preview {
-  min-height: 1.25rem;
-  display: flex;
-  align-items: center;
 }
 
 /*
