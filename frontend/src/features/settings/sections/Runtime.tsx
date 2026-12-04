@@ -117,7 +117,7 @@ function ResidentsSection() {
   const r = data.residents
   if (!r) {
     return (
-      <Section title="常驻后台任务" desc="周期维护 / MCP 热重载 / 插件热重载 / 局域网监听的心跳。">
+      <Section title="常驻后台任务" desc="周期维护 / 定时任务到点检查 / MCP 热重载 / 插件热重载 / 局域网监听的心跳。">
         <p className="f-set__hint">后端未提供这个读数（旧版本）。</p>
       </Section>
     )
