@@ -164,6 +164,48 @@ fn 超长规则正文原样进入提示词() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 规则**条数不设上限**：目录里有多少份就注入多少份。
+///
+/// 旧实现有 `MAX_RULE_COUNT = 50`：超过就不再 `push`，还 `break` 掉整层剩下的文件——
+/// 现象是「写了却不生效」，而日志里只有一行 `warn`。2026-12 按要求整族删除。
+///
+/// 判据取「远超旧上限的规则**逐份**在场」，而不是断言某个常量不存在——后者在
+/// 「换个名字继续截」时仍然全绿（与上一刷同一取向）。
+///
+/// 反向对照：把 `read_rule_dir` 里的 `if out.len() >= MAX_RULE_COUNT { warn; break; }`
+/// 填回去，本用例即红并点名丢掉的条数。
+#[test]
+fn 规则条数不设上限且全部注入() {
+    let _pin = crate::test_support::pin_data_dir("rules-nocount");
+    let dir = std::env::temp_dir().join("coder-rules-nocount");
+    let _ = std::fs::remove_dir_all(&dir);
+    let rules_dir = dir.join(".coder").join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+
+    let n = 80; // 远超旧上限 50
+    for i in 0..n {
+        let content = format!("---\nalwaysApply: true\n---\nRULE_BODY_{i:03}\n");
+        std::fs::write(rules_dir.join(format!("r{i:03}.md")), &content).unwrap();
+    }
+
+    let rules = collect(&dir.to_string_lossy());
+    assert_eq!(
+        rules.len(),
+        n,
+        "全部 {n} 份规则都必须载入（旧上限 50 会静默丢掉 {} 份）",
+        n - 50
+    );
+    for i in 0..n {
+        let marker = format!("RULE_BODY_{i:03}");
+        assert!(
+            rules.iter().any(|r| r.body.contains(marker.as_str())),
+            "{marker} 没有进入规则集合——超条的规则不得被丢弃"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Cursor 三字段交互表的**四档判定**（唯一实现在 `Rule::apply`）。
 ///
 /// 反向对照：把 `apply()` 里的 `always_apply` 判断挪到 `globs` 之后，
@@ -565,7 +607,6 @@ fn 记忆是独立变量且与规则分开() {
         summary: "正文开头的几句话".into(),
         path: "C:/ws/.coder/memory/facts.md".into(),
         layer: crate::memory::MemoryLayer::Workspace,
-        mtime: 0,
         bytes: 512,
     };
 
@@ -619,7 +660,6 @@ fn 两层并存时目录落在属性与组头() {
             summary: String::new(),
             path: path.into(),
             layer,
-            mtime: 0,
             bytes: 1024,
         };
     let items = vec![

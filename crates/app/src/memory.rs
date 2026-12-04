@@ -86,10 +86,6 @@ pub struct MemoryItem {
     pub path: String,
     /// 所属层。
     pub layer: MemoryLayer,
-    /// 文件修改时间（Unix 秒；读不到时为 0）。
-    ///
-    /// 用于超上限时「保新不保旧」：一条被遗忘的旧记忆比一条刚写的经验价值低。
-    pub mtime: u64,
     /// 文件字节数（索引里的「体积」槽；读不到时为 0）。
     ///
     /// 体积槽（KB 一位小数）：让模型不用展开就知道「这份是备忘还是长文」。
@@ -97,27 +93,12 @@ pub struct MemoryItem {
     pub bytes: u64,
 }
 
-impl MemoryItem {
-    /// 超上限时的取舍分：**层优先级 > 新鲜度**。
-    ///
-    /// 层级先决（工作区层是本项目的，全局层是通用事实），同层内新的优先。
-    /// 不用描述长度之类的内容指标：那是猜测，而「刚写的」是事实。
-    fn score(&self) -> (u8, u64) {
-        let layer_rank = match self.layer {
-            MemoryLayer::Workspace => 1,
-            MemoryLayer::Global => 0,
-        };
-        (layer_rank, self.mtime)
-    }
-}
-
 /// 收集两层记忆（目录顺序即优先级：工作区 → 全局；同名只留更具体那层）。
 ///
 /// `cwd` 为空时不收工作区层（没有工作区）。
 ///
-/// **超上限时的取舍**：收集结束后按 [`MemoryItem::score`] 降序排序，取前 [`MAX_MEMORY_ITEMS`] 条，
-/// 再按名字排回去——输出顺序必须稳定可预测（它进 system，抖动会击穿上游前缀缓存）。
-/// 旧实现是在目录遍历中途 `break`：哪个目录先扫完就留哪几条，与「哪些更重要」无关。
+/// **不截断、不驱逐**：两层全部条目都进索引。输出顺序由「层顺序 + 目录内文件名排序」
+/// 完全决定，无随机性（它进 system，抖动会击穿上游前缀缓存）。
 pub fn collect(cwd: &str) -> Vec<MemoryItem> {
     let mut out: Vec<MemoryItem> = Vec::new();
     let workspace_dir = (!cwd.trim().is_empty()).then(|| Path::new(cwd).join(MEMORY_REL));
@@ -127,17 +108,6 @@ pub fn collect(cwd: &str) -> Vec<MemoryItem> {
     ] {
         let Some(dir) = dir else { continue };
         collect_dir(&dir, layer, &mut out);
-    }
-    if out.len() > MAX_MEMORY_ITEMS {
-        tracing::warn!(
-            "记忆共 {} 条，超过上限 {MAX_MEMORY_ITEMS}：按「层优先级 + 新鲜度」保留前 {MAX_MEMORY_ITEMS} 条",
-            out.len()
-        );
-        // 降序取分高的：用 `Reverse` 而不是手写 `b.cmp(a)`——后者会被 clippy 建议改成 sort_by_key，
-        // 而 `Reverse` 写法把「降序」这件事写在类型里。
-        out.sort_by_key(|m| std::cmp::Reverse(m.score()));
-        out.truncate(MAX_MEMORY_ITEMS);
-        out.sort_by(|a, b| a.name.cmp(&b.name));
     }
     out
 }
@@ -225,12 +195,6 @@ fn read_item(path: &Path, file_name: &str, layer: MemoryLayer) -> Option<MemoryI
     let summary = crate::frontmatter::value(fm.head, "summary")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| first_paragraph(body));
-    let mtime = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     Some(MemoryItem {
         name: crate::text::truncate_chars(&name, MAX_MEMORY_NAME_CHARS),
@@ -238,7 +202,6 @@ fn read_item(path: &Path, file_name: &str, layer: MemoryLayer) -> Option<MemoryI
         summary: crate::text::truncate_chars(summary.trim(), MAX_MEMORY_SUMMARY_CHARS),
         path: display_path(&path.to_string_lossy()),
         layer,
-        mtime,
         bytes,
     })
 }
@@ -412,8 +375,8 @@ pub fn render_for_prompt(items: &[MemoryItem]) -> String {
 ///
 /// # 三条硬要求（任何一条破了都静默出错）
 ///
-/// 1. **顺序确定化**：按 `path` 字典序输出，**不用** [`MemoryItem::score`]（层 + mtime）。
-///    上游前缀缓存按**逐字节前缀**命中，而这笔上下文是十几万 token：顺序随 mtime 抖一次，
+/// 1. **顺序确定化**：按 `path` 字典序输出，不用层 / 修改时间这类与「该读哪份」无关的排序键。
+///    上游前缀缓存按**逐字节前缀**命中，而这笔上下文是十几万 token：顺序抖一次，
 ///    整份 prefill 重算（实测 20s → 59s）。同一批记忆两次渲染必须逐字相同。
 /// 2. **解码走 [`crate::encoding::decode_file_bytes`]**，不用 `String::from_utf8_lossy`：
 ///    后者会把「无 BOM 的 UTF-16」当成含 NUL 的 UTF-8，整份静默作废（踩过的坑）。

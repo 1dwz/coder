@@ -136,8 +136,7 @@ function dimOfName(name) {
  */
 const SKIP = new Map([
   ['模型配置与用途绑定.md:REFRESH_SECS', '写作「每天一次」，是周期描述不是数值'],
-  ['配置与装配.md:MAX_MEMORY_ITEMS', '三个常量共在一个括号组、各自无数值（只说明超限行为）'],
-  ['配置与装配.md:MAX_MEMORY_NAME_CHARS', '同上'],
+  ['配置与装配.md:MAX_MEMORY_NAME_CHARS', '三个常量共在一个括号组、各自无数值（只说明超限行为）'],
   ['配置与装配.md:MAX_MEMORY_DESC_CHARS', '同上'],
   ['工具层与输出上限.md:MAX_BYTES', '只写「唯一来源」，不给数值'],
   ['命令与提问.md:ANSWER_TIMEOUT_SECS', '只列举常量名，不给数值'],

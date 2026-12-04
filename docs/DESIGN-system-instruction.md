@@ -184,11 +184,11 @@ SYSTEM_TEMPLATE            装配模板（五个标签）
 |---|---|---|
 | 形态 | **可执行祈使句**：命令、常量、路径、「必须 / 不得」 | **事实缓存**：适用条件 + 结论 + 为什么这么做 |
 | 进提示词 | `alwaysApply: true` 的**正文每轮全量** | 只有**介绍行**（层 + 名 + 描述 + 正文首段摘要；文件名能由名称推出时不重复写路径） |
-| 膨胀的后果 | 每轮 token 直接变多；没有回收 | 超 `memory.rs::MAX_MEMORY_ITEMS` 后按「层 + mtime」**静默驱逐** |
+| 膨胀的后果 | 每轮 token 直接变多；没有回收 | 每轮 token 变多（条数无上限、不再驱逐）；输出顺序与内容都逐字稳定 |
 | 过期时 | 读者按它执行，做错事 | 读者按它判断，判断错 |
-| 护栏 | 字数/体积**不设上限**（旧的四条棘轮已随 `contextBudget.test.mjs` 的断言一起删除）；跨载体逐句重复仍由 `frontend/gates/instructionDedup.test.mjs` 守 | 同文件（条数 ≤60、每条必须有 `description`）；跨引用由 `frontend/gates/refIntegrity.test.mjs` ② 的**模块级定义**判据守 |
+| 护栏 | 字数/体积/条数**均不设上限**（旧的四条棘轮已随 `contextBudget.test.mjs` 的断言一起删除）；跨载体逐句重复仍由 `frontend/gates/instructionDedup.test.mjs` 守 | 同文件（每条必须有 `description`；旧条数 ≤60 已随上限删除）；跨引用由 `frontend/gates/refIntegrity.test.mjs` ② 的**模块级定义**判据守 |
 
-两条由此得出的硬口径（行为要求在内置契约的 `【Memory & Rule Upkeep】`，这里是**为什么**）：
+两条由此得出的硬口径（行为要求住宿主规则 `coder-memory-distillation.md` 与 `coder-memory-authoring.md`，这里是**为什么**）：
 
 - **新增前先看条数**：记忆触顶时 `collect` 会按分数丢条目，而丢哪条不是写者决定的 ——
   所以「写进去」不等于「还在索引里」。这也是为什么 `contextBudget.test.mjs` 盯的是条数

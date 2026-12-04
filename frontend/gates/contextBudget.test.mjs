@@ -1,10 +1,12 @@
-// 恒注入载体的**容量**门禁：记忆条目数与本仓记忆元数据。
+// 恒注入载体的**索引质量**门禁：记忆库的元数据是否齐全。
 //
-// 为什么需要（这不是体重秤，是防「静默丢东西」）：
-//   `memory.rs::collect` 在条数超过 `MAX_MEMORY_ITEMS` 时按「层优先级 + mtime」
-//   **静默驱逐**——「写进去」不等于「还在索引里」，而没有任何告警。
-//   本条门禁同时盯住条数与「每条都有 description」（没 description 的条目在索引里
-//   显示的是正文首行连 markdown 符号一起，读者无法按它判断相关度）。
+// **条数上限已按要求整族删除（2026-12）**：`memory.rs::MAX_MEMORY_ITEMS`（旧值 60）与它按
+// 「层优先级 + mtime」的**静默驱逐**已不存在，`collect` 现在目录里有几份就返回几条。
+// 本门禁原先盯「条数 ≤ 上限」，那个对象消失后它只剩两件事：
+//   ① 没有 description 的条目在索引里显示的是正文首行连 markdown 符号一起，读者无法按它判断相关度；
+//   ② 失联自检（路径或遍历方式变了时两边都读到 0，任何阈值都绿）。
+// 不要在「上限删了但忘了删门禁」的过渡期把这条判据改回阈值：它守的从来不是目录大小，
+// 而是「写进去的东西是不是还在索引里、读得出来」。
 //
 // **字符数 / 体积上限已按要求整族删除**：`DEFAULT_INSTRUCTIONS` ≤19000、system 全长 ≤56000、
 // alwaysApply 规则合计 ≤19500、`AGENTS.md` ≤2851、记忆索引体量 ≤7500 五条棘轮不再存在，
@@ -27,14 +29,7 @@ const t = (name, fn) => cases.push([name, fn])
 // 常量
 // ---------------------------------------------------------------------------
 
-/** 记忆条目总数上限，必须与 `memory.rs::MAX_MEMORY_ITEMS` 一致（那边 60）。
- *
- * 这是**条数**上限，不是字节上限：字节多只是浪费 token，条数超会**丢东西**。
- */
-const MEMORY_ITEMS_LIMIT = 60
-
-/**
- * 记忆条数下限（防「这份门禁失联」）。
+/** 记忆条数下限（防「这份门禁失联」）。
  *
  * 为什么是 8 而不是旧值 40：它是**自检**，守的是「路径或遍历方式变了，于是两边都读到 0、
  * 任何阈值都绿」。这个数只该随记忆库规模下调，**不该跟着记忆条数往上加**——加严会让一次正当的
@@ -58,36 +53,14 @@ function memoryFiles(dirRel) {
 // 「每条记忆都有 frontmatter description」变红并点名该文件。
 //
 // 反向对照（2026-11-21 记忆库重建那轮，两个下限同时验过）：把 `.coder/memory` 顶层 14 份文件临时搬走
-// （剩 7 < 下限 8）→ ① 变红「只扫到 7 份工作区记忆（下限 8）——路径变了，本门禁已失联」、
-// ② 变红「只扫到 7 份……路径或读取方式变了」；原样搬回后复绿（21 份）。
+// （剩 7 < 下限 8）→ 变红「只扫到 7 份工作区记忆（下限 8）——路径或读取方式变了」。
+// 原样搬回后复绿（21 份）。
 // 注意这轮对照**同时**暴露了记忆极小的一个副作用：`refIntegrity` ⑨ 会因为索引文件本身被搬走而
 // 先红（ENOENT），那是另一条判据在报，不是本条——判红时看的是文案点名的是哪一条。
-
-t(`记忆条目数 ≤ ${MEMORY_ITEMS_LIMIT}（超限会被静默驱逐）`, () => {
-  const ws = memoryFiles('.coder/memory')
-  // 全局层在数据目录，不在仓库里：只在可用时一起算，不可用时明确跳过（不是静默）
-  const globalMarker = process.env.APPDATA
-    ? join(process.env.APPDATA, 'coder', 'memory')
-    : null
-  let global = 0
-  if (globalMarker && existsSync(globalMarker)) {
-    global = readdirSync(globalMarker, { withFileTypes: true }).filter(
-      (e) => e.isFile() && /\.(md|txt)$/i.test(e.name),
-    ).length
-  }
-  // 自检：路径或解析失联时两边都会是 0，那时任何阈值都绿
-  assert.ok(
-    ws.length >= MEMORY_MIN_FILES,
-    `只扫到 ${ws.length} 份工作区记忆（下限 ${MEMORY_MIN_FILES}）——路径变了，本门禁已失联`,
-  )
-  const total = ws.length + global
-  assert.ok(
-    total <= MEMORY_ITEMS_LIMIT,
-    `记忆共 ${total} 条（工作区 ${ws.length} + 全局 ${global}），上限 ${MEMORY_ITEMS_LIMIT}。\n` +
-      `超限时 \`memory.rs::collect\` 会按「层优先级 + mtime」保留前 ${MEMORY_ITEMS_LIMIT} 条，\n` +
-      `其余整条丢弃——新增的条目可能把旧的挤掉，日志里只有一行 warn，界面不提示。先合并同主题条目。`,
-  )
-})
+//
+// 旧用例「记忆条目数 ≤ 60（超限会被静默驱逐）」已随上限删除（2026-12），不是被改绿：
+// 驱逐路径不存在了，这个阈值已无守护对象；如果将来任何形式的条数截断被加回来，
+// Rust 侧 `memory/tests.rs::条目数不设上限且全部进索引` 会先红。
 
 t('每条记忆都有 frontmatter description（否则索引行会带上 markdown 符号）', () => {
   const files = memoryFiles('.coder/memory')

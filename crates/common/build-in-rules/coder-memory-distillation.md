@@ -42,7 +42,7 @@ alwaysApply: false
 - **说「完成」之前问一句**：一个全新的会话只拿到这些记忆，能不能不再重新付一遍代价就接着做？
   不能，记忆就是不完整的，任务也就还没完。
 
-分类与 frontmatter 的写法（`name` / `description` / `summary`、条数上限、腾地方的办法）见「记忆怎么写」。
+分类与 frontmatter 的写法（`name` / `description` / `summary`、条数无上限时怎么收拾）见「记忆怎么写」。
 
 ## 技能：记录「一类任务怎么做」
 

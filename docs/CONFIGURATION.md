@@ -1591,22 +1591,23 @@ curl -s -X POST http://127.0.0.1:7610/api/schedules \
 两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
 
 `AGENTS.md` 与其它规则的三点不同：**恒全量**（不解析 frontmatter、不参与四档机制）、
-**读在最前**（不会被 `MAX_RULE_COUNT` 挤掉）、
+**读在最前**（恒全量注入，不受四档与条数策略影响）、
 **不进四档判定**（没有 `alwaysApply` 也不影响它全文在场）。
 
 ### 5.2 防失控参数（rules/mod.rs 常量）
 
 | 常量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `MAX_RULE_COUNT` | 50 | 规则条数上限（防目录爆炸；**正文长度不设上限**） |
 | `MAX_RULE_DEPTH` | 4 | 规则目录递归深度上限 |
 | `MAX_RULE_DESC_CHARS` | 120 | 规则介绍（`description` / 正文首行）字符上限 |
 | `PREVIEW_CHARS` | 200 | `GET /api/rules` 每条规则的预览字符数 |
 | `db::MAX_TOUCHED_ARGS` | 50 | `globs` 判定回溯的工具消息条数上限 |
 
-**规则正文不设长度上限**：作者写多少就注入多少，长度只影响 token 账单。旧实现有两档字节
-闸（单条 `PER_RULE_MAX_BYTES` = 64 KiB 截断、全部规则合计 `TOTAL_MAX_BYTES` = 256 KiB 后
-忽略后续文件），已按要求整族删除——因此 `/api/rules` 也不再返回 `truncated` 字段。
+**条数与正文长度都不设上限**：作者放多少份、每份写多少，就注入多少，两者只影响 token 账单。
+旧实现有两道截断——条数闸（`MAX_RULE_COUNT` = 50，超了 `break` 掉整层剩余文件）与
+字节闸（单条 `PER_RULE_MAX_BYTES` = 64 KiB 截断、全部规则合计 `TOTAL_MAX_BYTES` = 256 KiB 后
+忽略后续文件）——均已按要求整族删除，因此 `/api/rules` 也不再返回 `truncated` 字段。
+两道截断的症状相同：「写了却不生效」，而日志里只有一行 `warn`。
 
 读取失败 / 二进制文件（含 NUL）自动跳过并记录 warn 日志，绝不阻塞任务执行。
 记忆库的上限（条数 / 名称 / 描述）自成一表，见 §5.6。
@@ -1769,19 +1770,20 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 并由 `prompt_builtin::tests::记忆元数据事实与解析器一致` 双向核对（事实里点名的键必须真被读、
 解析器真读的键必须在事实里点名）。
 
-**上限**（`crates/app/src/memory.rs`）：条数 `MAX_MEMORY_ITEMS` = 60；名称 `MAX_MEMORY_NAME_CHARS` = 80；
-描述 `MAX_MEMORY_DESC_CHARS` = 120；摘要 `MAX_MEMORY_SUMMARY_CHARS` = 80。
-超上限**不是按目录遍历顺序截断**：按「层优先级 > 文件新鲜度」评分取前 60 条，再按名称排序输出
+**上限**（`crates/app/src/memory.rs`）：**条数无上限**（`MAX_MEMORY_ITEMS` 已于 2026-12 删除）；
+单条仍有字符上限——名称 `MAX_MEMORY_NAME_CHARS` = 80、描述 `MAX_MEMORY_DESC_CHARS` = 120、
+摘要 `MAX_MEMORY_SUMMARY_CHARS` = 80。
+目录里有几份就进几条索引，输出顺序由「层顺序 + 目录内文件名排序」完全决定
 （输出必须逐字节稳定，否则每次跑都抖一下上游前缀缓存）。
 
-**触顶前的正确做法是合并，不是继续加**：超限时被挤掉的是哪一条由「层 + mtime」决定，
-写者无从选择——也就是说「我写进去了」与「它还在索引里」是两件事，而后者没有任何告警。
-`frontend/gates/contextBudget.test.mjs` 因此盯住两件：条数（≤60）、每条都有 `description`
+**没有驱逐，就没有「写进去却不在索引里」这回事**；代价是索引随条目数增长，每轮都买一次 token，
+所以收拾旧条目只能靠写者主动做：合并同主题、删过程叙述、过期的就地改（见宿主规则
+`coder-memory-authoring.md` 的「收拾旧条目」）。
+`frontend/gates/contextBudget.test.mjs` 盯的是剩下那件事：每条都有 `description`
 （缺 description 时索引行回退到正文首行且**不剥 markdown**，`# 标题` 会连井号一起进提示词）。
-索引体量阀值（旧 ≤7500 字符）已按要求删除——容量只在**条数**上守，因为超条数会静默驱逐条目，
-而字节多只浪费 token。
-行为口径是内置契约的 `【Memory & Rule Upkeep】`：当轮验证过的事实当轮落一条、逼近上限先合并、
-「每轮必须遵守的」写规则不写记忆。
+索引体量阀值与条数阀值均已按要求删除。
+行为口径是宿主规则 `coder-memory-distillation.md`（何时落笔、负结果怎么记、什么时候做成技能）与
+`coder-memory-authoring.md`（分层、元数据、怎么收拾）。
 
 二进制与读取失败逐条跳过，非 UTF-8 编码（GBK 等）经 `encoding::decode_file_bytes` 正确转码，
 绝不阻塞任务。

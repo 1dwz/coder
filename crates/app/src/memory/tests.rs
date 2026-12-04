@@ -190,67 +190,46 @@ fn frontmatter_summary_优先() {
     assert_eq!(items[0].summary, "手写的摘要");
 }
 
-/// 超过上限时按「层优先级 > 新鲜度」取舍，而不是「目录里谁先扫到 / 谁名字靠前」。
+/// **条目数不设上限**：目录里有几份就进几条索引。
 ///
-/// 反例必须能**区分两种实现**才不是假绿：实测第一版用例做不到——工作区层本来就先收集，
-/// 把排序删掉结果也一样（那就是假绿）。现在把两层都建成「名字顺序与时间顺序相反」：
-/// 名字最小的全局条目最旧、名字最大的全局条目最新。
+/// 2026-12 按要求整族删除 `MAX_MEMORY_ITEMS`（旧值 60）与它的「层优先级 + mtime」驱逐：
+/// 截断式上限的症状是**静默丢东西**——「写进去」不等于「还在索引里」，日志里只有一行 warn，
+/// 界面也不提示。
 ///
-/// 反向对照（已实测）：删掉 `collect` 里的 `sort_by(score)`，`最新的全局条目必须保留`
-/// 与 `最旧的全局条目必须被踢` 两条同时变红。
+/// 判据取「远超旧上限的条目**逐条**在场」，而不是断言某个常量不存在——后者在「换个名字继续截」
+/// 时仍然全绿（与 `rules/tests.rs` 的「规则正文不设体积上限」同一取向）。
+///
+/// 反向对照：把 `collect` 里的驱逐那段（`if out.len() > 60 { sort_by_key(score); truncate(60) }`）
+/// 填回去，本用例即红并点名丢掉的那几条。
 #[test]
-fn 超上限按层与新鲜度取舍() {
-    let f = fixture("cap");
-    let ws_dir = f.ws_dir();
-    let global_dir = f.global_dir();
-    // 工作区层：3 条，且比任何全局条目都旧——靠「层优先级」而不是「新鲜度」活下来
-    for i in 0..3 {
-        let p = ws_dir.join(format!("ws-{i}.md"));
+fn 条目数不设上限且全部进索引() {
+    let f = fixture("no-cap");
+    let ws = f.ws_dir();
+    let n = 200; // 远超旧上限 60
+    for i in 0..n {
         write_in(
-            &ws_dir,
-            &format!("ws-{i}.md"),
-            &format!("工作区条目 {i}。\n"),
+            &ws,
+            &format!("m-{i:03}.md"),
+            &format!("---\ndescription: 条目 {i}\n---\n正文 {i}\n"),
         );
-        set_mtime(&p, 1_000_000 + i);
-    }
-    // 全局层：名字越小越旧（g-000 最旧、g-061 最新）
-    let global_count = MAX_MEMORY_ITEMS + 2;
-    for i in 0..global_count {
-        let name = format!("g-{i:03}");
-        let p = global_dir.join(format!("{name}.md"));
-        write_in(
-            &global_dir,
-            &format!("{name}.md"),
-            &format!("全局条目 {i}。\n"),
-        );
-        set_mtime(&p, 2_000_000 + i as u64);
     }
 
     let items = f.collect();
-    assert_eq!(items.len(), MAX_MEMORY_ITEMS, "不得超过上限");
-    let by_name = |n: &str| items.iter().any(|m| m.name == n);
-
-    // 工作区层全部保留（层优先级压过新鲜度）
     assert_eq!(
-        items
-            .iter()
-            .filter(|m| m.layer == MemoryLayer::Workspace)
-            .count(),
-        3,
-        "工作区层条目必须全部保留: {items:?}"
+        items.len(),
+        n,
+        "全部条目都必须进索引（旧上限 60 会静默丢掉 {} 条）",
+        n.saturating_sub(60)
     );
-    // 最新的那条全局条目必须在；最旧的那几条必须被踢（这两条能区分两种实现）
-    let newest = format!("g-{:03}", global_count - 1);
-    assert!(
-        by_name(&newest),
-        "最新的全局条目必须保留（否则就是按名字/目录顺序截断）: {items:?}"
-    );
-    assert!(
-        !by_name("g-000"),
-        "最旧的全局条目必须被踢（腾位给更新的）: {items:?}"
-    );
+    for i in 0..n {
+        let name = format!("m-{i:03}");
+        assert!(
+            items.iter().any(|m| m.name == name),
+            "条目 {name} 被丢了（超过旧上限的条目不得被驱逐）"
+        );
+    }
 
-    // 输出顺序稳定可预测（按名称），否则 system 会抖动
+    // 输出顺序仍要确定可预测（它进 system，抖动会击穿上游前缀缓存）
     let names: Vec<&str> = items.iter().map(|m| m.name.as_str()).collect();
     let mut sorted = names.clone();
     sorted.sort_unstable();
@@ -271,7 +250,6 @@ fn 行首必须是文件名而不是名称() {
         summary: "开头".into(),
         path: format!("C:/ws/.coder/memory/{file}"),
         layer: crate::memory::MemoryLayer::Workspace,
-        mtime: 0,
         bytes: 2048,
     };
 
@@ -310,7 +288,6 @@ fn 没有description时照实说明() {
         summary: String::new(),
         path: "C:/ws/.coder/memory/bare.md".into(),
         layer: crate::memory::MemoryLayer::Workspace,
-        mtime: 0,
         bytes: 0,
     };
     let out = render_for_prompt(&[m]);
@@ -318,13 +295,6 @@ fn 没有description时照实说明() {
         out.contains("- bare.md（0.0 KB）：（无 description，按需自行判断）"),
         "缺 description 时必须照实说: {out}"
     );
-}
-
-/// 把文件修改时间设成指定 Unix 秒（超上限取舍用例需要可控的“新旧”）。
-fn set_mtime(path: &Path, secs: u64) {
-    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.set_modified(t).unwrap();
 }
 
 /// 二进制记忆跳过（不影响其余条目）；空工作区参数不把相对路径当工作区读。
@@ -343,14 +313,15 @@ fn 二进制跳过与空工作区参数() {
     assert!(collect("   ").is_empty());
 }
 
-/// 全量渲染（给「优化指令」用的那一档）：**同一批记忆两次逐字相同**，且与 mtime 无关。
+/// 全量渲染（给「优化指令」用的那一档）：**同一批记忆两次逐字相同**，且顺序与内容/时间无关。
 ///
 /// 为什么这是硬要求而不是「顺手加的稳定性」：这笔上下文是十几万 token，上游前缀缓存按
-/// **逐字节前缀**命中。顺序随 mtime 抖一次就整份 prefill 重算（实测同一份 20s 变 59s）。
+/// **逐字节前缀**命中。顺序抖一次就整份 prefill 重算（实测同一份 20s 变 59s）。
 ///
-/// 反向对照（已实测）：把 `render_full_for_prompt` 里的
-/// `sort_unstable_by(|a, b| a.path.cmp(&b.path))` 换成 `sort_by_key(Reverse(score()))`
-/// → 本用例红（第二次渲染把刚碰过 mtime 的那条排到最前）。
+/// 反向对照：把 `render_full_for_prompt` 里的 `sort_unstable_by(|a, b| a.path.cmp(&b.path))`
+/// 改成降序（`b.path.cmp(&a.path)`）→ 下面的字典序断言即红。
+/// （旧注释里的「`sort_by_key(Reverse(score()))`」已不可用：`MemoryItem::score` 与 `mtime`
+/// 随条数上限整族删除（2026-12），本用例不再需要「碰时间也不动顺序」那半条。）
 #[test]
 fn 全量渲染逐字稳定且与mtime无关() {
     let f = fixture("full-stable");
@@ -393,9 +364,8 @@ fn 全量渲染逐字稳定且与mtime无关() {
         "必须按 path 字典序输出:\n{first}"
     );
 
-    // 触碰 b 的 mtime（模拟「刚改过这条」）后重收一次：**顺序不得变**。
-    // 文件系统的 mtime 精度只到秒，睡 1.1s 才能制造出可观测的差异。
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // 内容改一条后重收一次：**顺序不得变**（“顺序稳定 ≠ 内容冻结”）。
+    // 不再需要先睡 1.1s——旧版是为了制造可观测的 mtime 差异，而现在根本不读 mtime。
     write_in(
         &f.ws_dir(),
         "b.md",
@@ -404,7 +374,7 @@ fn 全量渲染逐字稳定且与mtime无关() {
     let third = render_full_for_prompt(&f.collect());
     assert!(
         pos(&third, "a.md") < pos(&third, "b.md") && pos(&third, "b.md") < pos(&third, "c.md"),
-        "顺序必须与 mtime 无关（否则前缀缓存每次都失效）:\n{third}"
+        "顺序不得因内容/层而变化（否则前缀缓存每次都失效）:\n{third}"
     );
     assert!(
         third.contains("乙（改过）"),
