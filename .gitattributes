@@ -1,3 +1,7 @@
 # Rust 源码统一按 LF 入库与检出：rustfmt 写 LF，而 core.autocrlf 在 Windows 上会检出 CRLF，
 # 于是每次 `cargo fmt --all` 都产生整文件行尾 churn（见 .coder/memory/代码质量基线.md）。
 *.rs text eol=lf
+# 随仓分发的第三方产物也钉 LF：`crates/app/resources/ahk-lsp/NOTICE.md` 里的 sha256 是对着
+# 上游字节算的，而 `assets.rs` 的「已解包」判据按**字节数**比对——检出时被换成 CRLF 会让
+# 两个读数同时漂移（校验值对不上、每次调用都重写一遍解包产物）。
+crates/app/resources/ahk-lsp/** text eol=lf

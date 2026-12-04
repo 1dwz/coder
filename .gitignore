@@ -19,6 +19,12 @@ dist/
 smoke.log
 smoke.err
 tmp/
+# 例外：AHK 语言服务的产物**必须按扩展目录布局入库**——`server.js` 用 `__dirname/../..`
+# 找同级的 `ahkProvider.ahk` 与 `syntaxes/`，所以 `server/dist/` 这层目录名不能改
+# （见 `crates/app/resources/ahk-lsp/NOTICE.md`）。上面那条 `dist/` 按名字忽略**任意深度**的
+# dist 目录，而 git 不允许「父目录被排除时重新纳入子文件」，因此必须先把该目录本身放行。
+!crates/app/resources/ahk-lsp/server/dist/
+!crates/app/resources/ahk-lsp/server/dist/**
 .tmp-data.err
 .tmp-data.log
 frontend/build-output.txt
