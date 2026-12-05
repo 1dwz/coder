@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 
 import type { ToolState, ToolView } from '@/features/thread/toolview/types'
 import { CodeView, DiffView, EntriesView, KvView, MatchesView, TerminalView, TextView, TodoView } from '@/features/thread/toolview/views'
@@ -66,6 +66,79 @@ function resolveState(o: {
   return { label: 'ok', tone: 'ok' }
 }
 
+/**
+ * 折叠行外壳：**五列栅格的唯一 DOM 实现**（`.f-tool` + `.f-tool__head` 的形状）。
+ *
+ * 两个调用点：单条工具行（`ToolCard`）与只读折叠组（`ReadOnlyRun`）。
+ * 为什么必须共用：五列是**定宽栅格**（列宽、省略号、左侧语义条、手机端两行回落全在
+ * `features.css` 里按这套 class 写死）。两个组件各拼一份 DOM，就会出现「组头那行
+ * 读数竖线比别人偏几像素」——而这类偏差没有任何用例会红，只有截图能看出来。
+ *
+ * 各格内容由调用方给（`verb` / `target` / `meter` / `state` 都是节点）：本组件负责
+ * **结构与顺序**，不解析业务字段，因此两条路径不会在「怎么算」上分叉。
+ */
+export function ToolHead({
+  open,
+  onToggle,
+  sev,
+  tone,
+  title,
+  dataTool,
+  group = false,
+  verb,
+  target,
+  meter,
+  state,
+  children,
+}: {
+  open: boolean
+  onToggle: () => void
+  /** 左侧语义条档位（0 最低，3 最高）。 */
+  sev: number
+  /** 胶囊语义色（`data-state`，与胶囊 tone 同源）。 */
+  tone: ToolState['tone']
+  title: string
+  /** 原始工具名（机器事实）。**折叠组没有它**——那一行不对应任何一次工具调用。 */
+  dataTool?: string
+  /**
+   * 这是**聚合行**（只读折叠组），不是某一次工具调用。
+   *
+   * 只影响一个 class（`.f-tool--group`）：展开体里的子行靠它拿到分隔线与缩进
+   * （`.f-thread__tools > .f-tool` 只匹配容器的直接子元素，盖不到嵌套行）。
+   */
+  group?: boolean
+  verb: ReactNode
+  target: ReactNode
+  meter: ReactNode
+  state: ReactNode
+  children?: ReactNode
+}) {
+  return (
+    <div
+      className={`f-tool${group ? ' f-tool--group' : ''}`}
+      data-open={open ? 'true' : 'false'}
+      {...(dataTool ? { 'data-tool': dataTool } : {})}
+      data-sev={sev}
+      data-state={tone}
+    >
+      <button
+        type="button"
+        className="f-tool__head"
+        onClick={onToggle}
+        aria-expanded={open}
+        title={title}
+      >
+        <span className="f-tool__caret" aria-hidden="true" />
+        <span className="f-tool__verb">{verb}</span>
+        {target}
+        <span className="f-tool__meter">{meter}</span>
+        <span className="f-tool__state">{state}</span>
+      </button>
+      {open && children ? <div className="f-tool__body">{children}</div> : null}
+    </div>
+  )
+}
+
 export function ToolCard({
   name,
   view,
@@ -93,36 +166,29 @@ export function ToolCard({
   const headline = view.info ?? view.target
 
   return (
-    <div
-      className="f-tool"
-      data-open={open ? 'true' : 'false'}
-      data-tool={name}
-      data-sev={sev}
-      data-state={state.tone}
-    >
-      <button
-        type="button"
-        className="f-tool__head"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        title={
-          // 说明「整行可点」与「点开有什么」：那个 ▸ 看起来像交互元素，但用户
-          // 无法判断它是不是（2026-11-17 用户评审「看不清是否为交互元素」）。
-          // 整行确实是按钮（`<button>`），所以 title 直接写清动作与展开后的内容。
-          //
-          // 有 `info` 时**命令正文只能在这里拿到**（折叠行上那一格留给说明），
-          // 所以 title 必须涵盖 `info`、命令正文与机器事实工具名三样 ——
-          // 拼错一处就等于把一条信息从折叠态弄丢了。
-          `${open ? '折叠' : '展开'} · ${name}` +
-          (view.info ? ` · ${view.info}` : '') +
-          (view.info && view.target ? ` · ${view.target}` : '') +
-          // 有 `info` 时 `view.target` 是空串（命令正文不占折叠行），真正的命令正文
-          // 只在 `body.command` 里——所以这里把它接出来，否则折叠态把命令丢了一次。
-          (view.body.kind === 'terminal' && view.body.command ? ` · ${view.body.command}` : '')
-        }
-      >
-        <span className="f-tool__caret" aria-hidden="true" />
-        <span className="f-tool__verb">
+    <ToolHead
+      open={open}
+      onToggle={() => setOpen((v) => !v)}
+      sev={sev}
+      tone={state.tone}
+      dataTool={name}
+      title={
+        // 说明「整行可点」与「点开有什么」：那个 ▸ 看起来像交互元素，但用户
+        // 无法判断它是不是（2026-11-17 用户评审「看不清是否为交互元素」）。
+        // 整行确实是按钮（`<button>`），所以 title 直接写清动作与展开后的内容。
+        //
+        // 有 `info` 时**命令正文只能在这里拿到**（折叠行上那一格留给说明），
+        // 所以 title 必须涵盖 `info`、命令正文与机器事实工具名三样 ——
+        // 拼错一处就等于把一条信息从折叠态弄丢了。
+        `${open ? '折叠' : '展开'} · ${name}` +
+        (view.info ? ` · ${view.info}` : '') +
+        (view.info && view.target ? ` · ${view.target}` : '') +
+        // 有 `info` 时 `view.target` 是空串（命令正文不占折叠行），真正的命令正文
+        // 只在 `body.command` 里——所以这里把它接出来，否则折叠态把命令丢了一次。
+        (view.body.kind === 'terminal' && view.body.command ? ` · ${view.body.command}` : '')
+      }
+      verb={
+        <>
           <span className="f-tool__glyph" aria-hidden="true">
             {view.glyph}
           </span>
@@ -133,7 +199,9 @@ export function ToolCard({
             压进目标列 17px）。文本子的 `title` 不要加：折叠行整行已经有一个 `title`。
           */}
           <span className="f-tool__verb-text">{view.verb}</span>
-        </span>
+        </>
+      }
+      target={
         <span
           className={`f-tool__target${view.info ? ' f-tool__target--info' : ''}`}
           // 单行 + 省略号是版式决定（一行一条记录），所以完整内容必须另有一处：
@@ -149,42 +217,31 @@ export function ToolCard({
           {view.info ? <span>{headline}</span> : <span className="f-tool__file">{headline}</span>}
           {view.targetRange ? <span className="f-tool__range">{view.targetRange}</span> : null}
         </span>
-        {/*
-          读数格位：**下标即列**（见 `types.ts::Stat`）。固定两格，缺的补空——
-          补空是关键：少一个格子会让后面的槽位左移，那正是「不对称」的机制。
-          包一层 `.f-tool__meter` 而不是把两格直接摆进折叠头的栅格：后者会让读数
-          变成折叠头的两**列**，列数随工具变化，右侧那块就要跟着重排。
-        */}
-        <span className="f-tool__meter">
-          {STAT_SLOTS.map((i) => {
-            const s = view.stats[i]
-            return (
-              <span
-                key={i}
-                className={`f-tool__stat${s?.tone ? ` f-tool__${s.tone}` : ''}${
-                  s?.role ? ` f-tool__stat--${s.role}` : ''
-                }`}
-              >
-                {s?.text ?? ''}
-              </span>
-            )
-          })}
-        </span>
-        <span className="f-tool__state">
-          <span className={`f-tool__pill f-tool__pill--${state.tone}`}>{state.label}</span>
-        </span>
-      </button>
-      {open ? (
-        <div className="f-tool__body">
-          {/* 机器事实：原始工具名 + 调用 id。想核对「到底调了什么」的人在这里拿到。 */}
-          <div className="f-tool__raw">
-            <code>{name}</code>
-            {callId ? <span>call_id={callId}</span> : null}
-          </div>
-          <Body view={view} />
+      }
+      meter={STAT_SLOTS.map((i) => {
+        const s = view.stats[i]
+        return (
+          <span
+            key={i}
+            className={`f-tool__stat${s?.tone ? ` f-tool__${s.tone}` : ''}${
+              s?.role ? ` f-tool__stat--${s.role}` : ''
+            }`}
+          >
+            {s?.text ?? ''}
+          </span>
+        )
+      })}
+      state={<span className={`f-tool__pill f-tool__pill--${state.tone}`}>{state.label}</span>}
+    >
+      <>
+        {/* 机器事实：原始工具名 + 调用 id。想核对「到底调了什么」的人在这里拿到。 */}
+        <div className="f-tool__raw">
+          <code>{name}</code>
+          {callId ? <span>call_id={callId}</span> : null}
         </div>
-      ) : null}
-    </div>
+        <Body view={view} />
+      </>
+    </ToolHead>
   )
 }
 

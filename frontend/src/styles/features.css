@@ -352,6 +352,34 @@
   border-bottom: 0;
 }
 
+/*
+ * 只读折叠组（`ReadOnlyRun.tsx`）：组头是一行普通工具行，展开体里是它的成员。
+ *
+ * `> .f-tool` 只匹配容器的**直接子元素**，盖不到嵌套在展开体里的成员行 ——
+ * 不加下面两条，展开后组内行与行之间没有分隔线，读起来像一段没有边界的文本块。
+ *
+ * 缩进一档表达从属关系：不缩进的话组头会被读成「成员之一」，
+ * 而那行的读数（`N 项`）本来就不是一次调用的规模。
+ */
+.f-tool--group > .f-tool__body {
+  padding-left: var(--sp-3);
+}
+
+.f-tool--group > .f-tool__body > .f-tool {
+  border-bottom: 1px solid var(--line);
+}
+
+.f-tool--group > .f-tool__body > .f-tool:last-child {
+  border-bottom: 0;
+}
+
+/* 组头展开时 `.f-tool[data-open='true']` 把底色刷成 `--panel-2`；成员行背景透明，
+ * 会连带一起变灰，看起来像「展开就把整组标成了选中的东西」。只给**收起的**成员行
+ * 恢复面板色（`[data-open='false']` 限定：成员自己展开时仍用 `--panel-2`）。 */
+.f-tool--group > .f-tool__body > .f-tool[data-open='false'] {
+  background: var(--panel);
+}
+
 .f-tool[data-open='true'] {
   background: var(--panel-2);
 }

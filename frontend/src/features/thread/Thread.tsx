@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 
 import { isImeComposing } from '@/text/keyboard'
 import { renderMarkdown } from '@/text/markdown'
 import { cut, type Row as ThreadRow } from '@/features/thread/cut'
 import { ToolRow } from '@/features/thread/ToolRow'
+import { ReadOnlyRun } from '@/features/thread/ReadOnlyRun'
+import { splitReadOnlyRuns, type ToolProbe } from '@/features/thread/toolGroup'
 import { describeError, useRewindAndSend } from '@/live/finalize'
 import type { Block } from '@/live/reduce'
 import { useLive } from '@/state/live'
@@ -277,14 +279,18 @@ export function Thread({ sessionId }: { sessionId: string }) {
           而「哪些行是工具行」只影响排版，在这里归拢是零风险的局部改动。
           并行调用的“连续 tool 归为一组”由这里保住了：同一次并行调用是相邻的，
           会被收进同一个容器，看起来仍是一组头部。
+
+          **也只在这里折叠只读调用**（`ReadOnlyRun` + `splitReadOnlyRuns`）：折叠是
+          读时投影，不增删条目（`I6`），历史与 live 两条路径都走同一套判据，
+          因此流式期折成什么样、F5 之后还是什么样。
         */}
         {groupToolRows(renderRows).map((g) =>
           g.tool ? (
-            <div className="f-thread__tools" key={`tools-${g.items[0]!.key}`}>
-              {g.items.map((r) => (
-                <RowView key={r.key} row={r} sessionId={sessionId} />
-              ))}
-            </div>
+            <HistoryTools
+              key={`tools-${g.items[0]!.key}`}
+              items={g.items.filter(isToolRow)}
+              sessionId={sessionId}
+            />
           ) : (
             <RowView key={g.items[0]!.key} row={g.items[0]!} sessionId={sessionId} />
           ),
@@ -658,11 +664,12 @@ function LiveView({
     <div className="f-live">
       {groupLiveBlocks(blocks).map((g) =>
         g.tool ? (
-          <div className="f-thread__tools" key={`ltools-${g.items[0]!.id}`}>
-            {g.items.map((b) => (
-              <LiveBlock key={b.id} block={b} runId={runId} sessionId={sessionId} />
-            ))}
-          </div>
+          <LiveTools
+            key={`ltools-${g.items[0]!.id}`}
+            items={g.items.filter(isToolBlock)}
+            runId={runId}
+            sessionId={sessionId}
+          />
         ) : (
           <LiveBlock key={g.items[0]!.id} block={g.items[0]!} runId={runId} sessionId={sessionId} />
         ),
@@ -695,6 +702,102 @@ function groupToolRows<T extends { kind: string }>(
 /** `LiveView` 的分组入口：只是把 `kind === 'tool'` 这个判据固定下来（同一处实现）。 */
 function groupLiveBlocks(blocks: Block[]): Array<{ tool: boolean; items: Block[] }> {
   return groupToolRows(blocks, (b) => b.kind === 'tool')
+}
+
+type ThreadToolRow = Extract<ThreadRow, { kind: 'tool' }>
+type LiveToolBlock = Extract<Block, { kind: 'tool' }>
+
+function isToolRow(r: ThreadRow): r is ThreadToolRow {
+  return r.kind === 'tool'
+}
+
+function isToolBlock(b: Block): b is LiveToolBlock {
+  return b.kind === 'tool'
+}
+
+/**
+ * 历史行的折叠事实。
+ *
+ * `running` 只能由「有没有结果」推：`messages` 表没有状态列，而历史里的调用**本来就
+ * 已经结束**——没有结果行的那条是被中断的，把它当「还在跑」正好让它不进折叠组
+ * （不确定的东西不折）。
+ */
+function probeOfRow(r: ThreadToolRow): ToolProbe {
+  return { view: r.view, args: r.args, result: r.result, running: r.result === undefined }
+}
+
+/** live 块的折叠事实：`status` 是事件给的真值，失败与进行中都直接读它。 */
+function probeOfBlock(b: LiveToolBlock): ToolProbe {
+  return {
+    view: b.view,
+    args: b.args,
+    result: b.result,
+    running: b.status === 'running',
+    failed: b.status === 'error',
+  }
+}
+
+/**
+ * 历史侧的工具段：一个 `.f-thread__tools` 容器 = 一串**连续**的工具行。
+ *
+ * 容器内再切「连续的只读调用」折成一行（`splitReadOnlyRuns`）：段是结构、折是策略，
+ * 段内的写工具 / 命令始终逐条显示。
+ */
+function HistoryTools({ items, sessionId }: { items: ThreadToolRow[]; sessionId: string }) {
+  return (
+    <div className="f-thread__tools">
+      {splitReadOnlyRuns(items).map((part) =>
+        part.readonly ? (
+          <ReadOnlyRun
+            key={`ro-${part.items[0]!.key}`}
+            items={part.items}
+            keyOf={(r) => r.key}
+            probe={probeOfRow}
+            renderItem={(r) => <RowView row={r} sessionId={sessionId} />}
+          />
+        ) : (
+          <Fragment key={`rest-${part.items[0]!.key}`}>
+            {part.items.map((r) => (
+              <RowView key={r.key} row={r} sessionId={sessionId} />
+            ))}
+          </Fragment>
+        ),
+      )}
+    </div>
+  )
+}
+
+/** live 侧的工具段：与 `HistoryTools` 同构（同一套 `splitReadOnlyRuns` 与折叠判据）。 */
+function LiveTools({
+  items,
+  runId,
+  sessionId,
+}: {
+  items: LiveToolBlock[]
+  runId: string
+  sessionId: string
+}) {
+  return (
+    <div className="f-thread__tools">
+      {splitReadOnlyRuns(items).map((part) =>
+        part.readonly ? (
+          <ReadOnlyRun
+            key={`lro-${part.items[0]!.id}`}
+            items={part.items}
+            keyOf={(b) => b.id}
+            probe={probeOfBlock}
+            renderItem={(b) => <LiveBlock block={b} runId={runId} sessionId={sessionId} />}
+          />
+        ) : (
+          <Fragment key={`lrest-${part.items[0]!.id}`}>
+            {part.items.map((b) => (
+              <LiveBlock key={b.id} block={b} runId={runId} sessionId={sessionId} />
+            ))}
+          </Fragment>
+        ),
+      )}
+    </div>
+  )
 }
 
 function LiveBlock({

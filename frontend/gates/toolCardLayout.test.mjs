@@ -437,4 +437,58 @@ t('⑦ 工具行归成密集列表：行间距为 0，相邻行之间有 1px 分
   assert.match(stripJs(THREAD), /groupToolRows/, 'Thread.tsx 必须按「连续工具行」分组（否则每条都是一个独立容器，分隔线会首尾相接成双线）')
 })
 
+/*
+ * ⑫⑬ 只读折叠组（2026-12-05）：连续的低风险只读调用折成一行摘要 + 点开逐条。
+ *
+ * 两个必须守住的口子：
+ * ① **复用**五列栅格那一条（`ToolHead`）。自己拼一份 `.f-tool__head` 会让组头与
+ *    普通工具行的读数竖线对不齐——而这类偏差没有任何功能用例会红；
+ * ② 可折集合里**不得混入有副作用的工具**。折叠一条写/命令，等于把「它做了什么」
+ *    藏进一次点击；同理「有失败不折」这条判据必须真的存在（它是用户唯一能看见
+ *    「哪个文件读失败了」的途径）。
+ *
+ * 反向对照（真跑过）：给 `toolGroup.ts` 的 `READ_ONLY_VIEWS` 加上 `'write_file'`
+ * → ⑬ 红；把 `ReadOnlyRun.tsx` 的 `<ToolHead` 换成自己拼的 `.f-tool__head` → ⑫ 红。
+ * ⑬ 的第三条（失败不折）把 `if (s.failed > 0) return 'expanded'` 删掉即红。
+ */
+const READ_ONLY_RUN = read('frontend/src/features/thread/ReadOnlyRun.tsx')
+const TOOL_GROUP = read('frontend/src/features/thread/toolGroup.ts')
+
+t('⑫ 只读折叠组复用工具行外壳（不另造第二份五列栅格）', () => {
+  assert.match(
+    READ_ONLY_RUN,
+    /import\s*\{[^}]*\bToolHead\b[^}]*\}\s*from\s*'@\/features\/thread\/toolview\/ToolCard'/,
+    '折叠组必须从 ToolCard 引 `ToolHead`：五列栅格只能有一份实现',
+  )
+  const code = stripJs(READ_ONLY_RUN)
+  assert.match(code, /<ToolHead/, '折叠组必须真的用 `ToolHead` 渲染折叠行')
+  assert.doesNotMatch(
+    code,
+    /f-tool__head/,
+    '折叠组自己拼了 `.f-tool__head`：那是第二份五列栅格，组头与工具行的列会对不齐',
+  )
+  assert.doesNotMatch(
+    READ_ONLY_RUN,
+    /grid-template/,
+    '折叠组自己写栅格：列宽只能住在 features.css 的 `.f-tool__head`（手机端回落也在那里）',
+  )
+})
+
+t('⑬ 可折集合只含只读展示器；「有失败不折叠」的判据在', () => {
+  const code = stripJs(TOOL_GROUP)
+  const m = /READ_ONLY_VIEWS\s*=\s*\[([^\]]*)\]/.exec(code)
+  assert.ok(m, 'toolGroup.ts 里找不到 `READ_ONLY_VIEWS`')
+  const views = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]).sort()
+  assert.deepEqual(
+    views,
+    ['list_dir', 'read_file', 'search_code'],
+    '可折集合变了。新增项前先问「这次调用会不会改到工作区」——会改的不许折（折起来等于把它做了什么藏进一次点击）',
+  )
+  assert.match(
+    code,
+    /if\s*\(\s*s\.failed\s*>\s*0\s*\)\s*return\s*'expanded'/,
+    '「有失败不折叠」这条判据没了：失败行会被折进摘要，用户再也看不到哪个文件读失败了',
+  )
+})
+
 await runCases(cases)
