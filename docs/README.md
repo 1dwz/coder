@@ -28,6 +28,8 @@
 - 想把文档里的 Markdown 表格转成 CSV → [`USAGE-mdtable.md`](./USAGE-mdtable.md)（`cargo build -p mdtable` 产出 `mdtable.exe`）
 - 想知道**模型改完 `.ahk` 为什么会自动报语法错误** → [`DESIGN-ahk-lsp.md`](./DESIGN-ahk-lsp.md)
 - 想看某块**为什么这么设计** → 下表里对应那篇 `DESIGN-*.md`
+- 想看**同类项目（cline / Cherry Studio / LibreChat / LobeHub 等）的前端怎么做** →
+  [`research/peer-frontends.md`](./research/peer-frontends.md)（**外部调研存档**，不是本仓现状）
 
 ## 设计文档一览
 
@@ -58,6 +60,9 @@
 
 - `CONFIGURATION.md` / `PLUGIN-API.md` / `USAGE-mdtable.md`：面向使用者的说明书，前缀表达读者意图。
 - `DESIGN-<主题>.md`：设计记录。新写的设计文档必须带 `DESIGN-` 前缀，并在上表登记一行。
+- `research/<主题>.md`：**外部项目调研存档**，定位是「不要当本仓现状读」。它按设计引用上游仓库的
+  路径与符号，因此 `refIntegrity` 对它跳过代码符号与仓库路径两项校验（相对链接仍校验）。
+  上游会改，存档里的结论带调研日期；**读到与上游现状冲突时以上游为准**。
 
 **不要为了「名字整齐」重命名既有文件**：文件名与 § 号是交叉引用锚点——
 `AGENTS.md`、`.coder/rules/`、`.coder/memory/`、`crates/app/src/routes/mod.rs` 的注释，
