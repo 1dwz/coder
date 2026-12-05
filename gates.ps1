@@ -24,25 +24,37 @@ $script:GateCpuMask = $script:GateCpuBudget.Mask
 
 # 步骤表：Name 给人看，Cmd/Args 是真正执行的命令，Dir 是执行目录（相对仓库根）。
 $GateSteps = @(
-    @{ Name = 'rustfmt（全仓格式）';     Cmd = 'cargo'; Args = @('fmt', '--all', '--', '--check'); Dir = '' }
-    @{ Name = 'clippy（零告警）';        Cmd = 'cargo'; Args = @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'); Dir = '' }
+    @{ Name = 'rustfmt（全仓格式）';     Cmd = 'cargo'; Args = @('fmt', '--all', '--', '--check'); Dir = '';
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
+    @{ Name = 'clippy（零告警）';        Cmd = 'cargo'; Args = @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'); Dir = '';
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
     # 测试住在 lib（70 个 `#[cfg(test)] mod tests`）。用 `--bins` 会跑 **0 个用例**而退出码是 0
     # ——那正是本仓记过的「门禁说有成百上千用例、实际一个都没执行」形态，所以同时钉一条用例数下限。
-    @{ Name = 'Rust 测试（app lib）';   Cmd = 'cargo'; Args = @('test', '-p', 'app', '--lib'); Dir = ''; MinTests = 950 }
+    @{ Name = 'Rust 测试（app lib）';   Cmd = 'cargo'; Args = @('test', '-p', 'app', '--lib'); Dir = ''; MinTests = 950;
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
     # `mdtable` 是根 workspace 的成员，但 `-p app --lib` 覆盖不到它的用例（单测 + 真跑二进制的集成用例）。
     # 不单列这一行，那 100 项用例就只存在于「有人手动 cd 进去跑」的世界里。
-    @{ Name = 'Rust 测试（mdtable 工具）'; Cmd = 'cargo'; Args = @('test', '-p', 'mdtable'); Dir = '' }
+    @{ Name = 'Rust 测试（mdtable 工具）'; Cmd = 'cargo'; Args = @('test', '-p', 'mdtable'); Dir = '';
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
     # **类型检查必须进门禁**（2026-10-31 实测）：`vite build` 只做转译、**不做类型检查**，
     # 因此「用了没导入的标识符」能一路构建成功并部署上线（实测：`tsc --noEmit` 报
     # TS2304，而 `npm run build` 退出码 0、dist 正常产出）。原判据是旧树那四道 JS 静态
     # 检查的替代品，但那四道已随旧树删除，这条却一直没被补上——中间这段时间
     # 「tsc 覆盖一切」只是文档里的一句话，没有任何门禁在执行它。
-    @{ Name = '前端类型检查（tsc）';     Cmd = 'npm';   Args = @('run', 'typecheck'); Dir = 'frontend' }
-    @{ Name = '前端契约测试 + 静态检查'; Cmd = 'npm';   Args = @('test'); Dir = 'frontend' }
+    @{ Name = '前端类型检查（tsc）';     Cmd = 'npm';   Args = @('run', 'typecheck'); Dir = 'frontend';
+       Globs = @('frontend/**') }
+    # 前端门禁读的东西**比 `frontend/` 宽**：`refIntegrity` 读 `.coder/memory` / `.coder/rules` /
+    # `docs/` / `AGENTS.md`，`instructionDedup` 读 `AGENTS.md` 与内置规则，`architectureDoc`
+    # 读 `docs/DESIGN-*.md`。所以这几个路径必须落进本步骤的 Globs，否则「只改了记忆」的改动会
+    # 被 `-Changed` 判成「没有步骤需要跑」——那正是假绿。
+    @{ Name = '前端契约测试 + 静态检查'; Cmd = 'npm';   Args = @('test'); Dir = 'frontend';
+       Globs = @('frontend/**', 'docs/**', '.coder/**', 'AGENTS.md') }
     # 前端端到端：自带最小 HTTP 服务与一个刻意无人监听的端口，不需要 coder 在跑，
     # 所以留在默认门禁里（它们守护的是「重启窗口 → 失联横幅 → 自动收起」这条真实路径）。
-    @{ Name = '前端端到端（横幅生命周期）'; Cmd = 'npm'; Args = @('run', 'test:e2e'); Dir = 'frontend' }
-    @{ Name = '前端构建（vite）';        Cmd = 'npm';   Args = @('run', 'build'); Dir = 'frontend' }
+    @{ Name = '前端端到端（横幅生命周期）'; Cmd = 'npm'; Args = @('run', 'test:e2e'); Dir = 'frontend';
+       Globs = @('frontend/**') }
+    @{ Name = '前端构建（vite）';        Cmd = 'npm';   Args = @('run', 'build'); Dir = 'frontend';
+       Globs = @('frontend/**') }
     # 供应链漏洞扫描。为什么它必须进门禁：一次性升级只能修好**当下**的漏洞，而
     # `Cargo.lock` 每次 `cargo update` / 加新依赖都会重新引入。实测代价是这条门禁
     # 从「9 条 RUSTSEC 漏洞」降到 0 —— 而这些漏洞**没有任何一条**会让 clippy 或
@@ -53,12 +65,14 @@ $GateSteps = @(
     #   · cargo-audit 未装 -> 跳过并告警（环境没准备好，不是代码坏了；把它算成失败会
     #                        训练出「这条门禁偶尔红，忽略它」的习惯）
     #   · 离线 / 索引拉不到 -> 跳过并告警（同上；-SkipAudit 可显式关掉）
-    @{ Name = '供应链漏洞（cargo audit）'; Cmd = 'cargo'; Args = @('audit'); Dir = ''; Audit = $true }
+    @{ Name = '供应链漏洞（cargo audit）'; Cmd = 'cargo'; Args = @('audit'); Dir = ''; Audit = $true;
+       Globs = @('Cargo.toml', 'Cargo.lock', 'crates/**') }
     # 上面那条的分流判据本身也是代码，也会漂移。`tools/audit-branch-check.ps1` 用
     # 七条真实输出（含事故原样）逐档验证五分支，其中一条专防「真漏洞被 Fetching
     # 字样劫走成 SKIP」这个漏报方向——实测把判据顺序写反时恰好只有它变红；
     # 另一条专防「stderr 未收集的残缺日志被网络判据说成 SKIP」。
-    @{ Name = '供应链分流判据（七条）'; Cmd = 'pwsh'; Args = @('tools/audit-branch-check.ps1'); Dir = ''; Side = 'backend' }
+    @{ Name = '供应链分流判据（七条）'; Cmd = 'pwsh'; Args = @('tools/audit-branch-check.ps1'); Dir = ''; Side = 'backend';
+       Globs = @('tools/**', 'crates/**', 'Cargo.toml', 'Cargo.lock') }
     # 前端依赖的已知漏洞（与 `cargo audit` 对等）。2026-11-15 实测：`happy-dom` 带着一个
     # high 漏洞躺了很久，而任何测试都不会因此变红——后端有 audit、前端一直没有。
     #
@@ -75,18 +89,250 @@ $GateSteps = @(
     #   ② **归因错位**：任一本不相干的门禁红了（实测是 `refIntegrity`），红会挂在
     #      「供应链漏洞（npm audit）」名下——报告会写「audit 失败」，而 audit 其实 SKIP/通过。
     #      这与本表开头「环境没准备好和代码坏了必须分开判」的原则直接冲突。
-    @{ Name = '供应链漏洞（npm audit）'; Cmd = 'npm'; Args = @('run', 'test:audit'); Dir = 'frontend' }
+    @{ Name = '供应链漏洞（npm audit）'; Cmd = 'npm'; Args = @('run', 'test:audit'); Dir = 'frontend';
+       Globs = @('frontend/package.json', 'frontend/package-lock.json') }
 )
 
 # 依赖外部服务的用例默认不进门禁：网关离线时它们必红，而「环境没准备好」和「代码坏了」
 # 混在同一个退出码里，会让人干脆跳过整个门禁。显式 -E2E 才追加。
 $GateNeedsGateway = @(
-    @{ Name = '端到端（真实网关）'; Cmd = 'cargo'; Args = @('test', '-p', 'app', '--lib', '--', '--ignored'); Dir = '' }
+    @{ Name = '端到端（真实网关）'; Cmd = 'cargo'; Args = @('test', '-p', 'app', '--lib', '--', '--ignored'); Dir = '';
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
 )
 
 # 「跳过」的哨兵值：与「通过（0）」和「失败（>0 / -1 异常）」都区分开。
 # 用负数是为了不与真实进程退出码相撞；-1 已被 catch 分支占用，故取 -2。
 $SkipCode = -2
+
+# ---------------------------------------------------------------------------
+# 改动面裁剪与分片（`-Changed` / `-Shard`）
+# ---------------------------------------------------------------------------
+#
+# 为什么要有：全量门禁是一条**固定顺序的**步骤表（fmt → clippy → cargo test → tsc →
+# npm test → e2e → build → audit）。改一行 CSS 也要跑 clippy 与全量 Rust 测试，
+# 于是「边写边验」这一步的成本高到没人愿意跑，而没人跑的门禁等于不存在。
+#
+# 判据只从**步骤表里已有的字段**来（每个步骤的 `Globs`），不另立一张「改动 → 步骤」表：
+# 两处映射一定会漂移，而漂移的症状是「改了 A 却漏跑了该跑的那一步」——静默假绿。
+#
+# 三条安全阀（缺一条这个功能就会变成假绿的制造机）：
+#   ① **没有 `Globs` 的步骤永远跑**（不知道它读什么，就别裁）；
+#   ② 任一改动文件**不命中任何步骤** → 退回**全量**并点名那些文件（宁可多跑几十秒，
+#      也不猜「这个文件应该没人读」）；
+#   ③ 工作区没有改动 → `-Changed` 什么也不跑，并如实说出来（不是「全绿」）。
+
+<#
+.SYNOPSIS
+    把一个 glob（`**` 跨目录、`*` 单层、`?` 单字符）转成正则。
+.DESCRIPTION
+    逐字符构造而不是「先 Escape 再替换」：Escape 之后 `**` 会变成 `\*\*`，
+    再用正则去替换它需要三层转义，写错一处就变成「永远不匹配」——
+    而那种错误的症状是「-Changed 永远判成没有步骤要跑」，不报错。
+#>
+function Convert-GateGlobToRegex {
+    param([string]$Glob)
+    $g = $Glob -replace '\\', '/'
+    $sb = [System.Text.StringBuilder]::new()
+    $i = 0
+    while ($i -lt $g.Length) {
+        $c = $g[$i]
+        if ($c -eq '*') {
+            if ($i + 1 -lt $g.Length -and $g[$i + 1] -eq '*') {
+                [void]$sb.Append('.*')
+                $i += 2
+                continue
+            }
+            [void]$sb.Append('[^/]*')
+            $i += 1
+            continue
+        }
+        if ($c -eq '?') {
+            [void]$sb.Append('[^/]')
+            $i += 1
+            continue
+        }
+        [void]$sb.Append([regex]::Escape([string]$c))
+        $i += 1
+    }
+    return '^' + $sb.ToString() + '$'
+}
+
+<#
+.SYNOPSIS
+    改动文件是否命中某条 glob（路径与 glob 都先归一成正斜杠）。
+#>
+function Test-GateGlob {
+    param([string]$Path, [string]$Glob)
+    $p = ($Path -replace '\\', '/')
+    return [regex]::IsMatch($p, (Convert-GateGlobToRegex $Glob))
+}
+
+<#
+.SYNOPSIS
+    本轮**未提交**的改动清单（相对仓库根、正斜杠、去重）。
+.DESCRIPTION
+    判据是 git 自己的两个视图，不是 `git status` 的文本解析（后者带状态前缀与重命名箭头，
+    正则迟早会啃到文件名里的空格）：
+      · `git diff --name-only $Base`      已跟踪文件的改动（暂存 + 未暂存，相对 $Base）
+      · `git ls-files --others --exclude-standard`  未跟踪的新文件（新建 = 改动）
+
+    `-Base` 给基线 ref（默认 `HEAD`）。CI 里传 `origin/main` 之类，本地自迭代用默认值即可。
+    拿不到 git（不在仓库里 / 未安装）时返回空清单——**但调用方要据此退回全量**，
+    见 `Get-GatePlan` 的「没有改动」分支与 `-Changed` 的行为说明。
+#>
+function Get-ChangedPaths {
+    param([string]$Base = 'HEAD', [string]$Root = $GateRoot)
+
+    $paths = [System.Collections.Generic.List[string]]::new()
+    $lines = @()
+    Push-Location $Root
+    try {
+        $lines = @(& git diff --name-only --diff-filter=ACMR $Base 2>$null) +
+                 @(& git ls-files --others --exclude-standard 2>$null)
+    } catch {
+        $lines = @()
+    } finally {
+        Pop-Location
+    }
+    foreach ($line in $lines) {
+        if ($null -eq $line) { continue }
+        $p = (([string]$line) -replace '\\', '/').Trim()
+        if ($p -and -not $paths.Contains($p)) { $paths.Add($p) }
+    }
+    # **不加逗号**（不写成 `return , $x`）：函数返回数组时 PowerShell 本来就会展开，
+    # 再套一层会在调用方的 `@(...)` 里变成「一个元素，元素是数组」——症状是
+    # 「所有路径被当成一个路径」，然后它必然不命中任何 glob，于是**每次都退回全量**。
+    # 空数组同理：调用方用 `@()` 包，`$null` 会被包成一个 `$null` 元素，由 `Get-GatePlan`
+    # 入口处的 `Where-Object { $_ }` 滤掉。
+    return $paths.ToArray()
+}
+
+<#
+.SYNOPSIS
+    按改动清单算出本轮该跑哪些步骤（唯一实现，`-Changed` 与 `-Plan` 共用）。
+.DESCRIPTION
+    返回 `{ Steps, Reason, Changed, Unmatched }`：
+      · 没有改动      → 不跑任何步骤，Reason 说明「这不是全绿」；
+      · 有文件不命中   → Steps = 全部，Reason 点名那些文件（安全阀 ②）；
+      · 其余          → Steps = 命中的步骤 + 没有 Globs 的步骤。
+#>
+function Get-GatePlan {
+    param(
+        [string[]]$ChangedPaths = @(),
+        $Steps = @()
+    )
+
+    $ChangedPaths = @($ChangedPaths | Where-Object { $_ })
+
+    if (@($ChangedPaths).Count -eq 0) {
+        return [pscustomobject]@{
+            Steps     = @()
+            Reason    = '工作区没有未提交改动：-Changed 不跑任何步骤（这不等于门禁全绿）'
+            Changed   = 0
+            Unmatched = @()
+        }
+    }
+
+    $always = @($Steps | Where-Object { -not $_.Globs })
+    $hit = [ordered]@{}
+    $unmatched = @()
+    foreach ($p in $ChangedPaths) {
+        $matched = @()
+        foreach ($s in $Steps) {
+            if (-not $s.Globs) { continue }
+            foreach ($g in $s.Globs) {
+                if (Test-GateGlob -Path $p -Glob $g) { $matched += $s; break }
+            }
+        }
+        if ($matched.Count -eq 0) {
+            $unmatched += $p
+        } else {
+            foreach ($m in $matched) { $hit[$m.Name] = $m }
+        }
+    }
+
+    if ($unmatched.Count -gt 0) {
+        return [pscustomobject]@{
+            Steps     = @($Steps)
+            Reason    = ("有 $($unmatched.Count) 个改动文件不在任何步骤的读取面里（$($unmatched -join '、')）：退回全量")
+            Changed   = @($ChangedPaths).Count
+            Unmatched = $unmatched
+        }
+    }
+
+    $selected = @()
+    foreach ($s in $always) { $selected += $s }
+    foreach ($name in $hit.Keys) {
+        if (-not (@($selected) | Where-Object { $_.Name -eq $name })) { $selected += $hit[$name] }
+    }
+    # 顺序按步骤表的原顺序（表里已按「先快后慢」排过），不按命中顺序：
+    # 顺序影响的是「先看到哪个失败」，与命中先后无关。
+    $ordered = @($Steps | Where-Object { $n = $_.Name; @($selected | Where-Object { $_.Name -eq $n }) })
+    return [pscustomobject]@{
+        Steps     = $ordered
+        Reason    = ("按改动面裁剪：$($ChangedPaths.Count) 个改动文件 → 命中 $($ordered.Count)/$(@($Steps).Count) 项")
+        Changed   = @($ChangedPaths).Count
+        Unmatched = @()
+    }
+}
+
+<#
+.SYNOPSIS
+    把选中的步骤按 `N/M` 切出第 N 片（1 起）。
+.DESCRIPTION
+    按下标轮转（`index % M`）：交错的分配让各片的**慢步骤**分布均匀，
+    而连续切分会让第一片独占 fmt + clippy + cargo test 三块最贵的。
+    分片只切「执行」，不改变「该不该跑」——所以它在 `Select-GateSteps` 里是最后一步。
+#>
+function Split-GateShard {
+    param($Steps, [string]$Shard)
+
+    if ($Shard -notmatch '^(\d+)/(\d+)$') {
+        throw "Split-GateShard: -Shard 必须是 'N/M'（如 1/3、2/3），收到 '$Shard'"
+    }
+    $n = [int]$Matches[1]
+    $m = [int]$Matches[2]
+    if ($m -lt 1) { throw "Split-GateShard: 分片总数必须 ≥1，收到 $m" }
+    if ($n -lt 1 -or $n -gt $m) { throw "Split-GateShard: 片号必须在 1..$m 之间，收到 $n" }
+
+    $out = @()
+    for ($i = 0; $i -lt @($Steps).Count; $i++) {
+        if (($i % $m) -eq ($n - 1)) { $out += @($Steps)[$i] }
+    }
+    # 同 `Get-ChangedPaths`：不加逗号。空片是合法结果（片数多于步骤数），
+    # 调用方用 `@(...)` 包住即可得到空数组。
+    return $out
+}
+
+<#
+.SYNOPSIS
+    把本轮计划写成 JSON（有 `GITHUB_OUTPUT` 时同时追加到那里）。
+.DESCRIPTION
+    为什么要写出去：分片执行必须是**同一份计划**切出来的，否则「3 片合起来」与
+    「全量」覆盖的步骤集合可能不同（漏跑一项，而每一片都是绿的）。
+    没有 CI 时它只是给自己看的一行 JSON。
+#>
+function Publish-GatePlan {
+    param($Plan)
+
+    $names = @($Plan.Steps | ForEach-Object { $_.Name })
+    $json = [pscustomobject]@{
+        changed   = $Plan.Changed
+        steps     = $names
+        reason    = $Plan.Reason
+        unmatched = @($Plan.Unmatched)
+    } | ConvertTo-Json -Compress -Depth 4
+
+    if ($env:GITHUB_OUTPUT) {
+        try {
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "gate_plan=$json" -Encoding utf8
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "gate_count=$($names.Count)" -Encoding utf8
+        } catch {
+            Write-Host "    (无法写入 GITHUB_OUTPUT：$($_.Exception.Message) —— 计划仍打印在下面)" -ForegroundColor Yellow
+        }
+    }
+    return $json
+}
 
 # 每步耗时（秒），键是步骤名。**不改 `Invoke-GateStep` 的返回值**：它返回退出码，
 # 若干调用点（含 `check.ps1` 的退出码口径）都按整数用；旁路记在这里零风险。
@@ -205,10 +451,15 @@ function Invoke-GateStep($step) {
 .SYNOPSIS
     按开关选出要跑的步骤（唯一选择逻辑）。
 .DESCRIPTION
-    -Fast / -Backend / -Frontend 互斥优先级与 `check.ps1` 的历史口径一致：
-    -Fast 优先，其次 -Backend，再次 -Frontend；都不给则全量。
+    -Fast / -Backend / -Frontend / -Changed 互斥（优先级：-Fast > -Backend > -Frontend >
+    -Changed）；都不给则全量。互斥项同时给是**配置错误**，当场抛错而不是悄悄取其一——
+    静默取一的后果是「以为跑了后端，其实只跑了前端」。
+
     -ExcludeName 用于「调用方自己会跑那一步」的场景（build.ps1 自己跑 vite 构建，
     在门禁里再跑一遍纯属重复劳动）。
+
+    -Changed 按本次改动面裁剪（判据见 `Get-GatePlan`），结果记进 `$script:GatePlan`
+    供调用方打印「为什么跑了这几步」。-Shard 在选中之后按 N/M 切片（CI 并行用）。
 #>
 function Select-GateSteps {
     param(
@@ -217,6 +468,9 @@ function Select-GateSteps {
         [switch]$Frontend,
         [switch]$E2E,
         [switch]$SkipAudit,
+        [switch]$Changed,
+        [string]$Base = 'HEAD',
+        [string]$Shard = '',
         [string[]]$ExcludeName = @()
     )
 
@@ -226,6 +480,16 @@ function Select-GateSteps {
         if (-not (@($GateSteps) | Where-Object { $_.Name -eq $n })) {
             throw "Select-GateSteps: ExcludeName 里的 '$n' 不是任何步骤的名字（步骤改名了？同步调用方）"
         }
+    }
+
+    # 选择模式互斥（见上面的说明）。数一数几种模式同时开了。
+    $modes = @()
+    if ($Fast) { $modes += '-Fast' }
+    if ($Backend) { $modes += '-Backend' }
+    if ($Frontend) { $modes += '-Frontend' }
+    if ($Changed) { $modes += '-Changed' }
+    if ($modes.Count -gt 1) {
+        throw "Select-GateSteps: 选择模式互斥，同时给了 $($modes -join ' / ')。想只跑一部分就挑一个，想全量就都不给。"
     }
 
     $pool = if ($E2E) { @($GateSteps + $GateNeedsGateway) } else { @($GateSteps) }
@@ -243,11 +507,20 @@ function Select-GateSteps {
         $selected = @($pool | Where-Object { $_.Cmd -eq 'cargo' -or $_.Side -eq 'backend' })
     } elseif ($Frontend) {
         $selected = @($pool | Where-Object { $_.Cmd -eq 'npm' })
+    } elseif ($Changed) {
+        $plan = Get-GatePlan -ChangedPaths (Get-ChangedPaths -Base $Base) -Steps $pool
+        $script:GatePlan = $plan
+        # 裁剪只在 ExcludeName 之后生效（排除是「调用方自己会跑」，与被改了什么是两件事）。
+        $selected = @($plan.Steps)
     }
 
     if ($ExcludeName.Count -gt 0) {
         $selected = @($selected | Where-Object { $ExcludeName -notcontains $_.Name })
     }
+
+    # 分片最后做：它切的是执行，不是「该不该跑」。
+    if ($Shard) { $selected = @(Split-GateShard -Steps $selected -Shard $Shard) }
+
     return , $selected
 }
 
@@ -265,11 +538,41 @@ function Invoke-Gates {
         [switch]$Frontend,
         [switch]$E2E,
         [switch]$SkipAudit,
+        [switch]$Changed,
+        [string]$Base = 'HEAD',
+        [string]$Shard = '',
+        # 只打印计划、不执行（CI 先算计划再分片，本地用来核对「我这轮会跑哪几步」）。
+        [switch]$Plan,
         [string[]]$ExcludeName = @()
     )
 
+    # 计划是**每次调用现算**的；不残留上一次的结果（同一个 pwsh 里连跑两次时，
+    # 残留会让第二次打印第一步计划）。
+    $script:GatePlan = $null
     $selected = Select-GateSteps -Fast:$Fast -Backend:$Backend -Frontend:$Frontend `
-        -E2E:$E2E -SkipAudit:$SkipAudit -ExcludeName $ExcludeName
+        -E2E:$E2E -SkipAudit:$SkipAudit -Changed:$Changed -Base $Base -Shard $Shard `
+        -ExcludeName $ExcludeName
+
+    if ($Changed -or $Plan) {
+        # 局部变量**不能叫 `$plan`**：它与参数 `[switch]$Plan` 是同一个变量（PS 变量名
+        # 大小写不敏感），赋值 PSCustomObject 会撞上 SwitchParameter 的类型约束而在这里炸。
+        $planned = if ($script:GatePlan) {
+            $script:GatePlan
+        } else {
+            [pscustomobject]@{
+                Steps = @($selected); Reason = '未按改动面裁剪（全量）'; Changed = 0; Unmatched = @()
+            }
+        }
+        $json = Publish-GatePlan -Plan $planned
+        Write-Host ''
+        Write-Host "==> 门禁计划：$($planned.Reason)" -ForegroundColor Cyan
+        if ($Shard) { Write-Host "    分片：$Shard（本片 $($selected.Count) 项）" -ForegroundColor DarkGray }
+        foreach ($s in $selected) { Write-Host "    · $($s.Name)" -ForegroundColor DarkGray }
+        if ($Plan) {
+            Write-Host $json
+            return , @()
+        }
+    }
 
     # 记下"这轮验证的是哪份代码"：`Save-GateReceipt` 用它落收据，并在收尾时比对
     # 指纹是否被改动（跑的过程中改文件 → 不落收据，见该函数注释）。
@@ -286,6 +589,11 @@ function Invoke-Gates {
     $failed = @($results | Where-Object { $_.Code -ne 0 -and $_.Code -ne $SkipCode })
     $skipped = @($results | Where-Object { $_.Code -eq $SkipCode })
     Write-Host ''
+    if ($results.Count -eq 0) {
+        # 0 项不是「全绿」：-Changed 在没有改动时什么都不跑，-Plan 只打印计划。
+        # 不打这一句的话，界面上出现的是一张空表和「失败 0 项」，读起来就是通过。
+        Write-Host '  本轮没有执行任何步骤（-Changed 无改动 / -Plan）：这不等于门禁全绿。' -ForegroundColor Yellow
+    }
     Write-Host '================ 门禁结果 ================' -ForegroundColor Cyan
     foreach ($r in $results) {
         $mark = if ($r.Code -eq 0) { '✓' } elseif ($r.Code -eq $SkipCode) { '⊘ skip' } else { "✗ exit=$($r.Code)" }

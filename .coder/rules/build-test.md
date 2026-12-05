@@ -37,7 +37,7 @@ globs: *.ps1,dist/**,tools/**
 
 | 脚本 | 作用 |
 |---|---|
-| `pwsh ./check.ps1` | 静态门禁，**只验证不部署**；退出码 = 失败步骤数；一步失败不中断后续。开关 `-Fast` / `-Backend` / `-Frontend` / `-E2E` |
+| `pwsh ./check.ps1` | 静态门禁，**只验证不部署**；退出码 = 失败步骤数；一步失败不中断后续。开关 `-Fast` / `-Backend` / `-Frontend` / `-E2E` / `-Changed` / `-Plan` / `-Shard N/M` |
 | `pwsh ./build.ps1` | **先跑门禁**，全绿才构建并组装 `dist/coder`（vite → `cargo build --release --workspace` → 写 `.new`）。**不终止进程、不覆盖交付件**；`-NoGates` 仅诊断用，不交付 |
 
 - **门禁步骤表只有一份实现：`gates.ps1`**，两个脚本都 dot-source 它，改门禁只改那一个文件。
@@ -52,8 +52,19 @@ globs: *.ps1,dist/**,tools/**
 | `cargo check -p app --lib` | 3～6s | 绝大多数往返停在这里 |
 | `cargo test -p app --lib --no-run` | 15s | 准备跑用例，先把测试二进制链出来 |
 | `cargo test -p app --lib <filter>` | 15s + 执行 | 验证行为 |
+| `pwsh ./check.ps1 -Changed` | 按改动面 | 只跑本轮会影响到的那几步（内层循环；判据见下） |
 
 测试住在 lib，`--bins` 会跑 0 个用例。全量 `check.ps1` 只在提交前跑。
+
+### `-Changed` 的三条硬口径
+
+- **改门禁自己的实现（`gates.ps1` / `check.ps1` / `build.ps1`）必然退回全量**：它们不在任何步骤的
+  `Globs` 里，安全阀会点名并把计划换成全量。**这是对的，别去「修」它。**
+- **新增一个读新目录的门禁时，必须把该目录加进对应步骤的 `Globs`**（`$GateSteps` 里那一行）。
+  漏加的症状是「改了那个目录的文件，`-Changed` 判成没有步骤要跑」——静默假绿。
+- **子集通过不是全绿**：`-Changed` / `-Plan` 不落门禁收据，`build.ps1` 仍跑全量。
+  汇报时不能说「门禁过了」，只能说「按改动面跑的那几步过了」。
+
 
 ## 编译限流与增量
 

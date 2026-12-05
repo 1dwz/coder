@@ -2266,6 +2266,11 @@ pwsh ./check.ps1 -Backend   # 只跑 Rust 侧步骤
 pwsh ./check.ps1 -Frontend  # 只跑前端步骤
 pwsh ./check.ps1 -E2E       # 追加「端到端（真实网关）」，需本地 LLM 网关在线，故默认不跑
 
+# 改动面裁剪与分片（内层循环 / CI 用；详见下方「按改动面裁剪」）
+pwsh ./check.ps1 -Changed             # 只跑本轮改动影响到的那几步
+pwsh ./check.ps1 -Changed -Plan       # 只打印计划，不执行
+pwsh ./check.ps1 -Plan -Shard 2/3     # 分片：只跑第 2 片（共 3 片）
+
 # 开发期单独编译（不部署、不触发重启）
 #   `release` 已开增量编译（见 Cargo.toml 的 [profile.release]）：改一行后重建约 43s（原 97s），
 #   稳态空转 0.3s。注意 `lto = "thin"` 不可增量，剩下的时间基本就是它。
@@ -2301,6 +2306,37 @@ pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend
 
 `check.ps1 -E2E` 会再追加一步「端到端（真实网关）」（`cargo test -p app --lib -- --ignored`），
 默认不跑：它要打本地 LLM 网关，离线必红。
+
+### 按改动面裁剪与分片（`-Changed` / `-Shard` / `-Plan`）
+
+全量步骤表是一条固定顺序的链路：改一行 CSS 也要跑 clippy 与全量 Rust 测试。`-Changed` 按**本轮改动**
+裁出「真正会影响到」的那几步，让「边写边验」这件事重新变得便宜。
+
+判据只从步骤表里已有的字段来 —— 每个步骤的 `Globs`（见 `gates.ps1` 的 `$GateSteps`），
+不另立一张「改动 → 步骤」映射表：两处映射必然漂移，而漂移的症状是「改了 A 却漏跑那一步」。
+
+| 改动 | 会跑的步骤 |
+| --- | --- |
+| `crates/**`、`Cargo.toml`、`Cargo.lock` | rustfmt / clippy / Rust 测试（app lib + mdtable）/ cargo audit / 供应链分流判据 |
+| `frontend/**` | tsc / 前端契约 + 单测 / 前端 e2e / vite 构建 |
+| `docs/**`、`.coder/**`、`AGENTS.md` | 前端契约 + 单测（`refIntegrity` / `instructionDedup` / `architectureDoc` 读这些） |
+| `frontend/package*.json` | 上述前端步骤 + `npm run test:audit` |
+| `tools/**` | 供应链分流判据 |
+
+**三条安全阀**（缺一条这个功能就会变成假绿的制造机）：
+
+1. 步骤没有 `Globs` → **永远跑**（不知道它读什么，就别裁）；
+2. 任一改动文件不命中任何步骤 → **退回全量**，并点名那些文件。改 `gates.ps1` / `check.ps1` /
+   `build.ps1` 这类「门禁自己的实现」必然落到这一档 —— 改门禁就该重跑全部门禁；
+3. 工作区没有改动 → 什么也不跑，并**明确打印「这不等于门禁全绿」**（空表不是通过）。
+
+`-Plan` 只打印计划与一行 JSON，不执行。计划会追加到 CI 的输出文件（环境变量 `$env:GITHUB_OUTPUT`，
+键 `gate_plan` / `gate_count`），CI 用它分片：`-Shard N/M` 按下标轮转切分（交错的分配让各片的慢步骤分布均匀），
+**三片合起来必须等于一次全量** —— 这个等式有探针钉住（`.tmp` 里的临时脚本，见记忆）。
+分片只切「执行」，不改变「该不该跑」；实现上前者（`Split-GateShard`）在后者（`Get-GatePlan`）之后。
+
+**`-Changed` / `-Plan` 一律不落门禁收据**：收据是「这份工作区全量绿过」的凭据，
+子集通过不能冒充它。`build.ps1` 仍走全量（它不带 `-Changed`）。
 
 **`build.ps1` 第一步就跑这份表（只是排除「前端构建」——它随后自己会跑一次）；任一失败即中止，
 不继续编译**。所以 `check.ps1; build.ps1` 不会把测试跑两遍。仅诊断时 `build.ps1 -NoGates` 可绕过。
