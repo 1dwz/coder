@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+#[derive(Debug, Clone)]
 pub struct ShellInfo {
     pub program: PathBuf,
     pub flag: &'static str,
@@ -24,6 +25,23 @@ fn find_in_path(name: &str, exclude_contains: Option<&str>) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 只找 **POSIX shell**（非 WSL 的 `bash`），找不到返回 `None`。
+///
+/// 与 [`detect`] 分开是因为两者服务的是不同来源的命令：`run_command` 跑**模型当场写的**
+/// 命令（本机习惯的 shell 最合适），而 hook 跑的是**用户早就写好的 claude / codex 脚本**
+/// ——那几乎全是 POSIX 写法（`jq`、`grep`、`$CLAUDE_PROJECT_DIR`）。用 pwsh 去跑它们，
+/// 失败形态是「hook 静默不生效」，用户看不出是 shell 选错了。
+///
+/// 排除路径里含 `system32` 的 `bash.exe`：那是 WSL，路径语义与 Windows 不一致。
+pub fn detect_posix() -> Option<ShellInfo> {
+    find_in_path("bash.exe", Some("system32")).map(|p| ShellInfo {
+        program: p,
+        flag: "-c",
+        name: "Git Bash".into(),
+        is_powershell: false,
+    })
 }
 
 pub fn detect() -> ShellInfo {

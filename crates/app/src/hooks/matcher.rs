@@ -1,0 +1,274 @@
+//! 工具名兼容层：**claude / codex 的工具名 ≠ 本仓的工具名**，而用户的 hook 是按前者写的。
+//!
+//! 这一层回答两个问题，且**只在这里回答**（两处各写一份必然漂移）：
+//!
+//! 1. `matcher` 拿什么名字去比（[`names_for`]：本仓规范名 + 它的 claude 别名）；
+//! 2. 传给 hook 的 `tool_input` 长什么样（[`claude_input`]：按 claude 的字段名与绝对路径），
+//!    以及 hook 回来的 `updatedInput` 怎么还原成工具参数（[`from_claude_input`]）。
+//!
+//! # 为什么必须做形状翻译，而不是把本仓的参数原样塞过去
+//!
+//! 真实 claude hook 读的是 `tool_input.file_path`（Write / Edit / Read），而本仓的参数键叫
+//! `path`；读 `tool_input.command`（Bash）与本仓 `run_command` 同名，可以不译。若不译，
+//! 用户现成的 `jq -r '.tool_input.file_path'` 一律拿到 `null`——**脚本不报错、守卫静默失效**，
+//! 这正是最该类兼容层最容易留下的缺陷形态（假绿）。
+//!
+//! 反向也一样：`updatedInput` 是 claude 形状的，直接当工具参数用会让 `write_file` 因为
+//! 缺 `path` 而报错。因此**两个方向都译**，且译法成对住在同一文件里。
+//!
+//! # 别名表（本仓规范名 → claude 工具名）
+//!
+//! 只列**语义对得上**的：`list_dir` 与 claude 的 `Glob`（按 pattern 找文件）不是同一件事，
+//! 强行别名会让「拦 Glob 的 hook」拦到目录列举上，比不拦更糟。对不上的工具只能被
+//! `matcher` 写成它自己的本仓名（或 `*`）才命中。
+
+/// 本仓规范名 → claude 工具名（一对多只会在「同一个 claude 名装两个本仓工具」时出现，
+/// 例如 `Bash` 同时覆盖 `run_command` 与 `run_background`）。
+///
+/// 这张表是 [`names_for`] 与 [`claude_name`] 的**唯一数据源**；只增不改名。
+pub const ALIASES: &[(&str, &[&str])] = &[
+    ("run_command", &["Bash"]),
+    ("run_background", &["Bash"]),
+    ("write_file", &["Write"]),
+    ("edit_file", &["Edit"]),
+    ("read_file", &["Read"]),
+    ("search_code", &["Grep"]),
+    ("todo_write", &["TodoWrite"]),
+    ("ask_user_question", &["AskUserQuestion"]),
+    ("use_skill", &["Skill"]),
+];
+
+/// 一个本仓工具在匹配时该被认作的名字集合：`[本仓名, 全部别名…]`。
+///
+/// 顺序固定（本仓名在前）：hook 判定与去重都靠它稳定。
+pub fn names_for(canonical: &str) -> Vec<String> {
+    let mut out = vec![canonical.to_string()];
+    if let Some((_, aliases)) = ALIASES.iter().find(|(k, _)| *k == canonical) {
+        for a in *aliases {
+            if !out.iter().any(|x| x == a) {
+                out.push((*a).to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 传给 hook 的 `tool_name`：有别名时给 claude 名（用户脚本按它写 matcher），否则给本仓名。
+pub fn claude_name(canonical: &str) -> String {
+    ALIASES
+        .iter()
+        .find(|(k, _)| *k == canonical)
+        .and_then(|(_, a)| a.first().copied())
+        .unwrap_or(canonical)
+        .to_string()
+}
+
+/// 把工作区相对路径转成绝对路径（claude 的 `tool_input.file_path` 恒为绝对路径）。
+///
+/// 不存在的路径也照样拼——hook 常常是「要写之前先拦」，文件此刻本来就不存在。
+fn absolute(cwd: &str, p: &str) -> String {
+    let path = std::path::Path::new(p);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::Path::new(cwd).join(path)
+    };
+    let s = joined.to_string_lossy().into_owned();
+    // claude 在 Windows 上给的是**反斜杠**路径（文档明写「路径带反斜杠，即使用 Git Bash 跑」），
+    // 而用户脚本里常写 `"/src/"` 这种正斜杠判断——两边都要能对上，因此这里统一成平台分隔符，
+    // 不把 `D:/proj\src/a.rs` 这种混合形态交给脚本（那是谁都匹配不上的第三种形态）。
+    #[cfg(windows)]
+    {
+        s.replace('/', "\\")
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+/// 本仓工具参数 → claude 形状的 `tool_input`。
+///
+/// 未列入的工具**原样透传**：模型给什么，hook 就看见什么，多一层翻译只会多一处漂移。
+pub fn claude_input(canonical: &str, args: &serde_json::Value, cwd: &str) -> serde_json::Value {
+    let Some(obj) = args.as_object() else {
+        return args.clone();
+    };
+    let path_abs = |key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .map(|p| absolute(cwd, p))
+    };
+    let mut out = obj.clone();
+    match canonical {
+        // File 三件套：`path` → `file_path`（绝对），保留其余键。
+        "write_file" | "edit_file" | "read_file" => {
+            if let Some(p) = path_abs("path") {
+                out.remove("path");
+                out.insert("file_path".into(), serde_json::Value::String(p));
+            }
+            // 行范围：本仓 `start_line` / `end_line`（1 起、双端包含），claude 是
+            // `offset`（0 起偏移）/ `limit`（行数）。只读 hook 常常据此判断「读的是不是尾部」，
+            // 译错会得到相反的结论，因此显式换算而不是原样留着。
+            let start = obj.get("start_line").and_then(|v| v.as_u64());
+            let end = obj.get("end_line").and_then(|v| v.as_u64());
+            if start.is_some() || end.is_some() {
+                out.remove("start_line");
+                out.remove("end_line");
+                if let Some(s) = start {
+                    out.insert("offset".into(), serde_json::json!(s.saturating_sub(1)));
+                }
+                if let (Some(s), Some(e)) = (start, end) {
+                    out.insert("limit".into(), serde_json::json!(e.saturating_sub(s) + 1));
+                }
+            }
+        }
+        // Bash 家族：claude 只有 `command`（名字已同），补一个 `run_in_background` 让
+        // 「后台命令也走 Bash 守卫」的脚本能分辨两条路径。
+        "run_background" => {
+            out.insert("run_in_background".into(), serde_json::Value::Bool(true));
+        }
+        _ => {}
+    }
+    serde_json::Value::Object(out)
+}
+
+/// claude 形状的 `updatedInput` → 本仓工具参数（[`claude_input`] 的逆）。
+///
+/// 只做**键名回译**，不补默认值：hook 交回的是一整份参数，缺什么就是缺什么，由工具自己
+/// 校验并给出它自己的错误——在这里替它补默认值会让「hook 少给了一个键」这种缺陷静默通过。
+pub fn from_claude_input(canonical: &str, updated: &serde_json::Value) -> serde_json::Value {
+    let Some(obj) = updated.as_object() else {
+        return updated.clone();
+    };
+    let mut out = obj.clone();
+    match canonical {
+        "write_file" | "edit_file" | "read_file" => {
+            if let Some(p) = out.remove("file_path") {
+                out.insert("path".into(), p);
+            }
+            let off = obj.get("offset").and_then(|v| v.as_u64());
+            let lim = obj.get("limit").and_then(|v| v.as_u64());
+            if off.is_some() || lim.is_some() {
+                out.remove("offset");
+                out.remove("limit");
+                if let Some(o) = off {
+                    out.insert("start_line".into(), serde_json::json!(o + 1));
+                }
+                if let (Some(o), Some(l)) = (off, lim) {
+                    // 反向换算：`offset` 是 0 起、`limit` 是行数，而本仓 `end_line` 是 1 起双端包含
+                    // → `end = offset + limit`。写成 `limit + 1` 会让读者少读最后一行。
+                    out.insert("end_line".into(), serde_json::json!(o + l));
+                }
+            }
+        }
+        "run_background" => {
+            out.remove("run_in_background");
+        }
+        _ => {}
+    }
+    serde_json::Value::Object(out)
+}
+
+/// `matcher` 是否命中。
+///
+/// 语义对齐 claude 文档：缺省 / 空串 / `*` 命中全部；**含正则元字符**时按正则
+/// `RegExp.test` 语义（子串命中即可，不自动加锚点）；否则按 `|` / `,` 分隔的**精确名**比较。
+///
+/// 大小写敏感：claude 的工具名是大小写敏感的（`Bash` ≠ `bash`），放宽会让
+/// `matcher: "edit"` 意外拦住 `Edit`，而那本来是用户写错的 matcher。
+pub fn matches(matcher: Option<&str>, names: &[String]) -> bool {
+    let Some(m) = matcher.map(str::trim).filter(|m| !m.is_empty()) else {
+        return true;
+    };
+    if m == "*" {
+        return true;
+    }
+    if let Some(re) = compile(m) {
+        return names.iter().any(|n| re.is_match(n));
+    }
+    m.split(['|', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|alt| names.iter().any(|n| n == alt))
+}
+
+/// 正则元字符判据：出现这些字符之一就按正则解释（与 claude 文档的措辞一致：
+/// 「只由字母数字与 `_` `|` `,` 组成的 matcher 走精确比较」）。
+fn compile(pattern: &str) -> Option<regex::Regex> {
+    let has_meta = pattern
+        .chars()
+        .any(|c| !(c.is_alphanumeric() || c == '_' || c == '|' || c == ',' || c == '-'));
+    if !has_meta {
+        return None;
+    }
+    regex::Regex::new(pattern).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 别名让claude名字命中本仓工具() {
+        // Bash 守卫必须拦住本仓的 run_command —— 这是「claude 插件直接可用」的核心一条。
+        let names = names_for("run_command");
+        assert!(
+            matches(Some("Bash"), &names),
+            "Bash 应命中 run_command: {names:?}"
+        );
+        assert!(matches(Some("run_command"), &names));
+        // 反向对照（手工）：把 ALIASES 里 run_command 那行删掉，本用例即红。
+        assert!(!matches(Some("Write"), &names), "未声明的别名不得命中");
+    }
+
+    #[test]
+    fn matcher三档语义() {
+        let names = names_for("edit_file");
+        assert!(matches(None, &names), "缺省 matcher 命中全部");
+        assert!(matches(Some(""), &names));
+        assert!(matches(Some("*"), &names));
+        assert!(matches(Some("Write|Edit"), &names), "竖线枚举");
+        assert!(matches(Some("Write,Edit"), &names), "逗号枚举");
+        assert!(matches(Some("Edit.*"), &names), "含元字符按正则");
+        assert!(matches(Some("^Edit$"), &names));
+        assert!(!matches(Some("^Ed$"), &names), "锚点必须真的生效");
+        assert!(!matches(Some("edit"), &names), "大小写敏感（claude 口径）");
+    }
+
+    #[test]
+    fn 工具输入在两个方向上互译() {
+        let cwd = "D:/proj";
+        let args = serde_json::json!({ "path": "src/a.rs", "content": "x" });
+        let claude = claude_input("write_file", &args, cwd);
+        let fp = claude["file_path"]
+            .as_str()
+            .expect("file_path 必须是字符串");
+        assert!(fp.ends_with("a.rs"), "{fp}");
+        assert!(fp.contains("src"), "{fp}");
+        assert_eq!(
+            fp.contains('/'),
+            cfg!(not(windows)),
+            "Windows 上必须是反斜杠（claude 契约），不能给混合分隔符: {fp}"
+        );
+        assert!(claude.get("path").is_none(), "旧键必须被换掉，不能两个都在");
+
+        let back = from_claude_input("write_file", &claude);
+        assert_eq!(back["path"], claude["file_path"], "回译必须逐字还原");
+        assert!(back.get("file_path").is_none());
+
+        // 行范围换算：本仓 1 起双端包含 ↔ claude offset 0 起 + limit 行数
+        let read = serde_json::json!({ "path": "a.txt", "start_line": 11, "end_line": 20 });
+        let c = claude_input("read_file", &read, cwd);
+        assert_eq!(c["offset"], 10);
+        assert_eq!(c["limit"], 10);
+        let r = from_claude_input("read_file", &c);
+        assert_eq!(r["start_line"], 11);
+        assert_eq!(r["end_line"], 20);
+
+        // 未列入映射的工具原样透传（多一层翻译就是多一处漂移）
+        let raw = serde_json::json!({ "status": "done" });
+        assert_eq!(claude_input("finish_task", &raw, cwd), raw);
+        assert_eq!(from_claude_input("finish_task", &raw), raw);
+    }
+}

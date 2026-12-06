@@ -1,0 +1,455 @@
+//! hook 判据的单元测试：**结论折叠**（多条 handler 怎么折成一条）与**装配**（落点、去重、
+//! 开关）。每条都标注反向对照——改坏哪一行会让它变红。
+
+use super::*;
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "coder-hooks-{tag}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn set() -> HookSet {
+    // 空落点：本用例只关心折叠判据，不读任何真实配置。
+    HookSet::load_from(".", Vec::new())
+}
+
+fn handler(cmd: &str) -> ResolvedHandler {
+    ResolvedHandler {
+        handler: Handler {
+            command: cmd.to_string(),
+            timeout_ms: 5_000,
+            detached: false,
+            on_failure_block: false,
+        },
+        layer: "test",
+        path: std::path::PathBuf::from("test.json"),
+    }
+}
+
+fn out(stdout: &str, stderr: &str, exit: Option<i32>) -> exec::RunOutput {
+    exec::RunOutput {
+        exit,
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+        timed_out: false,
+        start_error: None,
+        duration_ms: 1,
+    }
+}
+
+/// 拒绝优先；理由取**第一条**拒绝给出的那份（后一条不得覆盖它）。
+/// 反向对照：把 `if !out.blocked` 去掉 → 第二条拒绝的理由会覆盖第一条，本用例红。
+#[test]
+fn 拒绝优先且理由取第一条() {
+    let s = set();
+    let mut o = Outcome::default();
+    s.fold(
+        "PreToolUse",
+        &handler("a"),
+        out(
+            r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"第一条"}}"#,
+            "",
+            Some(0),
+        ),
+        &mut o,
+    );
+    s.fold(
+        "PreToolUse",
+        &handler("b"),
+        out(
+            r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"第二条"}}"#,
+            "",
+            Some(0),
+        ),
+        &mut o,
+    );
+    assert!(o.blocked);
+    assert_eq!(o.reason, "第一条");
+    assert_eq!(o.ran, 0, "ran 由 dispatch 计，fold 不重复计");
+}
+
+/// `ask` / `defer` 不能被当成放行：本仓没有权限询问通道，必须降级为拒绝并点名。
+/// 反向对照：把 `"ask" | "defer"` 那一支改成 `_ => None` → 本用例红（守卫静默失效）。
+#[test]
+fn ask与defer降级为拒绝并点名() {
+    let s = set();
+    for d in ["ask", "defer"] {
+        let mut o = Outcome::default();
+        s.fold(
+            "PreToolUse",
+            &handler("x"),
+            out(
+                &format!(
+                    r#"{{"hookSpecificOutput":{{"permissionDecision":"{d}","permissionDecisionReason":"要确认"}}}}"#
+                ),
+                "",
+                Some(0),
+            ),
+            &mut o,
+        );
+        assert!(o.blocked, "{d} 必须降级为拒绝");
+        assert!(
+            o.reason.contains("没有权限询问通道"),
+            "理由要点名降级: {}",
+            o.reason
+        );
+        assert!(o.reason.contains("要确认"), "原理由要保留: {}", o.reason);
+    }
+}
+
+/// `allow` 不阻塞；`additionalContext` 与 `systemMessage` 都要留下。
+#[test]
+fn allow不阻塞但保留上下文与提示() {
+    let s = set();
+    let mut o = Outcome::default();
+    s.fold(
+        "PreToolUse",
+        &handler("x"),
+        out(
+            r#"{"systemMessage":"提醒","hookSpecificOutput":{"permissionDecision":"allow","additionalContext":"补充事实"}}"#,
+            "",
+            Some(0),
+        ),
+        &mut o,
+    );
+    assert!(!o.blocked);
+    assert_eq!(o.context_text().as_deref(), Some("补充事实"));
+    assert_eq!(o.system_messages, vec!["提醒".to_string()]);
+}
+
+/// 退出码 2 且没有 JSON 结论 → 理由是 stderr（claude 契约）。
+/// 反向对照：把 `else if run.blocked_by_exit()` 那一支删掉 → 本用例红（守卫静默放行）。
+#[test]
+fn 退出码2用stderr作为理由() {
+    let s = set();
+    let mut o = Outcome::default();
+    s.fold(
+        "PreToolUse",
+        &handler("x"),
+        out("", "危险命令", Some(2)),
+        &mut o,
+    );
+    assert!(o.blocked);
+    assert_eq!(o.reason, "危险命令");
+    assert!(
+        o.errors.is_empty(),
+        "退出码 2 是结论，不是执行失败: {:?}",
+        o.errors
+    );
+}
+
+/// 失败缺省**不阻塞**（与 claude 一致），但要留下可观测的错误行。
+/// 反向对照：把 `if r.handler.on_failure_block` 改成无条件阻塞 → 本用例红。
+#[test]
+fn 执行失败缺省不阻塞但必须留痕() {
+    let s = set();
+    let mut o = Outcome::default();
+    let mut run = out("", "", Some(1));
+    run.start_error = Some("启动失败: 找不到命令".into());
+    s.fold("PreToolUse", &handler("no-such"), run, &mut o);
+    assert!(!o.blocked, "缺省不阻塞");
+    assert_eq!(o.errors.len(), 1);
+    assert!(o.errors[0].contains("找不到命令"), "{:?}", o.errors);
+}
+
+/// `onFailure: "block"` → 失败即拒绝（守卫型 hook 的唯一正确形态）。
+#[test]
+fn onFailure_block让失败变成拒绝() {
+    let s = set();
+    let mut h = handler("no-such");
+    h.handler.on_failure_block = true;
+    let mut o = Outcome::default();
+    s.fold("PreToolUse", &h, out("", "", Some(1)), &mut o);
+    assert!(o.blocked);
+    assert!(o.reason.contains("onFailure=block"), "{}", o.reason);
+}
+
+/// 超时同样走失败面（而不是「静默放行」）。
+#[test]
+fn 超时算失败() {
+    let s = set();
+    let mut o = Outcome::default();
+    let mut run = out("", "", None);
+    run.timed_out = true;
+    s.fold("PreToolUse", &handler("slow"), run, &mut o);
+    assert_eq!(o.errors.len(), 1);
+    assert!(o.errors[0].contains("超时"), "{:?}", o.errors);
+}
+
+/// `updatedInput` 取最后一条（后跑的覆盖先跑的）。
+#[test]
+fn updatedInput最后一条胜出() {
+    let s = set();
+    let mut o = Outcome::default();
+    s.fold(
+        "PreToolUse",
+        &handler("a"),
+        out(
+            r#"{"hookSpecificOutput":{"updatedInput":{"file_path":"A"}}}"#,
+            "",
+            Some(0),
+        ),
+        &mut o,
+    );
+    s.fold(
+        "PreToolUse",
+        &handler("b"),
+        out(
+            r#"{"hookSpecificOutput":{"updatedInput":{"file_path":"B"}}}"#,
+            "",
+            Some(0),
+        ),
+        &mut o,
+    );
+    assert_eq!(o.updated_input.unwrap()["file_path"], "B");
+}
+
+/// 纯文本 stdout 只有 `UserPromptSubmit` / `Stop` 才有「上下文」语义（claude 口径）。
+/// 反向对照：把 `matches!(event, "UserPromptSubmit" | "Stop")` 改成 `true` →
+/// 工具事件里的日志文本会进模型上下文，本用例红。
+#[test]
+fn 纯文本上下文只对两个事件生效() {
+    let s = set();
+    let mut o = Outcome::default();
+    s.fold(
+        "PreToolUse",
+        &handler("x"),
+        out("这只是一行日志", "", Some(0)),
+        &mut o,
+    );
+    assert!(o.context_text().is_none(), "工具事件不认纯文本上下文");
+
+    let mut o = Outcome::default();
+    s.fold(
+        "Stop",
+        &handler("x"),
+        out("跑测试之前不许收尾", "", Some(0)),
+        &mut o,
+    );
+    assert_eq!(o.context_text().as_deref(), Some("跑测试之前不许收尾"));
+}
+
+/// JSON 前后带日志行也必须能解析出结论（脚本里 `echo` 一行是常态）。
+/// 反向对照：把「取第一个 `{` 到最后一个 `}`」换成 `from_str(整段)` → 本用例红。
+#[test]
+fn json两侧有日志仍能解析() {
+    let p = parse_stdout("hook running\n{\"decision\":\"block\",\"reason\":\"没跑测试\"}\ndone\n");
+    assert_eq!(p.decision.as_deref(), Some("block"));
+    assert_eq!(p.reason.as_deref(), Some("没跑测试"));
+    // 不是对象 / 坏 JSON → 没有结构化结论（不能 panic，也不能被当 JSON）
+    assert!(parse_stdout("[1,2]").json.is_none());
+    assert!(parse_stdout("{ 坏的 ").json.is_none());
+}
+
+/// 装配：同一条命令在两个落点各写一份只跑一次（去重键 = 事件 + matcher + command）。
+#[test]
+fn 同一命令跨落点去重() {
+    let dir = temp_dir("dedupe");
+    let body = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+        {"type":"command","command":"echo dup"}]}]}}"#;
+    let a = dir.join("a.json");
+    let b = dir.join("b.json");
+    std::fs::write(&a, body).unwrap();
+    std::fs::write(&b, body).unwrap();
+    let s = HookSet::load_from(
+        dir.to_str().unwrap(),
+        vec![(a, "user:claude"), (b, "project:codex")],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(s.describe()["handlers"], 1, "{}", s.describe());
+}
+
+/// `disableAllHooks` 三态折叠：用户层 true 会被项目层 false 推翻，反之亦然。
+/// 反向对照：把 `disable = Some(v)` 改成 `disable = Some(true)`（只记 true）→ 第二段红。
+#[test]
+fn disableAllHooks按层覆盖() {
+    let dir = temp_dir("disable");
+    let user = dir.join("user.json");
+    let project = dir.join("project.json");
+    std::fs::write(
+        &user,
+        r#"{"disableAllHooks":true,"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo u"}]}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project,
+        r#"{"disableAllHooks":false,"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo p"}]}]}}"#,
+    )
+    .unwrap();
+    let s = HookSet::load_from(
+        dir.to_str().unwrap(),
+        vec![
+            (user.clone(), "user:claude"),
+            (project.clone(), "project:claude"),
+        ],
+    );
+    assert!(
+        !s.is_empty(),
+        "项目层 false 必须让钩子重新生效: {}",
+        s.describe()
+    );
+    assert_eq!(s.describe()["enabled"], true);
+
+    let s = HookSet::load_from(
+        dir.to_str().unwrap(),
+        vec![(project, "project:claude"), (user, "user:claude")],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(s.is_empty(), "用户层 true 生效时必须一条都不装配");
+    assert_eq!(s.describe()["enabled"], false);
+}
+
+/// 事件级端到端：真的跑一条命令（`exit 2` 在 bash 与 pwsh 下语义一致）。
+///
+/// 反向对照：把 `HookSet::pre_tool_use` 里的 `dispatch` 改成直接返回
+/// `Outcome::default()` → 本用例红。
+#[tokio::test]
+async fn preToolUse真的跑命令且拒绝生效() {
+    let dir = temp_dir("e2e");
+    let cfg = dir.join("hooks.json");
+    std::fs::write(
+        &cfg,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+            {"type":"command","command":"exit 2","timeout":10}]}]}}"#,
+    )
+    .unwrap();
+    let s = HookSet::load_from(dir.to_str().unwrap(), vec![(cfg, "project:coder")]);
+    // Bash 守卫必须命中本仓的 run_command（别名），而不是只有叫 Bash 的工具才能命中。
+    let o = s
+        .pre_tool_use(
+            "s1",
+            "r1",
+            ToolCall {
+                canonical: "run_command",
+                raw_name: "run_command",
+                call_id: "call1",
+                args: &serde_json::json!({"command":"ls"}),
+            },
+        )
+        .await;
+    // 未命中别名的工具不受影响
+    let untouched = s
+        .pre_tool_use(
+            "s1",
+            "r1",
+            ToolCall {
+                canonical: "finish_task",
+                raw_name: "finish_task",
+                call_id: "call2",
+                args: &serde_json::json!({}),
+            },
+        )
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.blocked, "matcher=Bash 应命中 run_command 并拒绝: {o:?}");
+    assert_eq!(o.ran, 1);
+    assert!(!untouched.blocked);
+    assert_eq!(untouched.ran, 0, "matcher 不命中就一条都不跑");
+}
+
+/// `Stop` 的 matcher 被忽略（claude 口径：该事件不支持 matcher），
+/// 否则写错一个字符就永不触发，而配置看起来是好的。
+#[tokio::test]
+async fn stop事件的matcher被忽略() {
+    let dir = temp_dir("stopmatcher");
+    let cfg = dir.join("hooks.json");
+    std::fs::write(
+        &cfg,
+        r#"{"hooks":{"Stop":[{"matcher":"SomeTool","hooks":[
+            {"type":"command","command":"exit 2","timeout":10}]}]}}"#,
+    )
+    .unwrap();
+    let s = HookSet::load_from(dir.to_str().unwrap(), vec![(cfg, "project:coder")]);
+    let o = s.stop("s1", "r1", "交付正文", false).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.blocked, "Stop 的 matcher 必须被忽略: {o:?}");
+    assert_eq!(o.ran, 1);
+}
+
+/// **claude 脚本的真实兼容面**：一个只会读 stdin JSON、只认 `$CLAUDE_PROJECT_DIR` 的脚本，
+/// 必须拿到 claude 契约里的字段（`tool_input.file_path`、`tool_name` 是别名），并且 `exit 2`
+/// 能真的拦下这次调用。
+///
+/// 为什么不满足于结构相等：payload 是**一次真实子进程**的 stdin，序列化 / 环境注入 /
+/// shell 选择任一环写错，结构断言都还是绿的。
+///
+/// 反向对照：把 `matcher::claude_input` 改成直接返回本仓参数（`path` 而不是 `file_path`）
+/// → 脚本读到 `null`，本用例红；把 `exec::run` 的 `CLAUDE_PROJECT_DIR` 注入删掉 → 环境断言红。
+#[tokio::test]
+async fn claude脚本能读到file_path与CLAUDE_PROJECT_DIR() {
+    let dir = temp_dir("compat");
+    let cwd = dir.join("proj");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let dump = dir.join("dump.json");
+    let envdump = dir.join("env.txt");
+    let sh = super::hook_shell();
+    // 只做两件事：把 stdin 原样落盘、把项目根环境变量落盘。两种 shell 各写一份，
+    // 判据（脚本能看到什么）完全相同。
+    let command = if sh.is_powershell {
+        format!(
+            "[Console]::In.ReadToEnd() | Set-Content -NoNewline '{}'; \
+             $env:CLAUDE_PROJECT_DIR | Set-Content -NoNewline '{}'; exit 2",
+            dump.display(),
+            envdump.display()
+        )
+    } else {
+        format!(
+            "cat > '{}'; printf '%s' \"$CLAUDE_PROJECT_DIR\" > '{}'; exit 2",
+            dump.to_string_lossy().replace('\\', "/"),
+            envdump.to_string_lossy().replace('\\', "/")
+        )
+    };
+    let cfg = dir.join("settings.json");
+    std::fs::write(
+        &cfg,
+        serde_json::json!({"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[
+            {"type":"command","command":command,"timeout":30}]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let s = HookSet::load_from(cwd.to_str().unwrap(), vec![(cfg, "project:coder")]);
+    let target = cwd.join("src").join("a.rs");
+    let o = s
+        .pre_tool_use(
+            "s1",
+            "r1",
+            ToolCall {
+                canonical: "write_file",
+                raw_name: "write_file",
+                call_id: "call9",
+                args: &serde_json::json!({"path": target.to_string_lossy(), "content": "x"}),
+            },
+        )
+        .await;
+    let dumped = std::fs::read_to_string(&dump).unwrap_or_default();
+    let env_seen = std::fs::read_to_string(&envdump).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(o.blocked, "exit 2 必须拦下这次调用: {o:?}");
+    assert_eq!(o.ran, 1, "脚本必须真的跑过一次");
+    let v: serde_json::Value = serde_json::from_str(&dumped)
+        .unwrap_or_else(|e| panic!("脚本读到的 stdin 不是 JSON（{e}）：{dumped}"));
+    assert_eq!(v["hook_event_name"], "PreToolUse");
+    assert_eq!(v["tool_name"], "Write", "claude 侧看到的必须是别名");
+    assert_eq!(v["coder"]["tool_name"], "write_file", "本仓规范名仍要可见");
+    let fp = v["tool_input"]["file_path"].as_str().unwrap_or_default();
+    assert!(
+        fp.ends_with("a.rs"),
+        "脚本必须能按 claude 口径读到 file_path：{dumped}"
+    );
+    assert!(
+        !fp.contains('/'),
+        "Windows 上必须给反斜杠绝对路径（claude 脚本会拿它做字符串比较）：{fp}"
+    );
+    assert_eq!(
+        env_seen.trim(),
+        cwd.to_string_lossy(),
+        "CLAUDE_PROJECT_DIR 必须是工作区根"
+    );
+}

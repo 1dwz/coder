@@ -42,6 +42,9 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio"] }
 tower = { version = "0.5", features = ["util"] }
 minijinja = "2"
+# hook 的 `matcher` 按 claude 口径就是正则（`Edit.*` / `^Edit$` / `mcp__.*__write.*`）。
+# 手写一个「差不多的匹配器」会让用户现成的 matcher 静默不命中，而配置看起来完全正确。
+regex = "1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

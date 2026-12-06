@@ -8,6 +8,23 @@
 
 ## 未发布
 
+- **新增：生命周期钩子（hooks），直接用你已有的 claude / codex 脚本**。把已有的
+  `.claude/settings.json` / `.codex/hooks.json` 原样搬过来就能跑——配置形状、stdin JSON、
+  stdout 结论、`0`/`2` 退出码语义都与 claude 一致。四个时机：
+  - `UserPromptSubmit`（请求发出前：可拒绝本轮、可追加上下文）、
+  - `PreToolUse`（工具执行前：可拒绝、可 `updatedInput` 改参数、可追加上下文）、
+  - `PostToolUse` / `PostToolUseFailure`（工具结果之后：反馈拼进结果，不可撤销）、
+  - `Stop`（本轮即将收尾：拒绝 = 「还不能停」，理由作为下一条消息继续本轮，最多 8 次）。
+  - 工具名按 claude 写法认（`Bash` = `run_command` / `run_background`、`Write` = `write_file`、
+    `Edit` = `edit_file`、`Read` = `read_file`、`Grep` = `search_code` …），`tool_input` 给
+    `file_path` 与 `offset`/`limit`，`updatedInput` 按反方向换回本仓参数。
+  - 配置**每个任务读一次**（改完下一任务生效）；`disableAllHooks` 与 `CODER_DISABLE_HOOKS=1`
+    可整层关；单条超时、单事件 60 秒总预算、输出 64 KiB 全部有界。
+  - **明确不支持**：`SessionStart` / `PreCompact` / `Notification` / `Subagent*` 等事件与
+    `http` / `mcp_tool` / `prompt` / `agent` 型 handler——配了会被跳过并点名；
+    `transcript_path` 恒为空串（对话在 SQLite，没有 JSONL 转写）。核对入口
+    `GET /api/hooks?cwd=…`，配置写法见 `CONFIGURATION.md` §3。
+
 - **移除：宿主自带规则层（11 份 `coder-*.md`）整层删除**。以前它随二进制内嵌、启动时释放到
   `<数据目录>/rules/`，8 份 `alwaysApply` 每轮整段注入约 27 KB。现在：
   - 行为条款并入内置默认身份正文（`prompt_builtin/Default.md`）；

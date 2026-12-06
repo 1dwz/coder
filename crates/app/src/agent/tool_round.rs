@@ -24,6 +24,7 @@ pub(super) async fn execute_tool_round(
     sink: &RunSink,
     calls: &[crate::llm::ToolCall],
     vision: bool,
+    hooks: &crate::hooks::HookSet,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
@@ -131,7 +132,7 @@ pub(super) async fn execute_tool_round(
             break;
         }
         let tool_name = call.function.name.clone();
-        let args = prepared_args[i].clone();
+        let mut args = prepared_args[i].clone();
         // 规范名只算一次：下面的「是不是提问工具」「是不是写类文件工具」都判它。
         // 各算一次会在容错规则变化时出现「一处认出来、另一处没认出来」。
         let canonical_name = canonical_tool_name(&tool_name);
@@ -149,6 +150,57 @@ pub(super) async fn execute_tool_round(
             );
             results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
             continue;
+        }
+        // **PreToolUse hook**（claude / codex 兼容）：模型已经决定要调什么，此刻就是
+        // 「动手之前」——它是唯一能拦住一次调用的时机。
+        //
+        // 三个出口逐一接线（缺一条就等于少一半语义）：
+        // - 拒绝 → 该调用不执行，把理由作为工具结果回给模型（模型据此改道）；
+        // - `updatedInput` → **实际执行用的是 hook 改过的参数**，而块里展示的仍是模型的原始请求
+        //   （用户要能看见「模型想做什么」，也要能看见「hook 改成了什么」，两者都要留痕）；
+        // - `additionalContext` → 拼进本次工具结果，模型下一轮就能看到。
+        let mut hook_notes: Vec<String> = Vec::new();
+        if !hooks.is_empty() {
+            let decision = hooks
+                .pre_tool_use(
+                    session_id,
+                    sink.run_id(),
+                    crate::hooks::ToolCall {
+                        canonical: &canonical_name,
+                        raw_name: &tool_name,
+                        call_id: &call.id,
+                        args: &args,
+                    },
+                )
+                .await;
+            if let Some(text) = decision.context_text() {
+                hook_notes.push(text);
+            }
+            for msg in &decision.system_messages {
+                tracing::info!(run = %sink.run_id(), "hook 提示: {msg}");
+            }
+            if decision.blocked {
+                tracing::info!(
+                    run = %sink.run_id(),
+                    tool = %tool_name,
+                    "PreToolUse hook 拒绝执行: {}",
+                    decision.reason
+                );
+                results[i] = Some(serde_json::json!({
+                    "ok": false,
+                    "error": format!("hook 拒绝执行 {canonical_name}：{}", decision.reason),
+                }));
+                continue;
+            }
+            if let Some(updated) = decision.updated_input {
+                tracing::info!(
+                    run = %sink.run_id(),
+                    tool = %tool_name,
+                    "PreToolUse hook 改写了参数（执行用新参数，卡片仍显示模型的原始请求）"
+                );
+                args = updated;
+                prepared_args[i] = args.clone();
+            }
         }
         // 内置工具名容错匹配（模型常仿照命名幻觉出 use-skill 等），
         // use_skill 为内置工具（读取技能文档），其余走内置工具集分发
@@ -215,6 +267,9 @@ pub(super) async fn execute_tool_round(
         // 也是唯一能一次覆盖两者的位置。快照只在受统计的工具上拍，其余工具零开销。
         let file_snapshot = crate::file_edits::is_tracked(&canonical_name)
             .then(|| crate::file_edits::snapshot(std::path::Path::new(cwd), &args));
+        // PostToolUse 要把「模型/ hook 最终交给工具的那份参数」原样带给用户脚本；而 `args`
+        // 马上会被移进执行体，因此在移动之前留一份。没有 hook 时不留（零开销）。
+        let hook_args = (!hooks.is_empty()).then(|| args.clone());
         let result = tokio::select! {
             biased;
             _ = sink.cancelled_changed() => {
@@ -346,6 +401,47 @@ pub(super) async fn execute_tool_round(
             exec_command.as_deref(),
             &outcome,
         );
+        // **PostToolUse / PostToolUseFailure hook**：工具已经发生，这里只能反馈、不能撤销
+        // （与 claude 语义一致）。反馈有两条路，都拼进工具结果——模型看到的就是结论本身：
+        // - `decision: block` / 退出码 2 → 把它的理由当作「指出问题」；
+        // - `additionalContext` → 当作补充事实。
+        let outcome = if hooks.is_empty() {
+            outcome
+        } else {
+            let decision = hooks
+                .post_tool_use(
+                    session_id,
+                    sink.run_id(),
+                    crate::hooks::ToolCall {
+                        canonical: &canonical_name,
+                        raw_name: &tool_name,
+                        call_id: &call.id,
+                        args: hook_args.as_ref().unwrap_or(&serde_json::Value::Null),
+                    },
+                    &outcome,
+                )
+                .await;
+            if let Some(text) = decision.context_text() {
+                hook_notes.push(text);
+            }
+            for msg in &decision.system_messages {
+                tracing::info!(run = %sink.run_id(), "hook 提示: {msg}");
+            }
+            if decision.blocked {
+                tracing::info!(
+                    run = %sink.run_id(),
+                    tool = %tool_name,
+                    "hook 对本条工具结果有反馈: {}",
+                    decision.reason
+                );
+                hook_notes.push(format!("hook 反馈：{}", decision.reason));
+            }
+            if hook_notes.is_empty() {
+                outcome
+            } else {
+                annotate_tool_result(outcome, &hook_notes.join("\n"))
+            }
+        };
         results[i] = Some(outcome);
     }
     if !persist_tool_results(
@@ -366,6 +462,49 @@ pub(super) async fn execute_tool_round(
         }
     }
     true
+}
+
+/// 把 hook 的反馈拼进工具结果（**不改变成败**）。
+///
+/// 成败只由工具自己决定：hook 的反馈是「附加事实」，把它写成 `ok: false` 会让
+/// 「命令跑成功了、但 hook 有话要说」被记成失败，进而击穿 `finish_task` 的验证门禁
+/// （那一步要求「有成功的执行类调用」）。
+///
+/// 落点按结果形状选，三个分支都保留原文：
+/// - 字符串结果 → 追加到末尾；
+/// - `ok: false` → 追加到 `error`（模型与用户都读这个字段）；
+/// - 其余对象 → 追加到 `output`；两者都没有就放一个 `hook_feedback` 键。
+fn annotate_tool_result(result: serde_json::Value, note: &str) -> serde_json::Value {
+    match result {
+        serde_json::Value::String(s) => serde_json::Value::String(format!("{s}\n\n{note}")),
+        serde_json::Value::Object(mut m) => {
+            let failed = m.get("ok").and_then(|v| v.as_bool()) == Some(false);
+            let key = if failed {
+                "error"
+            } else if m.contains_key("output") || m.contains_key("content") {
+                if m.contains_key("content") {
+                    "content"
+                } else {
+                    "output"
+                }
+            } else {
+                "hook_feedback"
+            };
+            let prev = m
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let joined = if prev.is_empty() {
+                note.to_string()
+            } else {
+                format!("{prev}\n\n{note}")
+            };
+            m.insert(key.to_string(), serde_json::Value::String(joined));
+            serde_json::Value::Object(m)
+        }
+        other => other,
+    }
 }
 
 /// `finish_task` **成功路径**的收尾：解析 → 装配权威「改动」块 → 结束通知。

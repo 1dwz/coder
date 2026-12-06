@@ -28,7 +28,8 @@ mod tool_registry;
 mod files;
 
 // 子模块：本模块只留子模块声明、`Assets` 与路由装配。
-// `table.rs` 是唯一装配点（68 条 .route( 声明按路径顺序排下来）。
+// `table.rs` 是唯一装配点（条数写在它的头注释里，门禁 `routeCoverage` 拿它核对——
+// 这里不再抄一份数字：抄一份就会漂，实测这里曾写 68 而表里已是 70）。
 // handler 段用 `pub(in crate::routes) use self::x::*`：兄弟模块之间只能经父模块的
 // **已提级绑定**互相看到（私有绑定对后代可见、对兄弟不可见——P4 的结论）。
 mod agents;
@@ -38,6 +39,8 @@ mod chat;
 /// 会话目标（`/goal`）：读、命令、清除。
 mod goal;
 mod health;
+/// hook 层观测（`GET /api/hooks`）：实际装配到了哪些用户脚本，以及哪些配了没生效。
+mod hooks;
 /// 定时任务（`/api/schedules`）：列表 / 新建 / 改 / 删 / 立即运行。
 mod schedules;
 mod sessions;

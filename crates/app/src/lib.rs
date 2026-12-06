@@ -36,6 +36,8 @@ mod glob;
 mod goal;
 
 mod health;
+/// 生命周期 hook（claude / codex 兼容）：工具调用前后、提示词、收尾时跑用户脚本。
+mod hooks;
 mod hot_reload;
 /// HTTP 响应构造与错误出口（与路由表无关）：`auth` 与 `routes` 共用，避免两者成环。
 mod http_respond;

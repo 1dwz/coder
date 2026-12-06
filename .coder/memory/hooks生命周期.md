@@ -1,0 +1,54 @@
+---
+name: hooks 生命周期钩子
+description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在本仓不生效、`PreToolUse` 没拦住命令、`GET /api/hooks` 里全是 unsupported）时读——四个事件怎么接进主循环、工具名与参数的双向翻译口径、五种「配了却没生效」的原因
+---
+# hooks 生命周期钩子
+
+**适用**：任何「用户的 hook 配置在本仓没反应」「拦了却没拦」「Stop hook 让任务一直转」的判断。
+权威说明 `docs/DESIGN-hooks.md`（现状描述），配置写法 `docs/CONFIGURATION.md` §3。
+代码在 `crates/app/src/hooks/`（`mod` / `config` / `matcher` / `exec` / `tests`）。
+
+## 判据归属（改任何一处前先认这四条）
+
+| 判据 | 唯一实现 |
+| --- | --- |
+| 多个 handler → 一个结论（拒绝优先、`ask` 降级、`updatedInput` 末条胜出） | `hooks::fold` |
+| 工具名与参数的**双向**翻译 | `hooks::matcher` |
+| 子进程构造（超时 / 整树 kill / 输出上限 / 注入 `CLAUDE_PROJECT_DIR`） | `hooks::exec::run`，进程构造复用 `tools::exec::build_process` |
+| 配置解析与六个落点 | `hooks::config::candidates` / `load_file` |
+
+`matcher::names_for` 是「本仓名 + claude 别名」的唯一来源：`pre_tool_use` 只用它一次，
+再算一次就会让「拦这个工具」的判据在匹配与派发两处漂移。
+
+## 五个真实踩过的坑
+
+1. **`list_dir` 故意不映射 `Glob`**。claude 的 `Glob` 是按 pattern 找文件，`list_dir` 是列目录；
+   强行别名会让「拦 Glob 的 hook」拦到目录列举上——比不拦更糟。
+2. **`ask` / `defer` 按拒绝处理**。本仓没有权限询问通道，静默放行会让守卫型 hook 以为自己拦住了
+   （假绿）；理由里点名降级原因，用户才看得出是什么没生效。
+3. **失败缺省不阻塞、`onFailure:"block"` 才拦**。脚本路径写错 → 命令根本没跑 → 若判成「放行」，
+   就是一条永远开门但看起来在守的门。文档要求守卫型 hook 显式打开它。
+4. **`Stop` 续跑必须封顶 8 次**（`MAX_STOP_CONTINUATIONS`）。本仓**不设轮次上限**，一条条件永不满足的
+   Stop hook 能让一次任务永不结束——这是钩子唯一能击穿「无轮次上限」的入口。
+5. **行范围换算两个方向必须成对**：`start_line`/`end_line`（1 起双端包含）↔ `offset`/`limit`（0 起 + 行数），
+   反方向是 `end_line = offset + limit`（写成 `limit + 1` 会少一行，实测红过一次）。只译一个方向会让
+   `updatedInput` 缺 `path` 而让工具报错。
+
+## 「配了却没生效」的排查顺序
+
+1. `curl "http://127.0.0.1:7610/api/hooks?cwd=<工作区>"` —— 先看装配读数，不要猜。
+2. 事件名拼错 / 用了本仓不支持的事件（`SessionStart` / `PreCompact` / `Notification` / `Subagent*` /
+   `PermissionRequest`）→ 进 `unsupported`，**跳过不报错是设计**。
+3. `type` 不是 `command`（`http` / `mcp_tool` / `prompt` / `agent`）→ 同样进 `unsupported`。
+4. 某层写了 `disableAllHooks: true`，或进程有 `CODER_DISABLE_HOOKS=1` → 整层关掉。
+5. 工作区级配置按**会话 cwd** 解析（与规则 / 记忆同口径），不是宿主启动目录；
+   改完配置**要等下一个任务**——`HookSet` 每个 run 读一次，没有热重载。
+
+## 已知缺口（都写在 `/api/hooks` 与模块文档里，不是忘了）
+
+- `async: true` 的 handler 只起进程、不读答案（与 claude 语义一致），输出丢弃；
+- `transcript_path` 恒为空串：对话在 SQLite，没有 claude 的 JSONL 转写；
+- `shell` 字段被忽略：固定 POSIX shell 优先（本机有非 WSL 的 `bash` 时），否则用探测到的 shell；
+- `matcher` 之外的权限规则语法（`Bash(rm *)` 那类 `if` 条件）不解析——本仓权限模型只有
+  「工作区是否可写」一维；
+- 设置页没有 hooks 面板（`GET /api/hooks` 在 `routeCoverage` 的白名单里，理由写在那一行）。

@@ -12,6 +12,7 @@
 | --- | --- |
 | 1 | LLM 配置（模型来源、用途绑定 §1.1.1、思考等级 §1.1.2、模型编辑界面与目录自动填充 §1.1.3、mock、系统提示词 §1.4、监听地址与局域网鉴权 §1.5） |
 | 2 | 上下文压缩（§2.1–2.4，含手动压缩 §2.4）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、单系统提示词（§2.9）、会话与工作区命名（§2.11）、提示音与未读徽标（§2.12；桌面通知已移除）、**运行中插入与排队（§2.13）**、**输入区图片 / `/` 补全 / 会话删除（§2.14）**、**持久目标 `/goal`（§2.15）**、**定时任务（§2.16）** |
+| 3 | **生命周期钩子（Hooks）**：直接用 claude / codex 的 hook 脚本（`PreToolUse` 等四个事件、落点、`GET /api/hooks`） |
 | 5 | 规则系统（Rules，含注入强度与目录清单口径 §5.4）、命令（§5.5）、记忆库（§5.6） |
 | 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4） |
 | 7 | MCP 与工具插件（外部工具） |
@@ -19,7 +20,7 @@
 | 9 | 构建说明 |
 | 10 | 常用故障排查 |
 
-> 编号有缺口（§2.8、§3、§4 没有对应小节）：它们的 §号保留为**空号**，**不要为了连续而重编号**
+> 编号有缺口（§2.8、§4 没有对应小节）：它们的 §号保留为**空号**，**不要为了连续而重编号**
 > —— `.coder/memory/`、`AGENTS.md` 与源码注释都以字面 §号交叉引用本节（例如 §1.5 被
 > `frontend/gates/uiCopy.test.mjs` 与 `routes/mod.rs` 的注释引用）。新增小节请**补一个未被占用的新号**
 > 并登记上面的导航表。
@@ -1576,6 +1577,111 @@ curl -s -X POST http://127.0.0.1:7610/api/schedules \
 
 ---
 
+## 3. 生命周期钩子（Hooks）：直接用你已有的 claude / codex 脚本
+
+判定「要不要做一件事」的时机不止「模型说了什么」，还有**宿主自己的四个时机**：收到提示词、
+每次工具调用之前 / 之后、本轮收尾。钩子让你在这些时机跑自己的脚本，并按脚本的回答改变宿主行为。
+
+**设计判据与全部边界见 [`DESIGN-hooks.md`](./DESIGN-hooks.md)（现状描述）。本节只写怎么配。**
+
+### 3.1 落点：不用改一个字就能用你现有的配置
+
+| 落点 | 层 |
+| --- | --- |
+| `<用户主目录>/.claude/settings.json` | 本机（claude 用户层） |
+| `<用户主目录>/.codex/hooks.json` | 本机（codex 用户层） |
+| `<数据目录>/hooks.json` | 本机（coder 用户层） |
+| `<工作区>/.claude/settings.json` | 本工作区 |
+| `<工作区>/.claude/settings.local.json` | 本工作区（不进版本库的那份） |
+| `<工作区>/.codex/hooks.json` | 本工作区 |
+| `<工作区>/.coder/hooks.json` | 本工作区 |
+
+四处**同一个形状**（claude 与 codex 的 hooks 语法一致），各层钩子都跑，同一条命令在多份
+文件里重复出现只跑一次：
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "jq -r '.tool_input.command' | grep -q 'rm -rf' && exit 2 || exit 0" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "npm test --silent", "timeout": 120, "onFailure": "block" } ] }
+    ]
+  }
+}
+```
+
+### 3.2 四个事件在本仓的含义
+
+| 事件 | 时机 | 能做什么 |
+| --- | --- | --- |
+| `UserPromptSubmit` | 提示词已入库、请求还没发出 | 拒绝（本轮不跑模型）、追加上下文 |
+| `PreToolUse` | 工具执行之前 | 拒绝（该调用不执行，理由回给模型）、`updatedInput` 改参数、追加上下文 |
+| `PostToolUse` / `PostToolUseFailure` | 工具结果出来之后 | 反馈（拼进工具结果），不能撤销 |
+| `Stop` | 本轮即将收尾 | 拒绝 = 「现在还不能停」，理由作为下一条消息继续本轮（最多 8 次） |
+
+其余 claude 事件（`SessionStart` / `PreCompact` / `Notification` / `SubagentStop` …）本仓没有
+对应时机，配了会被跳过并点名（见 §3.5）。
+
+### 3.3 脚本怎么拿到上下文、怎么回答
+
+stdin 是 JSON，公共字段与 claude 一致：`session_id`、`cwd`、`hook_event_name`、`permission_mode`、
+`tool_name`、`tool_input`、`tool_use_id`、`tool_response`（工具事件）、`prompt`（提示词事件）、
+`stop_hook_active` 与 `last_assistant_message`（`Stop`）。另有一个 `coder` 子对象给出本仓的
+真实标识：`run_id`、`call_id`，以及 `tool_name` 的本仓规范名与 `tool_raw_name`（顶层
+`tool_name` 是 claude 视角的名字，见 §3.4）。
+
+**`transcript_path` 恒为空串**：本仓的对话在 SQLite 里，没有 claude 那种 JSONL 转写文件。
+依赖它读历史的钩子拿不到内容——这里选择给空值而不是编一个路径（编出来会让脚本以为
+「文件是空的」而不是「我拿不到」）。环境变量 `CLAUDE_PROJECT_DIR` 是工作区根。
+
+回答有两条路，**选一条**：
+
+- **退出码**：`0` 放行、`2` 阻塞（阻塞理由取 stderr）、其它算非阻塞错误（不拦，但要留痕）；
+- **stdout JSON**（`exit 0`）：`{"decision":"block","reason":"…"}`、
+  `{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"…"}}`、
+  `{"hookSpecificOutput":{"additionalContext":"…"}}`、
+  `{"hookSpecificOutput":{"updatedInput":{…}}}`、`{"systemMessage":"…"}`、`{"continue":false}`。
+
+`permissionDecision` 只认 `allow` / `deny`：`ask` 与 `defer`（要求人工确认）在本仓**按拒绝处理**
+并在理由里点名——这里没有权限询问通道，静默放行会让守卫型 hook 以为自己拦住了。
+
+守卫型 hook 建议加 `"onFailure": "block"`：脚本路径写错、超时、非 0/2 退出码时**按拒绝处理**，
+而不是「命令没跑成 → 放行」。缺省是放行（与 claude 一致）。
+
+### 3.4 工具名与参数：按 claude 写就行
+
+`matcher` 与本仓工具名互认：`Bash`（= `run_command` / `run_background`）、`Write`（= `write_file`）、
+`Edit`（= `edit_file`）、`Read`（= `read_file`）、`Grep`（= `search_code`）、`TodoWrite`、
+`AskUserQuestion`、`Skill`。MCP 工具两边同名（`mcp__server__tool`）。
+
+`tool_input` 按 claude 的形状给：文件类工具用 `file_path`（绝对路径），读文件的行范围是
+`offset` / `limit`。`updatedInput` 里写 `file_path` 也会被正确换回本仓的参数。
+
+`matcher` 支持 `*`、`A|B`、`A,B` 与正则（`Edit.*`、`^Edit$`、`mcp__.*__write.*`），大小写敏感；
+含正则元字符按正则解释，否则按精确名比较。
+
+### 3.5 核对：现在到底装了哪些钩子
+
+```bash
+curl "http://127.0.0.1:7610/api/hooks?cwd=D:/your/workspace"
+```
+
+返回每个事件实际装配到的条目（命令、来源文件、层、超时、`async`、`onFailure`），以及
+**配了但没生效的项**：JSON 坏掉的文件、本仓不支持的事件与 handler 类型、`disableAllHooks`
+关掉的整层。这一条是排障入口——钩子的失败形态几乎全是静默的。
+
+### 3.6 开关与有界性
+
+- 整层关闭：任一配置文件写 `"disableAllHooks": true`（更具体的层写 `false` 可推翻），
+  或进程环境变量 `CODER_DISABLE_HOOKS=1`。
+- 单条超时缺省 `UserPromptSubmit` 30 秒、其余 600 秒，上限 600 秒；一个事件的总预算 60 秒，
+  用尽后其余钩子不执行并留痕。`async: true` 的钩子只起进程、不读答案。
+- 配置**每个任务读一次**：改完钩子配置，下一个任务生效（正在跑的任务仍用旧的）。
+- 钩子命令跑在 **POSIX shell**（本机有非 WSL 的 `bash` 时）或本仓探测到的 shell ——
+  claude / codex 的钩子脚本基本都是 POSIX 写法。`shell` 字段被忽略。
+
 ## 5. 规则系统（Rules）
 
 工作区规则自动载入并注入系统提示词，**每次运行时即时读取**，文件改动自动反映到下一轮。
@@ -2146,6 +2252,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 | `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/` 均在此） |
 | `CODER_TOOL_OUTPUT_DIR` | `<系统临时目录>/coder-tool-output` | 工具结果全文的落盘目录。**仅供测试隔离**：`cargo test` 并行时回收用例需要一个「只有自己文件」的目录，否则会互相删掉对方的落盘文件。生产环境不需要设置 |
 | `CODER_NODE` | `node`（按 `PATH` 解析） | `ahk_diagnostics` 与「写完 `.ahk` 自动诊断」用的 Node 可执行文件。**只在 Node 不在 `PATH` 上时才需要设置**（nvm / 非标准安装路径）；只写可执行文件路径，不带参数 |
+| `CODER_DISABLE_HOOKS` | 未设置 | 置 `1` 时**整层关闭生命周期钩子**（等价于所有配置文件写 `disableAllHooks: true`）。用于「怀疑是某个 hook 脚本在捣乱」时二分——排查期间不必删用户自己的配置 |
 
 代码里读的其余环境变量是**平台约定**而非本仓配置（`APPDATA` / `USERPROFILE` / `HOME` / `XDG_DATA_HOME`）
 与进程继承的 `PATH` / `COMSPEC`，不属于本节。

@@ -42,6 +42,13 @@ async fn run_exec_inner(
         }
     };
     let cwd = session.cwd.clone();
+    // **hook 层**：本 run 读一次盘（claude `.claude/settings.json` / codex `.codex/hooks.json`
+    // / coder `.coder/hooks.json` + 数据目录，形状同一个）。没有配置时 `is_empty()` 让后面
+    // 每一处接线都退化成一次布尔判断，零开销。
+    //
+    // 读一次而不是每轮：hook 配置是**工作区级事实**，改它属于「下个任务生效」那一档
+    // （与规则 / 记忆 / 命令同一口径）。真要跑长任务中途改 hook，重开一次任务即可。
+    let hooks = crate::hooks::HookSet::load(&cwd);
     // 「一次请求」的起点（Qoder \`writtenAt\`）：每次进入本函数（含 Stop 判定 deny 之后的
     // 续跑轮）重新起算。目标计时在 \`goal::manager::account_wall_clock\` 里累进库列。
     let (_turn_seq, mut turn_written_at) = state.goal.begin_turn(session_id);
@@ -178,6 +185,38 @@ async fn run_exec_inner(
             m.content = Some(augment_user_content(&skill_scope, &cwd, user_content));
         }
     }
+    // **UserPromptSubmit hook**：在真正发出请求之前问一次用户脚本——这是提示词的最后一站，
+    // 与 claude 的语义一致（可以拒绝，也可以补充上下文）。
+    //
+    // 拒绝时本轮**不产生任何模型调用**：直接以 error 收尾并把理由说给用户，
+    // 而不是先跑一轮再回头说「刚才那轮不该跑」。
+    if !hooks.is_empty() {
+        let decision = hooks
+            .user_prompt_submit(session_id, sink.run_id(), user_content)
+            .await;
+        for msg in &decision.system_messages {
+            tracing::info!(run = %sink.run_id(), "hook 提示: {msg}");
+        }
+        if decision.blocked {
+            let msg = format!("本次提示词被 hook 拒绝：{}", decision.reason);
+            tracing::info!(run = %sink.run_id(), "{msg}");
+            let _ = sink.emit(&ChatEvent::error(msg));
+            return None;
+        }
+        if let Some(text) = decision.context_text() {
+            // 追加上下文只进**本次请求**、不落库：它是 hook 对「这一轮」的判断，
+            // 刷新后不该作为「用户说过的话」重放（与 goal_steer / 续写提示同一口径）。
+            if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
+                let base = m.content.clone().unwrap_or_default();
+                m.content = Some(format!("{base}\n\n[hook 追加上下文]\n{text}"));
+            }
+            tracing::info!(
+                run = %sink.run_id(),
+                chars = text.chars().count(),
+                "UserPromptSubmit hook 已追加上下文"
+            );
+        }
+    }
 
     let compaction_cfg = CompactionConfig::default();
     // 自动压缩被关闭时，保留旧行为：按上下文窗口硬裁剪一次（context_window=0 表示不限制）。
@@ -245,6 +284,9 @@ async fn run_exec_inner(
     // 模型只吐正文、未调用 finish_task 就停下来：追问一次，要求它继续干活或显式结束。
     // 整轮限一次，防止模型反复拒绝 finish 时与宿主互相空转。
     let mut finish_nudge_retried = false;
+    // Stop hook 的连续续跑次数（claude 口径 8 次封顶）。计数跨轮累计、由本 run 独有：
+    // 没有它，一条「条件永不满足」的 Stop hook 会让任务永远不结束——而本仓不设轮次上限。
+    let mut stop_hook_continues: u32 = 0;
 
     // 「收尾边界」上仍有**未注入**的补入输入时，先注入再继续本轮，不结束任务。
     //
@@ -276,6 +318,46 @@ async fn run_exec_inner(
                 continue;
             }
         };
+    }
+
+    // Stop hook（**外部脚本**）：本轮即将收尾时问一次用户配置的 hook。
+    //
+    // 拒绝 = 「现在还不能收尾」，把理由作为下一条 user 消息**继续本轮**——与 `/goal` 的
+    // Stop 判定同一处置（那边是内部目标，这边是用户脚本）。区别只有一处：这里必须先看
+    // 是否有计数余量（[`crate::hooks::MAX_STOP_CONTINUATIONS`]），否则用户脚本写错条件
+    // 就让任务永不结束，而界面上只是「一直在跑」。
+    //
+    // 位置在 `stop_check!()` **之前**：外部脚本与内部目标都可能要求继续，两者的顺序不影响
+    // 正确性（任一拒绝就继续），但「先问用户脚本」更符合直觉——用户配置的优先级高于内置目标。
+    macro_rules! stop_hooks {
+        ($last:expr) => {{
+            if !hooks.is_empty() && stop_hook_continues < crate::hooks::MAX_STOP_CONTINUATIONS {
+                let decision = hooks
+                    .stop(session_id, sink.run_id(), $last, stop_hook_continues > 0)
+                    .await;
+                for msg in &decision.system_messages {
+                    tracing::info!(run = %sink.run_id(), "hook 提示: {msg}");
+                }
+                if decision.blocked {
+                    stop_hook_continues += 1;
+                    let reason = decision.reason.clone();
+                    tracing::info!(
+                        run = %sink.run_id(),
+                        count = stop_hook_continues,
+                        max = crate::hooks::MAX_STOP_CONTINUATIONS,
+                        "Stop hook 拒绝收尾，注入理由继续本轮: {reason}"
+                    );
+                    // 宿主文本、不落库：它是 hook 对**这一轮**的指令，刷新后不该作为
+                    // 「用户说过的话」回放（与 goal_steer / 续写提示同一口径）。
+                    messages.push(ChatMessage::text(
+                        "user",
+                        format!("[Stop hook] 现在还不能收尾：{reason}"),
+                    ));
+                    msg_ids.push(None);
+                    continue;
+                }
+            }
+        }};
     }
 
     // Stop 判定（Qoder \`goal-loop-stop\`）：本请求即将以 finish_task / 正文收尾，先问一次目标。
@@ -658,6 +740,7 @@ async fn run_exec_inner(
                     sink,
                     calls,
                     cfg.vision,
+                    &hooks,
                     &mut messages,
                     &mut msg_ids,
                 )
@@ -699,6 +782,7 @@ async fn run_exec_inner(
                         }
                         text = format!("{earlier}{text}");
                     }
+                    stop_hooks!(&text);
                     stop_check!();
                     return Some(text);
                 }
@@ -896,6 +980,7 @@ async fn run_exec_inner(
             run = %sink.run_id(),
             "追问后模型仍以正文收尾（未调用 finish_task），按完成结束任务"
         );
+        stop_hooks!(&text);
         stop_check!();
         return Some(text);
     }

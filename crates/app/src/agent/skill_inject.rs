@@ -180,6 +180,9 @@ pub(crate) async fn inject_triggered_skills(
             sink,
             std::slice::from_ref(&call),
             vision,
+            // 宿主补的这一对调用与模型自己发的走**同一条**执行路径，因此也过同一批 hook：
+            // 否则「文件一被读就触发的技能」能绕过 PreToolUse 守卫。
+            &crate::hooks::HookSet::load(cwd),
             messages,
             msg_ids,
         )

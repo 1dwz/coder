@@ -1,0 +1,113 @@
+# 生命周期钩子（claude / codex 兼容）
+
+**时效定位**：**现状描述**（2026-12-07 落地）。外部契约取证于 2026-12-06 的
+claude hooks 官方参考（`code.claude.com/docs/en/hooks`）与 codex 的 hooks 说明；
+本仓侧的判据以代码为准（`crates/app/src/hooks/`，按符号名寻址，不引行号）。
+
+## 1. 要解决的问题
+
+用户已经在用 claude code / codex，手里有一批 hook 脚本：拦 `rm -rf` 的
+`PreToolUse`、写完文件自动格式化的 `PostToolUse`、收尾时「测试不过不许停」的 `Stop`。
+换到本仓，这些东西**不该重写一遍**。判据因此不是「我们自己发明一套 hook 机制」，而是
+「**把它们的配置与脚本原样吃下来**」。
+
+于是：
+
+- 配置形状与落点按 claude / codex 原样（`.claude/settings.json`、`.claude/settings.local.json`、
+  `.codex/hooks.json`，另加本仓自己的 `.coder/hooks.json` 与 `<数据目录>/hooks.json`）；
+- 输入输出按 claude 的契约（stdin JSON、stdout JSON、`0` / `2` 退出码语义）；
+- 工具名与参数形状**双向翻译**（这是本子系统唯一的「本仓特有」部分）。
+
+## 2. 生命周期与落点
+
+| 事件 | 本仓时机 | 能否改变行为 |
+| --- | --- | --- |
+| `UserPromptSubmit` | `run_exec` 收到任务、历史与上下文装好、**发出第一次请求之前** | 可拒绝（本轮不产生任何模型调用）；可追加上下文（只进本次请求，不落库） |
+| `PreToolUse` | 工具轮里**执行之前**（门禁 `pipeline` 之后） | 可拒绝（该调用不执行，理由作为工具结果回给模型）；可 `updatedInput` 改写参数；可追加上下文 |
+| `PostToolUse` / `PostToolUseFailure` | 工具结果算出来**之后** | 只能反馈（`decision: block` 与 `additionalContext` 都拼进工具结果），不能撤销 |
+| `Stop` | 本轮即将收尾（`finish_task` 成功、或以正文收尾） | 可拒绝 → 把理由作为下一条 user 消息继续本轮（上限 8 次，见 §5） |
+
+其余 claude 事件（`SessionStart` / `PreCompact` / `Notification` / `SubagentStart` /
+`SubagentStop` / `PermissionRequest` …）在本仓没有对应时机，配了会被解析层点名跳过——
+**不静默消失**（`GET /api/hooks` 的 `unsupported` 数组就是这份名单）。
+
+## 3. 一个 hook 怎么被解析与折叠
+
+```
+hooks.<事件>[] = { matcher, hooks: [ { type, command, timeout, async, onFailure } ] }
+```
+
+- `type`：只支持 `command`；`http` / `mcp_tool` / `prompt` / `agent` 跳过并点名。
+- `timeout`：**秒**（claude 口径），缺省 `UserPromptSubmit` 30s、其余 600s，上限 600s。
+- `async`：`true` 时只起进程、不读答案（与 claude 一致：异步 hook 左右不了已发生的事），
+  它的输出被丢弃。
+- `onFailure`：`"block"` 时「起不来 / 超时 / 非 0、2 退出码」按拒绝处理；缺省
+  （`false`）与 claude 一致，算非阻塞错误并留痕。**守卫型 hook 应该显式打开它**，
+  否则脚本路径写错就成了一条永远放行的门。
+
+折叠判据（多条 handler → 一个结论）：
+
+| 输入 | 结论 |
+| --- | --- |
+| 任一 `permissionDecision: "deny"` / `decision: "block"` / 退出码 2 | 拒绝，理由取**第一条**拒绝的 |
+| `permissionDecision: "ask"` / `"defer"` | **按拒绝处理**并点名（本仓没有权限询问通道；静默放行会让守卫以为拦住了） |
+| 退出码 2 且没有 JSON 结论 | 理由是 **stderr**（claude 契约） |
+| 失败（起不来 / 超时 / 其它退出码）且 `onFailure` 未设置 | 不阻塞，记一条错误 + `warn` |
+| `additionalContext` | 全部保留（按执行顺序拼接，总长 10 000 字符封顶） |
+| `updatedInput` | 取**最后一条**（后跑的覆盖先跑的） |
+| `continue: false` | 非 `Stop` 事件按拒绝处理；`Stop` 上等同放行（结束本轮） |
+
+## 4. 工具名与参数：双向翻译
+
+用户的脚本是按 claude 的工具名写的，而本仓的工具名不同。别名表（唯一数据源：
+`hooks::matcher::ALIASES`）：
+
+| 本仓 | claude |
+| --- | --- |
+| `run_command` / `run_background` | `Bash` |
+| `write_file` | `Write` |
+| `edit_file` | `Edit` |
+| `read_file` | `Read` |
+| `search_code` | `Grep` |
+| `todo_write` | `TodoWrite` |
+| `ask_user_question` | `AskUserQuestion` |
+| `use_skill` | `Skill` |
+
+`list_dir` **故意不映射**到 `Glob`：claude 的 `Glob` 是按 pattern 找文件，`list_dir` 是列目录——
+强行别名会让「拦 Glob 的 hook」拦到目录列举上，比不拦更糟。
+
+`tool_input` 按 claude 形状给：`path` → `file_path`（绝对路径、Windows 上是反斜杠），
+行范围 `start_line`/`end_line`（1 起双端包含）↔ `offset`/`limit`（0 起 + 行数）。
+`updatedInput` 走同一条换算的反方向。**两个方向必须成对**：只译一个方向会让
+`updatedInput` 缺 `path` 而让工具报错。
+
+## 5. 有界性（7x24 标准）
+
+- 单条 handler 有超时（600s 封顶），单事件有**总预算** 60s（用尽后其余 handler 不执行并留痕）；
+- 每事件 handler 上限 32；单条命令字符上限 4096（**超限拒绝而不是截断**——截断会执行成另一条命令）；
+- 输出采集 64 KiB 封顶；
+- `Stop` 连续续跑上限 8 次（与 claude 一致）：没有它，一条条件永不满足的 Stop hook
+  能让一次任务永不结束，而本仓不设轮次上限；
+- 配置每个 run 读一次（`HookSet::load`），没有常驻注册表。
+
+## 6. 可观测
+
+- `GET /api/hooks?cwd=…`：每个事件实际装了几条、每条的命令 / 来源文件 / 层 / 是否 `async` /
+  `onFailure`，以及**配了没生效的项**（坏 JSON、不支持的事件与类型、`disableAllHooks` 关掉的整层）。
+- 日志：装配时一条 `hook 层已装配`；每条执行一条 `debug` 读数（含 `ms` 与退出码）；
+  拒绝与非阻塞错误各一条带来源的 `info` / `warn`。
+- 整层开关：任一配置文件写 `disableAllHooks: true`（更具体的层写 `false` 可推翻），
+  或进程环境变量 `CODER_DISABLE_HOOKS=1`。
+
+## 7. 明确不做
+
+- **不做 `http` / `mcp_tool` / `prompt` / `agent` 四种 handler**：它们要各自的执行体与
+  判定链，而价值集中在 `command`（用户实际写的那一类）。
+- **不做 `SessionStart` 等其余事件**：本仓没有对应时机，硬凑一个「大概在启动时」的时机
+  会让语义变成猜的。
+- **不读 `matcher` 之外的 `if` 条件**（`Bash(rm *)` 这类权限规则语法）：本仓的权限模型
+  只有「工作区是否可写」一维，翻译成它只会制造假的精确感。
+- **不提供 `transcript_path`**：对话在 SQLite 里，没有 claude 的 JSONL 转写文件。
+  依赖它读历史的 hook 拿不到内容；`Stop` 用 `last_assistant_message` 可以绕过。
+- **不拦截 `shell` 字段**：hook 命令固定走 POSIX shell（有非 WSL 的 `bash` 时）或本仓探测到的
+  shell——claude / codex 的 hook 脚本基本都是 POSIX 写法，用 pwsh 跑它们会整片失败而不报错。

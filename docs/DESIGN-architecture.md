@@ -49,7 +49,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 层 | 目录/文件 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
 | 进程装配 | `main.rs`（入口）与 `app.rs` / `boot.rs` / `watch.rs` / `runner.rs` / `cli.rs`、`state.rs`、`paths.rs`、`session_slot.rs`、`touched.rs` | 启动顺序、常驻任务、共享状态、路径解析；`session_slot.rs` 是会话级进程内小槽（`AppState` 持有，`goal` 只经 `goal::state` 存不透明载荷）；`touched.rs` 是本会话「上下文里的文件」的**唯一实现**（`agent` 与 `polish` 共用，确保优化时与真跑时看到的规则集同一批） | 不含业务判定 |
-| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `schedules` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `schedules` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `hooks` / `health` / `catalog` / `tool_registry` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/`、`context/`、`subagent.rs` | 活跃注册表、事件出口、轮次循环、上下文压缩（分组 / 摘要 / 硬裁剪）；`subagent.rs` 是**子代理**（`dispatch_subagent` / `wait_subagent` 两个工具 + 终态回注）：子代理就是独立会话里的一个普通 run，生命周期 / 终态摘要 / `done` 判据全部复用本层，不另建一套 | 不解析 HTTP；`subagent` 不得直接依赖 `agent`（会成环），派发经 `RunManager::spawn_run` 的登记回调 |
 | 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`git/`、`memory.rs`、`thinking/` | 能做什么 | 不管权限（权限在 `pipeline`） |
@@ -58,6 +58,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 交付读数 | `file_edits.rs`（+ `db/file_edits/`） | 写类工具（`write_file` / `edit_file`）执行前后的文件对比 → 增删行数；交付时装配 `finish_task` 的 `files` 块（只认本 run 的记账） | 不自己跑工具、不估算：读不出的文件（二进制 / 超上限）不计入并记日志；`run_command` 里写出的文件不在账上 |
 | 交付门禁 | `verification.rs`（+ `db/run_execs/`） | **改了文件就必须真跑过**：成功的 `run_command` / `run_background` 落 `run_execs`，`finish_task` 在解析参数前据此判一次（只认本 run）；`status=blocked` 放行，读不出读数时降级放行并告警 | 不解析结论文本、不猜意图：只回答「跑没跑过」，不问「跑通了没有」（后者由模型在 `checks` 块里按真实结果陈述） |
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
+| 生命周期钩子 | `hooks/`（`config` / `matcher` / `exec`） | 在**提示词提交、每次工具调用前后、收尾**四个时机跑用户自己的脚本，并按它的回答改变宿主行为（拒绝 / 改写参数 / 追加上下文 / 本轮不许收尾）。配置读 claude `.claude/settings.json` 与 codex `.codex/hooks.json` 的**同一个形状**，工具名与参数在两个方向上互译（`Bash` ↔ `run_command`、`file_path` ↔ `path`） | 不实现工具、不解析工具语义：只回答「允许 / 拒绝 / 改参数 / 补一句事实 / 继续本轮」；配置每个 run 读一次，不常驻、不注册表 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
 | 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。身份优先级：会话角色（`Agents/*.md`）> 内置 Default；`.coder/append_system.md` 追加在末尾（工作区身份文件 `.coder/system.md` / `.pi/system.md` 已删除） |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |

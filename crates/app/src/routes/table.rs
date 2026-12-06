@@ -1,4 +1,4 @@
-//! 路由表：70 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：71 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -112,6 +112,10 @@ pub fn router() -> Router<SharedState> {
         // 单系统提示词预览（只读）：主 agent 的 system 全文 + 首轮上下文。
         // 与真实运行同源（`agent::build_system_prompt`）。
         .route("/api/prompt", get(prompt::main_prompt))
+        // hook 层观测（只读）：装配结果 + 配了没生效的项（坏文件 / 不支持的事件与类型）。
+        // 走 `/api/hooks` 而不是塞进 `/api/settings`：它的判据是**工作区**（项目层落点），
+        // 而设置是进程级事实。
+        .route("/api/hooks", get(hooks::list_hooks))
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
         .route(

@@ -163,6 +163,8 @@ const RUNTIME_PATHS = [
   // 身份覆盖 `.coder/system.md` 已删除，如实写它的旧说明应当被判成断链，
   // 所以那条前缀不再豁免。
   '.coder/append_system', '.coder/mcp.json', '.coder/tools.json',
+  // 工作区级钩子配置：与 `.coder/mcp.json` 同性质——用户在某工作区里建它才存在。
+  '.coder/hooks.json',
   '.coder/modes/', '.coder/agents/',
   // `.coder/tmp` 不带尾斜杠：记忆里既有 `<cwd>/.coder/tmp/paste*.txt`，也有裸写成
   // `.coder/tmp` 的（「其 `.coder/tmp` 下的过期文件」）。写成带尾斜杠时后者匹配不上，
@@ -900,7 +902,7 @@ register('⑩ 反引号里的路径前缀必须真的存在于仓库里（目录
   // 只查首段而不查整条：目录改名会一次性废掉整族引用，单文件名笔误另有 ③/⑤ 管。
   const NON_REPO_PREFIXES = new Set([
     // 运行期用户可能创建的位置（「现在不存在」是正常状态，见 RUNTIME_PATHS）
-    '.pi', '.qoder', '.claude', '.cursor', '.github', 'specs', 'home', 'tmp', 'var', 'usr',
+    '.pi', '.qoder', '.claude', '.codex', '.cursor', '.github', 'specs', 'home', 'tmp', 'var', 'usr',
     // 构建生成物：本仓 `.gitignore` 掉、从不入库，写到它们不是死链
     'dist', 'target', 'node_modules',
     // 一次性探针脚本的落点（`AGENTS.md` 要求写在 `.tmp/`、同一轮清理干净）：
