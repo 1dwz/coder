@@ -21,6 +21,8 @@
 - 想知道**能配什么、怎么配** → [`CONFIGURATION.md`](./CONFIGURATION.md)（唯一入口，按 § 分主题）
 - 想知道**代码怎么分层、一次任务怎么跑完、该往哪改** → [`DESIGN-architecture.md`](./DESIGN-architecture.md)（**改代码前先读这篇**）
 - 想改**主 agent 的 system / 内置 Default 身份** → `CONFIGURATION.md` §2.9 + [`DESIGN-system-instruction.md`](./DESIGN-system-instruction.md)
+- 想**直接读懂内置 Default 身份正文写了什么**（不想读英文）→ [`REFERENCE-Default-zh.md`](./REFERENCE-Default-zh.md)
+  （中文翻译，**只供阅读**：生效的是 `crates/app/src/prompt_builtin/Default.md`）
 - 想知道**命令机制（`/命令名` / `use_command`）** → `CONFIGURATION.md` §5.5 + [`DESIGN-commands.md`](./DESIGN-commands.md)
 - 想知道**持久目标 `/goal`** → `CONFIGURATION.md` §2.15 + [`DESIGN-goal.md`](./DESIGN-goal.md)
   （复刻依据与原文：[`DESIGN-goal-qoder.md`](./DESIGN-goal-qoder.md)）
@@ -60,6 +62,8 @@
 
 - `CONFIGURATION.md` / `PLUGIN-API.md` / `USAGE-mdtable.md`：面向使用者的说明书，前缀表达读者意图。
 - `DESIGN-<主题>.md`：设计记录。新写的设计文档必须带 `DESIGN-` 前缀，并在上表登记一行。
+- `REFERENCE-<主题>.md`：**给人读的参考件**（翻译、速查、对照表）。它**不是生效配置也不进提示词**，
+  开头必须写明「生效的那份在哪」——原文一改，它就是过时的副本，所以开头还要写同步依据。
 - `research/<主题>.md`：**外部项目调研存档**，定位是「不要当本仓现状读」。它按设计引用上游仓库的
   路径与符号，因此 `refIntegrity` 对它跳过代码符号与仓库路径两项校验（相对链接仍校验）。
   上游会改，存档里的结论带调研日期；**读到与上游现状冲突时以上游为准**。
