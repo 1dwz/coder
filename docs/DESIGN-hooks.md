@@ -65,13 +65,16 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, timeout, async, onFailur
 | 本仓 | claude |
 | --- | --- |
 | `run_command` / `run_background` | `Bash` |
-| `write_file` | `Write` |
-| `edit_file` | `Edit` |
+| `write_file` | `Write`、`apply_patch`（codex） |
+| `edit_file` | `Edit`、`apply_patch`（codex） |
 | `read_file` | `Read` |
 | `search_code` | `Grep` |
-| `todo_write` | `TodoWrite` |
+| `todo_write` | `TodoWrite`（claude）、`update_plan`（codex） |
 | `ask_user_question` | `AskUserQuestion` |
 | `use_skill` | `Skill` |
+| `dispatch_subagent` | `Task`（claude）、`Agent`（codex） |
+
+条目里第一个名字就是发给 hook 的 `tool_name`（用户脚本最熟的那个），其余只参与匹配。
 
 `list_dir` **故意不映射**到 `Glob`：claude 的 `Glob` 是按 pattern 找文件，`list_dir` 是列目录——
 强行别名会让「拦 Glob 的 hook」拦到目录列举上，比不拦更糟。
@@ -111,6 +114,18 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, timeout, async, onFailur
   依赖它读历史的 hook 拿不到内容；`Stop` 用 `last_assistant_message` 可以绕过。
 - **不拦截 `shell` 字段**：hook 命令固定走 POSIX shell——claude / codex 的 hook 脚本基本都是
   POSIX 写法，用 pwsh 跑它们会整片失败而不报错。
+
+### 7.0 codex 自身有、本仓只做了一半的东西（都点名，不静默）
+
+| codex 的能力 | 本仓 |
+| --- | --- |
+| `commandWindows`（Windows 上换一条命令） | 不实现，进 `unsupported` 点名（静静忽略 = 执行了另一条命令） |
+| `additionalContextLimit` / `statusMessage` | 不实现，进 `unsupported`；`additionalContext` 总量另有 10 000 字符封顶 |
+| `.codex/config.toml` 里的内联 `[hooks]` 表 | **不读**（TOML 解析与内联合并是另一件事） |
+| 插件自带的 `hooks/hooks.json` | **不读**（需插件信任链） |
+| `SessionStart` / `SessionEnd` / `PreCompact` / `PostCompact` / `SubagentStart` / `SubagentStop` /
+  `PermissionRequest` / `Interrupt` / `PreModelRequest` / `PostModelRequest` | **不支持**（本仓没有对应时机），配了进 `unsupported` |
+| `mcp_tool` 型 handler | **不支持**（本仓的 MCP 工具就是普通工具，走 `command` 一样能拦住） |
 
 ### 7.1 shell 是怎么选的（这一格写错过了一次真事故）
 

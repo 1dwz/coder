@@ -42,6 +42,8 @@ description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在
 ## 「配了却没生效」的排查顺序
 
 0. 先看 `GET /api/hooks` 的 `shell`：是 pwsh 而脚本用 POSIX 写法 → 全部静默不生效（见硨6）。
+0.5 再看 `unsupported` 与 `errors`：codex 的 `commandWindows` / `statusMessage` / `additionalContextLimit`
+   与内联 `[hooks]`（`config.toml` 里的）本仓都不实现，但它们**会被点名**，不是消失。
 1. `curl "http://127.0.0.1:7610/api/hooks?cwd=<工作区>"` —— 再看装配读数，不要猜。
 2. 事件名拼错 / 用了本仓不支持的事件（`SessionStart` / `PreCompact` / `Notification` / `Subagent*` /
    `PermissionRequest`）→ 进 `unsupported`，**跳过不报错是设计**。

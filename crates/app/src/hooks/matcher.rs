@@ -29,13 +29,19 @@
 pub const ALIASES: &[(&str, &[&str])] = &[
     ("run_command", &["Bash"]),
     ("run_background", &["Bash"]),
-    ("write_file", &["Write"]),
-    ("edit_file", &["Edit"]),
+    // codex 把「写文件 / 改文件」统一叫 `apply_patch`（且它自己的文档写明
+    // `apply_patch` 也接受 `Edit` / `Write`）。两个方向都要认：只加一边会让
+    // 「按 codex 写的守卫」在最需要的那次写入上静默不生效。
+    ("write_file", &["Write", "apply_patch"]),
+    ("edit_file", &["Edit", "apply_patch"]),
     ("read_file", &["Read"]),
     ("search_code", &["Grep"]),
-    ("todo_write", &["TodoWrite"]),
+    // claude 叫 `TodoWrite`，codex 叫 `update_plan`：两个都认（它们都是「写计划」）。
+    ("todo_write", &["TodoWrite", "update_plan"]),
     ("ask_user_question", &["AskUserQuestion"]),
     ("use_skill", &["Skill"]),
+    // 子代理：claude 叫 `Task`，codex 的 `spawn_agent` 也按 `Agent` 匹配。
+    ("dispatch_subagent", &["Task", "Agent"]),
 ];
 
 /// 一个本仓工具在匹配时该被认作的名字集合：`[本仓名, 全部别名…]`。
@@ -220,6 +226,36 @@ mod tests {
         assert!(matches(Some("run_command"), &names));
         // 反向对照（手工）：把 ALIASES 里 run_command 那行删掉，本用例即红。
         assert!(!matches(Some("Write"), &names), "未声明的别名不得命中");
+    }
+
+    /// codex 自己的叫法也必须命中：`apply_patch`（写/改文件）、`update_plan`（计划）、
+    /// `Agent`（子代理）。
+    ///
+    /// 为什么单列一条：codex 的用户文档里 `PreToolUse` 的 matcher **写的就是** `apply_patch`，
+    /// 而本仓叫 `write_file` / `edit_file`。只认 claude 名等于「codex 用户的守卫静默不生效」。
+    /// 反向对照：把 ALIASES 里任一 `apply_patch` 删掉，本用例即红。
+    #[test]
+    fn codex的工具名也能命中() {
+        for canonical in ["write_file", "edit_file"] {
+            let names = names_for(canonical);
+            assert!(
+                matches(Some("apply_patch"), &names),
+                "apply_patch 应命中 {canonical}: {names:?}"
+            );
+            // 发出去的 `tool_name` 仍是用户最熟的那个名字（claude 优先）
+            assert_eq!(
+                claude_name(canonical),
+                if canonical == "write_file" {
+                    "Write"
+                } else {
+                    "Edit"
+                }
+            );
+        }
+        assert!(matches(Some("update_plan"), &names_for("todo_write")));
+        assert!(matches(Some("TodoWrite"), &names_for("todo_write")));
+        assert!(matches(Some("Agent"), &names_for("dispatch_subagent")));
+        assert!(matches(Some("Task"), &names_for("dispatch_subagent")));
     }
 
     #[test]

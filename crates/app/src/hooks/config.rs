@@ -125,11 +125,30 @@ pub fn default_timeout_ms(event: &str) -> u64 {
 }
 
 /// 候选项：`(路径, 层名)`。顺序固定（用户层在前，项目层在后），日志与接口按它排。
+///
+/// codex 的四个真实落点（官方文档）：`~/.codex/hooks.json`、项目内 `.codex/hooks.json`、
+/// `$CODEX_HOME/hooks.json`，以及 Windows 的 `%ProgramData%\OpenAI\Codex\hooks.json`。
+/// **不读** `.codex/config.toml` 里的内联 `[hooks]` 表与插件自带的 `hooks/hooks.json`
+/// （TOML 解析与插件信任链是另一件事，硬做一半比不做更糟）。
 pub fn candidates(cwd: &str) -> Vec<(PathBuf, &'static str)> {
     let mut out: Vec<(PathBuf, &'static str)> = Vec::new();
     if let Some(home) = user_home() {
         out.push((home.join(".claude").join("settings.json"), "user:claude"));
         out.push((home.join(".codex").join("hooks.json"), "user:codex"));
+    }
+    // `CODEX_HOME` 一旦设置，codex 的用户级文件就在它下面（官方文档写明了这一条）。
+    if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        out.push((PathBuf::from(dir).join("hooks.json"), "user:codex-home"));
+    }
+    // Windows 上的系统级 hooks.json（管理员下发）：只在 Windows 下存在，不存在就是 None。
+    if let Some(pd) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
+        out.push((
+            PathBuf::from(pd)
+                .join("OpenAI")
+                .join("Codex")
+                .join("hooks.json"),
+            "system:codex",
+        ));
     }
     out.push((crate::paths::data_dir().join("hooks.json"), "user:coder"));
     let root = Path::new(cwd);
@@ -226,6 +245,16 @@ pub fn load_file(path: &Path, layer: &'static str) -> Option<Source> {
             for (j, h) in list.iter().enumerate() {
                 match parse_handler(event, h) {
                     Ok(handler) => {
+                        // codex 专有的三个字段本仓不实现，但它们**会改变行为**（尤其
+                        // `commandWindows` 是「在 Windows 上换一条命令跑」），
+                        // 所以不能静静吃掉：进 `unsupported`，`/api/hooks` 与启动日志都会点名。
+                        for field in ["commandWindows", "additionalContextLimit", "statusMessage"] {
+                            if h.get(field).is_some() {
+                                src.unsupported.push(format!(
+                                    "{event}[{i}].hooks[{j}] 的 `{field}` 本仓不实现（已忽略，其余字段照常生效）"
+                                ));
+                            }
+                        }
                         if parsed.iter().map(|p| p.handlers.len()).sum::<usize>() + handlers.len()
                             >= MAX_HANDLERS_PER_EVENT
                         {
@@ -346,6 +375,34 @@ mod tests {
             "不支持的 hook 事件要点名: {:?}",
             src.unsupported
         );
+    }
+
+    /// codex 专有字段（`commandWindows` 等）本仓不实现，但**必须在 `/api/hooks` 里点名**：
+    /// `commandWindows` 的语义是「在 Windows 上换一条命令跑」，静静吃掉等于执行了另一条命令。
+    ///
+    /// 反向对照：把 `load_file` 里那段 `for field in [...]` 删掉 → 本用例红。
+    #[test]
+    fn codex专有字段被点名而不是静默忽略() {
+        let dir = std::env::temp_dir().join(format!("coder-hooks-codex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hooks.json");
+        std::fs::write(
+            &p,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+                {"type":"command","command":"echo hi",
+                 "commandWindows":"Write-Output hi","statusMessage":"检查中"}]}]}}"#,
+        )
+        .unwrap();
+        let src = load_file(&p, "test").expect("文件存在必返回 Some");
+        let _ = std::fs::remove_dir_all(&dir);
+        // handler 本身照常装配（只忽略那两个字段，不是整条丢掉）
+        assert_eq!(src.groups["PreToolUse"][0].handlers.len(), 1);
+        assert!(
+            src.unsupported.iter().any(|s| s.contains("commandWindows")),
+            "commandWindows 必须被点名: {:?}",
+            src.unsupported
+        );
+        assert!(src.unsupported.iter().any(|s| s.contains("statusMessage")));
     }
 
     #[test]

@@ -16,8 +16,12 @@
   - `PostToolUse` / `PostToolUseFailure`（工具结果之后：反馈拼进结果，不可撤销）、
   - `Stop`（本轮即将收尾：拒绝 = 「还不能停」，理由作为下一条消息继续本轮，最多 8 次）。
   - 工具名按 claude 写法认（`Bash` = `run_command` / `run_background`、`Write` = `write_file`、
-    `Edit` = `edit_file`、`Read` = `read_file`、`Grep` = `search_code` …），`tool_input` 给
-    `file_path` 与 `offset`/`limit`，`updatedInput` 按反方向换回本仓参数。
+    `Edit` = `edit_file`、`Read` = `read_file`、`Grep` = `search_code` …），**codex 的叫法同样认**
+  （`apply_patch` = 写/改文件、`update_plan` = `todo_write`、`Agent` = `dispatch_subagent`）；
+  `tool_input` 给 `file_path` 与 `offset`/`limit`，`updatedInput` 按反方向换回本仓参数。
+  - 落点包括 claude 与 codex 的官方位置（含 `$CODEX_HOME` 与 Windows 系统级
+    `%ProgramData%\OpenAI\Codex\hooks.json`）；codex 专有的 `commandWindows` /
+    `statusMessage` / `additionalContextLimit` 不实现，但会在 `GET /api/hooks` 里点名。
   - 配置**每个任务读一次**（改完下一任务生效）；`disableAllHooks` 与 `CODER_DISABLE_HOOKS=1`
     可整层关；单条超时、单事件 60 秒总预算、输出 64 KiB 全部有界。
   - 钩子命令跑在 **POSIX shell**：先找 `PATH` 上非 WSL 的 `bash.exe`，找不到再去 Git for Windows

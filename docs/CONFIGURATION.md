@@ -1590,6 +1590,8 @@ curl -s -X POST http://127.0.0.1:7610/api/schedules \
 | --- | --- |
 | `<用户主目录>/.claude/settings.json` | 本机（claude 用户层） |
 | `<用户主目录>/.codex/hooks.json` | 本机（codex 用户层） |
+| `$CODEX_HOME/hooks.json` | 本机（设了 `CODEX_HOME` 时，codex 的用户层就是它） |
+| `%ProgramData%\OpenAI\Codex\hooks.json` | 本机系统级（Windows；管理员下发的那份） |
 | `<数据目录>/hooks.json` | 本机（coder 用户层） |
 | `<工作区>/.claude/settings.json` | 本工作区 |
 | `<工作区>/.claude/settings.local.json` | 本工作区（不进版本库的那份） |
@@ -1652,9 +1654,13 @@ stdin 是 JSON，公共字段与 claude 一致：`session_id`、`cwd`、`hook_ev
 
 ### 3.4 工具名与参数：按 claude 写就行
 
-`matcher` 与本仓工具名互认：`Bash`（= `run_command` / `run_background`）、`Write`（= `write_file`）、
-`Edit`（= `edit_file`）、`Read`（= `read_file`）、`Grep`（= `search_code`）、`TodoWrite`、
-`AskUserQuestion`、`Skill`。MCP 工具两边同名（`mcp__server__tool`）。
+`matcher` 与本仓工具名互认：`Bash`（= `run_command` / `run_background`）、`Write` / `apply_patch`
+（= `write_file`）、`Edit` / `apply_patch`（= `edit_file`）、`Read`（= `read_file`）、`Grep`
+（= `search_code`）、`TodoWrite` / `update_plan`（= `todo_write`）、`AskUserQuestion`、`Skill`、
+`Task` / `Agent`（= `dispatch_subagent`）。MCP 工具两边同名（`mcp__server__tool`）。
+
+codex 的写法也能直接搬：它的文档里 `PreToolUse` 的 matcher 写的就是 `apply_patch`，计划工具叫
+`update_plan`——两个都认，不是只认 claude 名。
 
 `tool_input` 按 claude 的形状给：文件类工具用 `file_path`（绝对路径），读文件的行范围是
 `offset` / `limit`。`updatedInput` 里写 `file_path` 也会被正确换回本仓的参数。
