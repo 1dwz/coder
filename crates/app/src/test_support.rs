@@ -143,12 +143,20 @@ pub fn with_temp_data_dir<T>(tag: &str, f: impl FnOnce(&Path) -> T) -> T {
     out
 }
 
+/// 测试读体的上限：**不能比「最大的合法响应」紧**。
+///
+/// `/api/prompt` 返回整份 system，而 system 的长度**不设上限**（身份 + 规则 + 记忆 + 能力清单，
+/// 仓里的纪律就是「不因长度拒绝内容」）。曾经写死 64 KiB：默认身份从 15 KB 长到 25 KB 后，
+/// 两个指令预览用例当场 panic 在 `LengthLimitError` —— 是**夹具上限**溢出，不是端点出错。
+/// 取 1 MiB：比当前最大合法 system（实测 ~80 KB）宽两个数量级，同时仍旧是一个有界值。
+const TEST_BODY_LIMIT: usize = 1 << 20;
+
 /// 把响应当成 JSON 读出来（端点测试里重复了十来次的 `to_bytes` + `from_slice`）。
 ///
 /// 只用于**期望 2xx 且响应体是 JSON** 的场合；错误路径按 `resp.status()` 断言状态码，
 /// 不要去猜错误体。
 pub async fn json_body(resp: axum::response::Response) -> serde_json::Value {
-    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+    let bytes = axum::body::to_bytes(resp.into_body(), TEST_BODY_LIMIT)
         .await
         .expect("读取响应体失败");
     serde_json::from_slice(&bytes).unwrap_or_else(|e| {
@@ -182,7 +190,7 @@ pub async fn post_json(
         .expect("构造请求失败");
     let resp = app.oneshot(req).await.expect("路由未响应");
     let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 256 * 1024)
+    let bytes = axum::body::to_bytes(resp.into_body(), TEST_BODY_LIMIT)
         .await
         .expect("读取响应体失败");
     let json = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
