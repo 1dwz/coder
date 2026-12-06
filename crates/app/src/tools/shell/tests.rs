@@ -62,3 +62,39 @@ fn detect_返回自洽描述() {
         );
     }
 }
+
+/// Git 装在 `ProgramFiles\Git` 但 `bash.exe` 不在 PATH 上时，`detect_posix()` 仍必须找到它。
+///
+/// 为什么要有这条（2026-12-07 本机实测的事故）：本机 Git 在 `C:\Program Files\Git`，
+/// PATH 上**没有** `bin` 目录，于是 `detect_posix()` 返回 None、hook 层静默落到 pwsh；
+/// 用户写好的 claude 脚本（`bash`、`grep`、`$CLAUDE_PROJECT_DIR`）一条都不生效，
+/// 而配置与 `/api/hooks` 看起来全是好的。
+///
+/// 反向对照：把 `posix_candidates()` 从 `detect_posix` 里去掉 → 本机（PATH 上没有 bash）
+/// 该用例红。
+#[test]
+fn detect_posix_能猜到没在PATH上的git_bash() {
+    // 候选清单本身必须指向 Git for Windows 的 bin\bash.exe（错拼一处就等于形同虚设）
+    let candidates = posix_candidates();
+    assert!(!candidates.is_empty(), "标准安装位置候选不应为空");
+    for c in &candidates {
+        let low = c.to_string_lossy().to_lowercase().replace('\\', "/");
+        assert!(
+            low.ends_with("git/bin/bash.exe") || low.ends_with("programs/git/bin/bash.exe"),
+            "候选路径形态必须指向 Git 的 bin\\bash.exe，实际 {low}"
+        );
+    }
+    // 本机若在标准位置装了 Git，就必须探测到（否则 hook 会静默用错 shell）
+    let installed = candidates.iter().find(|p| p.is_file());
+    if let Some(expected) = installed {
+        let got = detect_posix().expect("标准位置有 bash.exe 时 detect_posix 必须命中");
+        assert_eq!(&got.program, expected, "应优先用标准位置里找到的那个");
+        assert!(!got.is_powershell, "POSIX shell 不能标成 PowerShell");
+        assert_eq!(got.flag, "-c");
+    }
+    // 无论从哪条路径找到，都不能是 WSL 的 bash
+    if let Some(sh) = detect_posix() {
+        let low = sh.program.to_string_lossy().to_lowercase();
+        assert!(!low.contains("system32"), "WSL 的 bash 不能当选: {low}");
+    }
+}

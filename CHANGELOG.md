@@ -20,6 +20,11 @@
     `file_path` 与 `offset`/`limit`，`updatedInput` 按反方向换回本仓参数。
   - 配置**每个任务读一次**（改完下一任务生效）；`disableAllHooks` 与 `CODER_DISABLE_HOOKS=1`
     可整层关；单条超时、单事件 60 秒总预算、输出 64 KiB 全部有界。
+  - 钩子命令跑在 **POSIX shell**：先找 `PATH` 上非 WSL 的 `bash.exe`，找不到再去 Git for Windows
+    的标准安装位置（`%ProgramFiles%\Git\bin` 等）找——**不要求 Git Bash 在 `PATH` 上**。
+    两者都找不到时用本机 shell 并在日志里 `warn` 点名（那时 POSIX 写法的脚本会失败，
+    所以守卫型 hook 应写 `"onFailure": "block"`）。`GET /api/hooks` 的 `shell` 字段就是
+    这个选择的结果——排查「拦了却没拦」先看它。
   - **明确不支持**：`SessionStart` / `PreCompact` / `Notification` / `Subagent*` 等事件与
     `http` / `mcp_tool` / `prompt` / `agent` 型 handler——配了会被跳过并点名；
     `transcript_path` 恒为空串（对话在 SQLite，没有 JSONL 转写）。核对入口

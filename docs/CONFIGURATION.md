@@ -1679,8 +1679,11 @@ curl "http://127.0.0.1:7610/api/hooks?cwd=D:/your/workspace"
 - 单条超时缺省 `UserPromptSubmit` 30 秒、其余 600 秒，上限 600 秒；一个事件的总预算 60 秒，
   用尽后其余钩子不执行并留痕。`async: true` 的钩子只起进程、不读答案。
 - 配置**每个任务读一次**：改完钩子配置，下一个任务生效（正在跑的任务仍用旧的）。
-- 钩子命令跑在 **POSIX shell**（本机有非 WSL 的 `bash` 时）或本仓探测到的 shell ——
-  claude / codex 的钩子脚本基本都是 POSIX 写法。`shell` 字段被忽略。
+- 钩子命令跑在 **POSIX shell**：先找 `PATH` 上非 WSL 的 `bash.exe`，找不到再去 Git for Windows
+  的标准安装位置（`%ProgramFiles%\Git\bin` 等）找——**不要求 Git Bash 在 `PATH` 上**。
+  都没有才退回本机 shell（pwsh），并在日志里 `warn` 点名（那时 POSIX 写法的脚本会失败，
+  守卫型 hook 看起来就像「没生效」）。`GET /api/hooks` 的 `shell` 字段就是这个选择的结果。
+  `shell` 配置字段被忽略。
 
 ## 5. 规则系统（Rules）
 

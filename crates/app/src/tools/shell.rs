@@ -35,13 +35,42 @@ fn find_in_path(name: &str, exclude_contains: Option<&str>) -> Option<PathBuf> {
 /// 失败形态是「hook 静默不生效」，用户看不出是 shell 选错了。
 ///
 /// 排除路径里含 `system32` 的 `bash.exe`：那是 WSL，路径语义与 Windows 不一致。
+///
+/// **PATH 上找不到时还要看标准安装位置**（2026-12-07 本机实测）：Git for Windows 装在
+/// `C:\Program Files\Git`，而 `PATH` 上只有它的 `cmd` 目录（或干脆只有 `git.exe` 的包装）。
+/// 那种形态下以前会静默落到 pwsh：用户的 claude / codex 脚本一条都不生效、也不报错——
+/// 正是本函数要避免的那种失败。
 pub fn detect_posix() -> Option<ShellInfo> {
-    find_in_path("bash.exe", Some("system32")).map(|p| ShellInfo {
+    let found = find_in_path("bash.exe", Some("system32"))
+        .or_else(|| posix_candidates().into_iter().find(|p| p.is_file()));
+    found.map(|p| ShellInfo {
         program: p,
         flag: "-c",
         name: "Git Bash".into(),
         is_powershell: false,
     })
+}
+
+/// Git for Windows 的候选安装位置（按常见程度排序）。
+///
+/// 只用于 [`detect_posix`]，不影响 [`detect`]：`run_command` 仍用本机习惯的 shell，
+/// 「去猜一个没在 PATH 上的解释器」是 hook 层独有的需求。
+fn posix_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        let Some(base) = std::env::var_os(var) else {
+            continue;
+        };
+        let base = PathBuf::from(base);
+        out.push(base.join("Git").join("bin").join("bash.exe"));
+        out.push(
+            base.join("Programs")
+                .join("Git")
+                .join("bin")
+                .join("bash.exe"),
+        );
+    }
+    out
 }
 
 pub fn detect() -> ShellInfo {

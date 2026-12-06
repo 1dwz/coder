@@ -109,5 +109,20 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, timeout, async, onFailur
   只有「工作区是否可写」一维，翻译成它只会制造假的精确感。
 - **不提供 `transcript_path`**：对话在 SQLite 里，没有 claude 的 JSONL 转写文件。
   依赖它读历史的 hook 拿不到内容；`Stop` 用 `last_assistant_message` 可以绕过。
-- **不拦截 `shell` 字段**：hook 命令固定走 POSIX shell（有非 WSL 的 `bash` 时）或本仓探测到的
-  shell——claude / codex 的 hook 脚本基本都是 POSIX 写法，用 pwsh 跑它们会整片失败而不报错。
+- **不拦截 `shell` 字段**：hook 命令固定走 POSIX shell——claude / codex 的 hook 脚本基本都是
+  POSIX 写法，用 pwsh 跑它们会整片失败而不报错。
+
+### 7.1 shell 是怎么选的（这一格写错过了一次真事故）
+
+`hooks::hook_shell` → `tools::shell::detect_posix`：先找 `PATH` 上**非 WSL** 的 `bash.exe`，
+找不到再看 Git for Windows 的标准安装位置（`%ProgramFiles%\Git\bin`、
+`%ProgramFiles(x86)%\Git\bin`、`%LOCALAPPDATA%\Programs\Git\bin`）。都找不到才退回本机 shell。
+
+为什么非要看标准位置：本机 2026-12-07 实测——Git 装在 `C:\Program Files\Git`，但 `PATH` 上
+**没有** `bin` 目录。于是 hook 跑在 pwsh 里，用户的 `bash guard.sh` 直接 `exit 1`，而缺省
+「失败不阻塞」把它变成了**静默放行**：配置、`/api/hooks`、装配日志看起来全是好的，只有工具
+真的没被拦住。两条修法都已落地：① 去标准位置找 bash；② 装了 hook 却在用 PowerShell 时
+`warn!` 点名（这是唯一能在跑起来之前说出这个错配的位置）。
+
+自检问法：**`GET /api/hooks` 的 `shell` 字段是不是 bash？** 是 pwsh 而你又用了 POSIX 脚本，
+那就是它。

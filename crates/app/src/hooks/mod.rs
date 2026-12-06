@@ -245,8 +245,18 @@ impl HookSet {
                 handlers = total,
                 files = sources.iter().filter(|s| s.handler_count() > 0).count(),
                 events = groups.len(),
+                shell = %shell.name,
                 "hook 层已装配（claude / codex / coder 三处配置同一个形状）"
             );
+            // 装配了 hook 但在跑 PowerShell：用户的 claude / codex 脚本几乎都是 POSIX 写法，
+            // 会在这一层静默失败（`exit 1` → 缺省不阻塞 → 看起来“没生效”）。
+            // 这是唯一能在「跑起来之前」把这个错配说出来的地方。
+            if shell.is_powershell {
+                tracing::warn!(
+                    shell = %shell.program.display(),
+                    "hook 将用 PowerShell 执行，但 claude / codex 的 hook 脚本通常是 POSIX（bash）写法：本机未找到非 WSL 的 bash.exe，这类脚本可能全部静默不生效。守卫型 hook 请显式写 onFailure=block，或安装 Git for Windows"
+                );
+            }
         }
         // 坏文件与不支持项一律留痕：静默跳过会让「守卫突然不生效」无从归因。
         for src in &sources {

@@ -20,7 +20,7 @@ description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在
 `matcher::names_for` 是「本仓名 + claude 别名」的唯一来源：`pre_tool_use` 只用它一次，
 再算一次就会让「拦这个工具」的判据在匹配与派发两处漂移。
 
-## 五个真实踩过的坑
+## 六个真实踩过的坑
 
 1. **`list_dir` 故意不映射 `Glob`**。claude 的 `Glob` 是按 pattern 找文件，`list_dir` 是列目录；
    强行别名会让「拦 Glob 的 hook」拦到目录列举上——比不拦更糟。
@@ -33,10 +33,16 @@ description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在
 5. **行范围换算两个方向必须成对**：`start_line`/`end_line`（1 起双端包含）↔ `offset`/`limit`（0 起 + 行数），
    反方向是 `end_line = offset + limit`（写成 `limit + 1` 会少一行，实测红过一次）。只译一个方向会让
    `updatedInput` 缺 `path` 而让工具报错。
+6. **hook 用哪个 shell 是能静默出错的**：Git for Windows 装了但 `bin` 不在 `PATH` 上时，
+   `detect_posix()` 以前返回 None → hook 落到 pwsh → 用户的 `bash guard.sh` `exit 1` → 缺省「失败
+   不阻塞」把它变成**静默放行**（配置和装配读数全看起来正常）。现在会去标准安装位置
+   （`%ProgramFiles%\Git\bin` 等）找 bash，并在「装了 hook 却用 PowerShell」时 `warn!`。
+   排查只看一件事：`GET /api/hooks` 的 `shell` 字段是不是 bash。
 
 ## 「配了却没生效」的排查顺序
 
-1. `curl "http://127.0.0.1:7610/api/hooks?cwd=<工作区>"` —— 先看装配读数，不要猜。
+0. 先看 `GET /api/hooks` 的 `shell`：是 pwsh 而脚本用 POSIX 写法 → 全部静默不生效（见硨6）。
+1. `curl "http://127.0.0.1:7610/api/hooks?cwd=<工作区>"` —— 再看装配读数，不要猜。
 2. 事件名拼错 / 用了本仓不支持的事件（`SessionStart` / `PreCompact` / `Notification` / `Subagent*` /
    `PermissionRequest`）→ 进 `unsupported`，**跳过不报错是设计**。
 3. `type` 不是 `command`（`http` / `mcp_tool` / `prompt` / `agent`）→ 同样进 `unsupported`。
@@ -48,7 +54,8 @@ description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在
 
 - `async: true` 的 handler 只起进程、不读答案（与 claude 语义一致），输出丢弃；
 - `transcript_path` 恒为空串：对话在 SQLite，没有 claude 的 JSONL 转写；
-- `shell` 字段被忽略：固定 POSIX shell 优先（本机有非 WSL 的 `bash` 时），否则用探测到的 shell；
+- `shell` 字段（配置里的那个）被忽略：固定 POSIX shell 优先（不在 `PATH` 上也会去 Git 标准位置找），
+  都找不到才用本机 shell 并 `warn`；
 - `matcher` 之外的权限规则语法（`Bash(rm *)` 那类 `if` 条件）不解析——本仓权限模型只有
   「工作区是否可写」一维；
 - 设置页没有 hooks 面板（`GET /api/hooks` 在 `routeCoverage` 的白名单里，理由写在那一行）。
