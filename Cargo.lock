@@ -476,7 +476,6 @@ dependencies = [
 name = "common"
 version = "1.0.0"
 dependencies = [
- "rust-embed",
  "serde",
  "serde_json",
 ]

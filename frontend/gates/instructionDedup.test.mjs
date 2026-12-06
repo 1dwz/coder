@@ -93,21 +93,13 @@ const RULE_FILES = readdirSync(RULES_DIR, { withFileTypes: true })
   .sort()
 
 /**
- * 宿主自带规则也是内置语料。
+ * 规则与记忆的**机制说明**也是内置语料。
  *
- * 机制说明（规则四档 / 记忆上限与静默驱逐 / 任务推进 / 本机边界）现在住
- * `crates/common/build-in-rules/coder-*.md`——它们是**普通规则**，启动释放到
- * `<数据目录>/rules/`，带 `description` 就只留介绍行（2026-11-26 由 `build-in-docs` +
- * `<index>` 并入）。它们不每轮注入，但正文仍是模型按需读到的权威说明，与规则 / `AGENTS.md`
- * 逐句重复同样会把「改一处漏一处」放进来。动态收集而非手写：新增一份忘登记就是静默失保护。
+ * 它曾经住 `crates/common/build-in-rules/coder-*.md`（随版本释放到 `<数据目录>/rules/` 的宿主规则），
+ * 2026-12 宿主规则层整层删除后搬成内部变量 `prompt_builtin::MECHANISM`——
+ * 仍随 `{{ mechanism }}` 每轮进 `<rules>`，所以与工作区规则逐句重复同样会把「改一处漏一处」放进来。
  */
-const HOST_RULES_DIR = fileURLToPath(
-  new URL('../../crates/common/build-in-rules', import.meta.url),
-)
-const HOST_RULE_FILES = readdirSync(HOST_RULES_DIR, { withFileTypes: true })
-  .filter((e) => e.isFile() && e.name.endsWith('.md'))
-  .map((e) => e.name)
-  .sort()
+const MECHANISM_SRC = read('crates/app/src/prompt_builtin/mechanism.md')
 
 const CARRIERS = [
   ...BUILTIN_CONSTS.flatMap(([name, label]) => {
@@ -134,10 +126,7 @@ const CARRIERS = [
   ['read_file.description', read('crates/app/src/tools/fs/mod.rs')],
   ['search_code.description', read('crates/app/src/tools/search.rs')],
   ...RULE_FILES.map((name) => [`.coder/rules/${name}`, read(`.coder/rules/${name}`)]),
-  ...HOST_RULE_FILES.map((name) => [
-    `crates/common/build-in-rules/${name}`,
-    read(`crates/common/build-in-rules/${name}`),
-  ]),
+  ['prompt_builtin::MECHANISM（规则与记忆机制）', MECHANISM_SRC],
 ]
 
 /** 从规则文件的 frontmatter 里读 `alwaysApply`（缺省 false，与 rules::Rule::apply 一致）。 */
@@ -193,8 +182,8 @@ function assertNoDup(pairA, pairB) {
     `${la} 与 ${lb} 有 ${run.length} 个连续汉字完全重合（上限 ${LIMIT}）：\n` +
       `  「${run}」\n` +
       `同一句行为要求只能住一处：单工具专属规则 → 该工具 description；` +
-      `行为要求 → \`AGENTS.md\` / \`.coder/rules/\`（内置契约已于 2026-11-20 删除）；` +
-      `全局行为契约 → \`crates/common/build-in-rules/coder-*.md\`；` +
+      `行为要求 → 内置身份正文（\`prompt_builtin/Default.md\`）、\`AGENTS.md\` 或 \`.coder/rules/\`；` +
+      `规则 / 记忆的机制 → \`prompt_builtin/mechanism.md\`（内部变量）；` +
       `客观事实 → 代码与实测（读数不写进提示词）。删掉重复的那份。`,
   )
 }

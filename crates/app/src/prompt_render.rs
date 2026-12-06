@@ -52,6 +52,11 @@ pub struct SystemVars<'a> {
     pub role_source: &'a str,
     /// 规则段（`AGENTS.md` + 全局 + 工作区）。
     pub rules: &'a str,
+    /// 规则与记忆的机制说明（[`crate::prompt_builtin::MECHANISM`]）。
+    ///
+    /// 不是规则文件、也不落盘：它是内部变量，跟着 `<rules>` 段走，因为它是「怎么写规则」
+    /// 的那份事实，与规则住同一处读者才找得到。
+    pub mechanism: &'a str,
     /// 记忆库介绍行。
     pub memory: &'a str,
     /// 记忆库的根目录（进 `<memory path="…">`）——与 [`Self::memory`] **同源**，
@@ -85,6 +90,7 @@ impl<'a> SystemVars<'a> {
             role,
             role_source: "builtin",
             rules,
+            mechanism: "",
             memory,
             memory_root: "",
             capabilities: "",
@@ -234,6 +240,7 @@ fn render_vars(template: &str, vars: &SystemVars) -> Result<String, String> {
             role => vars.role,
             role_source => vars.role_source,
             rules => vars.rules,
+            mechanism => vars.mechanism,
             memory => vars.memory,
             memory_root => vars.memory_root,
             capabilities => vars.capabilities,
@@ -356,7 +363,11 @@ fn fallback_join(vars: &SystemVars) -> String {
         block(
             "rules",
             " scope=\"always\" agents=\"AGENTS.md\"",
-            vars.rules,
+            &[vars.rules.trim(), vars.mechanism.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
         ),
         block(
             "memory",

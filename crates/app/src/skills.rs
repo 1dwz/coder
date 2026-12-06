@@ -2,8 +2,8 @@
 //! 每个技能 = 一个子目录，内含 SKILL.md（YAML frontmatter: name/description + 正文）。
 //! 技能清单注入 system prompt；LLM 通过内置 `use_skill` 工具按需加载正文。
 //!
-//! 技能**只来自磁盘**：程序不内置任何技能。coder 自身的用法与边界住在注入规则
-//! （`crates/common/build-in-rules/coder-*.md`，按规则系统的档位进上下文），不占用技能机制：
+//! 技能**只来自磁盘**：程序不内置任何技能。coder 自身的用法与边界住在内置身份正文
+//! （`prompt_builtin/Default.md`）与机制说明（`prompt_builtin/mechanism.md`），不占用技能机制：
 //! 技能是「用户可增删的工作流程」，程序自身用法属于程序，两者职责不同。
 //!
 //! # 来源（两层，越靠前越具体即越优先，同名时先出现者胜出）

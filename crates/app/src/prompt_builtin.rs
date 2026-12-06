@@ -1,11 +1,10 @@
 //! 内置提示词与内置正文（代码常量 + 代码内的 `include_str!` 资源）。
 //!
 //! 内容归属与硬红线见 `.coder/rules/系统指令构建.md`；装配唯一实现是
-//! [`crate::prompt_render`]。本文件只放常量：内置 Default 身份 [`DEFAULT_ROLE`]
-//! 与把各变量编排成 system 的 `SYSTEM_TEMPLATE`。
+//! [`crate::prompt_render`]。本文件只放常量：内置 Default 身份 [`DEFAULT_ROLE`]、
+//! 规则与记忆的机制说明 [`MECHANISM`]，以及把各变量编排成 system 的 `SYSTEM_TEMPLATE`。
 //!
-//! **行为条款住在规则层**：`<instructions>` 标签与 `DEFAULT_INSTRUCTIONS` 常量已删除；
-//! 需要每轮生效的行为写成 `crates/common/build-in-rules/coder-*.md` 的 `alwaysApply` 规则。
+//! **行为条款住在规则层**：需要每轮生效的行为写成工作区 / 全局规则，或直接写进内置 Default 身份。
 //! 本文件的 [`DEFAULT_ROLE`] 只承载身份本身——用户可用角色文件（`Agents/<id>.md`）整份替换它，
 //! 但规则 / 记忆 / 能力清单 / 环境照常注入，所以别把行为要求写回这里。
 
@@ -24,9 +23,19 @@ pub const DEFAULT_ROLE: &str = concat!(
     include_str!("prompt_builtin/Default.md"),
 );
 
-// 宿主自带的说明文档不再是「另一套机制」：它们是普通规则，源在
-// `crates/common/build-in-rules/`，由 `rules::host` 释放到 `<数据目录>/rules/`，
-// 再与其它规则一起经 `rules` 变量下发（2026-11-26 起 `<index>` 标签与 docs 系统整份删除）。
+// 宿主自带说明不再是「另一套机制」：规则与记忆的机制说明现在是 [`MECHANISM`]（内部变量，
+// 不落盘、不作为规则文件）；行为要求住身份正文与工作区 / 全局规则。
+
+/// 规则与记忆的**机制说明**：写在哪、怎么触发、同名怎么覆盖、记忆能写哪些字段、旧条目怎么收拾。
+///
+/// 正文住 `prompt_builtin/mechanism.md`。它是**内部变量**，不是规则文件：以前这两段住
+/// `build-in-rules/coder-*.md`，随版本释放到 `<数据目录>/rules/` 再按普通规则载入；那样要多一套
+/// 「发布 → 释放 → 前缀划界 → 清理」的机制，而它们本来就是每轮都得在场的事实，按规则档位
+/// 反而会退化成只列介绍行。现在作为 `{{ mechanism }}` 进 `<rules>` 段末尾。
+///
+/// **它不进 `DEFAULT_ROLE`**：身份可以被角色文件整份替换，机制说明不行——换一个角色后
+/// 模型仍然需要知道规则和记忆怎么写。
+pub const MECHANISM: &str = include_str!("prompt_builtin/mechanism.md");
 
 /// system 编排模板（minijinja 语法）。
 ///
@@ -38,7 +47,7 @@ pub const DEFAULT_ROLE: &str = concat!(
 /// | 标签 | 装什么 | 频率 |
 /// |---|---|---|
 /// | `<role>` | 身份（可被项目/预设替换） | 每轮，必然 |
-/// | `<rules>` | AGENTS.md + 宿主规则 + 全局规则 + 工作区规则（按各自档位） | 每轮，必然 |
+/// | `<rules>` | AGENTS.md + 全局规则 + 工作区规则（按各自档位）+ 规则与记忆机制 | 每轮，必然 |
 /// | `<memory>` | 记忆索引行（正文按需读；根路径进 `path` 属性） | 每轮，必然 |
 /// | `<capabilities>` | 技能 / lazy MCP / 命令清单 | 每轮，参与决策 |
 /// | `<env>` | 工作目录 / OS / 命令执行口径 / 模型事实 | 每轮，必然 |
@@ -67,6 +76,8 @@ pub const SYSTEM_TEMPLATE: &str = r#"<role source="{{ role_source }}">
 
 <rules scope="always" agents="AGENTS.md">
 {{ rules }}
+
+{{ mechanism }}
 </rules>
 
 <memory scope="index" path="{{ memory_root }}">

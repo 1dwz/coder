@@ -416,18 +416,19 @@ curl http://127.0.0.1:7610/api/settings
 system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**五个标签**装配而成
 ├─ <role>          内置 DEFAULT_ROLE（身份，正文住 prompt_builtin/Default.md）；可被
 │                  角色文件（`<数据目录>/Agents/<id>.md`）替换（**只换这一段**）
-├─ <rules>         AGENTS.md（全文）+ 宿主自带规则 + 全局规则 + 工作区规则里
+├─ <rules>         AGENTS.md（全文）+ 全局规则 + 工作区规则里
 │                  `alwaysApply: true` 与命中 `globs` 的正文（其余只列介绍行）
+│                  + 末尾的规则与记忆**机制说明**（内部变量 `{{ mechanism }}`）
 ├─ <memory>        记忆库介绍行（取 frontmatter 的 description；正文按需 read_file）
 ├─ <capabilities>  技能清单 + 可按需加载的 MCP server 清单（**只有清单**，正文按需 use_skill）
 └─ <env>           工作目录 + OS/ARCH + 本轮模型
 ```
 
 早先的两个变量已先后下沉，**不要再按旧名去找**：`engineering_facts`（路径 / 端口 / 库名 / 编码口径）
-进了注入规则（`crates/common/build-in-rules/coder-*.md`）；`mechanism_facts`（规则与记忆怎么工作）先是下沉成文档，
-**2026-11-26 起并入规则系统**——源在 `crates/common/build-in-rules/`，启动释放到
-`<数据目录>/rules/coder-*.md`，与其它规则一样只列一行介绍、正文按需 `read_file`。
-`<index>` 标签随之删除，**不要按旧名去找那一段**。
+已回到代码与记忆（`.coder/memory/`）；`mechanism_facts`（规则与记忆怎么工作）先下沉成文档，
+后并入规则系统，**2026-12 宿主规则层整层删除后搬回内部变量**：源在
+`crates/app/src/prompt_builtin/mechanism.md`，经 `{{ mechanism }}` 进 `<rules>` 段末尾，不落盘、
+不作为规则文件。`<index>` 标签随之删除，**不要按旧名去找那一段**。
 
 `.coder/append_system.md` 存在且非空时经同一套变量渲染后作为**最后一个非空段**追加。
 
@@ -462,24 +463,27 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 | 常量 | 用途 |
 | --- | --- |
 | `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `Default.md`（项目可只替换这一段） |
-| `prompt_builtin/Default.md` | 身份正文（人格 / 角色锚定 / 工具获取 / 业务链复现 / 连续性 / 记忆与技能沉淀）。**只有身份**：行为纪律一律住内置规则 |
-| `crates/common/build-in-rules/coder-*.md` | 注入规则（行为条款 + 本机真实边界）。八份 `alwaysApply: true` 每轮整段注入；其余按 `description` 只列介绍行 |
+| `prompt_builtin/Default.md` | 身份正文（人格 / 角色锚定 / 任务承诺 / 动作边界 / 证据止损 / 工具获取 / 业务链复现 / 记忆与技能沉淀 / 交付质量） |
+| `MECHANISM` | 规则与记忆的机制说明（`prompt_builtin/mechanism.md`）：规则四档、同名覆盖、写在哪一层、记忆分层与 frontmatter 键 |
 | `SYSTEM_TEMPLATE` | 把五个标签装配成 system 的 minijinja 模板 |
 
 \* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。
-行为要求现在只能住 `AGENTS.md` / `.coder/rules/` / 工具 `description`。
+行为要求现在住 `AGENTS.md` / `.coder/rules/` / 内置身份正文 / 工具 `description`。
+
+**宿主规则层已删除（`crates/common/build-in-rules/` 下的 11 份 `coder-*.md`，2026-12 整层移除）**：
+行为条款并入 `Default.md`，机制说明搬成 `MECHANISM`；`common` 的 rust-embed 内嵌与
+`rules::host` 释放模块已删除。旧版本留在 `<数据目录>/rules/` 的 `coder-*.md` 副本由
+`rules/legacy.rs::sweep` 启动时清掉——不清理的话它们会被当成用户全局规则继续进上下文。
 
 内置正文**不参与规则层叠**、不与用户规则同名冲突、也不可通过文件覆盖（只能改代码）。
 单个工具的使用规则不在这些常量里，而在该工具的 `description`（随请求 `tools` 字段下发）。
 
-**机制事实曾经单列一个常量 `MECHANISM_FACTS`（规则与记忆怎么工作），2026-11-19 已整份删除**：
-它的内容先后下沉成独立说明文件，**2026-11-26 起并入规则系统**——源在
-`crates/common/build-in-rules/`，启动释放到 `<数据目录>/rules/coder-*.md`，与其它规则一样
-只列一行介绍、正文按需 `read_file`（`<index>` 标签已随之删除）。
-当初让它常驻的理由是「只给一堆索引行、不给判据，模型会把它们
-当背景噪音」；实测这一千多字符**并不是每轮都需要**，于是判据收窄成一句：
-**不告诉它就会误用的，才常驻**。「三档怎么判定」「上限多少」属于查一次就够——
-模型真要改规则时才去读那份说明。
+**机制事实的载体搬了三次**（同一个东西，不是三份）：2026-11-19 它是常量 `MECHANISM_FACTS`；
+随后下沉成独立说明文件、并入规则系统成为宿主规则；**2026-12 宿主规则层删除后回到内部变量
+`MECHANISM`**（`prompt_builtin/mechanism.md`，经 `{{ mechanism }}` 每轮进 `<rules>`）。
+当初把它从 system 里拿掉的理由是「一千多字符并不是每轮都需要」；现在它回来了，因为
+**规则与记忆的用法一旦不在场，模型会反复问同一件事**（能写哪些 frontmatter 键、放哪一层），
+而那比一千多字符贵。
 
 > 2026-10-23 之前它们是 `crates/app/resources/{prompt,rules}/*.md`，其中 `how-to-write-agent`
 > 一份正文不在提示词里、靠启动时落盘到 `<数据目录>/builtin-rules/` 供模型按路径读取。
@@ -492,7 +496,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 - 契约由测试守（`prompt_builtin::tests` / `prompt_render::tests`）：内置正文**非空、无反斜杠、
   无时间词**；模板必须引用全部内置变量（漏一个 = 那段正文写了却不下发）；模板写坏时退回固定拼接；
   空变量不留空行；身份段不得出现 `【…】` 段头引用；`Default.md` 不得残留上游名字 `Pi`；
-  拆出去的五份规则必须真的编译进宿主内嵌清单且档位不变；
+  拆出/并入的条款必须真的随版本下发，且不得再引用不存在的载体；
   载体说明里不得出现本仓不存在的名字（`.Pi/memory` / `INDEX.md`）。
   跨载体重复由 `frontend/gates/instructionDedup.test.mjs` 守（汉字连续重合 >16 字、英文连续词串
   ≥8 词即红）。英文与中文之间的**语义**重复仍无机械判据——所以通用行为只住
@@ -503,11 +507,10 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
   不再因超预算丢弃段。
   该门禁文件仍在，但只剩**容量**两项：记忆条数 ≤60 与每条记忆必须有 `description`
   （那两条守的是「静默丢东西」，不是字节数）。
-- **身份与规则层分家**：`DEFAULT_ROLE` 只写「我是谁、我怎么说话」；行为要求一律进 `AGENTS.md` /
-  `.coder/rules/` / `crates/common/build-in-rules/coder-*.md`（`DEFAULT_INSTRUCTIONS` 已于 2026-11-20
-  整段删除；2026-11-29 移植指令时把操作性条款拆进宿主规则，正是为了让项目覆盖身份时纪律不丢）。
+- **身份与规则层分家**：`DEFAULT_ROLE` 承载身份与行为条款（2026-12 起宿主规则层的条款已并入）；
+  工作区级行为要求进 `AGENTS.md` / `.coder/rules/`（`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除）。
   客观事实（路径 / 端口 / 库名 / 编码口径）以代码与实测为准，不写进提示词；
-  其中**规则与记忆这两套机制怎么用**住宿主规则 `coder-rules-architecture.md` / `coder-memory-authoring.md`。
+  其中**规则与记忆这两套机制怎么用**住 `MECHANISM`（`prompt_builtin/mechanism.md`）。
   跨工具**调用形状**住在工作区规则 `.coder/rules/工具调用纪律.md`——它随项目走，
   不是每个 agent 都必须一样。
 
@@ -957,8 +960,8 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
    **身份只有这一条来源链**：`.coder/system.md` 与 `.pi/system.md` 两个工作区身份文件
    已删除（操作者要求不再兼容其它编程工具的配置），写了也不生效。
-   内置身份只含人格与说话方式；任务承诺、动作边界、证据止损、工具获取、记忆沉淀这些纪律住宿主规则，
-   所以换掉 `role` 不会让它们一起消失。
+   内置身份（`Default.md`）承载人格、说话方式**与全部行为条款**（2026-12 宿主规则层的 11 份已并入）；
+   所以换掉 `role` 会把这些条款一起换掉——这是“纪律内联进身份”的固有代价。
 3. **没有档位（tier）这一维**：没有任何内置行为契约会被无条件注入。想要「更轻」就把身份本身写轻；
    读数类事实以代码与实测为准。
 4. 追加文件是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
@@ -1766,7 +1769,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 **frontmatter 只有这三个键有天接收方**（`memory.rs::read_item` 是唯一解析点）：
 `name` / `description` / `summary`。**其余键一律被静默忽略**——想加字段必须先改解析器，
-否则写进去等于进黑洞。这条事实同时写进了宿主规则 `coder-memory-authoring.md`，
+否则写进去等于进黑洞。这条事实同时写进了 `prompt_builtin/mechanism.md`（机制说明，每轮进 `<rules>`），
 并由 `prompt_builtin::tests::记忆元数据事实与解析器一致` 双向核对（事实里点名的键必须真被读、
 解析器真读的键必须在事实里点名）。
 
@@ -1777,13 +1780,13 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 （输出必须逐字节稳定，否则每次跑都抖一下上游前缀缓存）。
 
 **没有驱逐，就没有「写进去却不在索引里」这回事**；代价是索引随条目数增长，每轮都买一次 token，
-所以收拾旧条目只能靠写者主动做：合并同主题、删过程叙述、过期的就地改（见宿主规则
-`coder-memory-authoring.md` 的「收拾旧条目」）。
+所以收拾旧条目只能靠写者主动做：合并同主题、删过程叙述、过期的就地改（见 `mechanism.md`
+的「记忆：什么该记、怎么收拾」）。
 `frontend/gates/contextBudget.test.mjs` 盯的是剩下那件事：每条都有 `description`
 （缺 description 时索引行回退到正文首行且**不剥 markdown**，`# 标题` 会连井号一起进提示词）。
 索引体量阀值与条数阀值均已按要求删除。
-行为口径是宿主规则 `coder-memory-distillation.md`（何时落笔、负结果怎么记、什么时候做成技能）与
-`coder-memory-authoring.md`（分层、元数据、怎么收拾）。
+行为口径是内置身份正文（`Default.md` 的记忆与技能沉淀两节：何时落笔、负结果怎么记、什么时候做成技能）
+与 `mechanism.md`（分层、元数据、怎么收拾）。
 
 二进制与读取失败逐条跳过，非 UTF-8 编码（GBK 等）经 `encoding::decode_file_bytes` 正确转码，
 绝不阻塞任务。
@@ -1898,10 +1901,11 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
   `crates/app/src/tools/desc_tests.rs` 的「交付不得在正文与结论块里各写一遍」。
 - **进度汇报不是交付**：模型写到「已完成 A，还剩 B，要不要继续？」就停时，收尾追问只拉回一次
   （`agent/round_support.rs::FINISH_NUDGE_HINT`），拉不回来那段正文就是最终结果——所以「一次做完」
-  必须落在模型侧：`coder-task-commitment.md` 的「进度不是交付」与追问文案点名同一批句式，
-  并把「允许停下来问人」收窄到不可逆删除 / 凭据 / 对外发布三件事；`coder-delivery.md` 同时把
-  `partial` 限死为「被外部挡住」，「还剩几步」不算。两处同在场由 `crates/app/src/tools/desc_tests.rs`
-  的「进度汇报不得当交付」守着（反向对照：删掉任一侧的标记即红）。
+  必须落在模型侧：内置身份正文（`Default.md` 的「No Mid-Process Requests for Approval」与自查闸）
+  与追问文案点名同一批句式，并把「允许停下来问人」收窄到不可逆删除 / 凭据 / 对外发布三件事；
+  `Default.md` 的「三个状态的门槛不一样」同时把 `partial` 限死为「被外部挡住」，「还剩几步」不算。
+  两处同在场由 `crates/app/src/tools/desc_tests.rs` 的「进度汇报不得当交付」守着
+  （反向对照：删掉任一侧的标记即红）。
 - 成功的 `finish_task` 不再渲染工具行（结论就是那张卡）；**失败/未收尾**的调用照常渲染成
   普通工具行，让用户看见它没成功。判据是结果里的 `ok:true` **且** `finished:true`，
   与后端 `agent::last_finish_result` 同口径。

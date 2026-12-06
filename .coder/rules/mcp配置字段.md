@@ -4,8 +4,8 @@ alwaysApply: true
 ---
 # MCP 配置字段
 
-位置与生效方式见注入规则 `crates/common/build-in-rules/coder-*.md`（宿主规则，
-每轮作为 `<capabilities>` 的条目列出，按需 `use_skill` 读取）。
+位置与生效方式见 `.coder/memory/配置与装配.md`（项目级 `.coder/mcp.json` 按**会话 cwd** 解析；
+全局在 `<数据目录>/mcp.json`）。
 
 字段（多写忽略；实现 `mcp/config.rs::McpServerConfig`）：
 

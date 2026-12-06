@@ -327,12 +327,12 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
 /// **反向对照**：把模板里的 `{{ role }}` 换成别的名字（渲染出空串），①即红；
 /// 把 `render_rule_block` 的宿主块删掉，②即红。
 #[test]
-fn 内置正文经模板进场而宿主说明经规则层() {
+fn 内置正文经模板进场而规则说明经规则层() {
     let env = crate::prompt_render::env_text("D:/w", None);
     let dir = std::env::temp_dir().join("coder-rules-host-via-rules");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let host_file = dir.join("coder-规则写在哪.md");
+    let host_file = dir.join("规则写在哪.md");
     std::fs::write(
         &host_file,
         "---\ndescription: 要改规则时读。\n---\n\n正文不该每轮注入\n",
@@ -345,7 +345,7 @@ fn 内置正文经模板进场而宿主说明经规则层() {
         always_apply: false,
         source: host_file.to_string_lossy().to_string(),
         body: "正文不该每轮注入\n".into(),
-        layer: crate::rules::RuleLayer::Host,
+        layer: crate::rules::RuleLayer::Global,
     }];
     let rules_text = crate::rules::render_for_prompt(&rules, &[]);
     let vars = crate::prompt_render::SystemVars::with_builtins(
@@ -368,10 +368,10 @@ fn 内置正文经模板进场而宿主说明经规则层() {
         !out.contains("<index"),
         "`<index>` 标签随 docs 系统整份删除，不得复活: {out}"
     );
-    // 宿主规则：正文按需读，但**介绍行必须在场**，否则模型不知道有这么一份
+    // 全局规则：正文按需读，但**介绍行必须在场**，否则模型不知道有这么一份
     assert!(
-        out.contains("## 宿主自带规则") && out.contains("规则写在哪"),
-        "宿主规则的介绍行没进 `<rules>`——模型根本不知道有它们可读: {out}"
+        out.contains("## 全局规则") && out.contains("规则写在哪"),
+        "全局规则的介绍行没进 `<rules>`——模型根本不知道有它们可读: {out}"
     );
     assert!(
         !out.contains("正文不该每轮注入"),

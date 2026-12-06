@@ -113,9 +113,8 @@ crates/app/src/
   identity.rs                  主 agent 身份正文：角色（Agents/<id>.md）/ 内置 Default（id worker）
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
-                               宿主自带说明也在这一层：`rules/host/` 把
-                               `crates/common/build-in-rules/coder-*.md` 释放到
-                               `<数据目录>/rules/`，覆盖式、只碰 `coder-` 前缀
+                                全局层是 <数据目录>/rules/（只有用户自己的规则）；旧版释放到
+                                那里的 coder-*.md 副本由 rules/legacy.rs 启动时清掉
   memory.rs                    记忆库：跨会话的事实缓存，两层（工作区 `.coder/memory/` / 全局）
   skills.rs                    技能（两层：工作区 .coder/skills / 全局）
   mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）

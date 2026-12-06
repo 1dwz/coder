@@ -97,6 +97,7 @@ pub(super) async fn render_system(
         role: &role,
         role_source: role_input.source,
         rules: &rules,
+        mechanism: crate::prompt_builtin::MECHANISM,
         memory: &memory,
         memory_root: &memory_root,
         capabilities: &capabilities,

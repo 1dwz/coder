@@ -2480,11 +2480,10 @@ fn new_identity() -> crate::settings::ModelIdentity {
 /// token 账单上升，而两边都不报错。反向对照：把轮边界改成「每轮无条件重建 system」→ 本用例红。
 #[tokio::test]
 async fn 未改模型时多轮system逐字节一致() {
-    // 钉住数据目录并先把宿主规则释放一次：`<rules>` 段的内容来自 `<数据目录>/rules/`，
-    // 不钉就会被并行用例抢掉进程级环境变量——那时前几轮拿到一份、后几轮拿到另一份，
-    // 本用例报「system 不一致」而代码完全正确（2026-11 实测：宿主规则正文变长后必现）。
+    // 钉住数据目录：`<rules>` 段的全局层来自 `<数据目录>/rules/`，不钉就会被并行用例
+    // 抢掉进程级环境变量——那时前几轮拿到一份、后几轮拿到另一份，本用例报「system 不一致」
+    // 而代码完全正确（2026-11 实测）。
     let _pin = crate::test_support::pin_data_dir("model-steady-system-data");
-    crate::rules::host::release().expect("释放宿主自带规则应成功");
     let (state, dir) = test_state("model-steady-system");
     let stub = stub_llm(vec![
         sse_tool_call_id("call_1", "list_dir", serde_json::json!({})),
@@ -4685,9 +4684,6 @@ async fn 角色文件只替换角色且追加恒在末尾() {
         "db-agent-system-override-data",
     ));
     let (state, _data) = crate::test_support::state("agent-system-override-state");
-    // 与生产同构：`bootstrap` 启动时会释放宿主自带规则，测试态不跑 bootstrap，只能自己补一次。
-    // 不补的话宿主那批规则不在 `<rules>` 清单里——模型就永远不知道有它们可读。
-    crate::rules::host::release().expect("释放宿主自带规则应成功");
 
     // 没有角色、没有项目文件 → 内置 Default（正文来自 `prompt_builtin::DEFAULT_ROLE`，随二进制走）
     let builtin = build_system_text(&db, &state, &cwd, None, None, &[]).await;
@@ -4722,31 +4718,21 @@ async fn 角色文件只替换角色且追加恒在末尾() {
         !got.contains(crate::prompt_builtin::DEFAULT_ROLE),
         "选中的角色必须替换掉内置 Default 正文: {got}"
     );
-    // ② 只是角色被换了：规则层仍在（`<instructions>` 已随内置契约整段删除，
-    //    宿主说明已并入规则层，仍经 `<rules>` 下发）。
+    // ② 只是角色被换了：规则段仍在（`<instructions>` 已随内置契约整段删除；
+    //    机制说明是内部变量，与角色无关，仍经 `<rules>` 下发）。
     assert!(
         got.contains("<rules"),
-        "覆盖角色不得连带删掉规则层——它不在角色变量里: {got}"
+        "覆盖角色不得连带删掉规则段——它不在角色变量里: {got}"
     );
     assert!(
         !got.contains("<instructions>"),
         "`<instructions>` 标签已删除，不得再出现在 system 里: {got}"
     );
+    // 探针取机制说明的**小节标题**：换了身份之后模型仍要知道规则与记忆怎么写。
+    // 这正是「机制说明不能住身份」的理由——住身份就会随角色一起被替换掉。
     assert!(
-        got.contains("## 宿主自带规则"),
-        "宿主规则的来源说明没进 `<rules>`：{got}"
-    );
-    // 探针取的是 `coder-delivery.md` 的**小节标题**，不是某一句措辞：措辞会被重写
-    // （本轮就重写过一次），标题才代表「这份规则的正文在场」。换标题要同改这里。
-    assert!(
-        got.contains("## 唯一出口"),
-        "alwaysApply 宿主规则的正文必须每轮注入: {got}"
-    );
-    // 2026-11-29 拆出的纪律住宿主规则，就是为了这一幕：换掉身份后它们仍在场。
-    // 探针同样取小节标题——措辞会重写，标题代表「这份规则正文在场」。
-    assert!(
-        got.contains("## 开工即跑到底") && got.contains("## 按影响面分类，不按目录分类"),
-        "换掉身份后，任务承诺与动作边界两份 alwaysApply 规则必须仍在: {got}"
+        got.contains("## 路径速查") && got.contains("## 四档与同名覆盖"),
+        "换掉身份后，规则与记忆的机制说明必须仍在 `<rules>` 段里: {got}"
     );
     // 已删的旧规则名不得再出现在清单里（不然模型会去 `read_file` 一个不存在的文件）。
     for gone in ["coder-config-facts", "coder-model-list", "coder-INDEX"] {

@@ -1,22 +1,16 @@
 use super::*;
 
-/// 注入规则的载体：宿主规则目录里剩下的那几份（`build-in-rules/coder-*.md`）。
-///
-/// 2026-11 的沿革：事实先住内置技能正文（`builtin_skills::BODY`），技能删除后搬到按需的
-/// `coder-config-facts.md`，随后操作者把那份速查与模型列表页删掉了（规则/记忆上限这类读数
-/// 不再进提示词）。现在事实分散在几份 alwaysApply 规则里，判据跟着剩下的文本走。
-const CONFIG_FACTS: &str = concat!(
-    include_str!("../../../common/build-in-rules/coder-rules-architecture.md"),
-    "\n",
-    include_str!("../../../common/build-in-rules/coder-memory-authoring.md"),
-);
+/// 机制事实取内部变量：规则与记忆的机制说明现在就是 [`MECHANISM`]。
+const CONFIG_FACTS: &str = MECHANISM;
 
-/// 常量清单：改文案时这张表就是「哪些正文随版本发布」的唯一出处。
+/// 机制事实的载体：规则段里的**机制说明**（[`MECHANISM`]，内部变量，不是规则文件）。
 ///
-/// `MECHANISM_FACTS` 已不在表里（2026-11 下沉，2026-11-26 又并入规则系统）：
-/// 规则与记忆的机制说明现在是 `crates/common/build-in-rules/coder-*.md` 里的**普通规则**，
-/// 带 `description` 就只留一行介绍、正文按需读。守它的两道护栏（键白名单、条数上限）
-/// 见 `prompt_builtin/tests.rs` 的 `记忆元数据事实与解析器一致` / `记忆条数上限事实与常量一致`。
+/// 沿革：事实先住内置技能正文（`builtin_skills::BODY`），技能删除后搬到按需的
+/// `coder-config-facts.md`，随后操作者把那两份删了。2026-12 宿主规则层整层删除后，
+/// 规则与记忆的机制说明搬成内部变量——下面的判据跟着它走。
+///
+/// `MECHANISM` 已不在表里（2026-12 并入规则系统后也不在）：它不再是「另一套载体」，
+/// 而是随 `{{ mechanism }}` 每轮下发的一段正文。
 fn all() -> Vec<(&'static str, &'static str)> {
     vec![("DEFAULT_ROLE", DEFAULT_ROLE)]
 }
@@ -163,7 +157,7 @@ fn 契约引用的载体与仓库实况一致() {
     for needle in [
         "<工作区>\\.coder\\rules\\*.md",
         "<工作区>\\AGENTS.md",
-        "<数据目录>\\rules\\coder-*.md",
+        "<数据目录>\\rules\\*.md",
         "%APPDATA%\\coder\\memory\\*.md",
     ] {
         assert!(
@@ -221,46 +215,35 @@ fn 身份正文来自移植后的Default且无上游残留() {
     );
 }
 
-/// 拆出来的操作性条款必须真的随宿主规则下发。
+/// 规则与记忆的机制说明是**内部变量**，必须真的随模板每轮下发。
 ///
-/// 为什么不能只断言文件存在：`common` 的内嵌清单是**编译期快照**，只改 md 不重编，
-/// 仓库里文件齐全而二进制里没有——现象是「规则写了等于没写」。这里对着编译进本 crate
-/// 的内嵌资源断言，正是为了把那种状态判红。
+/// 为什么不能只断言常量非空：`{{ mechanism }}` 漏进模板就等于这段正文写了却不下发，
+/// 而现象是「模型又问一遍记忆能写哪些字段」——不报错，也没有任何用例会红。
+/// 反向对照：把 `{{ mechanism }}` 从 `SYSTEM_TEMPLATE` 的 `<rules>` 里删掉 → 本用例红。
 #[test]
-fn 身份拆出的规则都随宿主下发() {
-    let rules: [(&str, bool); 5] = [
-        ("coder-task-commitment.md", true),
-        ("coder-blast-radius.md", true),
-        ("coder-evidence-and-limits.md", true),
-        ("coder-tool-acquisition-and-chain.md", false),
-        ("coder-memory-distillation.md", false),
-    ];
-    for (name, always) in rules {
-        let src = crate::rules::host::embedded(name)
-            .unwrap_or_else(|| panic!("{name} 不在宿主内嵌清单里——重编 `common` 后再跑"));
-        assert!(src.starts_with("---"), "{name} 首部必须是 frontmatter");
-        let has_always = src.lines().any(|l| l.trim() == "alwaysApply: true");
-        assert_eq!(
-            has_always, always,
-            "{name} 的档位变了：每轮注入的条款必须 alwaysApply: true，按需的保持 description 档"
-        );
+fn 规则与记忆机制作为内部变量随每轮下发() {
+    assert!(!MECHANISM.trim().is_empty(), "机制说明不得为空");
+    assert!(
+        SYSTEM_TEMPLATE.contains("{{ mechanism }}"),
+        "模板没引用 `{{{{ mechanism }}}}`——机制说明写了却不下发"
+    );
+    for needle in ["alwaysApply", "globs", "四档与同名覆盖"] {
+        assert!(MECHANISM.contains(needle), "机制说明缺 {needle}");
     }
 }
 
 /// 要求使用 `todo_write` 这条指令必须落在 `todo_write` 自己的说明里。
-/// 记忆分层判据必须随宿主下发，且**默认层是工作区**。
+/// 记忆分层判据必须随规则段下发，且**默认层是工作区**。
 ///
 /// 为什么需要这道护栏：这条判据只活在文本里——没有任何代码能判定「这条事实属于哪个项目」。
 /// 而它被删掉或改回去的症状是**静默**的：模型又开始把项目事实写进全局层，全局库被所有
-/// 无关工作区读到，既污染检索又挤占条数上限，两边都不报错，也没有任何用例会红。
+/// 无关工作区读到，既污染检索又占索引，两边都不报错，也没有任何用例会红。
 /// 探针取小节标题而不是整句措辞：措辞会被重写，标题代表「这一节还在」。
-/// 反向对照（已实测）：把标题 `## 先分层，再落笔` 改名 → 本用例红。
+/// 反向对照（已实测）：把标题 `## 记忆：先分层，再落笔` 改名 → 本用例红。
 #[test]
-fn 记忆分层判据随宿主下发且默认工作区层() {
-    let body = crate::rules::host::embedded("coder-memory-authoring.md").unwrap_or_else(|| {
-        panic!("coder-memory-authoring.md 不在宿主内嵌清单里——重编 `common` 后再跑")
-    });
-    for needle in ["## 先分层，再落笔", "**默认层是工作区。**"] {
+fn 记忆分层判据随规则段下发且默认工作区层() {
+    let body = CONFIG_FACTS;
+    for needle in ["## 记忆：先分层，再落笔", "**默认层是工作区。**"] {
         assert!(
             body.contains(needle),
             "记忆分层判据缺 {needle}：模型会照「哪个目录活得更久」挑层，项目事实又写进全局层"

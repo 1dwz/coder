@@ -1,7 +1,7 @@
 # 工作区约定（coder）
 
-> 客观事实以代码与实测为准；宿主侧的路径 / 端口这类事实住注入规则
-> （`crates/common/build-in-rules/coder-*.md`）。行为要求只能住本文件与 `.coder/rules/`。
+> 客观事实以代码与实测为准；宿主侧的路径 / 端口这类事实住 `.coder/memory/配置与装配.md`。
+> 行为要求只能住本文件与 `.coder/rules/`。
 > 本文件只写**本工作区特有**的路径、命令与门槛；不要把同一句要求抄两份——抄两份就会改一处漏一处。
 
 ## 核心规则：服务器权威
@@ -31,22 +31,23 @@
 `.coder/rules/`、`.coder/memory/`、`AGENTS.md` 都是**工作区层**：只在本目录生效，
 不进二进制、不影响别的工作区，换个 cwd 就看不见。别把它们当成「已经发布的能力」。
 
-要让一条规则或说明**全局生效**（所有工作区都能看到），只有一条路：
+要让一条要求**全局生效**（所有工作区都能看到、每轮都在场），落点只有内置正文：
 
-1. 写进 `crates/common/build-in-rules/coder-<主题>.md`，首部带 `name` 与 `description`
-   （`description` 写「什么时候该读」，它决定正文是否每轮注入）。
-2. **同一次改动里重新构建部署**——`build.ps1` 跑完，它被释放到 `<数据目录>/rules/`，
-   作为宿主层规则参与所有工作区的注入。**只改仓库里的 md 不构建，等于一条没人看得见的规则**
-   （rust-embed 是编译期快照，不重建二进制里还是旧清单）。
+1. 行为条款写 `crates/app/src/prompt_builtin/Default.md`（内置 Default 身份，进 `<role>`）；
+   规则 / 记忆的机制写 `crates/app/src/prompt_builtin/mechanism.md`（内部变量，进 `<rules>`）。
+2. **同一次改动里重新构建部署**——两者都是 `include_str!` 编译期快照，
+   **只改仓库里的 md 不构建，等于一段没人看得见的正文**。
 
-**写什么内容才算对**：内置规则发给的是**别人的**工作区，那里通常没有本仓的源码树与构建脚本。
+**写什么内容才算对**：这两份发给的是**别人的**工作区，那里通常没有本仓的源码树与构建脚本。
 判据与五类错位形态见 `.coder/rules/内置规则维护.md`；机械判据是
-`frontend/gates/builtinRuleScope.test.mjs`。
+`frontend/gates/builtinRuleScope.test.mjs`（扫的正是那两份正文）。
 
-**修改既有宿主规则时同样要立刻构建**：`build-in-rules/` 与磁盘上的 `<数据目录>/rules/coder-*`
-是「源」与「副本」的关系，启动时整份覆盖——改了源不部署，副本不会更新。
+**宿主规则层已删除（2026-12 整层移除）**：`crates/common/build-in-rules/`、`common` 的 rust-embed 内嵌、
+`rules::host`、`<数据目录>/rules/coder-*.md` 的释放与覆盖都不在了。那一批 11 份的正文一部分
+已并入内置身份（行为条款），一部分搬成 `mechanism.md`。磁盘上旧版本留下的 `coder-*.md` 副本
+由 `rules::legacy::sweep` 启动时清掉。
 
-优先级：**宿主 < `<数据目录>/rules/` 下的用户全局规则 < `.coder/rules/` 工作区规则**，
+优先级：**`<数据目录>/rules/` 下的用户全局规则 < `.coder/rules/` 工作区规则**，
 同名时更具体那层整体覆盖（不是合并）。
 
 ## 验证纪律

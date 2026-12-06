@@ -117,9 +117,9 @@ SYSTEM_TEMPLATE            装配模板（五个标签）
 `身份段不含段头引用`。行为要求现在只能住 `AGENTS.md` / `.coder/rules/` / 工具 `description`。
 
 2026-11-18 之前还有 `ENGINEERING_FACTS`（路径 / 端口 / 库名 / 编码口径 / 工具命名空间），
-它与后来拆出的机制事实一起迁到了注入规则
-`crates/common/build-in-rules/coder-*.md`（当时是内置技能正文，2026-11 技能整族删除后改为规则），
-事实页后来又被删掉，现在这两类事实以代码为准，见 §7.4。
+它曾与后来拆出的机制事实一起迁到宿主规则层（当时是内置技能正文，2026-11 技能整族删除后改为规则）。
+**2026-12 宿主规则层整层删除**：工程事实以代码与实测为准（见 §7.4），机制事实回到内部变量
+`MECHANISM`（`prompt_builtin/mechanism.md`，经 `{{ mechanism }}` 进 `<rules>` 末尾）。
 
 **字数 / 体积不设上限**（2026-11 操作者要求整族删除，2026-11-20 又删了契约那一项）：
 目前只剩 system 全长、alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条，
@@ -134,32 +134,29 @@ SYSTEM_TEMPLATE            装配模板（五个标签）
 若目录存在，直接删掉即可。
 
 **单个工具的使用规则不在这些常量里**，而在该工具的 `description`——它随请求 `tools` 字段
-原生下发，是模型最可靠的可见面。同一句要求只能住一处：行为要求进 `AGENTS.md` / `.coder/rules/`，
-单工具专属进该工具 `description`，客观事实进注入规则（规则/记忆机制进
-`crates/common/build-in-rules/coder-*.md`，释放到 `<数据目录>/rules/` 后被当作普通规则，
-按需 `read_file`），
+原生下发，是模型最可靠的可见面。同一句要求只能住一处：行为要求进 `AGENTS.md` / `.coder/rules/`
+或内置身份正文，单工具专属进该工具 `description`，
 跨工具**调用形状**（同轮批量 / 真依赖分步 / 专用工具优先）进工作区规则
 `.coder/rules/工具调用纪律.md`——它随项目走，不是每个 agent 都必须一样。
 
-**「全局行为契约」住宿主规则**：`crates/common/build-in-rules/coder-delivery.md`（交付）与
-`coder-tool-usage.md`（工具使用）带 `alwaysApply: true`，正文**每轮整段注入** `<rules>`
-（紧跟 `<role>`，所有工作区）。两者**分家**：交付格式与工具纪律
-是两种读者、两种改因，混在一份里改一处要翻过整段才找得到。它取代的是当年 `<instructions>` 的位置，但载体不同：
-仍是普通规则文件，改一句话不需要动模板，也不会与规则系统成为两套机制。
-2026-11-29 移植 Pi 指令时又加了三份同档的规则（`coder-task-commitment.md` /
-`coder-blast-radius.md` / `coder-evidence-and-limits.md`），理由同样是「换掉身份不能换掉纪律」。
-**不要为了「加一段总是要看的要求」去改 `SYSTEM_TEMPLATE`**：模板里的固定段只能是身份，
-其余靠规则层（`alwaysApply` 就是其「每轮注入」档）。
+**「全局行为要求」的载体搬过一次（2026-12）**：曾经它们是宿主规则
+（`coder-delivery.md` / `coder-tool-usage.md` / `coder-task-commitment.md` / `coder-blast-radius.md` /
+`coder-evidence-and-limits.md` 等 11 份，`alwaysApply: true` 的正文每轮进 `<rules>`，
+理由正是「换掉身份不能换掉纪律」）。宿主规则层整层删除后，这些条款**并入了内置身份正文
+`Default.md`**——代价是它们会随角色一起被替换（选别的角色就不在了），这是操作者接受的取舍。
+**不要为了「加一段总是要看的要求」去改 `SYSTEM_TEMPLATE`**：模板里的固定段只能是身份与机制说明。
 
-**身份与别的载体必须分家**（原因见 §2）：把行为要求并进身份后，换一份角色就会
-顺手把它们整段换掉，且没有任何报错。**这道判据现已没有机械门禁**——契约 2026-11-20 删除时，
-守它那几道用例一并移除；现存的只有 `prompt_builtin::tests::内置正文无红线`（非空 / 无反斜杠 /
-无时间词）与 `身份段不含段头引用`（`【…】` 死指针）。
+**身份与别的载体分家**（原因见 §2）：把行为要求并进身份后，换一份角色就会
+顺手把它们整段换掉，且没有任何报错。2026-12 起这个取舍已经落地为现状（条款就在身份里），
+所以只剩两道相关护栏：`prompt_builtin::tests::内置正文无红线`（非空 / 无反斜杠 / 无时间词）与
+`身份段不含段头引用`（`【…】` 死指针）；**真正把「机制不能被角色换掉」钉住的**是
+`规则与记忆机制作为内部变量随每轮下发` 与 `agent::tests::角色文件只替换角色且追加恒在末尾`。
 
 **拒绝域的沿革**：2026-11-20 曾整段删除（操作者要求「彻底删除」），守它的
 `身份段的拒绝口径与拒绝域一致` 也一并移除；2026-11-29 随 Pi 正文移植，拒绝口径以
-**规则**形式回到 `coder-task-commitment.md`（勒索 / 加密器、木马、远控三类之外不设拒答），
-不再住在身份里。`身份段不含段头引用` 继续守着：身份段不得出现任何 `【…】` 段头
+**宿主规则**形式回到 `coder-task-commitment.md`（勒索 / 加密器、木马、远控三类之外不设拒答）；
+2026-12 宿主规则层删除后，它回到了 `Default.md` 的「Scope of Task Rejections」一节。
+`身份段不含段头引用` 继续守着：身份段不得出现任何 `【…】` 段头
 引用——正文经 `include_str!` 进二进制，**不存在**「引用没定义」的落盘副本问题
 （旧的 `Models/` 播种机制已随目录一起删除）；移植时上游的 `【…】` 段头已全部改成 `##` 标题。
 相应地，移植正文里的反斜杠路径已全部改写成正斜杠。
@@ -188,7 +185,7 @@ SYSTEM_TEMPLATE            装配模板（五个标签）
 | 过期时 | 读者按它执行，做错事 | 读者按它判断，判断错 |
 | 护栏 | 字数/体积/条数**均不设上限**（旧的四条棘轮已随 `contextBudget.test.mjs` 的断言一起删除）；跨载体逐句重复仍由 `frontend/gates/instructionDedup.test.mjs` 守 | 同文件（每条必须有 `description`；旧条数 ≤60 已随上限删除）；跨引用由 `frontend/gates/refIntegrity.test.mjs` ② 的**模块级定义**判据守 |
 
-两条由此得出的硬口径（行为要求住宿主规则 `coder-memory-distillation.md` 与 `coder-memory-authoring.md`，这里是**为什么**）：
+两条由此得出的硬口径（行为要求住内置身份正文 `Default.md`，机制说明住 `MECHANISM`，这里只讲**为什么**）：
 
 - **新增前先看条数**：记忆触顶时 `collect` 会按分数丢条目，而丢哪条不是写者决定的 ——
   所以「写进去」不等于「还在索引里」。这也是为什么 `contextBudget.test.mjs` 盯的是条数
@@ -223,18 +220,16 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 | 类别 | 判据 | 载体 | 何时进场 |
 |---|---|---|---|
-| **常驻** | 不告诉它，它会**误用已注入的内容** | `DEFAULT_ROLE` / `env` / `rules`（`AGENTS.md` + alwaysApply 规则） | 每轮 |
+| **常驻** | 不告诉它，它会**误用已注入的内容** | `DEFAULT_ROLE`（身份 + 行为条款）/ `env` / `rules`（`AGENTS.md` + alwaysApply 规则）/ `mechanism`（机制说明） | 每轮 |
 | **身份** | 换掉它只是「换一个人来干」，不是「少说一句」 | 角色文件 `Agents/<id>.md`，缺省回落 `prompt_builtin::DEFAULT_ROLE` | 每轮按来源解析 |
-| **注入规则** | 不告诉它，它只是**多查一次** | `crates/common/build-in-rules/coder-*.md` | 随规则档位（`alwaysApply` 八份、Description 档两份） |
-| **按需规则** | 同上，且正文只对特定任务有用 | `<数据目录>/rules/coder-*.md`（宿主自带，带 `description`） | 模型 `read_file` 时 |
+| **规则** | 不告诉它，它只是**多查一次** | 全局 `<数据目录>/rules/` 与工作区 `.coder/rules/` | 随规则档位（`alwaysApply` / `globs` / `description`） |
 
-这条线的由来（2026-11-19 修正）：`MECHANISM_FACTS` **已整份删除**——它原先按「规则与记忆怎么工作」
-每轮都在，理由是只给一堆索引行、不给判据，模型会把它们当背景噪音。但实测这一千多字符
-**不是每轮都需要**，于是下沉成独立的说明文件；2026-11-26 起这些文件并入规则系统
-（`crates/common/build-in-rules/` → `<数据目录>/rules/`），system 里只留规则介绍行。
-判据不变：**不告诉它就会误用的，才常驻**。
-而「数据目录在哪、端口多少、改完何时生效」属于**查一次就够**，搬进技能——它不改变行为，
-只影响会不会多调一次工具。
+这条线的由来（三段）：2026-11-19 `MECHANISM_FACTS` 被从 system 里拿掉——理由是「一千多字符
+不是每轮都需要」；随后它下沉成说明文件并于 2026-11-26 并入规则系统成为宿主规则；
+**2026-12 宿主规则层整层删除后它回到内部变量 `MECHANISM`**，重新每轮进 `<rules>`，
+因为「规则与记忆的用法不在场」的代价是模型反复问同一件事（能写哪些键、放哪一层），
+比一千多字符贵。判据本身不变：**不告诉它就会误用的，才常驻**；
+而「数据目录在哪、端口多少、改完何时生效」属于**查一次就够**，以代码与记忆为准。
 
 ### 7.1 为什么没有「档位」
 
@@ -270,7 +265,11 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 `prompt_builtin::DEFAULT_ROLE`（内置 Default 正文）。
 用户视角的语义见 `docs/CONFIGURATION.md` §2.9。
 
-### 7.4 注入规则（`crates/common/build-in-rules/`）
+### 7.4 宿主规则层（`crates/common/build-in-rules/`，**已删除**）
+
+> **2026-12 现状**：这一层**已整层移除**——目录、rust-embed 内嵌、`rules::host` 释放模块全不在了。
+> 行为条款并入内置身份正文，机制说明搬成内部变量 `MECHANISM`；磁盘上旧副本由
+> `rules::legacy::sweep` 启动时清掉。下面保留的是它当时的形态（读时按本条校正）。
 
 启动时先删掉 `<数据目录>/rules/` 下的全部 `coder-*.md`，再按内嵌清单整份写回；
 写回的就是普通规则文件，按规则系统自己的档位进上下文：
@@ -295,9 +294,9 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 | 内容 | 住哪 |
 |---|---|
 | 身份 | `prompt_builtin::DEFAULT_ROLE`（`Default.md` 正文；可被角色文件 `Agents/<id>.md` 替换） |
-| 行为纪律（所有工作区） | `crates/common/build-in-rules/coder-*.md`（按档位进 `<rules>`；`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 删除） |
+| 行为纪律（所有工作区） | 内置身份正文 `Default.md`（进 `<role>`；2026-12 起宿主规则层的条款已并入） |
 | 行为纪律（本项目） | `AGENTS.md` + `.coder/rules/` |
-| 规则与记忆怎么工作 | `crates/common/build-in-rules/coder-rules-architecture.md` 等宿主规则（按需 `read_file`） |
+| 规则与记忆怎么工作 | `prompt_builtin/mechanism.md`（`MECHANISM`，每轮进 `<rules>`） |
 | 环境（cwd / OS / 模型） | `prompt_render::env_text` |
 | 规则本体 | `AGENTS.md` + `.coder/rules/` |
 | 记忆本体 | `.coder/memory/`（正文按需读） |
