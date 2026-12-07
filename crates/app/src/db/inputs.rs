@@ -33,8 +33,16 @@ impl Db {
     ) -> anyhow::Result<Option<RunInput>> {
         let ts = crate::clock::now_rfc3339();
         let conn = self.lock()?;
+        // 只数**还没落成消息**的那些：`MAX_INPUTS_PER_RUN` 约束的是「待注入队列的深度」，
+        // 而旧实现数的是「本 run 累计插入」。两者在长任务里必然分叉：每条输入落成消息后
+        // `message_id` 被回填、`consumed=1`，但行要到 `finish_run` 才删（`db/runs.rs`）——
+        // 于是累计到第 100 条时，**内存队列早已空着、模型也早就消费完了**，插入却仍被拒
+        // （429 + `InputFull`），用户没有任何办法清空那个计数（2026-12 审查 P3）。
+        //
+        // 表规模仍是有界的：待注入行受本条上限，已消费行靠 run 结束时整批删
+        // （`finish_run` 的同一事务），而它们的累积速率受人工输入限制。
         let pending: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM run_inputs WHERE run_id=?1",
+            "SELECT COUNT(*) FROM run_inputs WHERE run_id=?1 AND message_id IS NULL",
             [run_id],
             |r| r.get(0),
         )?;
@@ -183,6 +191,37 @@ impl Db {
             images: images.map(String::from),
             created_at: ts,
         })
+    }
+
+    /// 有排队任务、但该会话没有任何「待跑 / 在跑」run 的会话 id。
+    ///
+    /// **兜底扫描用**，与哪条路径收尾无关。
+    ///
+    /// # 为何必须有
+    ///
+    /// [`crate::agent::promote_queued_run`] 的调用点都是「某条特定终态路径」
+    /// （`finalize_run` / `finalize_panicked_run` / 队列端点）。新增一条终态路径就会漏：
+    /// 实测「取消一个还没注册内存 entry 的 pending run」之后，`run_dispatch` 读到
+    /// `cancelled` 直接返回，该会话的队列**永久停住**——界面照旧显示「排队中」，
+    /// 重启也不自愈（`recover_runs` 不碰队列）（2026-12 审查 P1）。
+    ///
+    /// 单轮上限：一次只捞 `limit` 个会话，不把整表扫进内存（7x24 的内存有界）。
+    /// 被漏掉的那些不是永久丢：下一轮维护继续捞。
+    /// 单轮最多检查多少个会话。漏掉的不是永久丢：下一轮维护继续捞。
+    const STALLED_QUEUE_SWEEP_LIMIT: usize = 200;
+
+    pub fn sessions_with_stalled_queue(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT q.session_id FROM run_queue q \
+             WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = q.session_id \
+             AND r.status IN ('pending','running')) \
+             ORDER BY q.session_id LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([Self::STALLED_QUEUE_SWEEP_LIMIT as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// 取出队首（FIFO）并**原子删除**——「取出即出队」，避免并发/重启下同一条被提交两次。

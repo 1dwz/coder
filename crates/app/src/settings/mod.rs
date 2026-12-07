@@ -324,6 +324,10 @@ pub const POLISH_MODEL_KEY: &str = "llm_polish_model";
 /// 读库失败时返回空串，**只用于展示**；执行期走 [`resolve_model`]，那边把读失败
 /// 与「没配」分开处理（读失败会让 `load_models` 返回空表 → 无可用模型 → 跳过标题生成，
 /// 而不是静默换一个模型去冒用别人的额度）。
+///
+/// **要据此做判断（比如算「谁在用这个模型」）必须用 [`Self::title_model_name_checked`]**：
+/// 空串与「读不到」在选项上分不开，而后果是「一次瞬时读失败 → 提示行说没人用它 →
+/// 用户删掉了一个正在服役的模型」。
 pub fn title_model_name(db: &Db) -> String {
     get(db, TITLE_MODEL_KEY).trim().to_string()
 }
@@ -440,6 +444,14 @@ pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result
 ///
 /// 返回 `模型名 → 引用它的用途描述`（有序，便于展示与断言）。
 ///
+/// # 为何返回 `Result`
+///
+/// 三处全局用途都是「读不到就当没配」的宽松读，而**这里不能宽松**：空串与读失败在
+/// `String` 上分不开，于是一次瞬时读失败会让清单少报一项 → 设置页显示「没被引用」→
+/// 用户删掉一个正在服役的默认模型（2026-12 审查 P3；与该次「默认模型被静默换掉」
+/// 的事故同形，只是触发原因变成一次读失败）。读不出就 500，让用户重试，而不是给一份
+/// 「看起来很确定」的错清单。
+///
 /// # 为什么会话级指定也要算进来
 ///
 /// `session_models`（`{会话 id → 模型名}`）是**第四处**引用：任务会话可以单独指定模型。
@@ -452,18 +464,18 @@ pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result
 pub fn references(
     db: &Db,
     session_models: &std::collections::BTreeMap<String, String>,
-) -> std::collections::BTreeMap<String, Vec<String>> {
+) -> anyhow::Result<std::collections::BTreeMap<String, Vec<String>>> {
     let mut out: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
-    let name = default_model_name(db);
+    let name = default_model_name_checked(db)?;
     if !name.trim().is_empty() {
         out.entry(name).or_default().push("默认模型".to_string());
     }
-    let title = title_model_name(db);
+    let title = db.get_setting(TITLE_MODEL_KEY)?.unwrap_or_default();
     if !title.trim().is_empty() {
         out.entry(title).or_default().push("会话标题".to_string());
     }
-    let polish = polish_model_name(db);
+    let polish = db.get_setting(POLISH_MODEL_KEY)?.unwrap_or_default();
     if !polish.trim().is_empty() {
         out.entry(polish).or_default().push("指令优化".to_string());
     }
@@ -479,7 +491,7 @@ pub fn references(
             .or_default()
             .push(format!("{n} 个会话指定"));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -104,7 +104,7 @@ fn 标题模型绑定_写入生效与失效回落() {
 
     // 引用表要能说出「谁在用这个模型」（删模型时的提示靠它）
     db.set_setting(TITLE_MODEL_KEY, "便宜").unwrap();
-    let refs = references(&db, &Default::default());
+    let refs = references(&db, &Default::default()).unwrap();
     assert_eq!(refs.get("便宜").unwrap(), &vec!["会话标题".to_string()]);
     assert_eq!(refs.get("A").unwrap(), &vec!["默认模型".to_string()]);
 
@@ -160,7 +160,7 @@ fn 优化模型绑定_生效且与标题互不影响() {
     // ⑤ 引用表说得出「谁在用这个模型」（删模型时的提示靠它）
     db.set_setting(POLISH_MODEL_KEY, "快").unwrap();
     assert_eq!(
-        references(&db, &Default::default()).get("快").unwrap(),
+        references(&db, &Default::default()).unwrap().get("快").unwrap(),
         &vec!["指令优化".to_string()]
     );
 
@@ -277,7 +277,7 @@ fn 模型设置驱动传输计划() {
 fn 引用计数覆盖各用途() {
     let (db, dir) = tmp_db("coder-test-model-refs");
     save_models(&db, &[model("A", "http://a"), model("B", "http://b")], "A").unwrap();
-    let refs = references(&db, &Default::default());
+    let refs = references(&db, &Default::default()).unwrap();
     assert_eq!(refs.get("A").unwrap(), &vec!["默认模型".to_string()]);
     // 未被引用的模型不出现在表里（界面据此显示「未被引用」）
     assert!(!refs.contains_key("B"));
@@ -290,7 +290,7 @@ fn 同一个模型被两个用途引用时都列出来() {
     let (db, dir) = tmp_db("coder-test-model-refs-same");
     save_models(&db, &[model("A", "http://a")], "A").unwrap();
     db.set_setting(TITLE_MODEL_KEY, "A").unwrap();
-    let refs = references(&db, &Default::default());
+    let refs = references(&db, &Default::default()).unwrap();
     assert_eq!(
         refs.get("A").unwrap(),
         &vec!["默认模型".to_string(), "会话标题".to_string()],
@@ -373,7 +373,7 @@ fn 引用计数包含会话级指定() {
         // 空串是「跟随默认」（`session_models::set` 用空串表示清除），不算引用
         ("s3".to_string(), String::new()),
     ]);
-    let refs = references(&db, &sessions);
+    let refs = references(&db, &sessions).unwrap();
     assert_eq!(
         refs.get("A").unwrap(),
         &vec!["默认模型".to_string(), "2 个会话指定".to_string()],
@@ -382,7 +382,7 @@ fn 引用计数包含会话级指定() {
     // 只被会话引用、没被三处全局用途引用的模型同样要报（否则删它时零提示）
     let sessions_b = std::collections::BTreeMap::from([("s9".to_string(), "B".to_string())]);
     assert_eq!(
-        references(&db, &sessions_b).get("B").unwrap(),
+        references(&db, &sessions_b).unwrap().get("B").unwrap(),
         &vec!["1 个会话指定".to_string()]
     );
     let _ = std::fs::remove_dir_all(&dir);

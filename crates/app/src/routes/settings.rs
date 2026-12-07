@@ -256,14 +256,15 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
     // 每次打开设置页都白跑一个子进程（见 `.coder/rules/7x24服务器标准.md` 的有界性要求）。
     let lan_urls = if lan_enabled { lan_urls() } else { Vec::new() };
     // 会话级模型指定也是引用：改名/删除模型时那些会话会静默回落。读失败**不得**当成
-    // 「没有会话指定」——那会让提示行凭一个读故障就说「没人用它」。降级留痕后继续
-    // 给其余三处（设置页整体可用性优先于一条提示文案）。
+    // 「没有会话指定」，也不得降级成空表——空表会让提示行凭一个读故障就说「没人用它」，
+    // 用户据此删掉一个正在服役的模型。与上方每一次读同口径：读不出就 500，让用户重试。
     let session_models = match crate::session_models::load_checked(&state.db) {
         Ok(m) => m,
-        Err(e) => {
-            tracing::warn!(error = %e, "读取会话级模型指定失败，模型引用清单不完整");
-            Default::default()
-        }
+        Err(e) => return server_err(e),
+    };
+    let model_references = match crate::settings::references(&state.db, &session_models) {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
     };
     Json(SettingsDto {
         skills_dir,
@@ -272,7 +273,7 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         llm_title_model,
         llm_polish_model,
         model_purposes: purpose_views(&state),
-        model_references: crate::settings::references(&state.db, &session_models),
+        model_references,
         thinking: ThinkingOptions::current(),
         lan_enabled,
         lan_urls,

@@ -152,3 +152,70 @@ fn 取证读数_主库大小与创建时间可用() {
         "应能读到主库创建时间（Windows 支持创建时间）"
     );
 }
+
+/// 兜底扫描：**有排队条目、但会话没有任何 pending/running run** 的会话必须被捞出来。
+///
+/// 为何必须有：`promote_queued_run` 的调用点全是「某条特定终态路径」，新增一条就漏。
+/// 实测「取消一个还没注册内存 entry 的 pending run」之后，该会话队列永久停住
+/// （界面照旧显示「排队中」，重启也不自愈）。维护轮靠这条查询按库里事实兜底。
+///
+/// 反向对照：把查询里的 `NOT EXISTS (...) r.status IN ('pending','running')` 去掉
+/// → 第一条红（有在跑任务的会话也被报成停滞，维护轮会去重复推进）。
+#[test]
+fn 队列停滞扫描只看库里没有待跑任务_在跑任务的会话_() {
+    let dir = std::env::temp_dir().join("coder-test-stalled-queue");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let idle = db.create_session(r"D:\tmp\stalled-a").unwrap();
+    let busy = db.create_session(r"D:\tmp\stalled-b").unwrap();
+
+    db.enqueue_run(&idle.id, "排着没人推", None).unwrap();
+    db.enqueue_run(&busy.id, "有在跑的", None).unwrap();
+    db.create_run_if_idle(&busy.id, "跑着呢", None).unwrap();
+
+    let stalled = db.sessions_with_stalled_queue().unwrap();
+    assert!(
+        stalled.contains(&idle.id),
+        "空闲但有排队的会话必须被捞出来: {stalled:?}"
+    );
+    assert!(
+        !stalled.contains(&busy.id),
+        "有 pending/running run 的会话不得被当成停滞（否则维护轮会重复推进）: {stalled:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 已消费的补入输入**不得**占「待注入」名额。
+///
+/// 旧口径数的是「本 run 累计插入」：每条输入落成消息后 `message_id` 被回填、`consumed=1`，
+/// 但行要到 `finish_run` 才删。于是长任务里累计到上限时，内存队列早已空着、模型早就
+/// 消费完了，再插入仍被拒（429 + `InputFull`）——用户没有任何办法清空那个计数
+/// （2026-12 审查 P3）。
+///
+/// 反向对照：把计数 SQL 改回 `WHERE run_id=?1`（不带 `message_id IS NULL`）→ 本条红。
+#[test]
+fn 已消费的补入输入不占待注入名额() {
+    let dir = std::env::temp_dir().join("coder-test-inputs-consumed");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\inputs-consumed").unwrap();
+    let run = db.create_run_if_idle(&s.id, "长任务", None).unwrap();
+
+    // 累计插到上限，并让每一条都「已落成消息」（= 已消费，不在内存队列里）
+    for i in 0..Db::MAX_INPUTS_PER_RUN {
+        let input = db
+            .push_run_input(&run.id, &format!("纠偏{i}"), None, None)
+            .unwrap()
+            .expect("run 仍活跃时插入必须成功");
+        db.mark_run_input_consumed(input.id, 900000 + i)
+            .unwrap();
+    }
+
+    let extra = db.push_run_input(&run.id, "还能再插", None, None);
+    assert!(
+        extra.is_ok(),
+        "待注入为空时不得再拒（旧口径在这里回 InputFull）: {:?}",
+        extra.err().map(|e| e.to_string())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

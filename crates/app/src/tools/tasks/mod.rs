@@ -806,12 +806,25 @@ impl TaskManager {
         }
 
         // 输出采集：stdout / stderr 各自独立 reader，用流式解码器逐块解码（跨块保持多字节字符完整，
-        // 避免 8192 字节块边界切断 UTF-8 产生 U+FFFD）写入有界缓冲
+        // 避免 8192 字节块边界切断 UTF-8 产生 U+FFFD）写入有界缓冲。
+        //
+        // 两个 handle 必须留着：收尾任务要等它们读到 EOF 才能取快照（见下方）。
+        let mut pipes: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         if let Some(pipe) = child.stdout.take() {
-            spawn_pipe_collector(pipe, task.clone(), sh.is_powershell, PipeKind::Stdout);
+            pipes.push(spawn_pipe_collector(
+                pipe,
+                task.clone(),
+                sh.is_powershell,
+                PipeKind::Stdout,
+            ));
         }
         if let Some(pipe) = child.stderr.take() {
-            spawn_pipe_collector(pipe, task.clone(), sh.is_powershell, PipeKind::Stderr);
+            pipes.push(spawn_pipe_collector(
+                pipe,
+                task.clone(),
+                sh.is_powershell,
+                PipeKind::Stderr,
+            ));
         }
 
         // 结束回收
@@ -820,6 +833,23 @@ impl TaskManager {
         tokio::spawn(async move {
             let status = child.wait().await;
             let code = status.ok().and_then(|s| s.code());
+            // **等两条输出管道读到 EOF 再取快照**：`child.wait()` 只保证"进程退出"，
+            // 管道里残留的最后几行要等 collector 再被调度一次才进 `OutBuf`。而本仓自己的
+            // 注释写着「报错与最终结论在最后一行」——不等就只能交付一段少了尾巴的输出。
+            //
+            // 备注（2026-12 实测）：这个窗口在正常退出路径下**窄到构造不出稳定的回归用例**
+            // （试过 260 KB 输出 + 断言 `finish` 快照，删掉这段等待仍然绿）——所以本条
+            // 是按契约加的不变量，不是某条已复现缺陷的守护。保留它因为代价为零：
+            // 正常路径上 collector 几乎立刻就绪（测得 20000 行 < 20 ms）。
+            //
+            // 为什么是**有界**等待：超时/被 kill 的路径上进程可能还活着（看门狗先 finish
+            // 再 kill_tree），那种情况下管道不会 EOF，无限等会把收尾任务挂死。
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                for h in pipes {
+                    let _ = h.await;
+                }
+            })
+            .await;
             // 终态收敛点（唯一）：置状态 + 取快照 + 放行看门狗 + 触发注入。
             // `finish` 自身幂等——看门狗已标 timed_out / `kill()` 已标 killed 时直接返回 None，
             // 不会把它们的终态覆盖成 completed。
@@ -877,7 +907,12 @@ enum PipeKind {
 /// 块边界切断 UTF-8 产生 U+FFFD）后追加进任务的有界缓冲。
 ///
 /// stdout / stderr 共用同一实现，避免两份几乎相同的 reader 循环各自漂移。
-fn spawn_pipe_collector<R>(mut pipe: R, task: Arc<Task>, is_powershell: bool, kind: PipeKind)
+fn spawn_pipe_collector<R>(
+    mut pipe: R,
+    task: Arc<Task>,
+    is_powershell: bool,
+    kind: PipeKind,
+) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -900,7 +935,7 @@ where
         if !text.is_empty() {
             append_to(task.as_ref(), kind, &text);
         }
-    });
+    })
 }
 
 /// 把解码文本追加到任务对应的输出缓冲。

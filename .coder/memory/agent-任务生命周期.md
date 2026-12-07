@@ -299,3 +299,19 @@ agent 会在**没人点停止**时自行退出，终态写成无原因的 error�
   新顶层模块要进 `docs/DESIGN-architecture.md` 层表、新 `routes/*.rs` 要进「HTTP 面」那行；
   新端点必须接前端（`routeCoverage`）；设置分区数由 `settingsContract` ④ 对着 `SETTINGS_TABS`
   钉住（当前 8 个，`visualPolish` ⑦ 的图标数同步）；设置分区里不得裸 `setError`。
+
+## 会话队列：推进点不止「终态路径」
+
+`promote_queued_run` 是唯一的出队实现（`dequeue_run` 单事务删除保证不重复提交）。
+它的调用点：`finalize_run`、`finalize_panicked_run`、`POST /api/sessions/:id/queue`、
+`run_dispatch` 的两条早退（启动前已 `cancelled`、首轮 user 消息落库失败），
+外加**维护轮兜底** `Db::sessions_with_stalled_queue` → 每轮把「有排队条目但该会话
+没有任何 pending/running run」的会话各推一次。
+
+- **兜底为什么必须有**：前几处都是「某条特定路径」，新增一条终态路径就会漏。实测
+  「取消一个还没注册内存 entry 的 pending run」之后，`run_dispatch` 读到 `cancelled`
+  直接返回，该会话队列**永久停住**——界面照旧显示「排队中」，重启也不自愈
+  （`recover_runs` 不碰队列），用户只能再排一条才会被动推一次。
+- 兜底判据只看库里事实，与收尾路径无关；单轮上限 `STALLED_QUEUE_SWEEP_LIMIT`（200），
+  漏掉的下一轮继续。**别把它改成只看内存**（那又回到路径依赖）。
+- 新增终态路径时仍要自己调一次 `settle_after_run`（兜底最多晚一分钟，用户此刻看到的是卡住）。

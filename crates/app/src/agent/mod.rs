@@ -98,9 +98,11 @@ pub fn spawn_run(state: SharedState, run_id: String) -> tokio::task::JoinHandle<
 ///   还会为它续跑；
 /// - `turn_budget::finish`：`AppState.turn_counts` 的键含 `run_id`（永不复用），
 ///   漏了就随 panic 次数**单调泄漏**，违反 7x24 的「长期存活的 HashMap 必须有清理」；
-/// - `settle_after_run`：`promote_queued_run` 的**唯一**两个调用点之一（另一个是
-///   `queue_run` 端点）。漏了它，一次 panic 就让该会话的任务队列**永远不再推进**，
-///   用户看到的是「任务报错结束，排队中的下一条永远排队中」。
+/// - `settle_after_run`：`promote_queued_run` 的调用点之一（其余是 `queue_run` 端点、
+///   `finalize_run`、两条 `run_dispatch` 早退路径，以及维护轮的兜底扫描）。漏了它，
+///   一次 panic 就让该会话的任务队列**永远不再推进**，用户看到的是「任务报错结束，
+///   排队中的下一条永远排队中」。
+///   **新增终态路径时也必须补一次**；就算漏了，维护轮也会把它捞回来（最多晚一分钟）。
 ///
 /// 与 `finalize_run` 的两处刻意差异：
 /// 1. **不发 `Done` / `Cancelled`**——错误已经由 `spawn_run` 发的 `Error` 事件说明，
@@ -182,6 +184,11 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
     // 停止按钮可能先于后台 spawn 生效；已取消的 pending run 不得再启动。
     if run.status == "cancelled" {
         tracing::info!(run = %run_id, "任务在启动前已被取消，跳过执行");
+        // 取消也是**终态**：不在这里推一次队列，该会话排着的任务就永远不动（`recover_runs`
+        // 不碰队列，而这一步没有活跃 entry 可释放，`finalize_run` 也不会跑）——界面照旧
+        // 显示「排队中」，用户只能再排一条才会被动推一次（2026-12 审查 P1）。
+        // 下一行是**幂等**的：无排队任务时它什么都不做。
+        let _ = settle_after_run(&state, &run.session_id, false);
         return None;
     }
     // 防重复执行：另一执行者已注册（如双重恢复调度）→ 静默让位，不重复跑
@@ -257,6 +264,9 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
                     .db
                     .finish_run_or_log(&run_id, "error", Some("保存消息失败"));
                 state.runs.finish(&run_id);
+                // 同上一条：这是终态路径之一，队列必须在这里推一次（维护轮另有兜底，
+                // 但那样会白白多等一分钟；用户此刻看到的就是「排队中」卡住）。
+                let _ = settle_after_run(&state, &run.session_id, false);
                 return None;
             }
         }

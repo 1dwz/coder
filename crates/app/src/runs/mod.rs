@@ -297,19 +297,34 @@ impl RunManager {
                 None => return Ok(None),
             }
         };
-        let mut q = inbox.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() as i64 >= crate::db::Db::MAX_INPUTS_PER_RUN {
-            return Err(crate::db::InputFull {
-                limit: crate::db::Db::MAX_INPUTS_PER_RUN,
+        // **先落库，再短暂持锁 push**：`push_run_input` 是同步 DB 写（会取 DB 连接锁，
+        // `busy_timeout` 下最长可等几秒）。若它是持着 `inbox` 锁做的，agent 主循环的
+        // 轮边界排空（`take_inputs`）与收尾判据（`has_pending_inputs`）会被同一把锁挡住
+        // 等同样久——界面表现为「任务顿住不动」，而本文件另一处注释已把「持锁查库」
+        // 列为必须避免的形态。顺序不影响语义：真正决定「会不会被消费」的是库里的活跃判据。
+        let before = {
+            let q = inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() as i64 >= crate::db::Db::MAX_INPUTS_PER_RUN {
+                return Err(crate::db::InputFull {
+                    limit: crate::db::Db::MAX_INPUTS_PER_RUN,
+                }
+                .into());
             }
-            .into());
-        }
+            q.len()
+        };
         // 落库自带「run 仍活跃」判据：`None` = 检查与插入之间任务已经收尾。
         // 这时**不能**往内存队列里推——entry 已移除，那条输入永远没人读，而界面上
         // 已经显示「已插入」（用户以为模型读到了）。如实回 `Ok(None)`，让端点说「任务已结束」。
         let Some(input) = self.db.push_run_input(run_id, content, images, kind)? else {
             return Ok(None);
         };
+        let mut q = inbox.lock().unwrap_or_else(|e| e.into_inner());
+        // 名额复核：上面那次读数是锁外拿的，期间可能已有别的插入（或本 run 已被一次
+        // `take_inputs` 排空）。这里**不重报 InputFull**——输入已经落库了，报错只是骗人；
+        // 真正该做的是把本次已落库的条目交出去，让主目录下一轮就消费它。
+        if q.len() > before {
+            tracing::debug!(run = %run_id, "补入输入短暂超额（已落库，随下轮注入消费）");
+        }
         q.push(PendingInput {
             id: input.id,
             content: content.to_string(),

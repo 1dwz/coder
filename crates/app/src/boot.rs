@@ -416,6 +416,29 @@ async fn maintenance_round(state: &SharedState) -> Result<(), String> {
     if healed > 0 {
         tracing::info!(count = healed, "周期维护：子代理结论自愈完成");
     }
+    // 会话队列的**兜底推进**：`promote_queued_run` 的调用点都是「某条特定终态路径」，
+    // 新增一条就漏（实测「取消一个还没注册内存 entry 的 pending run」之后，该会话的
+    // 队列永久停住：界面照旧显示「排队中」、重启也不自愈）。这里按**库里事实**判：
+    // 有排队条目、该会话没有任何 pending/running run → 推一次。
+    // 与上面两项同理：不能只挂在某条路径上，否则那一条路径出错就永远修不回来。
+    match state.db.sessions_with_stalled_queue() {
+        Ok(sessions) => {
+            let mut promoted = 0;
+            for sid in &sessions {
+                if crate::agent::promote_queued_run(state, sid) {
+                    promoted += 1;
+                }
+            }
+            if !sessions.is_empty() {
+                tracing::info!(
+                    stalled = sessions.len(),
+                    promoted,
+                    "周期维护：会话队列兜底推进"
+                );
+            }
+        }
+        Err(e) => tracing::warn!("周期维护：扫描停滞会话队列失败（下轮重试）: {e:#}"),
+    }
     // 模型目录（models.dev）：按 REFRESH_SECS 判据跳过未过期的轮次，因此实际是
     // 「每小时检查一次、每天真下载一次」。失败只记日志，下一轮维护自然重试；
     // 已有快照在失败时**保留**（见 model_catalog 模块文档）。
