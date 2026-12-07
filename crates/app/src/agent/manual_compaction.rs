@@ -162,8 +162,18 @@ pub async fn compact_session_within(
             "早期对话是一个不可拆分的整体（最近一组必须完整保留），压不动",
         ));
     }
+    // 落库**前**再查一次活跃任务：摘要请求最长等 120s，这段窗口里用户完全可能又提了一个任务。
+    // 真正的护栏在 [`Db::apply_compaction`] 的事务里（那是唯一作者，自动路径也走它）；
+    // 这一道只负责给出更贴近现场的文案——用户刚发了消息，得说清“你刚发的那个在跑，所以没压”，
+    // 而不是一句笼统的“落库失败”。
+    if state.db.session_has_active_run(session_id)? {
+        anyhow::bail!(
+            "压缩期间这个会话开始了新任务——现在折叠历史会让在跑的对话与库分叉，\
+             本次压缩已放弃（历史未被改动）"
+        );
+    }
     // 落库：与自动路径同一个入口（单事务，失败即回滚，历史完好）。
-    let summary_id = match commit_compaction(state, session_id, &res, &msg_ids) {
+    let summary_id = match commit_compaction(state, session_id, &res, &msg_ids, None) {
         Ok(id) => id,
         Err(e) => {
             tracing::error!(session = %session_id, "手动压缩落库失败: {e:#}");

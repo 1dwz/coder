@@ -232,7 +232,9 @@ fn 压缩等长校验必须在落库之前且不得是debug断言() {
         .find("probe.len() != res.messages.len()")
         .unwrap_or_else(|| panic!("找不到等长校验（判据已失联，或校验被删）:\n{body}"));
     let commit = body
-        .find("commit_compaction(state, session_id, res, msg_ids)")
+        // 只认函数名：参数表变了（2026-12 加了 `own_run`）不该让这条护栏失联，
+        // 它守的是「先后顺序」，不是签名。
+        .find("commit_compaction(")
         .expect("找不到 commit_compaction 调用");
     assert!(
         check < commit,

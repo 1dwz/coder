@@ -189,6 +189,7 @@ fn compaction_replacement_semantics() {
             2,
             500,
             100,
+            None,
         )
         .unwrap();
 
@@ -253,7 +254,7 @@ fn compaction_audit_range_is_order_independent() {
     }
     // 故意乱序传入（中间、最小、最大）
     let shuffled = [ids[1], ids[0], ids[2]];
-    db.apply_compaction(&s.id, "cp", &shuffled, 3, 100, 10)
+    db.apply_compaction(&s.id, "cp", &shuffled, 3, 100, 10, None)
         .unwrap();
     let recs = db.list_compactions(&s.id).unwrap();
     assert_eq!(recs.len(), 1);
@@ -282,7 +283,7 @@ fn compaction_second_pass_supersedes_prior_summary() {
         .unwrap()
         .id;
     let s1 = db
-        .apply_compaction(&s.id, "cp1", &[base], 1, 100, 10)
+        .apply_compaction(&s.id, "cp1", &[base], 1, 100, 10, None)
         .unwrap();
     // 第二次压缩把「摘要1 + base 之后的新消息」一起取代
     let newer = db
@@ -297,7 +298,7 @@ fn compaction_second_pass_supersedes_prior_summary() {
         .unwrap()
         .id;
     let s2 = db
-        .apply_compaction(&s.id, "cp2", &[s1, newer], 2, 90, 8)
+        .apply_compaction(&s.id, "cp2", &[s1, newer], 2, 90, 8, None)
         .unwrap();
     let visible = db.load_history(&s.id).unwrap();
     assert_eq!(visible.len(), 1);
@@ -334,7 +335,7 @@ fn compaction_summary_keeps_surface_position() {
     }
     // 取代前 2 条 → 检查点应出现在 m3 之前
     let summary_id = db
-        .apply_compaction(&s.id, "cp", &ids[..2], 2, 100, 10)
+        .apply_compaction(&s.id, "cp", &ids[..2], 2, 100, 10, None)
         .unwrap();
     let visible = db.load_history(&s.id).unwrap();
     let order: Vec<&str> = visible
@@ -353,7 +354,7 @@ fn compaction_summary_keeps_surface_position() {
 
     // 二次压缩：取代 [检查点, m3]，新检查点仍应排在 m4 之前且早于旧检查点
     let s2 = db
-        .apply_compaction(&s.id, "cp2", &[summary_id, ids[2]], 2, 90, 8)
+        .apply_compaction(&s.id, "cp2", &[summary_id, ids[2]], 2, 90, 8, None)
         .unwrap();
     let visible2 = db.load_history(&s.id).unwrap();
     let order2: Vec<&str> = visible2
@@ -3254,6 +3255,7 @@ fn 回退到压缩区间不吞掉历史() {
             2,
             100,
             10,
+            None,
         )
         .expect("压缩落库失败");
     assert!(

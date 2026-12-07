@@ -196,11 +196,16 @@ pub(super) async fn compact_with_llm(
 /// `Err` = 落库失败（[`Db::apply_compaction`] 是单事务，失败即整体回滚，历史完好）。
 /// 两者必须分开：自动路径两者都是「继续用内存里的压缩结果」，而手动路径要把
 /// 失败如实告诉用户（他以为压了，实际什么都没变）。
+///
+/// `own_run` = 如果是**在跑的某个 run 自己**在压（自动压缩 / 硬裁剪），传它的 run id；
+/// 手动压缩传 `None`（那就不允许会话里有任何活跃 run）。判据的完整理由住
+/// [`Db::apply_compaction`]。
 pub(super) fn commit_compaction(
     state: &AppState,
     session_id: &str,
     res: &context::CompactionResult,
     msg_ids: &[Option<i64>],
+    own_run: Option<&str>,
 ) -> anyhow::Result<Option<i64>> {
     let Some((start, end)) = res.superseded_range else {
         return Ok(None);
@@ -216,6 +221,7 @@ pub(super) fn commit_compaction(
             res.dropped_count,
             res.tokens_before,
             res.tokens_after,
+            own_run,
         )
         .map(Some)
 }
@@ -262,7 +268,7 @@ pub(super) fn apply_compaction(
         return;
     }
 
-    let summary_id = match commit_compaction(state, session_id, res, msg_ids) {
+    let summary_id = match commit_compaction(state, session_id, res, msg_ids, Some(sink.run_id())) {
         Ok(id) => id,
         Err(e) => {
             tracing::error!("压缩落库失败（内存仍按压缩结果继续）: {e:#}");
@@ -396,10 +402,15 @@ pub(super) fn apply_hard_trim(
             superseded_range: None,
         };
         let text = checkpoint_envelope(&envelope);
-        match state
-            .db
-            .apply_compaction(session_id, &text, &shadowed, dropped, 0, 0)
-        {
+        match state.db.apply_compaction(
+            session_id,
+            &text,
+            &shadowed,
+            dropped,
+            0,
+            0,
+            Some(sink.run_id()),
+        ) {
             Ok(id) => Some(id),
             Err(e) => {
                 tracing::error!("硬裁剪落库失败（内存仍按裁剪结果继续）: {e:#}");

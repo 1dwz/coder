@@ -90,7 +90,7 @@ async fn 快照消息读数随压缩变化且为真实值() {
     }
     state
         .db
-        .apply_compaction(&s.id, "摘要正文", &ids[..2], 2, 100, 10)
+        .apply_compaction(&s.id, "摘要正文", &ids[..2], 2, 100, 10, None)
         .unwrap();
 
     let snap = snapshot(&state).await;

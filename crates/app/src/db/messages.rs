@@ -340,7 +340,20 @@ impl Db {
     /// - `shadowed_ids` 是被本次摘要取代的 messages.id 列表（可为空，此时仅插摘要行）；
     /// - 同时写入 `compactions` 审计记录。
     ///
-    /// 返回摘要行的 id（调用方把它写入内存消息 id 表，保持与 `messages` 等长）。
+    /// 返回摘要行的 id（调用方把它写入内存消息 id 表，与 `messages` 等长）。
+    ///
+    /// # `own_run`：谁在压
+    ///
+    /// `Some(run_id)` = **这个常驻任务自己**在压（自动压缩 / 硬裁剪发生在 run 内部，
+    /// 那时会话必然有活跃 run，就是它自己）；`None` = 不该有活跃 run（手动压缩）。
+    ///
+    /// 为何需要这个参数：会话正在跑的时候折历史，会让在跑的对话与库分叉——
+    /// 它内存里还握着那些行、而库里已标为取代；它自己再触发一次压缩，同一区间会被
+    /// 写进第二份摘要，两份同时可见（上下文白涨一份，用户看到两张检查点卡）。
+    /// 而自动压缩本来就在 run 里发生，所以判据只能是「除我之外还有没有人在跑」。
+    // 8 个参数 = 摘要行的列 + 被取代区间 + 「谁在压」的并发闸门；抽成结构体只会把
+    // 同一批值包一层，调用点反而多一次构造（与 `stream_round` 同一处置）。
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_compaction(
         &self,
         session_id: &str,
@@ -349,10 +362,31 @@ impl Db {
         dropped_count: usize,
         tokens_before: u64,
         tokens_after: u64,
+        own_run: Option<&str>,
     ) -> anyhow::Result<i64> {
         let ts = crate::clock::now_rfc3339();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        // **会话正在跑就不许折叠**，且这道闸必须在**同一个事务**里。
+        //
+        // 调用方（手动压缩）开工前查过一次，但中间隔着一次最长 120s 的摘要请求：
+        // 这段窗口里用户完全可能在这个会话里再提一个任务。落库时若不复查，就会把
+        // **正在跑的那个 run 手里的历史**（它内存里还握着这些行）标成已取代：
+        // 库里已折叠、模型还在看原文；而它自己若又触发一次压缩，同一个区间会被写进
+        // 第二份摘要——两份额同时可见，上下文白涨一份，用户看到两张检查点卡。
+        // 放在事务里（而不是调用方）是因为自动压缩与手动压缩走同一入口，
+        // 这个判据只能有一个作者。
+        let active: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM runs WHERE session_id=?1 AND status IN ('pending','running') \
+             AND (?2 IS NULL OR id<>?2)",
+            rusqlite::params![session_id, own_run],
+            |r| r.get(0),
+        )?;
+        if active > 0 {
+            anyhow::bail!(
+                "该会话有任务正在执行（pending/running）——此时折叠历史会让在跑的对话与库分叉，已放弃本次压缩"
+            );
+        }
         // 摘要行的表层位置 = 被取代区间中最小的表层序号 - 0.5，使其恰好落在该区间的位置上
         // （而不是追加到会话末尾）。无被取代行时退化为自动 id 排序。
         let mut surface_seq: Option<f64> = None;
@@ -384,14 +418,28 @@ impl Db {
             let placeholders = std::iter::repeat_n("?", shadowed_ids.len())
                 .collect::<Vec<_>>()
                 .join(",");
+            // `AND superseded_by IS NULL`：已被取代过的行不得被**改指**到新摘要。
+            // 没有它，同一个区间可以被折叠两次，旧摘要会变成没人指向的孤儿——
+            // `load_history` 于是同时返回两份摘要，永久占着上下文。
             let sql = format!(
-                "UPDATE messages SET superseded_by=?1, compacted_at=?2 WHERE session_id=?3 AND id IN ({placeholders})"
+                "UPDATE messages SET superseded_by=?1, compacted_at=?2 \
+                 WHERE session_id=?3 AND superseded_by IS NULL AND id IN ({placeholders})"
             );
             let mut params: Vec<&dyn rusqlite::ToSql> = vec![&summary_id, &ts, &session_id];
             for id in shadowed_ids {
                 params.push(id);
             }
-            tx.execute(&sql, params.as_slice())?;
+            let updated = tx.execute(&sql, params.as_slice())?;
+            // 影响行数对不上 = 调用方手里的 id 表已经过期（并发压缩 / 行已被删）。
+            // 这时必须整笔回滚：半折叠的区间会让“哪些行已被摘要取代”变成不确定，
+            // 而摘要行已经插入了——那才是真正的脏数据。
+            if updated != shadowed_ids.len() {
+                anyhow::bail!(
+                    "压缩区间已过期（预期取代 {} 行，实际 {} 行仍可取代），已回滚本次压缩",
+                    shadowed_ids.len(),
+                    updated
+                );
+            }
         }
 
         // 审计区间取 min/max，与调用方传入顺序无关（曾被假定已排序，乱序时会写出 start>end 的荒谬记录）
