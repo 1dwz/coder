@@ -460,6 +460,13 @@ pub(in crate::routes) async fn list_messages(
     AxumPath(id): AxumPath<String>,
     AxumQuery(query): AxumQuery<MessagesQuery>,
 ) -> Response {
+    // **未知会话必须 404**（2026-12 审查 P3）。不查的后果：`session_has_active_run` 是不报错的
+    // COUNT、`backfill_dangling_tool_results` 扫不到就 `Ok(0)`，于是一个早已不存在的会话 id
+    // 拿到 200 `{messages:[],pending_inputs:[]}`——调用方无法区分「会话跑完了」与「会话不存在」
+    // （同族 `todos` / `git` / `subagents` / `compact` 全 404）。
+    if let Err(resp) = super::respond::assert_session_exists(&state, &id) {
+        return *resp;
+    }
     // 中断缺口落盘：用户重开会话查看历史时，把「assistant 声明了工具调用但无结果」的缺口
     // 补写成显式占位 tool 结果（幂等）。否则用户看到的是「助手说了要做但什么都没发生」，
     // 无法判断是被中断；且缺口只能靠每次重放时重新推断（隐性状态）。
@@ -543,17 +550,17 @@ fn pending_run_inputs_json(state: &SharedState, session_id: &str) -> Vec<serde_j
         .collect()
 }
 
-/// 会话 token 汇总：**合计（主会话 + 成员子会话）**、缓存命中率与上下文窗口。
+/// 会话 token 汇总：输入/输出合计、缓存命中率与上下文窗口。
 ///
-/// # 两条口径不要混
+/// # 口径（2026-12 审查 P3 改正）
 ///
-/// - `prompt_tokens` / `completion_tokens` / `prompt_tokens_billed` / `cache_read_tokens` /
-///   `cache_write_tokens` 是**合计**（主会话 + 全部成员子会话），底栏「↑输入 ↓输出」用它；
-///   `main` / `children` 是同形的分项，供 hover 明细。实收是**求和之后**才算一次
-///   （`prompt - cache_read - cache_write` 截零），不是各会话各自截零再相加。
-/// - `current_prompt_tokens` / `context_window` 是**单会话口径（只算主会话）**，
-///   **不可相加**：每条会话有自己独立的上下文窗口，把几个会话的最新输入加起来
-///   不对应任何真实窗口，分母 `context_window` 也没有对应的「合并窗口」。
+/// - 全部读数都是**单会话口径**：`message_token_totals(&id)` 只统计本会话的消息。
+///   旧注释称它们「合计（主会话 + 成员子会话）」并承诺 `children` 分项——
+///   **团队编排已删除**（没有成员子会话），响应里从来没有 `children`，
+///   `prompt_tokens` 等顶层字段就是本会话的合计，`main` 与它同值只因为底栏按它取值。
+///   注释里把「同一事实写了两个作者」，读代码的人会以为需要去找子会话的分项。
+/// - 实收是**求和之后**才算一次（`prompt - cache_read - cache_write` 截零）。
+/// - `current_prompt_tokens` / `context_window` 与本会话的窗口对应，**不可相加**。
 ///
 /// 缓存命中率 = 缓存读 / 全部输入（缓存读 + 实收 + 缓存写），以**千分比整数**返回，
 /// 避免浮点误差；分母为 0 时返回 0（无输入 → 无命中率可言）。

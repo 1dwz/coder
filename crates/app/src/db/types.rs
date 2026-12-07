@@ -620,9 +620,15 @@ fn place_between_conn(
 /// 必须在 `CREATE UNIQUE INDEX idx_runs_one_active` **之前**执行，否则建索引会失败
 /// 而导致旧库打不开。幂等：无重复时不做任何修改。
 pub(in crate::db) fn cleanup_duplicate_active_runs(conn: &Connection) -> anyhow::Result<()> {
-    // 找出每个会话中「除最新一条外」的活跃 run，全部终态化
+    // 找出每个会话中「除最新一条外」的活跃 run，全部终态化。
+    //
+    // **必须同时把 `phase` 置 NULL**（2026-12 审查 P3）：终态不清 phase 会留下
+    // 「`cancelled` + `phase=thinking`」这种自相矛盾的读数（前端据此显示「思考中」而任务
+    // 早已结束，且再也不会有下一帧来纠正）。`db/runs.rs::finish_run` 为同一不变量写了长注释
+    // 并有反向对照用例（`终态时清空 phase`），本函数是它的第二个作者。
     let changed = conn.execute(
-        "UPDATE runs SET status='cancelled', error='服务启动清理：同一会话存在多个活跃任务，保留最新一条',
+        "UPDATE runs SET status='cancelled', phase=NULL,
+                            error='服务启动清理：同一会话存在多个活跃任务，保留最新一条',
                             updated_at=?1, finished_at=?1
          WHERE status IN ('pending','running')
            AND EXISTS (

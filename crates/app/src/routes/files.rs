@@ -11,7 +11,9 @@ use serde::Deserialize;
 
 use crate::state::SharedState;
 
-use super::respond::{bad_request, resolve_query_cwd, server_err, session_not_found};
+use super::respond::{
+    bad_request, error_response, resolve_query_cwd, server_err, session_not_found,
+};
 #[derive(Deserialize)]
 pub(super) struct FilesQuery {
     session_id: String,
@@ -547,7 +549,11 @@ fn collect_files(
 /// 弹出原生文件夹选择对话框，返回 {cwd}；用户取消时 cwd 为 null。
 pub(super) async fn pick_workspace() -> Response {
     // rfd 同步对话框阻塞线程，放 blocking 池避免卡死异步运行时
-    let picked = tokio::task::spawn_blocking(|| {
+    // **三档不得合并**（2026-12 审查 P3）：`JoinError`（阻塞任务 panic / 被取消）与
+    // 「用户点了取消」是两回事，旧实现用 `.ok().flatten()` 把它们压成同一个 `null`，
+    // 于是对话框线程 panic 时前端静默当成「用户取消」，永远发现不了。
+    // 同文件另四处 `spawn_blocking` 对 `JoinError` 都单独报错，本处必须同口径。
+    let picked = match tokio::task::spawn_blocking(|| {
         // 后台进程的对话框会被 Windows 压在浏览器后面，启动监视线程把它拉到前台
         #[cfg(windows)]
         crate::win_dialog::bring_to_front_when_seen("选择工作区目录");
@@ -556,8 +562,16 @@ pub(super) async fn pick_workspace() -> Response {
             .pick_folder()
     })
     .await
-    .ok()
-    .flatten();
+    {
+        Ok(picked) => picked,
+        Err(e) => {
+            tracing::error!("文件夹对话框任务失败: {e}");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "打开文件夹对话框失败，请重试",
+            );
+        }
+    };
     match picked {
         Some(p) => Json(serde_json::json!({ "cwd": p.to_string_lossy() })).into_response(),
         None => Json(serde_json::json!({ "cwd": null })).into_response(),

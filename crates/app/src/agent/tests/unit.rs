@@ -44,6 +44,54 @@ fn 队列推进创建失败时把任务放回而不是丢弃() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 反例邻居（2026-12 审查 P2）：会话**已删**时不得放回，必须丢弃。
+///
+/// 上面那条守的是「创建 run 失败不得丢用户的任务」；本条守的是它的边界——
+/// 失败原因是 `SessionGone` 时**没有可回去的会话**。旧实现对**所有**错误一律放回，
+/// 而 `enqueue_run` 以前不自保，于是：会话已删的孤儿行被放进队列 → 维护轮每 300s 捞到它
+/// → `create_with_images` 回 `SessionGone` → 又放回 → 下一轮再来，**永久打转**
+/// （每轮一条假 `warn!` + 常驻占一个扫描名额 + `queued_total` 虚计）。
+///
+/// 反向对照：去掉 `enqueue_run` 的 `WHERE EXISTS(SELECT 1 FROM sessions …)`（判据的**唯一**
+/// 作者）→ 本条红（孤儿行被放回队列）。**不拿 `promote_queued_run` 做反向对照**：
+/// 那一层没有独立判据（能否放回由 db 侧决定），在那里加一个 `SessionGone` 早退就成了
+/// 第二个作者——实测删掉它本条仍然绿（双保险），那意味着它守不住任何东西。
+#[test]
+fn 队列任务所属会话已删时必须丢弃而不是放回() {
+    let (state, dir) = test_state("queue-orphan");
+    let sid = state
+        .db
+        .create_session(dir.to_string_lossy().as_ref())
+        .unwrap()
+        .id;
+    state.db.delete_session(&sid).unwrap();
+    // 绕过 `enqueue_run` 的自保直接造孤儿行：这正是旧版本遗留 / 「先查会话、再入队」
+    // 之间被删的竞态现场。
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO run_queue(session_id, content, created_at) VALUES(?1,?2,?3)",
+            rusqlite::params![sid, "孤儿任务", crate::clock::now_rfc3339()],
+        )
+        .unwrap();
+    assert_eq!(
+        state.db.list_queued_runs(&sid).unwrap().len(),
+        1,
+        "前提：孤儿行已就位"
+    );
+
+    promote_queued_run(&state, &sid);
+
+    assert!(
+        state.db.list_queued_runs(&sid).unwrap().is_empty(),
+        "会话已删的队列任务必须出队即丢，不得放回（放回就永久打转）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 回归护栏（僵尸任务）：任务 future panic 时，`spawn_run` 必须
 /// **写 error 终态 + 释放活跃 entry**，使会话不被 `idx_runs_one_active` 永久锁死。
 ///

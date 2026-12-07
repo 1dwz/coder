@@ -742,6 +742,31 @@ fn 终态时清空phase() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 启动清理重复活跃 run 时**必须同时清空 `phase`**。
+///
+/// `cleanup_duplicate_active_runs` 是「终态必清 phase」这个不变量的**第二个作者**
+/// （第一个是 `finish_run`，见上一条用例）。它建唯一索引前把多余的活跃 run 标成
+/// `cancelled`；不清 phase 就会留下「`cancelled` + `phase=thinking`」这种自相矛盾的
+/// 读数——前端据此显示「思考中」而任务早已结束，且再也不会有下一帧来纠正
+/// （2026-12 审查 P3）。
+///
+/// 为何是结构断言：它只在建 `idx_runs_one_active` 之前跑，而测试库一建好就有那个唯一索引，
+/// 正常路径造不出「同一会话两条活跃 run」的现场。
+///
+/// 反向对照：把 `db/types.rs` 里那句 UPDATE 的 `phase=NULL,` 去掉 → 本条红。
+#[test]
+fn 启动清理重复活跃任务时必须清空phase() {
+    let src = include_str!("../types.rs");
+    let pos = src
+        .find("UPDATE runs SET status='cancelled'")
+        .expect("找不到启动清理的 UPDATE（改名后本判据失联）");
+    let seg: String = src[pos..].chars().take(160).collect();
+    assert!(
+        seg.contains("phase=NULL"),
+        "启动清理把 run 标成 cancelled 却没清 phase——会留下「已结束却仍在思考」的矛盾读数:\n{seg}"
+    );
+}
+
 /// 终态摘要必须**带上真实失败/中断原因**（这是「排查为何没做完」的唯一持久化凭证）。
 /// 同时验证 finish_run 的幂等：重复终态化不会堆叠出多条摘要。
 #[test]

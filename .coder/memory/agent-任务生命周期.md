@@ -315,3 +315,18 @@ agent 会在**没人点停止**时自行退出，终态写成无原因的 error�
 - 兜底判据只看库里事实，与收尾路径无关；单轮上限 `STALLED_QUEUE_SWEEP_LIMIT`（200），
   漏掉的下一轮继续。**别把它改成只看内存**（那又回到路径依赖）。
 - 新增终态路径时仍要自己调一次 `settle_after_run`（兜底最多晚一分钟，用户此刻看到的是卡住）。
+
+## 队列条目的归属：唯一判据在 `enqueue_run`
+
+队列行没有外键（本仓未开 `PRAGMA foreign_keys`），「这条排队属于哪个会话」只能靠写入侧自保。
+
+- `Db::enqueue_run` 的 `INSERT … SELECT … WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?)` 是**唯一作者**：
+  0 行即 `SessionGone`。路由层是「先查会话、再入队」，两步不在同一事务，中间被
+  `DELETE /api/sessions/:id` 删掉就会插出孤儿行。
+- **孤儿行不是一条冗余数据**：`sessions_with_stalled_queue` 每轮把它捞进 `promote_queued_run`
+  → `create_with_images` 回 `SessionGone` → 又 `enqueue_run` 放回 → 下一轮再来，永久打转
+  （每轮一条假 `warn!`、常驻占一个扫描名额、`queued_total` 虚计）。
+- **`promote_queued_run` 里不要再加一个 `SessionGone` 早退**：实测加了之后把 db 侧判据改坏，
+  用例照样绿（双保险），删掉早退也不红——那一层没有独立判据，只按放回结果分档日志即可。
+- 护栏两条，反向对照都在 db 侧：`db::tests::入队对已删除会话不得留下孤儿行`、
+  `agent::tests::队列任务所属会话已删时必须丢弃而不是放回`（把 `WHERE EXISTS` 去掉 → 两条都红）。

@@ -160,6 +160,15 @@ impl Db {
 
     /// 入队（FIFO）。超过 [`Db::MAX_QUEUE_PER_SESSION`] 时返回 [`QueueFull`] 错误，
     /// 让调用方（HTTP 层）能映射成 429 + 可读原因，而不是 500 或静默丢弃。
+    ///
+    /// **会话不存在时不写行，返回 [`SessionGone`]**（2026-12 审查 P2）。
+    /// 旧实现直接 `INSERT INTO run_queue`，而路由层是先查会话再入队（两步不在同一事务）：
+    /// 中间被 `DELETE /api/sessions/:id` 删掉时会插出一条**孤儿队列行**，而没有任何回收器
+    /// 覆盖 `run_queue`（`prune_orphan_rows_on` 只管 events / messages）。后果不是一条冗余行：
+    /// `boot.rs` 的队列兜底每轮把它捞进 `promote_queued_run` → `create_with_images` 回
+    /// `SessionGone` → 无条件重新入队 → 下一轮再来，于是**永久打转**：每轮一条假 `warn!`、
+    /// 常驻占用 `STALLED_QUEUE_SWEEP_LIMIT` 一个名额、`queued_total` 把它当真计数。
+    /// 同族三处（`runs` 插入、待办清单、`create_run_if_idle`）都有这类自保，只有这里漏了。
     pub fn enqueue_run(
         &self,
         session_id: &str,
@@ -180,10 +189,15 @@ impl Db {
             }
             .into());
         }
-        conn.execute(
-            "INSERT INTO run_queue(session_id, content, images, created_at) VALUES(?1,?2,?3,?4)",
+        // 会话存在性写进 INSERT 自己的 WHERE：多一步 `query_row` 与插入之间仍是两个时点。
+        let inserted = conn.execute(
+            "INSERT INTO run_queue(session_id, content, images, created_at)
+             SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
             rusqlite::params![session_id, content, images, ts],
         )?;
+        if inserted == 0 {
+            return Err(SessionGone.into());
+        }
         Ok(QueuedRun {
             id: conn.last_insert_rowid(),
             session_id: session_id.into(),

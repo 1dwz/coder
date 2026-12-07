@@ -271,6 +271,49 @@ fn token读数读失败不得压成零() {
     );
 }
 
+/// 事件游标 `seq` / `max_seq` 读失败不得压成 0（同 `token读数读失败不得压成零` 同口径）。
+///
+/// 0 的含义是「这个 run 还没有任何事件」；压成 0 会让前端把已经发生过的事件**从头重放**，
+/// 而且把一次读库故障伪装成可信读数（调用方永远发现不了）。
+///
+/// 为何是静态判据：`run_status` / `session_active_run` 与 `get_run` 共用同一个连接锁，
+/// 毒化锁后先失败的是 `get_run`，整个接口照样报错——行为用例会假绿。
+///
+/// 反向对照：把任一处改回 `run_event_max_seq(&…).unwrap_or(0)` → 本条红。
+#[test]
+fn 事件游标读失败不得压成零() {
+    let src = include_str!("runs.rs");
+    assert!(
+        !src.contains("run_event_max_seq(&run_id).unwrap_or(0)"),
+        "`run_status` 把事件游标读失败压成 0——前端会以为是「还没事件」并从头重放"
+    );
+    assert!(
+        !src.contains("run_event_max_seq(&run.id).unwrap_or(0)"),
+        "`session_active_run` 把事件游标读失败压成 0——同上"
+    );
+}
+
+/// 文件对话框失败不得伪装成「用户取消」。
+///
+/// `spawn_blocking` 的 `JoinError`（阻塞任务 panic / 被取消）与 `pick_folder()` 返回 `None`
+/// （用户真的点了取消）是两回事。旧实现 `.await.ok().flatten()` 把它们压成同一个 `null`，
+/// 于是对话框线程 panic 时前端静默当成「用户取消」，永远发现不了（同文件另四处
+/// `spawn_blocking` 对 `JoinError` 都单独报错）。
+///
+/// 反向对照：把 `pick_workspace` 改回 `.await.ok().flatten()` → 本条红。
+#[test]
+fn 文件夹对话框失败不得伪装成用户取消() {
+    let src = include_str!("files.rs");
+    let pos = src
+        .find("rfd::FileDialog::new()")
+        .expect("找不到 `rfd::FileDialog::new()`（改名后本判据失联）");
+    let seg: String = src[pos..].chars().take(300).collect();
+    assert!(
+        !seg.contains(".ok()\n") && !seg.contains(".ok()\r\n"),
+        "对话框任务失败被 `.ok()` 吞掉——会伪成「用户取消」且无任何日志:\n{seg}"
+    );
+}
+
 #[tokio::test]
 async fn 终态事件如实反映中断与失败原因() {
     let (state, dir) = crate::test_support::state("term-ev");
@@ -1449,6 +1492,36 @@ async fn 会话待办端点三种形态都分开报() {
     // ③ 会话不存在 → 404（客户端拿的是失效 id，与「没有清单」必须分开）
     let (code, _) = get_json(app, "/api/sessions/nope/todos".to_string()).await;
     assert_eq!(code, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 未知会话的**历史端点**必须 404（2026-12 审查 P3）。
+///
+/// 旧实现不管会话存不存在都回 200 `{messages:[],pending_inputs:[]}`：`session_has_active_run`
+/// 是不报错的 COUNT、缺口回填扫不到就 `Ok(0)`，于是调用方无法区分「这个会话跑完了、
+/// 没有消息」与「这个会话根本不存在」。同族 `todos` / `git` / `subagents` / `compact`
+/// 全 404，本端点不得例外。
+///
+/// 反向对照：去掉 `list_messages` 开头的 `assert_session_exists` → 第二条断言红（200 而非 404）。
+#[tokio::test]
+async fn 未知会话的历史端点必须404() {
+    let (state, dir) = crate::test_support::state("messages-404");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let app = super::router().with_state(state.clone());
+
+    // ① 存在的会话（还没消息）→ 200 空历史（假阳性护栏：别把正常会话也判成 404）
+    let (code, v) = get_json(app.clone(), format!("/api/sessions/{sid}/messages")).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["messages"].as_array().map(|a| a.len()),
+        Some(0),
+        "新会话的历史就是空的：{v}"
+    );
+
+    // ② 会话不存在 → 404
+    let (code, v) = get_json(app, "/api/sessions/nope/messages".to_string()).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "未知会话不得回空历史: {v}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

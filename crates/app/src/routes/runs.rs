@@ -192,6 +192,11 @@ pub(super) async fn queue_run(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
+        // 入队自己的存在性自保豁到了（上面 `get_session` 与真正插入之间会话被删）：
+        // 与同族端点同口径回 404，而不是 500。
+        Err(e) if e.is::<crate::db::SessionGone>() => {
+            error_response(StatusCode::NOT_FOUND, e.to_string())
+        }
         Err(e) => server_err(e),
     }
 }
@@ -404,7 +409,14 @@ pub(super) async fn run_status(
 ) -> Response {
     match state.db.get_run(&run_id) {
         Ok(Some(run)) => {
-            let seq = state.db.run_event_max_seq(&run_id).unwrap_or(0);
+            // **读不出来就必须报错**，不得压成 0（2026-12 审查 P3）：`seq` 是前端重订阅的
+            // 游标起点，而 0 的含义是「这个 run 还没有任何事件」。压成 0 会让前端把已经
+            // 发生过的事件**从头重放一遍**；更糟的是它把一次读库故障伪装成一份可信读数，
+            // 调用方永远发现不了。同族口径见 `routes/tests.rs` 的「token 读数读失败不得压成零」。
+            let seq = match state.db.run_event_max_seq(&run_id) {
+                Ok(v) => v,
+                Err(e) => return server_err(e),
+            };
             // 终态判据与 SSE 侧 is_terminal 一致，避免两处漂移
             let terminal = is_terminal_status(&run.status);
             Json(serde_json::json!({
@@ -740,26 +752,37 @@ pub(super) async fn cancel_run(
         let in_goal_mode =
             crate::goal::state::goal_at_start(&state.goal, &session_id).is_some_and(|g| g.active);
         if in_goal_mode {
-            if let Ok(Some(change)) =
-                crate::goal::manager::pause_for_interrupt(&state.db, &session_id)
-            {
-                crate::goal::stop::emit_state_changed(&change, false);
-                let objective = change
-                    .goal
-                    .as_ref()
-                    .map(|g| g.objective.as_str())
-                    .unwrap_or("unknown");
-                if let Some(sink) = state.runs.sink_for_session(&session_id) {
-                    crate::goal::emit_updated(&sink, change.goal.as_ref());
+            // **三条分支不得合并**（2026-12 审查 P3）：
+            // - `Ok(Some)`：真的从 active 迁走了，发通知；
+            // - `Ok(None)`：目标本已不在 active —— 与原文同一个守卫，什么都不发；
+            // - `Err`：**暂停失败，目标仍是 active**。旧实现把这一档与 `Ok(None)` 一起吞掉，
+            //   然后照回 204：用户以为停了，而 Stop hook 在本轮结束后判定 deny，把任务
+            //   接着开下去。同函数上面读 run 失败都 `warn`，口径必须一致。
+            match crate::goal::manager::pause_for_interrupt(&state.db, &session_id) {
+                Ok(Some(change)) => {
+                    crate::goal::stop::emit_state_changed(&change, false);
+                    let objective = change
+                        .goal
+                        .as_ref()
+                        .map(|g| g.objective.as_str())
+                        .unwrap_or("unknown");
+                    if let Some(sink) = state.runs.sink_for_session(&session_id) {
+                        crate::goal::emit_updated(&sink, change.goal.as_ref());
+                    }
+                    crate::goal::engine::announce(
+                        &state,
+                        &session_id,
+                        &format!(
+                            "Goal paused: {objective}{}",
+                            crate::goal::engine::PAUSE_INTERRUPT_SUFFIX
+                        ),
+                    );
                 }
-                crate::goal::engine::announce(
-                    &state,
-                    &session_id,
-                    &format!(
-                        "Goal paused: {objective}{}",
-                        crate::goal::engine::PAUSE_INTERRUPT_SUFFIX
-                    ),
-                );
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    session = %session_id,
+                    "暂停目标失败，目标可能仍为 active（Stop hook 会把任务接着开下去）: {e:#}"
+                ),
             }
         }
     }
@@ -840,7 +863,11 @@ pub(super) async fn session_active_run(
 ) -> Response {
     match state.db.latest_run(&id) {
         Ok(Some(run)) => {
-            let max_seq = state.db.run_event_max_seq(&run.id).unwrap_or(0);
+            // 同 `run_status`：读失败不得压成 0——0 的含义是「还没有事件」，会骗前端从头重放。
+            let max_seq = match state.db.run_event_max_seq(&run.id) {
+                Ok(v) => v,
+                Err(e) => return server_err(e),
+            };
             Json(serde_json::json!({ "run": run, "max_seq": max_seq })).into_response()
         }
         Ok(None) => Json(serde_json::json!({ "run": null, "max_seq": 0 })).into_response(),

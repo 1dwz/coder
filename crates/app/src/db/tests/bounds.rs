@@ -47,6 +47,39 @@ fn 队列深度有上限_满则拒绝_未满正常() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 入队必须对「会话不存在」自保：不写行、回 [`SessionGone`]，且**一行都不许留在** `run_queue`。
+///
+/// 为何必须有（2026-12 审查 P2）：路由层是「先查会话、再入队」，两步不在同一事务。
+/// 中间被 `DELETE /api/sessions/:id` 删掉时会插出一条孤儿队列行，而没有任何回收器覆盖
+/// `run_queue`。后果不是一条冗余行：`boot.rs` 的队列兜底每轮把它捞进 `promote_queued_run`
+/// → `create_with_images` 回 `SessionGone` → 无条件重新入队 → 下一轮再来，永久打转，
+/// 每轮一条假 `warn!`、常驻占用一个扫描名额、`queued_total` 把它当真计数。
+///
+/// 反向对照：把 `enqueue_run` 的 `INSERT` 改回 `VALUES(?1,?2,?3,?4)`（去掉 `WHERE EXISTS`）
+/// → 本条红（查不到行 → 错误类型变不是 SessionGone，且 `list_queued_runs` 多出一条）。
+#[test]
+fn 入队对已删除会话不得留下孤儿行() {
+    let dir = std::env::temp_dir().join("coder-test-queue-orphan");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\queue-orphan").unwrap();
+    db.delete_session(&s.id).unwrap();
+
+    let err = db
+        .enqueue_run(&s.id, "孤儿任务", None)
+        .expect_err("会话已删时必须拒绝入队");
+    assert!(
+        err.is::<SessionGone>(),
+        "错误类型应为 SessionGone，实际: {err:?}"
+    );
+    assert!(
+        db.list_queued_runs(&s.id).unwrap().is_empty(),
+        "被拒的条目不得在队列里留下孤儿行"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 运行中补入输入必须有上限：灌满后返回 [`InputFull`]，且被拒条目不得入库。
 ///
 /// 与 [`QueueFull`] 同口径：`POST /api/runs/:id/input` 是 LAN 可达无鉴权端点，

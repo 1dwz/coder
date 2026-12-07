@@ -405,7 +405,13 @@ pub fn promote_queued_run(state: &SharedState, session_id: &str) -> bool {
         {
             Ok(r) => r,
             Err(e) => {
-                // 放回队列，避免「用户提交的任务凭空消失」（见函数文档）
+                // 放回队列，避免「用户提交的任务凭空消失」（见函数文档）。
+                //
+                // **不在这一层判「会话是否还在」**：那样就有了两个作者——`enqueue_run`
+                // 自己的 `WHERE EXISTS(sessions)` 才是唯一判据（2026-12 审查 P2）。这里只按
+                // 放回的结果分档日志：会话已删时放回必然被拒（`SessionGone`），那不是
+                // 「任务丢了」而是「会话没了」，报 error 会误导排障（实测：早退删掉后
+                // 每轮一条假「该条已丢失」，而用例照样绿——因为判据在 db 侧）。
                 match state
                     .db
                     .enqueue_run(session_id, &next.content, next.images.as_deref())
@@ -413,6 +419,10 @@ pub fn promote_queued_run(state: &SharedState, session_id: &str) -> bool {
                     Ok(_) => tracing::warn!(
                         session = %session_id,
                         "队列任务提交失败，已放回队列待重试: {e}"
+                    ),
+                    Err(e2) if e2.is::<crate::db::SessionGone>() => tracing::warn!(
+                        session = %session_id,
+                        "队列任务所属会话已删除，丢弃该条: {e}"
                     ),
                     Err(e2) => tracing::error!(
                         session = %session_id,
