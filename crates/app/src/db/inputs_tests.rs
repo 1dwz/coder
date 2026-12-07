@@ -70,9 +70,7 @@ fn 补入插入与回填必须同时成立() {
     );
 
     // ② 还没落成消息的那条：必须仍可被恢复路径取到（收紧过头的反向对照）
-    let b = db
-        .push_run_input(&run.id, "还没注入", None, None)
-        .unwrap();
+    let b = db.push_run_input(&run.id, "还没注入", None, None).unwrap();
     let pending = db.take_pending_run_inputs(&run.id).unwrap();
     assert_eq!(pending.len(), 1, "未落成消息的输入必须仍可重放");
     assert_eq!(pending[0].id, b.id);
