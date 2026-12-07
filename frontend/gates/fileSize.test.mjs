@@ -37,8 +37,16 @@ function walk(dir, out = []) {
   return out
 }
 
+/**
+ * 该文件算不算**测试**（不计入 1200 行棘轮）。
+ *
+ * 两种形态都要认（2026-12 补第二种）：文件名（`tests.rs` / `test_support.rs` / `*_tests.rs`）
+ * 与**目录**（`<模块>/tests/xxx.rs`）。后者是「单文件用例太多、按关心点切开」的标准落点，
+ * `routes/tests/` 与 `agent/tests/` 都是；漏认它会让切分本身触发本门禁——而那时人只会
+ * 把上限调大，棘轮就此失效。
+ */
 const IS_TEST_FILE = (rel) =>
-  /(^|\/)(tests\.rs|test_support\.rs|[^/]*_tests\.rs)$/.test(rel) || rel.startsWith('routes/tests/')
+  /(^|\/)(tests\.rs|test_support\.rs|[^/]*_tests\.rs)$/.test(rel) || /(^|\/)tests\//.test(rel)
 
 const prod = walk(SRC_DIR)
   .map((abs) => {

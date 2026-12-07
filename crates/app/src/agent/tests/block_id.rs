@@ -1,0 +1,254 @@
+//! agent 测试分片：live 块 ↔ 历史行：`block_persisted` 的块 id 与落库 id。
+//!
+//! 原 `agent/tests.rs` 按关心点切出来的一片（2026-12）。**只搬位置，断言一行未改**；
+//! 共享夹具住父模块（`tests.rs`），这里 `use super::*` 取到它们。
+use super::*;
+
+// ---------------------------------------------------------------------------
+// live 块 ↔ 历史行：`block_persisted` 的块 id 与落库 id
+// ---------------------------------------------------------------------------
+
+/// 护栏：一轮的两个块 id 只有**一个**构造点，且「只报真的存在的块」。
+///
+/// 为什么值得钉死格式：这两个 id 同时用于 `block_start`/`block_delta` 的下发与落库后的
+/// `block_persisted` 声明；两处各拼一次字符串，漂移时不会有任何报错——症状是前端永远
+/// 留着一个「已落库却还在 live 里」的块，表现为内容重复或顺序错位（操作者报过两次）。
+#[test]
+fn 本轮与工具块的id只有一个构造点() {
+    // `round_block_ids` 住在 `stream_round`（块的下发方），这里只做只读核对。
+    use super::stream_round::round_block_ids;
+
+    let ids = round_block_ids("run-1", 7);
+    assert_eq!(ids.text, "run:run-1:text:7");
+    assert_eq!(ids.reasoning, "run:run-1:reasoning:7");
+    // 懒创建：没吐正文/思考的块不许报（报一个不存在的块 = 前端永远摘不掉那一行）
+    assert_eq!(ids.existing(true, false), vec![ids.text.clone()]);
+    assert_eq!(ids.existing(false, true), vec![ids.reasoning.clone()]);
+    assert_eq!(
+        ids.existing(true, true),
+        vec![ids.text.clone(), ids.reasoning.clone()]
+    );
+    assert!(ids.existing(false, false).is_empty());
+    // 工具块 id 与 `block_start` / `block_done` 同源
+    assert_eq!(tool_block_id("run-1", "call-9"), "run:run-1:tool:call-9");
+}
+
+/// 护栏（接线）：tool 结果落库后必须广播 `block_persisted`，且 `message_id` **就是**
+/// 刚刚落库的那一行。
+///
+/// 前端只认这条声明来把 live 工具卡换成历史行（`frontend/src/features/thread/pendingLive.ts`）。
+/// 事件没发 → 那张卡在历史行之外再出现一遍（repeat）；`message_id` 不是落库那一条 →
+/// 前端匹配不上任何行，同样留一个永不消失的 live 副本。两种都不会有报错。
+///
+/// 反向对照：把 `tool_results.rs` 里的 `emit_block_persisted(...)` 注释掉，本用例红。
+#[tokio::test]
+async fn tool结果落库后广播block_persisted且id与落库行一致() {
+    let (state, dir) = test_state("block-persisted");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "跑个工具", None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    let calls = vec![crate::llm::ToolCall {
+        id: "call-1".into(),
+        r#type: "function".into(),
+        function: crate::llm::ToolCallFunction {
+            name: "run_command".into(),
+            arguments: r#"{"command":"echo hi"}"#.into(),
+        },
+    }];
+    let results = vec![Some(serde_json::json!({"ok": true, "output": "hi"}))];
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    let mut msg_ids: Vec<Option<i64>> = Vec::new();
+    assert!(
+        persist_tool_results(
+            &state,
+            &sid,
+            &sink,
+            &calls,
+            &results,
+            &[7u64],
+            &mut messages,
+            &mut msg_ids
+        ),
+        "落库与广播都应成功"
+    );
+
+    // 落库的那一行就是这个 id（`msg_ids` 与 DB 行的同一来源）
+    let row_id = msg_ids[0].expect("tool 结果必须落库");
+    let events = db.list_run_events(&run.id, 0).unwrap();
+    let persisted: Vec<serde_json::Value> = events
+        .iter()
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.payload).ok())
+        .filter(|v| v["type"] == "block_persisted")
+        .collect();
+    assert_eq!(
+        persisted.len(),
+        1,
+        "每条 tool 结果必须恰好声明一次已落库，实际 {}: {persisted:?}",
+        persisted.len()
+    );
+    assert_eq!(
+        persisted[0]["message_id"], row_id,
+        "声明里的 message_id 必须就是落库那一行的 id"
+    );
+    assert_eq!(
+        persisted[0]["block_ids"],
+        serde_json::json!([tool_block_id(&run.id, "call-1")]),
+        "块 id 必须与 block_start/block_done 同源"
+    );
+    // 顺序：声明必须排在 `block_done` 之后（前端先拿到终态内容，再被告知已成历史行）
+    let types: Vec<String> = events
+        .iter()
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.payload).ok())
+        .filter_map(|v| v["type"].as_str().map(str::to_string))
+        .collect();
+    let done_at = types
+        .iter()
+        .position(|t| t == "block_done")
+        .expect("应有 block_done");
+    let persist_at = types
+        .iter()
+        .position(|t| t == "block_persisted")
+        .expect("应有 block_persisted");
+    assert!(
+        done_at < persist_at,
+        "block_persisted 必须晚于 block_done: {types:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **主循环不得引入任何「按轮次数掐断」的上限**。
+///
+/// 2026-11-24 曾加过 `MAX_ROUNDS=120`（照 goose / OpenHands 的量级），2026-11-26 实测把它
+/// 撞上了：一次正常的多文件文档精简跑到第 121 轮被截断成 `error`，`/goal` 因此迁成
+/// `blocked`——任务没做完，也没有任何人手动停过。它截断的是「干得慢」，不是「在转圈」。
+///
+/// 成环的真正判据是**用户可感知的停滞**，不是轮次数：模型完全可以在 300 轮里持续推进
+/// 一个多模块重构，而「反复空转」已被空轮追问、`reasoning_only` 追问、流中断续写
+/// （`MAX_CONTINUES` / `MAX_REASONING_CONTINUES` / `MAX_STREAM_CONTINUES`）各自有界，
+/// 加上取消、`finish_task` 与 `/goal` 的六个状态共同负责停下。
+///
+/// 用**源码结构判据**而不是行为测试：跑满 120 轮要真起 LLM 上游，而这条判据守的是
+/// 「没人把这个常量加回来」。
+///
+/// 反向对照（2026-11-26 实测）：在 `round_support.rs` 里加回
+/// `pub(super) const MAX_ROUNDS: u32 = 120;` → 本用例红并点名它。
+#[test]
+fn 主循环不得设轮次上限() {
+    for (name, src) in [
+        ("round_support.rs", include_str!("../round_support.rs")),
+        ("run_loop.rs", include_str!("../run_loop.rs")),
+    ] {
+        // 只认**代码行**：注释里出现 `MAX_ROUNDS` 是在记录这段历史，不是引入上限。
+        let offending: Vec<&str> = src
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .filter(|l| l.contains("MAX_ROUNDS") || l.contains("rounds_done"))
+            .collect();
+        assert!(
+            offending.is_empty(),
+            "{name} 里又出现了按轮次数掐断的形态（2026-11-26 已删除 MAX_ROUNDS）：{offending:?}\n\
+             这正是把一次正常长任务截断成 error、进而把 /goal 迁成 blocked 的成因。\
+             要止损请用「用户可感知的停滞」判据，不要数轮次。"
+        );
+    }
+}
+
+/// **交付里的「改动」块由宿主按真实工具调用生成**（不再由模型估算）。
+///
+/// 场景与线上一致：模型先 `write_file` 写一个新文件、改一行、**跑一条命令**，再 `finish_task`，
+/// 而它的 `files` 块报了一组估算数字。宿主要做三件事：
+/// ① 工具执行处记账（前后对比 → `run_file_edits`）；
+/// ② 交付时用权威读数**替换**模型那块（不是并存、也不是忽略）；
+/// ③ 落库的 tool 结果就是最终形态（前端结论卡只能读到这一份）。
+///
+/// **那条 `run_command` 不是为了凑场景**：v12 的交付门禁要求「改过文件就必须真跑过一次」，
+/// 否则 `finish_task` 会被直接拒绝、本用例连一张结论卡都拿不到（这正是门禁在工作的证据）。
+///
+/// 反向对照（三处，各自单独红）：
+/// - 去掉 `execute_tool_round` 里的 `file_edits::record` → 报告里没有 files 块（估数字被摘掉）；
+/// - 去掉 `attach_files_block` 的调用 → files 块仍是模型的 999；
+/// - 把 upsert 改成 `INSERT OR REPLACE` → 两次写同一文件时第二个断言（累加）红。
+#[tokio::test]
+async fn 交付的改动块由宿主按真实工具调用生成() {
+    let (state, dir) = test_state("finish-files-block");
+    let stub = stub_llm(vec![
+        sse_tool_call_id(
+            "call_write",
+            "write_file",
+            serde_json::json!({"path": "src/new.rs", "content": "fn a() {}\nfn b() {}\n"}),
+        ),
+        sse_tool_call_id(
+            "call_edit",
+            "edit_file",
+            serde_json::json!({
+                "path": "src/new.rs",
+                "old_string": "fn b() {}",
+                "new_string": "fn b() { /* 改动 */ }"
+            }),
+        ),
+        // 交付门禁的证据：改了文件就必须真跑过一次执行类工具。
+        sse_tool_call_id(
+            "call_verify",
+            "run_command",
+            serde_json::json!({"command": "echo verified"}),
+        ),
+        // 模型自报一组估算数字：必须被宿主的读数整块替换
+        sse_tool_call_id(
+            "call_finish",
+            "finish_task",
+            serde_json::json!({
+                "status": "done",
+                "blocks": [
+                    {"t": "text", "v": "写好了"},
+                    {"t": "files", "title": "改动", "items": [{"path": "src/new.rs", "add": 999, "del": 999}]}
+                ]
+            }),
+        ),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "新建一个文件再改一行");
+
+    spawn_run(state.clone(), run_id).await.unwrap();
+
+    let msgs = state.db.load_history(&sid).unwrap();
+    let finished: Vec<serde_json::Value> = msgs
+        .iter()
+        .filter(|m| m.role == "tool" && m.tool_name.as_deref() == Some(crate::finish::TOOL_NAME))
+        .filter_map(|m| serde_json::from_str::<serde_json::Value>(m.tool_result.as_deref()?).ok())
+        .collect();
+    assert_eq!(finished.len(), 1, "本次任务应有且只有一张结论卡");
+    let blocks = finished[0]["blocks"]
+        .as_array()
+        .expect("结论卡必须有 blocks");
+    let files: Vec<&serde_json::Value> = blocks
+        .iter()
+        .filter(|b| b["t"].as_str() == Some("files"))
+        .collect();
+    assert_eq!(files.len(), 1, "files 块必须恰好一块：{blocks:#?}");
+    let items = files[0]["items"].as_array().expect("files 块必须有条目");
+    assert_eq!(items.len(), 1, "同一个文件只该出现一行：{items:#?}");
+    assert_eq!(
+        items[0]["path"], "src/new.rs",
+        "路径必须是相对工作区的形态：{items:#?}"
+    );
+    assert_eq!(
+        items[0]["add"], 3,
+        "新建 2 行 + 就地改 1 行 = 累计新增 3 行（同一文件多次编辑要累加）：{items:#?}"
+    );
+    assert_eq!(
+        items[0]["del"], 1,
+        "就地替换掉的那一行必须计为删除：{items:#?}"
+    );
+    assert_ne!(
+        items[0]["add"], 999,
+        "模型自报的估算数字必须被宿主读数替换：{items:#?}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

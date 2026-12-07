@@ -1,0 +1,624 @@
+//! agent 测试分片：半截正文缓冲（`carry`）的消费语义。
+//!
+//! 原 `agent/tests.rs` 按关心点切出来的一片（2026-12）。**只搬位置，断言一行未改**；
+//! 共享夹具住父模块（`tests.rs`），这里 `use super::*` 取到它们。
+use super::*;
+
+// ---------------------------------------------------------------------------
+// 半截正文缓冲（`carry`）的消费语义
+// ---------------------------------------------------------------------------
+
+/// `carry` 是**一次性缓冲**：拼进交付物之后必须清空，否则同一段正文会被拼进之后每一轮。
+///
+/// 为什么这条必须有（2026-10-22 实测缺陷）：模型先来一轮「带正文 + 被截断的工具调用」，
+/// 那段正文进 `carry` 后任务继续（`continue`）；之后每一轮以正文收尾时都走
+/// 「`carry` + 本轮正文」的拼接，而旧实现从不清空 → 落库形状实测为
+/// `["A段半截正文。B第一次正文。", "A段半截正文。C第二次正文。"]`。
+/// 用户看到的是「同一段话莫名出现两遍、越往后越积越多」。
+///
+/// 反向对照（已实测）：把 `std::mem::take(&mut carry)` 改回 `{carry}`，
+/// 本用例第二、三条断言即红（第二条交付物变成 `A段半截正文。C第二次正文。`）。
+#[tokio::test]
+async fn 半截正文被消费后不得残留到下一轮() {
+    let (state, dir) = test_state("carry-consumed-once");
+    // ① 截断的工具调用轮（正文进 carry）②、③ 两次纯正文收尾
+    let stub = stub_llm(vec![
+        sse_truncated_tool_call("A段半截正文。"),
+        sse_text("B第一次正文。"),
+        sse_text("C第二次正文。"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (_, run_id) = session_with_run(&state, &dir, "做件事");
+
+    spawn_run(state.clone(), run_id.clone()).await.unwrap();
+
+    let after = state.db.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(after.status, "done", "{after:?}");
+    let bodies: Vec<String> = state
+        .db
+        .list_messages(&after.session_id)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.content.clone())
+        .collect();
+
+    // 第一条：截断轮的正文与续写正文拼在一起（这是 carry 的**正当**用途，别把它一起改掉）
+    assert!(
+        bodies.iter().any(|b| b == "A段半截正文。B第一次正文。"),
+        "半截正文必须与续写内容拼接后交付: {bodies:?}"
+    );
+    // 第二条：**只**含本轮正文。旧实现这里会是 `A段半截正文。C第二次正文。`
+    assert!(
+        bodies.iter().any(|b| b == "C第二次正文。"),
+        "carry 已消费，第二轮交付物不得再带上它: {bodies:?}"
+    );
+    assert!(
+        !bodies.iter().any(|b| b == "A段半截正文。C第二次正文。"),
+        "carry 未被清空：同一段半截正文被拼进了后续轮次: {bodies:?}"
+    );
+    // 全量口径：这段半截正文在整个会话的助手正文里只该出现**一次**（那份拼接结果）
+    let occurrences = bodies.iter().filter(|b| b.contains("A段半截正文")).count();
+    assert_eq!(
+        occurrences, 1,
+        "被丢弃的半截正文只应随第一份交付物出现一次: {bodies:?}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 角色文件只替换**角色变量**（规则 / 记忆 / 环境照常注入）；`.coder/append_system.md` 恒在末尾。
+///
+/// 这里守着四件事，任一错都是静默凝失：
+/// ① 角色真的被换掉（内置身份不在场）；
+/// ② 换掉的只是角色——规则层 / `<env>` **仍然在场**（否则换一份身份就等于废掉整套工作区约束，
+///    且没有任何报错）；
+/// ③ 追加段仍在最后一个非空段；
+/// ④ 已删除的工作区身份文件 `.coder/system.md` / `.pi/system.md` **不再有任何效果**
+///    （写了也不读，既不进 `<role>` 也不出现在追加位置）。
+///
+/// 反向对照：把 `build_system_text` 里的 `ov.role.unwrap_or(prompt_builtin::DEFAULT_ROLE)` 改回「整份替换模板」
+/// 的旧写法，断言 ② 即红；把 `identity::read_role` 接回去，断言 ④ 即红。
+#[tokio::test]
+async fn 角色文件只替换角色且追加恒在末尾() {
+    let ws = crate::test_support::fresh_temp_dir("agent-system-override");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-system-override-data");
+    let db = crate::test_support::open_db(&crate::test_support::fresh_temp_dir(
+        "db-agent-system-override-data",
+    ));
+    let (state, _data) = crate::test_support::state("agent-system-override-state");
+
+    // 没有角色、没有项目文件 → 内置 Default（正文来自 `prompt_builtin::DEFAULT_ROLE`，随二进制走）
+    let builtin = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    assert!(
+        builtin.contains(crate::prompt_builtin::DEFAULT_ROLE),
+        "内置 Default 正文没进 system：{builtin}"
+    );
+    assert!(
+        builtin.contains(&format!(
+            r#"<role source="内置 {}">"#,
+            crate::roles::DEFAULT_NAME
+        )),
+        "身份来源应如实写成「内置 <显示名>」，且显示名取自 roles::DEFAULT_NAME：{builtin}"
+    );
+    assert!(!builtin.contains("ROLE_FILE_MARKER"));
+
+    // 角色文件：`<数据目录>/Agents/<id>.md` 是**唯一**的身份来源
+    let data = std::path::PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap());
+    std::fs::create_dir_all(data.join("Agents")).unwrap();
+    std::fs::write(
+        data.join("Agents/tester.md"),
+        "---\nname: Tester\n---\nROLE_FILE_MARKER",
+    )
+    .unwrap();
+    crate::roles::select(&db, "tester").unwrap();
+    std::fs::create_dir_all(ws.join(".coder")).unwrap();
+    std::fs::write(ws.join(".coder/append_system.md"), "APPEND_MARKER").unwrap();
+
+    let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    assert!(got.contains("ROLE_FILE_MARKER"), "{got}");
+    assert!(
+        !got.contains(crate::prompt_builtin::DEFAULT_ROLE),
+        "选中的角色必须替换掉内置 Default 正文: {got}"
+    );
+    // ② 只是角色被换了：规则段仍在（`<instructions>` 已随内置契约整段删除；
+    //    机制说明是内部变量，与角色无关，仍经 `<rules>` 下发）。
+    assert!(
+        got.contains("<rules"),
+        "覆盖角色不得连带删掉规则段——它不在角色变量里: {got}"
+    );
+    assert!(
+        !got.contains("<instructions>"),
+        "`<instructions>` 标签已删除，不得再出现在 system 里: {got}"
+    );
+    // 探针取机制说明的**小节标题**：换了身份之后模型仍要知道规则与记忆怎么写。
+    // 这正是「机制说明不能住身份」的理由——住身份就会随角色一起被替换掉。
+    assert!(
+        got.contains("## 路径速查") && got.contains("## 四档与同名覆盖"),
+        "换掉身份后，规则与记忆的机制说明必须仍在 `<rules>` 段里: {got}"
+    );
+    // 已删的旧规则名不得再出现在清单里（不然模型会去 `read_file` 一个不存在的文件）。
+    for gone in ["coder-config-facts", "coder-model-list", "coder-INDEX"] {
+        assert!(
+            !got.contains(gone),
+            "清单里残留了已删除的规则 {gone}: {got}"
+        );
+    }
+    // ③ 追加段在最后
+    assert!(got.contains("APPEND_MARKER"), "{got}");
+    assert!(
+        got.trim_end().ends_with("APPEND_MARKER"),
+        "append 必须是最后一个非空段: {got}"
+    );
+    // ④ 已删除的工作区身份文件不再有任何效果：写了也不得出现在 system 里。
+    //    反向对照：把 `identity::read_role` 接回 `resolve_role` → 这里即红。
+    std::fs::write(ws.join(".coder/system.md"), "GONE_SYSTEM_FILE_MARKER").unwrap();
+    std::fs::create_dir_all(ws.join(".pi")).unwrap();
+    std::fs::write(ws.join(".pi/system.md"), "GONE_PI_FILE_MARKER").unwrap();
+    let after = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    for gone in ["GONE_SYSTEM_FILE_MARKER", "GONE_PI_FILE_MARKER"] {
+        assert!(
+            !after.contains(gone),
+            "`{gone}` 来自已删除的身份文件路径，不得再进 system"
+        );
+    }
+    assert!(
+        after.contains("ROLE_FILE_MARKER"),
+        "角色文件仍是唯一身份来源: {after}"
+    );
+    crate::roles::select(&db, crate::roles::DEFAULT_ID).unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 角色文件与追加文件都是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到那个位置。
+///
+/// 反向对照：把 `render_system` 里 append 那次 `render` 换成原样拼接，本用例即红。
+#[tokio::test]
+async fn 项目文件里的模板变量会被渲染() {
+    let ws = crate::test_support::fresh_temp_dir("agent-system-tpl");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-system-tpl-data");
+    let db = crate::test_support::open_db(&crate::test_support::fresh_temp_dir(
+        "db-agent-system-tpl-data",
+    ));
+    let (state, _data) = crate::test_support::state("agent-system-tpl-state");
+    // 角色文件：`{{ env }}` 会被渲染（身份来源只剩这一条）
+    let data = std::path::PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap());
+    std::fs::create_dir_all(data.join("Agents")).unwrap();
+    std::fs::write(data.join("Agents/tpl.md"), "角色头\n\n{{ env }}").unwrap();
+    crate::roles::select(&db, "tpl").unwrap();
+    std::fs::create_dir_all(ws.join(".coder")).unwrap();
+    std::fs::write(ws.join(".coder/append_system.md"), "尾巴\n\n{{ env }}").unwrap();
+
+    let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    assert!(!got.contains("{{ env }}"), "模板变量必须被替换: {got}");
+    // 三处：角色文件一次 + 内置模板尾部一次 + 追加文件一次。
+    assert_eq!(
+        got.matches("- 工作目录：").count(),
+        3,
+        "角色 / 内置模板 / append 各写了一次 {{{{ env }}}}，应各渲染出一段: {got}"
+    );
+    assert!(
+        got.trim_end().ends_with("操作系统") || got.trim_end().contains("尾巴"),
+        "append 仍应在最后: {got}"
+    );
+    crate::roles::select(&db, crate::roles::DEFAULT_ID).unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 只放 append 时保留内置模板，append 仍在末尾。
+#[tokio::test]
+async fn 只放追加文件时保留内置模板() {
+    let ws = crate::test_support::fresh_temp_dir("agent-system-append-only");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-system-append-only-data");
+    let db = crate::test_support::open_db(&crate::test_support::fresh_temp_dir(
+        "db-agent-system-append-only-data",
+    ));
+    let (state, _data) = crate::test_support::state("agent-system-append-state");
+    std::fs::create_dir_all(ws.join(".coder")).unwrap();
+    std::fs::write(ws.join(".coder/append_system.md"), "ONLY_APPEND_MARKER").unwrap();
+
+    let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    assert!(got.contains(crate::prompt_builtin::DEFAULT_ROLE), "{got}");
+    assert!(got.trim_end().ends_with("ONLY_APPEND_MARKER"), "{got}");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 装配链路**不因长度拒绝或截断任何一段**（端到端：`identity::load` → `rules::collect`
+/// → `rules::render_for_prompt` → `prompt_render::render`）。
+///
+/// 旧实现有两道长度闸：规则正文单条 64 KiB 截断、全部规则合计 256 KiB 后忽略；
+/// 两者都作用于 `rules` 变量，而 `rules` 恰好是 `AGENTS.md + 全局 + 工作区` 三段拼起来的。
+/// 本用例用超长项目文件（远超旧总量上限）验证：**每一段都逐字到达最终 system**。
+///
+/// 反向对照（已实测）：把 `read_rule` 里的旧上限回填，本用例即红。
+#[tokio::test]
+async fn 超长指令原样进入最终system() {
+    let ws = crate::test_support::fresh_temp_dir("agent-system-long");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-system-long-data");
+    let db = crate::test_support::open_db(&crate::test_support::fresh_temp_dir(
+        "db-agent-system-long-data",
+    ));
+    let (state, _data) = crate::test_support::state("agent-system-long-state");
+    std::fs::create_dir_all(ws.join(".coder/rules")).unwrap();
+
+    // 每份约 120 KB（以唯一令牌 `XQ` 为位，不依赖中文与内置正文的重合）。
+    // AGENTS.md + 3 条 alwaysApply 规则 + 追加段合计 ≈ 600 KB，远超旧的两档上限
+    // （单条 64 KiB / 总量 256 KiB）。用 ASCII 令牌是为了让下面的「全长在场」判据
+    // 不受内置正文里已有汉字的干扰（上版用「则」计数，被内置段的「否则」借了 362 个）。
+    const REPEAT: usize = 60_000;
+    let body = |tag: &str| format!("{}{tag}END", "XQ".repeat(REPEAT));
+    std::fs::write(ws.join("AGENTS.md"), body("AGENTS_TAIL")).unwrap();
+    for i in 0..3 {
+        let content = format!(
+            "---\nalwaysApply: true\n---\n{}",
+            body(&format!("RULE{i}_TAIL"))
+        );
+        std::fs::write(ws.join(format!(".coder/rules/r{i}.md")), &content).unwrap();
+    }
+    let extra = body("APPEND_TAIL");
+    std::fs::write(ws.join(".coder/append_system.md"), &extra).unwrap();
+
+    let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+
+    // ① 项目级五段**逐字全文**在场（截断/丢弃时这些尾部标记都不在）
+    for tag in [
+        "AGENTS_TAIL",
+        "RULE0_TAIL",
+        "RULE1_TAIL",
+        "RULE2_TAIL",
+        "APPEND_TAIL",
+    ] {
+        let whole = body(tag);
+        assert!(
+            got.contains(&whole),
+            "{tag} 的正文不是逐字在场（{} 字节）——装配链路仍在截断或丢弃超长内容",
+            whole.len()
+        );
+    }
+    // ② 尾部之前也没被缩：另用一个只住正文中部的锚点（完整在场即证明整段连续）
+    for tag in [
+        "AGENTS_TAIL",
+        "RULE0_TAIL",
+        "RULE1_TAIL",
+        "RULE2_TAIL",
+        "APPEND_TAIL",
+    ] {
+        let mid = body(tag);
+        assert_eq!(
+            mid.len(),
+            REPEAT * 2 + tag.len() + 3,
+            "样本长度口径漂了，上面的逐字断言可能已弱化"
+        );
+    }
+    // ③ 内置段仍在（长度不会把某一段整个排掉）
+    //    内置行为契约已随 `<instructions>` 整段删除、docs 索引段也随 `<index>` 整段删除，
+    //    所以这里检查的是 `<rules>` 与 `<env>` 两个必在场标签。
+    for kept in ["<rules scope=", "<env cwd="] {
+        assert!(got.contains(kept), "内置段「{kept}」不得因长度消失");
+    }
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 装配链：`build_system_text` 必须把 `touched` 传给规则，`globs` 档才会真的入场。
+///
+/// 为何单测 `body_rule_names` 不够：它只证明「命中集合算对了」。
+/// 「`touched` 是否真的从调用方一路传到 `render_for_prompt`」是另一条链
+/// （`build_system_text` → `render_system` → `rules::render_for_prompt`），
+/// 中间漏传一个参数就变成「规则写了 `globs` 却永远不生效」，而两道单测都绿。
+///
+/// 反向对照：把 `build_system_text` 里的 `touched` 改成 `&[]`，本用例即红。
+#[tokio::test]
+async fn 装配链把touched传给规则globs档() {
+    let ws = crate::test_support::fresh_temp_dir("agent-touched-chain");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-touched-chain-data");
+    let db = crate::test_support::open_db(&crate::test_support::fresh_temp_dir(
+        "db-agent-touched-chain-data",
+    ));
+    let (state, _data) = crate::test_support::state("agent-touched-chain-state");
+    std::fs::create_dir_all(ws.join(".coder/rules")).unwrap();
+    std::fs::write(
+        ws.join(".coder/rules/rust-only.md"),
+        "---\ndescription: 只管 Rust 文件\nglobs: **/*.rs\n---\nGLOB_BODY_MARKER\n",
+    )
+    .unwrap();
+
+    // 无上下文文件 → 正文不得在场，但介绍行在场
+    let cold = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    assert!(cold.contains("只管 Rust 文件"), "{cold}");
+    assert!(
+        !cold.contains("GLOB_BODY_MARKER"),
+        "Glob 档未命中时正文不得入场: {cold}"
+    );
+
+    // 上下文里有 .rs → 正文入场
+    let warm = build_system_text(&db, &state, &cwd, None, None, &["src/lib.rs".to_string()]).await;
+    assert!(
+        warm.contains("GLOB_BODY_MARKER"),
+        "命中 globs 后正文必须经装配链进场（touched 可能没传下去）: {warm}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 文件命中 `globs` 时，宿主替模型补一条**真实的 `use_skill` 调用对**：
+/// `assistant(tool_calls)` + `tool(结果)` 两行同时进内存与库，结果正文就是技能全文。
+///
+/// 为什么必须是「调用对」而不是一段提示词：模型随后看到的东西是**它自己调用过一次工具**
+/// 的形状——与它主动 `use_skill` 的结果逐字同形，前端也渲染成普通工具卡。
+///
+/// 反向对照：把 `inject_triggered_skills` 里的 `pending(...)` 换成 `Vec::new()`（不再注入），
+/// 第一条断言即红；把 `already_loaded` 的「结果也在场」判据改成「只看声明」，第二次调用
+/// 就不再是零新增，判重用例即红。
+#[tokio::test]
+async fn 命中globs时补一条use_skill调用对() {
+    let _pin = crate::test_support::pin_data_dir("agent-skill-inject-data");
+    let ws = crate::test_support::fresh_temp_dir("agent-skill-inject");
+    let cwd = ws.to_string_lossy().to_string();
+    let d = ws.join(".coder/skills/ahk-auto");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("SKILL.md"),
+        "---\nname: ahk-auto\ndescription: 闻到 ahk 就该用\nglobs: **/*.ahk\n---\nAUTO_AHK_BODY_MARKER\n",
+    )
+    .unwrap();
+    let (state, data) = crate::test_support::state("agent-skill-inject-db");
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let run = state.db.create_run(&sid, "读 ahk", None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+    let scope = crate::skills::resolve_scope(&state.db, &cwd, None);
+
+    let mut messages = vec![
+        crate::llm::ChatMessage {
+            role: "system".into(),
+            content: Some("S".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: None,
+        },
+        crate::llm::ChatMessage {
+            role: "user".into(),
+            content: Some("改一下 scripts/foo.ahk".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+            reasoning: None,
+        },
+    ];
+    let mut msg_ids = vec![None, None];
+
+    // 没命中 → 什么都不补
+    assert!(
+        inject_triggered_skills(
+            &state,
+            &sid,
+            &cwd,
+            &sink,
+            false,
+            &scope,
+            &["scripts/foo.ps1".to_string()],
+            &mut messages,
+            &mut msg_ids,
+        )
+        .await,
+        "无关扩展名不该注入"
+    );
+    assert_eq!(messages.len(), 2, "无关扩展名不得新增任何消息");
+
+    // 命中 → 补「assistant(tool_calls) + tool(结果)」
+    assert!(
+        inject_triggered_skills(
+            &state,
+            &sid,
+            &cwd,
+            &sink,
+            false,
+            &scope,
+            &["scripts/foo.ahk".to_string()],
+            &mut messages,
+            &mut msg_ids,
+        )
+        .await
+    );
+    assert_eq!(messages.len(), 4, "必须成对追加两条（声明 + 结果）");
+    assert_eq!(
+        messages.len(),
+        msg_ids.len(),
+        "messages 与 msg_ids 必须等长"
+    );
+
+    let call = messages[2]
+        .tool_calls
+        .as_ref()
+        .and_then(|c| c.first())
+        .expect("注入的 assistant 消息必须带 tool_calls")
+        .clone();
+    assert_eq!(messages[2].role, "assistant");
+    assert_eq!(
+        call.function.name, "use_skill",
+        "必须是真实的 use_skill 调用"
+    );
+    assert!(
+        call.function.arguments.contains("ahk-auto"),
+        "参数里必须有技能名: {}",
+        call.function.arguments
+    );
+
+    assert_eq!(messages[3].role, "tool");
+    assert_eq!(
+        messages[3].tool_call_id.as_deref(),
+        Some(call.id.as_str()),
+        "结果必须回给同一个 call_id"
+    );
+    let result = messages[3].content.clone().unwrap_or_default();
+    assert!(
+        result.contains("AUTO_AHK_BODY_MARKER"),
+        "工具结果必须是技能正文: {result}"
+    );
+
+    // 落库：历史重建后这条调用对仍在（否则重启就丢，且判重会失效）
+    let history = state.db.load_history(&sid).unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call.id.as_str())),
+        "注入的 tool 结果必须落库"
+    );
+
+    // 整条还在会话里 → 再碰到同类文件就跳过（用户的判重口径）
+    assert!(
+        inject_triggered_skills(
+            &state,
+            &sid,
+            &cwd,
+            &sink,
+            false,
+            &scope,
+            &["scripts/bar.ahk".to_string()],
+            &mut messages,
+            &mut msg_ids,
+        )
+        .await
+    );
+    assert_eq!(messages.len(), 4, "整条调用对还在时不得重复注入");
+
+    // 被压缩/裁剪掉（两条都没了）→ 下次再碰到就补回来
+    messages.truncate(2);
+    msg_ids.truncate(2);
+    assert!(
+        inject_triggered_skills(
+            &state,
+            &sid,
+            &cwd,
+            &sink,
+            false,
+            &scope,
+            &["scripts/bar.ahk".to_string()],
+            &mut messages,
+            &mut msg_ids,
+        )
+        .await
+    );
+    assert_eq!(
+        messages.len(),
+        4,
+        "调用对被裁掉后必须重新注入（否则模型手里没正文）"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// 判重只看「整条」：声明在、结果被裁掉 → 仍算没加载。
+///
+/// 为什么不看「出现过」：压缩会成对吞消息，只认声明时会在**结果已被裁掉**的情况下判「已
+/// 加载」，而这时模型手里没有正文——最坏的一种静默失效。
+#[test]
+fn 判重要求声明与结果都在场() {
+    use crate::llm::{ToolCall, ToolCallFunction};
+    let call = ToolCall {
+        id: "c1".into(),
+        r#type: "function".into(),
+        function: ToolCallFunction {
+            name: "use_skill".into(),
+            arguments: r#"{"name":"ahk"}"#.into(),
+        },
+    };
+    let mut messages = vec![crate::llm::ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: Some(vec![call.clone()]),
+        tool_call_id: None,
+        images: Vec::new(),
+        reasoning: None,
+    }];
+    // 只有声明，没有结果
+    assert!(
+        !crate::agent::skill_inject::already_loaded(&messages, "ahk"),
+        "结果不在场时不得判「已加载」"
+    );
+    // 别的技能不算
+    assert!(!crate::agent::skill_inject::already_loaded(
+        &messages, "other"
+    ));
+    // 结果就位 → 已加载
+    messages.push(crate::llm::ChatMessage {
+        role: "tool".into(),
+        content: Some("{}".into()),
+        tool_calls: None,
+        tool_call_id: Some("c1".into()),
+        images: Vec::new(),
+        reasoning: None,
+    });
+    assert!(
+        crate::agent::skill_inject::already_loaded(&messages, "ahk"),
+        "声明与结果都在场时才算已加载"
+    );
+}
+
+/// 轮边界的命中集合必须**重新取库**算，不能拿启动时那份 `touched` 再算一遍。
+///
+/// 这是 2026-11 实测到的缺陷：旧代码把「上一轮的 touched」喂给 `body_rule_names`，
+/// 输入没变输出当然不变，于是「模型读过文件后规则才生效」在**轮内从未生效过**。
+/// 反向对照（已实测会红）：把 `ContextHits::refresh` 改成用 `self.touched` 重算，
+/// 第一次 `refresh` 就返回 false，第一条 `expect` 即红。
+#[test]
+fn 轮边界命中集合按刚读到的文件重算() {
+    let _pin = crate::test_support::pin_data_dir("agent-context-hits-data");
+    let ws = crate::test_support::fresh_temp_dir("agent-context-hits");
+    let cwd = ws.to_string_lossy().to_string();
+    std::fs::create_dir_all(ws.join(".coder/rules")).unwrap();
+    std::fs::write(
+        ws.join(".coder/rules/ahk-only.md"),
+        "---\ndescription: 只管 AHK\nglobs: **/*.ahk\n---\nRULE_AHK_BODY\n",
+    )
+    .unwrap();
+    let (state, data) = crate::test_support::state("agent-context-hits-db");
+    let session = state.db.create_session(&cwd).unwrap();
+
+    let mut hits = ContextHits::compute(&state, &cwd, &session.id);
+    assert!(hits.names.is_empty(), "还没读过任何文件: {:?}", hits.names);
+    // 稳态：同一个库状态再刷一次，什么都不该变（否则每轮都重渲染、击穿前缀缓存）
+    assert!(
+        !hits.refresh(&state, &cwd, &session.id),
+        "命中集合没变时不得重渲染"
+    );
+
+    // 模拟上一轮工具真的读了 .ahk（工具轮把 `path` 落进 tool 消息）
+    state
+        .db
+        .insert_message(
+            &session.id,
+            crate::db::NewMessage::tool_result(
+                "call-1",
+                "read_file",
+                r#"{"path":"scripts/foo.ahk"}"#,
+                "…",
+            ),
+        )
+        .unwrap();
+
+    assert!(
+        hits.refresh(&state, &cwd, &session.id),
+        "刚读过的文件必须让命中集合变化（拿旧 touched 重算就永远返回 false）"
+    );
+    assert_eq!(hits.touched, vec!["scripts/foo.ahk".to_string()]);
+    assert!(
+        hits.names.iter().any(|n| n == "ahk-only"),
+        "命中集合要带上刚生效的规则: {:?}",
+        hits.names
+    );
+
+    // 变了之后又是稳态
+    assert!(!hits.refresh(&state, &cwd, &session.id));
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&data);
+}
