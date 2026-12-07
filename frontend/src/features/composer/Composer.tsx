@@ -55,7 +55,7 @@ import { isImeComposing } from '@/text/keyboard'
 export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string }) {
   const draft = useUi((s) => s.drafts[sessionId] ?? '')
   const setDraft = useUi((s) => s.setDraft)
-  const clearDraft = useUi((s) => s.clearDraft)
+  const clearDraftIfUnchanged = useUi((s) => s.clearDraftIfUnchanged)
   const images = useUi((s) => s.draftsImages[sessionId] ?? EMPTY_IMAGES)
   const addDraftImages = useUi((s) => s.addDraftImages)
   const removeDraftImage = useUi((s) => s.removeDraftImage)
@@ -76,11 +76,17 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
   /**
    * 本地插入回执。3 秒后自动消失：它是「刚刚那一下的确认」，不是持续状态。
    * 不设成持久值——否则真进历史后它还在，会让人以为还有东西没生效。
+   *
+   * **必须绑会话**：`Composer` 不带 `key`（`App.tsx` 与 `switchRemount.test.tsx` 都
+   * 明确要求不重挂），组件实例会跟着切会话一路活下去。只存一个数时，在 A 会话插入后
+   * 3 秒内切到 B，B 的输入区上方就凭空出现「已插入 1 条」——而 B 一条都没插过
+   * （2026-12 审查 P3）。与 `compact` 回执同一把尺（`isNoteForSession`）。
    */
-  const [justInserted, setJustInserted] = useState(0)
+  const [justInserted, setJustInserted] = useState<{ sessionId: string; n: number } | null>(null)
+  const insertedHere = justInserted?.sessionId === sessionId ? justInserted.n : 0
   useEffect(() => {
-    if (justInserted === 0) return
-    const t = setTimeout(() => setJustInserted(0), 3000)
+    if (!justInserted) return
+    const t = setTimeout(() => setJustInserted(null), 3000)
     return () => clearTimeout(t)
   }, [justInserted])
   /**
@@ -98,7 +104,7 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
    * 从头到尾没出现过。对「发出去就改不了」的写入动作，「刚才那一下成没成」
    * 必须给个确定的回执，不能赌时序。
    */
-  const pendingCount = Math.max((messages?.pending_inputs ?? []).length, justInserted)
+  const pendingCount = Math.max((messages?.pending_inputs ?? []).length, insertedHere)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   /**
@@ -361,6 +367,11 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
     if ((!text && images.length === 0) || busy) return
     setBusy(true)
     setError(null)
+    // 提交前的**快照**：`send` 是一次真实 HTTP 往返，而输入框在等待期间没有 disabled
+    // （只挂 `aria-busy`）。用户在窗口里接着写的字 / 粘的图既没发出去、又会被清掉——
+    // 两道都不对（2026-12 审查 P1）。快照用**未 trim 的原文**：store 里存的就是它。
+    const snapshotText = draft
+    const snapshotImages = images.length
     try {
       const payload = images.map(({ mime, data }) => ({ mime, data }))
       if (mode === 'send') await actions.send(text, payload)
@@ -369,9 +380,17 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
         await actions.input(text, payload)
         // 只有**真的提交成功**才给回执（抛错会走下面的 catch，不给假确认）。
         // 累加而非置 1：连插两条时显示“2 条”，与服务端口径一致。
-        setJustInserted((n) => n + 1)
+        setJustInserted((prev) =>
+          // 累加而非置 1：连插两条时显示「2 条」，与服务端口径一致。累加只在**同一会话**里
+          // 做；换会话后从头算（切回来时旧回执早已过期）。
+          prev && prev.sessionId === sessionId
+            ? { sessionId, n: prev.n + 1 }
+            : { sessionId, n: 1 },
+        )
       }
-      clearDraft(sessionId)
+      // 只清「仍是本次提交那一份」：与 `polishDraft` 同一把尺（那边也有同样的比较）。
+      // 不等就什么都不动——新写的字与刚粘的图留在输入框，用户看得出来它们没发出去。
+      clearDraftIfUnchanged(sessionId, snapshotText, snapshotImages)
       setPop(null)
     } catch (e) {
       setError(describeError(e))

@@ -36,6 +36,17 @@ type UiState = {
   drafts: Record<string, string>
   setDraft: (sessionId: string, text: string) => void
   clearDraft: (sessionId: string) => void
+  /**
+   * 只清「仍是本次提交的那一份」的草稿。
+   *
+   * 提交是一次真实 HTTP 往返，而输入框在等待期间**没有 disabled**（只挂了 `aria-busy`）：
+   * 用户会接着打字、再粘一张图。无条件清空会把那段新内容与刚粘的截图一起抹掉，而且
+   * 没有任何提示（2026-12 审查 P1）。图片那一半尤其不可逆——剪贴板一旦换过就找不回来。
+   *
+   * 判据是「现值仍等于提交时的快照」：文字全等，图片比**条数**（每次粘贴都是新数组，
+   * 比引用永远不等；而用户在这个窗口里粘图必然改变条数）。
+   */
+  clearDraftIfUnchanged: (sessionId: string, text: string, imageCount: number) => void
 
   /** 待发送图片（按会话分桶，与草稿同生命周期） */
   draftsImages: Record<string, PendingImage[]>
@@ -120,6 +131,19 @@ export const useUi = create<UiState>((set) => ({
       const imgs = { ...s.draftsImages }
       delete imgs[sessionId]
       return { drafts: next, draftsImages: imgs }
+    }),
+
+  clearDraftIfUnchanged: (sessionId, text, imageCount) =>
+    set((s) => {
+      const cur = s.drafts[sessionId] ?? ''
+      const imgs = s.draftsImages[sessionId] ?? []
+      // 不等就**什么都不动**：等待期间新写的字与刚粘的图必须留在输入框里。
+      if (cur !== text || imgs.length !== imageCount) return s
+      const next = { ...s.drafts }
+      delete next[sessionId]
+      const nextImgs = { ...s.draftsImages }
+      delete nextImgs[sessionId]
+      return { drafts: next, draftsImages: nextImgs }
     }),
 
   draftsImages: {},

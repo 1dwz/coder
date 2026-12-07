@@ -235,6 +235,12 @@ pub(super) async fn plugin_upsert(
             "servers": state.plugins.status().await,
         }))
         .into_response(),
+        // 名字不存在（用户可修正 → 404）与写回失败（磁盘满 / 文件被占 → 500）分开报。
+        // 全压成 400 的后果：用户在「写不进去」时被告诉「你填的东西不对」，会反复改 url /
+        // 名字重试；而 500 通道才会记一条 error 日志，压成 400 时服务端零日志
+        // （2026-12 审查 P2）。与同文件 `plugin_set_enabled` 同一分流形状。
+        Err(e) if e.starts_with("未找到") => not_found_named(e),
+        Err(e) if e.starts_with("写回") => server_err(anyhow::anyhow!(e)),
         Err(e) => bad_request(e),
     }
 }

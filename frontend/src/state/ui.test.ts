@@ -63,3 +63,48 @@ describe('侧栏偏好', () => {
     }
   })
 })
+
+/**
+ * 提交成功后只清「仍是本次提交那一份」的草稿。
+ *
+ * `send` 是一次真实 HTTP 往返，而输入框在等待期间没有 disabled：用户会接着打字、
+ * 再粘一张图。无条件清空会把那段新内容与刚粘的截图一起抹掉，而且没有任何提示
+ * （2026-12 审查 P1）；图片那一半尤其不可逆——剪贴板一旦换过就找不回来。
+ *
+ * 反向对照：把 `clearDraftIfUnchanged` 的函数体换成无条件 `clearDraft` 的语义
+ * （去掉那个 `if (cur !== text || imgs.length !== imageCount) return s`）→ 第二条红。
+ */
+describe('草稿清空的快照判据', () => {
+  async function store() {
+    const mod = await import('./ui')
+    mod.useUi.setState({ drafts: {}, draftsImages: {} })
+    return mod.useUi
+  }
+
+  it('内容没变 → 清掉（正常路径不受影响）', async () => {
+    const ui = await store()
+    ui.getState().setDraft('s1', '发出去的那句话')
+    ui.getState().setDraftImages('s1', [{ mime: 'image/png', data: 'a' }] as never)
+    ui.getState().clearDraftIfUnchanged('s1', '发出去的那句话', 1)
+    expect(ui.getState().drafts['s1']).toBeUndefined()
+    expect(ui.getState().draftsImages['s1']).toBeUndefined()
+  })
+
+  it('等待期间又打了字 / 又粘了图 → 一个字都不动', async () => {
+    const ui = await store()
+    ui.getState().setDraft('s1', '发出去的那句话')
+    ui.getState().setDraftImages('s1', [{ mime: 'image/png', data: 'a' }] as never)
+    // 等待期间用户继续输入（与提交内容是「一个更长的串」这种真实形态）
+    ui.getState().setDraft('s1', '发出去的那句话，再加一句')
+    ui.getState().clearDraftIfUnchanged('s1', '发出去的那句话', 1)
+    expect(ui.getState().drafts['s1']).toBe('发出去的那句话，再加一句')
+    expect(ui.getState().draftsImages['s1']).toHaveLength(1)
+
+    // 只粘了图（文字没变）也必须留下来
+    ui.getState().setDraft('s1', '发出去的那句话')
+    ui.getState().addDraftImages('s1', [{ mime: 'image/png', data: 'b' }] as never)
+    ui.getState().clearDraftIfUnchanged('s1', '发出去的那句话', 1)
+    expect(ui.getState().drafts['s1']).toBe('发出去的那句话')
+    expect(ui.getState().draftsImages['s1']).toHaveLength(2)
+  })
+})

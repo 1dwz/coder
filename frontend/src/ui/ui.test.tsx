@@ -20,6 +20,28 @@ describe('ui/Box', () => {
     expect(screen.queryByRole('group')).toBeNull()
   })
 
+  /**
+   * 标题是 JSX 时也得有可访问名。
+   *
+   * 右栏四块全是 JSX 标题（`<span className="f-panels__title">待办…</span>`，
+   * `GitBlock` 更是纯 `<span>`）。旧实现写 `aria-label: typeof title === 'string' ? title : undefined`，
+   * 于是那些块 `role="group"` 照加、名字却是空的——读屏只念「分组」，而注释还在声明
+   * 「语义等价」（2026-12 审查 P3）。本判据用 `aria-labelledby`：由读屏去读 header。
+   *
+   * 反向对照：把 `aria-labelledby` 改回那个 `typeof title === 'string'` 的写法 → 本条红。
+   */
+  it('JSX 标题也能作为可访问名', () => {
+    const { container } = render(
+      <Box title={<span className="f-set__grp">待办</span>}>
+        <span>x</span>
+      </Box>,
+    )
+    const group = screen.getByRole('group')
+    const id = group.getAttribute('aria-labelledby')
+    expect(id, '必须用 aria-labelledby 指向标题元素').toBeTruthy()
+    expect(container.querySelector(`#${CSS.escape(id!)}`)?.textContent).toBe('待办')
+  })
+
   it('三种 tone 都落到类名上（样式由 CSS 层决定）', () => {
     const { container } = render(
       <Box tone="band">

@@ -216,9 +216,11 @@ impl McpManager {
                 }
             }
         }
-        // 收尾兜底：任何仍处于 Connecting 的目标条目（如任务 panic / spawn 后从未被 join 到）
-        // 置为 Failed，保证状态机收敛到终态，杜绝「永久 connecting」。
-        self.fail_stuck_connecting(targets).await;
+        // 收尾兜底：任何仍处于「本次尝试标记的 Connecting」的条目（如任务 panic / spawn 后
+        // 从未被 join 到）置为 Failed，保证状态机收敛到终态，杜绝「永久 connecting」。
+        // 传**带代次的**清单：只看状态的旧实现会把「另一轮已经在飞」的连接判成失败
+        // （见 `fail_stuck_connecting` 的注释）。
+        self.fail_stuck_connecting(&want_generation).await;
     }
 
     /// 本次连接结果是否该被写回：该条目仍处于「本次尝试标记的 Connecting」且代次未变。
@@ -232,14 +234,21 @@ impl McpManager {
             && want.iter().any(|(k, g)| s.matches(k) && *g == s.generation)
     }
 
-    /// 收尾兜底：把 `targets` 中仍停留在 `Connecting` 的条目标记为 `Failed`。
+    /// 收尾兜底：把 `targets` 中仍停留在「本次尝试标记的 `Connecting`」的条目标记为 `Failed`。
     ///
     /// 独立成方法以便直接单测：无论并发连接任务以何种方式终结（Err 返回 / panic / 被取消），
     /// 只要状态机没收敛，这里都会兜住——这是「永不残留 connecting」不变量的最后保证。
-    pub(in crate::mcp) async fn fail_stuck_connecting(&self, targets: &[EntryKey]) {
+    ///
+    /// **判据必须复用 [`Self::accepts_connect_result`]**（状态 + 代次），不写第二份：
+    /// 只看状态时会把「**另一轮已经在飞**的连接」判成失败——后一轮还在握手，前一轮的
+    /// 收尾看到条目仍是 `Connecting` 就把它标 `Failed`；等后一轮真的连上时
+    /// `accepts_connect_result` 又因「状态已不是 Connecting」拒收，连接被 drop
+    /// （stdio server 子进程随之被杀）。净效果：两次握手都成功，界面与健康读数却是
+    /// failed +「连接未返回结果」，工具要到下一个任务开始才下发（2026-12 审查 P2）。
+    pub(in crate::mcp) async fn fail_stuck_connecting(&self, targets: &[(EntryKey, u64)]) {
         let mut guard = self.servers.write().await;
         for s in guard.iter_mut() {
-            if targets.iter().any(|t| s.matches(t)) && matches!(s.status, McpStatus::Connecting) {
+            if Self::accepts_connect_result(s, targets) {
                 tracing::error!(server = %s.name, "MCP 连接未返回结果，标记为失败");
                 s.status = McpStatus::Failed {
                     error: "连接未返回结果（任务异常终止）".to_string(),

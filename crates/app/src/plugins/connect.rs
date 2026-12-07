@@ -128,7 +128,7 @@ impl PluginManager {
                 }
             }
         }
-        self.fail_stuck_connecting(names).await;
+        self.fail_stuck_connecting(&want_generation).await;
     }
 
     /// 本次连接结果是否该被写回：该插件仍处于「本次尝试标记的 Connecting」且代次未变。
@@ -142,11 +142,15 @@ impl PluginManager {
                 .any(|(n, g)| *n == p.config.name && *g == p.generation)
     }
 
-    /// 收尾兜底：把 `names` 中仍停留在 `Connecting` 的插件标记为 `Failed`。
-    async fn fail_stuck_connecting(&self, names: &[String]) {
+    /// 收尾兜底：把 `targets` 中仍停留在「本次尝试标记的 `Connecting`」的插件标记为 `Failed`。
+    ///
+    /// **判据必须复用 [`Self::accepts_connect_result`]**（状态 + 代次）：只看状态时会把
+    /// 「另一轮已经在飞」的连接判成失败，并把它真正的结果丢掉（MCP 侧同形，注释在
+    /// `mcp/connect.rs::fail_stuck_connecting`）。
+    async fn fail_stuck_connecting(&self, targets: &[(String, u64)]) {
         let mut guard = self.plugins.write().await;
         for p in guard.iter_mut() {
-            if names.contains(&p.config.name) && matches!(p.status, PluginStatus::Connecting) {
+            if Self::accepts_connect_result(p, targets) {
                 tracing::error!(plugin = %p.config.name, "插件连接未返回结果，标记为失败");
                 p.status = PluginStatus::Failed {
                     error: "连接未返回结果（任务异常终止）".to_string(),

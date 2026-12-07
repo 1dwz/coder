@@ -497,7 +497,16 @@ async fn 残留_connecting_被兜底收敛为_failed() {
             }
         }
     }
-    mgr.fail_stuck_connecting(&[addr(None, "stuck")]).await;
+    let want: Vec<(EntryKey, u64)> = {
+        let guard = mgr.servers.read().await;
+        guard
+            .iter()
+            .filter(|s| s.name == "stuck")
+            .map(|s| (EntryKey::of(s), s.generation))
+            .collect()
+    };
+    assert_eq!(want.len(), 1, "前提：目标条目存在且代次可读");
+    mgr.fail_stuck_connecting(&want).await;
     let status = mgr.status(&root).await;
     let stuck = status.iter().find(|s| s["name"] == "stuck").unwrap();
     assert_eq!(
@@ -512,6 +521,47 @@ async fn 残留_connecting_被兜底收敛为_failed() {
         other["status"],
         serde_json::json!("idle"),
         "非目标 server 不应被改动"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 收尾兜底**必须校验代次**：另一轮已经在飞的连接不能被前一轮的收尾判成失败。
+///
+/// 现象：对一个 server 连点两次「重连」——第二次 `connect_many` 递增代次并重新置
+/// `Connecting`；第一次的结果先回、因代次不匹配被丢弃；紧接着它的收尾兜底看到条目
+/// 仍是 `Connecting`（那是**第二次**在飞）就标 `Failed`；等第二次真的连上时
+/// `accepts_connect_result` 又因「状态已不是 Connecting」拒收——连接被 drop（stdio
+/// 子进程随之被杀）。净效果：两次握手都成功，界面与健康读数却是 failed，工具要到
+/// 下一个任务开始才下发（2026-12 审查 P2）。
+///
+/// 反向对照：把 `fail_stuck_connecting` 的条件改回「只看 `Connecting`」→ 本条红。
+#[tokio::test]
+async fn 收尾兜底不得动另一轮在飞的连接() {
+    let dir = std::env::temp_dir().join(format!("coder-mcp-stuck-gen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("mcp.json"),
+        r#"{ "mcpServers": { "racy": { "command": "node" } } }"#,
+    )
+    .unwrap();
+    let (mgr, root) = manager(&dir, &dir);
+    let current = {
+        let mut guard = mgr.servers.write().await;
+        let s = guard.iter_mut().find(|s| s.name == "racy").unwrap();
+        s.status = McpStatus::Connecting;
+        (EntryKey::of(s), s.generation)
+    };
+    // 传一个**旧代次**的清单：那代表「上一轮」的收尾
+    let stale = (current.0.clone(), current.1 + 1);
+    mgr.fail_stuck_connecting(&[stale]).await;
+
+    let status = mgr.status(&root).await;
+    let s = status.iter().find(|s| s["name"] == "racy").unwrap();
+    assert_eq!(
+        s["status"],
+        serde_json::json!("connecting"),
+        "代次已变 = 那是另一轮在飞，前一轮的收尾不得把它判成失败"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
