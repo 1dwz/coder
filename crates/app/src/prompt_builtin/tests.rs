@@ -407,3 +407,36 @@ fn 纪律住规则段而不随角色消失() {
         "规则段里没有纪律正文：`render_builtin_discipline` 没接上"
     );
 }
+
+/// 内置角色正文也走红线：它们整份替换 `<role>`，是某些会话里**全部**的身份正文。
+///
+/// 与 `内置正文无红线` 分开写而不是并进 `all()`：那个表是 `&'static str`（编译期常量），
+/// 而角色正文经 `roles::list()` 解析出来（去 frontmatter、trim）——**下发给模型的就是那个
+/// 结果**，所以红线该量它，而不是量原始文件。
+///
+/// 反向对照：往 `roles/reviewer.md` 写一行 `D:/a/b` → 反斜杠那条红；
+/// 写 `2026-` → 时间词那条红。
+#[test]
+fn 内置角色正文无红线() {
+    let _pin = crate::test_support::pin_data_dir("role-redline");
+    let roles: Vec<_> = crate::roles::list()
+        .into_iter()
+        .filter(|r| r.builtin)
+        .collect();
+    assert!(
+        roles.len() >= 5,
+        "内置角色池至少五个（含默认）: {}",
+        roles.len()
+    );
+    for role in roles {
+        assert!(!role.body.trim().is_empty(), "{} 正文为空", role.id);
+        assert!(
+            !role.body.contains('\\'),
+            "{} 含反斜杠——路径一律写正斜杠",
+            role.id
+        );
+        for bad in ["当前时间", "今天", "2024-", "2025-", "2026-"] {
+            assert!(!role.body.contains(bad), "{} 不得含时间词: {bad}", role.id);
+        }
+    }
+}

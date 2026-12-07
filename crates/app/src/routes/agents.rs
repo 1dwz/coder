@@ -26,23 +26,14 @@ fn row(role: &crate::roles::Role, selected: &str) -> serde_json::Value {
         "id": role.id,
         "name": role.name,
         "description": role.description,
-        "selectable": true,
+        // `selectable` = 「能在新建会话 / 默认角色里选」，与 `entry` 同一个事实（两字留给旧前端）。
+        // 专业角色（`architect` / `reviewer` / `researcher`）**不是入口**——它们靠派发进入，
+        // 出现在下拉里只会让用户选一个「只能审查」的身份去写代码。
+        "selectable": role.entry,
+        "entry": role.entry,
         "builtin": role.builtin,
         "default": role.id == selected,
         "source": role.source.as_ref().map(|p| p.to_string_lossy().to_string()),
-    })
-}
-
-/// 内置默认也要出现在清单里：它是「没有角色文件时」的那个选择，不能只存在于回落逻辑里。
-fn builtin_row(selected: &str) -> serde_json::Value {
-    serde_json::json!({
-        "id": crate::roles::DEFAULT_ID,
-        "name": crate::roles::DEFAULT_NAME,
-        "description": "内置默认身份；未选择其它角色、也没有工作区覆盖时生效。",
-        "selectable": true,
-        "builtin": true,
-        "default": crate::roles::DEFAULT_ID == selected,
-        "source": serde_json::Value::Null,
     })
 }
 
@@ -51,8 +42,12 @@ pub(in crate::routes) async fn list_agents(
     AxumQuery(q): AxumQuery<AgentsQuery>,
 ) -> Response {
     let selected = crate::roles::selected_id(&state.db);
-    let mut agents = vec![builtin_row(&selected)];
-    agents.extend(crate::roles::list().iter().map(|r| row(r, &selected)));
+    // 内置角色池已在 `roles::list()` 里（含内置默认 `worker`，它曾经在这里单独拼一行——
+    // 两处拼同一行会让「内置 Default」与「用户角色」的字段集合由两个作者维护）。
+    let agents: Vec<serde_json::Value> = crate::roles::list()
+        .iter()
+        .map(|r| row(r, &selected))
+        .collect();
     let mut body = serde_json::json!({
         "root": crate::roles::root().to_string_lossy().to_string(),
         "selected": selected,
@@ -139,17 +134,6 @@ pub(in crate::routes) async fn agent_body(
     State(_state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if id.trim() == crate::roles::DEFAULT_ID {
-        return Json(serde_json::json!({
-            "id": crate::roles::DEFAULT_ID,
-            "name": crate::roles::DEFAULT_NAME,
-            "description": "内置默认身份。",
-            "builtin": true,
-            "source": serde_json::Value::Null,
-            "body": crate::prompt_builtin::DEFAULT_ROLE,
-        }))
-        .into_response();
-    }
     let Some(role) = crate::roles::find(&id) else {
         return super::respond::error_response(
             axum::http::StatusCode::NOT_FOUND,
@@ -160,7 +144,11 @@ pub(in crate::routes) async fn agent_body(
         "id": role.id,
         "name": role.name,
         "description": role.description,
-        "builtin": false,
+        // 以前这里对非默认角色硬编码 `false`：内置 `reviewer` 的正文页于是会说
+        // 「不是内置」——两个字段各写一份判断，漂移时界面自洽而事实错。
+        "builtin": role.builtin,
+        "entry": role.entry,
+        "selectable": role.entry,
         "source": role.source.as_ref().map(|p| p.to_string_lossy().to_string()),
         "body": role.body,
     }))

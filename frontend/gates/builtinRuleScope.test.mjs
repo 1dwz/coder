@@ -26,10 +26,24 @@
 // 它拦不住「换一种说法讲本仓内部的事」——那由 `.coder/rules/内置规则维护.md` 的判据管人，
 // 本门禁只管机器能认出来的那部分。
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
+
+/**
+ * 内置角色正文目录（`roles::BUILTINS` 里那四个非默认角色）。
+ *
+ * **动态收集**：新增一个角色就自动进靶子。手写清单的失效形态是静默的——
+ * 加了第五个角色、忘了登记，它就永久不参与判据，而门禁照样全绿。
+ */
+const ROLES_DIR = fileURLToPath(
+  new URL('../../crates/app/src/prompt_builtin/roles', import.meta.url),
+)
+const ROLE_FILES = readdirSync(ROLES_DIR)
+  .filter((f) => f.endsWith('.md'))
+  .sort()
 
 /** 随二进制发给每一个工作区的内置正文。新增一份就要登记进来（自检会因缺文件而红）。 */
 const TARGETS = [
@@ -50,6 +64,13 @@ const TARGETS = [
     name: 'rules/builtin/discipline.md',
     path: fileURLToPath(new URL('../../crates/app/src/rules/builtin/discipline.md', import.meta.url)),
   },
+  // 2026-12：内置角色池（`roles::BUILTINS`）。角色正文**整份替换 `<role>`**，
+  // 也就是它在某个会话里就是全部的身份正文——里面写一句本仓源码路径，那个会话从此
+  // 每轮都在读一个不存在的东西。与 `Default.md` 同一条判据。
+  ...ROLE_FILES.map((name) => ({
+    name: `prompt_builtin/roles/${name}`,
+    path: join(ROLES_DIR, name),
+  })),
 ]
 
 const SOURCES = TARGETS.map((t) => {

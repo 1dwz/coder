@@ -109,17 +109,19 @@ fn 角色与会话绑定按优先级生效() {
     let (db, guard) = db("role");
     let ws = tmp("role-ws");
     let data = std::path::PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap());
-    write(&data.join("Agents/reviewer.md"), "只评不改。\n");
+    // 用自建 id（`critic`）而不是 `reviewer`：后者自 2026-12 起是**内置**角色，
+    // 同名的用户文件会被内置压掉，而且内置的专业角色不是入口（不能被 select）。
+    write(&data.join("Agents/critic.md"), "只评不改。\n");
 
-    crate::roles::select(&db, "reviewer").unwrap();
+    crate::roles::select(&db, "critic").unwrap();
     let got = load(&db, ws.to_string_lossy().as_ref(), None);
     assert_eq!(got.role.as_deref(), Some("只评不改。"));
-    assert_eq!(role_source(&db, None).label(), "角色 reviewer");
+    assert_eq!(role_source(&db, None).label(), "角色 critic");
 
     // 会话绑定优先于全局默认
     crate::roles::select(&db, crate::roles::DEFAULT_ID).unwrap();
     let sid = db.create_session(&ws.to_string_lossy()).unwrap().id;
-    crate::session_roles::set(&db, &sid, Some("reviewer")).unwrap();
+    crate::session_roles::set(&db, &sid, Some("critic")).unwrap();
     let got = load(&db, ws.to_string_lossy().as_ref(), Some(&sid));
     assert_eq!(got.role.as_deref(), Some("只评不改。"));
 
@@ -127,6 +129,6 @@ fn 角色与会话绑定按优先级生效() {
     write(&ws.join(".coder/system.md"), "旧的项目角色");
     let got = load(&db, ws.to_string_lossy().as_ref(), Some(&sid));
     assert_eq!(got.role.as_deref(), Some("只评不改。"));
-    assert_eq!(role_source(&db, Some(&sid)).label(), "角色 reviewer");
+    assert_eq!(role_source(&db, Some(&sid)).label(), "角色 critic");
     drop(guard);
 }

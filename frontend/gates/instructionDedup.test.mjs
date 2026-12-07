@@ -114,6 +114,18 @@ const MECHANISM_SRC = read('crates/app/src/prompt_builtin/mechanism.md')
  */
 const DISCIPLINE_SRC = read('crates/app/src/rules/builtin/discipline.md')
 
+/**
+ * 内置角色正文（`roles::BUILTINS` 里那四个非默认角色）也进比较面。
+ *
+ * 它们整份替换 `<role>`，是某些会话里**全部**的身份正文——与 `AGENTS.md` /
+ * 工作区规则逐句重复会把「改一处漏一处」直接写进那个会话的行为约束里。
+ * 动态收集：新增一个角色自动参与，不靠人记得补一行。
+ */
+const ROLES_DIR_REL = 'crates/app/src/prompt_builtin/roles'
+const ROLE_FILES = readdirSync(fileURLToPath(new URL(`../../${ROLES_DIR_REL}`, import.meta.url)))
+  .filter((f) => f.endsWith('.md'))
+  .sort()
+
 const CARRIERS = [
   ...BUILTIN_CONSTS.flatMap(([name, label]) => {
     const parts = rustConstChain(builtinSrc, name)
@@ -141,6 +153,7 @@ const CARRIERS = [
   ...RULE_FILES.map((name) => [`.coder/rules/${name}`, read(`.coder/rules/${name}`)]),
   ['prompt_builtin::MECHANISM（规则与记忆机制）', MECHANISM_SRC],
   ['rules::builtin::DISCIPLINE（执行纪律）', DISCIPLINE_SRC],
+  ...ROLE_FILES.map((name) => [`${ROLES_DIR_REL}/${name}`, read(`${ROLES_DIR_REL}/${name}`)]),
 ]
 
 /** 从规则文件的 frontmatter 里读 `alwaysApply`（缺省 false，与 rules::Rule::apply 一致）。 */

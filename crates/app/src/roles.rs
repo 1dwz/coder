@@ -9,9 +9,26 @@
 //!
 //! # 载体
 //!
-//! - 内置默认：`prompt_builtin::DEFAULT_ROLE`（随二进制发布，不可编辑）。
+//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`worker`（通用执行者，默认）、
+//!   `orchestrator`（编排）、`architect`（架构）、`reviewer`（审查）、`researcher`（研究）。
+//!   前两个是**入口角色**（能在新建会话 / 默认角色里选），后三个只能靠
+//!   `dispatch_subagent(role=…)` 进入——专业角色出现在会话下拉里只会让用户误选。
 //! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id。
-//!   放进去即可，下一次读取生效；没有热重载，也不需要重启。
+//!   放进去即可，下一次读取生效；没有热重载，也不需要重启。用户角色都是入口角色。
+//!
+//! `worker` 的正文就是 [`crate::prompt_builtin::DEFAULT_ROLE`]（`Default.md` + Coder 开篇）；
+//! 其余四个住 `prompt_builtin/roles/<id>.md`，格式与用户角色文件**完全一致**——
+//! 用户想改就把那份复制到 `<数据目录>/Agents/` 下改（同名会被内置压掉，所以改个 id）。
+//!
+//! # 两套校验必须分开
+//!
+//! | 用途 | 函数 | 允许非入口角色 |
+//! | --- | --- | --- |
+//! | 设置页 / 新建会话选默认角色 | [`selectable_id`] | **否** |
+//! | `dispatch_subagent(role=…)` 指定角色 | [`exists`] | **是** |
+//!
+//! 混成一套的后果两边都错：要么专业角色出现在新建会话下拉里（用户会选），
+//! 要么派发时被拒（清单成空承诺）。
 //!
 //! # 文件契约
 //!
@@ -67,6 +84,59 @@ pub const DEFAULT_KEY: &str = "agent_role";
 /// 会话级绑定存放在 settings 里的键（值是 JSON 对象 `{ session_id: agent_id }`）。
 pub const BINDINGS_KEY: &str = "session_presets";
 
+/// 一个内置角色。
+///
+/// 带 `src` 的从 `prompt_builtin/roles/<id>.md` 读（`include_str!`，frontmatter 里写 `name` /
+/// `description`）；`src` 为空的那个是 `worker`，正文取 [`crate::prompt_builtin::DEFAULT_ROLE`]——
+/// **不另存一份**，否则同一段身份正文会有两个作者。
+struct Builtin {
+    id: &'static str,
+    /// `include_str!` 的整份正文（含 frontmatter）。空串 = 复用内置 Default 身份。
+    src: &'static str,
+    /// 能否在「新建会话 / 默认角色」里被选中。
+    entry: bool,
+}
+
+/// 内置角色池。
+///
+/// **id 是契约**：它存在 settings 的 `session_presets` 里、是接口路径参数、也是
+/// 「用户文件与内置同名则跳过」的判据。改名等于让已存的绑定全部失效，所以新增只能追加。
+///
+/// 顺序即清单顺序的基准（`list()` 最终按 id 排序，这里只决定自检与文档的可读顺序）。
+const BUILTINS: &[Builtin] = &[
+    Builtin {
+        id: DEFAULT_ID,
+        src: "",
+        entry: true,
+    },
+    Builtin {
+        id: "orchestrator",
+        src: include_str!("prompt_builtin/roles/orchestrator.md"),
+        entry: true,
+    },
+    Builtin {
+        id: "architect",
+        src: include_str!("prompt_builtin/roles/architect.md"),
+        entry: false,
+    },
+    Builtin {
+        id: "reviewer",
+        src: include_str!("prompt_builtin/roles/reviewer.md"),
+        entry: false,
+    },
+    Builtin {
+        id: "researcher",
+        src: include_str!("prompt_builtin/roles/researcher.md"),
+        entry: false,
+    },
+];
+
+/// `worker` 的 `description`（其余四个从各自 frontmatter 里读）。
+///
+/// 它是「可派发的角色」清单里那一行的人读说明，也是 `/api/agents` 的字段。
+/// 写一句「什么时候派它」，不是复述名字。
+const WORKER_DESC: &str = "通用执行者：能自己把一件自包含的事做完（读代码、改代码、跑验证）";
+
 /// 外部角色目录里的示例文件：目录为空时写一份，让用户知道格式。
 pub const EXAMPLE_FILE: &str = "example.md";
 
@@ -90,7 +160,10 @@ pub struct Role {
     pub description: String,
     /// 正文（已 trim）。整份替换 `role`。
     pub body: String,
+    /// 随二进制发布（不在 `<数据目录>/Agents/` 里）。
     pub builtin: bool,
+    /// 能否在「新建会话 / 默认角色」里被选中；非入口角色只能靠派发指定。
+    pub entry: bool,
     pub source: Option<PathBuf>,
 }
 
@@ -139,31 +212,79 @@ fn role_at(path: &Path) -> Option<Role> {
         description: description.trim().to_string(),
         body: body.to_string(),
         builtin: false,
+        // 用户放进去的 `.md` 就是入口：他写了它，就是想能在界面里选到。
+        entry: true,
         source: Some(path.to_path_buf()),
     })
 }
 
-/// 全部用户角色，按 id 排序（与目录遍历顺序无关，保证清单逐字节稳定）。
+/// 内置角色池 → `Role` 列表。
+fn builtin_roles() -> Vec<Role> {
+    BUILTINS
+        .iter()
+        .map(|b| {
+            if b.src.is_empty() {
+                return Role {
+                    id: b.id.to_string(),
+                    name: DEFAULT_NAME.to_string(),
+                    description: WORKER_DESC.to_string(),
+                    body: crate::prompt_builtin::DEFAULT_ROLE.to_string(),
+                    builtin: true,
+                    entry: b.entry,
+                    source: None,
+                };
+            }
+            // 与用户角色文件同一套解析：frontmatter 里的 `name` / `description` 是唯一来源，
+            // 不在 Rust 里再抄一份文案（抄两份 = 改一处漏一处，而模型与界面各看到一份）。
+            let fm = crate::frontmatter::split(b.src);
+            let name = crate::frontmatter::value(fm.head, "name")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| b.id.to_string());
+            Role {
+                id: b.id.to_string(),
+                name,
+                description: crate::frontmatter::value(fm.head, "description")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                body: fm.body.trim().to_string(),
+                builtin: true,
+                entry: b.entry,
+                source: None,
+            }
+        })
+        .collect()
+}
+
+/// 全部角色（内置角色池 + 用户角色），按 id 排序——目录遍历顺序不影响清单，
+/// 清单逐字节稳定是上游前缀缓存的前提。
 ///
-/// 与内置默认同名（`worker`）的文件会被忽略并告警：内置 id 是回落的锚点，
-/// 被外部文件占掉之后「选默认」就会指向一份可随时删除的正文。
+/// 与任一**内置 id** 同名的用户文件会被忽略并告警：内置 id 是回落与派发的锚点，
+/// 被外部文件占掉之后「选默认」或「派给 reviewer」就会指向一份可随时删除的正文。
 pub fn list() -> Vec<Role> {
-    let mut out: Vec<Role> = std::fs::read_dir(root())
+    let mut out = builtin_roles();
+    for r in std::fs::read_dir(root())
         .ok()
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| role_at(&e.path()))
-        .filter(|r| {
-            if r.id == DEFAULT_ID {
-                tracing::warn!(path = ?r.source, "外部角色与内置默认 id 重名，已跳过");
-                return false;
-            }
-            true
-        })
-        .collect();
+    {
+        // 当前是「内置优先」：用户那份不覆盖内置，只告警。换一种做法的代价（静默改变
+        // 派发目标）比「改不了内置角色」严重得多。
+        if BUILTINS.iter().any(|b| b.id == r.id) {
+            tracing::warn!(path = ?r.source, id = %r.id, "外部角色与内置角色 id 重名，已跳过");
+            continue;
+        }
+        out.push(r);
+    }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// 能进「新建会话 / 默认角色」下拉的角色（入口角色），按 id 排序。
+pub fn entry_roles() -> Vec<Role> {
+    list().into_iter().filter(|r| r.entry).collect()
 }
 
 pub fn find(id: &str) -> Option<Role> {
@@ -180,25 +301,40 @@ pub fn body(id: &str) -> Option<String> {
 }
 
 pub fn exists(id: &str) -> bool {
-    id.trim() == DEFAULT_ID || find(id).is_some()
+    let id = id.trim();
+    !id.is_empty() && list().iter().any(|r| r.id == id)
 }
 
-/// 选择校验：返回规范化后的 id，或一句可以直接给用户看的原因。
+/// 选择校验（**只收入口角色**）：返回规范化后的 id，或一句可以直接给用户看的原因。
 ///
-/// 只收空串（= 内置默认）与真实存在的角色 id。未知 id 必须报错而不是静默回落——
-/// 回落会让「我选了 X」在下一轮变成另一个身份，而界面仍显示 X。
+/// 只收空串（= 内置默认）与**入口**角色 id。两种拒绝必须分开说，否则用户不知道是
+/// 「写错了」还是「这个角色不能这样进」：
+/// - 未知 id → 列出可选内置默认与角色目录；
+/// - 非入口角色 → 说清它只能由 `dispatch_subagent` 指定。
+///
+/// 未知 id 必须报错而不是静默回落——回落会让「我选了 X」在下一轮变成另一个身份，
+/// 而界面仍显示 X。
 pub fn selectable_id(raw: &str) -> Result<String, String> {
     let id = raw.trim();
     if id.is_empty() {
         return Ok(DEFAULT_ID.to_string());
     }
-    if exists(id) {
-        Ok(id.to_string())
-    } else {
-        Err(format!(
+    match list().into_iter().find(|r| r.id == id) {
+        Some(r) if r.entry => Ok(r.id),
+        Some(r) => Err(format!(
+            "角色 `{id}`（{}）只能由派发指定（`dispatch_subagent(role=\"{id}\")`），\
+             不能在新建会话里选；可选：{}",
+            r.name,
+            entry_roles()
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        )),
+        None => Err(format!(
             "角色 `{id}` 不存在：可选内置默认 `{DEFAULT_ID}` 或 {} 下的任一 .md",
             root().display()
-        ))
+        )),
     }
 }
 
@@ -209,10 +345,12 @@ pub fn selected_id(db: &Db) -> String {
     match db.get_setting(DEFAULT_KEY) {
         Ok(Some(v)) => {
             let v = v.trim();
-            if exists(v) {
-                v.to_string()
-            } else {
-                DEFAULT_ID.to_string()
+            // 只认**入口**角色：settings 里的值可能是旧版写的，也可能被人手改过。
+            // 拿到一个非入口 id（例如 `reviewer`）就回落默认——全局默认角色是「新会话从哪个
+            // 身份起步」，拿一个只能在派发时用的专业角色当默认，会让每个新会话都变成审查员。
+            match list().into_iter().find(|r| r.id == v) {
+                Some(r) if r.entry => r.id,
+                _ => DEFAULT_ID.to_string(),
             }
         }
         Ok(None) => DEFAULT_ID.to_string(),
