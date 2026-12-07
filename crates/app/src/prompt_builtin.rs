@@ -101,7 +101,10 @@ macro_rules! system_parts {
 
 system_parts! {
     "role" => "<role source=\"{{ role_source }}\">\n{{ role }}\n</role>\n\n\n",
-    "rules" => "<rules scope=\"always\" agents=\"AGENTS.md\">\n{{ rules }}\n\n{{ mechanism }}\n</rules>\n\n",
+    // `<rules>` 段不带属性（2026-12）：原先写的是 `scope="always" agents="AGENTS.md"`，
+    // 那时段里只有 AGENTS.md。现在段里还有内置纪律（`{{ rules }}` 的开头）、工作区规则与
+    // 机制说明，属性再说「只属于 AGENTS.md」就是错的——按属性判断段内容的读者会被误导。
+    "rules" => "<rules>\n{{ rules }}\n\n{{ mechanism }}\n</rules>\n\n",
     "memory" => "<memory scope=\"index\" path=\"{{ memory_root }}\">\n{{ memory }}\n</memory>\n\n",
     "capabilities" => "<capabilities>\n{{ capabilities }}\n</capabilities>\n\n",
     "env" => "<env cwd=\"{{ cwd }}\" os=\"{{ os }}\" arch=\"{{ arch }}\" shell=\"{{ shell }}\" model=\"{{ model_name }}\" vision=\"{{ vision }}\">\n{{ env }}\n</env>",

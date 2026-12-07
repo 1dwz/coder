@@ -39,6 +39,56 @@ fn 内置正文无红线() {
     }
 }
 
+/// 内置正文不得含**段标签字面量**：`<role>` / `<rules>` / `<memory>` /
+/// `<capabilities>` / `<env>`（开标签与闭合标签都算）。
+///
+/// 守的失败模式：`DEFAULT_ROLE` / 内置角色正文被注入 `<role>`，`DISCIPLINE` 与 `MECHANISM`
+/// 被注入 `<rules>`。正文里再写一次同名标签，system 的段结构就被切开了——模型看到一段
+/// 未闭合的 `<rules>`，而任何按标签切分 system 的读者（包括 `GET /api/prompt` 的段统计、
+/// 外部审计脚本）会从那个假标签开始一直读到真正的段尾。实测就是这样被坑到的：正文里
+/// 一句「由 `<rules>` 段下发」让 rules 段被读成前 100 多字节，纪律块整段“消失”。
+///
+/// 反向对照（已实测 2026-12）：把 `MECHANISM` 的「它随规则段每轮下发」改回「它随
+/// `<rules>` 段每轮下发」→ 本用例红并点名 `MECHANISM`。
+#[test]
+fn 内置正文不得自带段标签() {
+    const SECTION_TAGS: [&str; 10] = [
+        "<role>",
+        "</role>",
+        "<rules>",
+        "</rules>",
+        "<memory>",
+        "</memory>",
+        "<capabilities>",
+        "</capabilities>",
+        "<env>",
+        "</env>",
+    ];
+    let _pin = crate::test_support::pin_data_dir("builtin-section-tags");
+    let mut carriers: Vec<(&str, &str)> = all();
+    carriers.push(("MECHANISM", MECHANISM));
+    let mut owned: Vec<(String, String)> = Vec::new();
+    for role in crate::roles::list().into_iter().filter(|r| r.builtin) {
+        owned.push((role.id.clone(), role.body.clone()));
+    }
+    for (name, body) in carriers {
+        for tag in SECTION_TAGS {
+            assert!(
+                !body.contains(tag),
+                "{name} 含段标签字面量 {tag}：它会被注入同名段，等于把 system 结构切开"
+            );
+        }
+    }
+    for (name, body) in &owned {
+        for tag in SECTION_TAGS {
+            assert!(
+                !body.contains(tag),
+                "内置角色 {name} 含段标签字面量 {tag}：它整份替换 <role>"
+            );
+        }
+    }
+}
+
 /// 模板必须引用每一个内置变量：漏掉一个就等于那段正文写了却不下发。
 ///
 /// 反向对照：把 `{{ memory }}` 从 [`SYSTEM_TEMPLATE`] 里删掉，本用例即红。

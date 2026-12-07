@@ -299,7 +299,7 @@ async fn 超长指令原样进入最终system() {
     // ③ 内置段仍在（长度不会把某一段整个排掉）
     //    内置行为契约已随 `<instructions>` 整段删除、docs 索引段也随 `<index>` 整段删除，
     //    所以这里检查的是 `<rules>` 与 `<env>` 两个必在场标签。
-    for kept in ["<rules scope=", "<env cwd="] {
+    for kept in ["<rules>", "<env cwd="] {
         assert!(got.contains(kept), "内置段「{kept}」不得因长度消失");
     }
     let _ = std::fs::remove_dir_all(&ws);

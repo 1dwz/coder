@@ -116,7 +116,7 @@ This bounds the retry rule in **Task Continuity · Complete in One Go**: retryin
   - Workspace memory `<workspace>/.coder/memory/*.md` — durable facts and conventions for this project only; this is the default layer. Read it before assuming you know the project's conventions or earlier findings.
   - Global memory `<Coder data directory>/memory/*.md` — machine-wide facts that stay true in unrelated workspaces (tool paths, ports, platform traps). Keep project facts out of it.
 - Task scratch is `<workspace>/.tmp/` (git-ignored): probe scripts, paste buffers, captured output. Clean it in the same round; it is not durable memory and must never hold credentials.
-- The index of both layers — one line of "when to read me" per file — is injected into every run as text (the `<memory>` section of this prompt), not as a file on disk; never create one. The bodies are not injected: open the one or two that matter with `read_file`.
+- The index of both layers — one line of "when to read me" per file — is injected into every run as text (the memory section of this prompt), not as a file on disk; never create one. The bodies are not injected: open the one or two that matter with `read_file`.
 - Give temporary artifact paths deterministically so a later session can find them.
 
 ### Memory Library

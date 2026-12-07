@@ -462,9 +462,11 @@ fn fallback_join(vars: &SystemVars) -> String {
             &format!(" source=\"{}\"", vars.role_source),
             vars.role,
         ),
+        // 与模板保持一致：`<rules>` 段无属性（段内不只 AGENTS.md，声明它只属于
+        // AGENTS.md 会让读属性的人误判）。两条渲染路径的属性必须同改。
         block(
             "rules",
-            " scope=\"always\" agents=\"AGENTS.md\"",
+            "",
             &[vars.rules.trim(), vars.mechanism.trim()]
                 .into_iter()
                 .filter(|s| !s.is_empty())
