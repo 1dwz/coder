@@ -1734,8 +1734,11 @@
 }
 
 /*
- * 动作行：卡头上写着「原文仍在库中，可恢复」，但此前**没有任何能按的键**——
- * 那句「可恢复」是一句空承诺（2026-12 操作者报「这个压缩后消息完全看不到了」）。
+ * 动作行：「加载更早的消息」那一行（键 + 一句状态）。
+ *
+ * 卡头上写着「折叠 199 条」，而时间线默认只读压缩点之后——**必须有个能按的键**
+ * 才能把那段取回来（2026-12 之前那句「原文仍在库中，可恢复」是一句空承诺，
+ * 操作者的原话是「这个压缩后消息完全看不到了啊」）。
  * 键与旁边的说明必须同屏：只说「可恢复」不给出处，等于让用户自己去找一个不存在的入口。
  */
 .f-ckpt__actions {
@@ -1746,42 +1749,15 @@
   margin-top: var(--sp-1);
 }
 
-.f-ckpt__hint {
+.f-ckpt__hint,
+.f-ckpt__state {
   color: var(--text-faint);
   font-size: var(--fs-115);
 }
 
-/* ---- 被折叠的原文（检查点卡展开后按原样列出的那段历史） ---- */
-/*
- * 视觉上「比正文低一档」：更暗的左边线（`--line2`，与 `.f-reasoning` 同族）+ 缩进，
- * 让人一眼看出这是**被摘要取代过**的历史，而不是压缩之后新发生的事。
- * 里面的一切行都走与对话流同一套渲染（`RowView.tsx::RowList`），所以工具行、
- * 思考块、提问卡在这里长得与上面完全一致——两份渲染器才是「展开后和 F5 之后不一样」的成因。
- */
-.f-folded {
-  display: grid;
-  gap: var(--sp-2);
-  max-width: var(--read-width);
-  min-width: 0;
-  margin: var(--sp-1) 0 var(--sp-2);
-  padding-left: var(--sp-3);
-  border-left: 3px solid var(--line2);
-}
-
-.f-folded__note,
-.f-folded__state {
-  margin: 0;
-  color: var(--text-faint);
-  font-size: var(--fs-115);
-}
-
-.f-folded__more {
-  display: flex;
-  flex-wrap: wrap;
-}
-
-.f-folded__row {
-  min-width: 0;
+/* 读取失败要说得出原因（与「还没加载」同理：两者外观不能一样）。 */
+.f-ckpt__state--err {
+  color: var(--err);
 }
 
 /* ---- 待执行队列（输入区上方，与对话流严格分开） ---- */

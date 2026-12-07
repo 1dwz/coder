@@ -44,6 +44,14 @@ export function useInsertedLanding(
   sessionId: string,
   pinned: boolean,
   ready: boolean,
+  /**
+   * 加载更早的历史时带进来的行 id（**一律视为历史**）。
+   *
+   * 不做这件事的后果：压缩点之前的原文里若含 `kind='input'` 的插入消息，
+   * 点一次「加载更早」就会弹「已插入 N 条消息，在上方」——那批是几个月前的事，
+   * 提示条会把人拽到一段早已读过的历史上。
+   */
+  history?: ReadonlySet<number>,
 ): {
   /** 脱底时待给用户看的提示（id 列表，保序）。 */
   prompt: number[]
@@ -75,6 +83,8 @@ export function useInsertedLanding(
       setFocus(null)
       return
     }
+    // 加载更早的原文带进来的行同样是历史（不是「刚刚落地」）。
+    if (history) for (const id of history) known.current.add(id)
     const fresh = newlyLanded(known.current, rows)
     if (fresh.length === 0) return
     for (const id of fresh) known.current.add(id)
@@ -85,7 +95,7 @@ export function useInsertedLanding(
     } else {
       setPrompt(fresh)
     }
-  }, [rows, pinned, sessionId, ready])
+  }, [rows, pinned, sessionId, ready, history])
 
   const reveal = (messageId: number) => {
     setFocus(messageId)

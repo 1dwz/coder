@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 
 import { renderMarkdown } from '@/text/markdown'
@@ -8,11 +8,14 @@ import { ReadOnlyRun } from '@/features/thread/ReadOnlyRun'
 import { splitReadOnlyRuns, type ToolProbe } from '@/features/thread/toolGroup'
 import { describeError } from '@/live/finalize'
 import type { Block } from '@/live/reduce'
+import type { ChatMessage } from '@/api/types'
+import { earlierBatch, mergeEarlier } from '@/features/thread/earlierMessages'
 import { useLive } from '@/state/live'
-import { queryKeys, useMessages } from '@/state/query'
+import { queryKeys, useMessages, useMessagesFull } from '@/state/query'
 import { Bar, Button } from '@/ui'
 import { useLiveStream } from '@/features/thread/hooks'
-import { RowList, ReasoningBlock, groupToolRows } from '@/features/thread/RowView'
+import { RowList, ReasoningBlock, groupToolRows, type CheckpointRow } from '@/features/thread/RowView'
+import { CheckpointCard, type EarlierState } from '@/features/thread/CheckpointCard'
 import { pendingBlocksWith, indexHistory, pendingCallIds } from '@/features/thread/pendingLive'
 import { insertedDomId, checkpointDomId, checkpointBanner } from '@/features/thread/insertedLanding'
 import { useInsertedLanding } from '@/features/thread/useInsertedLanding'
@@ -38,10 +41,46 @@ export function Thread({ sessionId }: { sessionId: string }) {
   const streamError = useLive((s) => s.streamError)
   const stream = useLiveStream(sessionId)
   /**
+   * 「加载更早的消息」：默认只读**压缩点之后**，更早的原文按需取回。
+   *
+   * 形态是操作者 2026-12 亲自纠正的（原话见 `earlierMessages.ts` 文件头）：
+   * 时间线一条不少，压缩点只是**默认读取的起点**，不是把前半段藏起来换个抽屉。
+   *
+   * 两个状态、一个查询：
+   * - `loadedIds`：用户点过「加载更早」的检查点 id（每点一次多一段）；
+   * - `useMessagesFull`：只有点过之后才挂载（进会话不读上千行全量历史）。
+   *
+   * 合并走 `mergeEarlier`（插到卡**上方**，见它的文件头），渲染仍走同一个 `cut()`。
+   */
+  const [loadedIds, setLoadedIds] = useState<number[]>([])
+  const full = useMessagesFull(sessionId, loadedIds.length > 0)
+  const batches = useMemo(() => {
+    const map = new Map<number, ChatMessage[]>()
+    const all = full.data?.messages
+    if (!all || loadedIds.length === 0) return map
+    for (const id of loadedIds) map.set(id, earlierBatch(all, id))
+    return map
+  }, [full.data?.messages, loadedIds])
+  /**
+   * 已加载的更早行 id：两个 landing 检测要把它当**历史**，不能当「刚落地」。
+   */
+  const earlierIds = useMemo(() => {
+    const out = new Set<number>()
+    for (const batch of batches.values()) for (const m of batch) out.add(m.id)
+    return out
+  }, [batches])
+  const merged = useMemo(
+    () => mergeEarlier(data?.messages ?? [], batches),
+    [data?.messages, batches],
+  )
+  /**
    * `cut()` 只做映射：折叠与回声的标记来自每行的 `render` 声明（服务端权威），
    * 这里不再跑任何装饰 / 推断。
+   *
+   * 输入是 `merged`（可见集 + 已加载的更早批次），不是 `data.messages`——
+   * 加载更早之后，那批行就是这条时间线的前半段，与正常历史行同一条渲染路径。
    */
-  const rows = useMemo(() => cut(data?.messages ?? []), [data?.messages])
+  const rows = useMemo(() => cut(merged), [merged])
   /** 只认「属于本会话本 run」的 live（I3：跨会话写入结构上不可能进这里） */
   const mine = owner === `${sessionId}:${live?.runId}` ? live : null
 
@@ -104,6 +143,72 @@ export function Thread({ sessionId }: { sessionId: string }) {
   const pinned = stick.pinned
 
   /**
+   * 加载更早之前的视口锚点：`scrollHeight - scrollTop`（距底部多远）。
+   *
+   * 为什么必须记：前插会把视口内容整体向下推，用户正看着的那句话会突然跳走。
+   * 数据到达后按这个距离还原——贴底时它等于 0，于是「贴底的人仍然贴底」自动成立，
+   * 不需要为两种情况写两条分支。
+   */
+  const prependKeep = useRef<number | null>(null)
+  const loadEarlier = useCallback((summaryId: number) => {
+    const el = stick.scrollRef.current
+    if (el) prependKeep.current = el.scrollHeight - el.scrollTop
+    setLoadedIds((v) => (v.includes(summaryId) ? v : [...v, summaryId]))
+    // `stick.scrollRef` 是 ref，引用恒定，不需要进依赖
+  }, [])
+
+  /**
+   * 更早的批次到达 DOM 之后**立刻**还原锚点（`useLayoutEffect`：在浏览器绘制之前，
+   * 用 `useEffect` 会先让人看到一跳再跳回来）。
+   *
+   * 依赖 `batches` 而不是 `rows.length`：这是「前插」的唯一信号——
+   * 普通的新消息增长也会改 `rows.length`，拿它当判据会在别的场景里错用锚点。
+   */
+  useLayoutEffect(() => {
+    const el = stick.scrollRef.current
+    if (!el || prependKeep.current === null) return
+    const keep = prependKeep.current
+    prependKeep.current = null
+    el.scrollTop = el.scrollHeight - keep
+  }, [batches])
+
+  /**
+   * 检查点卡：把「这一段加载了没有 / 按钮现在该显示什么」接进去。
+   *
+   * 状态判定必须按**优先级**：请求中 > 失败 > 拿到内容 > 拿到空。
+   * 只看 `batches.get(id).length` 会把「还在飞」画成「库里查不到」——
+   * 那是两件完全不同的事（后者会让人以为历史真的没了）。
+   */
+  const renderCheckpoint = useCallback(
+    (row: CheckpointRow) => {
+      const id = row.msg.id
+      const requested = loadedIds.includes(id)
+      const state: EarlierState = !requested
+        ? 'idle'
+        : full.isLoading
+          ? 'loading'
+          : full.error
+            ? 'error'
+            : (batches.get(id)?.length ?? 0) > 0
+              ? 'done'
+              : 'empty'
+      return (
+        <CheckpointCard
+          info={row.summary}
+          messageId={id}
+          earlier={{
+            total: row.summary.dropped,
+            state,
+            error: full.error ? describeError(full.error) : undefined,
+            onLoad: () => loadEarlier(id),
+          }}
+        />
+      )
+    },
+    [loadedIds, full.isLoading, full.error, batches, loadEarlier],
+  )
+
+  /**
    * 「运行中插入」消息落位后的去处（成因见 `insertedLanding.ts`）。
    *
    * 这里的 `pinned` 同时决定了两件事：要不要贴底跟随，以及插入落地时
@@ -115,7 +220,7 @@ export function Thread({ sessionId }: { sessionId: string }) {
    * 若此时就确立基线，真实数据到达后整段历史都会被当成「刚落地」（已实测：
    * F5 后跳到历史深处、抢掉「打开会话落在底部」）。
    */
-  const landing = useInsertedLanding(rows, sessionId, pinned, isSuccess)
+  const landing = useInsertedLanding(rows, sessionId, pinned, isSuccess, earlierIds)
 
   /**
    * 上下文检查点落地后的去处（成因见 `useCheckpointLanding` 文件头）。
@@ -130,7 +235,7 @@ export function Thread({ sessionId }: { sessionId: string }) {
    * 等于把「压完接着说」的位置整个挪走。所以这里**贴底也不滚**，只出提示条。
    * 第三个参数 `isSuccess` 理由同上（首帧空 `rows` 不是「没有检查点」）。
    */
-  const ckLanding = useCheckpointLanding(rows, sessionId, isSuccess)
+  const ckLanding = useCheckpointLanding(rows, sessionId, isSuccess, earlierIds)
 
   /**
    * 把某条插入消息滚进视野（点提示条上的「定位」时调用）。
@@ -283,9 +388,9 @@ export function Thread({ sessionId }: { sessionId: string }) {
           因此流式期折成什么样、F5 之后还是什么样。
         */}
         {/* 行分组与只读折叠都只有一处实现（`RowView.tsx::RowList`）：
-            「查看被折叠的原文」展开的也是同一批历史行，走同一个渲染器。
-            两份渲染器会让「展开后」与 F5 之后长得不一样（本仓记过的形态）。 */}
-        <RowList rows={renderRows} sessionId={sessionId} />
+            「加载更早的消息」取回的那批原文也走同一个渲染器——
+            两份渲染器会让「加载后」与 F5 之后长得不一样（本仓记过的形态）。 */}
+        <RowList rows={renderRows} sessionId={sessionId} ckpt={renderCheckpoint} />
         {/*
           **`pending_inputs` 不在这里渲染**（2026-10-27 设计决定）。
           它是「已提交服务端、模型还没看到」的那段窗口——可能长达一整轮 LLM 请求。

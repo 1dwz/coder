@@ -64,6 +64,14 @@ export function useCheckpointLanding(
   rows: readonly Row[],
   sessionId: string,
   ready: boolean,
+  /**
+   * 加载更早的历史时带进来的检查点 id（**一律视为历史**）。
+   *
+   * 为什么需要：多次压缩会让早先的检查点卡本身也被后一次压缩折叠掉；
+   * 点「加载更早的原文」把它们带进流里时，若不做这一步，界面会弹
+   * 「已折叠 N 条早期对话」——那是一件几个月前就发生过的事。
+   */
+  history?: ReadonlySet<number>,
 ): {
   /** 待给用户看的提示（id 列表，保序）。 */
   prompt: number[]
@@ -98,6 +106,8 @@ export function useCheckpointLanding(
       setFocus(null)
       return
     }
+    // 加载更早的原文带进来的检查点卡同样是历史（不是「刚刚压缩完」）。
+    if (history) for (const id of history) known.current.add(id)
     const fresh = newlyCompacted(known.current, rows)
     if (fresh.length === 0) return
     for (const id of fresh) known.current.add(id)
@@ -106,7 +116,7 @@ export function useCheckpointLanding(
     // `Thread.checkpoint.test.tsx` 的「贴底也不滚走」用例立刻变红。
     setPrompt(fresh)
     setDropped(collapsedCount(rows, fresh))
-  }, [rows, sessionId, ready])
+  }, [rows, sessionId, ready, history])
 
   const reveal = (messageId: number) => {
     setFocus(messageId)

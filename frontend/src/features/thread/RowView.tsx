@@ -1,9 +1,9 @@
 import { Fragment, useMemo, useState } from 'react'
+import type { ReactNode } from 'react'
 
 import { isImeComposing } from '@/text/keyboard'
 import { renderMarkdown } from '@/text/markdown'
 import { CheckpointCard } from '@/features/thread/CheckpointCard'
-import { FoldedRange } from '@/features/thread/FoldedRange'
 import { MessageImages } from '@/features/thread/MessageImages'
 import { ReadOnlyRun } from '@/features/thread/ReadOnlyRun'
 import { ToolRow } from '@/features/thread/ToolRow'
@@ -44,7 +44,21 @@ import { Badge, Bar, Button } from '@/ui'
  * 读时投影，不增删条目（`I6`），历史与被折叠区间两条路径都走同一套判据，
  * 因此 F5 前后、展开前后长得一致。
  */
-export function RowList({ rows, sessionId }: { rows: ThreadRow[]; sessionId: string }) {
+export function RowList({
+  rows,
+  sessionId,
+  ckpt,
+}: {
+  rows: ThreadRow[]
+  sessionId: string
+  /**
+   * 检查点卡的渲染覆盖（可选）。
+   *
+   * `Thread` 用它把「哪些批次已加载 / 加载按钮该显示什么」接进卡片；
+   * 不传时退化成一张只有摘要的卡（历史里那些没有任何加载能力的调用点）。
+   */
+  ckpt?: (row: CheckpointRow) => ReactNode
+}) {
   return (
     <>
       {groupToolRows(rows).map((g) =>
@@ -55,7 +69,7 @@ export function RowList({ rows, sessionId }: { rows: ThreadRow[]; sessionId: str
             sessionId={sessionId}
           />
         ) : (
-          <RowView key={g.items[0]!.key} row={g.items[0]!} sessionId={sessionId} />
+          <RowView key={g.items[0]!.key} row={g.items[0]!} sessionId={sessionId} ckpt={ckpt} />
         ),
       )}
     </>
@@ -84,12 +98,22 @@ export function groupToolRows<T extends { kind: string }>(
 }
 
 type ThreadToolRow = Extract<ThreadRow, { kind: 'tool' }>
+export type CheckpointRow = Extract<ThreadRow, { kind: 'checkpoint' }>
 
 function isToolRow(r: ThreadRow): r is ThreadToolRow {
   return r.kind === 'tool'
 }
 
-export function RowView({ row, sessionId }: { row: ThreadRow; sessionId: string }) {
+export function RowView({
+  row,
+  sessionId,
+  ckpt,
+}: {
+  row: ThreadRow
+  sessionId: string
+  /** 检查点卡的渲染覆盖（见 `RowList`）。 */
+  ckpt?: (row: CheckpointRow) => ReactNode
+}) {
   const rewindAndSend = useRewindAndSend(sessionId)
   // 编辑态只属于用户消息；其它 kind 用不到，但 hooks 不能条件调用，所以放在顶层。
   const [editing, setEditing] = useState(false)
@@ -195,10 +219,10 @@ export function RowView({ row, sessionId }: { row: ThreadRow; sessionId: string 
     // 压缩检查点：被折叠的那段历史只剩这一条。**必须**画出来——否则压缩对用户
     // 就是「消息凭空消失」（成因见 `CheckpointCard` 文件头）。
     //
-    // 展开态住在这一层（而不是 `CheckpointCard` 内部）：卡片是纯展示，
-    // 而展开后要渲染的是**同一批历史行**，那需要 `RowView` 自己递归下去。
-    // 状态放在卡片里会让组件依赖成环（`RowView → 卡片 → 折叠区 → RowView`）。
-    return <CheckpointSection row={row} sessionId={sessionId} />
+    // 「加载更早的消息」的取数与合并都在 `Thread`（唯一知道哪些批次已加载的地方），
+    // 这里只把渲染权交出去。卡片自己持有加载态会让 `RowView → 卡片 → 取数 → RowView`
+    // 成模块环；而加载出来的行要由 `RowView` 递归渲染，所以只能是"外部给渲染器"。
+    return ckpt ? ckpt(row) : <CheckpointCard info={row.summary} messageId={row.msg.id} />
   }
   if (row.kind === 'notice') {
     // 上下文注入（⟦ctx⟧ ## 可用技能…）动辄几十行：默认折叠成一行，点开才看全文。
@@ -262,40 +286,6 @@ export function RowView({ row, sessionId }: { row: ThreadRow; sessionId: string 
       answeredOnly={row.result !== undefined}
       sessionId={sessionId}
     />
-  )
-}
-
-/**
- * 检查点卡 + 「被折叠的原文」展开区。
- *
- * 两件事分开管：卡片自己决定怎么展示摘要（受控的 `foldedOpen` / `onToggleFolded`），
- * 展开区由本组件按需挂载——**点开才发请求**（全量历史可能上千行，不能每进会话就拉）。
- */
-function CheckpointSection({
-  row,
-  sessionId,
-}: {
-  row: Extract<ThreadRow, { kind: 'checkpoint' }>
-  sessionId: string
-}) {
-  const [open, setOpen] = useState(false)
-  return (
-    <>
-      <CheckpointCard
-        info={row.summary}
-        messageId={row.msg.id}
-        foldedOpen={open}
-        onToggleFolded={() => setOpen((v) => !v)}
-      />
-      {open ? (
-        <FoldedRange
-          sessionId={sessionId}
-          summaryId={row.msg.id}
-          dropped={row.summary.dropped}
-          renderRow={(r) => <RowView row={r} sessionId={sessionId} />}
-        />
-      ) : null}
-    </>
   )
 }
 

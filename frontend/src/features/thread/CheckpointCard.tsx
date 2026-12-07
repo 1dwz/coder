@@ -37,29 +37,39 @@ import type { CheckpointInfo } from '@/features/thread/cut'
  *
  * 这句话此前是一句空承诺：被折叠的行确实还在库里（`superseded_by` 非空，
  * 按设计不删除），但界面上没有任何入口能看见它们，用户的实际感受是
- * 「压缩后消息完全看不到了」。现在卡片上有一个「查看被折叠的原文」键，
- * 展开区由 `RowView` 挂载 `FoldedRange`（按需拉全量历史，按
- * `superseded_by === 本条 id` 过滤）。**卡片本身不持有展开态**：
- * 展开后要渲染的是同一批历史行，那需要 `RowView` 递归下去，
- * 状态放在这里会让 `RowView → 卡片 → 展开区 → RowView` 成环。
+ * 「压缩后消息完全看不到了」。
+ *
+ * 形态经过一次纠正：第一版做的是「卡片下的一个展开区」（抽屉），
+ * 操作者要求的是——**时间线一条不少、默认从压缩点开始读、更早的按需取回**。
+ * 所以卡片上现在只有一个「加载更早的 N 条消息」键：点了之后那批行
+ * **插到卡片上方**（时间顺序在卡之前），与正常历史行完全一样地渲染
+ * （合并逻辑 `earlierMessages.ts::mergeEarlier`，渲染器与对话流同一份）。
+ *
+ * **卡片本身不持有加载态**：加载的取数与合并都在 `Thread`（那是唯一知道
+ * 「哪些批次已加载」的地方）。卡片只接收 `earlier` 这一组状态 + 回调——
+ * 状态放在这里会让 `RowView → 卡片 → 取数 → RowView` 成环。
  */
 export function CheckpointCard({
   info,
   messageId,
-  foldedOpen = false,
-  onToggleFolded,
+  earlier,
 }: {
   info: CheckpointInfo
   messageId?: number
-  /** 展开区当前是否打开（由 `RowView` 持有，见 `CheckpointSection`） */
-  foldedOpen?: boolean
   /**
-   * 切换「被折叠的原文」展开区。
+   * 「加载更早的消息」的状态与回调。
    *
-   * 缺席时不渲染按钮：**没有展开能力的卡上不许出现一个按了没反应的键**
+   * 缺席时整块不渲染：**没有加载能力的卡上不许出现一个按了没反应的键**
    * （本仓记过同类缺陷——提示条上的「定位」指向一个不存在的 DOM id）。
    */
-  onToggleFolded?: () => void
+  earlier?: {
+    /** 后端信封声明的被折叠条数（`0` = 没给，此时不写进文案） */
+    total: number
+    state: EarlierState
+    /** `state === 'error'` 时的人话原因 */
+    error?: string
+    onLoad: () => void
+  }
 }) {
   const html = useMemo(() => renderMarkdown(info.brief), [info.brief])
   // 三个读数都可能缺（硬裁剪路径的 token 是 0，旧库信封没有 dropped_count）：
@@ -85,17 +95,8 @@ export function CheckpointCard({
         </Row>
       }
     >
-      {onToggleFolded ? (
-        <div className="f-ckpt__actions">
-          <Button size="sm" tone="ghost" onClick={onToggleFolded}>
-            {foldedOpen
-              ? '收起被折叠的原文'
-              : `查看被折叠的原文${info.dropped > 0 ? `（${info.dropped} 条）` : ''}`}
-          </Button>
-          <span className="f-ckpt__hint">
-            被折叠的行不在下方列表里，但仍在库中——点这里按原样展开
-          </span>
-        </div>
+      {earlier ? (
+        <EarlierAction total={earlier.total} state={earlier.state} error={earlier.error} onLoad={earlier.onLoad} />
       ) : null}
       {info.brief ? (
         <details className="f-ckpt__fold">
@@ -105,8 +106,63 @@ export function CheckpointCard({
       ) : (
         // 解析不出正文时**不装作有**：写清「这一条没有正文」，并指出原文仍在库里。
         // 空卡 + 「已折叠」徽标会让人以为摘要生成失败了。
-        <p className="f-ckpt__empty">这条检查点没有可显示的摘要正文（原文可在卡上「查看被折叠的原文」展开）。</p>
+        <p className="f-ckpt__empty">这条检查点没有可显示的摘要正文（原文可在上方「加载更早的消息」取回）。</p>
       )}
     </Box>
+  )
+}
+
+/** 「加载更早的消息」的五种状态（`Thread` 算出来，卡片只负责画）。 */
+export type EarlierState = 'idle' | 'loading' | 'done' | 'empty' | 'error'
+
+/**
+ * 「加载更早的消息」那一行：一个键 + 一句状态。
+ *
+ * 为什么文案是「加载更早的消息」而不是「查看被折叠的原文」：后者暗示这是
+ * 一个**独立查询的东西**（抽屉），而这批行本来就在这条时间线上，只是默认没读
+ * （操作者原话：「所有消息都在里面 但是按需求读取 … 只有用户需要查看 1-200 才进行加载」）。
+ */
+function EarlierAction({
+  total,
+  state,
+  error,
+  onLoad,
+}: {
+  total: number
+  state: EarlierState
+  error?: string
+  onLoad: () => void
+}) {
+  const count = total > 0 ? `${total} 条` : '更早的'
+  return (
+    <div className="f-ckpt__actions">
+      {state === 'idle' ? (
+        <>
+          <Button size="sm" tone="ghost" onClick={onLoad}>
+            加载更早的 {count}消息
+          </Button>
+          <span className="f-ckpt__hint">默认只读这个压缩点之后；更早的原文仍在库中，需要时再取</span>
+        </>
+      ) : state === 'loading' ? (
+        <Button size="sm" tone="ghost" disabled>
+          读取中…
+        </Button>
+      ) : state === 'done' ? (
+        <span className="f-ckpt__state">↑ 更早的 {count}原文已加载（在卡片上方）</span>
+      ) : state === 'empty' ? (
+        // 查不到就**如实说**：硬裁剪降级只标 `superseded_by` 不写正文，
+        // 「从这里重发」会把那段真删掉。空着不显示＝用户以为按钮坏了。
+        <span className="f-ckpt__state">
+          库里查不到被这条检查点折叠的消息{total > 0 ? `（信封记着 ${total} 条）` : ''}，可能已在「从这里重发」时被截断删除
+        </span>
+      ) : (
+        <>
+          <span className="f-ckpt__state f-ckpt__state--err">读取更早的消息失败：{error ?? '未知错误'}</span>
+          <Button size="sm" tone="ghost" onClick={onLoad}>
+            重试
+          </Button>
+        </>
+      )}
+    </div>
   )
 }

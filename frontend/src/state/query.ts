@@ -216,11 +216,13 @@ export function useMessages(sessionId: string | null) {
  * `staleTime: 10_000`：被折叠的行一旦折叠就不再变化，但**新的一次压缩**会给它添新成员；
  * 反复点开/收起同一个检查点不该每次重拉几 MB 的 JSON。
  */
-export function useMessagesFull(sessionId: string | null) {
+export function useMessagesFull(sessionId: string | null, enabled = true) {
   return useQuery({
     queryKey: queryKeys.messagesFull(sessionId ?? ''),
     queryFn: ({ signal }) => api.messages(sessionId!, { includeSuperseded: true, signal }),
-    enabled: Boolean(sessionId),
+    // `enabled` 默认 true，但**调用点必须显式**决定：对话流首屏不该读全量历史，
+    // 只有用户点了「加载更早的消息」才挂载这份查询（见 `Thread` 的 `loadedIds`）。
+    enabled: Boolean(sessionId) && enabled,
     staleTime: 10_000,
   })
 }
