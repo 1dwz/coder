@@ -840,10 +840,11 @@ LAN 上另一台设备提交的任务同样要挡住。
 
 - 两个查询 key 是两个集合：`messages`（可见集，对话流用）与 `messagesFull`（全量，加载更早用）。
   共用 key 会把对话流缓存顶成 2101 行——那正是 2026-10-31「压缩了没反应」的成因。
-- **前插必须还原视口锚点**：`Thread` 在点击时记 `scrollHeight - scrollTop`，
-  在 `useLayoutEffect`（绘制前，不是 `useEffect`）里按同一个距离还原。
-  依赖 `batches` 而不是 `rows.length`：后者在普通新消息增长时也会变，会错用锚点。
-  贴底时这个距离是 0，于是「贴底的人仍然贴底」自动成立，不用写两条分支。
+- **加载完必须让人看到**：`Thread` 在点击时记下检查点 id，在 `useLayoutEffect`
+  （绘制前，不是 `useEffect`）里把**那张卡**滚到视口中部（`block: 'center'`）并 `markDetached()`。
+  第一版按「距底部距离」锚定（= 什么都不动），贴底的人点完仍在底部、屏上内容一字未变，
+  与「按钮坏了」无法区分；而 `block: 'start'` 会把刚加载的内容整屏推到视口之外。
+  依赖 `batches` 而不是 `rows.length`：后者在普通新消息增长时也会变，会莫名其妙地滚动。
 - **加载更早不算「刚落地」**：`useInsertedLanding` / `useCheckpointLanding` 各多一个
   `history` 参数（已加载批次的 id 集合），先并入 known 再 diff。否则点一次「加载更早」
   会弹「已插入 N 条」/「已折叠 N 条」——那是几个月前发生的事。

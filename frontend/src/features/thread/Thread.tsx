@@ -143,34 +143,41 @@ export function Thread({ sessionId }: { sessionId: string }) {
   const pinned = stick.pinned
 
   /**
-   * 加载更早之前的视口锚点：`scrollHeight - scrollTop`（距底部多远）。
+   * 「加载更早」之后把哪张卡滚进视野（= 这次前插的分界处）。
    *
-   * 为什么必须记：前插会把视口内容整体向下推，用户正看着的那句话会突然跳走。
-   * 数据到达后按这个距离还原——贴底时它等于 0，于是「贴底的人仍然贴底」自动成立，
-   * 不需要为两种情况写两条分支。
+   * 为什么不按「距底部距离」锚定（第一版写法）：锚定的效果是**什么都不动**——
+   * 贴底的人点完仍在底部、屏上内容一字未变，与「按钮坏了」无法区分。
+   * 而用户点这个键的意图就是「我要看更早的那段」，所以把**卡片**（更早内容与之后
+   * 内容的唯一分界）滚到视口中部：上半屏就是刚取回来的原文尾部，下半屏仍是原来那段
+   * 对话，继续往上 / 往下滚都是连贯的。
+   *
+   * `block: 'center'` 而不是 `'start'`：`'start'` 会让卡片顶到视口最上沿，
+   * 刚加载的内容一整屏都在视口之外——看起来同样像「没加载出东西」。
    */
-  const prependKeep = useRef<number | null>(null)
+  const prependTo = useRef<number | null>(null)
   const loadEarlier = useCallback((summaryId: number) => {
-    const el = stick.scrollRef.current
-    if (el) prependKeep.current = el.scrollHeight - el.scrollTop
+    prependTo.current = summaryId
     setLoadedIds((v) => (v.includes(summaryId) ? v : [...v, summaryId]))
-    // `stick.scrollRef` 是 ref，引用恒定，不需要进依赖
   }, [])
 
   /**
-   * 更早的批次到达 DOM 之后**立刻**还原锚点（`useLayoutEffect`：在浏览器绘制之前，
-   * 用 `useEffect` 会先让人看到一跳再跳回来）。
+   * 更早的批次进入 DOM 之后立刻把卡片滚到视野中央（`useLayoutEffect`：在浏览器绘制之前，
+   * 用 `useEffect` 会先让人看到顶部一批内容再跳一下）。
    *
-   * 依赖 `batches` 而不是 `rows.length`：这是「前插」的唯一信号——
-   * 普通的新消息增长也会改 `rows.length`，拿它当判据会在别的场景里错用锚点。
+   * 依赖 `batches` 而不是 `rows.length`：后者在普通新消息增长时也会变，
+   * 拿它当判据会在别的场景里莫名其妙地滚动。
+   *
+   * `markDetached()` 不可省：人已经被送到「更早」的位置，若仍处于贴底跟随，
+   * 下一条流式增量会立刻把人拽回底部（与 `revealCheckpoint` 同一条理由）。
    */
   useLayoutEffect(() => {
-    const el = stick.scrollRef.current
-    if (!el || prependKeep.current === null) return
-    const keep = prependKeep.current
-    prependKeep.current = null
-    el.scrollTop = el.scrollHeight - keep
-  }, [batches])
+    const id = prependTo.current
+    if (id === null) return
+    prependTo.current = null
+    const el = document.getElementById(checkpointDomId(id))
+    el?.scrollIntoView({ block: 'center', behavior: 'auto' })
+    stick.markDetached()
+  }, [batches, stick.markDetached])
 
   /**
    * 检查点卡：把「这一段加载了没有 / 按钮现在该显示什么」接进去。
