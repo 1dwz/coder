@@ -178,21 +178,35 @@ export function Thread({ sessionId }: { sessionId: string }) {
   useLayoutEffect(() => {
     const id = prependTo.current
     if (id === null) return
+    /**
+     * **数据还没到就不能消费掉这次请求**：`useMessagesFull` 从 disabled 变 enabled 时，
+     * 第一帧是「查询在飞、`batches` 还是空 Map」——那时滚动一次等于滚到原位（卡片还没被
+     * 推下去），而 `prependTo` 已被清空，真正的前插到了之后就不会再滚了
+     * （实测症状：加载成功、内容插对了，但视口停在会话开头）。
+     */
+    const batch = batches.get(id)
+    if (!batch || batch.length === 0) return
     prependTo.current = null
     stick.markDetached()
-    const raf1 = requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const scroller = stick.scrollRef.current
-        const el = document.getElementById(checkpointDomId(id))
-        if (!scroller || !el) return
-        // 用相对位移而不是 `scrollIntoView`：后者会滚动**整条祖先链**，
-        // 而且在布局未结算时会给出错误的目标位置（见上）。
-        const delta = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-        scroller.scrollTop =
-          scroller.scrollTop + delta - (scroller.clientHeight - el.offsetHeight) / 2
-      })
-    })
-    return () => cancelAnimationFrame(raf1)
+    /**
+     * 用相对位移而不是 `scrollIntoView`：后者会滚动**整条祖先链**，
+     * 而且在布局未结算时会给出错误的目标位置（实测把 `scrollTop` 甩成 0，
+     * 人直接跳到会话开头，而卡片实际在 5401px 处）。
+     */
+    const center = () => {
+      const scroller = stick.scrollRef.current
+      const el = document.getElementById(checkpointDomId(id))
+      if (!scroller || !el) return
+      const delta = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+      scroller.scrollTop =
+        scroller.scrollTop + delta - (scroller.clientHeight - el.offsetHeight) / 2
+    }
+    // 立刻算一次（layout 阶段 DOM 已更新），再补一帧——图片 / `content-visibility`
+    // 的惰性测量会在下一帧才把高度定下来，只算一次会差半屏。
+    // **不清理这个 rAF**：cleanup 会在 StrictMode 的双调用里把唯一那次补偿取消掉，
+    // 而回调本身只做一次幂等赋值（`prependTo` 已被置空，重复调用不会再触发）。
+    center()
+    requestAnimationFrame(center)
   }, [batches, stick.markDetached])
 
   /**
