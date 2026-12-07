@@ -33,6 +33,67 @@ fn 本轮与工具块的id只有一个构造点() {
     assert_eq!(tool_block_id("run-1", "call-9"), "run:run-1:tool:call-9");
 }
 
+/// **块 id 的序号来自轮次序号，不得再跟消息条数挂钩**。
+///
+/// 失败模式（2026-12 复核）：序号用的是「本轮开始前的 `messages.len()`」。上下文压缩会把
+/// `messages` 换成 `[system, 摘要, 保留尾部]`——长度骤降，然后每轮 +2 重新爬升，
+/// 必然再次等于压缩前的某个值。那一轮拿到的 id 与旧轮**完全相同**，而前端的判据是
+/// 「已有同 id 就复用块」：新正文被追加进上一轮那个已落库、已不在渲染集合里的块，
+/// 于是「这一轮正文一个字都不显示」，直到本轮落库重拉才一次性出现（内容是对的，
+/// 极易被当成网络慢）。
+///
+/// 反向对照：把 `stream_round` 里的 `sink.begin_round()` 改回 `messages.len()` → 第二段红。
+#[tokio::test]
+async fn 块id序号来自轮次序号而不是消息条数() {
+    use super::stream_round::round_block_ids;
+    let (state, dir) = test_state("block-round-seq");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = state.db.create_run(&sid, "跑两轮", None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    // 两轮的序号必须不同（压缩前后消息条数可能一模一样，序号与它无关）
+    let a = round_block_ids(sink.run_id(), sink.begin_round());
+    let b = round_block_ids(sink.run_id(), sink.begin_round());
+    assert_ne!(
+        a.text, b.text,
+        "同一 run 的两轮必须拿到不同的块 id（否则前端会合并两轮正文）"
+    );
+    assert_eq!(a.text, format!("run:{}:text:1", run.id));
+    assert_eq!(b.text, format!("run:{}:text:2", run.id));
+
+    // 旁路 sink 必须与主 sink 共用同一个序号流：各一份会产出相同 id（同一类缺陷的另一种入口）
+    let bypass = state
+        .runs
+        .sink_for_run(&run.id)
+        .expect("旁路 sink 应当存在");
+    let c = round_block_ids(bypass.run_id(), bypass.begin_round());
+    assert_eq!(
+        c.text,
+        format!("run:{}:text:3", run.id),
+        "旁路 sink 若自有计数器，就会从 1 重新开始并与主 sink 撞 id"
+    );
+
+    // 结构判据（与 `主循环不得设轮次上限` 同一手法）：块 id 的序号来源不得再是消息条数。
+    // 行为侧只能证「计数器在走」，证不了「下发方真的用它」。
+    let src = include_str!("../stream_round.rs");
+    let call_sites: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| l.contains("round_block_ids("))
+        .collect();
+    assert!(
+        call_sites.iter().any(|l| l.contains("round_seq")),
+        "块 id 的序号必须来自 `round_seq`（begin_round），实际调用点: {call_sites:?}"
+    );
+    assert!(
+        !call_sites.iter().any(|l| l.contains("messages.len()")),
+        "不得再用消息条数当块序号（压缩会把长度拉低并让 id 重复）: {call_sites:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 护栏（接线）：tool 结果落库后必须广播 `block_persisted`，且 `message_id` **就是**
 /// 刚刚落库的那一行。
 ///

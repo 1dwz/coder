@@ -52,9 +52,15 @@ pub(super) struct RoundBlockIds {
 /// 的下发，与落库后的 [`ChatEvent::BlockPersisted`] 声明。两份拼接一旦漂移，前端就会
 /// 永远保留一个「已落库却还在 live 里」的块，表现为内容重复或顺序错位。
 ///
-/// `n` 取**本轮开始前**的 `messages.len()`（同一轮内不变），因此思考块与正文块的序号相同
-/// ——它们靠 id 前缀区分，不靠序号。
-pub(super) fn round_block_ids(run_id: &str, n: usize) -> RoundBlockIds {
+/// `n` 取**本 run 的轮次序号**（[`RunSink::begin_round`]，同一轮内不变），因此思考块与正文块
+/// 的序号相同——它们靠 id 前缀区分，不靠序号。
+///
+/// **不要再用「消息条数」当序号**（2026-12 复核的 P2）：块 id 的唯一性要求是「同一 run 内
+/// 不重复」，而消息条数会被上下文压缩**拉低**，之后必然重新爬回某个旧值。那时新一轮会拿到
+/// 旧 id，前端判据是「已有同 id 就复用该块」，于是新正文被追加进上一轮那个**已落库、
+/// 已不在渲染集合里**的块——表现为「这一轮的正文一个字都不显示」（内容最终对，只是不流式，
+/// 于是极易被当成网络慢）。轮次序号只增不减，与数组长度彻底解耦。
+pub(super) fn round_block_ids(run_id: &str, n: u64) -> RoundBlockIds {
     RoundBlockIds {
         text: format!("run:{run_id}:text:{n}"),
         reasoning: format!("run:{run_id}:reasoning:{n}"),
@@ -112,6 +118,9 @@ pub(super) async fn stream_round(
     sink: &RunSink,
     budget: &mut compaction::RecoveryBudget,
 ) -> Option<RoundOutcome> {
+    // 轮次序号在 `loop` **外面**领：同一轮内的重试必须复用同一个 id（否则前半段与后半段的
+    // 增量会落到两个块上，前端各开一个）。序号来源与消息条数无关，见 [`round_block_ids`]。
+    let round_seq = sink.begin_round();
     loop {
         // 重试通知：每次重试即将开始时发一条 `retry` 事件。
         //
@@ -176,7 +185,7 @@ pub(super) async fn stream_round(
         // 遇到正文首字/流结束即 BlockDone；前端据此渲染「思考中 Ns」累积块（不逐字抖动）。
         //
         // id 由 [`round_block_ids`] 单点生成：落库后要原样回报给前端（`BlockPersisted`）。
-        let block_ids = round_block_ids(sink.run_id(), messages.len());
+        let block_ids = round_block_ids(sink.run_id(), round_seq);
         let text_block_id = block_ids.text.clone();
         let reasoning_block_id = block_ids.reasoning.clone();
         let mut reasoning_open = false;

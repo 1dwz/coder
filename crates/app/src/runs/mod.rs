@@ -64,6 +64,12 @@ struct RunEntry {
     /// 存 entry 而不是每次现算：`sink_for_session` / `sink_for_run` 派生出的旁路 sink
     /// 必须与主 sink 读到**同一个**起点，否则同一次检查会出现两个耗时。
     started_at: std::time::Instant,
+    /// 本 run 的**轮次序号**（live 块 id 的序号来源）。
+    ///
+    /// 住在 entry 而不是 sink 构造处各新建一份：旁路 sink（`sink_for_session` /
+    /// `sink_for_run`）必须与主 sink 共用同一个序号流——各一份会产出**相同的 id**，
+    /// 前端于是把两条不同来源的正文合并进同一个块。
+    round_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub struct RunManager {
@@ -164,6 +170,7 @@ impl RunManager {
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let last_error = Arc::new(Mutex::new(None));
         let last_retry_kind = Arc::new(Mutex::new(None));
+        let round_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let started_at = std::time::Instant::now();
         map.insert(
             run_id.to_string(),
@@ -174,6 +181,7 @@ impl RunManager {
                 inbox: inbox.clone(),
                 last_error: last_error.clone(),
                 last_retry_kind: last_retry_kind.clone(),
+                round_seq: round_seq.clone(),
                 started_at,
             },
         );
@@ -186,6 +194,7 @@ impl RunManager {
             last_error,
             last_retry_kind,
             inbox,
+            round_seq,
             started_at,
         })
     }
@@ -214,6 +223,7 @@ impl RunManager {
             last_error: entry.last_error.clone(),
             last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
+            round_seq: entry.round_seq.clone(),
             started_at: entry.started_at,
         })
     }
@@ -236,6 +246,7 @@ impl RunManager {
             last_error: entry.last_error.clone(),
             last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
+            round_seq: entry.round_seq.clone(),
             started_at: entry.started_at,
         })
     }
@@ -442,6 +453,14 @@ pub struct RunSink {
     last_retry_kind: Arc<Mutex<Option<String>>>,
     /// 入向输入队列（与 `RunEntry.inbox` 共享同一份）
     inbox: Arc<Mutex<Vec<PendingInput>>>,
+    /// 本 run 的**轮次序号**（live 块 id 的序号来源，与 entry 共享）。
+    ///
+    /// 为何不能用「消息条数」当序号：压缩会把 `messages` 变短，而块 id 的唯一性要求是
+    /// 「同一 run 内不重复」。长度被压缩拉低后必然重新爬回某个旧值，那一轮拿到旧 id，
+    /// 前端判据是「已有同 id 就复用块」——新正文被追加进上一轮那个**已落库、已不在
+    /// 渲染集合里**的块，表现为「这一轮正文一个字都不显示」（内容最终对，只是不流式）。
+    /// 序号只增不减，与数组长度彻底解耦。
+    round_seq: Arc<std::sync::atomic::AtomicU64>,
     /// 本 run 进入执行状态的时刻（见 `RunEntry.started_at`）。
     started_at: std::time::Instant,
 }
@@ -539,6 +558,17 @@ impl RunSink {
 
     pub fn cancelled(&self) -> bool {
         *self.cancel.borrow()
+    }
+
+    /// 领下一个**轮次序号**（live 块 id 的序号部分）。
+    ///
+    /// 一轮必须**只领一次**：同一轮内的重试（建立失败后的恢复）要复用同一个 id，
+    /// 否则前半段的增量与后半段的增量会落在两个不同的块上（前端各开一个）。
+    /// 因此调用点在 `stream_round` 的 `loop` **外面**。
+    pub fn begin_round(&self) -> u64 {
+        self.round_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
     }
 
     /// 取取消信号的**独立接收端**（供工具层在 `select!` 中等待）。
