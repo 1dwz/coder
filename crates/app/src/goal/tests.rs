@@ -2307,3 +2307,35 @@ async fn 收尾段按队列与挂起位分支() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 记账失败时**必须留痕并放行**，不得静默吞掉：拿不到权威轮次就不猜「还能续」。
+///
+/// 为什么用结构断言而不是行为用例：要做到「`record_turn` 写失败、紧随的 `refresh` 读成功」
+/// 需要 SQLite 对同一条连接一次写失败一次读成功——本仓故障注入只有「整表 / 整库不可读」，
+/// 那种情况下判据开头那次 `refresh` 也会失败、根本走不到这一处（行为用例会恒绿，等于摆设）。
+///
+/// 反向对照：改回 `if let Ok(Some(..)) = manager::record_turn(..)` → 第一条断言红；
+/// 改回 `if let Ok(Some(..)) = manager::pause_for_safety_limit(..)` → 第二条红；
+/// 删掉那行 warn → 第三条红。
+#[test]
+fn stop判定_记账失败必须留痕并放行() {
+    let src = include_str!("stop.rs");
+    let swallowed = |call: &str| -> Vec<String> {
+        src.lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("if let Ok(Some(") && l.contains(call))
+            .map(str::to_string)
+            .collect()
+    };
+    let turn = swallowed("record_turn(");
+    assert!(
+        turn.is_empty(),
+        "轮次记账失败不得被 `if let Ok(Some(..))` 静默吞掉（旧值冻结 -> over_limit 恒 false -> 无限续跑）: {turn:?}"
+    );
+    let pause = swallowed("pause_for_safety_limit(");
+    assert!(pause.is_empty(), "触顶暂停失败同样不得静默: {pause:?}");
+    assert!(
+        src.contains("目标轮次记账失败"),
+        "记账失败必须留一行 warn，否则事后无从归因"
+    );
+}

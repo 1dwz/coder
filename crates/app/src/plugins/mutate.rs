@@ -141,6 +141,12 @@ impl PluginManager {
             .await
             .map_err(|e| format!("写回 plugins.json 失败: {e}"))?;
         tracing::info!(plugin = %name, original = %old_name, "插件配置已保存");
+        // **工具集合可能已经变了**（新增 / 改名 / 启用 / 禁用 → 其工具从下发集合里出现或消失）：
+        // 这里必须递增代次，否则当前 run 的 `CapabilitySnapshot` 不变、不会重建 schemas，
+        // 模型继续被递着已不存在的 `ex__<name>__<tool>`，一调就失败，要等下一次 run 才自愈
+        //（`plugins/mod.rs::revision` 的文档写着「漏一处不会报错」）。
+        // 连接成功路径自己还会再递增一次，重复无害（同 `mcp` 侧 `reconcile_scope` 的口径）。
+        self.bump_revision();
         // 启用态才连接（禁用态保持 Idle）
         if new_config.enabled {
             self.connect_many(std::slice::from_ref(&name)).await;
@@ -162,6 +168,10 @@ impl PluginManager {
         self.persist_config()
             .await
             .map_err(|e| format!("写回 plugins.json 失败: {e}"))?;
+        // 删掉的插件，其工具必须从下一个工具轮起从下发集合消失：没递增代次时当前 run
+        // 不会重建 schemas，模型会继续看到 `ex__<name>__<tool>` 并一调就失败
+        // （与上面 `upsert` 同一理由，同一条纪律：变更必然伴随代次递增）。
+        self.bump_revision();
         tracing::info!(plugin = %name, "插件已删除");
         Ok(true)
     }

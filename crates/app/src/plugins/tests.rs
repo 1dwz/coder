@@ -781,6 +781,49 @@ async fn 断开与禁用都递增代次() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **删除插件与「禁用态保存」也必须递增工具集合代次**。
+///
+/// 漏掉时当前 run 的 `CapabilitySnapshot` 不变：模型继续被递着 `ex__<name>__<tool>`，
+/// 一调就报「未找到插件」，要等下一次 run 才自愈（用户看到的是「工具在列表里、一调就错」）。
+/// `revision` 的文档写着「所有改变连接状态的地方都必须调用，漏一处不会报错」——这两处就是漏的。
+///
+/// 反向对照：删掉 `upsert_with_remove_vars` 里那次 → 第一条断言红；
+/// 删掉 `remove` 里那次 → 第二条红。
+#[tokio::test]
+async fn 删除与禁用态保存都递增工具集合代次() {
+    let dir = tmp_dir("revision-upsert-remove");
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "a", "url": "http://127.0.0.1:1", "enabled": true } ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+
+    // 新增一条**禁用态**插件：它的工具不下发，但配置变了（设置页内部状态、插件清单都变了），
+    // 代次仍须动——与 `set_enabled` 的禁用分支同一条纪律。
+    let r0 = mgr.revision();
+    mgr.upsert_with_remove_vars(
+        PluginConfig {
+            name: "b".into(),
+            url: "http://127.0.0.1:2".into(),
+            vars: std::collections::HashMap::new(),
+            enabled: false,
+        },
+        None,
+        &[],
+    )
+    .await
+    .expect("新增禁用态插件应成功");
+    let r1 = mgr.revision();
+    assert!(r1 > r0, "禁用态保存也必须递增工具集合代次: {r0} -> {r1}");
+
+    // 删掉的插件，其工具必须从下一个工具轮起消失
+    assert!(mgr.remove("b").await.expect("删除应成功"));
+    let r2 = mgr.revision();
+    assert!(r2 > r1, "删除插件必须递增工具集合代次: {r1} -> {r2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **工具集合代次**：所有改变连接状态的动作都要递增，否则 agent 循环察觉不到。
 ///
 /// 为什么（2026-11-24 实测）：`CapabilitySnapshot` 此前只有 `mcp_revision` 维度，

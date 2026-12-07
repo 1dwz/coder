@@ -194,9 +194,21 @@ fn decide(
         }
     }
     // active：先计一轮（Qoder `i.recordTurn()`），再判硬上限。
-    if let Ok(Some(change)) = manager::record_turn(&state.db, session_id) {
-        if let Some(g) = &change.goal {
-            super::emit_updated(sink, Some(g));
+    //
+    // 记账失败必须留痕并**降级放行**，不能静默吞掉：`Err` 时库里 `turns_used` 冻结在旧值，
+    // 而下一次 `refresh`（只读）完全可能成功——于是 `over_limit` 永远 `false`，deny 一轮接一轮
+    // 地续下去（每轮都在花钱），事后连「为什么没触顶」都查不到。旧写法
+    // `if let Ok(Some(..)) = manager::record_turn(..)` 正是这种双重失败：静默 + 反向行为。
+    match manager::record_turn(&state.db, session_id) {
+        Ok(Some(change)) => {
+            if let Some(g) = &change.goal {
+                super::emit_updated(sink, Some(g));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(session = %session_id, "目标轮次记账失败，本轮按收尾放行: {e:#}");
+            return allow(None);
         }
     }
     let goal = match manager::refresh(&state.db, session_id) {
@@ -214,8 +226,13 @@ fn decide(
                 tracing::warn!(session = %session_id, "触顶时目标墙钟记账失败: {e:#}");
             }
         }
-        if let Ok(Some(change)) = manager::pause_for_safety_limit(&state.db, session_id) {
-            super::emit_updated(sink, change.goal.as_ref());
+        // 暂停失败不能静默：目标是「已经触顶但没被暂停」的状态，下一轮 Stop 还会再 deny。
+        match manager::pause_for_safety_limit(&state.db, session_id) {
+            Ok(Some(change)) => super::emit_updated(sink, change.goal.as_ref()),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %session_id, "触顶后自动暂停失败（目标仍 active）: {e:#}")
+            }
         }
         // Qoder：`getGoal() ?? n`——读不到就用触顶前那份快照。
         let after = manager::refresh(&state.db, session_id)
