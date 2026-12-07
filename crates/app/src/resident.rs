@@ -49,12 +49,21 @@ pub const STALL_TICK_MULTIPLE: u64 = 3;
 #[derive(Debug, Clone)]
 struct Entry {
     interval_secs: u64,
-    /// 最近一次**成功完成**轮次的时刻（Unix 秒；注册时初始化为注册时刻）
+    /// 最近一次**跑完**轮次的时刻（Unix 秒；注册时初始化为注册时刻）。
+    ///
+    /// 成功与失败都会推进它：它回答的是「这个循环还在转吗」，而不是「它干成事了吗」
+    /// ——后者由 `failed_rounds` / `last_failure` 回答。两者合并就会把「上游暂时
+    /// 连不上」算成「循环停摆」，进而报 `resident_stalled` 让 watchdog 重启进程——
+    /// 而重启修不了任何外部故障（与 MCP/插件失败不得改 `status` 是同一条判据）。
     last_tick_secs: u64,
     /// 累计捕获到的 panic 次数
     panics: u64,
     /// 最近一次 panic 的载荷（截断后）
     last_panic: Option<String>,
+    /// 累计「这一轮跑了、但没干成」的次数（循环体自己回报的 `Err`，不是 panic）
+    failed_rounds: u64,
+    /// 最近一次失败轮次的原因（截断后；成功轮次**不**清它）
+    last_failure: Option<String>,
     /// 最近一次**成功完成**轮次的墙钟耗时（毫秒）
     last_round_ms: u64,
 }
@@ -71,6 +80,14 @@ pub struct ResidentStatus {
     pub panics: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_panic: Option<String>,
+    /// 累计「本轮跑了但没干成」的次数（循环体回报的 `Err`）。
+    ///
+    /// 与 `panics` 分开计数：panic 是「循环被打断」，失败是「循环跑了、事没成」
+    /// （例如局域网监听端口被占用、库的空间回收这一轮不完整、MCP 配置文件损坏还没修）。
+    /// 两者的排查动作完全不同——前者看 `last_panic` 的栈信息，后者看 `last_failure` 的原因。
+    pub failed_rounds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<String>,
     /// 是否已停摆（`age_secs` 超过 `interval_secs × STALL_TICK_MULTIPLE`）。
     /// 该判据被 `/api/health` 汇总为 `resident_stalled` 降级码。
     pub stalled: bool,
@@ -114,6 +131,8 @@ impl ResidentRegistry {
             last_tick_secs: crate::clock::unix_secs(),
             panics: 0,
             last_panic: None,
+            failed_rounds: 0,
+            last_failure: None,
             last_round_ms: 0,
         });
         // 注册已存在时不改写 interval：后者要么是同名误注册（应修调用点），
@@ -143,6 +162,8 @@ impl ResidentRegistry {
                     age_secs: age,
                     panics: e.panics,
                     last_panic: e.last_panic.clone(),
+                    failed_rounds: e.failed_rounds,
+                    last_failure: e.last_failure.clone(),
                     stalled: age > e.interval_secs.saturating_mul(STALL_TICK_MULTIPLE),
                     last_round_ms: e.last_round_ms,
                 }
@@ -176,6 +197,22 @@ impl ResidentRegistry {
         let Some(e) = map.get_mut(name) else { return };
         e.panics = e.panics.saturating_add(1);
         e.last_panic = Some(text);
+    }
+
+    /// 记录一轮**跑完但没干成**（推进心跳，但**不**刷新 `last_round_ms`）。
+    ///
+    /// 为何推进心跳：心跳回答的是「循环还在转吗」。这一轮确实转了、也把留下的状态
+    /// 交给下一轮重试了；如果失败也算停摆，一个端口被占用的局域网开关就会让
+    /// `/api/health` 永久 `degraded` 并让 watchdog 无限重启进程——而那重启修不好端口。
+    /// 为何不刷 `last_round_ms`：它是「单轮最坏耗时」的验收基准（< `interval × 3`），
+    /// 而失败轮往往秒回，混进去只会把最坏耗时读数抹小。
+    fn record_failure(&self, name: &'static str, reason: &str) {
+        let text = truncate_chars(reason, MAX_LAST_PANIC_CHARS);
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(e) = map.get_mut(name) else { return };
+        e.failed_rounds = e.failed_rounds.saturating_add(1);
+        e.last_failure = Some(text);
+        e.last_tick_secs = crate::clock::unix_secs();
     }
 
     /// 把某任务的心跳往回拨 `secs` 秒（**仅测试**：让停摆判定可被确定性构造）。
@@ -253,10 +290,24 @@ impl ResidentHandle {
 ///
 /// 用 `FnMut() -> Future` 而不是单个 `async` 块：四个调用点的循环体形状一致，
 /// 但局域网监听那个循环还要跨轮保存 `current` 状态，闭包形式能容纳两种形态。
+///
+/// # 三种轮次结局必须分开记
+///
+/// | 结局 | `age_secs` | `last_round_ms` | 计数 |
+/// | --- | --- | --- | --- |
+/// | `Ok(())` | 推进 | 刷新 | 不动 |
+/// | `Err(原因)` | **推进** | 不刷 | `failed_rounds+1` + `last_failure` |
+/// | panic | **不推进** | 不刷 | `panics+1` + `last_panic` |
+///
+/// 为何 `Err` 推进心跳而 panic 不推：`stalled` 会被汇总成 `resident_stalled` →
+/// `/api/health` 503 → watchdog 重启进程。panic 是本仓自己的缺陷，重启确实可能就好；
+/// 而 `Err` 那一族几乎全是**外部条件**（端口被占用、这一轮空间回收不完整、配置文件损坏）。
+/// 把它们算成停摆，会得到「端口被占用 → 不停重启 → 什么也没修好」的循环，
+/// 而真正要回答的「跑了但没成，原因是什么」只有 `failed_rounds` / `last_failure` 能答。
 pub async fn drive<B, Fut>(registry: Arc<ResidentRegistry>, handle: ResidentHandle, mut body: B)
 where
     B: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future<Output = Result<(), String>>,
 {
     let mut ticker = tokio::time::interval(Duration::from_secs(handle.interval_secs.max(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -267,8 +318,14 @@ where
         // 单轮 panic 后不再使用它们，因此不存在「继续使用可能不一致状态」的风险
         // （与 `agent::spawn_run` 的用法同一判断）。
         match std::panic::AssertUnwindSafe(body()).catch_unwind().await {
-            Ok(()) => {
+            Ok(Ok(())) => {
                 registry.complete_round(handle.name, round_started.elapsed().as_millis() as u64)
+            }
+            Ok(Err(reason)) => {
+                // 循环体自己已记了具体日志（它知道是哪一步失败）；这里只负责把
+                // 「这一轮没成」变成一个对外可查的记账，而不是沉在一行 warn 里。
+                tracing::warn!(task = handle.name, "常驻任务本轮未完成: {reason}");
+                registry.record_failure(handle.name, &reason);
             }
             Err(panic) => {
                 let reason = crate::agent::panic_message(&panic);

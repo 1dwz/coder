@@ -31,7 +31,7 @@ const LAN_WATCH_INTERVAL_SECS: u64 = 2;
 fn spawn_resident<F, Fut>(state: &SharedState, name: &'static str, interval_secs: u64, mut body: F)
 where
     F: FnMut(SharedState) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
 {
     let handle = state.residents.register(name, interval_secs);
     let registry = state.residents.clone();
@@ -89,7 +89,7 @@ pub(crate) fn spawn_lan_supervisor(state: SharedState, port: u16, initial: bool)
                     .as_deref()
                     == Some("1");
                 if want == current.load(Ordering::Relaxed) {
-                    return;
+                    return Ok(());
                 }
                 let addr = lan_bind_addr(port, want);
                 match tokio::net::TcpListener::bind(&addr).await {
@@ -111,13 +111,18 @@ pub(crate) fn spawn_lan_supervisor(state: SharedState, port: u16, initial: bool)
                     }
                     Err(e) => {
                         // 保持旧监听器可用，下一轮重试；不得让一次失败把服务变成不可达。
+                        // 同时把它当成「本轮没干成」上报：这是用户能看见的异常
+                        //（开关拨了却没反应），而不只是一个日志行——但**不**算停摆，
+                        // 重启修不好一个被占用的端口（见 `resident::drive` 的三种结局）。
                         tracing::warn!(
                             addr = %addr,
                             err = %e,
                             "切换监听地址失败（端口可能被占用），保持当前监听不变，稍后重试"
                         );
+                        return Err(format!("切换监听地址失败（{addr}）: {e}"));
                     }
                 }
+                Ok(())
             }
         },
     );
@@ -175,6 +180,9 @@ pub(crate) fn spawn_mcp_watch(state: SharedState) {
                     Some(_) => tracing::debug!("MCP 配置文件指纹变化但条目无差异"),
                     None => {}
                 }
+                // 单个 server 的连接失败属于「外部能力缺一块」，由 `mcp` 分区自己报；
+                // 本轮的职责（指纹对账 + 热重载）已经完成，所以总是 `Ok`。
+                Ok(())
             }
         },
     );
@@ -209,6 +217,8 @@ pub(crate) fn spawn_plugin_watch(state: SharedState) {
                     tracing::debug!("插件配置文件指纹变化但条目无差异");
                 }
             }
+            // 同 `spawn_mcp_watch`：本轮的对账已完成，单个插件连不上由 `plugins` 分区报。
+            Ok(())
         },
     );
 }

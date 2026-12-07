@@ -294,6 +294,10 @@ fn spawn_schedule_runner(state: SharedState) {
                         "定时任务：本轮到点检查完成"
                     );
                 }
+                // 单条任务的成败由 `run_due` 逐条记录（它知道是哪一条），本轮本身
+                // 跑了、也没任何事成败不明，所以这里总是 `Ok`：把某一条任务失败
+                // 算成「循环没干成」只会让全局读数变噪（一条坏排期 = 永久 degraded）。
+                Ok(())
             }
         })
         .await;
@@ -325,7 +329,7 @@ fn spawn_maintenance(state: SharedState) {
 }
 
 /// 维护循环的**单轮**执行体（抽出为独立函数，使 panic 隔离边界恰好是「一轮」）。
-async fn maintenance_round(state: &SharedState) {
+async fn maintenance_round(state: &SharedState) -> Result<(), String> {
     let keep = std::time::Duration::from_secs(MAINTENANCE_KEEP_SECS);
     let spill = tools::exec::cleanup_spill_dir(keep);
     // 工具结果落盘（`%TEMP%\coder-tool-output`）：与命令输出落盘**同窗口、同判据实现**，
@@ -436,15 +440,24 @@ async fn maintenance_round(state: &SharedState) {
     // 多数轮次是廉价的 early-return。
     let db = state.db.clone();
     let keep_secs = MAINTENANCE_KEEP_SECS;
-    // `spawn_blocking` 的 `JoinError` 必须显式处理：`let _ = ...` 会把    // 「阻塞任务 panic/被取消」与「正常完成」抹成同一种结果，而这一轮维护实际什么都没做。
-    match tokio::task::spawn_blocking(move || {
-        if let Err(e) = db.maintain_storage(keep_secs) {
-            tracing::warn!("周期维护：数据库空间回收失败: {e:#}");
+    // `spawn_blocking` 的 `JoinError` 必须显式处理：`let _ = ...` 会把
+    // 「阻塞任务 panic/被取消」与「正常完成」抹成同一种结果，而这一轮维护实际什么都没做。
+    //
+    // 同时对「这一轮没干成」给出**一个真实的返回值**：`maintain_storage` 逐项独立成败，
+    // 有任一项没成就会带原因返回 `Err`——那正是「跑了但没成」的形态，交给
+    // `resident::drive` 记进 `failed_rounds` / `last_failure`（不进 `status`：
+    // 重启修不好磁盘紧张或单项竞争）。其余各项（文件回收 / 目录刷新）各自记一条
+    // warn 并在下轮重试，不参与这个返回值：它们失败时本轮的核心工作（库空间回收）
+    // 仍然做完了，报成「整轮失败」会让读数分不出真正要紧的事。
+    match tokio::task::spawn_blocking(move || db.maintain_storage(keep_secs)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            tracing::warn!("周期维护：数据库空间回收不完整: {e:#}");
+            Err(format!("数据库空间回收不完整: {e:#}"))
         }
-    })
-    .await
-    {
-        Ok(()) => {}
-        Err(e) => tracing::error!("周期维护：数据库维护阻塞任务异常结束（该轮未生效）: {e}"),
+        Err(e) => {
+            tracing::error!("周期维护：数据库维护阻塞任务异常结束（该轮未生效）: {e}");
+            Err(format!("数据库维护阻塞任务异常结束: {e}"))
+        }
     }
 }

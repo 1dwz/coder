@@ -116,6 +116,7 @@ async fn drive在单轮panic后继续执行后续轮次() {
                 if n == 0 {
                     panic!("人为注入的单轮 panic");
                 }
+                Ok(())
             }
         })
         .await;
@@ -185,7 +186,7 @@ async fn drive成功轮次推进心跳() {
     let (r, h) = reg("drive-ok", 1);
     r.backdate_for_test("drive-ok", 4 * 60); // 先造一个停摆态
     let r2 = r.clone();
-    let task = tokio::spawn(async move { drive(r2, h, move || async move {}).await });
+    let task = tokio::spawn(async move { drive(r2, h, move || async move { Ok(()) }).await });
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while r.snapshot().0[0].stalled && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -194,6 +195,58 @@ async fn drive成功轮次推进心跳() {
     task.abort();
     assert!(!list[0].stalled, "成功轮次必须推进心跳: {list:?}");
     assert_eq!(list[0].panics, 0);
+}
+
+/// **失败轮次必须与 panic 分开记，且不得把失败算成停摆**。
+///
+/// 失败模式（修前，2026-12 架构评审）：`drive` 的循环体返回 `()`，"这一轮跑了但没干成"
+/// 无处可去——只能沉在一行 `warn!` 里。于是两件事都做不到：
+/// ① 判断「常驻维护/热重载是不是一直在失败」要翻日志；
+/// ② 循环体无法回报失败，`stalled` 只能是「循环还在转」的同义词。
+///
+/// 为什么失败**不**能算成停摆：`stalled` 会被汇总成 `resident_stalled` → `/api/health` 503
+/// → watchdog 重启进程。而失败那一族几乎全是外部条件（端口被占用、这一轮库空间回收不完整），
+/// 重启修不好它们，只会得到「不停重启 → 什么都没修好」。
+///
+/// 反向对照：把 `Ok(Err(_))` 分支改成调 `record_panic`（或改成 `complete_round`）→
+/// 第一段（`failed_rounds` 计数 / `panics` 恒零）或第二段（心跳仍前进）红。
+#[tokio::test]
+async fn drive失败轮次入读数且不算停摆() {
+    let (r, h) = reg("drive-fail", 1);
+    let r2 = r.clone();
+    let task = tokio::spawn(async move {
+        drive(r2, h, move || async move { Err("端口被占用".to_string()) }).await;
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while r.snapshot().0[0].failed_rounds < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (list, _) = r.snapshot();
+    task.abort();
+
+    assert!(
+        list[0].failed_rounds >= 2,
+        "每轮失败都要计数（实际 {}）",
+        list[0].failed_rounds
+    );
+    assert_eq!(
+        list[0].last_failure.as_deref(),
+        Some("端口被占用"),
+        "原因要如实带上来（与 `last_panic` 分开：排查动作不同）"
+    );
+    assert_eq!(
+        list[0].panics, 0,
+        "失败不是 panic——两者混为一谈会把「外部条件」报成「本仓缺陷」"
+    );
+    assert!(
+        !list[0].stalled && list[0].age_secs < 3,
+        "失败轮也要推进心跳：它确实跑了，只是没成事。\
+         否则一次端口占用就会让 health 永久 degraded 并让 watchdog 无限重启: {list:?}"
+    );
+    assert_eq!(
+        list[0].last_round_ms, 0,
+        "失败轮不得写耗时（那是「单轮最坏耗时」的基准，失败轮秒回会把它抹小）"
+    );
 }
 
 /// 最近一轮的**耗时**必须进读数，且只由**成功**轮次刷新。
@@ -212,6 +265,7 @@ async fn drive记下最近一轮耗时_且只由成功轮次刷新() {
         drive(r2, h, move || async move {
             // 人为让这一轮真的花时间（低于 interval 上限，不影响后续 tick）
             tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(())
         })
         .await;
     });

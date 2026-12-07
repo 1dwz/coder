@@ -581,6 +581,17 @@ export type Health = {
        * 告诉不了你「它是不是一直很慢」。缺字段时显示 `—`，**不得**显示 0。
        */
       last_round_ms?: number
+      /**
+       * 「本轮跑了但没干成」的累计次数（旧后端没有这个字段）。
+       *
+       * 与 `panics` 分两回事：panic 是循环被打断（本仓缺陷，重启可能就好），
+       * 失败是循环跑了、外部条件没允许它成事（端口被占用、这一轮库空间回收不完整）。
+       * 失败轮**不**算停摆，所以它不会进 `degraded_because`——要发现「一直在失败」，
+       * 只能看这个计数与 `last_failure`。
+       */
+      failed_rounds?: number
+      /** 最近一次失败轮次的原因（旧后端没有这个字段） */
+      last_failure?: string
     }[]
   }
   [key: string]: unknown
