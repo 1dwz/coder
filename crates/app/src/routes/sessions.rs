@@ -244,14 +244,33 @@ pub(in crate::routes) async fn regenerate_title(
             }
             Json(serde_json::json!({ "ok": true, "title": title })).into_response()
         }
-        Err(e) => {
-            let msg = format!("{e:#}");
-            if msg.contains("会话不存在") {
-                session_not_found()
-            } else {
-                bad_request(crate::text::truncate_chars(&msg, 500))
-            }
-        }
+        Err(e) => match title_error_status(&e) {
+            StatusCode::NOT_FOUND => session_not_found(),
+            // 服务端故障（读库失败）：详情只进日志，不把库内部措辞回显到界面。
+            StatusCode::INTERNAL_SERVER_ERROR => server_err(e),
+            status => error_response(status, crate::text::truncate_chars(&format!("{e:#}"), 500)),
+        },
+    }
+}
+
+/// 「重新生成标题」失败 → HTTP 状态码（**唯一实现**）。
+///
+/// 原先这段分流内联在 handler 里，只区分「会话不存在 → 404」与「其余 → 400」：
+/// 于是**读库失败**也被说成 400（前端 `describeError` 对 400 的语义是「改改输入再试」），
+/// 并且把 `database is locked` 这类内部措辞原样回显，且服务端零日志。
+/// 现在服务端故障走 500 + `server_err`（带 err_id、写 error 日志）；
+/// 真正可修正的上游/配置原因（未返回可用标题 / 无文字可概括）仍回 400 带原文。
+pub(in crate::routes) fn title_error_status(e: &anyhow::Error) -> StatusCode {
+    if is_server_fault(e) {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    let msg = format!("{e:#}");
+    if msg.contains("会话不存在") {
+        StatusCode::NOT_FOUND
+    } else if msg.contains("还没有可概括的文字") || msg.contains("标题生成失败") {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 

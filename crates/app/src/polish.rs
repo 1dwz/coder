@@ -34,6 +34,7 @@
 //! - **前缀稳定以外的一切都不重要**：这个 system 每次请求都不同（含工作区上下文），
 //!   因此不复用会话的 `session_id` 头（见 [`LlmConfig::session_id`]），避免牵动主对话的渠道粘性。
 
+use crate::http_respond::ServerFault;
 use crate::llm::{ChatMessage, ChatReply, LlmConfig, ToolSchema};
 use crate::state::SharedState;
 
@@ -252,7 +253,8 @@ pub fn prepare(
     let started = std::time::Instant::now();
     let session = state
         .db
-        .get_session(session_id)?
+        .get_session(session_id)
+        .map_err(ServerFault::wrap)?
         .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
     let raw = instruction.trim();
     // **只有图片也算有指令**：用户先拖进截图再点「优化」，是很正常的一次点击。

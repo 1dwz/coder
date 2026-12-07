@@ -86,29 +86,48 @@ pub(in crate::routes) async fn polish_instruction(
             "removed_identity": v.removed_identity,
         }))
         .into_response(),
-        Err(e) => {
-            let msg = format!("{e:#}");
-            if msg.contains("会话不存在") {
-                error_response(StatusCode::NOT_FOUND, msg)
-            } else if msg.contains("指令为空")
-                || msg.contains("指令过长")
-                || msg.contains("未配置可用")
-            {
-                bad_request(msg)
-            } else if msg.contains("本次优化超时") {
-                // 504：上游慢。与 502 分档是为了让前端能说清「这不是连不上后端」。
-                error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    crate::text::truncate_chars(&msg, 500),
-                )
-            } else {
-                // 上游失败的原文对用户有用（限流 / 余额 / 401 各要不同处理），
-                // 但**不能**无限长：截断后再回，避免把整段上游 HTML 错误页塞进响应。
-                error_response(
-                    StatusCode::BAD_GATEWAY,
-                    crate::text::truncate_chars(&format!("指令优化失败：{msg}"), 500),
-                )
-            }
-        }
+        Err(e) => match polish_error_status(&e) {
+            StatusCode::INTERNAL_SERVER_ERROR => server_err(e),
+            status => error_response(
+                status,
+                crate::text::truncate_chars(&polish_error_message(&e, status), 500),
+            ),
+        },
+    }
+}
+
+/// 「优化指令」失败 → HTTP 状态码（**唯一实现**）。
+///
+/// 原先这段分流内联在 handler 里，并将**除白名单以外的一切**归 502 并回显原文。
+/// 它漏掉了一类：**读库失败**（`state.db.get_session` 的裸 `?`）——库故障也会落到 502、
+/// 把 `database is locked` 回显给用户，且服务端零日志。现在产生侧把它标成
+/// `ServerFault`，这里优先判它 → 500 + `server_err`。
+/// 502 只留给真正的**上游失败**（限流 / 余额 / 401）：那些原文对用户有用，各要不同处理。
+pub(in crate::routes) fn polish_error_status(e: &anyhow::Error) -> StatusCode {
+    if is_server_fault(e) {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    let msg = format!("{e:#}");
+    if msg.contains("会话不存在") {
+        StatusCode::NOT_FOUND
+    } else if msg.contains("指令为空") || msg.contains("指令过长") || msg.contains("未配置可用")
+    {
+        StatusCode::BAD_REQUEST
+    } else if msg.contains("本次优化超时") {
+        // 504：上游慢。与 502 分档是为了让前端能说清「这不是连不上后端」。
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+/// 与 [`polish_error_status`] 同源的响应文案（两处都读同一份状态码）。
+fn polish_error_message(e: &anyhow::Error, status: StatusCode) -> String {
+    let msg = format!("{e:#}");
+    if status == StatusCode::BAD_GATEWAY {
+        // 上游失败的原文对用户有用（限流 / 余额 / 401 各要不同处理），加一句前缀说明这是哪一步。
+        format!("指令优化失败：{msg}")
+    } else {
+        msg
     }
 }

@@ -16,6 +16,7 @@
 //! - **前缀稳定**：system 固定不变（无时间戳），便于上游 KV cache 复用。
 //! - **行数安全**：截断到单行、去除引号/标点包裹、限制字符数。
 
+use crate::http_respond::ServerFault;
 use crate::llm::ChatMessage;
 use crate::state::SharedState;
 
@@ -193,11 +194,13 @@ pub async fn regenerate_for_session(
 ) -> anyhow::Result<String> {
     let session = state
         .db
-        .get_session(session_id)?
+        .get_session(session_id)
+        .map_err(ServerFault::wrap)?
         .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
     let first = state
         .db
-        .first_user_content(session_id, INPUT_PREVIEW_CHARS)?;
+        .first_user_content(session_id, INPUT_PREVIEW_CHARS)
+        .map_err(ServerFault::wrap)?;
     let first = first.unwrap_or_default();
     if first.trim().is_empty() {
         // 纯图片/空正文的会话没有可概括的东西：说清楚，而不是让模型对着 system 编一个

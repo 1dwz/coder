@@ -79,7 +79,9 @@ mod respond;
 // 各路由模块共用同一响应出口：状态码口径必须唯一。**实现在 `crate::http_respond`**
 // （`auth` 中间件也要用它；留在 routes 里会让 auth → routes 成环），这里只做转发，
 // 使全部既有 `use super::{bad_request, ..}` 调用点保持一行不变。
-pub(crate) use crate::http_respond::{bad_request, error_response, server_err, session_not_found};
+pub(crate) use crate::http_respond::{
+    bad_request, error_response, is_server_fault, server_err, session_not_found,
+};
 
 // ---------- 内嵌前端静态资源 ----------
 

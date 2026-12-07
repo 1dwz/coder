@@ -31,6 +31,7 @@
 use super::compaction::{commit_compaction, compact_with_llm};
 use super::{build_round_tools, build_system_prompt};
 use crate::context::{self, CompactionConfig};
+use crate::http_respond::ServerFault;
 use crate::llm::{ChatMessage, LlmConfig, ToolSchema};
 use crate::state::SharedState;
 use std::time::{Duration, Instant};
@@ -100,10 +101,15 @@ pub async fn compact_session_within(
     let started = Instant::now();
     let session = state
         .db
-        .get_session(session_id)?
+        .get_session(session_id)
+        .map_err(ServerFault::wrap)?
         .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
     // 活跃任务期间禁止（见模块文档第 1 条边界）。
-    if state.db.session_has_active_run(session_id)? {
+    if state
+        .db
+        .session_has_active_run(session_id)
+        .map_err(ServerFault::wrap)?
+    {
         anyhow::bail!("该会话有任务正在执行，等它结束（或先取消）再压缩上下文");
     }
 
@@ -166,7 +172,11 @@ pub async fn compact_session_within(
     // 真正的护栏在 [`Db::apply_compaction`] 的事务里（那是唯一作者，自动路径也走它）；
     // 这一道只负责给出更贴近现场的文案——用户刚发了消息，得说清“你刚发的那个在跑，所以没压”，
     // 而不是一句笼统的“落库失败”。
-    if state.db.session_has_active_run(session_id)? {
+    if state
+        .db
+        .session_has_active_run(session_id)
+        .map_err(ServerFault::wrap)?
+    {
         anyhow::bail!(
             "压缩期间这个会话开始了新任务——现在折叠历史会让在跑的对话与库分叉，\
              本次压缩已放弃（历史未被改动）"
@@ -179,9 +189,9 @@ pub async fn compact_session_within(
             tracing::error!(session = %session_id, "手动压缩落库失败: {e:#}");
             // 不引入 `anyhow::Context`（`Context` 与本模块的 `context` 同名易混），
             // 直接造一条新错误：原文附在后面，日志与界面都能看到。
-            return Err(anyhow::anyhow!(
+            return Err(ServerFault::wrap(anyhow::anyhow!(
                 "压缩结果落库失败（会话历史未被改动，可稍后重试）：{e:#}"
-            ));
+            )));
         }
     };
     let Some(summary_id) = summary_id else {
@@ -210,7 +220,11 @@ pub async fn compact_session_within(
 /// 只估算、不写入。判据与自动触发共用 [`context::needs_compaction`] 与同一份
 /// [`CompactionConfig`]，因此「提示说可以压」与「按下去真的压得动」不会各说一套。
 pub async fn preview(state: &SharedState, session_id: &str) -> anyhow::Result<serde_json::Value> {
-    let Some(session) = state.db.get_session(session_id)? else {
+    let Some(session) = state
+        .db
+        .get_session(session_id)
+        .map_err(ServerFault::wrap)?
+    else {
         anyhow::bail!("会话不存在");
     };
     let window = crate::settings::active_model_for_session(&state.db, Some(session_id))
@@ -306,7 +320,11 @@ async fn rebuild_visible(
     cwd: &str,
 ) -> anyhow::Result<(Vec<ChatMessage>, Vec<Option<i64>>)> {
     let history = state.db.load_history(session_id).map_err(|e| {
-        anyhow::anyhow!("读取会话历史失败，无法压缩（这不是「会话是空的」）：{e:#}")
+        // 标记必须包在**最外层**：`anyhow::Error::is::<ServerFault>()` 只看最外层类型，
+        // 反过来包（外层普通 `anyhow!`）会让标记看不见，路由层又把它当业务错误。
+        ServerFault::wrap(anyhow::anyhow!(
+            "读取会话历史失败，无法压缩（这不是「会话是空的」）：{e:#}"
+        ))
     })?;
     // 摘要请求的 system 与主对话**同源**：模型事实取该会话生效的那份配置（与 `llm_config_for`
     // 和 `preview` 同一个取值口径 `active_model_for_session`，不另立一套解析）。

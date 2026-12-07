@@ -372,7 +372,7 @@ pub(in crate::routes) async fn compact_preview(
 ) -> Response {
     match crate::agent::manual_compact_preview(&state, &id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => not_found_or_server(&e),
+        Err(e) => not_found_or_server(e),
     }
 }
 
@@ -397,25 +397,31 @@ pub(in crate::routes) async fn compact_now(
             "reason": r.reason,
         }))
         .into_response(),
-        Err(e) => not_found_or_server(&e),
+        Err(e) => not_found_or_server(e),
     }
 }
 
-/// 把「会话不存在」这类**客户端可修正**的失败报 404/400，其余归 500。
+/// 把失败分流成「客户端可修正」与「服务端自己坏了」两类。
 ///
-/// 手动压缩的失败原因全是一句话人话（“该会话有任务正在执行…”、“未配置可用的模型…”），
+/// 手动压缩的失败原因里有一半是**一句话人话**（“该会话有任务正在执行…”、“未配置可用的模型…”），
 /// 必须直接回给客户端显示；而 `server_err` 会把它抹成「服务端内部错误」，
 /// 用户就再也看不到“等任务结束再压缩”这句话。
+///
+/// 另一半是**服务端自己坏了**（读库/写库失败、落库失败），必须走 `server_err`：
+/// 它不回显内部措辞、会写 error 日志、并在文案里带可检索的错误编号。
+/// 判据是 [`is_server_fault`]（产生侧标的类型），不是文案——库故障的文案
+/// （`database is locked`）永远匹配不上业务白名单。
 ///
 /// **超时单列成 504**（与 `routes/polish.rs` 同一档）：它与「客户端的请求不合法」是
 /// 相反的两类故障——连接一直好好的，只是上游模型没在预算内回话。混进 400 会让
 /// `describeError` 把它当成「改改输入再试」，而正确处置是重试或换模型。
-fn not_found_or_server(e: &anyhow::Error) -> Response {
-    let status = compact_error_status(e);
-    if status == StatusCode::NOT_FOUND {
-        return session_not_found();
+pub(in crate::routes) fn not_found_or_server(e: anyhow::Error) -> Response {
+    match compact_error_status(&e) {
+        // 服务端故障：详情只进日志（`server_err` 自带 err_id），不回显原文。
+        StatusCode::INTERNAL_SERVER_ERROR => server_err(e),
+        StatusCode::NOT_FOUND => session_not_found(),
+        status => error_response(status, crate::text::truncate_chars(&e.to_string(), 500)),
     }
-    error_response(status, crate::text::truncate_chars(&e.to_string(), 500))
 }
 
 /// 手动压缩失败 → HTTP 状态码（**唯一实现**；[`not_found_or_server`] 与用例共用）。
@@ -429,6 +435,12 @@ fn not_found_or_server(e: &anyhow::Error) -> Response {
 /// 连接一直好好的，只是上游模型没在预算内回话——正确处置是重试或换模型，
 /// 而不是「改改输入」。
 pub(in crate::routes) fn compact_error_status(e: &anyhow::Error) -> StatusCode {
+    // 最高优先级：产生侧已标注「这是基础设施失败」（读库/写库/落库）。
+    // 它必须排在一切文案白名单之前——库坏了不是「你请求写错了」，
+    // 而库故障的文案（`database is locked` / `数据库连接锁已中毒`）永远匹配不上白名单。
+    if is_server_fault(e) {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
     let msg = e.to_string();
     if msg.contains("会话不存在") {
         StatusCode::NOT_FOUND

@@ -60,6 +60,57 @@ pub(crate) fn server_err(e: anyhow::Error) -> Response {
         .into_response()
 }
 
+/// 「服务端自己坏了」的标记错误：读库/写库失败、内部不变量破裂。
+///
+/// # 为何需要它（而不是继续按文案分流）
+///
+/// 压缩 / 标题 / 指令优化三个端点的错误分流原先都是「文案白名单 → 4xx，其余一律
+/// 4xx（或 502）」。而**读库失败**的文案（`database is locked`、`数据库连接锁已中毒`、
+/// `disk I/O error`）一条也匹配不上白名单，于是落进兜底：
+///
+/// - 状态码被说成 400/502 —— 前端 `describeError` 对 400 的语义是「改改输入再试」，
+///   而用户改了任何输入都不会好；
+/// - 原文被回显给用户（含库路径、锁状态等内部措辞），绕过了 [`server_err`] 刻意做的
+///   「详情只进日志」；
+/// - **服务端零日志**：兜底分支不写日志，一次真实库故障在日志里找不到。
+///
+/// 因此产生错误的那一侧把「这是基础设施失败」标出来，路由层用
+/// [`is_server_fault`] 优先判它（本仓已有先例：`SessionGone` / `SessionBusy` /
+/// `MessageNotInSession` 用 `err.is::<…>()` 分流，路由层不再猜文案）。
+#[derive(Debug)]
+pub(crate) struct ServerFault(anyhow::Error);
+
+impl ServerFault {
+    /// 包一层标记，返回可 `?` 的 `anyhow::Error`。
+    ///
+    /// 用法：`state.db.get_session(id).map_err(ServerFault::wrap)?`——把「这一步是基础设施」
+    /// 写在它真正产生的地方，而不是让路由层事后猜。
+    pub(crate) fn wrap(e: impl Into<anyhow::Error>) -> anyhow::Error {
+        anyhow::Error::new(Self(e.into()))
+    }
+}
+
+impl std::fmt::Display for ServerFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 文案保持原样：进日志时看得到真原因，进 500 响应时被 [`server_err`] 拦下。
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ServerFault {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// 这条错误是否已被标注为「服务端自身故障」。
+///
+/// 三个错误分流点（压缩 / 标题 / 指令优化）**必须先看它再看业务文案**：
+/// 它的优先级高于任何白名单——库坏了不是「你请求写错了」。
+pub(crate) fn is_server_fault(e: &anyhow::Error) -> bool {
+    e.is::<ServerFault>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

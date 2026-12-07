@@ -3609,3 +3609,112 @@ fn 会话dto带出派发者以便前端过滤子代理会话() {
     let dto2 = super::sessions::session_dto(&top, true, None);
     assert_eq!(dto2["parent_session_id"], serde_json::Value::Null);
 }
+
+/// **库故障不得被说成「你的请求不合法」，且内部措辞不得回显到界面**。
+///
+/// 失败模式（2026-12 复核）：压缩 / 标题 / 指令优化三个端点的错误分流都是「文案白名单
+/// → 4xx，其余一律 4xx（或 502）」。而读库失败的文案（`database is locked` /
+/// `数据库连接锁已中毒`）一条也匹配不上白名单，于是：状态码被说成 400（前端
+/// `describeError` 对 400 的语义是「改改输入再试」，而改任何输入都不会好）、原文被回显
+/// （绕过 `server_err` 刻意做的「详情只进日志」）、以及**服务端零日志**（兜底分支不写日志）。
+///
+/// 反向对照：把 `manual_compaction` 里 `get_session(...).map_err(ServerFault::wrap)` 的
+/// `.map_err(..)` 去掉，本用例第一条断言红（状态码回落成 400）。
+#[tokio::test]
+async fn 库故障不得被说成请求不合法也不能回显内部措辞() {
+    use super::polish::polish_error_status;
+    use super::sessions::title_error_status;
+    use super::settings::{compact_error_status, not_found_or_server};
+
+    let fault = || {
+        crate::http_respond::ServerFault::wrap(anyhow::anyhow!(
+            "database is locked: unable to open database file (路径 /x/data.db)"
+        ))
+    };
+
+    // ① 三个分流点都必须把库故障当「服务端自己坏了」——
+    //    不是「你压的不对」也不能是「网关出错」。
+    assert_eq!(
+        compact_error_status(&fault()),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "读库失败不是「你的请求写错了」"
+    );
+    assert_eq!(
+        title_error_status(&fault()),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        polish_error_status(&fault()),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "上游 502 与库故障是两回事：前者用户可自行处理（换模型/稍后），后者只能看日志"
+    );
+
+    // ② 响应体：不回显内部措辞，但必须带可检索的错误编号（否则用户只能描述「刚才报错了」）。
+    let resp = not_found_or_server(fault());
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        !text.contains("database is locked"),
+        "库内部措辞不得回显给客户端: {text}"
+    );
+    assert!(!text.contains("data.db"), "库路径不得回显给客户端: {text}");
+    assert!(
+        text.contains("错误编号 err-"),
+        "500 必须带可检索的错误编号: {text}"
+    );
+
+    // ③ 白名单不能被这次改动打坏：可修正的原因仍要带原文回 4xx/504。
+    assert_eq!(
+        compact_error_status(&anyhow::anyhow!("会话不存在")),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        compact_error_status(&anyhow::anyhow!(
+            "该会话有任务正在执行，等它结束（或先取消）再压缩上下文"
+        )),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        title_error_status(&anyhow::anyhow!(
+            "这个会话还没有可概括的文字（首轮只有图片或为空），无法生成标题"
+        )),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        polish_error_status(&anyhow::anyhow!("指令为空")),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        polish_error_status(&anyhow::anyhow!("上游调用失败（耗时 12s）：429 限流")),
+        StatusCode::BAD_GATEWAY,
+        "真正的上游失败仍走 502：原文对用户有用（限流 / 余额 / 401 各要不同处理）"
+    );
+}
+
+/// **读库失败必须在产生点就标成「服务端故障」**，否则三个分流点只能靠文案猜，
+/// 而库故障的文案（`no such table` / `database is locked`）永远匹配不上业务白名单。
+///
+/// 这里造的是**真实故障**（把表改名，后续查询返回 `no such table`），不是构造一个
+/// `ServerFault` 充数——后者只验证了分流函数，验不了「产生点真的标了」。
+///
+/// 反向对照：把 `title.rs` 里 `get_session(...).map_err(ServerFault::wrap)` 的
+/// `.map_err(..)` 去掉，本用例红（错误上抛了，但没被标记）。
+#[tokio::test]
+async fn 读库失败必须在产生点标成服务端故障() {
+    let (state, dir) = crate::test_support::state("title-db-fault");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    {
+        let conn = state.db.lock().expect("取库连接");
+        conn.execute_batch("ALTER TABLE sessions RENAME TO sessions_moved")
+            .expect("造故障：把表改名");
+    }
+    let e = crate::title::regenerate_for_session(&state, &sid)
+        .await
+        .expect_err("读库失败必须上抛，不得静默当成「没有可概括的文字」");
+    assert!(
+        crate::http_respond::is_server_fault(&e),
+        "读库失败必须被标成服务端故障（否则路由层会把它当 400 并回显内部措辞）：{e:#}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
