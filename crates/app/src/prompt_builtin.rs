@@ -13,9 +13,10 @@
 /// 正文住 `prompt_builtin/Default.md`（纯 Markdown，整份移植自 Pi `APPEND_SYSTEM.md`）；
 /// 这里只加一个短的 Coder 开篇，让「你是 Coder」有一个确定的落点。
 ///
-/// **行为条款不写在这里**：一份角色文件就能整份换掉它，所以需要每轮生效的
-/// 要求住在 `crates/common/build-in-rules/coder-*.md`（`alwaysApply: true`）。这里只放
-/// 「我是谁」与「我怎么说话」——换掉它不该让执行纪律、安全边界一起消失。
+/// **行为条款不写在这里**：一份角色文件就能整份换掉它。需要每轮生效、且换角色也要在的
+/// 要求写进工作区根 `AGENTS.md` 或 `.coder/rules/*.md`（后者可 `alwaysApply: true`）；
+/// 想让它**对所有工作区**生效就写 `prompt_builtin/Default.md`——但那会随角色文件一起被替换，
+/// 这是「纪律内联进身份」的固有代价。这里只放「我是谁」与「我怎么说话」。
 pub const DEFAULT_ROLE: &str = concat!(
     "# Coder\n\n",
     "你是 Coder，本机由操作者直接授权的编码代理。执行纪律、安全边界与交付要求由内置规则下发；",

@@ -39,13 +39,21 @@
 //! 旧版本留在磁盘上的 `coder-*.md` 副本由 [`crate::rules::legacy::sweep`] 在启动时清掉——
 //! 不清理的话它们会被当成**全局规则**继续注入 36 KB。
 //!
-//! # 为什么宿主说明也是规则（2026-11-26 起重构）
+//! # 为什么宿主说明曾经也是规则（2026-11-26 重构）
 //!
 //! 它曾经是**另一套机制**：`crates/common/build-in-docs/*.md` → 启动释放到
 //! `<数据目录>/docs/` → 扫描成 `<index>` 段。那套机制要单独实现「清单 + 体积 + 触发条件」
 //! 的渲染、单独的 API 与测试，而它做的每一件事规则系统都已经在做（frontmatter 的
 //! `description` 就是触发条件，「只列介绍行、正文按需 `read_file`」就是 `Description` 档）。
-//! 合并后只维护一个载体：**要加一份宿主说明 = 往 `build-in-rules/` 放一个 `.md`**。
+//! 2026-11-26 合并成了一个载体，2026-12 那个载体也搬走了（见上）。
+//!
+//! **要加一份宿主说明，按内容性质选落点，不要再找一个 `.md` 目录去放**：
+//!
+//! | 内容 | 落点 |
+//! |---|---|
+//! | 所有工作区都要看的行为条款 | `crates/app/src/prompt_builtin/Default.md`（`include_str!` 进 `<role>`，**改完必须重编部署**） |
+//! | 规则 / 记忆的机制怎么工作（写在哪、怎么触发、同名怎么覆盖） | `crates/app/src/prompt_builtin/mechanism.md`（`{{ mechanism }}` 进 `<rules>` 段末尾） |
+//! | 只对本工作区生效的行为约束 | 工作区根 `AGENTS.md` 或 `.coder/rules/` 下的 `.md` |
 //!
 //! 只认 `*.md`（Cursor 只认 `.mdc`，纯 markdown 走 `AGENTS.md`；本仓的统一扩展名是 `.md`）。
 //! 子目录会被递归收集（与 Cursor 允许 `frontend/components.mdc` 同口径），深度上限
