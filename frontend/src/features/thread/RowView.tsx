@@ -48,9 +48,19 @@ export function RowList({
   rows,
   sessionId,
   ckpt,
+  liveCalls,
 }: {
   rows: ThreadRow[]
   sessionId: string
+  /**
+   * 此刻 live 层**还在等结果**的 call id 集合（“调用已发出、结果还没到”）。
+   *
+   * 缺省（空集）= 没有任何调用在进行中：历史里没结果的行一律是**已被中断**的。
+   * 为何要它：`messages` 表里只有「结果行存在与否」，没有状态列——
+   * 「没有结果」既可能是“此刻在跑”，也可能是“跑了一半就没了”；
+   * 两者只能靠**当前 run 又是否在等这个 call** 分开（见 `RowView` 的 `noResult`）。
+   */
+  liveCalls?: ReadonlySet<string>
   /**
    * 检查点卡的渲染覆盖（可选）。
    *
@@ -67,9 +77,16 @@ export function RowList({
             key={`tools-${g.items[0]!.key}`}
             items={g.items.filter(isToolRow)}
             sessionId={sessionId}
+            liveCalls={liveCalls}
           />
         ) : (
-          <RowView key={g.items[0]!.key} row={g.items[0]!} sessionId={sessionId} ckpt={ckpt} />
+          <RowView
+            key={g.items[0]!.key}
+            row={g.items[0]!}
+            sessionId={sessionId}
+            ckpt={ckpt}
+            liveCalls={liveCalls}
+          />
         ),
       )}
     </>
@@ -108,11 +125,14 @@ export function RowView({
   row,
   sessionId,
   ckpt,
+  liveCalls,
 }: {
   row: ThreadRow
   sessionId: string
   /** 检查点卡的渲染覆盖（见 `RowList`）。 */
   ckpt?: (row: CheckpointRow) => ReactNode
+  /** 此刻仍在等结果的 call id（见 `RowList`）；缺省 = 没有调用在进行中。 */
+  liveCalls?: ReadonlySet<string>
 }) {
   const rewindAndSend = useRewindAndSend(sessionId)
   // 编辑态只属于用户消息；其它 kind 用不到，但 hooks 不能条件调用，所以放在顶层。
@@ -276,6 +296,13 @@ export function RowView({
       args={row.args}
       result={row.result}
       running={row.result === undefined}
+      // 没有结果行，且**当前没有任何 run 在等这个 call** → 这次调用不可能再有结果了。
+      //
+      // 两个判据必须分开看：把「没有结果」一律当进行中，会让被中断的调用**永久**
+      // 显示「进行中」（刷新多少次都一样，因为库里的形态就是“只有调用、没有结果”）；
+      // 把「没有结果」一律当已中断，则在刚发出、结果还没落库的那一瞬误报——
+      // 所以判据取 live 层**此刻真的在等**的集合。它随 SSE 到货/结束自动纠正。
+      noResult={row.result === undefined && !(liveCalls?.has(row.callId) ?? false)}
       // 历史路径不传 `elapsedMs`：`messages` 表没有耗时列，`Row` 上也就没有这个字段。
       callId={row.callId}
       // 历史路径**不传 runId**（已结束的 run 里的提问无法再作答，后端注册表
@@ -351,7 +378,15 @@ function probeOfRow(r: ThreadToolRow): ToolProbe {
  * 容器内再切「连续的只读调用」折成一行（`splitReadOnlyRuns`）：段是结构、折是策略，
  * 段内的写工具 / 命令始终逐条显示。
  */
-function HistoryTools({ items, sessionId }: { items: ThreadToolRow[]; sessionId: string }) {
+function HistoryTools({
+  items,
+  sessionId,
+  liveCalls,
+}: {
+  items: ThreadToolRow[]
+  sessionId: string
+  liveCalls?: ReadonlySet<string>
+}) {
   return (
     <div className="f-thread__tools">
       {splitReadOnlyRuns(items).map((part) =>
@@ -361,12 +396,12 @@ function HistoryTools({ items, sessionId }: { items: ThreadToolRow[]; sessionId:
             items={part.items}
             keyOf={(r) => r.key}
             probe={probeOfRow}
-            renderItem={(r) => <RowView row={r} sessionId={sessionId} />}
+            renderItem={(r) => <RowView row={r} sessionId={sessionId} liveCalls={liveCalls} />}
           />
         ) : (
           <Fragment key={`rest-${part.items[0]!.key}`}>
             {part.items.map((r) => (
-              <RowView key={r.key} row={r} sessionId={sessionId} />
+              <RowView key={r.key} row={r} sessionId={sessionId} liveCalls={liveCalls} />
             ))}
           </Fragment>
         ),

@@ -196,6 +196,27 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
    */
   const sessionNow = useRef(sessionId)
   sessionNow.current = sessionId
+  /**
+   * 「发起这次调用的那个组件实例还活着吗」。
+   *
+   * 为什么 `sessionNow` 单独不够：它只回答「现在看的是不是同一个会话」，而真实结构里
+   * 切走 = **卸载**（`App.tsx` 给 `SessionPane` 挂了 `key={sessionId}`，整块重建）。
+   * 已卸载的实例不会再渲染，它的 `sessionNow.current` 永远停在发起那一刻的 id，
+   * 于是 `sessionNow.current === sessionId` **恒真**：失败提示走 `setError` 写进已卸载
+   * 组件被 React 静默丢弃，兜底的全局提示分支永远走不到——用户看到的是
+   * 「点了一下、失败了、界面上什么也没有」。
+   *
+   * 反向对照：去掉 `failToUser` 里的 `alive.current &&` → `Composer.test.tsx` 的
+   * 「优化失败时若已切走（组件卸载），提示转成全局提示」红（notice 始终为空）。
+   */
+  const alive = useRef(true)
+  useEffect(() => {
+    // StrictMode 下挂载会被跑两次：进来先置回 true，清理时才是准确的「已卸载」。
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
   // 自增高：最多 40vh，再高就内部滚动（否则输入区会把对话区顶没）
   useEffect(() => {
     const el = ta.current
@@ -402,7 +423,9 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
    * 并点名它来自「优化指令」。
    */
   const failToUser = (msg: string) => {
-    if (sessionNow.current === sessionId) setError(msg)
+    // 两个判据都要：还活着（否则 `setError` 会被 React 丢掉）**且**用户还看着这个会话
+    // （否则一个属于别的会话的错误会弹在他当前正在做的事上）。
+    if (alive.current && sessionNow.current === sessionId) setError(msg)
     else writeNotice(`「优化指令」：${msg}`, 'info')
   }
 

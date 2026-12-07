@@ -423,6 +423,58 @@ describe('输入区：「优化指令」按钮', () => {
     expect(useUi.getState().drafts['s2'] ?? '', '不得把结果写进另一个会话').toBe('')
   })
 
+  /**
+   * **组件卸载之后（真实结构里切会话就是卸载），失败提示不得静默丢掉。**
+   *
+   * `App.tsx` 给 `SessionPane` 挂的是 `key={sessionId}`：切走 = 整块重建，旧 `Composer`
+   * 实例被卸载。旧实现只判 `sessionNow.current === sessionId`，而那在已卸载实例上
+   * **恒真**（ref 停在被卸载那一刻的 id）——失败提示写进已卸载组件的 `setError` 被
+   * React 丢弃，兜底的全局提示分支永远走不到。用户看到「点了一下、失败了、什么都没有」。
+   *
+   * 反向对照：去掉 `failToUser` 里的 `alive.current &&` → 本用例红（notice 一直是空的）。
+   */
+  it('优化失败时若已切走（组件卸载），提示转成全局提示而不是静默丢掉', async () => {
+    const { useNotice } = await import('@/state/notify')
+    useNotice.setState({ notice: null })
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchInterval: false, staleTime: Infinity } },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const path = String(url)
+        if (path.includes('/polish')) {
+          // 钉住：让失败发生在**卸载之后**，否则检验不到这条路径
+          await gate
+          return new Response(JSON.stringify({ error: '上游超时' }), { status: 502 })
+        }
+        return new Response(JSON.stringify([]), { status: 200 })
+      }),
+    )
+    const view = render(
+      <QueryClientProvider client={client}>
+        <Composer sessionId="s1" cwd="D:\\ws\\demo" />
+      </QueryClientProvider>,
+    )
+    const ta = screen.getByRole('textbox', { name: '输入消息' }) as HTMLTextAreaElement
+    fireEvent.change(ta, { target: { value: 'A 改 B' } })
+    fireEvent.click(screen.getByRole('button', { name: '优化指令' }))
+    // 先确认真的进了「等待」态：否则用例会因「请求还没发出」而假绿
+    await waitFor(() => expect(screen.getByRole('button', { name: '优化中…' })).toBeTruthy())
+
+    view.unmount()
+    release()
+
+    await waitFor(() => {
+      const n = useNotice.getState().notice
+      expect(n?.text ?? '', '卸载后失败必须落进全局提示').toContain('优化指令')
+    })
+  })
+
   it('空草稿时按钮禁用（否则只是白花一次上游调用）', () => {    renderPolish({ instruction: 'x', has_context: true })
     expect((screen.getByRole('button', { name: '优化指令' }) as HTMLButtonElement).disabled).toBe(true)
   })

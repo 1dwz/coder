@@ -427,7 +427,15 @@ export function Thread({ sessionId }: { sessionId: string }) {
         {/* 行分组与只读折叠都只有一处实现（`RowView.tsx::RowList`）：
             「加载更早的消息」取回的那批原文也走同一个渲染器——
             两份渲染器会让「加载后」与 F5 之后长得不一样（本仓记过的形态）。 */}
-        <RowList rows={renderRows} sessionId={sessionId} ckpt={renderCheckpoint} />
+        <RowList
+          rows={renderRows}
+          sessionId={sessionId}
+          ckpt={renderCheckpoint}
+          // 「这条无结果的工具调用还在跑吗」由 live 层回答：还在等结果的 call
+          // 只有 live 知道（库里的形态只有「有没有结果行」）。不在里面的就是
+          // 已被中断的——历史里显示「进行中」还是「已中断」，区别就在这里。
+          liveCalls={pendingCalls}
+        />
         {/*
           **`pending_inputs` 不在这里渲染**（2026-10-27 设计决定）。
           它是「已提交服务端、模型还没看到」的那段窗口——可能长达一整轮 LLM 请求。

@@ -58,10 +58,19 @@ const STAT_SLOTS = [0, 1] as const
 function resolveState(o: {
   running?: boolean
   error?: boolean
+  /**
+   * 这次调用**不可能再有结果**了（历史里被中断：run 已结束、被用户停止、或服务重启过）。
+   *
+   * 必须单独一档，不能靠 `running: false` 收尾：没有 `state` / `error` 时那条路会落到
+   * `ok`——把一次**根本没跑完**的调用宣告成成功，比原来的「进行中」更坏
+   * （2026-12 实测：历史里被中断的工具行永久显示「进行中」，刷新多少次都一样）。
+   */
+  missing?: boolean
   state?: ToolState
 }): ToolState {
   if (o.state) return o.state
   if (o.error) return { label: '失败', tone: 'fail' }
+  if (o.missing) return { label: '已中断', tone: 'fail' }
   if (o.running) return { label: '进行中', tone: 'run' }
   return { label: 'ok', tone: 'ok' }
 }
@@ -144,6 +153,7 @@ export function ToolCard({
   view,
   running,
   error,
+  noResult,
   callId,
   defaultOpen = false,
 }: {
@@ -152,12 +162,14 @@ export function ToolCard({
   view: ToolView
   running?: boolean
   error?: boolean
+  /** 这次调用不可能再有结果（见 `resolveState` 的 `missing`）。 */
+  noResult?: boolean
   /** 这次工具调用的 id（展开体首行的机器事实）。 */
   callId?: string
   defaultOpen?: boolean
 }) {
   const [open, setOpen] = useState(defaultOpen)
-  const state = resolveState({ running, error, state: view.state })
+  const state = resolveState({ running, error, missing: noResult, state: view.state })
   // 左侧语义条：展示器自报的档位与「工具本身失败」取较高的一档（3 最高）。
   // 取 max 而不是覆盖：一条命令非零退出（展示器给 3）与工具调用失败（组件知道）
   // 是两种不同的坏，但都该亮起来——亮成同一档是对的，谁压掉谁不是。

@@ -36,6 +36,7 @@ export function ToolRow({
   result,
   running,
   error,
+  noResult,
   elapsedMs,
   runId,
   callId,
@@ -55,6 +56,14 @@ export function ToolRow({
   result?: string
   running?: boolean
   error?: boolean
+  /**
+   * 这次调用**不可能再有结果**（调用方判：没有结果行，且它已不在任何进行中的 run 里）。
+   *
+   * 与 `running` 分开传而不是合成一个三态：`running` 另有两个消费者
+   * （`AskCard` 的 `disabled`、只读折叠的「不确定就不折」），它们的判据是
+   * 「有没有结果」，与「该不该说已中断」不是同一件事。
+   */
+  noResult?: boolean
   /**
    * 这次调用的耗时（事件给的）。**折叠行不显示它**（2026-11 版式：耗时任何位置
    * 都不在工具行上出现）；保留参数是因为两个调用点都传，而将来要把耗时加回到
@@ -123,6 +132,7 @@ export function ToolRow({
       view={present(key, args, result)}
       running={running}
       error={error}
+      noResult={noResult}
       callId={callId}
     />
   )
