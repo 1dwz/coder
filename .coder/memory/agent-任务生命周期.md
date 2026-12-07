@@ -221,6 +221,24 @@ agent 会在**没人点停止**时自行退出，终态写成无原因的 error�
   `context_window: 0` 避免触发压缩；**必须先把会话标题改成非默认**（否则首轮会派生一个后台标题生成请求
   与用例抢同一个脚本队列）；**不要用 `list_run_events` 断言 Done 正文**（终态只留摘要），观测点是 `messages`。
 
+## 运行中补入的输入（`run_inputs`）：只在两种情形下消失
+
+**适用**：动 `agent::context_assembly::inject_pending_inputs`、`run_dispatch` 的恢复段、
+或 `db/inputs.rs` 时。
+
+- `message_id IS NULL` **只有一个含义**：这条输入还没落成消息。落消息与回填
+  `input ↔ message` 关联必须在**同一事务**里（`Db::insert_message_confirming_input`），
+  否则崩溃窗口会留下 `consumed=1 且 message_id IS NULL` 的行。
+- 重启恢复只**取**不删：`run_dispatch` 用 `take_pending_run_inputs` 重放即可，不重也不漏。
+  2026-12 前那里有一条「按 `message_id IS NULL` 删行」——它同时命中「用户刚敲、还没轮到
+  注入」的行，于是每次部署都会静默吞掉在飞的纠偏（不在 `messages`、不在 `run_inputs`、
+  无日志），而它宣称的「前端 pending-input 提示重发」从来不存在。
+- 行只以两种方式消失：本事务回填关联，或 `finish_run` 先把未落成的条目转成 `messages`
+  再统一回收（终态不丢）。
+- 护栏：`db::inputs_tests::补入插入与回填必须同时成立`（行为）、
+  `恢复路径不得删除尚未落成消息的补入输入`（结构：`inputs.rs` 不得出现 `DELETE FROM run_inputs`）。
+  **原子性在行为上不可观测**（改回两步写法，库状态一模一样），只能由结构断言把守。
+
 ## 后台任务的计时与交付契约（原 `后台任务计时契约.md`，2026-12-05 合并）
 
 适用条件：改 `tools/tasks/**`、`wait_task` / `get_task_output` 的等待语义，或排查
