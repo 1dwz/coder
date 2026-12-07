@@ -221,7 +221,7 @@ pub(in crate::llm) fn build_request(
     tools: &[ToolSchema],
     stream: bool,
 ) -> serde_json::Value {
-    build_request_with(cfg, messages, tools, stream, &cfg.thinking, None)
+    build_request_with(cfg, messages, tools, stream, &cfg.thinking, None).0
 }
 
 /// 把「必须调用某个具名工具」写成请求体的 `tool_choice`。
@@ -239,17 +239,17 @@ pub(in crate::llm) fn forced_tool_choice(name: &str) -> serde_json::Value {
 
 /// 与 [`build_request`] 同，但思考计划可覆盖。
 ///
-/// 存在理由有两个：① 上游拒绝思考参数时的降级重试（见 [`post_chat_request`]）；
-/// ② 辅助调用要**强制单个工具**（`tool_choice = Some(函数名)`，见 [`forced_tool_choice`]）。
-/// 降级走同一条组装路径，避免「降级后的请求体」与「正常请求体」出现两处实现而漂移。
-pub(in crate::llm) fn build_request_with(
+/// 返回 `(请求体, 真的写了思考字段吗)`。第二个值直接来自 [`apply_thinking`] 的返回值，
+/// 供 400/422 降级分支判断「这次的 400 到底该不该算作「思考参数被拒」」——
+/// 判据必须是**体里有没有字段**，不能是「计划里有等级」（见 `apply_thinking` 的文档）。
+pub(crate) fn build_request_with(
     cfg: &LlmConfig,
     messages: &[ChatMessage],
     tools: &[ToolSchema],
     stream: bool,
     thinking: &crate::thinking::Plan,
     tool_choice: Option<&str>,
-) -> serde_json::Value {
+) -> (serde_json::Value, bool) {
     // 历史思考是否回传，与「这一轮发什么思考参数」是**两条独立的轴**：
     // 前者由上游是不是 DeepSeek 系决定（见 `thinking::replays_reasoning`），
     // 后者是用户设的等级。必须读 `cfg.thinking`（配置原件）而不是形参 `thinking`：
@@ -273,15 +273,22 @@ pub(in crate::llm) fn build_request_with(
     if cfg.max_tokens > 0 {
         req["max_tokens"] = serde_json::json!(cfg.max_tokens);
     }
-    apply_thinking(&mut req, thinking);
+    let wrote_thinking = apply_thinking(&mut req, thinking);
     if stream {
         req["stream"] = serde_json::json!(true);
         req["stream_options"] = serde_json::json!({ "include_usage": true });
     }
-    req
+    (req, wrote_thinking)
 }
 
 /// 按 [`crate::thinking::Plan`] 把思考参数写进请求体。
+///
+/// 返回值的语义是**「这次真的写进请求体了吗」**，不是「计划里有等级吗」——两者不等价：
+/// `Format::Auto | Openai` 的 `Off` 档在没写 `off=值` 时一个字段都不写，
+/// `Format::StringThinking` 的 `Off` 档同理，`effort = false` 时也不写。
+/// 上游回 400 时靠这个返回值判断「该不该把模型记进思考降级名单」，判错一次就会让
+/// 该模型的思考参数从此静默失效（直到用户去设置页保存模型），所以判据必须是这里的事实，
+/// 而不是调用方自己重列一遍字段名。
 ///
 /// 每种格式的写法取自 pi `openai-completions.ts::buildParams` 的对应分支。两处容易写错：
 ///
@@ -292,25 +299,29 @@ pub(in crate::llm) fn build_request_with(
 ///   反而会把请求打挂。
 /// - **认不得的字段不要发**。发一个会被静默忽略的字段，只会让人以为它生效了。
 ///   预算字段尤其如此，所以本函数一个预算字段都不写（旧玩法，见 [`crate::thinking`]）。
-fn apply_thinking(req: &mut serde_json::Value, plan: &crate::thinking::Plan) {
+fn apply_thinking(req: &mut serde_json::Value, plan: &crate::thinking::Plan) -> bool {
     use crate::thinking::{Format, Level};
     // 未指定等级（`Plan::follow`）= 不发送任何思考参数：这是「未配置思考的请求体与历史版本
     // 逐字节一致」的机械保证，不靠各分支自己记得检查。
     let Some(level) = plan.level else {
-        return;
+        return false;
     };
     let on = level != Level::Off;
     let value = plan.on_value().to_string();
     let off_value = plan.off_value().to_string();
+    // 逐分支置位：字段名与「发没发」只有这一处事实源，调用方不再有第二份键名清单。
+    let mut wrote = false;
     match plan.format {
         Format::Auto | Format::Openai => {
             if !plan.effort {
-                return;
+                return false;
             }
             if on {
                 req["reasoning_effort"] = serde_json::json!(value);
+                wrote = true;
             } else if !off_value.is_empty() {
                 req["reasoning_effort"] = serde_json::json!(off_value);
+                wrote = true;
             }
         }
         Format::Openrouter => {
@@ -322,18 +333,21 @@ fn apply_thinking(req: &mut serde_json::Value, plan: &crate::thinking::Plan) {
                 off_value
             };
             req["reasoning"] = serde_json::json!({ "effort": effort });
+            wrote = true;
         }
         Format::Deepseek => {
             // 关闭形态**无条件发**：这个格式有公认的关闭写法，而「不发」等于跟随上游默认
             // （推理模型默认就思考），等于关不掉。
             req["thinking"] =
                 serde_json::json!({ "type": if on { "enabled" } else { "disabled" } });
+            wrote = true;
             if on && plan.effort {
                 req["reasoning_effort"] = serde_json::json!(value);
             }
         }
         Format::Together => {
             req["reasoning"] = serde_json::json!({ "enabled": on });
+            wrote = true;
             if on && plan.effort {
                 req["reasoning_effort"] = serde_json::json!(value);
             }
@@ -344,12 +358,14 @@ fn apply_thinking(req: &mut serde_json::Value, plan: &crate::thinking::Plan) {
             } else {
                 serde_json::json!({ "type": "disabled" })
             };
+            wrote = true;
             if on && plan.effort {
                 req["reasoning_effort"] = serde_json::json!(value);
             }
         }
         Format::Qwen => {
             req["enable_thinking"] = serde_json::json!(on);
+            wrote = true;
             if on && plan.effort {
                 req["reasoning_effort"] = serde_json::json!(value);
             }
@@ -357,15 +373,19 @@ fn apply_thinking(req: &mut serde_json::Value, plan: &crate::thinking::Plan) {
         Format::StringThinking => {
             if on {
                 req["thinking"] = serde_json::json!(value);
+                wrote = true;
             } else if !off_value.is_empty() {
                 req["thinking"] = serde_json::json!(off_value);
+                wrote = true;
             }
         }
         Format::ChatTemplate => {
             req["chat_template_kwargs"] =
                 serde_json::json!({ "enable_thinking": on, "preserve_thinking": true });
+            wrote = true;
         }
     }
+    wrote
 }
 
 /// 发送一次 chat/completions 请求（流式/非流式共用），返回成功响应。
@@ -403,14 +423,14 @@ pub(in crate::llm) async fn post_chat_request(
     } else {
         cfg.thinking.clone()
     };
-    let body = build_request_with(cfg, messages, tools, stream, &plan, forced);
+    let (body, emitted_thinking) = build_request_with(cfg, messages, tools, stream, &plan, forced);
     // 只有流式请求限制建立阶段；非流式传 `None`（其整体时限在 `chat_full` 里已包住）。
     let setup_timeout = stream.then(|| Duration::from_secs(STREAM_SETUP_TIMEOUT_SECS));
     match post_raw(client, cfg, &body, accept, setup_timeout).await {
         Ok(resp) => Ok(resp),
         Err((status, err)) => {
             // 两类「我们主动加的可选字段」都在这个分支里降级：
-            // ① 思考参数（`plan.emits_request_fields()`）；
+            // ① 思考参数（`emitted_thinking`：**请求体里真的写了**，不是「计划里有等级」）；
             // ② 强制工具 `tool_choice`（`forced.is_some()`）。
             //
             // 为什么必须同一条路径而不是另开一层：它们是**同一个故障形态**——
@@ -420,7 +440,7 @@ pub(in crate::llm) async fn post_chat_request(
             //
             // 降级只去**我们加的那一个**：已有思考参数时只去思考（保留 tool_choice，
             // 它可能是真正的原因），否则只去 tool_choice。一次只动一个变量才能归因。
-            let rejected_thinking = matches!(status, 400 | 422) && plan.emits_request_fields();
+            let rejected_thinking = matches!(status, 400 | 422) && emitted_thinking;
             if !rejected_thinking {
                 // tool_choice 不被接受：去掉它、其余字段原样重发一次。这次**不**记入降级记忆：
                 // 主对话从不带 tool_choice，而 `thinking_rejected` 会让后续所有请求（含主对话）
@@ -432,7 +452,8 @@ pub(in crate::llm) async fn post_chat_request(
                         forced = ?forced,
                         "上游拒绝带 tool_choice 的请求，去掉 tool_choice 后重试一次"
                     );
-                    let retry_body = build_request_with(cfg, messages, tools, stream, &plan, None);
+                    let retry_body =
+                        build_request_with(cfg, messages, tools, stream, &plan, None).0;
                     return post_raw(client, cfg, &retry_body, accept, setup_timeout)
                         .await
                         .map_err(|(_, second)| second);
@@ -469,7 +490,8 @@ pub(in crate::llm) async fn post_chat_request(
                 // 就两个一起去：一起去才能一次失败就换到「全兼容」的形态；只去思考的话，
                 // 一个同时不认两者的网关会多花一个往返仍拿不到结果。
                 None,
-            );
+            )
+            .0;
             post_raw(client, cfg, &retry_body, accept, setup_timeout)
                 .await
                 .map_err(|(_, second)| second)

@@ -442,11 +442,6 @@ impl Plan {
         self.level.is_none()
     }
 
-    /// 是否会在请求体里写入任何思考参数（供「被拒 → 去掉后重试」判定用）。
-    pub fn emits_request_fields(&self) -> bool {
-        self.level.is_some()
-    }
-
     /// 开启时要发的等级字符串：显式映射优先，否则等级名本身。
     pub fn on_value(&self) -> &str {
         if self.value.is_empty() {

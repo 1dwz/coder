@@ -36,7 +36,9 @@ pub mod tokens;
 mod util;
 
 use self::chat::*;
-use self::http::*;
+// `pub(crate)`：`build_request_with` 的第二个返回值（「体里真的写了思考字段吗」）需要被
+// 其它模块的用例直接断言——那是这条事实的唯一来源，不让它可见就只能在外面重列字段名。
+pub(crate) use self::http::*;
 pub use self::record::*;
 use self::reply::*;
 use self::stream::*;

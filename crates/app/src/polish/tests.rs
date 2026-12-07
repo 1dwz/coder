@@ -144,8 +144,36 @@ fn 关闭思考是真的发关闭值而不是跟随上游() {
         "必须是显式的 off 等级"
     );
     assert!(
-        plan.emits_request_fields(),
-        "必须会在请求体里写关闭字段（follow() 一个键都不写 = 关不掉）"
+        plan.level.is_some(),
+        "必须是带等级的计划（follow 一个键都不写 = 关不掉）"
+    );
+    // 判据落在**真请求体**上，而不是「计划里有什么」：修前这里断言的是
+    // `plan.emits_request_fields()`，它只回答 `level.is_some()`，于是「计划有等级但体里
+    // 一个字段都没写」的路径（Openai 格式 + 无 off 值）能静默通过，并连带把 400 误归因。
+    let (body, emitted) = crate::llm::build_request_with(
+        &crate::llm::LlmConfig {
+            base_url: base.base_url.clone(),
+            api_key: "k".into(),
+            model: base.model.clone(),
+            context_window: 0,
+            max_tokens: 0,
+            vision: false,
+            thinking: plan.clone(),
+            session_id: String::new(),
+        },
+        &[],
+        &[],
+        false,
+        &plan,
+        None,
+    );
+    assert!(emitted, "必须在请求体里真的写关闭字段: {body}");
+    assert_eq!(
+        body.get("thinking")
+            .and_then(|t| t.get("type"))
+            .and_then(|t| t.as_str()),
+        Some("disabled"),
+        "deepseek 格式的关闭形态是 thinking.type=disabled: {body}"
     );
 }
 

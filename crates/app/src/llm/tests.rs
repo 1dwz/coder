@@ -189,7 +189,8 @@ fn 降级请求体真的去掉了思考字段() {
     let cfg = thinking_cfg(plan_of("high", "deepseek"));
     let full = build_request(&cfg, &m, &[], true);
     assert!(full["thinking"].is_object(), "{full}");
-    let degraded = build_request_with(&cfg, &m, &[], true, &crate::thinking::Plan::follow(), None);
+    let degraded =
+        build_request_with(&cfg, &m, &[], true, &crate::thinking::Plan::follow(), None).0;
     assert!(degraded.get("thinking").is_none(), "{degraded}");
     assert!(degraded.get("reasoning_effort").is_none(), "{degraded}");
     // 其它字段不受降级影响（stream 仍在）
@@ -394,6 +395,96 @@ async fn 降级记忆有上限_满员淘汰最早一条() {
     assert!(
         super::thinking_rejected("m1"),
         "重复标记同一模型不该淘汰别人"
+    );
+}
+
+/// **`tool_choice` 被 400 时不得把模型记进思考降级记忆**。
+///
+/// 反例（修前，2026-12 复核）：降级分支判的是 `plan.emits_request_fields()`，而它的实现是
+/// `level.is_some()`——「计划里有等级」不等于「请求体里真写了思考字段」。`Format::Openai`
+/// 的 `Off` 档在没配 `off=值` 时**一个字段都不写**（见 `apply_thinking`），于是那次请求体里
+/// 唯一的可选字段就是 `tool_choice`；上游因它回 400，却被归成「思考参数被拒」→ 该模型进
+/// `THINKING_REJECTED`，之后**主对话**（从不带 `tool_choice`）也静默丢掉思考参数，
+/// 直到用户去设置页保存一次模型配置。这正是 2026-11-06 事故的形态，只是入口换成了 `tool_choice`。
+///
+/// 反向对照：把判据换回 `plan.emits_request_fields()`（或任何「看计划不看请求体」的版本）→ 红，
+/// 且红在「思考降级记忆被污染」这条断言上，而不是在重试次数上。
+#[tokio::test]
+async fn tool_choice被拒不得把模型记进思考降级记忆() {
+    use axum::extract::State as AxumState;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::{Arc, Mutex};
+
+    /// 每次请求带没带 `tool_choice`（按到达顺序累积）。
+    #[derive(Clone)]
+    struct Seen(Arc<Mutex<Vec<bool>>>);
+
+    async fn handler(
+        AxumState(seen): AxumState<Seen>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        // 前置条件：这两个字段必须互斥地出现在请求体里，否则本用例测不到那条歧义。
+        assert!(
+            body.get("reasoning_effort").is_none()
+                && body.get("thinking").is_none()
+                && body.get("enable_thinking").is_none()
+                && body.get("chat_template_kwargs").is_none(),
+            "前置条件：Off 档 + 无关闭值时请求体不得含任何思考字段: {body}"
+        );
+        seen.0
+            .lock()
+            .unwrap()
+            .push(body.get("tool_choice").is_some());
+        // 一个不认 `tool_choice` 的网关（实测本机 sensenova 就是这类）：总是 400。
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            "unknown field: tool_choice",
+        )
+            .into_response()
+    }
+
+    let seen = Seen(Arc::new(Mutex::new(Vec::new())));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = build_client();
+    let _guard = thinking_rejected_test_lock().await;
+    super::forget_thinking_rejection("m");
+    let mut cfg = thinking_cfg(plan_of("off", "auto"));
+    cfg.base_url = format!("http://{addr}/v1");
+    // 前置条件：计划里**确实有等级**——修前的错误判据正是靠它成立。
+    assert_eq!(cfg.thinking.level, Some(crate::thinking::Level::Off));
+
+    let tools = vec![ToolSchema {
+        r#type: "function".into(),
+        function: serde_json::json!({ "name": "polish", "parameters": {} }),
+    }];
+    let err =
+        super::post_chat_request(&client, &cfg, &one_message(), &tools, false, Some("polish"))
+            .await
+            .expect_err("两次都 400，必须报错");
+    assert!(!err.to_string().is_empty());
+
+    assert_eq!(
+        seen.0.lock().unwrap().clone(),
+        vec![true, false],
+        "应先带 tool_choice 被拒、再去掉 tool_choice 重试一次"
+    );
+    assert!(
+        !super::thinking_rejected("m"),
+        "tool_choice 的 400 不得算作「思考参数被拒」——那会让该模型的主对话从此静默丢掉思考参数"
+    );
+    assert!(
+        !super::thinking_rejected_models().contains(&"m".to_string()),
+        "降级记忆清单里也不能出现它"
     );
 }
 
@@ -1519,7 +1610,8 @@ fn 请求体按上游决定是否回传思考且降级不关回传() {
         true,
         &crate::thinking::Plan::follow(),
         None,
-    );
+    )
+    .0;
     assert!(
         req.get("thinking").is_none(),
         "降级后不得再发思考参数: {req}"
@@ -1539,7 +1631,8 @@ fn 请求体按上游决定是否回传思考且降级不关回传() {
         true,
         &crate::thinking::Plan::follow(),
         None,
-    );
+    )
+    .0;
     assert!(
         req["messages"][0].get("reasoning_content").is_none(),
         "非 DeepSeek 上游不得回传思考: {req}"

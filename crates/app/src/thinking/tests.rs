@@ -268,7 +268,6 @@ fn 发送计划端到端() {
     assert_eq!(p.format, Format::Deepseek);
     assert!(p.effort);
     assert_eq!(p.on_value(), "high");
-    assert!(p.emits_request_fields());
 
     // 请求 max 但模型只声明到 high → 收敛为 high（而不是原样发 max）
     let p = plan("max", "low,high", "openai", "off", "http://x/v1", "gpt-5");
@@ -302,13 +301,13 @@ fn 发送计划端到端() {
         "deepseek-chat",
     );
     assert_eq!(p.level, Some(Level::Off));
-    assert!(p.emits_request_fields());
+    // 「这块要不要发字段」的判据现在只有一处：`apply_thinking` 的返回值（见 `llm::http`）。
+    // 本模块只管「计划算什么」，不再提供一个会被误用成「体里写了字段」的镜像方法。
 
     // 不指定等级（空串 / 未知值）→ 一个参数都不发
     for spec in ["", "  ", "ultra"] {
         let p = plan(spec, "", "auto", "auto", "https://api.openai.com", "gpt-5");
         assert!(p.is_follow(), "{spec:?} 应回落「跟随上游」");
-        assert!(!p.emits_request_fields());
         assert_eq!(p, {
             let mut want = Plan::follow();
             want.format = Format::Openai;
