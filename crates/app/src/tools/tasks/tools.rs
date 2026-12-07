@@ -161,7 +161,14 @@ pub async fn wait_task(
     // 位置在**登记之后**：取消路径也让 `finish()` 看得到「刚才真有人在等」。提前注销换来的
     // 只是两个出口都不交付（丢结果）——而丢结果比多投一份严重得多。
     if ctx.is_cancelled() {
-        return ExecuteResponse::ok(cancelled_notice(&task));
+        // 同一个出口问题也要在这里解决：本次调用已经登记了 `WaiterGuard`，而
+        // 「取消」与「任务恰好结束」可能同时发生。裸返回一句「等待已中止」的话，
+        // 那份终态会从两个出口一起消失——`finish()` 在锁内看到 `waiters=1` 便跳过注入，
+        // 工具这里又没把它带出来（见 [`settle`] 的文档）。
+        //
+        // 这条窗口只跨一次 `ctx.is_cancelled()` 判断，单测无法确定性造出时序，
+        // 故由结构断言守：`取消分支也必须经settle而不是裸返回取消提示`。
+        return settle(&task, || cancelled_notice(&task));
     }
 
     // 本轮剩余可等待量：以**进程实际启动时刻**（`started_at`）为基准，与看门狗同一时钟。

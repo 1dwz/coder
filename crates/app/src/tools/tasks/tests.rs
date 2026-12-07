@@ -1635,3 +1635,32 @@ fn 后台任务截断提示报真实总量且建议不超上限() {
         f2.note
     );
 }
+
+/// `wait_task` 的**每一条**出口都必须经 [`super::settle`]，包括「进入等待前已取消」那条。
+///
+/// 为什么这是静态判据而不是行为用例：那条窗口只跨一次 `ctx.is_cancelled()` 判断，
+/// 要让任务恰好在这几纳秒里终态，单测没有确定性手段（与 `text::tests::生产路径不得有裸文件写`
+/// 同一条理由）。而漏掉它的后果是**丢结果**：`finish()` 在锁内看到 `waiters=1` 便跳过注入，
+/// 工具这边又只带回一句「等待已中止」——那份终态从此没人交付，也再等不到人来取。
+///
+/// 反向对照：把那条出口改回 `return ExecuteResponse::ok(cancelled_notice(&task));`
+/// → 本用例红（`bad` 非空），已实测。
+#[test]
+fn 取消分支也必须经settle而不是裸返回取消提示() {
+    let src = include_str!("tools.rs");
+    let bad: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("ExecuteResponse::ok(cancelled_notice"))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "取消出口必须走 settle（先重查终态：谁最后离开谁负责交付）：{bad:?}"
+    );
+    // 自检：那条「经 settle 的取消出口」确实存在——否则上一条对着空气成立。
+    assert!(
+        src.lines()
+            .any(|l| l.contains("settle(") && l.contains("cancelled_notice")),
+        "没找到经 settle 的取消出口（判据已失联）"
+    );
+}
