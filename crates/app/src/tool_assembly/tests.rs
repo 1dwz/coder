@@ -2,8 +2,8 @@
 
 use super::*;
 
-fn def(name: &str) -> common::ToolDef {
-    common::ToolDef {
+fn def(name: &str) -> crate::contracts::ToolDef {
+    crate::contracts::ToolDef {
         name: name.into(),
         description: "d".into(),
         parameters: serde_json::json!({"type":"object"}),

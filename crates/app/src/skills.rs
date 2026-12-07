@@ -42,7 +42,7 @@
 
 use std::path::{Path, PathBuf};
 
-use common::ExecuteResponse;
+use crate::contracts::ExecuteResponse;
 use serde::Serialize;
 
 use crate::db::Db;
@@ -308,10 +308,10 @@ fn body(text: &str) -> String {
 /// 内置 `use_skill` 工具的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
 ///
 /// 与 [`tool_def`] 同源：只在 `tool_def` 之上做一次结构转换，不复制字面量。
-pub fn tool_def_def() -> common::ToolDef {
+pub fn tool_def_def() -> crate::contracts::ToolDef {
     // 注意：`tool_def()` 直接返回含 name/description/parameters 的对象，
     // 并未像 `ToolSchema` 那样包一层 `function`。
-    common::ToolDef::from_json(&tool_def())
+    crate::contracts::ToolDef::from_json(&tool_def())
 }
 
 /// 内置 use_skill 工具定义（注册给 LLM）。

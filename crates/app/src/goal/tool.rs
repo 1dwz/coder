@@ -54,9 +54,9 @@ const CREATE_DESCRIPTION: &str = "Create a goal only when explicitly requested b
 const UPDATE_DESCRIPTION: &str = "Update the current goal status. Set to \"complete\" only when the objective is achieved and no required work remains. Set to \"blocked\" only after the same blocking condition has recurred for at least three consecutive goal turns and you cannot make meaningful progress without user input or an external-state change; after a previously blocked goal is resumed, the resumed run starts a fresh blocked audit. Resuming a stopped goal is the user's job — never try to revive it yourself.";
 
 /// 三个工具定义（描述与 schema 逐字来自 Qoder \`cjn\` / \`ljn\` / \`ujn\`）。
-pub fn tool_defs() -> Vec<common::ToolDef> {
+pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
     vec![
-        common::ToolDef {
+        crate::contracts::ToolDef {
             name: GET_GOAL_TOOL_NAME.into(),
             description: GET_DESCRIPTION.into(),
             parameters: json!({
@@ -65,7 +65,7 @@ pub fn tool_defs() -> Vec<common::ToolDef> {
                 "additionalProperties": false
             }),
         },
-        common::ToolDef {
+        crate::contracts::ToolDef {
             name: CREATE_GOAL_TOOL_NAME.into(),
             description: CREATE_DESCRIPTION.into(),
             parameters: json!({
@@ -84,7 +84,7 @@ pub fn tool_defs() -> Vec<common::ToolDef> {
                 "additionalProperties": false
             }),
         },
-        common::ToolDef {
+        crate::contracts::ToolDef {
             name: UPDATE_GOAL_TOOL_NAME.into(),
             description: UPDATE_DESCRIPTION.into(),
             parameters: json!({

@@ -4,7 +4,7 @@
 use crate::encoding;
 
 use super::fs::resolve_path;
-use common::{ExecuteResponse, ToolDef};
+use crate::contracts::{ExecuteResponse, ToolDef};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 

@@ -119,7 +119,7 @@ async fn unknown_tool_errors() {
 #[tokio::test]
 async fn 动态注册工具可分发且注销后报未知() {
     let t = BuiltinTools::new();
-    let def = common::ToolDef {
+    let def = crate::contracts::ToolDef {
         name: "probe_dyn".into(),
         description: "注册表验收探针".into(),
         parameters: crate::tool_schema::params_object(&[]),
@@ -499,7 +499,7 @@ fn 结果JSON里的超预算结果会落盘() {
         "样本必须超预算（实际 {}）",
         body.len()
     );
-    let resp = common::ExecuteResponse::ok(body.clone());
+    let resp = crate::contracts::ExecuteResponse::ok(body.clone());
     let r = results_to_json(resp, "mcp__probe__big");
 
     let stored = r["stored"].as_str().unwrap_or_default();

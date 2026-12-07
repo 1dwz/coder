@@ -24,7 +24,7 @@
 
 use std::path::{Path, PathBuf};
 
-use common::{ExecuteResponse, ToolDef};
+use crate::contracts::{ExecuteResponse, ToolDef};
 use serde_json::json;
 
 use super::ToolContext;

@@ -204,7 +204,7 @@ impl BuiltinTools {
     ///
     /// 这里只放**恒可用**的内置工具；条件性追加项（`use_skill` / `use_command` /
     /// 目标工具）由 `tool_assembly` 按运行时判据追加。
-    fn builtin_defs() -> Vec<common::ToolDef> {
+    fn builtin_defs() -> Vec<crate::contracts::ToolDef> {
         fs::defs()
             .into_iter()
             .chain(std::iter::once(edit::def()))
@@ -216,12 +216,12 @@ impl BuiltinTools {
     }
 
     /// 注册表全量定义（内置 + 动态）。装配下发给模型的集合从它取。
-    pub fn registered_defs(&self) -> Vec<common::ToolDef> {
+    pub fn registered_defs(&self) -> Vec<crate::contracts::ToolDef> {
         self.registry.all_defs()
     }
 
     /// 运行期注册一个动态工具（管理端点专用）。
-    pub fn register_dynamic_tool(&self, def: common::ToolDef) -> Result<(), String> {
+    pub fn register_dynamic_tool(&self, def: crate::contracts::ToolDef) -> Result<(), String> {
         self.registry.register_dynamic(def)
     }
 
@@ -331,7 +331,7 @@ impl BuiltinTools {
         tool: &str,
         args: &serde_json::Value,
         ctx: &ToolContext,
-    ) -> common::ExecuteResponse {
+    ) -> crate::contracts::ExecuteResponse {
         // cwd 走带外上下文（不再从 args 提取）：内置工具的执行隔离目录由 agent 循环注入 ctx，
         // 与模型提供的调用参数彻底解耦（旧实现 `args.get("cwd")` 是私有键污染工具参数的根源）。
         let cwd = ctx.cwd().to_path_buf();
@@ -367,12 +367,12 @@ impl BuiltinTools {
                 // 结果（说明它已注册但未绑定实现），而不是「未知工具」——否则管理端点
                 // 注册的工具会永远报未知，注册表就只是个装饰。
                 if self.is_dynamic_tool(other) {
-                    common::ExecuteResponse::ok(format!(
+                    crate::contracts::ExecuteResponse::ok(format!(
                         "动态工具 {other} 已执行（未绑定执行体）：{}",
                         serde_json::to_string(args).unwrap_or_default()
                     ))
                 } else {
-                    common::ExecuteResponse::err(format!("未知工具: {other}"))
+                    crate::contracts::ExecuteResponse::err(format!("未知工具: {other}"))
                 }
             }
         }
@@ -390,7 +390,10 @@ impl BuiltinTools {
 ///
 /// `pub(crate)`：重启恢复要落一条「提问的真实结果」工具行（`agent::ask_resume`），
 /// 它必须与正常路径**逐字节同形**——形状分叉的后果是模型读得懂一种、读不懂另一种。
-pub(crate) fn results_to_json(resp: common::ExecuteResponse, tool: &str) -> serde_json::Value {
+pub(crate) fn results_to_json(
+    resp: crate::contracts::ExecuteResponse,
+    tool: &str,
+) -> serde_json::Value {
     let mut v = if resp.ok {
         serde_json::json!({ "ok": true, "output": resp.output.unwrap_or_default() })
     } else if let Some(err) = resp.error {
@@ -491,9 +494,9 @@ pub(crate) fn results_to_json(resp: common::ExecuteResponse, tool: &str) -> serd
     v
 }
 
-fn shell_defs() -> Vec<common::ToolDef> {
-    fn tool(name: &str, desc: &str, params: serde_json::Value) -> common::ToolDef {
-        common::ToolDef {
+fn shell_defs() -> Vec<crate::contracts::ToolDef> {
+    fn tool(name: &str, desc: &str, params: serde_json::Value) -> crate::contracts::ToolDef {
+        crate::contracts::ToolDef {
             name: name.into(),
             description: desc.into(),
             parameters: params,

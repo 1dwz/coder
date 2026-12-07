@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/common",
     "crates/app",
     # 独立小工具：Markdown 表格 → CSV（`mdtable`，不被 app 依赖，不进 coder.exe）
     "crates/mdtable",

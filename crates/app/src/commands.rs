@@ -45,7 +45,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use common::ExecuteResponse;
+use crate::contracts::ExecuteResponse;
 use serde::Serialize;
 
 /// 项目级命令目录（相对工作区根）。
@@ -259,8 +259,8 @@ pub fn resolve(cwd: &str, name: &str) -> Option<Command> {
 }
 
 /// 内置 `use_command` 工具的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
-pub fn tool_def_def() -> common::ToolDef {
-    common::ToolDef::from_json(&tool_def())
+pub fn tool_def_def() -> crate::contracts::ToolDef {
+    crate::contracts::ToolDef::from_json(&tool_def())
 }
 
 /// `use_command` 工具定义（注册给 LLM）。

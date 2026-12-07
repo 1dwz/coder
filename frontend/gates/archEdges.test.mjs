@@ -12,7 +12,7 @@
 // - **已知架构债**：`tool_catalog` 反向依赖 `agent` / `skills` / `commands` / `finish` / `todo`
 //   （它是「内置工具目录」，天然要认识每个工具）。这是登记在案的例外，
 //   不是漏网；新增**别的**反向边必须红。
-// - **契约层零出边**：`event` 与 `http_respond` 是跨层契约，只能依赖外部 crate
+// - **契约层零出边**：`event`、`http_respond` 与 `contracts` 是跨层契约，只能依赖外部 crate
 //   （`serde` / `axum`）。它们一长出业务依赖，就会把本来解开的环重新接上。
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -132,9 +132,19 @@ function buildGraph() {
 // 「基础层不得依赖领域/编排/接口层」报 `db -> routes`；② 给 `event.rs` 加 `use crate::db;` →
 // 「契约层不得依赖任何业务模块」报 `event -> db`；③ 给 `tool_catalog.rs` 加 `use crate::autopilot;`
 // → 「反向边只允许登记在案」报 `tool_catalog -> autopilot`。三处都点名且只红对应那条。
+//
+// 反向对照（2026-12，`contracts` 加入契约层那次，两处）：④ 给 `contracts.rs` 追加
+// `let _ = crate::db::paths_probe_marker();` → 「契约层」报 `contracts -> db`（还原转绿）；
+// ⑤ 把下面 `contractTargets` 那一条过滤去掉 → `tools -> contracts` 与
+// `tool_catalog -> contracts` 被当成未登记的反向债报红（还原转绿）。
 
-/** 契约层：不得依赖任何业务模块（`event` 只依赖 serde，`http_respond` 只依赖 axum）。 */
-const CONTRACT_MODULES = ['event', 'http_respond']
+/** 契约层：不得依赖任何业务模块（`event` 只依赖 serde，`http_respond` 只依赖 axum，
+ *  `contracts` 只依赖 serde）。
+ *
+ *  `contracts` 2026-12 从已删除的 `crates/common` 并进来（ToolDef / ExecuteResponse / ImagePart），
+ *  从第一天起就是零业务依赖：它被工具层、目录层、插件、MCP 从四面八方引用，
+ *  一旦它自己反向依赖其中任何一个，那一圈就成了环。 */
+const CONTRACT_MODULES = ['event', 'http_respond', 'contracts']
 
 /**
  * 基础层：可以互相依赖，但**不得**依赖领域/编排/接口层。
@@ -217,7 +227,7 @@ t('自检：扫到了足量模块与依赖边（路径写错会让所有规则�
   assert.ok(edges >= 100, `只扫到 ${edges} 条依赖边——剥注释/切分逻辑可能失配`)
 })
 
-t('契约层（event / http_respond）不得依赖任何业务模块', () => {
+t('契约层（event / http_respond / contracts）不得依赖任何业务模块', () => {
   const bad = []
   for (const m of CONTRACT_MODULES) {
     const deps = graph.get(m)
@@ -274,8 +284,17 @@ t('反向边只允许登记在案的那几条（新增反向边必须红）', ()
   const known = new Set([...KNOWN_REVERSE_EDGES.keys()].filter((e) => e.startsWith('tools')))
   const unregistered = [...new Set(normalized)].filter((e) => !known.has(e))
   // 只报「指向业务模块」的新边；指向 text/tempfiles 这类工具族内部的边已在登记表里。
+  //
+  // **契约层不是反向边**（2026-12）：任何层都可以用 `ToolDef` / `ExecuteResponse` /
+  // 事件类型 / 响应助手，那是自上而下的合法方向。把它们登进 KNOWN_REVERSE_EDGES
+  // 会把「合法方向」写成「待还的债」，后人会当真去还。
+  const contractTargets = new Set(CONTRACT_MODULES)
   const suspicious = unregistered.filter(
-    (e) => !KNOWN_REVERSE_EDGES.has(e) && !e.startsWith('tools -> text') && !e.startsWith('tools -> tempfiles'),
+    (e) =>
+      !KNOWN_REVERSE_EDGES.has(e) &&
+      !e.startsWith('tools -> text') &&
+      !e.startsWith('tools -> tempfiles') &&
+      !contractTargets.has(e.split(' -> ')[1]),
   )
   assert.ok(
     registered.size >= 20,

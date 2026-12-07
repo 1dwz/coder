@@ -15,7 +15,7 @@ pub const MAX_CONTENT_BYTES: usize = 200;
 /// 合法状态（顺序即生命周期：pending → in_progress → completed / cancelled）。
 pub const STATUSES: &[&str] = &["pending", "in_progress", "completed", "cancelled"];
 
-pub fn tool_def() -> common::ToolDef {
+pub fn tool_def() -> crate::contracts::ToolDef {
     use crate::tool_schema::{array, enum_str, object, params_object, string};
     // 条数与字节上限写进参数说明时**必须引用常量**，不写死数字：
     // 另一个「50」「200」在一处改了、另一处没改，模型就会按旧上限规划而被打回。
@@ -23,7 +23,7 @@ pub fn tool_def() -> common::ToolDef {
     let content_hint = format!(
         "这一项要做的事，一句话（去空白后非空、≤{MAX_CONTENT_BYTES} 字节）。不要写整段说明。"
     );
-    common::ToolDef {
+    crate::contracts::ToolDef {
         name: TOOL_NAME.into(),
         description:
             "维护本任务的待办清单（覆盖式）。\
@@ -72,7 +72,7 @@ pub fn tool_def() -> common::ToolDef {
     }
 }
 
-pub fn tool_def_def() -> common::ToolDef {
+pub fn tool_def_def() -> crate::contracts::ToolDef {
     tool_def()
 }
 

@@ -16,7 +16,7 @@ impl McpManager {
     /// **按 `cwd` 过滤**：只取该会话视角下可见的条目（全局层 + 本工作区的项目层）。
     /// 不过滤就等于把**别的工程**的项目级工具下发给模型：模型会去调一个当前工作区里
     /// 根本不该存在的工具，而调用真能成功——错得更隐蔽。
-    pub async fn tool_defs(&self, cwd: &str) -> Vec<common::ToolDef> {
+    pub async fn tool_defs(&self, cwd: &str) -> Vec<crate::contracts::ToolDef> {
         let guard = self.servers.read().await;
         Self::visible(&guard, cwd)
             .into_iter()

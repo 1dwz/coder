@@ -47,7 +47,7 @@ fmt / clippy / `cargo test -p app --lib` / `cargo test -p mdtable` / `npm run ty
 ## 目录结构
 
 ```text
-Cargo.toml / Cargo.lock        workspace = crates/common + crates/app
+Cargo.toml / Cargo.lock        workspace = crates/app + crates/mdtable
 build.ps1 check.ps1            构建部署 / 静态门禁（见上文用法）
 gates.ps1                      门禁步骤表与判据的**唯一实现**（上面两个脚本都 dot-source 它）
 tools/audit-branch-check.ps1   供应链扫描五分支判据的自检（七条真实输出，含事故原样）
@@ -61,7 +61,6 @@ tools/llm-mock/                内置 LLM 测试套件二进制（OpenAI/DeepSee
 AGENTS.md                      工作区级硬约束，每轮无条件生效
 assets/app-icon.ico            前端桌面壳（Pake）图标
 
-crates/common/                 跨 crate 共享类型：ToolDef、ExecuteResponse、ImagePart
 crates/mdtable/                独立小工具 `mdtable`：Markdown（GFM）表格 → CSV（CLI，不被 app 依赖）
 
 crates/app/src/

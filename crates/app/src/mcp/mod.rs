@@ -201,7 +201,7 @@ pub enum McpStatus {
     /// 已连接：持有保活句柄（Drop 即断开）与工具定义
     Connected {
         running: Arc<RunningService<rmcp::RoleClient, ClientConfig>>,
-        tools: Vec<common::ToolDef>,
+        tools: Vec<crate::contracts::ToolDef>,
     },
     /// 连接失败（记录原因与**失败种类**；后续任务会重试）
     Failed {

@@ -102,7 +102,7 @@ pub(in crate::mcp) async fn connect_server(
 ) -> Result<
     (
         RunningService<rmcp::RoleClient, ClientConfig>,
-        Vec<common::ToolDef>,
+        Vec<crate::contracts::ToolDef>,
     ),
     String,
 > {
@@ -139,7 +139,7 @@ pub(in crate::mcp) async fn connect_server(
         .map_err(|d| format!("list_all_tools 超时（>{}s）", d.as_secs()))?
         .map_err(|e| format!("list_all_tools 失败: {e}"))?;
 
-    let defs: Vec<common::ToolDef> = tools
+    let defs: Vec<crate::contracts::ToolDef> = tools
         .into_iter()
         .map(|t| {
             let tool_name = t.name.to_string();
@@ -150,7 +150,7 @@ pub(in crate::mcp) async fn connect_server(
             } else {
                 format!("[MCP {name}] {desc}")
             };
-            common::ToolDef {
+            crate::contracts::ToolDef {
                 name: full,
                 description: desc_owned,
                 parameters: t.schema_as_json_value(),
@@ -198,7 +198,7 @@ pub(in crate::mcp) fn result_to_json(
 ) -> serde_json::Value {
     let is_error = r.is_error.unwrap_or(false);
     let mut texts = Vec::new();
-    let mut images: Vec<common::ImagePart> = Vec::new();
+    let mut images: Vec<crate::contracts::ImagePart> = Vec::new();
     for block in &r.content {
         match block {
             ContentBlock::Text(t) => texts.push(t.text.clone()),
@@ -206,7 +206,7 @@ pub(in crate::mcp) fn result_to_json(
                 // 错误结果不携带图片：与 `read_file` 同口径（报错时不塞视觉输入，
                 // 否则模型会把一张无关图当成「工具的输出」去解读）。
                 if !is_error {
-                    images.push(common::ImagePart {
+                    images.push(crate::contracts::ImagePart {
                         mime: img.mime_type.clone(),
                         data: img.data.clone(),
                     });

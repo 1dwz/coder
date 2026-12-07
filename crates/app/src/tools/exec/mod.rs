@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::ExecuteResponse;
+use crate::contracts::ExecuteResponse;
 use tokio::sync::Mutex;
 
 use super::shell::ShellInfo;

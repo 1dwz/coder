@@ -139,7 +139,7 @@ pub enum PluginStatus {
     /// 已连接：持有 manifest 与工具定义
     Connected {
         manifest: Manifest,
-        tools: Vec<common::ToolDef>,
+        tools: Vec<crate::contracts::ToolDef>,
     },
     /// 连接失败（记录原因；后续任务会重试）
     Failed { error: String },

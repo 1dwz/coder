@@ -613,7 +613,7 @@ pub(crate) async fn build_tool_defs(
     state: &AppState,
     cwd: &str,
     session: Option<&str>,
-) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
+) -> (Vec<crate::contracts::ToolDef>, Vec<String>, Vec<String>) {
     let (mut defs, skill_names, command_names) = assemble_tool_defs(state, cwd, session).await;
     crate::tool_assembly::apply_pipeline(&mut defs, cwd);
     (defs, skill_names, command_names)
@@ -629,7 +629,7 @@ pub(crate) async fn assemble_tool_defs(
     state: &AppState,
     cwd: &str,
     session: Option<&str>,
-) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
+) -> (Vec<crate::contracts::ToolDef>, Vec<String>, Vec<String>) {
     // 技能作用域：工作区 `.coder/skills` + 全局（`skills_dir` 可覆盖全局那一层）。
     // 会话只作为解析入参透传（同名优先级不变）。
     let scope = crate::skills::resolve_scope(&state.db, cwd, session);

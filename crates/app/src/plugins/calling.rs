@@ -7,7 +7,7 @@ use crate::plugins::{
 
 impl PluginManager {
     /// 全部已连接插件的工具定义（注入 agent 循环 schemas）。
-    pub async fn tool_defs(&self) -> Vec<common::ToolDef> {
+    pub async fn tool_defs(&self) -> Vec<crate::contracts::ToolDef> {
         let guard = self.plugins.read().await;
         guard
             .iter()

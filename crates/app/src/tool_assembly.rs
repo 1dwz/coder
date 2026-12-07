@@ -21,7 +21,7 @@ use crate::pipeline::Pipeline;
 ///
 /// 对模型而言被剔除的工具**完全不可见**：下发一个只会报错的工具，等于诱使模型反复试错、
 /// 白烧轮次与上下文。执行期由同一个 `Pipeline` 再拒一次，兜住模型幻觉出的同名调用。
-pub fn apply_pipeline(defs: &mut Vec<common::ToolDef>, cwd: &str) {
+pub fn apply_pipeline(defs: &mut Vec<crate::contracts::ToolDef>, cwd: &str) {
     let pipeline = Pipeline::new(cwd);
     let before = defs.len();
     defs.retain(|d| pipeline.check(&d.name, &d.name).allowed());
@@ -44,11 +44,11 @@ pub fn apply_pipeline(defs: &mut Vec<common::ToolDef>, cwd: &str) {
 /// - `todo_write`：恒追加，负责结构化任务计划。
 /// - `finish_task`：恒追加，模型必须显式调用才能结束任务。
 pub fn append_conditional_defs(
-    defs: &mut Vec<common::ToolDef>,
+    defs: &mut Vec<crate::contracts::ToolDef>,
     skills: &[String],
     commands: &[String],
 ) {
-    let has = |defs: &Vec<common::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
+    let has = |defs: &Vec<crate::contracts::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
     // 追加项也可能已被前面的 defs 占用（某 MCP server 或插件恰好注册了同名工具），
     // 此处先去重避免下发两份同定义（上游会以 400 拒收）。
     if !skills.is_empty() && !has(defs, "use_skill") {
@@ -72,11 +72,11 @@ pub fn append_conditional_defs(
 /// 只有「真正下发工具」的路径才需要问开关，其余调用点一字不改。
 /// 开关关闭时三个工具**完全不可见**——下发一个注定报「目标功能已关闭」的工具，
 /// 只会诱使模型反复试一个不可能成功的调用。
-pub fn append_goal_defs(defs: &mut Vec<common::ToolDef>, enabled: bool) {
+pub fn append_goal_defs(defs: &mut Vec<crate::contracts::ToolDef>, enabled: bool) {
     if !enabled {
         return;
     }
-    let has = |defs: &Vec<common::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
+    let has = |defs: &Vec<crate::contracts::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
     for d in crate::goal::tool::tool_defs() {
         if !has(defs, &d.name) {
             defs.push(d);
@@ -90,11 +90,11 @@ pub fn append_goal_defs(defs: &mut Vec<common::ToolDef>, enabled: bool) {
 /// 与 [`append_goal_defs`] 同一取向：不下发一个注定被拒的工具。区别只在判据来源：
 /// 目标的开关是用户设置，这里由会话归属（`sessions.parent_session_id`）决定，
 /// 调用方用 [`crate::subagent::can_dispatch`] 算出布尔值。
-pub fn append_subagent_defs(defs: &mut Vec<common::ToolDef>, allowed: bool) {
+pub fn append_subagent_defs(defs: &mut Vec<crate::contracts::ToolDef>, allowed: bool) {
     if !allowed {
         return;
     }
-    let has = |defs: &Vec<common::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
+    let has = |defs: &Vec<crate::contracts::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
     for d in crate::subagent::tool_defs() {
         if !has(defs, &d.name) {
             defs.push(d);

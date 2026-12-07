@@ -35,7 +35,6 @@ dependencies = [
  "base64 0.22.1",
  "chardetng",
  "chrono",
- "common",
  "encoding_rs",
  "futures-util",
  "get_if_addrs",
@@ -471,14 +470,6 @@ checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "common"
-version = "1.0.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

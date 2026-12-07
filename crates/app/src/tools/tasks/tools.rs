@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::ExecuteResponse;
+use crate::contracts::ExecuteResponse;
 
 use super::exec::{ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT};
 use super::view::{fit_side, fmt_task};

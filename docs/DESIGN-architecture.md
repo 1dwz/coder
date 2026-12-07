@@ -64,6 +64,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
+| 跨层契约（底层） | `contracts.rs`、`event.rs`、`http_respond.rs` | 只被依赖、不依赖业务：`contracts.rs` 是工具定义与执行结果的形状（`ToolDef` / `ExecuteResponse` / `ImagePart`，2026-12 从已删除的 `crates/common` 并入），`event.rs` 是 run 事件契约的唯一来源，`http_respond.rs` 收口响应形状与抽取器错误 | 不得长出任何业务依赖（`archEdges` 的契约层判据守这条：`contracts -> db` 会直接报红） |
 
 **判据**：如果一段逻辑同时需要 HTTP 类型和 agent 类型，那它多半放错了——本仓
 用 DTO 与事件契约把两侧隔开（`event.rs` 是唯一的事件契约来源）。

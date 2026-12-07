@@ -201,7 +201,7 @@ mod tests {
         // 这里补一个**外部**工具（`mcp__x__y`）模拟真实会话——不能用 `read_file`
         // 之类的 fs 工具：它们按设计不在这张容错表里（由 `normalize_fs_tool_name` 负责），
         // 混进来会让本用例断言到别的东西上。
-        defs.push(common::ToolDef {
+        defs.push(crate::contracts::ToolDef {
             name: "mcp__probe__noop".into(),
             description: String::new(),
             parameters: serde_json::json!({}),

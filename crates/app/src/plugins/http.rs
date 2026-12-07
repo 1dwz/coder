@@ -87,7 +87,7 @@ fn build_invoke_body(
 pub(in crate::plugins) async fn connect_plugin(
     http: &reqwest::Client,
     cfg: &PluginConfig,
-) -> Result<(Manifest, Vec<common::ToolDef>), String> {
+) -> Result<(Manifest, Vec<crate::contracts::ToolDef>), String> {
     if cfg.url.trim().is_empty() {
         return Err("url 为空".into());
     }
@@ -117,7 +117,7 @@ pub(in crate::plugins) async fn connect_plugin(
     if manifest.tools.is_empty() {
         tracing::warn!(plugin = %cfg.name, "插件 manifest 工具清单为空");
     }
-    let mut defs: Vec<common::ToolDef> = Vec::with_capacity(manifest.tools.len());
+    let mut defs: Vec<crate::contracts::ToolDef> = Vec::with_capacity(manifest.tools.len());
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for t in &manifest.tools {
         let tool_name = t.name.trim();
@@ -148,7 +148,7 @@ pub(in crate::plugins) async fn connect_plugin(
         } else {
             format!("[插件 {}] {}", cfg.name, t.description.trim())
         };
-        defs.push(common::ToolDef {
+        defs.push(crate::contracts::ToolDef {
             name: full_tool_name(&cfg.name, tool_name),
             description: desc,
             parameters: t.parameters.clone(),

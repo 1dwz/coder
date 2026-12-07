@@ -93,11 +93,11 @@ pub const HEAL_BATCH: usize = 8;
 // ---------------------------------------------------------------- 工具定义
 
 /// 两个子代理工具的定义（由 `tool_assembly::append_subagent_defs` 条件性追加）。
-pub fn tool_defs() -> Vec<common::ToolDef> {
+pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
     use crate::tool_schema::{params_object, string};
     let max_chars = MAX_TASK_BYTES;
     vec![
-        common::ToolDef {
+        crate::contracts::ToolDef {
             name: DISPATCH_TOOL.into(),
             description: format!(
                 "把一个**自包含**的任务派给子代理，它在一个独立会话里自己跑（有完整的工具与\
@@ -129,7 +129,7 @@ pub fn tool_defs() -> Vec<common::ToolDef> {
                 ),
             ]),
         },
-        common::ToolDef {
+        crate::contracts::ToolDef {
             name: WAIT_TOOL.into(),
             description: format!(
                 "等一个已派发的子代理跑完，拿回它的结论。\

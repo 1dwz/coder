@@ -158,15 +158,16 @@ const CRATE_FILES = walkAll('crates')
 /**
  * 工作区里的**兄弟 crate**：一级模块名 → 它的 `src` 目录。
  *
- * 为什么需要（2026-11-19 实测）：`EmbeddedDocs` 住在 `crates/common`，而扫描面只有
+ * 为什么需要（2026-11-19 实测）：`EmbeddedDocs` 当年住在已删的 `crates/common`，而扫描面只有
  * `crates/app/src`，于是在记忆里写 `common::EmbeddedDocs` 会被判成「模块不存在」——
  * 这与 2026-10-27 那次「新树没算进语料」是**同一种失效**：不是判据收紧，是扫描面
  * 落后于目录布局。
  *
- * 只登记本仓真实的 crate。新增一个 crate 就要往这里加一行（有意的摩擦：否则文档里
- * 提到它时门禁会误报）。
+ * 2026-12 起已删的 `crates/common` 已并入 `crates/app/src/contracts.rs`（那个 crate 只剩三个类型、
+ * 唯一消费者是 app），所以这里只剩 `mdtable`。**不等于机制作废**：`mdtable` 仍是真 crate，
+ * 文档里写 `mdtable::…` 必须能找到。新增一个 crate 就要往这里加一行。
  */
-const SIBLING_CRATES = { common: 'crates/common/src', mdtable: 'crates/mdtable/src' }
+const SIBLING_CRATES = { mdtable: 'crates/mdtable/src' }
 
 /** 源码语料：代码符号必须在这几处之一找得到。 */
 const CODE_SRC = [

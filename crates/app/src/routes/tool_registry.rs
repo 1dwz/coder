@@ -43,7 +43,7 @@ pub(super) async fn add_tool(
     if parameters.get("type").and_then(|t| t.as_str()) != Some("object") {
         return bad_request("parameters 必须是 type=object 的 JSON Schema");
     }
-    let def = common::ToolDef {
+    let def = crate::contracts::ToolDef {
         name: name.clone(),
         description: req.description,
         parameters,

@@ -12,7 +12,7 @@
 
 use std::sync::Mutex;
 
-use common::ToolDef;
+use crate::contracts::ToolDef;
 
 /// MCP 工具的保留前缀（`mcp__server__tool`）。
 pub const RESERVED_MCP_PREFIX: &str = "mcp__";

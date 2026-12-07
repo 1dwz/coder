@@ -180,7 +180,7 @@ const WRITING_RULES: &str = "写作规则：\n\
 /// 名字带 `_def` 是本仓的既有约定（`todo::tool_def_def` / `commands::tool_def_def` …，
 /// `tool_assembly` / `routes/catalog` / `protocol_tools` 三处按同一张表装配）；
 /// 这里曾同时有 `tool_def()` 与 `tool_def_def()` 两个等价入口，纯历史遗留。
-pub fn tool_def_def() -> common::ToolDef {
+pub fn tool_def_def() -> crate::contracts::ToolDef {
     use crate::tool_schema::{enum_str, params_object};
     let description = [
         PURPOSE,
@@ -190,7 +190,7 @@ pub fn tool_def_def() -> common::ToolDef {
         WRITING_RULES,
     ]
     .join("\n\n");
-    common::ToolDef {
+    crate::contracts::ToolDef {
         name: TOOL_NAME.into(),
         description,
         parameters: params_object(&[

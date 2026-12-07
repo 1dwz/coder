@@ -39,8 +39,8 @@ pub fn mcp_reconnect_tool_def() -> ToolSchema {
 /// `mcp_reconnect` 的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
 ///
 /// 同一份定义只写一次——委托 [`mcp_reconnect_tool_def`]，不复制 schema 字面量。
-pub fn mcp_reconnect_tool_def_def() -> common::ToolDef {
-    common::ToolDef::from_json(&mcp_reconnect_tool_def().function)
+pub fn mcp_reconnect_tool_def_def() -> crate::contracts::ToolDef {
+    crate::contracts::ToolDef::from_json(&mcp_reconnect_tool_def().function)
 }
 
 #[cfg(test)]

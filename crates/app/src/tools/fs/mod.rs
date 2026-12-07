@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use common::{ExecuteResponse, ToolDef};
+use crate::contracts::{ExecuteResponse, ToolDef};
 use serde_json::json;
 
 use super::ToolContext;
@@ -227,7 +227,7 @@ pub fn read_image_file(full: &Path, vision: bool) -> ExecuteResponse {
         mime,
         bytes.len()
     ));
-    resp.images = vec![common::ImagePart {
+    resp.images = vec![crate::contracts::ImagePart {
         mime: mime.to_string(),
         data,
     }];

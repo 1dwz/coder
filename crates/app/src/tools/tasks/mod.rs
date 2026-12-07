@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use common::ExecuteResponse;
+use crate::contracts::ExecuteResponse;
 
 // 工具入口已切到 `tools` 子模块；本文件仍用 `exec`（`launch` 起进程 / 杀进程树）、
 // `ShellInfo`（启动探测）与渲染层的 `fmt_task`（`settle` 的终态回执）。

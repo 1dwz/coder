@@ -92,7 +92,7 @@ impl ToolSchemaCache {
     /// 收集（内置+MCP+插件）→ 追加条件项 → 去重 → 缓存。
     pub fn get_or_build(
         &self,
-        mut defs: Vec<common::ToolDef>,
+        mut defs: Vec<crate::contracts::ToolDef>,
         skills: &[String],
         commands: &[String],
     ) -> Arc<Vec<ToolSchema>> {

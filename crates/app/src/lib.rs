@@ -18,6 +18,11 @@ mod clock;
 /// 命令机制：人机双入口的流程指引（全局 + 项目级两层层叠；宿主不内置任何命令）。
 mod commands;
 mod context;
+/// 内置工具定义与执行结果（`ToolDef` / `ExecuteResponse` / `ImagePart`）。
+///
+/// 2026-12 从已删除的 `crates/common` 并回来：那个 crate 只剩这三个类型、唯一消费者是本 crate，
+/// 「独立的公开契约」只是错觉。理由与再拆条件写在该模块的文档里。
+mod contracts;
 mod db;
 /// 文件读取的编码探测与转换（UTF-8 / BOM / GBK 等）：纯函数，按内容猜不按扩展名猜。
 mod encoding;

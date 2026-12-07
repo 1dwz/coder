@@ -278,7 +278,7 @@ common 已经是「共享、零业务依赖」的位置，再加一个 crate 只
 | `rules::render_for_prompt` | 介绍行仍在（P3 未做，见 §8.1） | 改它会同时动 `<rules>` 与 `<index>` 的归属 |
 | `memory::render_for_prompt` | 不动（已是索引形态） | 已达标 |
 | `routes/prompt.rs` | 响应里带 `index_files` 字段，便于设置页预览 | 预览与运行同源 |
-| `crates/common/Cargo.toml` | 新增 `rust-embed` 依赖 | 只多一个轻依赖，不拉任何代码 |
+| `crates/common` 的 `Cargo.toml`（该 crate 已删除） | 新增 `rust-embed` 依赖 | 只多一个轻依赖，不拉任何代码 |
 | `internal_docs` | 内嵌资源 → 启动整份覆盖 `coder-*` → 读清单渲染 `<index>` | 释放与索引同源 |
 
 **首轮上下文（原 `ContextBuilder`）的归属（已定：方案 A′）**：它本来把「可用技能 / lazy MCP /

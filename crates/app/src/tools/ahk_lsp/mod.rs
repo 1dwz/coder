@@ -33,7 +33,7 @@ pub mod client;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use common::{ExecuteResponse, ToolDef};
+use crate::contracts::{ExecuteResponse, ToolDef};
 use serde_json::{json, Value};
 
 use super::ToolContext;

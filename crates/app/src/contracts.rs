@@ -1,9 +1,29 @@
-//! coder 共享类型：内置工具定义与执行结果。
+//! 内置工具定义与执行结果：`app` 内部的**共享类型**。
 //!
-//! **不再内嵌规则文档**：宿主自带规则层已于 2026-12 整层删除（内容并入内置身份正文
-//! 与规则段里的机制说明），所以本 crate 不再依赖 `rust-embed`，也没有 `build.rs`。
+//! # 为什么它住这里而不是一个独立 crate
+//!
+//! 这三个类型曾经住在 `crates/common`——一个 110 行、**唯一消费者是 `app`** 的 workspace 成员
+//! （`mdtable` 不依赖它）。2026-12 审查后并入这里，理由：
+//!
+//! 1. 唯一的另一个消费者早已搬走。那个 crate 原本还负责 rust-embed 内嵌规则文档，宿主规则层
+//!    2026-12 整层删除后，它只剩这三个类型。
+//! 2. **一个 crate 一个消费者 = 把 app 的内部契约抬成工作区公开契约**，而编译边界没有变化
+//!    （`app` 仍是那个唯一的巨大编译单元）。收益为零，代价是「修改要先看它算不算公开契约」。
+//! 3. 本仓规则：新增 trait / 模块至少要有两个**今天的**调用点。「将来可能有第二个消费者」
+//!    不成立为理由——那是为想象中的改动买单。
+//!
+//! 要它重新变独立，前提是**真的出现了第二个消费者**（比如把工具层拆成独立 crate）。
+//! 那时再拆，且要在同一次改动里把 `archEdges` 的依赖方向一起画进去。
+//!
+//! # 它与 `llm::ImagePart` 的关系
+//!
+//! [`ImagePart`] 与 [`crate::llm::ImagePart`] 结构一致，**故意各留一份**：`ToolDef` /
+//! `ExecuteResponse` 属于工具层的线上契约（序列化形状被插件 / MCP 复用），而 `llm::ImagePart`
+//! 属于上游消息格式。让其中一方依赖另一方会把「工具层」与「模型层」的边界抹掉，
+//! 而那两者的演进节奏不同（上游协议改字段与插件协议改字段是两件事）。
 
 use serde::{Deserialize, Serialize};
+
 /// 单个工具的定义
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDef {
@@ -57,7 +77,6 @@ pub struct ExecuteResponse {
 }
 
 /// 随工具结果携带的图片（base64 + MIME，不含 data URL 前缀）。
-/// 与 `crates/app` 的 `llm::ImagePart` 结构一致，独立定义以避免 common 依赖 app。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImagePart {
     pub mime: String,

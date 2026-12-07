@@ -792,8 +792,8 @@ pub(crate) fn tool_def() -> ToolSchema {
 }
 
 /// `ToolDef` 形态（供工具装配与开关清单统一处理）。
-pub(crate) fn tool_def_def() -> common::ToolDef {
-    common::ToolDef::from_json(&tool_def().function)
+pub(crate) fn tool_def_def() -> crate::contracts::ToolDef {
+    crate::contracts::ToolDef::from_json(&tool_def().function)
 }
 
 /// 把一次已投递的回答渲染成模型看到的正文。
@@ -932,16 +932,16 @@ pub async fn execute(
     handle: Option<&AskHandle>,
     args: &serde_json::Value,
     timeout: Duration,
-) -> common::ExecuteResponse {
+) -> crate::contracts::ExecuteResponse {
     // 只接收「提问通道」这一个能力，不接收整个 `ToolContext`：
     // 后者是工具执行层的类型，ask 若依赖它就会与 `tools` 成环
     // （`tools` 要分发 ask 工具，ask 又要 tools 的上下文类型）。
     let Some(handle) = handle else {
-        return common::ExecuteResponse::err(NO_UI_MESSAGE);
+        return crate::contracts::ExecuteResponse::err(NO_UI_MESSAGE);
     };
     let questions = match parse_questions(args) {
         Ok(q) => Arc::new(q),
-        Err(e) => return common::ExecuteResponse::err(e.message()),
+        Err(e) => return crate::contracts::ExecuteResponse::err(e.message()),
     };
     wait_for_submission(handle, questions, timeout).await
 }
@@ -960,7 +960,7 @@ pub async fn resume_wait(
     handle: &AskHandle,
     questions: Vec<AskQuestion>,
     timeout: Duration,
-) -> common::ExecuteResponse {
+) -> crate::contracts::ExecuteResponse {
     wait_for_submission(handle, Arc::new(questions), timeout).await
 }
 
@@ -969,14 +969,14 @@ async fn wait_for_submission(
     handle: &AskHandle,
     questions: Arc<Vec<AskQuestion>>,
     timeout: Duration,
-) -> common::ExecuteResponse {
+) -> crate::contracts::ExecuteResponse {
     let mut waiter =
         match handle
             .registry
             .begin(&handle.call_id, &handle.run_id, Arc::clone(&questions))
         {
             Ok(w) => w,
-            Err(e) => return common::ExecuteResponse::err(e.message()),
+            Err(e) => return crate::contracts::ExecuteResponse::err(e.message()),
         };
     tracing::info!(
         run = %handle.run_id,
@@ -999,7 +999,7 @@ async fn wait_for_submission(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "等待用户回答超时，提问作废"
             );
-            return common::ExecuteResponse::err(timeout_message(timeout));
+            return crate::contracts::ExecuteResponse::err(timeout_message(timeout));
         }
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1015,14 +1015,14 @@ async fn wait_for_submission(
                 "用户已作答"
             );
             match text {
-                Ok(t) => common::ExecuteResponse::ok(t),
-                Err(msg) => common::ExecuteResponse::err(msg),
+                Ok(t) => crate::contracts::ExecuteResponse::ok(t),
+                Err(msg) => crate::contracts::ExecuteResponse::err(msg),
             }
         }
         Err(_) => {
             // 发送端被丢弃却没人发信号：只能是宿主缺陷（注册表摘除路径漏了一处）。
             tracing::error!(call_id = %handle.call_id, "提问的等待端被提前丢弃（宿主缺陷）");
-            common::ExecuteResponse::err(
+            crate::contracts::ExecuteResponse::err(
                 "内部错误：提问等待端被提前丢弃（宿主缺陷，请附上任务 id 反馈）",
             )
         }
