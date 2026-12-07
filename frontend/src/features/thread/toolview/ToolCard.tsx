@@ -30,7 +30,7 @@ import { CodeView, DiffView, EntriesView, KvView, MatchesView, TerminalView, Tex
  *    互不相干的卡；贴成分隔线之后，「这一轮做了哪些事」才是一列可扫的记录。
  *    归拢成 stack 由 `Thread.tsx` 负责（`.f-thread__tools`），组件只画自己那一行。
  *
- * 栅格的具体列宽与窄屏回落见 `features.css` 的 `.f-tool__head`；判据在
+ * 栅格的具体列宽与窄屏回落见 `styles/feature/thread.css` 的 `.f-tool__head`；判据在
  * `gates/toolCardLayout.test.mjs`（反向对照：把列宽改回 `auto`、或去掉分隔线即红）。
  */
 /**
@@ -39,7 +39,7 @@ import { CodeView, DiffView, EntriesView, KvView, MatchesView, TerminalView, Tex
  * 为什么写死两格而不是 `view.stats.map`：后者渲染几个格子取决于这一行有几个读数，
  * 于是同一列读数起点随内容跳动（2026-11 操作者报「完全不对称」的机制）。
  * 固定两个格子 + 空串占位，列的位置就与内容无关了。CSS 侧两档宽度由
- * `--f-meter-c1/c2` 钉住，改这里要同步改 `features.css`。
+ * `--f-meter-c1/c2` 钉住，改这里要同步改 `styles/feature/thread.css`。
  */
 const STAT_SLOTS = [0, 1] as const
 
@@ -71,7 +71,7 @@ function resolveState(o: {
  *
  * 两个调用点：单条工具行（`ToolCard`）与只读折叠组（`ReadOnlyRun`）。
  * 为什么必须共用：五列是**定宽栅格**（列宽、省略号、左侧语义条、手机端两行回落全在
- * `features.css` 里按这套 class 写死）。两个组件各拼一份 DOM，就会出现「组头那行
+ * `styles/feature/thread.css` 里按这套 class 写死）。两个组件各拼一份 DOM，就会出现「组头那行
  * 读数竖线比别人偏几像素」——而这类偏差没有任何用例会红，只有截图能看出来。
  *
  * 各格内容由调用方给（`verb` / `target` / `meter` / `state` 都是节点）：本组件负责

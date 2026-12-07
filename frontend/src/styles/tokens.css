@@ -79,7 +79,7 @@
      * 消息语义边界色。
      *
      * `--user-bar` 是**唯一**画「这条是人说的」的形状通道：用户提问与运行中插入都靠它
-     * 画四边框 + 3px 左条（见 `features.css` 的 `.f-msg--user`）。
+     * 画四边框 + 3px 左条（见 `feature/thread.css` 的 `.f-msg--user`）。
      *
      * 取值不是审美结果，是量出来的下限：`gates/contrast.test.mjs` 的 ⑥ 要求它对
      * `--bg` 与 `--panel-2` 都 ≥3:1（WCAG 1.4.11 非文本对比度）。旧值 `#2a2a2a`

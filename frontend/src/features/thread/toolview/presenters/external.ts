@@ -26,7 +26,7 @@ const PLUGIN_PREFIX = 'ex__'
  * 前缀 → 折叠行动词列里的**一族词**。
  *
  * 为什么是族名而不是 server / plugin 名（2026-11 操作者截图：`windows-mcp` 压在目标上）：
- * 动词列是**定宽**的（`features.css` 的 `--f-verb`），它只能装短词；而 server 名是
+ * 动词列是**定宽**的（`styles/feature/thread.css` 的 `--f-verb`），它只能装短词；而 server 名是
  * 开式的（`windows-mcp` 实测墨迹 89px，比格子宽 27px），放进去就会盖住下一列。
  * 族名进定宽列、开式标识符进弹性目标列（`detail: '<server>/'`），两件事分家。
  */

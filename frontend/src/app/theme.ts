@@ -18,7 +18,7 @@ export type ResolvedTheme = 'dark' | 'light' | 'paper'
  *
  * 为什么它归「外观」而不是服务端设置：它只影响本机屏幕上的排版，与后端、与
  * 会话、与跨设备一致性都无关——与主题/字号同类。
- * 应用方式是一个 HTML 属性 + CSS 变量（`features.css` 里 `[data-tool-density]`），
+ * 应用方式是一个 HTML 属性 + CSS 变量（`styles/feature/thread.css` 里 `[data-tool-density]`），
  * 所以即使浏览器不认识这个值，页面也只是回到默认档，不会白屏。
  */
 export type ToolDensity = 'comfortable' | 'compact' | 'loose'
@@ -81,7 +81,7 @@ export function writeToolDensity(d: ToolDensity): void {
   safeSet(DENSITY_KEY, d)
 }
 
-/** 应用工具行密度：只改一个 attribute，样式在 `features.css` 里按它分支。 */
+/** 应用工具行密度：只改一个 attribute，样式在 `styles/feature/thread.css` 里按它分支。 */
 export function applyToolDensity(d: ToolDensity, root: HTMLElement = document.documentElement): void {
   root.dataset.toolDensity = d
 }

@@ -72,7 +72,7 @@ t(`生产代码单文件 ≤ ${MAX_LINES} 行（超长文件让下一次改动�
 
 
 /**
- * 前端生产 **TypeScript 源码**（`.ts` / `.tsx`）同样受「单文件 ≤ MAX_LINES」约束。
+ * 前端生产源码（`.ts` / `.tsx` / `.css`）同样受「单文件 ≤ MAX_LINES」约束。
  *
  * 为什么需要（2026-11-24）：上面的判据只扫 `crates/app/src` 的 `.rs`，而前端
  * `frontend/src` 一个文件都没被约束。实测当时的分布：`Models.tsx` 1075 行、
@@ -82,19 +82,19 @@ t(`生产代码单文件 ≤ ${MAX_LINES} 行（超长文件让下一次改动�
  * 取向与 Rust 侧一致：只数生产代码（排除 `*.test.ts(x)` 与 `*.d.ts`），
  * 上限同 `MAX_LINES`（同一份数值，不另设——两套上限只会让人记错该看哪个）。
  *
- * **射程的真实边界（2026-12 核对）**：只收 `.ts` / `.tsx`。当时说明里写的「前端生产文件
- * 同样不超过」是**夸大的**——`frontend/src` 下的 `.css` 一个都不在 `walkFe` 的过滤里，
- * 于是 `styles/features.css` 涨到上限的 4.77 倍也没有任何提示。CSS 纳入射程是独立的
- * 一件事（要先按关心点切分到受约束的粒度），不在这条说明的口径里；在那之前，这条门禁
- * **不许**被读成「前端所有生产文件都 ≤ 1200 行」。
+ * **CSS 也在这条射程里（2026-12 补）**：此前 `walkFe` 只收 `.ts` / `.tsx`，于是
+ * `styles/features.css` 涨到 **5728 行**（上限的 4.77 倍，全仓最大的生产文件）而门禁一声不响。
+ * 它现在已按关心点切成 `styles/feature/` 下的七片（纯搬家，语义一行未改），
+ * 而这个扩展名就是那次切分的**理由**：不把 `.css` 收进来，切完又会慢慢长回去。
+ * 切分后的顺序不变量由 `narrowLayout.test.mjs` 的 ⑧′ 守（同名 `@layer` 按出现顺序累积）。
  *
  * 已知边界：`.mjs`（`frontend/gates/` 下的门禁自身）不在射程内——那些是判据脚本，
  * 体积由「一个文件守一个关注点」自然约束，且它们的长度本身不增加产品复杂度。
  *
  * 反向对照（2026-11-24 实测）：往 `frontend/src/text/qr.ts` 追加空行至 1201 行 →
- * 红并点名该文件；还原即绿。
+ * 红并点名该文件；还原即绿。CSS 侧同法（2026-12）：往任一分片追加空行到 1201 行 → 红。
  */
-t('前端生产 TS 源码（.ts/.tsx）不超过 MAX_LINES 行', () => {
+t('前端生产源码（.ts/.tsx/.css）不超过 MAX_LINES 行', () => {
   const feRoot = path.join(
     new URL('../../frontend/', import.meta.url).pathname.replace(/^\//, ''),
     '',
@@ -107,7 +107,7 @@ t('前端生产 TS 源码（.ts/.tsx）不超过 MAX_LINES 行', () => {
         if (['node_modules', 'dist'].includes(e.name)) continue
         walkFe(p)
       } else if (
-        /\.(ts|tsx)$/.test(e.name) &&
+        /\.(ts|tsx|css)$/.test(e.name) &&
         !/\.test\.(ts|tsx)$/.test(e.name) &&
         !e.name.endsWith('.d.ts')
       ) {

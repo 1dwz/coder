@@ -1314,7 +1314,7 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
   而是消息显示」「包括任务执行中插入」）：普通提问用 `--user-bar` 灰框，运行中插入用
   `--accent` 蓝框，两者形态相同、只换语义色与角标。模型正文仍只是左侧一条 2px 语义条——
   「谁在说话」靠**形状**区分，不只靠颜色。图片、正文、插入角标都在方框**内部**
-  （实现：`features.css` 的 `.f-msg--user` / `.f-msg--inserted`；结构判据在
+  （实现：`styles/feature/thread.css` 的 `.f-msg--user` / `.f-msg--inserted`；结构判据在
   `frontend/gates/layoutContract.test.mjs` 的 ⑧ / ⑧′ 与
   `features/thread/Thread.boxed.test.tsx`）。
   框边色有硬下限：`--user-bar` 对 `--bg` 与 `--panel-2` 都必须 ≥3:1（WCAG 1.4.11），

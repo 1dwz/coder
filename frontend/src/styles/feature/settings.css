@@ -1,0 +1,1022 @@
+@layer feature {
+/* settings.css — 设置弹窗：外壳、导航、表单基件（输入框 / 开关 / 键值表 / 列表行）。
+ *
+ * 本文件是 features.css 按关心点切出来的一片（2026-12），层与顺序都没变：
+ * 每片自带 `@layer feature { … }`，同名层的规则按**出现顺序**累积，
+ * 所以 main.tsx 里的 import 顺序 = 原文件里这些段的顺序，改顺序会改同权重声明的胜负。
+ * 切分是纯搬家（语义一行未改），判据见 gates/fileSize.test.mjs 与 narrowLayout ⑧。
+ */
+/* ---- 设置（大弹窗） ----
+ *
+ * 形态：**覆盖在会话之上的弹窗**，不是全屏页面（2026-10-29 改）。
+ * 三段式 flex（头 / 滚动的正文 / 常驻的底）——高度固定，正文是唯一滚动区，
+ * 于是切分区时弹窗高度恒定。
+ *
+ * 历史（别再重演）：更早的弹窗版只写 `max-height: 86vh` 而没有 `height`，
+ * 切分区时高度跟着内容跳（实测 1440×900 下从 814 掉到 514，**抖动 300px**）。
+ * 靠「写死高度」压症状是错的，靠**三段式 + 唯一滚动区**才是对的：
+ * 整块 `overflow-y: auto` 会让底部的动作条落到折叠线以下（实测 scrollHeight 1368
+ * vs clientHeight 831，动作条在视口外），而滚动过程中页面上没有任何迹象表明下面还有按钮。
+ */
+.f-set__layout {
+  display: grid;
+  grid-template-columns: var(--set-nav) minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+}
+
+/*
+ * 左栏：搜索 + 导航。自己滚（与正文各滚各的）。
+ *
+ * 背景比正文略沉一档：没这条时左栏与正文是同一块色面，两层之间只有一条 1px 竖线
+ * （深色主题下实测几乎看不见，截图里整个弹窗像一整个色块）。
+ */
+.f-set__side {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border-right: 1px solid var(--line);
+  background: var(--panel);
+  min-width: 0;
+  min-height: 0;
+}
+
+.f-set__search {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.f-set__search-ico {
+  color: var(--text-faint);
+  font-size: var(--fs-115);
+  flex: none;
+}
+
+.f-set__search-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.f-set__search-x {
+  flex: none;
+  color: var(--text-faint);
+  padding: 0 4px;
+}
+
+.f-set__nav {
+  display: grid;
+  align-content: start;
+  gap: 1px;
+  overflow: auto;
+  min-height: 0;
+}
+
+/*
+ * 导航项：`width: 100%` 是**纵向侧栏**里的正确值。
+ * 窄屏把它搬成横向条时必须显式覆盖成 `auto`（见文件末的窄屏段）——否则项宽变成
+ * 「分组宽」并与内容互相决定、**循环放大**（旧树实测导航 scrollWidth 膨胀到 1484px，
+ * 末项被推到屏幕左侧 -269px，回滚也回不来）。
+ *
+ * 选中态不靠颜色单通道：左侧 2px 强调条 + 提亮底色，两者同时出现（低亮屏、
+ * 色弱下至少还能看到那条竖线）。`transparent` 占位让未选中项不位移。
+ */
+.f-set__nav-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+  border-left: 2px solid transparent;
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+  text-align: left;
+  min-width: 0;
+}
+
+.f-set__nav-item:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.f-set__nav-item--active {
+  background: var(--panel-2);
+  border-left-color: var(--accent);
+  color: var(--bright);
+}
+
+/*
+ * 导航图标的字形格。
+ *
+ * `1.2em`（≈13.8px @11.5px）：本机实测这一族符号字形的渲染宽度最大 13px，
+ * 1.1em（12.65px）会让最宽的那个溢出格子、把它右边的标签推偏几像素；
+ * 再宽就没有理由了——窄屏每多 1px × 6 项都可能把末项挤出横向条（见媒体查询）。
+ */
+.f-set__nav-ico {
+  flex: none;
+  width: 1.2em;
+  text-align: center;
+  color: var(--text-faint);
+}
+
+.f-set__nav-item:hover .f-set__nav-ico,
+.f-set__nav-item--active .f-set__nav-ico {
+  color: var(--accent);
+}
+
+/*
+ * 导航项的键盘焦点环单列一档（2px）而不是沿用全局的 1px。
+ * 实测（settingsVisualCheck 的真实 Tab）：弹窗打开后键盘的第一个落点就是导航，
+ * 而 1px 的强调色环在深色侧栏上几乎看不见（对比 .u-input 与 .f-set__range 的 2px）。
+ */
+.f-set__nav-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.f-set__nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/*
+ * 搜索无结果的空态（`f-set__nav-empty`）。
+ *
+ * 三件事都要：说明为什么空（原本文案保留）、给下一步（三个常用入口）、
+ * 且**不能**把左栏撑宽 —— 它是 `grid` 的一行，横排的按钮行必须 `flex-wrap`。
+ */
+.f-set__nav-empty {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-1) 2px;
+  min-width: 0;
+}
+
+.f-set__nav-suggests {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.f-set__nav-suggest {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  min-height: 24px;
+  border: 1px solid var(--line2);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.f-set__nav-suggest:hover {
+  border-color: var(--border-hover);
+  background: var(--hover);
+  color: var(--text);
+}
+
+/*
+ * 右栏：头 + 唯一滚动区。
+ * `min-height: 0` 不可省：grid/flex 子项默认 `min-height: auto` 会被内容撑高，
+ * 于是正文根本不滚、弹窗溢出（旧树同一处教训：内容高 1232px 而视口只有 844）。
+ */
+.f-set__main {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.f-set__head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.f-set__head-text {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+/*
+ * 标题分层（2026-11 实测）：修前 h2 是 13px、h3 是 11.5px、字段标签也是 11.5px，
+ * 三者只差 1.5px —— 一屏下去读不出「我在哪个分区 / 这一块叫什么 / 这个字段叫什么」。
+ * 现在：页面标题 15px > 分区标题 13px > 字段标签 11.5px，逐级递减 1.5px 左右。
+ * 分区标题仍用等宽字（终端的子标题语感），页面标题用回正文字族：等宽字在大字号下
+ * 汉字会显得散（中英混排时字距不匀）。
+ */
+.f-set__head-text h2 {
+  font-size: var(--fs-15);
+  color: var(--bright);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.f-set__head-desc {
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+  margin-top: 3px;
+}
+
+.f-set__head-grow,
+.f-set__spacer {
+  flex: 1;
+}
+
+.f-set__head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+/* 视觉隐藏但读屏可读：`#settings-title` 给对话框命名，不必在界面上重复一遍标题 */
+.f-set__head-hint {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/*
+ * 正文：**唯一滚动区**。
+ *
+ * 三条都是「不报错、只是难看」的修正：
+ * 1. `scrollbar-gutter: stable`：分区内容高度差异很大（实测通用 1215px / 预览 554px，
+ *    而可视区恰好 554px），不带 `stable` 时切到短分区滚动条消失、整块正文横向跳 10px——
+ *    用户正盯着某个字段时它会左右移一下。
+ * 2. 内边距 `--sp-4`（16px）：修前 12px，而分区卡片自己也有边框，
+ *    贴边时圆角与边框挨在一起，看着像被裁。
+ * 3. 分区之间的间距 `--sp-3`（12px）：卡片自带边框，比纯文字时（16px）略紧反而更清楚。
+ */
+.f-set__body {
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: var(--sp-4);
+  display: grid;
+  gap: var(--sp-3);
+  align-content: start;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 底：常驻（在 `.u-modal__foot` 槽里，不进滚动的正文）。 */
+.f-set__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.f-set__foot-note {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.f-set__foot-hint {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  flex: none;
+}
+
+/*
+ * 分区（卡片）。
+ *
+ * 修前六个分区是**六块平铺文字**，之间只有 16px 空白：一屏下去要靠逐行读才知道
+ * 哪一行是标题（操作者截图里的「一堵墙」）。现在每个分区是一张 `--panel` 底的卡片：
+ *
+ * - 弹窗本身是 `--surface-raised`（比 `--panel` 亮），卡片比它暗一档 = 视觉上「凹进去的
+ *   分组」，而不是又一层浮起来的东西（浮层叠浮层会让深度语义失效）；
+ * - 标题与正文之间加一条 hairline：标题不再是「加粗一行字」，而是这一块的表头。
+ */
+.f-set__section {
+  display: grid;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  min-width: 0;
+}
+
+.f-set__sec-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  min-width: 0;
+  flex-wrap: wrap;
+  padding-bottom: var(--sp-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.f-set__sec-title {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.f-set__sec-title h3 {
+  font-size: var(--fs-13);
+  font-family: var(--font-mono);
+  color: var(--bright);
+  font-weight: 600;
+}
+
+.f-set__sec-desc {
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+  margin-top: 3px;
+  line-height: 1.55;
+}
+
+.f-set__sec-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+.f-set__sec-body {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+/*
+ * 分区内的两列栅格：`auto-fit` + `minmax(min(…, 100%), 1fr)` 让「窄屏自然堆叠」
+ * 由容器宽度决定，而不是再写一堆断点。
+ * 两个细节都不能省：① 用 `min()` 夹住 100%，否则窄屏上 260px 的下限会溢出；
+ * ② 用 `1fr` 而不是 `min-content` 作下限——后者的下限是 min-content，
+ * 长路径会把列顶宽 → 被 `.f-set__body` 的 `overflow: auto` 吃掉一截且看不出异常。
+ *
+ * 栅格下限用的是**字面量**而不是自定义属性：`tokens.test.mjs` 要求每个 `var(--x)`
+ * 都在 `tokens.css` 里定义过（防「引用了不存在的令牌 → 样式静默失效」），
+ * 而这个下限只在这一处用到，给它一个正式令牌是过度设计；真要调就改这一行。
+ */
+.f-set__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(var(--f-set-grid-min, 260px), 100%), 1fr));
+  gap: var(--sp-3) var(--sp-4);
+  min-width: 0;
+}
+
+/*
+ * 固定列数档（表单字段用）。`auto-fit` 的列数随容器宽度变，于是同一个分区的字段
+ * 在 1440px 弹窗里排 4 列、在 1100px 里排 3 列——行与行的对齐关系每次都不同。
+ * 表单要的是**稳定的阅读节奏**，所以这里按列数写死，窄屏统一退成单列
+ * （单列那条规则与 `.f-set__purpose` 的窄屏规则合并在本文件后部同一块 `@media` 里：
+ *  **同一个断点只留一处**，否则 `mediaBody()` 只能取到第一处，第二条规则等于没人看）。
+ */
+.f-set__grid--fixed {
+  grid-template-columns: repeat(var(--f-set-grid-cols, 2), minmax(0, 1fr));
+}
+
+/* 数字框的步进按钮组：与输入框同行、贴右 */
+.f-set__stepper {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  align-items: center;
+}
+
+/*
+ * 步进按钮**不抢 Tab 序**（组件里给了 `tabIndex={-1}`）：键盘用户直接按 ↑/↓ 就能改，
+ * 让 Tab 在每个字段上多停两站会把长表单的键盘遍历成本翻倍。
+ * 代价是它必须**可见**（否则鼠标用户找不到），所以不做 hover 才显形。
+ */
+.f-set__stepper .u-btn {
+  color: var(--text-dim);
+  background: var(--panel-2);
+  border-color: var(--line);
+}
+
+.f-set__stepper .u-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--hover);
+  border-color: var(--border-hover);
+}
+
+.f-set__hint {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.f-set__dim {
+  color: var(--text-faint);
+}
+
+.f-set__warn {
+  color: var(--warn);
+  font-size: var(--fs-11);
+  overflow-wrap: anywhere;
+}
+
+.f-set__err {
+  color: var(--err);
+  font-size: var(--fs-11);
+  overflow-wrap: anywhere;
+}
+
+.f-set__strong {
+  color: var(--text);
+  font-size: var(--fs-115);
+  flex: none;
+}
+
+.f-set__num,
+.f-set__select {
+  max-width: 100%;
+}
+
+/*
+ * 字号滑块（`<input type=range class="u-input f-set__range">`）。
+ *
+ * 修前它直接继承 `.u-input` 的输入框外观：一个 1138×26 的空框 + 系统默认滑轨
+ * （`background` 取浅色主题的 `--bg`、`accent-color` 是 `auto`）——看上去像「一个坏掉的
+ * 输入框」，而不是一条可拖的刻度。三处必须覆盖：
+ *
+ * 1. 去掉 `.u-input` 给的边框与底色（`transparent` + `border: 0`）：
+ *    滑块本体不是输入框，给个框只会让人以为能往里打字；
+ * 2. `appearance: none` + 自绘滑轨：不覆盖时三套主题各拿自己的原生外观
+ *    （Windows 上带系统强调色，与品牌色无关，切主题时它不跟着变）；
+ * 3. 滑块拇指 16×16 且 `--accent` 实心：默认拇指在深色底上是白点，12px 不到可抓
+ *    尺寸；键盘用户靠 `:focus-visible` 拿到 2px 描边环（与 `.u-input` 同一口径）。
+ *
+ * 走 `::-webkit-slider-*` + `::-moz-*` 两组：Chrome/Edge 与 Firefox 各用一套伪元素，
+ * 只写一组时另一个内核退回原生外观（本项目只跑 Chromium，但 Pake 壳可能换内核）。
+ */
+.f-set__range {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  height: 24px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+
+.f-set__range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line2);
+}
+
+.f-set__range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line2);
+}
+
+.f-set__range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px; /* (轨道 4 − 拇指 16) / 2：不写会让拇指浮在轨道上方 */
+  border-radius: 50%;
+  border: 0;
+  background: var(--accent);
+}
+
+.f-set__range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--accent);
+}
+
+.f-set__range:hover::-webkit-slider-thumb {
+  filter: brightness(1.12);
+}
+
+.f-set__range:hover::-moz-range-thumb {
+  filter: brightness(1.12);
+}
+
+.f-set__range:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: var(--radius-sm);
+}
+
+/* 开关（`role="switch"`）：一眼可辨的开/关，且不靠颜色单通道 */
+.f-set__toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.f-set__toggle-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.f-set__toggle-label {
+  color: var(--text);
+  font-size: var(--fs-115);
+}
+
+.f-set__toggle-hint {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+}
+
+/*
+ * 开关（`role="switch"`）：一眼可辨的开/关，且不靠颜色单通道。
+ *
+ * 40×24 而不是 34×18：18px 高低于可点尺寸下限（实测修前 34×18），而这个开关是
+ * **操作即写库**的（不等失焦），点空 = 静默改配置。24 高同时让它与同排的
+ * `min-height: 24px` 按钮对齐。
+ *
+ * 开/关三通道：位置（滑块的左/右）、底色（`--ok` 混色 / 中性）、边框色。
+ * 只靠颜色的话，色觉障碍用户读不出状态（这两个开关的默认值方向相反，
+ * 是最需要准确辨认的地方）。
+ */
+.f-set__switch {
+  flex: none;
+  width: 40px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--panel-2);
+  padding: 0 2px;
+  display: flex;
+  align-items: center;
+  transition: background 120ms ease-out, border-color 120ms ease-out;
+}
+
+.f-set__switch:hover:not(:disabled) {
+  border-color: var(--border-hover);
+}
+
+.f-set__switch:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.f-set__switch--on {
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 24%, var(--panel-2));
+}
+
+.f-set__knob {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  transition: transform 120ms ease-out, background 120ms ease-out;
+}
+
+/*
+ * 行程 = 内容宽 − 滑块宽 = (40 − 2×1 border − 2×2 padding) − 16 = 18px。
+ * 写死像素而不是百分比：`translateX` 的百分比是相对**滑块自身**宽度算的，
+ * 用百分比会让大小不一的滑块跑到轨道外（这里刚好恒定，但语义上仍是错的）。
+ */
+.f-set__switch--on .f-set__knob {
+  background: var(--ok);
+  transform: translateX(18px);
+}
+
+.f-set__check {
+  /*
+   * `flex` 而不是 `inline-flex`：inline-flex 的元素在行内会按**基线**定位，
+   * 它的行框底部预留 descender 空间，于是方块在控件行里比输入框低 2px
+   * （实测方块中心 474 vs 输入框 476）。`flex` 让它成为块级子项，
+   * 由 `.u-field__row` 的 `align-items: center` 精确居中。
+   */
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: var(--fs-115);
+  min-width: 0;
+}
+
+/*
+ * 原生复选框默认带 `margin: 3px 3px 3px 4px`（各浏览器略有差异），
+ * 那 3px 的上边距就是不齐的直接来源之一。这里清零，位置交给 flex 对齐。
+ */
+.f-set__check input[type='checkbox'] {
+  margin: 0;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  /* 与标签文字的**基线**对齐：方块比 11.5px 的字高略大，靠基线才不会显得浮起来 */
+  align-self: center;
+}
+
+/*
+ * 散文行长（2026-11-29 截图实测）。
+ *
+ * 修前：设置弹窗正文宽 1288px，所有说明文字都铺满它 —— `.f-set__sec-desc` 实测
+ * 一行 120+ 个汉字，`.f-set__role` 的角色说明更长。回读时要靠手指找行首，而这段文字
+ * 恰恰是「这一项到底干什么」的唯一说明。
+ *
+ * 口径与对话流完全一致（`tokens.css` 的 `--prose-width` = `58em`）：
+ * **只收散文这一层，结构与数据保持满宽** —— 卡片、下拉、数字框、模型行越宽越好用，
+ * 收窄它们只会换来横向挤压。
+ *
+ * 为什么用 em 不用 ch：`ch` 量的是「0」的宽度，本机 `--font-sans` 命中
+ * Microsoft YaHei UI 时它只有中文宽的一半（`62ch` 实测只剩 434px）——
+ * 同一条结论已经写在 `tokens.css` 的 `--prose-width` 注释里，不重复踩。
+ */
+.f-set__head-desc,
+.f-set__sec-desc,
+.f-set__hint,
+.f-set__card-hint,
+.f-set__toggle-hint,
+.f-set__role-desc,
+.f-set__empty-text {
+  max-width: var(--prose-width);
+}
+
+/*
+ * 字段与开关：**控制件也共享同一个行宽**。
+ *
+ * 实测（1440×900）：一张卡片内部宽 1130px，而「主题」下拉只有四个选项、
+ * 「提问超时」输入框里只有 4 个数字——它们各自铺满 1130px（截图里三个控件
+ * 三条对齐的长横杠，是整个设置页最「未设计」的一处）。
+ *
+ * 收到的分寸与散文一致（`--prose-width`）：只收单列字段（多列栅格的单元本身比它窄，
+ * 不受影响），卡片、列表、表、模型行继续铺满 —— 那些是数据，越宽越好用。
+ *
+ * 附带修掉的一处关联：开关行原本是「标签在左、开关在 900px 之外的右端」，
+ * 中间空得让人无法确认那个开关属于哪一行。收窄到行宽后开关退到 638px 处，
+ * 与它的说明文字在同一视野内。
+ */
+.f-set__body .u-field,
+.f-set__body .f-set__toggle {
+  max-width: var(--prose-width);
+}
+
+/* 键值表 */
+.f-set__kv {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+/*
+ * 读数行：标签列**定宽 9em**（≈104px），不再按百分比分。
+ *
+ * 修前 `minmax(100px, 32%)` 在 1440px 下把标签列撑到 412px，读数被推到半屏之外
+ * （截图实测：「连接」在 x≈118，它的读数在 x≈500）—— 一行里的两个半边隔着 380px
+ * 空白，眼睛要来回跳。定宽后标签与读数挨着，剩下的宽度留给读数本身折行。
+ *
+ * `dt` 用等宽字：这一列是**索引**（固定资产名），等宽让四五个字的名字占同样的格子，
+ * 读数的左缘就此对齐成一列。正文的字族留给读数（它才是内容）。
+ */
+.f-set__kv-row {
+  display: grid;
+  grid-template-columns: minmax(88px, 9em) minmax(0, 1fr);
+  gap: var(--sp-3);
+  align-items: baseline;
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.f-set__kv-row dt {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.f-set__kv-row dd {
+  color: var(--text);
+  font-size: var(--fs-115);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * 「定时」分区（`Schedules.tsx`）的表单与列表。
+ *
+ * 表单用 grid 单列：五个字段里有三个是长文本（路径 / cron / 指令），并排会把
+ * 「路径只显示前 20 个字符」变成常态——而路径与指令正是用户要**核对**的内容。
+ * 窄屏不需要另写断点：单列本来就不溢出。
+ */
+.f-set__sched-form {
+  display: grid;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+  padding-bottom: var(--sp-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.f-set__sched-title {
+  font-size: var(--fs-115);
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 指令输入框：3 行起步，长指令可拖高；不允许横向撑破面板。 */
+.f-set__sched-prompt {
+  resize: vertical;
+  width: 100%;
+  min-height: 4.5rem;
+  font-family: inherit;
+  line-height: 1.5;
+}
+
+/*
+ * 排期摘要行：「什么时候跑 · 每天 09:00 · 下次 …」+「修改排期」。
+ *
+ * 为什么默认收起：排期控件（重复方式 + 时间/星期/日 + 预览）占掉大半个表单高度，
+ * 而大多数人用默认的「每天 09:00」——摊开后首屏放不下「任务指令」与「创建」，
+ * 一打开就要滚动。摘要行把这条信息压成一句，控件点开才出现。
+ */
+.f-set__sched-when-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: 0.35rem 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.f-set__sched-when-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.f-set__sched-when-label {
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+}
+
+/* 「修改排期」推到行右端：与列表行里「下次 …」靠右同一读法 */
+.f-set__sched-when-row > .u-btn {
+  margin-left: auto;
+}
+
+.f-set__sched-when-value {
+  color: var(--text);
+  font-size: var(--fs-115);
+}
+
+/* 展开后的控件组：与摘要行左侧标签对齐，不额外缩进（缩进会让字段左缘与上方错开） */
+.f-set__sched-when-panel {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+/* 时间输入：`type="time"` 自带选择器，宽度不必撑满列（撑满会显得像个文本框）。 */
+.f-set__sched-time {
+  width: auto;
+  min-width: 8.5rem;
+}
+
+/*
+ * 列表里的一条任务：**两行排版**。
+ *
+ * 旧版把 8 个信息点塞进一个 flex 行 + 6 个按钮，宽屏上勉强能读、窄屏上完全糊在一起。
+ * 现在第一行回答「任务是什么 / 什么时候跑」（标题与下次时间），第二行回答
+ * 「它现在怎样」（排期 / 目录 / 次数 / 最近一次），按钮单独一行靠右。
+ */
+.f-set__sched-item {
+  display: grid;
+  gap: 2px;
+  padding: 0.45rem 0;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.f-set__sched-item:first-child {
+  border-top: none;
+}
+
+.f-set__sched-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+/* 「下次 …」推到行右端：标题长度不定，靠它对齐才好扫读 */
+.f-set__sched-when-text {
+  margin-left: auto;
+  min-width: 0;
+}
+
+.f-set__sched-actions {
+  margin-top: 2px;
+}
+
+/* 列表行 */
+.f-set__list {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.f-set__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: 1px 0;
+}
+
+.f-set__row--wrap {
+  flex-wrap: wrap;
+}
+
+.f-set__list .f-set__row {
+  align-items: baseline;
+}
+
+.f-set__mono-clip {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-dim);
+  max-width: 34ch;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/*
+ * 后台任务的输出尾巴（`Runtime.tsx` 的「后台任务」段）。
+ *
+ * stderr 用错误色并与 stdout 分开成块：只给 stdout 时，「stdout 为空、错误全在
+ * stderr」这一类失败在面板上只剩一个「失败」徽标，运维读不出原因。
+ * 限高 + 滚动：尾巴最多 20 行，但 20 行长行仍可能撑破设置面板。
+ */
+.f-set__out {
+  flex-basis: 100%;
+  margin: 0.35rem 0 0;
+  padding: 0.4rem 0.55rem;
+  max-height: 12rem;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-dim);
+  background: var(--surface-raised);
+  border-radius: var(--radius-sm);
+}
+
+.f-set__out--err {
+  color: var(--err);
+}
+
+.f-set__path {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  max-width: 40ch;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-set__link {
+  color: var(--accent);
+  font-size: var(--fs-115);
+  text-align: left;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 46ch;
+  /* 命中区 24px（WCAG 2.5.8）：修前实测 20.4 高。任务历史里「打开那个会话」
+     是这一行唯一的动作，不该比一个按钮还矮。
+     **不能**改成 `inline-flex` 来垂直居中：flex 容器上的 `text-overflow: ellipsis`
+     不生效（实测 scrollWidth 366 > clientWidth 285 却没有省略号），而这一格正是
+     靠省略号收住长指令的。用行高居中，保住省略号。 */
+  min-height: 24px;
+  line-height: 24px;
+}
+
+.f-set__link:hover {
+  text-decoration: underline;
+}
+
+.f-set__token {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text);
+  padding: 1px 6px;
+  border: 1px solid var(--line2);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  user-select: text;
+  /*
+   * 口令是 32 位十六进制（~200px），与「复制 / 重新生成」两个不可收缩按钮同处一行时
+   * 在 390px 下整行要 446px——实测右端 106px（「重新生成」整个按钮）被静默裁掉。
+   * `flex: 1 1 auto` + `min-width: 0` + `overflow-wrap: anywhere`：优先让它自己折行/缩短，
+   * 而不是把按钮挤到容器外。
+   */
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * 扫码登录区：二维码在左、说明在右。
+ *
+ * `flex-wrap: wrap` 是必需的而不是可选：390px 下 148px 的码 + 最窄 220px 的说明列
+ * 加起来超过可用宽度（弹窗正文约 330px），不换行就会被静默裁掉右端——而裁掉的正是
+ * 「口令轮换后旧码失效」这类必须读到的提示。
+ */
+.f-set__qr-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+}
+
+/*
+ * 二维码本体：白底必须落在**图内**（`<rect>`），不能靠这里的 padding——深色主题下
+ * 容器留白是深灰，那等于没有静默区，手机很难定位。所以这里只管圆角与边框。
+ */
+.f-set__qr {
+  flex: none;
+  border: 1px solid var(--line2);
+  border-radius: var(--radius-sm);
+  background: var(--qr-paper);
+}
+
+.f-set__qr-paper {
+  fill: var(--qr-paper);
+}
+
+.f-set__qr-ink {
+  fill: var(--qr-ink);
+}
+
+.f-set__qr-side {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: grid;
+  gap: var(--sp-1);
+}
+
+.f-set__qr-title {
+  color: var(--bright);
+  font-size: var(--fs-115);
+  font-weight: 600;
+}
+
+/* 多网卡时的地址选择行：按钮可换行（候选数量与 IP 长度都不受控）。 */
+.f-set__qr-pick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+}

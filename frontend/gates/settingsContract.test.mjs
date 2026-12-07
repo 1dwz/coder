@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
 import { stripNoise } from './stripNoise.mjs'
+import { readFeatureCss } from './featureCss.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const SRC = join(ROOT, 'src')
@@ -250,9 +251,9 @@ t('②′ 提示条挂在 input 区正上方（App 里必须渲染 NoticeHost，
 })
 
 t('②″ 通知条不得绝对定位铺满底部（会盖住输入区）', () => {
-  const css = readFileSync(join(SRC, 'styles/features.css'), 'utf8')
+  const css = readFeatureCss()
   const m = /\.f-notice\s*\{([^}]*)\}/.exec(css)
-  assert.ok(m, 'features.css 里找不到 `.f-notice { … }`')
+  assert.ok(m, 'feature 树（styles/feature/notice.css）里找不到 `.f-notice { … }`')
   const body = m[1]
   assert.doesNotMatch(body, /position:\s*absolute/, '.f-notice 不得 position:absolute（旧实现铺底盖住输入区）')
   assert.match(body, /max-width:\s*var\(--read-width\)/, '.f-notice 的宽度口径必须与输入区同源（--read-width）')

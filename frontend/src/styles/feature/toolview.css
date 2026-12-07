@@ -1,0 +1,838 @@
+@layer feature {
+/* toolview.css — 工具展开体、思考过程、结论卡、files 块、文件预览。
+ *
+ * 本文件是 features.css 按关心点切出来的一片（2026-12），层与顺序都没变：
+ * 每片自带 `@layer feature { … }`，同名层的规则按**出现顺序**累积，
+ * 所以 main.tsx 里的 import 顺序 = 原文件里这些段的顺序，改顺序会改同权重声明的胜负。
+ * 切分是纯搬家（语义一行未改），判据见 gates/fileSize.test.mjs 与 narrowLayout ⑧。
+ */
+/* ---- 工具展开体（toolview/views.tsx 的哑组件共用这一套） ---- */
+.f-tv {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  line-height: var(--lh-tool);
+  max-height: 52vh;
+  overflow: auto;
+  background: var(--bg);
+  min-width: 0;
+}
+
+.f-tv__row {
+  display: grid;
+  grid-template-columns: 4.2em 1.4em minmax(0, 1fr);
+  gap: 6px;
+  padding: 0 var(--sp-2);
+}
+
+/* 代码视图没有符号列：两列 */
+.f-tv--code .f-tv__row,
+.f-tv--search .f-tv__row {
+  grid-template-columns: 4.2em minmax(0, 1fr);
+  padding-left: var(--sp-4);
+}
+
+.f-tv__no {
+  color: var(--text-faint);
+  text-align: right;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.f-tv__sign {
+  text-align: center;
+  user-select: none;
+  color: var(--text-faint);
+}
+
+.f-tv__code,
+.f-tv__line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.f-tv__row--add {
+  background: var(--diff-add-bg);
+  box-shadow: inset 2px 0 0 var(--diff-add-bar);
+}
+
+.f-tv__row--add .f-tv__sign {
+  color: var(--diff-add-ink);
+}
+
+.f-tv__row--add .f-tv__no {
+  color: var(--diff-add-ink);
+}
+
+/*
+ * 行文色：**不再用 `--text`**（2026-11-18）。在暗绿/暗红底上 `--text` 只有
+ * 3.1~4.0:1（实测见 `tokens.css` 里 `--diff-add-bg` 的注释表），而
+ * `--diff-add-text` / `--diff-del-text` 是「底色 + 一丁点色相」派生出来的近白
+ * （深色主题）或近黑（浅底主题），三套主题都 ≥ 4.5。
+ * `ctx` 行保持原样：它不在色底上。
+ */
+.f-tv__row--add .f-tv__code {
+  color: var(--diff-add-text);
+}
+
+.f-tv__row--del .f-tv__code {
+  color: var(--diff-del-text);
+}
+
+.f-tv__row--del {
+  background: var(--diff-del-bg);
+  box-shadow: inset 2px 0 0 var(--diff-del-bar);
+}
+
+.f-tv__row--del .f-tv__sign {
+  color: var(--diff-del-ink);
+}
+
+.f-tv__row--del .f-tv__no {
+  color: var(--diff-del-ink);
+}
+
+.f-tv__row--hit {
+  background: color-mix(in srgb, var(--warn) 12%, var(--bg));
+}
+
+.f-tv__row--hit .f-tv__no {
+  color: var(--warn);
+}
+
+.f-tv__row--ctx .f-tv__line {
+  color: var(--text-dim);
+}
+
+.f-tv__hint,
+.f-tv__note {
+  padding: var(--sp-1) var(--sp-2);
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  background: var(--panel-2);
+  border-top: 1px solid var(--line);
+}
+
+.f-tv__empty {
+  padding: var(--sp-2);
+  color: var(--text-faint);
+}
+
+/* 终端 */
+.f-tv__cmd {
+  padding: var(--sp-1) var(--sp-2);
+  color: var(--bright);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+}
+
+.f-tv__cmd::before {
+  content: '$ ';
+  color: var(--accent);
+}
+
+.f-tv__label {
+  padding: 0 var(--sp-2);
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+}
+
+.f-tv__out {
+  padding: var(--sp-1) var(--sp-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.f-tv__out--err {
+  color: var(--err);
+}
+
+.f-tv__exit {
+  padding: var(--sp-1) var(--sp-2);
+  color: var(--err);
+  border-top: 1px solid var(--line);
+}
+
+/* 目录项 */
+.f-tv__entry {
+  display: grid;
+  grid-template-columns: 1.4em minmax(0, 1fr) auto auto;
+  gap: var(--sp-2);
+  align-items: baseline;
+  padding: 0 var(--sp-2);
+}
+
+.f-tv__entry:hover {
+  background: var(--panel-2);
+}
+
+.f-tv__ic {
+  text-align: center;
+  color: var(--text-faint);
+}
+
+.f-tv__ic--dir {
+  color: var(--accent);
+}
+
+.f-tv__ic--link {
+  color: var(--accent-2);
+}
+
+.f-tv__ic--done {
+  color: var(--ok);
+}
+
+.f-tv__ic--doing,
+.f-tv__ic--in_progress {
+  color: var(--warn);
+}
+
+.f-tv__name {
+  overflow-wrap: anywhere;
+}
+
+.f-tv__name--dir {
+  color: var(--text-dim);
+}
+
+.f-tv__size {
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.f-tv__type {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+}
+
+/* 搜索结果 */
+.f-tv__file {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  padding: 1px var(--sp-2);
+  background: var(--panel-2);
+  color: var(--text);
+  position: sticky;
+  top: 0;
+  border-top: 1px solid var(--line);
+}
+
+.f-tv__count {
+  margin-left: auto;
+  color: var(--text-faint);
+}
+
+.f-tv mark {
+  background: color-mix(in srgb, var(--warn) 30%, transparent);
+  color: var(--bright);
+  border-radius: 2px;
+}
+
+/* 待办 */
+.f-tv__todo {
+  display: grid;
+  grid-template-columns: 1.4em minmax(0, 1fr) auto;
+  gap: var(--sp-2);
+  align-items: baseline;
+  padding: 0 var(--sp-2);
+}
+
+.f-tv__todo-text--done {
+  color: var(--text-faint);
+  text-decoration: line-through;
+}
+
+.f-tv__todo-text--doing {
+  color: var(--bright);
+}
+
+.f-tv__todo-state {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+}
+
+.f-tv__bar {
+  height: 3px;
+  margin: var(--sp-1) var(--sp-2) var(--sp-2);
+  background: var(--panel-3);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.f-tv__bar-fill {
+  height: 100%;
+  background: var(--ok);
+}
+
+/* 键值兜底 */
+.f-tv__kv {
+  display: grid;
+  gap: 2px;
+  padding: var(--sp-2);
+  margin: 0;
+}
+
+.f-tv__kv-row {
+  display: grid;
+  grid-template-columns: minmax(6em, max-content) minmax(0, 1fr);
+  gap: var(--sp-3);
+}
+
+.f-tv__kv dt {
+  color: var(--text-faint);
+}
+
+.f-tv__kv dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.f-tv__kv-pre {
+  white-space: pre-wrap;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: var(--sp-1) var(--sp-2);
+  max-height: 30vh;
+  overflow: auto;
+}
+
+/* ---- 思考过程 ---- */
+.f-reasoning {
+  border-left: 2px solid var(--line2);
+  padding-left: var(--sp-3);
+  color: var(--text-faint);
+  font-size: var(--fs-115);
+  max-width: var(--read-width);
+}
+
+.f-reasoning > summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.f-reasoning pre {
+  margin: var(--sp-1) 0 0;
+  white-space: pre-wrap;
+  font-size: var(--fs-11);
+  max-height: 30vh;
+  overflow: auto;
+}
+
+/* ---- 结论卡 ---- */
+.f-finish {
+  display: grid;
+  gap: var(--sp-2);
+}
+
+.f-finish__head {
+  display: inline-flex;
+  gap: var(--sp-1);
+  align-items: baseline;
+}
+
+.f-finish__marks {
+  display: inline-flex;
+  gap: var(--sp-1);
+}
+
+.f-finish__headline {
+  color: var(--bright);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.f-finish__sec {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.f-finish__sec-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+/*
+ * 正文小节标题（`md` 块的 `title`）：**正常字号、正常大小写**。
+ *
+ * 上面的 `tag` 样式是给「做了什么 / 验证」这类短语标签用的——小号大写是「抽屉名」的形态。
+ * 而 `md` 块的 title 承载的是模型写的小节名（「三、一个关键的踩坑：…」），
+ * 用标签样式渲染它会把一句人话压成 11px 大写小字，而它本该是报告里最醒目的一行之一。
+ */
+.f-finish__sec-title--heading {
+  font-family: var(--font-sans);
+  font-size: var(--fs-13);
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 600;
+}
+
+.f-finish__sec-name {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* 标题右侧的汇总读数（`20 个 +182 −45`）：必须比标题更醒目一点，
+   否则「默认收起」就等于把改动量藏起来了 */
+.f-finish__sec-sum {
+  flex: none;
+  color: var(--text-dim);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* ---- files：可折叠 + 限高内滚 ---- */
+.f-finish__fold {
+  min-width: 0;
+}
+
+.f-finish__fold-head {
+  cursor: pointer;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  list-style: none;
+  padding: 1px 0;
+}
+
+.f-finish__fold-head::-webkit-details-marker {
+  display: none;
+}
+
+.f-finish__fold-head::before {
+  content: '▸ ';
+}
+
+.f-finish__fold[open] > .f-finish__fold-head::before {
+  content: '▾ ';
+}
+
+.f-finish__fold-head:hover {
+  color: var(--accent);
+}
+
+/*
+ * 开合文案两段切换（不是按条目数写死一句话）。
+ * `display: none` 的那一半不进无障碍树，所以读屏用户听到的也永远是当前正确的那句。
+ */
+.f-finish__fold[open] > .f-finish__fold-head > .f-finish__fold-more {
+  display: none;
+}
+
+.f-finish__fold:not([open]) > .f-finish__fold-head > .f-finish__fold-less {
+  display: none;
+}
+
+/*
+ * 文件列表限高并自己滚：一个 60 文件的交付即使展开也不该把整张卡撑成几千像素
+ * （那会把下面的验证与警告推到视口外）。40vh 与 `md` 块的口径一致。
+ */
+.f-finish__files {
+  max-height: 40vh;
+  overflow: auto;
+  margin-top: 2px;
+}
+
+/*
+ * `path:line`：可点的定位入口。
+ * 无会话 id 时是同名 `<code>`（`--link` 只加在真的能点的那种上）——
+ * 一个点不动的按钮比一段纯文本更糟，它会让人反复点。
+ */
+.f-finish__filepath {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-dim);
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.f-finish__filepath--link {
+  cursor: pointer;
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+
+.f-finish__filepath--link:hover {
+  color: var(--bright);
+}
+
+/* ---- 文件预览（FilePeek）：工具栏 + 带行号的窗口，目标行高亮 ---- */
+/*
+ * 版式是 `flex` 列：工具栏固定、代码区自己滚。
+ *
+ * 为何工具栏不做 sticky：真正的滚动区是 `.u-modal__body`，sticky 要跨两层滚动祖先才生效，
+ * 而那层祖先一旦带 `contain` / `transform` 就静默失灵（同一个根因已经在
+ * `ui/Modal.tsx` 里把弹窗整体 portal 掉了）。把工具栏放在滚动区**外面**是零依赖的。
+ */
+.f-peek {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3) var(--sp-3);
+}
+
+.f-peek__title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-115);
+}
+
+/* 文件名优先：长路径先让位（省略号落在目录上，文件名不截）。 */
+.f-peek__name {
+  flex: none;
+  color: var(--bright);
+  font-weight: 600;
+}
+
+.f-peek__dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+}
+
+/* 文件名与目录之间的分隔符：两段直接相邻会读成 `files.rscrates/app/…`。 */
+.f-peek__sep {
+  flex: none;
+  color: var(--text-faint);
+  opacity: 0.7;
+}
+
+.f-peek__at {
+  flex: none;
+  color: var(--accent);
+}
+
+.f-peek__bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  /* 窄屏宁可换行，也不把未两个按钮挤到框外（行内按钮行在全宽度都允许换行）。 */
+  flex-wrap: wrap;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+}
+
+.f-peek__pos {
+  white-space: nowrap;
+}
+
+.f-peek__enc {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* 动作组贴右：用 `margin-left:auto` 而不是 `justify-content:space-between`——
+   窄屏换行后第二行也要从左边开始，否则两个按钮会散到两端。 */
+.f-peek__actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: var(--sp-1);
+  flex-wrap: wrap;
+}
+
+.f-peek__hint {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: var(--fs-115);
+}
+
+.f-peek__hint--bad {
+  color: var(--err);
+}
+
+/* 失败态：原因 + 出口居中一屏，不再是一个空荡荡的大弹窗。 */
+.f-peek__fail {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  text-align: center;
+}
+
+/*
+ * 代码区：自己滚（弹窗已是固定高度 86vh，不再需要 `max-height` 二次限高）。
+ * `flex: 1` + `min-height: 0` 两条缺一不可：flex 子项默认 `min-height: auto`
+ * 会被内容撑高，于是它不滚、把工具栏顶出弹窗。
+ */
+.f-peek__code {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: var(--sp-1) 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  line-height: 1.55;
+}
+
+.f-peek__line {
+  display: flex;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 悬停一行整行提亮：读代码时眼睛靠行定位， 40+ 行同底色时容易串行。 */
+.f-peek__line:hover {
+  background: var(--hover);
+}
+
+/* 目标行必须能一眼找到：整行底色 + 左侧色条，不靠颜色单一维度。 */
+.f-peek__line--target {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.f-peek__line--target:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+/* 行号：右对齐 + 等宽数字（不等宽会让整列数字跳），不可选中（复制内容不该带上行号）。 */
+.f-peek__n {
+  flex: none;
+  min-width: 3.5ch;
+  text-align: right;
+  color: var(--text-faint);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.f-peek__t {
+  min-width: 0;
+  color: var(--text);
+}
+
+.f-finish__items {
+  display: grid;
+  gap: 1px;
+  font-size: var(--fs-115);
+}
+
+.f-finish__mark {
+  display: inline-block;
+  width: 1.2em;
+  color: var(--text-faint);
+}
+
+.f-finish__label {
+  color: var(--text-dim);
+  margin-right: var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+}
+
+.f-finish__good .f-finish__mark {
+  color: var(--ok);
+}
+.f-finish__bad .f-finish__mark {
+  color: var(--err);
+}
+
+.f-finish__add {
+  color: var(--ok);
+}
+.f-finish__del {
+  color: var(--err);
+}
+
+.f-finish__blocked {
+  color: var(--warn);
+  font-size: var(--fs-115);
+}
+
+/*
+ * `md` 块：正文（**不折叠、不限高**）。
+ *
+ * 旧实现在这里挂了 `<summary>`（「展开完整报告」）与 `max-height: 50vh; overflow: auto`。
+ * 两者都已删除：折叠与内滚都把内容挡在二次操作后面，而本仓的既有硬结论是
+ * 「结论卡正文一律不限高、不内滚」（`narrowLayout.test.mjs` + `前端窄屏布局` 记忆，
+ * 反向对照做过三组）。纵向溢出交给会话流自己滚。
+ */
+.f-finish__md {
+  font-size: var(--fs-13);
+  min-width: 0;
+}
+
+/* 板块：text / note 的正文（行内 `code` 与 **粗体** 由 .f-finish__inline 承担） */
+.f-finish__text {
+  color: var(--text);
+  font-size: var(--fs-115);
+  line-height: var(--lh-body);
+}
+
+.f-finish__inline code,
+.f-finish__text code,
+.f-finish__items code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--accent-2);
+  background: var(--panel-2);
+  padding: 0 3px;
+  border-radius: var(--radius-sm);
+}
+
+/*
+ * note：**带语气徽标的警示卡**，正文按 Markdown 块排版。
+ *
+ * 旧形态是一行 `<p>` + 左侧色条：长文案（操作者截图里那张黄色卡片有 5~6 行）
+ * 读起来是一坨，而且语气只能靠颜色分辨（色盲用户读不出「这是问题还是说明」）。
+ * 现在：徽标写出语气词（说明 / 注意 / 问题 / 已完成），正文走 `.f-md` 的块级排版
+ * （列表、分段、行内代码都有位置）。
+ */
+.f-finish__note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  font-size: var(--fs-115);
+  padding: var(--sp-2);
+  border-left: 3px solid var(--border-soft);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--panel-2);
+  color: var(--text-dim);
+  min-width: 0;
+}
+
+.f-finish__note-tag {
+  flex: none;
+  margin-top: 1px;
+}
+
+.f-finish__note-body {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 块级 Markdown 在卡内不收边距：它是卡片正文，不是引用块 */
+.f-finish__note-body > .f-md > :first-child {
+  margin-top: 0;
+}
+
+.f-finish__note-body > .f-md > :last-child {
+  margin-bottom: 0;
+}
+
+.f-finish__note--ok {
+  border-left-color: var(--ok);
+  color: var(--text);
+}
+.f-finish__note--warn {
+  border-left-color: var(--warn);
+  color: var(--text);
+}
+.f-finish__note--err {
+  border-left-color: var(--err);
+  color: var(--text);
+}
+
+/* kv：键值两列，键用等宽弱色（与 .f-finish__label 同一语义） */
+.f-finish__kv {
+  display: grid;
+  gap: 1px;
+  font-size: var(--fs-115);
+  margin: 0;
+}
+
+.f-finish__kv-row {
+  display: grid;
+  grid-template-columns: minmax(6em, max-content) 1fr;
+  gap: var(--sp-2);
+}
+
+.f-finish__kv-row dt {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+}
+
+.f-finish__kv-row dd {
+  margin: 0;
+  color: var(--text);
+}
+
+/* table：横向可滚（窗口窄时不能把整张卡撑破） */
+.f-finish__table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.f-finish__table {
+  border-collapse: collapse;
+  font-size: var(--fs-115);
+  min-width: 0;
+}
+
+.f-finish__table th,
+.f-finish__table td {
+  border-bottom: 1px solid var(--border-soft);
+  padding: var(--sp-1) var(--sp-2);
+  text-align: left;
+  vertical-align: top;
+}
+
+.f-finish__table th {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* code：命令输出。保留换行，纵向限高 */
+.f-finish__code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-11);
+  max-height: 40vh;
+  overflow: auto;
+  margin: var(--sp-1) 0 0;
+  padding: var(--sp-2);
+  background: var(--panel-2);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+}
+
+/* 未识别的块：降级但**不能静默**——带徽标，内容原样给出 */
+.f-finish__unknown {
+  font-size: var(--fs-115);
+  color: var(--text-dim);
+  display: grid;
+  gap: var(--sp-1);
+  justify-items: start;
+}
+
+}

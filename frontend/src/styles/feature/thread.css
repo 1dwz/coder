@@ -1,0 +1,698 @@
+@layer feature {
+/* thread.css — 对话流容器、消息气泡、气泡内图片、工具行（折叠态那一行表格）。
+ *
+ * 本文件是 features.css 按关心点切出来的一片（2026-12），层与顺序都没变：
+ * 每片自带 `@layer feature { … }`，同名层的规则按**出现顺序**累积，
+ * 所以 main.tsx 里的 import 顺序 = 原文件里这些段的顺序，改顺序会改同权重声明的胜负。
+ * 切分是纯搬家（语义一行未改），判据见 gates/fileSize.test.mjs 与 narrowLayout ⑧。
+ */
+/* 对话流（PLAN §5.2）：
+ * - 消息左侧 2px 语义条（user / ai / system 三色）
+ * - 工具行**一行**，点开展开输出
+ * - 结论卡用 --band 淡绿底、无边框
+ * 禁止 box-drawing 布局字符（ambiguous width，CJK 下对不齐）。
+ */
+
+.f-thread {
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  /*
+   * 列同样必须显式夹住（理由同 `.app__main`）：只写 rows 时列是隐式 `auto` 轨，
+   * 会被内部最宽内容的 min-content 撑开，`min-width: 0` 拦不住。
+   */
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+}
+
+.f-thread__scroll {
+  overflow: auto;
+  padding: var(--sp-3) var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-height: 0;
+  /* 长会话的关键：让浏览器跳过视口外的行渲染（ADR-07 首版方案，见 Thread.tsx 注释） */
+  content-visibility: auto;
+}
+
+.f-thread__loading,
+.f-thread__empty {
+  color: var(--text-faint);
+  padding: var(--sp-4);
+  max-width: var(--read-width);
+}
+
+.f-msg {
+  max-width: var(--read-width);
+  border-left: 2px solid var(--line);
+  padding-left: var(--sp-3);
+  min-width: 0;
+}
+
+/*
+ * ---- 用户消息：**四边方框**（2026-11 操作者要求「用方框框住」） ----
+ *
+ * 形态分档是这里唯一把「谁在说话」画成**形状**的地方（不只靠颜色这一条通道）：
+ * - 用户提问 / 运行中插入：四边方框 + 圆角 + 底色（本段与 `.f-msg--inserted`）；
+ * - 模型正文：只有左侧 2px 语义条（`.f-msg--ai`，本段不动它）。
+ *
+ * 三条不能省的声明，每条都对应一个实测过的失效形态：
+ *
+ * 1. `border` 必须写成 **shorthand**，不能只染左边一条。
+ *    旧实现是 `.f-msg { border-left: 2px solid var(--line) }` +
+ *    `.f-msg--user { border-left-color: var(--user-bar) }`，而 `--user-bar` 当时对深色底
+ *    只有约 **1.15:1** 的对比度（WCAG 1.4.11 要求 ≥3:1）—— 那条「边」在屏幕上根本不存在。
+ *    用户看到的是一段**没有边界**的亮字，这正是操作者要求加框的起因。
+ *    具体数值不在这里复述，免得改主题后两份漂移；权威值在 `tokens.css` 的 `--user-bar`
+ *    注释里，判据在 `gates/contrast.test.mjs` 的 ⑥。
+ *
+ * 2. `width: fit-content` + `align-self: flex-start`：一句话（「好」「继续」）不该被
+ *    拉成整行宽的框。父级 `.f-thread__scroll` 是 flex 列，默认 `align-items: stretch`
+ *    会把每个子项拉满——两个声明必须同时在场，少任何一个框都会变成整行宽的横条。
+ *    `max-width` **故意留空**，让它继续继承 `.f-msg` 的 `var(--read-width)`
+ *    （在这里再写一份 `100%` 就是第二个副本，改「阅读宽度」时只会改到一处）。
+ *
+ * 3. 颜色一律走令牌，且只需挑「语义对得上」的那几个：`gates/contrast.test.mjs` 把
+ *    三套主题里**每个**文字令牌 × **每个**表面令牌逐对算过 AA（`--bright` 还要 ≥7），
+ *    所以 `--bright` on `--panel-2` 这种组合是可读性上已经证明过的；反过来，在这里
+ *    写颜色字面量会被 `gates/tokens.test.mjs` 判红。
+ *
+ * 图片（`MessageImages` 渲染的缩略图）就在这个框里 —— 它是气泡的子节点，不是兄弟节点，
+ * 否则「框住的内容」与图会分家（`Thread.images.test.tsx` 的断言口径就是
+ * 「`.f-msg--user` 里面有没有 `img`」）。
+ */
+.f-msg--user {
+  /* 四边都用 `--user-bar`：它已量到对 `--bg` / `--panel-2` 都 ≥3:1（3.46~4.54），
+     而 `--line2` 只有 1.89~2.05 —— 用 `--line2` 画框等于把「无框」换成「有框但看不见」。 */
+  border: 1px solid var(--user-bar);
+  /* 左侧加粗一档：同一个色，靠**粗细**表达「这条是人说的」，不引入第二种语义色 */
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  padding: var(--sp-2) var(--sp-3);
+  /* 宽度收到内容宽：`max-width` **故意不写**，让它继续受 `.f-msg` 的
+     `var(--read-width)` 约束——在这里改写成 `100%` 会让「阅读宽度」这个旋钮
+     对用户消息失效，而改 `--read-width` 的人不会想到还有第二处副本。 */
+  width: fit-content;
+  align-self: flex-start;
+  color: var(--bright);
+  white-space: pre-wrap;
+}
+
+.f-msg--ai {
+  border-left-color: var(--ai-bar);
+}
+
+.f-msg--notice {
+  border-left-color: var(--system-bar);
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+}
+
+.f-msg__body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ---- 消息气泡里的图片（用户上传的图，`MessageImages` 渲染） ---- */
+.f-msg__images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin-top: var(--sp-1);
+}
+
+/*
+  缩略图 96px：足够看清是哪张截图，又不至于把一条长消息顶出屏外。
+  长边按 `object-fit: cover` 裁切——图的信息量在这里只是「哪一张」，点开才看全图。
+*/
+.f-msg__img {
+  width: 96px;
+  height: 96px;
+  padding: 0;
+  border: 1px solid var(--line2);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--bg);
+  flex: none;
+  cursor: zoom-in;
+}
+
+.f-msg__img:hover {
+  border-color: var(--accent);
+}
+
+.f-msg__img img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* 图还在、但 base64 解析不出来：保留一句话而不是让整条消息消失（正文常常也是空的）。 */
+.f-msg__img-note {
+  margin: var(--sp-1) 0 0;
+  color: var(--dim);
+  font-size: var(--fs-11);
+}
+
+.f-live {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.f-thread__typing {
+  display: flex;
+  gap: 4px;
+  padding-left: var(--sp-3);
+}
+
+.f-thread__typing span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  animation: f-blink 1.2s infinite ease-in-out;
+}
+
+.f-thread__typing span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.f-thread__typing span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes f-blink {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+
+/**
+ * 「↓ 跳到最新」按钮。
+ *
+ * **必须在流内（不得 `position: absolute`）**，与 `.f-thread__landed` 同一理由：
+ * 浮层会盖住正文，而这里恰恰是「有内容你看不到」的时刻。
+ *
+ * 实测（2026-10-31）：旧实现 `position: absolute; left: 50%; bottom: 72px`
+ * 压住了一行工具行文字（相交 76×7px，`elementsFromPoint` 确认胶囊是**最上层**）——
+ * 那正是操作者报的「滚动重叠」。而**改成靠右也躲不开**：`--read-width` 是 `100%`，
+ * 每一行都铺满宽度，屏幕上不存在「右侧空白带」可钻。
+ *
+ * 所以它退回流内，成为对话流下方的一条居中按钮：高度由 `.f-thread` 的隐式栅格行承担，
+ * 出现时只把滚动区压短一点，不遮任何像素。
+ */
+.f-thread__jump {
+  justify-self: center;
+  margin: 0 var(--sp-4) var(--sp-2);
+  background: var(--accent);
+  color: var(--bg);
+  border-radius: 999px;
+  padding: 2px 12px;
+  font-size: var(--fs-11);
+  /* 颜色一律走令牌（`tokens.test.mjs` 钉住「tokens.css 外没有颜色字面量」）。
+     这里要的是「浮起一点」的观感，用现成的浮层阴影令牌，不另造一个。 */
+  box-shadow: var(--shadow-pop);
+}
+
+.f-thread__retry-msg {
+  color: var(--text-faint);
+}
+
+/**
+ * 「插入的消息在上方」提示条。
+ *
+ * 与 `.f-thread__jump`（「↓ 跳到最新」）**是两回事**，不要合并：
+ * 那个是「你脱底了」的通用提示，这个是「有一条你刚插入的消息落在上面」的
+ * 具体事实 + 去处。两者都必须落在流内（不遮内容），并允许换行——窄屏上
+ * 「已插入 N 条…」这句话比按钮长得多。
+ */
+.f-thread__landed {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin: var(--sp-1) 0;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--line2);
+  border-left: 2px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--band);
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+}
+
+/* 文本子项显式可收缩 + 换行：flex 行里唯一的长文本项，不给 min-width:0
+   会撑破容器（与 `.bar-hint` 被压成竖条那次同类，方向相反）。 */
+.f-thread__landed > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ---- 工具行（折叠态一条表格行 / 展开态按语义渲染） ----
+ *
+ * 形态来自 `frontend/public/preview-layout.html`（2026-11 版式预览稿）：
+ * 密集列表，行与行之间是 1px 分隔线，**不是**一堆带 gap 的圆角卡片。
+ * 具体判据在 `gates/toolCardLayout.test.mjs`。
+ */
+.f-tool {
+  position: relative;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  max-width: var(--read-width);
+  min-width: 0;
+  /*
+   * 折叠行的列宽（**唯一来源**：`.f-tool__head` 的栅格直接引用这些值，
+   * `ToolCard.tsx` 的 `STAT_SLOTS` 与之一一对应）。定义在 `.f-tool` 而不是 `:root`：
+   * 它们是工具行的内部排版，不是全局度量。
+   *
+   * 取值**全部来自真机实测**（2026-11，用同一套字体量自然宽度），不是估算：
+   * - `--f-meter-c1` 108px：最宽真实读数是 `读 4620–4700 行`（92.9px）、
+   *   `100 处 / 100 文件`（103.9px）——格宽取最大者加 4px 余量；
+   * - `--f-meter-c2` 72px：最宽是 `异常 100 行` / `收到 100 条`（65.2px）、`共 4785 行`（60.7px）；
+   * - `--f-caret` 12px / `--f-state` 52px 不变；
+   * - `--f-verb` = `calc(6em + 20px)`：6em 是「短词列只装 ≤ 6 个全角字」那条约定的宽度，
+   *   20px 是图标（11px）+ 图标与词的间隙（5px）+ 2px 余量。用 `em` 而不是 px：
+   *   密度档会改字号（11 / 11.5 / 12.5px），钉死 px 会让宽松档少 8px 而裁掉末字。
+   *   实测（11.5px，**含图标**）：`⇄等待会话回复` 85px / `⇄连接 MCP` 66.7px /
+   *   `⌘命令说明` 62px / `▤列目录` 50.5px。旧值 **62px** 时 `等待会话回复` 已溢出 23px，
+   *   而格子 `overflow: visible` 时**不会报错**，只会把下一列的字盖掉（2026-11 操作者
+   *   截图：`windows-mcp` 压在 `ControlStatus` 上）。
+   * 两格之和 ≈ 180px，加箭头/短词/状态 ≈ 330px，1440px 下目标列仍有 ~1090px。
+   *
+   * **旧值 76px / 4.7em 是估算失误**：真机实测有 **129 处读数被裁**，`err 2 行`
+   * 被裁成 `err 2 亍`（2026-11 操作者截图报此问题）。教训：这类宽度不能靠
+   * 「看起来应该够」，必须量。门禁 `toolCardLayout.test.mjs` 里「读数格容得下
+   * 最宽读数」那条按字符宽度核算，改窄即红。
+   */
+  --f-caret: 12px;
+  --f-verb: calc(6em + 20px);
+  --f-meter-c1: 108px;
+  --f-meter-c2: 72px;
+  --f-meter: calc(var(--f-meter-c1) + var(--f-meter-c2));
+  --f-state: 52px;
+  /* 行距与列距：密度档（`--tool-density`）只改这两项与字号，栅格不动。 */
+  --f-tool-row-pad: 5px 10px;
+  --f-tool-col-gap: 10px;
+  --f-tool-mono: var(--fs-115);
+  /*
+   * 左侧语义条颜色（`data-sev` 按档切）。
+   *
+   * **0 档不再透明**：透明时一屏几十行左缘全黑，「哪一行失败过」只能靠右端胶囊找。
+   * 现在 0 档画 `--line2`（低一档的灰，见 `.f-tool__head::before` 注释），
+   * 失败档的红/琥珀于是有了可对照的底色。
+   */
+  --f-sev-0: var(--line2);
+  --f-sev-1: var(--accent);
+  --f-sev-2: var(--warn);
+  --f-sev-3: var(--err);
+}
+
+/*
+ * 密度档（`data-tool-density` 在 `<html>` 上，默认 `comfortable`）。
+ *
+ * 为什么需要：一次任务几十个工具行，屏幕尺寸与阅读习惯差异很大——笔记本上
+ * 「一屏看完整轮」比「行更好读」重要，桌面大屏上反过来。所以给三档，**只压行距
+ * 与字号，栅格列宽不动**（否则不同档的读数起点会落在不同位置，那正是本文件
+ * 反复在修的那类「不对称」）。
+ */
+:root[data-tool-density='compact'] .f-tool {
+  --f-tool-row-pad: 2px 8px;
+  --f-tool-col-gap: 8px;
+  --f-tool-mono: var(--fs-11);
+}
+
+:root[data-tool-density='loose'] .f-tool {
+  --f-tool-row-pad: 10px 14px;
+  --f-tool-col-gap: 14px;
+  --f-tool-mono: 12.5px;
+}
+
+/* 工具行归拢成的密集列表（`Thread.tsx` 的 `.f-thread__tools`）：首尾边框 +
+   行间 1px 分隔线。**行间距必须是 0**——一行一条记录，空隙会把它们拆成十几张卡。 */
+.f-thread__tools {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  max-width: var(--read-width);
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.f-thread__tools > .f-tool {
+  border-bottom: 1px solid var(--line);
+}
+
+.f-thread__tools > .f-tool:last-child {
+  border-bottom: 0;
+}
+
+/*
+ * 只读折叠组（`ReadOnlyRun.tsx`）：组头是一行普通工具行，展开体里是它的成员。
+ *
+ * `> .f-tool` 只匹配容器的**直接子元素**，盖不到嵌套在展开体里的成员行 ——
+ * 不加下面两条，展开后组内行与行之间没有分隔线，读起来像一段没有边界的文本块。
+ *
+ * 缩进一档表达从属关系：不缩进的话组头会被读成「成员之一」，
+ * 而那行的读数（`N 项`）本来就不是一次调用的规模。
+ */
+.f-tool--group > .f-tool__body {
+  padding-left: var(--sp-3);
+}
+
+.f-tool--group > .f-tool__body > .f-tool {
+  border-bottom: 1px solid var(--line);
+}
+
+.f-tool--group > .f-tool__body > .f-tool:last-child {
+  border-bottom: 0;
+}
+
+/* 组头展开时 `.f-tool[data-open='true']` 把底色刷成 `--panel-2`；成员行背景透明，
+ * 会连带一起变灰，看起来像「展开就把整组标成了选中的东西」。只给**收起的**成员行
+ * 恢复面板色（`[data-open='false']` 限定：成员自己展开时仍用 `--panel-2`）。 */
+.f-tool--group > .f-tool__body > .f-tool[data-open='false'] {
+  background: var(--panel);
+}
+
+.f-tool[data-open='true'] {
+  background: var(--panel-2);
+}
+
+/*
+ * 折叠头：**五列栅格**，不是 flex 流（2026-11 操作者报「完全不对称」）。
+ *
+ * | 列 | 内容 | 宽度 |
+ * |---|---|---|
+ * | 1 箭头 | `▸` / `▾` | `--f-caret` 固定 |
+ * | 2 动词 | 图标 + 人读动词 | `--f-verb` 固定 |
+ * | 3 目标 | 目录 + 文件名 + 行范围 / 说明 | `minmax(0, 1fr)` 弹性 |
+ * | 4 读数 | 两个**定长格位** | `--f-meter` 固定 |
+ * | 5 状态 | 胶囊 | `--f-state` 固定 |
+ *
+ * 为什么必须钉宽：flex 流下每个子项宽度由内容算出，「读数起点」于是随「这一行碰巧
+ * 有几个数字」在屏幕上来回跳（实测一屏 26 张卡片出七八种起始 x 坐标）。钉成栅格后，
+ * 同一含义的读数在**所有**行上落在同一条竖线上，与内容长短无关。
+ *
+ * `minmax(0, 1fr)` 与 `min-width: 0` **各有独立作用**（都做过反向对照）：
+ * 只给 `1fr` 时栅格项的自动最小尺寸是 `min-content`，长路径会把读数挤出卡片；
+ * 只给 `min-width: 0` 时目标列仍会被撑到内容宽。缺任一条，右侧列就会跑到屏幕外
+ * （窄屏实测：卡片右边缘超出容器 118px）。
+ *
+ * `align-items: center` 而不是 `baseline`：本行是**表格行**（单行文字 + 胶囊），
+ * 居中才让箭头、动词、路径、读数、胶囊落在同一条水平中线上；基准线对齐在等宽
+ * 与比例字体混排时会把胶囊抬高一两像素（预览稿里是居中的）。
+ */
+.f-tool__head {
+  display: grid;
+  grid-template-columns:
+    var(--f-caret)
+    var(--f-verb)
+    minmax(0, 1fr)
+    var(--f-meter)
+    var(--f-state);
+  grid-auto-rows: auto;
+  align-items: center;
+  column-gap: var(--f-tool-col-gap);
+  row-gap: 0;
+  width: 100%;
+  padding: var(--f-tool-row-pad);
+  font-family: var(--font-sans);
+  font-size: var(--f-tool-mono);
+  color: var(--text-dim);
+  text-align: left;
+  border-radius: 0;
+}
+
+/*
+ * 状态条：**没出事也画**，用最低调的色相（`--line2`）。
+ *
+ * 改前 `sev=0` 是 `transparent`，一屏几十行全都没有左缘色 —— 于是「哪一行失败过」
+ * 这个信息只能靠右端 52px 的胶囊去找，扫一列记录时要横跨整行。四档常亮之后，
+ * 眼睛沿左缘走一遍就能看出「这轮有没有异常」，胶囊只负责说清是哪一种。
+ *
+ * 为什么不是「成功画绿」：一次任务几十个 ok，绿满屏就成了装饰，而 `--sev-3` 的红
+ * 会被它稀释。低一档的灰既不抢注意力，又让红/琥珀**有底色可对照**。
+ */
+.f-tool__head::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--f-sev-0);
+}
+
+.f-tool[data-sev='1'] > .f-tool__head::before {
+  background: var(--f-sev-1);
+}
+
+.f-tool[data-sev='2'] > .f-tool__head::before {
+  background: var(--f-sev-2);
+}
+
+.f-tool[data-sev='3'] > .f-tool__head::before {
+  background: var(--f-sev-3);
+}
+
+.f-tool__head:hover {
+  background: var(--panel-2);
+}
+
+/* 自绘三角：`aria-expanded` 由组件给，视觉靠 `[data-open]` 切（两处同源） */
+.f-tool__caret {
+  grid-column: 1;
+  grid-row: 1;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+  text-align: center;
+  color: var(--text-faint);
+}
+
+.f-tool[data-open='true'] > .f-tool__head .f-tool__caret::before {
+  content: '▾';
+}
+
+.f-tool[data-open='false'] > .f-tool__head .f-tool__caret::before {
+  content: '▸';
+}
+
+/* 短词：图标 + 一族词（「读取」「编辑」「MCP」）。
+ *
+ * **必须裁剪**：这一列是**定宽**的（`--f-verb`），内容一旦比格子宽，grid 项默认
+ * `overflow: visible` 会把它**画到下一列上去**——不报错、不影响任何功能用例，
+ * 屏幕上表现为两个词叠在一起（2026-11 操作者截图：`windows-mcp` 压在目标名上）。
+ * 两道拦截：
+ * ① 容器 `overflow: hidden`（任何子项都不可能越过格子）；
+ * ② 文本子 `.f-tool__verb-text` 自带省略号（截断要看得出来，不是半个字）。
+ * 词表侧同样有限制：只装 ≤ 6 个全角字的封闭短词，开式标识符（server / plugin /
+ * 会话 id / 路径）住目标列——两处判据见 `types.ts::ToolView.verb` 与
+ * `toolCardLayout.test.mjs` 的 ⑧⑨。
+ */
+.f-tool__verb {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--bright);
+}
+
+/* 文本子：可收缩 + 省略号。`min-width: 0` 不能省——flex 项的自动最小尺寸是
+   `min-content`（对 nowrap 文本就是整串宽度），不给它就不肯缩，也就没有省略号。 */
+.f-tool__verb-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-tool__glyph {
+  flex: none;
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+/*
+ * 目标：**单行 + 省略号**（版式决定，见 `ToolCard.tsx` 文件头）。
+ *
+ * 完整内容放在折叠行的 `title` 与展开体里。旧版允许换行（`overflow-wrap: anywhere`），
+ * 于是一条带引号的 PowerShell 命令会铺满 5~8 行、把「这一轮做了什么」挤出视野——
+ * 单行化之后每条调用恰好占一行，整轮才可扫。
+ */
+.f-tool__target {
+  grid-column: 3;
+  grid-row: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: var(--f-tool-mono);
+  line-height: 1.5;
+  color: var(--text);
+}
+
+/* 目录段：淡一档。文件名亮，才看得出「落在哪个文件上」 */
+.f-tool__dir {
+  color: var(--text-faint);
+}
+
+.f-tool__file {
+  color: var(--bright);
+  font-weight: 600;
+}
+
+/* 行范围后缀：与文件名同一行，用强调色把「文件」与 `:100-200` 分开 */
+.f-tool__range {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 说明类（命令的 `description`）：人读的一句话，比例字体、常规字重。
+   与路径类共用同一列，但去掉了等宽与加粗——它是话，不是标识符。 */
+.f-tool__target--info {
+  font-family: var(--font-sans);
+  font-weight: 400;
+}
+
+/*
+ * 读数区：第 4 列里的两个**定宽格子**（`--f-meter-c1/c2`）。
+ *
+ * 不能把两格直接摆在折叠头的大栅格里——它们会变成两**列**，列数就随工具变了；
+ * 也不能把格宽改成 `auto` / `max-content`——那样格宽就回到「内容算」，
+ * 同一含义的读数就不再落在同一条竖线上（`toolCardLayout.test.mjs` 守着）。
+ *
+ * ## 不得裁字（2026-11 操作者截图：`err 2 行` 被裁成 `err 2 亍`）
+ *
+ * 旧实现用 `text-overflow: ellipsis` 兑底，而裁掉的恰好是「行」字右半边——
+ * 屏幕上是两个字挤成一个怪字，比不显示更糟。现在的防线：
+ * ① 格宽按**真机实测**的最宽读数定（量法见 `.f-tool` 的 `--f-meter-c1/c2` 注释）；
+ * ② `text-overflow` 已删——`overflow: hidden` 只作为极端情况下的兑底，
+ *    宁可少一截也不把字切成半个（有省略号反而让人以为“后面还有”，
+ *    而这些读数本来就没有“后面”）。
+ */
+.f-tool__meter {
+  grid-column: 4;
+  grid-row: 1;
+  display: flex;
+  justify-content: flex-start;
+  gap: 10px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.f-tool__stat {
+  white-space: nowrap;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.f-tool__stat:first-child {
+  flex: none;
+  width: var(--f-meter-c1);
+}
+
+.f-tool__stat:last-child {
+  flex: none;
+  width: var(--f-meter-c2);
+}
+
+/* 状态：定宽胶囊，右边缘对齐成一条竖线 */
+.f-tool__state {
+  grid-column: 5;
+  grid-row: 1;
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.f-tool__pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 17px;
+  min-width: 34px;
+  max-width: 100%;
+  padding: 0 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.f-tool__pill--ok {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.f-tool__pill--fail {
+  border-color: var(--err);
+  color: var(--err);
+}
+
+.f-tool__pill--run {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.f-tool__add {
+  color: var(--diff-add-text);
+}
+
+.f-tool__del {
+  color: var(--diff-del-text);
+}
+.f-tool__body {
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+/* 展开体首行：机器事实（原始工具名 + call_id）。想要它们的人在这里拿到 */
+.f-tool__raw {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: 2px var(--sp-2);
+  border-bottom: 1px dashed var(--line);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+}
+
+.f-tool__raw code {
+  color: var(--text-dim);
+}
+
+}

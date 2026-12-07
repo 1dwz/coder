@@ -1,0 +1,970 @@
+@layer feature {
+/* panels.css — 侧栏、右栏面板、待办块、子代理块、Git 块。
+ *
+ * 本文件是 features.css 按关心点切出来的一片（2026-12），层与顺序都没变：
+ * 每片自带 `@layer feature { … }`，同名层的规则按**出现顺序**累积，
+ * 所以 main.tsx 里的 import 顺序 = 原文件里这些段的顺序，改顺序会改同权重声明的胜负。
+ * 切分是纯搬家（语义一行未改），判据见 gates/fileSize.test.mjs 与 narrowLayout ⑧。
+ */
+/* ---- 侧栏（2026-10-27 重设计） ----
+ * 四段式：新建 → 搜索 → 分组列表（置顶/工作区）→ 底部设置。
+ * 层级靠「分组头小一号 + 会话行缩进 + 行尾时间」，不再让分组头与会话行长得一样。
+ */
+.f-sidebar {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-2) var(--sp-1);
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  min-height: 0;
+}
+
+.f-sidebar__actions {
+  display: flex;
+}
+
+.f-sidebar__actions .u-btn {
+  flex: 1;
+  justify-content: center;
+}
+
+.f-sidebar__search {
+  position: relative;
+}
+
+.f-sidebar__search .u-input {
+  padding: 3px 24px 3px 8px;
+  background: var(--panel-2);
+  border-color: var(--line);
+}
+
+.f-sidebar__search .u-input:focus {
+  background: var(--bg);
+}
+
+/* 原生 search 清除按钮是浏览器配色（蓝），与终端主题冲突；用下面自绘的 × */
+.f-sidebar__search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.f-sidebar__clear {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  color: var(--text-faint);
+}
+
+.f-sidebar__clear:hover {
+  color: var(--text);
+  background: var(--panel);
+}
+
+.f-sidebar__scroll {
+  overflow: auto;
+  min-height: 0;
+  font-size: var(--fs-115);
+}
+
+.f-sidebar__section {
+  padding: 2px 4px;
+  margin: var(--sp-1) 0 2px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  letter-spacing: 0.06em;
+}
+
+.f-sidebar__ws {
+  margin-bottom: var(--sp-1);
+}
+
+.f-sidebar__ws-head {
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-sm);
+}
+
+.f-sidebar__ws-head:hover {
+  background: var(--panel-2);
+}
+
+.f-sidebar__ws-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  /* min-height 而不是 padding：分组头与右侧的三个 24px 图标按钮同高
+     （修前实测 23.6px，比同一行的 ＋ / ✎ / ☆ 矮半像素，行内基线看着发虚） */
+  min-height: 24px;
+  padding: 0 4px;
+  text-align: left;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+}
+
+.f-sidebar__ws--pinned .f-sidebar__ws-label {
+  color: var(--text);
+}
+
+.f-sidebar__chev {
+  flex: none;
+  width: 10px;
+  color: var(--text-faint);
+}
+
+.f-sidebar__ws-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.f-sidebar__ws-count {
+  margin-left: auto;
+  color: var(--text-faint);
+}
+
+/* 置顶但无会话：压成一行「目录名 ＋ ★」 */
+.f-sidebar__ws-new {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-1);
+  /* 与 `.f-sidebar__ws-toggle` 同高：两种分组头形态并排出现时不该差半像素 */
+  min-height: 24px;
+  padding: 0 4px;
+  text-align: left;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+}
+
+.f-sidebar__ws-new:hover {
+  color: var(--text);
+}
+
+.f-sidebar__ws-plus {
+  flex: none;
+  color: var(--text-faint);
+  opacity: 0.45;
+}
+
+.f-sidebar__ws-new:hover .f-sidebar__ws-plus {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.f-sidebar__pin {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  color: var(--text-faint);
+  opacity: 0.55;
+}
+
+.f-sidebar__pin:hover {
+  opacity: 1;
+  background: var(--panel);
+  color: var(--warn);
+}
+
+/*
+ * 有会话的工作区行上的「＋」。
+ *
+ * 与空置顶那行的 `.f-sidebar__ws-plus` 同一语义（都是「在此工作区新建会话」），
+ * 但这里必须是**独立的可点按钮**：空置顶那行把整个标签做成按钮，用户点名字就跑
+ * `会话；含会话的分组头点名字是「展开/折叠」，所以 ＋ 必须自己是一个按钮。
+ * 常显 `opacity: .5` 而不是靠 hover —— 触屏没有 hover（本仓同族缺陷踩过两次）。
+ */
+.f-sidebar__ws-add {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  opacity: 0.5;
+}
+
+.f-sidebar__ws-add:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--panel);
+  color: var(--accent);
+}
+
+.f-sidebar__ws-add:disabled {
+  cursor: default;
+  opacity: 0.8;
+}
+
+.f-sidebar__pin[aria-pressed='true'] {
+  opacity: 1;
+  color: var(--warn);
+}
+
+.f-sidebar__ws ul {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.f-sidebar__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  width: 100%;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  padding: 3px 6px 3px 18px;
+  border-left: 2px solid transparent;
+  color: var(--text-dim);
+}
+
+/*
+ * 行尾的「排队数 + 时间」是一个**独立右对齐块**。
+ *
+ * 为什么不让它们各自 `flex: none` 散在行里：时间字符串的长度会变
+ * （`00:16` / `10-28` / `2025-12-31`），于是同一列里各行的时间左缘参差，
+ * 而排队徽标又插在时间前面，两处一起漂。把它俩包一层 `margin-left: auto` 的
+ * flex 容器后，右缘严格对齐、内部从左到右排列（2026-11 操作者截图指出）。
+ */
+.f-sidebar__meta {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-left: auto;
+  /* 时间用固定宽度数字，避免 `1` 与 `8` 占宽不同造成抖动 */
+  font-variant-numeric: tabular-nums;
+}
+
+/* 会话行容器：整行 = 「进入会话」按钮 + 并列的删除按钮。
+   两个都是独立 button（嵌套 button 是非法 HTML，点击命中会不可预测）。 */
+.f-sidebar__item {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.f-sidebar__item:hover .f-sidebar__del,
+.f-sidebar__del:focus-visible {
+  opacity: 1;
+}
+
+.f-sidebar__del {
+  flex: none;
+  /* 24×24：与同一行的改名铅笔同尺寸。修前 20×20，比它旁边那颗还小，
+     而它是**不可撤销**的动作（两步确认就是为了这个）。 */
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  line-height: 1;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+
+.f-sidebar__del:hover {
+  background: var(--err);
+  color: var(--bg);
+  opacity: 1;
+}
+
+/*
+ * 确认态：红色**描边 + 红字 + 透明底**，鼠标悬停时才是实心红底 + 反色字。
+ *
+ * 2026-10-27 实拍缺陷：确认态把文字染红（`color: var(--err)`），而它和 `:hover`
+ * 同特异性、后者在前 —— 一旦鼠标停在按钮上，背景变 `--err` 红底、文字又是 `--err`
+ * 红字，**红字落在红底上完全看不见**，界面上只剩一个空的红色圆角块。
+ * 因此这里必须把「确认态」和「确认态 + hover」两档分开写，两档的文字颜色都要可读。
+ */
+.f-sidebar__item--confirm .f-sidebar__del {
+  width: auto;
+  padding: 0 5px;
+  border-color: var(--err);
+  color: var(--err);
+  font-family: var(--font-mono);
+  opacity: 1;
+}
+
+.f-sidebar__item--confirm .f-sidebar__del:hover {
+  background: var(--err);
+  color: var(--bg);
+}
+
+.f-sidebar__item--confirm .f-sidebar__row {
+  border-left-color: var(--err);
+}
+
+/*
+ * 触屏没有 hover：`opacity: 0` 会让删除按钮**永远看不见、点不到**（移动端就等于
+ * 没有删除功能）。指针为粗粒度时一律常显，并放大到可点尺寸（36px 触控目标）。
+ */
+@media (hover: none), (pointer: coarse) {
+  .f-sidebar__del {
+    opacity: 1;
+    width: 28px;
+    height: 28px;
+    font-size: var(--fs-13);
+  }
+
+  .f-sidebar__item--confirm .f-sidebar__del {
+    width: auto;
+    padding: 0 var(--sp-1);
+  }
+}
+
+.f-sidebar__row:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.f-sidebar__row--active {
+  background: var(--panel-2);
+  border-left-color: var(--accent);
+  color: var(--bright);
+}
+
+.f-sidebar__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: transparent;
+  flex: none;
+}
+
+.f-sidebar__dot[data-running='true'] {
+  background: var(--ok);
+}
+
+/*
+ * 「结束了但没看过」：琥珀色 + **方形**，与运行中的绿圆点用颜色之外的通道区分
+ * （色觉障碍下仍可分辨）；打开会话即清。
+ */
+.f-sidebar__dot[data-unseen='true'] {
+  background: var(--warn);
+  border-radius: 1px;
+  width: 6px;
+  height: 6px;
+}
+
+/*
+ * 「在等你作答」：14px 的 ? 圆环。用字母通道，不只靠颜色；与运行中的绿点并存
+ * （run 仍在跑，只是被提问阻塞）。
+ */
+.f-sidebar__ask {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--warn);
+  border-radius: 50%;
+  color: var(--warn);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 12px;
+  text-align: center;
+}
+
+.f-sidebar__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-sidebar__queued {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--warn);
+}
+
+.f-sidebar__time {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  /* 定宽：`00:16` 与 `10-28` 长度相同，跨年那档会更长——
+     `tabular-nums` 只解决数字宽度，长度差靠右对齐吸收（见 `.f-sidebar__meta`） */
+  text-align: right;
+}
+
+.f-sidebar__empty {
+  padding: 2px 6px 2px 18px;
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+}
+
+.f-sidebar__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  border-top: 1px solid var(--line);
+  padding-top: var(--sp-1);
+}
+
+.f-sidebar__count {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+}
+
+.f-sidebar__hint {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  padding: 2px 4px;
+}
+
+.f-sidebar__hint--err {
+  color: var(--err);
+}
+
+/*
+ * 提示行里的行内动作（「重试」「新建一个」）。
+ *
+ * 为什么不做成 `Button`：它出现在**一行文字中间**，带边框的按钮会把
+ * 「会话列表读取失败」这句提示挤成两行、并在窄屏撑坏侧栏宽度。
+ * 用链接样式（下划线 + 强调色）既表明可点，又不改变行高与换行。
+ */
+.f-sidebar__retry {
+  color: var(--accent);
+  text-decoration: underline;
+  font-size: inherit;
+  padding: 0 2px;
+}
+
+.f-sidebar__retry:hover {
+  color: var(--bright);
+}
+
+/* ---- 右栏面板 ----
+ *
+ * 三块读数（待办 / Git / 运行）纵向排列，各自成一框（`Box`）。
+ * 每块内部都是「标签 + 读数」的窄列，因此这里只管**排版骨架**，颜色一律走令牌。
+ */
+.f-panels {
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+  padding: var(--sp-2);
+  overflow: auto;
+  display: grid;
+  gap: var(--sp-2);
+  align-content: start;
+  font-size: var(--fs-115);
+  min-height: 0;
+}
+
+/*
+ * 块标题：左边是名字，右边是读数/徽标。
+ *
+ * `min-width: 0` + `nowrap` 的两个子项必须分开写：标题行是 flex，`.f-panels__title`
+ * 若不带 `min-width: 0`，窄列（268px 减去两侧内边距）会被「待办 3/8 上次任务」
+ * 这一串顶宽撑出容器 51px，而页面上完全看不出来。
+ */
+.f-panels__title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.f-panels__title-meta {
+  margin-left: auto;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+/*
+ * 指标卡（内存 / 运行时长 / 库体积）。
+ *
+ * 为什么只有这三个做成卡片：「一个数 + 单位」的读数适合扫，而 `7/8 已连`
+ * 「活跃 0，等待 0」这类**比例式**读数放进卡片会变成两行小字，
+ * 反而比键值行更难比较。两类分开，各自用最合适的形态。
+ */
+.f-panels__metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(84px, 100%), 1fr));
+  gap: var(--sp-1);
+  margin-bottom: var(--sp-2);
+  min-width: 0;
+}
+
+.f-panels__metric {
+  display: grid;
+  gap: 1px;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  min-width: 0;
+}
+
+.f-panels__metric-k {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.f-panels__metric-v {
+  color: var(--bright);
+  font-family: var(--font-mono);
+  font-size: var(--fs-115);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 状态圆点：语义色的第二通道（文字始终在场，色盲用户不丢信息） */
+.f-panels__dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.f-panels__dot--ok {
+  background: var(--ok);
+}
+.f-panels__dot--warn {
+  background: var(--warn);
+}
+.f-panels__dot--dim {
+  background: var(--text-faint);
+}
+.f-panels__dot--err {
+  background: var(--err);
+}
+
+/*
+ * 诊断折叠区（2026-11-17 用户评审：右栏把「内存 / 运行时长 / 库体积 / 构建」与
+ * 活数据堆成一团，真正要盯的只有连接与队列）。默认折叠，需要时展开。
+ *
+ * 样式只做最低限度：`summary` 有默认的三角标记，沿用浏览器语义（键盘可达、无需额外 ARIA）。
+ */
+.f-panels__diag {
+  margin-top: var(--sp-2);
+  border-top: 1px solid var(--border);
+  padding-top: var(--sp-1);
+}
+
+.f-panels__diag > summary {
+  cursor: pointer;
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  user-select: none;
+  /* 诊断折叠条 24px：修前实测 225×17.6，右栏里唯一的可点项反而是最矮的 */
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+}
+
+.f-panels__diag > summary:hover {
+  color: var(--text-dim);
+}
+
+.f-panels__kv {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px var(--sp-2);
+  margin: 0;
+  align-items: baseline;
+}
+
+.f-panels__kv dt {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.f-panels__kv dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.f-panels__mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+}
+
+.f-panels__list {
+  display: grid;
+  gap: 2px;
+  font-size: var(--fs-115);
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-1) 0 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+
+/* 紧凑变体：块内清单（待办 / git 文件）不需要再画一条分隔线，
+   它们本身就是该块的内容而不是「附在读数表后面的一份清单」。 */
+.f-panels__list--tight {
+  margin: var(--sp-1) 0 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.f-panels__list button {
+  text-align: left;
+  color: var(--text-dim);
+  width: 100%;
+}
+
+.f-panels__list button:hover {
+  color: var(--text);
+}
+
+/* 当前会话那一行给一个静态强调（`aria-current`），而不是靠 hover 才认得出 */
+.f-panels__list button[aria-current='true'] {
+  color: var(--bright);
+  font-weight: 600;
+}
+
+.f-panels__hint {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.f-panels__err {
+  color: var(--err);
+  font-size: var(--fs-11);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.f-panels__dim {
+  color: var(--text-faint);
+}
+
+/*
+ * 「只统计工作区 …」这一行。
+ *
+ * 它是**语义边界声明**而不是提示：读数非空时只覆盖那个子目录，而用户很容易把
+ * 「3 个改动」读成「整个仓库只有 3 个」。因此给它独立一行、可折行（前缀可能是
+ * `crates/app/src/` 这种长串），并且不省略——省略号会让 `work/mine/` 变成 `work…`，
+ * 那恰好是唯一需要看清的部分。
+ */
+.f-panels__scope {
+  font-size: var(--fs-11);
+  margin: 0 0 var(--sp-1);
+  overflow-wrap: anywhere;
+}
+
+/* ---- 待办块 ---- */
+
+/* 进度条：整条 4px，填充用强调色。
+ *
+ * 为什么不给数字（`3/8`）：数字在标题右侧已经有了，这里要的是「还剩多少」的一眼形状。
+ * 两层通道：形状 + 标题里的读数，色盲用户不会丢信息。 */
+.f-panels__progress {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--panel-3);
+  overflow: hidden;
+  margin-bottom: var(--sp-1);
+}
+
+.f-panels__progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 200ms ease-out;
+}
+
+.f-todos {
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-115);
+}
+
+/*
+ * 一条待办。**这个文件里唯一会写到 `flex: none` 的地方**：状态字形不可压缩
+ * （它是 6px 宽的单字），而文本项必须 `min-width: 0` 才能折行——
+ * 两者的分工写在这里，别在别处再补一次。
+ */
+.f-todos__item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  min-width: 0;
+  color: var(--text);
+}
+
+.f-todos__mark {
+  flex: none;
+  width: 10px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+}
+
+.f-todos__text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 四档状态：字形 + 颜色双通道（字形由 TSX 给，这里只管颜色） */
+.f-todos__item--in_progress {
+  color: var(--bright);
+  font-weight: 600;
+}
+
+.f-todos__item--in_progress .f-todos__mark {
+  color: var(--accent);
+}
+
+.f-todos__item--completed {
+  color: var(--text-dim);
+}
+
+.f-todos__item--completed .f-todos__mark {
+  color: var(--ok);
+}
+
+.f-todos__item--completed .f-todos__text {
+  text-decoration: line-through;
+  text-decoration-color: var(--text-faint);
+}
+
+.f-todos__item--cancelled {
+  color: var(--text-faint);
+}
+
+.f-todos__item--cancelled .f-todos__text {
+  text-decoration: line-through;
+  text-decoration-color: var(--text-faint);
+}
+
+.f-todos__item--cancelled .f-todos__mark {
+  color: var(--err);
+}
+
+/* ---- 子代理块 ---- */
+
+/*
+ * 一条一个子代理。行间 1px 分隔、与工具行同一密度取向：右栏只有 268px 宽，
+ * 每条都要在一眼之内说完「谁、什么状态、能不能点」。
+ */
+.f-subagents {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-115);
+}
+
+.f-subagents__item {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 0;
+  border-top: 1px solid var(--panel-3);
+}
+
+.f-subagents__item:first-child {
+  border-top: none;
+}
+
+/* 头部：状态胶囊 + 标题按钮。标题是按钮（点开子代理会话），所以要有可点的视觉。 */
+.f-subagents__head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.f-subagents__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-subagents__title:hover {
+  color: var(--bright);
+  text-decoration: underline;
+}
+
+.f-subagents__meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+}
+
+/* 「停止」是**真动作**（`POST /api/runs/:id/cancel`），所以它长得像一个按钮而不是文字链接；
+ * 悬停用 `--err` 提示它不可撤销。 */
+.f-subagents__act {
+  margin-left: auto;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.f-subagents__act:hover:not(:disabled) {
+  color: var(--err);
+  border-color: var(--err);
+}
+
+.f-subagents__act:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/*
+ * 结论折叠：默认一行，点开看全文。
+ *
+ * `<pre>` 而不是 Markdown：结论里常含代码块与路径，转 Markdown 会把缩进吃掉
+ * （与 `ReasoningBlock` / `CheckpointCard` 同一取向）。`overflow-wrap: anywhere`
+ * 保证一长串路径不会把 268px 的右栏撑出横向滚动条。
+ */
+.f-subagents__summary > summary {
+  cursor: pointer;
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+}
+
+.f-subagents__summary > pre {
+  margin: 2px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-dim);
+}
+
+/* ---- Git 块 ---- */
+
+.f-panels__git-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  margin-bottom: var(--sp-1);
+  min-width: 0;
+}
+
+/* 分支名是最长的可压缩项（`feat/frontend-term` 实测 130px） */
+.f-panels__git-branch {
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-115);
+  color: var(--bright);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ahead/behind 是 ≤4 字符的读数：不可压，压了就只剩一个箭头 */
+.f-panels__git-ab {
+  flex: none;
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.f-panels__git-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin-bottom: var(--sp-1);
+}
+
+.f-panels__git-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  min-width: 0;
+  font-size: var(--fs-11);
+}
+
+/* 两个状态字符固定两格宽：`M ` 与 ` M` 的差别是这一列存在的全部理由 */
+.f-panels__git-xy {
+  flex: none;
+  width: 18px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  white-space: pre;
+}
+
+.f-panels__git-xy--ok {
+  color: var(--ok);
+}
+.f-panels__git-xy--warn {
+  color: var(--warn);
+}
+.f-panels__git-xy--err {
+  color: var(--err);
+}
+.f-panels__git-xy--dim {
+  color: var(--text-faint);
+}
+
+/* 路径：长路径必须折行（`crates/app/src/…` 在 268px 里放不下），
+   而 `min-width: 0` 是它真的能折的前提。 */
+.f-panels__git-path {
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+}

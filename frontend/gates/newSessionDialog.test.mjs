@@ -25,6 +25,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
+import { readFeatureCssStripped } from './featureCss.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const read = (p) => readFileSync(join(ROOT, p), 'utf8')
@@ -41,7 +42,7 @@ const DIALOG = stripJs(read('src/features/sidebar/NewSessionDialog.tsx'))
 const MODEL = stripJs(read('src/features/sidebar/workspaceModel.ts'))
 const MODAL = stripJs(read('src/ui/Modal.tsx'))
 const SIDEBAR = stripJs(read('src/features/sidebar/Sidebar.tsx'))
-const CSS = stripCss(read('src/styles/features.css'))
+const CSS = readFeatureCssStripped()
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])

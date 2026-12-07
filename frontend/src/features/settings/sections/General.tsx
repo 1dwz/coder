@@ -127,7 +127,7 @@ function AppearanceSection() {
         }
       />
       {/*
-        工具行密度：`--tool-density` 一变，`features.css` 里 `[data-tool-density]`
+        工具行密度：`--tool-density` 一变，`styles/feature/thread.css` 里 `[data-tool-density]`
         那三档就生效。只改行距与字号、**不改列宽**——列宽一旦随密度变，
         不同档的读数起点会落在不同位置（与主题无关，是另一回事）。
       */}

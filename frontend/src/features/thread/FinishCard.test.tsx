@@ -343,7 +343,7 @@ describe('结论卡：md 块是正文，不折叠（2026-11 操作者截图报�
     // 那仍然是二次操作。判据在这里钉住「不许出现限高容器」。
     const { container } = renderCard(result({ blocks: [{ t: 'md', v: 'x\ny' }] }))
     expect(container.querySelector('.f-finish__md details')).toBeNull()
-    // 样式层面由 features.css 保证；这里只确认没有内嵌的可滚容器
+    // 样式层面由 `styles/feature/toolview.css` 保证；这里只确认没有内嵌的可滚容器
     expect(container.querySelector('.f-finish__md > *')?.className ?? '').not.toContain('scroll')
   })
 })

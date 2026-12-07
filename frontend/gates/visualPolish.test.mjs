@@ -29,13 +29,14 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
+import { readFeatureCssStripped } from './featureCss.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 
 /** 剥注释：注释里的示例声明曾让 `narrowLayout` 与 `tokens` 假绿（本仓记过两次）。 */
 const stripCssComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '')
 
-const FEATURES = stripCssComments(readFileSync(join(ROOT, 'src/styles/features.css'), 'utf8'))
+const FEATURES = readFeatureCssStripped()
 const UI = stripCssComments(readFileSync(join(ROOT, 'src/ui/ui.css'), 'utf8'))
 const TOKENS_RAW = readFileSync(join(ROOT, 'src/styles/tokens.css'), 'utf8')
 const TOKENS = stripCssComments(TOKENS_RAW)
@@ -110,7 +111,7 @@ function pxOf(body, prop) {
 // ---------------------------------------------------------------------------
 
 t('自检：四份语料都取到了足量内容（路径写错会让下面几条全绿）', () => {
-  assert.ok(FEATURES.length > 20000, `features.css 只读到 ${FEATURES.length} 字符——路径不对`)
+  assert.ok(FEATURES.length > 20000, `feature 树（styles/feature/*.css）只读到 ${FEATURES.length} 字符——路径不对`)
   assert.ok(UI.length > 3000, `ui.css 只读到 ${UI.length} 字符——路径不对`)
   assert.ok(TOKENS.length > 2000, `tokens.css 只读到 ${TOKENS.length} 字符——路径不对`)
   assert.ok(MODEL.length > 5000, `settingsModel.ts 只读到 ${MODEL.length} 字符——路径不对`)

@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url'
 import { parse } from '@babel/parser'
 
 import { runCases } from './testRunner.mjs'
+import { readFeatureCssStripped } from './featureCss.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 
@@ -33,7 +34,7 @@ function stripCssComments(src) {
 }
 
 const UI = stripCssComments(readFileSync(join(ROOT, 'src/ui/ui.css'), 'utf8'))
-const FEATURES = stripCssComments(readFileSync(join(ROOT, 'src/styles/features.css'), 'utf8'))
+const FEATURES = readFeatureCssStripped()
 const TOKENS = stripCssComments(readFileSync(join(ROOT, 'src/styles/tokens.css'), 'utf8'))
 const FIELD_TSX = readFileSync(join(ROOT, 'src/ui/Field.tsx'), 'utf8')
 const SETTINGS_UI = readFileSync(join(ROOT, 'src/features/settings/ui.tsx'), 'utf8')
@@ -66,7 +67,7 @@ const has = (body, re) => re.test(body)
 
 t('自检：四份 CSS 与四个组件源码都取到了足量内容（路径写错会让下面全绿）', () => {
   assert.ok(UI.length > 3000, `ui.css 只读到 ${UI.length} 字符——路径不对`)
-  assert.ok(FEATURES.length > 20000, `features.css 只读到 ${FEATURES.length} 字符——路径不对`)
+  assert.ok(FEATURES.length > 20000, `feature 树（styles/feature/*.css）只读到 ${FEATURES.length} 字符——路径不对`)
   assert.ok(TOKENS.length > 2000, `tokens.css 只读到 ${TOKENS.length} 字符——路径不对`)
   for (const [name, src] of [
     ['Field.tsx', FIELD_TSX],
@@ -480,7 +481,7 @@ t('⑥′ 发送是主操作：实心色底 + 反色字，且箭头不进可访�
 t('⑦ 正文不再有折叠样式（`.f-msg--folded` 必须已删除）', () => {
   assert.ok(
     !/\.f-msg--folded\b/.test(FEATURES),
-    'features.css 里还有 .f-msg--folded 规则——折叠已删除，留着它只会让下一个人按它接线',
+    'feature 树里还有 .f-msg--folded 规则——折叠已删除，留着它只会让下一个人按它接线',
   )
   const thread = readFileSync(join(ROOT, 'src/features/thread/Thread.tsx'), 'utf8')
   // 正文渲染在 2026-12 搬进 `RowView.tsx`（与「查看被折叠的原文」共用），
@@ -676,7 +677,7 @@ t('⑫ 散文收窄到 --prose-width，而代码块与表格保持满宽', () =>
   const proseRule = /:where\(([^)]*)\)\s*\{([^}]*)\}/.exec(FEATURES)
   assert.ok(
     proseRule,
-    'features.css 缺 `:where(...)` 散文收窄规则——散文会铺满整行（宽屏下超过可读行长）',
+    'feature 树缺 `:where(...)` 散文收窄规则——散文会铺满整行（宽屏下超过可读行长）',
   )
   const selectors = proseRule[1]
   for (const el of ['p', 'ul', 'ol', 'blockquote']) {
@@ -701,7 +702,7 @@ t('⑫ 散文收窄到 --prose-width，而代码块与表格保持满宽', () =>
 
   // ④ `.f-md` 本身不带 max-width：带了就会连 pre/table 一起收，
   //    而且上面 ② 的点名就失去意义（等于两处各管一半）。
-  const mdBody = block(FEATURES, '.f-md', 'features.css')
+  const mdBody = block(FEATURES, '.f-md', 'feature 树')
   assert.ok(
     !has(mdBody, /max-width\s*:/),
     '`.f-md` 自身不得设 max-width —— 那会把 pre / table 一起收窄，' +

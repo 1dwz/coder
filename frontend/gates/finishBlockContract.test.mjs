@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
+import { readFeatureCssStripped } from './featureCss.mjs'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const RUST = join(ROOT, 'crates/app/src/finish.rs')
@@ -34,9 +35,7 @@ const tsx = readFileSync(TSX, 'utf8')
 /** 剥注释：注释里的示例声明曾让 `narrowLayout` 与 `tokens` 假绿（本仓记过两次）。 */
 const stripCssComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '')
 
-const FEATURES_CSS = stripCssComments(
-  readFileSync(join(ROOT, 'frontend/src/styles/features.css'), 'utf8'),
-)
+const FEATURES_CSS = readFeatureCssStripped()
 const PEEK_TSX = readFileSync(join(ROOT, 'frontend/src/features/thread/FilePeek.tsx'), 'utf8')
 const UI_CSS = stripCssComments(readFileSync(join(ROOT, 'frontend/src/ui/ui.css'), 'utf8'))
 
@@ -47,7 +46,7 @@ function cssRule(css, selector) {
   // 允许行首缩进：`ui.css` 整份包在 `@layer` 里，选择器带 2 空格缩进（写死不缩进会让
   // 查 `.u-modal--xl` 时报“改名或删掉”——而它明明在）。
   const m = new RegExp(`(?:^|\\n)[ \\t]*${esc}\\s*\\{([^}]*)\\}`, 'm').exec(css)
-  assert.ok(m, `features.css 里找不到规则 ${selector}（改名或删掉都要同步本门禁）`)
+  assert.ok(m, `feature 树里找不到规则 ${selector}（改名或删掉都要同步本门禁）`)
   return m[1]
 }
 

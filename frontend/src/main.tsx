@@ -5,7 +5,17 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import '@/styles/tokens.css'
 import '@/styles/base.css'
 import '@/app/app.css'
-import '@/styles/features.css'
+// `features.css` 已按关心点切成 `styles/feature/` 下的七片（2026-12，纯搬家）。
+// **import 顺序 = 原文件里这些段的顺序**：每片都挂同一个 `@layer feature`，
+// 同名层的规则按出现顺序累积，所以调换任意两行都会改变同权重声明的胜负，
+// 而这种错没有任何测试会红（判据见 gates/fileSize.test.mjs 与 narrowLayout ⑧）。
+import '@/styles/feature/thread.css'
+import '@/styles/feature/toolview.css'
+import '@/styles/feature/composer.css'
+import '@/styles/feature/panels.css'
+import '@/styles/feature/settings.css'
+import '@/styles/feature/settings-fields.css'
+import '@/styles/feature/notice.css'
 import { App } from '@/app/App'
 import { applyFontScale, applyTheme, applyToolDensity, readFontScale, readTheme, readToolDensity, prefersLightNow, resolveTheme } from '@/app/theme'
 

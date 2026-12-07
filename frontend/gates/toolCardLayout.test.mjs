@@ -38,11 +38,12 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
+import { readFeatureCss } from './featureCss.mjs'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const read = (p) => readFileSync(join(ROOT, p), 'utf8')
 
-const CSS = read('frontend/src/styles/features.css')
+const CSS = readFeatureCss()
 const CARD = read('frontend/src/features/thread/toolview/ToolCard.tsx')
 const TYPES = read('frontend/src/features/thread/toolview/types.ts')
 const SHELL = read('frontend/src/features/thread/toolview/presenters/shell.ts')
@@ -72,12 +73,12 @@ function rule(selector) {
   const css = stripCss(CSS)
   const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const m = new RegExp(`(?:^|[},])\\s*${esc}\\s*\\{([^}]*)\\}`, 'm').exec(css)
-  assert.ok(m, `features.css 里找不到 ${selector} 的规则`)
+  assert.ok(m, `feature 树里找不到 ${selector} 的规则`)
   return m[1]
 }
 
 t('自检：读到了足量源码（路径写错会让所有断言对着空串通过）', () => {
-  assert.ok(CSS.length > 1000, `features.css 只读到 ${CSS.length} 字符`)
+  assert.ok(CSS.length > 1000, `feature 树只读到 ${CSS.length} 字符`)
   assert.ok(CARD.length > 1000, `ToolCard.tsx 只读到 ${CARD.length} 字符`)
   assert.ok(/grid-template-columns/.test(CSS), 'CSS 里没有任何 grid-template-columns——文件可能读错了')
 })
@@ -470,7 +471,7 @@ t('⑫ 只读折叠组复用工具行外壳（不另造第二份五列栅格）'
   assert.doesNotMatch(
     READ_ONLY_RUN,
     /grid-template/,
-    '折叠组自己写栅格：列宽只能住在 features.css 的 `.f-tool__head`（手机端回落也在那里）',
+    '折叠组自己写栅格：列宽只能住在 feature 树里 `.f-tool__head`（手机端回落也在那里）',
   )
 })
 

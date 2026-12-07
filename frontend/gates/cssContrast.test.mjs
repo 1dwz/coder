@@ -22,6 +22,7 @@ import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
+import { readFeatureCss } from './featureCss.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const SRC = join(ROOT, 'src')
@@ -84,7 +85,7 @@ t('每个 CSS 文件都能被解析出块（解析器失配会让上一条空转
 
 t('删除按钮的确认态存在可读的 hover 覆盖（本轮的回归点）', () => {
   // 判据不是「样式表里出现过某选择器」，而是「确认态的 hover 把文字色换成了与背景不同的一档」。
-  const css = readFileSync(join(SRC, 'styles/features.css'), 'utf8')
+  const css = readFeatureCss()
   const m = /\.f-sidebar__item--confirm \.f-sidebar__del:hover\s*\{([^}]*)\}/.exec(css)
   assert.ok(m, '缺少确认态 hover 规则：红底上的文字会沿用确认态的 --err，变成看不见的红字')
   const body = m[1]

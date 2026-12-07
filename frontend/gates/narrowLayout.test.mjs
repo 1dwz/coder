@@ -23,6 +23,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
+import { FEATURE_PIECES, readFeatureCssStripped } from './featureCss.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 
@@ -38,7 +39,7 @@ function stripCssComments(src) {
   return src.replace(/\/\*[\s\S]*?\*\//g, '')
 }
 
-const FEATURES = stripCssComments(readFileSync(join(ROOT, 'src/styles/features.css'), 'utf8'))
+const FEATURES = readFeatureCssStripped()
 const UI = stripCssComments(readFileSync(join(ROOT, 'src/ui/ui.css'), 'utf8'))
 const BASE = stripCssComments(readFileSync(join(ROOT, 'src/styles/base.css'), 'utf8'))
 const APP = stripCssComments(readFileSync(join(ROOT, 'src/app/app.css'), 'utf8'))
@@ -344,10 +345,10 @@ t('④″′ 网格容器必须显式夹住列（只写 rows 时隐式 auto 轨�
    */
   const grids = [
     ['app.css 的 .app__main', APP, '.app__main'],
-    ['features.css 的 .f-thread', FEATURES, '.f-thread'],
-    ['features.css 的 .f-composer', FEATURES, '.f-composer'],
-    ['features.css 的 .f-queue', FEATURES, '.f-queue'],
-    ['features.css 的 .f-queue__list', FEATURES, '.f-queue__list'],
+    ['feature 树 的 .f-thread', FEATURES, '.f-thread'],
+    ['feature 树 的 .f-composer', FEATURES, '.f-composer'],
+    ['feature 树 的 .f-queue', FEATURES, '.f-queue'],
+    ['feature 树 的 .f-queue__list', FEATURES, '.f-queue__list'],
   ]
   const bad = []
   for (const [name, css, sel] of grids) {
@@ -644,7 +645,11 @@ t('⑧ 每份 CSS 的花括号必须配平（未闭合的 `@layer` 会静默让�
    * 反向对照（已实测）：把 `features.css` 末尾的收尾 `}` 删掉，本用例红。
    */
   const files = [
-    ['src/styles/features.css', FEATURES],
+    // feature 树是七片，逐片配平：漏一片等于放过一整块（每片都自带 `@layer feature {`）
+    ...FEATURE_PIECES.map((rel) => [
+      `src/${rel}`,
+      stripCssComments(readFileSync(join(ROOT, 'src', rel), 'utf8')),
+    ]),
     ['src/ui/ui.css', UI],
     ['src/app/app.css', APP],
     ['src/styles/base.css', BASE],
@@ -676,22 +681,53 @@ t('⑧ 每份 CSS 的花括号必须配平（未闭合的 `@layer` 会静默让�
   )
 })
 
+t('⑧′ feature 树的 import 顺序与门禁读取顺序逐项相同', () => {
+  /*
+   * 为什么这条必须单独守：切分后每片都挂同一个 `@layer feature`，同名层的规则按
+   * **出现顺序**累积 —— 于是「哪一片先加载」直接决定同权重声明的胜负（后声明的赢），
+   * 而切换点恰恰是原文件里的段边界。这件事的失效形态完全静默：样式仍然全部加载、
+   * 选择器仍然都在，只是某几条覆盖反了过来，页面上表现为「某块的间距 / 宽度不对」，
+   * ⑧ 只查花括号配平、⑨ 只查 `.app__body` 不跨层，两条都不会红。
+   *
+   * 判据：`main.tsx` 里 `@/styles/feature/*.css` 的 import 序列 === `FEATURE_PIECES`。
+   * 两边只有一个真相——门禁的读取顺序就是浏览器真实的加载顺序。
+   *
+   * 反向对照（已实测）：把 `main.tsx` 里 thread 与 toolview 两行对调 → 本用例红并点名两处。
+   */
+  const main = readFileSync(join(ROOT, 'src/main.tsx'), 'utf8')
+  const imported = [...main.matchAll(/^import\s+'@\/(styles\/feature\/[^']+\.css)'/gm)].map((m) => m[1])
+  assert.ok(imported.length >= 2, `main.tsx 里只找到 ${imported.length} 条 feature 分片 import——写法变了`)
+  assert.deepEqual(
+    imported,
+    FEATURE_PIECES,
+    'main.tsx 的 feature 分片 import 顺序与 gates/featureCss.mjs 的读取顺序不一致。\n' +
+      '同名 @layer 的规则按出现顺序累积，顺序变了同权重声明的胜负就变了，而没有任何视觉断言会因此变红。\n' +
+      '修法：**两边一起改**（这一句是唯一真相，不要给门禁另铺一套顺序）。',
+  )
+  // 每片都必须存在且非空：片被删/被清空而 FEATURE_PIECES 没跟，会让整片规则从门禁语料里静默消失。
+  const empty = FEATURE_PIECES.filter((rel) => {
+    const src = readFileSync(join(ROOT, 'src', rel), 'utf8')
+    return stripCssComments(src).trim().length < 200
+  })
+  assert.deepEqual(empty, [], `这些分片几乎是空的（规则没搬过来？）：${empty.join('、')}`)
+})
+
 t('⑨ `.app__body` 的三档列宽必须与基规则在**同一份文件**（跨文件必然被层压掉）', () => {
   /*
    * 为什么「同一份文件」是硬判据而不是风格要求：
    *
-   * 三档列宽原本一半在 `app.css`（未分层，基规则），一半在 `features.css`
+   * 三档列宽原本一半在 `app.css`（未分层，基规则），一半在 `features.css`（现已切成 feature 树）
    * 的 `@layer feature` 里。层优先级**高于源顺序**，所以无论 import 顺序如何，
    * 层内的那三档都赢不了 —— 不是「某次抖动」，是必然。
    *
-   * 因此判据写成：`features.css` **不得**出现 `.app__body` 的列宽声明，
+   * 因此判据写成：feature 树**不得**出现 `.app__body` 的列宽声明，
    * 而 `app.css` 必须同时含基规则与两档 `@media` 覆盖。
    *
-   * 反向对照（已实测）：把 1180px 那一档挪回 `features.css`，本用例红。
+   * 反向对照（已实测）：把 1180px 那一档挪到 feature 树的任一分片里，本用例红。
    */
   assert.ok(
     !/\.app__body[^{}]*\{[^}]*grid-template-columns/.test(FEATURES),
-    'features.css 不得声明 .app__body 的 grid-template-columns —— 它在 @layer feature 里，' +
+    'feature 树不得声明 .app__body 的 grid-template-columns —— 它在 @layer feature 里，' +
       '会被 app.css 的未分层基规则压掉（实测 390px 下主区只有 252px，等于侧栏宽度）',
   )
   const base = block(APP, '.app__body')
@@ -780,10 +816,10 @@ t('⑩ 窄屏侧栏是**覆盖抽屉**，不是「隐藏后无处可达」', () 
 // ---------------------------------------------------------------------------
 
 t('自检：三条 CSS 都取到了足量规则（路径写错会让上面全绿）', () => {
-  assert.ok(FEATURES.length > 20000, `features.css 只读到 ${FEATURES.length} 字符——路径不对`)
+  assert.ok(FEATURES.length > 20000, `feature 树（styles/feature/*.css）只读到 ${FEATURES.length} 字符——路径不对`)
   assert.ok(UI.length > 3000, `ui.css 只读到 ${UI.length} 字符——路径不对`)
   assert.ok(APP.length > 1500, `app.css 只读到 ${APP.length} 字符——路径不对`)
-  assert.ok((FEATURES.match(/\.f-set__/g) ?? []).length >= 60, 'features.css 里 f-set 规则过少（设置弹窗样式没写进这棵树？）')
+  assert.ok((FEATURES.match(/\.f-set__/g) ?? []).length >= 60, 'feature 树里 f-set 规则过少（设置弹窗样式没写进这棵树？）')
 })
 
 await runCases(cases)

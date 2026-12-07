@@ -21,6 +21,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
+import { readFeatureCss } from './featureCss.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const read = (p) => readFileSync(join(ROOT, p), 'utf8')
@@ -35,7 +36,7 @@ const SIDEBAR = read('src/features/sidebar/Sidebar.tsx')
 const PANELS = read('src/features/panels/Panels.tsx')
 const APP_CSS = read('src/app/app.css')
 const UI_CSS = read('src/ui/ui.css')
-const FEATURES_CSS = read('src/styles/features.css')
+const FEATURES_CSS = readFeatureCss()
 
 const stripCssComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '')
 
@@ -65,7 +66,7 @@ t('① 设置弹窗内必须有提示条副本（否则弹窗自己发起的写�
 
   const css = stripCssComments(FEATURES_CSS)
   const m = /\.f-notice--inline\s*\{([^}]*)\}/.exec(css)
-  assert.ok(m, 'features.css 缺 .f-notice--inline 规则')
+  assert.ok(m, 'feature 树（styles/feature/notice.css）缺 .f-notice--inline 规则')
   assert.match(m[1], /max-width:\s*none/, '.f-notice--inline 不应用 --read-width 上限')
 
   /*

@@ -1,0 +1,606 @@
+@layer feature {
+/* notice.css — 提示 / 错误条，以及全仓唯一的响应式覆盖块。
+ *
+ * 本文件是 features.css 按关心点切出来的一片（2026-12），层与顺序都没变：
+ * 每片自带 `@layer feature { … }`，同名层的规则按**出现顺序**累积，
+ * 所以 main.tsx 里的 import 顺序 = 原文件里这些段的顺序，改顺序会改同权重声明的胜负。
+ * 切分是纯搬家（语义一行未改），判据见 gates/fileSize.test.mjs 与 narrowLayout ⑧。
+ */
+/* ---- 提示 / 错误条（输入区正上方，与输入区同列同宽） ----
+ *
+ * 为什么 `width: 100%` 必须写死：`.app__main` 是 grid 列，单写 `margin: 0 auto`
+ * 会顶掉子项默认的 stretch，条子改成按内容定宽 —— 长错误文案会把整条撑到
+ * 比输入区宽（旧树实测 1662px vs 900px）。
+ */
+.f-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  width: 100%;
+  max-width: var(--read-width);
+  margin: 0 auto 4px;
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--fs-115);
+  border-left: 2px solid var(--line2);
+  background: var(--panel-2);
+  color: var(--text-dim);
+  min-width: 0;
+}
+
+.f-notice--info {
+  border-left-color: var(--accent);
+}
+
+.f-notice--err {
+  border-left-color: var(--err);
+  color: var(--text);
+}
+
+/*
+ * 弹窗内副本（`NoticeHost inline`）。
+ *
+ * 与全局那一条的差别只有一条：**不设 `max-width: var(--read-width)`**——
+ * 那个令牌是「对话流单行宽度」，在设置弹窗里没有意义（弹窗自己就是容器）。
+ * 位置与尺寸交给父级（`.f-set__body` 的流内布局），于是它和分区一起滚，
+ * 不会浮在字段上。
+ */
+.f-notice--inline {
+  max-width: none;
+  margin: 0 0 var(--sp-2);
+}
+
+.f-notice__ico {
+  flex: none;
+  color: var(--text-faint);
+}
+
+/* 正文可选中复制，且自身限高内部滚（长错误不占满屏） */
+.f-notice__text {
+  flex: 1;
+  min-width: 0;
+  user-select: text;
+  overflow-wrap: anywhere;
+  max-height: 30vh;
+  overflow-y: auto;
+}
+
+/*
+ * 响应式覆盖：**本块在 `@layer feature` 内**（文件第 1 行开的块，末尾才闭合）。
+ *
+ * 历史坑（2026-11 实测，写在这里防止有人再犯）：本块此前**没有闭合**（少一个收尾大括号），
+ * 于是整个 `features.css` 都落在 `@layer feature` 里，而注释还写着「故意不放进
+ * `@layer`」——那条注释与实现相反。`app.css` 的基规则在层外，
+ * 未分层样式恒胜于任何层 ⇒ `.app__body { grid-template-columns }` 的三档切换
+ * 从未生效：900px 与 390px 下主区实测只有 **252px**（侧栏宽度），
+ * 而整页 `scrollWidth` 不超标、界面上看不出被裁。
+ *
+ * 现在 `.app__body` 的三档列宽统一由 `app.css` 管（同一份文件内，层与顺序都明确），
+ * 本块只留**组件自己的**响应式调整。
+ */
+@media (max-width: 1180px) {
+  .f-panels {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .f-sidebar {
+    display: none;
+  }
+  /*
+   * 设置弹窗的窄屏形态：左栏搬成顶部横向条（与旧树同一手法，理由也相同）。
+   *
+   * 两句**必须成对**：
+   *   ① `.f-set__side` 改成单行栅格（搜索与导航并排）并把导航改横滚；
+   *   ② `.f-set__nav-item { width: auto }` 覆盖桌面的 `width: 100%`。
+   * 漏掉 ② 时项宽变成「分组宽」，与内容互相决定、**循环放大**——旧树实测导航
+   * scrollWidth 膨胀到 1484px、末项被推到 `-269px`，回滚也回不来。
+   * 同时 `.f-set__nav-label` 要把 `overflow: hidden` 改回 `flex: none`，
+   * 否则标签被省略号吃掉（实测标签宽度塔到 0）。
+   */
+  .f-set__layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .f-set__side {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    padding: var(--sp-1) var(--sp-2);
+  }
+  .f-set__nav {
+    grid-auto-flow: column;
+    grid-auto-columns: max-content;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: var(--sp-1);
+  }
+  .f-set__nav-item {
+    width: auto;
+  }
+  .f-set__nav-label {
+    flex: none;
+    overflow: visible;
+    white-space: nowrap;
+  }
+  /*
+   * 横向条里空态不得 nowrap：它会与三个建议入口挤在同一行，
+   * 实测 390px 下整行需要 420px（说明句 + 三颗胶囊），把最右那颗裁掉。
+   */
+  .f-set__nav-empty {
+    grid-auto-flow: column;
+    align-items: center;
+    white-space: nowrap;
+    overflow-x: auto;
+  }
+  /*
+   * 工具行的窄屏回落（2026-12 由原第二条 900px 块并进来）。
+   *
+   * **同名断点全仓只留这一条 900px**：`narrowLayout.test.mjs` 的 `mediaBody()` 取
+   * **第一条**同名断点，另起一条会让它读到别的块、它守的声明「消失」——功能没坏也会红。
+   * 两条并存的成因是它们本来分居两个关心点（设置弹窗 / 工具行），而 `mediaBody` 的判据
+   * 是按文件读的：同名断点越少，读到的块越确定。并进来不影响胜负——两块的声明作用于
+   * 不同选择器族，彼此没有覆盖关系，而块内的相对顺序（设置在前、工具行在后）保持原样。
+   */
+  /* 两格同步收窄：窄屏按实测最宽读数重新定（`读 4620–4700 行` 仍装得下） */
+  .f-tool {
+    --f-caret: 10px;
+    --f-verb: 52px;
+    --f-meter-c1: 96px;
+    --f-meter-c2: 66px;
+    --f-state: 46px;
+    --f-tool-col-gap: 8px;
+  }
+  /*
+   * 窄屏隐藏短词前的图标：它 `aria-hidden`、只表示“哪一族”（`⇄` / `⌘` / `▤`），
+   * 不承担信息；腾出的 16px 让 52px 装得下 4 个全角字（`命令说明` 46px、
+   * `连接 MCP` 50.7px）。不隐藏而是把列加到 62px 的话，390px 实测目标列会从 35px
+   * 掉到 25px——那是拿工具名换图标，而工具名才是这一行要读的东西。
+   * 更长的词（`等待会话回复`）在这一档由省略号收口，完整内容在展开体里。
+   */
+  .f-tool__glyph {
+    display: none;
+  }
+}
+
+/* 宽度 < 640px 时搜索与导航也要能各自完整可点（导航项不压缩成图标） */
+@media (max-width: 560px) {
+  .f-set__head {
+    padding: var(--sp-2) var(--sp-3);
+  }
+  .f-set__body {
+    padding: var(--sp-2);
+  }
+  .f-set__kv-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .f-set__purpose-name {
+    flex: 1 1 100%;
+  }
+  /*
+   * 窄屏隐藏导航图标（实测 390px：六项共需 342px，可用只有 324px，
+   * 末项「预览」右端 375 > 容器 357——被裁掉 18px，而 `overflow-x: auto`
+   * 在触控板上不显示滚动条，用户看不出右边还有一项）。
+   *
+   * 为什么是隐藏图标而不是缩字号或缩内边距：图标在这里**不承担信息**
+   * （六个分区名都是两字中文，自解释），而 11.5px 已接近可读下限。
+   * 隐藏后每项 ≈ 35px，六项共约 230px，完整放得下也能横滚兑底。
+   */
+  .f-set__nav-ico {
+    display: none;
+  }
+  .f-set__nav-item {
+    padding-inline: var(--sp-2);
+  }
+  /*
+   * 底栏的说明句与快捷键提示在窄屏隐藏：它们把一行挤成三行（实测 390px 下
+   * `.u-modal__foot` 高 86px，占了可用高度的 10%）。回执 +「完成」必须留着——
+   * 那是底栏仅有的两项功能内容；说明句在桌面宽度下仍然常驻。
+   */
+  .f-set__foot-note,
+  .f-set__foot-hint {
+    display: none;
+  }
+}
+
+/*
+ * 工具行的窄屏回落**已并入本文件上方那唯一的 900px 块**（2026-12）。
+ *
+ * 这里曾经是第二条 `@media (max-width: 900px)`，注释还在要求「必须放在本文件最后一个
+ * 900px 块里，不要另起一条」——而它自己就是那第二条。两条并存时 `narrowLayout.test.mjs`
+ * 的 `mediaBody()` 取第一条，设置弹窗那块才是被读到的那一条，工具行的断言其实一直读的是别人。
+ * 保持「同名断点只有一条」是硬约束：越少，读到的块越确定。
+ */
+
+/*
+ * 手机端（<640px）：工具行从**六列栅格**换成**两行式**。
+ *
+ * 实测（2026-11 手机，390×844 @DPR3）触发这条的原因：一行五列要占
+ * 10 + 52 + 8 + 35 + 8 + 96 + 8 + 66 + 8 + 46 ≈ 337px，容器只有 357px，
+ * 于是**目标列（工具名 / 路径）只剩 35px**——屏幕上就是 `B…`、`对…`、`测…`，
+ * 一行字里信息量最大的那一格被挤到只剩一个字符加省略号。
+ *
+ * 判据按**信息层级**而不是位置：工具名与行号是这一行要读的东西，
+ * 读数与胶囊是它的状态。所以手机上让后两者换到第二行，目标列拿下整行宽。
+ *
+ * 三条必须同时在场（少一条就白换）：
+ * 1. `--f-meter-c1/c2` 的 `px` 值**不能留**：读数格宽度写的是 `width:
+ *    var(--f-meter-c1)`，px 值会跟到第二行去。改 `auto` 后两格按内容宽，
+ *    而 `gates/toolCardLayout.test.mjs` 的 ⑥ 只读 `.f-tool` 基块里的 px 常量
+ *    （那一条守的是桌面/平板），手机上不存在「格宽固定才对得齐」的诉求——
+ *    只有两格，没有可比对的列。
+ * 2. 第二行靠显式 `grid-row` / `grid-column` 落到第 2、3 格；
+ *    `grid-template-rows: auto auto` 给两行。
+ * 3. 短词列必须**固定**（`--f-verb: 4.5em`），不得图省事写 `auto`：
+ *    `.f-tool__verb` 是 `overflow: hidden`（为防字溢出到下一列），给了 `auto` 列宽后
+ *    **溢出部分会被裁成零可见宽度** —— 实测截图里 3 条命令行的短词叠成一个黑团、
+ *    而 `scrollWidth == clientWidth`，任何溢出探针都报绿。4.5em≈52px 容得下
+ *    `列目录`/`后台任务`/`命令说明` 四个全角字，更长的由 `.f-tool__verb-text` 自带省略号。
+ */
+@media (max-width: 640px) {
+  .f-tool {
+    --f-caret: 10px;
+    --f-verb: 4.5em;
+    --f-meter-c1: auto;
+    --f-meter-c2: auto;
+    --f-state: auto;
+    --f-tool-col-gap: 8px;
+  }
+
+  .f-tool__head {
+    grid-template-columns: var(--f-caret) var(--f-verb) minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    row-gap: 2px;
+  }
+
+  .f-tool__caret {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .f-tool__verb {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .f-tool__target {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  /*
+   * 读数与胶囊下移到第二行。读数从**第 2 格**开始：第 1 格是箭头，
+   * 让读数与短词列左缘对齐（人扫一列时读数落在同一条竖线上）。
+   */
+  .f-tool__meter {
+    grid-column: 2 / -1;
+    grid-row: 2;
+    gap: 12px;
+  }
+
+  .f-tool__state {
+    grid-column: 3;
+    grid-row: 2;
+    justify-content: flex-end;
+  }
+}
+
+/*
+ * 手机端（<640px）的对话流与输入区。
+ *
+ * 实测依据（2026-11，390×844 @DPR3）：
+ * - `.f-thread__scroll` 的左右内边距是 16px（`--sp-4`），手机上白吃 32px 宽度：
+ *   一句中文正文只剩 ~357px，工具行里目标列被挤到 35px（见上面 640px 那一段）；
+ * - 提示条与输入区**同列不同宽**：前者占 390px 满宽，
+ *   输入区被 `.f-composer` 的 8px 内边距夹到 373px，三条边线错位；
+ * - 输入区工具栏四个控件刚好占满 355px（实测 25 + 86.5 + 64.5 + 58 + 69 + 间隔），
+ *   再窄一点就换成两三行——手机上按钮左右内边距收一档，把余量留给字。
+ */
+@media (max-width: 640px) {
+  .f-thread__scroll {
+    padding: var(--sp-2) var(--sp-2);
+  }
+
+  /* 提示条与输入区同宽：对齐左右边线，不再各说各话 */
+  .f-notice,
+  .f-queue {
+    margin-inline: var(--sp-2);
+  }
+
+  .f-notice {
+    padding-inline: var(--sp-2);
+  }
+
+  /*
+   * 提示条正文限高收到 22vh：错误文案动辄两三行，
+   * 而它位于输入区**正上方**——占得越多，对话流的可见高度越少（此处不遮内容，只是挤压）。
+   */
+  .f-notice__text {
+    max-height: 22vh;
+  }
+
+  /*
+   * 输入区工具栏：**不缩字号，也不收按钮内边距**——手机上四个控件已装得下
+   * （实测 390px：25 + 86.5 + 64.5 + 58 + 69 + 间隔 = 355px = 容器宽），
+   * 再收内边距只会让拇指目标变小（33px 的按钮比 29px 好按）。
+   * 真正要改的是**换行分组**：`优化指令 | 压缩上下文` 是「对草稿 / 对历史」两个动作，
+   * 它们与左边的 `＋ 模型` 不是一类；窄到放不下时应该整组一起换行，
+   * 而不是把「压缩上下文」单独挤到第二行（截图里就是这种形）。
+   */
+  .f-composer {
+    padding: var(--sp-1) var(--sp-2) var(--sp-2);
+  }
+
+  /* 动作行的主操作（发送）在手机上抬到 30px：它是唯一的提交入口 */
+  .f-composer__actions > .u-btn {
+    min-height: 30px;
+  }
+}
+
+/* 折叠态上下文通知（⟦ctx⟧）：一行摘要 + 点开看全文 */
+.f-notice-fold > summary {
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+  border-left: 2px solid var(--system-bar);
+  padding-left: var(--sp-3);
+  max-width: var(--read-width);
+}
+
+.f-notice-fold > summary::before {
+  content: '▸ ';
+  color: var(--text-faint);
+}
+
+.f-notice-fold[open] > summary::before {
+  content: '▾ ';
+}
+
+.f-notice-fold__label {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  margin-right: var(--sp-2);
+}
+
+.f-notice-fold__body {
+  max-width: var(--read-width);
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  white-space: pre-wrap;
+  padding-left: var(--sp-3);
+  border-left: 2px solid var(--line2);
+  margin-top: var(--sp-1);
+  max-height: 40vh;
+  overflow: auto;
+}
+
+/*
+ * 新建会话弹窗（2026-11 重设计）。
+ *
+ * 结构：最近工作区列表（主体）→ 工作区目录字段 → 说明。判据：
+ *
+ * 1. **每行两行式**：第一行「短名 + 会话数/时间」，第二行完整路径。旧版一行一条原始路径，
+ *    六行前缀完全相同，只有末尾几个字不同——眼睛要逐字比对才能分辨。改写成两行后，
+ *    短名（`rust/coder`，与侧栏同源）是扫描铺，完整路径降为弱化的上下文（仍随
+ *    `title` 可悬停查看全文）。
+ * 2. **选中态不靠颜色单通道**：左侧 2px 强调条 + 提亮底色，两者同时出现（低亮屏、
+ *    色弱下至少还能看到那条竖线）。
+ * 3. **限高内滚**：超过 `RECENT_LIMIT` 行的历史不能把弹窗顶出视口——弹窗高度跟着
+ *    历史长度变，底部的「创建」就会被推下去（底栏是常驻的，正文是唯一滚区）。
+ * 4. **窄屏不横向溢出**：两个列都 `min-width: 0`，长路径一律 `ellipsis`
+ *    （否则 390px 下整行会被撑宽，而 `document.scrollWidth` 不超标——本仓记过这种静默形态）。
+ */
+.f-newsession {
+  display: grid;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.f-newsession__recent {
+  display: grid;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.f-newsession__recent-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.f-newsession__label {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  letter-spacing: 0.06em;
+  flex: none;
+}
+
+/* 键盘提示：常驻而不是 hover 才现——「能用上下键」这件事没人会自己发现 */
+.f-newsession__keys {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-newsession__list {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  /* 内滚而不是把弹窗撑高：8 行 × 约 38px 之上就不再长 */
+  max-height: 248px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.f-newsession__item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  column-gap: var(--sp-2);
+  row-gap: 1px;
+  padding: 3px var(--sp-2) 4px;
+  border-left: 2px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.f-newsession__item:hover:not(.f-newsession__item--active) {
+  background: var(--panel-2);
+}
+
+.f-newsession__item--active {
+  background: var(--panel-3);
+  border-left-color: var(--accent);
+}
+
+.f-newsession__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.f-newsession__star {
+  color: var(--warn);
+  margin-right: 4px;
+}
+
+/* 右列一组读数：靠 `margin-left: auto` 右对齐，与侧栏 `.f-sidebar__meta` 同一手法 */
+.f-newsession__meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+}
+
+.f-newsession__time {
+  /* 时间列不定宽（04:05 / 10-26 / 2025-12-31），给个下限让右缘不逐行参差 */
+  min-width: 4.6em;
+  text-align: right;
+}
+
+.f-newsession__path {
+  grid-column: 1 / -1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+}
+
+.f-newsession__item--active .f-newsession__path,
+.f-newsession__item--active .f-newsession__meta {
+  color: var(--text-dim);
+}
+
+.f-newsession__empty {
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+}
+
+/* 已知目录不存在的提前告知：与正文同色阶（它是事实说明，不是错误横幅） */
+.f-newsession__warn {
+  color: var(--warn);
+  font-size: var(--fs-11);
+}
+
+/* 底栏左侧的次要动作与右侧「取消 / 创建」之间的弹性空隙 */
+.f-newsession__foot-grow {
+  flex: 1;
+}
+
+/*
+ * 目标条（`/goal`）：输入区上方一行。
+ *
+ * 左侧语义条按状态换色（与工具行/消息行的既有做法一致）：仅靠文字「预算用尽」
+ * 在扫一眼时不够醒目；颜色不是唯一信息源——状态词始终在徽标里。
+ * 窄屏下正文与按钮各自换行（`flex-wrap`），不把按钮挤出可视区。
+ */
+.f-goal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 6px var(--sp-4);
+  border-top: 1px solid var(--line);
+  border-left: 2px solid var(--accent);
+  background: var(--panel);
+  color: var(--text-dim);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.f-goal--paused {
+  border-left-color: var(--line2);
+}
+
+.f-goal--limited {
+  border-left-color: var(--warn);
+}
+
+.f-goal--done {
+  border-left-color: var(--ok);
+}
+
+.f-goal--blocked {
+  border-left-color: var(--err);
+}
+
+.f-goal__badge {
+  color: var(--bright);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.f-goal__objective {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.f-goal__usage {
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.f-goal__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-left: auto;
+}
+
+/*
+ * 收尾：闭合文件第 1 行的 `@layer feature`。
+ *
+ * **不要删掉这一行。** 实测事故（2026-11）：本文件末尾缺这个收尾大括号，于是整份
+ * 文件的所有规则都落在 `@layer feature` 里；而 `app.css` 的基规则是未分层的，
+ * 未分层样式恒胜于任何层 —— `.app__body` 的三档列宽覆盖一条都没生效，
+ * 390px 下主区实测只有 **252px**（等于侧栏宽度），而整页 `scrollWidth` 不超标、
+ * 界面上看不出任何异常。
+ *
+ * 注意别被工具误导：PowerShell 的 `Get-Content` 按行统计花括号时会把行尾的 `\r`
+ * 一起算进字符串，用「净计数」判会得出**假的配平结论**（本轮实测踩到）。
+ * 权威判据是 `frontend/gates/narrowLayout.test.mjs` 的 ⑧。
+ */
+}

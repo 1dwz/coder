@@ -118,7 +118,7 @@ export function ReadOnlyRun<T extends ToolProbe>({
       state={<span className={`f-tool__pill f-tool__pill--${tone}`}>{label}</span>}
     >
       {/*
-        子行直接铺进展开体，**不再包一层 div**：`features.css` 里
+        子行直接铺进展开体，**不再包一层 div**：`styles/feature/thread.css` 里
         `.f-tool--group > .f-tool__body > .f-tool` 的分隔线与缩进按「子行是展开体的
         直接子元素」写；多包一层会让那些规则静默失效（不报错，只是展开后没有分隔线）。
         `Fragment` 只承载 key，不产生元素 —— 展开体里留给子行的仍是它们自己。

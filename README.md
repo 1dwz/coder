@@ -152,7 +152,7 @@ frontend/                      React 19 + TypeScript 前端（vite）——**唯
   src/features/                按特性分：thread / composer / sidebar / panels / settings / goal
   src/api/                     唯一出网层（client.ts 的类型与路径契约 / sse.ts / types.ts）
   src/state/                   Query（服务端事实）/ Zustand（纯 UI）/ notify（提示条写入）
-  src/styles/                  tokens.css（颜色唯一来源）+ base.css + features.css
+  src/styles/                  tokens.css（颜色唯一来源）+ base.css + feature/ 七片（@layer feature）
   src/**/*.test.ts(x)          vitest 用例（组件与纯逻辑）
   gates/                       门禁（`node gates/run-all.mjs`）+ 真实浏览器验收 dom-check.mjs
   dist/                        vite 产物，经 rust-embed 编进 exe（故已 gitignore）
