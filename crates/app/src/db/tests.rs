@@ -60,7 +60,8 @@ fn 补入输入有上限_满则拒绝_未满正常() {
 
     for i in 0..Db::MAX_INPUTS_PER_RUN {
         db.push_run_input(&run.id, &format!("纠偏{i}"), None, None)
-            .unwrap_or_else(|e| panic!("上限内的第 {i} 条不应被拒: {e}"));
+            .unwrap_or_else(|e| panic!("上限内的第 {i} 条不应被拒: {e}"))
+            .expect("run 活跃时必须真的插入");
     }
     assert_eq!(
         db.list_run_inputs(&run.id).unwrap().len() as i64,
@@ -2374,7 +2375,10 @@ fn 终态回收运行中补入的输入副本() {
     let run = db.create_run(&s.id, "t", None).unwrap();
 
     // 一条已注入（回填 message_id）+ 一条尚未落成消息的输入
-    let a = db.push_run_input(&run.id, "已注入", None, None).unwrap();
+    let a = db
+        .push_run_input(&run.id, "已注入", None, None)
+        .unwrap()
+        .expect("run 活跃时必须真的插入");
     let b = db
         .push_run_input(
             &run.id,
@@ -2382,7 +2386,8 @@ fn 终态回收运行中补入的输入副本() {
             Some("[{\"mime\":\"image/png\",\"data\":\"abc\"}]"),
             None,
         )
-        .unwrap();
+        .unwrap()
+        .expect("run 活跃时必须真的插入");
     let m = db
         .insert_message(&s.id, NewMessage::user("已注入"))
         .unwrap();

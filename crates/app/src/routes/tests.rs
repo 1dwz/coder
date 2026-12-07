@@ -1221,7 +1221,8 @@ async fn 补入输入超上限返回429() {
     let _sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
     for i in 0..crate::db::Db::MAX_INPUTS_PER_RUN {
         db.push_run_input(&run.id, &format!("纠偏{i}"), None, None)
-            .unwrap();
+            .unwrap()
+            .expect("run 活跃时必须真的插入");
     }
     let resp = runs::input_to_run(
         State(state.clone()),

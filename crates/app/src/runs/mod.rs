@@ -304,7 +304,12 @@ impl RunManager {
             }
             .into());
         }
-        let input = self.db.push_run_input(run_id, content, images, kind)?;
+        // 落库自带「run 仍活跃」判据：`None` = 检查与插入之间任务已经收尾。
+        // 这时**不能**往内存队列里推——entry 已移除，那条输入永远没人读，而界面上
+        // 已经显示「已插入」（用户以为模型读到了）。如实回 `Ok(None)`，让端点说「任务已结束」。
+        let Some(input) = self.db.push_run_input(run_id, content, images, kind)? else {
+            return Ok(None);
+        };
         q.push(PendingInput {
             id: input.id,
             content: content.to_string(),

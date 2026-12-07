@@ -9,13 +9,28 @@ impl Db {
     /// 只入队不直接插消息：agent 在轮边界从队列取出并作为 user 消息插入，
     /// 保证注入点总落在「一次 assistant 请求完成之后」，不会插进工具调用与结果之间。
     /// 超过 [`Db::MAX_INPUTS_PER_RUN`] 时返回 [`InputFull`]。
+    ///
+    /// # 为何 INSERT 必须自带「run 仍活跃」的判据
+    ///
+    /// 调用方（[`crate::runs::RunManager::request_input`]）的流程是「先看内存 entry 在不在
+    /// → 再落库」。这两步之间模型可能刚好收尾，而 [`Db::finish_run`] 会在终态事务里
+    /// **整批删掉**本 run 的 `run_inputs`。插入若发生在那个事务**之后**，这一行就是
+    /// **永久幽灵**：run 已终态，`take_pending_run_inputs` 再也不会为它跑，也没有任何一轮
+    /// 维护会回收它（孤儿行回收只管 `messages` / `run_events`）；而界面上已经显示「已插入」，
+    /// 用户以为模型读到了。
+    ///
+    /// 判据写进 INSERT 自己（`INSERT … SELECT … WHERE EXISTS`），让「活跃」与「插入」在
+    /// SQLite 的同一条语句里原子发生：终态之后提交的插入影响 0 行，调用方据此回
+    /// 「任务已结束」，而不是留一条永远没人读的输入。
+    ///
+    /// 返回 `Ok(None)` = 该 run 已不在 `pending` / `running`。
     pub fn push_run_input(
         &self,
         run_id: &str,
         content: &str,
         images: Option<&str>,
         kind: Option<&str>,
-    ) -> anyhow::Result<RunInput> {
+    ) -> anyhow::Result<Option<RunInput>> {
         let ts = crate::clock::now_rfc3339();
         let conn = self.lock()?;
         let pending: i64 = conn.query_row(
@@ -29,12 +44,16 @@ impl Db {
             }
             .into());
         }
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO run_inputs(run_id, content, images, kind, consumed, message_id, created_at)
-             VALUES(?1,?2,?3,?4,0,NULL,?5)",
+             SELECT ?1,?2,?3,?4,0,NULL,?5
+             WHERE EXISTS(SELECT 1 FROM runs WHERE id=?1 AND status IN ('pending','running'))",
             rusqlite::params![run_id, content, images, kind, ts],
         )?;
-        Ok(RunInput {
+        if inserted == 0 {
+            return Ok(None);
+        }
+        Ok(Some(RunInput {
             id: conn.last_insert_rowid(),
             run_id: run_id.into(),
             content: content.into(),
@@ -43,7 +62,7 @@ impl Db {
             message_id: None,
             created_at: ts,
             kind: kind.map(String::from),
-        })
+        }))
     }
 
     /// 取出并**标记消费**某 run 的全部待注入输入（单事务，按入队顺序）。

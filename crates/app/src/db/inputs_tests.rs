@@ -43,7 +43,8 @@ fn 补入插入与回填必须同时成立() {
     // ① 已落成消息的那条
     let a = db
         .push_run_input(&run.id, "中途纠偏", None, Some("input"))
-        .unwrap();
+        .unwrap()
+        .expect("run 活跃时必须真的插入");
     assert!(a.message_id.is_none(), "刚入队时还没有关联消息");
     let m = db
         .insert_message_confirming_input(
@@ -70,7 +71,10 @@ fn 补入插入与回填必须同时成立() {
     );
 
     // ② 还没落成消息的那条：必须仍可被恢复路径取到（收紧过头的反向对照）
-    let b = db.push_run_input(&run.id, "还没注入", None, None).unwrap();
+    let b = db
+        .push_run_input(&run.id, "还没注入", None, None)
+        .unwrap()
+        .expect("run 活跃时必须真的插入");
     let pending = db.take_pending_run_inputs(&run.id).unwrap();
     assert_eq!(pending.len(), 1, "未落成消息的输入必须仍可重放");
     assert_eq!(pending[0].id, b.id);
@@ -121,4 +125,51 @@ fn 恢复路径不得删除尚未落成消息的补入输入() {
         !ctx_src.contains("mark_run_input_consumed("),
         "注入路径不得再分两步先插消息再回填：那正是重放判据失去唯一含义的起点。"
     );
+}
+
+/// **任务收尾之后插入的输入，不得变成一条永远没人读的幽灵行**。
+///
+/// 失败模式（2026-12 复核）：`RunManager::request_input` 是「先看内存 entry 在不在 →
+/// 再落库」两段式。两步之间模型可能刚好收尾，而 `finish_run` 会在终态事务里整批删掉
+/// 本 run 的 `run_inputs`。插入若发生在那个事务**之后**，这一行就永远没人处理：
+/// run 已终态，`take_pending_run_inputs` 再也不会为它跑；`prune_orphan_rows_on`
+/// 只管 `messages` / `run_events`，不看 `run_inputs`。而界面上已经显示「已插入」，
+/// 用户以为模型读到了，实际那句话既不在历史里也不会再进模型上下文。
+///
+/// 修法是把「run 仍活跃」写进 INSERT 自己（`INSERT … SELECT … WHERE EXISTS`）：
+/// 终态之后提交的插入影响 0 行，调用方据此回「任务已结束」。
+///
+/// 反向对照：把 `inputs.rs` 里的 `WHERE EXISTS(SELECT 1 FROM runs …)` 删掉（改回
+/// 无条件的 `VALUES`），本用例第一条红（插入成功，库里多出一条无主行）。
+#[test]
+fn 终态之后插入的输入不得留下永久幽灵行() {
+    let dir = std::env::temp_dir().join(format!("coder-test-input-ghost-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\input-ghost").unwrap();
+    let run = db.create_run(&s.id, "hi", None).unwrap();
+
+    // 收尾（真实终态：`finish_run` 会在同一事务里删掉本 run 的 run_inputs）
+    db.finish_run(&run.id, "done", None).unwrap();
+
+    let got = db
+        .push_run_input(&run.id, "任务已经结束了", None, None)
+        .expect("这一步不该报错——它应当被夹成「没人接」（None）");
+    assert!(
+        got.is_none(),
+        "run 已终态时必须不插入（否则那一行永远没人消费，也不会有任何回收）"
+    );
+    assert!(
+        db.list_run_inputs(&run.id).unwrap().is_empty(),
+        "库里不得留下幽灵行"
+    );
+
+    // 反向（假阳性的另一半）：活跃 run 仍然必须能插——否则上面的修法把正常路径也掐断了。
+    let run2 = db.create_run(&s.id, "hi2", None).unwrap();
+    let ok = db
+        .push_run_input(&run2.id, "这一条应当真的插入", None, None)
+        .unwrap();
+    assert!(ok.is_some(), "活跃 run 的插入不得被误拒");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
