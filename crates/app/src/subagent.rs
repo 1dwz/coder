@@ -107,6 +107,8 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                  「子代理交付」消息（两条只会发生一条）。\
                  适合：互不依赖、可以并行的调查/实现/核对；不适合：需要本次对话上下文才能做的判断、\
                  一步就能做完的事、以及需要用户拍板的事（子代理没有提问通道）。\
+                 可选 `role` 决定子代理的身份（缺省 = 通用执行者）：需要「先定方案」就派 architect，\
+                 需要第二双眼睛就派 reviewer，需要外部取证就派 researcher。\
                  每个会话同时最多 {MAX_CHILDREN} 个在跑；子代理不能再派子代理。",
                 MAX_CHILDREN = MAX_CHILDREN
             ),
@@ -125,6 +127,19 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                         "可选。给这次派发起一个短名字（≤{TITLE_MAX_CHARS} 字），\
                          它成为子代理会话的标题，也出现在右栏「子代理」里。省略时取 task 开头。"
                     )),
+                    false,
+                ),
+                (
+                    "role",
+                    // 这里**不列具体 id**：工具定义的 JSON 每轮都进请求前缀，写成「当前可派发
+                    // 的 id 列表」会让它随角色目录变动而变，击穿上游前缀缓存。清单在
+                    // `<capabilities>` 的「可派发的角色」段里（那一段只在能派发的会话里出现）。
+                    string().desc(
+                        "可选。子代理的身份，缺省 = 通用执行者（worker）。\
+                         需要「先定方案再动手」用 architect；需要只读审查、拿一份「会在哪里坏」\
+                         用 reviewer；需要外部检索与取证用 researcher；需要它再拆一层用 orchestrator。\
+                         可选 id 见 system 的「可派发的角色」段；未知 id 会返回错误并列出可选项。",
+                    ),
                     false,
                 ),
             ]),
@@ -242,6 +257,34 @@ pub fn dispatch(state: &SharedState, parent_session: &str, depth: u8, args: &Val
             tracing::warn!(session = %parent_session, "统计活跃子代理失败，按未超限继续: {e:#}");
         }
     }
+    // 角色：未指定 = 内置默认（`worker`）。
+    //
+    // 为什么不「继承父会话角色」（2026-12 拍板项）：入口角色只有通用执行者与编排者，
+    // 继承会让「编排者派出的子代理也自以为在编排」——它会再拆任务、再派子代理，
+    // 而 `MAX_DEPTH` 只能拦住第二轮。专业角色必须显式指定。
+    let role = match args
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => crate::roles::DEFAULT_ID.to_string(),
+        Some(id) => {
+            if !crate::roles::exists(id) {
+                // **不静默回落**：回落会让「我选了 X」在子代理那侧变成另一个身份，
+                // 而调用方以为派给了审查员。错误里列出可选 id（模型拿不到清单就无法改正）。
+                let ids: Vec<String> = crate::roles::list().into_iter().map(|r| r.id).collect();
+                return json!({
+                    "ok": false,
+                    "error": format!(
+                        "角色 `{id}` 不存在。可选：{}",
+                        ids.join(" / ")
+                    ),
+                });
+            }
+            id.to_string()
+        }
+    };
     let titled = args
         .get("title")
         .and_then(Value::as_str)
@@ -263,6 +306,29 @@ pub fn dispatch(state: &SharedState, parent_session: &str, depth: u8, args: &Val
             return json!({ "ok": false, "error": format!("创建子代理会话失败: {e}") });
         }
     };
+    // **先钉住身份，再建任务**：子代理的第一轮 system 就是按这个角色构建的；
+    // 顺序反了会在绑定失败时留下一个 pending run（重启后被恢复调度捡起时会以
+    // 全局默认身份跑）。
+    //
+    // 写绑定的副作用归调用方（不塞进 `Db::create_subagent_session`）：`db` 是基础层，
+    // 让持久层去调 `session_roles`（领域层）会把拓扑反过来（`archEdges` 的 `db` 禁止项）。
+    //
+    // `worker` 存**空串**（`None`）：空串 = 「明确使用内置默认、不跟随后来的全局变化」，
+    // 与「没有绑定行（跟随全局）」是两种状态（见 `session_roles` 模块文档）。
+    let bind = if role == crate::roles::DEFAULT_ID {
+        None
+    } else {
+        Some(role.as_str())
+    };
+    if let Err(e) = crate::session_roles::set(&state.db, &child.id, bind) {
+        // 绑不上就**不建任务**：那样子代理会以全局默认身份跑，而调用方以为派给了指定角色。
+        // 会话已在库里（对用户可见、可删），如实报错。
+        tracing::error!(child = %child.id, role = %role, "子代理角色绑定失败: {e:#}");
+        return json!({
+            "ok": false,
+            "error": format!("子代理角色绑定失败（已建会话 {}，未启动）: {e}", child.id),
+        });
+    }
     let run = match state.runs.create_with_images(&child.id, task, None) {
         Ok(r) => r,
         Err(e) => {
@@ -272,6 +338,8 @@ pub fn dispatch(state: &SharedState, parent_session: &str, depth: u8, args: &Val
             return json!({ "ok": false, "error": format!("创建子代理任务失败: {e}") });
         }
     };
+    // 启动前再补一行日志：角色绑定是「我选了 X，实际是谁」的唯一凭据。
+    tracing::debug!(child = %child.id, role = %role, "子代理已绑定角色");
     tracing::info!(
         parent = %parent_session,
         child = %child.id,

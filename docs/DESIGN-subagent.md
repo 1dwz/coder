@@ -29,8 +29,27 @@
 
 | 工具 | 作用 | 立刻返回什么 |
 |---|---|---|
-| `dispatch_subagent` | 建子会话 + 建 run + 派发 | `subagent: {session_id, run_id, title, status}` |
+| `dispatch_subagent` | 建子会话 + **绑定身份** + 建 run + 派发 | `subagent: {session_id, run_id, title, status}` |
 | `wait_subagent` | 有界等待（默认 120 秒，上限 900 秒） | 终态 → 结论正文；未结束 → `running: true` + 进展读数 |
+
+## 2.1 可选参数 `role`（2026-12）
+
+`dispatch_subagent(role="reviewer")` 让子代理以**指定角色**跑：入口角色只有 `worker`（缺省）
+与 `orchestrator`，专业角色（`architect` / `reviewer` / `researcher`）**只能**这样进入。
+
+- **校验走 `roles::exists`**（含非入口），与设置页的 `selectable_id`（只收入口）是两套——
+  混成一套两边都错：要么专业角色出现在新建会话下拉里，要么派发被拒。
+- **未知 id 不静默回落**：返回 `ok:false` 并列出可选 id。回落会变成「我派给了 reviewer，
+  实际是 worker」，两边都看不出异常。
+- **缺省 = `worker`，不继承父会话角色**：继承会让「编排者派出的子代理也自以为在编排」，
+  而深度上限只拦得住第二轮。
+- **写入时机在建 run 之前**：绑定失败就不建任务（否则会留下一个 pending run，重启后被
+  恢复调度捡起时会以全局默认身份跑）。`worker` 存空串 = 「明确用内置默认、不跟随全局变化」
+  （`session_roles` 的三种状态之一），与「没有绑定行」不同。
+- 写入副作用在**调用方**（`subagent::dispatch`），不塞进 `Db::create_subagent_session`：
+  `db` 是基础层，让它去调 `session_roles`（领域层）会把拓扑反过来。
+- **清单住 `<capabilities>`**（「可派发的角色」段，每行给 id），注入判据与工具下发同源
+  （`can_dispatch` + `dispatch_subagent` 的工具门），子代理会话不列——它不能再派。
 
 `wait_subagent` 的 `subagent` 参数**会话 id 与 run id 都认**：模型手上可能只有其中一个，
 在两个键之间让它猜是白丢一轮。两者都必须属于调用方会话——否则一个会话就能读到别人的

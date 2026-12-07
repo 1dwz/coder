@@ -13,5 +13,5 @@ crates/app/resources/ahk-lsp/** text eol=lf
 # 击穿 `prompt_render` 承诺的「逐字节稳定」（它是上游 KV cache 的前缀，抖动要付钱）。
 # 症状还很隐蔽：`agent` 的两条身份用例（断言 system 里逐字包含 `DEFAULT_ROLE`）在
 # autocrlf 检出下红、在 LF 检出下绿，看上去像代码缺陷。
-crates/app/src/prompt_builtin/*.md text eol=lf
+crates/app/src/prompt_builtin/**/*.md text eol=lf
 crates/app/src/rules/builtin/*.md text eol=lf

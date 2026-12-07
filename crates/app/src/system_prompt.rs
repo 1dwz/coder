@@ -127,6 +127,45 @@ where
     Some(Section::new("可用技能", &lines.join("\n")))
 }
 
+/// 「可派发的角色」清单段（`(id, 名称, 一句话)`）。空清单返回 `None`。
+///
+/// **每行必须给 id**：模型拿 `name` 去填 `dispatch_subagent(role=…)` 一定失败。
+/// 这与技能清单「省略提示必须可执行」是同一条判据：清单里出现的东西必须能直接拿去用。
+///
+/// 只在能派发的会话里注入（调用方判 `subagent::can_dispatch`）：子代理不能再派子代理，
+/// 这一段对它没有意义，每轮白付一次 token。
+///
+/// 顺序由调用方保证稳定（`roles::list()` 已按 id 排序）：逐字节稳定 = 不击穿上游前缀缓存。
+pub fn roles_section<I, S, T, U>(roles: I) -> Option<Section>
+where
+    I: IntoIterator<Item = (S, T, U)>,
+    S: Into<String>,
+    T: Into<String>,
+    U: Into<String>,
+{
+    let roles: Vec<(String, String, String)> = roles
+        .into_iter()
+        .map(|(a, b, c)| (a.into(), b.into(), c.into()))
+        .collect();
+    if roles.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "下列角色可以指派给 `dispatch_subagent(role=… )`；省略 role 就是通用执行者。\
+         参数填 **id**（左列，不是名称）："
+            .to_string(),
+    ];
+    for (id, name, desc) in &roles {
+        let desc = desc.trim();
+        if desc.is_empty() {
+            lines.push(format!("- {id}（{name}）"));
+        } else {
+            lines.push(format!("- {id}（{name}）：{desc}"));
+        }
+    }
+    Some(Section::new("可派发的角色", &lines.join("\n")))
+}
+
 /// 「可按需加载的外部 MCP server」清单段（`(名称, 传输, whenUse 提示)`）。空清单返回 `None`。
 ///
 /// 为什么必须有这一段：`lazy` server 的工具**不预先下发**（见 `crate::mcp` 的

@@ -173,6 +173,25 @@ pub(crate) async fn capabilities_text(
         sections.extend(crate::system_prompt::mcp_servers_section(loadable));
     }
 
+    // 可派发的角色清单：与 `dispatch_subagent` **同一判据**（`can_dispatch` + 工具下发门）。
+    // 子代理会话不付这份钱——它不能再派（与 `append_subagent_defs` 同一判据），
+    // 列了只会让模型以为自己能再拆一层。
+    if let Some(sid) = session {
+        if crate::subagent::can_dispatch(&state.db, sid)
+            && pipeline
+                .check(
+                    crate::subagent::DISPATCH_TOOL,
+                    crate::subagent::DISPATCH_TOOL,
+                )
+                .allowed()
+        {
+            let roles = crate::roles::list();
+            sections.extend(crate::system_prompt::roles_section(
+                roles.into_iter().map(|r| (r.id, r.name, r.description)),
+            ));
+        }
+    }
+
     // 命令清单段：**指令引用了命令机制**且 `use_command` 真会下发时才注入。
     if crate::commands::wanted_in_context(instruction)
         && pipeline

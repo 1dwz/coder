@@ -864,6 +864,11 @@ pub(crate) use tool_names::{
 pub(crate) use augment::augment_user_content;
 pub(crate) use system_assembly::build_system_text;
 pub(crate) use system_assembly::{build_system_prompt, touched_paths, ContextHits};
+// `<capabilities>` 段的组装入口：子代理测试要直接验「它不列可派发的角色」——
+// 不导出就只能对着实现猜，而那正是「提示词里有、工具里没有」这类缺陷的温床。
+// 只给测试用：生产代码里它由 `build_system_prompt` 内部调用，不需要对外重导出。
+#[cfg(test)]
+pub(crate) use system_assembly::capabilities_text;
 // 下面两组只有**测试**在消费（生产路径已直接走 `round_support` / `tool_round` 内部）。
 // 保留转出是因为 `agent/tests.rs` 用它们钉「工具结果上限」的边界判据；删了等于拆护栏。
 #[cfg(test)]
