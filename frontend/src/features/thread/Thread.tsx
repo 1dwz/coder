@@ -11,9 +11,9 @@ import type { Block } from '@/live/reduce'
 import type { ChatMessage } from '@/api/types'
 import { earlierBatch, mergeEarlier } from '@/features/thread/earlierMessages'
 import { useLive } from '@/state/live'
+import { useRunActions } from '@/state/actions'
 import { queryKeys, useMessages, useMessagesFull } from '@/state/query'
 import { Bar, Button } from '@/ui'
-import { useLiveStream } from '@/features/thread/hooks'
 import { RowList, ReasoningBlock, groupToolRows, type CheckpointRow } from '@/features/thread/RowView'
 import { CheckpointCard, type EarlierState } from '@/features/thread/CheckpointCard'
 import { pendingBlocksWith, indexHistory, pendingCallIds } from '@/features/thread/pendingLive'
@@ -39,7 +39,19 @@ export function Thread({ sessionId }: { sessionId: string }) {
   const live = useLive((s) => s.live)
   const owner = useLive((s) => s.owner)
   const streamError = useLive((s) => s.streamError)
-  const stream = useLiveStream(sessionId)
+  /**
+   * **本组件不订阅事件流**（2026-12 审查 P3）。
+   *
+   * `App` 已经订过本会话的事件流（`features/thread/hooks` 的那个 hook）；这里以前也调一次，于是同一个
+   * 活跃 run 恒有**两条** `GET /api/runs/:id/events` 长连接 + 两次 `/status` 探针，
+   * 服务端为同一 run 持两份流、每条事件传两遍（第二份靠 `reduce.ts::isStale` 丢弃，
+   * 但 `live.ts` 的 `onTerminal` / `onPersisted` 在**被丢弃的陈旧帧上照样触发**——
+   * 每次落库多一轮 `/messages` 重拉，每次终态多一轮 `/sessions` 重拉）。
+   *
+   * 这里唯一用到的是「重试这一轮」——那是发一个 HTTP 动作，不需要订阅。
+   */
+  const liveRunId = useLive((s) => s.live?.runId ?? null)
+  const runActions = useRunActions()
   /**
    * 「加载更早的消息」：默认只读**压缩点之后**，更早的原文按需取回。
    *
@@ -305,7 +317,7 @@ export function Thread({ sessionId }: { sessionId: string }) {
    *
    * **不能用 `refreshTick > 0` 做判据**（2026-10-29 实测缺陷）：
    * `refreshMessages` 是**累计值**，而 effect 只在它**变化**时重跑。
-   * `mine` 为 null 时（`useLiveStream` 尚未建立 live / 已 `end()`）它被强制成 0，
+   * `mine` 为 null 时（事件流尚未建起 live / 已 `end()`）它被强制成 0，
    * 于是「0 → 2」与「2 → 0 → 2」这两种真实序列都会被那个绝对值判据吞掉。
    * 实测症状（操作者报「插入了一段话 但是前端没有出现」）：
    * `POST /api/runs/:id/input` 返回 202、SSE 也确实下发了 `input_inserted`、
@@ -462,14 +474,17 @@ export function Thread({ sessionId }: { sessionId: string }) {
       </div>
 
       {/*
-        「↓ 跳到最新」：浮在对话流右下，**不得压住正文**。
+        「↓ 跳到最新」：**在流内**，不是浮层。
 
-        旧实现 `left: 50%` 居中，实测压住一行工具行的文字
-        （相交 76×7px，`elementsFromPoint` 确认胶囊在最上层）——那正是操作者看到的
-        「滚动重叠」。现在靠右并留出 `--sp-4` 边距，那里是消息区右侧的空白：
-        所有行都有 `max-width: var(--read-width)` 且左对齐，右侧本就不放内容。
-        另加了底部内边距（见 `.f-thread__scroll` 的注释），保证滚到底时
-        最后一行不会被胶囊盖住。
+        旧实现 `position: absolute; left: 50%; bottom: 72px` 居中浮着，实测压住一行
+        工具行的文字（相交 76×7px，`elementsFromPoint` 确认胶囊在最上层）——那就是
+        操作者报的「滚动重叠」。而「**改成靠右**」也躲不开：`--read-width` 是 `100%`，
+        每一行都铺满宽度，屏幕上不存在「右侧空白带」可钻。
+
+        所以它已退回流内（`justify-self: center`，见 `thread.css` 里 `.f-thread__jump`
+        的注释）：高度由 `.f-thread` 的隐式栅格行承担，出现时只把滚动区压短一点，
+        不遮任何像素。**别按这条注释把定位改回 absolute**——那会精确复原 2026-10-31
+        那次事故，而现有门禁校验不到定位方式。
       */}
       {!pinned && rows.length > 0 ? (
         <button type="button" className="f-thread__jump" onClick={stick.jumpToLatest}>
@@ -526,7 +541,7 @@ export function Thread({ sessionId }: { sessionId: string }) {
       ) : null}
 
       {mine?.status === 'error' ? (
-        <Bar tone="err" role="alert" action={<Button size="sm" onClick={() => stream.retry()}>重试</Button>}>
+        <Bar tone="err" role="alert" action={<Button size="sm" onClick={() => void (liveRunId && runActions.retry(liveRunId))}>重试</Button>}>
           {mine.error ?? '执行失败'}
         </Bar>
       ) : null}

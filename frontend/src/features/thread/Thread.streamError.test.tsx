@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it } from 'vitest'
@@ -6,6 +9,9 @@ import { queryKeys } from '@/state/query'
 import { initLive } from '@/live/reduce'
 import { useLive } from '@/state/live'
 import { Thread } from './Thread'
+
+/** 仓库前端根（vitest 的 cwd）：import.meta.url 在 jsdom 下不是 file scheme。 */
+const ROOT = process.cwd()
 
 /**
  * 回归：**事件流中断必须可见**（2026-10-29 优化服务器终止重连场景）。
@@ -56,5 +62,26 @@ describe('Thread：事件流中断横幅', () => {
 
     renderThread()
     expect(screen.queryByText(/事件流中断/)).toBeNull()
+  })
+})
+
+/**
+ * 事件流**只能有一处订阅**。
+ *
+ * `App` 已经用 `useLiveStream(sessionId)` 订过当前会话；`Thread` 以前也调一次，于是
+ * 同一个活跃 run 恒有两条 `GET /api/runs/:id/events` 长连接 + 两次 `/status` 探针：
+ * 服务端为同一 run 持两份流、每条事件传两遍；第二份靠 `reduce.ts::isStale` 丢弃，
+ * 但 `live.ts` 的 `onTerminal` / `onPersisted` 在**被丢弃的陈旧帧上照样触发**，
+ * 于是每次落库多一轮 `/messages` 重拉、每次终态多一轮 `/sessions` 重拉
+ * （2026-12 审查 P3）。`hooks.ts` 里「subscribe 对同一 runId 幂等」那句是假事实：
+ * `subscribe` 无条件 `new AbortController()` 再 `connect()`。
+ *
+ * 反向对照：在 `Thread.tsx` 里加回 `useLiveStream(sessionId)` → 本条红。
+ */
+describe('Thread 不重复订阅事件流', () => {
+  it('订阅只由 App 发起，Thread 只用 HTTP 动作', () => {
+    const src = readFileSync(join(ROOT, 'src/features/thread/Thread.tsx'), 'utf8')
+    expect(src).not.toContain('useLiveStream')
+    expect(src).toContain('runActions.retry')
   })
 })

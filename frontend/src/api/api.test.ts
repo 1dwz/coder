@@ -1,8 +1,14 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 
 import { ApiError, api, isAborted, request } from '@/api/client'
 import { deriveConnection } from '@/state/connection'
 import { parseFrame, isTerminalEvent } from '@/api/sse'
+
+/** 仓库前端根（vitest 的 cwd）：import.meta.url 在 jsdom 下不是 file scheme。 */
+const ROOT = process.cwd()
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -248,5 +254,42 @@ describe('连接状态机（ADR-13）', () => {
     const d = deriveConnection({ ok: true, status: 'degraded', reasons: ['db_probe_failed'] })
     expect(d.connection).toBe('degraded')
     expect(d.reasons).toEqual(['db_probe_failed'])
+  })
+})
+
+/**
+ * 读响应体必须仍在「超时 + 取消」的覆盖范围内。
+ *
+ * `fetch` 返回只代表**响应头**到了；body 是之后 `resp.text()` 才读的。旧实现把
+ * `clearTimeout` / `removeEventListener('abort')` 放在「fetch 返回就执行」的 finally
+ * 里，于是三条后果（2026-12 审查 P2）：
+ * ① 读 body 完全没有超时——服务端写完头、body 卡住时 `request()` 永不返回也永不报错，
+ *    调用点一直 `isLoading`（用户看到永久转圈且无重试入口）；
+ * ② `opts.signal`（切会话 / 卸载）在头到达后不再能中止，几 MB 的
+ *    `include_superseded=true` 会在切走后继续下载；
+ * ③ `resp.text()` 抛错（body 传输中连接 reset）不在 try 内，逃出去的是原生
+ *    `TypeError` / `DOMException`，`isAborted()` 判不出来。
+ *
+ * 为何是结构断言：在 jsdom 里 stub 掉 `fetch` 之后，返回的 `Response` 不再受 signal
+ * 影响（abort 不会让 `text()` 拒绝），行为用例无论如何都测不到这一条。
+ * 判据落在源码顺序上：`await resp.text()` 必须出现在 `clearTimeout(timer)` **之前**
+ * （后者仍留在 finally 里，只由整个生命周期结束时触发）。
+ *
+ * 反向对照：把 `const text = await resp.text()` 移回 finally 之后 → 本条红。
+ */
+describe('api/client 的超时覆盖范围', () => {
+  it('读 body 在清理之前（仍受超时与取消约束）', () => {
+    const src = readFileSync(join(ROOT, 'src/api/client.ts'), 'utf8')
+    const bodyAt = src.indexOf('text = await resp.text()')
+    const clearAt = src.indexOf('clearTimeout(timer)')
+    expect(bodyAt, '必须仍读 body').toBeGreaterThan(0)
+    expect(clearAt, '清理仍在 finally 里').toBeGreaterThan(0)
+    expect(bodyAt, '读 body 必须在清理之前').toBeLessThan(clearAt)
+    // text 读取必须与 fetch 在同一个 try 内（否则抛错不走 ApiError 归一）
+    const tryAt = src.indexOf('resp = await fetch(')
+    expect(tryAt).toBeGreaterThan(0)
+    expect(bodyAt - tryAt, 'body 与 fetch 必须同处一个 try').toBeLessThan(
+      src.indexOf('} catch (e) {') - tryAt,
+    )
   })
 })

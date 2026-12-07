@@ -60,9 +60,14 @@ export function useLiveStream(sessionId: string | null) {
     // 旧实现在此无条件 `return`，于是这个 run 再也不会重新订阅——症状是
     // 「运行中插入的消息、后续轮次的正文都不再进入实时视图，必须 F5」。
     //
-    // 新判据：**流活着才跳过**。`subscribe()` 内部对同一个 `runId` 是幂等的
-    // （它只建一次 `AbortController` 与事件源），重复调用不会造成双连接；
-    // 真正会爆炸的是把 `owner` 放进依赖数组（上面那段），这一点没变。
+    // **新判据（2026-12 审查 P3）：订阅只有 `App.tsx` 一处**。`Thread` 以前也调本 hook，
+    // 于是同一个活跃 run 恒有两条 SSE 长连接与两次 `/status` 探针，而两份事件靠
+    // `isStale` 丢弃——但 `onTerminal` / `onPersisted` 在**被丢弃的陈旧帧上照样触发**，
+    // 于是每次落库多一轮 `/messages`、每次终态多一轮 `/sessions` 重拉。
+    //
+    // 旧注释说「subscribe 内部对同一个 runId 幂等（只建一次 AbortController 与事件源）」
+    // ——那是**假事实**：`subscribe` 无条件 `new AbortController()` 再 `connect()`。
+    // 真正幂等的只有 `begin`（状态容器归属），不包含事件流。
     const key = `${sessionId}:${activeRunId}`
     const st = useLive.getState()
     if (st.owner === key && st.live !== null && st.live.status === 'connecting') {

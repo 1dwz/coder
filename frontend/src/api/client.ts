@@ -153,6 +153,16 @@ export async function request<T>(
   opts.signal?.addEventListener('abort', onOuterAbort, { once: true })
 
   let resp: Response
+  let text: string
+  // **超时与取消的清理必须放在整个请求生命周期之后**，不是「收到响应头就清」：
+  // `fetch` 一返回只意味着**响应头**到了，body 是之后 `resp.text()` 才读的。
+  // 在 finally（旧位置）里提前清理会带来三件事（2026-12 审查 P2）：
+  // ① 读 body 完全没有超时——服务端写完头、body 卡住或极慢滴流时这里永不返回也永不报错，
+  //    调用点就一直 `isLoading`（用户看到永久转圈且无重试入口）；
+  // ② `opts.signal`（切会话 / 卸载）在头到达后的中止不再生效，几 MB 的
+  //    `include_superseded=true` 会在切走后继续下载；
+  // ③ `resp.text()` 抛错（body 传输中连接被 reset）不在 `try` 里，逃出去的是原生
+  //    `TypeError` / `DOMException`，`isAborted()` 判不出来、文案也不是人话。
   try {
     resp = await fetch(joinQuery(path, opts.query), {
       method,
@@ -161,6 +171,8 @@ export async function request<T>(
       signal: controller.signal,
       credentials: 'same-origin',
     })
+    if (resp.status === 204 && opts.allowEmpty) return undefined as T
+    text = await resp.text()
   } catch (e) {
     const aborted = controller.signal.aborted
     const reason = (controller.signal as AbortSignal & { reason?: unknown }).reason
@@ -180,8 +192,6 @@ export async function request<T>(
     opts.signal?.removeEventListener('abort', onOuterAbort)
   }
 
-  if (resp.status === 204 && opts.allowEmpty) return undefined as T
-  const text = await resp.text()
   let parsed: unknown = undefined
   if (text) {
     try {
