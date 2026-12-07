@@ -39,6 +39,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { runCases } from './testRunner.mjs'
+import { isTestFile, relOf } from './testFiles.mjs'
 
 const ROOT = new URL('../../', import.meta.url)
 const SRC_DIR = path.join(ROOT.pathname.replace(/^\//, ''), 'crates/app/src')
@@ -123,11 +124,12 @@ function walk(dir, out = []) {
   return out
 }
 
-/** 测试文件不判：它们是夹具，且大量使用 `let _ =` 清理临时目录。 */
-const IS_TEST = (abs) => {
-  const rel = path.relative(SRC_DIR, abs).split(path.sep).join('/')
-  return /(^|\/)(tests\.rs|test_support\.rs|[^/]*_tests\.rs)$/.test(rel) || rel.startsWith('routes/tests/')
-}
+/** 测试文件不判：它们是夹具，且大量使用 `let _ =` 清理临时目录。
+ *
+ * 判据只有一份（`./testFiles.mjs::isTestFile`）：本文件与 `archEdges.test.mjs`
+ * 曾经各写一遍，`db/tests/` 目录化后两份清单同时失配，把夹具当成了生产代码。
+ */
+const IS_TEST = (abs) => isTestFile(relOf(SRC_DIR, abs))
 
 /** 已知的 DB 方法名（读写都有）——判据用「语句里出现 `.db`」覆盖绝大多数，
  *  这里兜住「先 `let db = &state.db;` 再 `let _ = db.xxx()`」那种别名写法。 */

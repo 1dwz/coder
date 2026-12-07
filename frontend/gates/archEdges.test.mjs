@@ -19,6 +19,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { runCases } from './testRunner.mjs'
+import { isTestFile } from './testFiles.mjs'
 
 const ROOT = new URL('../../', import.meta.url)
 const SRC = new URL('../../crates/app/src/', ROOT)
@@ -104,15 +105,13 @@ function walk(dir, out = []) {
 }
 
 const SRC_DIR = path.join(new URL('../../crates/app/src/', import.meta.url).pathname.replace(/^\//, ''), '')
-const IS_TEST_FILE = (rel) =>
-  /(^|\/)(tests\.rs|test_support\.rs|[^/]*_tests\.rs)$/.test(rel) || rel.startsWith('routes/tests/')
 
 /** `模块 -> Set(依赖模块)`：只算生产代码里的真实 `crate::X` 引用。 */
 function buildGraph() {
   const graph = new Map()
   for (const abs of walk(SRC_DIR)) {
     const rel = path.relative(SRC_DIR, abs).split(path.sep).join('/')
-    if (IS_TEST_FILE(rel)) continue
+    if (isTestFile(rel)) continue
     const top = rel.split('/')[0].replace(/\.rs$/, '')
     let src = stripRust(readFileSync(abs, 'utf8'))
     const cut = src.indexOf('#[cfg(test)]')
