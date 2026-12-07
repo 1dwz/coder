@@ -14,12 +14,20 @@ fn dir(tag: &str) -> PathBuf {
     d
 }
 
+/// 把「读/写降级读数」的用例串行化（实现与理由住 `logging::sink_test_lock`）。
+///
+/// 不在这里定义是因为 `/api/health` 的用例也要用同一把锁。
+fn sink_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    super::sink_test_lock()
+}
+
 fn read(p: &Path) -> String {
     fs::read_to_string(p).unwrap_or_default()
 }
 
 #[test]
 fn 跨天轮转把旧内容归到旧日期文件并继续写新文件() {
+    let _g = sink_test_lock();
     let d = dir("logging-rotate");
     let w = RollingFiles::new(d.clone()).expect("临时目录可写，必须能开出日志文件");
 
@@ -48,6 +56,7 @@ fn 跨天轮转把旧内容归到旧日期文件并继续写新文件() {
 
 #[test]
 fn 保留窗口内的历史日志不删超窗才删() {
+    let _g = sink_test_lock();
     let d = dir("logging-prune-window");
     for day in [
         "2026-10-14", // 距 21 日 = 7 天 → 窗口内（不大于 7）
@@ -109,6 +118,7 @@ fn 日期参数非法时不删任何东西而不是报错() {
 
 #[test]
 fn 日志目录建不出来时退回纯stdout而不是panic() {
+    let _g = sink_test_lock();
     // 拿一个**文件**当父目录，`create_dir_all` 必然失败 → 必须返回 None（降级），
     // 而不是 panic 或 unwrap。日志是辅助设施，不允许拖垮启动。
     let base = fresh_temp_dir("logging-unwritable");
@@ -143,6 +153,7 @@ fn 日志目录建不出来时退回纯stdout而不是panic() {
 /// 反向对照：把 `new()` 里 `file.is_none()` 分支的 `mark_degraded` 删掉 → 本用例红。
 #[test]
 fn 日志文件打不开时读数必须如实报降级() {
+    let _g = sink_test_lock();
     sink_state::reset();
     let d = dir("logging-cannot-open");
     // 造一个「名字是 coder.log 的目录」：`OpenOptions::open` 必然失败。
@@ -173,6 +184,7 @@ fn 日志文件打不开时读数必须如实报降级() {
 /// 反向对照：让 `rotate` 只清 `retry_at`（不回复位读数）→ 本用例第二段红。
 #[test]
 fn 跨天轮转成功也复位降级读数() {
+    let _g = sink_test_lock();
     sink_state::reset();
     let d = dir("logging-rotate-heal");
     let w = RollingFiles::new(d.clone()).expect("临时目录可写");
@@ -262,6 +274,7 @@ fn 去ANSI只吞转义序列不吞正文() {
 /// 删掉（回到「永久放弃」）→ 第 3、4 段红。
 #[test]
 fn 落盘失败后到点重开而不是永久放弃() {
+    let _g = sink_test_lock();
     sink_state::reset();
     let d = dir("logging-recover");
     let w = RollingFiles::new(d.clone()).expect("临时目录可写");

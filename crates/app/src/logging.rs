@@ -284,7 +284,7 @@ impl RollingFiles {
             sink_state::mark_degraded(now_ms());
             tracing::warn!(dir = %dir.display(), "日志目录不可创建，已降级为仅 stdout: {e}");
             return None;
-        };
+        }
         let cur = dir.join(CURRENT_LOG);
         let today = today();
         // 上一次进程运行留下的 `coder.log`：若属于更早的一天，先归到那一天。
@@ -432,6 +432,33 @@ pub fn prune_old(dir: &Path, keep_days: i64, today: &str) -> io::Result<usize> {
 /// 周期维护用的入口：按 [`LOG_KEEP_DAYS`] 清理今天之前的历史日志。
 pub fn prune_old_now(dir: &Path) -> io::Result<usize> {
     prune_old(dir, LOG_KEEP_DAYS, &today())
+}
+
+/// 测试专用：串行化「制造/读降级读数」的用例。
+///
+/// 降级读数住进程级原子量（`sink_state`），并发用例会互相清掉读数：
+/// 用例 A 刚制造降级，用例 B 的 `reset()` 就把它抹了。**`--test-threads=1` 遮不住这个**
+/// ——全量套件默认并发，2026-12 实测这就是一条真红
+/// （`落盘失败后到点重开而不是永久放弃` 在并发下随机失败）。
+/// 放在生产模块而不是 `tests.rs` 里，是为了让 `/api/health` 的用例也能拿同一把锁
+/// （它要断言「health 里的 logging 段与 `disk_sink()` 同源」）。
+#[cfg(test)]
+pub(crate) fn sink_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 测试专用：把降级读数制造出来（真的降级要有一个打不开/写不进的文件，
+/// 而「健康读数如实报降级」这条只能在一个**已知降级**的状态下判）。
+#[cfg(test)]
+pub(crate) fn degrade_for_test() {
+    sink_state::mark_degraded(now_ms());
+}
+
+/// 测试专用：把降级读数清干净（住进程级原子量，不清会污染其他用例）。
+#[cfg(test)]
+pub(crate) fn reset_sink_for_test() {
+    sink_state::reset();
 }
 
 #[cfg(test)]

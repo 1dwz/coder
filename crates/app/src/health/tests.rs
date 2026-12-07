@@ -568,42 +568,42 @@ async fn 常驻任务panic记账进读数() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **日志落盘状态必须进读数，但不得进 `status`**。
+/// **日志落盘降级必须进读数，但不得进 `status`**。
 ///
 /// 反例（修前，2026-12 复核）：快照里没有任何「日志还在不在写」的读数，而写文件失败会
 /// 静默降级为「只进 stdout」——看门狗拉起的进程 stdout 无处可去，等于降级期间所有日志
 /// 全丢，且外部无从得知。有了这个分区，「日志里查不到原因」与「事故没日志」才分得开。
 ///
-/// 反向对照：把 `logging.disk_ok == false` 折进 `degraded_because` → 本用例第二段红。
-/// 判据的理由与 MCP / 插件同一族：**辅助设施缺一块 != 进程不可用**，
-/// 而 503 / `degraded` 的含义是「重启我」——重启修不好一个被别的进程占着的日志文件。
-#[tokio::test]
-async fn 日志落盘状态进读数但不改状态() {
+/// 为什么在**已知降级**的状态下判，而不是在干净环境里比一次读数：干净环境里
+/// `disk_ok` 恒为 true，把实现写死成 `true` 也能通过（那是一条测不出缺陷的断言）。
+/// 这里先用 `degrade_for_test` 真的把读数压成降级，再要快照如实报出来。
+///
+/// 反向对照：把 `logging.disk_ok` 折进 `degraded_because`（`reasons.push("logging_degraded")`）
+/// → 本用例后半段红。
+///
+/// 用同步 `#[test]` + 自建运行时而不是 `#[tokio::test]`：降级读数住**进程级原子量**，
+/// 必须全程持 `sink_test_lock`（`std::sync::Mutex`）才能避免与其他用例互相清读数，
+/// 而持着同步锁跨 `.await` 既不 Send 也会触发 clippy 的 `await_holding_lock`。
+#[test]
+fn 日志落盘降级时读数如实报出且状态不变() {
+    let _g = crate::logging::sink_test_lock();
+    crate::logging::reset_sink_for_test();
+    crate::logging::degrade_for_test();
     let (state, dir) = tmp_state("coder-health-logging-sink");
-    let snap = snapshot(&state).await;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("建测试运行时");
+    let snap = rt.block_on(snapshot(&state));
+
     let lg = &snap["logging"];
+    assert_eq!(
+        lg["disk_ok"], false,
+        "已降级就必须报 false，不得缺失后接默认值: {lg}"
+    );
     assert!(
-        lg["disk_ok"].is_boolean(),
-        "必须报出真实的 disk_ok 布尔值，不得缺失后接默认值: {lg}"
-    );
-    // 与 `logging::disk_sink()` **逐字段同源**：这两条拦住「health 里写死默认值」的退化
-    // （写死 true / 0 在干净测试环境里本来就会通过，所以只能钉「同源」）。
-    // 语义判据（何时该是 false）由 `logging::tests` 的三条用例把守。
-    let live = crate::logging::disk_sink();
-    assert_eq!(
-        lg["disk_ok"].as_bool(),
-        Some(live.disk_ok),
-        "disk_ok 必须来自真实读数"
-    );
-    assert_eq!(
-        lg["failed_writes"].as_u64(),
-        Some(live.failed_writes),
-        "failed_writes 必须来自真实读数"
-    );
-    assert_eq!(
-        lg["reopens"].as_u64(),
-        Some(live.reopens),
-        "reopens 必须来自真实读数"
+        lg["degraded_since_ms"].is_number(),
+        "降级起点必须报出来（否则无法判断「丢了多久的日志」）: {lg}"
     );
     assert_eq!(
         lg["retry_after_secs"].as_u64(),
@@ -614,6 +614,11 @@ async fn 日志落盘状态进读数但不改状态() {
         lg["failed_writes"].is_u64() && lg["reopens"].is_u64(),
         "两个单调计数必须报出（`reopens` 是「自愈真的发生过」的唯一证据）: {lg}"
     );
+    // 与实现逐字段同源（干净环境下这一条才拦得住「health 里写死默认值」）
+    let live = crate::logging::disk_sink();
+    assert_eq!(lg["failed_writes"].as_u64(), Some(live.failed_writes));
+    assert_eq!(lg["reopens"].as_u64(), Some(live.reopens));
+
     assert!(
         !snap["degraded_because"]
             .as_array()
@@ -622,5 +627,8 @@ async fn 日志落盘状态进读数但不改状态() {
             .any(|r| r.as_str() == Some("logging_degraded")),
         "日志是辅助设施：丢了日志进程仍然可用，不得进 status（否则一次文件被占用就全网 503）"
     );
+    assert_eq!(snap["status"], "ok", "{snap}");
+
+    crate::logging::reset_sink_for_test();
     let _ = std::fs::remove_dir_all(&dir);
 }
