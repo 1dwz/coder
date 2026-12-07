@@ -161,8 +161,13 @@ export function Thread({ sessionId }: { sessionId: string }) {
   }, [])
 
   /**
-   * 更早的批次进入 DOM 之后立刻把卡片滚到视野中央（`useLayoutEffect`：在浏览器绘制之前，
-   * 用 `useEffect` 会先让人看到顶部一批内容再跳一下）。
+   * 更早的批次进入 DOM 之后把卡片滚到视野中央（`useLayoutEffect`：在浏览器绘制之前，
+   * 用 `useEffect` 会先让人看到顶上一批内容再跳一下）。
+   *
+   * **等两帧再算位置**：前插后元素高度要等布局结算（图片、卡片展开态、`content-visibility`
+   * 的惰性测量都会改高度）。实测直接 `scrollIntoView({block:'center'})` 会在结算前算一次，
+   * 结果把 `scrollTop` 甩成 0（滚到最顶），而卡片实际在 5401px 处——看起来就是「加载完跳到了会话开头」。
+   * 与 `revealInserted` / `revealCheckpoint` 同一条细则：**先退到底、再等两帧**。
    *
    * 依赖 `batches` 而不是 `rows.length`：后者在普通新消息增长时也会变，
    * 拿它当判据会在别的场景里莫名其妙地滚动。
@@ -174,9 +179,20 @@ export function Thread({ sessionId }: { sessionId: string }) {
     const id = prependTo.current
     if (id === null) return
     prependTo.current = null
-    const el = document.getElementById(checkpointDomId(id))
-    el?.scrollIntoView({ block: 'center', behavior: 'auto' })
     stick.markDetached()
+    const raf1 = requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const scroller = stick.scrollRef.current
+        const el = document.getElementById(checkpointDomId(id))
+        if (!scroller || !el) return
+        // 用相对位移而不是 `scrollIntoView`：后者会滚动**整条祖先链**，
+        // 而且在布局未结算时会给出错误的目标位置（见上）。
+        const delta = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+        scroller.scrollTop =
+          scroller.scrollTop + delta - (scroller.clientHeight - el.offsetHeight) / 2
+      })
+    })
+    return () => cancelAnimationFrame(raf1)
   }, [batches, stick.markDetached])
 
   /**
