@@ -18,9 +18,10 @@ import {
   isModelNameDegraded,
   isThinkingDegraded,
   modelCaps,
+  migrateModelName,
   modelProblems,
   refsOf,
-  removeModel,
+  removeModelAt,
   upstreamHost,
   upsertModel,
 } from '@/features/settings/settingsModel'
@@ -275,7 +276,13 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
    * 单页用**分组**承担原来的分隔作用：连哪个上游 / 能做什么 / 怎么思考。
    */
   const [form, setForm] = useState<{ draft: LlmModel; selfName?: string } | null>(null)
-  const [confirmDel, setConfirmDel] = useState<string | null>(null)
+  /**
+   * 正在等二次确认的**那一条**（存下标，不存名字）。
+   *
+   * 存名字的旧写法在重名时会把两条的按钮一起变成「确认删除」，而删除本身也是按名字
+   * 走的——点一下会把两条都删掉（2026-12 审查发现）。下标才是「这一条」的身份。
+   */
+  const [confirmDel, setConfirmDel] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   /** 同名上游 id 才需要靠主机区分（判据见 `duplicateModelIds` 用法）。 */
   const dupIds = useMemo(() => duplicateModelIds(settings.llm_models), [settings.llm_models])
@@ -311,15 +318,15 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
    * **二次确认**（与侧栏删除会话同一手法）：删模型会让绑在它上面的用途静默回落，
    * 而那几处配置在界面上会变成「已不存在」的失效引用——代价不对称。
    */
-  const del = async (m: LlmModel) => {
-    if (confirmDel !== m.name) {
-      setConfirmDel(m.name)
+  const del = async (m: LlmModel, index: number) => {
+    if (confirmDel !== index) {
+      setConfirmDel(index)
       return
     }
     setConfirmDel(null)
     const refs = refsOf(settings, m.name)
     try {
-      await saveList(removeModel(settings.llm_models, m.name), `已删除模型 ${m.name}`)
+      await saveList(removeModelAt(settings.llm_models, index), `已删除模型 ${m.name}`)
       if (refs.length > 0) {
         // 说出后果：不提示的话用户不会知道那几处绑定已经失效
         useNotice.getState().notify(`删除 ${m.name} 后，这些用途会回落到上一层：${refs.join('、')}`)
@@ -345,7 +352,7 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
         <p className="f-set__hint">还没有配置任何模型。点右上「＋ 添加模型」开始。</p>
       ) : null}
       <ul className="f-set__models">
-        {settings.llm_models.map((m) => {
+        {settings.llm_models.map((m, index) => {
           const refs = refsOf(settings, m.name)
           const isDefault = m.name === settings.llm_active
           const caps = modelCaps(m)
@@ -355,7 +362,9 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
           const host = upstreamHost(m.base_url)
           const degraded = isThinkingDegraded(m, settings.thinking.degraded)
           return (
-            <li key={m.name} className="f-set__model">
+            // key 不能用名字：重名时两条的 key 撞车，React 会复用错节点（展开态、
+            // 二次确认态都会跟着串）。下标 + 名字既稳定又能区分。
+            <li key={`${m.name}-${index}`} className="f-set__model">
               {/*
                 端点行（参考 Cline 的 API Configuration 列表）：主标题 + 状态徽标，
                 副标题是「协议 · 上游主机 · 上游 id」。旧形态把 Model ID 挤在主标题同一行，
@@ -384,18 +393,18 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
                 </Button>
                 <Button
                   size="sm"
-                  tone={confirmDel === m.name ? 'danger' : 'ghost'}
+                  tone={confirmDel === index ? 'danger' : 'ghost'}
                   disabled={busy}
                   title={
-                    confirmDel === m.name
+                    confirmDel === index
                       ? '再点一次确认删除（绑定到它的用途会回落到上一层）'
                       : refs.length > 0
                         ? `被 ${refs.length} 处引用：${refs.join('、')}`
                         : '删除这个模型'
                   }
-                  onClick={() => void del(m)}
+                  onClick={() => void del(m, index)}
                 >
-                  {confirmDel === m.name ? '确认删除' : '删除'}
+                  {confirmDel === index ? '确认删除' : '删除'}
                 </Button>
               </div>
               <p className="f-set__model-sub">
@@ -461,10 +470,17 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
               if (settings.llm_models.length === 0) await actions.save({ llm_active: draft.name })
             } else {
               await saveList(upsertModel(settings.llm_models, draft, selfName), `已保存模型 ${draft.name}`)
-              // 改了名字而它正是默认模型时，`llm_active` 也要跟着改——否则默认模型指向一个
-              // 不存在的名字，所有用途静默回落到「无可用模型」。
-              if (selfName === settings.llm_active && draft.name.trim() !== selfName) {
-                await actions.save({ llm_active: draft.name.trim() })
+              // 改了名字而它正被某个用途引用时，那几处绑定也要跟着改——否则它们指向一个
+              // 不存在的名字：执行期静默回落到上一层（用户明明指定了这个模型，字段却一个
+              // 都没用上），界面上只剩一行很小的「失效引用」。
+              //
+              // 三处用途的**清单**只有 `configuredReferences` 一处（前端不重算），但
+              // 「写回」只能按字面字段逐个给值——新增一个用途时要在这里补一行。
+              const newName = draft.name.trim()
+              if (newName !== selfName) {
+                // 「哪几个字段算引用」的判据只在 `migrateModelName` 里（新增用途时改那一处）。
+                const patch = migrateModelName(settings, selfName, newName)
+                if (Object.keys(patch).length > 0) await actions.save(patch)
               }
             }
             setForm(null)
@@ -542,6 +558,14 @@ function EndpointDialog({
   const [local, setLocal] = useState<LlmModel>(form.draft)
   const [saving, setSaving] = useState(false)
   const [settingDefault, setSettingDefault] = useState(false)
+  /**
+   * 只在**提交时**才能发现的问题（目前就一种：显示名留空、兜底值撞上了另一条配置）。
+   *
+   * 为什要在渲染期之外另算一遍：为了让「空显示名」不被拦下，`problems` 把那一档过滤掉了
+   * （见它上面的注释）。而兜底值本身可能重名——两条同名配置会让「删除」变得不可靠
+   * （按名字删会连带删掉另一条）。这个判断只有拿到兜底后的草稿才做得了。
+   */
+  const [submitProblems, setSubmitProblems] = useState<string[]>([])
   const isEdit = form.selfName !== undefined
   /**
    * 校验结果 = 共用校验（`modelProblems`，新建与修改同一份）**减掉「空显示名」**——
@@ -591,11 +615,19 @@ function EndpointDialog({
             disabled={problems.length > 0 || saving}
             onClick={async () => {
               setSaving(true)
+              setSubmitProblems([])
               try {
                 // 没填显示名时用 Model ID 兜底：一个空名字会变成列表里一行没有标题的卡。
                 // 兜底放在**提交前**而不是输入时：输入时改值会让用户正在敲的字被顶掉，
                 // 而 `modelProblems` 对空名的拦截仍然生效（兜底后就不再是空名）。
                 const draft = local.name.trim() ? local : { ...local, name: local.model.trim() }
+                // 兜底值要再过一次校验：它可能撞上另一条配置的显示名。重名不只是看着难看
+                // ——「删除」曾按名字定位，两条同名时会把两条一起删掉（2026-12 审查发现）。
+                const extra = modelProblems(draft, all, form.selfName)
+                if (extra.length > 0) {
+                  setSubmitProblems(extra)
+                  return
+                }
                 await onSave(draft)
               } finally {
                 setSaving(false)
@@ -614,7 +646,9 @@ function EndpointDialog({
         <FormGroup title="能做什么" desc="上下文窗口与输出上限决定自动压缩与请求体里的 max_tokens；0 = 未知 / 由上游决定。">
           <ModelAbilityFields draft={local} setDraft={setLocal} idPrefix="dlg" thinking={thinking} />
         </FormGroup>
-        {problems.length > 0 ? <ProblemsList problems={problems} /> : null}
+        {problems.length > 0 || submitProblems.length > 0 ? (
+          <ProblemsList problems={[...problems, ...submitProblems]} />
+        ) : null}
       </div>
     </Modal>
   )

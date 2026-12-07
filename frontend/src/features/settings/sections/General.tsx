@@ -10,6 +10,7 @@ import { Button, Field, Row } from '@/ui'
 import { Grid, KV, LoadError, Loading, NumField, RANGES, Section, SelectField, Toggle, errText } from '@/features/settings/ui'
 import { loginUrl, pickQrUrl } from '@/state/lanLink'
 import { isImeComposing } from '@/text/keyboard'
+import { copyText } from '@/text/clipboard'
 import { useSaveWithNotice } from '@/features/settings/saveNotice'
 import { GOAL_TURNS_CHOICES } from '@/features/settings/settingsModel'
 import { QrCode } from '@/features/settings/QrCode'
@@ -390,12 +391,14 @@ function LanSection({ settings }: { settings: Settings }) {
       const r = await actions.rotateLanToken()
       await save({}, '局域网口令')
       notifyInfo('口令已轮换：其它设备需用新口令重新登录')
-      try {
-        await navigator.clipboard.writeText(r.token)
+      // 走 `copyText` 而不是裸 `navigator.clipboard`：局域网场景下用户往往正是用
+      // `http://<ip>:端口` 访问——那是**非安全上下文**，`navigator.clipboard` 整个不存在，
+      // 裸调用只会跳进 catch 并告诉用户「浏览器不允许自动复制」（而它明明可以）。
+      if (await copyText(r.token)) {
         setCopied(true)
         setTimeout(() => setCopied(false), 2000)
-      } catch {
-        // 剪贴板不可用（非安全上下文 / 用户拒绝）不是错误：口令已显示在页面上
+      } else {
+        // 两条路都失败（非安全上下文 + `execCommand` 被拒）不是错误：口令已显示在页面上
         notify('口令已轮换。浏览器不允许自动复制，请手动选中复制新口令。')
       }
     } catch (e) {
@@ -406,11 +409,10 @@ function LanSection({ settings }: { settings: Settings }) {
   }
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(settings.lan_token)
+    if (await copyText(settings.lan_token)) {
       setCopied(true)
       setTimeout(() => setCopied(false), 2000)
-    } catch {
+    } else {
       notify('浏览器不允许自动复制，请手动选中口令复制。')
     }
   }

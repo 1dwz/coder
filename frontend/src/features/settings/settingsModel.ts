@@ -266,9 +266,41 @@ export function upsertModel(all: LlmModel[], draft: LlmModel, selfName?: string)
   return all.map((m, i) => (i === idx ? row : m))
 }
 
-/** 删掉一个模型（按名字）。返回新数组。 */
-export function removeModel(all: LlmModel[], name: string): LlmModel[] {
-  return all.filter((m) => m.name !== name)
+/**
+ * 删掉**这一条**模型（按下标）。返回新数组；下标越界时原样返回。
+ *
+ * 为什么按下标而不按名字：显示名留空时会兜底成 Model ID，而那个兜底值可能撞上另一条
+ * 配置的显示名（重名校验在兜底**之前**算，拦不住）。按名字删会把两条一起删掉——
+ * 用户点的是「那一行」的删除，结果丢了两份配置（2026-12 审查发现）。
+ */
+export function removeModelAt(all: LlmModel[], index: number): LlmModel[] {
+  if (index < 0 || index >= all.length) return all
+  return all.filter((_, i) => i !== index)
+}
+
+/**
+ * 模型改名时要一起改写的用途绑定（返回空对象 = 没有任何用途引用它）。
+ *
+ * 三处用途的名字散在三个字段里：`llm_active`（默认）/ `llm_title_model`（会话标题）/
+ * `llm_polish_model`（指令优化）。只改 `llm_active` 的旧实现会让后两处继续指向旧名——
+ * 执行期**静默回落**到上一层（用户明明指定了这个模型，字段一个都没用上），界面上只剩
+ * 一行很小的「失效引用」（2026-12 审查发现）。
+ *
+ * 抽成纯函数而不是留在组件的 `onSave` 里：那一段是异步闭包，行为用例很难钉住，
+ * 而「哪几个字段算引用」正是会随新增用途漂移的判据，必须能被单测直接断言。
+ */
+export function migrateModelName(
+  settings: Pick<Settings, 'llm_active' | 'llm_title_model' | 'llm_polish_model'>,
+  from: string,
+  to: string,
+): SettingsPatch {
+  const patch: SettingsPatch = {}
+  const next = to.trim()
+  if (!from || !next || from === next) return patch
+  if (settings.llm_active === from) patch.llm_active = next
+  if (settings.llm_title_model === from) patch.llm_title_model = next
+  if (settings.llm_polish_model === from) patch.llm_polish_model = next
+  return patch
 }
 
 /**

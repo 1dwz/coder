@@ -15,7 +15,8 @@ import {
   parseNum,
   parseSettingsTab,
   RANGES,
-  removeModel,
+  removeModelAt,
+  migrateModelName,
   settingsTabInfo,
   upsertModel,
 } from '@/features/settings/settingsModel'
@@ -153,10 +154,40 @@ describe('设置 · 模型库', () => {
     expect(all.map((x) => x.name)).toEqual(['A', 'B'])
   })
 
-  it('删除按名字，且不影响其它条目', () => {
+  /**
+   * 删除按**下标**：显示名重名时（空名兜底成 Model ID 会造出两条同名）按名字删会把
+   * 两条一起删掉——用户点的是「那一行」的删除。
+   *
+   * 反向对照：把 `removeModelAt` 改回按名字过滤 → 第二条断言红（剩 0 条）。
+   */
+  it('删除按下标，不影响其它条目，重名时只删被点的那一条', () => {
     const all = [m('A'), m('B'), m('C')]
-    expect(removeModel(all, 'B').map((x) => x.name)).toEqual(['A', 'C'])
+    expect(removeModelAt(all, 1).map((x) => x.name)).toEqual(['A', 'C'])
     expect(all.length).toBe(3)
+    // 两条同名：只删下标 1 那条
+    const dup = [m('D'), m('D'), m('E')]
+    expect(removeModelAt(dup, 1).map((x) => x.name)).toEqual(['D', 'E'])
+    // 越界原样返回（不静默变成「全删」或「删最后一条」）
+    expect(removeModelAt(all, 9)).toBe(all)
+  })
+
+  /**
+   * 模型改名时，**三处用途绑定一起改**。
+   *
+   * 反向对照：删掉 `migrateModelName` 里 `llm_title_model` 那一行 → 本用例红（改完标题模型
+   * 还指着旧名，执行期静默回落到上一层）。
+   */
+  it('改名时三处绑定一起改，无关的绑定与无效改名都不动', () => {
+    const s = { llm_active: 'A', llm_title_model: 'A', llm_polish_model: 'B' } as Pick<
+      Settings,
+      'llm_active' | 'llm_title_model' | 'llm_polish_model'
+    >
+    expect(migrateModelName(s, 'A', 'A2')).toEqual({ llm_active: 'A2', llm_title_model: 'A2' })
+    // 没有被引用时返回空对象（不发一次无意义的写请求）
+    expect(migrateModelName(s, 'C', 'C2')).toEqual({})
+    // 名字没变 / 改成空名都不动（空名会让所有用途指向空串）
+    expect(migrateModelName(s, 'A', 'A')).toEqual({})
+    expect(migrateModelName(s, 'A', '   ')).toEqual({})
   })
 
   it('校验：空名 / 重名 / 缺 Model ID / 缺 Base URL 都要拦下', () => {

@@ -144,41 +144,32 @@ describe('读数格式化', () => {
   })
 })
 
-describe('目标条耗时（Qoder WMt/GMt/KMt/YMt）', () => {
-  const t0 = Date.parse('2026-11-26T00:00:00Z')
-  // 反向对照：把 goalElapsedSeconds 的 `base + (now - from)` 改成只返回 base →
-  // 「active 每秒在走」那条红；把 paused 回退里的 `updated - created` 改成 `now - created`
-  // → 「paused 停在 updatedAt」那条红；把 formatHoursMinutesSeconds 改回 formatDuration
-  // → 「不进位成天 / 恒带小时」那两条红。
-  it('active：已结算段 + 从 lastResumedAt 起算的当前段', () => {
-    const g: Parameters<typeof goalElapsedSeconds>[0] = {
-      status: 'active',
-      created_at: '2026-11-26T00:00:00Z',
-      updated_at: '2026-11-26T00:00:00Z',
-      active_elapsed_seconds: 720,
-      last_resumed_at: '2026-11-26T00:10:00Z',
-    }
-    expect(goalElapsedSeconds(g, t0 + 600_000 + 30_000)).toBe(720 + 30)
-    // 没有 lastResumedAt 时退回 createdAt（原文 `CZ(e.lastResumedAt) ?? CZ(e.createdAt)`）。
-    expect(goalElapsedSeconds({ ...g, last_resumed_at: null }, t0 + 45_500)).toBe(720 + 45)
-    expect(goalElapsedText(g, t0 + 600_000 + 30_000)).toBe('0:12:30')
+describe('目标条耗时（已结算 + 本段）', () => {
+  // 反向对照（2026-12 实测）：把 `goalElapsedSeconds` 改回读 `active_elapsed_seconds` /
+  // `last_resumed_at`、或把 `stored + live` 改成只返回 stored → 前两条红；
+  // 把 `formatHoursMinutesSeconds` 改回 `formatDuration` → 「恒带小时」那条红。
+  it('已结算累计 + 本段未结算的秒数都要算', () => {
+    expect(goalElapsedSeconds({ time_used_seconds: 720, run_seconds: 30 })).toBe(750)
+    expect(goalElapsedText({ time_used_seconds: 720, run_seconds: 30 })).toBe('0:12:30')
+    // 新建目标、还没结算过任何一段
+    expect(goalElapsedSeconds({ time_used_seconds: 0, run_seconds: 7 })).toBe(7)
   })
 
-  it('paused 且没有 activeElapsedMs：updatedAt - createdAt；带了就用它', () => {
-    const g: Parameters<typeof goalElapsedSeconds>[0] = {
-      status: 'paused',
-      created_at: '2026-11-26T00:00:00Z',
-      updated_at: '2026-11-26T00:07:00Z',
-    }
-    expect(goalElapsedSeconds(g, t0 + 3_600_000)).toBe(420)
-    expect(goalElapsedSeconds(g, t0 + 10_000)).toBe(420)
-    expect(goalElapsedSeconds({ ...g, active_elapsed_seconds: 60 }, t0 + 3_600_000)).toBe(60)
+  /**
+   * 停下之后（complete / blocked / paused / 预算耗尽）**照样要报真实耗时**。
+   *
+   * 这是旧实现最刺眼的症状：读数只认服务端根本不发的两个字段，于是任何非 active 状态
+   * 都显示 `0:0:0`——一个跑了两小时的目标，完成后读数是 0。判据与状态无关（入参里
+   * 就没有 status），这条守的就是「别再把状态当分支」。
+   */
+  it('停下之后仍报真实耗时（不再恒 0:0:0）', () => {
+    expect(goalElapsedText({ time_used_seconds: 420, run_seconds: 0 })).toBe('0:7:0')
+    expect(goalElapsedSeconds({ time_used_seconds: 2 * 3600, run_seconds: 0 })).toBe(7200)
   })
 
-  it('其它状态（blocked/complete/…）只用 activeElapsedMs，缺省为 0', () => {
-    const g: Parameters<typeof goalElapsedSeconds>[0] = { status: 'blocked', created_at: '2026-11-26T00:00:00Z', updated_at: '2026-11-26T00:07:00Z' }
-    expect(goalElapsedSeconds(g, t0 + 3_600_000)).toBe(0)
-    expect(goalElapsedSeconds({ ...g, active_elapsed_seconds: 90 }, t0 + 3_600_000)).toBe(90)
+  it('脏读数为负或非数时按 0 处理，不出 NaN', () => {
+    expect(goalElapsedSeconds({ time_used_seconds: -5, run_seconds: -3 })).toBe(0)
+    expect(goalElapsedSeconds({ time_used_seconds: NaN, run_seconds: NaN })).toBe(0)
   })
 
   it('三段式读数恒带小时，不进位成天', () => {

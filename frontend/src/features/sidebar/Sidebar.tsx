@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import type { SessionRow } from '@/api/types'
 import { navigate } from '@/app/routes'
@@ -57,6 +57,18 @@ export function Sidebar({
   const [pinError, setPinError] = useState<string | null>(null)
   /** 待确认删除的会话 id（不可逆操作：第一次点只进入确认态，第二次才真删） */
   const [confirmDel, setConfirmDel] = useState<string | null>(null)
+  /**
+   * 确认态要**自己过期**。
+   *
+   * `deleteSession` 的注释承诺「3 秒内再点才执行」，而 2026-12 审查发现代码里根本没有
+   * 计时器：那一行会一直停在「确认删除」上，几小时后的误点照样把整段历史删掉
+   * （后端是级联删除）。判据与 `ToolCard` 的展开态不同——那是有意常驻，这里不是。
+   */
+  useEffect(() => {
+    if (confirmDel === null) return
+    const t = window.setTimeout(() => setConfirmDel(null), 3000)
+    return () => window.clearTimeout(t)
+  }, [confirmDel])
   const [deleting, setDeleting] = useState<string | null>(null)
   /** 正在哪个工作区里创建会话（禁用该行的 + 并显示进度） */
   const [creatingIn, setCreatingIn] = useState<string | null>(null)
@@ -200,7 +212,7 @@ export function Sidebar({
    * 删除会话（不可逆）。
    *
    * 两处必须做对，否则症状是「点了没反应」或「删了还停在那个会话」：
-   * 1. **二次确认**：第一次点把该行置为确认态（`confirmDel`），3 秒内再点才执行；
+   * 1. **二次确认**：第一次点把该行置为确认态（`confirmDel`），**3 秒内**再点才执行；
    *    避免误触直接删掉整段历史（后端是级联删除，消息一并没了）。
    * 2. **删的是当前会话时要离开**：删完后该会话已不存在，停留在 `/s/<id>` 会渲染
    *    一个 404 的会话（界面显示「读取会话失败」）。因此删当前会话后回到根路由。

@@ -88,67 +88,38 @@ export function formatTokens(n: number): string {
 }
 
 /**
- * 目标条上的耗时读数（Qoder 渲染层 WMt/GMt/KMt/YMt 的逐行对应）。
+ * 目标条上的耗时读数：**已结算 + 本段**，两段都是服务端字段。
  *
- * Qoder 的目标条只读**三段**：时 / 分 / 秒，不进位成天（`2d 3h` 那类是本仓旧写法），
- * 且不足一分钟时也**显示** 0 分（`0m 7s` 而不是 `7s`）。秒数来自目标自身的两个字段，
- * 不是「已结算时长」：
+ * 对外口径就一个：`time_used_display`（`db/goals.rs`）= `time_used_seconds +
+ * max(run_seconds, 0)`——前者是历次停下时结算的累计，后者是本段 active 已走过、
+ * 尚未结算的秒数。
  *
- * - `active`：`floor((now - (lastResumedAt ?? createdAt)) / 1000)` 加上
- *   `floor(activeElapsedMs / 1000)`——已结算的那一段 + 本段 active 从恢复时刻起的秒数；
- * - `paused` **且没有** `activeElapsedMs`：`floor((updatedAt - createdAt) / 1000)`；
- * - 其它状态（或带了 `activeElapsedMs`）：只用 `activeElapsedMs`，缺省按 0。
+ * 前端**不做** `now - created_at` 这类推算：那是「目标存在了多久」，不是「目标花了多久」，
+ * 它会把暂停/阻塞的整段时间也算进去，与真正消耗的时长无关。
  *
- * data 是 Goal 的超集：`active_elapsed_seconds` 对应 Qoder 的 `activeElapsedMs`，
- * `last_resumed_at` 对应 `lastResumedAt`；两者缺失时按 null 处理（paused 走
- * updatedAt - createdAt 回退，与原文 KMt 的 typeof 分支一致）。
+ * 旧实现读的是 `active_elapsed_seconds` / `last_resumed_at`——两个**服务端根本不发**的
+ * 字段，于是一切非 active 状态（complete / blocked / paused 无回退命中）永久显示 `0:0:0`，
+ * 而 active 时拿 `now - created_at` 充当读数（2026-12 审查发现，且旧用例喂的正是那两个
+ * 幽灵字段，所以一直绿）。
+ *
+ * 刷新节奏由 `useGoal` 的轮询给（active 时 5s），本函数是纯读数、不持有时钟。
  */
 export function goalElapsedText(
-  data: Pick<Goal, 'status' | 'created_at' | 'updated_at'> & {
-    active_elapsed_seconds?: number | null
-    last_resumed_at?: string | null
-  },
-  now = Date.now(),
+  goal: Pick<Goal, 'time_used_seconds' | 'run_seconds'>,
   format: (seconds: number) => string = formatHoursMinutesSeconds,
 ): string {
-  return format(goalElapsedSeconds(data, now))
+  return format(goalElapsedSeconds(goal))
 }
 
-/** 目标条耗时的分支本体（秒，未格式化；便于单测分开断言）。 */
+/** 目标条耗时的本体（秒，未格式化；便于单测分开断言）。 */
 export function goalElapsedSeconds(
-  data: Pick<Goal, 'status' | 'created_at' | 'updated_at'> & {
-    active_elapsed_seconds?: number | null
-    last_resumed_at?: string | null
-  },
-  now = Date.now(),
+  goal: Pick<Goal, 'time_used_seconds' | 'run_seconds'>,
 ): number {
-  // DTO 单位就是**秒**（命名 `active_elapsed_seconds`）；Qoder 的 `activeElapsedMs` 是毫秒，
-  // 两边在字段边界上换算一次——这里不再除以 1000。
-  const secs = data.active_elapsed_seconds
-  const base =
-    typeof secs === 'number' && Number.isFinite(secs) && secs >= 0 ? Math.floor(secs)
-      : data.status === 'paused'
-        ? pausedFallbackSeconds(data, now)
-        : 0
-  if (data.status !== 'active') return base
-  const from = parseTime(data.last_resumed_at) ?? parseTime(data.created_at) ?? now
-  return base + Math.max(0, Math.floor((now - from) / 1000))
-}
-
-function pausedFallbackSeconds(
-  data: Pick<Goal, 'created_at' | 'updated_at'>,
-  now: number,
-): number {
-  const created = parseTime(data.created_at)
-  if (created === null) return 0
-  const updated = parseTime(data.updated_at) ?? now
-  return Math.floor((updated - created) / 1000)
-}
-
-function parseTime(v: string | null | undefined): number | null {
-  if (!v) return null
-  const t = Date.parse(v)
-  return Number.isFinite(t) ? t : null
+  const stored = Number.isFinite(goal.time_used_seconds)
+    ? Math.max(0, Math.floor(goal.time_used_seconds))
+    : 0
+  const live = Number.isFinite(goal.run_seconds) ? Math.max(0, Math.floor(goal.run_seconds)) : 0
+  return stored + live
 }
 
 /**

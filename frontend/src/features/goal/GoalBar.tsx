@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
 import { useGoalActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
@@ -29,16 +29,6 @@ export function GoalBar({ sessionId }: { sessionId: string }) {
   const actions = useGoalActions()
   const notifyError = useNotice((s) => s.notifyError)
   const [busy, setBusy] = useState(false)
-  // Qoder `WMt`：只有 active 目标每 1s 刷新一次时钟（暂停/完成时停在最后一次读数）。
-  // 没有这行「已走过时长」就是死的——active 目标的读数是 `now - 起点`，不重渲染就不走。
-  const [now, setNow] = useState(() => Date.now())
-  const active = data?.goal?.status === 'active'
-  useEffect(() => {
-    if (!active) return
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000)
-    return () => window.clearInterval(timer)
-  }, [active, data?.goal?.updated_at])
   const goal = data?.goal
   if (!goal) return null
 
@@ -60,9 +50,9 @@ export function GoalBar({ sessionId }: { sessionId: string }) {
     <div className={`f-goal f-goal--${tone}`} data-testid="goal-bar">
       <span
         className="f-goal__badge"
-        title="状态 · 已走过时长（Qoder 目标条：active 时每秒刷新；换行显示原因见下列读数的提示）"
+        title="状态 · 已走过时长（已结算累计 + 本段，都由服务端给；active 时随 5s 轮询刷新）"
       >
-        目标 · {goalStatusLabel(goal.status)} · {goalElapsedText(goal, now)}
+        目标 · {goalStatusLabel(goal.status)} · {goalElapsedText(goal)}
       </span>
       <span className="f-goal__objective" title={goal.objective}>
         {goalObjectiveShort(goal)}
