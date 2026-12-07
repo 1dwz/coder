@@ -317,6 +317,14 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
         const el = ta.current
         if (!el) return
         const caret = pos + insert.length
+        // **只在用户本来就在这个输入框里时才接管焦点与光标**。
+        //
+        // 落盘是异步的（写盘 + 一次 HTTP），这期间他可能已经点开别的输入、去看历史、
+        // 甚至切到别的应用再回来。无条件 `focus()` 会把他从正在做的事里拽回来，
+        // 并把光标钉在一个他并没打算继续输入的位置——而界面看起来「什么都没发生」。
+        // 焦点在 `body`（没有任何输入被激活）时仍然接管：那是他刚粘贴完、正要接着写。
+        const active = document.activeElement
+        if (active && active !== el && active !== document.body) return
         el.focus()
         el.setSelectionRange(caret, caret)
       })

@@ -147,6 +147,33 @@ describe('超长文本粘贴落盘', () => {
     })
   })
 
+  /**
+   * 落盘回填**不抢焦点**：这期间用户可能已经点到别处。
+   *
+   * 反向对照：删掉 `requestAnimationFrame` 里那句「焦点不在本输入框就直接 return」
+   * → 本用例红（`document.activeElement` 变成 textarea）。
+   */
+  it('落盘回填不抢焦点（用户已经点到别处时）', async () => {
+    renderComposer()
+    const ta = screen.getByLabelText('输入消息')
+    // 用户去点了页面上的另一处输入（落盘还在飞）
+    const other = document.createElement('input')
+    document.body.appendChild(other)
+    other.focus()
+
+    const ev = new Event('paste', { bubbles: true, cancelable: true }) as Event & {
+      clipboardData: unknown
+    }
+    ev.clipboardData = clipboard('w'.repeat(PASTE_SPILL_CHARS + 5))
+    ta.dispatchEvent(ev)
+
+    await waitFor(() => expect(useUi.getState().drafts['s1']).toBe('@.coder/tmp/paste123.txt '))
+    // 等一帧：回填的焦点动作就在 rAF 里
+    await new Promise((r) => requestAnimationFrame(() => r(null)))
+    expect(document.activeElement, '回填不得把焦点从用户当前所在处抢走').toBe(other)
+    other.remove()
+  })
+
   it('超出 /api/paste 上限时当场拒绝，**一个请求都不发**', async () => {
     // 反向对照：把 `decidePaste` 的 reject 分支删掉（都走 spill）→ 本用例红。
     // 白写一次盘再撞 413，比直接说清原因差得多。
