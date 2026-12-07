@@ -488,6 +488,125 @@ async fn tool_choice被拒不得把模型记进思考降级记忆() {
     );
 }
 
+/// **非流式响应体必须有字节上限**：`REQUEST_TIMEOUT_SECS` 只管时间、不管字节。
+///
+/// 失败模式（修前，2026-12 复核）：上游或它前面的代理回一页错误 HTML、或无视
+/// `stream:false` 把 SSE 无限倒过来，`resp.text()` 在 300 秒里无上限累积——单次畸形响应
+/// 就能把常驻进程顶死，而它平时看起来一切正常。流式路径早就有 `MAX_SSE_EVENT_BYTES`，
+/// 这条非流式路径是「内存有界」的缺口。
+///
+/// 两段判据缺一不可：① **chunked**（无 `content-length`）也必须被发现——
+/// 危险的那一类正是不带长度的；② 上限内的正常回复不得被拦。
+///
+/// 反向对照：去掉边读边计的判据（只留 `content_length` 预检）→ ①红；
+/// 把上限判成不可重试（改 `Parse`/`Upstream`）→ ①的 `is_retryable` 断言红。
+#[tokio::test]
+async fn 非流式响应体超上限按可重试故障处理() {
+    use axum::body::{Body, Bytes};
+    use axum::routing::get;
+    use axum::Router;
+
+    async fn chunked() -> axum::response::Response {
+        // 两块、共 128 字节，故意不给 content-length（axum 流式正文就是 chunked）
+        let stream = tokio_stream::iter(vec![
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 64])),
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'y'; 64])),
+        ]);
+        axum::response::Response::builder()
+            .status(200)
+            .body(Body::from_stream(stream))
+            .unwrap()
+    }
+
+    let app = Router::new().route("/big", get(chunked));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{addr}/big");
+    let client = build_client();
+
+    // ① 超上限：必须是**可重试**的上游故障（不是解析错、也不是直接判死）
+    let resp = client.get(&url).send().await.unwrap();
+    assert!(
+        resp.content_length().is_none(),
+        "前置条件：这是 chunked 响应，只有边读边计才拦得住"
+    );
+    let err = super::read_text_capped_with(resp, 96)
+        .await
+        .expect_err("超过上限必须报错（而不是把整个病态正文读进内存）");
+    assert!(
+        err.is_retryable(),
+        "必须按可重试的上游故障上报（Server）：{err}"
+    );
+
+    // ② 上限内：一字不动地读出来
+    let resp = client.get(&url).send().await.unwrap();
+    let text = super::read_text_capped_with(resp, 128)
+        .await
+        .expect("恰好等于上限不算超限");
+    assert_eq!(text.len(), 128);
+    assert!(text.starts_with("xxx") && text.ends_with("yyy"));
+}
+
+/// 错误响应的正文只用来提取原因：必须**截断而不是整读**（病态错误页同样能顶死内存）。
+///
+/// 为什么截断而不是报错：错就在这里，再拿「读不全」遮住真原因只会更难查。
+#[tokio::test]
+async fn 错误的响应正文只读到上限为止() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+
+    async fn boom() -> axum::response::Response {
+        (StatusCode::BAD_REQUEST, "0123456789abcdef").into_response()
+    }
+
+    let app = Router::new().route("/boom", get(boom));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let resp = build_client()
+        .get(format!("http://{addr}/boom"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // 上限 6：只保留前 6 个字符，且不 panic、不吞掉状态码
+    let text = super::http::read_error_text_with(resp, 6).await;
+    assert_eq!(text, "012345", "错误正文必须按上限截断而不是整读");
+}
+
+/// **被切断的 SSE 正文不得当成完整回答**（兼容阶梯第 ① 档的收尾判据）。
+///
+/// 失败模式（修前，2026-12 复核）：`reply_from_sse_text` 把「有 data 行」当成成功，
+/// 从不判有没有 `finish_reason` 或 `[DONE]`。上游把整轮 SSE 一次性回给我们、却在半路
+/// 被切断时，半截正文会被当成答复落库：压缩会存下一个半截检查点，下一次请求就带着
+/// 这段不完整的历史走，**期间没有任何一处报错**。
+///
+/// 判据与流式读线程共用 `StreamProgress::finished`（`[DONE]` 或 `finish_reason`），
+/// 所以这里只断言「没信号 = 不完整」这一条，信号侧由 `仅DONE也算正常结束` 等用例把守。
+///
+/// 反向对照：删掉 `if !progress.finished()` 那段 → 本用例红（会 Ok 出半截正文）。
+#[test]
+fn 被切断的SSE正文不得当成完整回答() {
+    let cut = "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\n";
+    let err = super::parse_reply(cut).expect_err("没有结束信号的 SSE 正文必须报错");
+    assert!(
+        matches!(err, LlmError::Incomplete(_)),
+        "必须判成断流（可重试），而不是当正文用: {err}"
+    );
+    assert!(err.is_retryable(), "断流可按传输层故障补救: {err}");
+    assert!(
+        !err.to_string().contains("半截\"}}"),
+        "错误文案不该把半截正文原样带出去: {err}"
+    );
+}
+
 /// **历史缺思考的 400 不得被归成「思考参数不支持」**：后者会把这个模型永久记进
 /// `THINKING_REJECTED`，之后每个请求都静默丢掉思考参数——而真正的故障（历史里缺
 /// `reasoning_content`）一点没解决。

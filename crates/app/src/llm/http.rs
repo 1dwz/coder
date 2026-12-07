@@ -21,6 +21,17 @@ pub(in crate::llm) const SSE_CHANNEL_CAPACITY: usize = 64;
 /// 单个未完成 SSE 事件的字节上限（16 MiB）：超限判定上游异常并断流，
 /// 防止不换行的畸形事件让缓冲区单调增长（内存有界）。
 pub(in crate::llm) const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+/// 一次**非流式**响应体的字节上限（32 MiB，是 16 MiB 事件上限的两倍，
+/// 足够装下一份完整的长回复）。
+///
+/// 为何必须有：`REQUEST_TIMEOUT_SECS` 只管时间，不管字节——上游（或它前面的
+/// Cloudflare / Nginx）回一页错误 HTML、或无视 `stream:false` 把无限 SSE 流水倒
+/// 过来时，`resp.text()` 会在 300 秒里无上限累积，**单次畸形响应就能把常驻进程顶死**。
+/// 流式路径早就有事件上限，非流式这条路没有对应约束，是「内存有界」的缺口。
+pub(in crate::llm) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// 错误响应体只用来提取原因，读这么多就够：不设上限同样会被病态错误页顶死。
+/// 超限**不报错、只截断**（错就在这里，别再拿「读不全」把真原因遮住）。
+const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
 
 /// 构建统一复用的 HTTP 客户端：连接超时 10s，不设整体超时（按请求类型另行控制）。
 ///
@@ -35,6 +46,80 @@ pub fn build_client() -> reqwest::Client {
             tracing::error!("构建 HTTP 客户端失败（请检查代理/TLS 环境变量）: {e}");
             std::process::exit(1);
         })
+}
+
+/// 读取**成功**响应的正文，字节数超 [`MAX_RESPONSE_BYTES`] 即报可重试的上游故障。
+///
+/// 三条与 `resp.text()` 的差别，都是有意的：
+/// - 有字节上限（`Content-Length` 先说超了就直接拒，不等读完；没这个头时边读边计）。
+///   不能只信 `Content-Length`：**chunked 响应根本没有这个头**，而危险的正是一类。
+/// - 超限报 `Server`（可重试）而不是 `Parse`：这是上游/代理的行为，重试一次很可能就好。
+/// - 解码按 UTF-8 lossy（与 `reqwest::Response::text()` 在同一缺省字符集下的行为一致）；
+///   少量网关声明 `charset=gbk` 时会得到替换字符——那种响应本来就构不成一个合法回复。
+pub(in crate::llm) async fn read_text_capped(resp: reqwest::Response) -> Result<String, LlmError> {
+    read_text_capped_with(resp, MAX_RESPONSE_BYTES).await
+}
+
+/// [`read_text_capped`] 的内核（上限显式传入，因此可以用几十字节的上限做真实用例：
+/// 拿 32 MiB 真数据跑只能证「内存没爆」，不能证「超限被判成可重试故障」）。
+pub(in crate::llm) async fn read_text_capped_with(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<String, LlmError> {
+    if let Some(len) = resp.content_length() {
+        if len > cap as u64 {
+            return Err(too_large(len, cap));
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(c)) => {
+                let total = buf.len() + c.len();
+                if total > cap {
+                    return Err(too_large(total as u64, cap));
+                }
+                buf.extend_from_slice(&c);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(classify_transport_error(&e)),
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 读**错误**响应的正文用于提取原因：最多 [`MAX_ERROR_BODY_BYTES`]，超了截断。
+async fn read_error_text(resp: reqwest::Response) -> String {
+    read_error_text_with(resp, MAX_ERROR_BODY_BYTES).await
+}
+
+/// [`read_error_text`] 的内核（上限可注入，理由同 [`read_text_capped_with`]）。
+pub(in crate::llm) async fn read_error_text_with(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < cap {
+        match resp.chunk().await {
+            Ok(Some(c)) => {
+                let room = cap - buf.len();
+                buf.extend_from_slice(&c[..c.len().min(room)]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// 响应体超上限的统一错误（`Server` = 可重试：上游/代理的异常行为，不是我们的请求有问题）。
+fn too_large(bytes: u64, cap: usize) -> LlmError {
+    LlmError::Server {
+        retry_after: None,
+        detail: format!(
+            "上游响应体超过 {} MiB 上限（已读/声明 {bytes} 字节）——疑为错误页或无视 stream:false 的无限流",
+            cap / (1024 * 1024)
+        ),
+    }
 }
 
 /// chat/completions 端点 URL（base_url 去尾斜杠 + 固定路径）。
@@ -652,7 +737,7 @@ pub(in crate::llm) async fn post_raw(
     // 4xx 与 5xx 都可能带它：429/503 都会用 `Retry-After` 表达“多久后再来”。
     let header_wait = retry_after_from_headers(resp.headers());
     let code = status.as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_error_text(resp).await;
     // 头部没说、正文说了也算：OpenAI 官方 429 把等待时长写在正文
     // （「Please try again in 1.5s」），Gemini 写 `retryDelay`。
     let retry_after = header_wait.or_else(|| retry_after_from_body(&text));

@@ -402,6 +402,11 @@ pub(in crate::llm) fn data_line_at(buf: &[u8], from: usize) -> bool {
 ///
 /// 一条一行都解析不出 → 报可重试的上游故障（而不是拖去当纯文本正文用：
 /// 半截 JSON 当正文会送进上下文，比报错坏得多）。
+///
+/// **解析得出来不等于说完了**：这里与流式读线程共用同一条收尾判据
+/// （[`StreamProgress::finished`] = 收到 `[DONE]` 或 `finish_reason`）。少了它，
+/// 被切断的半截 SSE 会被当成完整回答落库——压缩会因此存下一个半截检查点，
+/// 而下一次请求就带着这段不完整的历史走，且没有任何一处报错。
 fn reply_from_sse_text(body: &str) -> Result<ChatReply, LlmError> {
     let mut message = ChatMessage {
         role: "assistant".into(),
@@ -411,9 +416,9 @@ fn reply_from_sse_text(body: &str) -> Result<ChatReply, LlmError> {
         images: Vec::new(),
         reasoning: None,
     };
+    let mut progress = StreamProgress::default();
     let mut usage = None;
     let mut finish_reason = None;
-    let mut parsed_any = false;
     let mut unparsed = 0u32;
     for line in body.lines() {
         let line = line.trim_end_matches('\r');
@@ -425,7 +430,8 @@ fn reply_from_sse_text(body: &str) -> Result<ChatReply, LlmError> {
             continue;
         }
         if data == "[DONE]" {
-            parsed_any = true;
+            progress.saw_any_sse = true;
+            progress.saw_done = true;
             continue;
         }
         if let Some(err) = extract_stream_error(data) {
@@ -437,12 +443,15 @@ fn reply_from_sse_text(body: &str) -> Result<ChatReply, LlmError> {
             unparsed += 1;
             continue;
         };
-        parsed_any = true;
+        progress.saw_any_sse = true;
         for ev in chunk_to_events(chunk) {
+            if matches!(ev, StreamEvent::FinishReason { .. }) {
+                progress.saw_finish = true;
+            }
             fold_stream_into(&mut message, &mut usage, &mut finish_reason, &ev);
         }
     }
-    if !parsed_any {
+    if !progress.saw_any_sse {
         return Err(LlmError::Server {
             retry_after: None,
             detail: format!(
@@ -450,6 +459,18 @@ fn reply_from_sse_text(body: &str) -> Result<ChatReply, LlmError> {
                 truncate(&redact_secrets(body), 300)
             ),
         });
+    }
+    if !progress.finished() {
+        // 半截正文确实存在（甚至可能很长），但上游从没说过「这一轮完了」：
+        // 判成 `Incomplete`（可重试）而不是直接交出去。
+        return Err(LlmError::Incomplete(format!(
+            "SSE 正文没有结束信号（既无 [DONE] 也无 finish_reason），已收到的 {} 字正文不计入答复",
+            message
+                .content
+                .as_deref()
+                .map(|c| c.chars().count())
+                .unwrap_or(0)
+        )));
     }
     Ok(ChatReply {
         message,

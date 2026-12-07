@@ -35,7 +35,10 @@ pub async fn chat_full_with(
     // 响应头之后挂起不吐 body 时会无限等待——请求永远不返回、也不触发重试。
     let text = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), async {
         let resp = post_chat_request(client, cfg, messages, tools, false, forced).await?;
-        resp.text().await.map_err(|e| classify_transport_error(&e))
+        // 不直接用 `resp.text()`：它只受上面的时间约束，不受字节约束——
+        // 一页病态正文（错误 HTML、无视 `stream:false` 的无限 SSE）能把常驻进程顶死。
+        // 上限与判据住 `read_text_capped`（与流式路径的 `MAX_SSE_EVENT_BYTES` 对齐）。
+        read_text_capped(resp).await
     })
     .await
     .map_err(|_| {
