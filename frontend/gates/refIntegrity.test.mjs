@@ -1,4 +1,5 @@
-// 跨载体门禁：`.coder/memory/`、`.coder/rules/`、`docs/`、前端源码注释里的**引用**必须指得到真东西。
+// 跨载体门禁：`.coder/memory/`、`.coder/rules/`、`docs/`、前端源码注释、**Rust 注释**里的
+// **引用**必须指得到真东西。
 //
 // 为什么需要它（三类都是静默失效，编译/测试都不报）：
 //   ① **记忆双链**：`[[某条目]]` 指向一个已经改名/删除的记忆文件——读者点不到，而这是
@@ -22,6 +23,10 @@
 //     ——它们「现在不存在」是正常状态，不是断链。
 //     注意 `.pi/` 已从白名单删除：兼容层整份移除后，仍写 `.pi/...` 就是指向一个
 //     本仓**不支持**的路径，应当判红（否则旧说明会永久残留而无人发现）。
+//   · Rust 注释路径（§⑥″）：整行注释（行首 `//`）里以 `crates/` 开头的反引号路径必须落地，
+//     含 `*` 的形态按 glob 问「crates 下有没有文件匹配」。**这是 D1–D3 那类缺陷的守卫**：
+//     ③⑤⑥ 三种扫描面都不含 `crates/**`，于是模块文档里写着一个已删除的目录，
+//     读者照做而零反馈。刻意不设白名单（理由与反向对照写在用例上方）。
 //
 // 取向：**宁可漏报，不可误报**（误报会让人直接把这条门禁关掉，等于没有）。
 // 因此对所有可疑形态（通配 `*`、花括号展开、省略号、占位符 `<..>`）一律跳过。
@@ -128,6 +133,27 @@ const FRONT_FILES = [
   // 不把它们算进语料，那些引用会被判成「源码里找不到」。
   ...walk('tools', ['.mjs', '.ps1']),
 ]
+
+/** Rust 源码（含兄弟 crate）：注释行里的 `crates/…` 路径由用例 ⑥″ 体检。 */
+const CRATE_RS_FILES = walk('crates', ['.rs'])
+
+/**
+ * `crates/` 下的**全部文件**（不限扩展名），只给 ⑥″ 的通配符形态用：
+ * 注释里常写 `x/yyyy-*.md` 这类模式，判据要问「有没有文件匹配它」。
+ */
+function walkAll(dirRel, out = []) {
+  const abs = path.join(ROOT, dirRel)
+  if (!existsSync(abs)) return out
+  for (const e of readdirSync(abs, { withFileTypes: true })) {
+    const childRel = path.posix.join(dirRel, e.name)
+    if (e.isDirectory()) {
+      if (['node_modules', 'target', '.git', 'dist', '.venv', '__pycache__'].includes(e.name)) continue
+      walkAll(childRel, out)
+    } else out.push(childRel)
+  }
+  return out
+}
+const CRATE_FILES = walkAll('crates')
 
 /**
  * 工作区里的**兄弟 crate**：一级模块名 → 它的 `src` 目录。
@@ -697,6 +723,84 @@ register('⑥ 前端源码注释里的仓库相对路径真实存在', () => {
 })
 
 /**
+ * ⑥″：**Rust 源码注释**里以 `crates/` 开头的仓库相对路径必须真实存在。
+ *
+ * 为什么需要（2026-12 实测的三处活证据）：D1–D3 那类漂移能长期存活，就是因为
+ * ③ 只扫记忆 / 规则 / README / `AGENTS.md`、⑤ 只扫 `docs/`、⑥ 只扫 `frontend/src`，
+ * **`crates/**` 的注释行一个人都没看**。于是 `rules/mod.rs` 的模块文档写着「要加一份宿主说明
+ * = 往 `build-in-rules/` 放一个 `.md`」（那个目录 2026-12 已整层删除），
+ * `prompt_builtin.rs` 与 `prompt_builtin/tests.rs` 同样指着 `crates/common/build-in-rules/`
+ * 与 `crates/common/build-in-docs/`——后来者照做，文件既不会被编译也不会被注入，**且零反馈**。
+ *
+ * 判据（三档，与 ③⑤⑥ 同一套判定顺序：历史窗口 → 占位符 → 存在性）：
+ *   · 只认**整行注释**（行首 `//`）：代码里的字符串字面量不是文档，把它算进来会让
+ *     「测试里 create_dir 一个临时工作区」被判成断链；
+ *   · 只认**以 `crates/` 开头**的反引号路径：其余前缀（上游示例、外部项目目录、运行期位置）
+ *     一律不判——本判据的价值在于「本仓路径写着写着就删了」，扩大前缀只会把误报引进门；
+ *   · **含 `*` 的形态照样判**：`crates/x/build-in-rules/coder-*.md` 这种「模式」恰是本次
+ *     三处缺陷的写法，`isPlaceholder` 会把它整条跳过，所以这里单独走 glob：crates 下
+ *     没有**任何文件**匹配这个模式就算断链。目录还在、文件全没了同样要红。
+ *
+ * **刻意没有白名单**：扫全仓 `crates` 下所有 `.rs` 的命中只有个位数，而实测的三条断链
+ * 全部靠「把注释改成历史声明」或「改成现行落点」解决——加豁免反而会把这次要修的东西
+ * 放回射程之外。真出现无法落地的形态，先确认是不是注释本身在描述一个不存在的位置。
+ *
+ * 反向对照（2026-12 实测）：往 `crates/app/src/rules/mod.rs` 的模块文档注入一句
+ * 「宿主说明放 `crates/common/build-in-rules/coder-*.md`」（不带历史措辞）→ 红并点名该行；
+ * 还原即绿。
+ */
+const DOC_CRATE_PATH = /`(crates\/[^`\s)\]]+)`/g
+
+/** 含 `*` 的路径按 glob 展开后，crates 下有没有文件匹配它。 */
+function globHitsCrates(g) {
+  const re = new RegExp(
+    '^' +
+      g
+        .split('/')
+        .map((seg) => (seg === '**' ? '.*' : escRe(seg).replace(/\\\*/g, '[^/]*')))
+        .join('/') +
+      '$',
+  )
+  return CRATE_FILES.some((f) => re.test(f))
+}
+
+register('⑥″ Rust 注释里以 crates/ 开头的路径真实存在（含通配符形态）', () => {
+  assert.ok(CRATE_RS_FILES.length > 200, `只扫到 ${CRATE_RS_FILES.length} 个 .rs——扫描面可能不对`)
+  assert.ok(
+    CRATE_FILES.length >= CRATE_RS_FILES.length && CRATE_FILES.length > 200,
+    `crates 下只收集到 ${CRATE_FILES.length} 个文件（.rs 有 ${CRATE_RS_FILES.length} 个）——通配符判据会失联`,
+  )
+
+  const bad = []
+  for (const f of CRATE_RS_FILES) {
+    const lines = readFileSync(path.join(ROOT, f), 'utf8').split(/\r?\n/)
+    lines.forEach((line, idx) => {
+      if (!line.trimStart().startsWith('//')) return // 整行注释才算文档
+      if (inHistoricalContext(lines, idx)) return // 「曾经/已删除」式的历史声明放行
+      for (const m of line.matchAll(DOC_CRATE_PATH)) {
+        const p = m[1].split('::')[0].replace(/[.,;:]+$/, '')
+        if (!p) continue
+        if (isPlaceholder(p) && !p.includes('*')) continue // `<…>` / `{…}` / `[…]` 是占位符
+        if (p.includes('*')) {
+          if (!globHitsCrates(p)) bad.push(`${f}:${idx + 1}  →  ${p}（crates 下没有任何文件匹配）`)
+          continue
+        }
+        if (!existsSync(path.join(ROOT, p))) bad.push(`${f}:${idx + 1}  →  ${p}（不存在）`)
+      }
+    })
+  }
+  assert.deepEqual(
+    bad,
+    [],
+    'Rust 注释里写的 crates/ 路径不存在（目录或文件已删/改名）。\n' +
+      '这类注释读者会照着做，而照做的结果既不会被编译也不会被注入、且没有任何反馈。\n' +
+      '修法二选一：① 改成现行落点（查现位置用 `search_code`，不要猜）；\n' +
+      '           ② 若它本就指「这里曾经有过东西」，把句子写成明确的历史声明（含「曾经/已删除」等词）。\n  ' +
+      bad.join('\n  '),
+  )
+})
+
+/**
  * ⑥′：生产代码读取的 `CODER_*` 环境变量必须登记在 `CONFIGURATION.md` §8。
  *
  * 为什么需要（2026-11-24 手工核对时发现一处漏登记）：环境变量是**最容易被忘的对外契约**——
@@ -1096,3 +1200,13 @@ await runCases(cases)
 //     → 红并点名 `docs/CONFIGURATION.md:1704 引用了已删除的符号 run_subagent`；删掉该行即复绿。
 //     带「曾有」/「已整份移除」的行与历史小节按既有口径放行，也验过（本仓 DESIGN-codex-parity §3
 //     与 `.coder/memory/codex-CLI用法.md` 正靠这条活着）。
+//   · 用例 ⑥″（Rust 注释里的 crates/ 路径）反向对照（2026-12 实测）：
+//     往 `crates/app/src/rules/mod.rs` 的模块文档追加一行「宿主说明放
+//     `crates/common/build-in-rules/coder-*.md`」（不带任何历史措辞）
+//     → 红并点名 `crates/app/src/rules/mod.rs:59  →  crates/common/build-in-rules/coder-*.md
+//     （crates 下没有任何文件匹配）`；删掉该行即复绿。
+//     通配符分支是这条的**主要**价值：那个模式里没有真实文件，`isPlaceholder` 会整条跳过，
+//     所以它必须单独走 glob —— 只判「目录存不存在」会漏掉「目录还在、文件全没了」。
+//     上线当天它抓到的三处真断链（`prompt_builtin.rs` / `prompt_builtin/tests.rs` 指着
+//     `crates/common/build-in-rules/`，`prompt_builtin/tests.rs` 指着已删的
+//     `crates/common/build-in-docs/`）全部靠「改成现行落点」或「写成历史声明」修掉，无一需要白名单。
