@@ -365,12 +365,18 @@ impl Db {
     ///
     /// `limit` 是单轮触发上限：进程停机一整天后 restart 会有很多条同时到点，
     /// 一次全触发等于给自己造一波惊群。剩下的下一轮（`TICK_SECS` 后）继续。
+    ///
+    /// **`next_run_at = 0` 的畸形行也要捞出来**（不排除它）：正常创建路径一定有排期值，
+    /// 所以 0 只能意味着「旧版本/手工改库留下来的损坏行」。而本句以前带 `next_run_at>0`，
+    /// 于是那种行**永不触发、永不重算、永不报错**——用户看到的是「这条定时任务一直不跑」，
+    /// 而界面一切正常（2026-12 审查 P3）。把 0 当成「立即到期」后，触发一次就会重算并推进排期，
+    /// 损坏行自己就修好了。
     pub fn due_scheduled_tasks(&self, now: u64, limit: i64) -> anyhow::Result<Vec<ScheduledTask>> {
         let limit = limit.clamp(1, 200);
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {SCHEDULE_COLUMNS} FROM scheduled_tasks
-             WHERE enabled=1 AND next_run_at>0 AND next_run_at<=?1
+             WHERE enabled=1 AND next_run_at<=?1
              ORDER BY next_run_at ASC, id ASC
              LIMIT {limit}"
         ))?;

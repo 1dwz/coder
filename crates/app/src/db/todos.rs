@@ -34,6 +34,10 @@ impl Db {
     ///
     /// 用 `INSERT OR REPLACE` 而不是「先删后插」：两步之间崩溃会留下「有会话没有清单」
     /// 的空窗，而那是**看起来正常**的形态（界面只是显示「还没有清单」）。
+    ///
+    /// **`WHERE EXISTS(sessions)` 自保**（与 `run_inputs` 同口径）：删会话会级联删 `sessions`
+    /// 行，而执行器要到下一个协作点才停——中间仍会写清单，于是留下没有会话的孤儿行。
+    /// 本仓未开 `PRAGMA foreign_keys`，这种写不报错也不回收。
     pub fn save_session_todos(
         &self,
         session_id: &str,
@@ -43,7 +47,8 @@ impl Db {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO session_todos(session_id, run_id, payload, updated_at)
-             VALUES(?1,?2,?3,?4)
+             SELECT ?1,?2,?3,?4
+              WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?1)
              ON CONFLICT(session_id) DO UPDATE SET
                 run_id=excluded.run_id,
                 payload=excluded.payload,

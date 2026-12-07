@@ -724,3 +724,28 @@ fn 旁路sink与主sink共享错误与重试类别() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **run 行已被删的孤儿活跃 entry 必须被回收**。
+///
+/// 为什么：删会话会级联删 `runs` 行，而执行器要等到下一个协作点才停——中间内存里那个
+/// entry 仍然在。旧判据只匹配「读到了 run 且已终态」，`Ok(None)` 不匹配任何分支，
+/// 于是 entry 永久留着：它占住「每会话至多一个活跃 run」的位（用户再也提交不了任务），
+/// 而 `/api/health` 的 `active_entries` 一直显示有个任务在跑（2026-12 审查 P3）。
+///
+/// 反向对照：把 `Ok(None) => true` 删掉（回到只认终态）→ 第二条断言红。
+#[tokio::test]
+async fn 回收run行已被删的孤儿活跃entry() {
+    let (rm, _sink, db, run_id, sid, dir) = active_run("prune-deleted-run");
+    assert_eq!(rm.active_count(), 1, "前提：entry 在册（{run_id}）");
+
+    db.delete_session(&sid)
+        .expect("删会话应成功（级联删 runs 行）");
+    assert_eq!(
+        rm.prune_stale_entries(),
+        1,
+        "run 行已被删时那个 entry 必须被回收"
+    );
+    assert_eq!(rm.active_count(), 0, "回收后不得再占活跃位");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -335,3 +335,81 @@ fn 孤儿行回收单轮有界() {
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **写待办清单到已删会话不得留下孤儿行**（删会话与执行器停下的那个窗口）。
+///
+/// 本仓**未开** `PRAGMA foreign_keys`，这类写既不报错也不会被回收，而 `session_todos`
+/// 没有任何回收项——旧实现是裸 `INSERT … VALUES`，于是会话删了、清单行留着，
+/// 随「删会话时任务仍在跑」的次数无界残留（2026-12 审查 P3）。
+/// 判据与 `run_inputs` 同口径：`WHERE EXISTS(sessions)` 自保。
+///
+/// 反向对照：把 `save_session_todos` 换回裸 `INSERT … VALUES`（无 ISNULL/EXISTS 子句）
+/// → 第二条断言红。
+#[test]
+fn 待办清单不得写到已删会话() {
+    let dir = std::env::temp_dir().join("coder-test-todos-orphan");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\todos-orphan").unwrap();
+    let run = db.create_run(&s.id, "t", None).unwrap();
+    db.save_session_todos(&s.id, &run.id, r#"{"todos":[]}"#)
+        .expect("会话存在时保存应成功");
+    let before: i64 = db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM session_todos", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(before, 1, "会话存在时必须真的落库（否则本用例没测到东西）");
+
+    db.delete_session(&s.id).expect("删会话应成功");
+    // 执行器在下一个协作点之前仍会写一次——这正是孤儿行的来源
+    db.save_session_todos(&s.id, &run.id, r#"{"todos":[]}"#)
+        .expect("写已删会话不该报错（静默丢弃即可）");
+
+    let left: i64 = db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM session_todos", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        left, 0,
+        "会话已删时不得留下清单行（无外键约束，孤儿行没有任何回收项）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **`next_run_at = 0` 的定时任务不得永远不触发**。
+///
+/// 正常创建路径一定带排期值（`create_scheduled_task` 的 INSERT 里就有它），所以 0 只代表
+/// 「旧版本 / 手工改库留下的损坏行」。而 `due_scheduled_tasks` 以前带 `next_run_at>0`，
+/// 那种行**永不触发、永不重算、也永不报错**——界面上任务好好在那儿，就是不跑
+/// （2026-12 审查 P3）。把 0 当成「立即到期」后，触发一次就会重算并推进排期，损坏行自愈。
+///
+/// 反向对照：把 `next_run_at>0 AND` 加回 SQL → 本用例红。
+#[test]
+fn 排期为0的定时任务也必须被捞出来() {
+    let dir = std::env::temp_dir().join("coder-test-schedule-zero");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO scheduled_tasks(id,title,cwd,prompt,kind,spec,enabled,next_run_at,
+                                        run_count,created_at,updated_at)
+             VALUES('s0','t',?1,'p','daily','0 9 * * *',1,0,0,?2,?2)",
+            rusqlite::params![r"D:\tmp", crate::clock::now_rfc3339()],
+        )
+        .expect("插入损坏行应成功（本用例的前提）");
+
+    let due = db
+        .due_scheduled_tasks(u64::MAX / 2, 10)
+        .expect("查询到点任务应成功");
+    assert_eq!(
+        due.len(),
+        1,
+        "排期为 0 的损坏行必须被当成「立即到期」捞出来，否则它永不触发也永不自愈"
+    );
+    assert_eq!(due[0].next_run_at, 0, "读回的排期值应如实是 0");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

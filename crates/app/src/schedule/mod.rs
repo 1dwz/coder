@@ -232,10 +232,16 @@ pub fn normalize(draft: &Draft, now: u64) -> Result<Normalized, String> {
 ///
 /// 会话被用户删掉之后**重建**而不是报错：定时任务是一条长期配置，它的会话只是
 /// 「跑在哪儿」的落点。重建时换一条新会话（旧的历史随用户删除一起消失，这是他要的）。
-fn resolve_session(state: &SharedState, task: &ScheduledTask) -> Result<String, TriggerError> {
+///
+/// 返回 `(会话 id, 是不是本次新建的)`：后一项用于「建完就失败」时把这条**空会话**收回去
+/// （否则侧栏会多一条没有任何消息的「定时 · X」，而下次触发还会再建一条）。
+fn resolve_session(
+    state: &SharedState,
+    task: &ScheduledTask,
+) -> Result<(String, bool), TriggerError> {
     if let Some(sid) = task.session_id.as_deref() {
         match state.db.get_session(sid) {
-            Ok(Some(_)) => return Ok(sid.to_string()),
+            Ok(Some(_)) => return Ok((sid.to_string(), false)),
             Ok(None) => tracing::info!(
                 schedule = %task.id,
                 session = sid,
@@ -249,7 +255,27 @@ fn resolve_session(state: &SharedState, task: &ScheduledTask) -> Result<String, 
         .db
         .create_scheduled_session(&task.cwd, &title)
         .map_err(|e| TriggerError::Failed(format!("创建定时任务会话失败：{e}")))?;
-    Ok(session.id)
+    Ok((session.id, true))
+}
+
+/// 收回「刚建出来但本次没跑起来」的专属会话。
+///
+/// 只对**本轮新建**的会话生效（它必然一条消息都没有）：不新建的不碰——那可能是用户自己
+/// 在用的历史会话。不清理的后果（2026-12 审查 P3）：每次「上一次还在跑」的跳过都会在侧栏
+/// 留下一条空会话，一天跳几次就多几条，而它们永远不会被任何回收项扫到。
+fn drop_fresh_session(state: &SharedState, session_id: &str, created: bool) {
+    if !created {
+        return;
+    }
+    match state.db.delete_session(session_id) {
+        Ok(()) => {
+            tracing::info!(session = %session_id, "定时任务未跑起来，已收回刚建出的空会话")
+        }
+        Err(e) => tracing::warn!(
+            session = %session_id,
+            "定时任务未跑起来，收回空会话失败（侧栏会多一条空会话）: {e:#}"
+        ),
+    }
 }
 
 /// 触发一次：建 run 并交给执行器。**不推进排期**（那是调用方的事）。
@@ -260,11 +286,12 @@ pub fn trigger(
     state: &SharedState,
     task: &ScheduledTask,
 ) -> Result<(String, String), TriggerError> {
-    let session_id = resolve_session(state, task)?;
+    let (session_id, created) = resolve_session(state, task)?;
     // 先看内存注册表：这一条最便宜，而且能给出「上一次还在跑」的准确判断。
     // 真正的并发闸门在 `create_with_images`（`idx_runs_one_active` 兜底），这里只是
     // 让常见的「上一次还没跑完」走一条有名字的分支，而不是撞一个 409。
     if state.runs.active_run_for_session(&session_id).is_some() {
+        drop_fresh_session(state, &session_id, created);
         return Err(TriggerError::Busy(
             "上一次的同一任务还在跑，本次跳过（不排队、不叠加）".to_string(),
         ));
@@ -275,16 +302,20 @@ pub fn trigger(
     {
         Ok(r) => r,
         Err(e) if e.is::<crate::db::SessionBusy>() => {
+            drop_fresh_session(state, &session_id, created);
             return Err(TriggerError::Busy(
                 "上一次的同一任务还在跑，本次跳过（不排队、不叠加）".to_string(),
-            ))
+            ));
         }
         Err(e) if e.is::<crate::db::SessionGone>() => {
             return Err(TriggerError::Failed(format!(
                 "定时任务的会话在读与写之间消失了：{e}"
             )))
         }
-        Err(e) => return Err(TriggerError::Failed(format!("创建任务失败：{e}"))),
+        Err(e) => {
+            drop_fresh_session(state, &session_id, created);
+            return Err(TriggerError::Failed(format!("创建任务失败：{e}")));
+        }
     };
     if !state.runs.spawn_run(&run.id) {
         // 装配不完整（启动回调没登记）：任务已入库但没人跑。如实留痕，

@@ -401,11 +401,15 @@ impl RunManager {
         }
         let stale: Vec<String> = ids
             .into_iter()
-            .filter(|id| {
-                matches!(
-                    self.db.get_run(id).map(|r| r.map(|r| r.status)),
-                    Ok(Some(status)) if status != "pending" && status != "running"
-                )
+            .filter(|id| match self.db.get_run(id) {
+                // **run 行已经不在了**（删会话级联删 runs 是最常见的一条）：entry 已无对应任务，
+                // 必须回收——否则它永久占着「每会话至多一个活显 run」的位，用户再也提交不了任务，
+                // 而 `/api/health` 的 `active_entries` 一直显示有个任务在跑（2026-12 审查 P3）。
+                Ok(None) => true,
+                Ok(Some(r)) => r.status != "pending" && r.status != "running",
+                // 读库失败**不能**当成「已终态」：瞬时故障时误删正在跑的 entry 会把那次任务的
+                // 取消信号与事件订阅一起断掉。留给下一轮。
+                Err(_) => false,
             })
             .collect();
         if stale.is_empty() {
