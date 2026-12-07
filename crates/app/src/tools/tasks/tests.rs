@@ -198,6 +198,48 @@ fn 运行中的后台任务撞上限必须拒绝() {
     );
 }
 
+/// 并发创建也必须守住上限。
+///
+/// 判据是「数在跑几个」与「插进去」在**同一个临界区**：分两处时，多个线程会各自读到
+/// `MAX - 1`，然后都插进去——这是**内存**上限（单任务驻留最高约 2 MB），
+/// 越过多少就多占多少，而 `/api/health` 只会如实报出那个越界的数。
+///
+/// 反向对照：把 `try_create` 拆回「`self.active_count()` 判 + `self.new_record()` 插」
+/// → 本条红（实测 8 线程抢 4 个名额时全部成功）。
+#[test]
+fn 并发创建不得越过运行中上限() {
+    let tm = std::sync::Arc::new(TaskManager::new());
+    const FREE: usize = 4;
+    for i in 0..(TaskManager::MAX_ACTIVE_TASKS - FREE) {
+        tm.try_create(&format!("fill{i}"), 60, None, None)
+            .unwrap_or_else(|e| panic!("上限内的第 {i} 个不该被拒: {e}"));
+    }
+
+    const THREADS: usize = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let tm = tm.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                tm.try_create(&format!("race{t}"), 60, None, None).is_ok()
+            })
+        })
+        .collect();
+    let created = handles
+        .into_iter()
+        .map(|h| h.join().expect("并发线程不得 panic"))
+        .filter(|ok| *ok)
+        .count();
+
+    assert_eq!(
+        created, FREE,
+        "{THREADS} 个并发抢 {FREE} 个名额，只能成功 {FREE} 个"
+    );
+    assert_eq!(tm.active_count(), TaskManager::MAX_ACTIVE_TASKS);
+}
+
 /// 7x24 有界性：终态任务超过保留窗口后被驱逐，运行中的任务绝不驱逐。
 #[test]
 fn retain_recent_驱逐超期终态任务保留运行中() {

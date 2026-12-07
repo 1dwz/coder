@@ -626,6 +626,11 @@ impl TaskManager {
     ///
     /// **唯一实现是 [`Self::stats`]**：新增一份同样的 filter 会出现「两处判据各自演进」
     /// （日后给一处加过滤，上限判据就与读数分叉）。健康读数的 `tasks.running` 也走它。
+    /// 运行中的任务数（真实读数：排除终态）。
+    ///
+    /// 只服务测试与诊断：`try_create` 不能先用它再插入（那是两道临界区，并发时可越过上限，
+    /// 见 [`Self::try_create`] 的注释）。生产路径的上限判据就在持锁的那一段里。
+    #[cfg(test)]
     pub fn active_count(&self) -> usize {
         self.stats().1
     }
@@ -674,9 +679,31 @@ impl TaskManager {
         }
     }
 
-    /// 构造一条任务记录并登记（**不检查上限**）。调用方负责先修剪终态、再判上限。
-    fn new_record(
+    /// 构造一条任务记录并直接登记（**不检查上限**；测试专用）。
+    ///
+    /// 生产的每一次创建都经 [`Self::try_create`]——那里把「数个数」与「插进去」放在
+    /// 同一个临界区，所以它用的是 [`Self::build_and_insert`]。这里只服务用例。
+    #[cfg(test)]
+    fn create(
         &self,
+        command: &str,
+        timeout: u64,
+        session_id: Option<String>,
+        run_id: Option<String>,
+    ) -> Arc<Task> {
+        self.retain_recent();
+        let mut map = lock_ok(&self.tasks);
+        self.build_and_insert(&mut map, command, timeout, session_id, run_id)
+    }
+
+    /// 构造 + 登记到**已持有的锁**里。
+    ///
+    /// 抽出来只为一件事：[`Self::try_create`] 把「数在跑几个」与「插进去」放进**同一个
+    /// 临界区**。分处两处时两个并发调用会各自读到 `MAX_ACTIVE_TASKS - 1`，然后都插进去——
+    /// 上限被越过（2026-12 审查 P3）。`std::Mutex` 不可重入，因此插入必须用调用方那把锁。
+    fn build_and_insert(
+        &self,
+        map: &mut HashMap<String, Arc<Task>>,
         command: &str,
         timeout: u64,
         session_id: Option<String>,
@@ -707,7 +734,7 @@ impl TaskManager {
             }),
             done: tokio::sync::watch::channel(false).0,
         });
-        lock_ok(&self.tasks).insert(task.id.clone(), task.clone());
+        map.insert(task.id.clone(), task.clone());
         task
     }
 
@@ -728,8 +755,14 @@ impl TaskManager {
     ) -> anyhow::Result<Arc<Task>> {
         // 先修剪：让终态条目不会把「真实在跑几个」这条读数撑大。
         self.retain_recent();
-        let active = self.active_count();
+        // **判上限与插入在同一个临界区**：分两处时两个并发调用会各自读到
+        // `MAX_ACTIVE_TASKS - 1`，然后都插进去，上限被越过（2026-12 审查 P3）。
+        // 锁住期间只做「数个数 + 构造 + 插入」，不 await、不调外部。
+        let mut map = lock_ok(&self.tasks);
+        let active = map.values().filter(|t| lock_ok(&t.inner).is_active()).count();
         if active >= Self::MAX_ACTIVE_TASKS {
+            // **先放锁**：`summary()` 会再拿同一把 `tasks` 锁，而 `std::Mutex` 不可重入。
+            drop(map);
             anyhow::bail!(
                 "已有 {active} 个后台任务在运行，达到上限 {}。先用 wait_task 等其中一些跑完，\
                  或用 kill_task 终止不需要的，再启动新的任务。当前内存中的任务: {}",
@@ -737,20 +770,7 @@ impl TaskManager {
                 self.summary()
             );
         }
-        Ok(self.new_record(command, timeout, session_id, run_id))
-    }
-
-    /// 裸构造（**测试专用**，不判上限；生产走 [`Self::try_create`]）。
-    #[cfg(test)]
-    fn create(
-        &self,
-        command: &str,
-        timeout: u64,
-        session_id: Option<String>,
-        run_id: Option<String>,
-    ) -> Arc<Task> {
-        self.retain_recent();
-        self.new_record(command, timeout, session_id, run_id)
+        Ok(self.build_and_insert(&mut map, command, timeout, session_id, run_id))
     }
 
     async fn launch(
