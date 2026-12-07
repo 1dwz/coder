@@ -4,6 +4,8 @@
 //! （library crate 根）下，`crate::` 直接可达根上的条目，与子模块的私有绑定无关。
 
 use crate::*;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 /// MCP 配置监测轮询间隔（秒）。
 ///
 /// 远小于人工编辑感知延迟，又足够廉价：每轮只做两次 `metadata`（不读盘、不连网），
@@ -22,6 +24,42 @@ const PLUGIN_WATCH_INTERVAL_SECS: u64 = 5;
 /// 判定成本仅为一次 `settings` 主键查询（走 SQLite 主键索引，微秒级），可放心高频。
 /// 取 2s：设置页保存后最迟 2 秒内生效，且远小于人类「保存后立刻用手机打开」的间隔。
 const LAN_WATCH_INTERVAL_SECS: u64 = 2;
+
+/// 把「一次可能很慢的重载」从心跳轮里挪出去。
+///
+/// # 为什么必须挪（不是优化）
+///
+/// 对账里的 `connect_many` 会 `await` 握手：单 server 默认超时 30s
+/// （`mcp/config.rs` / `plugins::DEFAULT_CONNECT_TIMEOUT`），而 `requestTimeoutMs: 0`
+/// 时**根本没有上界**。`resident` 的停摆判据是 `age > interval × 3`，而这两个 watch 的
+/// 间隔是 5s（阈值 15s）——一次慢握手就让心跳判 `stalled` → `/api/health` 降级 →
+/// 外部看门狗按「重启我」处置，**打断正在跑的任务**。
+///
+/// 这与「外部能力缺失不得算进 status」是同一条道理：连接慢是外部的事，进程本身可用。
+/// 心跳轮因此只做两件事：查标志、起任务。
+///
+/// `busy` 的语义：`true` = 上一次重载还没跑完，本轮直接跳过（代价只是晚一次生效，
+/// 5s 后再来）。清标志走 [`BusyGuard`] 的 `Drop`——**含 panic 退出**
+/// （`resident::drive` 只隔离循环体的 panic，看不见这里起的任务；标志卡在 true
+/// 等于热重载永久停摆）。
+fn detach_round<F>(busy: std::sync::Arc<AtomicBool>, job: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _guard = BusyGuard(busy);
+        job.await;
+    });
+}
+
+/// 自动清 [`detach_round`] 的重入标志（含 unwind）。
+struct BusyGuard(std::sync::Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 /// 把「每轮做一次的活」挂到常驻任务表并启动。
 ///
@@ -159,29 +197,39 @@ pub(crate) fn lan_listener() -> LanListener {
 /// 不会每轮重复触发；真 panic 由 [`resident::drive`] 隔离并计入 `/api/health` 读数
 /// ——热重载停摆的表现是「改了配置却不生效」，没有读数时完全无法与「配置写错了」区分。
 pub(crate) fn spawn_mcp_watch(state: SharedState) {
+    // 重载会在对账时 `await` 连接（单 server 默认 30s，`requestTimeoutMs: 0` 时无上界）。
+    // 把它留在心跳轮里会让 `stalled` 判成真 —— 详见 `detach_round` 的文档。
+    let busy = std::sync::Arc::new(AtomicBool::new(false));
     spawn_resident(
         &state,
         RESIDENT_MCP_WATCH,
         MCP_WATCH_INTERVAL_SECS,
-        |state| {
+        move |state| {
+            let busy = busy.clone();
             async move {
-                // 每轮重算活跃根：它由「有活跃任务的会话 cwd ∪ 置顶工作区」决定，
-                // 不是增量追加的集合（追加就会随历史增长）。
-                let active = mcp::active_roots(&state.db);
-                match state.mcp.reload_if_changed(&active).await {
-                    Some(outcome) if outcome.has_changes() => {
-                        tracing::info!(
-                            added = outcome.added.len(),
-                            changed = outcome.changed.len(),
-                            removed = outcome.removed.len(),
-                            "MCP 配置文件变化，已热重载"
-                        );
-                    }
-                    Some(_) => tracing::debug!("MCP 配置文件指纹变化但条目无差异"),
-                    None => {}
+                // 上一轮的重载还在飞（正在连某个慢 server）：本轮跳过，5s 后再来。
+                if busy.swap(true, Ordering::SeqCst) {
+                    return Ok(());
                 }
+                detach_round(busy, async move {
+                    // 每轮重算活跃根：它由「有活跃任务的会话 cwd ∪ 置顶工作区」决定，
+                    // 不是增量追加的集合（追加就会随历史增长）。
+                    let active = mcp::active_roots(&state.db);
+                    match state.mcp.reload_if_changed(&active).await {
+                        Some(outcome) if outcome.has_changes() => {
+                            tracing::info!(
+                                added = outcome.added.len(),
+                                changed = outcome.changed.len(),
+                                removed = outcome.removed.len(),
+                                "MCP 配置文件变化，已热重载"
+                            );
+                        }
+                        Some(_) => tracing::debug!("MCP 配置文件指纹变化但条目无差异"),
+                        None => {}
+                    }
+                });
                 // 单个 server 的连接失败属于「外部能力缺一块」，由 `mcp` 分区自己报；
-                // 本轮的职责（指纹对账 + 热重载）已经完成，所以总是 `Ok`。
+                // 本轮的职责（起一次对账）已经完成，所以总是 `Ok`。
                 Ok(())
             }
         },
@@ -200,25 +248,86 @@ pub(crate) fn spawn_mcp_watch(state: SharedState) {
 ///
 /// 单轮失败的处理与读数口径同 [`spawn_mcp_watch`]。
 pub(crate) fn spawn_plugin_watch(state: SharedState) {
+    let busy = std::sync::Arc::new(AtomicBool::new(false));
     spawn_resident(
         &state,
         RESIDENT_PLUGIN_WATCH,
         PLUGIN_WATCH_INTERVAL_SECS,
-        |state| async move {
-            if let Some(outcome) = state.plugins.reload_if_changed().await {
-                if outcome.has_changes() {
-                    tracing::info!(
-                        added = outcome.added.len(),
-                        changed = outcome.changed.len(),
-                        removed = outcome.removed.len(),
-                        "插件配置文件变化，已热重载"
-                    );
-                } else {
-                    tracing::debug!("插件配置文件指纹变化但条目无差异");
+        move |state| {
+            let busy = busy.clone();
+            async move {
+                if busy.swap(true, Ordering::SeqCst) {
+                    return Ok(());
                 }
+                detach_round(busy, async move {
+                    if let Some(outcome) = state.plugins.reload_if_changed().await {
+                        if outcome.has_changes() {
+                            tracing::info!(
+                                added = outcome.added.len(),
+                                changed = outcome.changed.len(),
+                                removed = outcome.removed.len(),
+                                "插件配置文件变化，已热重载"
+                            );
+                        } else {
+                            tracing::debug!("插件配置文件指纹变化但条目无差异");
+                        }
+                    }
+                });
+                // 同 `spawn_mcp_watch`：本轮的对账已交出去，单个插件连不上由 `plugins` 分区报。
+                Ok(())
             }
-            // 同 `spawn_mcp_watch`：本轮的对账已完成，单个插件连不上由 `plugins` 分区报。
-            Ok(())
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`detach_round`]：任务在后台跑（调用方不等），且标志在结束后清掉。
+    ///
+    /// 这条守的是「重载慢不得拖住心跳」的另一半：把慢活挪出去之后，如果标志不清，
+    /// **下一轮永远跳过**——热重载从此永久停摆，而界面上表现与「配置写错了」完全一样。
+    ///
+    /// 反向对照：把 `detach_round` 里的 `let _guard = BusyGuard(busy);` 删掉 → 第二条断言红。
+    #[tokio::test]
+    async fn detach_round_不阻塞调用方且结束即清标志() {
+        let busy = std::sync::Arc::new(AtomicBool::new(true));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        detach_round(busy.clone(), async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let _ = tx.send(());
+        });
+        // 调用方立刻拿回控制权：任务还在飞，标志必然仍是 true
+        assert!(busy.load(Ordering::SeqCst), "任务在飞时标志必须为 true");
+        let _ = rx.await;
+        for _ in 0..50 {
+            if !busy.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !busy.load(Ordering::SeqCst),
+            "任务结束后必须清标志，否则热重载永久停摆"
+        );
+    }
+
+    /// 任务 panic 时标志也必须清：`BusyGuard` 走的是 `Drop`，unwind 同样经过它。
+    ///
+    /// 反向对照：把 `Drop for BusyGuard` 改成只在正常结束时清 → 本用例红。
+    #[tokio::test]
+    async fn detach_round_任务panic也清标志() {
+        let busy = std::sync::Arc::new(AtomicBool::new(true));
+        detach_round(busy.clone(), async move {
+            panic!("故意 panic：验证 unwind 也清标志");
+        });
+        for _ in 0..100 {
+            if !busy.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!busy.load(Ordering::SeqCst), "panic 退出也必须清标志");
+    }
 }

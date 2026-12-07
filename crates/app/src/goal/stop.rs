@@ -112,6 +112,17 @@ fn decide(
     sink: &RunSink,
     written_at: Option<std::time::Instant>,
 ) -> StopDecision {
+    // 总开关关掉 = 整个目标能力关闭：**续跑也必须停**。
+    //
+    // 判据只有 `super::enabled` 一处（工具下发与用户命令都问它，见它的文档）。
+    // 少了这一句，用户在设置里关掉目标功能之后，已 active 的那个目标仍会一轮接一轮
+    // 被 deny 续跑——开关看起来完全没生效，而每一轮都在花钱（2026-12 审查发现）。
+    //
+    // 关掉后**不改库里的目标**：暂停与清除仍是用户的动作（`关闭功能后仍可暂停与清除`），
+    // 这里只回答「这次收尾放不放行」。
+    if !super::enabled(&state.db) {
+        return allow(None);
+    }
     let goal = match manager::refresh(&state.db, session_id) {
         Ok(g) => g,
         Err(e) => {

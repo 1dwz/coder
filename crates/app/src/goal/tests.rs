@@ -813,6 +813,26 @@ fn 宿主注入文本可被识别() {
 // Stop hook（Qoder `nRo`）
 // ---------------------------------------------------------------------------
 
+/// 关掉总开关后：**已 active 的目标不再被 deny 续跑**。
+///
+/// 这是开关的另一半（另一半是工具下发，在 agent 侧）。少了它，用户在设置里关掉目标功能
+/// 之后，已存在的目标仍会一轮接一轮地续跑——开关看起来完全没生效，且每轮都在花钱。
+///
+/// 反向对照：去掉 `decide` 开头的 `!super::enabled(..)` 判断 → 本用例红（回到 Deny）。
+#[test]
+fn stop判定_关闭功能后active目标不再续跑() {
+    let (state, dir, sid, sink) = fixture("goal-stop-disabled");
+    set_user_goal(&state.db, &sid, "目标", Some(10), None);
+    state.db.set_setting(crate::goal::ENABLED_KEY, "0").unwrap();
+
+    let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
+    assert_eq!(d.action, crate::goal::stop::StopAction::Allow);
+    assert_eq!(d.turns_used, 0, "关掉之后不再计轮次");
+    assert!(d.injection.is_none(), "不再注入续跑提示");
+    assert_eq!(load(&state.db, &sid).turns_used, 0, "库里的轮次也不动");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// active：recordTurn → 未超上限 → deny + cadence 提示。
 ///
 /// 反向对照：把 `record_turn` 从 active 分支删掉 → turns_used 断言红。
