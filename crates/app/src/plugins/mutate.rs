@@ -31,9 +31,16 @@ impl PluginManager {
     }
 
     /// 断开并立即重连指定插件。
-    pub async fn reconnect(&self, name: &str) {
-        self.disconnect(name).await;
+    ///
+    /// 返回 `false` = 压根没这个名字（调用方据它回 404）。
+    /// 旧签名无返回值，于是「重连一个已被删掉的插件」是一次静默空转——
+    /// 端点无条件回 `ok:true`，界面刷新后状态字不变，用户分不清「该改配置」还是「该等」。
+    pub async fn reconnect(&self, name: &str) -> bool {
+        if !self.disconnect(name).await {
+            return false;
+        }
         self.connect_many(&[name.to_string()]).await;
+        true
     }
 
     /// 启用/禁用插件：更新内存配置 → 写回 plugins.json → 禁用则断开、启用则立即连接。

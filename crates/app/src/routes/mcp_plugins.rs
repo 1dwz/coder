@@ -27,6 +27,17 @@ fn scope_cwd(state: &SharedState, q: &super::files::RulesQuery) -> Result<String
     resolve_query_cwd_opt(state, q)
 }
 
+/// 「这个名字不存在」的**唯一**出口（MCP server 与插件两个面板同族）。
+///
+/// 它与「服务端自己坏了」是两回事：前者用户刷新/改名字即可（前端 `describeError` 对 404
+/// 会把后端文案原样显示），后者只能看日志。旧实现把这一档也送进 `server_err`：于是在界面上
+/// 「断开一个已被删掉的 server」显示为「服务端内部错误（错误编号 err-…）」，
+/// 日志里还会多一条 error 级**假故障**——同一个文件里的 `plugin_remove` 早就是 404 了，
+/// 同族端点两种口径。
+fn not_found_named(message: String) -> Response {
+    error_response(StatusCode::NOT_FOUND, message)
+}
+
 /// MCP server 列表与连接状态（前端 MCP 面板 / 调试用）。
 /// 同时返回全局与**当前工作区**的项目级配置路径。
 ///
@@ -86,8 +97,17 @@ pub(super) async fn mcp_reconnect(
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    state.mcp.reconnect(&cwd, &name).await;
-    Json(serde_json::json!({ "ok": true, "name": name })).into_response()
+    // 如实分三档：名字不存在 → 404；连不上 → 200 带 `ok:false` 与真原因；连上 → 200 带工具清单。
+    // 旧实现无条件回 `ok:true`，于是「重连一个已被删掉的 server」在界面上表现为
+    // 「点了没反应、状态字不变」——用户无从判断该改配置还是该等（错误被压成成功）。
+    let outcome = state.mcp.reconnect_status(&cwd, &name).await;
+    if outcome["error"]
+        .as_str()
+        .is_some_and(|e| e.starts_with("未找到"))
+    {
+        return not_found_named(format!("未找到 MCP server `{name}`"));
+    }
+    Json(outcome).into_response()
 }
 
 /// 断开指定 MCP server（工具从 agent 循环移除，直到重连/重启）。
@@ -101,14 +121,14 @@ pub(super) async fn mcp_stop(
         Err(resp) => return *resp,
     };
     if !state.mcp.disconnect(&cwd, &name).await {
-        return server_err(anyhow::anyhow!("未找到 MCP server `{name}`"));
+        return not_found_named(format!("未找到 MCP server `{name}`"));
     }
     Json(serde_json::json!({ "ok": true, "name": name })).into_response()
 }
 
 #[derive(Deserialize)]
 pub(super) struct McpEnabledReq {
-    enabled: bool,
+    pub(super) enabled: bool,
 }
 
 /// 启用/禁用 MCP server（写回 mcp.json；禁用即断开，启用立即连接）。
@@ -128,6 +148,9 @@ pub(super) async fn mcp_set_enabled(
     match state.mcp.set_enabled(&cwd, &name, req.enabled).await {
         Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled }))
             .into_response(),
+        // `set_enabled` 的 Err 有两种：名字不存在（客户端可修正 → 404）与写回文件失败
+        // （服务端故障 → 500 + 日志）。按文案分流是因为它的返回类型就是 `Result<(), String>`。
+        Err(e) if e.starts_with("未找到") => not_found_named(e),
         Err(e) => server_err(anyhow::anyhow!(e)),
     }
 }
@@ -158,11 +181,16 @@ pub(super) async fn plugin_reload(State(state): State<SharedState>) -> Response 
 }
 
 /// 重连指定插件（断开后立即重新连接）。
+///
+/// 签名与 [`plugin_stop`] 同口径：名字不存在回 404——旧实现在这里无条件回 `ok:true`，
+/// 于是「重连一个已被删掉的插件」是一次静默空转（界面刷新后状态字不变）。
 pub(super) async fn plugin_reconnect(
     State(state): State<SharedState>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    state.plugins.reconnect(&name).await;
+    if !state.plugins.reconnect(&name).await {
+        return not_found_named(format!("未找到插件 `{name}`"));
+    }
     Json(serde_json::json!({ "ok": true, "name": name })).into_response()
 }
 
@@ -172,14 +200,14 @@ pub(super) async fn plugin_stop(
     AxumPath(name): AxumPath<String>,
 ) -> Response {
     if !state.plugins.disconnect(&name).await {
-        return server_err(anyhow::anyhow!("未找到插件 `{name}`"));
+        return not_found_named(format!("未找到插件 `{name}`"));
     }
     Json(serde_json::json!({ "ok": true, "name": name })).into_response()
 }
 
 #[derive(Deserialize)]
 pub(super) struct PluginEnabledReq {
-    enabled: bool,
+    pub(super) enabled: bool,
 }
 
 /// 新增/编辑插件配置（写回 `plugins.json`）。
@@ -261,6 +289,8 @@ pub(super) async fn plugin_set_enabled(
     match state.plugins.set_enabled(&name, req.enabled).await {
         Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled }))
             .into_response(),
+        // 同 `mcp_set_enabled`：名字不存在（用户可修正）与写回失败（服务端故障）分开报。
+        Err(e) if e.starts_with("未找到") => not_found_named(e),
         Err(e) => server_err(anyhow::anyhow!(e)),
     }
 }

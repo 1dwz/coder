@@ -3718,3 +3718,92 @@ async fn 读库失败必须在产生点标成服务端故障() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **「这个名字不存在」不得被报成「服务端内部错误」，也不得被压成成功**。
+///
+/// 失败模式（2026-12 复核）：`mcp_stop` / `mcp_set_enabled` / `plugin_stop` /
+/// `plugin_set_enabled` 把「未找到」送进了 `server_err`——界面上是「服务端内部错误（错误
+/// 编号 err-…）」，日志里多一条 error 级**假故障**；而 `mcp_reconnect` / `plugin_reconnect`
+/// 无条件回 `{ok:true}`，于是「重连一个已被删掉的条目」是一次静默空转（刷新后状态字不变）。
+/// 同一个文件里的 `plugin_remove` 早就是 404，同族端点两种口径。
+///
+/// 反向对照：把 `plugin_stop` 里的 `not_found_named(..)` 改回
+/// `server_err(anyhow::anyhow!(..))`，本用例红（状态码 500 且体里带「服务端内部错误」）。
+#[tokio::test]
+async fn mcp与插件名字不存在回404而不是服务端错误() {
+    use super::files::RulesQuery;
+    use super::mcp_plugins::{
+        mcp_reconnect, mcp_set_enabled, mcp_stop, plugin_reconnect, plugin_set_enabled,
+        plugin_stop, McpEnabledReq, PluginEnabledReq,
+    };
+    use axum::extract::{Path as AxumPath, Query as AxumQuery};
+
+    let (state, dir) = crate::test_support::state("mcp-plugin-404");
+    let cwd = dir.to_string_lossy().to_string();
+    let q = || RulesQuery {
+        cwd: cwd.clone(),
+        session_id: String::new(),
+    };
+    let name = "nope-not-configured".to_string();
+
+    let cases: Vec<(&str, Response)> = vec![
+        (
+            "mcp_stop",
+            mcp_stop(State(state.clone()), AxumQuery(q()), AxumPath(name.clone())).await,
+        ),
+        (
+            "mcp_set_enabled",
+            mcp_set_enabled(
+                State(state.clone()),
+                AxumQuery(q()),
+                AxumPath(name.clone()),
+                Json(McpEnabledReq { enabled: true }),
+            )
+            .await,
+        ),
+        (
+            "mcp_reconnect",
+            mcp_reconnect(State(state.clone()), AxumQuery(q()), AxumPath(name.clone())).await,
+        ),
+        (
+            "plugin_stop",
+            plugin_stop(State(state.clone()), AxumPath(name.clone())).await,
+        ),
+        (
+            "plugin_set_enabled",
+            plugin_set_enabled(
+                State(state.clone()),
+                AxumPath(name.clone()),
+                Json(PluginEnabledReq { enabled: true }),
+            )
+            .await,
+        ),
+        (
+            "plugin_reconnect",
+            plugin_reconnect(State(state.clone()), AxumPath(name.clone())).await,
+        ),
+    ];
+
+    for (label, resp) in cases {
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        // 404 与 200 都不是想要的：名字不存在必须**可被用户处置**（刷新/改名字），
+        // 而且不能谎报成功。
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{label}: 名字不存在必须是 404（旧实现是 500 或假成功）: {text}"
+        );
+        assert!(
+            !text.contains("服务端内部错误"),
+            "{label}: 不得把「没这个名字」说成服务端故障: {text}"
+        );
+        assert!(
+            text.contains("未找到"),
+            "{label}: 文案必须说清是「未找到」: {text}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
