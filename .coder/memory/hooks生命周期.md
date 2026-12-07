@@ -1,6 +1,6 @@
 ---
 name: hooks 生命周期钩子
-description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在本仓不生效、`PreToolUse` 没拦住命令、`GET /api/hooks` 里全是 unsupported）时读——四个事件怎么接进主循环、工具名与参数的双向翻译口径、五种「配了却没生效」的原因
+description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生效、`PreToolUse` 没拦住命令、`GET /api/hooks` 全是 unsupported）时读：四个事件接入点、工具名与参数的双向翻译、五种失效原因
 ---
 # hooks 生命周期钩子
 

@@ -1,5 +1,5 @@
 ---
-description: agent 任务生命周期：终态与事件回收、取消语义、finish 收尾判据与交付改动读数、队列推进与 panic 隔离、后台任务（run_background）的计时与 exactly-once 交付契约，以及定时任务（到点自动开跑 / cron / 跳过与不补跑）
+description: agent 任务生命周期（终态回收 / 取消 / finish 收尾与改动读数 / 队列 / run_background / 定时任务不补跑）与这几处的已知坑
 summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两个来源；所有 run 派发必须走 spawn_run；定时任务到点必推进排期、忙则跳过、不补跑
 ---
 

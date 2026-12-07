@@ -180,7 +180,8 @@ Codex 的 `/responses/compact` 走服务端加密摘要（`encrypted_content`）
 与 codex 的 local path 同构，且多了「替换语义 + `superseded_by` + `surface_seq` 定位」这一层，历史原文永不删。
 
 **未对账、也不打算照搬的**：Codex 为 subagent 引入 parent-history 引用与 zstd 压缩会话日志；
-本仓没有 subagent，会话日志就是 SQLite 行（`run_events` 三层回收，见 `数据与回收.md`），问题不在同一形态。
+本仓的子代理只是「独立会话里的一个普通 run」（`dispatch_subagent`），日志与主会话同形
+——都是 SQLite 行（`run_events` 三层回收，见 `数据与回收.md`），不存在需要压缩的第二套日志格式。
 
 ## 与 Aider repo-map 的架构对账（2026-11-24）
 

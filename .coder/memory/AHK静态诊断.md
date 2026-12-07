@@ -1,6 +1,6 @@
 ---
 name: AHK 静态诊断（内置 LSP）
-description: 要改 / 排查「写完 .ahk 自动报诊断」「ahk_diagnostics 工具」、或发现 AHK 诊断结果可疑（干净脚本报『变量从未被赋值』、诊断永远为空）时读——内置语言服务的目录布局要求、三条协议细节与实测耗时
+description: 改 / 排查「写完 .ahk 自动报诊断」「ahk_diagnostics 工具」、或诊断结果可疑（干净脚本报『变量从未被赋值』、诊断永远为空）时读
 summary: thqby 的 AHK2 语言服务随仓分发在 crates/app/resources/ahk-lsp；必须还原扩展目录布局（ahkProvider.ahk + syntaxes），否则静默误报；诊断只在条数变化时推送，documentSymbol 是同步点
 ---
 

@@ -1,7 +1,7 @@
 ---
 name: codex CLI 直接调用
-description: 要用 codex CLI 当外部执行器（经 run_command / run_background 跑 `codex exec`），或排查「codex exec 不返回 / 卡住 / 拿不到最终正文 / -o 文件是空的」时读——本机 codex 的确切路径、可用参数、JSONL 事件形状与四个实测陷阱
-summary: codex 是 .cmd 脚本（pwsh 里直接调没问题，Rust 里必须 cmd /c）；正文取 stdout 最后一条非空 agent_message（-o 时好时坏）；read-only 沙箱下拿不到写权限；非 git 目录要 --skip-git-repo-check
+description: 用 codex CLI 当外部执行器（`run_command` / `run_background` 跑 `codex exec`），或排查「codex exec 不返回 / 卡住 / 拿不到最终正文 / -o 文件是空的」时读：本机路径、可用参数、JSONL 事件形状与四个实测陷阱
+summary: codex 是 .cmd 脚本（Rust 里必须 cmd /c）；正文取 stdout 最后一条非空 agent_message（-o 时好时坏）；read-only 沙箱下拿不到写权限；非 git 目录要 --skip-git-repo-check
 ---
 
 # codex CLI 作为外部执行器
@@ -9,10 +9,10 @@ summary: codex 是 .cmd 脚本（pwsh 里直接调没问题，Rust 里必须 cmd
 适用条件：临时需要**另一个 agent** 干活时，用 `run_command` / `run_background` 起一次
 `codex exec`。
 
-> **本仓没有子代理。** 曾有 `run_subagent` 工具（`crates/app/src/subagent/`）专做「派 codex +
-> 有界等待 + 取正文」，2026-12 整份移除（判据见 `docs/DESIGN-codex-parity.md` §3）。
-> 要走外部执行器就**直接**跑命令：结果进工具卡、能回查、能 `kill_task`，
-> 而不是交给一个父会话看不见的中间层。
+> **子代理与它是两回事。** 子代理在本仓是「独立会话里的一个普通 run」（`dispatch_subagent` /
+> `wait_subagent`，见 `.coder/memory/子代理分发.md`），**不**是专为派 codex 造的中间层；
+> 旧的 `run_subagent`（`crates/app/src/subagent/`，已删除，2026-12 移除，判据见 `docs/DESIGN-codex-parity.md` §3）天生只为一个外部执行器服务。
+> 要让 codex 干活就直接跑命令：结果进工具卡、能回查、能 `kill_task`。
 
 ## 本机事实（2026-11-29 实测）
 
