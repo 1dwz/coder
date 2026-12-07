@@ -47,6 +47,17 @@ struct RunEntry {
     /// 入向：运行中补入的待消费输入。`Arc<Mutex<..>>` 使 `sink_for_session` 派生的旁路 sink
     /// 与主 sink 共享同一队列（否则旁路 sink 收到的输入永远进不了主循环）。
     inbox: Arc<Mutex<Vec<PendingInput>>>,
+    /// 最近一条 Error 文案与最近一次重试的错误种类。
+    ///
+    /// 为什么住在 entry 而不是在 sink 构造处各 `Arc::new` 一份（2026-12 修的实测缺陷）：
+    /// `sink_for_session` / `sink_for_run` 是**旁路** sink，panic 收尾
+    /// （`spawn_run` → `finalize_panicked_run`）拿到的正是 `sink_for_run` 的结果。
+    /// 各新建一份的结果是旁路 sink 永远读到 `None`——于是一次「先 rate_limit 重试、
+    /// 随后 panic」的 run 会被 `goal::engine::after_run("error", None, …)` 判成
+    /// **blocked（必须人工 resume）**，而它明明是额度耗尽（`usage_limited`，可自动续跑）。
+    /// 与 `inbox` / `started_at` 同一条口径：**同一个 run 的读数只有一个作者**。
+    last_error: Arc<Mutex<Option<String>>>,
+    last_retry_kind: Arc<Mutex<Option<String>>>,
     /// 本 run 进入执行状态的时刻（目标计费用）。
     ///
     /// 用 `Instant` 而不是墙钟：目标耗时要的是「真的过了多久」，不受系统时间调整影响。
@@ -151,6 +162,8 @@ impl RunManager {
         let (bcast, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let inbox = Arc::new(Mutex::new(Vec::new()));
+        let last_error = Arc::new(Mutex::new(None));
+        let last_retry_kind = Arc::new(Mutex::new(None));
         let started_at = std::time::Instant::now();
         map.insert(
             run_id.to_string(),
@@ -159,6 +172,8 @@ impl RunManager {
                 bcast: bcast.clone(),
                 cancel: cancel_tx.clone(),
                 inbox: inbox.clone(),
+                last_error: last_error.clone(),
+                last_retry_kind: last_retry_kind.clone(),
                 started_at,
             },
         );
@@ -168,8 +183,8 @@ impl RunManager {
             cancel: cancel_rx,
             cancel_keepalive: cancel_tx,
             db: self.db.clone(),
-            last_error: Arc::new(Mutex::new(None)),
-            last_retry_kind: Arc::new(Mutex::new(None)),
+            last_error,
+            last_retry_kind,
             inbox,
             started_at,
         })
@@ -196,8 +211,8 @@ impl RunManager {
             cancel: entry.cancel.subscribe(),
             cancel_keepalive: entry.cancel.clone(),
             db: self.db.clone(),
-            last_error: Arc::new(Mutex::new(None)),
-            last_retry_kind: Arc::new(Mutex::new(None)),
+            last_error: entry.last_error.clone(),
+            last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
             started_at: entry.started_at,
         })
@@ -218,8 +233,8 @@ impl RunManager {
             cancel: entry.cancel.subscribe(),
             cancel_keepalive: entry.cancel.clone(),
             db: self.db.clone(),
-            last_error: Arc::new(Mutex::new(None)),
-            last_retry_kind: Arc::new(Mutex::new(None)),
+            last_error: entry.last_error.clone(),
+            last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
             started_at: entry.started_at,
         })

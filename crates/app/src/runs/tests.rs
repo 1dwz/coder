@@ -674,3 +674,53 @@ fn queued_total_计数且缺表不报错() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **旁路 sink 必须与主 sink 共享「最近错误 / 最近重试类别」**。
+///
+/// 反例（修前，2026-12 复核）：`sink_for_session` / `sink_for_run` 在构造处各
+/// `Arc::new(Mutex::new(None))` 一份，于是 `spawn_run` 捕获 panic 后取的旁路 sink
+/// （`sink_for_run`）**永远**读到 `None`：
+/// - `finalize_panicked_run` 得到 `error_kind = None`，
+///   `goal::engine::after_run("error", None, …)` 就把「额度耗尽（`usage_limited`，
+///   可自动续跑）」判成 **blocked（必须人工 resume）**——一次 panic 让目标停摆；
+/// - 旁路 sink 自己 emit 的 Error 也进不了主 sink 的 `last_error`，
+///   于是 `finish_run` 落下的 `runs.error` 可能为空（用户看到「无原因中断」）。
+///
+/// 为什么只能做行为断言：这是「同一份数据被两处各造一份」的形态——单看任何一处代码
+/// 都自洽（两边都有 `last_error` 字段），只有把两个 sink 放在一起对比才看得出差别。
+///
+/// 反向对照：把 `sink_for_run` 里的 `entry.last_retry_kind.clone()` 换回
+/// `Arc::new(Mutex::new(None))` → 本用例红（实测）。
+#[test]
+fn 旁路sink与主sink共享错误与重试类别() {
+    let (rm, sink, _db, run_id, session_id, dir) = active_run("sink-share");
+    sink.emit(&ChatEvent::Retry {
+        scope: "llm".into(),
+        attempt: 1,
+        max_attempts: 3,
+        delay_ms: 1_000,
+        next_at: crate::clock::now_rfc3339(),
+        kind: "rate_limit".into(),
+        message: "上游限流".into(),
+    });
+    sink.emit(&ChatEvent::error("上游限流后放弃"));
+
+    for (label, side) in [
+        ("sink_for_run", rm.sink_for_run(&run_id)),
+        ("sink_for_session", rm.sink_for_session(&session_id)),
+    ] {
+        let side = side.unwrap_or_else(|| panic!("{label} 应能取到活跃 entry"));
+        assert_eq!(
+            side.last_retry_kind().as_deref(),
+            Some("rate_limit"),
+            "{label} 必须读到主 sink 记下的重试类别：panic 收尾靠它区分 usage_limited 与 blocked"
+        );
+        assert_eq!(
+            side.last_error().as_deref(),
+            Some("上游限流后放弃"),
+            "{label} 必须读到主 sink 记下的错误文案（否则 runs.error 为空，用户看到「无原因中断」）"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
