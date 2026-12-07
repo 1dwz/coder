@@ -38,15 +38,30 @@ const SAVED_FLASH_MS = 2500
 const WRITE_TABS: readonly SettingsTab[] = ['general', 'role', 'models']
 
 /**
- * 底栏那一句说明（**三种口径**，不能只有两种）。
+ * **只有按钮、没有输入框**的分区：按下即生效（重连 / 断开 / 启用 / 禁用）。
  *
- * 「改了就落盘」与「读完就没别的事」是两回事，而「定时」既不是前者也不是后者：
+ * 与 `WRITE_TABS` 分开是因为文案不同：说「改动即时生效，无需保存」在这种页面上是
+ * 一句空话（根本没有可保存的东西），而说「只读」更是错的。
+ */
+const ACTION_TABS: readonly SettingsTab[] = ['integrations']
+
+/**
+ * 当前分区底栏那句说明（**四种口径**，不能只有两种）。
+ *
+ * 「改了就落盘」「按一下就生效」「读完就没别的事」是三回事，而「定时」三者都不是：
  * 它的读数是服务端的，但新建/修改有**显式保存按钮**（一条定时任务有五个字段，
  * 边打边存会把半截配置写成真的排期）。所以它必须有自己的说法——
  * 说「改动即时生效」会让人打完标题就走，说「只读」会让人以为没法新增。
+ *
+ * **「集成」得分到「操作即时生效」那一档**：它没有输入框，但有重连 / 断开 /
+ * 启用 / 禁用四个真动作（`sections/Integrations.tsx`）。把它归成「只读分区」等于
+ * 告诉用户这些按钮不该有作用（2026-12 审查 P3）。
+ *
+ * 导出给用例：这句文案是「用户能不能改」的唯一说明，不能只靠人眼盯。
  */
-function footNote(tab: SettingsTab): string {
+export function footNote(tab: SettingsTab): string {
   if (WRITE_TABS.includes(tab)) return '改动即时生效，无需保存。'
+  if (ACTION_TABS.includes(tab)) return '操作即时生效；这里没有需要保存的表单。'
   if (tab === 'schedules') return '服务端读数；新建与修改需点保存。'
   return '只读分区：读数来自服务端。'
 }

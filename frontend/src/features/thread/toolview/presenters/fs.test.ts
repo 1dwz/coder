@@ -93,6 +93,24 @@ describe('readFileView', () => {
     expect(all.stats[1]?.text).toBe('2 行')
   })
 
+  /**
+   * 没读到末尾时**不得说成「读至末」**。
+   *
+   * 首行只有 `行 100-`（没有末行号）= 后端自己声明「没读到末尾」；旧实现把它写成
+   * 「读 100–末 行」，用户与模型都据此认为内容已经完整，而实际后面还有（2026-12 审查 P3）。
+   *
+   * 反向对照：把 `end !== undefined` 那一段改回 `读 ${meta.start}–末 行` → 本条红。
+   */
+  it('未读到末尾时说清未完，并把总量按字节报出', () => {
+    const partial = JSON.stringify({
+      ok: true,
+      output: '[行 100-，全文共 12345 字节但未读到末尾；行号仅供定位]\n   100\tabc',
+    })
+    const v = readFileView({ path: 'a.rs', start_line: 100 }, partial)
+    expect(v.stats[0]?.text).toBe('读 100 起（未读到末尾）')
+    expect(v.stats[1]?.text).toBe('共 12345 字节')
+  })
+
   it('元信息首行不得留在代码视图里（否则会渲染成一行假代码）', () => {
     const v = readFileView({ path: 'x.rs' }, result)
     if (v.body.kind === 'code') {

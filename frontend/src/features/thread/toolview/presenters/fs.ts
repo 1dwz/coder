@@ -96,16 +96,35 @@ export function readFileView(args: unknown, result: string | undefined): ToolVie
   // 没有参数时退回后端首行元信息，两者都没有才算「整篇 / 未知」。
   // 总量同样两源：元信息的 `全文共 N 行` 优先，否则数本次拿到的非空行。
   const stats: Stat[] = []
-  if (range.label) {
+  if (meta) {
+    // **后端回的真实执行读数优先于参数**（参数只是意图）：`end` 缺失 = 它自己声明
+    // 「没读到末尾」（`[行 100-，全文共 N 字节但未读到末尾…]`）。
+    // 以前这里优先用参数、且把缺 `end` 一律写 `读 100–末 行`——两处都会把「只读了一段」
+    // 说成「读到了最后一行」，用户与模型都据此认为内容完整（2026-12 审查 P3）。
+    stats.push({
+      text:
+        meta.end !== undefined
+          ? `读 ${meta.start}–${meta.end} 行`
+          : `读 ${meta.start} 起（未读到末尾）`,
+      role: 'range',
+    })
+  } else if (range.label) {
     stats.push({ text: range.label, role: 'range' })
-  } else if (meta) {
-    stats.push({ text: `读 ${meta.start}–${meta.end ?? '末'} 行`, role: 'range' })
   } else {
     // 整篇读取：不编一个「读 1–末」——那会让人以为模型指定了范围
     stats.push({ text: '', role: 'range' })
   }
   const seen = body.filter((l) => l !== '').length
-  stats.push({ text: meta?.total !== undefined ? `共 ${meta.total} 行` : `${seen} 行` })
+  // 总量三源：行数元信息 > 字节元信息 > 本次拿到的非空行数（后者只是「本次」的口径，
+  // 所以不写成「共 N 行」——那会被读成全文件共 N 行）。
+  stats.push({
+    text:
+      meta?.total !== undefined
+        ? `共 ${meta.total} 行`
+        : meta?.totalBytes !== undefined
+          ? `共 ${meta.totalBytes} 字节`
+          : `${seen} 行`,
+  })
 
   return {
     glyph: '▤',

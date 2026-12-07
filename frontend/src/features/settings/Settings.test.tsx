@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { SETTINGS_TABS } from '@/app/routes'
+import { footNote } from './Settings'
 import { THEMES } from '@/app/theme'
 import {
   SETTINGS_TAB_INFO,
@@ -498,5 +499,27 @@ describe('设置 · 补丁只发变化的项', () => {
 
   it('undefined 不进补丁（省略 = 不动这一项）', () => {
     expect(diffPatch(base, { ask_timeout_secs: undefined })).toEqual({})
+  })
+})
+
+/**
+ * 底栏那句说明是「这个分区能不能改」的**唯一**告知，不能把能操作的分区说成只读。
+ *
+ * 为什么（2026-12 审查 P3）：「集成」分区没有输入框，但有重连 / 断开 / 启用 / 禁用
+ * 四个真动作。它以前落在「只读分区：读数来自服务端」那一档——等于告诉用户那些按钮
+ * 不该有作用，而它们其实会立刻改变服务状态。
+ *
+ * 反向对照：把 `ACTION_TABS` 里的 `'integrations'` 删掉 → 第一条断言红。
+ */
+describe('分区底栏文案', () => {
+  it('有操作的分区不得被说成只读', () => {
+    expect(footNote('integrations')).not.toContain('只读')
+    expect(footNote('integrations')).toContain('即时生效')
+  })
+
+  it('表单分区的说法与只读分区区分开', () => {
+    expect(footNote('general')).toBe('改动即时生效，无需保存。')
+    expect(footNote('runtime')).toContain('只读')
+    expect(footNote('schedules')).toContain('保存')
   })
 })

@@ -249,7 +249,9 @@ export type ToolView = {
  * 三档（与 `read_file` 的参数语义逐条对应，`start_line` / `end_line` 都是**双端包含**、
  * 1 基）：
  * - 都没给 → 无后缀、无行范围读数（整篇读取）；
- * - 只给 `start_line: n` → 后缀 `:n-`、读数「读 n 行至末」；
+ * - 只给 `start_line: n` → 后缀 `:n-`、读数「读 n 行起」（**不写「至末」**：
+ *   参数只说了从哪开始，没保证读到了末——后端可能因预算截断，那种事实由结果首行
+ *   的元信息说，这里凭参数编一个「至末」就是谎报完整）；
  * - 两个都给 → 后缀 `:n-m`、读数「读 n–m 行」（**读到的实际行数**是 `end - start + 1`，
  *   不是 `m`——`end_line` 是 1 基包含式的末行号）。
  */
@@ -267,7 +269,7 @@ export function readRange(args: unknown): { suffix?: string; label?: string } {
   const start = num('start_line')
   const end = num('end_line')
   if (start === undefined) return {}
-  if (end === undefined) return { suffix: `:${start}-`, label: `读 ${start} 行至末` }
+  if (end === undefined) return { suffix: `:${start}-`, label: `读 ${start} 行起` }
   return { suffix: `:${start}-${end}`, label: `读 ${start}–${end} 行` }
 }
 
