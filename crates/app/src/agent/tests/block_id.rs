@@ -52,26 +52,31 @@ async fn 块id序号来自轮次序号而不是消息条数() {
     let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
 
     // 两轮的序号必须不同（压缩前后消息条数可能一模一样，序号与它无关）
-    let a = round_block_ids(sink.run_id(), sink.begin_round());
-    let b = round_block_ids(sink.run_id(), sink.begin_round());
+    let n1 = sink.begin_round();
+    let a = round_block_ids(sink.run_id(), n1);
+    let n2 = sink.begin_round();
+    let b = round_block_ids(sink.run_id(), n2);
+    assert_eq!(n2, n1 + 1, "同一 entry 内必须严格 +1");
     assert_ne!(
         a.text, b.text,
         "同一 run 的两轮必须拿到不同的块 id（否则前端会合并两轮正文）"
     );
-    assert_eq!(a.text, format!("run:{}:text:1", run.id));
-    assert_eq!(b.text, format!("run:{}:text:2", run.id));
+    assert_eq!(a.text, format!("run:{}:text:{n1}", run.id));
+    assert_eq!(b.text, format!("run:{}:text:{n2}", run.id));
 
     // 旁路 sink 必须与主 sink 共用同一个序号流：各一份会产出相同 id（同一类缺陷的另一种入口）
     let bypass = state
         .runs
         .sink_for_run(&run.id)
         .expect("旁路 sink 应当存在");
-    let c = round_block_ids(bypass.run_id(), bypass.begin_round());
+    let n3 = bypass.begin_round();
+    let c = round_block_ids(bypass.run_id(), n3);
     assert_eq!(
-        c.text,
-        format!("run:{}:text:3", run.id),
-        "旁路 sink 若自有计数器，就会从 1 重新开始并与主 sink 撞 id"
+        n3,
+        n2 + 1,
+        "旁路 sink 若自有计数器，就会从自己的初值重新开始并与主 sink 撞 id"
     );
+    assert_eq!(c.text, format!("run:{}:text:{n3}", run.id));
 
     // 结构判据（与 `主循环不得设轮次上限` 同一手法）：块 id 的序号来源不得再是消息条数。
     // 行为侧只能证「计数器在走」，证不了「下发方真的用它」。
@@ -89,6 +94,44 @@ async fn 块id序号来自轮次序号而不是消息条数() {
     assert!(
         !call_sites.iter().any(|l| l.contains("messages.len()")),
         "不得再用消息条数当块序号（压缩会把长度拉低并让 id 重复）: {call_sites:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **entry 重建（进程重启后恢复同一个 run）不得让块 id 序号重新从小到大数**。
+///
+/// 失败模式（2026-12 复核第二轮）：序号是 entry 私有的计数器。run id 在进程重启后被
+/// **复用**（`runner::recover_runs` 用同一个 run id 重新 `spawn_run`），而前端在事件流重放里
+/// 仍然记得重启前那些块 id（`block_persisted` 的声明跟着消息一起持久）。计数器从 0 重来
+/// → 恢复后第一轮又领到 1 → 前端 `block_start` 的判据是「已有同 id 就复用那块」，
+/// 新正文被追加进那个**已落库、已被 `pendingLive` 摘掉**的旧块 → 整轮正文一个字不显示，
+/// 直到本轮落库才整段蹦出来（与「压缩把消息条数拉低」完全同一个症状、另一个入口）。
+///
+/// 反向对照：把 `ensure_active` 里的 `AtomicU64::new(entry_epoch())` 改回 `new(0)`，
+/// 本用例红（恢复后首轮序号回到 1，小于重启前用过的 3）。
+#[tokio::test]
+async fn 恢复同一个run后块id序号不得与重启前撞车() {
+    let (state, dir) = test_state("block-round-seq-resume");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = state.db.create_run(&sid, "跑到一半被重启", None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+    let before: Vec<u64> = (0..3).map(|_| sink.begin_round()).collect();
+    let last_before = *before.last().unwrap();
+
+    // 模拟「宿主被重启」：entry 随进程一起没了（`finish` 就是它的释放路径），
+    // 恢复器再用**同一个 run id** 注册一个新 entry。
+    state.runs.finish(&run.id);
+    let resumed = state
+        .runs
+        .ensure_active(&run.id, &sid)
+        .expect("恢复后应当能重新注册 entry");
+    let n = resumed.begin_round();
+
+    assert!(
+        n > last_before,
+        "恢复后的块 id 序号（{n}）必须大于重启前用过的最大值（{last_before}）：\
+         否则新正文会被前端合并进重启前那个已落库的旧块，整轮不流式"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

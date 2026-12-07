@@ -170,7 +170,14 @@ impl RunManager {
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let last_error = Arc::new(Mutex::new(None));
         let last_retry_kind = Arc::new(Mutex::new(None));
-        let round_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // 初值取 entry 创建时刻的纳秒，**不是 0**：块 id 的唯一性要求是「同一 run 内不重复」，
+        // 而 run id 在进程重启后是被复用的（`runner::recover_runs` 用同一个 run id 重新
+        // `spawn_run`）。计数器若从 0 起，恢复后的第一轮又会领到 1——与重启前那一轮撞 id，
+        // 前端的 `block_start` 判据是「已有同 id 就复用块」，于是新正文被追加进那个
+        // **已落库、已被 `pendingLive` 摘掉**的旧块：整轮正文一个字都不显示，直到本轮
+        // 再次落库才整段蹦出来（正是 `round_block_ids` 那处修复要消灭的症状）。
+        // 纳秒时间戳让每个 entry 落在互不相交的区间上，且同一 entry 内仍然严格 +1。
+        let round_seq = Arc::new(std::sync::atomic::AtomicU64::new(entry_epoch()));
         let started_at = std::time::Instant::now();
         map.insert(
             run_id.to_string(),
@@ -560,11 +567,15 @@ impl RunSink {
         *self.cancel.borrow()
     }
 
-    /// 领下一个**轮次序号**（live 块 id 的序号部分）。
+    /// 领下一个**块 id 序号**（live 块 id 的序号部分）。
     ///
     /// 一轮必须**只领一次**：同一轮内的重试（建立失败后的恢复）要复用同一个 id，
     /// 否则前半段的增量与后半段的增量会落在两个不同的块上（前端各开一个）。
     /// 因此调用点在 `stream_round` 的 `loop` **外面**。
+    ///
+    /// 它**不是**「第几轮」：首轮拿到的不是 1，而是一个与 entry 创建时刻绑定的大数（见
+    /// `ensure_active` 里的初值）。语义只有一条——同一 run 内严格递增、跨 entry 重建
+    /// （含进程重启后恢复同一个 run）不重叠。
     pub fn begin_round(&self) -> u64 {
         self.round_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -674,6 +685,26 @@ impl RunSink {
             Err(_) => tracing::warn!(run = %self.run_id, "记录错误原因失败（锁中毒）"),
         }
     }
+}
+
+/// entry 创建时刻的纳秒数——块 id 序号的初值。
+///
+/// 为什么需要它：`round_seq` 不能从 0 起。run id 在进程重启后会被复用（`recover_runs`
+/// 用同一个 run id 重新 `spawn_run`），而前端在事件流重放里**仍然记得**重启前那些块 id
+/// （`block_persisted` 的声明跟着消息一起持久）。计数器从 0 重来 → 恢复后的第一轮又领到 1
+/// → 撞上旧 id → 前端复用那个已被摘掉的旧块 → 整轮正文不流式直到落库。
+///
+/// 取纳秒而不是「从库里读已用序号」：`ensure_active` 持着 `active` 这把全局锁，在里面查库
+/// 会把全部 run 的注册/订阅冻住一个 `busy_timeout`（5 s），而这里只需要一个「与上一次
+/// 落在不同区间」的值。纳秒时间戳满足这一点、零 IO、零 schema 变更。
+///
+/// 时钟早于 epoch（不可能，但别 panic）或超出 u64 时退回 0：那只是退化成重启即撞车的
+/// 旧行为，而不是让 run 起不来。
+fn entry_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
