@@ -28,6 +28,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { runCases } from './testRunner.mjs'
+import { isRustTestRel } from './rustTestFiles.mjs'
 
 const ROOT = new URL('../../', import.meta.url)
 const SRC_DIR = path.join(ROOT.pathname.replace(/^\//, ''), 'crates/app/src')
@@ -146,10 +147,7 @@ function walk(dir, out = []) {
  * 于是它的 10 处 `.unwrap()` 被当成生产代码报出来（实测踩到）。
  * 另加 `routes/tests/` 目录前缀，覆盖不叫 test 的夹具文件。
  */
-const IS_TEST_FILE = (abs) => {
-  const rel = path.relative(SRC_DIR, abs).split(path.sep).join('/')
-  return /test/i.test(path.basename(rel)) || rel.startsWith('routes/tests/')
-}
+const IS_TEST_FILE = (abs) => isRustTestRel(path.relative(SRC_DIR, abs))
 
 const files = walk(SRC_DIR).filter((f) => !IS_TEST_FILE(f))
 const bad = []

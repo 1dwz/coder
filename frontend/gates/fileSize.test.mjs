@@ -19,6 +19,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { runCases } from './testRunner.mjs'
+import { isRustTestRel } from './rustTestFiles.mjs'
 
 const SRC_DIR = path.join(
   new URL('../../crates/app/src/', import.meta.url).pathname.replace(/^\//, ''),
@@ -45,8 +46,14 @@ function walk(dir, out = []) {
  * `routes/tests/` 与 `agent/tests/` 都是；漏认它会让切分本身触发本门禁——而那时人只会
  * 把上限调大，棘轮就此失效。
  */
-const IS_TEST_FILE = (rel) =>
-  /(^|\/)(tests\.rs|test_support\.rs|[^/]*_tests\.rs)$/.test(rel) || /(^|\/)tests\//.test(rel)
+/**
+ * 该文件算不算**测试**（不计入 1200 行棘轮）。
+ *
+ * 判据的唯一实现在 `rustTestFiles.mjs`：文件名含 test **或**位于 `<模块>/tests/` 目录。
+ * 后者是「单文件用例太多、按关心点切开」的标准落点（`routes/tests/`、`agent/tests/`），
+ * 漏认它会让切分本身触发本门禁——而那时人只会把上限调大，棘轮就此失效。
+ */
+const IS_TEST_FILE = isRustTestRel
 
 const prod = walk(SRC_DIR)
   .map((abs) => {

@@ -20,6 +20,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
+import { isRustTestRel } from './rustTestFiles.mjs'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -77,7 +78,7 @@ const seg = (p) =>
 // ---------------------------------------------------------------------------
 // 后端：(方法, 路由) 全集
 // ---------------------------------------------------------------------------
-const RUST = walk('crates/app/src', ['.rs']).filter((f) => !/(^|\/)tests?\.rs$/.test(f))
+const RUST = walk('crates/app/src', ['.rs']).filter((f) => !isRustTestRel(f))
 const BACKEND = []
 for (const rel of RUST) {
   const src = readFileSync(path.join(ROOT, rel), 'utf8')
