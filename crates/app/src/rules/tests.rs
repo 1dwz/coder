@@ -56,14 +56,19 @@ fn collect_empty_workspace() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     assert!(collect(&dir.to_string_lossy()).is_empty());
-    // 空工作区：无 AGENTS.md 与任一规则块（内置正文不在规则里，它是 system 模板的独立变量）
+    // 空工作区：无 AGENTS.md 与任一规则块。**内置纪律恒在**（它靠规则层送到每个角色面前），
+    // 但身份正文与机制说明不是规则层的（它们是 system 模板的独立变量）。
     let rendered = render_for_prompt(&[], &[]);
     assert!(!rendered.contains("## 工作区规则"));
+    assert!(!rendered.contains("## 全局规则"));
     assert!(
-        !rendered.contains("## 内置规则"),
-        "内置规则不再是规则层的一部分: {rendered}"
+        rendered.starts_with("## 内置规则（任何角色都生效）"),
+        "内置纪律必须在场且排在最前: {rendered}"
     );
-    assert_eq!(rendered, "", "无规则时规则变量为空串");
+    assert!(
+        rendered.contains("Anti-Laziness Protocol"),
+        "纪律正文不能在空工作区里消失: {rendered}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -272,8 +277,8 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
     assert!(cold.contains("总是用中文注释。"), "AGENTS.md 恒全量");
     assert!(cold.contains("## 工作区规则"));
     assert!(
-        !cold.contains("## 内置规则"),
-        "实现变更：内置正文已从规则层移到 system 模板变量: {cold}"
+        cold.starts_with("## 内置规则（任何角色都生效）"),
+        "内置纪律必须是规则段的第一块（任何工作区规则都不该在它前面）: {cold}"
     );
     assert!(cold.contains("### a-git"), "alwaysApply: true 必须展开正文");
     assert!(
@@ -286,11 +291,12 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
         !cold.contains("新文件一律写单元测试"),
         "Glob 档未命中时正文不得在场: {cold}"
     );
-    // 内置正文（行为契约、工程事实之类）不再经规则层注入：
-    // 它们是 system 模板的独立变量（`prompt_builtin`），本函数的产物只有自定义规则。
+    // 内置纪律自 2026-12 末起**经规则层注入**（`rules::builtin::DISCIPLINE`，进 `<rules>` 段开头），
+    // 理由见该模块文档：角色文件整份替换 `<role>`，纪律住在身份里就会跟着消失。
+    // 但身份**正文**（旧 `【…】` 段头那种）仍不得混入规则变量。
     assert!(
         !cold.contains("【Anti-Laziness"),
-        "内置正文不得再混入规则变量: {cold}"
+        "身份正文不得混入规则变量: {cold}"
     );
 
     // ② 上下文里有 `.rs`：Glob 档正文出现（Cursor「Apply to Specific Files」语义）
@@ -310,6 +316,11 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
 
 /// 内置正文必须经 **system 模板**注入，不得再经规则层；工作区 / 全局规则只经规则层进场。
 ///
+/// **例外（2026-12 末）：内置纪律**。它故意走规则层（`rules::render_for_prompt` 的开头），
+/// 而不是模板变量——因为它必须与 `<role>` 分居：角色文件整份替换 `<role>`，
+/// 纪律住在身份里就会跟着消失。所以这里断的是「**身份正文与机制说明**不走规则层」，
+/// 而纪律**走**（断言⑤ 就守这个边界）。
+///
 /// # 载体的五次搬家（判据跟着走，护栏没删）
 ///
 /// 1. 早期：五份 `.md` 当规则注入；
@@ -325,10 +336,12 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
 /// ② `<instructions>` 标签不得复活；
 /// ③ `<index>` 标签不得复活（docs 那套载体已整份删除）；
 /// ④ 只有 `description` 的规则：介绍行进 `<rules>`、正文不每轮注入；
-/// ⑤ 无规则时规则变量为空——内置正文不得又跑回规则层。
+/// ⑤ 无自定义规则时，规则变量**等于内置纪律块本身**——身份正文与机制说明不得再跑进规则层，
+///   而纪律必须一直在。
 ///
 /// **反向对照**：把模板里的 `{{ role }}` 换成别的名字（渲染出空串），①即红；
-/// 往 `render_for_prompt` 的结果里拼一句固定正文，⑤即红。
+/// 把 `rules::render_for_prompt` 里的 `render_builtin_discipline(&mut out);` 删掉，⑤ 即红；
+/// 往 `render_for_prompt` 的结果里再拼一句身份正文，⑤ 也红。
 #[test]
 fn 内置正文经模板进场而规则说明经规则层() {
     let env = crate::prompt_render::env_text("D:/w", None);
@@ -380,11 +393,16 @@ fn 内置正文经模板进场而规则说明经规则层() {
         !out.contains("正文不该每轮注入"),
         "只有 description 的规则不得每轮注入正文: {out}"
     );
-    // 而无规则时规则变量本身为空：内置内容不得又跑回规则层
-    assert_eq!(
-        crate::rules::render_for_prompt(&[], &[]),
-        "",
-        "内置正文不得混入规则变量"
+    // 而无自定义规则时，规则变量**只剩内置纪律**：身份正文与机制说明不得跑回规则层，
+    // 纪律则必须一直在（它靠规则层送到每一个角色面前）。
+    let only_builtin = crate::rules::render_for_prompt(&[], &[]);
+    assert!(
+        only_builtin.starts_with("## 内置规则（任何角色都生效）"),
+        "无规则时规则变量必须只剩内置纪律块: {only_builtin}"
+    );
+    assert!(
+        only_builtin.contains("Anti-Laziness Protocol") && !only_builtin.contains("## 工作区规则"),
+        "纪律正文在场且不得凭空多出空的工作区块: {only_builtin}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

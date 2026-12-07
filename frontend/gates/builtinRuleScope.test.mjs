@@ -1,16 +1,17 @@
 // 门禁：内置正文是**系统指令**，不是本仓说明。
 //
 // 为什么需要（操作者直接指出的形态，不是洁癖）：
-// `crates/app/src/prompt_builtin/` 下那两份正文随二进制发给**每一个工作区**——`Default.md` 进
-// `<role>`，`mechanism.md` 进 `<rules>`。绝大多数用户的工作区跟 coder 源码毫无关系：那里没有
+// `crates/app/src/prompt_builtin/` 与 `crates/app/src/rules/builtin/` 下那**三份**正文随二进制发给
+// **每一个工作区**：`Default.md` 进 `<role>`（人格），`mechanism.md` 进 `<rules>` 末尾（机制），
+// `discipline.md` 进 `<rules>` 开头（执纪，任何角色都在场）。绝大多数用户的工作区跟 coder 源码毫无关系：那里没有
 // 源码树、没有本仓的构建脚本。把「本仓源码在哪、本仓怎么构建」写进这两份正文，在那个工作区里
 // 不是「略微冗余」，而是**指向一个根本不存在的路径**：模型会照着去读、去跑、去引用，然后全部
 // 扑空；更糟的是它每轮都在场，所以这份噪声是每轮都在付。
 //
-// 沿革（2026-12）：这份判据原先扫 `crates/common/build-in-rules/coder-*.md`（宿主规则层）。
+// 沿革（2026-12）：这份判据原先扫 `crates/common/build-in-rules/coder-*.md`（宿主规则层，已删除）。
 // 那一层整层删除、机制说明搬成内部变量后，**判据的守护对象没消失，只是换了文件**——
 // 所以这里换扫描面，而不是把门禁删掉（删掉等于静默取消保护，那正是
-// `gateInventory.test.mjs` 要防的事）。
+// `gateInventory.test.mjs` 要防的事）。同年末又从 `Default.md` 拆出 `discipline.md`（执纪）。
 //
 // 判据两条，都可机械判定：
 //   ① 自检：必须真的读到那两份正文——路径写错时对着空集通过，是本仓记过的假绿形态；
@@ -41,6 +42,13 @@ const TARGETS = [
     path: fileURLToPath(
       new URL('../../crates/app/src/prompt_builtin/mechanism.md', import.meta.url),
     ),
+  },
+  // 2026-12：执行纪律从身份正文搬到规则段（`rules::builtin::DISCIPLINE`）。
+  // 它**同样是随二进制发给每一个工作区**的正文，所以进同一份靶子——不登记的话，
+  // 往纪律里写一句「本仓怎么构建」就能一路带到所有工作区而没人拦。
+  {
+    name: 'rules/builtin/discipline.md',
+    path: fileURLToPath(new URL('../../crates/app/src/rules/builtin/discipline.md', import.meta.url)),
   },
 ]
 

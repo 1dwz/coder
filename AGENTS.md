@@ -33,18 +33,24 @@
 
 要让一条要求**全局生效**（所有工作区都能看到、每轮都在场），落点只有内置正文：
 
-1. 行为条款写 `crates/app/src/prompt_builtin/Default.md`（内置 Default 身份，进 `<role>`）；
+1. **行为条款**（不能做什么、交什么算完）写 `crates/app/src/rules/builtin/discipline.md`
+   （`DISCIPLINE`，进 `<rules>` 段开头，**换任何角色都在场**）；
+   人格与说话方式写 `crates/app/src/prompt_builtin/Default.md`（内置 Default 身份，进 `<role>`）；
    规则 / 记忆的机制写 `crates/app/src/prompt_builtin/mechanism.md`（内部变量，进 `<rules>`）。
-2. **同一次改动里重新构建部署**——两者都是 `include_str!` 编译期快照，
+2. **同一次改动里重新构建部署**——三者都是 `include_str!` 编译期快照，
    **只改仓库里的 md 不构建，等于一段没人看得见的正文**。
 
-**写什么内容才算对**：这两份发给的是**别人的**工作区，那里通常没有本仓的源码树与构建脚本。
+**为什么纪律与人格必须分居两个文件**：`Default.md` 是 `<role>` 的正文，而角色文件
+（`<数据目录>/Agents/<id>.md`）是**整份替换** `<role>` 的——纪律写在里面时，换一个角色
+就把防注入 / 授权半径 / 反偷懒 / 不得伪造完成一起带走了，且零提示。
+
+**写什么内容才算对**：这三份发给的是**别人的**工作区，那里通常没有本仓的源码树与构建脚本。
 判据与五类错位形态见 `.coder/rules/内置规则维护.md`；机械判据是
-`frontend/gates/builtinRuleScope.test.mjs`（扫的正是那两份正文）。
+`frontend/gates/builtinRuleScope.test.mjs`（扫的正是这三份正文）。
 
 **宿主规则层已删除（2026-12 整层移除）**：`crates/common/build-in-rules/`、`common` 的 rust-embed 内嵌、
 `rules::host`、`<数据目录>/rules/coder-*.md` 的释放与覆盖都不在了。那一批 11 份的正文一部分
-已并入内置身份（行为条款），一部分搬成 `mechanism.md`。磁盘上旧版本留下的 `coder-*.md` 副本
+搬成内置纪律 `discipline.md`（行为条款），一部分搬成 `mechanism.md`。磁盘上旧版本留下的 `coder-*.md` 副本
 由 `rules::legacy::sweep` 启动时清掉。
 
 优先级：**`<数据目录>/rules/` 下的用户全局规则 < `.coder/rules/` 工作区规则**，

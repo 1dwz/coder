@@ -60,7 +60,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
 | 生命周期钩子 | `hooks/`（`config` / `matcher` / `exec`） | 在**提示词提交、每次工具调用前后、收尾**四个时机跑用户自己的脚本，并按它的回答改变宿主行为（拒绝 / 改写参数 / 追加上下文 / 本轮不许收尾）。配置读 claude `.claude/settings.json` 与 codex `.codex/hooks.json` 的**同一个形状**，工具名与参数在两个方向上互译（`Bash` ↔ `run_command`、`file_path` ↔ `path`） | 不实现工具、不解析工具语义：只回答「允许 / 拒绝 / 改参数 / 补一句事实 / 继续本轮」；配置每个 run 读一次，不常驻、不注册表 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。身份优先级：会话角色（`Agents/*.md`）> 内置 Default；`.coder/append_system.md` 追加在末尾（工作区身份文件 `.coder/system.md` / `.pi/system.md` 已删除） |
+| 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/`（含 `rules/builtin.rs`） | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。身份优先级：会话角色（`Agents/*.md`）> 内置 Default；`.coder/append_system.md` 追加在末尾（工作区身份文件 `.coder/system.md` / `.pi/system.md` 已删除）。**执行纪律住 `rules/builtin/discipline.md`**（`DISCIPLINE` 进 `<rules>` 段开头，任何角色都在场），身份正文（`Default.md`）只装人格 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |

@@ -72,7 +72,10 @@ const BUILTIN_CONSTS = [
  * 它展开（见 `rustConsts.mjs`），所以它**仍然参与**下面的英文散文判据——中文开篇
  * 只有两三句，cjk 长度仍远低于 20，登记在这里不代表豁免。
  */
-const LATIN_ONLY = new Set(['prompt_builtin::DEFAULT_ROLE（身份）'])
+const LATIN_ONLY = new Set([
+  'prompt_builtin::DEFAULT_ROLE（身份）',
+  'rules::builtin::DISCIPLINE（执行纪律）',
+])
 
 /**
  * 独立载体：彼此之间**不得**逐句重复。
@@ -101,6 +104,16 @@ const RULE_FILES = readdirSync(RULES_DIR, { withFileTypes: true })
  */
 const MECHANISM_SRC = read('crates/app/src/prompt_builtin/mechanism.md')
 
+/**
+ * 执行纪律也是内置语料（2026-12 从 `Default.md` 搬到 `crates/app/src/rules/builtin/discipline.md`，
+ * 常量 `rules::builtin::DISCIPLINE`）。
+ *
+ * 它每轮随 `<rules>` 下发、任何角色都在场，与 `AGENTS.md` / 工作区规则逐句重复同样会把
+ * 「改一处漏一处」放进来——而那两份正好是纪律最容易被抄一份过去的地方（都是行为条款）。
+ * 它不在 `prompt_builtin.rs` 里，所以不走 `BUILTIN_CONSTS`，与 `MECHANISM` 同形单独列。
+ */
+const DISCIPLINE_SRC = read('crates/app/src/rules/builtin/discipline.md')
+
 const CARRIERS = [
   ...BUILTIN_CONSTS.flatMap(([name, label]) => {
     const parts = rustConstChain(builtinSrc, name)
@@ -127,6 +140,7 @@ const CARRIERS = [
   ['search_code.description', read('crates/app/src/tools/search.rs')],
   ...RULE_FILES.map((name) => [`.coder/rules/${name}`, read(`.coder/rules/${name}`)]),
   ['prompt_builtin::MECHANISM（规则与记忆机制）', MECHANISM_SRC],
+  ['rules::builtin::DISCIPLINE（执行纪律）', DISCIPLINE_SRC],
 ]
 
 /** 从规则文件的 frontmatter 里读 `alwaysApply`（缺省 false，与 rules::Rule::apply 一致）。 */

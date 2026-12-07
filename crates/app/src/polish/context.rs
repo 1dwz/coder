@@ -40,7 +40,8 @@ pub(crate) fn build_context(
     //
     // 不再取 `touched`：全量档把每条规则的正文都展开，不存在「未命中的 `globs`」这一档，
     // 也就不需要「本会话读过哪些文件」来判命中（主对话那条仍按 `touched` 判）。
-    let rules = crate::rules::render_full_for_prompt(&crate::rules::collect(cwd));
+    let collected = crate::rules::collect(cwd);
+    let rules = crate::rules::render_full_for_prompt(&collected);
     let memory = crate::memory::render_full_for_prompt(&crate::memory::collect(cwd));
 
     if !cwd.trim().is_empty() {
@@ -79,7 +80,11 @@ pub(crate) fn build_context(
     // 判据与正文**同一次计算**：实质内容里有任何一样非空，就是「不只是这句话本身」。
     // 「## 工作区」那行路径不计入（它是定位信息，任何真实会话都有）；原始指令也不计入
     // ——它就是用户这句话本身，算进去会让这个字段恒为 true。
-    let substantive = !rules.is_empty() || !memory.is_empty() || !session_ctx.is_empty();
+    //
+    // **内置纪律不计入（2026-12）**：纪律自这版起恒随规则段下发（`rules::builtin::DISCIPLINE`），
+    // 拿渲染后的文本判「有没有规则」会让 `substantive` 恒为 true——那个字段就不再回答任何问题。
+    // 所以这里看**收集到的规则条数**，不看渲染结果。
+    let substantive = !collected.is_empty() || !memory.is_empty() || !session_ctx.is_empty();
     ContextParts {
         text: out.trim_end().to_string(),
         substantive,

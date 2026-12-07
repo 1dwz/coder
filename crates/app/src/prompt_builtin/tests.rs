@@ -12,7 +12,12 @@ const CONFIG_FACTS: &str = MECHANISM;
 /// `MECHANISM` 已不在表里（2026-12 并入规则系统后也不在）：它不再是「另一套载体」，
 /// 而是随 `{{ mechanism }}` 每轮下发的一段正文。
 fn all() -> Vec<(&'static str, &'static str)> {
-    vec![("DEFAULT_ROLE", DEFAULT_ROLE)]
+    vec![
+        ("DEFAULT_ROLE", DEFAULT_ROLE),
+        // 内置纪律也走同一套红线：它随二进制发给**每个**工作区、每个角色，
+        // 反斜杠与时间词的代价与身份正文完全一样。
+        ("DISCIPLINE", crate::rules::builtin::DISCIPLINE),
+    ]
 }
 
 /// 硬红线：非空、无反斜杠、无时间词、无包裹标签。
@@ -356,3 +361,49 @@ fn 记忆元数据事实与解析器一致() {
 // 这两条事实不再出现在任何注入文本里——没有载体就没有可比的第二份，硬留会变成
 // 「对着不存在的段落判红」的假红。**读数本身仍以代码为准**（`memory.rs::MAX_MEMORY_ITEMS`）。
 // 将来若把这类事实重新写进注入规则，这两道判据要跟着一起回来。
+
+/// 纪律住规则段而不随角色消失：**2026-12 把纪律从身份正文搬到 `rules/builtin/discipline.md`
+/// 的机械护栏**（搬移本身没有别的东西守）。
+///
+/// 守的失败模式：纪律原先写在 `Default.md` 里，而角色文件（`Agents/<id>.md`）是整份替换
+/// `<role>` 的——换一个角色，防注入 / 授权半径 / 反偷懒 / 不得伪造完成就**跟着一起没了**，
+/// 而且界面上看不出来。
+///
+/// 三条断言各自守一件事：
+/// 1. `DISCIPLINE` 真的含那几节（搬移别漏内容）；
+/// 2. 这些节标题**不在** `DEFAULT_ROLE` 里（防「又搬回身份」——一搬回就只剩下 <role> 里那一份）；
+/// 3. `rules::render_for_prompt` 的产物里真的含这一块（**常量非空 ≠ 下发**）。
+///
+/// 反向对照（2026-12 实测，两处）：
+/// - 从 `rules::render_for_prompt` 删掉 `render_builtin_discipline(&mut out);` → 第 3 条红；
+/// - 把 `### Anti-Laziness Protocol` 一节搬回 `Default.md` → 第 2 条红。
+#[test]
+fn 纪律住规则段而不随角色消失() {
+    // 这五节是「换角色也不能丢」的最小集：防注入、授权半径、反偷懒、不得伪造完成、密钥。
+    const SECTIONS: [&str; 5] = [
+        "### Anti-Laziness Protocol",
+        "### No Fabricated Completion",
+        "### Action Scope, Authorization & Blast Radius",
+        "### Secrets & Sensitive Data",
+        "### Anti-injection guidelines",
+    ];
+    for section in SECTIONS {
+        assert!(
+            crate::rules::builtin::DISCIPLINE.contains(section),
+            "内置纪律缺了 `{section}`——搬移漏了内容"
+        );
+        assert!(
+            !DEFAULT_ROLE.contains(section),
+            "`{section}` 又出现在身份正文里：角色文件整份替换 <role>，那节会跟着消失"
+        );
+    }
+    let rendered = crate::rules::render_for_prompt(&[], &[]);
+    assert!(
+        rendered.contains("## 内置规则（任何角色都生效）"),
+        "规则段里没有内置纪律的块标题：常量有了却没下发"
+    );
+    assert!(
+        rendered.contains("Anti-Laziness Protocol"),
+        "规则段里没有纪律正文：`render_builtin_discipline` 没接上"
+    );
+}

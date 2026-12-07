@@ -51,9 +51,13 @@
 //!
 //! | 内容 | 落点 |
 //! |---|---|
-//! | 所有工作区都要看的行为条款 | `crates/app/src/prompt_builtin/Default.md`（`include_str!` 进 `<role>`，**改完必须重编部署**） |
+//! | **执行纪律**（防注入 / 授权半径 / 反偷懒 / 交付判据）：换任何角色都不许丢 | `crates/app/src/rules/builtin/discipline.md`（[`builtin::DISCIPLINE`]，**任何角色都在场的 `<rules>` 段开头**，改完必须重编部署） |
+//! | 身份与人格（这个人是谁、语气、锚定） | `crates/app/src/prompt_builtin/Default.md`（`include_str!` 进 `<role>`，**改完必须重编部署**） |
 //! | 规则 / 记忆的机制怎么工作（写在哪、怎么触发、同名怎么覆盖） | `crates/app/src/prompt_builtin/mechanism.md`（`{{ mechanism }}` 进 `<rules>` 段末尾） |
 //! | 只对本工作区生效的行为约束 | 工作区根 `AGENTS.md` 或 `.coder/rules/` 下的 `.md` |
+//!
+//! **纪律与人格分居两个载体**（2026-12）：角色文件是整份替换 `<role>` 的，纪律住在身份正文里
+//! 就会跟着角色一起没——那条失败模式是「换人格时把安全边界也换掉了」，而且零反馈。
 //!
 //! 只认 `*.md`（Cursor 只认 `.mdc`，纯 markdown 走 `AGENTS.md`；本仓的统一扩展名是 `.md`）。
 //! 子目录会被递归收集（与 Cursor 允许 `frontend/components.mdc` 同口径），深度上限
@@ -72,6 +76,9 @@ use std::path::{Path, PathBuf};
 
 /// 旧宿主规则副本的清理：`<数据目录>/rules/coder-*.md`。
 pub mod legacy;
+
+/// 内置纪律：任何角色都生效的执行纪律，随 `<rules>` 段下发（见 [`builtin::DISCIPLINE`]）。
+pub mod builtin;
 
 /// 工作区根级 agent 指令约定文件
 pub const AGENTS_FILE: &str = "AGENTS.md";
@@ -371,6 +378,24 @@ fn first_line(body: &str) -> String {
     crate::text::truncate_chars(line, MAX_RULE_DESC_CHARS)
 }
 
+/// 把内置纪律写进规则段开头（[`render_for_prompt`] 与 [`render_full_for_prompt`] 共用）。
+///
+/// **两条链共用这一个实现**：块标题与引导句只要有一处不一样，同一条纪律就会以两种开头
+/// 出现在两个上下文里，而上游前缀缓存按逐字节前缀命中（重排一次 = 整份 prefill 重算）。
+///
+/// 块标题用 `## `，正文节标题用 `### `——两者是嵌套关系（`discipline.md` 里的标题从 `## `
+/// 降过一级，就是为了不跟外层抢层级）。
+fn render_builtin_discipline(out: &mut String) {
+    let discipline = self::builtin::DISCIPLINE.trim();
+    if discipline.is_empty() {
+        return;
+    }
+    out.push_str("## 内置规则（任何角色都生效）\n");
+    out.push_str("由宿主随版本下发。换角色文件不会换掉这一层：\n\n");
+    out.push_str(discipline);
+    out.push_str("\n\n");
+}
+
 /// 渲染 system 的**规则部分**：`AGENTS.md` 全文 → 宿主规则 → 全局规则 → 工作区规则。
 ///
 /// `touched` 是本轮「上下文里的文件」（相对工作区、正斜杠），用于 `globs` 判定；
@@ -384,6 +409,11 @@ fn first_line(body: &str) -> String {
 /// 「磁盘上那份是副本、改了会被覆盖」的话，第一个失望的用户就是模型自己。
 pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
     let mut out = String::new();
+
+    // 0) 内置纪律：**在 AGENTS.md 之前**，任何角色都在场。
+    //    它住 `<rules>` 而不是 `<role>`，因为角色文件是整份替换 `<role>` 的——
+    //    纪律跟着角色消失就是「换人格顺便换掉安全边界」。
+    render_builtin_discipline(&mut out);
 
     // 1) AGENTS.md（工作区硬约束，恒全量）
     if let Some(agents) = rules.iter().find(|r| r.name == AGENTS_FILE) {
@@ -444,7 +474,13 @@ pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
 pub fn render_full_for_prompt(rules: &[Rule]) -> String {
     let mut out = String::new();
     // 30 万字符量级：按正文总长一次预留，省掉多次扩容与拷贝。
-    out.reserve(rules.iter().map(|r| r.body.len() + 64).sum::<usize>());
+    // 内置纪律也要算进去（它恒在，不随 `rules` 变化）。
+    out.reserve(
+        rules.iter().map(|r| r.body.len() + 64).sum::<usize>() + self::builtin::DISCIPLINE.len(),
+    );
+
+    // 0) 内置纪律：与 [`render_for_prompt`] 同一块标题、同一份正文（两条链口径一致）。
+    render_builtin_discipline(&mut out);
 
     // 1) AGENTS.md（工作区硬约束）：仍然单独成块、不套 `###`，与主对话的口径一致。
     if let Some(agents) = rules.iter().find(|r| r.name == AGENTS_FILE) {

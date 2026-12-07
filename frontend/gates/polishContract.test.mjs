@@ -31,6 +31,13 @@
 // 2026-12「优化指令改全量上下文」后的反向对照（已实测）：
 // ・把 `polish/context.rs` 的 `render_full_for_prompt` 改回 `render_for_prompt` →
 //   「上下文来源」这条红（判据与实现同搬家）；
+//
+// 2026-12 末「纪律搬进规则段」后的判据修正与反向对照：
+// 判据原先钉的是逐字写法 `render_full_for_prompt(&crate::rules::collect(cwd))`；
+// 现在先 `collect` 再渲染（要拿**收集结果**算 `substantive`——内置纪律恒在，
+// 用渲染文本判「有没有规则」会让该字段恒为 true），所以拆成「collect 在场」+ 「全量档在场」两条。
+// 反向对照：把 `render_full_for_prompt` 改成 `render_for_prompt` → 第二条红；
+// 把 `crate::rules::collect` 换成别的来源 → 第一条红。
 // ・把 `memory::render_full_for_prompt` 里的 `sort_unstable_by(path)` 换回 `score` 降序 →
 //   `memory::tests::全量渲染逐字稳定且与mtime无关` 红（前缀缓存的前提，见那条用例的注释）。
 import assert from 'node:assert/strict'
@@ -230,8 +237,13 @@ t('上下文来源：四类都在 —— AGENTS.md/规则、记忆、最近对�
   // `docs/DESIGN-system-instruction.md`：polish 点一次付一次，主对话每个 run 都要付。
   assert.match(
     RUST_POLISH_ALL,
-    /crate::rules::render_full_for_prompt\(&crate::rules::collect\(cwd\)\)/,
-    '规则必须经 rules::render_full_for_prompt（全量档；collect 与主对话同源）',
+    /crate::rules::collect\(/,
+    '规则必须与主对话同源（`rules::collect`）',
+  )
+  assert.match(
+    RUST_POLISH_ALL,
+    /crate::rules::render_full_for_prompt\(/,
+    '规则必须经 rules::render_full_for_prompt（全量档，不是按档位退化的那一档）',
   )
   assert.match(
     RUST_POLISH_ALL,

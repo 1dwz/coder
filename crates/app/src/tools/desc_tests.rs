@@ -209,23 +209,25 @@ fn 交付不得在正文与结论块里各写一遍() {
 ///   - 「要不要继续」：点名那种句式本身，而不是泛泛说「做完再交」；
 ///   - 「对外发布」：能停下问人的三件事必须与规则里那张清单对齐（改清单要两处一起改）。
 ///
-/// 反向对照（已实测，两个方向）：把 `DEFAULT_ROLE` 里「should I continue」那句删掉
+/// 反向对照（已实测，两个方向）：把 `DISCIPLINE` 里「should I continue」那句删掉
 /// → 本用例点名该常量；把 `FINISH_NUDGE_HINT` 里的同一句删掉 → 点名 `FINISH_NUDGE_HINT`。
 ///
-/// 载体在 2026-12 搬过一次：这条要求原先还住宿主规则 `coder-task-commitment.md`（宿主规则层
-/// 已整层删除），现在两处是「内置身份正文（英文）」与「收尾追问文案（中文）」。判据按各自
-/// 语言取标记，**不要合成一份**：合成后只需改一种语言就能让另一边静默失配。
+/// 载体在 2026-12 搬过两次：这条要求原先还住宿主规则 `coder-task-commitment.md`（宿主规则层
+/// 已整层删除），随后短暂回到内置身份正文 `Default.md`，**2026-12 末随纪律一起搬到
+/// `rules::builtin::DISCIPLINE`**（纪律住身份里会跟着角色消失，所以它不属于人格）。
+/// 判据按各自语言取标记，**不要合成一份**：合成后只需改一种语言就能让另一边静默失配。
 #[test]
 fn 进度汇报不得当交付() {
     let hint = hint_const("FINISH_NUDGE_HINT");
-    let role = crate::prompt_builtin::DEFAULT_ROLE;
+    // 纪律而不是人格：角色文件整份替换 `<role>`，这条要求住在身份里会跟着消失。
+    let discipline = crate::rules::builtin::DISCIPLINE;
     for (mark, what) in [
         ("should I continue", "「要不要继续」这类请示不算交付"),
         ("outward publication", "允许停下问人的三件事里的对外发布"),
     ] {
         assert!(
-            role.contains(mark),
-            "DEFAULT_ROLE 缺少{what}——模型写完进度汇报就停，那段汇报会被当成最终结果"
+            discipline.contains(mark),
+            "内置纪律缺少{what}——模型写完进度汇报就停，那段汇报会被当成最终结果"
         );
     }
     for (mark, what) in [
