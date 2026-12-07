@@ -148,6 +148,56 @@ async fn 中毒后后台任务查询不panic() {
     assert!(r.output.is_some(), "中毒后仍应正常返回任务信息");
 }
 
+/// 7x24 有界性：**运行中的**后台任务撞上限必须拒绝（`retain_recent` 只管终态）。
+///
+/// 反例（修前）：`retain_recent` 的两条规则都显式跳过 `is_active()`（运行中的绝不驱逐，
+/// 因为杀掉在跑的命令是破坏性动作），于是注册表可以任意大——单任务驻留最高约 2 MB
+/// （stdout + stderr 各 `OUT_TEXT_CAP`），500 个长命令接近 1 GB，而 `/api/health` 的
+/// `tasks.total` 只是如实报 500，没有任何判据会说这是坏状态。
+///
+/// 判据四段：上限内全部成功；撞上限时**拒绝且文案可执行**；活跃计数如实；一个跑完
+/// 就立刻让出名额（收紧过头会让「跑完一批再起新的」被永久拦住）。
+///
+/// 反向对照：删掉 `try_create` 里的上限判据 → 第二段红（第 33 个也建出来了）。
+#[test]
+fn 运行中的后台任务撞上限必须拒绝() {
+    let tm = TaskManager::new();
+    let mut tasks = Vec::new();
+    for i in 0..TaskManager::MAX_ACTIVE_TASKS {
+        let t = tm
+            .try_create(&format!("cmd{i}"), 60, None, None)
+            .unwrap_or_else(|e| panic!("上限内的第 {i} 个不该被拒: {e}"));
+        tasks.push(t);
+    }
+    assert_eq!(tm.active_count(), TaskManager::MAX_ACTIVE_TASKS);
+
+    let err = match tm.try_create("one too many", 60, None, None) {
+        Ok(_) => panic!("撞上限必须拒绝，而不是继续堆内存"),
+        Err(e) => e,
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains("上限") && text.contains("kill_task"),
+        "拒绝文案必须可执行（先说清楚为什么、再说怎么办）: {text}"
+    );
+    assert_eq!(
+        tm.active_count(),
+        TaskManager::MAX_ACTIVE_TASKS,
+        "被拒绝的那次不得留下记录"
+    );
+
+    // 反向：终态任务不占活跃名额
+    {
+        let mut inner = lock_ok(&tasks[0].inner);
+        inner.status = "completed".into();
+        inner.ended_at = Some(now_ms());
+    }
+    assert!(
+        tm.try_create("after one finished", 60, None, None).is_ok(),
+        "一个任务跑完后必须立刻能用这个名额，否则「跑完一批再起新的」会被永久拦住"
+    );
+}
+
 /// 7x24 有界性：终态任务超过保留窗口后被驱逐，运行中的任务绝不驱逐。
 #[test]
 fn retain_recent_驱逐超期终态任务保留运行中() {

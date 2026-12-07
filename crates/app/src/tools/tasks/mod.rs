@@ -604,6 +604,28 @@ impl TaskManager {
         items.join(", ")
     }
 
+    /// **同时运行中的**后台任务上限。
+    ///
+    /// 为什么必须有：本文件的淘汰规则（[`Self::retain_recent`]）只管**终态**任务——
+    /// 两条规则都显式跳过 `is_active()`，因为杀掉在跑的命令是破坏性动作。于是只要任务
+    /// 都不结束，注册表就可以任意大：单任务驻留最高约 2 MB（stdout + stderr 各
+    /// `OUT_TEXT_CAP`），500 个长命令接近 1 GB，而 `/api/health` 的 `tasks.total` 只是
+    /// 如实报出 500，没有任何判据会说这是坏状态。
+    ///
+    /// 取 32：远超「一次任务里并行跑几十个长命令」的真实需求（本仓惯用并行度 3~6），
+    /// 同时给「模型陷入 `run_background` 循环」一个明确的边界。撞上限时**拒绝而不是
+    /// 淘汰**：手上本来就有 `wait_task` / `kill_task`，而内存没有对冲手段。
+    pub const MAX_ACTIVE_TASKS: usize = 32;
+
+    /// 当前运行中的任务数（`is_active()` 的条目）。
+    pub fn active_count(&self) -> usize {
+        let tasks = lock_ok(&self.tasks);
+        tasks
+            .values()
+            .filter(|t| lock_ok(&t.inner).is_active())
+            .count()
+    }
+
     /// 驱逐已无用处的任务记录，使注册表保持有界。**只驱逐终态任务**，运行中的绝不触碰。
     ///
     /// 两条独立规则（任一命中即删）：
@@ -611,7 +633,10 @@ impl TaskManager {
     /// 2. 总量兜底：终态任务总数超过 `MAX_TASKS` 时，按 `ended_at` 升序淘汰最旧的，
     ///    直到回到上限内。
     ///
-    /// 在 `create` 开头调用（而非后台定时器）：注册表只在创建时增长，
+    /// **运行中的一批由 [`Self::MAX_ACTIVE_TASKS`] 在创建处把住**（见
+    /// [`Self::try_create`]）：这里不淘汰它们，但也不允许它们无界增长。
+    ///
+    /// 在创建前调用（而非后台定时器）：注册表只在创建时增长，
     /// 「增长前先修剪」天然把驻留量钉在上限附近，无需额外常驻任务。
     fn retain_recent(&self) {
         let cutoff = now_ms() - TERMINAL_KEEP_MS;
@@ -645,14 +670,14 @@ impl TaskManager {
         }
     }
 
-    fn create(
+    /// 构造一条任务记录并登记（**不检查上限**）。调用方负责先修剪终态、再判上限。
+    fn new_record(
         &self,
         command: &str,
         timeout: u64,
         session_id: Option<String>,
         run_id: Option<String>,
     ) -> Arc<Task> {
-        self.retain_recent();
         let id = format!(
             "t{}-{:04}",
             now_ms(),
@@ -680,6 +705,48 @@ impl TaskManager {
         });
         lock_ok(&self.tasks).insert(task.id.clone(), task.clone());
         task
+    }
+
+    /// 生产入口：创建任务记录，**运行中的总数撞 [`Self::MAX_ACTIVE_TASKS`] 时拒绝**。
+    ///
+    /// 与 `create` 的分工：`create` 是 `#[cfg(test)]` 的裸构造（用例要造任意规模的注册表
+    /// 来验证淘汰规则）；生产的每一次创建都经由本函数——因此「能不能绕过上限」在
+    /// **编译期**就有答案：用 `create` 的新生产调用点会直接编译失败。
+    ///
+    /// 拒绝文案必须可执行：模型要能从里面读出「先等完或先杀，再起新的」，
+    /// 顺带给出当前在跑的任务清单，省一次查询。
+    fn try_create(
+        &self,
+        command: &str,
+        timeout: u64,
+        session_id: Option<String>,
+        run_id: Option<String>,
+    ) -> anyhow::Result<Arc<Task>> {
+        // 先修剪：让终态条目不会把「真实在跑几个」这条读数撑大。
+        self.retain_recent();
+        let active = self.active_count();
+        if active >= Self::MAX_ACTIVE_TASKS {
+            anyhow::bail!(
+                "已有 {active} 个后台任务在运行，达到上限 {}。先用 wait_task 等其中一些跑完，\
+                 或用 kill_task 终止不需要的，再启动新的任务。当前内存中的任务: {}",
+                Self::MAX_ACTIVE_TASKS,
+                self.summary()
+            );
+        }
+        Ok(self.new_record(command, timeout, session_id, run_id))
+    }
+
+    /// 裸构造（**测试专用**，不判上限；生产走 [`Self::try_create`]）。
+    #[cfg(test)]
+    fn create(
+        &self,
+        command: &str,
+        timeout: u64,
+        session_id: Option<String>,
+        run_id: Option<String>,
+    ) -> Arc<Task> {
+        self.retain_recent();
+        self.new_record(command, timeout, session_id, run_id)
     }
 
     async fn launch(

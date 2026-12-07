@@ -61,12 +61,17 @@ pub async fn run_background(
     }
 
     // 归属：从带外上下文取（不从 args 取，避免私有键污染工具参数）。
-    let task = tm.create(
+    // 走 `try_create` 而不是裸构造：运行中的后台任务有上限（`MAX_ACTIVE_TASKS`），
+    // 撞上限时**明确拒绝并给出可执行出路**，而不是继续堆内存。
+    let task = match tm.try_create(
         &a.command,
         a.timeout,
         ctx.session_id.clone(),
         ctx.run_id.clone(),
-    );
+    ) {
+        Ok(t) => t,
+        Err(e) => return ExecuteResponse::err(format!("{e}")),
+    };
     if let Err(e) = tm.launch(task.clone(), sh, cwd, a.env, a.input).await {
         // 启动失败：进程根本没起来，**不触发注入**（spec FR-007）。
         // 直接置终态而不走 `finish`：`finish` 会触发回调，而启动失败不是「任务跑完了」。
