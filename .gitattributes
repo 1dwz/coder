@@ -5,3 +5,12 @@
 # 上游字节算的，而 `assets.rs` 的「已解包」判据按**字节数**比对——检出时被换成 CRLF 会让
 # 两个读数同时漂移（校验值对不上、每次调用都重写一遍解包产物）。
 crates/app/resources/ahk-lsp/** text eol=lf
+# 随二进制分发的**内置正文**（`include_str!` 进 system）同样必须 LF。
+#
+# 为什么这是硬约束（2026-12 实测）：`prompt_builtin/Default.md` 在工作区被检出成 CRLF 时，
+# `include_str!` 的快照里就是 `\r\n`，而渲染链路的 `collapse_blank_runs` 只把 `\n` 当换行
+# ——于是同一个源码、同一份模板，在「CRLF 检出」与「LF 检出」两种机器上产出**不同的 system**，
+# 击穿 `prompt_render` 承诺的「逐字节稳定」（它是上游 KV cache 的前缀，抖动要付钱）。
+# 症状还很隐蔽：`agent` 的两条身份用例（断言 system 里逐字包含 `DEFAULT_ROLE`）在
+# autocrlf 检出下红、在 LF 检出下绿，看上去像代码缺陷。
+crates/app/src/prompt_builtin/*.md text eol=lf
