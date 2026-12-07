@@ -534,6 +534,27 @@ export type Health = {
   mcp?: { total: number; connected: number; failed: number; idle: number }
   plugins?: { total: number; connected: number; failed: number; idle: number }
   /**
+   * 日志落盘状态。
+   *
+   * `disk_ok: false` = 当前没有可写的日志文件（目录建不出来 / 文件被别的程序独占 /
+   * 目录只读 / 写失败后正在退避重试），此时日志只走 stdout，`<数据目录>/logs/coder.log`
+   * 不再增长——看门狗拉起的进程 stdout 无处可去，这段时间的日志会全丢。
+   *
+   * **不参与 `status`**：日志是辅助设施，落不了盘不代表进程不能服务，重启也修不好
+   * 一个被占用的文件。所以要判断「日志到底还在不在写」只能看这条读数。
+   */
+  logging?: {
+    disk_ok: boolean
+    /** 降级起点（毫秒时间戳）；从未降级时为 `null` */
+    degraded_since_ms: number | null
+    /** 累计失败写入次数（每条丢掉的日志都会计数） */
+    failed_writes: number
+    /** 累计成功重新拿到文件句柄的次数（含降级恢复与跨天轮转） */
+    reopens: number
+    /** 降级时每次重试开文件的间隔 */
+    retry_after_secs: number
+  }
+  /**
    * 常驻后台任务的存活读数（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听）。
    *
    * 为什么前端必须读它：后端已经把它算进 `degraded_because`（`resident_stalled`），

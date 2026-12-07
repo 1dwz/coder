@@ -586,6 +586,25 @@ async fn 日志落盘状态进读数但不改状态() {
         lg["disk_ok"].is_boolean(),
         "必须报出真实的 disk_ok 布尔值，不得缺失后接默认值: {lg}"
     );
+    // 与 `logging::disk_sink()` **逐字段同源**：这两条拦住「health 里写死默认值」的退化
+    // （写死 true / 0 在干净测试环境里本来就会通过，所以只能钉「同源」）。
+    // 语义判据（何时该是 false）由 `logging::tests` 的三条用例把守。
+    let live = crate::logging::disk_sink();
+    assert_eq!(
+        lg["disk_ok"].as_bool(),
+        Some(live.disk_ok),
+        "disk_ok 必须来自真实读数"
+    );
+    assert_eq!(
+        lg["failed_writes"].as_u64(),
+        Some(live.failed_writes),
+        "failed_writes 必须来自真实读数"
+    );
+    assert_eq!(
+        lg["reopens"].as_u64(),
+        Some(live.reopens),
+        "reopens 必须来自真实读数"
+    );
     assert_eq!(
         lg["retry_after_secs"].as_u64(),
         Some(crate::logging::REOPEN_AFTER_SECS),

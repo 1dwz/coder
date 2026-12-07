@@ -116,10 +116,91 @@ fn 日志目录建不出来时退回纯stdout而不是panic() {
     let blocker = base.join("blocker");
     fs::write(&blocker, "i am a file").unwrap();
 
+    sink_state::reset();
     assert!(
         RollingFiles::new(blocker.join("logs")).is_none(),
         "目录建不出来时必须返回 None 由调用方退回纯 stdout"
     );
+    // 同时必须**如实报出降级**：日志一条没落盘时读数还说 disk_ok=true 就是撒谎
+    // （2026-12 复核发现的缺陷：降级原先只由「写失败」驱动，这条路径漏了）。
+    let snap = disk_sink();
+    assert!(
+        !snap.disk_ok,
+        "目录建不出来 = 根本没在落盘，disk_ok 必须是 false（实际: {snap:?}）"
+    );
+    assert!(snap.degraded_since_ms.is_some());
+    sink_state::reset();
+}
+
+/// **日志文件打不开时读数必须如实报降级**。
+///
+/// 反例（修前，2026-12 复核）：降级只由 `Inner::write_at` 的写失败驱动。而
+/// `open_append` 在进程启动时就可能失败（文件被别的程序独占、目录只读、权限不足），
+/// 那时 `Inner.file` 是 `None`、`write_at` 走 `None => Ok(())`——**每条日志都静默丢弃**，
+/// 而 `/api/health` 仍报 `disk_ok=true / failed_writes=0`。读数是「日志还在写」的唯一证据，
+/// 它撒谎比没有更糟。
+///
+/// 反向对照：把 `new()` 里 `file.is_none()` 分支的 `mark_degraded` 删掉 → 本用例红。
+#[test]
+fn 日志文件打不开时读数必须如实报降级() {
+    sink_state::reset();
+    let d = dir("logging-cannot-open");
+    // 造一个「名字是 coder.log 的目录」：`OpenOptions::open` 必然失败。
+    fs::create_dir_all(d.join(CURRENT_LOG)).unwrap();
+
+    let w = RollingFiles::new(d.clone()).expect("目录本身可建，必须返回 Some 以便后续重试");
+    let snap = disk_sink();
+    assert!(
+        !snap.disk_ok,
+        "文件打不开 = 没在落盘，disk_ok 必须是 false（实际: {snap:?}）"
+    );
+    // 写入不会失败（降级是既成事实，不是每次写都报错），但内容确实不在文件里。
+    assert!(w.write_at("2026-12-08", b"dropped\n").is_ok());
+    assert!(
+        !d.join(CURRENT_LOG).is_file(),
+        "前置条件：coder.log 是目录，不可能有内容写进去"
+    );
+    sink_state::reset();
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// **跨天轮转成功也必须复位降级读数**（否则 `disk_ok` 会永久停在 false）。
+///
+/// 反例（修前，2026-12 复核）：`mark_reopened` 只在 `reopen()` 里调；降级跨过午夜、
+/// 靠 `rotate()` 换到新一天的文件而恢复时，读数一直说「还在降级」，直到下一次
+/// 「写失败 + 重开成功」——那可能再也不发生。
+///
+/// 反向对照：让 `rotate` 只清 `retry_at`（不回复位读数）→ 本用例第二段红。
+#[test]
+fn 跨天轮转成功也复位降级读数() {
+    sink_state::reset();
+    let d = dir("logging-rotate-heal");
+    let w = RollingFiles::new(d.clone()).expect("临时目录可写");
+    w.write_at("2026-12-08", b"day one\n").unwrap();
+
+    // 制造一次写失败 → 降级
+    {
+        let mut g = w.inner.lock().unwrap();
+        g.file = Some(File::open(d.join(CURRENT_LOG)).expect("只读打开"));
+    }
+    assert!(w.write_at("2026-12-08", b"will fail\n").is_err());
+    assert!(!disk_sink().disk_ok, "前置条件：已降级");
+
+    // 跨天：轮转会把旧文件改名、重新打开一份新的 → 恢复
+    w.write_at("2026-12-09", b"day two\n").unwrap();
+    let snap = disk_sink();
+    assert!(
+        snap.disk_ok,
+        "轮转成功意味着「现在有可写文件」，读数必须复位（实际: {snap:?}）"
+    );
+    assert!(
+        fs::read_to_string(d.join(CURRENT_LOG))
+            .unwrap_or_default()
+            .contains("day two"),
+        "恢复后必须真的写进新文件"
+    );
+    sink_state::reset();
+    let _ = fs::remove_dir_all(&d);
 }
 
 /// 回归护栏（2026-10-21 实测缺陷）：落盘的日志里**不得含 ANSI 颜色转义**。

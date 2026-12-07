@@ -592,9 +592,15 @@ impl RunSink {
 
     /// 排空内存待注入输入（轮边界调用）。返回按入队顺序的条目。
     ///
-    /// 排空是「真删除」：调用方负责把它们插入消息并落库，因此不会重复消费；
-    /// 若调用方在插入前崩溃，库中那些条目仍是 `consumed=0`（内存队列只是副本），
-    /// 重启后由内存队列重建兜底（见 `run_dispatch`）。
+    /// 排空是「真删除」：调用方负责把它们插入消息并落库，因此不会重复消费。
+    /// 若调用方在插入前崩溃，内存队列只是副本——重启后由 `run_dispatch` 用
+    /// [`Db::take_pending_run_inputs`] 从库里重建。
+    ///
+    /// **重放的判据是 `message_id IS NULL`，不是 `consumed=0`**：`consumed` 在取件时就置位，
+    /// 真正表示「这条输入已经变成一条消息」的是回填的 `message_id`。两者原先由两步分别写，
+    /// 崩溃窗口里会留下 `consumed=1 且 message_id IS NULL` 的行，而那一刻的清理逻辑把它当
+    /// 「已消费」删掉了——用户插的话静默消失。现在回填只在
+    /// [`Db::insert_message_confirming_input`] 的同一事务里发生，这条形态只剩「还没插入」。
     pub fn take_inputs(&self) -> Vec<PendingInput> {
         std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
     }

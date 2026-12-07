@@ -307,8 +307,9 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             // 为何必须有：写文件失败时实现会降级为「只进 stdout」，而看门狗拉起的进程
             // stdout 无处可去——降级期间**所有日志都丢**，恰好是事故窗口最需要它的时刻。
             // 没有这个分区，「日志里查不到原因」与「事故没日志」无法区分。
-            // `disk_ok=false` 表示正在降级：`degraded_since_ms` 是起点，
-            // `reopens` 单调证明自愈真的发生过（实现每 `retry_after_secs` 重试一次开文件）。
+            // `disk_ok=false` 表示当前没有可写的日志文件：`degraded_since_ms` 是起点，
+            // `reopens` 单调增长、证明恢复真的发生过（实现每 `retry_after_secs` 重试一次开文件，
+            // 跨天轮转成功也会让它增长）。
             // **不影响 `status`**：日志丢了进程仍然可用，重启也修不好一个被占用的文件。
             "disk_ok": log_disk.disk_ok,
             "degraded_since_ms": log_disk.degraded_since_ms,

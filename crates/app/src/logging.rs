@@ -60,7 +60,7 @@ mod sink_state {
     static DEGRADED_SINCE_MS: AtomicU64 = AtomicU64::new(0);
     /// 累计写失败次数（单调）。
     static FAILED_WRITES: AtomicU64 = AtomicU64::new(0);
-    /// 累计成功重开次数（单调）——证明自愈真的发生过。
+    /// 累计成功重新拿到文件句柄的次数（包括跨天轮转与降级后的重开）。
     static REOPENS: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn mark_degraded(at_ms: u64) {
@@ -74,7 +74,7 @@ mod sink_state {
         FAILED_WRITES.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn mark_reopened() {
+    pub(super) fn mark_file_ok() {
         DEGRADED_SINCE_MS.store(0, Ordering::Relaxed);
         REOPENS.fetch_add(1, Ordering::Relaxed);
     }
@@ -107,7 +107,7 @@ pub struct DiskSink {
     pub degraded_since_ms: Option<u64>,
     /// 累计写失败次数。
     pub failed_writes: u64,
-    /// 累计成功重开次数。
+    /// 累计成功重新拿到文件句柄的次数（含跨天轮转与降级后的重开）——自愈发生过的证据。
     pub reopens: u64,
 }
 
@@ -219,8 +219,7 @@ impl Inner {
         match open_append(&cur) {
             Some(f) => {
                 self.file = Some(f);
-                self.retry_at = None;
-                sink_state::mark_reopened();
+                self.on_file_ok();
             }
             // 还是打不开：把重试推迟一个窗口，别让紧接着的每条日志都打一次盘。
             None => {
@@ -247,10 +246,20 @@ impl Inner {
         }
         self.date = today.to_string();
         self.file = open_append(&cur);
-        // 轮转成功即意味着文件可用：清掉重试计划，别让下一条日志再走一次「到点重开」。
+        // 轮转成功与重开成功是同一条事实（「现在有可写的文件」），共用一份收尾：
+        // 修前这里只清 `retry_at`，降级跨过午夜、靠轮转恢复时 `disk_ok` 会永久停在 false。
         if self.file.is_some() {
-            self.retry_at = None;
+            self.on_file_ok();
         }
+    }
+
+    /// 拿到可写文件句柄后的统一收尾：清掉重试计划并把降级读数复位。
+    ///
+    /// [`Self::reopen`] 与 [`Self::rotate`] 都必须走它——两处各写一遍就会出现
+    /// 「换了一种恢复方式，读数却没跟着恢复」这类静默不一致。
+    fn on_file_ok(&mut self) {
+        self.retry_at = None;
+        sink_state::mark_file_ok();
     }
 }
 
@@ -269,7 +278,13 @@ pub struct RollingFiles {
 impl RollingFiles {
     /// 准备写日志；目录建不出来或文件开不出来时返回 `None`（调用方退回纯 stdout）。
     pub fn new(dir: PathBuf) -> Option<Self> {
-        fs::create_dir_all(&dir).ok()?;
+        if let Err(e) = fs::create_dir_all(&dir) {
+            // 「目录建不出来」= 根本没在落盘：必须置降级读数，否则 `/api/health`
+            // 会报 `disk_ok=true` 而实际上一条日志也没写（2026-12 复核发现的读数撒谎）。
+            sink_state::mark_degraded(now_ms());
+            tracing::warn!(dir = %dir.display(), "日志目录不可创建，已降级为仅 stdout: {e}");
+            return None;
+        };
         let cur = dir.join(CURRENT_LOG);
         let today = today();
         // 上一次进程运行留下的 `coder.log`：若属于更早的一天，先归到那一天。
@@ -280,6 +295,11 @@ impl RollingFiles {
             }
         }
         let file = open_append(&cur);
+        if file.is_none() {
+            // 目录在、文件打不开（被独占 / 只读 / 权限不足）：同样是「没在落盘」。
+            sink_state::mark_degraded(now_ms());
+            tracing::warn!(path = %cur.display(), "日志文件打不开，已降级为仅 stdout");
+        }
         Some(Self {
             inner: Mutex::new(Inner {
                 dir,

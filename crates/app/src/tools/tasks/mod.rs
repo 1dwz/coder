@@ -618,12 +618,11 @@ impl TaskManager {
     pub const MAX_ACTIVE_TASKS: usize = 32;
 
     /// 当前运行中的任务数（`is_active()` 的条目）。
+    ///
+    /// **唯一实现是 [`Self::stats`]**：新增一份同样的 filter 会出现「两处判据各自演进」
+    /// （日后给一处加过滤，上限判据就与读数分叉）。健康读数的 `tasks.running` 也走它。
     pub fn active_count(&self) -> usize {
-        let tasks = lock_ok(&self.tasks);
-        tasks
-            .values()
-            .filter(|t| lock_ok(&t.inner).is_active())
-            .count()
+        self.stats().1
     }
 
     /// 驱逐已无用处的任务记录，使注册表保持有界。**只驱逐终态任务**，运行中的绝不触碰。

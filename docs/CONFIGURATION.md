@@ -972,6 +972,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 | **`llm.last_call` / `llm.age_secs`** | 最近一次**已结束**的 LLM 调用：`{at_unix_ms, ok, mode, model, attempts, error}`；`null` = 本次进程还没调用过（界面显示 `—`，不得显示成成功或失败）。`mode` 取 `chat`（非流式整次）或 `stream_setup`（**仅**流式建立阶段——正文失败发生在返回通道里，建立成功不等于整轮成功，所以界面写「已连通」）。`attempts` 是**实际发出的请求数**，重试过几次一眼可见。**这条读数不参与 `status` 判定**：它是历史事实，只会被下一次成功盖掉，接进降级判据会让页面在上游早已恢复之后仍长期报红。护栏：`health::tests::最近一次LLM调用进读数但不影响status`。为什么不做主动探测：实测上游 chat 连续报错时 `GET /v1/models` 仍返回 200，探测等于把红说成绿 |
 | **`frontend_build`** | 后端**编译期**的构建标识（`build.rs` 写入的 `CODER_BUILD`）。前端把它与页面里的 `__BUILD__` 比对：不一致 = 页面跑的是旧 bundle，于是**自动装载新版本**（判据实现在 `frontend/src/app/autoReload.ts`）。判据只比提交号（丢 `+dirty`），`dev` / 缺字段一律不触发；有未发送草稿、页面不可见、同一构建已自动刷过一次时不刷（退回顶部那颗按钮） |
 | `db.main_bytes` / `.wal_bytes` / `.wal_dominant` | 物理占用；回收会让它回落，所以容量趋势要看上面两个逻辑读数 |
+| **`logging`** | 日志落盘状态：`{disk_ok, degraded_since_ms, failed_writes, reopens, retry_after_secs}`。`disk_ok: false` = 当前**没有可写的日志文件**（目录建不出来 / 文件被别的程序独占 / 目录只读 / 写失败后正在退避重试），此时日志只剩 stdout——**看门狗拉起的进程 stdout 无处可去，降级期间日志会全丢**。没有这条读数，「日志里查不到原因」与「事故根本没留下日志」就无法区分。<br>`reopens` 单调增长，是自愈真的发生过的证据（实现每 `retry_after_secs` 重开一次，跨天轮转成功同样计一次）。**不参与 `status`**：日志丢了进程仍然可用，重启也修不好一个被占用的文件 |
 | **`catalog`** | models.dev 模型目录缓存（设置页自动填充的上游事实源）：`{ok, updated_at, age_secs, models, raw_total}`。`ok:false` = 还没有可用目录（首次拉取未完成），此时 `updated_at`/`age_secs` 为 `null`。**不参与 `status` 判定**：它只是一份可选的便利数据，拉不到时用户手填一样能配好模型，接进降级判据会让离线环境永远报红 |
 | **`pake`** / **`notify`** | **已移除**（2026-12 整份删除桌面通知与桌面壳联动子系统）：两者都不参与 `status` 判定，删后没有降级码变化 |
 
