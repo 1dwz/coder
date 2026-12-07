@@ -1253,7 +1253,7 @@ async fn 工作区技能进入下发集合与首轮上下文() {
 
     // ② 能力清单现在进 system 的 `<capabilities>` 段（不再发首轮 user 消息）：
     //    它们决定「这段话该不该先加载某个能力」，每轮都要参与判断。
-    let (system, _context) = build_system_prompt(&cwd, &state, None, None, &[]).await;
+    let (system, _context, _sections) = build_system_prompt(&cwd, &state, None, None, &[]).await;
     assert!(
         system.contains("proj-only"),
         "技能清单必须进 <capabilities> 段列出工作区技能: {system}"

@@ -38,10 +38,13 @@ pub const DEFAULT_ROLE: &str = concat!(
 /// 模型仍然需要知道规则和记忆怎么写。
 pub const MECHANISM: &str = include_str!("prompt_builtin/mechanism.md");
 
-/// system 编排模板（minijinja 语法）。
+/// system 编排的**分段定义**与由它拼出的模板（minijinja 语法）。
 ///
-/// 每个 `{{ … }}` 都是一个**独立变量**，取值见 [`crate::prompt_render::SystemVars`]。
-/// 空变量渲染成空串；整份结果去首尾空白。
+/// 为什么是「段数组 + 拼出来的模板」而不是一整份字符串（2026-12，为 `/api/prompt` 的体积读数）：
+/// 预览端点要报出「这一轮各段各占多少」。统计**不能**在渲染结果上重新切标签——那是第二套
+/// 解析，两边口径迟早分叉；也**不能**在 Rust 里再拼一遍字符串——那是第二份模板。
+/// 这里由同一个宏同时产出 [`SYSTEM_PARTS`]（段序 + 片段）与 [`SYSTEM_TEMPLATE`]
+/// （把片段按序拼起来），**加一段内容仍然只改一处**。
 ///
 /// # 五个标签
 ///
@@ -70,28 +73,34 @@ pub const MECHANISM: &str = include_str!("prompt_builtin/mechanism.md");
 ///
 /// **文件触发的技能正文不在 system 里**：`SKILL.md` 的 `globs` 命中时，宿主补的是一条
 /// `use_skill` 工具调用对（见 `agent::skill_inject`）——技能只有「被加载」一种形态。
-pub const SYSTEM_TEMPLATE: &str = r#"<role source="{{ role_source }}">
-{{ role }}
-</role>
+///
+/// # 段边界是判据的一部分
+///
+/// 每段都把自己与下一段之间的空行**带在段尾**（`role` 段尾是三个换行，其余段尾各两个）。
+/// 这样「逐段渲染再拼接」与「整份渲染」是同一份字节，各段字符数相加才等于 system 的长度
+/// ——`routes::tests` 的那条护栏就靠这个等式。
+macro_rules! system_parts {
+    ($($name:literal => $text:literal),* $(,)?) => {
+        /// 各段在 system 里的**顺序与片段**：`(段名, 该段的模板片段)`。
+        pub const SYSTEM_PARTS: &[(&str, &str)] = &[$(($name, $text)),*];
 
+        /// system 编排模板：把 [`SYSTEM_PARTS`] 的片段按序拼起来。
+        ///
+        /// 生产路径走 [`SYSTEM_PARTS`]（逐段渲染，为了拿到各段体积）；这一份是**同一批
+        /// 字面量的另一种拼法**，留给「整份渲染 vs 逐段渲染」的对拍与人工核对模板全文
+        /// （`prompt_render::tests::逐段渲染与整份渲染逐字节相同`）。
+        #[allow(dead_code)]
+        pub const SYSTEM_TEMPLATE: &str = concat!($($text),*);
+    };
+}
 
-<rules scope="always" agents="AGENTS.md">
-{{ rules }}
-
-{{ mechanism }}
-</rules>
-
-<memory scope="index" path="{{ memory_root }}">
-{{ memory }}
-</memory>
-
-<capabilities>
-{{ capabilities }}
-</capabilities>
-
-<env cwd="{{ cwd }}" os="{{ os }}" arch="{{ arch }}" shell="{{ shell }}" model="{{ model_name }}" vision="{{ vision }}">
-{{ env }}
-</env>"#;
+system_parts! {
+    "role" => "<role source=\"{{ role_source }}\">\n{{ role }}\n</role>\n\n\n",
+    "rules" => "<rules scope=\"always\" agents=\"AGENTS.md\">\n{{ rules }}\n\n{{ mechanism }}\n</rules>\n\n",
+    "memory" => "<memory scope=\"index\" path=\"{{ memory_root }}\">\n{{ memory }}\n</memory>\n\n",
+    "capabilities" => "<capabilities>\n{{ capabilities }}\n</capabilities>\n\n",
+    "env" => "<env cwd=\"{{ cwd }}\" os=\"{{ os }}\" arch=\"{{ arch }}\" shell=\"{{ shell }}\" model=\"{{ model_name }}\" vision=\"{{ vision }}\">\n{{ env }}\n</env>",
+}
 
 #[cfg(test)]
 mod tests;

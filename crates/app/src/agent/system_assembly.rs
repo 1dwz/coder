@@ -10,10 +10,10 @@
 
 use super::*;
 
-/// 内置 system 模板（编译期内嵌）：把角色 / 规则 / 记忆 / 文档索引 / 能力清单 / 环境编排成 system。
-const SYSTEM_TEMPLATE: &str = crate::prompt_builtin::SYSTEM_TEMPLATE;
-
-/// 组装系统提示词与首轮上下文，返回 `(system, context)`。
+/// 组装系统提示词与首轮上下文，返回 `(system, context, sections)`。
+///
+/// - `sections`：各段体积读数（`/api/prompt` 用）。它是**同一次渲染**的副产物，
+///   不是在 system 字符串上重新切标签得来的——两边各算一次迟早会对不上。
 ///
 /// - `system`：主 agent 的 system 全文。各变量由 [`render_system`] 装配；
 ///   角色取自会话绑定 / 全局默认的 `Agents/<id>.md`（**只换角色**，其余变量照常注入），
@@ -30,14 +30,14 @@ pub async fn build_system_prompt(
     session: Option<&str>,
     model_identity: Option<&crate::settings::ModelIdentity>,
     touched: &[String],
-) -> (String, String) {
+) -> (String, String, Vec<crate::prompt_render::SectionStat>) {
     let ov = crate::identity::load(&state.db, cwd, session);
     let role_source = crate::identity::role_source(&state.db, session);
     let role = ov
         .role
         .as_deref()
         .unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
-    let system = render_system(
+    let (system, sections) = render_system(
         cwd,
         RoleInput {
             body: role,
@@ -51,7 +51,7 @@ pub async fn build_system_prompt(
     )
     .await;
     let context = build_initial_context(cwd).await;
-    (system, context)
+    (system, context, sections)
 }
 
 /// 把各变量渲染成 system 全文；`append` 渲染后追加在**最后**。
@@ -77,7 +77,7 @@ pub(super) async fn render_system(
     touched: &[String],
     state: &AppState,
     session: Option<&str>,
-) -> String {
+) -> (String, Vec<crate::prompt_render::SectionStat>) {
     let role_src = role_input.body;
     let facts = crate::prompt_render::env_facts(cwd, model_identity);
     let env = crate::prompt_render::env_text(cwd, model_identity);
@@ -109,11 +109,17 @@ pub(super) async fn render_system(
         model_name: &facts.model_name,
         vision: facts.vision_attr(),
     };
-    let mut out = crate::prompt_render::render(SYSTEM_TEMPLATE, &vars);
+    let (mut out, mut sections) = crate::prompt_render::render_with_sections(&vars);
     if let Some(extra) = append {
         // 追加段同样是模板片段：与角色文件同一契约。
         let extra = crate::prompt_render::render_fragment(extra, &vars);
         if !extra.is_empty() {
+            // 追加段是**独立一段**，连它与 system 之间那两个换行一起记账，
+            // 否则「各段之和 = system 长度」这条等式会在有追加段时静默差 2。
+            sections.push(crate::prompt_render::SectionStat {
+                name: "append",
+                chars: 2 + extra.chars().count(),
+            });
             out = if out.is_empty() {
                 extra
             } else {
@@ -121,7 +127,7 @@ pub(super) async fn render_system(
             };
         }
     }
-    out
+    (out, sections)
 }
 
 /// 组装 `<capabilities>` 段（技能 / lazy MCP / 命令三份清单）。
@@ -242,6 +248,7 @@ pub async fn build_system_text(
         session,
     )
     .await
+    .0
 }
 
 /// 本会话内「上下文里的文件」（相对工作区、正斜杠），供规则 `globs` 判定。

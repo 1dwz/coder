@@ -778,6 +778,60 @@ fn 盘根判定与相对路径() {
 /// 指令预览端点必须**同源地**写出模型事实：它直接调 `build_system_prompt*`，事实按
 /// `kind` / `session_id` 解析——主对话取该会话生效的模型。
 ///
+/// `/api/prompt` 必须报出**各段体积**，且各段之和等于 `system` 的字符数。
+///
+/// 守的失败模式：这条读数是「这一轮比上一轮贵了多少」的唯一依据。它若由「拿到 system
+/// 字符串后再切标签」得来，模板一改两边就分叉，而读数字段照样是几个合理的数字——
+/// 没有任何断言会红，人看到的是错的账。
+///
+/// 反向对照（已实测）：把 `prompt_render::render_with_sections` 的 `bounds` 从「段尾偏移」
+/// 改成「段首偏移」，求和大半归零 → 本用例红并点出两个数字。
+#[tokio::test]
+async fn 指令预览报出各段体积且之和等于全文() {
+    let (state, dir) = crate::test_support::state("prompt-sections");
+    let cwd = dir.to_string_lossy().to_string();
+    let app = super::router().with_state(state.clone());
+    let qs = urlencoding(&cwd);
+
+    let (status, v) = get_json(app, format!("/api/prompt?cwd={qs}")).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let system = v["system"].as_str().unwrap_or_default();
+    let sections = v["sections"]
+        .as_array()
+        .expect("响应里必须有 sections 数组——体积读数没有别的出口");
+    assert!(!sections.is_empty(), "sections 不能是空数组");
+
+    let names: Vec<&str> = sections.iter().filter_map(|s| s["name"].as_str()).collect();
+    for want in ["role", "rules", "memory", "capabilities", "env"] {
+        assert!(
+            names.contains(&want),
+            "sections 缺 {want} 段（段名必须与 SYSTEM_PARTS 同源）：{names:?}"
+        );
+    }
+    let sum: u64 = sections
+        .iter()
+        .map(|s| s["chars"].as_u64().unwrap_or(0))
+        .sum();
+    assert_eq!(
+        sum as usize,
+        system.chars().count(),
+        "各段之和 {sum} ≠ system 的字符数 {}（sections={sections:?}）",
+        system.chars().count()
+    );
+    // `role` / `rules` / `env` 三段恒非空：它们读到 0 只能是「统计漏了这一段」。
+    for name in ["role", "rules", "env"] {
+        let c = sections
+            .iter()
+            .find(|s| s["name"] == name)
+            .and_then(|s| s["chars"].as_u64())
+            .unwrap_or(0);
+        assert!(
+            c > 0,
+            "{name} 段的字符数是 0——这一段恒非空，读 0 说明统计漏了它"
+        );
+    }
+}
+
 /// 为什么走真路由：`prompt_preview` 里少传一次事实，函数级用例全绿，而设置页的预览里就是没有
 /// 那两行（本项目栽过「登记了却没有渲染分支」的同类跟头）。反向对照：把 `prompt_preview` 的
 /// `model_identity.as_ref()` 换成 `None` → 本用例红。

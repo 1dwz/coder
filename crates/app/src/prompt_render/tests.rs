@@ -4,6 +4,55 @@ fn vars<'a>(role: &'a str, rules: &'a str, memory: &'a str, env: &'a str) -> Sys
     SystemVars::with_builtins(role, rules, memory, env)
 }
 
+/// 逐段渲染 + 拼接必须与整份渲染**逐字节相同**，且各段字符数之和等于 system 的字符数。
+///
+/// 守的失败模式：`/api/prompt` 的体积读数走「逐段渲染」那条路，而真实运行走整份渲染。
+/// 两条路一旦分叉，用户看到的读数对应的就不是那一轮的 system——**而这种错不会有任何症状**，
+/// 读数照样是几个合理的数字。
+///
+/// 把哪一处改坏会红：
+/// * 让 `collapse_measured` 对 `\n` 的阈值从 2 改成 3 → 两边的空行压缩不一致 → 逐字节对拍红；
+/// * 让 `SYSTEM_PARTS` 里某段末尾少一个换行 → 拼接后的模板与 `SYSTEM_TEMPLATE` 不同 → 红；
+/// * 统计时不把段尾空行计入（`bounds` 取成段首）→ 求和由「等于」变成「小于」→ 红。
+#[test]
+fn 逐段渲染与整份渲染逐字节相同且各段之和等于全长() {
+    let v = vars("角色X", "规则Y\n\n更多规则", "记忆Z", "环境W");
+    let whole = render(crate::prompt_builtin::SYSTEM_TEMPLATE, &v);
+    let (parts, stats) = render_with_sections(&v);
+    assert_eq!(
+        whole, parts,
+        "逐段渲染与整份渲染结果不同：\nwhole={whole:?}\nparts={parts:?}"
+    );
+    assert_eq!(
+        stats.iter().map(|s| s.chars).sum::<usize>(),
+        parts.chars().count(),
+        "各段字符数之和 {stats:?} 不等于 system 的字符数 {}",
+        parts.chars().count()
+    );
+    // 段名与段序必须与模板定义同源：多一段 / 少一段都说明统计与模板没走同一份数据。
+    let names: Vec<&str> = crate::prompt_builtin::SYSTEM_PARTS
+        .iter()
+        .map(|(n, _)| *n)
+        .collect();
+    let got: Vec<&str> = stats.iter().map(|s| s.name).collect();
+    assert_eq!(got, names, "分段读数与 SYSTEM_PARTS 的段序不一致");
+}
+
+/// 变量全空时也必须成立：全空会把模板里的空行压掉，恰恰是最容易让求和差几个字符的形态。
+///
+/// 反向对照：把 `collapse_measured` 里 `idx < head` 的处理去掉（首部空白也计入某段），
+/// 本用例即红——那时各段之和会比 system 长出被 trim 掉的那几个换行。
+#[test]
+fn 变量全空时各段之和仍等于全长() {
+    let (out, stats) = render_with_sections(&vars("", "", "", ""));
+    assert_eq!(
+        stats.iter().map(|s| s.chars).sum::<usize>(),
+        out.chars().count(),
+        "全空时求和与全长不一致（读数为 {stats:?}，全长 {}）",
+        out.chars().count()
+    );
+}
+
 /// 各变量按模板位置落位，且模板里不留任何字面标记。
 ///
 /// 位置本身是契约：行为契约必须紧跟角色（角色被项目文件替换掉时，契约紧接着成为

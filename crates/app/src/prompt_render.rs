@@ -224,6 +224,29 @@ pub fn env_facts(cwd: &str, model: Option<&crate::settings::ModelIdentity>) -> E
     }
 }
 
+/// 模板变量集合（**唯一一处**）：`render_vars` 与逐段渲染共用。
+///
+/// 为什么要抽出来（2026-12）：`/api/prompt` 要按段报体积，于是多了一条「逐段渲染再拼接」
+/// 的路径。两条路径若各写一份 `context!`，加一个变量时漏改一侧的表现是「那一段静默变空」。
+fn template_context(vars: &SystemVars) -> minijinja::Value {
+    minijinja::context! {
+        role => vars.role,
+        role_source => vars.role_source,
+        rules => vars.rules,
+        mechanism => vars.mechanism,
+        memory => vars.memory,
+        memory_root => vars.memory_root,
+        capabilities => vars.capabilities,
+        env => vars.env,
+        cwd => vars.cwd,
+        os => vars.os,
+        arch => vars.arch,
+        shell => vars.shell,
+        model_name => vars.model_name,
+        vision => vars.vision,
+    }
+}
+
 /// 把变量按模板渲染成字符串；**渲染与去空行只此一处**。
 ///
 /// [`render`] 与 [`render_fragment`] 的差别只在「失败怎么办」（整份退回固定拼接 vs
@@ -236,22 +259,7 @@ fn render_vars(template: &str, vars: &SystemVars) -> Result<String, String> {
     let out = env
         .template_from_str(template)
         .map_err(|e| e.to_string())?
-        .render(minijinja::context! {
-            role => vars.role,
-            role_source => vars.role_source,
-            rules => vars.rules,
-            mechanism => vars.mechanism,
-            memory => vars.memory,
-            memory_root => vars.memory_root,
-            capabilities => vars.capabilities,
-            env => vars.env,
-            cwd => vars.cwd,
-            os => vars.os,
-            arch => vars.arch,
-            shell => vars.shell,
-            model_name => vars.model_name,
-            vision => vars.vision,
-        })
+        .render(template_context(vars))
         .map_err(|e| e.to_string())?;
     Ok(collapse_blank_runs(&out))
 }
@@ -306,9 +314,13 @@ fn one_line(s: &str) -> String {
 
 /// 按模板渲染 system 全文。
 ///
+/// 生产路径已改走 [`render_with_sections`]（它要各段体积）；本函数保留为「任意模板」
+/// 的整份入口，供片段与模板的对拍、以及未来传自定义模板的调用方使用。
+///
 /// 渲染失败**不返回空串**——空 system 会让模型完全失去约束，而这是最难发现的一种故障。
 /// 失败时退回「角色 + 规则 + 记忆 + 环境」的固定拼接并 `error!` 告警：顺序与内置模板一致，
 /// 作者的自定义编排丢了但内容没丢。
+#[allow(dead_code)]
 pub fn render(template: &str, vars: &SystemVars) -> String {
     match render_vars(template, vars) {
         Ok(out) => out,
@@ -319,15 +331,102 @@ pub fn render(template: &str, vars: &SystemVars) -> String {
     }
 }
 
+/// `GET /api/prompt` 的体积读数：某一段在最终 system 里实际占用的字符数。
+///
+/// **口径是字符而不是字节**：中文段的字节数是字符数的三倍，「贵不贵」看的是 token
+/// 近似值，与字符数同量级；报字节数会让「规则段 27.8k」这种读数看上去比实际大得多。
+/// 各段之和恒等于 `system.chars().count()`（护栏在 `routes::tests`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SectionStat {
+    /// 段名——与 [`crate::prompt_builtin::SYSTEM_PARTS`] 的段名同源，不另起一套叫法。
+    pub name: &'static str,
+    /// 该段在最终 system 里保留的字符数（去空行之后的真实值）。
+    pub chars: usize,
+}
+
+/// 逐段渲染出 system，并给出**每段实际占用的字符数**。
+///
+/// 与 [`render`] 用同一份模板数据（[`crate::prompt_builtin::SYSTEM_PARTS`]）、同一个变量集合
+/// （`template_context`）、同一个去空行实现（`collapse_measured`）；差别只是「按段切一遍，
+/// 好知道谁的体积是多少」。**逐段渲染再拼接与整份渲染逐字节相同**，`prompt_render::tests`
+/// 有一条对拍守着这件事。
+///
+/// 失败处理与 [`render`] 一致：退回固定拼接并 `error!`。此时没有分段读数可报，
+/// 用一个单段 `skeleton` 顶替——**不许返回空读数组**（前端会把它读成「各段都是 0」，
+/// 而真实原因是模板坏了，那是两件完全不同的事）。
+pub fn render_with_sections(vars: &SystemVars) -> (String, Vec<SectionStat>) {
+    let mut env = Environment::new();
+    env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
+    // **必须保留段尾换行**：段模板以「本段与下一段之间的空行」结尾，而 minijinja 默认会吃掉
+    // 模板末尾的一个换行（Jinja2 的 `keep_trailing_newline=False`）。不打开它，逐段拼接出来的
+    // system 每个段边界都会少一个换行——功能上无害，但 system 就与整份渲染不是同一份字节，
+    // 于是「各段之和 = 全长」这条等式和「两种渲染一致」这条对拍都会红（实测踩到）。
+    env.set_keep_trailing_newline(true);
+    let ctx = template_context(vars);
+    let mut raw = String::new();
+    let mut ends: Vec<(&'static str, usize)> = Vec::new();
+    for (name, frag) in crate::prompt_builtin::SYSTEM_PARTS {
+        match env
+            .template_from_str(frag)
+            .and_then(|t| t.render(ctx.clone()))
+        {
+            Ok(piece) => {
+                raw.push_str(&piece);
+                ends.push((name, raw.len()));
+            }
+            Err(e) => {
+                tracing::error!("system 模板渲染失败，退回固定拼接: {e}");
+                let text = fallback_join(vars);
+                let chars = text.chars().count();
+                return (
+                    text,
+                    vec![SectionStat {
+                        name: "skeleton",
+                        chars,
+                    }],
+                );
+            }
+        }
+    }
+    let marks: Vec<usize> = ends.iter().map(|(_, end)| *end).collect();
+    let (out, counts) = collapse_measured(&raw, &marks);
+    let stats = ends
+        .iter()
+        .zip(counts)
+        .map(|((name, _), chars)| SectionStat { name, chars })
+        .collect();
+    (out, stats)
+}
+
 /// 去首尾空白，并把**连续空行压成一个**（三个及以上 `\n` → 两个）。
 ///
 /// 为什么必需：模板里变量之间各有一个空行，某个变量为空时就会留下 `\n\n\n\n`
 /// ——提示词里一连串空行既浪费 token，也会让模型以为那里本该有内容（刚被删掉）。
 /// 只压「三个以上」，保留正常的段间空行。
 fn collapse_blank_runs(s: &str) -> String {
+    collapse_measured(s, &[]).0
+}
+
+/// [`collapse_blank_runs`] 的实现，**同时**按 `bounds` 统计各段保留的字符数。
+///
+/// `bounds[i]` = 第 i 段在 `s` 里结束的**字节**偏移（严格递增）。返回的计数与 `bounds` 等长。
+///
+/// 为什么一次遍历同时产出文本与计数：分开两遍就是第二份实现，而这条统计的全部意义是
+/// 「各段之和等于 system 长度」——两份实现一旦对不上，等式先红，然后没人知道该信哪一边。
+fn collapse_measured(s: &str, bounds: &[usize]) -> (String, Vec<usize>) {
+    let head = s.len() - s.trim_start().len();
+    let kept_end = head + s.trim_start().trim_end().len();
     let mut out = String::with_capacity(s.len());
+    let mut counts = vec![0usize; bounds.len()];
     let mut newlines = 0usize;
-    for ch in s.trim().chars() {
+    let mut seg = 0usize;
+    for (idx, ch) in s.char_indices() {
+        while seg < bounds.len() && idx >= bounds[seg] {
+            seg += 1;
+        }
+        if idx < head || idx >= kept_end {
+            continue;
+        }
         if ch == '\n' {
             newlines += 1;
             if newlines > 2 {
@@ -337,8 +436,11 @@ fn collapse_blank_runs(s: &str) -> String {
             newlines = 0;
         }
         out.push(ch);
+        if let Some(c) = counts.get_mut(seg) {
+            *c += 1;
+        }
     }
-    out
+    (out, counts)
 }
 
 /// 模板不可用时的兜底拼接：**带同一套 XML 标签**，顺序与

@@ -305,7 +305,7 @@ async fn rebuild_visible(
     // 摘要请求的前缀必须与真实对话一致：规则 `globs` 档的命中依据同样取会话的读写历史，
     // 否则摘要回放的 system 会比真实请求少几段正文，前缀缓存与语义都对不上。
     let touched = super::touched_paths(state, session_id, cwd);
-    let (system_text, _context_text) = build_system_prompt(
+    let (system_text, _context_text, _sections) = build_system_prompt(
         cwd,
         state,
         Some(session_id),

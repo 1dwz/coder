@@ -62,7 +62,7 @@ pub(super) async fn main_prompt(
         },
     );
     let model_identity = resolution.model.as_ref().map(|m| m.identity());
-    let (system, context) = crate::agent::build_system_prompt(
+    let (system, context, sections) = crate::agent::build_system_prompt(
         &cwd,
         &state,
         (!session_id.is_empty()).then_some(session_id),
@@ -77,6 +77,10 @@ pub(super) async fn main_prompt(
     Json(serde_json::json!({
         "system": system,
         "context": context,
+        // 各段体积（字符数）：他直接取自**同一次渲染**，不是在 `system` 字符串上重新
+        // 切标签——两套口径迟早对不上，而这条读数存在的意义就是「这一轮比上一轮贵了没有」。
+        // 各段之和恒等于 `system` 的字符数（门禁在 `routes::tests`）。
+        "sections": sections,
         "role_source": role_source,
         // 生效模型来自哪一层（`session_override` / `default` / `first_available`）；
         // `null` = 当前没有任何可用模型（mock 模式）。

@@ -152,7 +152,7 @@ async fn run_exec_inner(
     // 技能注入共用它。首次在 system 装配时算一次，之后**每个轮边界重新取库重算**
     // （判据见 `ContextHits`：拿旧切片重算等于永远判「没变」）。
     let mut hits = ContextHits::compute(state, &cwd, session_id);
-    let (system_text, context_text) = build_system_prompt(
+    let (system_text, context_text, _sections) = build_system_prompt(
         &cwd,
         state,
         Some(session_id),
