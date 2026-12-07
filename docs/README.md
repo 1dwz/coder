@@ -31,6 +31,8 @@
   `CONFIGURATION.md` §3 + [`DESIGN-hooks.md`](./DESIGN-hooks.md)
 - 想把文档里的 Markdown 表格转成 CSV → [`USAGE-mdtable.md`](./USAGE-mdtable.md)（`cargo build -p mdtable` 产出 `mdtable.exe`）
 - 想知道**模型改完 `.ahk` 为什么会自动报语法错误** → [`DESIGN-ahk-lsp.md`](./DESIGN-ahk-lsp.md)
+- 想知道**这一轮审计发现了什么、接下来按什么顺序改、每步怎么验** →
+  [`PLAN-2026-12-architecture-quality-audit.md`](./PLAN-2026-12-architecture-quality-audit.md)（**待执行计划**，不是现状描述）
 - 想看某块**为什么这么设计** → 下表里对应那篇 `DESIGN-*.md`
 - 想看**同类项目（cline / Cherry Studio / LibreChat / LobeHub 等）的前端怎么做** →
   [`research/peer-frontends.md`](./research/peer-frontends.md)（**外部调研存档**，不是本仓现状）
@@ -67,6 +69,8 @@
 - `DESIGN-<主题>.md`：设计记录。新写的设计文档必须带 `DESIGN-` 前缀，并在上表登记一行。
 - `REFERENCE-<主题>.md`：**给人读的参考件**（翻译、速查、对照表）。它**不是生效配置也不进提示词**，
   开头必须写明「生效的那份在哪」——原文一改，它就是过时的副本，所以开头还要写同步依据。
+- `PLAN-<主题>.md`：**待执行计划**。写清每步的验收判据与回滚方式；执行完毕后删除，
+  或把结论并入对应的 `DESIGN-*.md`。命名约定新增于 2026-12（本次审计计划是第一个使用它的文件）。
 - `research/<主题>.md`：**外部项目调研存档**，定位是「不要当本仓现状读」。它按设计引用上游仓库的
   路径与符号，因此 `refIntegrity` 对它跳过代码符号与仓库路径两项校验（相对链接仍校验）。
   上游会改，存档里的结论带调研日期；**读到与上游现状冲突时以上游为准**。
