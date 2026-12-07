@@ -42,13 +42,54 @@ const LAN_WATCH_INTERVAL_SECS: u64 = 2;
 /// 5s 后再来）。清标志走 [`BusyGuard`] 的 `Drop`——**含 panic 退出**
 /// （`resident::drive` 只隔离循环体的 panic，看不见这里起的任务；标志卡在 true
 /// 等于热重载永久停摆）。
+/// 单次重载的**上界**：超过就中止本次、下一轮重试。
+///
+/// 为何必须有上界（而不是「不限时就等着」）：`requestTimeoutMs: 0` 是合法的「不限时」，
+/// 而它一旦在握手阶段既不回包也不断开，`busy` 就永远为 `true` —— 热重载与根回收
+/// （`prune_roots` 只挂在 `reload_if_changed` 上）一起永久停摆，而 `/api/health` 的读数全绿：
+/// 心跳轮本身每轮都 `Ok`。取 300s：远大于「多个 server 串行、每个 30s 默认超时」的正常最坏
+/// 情况，又能让停摆在 5 分钟内自愈。
+const RELOAD_DEADLINE_SECS: u64 = 300;
+
 fn detach_round<F>(busy: std::sync::Arc<AtomicBool>, job: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    detach_round_with(
+        busy,
+        job,
+        std::time::Duration::from_secs(RELOAD_DEADLINE_SECS),
+    );
+}
+
+/// [`detach_round`] 的实现（上界可变，供测试用毫秒级阀值）。
+fn detach_round_with<F>(busy: std::sync::Arc<AtomicBool>, job: F, max: std::time::Duration)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     tokio::spawn(async move {
         let _guard = BusyGuard(busy);
-        job.await;
+        // 多套一层 `spawn` 才能拿到「panic 与否」的结论：调用方在心跳轮里，不能 `await`
+        // 任何句柄（那正是要挪出来的原因），所以 panic 只能在这里自省。不套的话 panic 被
+        // tokio 吞进丢弃的 `JoinError`：标志照常清（guard 在 unwind 里 drop），但
+        // `/api/health` 的 `panics` 与日志全是 0 / 空 —— 每 5 秒静默重演同一个 panic。
+        let mut inner = tokio::spawn(job);
+        match tokio::time::timeout(max, &mut inner).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if e.is_panic() => {
+                tracing::error!("配置热重载任务 panic（本轮放弃，下一轮重试）: {e}");
+            }
+            Ok(Err(e)) => tracing::error!("配置热重载任务异常结束: {e}"),
+            Err(_) => {
+                // 超时后必须**真的中止**：否则它一直占着那条连接，而标志已清 ——
+                // 下一轮又起一个，慢重载越堆越多。
+                inner.abort();
+                tracing::error!(
+                    secs = max.as_secs(),
+                    "配置热重载超过上界仍未完成，已中止本次（握手无上界？检查 requestTimeoutMs），下一轮重试"
+                );
+            }
+        }
     });
 }
 
@@ -329,5 +370,38 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(!busy.load(Ordering::SeqCst), "panic 退出也必须清标志");
+    }
+
+    /// 超上界必须中止本次并清标志：`requestTimeoutMs: 0` 的握手**没有上界**，
+    /// 不中的话 `busy` 永远为 true——热重载与根回收（`prune_roots` 只挂在 `reload_if_changed`
+    /// 上）一起永久停摆，而 `/api/health` 全绿（心跳轮每轮都 `Ok`）。
+    ///
+    /// 反向对照：去掉 `detach_round_with` 里的 `timeout`（直接 `let _ = inner.await;`）
+    /// 或去掉 `inner.abort()`，第一条断言不再成立。
+    #[tokio::test]
+    async fn detach_round_超上界中止本次并清标志() {
+        let busy = std::sync::Arc::new(AtomicBool::new(true));
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let s2 = started.clone();
+        detach_round_with(
+            busy.clone(),
+            async move {
+                s2.store(true, Ordering::SeqCst);
+                // 永不返回：模拟 “既不回包也不断开” 的握手
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            },
+            std::time::Duration::from_millis(80),
+        );
+        for _ in 0..100 {
+            if !busy.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(started.load(Ordering::SeqCst), "任务必须真的起来过");
+        assert!(
+            !busy.load(Ordering::SeqCst),
+            "超上界中止后标志必须清，否则一次不返回的握手让热重载永久停摆"
+        );
     }
 }

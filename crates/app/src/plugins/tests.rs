@@ -881,3 +881,47 @@ fn 能力快照同时携带两个维度的代次() {
         "两项都没变时快照必须相等"
     );
 }
+
+/// **写盘失败也必须递增代次**：内存此刻已经改完（界面报「保存失败」），
+/// 但本次 run 必须立刻看到新集合——否则模型继续被递着已不存在的 `ex__<name>__<tool>`，
+/// 一调就报「未找到插件」，要等下一个任务才自愈。
+///
+/// 反向对照：把 `remove` 里的 `bump_revision()` 挪到 `persist_config()?` 之后 → 本例红。
+#[tokio::test]
+async fn 写盘失败也要递增工具集合代次() {
+    let dir = tmp_dir("revision-persist-fail");
+    let path = dir.join("plugins.json");
+    std::fs::write(
+        &path,
+        r#"{ "plugins": [ { "name": "a", "url": "http://127.0.0.1:1", "enabled": true } ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    // 造真实故障：目标只读 → 原子写的「替换」这一步失败（不是模拟，真写不进去）
+    set_readonly(&path, true);
+
+    let r0 = mgr.revision();
+    assert!(
+        mgr.remove("a").await.is_err(),
+        "只读文件上写盘必须报错（否则本用例根本没造出故障）"
+    );
+    assert!(
+        mgr.revision() > r0,
+        "写盘失败时代次也必须递增：内存里那个插件已经删了"
+    );
+
+    set_readonly(&path, false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 置/撤文件只读。
+///
+/// `Permissions::set_readonly` 在新版 Rust 被标记 deprecated（它只表达「写位」），
+/// 但这里要的就是「让原子写的替换失败」这一件事，与权限位模型无关——用 allow 圈住，
+/// 而不是为了避一个 lint 去搭一套跨平台权限分支。
+#[allow(deprecated)]
+fn set_readonly(path: &std::path::Path, ro: bool) {
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_readonly(ro);
+    std::fs::set_permissions(path, perms).unwrap();
+}

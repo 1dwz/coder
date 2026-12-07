@@ -249,7 +249,14 @@ fn decide(
             max_turns: hard_limit,
             time_used_seconds: after.time_used_display(),
             turn_limit_reached: true,
-            status: "paused",
+            // 状态取**真实读数**（`'static str` 限定：只区分「真的暂停了」与「仍是 active」）：
+            // 暂停可能失败（库写失败 / 两次读之间被改动），那时目标仍 active、下一轮还会 deny，
+            // 而遥测写死 `paused` 会把排查引向反方向（“谁又把它恢复了”）。
+            status: if after.status == crate::db::GOAL_STATUS_ACTIVE {
+                "active"
+            } else {
+                "paused"
+            },
             goal_id: Some(after.goal_id),
             emitted: true,
         };

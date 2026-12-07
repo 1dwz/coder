@@ -772,7 +772,15 @@ async fn run_exec_inner(
                     // 2. **落库失败也照常走下面的 `stop_check!()`**：收尾分支曾在这里
                     //    `None => return`，于是「carry 只是纯空白」或「DB 写失败」这两种
                     //    **本可以继续跑**的情形会绕过 `/goal` 的 Stop 判定，目标被静默终止。
-                    let mut text = message.content.clone().unwrap_or_default();
+                    let text = message.content.clone().unwrap_or_default();
+                    // `Done.text` 的契约是「**本轮正文**的权威全文」——**不带 `carry` 前缀**。
+                    //
+                    // 前缀已经有自己的消息行（`persist_carry` 落的那一行，位置在本轮行之前）
+                    // 与 `block_persisted` 声明；再把它拼进 `Done.text`，前端 `done` 分支会把
+                    // 「前缀 + 本轮正文」整段覆盖到**当前这一轮的正文块**上，于是那段前缀多渲染
+                    // 一遍，直到这次重拉落地（重拉失败时一直留着）。只有 Stop hook 需要
+                    // 「拼起来的完整内容」，所以拼接结果只交给它。
+                    let mut delivered = text.clone();
                     if !carry.is_empty() {
                         let earlier = std::mem::take(&mut carry);
                         let absorbed = std::mem::take(&mut carry_blocks);
@@ -780,9 +788,9 @@ async fn run_exec_inner(
                         if let Some(id) = persist_carry(state, session_id, &earlier, anchor) {
                             emit_block_persisted(sink, id, &absorbed);
                         }
-                        text = format!("{earlier}{text}");
+                        delivered = format!("{earlier}{text}");
                     }
-                    stop_hooks!(&text);
+                    stop_hooks!(&delivered);
                     stop_check!();
                     return Some(text);
                 }

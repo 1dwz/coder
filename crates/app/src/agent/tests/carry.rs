@@ -622,3 +622,49 @@ fn 轮边界命中集合按刚读到的文件重算() {
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// `Done` 事件的正文**必须是本轮正文**，不得含 `carry` 前缀。
+///
+/// 为什么（2026-12 实证路径）：前缀已经有自己的消息行（`persist_carry` 落的那一行，位置在
+/// 本轮行之前）与 `block_persisted` 声明；把它拼进 `Done.text`，前端 `done` 分支会把整段覆盖到
+/// **当前这一轮的正文块**上，于是那段前缀在历史行之外多渲染一遍，直到那次重拉落地
+/// （重拉失败时一直留着）。只有 Stop hook 需要「拼起来的完整内容」。
+///
+/// 反向对照：把 `return Some(text)` 改回 `return Some(delivered)` → 第一条断言红。
+#[tokio::test]
+async fn done的权威正文不含carry前缀() {
+    let (state, dir) = test_state("carry-done-text");
+    let stub = stub_llm(vec![
+        sse_truncated_tool_call("A段半截正文。"),
+        sse_finish_task(Some("B段收尾正文。"), "结论"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (_, run_id) = session_with_run(&state, &dir, "做件事");
+
+    let done_text = crate::agent::run_chat(state.clone(), run_id.clone())
+        .await
+        .expect("finish_task 收尾应成功");
+    assert_eq!(
+        done_text, "B段收尾正文。",
+        "Done 的正文只能是本轮正文（前缀已独立成行，拼进来就会多渲染一遍）"
+    );
+
+    // 前缀仍然完整落库：内容不丢，只是换了承载它的那一行
+    let after = state.db.get_run(&run_id).unwrap().unwrap();
+    let bodies: Vec<String> = state
+        .db
+        .list_messages(&after.session_id)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.content.clone())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b == "A段半截正文。"),
+        "carry 前缀必须落成自己的消息行（否则这段正文彻底消失）: {bodies:?}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

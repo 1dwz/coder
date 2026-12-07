@@ -137,16 +137,19 @@ impl PluginManager {
                 }
             }
         };
+        // **工具集合可能已经变了**（新增 / 改名 / 启用 / 禁用 → 其工具从下发集合里出现或消失）：
+        // 必须递增代次，否则当前 run 的 `CapabilitySnapshot` 不变、不会重建 schemas，
+        // 模型继续被递着已不存在的 `ex__<name>__<tool>`，一调就失败（`plugins/mod.rs::revision`
+        // 的文档写着「漏一处不会报错」）。
+        //
+        // 位置在**写盘之前**：内存此刻已经改完，而写盘可能失败（磁盘满 / 被占用）——
+        // 那时界面报「保存失败」但内存已经是新集合，少递增一次就会让模型看到与内存不符的
+        // 工具集合（磁盘与内存分叉只影响重启后的回退，不影响本次运行）。
+        self.bump_revision();
         self.persist_config()
             .await
             .map_err(|e| format!("写回 plugins.json 失败: {e}"))?;
         tracing::info!(plugin = %name, original = %old_name, "插件配置已保存");
-        // **工具集合可能已经变了**（新增 / 改名 / 启用 / 禁用 → 其工具从下发集合里出现或消失）：
-        // 这里必须递增代次，否则当前 run 的 `CapabilitySnapshot` 不变、不会重建 schemas，
-        // 模型继续被递着已不存在的 `ex__<name>__<tool>`，一调就失败，要等下一次 run 才自愈
-        //（`plugins/mod.rs::revision` 的文档写着「漏一处不会报错」）。
-        // 连接成功路径自己还会再递增一次，重复无害（同 `mcp` 侧 `reconcile_scope` 的口径）。
-        self.bump_revision();
         // 启用态才连接（禁用态保持 Idle）
         if new_config.enabled {
             self.connect_many(std::slice::from_ref(&name)).await;
@@ -165,13 +168,14 @@ impl PluginManager {
         if !removed {
             return Ok(false);
         }
-        self.persist_config()
-            .await
-            .map_err(|e| format!("写回 plugins.json 失败: {e}"))?;
         // 删掉的插件，其工具必须从下一个工具轮起从下发集合消失：没递增代次时当前 run
         // 不会重建 schemas，模型会继续看到 `ex__<name>__<tool>` 并一调就失败
         // （与上面 `upsert` 同一理由，同一条纪律：变更必然伴随代次递增）。
+        // 同样放在写盘之前：内存已删，写盘失败也不能让本次 run 继续拿着已删的工具。
         self.bump_revision();
+        self.persist_config()
+            .await
+            .map_err(|e| format!("写回 plugins.json 失败: {e}"))?;
         tracing::info!(plugin = %name, "插件已删除");
         Ok(true)
     }
