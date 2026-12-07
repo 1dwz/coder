@@ -439,7 +439,20 @@ pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result
 /// 模型库当前被哪些用途引用（界面用来提示「删了这个模型会影响谁」）。
 ///
 /// 返回 `模型名 → 引用它的用途描述`（有序，便于展示与断言）。
-pub fn references(db: &Db) -> std::collections::BTreeMap<String, Vec<String>> {
+///
+/// # 为什么会话级指定也要算进来
+///
+/// `session_models`（`{会话 id → 模型名}`）是**第四处**引用：任务会话可以单独指定模型。
+/// 改名或删除一个模型时，那些会话会静默回落到上一层——执行期用的是另一个模型，
+/// 而设置页的「被引用」清单里一个字都没有（2026-12 审查 P2）。
+/// 只报「N 个会话指定」而不列会话 id：设置页那行提示要短，且 id 对用户无意义。
+///
+/// 由**调用方**传入（而不是这里自己去读）：`session_models` 依赖 `settings::kv`，
+/// 反过来引用会把两个顶层模块连成环（`archAcyclic.test.mjs`）。
+pub fn references(
+    db: &Db,
+    session_models: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
     let mut out: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     let name = default_model_name(db);
@@ -453,6 +466,18 @@ pub fn references(db: &Db) -> std::collections::BTreeMap<String, Vec<String>> {
     let polish = polish_model_name(db);
     if !polish.trim().is_empty() {
         out.entry(polish).or_default().push("指令优化".to_string());
+    }
+    // 会话级指定：同一模型被 N 个会话点名时只占一条（数字比逐条 id 可读）。
+    let mut per_model: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for name in session_models.values() {
+        if !name.trim().is_empty() {
+            *per_model.entry(name.as_str()).or_default() += 1;
+        }
+    }
+    for (model, n) in per_model {
+        out.entry(model.to_string())
+            .or_default()
+            .push(format!("{n} 个会话指定"));
     }
     out
 }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
-import type { CatalogEntry, LlmModel, ModelPurpose, Settings } from '@/api/types'
+import type { CatalogEntry, LlmModel, ModelPurpose, Settings, SettingsPatch } from '@/api/types'
 import { useSettingsActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
 import { useModelCatalog } from '@/state/query'
@@ -283,14 +283,34 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
    * 走的——点一下会把两条都删掉（2026-12 审查发现）。下标才是「这一条」的身份。
    */
   const [confirmDel, setConfirmDel] = useState<number | null>(null)
+  /**
+   * 确认态要**自己过期**（与侧栏删会话同一手法）。
+   *
+   * 没有计时器时那一行会一直停在「确认删除」上，几分钟后的误点照样把模型删掉，
+   * 并连带把三处用途绑定静默降级。判据是「第二次点击与第一次相隔多久」，
+   * 不是「用户还记不记得」。
+   */
+  useEffect(() => {
+    if (confirmDel === null) return
+    const t = window.setTimeout(() => setConfirmDel(null), 3000)
+    return () => window.clearTimeout(t)
+  }, [confirmDel])
   const [busy, setBusy] = useState(false)
   /** 同名上游 id 才需要靠主机区分（判据见 `duplicateModelIds` 用法）。 */
   const dupIds = useMemo(() => duplicateModelIds(settings.llm_models), [settings.llm_models])
 
-  const saveList = async (next: LlmModel[], msg: string) => {
+  /**
+   * 保存模型库。
+   *
+   * `extra` 用来把**同一次改动里的关联字段**并进同一个补丁：改名时「引用它的用途」
+   * 必须一起写。分成两次 PUT 会真实存在一个中间态（名字已改、引用还指旧名），
+   * 第二次失败时库就永久停在半成品上，而界面上只剩一行很小的「失效引用」
+   * （2026-12 审查 P2）。
+   */
+  const saveList = async (next: LlmModel[], msg: string, extra?: SettingsPatch) => {
     setBusy(true)
     try {
-      await actions.save({ llm_models: next })
+      await actions.save({ llm_models: next, ...extra })
       onSaved(msg)
     } catch (e) {
       notifyError(e, '模型库保存失败')
@@ -300,11 +320,19 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
     }
   }
 
-  const setDefault = async (m: LlmModel) => {
+  /**
+   * 把默认模型切成**库里真实存在的那个名字**。
+   *
+   * 入口一律传已保存的名字（列表行传 `m.name`，弹窗传 `form.selfName`），
+   * 不传表单草稿名：草稿是用户正在编辑的值，可能已改名未保存，也可能被编辑到一半，
+   * 写进 `llm_active` 就是一个**不存在的模型**——所有「跟随默认」的会话执行时静默回落，
+   * 界面上只显示一个失效引用（2026-12 审查 P2）。
+   */
+  const setDefault = async (name: string) => {
     setBusy(true)
     try {
-      await actions.save({ llm_active: m.name })
-      onSaved(`默认模型已切到 ${m.name}`)
+      await actions.save({ llm_active: name })
+      onSaved(`默认模型已切到 ${name}`)
     } catch (e) {
       notifyError(e, '切换默认模型失败')
     } finally {
@@ -457,7 +485,9 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
           onSetDefault={
             form.selfName
               ? async () => {
-                  await setDefault(form.draft)
+                  // `selfName` 是**库里已存在的名字**；`form.draft.name` 是编辑中的草稿，
+                  // 拿它写 `llm_active` 会把默认模型指到一个不存在的名字上。
+                  await setDefault(form.selfName!)
                 }
               : undefined
           }
@@ -469,19 +499,23 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
               // 而那一步在另一个分区段里，用户很容易漏掉。
               if (settings.llm_models.length === 0) await actions.save({ llm_active: draft.name })
             } else {
-              await saveList(upsertModel(settings.llm_models, draft, selfName), `已保存模型 ${draft.name}`)
-              // 改了名字而它正被某个用途引用时，那几处绑定也要跟着改——否则它们指向一个
-              // 不存在的名字：执行期静默回落到上一层（用户明明指定了这个模型，字段却一个
-              // 都没用上），界面上只剩一行很小的「失效引用」。
-              //
-              // 三处用途的**清单**只有 `configuredReferences` 一处（前端不重算），但
-              // 「写回」只能按字面字段逐个给值——新增一个用途时要在这里补一行。
+              // 改名与「引用它的用途」必须在**同一个补丁**里（见 `saveList` 的 `extra`）：
+              // 「哪几个字段算引用」的判据只在 `migrateModelName` 一处，新增用途时改那一处。
               const newName = draft.name.trim()
-              if (newName !== selfName) {
-                // 「哪几个字段算引用」的判据只在 `migrateModelName` 里（新增用途时改那一处）。
-                const patch = migrateModelName(settings, selfName, newName)
-                if (Object.keys(patch).length > 0) await actions.save(patch)
-              }
+              const patch = newName !== selfName ? migrateModelName(settings, selfName, newName) : {}
+              // 会话级指定（`session_models` 按**名字**存）不在这个补丁里：改名后它们会
+              // 静默回落到全局默认——用户看到的是「我明明指定过，怎么变回默认了」。
+              // 后端没法自己判断「这是一次改名」（同时增删改没法区分），所以只能在这里说。
+              // 文案取自后端 `model_references`（形如 `3 个会话指定`），不在这里另算一遍。
+              const sessionRefs =
+                newName !== selfName ? refsOf(settings, selfName).filter((r) => r.endsWith('个会话指定')) : []
+              await saveList(
+                upsertModel(settings.llm_models, draft, selfName),
+                sessionRefs.length > 0
+                  ? `已保存模型 ${draft.name}；${sessionRefs.join('、')}的会话会回落到上一层`
+                  : `已保存模型 ${draft.name}`,
+                patch,
+              )
             }
             setForm(null)
           }}

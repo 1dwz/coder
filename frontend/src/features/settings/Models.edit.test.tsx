@@ -1,5 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { LlmModel, Settings } from '@/api/types'
@@ -396,5 +398,122 @@ describe('思考能力勾选组 · 与后端同源', () => {
     const levels = box.getAllByRole('checkbox').map((c) => c.getAttribute('aria-label'))
     // 顺序与 `thinking.levels` 逐字相同（那是后端的权威顺序，从低到高）
     expect(levels).toEqual(SETTINGS.thinking.levels.map((l) => `支持思考等级 ${l}`))
+  })
+})
+
+/**
+ * 「改名 / 设为默认 / 二次确认」三处的静默失效（2026-12 审查 P2，各有一条）。
+ *
+ * 三件事的共同形态是：**界面看起来做完了，库里的状态却不是用户以为的那个**。
+ * - 改名时引用迁移分成两次 PUT → 中间态真实存在，第二次失败就永久半成品；
+ * - 「设为默认」取表单草稿名 → 可能写进一个不存在的模型名（所有「跟随默认」的会话静默回落）；
+ * - 删除确认态永不过期 → 几小时后的误点照样把模型删掉，并连带三处用途绑定降级。
+ */
+describe('模型库改动的三处静默失效', () => {
+  function stubPut() {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT' && String(input).includes('/api/settings')) {
+        return new Response(null, { status: 204 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  type Put = [RequestInfo | URL, RequestInit?]
+  const puts = (m: ReturnType<typeof stubPut>): Put[] =>
+    m.mock.calls.filter(([u, i]) => String(u).includes('/api/settings') && (i as RequestInit)?.method === 'PUT') as Put[]
+
+  it('改名时「引用它的用途」与模型库进同一个补丁（两次 PUT 会留下半成品）', async () => {
+    const fetchMock = stubPut()
+    renderSection(SETTINGS)
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+    const name = (await screen.findByLabelText('显示名称')) as HTMLInputElement
+    fireEvent.focus(name)
+    fireEvent.change(name, { target: { value: 'Renamed' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+
+    await waitFor(() => expect(puts(fetchMock)).toHaveLength(1))
+    const body = JSON.parse(String(puts(fetchMock)[0]![1]!.body)) as {
+      llm_models: LlmModel[]
+      llm_active?: string
+    }
+    expect(body.llm_models[0]!.name).toBe('Renamed')
+    // 反向对照：把这次调用拆回两次 PUT（`saveList` 后再 `actions.save(patch)`）→ 本条红
+    expect(body.llm_active).toBe('Renamed')
+    vi.unstubAllGlobals()
+  })
+
+  /**
+   * 「设为默认」的入参只能来自**已保存的名字**。
+   *
+   * 为什么是结构断言而不是行为用例：当前 `EndpointDialog` 的草稿是它自己的 state，
+   * 父组件的 `form.draft` 停在打开弹窗那一刻的原值（与 `form.selfName` 同名），
+   * 所以界面上**构造不出**「草稿名 ≠ 库里的名字」——行为断言在两种实现下都会绿，
+   * 那是恒真断言。而一旦弹窗改成受控草稿（父组件持有编辑中的值），取草稿名就会把
+   * `llm_active` 写成一个不存在的模型：所有「跟随默认」的会话执行时静默回落。
+   *
+   * 反向对照：把 `setDefault(form.selfName!)` 改回 `setDefault(form.draft)` → 本条红。
+   */
+  it('「设为默认」不取表单草稿名（结构断言）', () => {
+    // 路径相对 `frontend/`（vitest 的 cwd）：`import.meta.url` 在 jsdom 下不是 file scheme，
+    // 用 `new URL(…, import.meta.url)` 会抛「The URL must be of scheme file」。
+    const src = readFileSync('src/features/settings/sections/Models.tsx', 'utf8')
+    expect(src).not.toMatch(/setDefault\(\s*form\.draft/)
+    expect(src).toMatch(/setDefault\(\s*form\.selfName/)
+  })
+
+  it('删除的二次确认会自己过期（几小时后的误点不该真删）', async () => {
+    vi.useFakeTimers()
+    try {
+      renderSection(SETTINGS)
+      fireEvent.click(screen.getByRole('button', { name: '删除' }))
+      expect(screen.getByRole('button', { name: '确认删除' })).toBeTruthy()
+      // 反向对照：删掉 `Models.tsx` 里那个 `setTimeout(... 3000)` 的 effect → 本条红
+      act(() => {
+        vi.advanceTimersByTime(3100)
+      })
+      expect(screen.queryByRole('button', { name: '确认删除' })).toBeNull()
+      expect(screen.getByRole('button', { name: '删除' })).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+/**
+ * 会话级指定（`session_models`）按**名字**存，改名不会带着它们走。
+ *
+ * 后端算不出「这是一次改名」（同时增删改无法区分），所以唯一的告知点是在保存时
+ * 把后果说出来。不说的话用户看到的是「我明明给这个会话指定过模型，怎么变回默认了」，
+ * 而任务照跑、用的却是另一个模型（2026-12 审查 P2）。
+ *
+ * 反向对照：把 `onSave` 里 `sessionRefs` 那个三元表达式删掉（一律用「已保存模型」）→ 本条红。
+ */
+describe('改名时的后果告知', () => {
+  it('有会话指定了旧名时，保存后要说出它们会回落', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT' && String(input).includes('/api/settings')) {
+        return new Response(null, { status: 204 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderSection({
+      ...SETTINGS,
+      // 后端 `model_references` 的口径（会话级只报个数，不列 id）
+      model_references: { 'Qwen3.8 Max': ['3 个会话指定'] },
+    } as unknown as Settings)
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+    const name = (await screen.findByLabelText('显示名称')) as HTMLInputElement
+    fireEvent.focus(name)
+    fireEvent.change(name, { target: { value: 'Renamed' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+
+    await waitFor(() =>
+      expect(useNotice.getState().notice?.text ?? '').toContain('3 个会话指定的会话会回落到上一层'),
+    )
+    vi.unstubAllGlobals()
   })
 })
