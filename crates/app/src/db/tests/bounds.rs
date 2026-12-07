@@ -207,8 +207,7 @@ fn 已消费的补入输入不占待注入名额() {
             .push_run_input(&run.id, &format!("纠偏{i}"), None, None)
             .unwrap()
             .expect("run 仍活跃时插入必须成功");
-        db.mark_run_input_consumed(input.id, 900000 + i)
-            .unwrap();
+        db.mark_run_input_consumed(input.id, 900000 + i).unwrap();
     }
 
     let extra = db.push_run_input(&run.id, "还能再插", None, None);

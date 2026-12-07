@@ -160,7 +160,10 @@ fn 优化模型绑定_生效且与标题互不影响() {
     // ⑤ 引用表说得出「谁在用这个模型」（删模型时的提示靠它）
     db.set_setting(POLISH_MODEL_KEY, "快").unwrap();
     assert_eq!(
-        references(&db, &Default::default()).unwrap().get("快").unwrap(),
+        references(&db, &Default::default())
+            .unwrap()
+            .get("快")
+            .unwrap(),
         &vec!["指令优化".to_string()]
     );
 

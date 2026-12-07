@@ -759,7 +759,10 @@ impl TaskManager {
         // `MAX_ACTIVE_TASKS - 1`，然后都插进去，上限被越过（2026-12 审查 P3）。
         // 锁住期间只做「数个数 + 构造 + 插入」，不 await、不调外部。
         let mut map = lock_ok(&self.tasks);
-        let active = map.values().filter(|t| lock_ok(&t.inner).is_active()).count();
+        let active = map
+            .values()
+            .filter(|t| lock_ok(&t.inner).is_active())
+            .count();
         if active >= Self::MAX_ACTIVE_TASKS {
             // **先放锁**：`summary()` 会再拿同一把 `tasks` 锁，而 `std::Mutex` 不可重入。
             drop(map);

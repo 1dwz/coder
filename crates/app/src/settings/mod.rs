@@ -325,9 +325,9 @@ pub const POLISH_MODEL_KEY: &str = "llm_polish_model";
 /// 与「没配」分开处理（读失败会让 `load_models` 返回空表 → 无可用模型 → 跳过标题生成，
 /// 而不是静默换一个模型去冒用别人的额度）。
 ///
-/// **要据此做判断（比如算「谁在用这个模型」）必须用 [`Self::title_model_name_checked`]**：
-/// 空串与「读不到」在选项上分不开，而后果是「一次瞬时读失败 → 提示行说没人用它 →
-/// 用户删掉了一个正在服役的模型」。
+/// **要据此做判断（比如算「谁在用这个模型」）必须直接读 `get_setting` 并把错误上抛**：
+/// 空串与「读不到」在 `String` 上分不开，而后果是「一次瞬时读失败 → 提示行说没人用它 →
+/// 用户删掉了一个正在服役的模型」（这就是 `references` 为什么返回 `Result`）。
 pub fn title_model_name(db: &Db) -> String {
     get(db, TITLE_MODEL_KEY).trim().to_string()
 }
