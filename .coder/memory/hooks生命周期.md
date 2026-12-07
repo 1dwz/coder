@@ -77,3 +77,11 @@ description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在
 4. 插件的 `command` 一律写 `${CLAUDE_PLUGIN_ROOT}`（实测 8 条全是），且可能带
    `if` / `asyncRewake` / `rewakeMessage` / `rewakeSummary` / `holdsTools`——本仓不实现，
    但全部进 `unsupported` 点名（`if` 最要紧：忽略会让 hook 在不该跑的时候也跑）。
+
+**怎么确证插件 hook 真跑了**（装配读数只能证明「装上了」）：本仓侧只有 `trace`/`debug` 级日志，
+所以要看插件自己的痕。`security-guidance` 写 `~/.claude/security/log.txt`（每次一行
+`Processing: hook_event=PostToolUse, tool=Bash`）与 `security_warnings_state_<本仓会话 id>.json`；
+文件里出现**本仓格式的 session_id**，就是「它真的被本仓的 run 驱动过」的硬证据。
+2026-12-07 实测：`UserPromptSubmit` / `PostToolUse` / `Stop` 三个事件都真跑过，单次几十毫秒，
+不拖慢工具轮；它的 LLM 审查分支（Stop / commit）因 pip 装 agent-sdk 超时不可用——那是插件
+自己的限制（`~/.claude/security/agent-sdk-venv.timeout`），不是本仓的。
