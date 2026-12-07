@@ -1657,6 +1657,15 @@ curl -s -X POST http://127.0.0.1:7610/api/schedules \
 }
 ```
 
+**插件的钩子也会装载**——不用把插件里的 hook 抄出来。三条来源：`<插件根>/hooks/hooks.json`、
+插件 manifest 的 `hooks` 字段（指向插件根内的 JSON 文件，或内联事件表）。装没生效看 settings 的
+`enabledPlugins`：三层（`~/.claude/settings.json` < `<工作区>/.claude/settings.json` <
+`<工作区>/.claude/settings.local.json`）**按插件 id 逐键合并**；已安装（`installed_plugins.json`）
+但三层都没提 → 启用；显式 `false` 才停用。插件脚本里的 `${CLAUDE_PLUGIN_ROOT}` /
+`${CLAUDE_PLUGIN_DATA}` 会被内联展开并注入环境变量。插件不能写 `disableAllHooks` 关掉全局。
+
+装上插件却在 `/api/hooks` 里看不到 handler 时，先看 §3.5 的 `plugins` 那一段。
+
 ### 3.2 四个事件在本仓的含义
 
 | 事件 | 时机 | 能做什么 |
@@ -1720,6 +1729,10 @@ curl "http://127.0.0.1:7610/api/hooks?cwd=D:/your/workspace"
 返回每个事件实际装配到的条目（命令、来源文件、层、超时、`async`、`onFailure`），以及
 **配了但没生效的项**：JSON 坏掉的文件、本仓不支持的事件与 handler 类型、`disableAllHooks`
 关掉的整层。这一条是排障入口——钩子的失败形态几乎全是静默的。
+
+插件单独一段 `plugins`：每个插件的 `id` / 根目录 / 是否启用 / 判定理由 / 解出的 handler 数。
+**停用的插件也在里面**（`enabled: false` + `reason` 说清哪一层关的）——「装上了为什么没生效」
+的答案就在这里，让它从读数里消失只会让人以为没装上。
 
 ### 3.6 开关与有界性
 

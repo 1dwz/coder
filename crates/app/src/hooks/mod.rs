@@ -61,6 +61,7 @@ use std::sync::OnceLock;
 pub mod config;
 pub mod exec;
 pub mod matcher;
+pub mod plugins;
 
 pub use config::{Handler, Source};
 
@@ -84,7 +85,7 @@ pub const EVENT_BUDGET_MS: u64 = 60_000;
 #[derive(Debug, Clone)]
 pub struct ResolvedHandler {
     pub handler: Handler,
-    pub layer: &'static str,
+    pub layer: String,
     pub path: PathBuf,
 }
 
@@ -156,6 +157,8 @@ pub struct HookSet {
     groups: EventGroups,
     /// 读到的配置来源（含坏文件与不支持的项），供 `GET /api/hooks` 与启动日志点名。
     sources: Vec<Source>,
+    /// 发现的插件（含停用的那个）——「装了插件却没生效」的答案就在这里。
+    plugins: Vec<plugins::Plugin>,
     /// 全局开关：任一来源写了 `disableAllHooks: true` 且没有更高层写 `false` 时整层关闭。
     disabled: bool,
     /// handler 总数（去重后）。
@@ -168,14 +171,27 @@ impl HookSet {
     /// 去重键是 `(事件, matcher, command)`：同一条命令在 `.claude/settings.json` 与
     /// `.codex/hooks.json` 里各写一份（用户从 claude 迁到 codex 时的常见形态）不该跑两遍。
     pub fn load(cwd: &str) -> Self {
-        Self::load_from(cwd, config::candidates(cwd))
+        Self::assemble(cwd, config::candidates(cwd), plugins::discover(cwd))
     }
 
-    /// 装配的**可测入口**：落点由调用方给出。
+    /// 装配的**可测入口**：落点由调用方给出，**不读插件**。
     ///
     /// 生产路径永远经 [`HookSet::load`]；测试必须能指定落点，否则任何用例都会读到
     /// 真实用户主目录里的 `~/.claude/settings.json`——测试结果取决于开发机的个人配置。
+    ///
+    /// 插件同理，而且更严重：插件发现读的是 `<用户主目录>/.claude/plugins`，**与 cwd 无关**，
+    /// 临时目录隔离不了它。所以插件装配只在 [`HookSet::load`] 里接，本入口的用例断言的是
+    /// 「落点解析与折叠」这一层；插件那一层的用例在 [`plugins`] 与真实 `/api/hooks` 读数里。
+    #[cfg(test)]
     pub fn load_from(cwd: &str, files: Vec<(std::path::PathBuf, &'static str)>) -> Self {
+        Self::assemble(cwd, files, Vec::new())
+    }
+
+    fn assemble(
+        cwd: &str,
+        files: Vec<(std::path::PathBuf, &'static str)>,
+        plugin_list: Vec<plugins::Plugin>,
+    ) -> Self {
         let shell = hook_shell();
         let mut sources: Vec<Source> = Vec::new();
         // `disableAllHooks` 三态折叠：按装配顺序（用户层 → 项目层）**后者覆盖前者**，
@@ -190,6 +206,11 @@ impl HookSet {
                 }
                 sources.push(src);
             }
+        }
+        // 插件源排最后：它们的 `disable_all` 已在 `plugins` 里置 None（插件无权开关全局 hook），
+        // 所以不会顶着用户层的 `true`。启用的插件在这里解成 Source，停用的连解析都不做。
+        for p in &plugin_list {
+            sources.extend(p.sources.iter().cloned());
         }
         let mut disabled = disable == Some(true);
         if std::env::var("CODER_DISABLE_HOOKS").ok().as_deref() == Some("1") {
@@ -215,7 +236,7 @@ impl HookSet {
                             }
                             handlers.push(ResolvedHandler {
                                 handler: h.clone(),
-                                layer: src.layer,
+                                layer: src.layer.clone(),
                                 path: src.path.clone(),
                             });
                         }
@@ -272,6 +293,7 @@ impl HookSet {
             shell,
             groups,
             sources,
+            plugins: plugin_list,
             disabled,
             total,
         }
@@ -318,6 +340,18 @@ impl HookSet {
                 "disableAllHooks": s.disable_all,
                 "errors": s.errors,
                 "unsupported": s.unsupported,
+            })).collect::<Vec<_>>(),
+            // 插件单独一段：它回答的是「装了插件为什么没跑起来」，
+            // 而 `sources` 只包含**已启用**插件的文件，停用的那个在那里根本看不到。
+            "plugins": self.plugins.iter().map(|p| serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "root": p.root.display().to_string(),
+                "enabled": p.enabled,
+                "reason": p.reason,
+                "handlers": p.sources.iter().map(|s| s.handler_count()).sum::<usize>(),
+                "sources": p.sources.iter().map(|s| s.path.display().to_string()).collect::<Vec<_>>(),
+                "unsupported": p.sources.iter().flat_map(|s| s.unsupported.clone()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })
     }

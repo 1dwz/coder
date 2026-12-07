@@ -26,8 +26,9 @@ fn handler(cmd: &str) -> ResolvedHandler {
             timeout_ms: 5_000,
             detached: false,
             on_failure_block: false,
+            plugin: None,
         },
-        layer: "test",
+        layer: "test".to_string(),
         path: std::path::PathBuf::from("test.json"),
     }
 }
@@ -447,9 +448,80 @@ async fn claude脚本能读到file_path与CLAUDE_PROJECT_DIR() {
         !fp.contains('/'),
         "Windows 上必须给反斜杠绝对路径（claude 脚本会拿它做字符串比较）：{fp}"
     );
+    // POSIX shell 拿正斜杠（`C:\Users` 在 bash 里会被吃成 `C:Users`），PowerShell 保留反斜杠。
+    let want_dir = if sh.is_powershell {
+        cwd.to_string_lossy().into_owned()
+    } else {
+        cwd.to_string_lossy().replace('\\', "/")
+    };
     assert_eq!(
         env_seen.trim(),
-        cwd.to_string_lossy(),
+        want_dir,
         "CLAUDE_PROJECT_DIR 必须是工作区根"
+    );
+}
+
+/// 插件里的 hook 靠 `${CLAUDE_PLUGIN_ROOT}` 找自己的脚本：
+/// **命令行内联展开**与 **环境变量注入**两条都必须真的到位。
+///
+/// 为什么两条都要验：claude 的插件脚本两种写法都有（`bash "${CLAUDE_PLUGIN_ROOT}/x.sh"`
+/// 与 `$CLAUDE_PLUGIN_ROOT/x.sh`），少一条就有一半插件静默失效。
+/// 反向对照：把 `exec::run` 里的 `expand_placeholders` 调用去掉 → 命令行里剩下字面量
+/// `${CLAUDE_PLUGIN_ROOT}`，INLINE 断言红；把 env 注入改回空串 → ENV 断言红。
+#[tokio::test]
+async fn 插件hook能拿到真实插件根与数据目录() {
+    let dir = temp_dir("plugin-env");
+    let root = dir.join("myplugin");
+    let data = dir.join("data").join("myplugin-at-inline");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let sh = super::hook_shell();
+    // 两个钮：命令行里的 ${...}（内联展开）与环境变量（注入）。
+    let command = if sh.is_powershell {
+        "Write-Output 'INLINE=${CLAUDE_PLUGIN_ROOT}'; \
+         Write-Output \"ENV=$env:CLAUDE_PLUGIN_ROOT\"; \
+         Write-Output \"DATA=$env:CLAUDE_PLUGIN_DATA\""
+            .to_string()
+    } else {
+        "printf '%s\\n' 'INLINE=${CLAUDE_PLUGIN_ROOT}' \"ENV=$CLAUDE_PLUGIN_ROOT\" \"DATA=$CLAUDE_PLUGIN_DATA\""
+            .to_string()
+    };
+    let h = Handler {
+        command,
+        timeout_ms: 10_000,
+        detached: false,
+        on_failure_block: false,
+        plugin: Some(config::PluginRef {
+            root: root.clone(),
+            data: data.clone(),
+        }),
+    };
+    let out = exec::run(&sh, &h, "{}", &root, 10_000).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.start_error.is_none(), "{:?}", out.start_error);
+    let want = |s: &std::path::Path| {
+        if sh.is_powershell {
+            s.to_string_lossy().into_owned()
+        } else {
+            s.to_string_lossy().replace('\\', "/")
+        }
+    };
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| *l == format!("INLINE={}", want(&root))),
+        "命令行的 ${{CLAUDE_PLUGIN_ROOT}} 必须内联展开为插件根: {:?}",
+        out.stdout
+    );
+    assert!(
+        lines.iter().any(|l| *l == format!("ENV={}", want(&root))),
+        "CLAUDE_PLUGIN_ROOT 环境变量必须指向插件根: {:?}",
+        out.stdout
+    );
+    assert!(
+        lines.iter().any(|l| *l == format!("DATA={}", want(&data))),
+        "CLAUDE_PLUGIN_DATA 环境变量必须指向数据目录: {:?}",
+        out.stdout
     );
 }

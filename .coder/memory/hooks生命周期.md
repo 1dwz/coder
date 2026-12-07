@@ -16,6 +16,8 @@ description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在
 | 工具名与参数的**双向**翻译 | `hooks::matcher` |
 | 子进程构造（超时 / 整树 kill / 输出上限 / 注入 `CLAUDE_PROJECT_DIR`） | `hooks::exec::run`，进程构造复用 `tools::exec::build_process` |
 | 配置解析与六个落点 | `hooks::config::candidates` / `load_file` |
+| 插件（plugin）的发现 / 启用判定 / 路径变量 | `hooks::plugins`（启用判据与「插件无权 `disableAllHooks`」只在这里） |
+| 占位符展开与 shell 路径写法 | `hooks::exec::expand_placeholders` / `shell_path` |
 
 `matcher::names_for` 是「本仓名 + claude 别名」的唯一来源：`pre_tool_use` 只用它一次，
 再算一次就会让「拦这个工具」的判据在匹配与派发两处漂移。
@@ -44,6 +46,10 @@ description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在
 0. 先看 `GET /api/hooks` 的 `shell`：是 pwsh 而脚本用 POSIX 写法 → 全部静默不生效（见硨6）。
 0.5 再看 `unsupported` 与 `errors`：codex 的 `commandWindows` / `statusMessage` / `additionalContextLimit`
    与内联 `[hooks]`（`config.toml` 里的）本仓都不实现，但它们**会被点名**，不是消失。
+0.6 插件里的 hook 看不到：先看读数的 `plugins` 段（`enabled` / `reason`）。三层 settings 的
+   `enabledPlugins` 按 id 逐键合并；已安装但没提 → 启用；插件根来自
+   `~/.claude/plugins/installed_plugins.json` 的 `installPath`（不是目录名猜的）。
+   `reason` 会直接说是哪一层关的。
 1. `curl "http://127.0.0.1:7610/api/hooks?cwd=<工作区>"` —— 再看装配读数，不要猜。
 2. 事件名拼错 / 用了本仓不支持的事件（`SessionStart` / `PreCompact` / `Notification` / `Subagent*` /
    `PermissionRequest`）→ 进 `unsupported`，**跳过不报错是设计**。
@@ -61,3 +67,13 @@ description: 要改 / 排查 hook 子系统（claude / codex 的 hooks 配置在
 - `matcher` 之外的权限规则语法（`Bash(rm *)` 那类 `if` 条件）不解析——本仓权限模型只有
   「工作区是否可写」一维；
 - 设置页没有 hooks 面板（`GET /api/hooks` 在 `routeCoverage` 的白名单里，理由写在那一行）。
+
+## 插件 hooks 的四个实测事实（2026-12-07，官方 `security-guidance` 2.0.23）
+
+1. `hooks/hooks.json` 顶层是 `{description, hooks:{…}}`——多一个 `description` 键是合法形状，不要当坏配置。
+2. manifest 的 inline `hooks` 字段**没有 wrapper**，它就是事件表本身；带 wrapper 地解析会把整个插件读成 0 条。
+3. `installed_plugins.json`（version 2）形状：`plugins.<id>` 是**数组**（每个 scope 一项），
+   取 `installPath`；没有这个文件就是「本机没装过市场插件」，不是读取失败。
+4. 插件的 `command` 一律写 `${CLAUDE_PLUGIN_ROOT}`（实测 8 条全是），且可能带
+   `if` / `asyncRewake` / `rewakeMessage` / `rewakeSummary` / `holdsTools`——本仓不实现，
+   但全部进 `unsupported` 点名（`if` 最要紧：忽略会让 hook 在不该跑的时候也跑）。

@@ -57,22 +57,49 @@ pub async fn run(
     // 实际超时 = min(handler 自己的 timeout, 本事件的剩余预算)：
     // 单条 hook 守时还不够，32 条各跑 600 秒同样能把一次工具调用拖成几小时。
     let timeout_ms = handler.timeout_ms.min(budget_ms.max(1));
+    // claude 契约里的三个占位符变量。插件来源的两条由 [`Handler::plugin`] 给出；
+    // 非插件来源填空串（而不是编一个路径）。
+    // 路径统一交给 [`shell_path`]：POSIX shell 必须用正斜杠（Windows 的 `C:\x` 在 bash 里
+    // 会被当成转义序列，变成 `C:x`），PowerShell 保留反斜杠。
+    let project_dir = shell_path(cwd, sh.is_powershell);
+    let plugin_root = handler
+        .plugin
+        .as_ref()
+        .map(|p| shell_path(&p.root, sh.is_powershell));
+    let plugin_data = handler
+        .plugin
+        .as_ref()
+        .map(|p| shell_path(&p.data, sh.is_powershell));
     let mut env = serde_json::Map::new();
-    // claude 契约里的三个占位符环境变量中，本仓能提供的是项目根；另外两个（插件根 /
-    // 插件数据目录）没有对应物，仍按空串注入以免脚本 `set -u` 直接失败。
     env.insert(
         "CLAUDE_PROJECT_DIR".into(),
-        serde_json::Value::String(cwd.to_string_lossy().into_owned()),
+        serde_json::Value::String(project_dir.clone()),
     );
     env.insert(
         "CLAUDE_PLUGIN_ROOT".into(),
-        serde_json::Value::String(String::new()),
+        serde_json::Value::String(plugin_root.clone().unwrap_or_default()),
     );
     env.insert(
         "CLAUDE_PLUGIN_DATA".into(),
-        serde_json::Value::String(String::new()),
+        serde_json::Value::String(plugin_data.clone().unwrap_or_default()),
     );
-    let mut cmd = crate::tools::exec::build_process(sh, &handler.command, cwd, Some(&env), true);
+    // 命令行里的 `${CLAUDE_PLUGIN_ROOT}` 在这里**内联展开**：PowerShell 根本不做 `$VAR` 展开
+    // （它要 `$env:VAR`），不展开的话插件 hook 在 PowerShell 机器上 100% 路径错。
+    let command = expand_placeholders(
+        &handler.command,
+        &[
+            ("CLAUDE_PROJECT_DIR", project_dir.as_str()),
+            (
+                "CLAUDE_PLUGIN_ROOT",
+                plugin_root.as_deref().unwrap_or_default(),
+            ),
+            (
+                "CLAUDE_PLUGIN_DATA",
+                plugin_data.as_deref().unwrap_or_default(),
+            ),
+        ],
+    );
+    let mut cmd = crate::tools::exec::build_process(sh, &command, cwd, Some(&env), true);
     let started = std::time::Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -158,6 +185,53 @@ pub async fn run(
     }
 }
 
+/// 路径 → shell 里的写法。POSIX shell 用正斜杠，PowerShell 保留反斜杠。
+///
+/// 不是「美化」：Windows 路径交给 bash 后 `\` 会被吃掉（`C:\Users` → `C:Users`），
+/// 而这类错位的表现是「文件不存在」——脚本自己的报错，与本仓无关。
+fn shell_path(p: &Path, is_powershell: bool) -> String {
+    let s = p.to_string_lossy().into_owned();
+    if is_powershell {
+        s
+    } else {
+        s.replace('\\', "/")
+    }
+}
+
+/// 展开 `${NAME}` / `$NAME`。只展开 `vars` 里列出的名字，其余**原样保留**给 shell
+/// （`${HOME}` / `$!` 等不能被动）。
+///
+/// 单途扫描：变量值里若含 `$`，不会被再展开一次（否则插件目录名里一个 `$` 就能注入命令）。
+fn expand_placeholders(input: &str, vars: &[(&str, &str)]) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' {
+            let braced = chars.get(i + 1) == Some(&'{');
+            let start = if braced { i + 2 } else { i + 1 };
+            let mut end = start;
+            while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+                end += 1;
+            }
+            let name: String = chars[start..end].iter().collect();
+            let stop = if braced && chars.get(end) == Some(&'}') {
+                end + 1
+            } else {
+                end
+            };
+            if let Some((_, v)) = vars.iter().find(|(k, _)| *k == name) {
+                out.push_str(v);
+                i = stop.max(i + 1);
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// 排空一个读取任务（2 秒兜底：孙进程仍占着管道时不能把工具轮挂住）。
 async fn drain(task: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
     match tokio::time::timeout(std::time::Duration::from_secs(2), task).await {
@@ -180,7 +254,38 @@ mod tests {
             timeout_ms: 10_000,
             detached: false,
             on_failure_block: false,
+            plugin: None,
         }
+    }
+
+    /// 只展开本仓认的三个变量，其余**原样**留给 shell：
+    /// `${HOME}` / `$!` 被动一下就变成另一条命令。
+    #[test]
+    fn 占位符只展开本仓认的三条() {
+        let got = expand_placeholders(
+            r#"bash "${CLAUDE_PLUGIN_ROOT}/h.sh" "$CLAUDE_PLUGIN_DATA" "${HOME}" $!"#,
+            &[
+                ("CLAUDE_PLUGIN_ROOT", "C:/p/root"),
+                ("CLAUDE_PLUGIN_DATA", "C:/p/data"),
+            ],
+        );
+        assert_eq!(got, r#"bash "C:/p/root/h.sh" "C:/p/data" "${HOME}" $!"#);
+    }
+
+    /// 变量值里再出现 `$` 也不能被展开一次（否则插件目录名里一个 `$` 就是命令注入）。
+    #[test]
+    fn 变量值里的美元符不会被再展开() {
+        let got = expand_placeholders("${A}", &[("A", "$B"), ("B", "boom")]);
+        assert_eq!(got, "$B");
+    }
+
+    /// Windows 路径交给 bash 后 `\` 会被吃掉（`C:\Users` → `C:Users`）：
+    /// POSIX shell 必须拿正斜杠，PowerShell 保留反斜杠。
+    #[test]
+    fn posix_shell拿正斜杠而powershell保留反斜杠() {
+        let p = Path::new("C:\\Users\\x\\.claude\\plugins\\cache");
+        assert_eq!(shell_path(p, false), "C:/Users/x/.claude/plugins/cache");
+        assert_eq!(shell_path(p, true), "C:\\Users\\x\\.claude\\plugins\\cache");
     }
 
     /// hook 必须能读到 stdin 里的 JSON（这是全部契约的基础）。

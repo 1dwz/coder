@@ -42,6 +42,12 @@
     两者都找不到时用本机 shell 并在日志里 `warn` 点名（那时 POSIX 写法的脚本会失败，
     所以守卫型 hook 应写 `"onFailure": "block"`）。`GET /api/hooks` 的 `shell` 字段就是
     这个选择的结果——排查「拦了却没拦」先看它。
+  - **插件（plugin）里的钩子也会装载**：`claude plugin install` 装上一个带 hooks 的插件后，
+    它的 `<插件根>/hooks/hooks.json` 与 manifest 的 `hooks` 字段（`.json` 路径或内联事件表）
+    直接生效，`${CLAUDE_PLUGIN_ROOT}` / `${CLAUDE_PLUGIN_DATA}` 会内联展开并注入环境变量
+    （POSIX shell 用正斜杠）。启用与否按 settings 的 `enabledPlugins` 三层逐键合并，
+    已安装但未提及视为启用、显式 `false` 才停用；`GET /api/hooks` 的 `plugins` 段说清
+    每个插件启没启、是哪一层关的。实测样本：官方 `security-guidance`（8 条 handler）。
   - **明确不支持**：`SessionStart` / `PreCompact` / `Notification` / `Subagent*` 等事件与
     `http` / `mcp_tool` / `prompt` / `agent` 型 handler——配了会被跳过并点名；
     `transcript_path` 恒为空串（对话在 SQLite，没有 JSONL 转写）。核对入口

@@ -38,6 +38,15 @@
 //!
 //! 不认识的 handler 类型（`http` / `mcp_tool` / `prompt` / `agent`）也记进
 //! [`Source::unsupported`] 并跳过——说清楚「配了但没跑」，而不是假装它有跑。
+//!
+//! # 两种文件形状
+//!
+//! 用户自己的配置（claude / codex / coder 落点）顶层有 `hooks` 包裹：
+//! `{ "hooks": { "PreToolUse": [...] } }`。插件的 `hooks/hooks.json` 也是这个形状
+//! （只是多一个可选的 `description` 键）。而**插件 manifest 的 inline `hooks` 字段没有包裹**
+//! ——它就是事件表本身（`{"PreToolUse": [...]}`）。所以本文件有两个入口：
+//! [`load_file`]（带包裹）与 [`load_events`]（裸事件表），共用同一个事件解析器
+//! [`parse_event_table`]。两处形状差异只在这里处理，下游只认 [`Source`]。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +59,19 @@ pub const MAX_HANDLERS_PER_EVENT: usize = 32;
 pub const MAX_MATCHER_CHARS: usize = 512;
 /// 单条 `command` 字符上限。
 pub const MAX_COMMAND_CHARS: usize = 4096;
+
+/// 插件来源的一个 handler 要知道「自己属于哪个插件」：两个路径变量由它算出来。
+///
+/// 两个字段一起走而不是只传 root，因为 `CLAUDE_PLUGIN_DATA` 的目录名是
+/// 「插件 id 把非 `[A-Za-z0-9_-]` 换成 `-`」，从 root 反推不回去（root 是
+/// `cache/<marketplace>/<name>/<version>`，与 id 不同构）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginRef {
+    /// 插件根：`${CLAUDE_PLUGIN_ROOT}`。
+    pub root: PathBuf,
+    /// 插件数据目录：`${CLAUDE_PLUGIN_DATA}`。
+    pub data: PathBuf,
+}
 
 /// 一个 hook handler。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +87,12 @@ pub struct Handler {
     /// 缺省（`false`）与 claude 一致：失败算「非阻塞错误」，动作照常进行。
     /// 守卫型 hook 必须显式打开它，否则脚本写错路径就成了一条永远放行的门。
     pub on_failure_block: bool,
+    /// 这条 handler 来自哪个插件；非插件来源是 `None`。
+    ///
+    /// 用途只有一件：执行时把 `CLAUDE_PLUGIN_ROOT` / `CLAUDE_PLUGIN_DATA` 指向真实路径。
+    /// 插件里的 hook 脚本 100% 靠这两个变量找自己的文件，给空串等于让它们全部失败
+    /// （而失败缺省不阻塞 = 静默不生效）。
+    pub plugin: Option<PluginRef>,
 }
 
 /// 一个 matcher 组：`matcher` 命中时跑其中的全部 handler。
@@ -78,7 +106,8 @@ pub struct Group {
 #[derive(Debug, Clone)]
 pub struct Source {
     pub path: PathBuf,
-    pub layer: &'static str,
+    /// 层名。`&'static str` 曾够用，插件来源要带插件 id（运行期才知道），故改成 `String`。
+    pub layer: String,
     /// 事件名 → matcher 组。键是本仓认识的 5 个事件之一（大小写按 claude 原样）。
     pub groups: BTreeMap<String, Vec<Group>>,
     /// `disableAllHooks` 的**原始值**：`Some(true)` = 关掉全部 hook，`Some(false)` = 明确打开，
@@ -128,8 +157,12 @@ pub fn default_timeout_ms(event: &str) -> u64 {
 ///
 /// codex 的四个真实落点（官方文档）：`~/.codex/hooks.json`、项目内 `.codex/hooks.json`、
 /// `$CODEX_HOME/hooks.json`，以及 Windows 的 `%ProgramData%\OpenAI\Codex\hooks.json`。
-/// **不读** `.codex/config.toml` 里的内联 `[hooks]` 表与插件自带的 `hooks/hooks.json`
-/// （TOML 解析与插件信任链是另一件事，硬做一半比不做更糟）。
+/// **不读** `.codex/config.toml` 里的内联 `[hooks]` 表（TOML 解析是另一件事）。
+///
+/// 插件自带的 hooks（`<插件根>/hooks/hooks.json` 与 manifest 的 `hooks` 字段）
+/// **不在这里**：它们的启用状态要先看 `enabledPlugins`，不是「文件存在就生效」。
+/// 那一层在 [`crate::hooks::plugins`]：它把每个启用插件的 hooks 也解成 [`Source`]，
+/// 与本函数的落点一起交给 [`crate::hooks::HookSet`] 装配。
 pub fn candidates(cwd: &str) -> Vec<(PathBuf, &'static str)> {
     let mut out: Vec<(PathBuf, &'static str)> = Vec::new();
     if let Some(home) = user_home() {
@@ -175,13 +208,13 @@ fn user_home() -> Option<PathBuf> {
 }
 
 /// 读并解析一个落点。文件不存在 → `None`（不是错误：绝大多数工作区没有 hook 配置）。
-pub fn load_file(path: &Path, layer: &'static str) -> Option<Source> {
+pub fn load_file(path: &Path, layer: &str) -> Option<Source> {
     if !path.is_file() {
         return None;
     }
     let mut src = Source {
         path: path.to_path_buf(),
-        layer,
+        layer: layer.to_string(),
         groups: BTreeMap::new(),
         disable_all: None,
         errors: Vec::new(),
@@ -218,6 +251,38 @@ pub fn load_file(path: &Path, layer: &'static str) -> Option<Source> {
         src.errors.push("`hooks` 必须是对象".into());
         return Some(src);
     };
+    parse_event_table(&mut src, events, None);
+    Some(src)
+}
+
+/// 读一份**裸事件表**（没有 `hooks` 包裹）——插件 manifest 的 inline `hooks` 字段就是这个形状。
+///
+/// 与 [`load_file`] 共用 [`parse_event_table`]：两处的「哪个事件 / 哪个字段不认识」判据
+/// 只许有一份，否则插件里的配置与本仓自己的配置会得到不同的对待。
+pub fn load_events(
+    events: &serde_json::Map<String, serde_json::Value>,
+    label: PathBuf,
+    layer: &str,
+    plugin: Option<&PluginRef>,
+) -> Source {
+    let mut src = Source {
+        path: label,
+        layer: layer.to_string(),
+        groups: BTreeMap::new(),
+        disable_all: None,
+        errors: Vec::new(),
+        unsupported: Vec::new(),
+    };
+    parse_event_table(&mut src, events, plugin);
+    src
+}
+
+/// 事件表 → [`Source::groups`]。`plugin` 非空时逐条写进 [`Handler`]（供执行期取插件路径）。
+fn parse_event_table(
+    src: &mut Source,
+    events: &serde_json::Map<String, serde_json::Value>,
+    plugin: Option<&PluginRef>,
+) {
     for (event, value) in events {
         if !SUPPORTED_EVENTS.contains(&event.as_str()) {
             src.unsupported
@@ -243,12 +308,13 @@ pub fn load_file(path: &Path, layer: &'static str) -> Option<Source> {
             };
             let mut handlers: Vec<Handler> = Vec::new();
             for (j, h) in list.iter().enumerate() {
-                match parse_handler(event, h) {
+                match parse_handler(event, h, plugin) {
                     Ok(handler) => {
-                        // codex 专有的三个字段本仓不实现，但它们**会改变行为**（尤其
-                        // `commandWindows` 是「在 Windows 上换一条命令跑」），
-                        // 所以不能静静吃掉：进 `unsupported`，`/api/hooks` 与启动日志都会点名。
-                        for field in ["commandWindows", "additionalContextLimit", "statusMessage"] {
+                        // 认识但**未实现**的字段：它们都会改变行为（`commandWindows` 是「Windows 上
+                        // 换一条命令」、「 `if` 是「只在命令匹配时才跑」），静静吃掉比报错危险，
+                        // 所以进 `unsupported`，`/api/hooks` 与启动日志都会点名。
+                        // 两个来源：codex 的专有字段、claude 插件里新加的字段。
+                        for field in UNSAFE_TO_IGNORE_FIELDS {
                             if h.get(field).is_some() {
                                 src.unsupported.push(format!(
                                     "{event}[{i}].hooks[{j}] 的 `{field}` 本仓不实现（已忽略，其余字段照常生效）"
@@ -281,7 +347,20 @@ pub fn load_file(path: &Path, layer: &'static str) -> Option<Source> {
             src.groups.insert(event.clone(), parsed);
         }
     }
-    Some(src)
+}
+
+/// 把一份已解析的配置标记为「来自某个插件」：逐条 handler 写入 [`PluginRef`]。
+///
+/// 为什么不在 [`load_file`] 里带参数：那个函数还服务用户自己的落点（那里的 handler 没有插件根）。
+/// 插件只是「先读文件、再标来源」——两件事分开，用户配置的签名不会因为插件而变脏。
+pub fn attach_plugin(src: &mut Source, plugin: &PluginRef) {
+    for groups in src.groups.values_mut() {
+        for g in groups.iter_mut() {
+            for h in g.handlers.iter_mut() {
+                h.plugin = Some(plugin.clone());
+            }
+        }
+    }
 }
 
 /// 解析失败的两种形态：**不支持**（说清是哪类）与**写坏了**（说清哪条）。
@@ -291,7 +370,28 @@ enum Unsupported {
     Bad(String),
 }
 
-fn parse_handler(event: &str, h: &serde_json::Value) -> Result<Handler, Unsupported> {
+/// 认识但**不实现**、且**不能静默吃掉**的 handler 字段（它们都会改变行为）。
+///
+/// 两个来源：codex 的专有字段（`commandWindows` / `additionalContextLimit` / `statusMessage`）
+/// 与 claude 插件配置里新加的字段（`holdsTools` / `if` / `asyncRewake` / `rewakeMessage` /
+/// `rewakeSummary`）。`if` 尤其重要：忽略它会让 hook 在**不该跑的时候也跑**（官方 security-guidance
+/// 插件用它把 LLM 审查限定在 `git commit` / `git push` 那条命令上）。
+pub const UNSAFE_TO_IGNORE_FIELDS: &[&str] = &[
+    "commandWindows",
+    "additionalContextLimit",
+    "statusMessage",
+    "holdsTools",
+    "if",
+    "asyncRewake",
+    "rewakeMessage",
+    "rewakeSummary",
+];
+
+fn parse_handler(
+    event: &str,
+    h: &serde_json::Value,
+    plugin: Option<&PluginRef>,
+) -> Result<Handler, Unsupported> {
     let kind = h
         .get("type")
         .and_then(|v| v.as_str())
@@ -333,6 +433,7 @@ fn parse_handler(event: &str, h: &serde_json::Value) -> Result<Handler, Unsuppor
         timeout_ms,
         detached,
         on_failure_block,
+        plugin: plugin.cloned(),
     })
 }
 
@@ -427,7 +528,7 @@ mod tests {
         // 截断会把命令变成另一条命令并照样执行 —— 比不跑危险得多。
         let long = "x".repeat(MAX_COMMAND_CHARS + 1);
         let h = serde_json::json!({ "type": "command", "command": long });
-        match parse_handler("PreToolUse", &h) {
+        match parse_handler("PreToolUse", &h, None) {
             Err(Unsupported::Bad(msg)) => assert!(msg.contains("已跳过"), "{msg}"),
             other => panic!("超长命令必须被拒绝: {other:?}"),
         }
@@ -436,7 +537,7 @@ mod tests {
     #[test]
     fn 非command类型进unsupported而不是errors() {
         let h = serde_json::json!({ "type": "http", "url": "http://x" });
-        match parse_handler("PreToolUse", &h) {
+        match parse_handler("PreToolUse", &h, None) {
             Err(Unsupported::Kind(k)) => assert_eq!(k, "http"),
             _ => panic!("http 型应归「不支持」"),
         }

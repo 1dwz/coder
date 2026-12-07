@@ -903,6 +903,8 @@ register('⑩ 反引号里的路径前缀必须真的存在于仓库里（目录
   const NON_REPO_PREFIXES = new Set([
     // 运行期用户可能创建的位置（「现在不存在」是正常状态，见 RUNTIME_PATHS）
     '.pi', '.qoder', '.claude', '.codex', '.cursor', '.github', 'specs', 'home', 'tmp', 'var', 'usr',
+    // claude 插件自己的目录约定（住在用户主目录的 `.claude/plugins` 或插件根内，不在本仓）
+    '.claude-plugin',
     // 构建生成物：本仓 `.gitignore` 掉、从不入库，写到它们不是死链
     'dist', 'target', 'node_modules',
     // 一次性探针脚本的落点（`AGENTS.md` 要求写在 `.tmp/`、同一轮清理干净）：
