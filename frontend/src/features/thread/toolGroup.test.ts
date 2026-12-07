@@ -125,3 +125,40 @@ describe('折叠决策', () => {
     expect(collapseDecision(running, true)).toBe('collapsed')
   })
 })
+
+/**
+ * 「没有结果」与「正在跑」必须分成两档。
+ *
+ * `ToolProbe.result === undefined` 只说明「这次调用没有结果」（被中断、或 live 层里
+ * 工具已结束但结果还没到），而 `running` 才是「此刻真有人在等它」。合成一档的后果是
+ * 只读段头对一段永远不会有结果的调用写「进行中」，或者（另一头）当成全部成功的 `ok`。
+ *
+ * 反向对照：
+ * - 删掉 `summarizeRun` 里 `else if (it.result === undefined) interrupted += 1`
+ *   → 第一条红（interrupted 变 0）；
+ * - 删掉 `collapseDecision` 里 `if (s.interrupted > 0) return 'expanded'` → 第二条红。
+ */
+describe('中断与进行中分家', () => {
+  const readonly = (n: number, result?: string) => ({
+    view: 'read_file',
+    args: { path: `a${n}.rs` },
+    result,
+  })
+
+  it('有 view、无结果、没人等在等 = 中断（不是进行中）', () => {
+    const s = summarizeRun([readonly(1), readonly(2), readonly(3), readonly(4)])
+    expect(s.running).toBe(false)
+    expect(s.interrupted).toBe(4)
+  })
+
+  it('段内有中断就不折叠（折了等于把四条没有结果的调用藏掉）', () => {
+    const s = summarizeRun([readonly(1), readonly(2), readonly(3), readonly(4)])
+    expect(collapseDecision(s, false)).toBe('expanded')
+  })
+
+  it('running 仍是独立一档：有人等它时才叫进行中', () => {
+    const s = summarizeRun([{ ...readonly(1), running: true }, readonly(2), readonly(3), readonly(4)])
+    expect(s.running).toBe(true)
+    expect(s.interrupted).toBe(3)
+  })
+})

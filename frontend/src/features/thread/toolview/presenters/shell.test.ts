@@ -125,3 +125,25 @@ describe('命令卡的 description 参数', () => {
     expect(v.verb).toBe('后台')
   })
 })
+
+/**
+ * 还没有结果时不得报「0 行」。
+ *
+ * `result === undefined` 说的是「这次调用没有结果」（仍在跑、或被中断），与「跑完了但
+ * 一个字都没输出」（`''`）是两件事。旧实现两者不分，于是刚发出的命令在折叠行上就写着
+ * 「0 行」——读起来像「它已经跑完了，只是没有输出」（2026-12 审查 P3）。
+ *
+ * 反向对照：把 `hasResult` 那层判断删掉（回到无条件数行）→ 第一条红，
+ * 而第二条（空串确实报 0 行）在两种实现下都绿——它守的是另一头，不能省。
+ */
+describe('commandView · 无结果时的读数', () => {
+  it('没有结果时两格都空着', () => {
+    const v = commandView({ command: 'cargo test' }, undefined, 'run_command')
+    expect(v.stats.map((s) => s.text)).toEqual(['', ''])
+  })
+
+  it('有结果但输出为空，仍如实报 0 行', () => {
+    const v = commandView({ command: 'cargo test' }, '', 'run_command')
+    expect(v.stats[0]?.text).toBe('0 行')
+  })
+})

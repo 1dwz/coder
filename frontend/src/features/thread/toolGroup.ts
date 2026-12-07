@@ -93,6 +93,14 @@ export type RunSummary = {
   running: boolean
   /** 失败条数（>0 时不允许折叠）。 */
   failed: number
+  /**
+   * **中断**条数：「没有结果、但也确实没有任何 run 在等它」。
+   *
+   * 与 `running` 必须分开：历史里的调用本来就已结束，没有结果行的那条是被中断的。
+   * 合成一档的后果是折叠行对一个几天前被中断的段永久写着「进行中」，或者（另一头）
+   * 被当成全部成功的 `ok`（2026-12 审查 P2）。
+   */
+  interrupted: number
   /** 按动词归并的摘要文案：`读取 3 · 搜索 1`。 */
   text: string
 }
@@ -109,14 +117,17 @@ export function summarizeRun<T extends ToolProbe>(items: T[]): RunSummary {
   const counts = new Map<string, number>()
   let running = false
   let failed = 0
+  let interrupted = 0
   for (const it of items) {
     const v = present(String(it.view ?? ''), it.args, it.result)
     if (it.failed === true || v.state?.tone === 'fail' || v.sev === 3) failed += 1
     if (it.running === true) running = true
+    // 没有结果、又没人在等它 = 被中断（判据与 `RowView` 的 `noResult` 同源）。
+    else if (it.result === undefined) interrupted += 1
     counts.set(v.verb, (counts.get(v.verb) ?? 0) + 1)
   }
   const text = [...counts].map(([verb, n]) => `${verb} ${n}`).join(' · ')
-  return { total: items.length, running, failed, text }
+  return { total: items.length, running, failed, interrupted, text }
 }
 
 /** 折叠决策：`collapsed` = 只留折叠头与展开入口，`expanded` = 逐条铺开。 */
@@ -131,7 +142,9 @@ export type RunDecision = 'collapsed' | 'expanded'
  *    一开始跑又弹开、跑完再折 —— 屏幕上来回跳。折一次就锁住，后续条目直接进组。
  * 3. 条数不够 → 展开（`READ_ONLY_COLLAPSE_MIN`）。
  * 4. 还在跑 → 展开（首次定型前不折，避免行突然消失）。
- * 5. 其余 → 折叠。
+ * 5. **有中断 → 展开**：中断条是不确定的东西，与「还在跑」同理不能折（见条 4）。
+ *    折起来只会剩下一个「只读 4 · ok」，用户根本不知道自己少了四条结果。
+ * 6. 其余 → 折叠。
  *
  * `latched` 由渲染层持有（组件本地 state，不跨会话、不落库）。
  */
@@ -140,5 +153,6 @@ export function collapseDecision(s: RunSummary, latched: boolean): RunDecision {
   if (latched) return 'collapsed'
   if (s.total < READ_ONLY_COLLAPSE_MIN) return 'expanded'
   if (s.running) return 'expanded'
+  if (s.interrupted > 0) return 'expanded'
   return 'collapsed'
 }

@@ -18,15 +18,25 @@ export function useSaveWithNotice() {
   const actions = useSettingsActions()
   const notifyError = useNotice((s) => s.notifyError)
   const notifyInfo = useNotice((s) => s.notifyInfo)
-  return async (patch: SettingsPatch, what: string) => {
+  /**
+   * 返回**是否真的存上了**。
+   *
+   * 为何必须把结果告诉调用方：数字框提交后就直接把新值显示出来（用户不能对着一个
+   * 自己刚敲的数字还被显示成旧值），而保存一失败，框里就留着一个库里不存在的值，
+   * 与文件头那条「保存失败后不动本地读数」正好相反。上层据此把框退回服务端读数。
+   * 失败已经在这里报过，所以**不抛**——抛了会变 unhandled rejection。
+   */
+  return async (patch: SettingsPatch, what: string): Promise<boolean> => {
     try {
       await actions.save(patch)
       notifyInfo(`${what}已保存`)
+      return true
     } catch (e) {
       // 只写错误这一条。旧实现在这之后还跟了一句 `notify('')`——那是**清空**通道，
       // 会把刚写进去的失败原因当场抹掉（`makeNotice` 对空串返回 null），于是用户
       // 看到的是「保存失败」四个字之后什么都没有。删掉它就是修复。
       notifyError(e, `${what}保存失败`)
+      return false
     }
   }
 }

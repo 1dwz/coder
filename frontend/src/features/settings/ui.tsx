@@ -68,13 +68,37 @@ export function NumField({
   hint?: string
   value: number | ''
   range: { min: number; max: number; step?: number; fallback: number }
-  onCommit: (v: number) => void
+  /**
+   * 提交一个值。
+   *
+   * 允许返回 `false`（或解析为 `false` 的 Promise）表示**未落盘**：那时输入框会退回
+   * 服务端读数。不返回任何东西的调用方（比如弹窗内的本地草稿）保持原样。
+   */
+  onCommit: (v: number) => void | boolean | Promise<void | boolean>
   id: string
   suffix?: string
 }) {
   const [text, setText] = useState(String(value ?? ''))
   const [error, setError] = useState<string | null>(null)
   const step = range.step && range.step > 0 ? range.step : 1
+  /**
+   * 提交并把「没存上」退回来。
+   *
+   * 旧实现只 `setText(新值)` 就完事：保存失败时框里留着那个**库里根本不存在**的数字，
+   * 而提示条一闪而过——下次重渲染才被服务端读数掰回去。而 `onCommit` 现在会告诉
+   * 我们成没成（`useSaveWithNotice` 返回 `boolean`），退回去不必等重渲染。
+   *
+   * 只接受 `false` 当失败：`undefined` / `void` 是「本地草稿，无需落盘」，不能当错报。
+   */
+  const commitValue = (next: number) => {
+    if (next === value) return
+    const res = onCommit(next) as unknown
+    if (res && typeof (res as Promise<unknown>).then === 'function') {
+      void (res as Promise<unknown>).then((ok) => {
+        if (ok === false) setText(String(value ?? ''))
+      })
+    }
+  }
   /** 聚焦标记：聚焦期间外部读数（保存后的重读）不能改写用户正在敲的这一位。 */
   const focused = useRef(false)
   /**
@@ -121,7 +145,7 @@ export function NumField({
       clampedCommit.current = null
     }
     setText(String(parsed))
-    if (parsed !== value) onCommit(parsed)
+    commitValue(parsed)
   }
 
   /** 步进 / 滚轮共用的入口：在当前值（或已输入但未提交的文本）上加减一档。 */
@@ -133,7 +157,7 @@ export function NumField({
     // 否则它会在下一次外部重读时把一条已经不成立的提示留下来。
     clampedCommit.current = null
     setText(String(next))
-    if (next !== value) onCommit(next)
+    commitValue(next)
   }
 
   return (

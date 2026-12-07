@@ -78,8 +78,18 @@ export function ReadOnlyRun<T extends ToolProbe>({
   }
 
   const collapsed = choice === 'closed' ? true : choice === 'open' ? false : decision === 'collapsed'
-  const tone = summary.failed > 0 ? 'fail' : summary.running ? 'run' : 'ok'
-  const label = summary.failed > 0 ? `失败 ${summary.failed}` : summary.running ? '进行中' : 'ok'
+  // 三档胶囊：失败 / 进行中 / **已中断**，剩下才是 ok。
+  // 「已中断」派给 `run` 的配色（它不是成功，也不是失败），而文案必须自己说出来——
+  // 否则用户读到的是「ok」，而实际上那几条调用根本没有结果（2026-12 审查 P2）。
+  const tone = summary.failed > 0 ? 'fail' : summary.running ? 'run' : summary.interrupted > 0 ? 'run' : 'ok'
+  const label =
+    summary.failed > 0
+      ? `失败 ${summary.failed}`
+      : summary.running
+        ? '进行中'
+        : summary.interrupted > 0
+          ? `已中断 ${summary.interrupted}`
+          : 'ok'
 
   return (
     <ToolHead

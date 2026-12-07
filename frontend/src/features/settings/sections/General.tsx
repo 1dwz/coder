@@ -225,7 +225,7 @@ function AskSection({ settings }: { settings: Settings }) {
           range={ASK_TIMEOUT_OPTIONS}
           value={settings.ask_timeout_secs}
           hint={`无人作答的提问最多等多久（范围 ${ASK_TIMEOUT_OPTIONS.min}–${ASK_TIMEOUT_OPTIONS.max}）。超时即作废本次提问，由模型按自己的判断继续。`}
-          onCommit={(v) => void save({ ask_timeout_secs: v }, '普通提问超时')}
+          onCommit={(v) => save({ ask_timeout_secs: v }, '普通提问超时')}
         />
       </Grid>
     </Section>
@@ -275,7 +275,7 @@ function GoalSection({ settings }: { settings: Settings }) {
           range={GOAL_BUDGET_OPTIONS}
           value={settings.goal_max_token_budget ?? 0}
           hint="0 = 不设上限。设置后：模型新建目标未显式给预算时默认用它；任何超过它的预算都会被拒绝。"
-          onCommit={(v) => void save({ goal_max_token_budget: v }, '目标预算上限')}
+          onCommit={(v) => save({ goal_max_token_budget: v }, '目标预算上限')}
         />
       </Grid>
       <p className="f-set__hint">

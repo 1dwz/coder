@@ -368,8 +368,17 @@ function AssistantText({
  * 已经结束**——没有结果行的那条是被中断的，把它当「还在跑」正好让它不进折叠组
  * （不确定的东西不折）。
  */
-function probeOfRow(r: ThreadToolRow): ToolProbe {
-  return { view: r.view, args: r.args, result: r.result, running: r.result === undefined }
+function probeOfRow(r: ThreadToolRow, liveCalls?: ReadonlySet<string>): ToolProbe {
+  // **「没有结果」不等于「正在跑」**：历史里没有结果行的调用是被中断的（`messages` 表
+  // 没有状态列），只有 `liveCalls` 说它此刻真的还在等，才算 running。
+  // 不分这两件事时，一段几天前被中断的只读调用在组头上永久写着「进行中」——
+  // 刷新多少次都一样（2026-12 审查 P2）。判据与 `RowView` 的 `noResult` 同源。
+  return {
+    view: r.view,
+    args: r.args,
+    result: r.result,
+    running: r.result === undefined && (liveCalls?.has(r.callId) ?? false),
+  }
 }
 
 /**
@@ -395,7 +404,7 @@ function HistoryTools({
             key={`ro-${part.items[0]!.key}`}
             items={part.items}
             keyOf={(r) => r.key}
-            probe={probeOfRow}
+            probe={(r) => probeOfRow(r, liveCalls)}
             renderItem={(r) => <RowView row={r} sessionId={sessionId} liveCalls={liveCalls} />}
           />
         ) : (

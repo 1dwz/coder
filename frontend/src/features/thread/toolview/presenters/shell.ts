@@ -86,16 +86,29 @@ export function commandView(args: unknown, result: string | undefined, toolName:
   //
   // 行数口径：非空行；**0 行也报**——空白输出确实可能是 0 行，不报会让这一行
   // 看起来像「这个工具没有行数这个概念」。
-  const total = [...parsed.stdout.split('\n'), ...(parsed.stderr ?? '').split('\n')].filter((l) => l !== '').length
-  stats.push({ text: `${total} 行` })
+  //
+  // 但 **`result === undefined`（还没有结果：在跑、或被中断）不是「0 行」**：
+  // 那时两格都该空着。旧实现无条件数行，于是一个刚发出、或永远不会有结果的命令
+  // 在折叠行上写着「0 行」（2026-12 审查 P3）。判据与其余展示器一致——它们
+  // 都拿 `result === undefined` 当「没结果」，不自报成功，也不自报体积。
+  const hasResult = result !== undefined
+  const total = hasResult
+    ? [...parsed.stdout.split('\n'), ...(parsed.stderr ?? '').split('\n')].filter((l) => l !== '').length
+    : undefined
+  stats.push({ text: total === undefined ? '' : `${total} 行` })
   // 第二格给 stderr 行数（没有 stderr 就空着）。**退出码不进读数格**：
   // 成败只归状态胶囊与左侧语义条，同一件事画两处会出现「胶囊说 ok、读数说失败」。
   //
   // 文案用「异常 N 行」而不是 `err N 行`：整行其余部分全是中文（`读 100–200 行` /
   // `共 4785 行`），夹一个英文缩写读起来是两个系统拼的；而且它更宽——真机实测
   // `err 100 行`（6 字符）63px vs `异常 100 行` 59px，而格子是按最宽读数定的。
-  const errLines = (parsed.stderr ?? '').split('\n').filter((l) => l !== '').length
-  stats.push({ text: errLines > 0 ? `异常 ${errLines} 行` : '', tone: errLines > 0 ? 'del' : undefined })
+  const errLines = hasResult
+    ? (parsed.stderr ?? '').split('\n').filter((l) => l !== '').length
+    : undefined
+  stats.push({
+    text: errLines !== undefined && errLines > 0 ? `异常 ${errLines} 行` : '',
+    tone: errLines !== undefined && errLines > 0 ? 'del' : undefined,
+  })
 
   const target =
     command ??
