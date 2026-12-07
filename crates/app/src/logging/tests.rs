@@ -161,3 +161,79 @@ fn 去ANSI只吞转义序列不吞正文() {
     // 单独的 ESC 不是 CSI：也原样保留（不猜作者意图）。
     assert_eq!(strip_ansi(b"e\x1bx"), b"e\x1bx");
 }
+
+/// **落盘失败到点重开，而不是永久放弃**。
+///
+/// 反例（修前，2026-12 复核）：`Inner::write_at` 一次写失败就把 `self.file` 置 `None`
+/// 并且**再不重试**，注释写的是「避免每条日志都打一次盘」。而唯一的生产调用点是
+/// `RollingGuard::write` 里的 `let _ = g.write_at(...)`——这个 Err 被完全丢弃。
+/// 后果：一次杀毒锁文件 / 瞬时 EIO / 磁盘写满，当天剩下的**最长 24 小时**日志全部只进
+/// stdout，而看门狗拉起的进程 stdout 无处可去，等于全丢；且 `/api/health` 里没有任何
+/// 读数能看见「落盘已经降级」。恰恰是事故窗口的日志最需要它。
+///
+/// 判据四段（缺一段就是假护栏）：
+/// 1. 写失败后**降级读数可见**（`disk_ok=false` + `failed_writes` 计数），且排了重试；
+/// 2. 未到重试时刻不反复打盘（窗口内写入直接返回 Ok，计数不涨）；
+/// 3. 到点后**真的重开并写进去**（文件里能看到新行）；
+/// 4. 重开成功后读数回到 `disk_ok=true`，`reopens` 单调证明自愈发生过。
+///
+/// 反向对照：把 `write_at` 里的 `if self.file.is_none() && self.retry_due() { self.reopen() }`
+/// 删掉（回到「永久放弃」）→ 第 3、4 段红。
+#[test]
+fn 落盘失败后到点重开而不是永久放弃() {
+    sink_state::reset();
+    let d = dir("logging-recover");
+    let w = RollingFiles::new(d.clone()).expect("临时目录可写");
+    w.write_at("2026-12-08", b"before\n").unwrap();
+
+    // 把内部句柄换成一个**只读**句柄：写入必然失败（Windows 上 access denied）。
+    {
+        let mut g = w.inner.lock().unwrap();
+        let ro = File::open(d.join(CURRENT_LOG)).expect("只读打开当前日志");
+        g.file = Some(ro);
+    }
+    assert!(
+        w.write_at("2026-12-08", b"will fail\n").is_err(),
+        "只读句柄上的写入必须报错（构造失败场景）"
+    );
+
+    let snap = disk_sink();
+    assert!(!snap.disk_ok, "写失败后必须如实报出已降级");
+    assert_eq!(snap.failed_writes, 1, "失败次数要计数");
+    assert!(
+        snap.degraded_since_ms.is_some(),
+        "降级起点必须可查（否则无法判断「丢了多久的日志」）"
+    );
+    {
+        let g = w.inner.lock().unwrap();
+        assert!(
+            g.retry_at.is_some(),
+            "必须排一次重试，而不是把文件句柄永久丢掉"
+        );
+    }
+
+    // 窗口内：不反复打盘，也不该被算成又一次失败。
+    assert!(w.write_at("2026-12-08", b"within window\n").is_ok());
+    assert_eq!(
+        disk_sink().failed_writes,
+        1,
+        "重试窗口内不得每条日志都试一次开文件"
+    );
+
+    // 到点：把重试时刻拨到过去，再写必须真的重开并落进文件。
+    {
+        let mut g = w.inner.lock().unwrap();
+        g.retry_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    }
+    w.write_at("2026-12-08", b"after reopen\n").unwrap();
+
+    let got = read(&d.join(CURRENT_LOG));
+    assert!(
+        got.contains("after reopen"),
+        "重开之后必须真的写进文件，实际内容: {got:?}"
+    );
+    let snap = disk_sink();
+    assert!(snap.disk_ok, "重开成功后必须回到 disk_ok");
+    assert!(snap.reopens >= 1, "重开次数要留下证据");
+    sink_state::reset();
+}

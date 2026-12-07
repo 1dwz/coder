@@ -211,6 +211,8 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     // ② 主动探测在这里给不出可信答案 —— 实测上游 chat 连续报错时 `GET /v1/models` 仍返回 200，
     //   探测会把红说成绿。宁可只报告「上一次真的发生了什么」。
     let last_llm = crate::llm::last_llm_call();
+    // 日志落盘的降级读数（进程级静态量，见 `logging::disk_sink`）。
+    let log_disk = crate::logging::disk_sink();
     let llm_age_secs = last_llm.as_ref().and_then(|c| {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -298,6 +300,21 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             // `answered_total` 是单调计数，只看趋势用（判断投递通道是否真的在工作）。
             "pending": ask.pending,
             "answered_total": ask.answered_total,
+        },
+        "logging": {
+            // 落盘日志的状态（`coder.log` 是否还在写）。
+            //
+            // 为何必须有：写文件失败时实现会降级为「只进 stdout」，而看门狗拉起的进程
+            // stdout 无处可去——降级期间**所有日志都丢**，恰好是事故窗口最需要它的时刻。
+            // 没有这个分区，「日志里查不到原因」与「事故没日志」无法区分。
+            // `disk_ok=false` 表示正在降级：`degraded_since_ms` 是起点，
+            // `reopens` 单调证明自愈真的发生过（实现每 `retry_after_secs` 重试一次开文件）。
+            // **不影响 `status`**：日志丢了进程仍然可用，重启也修不好一个被占用的文件。
+            "disk_ok": log_disk.disk_ok,
+            "degraded_since_ms": log_disk.degraded_since_ms,
+            "failed_writes": log_disk.failed_writes,
+            "reopens": log_disk.reopens,
+            "retry_after_secs": crate::logging::REOPEN_AFTER_SECS,
         },
         "residents": {
             // 常驻后台任务的存活读数。

@@ -38,6 +38,84 @@ pub const LOG_DIR_NAME: &str = "logs";
 /// 当日（正在写）的日志文件名。它**永远不被清理**。
 pub const CURRENT_LOG: &str = "coder.log";
 
+/// 落盘失败后多久允许再试一次开文件。
+///
+/// 为什么需要重试，以及为什么是 60 秒：
+/// 写失败的原因几乎都是**暂时的**——杀毒软件临时锁文件、一次 EIO、磁盘满之后用户腾了空间。
+/// 修前实现是「一次失败就永久放弃」（`self.file = None` 后再也不打开），于是当天剩下的
+/// **最长 24 小时**日志全部只进 stdout，而看门狗拉起的进程 stdout 无处可去 ——
+/// 事故窗口的日志恰好全丢，且没有任何读数能看见。60 秒是「不让每条日志都打一次盘」
+/// 与「恢复后最多丢一分钟日志」之间的取舍：一轮维护周期内必然恢复。
+pub const REOPEN_AFTER_SECS: u64 = 60;
+
+/// 落盘降级的进程级读数（`/api/health` 直接读，无需拿到 writer 句柄）。
+///
+/// 为什么用静态原子量而不是从 `RollingFiles` 里读：writer 被 `tracing_subscriber`
+/// 独占持有，健康端点没有它的句柄；而「落盘是不是已经降级」必须能被外部问到
+/// （否则「日志里查不到原因」与「事故没日志」无法区分）。
+mod sink_state {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// 降级开始时刻（Unix 毫秒）；0 = 正常。
+    static DEGRADED_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+    /// 累计写失败次数（单调）。
+    static FAILED_WRITES: AtomicU64 = AtomicU64::new(0);
+    /// 累计成功重开次数（单调）——证明自愈真的发生过。
+    static REOPENS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn mark_degraded(at_ms: u64) {
+        // 只在**进入**降级时记时刻：连续失败不该把降级起点一直往后推。
+        let _ = DEGRADED_SINCE_MS.compare_exchange(
+            0,
+            at_ms.max(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        FAILED_WRITES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn mark_reopened() {
+        DEGRADED_SINCE_MS.store(0, Ordering::Relaxed);
+        REOPENS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn snapshot() -> super::DiskSink {
+        let ms = DEGRADED_SINCE_MS.load(Ordering::Relaxed);
+        super::DiskSink {
+            disk_ok: ms == 0,
+            degraded_since_ms: (ms != 0).then_some(ms),
+            failed_writes: FAILED_WRITES.load(Ordering::Relaxed),
+            reopens: REOPENS.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 测试用：把读数复位，避免全局状态串到别的用例。
+    #[cfg(test)]
+    pub(super) fn reset() {
+        DEGRADED_SINCE_MS.store(0, Ordering::Relaxed);
+        FAILED_WRITES.store(0, Ordering::Relaxed);
+        REOPENS.store(0, Ordering::Relaxed);
+    }
+}
+
+/// 日志落盘的当前状态（`/api/health` 的 `logging` 分区）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSink {
+    /// `false` = 已降级为「只进 stdout」，文件没在写。
+    pub disk_ok: bool,
+    /// 降级开始时刻（Unix 毫秒）；`None` = 正常。
+    pub degraded_since_ms: Option<u64>,
+    /// 累计写失败次数。
+    pub failed_writes: u64,
+    /// 累计成功重开次数。
+    pub reopens: u64,
+}
+
+/// 读日志落盘状态（供 `/api/health`；不参与 `status` 判定，见 `health::snapshot`）。
+pub fn disk_sink() -> DiskSink {
+    sink_state::snapshot()
+}
+
 /// 轮转后的历史日志前缀，完整形态 `coder.log.YYYY-MM-DD`。
 const ROTATED_PREFIX: &str = "coder.log.";
 
@@ -49,6 +127,14 @@ pub fn log_dir(data_dir: &Path) -> PathBuf {
 /// 今天（本地时区）的 `YYYY-MM-DD`。
 pub fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// 当前 Unix 毫秒（取不到时退化为 0；只用于读数，不参与判定）。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn parse_date(s: &str) -> Option<chrono::NaiveDate> {
@@ -68,15 +154,23 @@ struct Inner {
     dir: PathBuf,
     /// 当前 `coder.log` 属于哪一天。
     date: String,
-    /// `None` = 开不出文件（降级为纯 stdout，不再重试，避免每条日志都打一次盘）。
+    /// `None` = 当前没有可用文件（降级为纯 stdout，**到 [`REOPEN_AFTER_SECS`] 后重试**）。
     file: Option<File>,
+    /// 下次允许重开文件的时刻（`None` = 不需要重开）。
+    retry_at: Option<std::time::Instant>,
 }
 
 impl Inner {
     /// 写一次；跨天则先轮转。
     ///
-    /// 文件写入失败**不上抛**：日志写不进去不该影响业务，静默降级为仅 stdout
-    /// （`self.file` 置 `None` 后不再尝试，避免反复失败刷屏）。
+    /// 文件写入失败**不上抛**：日志写不进去不该影响业务，降级为仅 stdout —— 但降级是
+    /// **可恢复且有读数**的（2026-12 修的两处）：
+    /// 1. 到 [`REOPEN_AFTER_SECS`] 后重试开文件。修前是「一次失败永久放弃」，
+    ///    当天下余下最长 24 小时的日志全丢，而看门狗拉起的进程 stdout 无处可去——
+    ///    恰恰是事故窗口的日志最需要它；
+    /// 2. 降级状态与计数进 [`disk_sink`]，`/api/health` 的 `logging` 分区如实报出。
+    ///    修前 `RollingGuard::write` 里是 `let _ = ...`，失败连日志都没有（因为日志系统
+    ///    本身就是坏的那一个），外面无从得知。
     ///
     /// ANSI 去色放在这里而不是 writer 层：这是**文件内容**的属性，与「谁在写」
     /// 无关。放 writer 层时，测试直接调本函数就会绕过去色，出现「用例红但生产对」
@@ -85,16 +179,55 @@ impl Inner {
         if self.date != today {
             self.rotate(today);
         }
+        // 降级中且已到重试时刻 → 试一次重开（不是每条日志都试，那会把「日志坏了」
+        // 放大成「日志系统在自杀」）。
+        if self.file.is_none() && self.retry_due() {
+            self.reopen();
+        }
         match self.file.as_mut() {
             Some(f) => {
                 if let Err(e) = f.write_all(&strip_ansi(buf)) {
                     self.file = None;
+                    sink_state::mark_degraded(now_ms());
+                    // 首次失败后才排重试；后续失败沿用原时刻，避免把起点一直往后推。
+                    if self.retry_at.is_none() {
+                        self.retry_at = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_secs(REOPEN_AFTER_SECS),
+                        );
+                    }
                     return Err(e);
                 }
                 Ok(())
             }
-            // 已降级：正文仍由调用方写 stdout，这里无事可做且**不算失败**。
+            // 仍处于降级窗口内：正文由调用方写 stdout，这里无事可做且**不算失败**。
             None => Ok(()),
+        }
+    }
+
+    /// 是否到了可以重开文件的时刻（`retry_at` 为 `None` 时视为可以）。
+    fn retry_due(&self) -> bool {
+        match self.retry_at {
+            Some(at) => std::time::Instant::now() >= at,
+            None => true,
+        }
+    }
+
+    /// 重新打开当日文件；成功则清掉降级读数并计数。
+    fn reopen(&mut self) {
+        let cur = self.dir.join(CURRENT_LOG);
+        match open_append(&cur) {
+            Some(f) => {
+                self.file = Some(f);
+                self.retry_at = None;
+                sink_state::mark_reopened();
+            }
+            // 还是打不开：把重试推迟一个窗口，别让紧接着的每条日志都打一次盘。
+            None => {
+                self.retry_at = Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs(REOPEN_AFTER_SECS),
+                );
+            }
         }
     }
 
@@ -114,6 +247,10 @@ impl Inner {
         }
         self.date = today.to_string();
         self.file = open_append(&cur);
+        // 轮转成功即意味着文件可用：清掉重试计划，别让下一条日志再走一次「到点重开」。
+        if self.file.is_some() {
+            self.retry_at = None;
+        }
     }
 }
 
@@ -148,6 +285,7 @@ impl RollingFiles {
                 dir,
                 date: today,
                 file,
+                retry_at: None,
             }),
         })
     }
