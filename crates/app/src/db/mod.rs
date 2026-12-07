@@ -282,4 +282,6 @@ pub(crate) const DEFAULT_SESSION_LIST_ROWS: usize = 500;
 pub(crate) const MAX_SESSION_LIST_ROWS: usize = 5000;
 
 #[cfg(test)]
+mod startup_tests;
+#[cfg(test)]
 mod tests;

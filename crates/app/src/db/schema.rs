@@ -384,7 +384,8 @@ pub(crate) fn table_exists(conn: &Connection, table: &str) -> anyhow::Result<boo
 ///
 /// 为什么要有：副本是 `VACUUM INTO` 出来的整库快照（体积 ≈ 主库），磁盘写满的后果是
 /// **迁移中途失败且副本残缺**——那时既没有可用的回滚点，也可能连原库的 WAL 都写不进去。
-/// 拒绝并报错比赌一次安全：用户清掉几份 `rebuild-*` 归档再启动即可。
+/// 拒绝并报错比赌一次安全：用户把几份 `rebuild-*` 归档**移到别的盘**再启动即可
+/// （移不是删——它们是唯一的回滚点，见 `.coder/rules/数据库升级.md`）。
 ///
 /// 取不到余量（非 Windows / API 失败）时**放行并告警**：这是尽力而为的保护闸，
 /// 不是正确性判据——真正的安全网是「副本写不出来就不改原库」（`VACUUM INTO` 自己会失败）。
@@ -409,18 +410,38 @@ pub(crate) fn ensure_free_space_for_snapshot(db_path: &Path) -> anyhow::Result<(
     let (main, wal) = (size_of(""), size_of("-wal"));
     let need = ((main + wal) as f64 * super::migrations::PREMIGRATE_FREE_SPACE_RATIO) as u64;
     if free < need {
-        anyhow::bail!(
-            "磁盘余量不足，拒绝迁移：{} 所在卷剩余 {} 字节，迁移前副本需要约 {} 字节\
-             （主库 {} + WAL {} 的 1.2 倍）。请清理数据目录下的 data.db.rebuild-* 归档后重试；\
-             原库未改动",
-            dir.display(),
-            free,
-            need,
-            main,
-            wal
-        );
+        anyhow::bail!("{}", insufficient_space_message(dir, free, need, main, wal));
     }
     Ok(())
+}
+
+/// 余量不足时的报错文案。
+///
+/// **为什么单独成一个函数**：这段文案出现在用户最慌的时刻（启动被拒、迁移没做成），
+/// 而它同时压在两条互相拉扯的约束上——「磁盘不够」需要腾地方，「归档副本」是唯一的
+/// 回滚点不许删。修前它写的是「请清理数据目录下的 `data.db.rebuild-*` 归档后重试」，
+/// 即**在唯一会看到这句话的时刻指导用户删掉安全网**，与 `AGENTS.md` /
+/// `.coder/rules/数据库升级.md` 的硬要求（绝不删除 / 移动这些副本）直接冲突。
+/// 拆成函数才能让用例直接断言文案内容（`余量不足的文案不劝删除回滚副本`），
+/// 否则只能靠人在磁盘写满时踩一次。
+pub(in crate::db) fn insufficient_space_message(
+    dir: &Path,
+    free: u64,
+    need: u64,
+    main: u64,
+    wal: u64,
+) -> String {
+    format!(
+        "磁盘余量不足，拒绝迁移：{} 所在卷剩余 {} 字节，迁移前副本需要约 {} 字节\
+         （主库 {} + WAL {} 的 1.2 倍）。请把数据目录下的 data.db.rebuild-* / \
+         data.db.premigrate-* 归档移到别的盘或外部目录（它们是唯一的回滚点，**不要删除**），\
+         或扩大该卷容量后重试；原库未改动",
+        dir.display(),
+        free,
+        need,
+        main,
+        wal
+    )
 }
 
 /// 目录所在卷的可用字节数；取不到返回 `None`（非 Windows 或 API 失败）。
