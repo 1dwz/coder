@@ -69,6 +69,12 @@ impl Db {
     }
 
     /// 回填「插入的 user 消息 id」，把输入与真实消息关联起来。
+    ///
+    /// **生产路径不再直接用它**（2026-12）：唯一的生产调用点已并入
+    /// [`Db::insert_message_confirming_input`] 的同一事务——分两步回填会让崩溃窗口留下
+    /// `consumed=1 且 message_id IS NULL` 的行，而那正是「重启删掉用户输入」那条数据
+    /// 丢失路径的起点。只留给测试模拟「已回填」的存量状态。
+    #[cfg(test)]
     pub fn mark_run_input_consumed(&self, input_id: i64, message_id: i64) -> anyhow::Result<()> {
         self.lock()?.execute(
             "UPDATE run_inputs SET consumed=1, message_id=?2 WHERE id=?1",
