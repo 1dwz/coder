@@ -68,10 +68,17 @@ function resolveState(o: {
   missing?: boolean
   state?: ToolState
 }): ToolState {
-  if (o.state) return o.state
-  if (o.error) return { label: '失败', tone: 'fail' }
+  // **「还没回来」与「已经不可能回来」优先于展示器声明**：这两种情形下结果根本不在场，
+  // 展示器只能凭缺省值（`parseEnvelope(undefined).ok = true`）自报成功，
+  // 于是 `running` / `missing` 两档同时失效（2026-12 审查 P1）。
+  //
+  // 反过来，**有结果时展示器优先**：「`run_command` 退出 1」比笼统的「失败」信息量大得多
+  //（旧实现就是为此才让 `state` 排在最前）。所以 `error` 放在 `state` **之后**：
+  // 曾经把它提到最前，实测红的是 `ToolRow.toolview.test.tsx` 的「用退出码表达成败」。
   if (o.missing) return { label: '已中断', tone: 'fail' }
   if (o.running) return { label: '进行中', tone: 'run' }
+  if (o.state) return o.state
+  if (o.error) return { label: '失败', tone: 'fail' }
   return { label: 'ok', tone: 'ok' }
 }
 

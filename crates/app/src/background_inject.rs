@@ -174,49 +174,68 @@ pub fn deliver(state: &SharedState, f: TaskFinish) {
 /// `kind` 是落库时的 `messages.kind`（`background_task` / `subagent_result`）：
 /// **不得**退化成 `input`——那会把系统回注陈述成「用户中途插入」。
 /// `what` 只用于日志（谁回注了什么）。
-pub(crate) fn inject(state: &SharedState, session_id: &str, kind: &str, text: &str, what: &str) {
+///
+/// 返回「这份内容是否已被承载」（落了库或已并入活跃任务）。
+///
+/// **子代理回注必须看这个值**：它先认领交付权（库里一个键）、再调本函数。
+/// 投递失败时不撤销认领，自愈轮就再也看不到这条（`undelivered_subagent_runs` 的
+/// `NOT EXISTS` 判据会把它当成已交付），结论**永久丢失**且读数报“已交付”。
+pub(crate) fn inject(
+    state: &SharedState,
+    session_id: &str,
+    kind: &str,
+    text: &str,
+    what: &str,
+) -> bool {
     // 会话必须仍然存在：删会话是异步的（用户可能在任务跑的过程中删），
     // 此时投递失败必须**安静**——不报错给用户、不重建会话（spec FR-006）。
     match state.db.get_session(session_id) {
         Ok(Some(_)) => {}
         Ok(None) => {
             tracing::info!(%what, "会话已被删除，回注的结论不再投递");
-            return;
+            return false;
         }
         Err(e) => {
             tracing::warn!(%what, "投递前查询会话失败: {e:#}");
-            return;
+            return false;
         }
     }
     // 判据唯一：当前有没有活跃 run（有 → 并入；无 → 开新轮）。
     if let Some(run_id) = state.runs.active_run_for_session(session_id) {
         // kind 必须显式传：`None` 会退化为 `input`，前台就会把「系统回注的结论」
         // 陈述成「用户中途插入」——两回事。
-        match state.runs.request_input(&run_id, text, None, Some(kind)) {
+        return match state.runs.request_input(&run_id, text, None, Some(kind)) {
             Ok(Some(_)) => {
                 tracing::info!(%what, run = %run_id, "结论已并入活跃任务上下文");
+                true
             }
             Ok(None) => {
                 // 活跃 entry 在两次调用之间消失（任务刚好结束）：退回「开新轮」路径。
                 // 这条竞态窗口很窄，但静默丢弃会让结果**永久丢失**，所以必须兜住。
                 tracing::info!(%what, run = %run_id, "活跃任务刚好结束，改为新起一轮");
-                start_new_round(state, session_id, kind, text, what);
+                start_new_round(state, session_id, kind, text, what)
             }
             Err(e) => {
                 // 队列满（`MAX_INPUTS_PER_RUN`）等：结果不能丢，改为开新轮。
                 tracing::warn!(%what, run = %run_id, "并入活跃任务失败，改为新起一轮: {e:#}");
-                start_new_round(state, session_id, kind, text, what);
+                start_new_round(state, session_id, kind, text, what)
             }
-        }
-        return;
+        };
     }
-    start_new_round(state, session_id, kind, text, what);
+    start_new_round(state, session_id, kind, text, what)
 }
 
 /// 会话空闲时新起一轮，让模型接着处理刚回注的结论。
 ///
+/// 返回「内容是否已落库」（建 run 失败仍算已落库：结果在消息里，用户能自己接着说）。
 /// 工作区目录不存在时写类工具由执行期闸门强制禁用，与人工提交同源。
-fn start_new_round(state: &SharedState, session_id: &str, kind: &str, text: &str, what: &str) {
+fn start_new_round(
+    state: &SharedState,
+    session_id: &str,
+    kind: &str,
+    text: &str,
+    what: &str,
+) -> bool {
     // **先落消息、再建 run**（顺序不可颠倒）。
     //
     // 为何一定要先落：结果落库是 spec FR-002 的硬要求，而建 run 可能失败
@@ -232,7 +251,7 @@ fn start_new_round(state: &SharedState, session_id: &str, kind: &str, text: &str
         Ok(m) => m.id,
         Err(e) => {
             tracing::warn!(%what, session = %session_id, "回注结论落库失败: {e:#}");
-            return;
+            return false;
         }
     };
     let run = match state.runs.create_with_images(session_id, text, None) {
@@ -241,7 +260,7 @@ fn start_new_round(state: &SharedState, session_id: &str, kind: &str, text: &str
             // 最常见的两种：会话刚被删（外键）、或并发提交占了活跃位。
             // 两种都不该报错给用户——结果已在上面那条消息里落库了。
             tracing::info!(%what, session = %session_id, "已落结果消息，但自动开轮失败: {e:#}");
-            return;
+            return true;
         }
     };
     // 回填 user 消息 id：`run_exec` 按 `user_message_id` 幂等插入（`is_none()` 才插），
@@ -266,6 +285,8 @@ fn start_new_round(state: &SharedState, session_id: &str, kind: &str, text: &str
             "run 启动回调未登记（装配不完整）：回注结果已落库，但这一轮没有开起来"
         );
     }
+    // 内容已在库里（无论这一轮有没有真的开起来）：对调用方而言交付已完成。
+    true
 }
 
 #[cfg(test)]

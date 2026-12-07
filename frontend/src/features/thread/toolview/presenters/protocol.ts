@@ -20,6 +20,27 @@ import {
 
 const TODO_STATUSES = ['pending', 'in_progress', 'completed', 'cancelled'] as const
 
+/**
+ * 「这次调用的成败」胶囊：**没有结果时不表态**（返回 `undefined`，交给平台判）。
+ *
+ * 为何必须这样（2026-12 审查 P1）：`parseEnvelope(undefined)` 的 `ok` 缺省是 `true`
+ * （「没有 ok 字段的外部工具载荷不该被标成失败」——那条本意没错），于是展示器会把
+ * 「已连接 / 已派发 / 已交付」写到一次**还没回来**或**已经不可能回来**的调用上；
+ * 而展示器的结论在 `ToolCard.resolveState` 里优先级最高，「进行中」「已中断」「失败」
+ * 三档因此同时失效（本仓记过的「胶囊说 ok、读数说失败」同形）。
+ *
+ * 反过来说：有结果且 `ok:false` 才允许它说失败——那是它真的看到的东西。
+ */
+function outcomeState(
+  result: string | undefined,
+  ok: boolean,
+  okLabel: string,
+  failLabel = '失败',
+): { label: string; tone: 'ok' | 'fail' } | undefined {
+  if (result === undefined) return undefined
+  return ok ? { label: okLabel, tone: 'ok' } : { label: failLabel, tone: 'fail' }
+}
+
 /** 从 `todo_write` 的结果对象里取清单（坏形状返回 null，退化成文本）。 */
 export function todosOf(raw: Record<string, unknown> | null): {
   items: TodoItem[]
@@ -72,7 +93,9 @@ export function todoView(_args: unknown, result: string | undefined): ToolView {
     target: list ? `${list.completed} / ${list.total} 完成` : '清单无效',
     role: 'row',
     stats,
-    state: list ? undefined : { label: '无效', tone: 'fail' },
+    // 无结果时不表态（理由见 `outcomeState`）；有结果且清单有效时也不表态——
+    // 那时的胶囊就是平台判的 `ok`，多写一句「清单已更新」只是把同一个意思换个词。
+    state: result === undefined ? undefined : list ? undefined : { label: '清单无效', tone: 'fail' },
     sev: list ? 0 : 3,
     body: list
       ? { kind: 'todos', items: list.items, completed: list.completed, total: list.total, cancelled: list.cancelled }
@@ -129,7 +152,7 @@ export function mcpReconnectView(args: unknown, result: string | undefined): Too
       { text: text ? `${text.split('\n').length} 行` : '无输出' },
       { text: '' },
     ],
-    state: env.ok ? { label: '已连接', tone: 'ok' } : { label: '失败', tone: 'fail' },
+    state: outcomeState(result, env.ok, '已连接'),
     sev: env.ok ? 0 : 3,
     body: { kind: 'text', text },
   }
@@ -170,7 +193,7 @@ export function dispatchSubagentView(args: unknown, result: string | undefined):
     target,
     role: 'row',
     stats: [{ text: child ? `子会话 ${child}` : '' }, { text: '' }],
-    state: env.ok ? { label: '已派发', tone: 'ok' } : { label: '派发失败', tone: 'fail' },
+    state: outcomeState(result, env.ok, '已派发', '派发失败'),
     sev: env.ok ? 0 : 3,
     body: { kind: 'text', text },
   }
@@ -193,13 +216,16 @@ export function waitSubagentView(args: unknown, result: string | undefined): Too
   const running = raw.running === true
   const already = raw.already_delivered === true
   const text = bodyText(env)
-  const state = running
-    ? { label: '还在跑', tone: 'run' as const }
-    : already
-      ? { label: '已交付过', tone: 'ok' as const }
-      : env.ok
-        ? { label: '已交付', tone: 'ok' as const }
-        : { label: '失败', tone: 'fail' as const }
+  const state =
+    result === undefined
+      ? undefined
+      : running
+        ? { label: '还在跑', tone: 'run' as const }
+        : already
+          ? { label: '已交付过', tone: 'ok' as const }
+          : env.ok
+            ? { label: '已交付', tone: 'ok' as const }
+            : { label: '失败', tone: 'fail' as const }
   return {
     glyph: '⌛',
     verb: '等子代理',

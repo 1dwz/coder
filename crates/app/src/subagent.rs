@@ -655,14 +655,27 @@ pub fn on_child_finished(
         conclusion.as_deref(),
         error,
     );
-    crate::background_inject::inject(
+    let delivered = crate::background_inject::inject(
         state,
         &parent_id,
         crate::db::SUBAGENT_RESULT_MESSAGE_KIND,
         &text,
         &format!("子代理 {run_id}"),
     );
-    true
+    if !delivered {
+        // 投递失败（落库失败 / 会话刚好被删 / DB 故障）：**必须撤销认领**——
+        // 否则自愈轮把这条当成已交付，结论永久丢且读数报成功。
+        // 撤不掉就只能如实记 error：这条结论此后不会再被自愈轮看到。
+        if let Err(e) = state.db.release_subagent_delivery(run_id) {
+            tracing::error!(
+                run = %run_id,
+                "子代理结论投递失败，且撤销认领也失败（本结论已丢失）: {e:#}"
+            );
+        } else {
+            tracing::warn!(run = %run_id, "子代理结论投递失败，已撤销认领交由维护轮重试");
+        }
+    }
+    delivered
 }
 
 /// 维护轮的自愈：把「已终态但从未交付」的子代理结论补回派发者。

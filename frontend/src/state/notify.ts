@@ -13,8 +13,12 @@ import { NOTICE_KIND, makeNotice, nextNotice, type Notice, type NoticeKind } fro
  * 两条错误互相顶掉，也无法保证「错误常驻到人点 ✕」。
  *
  * 三条硬约束（越界即回归）：
- * 1. **组件里不得有裸 `setError`**：一律 `notify(text, kind)` / `notifyError(e)`。
- *    由 `gates/noticeUsage.test.mjs` 静态把守。
+ * 1. **写入口只此一个**：组件里不得 `useNotice.setState` 直写（那会绕过 `nextNotice`，
+ *    同时破坏「同句不续期」与「info 不顶掉常驻 error」），也不得再起第二处渲染——
+ *    `notice` 字段只在 `features/panels/NoticeHost.tsx` 读。两条都由
+ *    `gates/noticeUsage.test.mjs` 静态把守。
+ *    （**组件内就地可见的 `setError` 不在此列**：输入区、新建会话弹窗把失败文案渲染在
+ *    控件旁边，那是与全局条互补的一条路，不是绕过。）
  * 2. **`aborted` 不弹**：切会话会 abort 上一批请求，那不是失败。写进提示条会让用户
  *    以为操作出错了，而它只是他自己刚做的动作。
  * 3. **同一句重复写入不重置计时**（`nextNotice` 保留原对象）：否则失联期间轮询会

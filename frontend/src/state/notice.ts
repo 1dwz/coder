@@ -61,6 +61,11 @@ export function nextNotice(
   const next = makeNotice(text, kind, now)
   if (!next) return null
   if (prev && prev.text === next.text && prev.kind === next.kind) return prev
+  // **两级不得互相顶掉**：`error` 常驻到人点 ✕，`info` 5 秒自动消失。
+  // 旧实现里一条错误正在显示时来一句「已保存」，错误被换成提示，5 秒后连错误也没了——
+  // 用户再也看不到刚才那件事失败了（2026-12 审查 P2）。
+  // 反方向不受影响：新的 `error` 仍顶掉旧的（后来的失败比旧的提示重要）。
+  if (prev && prev.kind === NOTICE_KIND.ERROR && next.kind === NOTICE_KIND.INFO) return prev
   return next
 }
 

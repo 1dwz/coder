@@ -127,6 +127,18 @@ impl Db {
         Ok(conn.changes() == 1)
     }
 
+    /// 撤销一次交付认领（**只在投递确实失败时**用）。
+    ///
+    /// 为何必须显式撤销：自愈轮的判据是 `NOT EXISTS(settings 键)`——认领键留在库里就等于
+    /// 告诉自愈轮「这条已交付」，那条结论就**永久丢失**了，而日志与读数全是成功。
+    /// 撤销后下一轮维护会再试一次。
+    pub fn release_subagent_delivery(&self, child_run_id: &str) -> anyhow::Result<()> {
+        let key = format!("{SUBAGENT_DELIVERY_KEY_PREFIX}{child_run_id}");
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     /// 子代理某次工具调用的结果原文（按 `tool_name` 取**最后一条**），没有则 `None`。
     ///
     /// 为什么不在这里写死工具名：`db` 是基础层，**不得依赖领域层**（`archEdges.test.mjs`

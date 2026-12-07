@@ -59,6 +59,7 @@ const REGISTERED = new Set([
   'narrowLayout.test.mjs',
   'newSessionDialog.test.mjs',
   'noBareUnwrap.test.mjs',
+  'noticeUsage.test.mjs',
   'npmAudit.test.mjs',
   'pluginManifestContract.test.mjs',
   'polishContract.test.mjs',

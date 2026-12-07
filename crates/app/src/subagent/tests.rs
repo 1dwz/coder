@@ -796,3 +796,49 @@ async fn 子代理会话不列可派发的角色() {
     state.runs.request_cancel(run_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **交付认领必须可撤销**：投递失败时若认领留在库里，自愈轮的判据
+/// （`NOT EXISTS(settings 键)`）就再也看不到这条——结论永久丢失，而日志与读数都是成功。
+///
+/// 反向对照：把 `Db::release_subagent_delivery` 的 `DELETE` 去掉（或删掉
+/// `on_child_finished` 里「投递失败就撤销」那段）→ 本用例第二、三条断言红。
+#[tokio::test]
+async fn 交付认领撤销后自愈能重新看到它() {
+    let (state, parent, dir) = with_parent("sub-heal-rollback");
+    let (_child, run_id) = seed_active_child(&state, &parent, "投递会失败");
+    state.db.finish_run_or_log(&run_id, "done", None);
+
+    // 认领 → 自愈看不到（exactly-once 的那一半）
+    assert!(
+        state.db.claim_subagent_delivery(&run_id, "inject").unwrap(),
+        "首次认领应成功"
+    );
+    assert_eq!(
+        state
+            .db
+            .undelivered_subagent_runs(24 * 3600, 10)
+            .unwrap()
+            .len(),
+        0,
+        "已认领的条目不得再出现在待交付清单里"
+    );
+
+    // 撤销 → 自愈重新看到（这正是「投递失败」时必须做的事）
+    state.db.release_subagent_delivery(&run_id).unwrap();
+    assert_eq!(
+        state
+            .db
+            .undelivered_subagent_runs(24 * 3600, 10)
+            .unwrap()
+            .len(),
+        1,
+        "撤销认领后必须重新可见，否则结论永久丢失"
+    );
+    assert_eq!(
+        super::heal_undelivered(&state, 24 * 3600),
+        1,
+        "撤销后维护轮应能把结论补交付出去"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

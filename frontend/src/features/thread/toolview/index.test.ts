@@ -287,3 +287,34 @@ describe('present：ok:false 一律补失败胶囊（不论展示器是否自报
     expect(v.state).toBeUndefined()
   })
 })
+
+/**
+ * 协议类展示器：**没有结果时不得自报成功**。
+ *
+ * 为何这条必须有（2026-12 审查 P1）：`parseEnvelope(undefined)` 的 `ok` 缺省是 `true`
+ * （「没有 ok 字段的外部工具载荷不该被标成失败」），而展示器声明的 `state` 在
+ * `ToolCard.resolveState` 里优先级最高——于是一次**还在跑**或**已被中断**的调用被写成
+ * 「已连接 / 已派发 / 已交付」，`running` / `missing` / `error` 三档同时失效。
+ *
+ * 反向对照：把 `outcomeState` 里的 `if (result === undefined) return undefined` 删掉，
+ * 或把 `resolveState` 改回「`state` 无条件优先」→ 本组红。
+ */
+describe('协议类展示器：无结果时不自报成功', () => {
+  it.each(['mcp_reconnect', 'dispatch_subagent', 'wait_subagent', 'todo_write'])(
+    '%s 无结果时不得声明胶囊',
+    (key) => {
+      const v = present(key, {}, undefined)
+      expect(v.state).toBeUndefined()
+    },
+  )
+
+  it('有结果且 ok 时仍由展示器声明（它才知道的结论不能被平台推翻）', () => {
+    const v = present('mcp_reconnect', { server: 'web' }, JSON.stringify({ ok: true, output: '已连接' }))
+    expect(v.state?.label).toBe('已连接')
+  })
+
+  it('有结果但清单无效时声明失败（这是它真看到的东西）', () => {
+    const v = present('todo_write', {}, JSON.stringify({ ok: false, output: 'bad shape' }))
+    expect(v.state?.tone).toBe('fail')
+  })
+})
