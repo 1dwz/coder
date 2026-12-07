@@ -8,7 +8,7 @@ use crate::mcp::{
     RootEntry, MAX_PROJECT_ROOTS, PROJECT_ROOT_IDLE_KEEP,
 };
 
-use crate::hot_reload::{config_eq, fingerprint_of, FileFingerprint, ReloadOutcome};
+use crate::hot_reload::{fingerprint_of, FileFingerprint, ReloadOutcome};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -398,12 +398,23 @@ impl McpManager {
                     }
                     Some(idx) => {
                         let old = existing.remove(idx);
-                        // 比较配置是否变化（序列化口径；失败时保守视为变化以重连）
-                        let same = config_eq(&old.config, &want.config);
+                        // 比较**连接参数**而不是整份配置：`whenUse` 是纯展示字段，用户改一句
+                        // 提示不该让在跑的任务丢掉这个 server 的工具（断连 -> 工具短暂不可用）。
+                        // 口径住 `McpServerConfig::connect_eq`（含排除清单与漂移护栏）。
+                        let same = old.config.connect_eq(&want.config);
                         let name = want.name.clone();
                         if same && old.source == want.source {
-                            // 未变：保留活动连接（不断开、不重连）
-                            next.push(old);
+                            // 连接参数未变：**连接留着**（不断开、不重连）；但配置换成新的——
+                            // 展示字段变了，新会话的上下文段与设置页要拿到新值。
+                            // 代次与状态不动：工具集合没变，本次 run 不必重建 schemas。
+                            next.push(McpServer {
+                                name,
+                                config: want.config,
+                                source: want.source,
+                                config_root: want.config_root,
+                                status: old.status,
+                                generation: old.generation,
+                            });
                         } else {
                             // 变更：丢掉旧连接（drop 即断开），置 Idle 等待重连
                             next.push(McpServer {

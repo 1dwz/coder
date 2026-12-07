@@ -116,6 +116,16 @@ pub struct McpServerConfig {
     pub when_use: Option<String>,
 }
 
+/// 策略：只影响**展示**、改它们不需要重连的配置字段。
+///
+/// 这里是 `serde` 后的**键名**（`rename_all = "camelCase"` → `whenUse`），不是 Rust 字段名：
+/// 与 [`McpServerConfig::connect_eq`] 里的序列化比较同一口径。
+///
+/// 新增字段时：**纯展示的**才加进来，其余不要加（默认一律参与比较 → 改了就会重连，安全）；
+/// 键名拼错不会报错，只会静默变成“改了还是重连”，所以
+/// `mcp::tests::展示字段清单里的键必须真的存在于配置里` 把住拼写。
+pub(in crate::mcp) const DISPLAY_ONLY_FIELDS: &[&str] = &["whenUse"];
+
 fn default_enabled() -> bool {
     true
 }
@@ -148,6 +158,29 @@ where
 }
 
 impl McpServerConfig {
+    /// **连接参数**是否等价：“纯展示字段”（见 [`DISPLAY_ONLY_FIELDS`]）不参与。
+    ///
+    /// 为什么需要单独一条：`whenUse` 只进提示词与设置页，用户改一句提示不该让 server
+    /// 断连重试——那条路径会丢掉在飞连接、工具短暂不可用，且 `reload` 请求还挂在旧连接上。
+    /// 反过来也不能“一律不重连”：命令 / url / 参数 / 环境 / 请求头 / 启停 / 生命周期 /
+    /// 超时任何一个变了都必须重连。
+    ///
+    /// 实现用**序列化比较 + 排除清单**而不是手写逐字段比较：新增字段时默认参与比较
+    /// （方向安全：最多多一次重连，不会静默不重连）；手写清单则会随字段添加而漏掉。
+    /// 序列化失败时保守返回 `false`（视为变化 → 重连）。
+    pub(in crate::mcp) fn connect_eq(&self, other: &Self) -> bool {
+        let (Ok(serde_json::Value::Object(mut a)), Ok(serde_json::Value::Object(mut b))) =
+            (serde_json::to_value(self), serde_json::to_value(other))
+        else {
+            return false;
+        };
+        for f in DISPLAY_ONLY_FIELDS {
+            a.remove(*f);
+            b.remove(*f);
+        }
+        a == b
+    }
+
     /// `whenUse` 的**展示文本**：去首尾空白 + 把内部连续空白（含换行）折叠为单个空格；
     /// 未配置 / 空串 / 纯空白一律得到空串。
     ///

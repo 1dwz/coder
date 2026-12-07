@@ -1472,9 +1472,13 @@ async fn status每项带whenUse且未配置为空串() {
 }
 
 /// 只改 `whenUse`（不动连接相关字段）也必须经**既有热重载**生效：新会话的上下文段才拿得到新提示。
-/// 不为展示字段开第二套变更判定（`config_eq` 序列化比较自然涵盖它）。
 ///
-/// 反向对照：把 `reconcile` 里的 `config_eq` 换成恒 `true`（未变分支），本例即红。
+/// **但连接不能断**：`whenUse` 是纯展示字段，改一句提示就让 server 断连重试的代价是在跑的
+/// 任务丢掉该 server 的工具，且设置页那次 `reload` 还挂在旧连接上。判据是 `generation` 不变
+/// ——代次只在「配置变更 -> 丢弃连接」那条分支里 +1。
+///
+/// 反向对照：把 `reconcile` 里的 `connect_eq` 换回整份配置的 `config_eq` -> 末尾两条断言红；
+/// 换成恒 `true`（一律走未变分支）-> 「拿到新提示」那两条红。
 #[tokio::test]
 async fn 只改whenUse经热重载即生效() {
     let data = tmp_mcp_dir("hot-whenuse-data");
@@ -1487,6 +1491,14 @@ async fn 只改whenUse经热重载即生效() {
     let (mgr, root) = manager(&data, &proj);
     let got = mgr.loadable_servers(&root).await;
     assert_eq!(got[0].2, "旧场景");
+    let gen_before = {
+        let guard = mgr.servers.read().await;
+        guard
+            .iter()
+            .find(|s| s.name == "s")
+            .expect("条目应在")
+            .generation
+    };
 
     // 指纹 = 存在性 + mtime + 大小：这里刻意改成**长度不同**的文本，
     // 避免「同字节数 + 粗粒度 mtime」造成的假阴性。
@@ -1504,6 +1516,18 @@ async fn 只改whenUse经热重载即生效() {
         mgr.loadable_servers(&root).await[0].2,
         "换成了另一句更长的适用场景",
         "内存配置必须拿到新提示（下一个新会话的上下文段即用该值）"
+    );
+    let gen_after = {
+        let guard = mgr.servers.read().await;
+        guard
+            .iter()
+            .find(|s| s.name == "s")
+            .expect("条目应在")
+            .generation
+    };
+    assert_eq!(
+        gen_after, gen_before,
+        "只改展示字段不得递增连接代次（+1 意味着断连重连，在跑的任务会丢掉这个 server 的工具）"
     );
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&proj);
@@ -1904,6 +1928,87 @@ async fn 删掉项目文件后回落全局同名条目() {
     );
     assert!(config_root.is_none(), "回落后的条目是全局条目");
 
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
+/// 展示字段清单里的键必须真的存在于配置 JSON 里。
+///
+/// 拼错不会报错，只会让 `connect_eq` 静默把那个字段当成连接参数——表现是用户改了提示
+/// 照样断连重连，而判据已经失效、没人知道。注意清单里写的是 **serde 键名**
+/// （`rename_all = "camelCase"`），不是 Rust 字段名，两者长得像但不同。
+///
+/// 反向对照：把 `DISPLAY_ONLY_FIELDS` 里的 `"whenUse"` 改成 `"when_use"` → 本例红。
+#[test]
+fn 展示字段清单里的键必须真的存在于配置里() {
+    // `when_use` 必须给 `Some`：字段带 `skip_serializing_if = "Option::is_none"`，
+    // 未配置时键根本不在 JSON 里，那样断言会与「拼错」无法区分。
+    let cfg = McpServerConfig {
+        command: Some("node".into()),
+        args: Vec::new(),
+        env: std::collections::HashMap::new(),
+        url: None,
+        headers: std::collections::HashMap::new(),
+        enabled: true,
+        lifecycle: None,
+        request_timeout_ms: None,
+        idle_timeout: None,
+        when_use: Some("提示".into()),
+    };
+    let v = serde_json::to_value(&cfg).expect("配置可序列化");
+    let obj = v.as_object().expect("序列化结果是对象");
+    for f in crate::mcp::DISPLAY_ONLY_FIELDS {
+        assert!(
+            obj.contains_key(*f),
+            "展示字段清单里的 `{f}` 不在配置 JSON 里（拼写漂移，判据会静默失效）"
+        );
+    }
+}
+
+/// 反过来：**连接参数**（这里用 `args`）变了必须重连，否则 `connect_eq` 就退化成「永不重连」。
+///
+/// 反向对照：把 `reconcile` 里的 `connect_eq` 换成恒 `true` → 本例红（代次不增）。
+#[tokio::test]
+async fn 连接参数变化必须重连() {
+    let data = tmp_mcp_dir("connect-eq-args-data");
+    let proj = tmp_mcp_dir("connect-eq-args-proj");
+    let path = data.join("mcp.json");
+    write_json(
+        &path,
+        r#"{ "mcpServers": { "s": { "command": "node", "lifecycle": "lazy" } } }"#,
+    );
+    let (mgr, root) = manager(&data, &proj);
+    let _ = mgr.loadable_servers(&root).await;
+    let gen_before = {
+        let guard = mgr.servers.read().await;
+        guard
+            .iter()
+            .find(|s| s.name == "s")
+            .expect("条目应在")
+            .generation
+    };
+    write_json(
+        &path,
+        r#"{ "mcpServers": { "s": { "command": "node", "args": ["-e", "1"], "lifecycle": "lazy" } } }"#,
+    );
+    assert!(
+        mgr.reload_if_changed(std::slice::from_ref(&root))
+            .await
+            .is_some(),
+        "文件变了就必须重载"
+    );
+    let gen_after = {
+        let guard = mgr.servers.read().await;
+        guard
+            .iter()
+            .find(|s| s.name == "s")
+            .expect("条目仍在")
+            .generation
+    };
+    assert!(
+        gen_after > gen_before,
+        "参数变了必须丢弃旧连接（代次递增），否则新配置永远不生效: {gen_before} -> {gen_after}"
+    );
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&proj);
 }
