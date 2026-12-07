@@ -144,6 +144,10 @@ async fn panic_收尾必须推进队列并清掉轮次计数() {
     assert_eq!(turn_budget::turn_count(&state, &sid, &run.id), 1);
     // 队列里排着下一条
     db.enqueue_run(&sid, "排队任务", None).unwrap();
+    // 造一个「本轮已在跑」的目标槽现场：`run_exec` 的包装层把 `goal.end_turn` 放在
+    // `run_exec_inner(...).await` **之后**，panic 会直接从那里展开，跳过那一行。
+    state.goal.begin_turn(&sid);
+    assert!(state.goal.is_turn_running(&sid), "前提：本轮目标槽已占用");
 
     finalize_panicked_run(&state, &run.id, "模拟 panic", Some(&sink)).await;
 
@@ -164,6 +168,14 @@ async fn panic_收尾必须推进队列并清掉轮次计数() {
     );
     let latest = db.latest_run(&sid).unwrap().unwrap();
     assert_ne!(latest.id, run.id, "必须真的开出了下一条 run");
+    // 目标槽必须被关掉：`is_turn_running` 恒真会让该会话的 `/goal resume` 永久让位
+    // （`continue_if_idle_with` 在 `running == true` 处直接返回，既不建 run 也不登记
+    // `pending_kickoff`）——用户看到「Goal resumed」，随后一行都不跑，反复 resume 都一样。
+    // 反向对照：删掉 `finalize_panicked_run` 里的 `state.goal.end_turn(session_id)` → 本条红。
+    assert!(
+        !state.goal.is_turn_running(&sid),
+        "panic 收尾必须关掉目标槽的 active_turn，否则该会话的目标续跑永久让位"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

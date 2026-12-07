@@ -194,7 +194,10 @@ where
                 }
                 tracing::warn!(
                     attempt = attempts_done + 1,
-                    max_retries = MAX_RETRIES,
+                    // 取 `limits.max_retries`，不是模块常量：交互预算那两条路径
+                    // （`polish` / `title`）把它设成 2，用常量会让日志写「准备重试（上限 6）」
+                    // 而实际第二次失败就收工——按日志排查会以为重试阶梯没走完。
+                    max_retries = limits.max_retries,
                     delay_ms = delay.as_millis() as u64,
                     error = %e,
                     "{label}失败，准备重试"
@@ -203,7 +206,7 @@ where
                 if let Some(f) = notify {
                     f(&RetryNotice {
                         attempt: attempts_done + 1,
-                        max_attempts: MAX_RETRIES,
+                        max_attempts: limits.max_retries,
                         delay_secs: delay.as_secs(),
                         kind: e.kind(),
                         message: truncate(&redact_secrets(&e.to_string()), LAST_ERROR_MAX_CHARS)

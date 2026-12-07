@@ -154,7 +154,12 @@ export function useRunEndWatch(
         // 非当前会话的提问不会走 `cueAsk`；离开前台时补一次提问音（节流 250ms）。
         if (pending.length > 0) playCue(CUE.ASK, { enabled: readSoundEnabled() })
         for (const a of pending) {
-          signalRunAskNow(a.sessionId, a.runId, `leave-${a.runId}-${Date.now()}`)
+          // key **不掺时间戳**：`blur` 与 `visibilitychange` 是同一件事的两个信号源，
+          // 一次离开会两者都触发。`signaledAsks` 的去重只认 key 相等，旧实现把
+          // `Date.now()` 拼进去，于是去重永远不命中——一次离开把同一条挂起提问记
+          // **两次**未读，标题变成 `(2)`，三条挂起就是 `(6)`（2026-12 审查 P2）。
+          // 粒度与轮询路径的 `poll-${runId}` 一致：同一轮提问只算一次提醒。
+          signalRunAskNow(a.sessionId, a.runId, `leave-${a.runId}`)
         }
       }, 0)
     }

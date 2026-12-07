@@ -154,6 +154,15 @@ async fn finalize_panicked_run(
     // 必须在 `settle_after_run` 之前——`promote_queued_run` 依赖本会话已无活跃任务。
     state.runs.finish(run_id);
     if let Some(session_id) = session_id.as_deref() {
+        // **目标槽的 active_turn 必须在这里关掉**：`run_exec` 的包装层把
+        // `goal.end_turn(session_id)` 放在 `run_exec_inner(...).await` **之后**，
+        // 而 `run_exec_inner` 一 panic 控制流就直接展开到这里，那一行永远不会执行。
+        // 后果是 `is_turn_running(session)` 恒真 —— `/goal resume` 在
+        // `continue_if_idle_with` 的 `running == true` 处直接返回，既不建 run 也不登记
+        // `pending_kickoff`：用户看到「Goal resumed」，随后一行都不跑，反复 resume 都
+        // 一样，只能在该会话里手发一条消息才恢复（2026-12 审查 P2）。
+        // `end_turn` 只是 `remove`，重入安全，与正常路径调两次也无害。
+        state.goal.end_turn(session_id);
         let _ = settle_after_run(state, session_id, false);
     }
 }

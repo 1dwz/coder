@@ -206,3 +206,21 @@ describe('接线不变量（解析函数在、但没人挂上去时纯逻辑用�
     expect(src.match(/playCue\(CUE\.ASK/g)).toHaveLength(2)
   })
 })
+
+/**
+ * 一次离开前台只记一次未读。
+ *
+ * `blur` 与 `visibilitychange` 是同一件事的两个信号源，一次离开会两者都触发；而
+ * `signaledAsks` 的去重只认 key 相等。旧实现把 `Date.now()` 拼进 leave 的 key，去重
+ * 永不命中——同一条挂起提问被记**两次**未读，标题变成 `(2)`；三条挂起一次离开就是 `(6)`，
+ * 而实际只有三条在等人（2026-12 审查 P2）。
+ *
+ * 反向对照：把 key 改回 `leave-${a.runId}-${Date.now()}` → 第一条红。
+ */
+describe('离开前台的未读去重', () => {
+  it('leave 的 key 不掺时间戳', () => {
+    const src = readFileSync(join(ROOT, 'src/live/runWatch.ts'), 'utf8')
+    expect(src).not.toMatch(/leave-[^\n]*Date\.now\(\)/)
+    expect(src).toContain('`leave-${a.runId}`')
+  })
+})

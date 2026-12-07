@@ -3475,3 +3475,27 @@ async fn 折叠的上游418在真实重试循环里被救回() {
         "应当只多花一次请求（而不是一次都不发就判死）"
     );
 }
+
+/// 重试的**对外读数**必须与**循环判据**同源。
+///
+/// `retry_with_backoff` 的循环条件用 `limits.max_retries`，而日志与 `RetryNotice`
+/// 以前写的是模块常量 `MAX_RETRIES`（6）。交互预算那两条路径（`polish` / `title`）
+/// 把它设成 2：上游抖动时日志会打「准备重试（上限 6）」、界面会显示「第 1/6 次」，
+/// 而实际第二次失败就收工——按日志排查会以为重试阶梯没走完（2026-12 审查 P3）。
+///
+/// 反向对照：把 `max_retries = limits.max_retries` 改回 `MAX_RETRIES`（或
+/// `max_attempts: limits.max_retries` 改回常量）→ 本条红。
+#[test]
+fn 重试读数的上限取实际生效的那个() {
+    let src = include_str!("record.rs");
+    assert!(
+        !src.contains("max_retries = MAX_RETRIES"),
+        "日志里的上限必须取 limits.max_retries，不能写模块常量"
+    );
+    assert!(
+        !src.contains("max_attempts: MAX_RETRIES"),
+        "通知里的 max_attempts 必须取 limits.max_retries"
+    );
+    assert!(src.contains("max_retries = limits.max_retries"));
+    assert!(src.contains("max_attempts: limits.max_retries"));
+}

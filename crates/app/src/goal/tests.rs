@@ -2339,3 +2339,28 @@ fn stop判定_记账失败必须留痕并放行() {
         "记账失败必须留一行 warn，否则事后无从归因"
     );
 }
+
+/// `after_run` 收到 `elapsed_secs` 必须真的记进目标耗时。
+///
+/// 旧实现第一行 `let _ = elapsed_secs;` 把它丢了：用户在第一次 LLM 调用（或一次长工具
+/// 调用）期间点停止，从最后一个轮边界到取消那一刻的整段**谁也不记**——之后 resume 的
+/// `time_used_seconds`、预算提示、完成回执全部偏小，而且没有任何日志提示少记
+/// （2026-12 审查 P2）。
+///
+/// 为何是结构断言：`after_run` 要 `SharedState` + `RunSink` 两个夹具，而「记了但记在
+/// settle 之后」在行为上仍会绿。判据落在两件事上：不得收下就丢，且必须真调
+/// `add_session_goal_run_seconds`（`run_seconds` 的唯一写入口）。
+///
+/// 反向对照：把 `let _ = elapsed_secs;` 加回去、或删掉那段补记 → 本条红。
+#[test]
+fn 收尾补记本次run的墙钟耗时() {
+    let src = include_str!("engine.rs");
+    assert!(
+        !src.contains("let _ = elapsed_secs;"),
+        "不得把该参数收下就丢——那样「最后一次轮边界到收尾」的耗时就没人记"
+    );
+    assert!(
+        src.contains("add_session_goal_run_seconds"),
+        "必须真的写进 `run_seconds`（对外读数是 time_used + run_seconds）"
+    );
+}

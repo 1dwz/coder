@@ -127,12 +127,25 @@ pub async fn after_run(
     elapsed_secs: u64,
     sink: &RunSink,
 ) -> bool {
-    let _ = elapsed_secs;
     // Qoder `qEo`：记账以「请求开头是否在目标模式下」（hook 上下文的 `goalActive` / `goalId`）
     // 为准。开头没有目标、跑着跑着才设上的（kickoff 那条 run）这里**不**记——那条目标的
     // 第一笔记账由它的 Stop 判定做。
     let at_start = super::state::goal_at_start(&state.goal, session_id);
     state.goal.clear_goal_at_start(session_id);
+    // 「本次 run 从最后一个轮边界到结束」的那段耗时。旧实现 `let _ = elapsed_secs` 把它
+    // 整个丢了：用户在第一次 LLM 调用（或一次长工具调用）期间点停止，那整段谁也不记，
+    // 之后 resume 的 `time_used_seconds` / 预算提示 / 完成回执全部偏小，而且没有任何
+    // 日志提示少记（2026-12 审查 P2）。
+    //
+    // 位置：三条分支**之前**——`cancelled` / `error` 的 settle 会把已累的 `run_seconds`
+    // 结进 `time_used_seconds`，所以这段必须先累进去才不会被漏掉；`done` 分支则按
+    // 上方注释「只记耗时」的本意，本来就应该在这里记。
+    if elapsed_secs > 0 && at_start.as_ref().is_some_and(|g| g.active) {
+        let secs = i64::try_from(elapsed_secs).unwrap_or(i64::MAX);
+        if let Err(e) = state.db.add_session_goal_run_seconds(session_id, secs) {
+            tracing::warn!(session = %session_id, "补记目标耗时失败（读数会偏小）: {e:#}");
+        }
+    }
     let goal = match manager::refresh(&state.db, session_id) {
         Ok(Some(g)) => g,
         Ok(None) => {
