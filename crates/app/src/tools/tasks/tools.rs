@@ -340,14 +340,16 @@ pub async fn get_task_output(tm: &TaskManager, args: &serde_json::Value) -> Exec
         // 文案取 [`limit::Fit::note`]：它自己会说清是行数先到还是字节先到、
         // 以及下一次该传什么——旧文案只会「可调整 read_mode/max_lines 查看更多」，
         // 不说往哪个方向调、调到多少，模型于是反复试探。
-        let mut parts: Vec<String> = Vec::new();
+        //
+        // 两侧**各起一个方括号块**（而不是塞进同一个 `[stdout …；stderr …]`）：
+        // 合在一起时「这一句说的是哪一侧」只能靠句首那个词区分，模型摘一句引用就会
+        // 丢掉主语；分开后每块自带侧名，且「只在某侧被截断时就只出现那一块」也一眼可辨。
         if out_fit.truncated {
-            parts.push(format!("stdout {}", out_fit.note));
+            text += &format!("\n\n[stdout {}]", out_fit.note);
         }
         if err_fit.truncated {
-            parts.push(format!("stderr {}", err_fit.note));
+            text += &format!("\n\n[stderr {}]", err_fit.note);
         }
-        text += &format!("\n\n[{}]", parts.join("；"));
     }
     ExecuteResponse::ok(text)
 }

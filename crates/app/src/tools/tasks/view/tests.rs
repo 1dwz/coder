@@ -4,6 +4,11 @@ use super::*;
 use crate::tools::tasks::TaskManager;
 
 /// 未到上限时 `fit_side` 原样返回、不标截断、不给提示。
+///
+/// 守的两个失败模式：①窗口不是全文时不得谎报「这就是全部」；②**窗口就是全文时
+/// 不得虚报截断**——后者由「真实总量」与窗口的字节口径差一个尾部换行引起
+/// （`buf.text` 含尾换行、窗口 `join` 之后不含），若把字节也纳入
+/// `limit::fit` 的 `truth_says_more`，这条立刻变红（实测 8 字节 vs 9 字节）。
 #[test]
 fn fit_side_未超预算原样返回() {
     let mut b = OutBuf::default();

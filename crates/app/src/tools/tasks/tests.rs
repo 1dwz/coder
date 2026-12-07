@@ -12,11 +12,11 @@ fn lines_view_head_lost_语义() {
     // 未超上限：head/tail 都正常，head_lost=false
     let mut b = OutBuf::default();
     b.append("l1\nl2\nl3\n");
-    let (t, trunc, lost) = b.lines_view("head", 2);
+    let (t, trunc, lost, _) = b.lines_view("head", 2);
     assert_eq!(t, "l1\nl2");
     assert!(trunc, "3 行 > max 2 应标记截断");
     assert!(!lost, "未 trim 时 head 未丢失");
-    let (t2, _, lost2) = b.lines_view("tail", 2);
+    let (t2, _, lost2, _) = b.lines_view("tail", 2);
     assert_eq!(t2, "l2\nl3");
     assert!(!lost2);
 
@@ -33,12 +33,12 @@ fn lines_view_head_lost_语义() {
         "累计字节应记录真实总量"
     );
 
-    let (_, trunc_h, lost_h) = big.lines_view("head", 10);
+    let (_, trunc_h, lost_h, _) = big.lines_view("head", 10);
     assert!(trunc_h);
     assert!(lost_h, "裁剪后请求 head 必须报告「开头已丢失」");
 
     // tail 不受影响（尾部正是我们所保留的）
-    let (tail_text, trunc_t, lost_t) = big.lines_view("tail", 5);
+    let (tail_text, trunc_t, lost_t, _) = big.lines_view("tail", 5);
     assert!(trunc_t);
     assert!(!lost_t, "tail 不应报告 head 丢失");
     assert_eq!(tail_text.lines().count(), 5, "tail 应返回 5 行");
@@ -61,7 +61,7 @@ fn lines_view_剥掉ANSI颜色转义() {
     // 生产实测形态：Format-Table 表头
     b.append("\x1b[32;1mName\x1b[0m  \x1b[32;1mLength\x1b[0m\nfoo  1\n");
 
-    let (head, _, _) = b.lines_view("head", 10);
+    let (head, _, _, _) = b.lines_view("head", 10);
     assert!(
         !head.contains('\u{1b}'),
         "后台输出不得带 ANSI 控制字符（会进消息正文与之后每一轮请求）: {head:?}"
@@ -77,7 +77,7 @@ fn lines_view_剥掉ANSI颜色转义() {
     );
 
     // tail 方向同样要剥（`TaskManager::finish` 取尾快照走这条路径）
-    let (tail, _, _) = b.lines_view("tail", 10);
+    let (tail, _, _, _) = b.lines_view("tail", 10);
     assert!(
         !tail.contains('\u{1b}'),
         "tail 方向同样不得带 ANSI: {tail:?}"
@@ -98,7 +98,7 @@ fn lines_view_常规截断不算丢失() {
     for i in 0..500 {
         b.append(&format!("line{i}\n"));
     }
-    let (_, trunc, lost) = b.lines_view("head", 10);
+    let (_, trunc, lost, _) = b.lines_view("head", 10);
     assert!(trunc, "500 行 > 10 应标记截断");
     assert!(
         !lost,
@@ -1576,5 +1576,62 @@ async fn 默认等待量有界且比任务超时短() {
     assert!(
         !text.contains("等待超时"),
         "默认 {DEFAULT_WAIT_SECS}s 对 300ms 的任务足够，不得报超时: {text}"
+    );
+}
+
+/// **后台任务的截断提示必须报「真实总量」，且建议值必须是模型真能设的**。
+///
+/// 失败模式（2026-12 复核）：`fit_side` 只拿 `requested + 1` 行去判断「后面还有没有」，
+/// 再把那段交给 `tools::limit::fit` 算「全文 N 行」。`fit` 只看得到传给它的文本，
+/// 于是回执上写着「全文 201 行 / 还有 1 行未给出：把 max_lines 调到 400」——而真正
+/// 被挡在窗口外的是后面几千行（包括那几行 `error:`）。模型据此断定「只剩 1 行没看」。
+/// 在 `max_lines` 已经钳到 2000 时，旧实现还在建议「调到 4000」：一句**必然失败**的指令。
+///
+/// 反向对照：把 `fit_side` 里 `Some((total_lines, buf.text.len()))` 改回 `None`，
+/// 本用例前两条断言红（报的是窗口的 201 行）；把 `Some(MAX_OUTPUT_LINES as usize)`
+/// 改回 `None`，后两条红（开始建议 4000）。
+#[test]
+fn 后台任务截断提示报真实总量且建议不超上限() {
+    let mut b = OutBuf {
+        text: String::new(),
+        total_bytes: 0,
+        trimmed: false,
+    };
+    for i in 0..5000 {
+        b.append(&format!("line-{i}\n"));
+    }
+
+    // ① 总量必须是 5000，不是窗口的 201。
+    let f = super::view::fit_side(&b, "tail", 200);
+    assert!(f.truncated, "200 行窗口对 5000 行必然截断");
+    assert!(
+        f.note.contains("全文 5000 行"),
+        "必须报真实总行数（旧实现报的是窗口的 201）：{}",
+        f.note
+    );
+    assert!(
+        !f.note.contains("全文 201 行"),
+        "不得把窗口当成全文：{}",
+        f.note
+    );
+    // ② 余量必须是真实余量：5000 - 200 = 4800（旧实现写「还有 1 行」）。
+    assert!(
+        f.note.contains("还有 4800 行"),
+        "余量必须是真实余量 4800：{}",
+        f.note
+    );
+
+    // ③ 已在 `max_lines` 上限（2000）时，不得建议调到 4000；必须改说另一条出路。
+    let f2 = super::view::fit_side(&b, "tail", MAX_OUTPUT_LINES as usize);
+    assert!(f2.truncated, "5000 行对 2000 行上限仍截断");
+    assert!(
+        !f2.note.contains("调到 4000"),
+        "建议值超过调用方 clamp 的上限就是一句必然失败的话：{}",
+        f2.note
+    );
+    assert!(
+        f2.note.contains("已到上限") || f2.note.contains("写进文件"),
+        "已在上限时必须改说别的出路（写入文件后分段读）：{}",
+        f2.note
     );
 }

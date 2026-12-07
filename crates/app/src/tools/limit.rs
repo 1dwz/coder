@@ -111,24 +111,47 @@ pub fn fit(
     max_bytes: usize,
     mode: Slice,
     next_param: Option<&str>,
+    // 「全文真实规模（行数, 字节）」。
+    //
+    // 为何需要：`text` 有时只是**窗口**（后台任务只交出 `requested + 1` 行去判断
+    // 「后面还有没有」）。照窗口算出的「全文 N 行」是假的，而模型拿它判断还剩多少没看——
+    // 实测会得到「全文 201 行、还有 1 行未给出」，而真正被挡在外面的可能是后面的几千行
+    // （包括那几行 `error:`）。真实总量只能由持有完整内容的那一侧给出。
+    truth: Option<(usize, usize)>,
+    // 续读建议的上限：调用方本来就钳制这个参数时，建议一个超上限的值是一条
+    // **必然失败**的指令（例：`max_lines` 钳到 2000，却建议模型调到 4000）。
+    hint_cap: Option<usize>,
 ) -> Fit {
-    let total_bytes = text.len();
     let all: Vec<&str> = text.lines().collect();
-    let total_lines = all.len();
+    let window_lines = all.len();
+    let window_bytes = text.len();
+    let (total_lines, total_bytes) = match truth {
+        Some((lines, bytes)) => (lines.max(window_lines), bytes.max(window_bytes)),
+        None => (window_lines, window_bytes),
+    };
+    // 「真实总量大于窗口」= 入参只是窗口，不能走「没截断」的快速路径。
+    //
+    // **判据只看行数，不看字节**：两边的字节口径天生差一个尾巴——`text` 先被
+    // `lines()` 拆过再 `join("\n")`，原文末尾的换行（以及尾随空行）在窗口里已经
+    // 不存在了。拿 `text.len()` 与真实的 `total_bytes` 比，永远 `total_bytes` 大一点，
+    // 于是**每个没截断的窗口都会被判成截断**（实测：`"l1\nl2\nl3\n"` 的窗口 8 字节、
+    // 真实 9 字节）。单行超长的情形由下面 `joined.len() > max_bytes` 自己判，与这里无关。
+    let truth_says_more = total_lines > window_lines;
     let requested_lines = requested_lines.max(1);
 
-    // 先按行取窗口（不复制，只切片）。
-    let (slice, by_lines): (Vec<&str>, bool) = if total_lines > requested_lines {
+    // 先按行取窗口（不复制，只切片）。注意判据用的是**窗口自身**的行数：
+    // 「这窗口里到底有没有超」是它自己的事，真实总量只影响对外报的读数。
+    let (slice, by_lines): (Vec<&str>, bool) = if window_lines > requested_lines {
         match mode {
             Slice::Head => (all[..requested_lines].to_vec(), true),
-            Slice::Tail => (all[total_lines - requested_lines..].to_vec(), true),
+            Slice::Tail => (all[window_lines - requested_lines..].to_vec(), true),
         }
     } else {
         (all.clone(), false)
     };
     let joined = slice.join("\n");
-    // 行数未超预算、字节也没超：原样返回。这是绝大多数调用的路径。
-    if !by_lines && joined.len() <= max_bytes {
+    // 行数未超预算、字节也没超、且**窗口就是全文**：原样返回。
+    if !by_lines && joined.len() <= max_bytes && !truth_says_more {
         // **恰好等于行数上限**也要报截断：「目录就 500 个」与「后面还有」必须可区分
         // （模块文档第 2 条）。内容一个字不改，只标事实。
         let at_limit = total_lines == requested_lines && total_lines > 0;
@@ -167,7 +190,14 @@ pub fn fit(
         // 反例：窗口恰好是全文，字节预算只把**某一行的内容截短**了——
         // 这时行数一条没丢，调大 `max_lines` 毫无用处，提示必须先说清是被切短。
         let bytes_cut_lines = by_bytes && !by_lines && shown_lines < total_lines;
-        hint_for(p, shown_lines, total_lines, bytes_cut_lines, max_bytes)
+        hint_for(
+            p,
+            shown_lines,
+            total_lines,
+            bytes_cut_lines,
+            max_bytes,
+            hint_cap,
+        )
     });
 
     Fit {
@@ -196,6 +226,9 @@ fn hint_for(
     total_lines: usize,
     bytes_cut_lines: bool,
     max_bytes: usize,
+    // 这个参数的**服务端上限**（`None` = 无钳制）。建议值必须夹进来：
+    // 建议一个被调用方 `clamp` 挡死的值就是一句必然失败的话。
+    cap: Option<usize>,
 ) -> Option<String> {
     if by_bytes_hint(bytes_cut_lines, shown_lines, total_lines) {
         // 行数没用完却停住了 = 字节预算先到。再要更多行不会拿到东西，
@@ -209,10 +242,21 @@ fn hint_for(
     if shown_lines >= total_lines {
         return None;
     }
+    let mut suggested = (shown_lines * 2).max(shown_lines + 1);
+    if let Some(c) = cap {
+        suggested = suggested.min(c);
+    }
+    if suggested <= shown_lines {
+        // 已经在上限上：再劝模型调大这个参数就是一句**必然失败**的指令。
+        return Some(format!(
+            "还有 {} 行未给出：{param} 已到上限 {shown_lines}，调大无效——请让命令把输出写进文件\
+             （重定向到文件）后用 read_file 的 start_line/end_line 分段读",
+            total_lines - shown_lines
+        ));
+    }
     Some(format!(
-        "还有 {} 行未给出：把 {param} 调到 {} 可继续",
-        total_lines - shown_lines,
-        (shown_lines * 2).max(shown_lines + 1)
+        "还有 {} 行未给出：把 {param} 调到 {suggested} 可继续",
+        total_lines - shown_lines
     ))
 }
 
@@ -308,7 +352,15 @@ pub fn fit_result(text: &str, tool: &str, next_param: Option<&str>, wire: Wire) 
     // 把「按 wire 计的预算」换成「按原文长度计的预算」，之后全部交给 `fit` 一套逻辑
     // （行数预算、边界回退、续读提示都在那里，切成两份判据必然漂移）。
     let raw_budget = raw_budget_for(text, budget, measure);
-    let f = fit(text, MAX_RESULT_LINES, raw_budget, Slice::Head, next_param);
+    let f = fit(
+        text,
+        MAX_RESULT_LINES,
+        raw_budget,
+        Slice::Head,
+        next_param,
+        None,
+        None,
+    );
     if !f.truncated {
         return ResultFit {
             text: f.lines,

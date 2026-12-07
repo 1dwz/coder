@@ -181,18 +181,23 @@ impl OutBuf {
         }
     }
 
-    /// 按 head/tail 取最多 max 行，返回 (文本, 是否截断, 是否丢失了请求方向的内容)。
+    /// 按 head/tail 取最多 max 行，返回 (文本, 是否截断, 是否丢失了请求方向的内容, 该侧**真实总行数**)。
     ///
     /// 第三个返回值用于区分「行数超 max 的常规截断」与「缓冲区已因超上限被裁剪，
     /// 请求方向的头部内容**已不可恢复**」：`trimmed=true` 时头部已被 `drain` 丢弃，
     /// 此时 `head` 只能返回现存的起始部分（其实是中段），必须显式告知调用方，
     /// 否则会把中段内容冒充「开头」误导模型。
     ///
+    /// 第四个返回值（2026-12 补）：调用方常常只拿 `max + 1` 行去判断「后面还有没有」，
+    /// 再把那段交给 `tools::limit::fit` 算「全文 N 行」。fit 只看得到传给它的文本，
+    /// 于是「全文 201 行 / 还有 1 行未给出」——而真正没给的是后面几千行。
+    /// 真实总量必须由**持有完整缓冲区的那一侧**给出，所以在这里一并返回。
+    ///
     /// **ANSI 在这里剥**：本方法是后台任务输出的唯一读取出口（`fmt_task` /
     /// `get_task_output` / `list_snapshots` / `finish` 取尾后回注会话四条路径全经它）。
     /// 剥在读取侧而不在 `append`：`total_bytes` 记的是进程真实产出，写入侧改写会让读数失真。
     /// 理由与判据见 `text::strip_ansi_str`。
-    pub fn lines_view(&self, mode: &str, max: usize) -> (String, bool, bool) {
+    pub fn lines_view(&self, mode: &str, max: usize) -> (String, bool, bool, usize) {
         let lines: Vec<&str> = self.text.lines().collect();
         let total = lines.len();
         let truncated = total > max || self.trimmed;
@@ -211,7 +216,7 @@ impl OutBuf {
             std::borrow::Cow::Borrowed(_) => joined,
             std::borrow::Cow::Owned(clean) => clean,
         };
-        (text, truncated, head_lost)
+        (text, truncated, head_lost, total)
     }
 }
 
@@ -392,8 +397,8 @@ impl TaskManager {
             inner.status = status.into();
             inner.exit_code = exit_code;
             inner.ended_at = Some(now_ms());
-            let (stdout_tail, out_trunc, _) = inner.stdout.lines_view("tail", FINISH_TAIL_LINES);
-            let (stderr_tail, err_trunc, _) = inner.stderr.lines_view("tail", FINISH_TAIL_LINES);
+            let (stdout_tail, out_trunc, _, _) = inner.stdout.lines_view("tail", FINISH_TAIL_LINES);
+            let (stderr_tail, err_trunc, _, _) = inner.stderr.lines_view("tail", FINISH_TAIL_LINES);
             let snapshot = TaskFinish {
                 id: task.id.clone(),
                 command: task.command.clone(),
@@ -471,8 +476,8 @@ impl TaskManager {
                 // 错误全在 stderr」（`cargo build 2>&1 >/dev/null`、git 报错、
                 // PowerShell Write-Error）。面板只拿得到 stdout_tail 时，那一行就只剩
                 // 「失败」加零内容，而同一个任务的 `get_task_output` 明明两条流都能给。
-                let (tail, truncated, _) = inner.stdout.lines_view("tail", 20);
-                let (err_tail, err_truncated, _) = inner.stderr.lines_view("tail", 20);
+                let (tail, truncated, _, _) = inner.stdout.lines_view("tail", 20);
+                let (err_tail, err_truncated, _, _) = inner.stderr.lines_view("tail", 20);
                 Some(serde_json::json!({
                     "id": t.id,
                     "command": t.command,

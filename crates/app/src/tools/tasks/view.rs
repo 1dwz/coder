@@ -36,7 +36,8 @@ pub(super) const TASK_VIEW_MAX_BYTES: usize = 64 * 1024;
 /// 而 `fit` 用「恰好等于上限也算」（「就这么多」与「后面还有」必须可区分，
 /// 见 `tools::limit` 模块文档第 2 条）。多要一行才能真正判断后面还有没有。
 pub(super) fn fit_side(buf: &OutBuf, mode: &str, requested_lines: usize) -> SideFit {
-    let (window, _, head_lost) = buf.lines_view(mode, requested_lines.saturating_add(1));
+    let (window, _more, head_lost, total_lines) =
+        buf.lines_view(mode, requested_lines.saturating_add(1));
     let slice = if mode == "head" {
         crate::tools::limit::Slice::Head
     } else {
@@ -48,6 +49,12 @@ pub(super) fn fit_side(buf: &OutBuf, mode: &str, requested_lines: usize) -> Side
         TASK_VIEW_MAX_BYTES,
         slice,
         Some("max_lines"),
+        // 把**真实总量**交给 `fit`：`window` 只有 `requested + 1` 行，照它算出的
+        // 「全文 N 行」永远只差 1 行，而后面可能还压着几千行（含那几行 `error:`）。
+        Some((total_lines, buf.text.len())),
+        // `max_lines` 在调用方被钳到 `MAX_OUTPUT_LINES`：建议超过它的值是一句
+        // 必然失败的指令（旧实现在 `max_lines=2000` 时还在建议「调到 4000」）。
+        Some(super::MAX_OUTPUT_LINES as usize),
     );
     let note = f.note(if mode == "head" {
         "该侧前若干行"
@@ -84,11 +91,11 @@ pub(super) fn fmt_task(t: &Task, preview_lines: usize) -> String {
     // 任务，模型看到的是最后 20 行。不说明的话，它会据此判断「任务成功、没有报错」，
     // 而真正的问题（例如顶部的 `error:`）根本不在视野里。`get_task_output` 会给
     // 「已截断」提示、`finish()` 的注入也带 `output_truncated`——三处口径必须一致。
-    let (out, out_trunc, _) = inner.stdout.lines_view("tail", preview_lines);
+    let (out, out_trunc, _, _) = inner.stdout.lines_view("tail", preview_lines);
     if !out.trim().is_empty() {
         s += &format!("\n最近输出（尾 {preview_lines} 行）:\n{out}");
     }
-    let (err, err_trunc, _) = inner.stderr.lines_view("tail", preview_lines);
+    let (err, err_trunc, _, _) = inner.stderr.lines_view("tail", preview_lines);
     if !err.trim().is_empty() {
         s += &format!("\n最近错误:\n{err}");
     }

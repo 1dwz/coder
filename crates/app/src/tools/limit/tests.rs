@@ -11,7 +11,7 @@ use super::*;
 #[test]
 fn fit_未超预算不改动() {
     let text = "a\nb\nc";
-    let f = fit(text, 10, 1024, Slice::Head, Some("max_lines"));
+    let f = fit(text, 10, 1024, Slice::Head, Some("max_lines"), None, None);
     assert!(!f.truncated);
     assert_eq!(f.lines, text);
     assert_eq!((f.total_lines, f.shown_lines), (3, 3));
@@ -25,11 +25,11 @@ fn fit_两个方向各自保对位置() {
         .map(|i| format!("L{i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let head = fit(&text, 3, 1024, Slice::Head, Some("max_lines"));
+    let head = fit(&text, 3, 1024, Slice::Head, Some("max_lines"), None, None);
     assert_eq!(head.lines, "L0\nL1\nL2");
     assert!(head.truncated && head.total_lines == 10);
 
-    let tail = fit(&text, 3, 1024, Slice::Tail, Some("max_lines"));
+    let tail = fit(&text, 3, 1024, Slice::Tail, Some("max_lines"), None, None);
     assert_eq!(tail.lines, "L7\nL8\nL9", "尾部模式必须给出最后三行");
 }
 
@@ -43,7 +43,7 @@ fn fit_尾模式字节预算保尾部() {
         .map(|i| format!("{i}:{}", "x".repeat(99)))
         .collect::<Vec<_>>()
         .join("\n");
-    let f = fit(&text, 100, 200, Slice::Tail, None);
+    let f = fit(&text, 100, 200, Slice::Tail, None, None, None);
     assert!(f.truncated);
     assert!(
         f.shown_bytes <= 200,
@@ -63,7 +63,7 @@ fn fit_尾模式字节预算保尾部() {
 fn fit_字节预算落在字符边界() {
     let text = "中文中文中文中文中文";
     for max in 1..=text.len() {
-        let f = fit(text, 1, max, Slice::Tail, None);
+        let f = fit(text, 1, max, Slice::Tail, None, None, None);
         // 结果必须是合法 UTF-8（能被构造出来即已满足，这里再断言非空且不 panic 的往返）
         assert!(
             std::str::from_utf8(f.lines.as_bytes()).is_ok(),
@@ -71,7 +71,7 @@ fn fit_字节预算落在字符边界() {
         );
     }
     // 定点：只给 4 字节 = 最多一个汉字（3 字节），不能是半截
-    let f = fit(text, 1, 4, Slice::Tail, None);
+    let f = fit(text, 1, 4, Slice::Tail, None, None, None);
     assert_eq!(
         f.lines, "文",
         "4 字节预算只能放下一个完整汉字: {:?}",
@@ -85,7 +85,7 @@ fn fit_字节预算落在字符边界() {
 #[test]
 fn fit_恰好触到行数上限也报截断() {
     let text = "a\nb\nc";
-    let f = fit(text, 3, 1 << 20, Slice::Head, Some("max_lines"));
+    let f = fit(text, 3, 1 << 20, Slice::Head, Some("max_lines"), None, None);
     assert!(f.truncated, "行数恰好等于上限时必须仍标记截断");
     assert_eq!(f.lines, text, "内容本身不该被改");
     assert!(f.total_lines == 3);
@@ -98,7 +98,15 @@ fn fit_行数先到建议调大行数() {
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    let f = fit(&text, 10, 1 << 20, Slice::Head, Some("max_lines"));
+    let f = fit(
+        &text,
+        10,
+        1 << 20,
+        Slice::Head,
+        Some("max_lines"),
+        None,
+        None,
+    );
     let hint = f
         .next_hint
         .as_ref()
@@ -118,7 +126,7 @@ fn fit_行数先到建议调大行数() {
 fn fit_字节预算先到时不建议调大行数() {
     let long = "y".repeat(500);
     let text = (0..5).map(|_| long.as_str()).collect::<Vec<_>>().join("\n");
-    let f = fit(&text, 100, 1000, Slice::Tail, Some("max_lines"));
+    let f = fit(&text, 100, 1000, Slice::Tail, Some("max_lines"), None, None);
     assert!(f.truncated);
     assert!(f.shown_lines < f.total_lines, "前置条件：行数还有富余");
     let hint = f.next_hint.as_ref().expect("有内容被切掉就必须给提示");
@@ -133,7 +141,7 @@ fn fit_字节预算先到时不建议调大行数() {
 #[test]
 fn fit_到底了不给续读提示() {
     let text = "a\nb";
-    let f = fit(text, 10, 2, Slice::Tail, Some("max_lines"));
+    let f = fit(text, 10, 2, Slice::Tail, Some("max_lines"), None, None);
     assert!(f.truncated, "字节预算挡住了");
     assert!(f.next_hint.is_none(), "已到全文末尾，不该再给续读办法");
     assert!(f.line_clipped, "行数没少、字节少了 = 有行被切短");
@@ -150,7 +158,15 @@ fn fit_到底了不给续读提示() {
 fn fit_真正到底才说这就是全部() {
     // 行数恰好等于上限、内容完整无裁剪：只标记截断（可能还有下一页），
     // 但不该声称「这就是全部可给内容」。
-    let f = fit("a\nb\nc", 3, 1 << 20, Slice::Head, Some("max_lines"));
+    let f = fit(
+        "a\nb\nc",
+        3,
+        1 << 20,
+        Slice::Head,
+        Some("max_lines"),
+        None,
+        None,
+    );
     assert!(f.truncated);
     assert!(!f.line_clipped);
     assert!(f.next_hint.is_none());
@@ -165,7 +181,7 @@ fn fit_无续读参数时不给参数建议() {
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    let f = fit(&text, 5, 1 << 20, Slice::Head, None);
+    let f = fit(&text, 5, 1 << 20, Slice::Head, None, None, None);
     assert!(f.next_hint.is_none());
 }
 
