@@ -308,16 +308,16 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
         }
     }
     // 恢复上次运行中未消费完的补入输入：进程重启（含自迭代构建触发的看门狗重启）后，
-    // 内存队列丢失，但库里 `run_inputs` 仍在。取出「未消费」与「已标记但未插进消息」两类
-    // 放回内存队列，让它们在本轮执行中被正常注入——否则用户的纠偏输入静默消失。
+    // 内存队列丢失，但库里 `run_inputs` 仍在。取出「尚未落成消息」的条目
+    // （`consumed=0` 或 `message_id IS NULL`）放回内存队列，让它们在本轮执行中被正常注入。
     //
-    // 关键：先**丢弃**本 run 残留的未确认条目再重取。`take_pending_run_inputs` 取的是
-    // `consumed=0 OR message_id IS NULL`，而崩溃前被 `take_inputs` 排空的那批仍是
-    // `consumed=0`；若直接重注入，用户会在对话里看到重复的一条。重启即回滚到「从未插入」
-    // 的语义（`pending-input` 计划会提示前端重发）。
-    if let Err(e) = state.db.discard_unconfirmed_run_inputs(&run_id) {
-        tracing::warn!(run = %run_id, "清理未确认补入输入失败: {e:#}");
-    }
+    // **这里只取不删**（2026-12 修掉的一条数据丢失路径）：旧实现在重放前先执行了一条
+    // 按 `message_id IS NULL` 删行的语句，它同时命中「还没有任何代码取过」的行，于是用户
+    // 在任务中途敲进去的纠偏被整行删掉——不在 `messages`、不在 `run_inputs`、没有日志，
+    // 重启之后模型与用户都再也看不到它。
+    // 现在 `insert_message_confirming_input` 把「落消息」与「回填关联」放进同一事务，
+    // `message_id IS NULL` 只剩一个含义（这条输入还没落成消息），重放因此不重也不漏。
+    // 护栏：`恢复路径不得删除尚未落成消息的补入输入`。
     match state.db.take_pending_run_inputs(&run_id) {
         Ok(rows) if !rows.is_empty() => {
             tracing::info!(

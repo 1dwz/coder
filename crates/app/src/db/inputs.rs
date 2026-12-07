@@ -235,17 +235,43 @@ impl Db {
         Ok(it.collect::<Result<_, _>>()?)
     }
 
-    /// 删除某 run 所有**未确认**（尚未回填 `message_id`）的待插入输入。
+    /// 落一条补入消息，并在**同一事务**里回填 input ↔ message 关联。
     ///
-    /// 供重启恢复使用：崩溃前被 `take_inputs` 排空、却还没来得及插消息的那批条目，
-    /// 仍是 `consumed=0`，会被 [`Db::take_pending_run_inputs`] 重新取出并再插一次，
-    /// 用户在对话里看到重复的一条。进程重启即回滚到「从未插入」语义，由前端
-    /// `pending-input` 计划提示重发，比静默重复清晡。
-    pub fn discard_unconfirmed_run_inputs(&self, run_id: &str) -> anyhow::Result<usize> {
-        let n = self.lock()?.execute(
-            "DELETE FROM run_inputs WHERE run_id=?1 AND message_id IS NULL",
-            [run_id],
+    /// # 为什么必须是一个事务（2026-12 修掉的一条真实数据丢失路径）
+    ///
+    /// 修前 `inject_pending_inputs` 是两步：`insert_message` 落消息，再
+    /// `mark_run_input_consumed` 回填 `message_id`。两步之间崩溃/重启会留下
+    /// `consumed=1 且 message_id IS NULL` 的行——它「已被取走」但「没有关联消息」，
+    /// 而重启恢复的判据正是 `message_id IS NULL`，于是那条输入会被重放一次。
+    ///
+    /// 当时为了让重放不重复，恢复路径在重放前先执行了一条
+    /// `DELETE … WHERE message_id IS NULL`——**那条删除同时命中
+    /// 「还没有任何代码取过」的行**（`consumed=0`、`message_id IS NULL`）：用户在任务
+    /// 中途敲进去的纠偏被整行删除，既不在 `messages`、也不在 `run_inputs`，日志一个字
+    /// 都没有，本轮重启之后模型与用户都再也看不到它。而它宣称的兜底（「前端
+    /// pending-input 计划会提示重发」）从来不存在——前端只渲染一个计数徽标。
+    ///
+    /// 事务化之后 `message_id IS NULL` 只剩一个含义：**这条输入还没落成消息**。
+    /// 于是恢复路径直接 `take_pending_run_inputs` 重放即可，不重也不漏，删除动作
+    /// 随之消失——`run_inputs` 的行只会以两种方式消失：本事务回填关联，
+    /// 或 `finish_run` 先把未落消息的条目转成 `messages` 再统一回收。
+    ///
+    /// 护栏：`恢复路径不得删除尚未落成消息的补入输入`（结构）与
+    /// `补入插入与回填必须同时成立`（行为）。
+    pub fn insert_message_confirming_input(
+        &self,
+        session_id: &str,
+        msg: NewMessage<'_>,
+        input_id: i64,
+    ) -> anyhow::Result<Message> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let m = Self::insert_message_on(&tx, session_id, msg)?;
+        tx.execute(
+            "UPDATE run_inputs SET consumed=1, message_id=?2 WHERE id=?1",
+            rusqlite::params![input_id, m.id],
         )?;
-        Ok(n)
+        tx.commit()?;
+        Ok(m)
     }
 }

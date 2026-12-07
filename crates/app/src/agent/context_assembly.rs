@@ -256,13 +256,23 @@ pub(crate) fn inject_pending_inputs(
         // 未指定时退化为 `input`，与历史行为一致。回落判据住在 `db::resolve_message_kind`，
         // 与 `finish_run`、「待生效」回读三条路径共用（不得在此处再写一份 `unwrap_or`）。
         let kind = crate::db::resolve_message_kind(input.kind.as_deref());
-        let msg = state.db.insert_message(
-            session_id,
-            NewMessage {
-                kind: Some(kind),
-                ..NewMessage::user(&input.content).with_images(input.images.as_deref())
-            },
-        );
+        let new_msg = NewMessage {
+            kind: Some(kind),
+            ..NewMessage::user(&input.content).with_images(input.images.as_deref())
+        };
+        // 「落消息」与「回填 input ↔ message 关联」必须在**同一事务**里完成。
+        // 分两步会让崩溃窗口留下 `consumed=1 且 message_id IS NULL` 的行：恢复路径按
+        // `message_id IS NULL` 重放它，用户就看到重复的一条（详见
+        // `Db::insert_message_confirming_input` 的文档——那个重放去重的旧修法正是
+        // 「重启删掉用户输入」这条数据丢失路径的来源）。
+        // `input.id == 0` 只出现在没有落库来源的条目（单测直接构造的 PendingInput）上。
+        let msg = if input.id != 0 {
+            state
+                .db
+                .insert_message_confirming_input(session_id, new_msg, input.id)
+        } else {
+            state.db.insert_message(session_id, new_msg)
+        };
         let msg_id = match msg {
             Ok(m) => m.id,
             Err(e) => {
@@ -271,12 +281,6 @@ pub(crate) fn inject_pending_inputs(
                 return false;
             }
         };
-        // 回填 input ↔ message 关联：崩溃窗口内未回填的条目由 run_dispatch 的恢复逻辑重放
-        if input.id != 0 {
-            if let Err(e) = state.db.mark_run_input_consumed(input.id, msg_id) {
-                tracing::warn!(run = %sink.run_id(), "回填补入输入关联失败: {e:#}");
-            }
-        }
         // 发给模型的是增强版（@文件 / /技能 / /命令），DB 存原文——与首轮 user 消息的处理一致。
         // `/技能名` 只能命中本轮作用域内的技能，`/命令名` 同理（判据与下发侧同源）。
         let scope = crate::skills::resolve_scope(&state.db, cwd, Some(session_id));
