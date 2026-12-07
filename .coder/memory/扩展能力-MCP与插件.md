@@ -112,3 +112,16 @@ MCP `mcp__<server>__<tool>`，插件 `ex__<plugin>__<tool>`，`TOOL_SEPARATOR = 
 - 进程级单例上**不要做精确断言**（并发用例会互相踩）。
 - 窄窗口竞态守不住，必须用**结构判据**（断言调用顺序 / 源码形态），不是靠加压撞窗口。
 - 任何「等槽」都要有上界；`Db = Arc<Mutex<Connection>>` 意味着 DB 操作串行，不要指望并发读数。
+
+## 连接收尾兜底的判据与写回同源
+
+`fail_stuck_connecting`（MCP 与插件两处）必须**复用 `accepts_connect_result`**（状态 + 代次），
+不能只看状态。只看状态的后果不是「读数不准」而是**把自己人的连接打死**：
+
+连点两次重连 → 第二次 `connect_many` 递增代次并重新置 `Connecting` → 第一次的结果先回、
+因代次不匹配被丢弃 → 紧接着它的收尾看到条目仍是 `Connecting`（那是第二次在飞）标成
+`Failed` → 第二次真的连上时 `accepts_connect_result` 因「状态已不是 Connecting」拒收 →
+连接被 drop（stdio 子进程随之被杀）。两次握手都成功，界面与 `/api/health` 却是 failed。
+
+所以 `fail_stuck_connecting` 收 `&[(EntryKey, u64)]`（带代次），不是 `&[EntryKey]`。
+护栏：`mcp::tests::收尾兜底不得动另一轮在飞的连接`（反向对照：把条件改回只看 `Connecting` 即红）。
