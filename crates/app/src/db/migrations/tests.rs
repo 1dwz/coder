@@ -423,6 +423,90 @@ fn 健康读数报出版本号与两种快照时间戳() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **回滚副本必须真的能用，而不只是存在**。
+///
+/// 反例（2026-12 复核）：全仓对 `data.db.premigrate-*` 的断言只有 `is_file()`——没有任何一条
+/// 用例打开过它。而迁移是本仓唯一会搬动数据的路径，副本是**唯一**的回滚点：它若是 0 字节、
+/// 若是迁移**之后**的状态、或页级已坏，只有真出事那天才会发现，而那时原库早已被逐步改写。
+/// 本仓已经有「存在 ≠ 可用」的教训（`integrity_ok` 的 null 口径、`wal_dominant` 的占比读数）。
+///
+/// 判据四段（缺一段等于没测）：
+/// 1. 副本可被打开；
+/// 2. `PRAGMA quick_check` 为 `ok`（页结构完好）；
+/// 3. `user_version` 是**迁移前**的版本（迁移后再拍快照等于没有回滚点）；
+/// 4. 行数与**内容**都在（只数行数会漏掉「行在但正文被换」）。
+///
+/// 反向对照：在 `snapshot_database` 的 `VACUUM INTO` 之后追加
+/// `std::fs::write(&dest, b"")`（造一个存在但不可用的副本）→ 第 1、2 段红（实测）。
+#[test]
+fn 迁移前的回滚副本可被打开且是迁移前状态() {
+    let (dir, session_id) = make_v8_db("snapshot-usable");
+
+    // 迁移前先量一遍（直接打开 v8 库，不经 `Db`）。
+    let (sessions_before, messages_before) = {
+        let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+        let s: i64 = c
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        let m: i64 = c
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        (s, m)
+    };
+    assert_eq!(user_version(&dir), 8, "前置条件：迁移前是 v8");
+
+    let db = Db::open(&dir).unwrap();
+    assert_eq!(user_version(&dir), SCHEMA_VERSION, "活库应已迁移到当前版本");
+    let stamp = db
+        .file_stats()
+        .last_premigrate_stamp
+        .expect("就地迁移必须落一份回滚副本");
+    let copy = dir.join(format!("data.db.premigrate-{stamp}"));
+
+    // ① 可打开
+    let c = rusqlite::Connection::open(&copy)
+        .expect("回滚副本必须能被打开（0 字节 / 残缺副本在这里就红）");
+    // ② 页结构完好
+    let check: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(check, "ok", "回滚副本的页结构必须完好");
+    // ③ 是迁移**前**的状态
+    let v: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        v, 8,
+        "副本必须是迁移前的版本：迁移之后再拍快照，等于没有回滚点"
+    );
+    // ④ 行数与内容都在
+    let s: i64 = c
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    let m: i64 = c
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        (s, m),
+        (sessions_before, messages_before),
+        "副本里必须一行不少"
+    );
+    let sid: String = c
+        .query_row("SELECT id FROM sessions WHERE id=?1", [&session_id], |r| {
+            r.get(0)
+        })
+        .expect("迁移前的会话必须还在副本里");
+    assert_eq!(sid, session_id);
+    let first: String = c
+        .query_row(
+            "SELECT content FROM messages WHERE role='user' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(first, "你好", "正文必须原样保留——只对行数不足以证明内容对");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 用例 9（耗时护栏）：10 万行加 2 列 + 建 1 索引必须 < 2 s。
 ///
 /// 这条不是为了跑得快，而是为了**捕获退化**：有人把 `ADD COLUMN` 写成「建新表 + 拷数据 + 换名」，

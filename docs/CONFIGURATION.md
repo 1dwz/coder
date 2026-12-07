@@ -2373,7 +2373,8 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
   `data.db.rebuild-<时间戳>`，随后删除 `data.db` / `-wal` / `-shm` 并建出全新的空库。
 
 **快照成功是改动原库的前置条件**：`VACUUM INTO` 失败会直接让 `Db::open` 报错，而不是继续删库或迁移。
-迁移前还会查磁盘余量（不足库大小的 1.2 倍即拒绝并提示清理归档），不赌一次写满盘。
+迁移前还会查磁盘余量（不足库大小的 1.2 倍即拒绝），不赌一次写满盘——报错文案会直接告诉你怎么腾地方：
+**把归档副本移到别的盘或外部目录**，而不是删掉它们（见下面「从回滚点恢复」）。
 
 - 两种副本都**按数量不回收**——它们是回滚点，不是可丢弃的缓存。
 - `/api/health` 的 `db.last_premigrate_stamp` / `db.last_rebuild_stamp` 分别报出最近一次迁移前副本与
@@ -2390,6 +2391,24 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 **并在 `db/migrations/mod.rs` 的 `MIGRATIONS` 链尾追加一步 `from = 旧版本`**。
 `frontend/gates/schemaVersion.test.mjs` 守五条：改了 DDL 必须升版本；链从基线连续到当前版本前一版；
 迁移体只增不删；版本号只由驱动写；索引只在链的最后一步。
+
+#### 从回滚点恢复：怎么把副本变回可用的库
+
+回滚副本是**普通 SQLite 文件**（`VACUUM INTO` 的产物），用法是「先换掉当前库，再装回匹配那个版本的
+可执行文件」。**不要删它、也不要直接改它**——它是唯一那份还没被改写的旧状态。步骤：
+
+1. **停服**（不要在看门狗盯着时动库：它会把进程再拉起来并抢着打开 `data.db`）。
+2. 把当前的三个文件**改名**（不是删除，留作现场证据）：
+   `data.db` → `data.db.broken-<时间戳>`，`data.db-wal`、`data.db-shm` 同样改名。
+   `-wal` / `-shm` 属于旧库，与新换上的副本不匹配，必须一并挪开。
+3. 把 `data.db.premigrate-<时间戳>`（或 `data.db.rebuild-<时间戳>`）**复制**成 `data.db`。
+   复制而不是改名：副本本身要留着，失败时还能再来一次。
+4. 装回与副本 `user_version` **匹配**的可执行文件（`data.db.premigrate-*` 是迁移**前**的版本，
+   `data.db.rebuild-*` 是重建**前**的版本）。
+5. 启动，核对 `GET /api/health`：`db.schema_version` 应等于该版本的版本号，`db.ok=true`。
+
+判据（2026-12 起由用例把守）：副本的 `PRAGMA quick_check` 为 `ok`、`user_version` 是**迁移前**
+的版本、行数与正文逐字保留——「存在」不等于「可用」。
 
 项目级配置（优先级高于同名全局配置）位于**会话 cwd** 下的 `.coder/`——`mcp.json` / `rules/` /
 `memory/` / `skills/` 全部同一口径（不再有「项目根」这个独立概念）：
