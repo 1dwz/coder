@@ -12,7 +12,8 @@ pub(in crate::routes) struct ChatReq {
     #[serde(default)]
     pub(in crate::routes) images: Vec<crate::llm::ImagePart>,
     /// **已移除**：旧客户端可能仍发送 `mode`。非空值返回 400（不静默降级）。
-    /// 单系统之后没有任何模式可选，`system.md` / `append_system.md` 是唯一的主 agent 定制面。
+    /// 单系统之后没有任何模式可选；主 agent 的定制面只剩追加段 `.coder/append_system.md`
+    /// （工作区身份文件 `.coder/system.md` / `.pi/system.md` 已删除，写它们不生效也不告警）。
     #[serde(default)]
     pub(in crate::routes) mode: Option<String>,
 }
@@ -84,7 +85,7 @@ pub(in crate::routes) async fn chat(
     if req.mode.as_deref().is_some_and(|m| !m.trim().is_empty()) {
         return bad_request(
             "模式已移除：请去掉请求里的 mode 字段。主 agent 只有一套 system，\
-             项目级定制请用 .coder/system.md 与 .coder/append_system.md",
+             项目级定制请用 .coder/append_system.md（换身份请用角色文件）",
         );
     }
     let images_json = match validate_input(&req.content, &req.images) {
