@@ -701,7 +701,7 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
             title={
               compactBusy
                 ? '会话执行中：等本次任务结束后再压缩（运行中压会让内存与库分叉）'
-                : '把早期消息折叠成一份检查点，腾出上下文（会调用模型；历史是可恢复的）'
+                : '把早期消息折叠成一份检查点，腾出上下文（会调用模型；被折叠的原文可在检查点卡上展开查看）'
             }
             onClick={() => void runCompact()}
             disabled={compactBusy || compactPhase === 'running'}

@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 
 import { renderMarkdown } from '@/text/markdown'
 import { fmtToken } from '@/text/format'
-import { Badge, Box, Row } from '@/ui'
+import { Badge, Box, Button, Row } from '@/ui'
 import { checkpointDomId } from '@/features/thread/insertedLanding'
 
 import type { CheckpointInfo } from '@/features/thread/cut'
@@ -32,8 +32,35 @@ import type { CheckpointInfo } from '@/features/thread/cut'
  *
  * 与 `FinishCard` 同构（`Box` + `Badge` + 折叠加 `＋/－` 记号），
  * 让「压缩」和「结论」这两种「一段过程的收束」看起来是一家人。
+ *
+ * # 「原文仍在库中」必须有去处（2026-12）
+ *
+ * 这句话此前是一句空承诺：被折叠的行确实还在库里（`superseded_by` 非空，
+ * 按设计不删除），但界面上没有任何入口能看见它们，用户的实际感受是
+ * 「压缩后消息完全看不到了」。现在卡片上有一个「查看被折叠的原文」键，
+ * 展开区由 `RowView` 挂载 `FoldedRange`（按需拉全量历史，按
+ * `superseded_by === 本条 id` 过滤）。**卡片本身不持有展开态**：
+ * 展开后要渲染的是同一批历史行，那需要 `RowView` 递归下去，
+ * 状态放在这里会让 `RowView → 卡片 → 展开区 → RowView` 成环。
  */
-export function CheckpointCard({ info, messageId }: { info: CheckpointInfo; messageId?: number }) {
+export function CheckpointCard({
+  info,
+  messageId,
+  foldedOpen = false,
+  onToggleFolded,
+}: {
+  info: CheckpointInfo
+  messageId?: number
+  /** 展开区当前是否打开（由 `RowView` 持有，见 `CheckpointSection`） */
+  foldedOpen?: boolean
+  /**
+   * 切换「被折叠的原文」展开区。
+   *
+   * 缺席时不渲染按钮：**没有展开能力的卡上不许出现一个按了没反应的键**
+   * （本仓记过同类缺陷——提示条上的「定位」指向一个不存在的 DOM id）。
+   */
+  onToggleFolded?: () => void
+}) {
   const html = useMemo(() => renderMarkdown(info.brief), [info.brief])
   // 三个读数都可能缺（硬裁剪路径的 token 是 0，旧库信封没有 dropped_count）：
   // 用 0 当「后端没给」，**不显示 0** —— `折叠 0 条` 是在陈述一件不实的事。
@@ -58,17 +85,27 @@ export function CheckpointCard({ info, messageId }: { info: CheckpointInfo; mess
         </Row>
       }
     >
+      {onToggleFolded ? (
+        <div className="f-ckpt__actions">
+          <Button size="sm" tone="ghost" onClick={onToggleFolded}>
+            {foldedOpen
+              ? '收起被折叠的原文'
+              : `查看被折叠的原文${info.dropped > 0 ? `（${info.dropped} 条）` : ''}`}
+          </Button>
+          <span className="f-ckpt__hint">
+            被折叠的行不在下方列表里，但仍在库中——点这里按原样展开
+          </span>
+        </div>
+      ) : null}
       {info.brief ? (
         <details className="f-ckpt__fold">
-          <summary>
-            这里是压缩后的摘要，被折叠的消息不在下方列表里（原文仍在库中，可恢复）
-          </summary>
+          <summary>摘要正文（这次压缩记下的内容）</summary>
           <div className="f-ckpt__body f-md" dangerouslySetInnerHTML={{ __html: html }} />
         </details>
       ) : (
         // 解析不出正文时**不装作有**：写清「这一条没有正文」，并指出原文仍在库里。
         // 空卡 + 「已折叠」徽标会让人以为摘要生成失败了。
-        <p className="f-ckpt__empty">这条检查点没有可显示的摘要正文（原文仍在库中，可恢复）。</p>
+        <p className="f-ckpt__empty">这条检查点没有可显示的摘要正文（原文可在卡上「查看被折叠的原文」展开）。</p>
       )}
     </Box>
   )

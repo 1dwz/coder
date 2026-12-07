@@ -15,7 +15,7 @@
 //   ④ 删掉 `.f-finish__files` 的 `max-height` → ④ 红；
 //   ⑤ 把 `.u-modal` 的 `background` 改回 `var(--panel)` → ⑤ 红；
 //   ⑧ 把 `.f-msg--user` 的 `border` 改回只染左边的 `border-left-color` → ⑧ 红；
-//   ⑧′ 把 `Thread.tsx` user 分支的 `<MessageImages>` 挪到 `.f-msg--user` 外（变成兄弟节点）→ ⑧′ 红。
+//   ⑧′ 把 `RowView.tsx` user 分支的 `<MessageImages>` 挪到 `.f-msg--user` 外（变成兄弟节点）→ ⑧′ 红。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -40,6 +40,15 @@ const SETTINGS_UI = readFileSync(join(ROOT, 'src/features/settings/ui.tsx'), 'ut
 const FINISH_TSX = readFileSync(join(ROOT, 'src/features/thread/FinishCard.tsx'), 'utf8')
 const COMPOSER_TSX = readFileSync(join(ROOT, 'src/features/composer/Composer.tsx'), 'utf8')
 const THREAD_TSX = readFileSync(join(ROOT, 'src/features/thread/Thread.tsx'), 'utf8')
+/**
+ * 行渲染的唯一实现（`RowView.tsx`）。
+ *
+ * 2026-12 起 `.f-msg--user` / `.f-msg--inserted` 的 JSX 住这里：压缩后
+ * 「查看被折叠的原文」展开的是同一批历史行，必须走同一份渲染器。
+ * ⑧′ 的 AST 判据因此读这个文件——读 `Thread.tsx` 会「找不到元素」，
+ * 而那正是判据失联（不是实现坏了）。
+ */
+const ROWVIEW_TSX = readFileSync(join(ROOT, 'src/features/thread/RowView.tsx'), 'utf8')
 const APP_CSS = stripCssComments(readFileSync(join(ROOT, 'src/app/app.css'), 'utf8'))
 
 const cases = []
@@ -65,6 +74,7 @@ t('自检：四份 CSS 与四个组件源码都取到了足量内容（路径写
     ['FinishCard.tsx', FINISH_TSX],
     ['Composer.tsx', COMPOSER_TSX],
     ['Thread.tsx', THREAD_TSX],
+    ['RowView.tsx', ROWVIEW_TSX],
   ]) {
     assert.ok(src.length > 800, `${name} 只读到 ${src.length} 字符——路径不对`)
   }
@@ -473,10 +483,17 @@ t('⑦ 正文不再有折叠样式（`.f-msg--folded` 必须已删除）', () =>
     'features.css 里还有 .f-msg--folded 规则——折叠已删除，留着它只会让下一个人按它接线',
   )
   const thread = readFileSync(join(ROOT, 'src/features/thread/Thread.tsx'), 'utf8')
-  assert.ok(
-    !/f-msg--folded|processText/.test(thread),
-    'Thread.tsx 里还有折叠分支——正文必须原样渲染',
-  )
+  // 正文渲染在 2026-12 搬进 `RowView.tsx`（与「查看被折叠的原文」共用），
+  // 两边都要查：只看一处会让折叠样式从另一处悄悄长回来。
+  for (const [name, src] of [
+    ['Thread.tsx', thread],
+    ['RowView.tsx', ROWVIEW_TSX],
+  ]) {
+    assert.ok(
+      !/f-msg--folded|processText/.test(src),
+      `${name} 里还有折叠分支——正文必须原样渲染`,
+    )
+  }
 })
 
 /**
@@ -497,7 +514,7 @@ t('⑦ 正文不再有折叠样式（`.f-msg--folded` 必须已删除）', () =>
  * 文件里的字符一个都没变，字符串判据照样绿，而界面上的图已经跟框分家了。
  *
  * 反向对照（实测）：把 `.f-msg--user` 的 `border` 改回 `border-left-color: var(--user-bar)`
- * → ⑧ 红并点名缺哪条；把 `Thread.tsx` user 分支的 `<MessageImages>` 挪出框 → ⑧′ 红。
+ * → ⑧ 红并点名缺哪条；把 `RowView.tsx` user 分支的 `<MessageImages>` 挪出框 → ⑧′ 红。
  */
 t('⑧ 用户提问 / 运行中插入都是四边方框（不只染左边一条边）', () => {
   const boxes = [
@@ -535,7 +552,10 @@ t('⑧ 用户提问 / 运行中插入都是四边方框（不只染左边一条�
 })
 
 t('⑧′ 图片渲染在方框**内部**（不是兄弟节点），否则「框住的内容」与图会分家', () => {
-  const ast = parse(THREAD_TSX, {
+  // 2026-12：user / inserted 两条分支随行渲染一起搬进 `RowView.tsx`（压缩后
+  // 「查看被折叠的原文」要复用同一份渲染器，见 `RowView.tsx` 文件头）。
+  // 判据跟着**实现所在文件**走，不是跟着文件名走——对着旧文件断言会让这条静默失联。
+  const ast = parse(ROWVIEW_TSX, {
     sourceType: 'module',
     plugins: ['jsx', 'typescript'],
     errorRecovery: true,
@@ -601,7 +621,7 @@ t('⑧′ 图片渲染在方框**内部**（不是兄弟节点），否则「框
     ['f-msg--inserted', '任务执行中插入'],
   ]) {
     const box = findBox(cls)
-    assert.ok(box, `Thread.tsx 里找不到 className 含 \`${cls}\` 的 JSX 元素——结构判据已失联`)
+    assert.ok(box, `RowView.tsx 里找不到 className 含 \`${cls}\` 的 JSX 元素——结构判据已失联`)
     const inside = namesIn(box)
     assert.ok(
       inside.components.has('MessageImages'),

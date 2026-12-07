@@ -20,6 +20,16 @@ export const queryKeys = {
   health: ['health'] as const,
   sessions: ['sessions'] as const,
   messages: (id: string) => ['messages', id] as const,
+  /**
+   * **含被压缩取代的行**的全量历史（`include_superseded=true`）。
+   *
+   * 与 `messages` 是两个 key，不是一个 key 的两种取法：可见集是全量集的一个子集，
+   * 共用 key 会让「点开被折叠的原文」把可见集缓存顶掉（或反之），症状是
+   * 对话框里突然冒出 2101 行、用户以为压缩没生效（那正是 2026-10-31 的实测缺陷）。
+   *
+   * 只有「检查点卡上点『查看被折叠的原文』」一个消费者，按需挂载。
+   */
+  messagesFull: (id: string) => ['messagesFull', id] as const,
   runStatus: (id: string) => ['run', id] as const,
   /**
    * 工具清单的**失效前缀**（`invalidateQueries` 默认按前缀匹配）。
@@ -191,6 +201,27 @@ export function useMessages(sessionId: string | null) {
     staleTime: Infinity,
     // 但每次进入这个会话（重新挂载）都必须向后端确认一次，见上面的实测缺陷。
     refetchOnMount: 'always',
+  })
+}
+
+/**
+ * **含被压缩取代的行**的全量历史（审计 / 「查看被折叠的原文」）。
+ *
+ * 为什么单列一个 hook 而不给 `useMessages` 加开关：可见集与全量集是两个语义不同的
+ * 集合（`load_history` 只返回 `superseded_by IS NULL`），共用一个 hook 意味着每个
+ * 调用点都要传一遍"我要哪个"，而漏传的默认值在后端是**全量**——2026-10-31 那次
+ * 「压缩了没反应」就是这么来的（前端把被折叠的行全拉回来了）。两个 hook 两个 key，
+ * 调用点想错了也只会看不见，不会看到不该看见的。
+ *
+ * `staleTime: 10_000`：被折叠的行一旦折叠就不再变化，但**新的一次压缩**会给它添新成员；
+ * 反复点开/收起同一个检查点不该每次重拉几 MB 的 JSON。
+ */
+export function useMessagesFull(sessionId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.messagesFull(sessionId ?? ''),
+    queryFn: ({ signal }) => api.messages(sessionId!, { includeSuperseded: true, signal }),
+    enabled: Boolean(sessionId),
+    staleTime: 10_000,
   })
 }
 

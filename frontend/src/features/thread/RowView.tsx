@@ -1,0 +1,386 @@
+import { Fragment, useMemo, useState } from 'react'
+
+import { isImeComposing } from '@/text/keyboard'
+import { renderMarkdown } from '@/text/markdown'
+import { CheckpointCard } from '@/features/thread/CheckpointCard'
+import { FoldedRange } from '@/features/thread/FoldedRange'
+import { MessageImages } from '@/features/thread/MessageImages'
+import { ReadOnlyRun } from '@/features/thread/ReadOnlyRun'
+import { ToolRow } from '@/features/thread/ToolRow'
+import { splitReadOnlyRuns, type ToolProbe } from '@/features/thread/toolGroup'
+import type { Row as ThreadRow } from '@/features/thread/cut'
+import { insertedDomId } from '@/features/thread/insertedLanding'
+import { describeError, useRewindAndSend } from '@/live/finalize'
+import { Badge, Bar, Button } from '@/ui'
+
+/**
+ * **历史行的唯一渲染实现**（`Thread` 与「查看被折叠的原文」共用）。
+ *
+ * 为什么从 `Thread.tsx` 里搬出来：压缩之后，被折叠的那批行在对话流里看不见，
+ * 检查点卡上写着「原文仍在库中，可恢复」，但界面上**没有任何入口**能看见它们
+ * （2026-12 操作者报「这个压缩后消息完全看不到了」）。补入口就要把同一批行
+ * 再渲染一遍，而「再写一份渲染器」正是本仓反复记过的缺陷形态
+ * （流式期与 F5 后长得不一样、用户以为刷新把内容弄丢了）。
+ *
+ * 搬出来时**语义一行未改**，只把 `RowView` 与它依赖的工具段分组一起挪到本文件，
+ * 让两个调用点走同一份代码。模块依赖是单向的：
+ * `RowView → {CheckpointCard, FoldedRange}`，`FoldedRange` **不** import `RowView`
+ * （它接收 `renderRow` 回调），因此没有模块环。
+ */
+
+/**
+ * 一组历史行。**工具行连续时会归拢进同一个 `.f-thread__tools` 密集列表**。
+ *
+ * 为什么要分组（2026-11 版式）：工具行是一条条带分隔线的表格行，归拢后
+ * 「这一轮做了哪些事」读起来是一列记录；若仍按 `.f-thread__scroll` 的 `gap`
+ * 一行一空，就变成十几个互不相干的碎片（而且那个 `gap` 会把本该连续的
+ * 1px 分隔线拉开成空隙）。
+ *
+ * 为什么在渲染层分组而不是在 `cut()` 里建块：`cut()` 的产物被大量用例与
+ * `insertedLanding` / `stick` 的逻辑依赖，改它的形状会把不相关的路径一起带动；
+ * 而「哪些行是工具行」只影响排版。
+ *
+ * **也只在这里折叠只读调用**（`ReadOnlyRun` + `splitReadOnlyRuns`）：折叠是
+ * 读时投影，不增删条目（`I6`），历史与被折叠区间两条路径都走同一套判据，
+ * 因此 F5 前后、展开前后长得一致。
+ */
+export function RowList({ rows, sessionId }: { rows: ThreadRow[]; sessionId: string }) {
+  return (
+    <>
+      {groupToolRows(rows).map((g) =>
+        g.tool ? (
+          <HistoryTools
+            key={`tools-${g.items[0]!.key}`}
+            items={g.items.filter(isToolRow)}
+            sessionId={sessionId}
+          />
+        ) : (
+          <RowView key={g.items[0]!.key} row={g.items[0]!} sessionId={sessionId} />
+        ),
+      )}
+    </>
+  )
+}
+
+/**
+ * 把连续的工具行归拢成组（`tool: true` = 这一组要包进 `.f-thread__tools`）。
+ *
+ * 非工具行各自成组（`tool: false`），顺序原样保留——分组**不改变行的先后**，
+ * 只把相邻的工具行包进同一个容器（“连续 tool 归为一组”是并行工具调用的分组头，
+ * 打散它会让同一次并行调用看起来像先后发生的两轮）。
+ */
+export function groupToolRows<T extends { kind: string }>(
+  rows: T[],
+  isTool: (r: T) => boolean = (r) => r.kind === 'tool',
+): Array<{ tool: boolean; items: T[] }> {
+  const out: Array<{ tool: boolean; items: T[] }> = []
+  for (const r of rows) {
+    const tool = isTool(r)
+    const last = out[out.length - 1]
+    if (tool && last?.tool) last.items.push(r)
+    else out.push({ tool, items: [r] })
+  }
+  return out
+}
+
+type ThreadToolRow = Extract<ThreadRow, { kind: 'tool' }>
+
+function isToolRow(r: ThreadRow): r is ThreadToolRow {
+  return r.kind === 'tool'
+}
+
+export function RowView({ row, sessionId }: { row: ThreadRow; sessionId: string }) {
+  const rewindAndSend = useRewindAndSend(sessionId)
+  // 编辑态只属于用户消息；其它 kind 用不到，但 hooks 不能条件调用，所以放在顶层。
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const [pending, setPending] = useState(false)
+  const [editError, setEditError] = useState<string | null>(null)
+  if (row.kind === 'user') {
+    const messageId = row.msg.id
+    const commit = () => {
+      const next = draft.trim()
+      if (!next || pending) return
+      setPending(true)
+      setEditError(null)
+      void rewindAndSend(messageId, next)
+        .then(() => setEditing(false))
+        .catch((e: unknown) => setEditError(describeError(e)))
+        .finally(() => setPending(false))
+    }
+    // 正文与图片**各自独立**存在：只有图片的消息（后端允许「空正文 + 有图」）正文是空串，
+    // 旧实现无条件渲染 `<div class="f-msg__body"></div>`，于是那条消息在屏幕上是个空气泡
+    // ——操作者把它描述成「卡住」（2026-11 实测：`.f-msg--user` 里 `textContent` 为空、零个 `img`）。
+    const text = row.msg.content ?? ''
+    if (editing) {
+      return (
+        <div className="f-msg f-msg--editing">
+          <textarea
+            className="u-input f-msg__edit"
+            value={draft}
+            autoFocus
+            rows={Math.min(10, Math.max(2, draft.split('\n').length))}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeComposing(e)) return
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                setEditing(false)
+                return
+              }
+              // Ctrl+Enter 提交：与输入区「运行中补入」同一手势，避免与换行冲突。
+              if (e.key === 'Enter' && e.ctrlKey) {
+                e.preventDefault()
+                commit()
+              }
+            }}
+          />
+          <div className="f-msg__edit-actions">
+            <Button size="sm" tone="primary" disabled={!draft.trim() || pending} onClick={commit}>
+              {pending ? '提交中…' : '从这里重发'}
+            </Button>
+            <Button size="sm" tone="ghost" onClick={() => setEditing(false)}>
+              取消
+            </Button>
+            <span className="f-msg__edit-hint">
+              这条之后的历史会被删除（Ctrl+Enter 提交，Esc 取消）
+            </span>
+          </div>
+          {editError ? <Bar tone="err">{editError}</Bar> : null}
+        </div>
+      )
+    }
+    return (
+      <div className="f-msg f-msg--user">
+        {text ? <div className="f-msg__body">{text}</div> : null}
+        <MessageImages raw={row.msg.images} />
+        <div className="f-msg__meta">
+          <Button
+            size="sm"
+            tone="ghost"
+            title="改写这条消息并从这一点重新开始（之后的历史会被删除）"
+            onClick={() => {
+              setDraft(text)
+              setEditError(null)
+              setEditing(true)
+            }}
+          >
+            编辑
+          </Button>
+        </div>
+      </div>
+    )
+  }
+  if (row.kind === 'inserted') {
+    // 运行中插入：与普通提问只差一条边 + 一个徽标。不写成「待生效」——
+    // 能走到这里就说明模型已经看到了它（它是 DB 里 kind='input' 的真实消息）。
+    //
+    // **必须给一个稳定的 DOM id**：这条消息落位在「上一轮输出之后」那条缝里，
+    // 而用户此刻盯着页面底部，它往往在视口上方几十条（实测 57/40/35 条）。
+    // `Thread` 的插入提示要能把它滚进视野，靠的就是这个 id。
+    const text = row.msg.content ?? ''
+    return (
+      <div className="f-msg f-msg--inserted" id={insertedDomId(row.msg.id)}>
+        {text ? <div className="f-msg__body">{text}</div> : null}
+        {/* 插入的图同样是「用户发出去的东西」：旧实现连这里也只有正文，
+            纯图片插入在历史里就是一条只剩徽标的空行。 */}
+        <MessageImages raw={row.msg.images} />
+        <div className="f-msg__meta">
+          <Badge tone="dim">↩ 任务执行中插入</Badge>
+        </div>
+      </div>
+    )
+  }
+  if (row.kind === 'checkpoint') {
+    // 压缩检查点：被折叠的那段历史只剩这一条。**必须**画出来——否则压缩对用户
+    // 就是「消息凭空消失」（成因见 `CheckpointCard` 文件头）。
+    //
+    // 展开态住在这一层（而不是 `CheckpointCard` 内部）：卡片是纯展示，
+    // 而展开后要渲染的是**同一批历史行**，那需要 `RowView` 自己递归下去。
+    // 状态放在卡片里会让组件依赖成环（`RowView → 卡片 → 折叠区 → RowView`）。
+    return <CheckpointSection row={row} sessionId={sessionId} />
+  }
+  if (row.kind === 'notice') {
+    // 上下文注入（⟦ctx⟧ ## 可用技能…）动辄几十行：默认折叠成一行，点开才看全文。
+    // 展开渲染会把整段历史推走，用户滚到"最新"却看到一屏技能清单（截图实测）。
+    const text = row.msg.content ?? ''
+    // 标签必须按 **kind** 分流，不能只按正文前缀猜：
+    //
+    // 旧实现是二元判据（`startsWith('⟦ctx⟧') ? '工作区上下文' : '后台回注'`），于是任何
+    // 新增的 notice kind 都会被标成「后台回注」——用户会以为跨会话消息是自己某个后台任务的结果。
+    // 正文前缀只能当**兵底**（旧库里没有 kind 的上下文段）。
+    //
+    const label =
+      row.msg.kind === 'goal_continuation'
+        ? '目标续跑'
+        : row.msg.kind === 'goal_objective'
+          ? '目标更新'
+          : row.msg.kind === 'goal_resumed'
+            ? '目标恢复'
+            : row.msg.kind === 'goal_notice'
+              ? '目标提示'
+          : row.msg.kind === 'background_task'
+            ? '后台回注'
+            : row.msg.kind === 'subagent_result'
+              ? '子代理交付'
+              : text.startsWith('⟦ctx⟧')
+                ? '工作区上下文'
+                : '后台回注'
+    const firstLine = text.split('\n').find((l) => l.trim()) ?? '（空上下文）'
+    return (
+      <details className="f-msg f-msg--notice f-notice-fold">
+        <summary>
+          <span className="f-notice-fold__label">{label}</span>
+          {firstLine.replace('⟦ctx⟧', '').trim().slice(0, 80)}
+        </summary>
+        <div className="f-msg__body f-notice-fold__body">{text}</div>
+      </details>
+    )
+  }
+  if (row.kind === 'assistant') {
+    return (
+      <AssistantText
+        text={row.msg.content ?? ''}
+        reasoning={row.msg.reasoning ?? null}
+      />
+    )
+  }
+  return (
+    <ToolRow
+      name={row.name}
+      view={row.view}
+      args={row.args}
+      result={row.result}
+      running={row.result === undefined}
+      // 历史路径不传 `elapsedMs`：`messages` 表没有耗时列，`Row` 上也就没有这个字段。
+      callId={row.callId}
+      // 历史路径**不传 runId**（已结束的 run 里的提问无法再作答，后端注册表
+      // 条目只在工具调用期间存在，渲染可点按钮只会让用户拿到 409）。
+      // 但**已作答**的那些仍要显示只读摘要 —— 否则用户回看时看不到
+      // 「模型当时问了我什么、我答了什么」（本轮实测踩到：只传 callId
+      // 会让整张卡消失，历史里只剩一行裸 tool 行）。
+      answeredOnly={row.result !== undefined}
+      sessionId={sessionId}
+    />
+  )
+}
+
+/**
+ * 检查点卡 + 「被折叠的原文」展开区。
+ *
+ * 两件事分开管：卡片自己决定怎么展示摘要（受控的 `foldedOpen` / `onToggleFolded`），
+ * 展开区由本组件按需挂载——**点开才发请求**（全量历史可能上千行，不能每进会话就拉）。
+ */
+function CheckpointSection({
+  row,
+  sessionId,
+}: {
+  row: Extract<ThreadRow, { kind: 'checkpoint' }>
+  sessionId: string
+}) {
+  const [open, setOpen] = useState(false)
+  return (
+    <>
+      <CheckpointCard
+        info={row.summary}
+        messageId={row.msg.id}
+        foldedOpen={open}
+        onToggleFolded={() => setOpen((v) => !v)}
+      />
+      {open ? (
+        <FoldedRange
+          sessionId={sessionId}
+          summaryId={row.msg.id}
+          dropped={row.summary.dropped}
+          renderRow={(r) => <RowView row={r} sessionId={sessionId} />}
+        />
+      ) : null}
+    </>
+  )
+}
+
+/**
+ * 思考过程折叠块（流式期与历史重建**共用同一份实现**）。
+ *
+ * 为什么必须共用：流式期由 `LiveBlock` 渲染、刷新后由 `AssistantText` 渲染，
+ * 两处各写一份时必然会漂移——而漂移的第一后果就是「刷新后样子不一样」，
+ * 用户会以为内容丢了。这里把标题、折叠语义、转义方式定死在一处。
+ *
+ * 用 `<pre>` 而不是 Markdown：思考是模型的原始草稿，转成 Markdown 会把
+ * `** ` `#` 之类当成格式吃掉，反而看不出它本来写了什么。
+ */
+export function ReasoningBlock({ text, elapsedMs }: { text: string; elapsedMs?: number }) {
+  if (!text.trim()) return null
+  return (
+    <details className="f-reasoning">
+      <summary>
+        思考过程{elapsedMs ? ` · ${Math.round(elapsedMs / 100) / 10}s` : ''}
+      </summary>
+      <pre>{text}</pre>
+    </details>
+  )
+}
+
+function AssistantText({
+  text,
+  reasoning,
+}: {
+  text: string
+  reasoning: string | null
+}) {
+  const html = useMemo(() => renderMarkdown(text), [text])
+  // 没有正文就不渲染 `.f-msg__body`：一个空的 markdown 容器在界面上是一条空白行
+  // （实测一个 40 轮的会话有 108 个空 body 框）。只有思考的轮次由 `ReasoningBlock` 表达。
+  const hasText = text.trim().length > 0
+  // **正文不折叠**（2026-11 操作者要求）：模型写出来的过程就是内容，收成一行会让
+  // 「输出了一大段最后变成一小点」。结论在 `finish_task` 的工具卡里，那一块另有渲染器。
+  return (
+    <div className="f-msg f-msg--ai">
+      <ReasoningBlock text={reasoning ?? ''} />
+      {hasText ? (
+        <div className="f-msg__body f-md" dangerouslySetInnerHTML={{ __html: html }} />
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * 历史行的折叠事实。
+ *
+ * `running` 只能由「有没有结果」推：`messages` 表没有状态列，而历史里的调用**本来就
+ * 已经结束**——没有结果行的那条是被中断的，把它当「还在跑」正好让它不进折叠组
+ * （不确定的东西不折）。
+ */
+function probeOfRow(r: ThreadToolRow): ToolProbe {
+  return { view: r.view, args: r.args, result: r.result, running: r.result === undefined }
+}
+
+/**
+ * 历史侧的工具段：一个 `.f-thread__tools` 容器 = 一串**连续**的工具行。
+ *
+ * 容器内再切「连续的只读调用」折成一行（`splitReadOnlyRuns`）：段是结构、折是策略，
+ * 段内的写工具 / 命令始终逐条显示。
+ */
+function HistoryTools({ items, sessionId }: { items: ThreadToolRow[]; sessionId: string }) {
+  return (
+    <div className="f-thread__tools">
+      {splitReadOnlyRuns(items).map((part) =>
+        part.readonly ? (
+          <ReadOnlyRun
+            key={`ro-${part.items[0]!.key}`}
+            items={part.items}
+            keyOf={(r) => r.key}
+            probe={probeOfRow}
+            renderItem={(r) => <RowView row={r} sessionId={sessionId} />}
+          />
+        ) : (
+          <Fragment key={`rest-${part.items[0]!.key}`}>
+            {part.items.map((r) => (
+              <RowView key={r.key} row={r} sessionId={sessionId} />
+            ))}
+          </Fragment>
+        ),
+      )}
+    </div>
+  )
+}
