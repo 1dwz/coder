@@ -205,11 +205,14 @@ pub(super) async fn execute_tool_round(
             } else {
                 Vec::new()
             };
+            // **必须在这里定住**：单文件 `files[]` 批量与「非批量」的 targets 长度都是 1，
+            // 用 `targets.len()` 判会把单文件批量误当成单调用（`updatedInput` 会整批覆盖参数）。
+            let is_batch = !batch.is_empty();
             // `None` = 用原 `args`（非批量形态）。
-            let targets: Vec<Option<serde_json::Value>> = if batch.is_empty() {
-                vec![None]
-            } else {
+            let targets: Vec<Option<serde_json::Value>> = if is_batch {
                 batch.into_iter().map(Some).collect()
+            } else {
+                vec![None]
             };
             let mut blocked: Option<String> = None;
             for target in &targets {
@@ -237,14 +240,13 @@ pub(super) async fn execute_tool_round(
                     break;
                 }
                 if let Some(updated) = decision.updated_input {
-                    if targets.len() == 1 {
+                    if !is_batch {
                         tracing::info!(
                             run = %sink.run_id(),
                             tool = %tool_name,
                             "PreToolUse hook 改写了参数（执行用新参数，卡片仍显示模型的原始请求）"
                         );
                         args = updated;
-                        prepared_args[i] = args.clone();
                     } else {
                         // 批量形态下 hook 改写的是**单个文件**的参数，而此时 `args` 里是整批：
                         // 合并回去会让一部分文件用改写值、另一部分用原值，而那种混合状态

@@ -62,7 +62,7 @@ async fn run_exec_inner(
     let hooks = crate::hooks::HookSet::load(&cwd);
     // 「一次请求」的起点（Qoder \`writtenAt\`）：每次进入本函数（含 Stop 判定 deny 之后的
     // 续跑轮）重新起算。目标计时在 \`goal::manager::account_wall_clock\` 里累进库列。
-    let (_turn_seq, _turn_written_at) = state.goal.begin_turn(session_id);
+    state.goal.begin_turn(session_id);
     // 目标耗时记账点归 `sink` 所有（同一个 run 的读数只有一个作者）：`RunEntry` 里那份
     // 由 `started_at` 初始化，此处对齐到 `begin_turn` —— 两者只差构造循环的那几毫秒。
     sink.reset_wall_clock_mark();
@@ -229,20 +229,7 @@ async fn run_exec_inner(
     // 自动压缩被关闭时，保留旧行为：按上下文窗口硬裁剪一次（context_window=0 表示不限制）。
     // 裁剪同样按替换语义落库，否则重启后「全量历史 + 裁剪结果」双重膨胀。
     if cfg.context_window > 0 && !compaction_cfg.enabled {
-        let (trimmed, dropped) = context::trim_hard_report(&messages, cfg.context_window);
-        if dropped > 0 {
-            apply_hard_trim(
-                state,
-                session_id,
-                trimmed,
-                dropped,
-                sink,
-                &mut messages,
-                &mut msg_ids,
-            );
-        } else {
-            messages = trimmed;
-        }
+        degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids);
     }
 
     // 溢出/中断自恢复配额：两档各自一次（见 `RecoveryBudget`）
@@ -375,20 +362,18 @@ async fn run_exec_inner(
     // 提示是宿主文本，不落库（与 \`goal_steer\` / 续写提示同一口径：刷新后不应作为
     // 「用户说过的话」重放）。
     //
-    // **deny 后不要重置记账点**（2026-12 对抗审查 P3）：旧实现把 `turn_written_at` 重置为
-    // `now`，于是「本轮开头到 deny 那一刻」那一段永久丢失（一次 45 s 的轮次下次从 0 起算）
-    // ——目标触顶暂停或正常完成时系统性地少记。记账点只在下一次轮首由
-    // `reset_wall_clock_mark` 一次性推进并记掉上一段，本处不能动它。
+    // **deny 后不要重置记账点**（2026-12 对抗审查 P3）：那会让「本轮开头到 deny 那一刻」
+    // 那一段永久丢失（一次 45 s 的轮次下次从 0 起算），目标触顶暂停或正常完成时系统性少记。
+    // 记账点只在下一次轮首由 `reset_wall_clock_mark` 一次性推进并记掉上一段，本处不能动它。
     macro_rules! stop_check {
-        () => {
-            if crate::goal::stop::has_goal(state, session_id) {
-                let decision = crate::goal::stop::stop_decision(
-                    state,
-                    session_id,
-                    sink,
-                    Some(sink.wall_clock_mark()),
-                );
-                if let Some(text) = decision.injection {
+        () => {{
+            let decision = crate::goal::stop::stop_decision(
+                state,
+                session_id,
+                sink,
+                Some(sink.wall_clock_mark()),
+            );
+            if let Some(text) = decision.injection {
                     tracing::info!(
                         run = %sink.run_id(),
                         kind = decision.continuation_kind,
@@ -675,9 +660,16 @@ async fn run_exec_inner(
                         return None;
                     }
                     continues_used += 1;
-                    // 本轮已吐出的正文同样属于「已交付内容」，进 carry（不能只丢工具调用而忘正文）
-                    carry.push_str(message.content.as_deref().unwrap_or(""));
-                    carry_blocks.extend(blocks.iter().cloned());
+                    // 本轮已吐出的正文同样属于「已交付内容」，进 carry（不能只丢工具调用而忘正文）。
+                    // **只搬正文块 id**：`blocks` 在有思考时还含 reasoning 块，而 carry 落库行只存正文；
+                    // 把 reasoning id 一并声明成「已落库」会让那段思考在界面上消失却查无此行。
+                    let content = message.content.as_deref().unwrap_or("");
+                    if !content.is_empty() {
+                        carry.push_str(content);
+                        if let Some(id) = blocks.first() {
+                            carry_blocks.push(id.clone());
+                        }
+                    }
                     tracing::warn!(
                         run = %sink.run_id(),
                         broken,
@@ -867,7 +859,10 @@ async fn run_exec_inner(
                     carry.push_str(&text);
                     // 本轮的 live 块跟着 `carry` 走：这一段正文没有自己的历史行，
                     // 内容会被拼进下一行（见 `carry_blocks` 的声明处）。
-                    carry_blocks.extend(blocks.iter().cloned());
+                    // **只搬正文块 id**（`blocks` 的首项；reasoning 块不随 carry 落库）。
+                    if let Some(id) = blocks.first() {
+                        carry_blocks.push(id.clone());
+                    }
                     messages.push(ChatMessage {
                         role: "assistant".into(),
                         content: Some(text.clone()),

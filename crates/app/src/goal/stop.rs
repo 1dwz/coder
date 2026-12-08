@@ -270,18 +270,10 @@ fn allow(goal_id: Option<String>) -> StopDecision {
     }
 }
 
-/// 本次请求是否可能被 Stop 判定拦下（`run_exec` 在收尾前据此决定要不要问）。
-///
-/// 只看「有 active 目标」：目标在 `complete` / `paused` 等状态时也要问一次（complete 需要
-/// 借这一次删除目标、其余状态需要落 `goal_stop_decision` 遥测）。
-pub fn has_goal(state: &SharedState, session_id: &str) -> bool {
-    matches!(manager::refresh(&state.db, session_id), Ok(Some(_)))
-}
-
 /// 取一次「请求开头是否在目标模式下」（Qoder `qEo` 的 `goal_active` / `goal_id`）。
 ///
-/// 与 [`has_goal`] 分开：`complete` 的判定会把目标删掉，收尾后再读就不存在了；
-/// 收尾记录（`done` / `interrupted` 等）要写的是「这次请求跑的时候有没有目标」。
+/// 收尾时目标可能已被 Stop 判定删掉；收尾记录（`done` / `interrupted` 等）要写的是
+/// 「这次请求跑的时候有没有目标」，所以必须在开头取一次快照。
 pub fn goal_at_start(state: &SharedState, session_id: &str) -> super::state::GoalAtStart {
     match manager::refresh(&state.db, session_id) {
         Ok(Some(goal)) => super::state::GoalAtStart {

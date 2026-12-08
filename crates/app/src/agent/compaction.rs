@@ -80,18 +80,12 @@ pub(super) async fn try_recover(
 ///
 /// 为何不合成一个计数器：两者的代价与后果不同（压缩会**落库改历史**，原样重试不会），
 /// 共用一件会让一个便宜的动作吃掉贵动作的机会（详见 [`try_recover`]）。
-///
-/// `stream_continues` 单独计量而不并入 `retry_used`：流中断（无结束信号）与
-/// 网络/限流/5xx 是不同的故障面——一次网关掐断不该把「抖动重试」的配额吃掉，
-/// 反之亦然；两者的处置也不同（有半截输出时只能续写，见 `agent::STREAM_BREAK_HINT`）。
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct RecoveryBudget {
     /// 「强制压缩后重试」是否已用过（`Recovery::Compact`）
     pub compact_used: bool,
     /// 「原样重试」是否已用过（`Recovery::RetryAsIs`）
     pub retry_used: bool,
-    /// 已用掉的「流中断后续写」次数（上限 `agent::MAX_STREAM_CONTINUES`）
-    pub stream_continues: u32,
 }
 
 /// 强制压缩（忽略阈值判断）：LLM 摘要压缩成功后按替换语义入库；

@@ -256,13 +256,10 @@ pub(super) struct PluginUpsertReq {
     #[serde(default = "plugin_default_enabled")]
     enabled: bool,
     /// 编辑既有插件时传旧名（允许改名）；新增时不传。
-    /// `alias = "originalName"` 兼容旧前端发的 camelCase（serde 默认忽略未知字段，
-    /// 只认 snake_case 时编辑保存会被误判为新增同名插件 → 400「插件名已存在」）。
-    #[serde(default, alias = "originalName")]
+    #[serde(default)]
     pub(super) original_name: Option<String>,
     /// 编辑时从已有配置中明确删除的变量键（值留空不会删除）。
-    /// `alias = "removeVars"` 对称兼容 camelCase 调用方。
-    #[serde(default, alias = "removeVars")]
+    #[serde(default)]
     pub(super) remove_vars: Vec<String>,
 }
 

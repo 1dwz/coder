@@ -100,7 +100,7 @@ impl RoundBlockIds {
 ///   因此把已收到的部分当本轮结果返回（`finish_reason` 打 [`INCOMPLETE_REASON`] 哨兵），
 ///   由调用方走「留下半截内容 + 追问续写」的处置。
 ///
-/// 两种情形共用 `budget.stream_continues` 计数与 `MAX_STREAM_CONTINUES` 上限：
+/// 断流续写次数由调用方（`run_loop` 的 `continues_used`）统一计数：
 /// 上游持续断流时必须有界（否则会在一轮里无声地打转）。
 // 8 个参数是「一轮 LLM 调用所需的最小上下文」；抽成结构体只会把同一批借用
 // （messages/msg_ids 需 &mut 共存）包一层，调用点反而更冗长，故保留扁平签名。
@@ -335,19 +335,10 @@ pub(super) async fn stream_round(
             // 改为把它当作本轮结果交回去，由调用方插续写提示让模型接着写。
             //
             // 为何放在 `try_recover` 之前：后者对可重试错误是「原样重试本轮流」，
-            // 那正是双写的来源。两种情形的配额也分开计（`stream_continues` 与 `retry_used`）。
+            // 那正是双写的来源。断流续写次数由调用方（`run_loop` 的 `continues_used`）统一计。
             if e.is_midstream_break() && saw_output {
-                if budget.stream_continues >= MAX_STREAM_CONTINUES {
-                    sink.emit(&ChatEvent::error(format!(
-                        "上游反复在流式传输中途断开（已尝试续写 {MAX_STREAM_CONTINUES} 次仍未完成）: {e}"
-                    )));
-                    return None;
-                }
-                budget.stream_continues += 1;
                 tracing::warn!(
                     run = %sink.run_id(),
-                    used = budget.stream_continues,
-                    max = MAX_STREAM_CONTINUES,
                     error = %e,
                     "流在中途断开但已收到部分输出：本轮按半截返回，由调用方提示模型接着写"
                 );

@@ -1224,32 +1224,20 @@ async fn 粘贴落盘有大小上限() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 回归护栏：插件保存契约必须同时接受后端 snake_case 与旧前端 camelCase 的
-/// original_name / remove_vars。曾因只认 snake_case、serde 静默丢弃 originalName，
-/// 导致编辑保存被误判为新增同名插件而 400「插件名已存在」。
+/// 回归护栏：插件保存契约只认 snake_case 的 original_name / remove_vars；
+/// 缺省时 original_name 为 None（新增），不会被误判为编辑。
 #[test]
-fn plugin_upsert_req_接受snake与camel两种字段名() {
-    let snake: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
+fn plugin_upsert_req_字段与缺省口径() {
+    let edit: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
         "name": "github",
         "url": "http://127.0.0.1:1",
         "original_name": "gh",
         "remove_vars": ["token"],
     }))
     .expect("snake_case 应可解析");
-    assert_eq!(snake.original_name.as_deref(), Some("gh"));
-    assert_eq!(snake.remove_vars, vec!["token"]);
+    assert_eq!(edit.original_name.as_deref(), Some("gh"));
+    assert_eq!(edit.remove_vars, vec!["token"]);
 
-    let camel: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
-        "name": "github",
-        "url": "http://127.0.0.1:1",
-        "originalName": "gh",
-        "removeVars": ["token"],
-    }))
-    .expect("camelCase 应可解析（alias 兼容旧前端）");
-    assert_eq!(camel.original_name.as_deref(), Some("gh"));
-    assert_eq!(camel.remove_vars, vec!["token"]);
-
-    // 新增（两者均缺省）→ original_name 为 None，不会被误判为编辑
     let fresh: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
         "name": "github",
         "url": "http://127.0.0.1:1",

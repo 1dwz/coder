@@ -23,17 +23,14 @@ import { isForeground } from '@/state/visibility'
 
 type RunSnapshot = { id: string; status: string }
 type SessionSnapshot = {
-  title: string
   active: RunSnapshot | null
   /** 上次轮询时这条 run 是否有挂起提问（false → true 才算新提问） */
   pendingAsk: boolean
 }
+/** 一条刚结束的 run。终态与标题由服务端在收尾时从库里取，客户端不传。 */
 type EndedRun = {
   sessionId: string
   runId: string
-  /** 能确认就带真实终态；run 被换掉而没看到终态时用 `ended`（通知正文回落到「已结束」）。 */
-  status: string
-  title: string
 }
 
 /** 把会话列表压成「每个会话当前 active_run」的快照。 */
@@ -41,7 +38,6 @@ export function snapshotSessions(rows: SessionRow[]): Map<string, SessionSnapsho
   const m = new Map<string, SessionSnapshot>()
   for (const s of rows) {
     m.set(s.id, {
-      title: s.title,
       active: s.active_run ? { id: s.active_run.id, status: s.active_run.status } : null,
       pendingAsk: s.active_run?.pending_ask === true,
     })
@@ -52,8 +48,6 @@ export function snapshotSessions(rows: SessionRow[]): Map<string, SessionSnapsho
 type PendingAsk = {
   sessionId: string
   runId: string
-  /** 会话标题（导航/正文兜底） */
-  title: string
 }
 
 /**
@@ -67,11 +61,7 @@ export function pendingAskTargets(rows: SessionRow[]): PendingAsk[] {
   for (const row of rows) {
     const run = row.active_run
     if (run?.pending_ask === true) {
-      out.push({
-        sessionId: row.id,
-        runId: run.id,
-        title: row.title,
-      })
+      out.push({ sessionId: row.id, runId: run.id })
     }
   }
   return out
@@ -98,11 +88,7 @@ export function newPendingAsks(
     const run = row.active_run
     if (!run || run.pending_ask !== true) continue
     if (prev.get(row.id)?.pendingAsk === true) continue
-    out.push({
-      sessionId: row.id,
-      runId: run.id,
-      title: row.title,
-    })
+    out.push({ sessionId: row.id, runId: run.id })
   }
   return out
 }
@@ -125,10 +111,10 @@ export function endedRuns(
     const after = row.active_run
     if (after && after.id === before.active.id) {
       if (after.status === 'running') continue
-      out.push({ sessionId: row.id, runId: after.id, status: after.status, title: row.title })
+      out.push({ sessionId: row.id, runId: after.id })
     } else {
-      // 运行中的那条被换掉或消失了：它是结束了，但具体终态没被这轮轮询看到。
-      out.push({ sessionId: row.id, runId: before.active.id, status: 'ended', title: row.title })
+      // 运行中的那条被换掉或消失了：它结束了；终态由服务端从库里取。
+      out.push({ sessionId: row.id, runId: before.active.id })
     }
   }
   return out

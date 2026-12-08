@@ -70,9 +70,10 @@ summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两�
   ① 经 `Db::place_message_before` 落在本轮 assistant 行**之前**；② 落库失败 / 纯空白也**照常走
   `stop_check!()`**——早期 `None => return` 会让 `/goal` 在 DB 写失败时被静默终止。
 
-**五个恢复配额必须分开计数**（`RecoveryBudget`）：`compact_used` / `retry_used` /
-`stream_continues` / `continues_used` / `reasoning_continues_used`。**共存型预算不能互相吃**：
-截断/断流是**环境**故障，`reasoning_only` 是**行为**故障，处置相似但预算独立。
+**四个恢复配额各管一件事**：`compact_used` / `retry_used`（`RecoveryBudget`）/
+`continues_used`（截断与断流续写）/ `reasoning_continues_used`（只想不写）。
+**共存型预算不能互相吃**：截断/断流是**环境**故障，`reasoning_only` 是**行为**故障，
+处置相似但预算独立。断流续写不再另设计数器（它与 `continues_used` 是同一事件的同一处置）。
 护栏 `agent::tests::只想不写不消耗截断续写的配额`。
 
 ## `finish_task` 的结论契约

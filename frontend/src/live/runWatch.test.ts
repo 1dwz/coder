@@ -36,10 +36,10 @@ describe('endedRuns：只认「见过 running、现在结束了」', () => {
     expect(endedRuns(prev, [row('a', { id: 'r1', status: 'done' })])).toEqual([])
   })
 
-  it('running → 同 id 终态：带真实状态与会话标题', () => {
+  it('running → 同 id 终态：报一次', () => {
     const prev = snapshotSessions([row('a', { id: 'r1', status: 'running' }, '修复登录')])
     expect(endedRuns(prev, [row('a', { id: 'r1', status: 'error' }, '修复登录')])).toEqual([
-      { sessionId: 'a', runId: 'r1', status: 'error', title: '修复登录' },
+      { sessionId: 'a', runId: 'r1' },
     ])
   })
 
@@ -48,17 +48,17 @@ describe('endedRuns：只认「见过 running、现在结束了」', () => {
     expect(endedRuns(prev, [row('a', { id: 'r1', status: 'running' })])).toEqual([])
   })
 
-  it('active_run 消失：算结束，状态未知用 ended（正文回落到「已结束」）', () => {
+  it('active_run 消失：算结束', () => {
     const prev = snapshotSessions([row('a', { id: 'r1', status: 'running' })])
     expect(endedRuns(prev, [row('a', null)])).toEqual([
-      { sessionId: 'a', runId: 'r1', status: 'ended', title: '会话 a' },
+      { sessionId: 'a', runId: 'r1' },
     ])
   })
 
   it('运行中被换成另一条 run：旧的那条结束（新 run 继续跑）', () => {
     const prev = snapshotSessions([row('a', { id: 'r1', status: 'running' })])
     expect(endedRuns(prev, [row('a', { id: 'r2', status: 'running' })])).toEqual([
-      { sessionId: 'a', runId: 'r1', status: 'ended', title: '会话 a' },
+      { sessionId: 'a', runId: 'r1' },
     ])
   })
 
@@ -89,12 +89,12 @@ describe('endedRuns：只认「见过 running、现在结束了」', () => {
         row('b', { id: 'r2', status: 'running' }),
         row('c', { id: 'r3', status: 'done' }),
       ]),
-    ).toEqual([{ sessionId: 'a', runId: 'r1', status: 'done', title: '会话 a' }])
+    ).toEqual([{ sessionId: 'a', runId: 'r1' }])
   })
 })
 
 describe('newPendingAsks：别的会话里新挂起的提问', () => {
-  it('false → true：报一次（带会话标题）；持续 true 不再报', () => {
+  it('false → true：报一次；持续 true 不再报', () => {
     const prev = snapshotSessions([row('a', { id: 'r1', status: 'running' })])
     const next = [
       row(
@@ -105,7 +105,7 @@ describe('newPendingAsks：别的会话里新挂起的提问', () => {
     ]
     expect(newPendingAsks(prev, next, null)).toEqual([
       // 不再带 `detail`：提问正文由服务端从 AskRegistry 现读，客户端不转发副本
-      { sessionId: 'a', runId: 'r1', title: '修登录' },
+      { sessionId: 'a', runId: 'r1' },
     ])
     // 下一轮仍是 true（人还没答）：不重复
     const now = snapshotSessions(next)
@@ -125,7 +125,7 @@ describe('newPendingAsks：别的会话里新挂起的提问', () => {
         [row('b', { id: 'r2', status: 'running', pending_ask: true, pending_ask_text: '用哪种鉴权？' })],
         null,
       ),
-    ).toEqual([{ sessionId: 'b', runId: 'r2', title: '会话 b' }])
+    ).toEqual([{ sessionId: 'b', runId: 'r2' }])
   })
 
   it('没有 active_run / 未设置 pending_ask：不报', () => {
@@ -143,7 +143,7 @@ describe('newPendingAsks：别的会话里新挂起的提问', () => {
     expect(newPendingAsks(snapshotSessions(asking), answered, null)).toEqual([])
     // 同一 run 的第二次提问
     expect(newPendingAsks(snapshotSessions(answered), asking, null)).toEqual([
-      { sessionId: 'a', runId: 'r1', title: '会话 a' },
+      { sessionId: 'a', runId: 'r1' },
     ])
   })
 })
@@ -159,7 +159,7 @@ describe('pendingAskTargets：离开前台时的补提醒', () => {
         ),
         row('b', { id: 'r2', status: 'running' }),
       ]),
-    ).toEqual([{ sessionId: 'a', runId: 'r1', title: '会话 A' }])
+    ).toEqual([{ sessionId: 'a', runId: 'r1' }])
   })
 
   it('没有挂起提问时为空', () => {
@@ -170,10 +170,9 @@ describe('pendingAskTargets：离开前台时的补提醒', () => {
 })
 
 describe('snapshotSessions：压成最小读数', () => {
-  it('保留标题与 active_run 的 id/status，丢掉其余字段', () => {
+  it('只保留 active_run 的 id/status 与挂起提问标记', () => {
     const m = snapshotSessions([row('a', { id: 'r1', status: 'running' }, '标题 A')])
     expect(m.get('a')).toEqual({
-      title: '标题 A',
       active: { id: 'r1', status: 'running' },
       pendingAsk: false,
     })

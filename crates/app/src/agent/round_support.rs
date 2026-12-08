@@ -64,12 +64,6 @@ pub(super) const MAX_CONTINUES: u32 = 2;
 /// 取 3：偶发「想完了忘了写」拉回成功率高，但连追 3 次仍不写就该以 error 收尾。
 pub(super) const MAX_REASONING_CONTINUES: u32 = 3;
 
-/// 单轮**流中断后接着写**的次数上限。
-///
-/// 与 [`MAX_CONTINUES`] 分开：它管的是传输层断流（一个任务里可能被掐断多次），
-/// 而上面那个管的是「模型自己没说完」。两者各自计数、互不占用，但都有界。
-pub(super) const MAX_STREAM_CONTINUES: u32 = 3;
-
 /// 上游没给出结束信号就断流时回填给模型的续写提示。
 ///
 /// 与 [`TRUNCATION_HINT`] 分开的理由是**原因不同、模型该做的事也不同**：截断是本地

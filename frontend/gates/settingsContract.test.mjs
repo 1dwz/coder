@@ -319,18 +319,19 @@ t('④ 分区注册表与 SETTINGS_TABS 一致，且每个 key 都有内容分�
   assert.deepEqual(missing, [], `这些分区在 Settings.tsx 里没有渲染分支：${missing.join(', ')}`)
 })
 
-t('④′ 分区别名表只认当前分区（不再背历史 key）', () => {
+t('④′ 分区解析没有别名表：认不出的 key 直接回落 general', () => {
   const model = readFileSync(join(SRC, 'features/settings/settingsModel.ts'), 'utf8')
-  const block = /export const TAB_ALIAS[^=]*=\s*\{([^}]*)\}/.exec(model)
-  assert.ok(block, 'settingsModel.ts 里找不到 TAB_ALIAS')
-  const keys = [...block[1].matchAll(/(\w+)\s*:/g)].map((m) => m[1])
-  // 允许集合从 `SETTINGS_TABS` 读，**不再手写第二份**：加一个分区忘改这里，会变成
-  // 「注册表有、别名表被判定为非法 key」的假红（2026-11-29 恢复 role 时就这样红过）。
-  const tabs = /export const SETTINGS_TABS = \[([^\]]+)\]/.exec(model)
-  assert.ok(tabs, 'settingsModel.ts 里找不到 SETTINGS_TABS')
-  const allowed = new Set([...tabs[1].matchAll(/'(\w+)'/g)].map((m) => m[1]))
-  const stray = keys.filter((k) => !allowed.has(k))
-  assert.deepEqual(stray, [], `TAB_ALIAS 里出现了当前分区之外的 key：${stray.join(', ')}`)
+  assert.ok(
+    !/TAB_ALIAS/.test(model),
+    'TAB_ALIAS 已删除：它的 key 全是 SETTINGS_TABS 里的合法分区，永远不可能命中。再引入别名表请先说明要兼容哪个历史 key。',
+  )
+  const body = /export function parseSettingsTab[\s\S]*?\n\}/.exec(model)
+  assert.ok(body, 'settingsModel.ts 里找不到 parseSettingsTab')
+  assert.match(
+    body[0],
+    /return isSettingsTab\(k\) \? k : 'general'/,
+    'parseSettingsTab 必须「合法就返回自身，否则 general」；多一层别名就多一份会漂移的清单',
+  )
 })
 
 // ---------------------------------------------------------------------------

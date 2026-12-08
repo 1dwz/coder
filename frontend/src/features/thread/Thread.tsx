@@ -336,39 +336,6 @@ export function Thread({ sessionId }: { sessionId: string }) {
   }
 
   /**
-   * 重拉信号：**取累计值数字**，不把整个 live 对象放进依赖。
-   *
-   * `live.apply` 对**每条** SSE 事件都会 `set({ live: withSeq })` 生成新对象，
-   * 所以 `mine` 每帧都是新引用。把整个 `mine` 放进依赖数组会让这个 effect 每帧空跑一次。
-   *
-   * **不能用 `refreshTick > 0` 做判据**（2026-10-29 实测缺陷）：
-   * `refreshMessages` 是**累计值**，而 effect 只在它**变化**时重跑。
-   * `mine` 为 null 时（事件流尚未建起 live / 已 `end()`）它被强制成 0，
-   * 于是「0 → 2」与「2 → 0 → 2」这两种真实序列都会被那个绝对值判据吞掉。
-   * 实测症状（操作者报「插入了一段话 但是前端没有出现」）：
-   * `POST /api/runs/:id/input` 返回 202、SSE 也确实下发了 `input_inserted`、
-   * 库里那行已是 `kind=input`，但 `/messages` 请求数全程为 **1**（只有初次加载那次），
-   * 页面 50 秒内不出现、必须 F5——正是本 effect 没发出重拉。
-   *
-   * 现在的判据是「这次的累计值比上次已处理的**大**」：只认增长，不认绝对值。
-   * 首次挂载时 `lastTick` 初始为 0，若重放已把值推到 2，则首次就补一次重拉（正确：
-   * 那次重放确实包含需重拉的事件）。
-   */
-  const refreshTick = mine?.refreshMessages ?? 0
-  const lastRefreshTick = useRef(0)
-
-  useEffect(() => {
-    // 压缩 / 上下文注入 / 补入落库都要重拉（否则界面停在旧快照）
-    if (refreshTick > lastRefreshTick.current) {
-      lastRefreshTick.current = refreshTick
-      void qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })
-    } else if (refreshTick < lastRefreshTick.current) {
-      // live 被清掉（切会话 / 终态）时计数归零：跟着回退，不留下一个永远追不上的高水位。
-      lastRefreshTick.current = refreshTick
-    }
-  }, [refreshTick, qc, sessionId])
-
-  /**
    * 消费「请把这条插入消息滚进视野」的计划（`useInsertedLanding.focus`）。
    *
    * **两个约束，缺一条就退化成「滚了等于没滚」**：

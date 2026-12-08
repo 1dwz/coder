@@ -522,7 +522,10 @@ mod dispatch;
 mod manual_compaction;
 #[cfg(test)]
 pub(crate) use compaction::rebuild_ids_after_compaction;
-use compaction::{apply_compaction, apply_hard_trim, compact_with_llm, degrade_trim, try_recover};
+use compaction::{apply_compaction, compact_with_llm, degrade_trim, try_recover};
+// 只有测试直接调用硬裁剪（生产路径经 `degrade_trim`）；不重导出会让测试改用私有路径。
+#[cfg(test)]
+use compaction::apply_hard_trim;
 use dispatch::run_dispatch;
 /// 带时限的手动压缩：**只给用例**（生产入口 [`manual_compact`] 用常量）。
 #[cfg(test)]
@@ -883,8 +886,7 @@ pub(crate) use round_support::{
 // 私有绑定，不需要（也不应该）再放宽可见性。
 use round_support::{
     EMPTY_ROUND_HINT, FINISH_NUDGE_HINT, INCOMPLETE_REASON, MAX_CONTINUES, MAX_REASONING_CONTINUES,
-    MAX_STREAM_CONTINUES, REASONING_ONLY_HINT, REASONING_ONLY_REASON, STREAM_BREAK_HINT,
-    TRUNCATION_HINT,
+    REASONING_ONLY_HINT, REASONING_ONLY_REASON, STREAM_BREAK_HINT, TRUNCATION_HINT,
 };
 
 // 轮次执行（P2 第二期按关心点再切：主循环 / 工具轮 / 流式调用各自成文件）。

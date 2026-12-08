@@ -43,9 +43,12 @@ pub(crate) fn persist_tool_results(
     let mut pending_images: Vec<(String, Vec<ImagePart>)> = Vec::new();
     for (i, call) in calls.iter().enumerate() {
         let tool_name = call.function.name.clone();
+        // `execute_tool_round` 保证每个槽位都填过（解析失败 / 门禁拒绝 / hook 拒绝 / 取消 /
+        // 正常执行各写一次）；缺口是调用方不变量被破坏，此时伪造一条「工具执行结果缺失」
+        // 只会把 bug 伪装成一次正常失败。
         let mut result_val = results[i]
             .clone()
-            .unwrap_or_else(|| serde_json::json!({"ok": false, "error": "工具执行结果缺失"}));
+            .expect("execute_tool_round 保证每个槽位已填");
         // 耗时注入结果 JSON（入库持久化），事件另带 elapsed_ms（实时显示）
         if let Some(obj) = result_val.as_object_mut() {
             obj.insert("duration_ms".into(), serde_json::json!(elapsed[i]));

@@ -10,6 +10,7 @@ import {
   UPSTREAM_PROTOCOL,
   buildThinkingMap,
   capabilityLevels,
+  clearModelRefs,
   danglingRefs,
   digitsOnly,
   duplicateModelIds,
@@ -384,7 +385,6 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
           const refs = refsOf(settings, m.name)
           const isDefault = m.name === settings.llm_active
           const caps = modelCaps(m)
-          const thinking = describeThinking(m)
           // 同一个上游 id 出现在多条配置里时，副标题要带主机才能分辨（判据逐字相等）
           const sharedId = dupIds.has(String(m.model ?? '').trim())
           const host = upstreamHost(m.base_url)
@@ -468,7 +468,6 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
                 </p>
               ) : null}
               {refs.length > 0 ? <p className="f-set__model-refs">被引用：{refs.join('、')}</p> : null}
-              {thinking ? <p className="f-set__model-meta">思考{thinking}</p> : null}
               {m.base_url ? null : <p className="f-set__warn">Base URL 为空：这个模型无法发起请求</p>}
             </li>
           )
@@ -523,20 +522,6 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
       ) : null}
     </Section>
   )
-}
-
-/**
- * 思考配置的**补充**摘要：只显示徽标里没有的那部分。
- *
- * 单列 `思考 <level>` 已经在能力徽标里（那是「当前等级」），这里只补
- * 「格式 / 强度不是 `auto`」这种非默认值——两者都会显示，但各说各自的那一半。
- * 返回空串时调用方不渲染这一行（默认配置不占位）。
- */
-function describeThinking(m: LlmModel): string {
-  const parts: string[] = []
-  if (m.thinking_format && m.thinking_format !== 'auto') parts.push(`格式 ${m.thinking_format}`)
-  if (m.effort_mode && m.effort_mode !== 'auto') parts.push(`强度 ${m.effort_mode}`)
-  return parts.join(' / ')
 }
 
 /**
@@ -1145,13 +1130,9 @@ function DanglingSection({ settings }: { settings: Settings }) {
 
   const clear = async (name: string) => {
     try {
-      // 清掉**所有**指向这个名字的绑定：只清一处会剩下一条仍然失效的引用，
-      // 用户以为点过就没了（新增一个用途就多一处漏点，所以按同一个判据逐项看）。
-      const patch: Parameters<typeof actions.save>[0] = {}
-      if (settings.llm_active === name) patch.llm_active = ''
-      if (settings.llm_title_model === name) patch.llm_title_model = ''
-      if (settings.llm_polish_model === name) patch.llm_polish_model = ''
-      await actions.save(patch)
+      // 清掉**所有**指向这个名字的绑定；字段清单与改名迁移共用 `clearModelRefs` 一处，
+      // 新增用途时不会漏掉这个入口。
+      await actions.save(clearModelRefs(settings, name))
       notifyInfo(`已清除指向 ${name} 的失效引用`)
     } catch (e) {
       notifyError(e, '清除失效引用失败')

@@ -250,14 +250,6 @@
   margin: 0;
 }
 
-.f-set__model-meta {
-  color: var(--text-faint);
-  font-size: var(--fs-11);
-  min-width: 0;
-  overflow-wrap: anywhere;
-  margin: 0;
-}
-
 /* 端点表单：三组字段纵向排列，组间留一道可见的分隔 */
 .f-set__form {
   display: grid;

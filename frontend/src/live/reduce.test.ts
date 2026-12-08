@@ -306,10 +306,10 @@ describe('终态与状态机', () => {
     expect(s.error).toBeNull()
   })
 
-  it('合成终态 outcome 映射到对应状态', () => {
-    expect(feed([{ type: 'outcome', outcome: 'done' }]).status).toBe('done')
-    expect(feed([{ type: 'outcome', status: 'cancelled' }]).status).toBe('cancelled')
-    const e = feed([{ type: 'outcome', outcome: 'error', message: '挂了' }])
+  it('服务端合成的终态帧按 type 映射状态', () => {
+    expect(feed([{ type: 'done', terminal: true, text: '' } as never]).status).toBe('done')
+    expect(feed([{ type: 'cancelled', terminal: true } as never]).status).toBe('cancelled')
+    const e = feed([{ type: 'error', terminal: true, message: '挂了' } as never])
     expect(e.status).toBe('error')
     expect(e.error).toBe('挂了')
   })

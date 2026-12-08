@@ -10,11 +10,11 @@ import type { ChatEvent, TerminalEvent } from '@/api/types'
  * 3. 需要 `AbortController` 取消（切会话必须真的断流，否则后台会一直重连旧 run）。
  *
  * 服务端格式（`routes/runs.rs`）：`id: <seq>` + `data: <json>`；没有 `event:` 名，
- * JSON 里的 `type` 字段就是事件类型。终态还会合成一条 `{type:'outcome',...}`。
+ * JSON 里的 `type` 字段就是事件类型；终态是 `done` / `cancelled` / `error` + `terminal:true`。
  */
 
 type SseHandlers = {
-  /** 解析成功的一条事件（含合成的终态 outcome） */
+  /** 解析成功的一条事件 */
   onEvent: (ev: ChatEvent | TerminalEvent, seq: number | null) => void
   /** 流结束。`reason='terminal'` 表示收到了终态事件；`'eof'` 是服务端正常关闭；`'error'` 是连接失败 */
   onEnd?: (reason: 'terminal' | 'eof' | 'error', detail?: string) => void
@@ -47,12 +47,12 @@ export function parseFrame(data: string): ChatEvent | TerminalEvent | null {
  *
  * **必须认 `terminal: true`**：服务端的三条自终止错误帧（run 不存在 / 查询失败 /
  * 重放失败）用 `{type:'error', terminal:true}` 表达终态（见 `event.rs::stream_error_payload`）。
- * 只认 `done/cancelled/outcome` 时，前端会把服务端正常关闭当成可重连断线而反复重订阅，
+ * 只认 `done/cancelled` 时，前端会把服务端正常关闭当成可重连断线而反复重订阅，
  * 输入框一直显示「执行中」——与后端注释写明的契约不一致（2026-11-27 对账发现）。
  */
 export function isTerminalEvent(ev: ChatEvent | TerminalEvent): boolean {
   const t = (ev as { type?: string }).type
-  if (t === 'done' || t === 'cancelled' || t === 'outcome') return true
+  if (t === 'done' || t === 'cancelled') return true
   return (ev as { terminal?: boolean }).terminal === true
 }
 

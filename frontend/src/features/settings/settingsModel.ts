@@ -128,28 +128,10 @@ function isSettingsTab(v: string): v is SettingsTab {
   return (SETTINGS_TABS as readonly string[]).includes(v)
 }
 
-/**
- * 别名表：`/settings/<tab>` 的 key → 合法分区。
- *
- * 只认当前七个分区的 key 本身；任何已删除的旧分区都会被
- * `parseSettingsTab` 的兜底统一送回 `general`，老书签不白屏。
- */
-export const TAB_ALIAS: Readonly<Record<string, SettingsTab>> = {
-  general: 'general',
-  role: 'role',
-  models: 'models',
-  extensions: 'extensions',
-  integrations: 'integrations',
-  schedules: 'schedules',
-  runtime: 'runtime',
-  preview: 'preview',
-}
-
-/** 任意字符串 → 合法分区（认不出一律 `general`，不白屏）。 */
+/** 任意字符串 → 合法分区（认不出一律 `general`，老书签不白屏）。 */
 export function parseSettingsTab(raw: string): SettingsTab {
   const k = String(raw ?? '').trim()
-  if (isSettingsTab(k)) return k
-  return TAB_ALIAS[k] ?? 'general'
+  return isSettingsTab(k) ? k : 'general'
 }
 
 export function settingsTabInfo(key: SettingsTab): SettingsTabInfo {
@@ -278,28 +260,41 @@ export function removeModelAt(all: LlmModel[], index: number): LlmModel[] {
   return all.filter((_, i) => i !== index)
 }
 
+/** 「哪几个字段算模型引用」的唯一清单：新增用途只改这里。 */
+const MODEL_REF_FIELDS = [
+  ['llm_active', '默认模型'],
+  ['llm_title_model', '会话标题'],
+  ['llm_polish_model', '指令优化'],
+] as const
+
+type ModelRefSettings = Pick<Settings, (typeof MODEL_REF_FIELDS)[number][0]>
+
 /**
  * 模型改名时要一起改写的用途绑定（返回空对象 = 没有任何用途引用它）。
  *
- * 三处用途的名字散在三个字段里：`llm_active`（默认）/ `llm_title_model`（会话标题）/
- * `llm_polish_model`（指令优化）。只改 `llm_active` 的旧实现会让后两处继续指向旧名——
- * 执行期**静默回落**到上一层（用户明明指定了这个模型，字段一个都没用上），界面上只剩
- * 一行很小的「失效引用」（2026-12 审查发现）。
- *
- * 抽成纯函数而不是留在组件的 `onSave` 里：那一段是异步闭包，行为用例很难钉住，
- * 而「哪几个字段算引用」正是会随新增用途漂移的判据，必须能被单测直接断言。
+ * 只改 `llm_active` 会让其余用途继续指向旧名——执行期**静默回落**到上一层，
+ * 界面上只剩一行很小的「失效引用」。判据必须能被单测直接断言，所以是纯函数。
  */
 export function migrateModelName(
-  settings: Pick<Settings, 'llm_active' | 'llm_title_model' | 'llm_polish_model'>,
+  settings: ModelRefSettings,
   from: string,
   to: string,
 ): SettingsPatch {
   const patch: SettingsPatch = {}
   const next = to.trim()
   if (!from || !next || from === next) return patch
-  if (settings.llm_active === from) patch.llm_active = next
-  if (settings.llm_title_model === from) patch.llm_title_model = next
-  if (settings.llm_polish_model === from) patch.llm_polish_model = next
+  for (const [field] of MODEL_REF_FIELDS) {
+    if (settings[field] === from) patch[field] = next
+  }
+  return patch
+}
+
+/** 清除所有指向该名字的绑定（失效引用恢复动作），与改名共用同一份字段清单。 */
+export function clearModelRefs(settings: ModelRefSettings, name: string): SettingsPatch {
+  const patch: SettingsPatch = {}
+  for (const [field] of MODEL_REF_FIELDS) {
+    if (settings[field] === name) patch[field] = ''
+  }
   return patch
 }
 
@@ -323,9 +318,7 @@ function configuredReferences(settings: Settings): Map<string, string[]> {
     arr.push(who)
     out.set(k, arr)
   }
-  add(settings.llm_active, '默认模型')
-  add(settings.llm_title_model ?? '', '会话标题')
-  add(settings.llm_polish_model ?? '', '指令优化')
+  for (const [field, who] of MODEL_REF_FIELDS) add(settings[field] ?? '', who)
   return out
 }
 

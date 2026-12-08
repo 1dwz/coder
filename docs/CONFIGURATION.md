@@ -655,8 +655,8 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 | `GiveUp` | `Auth` / `Parse` / `Upstream` | 直接如实报 error 事件，不重试 |
 
 > `Incomplete`（流式响应不完整）走 `RetryAsIs` 是在**什么都没收到**时；已收到部分输出时
-> 不重发而走续写（见 §1.3 的流式判据），配额与抖动重试分开计（`RecoveryBudget::stream_continues`，
-> 上限 `agent::MAX_STREAM_CONTINUES`）。
+> 不重发而走续写（见 §1.3 的流式判据），续写次数由 `run_loop` 的 `continues_used` 统一计入，
+> 与抖动重试的 `retry_used` 分开。
 
 **`Server` 有两个来源，`Upstream` 只有一个**：网关既会用 HTTP 5xx 表达故障，也会
 **在 200 之下**回 `{"error":{"type":"api_error",…}}`（中转网关把上游抖动包装成内嵌错误的常见做法）。

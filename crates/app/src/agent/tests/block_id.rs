@@ -231,7 +231,7 @@ async fn tool结果落库后广播block_persisted且id与落库行一致() {
 ///
 /// 成环的真正判据是**用户可感知的停滞**，不是轮次数：模型完全可以在 300 轮里持续推进
 /// 一个多模块重构，而「反复空转」已被空轮追问、`reasoning_only` 追问、流中断续写
-/// （`MAX_CONTINUES` / `MAX_REASONING_CONTINUES` / `MAX_STREAM_CONTINUES`）各自有界，
+/// （`MAX_CONTINUES` / `MAX_REASONING_CONTINUES`）各自有界，
 /// 加上取消、`finish_task` 与 `/goal` 的六个状态共同负责停下。
 ///
 /// 用**源码结构判据**而不是行为测试：跑满 120 轮要真起 LLM 上游，而这条判据守的是

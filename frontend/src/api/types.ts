@@ -917,8 +917,7 @@ export type ChatEvent =
 
 /** 服务端在终态之后合成的收尾事件（`routes/runs.rs::terminal_event_payload`）。 */
 export type TerminalEvent = {
-  type?: 'outcome' | string
-  outcome?: string
+  type?: 'done' | 'cancelled' | 'error' | string
   status?: string
   message?: string
   text?: string

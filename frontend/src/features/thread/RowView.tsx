@@ -14,7 +14,7 @@ import { describeError, useRewindAndSend } from '@/live/finalize'
 import { Badge, Bar, Button } from '@/ui'
 
 /**
- * **历史行的唯一渲染实现**（`Thread` 与「查看被折叠的原文」共用）。
+ * **历史行的唯一渲染实现**（`Thread` 与检查点卡的「加载更早的消息」共用）。
  *
  * 为什么从 `Thread.tsx` 里搬出来：压缩之后，被折叠的那批行在对话流里看不见，
  * 检查点卡上写着「原文仍在库中，可恢复」，但界面上**没有任何入口**能看见它们

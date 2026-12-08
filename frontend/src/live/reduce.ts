@@ -179,20 +179,6 @@ export function reduce(state: LiveState, ev: ChatEvent | TerminalEvent, ctx: Ctx
 }
 
 function reduceCore(state: LiveState, ev: ChatEvent | TerminalEvent, ctx: Ctx): LiveState {
-  // 合成终态事件的 type 是 'outcome'：只更新状态，不碰 blocks 之外的东西。
-  const type = (ev as { type?: string }).type
-
-  if (type === 'outcome') {
-    const t = ev as TerminalEvent
-    const ok = t.outcome === 'done' || t.status === 'done'
-    const cancelled = t.outcome === 'cancelled' || t.status === 'cancelled'
-    return {
-      ...state,
-      status: ok ? 'done' : cancelled ? 'cancelled' : 'error',
-      error: ok || cancelled ? state.error : (t.message ?? t.error ?? '任务异常结束'),
-    }
-  }
-
   const e = ev as ChatEvent
   switch (e.type) {
     case 'block_start': {

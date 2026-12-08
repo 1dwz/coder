@@ -73,7 +73,7 @@ const SLOW_HEAL_MS = 10_000
  * 为什么不能写成 `status === 'done' ? 'done' : 'error'`：取消不是失败。
  * 压成 error 后 Thread 会渲染红色「执行失败」并给出「重试」，而取消不是失败。
  * 判据与正常 SSE 路径
- * （`reduce.ts` 的 outcome 分支）保持一致：
+ * （`reduce.ts` 的 done / cancelled 分支）保持一致：
  * cancelled 保持 cancelled；interrupted 仍在协议层归 error（事件流同样用 error
  * 承载，见 `routes/runs.rs` 的 `terminal_payload_json`），但它与普通失败的区别
  * 由 `live.error` 承载（调用方把 `/status` 给的终态原因并入）。
@@ -96,7 +96,7 @@ function withTerminalStatus(live: LiveState, st: RunStatus): LiveState {
   return {
     ...live,
     status: terminalStatusOf(st),
-    // 与 `reduce` 的 outcome 分支同口径：done/cancelled 不改写已有的 error。
+    // 与 `reduce` 的 done / cancelled 分支同口径：done/cancelled 不改写已有的 error。
     error: st.error ?? live.error,
     seq: st.seq,
   }

@@ -87,7 +87,7 @@ export function collapsedCount(rows: readonly Row[], ids: readonly number[]): nu
  */
 export function checkpointBanner(dropped: number): string {
   const n = dropped > 0 ? `${dropped} 条` : '一段'
-  return `🗜 已折叠 ${n} 早期对话，检查点在上方（原文可在卡上「查看被折叠的原文」展开；视图停留在底部不变）`
+  return `🗜 已折叠 ${n} 早期对话，检查点在上方（原文可在卡上「加载更早的消息」取回；视图停留在底部不变）`
 }
 
 /** 插入气泡的 DOM id（按消息 id 稳定，供滚动定位）。 */
