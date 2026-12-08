@@ -110,8 +110,7 @@ export function PreviewSection({
             )}
             <p className="f-set__hint">
               优先级：会话绑定角色（<code>Agents/&lt;id&gt;.md</code>）&gt; 全局默认角色 &gt; 内置
-              Default。工作区身份文件已不再支持；项目只能追加
-              <code>.coder/append_system.md</code>，换身份请用角色。
+              Default。项目只能追加 <code>.coder/append_system.md</code>；换身份请用角色。
             </p>
             <pre className="f-set__pre f-set__pre--tall">{text || '（空：装配返回了空串，这是缺陷，不是配置问题）'}</pre>
           </>

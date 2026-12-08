@@ -253,7 +253,7 @@ pub struct Report {
 /// `finish_task` 的解析结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFinish {
-    /// `done | partial | blocked`，来自外层（见 [`take_status`]）。
+    /// `done | partial | blocked`，来自外层。
     pub status: String,
     pub report: Report,
 }

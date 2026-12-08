@@ -1,19 +1,14 @@
 //! 主 agent 的身份正文：会话绑定的角色（`<数据目录>/Agents/<id>.md`），或内置 Default。
 //!
-//! 两者都**只替换 system 模板里的 `role` 变量**，其余变量照常注入。团队编排（成员子会话、
-//! 委派）已于 2026-11-29 删除；角色是那次删除里被误伤、随后恢复的独立功能（见 [`crate::roles`]）。
+//! 两者都**只替换 system 模板里的 `role` 变量**，其余变量照常注入。
+//! 工作区身份文件 `.coder/system.md` / `.pi/system.md` **不读**；换身份只写角色文件。
 //!
 //! # 优先级
 //!
 //! 1. 会话绑定角色 → 全局默认角色（见 [`crate::session_roles`]）
 //! 2. 内置 Default（id 仍是 `worker`：显示名改了，标识符不能改）
 //!
-//! # 不再有工作区身份文件
-//!
-//! `.coder/system.md` 与 `.pi/system.md` 两个身份覆盖通道**已删除**（操作者要求不再兼容
-//! 其它编程工具的配置）。这两条路径现在完全不读——文件还留在某个工作区里也不会生效，
-//! 且没有任何告警：判据是「载体不存在了」，不是「载体被忽略」。想换身份只有一条路，
-//! 写 `Agents/<id>.md` 角色文件。项目级追加段仍旧保留，见 [`APPEND_FILE`]。
+//! 项目级追加段仍旧保留，见 [`APPEND_FILE`]。
 //!
 //! # 不变量
 //!
@@ -36,11 +31,7 @@ pub struct SystemOverride {
     pub append: Option<String>,
 }
 
-/// 身份正文来自哪一份载体。
-///
-/// 只有一种：角色。工作区身份文件（`.coder/system.md` / `.pi/system.md`）已删除，
-/// 当初为它们准备的 `Project(&str)` 变体也随之删除——留着它只会让新增分支以为
-/// 还有第二条来源。
+/// 身份正文来自哪一份角色（内置默认 `worker` 或 `<数据目录>/Agents/<id>.md`）。
 pub struct RoleSource(String);
 
 impl RoleSource {

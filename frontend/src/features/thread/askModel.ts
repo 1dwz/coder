@@ -10,8 +10,7 @@ import type { AskQuestion, AskDraft, AskSubmission } from '@/api/types'
  * - `TOOL_NAME` = 后端 `ask::TOOL_NAME`
  * - `CUSTOM_LABEL` = 后端 `ask::CUSTOM_LABEL`
  *
- * 移植自旧树 `frontend-legacy/src/askCard.js`——那边的每条判据都有事故背书，
- * 注释里的「为什么」比代码本身重要，别按「看起来等价」重写。
+ * 每条判据都有事故背书：注释里的「为什么」比代码本身重要，别按「看起来等价」重写。
  */
 
 /** 工具名（与后端 `ask::TOOL_NAME` 同值）。 */

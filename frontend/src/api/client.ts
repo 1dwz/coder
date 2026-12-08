@@ -985,8 +985,7 @@ type SkillRow = { name: string; description?: string; path?: string; layer?: Ski
 /**
  * 技能来源层（后端 `SkillLayer::label` / serde 同一个值）。
  *
- * 只剩两层：工作区 `.coder/skills` 与全局。`.pi/skills` 兼容层已删除，`pi` 不再是合法值；
- * 旧版的外置身份目录（`preset`）也已移除。
+ * 只有两层：工作区 `.coder/skills` 与全局。
  */
 type SkillLayer = 'workspace' | 'global'
 /** `GET /api/skills` 的 `dirs`：本轮参与扇描的两层，顺序即优先级。 */

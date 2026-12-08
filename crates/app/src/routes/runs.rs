@@ -139,9 +139,6 @@ pub(super) struct QueueReq {
     pub(super) content: String,
     #[serde(default)]
     pub(super) images: Vec<crate::llm::ImagePart>,
-    /// **已移除**：非空值返回 400（不静默降级）。单系统之后没有模式可选。
-    #[serde(default)]
-    pub(super) mode: Option<String>,
 }
 
 /// 排队提交任务：当前任务完成后自动执行（FIFO）。
@@ -162,12 +159,6 @@ pub(super) async fn queue_run(
         Ok(None) => return session_not_found(),
         Err(e) => return server_err(e),
     };
-    if req.mode.as_deref().is_some_and(|m| !m.trim().is_empty()) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "模式已移除：请去掉请求里的 mode 字段",
-        );
-    }
     // 目标命令**不进队列**：队列条目只会被当作普通消息在将来开跑，`/goal …` 会被模型
     // 当成一句普通提示（目标根本没被设置）。直接指路到目标端点，而不是静默降级。
     if crate::goal::parse_command(&req.content).is_some() {

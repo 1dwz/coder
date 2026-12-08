@@ -304,10 +304,8 @@ pub(super) fn apply_compaction(
 /// 检查点的**持久化信封**（JSON）。自动、溢出、手动三条压缩路径共用，见 [`commit_compaction`]。
 ///
 /// 为什么不用纯文本：历史重建需要**逐字**的检查点（前缀对齐），UI 需要摘要正文与统计
-/// （折叠了几条、token 变化），二者共存于一行 `role="summary"` 记录中。JSON 信封同时满足，
-/// 且解析器对**历史检查点**做了宽容处理（纯文本 / 旧版 JSON 由 [`parse_summary_message`]
-/// 兜底）——那一层不是为旧数据库保留的，而是为「同一实例里更早写下的检查点」服务。
-/// 压缩结果的**持久化信封**（自动与手动压缩共用，见 [`commit_compaction`]）。
+/// （折叠了几条、token 变化），二者共存于一行 `role="summary"` 记录中。JSON 信封同时满足。
+/// 解析侧只认 `{ "checkpoint": "<全文>" }`（[`parse_summary_message`]）。
 /// 硬裁剪降级路径（[`apply_hard_trim`]）也走本构造，因此字段集只在一处定义。
 pub(super) fn checkpoint_envelope(res: &context::CompactionResult) -> String {
     serde_json::json!({

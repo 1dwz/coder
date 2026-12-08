@@ -34,7 +34,7 @@ pub(crate) fn is_skill_token(name: &str) -> bool {
 /// 不传它（只看全局目录）会让收窄后的作用域被 `/b` 直接绕过——用户看到的清单里没有 `b`，
 /// 却能通过斜杠命令把它整篇注入提示词。
 ///
-/// 生产路径与兼容入口共用这一个函数：解析 `@文件`、`/技能名` 与 `/命令名`。
+/// 用户输入增强的唯一入口：解析 `@文件`、`/技能名` 与 `/命令名`。
 pub(crate) fn augment_user_content(
     scope: &crate::skills::Scope,
     cwd: &str,

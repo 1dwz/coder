@@ -9,20 +9,11 @@
 //! [`stream_error_payload`]）：终态帧同时被「落库摘要」（`db`）与「SSE 兜底合成」（`routes`）
 //! 需要，原先住在 `routes/runs.rs`，于是 `db → routes` 成了反向依赖。
 //!
-//! ## 一个事实只发一条事件（2026-10-29 简化）
+//! ## 一个事实只发一条事件
 //!
-//! 早先每个事实都**同时**发「legacy 事件 + typed block 事件」两条（`delta`+`block_delta`、
-//! `tool_start`+`block_start`、`tool_result`+`block_done`），
-//! 前端靠 `call_id` 认领与「已有 typed 正文块则丢弃 delta」两套去重机制把它们合成一个块。
-//!
-//! 双发的代价不只是带宽，它还**直接造成一个可见缺陷**：typed 块是空壳
-//! （`block_start` 建 `items:[]`，`block_done` 原样返回），真正的内容在 legacy 事件里，
-//! 于是每次委派都多渲染一张空卡（2026-10-29 真实 DOM 实测：3 张卡里 2 张是空的）。
-//!
-//! 现在的归属（每类事实**唯一**来源）：
-//! - 正文 / 思考 / 工具的增量与终态 → typed block 事件（`block_start` / `block_delta` /
-//!   `block_done`）。工具的 `block_done.data` 已携带 `call_id` / `result` / `elapsed_ms`，
-//!   是 legacy `tool_result` 的超集；`block_start.data` 同理覆盖 `tool_start`。
+//! 正文 / 思考 / 工具的增量与终态只走 typed block 事件（`block_start` / `block_delta` /
+//! `block_done`）。`block_done.data` 携带 `call_id` / `result` / `elapsed_ms`，`block_start.data`
+//! 同理覆盖工具起点——前端不需要第二套去重或内容比对。
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

@@ -158,8 +158,7 @@ function CatalogSection({ cwd }: { cwd: string | null }) {
             <SkillList rows={skills.data?.skills ?? []} />
             {/* 两层目录的**真实探测**（顺序即优先级）：只列存在的那些，
                 否则「我把技能放在 .coder/skills 里为何不生效」这个问题在界面上永远无从回答。
-                不带 cwd 时后端只回全局一层，这里也就只显示一行。
-                （`.pi/skills` 兼容层已删除，不再出现在这个清单里。） */}
+                不带 cwd 时后端只回全局一层，这里也就只显示一行。 */}
             {(skills.data?.dirs ?? []).filter((d) => d.exists).length > 0 ? (
               <ul className="f-set__list">
                 {(skills.data?.dirs ?? [])

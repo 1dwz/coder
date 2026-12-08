@@ -1127,7 +1127,6 @@ async fn 消息正文与图片有上限() {
             session_id: sid.clone(),
             content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
             images: Vec::new(),
-            mode: None,
         }),
     )
     .await;
@@ -1149,7 +1148,6 @@ async fn 消息正文与图片有上限() {
                 mime: "image/png".into(),
                 data: "A".repeat(MAX_CHAT_IMAGE_BYTES + 1),
             }],
-            mode: None,
         }),
     )
     .await;
@@ -1168,7 +1166,6 @@ async fn 消息正文与图片有上限() {
             session_id: sid,
             content: "正常消息".into(),
             images: Vec::new(),
-            mode: None,
         }),
     )
     .await;
@@ -1327,7 +1324,6 @@ async fn 插入与排队入口共用输入上限并有运行态校验() {
         Json(QueueReq {
             content: "任务B".into(),
             images: Vec::new(),
-            mode: None,
         }),
     )
     .await;
@@ -1400,7 +1396,6 @@ async fn 会话查询失败返回500而非404() {
             session_id: "nope".into(),
             content: "hi".into(),
             images: Vec::new(),
-            mode: None,
         }),
     )
     .await;
@@ -3344,51 +3339,6 @@ async fn 压缩失败的状态码按谁能修正分三档() {
     assert_eq!(compact_error_status(&e), StatusCode::BAD_REQUEST);
     let e = anyhow::anyhow!("未配置可用的模型，无法生成摘要");
     assert_eq!(compact_error_status(&e), StatusCode::BAD_REQUEST);
-}
-
-/// 单系统之后任何非空 `mode` 都必须 400（不静默降级）；省略 mode 照常受理。
-#[tokio::test]
-async fn 任何模式都被拒绝而不是静默忽略() {
-    let (state, dir) = crate::test_support::state("chat-mode-rejected");
-    let db = state.db.clone();
-    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-
-    for bad in ["minimal", "default", "plan", "PLAN", "readonly", "任意值"] {
-        let resp = chat(
-            State(state.clone()),
-            Json(ChatReq {
-                session_id: sid.clone(),
-                content: "查一下".into(),
-                images: Vec::new(),
-                mode: Some(bad.into()),
-            }),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "mode={bad:?}");
-        let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        assert!(
-            v["error"].as_str().unwrap().contains("模式已移除"),
-            "文案必须说清模式已移除: {v}"
-        );
-    }
-    assert!(
-        db.list_runs(Some(&sid), &[], 100).unwrap().is_empty(),
-        "被拒的请求一条 run 都不该创建"
-    );
-
-    let resp = chat(
-        State(state.clone()),
-        Json(ChatReq {
-            session_id: sid.clone(),
-            content: "正常干活".into(),
-            images: Vec::new(),
-            mode: None,
-        }),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `GET /api/file`：结论卡 `files` 的 `path:line` 点开的那一眼。
