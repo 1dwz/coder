@@ -22,12 +22,6 @@ pub struct DbFileStats {
     /// 「库是不是刚被重建过、旧数据在哪个副本里」——否则取证只能靠翻日志与文件创建时间。
     /// `None` = 目录里没有任何 `data.db.rebuild-*`。
     pub last_rebuild_stamp: Option<String>,
-    /// 最近一次「就地迁移」前落的回滚副本时间戳（`data.db.premigrate-<stamp>`）。
-    ///
-    /// 与 `last_rebuild_stamp` **必须区分**：`rebuild-*` 意味着「历史已弃」，
-    /// `premigrate-*` 意味着「结构变过、数据还在」。混用会让排查者误判。
-    /// `None` = 目录里没有任何 `data.db.premigrate-*`（从未迁移过）。
-    pub last_premigrate_stamp: Option<String>,
     /// 当前库的 `PRAGMA user_version`（取不到时为 `None`，**不是 0**：
     /// 0 会被读成「全新空库」）。
     pub schema_version: Option<i64>,
@@ -124,10 +118,10 @@ pub(in crate::db) fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<M
 /// 与 `MESSAGE_COLUMNS` 同一理由：三处查询（按 id / 列表 / 成员子会话）共用同一份列清单，
 /// 增列时漏改一处就会让 `row_to_session` 读到错位的列。
 pub(in crate::db) const SESSION_COLUMNS: &str =
-    "id, cwd, title, created_at, updated_at, parent_session_id, team_id";
+    "id, cwd, title, created_at, updated_at, parent_session_id";
 
 /// [`SESSION_COLUMNS`] 的列数（列表查询在它后面拼 run 摘要列时用它算下标）。
-pub(in crate::db) const SESSION_ARITY: usize = 7;
+pub(in crate::db) const SESSION_ARITY: usize = 6;
 
 /// 带表别名的 [`SESSION_COLUMNS`]（列表查询 `FROM sessions s` 时用）。
 pub(in crate::db) fn prefixed_session_columns(prefix: &str) -> String {
@@ -147,7 +141,6 @@ pub(in crate::db) fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<S
         created_at: r.get(3)?,
         updated_at: r.get(4)?,
         parent_session_id: r.get(5)?,
-        team_id: r.get(6)?,
     })
 }
 

@@ -7,7 +7,6 @@
 //! 状态、并发数、结论都从库里算（`.coder/rules/服务器权威.md`：服务端持有事实，
 //! 客户端只读可重拉覆盖的视图）。
 //!
-//! `team_id` 保持 `NULL`：它属于已删除的团队编排功能，复用会把两件事混成一个标记。
 //!
 //! # 交付认领（exactly-once）
 //!
@@ -50,7 +49,6 @@ impl Db {
             updated_at: ts,
             parent_session_id: Some(parent_id.to_string()),
             // 已删除的团队编排标记：不得复用（见模块文档）。
-            team_id: None,
         })
     }
 

@@ -31,8 +31,6 @@
   `CONFIGURATION.md` §3 + [`DESIGN-hooks.md`](./DESIGN-hooks.md)
 - 想把文档里的 Markdown 表格转成 CSV → [`USAGE-mdtable.md`](./USAGE-mdtable.md)（`cargo build -p mdtable` 产出 `mdtable.exe`）
 - 想知道**模型改完 `.ahk` 为什么会自动报语法错误** → [`DESIGN-ahk-lsp.md`](./DESIGN-ahk-lsp.md)
-- 想知道**这一轮审计发现了什么、接下来按什么顺序改、每步怎么验** →
-  [`PLAN-2026-12-architecture-quality-audit.md`](./PLAN-2026-12-architecture-quality-audit.md)（**待执行计划**，不是现状描述）
 - 想看某块**为什么这么设计** → 下表里对应那篇 `DESIGN-*.md`
 - 想看**同类项目（cline / Cherry Studio / LibreChat / LobeHub 等）的前端怎么做** →
   [`research/peer-frontends.md`](./research/peer-frontends.md)（**外部调研存档**，不是本仓现状）
@@ -59,7 +57,6 @@
 | `DESIGN-prompt-docs-format.md` | 释放文档的物理布局与文件格式：为什么只释放到 `<数据目录>/docs/`、YAML frontmatter `description` 约定、`coder-` 前缀与启动覆盖语义 | 现状描述 |
 | `DESIGN-prompt-injection-extract.md` | 规则与记忆的注入提取：frontmatter 键、四档短路判定、`render_for_prompt` 的实际拼装顺序与行形态、上限与静默淘汰 | 现状描述 |
 | `DESIGN-codex-parity.md` | codex 对标矩阵：12 个机制的差距分析与落点、两条「明确不做」的理由 | 设计依据 |
-| `DESIGN-db-upgrade.md` | **数据库升级（迁移链）**：为什么逐链而非直跳、版本号即结构指纹、单步一事务、哪些变更必须走重建、`premigrate-*` 与 `rebuild-*` 的分工、门禁与用例清单 | 现状描述（2026-11-26 落地） |
 | `DESIGN-ahk-lsp.md` | **AHK 静态诊断**：为什么内置语言服务而不是用机器上已装的扩展、为什么必须还原扩展的目录布局（少一个文件就静默误报）、协议层三条实测细节、一文件一进程、自动挂载点与上限 | 现状描述（2026-12-05 落地） |
 | `DESIGN-hooks.md` | **生命周期钩子（claude / codex 兼容）**：四个时机各能改变什么、配置形状与六个落点、多条 handler 的折叠判据、工具名与参数的**双向**翻译、有界性与整层开关、`GET /api/hooks` 观测、五件明确不做的事 | 现状描述（2026-12-07 落地） |
 

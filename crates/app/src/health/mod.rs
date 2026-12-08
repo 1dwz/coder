@@ -257,9 +257,6 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             // 重建是成功路径，只有这一条读数能让「会话怎么全没了」在界面上直接可查；
             // 旧数据在 `<数据目录>/data.db.rebuild-<该时间戳>` 里。见 `docs/CONFIGURATION.md` §8.1。
             "last_rebuild_stamp": forensic.last_rebuild_stamp,
-            // 最近一次就地迁移前的回滚副本（null = 从未迁移）。数据仍在活库里；
-            // 副本在 `<数据目录>/data.db.premigrate-<该时间戳>`。与 rebuild 区分：那是历史已弃。
-            "last_premigrate_stamp": forensic.last_premigrate_stamp,
             // 当前库结构版本（null = 读不出来，不得压成 0）。
             "schema_version": forensic.schema_version,
             "active_runs": state.db.active_run_count(),

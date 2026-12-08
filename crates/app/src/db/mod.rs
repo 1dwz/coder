@@ -21,8 +21,6 @@ mod run_execs;
 mod goals;
 mod inputs;
 mod messages;
-/// 逐链迁移（`v(n) → v(n+1)`），由 `Db::open` 在启动期调用一次。
-pub(crate) mod migrations;
 mod runs;
 /// 定时任务（`scheduled_tasks` 表）：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
 mod scheduled;
@@ -35,7 +33,6 @@ mod subagent;
 mod todos;
 mod types;
 
-use self::migrations::{migrate_to, MAX_MIGRATION_STEPS, MIN_MIGRATABLE_VERSION};
 use self::schema::*;
 use self::stats::*;
 use self::storage::*;

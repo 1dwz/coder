@@ -3770,7 +3770,6 @@ fn 会话dto带出派发者以便前端过滤子代理会话() {
         created_at: "2026-01-01T00:00:00+08:00".into(),
         updated_at: "2026-01-01T00:00:00+08:00".into(),
         parent_session_id: Some("parent-1".into()),
-        team_id: None,
     };
     let dto = super::sessions::session_dto(&s, true, None);
     assert_eq!(dto["parent_session_id"], "parent-1");

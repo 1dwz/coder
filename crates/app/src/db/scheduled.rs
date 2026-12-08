@@ -507,7 +507,6 @@ impl Db {
             created_at: ts.clone(),
             updated_at: ts,
             parent_session_id: None,
-            team_id: None,
         })
     }
 }

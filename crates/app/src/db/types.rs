@@ -109,13 +109,9 @@ pub struct Session {
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
-    /// v9 历史列：旧编排功能留下的成员子会话回指；`None` = 普通会话。
-    /// 当前代码只把它当作「隐藏历史子会话」的判据，不再创建子会话。
+    /// 子代理会话回指派发者；`None` = 顶层会话。
     #[serde(default)]
     pub parent_session_id: Option<String>,
-    /// 已移除的编排功能留下的历史列。当前代码不写入；保留列只为旧库迁移兼容。
-    #[serde(default)]
-    pub team_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

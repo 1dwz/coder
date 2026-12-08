@@ -349,7 +349,7 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 ## 7. 数据与配置的落点
 
 **数据目录**（默认 `%APPDATA%\coder`，`CODER_DATA_DIR` 覆盖）：
-`data.db`（SQLite，含 `-wal`/`-shm`；**代码向量索引** `code_files` / `code_chunks` 也在里面）、
+`data.db`（SQLite，含 `-wal`/`-shm`）、
 `mcp.json`、`plugins.json`、`skills/`（全局层）、
 `model_catalog.json`（models.dev 模型目录缓存，整体覆盖写）。
 

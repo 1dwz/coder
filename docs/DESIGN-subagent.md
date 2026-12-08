@@ -112,8 +112,7 @@ assistant 正文。为什么必须这样（2026-12 真实任务实测）：子�
 `summary` 取子会话最后一条 assistant 正文（**只有终态才给**，运行中给 `null`——那是过程稿）、
 `active` 是正在跑的条数。前端只做投影。
 
-`GET /api/sessions` 现在也带回子代理会话（`parent_session_id` 非空），判据是
-`parent_session_id IS NULL OR team_id IS NULL`：
+`GET /api/sessions` 现在也带回子代理会话（`parent_session_id` 非空）：
 - 不带回它们，点开子代理会话时 cwd / 存在性读数会退化成「会话不存在」——把一条真会话
   说成不存在；
 - 侧栏按 `parent_session_id` 把顶层项过滤出来（`workspaceModel::groupByWorkspace`），
