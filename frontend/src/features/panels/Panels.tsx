@@ -257,7 +257,7 @@ function SubagentBlock({
   const [stopping, setStopping] = useState<string | null>(null)
   const [dismissing, setDismissing] = useState<string | null>(null)
   const [actErr, setActErr] = useState<string | null>(null)
-  const rows = data?.subagents ?? []
+  const rows = data?.teammates ?? []
   const active = data?.active ?? 0
   // 坏形状（老后端 / 代理返回空对象）时降级成 0 而不是崩：`limits` 是**附加说明**，
   // 它缺失不该让整块右栏白掉（`data?.limits.x` 在 `limits` 缺失时会抛 TypeError）。

@@ -71,7 +71,7 @@ export type SubagentRow = {
 }
 
 export type SubagentsResponse = {
-  subagents: SubagentRow[]
+  teammates: SubagentRow[]
   /** 正在跑（pending/running）的条数（服务端算，不是前端 filter 的长度） */
   active: number
   limits: { max_active: number; max_teammates: number; max_depth: number }

@@ -392,7 +392,7 @@ async fn 只交结论卡的子代理也把结论带回来() {
     );
     // 面板读数同样走这条链：子代理只交结论卡时，右栏也要有结论（不是空白）
     let listed = super::list(&state, &parent).expect("清单读取失败");
-    let row = listed["subagents"]
+    let row = listed["teammates"]
         .as_array()
         .and_then(|a| a.first())
         .cloned()
@@ -440,7 +440,7 @@ fn 清单由服务端算且只给终态的结论() {
 
     let v = super::list(&state, &parent).expect("清单读取失败");
     assert_eq!(v["active"], 1, "活跃数必须按 services 端事实算: {v}");
-    let rows = v["subagents"].as_array().expect("缺 subagents");
+    let rows = v["teammates"].as_array().expect("缺 teammates");
     assert_eq!(rows.len(), 2, "两条都要列出（含在跑的）: {v}");
     let running = rows
         .iter()
@@ -1075,7 +1075,7 @@ fn 名册返回名字角色与上限() {
     let name = a["teammate"]["name"].as_str().expect("缺 name");
     let _ = super::request(&state, &parent, 0, &json!({ "role": "reviewer" }));
     let v = super::list(&state, &parent).expect("名册读取失败");
-    let rows = v["subagents"].as_array().expect("缺 subagents");
+    let rows = v["teammates"].as_array().expect("缺 teammates");
     assert_eq!(rows.len(), 2, "{v}");
     assert_eq!(v["active"], 0, "空闲不占活跃数: {v}");
     let coder = rows

@@ -52,7 +52,7 @@ pub fn list(state: &SharedState, parent_session: &str) -> anyhow::Result<Value> 
         }));
     }
     Ok(json!({
-        "subagents": rows,
+        "teammates": rows,
         "active": active,
         "limits": {
             "max_active": MAX_ACTIVE_TEAMMATES,

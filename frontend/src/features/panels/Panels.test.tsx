@@ -93,7 +93,7 @@ const OPEN_TODOS = {
 }
 
 const EMPTY_SUBAGENTS = {
-  subagents: [],
+  teammates: [],
   active: 0,
   limits: { max_active: 8, max_teammates: 16, max_depth: 1 },
 }
@@ -169,7 +169,7 @@ describe('右栏 · 队友', () => {
   it('在跑的队友只报进展、不给结论；跑完的才给结论', async () => {
     const { container } = renderPanels({
       subagents: {
-        subagents: [
+        teammates: [
           {
             session_id: 'c1',
             name: 'coder-0001',
@@ -235,7 +235,7 @@ describe('右栏 · 队友', () => {
   it('「停止」真的 POST 到 /api/runs/:id/cancel（不是只改本地状态）', async () => {
     renderPanels({
       subagents: {
-        subagents: [
+        teammates: [
           {
             session_id: 'c1',
             name: 'coder-0002',
