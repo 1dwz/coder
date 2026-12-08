@@ -38,6 +38,8 @@ import {
 } from '@/features/thread/toolview/presenters/protocol'
 import { commandView } from '@/features/thread/toolview/presenters/shell'
 import { searchView } from '@/features/thread/toolview/presenters/search'
+import { goalView } from '@/features/thread/toolview/presenters/goal'
+import { ahkDiagnosticsView } from '@/features/thread/toolview/presenters/diag'
 import { parseEnvelope } from '@/features/thread/toolview/types'
 import type { ToolView } from '@/features/thread/toolview/types'
 
@@ -71,6 +73,12 @@ export const PRESENTERS: Record<string, Presenter> = {
   dispatch_subagent: dispatchSubagentView,
   wait_subagent: waitSubagentView,
 
+  // 目标类：三件套共用一份实现（靠 `name` 区分动词）
+  create_goal: (a, r) => goalView('create_goal', a, r),
+  update_goal: (a, r) => goalView('update_goal', a, r),
+  get_goal: (a, r) => goalView('get_goal', a, r),
+
+  ahk_diagnostics: ahkDiagnosticsView,
 }
 
 /**

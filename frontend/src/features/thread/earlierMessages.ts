@@ -64,17 +64,25 @@ export function mergeEarlier(
    * 而那一行同时还在 `visible` 里。不去重就会出现两张一模一样的卡（谁点都会重复加载）。
    */
   const seen = new Set<number>()
-  const push = (m: ChatMessage) => {
+  /**
+   * **递归展开**（2026-12 审查 P2）：旧实现只对 `visible` 里的 summary 行展开批次，
+   * 而内层检查点只存在于**外层批次注入的行**里——于是点了内层卡，那 50 条原文一条也不进流，
+   * 卡片却已显示「已加载」（按「数据取到没有」判）。长会话压第二次后，最早那段对话
+   * 在界面上永远看不到，而库里有、模型上下文里也有。
+   *
+   * 深度上限取 64：压缩层数就是会话被压缩的次数，正常远小于此；上限只是防止
+   * 脏数据（互相指向）把递归打到栈溢出。
+   */
+  const MAX_DEPTH = 64
+  const pushRow = (m: ChatMessage, depth: number) => {
     if (seen.has(m.id)) return
     seen.add(m.id)
+    if (m.role === 'summary' && depth < MAX_DEPTH) {
+      const batch = batches.get(m.id)
+      if (batch) for (const f of batch) pushRow(f, depth + 1)
+    }
     out.push(m)
   }
-  for (const m of visible) {
-    if (m.role === 'summary') {
-      const batch = batches.get(m.id)
-      if (batch) for (const f of batch) push(f)
-    }
-    push(m)
-  }
+  for (const m of visible) pushRow(m, 0)
   return out
 }

@@ -7,6 +7,14 @@
 //! （工具最终叫什么），客户端只是缺一个声明。把判据留在这里意味着：新增一个客户端
 //! 不必各写一遍，也不会出现「前端说是这个工具、后端另有一份说法」的分叉。
 //!
+//! # 展示器键的唯一来源
+//!
+//! 这里**不再自己归一化**。曾经本模块持有 `presenter_key`（与 `agent/mod.rs` 的
+//! `canonical_tool_name` 逐字相同的第二份），而它的注释自称「唯一实现」——
+//! 那是假事实：两份实现改一处漏一处不会报错，症状是「同一个工具在历史里是读取卡、
+//! 流式期是通用卡」（2026-12 审查 P3）。现在直接调 `agent::canonical_tool_name`，
+//! 与块下发、执行期闸门三处共用同一份判据。
+//!
 //! # 过程折叠与结论回声已删除（2026-11 操作者要求）
 //!
 //! 这里曾有两个意图：`folded`（把收尾前的正文折成一行）与 `echo`（藏掉与结论卡
@@ -60,7 +68,7 @@ pub(crate) fn intents(messages: &[Message]) -> Vec<Option<RenderIntent>> {
             continue;
         };
         out[i] = Some(RenderIntent {
-            view: Some(presenter_key(name)),
+            view: Some(super::canonical_tool_name(name)),
         });
     }
     out
@@ -82,16 +90,6 @@ pub(crate) fn annotate(messages: &[Message]) -> anyhow::Result<Vec<serde_json::V
         out.push(v);
     }
     Ok(out)
-}
-
-/// 工具名 → 展示器键（**唯一实现**，与执行期用的是同一套归一化）。
-///
-/// `resolve_builtin_tool` 覆盖协议工具（`finish_task` / `todo_write` / 目标工具 …）
-/// 未识别的外部工具名由后者原样返回，因此这里不需要再判一次「是不是外部工具」。
-fn presenter_key(name: &str) -> String {
-    super::tool_names::resolve_builtin_tool(name)
-        .map(str::to_string)
-        .unwrap_or_else(|| super::tool_names::normalize_fs_tool_name(name))
 }
 
 #[cfg(test)]

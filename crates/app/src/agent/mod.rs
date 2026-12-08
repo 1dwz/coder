@@ -765,6 +765,141 @@ pub(super) fn tool_block_id(run_id: &str, call_id: &str) -> String {
     format!("run:{run_id}:tool:{call_id}")
 }
 
+/// 把进程被杀留下的「有调用无结果」缺口补成占位行，并**补发缺失的 live 事件**。
+///
+/// # 两件事必须一起做（2026-12 实测的真实缺口）
+///
+/// 工具结果落库时由 `tool_results.rs` 发 `block_done` + `block_persisted`。进程在
+/// 「assistant 声明了调用、结果行还没落」之间被杀时（本项目的看门狗重启正好是这种情形），
+/// 那两条事件**一条都没有**；而本函数只把结果行补进库。
+///
+/// 不补事件时前端会怎样：live 块从事件流重建后永远停在 `running`。实测一条 8 小时的
+/// 任务里积了 16 张永远「进行中」的卡（`wait_task` 12 / `run_command` 2 / `wait_subagent` 2），
+/// 而那些调用在库里早已有结果；若历史行又被上下文压缩取代，那片「进行中」就成了
+/// 那段历史在界面上**唯一**的存在。
+///
+/// # 为什么 `block_id` 用本 run 的前缀
+///
+/// 缺口就发生在同一 run 的续跑之间（重启不换 run id）。若该 call 属于更早的 run，
+/// 前端找不到那个块会直接忽略（`live/reduce.ts` 的 `block_done` 分支 `idx < 0` 即返回），
+/// 无副作用。
+///
+/// # 为什么状态取 `error`
+///
+/// 占位结果是失败语义（`{"ok":false,"error":"工具结果缺失…"}`）。说「成功」比说
+/// 「中断」更坏：用户会以为那次工具真的返回了。
+///
+/// 补写失败不阻断本轮：内存自愈（`heal_orphan_tool_calls`）仍能修复本次序列，
+/// 只是缺口不会落盘成持久事实。
+///
+/// 护栏：`agent::tests::block_id::中断缺口补写后必须补发live事件`（反向对照：把下面
+/// 两行 emit 删掉即红）。
+pub(super) fn backfill_interrupt_gaps(state: &SharedState, session_id: &str, sink: &RunSink) {
+    let rows = match state
+        .db
+        .backfill_dangling_tool_results(session_id, INTERRUPT_REASON)
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "中断缺口落盘失败（本轮仍由内存自愈兜底）: {e:#}");
+            return;
+        }
+    };
+    for (call_id, message_id) in rows {
+        let block_id = tool_block_id(sink.run_id(), &call_id);
+        // 顺序与 `tool_results.rs` 一致：先说「内容已说完」，再说「已成历史行」。
+        let _ = sink.emit(&ChatEvent::BlockDone {
+            block_id: block_id.clone(),
+            block_type: "tool".into(),
+            status: "error".into(),
+            data: serde_json::json!({
+                "call_id": call_id,
+                "result": INTERRUPT_REASON,
+            }),
+            error: None,
+        });
+        emit_block_persisted(sink, message_id, &[block_id]);
+    }
+    // ② **存量自愈**：旧版本补行时不发事件，那些 run 里已经积了一批永远停在 `running`
+    // 的 live 块（实测 16 张）。只补「新补的行」永远修不到它们——占位行早就在库里了，
+    // 再跑一次 `backfill` 返回空。所以另扫一遍事件流，把「有 `block_start` 却没有
+    // `block_done`」的块也补齐。幂等：已补过的不会重复（判据就是「没有 done」）。
+    heal_missing_block_done(state, session_id, sink);
+}
+
+/// 补齐事件流里「有 `block_start` 却没有 `block_done`」的工具块。
+///
+/// 这是 [`backfill_interrupt_gaps`] 的存量那一半：历史版本在补占位行时没发事件，
+/// 前端从事件流重建的 live 块就永远停在 `running`，而库里那些调用早已有结果。
+///
+/// 只补**库里真有结果行**的那些：没有结果行的块是真的还在跑（或真的没落盘），
+/// 给它补一个「已中断」会把一次真实进行中的调用写成失败。
+fn heal_missing_block_done(state: &SharedState, session_id: &str, sink: &RunSink) {
+    use std::collections::HashSet;
+
+    let run_id = sink.run_id();
+    let events = match state.db.list_run_events(run_id, 0) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(run = %run_id, "读取事件流失败，存量 live 块状态未自愈: {e:#}");
+            return;
+        }
+    };
+    let mut open: Vec<(String, String)> = Vec::new(); // (block_id, call_id)
+    let mut done: HashSet<String> = HashSet::new();
+    for ev in &events {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.payload) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("block_start") => {
+                if v["block_type"] != "tool" {
+                    continue;
+                }
+                let Some(bid) = v["block_id"].as_str() else {
+                    continue;
+                };
+                // `run:<run>:tool:<call_id>`（`tool_block_id` 的唯一形态）
+                let Some(call_id) = bid.rsplit(":tool:").next() else {
+                    continue;
+                };
+                open.push((bid.to_string(), call_id.to_string()));
+            }
+            Some("block_done") => {
+                if let Some(bid) = v["block_id"].as_str() {
+                    done.insert(bid.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    for (block_id, call_id) in open {
+        if done.contains(&block_id) {
+            continue;
+        }
+        match state.db.find_tool_result_id(session_id, &call_id) {
+            Ok(Some(message_id)) => {
+                let _ = sink.emit(&ChatEvent::BlockDone {
+                    block_id: block_id.clone(),
+                    block_type: "tool".into(),
+                    status: "error".into(),
+                    data: serde_json::json!({
+                        "call_id": call_id,
+                        "result": INTERRUPT_REASON,
+                    }),
+                    error: None,
+                });
+                emit_block_persisted(sink, message_id, &[block_id]);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                call = %call_id,
+                "查工具结果行失败，该块状态未自愈: {e:#}"
+            ),
+        }
+    }
+}
+
 /// 广播「这些 live 块的内容**已经落成消息行**」（`ChatEvent::BlockPersisted`）。
 ///
 /// 为什么抽成一处：这条声明必须与落库**同源同刻**——拿到 `Message.id` 立刻发，

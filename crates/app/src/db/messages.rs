@@ -586,6 +586,22 @@ impl Db {
             "DELETE FROM run_inputs WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
             [session_id],
         )?;
+        // 写类工具的改动读数与执行记录：与 `delete_session_rows` **同一条口径**
+        // （按会话列删）。回退把本会话的 runs 整批丢弃，这两张表记的正是那些 run 的产出，
+        // 留着就会让「本轮改动」与「执行记录」读者看到已不存在的轮次。
+        // 漏删的形态与它俩在 `delete_session_rows` 里的注释一样：库只涨不缩、没有报错。
+        tx.execute(
+            "DELETE FROM run_file_edits WHERE session_id=?1",
+            [session_id],
+        )?;
+        tx.execute("DELETE FROM run_execs WHERE session_id=?1", [session_id])?;
+        // 定时任务的 `last_run_id` 必须在 `DELETE FROM runs` **之前**清：排到后面时
+        // 子查询已空，一条也清不到（`list_scheduled_tasks` 的 LEFT JOIN 静默给 NULL）。
+        tx.execute(
+            "UPDATE scheduled_tasks SET last_run_id=NULL
+              WHERE last_run_id IN (SELECT id FROM runs WHERE session_id=?1)",
+            [session_id],
+        )?;
         tx.execute("DELETE FROM runs WHERE session_id=?1", [session_id])?;
         tx.execute("DELETE FROM run_queue WHERE session_id=?1", [session_id])?;
         tx.execute(
@@ -618,6 +634,29 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(deleted)
+    }
+
+    /// 找一条工具结果行的 id（按 `call_id`）。
+    ///
+    /// 唯一消费者是 `agent::backfill_interrupt_gaps` 的存量自愈：要给「有 `block_start`
+    /// 却没有 `block_done`」的 live 块补发 `block_persisted`，就必须知道它落成了哪一行。
+    ///
+    /// 不排除被压缩取代的行：它们同样是历史事实，前端靠「快照里有更晚的行」自己摘掉
+    /// （`pendingLive.ts` 的第三档），而**不补**就会留一张永远「进行中」的卡。
+    pub fn find_tool_result_id(
+        &self,
+        session_id: &str,
+        call_id: &str,
+    ) -> anyhow::Result<Option<i64>> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT id FROM messages WHERE session_id=?1 AND role='tool' AND tool_call_id=?2
+                 ORDER BY id LIMIT 1",
+                rusqlite::params![session_id, call_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// 把本轮 LLM 返回的真实 usage 记到最近一条 assistant 消息上（找不到则忽略）。

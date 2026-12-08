@@ -312,7 +312,8 @@ fn 活跃会话不把进行中的工具调用写成中断() {
 
     // 生产路径：活跃时跳过 backfill（本测试钉住闸门本身 + 跳过的效果）
     if !db.session_has_active_run(&s.id).unwrap() {
-        db.backfill_dangling_tool_results(&s.id, "上次任务中断（进程重启/看门狗重启）")
+        let _ = db
+            .backfill_dangling_tool_results(&s.id, "上次任务中断（进程重启/看门狗重启）")
             .unwrap();
     }
     let hist = db.load_history(&s.id).unwrap();
@@ -326,7 +327,8 @@ fn 活跃会话不把进行中的工具调用写成中断() {
     assert!(!db.session_has_active_run(&s.id).unwrap());
     let n = db
         .backfill_dangling_tool_results(&s.id, "上次任务中断（进程重启/看门狗重启）")
-        .unwrap();
+        .unwrap()
+        .len();
     assert_eq!(n, 1, "终态后才补占位");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -551,13 +553,15 @@ fn 中断缺口落盘_只补缺失且幂等在assistant之后() {
 
     let n = db
         .backfill_dangling_tool_results(&s.id, "测试中断")
-        .unwrap();
+        .unwrap()
+        .len();
     assert_eq!(n, 1, "只有 call_missing 缺失，补 1 条");
 
     // ① 已答复的 call_ok 不再补；③ 幂等
     let n2 = db
         .backfill_dangling_tool_results(&s.id, "测试中断")
-        .unwrap();
+        .unwrap()
+        .len();
     assert_eq!(n2, 0, "幂等：已补过的缺口不再重复插入");
 
     let hist = db.load_history(&s.id).unwrap();
@@ -616,7 +620,9 @@ fn 中断缺口_并发调用不重复插入() {
         let db = db.clone();
         let sid = s.id.clone();
         handles.push(std::thread::spawn(move || {
-            db.backfill_dangling_tool_results(&sid, "并发测试").unwrap()
+            db.backfill_dangling_tool_results(&sid, "并发测试")
+                .unwrap()
+                .len()
         }));
     }
     let total: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
@@ -653,7 +659,10 @@ fn 中断缺口_多个缺失按声明顺序落座() {
         .insert_message(&s.id, NewMessage::assistant_calls(None, calls_json))
         .unwrap();
 
-    let n = db.backfill_dangling_tool_results(&s.id, "测试").unwrap();
+    let n = db
+        .backfill_dangling_tool_results(&s.id, "测试")
+        .unwrap()
+        .len();
     assert_eq!(n, 3);
 
     let hist = db.load_history(&s.id).unwrap();
@@ -695,7 +704,8 @@ fn 中断缺口_被压缩取代的声明不补写() {
 
     let n = db
         .backfill_dangling_tool_results(&s.id, "测试中断")
-        .unwrap();
+        .unwrap()
+        .len();
     assert_eq!(n, 0, "被取代的声明不补写");
     let hist = db.load_history(&s.id).unwrap();
     assert!(

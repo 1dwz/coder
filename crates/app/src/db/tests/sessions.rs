@@ -260,3 +260,92 @@ fn 控制键前缀不得把下划线当通配() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 回退历史要收掉**会话级的 run 派生读数**，与 `delete_session_rows` 同一条口径。
+///
+/// `run_file_edits`（本轮改动行数）与 `run_execs`（成功执行证据）都按 `session_id` 列归属，
+/// 而 `truncate_from_message` 会把本会话的 `runs` 整批删掉。留着它们，界面上那两份读数
+/// 就会把已经不存在的轮次算进来——本库没有外键，这些行不会报错，只会让库只涨不缩。
+///
+/// 反向对照：删掉 `truncate_from_message` 事务里 `DELETE FROM run_file_edits` 与
+/// `DELETE FROM run_execs` 那两行 → 两条断言分别变红。
+#[test]
+fn 回退历史同时清掉改动读数与执行证据() {
+    let dir = std::env::temp_dir().join("coder-test-rewind-run-readings");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session("D:/ws").unwrap();
+    let m = db
+        .insert_message(&s.id, NewMessage::user("改一处"))
+        .unwrap();
+    let run = db.create_run_if_idle(&s.id, "改一处", None).unwrap();
+    db.record_file_edits(&run.id, &s.id, &[("a.rs".to_string(), 3, 1)])
+        .unwrap();
+    db.record_exec(&run.id, &s.id, "cargo", "cargo test", true)
+        .unwrap();
+
+    let count = |t: &str| -> i64 {
+        db.lock()
+            .unwrap()
+            .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count("run_file_edits"), 1, "前置条件：改动读数已记下");
+    assert_eq!(count("run_execs"), 1, "前置条件：执行证据已记下");
+
+    db.truncate_from_message(&s.id, m.id).unwrap();
+    assert_eq!(count("run_file_edits"), 0, "回退后改动读数必须归零");
+    assert_eq!(count("run_execs"), 0, "回退后执行证据必须清掉");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 删会话 / 回退历史都要清掉定时任务上的**悬空 run 引用**，而且必须在删 `runs` **之前**清。
+///
+/// `scheduled_tasks.last_run_id` 指向 `runs`。排到 `DELETE FROM runs` 之后清理时子查询已空，
+/// 一条也清不到；而 `list_scheduled_tasks` 的 `LEFT JOIN` 只会静默给出 NULL——
+/// 界面上读起来像「这个任务还没跑过」，实际是「跑过，但那条记录已经不在了」。
+///
+/// 反向对照：把 `delete_session_rows` 里那条
+/// `UPDATE scheduled_tasks SET last_run_id=NULL …` 移到 `DELETE FROM runs` 之后 → 本用例红。
+#[test]
+fn 删会话清掉定时任务的悬空run引用() {
+    let dir = std::env::temp_dir().join("coder-test-schedule-dangling-run");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session("D:/ws").unwrap();
+    let run = db.create_run_if_idle(&s.id, "到点巡检", None).unwrap();
+    let task = db
+        .insert_scheduled_task(
+            &NewScheduledTask {
+                title: "巡检".into(),
+                cwd: "D:/ws".into(),
+                prompt: "列出当前目录".into(),
+                kind: KIND_INTERVAL.into(),
+                spec: "3600".into(),
+                enabled: true,
+                next_run_at: 0,
+            },
+            i64::MAX,
+        )
+        .unwrap();
+    // 生产侧由调度器在跑完之后把 run id 写回；这里直接写库，模拟「跑过一次」。
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE scheduled_tasks SET session_id=?1, last_run_id=?2 WHERE id=?3",
+            rusqlite::params![s.id, run.id, task.id],
+        )
+        .unwrap();
+
+    db.delete_session(&s.id).unwrap();
+    let t = db
+        .get_scheduled_task(&task.id)
+        .unwrap()
+        .expect("定时任务本身不随会话删除");
+    assert!(
+        t.last_run_id.is_none(),
+        "指向已删 run 的引用必须清成 NULL，否则「上次跑在哪」永远指向一条打不开的记录"
+    );
+    assert!(t.session_id.is_none(), "指向已删会话的引用同样要清");
+    let _ = std::fs::remove_dir_all(&dir);
+}

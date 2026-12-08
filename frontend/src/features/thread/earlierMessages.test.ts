@@ -80,10 +80,34 @@ describe('mergeEarlier：更早的批次插在检查点卡**之前**', () => {
     expect(out.map((m) => m.id)).toEqual([50, 100, 101])
     // 内层卡自己的批次一旦加载，会插在 50 之前；此时 50 同时出现在「100 的批次」与
     // 「now-visible 的列表」里，**不去重就会渲染两张 50 号卡**
+    //
+    // 注意这是**幂等性**断言（把已合并结果再喂回去也不重复），不是生产接线——
+    // 生产接线是 `mergeEarlier(data.messages, batches)`，见下一条。
     const again = mergeEarlier(out, new Map([
       [100, [inner]],
       [50, OLD],
     ]))
     expect(again.map((m) => m.id)).toEqual([1, 2, 50, 100, 101])
+  })
+
+  /**
+   * **生产接线**下的嵌套压缩（2026-12 审查 P2，本条就是那个回归）。
+   *
+   * 旧实现只对 `visible` 里的 summary 行展开批次——而内层卡只存在于**外层批次的输出行**里，
+   * 于是点了内层卡，那批原文一条也不进流，而卡片已显示「已加载」（`state` 按
+   * 「数据取到没有」判）。长会话压第二次后，最早那段对话在界面上永远看不到。
+   *
+   * 把坏哪一处会让它红：把 `pushRow` 里 `if (batch) for (const f of batch) pushRow(f, depth + 1)`
+   * 的递归换成不展开（只 `pushRow(f, depth + 1)` 不递归），本用例得到 `[50, 100, 101]`。
+   */
+  it('生产接线下加载内层卡：批里的 summary 行也要展开自己那批', () => {
+    const inner = msg({ id: 50, role: 'summary', content: '{}', superseded_by: 100 })
+    // 关键：visible 里**没有** 50 号卡，它只随 100 的批次进来（这正是生产形态）
+    const visible = [SUMMARY, ...NEW]
+    const out = mergeEarlier(visible, new Map([
+      [100, [inner]],
+      [50, OLD],
+    ]))
+    expect(out.map((m) => m.id)).toEqual([1, 2, 50, 100, 101])
   })
 })

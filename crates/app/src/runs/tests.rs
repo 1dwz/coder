@@ -237,7 +237,10 @@ fn 工具结果落库后缺口为零() {
     let n = db
         .backfill_dangling_tool_results(&s.id, "测试")
         .expect("补写应成功");
-    assert_eq!(n, 0, "结果已落库时不得再补占位（配对完整）");
+    assert!(
+        n.is_empty(),
+        "结果已落库时不得再补占位（配对完整），实际补了 {n:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

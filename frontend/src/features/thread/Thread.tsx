@@ -86,6 +86,12 @@ export function Thread({ sessionId }: { sessionId: string }) {
     [data?.messages, batches],
   )
   /**
+   * 已经在流里渲染的行 id。检查点卡的「已加载」判据用它，**不用** `batches` 有没有数据——
+   * 「数据取回来了」与「这批行在不在时间线上」是两件事，用前者判会让嵌套压缩的内层卡
+   * 谎报已加载（2026-12 审查 P2）。
+   */
+  const mergedIds = useMemo(() => new Set(merged.map((m) => m.id)), [merged])
+  /**
    * `cut()` 只做映射：折叠与回声的标记来自每行的 `render` 声明（服务端权威），
    * 这里不再跑任何装饰 / 推断。
    *
@@ -238,7 +244,7 @@ export function Thread({ sessionId }: { sessionId: string }) {
           ? 'loading'
           : full.error
             ? 'error'
-            : (batches.get(id)?.length ?? 0) > 0
+            : batches.get(id)?.some((m) => mergedIds.has(m.id))
               ? 'done'
               : 'empty'
       return (
@@ -254,7 +260,7 @@ export function Thread({ sessionId }: { sessionId: string }) {
         />
       )
     },
-    [loadedIds, full.isLoading, full.error, batches, loadEarlier],
+    [loadedIds, full.isLoading, full.error, batches, mergedIds, loadEarlier],
   )
 
   /**

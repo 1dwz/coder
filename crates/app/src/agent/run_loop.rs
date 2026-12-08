@@ -98,14 +98,7 @@ async fn run_exec_inner(
     //
     // 必须放在 `run_exec` 入口而非 `load_history` 之前——mock 分支（未配置 LLM）会在
     // 历史重建前就 `return`，放在后面则该路径永远不落盘。
-    if let Err(e) = state
-        .db
-        .backfill_dangling_tool_results(session_id, INTERRUPT_REASON)
-    {
-        // 补写失败不阻断本轮：内存自愈（heal_orphan_tool_calls）仍能修复本次序列，
-        // 只是缺口不会落盘成持久事实。告警便于排查 DB 故障。
-        tracing::warn!(session = %session_id, "中断缺口落盘失败（本轮仍由内存自愈兜底）: {e:#}");
-    }
+    backfill_interrupt_gaps(state, session_id, sink);
 
     // MCP / 插件：任务开始时只补连 **eager** 且此前失败的 server（`lazy` 是按需的，
     // 不在这里连——它要等模型显式 `mcp_reconnect`，见 `McpManager::ensure_eager_connected`）。

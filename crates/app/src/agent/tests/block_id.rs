@@ -356,3 +356,198 @@ async fn 交付的改动块由宿主按真实工具调用生成() {
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 护栏（接线）：进程被杀留下的「有调用无结果」缺口补成占位行之后，必须**同时**补发
+/// `block_done` 与 `block_persisted`。
+///
+/// 为什么：这两条事件本来由 `tool_results.rs` 发，进程被杀时它们一条都没有；而
+/// `backfill_dangling_tool_results` 只写库。不补事件时前端从事件流重建的 live 块
+/// **永远停在 `running`**——实测一条 8 小时的任务里积了 16 张永远「进行中」的等待卡，
+/// 而库里那些调用早已有结果（2026-12 操作者在界面上直接看到这一片）。
+///
+/// 三步判据缺一不可：
+/// 1. 占位行真的落了库（否则事件指不到任何行）；
+/// 2. `block_done` 存在且 `block_id` 与 `block_persisted` 同源（漂移时前端匹配不上）；
+/// 3. `block_done` 早于 `block_persisted`（先「内容说完」再「已成历史行」）。
+///
+/// 反向对照：把 `backfill_interrupt_gaps` 里那两行 `emit` 删掉 → 第 2 条断言红。
+#[tokio::test]
+async fn 中断缺口补写后必须补发live事件() {
+    let (state, dir) = test_state("interrupt-gap-events");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "跑个工具", None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    // 造缺口：assistant 声明了 call-gap，但没有任何 tool 结果行。
+    db.insert_message(
+        &sid,
+        NewMessage::assistant_calls(
+            Some("派发"),
+            r#"[{"id":"call-gap","type":"function","function":{"name":"run_command","arguments":"{}"}}]"#,
+        ),
+    )
+    .unwrap();
+
+    backfill_interrupt_gaps(&state, &sid, &sink);
+
+    // ① 占位行落库
+    let hist = db.load_history(&sid).unwrap();
+    let row = hist
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call-gap"))
+        .expect("缺口必须被补成一行占位结果");
+    assert!(
+        row.tool_result
+            .as_deref()
+            .unwrap_or("")
+            .contains(INTERRUPT_REASON),
+        "占位正文必须说清是中断，实际: {:?}",
+        row.tool_result
+    );
+
+    // ② 两条事件都在，且 block_id 同源
+    let events: Vec<serde_json::Value> = db
+        .list_run_events(&run.id, 0)
+        .unwrap()
+        .iter()
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.payload).ok())
+        .collect();
+    let expect_id = serde_json::json!([tool_block_id(&run.id, "call-gap")]);
+    let done = events
+        .iter()
+        .find(|v| v["type"] == "block_done")
+        .unwrap_or_else(|| panic!("缺口补写后必须补发 block_done，实际事件: {events:?}"));
+    assert_eq!(
+        done["block_id"],
+        tool_block_id(&run.id, "call-gap"),
+        "block_id 必须与前缀同源"
+    );
+    assert_eq!(done["status"], "error", "中断不是成功：胶囊必须说失败");
+    let persisted = events
+        .iter()
+        .find(|v| v["type"] == "block_persisted")
+        .unwrap_or_else(|| panic!("缺口补写后必须补发 block_persisted，实际事件: {events:?}"));
+    assert_eq!(
+        persisted["block_ids"], expect_id,
+        "块 id 必须与 block_done 同源"
+    );
+    assert_eq!(
+        persisted["message_id"],
+        row.tool_result.is_some().then_some(row.id).unwrap()
+    );
+
+    // ③ 顺序：先 block_done 再 block_persisted
+    let types: Vec<&str> = events.iter().filter_map(|v| v["type"].as_str()).collect();
+    let done_at = types.iter().position(|t| *t == "block_done").unwrap();
+    let persist_at = types.iter().position(|t| *t == "block_persisted").unwrap();
+    assert!(
+        done_at < persist_at,
+        "block_persisted 必须晚于 block_done: {types:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 存量自愈：旧版本补了占位行却没发事件的那批块，必须在下次 run 启动时被补齐。
+///
+/// 为什么需要这一半：`backfill_interrupt_gaps` 的第一段只在**刚补出新行**时发事件。
+/// 而旧版本补的时候没发——那些 run 里的 live 块已经永久停在 `running`，占位行却早在
+/// 库里，再跑一次 `backfill` 返回空，于是第一段永远修不到它们（实测一条 8 小时的任务
+/// 积了 16 张）。第二段扫事件流，判据是“有 `block_start` 却没有 `block_done`”。
+///
+/// 三步判据：
+/// 1. 缺 `block_done` 的块被补上（且 `block_persisted` 指向库里已有的那一行）；
+/// 2. **库里没有结果行的块不被补**——那是真的还在跑，补一个「已中断」会把进行中的调用写成失败；
+/// 3. 已有 `block_done` 的块不重复补（幂等）。
+///
+/// 反向对照：把 `heal_missing_block_done` 的调用删掉 → 第 1 条断言红。
+#[tokio::test]
+async fn 存量缺block_done的块在下次启动时被补齐() {
+    let (state, dir) = test_state("heal-missing-done");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "跑个工具", None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    // 旧版本的形状：行早就落了，事件一条没有。
+    let ghost_id = tool_block_id(&run.id, "call-ghost");
+    let _ = sink.emit(&ChatEvent::BlockStart {
+        block_id: ghost_id.clone(),
+        block_type: "tool".into(),
+        parent_id: None,
+        status: "running".into(),
+        data: serde_json::json!({ "tool": "run_command" }),
+    });
+    let row = db
+        .insert_message(
+            &sid,
+            NewMessage::tool_result("call-ghost", "run_command", "{}", r#"{"ok":true}"#),
+        )
+        .unwrap();
+    // 对照：这个块没有任何结果行（真的还在跑），不许被补成“已中断”。
+    let live_id = tool_block_id(&run.id, "call-live-now");
+    let _ = sink.emit(&ChatEvent::BlockStart {
+        block_id: live_id.clone(),
+        block_type: "tool".into(),
+        parent_id: None,
+        status: "running".into(),
+        data: serde_json::json!({ "tool": "wait_task" }),
+    });
+    // 对照：这个块已经有 block_done（正常路径），不许重复补。
+    let ok_id = tool_block_id(&run.id, "call-ok");
+    let _ = sink.emit(&ChatEvent::BlockStart {
+        block_id: ok_id.clone(),
+        block_type: "tool".into(),
+        parent_id: None,
+        status: "running".into(),
+        data: serde_json::json!({ "tool": "list_dir" }),
+    });
+    let _ = sink.emit(&ChatEvent::BlockDone {
+        block_id: ok_id.clone(),
+        block_type: "tool".into(),
+        status: "done".into(),
+        data: serde_json::json!({ "tool": "list_dir" }),
+        error: None,
+    });
+
+    backfill_interrupt_gaps(&state, &sid, &sink);
+
+    let events: Vec<serde_json::Value> = db
+        .list_run_events(&run.id, 0)
+        .unwrap()
+        .iter()
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.payload).ok())
+        .collect();
+    let done_for = |bid: &str| {
+        events
+            .iter()
+            .filter(|v| v["type"] == "block_done" && v["block_id"] == bid)
+            .count()
+    };
+
+    // ① 幽灵块被补上，且声明指向库里已有的那一行
+    assert_eq!(
+        done_for(&ghost_id),
+        1,
+        "缺 block_done 的存量块必须被补齐: {events:?}"
+    );
+    let persisted: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|v| v["type"] == "block_persisted")
+        .collect();
+    assert!(
+        persisted
+            .iter()
+            .any(|v| v["message_id"] == row.id && v["block_ids"] == serde_json::json!([ghost_id])),
+        "补的声明必须指向库里那一行: {persisted:?}"
+    );
+
+    // ② 没有结果行的块不被补（它真的还在跑）
+    assert_eq!(done_for(&live_id), 0, "没有结果行的块不许被补成已中断");
+
+    // ③ 已有的不重复补
+    assert_eq!(done_for(&ok_id), 1, "已有 block_done 的块不许重复补");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

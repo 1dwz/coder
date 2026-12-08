@@ -325,6 +325,22 @@ pub(in crate::db) fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
 /// 清表顺序只有这一份实现——各模块自己拼 DELETE 时漏一张表，症状是孤儿行长期滞留
 /// （`messages` 漏了尤其隐蔽：它不带外键，库只涨不缩却没有任何报错）。
 pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result<()> {
+    // 定时任务指向该会话 / 该会话某次 run 的引用：会话被删后那两个 id 就是悬空指针
+    // （本库没开 `PRAGMA foreign_keys`，不会自动清）。
+    //
+    // **必须排在 `DELETE FROM runs` 之前**：`last_run_id` 那条要按 run 子查询反查，
+    // 排到后面时子查询已空、一条也清不到，库里就永远留着指向不存在 run 的 id
+    // （`list_scheduled_tasks` 的 LEFT JOIN 只会静默给 NULL，不报错）。
+    // 清成 NULL 后下次到点会新建一条会话；`schedule::resolve_session` 本就容得下 NULL。
+    conn.execute(
+        "UPDATE scheduled_tasks SET session_id=NULL WHERE session_id=?1",
+        [id],
+    )?;
+    conn.execute(
+        "UPDATE scheduled_tasks SET last_run_id=NULL
+          WHERE last_run_id IN (SELECT id FROM runs WHERE session_id=?1)",
+        [id],
+    )?;
     conn.execute(
         "DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
         [id],
@@ -349,14 +365,6 @@ pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result
     conn.execute("DELETE FROM session_todos WHERE session_id=?1", [id])?;
     // 目标：一行一个会话，随会话一起走。漏删的形态同样是「库只涨不缩、没有报错」。
     conn.execute("DELETE FROM session_goals WHERE session_id=?1", [id])?;
-    // 定时任务指向该会话的引用：会话被删后那个 id 就是个悬空指针（本库没开
-    // `PRAGMA foreign_keys`，不会自动清）。清成 NULL 后下次到点会新建一条会话；
-    // 不清也不会崩（`schedule::resolve_session` 会看会话是否还在），但库里留着一批
-    // 悬空 id 会让「这个任务上次跑在哪」永远指向一条打不开的会话。
-    conn.execute(
-        "UPDATE scheduled_tasks SET session_id=NULL WHERE session_id=?1",
-        [id],
-    )?;
     // 已移除编排功能的两个历史表：仍按旧归属列级联删，避免旧库留下孤儿行。
     conn.execute("DELETE FROM team_tasks WHERE team_session_id=?1", [id])?;
     // 返工计数：同样以队长会话为归属。漏删的后果是「同一个 scope 名在新会话里继续吃

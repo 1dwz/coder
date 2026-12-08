@@ -90,19 +90,26 @@ impl Db {
     /// [`place_message_after_conn`]），保证展示顺序不依赖 id；忽略已被压缩取代
     /// （`superseded_by` 非空）的声明——那段历史不再进上下文，补写只会制造游离 tool 行。
     ///
-    /// 返回补写的条数。
+    /// 返回补写的每一条 **`(call_id, 新结果行 id)`**。
+    ///
+    /// 为什么不是条数：调用方（`agent::run_loop`）还要拿这两个值补发
+    /// `block_done` / `block_persisted`。少了那两条事件，前端从事件流重建的 live 块
+    /// 会**永远停在 `running`**，而库里那些调用早已有结果（2026-12 实测：一条 8 小时的
+    /// 任务里积了 16 张永远「进行中」的等待卡）。
     pub fn backfill_dangling_tool_results(
         &self,
         session_id: &str,
         reason: &str,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<Vec<(String, i64)>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let missing = scan_dangling_calls(&tx, session_id)?;
         if missing.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        let mut backfilled = 0usize;
+        // 返回 `(call_id, 新结果行 id)` 而不是条数：调用方还要拿它补发
+        // `block_done` / `block_persisted`（见 `agent::run_loop` 的注释）。
+        let mut backfilled: Vec<(String, i64)> = Vec::new();
         // 同一 assistant 声明多个缺失调用时的顺序锚：下一条鎢定刚插入的行，
         // 而非仍鎢 assistant（否则多条会挤向同一中值、次序不确定）。
         let mut order_anchor: Option<(i64, i64)> = None; // (assistant 行 id, 上次插入行 id)
@@ -125,7 +132,7 @@ impl Db {
                 },
             )?;
             order_anchor = Some((*after_id, new_id));
-            backfilled += 1;
+            backfilled.push((cid.clone(), new_id));
         }
         tx.commit()?;
         Ok(backfilled)

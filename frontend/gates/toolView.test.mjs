@@ -13,7 +13,7 @@
 // 反向对照（2026-11-15 实测）：从 `toolview/index.ts` 的 `PRESENTERS` 里删掉
 // `read_file: readFileView` → 「后端每个内置工具要么有展示器，要么有专属卡片」变红并点名。
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -53,17 +53,81 @@ function stripJs(src) {
  * 这一条本身就是「解析失配会让门禁空转」的正例：第一版只扫了一个文件，
  * 自检立刻报「只解析到 5 个」。
  */
+/**
+ * 工具定义所在的源文件清单。
+ *
+ * ## 这份清单本身曾经是漏配源（2026-12 审查 P2）
+ *
+ * 上一版只列了九个文件，而 `tools/ahk_lsp/mod.rs`（`ahk_diagnostics`）与
+ * `goal/tool.rs`（`create_goal` / `update_goal` / `get_goal`）都不在里面——
+ * 四个工具**一直缺展示器，门禁却全绿**。
+ *
+ * ## 为什么不递归扫全树
+ *
+ * 试过（改动记录在案）：全树扫会把**非工具的 `name:` 字段**一并捞进来——
+ * `prompt_render.rs` 的 `name: "skeleton"`、`system_assembly.rs` 的 `name: "append"`、
+ * `logging.rs` 的 `LOG_DIR_NAME: "logs"`、`auth.rs` 的 `COOKIE_NAME: "coder_session"`、
+ * `goal/manager.rs` 的 `TRIGGER_CREATE_TOOL: "create_goal_tool"`。
+ * 它们会被判成「缺展示器」，于是有人会给它们配展示器或往排除名单里塞名字——
+ * 判据从此被稀释。
+ *
+ * ## 所以：清单 + 一条自动守护
+ *
+ * 清单仍需人工补，但**补漏有了机械判据**：全树每个 `*_TOOL_NAME` 常量
+ * （本仓定义工具名的主流写法）都必须落在清单里，否则用例「自检」直接红并点名
+ * 缺的是哪个文件。`name: "x".into()` 形态由清单覆盖（新增时用例 ① 会红）。
+ */
 const RUST_SOURCES = [
   'crates/app/src/tools/mod.rs',
   'crates/app/src/tools/fs/mod.rs',
   'crates/app/src/tools/search.rs',
   'crates/app/src/tools/edit/mod.rs',
+  'crates/app/src/tools/ahk_lsp/mod.rs',
+  'crates/app/src/tools/mcp_reconnect.rs',
   'crates/app/src/todo.rs',
   'crates/app/src/skills.rs',
   'crates/app/src/commands.rs',
   'crates/app/src/finish.rs',
   'crates/app/src/ask.rs',
+  'crates/app/src/subagent.rs',
+  'crates/app/src/goal/tool.rs',
+  'crates/app/src/polish.rs',
 ]
+
+/** 全树扫 `pub const *_TOOL_NAME: &str = "x"`（守护清单完整性用）。 */
+function allToolNameConsts() {
+  const out = new Map()
+  for (const rel of walkRs('crates/app/src')) {
+    const src = read(rel)
+    for (const m of src.matchAll(/const\s+[A-Z_]*TOOL_NAME\s*:\s*&str\s*=\s*"([a-z_][a-z0-9_]*)"/g)) {
+      out.set(m[1], rel)
+    }
+  }
+  return out
+}
+
+const SKIP_DIRS = new Set(['target', 'node_modules', '.git', 'dist'])
+
+function walkRs(dir) {
+  const out = []
+  let entries
+  try {
+    entries = readdirSync(join(ROOT, dir), { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const e of entries) {
+    if (e.isDirectory()) {
+      if (SKIP_DIRS.has(e.name)) continue
+      out.push(...walkRs(`${dir}/${e.name}`))
+    } else if (e.name.endsWith('.rs') && !e.name.endsWith('tests.rs')) {
+      const rel = `${dir}/${e.name}`
+      if (rel.includes('/tests/')) continue
+      out.push(rel)
+    }
+  }
+  return out
+}
 
 function rustToolNames() {
   const names = new Set()
@@ -109,6 +173,17 @@ const DEDICATED = {
   ask_user_question: /(?:key|name) === 'ask_user_question'/,
 }
 
+/**
+ * 有工具定义、但结果**永不进对话流**的工具。
+ *
+ * `submit_optimized_instruction` 属于 `polish`：输入区「优化指令」发起的一次性
+ * 模型调用（`routes/polish.rs` → `polish::finish`），**不走 run、不落 `messages`**，
+ * 所以它的调用从来不经过 `ToolRow`。给它配展示器等于为一条不存在的数据形态写渲染。
+ *
+ * 这个名单**只有「数据不进流」一种准入理由**；“暂时不想写”不是。
+ */
+const NO_PRESENTER = new Set(['submit_optimized_instruction'])
+
 t('自检：两侧都解析到足量工具名（解析失配必须 FAIL，不许零次迭代全绿）', () => {
   const rust = rustToolNames()
   const ts = tsPresenterNames()
@@ -119,11 +194,32 @@ t('自检：两侧都解析到足量工具名（解析失配必须 FAIL，不许
 t('① 后端每个内置工具要么有展示器，要么有专属卡片', () => {
   const rust = rustToolNames()
   const ts = tsPresenterNames()
-  const missing = [...rust].filter((n) => !ts.has(n) && !(n in DEDICATED))
+  const missing = [...rust].filter((n) => !ts.has(n) && !(n in DEDICATED) && !NO_PRESENTER.has(n))
   assert.deepEqual(
     missing,
     [],
     `这些内置工具既没有展示器也没有专属卡片——它们会落到 generic 兜底（界面显示成一坨键值）：\n  ${missing.join('\n  ')}`,
+  )
+})
+
+/**
+ * 清单完整性：全树每个 `*_TOOL_NAME` 常量都必须被 `RUST_SOURCES` 扫到。
+ *
+ * 这就是 2026-12 那四个工具漏配的形状——清单少列一个文件，它里面的工具就
+ * **完全不在判据 ① 的迭代范围里**，于是漏配静默发生（展示器缺了、门禁全绿）。
+ *
+ * 改坏哪一处会让它红：从 `RUST_SOURCES` 里删掉 `crates/app/src/goal/tool.rs`
+ * → 本用例点名 `create_goal` / `get_goal` / `update_goal` 缺失。
+ */
+t('自检：工具定义源清单必须覆盖全树每个 `*_TOOL_NAME`（漏列文件 = 判据空转）', () => {
+  const scanned = rustToolNames()
+  const declared = allToolNameConsts()
+  assert.ok(declared.size >= 8, `全树只解析到 ${declared.size} 个 TOOL_NAME 常量——正则失配`)
+  const missing = [...declared.entries()].filter(([n]) => !scanned.has(n)).map(([n, f]) => `${n}（${f}）`)
+  assert.deepEqual(
+    missing,
+    [],
+    `这些工具名来自未列入 RUST_SOURCES 的文件——它们不会进判据 ①，漏配展示器将静默通过：\n  ${missing.join('\n  ')}`,
   )
 })
 
