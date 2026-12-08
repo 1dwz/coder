@@ -14,6 +14,17 @@ use std::path::{Path, PathBuf};
 /// 而散落的 `"edit_file"` 只会在运行时静默失配（那意味着不再镜像，撤销悄悄失效）。
 pub const TOOL_NAME: &str = "edit_file";
 
+/// 可被 `edit_file` 处理的单文件**字节**上限（2026-12 对抗审查第十七轮 P1）。
+///
+/// 为何要有这条：编辑引擎要把整份正文归一化成一份 `base`（匹配用），fuzzy 档再来一份，
+/// 加上原始字节与解码后的 `String`，一个 200MB 文件至少 4 份全量副本——而宿主是
+/// 7×24 不重启的常驻进程，一次分配失败就是 abort，**所有会话一起停**。
+///
+/// 取 5 MiB：远超正常源码文件，又能在「先读进来才发现太大」之前就拒掉。
+/// 超限时明确指向 `write_file`（整份覆盖）或分段编辑，而不是静默截断——
+/// 截断后的编辑会改到别的地方，那比拒绝糟糕得多。
+pub const MAX_EDIT_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
 pub fn def() -> ToolDef {
     ToolDef {
         name: TOOL_NAME.into(),
@@ -493,6 +504,24 @@ async fn apply_file(cwd: &Path, f: &F, opt: &Opt) -> FileOutcome {
             failed: f.edits.len(),
         };
     }
+    // **先看大小再读**（不变量：不得先全量读再检查）。`metadata` 在绝大多数平台上
+    // 不读内容，代价接近零；而「读进来才发现太大」那一步已经把内存花出去了。
+    match tokio::fs::metadata(&path).await {
+        Ok(m) if m.len() > MAX_EDIT_FILE_BYTES => {
+            return FileOutcome {
+                report: format!(
+                    "\n── {} ──\n✗ 文件 {} MiB，超过 edit_file 的上限 {} MiB（编辑要整份读入并做归一化，再大的文件会让常驻进程有内存风险）。请用 write_file 整份覆盖，或把它拆分后再改。",
+                    f.path,
+                    m.len() / 1024 / 1024,
+                    MAX_EDIT_FILE_BYTES / 1024 / 1024
+                ),
+                pending: None,
+                applied: 0,
+                failed: f.edits.len(),
+            };
+        }
+        _ => {}
+    }
     let raw = match tokio::fs::read(&path).await {
         Ok(x) => x,
         Err(e) => {
@@ -523,6 +552,8 @@ async fn apply_file(cwd: &Path, f: &F, opt: &Opt) -> FileOutcome {
     }
     let (ending, mixed, original_endings) = detect_line_endings(&raw);
     let base = norm(&d.text, Fuzzy::Off);
+    // fuzzy 归一化文本：**全循环共用一份**，只在真需要时构造（见下面的用法）。
+    let mut fuzzy_base: Option<String> = None;
     let mut replacements: Vec<(usize, usize, String, usize)> = Vec::new();
     for (i, e) in f.edits.iter().enumerate() {
         if e.old.is_empty() {
@@ -530,16 +561,26 @@ async fn apply_file(cwd: &Path, f: &F, opt: &Opt) -> FileOutcome {
             failed += 1;
             continue;
         }
-        let mut hay = base.clone();
+        // **不得再克隆一次全文**（2026-12 对抗审查第十七轮 P1）：旧实现每条 edit 都
+        // `base.clone()`，一个 200MB 文件配 3 条 edit ≈ 3 份全文常驻，分配失败就是 abort。
+        // 现在默认只**借** `base`，fuzzy 文本全循环共享一份（懒构造，只在真的需要时才建）。
         let mut needle = norm(&e.old, Fuzzy::Off);
         let mut kind = "exact";
-        let mut pos = count(&hay, &needle);
+        let mut pos = count(&base, &needle);
         if pos.is_empty() && opt.fuzzy != Fuzzy::Off {
-            hay = norm(&d.text, opt.fuzzy);
+            if fuzzy_base.is_none() {
+                fuzzy_base = Some(norm(&d.text, opt.fuzzy));
+            }
+            let hay = fuzzy_base.as_deref().unwrap_or(&base);
             needle = norm(&e.old, opt.fuzzy);
-            pos = count(&hay, &needle);
+            pos = count(hay, &needle);
             kind = "fuzzy";
         }
+        let hay = if kind == "fuzzy" {
+            fuzzy_base.as_deref().unwrap_or(&base)
+        } else {
+            &base
+        };
         if pos.is_empty() {
             let hint = similar(&d.text, &e.old)
                 .map(|(l, s)| format!("；最相似第 {l} 行: `{}`", shown(&s)))
@@ -551,7 +592,7 @@ async fn apply_file(cwd: &Path, f: &F, opt: &Opt) -> FileOutcome {
             // 为什么不直接按剥完的片段去改（试过、**实测推翻**）：那样会命中文件里
             // 另一处的中间部分——「找不到」只是烦，「改错位置」会静默损坏代码。
             // 反过来，把它作为一句提示零风险：命中的是**诊断**，不是落盘位置。
-            let sep_tip = if tab_prefix_explains(&hay, &e.old) {
+            let sep_tip = if tab_prefix_explains(hay, &e.old) {
                 "；注意：这段片段的**每一行**都以制表符开头。\
                  read_file 的输出格式是「行号<TAB>正文」，复制时容易把行号后那个制表符一起带上——\
                  请删掉每行开头多出来的那一个制表符再试"
@@ -755,6 +796,11 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
     let mut total_fail = 0;
     let mut total_apply = 0;
     let mut pending_writes: Vec<(PathBuf, Vec<u8>, usize)> = Vec::new();
+    // 写盘阶段失败的文件数。必须与「匹配阶段失败」分开计：`requireAll` 在**匹配阶段**
+    // 失败时磁盘真的一个字节都没动（可以这么说），但**写盘阶段**失败意味着前面的文件
+    // 已经落盘且无回滚（2026-12 对抗审查第十七轮 P1：旧文案在这时也说「未写入任何文件」，
+    // 与磁盘相反，用户/模型会据此重试或不再核对）。
+    let mut write_failed_files = 0usize;
     for f in &files {
         let out = apply_file(cwd, f, &opt).await;
         total_apply += out.applied;
@@ -788,6 +834,7 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
                 ));
                 total_fail += count;
                 total_apply -= count;
+                write_failed_files += 1;
             }
         }
     }
@@ -798,10 +845,21 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
             total_apply, total_fail
         )
     } else if opt.all && total_fail > 0 {
-        format!(
-            "✗ edit aborted：requireAll=true，{} 个失败，未写入任何文件",
-            total_fail
-        )
+        if write_failed_files > 0 {
+            // 磁盘处于**部分修改**状态：前面那些文件已经落盘、没有回滚。
+            // 必须如实说，否则「未写入任何文件」会让人放弃核对已改的内容。
+            format!(
+                "✗ edit partially applied：requireAll=true，但写入阶段失败（{} 个文件已落盘，{} 个未落盘）。\
+                 磁盘处于部分修改状态，请逐个核对已落盘的文件后再继续",
+                files.len().saturating_sub(write_failed_files),
+                write_failed_files
+            )
+        } else {
+            format!(
+                "✗ edit aborted：requireAll=true，{} 个失败，未写入任何文件",
+                total_fail
+            )
+        }
     } else if total_fail > 0 {
         // 分两种：**有**成功的（要提醒它们已落盘，别整批重试）与**一处都没有**的
         // （要说清磁盘零改动）。

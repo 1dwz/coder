@@ -1023,3 +1023,130 @@ async fn edit_file的occurrence零必须报错而不是变成要求唯一() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 超大文件必须**在读之前**就被拒（2026-12 对抗审查第十七轮 P1）。
+///
+/// 守的失败模式：编辑引擎要把整份正文归一化成一份 `base`（匹配用），fuzzy 档再来一份，
+/// 加上原始字节与解码后的 `String`，一个大文件至少 4 份全量副本——宿主是 7×24 不重启的
+/// 常驻进程，一次分配失败就是 abort，所有会话一起停。旧实现在 `read` 之后什么都没查。
+///
+/// 断言三条：被拒、理由点名上限并指向 write_file、文件一个字节都没变。
+///
+/// 反向对照：把 `metadata` 那段大小检查删掉 → 第 1 条断言红（会真的去读并尝试编辑）。
+#[tokio::test]
+async fn 超过上限的文件在读之前就拒绝() {
+    let d = std::env::temp_dir().join(format!("coder-edit-big-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join("big.txt");
+    // 上限 + 1 MiB：真写盘（不靠稀疏文件，避免 metadata 与 read 的读数不一致）
+    let body = "a".repeat(MAX_EDIT_FILE_BYTES as usize + 1024 * 1024);
+    std::fs::write(&path, &body).unwrap();
+    let before_len = std::fs::metadata(&path).unwrap().len();
+
+    let r = run(
+        &d,
+        &json!({"path": "big.txt", "edits": [{"oldText": "aaa", "newText": "b"}]}),
+    )
+    .await;
+
+    let out = r
+        .error
+        .clone()
+        .unwrap_or_else(|| r.output.clone().unwrap_or_default());
+    assert!(!r.ok, "超过上限必须失败，实际: {out}");
+    assert!(
+        out.contains("超过 edit_file 的上限"),
+        "拒绝理由必须点名上限（用户才知道换个办法而不是原样重试）: {out}"
+    );
+    assert!(out.contains("write_file"), "必须指出可用的替代办法: {out}");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        before_len,
+        "被拒时文件必须一个字节都没变"
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `requireAll=true` 且**写盘阶段**失败时，文案不得说「未写入任何文件」
+/// （2026-12 对抗审查第十七轮 P1）。
+///
+/// 守的失败模式：`requireAll` 只在**匹配阶段**做「有一个失败就全不写」的兜底；
+/// 一旦进入写盘循环，前面的文件已经落盘且**没有回滚机制**。旧实现在写盘失败后
+/// `total_fail > 0` 走的是同一句 `requireAll=true … 未写入任何文件`——
+/// 与磁盘状态正相反，模型据此会以为「什么都没改，重来一遍就好」，或者放弃核对
+/// 已经被改掉的那个文件。
+///
+/// 构造：两个文件，第一个可写、第二个设成只读（Windows 上 rename 覆盖只读目标失败，
+/// 子代理已实测）。断言：第一个真的被改了、第二个没变、文案说「部分修改」。
+///
+/// 反向对照：把 `if write_failed_files > 0` 那一支删掉 → 第二条断言红（文案变回
+/// 「未写入任何文件」）。
+#[tokio::test]
+async fn 写盘阶段失败时不得说成未写入任何文件() {
+    let d = std::env::temp_dir().join(format!("coder-edit-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(d.join("b.txt"), "beta\n").unwrap();
+    // 只读：Windows 上 rename 覆盖只读目标会失败
+    let mut perm = std::fs::metadata(d.join("b.txt")).unwrap().permissions();
+    perm.set_readonly(true);
+    std::fs::set_permissions(d.join("b.txt"), perm).unwrap();
+
+    let r = run(
+        &d,
+        &json!({
+            "options": {"requireAll": true},
+            "files": [
+                {"path": "a.txt", "edits": [{"oldText": "alpha", "newText": "ALPHA"}]},
+                {"path": "b.txt", "edits": [{"oldText": "beta", "newText": "BETA"}]}
+            ]
+        }),
+    )
+    .await;
+
+    let out = r
+        .error
+        .clone()
+        .unwrap_or_else(|| r.output.clone().unwrap_or_default());
+    assert!(
+        std::fs::read_to_string(d.join("a.txt"))
+            .unwrap()
+            .contains("ALPHA"),
+        "前置条件：第一个文件必须真的被写进去了（否则本用例测的不是「部分落盘」这条路径）"
+    );
+    assert!(
+        std::fs::read_to_string(d.join("b.txt"))
+            .unwrap()
+            .contains("beta"),
+        "只读文件必须保持原样"
+    );
+    assert!(
+        !out.contains("未写入任何文件"),
+        "写盘阶段失败时磁盘已部分修改，不得说成未写入任何文件: {out}"
+    );
+    assert!(
+        out.contains("部分修改"),
+        "必须如实说明磁盘处于部分修改状态: {out}"
+    );
+
+    // 还原只读，否则删不掉（`PermissionsExt` 的位操作代替 `set_readonly(false)`：
+    // clippy 的 `permissions_set_readonly_false` 明确指出后者在 Unix 上会把权限放宽成 0666）
+    let mut perm = std::fs::metadata(d.join("b.txt")).unwrap().permissions();
+    #[cfg(windows)]
+    {
+        // 临时目录要能删掉，必须还原只读位。clippy 提醒「Unix 上 set_readonly(false)
+        // 会放宽成 0666」——这里只在 Windows 分支执行，那条警告不适用。
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        perm.set_mode(0o644);
+    }
+    std::fs::set_permissions(d.join("b.txt"), perm).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
