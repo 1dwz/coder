@@ -1669,3 +1669,61 @@ async fn 收尾边界到达的补入输入仍会被注入() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 首轮消息落库后必须释放 `runs.images` 这份副本（2026-12 审查 P2）。
+///
+/// `runs.images` 存的是同一张图的**第二份完整 base64**，而它唯一的读者就是
+/// 「首轮 user 消息还没落库」那一次。不释放的话一张图永久占两份空间，且只随会话删除回收。
+///
+/// 两条断言各守一件事：
+/// 1. 跑了完整一轮之后该列是 NULL（释放了）；
+/// 2. 释放发生在 `set_run_user_message` **之后**——只用 1 断言不出顺序，
+///    所以这里同时断言 `user_message_id` 已钉住（顺序反了就会在图丢失的同时失败）。
+///
+/// 反向对照：把 `clear_run_images` 的调用删掉 → 第 1 条红。
+#[tokio::test]
+async fn 首轮消息落库后释放runs里的图片副本() {
+    let (state, dir) = test_state("run-images-release");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let img = r#"[{"mime":"image/png","data":"iVBORw0KGgo="}]"#;
+    let run = state
+        .runs
+        .create_with_images(&sid, "这张图里是什么", Some(img))
+        .unwrap();
+    assert_eq!(
+        state
+            .db
+            .get_run(&run.id)
+            .unwrap()
+            .unwrap()
+            .images
+            .as_deref(),
+        Some(img),
+        "前置条件：建 run 时图片副本在库里（首轮消息还没落库）"
+    );
+
+    spawn_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let got = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(
+        got.user_message_id.is_some(),
+        "首轮 user 消息必须已落库（释放副本的前提）"
+    );
+    assert!(
+        got.images.is_none(),
+        "首轮消息已落库，runs.images 必须被释放（同一张图的第二份永久副本）: {:?}",
+        got.images
+    );
+    // 图片本身不能丢：权威副本在消息行里
+    let hist = state.db.load_history(&sid).unwrap();
+    let user = hist
+        .iter()
+        .find(|m| m.role == "user")
+        .expect("首轮 user 行");
+    assert!(
+        user.images
+            .as_deref()
+            .is_some_and(|s| s.contains("iVBORw0KGgo=")),
+        "图片必须留在消息行里（释放的是副本，不是唯一一份）"
+    );
+}

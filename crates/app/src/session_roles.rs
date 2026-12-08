@@ -64,6 +64,35 @@ pub fn remove(db: &Db, session_id: &str) -> anyhow::Result<()> {
     crate::settings::kv::map_remove(db, crate::roles::BINDINGS_KEY, session_id)
 }
 
+/// **兜底回收**：剔掉指向已删会话的绑定，返回剔掉的条数。
+///
+/// 为何需要它（2026-12 审查 P2 实测）：删除责任在调用方，而删除路径不止一条
+/// （HTTP 删会话 / 定时任务收回空会话）。实测库里攒下了 2 条指向已删会话的
+/// `session_presets` 条目——会话已经没了，没有任何 UI 会再引用它们，永远不会回收。
+/// 与 7x24 标准里「清理不得只挂某一个入口」同一条理由。
+///
+/// `alive` 由调用方一次查好传进来（不要在这里逐个 `get_session`：会话数 × 一次查询
+/// 是 N+1，而这里每轮维护都要跑）。
+///
+/// **无孤儿时不写库**：减少与 `set` 的整份写回相互覆盖的窗口。
+pub fn prune_orphans(db: &Db, alive: &std::collections::BTreeSet<String>) -> anyhow::Result<usize> {
+    let map = load_checked(db)?;
+    let orphans: Vec<String> = map
+        .keys()
+        .filter(|k| !alive.contains(*k))
+        .cloned()
+        .collect();
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+    let mut kept = map;
+    for k in &orphans {
+        kept.remove(k);
+    }
+    crate::settings::kv::map_save(db, crate::roles::BINDINGS_KEY, &kept)?;
+    Ok(orphans.len())
+}
+
 fn bound(db: &Db, session_id: &str) -> Option<String> {
     load_checked(db).ok()?.remove(session_id)
 }

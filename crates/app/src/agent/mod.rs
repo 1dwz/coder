@@ -268,6 +268,11 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
             Ok(m) => {
                 if let Err(e) = state.db.set_run_user_message(&run_id, m.id) {
                     tracing::warn!(run = %run_id, "回填 user 消息 id 失败: {e:#}");
+                } else if let Err(e) = state.db.clear_run_images(&run_id) {
+                    // 只在消息 id 已经钉住之后才清 `runs.images`：那一列同时是「首轮消息没落成
+                    // 时重启恢复要用的源」，先清后失败就等于把图弄丢了。清不了只是多占
+                    // 一份空间（同一张图的第二份 base64 副本），不影响正确性。
+                    tracing::warn!(run = %run_id, "首轮消息已落库，但释放 runs.images 副本失败（多占一份空间）: {e:#}");
                 }
             }
             Err(e) => {

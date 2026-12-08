@@ -93,6 +93,48 @@ fn absolute(cwd: &str, p: &str) -> String {
     }
 }
 
+/// `edit_file` 的批量形态（`files[]`）→ **逐个文件的 hook 参数**。
+///
+/// # 为什么必须拆（2026-12 对抗审查 P1，发布阻断级）
+///
+/// `claude_input` 只把**顶层** `path` 译成 `file_path`，`files[]` 里的路径原样没动。
+/// 于是「只允许改工作区里的文件」这类守卫看到的是顶层那个文件、验过并放行，
+/// 而实际写的是 `files[]` 指向的另一个路径。更糟的是事后也看不出来：
+/// 工具照常返回 `ran = 1`、`errors` 空，与「守卫真的通过了」完全同形。
+///
+/// # 为什么是「一个文件一次」
+///
+/// Claude 的 `PreToolUse` 契约就是「一次调用一个 `file_path`」。把多个路径塞进一个
+/// `file_path` 会让所有按单路径写的守卫（`^路径/` 前缀匹配那类）全部失效——
+/// 那不是在适配契约，是在伪造契约。
+///
+/// 返回空 `Vec` = 不是批量形态（调用方走原来的单次路径）。
+/// 顺序与 `files[]` 一致，**顶层 `path` 不在其中**：批量形态下它只是历史兼容字段，
+/// `edit::parse` 命中 `files` 分支后它完全不参与（见 `tools/edit/mod.rs`）。
+///
+/// 每个元素都带上自己的 `edits`：hook 要能看见「改的是这个文件的哪些内容」。
+pub fn edit_batch_targets(args: &serde_json::Value) -> Vec<serde_json::Value> {
+    let Some(files) = args.get("files").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
+        let Some(path) = f.get("path").and_then(|v| v.as_str()) else {
+            // 坏形状（缺 `path`）：**不能默默跳过**——跳过一个文件就是给守卫留一个盲区。
+            // 用一个不可能匹配的路径把结论交给 hook / 校验侧（工具自己会先报参数错）。
+            out.push(serde_json::json!({ "path": "" }));
+            continue;
+        };
+        let mut one = serde_json::Map::new();
+        one.insert("path".into(), serde_json::Value::String(path.to_string()));
+        if let Some(edits) = f.get("edits") {
+            one.insert("edits".into(), edits.clone());
+        }
+        out.push(serde_json::Value::Object(one));
+    }
+    out
+}
+
 /// 本仓工具参数 → claude 形状的 `tool_input`。
 ///
 /// 未列入的工具**原样透传**：模型给什么，hook 就看见什么，多一层翻译只会多一处漂移。
@@ -306,5 +348,54 @@ mod tests {
         let raw = serde_json::json!({ "status": "done" });
         assert_eq!(claude_input("finish_task", &raw, cwd), raw);
         assert_eq!(from_claude_input("finish_task", &raw), raw);
+    }
+
+    /// `edit_file` 的批量形态（`files[]`）必须**逐文件**给出 hook 参数
+    /// （2026-12 对抗审查 P1，发布阻断级）。
+    ///
+    /// 现状（改之前的形状）：`claude_input` 只把**顶层** `path` 译成 `file_path`，
+    /// `files[]` 里的路径原样没动。于是「只允许改工作区里的文件」这类守卫看到的是
+    /// 顶层那个文件、验过并放行，而实际写的是 `files[]` 指向的另一个路径；
+    /// 事后 `ran=1`、`errors` 空，与「守卫真的通过了」完全同形。
+    ///
+    /// 三条断言：
+    /// 1. 每个文件各一条（不是把多个路径塞进一个 `file_path`——那会让所有按单路径写的
+    ///    前缀匹配守卫全部失效）；
+    /// 2. 每条带自己的 `edits`（hook 要能看见「改的是这个文件的哪些内容」）；
+    /// 3. 顶层 `path` **不在其中**（批量形态下它完全不参与，`edit::parse` 命中 `files` 分支就 return）。
+    ///
+    /// 反向对照：把 `edit_batch_targets` 改成 `return Vec::new()` → 第 1、2 条红
+    /// （调用方退回「只按顶层 path 过 hook」）。
+    #[test]
+    fn 批量编辑的每个文件都要单独过hook() {
+        let args = serde_json::json!({
+            "path": "D:/ws/ok.txt",
+            "files": [
+                {"path": "D:/ws/a.rs", "edits": [{"oldText": "a", "newText": "b"}]},
+                {"path": "C:/Windows/Temp/x.conf", "edits": [{"oldText": "c", "newText": "d"}]}
+            ]
+        });
+        let targets = edit_batch_targets(&args);
+        assert_eq!(
+            targets.len(),
+            2,
+            "一个文件一条 hook 调用，实际: {targets:?}"
+        );
+        assert_eq!(targets[0]["path"], "D:/ws/a.rs");
+        assert_eq!(targets[1]["path"], "C:/Windows/Temp/x.conf");
+        assert_eq!(
+            targets[1]["edits"][0]["newText"], "d",
+            "每条必须带自己的编辑内容，否则 hook 看不见改了什么"
+        );
+        assert!(
+            targets.iter().all(|t| t.get("path").is_some()),
+            "不得把顶层 path 传进去——批量形态下它不参与执行"
+        );
+
+        // 非批量形态：返回空，调用方走原来的单次路径
+        assert!(
+            edit_batch_targets(&serde_json::json!({"path": "a.txt"})).is_empty(),
+            "单文件形态不该被拆"
+        );
     }
 }

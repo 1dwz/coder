@@ -77,3 +77,49 @@ fn 锁定看user消息且清理只删本会话() {
         "别的会话绑定不得被删"
     );
 }
+
+/// 兜底回收：指向已删会话的绑定必须被剔掉，有效条目必须保留。
+///
+/// 为何需要它（2026-12 实测）：删除责任在调用方，而删除路径不止一条——
+/// HTTP 删会话会清，`schedule::drop_fresh_session`（定时任务收回空会话）不会。
+/// 实测因此攒下 2 条指向已删会话的 `session_presets` 条目，永远不回收：
+/// 会话已经没了，没有任何 UI 会再引用它们。
+///
+/// 两条断言各守一件事：
+/// 1. 孤儿被剔（只剔孤儿，不动别的会话）；
+/// 2. 没有孤儿时不写库（`Ok(0)` 且原值原样）——减少与 `set` 整份写回相互覆盖的窗口。
+///
+/// 反向对照：把 `prune_orphans` 的过滤条件改成 `alive.contains(*k)` → 第 1 条红
+/// （有效条目被剔掉）；去掉 early-return → 第 2 条仍绿，但每次维护都会无谓地写一次整份 map。
+#[test]
+fn 兜底回收只剔掉指向已删会话的绑定() {
+    let (db, _guard, _data) = fresh("sroles-prune");
+    let s1 = db.create_session("D:/ws").unwrap();
+    let s2 = db.create_session("D:/ws").unwrap();
+    set(&db, &s1.id, Some("worker")).unwrap();
+    set(&db, &s2.id, Some("orchestrator")).unwrap();
+
+    // s2 被删（模拟另一条删除路径没清绑定）
+    db.delete_session(&s2.id).unwrap();
+    let alive = db.all_session_ids().unwrap();
+
+    assert_eq!(prune_orphans(&db, &alive).unwrap(), 1, "只剔一条孤儿");
+    let map = crate::settings::kv::map_load(&db, crate::roles::BINDINGS_KEY).unwrap();
+    assert_eq!(
+        map.get(&s1.id).map(String::as_str),
+        Some("worker"),
+        "有效条目必须保留"
+    );
+    assert!(
+        !map.contains_key(&s2.id),
+        "指向已删会话的绑定必须被剔掉，实际仍在: {map:?}"
+    );
+
+    // 幂等：再跑一次没有可剔的
+    let alive2 = db.all_session_ids().unwrap();
+    assert_eq!(
+        prune_orphans(&db, &alive2).unwrap(),
+        0,
+        "没有孤儿时不再写库"
+    );
+}

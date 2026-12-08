@@ -190,45 +190,84 @@ pub(super) async fn execute_tool_round(
         // - `additionalContext` → 拼进本次工具结果，模型下一轮就能看到。
         let mut hook_notes: Vec<String> = Vec::new();
         if !hooks.is_empty() {
-            let decision = hooks
-                .pre_tool_use(
-                    session_id,
-                    sink.run_id(),
-                    crate::hooks::ToolCall {
-                        canonical: &canonical_name,
-                        raw_name: &tool_name,
-                        call_id: &call.id,
-                        args: &args,
-                    },
-                )
-                .await;
-            if let Some(text) = decision.context_text() {
-                hook_notes.push(text);
+            // `edit_file` 的批量形态（`files[]`）**逐文件**过 `PreToolUse`（2026-12 对抗审查 P1）。
+            //
+            // 为何必须拆：`claude_input` 只把**顶层** `path` 译成 `file_path`，而 `files[]`
+            // 里的路径原样没动。于是「只允许改工作区里的文件」这类守卫会验顶层那个文件、
+            // 验过并放行，而实际写的是另一个路径——`ran=1`、`errors` 空，与「守卫真的
+            // 通过了」完全同形，事后也看不出来。
+            //
+            // 语义：一个文件一次 hook 调用（Claude 的契约就是一次一个 `file_path`）；
+            // 批量编辑是「要么全成、要么全不成」，所以任一个 deny 即整批拒绝。
+
+            let batch = if canonical_name == "edit_file" {
+                crate::hooks::matcher::edit_batch_targets(&args)
+            } else {
+                Vec::new()
+            };
+            // `None` = 用原 `args`（非批量形态）。
+            let targets: Vec<Option<serde_json::Value>> = if batch.is_empty() {
+                vec![None]
+            } else {
+                batch.into_iter().map(Some).collect()
+            };
+            let mut blocked: Option<String> = None;
+            for target in &targets {
+                let hook_args = target.as_ref().unwrap_or(&args);
+                let decision = hooks
+                    .pre_tool_use(
+                        session_id,
+                        sink.run_id(),
+                        crate::hooks::ToolCall {
+                            canonical: &canonical_name,
+                            raw_name: &tool_name,
+                            call_id: &call.id,
+                            args: hook_args,
+                        },
+                    )
+                    .await;
+                if let Some(text) = decision.context_text() {
+                    hook_notes.push(text);
+                }
+                for msg in &decision.system_messages {
+                    tracing::info!(run = %sink.run_id(), "hook 提示: {msg}");
+                }
+                if decision.blocked {
+                    blocked = Some(decision.reason);
+                    break;
+                }
+                if let Some(updated) = decision.updated_input {
+                    if targets.len() == 1 {
+                        tracing::info!(
+                            run = %sink.run_id(),
+                            tool = %tool_name,
+                            "PreToolUse hook 改写了参数（执行用新参数，卡片仍显示模型的原始请求）"
+                        );
+                        args = updated;
+                        prepared_args[i] = args.clone();
+                    } else {
+                        // 批量形态下 hook 改写的是**单个文件**的参数，而此时 `args` 里是整批：
+                        // 合并回去会让一部分文件用改写值、另一部分用原值，而那种混合状态
+                        // 没有任何人会去校对。所以忽略并留痕，不把它当成成功。
+                        tracing::warn!(
+                            run = %sink.run_id(),
+                            tool = %tool_name,
+                            "批量 edit_file 下 hook 改写了参数，已忽略（无法合并回整批；如需改写请逐文件调用）"
+                        );
+                    }
+                }
             }
-            for msg in &decision.system_messages {
-                tracing::info!(run = %sink.run_id(), "hook 提示: {msg}");
-            }
-            if decision.blocked {
+            if let Some(reason) = blocked {
                 tracing::info!(
                     run = %sink.run_id(),
                     tool = %tool_name,
-                    "PreToolUse hook 拒绝执行: {}",
-                    decision.reason
+                    "PreToolUse hook 拒绝执行: {reason}"
                 );
                 results[i] = Some(serde_json::json!({
                     "ok": false,
-                    "error": format!("hook 拒绝执行 {canonical_name}：{}", decision.reason),
+                    "error": format!("hook 拒绝执行 {canonical_name}：{reason}"),
                 }));
                 continue;
-            }
-            if let Some(updated) = decision.updated_input {
-                tracing::info!(
-                    run = %sink.run_id(),
-                    tool = %tool_name,
-                    "PreToolUse hook 改写了参数（执行用新参数，卡片仍显示模型的原始请求）"
-                );
-                args = updated;
-                prepared_args[i] = args.clone();
             }
         }
         // 内置工具名容错匹配（模型常仿照命名幻觉出 use-skill 等），

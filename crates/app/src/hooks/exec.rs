@@ -34,6 +34,13 @@ pub struct RunOutput {
     pub timed_out: bool,
     /// 进程没能起来（命令不存在、cwd 不存在…）。**不是**「hook 说不行」。
     pub start_error: Option<String>,
+    /// stdout **被采集上限截断**了（输出超过 `MAX_OUTPUT_BYTES`）。
+    ///
+    /// 为什么要这个字段（2026-12 对抗审查 P2）：读侧是 `take(MAX)`，读满即当 EOF，
+    /// 于是「先打一大段日志、最后才写 deny JSON」的 hook 会得到一个**没有结论**的输出，
+    /// 而调用方把「没有结论」当放行——一个守卫因此可以被打日志这个动作本身解除。
+    /// 截断就意味着**结论不可判定**，而『不可判定』在安全侧的唯一正确处置是拒绝。
+    pub stdout_truncated: bool,
     pub duration_ms: u64,
 }
 
@@ -110,6 +117,7 @@ pub async fn run(
                 stderr: String::new(),
                 timed_out: false,
                 start_error: Some(format!("启动失败（shell={}）: {e}", sh.program.display())),
+                stdout_truncated: false,
                 duration_ms: started.elapsed().as_millis() as u64,
             };
         }
@@ -124,6 +132,7 @@ pub async fn run(
             stderr: String::new(),
             timed_out: false,
             start_error: Some("子进程管道未建立（内部不变量被破坏）".into()),
+            stdout_truncated: false,
             duration_ms: started.elapsed().as_millis() as u64,
         };
     };
@@ -136,16 +145,23 @@ pub async fn run(
         }
     });
     // 读取按字节上限截断（`take` 到上限即 EOF）：防止一条失控的 hook 把内存吃光。
+    //
+    // **多读 1 字节用来判截断**：恰好读满上限与「还有更多但被截了」是两件事，
+    // 而后者会让 hook 的结论丢失（它可能写在最后）。只靠 `len == MAX` 判断会把
+    // 「恰好 64 KiB」误判成截断，所以读 `MAX + 1`，超出即说明真的被截了。
     let read_out = tokio::spawn(async move {
         let mut buf = Vec::new();
-        let mut limited = (&mut so).take(MAX_OUTPUT_BYTES as u64);
+        let mut limited = (&mut so).take(MAX_OUTPUT_BYTES as u64 + 1);
         let _ = limited.read_to_end(&mut buf).await;
-        buf
+        let truncated = buf.len() > MAX_OUTPUT_BYTES;
+        buf.truncate(MAX_OUTPUT_BYTES);
+        (buf, truncated)
     });
     let read_err = tokio::spawn(async move {
         let mut buf = Vec::new();
-        let mut limited = (&mut se).take(MAX_OUTPUT_BYTES as u64);
+        let mut limited = (&mut se).take(MAX_OUTPUT_BYTES as u64 + 1);
         let _ = limited.read_to_end(&mut buf).await;
+        buf.truncate(MAX_OUTPUT_BYTES);
         buf
     });
 
@@ -167,8 +183,9 @@ pub async fn run(
             None
         }
     };
-    let so_bytes = drain(read_out).await;
+    let so_bytes = drain_pair(read_out).await;
     let se_bytes = drain(read_err).await;
+    let (stdout_bytes, stdout_truncated) = so_bytes;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), write).await;
 
     RunOutput {
@@ -177,10 +194,11 @@ pub async fn run(
         } else {
             status.and_then(|s| s.code())
         },
-        stdout: crate::tools::exec::decode(&so_bytes, sh.is_powershell).into_owned(),
+        stdout: crate::tools::exec::decode(&stdout_bytes, sh.is_powershell).into_owned(),
         stderr: crate::tools::exec::decode(&se_bytes, sh.is_powershell).into_owned(),
         timed_out,
         start_error: None,
+        stdout_truncated,
         duration_ms: started.elapsed().as_millis() as u64,
     }
 }
@@ -237,6 +255,17 @@ async fn drain(task: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
     match tokio::time::timeout(std::time::Duration::from_secs(2), task).await {
         Ok(Ok(buf)) => buf,
         _ => Vec::new(),
+    }
+}
+
+/// 同 [`drain`]，但带「是否被截断」那一位。
+///
+/// 超时（读线程没在 2 秒内收完）当作**未截断**：那时输出本来就不完整，
+/// 再把它算成「截断→拒绝」会让一个挂住的 hook 永远拦下所有调用，而原因指向错误。
+async fn drain_pair(task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), task).await {
+        Ok(Ok(v)) => v,
+        _ => (Vec::new(), false),
     }
 }
 

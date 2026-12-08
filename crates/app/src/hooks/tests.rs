@@ -40,7 +40,16 @@ fn out(stdout: &str, stderr: &str, exit: Option<i32>) -> exec::RunOutput {
         stderr: stderr.into(),
         timed_out: false,
         start_error: None,
+        stdout_truncated: false,
         duration_ms: 1,
+    }
+}
+
+/// 同 [`out`]，但标记 stdout 被采集上限截断。
+fn out_truncated(stdout: &str) -> exec::RunOutput {
+    exec::RunOutput {
+        stdout_truncated: true,
+        ..out(stdout, "", Some(0))
     }
 }
 
@@ -524,4 +533,35 @@ async fn 插件hook能拿到真实插件根与数据目录() {
         "CLAUDE_PLUGIN_DATA 环境变量必须指向数据目录: {:?}",
         out.stdout
     );
+}
+
+/// **stdout 被截断 = 结论不可判定 → 按拒绝处理**（2026-12 对抗审查 P2）。
+///
+/// 读侧是 `take(MAX)`，读满即当 EOF：一个「先打一大段日志、最后才写 deny JSON」的 hook
+/// 得到一个没有结论的输出，而旧代码把「没有结论」当放行——守卫可以被打日志这个动作解除，
+/// 且事后完全看不出来（工具照常执行、`errors` 空）。
+///
+/// 三条断言：
+/// 1. 截断即拒绝（fail-closed）；
+/// 2. 理由点名「超过 N KiB」并给出修法（否则用户只会看到一条莫名其妙的拒绝）；
+/// 3. 未截断时同一条输出**不**被拒（否则任何 hook 都会拦下一切）。
+///
+/// 反向对照：把 `if run.stdout_truncated && !out.blocked` 整段删掉 → 第 1 条红。
+#[test]
+fn 输出被截断时按拒绝处理() {
+    let s = set();
+    let mut o = Outcome::default();
+    // 截断 + 空 stdout：结论本来就在被截掉的那一截里
+    s.fold("PreToolUse", &handler("a"), out_truncated(""), &mut o);
+    assert!(o.blocked, "截断必须 fail-closed，而不是当放行");
+    assert!(
+        o.reason.contains("输出超过") && o.reason.contains("KiB"),
+        "理由必须点名原因与修法，实际: {}",
+        o.reason
+    );
+
+    // 未截断的同款输出不得被拒
+    let mut ok = Outcome::default();
+    s.fold("PreToolUse", &handler("a"), out("", "", Some(0)), &mut ok);
+    assert!(!ok.blocked, "未截断时必须按原结论走（这里没有 deny）");
 }

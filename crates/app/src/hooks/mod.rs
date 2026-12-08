@@ -651,6 +651,26 @@ impl HookSet {
             }
         }
         let parsed = parse_stdout(&run.stdout);
+        // **输出被截断 = 结论不可判定 → 按拒绝处理**（2026-12 对抗审查 P2）。
+        //
+        // 读侧是 `take(MAX)`，读满即当 EOF。于是「先打一大段日志、最后才写 deny JSON」的
+        // hook 得到一个**没有结论**的输出，而旧代码把「没有结论」当放行——一个守卫因此
+        // 可以被打日志这个动作本身解除，且事后完全看不出来（工具照常执行、`errors` 空）。
+        //
+        // 代价说清楚：一个只是爱打印的 hook（调试日志、进度条）会开始拦下所有工具调用。
+        // 这是有意的选择：「该拦的没拦」是静默的，没人会去校对；而「多拦一次」会立刻
+        // 撞上一条点名原因的错误文案，改脚本（少打印 / 改往 stderr 输出）即可。
+        //
+        // 不在这里 `continue`：本段在一个借 `&mut out` 的循环体里，`continue` 会让后面的
+        // 「结论覆盖」不再执行，而 `if !out.blocked` 已经是同一道保护。
+        if run.stdout_truncated && !out.blocked {
+            out.blocked = true;
+            out.reason = format!(
+                "hook 输出超过 {} KiB，结论不可判定，按拒绝处理（{where_}）：请让 hook 少打印 stdout，或改往 stderr 输出",
+                exec::MAX_OUTPUT_BYTES / 1024
+            );
+            tracing::warn!(event, reason = %out.reason, "hook 输出被截断，按拒绝处理");
+        }
         // 追加上下文：JSON 的 `hookSpecificOutput.additionalContext` 与纯文本 stdout
         // （只有 `UserPromptSubmit` / `Stop` 两种事件的纯文本才有「上下文」语义）。
         if let Some(ctx) = parsed.context {

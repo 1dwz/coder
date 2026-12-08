@@ -416,6 +416,40 @@ async fn maintenance_round(state: &SharedState) -> Result<(), String> {
     if healed > 0 {
         tracing::info!(count = healed, "周期维护：子代理结论自愈完成");
     }
+    // **会话级设置残留兜底回收**（2026-12 审查 P2 实测）：`session_models` /
+    // `session_roles` 是 settings 里的两张 map，`Db::delete_session` 不碰它们——
+    // 删除责任在调用方，而调用方不止一处（HTTP 删会话、定时任务收回空会话）。
+    // 实测漏过一处：库里攒下了指向已删会话的 `session_presets` 条目，永远不回收。
+    // 与上面的队列兜底推进同一条理由：清理不能只挂某一个入口。
+    match state.db.all_session_ids() {
+        Ok(alive) => {
+            for (label, r) in [
+                (
+                    "会话级模型",
+                    crate::session_models::prune_orphans(&state.db, &alive),
+                ),
+                (
+                    "会话级角色",
+                    crate::session_roles::prune_orphans(&state.db, &alive),
+                ),
+            ] {
+                match r {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        count = n,
+                        kind = label,
+                        "周期维护：回收指向已删会话的设置残留"
+                    ),
+                    Err(e) => tracing::warn!(
+                        kind = label,
+                        "周期维护：{}残留回收失败（下轮重试）: {e:#}",
+                        label
+                    ),
+                }
+            }
+        }
+        Err(e) => tracing::warn!("周期维护：读取会话 id 集合失败，本轮不回收设置残留: {e:#}"),
+    }
     // 会话队列的**兜底推进**：`promote_queued_run` 的调用点都是「某条特定终态路径」，
     // 新增一条就漏（实测「取消一个还没注册内存 entry 的 pending run」之后，该会话的
     // 队列永久停住：界面照旧显示「排队中」、重启也不自愈）。这里按**库里事实**判：

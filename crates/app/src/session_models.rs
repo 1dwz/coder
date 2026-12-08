@@ -73,5 +73,30 @@ pub fn remove(db: &Db, session_id: &str) -> anyhow::Result<()> {
     crate::settings::kv::map_remove(db, KEY, session_id)
 }
 
+/// **兜底回收**：剔掉指向已删会话的模型选择，返回剔掉的条数。
+///
+/// 与 [`crate::session_roles::prune_orphans`] 同一理由与同一形态：删除责任在调用方，
+/// 而删除路径不止一条，漏一处就是一批永不回收的条目（实测在 `session_presets`
+/// 那一张上真的漏了）。
+///
+/// **无孤儿时不写库**：减少与 [`set`] 的整份写回相互覆盖的窗口。
+pub fn prune_orphans(db: &Db, alive: &std::collections::BTreeSet<String>) -> anyhow::Result<usize> {
+    let map = load_checked(db)?;
+    let orphans: Vec<String> = map
+        .keys()
+        .filter(|k| !alive.contains(*k))
+        .cloned()
+        .collect();
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+    let mut kept = map;
+    for k in &orphans {
+        kept.remove(k);
+    }
+    save(db, &kept)?;
+    Ok(orphans.len())
+}
+
 #[cfg(test)]
 mod tests;

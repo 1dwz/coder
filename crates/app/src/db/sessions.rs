@@ -341,6 +341,22 @@ impl Db {
         })
     }
 
+    /// 全部会话 id（只取 id，不碰其余列）。
+    ///
+    /// 唯一消费者是维护轮的**会话级设置残留兜底**：`session_models` / `session_roles`
+    /// 存在 settings 里的两张 map，删除责任在调用方，而删除路径不止一条（HTTP 删会话、
+    /// 定时任务收回空会话、将来可能还有）。实测就漏过一处：库里攒下了指向已删会话的
+    /// `session_presets` 条目，永远不回收。
+    ///
+    /// 用一次 `SELECT id` 而不是逐个 `get_session`：会话数 × 一次查询是 N+1，而这里
+    /// 每轮维护都要跑一次。
+    pub fn all_session_ids(&self) -> anyhow::Result<std::collections::BTreeSet<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT id FROM sessions")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn get_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&format!(

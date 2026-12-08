@@ -559,6 +559,22 @@ impl Db {
 
     /// 原子「检查活跃 run + 创建新 run」（单事务），并发提交时最多一个成功。
     ///
+    /// 首轮 user 消息落库后，清掉 `runs.images`。
+    ///
+    /// 为何必须清（2026-12 审查 P2）：这一列存的是同一张图的**第二份完整副本**
+    /// （base64），而它唯一的读者就是「首轮 user 消息还没落库」那一次（`agent::run_dispatch`）。
+    /// 不清的话一份图会永久占两份空间，且只随会话删除回收。
+    ///
+    /// **只能在 `set_run_user_message` 成功之后调**：那一列同时是「首轮消息没落成时
+    /// 重启恢复要用的源」。先清后失败就等于把图弄丢了。
+    ///
+    /// 清不了只是多占一份空间，不影响正确性——调用方只 warn。
+    pub fn clear_run_images(&self, run_id: &str) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        conn.execute("UPDATE runs SET images=NULL WHERE id=?1", [run_id])?;
+        Ok(())
+    }
+
     /// 语义与 [`crate::runs::RunManager::create_with_images`] 的应用层检查一致，但把
     /// check-then-insert 收进同一事务，消除两个并发 `/api/chat` 双双通过检查、
     /// 为同一会话创建两个 pending run 的竞态。部分唯一索引 `idx_runs_one_active`

@@ -269,6 +269,18 @@ fn drop_fresh_session(state: &SharedState, session_id: &str, created: bool) {
     }
     match state.db.delete_session(session_id) {
         Ok(()) => {
+            // **会话级设置残留跟着走**（2026-12 审查 P2 的实测根因）：
+            // `Db::delete_session` 只删库行，而 `session_presets` / 会话级模型选择存在
+            // `settings` 表里（两张 map），清理责任在调用方。以前只有 HTTP 删会话那条路
+            // 清过，而本函数是第二条删除路径——实测库里攒下了指向已删会话的条目
+            // （`session_presets` 里 2 条孤儿）。
+            // 不管的话它们永远不回收：会话已经没了，没有任何 UI 会再引用它们。
+            if let Err(e) = crate::session_models::remove(&state.db, session_id) {
+                tracing::warn!(session = %session_id, "收回空会话后，会话级模型残留剔除失败: {e:#}");
+            }
+            if let Err(e) = crate::session_roles::remove(&state.db, session_id) {
+                tracing::warn!(session = %session_id, "收回空会话后，会话级角色残留剔除失败: {e:#}");
+            }
             tracing::info!(session = %session_id, "定时任务未跑起来，已收回刚建出的空会话")
         }
         Err(e) => tracing::warn!(
