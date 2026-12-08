@@ -9,6 +9,8 @@
 // 新目录若整份都是测试，加在这里（并写明为什么它只能当测试夹具）：
 // - `routes/tests/`：路由用例（含夹具 crate 构造）。
 // - `db/tests/`：数据层用例（夹具大量使用临时目录清理与 `let _ =`）。
+// - `subagent/tests/`：队友用例（2026-12 从单文件按关心点分片而来；夹具同样用 `let _ =`
+//   清理临时目录，且跨模块调用 `tool_assembly` / `agent`，那两条边不是生产依赖）。
 
 import path from 'node:path'
 
@@ -20,8 +22,10 @@ import path from 'node:path'
 export function isTestFile(rel) {
   return (
     /(^|\/)(tests\.rs|test_support\.rs|[^/]*_tests\.rs)$/.test(rel) ||
+    // `subagent/tests/`：队友用例（分片按关心点切，夹具用 `let _ =` 清理临时目录）。
     rel.startsWith('routes/tests/') ||
-    rel.startsWith('db/tests/')
+    rel.startsWith('db/tests/') ||
+    rel.startsWith('subagent/tests/')
   )
 }
 

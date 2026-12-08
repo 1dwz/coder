@@ -26,6 +26,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { runCases } from './testRunner.mjs'
+import { isTestFile } from './testFiles.mjs'
 
 const SRC_DIR = path.join(
   new URL('../../crates/app/src/', import.meta.url).pathname.replace(/^\//, ''),
@@ -108,8 +109,16 @@ function walk(dir, out = []) {
   return out
 }
 
-const IS_TEST_FILE = (rel) =>
-  /(^|\/)(tests\.rs|test_support\.rs|[^/]*_tests\.rs)$/.test(rel) || rel.startsWith('routes/tests/')
+/**
+ * 判据**只许有一份**：与 `dbWriteDiscipline` 共用 [`isTestFile`]。
+ *
+ * 2026-12 实测的漂移形态：本文件曾自己写一份正则，只列 `routes/tests/`；于是
+ * `subagent/tests/`（从单文件按关心点分片出来的目录）被当成生产代码扫进来，测试里
+ * 那句 `crate::tool_assembly::drop_ask_def_for_subagent(..)` 造出一条假边
+ * `subagent -> tool_assembly`，与既有边一起把 `[tool_assembly, subagent, agent]`
+ * 连成环——而生产代码一行都没动过。共用一份实现之后，新增测试目录只改那一处。
+ */
+const IS_TEST_FILE = isTestFile
 
 /** 顶层模块依赖图：`Map<模块, Set<模块>>`。 */
 function buildGraph() {
@@ -196,6 +205,15 @@ t('自检：扫到足量模块与依赖边（剥注释/切分逻辑失配会让�
   let edges = 0
   for (const deps of adj.values()) edges += deps.size
   assert.ok(edges >= 100, `只扫到 ${edges} 条依赖边——剥注释或切分逻辑可能失配`)
+})
+
+t('自检：测试目录不得被当成生产代码扫进来（判据与 testFiles.mjs 同一份）', () => {
+  // 反向对照：把 `IS_TEST_FILE` 换回本文件原来那份只列 `routes/tests/` 的正则，
+  // 下面第三条必须红——而当时它在源码里对应的假边真的把三个模块连成了环。
+  for (const rel of ['subagent/tests/gates.rs', 'db/tests/mod.rs', 'routes/tests/bgtask.rs']) {
+    assert.equal(IS_TEST_FILE(rel), true, `${rel} 必须被认成测试（否则测试里的跨模块调用会造出假边）`)
+  }
+  assert.equal(IS_TEST_FILE('subagent.rs'), false, '生产文件不得被排除（否则判据对着空集通过）')
 })
 
 t('顶层模块图无环（强连通分量必须全部是最小单位）', () => {
