@@ -49,18 +49,27 @@ export function RowList({
   sessionId,
   ckpt,
   liveCalls,
+  runActive,
 }: {
   rows: ThreadRow[]
   sessionId: string
   /**
    * 此刻 live 层**还在等结果**的 call id 集合（“调用已发出、结果还没到”）。
    *
-   * 缺省（空集）= 没有任何调用在进行中：历史里没结果的行一律是**已被中断**的。
+   * 缺省（空集）= live 层没有 info：历史里没结果的行**不一定是**被中断的。
    * 为何要它：`messages` 表里只有「结果行存在与否」，没有状态列——
-   * 「没有结果」既可能是“此刻在跑”，也可能是“跑了一半就没了”；
-   * 两者只能靠**当前 run 又是否在等这个 call** 分开（见 `RowView` 的 `noResult`）。
+   * 「没有结果」既可能是“此刻在跑”，也可能是“跑了一半就没了”。
    */
   liveCalls?: ReadonlySet<string>
+  /**
+   * 本会话此刻还有活跃 run。
+   *
+   * 为何与 `liveCalls` 并存（2026-12 审查 P3）：活跃 run 超过 `ACTIVE_RUN_EVENT_CAP`
+   * 后服务端会裁掉旧的 `block_start`/`block_done`（有界性要求），于是重连重放拿不到
+   * 那些块 → `liveCalls` 里没有它们 → 一个**真正在跑**的调用在历史里被标成「已中断」。
+   * 多一个信号不靠猜：「还有 run 在跑」时，无结果的行宁可显示「进行中」。
+   */
+  runActive?: boolean
   /**
    * 检查点卡的渲染覆盖（可选）。
    *
@@ -78,6 +87,7 @@ export function RowList({
             items={g.items.filter(isToolRow)}
             sessionId={sessionId}
             liveCalls={liveCalls}
+            runActive={runActive}
           />
         ) : (
           <RowView
@@ -86,6 +96,7 @@ export function RowList({
             sessionId={sessionId}
             ckpt={ckpt}
             liveCalls={liveCalls}
+            runActive={runActive}
           />
         ),
       )}
@@ -126,13 +137,16 @@ export function RowView({
   sessionId,
   ckpt,
   liveCalls,
+  runActive,
 }: {
   row: ThreadRow
   sessionId: string
   /** 检查点卡的渲染覆盖（见 `RowList`）。 */
   ckpt?: (row: CheckpointRow) => ReactNode
-  /** 此刻仍在等结果的 call id（见 `RowList`）；缺省 = 没有调用在进行中。 */
+  /** 此刻仍在等结果的 call id（见 `RowList`）。 */
   liveCalls?: ReadonlySet<string>
+  /** 本会话此刻还有活跃 run（见 `RowList`）。 */
+  runActive?: boolean
 }) {
   const rewindAndSend = useRewindAndSend(sessionId)
   // 编辑态只属于用户消息；其它 kind 用不到，但 hooks 不能条件调用，所以放在顶层。
@@ -302,7 +316,15 @@ export function RowView({
       // 显示「进行中」（刷新多少次都一样，因为库里的形态就是“只有调用、没有结果”）；
       // 把「没有结果」一律当已中断，则在刚发出、结果还没落库的那一瞬误报——
       // 所以判据取 live 层**此刻真的在等**的集合。它随 SSE 到货/结束自动纠正。
-      noResult={row.result === undefined && !(liveCalls?.has(row.callId) ?? false)}
+      noResult={
+        row.result === undefined &&
+        !(liveCalls?.has(row.callId) ?? false) &&
+        // 还有 run 在跑时**不报已中断**（2026-12 审查 P3）：活跃 run 超过事件窗口后，
+        // 服务端会裁掉旧的 `block_start`/`block_done`（有界性要求），重连重放拿不到
+        // 那些块 → `liveCalls` 里没有它 → 一个真正在跑的调用会被标成「已中断」。
+        // 多这个信号不靠猜：它来自服务端（`sessions[].active_run`）。
+        !runActive
+      }
       // 历史路径不传 `elapsedMs`：`messages` 表没有耗时列，`Row` 上也就没有这个字段。
       callId={row.callId}
       // 历史路径**不传 runId**（已结束的 run 里的提问无法再作答，后端注册表
@@ -368,16 +390,21 @@ function AssistantText({
  * 已经结束**——没有结果行的那条是被中断的，把它当「还在跑」正好让它不进折叠组
  * （不确定的东西不折）。
  */
-function probeOfRow(r: ThreadToolRow, liveCalls?: ReadonlySet<string>): ToolProbe {
+function probeOfRow(
+  r: ThreadToolRow,
+  liveCalls?: ReadonlySet<string>,
+  runActive?: boolean,
+): ToolProbe {
   // **「没有结果」不等于「正在跑」**：历史里没有结果行的调用是被中断的（`messages` 表
-  // 没有状态列），只有 `liveCalls` 说它此刻真的还在等，才算 running。
+  // 没有状态列），只有 `liveCalls` 说它此刻真的还在等——**或者本会话还有 run 在跑**
+  // （事件裁剪后 `liveCalls` 可能漏掉它）——才算 running。
   // 不分这两件事时，一段几天前被中断的只读调用在组头上永久写着「进行中」——
   // 刷新多少次都一样（2026-12 审查 P2）。判据与 `RowView` 的 `noResult` 同源。
   return {
     view: r.view,
     args: r.args,
     result: r.result,
-    running: r.result === undefined && (liveCalls?.has(r.callId) ?? false),
+    running: r.result === undefined && ((liveCalls?.has(r.callId) ?? false) || !!runActive),
   }
 }
 
@@ -391,10 +418,13 @@ function HistoryTools({
   items,
   sessionId,
   liveCalls,
+  runActive,
 }: {
   items: ThreadToolRow[]
   sessionId: string
   liveCalls?: ReadonlySet<string>
+  /** 本会话此刻还有活跃 run（见 `RowList`）。 */
+  runActive?: boolean
 }) {
   return (
     <div className="f-thread__tools">
@@ -404,13 +434,13 @@ function HistoryTools({
             key={`ro-${part.items[0]!.key}`}
             items={part.items}
             keyOf={(r) => r.key}
-            probe={(r) => probeOfRow(r, liveCalls)}
-            renderItem={(r) => <RowView row={r} sessionId={sessionId} liveCalls={liveCalls} />}
+            probe={(r) => probeOfRow(r, liveCalls, runActive)}
+            renderItem={(r) => <RowView row={r} sessionId={sessionId} liveCalls={liveCalls} runActive={runActive} />}
           />
         ) : (
           <Fragment key={`rest-${part.items[0]!.key}`}>
             {part.items.map((r) => (
-              <RowView key={r.key} row={r} sessionId={sessionId} liveCalls={liveCalls} />
+              <RowView key={r.key} row={r} sessionId={sessionId} liveCalls={liveCalls} runActive={runActive} />
             ))}
           </Fragment>
         ),
@@ -418,3 +448,4 @@ function HistoryTools({
     </div>
   )
 }
+

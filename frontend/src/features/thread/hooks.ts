@@ -5,7 +5,7 @@ import { useLive } from '@/state/live'
 import { useNotice } from '@/state/notify'
 import { useGoalActions, useRunActions } from '@/state/actions'
 import { queryKeys, useSessions } from '@/state/query'
-import { useFinalize, useSend } from '@/live/finalize'
+import { useFinalize, useSend, answerLanded } from '@/live/finalize'
 import { isGoalCommand } from '@/features/goal/goalModel'
 
 /**
@@ -108,10 +108,24 @@ export function useLiveStream(sessionId: string | null) {
       // 正确分工：**run 结束时一律交给 `live/finalize.ts` 的 landed 门槛**（权威数据到位
       // 才摘副本）；这里只管「切会话 / 卸载」—— 那种情况下 owner 已经不是本 key 了。
       if (st.owner !== key) return
-      // 仍属于本 key 但已终态 = 同会话内的 run 结束 → 留给 finalize。
+      // 仍属于本 key：两种情形混在这一支里，**判据不能只看 status**。
+      //
+      // ① 已终态（`done` / `cancelled` / `error`）= 同会话内的 run 正常结束 → 留给 finalize。
       const status = st.live?.status
       if (status === 'done' || status === 'cancelled' || status === 'error') return
-      end()
+      //
+      // ② 剩下的是「`activeRunId` 变 null 但终态事件还没到」——这是**正常次序**：
+      // 服务端先发 `Done`、后写终态，而收尾时 `invalidateQueries(sessions)` 几乎必然
+      // 先于 `/messages` 重拉落地（`agent/mod.rs` 的两行顺序）。
+      //
+      // 旧实现在这里无条件 `end()`，于「那一轮正文还没落库」时销毁的是**唯一副本**，
+      // 而 `finalize` 的 landed 门槛根本没机会跑（`useFinalize` 在
+      // `activeRunId === null` 时第一行就 return，2026-12 审查 P2）。
+      //
+      // 所以用**与 finalize 同源的那条判据**（`answerLanded`）：正文已经进了库才清
+      // （那份正文由历史行承载，live 只多余）；没进库就留着。
+      // 切会话走上面的 return；live 只有一份，不会堆积。
+      if (st.live && answerLanded(st.live)) end()
     }
   }, [sessionId, activeRunId, subscribe, end, qc])
 
@@ -192,7 +206,9 @@ export function useComposerActions(sessionId: string | null) {
 }
 
 /**
- * 「当前会话的活跃 run id」——**唯一判据**。
+ * 「当前会话的活跃 run id」——**唯一判据**（导出供 `Thread` 的「这条无结果的工具调用
+ * 是不是真的还在跑」使用；那边若另写一份 `sessions.find(...).active_run`，就是同一判据
+ * 的第二份实现）。
  *
  * `useLiveStream`（决定订阅谁）与 `useComposerActions`（决定按钮语义）都必须用它。
  * 早先两处各写了一份一模一样的 `sessions.find(...).active_run` 推导，这是本仓
@@ -202,7 +218,7 @@ export function useComposerActions(sessionId: string | null) {
  * `pending` 也算活跃：后端交接时先建 run（pending）再开跑，只认 `running`
  * 会让这段窗口里按钮短暂显示成「发送」。
  */
-function useActiveRunId(sessionId: string | null): { activeRunId: string | null } {
+export function useActiveRunId(sessionId: string | null): { activeRunId: string | null } {
   const { data: sessions } = useSessions()
   const activeRunId = useMemo(() => {
     if (!sessionId || !sessions) return null

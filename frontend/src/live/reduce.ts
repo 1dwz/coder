@@ -248,6 +248,21 @@ function reduceCore(state: LiveState, ev: ChatEvent | TerminalEvent, ctx: Ctx): 
       for (let i = state.blocks.length - 1; i >= 0; i--) {
         const b = state.blocks[i]!
         if (b.kind === 'text') {
+          /**
+           * **已落库的块不再覆盖**（2026-12 审查 P3，已用探针复现）。
+           *
+           * 截断续写（`carry`）那一轮：被截断的 `r1:text` 与续写的 `r2:text` 会被后端拼成
+           * 一行落库并**两个块 id 一起声明**（`block_persisted: [r2:text, r1:text]`），
+           * 而 `Done.text` 同样带着拼接后的全文。旧实现在这里无条件覆盖最后一个正文块：
+           * `r2` 变成全文、`r1` 仍是前半段——屏幕读作 **"AAB"**，直到那次 `/messages` 重拉落地。
+           * 窗口一次 GET 往返，若恰好落在重拉失败路径上就是 7s+。
+           *
+           * 有 `persisted` 声明时 I1 要防的「DOM 比 DB 少一截」并不成立：那份正文由历史行
+           * 承载，live 副本马上要被 `pendingLive` 摘掉，**不需要也不应该再覆盖**。
+           */
+          if (state.persisted[b.id] !== undefined) {
+            return { ...state, status: 'done', retry: null }
+          }
           return {
             ...state,
             status: 'done',

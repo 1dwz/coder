@@ -410,3 +410,45 @@ describe('notice 事件（Qoder ui.addItem info 行）', () => {
     expect(replay.blocks).toHaveLength(2)
   })
 })
+
+/**
+ * 截断续写（carry）的正文**不得在 `done` 覆盖时重复一遍**（2026-12 审查 P3）。
+ *
+ * 后端那一轮的真实形状：被 max_tokens 截断的正文块 `r1:text` 只在 live 里（那一轮不落库），
+ * 续写轮产出 `r2:text`；收尾时 `run_loop` 把 `carry + text` 拼成 "AB" 落成**一行**，
+ * 并**两个块 id 一起声明**（`block_persisted: [r2:text, r1:text]`），`Done.text` 也带着 "AB"。
+ *
+ * 旧实现在 `done` 分支无条件把最后一个正文块覆盖成权威全文：`r2` 变 "AB"、`r1` 仍是 "A"，
+ * 屏幕读作 **"AAB"**，直到那次 `/messages` 重拉落地（若落在重拉失败路径上就是 7s+）。
+ *
+ * 判据：有 `persisted` 声明时不再覆盖——那份正文由历史行承载，live 副本马上要被摘掉。
+ *
+ * 反向对照：把 `done` 分支里 `state.persisted[b.id] !== undefined` 那一条删掉 → 本条红。
+ */
+describe('done 覆盖（I1）不得与已落库的块重复', () => {
+  it('两个正文块都被声明为同一行时，屏幕读作 AB 而不是 AAB', () => {
+    const s = feed([
+      { type: 'block_start', block_id: 'r1:text', block_type: 'text', status: 'running', data: {} },
+      { type: 'block_delta', block_id: 'r1:text', data: { text: 'A' } },
+      { type: 'block_done', block_id: 'r1:text', block_type: 'text', status: 'done', data: { content: 'A' } },
+      { type: 'block_start', block_id: 'r2:text', block_type: 'text', status: 'running', data: {} },
+      { type: 'block_delta', block_id: 'r2:text', data: { text: 'B' } },
+      { type: 'block_done', block_id: 'r2:text', block_type: 'text', status: 'done', data: { content: 'B' } },
+      { type: 'block_persisted', message_id: 900, block_ids: ['r2:text', 'r1:text'] },
+      { type: 'done', text: 'AB' },
+    ])
+    const text = s.blocks.filter((b) => b.kind === 'text').map((b) => (b.kind === 'text' ? b.text : ''))
+    expect(text.join('')).not.toBe('AAB')
+    expect(text).toEqual(['A', 'B'])
+  })
+
+  it('没有 persisted 声明时仍要覆盖（终态正文落库失败，live 是唯一副本）', () => {
+    const s = feed([
+      { type: 'block_start', block_id: 'r2:text', block_type: 'text', status: 'running', data: {} },
+      { type: 'block_delta', block_id: 'r2:text', data: { text: '半' } },
+      { type: 'done', text: '半截被权威全文补齐' },
+    ])
+    const b = s.blocks.find((x) => x.kind === 'text')
+    expect(b && b.kind === 'text' ? b.text : '').toBe('半截被权威全文补齐')
+  })
+})

@@ -85,3 +85,56 @@ describe('Thread 不重复订阅事件流', () => {
     expect(src).toContain('runActions.retry')
   })
 })
+
+/**
+ * 回归：**一次 `/messages` 重拉失败不得把整段对话抹掉**（2026-12 审查 P2，已用探针实测）。
+ *
+ * react-query 在重拉失败时把 query 置成 `status:'error'`，但**保留上一份 data**
+ * （重试预算 1+2+4s ≈ 7s；长会话里下一次成功可能要等一整个工具轮）。旧判据是裸的
+ * `<if (error)>`，于是那 7 秒里 `rows` 与正在流的 live 一起从 DOM 消失——
+ * 连 `live/finalize` 特意为「终态正文未落库时不能摘 live」建的 landed 门槛也随之失效。
+ *
+ * 两条断言各守一件事：
+ * - 有 data 时照常渲染历史（一行 user 消息就是证据）；
+ * - 同时出一条 warn 条说明读数已过期——**不许默默不提示**（用户会以为那就是最新状态）。
+ *
+ * 反向对照：把 `if (error && data === undefined)` 改回 `if (error)` → 第一条红。
+ */
+describe('Thread：重拉失败时保留上一份好快照', () => {
+  function renderWithError() {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    qc.setQueryData(queryKeys.messages('s1'), {
+      messages: [
+        {
+          id: 1,
+          session_id: 's1',
+          role: 'user',
+          content: '这一行必须还在',
+          created_at: '2026-12-08T00:00:00Z',
+        },
+      ],
+      pending_inputs: [],
+    })
+    // 让 query 处于「有 data + error」这一组合（react-query 的真实失败形态）
+    qc.getQueryCache()
+      .find({ queryKey: queryKeys.messages('s1') })
+      ?.setState({ ...qc.getQueryState(queryKeys.messages('s1'))!, status: 'error', error: new Error('HTTP 500 服务重启中') })
+    return render(
+      <QueryClientProvider client={qc}>
+        <Thread sessionId="s1" />
+      </QueryClientProvider>,
+    )
+  }
+
+  it('error 但仍有上一份 data → 历史照常渲染', () => {
+    useLive.setState({ owner: null, live: null, dropped: 0, reconnects: 0, streamError: null })
+    renderWithError()
+    expect(screen.getByText('这一行必须还在')).toBeTruthy()
+  })
+
+  it('同时出一条 warn 条，说明这份读数已过期', () => {
+    useLive.setState({ owner: null, live: null, dropped: 0, reconnects: 0, streamError: null })
+    renderWithError()
+    expect(screen.getByText(/上一次成功读取的那份/)).toBeTruthy()
+  })
+})

@@ -43,11 +43,11 @@ function pills(container: HTMLElement): string[] {
 }
 
 /** `RowView` 里有 `useRewindAndSend`，绕不开 query client。 */
-function renderRows(rows: ReturnType<typeof cut>, liveCalls?: ReadonlySet<string>) {
+function renderRows(rows: ReturnType<typeof cut>, liveCalls?: ReadonlySet<string>, runActive?: boolean) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
     <QueryClientProvider client={qc}>
-      <RowList rows={rows} sessionId="s1" liveCalls={liveCalls} />
+      <RowList rows={rows} sessionId="s1" liveCalls={liveCalls} runActive={runActive} />
     </QueryClientProvider>,
   )
 }
@@ -80,5 +80,23 @@ describe('历史里被中断的工具调用', () => {
     ])
     const { container } = renderRows(rows)
     expect(pills(container)).toEqual(['ok'])
+  })
+
+
+  /**
+   * 事件裁剪后 `liveCalls` 会漏掉真正在跑的调用（2026-12 审查 P3）。
+   *
+   * 活跃 run 超过 `ACTIVE_RUN_EVENT_CAP` 后，服务端为内存/磁盘有界会裁掉旧的
+   * `block_start`/`block_done`；重连重放于是拿不到那个块，`liveCalls` 里就没有它。
+   * 旧判据只有 `liveCalls` 一个信号 → 一个**正在跑**的调用被标成「已中断」。
+   *
+   * 判据改成「还有 run 在跑也不报已中断」（`runActive` 来自服务端 `sessions[].active_run`）。
+   *
+   * 反向对照：把 `RowView` 的 `noResult` 里 `!runActive` 那一项删掉 → 本条红。
+   */
+  it('还有 run 在跑、但 live 层没这个 call（事件被裁）→ 不判已中断', () => {
+    const rows = cut([assistantWithCall('call-D')])
+    const { container } = renderRows(rows, new Set(), true)
+    expect(pills(container)).toEqual(['进行中'])
   })
 })

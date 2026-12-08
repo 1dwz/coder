@@ -19,6 +19,7 @@ import { CheckpointCard, type EarlierState } from '@/features/thread/CheckpointC
 import { pendingBlocksWith, indexHistory, pendingCallIds } from '@/features/thread/pendingLive'
 import { insertedDomId, checkpointDomId, checkpointBanner } from '@/features/thread/insertedLanding'
 import { useInsertedLanding } from '@/features/thread/useInsertedLanding'
+import { useActiveRunId } from '@/features/thread/hooks'
 import { useCheckpointLanding } from '@/features/thread/useCheckpointLanding'
 import { useStickToBottom } from '@/features/thread/useStickToBottom'
 
@@ -51,6 +52,9 @@ export function Thread({ sessionId }: { sessionId: string }) {
    * 这里唯一用到的是「重试这一轮」——那是发一个 HTTP 动作，不需要订阅。
    */
   const liveRunId = useLive((s) => s.live?.runId ?? null)
+  // 「本会话此刻还有活跃 run」的唯一判据（`hooks.ts`，不要在别处另写一份推导）：
+  // 它参与「这条无结果的工具调用该显示进行中还是已中断」。
+  const { activeRunId } = useActiveRunId(sessionId)
   const runActions = useRunActions()
   /**
    * 「加载更早的消息」：默认只读**压缩点之后**，更早的原文按需取回。
@@ -406,7 +410,20 @@ export function Thread({ sessionId }: { sessionId: string }) {
    */
 
   if (isLoading) return <div className="f-thread__loading">读取会话…</div>
-  if (error) {
+  /**
+   * 全屏错误**只在完全没拿到过数据时**用。
+   *
+   * 2026-12 审查 P2（已用探针实测）：以前判据只是 `if (error)`，而 react-query
+   * 在重拉失败时把 query 置成 `error` 却**保留上一份 data**（重试预算
+   * 1+2+4s ≈ 7s，长会话里下一次成功可能要等一整个工具轮）。
+   * 于是一次 /messages 时的瞬时失败就把整段对话连同正在流的正文一起隐藏，
+   * 连 `live/finalize` 特意为「终态正文未落库时不能摘 live」建的 landed 门槛
+   * 也随之失效（那段正文是唯一副本，而屏幕上什么也没有）。
+   *
+   * 有 data 时照常渲染（历史 + live），另出一条 warn 条说明读数已过期。
+   * 会话真不存在（404）时 data 仍为空——那才该进全屏分支。
+   */
+  if (error && data === undefined) {
     return (
       <Bar tone="err" role="alert" action={<Button size="sm" onClick={() => void qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })}>重试</Button>}>
         {describeError(error)}
@@ -416,6 +433,28 @@ export function Thread({ sessionId }: { sessionId: string }) {
 
   return (
     <div className="f-thread" data-pinned={String(pinned)}>
+      {/**
+       * 读数已过期但手上还有上一份好快照：照常渲染，只出一条 warn 条。
+       *
+       * 不能默默不提示：用户会以为那就是最新状态；也不能全屏——那会把正文藏掉
+       * （判据与理由见上方全屏分支的注释）。
+       */}
+      {error ? (
+        <Bar
+          tone="warn"
+          role="status"
+          action={
+            <Button
+              size="sm"
+              onClick={() => void qc.invalidateQueries({ queryKey: queryKeys.messages(sessionId) })}
+            >
+              重试
+            </Button>
+          }
+        >
+          会话读数刷新失败，下面显示的是上一次成功读取的那份：{describeError(error)}
+        </Bar>
+      ) : null}
       <div
         className="f-thread__scroll"
         ref={stick.scrollRef}
@@ -453,6 +492,10 @@ export function Thread({ sessionId }: { sessionId: string }) {
           // 只有 live 知道（库里的形态只有「有没有结果行」）。不在里面的就是
           // 已被中断的——历史里显示「进行中」还是「已中断」，区别就在这里。
           liveCalls={pendingCalls}
+          // 还有 run 在跑时，「没有结果」不判「已中断」：活跃 run 超过事件窗口后服务端会
+          // 裁掉旧的 `block_start`/`block_done`（有界性要求），那时 `pendingCalls` 会
+          // 漏掉真正在跑的调用（2026-12 审查 P3）。判据来自服务端，不靠猜。
+          runActive={activeRunId !== null}
         />
         {/*
           **`pending_inputs` 不在这里渲染**（2026-10-27 设计决定）。
