@@ -48,7 +48,6 @@ impl Db {
             created_at: ts.clone(),
             updated_at: ts,
             parent_session_id: Some(parent_id.to_string()),
-            // 已删除的团队编排标记：不得复用（见模块文档）。
         })
     }
 

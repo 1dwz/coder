@@ -336,6 +336,68 @@ fn 孤儿行回收单轮有界() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **父会话已不存在时，子会话连同消息一起被维护轮回收**；父会话仍在的子会话不受影响。
+///
+/// 守的真缺陷（2026-12 实测）：旧版本/异常路径留下的子会话父行已删、自己还在，
+/// 它们不进侧栏也没有入口，库只涨不缩。
+///
+/// 反向对照：去掉 `prune_orphan_sessions_on` 里的 `NOT EXISTS` 条件（无差别删所有子会话）
+/// → 「父会话仍在的子会话必须保留」那条红。
+#[test]
+fn 孤儿子会话随维护轮回收() {
+    let (db, dir) = crate::test_support::db("orphan-subagent-sweep");
+    let p = db.create_session(r"D:\tmp\orphan-parent").unwrap();
+    let child = db
+        .create_subagent_session(&p.id, r"D:\tmp\orphan-parent", "孤儿")
+        .unwrap();
+    db.insert_message(
+        &child.id,
+        NewMessage {
+            role: "user",
+            content: Some("子会话里的消息"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // 模拟旧版本/异常路径：只删父行（正常 `delete_session` 会级联子会话）。
+    db.lock()
+        .unwrap()
+        .execute("DELETE FROM sessions WHERE id=?1", [&p.id])
+        .unwrap();
+
+    // 对照组：父会话仍在的子会话不得被误删。
+    let p2 = db.create_session(r"D:\tmp\live-parent").unwrap();
+    let keep = db
+        .create_subagent_session(&p2.id, r"D:\tmp\live-parent", "正常")
+        .unwrap();
+
+    let conn = db.lock().unwrap();
+    assert_eq!(
+        crate::db::prune_orphan_sessions_on(&conn, 50).unwrap(),
+        1,
+        "只回收父会话已不存在的那一条"
+    );
+    let left: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1",
+            [&child.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0, "子会话的消息必须一并回收");
+    drop(conn);
+
+    assert!(
+        db.get_session(&child.id).unwrap().is_none(),
+        "孤儿子会话应被删"
+    );
+    assert!(
+        db.get_session(&keep.id).unwrap().is_some(),
+        "父会话仍在的子会话必须保留"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **写待办清单到已删会话不得留下孤儿行**（删会话与执行器停下的那个窗口）。
 ///
 /// 本仓**未开** `PRAGMA foreign_keys`，这类写既不报错也不会被回收，而 `session_todos`

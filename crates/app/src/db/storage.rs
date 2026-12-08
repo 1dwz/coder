@@ -132,6 +132,13 @@ pub(in crate::db) fn prune_stale_run_events(conn: &Connection) -> anyhow::Result
 /// 上千条，五轮维护也就清完了，却不会出现「一轮扫全表」卡住心跳。
 pub(in crate::db) const ORPHAN_SWEEP_LIMIT: usize = 200;
 
+/// 单轮最多回收多少条**孤儿子会话**（父会话已不存在）。
+///
+/// 子会话本应随父会话一起删（`Db::delete_session` 一层级联）；这份兜底只覆盖
+/// 「旧版本 / 异常路径已经留下的孤儿」与「父会话删除时并发插进来的子会话」。
+/// 它们不进侧栏、没有入口，留着只会让库只涨不缩。
+pub(in crate::db) const ORPHAN_SESSION_SWEEP_LIMIT: usize = 50;
+
 /// 孤儿行回收：**run 已不存在的事件**与**会话已不存在的消息**。
 ///
 /// # 为什么会有孤儿（实测 2026-12-04）
@@ -168,6 +175,32 @@ pub(in crate::db) fn prune_orphan_rows_on(
         [limit as i64],
     )?;
     Ok((events, messages))
+}
+
+/// 回收**父会话已不存在**的子会话（连同它们的消息 / run / 事件）。
+///
+/// 判据只看 `sessions.parent_session_id` 与父行是否存在；单轮有界（按 id 升序），
+/// 一次大批残留靠多轮扫完。删除复用 [`super::schema::delete_session_rows`]，
+/// 不另写一份级联清单。
+pub(in crate::db) fn prune_orphan_sessions_on(
+    conn: &Connection,
+    limit: usize,
+) -> anyhow::Result<usize> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT c.id FROM sessions c
+              WHERE c.parent_session_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = c.parent_session_id)
+              ORDER BY c.id
+              LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| r.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for id in &ids {
+        super::schema::delete_session_rows(conn, id)?;
+    }
+    Ok(ids.len())
 }
 
 /// 活跃 run 允许保留的**流式帧**（`block_delta`）条数上限。

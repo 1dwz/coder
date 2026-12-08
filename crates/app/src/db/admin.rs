@@ -308,6 +308,16 @@ impl Db {
                     failed.push("孤儿行回收");
                 }
             }
+            // 孤儿子会话：父会话已不存在（旧版本遗留或删除时并发插入）。它们不进侧栏、
+            // 没有入口，必须随维护轮回收，否则库只涨不缩。单轮上限 `ORPHAN_SESSION_SWEEP_LIMIT`。
+            match prune_orphan_sessions_on(&conn, ORPHAN_SESSION_SWEEP_LIMIT) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "维护：回收父会话已不存在的子会话"),
+                Err(e) => {
+                    tracing::warn!("周期维护：孤儿子会话回收失败（下轮重试）: {e:#}");
+                    failed.push("孤儿子会话回收");
+                }
+            }
             // 回收超出保留上限的**工具图片**（单张全屏截图 base64 约 4.98 MB，且历史重建会
             // 逐条重新发给模型）。写入侧每会话已即时收敛，这里兜住异常残留（写入侧收敛失败、
             // 或进程在收敛前被杀）。
