@@ -222,7 +222,15 @@ function Invoke-CpuLimited {
         Where-Object { $_.CommandType -eq 'Application' } |
         Select-Object -First 1
     if (-not $cmd) {
-        # 没有真 exe（比如真的只是个 .cmd）：用 cmd.exe /c 包一层，行为等价。
+        # `Get-Command npm` 只回 npm.ps1（ExternalScript），**不会枚举同目录的 npm.cmd**；
+        # 经 cmd 包一层 npm.ps1 后，Start-Process 的重定向 stdio 会让它卡住（实测 tsc
+        # 十分钟不产出）。先显式找 `<名>.cmd` 这个 Application 形态。
+        $cmd = Get-Command "$FilePath.cmd" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandType -eq 'Application' } |
+            Select-Object -First 1
+    }
+    if (-not $cmd) {
+        # 没有真 exe（比如真的只是个 .ps1）：用 cmd.exe /c 包一层，行为等价。
         $cmd = Get-Command $FilePath -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $cmd) { throw "找不到可执行文件: $FilePath" }
         $resolved = $env:ComSpec

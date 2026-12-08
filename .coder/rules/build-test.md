@@ -58,6 +58,10 @@ globs: *.ps1,dist/**,tools/**
 `cpu-guard.ps1` 是限流的**唯一实现**，`build.ps1` 与 `gates.ps1` 都 dot-source 它；所有原生命令
 一律经 `Invoke-CpuLimited`，**不要自己 `& cargo`**。`$env:CODER_CPU_PERCENT=100` 可临时放开。
 
+- **`Get-Command npm` 只回 `npm.ps1`，不枚举同目录 `npm.cmd`**：`Invoke-CpuLimited` 必须显式
+  找 `<名>.cmd` 的 Application 形态再启动。经 `cmd /c` 包 `npm.ps1` 时，`Start-Process` 的重定向
+  stdio 会让它卡住（实测 `npm run typecheck` 十分钟零产出，而直接跑同一命令秒过）。
+
 - `release` 开 `incremental` 后改一行重建约 43s。`incremental` 与 `codegen-units` **不可拆**；
   别去掉 `lto = "thin"`。
 - **任何写 `.git/` 的操作之后下一次构建都是全量**——不要为省时间去掉 build.rs 对 `.git` 的监听。
