@@ -54,6 +54,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Com",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
+    # Job Object：后台任务结束/被取消时把整棵进程树一起带走（见 tools/exec/job.rs）。
+    # `taskkill /T` 要求父进程还活着才能遍历子进程树；shell 先退出时它就只能看着孤儿。
+    "Win32_System_JobObjects",
+    "Win32_Security",
     # 枚举进程（按可执行文件名找桌面壳）：`CreateToolhelp32Snapshot` 住在这里
     "Win32_System_Diagnostics_ToolHelp",
 ] }

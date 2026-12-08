@@ -724,3 +724,10 @@ pub async fn run_command(
 mod ansi_e2e_tests;
 #[cfg(test)]
 mod tests;
+
+/// Windows：把后台任务的整棵进程树挂进一个「关句柄即全杀」的 Job。
+///
+/// 为什么不在 `exec/mod.rs` 里直接写：这块逻辑有自己的不变量（限制先于 assign、
+/// 守卫必须活到任务终态、失败只降级不阻塞），塞进 1000 行的执行核心里就没人能一眼看懂。
+#[cfg(windows)]
+pub mod job;

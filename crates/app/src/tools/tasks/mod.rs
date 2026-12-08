@@ -241,6 +241,19 @@ pub enum Delivery {
     Inject,
 }
 
+/// 整棵进程树的守卫：**`Drop` 即杀全组**。
+///
+/// Windows 用 Job Object（`tools/exec/job`），因为 `taskkill /T` 要求父进程还活着
+/// ——shell 先退出时它只能看着孤儿（实测：`cmd /c start /b ping -n 45 …` 结束后
+/// `ping` 仍在跑，而任务记录一小时后就被驱逐，那个进程从此无人管）。
+///
+/// Unix 用 `process_group` + `kill -9 -<pid>`，已在 `kill_tree` 里覆盖同一语义，
+/// 因此这里退化成零大小类型，恒为 `None`。
+#[cfg(windows)]
+pub type TreeGuard = crate::tools::exec::job::JobGuard;
+#[cfg(not(windows))]
+pub type TreeGuard = ();
+
 pub struct TaskInner {
     pub status: String, // running / completed / failed / killed / timed_out
     pub exit_code: Option<i32>,
@@ -260,6 +273,8 @@ pub struct TaskInner {
     /// 生产实测的反例：`wait_task` 在飞时注入照样发生，同一份输出在库里占了两行
     /// （tool 结果 + `kind=background_task` 消息，相隔 0.2ms）。
     pub waiters: usize,
+    /// 进程树守卫：任务终态时必须置 `None`（`Drop` 触发整组终止）。
+    pub tree: Option<TreeGuard>,
 }
 
 impl TaskInner {
@@ -397,6 +412,11 @@ impl TaskManager {
             inner.status = status.into();
             inner.exit_code = exit_code;
             inner.ended_at = Some(now_ms());
+            // **终态即放掉进程树守卫**：`Drop` 会关 Job 句柄，内核随即终止该 Job 里
+            // 还活着的一切——包括 shell 先退出后留下的孙进程（那正是 `taskkill /T`
+            // 做不到的一半）。放在**置终态的同一临界区**：既不早（任务还在跑）也不晚
+            // （否则孙进程会跟着在终态里活到注册表驱逐）。
+            inner.tree = None;
             let (stdout_tail, out_trunc, _, _) = inner.stdout.lines_view("tail", FINISH_TAIL_LINES);
             let (stderr_tail, err_trunc, _, _) = inner.stderr.lines_view("tail", FINISH_TAIL_LINES);
             let snapshot = TaskFinish {
@@ -743,6 +763,7 @@ impl TaskManager {
                 stderr: OutBuf::default(),
                 delivery: None,
                 waiters: 0,
+                tree: None,
             }),
             done: tokio::sync::watch::channel(false).0,
         });
@@ -803,6 +824,12 @@ impl TaskManager {
             let mut inner = lock_ok(&task.inner);
             inner.pid = child.id();
             inner.started_at = Some(now_ms());
+            // **必须紧接 spawn**：进程一进 Job 就归它管，而这里之前的任何一步
+            // （写 stdin、建看门狗）都可能慢，慢的那段里孙进程已经起来了却不在 Job 里。
+            #[cfg(windows)]
+            {
+                inner.tree = crate::tools::exec::job::assign(&child);
+            }
         }
 
         if let Some(input) = input {
@@ -886,9 +913,8 @@ impl TaskManager {
                 "failed"
             };
             if tm_w.finish(&task_w, finish_status, code).is_some() {
+                // 兜底（Unix 与 Job 建不起来的 Windows）：按 pid 试一次。
                 if let Some(pid) = lock_ok(&task_w.inner).pid {
-                    // 失败不告警：进程已退出时 taskkill / kill 都会返回失败，
-                    // 那是本路径的**正常**读数，不是故障。
                     exec::kill_tree(pid);
                 }
             }

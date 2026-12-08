@@ -347,6 +347,7 @@ fn seeded_running_task(
             stderr: OutBuf::default(),
             delivery: None,
             waiters: 0,
+            tree: None,
         }),
         done: tokio::sync::watch::channel(false).0,
     });
@@ -910,6 +911,7 @@ fn task_inner_duration_三分支() {
         stderr: OutBuf::default(),
         delivery: None,
         waiters: 0,
+        tree: None,
     };
     assert_eq!(inner.duration(), None, "缺起始时间应返回 None");
     inner.started_at = Some(1000);
