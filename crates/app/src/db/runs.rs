@@ -252,21 +252,38 @@ impl Db {
     }
 
     /// 更新任务状态（running/phase 等，不改终态列）。
-    pub fn update_run_status(&self, id: &str, status: &str) -> anyhow::Result<()> {
-        self.lock()?.execute(
-            "UPDATE runs SET status=?2, updated_at=?3 WHERE id=?1",
+    /// 把 run 置为 `status`；返回 **是否真的改了**（0 行 = 它已是终态或被别人改走了）。
+    ///
+    /// **状态谓词不可省**（2026-12 对抗审查第十八轮 P2）：旧写法是
+    /// `UPDATE runs SET status=?2 WHERE id=?1`——没有谓词，于是「取消」与「启动」的竞态
+    /// 能让一条已 `cancelled` 的 run 被改回 `running` 并真的跑下去；而它「用户点过停止」
+    /// 的唯一痕迹（`cancel_requested:` 键）已被那条终态事务一并删除，内存里也没有信号
+    /// （取消时若 entry 还没注册，`request_cancel` 走的是纯落库分支）。结果是
+    /// **用户点了停止，任务照跑，日志一个字都没有**。
+    ///
+    /// 允许覆盖的三档：`pending`（正常启动）、`running`（重启恢复重标）、
+    /// `interrupted`（恢复路径转回运行）。`done` / `error` / `cancelled` 一律改不动。
+    pub fn update_run_status(&self, id: &str, status: &str) -> anyhow::Result<bool> {
+        let n = self.lock()?.execute(
+            "UPDATE runs SET status=?2, updated_at=?3 WHERE id=?1 \
+             AND status IN (\x27pending\x27,\x27running\x27,\x27interrupted\x27)",
             rusqlite::params![id, status, crate::clock::now_rfc3339()],
         )?;
-        Ok(())
+        Ok(n > 0)
     }
 
     /// 更新任务阶段（thinking/tool，侧栏与恢复用）。
-    pub fn update_run_phase(&self, id: &str, phase: &str) -> anyhow::Result<()> {
-        self.lock()?.execute(
-            "UPDATE runs SET phase=?2, updated_at=?3 WHERE id=?1",
+    /// 更新阶段；**只对仍在跑的 run 生效**（终态之后不得再说 thinking/tool）。
+    ///
+    /// 同 [`Db::update_run_status`]：没有状态谓词时，一条已收尾的 run 仍会被
+    /// `RunSink::emit` 在送达路径上改成 `phase=\x27thinking\x27`，界面上就出现
+    /// 「任务已结束但还显示在思考」。返回是否真的改了。
+    pub fn update_run_phase(&self, id: &str, phase: &str) -> anyhow::Result<bool> {
+        let n = self.lock()?.execute(
+            "UPDATE runs SET phase=?2, updated_at=?3 WHERE id=?1 AND status=\x27running\x27",
             rusqlite::params![id, phase, crate::clock::now_rfc3339()],
         )?;
-        Ok(())
+        Ok(n > 0)
     }
 
     /// 回填 user 消息 id（恢复时幂等：有值则跳过插入）。

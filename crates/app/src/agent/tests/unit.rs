@@ -352,7 +352,8 @@ async fn spawn_run_正常路径由finalize负责() {
 /// `generate_for_session` 在 `base_url` 为空时直接返回 None，测不出来）。
 #[test]
 fn 宿主提示语不参与标题生成() {
-    let src = include_str!("../mod.rs");
+    // 判据住在 `agent/dispatch.rs`（2026-12-08 从 mod.rs 切出，那个文件已到行数上限）。
+    let src = include_str!("../dispatch.rs");
     let pos = src
         .find("first_round_is_host_prompt")
         .expect("找不到标题生成前的宿主提示语判据（改名后本判据失联）");

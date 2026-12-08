@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { answerLanded } from '@/live/finalize'
+import { answerLanded, isSubagentSession } from '@/live/finalize'
 import { initLive } from '@/live/reduce'
 import type { LiveState } from '@/live/reduce'
 
@@ -49,5 +49,37 @@ describe('answerLanded：正文是否已进库', () => {
       persisted: { b1: 10 },
     }
     expect(answerLanded(live)).toBe(false)
+  })
+})
+
+/**
+ * 子代理会话完成时不惊动用户（2026-12-08 用户实测反馈「子代理完成一次响一次」）。
+ *
+ * 守的失败模式：子代理是为**别的会话**干活的，它们跑完的结果由父会话自己消化。
+ * 一次任务派 3 个子代理就响 3 次、弹 3 次通知，听起来像「自己的活干完了三次」。
+ *
+ * 判据只认服务端字段 `parent_session_id`（与侧栏、运行块同一口径），前端不猜。
+ * 未找到该会话（刚创建、列表还没回来）按顶层处理——宁可多响一次，也不能因为缓存缺失
+ * 让用户错过真正的完成。
+ *
+ * 反向对照：把 `isSubagentSession` 改成 `return false` → 第 2 条断言红。
+ */
+describe('isSubagentSession：子代理不响提示音', () => {
+  const rows = [
+    { id: 'main', parent_session_id: null },
+    { id: 'sub', parent_session_id: 'main' },
+  ] as unknown as Parameters<typeof isSubagentSession>[0]
+
+  it('顶层会话不是子代理', () => {
+    expect(isSubagentSession(rows, 'main')).toBe(false)
+  })
+
+  it('派发者非空的会话是子代理', () => {
+    expect(isSubagentSession(rows, 'sub')).toBe(true)
+  })
+
+  it('列表里没有这一条 → 按顶层处理（宁可多响一次）', () => {
+    expect(isSubagentSession(rows, 'unknown')).toBe(false)
+    expect(isSubagentSession(undefined, 'main')).toBe(false)
   })
 })

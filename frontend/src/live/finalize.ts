@@ -9,6 +9,26 @@ import { useLive } from '@/state/live'
 import { useUnseen } from '@/state/unseen'
 import { isForeground } from '@/state/visibility'
 import { playDoneCue } from '@/live/runCue'
+import type { SessionRow } from '@/api/types'
+
+/**
+ * 这条会话是不是**子代理**。
+ *
+ * 判据只认服务端字段 `parent_session_id`（与侧桏 / 运行块同一口径）：前端猜不出来，
+ * 也不应该猜。
+ *
+ * 为何收尾路径必须问这一句（2026-12-08 用户实测反馈「子代理完成一次响一次」）：
+ * 子代理是为**别的会话**干活的，它们跑完的结果由父会话自己消化，用户不需要过来。
+ * 一次任务派 3 个子代理就响 3 次，听起来像「自己的活已经干完了三次」。
+ * 桌面通知同理（同一个判据）：它也是叫人过来的。
+ *
+ * 未找到该会话（刚创建、列表还没回来）→ 按**顶层**处理（宁可多响一次，
+ * 不能因为一个缓存缺失就让用户错过真正的完成）。
+ */
+export function isSubagentSession(list: SessionRow[] | undefined, sessionId: string): boolean {
+  const row = list?.find((s) => s.id === sessionId)
+  return Boolean(row?.parent_session_id)
+}
 
 /**
  * 这一回合的正文**真的进了库**吗。
@@ -96,6 +116,11 @@ export function useFinalize(sessionId: string | null, runId: string | null) {  c
     // 每个续跑轮响一次（目标可以连跑几十轮），而真正的收尾轮（complete/paused/blocked）
     // 的 `goalStatus` 已经离开 active，照常提醒。
     const goalContinues = status === 'done' && live.goalStatus === 'active'
+    // 子代理完成不惊动用户（音效与桌面通知共用这一条判据）。
+    const subagent = isSubagentSession(
+      qc.getQueryData<SessionRow[]>(queryKeys.sessions),
+      sessionId,
+    )
     const foreground = isForeground()
     // 通知的终态与标题都是**服务端事实**：这里只交出 `runId`，由服务端自己从库里读
     // 「这条 run 到底成了什么」「会话叫什么」。前端缓存里的标题随时可能过期（多标签页
@@ -104,7 +129,7 @@ export function useFinalize(sessionId: string | null, runId: string | null) {  c
       const s = useLive.getState()
       return s.live === null || s.live.runId === runId
     })()
-    if (current && !goalContinues) {
+    if (current && !goalContinues && !subagent) {
       playDoneCue(runId)
       signalRunEnd({
         sessionId,

@@ -988,3 +988,58 @@ fn 终态回收运行中补入的输入副本() {
     assert!(b.id > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 终态**不得被改回运行**：状态写入必须带谓词（2026-12 对抗审查第十八轮 P2）。
+///
+/// 守的失败模式：旧实现是 `UPDATE runs SET status=?2 WHERE id=?1`——没有谓词。
+/// 「取消」与「启动」竞态时，一条已被置 `cancelled` 的 run 会被 `run_dispatch`
+/// 改回 `running` 并真的跑下去；而「用户点过停止」的唯一痕迹（`cancel_requested:` 键）
+/// 已随那条终态事务一起删除，内存里也没有信号（取消时若 entry 还没注册，
+/// `request_cancel` 走纯落库分支）。结局是**用户点了停止，任务照跑，日志一个字都没有**。
+///
+/// 断言四条：
+/// 1. `cancelled` 改不回 `running`（返回 false）；
+/// 2. 库里的终态保持原样（不是「改了但没生效」）；
+/// 3. `pending`（正常启动）与 `interrupted`（重启恢复）仍可转 `running`（返回 true）；
+/// 4. 终态之后 `phase` 也写不动（否则界面上「已结束还在思考」）。
+///
+/// 反向对照：把 UPDATE 里的 `AND status IN (...)` 删掉 → 第 1、2 条断言红。
+#[test]
+fn 终态不得被改回运行() {
+    let (db, dir) = crate::test_support::db("run-status-predicate");
+    let s = db.create_session(&dir.to_string_lossy()).unwrap();
+
+    // 正常启动：pending → running 必须生效
+    let ok = db.create_run(&s.id, "任务", None).unwrap();
+    assert!(
+        db.update_run_status(&ok.id, "running").unwrap(),
+        "pending 必须能转 running（否则正常任务根本起不来）"
+    );
+
+    // 取消后再想「启动」：必须无效
+    db.finish_run(&ok.id, "cancelled", Some("用户点了停止"))
+        .unwrap();
+    assert!(
+        !db.update_run_status(&ok.id, "running").unwrap(),
+        "已取消的任务不得被改回 running"
+    );
+    assert_eq!(
+        db.get_run(&ok.id).unwrap().unwrap().status,
+        "cancelled",
+        "库里必须仍是终态"
+    );
+    assert!(
+        !db.update_run_phase(&ok.id, "thinking").unwrap(),
+        "终态之后不得再写 phase（否则界面上「已结束还在思考」）"
+    );
+
+    // 重启恢复：interrupted → running 必须生效
+    let rec = db.create_run(&s.id, "任务2", None).unwrap();
+    db.finish_run(&rec.id, "interrupted", None).unwrap();
+    assert!(
+        db.update_run_status(&rec.id, "running").unwrap(),
+        "interrupted 必须能被恢复路径转回 running"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
