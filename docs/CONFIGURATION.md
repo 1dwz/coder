@@ -2113,10 +2113,8 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 `blocks` 里的块**整体都没内容**（正文、条目、表头、行全空）时同样会被拒：空块本身保留
 （带 `title` 的空分组是有意的分组标题），但一份渲染出来一个像素都没有的卡不算交付。
 
-> 模型写到 `report.blocks` 的旧习惯仍能救出块（`finish::parse_finish` 的 `report` 分支；
-> `finish::take_status` 只负责把 `status` 从 `report` 里搬到外层），
-> 但 `report` 与外层 `blocks` 同时出现会报错而不是静默二选一；带 `summary` 的新调用
-> 明确拒绝并给出改写指引。`SHAPE_HINT` 只用于报错文案。
+> 旧字段不解析：`report` / `summary` 传进来会被忽略，只有外层 `status` 与 `blocks` 生效。
+> `SHAPE_HINT` 只用于报错文案。
 >
 > 模型侧指令（`finish::report_contract` 加 `PURPOSE` / 两个可照抄示例 / 写作规则）是
 > **九行块词汇表加示例**，不写否定句——描述里连 `summary` 这个词都不出现，
