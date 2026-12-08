@@ -21,9 +21,9 @@ fn db(tag: &str) -> (crate::db::Db, crate::paths::EnvGuard) {
 }
 
 #[test]
-fn 无角色时使用内置worker() {
-    let (db, _guard) = db("worker");
-    let ws = tmp("worker");
+fn 无角色时使用内置coder() {
+    let (db, _guard) = db("coder");
+    let ws = tmp("coder");
     let got = load(&db, ws.to_string_lossy().as_ref(), None);
     assert_eq!(
         got.role.as_deref(),

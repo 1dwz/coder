@@ -1869,7 +1869,7 @@ async fn 列表dto必须带会话模型且与session_dto同源() {
 /// 症状是「下拉里叫 Default、点开正文页却叫 Worker」——两个端各自都自洽，没有任何报错。
 /// 本用例走**两个真实端点**比对，而不是断言常量等于某个字符串（后者改两处也照样绿）。
 ///
-/// 反向对照：把 `builtin_roles()` 里 worker 那一行的 `name` 改回字面量 `"Worker"` → 本用例红（清单与正文页会分成两个名字）；
+/// 反向对照：把 `builtin_roles()` 里 coder 那一行的 `name` 改回字面量 `"Coder"` → 本用例红（清单与正文页会分成两个名字）；
 /// 只改 `agent_body` 那处同理。
 #[tokio::test]
 async fn 内置角色的显示名在清单与正文两处一致() {
@@ -1882,7 +1882,7 @@ async fn 内置角色的显示名在清单与正文两处一致() {
     .await;
     let body = crate::test_support::json_body(resp).await;
     // 按 id 找，不按「第一个 builtin」找：内置角色池现在有五个（2026-12），
-    // 清单按 id 排序，第一个是 `architect`——「第一个内置」不再是 `worker`。
+    // 清单按 id 排序，第一个是 `architect`——「第一个内置」不再是 `coder`。
     let builtin = body["agents"]
         .as_array()
         .unwrap()

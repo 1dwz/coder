@@ -10,7 +10,7 @@ import { LoadError, Loading, Section } from '@/features/settings/ui'
 /**
  * 「角色」分区：选**新会话**用哪个角色，并说明每个角色是什么、来自哪个文件。
  *
- * 角色 = 一份 Markdown，整份替换 system 的 `role` 段。内置默认 `worker` 随二进制走；
+ * 角色 = 一份 Markdown，整份替换 system 的 `role` 段。内置默认 `coder` 随二进制走；
  * 其余的放在 `<数据目录>/Agents/`，一个 `.md` 一个角色，文件名即 id。
  *
  * 清单一律由后端回答（`GET /api/agents`）：加一份 md 不需要改前端。
@@ -71,7 +71,7 @@ export function RoleSection() {
   }
 
   const agents = data?.agents ?? []
-  const selected = data?.selected ?? 'worker'
+  const selected = data?.selected ?? 'coder'
 
   return (
     <Section

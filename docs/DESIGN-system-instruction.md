@@ -73,7 +73,7 @@
 | 变量 | 来源 | 可否被项目覆盖 |
 |---|---|---|
 | `base` | `rules::builtin::BASE_SYSTEM_RULES`（`rules/builtin/base/*.md`：五大模块 + 执行纪律） | **不可以**（任何角色都在场，且在角色之前） |
-| `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Default，id 仍是 `worker`，显示名 `Coder`），或会话绑定 / 全局默认角色（`Agents/<id>.md`） | **可以**（选角色，见 §7.2） |
+| `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Coder，id `coder`），或会话绑定 / 全局默认角色（`Agents/<id>.md`） | **可以**（选角色，见 §7.2） |
 | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则 | 通过写文件 |
 | `memory` | 记忆库介绍行（取 frontmatter 的 `description`） | 通过写文件 |
 | `capabilities` | 技能清单 + 可按需加载的 MCP server 清单 | 通过写文件 |
@@ -276,7 +276,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 1. 会话绑定角色（`<数据目录>/Agents/<id>.md`；未绑定时取全局默认 `agent_role`）
 2. 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；
-   显示名是 `roles::DEFAULT_NAME` = `Coder`，id 仍是 `worker`）
+   id 与显示名都是 `coder` / `Coder`）
 
 **身份只有这条链**：`.coder/system.md` / `.pi/system.md` 两个工作区身份文件已删除，
 不再参与解析。角色只贡献 `role`；技能只来自工作区 / 全局两层，没有角色专属技能层。
@@ -389,7 +389,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
   AGENTS.md / 子代理 / 工具协议组成 `BaseSystemRules`（`rules/builtin/base/`），
   由 system 模板的 `base` 标签在**角色之前**下发。角色文件从此在结构上碰不到基础规则，
   优先级「内置基础规则 > 项目 `AGENTS.md` > 角色专属指令」不再依赖模型记住一句文案。
-  同步改动：`DEFAULT_ROLE` 只留 Coder 人格与工程准则，默认角色显示名改为 `Coder`（id 仍 `worker`），
+  同步改动：`DEFAULT_ROLE` 只留 Coder 人格与工程准则，默认角色 id 与显示名改为 `coder` / `Coder`，
   内置子代理角色统一 `## 职责边界` / `## 输入契约` / `## 输出契约` 三节，
   子目录 `AGENTS.md` 按子树 globs 增量加载。
 - `prompt_render::fill` / `fill_inline`（**已删除**：旧实现只做两处 `str::replace` + 缺段补末尾，模板引擎改造后由 `render` / `render_fragment` 取代）：

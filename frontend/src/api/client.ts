@@ -984,7 +984,7 @@ export type CommandRow = {
   source?: string
 }
 
-/** 一个角色：内置默认 `worker`，或 `<数据目录>/Agents/<id>.md`。 */
+/** 一个角色：内置默认 `coder`，或 `<数据目录>/Agents/<id>.md`。 */
 export type AgentRow = {
   id: string
   name: string

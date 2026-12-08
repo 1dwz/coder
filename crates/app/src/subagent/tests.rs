@@ -691,7 +691,7 @@ async fn 超过保留窗口的旧子代理不再补交付() {
 /// 实际影响为零，而调用方以为派给了审查员。
 ///
 /// 反向对照：把 `dispatch` 里那段 `session_roles::set` 删掉 → 本用例红
-/// （`effective` 会回落到全局默认 `worker`）。
+/// （`effective` 会回落到全局默认 `coder`）。
 #[tokio::test]
 async fn 派发可指定角色且真的钉在子会话上() {
     let (state, parent, dir) = with_parent("sub-role");
@@ -717,7 +717,7 @@ async fn 派发可指定角色且真的钉在子会话上() {
 
 /// 未知角色必须 `ok:false` 并**列出可选项**，不许静默回落到默认。
 ///
-/// 回落是这里最坏的形态：「我派给了 reviewer，实际是 worker」，两边都看不出异常。
+/// 回落是这里最坏的形态：「我派给了 reviewer，实际是 coder」，两边都看不出异常。
 /// 反向对照：把 `dispatch` 里的 `exists` 校验删掉（直接采用传入 id）→ 本用例红。
 #[tokio::test]
 async fn 派发未知角色报错并列出可选() {
@@ -732,13 +732,13 @@ async fn 派发未知角色报错并列出可选() {
     let msg = out["error"].as_str().unwrap_or_default();
     assert!(msg.contains("nope"), "错误要点名用户给的那个 id: {msg}");
     assert!(
-        msg.contains("reviewer") && msg.contains("worker"),
+        msg.contains("reviewer") && msg.contains("coder"),
         "错误里必须列出可选 id（模型据此改正，否则只能盲猜）: {msg}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 不指定角色 = 内置默认（`worker`），**并钉住**（不是「跟随全局默认」）。
+/// 不指定角色 = 内置默认（`coder`），**并钉住**（不是「跟随全局默认」）。
 ///
 /// 为什么是内置默认而不是继承父会话角色：入口角色只有通用执行者与编排者，
 /// 继承会让「编排者派出的子代理也自以为在编排」，而 `MAX_DEPTH` 只拦得住第二轮。

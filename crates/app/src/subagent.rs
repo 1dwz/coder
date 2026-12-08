@@ -135,7 +135,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                     // 的 id 列表」会让它随角色目录变动而变，击穿上游前缀缓存。清单在
                     // `<capabilities>` 的「可派发的角色」段里（那一段只在能派发的会话里出现）。
                     string().desc(
-                        "可选。子代理的身份，缺省 = 通用执行者（worker）。\
+                        "可选。子代理的身份，缺省 = 通用执行者（coder）。\
                          需要「先定方案再动手」用 architect；需要只读审查、拿一份「会在哪里坏」\
                          用 reviewer；需要外部检索与取证用 researcher；需要它再拆一层用 orchestrator。\
                          可选 id 见 system 的「可派发的角色」段；未知 id 会返回错误并列出可选项。",
@@ -257,7 +257,7 @@ pub fn dispatch(state: &SharedState, parent_session: &str, depth: u8, args: &Val
             tracing::warn!(session = %parent_session, "统计活跃子代理失败，按未超限继续: {e:#}");
         }
     }
-    // 角色：未指定 = 内置默认（`worker`）。
+    // 角色：未指定 = 内置默认（`coder`）。
     //
     // 为什么不「继承父会话角色」（2026-12 拍板项）：入口角色只有通用执行者与编排者，
     // 继承会让「编排者派出的子代理也自以为在编排」——它会再拆任务、再派子代理，
@@ -313,7 +313,7 @@ pub fn dispatch(state: &SharedState, parent_session: &str, depth: u8, args: &Val
     // 写绑定的副作用归调用方（不塞进 `Db::create_subagent_session`）：`db` 是基础层，
     // 让持久层去调 `session_roles`（领域层）会把拓扑反过来（`archEdges` 的 `db` 禁止项）。
     //
-    // `worker` 存**空串**（`None`）：空串 = 「明确使用内置默认、不跟随后来的全局变化」，
+    // `coder` 存**空串**（`None`）：空串 = 「明确使用内置默认、不跟随后来的全局变化」，
     // 与「没有绑定行（跟随全局）」是两种状态（见 `session_roles` 模块文档）。
     let bind = if role == crate::roles::DEFAULT_ID {
         None

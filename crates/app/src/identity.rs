@@ -6,7 +6,7 @@
 //! # 优先级
 //!
 //! 1. 会话绑定角色 → 全局默认角色（见 [`crate::session_roles`]）
-//! 2. 内置 Default（id 仍是 `worker`：显示名改了，标识符不能改）
+//! 2. 内置 Default（id 是 `coder`）
 //!
 //! 项目级追加段仍旧保留，见 [`APPEND_FILE`]。
 //!
@@ -31,11 +31,11 @@ pub struct SystemOverride {
     pub append: Option<String>,
 }
 
-/// 身份正文来自哪一份角色（内置默认 `worker` 或 `<数据目录>/Agents/<id>.md`）。
+/// 身份正文来自哪一份角色（内置默认 `coder` 或 `<数据目录>/Agents/<id>.md`）。
 pub struct RoleSource(String);
 
 impl RoleSource {
-    /// 角色（内置默认 `worker` 或 `<数据目录>/Agents/<id>.md`）。
+    /// 角色（内置默认 `coder` 或 `<数据目录>/Agents/<id>.md`）。
     fn agent(id: String) -> Self {
         RoleSource(id)
     }

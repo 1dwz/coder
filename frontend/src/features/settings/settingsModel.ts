@@ -67,7 +67,7 @@ export const SETTINGS_TAB_INFO: readonly SettingsTabInfo[] = [
     label: '角色',
     desc: '主代理以什么身份答：内置默认，或 Agents 目录下的一份 Markdown。',
     keywords:
-      'role agent 角色 身份 identity worker Agents md 切换 switch 新会话 default ' +
+      'role agent 角色 身份 identity coder Agents md 切换 switch 新会话 default ' +
       '人格 persona 系统提示词 system prompt',
   },
   {

@@ -111,7 +111,7 @@ crates/app/src/
                                工具参数 schema DSL——纯函数，不依赖任何业务模块
   tool_assembly.rs             工具集合装配（条件性追加 / 下发闸门）：认识每个工具定义
                                所在的模块；目录只管命名空间与 schema 缓存
-  identity.rs                  主 agent 身份正文：角色（Agents/<id>.md）/ 内置 Default（id worker）
+  identity.rs                  主 agent 身份正文：角色（Agents/<id>.md）/ 内置 Coder（id coder）
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
                                 全局层是 <数据目录>/rules/（只有用户自己的规则）；旧版释放到

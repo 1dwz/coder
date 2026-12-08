@@ -9,14 +9,14 @@
 //!
 //! # 载体
 //!
-//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`worker`（显示名 Coder，默认）、
+//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`coder`（默认）、
 //!   `orchestrator`（编排）、`architect`（架构）、`reviewer`（审查）、`researcher`（研究）。
 //!   前两个是**入口角色**（能在新建会话 / 默认角色里选），后三个只能靠
 //!   `dispatch_subagent(role=…)` 进入——专业角色出现在会话下拉里只会让用户误选。
 //! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id。
 //!   放进去即可，下一次读取生效；没有热重载，也不需要重启。用户角色都是入口角色。
 //!
-//! `worker` 的正文就是 [`crate::prompt_builtin::DEFAULT_ROLE`]（`Default.md` + Coder 开篇）；
+//! `coder` 的正文就是 [`crate::prompt_builtin::DEFAULT_ROLE`]（`Default.md` + Coder 开篇）；
 //! 其余四个住 `prompt_builtin/roles/<id>.md`，格式与用户角色文件**完全一致**——
 //! 用户想改就把那份复制到 `<数据目录>/Agents/` 下改（同名会被内置压掉，所以改个 id）。
 //!
@@ -67,9 +67,10 @@ use crate::db::Db;
 /// 内置默认角色的 id（也是「没有绑定」时实际生效的那个）。
 ///
 /// **id 与显示名是两个东西**：id 是 setting 里存的值、是接口路径参数，也是
-/// 「与内置同名的角色文件要被忽略」的判据（[`crate::roles::list`]）——改它等于让已存的
-/// `agent_role=worker` 全部失效。显示名只影响界面与 `/api/agents` 的 `name` 字段。
-pub const DEFAULT_ID: &str = "worker";
+/// 「与内置同名的角色文件要被忽略」的判据（[`crate::roles::list`]）。
+/// 2026-12 操作者要求把默认角色整体绑定为 Coder，id 由 `worker` 改为 `coder`。
+/// **不保留旧 id 的兼容**：没有迁移、没有别名；未知 id 一律按「角色不存在」处理。
+pub const DEFAULT_ID: &str = "coder";
 
 /// 内置默认角色的**显示名**。
 ///
@@ -77,8 +78,7 @@ pub const DEFAULT_ID: &str = "worker";
 /// `"Worker"`，改名时漏一处就会出现「清单叫 Default、点开叫 Worker」）。
 /// 与 `DEFAULT_ID` 分开是有意的——见 [`DEFAULT_ID`] 的注释。
 ///
-/// 2026-12 目标要求「默认启动角色绑定为 Coder」：id 仍是 `worker`（settings 里已存的值、
-/// 接口路径参数与同名判据都靠它），只改显示名。
+/// 2026-12 操作者要求默认启动角色整体绑定为 Coder：id 与显示名都是 `Coder`。
 pub const DEFAULT_NAME: &str = "Coder";
 
 /// 全局默认角色存放在 settings 里的键（值就是角色 id 本身）。
@@ -90,7 +90,7 @@ pub const BINDINGS_KEY: &str = "session_presets";
 /// 一个内置角色。
 ///
 /// 带 `src` 的从 `prompt_builtin/roles/<id>.md` 读（`include_str!`，frontmatter 里写 `name` /
-/// `description`）；`src` 为空的那个是 `worker`，正文取 [`crate::prompt_builtin::DEFAULT_ROLE`]——
+/// `description`）；`src` 为空的那个是 `coder`，正文取 [`crate::prompt_builtin::DEFAULT_ROLE`]——
 /// **不另存一份**，否则同一段身份正文会有两个作者。
 struct Builtin {
     id: &'static str,
@@ -134,11 +134,11 @@ const BUILTINS: &[Builtin] = &[
     },
 ];
 
-/// `worker` 的 `description`（其余四个从各自 frontmatter 里读）。
+/// `coder` 的 `description`（其余四个从各自 frontmatter 里读）。
 ///
 /// 它是「可派发的角色」清单里那一行的人读说明，也是 `/api/agents` 的字段。
 /// 写一句「什么时候派它」，不是复述名字。
-const WORKER_DESC: &str =
+const DEFAULT_DESC: &str =
     "Coder / 通用执行者：面向工程落地，按最小修改原则实现并自己跑验证，把一件自包含的事做完";
 
 /// 外部角色目录里的示例文件：目录为空时写一份，让用户知道格式。
@@ -231,7 +231,7 @@ fn builtin_roles() -> Vec<Role> {
                 return Role {
                     id: b.id.to_string(),
                     name: DEFAULT_NAME.to_string(),
-                    description: WORKER_DESC.to_string(),
+                    description: DEFAULT_DESC.to_string(),
                     body: crate::prompt_builtin::DEFAULT_ROLE.to_string(),
                     builtin: true,
                     entry: b.entry,

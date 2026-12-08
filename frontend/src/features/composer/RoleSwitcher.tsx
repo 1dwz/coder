@@ -8,7 +8,7 @@ import { ListPicker, type PickerOption } from '@/ui'
  * 输入区的**角色切换器**：一角色一份 Markdown，整份替换 system 的 `role` 段。
  *
  * 它不决定执行模式、不创建协作成员——团队编排已删除。角色只回答「以什么身份答」：
- * 内置默认 `worker`，或 `<数据目录>/Agents/<id>.md` 里的任意一份。
+ * 内置默认 `coder`，或 `<数据目录>/Agents/<id>.md` 里的任意一份。
  *
  * # 作用域
  *
@@ -50,8 +50,8 @@ export function RoleSwitcher({
   // 本会话以 `session_selected` 为准（后端总在带 session_id 时给）；没有会话时才看全局默认。
   const current =
     sessionId && data.session_selected !== undefined
-      ? (data.session_selected ?? 'worker')
-      : (data.selected ?? 'worker')
+      ? (data.session_selected ?? 'coder')
+      : (data.selected ?? 'coder')
   const locked = data.locked === true
   const blocked = Boolean(disabled) || locked
   const title = locked

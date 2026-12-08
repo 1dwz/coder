@@ -28,7 +28,7 @@ fn 三种绑定状态互不混同() {
     assert_eq!(effective(&db, "s1"), "alpha", "无绑定跟随全局新值");
 
     set(&db, "s1", Some("")).unwrap();
-    crate::roles::select(&db, "worker").unwrap();
+    crate::roles::select(&db, "coder").unwrap();
     assert_eq!(
         effective(&db, "s1"),
         crate::roles::DEFAULT_ID,
@@ -51,7 +51,7 @@ fn 新会话钉住当时的角色() {
     std::fs::write(data.join("Agents/alpha.md"), "Alpha\n").unwrap();
     crate::roles::select(&db, "alpha").unwrap();
     bind_new_session(&db, "s").unwrap();
-    crate::roles::select(&db, "worker").unwrap();
+    crate::roles::select(&db, "coder").unwrap();
     assert_eq!(effective(&db, "s"), "alpha", "全局改了，已建会话不变");
 }
 
@@ -96,7 +96,7 @@ fn 兜底回收只剔掉指向已删会话的绑定() {
     let (db, _guard, _data) = fresh("sroles-prune");
     let s1 = db.create_session("D:/ws").unwrap();
     let s2 = db.create_session("D:/ws").unwrap();
-    set(&db, &s1.id, Some("worker")).unwrap();
+    set(&db, &s1.id, Some("coder")).unwrap();
     set(&db, &s2.id, Some("orchestrator")).unwrap();
 
     // s2 被删（模拟另一条删除路径没清绑定）
@@ -107,7 +107,7 @@ fn 兜底回收只剔掉指向已删会话的绑定() {
     let map = crate::settings::kv::map_load(&db, crate::roles::BINDINGS_KEY).unwrap();
     assert_eq!(
         map.get(&s1.id).map(String::as_str),
-        Some("worker"),
+        Some("coder"),
         "有效条目必须保留"
     );
     assert!(

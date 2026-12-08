@@ -1009,7 +1009,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    | --- | --- | --- |
    | 1 | 会话绑定的角色（`<数据目录>/Agents/<id>.md`，按会话锁定） | `角色 <id>` |
    | 2 | 全局默认角色（同一目录，`agent_role` 设置） | `角色 <id>` |
-   | 3 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；显示名是 `roles::DEFAULT_NAME` = `Coder`，id 仍是 `worker`） | `内置 Coder` |
+   | 3 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；id 与显示名都是 `coder` / `Coder`） | `内置 Coder` |
 
    **身份只有这一条来源链**：`.coder/system.md` 与 `.pi/system.md` 两个工作区身份文件
    已删除（操作者要求不再兼容其它编程工具的配置），写了也不生效。
@@ -1032,13 +1032,13 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 | id | 名称 | 定位 | 能否在新建会话里选（`entry`） |
 | --- | --- | --- | --- |
-| `worker` | Coder | 通用执行者（默认）：面向工程落地，最小修改、改完主动验证 | **是** |
+| `coder` | Coder | 通用执行者（默认）：面向工程落地，最小修改、改完主动验证 | **是** |
 | `orchestrator` | 编排者 | 任务路由与调度：简单任务派 Coder，复杂任务按 Researcher→Architect→Coder→Reviewer 流转并汇总 | **是** |
 | `architect` | 架构师 | 先问清问题再出计划，不写代码 | 否 |
 | `reviewer` | 审查员 | 只读审查，交付「会在哪里坏」 | 否 |
 | `researcher` | 研究员 | 外部检索与取证，结论必须带证据 | 否 |
 
-   - `worker` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；其余四个住
+   - `coder` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；其余四个住
      `crates/app/src/prompt_builtin/roles/`（一角色一份 `.md`，文件名即 id），
      **格式与用户角色文件完全一致**——想改就复制到 `<数据目录>/Agents/` 下改个 id。
    - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点，
@@ -2023,7 +2023,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `use_skill` / `use_command` | `use_skill` 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段；`use_command` 加载命令指引，清单见上下文的「可用命令」段 |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 | `get_goal` / `create_goal` / `update_goal` | 持久目标的读写（见 §2.15）：`get_goal` 只读；`create_goal` 只在用户/系统**显式要求**时新建，已有未完成目标时失败；`update_goal` 只能标记 `complete` / `blocked` / `paused`（`paused` 必须来自用户明确要求），恢复与预算状态由用户或宿主控制。三个工具在 `goal_enabled` 关闭时**完全不下发** |
-| `dispatch_subagent` / `wait_subagent` | **子代理**（实验性，取舍见 `docs/DESIGN-subagent.md`）：`dispatch_subagent` 把一件**自包含**的任务派给一个独立会话里的子代理，立刻返回 `subagent: {session_id, run_id, title, status}`；可选 `role` 指定子代理身份（缺省 `worker`；`architect` / `reviewer` / `researcher` 这类专业角色**只能**这样进入，不能选成新建会话的身份；未知 id 返回错误并列出可选 id）；`wait_subagent` 有界等待它的结论（缺省 120s、上限 900s——超时返回 `running:true` 的**进展读数**，不是失败）。结论有两条出口且**只交付一次**：本任务里等到，或者它跑完自动回注一条「子代理交付」消息。上限：每个会话同时 4 个、子代理不能再派、任务正文 ≤ 8000 字节。子代理**看不到本对话、也看不到别的子代理**，且**不能向你提问**（需要拍板的事必须留在主会话里做）。它跑在自己的会话里，进度与结论在右栏「子代理」块（可停止、可点开看完整过程）；那个会话不进侧栏 |
+| `dispatch_subagent` / `wait_subagent` | **子代理**（实验性，取舍见 `docs/DESIGN-subagent.md`）：`dispatch_subagent` 把一件**自包含**的任务派给一个独立会话里的子代理，立刻返回 `subagent: {session_id, run_id, title, status}`；可选 `role` 指定子代理身份（缺省 `coder`；`architect` / `reviewer` / `researcher` 这类专业角色**只能**这样进入，不能选成新建会话的身份；未知 id 返回错误并列出可选 id）；`wait_subagent` 有界等待它的结论（缺省 120s、上限 900s——超时返回 `running:true` 的**进展读数**，不是失败）。结论有两条出口且**只交付一次**：本任务里等到，或者它跑完自动回注一条「子代理交付」消息。上限：每个会话同时 4 个、子代理不能再派、任务正文 ≤ 8000 字节。子代理**看不到本对话、也看不到别的子代理**，且**不能向你提问**（需要拍板的事必须留在主会话里做）。它跑在自己的会话里，进度与结论在右栏「子代理」块（可停止、可点开看完整过程）；那个会话不进侧栏 |
 
 以上即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
 `use_command` / `mcp_reconnect` / `todo_write` / `finish_task` 是**条件性内置工具**，

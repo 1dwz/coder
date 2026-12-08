@@ -58,7 +58,7 @@ fn 坏角色文件被跳过而不是拖垮清单() {
         let dir = root();
         write_role(&dir, "empty.md", "---\nname: 空\n---\n\n");
         write_role(&dir, "notes.txt", "不是角色");
-        write_role(&dir, "worker.md", "# Worker\n\n外部同名的 worker\n");
+        write_role(&dir, "coder.md", "# Coder\n\n外部同名的 coder\n");
         write_role(&dir, "ok.md", "正文\n");
         // 清单现在 = 内置角色池 + 用户角色（2026-12），所以只断言**用户那部分**：
         // 内置池是常量，把它逐字写进断言只会让新增一个内置角色就跟着改一遍测试。
@@ -87,7 +87,7 @@ fn 坏角色文件被跳过而不是拖垮清单() {
 fn 选择校验只收真实存在的角色() {
     with_data_dir(|_| {
         assert_eq!(selectable_id("").unwrap(), DEFAULT_ID);
-        assert_eq!(selectable_id("worker").unwrap(), DEFAULT_ID);
+        assert_eq!(selectable_id("coder").unwrap(), DEFAULT_ID);
         assert!(selectable_id("nobody").is_err());
         // 非入口角色（专业角色）不能进「新建会话 / 默认角色」：
         // 它只能由 `dispatch_subagent(role=…)` 指定，所以报错要能区分「不存在」与「不能这样进」。
@@ -153,12 +153,12 @@ fn 内置角色元数据完整且入口划分正确() {
             ids,
             vec![
                 "architect",
+                "coder",
                 "orchestrator",
                 "researcher",
-                "reviewer",
-                "worker"
+                "reviewer"
             ],
-            "内置 id 是契约（settings 存的是它），改名等于让已存绑定失效"
+            "内置 id 是契约；默认角色本次整体改为 coder，不保留 worker 兼容"
         );
         for r in &builtin {
             assert!(!r.name.trim().is_empty(), "{} 缺 name", r.id);
@@ -178,7 +178,7 @@ fn 内置角色元数据完整且入口划分正确() {
             .collect();
         assert_eq!(
             entry,
-            vec!["orchestrator", "worker"],
+            vec!["coder", "orchestrator"],
             "入口角色集合变了就要同步前端文案"
         );
         assert_eq!(

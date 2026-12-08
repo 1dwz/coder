@@ -42,7 +42,7 @@ pub(in crate::routes) async fn list_agents(
     AxumQuery(q): AxumQuery<AgentsQuery>,
 ) -> Response {
     let selected = crate::roles::selected_id(&state.db);
-    // 内置角色池已在 `roles::list()` 里（含内置默认 `worker`，它曾经在这里单独拼一行——
+    // 内置角色池已在 `roles::list()` 里（含内置默认 `coder`，它曾经在这里单独拼一行——
     // 两处拼同一行会让「内置 Default」与「用户角色」的字段集合由两个作者维护）。
     let agents: Vec<serde_json::Value> = crate::roles::list()
         .iter()
