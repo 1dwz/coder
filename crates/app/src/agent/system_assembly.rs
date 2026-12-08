@@ -94,6 +94,8 @@ pub(super) async fn render_system(
     let scope = crate::prompt_render::SystemVars::with_builtins(role_src, &rules, &memory, &env);
     let role = crate::prompt_render::render_fragment(role_src, &scope);
     let vars = crate::prompt_render::SystemVars {
+        // 基础规则是唯一**先于角色**下发的段：任何角色文件都替换不到它。
+        base: crate::rules::builtin::BASE_SYSTEM_RULES,
         role: &role,
         role_source: role_input.source,
         rules: &rules,

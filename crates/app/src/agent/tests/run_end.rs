@@ -1132,9 +1132,10 @@ async fn 重试期间向前端发出retry事件并最终成功() {
 /// 已随项目级工具开关删除，但「执行期必须拦」这个保证不能跟着消失——现在它由
 /// `crate::pipeline::Pipeline` 承担。
 ///
-/// 单系统没有模式：**system 由 `prompt_builtin::SYSTEM_TEMPLATE` 的五个标签装配**。
+/// 单系统没有模式：**system 由 `prompt_builtin::SYSTEM_TEMPLATE` 的六个标签装配**
+/// （`base` / `role` / `rules` / `memory` / `capabilities` / `env`，base 在最前）。
 ///
-/// 覆盖的验收点：五标签齐且有序；MCP 状态 / 工具插件 / 工作区记忆不再各自成段；
+/// 覆盖的验收点：六标签齐且有序；MCP 状态 / 工具插件 / 工作区记忆不再各自成段；
 /// 段注入判据按需生效。
 ///
 /// 系统提示词必须写明**本轮用的模型是谁、能不能读图**：模型对自己的能力只能靠这两行，

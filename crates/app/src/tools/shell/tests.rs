@@ -84,11 +84,22 @@ fn detect_posix_能猜到没在PATH上的git_bash() {
             "候选路径形态必须指向 Git 的 bin\\bash.exe，实际 {low}"
         );
     }
-    // 本机若在标准位置装了 Git，就必须探测到（否则 hook 会静默用错 shell）
+    // 本机若在标准位置装了 Git，就必须探测到（否则 hook 会静默用错 shell）。
+    // PATH 上显式放进来的 bash 优先于标准位置（用户的选择应当被尊重）；
+    // PATH 上没有时，标准位置必须兜住。
     let installed = candidates.iter().find(|p| p.is_file());
     if let Some(expected) = installed {
         let got = detect_posix().expect("标准位置有 bash.exe 时 detect_posix 必须命中");
-        assert_eq!(&got.program, expected, "应优先用标准位置里找到的那个");
+        match find_in_path("bash.exe", Some("system32")) {
+            Some(path_bash) => assert_eq!(
+                &got.program, &path_bash,
+                "PATH 上有 Git bash 时应优先用它，而不是标准位置"
+            ),
+            None => assert_eq!(
+                &got.program, expected,
+                "PATH 上没有时必须用标准位置里找到的那个"
+            ),
+        }
         assert!(!got.is_powershell, "POSIX shell 不能标成 PowerShell");
         assert_eq!(got.flag, "-c");
     }

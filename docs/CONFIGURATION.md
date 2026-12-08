@@ -413,10 +413,13 @@ curl http://127.0.0.1:7610/api/settings
 **主 agent 只有一条 system 装配路径**（详见 §2.9）：
 
 ```
-system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**五个标签**装配而成
-├─ <role>          内置 DEFAULT_ROLE（身份，正文住 prompt_builtin/Default.md）；可被
+system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**六个标签**装配而成
+├─ <base>          内置基础规则 BaseSystemRules（rules/builtin/base/*.md）：记忆系统 /
+│                  全局规则引擎 / AGENTS.md 解析 / 子代理标准 / 工具协议 / 执行纪律。
+│                  **先于角色，任何角色都在场，项目与角色都不能覆盖**
+├─ <role>          内置 DEFAULT_ROLE（Coder 身份，正文住 prompt_builtin/Default.md）；可被
 │                  角色文件（`<数据目录>/Agents/<id>.md`）替换（**只换这一段**）
-├─ <rules>         AGENTS.md（全文）+ 全局规则 + 工作区规则里
+├─ <rules>         AGENTS.md（根全量 + 子树按需命中）+ 全局规则 + 工作区规则里
 │                  `alwaysApply: true` 与命中 `globs` 的正文（其余只列介绍行）
 │                  + 末尾的规则与记忆**机制说明**（内部变量 `{{ mechanism }}`）
 ├─ <memory>        记忆库介绍行（取 frontmatter 的 description；正文按需 read_file）
@@ -460,18 +463,22 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 内置正文是 `crates/app/src/prompt_builtin.rs` 里的**常量**；身份正文经 `include_str!` 取自同目录的
 `prompt_builtin/Default.md`（2026-11-29 整份移植 Pi 指令），不落盘副本、不参与规则层叠：
 
-| 常量 | 用途 |
+| 常量 / 文件 | 用途 |
 | --- | --- |
-| `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `Default.md`（项目可只替换这一段） |
-| `prompt_builtin/Default.md` | 身份正文（人格 / 角色锚定 / 任务承诺 / 动作边界 / 证据止损 / 工具获取 / 业务链复现 / 记忆与技能沉淀 / 交付质量） |
-| `MECHANISM` | 规则与记忆的机制说明（`prompt_builtin/mechanism.md`）：规则四档、同名覆盖、写在哪一层、记忆分层与 frontmatter 键 |
-| `SYSTEM_TEMPLATE` | 把五个标签装配成 system 的 minijinja 模板 |
+| `BASE_SYSTEM_RULES` | 内置基础规则（`rules/builtin/base/*.md`）：记忆系统 / 全局规则引擎 / `AGENTS.md` 解析 / 子代理文件标准 / 工具调用规范 / 执行纪律。进 system 的 `base` 段，**先于角色，任何角色都在场** |
+| `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `Default.md`（项目/角色文件可只替换这一段） |
+| `prompt_builtin/Default.md` | Coder 身份正文（人格 / 工程准则：最小修改、可维护性、改完主动验证 / 角色锚定） |
+| `MECHANISM` | 规则与记忆的机制说明（`prompt_builtin/mechanism.md`）：规则四档、同名覆盖、写在哪一层、记忆 frontmatter 键 |
+| `SYSTEM_TEMPLATE` | 把六个标签装配成 system 的 minijinja 模板 |
 
 \* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。
-行为要求现在住 `AGENTS.md` / `.coder/rules/` / 内置身份正文 / 工具 `description`。
+行为要求现在住 `AGENTS.md` / `.coder/rules/` / `rules/builtin/base/` / 工具 `description`。
+
+**优先级**：内置基础规则 > 项目 `AGENTS.md` / `.coder/rules/` > 角色专属指令。
+项目规则可以把基础规则具体化，但不能放宽安全红线与工具协议；角色只改工作方式与交付风格。
 
 **宿主规则层已删除（`crates/common/build-in-rules/` 下的 11 份 `coder-*.md`，2026-12 整层移除）**：
-行为条款并入 `Default.md`，机制说明搬成 `MECHANISM`；`common` 的 rust-embed 内嵌与
+行为条款搬到 `rules/builtin/base/`，机制说明搬成 `MECHANISM`；`common` 的 rust-embed 内嵌与
 `rules::host` 释放模块已删除。旧版本的磁盘副本不做清理或兼容。
 
 内置正文**不参与规则层叠**、不与用户规则同名冲突、也不可通过文件覆盖（只能改代码）。
@@ -506,14 +513,16 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
   不再因超预算丢弃段。
   该门禁文件仍在，但只剩**容量**两项：记忆条数 ≤60 与每条记忆必须有 `description`
   （那两条守的是「静默丢东西」，不是字节数）。
-- **身份与规则层分家**：`DEFAULT_ROLE` 承载身份与行为条款（2026-12 起宿主规则层的条款已并入）；
+- **身份与基础规则分家**：`DEFAULT_ROLE` 只承载 Coder 人格与工程准则；
+  执行纪律、安全边界、记忆 / 规则 / 子代理 / 工具协议住在 `rules/builtin/base/`
+  （`BASE_SYSTEM_RULES`，进 `base` 段，先于角色）。
   工作区级行为要求进 `AGENTS.md` / `.coder/rules/`（`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除）。
   客观事实（路径 / 端口 / 库名 / 编码口径）以代码与实测为准，不写进提示词；
   其中**规则与记忆这两套机制怎么用**住 `MECHANISM`（`prompt_builtin/mechanism.md`）。
-  跨工具**调用形状**住在工作区规则 `.coder/rules/工具调用纪律.md`——它随项目走，
-  不是每个 agent 都必须一样。
+  跨工具**调用形状**的通用条款住在 `base/tools.md`，本项目的细则住
+  `.coder/rules/工具调用纪律.md`。
 
-**指令来源只有一条路径**：system = minijinja 模板把五个标签装配而成；项目能改的只有
+**指令来源只有一条路径**：system = minijinja 模板把六个标签装配而成；项目能改的只有
 追加段（`.coder/append_system.md`）。身份只能选角色（`Agents/<id>.md`），
 `.coder/system.md` / `.pi/system.md` 两个工作区身份文件**已删除**。
 项目级要求写进 `AGENTS.md` 或 `.coder/rules/` 下的 `*.md`（需要正文每轮注入就标 `alwaysApply: true`）。
@@ -990,8 +999,9 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 主 agent **只有一条 system 装配路径**；身份可以选，但没有预设或编排模式（团队编排已删除）：
 
-1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**五个标签**装配而成：
-   `<role>` / `<rules>` / `<memory>` / `<capabilities>` / `<env>`。
+1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**六个标签**装配而成：
+   `base` / `role` / `rules` / `memory` / `capabilities` / `env`。
+   `base` 是内置基础规则 `BaseSystemRules`，先于角色下发，角色文件替换不到它。
    每个变量住哪、为什么这么分，见 `docs/DESIGN-system-instruction.md`。
 2. **身份来源按这条链选一个**（`identity::load`，命中即停）：
 
@@ -999,13 +1009,13 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    | --- | --- | --- |
    | 1 | 会话绑定的角色（`<数据目录>/Agents/<id>.md`，按会话锁定） | `角色 <id>` |
    | 2 | 全局默认角色（同一目录，`agent_role` 设置） | `角色 <id>` |
-   | 3 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；显示名是 `roles::DEFAULT_NAME`，id 仍是 `worker`） | `内置 Default` |
+   | 3 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；显示名是 `roles::DEFAULT_NAME` = `Coder`，id 仍是 `worker`） | `内置 Coder` |
 
    **身份只有这一条来源链**：`.coder/system.md` 与 `.pi/system.md` 两个工作区身份文件
    已删除（操作者要求不再兼容其它编程工具的配置），写了也不生效。
-   内置身份（`Default.md`）**只装人格**；执行纪律住在
-   `crates/app/src/rules/builtin/discipline.md`（`DISCIPLINE`，进 `<rules>` 段开头，
-   **任何角色都在场**）——所以换 `role` 不会把纪律一并换掉（2026-12 末之前会，那是真实缺陷）。
+   内置身份（`Default.md`）**只装人格与 Coder 工程准则**；执行纪律、安全边界、记忆 / 规则 /
+   子代理 / 工具协议住在 `rules/builtin/base/`（`BASE_SYSTEM_RULES`，进 system 的 `base` 段，
+   **先于角色，任何角色都在场**）——所以换 `role` 不会把纪律一并换掉。
 3. **没有档位（tier）这一维**：没有任何内置行为契约会被无条件注入。想要「更轻」就把身份本身写轻；
    读数类事实以代码与实测为准。
 4. 追加文件是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
@@ -1973,13 +1983,13 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 （输出必须逐字节稳定，否则每次跑都抖一下上游前缀缓存）。
 
 **没有驱逐，就没有「写进去却不在索引里」这回事**；代价是索引随条目数增长，每轮都买一次 token，
-所以收拾旧条目只能靠写者主动做：合并同主题、删过程叙述、过期的就地改（见 `mechanism.md`
-的「记忆：什么该记、怎么收拾」）。
+所以收拾旧条目只能靠写者主动做：合并同主题、删过程叙述、过期的就地改（见
+`rules/builtin/base/memory.md` 的 `Write triggers` 与 `Update and maintenance`）。
 `frontend/gates/contextBudget.test.mjs` 盯的是剩下那件事：每条都有 `description`
 （缺 description 时索引行回退到正文首行且**不剥 markdown**，`# 标题` 会连井号一起进提示词）。
 索引体量阀值与条数阀值均已按要求删除。
-行为口径是内置身份正文（`Default.md` 的记忆与技能沉淀两节：何时落笔、负结果怎么记、什么时候做成技能）
-与 `mechanism.md`（分层、元数据、怎么收拾）。
+行为口径是内置基础规则 `rules/builtin/base/memory.md`（短期 / 长期记忆、检索与写入触发、
+负结果怎么记、什么时候做成技能）与 `mechanism.md`（路径速查、元数据 frontmatter）。
 
 二进制与读取失败逐条跳过，非 UTF-8 编码（GBK 等）经 `encoding::decode_file_bytes` 正确转码，
 绝不阻塞任务。

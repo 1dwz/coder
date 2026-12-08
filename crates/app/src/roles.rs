@@ -76,7 +76,10 @@ pub const DEFAULT_ID: &str = "worker";
 /// 唯一来源：`/api/agents` 的清单与正文两处都用它，不要再写字面量（曾经两处各写一份
 /// `"Worker"`，改名时漏一处就会出现「清单叫 Default、点开叫 Worker」）。
 /// 与 `DEFAULT_ID` 分开是有意的——见 [`DEFAULT_ID`] 的注释。
-pub const DEFAULT_NAME: &str = "Default";
+///
+/// 2026-12 目标要求「默认启动角色绑定为 Coder」：id 仍是 `worker`（settings 里已存的值、
+/// 接口路径参数与同名判据都靠它），只改显示名。
+pub const DEFAULT_NAME: &str = "Coder";
 
 /// 全局默认角色存放在 settings 里的键（值就是角色 id 本身）。
 pub const DEFAULT_KEY: &str = "agent_role";
@@ -135,7 +138,8 @@ const BUILTINS: &[Builtin] = &[
 ///
 /// 它是「可派发的角色」清单里那一行的人读说明，也是 `/api/agents` 的字段。
 /// 写一句「什么时候派它」，不是复述名字。
-const WORKER_DESC: &str = "通用执行者：能自己把一件自包含的事做完（读代码、改代码、跑验证）";
+const WORKER_DESC: &str =
+    "Coder / 通用执行者：面向工程落地，按最小修改原则实现并自己跑验证，把一件自包含的事做完";
 
 /// 外部角色目录里的示例文件：目录为空时写一份，让用户知道格式。
 pub const EXAMPLE_FILE: &str = "example.md";

@@ -84,8 +84,10 @@ crates/app/src/
   system_prompt.rs             上下文段（Section + render_sections）：技能 / lazy MCP / 命令三段
                                每轮进 <capabilities>，工作区不存在提示走首轮 user 消息
   prompt_render.rs             system 装配：minijinja 模板渲染 + env 段生成 + 模型热切换时的 env 刷新
-  prompt_builtin.rs            内置提示词与内置正文（身份 DEFAULT_ROLE / SYSTEM_TEMPLATE）；
+  prompt_builtin.rs            内置提示词与内置正文（身份 DEFAULT_ROLE / TEMPLATE）；
                                身份正文住同目录的 prompt_builtin/Default.md（include_str! 内嵌）
+  rules/builtin/base/          基础规则 BaseSystemRules（记忆 / 规则引擎 / AGENTS.md / 子代理 /
+                               工具协议 / 执行纪律），进 system 的 base 段，先于角色
   event.rs                     前后端事件契约（ChatEvent）与终态帧构造——跨层契约，
                                不依赖任何业务实现（从 agent/ 迁出，见 lib.rs 的模块注释）
   http_respond.rs              HTTP 响应构造与错误出口（auth 与 routes 共用）

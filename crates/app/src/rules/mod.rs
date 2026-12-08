@@ -20,11 +20,13 @@
 //! # 来源与层叠
 //!
 //! 1. 工作区根 `AGENTS.md`（社区通用约定文件）——**恒全量**，不解析 frontmatter；
-//! 2. 全局层 `<数据目录>/rules/`（这台机器上所有工作区共用）；
-//! 3. 工作区层 `<工作区>/.coder/rules/`（子目录递归收集）。
+//! 2. 子目录 `AGENTS.md`——**按子树作用域**：只有本会话在该子树内读写过文件时才注入正文
+//!    （`globs = <子树>/**`）；越近的文件越具体，冲突时优先于祖先。
+//! 3. 全局层 `<数据目录>/rules/`（这台机器上所有工作区共用）；
+//! 4. 工作区层 `<工作区>/.coder/rules/`（子目录递归收集）。
 //!
-//! **只有工作区根那一份 `AGENTS.md`**：子目录里的 `AGENTS.md` 不被收集（`collect` 只 join
-//! 一次根路径），想按子树分组就把规则放进 `.coder/rules/` 的子目录。
+//! 子目录 `AGENTS.md` 是根文件的**增量**，不替代它；两者都不能放宽内置基础规则
+//! （`builtin::BASE_SYSTEM_RULES`，先于角色与项目规则下发）。
 //!
 //! 层叠 **全局 < 工作区**，同名时更具体的一层胜出。
 //! 两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
@@ -48,12 +50,12 @@
 //!
 //! | 内容 | 落点 |
 //! |---|---|
-//! | **执行纪律**（防注入 / 授权半径 / 反偷懒 / 交付判据）：换任何角色都不许丢 | `crates/app/src/rules/builtin/discipline.md`（[`builtin::DISCIPLINE`]，**任何角色都在场的 `<rules>` 段开头**，改完必须重编部署） |
-//! | 身份与人格（这个人是谁、语气、锚定） | `crates/app/src/prompt_builtin/Default.md`（`include_str!` 进 `<role>`，**改完必须重编部署**） |
+//! | **基础规则**（优先级 / 执行纪律 / 记忆 / AGENTS.md / 子代理 / 工具）：换任何角色都不许丢 | `crates/app/src/rules/builtin/base/`（[`builtin::BASE_SYSTEM_RULES`]，**任何角色都在场的 base 段**，改完必须重编部署） |
+//! | 身份与人格（这个人是谁、语气、锚定） | `crates/app/src/prompt_builtin/Default.md`（`include_str!` 进 role 段，**改完必须重编部署**） |
 //! | 规则 / 记忆的机制怎么工作（写在哪、怎么触发、同名怎么覆盖） | `crates/app/src/prompt_builtin/mechanism.md`（`{{ mechanism }}` 进 `<rules>` 段末尾） |
 //! | 只对本工作区生效的行为约束 | 工作区根 `AGENTS.md` 或 `.coder/rules/` 下的 `.md` |
 //!
-//! **纪律与人格分居两个载体**（2026-12）：角色文件是整份替换 `<role>` 的，纪律住在身份正文里
+//! **基础规则与人格分居两个载体**（2026-12）：角色文件整份替换 role 段，纪律住在身份正文里
 //! 就会跟着角色一起没——那条失败模式是「换人格时把安全边界也换掉了」，而且零反馈。
 //!
 //! 只认 `*.md`（Cursor 只认 `.mdc`，纯 markdown 走 `AGENTS.md`；本仓的统一扩展名是 `.md`）。
@@ -71,7 +73,8 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-/// 内置纪律：任何角色都生效的执行纪律，随 `<rules>` 段下发（见 [`builtin::DISCIPLINE`]）。
+/// 内置基础规则：任何角色、任何工作区都在场的 `BaseSystemRules`（见
+/// [`builtin::BASE_SYSTEM_RULES`]），由 system 的 base 段下发。
 pub mod builtin;
 
 /// 工作区根级 agent 指令约定文件
@@ -82,6 +85,32 @@ pub const PREVIEW_CHARS: usize = 200;
 pub const MAX_RULE_DESC_CHARS: usize = 120;
 /// 规则目录递归深度上限（子目录是组织手段，不是嵌套无限的理由）。
 pub const MAX_RULE_DEPTH: usize = 4;
+
+/// 子目录 `AGENTS.md` 的遍历深度上限：与规则目录同口径，防止在超大仓库里无界下钻。
+const AGENTS_MAX_DEPTH: usize = MAX_RULE_DEPTH;
+
+/// 收集子目录 `AGENTS.md` 时**整名跳过**的目录：依赖、构建产物与版本库元数据。
+///
+/// 这些目录里的 `AGENTS.md` 不是项目指令（它们是别人的包、缓存或产物），而遍历它们
+/// 在真实仓库里可能多扫几十万个文件。隐藏目录另由「名字以点开头」统一跳过。
+const AGENTS_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".svn",
+    ".hg",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".idea",
+    ".vscode",
+    ".cache",
+    ".tmp",
+];
+
 /// 唯一认的规则扩展名。
 pub const RULE_EXT: &str = "md";
 
@@ -195,6 +224,8 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
     ) {
         out.push(rule);
     }
+    // 1b) 子目录 AGENTS.md：按子树作用域（globs = <子树>/**）增量补充。
+    collect_subdir_agents(root, &mut out);
 
     // 2) `<数据目录>/rules/`：全局层（本机所有工作区共用）
     let dir = crate::paths::rules_dir();
@@ -265,6 +296,76 @@ fn walk_rule_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if ft.is_dir() {
             walk_rule_files(&e.path(), depth + 1, out);
         } else if ft.is_file() && is_rule_file(&name) {
+            out.push(e.path());
+        }
+    }
+}
+
+/// 收集子目录 `AGENTS.md`，每条变成一个**子树作用域**的 Glob 规则。
+///
+/// - 名字带子树，别于根文件：`AGENTS.md (sub/dir)`；根文件仍叫 `AGENTS.md`。
+/// - `globs = [<子树>/**]`：只有本会话在该子树内读写过文件时才注入正文；未命中时
+///   只列介绍行（模型知道它存在，按路径读）。
+/// - 不解析 frontmatter、正文逐字保留：与根 `AGENTS.md` 同一契约。
+/// - 遍历跳过隐藏目录与依赖 / 构建产物目录，深度上限 [`AGENTS_MAX_DEPTH`]。
+fn collect_subdir_agents(root: &Path, out: &mut Vec<Rule>) {
+    let mut files: Vec<PathBuf> = Vec::new();
+    walk_agents_files(root, 0, &mut files);
+    files.sort();
+    for path in files {
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let Ok(rel) = parent.strip_prefix(root) else {
+            continue;
+        };
+        // 根目录那一份由 `collect` 单独处理（它是恒全量档，不是子树档）。
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        let name = format!("{AGENTS_FILE} ({rel})");
+        let Some(mut rule) = read_rule(&path, &name, true, RuleLayer::Project) else {
+            continue;
+        };
+        if rule.body.trim().is_empty() {
+            continue;
+        }
+        rule.description = first_line(&rule.body);
+        // 子目录文件是**增量**：不进 Always 档，只在子树被碰过时展开。
+        rule.always_apply = false;
+        rule.globs = vec![format!("{rel}/**")];
+        out.push(rule);
+    }
+}
+
+/// 递归查找 `AGENTS.md`（不跟随目录链接、跳过隐藏项与 [`AGENTS_SKIP_DIRS`]）。
+fn walk_agents_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > AGENTS_MAX_DEPTH {
+        tracing::warn!(
+            "AGENTS.md 遍历深度超过 {AGENTS_MAX_DEPTH}: {}",
+            dir.display()
+        );
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return; // 目录不存在 / 不可读 = 该子树没有项目指令，正常情况
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if AGENTS_SKIP_DIRS
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            walk_agents_files(&e.path(), depth + 1, out);
+        } else if ft.is_file() && name == AGENTS_FILE {
             out.push(e.path());
         }
     }
@@ -372,24 +473,6 @@ fn first_line(body: &str) -> String {
     crate::text::truncate_chars(line, MAX_RULE_DESC_CHARS)
 }
 
-/// 把内置纪律写进规则段开头（[`render_for_prompt`] 与 [`render_full_for_prompt`] 共用）。
-///
-/// **两条链共用这一个实现**：块标题与引导句只要有一处不一样，同一条纪律就会以两种开头
-/// 出现在两个上下文里，而上游前缀缓存按逐字节前缀命中（重排一次 = 整份 prefill 重算）。
-///
-/// 块标题用 `## `，正文节标题用 `### `——两者是嵌套关系（`discipline.md` 里的标题从 `## `
-/// 降过一级，就是为了不跟外层抢层级）。
-fn render_builtin_discipline(out: &mut String) {
-    let discipline = self::builtin::DISCIPLINE.trim();
-    if discipline.is_empty() {
-        return;
-    }
-    out.push_str("## 内置规则（任何角色都生效）\n");
-    out.push_str("由宿主随版本下发。换角色文件不会换掉这一层：\n\n");
-    out.push_str(discipline);
-    out.push_str("\n\n");
-}
-
 /// 渲染 system 的**规则部分**：`AGENTS.md` 全文 → 全局规则 → 工作区规则。
 ///
 /// `touched` 是本轮「上下文里的文件」（相对工作区、正斜杠），用于 `globs` 判定；
@@ -401,10 +484,8 @@ fn render_builtin_discipline(out: &mut String) {
 pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
     let mut out = String::new();
 
-    // 0) 内置纪律：**在 AGENTS.md 之前**，任何角色都在场。
-    //    它住 `<rules>` 而不是 `<role>`，因为角色文件是整份替换 `<role>` 的——
-    //    纪律跟着角色消失就是「换人格顺便换掉安全边界」。
-    render_builtin_discipline(&mut out);
+    // 内置基础规则**不在这里**：它由 system 模板的 base 段独立下发
+    // （`rules::builtin::BASE_SYSTEM_RULES`），先于角色与项目规则。
 
     // 1) AGENTS.md（工作区硬约束，恒全量）
     if let Some(agents) = rules.iter().find(|r| r.name == AGENTS_FILE) {
@@ -465,13 +546,9 @@ pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
 pub fn render_full_for_prompt(rules: &[Rule]) -> String {
     let mut out = String::new();
     // 30 万字符量级：按正文总长一次预留，省掉多次扩容与拷贝。
-    // 内置纪律也要算进去（它恒在，不随 `rules` 变化）。
-    out.reserve(
-        rules.iter().map(|r| r.body.len() + 64).sum::<usize>() + self::builtin::DISCIPLINE.len(),
-    );
+    out.reserve(rules.iter().map(|r| r.body.len() + 64).sum::<usize>());
 
-    // 0) 内置纪律：与 [`render_for_prompt`] 同一块标题、同一份正文（两条链口径一致）。
-    render_builtin_discipline(&mut out);
+    // 内置基础规则不在这条链里：优化指令只优化用户草稿，不复制 system 的 base 段。
 
     // 1) AGENTS.md（工作区硬约束）：仍然单独成块、不套 `###`，与主对话的口径一致。
     if let Some(agents) = rules.iter().find(|r| r.name == AGENTS_FILE) {

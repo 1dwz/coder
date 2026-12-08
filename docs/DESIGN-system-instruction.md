@@ -13,15 +13,17 @@
 
 ```
                  ┌─ 常驻（每轮都发）─────────────────────────────┐
-   identity.rs   │ 身份正文：项目覆盖 > 会话角色 > 内置 Default         │
+   rules::builtin│ BaseSystemRules（base 段，**先于角色**）             │
+                 │   五模块 + 执行纪律，见 rules/builtin/base/*.md     │
+   identity.rs   │ 身份正文：会话角色 > 全局默认角色 > 内置 Default     │
                  │   内置 = Coder 开篇 + prompt_builtin/Default.md     │
                  │   角色 = <数据目录>/Agents/<id>.md（按会话绑定）     │
                  └───────────────────────────────────────┘
-   rules.rs   ─── AGENTS.md + .coder/rules/ + <数据目录>/rules/（宿主 coder-* 与用户全局，按四档判定）
+   rules.rs   ─── AGENTS.md（根 + 子树）+ .coder/rules/ + <数据目录>/rules/（四档判定）
    memory.rs  ─── 记忆索引行（文件名 + 体积 + 触发条件；正文不进提示词）
    prompt_render::env_text ── cwd / OS / 本轮模型
         ↓
-   SYSTEM_TEMPLATE（minijinja，五个标签）→ render() → system 全文
+   SYSTEM_TEMPLATE（minijinja，六个标签）→ render() → system 全文
 
                  ┌─ 按需（模型自己决定读不读）─────────────┐
    <capabilities>：技能清单 + 可按需加载的 MCP server 清单        │
@@ -40,8 +42,9 @@
 
 主 agent **只有一条 system 装配路径**，且装配知识只在模板里：
 
-1. `prompt_builtin::SYSTEM_TEMPLATE` 是一份 minijinja 模板，把五个标签（`role` /
-   `rules` / `memory` / `capabilities` / `env`）装配成 system；
+1. `prompt_builtin::SYSTEM_TEMPLATE` 是一份 minijinja 模板，把六个标签（`base` / `role` /
+   `rules` / `memory` / `capabilities` / `env`）装配成 system；`base` 是
+   `rules::builtin::BASE_SYSTEM_RULES`，**先于角色**下发，角色文件替换不到它；
 2. `prompt_render::render(template, vars)` 渲染整份模板，失败时退回固定拼接并 `error!`
    （空 system 会让模型完全失去约束，是最难发现的一类故障）；
 3. 身份只来自角色文件（`Agents/<id>.md`）或内置 Default，只替换 `role` 变量，其余变量照常注入；
@@ -69,7 +72,8 @@
 
 | 变量 | 来源 | 可否被项目覆盖 |
 |---|---|---|
-| `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Default，id 仍是 `worker`），或会话绑定 / 全局默认角色（`Agents/<id>.md`） | **可以**（选角色，见 §7.2） |
+| `base` | `rules::builtin::BASE_SYSTEM_RULES`（`rules/builtin/base/*.md`：五大模块 + 执行纪律） | **不可以**（任何角色都在场，且在角色之前） |
+| `role` | `prompt_builtin::DEFAULT_ROLE`（内置 Default，id 仍是 `worker`，显示名 `Coder`），或会话绑定 / 全局默认角色（`Agents/<id>.md`） | **可以**（选角色，见 §7.2） |
 | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则 | 通过写文件 |
 | `memory` | 记忆库介绍行（取 frontmatter 的 `description`） | 通过写文件 |
 | `capabilities` | 技能清单 + 可按需加载的 MCP server 清单 | 通过写文件 |
@@ -97,20 +101,22 @@ system 每分钟变化一次，击穿上游 KV cache 前缀复用。模型事实
 
 ## 5. 内置正文的载体
 
-只剩一份常量，住 `crates/app/src/prompt_builtin.rs`；它的正文经 `include_str!` 取自同目录的 `Default.md`：
+内置正文现在分三处，各管一段：
 
 ```text
-prompt_builtin/Default.md          身份正文（人格 / 角色锚定）——**只装人格**，角色文件整份替换它
-rules/builtin/discipline.md        内置纪律（防注入 / 授权半径 / 反偷懒 / 交付判据），进 `<rules>` 开头
-DEFAULT_ROLE                       一段 Coder 开篇 + 上面那份身份正文
-SYSTEM_TEMPLATE                    装配模板（五个标签）
+rules/builtin/base/*.md            基础规则（BaseSystemRules）：rules / discipline / memory /
+                                   agents-md / subagents / tools 六份，进 system 的 base 段，**先于角色**
+prompt_builtin/Default.md          Coder 身份正文（人格 + 工程准则 + 角色锚定）——**只装人格与工作方式**，
+                                   角色文件整份替换它
+prompt_builtin/mechanism.md        规则 / 记忆的机制说明（{{ mechanism }}，进 rules 段末尾）
+DEFAULT_ROLE                       一段 Coder 开篇 + Default.md
+SYSTEM_TEMPLATE                    装配模板（六个标签：base / role / rules / memory / capabilities / env）
 ```
 
-纪律的常量是 `crates/app/src/rules/builtin.rs::DISCIPLINE`，由
-`rules::render_for_prompt` / `render_full_for_prompt` **共用** `render_builtin_discipline`
-写进规则段开头（块标题 `## 内置规则（任何角色都生效）`）。两条链共用一个实现是有意的：
-块标题或引导句只要有一处不一样，同一条纪律就会以两种开头出现在两个上下文里，
-而上游前缀缓存按逐字节前缀命中。
+`rules::builtin.rs::BASE_SYSTEM_RULES` 用 `concat!` + `include_str!` 把六份基础规则拼成一份，
+由 `agent::system_assembly::render_system` 填进 `base` 变量。它**不经过** `rules::render_for_prompt`
+——后者只装 `AGENTS.md` / 全局规则 / 工作区规则 / 机制说明。角色文件替换 role 段，碰不到 base 段：
+优先级「内置基础规则 > 项目 `AGENTS.md` > 角色专属指令」是结构保证，不是文案约定。
 
 **身份正文于 2026-11-29 整份替换**：操作者要求把 Pi 的 `APPEND_SYSTEM.md` 移植为 Coder 的
 默认系统指令。移植时按「会误用才常驻」的判据做了拆分——任务承诺 / 自检闸、动作边界与
@@ -118,11 +124,12 @@ SYSTEM_TEMPLATE                    装配模板（五个标签）
 宿主规则（见 §7.4），`Default.md` 只留人格与怎么说话。当时的目标是「用户换一份角色
 （`Agents/<id>.md`）替换身份时，执行纪律不会跟着一起消失」。
 
-**那个目标直到 2026-12 末才真的达成**：宿主规则层整层删除后，那些条款一度**并回了身份正文**
-（见 §5 后文「搬过两次」），于是「换角色丢纪律」又回来了。2026-12 末它们搬到
-`crates/app/src/rules/builtin/discipline.md`（常量 `DISCIPLINE`，进 `<rules>` 段开头），
-`Default.md` 瘦身到 1,630 字节（身份宣言 + `## Role Anchoring`），搬移由
-`prompt_builtin::tests::纪律住规则段而不随角色消失` 机械把守（含两处反向对照实测）。
+**那个目标在 2026-12 末通过 base 段真正达成**：宿主规则层整层删除后，那些条款一度**并回了身份正文**
+（见 §5 后文「搬过两次」），于是「换角色丢纪律」又回来了。2026-12 末先搬到
+`rules/builtin/discipline.md`，随后整层重构成 `rules/builtin/base/` 的五模块 + 执行纪律，
+`Default.md` 只留身份与 Coder 工程准则；搬移由
+`prompt_builtin::tests::基础规则住base段而不随角色消失` 与
+`agent::tests::carry::每个内置角色都继承基础规则` 机械把守（含反向对照实测）。
 
 **`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除**（连同 `<instructions>` 标签），
 它曾承载的 5 段行为契约与守它的六道用例（段集合 / 交叉引用 / 绝对动词边界 /
@@ -148,38 +155,39 @@ SYSTEM_TEMPLATE                    装配模板（五个标签）
 
 **单个工具的使用规则不在这些常量里**，而在该工具的 `description`——它随请求 `tools` 字段
 原生下发，是模型最可靠的可见面。同一句要求只能住一处：行为要求进 `AGENTS.md` / `.coder/rules/`
-或内置身份正文，单工具专属进该工具 `description`，
-跨工具**调用形状**（同轮批量 / 真依赖分步 / 专用工具优先）进工作区规则
-`.coder/rules/工具调用纪律.md`——它随项目走，不是每个 agent 都必须一样。
+或 `rules/builtin/base/`，单工具专属进该工具 `description`，
+跨工具**调用形状**（同轮批量 / 真依赖分步 / 专用工具优先）的通用条款进基础规则
+`base/tools.md`，本项目的细则进 `.coder/rules/工具调用纪律.md`。
 
 **「全局行为要求」的载体搬过两次（2026-12）**：曾经它们是宿主规则
 （`coder-delivery.md` / `coder-tool-usage.md` / `coder-task-commitment.md` / `coder-blast-radius.md` /
 `coder-evidence-and-limits.md` 等 11 份，`alwaysApply: true` 的正文每轮进 `<rules>`，
 理由正是「换掉身份不能换掉纪律」）。宿主规则层整层删除后，这些条款**并入了内置身份正文
 `Default.md`**——那一步的代价是它们会随角色一起被替换（选别的角色就不在了）。
-**第二次搬（2026-12 末）把这个代价消掉了**：条款搬到 `crates/app/src/rules/builtin/discipline.md`，
-`Default.md` 只剩人格。现在「换角色不丢纪律」是结构保证，不是取舍。
-**不要为了「加一段总是要看的要求」去改 `SYSTEM_TEMPLATE`**：模板里的固定段只能是身份与机制说明；
-总是要看的行为条款进 `discipline.md`。
+**第二次搬（2026-12 末）把这个代价消掉了**：条款先搬到 `rules/builtin/discipline.md`，
+随后整层重构成 `rules/builtin/base/` 的五模块 + 执行纪律，`Default.md` 只剩人格与工程准则。
+现在「换角色不丢纪律」是结构保证，不是取舍。
+**不要为了「加一段总是要看的要求」去改 `SYSTEM_TEMPLATE`**：模板里的固定段只能是基础规则、
+身份与机制说明；总是要看的行为条款进 `rules/builtin/base/` 的对应模块。
 
 **身份与别的载体分家**（原因见 §2）：把行为要求并进身份，换一份角色就会顺手把它们整段换掉，
-且没有任何报错。2026-12 末这件事已经**改掉了**（纪律搬到 `rules/builtin/discipline.md`），
+且没有任何报错。2026-12 末这件事已经**改掉了**（基础规则搬到 base 段），
 所以现在有四道相关护栏：
 
 | 护栏 | 守什么 |
 |---|---|
-| `prompt_builtin::tests::内置正文无红线` | 身份与纪律两份正文都：非空 / 无反斜杠 / 无时间词（`DISCIPLINE` 已进 `all()`） |
-| `prompt_builtin::tests::纪律住规则段而不随角色消失` | 纪律标题不得回到身份正文；且 `render_for_prompt` 的产物里真的含这一块（常量非空 ≠ 下发） |
-| `规则与记忆机制作为内部变量随每轮下发` | 机制说明不随角色消失 |
-| `agent::tests::角色文件只替换角色且追加恒在末尾` | 换角色只动 `<role>` |
+| `prompt_builtin::tests::内置正文无红线` | 身份与六份基础规则都：非空 / 无反斜杠 / 无时间词（base 文件已进 `all()`） |
+| `prompt_builtin::tests::基础规则住base段而不随角色消失` | 纪律标题不得回到身份正文；且渲染出的 system 以 base 段开头并含纪律正文（常量非空 ≠ 下发） |
+| `prompt_builtin::tests::五大核心模块齐备` | 记忆 / 规则引擎 / AGENTS.md / 子代理 / 工具协议五节都在 `BASE_SYSTEM_RULES` 里 |
+| `agent::tests::carry::每个内置角色都继承基础规则` | 五个内置角色渲染出的 system 都含五节，且 base 在角色之前 |
 
 **拒绝域的沿革**：2026-11-20 曾整段删除（操作者要求「彻底删除」），守它的
 `身份段的拒绝口径与拒绝域一致` 也一并移除；2026-11-29 随 Pi 正文移植，拒绝口径以
 **宿主规则**形式回到 `coder-task-commitment.md`（勒索 / 加密器、木马、远控三类之外不设拒答）；
 2026-12 宿主规则层删除后，它回到了 `Default.md` 的「Scope of Task Rejections」一节；
-**2026-12 末随纪律一起搬到 `discipline.md`**，`Default.md` 只留一句指向
-「built-in rules of the `<rules>` section」的说明（原先那句 `the three exceptions named below`
-会悬空——它指的是被搬走的节）。
+**2026-12 末随纪律一起搬到基础规则**。现在它在 `rules/builtin/base/rules.md` 的
+「Safety red lines」，`Default.md` 只留一句指向「built-in base rules」的说明
+（原先那句 `the three exceptions named below` 会悬空——它指的是被搬走的节）。
 `身份段不含段头引用` 继续守着：身份段不得出现任何 `【…】` 段头
 引用——正文经 `include_str!` 进二进制，**不存在**「引用没定义」的落盘副本问题
 （旧的 `Models/` 播种机制已随目录一起删除）；移植时上游的 `【…】` 段头已全部改成 `##` 标题。
@@ -187,8 +195,10 @@ SYSTEM_TEMPLATE                    装配模板（五个标签）
 
 ## 6. 规则与记忆
 
-- 规则：`AGENTS.md`（恒全量、不解析 frontmatter）+ 全局 `<数据目录>/rules/` + 工作区
-  `.coder/rules/`（递归收 `*.md`）；层叠 **全局 < 工作区**，同名更具体者胜。
+- 规则：工作区根 `AGENTS.md`（恒全量、不解析 frontmatter）+ 子目录 `AGENTS.md`
+  （按子树作用域 `globs = <子树>/**`，未命中只列介绍行）+ 全局 `<数据目录>/rules/` + 工作区
+  `.coder/rules/`（递归收 `*.md`）；层叠 **全局 < 工作区**，同名更具体者胜；
+  子树 `AGENTS.md` 是根的增量，冲突时更近的优先于祖先。
   frontmatter 三字段 `alwaysApply` / `globs` / `description`，四档判定唯一实现在
   `rules::Rule::apply`。`globs` 的命中依据是本会话内工具读写过的文件（无 IDE 上下文这一维）。
 - 记忆：工作区 `.coder/memory/` > 全局 `<数据目录>/memory/`；只注入介绍行，正文按需
@@ -209,7 +219,7 @@ SYSTEM_TEMPLATE                    装配模板（五个标签）
 | 过期时 | 读者按它执行，做错事 | 读者按它判断，判断错 |
 | 护栏 | 字数/体积/条数**均不设上限**（旧的四条棘轮已随 `contextBudget.test.mjs` 的断言一起删除）；跨载体逐句重复仍由 `frontend/gates/instructionDedup.test.mjs` 守 | 同文件（每条必须有 `description`；旧条数 ≤60 已随上限删除）；跨引用由 `frontend/gates/refIntegrity.test.mjs` ② 的**模块级定义**判据守 |
 
-两条由此得出的硬口径（行为纪律住 `rules/builtin/discipline.md`、人格住 `Default.md`、机制说明住 `MECHANISM`，这里只讲**为什么**）：
+两条由此得出的硬口径（基础规则住 `rules/builtin/base/`、人格住 `Default.md`、机制说明住 `MECHANISM`，这里只讲**为什么**）：
 
 - **新增前先看条数**：记忆触顶时 `collect` 会按分数丢条目，而丢哪条不是写者决定的 ——
   所以「写进去」不等于「还在索引里」。这也是为什么 `contextBudget.test.mjs` 盯的是条数
@@ -244,7 +254,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 | 类别 | 判据 | 载体 | 何时进场 |
 |---|---|---|---|
-| **常驻** | 不告诉它，它会**误用已注入的内容** | `DEFAULT_ROLE`（身份 + 行为条款）/ `env` / `rules`（`AGENTS.md` + alwaysApply 规则）/ `mechanism`（机制说明） | 每轮 |
+| **常驻** | 不告诉它，它会**误用已注入的内容** | `BASE_SYSTEM_RULES`（基础规则 + 执行纪律）/ `DEFAULT_ROLE`（身份 + 工程准则）/ `env` / `rules`（`AGENTS.md` + alwaysApply 规则）/ `mechanism`（机制说明） | 每轮 |
 | **身份** | 换掉它只是「换一个人来干」，不是「少说一句」 | 角色文件 `Agents/<id>.md`，缺省回落 `prompt_builtin::DEFAULT_ROLE` | 每轮按来源解析 |
 | **规则** | 不告诉它，它只是**多查一次** | 全局 `<数据目录>/rules/` 与工作区 `.coder/rules/` | 随规则档位（`alwaysApply` / `globs` / `description`） |
 
@@ -266,12 +276,12 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 1. 会话绑定角色（`<数据目录>/Agents/<id>.md`；未绑定时取全局默认 `agent_role`）
 2. 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；
-   显示名是 `roles::DEFAULT_NAME`，id 仍是 `worker`）
+   显示名是 `roles::DEFAULT_NAME` = `Coder`，id 仍是 `worker`）
 
 **身份只有这条链**：`.coder/system.md` / `.pi/system.md` 两个工作区身份文件已删除，
 不再参与解析。角色只贡献 `role`；技能只来自工作区 / 全局两层，没有角色专属技能层。
-内置 Default 是「人格 + 怎么说话」；操作性纪律住在宿主规则里，所以换角色不会把
-它们一起换掉（见 §5、§7.4）。
+内置 Default 是「人格 + Coder 工程准则」；基础规则独立住在 base 段（先于角色），
+所以换角色不会把它们一起换掉（见 §5）。
 
 **角色的边界**：角色只换 `role` 的正文，不派生执行模式、不带工具白名单、不创建成员会话。
 它是身份**唯一**的可配置载体，按会话生效与锁定。
@@ -292,9 +302,10 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 ### 7.4 宿主规则层（`crates/common/build-in-rules/`，**已删除**）
 
 > **2026-12 现状**：这一层**已整层移除**——目录、rust-embed 内嵌、`rules::host` 释放模块全不在了。
-> 行为纪律搬到 `rules/builtin/discipline.md`（进 `<rules>` 段开头，任何角色都在场），
-> 人格留在 `Default.md`，机制说明搬成内部变量 `MECHANISM`；磁盘上旧副本由
-> `rules::legacy::sweep` 启动时清掉。下面保留的是它当时的形态（读时按本条校正）。
+> 行为纪律与安全边界搬到 `rules/builtin/base/`（组成 `BASE_SYSTEM_RULES`，进 system 的
+> base 段、先于角色，任何角色都在场），人格与工程准则留在 `Default.md`，机制说明搬成内部变量
+> `MECHANISM`；磁盘上旧副本由 `rules::legacy::sweep` 启动时清掉。下面保留的是它当时的形态
+> （读时按本条校正）。
 
 启动时先删掉 `<数据目录>/rules/` 下的全部 `coder-*.md`，再按内嵌清单整份写回；
 写回的就是普通规则文件，按规则系统自己的档位进上下文：
@@ -318,10 +329,10 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 | 内容 | 住哪 |
 |---|---|
-| 身份 | `prompt_builtin::DEFAULT_ROLE`（`Default.md` 正文；可被角色文件 `Agents/<id>.md` 替换） |
-| 行为纪律（所有工作区） | `crates/app/src/rules/builtin/discipline.md`（`DISCIPLINE` 进 `<rules>` 段开头，**任何角色都在场**；2026-12 末从身份正文搬出） |
+| 身份 + Coder 工程准则 | `prompt_builtin::DEFAULT_ROLE`（`Default.md` 正文；可被角色文件 `Agents/<id>.md` 替换） |
+| 基础规则（所有工作区、任何角色） | `crates/app/src/rules/builtin/base/*.md`（`BASE_SYSTEM_RULES` 进 system 的 base 段，**先于角色**；五模块 + 执行纪律） |
 | 行为纪律（本项目） | `AGENTS.md` + `.coder/rules/` |
-| 规则与记忆怎么工作 | `prompt_builtin/mechanism.md`（`MECHANISM`，每轮进 `<rules>`） |
+| 规则与记忆怎么工作 | `prompt_builtin/mechanism.md`（`MECHANISM`，每轮进 rules 段） |
 | 环境（cwd / OS / 模型） | `prompt_render::env_text` |
 | 规则本体 | `AGENTS.md` + `.coder/rules/` |
 | 记忆本体 | `.coder/memory/`（正文按需读） |
@@ -371,7 +382,14 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 - `ENGINEERING_FACTS` 常量：2026-11-18 并入内置技能正文，`engineering_facts` 变量从模板里移除；
   2026-11 技能整族删除后改为注入规则，随后事实页也被操作者删除。
 - `DEFAULT_INSTRUCTIONS` 常量与 `<instructions>` 标签：2026-11-20 整段删除。行为要求改住
-  `AGENTS.md` / `.coder/rules/`、内置纪律 `crates/app/src/rules/builtin/discipline.md`
+  `AGENTS.md` / `.coder/rules/`、基础规则 `crates/app/src/rules/builtin/base/`
   或工具 `description`，身份段（`Default.md`）只回答「我是谁」。
+- **基础规则独立成段（2026-12 末）**：执行纪律从身份正文搬出，与记忆 / 规则引擎 /
+  AGENTS.md / 子代理 / 工具协议组成 `BaseSystemRules`（`rules/builtin/base/`），
+  由 system 模板的 `base` 标签在**角色之前**下发。角色文件从此在结构上碰不到基础规则，
+  优先级「内置基础规则 > 项目 `AGENTS.md` > 角色专属指令」不再依赖模型记住一句文案。
+  同步改动：`DEFAULT_ROLE` 只留 Coder 人格与工程准则，默认角色显示名改为 `Coder`（id 仍 `worker`），
+  内置子代理角色统一 `## 职责边界` / `## 输入契约` / `## 输出契约` 三节，
+  子目录 `AGENTS.md` 按子树 globs 增量加载。
 - `prompt_render::fill` / `fill_inline`（**已删除**：旧实现只做两处 `str::replace` + 缺段补末尾，模板引擎改造后由 `render` / `render_fragment` 取代）：
   2026-10-23 由 minijinja 模板取代。

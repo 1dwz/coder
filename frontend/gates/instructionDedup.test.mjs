@@ -72,9 +72,24 @@ const BUILTIN_CONSTS = [
  * 它展开（见 `rustConsts.mjs`），所以它**仍然参与**下面的英文散文判据——中文开篇
  * 只有两三句，cjk 长度仍远低于 20，登记在这里不代表豁免。
  */
+/**
+ * 内置基础规则（`BaseSystemRules`）也是内置语料。
+ *
+ * 2026-12 末从 `Default.md` / 规则段整层搬成 `rules/builtin/base/` 下的六份 Markdown，
+ * 组成 `rules::builtin::BASE_SYSTEM_RULES`，随 system 的 base 段每轮下发、任何角色都在场。
+ * 与 `AGENTS.md` / 工作区规则 / 角色文件逐句重复同样会把「改一处漏一处」放进来。
+ *
+ * **动态收集**：新增一个模块自动参与比较，不靠人记得补一行（手写清单的失效形态是静默的）。
+ */
+const BASE_DIR_REL = 'crates/app/src/rules/builtin/base'
+const BASE_FILES = readdirSync(fileURLToPath(new URL(`../../${BASE_DIR_REL}`, import.meta.url)))
+  .filter((f) => f.endsWith('.md'))
+  .sort()
+
 const LATIN_ONLY = new Set([
   'prompt_builtin::DEFAULT_ROLE（身份）',
-  'rules::builtin::DISCIPLINE（执行纪律）',
+  // 基础规则以英文条款为主，中文只在模块标题与少量小节标题上；按汉字度量天然接近 0。
+  ...BASE_FILES.map((name) => `${BASE_DIR_REL}/${name}`),
 ])
 
 /**
@@ -103,16 +118,6 @@ const RULE_FILES = readdirSync(RULES_DIR, { withFileTypes: true })
  * 仍随 `{{ mechanism }}` 每轮进 `<rules>`，所以与工作区规则逐句重复同样会把「改一处漏一处」放进来。
  */
 const MECHANISM_SRC = read('crates/app/src/prompt_builtin/mechanism.md')
-
-/**
- * 执行纪律也是内置语料（2026-12 从 `Default.md` 搬到 `crates/app/src/rules/builtin/discipline.md`，
- * 常量 `rules::builtin::DISCIPLINE`）。
- *
- * 它每轮随 `<rules>` 下发、任何角色都在场，与 `AGENTS.md` / 工作区规则逐句重复同样会把
- * 「改一处漏一处」放进来——而那两份正好是纪律最容易被抄一份过去的地方（都是行为条款）。
- * 它不在 `prompt_builtin.rs` 里，所以不走 `BUILTIN_CONSTS`，与 `MECHANISM` 同形单独列。
- */
-const DISCIPLINE_SRC = read('crates/app/src/rules/builtin/discipline.md')
 
 /**
  * 内置角色正文（`roles::BUILTINS` 里那四个非默认角色）也进比较面。
@@ -152,7 +157,7 @@ const CARRIERS = [
   ['search_code.description', read('crates/app/src/tools/search.rs')],
   ...RULE_FILES.map((name) => [`.coder/rules/${name}`, read(`.coder/rules/${name}`)]),
   ['prompt_builtin::MECHANISM（规则与记忆机制）', MECHANISM_SRC],
-  ['rules::builtin::DISCIPLINE（执行纪律）', DISCIPLINE_SRC],
+  ...BASE_FILES.map((name) => [`${BASE_DIR_REL}/${name}`, read(`${BASE_DIR_REL}/${name}`)]),
   ...ROLE_FILES.map((name) => [`${ROLES_DIR_REL}/${name}`, read(`${ROLES_DIR_REL}/${name}`)]),
 ]
 

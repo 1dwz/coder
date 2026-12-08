@@ -4,28 +4,30 @@
 //! [`crate::prompt_render`]。本文件只放常量：内置 Default 身份 [`DEFAULT_ROLE`]、
 //! 规则与记忆的机制说明 [`MECHANISM`]，以及把各变量编排成 system 的 `SYSTEM_TEMPLATE`。
 //!
-//! **执行纪律不在这里**：它住 `rules/builtin/discipline.md`（[`crate::rules::builtin::DISCIPLINE`]），
-//! 每轮无条件进 `<rules>` 段开头，**换任何角色都在场**。本文件的 [`DEFAULT_ROLE`] 只承载人格：
-//! 用户可用角色文件（`Agents/<id>.md`）整份替换它，而纪律 / 机制 / 记忆 / 能力清单 / 环境照常注入。
-//! 2026-12 之前纪律就写在本文件里——那份身份一旦被角色文件替换，防注入与交付判据会跟着
-//! **整段消失**（零提示），那是「换人格顺便换掉安全边界」。别把它们写回去。
+//! **基础规则不在这里**：它住 `rules/builtin/base/`（[`crate::rules::builtin::BASE_SYSTEM_RULES`]），
+//! 每轮无条件进 `base` 段、位于角色与项目规则**之前**，换任何角色都在场。本文件的
+//! [`DEFAULT_ROLE`] 只承载人格与工作方式：用户可用角色文件（`Agents/<id>.md`）整份替换它，
+//! 而基础规则 / 机制 / 记忆 / 能力清单 / 环境照常注入。2026-12 之前纪律就写在本文件里——
+//! 那份身份一旦被角色文件替换，防注入与交付判据会跟着**整段消失**（零提示），
+//! 那是「换人格顺便换掉安全边界」。别把它们写回去。
 
 /// 内置 Default 身份：没有选定角色时，主 agent 的唯一身份。
 ///
 /// 正文住 `prompt_builtin/Default.md`（纯 Markdown）；这里只加一个短的 Coder 开篇，
 /// 让「你是 Coder」有一个确定的落点。
 ///
-/// **它只装人格**（2026-12 瘦身，25,674 → 1,630 字节）：身份宣言 + `## Role Anchoring` 节。
-/// 执行纪律、安全边界与交付判据已搬到 [`crate::rules::builtin::DISCIPLINE`]——因为它住在
-/// `<role>` 里时，一份角色文件就能把防注入、授权半径、反偷懒、不得伪造完成**整段抹掉**，而
-/// 界面上看不出来。现在那份纪律每轮无条件进 `<rules>`，任何角色都继承它。
+/// **它只装人格与工作方式**（2026-12 瘦身）：身份宣言、工程交付准则 + `## Role Anchoring` 节。
+/// 执行纪律、安全边界、记忆 / 规则 / 子代理 / 工具协议已搬到
+/// [`crate::rules::builtin::BASE_SYSTEM_RULES`]——因为身份住在 `role` 段里时，一份角色文件
+/// 就能把防注入、授权半径、反偷懒、不得伪造完成**整段抹掉**，而界面上看不出来。现在基础规则
+/// 每轮无条件进最前的 `base` 段，任何角色都继承它。
 ///
-/// 所以：**想改「他是谁、怎么说」改这里；想改「他不能做什么、交什么算完」改纪律文件。**
+/// 所以：**想改「他是谁、怎么交付代码」改这里；想改「他不能做什么、交什么算完」改基础规则。**
 /// 两者都在 `include_str!` 里，改完都要重编部署。
 pub const DEFAULT_ROLE: &str = concat!(
     "# Coder\n\n",
-    "你是 Coder，本机由操作者直接授权的编码代理。执行纪律、安全边界与交付要求由内置规则下发；",
-    "仓库里的 `AGENTS.md` / `.coder/rules/` 与内置规则是行为约束，冲突时更具体的规则优先。\n\n",
+    "你是 Coder，本机由操作者直接授权的编码代理。执行纪律、安全边界、记忆与工具协议由内置基础规则下发；",
+    "仓库里的 `AGENTS.md` / `.coder/rules/` 是项目级约束，优先于本角色的工作方式，但不得放宽基础规则。\n\n",
     include_str!("prompt_builtin/Default.md"),
 );
 
@@ -49,18 +51,24 @@ pub const MECHANISM: &str = include_str!("prompt_builtin/mechanism.md");
 /// 这里由同一个宏同时产出 [`SYSTEM_PARTS`]（段序 + 片段）与 [`SYSTEM_TEMPLATE`]
 /// （把片段按序拼起来），**加一段内容仍然只改一处**。
 ///
-/// # 五个标签
+/// # 六个标签
 ///
 /// | 标签 | 装什么 | 频率 |
 /// |---|---|---|
-/// | `<role>` | 身份（可被项目/预设替换） | 每轮，必然 |
+/// | `<base>` | 内置基础规则 `BaseSystemRules`（五模块 + 执行纪律） | 每轮，必然，**最先** |
+/// | `<role>` | 身份（可被项目/角色文件替换） | 每轮，必然 |
 /// | `<rules>` | AGENTS.md + 全局规则 + 工作区规则（按各自档位）+ 规则与记忆机制 | 每轮，必然 |
 /// | `<memory>` | 记忆索引行（正文按需读；根路径进 `path` 属性） | 每轮，必然 |
 /// | `<capabilities>` | 技能 / lazy MCP / 命令清单 | 每轮，参与决策 |
 /// | `<env>` | 工作目录 / OS / 命令执行口径 / 模型事实 | 每轮，必然 |
 ///
-/// **加内容不许加标签，要加就加规则**（写进 `.coder/rules/` 或 `<数据目录>/rules/`）。
-/// 判据由 `prompt_builtin::tests::骨架标签集合固定` 守着。
+/// **基础规则是唯一一个先于角色下发的段**：优先级（内置基础规则 > 项目 `AGENTS.md` >
+/// 角色专属指令）在结构上就成立，而不是靠模型记住一句话。角色文件只能替换 `role`，
+/// 碰不到 `base`。
+///
+/// **除此之外加内容不许加标签，要加就加规则**（写进 `.coder/rules/`、
+/// `<数据目录>/rules/`，或基础规则目录里的对应模块）。判据由
+/// `prompt_builtin::tests::骨架标签集合固定` 守着。
 ///
 /// # 为什么没有「文档索引」标签
 ///
@@ -98,10 +106,11 @@ macro_rules! system_parts {
 }
 
 system_parts! {
+    "base" => "<base>\n{{ base }}\n</base>\n\n",
     "role" => "<role source=\"{{ role_source }}\">\n{{ role }}\n</role>\n\n\n",
     // `<rules>` 段不带属性（2026-12）：原先写的是 `scope="always" agents="AGENTS.md"`，
-    // 那时段里只有 AGENTS.md。现在段里还有内置纪律（`{{ rules }}` 的开头）、工作区规则与
-    // 机制说明，属性再说「只属于 AGENTS.md」就是错的——按属性判断段内容的读者会被误导。
+    // 那时段里只有 AGENTS.md。现在段里还有全局 / 工作区规则与机制说明，属性再说
+    // 「只属于 AGENTS.md」就是错的——按属性判断段内容的读者会被误导。
     "rules" => "<rules>\n{{ rules }}\n\n{{ mechanism }}\n</rules>\n\n",
     "memory" => "<memory scope=\"index\" path=\"{{ memory_root }}\">\n{{ memory }}\n</memory>\n\n",
     "capabilities" => "<capabilities>\n{{ capabilities }}\n</capabilities>\n\n",

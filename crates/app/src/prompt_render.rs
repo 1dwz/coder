@@ -13,6 +13,7 @@
 //!
 //! | 变量 | 来源 |
 //! |---|---|
+//! | `base` | [`crate::rules::builtin::BASE_SYSTEM_RULES`]（内置基础规则，恒在最前） |
 //! | `role` | [`crate::prompt_builtin::DEFAULT_ROLE`]（内置 Default），可被角色文件（`Agents/<id>.md`）替换 |
 //! | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则（按各自档位） |
 //! | `memory` | 记忆库介绍行（正文按需 `read_file`） |
@@ -43,6 +44,8 @@ use minijinja::Environment;
 /// 全部借字符串：调用方手里已经是 `String`，这里再复制一份没有收益。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemVars<'a> {
+    /// 内置基础规则（[`crate::rules::builtin::BASE_SYSTEM_RULES`]）：恒在最前，任何角色都在场。
+    pub base: &'a str,
     /// 角色定义（内置默认，或项目覆盖）。
     pub role: &'a str,
     /// 身份来源标签（进 `<role source="…">`）：项目文件路径 / `内置 Default`。
@@ -81,12 +84,15 @@ pub struct SystemVars<'a> {
 }
 
 impl<'a> SystemVars<'a> {
-    /// 用内置正文填好固定变量（规则 / 记忆 / 文档索引 / 能力 / 环境）。
+    /// 用内置正文填好固定变量（基础规则 / 角色 / 规则 / 记忆 / 能力 / 环境）。
     ///
     /// 角色来源缺省 `builtin`，环境属性缺省取当前进程常量——调用方只需在
     /// 「真的解析出了模型」时补环境属性。
     pub fn with_builtins(role: &'a str, rules: &'a str, memory: &'a str, env: &'a str) -> Self {
         Self {
+            // 基础规则由生产路径 [`crate::agent::system_assembly::render_system`] 显式填入；
+            // 这里留空，避免角色片段（`mention {{ base }}`）把整份基础规则再渲染进 role 段。
+            base: "",
             role,
             role_source: "builtin",
             rules,
@@ -230,6 +236,7 @@ pub fn env_facts(cwd: &str, model: Option<&crate::settings::ModelIdentity>) -> E
 /// 的路径。两条路径若各写一份 `context!`，加一个变量时漏改一侧的表现是「那一段静默变空」。
 fn template_context(vars: &SystemVars) -> minijinja::Value {
     minijinja::context! {
+        base => vars.base,
         role => vars.role,
         role_source => vars.role_source,
         rules => vars.rules,
@@ -457,6 +464,7 @@ fn fallback_join(vars: &SystemVars) -> String {
         Some(format!("<{tag}{attrs}>\n{body}\n</{tag}>"))
     };
     [
+        block("base", "", vars.base),
         block(
             "role",
             &format!(" source=\"{}\"", vars.role_source),

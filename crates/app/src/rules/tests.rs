@@ -49,6 +49,61 @@ fn collect_agents_md_and_sorted_rules() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// 子目录 `AGENTS.md`：按子树作用域增量加载，根文件仍然恒全量，噪声目录不参与。
+///
+/// 守的行为：`sub/**` 命中时只注入 `sub/AGENTS.md`；未命中时它只出现在介绍行里。
+/// 同时验证噪声目录（`node_modules`）里的同名文件不会被当成项目指令。
+///
+/// 反向对照：把 `collect_subdir_agents` 里 `rule.globs` 的赋值删掉 → `wants_body(&[])`
+/// 恒为 false、`wants_body(&["sub/a.rs"])` 也为 false，本用例红。
+#[test]
+fn 子目录AGENTS按子树作用域增量加载() {
+    let _pin = crate::test_support::pin_data_dir("rules-subdir-agents");
+    let dir = std::env::temp_dir().join("coder-rules-subdir-agents");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "ROOT_MARKER").unwrap();
+    // 首行是介绍行，正文标记在空行之后：未命中时只应看到介绍行，看不到正文标记。
+    std::fs::write(dir.join("sub/AGENTS.md"), "子目录规则\n\nSUB_MARKER").unwrap();
+    std::fs::write(dir.join("node_modules/pkg/AGENTS.md"), "NOISE_MARKER").unwrap();
+
+    let ws = dir.to_string_lossy().to_string();
+    let rules = collect(&ws);
+    let root = rules.iter().find(|r| r.name == AGENTS_FILE).unwrap();
+    assert!(root.wants_body(&[]), "根 AGENTS.md 必须恒全量");
+
+    let sub = rules
+        .iter()
+        .find(|r| r.name == "AGENTS.md (sub)")
+        .expect("子目录 AGENTS.md 应被收集");
+    assert_eq!(sub.globs, vec!["sub/**".to_string()]);
+    assert_eq!(sub.apply(), RuleApply::Glob);
+    assert!(!sub.wants_body(&[]), "没碰子树时只列介绍行");
+    assert!(
+        sub.wants_body(&["sub/a.rs".to_string()]),
+        "子树里的文件命中后必须展开正文"
+    );
+    assert!(
+        !rules.iter().any(|r| r.body.contains("NOISE_MARKER")),
+        "依赖目录里的 AGENTS.md 不得被当成项目指令"
+    );
+
+    let cold = render_for_prompt(&rules, &[]);
+    assert!(cold.contains("ROOT_MARKER"), "根文件恒全量: {cold}");
+    assert!(
+        !cold.contains("SUB_MARKER"),
+        "未命中子树时正文不得进场: {cold}"
+    );
+    let warm = render_for_prompt(&rules, &["sub/a.rs".to_string()]);
+    assert!(
+        warm.contains("SUB_MARKER"),
+        "命中子树后正文必须进场: {warm}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn collect_empty_workspace() {
     let _pin = crate::test_support::pin_data_dir("rules-empty");
@@ -56,18 +111,12 @@ fn collect_empty_workspace() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     assert!(collect(&dir.to_string_lossy()).is_empty());
-    // 空工作区：无 AGENTS.md 与任一规则块。**内置纪律恒在**（它靠规则层送到每个角色面前），
-    // 但身份正文与机制说明不是规则层的（它们是 system 模板的独立变量）。
+    // 空工作区：无 AGENTS.md 与任一规则块。内置基础规则**不在规则变量里**——它由
+    // system 模板的 base 段独立下发（`rules::builtin::BASE_SYSTEM_RULES`），先于角色。
     let rendered = render_for_prompt(&[], &[]);
-    assert!(!rendered.contains("## 工作区规则"));
-    assert!(!rendered.contains("## 全局规则"));
     assert!(
-        rendered.starts_with("## 内置规则（任何角色都生效）"),
-        "内置纪律必须在场且排在最前: {rendered}"
-    );
-    assert!(
-        rendered.contains("Anti-Laziness Protocol"),
-        "纪律正文不能在空工作区里消失: {rendered}"
+        rendered.is_empty(),
+        "规则变量只装项目规则；基础规则属于 base 段，不得混进来: {rendered}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -267,7 +316,7 @@ fn 正文只在命中时展开() {
 }
 
 #[test]
-fn render_for_prompt_contains_agents_builtin_and_workspace() {
+fn render_for_prompt_contains_agents_and_workspace() {
     let _pin = crate::test_support::pin_data_dir("rules-render");
     let ws = make_ws("render");
     let rules = collect(&ws);
@@ -277,8 +326,8 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
     assert!(cold.contains("总是用中文注释。"), "AGENTS.md 恒全量");
     assert!(cold.contains("## 工作区规则"));
     assert!(
-        cold.starts_with("## 内置规则（任何角色都生效）"),
-        "内置纪律必须是规则段的第一块（任何工作区规则都不该在它前面）: {cold}"
+        cold.starts_with("总是用中文注释。"),
+        "根 AGENTS.md 必须是规则变量的第一块（基础规则不在规则变量里）: {cold}"
     );
     assert!(cold.contains("### a-git"), "alwaysApply: true 必须展开正文");
     assert!(
@@ -291,12 +340,14 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
         !cold.contains("新文件一律写单元测试"),
         "Glob 档未命中时正文不得在场: {cold}"
     );
-    // 内置纪律自 2026-12 末起**经规则层注入**（`rules::builtin::DISCIPLINE`，进 `<rules>` 段开头），
-    // 理由见该模块文档：角色文件整份替换 `<role>`，纪律住在身份里就会跟着消失。
-    // 但身份**正文**（旧 `【…】` 段头那种）仍不得混入规则变量。
+    // 身份正文（旧 `【…】` 段头那种）与基础规则都不得混入规则变量。
     assert!(
         !cold.contains("【Anti-Laziness"),
         "身份正文不得混入规则变量: {cold}"
+    );
+    assert!(
+        !cold.contains("Anti-Laziness Protocol"),
+        "基础规则属于 base 段，不得混入规则变量: {cold}"
     );
 
     // ② 上下文里有 `.rs`：Glob 档正文出现（Cursor「Apply to Specific Files」语义）
@@ -314,36 +365,22 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// 内置正文必须经 **system 模板**注入，不得再经规则层；工作区 / 全局规则只经规则层进场。
+/// 三类载体各归其段：基础规则走 `base`，项目规则走 `rules`，角色走 `role`。
 ///
-/// **例外（2026-12 末）：内置纪律**。它故意走规则层（`rules::render_for_prompt` 的开头），
-/// 而不是模板变量——因为它必须与 `<role>` 分居：角色文件整份替换 `<role>`，
-/// 纪律住在身份里就会跟着消失。所以这里断的是「**身份正文与机制说明**不走规则层」，
-/// 而纪律**走**（断言⑤ 就守这个边界）。
-///
-/// # 载体的五次搬家（判据跟着走，护栏没删）
-///
-/// 1. 早期：五份 `.md` 当规则注入；
-/// 2. 2026-11：`prompt_builtin` 的常量（行为契约 / 机制事实 / 角色）；
-/// 3. 2026-11-19：机制事实曾搬进 `crates/common/build-in-docs/`（按需读）；
-/// 4. **2026-11-20**：行为契约连同 `<instructions>` 标签整段删除；
-/// 5. **2026-11-26**：`<index>` 整份并入规则系统；2026-12 宿主规则层也整层删除，
-///    机制说明搬回内部变量 `crate::prompt_builtin::MECHANISM`——**现在没有「宿主规则」这种形态**，
-///    所以这里的断言不再包含「宿主说明经规则层进场」。
+/// 守的失败模式：把基础规则塞回规则变量或身份正文。前者会让「换角色丢纪律」看起来
+/// 仍然成立（只是换了个地方），后者会直接重现那个缺陷。基础规则必须在结构上独立：
+/// 角色文件整份替换 role 段，碰不到 base。
 ///
 /// 本用例断言五件事：
 /// ① 角色仍在 system 里（经模板的 `role` 变量进场）；
-/// ② `<instructions>` 标签不得复活；
-/// ③ `<index>` 标签不得复活（docs 那套载体已整份删除）；
-/// ④ 只有 `description` 的规则：介绍行进 `<rules>`、正文不每轮注入；
-/// ⑤ 无自定义规则时，规则变量**等于内置纪律块本身**——身份正文与机制说明不得再跑进规则层，
-///   而纪律必须一直在。
+/// ② `<instructions>` / `<index>` 标签不得复活；
+/// ③ 只有 `description` 的规则：介绍行进 rules 段、正文不每轮注入；
+/// ④ 基础规则只出现在 `base` 段，且先于角色；
+/// ⑤ 无自定义规则时规则变量为空——基础规则不混进规则层。
 ///
-/// **反向对照**：把模板里的 `{{ role }}` 换成别的名字（渲染出空串），①即红；
-/// 把 `rules::render_for_prompt` 里的 `render_builtin_discipline(&mut out);` 删掉，⑤ 即红；
-/// 往 `render_for_prompt` 的结果里再拼一句身份正文，⑤ 也红。
+/// **反向对照**：把模板里的 `{{ base }}` 删掉 → ④ 即红；把 `{{ role }}` 换成别的名字 → ① 即红。
 #[test]
-fn 内置正文经模板进场而规则说明经规则层() {
+fn 三类载体各归其段() {
     let env = crate::prompt_render::env_text("D:/w", None);
     let dir = std::env::temp_dir().join("coder-rules-host-via-rules");
     let _ = std::fs::remove_dir_all(&dir);
@@ -364,14 +401,14 @@ fn 内置正文经模板进场而规则说明经规则层() {
         layer: crate::rules::RuleLayer::Global,
     }];
     let rules_text = crate::rules::render_for_prompt(&rules, &[]);
-    let vars = crate::prompt_render::SystemVars::with_builtins(
+    let mut vars = crate::prompt_render::SystemVars::with_builtins(
         crate::prompt_builtin::DEFAULT_ROLE,
         &rules_text,
         "",
         &env,
     );
+    vars.base = crate::rules::builtin::BASE_SYSTEM_RULES;
     let out = crate::prompt_render::render(crate::prompt_builtin::SYSTEM_TEMPLATE, &vars);
-    // 内置正文现在只有角色一份（工程事实住内置技能，行为契约已删）。
     assert!(
         out.contains(crate::prompt_builtin::DEFAULT_ROLE),
         "角色正文未进场: {out}"
@@ -387,22 +424,26 @@ fn 内置正文经模板进场而规则说明经规则层() {
     // 全局规则：正文按需读，但**介绍行必须在场**，否则模型不知道有这么一份
     assert!(
         out.contains("## 全局规则") && out.contains("规则写在哪"),
-        "全局规则的介绍行没进 `<rules>`——模型根本不知道有它们可读: {out}"
+        "全局规则的介绍行没进 rules 段——模型根本不知道有它们可读: {out}"
     );
     assert!(
         !out.contains("正文不该每轮注入"),
         "只有 description 的规则不得每轮注入正文: {out}"
     );
-    // 而无自定义规则时，规则变量**只剩内置纪律**：身份正文与机制说明不得跑回规则层，
-    // 纪律则必须一直在（它靠规则层送到每一个角色面前）。
-    let only_builtin = crate::rules::render_for_prompt(&[], &[]);
+    // 基础规则在 base 段，先于角色。
     assert!(
-        only_builtin.starts_with("## 内置规则（任何角色都生效）"),
-        "无规则时规则变量必须只剩内置纪律块: {only_builtin}"
+        out.trim_start().starts_with("<base>") && out.contains("Anti-Laziness Protocol"),
+        "基础规则必须经 base 段下发且在最前: {out}"
     );
     assert!(
-        only_builtin.contains("Anti-Laziness Protocol") && !only_builtin.contains("## 工作区规则"),
-        "纪律正文在场且不得凭空多出空的工作区块: {only_builtin}"
+        out.find("Anti-Laziness Protocol").unwrap()
+            < out.find(crate::prompt_builtin::DEFAULT_ROLE).unwrap(),
+        "基础规则先于角色: {out}"
+    );
+    let only_builtin = crate::rules::render_for_prompt(&[], &[]);
+    assert!(
+        only_builtin.is_empty(),
+        "无项目规则时规则变量必须为空（基础规则属于 base）: {only_builtin}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

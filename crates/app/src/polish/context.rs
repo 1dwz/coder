@@ -81,8 +81,9 @@ pub(crate) fn build_context(
     // 「## 工作区」那行路径不计入（它是定位信息，任何真实会话都有）；原始指令也不计入
     // ——它就是用户这句话本身，算进去会让这个字段恒为 true。
     //
-    // **内置纪律不计入（2026-12）**：纪律自这版起恒随规则段下发（`rules::builtin::DISCIPLINE`），
-    // 拿渲染后的文本判「有没有规则」会让 `substantive` 恒为 true——那个字段就不再回答任何问题。
+    // **内置基础规则不计入（2026-12）**：它恒随 system 的 base 段下发
+    // （`rules::builtin::BASE_SYSTEM_RULES`），拿渲染后的文本判「有没有规则」会让
+    // `substantive` 恒为 true——那个字段就不再回答任何问题。
     // 所以这里看**收集到的规则条数**，不看渲染结果。
     let substantive = !collected.is_empty() || !memory.is_empty() || !session_ctx.is_empty();
     ContextParts {

@@ -34,8 +34,8 @@
 //
 // 2026-12 末「纪律搬进规则段」后的判据修正与反向对照：
 // 判据原先钉的是逐字写法 `render_full_for_prompt(&crate::rules::collect(cwd))`；
-// 现在先 `collect` 再渲染（要拿**收集结果**算 `substantive`——内置纪律恒在，
-// 用渲染文本判「有没有规则」会让该字段恒为 true），所以拆成「collect 在场」+ 「全量档在场」两条。
+// 现在先 `collect` 再渲染（要拿**收集结果**算 `substantive`——内置基础规则恒在 system 的
+// base 段，用渲染文本判「有没有规则」会让该字段恒为 true），所以拆成「collect 在场」+ 「全量档在场」两条。
 // 反向对照：把 `render_full_for_prompt` 改成 `render_for_prompt` → 第二条红；
 // 把 `crate::rules::collect` 换成别的来源 → 第一条红。
 // ・把 `memory::render_full_for_prompt` 里的 `sort_unstable_by(path)` 换回 `score` 降序 →

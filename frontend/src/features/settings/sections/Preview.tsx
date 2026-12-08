@@ -15,10 +15,10 @@ import { LoadError, Loading, Section, errText } from '@/features/settings/ui'
  *    没有会话时要如实说「先打开一个会话」，而不是拿空串去请求一份看起来通用、
  *    实际与真实运行不同的 system。
  * 2. **`role_source` 要说出来**：生效来源（角色文件 `Agents/<id>.md`，或
- *    内置 Default）。
+ *    内置 Coder）。
  *    换了角色却发现没生效时，第一个要回答的就是「到底读了哪个」。
  *    注意它是**恒为字符串**的：旧接口给 `null`，现在 `null` 已不存在，别再写成
- *    `data?.role_source ?? '内置 Default'`——那样默认档会显示成空白。
+ *    `data?.role_source ?? '内置 Coder'`——那样默认档会显示成空白。
  * 3. **不截断隐藏**：全文可读、可选中复制。折叠只用于「首轮上下文」那一段
  *    （它是注入给模型的另一份东西，与 system 本体不同）。
  * 4. **`model_problems` 要说出来**：它是「我配的模型为什么没生效」的唯一答案
@@ -110,7 +110,8 @@ export function PreviewSection({
             )}
             <p className="f-set__hint">
               优先级：会话绑定角色（<code>Agents/&lt;id&gt;.md</code>）&gt; 全局默认角色 &gt; 内置
-              Default。项目只能追加 <code>.coder/append_system.md</code>；换身份请用角色。
+              Coder。项目只能追加 <code>.coder/append_system.md</code>；换身份请用角色。
+              system 开头的内置基础规则任何角色都在场，角色文件改不了它。
             </p>
             <pre className="f-set__pre f-set__pre--tall">{text || '（空：装配返回了空串，这是缺陷，不是配置问题）'}</pre>
           </>

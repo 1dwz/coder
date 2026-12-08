@@ -14,9 +14,32 @@ const CONFIG_FACTS: &str = MECHANISM;
 fn all() -> Vec<(&'static str, &'static str)> {
     vec![
         ("DEFAULT_ROLE", DEFAULT_ROLE),
-        // 内置纪律也走同一套红线：它随二进制发给**每个**工作区、每个角色，
+        // 基础规则也走同一套红线：它随二进制发给**每个**工作区、每个角色，
         // 反斜杠与时间词的代价与身份正文完全一样。
-        ("DISCIPLINE", crate::rules::builtin::DISCIPLINE),
+        (
+            "base/rules.md",
+            include_str!("../rules/builtin/base/rules.md"),
+        ),
+        (
+            "base/discipline.md",
+            include_str!("../rules/builtin/base/discipline.md"),
+        ),
+        (
+            "base/memory.md",
+            include_str!("../rules/builtin/base/memory.md"),
+        ),
+        (
+            "base/agents-md.md",
+            include_str!("../rules/builtin/base/agents-md.md"),
+        ),
+        (
+            "base/subagents.md",
+            include_str!("../rules/builtin/base/subagents.md"),
+        ),
+        (
+            "base/tools.md",
+            include_str!("../rules/builtin/base/tools.md"),
+        ),
     ]
 }
 
@@ -39,20 +62,21 @@ fn 内置正文无红线() {
     }
 }
 
-/// 内置正文不得含**段标签字面量**：`<role>` / `<rules>` / `<memory>` /
+/// 内置正文不得含**段标签字面量**：`<base>` / `<role>` / `<rules>` / `<memory>` /
 /// `<capabilities>` / `<env>`（开标签与闭合标签都算）。
 ///
-/// 守的失败模式：`DEFAULT_ROLE` / 内置角色正文被注入 `<role>`，`DISCIPLINE` 与 `MECHANISM`
-/// 被注入 `<rules>`。正文里再写一次同名标签，system 的段结构就被切开了——模型看到一段
-/// 未闭合的 `<rules>`，而任何按标签切分 system 的读者（包括 `GET /api/prompt` 的段统计、
-/// 外部审计脚本）会从那个假标签开始一直读到真正的段尾。实测就是这样被坑到的：正文里
-/// 一句「由 `<rules>` 段下发」让 rules 段被读成前 100 多字节，纪律块整段“消失”。
+/// 守的失败模式：`DEFAULT_ROLE` / 内置角色正文被注入 role 段，`BASE_SYSTEM_RULES` 与
+/// `MECHANISM` 被注入 base / rules 段。正文里再写一次同名标签，system 的段结构就被切开了——
+/// 模型看到一段未闭合的标签，而任何按标签切分 system 的读者（包括 `GET /api/prompt` 的段统计、
+/// 外部审计脚本）会从那个假标签开始一直读到真正的段尾。
 ///
 /// 反向对照（已实测 2026-12）：把 `MECHANISM` 的「它随规则段每轮下发」改回「它随
 /// `<rules>` 段每轮下发」→ 本用例红并点名 `MECHANISM`。
 #[test]
 fn 内置正文不得自带段标签() {
-    const SECTION_TAGS: [&str; 10] = [
+    const SECTION_TAGS: [&str; 12] = [
+        "<base>",
+        "</base>",
         "<role>",
         "</role>",
         "<rules>",
@@ -95,6 +119,7 @@ fn 内置正文不得自带段标签() {
 #[test]
 fn 模板引用全部变量() {
     for var in [
+        "base",
         "role",
         "role_source",
         "rules",
@@ -122,6 +147,10 @@ fn 模板引用全部变量() {
 /// 「模块化」一旦退化成「每次要加东西就再开一个标签」，system 又会长回十几段平铺的
 /// Markdown，而那时没有任何东西会提醒你走偏了。标签数是这套结构唯一的硬指标。
 ///
+/// 2026-12 新增 `base` 是**唯一一次有意的例外**：基础规则必须在结构上先于角色下发
+/// （优先级不能只靠一句文案），所以它是第一个段。再往下加内容仍应写进规则文件
+/// 或 `rules/builtin/base/`，不要新增标签。
+///
 /// 反向对照（已实测）：往模板里加一行 `<notes>…</notes>`，本用例精确点名 `notes`。
 ///
 /// 2026-11-20 起 `<instructions>` 已从集合中移除（它承载的内置契约整段删除）；
@@ -129,7 +158,7 @@ fn 模板引用全部变量() {
 /// 本用例同时守着「不许把它们加回来」：加回去就多一个未登记标签，当场点名。
 #[test]
 fn 骨架标签集合固定() {
-    const ALLOWED: [&str; 5] = ["role", "rules", "memory", "capabilities", "env"];
+    const ALLOWED: [&str; 6] = ["base", "role", "rules", "memory", "capabilities", "env"];
     let mut seen: Vec<String> = Vec::new();
     let mut rest = SYSTEM_TEMPLATE;
     while let Some(i) = rest.find('<') {
@@ -286,23 +315,34 @@ fn 规则与记忆机制作为内部变量随每轮下发() {
     }
 }
 
-/// 要求使用 `todo_write` 这条指令必须落在 `todo_write` 自己的说明里。
-/// 记忆分层判据必须随规则段下发，且**默认层是工作区**。
+/// 记忆分层判据必须随基础规则下发，且**默认层是工作区**。
 ///
 /// 为什么需要这道护栏：这条判据只活在文本里——没有任何代码能判定「这条事实属于哪个项目」。
 /// 而它被删掉或改回去的症状是**静默**的：模型又开始把项目事实写进全局层，全局库被所有
 /// 无关工作区读到，既污染检索又占索引，两边都不报错，也没有任何用例会红。
-/// 探针取小节标题而不是整句措辞：措辞会被重写，标题代表「这一节还在」。
-/// 反向对照（已实测）：把标题 `## 记忆：先分层，再落笔` 改名 → 本用例红。
+///
+/// 反向对照（已实测）：把 `BASE_MEMORY` 里 `The default is the workspace layer.` 删掉
+/// → 本用例红。
 #[test]
-fn 记忆分层判据随规则段下发且默认工作区层() {
-    let body = CONFIG_FACTS;
-    for needle in ["## 记忆：先分层，再落笔", "**默认层是工作区。**"] {
+fn 记忆分层判据随基础规则下发且默认工作区层() {
+    let body = include_str!("../rules/builtin/base/memory.md");
+    for needle in [
+        "### Short-term context vs long-term memory",
+        "The default is the workspace layer.",
+    ] {
         assert!(
             body.contains(needle),
             "记忆分层判据缺 {needle}：模型会照「哪个目录活得更久」挑层，项目事实又写进全局层"
         );
     }
+    assert!(
+        crate::rules::builtin::BASE_SYSTEM_RULES.contains(body),
+        "记忆模块没有进入 BaseSystemRules——写了却不下发"
+    );
+    assert!(
+        SYSTEM_TEMPLATE.contains("{{ base }}"),
+        "模板没有引用 base 段——基础规则写了却不下发"
+    );
 }
 
 #[test]
@@ -412,23 +452,23 @@ fn 记忆元数据事实与解析器一致() {
 // 「对着不存在的段落判红」的假红。**读数本身仍以代码为准**（`memory.rs::MAX_MEMORY_ITEMS`）。
 // 将来若把这类事实重新写进注入规则，这两道判据要跟着一起回来。
 
-/// 纪律住规则段而不随角色消失：**2026-12 把纪律从身份正文搬到 `rules/builtin/discipline.md`
-/// 的机械护栏**（搬移本身没有别的东西守）。
+/// 基础规则住 base 段而不随角色消失：**把执行纪律从身份正文搬进
+/// `rules/builtin/base/` 的机械护栏**（搬移本身没有别的东西守）。
 ///
 /// 守的失败模式：纪律原先写在 `Default.md` 里，而角色文件（`Agents/<id>.md`）是整份替换
-/// `<role>` 的——换一个角色，防注入 / 授权半径 / 反偷懒 / 不得伪造完成就**跟着一起没了**，
+/// role 段的——换一个角色，防注入 / 授权半径 / 反偷懒 / 不得伪造完成就**跟着一起没了**，
 /// 而且界面上看不出来。
 ///
 /// 三条断言各自守一件事：
-/// 1. `DISCIPLINE` 真的含那几节（搬移别漏内容）；
-/// 2. 这些节标题**不在** `DEFAULT_ROLE` 里（防「又搬回身份」——一搬回就只剩下 <role> 里那一份）；
-/// 3. `rules::render_for_prompt` 的产物里真的含这一块（**常量非空 ≠ 下发**）。
+/// 1. `BASE_SYSTEM_RULES` 真的含那些节（搬移别漏内容）；
+/// 2. 这些节标题**不在** `DEFAULT_ROLE` 里（防「又搬回身份」）；
+/// 3. 渲染出的 system **以 base 段开头**且含纪律正文（常量非空 ≠ 下发，段序 ≠ 只在场）。
 ///
 /// 反向对照（2026-12 实测，两处）：
-/// - 从 `rules::render_for_prompt` 删掉 `render_builtin_discipline(&mut out);` → 第 3 条红；
+/// - 把模板里的 `{{ base }}` 删掉 → 第 3 条红；
 /// - 把 `### Anti-Laziness Protocol` 一节搬回 `Default.md` → 第 2 条红。
 #[test]
-fn 纪律住规则段而不随角色消失() {
+fn 基础规则住base段而不随角色消失() {
     // 这五节是「换角色也不能丢」的最小集：防注入、授权半径、反偷懒、不得伪造完成、密钥。
     const SECTIONS: [&str; 5] = [
         "### Anti-Laziness Protocol",
@@ -439,26 +479,89 @@ fn 纪律住规则段而不随角色消失() {
     ];
     for section in SECTIONS {
         assert!(
-            crate::rules::builtin::DISCIPLINE.contains(section),
-            "内置纪律缺了 `{section}`——搬移漏了内容"
+            crate::rules::builtin::BASE_SYSTEM_RULES.contains(section),
+            "基础规则缺了 `{section}`——搬移漏了内容"
         );
         assert!(
             !DEFAULT_ROLE.contains(section),
-            "`{section}` 又出现在身份正文里：角色文件整份替换 <role>，那节会跟着消失"
+            "`{section}` 又出现在身份正文里：角色文件整份替换 role 段，那节会跟着消失"
         );
     }
-    let rendered = crate::rules::render_for_prompt(&[], &[]);
+    let mut vars = crate::prompt_render::SystemVars::with_builtins("BASE_TEST_ROLE", "", "", "");
+    vars.base = crate::rules::builtin::BASE_SYSTEM_RULES;
+    let rendered = crate::prompt_render::render(SYSTEM_TEMPLATE, &vars);
     assert!(
-        rendered.contains("## 内置规则（任何角色都生效）"),
-        "规则段里没有内置纪律的块标题：常量有了却没下发"
+        rendered.trim_start().starts_with("<base>"),
+        "基础规则必须是 system 的第一段: {rendered}"
     );
     assert!(
         rendered.contains("Anti-Laziness Protocol"),
-        "规则段里没有纪律正文：`render_builtin_discipline` 没接上"
+        "渲染结果里没有纪律正文：`{{ base }}` 没接上"
+    );
+    assert!(
+        rendered.find("Anti-Laziness Protocol").unwrap() < rendered.find("BASE_TEST_ROLE").unwrap(),
+        "基础规则必须先于角色正文: {rendered}"
     );
 }
 
-/// 内置角色正文也走红线：它们整份替换 `<role>`，是某些会话里**全部**的身份正文。
+/// 五大核心模块必须真的在 `BaseSystemRules` 里，且整份规则以统一标题开头。
+///
+/// 这是本目标（记忆 / 规则引擎 / `AGENTS.md` / 子代理 / 工具协议）的结构性验收：
+/// 少一个模块时，对应行为会退回「只有角色里写才算数」的旧形态，而没有任何运行期错误。
+///
+/// 反向对照：从 `BASE_SYSTEM_RULES` 的 `concat!` 里删掉任一模块 → 本用例点名该模块。
+#[test]
+fn 五大核心模块齐备() {
+    const MODULES: [&str; 5] = [
+        "## 记忆系统规范",
+        "## 全局规则引擎",
+        "## AGENTS.md 解析标准",
+        "## 子代理文件标准",
+        "## 工具调用规范",
+    ];
+    assert!(
+        crate::rules::builtin::BASE_SYSTEM_RULES.starts_with("# Base System Rules"),
+        "BaseSystemRules 必须以统一标题开头"
+    );
+    for module in MODULES {
+        assert!(
+            crate::rules::builtin::BASE_SYSTEM_RULES.contains(module),
+            "BaseSystemRules 缺模块 `{module}`——对应行为会退回「只在角色里写」的旧形态"
+        );
+    }
+}
+
+/// 内置子代理角色必须符合 `BaseSystemRules` 里的子代理文件标准：
+/// frontmatter 给出 `name` / `description`，正文含职责边界、输入契约、输出契约三节。
+///
+/// 反向对照：删掉 `architect.md` 的 `## 输出契约` → 本用例点名 `architect`。
+#[test]
+fn 内置子代理角色符合文件标准() {
+    let _pin = crate::test_support::pin_data_dir("role-subagent-spec");
+    let mut checked = 0;
+    for role in crate::roles::list()
+        .into_iter()
+        .filter(|r| r.builtin && r.id != crate::roles::DEFAULT_ID)
+    {
+        checked += 1;
+        assert!(!role.name.trim().is_empty(), "{} 缺 name", role.id);
+        assert!(
+            !role.description.trim().is_empty(),
+            "{} 缺 description（派发时无法判断何时用它）",
+            role.id
+        );
+        for section in ["## 职责边界", "## 输入契约", "## 输出契约"] {
+            assert!(
+                role.body.contains(section),
+                "内置子代理 {} 缺 `{section}`——标准要求的职责边界 / 输入 / 输出契约不全",
+                role.id
+            );
+        }
+    }
+    assert!(checked >= 4, "内置子代理角色至少四个（orchestrator / architect / reviewer / researcher），实得 {checked}");
+}
+
+/// 内置角色正文也走红线：它们整份替换 role 段，是某些会话里**全部**的身份正文。
 ///
 /// 与 `内置正文无红线` 分开写而不是并进 `all()`：那个表是 `&'static str`（编译期常量），
 /// 而角色正文经 `roles::list()` 解析出来（去 frontmatter、trim）——**下发给模型的就是那个

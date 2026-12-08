@@ -1,7 +1,19 @@
 use super::*;
 
+fn vars_with_base<'a>(
+    base: &'a str,
+    role: &'a str,
+    rules: &'a str,
+    memory: &'a str,
+    env: &'a str,
+) -> SystemVars<'a> {
+    let mut v = SystemVars::with_builtins(role, rules, memory, env);
+    v.base = base;
+    v
+}
+
 fn vars<'a>(role: &'a str, rules: &'a str, memory: &'a str, env: &'a str) -> SystemVars<'a> {
-    SystemVars::with_builtins(role, rules, memory, env)
+    vars_with_base("", role, rules, memory, env)
 }
 
 /// 逐段渲染 + 拼接必须与整份渲染**逐字节相同**，且各段字符数之和等于 system 的字符数。
@@ -55,8 +67,9 @@ fn 变量全空时各段之和仍等于全长() {
 
 /// 各变量按模板位置落位，且模板里不留任何字面标记。
 ///
-/// 位置本身是契约：行为契约必须紧跟角色（角色被项目文件替换掉时，契约紧接着成为
-/// 第一条指令），规则与记忆在其后，环境恒为最后一个标签。
+/// 位置本身是契约：基础规则必须最先（角色文件替换不到它），角色随后，规则与记忆在其后，
+/// 环境恒为最后一个标签。基础规则先于角色是「内置规则 > 项目 agents.md > 角色指令」这条
+/// 优先级的结构保证，不是文案约定。
 ///
 /// 2026-11 改版：从「12 段平铺 Markdown」换成「七个 XML 标签」。顺序断言因此从
 /// 「`## 环境` 标题在场」改成「`<env>` 是最后一个非空标签」——后者才是新形态下
@@ -65,18 +78,22 @@ fn 变量全空时各段之和仍等于全长() {
 fn 变量按模板位置渲染() {
     let out = render(
         crate::prompt_builtin::SYSTEM_TEMPLATE,
-        &vars("角色X", "规则Y", "记忆Z", "环境W"),
+        &vars_with_base("基础规则B", "角色X", "规则Y", "记忆Z", "环境W"),
     );
-    // 行为契约已随 `<instructions>` 整段删除（2026-11-20），顺序断言只剩四个真实变量。
-    let (r, ru, m, e) = (
+    let (b, r, ru, m, e) = (
+        out.find("基础规则B").expect("基础规则必须在场"),
         out.find("角色X").expect("角色必须在场"),
         out.find("规则Y").expect("规则必须在场"),
         out.find("记忆Z").expect("记忆必须在场"),
         out.find("环境W").expect("环境必须在场"),
     );
     assert!(
-        r < ru && ru < m && m < e,
-        "顺序须为角色 → 规则 → 记忆 → 环境:\n{out}"
+        b < r && r < ru && ru < m && m < e,
+        "顺序须为基础规则 → 角色 → 规则 → 记忆 → 环境:\n{out}"
+    );
+    assert!(
+        out.trim_start().starts_with("<base>"),
+        "基础规则必须是第一个标签:\n{out}"
     );
     for marker in ["{{", "}}", "{%"] {
         assert!(!out.contains(marker), "不得留下模板标记 {marker}: {out}");
@@ -85,7 +102,14 @@ fn 变量按模板位置渲染() {
         out.trim_end().ends_with("</env>"),
         "环境必须是最后一个标签:\n{out}"
     );
-    for tag in ["<role", "<rules", "<memory", "<capabilities>", "<env"] {
+    for tag in [
+        "<base",
+        "<role",
+        "<rules",
+        "<memory",
+        "<capabilities>",
+        "<env",
+    ] {
         assert!(out.contains(tag), "缺少标签 {tag}:\n{out}");
     }
     assert!(

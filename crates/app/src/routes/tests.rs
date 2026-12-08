@@ -945,7 +945,7 @@ async fn 指令预览报出各段体积且之和等于全文() {
     assert!(!sections.is_empty(), "sections 不能是空数组");
 
     let names: Vec<&str> = sections.iter().filter_map(|s| s["name"].as_str()).collect();
-    for want in ["role", "rules", "memory", "capabilities", "env"] {
+    for want in ["base", "role", "rules", "memory", "capabilities", "env"] {
         assert!(
             names.contains(&want),
             "sections 缺 {want} 段（段名必须与 SYSTEM_PARTS 同源）：{names:?}"
@@ -961,8 +961,8 @@ async fn 指令预览报出各段体积且之和等于全文() {
         "各段之和 {sum} ≠ system 的字符数 {}（sections={sections:?}）",
         system.chars().count()
     );
-    // `role` / `rules` / `env` 三段恒非空：它们读到 0 只能是「统计漏了这一段」。
-    for name in ["role", "rules", "env"] {
+    // `base` / `role` / `rules` / `env` 四段恒非空：它们读到 0 只能是「统计漏了这一段」。
+    for name in ["base", "role", "rules", "env"] {
         let c = sections
             .iter()
             .find(|s| s["name"] == name)
