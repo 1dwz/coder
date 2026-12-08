@@ -18,10 +18,8 @@ import { ToolRow } from './ToolRow'
 
 /** v4 形状：`{status, blocks}`（没有 summary、没有 report 包装）。 */
 function result(report: { blocks?: FinishResult['blocks'] }, extra: Partial<FinishResult> = {}): FinishResult {
-  // `extra` 放在后面：用例要能覆盖 status / outcome（`result({ blocks: [] }, { status: 'blocked' })`）。
-  // `status` 只在调用方没给时才默认 done：`outcome` 回落的用例需要「外层真的缺 status」。
-  const base: FinishResult = { ok: true, finished: true, v: 4, blocks: report.blocks }
-  return { ...base, ...extra, status: extra.status ?? ('outcome' in extra ? undefined : 'done') }
+  const base: FinishResult = { ok: true, finished: true, v: 4, blocks: report.blocks, status: 'done' }
+  return { ...base, ...extra }
 }
 
 function renderCard(r: FinishResult) {
@@ -130,10 +128,6 @@ describe('结论卡：块列表渲染', () => {
     expect(screen.getAllByText(/部分完成/).length).toBeGreaterThan(0)
   })
 
-  it('truncated 显示「已截断」徽标', () => {
-    renderCard(result({ blocks: [{ t: 'text', v: 'x' }] }, { truncated: true }))
-    expect(screen.getByText('已截断')).toBeTruthy()
-  })
 })
 
 describe('结论卡：只有一种形状', () => {
@@ -363,17 +357,11 @@ describe('结论卡：五条落地项', () => {
     expect(container.textContent).not.toContain('`42`')
   })
 
-  it('status 只读外层，缺省按 outcome 回落', () => {
+  it('status 只读外层', () => {
     const top = render(<FinishCard result={result({ blocks: [] }, { status: 'blocked' })} />)
     // 两处都写「受阻」：标题栏文本 + 右侧徽标
     expect(top.getAllByText('受阻').length).toBeGreaterThanOrEqual(1)
     top.unmount()
-
-    const fallback = render(
-      <FinishCard result={result({ blocks: [] }, { outcome: 'blocked' })} />,
-    )
-    expect(fallback.getAllByText('受阻').length).toBeGreaterThanOrEqual(1)
-    fallback.unmount()
 
     render(<FinishCard result={result({ blocks: [] }, { status: 'partial' })} />)
     expect(screen.getAllByText('部分完成').length).toBeGreaterThanOrEqual(1)

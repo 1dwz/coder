@@ -14,8 +14,7 @@
 //! - **没有 summary**（2026-11 操作者要求删除）：一段摘要既不是正文、又要与结论卡
 //!   其它部分抢位置，读起来是「结论被浓缩成了口号」。`blocks` 的第一块就是用户
 //!   读到的开头，模型要说的全都在这里。
-//! - `status` 在**外层**（`done | partial | blocked`）。它写在 `report.status` 里的
-//!   旧习惯仍然能救（见 [`take_status`]）：搬上去不丢信息；两处冲突才报错。
+//! - `status` 在**外层**（`done | partial | blocked`），缺了直接报错。
 //! - `blocks` 是一个**有序的块数组**，每块 `t` 是渲染器名
 //!   （`text/list/checks/files/kv/table/code/md/note`）。这是模型要遵守的 DSL：
 //!   自由度是「组合哪些块、按什么顺序」，不是「发明新语法」。
@@ -24,15 +23,12 @@
 //!   由宿主在交付时装配（[`apply_system_files_block`] + `crate::file_edits`）。模型即便
 //!   写了一块，也会被权威读数整块替换——模型看不到真实行数，它的数字只能是估算。
 //!
-//! `report` 包装层已删除（2026-11）：它只套着一层 `blocks`，模型每轮都要多记一层层级，
-//! 而落在 `report` 里的 `status` 恰恰是最常见的失败。现在 `blocks` 直接在外层。
+//! `report` 包装层与 `summary` 字段已删除（2026-11）：`blocks` 直接在外层，多出来的
+//! 旧字段不解析、不渲染。
 //!
 //! **整份都没内容**的结论会被拒：空块本身保留（带 `title` 的空分组是有意的），但
 //! `{"blocks":[{"t":"text"}]}` 这样渲染出来一个像素都没有的卡不算交付（见
 //! [`has_visible_content`]）。「至少有一块」与「至少有一块带内容」是两条判据。
-//!
-//! **历史形状只做读取侧救援**：v3 的 `report.blocks` 会被搬到外层（交付物本身不能丢），
-//! `summary` 字段直接报错并给出改写指引。线上 `messages.tool_result` 不做迁移改写。
 //!
 //! ## 不截断
 //!
@@ -290,73 +286,19 @@ pub fn parse_finish(args: &Value) -> Result<ParsedFinish, String> {
     let Some(obj) = args.as_object() else {
         return Err(format!("参数必须是对象。正确形状：{SHAPE_HINT}"));
     };
-    // 已删除的字段给出**明确的改写指引**，而不是让模型对着「未知字段」猜。
-    // 静默忽略最糟：模型会以为写对了，用户看到一张少了开头（或整张空）的卡。
-    if obj.contains_key("summary") {
-        return Err(format!(
-            "summary 已删除：结论不再有一句摘要，把要说的内容直接写进 blocks。\
-             正确形状：{SHAPE_HINT}"
-        ));
-    }
-    // `report` 包装层已删除，但模型写进去的 `blocks` 是**交付物本身**——救它，不丢。
-    //
-    // 带 `summary` 的调用在上面已被拒（v3 的完整形状**就是**带 summary 的那种），所以能
-    // 走到这里的 `report` 只可能是「v3 去掉 summary」的形态；两处 `blocks` 同时出现属层级
-    // 歧义，不猜。
-    let (blocks_value, inner_status) = match obj.get("report") {
-        None | Some(Value::Null) => (obj.get("blocks").cloned(), None),
-        Some(report) => {
-            if obj.contains_key("blocks") {
-                return Err(format!(
-                    "blocks 与 report 不能同时出现（report 包装层已删除）。\
-                     只保留外层 blocks。正确形状：{SHAPE_HINT}"
-                ));
-            }
-            // 内层的三种情形必须走不同的报错，不能一律折成「缺 blocks」：
-            // - **没写**（或 `null`）→ 缺 blocks（`blocks: null` 与没写同义）；
-            // - **空数组** → 「至少要有一块」——折成「缺块」会让 `{report:{blocks:[]}}`
-            //   被当成「一个字都没写」，模型据此以为层级对了，只是内容没送到；
-            // - **非数组**（字符串 / 数字 / 对象）→ 「必须是数组」。静默吞掉它曾让
-            //   `{report:{blocks:"x"}}` 报「缺 blocks」，模型照着改也改不到点上。
-            let (cleaned, status) = take_status(report);
-            let nested = match &cleaned {
-                Value::Object(o) => match o.get("blocks") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(v.clone()),
-                },
-                _ => None,
-            };
-            (nested, status)
-        }
-    };
-    // `status` 只有两处来源：外层（唯一合法位置）与 `report.status`（旧层级的救援）。
-    //
-    // 旧实现三处读取同一个字段（`take_status` 的顶层参数 / 它的返回值 / 外层再兜一次），
-    // 于是「哪个位置赢」有三个各自演进的判据；这里收成一次比较。
-    let outer_status = obj
+    let status = obj
         .get("status")
         .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string());
-    let status = match (outer_status, inner_status) {
-        // 两处不一致时报错，不静默二选一：用户会看到一张标签错误的卡。
-        (Some(a), Some(b)) if a != b => {
-            return Err(format!(
-                "status 两处不一致（外层 status={a:?}，report.status={b:?}）；\
-                 只保留外层那个，请删掉 report 里的"
-            ))
-        }
-        (Some(a), _) => a,
-        (None, Some(b)) => b,
-        (None, None) => {
-            return Err(format!(
-                "缺 status。它必须在**最外层**（不要埋进 report）。正确形状：{SHAPE_HINT}"
-            ))
-        }
-    };
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| format!("缺 status。它必须在**最外层**。正确形状：{SHAPE_HINT}"))?;
     validate_status(&status)?;
-    let blocks_value = blocks_value.ok_or_else(|| {
-        format!("缺 blocks。它必须在**最外层**，与 status 平级。正确形状：{SHAPE_HINT}")
-    })?;
+    let blocks_value = obj
+        .get("blocks")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .ok_or_else(|| {
+            format!("缺 blocks。它必须在**最外层**，与 status 平级。正确形状：{SHAPE_HINT}")
+        })?;
     let report = validate_blocks(&blocks_value)?;
     if report.blocks.is_empty() {
         return Err(format!(
@@ -398,31 +340,6 @@ fn has_visible_content(block: &Value) -> bool {
             .and_then(|v| v.as_array())
             .is_some_and(|a| !a.is_empty())
     })
-}
-
-/// 从 `report` 里剥出 `status`（v3 的旧层级），其余字段**原样保留**。
-///
-/// 真实缺陷（2026-10-29 / 2026-11 两次复盘）：`finish_task` 的失败几乎全是一个字段
-/// 放错层级 —— `status` 该与外层平级，模型有时把它塞进 `report`。而 `status` 是
-/// **已经表达过的语义**（`done`），不存在猜意图的问题，所以救。
-///
-/// 三条边界，都不得越：
-/// 1. **只搬 `status`，不搬其他任何字段**；
-/// 2. 内外两处冲突的判定**不在这里**——那需要同时看到两处，落在 [`parse_finish`] 一处
-///    （本函数只回答「report 里写了什么」）；
-/// 3. `report` 本身不是对象时原样返回，留给 [`validate_blocks`] 报它该报的错——否则
-///    `report` 写成字符串时，模型看到的会是「缺 blocks」，与真实位置不符。
-fn take_status(report_value: &Value) -> (Value, Option<String>) {
-    let Some(inner) = report_value.as_object() else {
-        return (report_value.clone(), None);
-    };
-    let nested = inner
-        .get("status")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string());
-    let mut cleaned = inner.clone();
-    cleaned.remove("status");
-    (Value::Object(cleaned), nested)
 }
 
 /// 校验 `status` 取值（拼错就报错，不猜）。

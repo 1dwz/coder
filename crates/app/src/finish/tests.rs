@@ -98,22 +98,6 @@ fn 解不开的blocks字符串仍然报错() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 没有summary_传了就被明确拒绝() {
-    // 操作者 2026-11 要求删除 summary：它既不是正文，又会与结论卡抢位置。
-    // 静默忽略最糟：模型以为写了开头，卡片上却没有。
-    let e = parse_finish(&json!({
-        "summary": "一句话结论",
-        "status": "done",
-        "blocks": [{"t": "text", "v": "正文"}]
-    }))
-    .expect_err("summary 必须被拒绝");
-    assert!(
-        e.contains("summary") && e.contains("blocks"),
-        "报错要同时点名被删的字段与正确落点：{e}"
-    );
-}
-
-#[test]
 fn status必须在外层且是枚举值() {
     assert!(parse_finish(&json!({"blocks": [{"t": "text", "v": "x"}]})).is_err());
     assert!(
@@ -133,59 +117,6 @@ fn blocks必填且不能为空数组() {
     assert!(e.contains("至少要有一块"), "{e}");
     let e = parse_finish(&json!({"status": "done", "blocks": "x"})).expect_err("非数组必须报错");
     assert!(e.contains("必须是数组"), "{e}");
-}
-
-#[test]
-fn status写进report里也能救_但两处冲突时报错() {
-    // v3 的形状：`{summary?, status, report:{blocks}}`。`report` 包装已删除，但
-    // 旧模型很可能继续这么写——`blocks` 是交付物本身，救它、别丢。
-    let p = parse_finish(&json!({
-        "status": "partial",
-        "report": {"blocks": [{"t": "text", "v": "旧形状的正文"}]}
-    }))
-    .expect("旧 report 包装里的 blocks 应被救");
-    assert_eq!(p.status, "partial");
-    assert_eq!(p.report.blocks[0]["v"], "旧形状的正文");
-
-    // `status` 只写在 report 里（2026-10-30 线上 2/11 的真实失败形态）：搬上去。
-    let p = parse_finish(
-        &json!({"report": {"status": "blocked", "blocks": [{"t": "text", "v": "x"}]}}),
-    )
-    .expect("report.status 应被提到外层");
-    assert_eq!(p.status, "blocked");
-
-    // 两处不一致：不静默挑一个。
-    let e = parse_finish(&json!({
-        "status": "done",
-        "report": {"status": "partial", "blocks": [{"t": "text", "v": "x"}]}
-    }))
-    .expect_err("内外 status 冲突必须报错");
-    assert!(e.contains("不一致"), "{e}");
-
-    // `report.blocks: []`：空数组必须照常报「至少要有一块」。
-    // 旧实现把「内层有没有 blocks」判成 `Option`，空数组与非数组都落进 `None` →
-    // 被当成「缺 blocks」蒙混过去，模型拿到一张 `ok:true` 的**零块卡**。
-    // 两种拒绝理由都算「没蒙混过去」：空数组可报「至少要有一块」，也可报外层型错；
-    // 但**绝不能**落到「缺 blocks」——那说明内层那份内容根本没有被检查。
-    let e = parse_finish(&json!({"status": "done", "report": {"blocks": []}}))
-        .expect_err("旧包装里的空 blocks 也必须报错");
-    assert!(e.contains("至少要有一块") || e.contains("不能为空"), "{e}");
-    let e = parse_finish(&json!({"status": "done", "report": {"blocks": "x"}}))
-        .expect_err("旧包装里的非数组 blocks 也必须报错");
-    assert!(e.contains("必须是数组"), "{e}");
-    // `report.blocks: null` 与没写同义（两者都报「缺 blocks」，不白费一轮重试）。
-    let e = parse_finish(&json!({"status": "done", "report": {"blocks": null}}))
-        .expect_err("null 等同没写");
-    assert!(e.contains("缺 blocks"), "{e}");
-
-    // `report` 与顶层 `blocks` 同时出现：层级歧义，不猜。
-    let e = parse_finish(&json!({
-        "status": "done",
-        "blocks": [{"t": "text", "v": "a"}],
-        "report": {"blocks": [{"t": "text", "v": "b"}]}
-    }))
-    .expect_err("两处 blocks 不该被静默二选一");
-    assert!(e.contains("不能同时出现"), "{e}");
 }
 
 #[test]
@@ -219,11 +150,10 @@ fn 结果形状只有status与blocks() {
     assert!(v.get("truncated").is_none(), "宿主不截断结论：{v}");
 
     // 失败路径：ok:false + 可读原因，且**没有** finished 标记（循环会继续）。
-    let bad =
-        execute(&json!({"summary": "x", "status": "done", "blocks": [{"t": "text", "v": "x"}]}));
+    let bad = execute(&json!({"blocks": [{"t": "text", "v": "x"}]}));
     assert_eq!(bad["ok"], false);
     assert!(bad.get("finished").is_none());
-    assert!(bad["error"].as_str().unwrap().contains("summary"));
+    assert!(bad["error"].as_str().unwrap().contains("status"));
 }
 
 // ---------------------------------------------------------------------------
@@ -626,22 +556,6 @@ fn schema_的_properties_只有_status_与_blocks() {
         "两项必填都要写进 schema，不能只写在描述里"
     );
 }
-/// **反向对照**：v3 的 `{status, report:{blocks}}` 传到新解析器时必须**保住 blocks**。
-///
-/// 这是本次删 `report` 包装时最容易丢的东西：模型照着旧形状写，blocks 是**交付物本身**。
-/// 若 `parse_finish` 只认外层 `blocks`（不读 report 里的），模型每轮都会拿到「缺 blocks」
-/// 而用户看到一张空卡——本条就为这个静默丢交付钉住。
-#[test]
-fn 旧report包装里的blocks不丢() {
-    let p = parse_finish(&json!({
-        "status": "done",
-        "report": {"blocks": [{"t": "md", "v": "旧包装里的结论"}]}
-    }))
-    .expect("旧 report 包装里的 blocks 必须被救");
-    assert_eq!(p.status, "done");
-    assert_eq!(p.report.blocks[0]["v"], "旧包装里的结论");
-}
-
 // ---------------------------------------------------------------------------
 // 交付里的 `files` 块：宿主装配（`apply_system_files_block`）
 // ---------------------------------------------------------------------------

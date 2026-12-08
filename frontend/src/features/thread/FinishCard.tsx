@@ -46,10 +46,6 @@ export type FinishResult = {
   /** `done | partial | blocked`（外层，与 blocks 平级） */
   status?: string
   blocks?: FinishBlock[]
-  truncated?: boolean
-  outcome?: string
-  blocked_count?: number
-  blocked_limit?: number
 }
 
 const STATUS_LABEL: Record<string, string> = { done: '完成', partial: '部分完成', blocked: '受阻' }
@@ -69,8 +65,7 @@ export function FinishCard({
   /** 文件预览按会话定位工作区；没有它时 `files` 只显示路径、不给可点入口。 */
   sessionId?: string
 }) {
-  // status 只认外层；旧形状在线上库零命中，不做内层回落。
-  const status = result.status ?? (result.outcome === 'blocked' ? 'blocked' : 'done')
+  const status = result.status ?? 'done'
   const blocks = blocksOf(result)
   const [peek, setPeek] = useState<PeekTarget | null>(null)
 
@@ -86,12 +81,6 @@ export function FinishCard({
             {elapsed ? ` · ${fmtMs(elapsed)}` : ''}
           </span>
           <span className="f-finish__marks">
-            {/*
-              只对**历史卡片**有意义：2026-11 起宿主不再裁剪结论内容，新结果里没有这个键。
-              库里已存的旧卡带着 `truncated:true`，那是它们被砍过的真实历史——照旧提示，
-              不篡改事实。
-            */}
-            {result.truncated ? <Badge tone="warn">已截断</Badge> : null}
             <Badge tone={STATUS_TONE[status] ?? 'dim'}>{STATUS_LABEL[status] ?? status}</Badge>
           </span>
         </Row>
@@ -110,11 +99,6 @@ export function FinishCard({
           // 成功结果必带非空 blocks；走到这里只可能是失败结果或更早的历史形状。
           <p className="f-finish__headline">（本轮没有分块内容）</p>
         )}
-        {result.outcome === 'blocked' && result.blocked_limit ? (
-          <p className="f-finish__blocked">
-            ⚠ 受阻计数 {result.blocked_count ?? 0}/{result.blocked_limit}：同一条件连续 N 轮才会终止目标
-          </p>
-        ) : null}
       </div>
       {/* 只在真的点开时才挂载预览：不点就不建 query、也不要求外层有 QueryClient。 */}
       {peek ? <FilePeek target={peek} onClose={() => setPeek(null)} /> : null}
