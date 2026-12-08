@@ -97,8 +97,21 @@ export function useLiveStream(sessionId: string | null) {
     })
     return () => {
       dispose()
-      // 切会话/卸载时清掉这一份 live（只清自己）
-      if (useLive.getState().owner === key) end()
+      const st = useLive.getState()
+      // **这里不得无条件清 live**（2026-12 审查 P1）。
+      //
+      // 触发时机：服务端先发 `Done`、后写终态，而收尾时 `invalidateQueries(sessions)`
+      // 几乎必然先于 `/messages` 重拉落地 —— `activeRunId` 变 null → 本 effect 重跑 →
+      // cleanup 先把 live 清掉。而此刻最后一轮正文**只在 live 里**（对应的消息行还没到），
+      // 于是屏幕上的最后一段凭空消失，直到那次重拉回来（长会话肉眼可见；重拉失败则一直空白）。
+      //
+      // 正确分工：**run 结束时一律交给 `live/finalize.ts` 的 landed 门槛**（权威数据到位
+      // 才摘副本）；这里只管「切会话 / 卸载」—— 那种情况下 owner 已经不是本 key 了。
+      if (st.owner !== key) return
+      // 仍属于本 key 但已终态 = 同会话内的 run 结束 → 留给 finalize。
+      const status = st.live?.status
+      if (status === 'done' || status === 'cancelled' || status === 'error') return
+      end()
     }
   }, [sessionId, activeRunId, subscribe, end, qc])
 

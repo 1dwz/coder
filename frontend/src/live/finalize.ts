@@ -2,12 +2,30 @@ import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 
 import { ApiError, api } from '@/api/client'
+import type { LiveState } from '@/live/reduce'
 import { signalRunEnd } from '@/live/runEnd'
 import { queryKeys } from '@/state/query'
 import { useLive } from '@/state/live'
 import { useUnseen } from '@/state/unseen'
 import { isForeground } from '@/state/visibility'
 import { playDoneCue } from '@/live/runCue'
+
+/**
+ * 这一回合的正文**真的进了库**吗。
+ *
+ * 判据只认后端声明（`block_persisted` → `persisted[blockId]`），不猜正文：终态正文落库失败时
+ * `run_loop` 只记一条 `warn!` 且**不发**这个声明，而 `Done{text}` 仍带着全文——这一刻 live 里
+ * 那份是**唯一副本**。旧实现只判「重拉没有 error」，于是落库失败时照样摘掉 live：用户正在读的
+ * 答案当场消失，F5 也拿不回来（库里本来就没有）。
+ *
+ * 没有正文块（纯工具轮 / 空回答）时返回 true——那种回合本来就没有需要保留的内容。
+ */
+export function answerLanded(live: LiveState): boolean {
+  const texts = live.blocks.filter((b) => b.kind === 'text')
+  const last = texts[texts.length - 1]
+  if (!last || !last.text) return true
+  return live.persisted[last.id] !== undefined
+}
 
 /**
  * 终态收尾：**只失效、不造假**，等权威重拉完成后再清 live。
@@ -24,8 +42,7 @@ import { playDoneCue } from '@/live/runCue'
  *   现在改为**等重拉落地再清 live**：中间那一瞬由 live 自己继续显示正文，它是本回合的
  *   真实流式来源，不需要伪造一条历史。
  */
-export function useFinalize(sessionId: string | null, runId: string | null) {
-  const qc = useQueryClient()
+export function useFinalize(sessionId: string | null, runId: string | null) {  const qc = useQueryClient()
   const live = useLive((s) => s.live)
   const owner = useLive((s) => s.owner)
   const end = useLive((s) => s.end)
@@ -54,7 +71,9 @@ export function useFinalize(sessionId: string | null, runId: string | null) {
         await qc.refetchQueries({ queryKey: queryKeys.messages(sessionId) })
         // `refetchQueries` 默认不抛错：失败只体现在 query 的 error 状态上，必须自己看。
         // 不查这一下会在「重拉失败」时照样清 live —— 那正是本函数要避免的空白。
-        landed = qc.getQueryState(queryKeys.messages(sessionId))?.error == null
+        landed =
+          qc.getQueryState(queryKeys.messages(sessionId))?.error == null &&
+          answerLanded(live)
       } catch {
         landed = false
       }
