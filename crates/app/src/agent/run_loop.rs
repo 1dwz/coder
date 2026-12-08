@@ -502,7 +502,12 @@ async fn run_exec_inner(
             };
             match compact_result {
                 Ok(res) if res.dropped_count > 0 => {
-                    apply_compaction(state, session_id, &res, sink, &mut messages, &mut msg_ids);
+                    if !apply_compaction(state, session_id, &res, sink, &mut messages, &mut msg_ids)
+                    {
+                        // 落库失败 / id 表不等长：内存与库都保留原样，改走硬裁（它也落库）。
+                        tracing::warn!("自动压缩未能提交，降级为硬裁剪");
+                        degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids);
+                    }
                 }
                 Ok(_) => degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids),
                 Err(e) => {

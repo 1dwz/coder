@@ -275,3 +275,52 @@ fn 压缩等长校验必须在落库之前且不得是debug断言() {
         "apply_hard_trim 必须有显式的等长检查（报警并按已落库的结果复位）"
     );
 }
+
+/// **落库失败不得继续应用内存**（2026-12 对抗审查第十五轮 P2，不变量 3/4）。
+///
+/// 守的失败模式：旧写法 `commit_compaction` 失败时只是把 `summary_id` 置 `None`，
+/// 然后照样 `*messages = res.messages.clone()`。于是内存是压缩后、库里是压缩前——
+/// 下一次 run 从库重建时历史「又全回来了」，模型看到的内容与上一轮不一致，
+/// 而日志里只有一行 error。压缩本身没生效，用户却已经付出了丢上下文的代价。
+///
+/// 静态判据（行为上很难造出「库写不进去但内存可改」的稳定状态）：在
+/// `apply_compaction` 函数体里，`commit_compaction(` 之后第一次出现
+/// `*messages =` 之前，必须已经出现过 `return false;`——也就是落库失败那条分支
+/// 必须早退，而不是继续走到内存赋值。
+///
+/// 反向对照：把 `Err(e) => { ... return false; }` 改回 `None`（不早退）→ 本用例红。
+#[test]
+fn 压缩落库失败不得继续应用内存() {
+    let src = include_str!("../compaction.rs");
+    let start = src
+        .find("pub(super) fn apply_compaction(")
+        .expect("apply_compaction 必须存在（改名前先改本判据）");
+    let end = src[start..]
+        .find("pub(super) fn checkpoint_envelope(")
+        .map(|i| start + i)
+        .unwrap_or(src.len());
+    // 先剥注释：本函数里有一条注释逐字解释「旧写法落库失败仍接着改 messages」，
+    // 不剥会把解释缺陷的注释当成缺陷本身（本轮已踩过两次同类坑）。
+    let body: String = src[start..end]
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let commit = body
+        .find("commit_compaction(")
+        .expect("找不到 commit_compaction 调用");
+    let after = &body[commit..];
+    let assign = after
+        .find("*messages =")
+        .expect("找不到内存赋值 `*messages =`（判据已失联）");
+    let early_return = after.find("return false;").unwrap_or_else(|| {
+        panic!(
+            "落库失败分支必须 `return false;` 早退——否则库未压缩而内存已压缩，两者分叉:\n{after}"
+        )
+    });
+    assert!(
+        early_return < assign,
+        "落库失败的早退必须排在 `*messages =` **之前**：晚于它就等于已经应用了内存"
+    );
+}

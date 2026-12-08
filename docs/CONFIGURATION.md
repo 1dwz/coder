@@ -2254,13 +2254,15 @@ MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<会话
 }
 ```
 
-字段闭集（**只认这些，多写的键被静默忽略**）：`command` 与 `url` 二选一（stdio / streamable HTTP）、
+字段闭集（**本仓认识的字段都在下面；其余键不再被静默丢弃**）：`command` 与 `url` 二选一（stdio / streamable HTTP）、
 `args`（仅 stdio）、`env`（仅 stdio，追加到子进程环境）、`headers`（仅 HTTP，每个请求发送）、
 `enabled`（默认 true；false 的 server 既不连接也不暴露工具）、
 `lifecycle`（`eager` 默认，启动连接 / `lazy` **按需**——不自动连接，工具也不预先下发，见下）、
 `requestTimeoutMs`（**同时**作用于连接与工具调用；缺省回落 30s 连接 / 60s 调用）、
 `whenUse`（可选字符串，一句话说明「什么时候该连接这个 server」；**只影响展示**——下发给模型的提示与
-设置页卡片，不参与连接决策，见下）。
+设置页卡片，不参与连接决策，见下）、
+`extra`（**内部实现名，不是要你写的键**：本仓不认识的那些键都收在这里，`#[serde(flatten)]` 原样保留，
+写回时一并带回去）。
 
 **`lifecycle: "lazy"` = 按需加载**（2026-10-11 改语义）。工具 schema 只有在 server **连接之后**
 才可能下发（必须先握手 + `tools/list` 才知道它有什么工具），因此 lazy 的 server 在任务开始时

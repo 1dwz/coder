@@ -3,9 +3,8 @@
 //! **`impl McpManager` 在原文件里是一整块**，切分后每个承载它的文件各写一个同类型
 //! `impl` 块（Rust 允许）：`implHead` / `implTail` 显式声明接缝，不靠猜。
 
-use crate::mcp::{ConfigSource, McpConfigFile, McpServer, McpServerConfig, McpStatus};
+use crate::mcp::{ConfigSource, McpConfigFile, McpServer, McpStatus};
 
-use std::collections::HashMap;
 use std::path::Path;
 
 /// 读取单个 mcp.json 并解析。
@@ -20,10 +19,10 @@ use std::path::Path;
 /// 与 rules / identity / agents / skills 同一解码口径：mcp.json 可能被 Windows 记事本
 /// 以 UTF-16LE（“Unicode”）或 UTF-8+BOM 保存——`read_to_string` 对前者直接 Err、
 /// 对后者把 BOM 留给 serde_json 导致解析失败，**整个 MCP 配置被静默丢弃**。
-fn read_config_file(path: &Path) -> Result<HashMap<String, McpServerConfig>, String> {
+pub(in crate::mcp) fn read_config_file(path: &Path) -> Result<McpConfigFile, String> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(McpConfigFile::default()),
         Err(e) => {
             tracing::error!(path = %path.display(), "读取 mcp.json 失败: {e}");
             return Err(format!("读取 {path:?} 失败: {e}"));
@@ -31,7 +30,7 @@ fn read_config_file(path: &Path) -> Result<HashMap<String, McpServerConfig>, Str
     };
     let text = crate::encoding::decode_file_bytes(&bytes).text;
     match serde_json::from_str::<McpConfigFile>(&text) {
-        Ok(cfg) => Ok(cfg.mcp_servers),
+        Ok(cfg) => Ok(cfg),
         Err(e) => {
             tracing::error!(path = %path.display(), "解析 mcp.json 失败: {e}");
             Err(format!("解析 {path:?} 失败: {e}"))
@@ -54,6 +53,7 @@ pub(in crate::mcp) fn read_scope(
         Some(key) => (ConfigSource::Project, Some(std::path::PathBuf::from(key))),
     };
     let mut servers: Vec<McpServer> = read_config_file(path)?
+        .mcp_servers
         .into_iter()
         .map(|(name, config)| {
             tracing::info!(

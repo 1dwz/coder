@@ -19,6 +19,7 @@ alwaysApply: true
 | `whenUse` | 一句话「什么时候该连它」；只影响**展示**，不参与连接/超时/生命周期。归一唯一实现 `McpServerConfig::when_use_text`（折叠空白 + 按 `mcp::MAX_WHEN_USE_CHARS` 截断，空串 = 未配置） |
 | `requestTimeoutMs` | 连接与调用共用；缺省 30s/60s；**`0` = 不限时**。三分支不可合并，实现 `mcp::run_with_timeout`（握手 / `tools/list` / `call_tool` 三处共用） |
 | 顶层键 | `mcpServers`（兼容 pi / Claude Desktop） |
+| 其它键（`extra`） | 本仓**不认识的键**（顶层与每条 server 内都算）原样保留并在写回时带回去：写回是整份覆盖，不带上等于把它们静默删掉。参与「要不要重连」的比较（未知键里可能藏着影响连接的东西）。`#[serde(flatten)]`——JSON 里没有这个键名，它们是散在对象里的那些本仓不认识的键 |
 
 约束：
 

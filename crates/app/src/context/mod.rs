@@ -408,7 +408,29 @@ pub async fn compact(
     let (system, body) = split_system(messages);
     let system_offset = messages.len() - body.len(); // system 占用的条数（0 或 1）
 
-    let (dropped_groups, kept_groups) = keep_recent_groups(body, cfg.keep_recent_tokens);
+    // 保留预算取「配置值」与「body 的一半」中**较小**的那个（2026-12 对抗审查第十五轮 P1）。
+    //
+    // 为何不能只用配置值：`keep_recent_tokens` 是**绝对**预算，而触发阀值是**相对**
+    // context_window 的（`trigger_budget = max(w-16k, 0.85w)`）。在两者的交叉区间里，
+    // 触发那一刻的 body 能整个装进 keep 预算 → `dropped_groups` 为空 → 在调用 LLM
+    // **之前**就返回 `dropped_count = 0` → 调用方降级为硬裁。于是小窗口模型（实测
+    // `0.85w - sys_est ≤ 20000`，即 w ≤ 约 65k）上 LLM 摘要是**死代码**：用户拿到的
+    // 是每几轮一次、每次丢掉 6~12k token 的静默删除，而日志里一次「压缩完成」都没有。
+    //
+    // 取 body 的一半则变成本上下文自适应：构造上保证 `dropped_groups` 非空（body 只剩
+    // 一组时是「真没有可摘的内容」，那时本来就只能硬裁），大窗口下仍是原来的 20k 语义。
+    let body_tokens: u64 = body.iter().map(est_tokens).sum();
+    // 极小 body 没有压缩价值（也没得压）：保留预算按 body 一半收紧后，
+    // 一个 26 token 的 body 会把整个前缀（也就是全部内容）当成「可摘要」送进 LLM，
+    // 摘要本身往往比原文大 → 缩小校验拒绝 → 白白一次请求，且手动压缩变成报错。
+    // 低于这条线就按配置预算走（结果就是「无内容可压」）。
+    const MIN_COMPACT_BODY_TOKENS: u64 = 2_000;
+    let keep_budget = if body_tokens <= MIN_COMPACT_BODY_TOKENS {
+        cfg.keep_recent_tokens
+    } else {
+        cfg.keep_recent_tokens.min(body_tokens / 2)
+    };
+    let (dropped_groups, kept_groups) = keep_recent_groups(body, keep_budget);
 
     if dropped_groups.is_empty() {
         // 无可压缩内容：原样返回
@@ -448,8 +470,8 @@ pub async fn compact(
     // 极端情况兜底：退化为硬裁剪（保持组完整），预算上限 = keep_recent_tokens
     // （compact 不感知真实 context_window，以近期预算 + reserve 余量作为判定阈值）
     let preliminary = sys_tokens + summary_tokens + kept.iter().map(est_tokens).sum::<u64>();
-    if preliminary > cfg.keep_recent_tokens + cfg.reserve_tokens {
-        let body_budget = cfg.keep_recent_tokens.saturating_sub(summary_tokens).max(1);
+    if preliminary > keep_budget + cfg.reserve_tokens {
+        let body_budget = keep_budget.saturating_sub(summary_tokens).max(1);
         let (_, kept2) = keep_recent_groups(&kept, body_budget);
         dropped_count += kept.len() - kept2.iter().map(|g| g.len()).sum::<usize>();
         kept = kept2.into_iter().flatten().collect();

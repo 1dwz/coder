@@ -3,7 +3,10 @@
 //! **`impl McpManager` 在原文件里是一整块**，切分后每个承载它的文件各写一个同类型
 //! `impl` 块（Rust 允许）：`implHead` / `implTail` 显式声明接缝，不靠猜。
 
-use crate::mcp::{project_config_path_for, McpConfigFile, McpManager, McpServerConfig, McpStatus};
+use crate::mcp::{
+    project_config_path_for, read_config_file, McpConfigFile, McpManager, McpServerConfig,
+    McpStatus,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -192,16 +195,43 @@ impl McpManager {
 }
 
 /// 有条目或文件已存在时写回；否则什么都不做。
+///
+/// 写回前**重读原文件取走本仓不认识的顶层键**（[`McpConfigFile::extra`]）：不带上就等于
+/// 把它们静默删掉（写回是整份覆盖）。这里读失败不回退到拒绝写回——调用方已经单独
+/// 确认过该层读盘是成功的（`read_failed` 护栏），此处的失败只能是极罕见的第二次 I/O 意外；
+/// 而「读不到就丢失未知键」比「因为多一层读而写不回去」更接近原状。
 fn write_config_if_needed(
     path: &std::path::Path,
-    entries: BTreeMap<String, McpServerConfig>,
+    mut entries: BTreeMap<String, McpServerConfig>,
 ) -> anyhow::Result<()> {
-    let cfg = McpConfigFile {
-        mcp_servers: entries.into_iter().collect(),
-    };
-    if cfg.mcp_servers.is_empty() && !path.exists() {
+    let exists = path.exists();
+    if entries.is_empty() && !exists {
         return Ok(());
     }
+    // 一次读就把两件事办完：顶层未知键、以及**其它条目**的未知键（本次只改一个条目时，
+    // 其余条目在内存里的 `extra` 可能已丢失）。
+    let (extra, prev_servers) = if exists {
+        match read_config_file(path) {
+            Ok(prev) => (prev.extra, prev.mcp_servers),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), "写回前重读失败，未知键无法合并保留: {e}");
+                (BTreeMap::new(), std::collections::HashMap::new())
+            }
+        }
+    } else {
+        (BTreeMap::new(), std::collections::HashMap::new())
+    };
+    for (name, prev_cfg) in prev_servers {
+        if let Some(cur) = entries.get_mut(&name) {
+            for (k, v) in prev_cfg.extra {
+                cur.extra.entry(k).or_insert(v);
+            }
+        }
+    }
+    let cfg = McpConfigFile {
+        mcp_servers: entries.into_iter().collect(),
+        extra,
+    };
     let json = serde_json::to_string_pretty(&cfg)?;
     crate::text::write_atomic(path, &json)
 }

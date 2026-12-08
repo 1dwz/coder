@@ -2004,6 +2004,7 @@ fn 展示字段清单里的键必须真的存在于配置里() {
         request_timeout_ms: None,
         idle_timeout: None,
         when_use: Some("提示".into()),
+        extra: Default::default(),
     };
     let v = serde_json::to_value(&cfg).expect("配置可序列化");
     let obj = v.as_object().expect("序列化结果是对象");
@@ -2190,6 +2191,63 @@ async fn 某层读不出来时写回一致拒绝而不是抹平整份配置() {
     assert!(
         before.contains("global-one"),
         "前置条件：坏文件里确实有用户的条目"
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 写回时**本仓不认识的键必须原样带回去**（2026-12 对抗审查第十四轮 P3）。
+///
+/// 守的失败模式（无需任何故障即可复现）：写回是「以内存快照整份覆盖盘上那份」，
+/// 而快照只装本仓认识的字段。用户在 `mcp.json` 里手写的 `$schema`、别的 MCP 客户端的
+/// 扩展键、拼错的键（保留比静默删掉好——用户能从文件里看到自己的笔误），在设置页
+/// 点一次开关之后就消失了，且界面全绿。
+///
+/// 三条断言分别对应顶层未知键、条目内未知键、以及「只改一个条目不得冲掉别人的」。
+///
+/// 反向对照：删掉 `McpConfigFile` / `McpServerConfig` 的 `#[serde(flatten)] extra` →
+/// 第 1、2 条断言红。
+#[tokio::test]
+async fn 写回保留本仓不认识的键() {
+    let data = tmp_mcp_dir("preserve-extra-data");
+    let root = tmp_mcp_dir("preserve-extra-root");
+    write_project_entry(&root, "target", "cmd");
+    write_project_entry(&root, "other", "cmd");
+    let cwd = root.to_string_lossy().to_string();
+    // 再给 other 加一个自定义键（模拟用户手写 / 别的客户端写的扩展字段）
+    write_json(
+        &root.join(".coder").join("mcp.json"),
+        r#"{
+  "mcpServers": {
+    "target": { "command": "cmd", "lifecycle": "lazy", "x-owner": "我" },
+    "other": { "command": "cmd", "lifecycle": "lazy", "x-owner": "别动我" }
+  },
+  "$schema": "https://example.com/mcp.schema.json"
+}"#,
+    );
+    let mgr = McpManager::load_with_project(&data, &root);
+    mgr.set_enabled(&cwd, "target", false)
+        .await
+        .expect("读得出来时写回必须成功");
+
+    let text = std::fs::read_to_string(root.join(".coder").join("mcp.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["$schema"], "https://example.com/mcp.schema.json",
+        "顶层未知键（$schema）必须原样留着，实际: {text}"
+    );
+    assert_eq!(
+        v["mcpServers"]["target"]["x-owner"], "我",
+        "被改的那条自己的未知键必须留着"
+    );
+    assert_eq!(
+        v["mcpServers"]["other"]["x-owner"], "别动我",
+        "只改一个条目时，别的条目的未知键不得被冲掉"
+    );
+    assert_eq!(
+        v["mcpServers"]["target"]["enabled"], false,
+        "前置条件：本次改动本身必须真的写进去了"
     );
 
     let _ = std::fs::remove_dir_all(&data);

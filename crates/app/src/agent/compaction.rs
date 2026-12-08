@@ -107,7 +107,11 @@ pub(super) async fn force_compact(
 ) {
     match compact_with_llm(state, cfg, messages, schemas).await {
         Ok(res) if res.dropped_count > 0 => {
-            apply_compaction(state, session_id, &res, sink, messages, msg_ids);
+            if !apply_compaction(state, session_id, &res, sink, messages, msg_ids) {
+                // 落库失败 / id 表不等长：内存与库必须保持原样，改走硬裁（它也落库）。
+                tracing::warn!("压缩未能提交，降级为硬裁剪");
+                degrade_trim(state, session_id, cfg, sink, messages, msg_ids);
+            }
         }
         // 无可压缩内容（单组超大等）
         Ok(_) => degrade_trim(state, session_id, cfg, sink, messages, msg_ids),
@@ -242,9 +246,11 @@ pub(super) fn apply_compaction(
     sink: &RunSink,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
-) {
+) -> bool {
     let Some((_, end)) = res.superseded_range else {
-        return; // 没有可取代的区间：库里什么都没改（与 commit_compaction 的 Ok(None) 同一判据）
+        // 没有可取代的区间：库里什么都没改，内存也不动。这算**成功**（无需降级），
+        // 返回 false 会让调用方再硬裁一遍，把本来够小的上下文再砍一刀。
+        return true;
     };
     // **先把「重建后的 id 表是否等长」验掉，再落库**（2026-11-17）。
     //
@@ -265,14 +271,20 @@ pub(super) fn apply_compaction(
             messages = res.messages.len(),
             "压缩后 msg_ids 与 messages 不等长（不应发生）：放弃本次压缩，库与内存都保持原样"
         );
-        return;
+        return false;
     }
 
+    // **落库失败就不应用内存**（2026-12 对抗审查第十五轮 P2）。
+    //
+    // 旧写法落库失败仍接着改 `messages`（只是 summary_id 为 None）：于是内存是压缩后、
+    // 库里是压缩前——下一次 run 从库重建，历史「又全回来了」，模型看到的内容与上一轮
+    // 看到的不一致，而日志里只有一行 error。返回 false，调用方降级为硬裁剪（那条路
+    // 同样落库，失败了自己会报），两边至少不分叉。
     let summary_id = match commit_compaction(state, session_id, res, msg_ids, Some(sink.run_id())) {
         Ok(id) => id,
         Err(e) => {
-            tracing::error!("压缩落库失败（内存仍按压缩结果继续）: {e:#}");
-            None
+            tracing::error!("压缩落库失败，放弃本次压缩（内存与库都保持原样）: {e:#}");
+            return false;
         }
     };
 
@@ -286,6 +298,7 @@ pub(super) fn apply_compaction(
         tokens_after: res.tokens_after,
         summary_id,
     });
+    true
 }
 
 /// 检查点的**持久化信封**（JSON）。自动、溢出、手动三条压缩路径共用，见 [`commit_compaction`]。

@@ -639,3 +639,56 @@ fn 保留组永远非空哪怕预算为零() {
         "无条件保留的是「最近一组」，不是任意一组"
     );
 }
+
+/// 小窗口模型下**必须仍然生成摘要**，不能悄悄退化成硬裁剪（2026-12 对抗审查第十五轮 P1）。
+///
+/// 守的失败模式：保留预算 `keep_recent_tokens` 是**绝对值**（默认 20000），而触发阈值
+/// 是**相对** `context_window` 的（`max(w-16k, 0.85w)`）。在两者的交叉区间里，触发那一刻
+/// 的 body 整个装得进保留预算 → `dropped_groups` 为空 → 在调用 LLM **之前**就返回
+/// `dropped_count = 0` → 调用方降级成硬裁剪。于是 `w ≤ 约 65k` 的模型上 LLM 摘要是
+/// **死代码**：用户每几轮被静默删掉几 k token 的历史，日志里一次「压缩完成」都没有。
+///
+/// 构造：body 合计远小于默认的 20000（约 240 token），旧行为下一组都不丢。
+/// 断言三条：真的调用了 summarize、`dropped_count > 0`、摘要进了新序列。
+///
+/// 反向对照：把 `keep_budget` 改回 `cfg.keep_recent_tokens`（不看 body）→ 第一条断言红
+/// （summarize 根本没被调用，`result.summary` 是空串）。
+#[tokio::test]
+async fn 小窗口下body装进保留预算时仍要生成摘要() {
+    let messages = vec![
+        msg("system", "你是编程助手"),
+        msg("user", format!("第一段:{}", "x".repeat(12000))),
+        assistant_with_call("c1", "read_file", r#"{"path":"a.rs"}"#),
+        tool_msg("c1", "y".repeat(12000)),
+        msg("user", "继续下一步"),
+        msg("user", "最后确认结果"),
+    ];
+    let body_tokens: u64 = messages.iter().skip(1).map(est_tokens).sum();
+    assert!(
+        body_tokens > 2_000 && body_tokens < CompactionConfig::default().keep_recent_tokens,
+        "前置条件：body({body_tokens}) 必须落在「大于可压下限、小于默认保留预算」那个区间，\
+         否则本用例测不到交叉区间（这是小窗口模型真正踩雷的地方）"
+    );
+
+    // 用**默认**配置（keep_recent_tokens = 20000）——正是小窗口模型踩雷的那份配置
+    let cfg = CompactionConfig::default();
+    let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = called.clone();
+    let summarize: SummarizeFn = Box::new(move |_input: SummarizationInput| {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok("小窗口摘要".to_string()) })
+    });
+
+    let result = compact(&messages, &cfg, &[], summarize).await.unwrap();
+
+    assert!(
+        called.load(std::sync::atomic::Ordering::SeqCst),
+        "body 装得进保留预算时也必须真的去摘要——否则这个窗口尺寸上摘要分支是死代码"
+    );
+    assert!(
+        result.dropped_count > 0,
+        "必须真的压缩掉一些消息，实际 dropped_count=0（等于退化成硬裁剪）"
+    );
+    assert_eq!(result.summary, "小窗口摘要");
+    assert_group_integrity(&result.messages);
+}

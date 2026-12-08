@@ -6,7 +6,7 @@
 use crate::mcp::{DEFAULT_CALL_TIMEOUT, DEFAULT_CONNECT_TIMEOUT};
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -14,6 +14,14 @@ use std::time::{Duration, Instant};
 pub(in crate::mcp) struct McpConfigFile {
     #[serde(default)]
     pub(in crate::mcp) mcp_servers: HashMap<String, McpServerConfig>,
+    /// 本仓**不认识**的顶层键，原样保留并在写回时带回去。
+    ///
+    /// 不加这一条的后果（2026-12 对抗审查第十四轮 P3，无需任何故障即可复现）：
+    /// 写回是「以内存快照**整份覆盖**盘上那份」，而快照只装本仓认识的字段——
+    /// 用户在 `mcp.json` 里手写的 `$schema` / 其他客户端的扩展键，在设置页点一次开关
+    /// 之后就静默消失了。
+    #[serde(flatten)]
+    pub(in crate::mcp) extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// 配置条目的来源（决定该 server 的写回文件，与「项目覆盖全局」的展示口径）。
@@ -114,6 +122,15 @@ pub struct McpServerConfig {
     /// 模型只看到名字（+ 传输）时无从判断「这个任务要不要它」，这句话就是唯一依据。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub when_use: Option<String>,
+    /// 本仓**不认识**的其他键，原样保留并在写回时带回去（同 [`McpConfigFile::extra`]）。
+    ///
+    /// 现实例子：其他 MCP 客户端的扩展字段、拼错的键（`lifecircle`——留着比静默删掉好，
+    /// 用户能从文件里看到自己的笔误）。
+    ///
+    /// 它**参与** [`McpServerConfig::connect_eq`] 的比较（默认行为，不列进 `DISPLAY_ONLY_FIELDS`）：
+    /// 未知键里可能藏着影响连接的东西（别名、传输类型），改了就重连是安全一侧。
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// 策略：只影响**展示**、改它们不需要重连的配置字段。
