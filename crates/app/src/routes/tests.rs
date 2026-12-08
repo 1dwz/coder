@@ -15,6 +15,7 @@ use tower::ServiceExt as _;
 
 mod bgtask;
 mod schedules;
+mod session_scope;
 
 /// `GET uri` 并把响应体解析成 JSON，返回 `(状态码, JSON)`（三处端点用例共用）。
 ///
@@ -3904,5 +3905,65 @@ fn 插件保存的写盘失败必须报500而不是400() {
     assert!(
         src.contains("starts_with(\"未找到\")"),
         "名字不存在必须走 404（客户端状态过时，不是服务端故障）"
+    );
+}
+
+/// SSE 必须先订阅再重放（2026-12 审查 P2）。
+///
+/// 守的失败模式：广播（`RunManager::subscribe`）只投递**订阅之后**的项、没有回放。
+/// 旧顺序是「先把 `list_run_events` 的全部历史灌进 channel，灌完才订阅」——而重放是
+/// 带背压的（channel 128 + 客户端消费速度），一次 4000+ 条的重放能把「查完 → 订阅上」
+/// 的窗口拉到秒级，恰好是 agent 最可能连续产事件的时刻。
+///
+/// 窗口内产生的事件既不在那条快照里、也不在订阅者身上，而它**在活跃期永远补不回来**：
+/// `poll_once` 只在 `recv` 返回 `Closed`（run 结束）之后才被调用，终态又把重型流式事件
+/// 清成一条 outcome 摘要——连事后补发的源都没有。症状是「流式期错、F5 后对」，
+/// 不报错、不 500、日志里只字不提。
+///
+/// 反向对照：把 `let mut live = state.runs.subscribe(&run_id)` 移回到重放之后 →
+/// 第 1 条断言红；把循环里的 `if live.is_none()` 重取改成每轮无条件订阅 →
+/// 第 2 条断言红（判据串用 `concat!` 拼，源码里不留完整字面量，避免自指假绿）。
+#[test]
+fn sse要先订阅再重放() {
+    let src = include_str!("runs.rs");
+    let sub_at = src
+        .find(concat!("let mut live = state.runs.", "subscribe(&run_id)"))
+        .expect("找不到「重放前先订阅」那一行（改名后本判据失联）");
+    let replay_at = src
+        .find(concat!("state.db.list_run_events(", "&run_id, since)"))
+        .expect("找不到首次重放那一行（改名后本判据失联）");
+    assert!(
+        sub_at < replay_at,
+        "订阅必须早于重放：重放带背压，窗口内的事件在活跃期永远补不回来"
+    );
+    // 订阅只许发生两处：重放前那一次 + 循环里「当时还不在 manager 里」的那次重取。
+    // 每轮无条件重新订阅等于每 300ms 造一个新的窗口。
+    let count = src
+        .matches(concat!("state.runs.", "subscribe(&run_id)"))
+        .count();
+    assert!(
+        count <= 2,
+        "订阅次数 {count} 过多：每轮重新订阅会丢掉两次订阅之间的事件"
+    );
+}
+
+/// 局域网地址探测必须进阻塞线程池（2026-12 审查 P3）。
+///
+/// 守的失败模式：`lan_urls()` 起 `netstat -rn` 子进程并枚举网卡，本机实测 104~110 ms。
+/// `std::process::Command::output()` 是**同步**的——跑在 async handler 里就是一个 tokio
+/// worker 线程被占住去等子进程结束并读完管道。它偏偏是用户会反复打开的设置页
+/// （`GET /api/settings`）上的开销。同文件的 `collect_files` / `save_paste` /
+/// `pick_workspace` / `preview_file` 都进了 `spawn_blocking`，只有这里漏网。
+///
+/// 判据串用 `concat!` 分段拼：完整字面量会出现在本断言自己身上，`include_str!` 把它
+/// 算进去就成了自指假绿（2026-12 实测踩过一次）。
+///
+/// 反向对照：把 `spawn_blocking(lan_urls)` 改回直接 `lan_urls()` → 本用例红。
+#[test]
+fn 局域网探测必须进阻塞线程池() {
+    let src = include_str!("settings.rs");
+    assert!(
+        src.contains(concat!("tokio::task::spawn_blocking(", "lan_urls)")),
+        "netstat 是同步子进程，必须离开 async worker 线程"
     );
 }

@@ -343,6 +343,8 @@ fn render(reports: &[FileReport], min_severity: u8, skipped: usize) -> String {
         .filter(|d| d.severity == SEV_WARNING)
         .count();
     let timed_out = reports.iter().filter(|r| r.timed_out).count();
+    // 「已跳过」与「未判定」与「无诊断」是**三档**，不得合并（见 `FileReport::skipped`）。
+    let skipped_big = reports.iter().filter(|r| r.skipped.is_some()).count();
     out.push_str(&format!(
         "AHK 诊断（AutoHotkey v2 语言服务 {}）：{} 个文件，{} 个错误、{} 个警告",
         assets::BUNDLE_VERSION,
@@ -352,6 +354,9 @@ fn render(reports: &[FileReport], min_severity: u8, skipped: usize) -> String {
     ));
     if timed_out > 0 {
         out.push_str(&format!("；{timed_out} 个文件**未判定**（超时）"));
+    }
+    if skipped_big > 0 {
+        out.push_str(&format!("；{skipped_big} 个文件**已跳过**（超过大小上限）"));
     }
     if skipped > 0 {
         out.push_str(&format!("；另有 {skipped} 个脚本因 max_files 上限未纳入"));
@@ -393,6 +398,12 @@ const MAX_LISTED: usize = 30;
 
 /// 一个文件的诊断明细（两种入口共用，避免「同一个文件两处文案」）。
 fn push_body(out: &mut String, r: &FileReport, min_severity: u8, indent: &str) {
+    if let Some(reason) = &r.skipped {
+        out.push_str(&format!(
+            "{indent}⚠ 已跳过：{reason}（**这不等于「没有错误」**，只是没有分析）\n"
+        ));
+        return;
+    }
     if r.timed_out {
         out.push_str(&format!(
             "{indent}⚠ 超时未判定：语言服务没有在时限内给出该文件的诊断结果（**这不等于「没有错误」**）\n"

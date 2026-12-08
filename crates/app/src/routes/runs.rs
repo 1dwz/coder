@@ -202,10 +202,21 @@ pub(super) async fn queue_run(
 }
 
 /// 会话待执行队列（顺序即执行顺序）。
+///
+/// 未知会话必须 404（2026-12 审查 P3）：`list_queued_runs` 对不存在的会话是不报错的
+/// `Ok(vec![])`，于是同一个「这个会话还在不在」的事实在同族端点里给出两种答案
+/// （`/messages`、`/todos`、`/git`、`/subagents` 全 404，而这里 200 空队列），
+/// 调用方无从区分「队列真的空」与「会话已经没了」。
 pub(super) async fn list_queue(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if let Some(resp) = super::respond::assert_session_exists(&state, &id)
+        .err()
+        .map(|boxed| *boxed)
+    {
+        return resp;
+    }
     match state.db.list_queued_runs(&id) {
         Ok(items) => Json(serde_json::json!({ "queue": items })).into_response(),
         Err(e) => server_err(e),
@@ -488,6 +499,25 @@ pub(super) async fn run_events(
     tokio::spawn(async move {
         let mut last = since;
 
+        // ⓪ **先订阅，再重放**（2026-12 审查 P2）。
+        //
+        // 广播（`RunManager::subscribe` → `bcast.subscribe()`）只投递**订阅之后**的项，
+        // 没有回放。旧顺序是「先重放、全部灌完再订阅」，于是两步之间产生的事件既不在
+        // 那条快照里，也不在这个订阅者身上——而重放是带背压的（channel 128 + 客户端
+        // 消费速度），一次 4000+ 条的重放能把窗口拉到秒级，恰好是 agent 最可能连续
+        // 产事件的时刻。
+        //
+        // 漏掉的事件在**活跃期永远补不回来**：`poll_once` 只在 `recv` 返回 `Closed`
+        // （run 结束）之后才被调用；而终态会把重型流式事件清成一条 outcome 摘要，
+        // 连事后补发的源都没有。症状是「流式期错、F5 后对」，不报错、日志里只字不提。
+        //
+        // 重复帧无害：循环里的 `seq <= last` 去重本来就是为这个竞态写的；重放期间广播
+        // 堆到容量上限时 `Lagged` 会回 DB 补齐（DB 是权威）。
+        //
+        // 这里只是**尽早**订阅一次，循环里仍保留「取不到就再取」——首次订阅可能太早
+        // （run 还没被 manager 收进去），那时靠 `poll_once` 每 300ms 从库里补。
+        let mut live = state.runs.subscribe(&run_id);
+
         // ① DB 重放（起点之后全部历史，无容量问题）
         match state.db.list_run_events(&run_id, since) {
             Ok(events) => {
@@ -532,7 +562,12 @@ pub(super) async fn run_events(
 
         // ② 实时段：广播优先，异动回 DB 补齐
         loop {
-            if let Some(mut br) = state.runs.subscribe(&run_id) {
+            // 重放前没订阅上（run 当时还不在 manager 里）就再取一次；取到了就一直用它，
+            // 不重新订阅——重新订阅会丢掉两次订阅之间的事件，那正是本节要消除的窗口。
+            if live.is_none() {
+                live = state.runs.subscribe(&run_id);
+            }
+            if let Some(br) = live.as_mut() {
                 loop {
                     match br.recv().await {
                         Ok((seq, payload)) => {
@@ -861,6 +896,17 @@ pub(super) async fn session_active_run(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    // 未知会话 404（2026-12 审查 P3）：`latest_run` 对不存在的会话也是 `Ok(None)`，
+    // 于是它和「这个会话还没跑过任何任务」在响应里长得一模一样。前端当前从
+    // `useSessions()` 的 `active_run` 字段读同一件事，不依赖本端点；把它对齐成与
+    // `/messages` / `/todos` / `/git` / `/subagents` 同一口径，才不会让下一个照着它
+    // 写新端点的人再长出一份「两个作者」。
+    if let Some(resp) = super::respond::assert_session_exists(&state, &id)
+        .err()
+        .map(|boxed| *boxed)
+    {
+        return resp;
+    }
     match state.db.latest_run(&id) {
         Ok(Some(run)) => {
             // 同 `run_status`：读失败不得压成 0——0 的含义是「还没有事件」，会骗前端从头重放。

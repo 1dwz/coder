@@ -9,6 +9,8 @@ use crate::*;
 /// 单独成一个函数只为让测试能对**真实接线**（含 gate 层）发请求；生产路径只有 `run()` 调用它。
 pub(crate) fn http_app(state: SharedState) -> axum::Router {
     routes::router()
+        // 请求体读取的时间上界（最内层：要包住抽取器读 body 的那段，见 `body_read_deadline`）。
+        .layer(axum::middleware::from_fn(body_read_deadline))
         // 请求体上限：显式抬到业务上限之上（见 `MAX_REQUEST_BODY_BYTES` 的理由）。
         // 挂在**合并后的整体**上而不是各个子路由：漏挂一个子路由就等于那条路径仍是 2 MiB。
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
@@ -36,6 +38,88 @@ pub(crate) fn http_app(state: SharedState) -> axum::Router {
 /// （超过它的请求由下面的 `jsonify_extractor_errors` 统一成 JSON）。业务层的细粒度上限继续在
 /// `routes::validate_input` / `files::MAX_PASTE_BYTES` 里判，两处不重复。
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 12 * 1024 * 1024;
+
+/// 读完请求头的时间上界（由 hyper 在连接层执行）。
+///
+/// 不设它的后果是**实测**过的：一条零字节 TCP 连接（连请求行都不发）能被无限期
+/// 持有——hyper 1.x 的 `header_read_timeout` 默认是 `None`。这条路径连鉴权门都还没进
+/// （hyper 先读请求行，路由与 `gate` 都在其后），所以**不需要知道任何路径**就能占住连接。
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 读完请求体的时间上界（从请求进入本应用算起）。
+///
+/// 与 [`HEADER_READ_TIMEOUT`] 是两个不同的东西：那个管「头没读完」，这个管「头交了、
+/// body 在磨蹭」。`DefaultBodyLimit` 只限**字节数**，一个声明 `Content-Length: 12MiB`
+/// 却只发 1 MiB 就停的对端能让连接连它的缓冲一起无限期占住——实测 20 条这样的连接
+/// 让 RSS 从 35.9 MB 涨到 55.8 MB，**90 秒既不断开也不回响应**。界必须由服务端定。
+///
+/// 30 s 是给「局域网手机上传 8 MiB 图片」留的余量（真机实测 2～4 s）。
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 同时处理的连接上限。
+///
+/// 单个连接的最坏占用约为 [`MAX_REQUEST_BODY_BYTES`]，所以这个数字就是内存上界的分母：
+/// `64 × 12 MiB ≈ 768 MiB`（瞬时，正常路径远小于它）。超限的连接**直接关闭**而不回 503：
+/// 此时它可能连请求行都还没发（回不了有意义的 HTTP 响应），而「关掉」至少能立即释放资源。
+const MAX_CONNECTIONS: usize = 64;
+
+/// 给请求体读取加上时间上界。
+///
+/// **为什么不是整体的 `timeout(next.run(req))`**：那会把「handler 正在执行」也算进去，
+/// 而 `POST /api/pick-workspace` 会打开系统目录选择框等用户——人类可能要想几分钟。
+/// 只抢 body 读取这一段，两件事就同时成立：磨蹭的对端被及时切断，人类操作不被误杀。
+///
+/// 掛在**最内层**：鉴权门先跑，未鉴权的请求不必读 body 就被拒。
+async fn body_read_deadline(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let (parts, body) = req.into_parts();
+    let body = axum::body::Body::new(TimeoutBody {
+        inner: body,
+        timer: Box::pin(tokio::time::sleep(BODY_READ_TIMEOUT)),
+    });
+    next.run(axum::extract::Request::from_parts(parts, body))
+        .await
+}
+
+/// 带截止时间的请求体：过了时限就交出一个错误，而不是继续等对端。
+struct TimeoutBody {
+    inner: axum::body::Body,
+    timer: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl http_body::Body for TimeoutBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::future::Future as _;
+        let this = self.get_mut();
+        // 数据优先：已就绪的帧先交出去，不能因为定时器没到就阻住已完成的上传。
+        if let std::task::Poll::Ready(v) = std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            return std::task::Poll::Ready(v.map(|r| r.map_err(axum::Error::new)));
+        }
+        // 没有帧可交：让定时器注册唤醒（这是唯一可能让本 future 再被 poll 的来源）。
+        if this.timer.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Some(Err(axum::Error::new(
+                "请求体读取超时（30 秒内没有读完）",
+            ))));
+        }
+        std::task::Poll::Pending
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+}
 
 /// 把**抽取器直接产出**的错误响应对齐本仓约定：JSON + `error` 字段。
 ///
@@ -111,6 +195,9 @@ pub(crate) fn lan_bind_addr(port: u16, lan_enabled: bool) -> String {
 /// 永远拿不到锁去替换监听器，开关等于没生效。因此锁内只**非阻塞地取一次**
 /// （`accept().now_or_never()`），随即释放锁再处理连接。
 pub(crate) async fn serve_swappable(listener: LanListener, app: axum::Router) {
+    // 并发连接上限：单个连接的最坏占用约为 `MAX_REQUEST_BODY_BYTES`，没有上限时
+    // 「同时开 N 条半截 body」就等价于「内存上界由对端定」。
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     // 在锁内只做「取连接」这一件非阻塞的事：`now_or_never()` 在无连接待处理时立即返回
     // `None`，不挂起，因此锁持有时间是微秒级，supervisor 随时能拿到锁替换监听器。
     // 不能用 `accept().await`（会持锁挂起，切换永远等不到锁）。
@@ -130,8 +217,20 @@ pub(crate) async fn serve_swappable(listener: LanListener, app: axum::Router) {
         };
         match accepted {
             Ok((stream, peer)) => {
+                // 先抢名额再 spawn：抢不到的连接**立即关闭**（此时它可能还没发请求行，
+                // 回不了有意义的 HTTP 响应；关掉至少能即刻释放 fd 与缓冲）。
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    tracing::warn!(
+                        peer = %peer,
+                        "并发连接已达上限 {MAX_CONNECTIONS}，拒绝新连接"
+                    );
+                    drop(stream);
+                    continue;
+                };
                 let app = app.clone();
                 tokio::spawn(async move {
+                    // 名额活到连接结束：持有它才是「限制并发」的全部意义。
+                    let _permit = permit;
                     let io = hyper_util::rt::TokioIo::new(stream);
                     let svc = hyper::service::service_fn(move |mut req| {
                         let app = app.clone();
@@ -144,12 +243,12 @@ pub(crate) async fn serve_swappable(listener: LanListener, app: axum::Router) {
                             tower::ServiceExt::oneshot(app, req).await
                         }
                     });
-                    if let Err(e) = hyper_util::server::conn::auto::Builder::new(
+                    let mut builder = hyper_util::server::conn::auto::Builder::new(
                         hyper_util::rt::TokioExecutor::new(),
-                    )
-                    .serve_connection_with_upgrades(io, svc)
-                    .await
-                    {
+                    );
+                    // 零字节连接 / 慢头部：hyper 1.x 的默认值是 `None`（无限等）。
+                    builder.http1().header_read_timeout(HEADER_READ_TIMEOUT);
+                    if let Err(e) = builder.serve_connection_with_upgrades(io, svc).await {
                         tracing::debug!(err = %e, "连接处理结束");
                     }
                 });
@@ -229,5 +328,113 @@ pub(crate) fn apply_lan_firewall(port: u16, enable: bool) {
             }
             Err(e) => tracing::warn!(port, err = %e, "无法执行 netsh，跳过防火墙规则"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body::Body as _;
+
+    /// 对端磨蹭时，请求体读取必须**自己**交出错误，而不是一直 pending。
+    ///
+    /// 守的失败模式（2026-12 实测）：声明 `Content-Length: 12MiB` 却只发 1MiB 就停的
+    /// 连接能让 handler 无限期等 body——20 条这样连接让 RSS 涨 19.8MB，90 秒既不回响应
+    /// 也不断开。界的决定权必须在服务端。
+    ///
+    /// 反向对照：删掉 `poll_frame` 里 `if this.timer.as_mut().poll(cx).is_ready()`
+    /// 那一段 → 本用例在 `timeout(2s)` 处 panic（永远读不到结果）。
+    #[tokio::test]
+    async fn 请求体读取超时交出错误而不是一直等() {
+        let inner = axum::body::Body::from_stream(tokio_stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >());
+        let mut tb = TimeoutBody {
+            inner,
+            timer: Box::pin(tokio::time::sleep(std::time::Duration::from_millis(30))),
+        };
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut tb).poll_frame(cx)).await
+        })
+        .await
+        .expect("必须在定时器到期后交出结果，而不是一直 pending");
+        let err = got.expect("必须有帧结果").expect_err("超时必须交错误");
+        assert!(err.to_string().contains("超时"), "理由要点名超时: {err}");
+    }
+
+    /// 正常上传不能被截止时间误杀：已就绪的帧**先**交出去。
+    ///
+    /// 反向对照：把 `poll_frame` 改成「先 poll timer、没到就 Pending」——本用例在
+    /// `timeout(2s)` 处 panic（空 body 的第一帧 `None` 会被定时器拖住）。
+    #[tokio::test]
+    async fn 正常请求体在截止时间内仍能读完() {
+        let inner = axum::body::Body::from("hello");
+        let mut tb = TimeoutBody {
+            inner,
+            timer: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(30))),
+        };
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut tb).poll_frame(cx)).await
+        })
+        .await
+        .expect("小 body 必须立即就绪，不能被定时器拖住");
+        assert!(got.is_some(), "应当交出数据帧");
+    }
+
+    /// 传输层的三道界必须**真的接在装配链上**（不只定义了常量）。
+    ///
+    /// 守的失败模式：常量与函数都写好了，但 `http_app` / `serve_swappable` 里忘了调用
+    /// ——那时界等于不存在，而所有单元用例都还是绿的（它们测的是函数本身）。
+    ///
+    /// 反向对照：删掉 `http_app` 里那行 `.layer(axum::middleware::from_fn(body_read_deadline))`
+    /// → 第 1 条断言红；删掉 `builder.http1().header_read_timeout(...)` → 第 2 条红；
+    /// 删掉 `try_acquire_owned` → 第 3 条红。
+    #[test]
+    fn 传输层三道界都接在装配链上() {
+        let src = include_str!("app.rs");
+        // **判据串必须在源码里拼不起来**：`include_str!` 读到的就是本文件，断言目标若以
+        // 完整字面量出现，它会把**自己这一行**算进去——删掉实现也照样绿。这是自指的
+        // 假绿，2026-12 实测踩到过一次（删 `header_read_timeout` 那一行后用例仍通过）。
+        // `concat!` 在编译期拼好，源码里只剩两截。
+        assert!(
+            src.contains(concat!(
+                ".layer(axum::middleware::from_fn(",
+                "body_read_deadline))"
+            )),
+            "请求体截止时间的 layer 必须挂在 http_app 上（不挂等于没有）"
+        );
+        assert!(
+            src.contains(concat!("header_read_timeout(", "HEADER_READ_TIMEOUT)")),
+            "零字节连接只能靠 hyper 的 header_read_timeout 收掉"
+        );
+        assert!(
+            src.contains(concat!("try_", "acquire_owned()")),
+            "并发连接必须有上限，否则内存上界由对端定"
+        );
+        // 上限必须是常量、且被真的用在 semaphore 的初值上（写死一个数字会让两处漂移）。
+        assert!(
+            src.contains(concat!("Semaphore::new(", "MAX_CONNECTIONS)")),
+            "并发上限必须只有一个作者"
+        );
+    }
+
+    /// 超时语义不得靠「缩短上限」来冒充：body 截止时间要明显短于人类操作尺度。
+    ///
+    /// 这条守的是一个数字关系，不是某段代码：`BODY_READ_TIMEOUT` 一旦被调到接近
+    /// 人类尺度（几分钟），半截 body 就又变回「无限期占用」。
+    #[test]
+    fn 请求体截止时间必须是秒级而不是分钟级() {
+        assert!(
+            BODY_READ_TIMEOUT <= std::time::Duration::from_secs(60),
+            "超过一分钟就不叫界了（真机 8MiB 图上传实测 2~4 秒）"
+        );
+        assert!(
+            HEADER_READ_TIMEOUT <= std::time::Duration::from_secs(60),
+            "头读取同理"
+        );
+        assert!(
+            BODY_READ_TIMEOUT >= std::time::Duration::from_secs(10),
+            "太短会误杀慢链路上的正常上传"
+        );
     }
 }

@@ -67,18 +67,40 @@ pub(super) async fn list_files(
     let cwd = session.cwd.clone();
     let scanned = tokio::task::spawn_blocking(move || {
         let mut files = Vec::new();
-        collect_files(std::path::Path::new(&cwd), "", &needle, 0, &mut files);
-        files
+        let mut first_err = None;
+        collect_files(
+            std::path::Path::new(&cwd),
+            "",
+            &needle,
+            0,
+            &mut files,
+            &mut first_err,
+        );
+        (files, first_err)
     })
     .await;
-    let mut files = match scanned {
-        Ok(f) => f,
+    let (mut files, first_err) = match scanned {
+        Ok(v) => v,
         Err(e) => {
             // 阻塞任务 panic/被取消：如实报错，不要静默返回空列表
             //（空列表在前端表现为「这个工作区没有文件」，与真实故障不可区分）。
             return server_err(anyhow::anyhow!("扫描工作区文件失败: {e}"));
         }
     };
+    if let Some(e) = first_err {
+        // **一个文件都没扫到 + 第一层就读不出来** = 工作区不可访问（被删、改名、
+        // UNC 路径已断开）。这时回 200 `[]` 等于编造一个读数：前端显示「这个工作区
+        // 没有文件」，而同一会话的 `/api/file` 对同一个 cwd 回 400「工作区不可访问」——
+        // 同一条事实两个答案，且错的那一边是**静默**的（2026-12 审查 P3）。
+        if files.is_empty() {
+            return server_err(anyhow::anyhow!("扫描工作区文件失败: {e}"));
+        }
+        // 部分目录读不出来但拿到了结果：降级可以，但必须留痕（不能长得跟全部成功一样）。
+        tracing::warn!(
+            cwd = %session.cwd,
+            "扫描工作区文件时有目录读不出来（结果可能不全）: {e}"
+        );
+    }
     files.sort();
     files.truncate(FILE_LIST_LIMIT);
     Json(files).into_response()
@@ -506,18 +528,27 @@ pub(super) async fn save_paste(
     .into_response()
 }
 
+/// `first_err`：**第一处**读目录失败（调用方据此区分「真的没有文件」与「读不出来」）。
+///
+/// 为什么不在第一个错误上就整批放弃：一个能读的子树里有一部分子目录读不出来（权限、
+/// 断开的网络共享）时，把能读的给出去仍然有用。责任交给调用方：**一个都没扫到**才算失败。
 fn collect_files(
     dir: &std::path::Path,
     prefix: &str,
     needle: &str,
     depth: usize,
     out: &mut Vec<String>,
+    first_err: &mut Option<std::io::Error>,
 ) {
     if depth > FILE_WALK_DEPTH || out.len() >= FILE_LIST_LIMIT {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            first_err.get_or_insert(e);
+            return;
+        }
     };
     let mut subdirs = Vec::new();
     for entry in rd.flatten() {
@@ -539,7 +570,7 @@ fn collect_files(
         }
     }
     for (sub, sub_prefix) in subdirs {
-        collect_files(&sub, &sub_prefix, needle, depth + 1, out);
+        collect_files(&sub, &sub_prefix, needle, depth + 1, out, first_err);
         if out.len() >= FILE_LIST_LIMIT {
             return;
         }

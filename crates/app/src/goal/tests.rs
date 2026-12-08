@@ -2384,3 +2384,67 @@ async fn 目标耗时不得把同一段时间记两遍() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `/goal resume` 覆盖 token 预算时必须走**与 Set 同一条**校验（2026-12 审查 P2）。
+///
+/// 守的失败模式：`goal_max_token_budget` 这个设置项存在的唯一目的就是给**无人看守的
+/// 自动续跑**封顶（一条 run 里跨多轮续跑）。Resume 分支曾经只调 `filter_budget`、
+/// 不调 `validate_budget`，于是 `{"command":"resume","token_budget":100000000000}`
+/// 能直接落库，而同一个数字走 `/goal … --budget` 会被 400 拒掉——上限名存实亡，
+/// 失败形态是「额度莫名其妙没了」。
+///
+/// 反向对照：删掉 resume 分支里那两行 `validate_budget(...)` → 前两条断言红
+/// （超上限预算被静默写进库）。
+#[test]
+fn 恢复目标时覆盖的预算必须走与设置相同的校验() {
+    let (state, dir, sid, _sink) = fixture("goal-budget-resume");
+    seed_status(&state.db, &sid, "paused");
+    // 设置页里配一个具体上限（0 = 不限，这里要一个真数字才测得出「超上限」）。
+    state
+        .db
+        .set_setting(crate::goal::MAX_TOKEN_BUDGET_KEY, "1000")
+        .expect("写预算上限设置");
+
+    // ① 超上限：必须被拒，且理由与 Set 那条路逐字同源。
+    let err = crate::goal::engine::run_command(
+        &state,
+        &sid,
+        crate::goal::Command::Resume,
+        Some(1_000_000),
+    )
+    .err()
+    .expect("超上限的预算必须被拒（否则设置项名存实亡）");
+    assert!(
+        err.to_string().contains("超过允许的上限"),
+        "理由要点名上限: {err}"
+    );
+    // 被拒时不得留下半份状态：目标仍停在 paused，预算没被写。
+    let goal = load(&state.db, &sid);
+    assert_eq!(goal.status, "paused", "被拒的 resume 不得改动目标状态");
+    assert!(
+        goal.token_budget.is_none(),
+        "被拒的 resume 不得把预算写进库: {:?}",
+        goal.token_budget
+    );
+
+    // ② 负数：Set 那边拒（必须为正），Resume 不得把它悄悄折成「清除预算」。
+    let err =
+        crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Resume, Some(-1))
+            .err()
+            .expect("负数预算必须被拒，不得折成无上限");
+    assert!(
+        err.to_string().contains("必须为正数"),
+        "理由要与 Set 那条路一致: {err}"
+    );
+
+    // ③ 上限内的值仍然放行（收紧校验不得把功能误杀）。
+    crate::goal::engine::run_command(&state, &sid, crate::goal::Command::Resume, Some(500))
+        .expect("上限内的预算必须放行");
+    assert_eq!(
+        load(&state.db, &sid).token_budget,
+        Some(500),
+        "合法预算要真的落库"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

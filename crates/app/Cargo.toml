@@ -24,6 +24,10 @@ reqwest.workspace = true
 # `bundled` 编入 SQLite 本体。≥0.39 才带 SQLite ≥3.54.0：更早的 bundled 版本受
 # RUSTSEC-2026-0459（CVE-2026-119375，WAL 页大小不匹配时可能返回未初始化内存）影响。
 rusqlite = { version = "0.41", features = ["bundled"] }
+# `TimeoutBody` 要手写 `http_body::Body`（给请求体加读取截止时间）。这两个是 axum 的
+# 传递依赖，但手写 impl 需要它们的 **trait / 类型名**，必须显式声明。
+http-body = "1"
+bytes = "1"
 rust-embed = "8"
 mime_guess = "2"
 base64 = "0.22"

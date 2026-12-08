@@ -401,7 +401,15 @@ pub fn run_command(
                 });
             }
             // `/goal resume` 可以覆盖 token 预算（本仓扩展；Qoder 没有 token 预算）。
+            //
+            // **校验与 Set 那条路完全一致**（2026-12 审查 P2）：此前这里只调
+            // `filter_budget`，于是 `{"command":"resume","token_budget":1e11}` 能直接
+            // 落库，而同一个数字走 `/goal … --budget` 会被 400 拒掉——`goal_max_token_budget`
+            // 这个设置项存在的唯一目的就是给**无人看守的自动续跑**封顶，一个绕过点
+            // 等于它名存实亡。
             let budget_override = if token_budget.is_some() {
+                super::validate_budget(token_budget, super::max_token_budget(db))
+                    .map_err(CommandError::invalid)?;
                 let budget = filter_budget(token_budget);
                 db.update_session_goal(
                     session_id,

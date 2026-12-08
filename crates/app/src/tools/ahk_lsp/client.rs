@@ -46,6 +46,32 @@ const STDERR_KEEP: usize = 1200;
 /// 握手（`initialize` → 响应）上限：Node 冷启动 + 载入 470 KB bundle 实测 ~150 ms，
 /// 给到 20 s 是给「杀毒软件扫描新解包文件」这类一次性停顿留余量。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 单个 `.ahk` 源文件的大小上限。
+///
+/// `didOpen` 是把**整个文件正文**塞进一条 JSON 报文发给语言服务，再经 IPC 送过去。
+/// 它同时还被解码成 `String`（`decode_file_bytes`）——两份副本同时存活。
+/// 一个误命名为 `.ahk` 的日志或生成物就能把内存吃掉一大块，而那种文件本来也不可能
+/// 被人工维护。4 MiB 是给「一个真实 AHK 脚本」的十几倍余量。
+const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 单条 LSP 报文的上限。
+///
+/// `Content-Length` 是**子进程给的数字**，而 `recv` 用它直接 `vec![0u8; len]`。
+/// 一个手滑的（或被源脚本影响出的）天文数字会当场把进程打死——`vec!` 分配失败是
+/// abort，不是可以恢复的 `Err`。这里必须在分配**之前**拦住。
+/// 64 MiB 远大于任何真实诊断响应（`documentSymbol` 也就几十 KB）。
+pub(super) const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// 报文体长度闸门（抽出来才能单测：真跑一次子进程吐天文字节不现实）。
+pub(super) fn check_frame_len(len: usize) -> Result<(), String> {
+    if len > MAX_LSP_FRAME_BYTES {
+        return Err(format!(
+            "语言服务声明的报文长度 {len} 字节超过上限 {MAX_LSP_FRAME_BYTES} 字节"
+        ));
+    }
+    Ok(())
+}
 /// 单条诊断消息的最大字符数（超出截断并标注）。诊断消息普遍 < 120 字符，
 /// 但 `#Include` 缺失会把整条绝对路径塞进来。
 const MAX_MESSAGE_CHARS: usize = 300;
@@ -129,6 +155,12 @@ pub struct FileReport {
     pub hidden: usize,
     /// 超时未判定（**不是**「无诊断」）。
     pub timed_out: bool,
+    /// 分析前就被跳过（及其原因）——**不是**「无诊断」。
+    ///
+    /// 当前只有一种来源：源文件超过 [`MAX_SOURCE_BYTES`]。为什么必须是单独一档而不是塞进
+    /// `timed_out`：两者对用户的含义完全不同（一个是「服务太慢，重试可能就有」
+    /// 一个是「这个文件我们根本不分析」），而两者都**不等于**「没有错误」。
+    pub skipped: Option<String>,
     /// `#Include` 进来的其它文件上的诊断条数（不展开，只报数）。
     pub dep_diags: usize,
 }
@@ -210,6 +242,7 @@ fn not_judged(path: &Path, _reason: String) -> FileReport {
         diags: Vec::new(),
         hidden: 0,
         timed_out: true,
+        skipped: None,
         dep_diags: 0,
     }
 }
@@ -351,6 +384,9 @@ impl Session {
                 }
                 continue;
             };
+            // **分配之前拦住**（见 [`MAX_LSP_FRAME_BYTES`]）：长度错了之后字节流已经失步，
+            // 继续读只会得到一堆脏报文——只能让整批降级成 `timed_out`。
+            check_frame_len(len)?;
             let mut buf = vec![0u8; len];
             self.stdout
                 .read_exact(&mut buf)
@@ -478,8 +514,20 @@ impl Session {
             diags: Vec::new(),
             hidden: 0,
             timed_out: false,
+            skipped: None,
             dep_diags: 0,
         };
+        // **读之前先判大小**（见 [`MAX_SOURCE_BYTES`]）。`metadata` 失败不在这里报错：
+        // 真正的读失败由下面的 `read` 给出更准的原因（权限 / 不存在 / 是目录）。
+        if let Ok(md) = tokio::fs::metadata(path).await {
+            if md.len() > MAX_SOURCE_BYTES {
+                report.skipped = Some(format!(
+                    "文件 {} 字节，超过单文件 {MAX_SOURCE_BYTES} 字节上限",
+                    md.len()
+                ));
+                return report;
+            }
+        }
         let bytes = match tokio::fs::read(path).await {
             Ok(b) => b,
             Err(e) => {

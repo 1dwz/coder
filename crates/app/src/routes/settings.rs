@@ -254,7 +254,20 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
     // 探测放最后：`lan_urls()` 要起一次 `netstat -rn` 子进程并枚举网卡，而上面任何一次
     // 读库失败都会以 500 收场。先做完所有可能失败的读，再付这笔开销——否则 DB 故障时
     // 每次打开设置页都白跑一个子进程（见 `.coder/rules/7x24服务器标准.md` 的有界性要求）。
-    let lan_urls = if lan_enabled { lan_urls() } else { Vec::new() };
+    //
+    // **必须进阻塞线程池**（2026-12 审查 P3）：`netstat -rn` 在本机实测 104~110 ms，
+    // 而 `Command::output()` 是同步的——它会占住一个 tokio worker 线程去等子进程结束
+    // 并读完管道。同文件里 `collect_files` / `save_paste` / `pick_workspace` /
+    // `preview_file` / `polish::prepare` 都已进 `spawn_blocking`，只有这里漏网。
+    // `JoinError` 如实报错，不给空列表（空列表会让前端以为「没有可访问的局域网地址」）。
+    let lan_urls = if lan_enabled {
+        match tokio::task::spawn_blocking(lan_urls).await {
+            Ok(v) => v,
+            Err(e) => return server_err(anyhow::anyhow!("探测局域网地址失败: {e}")),
+        }
+    } else {
+        Vec::new()
+    };
     // 会话级模型指定也是引用：改名/删除模型时那些会话会静默回落。读失败**不得**当成
     // 「没有会话指定」，也不得降级成空表——空表会让提示行凭一个读故障就说「没人用它」，
     // 用户据此删掉一个正在服役的模型。与上方每一次读同口径：读不出就 500，让用户重试。

@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::client::{check_frame_len, MAX_LSP_FRAME_BYTES};
 use super::*;
 use crate::test_support::fresh_temp_dir;
 use crate::tools::ToolContext;
@@ -170,6 +171,7 @@ fn 报告写明错误警告与被隐藏的条数() {
         ],
         hidden: 8,
         timed_out: false,
+        skipped: None,
         dep_diags: 3,
     }];
     let text = render(&reports, SEV_WARNING, 0);
@@ -194,6 +196,7 @@ fn 超时未判定不得渲染成无诊断() {
         diags: Vec::new(),
         hidden: 0,
         timed_out: true,
+        skipped: None,
         dep_diags: 0,
     }];
     let text = render(&reports, SEV_WARNING, 0);
@@ -221,6 +224,7 @@ fn 诊断逐条列出有上限() {
             .collect(),
         hidden: 0,
         timed_out: false,
+        skipped: None,
         dep_diags: 0,
     }];
     let text = render(&reports, SEV_WARNING, 0);
@@ -244,6 +248,7 @@ fn 干净文件与跳过数如实呈现() {
         diags: Vec::new(),
         hidden: 0,
         timed_out: false,
+        skipped: None,
         dep_diags: 0,
     }];
     let text = render(&reports, SEV_WARNING, 2);
@@ -431,4 +436,68 @@ async fn 写入AHK后工具结果自动带诊断() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 超过大小上限的文件必须渲染成**已跳过**，不得渲染成「无诊断」。
+///
+/// 守的失败模式：`didOpen` 把整个文件正文塞进一条 JSON 报文，一个误命名为 `.ahk` 的
+/// 日志（几百 MB）会先把内存吃掉；而「读之前先判大小」如果不成立，报告的呈现还可能
+/// 把「根本没分析」说成「无诊断」——那是最坏的一种谎：用户以为脚本干净。
+///
+/// 反向对照：删掉 `push_body` 开头那个 `r.skipped` 分支 → 第 2 条断言红（会落到
+/// `diags.is_empty()` 分支输出「无诊断」）；删掉 `render` 里的 `skipped_big` 汇总 →
+/// 第 3 条断言红。
+#[test]
+fn 超过大小上限的文件渲染为已跳过而不是无诊断() {
+    let mut r = FileReport {
+        path: PathBuf::from("big.ahk"),
+        diags: Vec::new(),
+        hidden: 0,
+        timed_out: false,
+        skipped: Some("文件 9999999 字节，超过单文件 4194304 字节上限".to_string()),
+        dep_diags: 0,
+    };
+    let mut body = String::new();
+    push_body(&mut body, &r, 2, "");
+    assert!(body.contains("已跳过"), "必须点明被跳过: {body}");
+    assert!(
+        body.contains("不等于"),
+        "必须点明「不等于没有错误」（这是最坏的谎）: {body}"
+    );
+    assert!(!body.contains("无诊断"), "跳过不得渲染成无诊断: {body}");
+
+    // 汇总行同样单列一档，不并进「未判定」。
+    let text = render(&[r.clone()], 2, 0);
+    assert!(text.contains("已跳过"), "汇总行要点名: {text}");
+    assert!(
+        !text.contains("未判定"),
+        "跳过与超时是两档，不得合并: {text}"
+    );
+
+    // 反向：真的没有诊断且没跳过时才允许说「无诊断」。
+    r.skipped = None;
+    let mut clean = String::new();
+    push_body(&mut clean, &r, 2, "");
+    assert!(clean.contains("无诊断"), "干净文件仍要说无诊断: {clean}");
+}
+
+/// LSP 报文长度闸门：`Content-Length` 是子进程给的数字，必须在 `vec![0u8; len]` **之前**拦。
+///
+/// 守的失败模式：`vec!` 分配失败是 abort 不是 `Err`——一个天文数字当场打死进程，
+/// 用户看到的是「coder 突然没了」。
+///
+/// 反向对照：把 `check_frame_len` 改成恒 `Ok(())` → 第一条断言红。
+#[test]
+fn lsp报文长度超上限要拒绝() {
+    assert!(check_frame_len(1024).is_ok());
+    assert!(
+        check_frame_len(MAX_LSP_FRAME_BYTES).is_ok(),
+        "恰好等于上限必须放行（边界不算超）"
+    );
+    let err = check_frame_len(MAX_LSP_FRAME_BYTES + 1).expect_err("超一个字节就要拒绝");
+    assert!(err.contains("超过上限"), "理由要点名上限: {err}");
+    assert!(
+        check_frame_len(usize::MAX).is_err(),
+        "极端值必须拦住而不是先去分配"
+    );
 }
