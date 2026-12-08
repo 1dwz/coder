@@ -731,3 +731,83 @@ async fn 每个内置角色都继承基础规则() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **续接队友时，第二轮请求真的带着第一轮的消息与结论。**
+///
+/// 这是「队友可续接」的核心验收：不是只在库里多一条 run，而是 `run_loop` 重建历史后，
+/// 第二次发给上游的 messages 里必须有第一轮的任务、结论与第二轮的新指令。
+///
+/// 反向对照：把 `assign_task` 改成新建一个子会话（而不是复用原 session）→ 第二个请求
+/// 里看不到「第一件事」/「第一轮结论」，本用例红。
+#[tokio::test]
+async fn 续接队友的第二轮请求承接第一轮上下文() {
+    use serde_json::json;
+    let (state, dir) = test_state("team-continue-context");
+    let stub = stub_llm(vec![
+        sse_finish_task(Some("第一轮结论"), "第一轮"),
+        sse_finish_task(Some("第二轮结论"), "第二轮"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let parent = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    let created = crate::subagent::request(
+        &state,
+        &parent,
+        0,
+        &json!({"role": "coder", "task": "第一件事"}),
+    );
+    assert_eq!(created["ok"], true, "申请 + 首轮派活应成功: {created}");
+    let name = created["teammate"]["name"].as_str().expect("缺队友名字");
+    let first = crate::subagent::wait(
+        &state,
+        &parent,
+        &json!({"teammate": name, "timeout_secs": 5}),
+    )
+    .await;
+    assert_eq!(first["ok"], true, "第一轮应完成: {first}");
+
+    let assigned = crate::subagent::assign(
+        &state,
+        &parent,
+        0,
+        &json!({"teammate": name, "task": "第二件事"}),
+    );
+    assert_eq!(assigned["ok"], true, "续接应成功: {assigned}");
+    let second = crate::subagent::wait(
+        &state,
+        &parent,
+        &json!({"teammate": name, "timeout_secs": 5}),
+    )
+    .await;
+    assert_eq!(second["ok"], true, "第二轮应完成: {second}");
+
+    let reqs = stub.requests();
+    // 每一轮除了正文请求，还可能有标题等旁路调用；找**第一条带新指令的请求**，
+    // 它必须是第二轮任务的第一次模型调用（之前的历史已经重建完成）。
+    let second_messages = reqs
+        .iter()
+        .map(|r| r["messages"].to_string())
+        .find(|m| m.contains("第二件事"))
+        .unwrap_or_else(|| panic!("没有找到带新指令的上游请求: {reqs:?}"));
+    assert!(
+        second_messages.contains("第一件事"),
+        "第二轮请求必须带第一轮的任务: {second_messages}"
+    );
+    assert!(
+        second_messages.contains("第一轮结论"),
+        "第二轮请求必须带第一轮的结论: {second_messages}"
+    );
+    assert!(
+        second_messages.contains("第二件事"),
+        "第二轮请求必须带新指令: {second_messages}"
+    );
+    assert_eq!(
+        second_messages.matches("第二件事").count(),
+        1,
+        "新指令只能出现一次: {second_messages}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

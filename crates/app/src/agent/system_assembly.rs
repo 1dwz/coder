@@ -175,16 +175,13 @@ pub(crate) async fn capabilities_text(
         sections.extend(crate::system_prompt::mcp_servers_section(loadable));
     }
 
-    // 可派发的角色清单：与 `dispatch_subagent` **同一判据**（`can_dispatch` + 工具下发门）。
-    // 子代理会话不付这份钱——它不能再派（与 `append_subagent_defs` 同一判据），
+    // 可派发的角色清单：与 `request_teammate` **同一判据**（`can_dispatch` + 工具下发门）。
+    // 队友会话不付这份钱——它不能再带队（与 `append_subagent_defs` 同一判据），
     // 列了只会让模型以为自己能再拆一层。
     if let Some(sid) = session {
         if crate::subagent::can_dispatch(&state.db, sid)
             && pipeline
-                .check(
-                    crate::subagent::DISPATCH_TOOL,
-                    crate::subagent::DISPATCH_TOOL,
-                )
+                .check(crate::subagent::REQUEST_TOOL, crate::subagent::REQUEST_TOOL)
                 .allowed()
         {
             let roles = crate::roles::list();

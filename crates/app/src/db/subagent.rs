@@ -10,13 +10,20 @@
 //!
 //! # 交付认领（exactly-once）
 //!
-//! 子代理结束后的结论有两个出口（工具 `wait_subagent` 直接读 / 终态回注成一条消息），
+//! 子代理结束后的结论有两个出口（工具 `wait_teammate` 直接读 / 终态回注成一条消息），
 //! 与后台任务同一形态，**只能交付一次**。裁定点住在库里而不是内存：
 //! 本仓每次部署都会重启进程，内存标记一重启就清零，症状是同一份结果在历史里出现两遍。
 //! 实现是 `settings` 表上的一次原子 `INSERT OR IGNORE`（主键冲突 = 已被别人认领），
 //! 见 [`Db::claim_subagent_delivery`]。
 
 use super::*;
+
+/// 队友自动编号的键前缀（`settings` 表：`team_seq:<parent_session_id>:<role>`）。
+///
+/// 值是该父会话下该角色已发出的最大序号。按父会话 + 角色分开计数：`coder-0001`
+/// 与 `reviewer-0001` 互不影响，删除队友后序号也不复用（旧上下文里的名字不会
+/// 突然指向另一个队友）。
+pub const TEAM_SEQ_KEY_PREFIX: &str = "team_seq:";
 
 impl Db {
     /// 建一个**子代理会话**：`parent_session_id` 回指派发者。
@@ -113,7 +120,7 @@ impl Db {
     /// 不用「先查再写」——那中间有窗口，而窗口内的重复交付在界面上是**两条一模一样的
     /// 结果消息**，用户无从判断哪条是真的。
     ///
-    /// `by` 只用于排查（`tool` = `wait_subagent` 已交付，`inject` = 已回注成消息）。
+    /// `by` 只用于排查（`tool` = `wait_teammate` 已交付，`inject` = 已回注成消息）。
     pub fn claim_subagent_delivery(&self, child_run_id: &str, by: &str) -> anyhow::Result<bool> {
         let key = format!("{SUBAGENT_DELIVERY_KEY_PREFIX}{child_run_id}");
         let conn = self.lock()?;
@@ -246,6 +253,52 @@ impl Db {
     pub fn prune_subagent_delivery(&self, keep_secs: i64) -> anyhow::Result<usize> {
         let conn = self.lock()?;
         prune_subagent_delivery_on(&conn, keep_secs)
+    }
+
+    /// 该父会话派出的队友总数（名册上限的唯一判据）。
+    pub fn count_children(&self, parent_id: &str) -> anyhow::Result<i64> {
+        let conn = self.lock()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE parent_session_id=?1",
+            [parent_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// 原子递增并返回下一个队友序号（`settings` 里按父会话 + 角色分开计数）。
+    ///
+    /// 为什么不是「查现有最大 kid + 1」：删除队友后编号会被复用，而父会话的上下文里
+    /// 可能还留着旧 `coder-0001` 的结论；复用会让一个名字在历史上指向两个不同的队友。
+    /// 事务里的 `UPDATE ... + 1` 同时解决并发申请拿到同一个号的问题。
+    pub fn next_team_seq(&self, parent_id: &str, role: &str) -> anyhow::Result<i64> {
+        let key = format!("{TEAM_SEQ_KEY_PREFIX}{parent_id}:{role}");
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES(?1, '0')",
+            [&key],
+        )?;
+        tx.execute(
+            "UPDATE settings SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key=?1",
+            [&key],
+        )?;
+        let raw: String = tx.query_row("SELECT value FROM settings WHERE key=?1", [&key], |r| {
+            r.get(0)
+        })?;
+        tx.commit()?;
+        raw.trim()
+            .parse::<i64>()
+            .map_err(|e| anyhow::anyhow!("队友序号损坏（{key}={raw:?}）: {e}"))
+    }
+
+    /// 父会话被删时清掉它的队友序号键（否则每个删掉的父会话都会留下几行 settings）。
+    pub(in crate::db) fn prune_team_seq_on(
+        conn: &Connection,
+        parent_id: &str,
+    ) -> anyhow::Result<usize> {
+        let like = format!("{TEAM_SEQ_KEY_PREFIX}{parent_id}:%");
+        Ok(conn.execute("DELETE FROM settings WHERE key LIKE ?1", [like])?)
     }
 }
 

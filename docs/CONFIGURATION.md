@@ -1044,7 +1044,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点，
      被外部文件占掉之后「选默认」或「派给 reviewer」会指向一份可随时删除的正文。
    - **两套校验分开**：新建会话 / 全局默认只收**入口角色**（`roles::selectable_id`，
-     传入专业角色会返回 400 并说明它只能由 `dispatch_subagent` 指定）；
+     传入专业角色会返回 400 并说明它只能由 `request_teammate` 指定）；
      派发校验（`roles::exists`）认全部角色。混成一套两边都错：要么专业角色出现在下拉里
      （用户会选一个「只能审查」的身份去写代码），要么派发被拒（清单成空承诺）。
    - 用户放的 `.md` 都是入口角色（他写了它就是想能选到）。
@@ -1741,7 +1741,7 @@ stdin 是 JSON，公共字段与 claude 一致：`session_id`、`cwd`、`hook_ev
 `matcher` 与本仓工具名互认：`Bash`（= `run_command` / `run_background`）、`Write` / `apply_patch`
 （= `write_file`）、`Edit` / `apply_patch`（= `edit_file`）、`Read`（= `read_file`）、`Grep`
 （= `search_code`）、`TodoWrite` / `update_plan`（= `todo_write`）、`AskUserQuestion`、`Skill`、
-`Task` / `Agent`（= `dispatch_subagent`）。MCP 工具两边同名（`mcp__server__tool`）。
+`Task` / `Agent`（= `request_teammate`）。MCP 工具两边同名（`mcp__server__tool`）。
 
 codex 的写法也能直接搬：它的文档里 `PreToolUse` 的 matcher 写的就是 `apply_patch`，计划工具叫
 `update_plan`——两个都认，不是只认 claude 名。
@@ -2023,7 +2023,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `use_skill` / `use_command` | `use_skill` 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段；`use_command` 加载命令指引，清单见上下文的「可用命令」段 |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 | `get_goal` / `create_goal` / `update_goal` | 持久目标的读写（见 §2.15）：`get_goal` 只读；`create_goal` 只在用户/系统**显式要求**时新建，已有未完成目标时失败；`update_goal` 只能标记 `complete` / `blocked` / `paused`（`paused` 必须来自用户明确要求），恢复与预算状态由用户或宿主控制。三个工具在 `goal_enabled` 关闭时**完全不下发** |
-| `dispatch_subagent` / `wait_subagent` | **子代理**（实验性，取舍见 `docs/DESIGN-subagent.md`）：`dispatch_subagent` 把一件**自包含**的任务派给一个独立会话里的子代理，立刻返回 `subagent: {session_id, run_id, title, status}`；可选 `role` 指定子代理身份（缺省 `coder`；`architect` / `reviewer` / `researcher` 这类专业角色**只能**这样进入，不能选成新建会话的身份；未知 id 返回错误并列出可选 id）；`wait_subagent` 有界等待它的结论（缺省 120s、上限 900s——超时返回 `running:true` 的**进展读数**，不是失败）。结论有两条出口且**只交付一次**：本任务里等到，或者它跑完自动回注一条「子代理交付」消息。上限：每个会话同时 4 个、子代理不能再派、任务正文 ≤ 8000 字节。子代理**看不到本对话、也看不到别的子代理**，且**不能向你提问**（需要拍板的事必须留在主会话里做）。它跑在自己的会话里，进度与结论在右栏「子代理」块（可停止、可点开看完整过程）；那个会话不进侧栏 |
+| `request_teammate` / `assign_task` / `wait_teammate` / `list_teammates` / `dismiss_teammate` | **队友**（取舍见 `docs/DESIGN-subagent.md`）：`request_teammate(role?, task?)` 申请一个常驻队友并自动分配 `coder-0001` 这样的短名字；`assign_task(teammate, task)` 给已有队友派活或续接同一个子会话（它看得到自己的历史，看不到本对话）；`wait_teammate` 有界等待最新一轮（缺省 120s、上限 900s——超时返回 `running:true` 的**进展读数**，不是失败）；`list_teammates` 给名册与上限；`dismiss_teammate` 删除队友与全部历史（运行中要 `force`）。结论每轮只交付一次：本任务里等到，或者跑完自动回注一条「队友交付」消息。上限：并发 8、名册 16、不能再带队、任务正文 ≤ 8000 字节。队友**看不到本对话、也看不到别的队友**，且**不能向你提问**。它跑在自己的会话里，进度与结论在右栏「队友」块（可停止、可删除、可点开看完整过程）；那个会话不进侧栏 |
 
 以上即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
 `use_command` / `mcp_reconnect` / `todo_write` / `finish_task` 是**条件性内置工具**，
@@ -2031,7 +2031,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 其中 `todo_write` / `finish_task` 是**协议工具**。目标工具同样条件性追加，
 判据是 `goal::enabled`（`tool_assembly::append_goal_defs`）；子代理工具也一样，
 判据是「**本会话不是子代理会话**」（`subagent::can_dispatch`，`append_subagent_defs`）——
-子代理不得再派子代理，所以它自己看不到这两个工具。
+队友不得再带队，所以它自己看不到这五个工具。
 
 ### 6.2 查询 API
 

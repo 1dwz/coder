@@ -52,45 +52,85 @@ describe('注册表：内置工具都有专属展示器', () => {
     expect(present('Read_File', { path: 'x/y.ts' }, undefined).verb).toBe('调用')
   })
 
-  it('子代理两个工具：三态分明（还在跑 / 已交付过 / 失败）', () => {
-    // 「还在跑」如果被画成失败，用户会去重试一个正在正常推进的子代理；
+  it('队友工具：申请 / 派活 / 等 / 名册 / 删除各有自己的状态', () => {
+    // 「还在跑」如果被画成失败，用户会去重试一个正在正常推进的队友；
     // 「已交付过」如果被画成一次新的交付，模型会把同一份结论当两件事。
-    const dispatched = present(
-      'dispatch_subagent',
-      { task: '核对构建脚本', title: '核对脚本' },
+    const requested = present(
+      'request_teammate',
+      { role: 'coder', task: '核对构建脚本' },
       JSON.stringify({
         ok: true,
-        output: '已派发',
-        subagent: { session_id: 'abcdef123456', run_id: 'r2', title: '核对脚本', status: 'pending' },
+        output: '已申请',
+        teammate: { name: 'coder-0001', session_id: 'abcdef123456', role: 'coder', status: 'pending' },
       }),
     )
-    expect(dispatched.verb).toBe('派子代理')
-    expect(dispatched.target).toBe('核对脚本')
-    // 子会话 id 必须在折叠行上可见：它是 `wait_subagent` 的唯一入参
-    expect(dispatched.stats[0]?.text).toContain('子会话')
+    expect(requested.verb).toBe('申请队友')
+    expect(requested.target).toBe('coder-0001')
+    // 名字与子会话 id 都必须在折叠行上可见：它们是后续派活 / 等待的入参
+    expect(requested.stats[0]?.text).toContain('会话')
+
+    const assigned = present(
+      'assign_task',
+      { teammate: 'coder-0001', task: '继续改' },
+      JSON.stringify({
+        ok: true,
+        output: '已派活',
+        teammate: { name: 'coder-0001', session_id: 'abcdef123456', role: 'coder', status: 'pending' },
+      }),
+    )
+    expect(assigned.verb).toBe('派活')
+    expect(assigned.target).toBe('coder-0001')
+    expect(assigned.state?.label).toBe('已派活')
+
+    const busy = present(
+      'assign_task',
+      { teammate: 'coder-0001', task: '继续改' },
+      JSON.stringify({ ok: false, busy: true, error: '队友正在跑', run_id: 'r2' }),
+    )
+    expect(busy.state?.label).toBe('正在跑')
+    expect(busy.state?.tone).toBe('run')
 
     const waiting = present(
-      'wait_subagent',
-      { subagent: 'abc' },
+      'wait_teammate',
+      { teammate: 'coder-0001' },
       JSON.stringify({ ok: true, running: true, output: '还在跑' }),
     )
     expect(waiting.state?.label).toBe('还在跑')
     expect(waiting.state?.tone).toBe('run')
 
     const already = present(
-      'wait_subagent',
-      { subagent: 'abc' },
+      'wait_teammate',
+      { teammate: 'coder-0001' },
       JSON.stringify({ ok: true, already_delivered: true, output: '已交付过' }),
     )
     expect(already.state?.label).toBe('已交付过')
 
     const failed = present(
-      'wait_subagent',
-      { subagent: 'abc' },
-      JSON.stringify({ ok: false, error: '子代理失败', subagent: { status: 'error' } }),
+      'wait_teammate',
+      { teammate: 'coder-0001' },
+      JSON.stringify({ ok: false, error: '队友失败', teammate: { status: 'error' } }),
     )
     expect(failed.state?.label).toBe('失败')
     expect(failed.state?.tone).toBe('fail')
+
+    const listed = present(
+      'list_teammates',
+      {},
+      JSON.stringify({
+        ok: true,
+        teammates: [{ name: 'coder-0001', role: 'coder', status: null }],
+        active: 0,
+      }),
+    )
+    expect(listed.verb).toBe('队友名册')
+    expect(listed.target).toBe('1 个')
+
+    const dismissed = present(
+      'dismiss_teammate',
+      { teammate: 'coder-0001' },
+      JSON.stringify({ ok: true, deleted: true }),
+    )
+    expect(dismissed.state?.label).toBe('已删除')
   })
 
   it('外部工具名**不**被归一（双下划线会被拆坏）', () => {
@@ -300,7 +340,7 @@ describe('present：ok:false 一律补失败胶囊（不论展示器是否自报
  * 或把 `resolveState` 改回「`state` 无条件优先」→ 本组红。
  */
 describe('协议类展示器：无结果时不自报成功', () => {
-  it.each(['mcp_reconnect', 'dispatch_subagent', 'wait_subagent', 'todo_write'])(
+  it.each(['mcp_reconnect', 'request_teammate', 'assign_task', 'wait_teammate', 'list_teammates', 'dismiss_teammate', 'todo_write'])(
     '%s 无结果时不得声明胶囊',
     (key) => {
       const v = present(key, {}, undefined)

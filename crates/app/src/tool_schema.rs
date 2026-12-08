@@ -33,6 +33,8 @@ pub enum Schema {
         props: Vec<(String, Schema, bool)>,
         description: Option<String>,
     },
+    /// 布尔。
+    Bool { description: Option<String> },
     /// 任意 JSON。用于「同一数组里元素形态随兄弟字段而定」的位置（结论卡的 `items`：
     /// `list` 是字符串、`checks`/`files`/`kv` 是对象）。写成具体类型会与契约打架，
     /// 模型按 `type` 而非 description 作答。
@@ -46,6 +48,7 @@ impl Schema {
             Schema::Str { description, .. } => description,
             Schema::Arr { description, .. } => description,
             Schema::Obj { description, .. } => description,
+            Schema::Bool { description } => description,
             Schema::Any { description } => description,
         };
         *slot = Some(d.to_string());
@@ -68,6 +71,11 @@ impl Schema {
             }
             Schema::Arr { items, description } => {
                 let mut v = json!({ "type": "array", "items": items.to_json() });
+                put_desc(&mut v, description);
+                v
+            }
+            Schema::Bool { description } => {
+                let mut v = json!({ "type": "boolean" });
                 put_desc(&mut v, description);
                 v
             }
@@ -120,6 +128,11 @@ pub fn enum_str(values: &[&str]) -> Schema {
         description: None,
         enum_values: Some(values.iter().map(|s| s.to_string()).collect()),
     }
+}
+
+/// 布尔节点。
+pub fn boolean() -> Schema {
+    Schema::Bool { description: None }
 }
 
 /// 任意 JSON 节点（编译成 `{}`）：只给 description，不约束形状。

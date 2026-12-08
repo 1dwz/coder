@@ -72,7 +72,7 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, timeout, async, onFailur
 | `todo_write` | `TodoWrite`（claude）、`update_plan`（codex） |
 | `ask_user_question` | `AskUserQuestion` |
 | `use_skill` | `Skill` |
-| `dispatch_subagent` | `Task`（claude）、`Agent`（codex） |
+| `request_teammate` | `Task`（claude）、`Agent`（codex） |
 
 条目里第一个名字就是发给 hook 的 `tool_name`（用户脚本最熟的那个），其余只参与匹配。
 

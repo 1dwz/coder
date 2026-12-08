@@ -298,8 +298,12 @@ impl Db {
         };
         for child in children {
             delete_session_rows(&tx, &child)?;
+            // 子会话若曾作为别的父会话（深度上限保证不会），序号键也要清；统一走同一实现。
+            Self::prune_team_seq_on(&tx, &child)?;
         }
         delete_session_rows(&tx, id)?;
+        // 队友序号键按父会话存放；父会话删了，这些行就没有读者了。
+        Self::prune_team_seq_on(&tx, id)?;
         tx.commit()?;
         Ok(())
     }

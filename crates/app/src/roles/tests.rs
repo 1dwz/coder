@@ -90,10 +90,10 @@ fn 选择校验只收真实存在的角色() {
         assert_eq!(selectable_id("coder").unwrap(), DEFAULT_ID);
         assert!(selectable_id("nobody").is_err());
         // 非入口角色（专业角色）不能进「新建会话 / 默认角色」：
-        // 它只能由 `dispatch_subagent(role=…)` 指定，所以报错要能区分「不存在」与「不能这样进」。
+        // 它只能由 `request_teammate(role=…)` 指定，所以报错要能区分「不存在」与「不能这样进」。
         let err = selectable_id("reviewer").expect_err("非入口角色不得被选中");
         assert!(
-            err.contains("dispatch_subagent"),
+            err.contains("request_teammate"),
             "要说清怎么才能用它: {err}"
         );
         assert!(

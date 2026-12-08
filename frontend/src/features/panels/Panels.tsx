@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react'
 import { navigate } from '@/app/routes'
 import type { GitChange, GitReport, GitRepoReport, SubagentRow, TodoItem } from '@/api/types'
 import { describeError } from '@/live/finalize'
-import { useRunActions } from '@/state/actions'
+import { useRunActions, useSessionActions } from '@/state/actions'
 import {
   queryKeys,
   useGitStatus,
@@ -21,7 +21,7 @@ import { Badge, Box } from '@/ui'
  * | 块 | 回答的问题 | 数据源 |
  * |---|---|---|
  * | **待办** | 这次任务还剩哪几步？ | `GET /api/sessions/:id/todos`（`todo_write` 的落库副本） |
- * | **子代理** | 我派出去的活跑得怎样了？ | `GET /api/sessions/:id/subagents`（服务端算的状态与结论） |
+ * | **队友** | 我申请的小弟们跑得怎样了？ | `GET /api/sessions/:id/subagents`（服务端算的状态与结论） |
  * | **Git** | 我的工作区现在有未提交改动吗？ | `GET /api/sessions/:id/git`（`git status --porcelain=v2`） |
  * | **运行** | 服务还健康吗？跑着几个任务？ | `/api/health` + `/api/sessions` |
  *
@@ -221,11 +221,11 @@ function TodoRow({ item }: { item: TodoItem }) {
 }
 
 /**
- * 「子代理」块：本会话派出去的子代理（`dispatch_subagent` 派发的那些）。
+ * 「队友」块：本会话申请过的队友（`request_teammate` / `assign_task` 的那些）。
  *
  * ## 为什么它必须存在
  *
- * 子代理跑在**独立会话**里，那个会话不进侧栏（侧栏只列顶层会话）。也就是说：派出去之后，
+ * 队友跑在**独立会话**里，那个会话不进侧栏（侧栏只列顶层会话）。也就是说：派出去之后，
  * 用户在主视图里看不到它的任何进展——除非这里有一块读数。这不是「锦上添花」的附加面板，
  * 它是这个功能在界面上的**唯一可见面**。
  *
@@ -252,21 +252,24 @@ function SubagentBlock({
 }) {
   const { data, error } = useSubagents(sessionExists ? sessionId : null)
   const { cancel } = useRunActions()
+  const { remove } = useSessionActions()
   const qc = useQueryClient()
   const [stopping, setStopping] = useState<string | null>(null)
+  const [dismissing, setDismissing] = useState<string | null>(null)
   const [actErr, setActErr] = useState<string | null>(null)
   const rows = data?.subagents ?? []
   const active = data?.active ?? 0
   // 坏形状（老后端 / 代理返回空对象）时降级成 0 而不是崩：`limits` 是**附加说明**，
   // 它缺失不该让整块右栏白掉（`data?.limits.x` 在 `limits` 缺失时会抛 TypeError）。
-  const maxConcurrent = data?.limits?.max_concurrent ?? 0
+  const maxActive = data?.limits?.max_active ?? 0
+  const maxTeammates = data?.limits?.max_teammates ?? 0
 
   return (
     <Box
       tone="flat"
       title={
         <span className="f-panels__title">
-          子代理
+          队友
           {active > 0 ? <span className="f-panels__title-meta">{active} 在跑</span> : null}
         </span>
       }
@@ -283,8 +286,9 @@ function SubagentBlock({
         <p className="f-panels__hint">读取中…</p>
       ) : rows.length === 0 ? (
         <p className="f-panels__hint">
-          还没派过子代理。模型把一件自包含的活分出去时，它的进度和结论会出现在这里
-          {maxConcurrent > 0 ? `（同时最多 ${maxConcurrent} 个）` : ''}。
+          还没申请过队友。模型申请一个队友并派活时，它的进度和结论会出现在这里
+          {maxActive > 0 ? `（同时最多 ${maxActive} 个在跑` : ''}
+          {maxTeammates > 0 ? `，名册上限 ${maxTeammates} 个）` : maxActive > 0 ? '）' : ''}。
         </p>
       ) : (
         <>
@@ -295,6 +299,7 @@ function SubagentBlock({
                 row={s}
                 active={s.session_id === sessionId}
                 stopping={stopping === s.run_id}
+                deleting={dismissing === s.session_id}
                 onOpen={() => navigate({ view: 'thread', sessionId: s.session_id })}
                 onStop={() => {
                   if (!s.run_id) return
@@ -312,6 +317,25 @@ function SubagentBlock({
                     .catch((e: unknown) => setActErr(describeError(e)))
                     .finally(() => setStopping(null))
                 }}
+                onDelete={() => {
+                  const running = s.status === 'pending' || s.status === 'running'
+                  const ok = window.confirm(
+                    running
+                      ? `删除队友「${s.name}」会先停止它正在跑的任务，并永久删除它的历史。继续？`
+                      : `删除队友「${s.name}」并永久删除它的历史？`,
+                  )
+                  if (!ok) return
+                  setActErr(null)
+                  setDismissing(s.session_id)
+                  void remove(s.session_id)
+                    .then(() =>
+                      sessionId
+                        ? qc.invalidateQueries({ queryKey: queryKeys.subagents(sessionId) })
+                        : undefined,
+                    )
+                    .catch((e: unknown) => setActErr(describeError(e)))
+                    .finally(() => setDismissing(null))
+                }}
               />
             ))}
           </ul>
@@ -323,7 +347,7 @@ function SubagentBlock({
 }
 
 /**
- * 一个子代理：状态徽标 + 标题 + 操作 + 结论（折叠）。
+ * 一个队友：状态徽标 + 名字 + 角色 + 操作 + 结论（折叠）。
  *
  * 状态文案用**词**而不是只有颜色：色盲用户分不出「运行中」与「完成」，
  * 而这两者恰好是「要不要等它」的判据。`aria-label` 同时带上状态词。
@@ -332,15 +356,19 @@ function SubagentRowView({
   row,
   active,
   stopping,
+  deleting,
   onOpen,
   onStop,
+  onDelete,
 }: {
   row: SubagentRow
-  /** 当前打开的就是这个子代理会话（用 `aria-current` 标出来）。 */
+  /** 当前打开的就是这个队友会话（用 `aria-current` 标出来）。 */
   active: boolean
   stopping: boolean
+  deleting: boolean
   onOpen: () => void
   onStop: () => void
+  onDelete: () => void
 }) {
   const status = row.status ?? null
   const running = status === 'pending' || status === 'running'
@@ -378,10 +406,11 @@ function SubagentRowView({
           title="打开这个子代理的会话（看它的完整过程）"
           onClick={onOpen}
         >
-          {row.title || row.session_id.slice(0, 8)}
+          {row.name || row.session_id.slice(0, 8)}
         </button>
       </div>
       <div className="f-subagents__meta">
+        <span className="f-panels__dim">角色：{row.role || '未知'}</span>
         {phase ? <span className="f-panels__dim">当前：{phase}</span> : null}
         {running && row.run_id ? (
           <button
@@ -394,6 +423,15 @@ function SubagentRowView({
             {stopping ? '停止中…' : '停止'}
           </button>
         ) : null}
+        <button
+          type="button"
+          className="f-subagents__act"
+          disabled={deleting}
+          onClick={onDelete}
+          title="删除这个队友及其全部历史（不可恢复）"
+        >
+          {deleting ? '删除中…' : '删除'}
+        </button>
       </div>
       {/*
         运行中优先：**即使载荷里带了正文也不把它当结论展示**。
@@ -407,7 +445,7 @@ function SubagentRowView({
         <details className="f-subagents__summary">
           <summary>结论</summary>
           {/* 与 `CheckpointCard` 同一取向：结论正文按纯文本展示，不做 Markdown——
-              子代理的结论里常含代码块与路径，转 Markdown 会把缩进吃掉。 */}
+              队友的结论里常含代码块与路径，转 Markdown 会把缩进吃掉。 */}
           <pre>{row.summary}</pre>
         </details>
       ) : null}

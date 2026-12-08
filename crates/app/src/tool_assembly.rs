@@ -84,9 +84,9 @@ pub fn append_goal_defs(defs: &mut Vec<crate::contracts::ToolDef>, enabled: bool
     }
 }
 
-/// 追加子代理工具（`dispatch_subagent` / `wait_subagent`）的定义。
+/// 追加队友工具（申请 / 派活 / 等待 / 名册 / 删除）的定义。
 ///
-/// 判据是「**本会话不是子代理会话**」——子代理不得再派（`subagent::MAX_DEPTH`）。
+/// 判据是「**本会话不是子代理会话**」——队友不得再带队（`subagent::MAX_DEPTH`）。
 /// 与 [`append_goal_defs`] 同一取向：不下发一个注定被拒的工具。区别只在判据来源：
 /// 目标的开关是用户设置，这里由会话归属（`sessions.parent_session_id`）决定，
 /// 调用方用 [`crate::subagent::can_dispatch`] 算出布尔值。

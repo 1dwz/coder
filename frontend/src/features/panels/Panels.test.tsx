@@ -95,7 +95,7 @@ const OPEN_TODOS = {
 const EMPTY_SUBAGENTS = {
   subagents: [],
   active: 0,
-  limits: { max_concurrent: 4, max_depth: 1 },
+  limits: { max_active: 8, max_teammates: 16, max_depth: 1 },
 }
 
 type Overrides = Partial<
@@ -156,22 +156,24 @@ afterEach(() => {
  * | 在跑的子代理不显示「结论」 | 把过程稿当结论（用户以为它已经做完了） |
  * | 停止真的 POST 到 `cancel` | 按钮看着能点、点了什么都没发生 |
  */
-describe('右栏 · 子代理', () => {
+describe('右栏 · 队友', () => {
   it('空态说清「什么会出现在这里」并给出并发上限（不是一块空白）', async () => {
     const { container } = renderPanels()
-    await waitFor(() => expect(screen.getByText(/还没派过子代理/)).toBeTruthy())
-    // 上限是服务端给的读数（`limits.max_concurrent`），界面不得自己写死一个数字
-    expect(screen.getByText(/同时最多 4 个/)).toBeTruthy()
+    await waitFor(() => expect(screen.getByText(/还没申请过队友/)).toBeTruthy())
+    // 上限是服务端给的读数（`limits.max_active`），界面不得自己写死一个数字
+    expect(screen.getByText(/同时最多 8 个在跑/)).toBeTruthy()
+    expect(screen.getByText(/名册上限 16 个/)).toBeTruthy()
     expect(container.querySelectorAll('.f-subagents__item')).toHaveLength(0)
   })
 
-  it('在跑的子代理只报进展、不给结论；跑完的才给结论', async () => {
+  it('在跑的队友只报进展、不给结论；跑完的才给结论', async () => {
     const { container } = renderPanels({
       subagents: {
         subagents: [
           {
             session_id: 'c1',
-            title: '子代理 · 核对构建脚本',
+            name: 'coder-0001',
+            role: 'coder',
             created_at: '2026-11-01T00:00:00+08:00',
             updated_at: '2026-11-01T00:00:00+08:00',
             run_id: 'r2',
@@ -181,7 +183,8 @@ describe('右栏 · 子代理', () => {
           },
           {
             session_id: 'c2',
-            title: '子代理 · 查一个报错',
+            name: 'checker-0001',
+            role: 'reviewer',
             created_at: '2026-11-01T00:00:00+08:00',
             updated_at: '2026-11-01T00:00:00+08:00',
             run_id: 'r3',
@@ -191,10 +194,10 @@ describe('右栏 · 子代理', () => {
           },
         ],
         active: 1,
-        limits: { max_concurrent: 4, max_depth: 1 },
+        limits: { max_active: 8, max_teammates: 16, max_depth: 1 },
       },
     })
-    await waitFor(() => expect(screen.getByText('子代理 · 核对构建脚本')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('coder-0001')).toBeTruthy())
     // 标题栏给出「N 在跑」（服务端算的 active，不是前端 filter 的长度）
     expect(screen.getByText('1 在跑')).toBeTruthy()
     const items = [...container.querySelectorAll('.f-subagents__item')]
@@ -209,9 +212,9 @@ describe('右栏 · 子代理', () => {
     expect(items[1]?.textContent).toContain('结论：报错来自缺一个字段')
   })
 
-  it('运行清单不重复列子代理会话（那里已有专门的子代理块）', async () => {
-    // 子代理会话在 `/api/sessions` 里**存在**（否则点开它时读数会退化成「会话不存在」），
-    // 但侧栏与「运行」块都按 `parent_session_id` 把它排除：它由「子代理」块呈现。
+  it('运行清单不重复列队友会话（那里已有专门的队友块）', async () => {
+    // 队友会话在 `/api/sessions` 里**存在**（否则点开它时读数会退化成「会话不存在」），
+    // 但侧栏与「运行」块都按 `parent_session_id` 把它排除：它由「队友」块呈现。
     // 反向对照：删掉 `Panels.tsx` 里 `running` 过滤的 `!s.parent_session_id` → 本用例红。
     renderPanels({
       sessions: [
@@ -219,14 +222,14 @@ describe('右栏 · 子代理', () => {
         {
           ...SESSION,
           id: 'c1',
-          title: '子代理 · 核对脚本',
+          title: 'coder-0001',
           parent_session_id: 's1',
           active_run: { id: 'r9', status: 'running' },
         },
       ],
     })
     await waitFor(() => expect(screen.getByText('我的会话')).toBeTruthy())
-    expect(screen.queryByText('子代理 · 核对脚本')).toBeNull()
+    expect(screen.queryByText('coder-0001')).toBeNull()
   })
 
   it('「停止」真的 POST 到 /api/runs/:id/cancel（不是只改本地状态）', async () => {
@@ -235,7 +238,8 @@ describe('右栏 · 子代理', () => {
         subagents: [
           {
             session_id: 'c1',
-            title: '子代理 · 跑得很久',
+            name: 'coder-0002',
+            role: 'coder',
             created_at: '2026-11-01T00:00:00+08:00',
             updated_at: '2026-11-01T00:00:00+08:00',
             run_id: 'r2',
@@ -245,7 +249,7 @@ describe('右栏 · 子代理', () => {
           },
         ],
         active: 1,
-        limits: { max_concurrent: 4, max_depth: 1 },
+        limits: { max_active: 8, max_teammates: 16, max_depth: 1 },
       },
     })
     const stop = await waitFor(() => screen.getByText('停止'))
@@ -268,7 +272,7 @@ describe('右栏 · 四块读数', () => {
     )
     expect(titles[0]).toContain('待办')
     // 子代理紧跟待办：两者都是「这件事的进度面」（待办是计划，子代理是分出去的活）。
-    expect(titles[1]).toContain('子代理')
+    expect(titles[1]).toContain('队友')
     expect(titles[2]).toContain('Git')
     expect(titles[3]).toContain('运行')
   })

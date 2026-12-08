@@ -1098,7 +1098,7 @@ register('⑪ 已删除子系统的符号不得出现在「当前状态」描述
   // `run_command` 跑 `codex exec`，没有中间层可写。
   //
   // `append_subagent_defs` **已从本名单移除**（2026-12 重新实现的子代理）：它现在是
-  // `tool_assembly` 里真实存在的装配函数（`dispatch_subagent` / `wait_subagent` 的定义
+  // `tool_assembly` 里真实存在的装配函数（`request_teammate` / `assign_task` 等队友工具的定义
   // 由它按会话归属条件性追加）。留在名单里会把「文档引用一个现行符号」误判成文档漂移，
   // 而 ⑪ 的判据是「读者会去找一个不存在的东西」——那个前提此刻不成立。
   const REMOVED_SYMBOLS = [

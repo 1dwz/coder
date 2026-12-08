@@ -12,7 +12,7 @@
 //! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`coder`（默认）、
 //!   `orchestrator`（编排）、`architect`（架构）、`reviewer`（审查）、`researcher`（研究）。
 //!   前两个是**入口角色**（能在新建会话 / 默认角色里选），后三个只能靠
-//!   `dispatch_subagent(role=…)` 进入——专业角色出现在会话下拉里只会让用户误选。
+//!   `request_teammate(role=…)` 进入——专业角色出现在会话下拉里只会让用户误选。
 //! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id。
 //!   放进去即可，下一次读取生效；没有热重载，也不需要重启。用户角色都是入口角色。
 //!
@@ -25,7 +25,7 @@
 //! | 用途 | 函数 | 允许非入口角色 |
 //! | --- | --- | --- |
 //! | 设置页 / 新建会话选默认角色 | [`selectable_id`] | **否** |
-//! | `dispatch_subagent(role=…)` 指定角色 | [`exists`] | **是** |
+//! | `request_teammate(role=…)` 指定角色 | [`exists`] | **是** |
 //!
 //! 混成一套的后果两边都错：要么专业角色出现在新建会话下拉里（用户会选），
 //! 要么派发时被拒（清单成空承诺）。
@@ -314,7 +314,7 @@ pub fn exists(id: &str) -> bool {
 /// 只收空串（= 内置默认）与**入口**角色 id。两种拒绝必须分开说，否则用户不知道是
 /// 「写错了」还是「这个角色不能这样进」：
 /// - 未知 id → 列出可选内置默认与角色目录；
-/// - 非入口角色 → 说清它只能由 `dispatch_subagent` 指定。
+/// - 非入口角色 → 说清它只能由 `request_teammate` 指定。
 ///
 /// 未知 id 必须报错而不是静默回落——回落会让「我选了 X」在下一轮变成另一个身份，
 /// 而界面仍显示 X。
@@ -326,7 +326,7 @@ pub fn selectable_id(raw: &str) -> Result<String, String> {
     match list().into_iter().find(|r| r.id == id) {
         Some(r) if r.entry => Ok(r.id),
         Some(r) => Err(format!(
-            "角色 `{id}`（{}）只能由派发指定（`dispatch_subagent(role=\"{id}\")`），\
+            "角色 `{id}`（{}）只能由派发指定（`request_teammate(role=\"{id}\")`），\
              不能在新建会话里选；可选：{}",
             r.name,
             entry_roles()

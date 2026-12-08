@@ -29,12 +29,15 @@
 import { genericView, externalView, splitExternalName } from '@/features/thread/toolview/presenters/external'
 import { editFileView, listDirView, readFileView, writeFileView } from '@/features/thread/toolview/presenters/fs'
 import {
-  dispatchSubagentView,
+  assignTaskView,
+  dismissTeammateView,
+  listTeammatesView,
   mcpReconnectView,
+  requestTeammateView,
   todoView,
   useCommandView,
   useSkillView,
-  waitSubagentView,
+  waitTeammateView,
 } from '@/features/thread/toolview/presenters/protocol'
 import { commandView } from '@/features/thread/toolview/presenters/shell'
 import { searchView } from '@/features/thread/toolview/presenters/search'
@@ -70,8 +73,11 @@ export const PRESENTERS: Record<string, Presenter> = {
   use_skill: useSkillView,
   use_command: useCommandView,
   mcp_reconnect: mcpReconnectView,
-  dispatch_subagent: dispatchSubagentView,
-  wait_subagent: waitSubagentView,
+  request_teammate: requestTeammateView,
+  assign_task: assignTaskView,
+  wait_teammate: waitTeammateView,
+  list_teammates: listTeammatesView,
+  dismiss_teammate: dismissTeammateView,
 
   // 目标类：三件套共用一份实现（靠 `name` 区分动词）
   create_goal: (a, r) => goalView('create_goal', a, r),

@@ -96,8 +96,9 @@ crates/app/src/
   settings/ session_models.rs   模型配置与用途解析链、按会话选模型
   model_catalog.rs             models.dev 模型目录缓存（设置页自动填充的上游事实源）
   runs/ db/                    任务生命周期（RunManager / RunSink）与 SQLite 存储、恢复查询
-  subagent.rs                  子代理（实验性）：dispatch_subagent / wait_subagent 两个工具 +
-                               终态回注。子代理就是独立会话里的一个普通 run，派发经
+  subagent.rs                  队友（持久子会话）：request_teammate / assign_task / wait_teammate /
+                               list_teammates / dismiss_teammate + 终态回注。队友就是独立会话里的
+                               普通 run，续接在同一子会话里再建 run，派发经
                                RunManager 登记的启动回调（不直接依赖 agent/，否则成环）
   routes/                      HTTP 面（含 runs / sessions / settings / tools / health 等）
   health/                      /api/health 的真实读数（探针失败即 503，不硬编码）

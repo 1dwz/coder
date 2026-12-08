@@ -314,7 +314,7 @@ async fn finalize_run(
     // 子代理终态回注：本 run 若属于**子代理会话**，结论要送回它的派发者。
     // 位置要求：终态已落库（`finish_run_or_log` 之后）、本会话的队列已推进（上面一行之后）——
     // 回注是另一条独立投递，不该抢在子会话自己的排队任务之前。
-    // exactly-once 由库里的认领裁定（`Db::claim_subagent_delivery`），`wait_subagent`
+    // exactly-once 由库里的认领裁定（`Db::claim_subagent_delivery`），`wait_teammate`
     // 已经交付过的那一份不会再出现在历史里。
     //
     // **这一行不是唯一的回注入口**：本仓写终态的路径另有五条（panic 兜底 / 首轮消息落库
@@ -572,7 +572,7 @@ pub(super) fn tool_block_id(run_id: &str, call_id: &str) -> String {
 /// 那两条事件**一条都没有**；而本函数只把结果行补进库。
 ///
 /// 不补事件时前端会怎样：live 块从事件流重建后永远停在 `running`。实测一条 8 小时的
-/// 任务里积了 16 张永远「进行中」的卡（`wait_task` 12 / `run_command` 2 / `wait_subagent` 2），
+/// 任务里积了 16 张永远「进行中」的卡（`wait_task` 12 / `run_command` 2 / `wait_teammate` 2），
 /// 而那些调用在库里早已有结果；若历史行又被上下文压缩取代，那片「进行中」就成了
 /// 那段历史在界面上**唯一**的存在。
 ///

@@ -34,7 +34,7 @@ pub(super) async fn execute_tool_round(
     // 子代理层级：本会话是不是子代理会话（`sessions.parent_session_id` 非空）。
     // 每工具轮查一次（与下面的 `skill_scope` 同一数量级），不是每个工具调用一次。
     // 判据住 `subagent::is_subagent_session`：下发侧（`tool_assembly`）与这里同源。
-    // 两个用途共用这一个值：`ToolContext`（`dispatch_subagent` 的深度闸门）与提问通道
+    // 两个用途共用这一个值：`ToolContext`（`request_teammate` 的深度闸门）与提问通道
     // （子代理拿不到 `AskHandle`，见下面构造 `call_ctx` 处）。
     let subagent_depth = u8::from(crate::subagent::is_subagent_session(&state.db, session_id));
     let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
@@ -295,7 +295,7 @@ pub(super) async fn execute_tool_round(
         // 子代理会话**不给提问通道**（判据：深度 ≥ 1 即子代理会话）：它的问题卡片落在
         // **它自己的**会话里，而那个会话不进侧栏——用户在主视图里根本看不到，只会挂到超时
         // 才由超时文案收场。让它当场如实拒绝（`ask::execute` 的 `None` 分支），模型就会把
-        // 「需要用户拍板」这件事带回父会话（`dispatch_subagent` 的描述里也这么要求）。
+        // 「需要用户拍板」这件事带回父会话（`request_teammate` 的描述里也这么要求）。
         if subagent_depth == 0 {
             call_ctx = call_ctx.with_ask(crate::ask::AskHandle {
                 registry: std::sync::Arc::clone(state.tools.ask_registry()),
@@ -364,15 +364,27 @@ pub(super) async fn execute_tool_round(
                     )
                     .unwrap_or_default()),
                     Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, cwd, &args).await),
-                    // 子代理：派发是**同步**的（建会话 + 建 run + spawn_run 立刻返回），
-                    // 等待是本模块唯一会长时间挂起的内置工具之外的第二处（有界，见
+                    // 队友：申请 / 派活 / 名册 / 删除是**同步**的（建会话 + 建 run + spawn_run
+                    // 立刻返回），等待是本模块唯一会长时间挂起的内置工具（有界，见
                     // `subagent::WAIT_DEFAULT_SECS`），由外层 `select!` 保证取消可取。
-                    Some(name) if name == crate::subagent::DISPATCH_TOOL => Ok(
-                        crate::subagent::dispatch(state, session_id, call_ctx.subagent_depth, &args),
+                    Some(name) if name == crate::subagent::REQUEST_TOOL => Ok(
+                        crate::subagent::request(state, session_id, call_ctx.subagent_depth, &args),
+                    ),
+                    Some(name) if name == crate::subagent::ASSIGN_TOOL => Ok(
+                        crate::subagent::assign(state, session_id, call_ctx.subagent_depth, &args),
                     ),
                     Some(name) if name == crate::subagent::WAIT_TOOL => {
                         Ok(crate::subagent::wait(state, session_id, &args).await)
                     }
+                    Some(name) if name == crate::subagent::LIST_TOOL => Ok(
+                        match crate::subagent::list(state, session_id) {
+                            Ok(v) => v,
+                            Err(e) => serde_json::json!({ "ok": false, "error": format!("读取队友名册失败: {e}") }),
+                        },
+                    ),
+                    Some(name) if name == crate::subagent::DISMISS_TOOL => Ok(
+                        crate::subagent::dismiss(state, session_id, call_ctx.subagent_depth, &args),
+                    ),
                     Some(name) if name == crate::todo::TOOL_NAME => {
                         // 校验 + **落一份到 `session_todos`**（右栏「待办」块的数据源）。
                         // 为什么不在读侧去捞 messages：压缩会把较早的工具行藏起来，

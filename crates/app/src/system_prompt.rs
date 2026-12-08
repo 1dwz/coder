@@ -129,7 +129,7 @@ where
 
 /// 「可派发的角色」清单段（`(id, 名称, 一句话)`）。空清单返回 `None`。
 ///
-/// **每行必须给 id**：模型拿 `name` 去填 `dispatch_subagent(role=…)` 一定失败。
+/// **每行必须给 id**：模型拿 `name` 去填 `request_teammate(role=…)` 一定失败。
 /// 这与技能清单「省略提示必须可执行」是同一条判据：清单里出现的东西必须能直接拿去用。
 ///
 /// 只在能派发的会话里注入（调用方判 `subagent::can_dispatch`）：子代理不能再派子代理，
@@ -151,7 +151,7 @@ where
         return None;
     }
     let mut lines = vec![
-        "下列角色可以指派给 `dispatch_subagent(role=… )`；省略 role 就是通用执行者。\
+        "下列角色可以指派给 `request_teammate(role=… )`；省略 role 就是通用执行者。\
          参数填 **id**（左列，不是名称）："
             .to_string(),
     ];

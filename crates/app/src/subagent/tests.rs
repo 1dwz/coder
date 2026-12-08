@@ -42,7 +42,7 @@ fn seed_active_child(state: &SharedState, parent: &str, name: &str) -> (String, 
 #[tokio::test]
 async fn 子代理不能再派子代理() {
     let (state, parent, dir) = with_parent("sub-depth");
-    let out = super::dispatch(
+    let out = super::request(
         &state,
         &parent,
         super::MAX_DEPTH,
@@ -56,7 +56,7 @@ async fn 子代理不能再派子代理() {
     );
     // 反证：同一份参数在深度 0 下**不会**因为深度被拒（可能因别的原因失败，
     // 但错误文案里不得再出现深度上限那句话）。
-    let ok_depth = super::dispatch(&state, &parent, 0, &json!({"task": "干点活"}));
+    let ok_depth = super::request(&state, &parent, 0, &json!({"task": "干点活"}));
     assert!(
         !ok_depth["error"]
             .as_str()
@@ -70,19 +70,19 @@ async fn 子代理不能再派子代理() {
 #[test]
 fn 并发上限按正在跑的子代理数裁() {
     let (state, parent, dir) = with_parent("sub-concurrency");
-    for i in 0..super::MAX_CHILDREN {
+    for i in 0..super::MAX_ACTIVE_TEAMMATES {
         seed_active_child(&state, &parent, &format!("子{i}"));
     }
     assert_eq!(
         state.db.count_active_children(&parent).unwrap(),
-        super::MAX_CHILDREN,
+        super::MAX_ACTIVE_TEAMMATES,
         "夹具没造够活跃子代理，后面的断言就是空转"
     );
-    let out = super::dispatch(&state, &parent, 0, &json!({"task": "再来一个"}));
+    let out = super::request(&state, &parent, 0, &json!({"task": "再来一个"}));
     assert_eq!(out["ok"], false, "已达上限必须拒绝: {out}");
     let msg = out["error"].as_str().unwrap_or_default();
     assert!(
-        msg.contains(&super::MAX_CHILDREN.to_string()),
+        msg.contains(&super::MAX_ACTIVE_TEAMMATES.to_string()),
         "文案要点出上限值: {msg}"
     );
     // 上限只数「正在跑」：把一个子代理收尾，闸门立刻放行（否则跑完的会永久占位）。
@@ -90,7 +90,7 @@ fn 并发上限按正在跑的子代理数裁() {
     state.db.finish_run_or_log(&run_id, "done", None);
     assert_eq!(
         state.db.count_active_children(&parent).unwrap(),
-        super::MAX_CHILDREN,
+        super::MAX_ACTIVE_TEAMMATES,
         "收尾一个之后活跃数应回落到上限（夹具里一共 MAX+1 个）"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -99,9 +99,19 @@ fn 并发上限按正在跑的子代理数裁() {
 #[test]
 fn 任务正文必须自包含且有上限() {
     let (state, parent, dir) = with_parent("sub-task");
-    let empty = super::dispatch(&state, &parent, 0, &json!({ "task": "   " }));
+    // request 的 task 可选：空 task 只建一个空闲队友，不算错误。
+    let idle = super::request(&state, &parent, 0, &json!({ "task": "   " }));
+    assert_eq!(idle["ok"], true, "空 task 应只建空闲队友: {idle}");
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    // 真正派活时必须给正文。
+    let empty = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "   " }),
+    );
     assert_eq!(empty["ok"], false, "空任务必须拒绝: {empty}");
-    let huge = super::dispatch(
+    let huge = super::request(
         &state,
         &parent,
         0,
@@ -119,12 +129,12 @@ fn 任务正文必须自包含且有上限() {
 #[tokio::test]
 async fn 派发会真的建出子会话与任务并走spawn_run() {
     let (state, parent, dir) = with_parent("sub-dispatch");
-    let out = super::dispatch(&state, &parent, 0, &json!({"task": "核对一下构建脚本"}));
+    let out = super::request(&state, &parent, 0, &json!({"task": "核对一下构建脚本"}));
     assert_eq!(out["ok"], true, "派发应成功: {out}");
-    let child = out["subagent"]["session_id"]
+    let child = out["teammate"]["session_id"]
         .as_str()
         .expect("缺 session_id");
-    let run_id = out["subagent"]["run_id"].as_str().expect("缺 run_id");
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
     // 子会话必须回指派发者（否则右栏与回注都找不到它）。
     let s = state.db.get_session(child).unwrap().expect("子会话应存在");
     assert_eq!(s.parent_session_id.as_deref(), Some(parent.as_str()));
@@ -167,7 +177,7 @@ async fn 等过的子代理不再回注() {
     let (state, parent, dir) = with_parent("sub-inject-once");
     let (child, run_id) = seed_active_child(&state, &parent, "已经等过");
     state.db.finish_run_or_log(&run_id, "done", None);
-    // 模拟 `wait_subagent` 先交付。
+    // 模拟 `wait_teammate` 先交付。
     assert!(state.db.claim_subagent_delivery(&run_id, "tool").unwrap());
     super::on_child_finished(&state, &child, &run_id, "done", None);
     // 父会话里不该多出回注消息：交付权已经被 wait 拿走了。
@@ -210,7 +220,7 @@ async fn 没人等过的子代理会回注一条带kind的消息() {
         .collect();
     assert_eq!(injected.len(), 1, "必须回注恰好一条");
     let text = injected[0].content.clone().unwrap_or_default();
-    assert!(text.contains("[子代理结束]"), "文案要自证来源: {text}");
+    assert!(text.contains("[队友结束]"), "文案要自证来源: {text}");
     assert!(
         text.contains("这个子任务做完了"),
         "回注必须带子代理的结论正文: {text}"
@@ -258,7 +268,7 @@ async fn 等待超时返回进展读数而不是失败() {
     let out = super::wait(
         &state,
         &parent,
-        &json!({ "subagent": child, "timeout_secs": 1 }),
+        &json!({ "teammate": child, "timeout_secs": 1 }),
     )
     .await;
     let took = started.elapsed();
@@ -299,13 +309,13 @@ async fn 等到终态就交付并带出结论() {
         )
         .expect("写结论失败");
     state.db.finish_run_or_log(&run_id, "done", None);
-    let out = super::wait(&state, &parent, &json!({ "subagent": run_id })).await;
+    let out = super::wait(&state, &parent, &json!({ "teammate": run_id })).await;
     assert_eq!(out["ok"], true, "跑完应交付: {out}");
     let text = out["output"].as_str().unwrap_or_default();
     assert!(text.contains("结论：B 没问题"), "要带出结论正文: {text}");
-    assert_eq!(out["subagent"]["status"], "done");
+    assert_eq!(out["teammate"]["status"], "done");
     // 再等一次：如实说「已经交付过」，而不是再给一份（否则模型会当成两件事）。
-    let again = super::wait(&state, &parent, &json!({ "subagent": child })).await;
+    let again = super::wait(&state, &parent, &json!({ "teammate": child })).await;
     assert_eq!(
         again["already_delivered"], true,
         "二次等待应报已交付: {again}"
@@ -322,9 +332,9 @@ async fn 只能等本会话派出的子代理() {
         .expect("建另一个会话失败");
     let (child, run_id) = seed_active_child(&state, &other.id, "别人的子代理");
     state.db.finish_run_or_log(&run_id, "done", None);
-    let out = super::wait(&state, &parent, &json!({ "subagent": child })).await;
+    let out = super::wait(&state, &parent, &json!({ "teammate": child })).await;
     assert_eq!(out["ok"], false, "跨会话必须看不到: {out}");
-    let by_run = super::wait(&state, &parent, &json!({ "subagent": run_id })).await;
+    let by_run = super::wait(&state, &parent, &json!({ "teammate": run_id })).await;
     assert_eq!(by_run["ok"], false, "按 run id 同样看不到: {by_run}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -362,7 +372,7 @@ async fn 只交结论卡的子代理也把结论带回来() {
         .expect("写结论卡失败");
     state.db.finish_run_or_log(&run_id, "done", None);
 
-    let out = super::wait(&state, &parent, &json!({ "subagent": child })).await;
+    let out = super::wait(&state, &parent, &json!({ "teammate": child })).await;
     let text = out["output"].as_str().unwrap_or_default();
     assert!(
         text.contains("a.txt 已建好"),
@@ -695,14 +705,14 @@ async fn 超过保留窗口的旧子代理不再补交付() {
 #[tokio::test]
 async fn 派发可指定角色且真的钉在子会话上() {
     let (state, parent, dir) = with_parent("sub-role");
-    let out = super::dispatch(
+    let out = super::request(
         &state,
         &parent,
         0,
         &json!({"task": "审一下这段代码的边界处理", "role": "reviewer"}),
     );
     assert_eq!(out["ok"], true, "派发应成功: {out}");
-    let child = out["subagent"]["session_id"]
+    let child = out["teammate"]["session_id"]
         .as_str()
         .expect("缺 session_id");
     assert_eq!(
@@ -710,7 +720,7 @@ async fn 派发可指定角色且真的钉在子会话上() {
         "reviewer",
         "`effective` 是「子代理实际用谁」的唯一判据"
     );
-    let run_id = out["subagent"]["run_id"].as_str().expect("缺 run_id");
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
     state.runs.request_cancel(run_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -722,7 +732,7 @@ async fn 派发可指定角色且真的钉在子会话上() {
 #[tokio::test]
 async fn 派发未知角色报错并列出可选() {
     let (state, parent, dir) = with_parent("sub-role-bad");
-    let out = super::dispatch(
+    let out = super::request(
         &state,
         &parent,
         0,
@@ -750,9 +760,9 @@ async fn 派发未知角色报错并列出可选() {
 async fn 派发不指定角色就是内置默认() {
     let (state, parent, dir) = with_parent("sub-role-default");
     crate::roles::select(&state.db, "orchestrator").expect("设为编排者失败");
-    let out = super::dispatch(&state, &parent, 0, &json!({"task": "干点活"}));
+    let out = super::request(&state, &parent, 0, &json!({"task": "干点活"}));
     assert_eq!(out["ok"], true, "派发应成功: {out}");
-    let child = out["subagent"]["session_id"]
+    let child = out["teammate"]["session_id"]
         .as_str()
         .expect("缺 session_id");
     assert_eq!(
@@ -760,7 +770,7 @@ async fn 派发不指定角色就是内置默认() {
         crate::roles::DEFAULT_ID,
         "缺省角色必须是内置默认，且不能被全局默认带走"
     );
-    let run_id = out["subagent"]["run_id"].as_str().expect("缺 run_id");
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
     state.runs.request_cancel(run_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -774,9 +784,9 @@ async fn 派发不指定角色就是内置默认() {
 #[tokio::test]
 async fn 子代理会话不列可派发的角色() {
     let (state, parent, dir) = with_parent("sub-role-cap");
-    let out = super::dispatch(&state, &parent, 0, &json!({"task": "干点活"}));
+    let out = super::request(&state, &parent, 0, &json!({"task": "干点活"}));
     assert_eq!(out["ok"], true, "派发应成功: {out}");
-    let child = out["subagent"]["session_id"]
+    let child = out["teammate"]["session_id"]
         .as_str()
         .expect("缺 session_id");
     let cwd = state.db.get_session(&parent).unwrap().unwrap().cwd;
@@ -792,7 +802,7 @@ async fn 子代理会话不列可派发的角色() {
         !child_caps.contains("可派发的角色"),
         "子代理不能再派，不该为这份清单付费: {child_caps}"
     );
-    let run_id = out["subagent"]["run_id"].as_str().expect("缺 run_id");
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
     state.runs.request_cancel(run_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -840,5 +850,244 @@ async fn 交付认领撤销后自愈能重新看到它() {
         "撤销后维护轮应能把结论补交付出去"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- 队友生命周期
+
+/// 申请队友自动生成 `coder-0001` / `coder-0002`，按角色分别编号；删除后序号不复用。
+///
+/// 反向对照：把 `next_teammate_name` 改成「现有最大号 + 1」→ 删除 `coder-0001` 后
+/// 新申请会再次得到 `coder-0001`，第三条断言红。
+#[test]
+fn 队友自动编号按角色单调且删除后不复用() {
+    let (state, parent, dir) = with_parent("team-name");
+    let a = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    assert_eq!(a["teammate"]["name"], "coder-0001", "第一个 Coder: {a}");
+    let b = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    assert_eq!(b["teammate"]["name"], "coder-0002", "第二个 Coder: {b}");
+    let r = super::request(&state, &parent, 0, &json!({ "role": "reviewer" }));
+    assert_eq!(r["teammate"]["name"], "reviewer-0001", "角色各自编号: {r}");
+
+    let first = a["teammate"]["session_id"].as_str().expect("缺 session_id");
+    let dismissed = super::dismiss(&state, &parent, 0, &json!({ "teammate": "coder-0001" }));
+    assert_eq!(dismissed["ok"], true, "空闲队友应可删除: {dismissed}");
+    assert!(
+        state.db.get_session(first).unwrap().is_none(),
+        "会话应被删除"
+    );
+
+    let c = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    assert_eq!(
+        c["teammate"]["name"], "coder-0003",
+        "删除后不得复用序号（旧上下文里的 coder-0001 不能指向新队友）: {c}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 续接在**同一个子会话**里建新 run：历史保留，新指令只追加，不新建队友。
+#[tokio::test]
+async fn 续接在同一子会话里承接历史() {
+    let (state, parent, dir) = with_parent("team-continue");
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    let child = idle["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+
+    // 模拟第一轮：任务、结论都落库，run 终态。
+    let run1 = state
+        .runs
+        .create_with_images(child, "第一轮任务", None)
+        .expect("建第一轮失败");
+    state
+        .db
+        .insert_message(
+            child,
+            crate::db::NewMessage {
+                role: "user",
+                content: Some("第一轮任务"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .db
+        .insert_message(
+            child,
+            crate::db::NewMessage {
+                role: "assistant",
+                content: Some("第一轮结论：A 已修好"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state.db.finish_run_or_log(&run1.id, "done", None);
+
+    let out = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "把 A 再加一个回归测试" }),
+    );
+    assert_eq!(out["ok"], true, "续接应成功: {out}");
+    let child2 = out["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    assert_eq!(child2, child, "续接必须落在同一个子会话，而不是新建一个");
+    let run2 = state
+        .db
+        .get_run(out["teammate"]["run_id"].as_str().expect("缺 run_id"))
+        .unwrap()
+        .expect("第二轮 run 应存在");
+    assert_eq!(run2.user_content, "把 A 再加一个回归测试");
+    assert_ne!(run2.id, run1.id, "续接必须是新 run");
+
+    let history = state.db.load_history(child).unwrap();
+    let text: Vec<&str> = history
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    assert!(text.contains(&"第一轮任务"), "历史缺第一轮任务: {text:?}");
+    assert!(
+        text.contains(&"第一轮结论：A 已修好"),
+        "续接必须承接第一轮结论: {text:?}"
+    );
+    assert_eq!(
+        crate::session_roles::effective(&state.db, child),
+        "coder",
+        "续接不能改变角色绑定"
+    );
+    state.runs.request_cancel(&run2.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 队友忙时续接必须拒绝并返回当前 run_id；空闲后同一队友可继续派活。
+#[tokio::test]
+async fn 忙队友拒绝派活且返回run_id() {
+    let (state, parent, dir) = with_parent("team-busy");
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    let child = idle["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    let run = state
+        .runs
+        .create_with_images(child, "占着", None)
+        .expect("建活跃 run 失败");
+
+    let busy = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "再来一件" }),
+    );
+    assert_eq!(busy["ok"], false, "忙时必须拒绝: {busy}");
+    assert_eq!(busy["busy"], true, "要区分「忙」与「失败」: {busy}");
+    assert_eq!(busy["run_id"], run.id, "要返回当前 run_id: {busy}");
+
+    state.db.finish_run_or_log(&run.id, "done", None);
+    let ok = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "再来一件" }),
+    );
+    assert_eq!(ok["ok"], true, "空闲后应可派活: {ok}");
+    let new_run = ok["teammate"]["run_id"].as_str().expect("缺 run_id");
+    state.runs.request_cancel(new_run);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 删除队友：空闲直接删；正在跑默认拒绝，`force=true` 取消并删除。
+#[tokio::test]
+async fn 删除队友空闲直接删运行中要force() {
+    let (state, parent, dir) = with_parent("team-dismiss");
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    let child = idle["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    let ok = super::dismiss(&state, &parent, 0, &json!({ "teammate": name }));
+    assert_eq!(ok["ok"], true, "空闲队友应可删除: {ok}");
+    assert_eq!(ok["deleted"], true);
+    assert!(state.db.get_session(child).unwrap().is_none());
+
+    let running = super::request(
+        &state,
+        &parent,
+        0,
+        &json!({ "role": "coder", "task": "跑到一半" }),
+    );
+    let rname = running["teammate"]["name"].as_str().expect("缺 name");
+    let rchild = running["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    let rejected = super::dismiss(&state, &parent, 0, &json!({ "teammate": rname }));
+    assert_eq!(rejected["ok"], false, "运行中默认不得删除: {rejected}");
+    assert_eq!(rejected["busy"], true);
+    assert!(state.db.get_session(rchild).unwrap().is_some());
+
+    let forced = super::dismiss(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": rname, "force": true }),
+    );
+    assert_eq!(forced["ok"], true, "force 应取消并删除: {forced}");
+    assert!(
+        state.db.get_session(rchild).unwrap().is_none(),
+        "force 删除后会话必须不存在"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 名册上限 16：第 17 个申请被拒，并提示先删除。
+#[test]
+fn 队友名册上限按总数裁() {
+    let (state, parent, dir) = with_parent("team-roster-cap");
+    for i in 0..super::MAX_TEAMMATES {
+        let out = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+        assert_eq!(out["ok"], true, "第 {i} 个应成功: {out}");
+    }
+    assert_eq!(
+        state.db.count_children(&parent).unwrap(),
+        super::MAX_TEAMMATES,
+        "夹具没造满名册"
+    );
+    let out = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    assert_eq!(out["ok"], false, "超过名册上限必须拒绝: {out}");
+    assert!(
+        out["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&super::MAX_TEAMMATES.to_string()),
+        "文案要点出上限: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 名册返回名字、角色与上限；空闲队友的 status 为 null。
+#[test]
+fn 名册返回名字角色与上限() {
+    let (state, parent, dir) = with_parent("team-list");
+    let a = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let name = a["teammate"]["name"].as_str().expect("缺 name");
+    let _ = super::request(&state, &parent, 0, &json!({ "role": "reviewer" }));
+    let v = super::list(&state, &parent).expect("名册读取失败");
+    let rows = v["subagents"].as_array().expect("缺 subagents");
+    assert_eq!(rows.len(), 2, "{v}");
+    assert_eq!(v["active"], 0, "空闲不占活跃数: {v}");
+    let coder = rows
+        .iter()
+        .find(|r| r["name"] == name)
+        .expect("缺 coder 行");
+    assert_eq!(coder["role"], "coder");
+    assert!(
+        coder["status"].is_null(),
+        "空闲队友 status 应为 null: {coder}"
+    );
+    assert_eq!(v["limits"]["max_active"], super::MAX_ACTIVE_TEAMMATES);
+    assert_eq!(v["limits"]["max_teammates"], super::MAX_TEAMMATES);
     let _ = std::fs::remove_dir_all(&dir);
 }

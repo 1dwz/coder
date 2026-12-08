@@ -158,11 +158,11 @@ export function mcpReconnectView(args: unknown, result: string | undefined): Too
   }
 }
 
-/** 子代理返回体里的 `subagent` 子对象（坏形状给 null，退化成纯文本）。 */
-function subagentOf(raw: Record<string, unknown> | null): Record<string, unknown> | null {
-  const sub = raw?.subagent
-  if (!sub || typeof sub !== 'object' || Array.isArray(sub)) return null
-  return sub as Record<string, unknown>
+/** 队友返回体里的 `teammate` 子对象（坏形状给 null，退化成纯文本）。 */
+function teammateOf(raw: Record<string, unknown> | null): Record<string, unknown> | null {
+  const t = raw?.teammate
+  if (!t || typeof t !== 'object' || Array.isArray(t)) return null
+  return t as Record<string, unknown>
 }
 
 /** run / 会话 id 的短形态（折叠行只有一格宽，完整 id 在展开体里）。 */
@@ -171,48 +171,87 @@ function shortId(v: unknown): string {
 }
 
 /**
- * 派发子代理（`dispatch_subagent`）。
+ * 申请队友（`request_teammate`）。
  *
- * 折叠行要说清三件事：**派了什么**（标题）、**派给谁**（子会话短 id）、**成没成**（胶囊）。
- * 子会话 id 是后面 `wait_subagent` 的唯一入参，所以它必须在折叠行上可见——
- * 只放在展开体里，模型/用户要展开一次才能抄。
+ * 折叠行要说清三件事：**申请了什么**（名字 / 角色）、**会话短 id**、**成没成**。
+ * 名字是后面 `assign_task` / `wait_teammate` 的唯一句柄，所以它必须在折叠行上可见。
  */
-export function dispatchSubagentView(args: unknown, result: string | undefined): ToolView {
+export function requestTeammateView(args: unknown, result: string | undefined): ToolView {
   const a = argsOf(args)
   const env = parseEnvelope(result)
-  const sub = subagentOf(env.raw)
-  const title = typeof sub?.title === 'string' ? sub.title : ''
+  const t = teammateOf(env.raw)
+  const name = typeof t?.name === 'string' ? t.name : ''
+  const role = strArg(a, 'role') ?? ''
   const task = strArg(a, 'task') ?? ''
   const firstTaskLine = task.split('\n').find((l) => l.trim()) ?? ''
-  const target = title || firstTaskLine.slice(0, 60) || '（未给出任务）'
-  const child = shortId(sub?.session_id)
-  const text = bodyText(env)
+  const target = name || (role ? `角色 ${role}` : firstTaskLine.slice(0, 60)) || '（未指定角色）'
+  const session = shortId(t?.session_id)
+  const status = typeof t?.status === 'string' ? t.status : ''
   return {
-    glyph: '⇢',
-    verb: '派子代理',
+    glyph: '＋',
+    verb: '申请队友',
     target,
     role: 'row',
-    stats: [{ text: child ? `子会话 ${child}` : '' }, { text: '' }],
-    state: outcomeState(result, env.ok, '已派发', '派发失败'),
+    stats: [
+      { text: session ? `会话 ${session}` : '' },
+      { text: status ? statusWord(status) : '' },
+    ],
+    state: outcomeState(result, env.ok, '已申请', '申请失败'),
     sev: env.ok ? 0 : 3,
-    body: { kind: 'text', text },
+    body: { kind: 'text', text: bodyText(env) },
   }
 }
 
 /**
- * 等子代理（`wait_subagent`）。
+ * 派活 / 续接（`assign_task`）。
+ *
+ * `busy:true` 是**正常拒绝**（队友正在跑），不是系统故障；胶囊要说清这一点，
+ * 否则用户会以为工具坏了。
+ */
+export function assignTaskView(args: unknown, result: string | undefined): ToolView {
+  const a = argsOf(args)
+  const env = parseEnvelope(result)
+  const t = teammateOf(env.raw)
+  const target =
+    (strArg(a, 'teammate') ?? (typeof t?.name === 'string' ? t.name : '')) || '（未指定队友）'
+  const status = typeof t?.status === 'string' ? t.status : ''
+  const busy = env.raw?.busy === true
+  return {
+    glyph: '⇢',
+    verb: '派活',
+    target,
+    role: 'row',
+    stats: [
+      { text: status ? statusWord(status) : '' },
+      { text: '' },
+    ],
+    state:
+      result === undefined
+        ? undefined
+        : busy
+          ? { label: '正在跑', tone: 'run' as const }
+          : env.ok
+            ? { label: '已派活', tone: 'ok' as const }
+            : { label: '派活失败', tone: 'fail' as const },
+    sev: env.ok ? 0 : 3,
+    body: { kind: 'text', text: bodyText(env) },
+  }
+}
+
+/**
+ * 等队友（`wait_teammate`）。
  *
  * 三态**不得合并**（它们对用户的含义完全不同）：
  * - `running: true` → 「还在跑」，这是**进展读数**而不是失败（超时即返回它）；
  * - `already_delivered` → 「已交付过」，结论在回注的那条消息里，不再重复给；
  * - 其余 → 正常交付（带结论正文）。
  */
-export function waitSubagentView(args: unknown, result: string | undefined): ToolView {
+export function waitTeammateView(args: unknown, result: string | undefined): ToolView {
   const a = argsOf(args)
   const env = parseEnvelope(result)
   const raw = env.raw ?? {}
-  const sub = subagentOf(raw)
-  const status = typeof sub?.status === 'string' ? sub.status : ''
+  const t = teammateOf(raw)
+  const status = typeof t?.status === 'string' ? t.status : ''
   const running = raw.running === true
   const already = raw.already_delivered === true
   const text = bodyText(env)
@@ -228,10 +267,9 @@ export function waitSubagentView(args: unknown, result: string | undefined): Too
             : { label: '失败', tone: 'fail' as const }
   return {
     glyph: '⌛',
-    verb: '等子代理',
-    target: strArg(a, 'subagent') ?? '（未指定）',
+    verb: '等队友',
+    target: strArg(a, 'teammate') ?? '（未指定）',
     role: 'row',
-    // 两格：状态词在前、结论行数在后（与其它行的读数列同形；空位也要占位）
     stats: [
       { text: status ? statusWord(status) : '' },
       { text: text ? `${text.split('\n').length} 行` : '' },
@@ -239,6 +277,58 @@ export function waitSubagentView(args: unknown, result: string | undefined): Too
     state,
     sev: env.ok ? 0 : 3,
     body: { kind: 'text', text },
+  }
+}
+
+/** 队友名册（`list_teammates`）：一行一个，空闲也要显示出来。 */
+export function listTeammatesView(_args: unknown, result: string | undefined): ToolView {
+  const env = parseEnvelope(result)
+  const raw = env.raw ?? {}
+  const rows = Array.isArray(raw.teammates) ? raw.teammates : []
+  const active = typeof raw.active === 'number' ? raw.active : 0
+  const lines = rows.map((r) => {
+    const o = (r && typeof r === 'object' ? r : {}) as Record<string, unknown>
+    const name = typeof o.name === 'string' ? o.name : '?'
+    const role = typeof o.role === 'string' ? o.role : '?'
+    const status = typeof o.status === 'string' ? statusWord(o.status) : '空闲'
+    return `- ${name}（${role}）：${status}`
+  })
+  return {
+    glyph: '≡',
+    verb: '队友名册',
+    target: `${rows.length} 个`,
+    role: 'row',
+    stats: [{ text: `${active} 在跑` }, { text: '' }],
+    state: outcomeState(result, env.ok, '已读取', '读取失败'),
+    sev: env.ok ? 0 : 3,
+    body: { kind: 'text', text: lines.join('\n') || bodyText(env) },
+  }
+}
+
+/** 删除队友（`dismiss_teammate`）：`busy:true` 是「正在跑、需要 force」，不是故障。 */
+export function dismissTeammateView(args: unknown, result: string | undefined): ToolView {
+  const a = argsOf(args)
+  const env = parseEnvelope(result)
+  const raw = env.raw ?? {}
+  const deleted = raw.deleted === true
+  const busy = raw.busy === true
+  const target = strArg(a, 'teammate') ?? '（未指定）'
+  return {
+    glyph: '－',
+    verb: '删除队友',
+    target,
+    role: 'row',
+    stats: [{ text: deleted ? '已删除' : busy ? '正在跑' : '' }, { text: '' }],
+    state:
+      result === undefined
+        ? undefined
+        : deleted
+          ? { label: '已删除', tone: 'ok' as const }
+          : busy
+            ? { label: '正在跑', tone: 'run' as const }
+            : { label: '删除失败', tone: 'fail' as const },
+    sev: env.ok ? 0 : 3,
+    body: { kind: 'text', text: bodyText(env) },
   }
 }
 

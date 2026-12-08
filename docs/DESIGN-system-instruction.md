@@ -377,7 +377,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
   到外部执行器请直接用 `run_command` / `run_background` 跑 `codex exec`，那一条可回查、可终止。
   因此「外部子代理不恢复」这条覆盖的是**派外部 CLI 的那条路**与多角色编排。
   **但子代理本身已经回来了，而且换了一条路**：「同一会话至多一个活跃 run」的不变量没破，
-  子任务直接派进**另一个会话里的普通 run**（`dispatch_subagent` / `wait_subagent`，
+  子任务直接派进**另一个会话里的普通 run**（`request_teammate` / `assign_task` / `wait_teammate`，
   生命周期 / 终态摘要 / `done` 判据全部复用同一套，没有第二实现）——
   见 `docs/DESIGN-subagent.md`。设计要点：子代理不是「父会话的中间层」，是一个真会话。
 - `ENGINEERING_FACTS` 常量：2026-11-18 并入内置技能正文，`engineering_facts` 变量从模板里移除；

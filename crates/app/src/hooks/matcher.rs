@@ -41,7 +41,7 @@ pub const ALIASES: &[(&str, &[&str])] = &[
     ("ask_user_question", &["AskUserQuestion"]),
     ("use_skill", &["Skill"]),
     // 子代理：claude 叫 `Task`，codex 的 `spawn_agent` 也按 `Agent` 匹配。
-    ("dispatch_subagent", &["Task", "Agent"]),
+    ("request_teammate", &["Task", "Agent"]),
 ];
 
 /// 一个本仓工具在匹配时该被认作的名字集合：`[本仓名, 全部别名…]`。
@@ -296,8 +296,8 @@ mod tests {
         }
         assert!(matches(Some("update_plan"), &names_for("todo_write")));
         assert!(matches(Some("TodoWrite"), &names_for("todo_write")));
-        assert!(matches(Some("Agent"), &names_for("dispatch_subagent")));
-        assert!(matches(Some("Task"), &names_for("dispatch_subagent")));
+        assert!(matches(Some("Agent"), &names_for("request_teammate")));
+        assert!(matches(Some("Task"), &names_for("request_teammate")));
     }
 
     #[test]

@@ -44,15 +44,17 @@ export type SessionRow = {
 }
 
 /**
- * 一个子代理（`GET /api/sessions/:id/subagents` 的一行）。
+ * 一个队友（`GET /api/sessions/:id/subagents` 的一行）。
  *
- * 字段**全部由服务端算**：`status` 取 `runs.status`、`title` 取 `sessions.title`、
- * `summary` 取子会话最后一条 assistant 正文。前端不得自己推状态——两份判据会在
- * 「界面说在跑、库里已结束」这类分叉上互相矛盾，而且两边都返回成功。
+ * 字段**全部由服务端算**：`status` 取 `runs.status`、`name` 取 `sessions.title`（如
+ * `coder-0001`）、`role` 取该会话的角色绑定、`summary` 取最后一条 assistant 正文。
+ * 前端不得自己推状态——两份判据会在「界面说在跑、库里已结束」这类分叉上互相矛盾，
+ * 而且两边都返回成功。
  */
 export type SubagentRow = {
   session_id: string
-  title: string
+  name: string
+  role: string
   created_at: string
   updated_at: string
   /** 子代理最新一条 run 的 id（还没建出来时为 null） */
@@ -72,7 +74,7 @@ export type SubagentsResponse = {
   subagents: SubagentRow[]
   /** 正在跑（pending/running）的条数（服务端算，不是前端 filter 的长度） */
   active: number
-  limits: { max_concurrent: number; max_depth: number }
+  limits: { max_active: number; max_teammates: number; max_depth: number }
 }
 
 // ---- 会话目标（`/goal`） ----

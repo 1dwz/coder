@@ -218,7 +218,7 @@ pub const SUBAGENT_RESULT_MESSAGE_KIND: &str = "subagent_result";
 
 /// 子代理交付标记的键前缀（`settings` 表：`subagent_delivery:<child_run_id>`）。
 ///
-/// 值只记「谁赢了这次交付」（`tool` = `wait_subagent` 已交付 / `inject` = 已回注成消息），
+/// 值只记「谁赢了这次交付」（`tool` = `wait_teammate` 已交付 / `inject` = 已回注成消息），
 /// 判据与回收见 [`Db::claim_subagent_delivery`] 与 [`Db::prune_subagent_delivery`]。
 ///
 /// **常量住 db 而不是 `crate::subagent`**：交付裁定是持久层的事（跨进程有效），

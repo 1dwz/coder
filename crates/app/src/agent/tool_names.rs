@@ -117,10 +117,13 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "create_goal" => Some(crate::goal::tool::CREATE_GOAL_TOOL_NAME),
         "update_goal" => Some(crate::goal::tool::UPDATE_GOAL_TOOL_NAME),
         "get_goal" => Some(crate::goal::tool::GET_GOAL_TOOL_NAME),
-        // 子代理工具：条件性追加（子代理会话里不下发），但模型仍可能写变形名，
+        // 队友工具：条件性追加（队友会话里不下发），但模型仍可能写变形名，
         // 这里必须认得出——不认就等于「下发了却报未知工具」。
-        "dispatch_subagent" => Some(crate::subagent::DISPATCH_TOOL),
-        "wait_subagent" => Some(crate::subagent::WAIT_TOOL),
+        "request_teammate" => Some(crate::subagent::REQUEST_TOOL),
+        "assign_task" => Some(crate::subagent::ASSIGN_TOOL),
+        "wait_teammate" => Some(crate::subagent::WAIT_TOOL),
+        "list_teammates" => Some(crate::subagent::LIST_TOOL),
+        "dismiss_teammate" => Some(crate::subagent::DISMISS_TOOL),
 
         _ => None,
     }
