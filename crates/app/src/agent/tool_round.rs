@@ -47,9 +47,28 @@ pub(super) async fn execute_tool_round(
     // 也是拒绝文案里列出的「可用技能」——两处同源，才不会出现「提示里列了它、调用却说没有」。
     let skill_scope = crate::skills::resolve_scope(&state.db, cwd, Some(session_id));
     let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
+    // 参数 JSON 解析失败的原因（与 `prepared_args` 同下标）。
+    //
+    // **不得静默换成 `{}`**（2026-12 审查 P3）：旧实现 `unwrap_or(json!({}))`，于是工具只会回
+    // 「缺少 path 参数」——模型据此以为自己漏了字段，**原样重发**，永远不知道是 JSON 本身坏了
+    // （流式生成被截断在参数中途是最常见形态）。这也是「错误不得被压成另一种错」。
+    let mut parse_errors: Vec<Option<String>> = Vec::with_capacity(calls.len());
     for call in calls {
-        let args: serde_json::Value =
-            serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::json!({}));
+        let (args, parse_error) =
+            match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+                Ok(v) => (v, None),
+                Err(e) => {
+                    let head: String = call.function.arguments.chars().take(200).collect();
+                    (
+                        serde_json::json!({}),
+                        Some(format!(
+                            "工具参数不是合法 JSON（{e}）。收到的原始参数前 200 字符：`{head}`。\
+                             请重新给出完整、闭合的 JSON 参数；参数很长时先精简或拆成多次调用。"
+                        )),
+                    )
+                }
+            };
+        parse_errors.push(parse_error);
         // 规范名只算一次：`view`（展示器键）与 `presentation`（卡片形态）都从它出发。
         // 各算一次就会在容错规则变化时出现「展示器键是新的、卡片还是旧的」。
         let canonical = canonical_tool_name(&call.function.name);
@@ -132,6 +151,16 @@ pub(super) async fn execute_tool_round(
             break;
         }
         let tool_name = call.function.name.clone();
+        // 参数 JSON 坏了：直接回结果，不交给 hook、也不执行（理由见上面 `parse_errors`）。
+        if let Some(reason) = &parse_errors[i] {
+            tracing::warn!(
+                run = %sink.run_id(),
+                tool = %tool_name,
+                "工具参数 JSON 解析失败，未执行"
+            );
+            results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
+            continue;
+        }
         let mut args = prepared_args[i].clone();
         // 规范名只算一次：下面的「是不是提问工具」「是不是写类文件工具」都判它。
         // 各算一次会在容错规则变化时出现「一处认出来、另一处没认出来」。

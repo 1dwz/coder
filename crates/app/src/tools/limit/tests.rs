@@ -385,6 +385,40 @@ fn 两种体积口径对同一正文判决不同() {
     }
 }
 
+/// `fit_result`：行数**恰好等于**上限但那就是全文时，不得谎称「上文只是开头」、也不该落盘。
+///
+/// 为何必须有（2026-12 审查 P3）：`fit` 的 fast-path 把「行数 == 上限」判为 `truncated`（这一条
+/// 本身是对的），但 `fit_result` 随即无条件落盘 + 写「上文只是开头，完整内容未丢弃」。
+/// 而那种情形下一行也没丢（`next_hint` 为 `None`），模型会据此再发一次 `read_file` 白跑一轮，
+/// 临时目录还多留一份完整副本。触发很常见：`get_task_output {max_lines: 2000}` 恰好拿到 2000 行。
+///
+/// 反向对照：把 `fit_result` 里那段「恰好触顶」分支删掉 → 本条红（会落盘且文案说「开头」）。
+#[test]
+fn fit_result_恰好触顶时不得谎称只是开头() {
+    // 正好 MAX_RESULT_LINES 行、每行很短：字节预算宽裕，没有下一段可续。
+    let body = (0..MAX_RESULT_LINES)
+        .map(|i| format!("l{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(body.len() < MAX_RESULT_BYTES, "前提：字节预算宽裕");
+
+    let f = fit_result(&body, "probe", Some("start_line"), Wire::Read);
+    assert!(
+        f.stored.is_none(),
+        "全文都在时不得落盘（白多一份副本，还会让模型以为要回读）"
+    );
+    assert!(
+        !f.text.contains("上文只是开头"),
+        "一行也没丢，不得说成只给了开头: {}…",
+        &f.text[..f.text.len().min(120)]
+    );
+    assert!(
+        f.text.contains("这就是全部"),
+        "必须如实说清这就是全部: {}…",
+        &f.text[..f.text.len().min(120)]
+    );
+}
+
 /// 外层 JSON 已占的字节要扣掉：预算是「整个结果」的，不是「只有 output 字段」的。
 ///
 /// 反向对照：把 `Wire::JsonValue { prefix }` 里的 `saturating_sub(prefix)` 去掉，

@@ -488,25 +488,55 @@ fn 工具结果上限_超限摘要并落盘() {
     let _ = std::fs::remove_file(p);
 }
 
+/// 工具参数 JSON 解析失败必须**如实报出来**，不得静默换成 `{}`。
+///
+/// 为何必须有（2026-12 审查 P3）：旧实现 `unwrap_or(json!({}))`，于是工具只会回
+/// 「缺少 path 参数」——模型据此以为自己漏了字段并**原样重发**，永远不知道是 JSON 本身坏了
+/// （流式生成被截断在参数中途是最常见形态）。`7x24服务器标准` 的「错误不得被压成另一种错」
+/// 正是这一条。
+///
+/// 为何是结构断言：`execute_tool_round` 要完整 `SharedState` + `RunSink` + hook 集合，
+/// 而这里守的只是「解析失败分支存在且不是 `{}`」一个事实，行为用例的夹具成本远超收益。
+///
+/// 反向对照：把 `unwrap_or(serde_json::json!({}))` 加回去 → 本条红。
+#[test]
+fn 工具参数解析失败必须如实报出来() {
+    let src = include_str!("../tool_round.rs");
+    assert!(
+        !src.contains("unwrap_or(serde_json::json!({}))"),
+        "解析失败被压成空对象 —— 工具只会回「缺少 xxx 参数」，模型会原样重发"
+    );
+    assert!(
+        src.contains("工具参数不是合法 JSON"),
+        "必须把「JSON 坏了」与「字段漏了」分开说"
+    );
+}
+
 /// 自截断的读取类工具在 agent 层**放行**：它们已按语义裁过并自带续读参数。
 ///
-/// 反向对照：把 `truncates_itself` 里的 `"read_file"` 删掉 → 本用例红。
+/// 为何 `edit_file` **不在**这份名单里（2026-12 审查 P1）：它的失败报告把正文放在 `error` 里
+/// （`ExecuteResponse::err`），旧实现在此放行的理由是「diff 预览按行裁剪」——那句话只对
+/// `output` 成立，于是一条「几百 KB 的 `old_string` 没命中」能整段铺进上下文。
+/// 现在它走统一预算（两个字段都裁，超预算落盘续读）。
+///
+/// 反向对照：把 `truncates_itself` 里的 `"read_file"` 删掉 → 本用例红；
+/// 把 `"edit_file"` 加回 `self_truncating` → 下面的负向断言红。
 #[test]
 fn 工具结果上限_读取类工具放行() {
     // 用中文构造：read_file 的正文（行号+正文）本来就长度大，但已自带 start_line 续读。
     let body = "中".repeat(MAX_TOOL_RESULT_BYTES / 3 + 1000);
-    for tool in [
-        "read_file",
-        "search_code",
-        "list_dir",
-        "edit_file",
-        "Read_File",
-    ] {
+    for tool in ["read_file", "search_code", "list_dir", "Read_File"] {
         let (out, stored) = cap_tool_result_text(body.clone(), tool);
         assert_eq!(out, body, "{tool} 已被入口裁过，agent 层不得再切一刀");
         assert!(stored.is_none(), "{tool} 不在这里落盘");
     }
-    // 反向对照：同样内容换了工具名就要被裁
+    // 反向对照 ①：`edit_file` 必须被裁（它的错误正文以前绕过预算）
+    let (edited, _) = cap_tool_result_text(body.clone(), "edit_file");
+    assert!(
+        edited.len() < body.len(),
+        "edit_file 不得再享自截断豁免（它的失败正文可能整段进上下文）"
+    );
+    // 反向对照 ②：同样内容换了工具名就要被裁
     let (capped, _) = cap_tool_result_text(body.clone(), "mcp__x__y");
     assert!(capped.len() < body.len(), "非读取类工具仍必须裁");
 }

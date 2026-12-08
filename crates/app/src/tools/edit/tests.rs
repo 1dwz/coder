@@ -279,6 +279,47 @@ fn similar_给出最相似行() {
     let _ = similar(base, "");
 }
 
+/// 未命中时的错误报告**不得把模型给的整段片段原样回显**。
+///
+/// 为何必须有（2026-12 审查 P1）：`old_string` 常常是从文件里拄来的，可能几十到几百 KB。
+/// 旧实现把它整段写进失败行（`shown` 只转义、不裁剪），而 `edit_file` 当时还在
+/// `limit::self_truncating` 白名单里，于是这段原文**绕过统一预算**直揞上下文。
+/// `similar()` 回显的「最相似那一行」同理（一条 min.js / 单行 JSON 可达数百 KB）。
+///
+/// 反向对照：把 `shown` 改回「只转义不裁剪」→ 本条红（报告长度 ≥ 片段长度）。
+#[tokio::test]
+async fn 未命中报告不得回显整段片段() {
+    let d = std::env::temp_dir().join(format!("coder-edit-huge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    // 文件里有一条极长的单行（模拟 min.js）：`similar()` 会把它当成「最相似行」回显。
+    let long_line = "x".repeat(120_000);
+    std::fs::write(d.join("m.js"), format!("{long_line}\nlet a = 1;\n")).unwrap();
+    // 模型给了一段同样巨大、但未命中的片段
+    let huge_old = "y".repeat(80_000);
+
+    let r = run(
+        &d,
+        &json!({"path": "m.js", "old_string": huge_old, "new_string": "z"}),
+    )
+    .await;
+    assert!(!r.ok, "不可匹配的 oldText 必须失败");
+    let e = r.error.unwrap();
+    assert!(
+        e.contains("未找到"),
+        "仍要说清是未命中: {}",
+        &e[..e.len().min(200)]
+    );
+    assert!(
+        e.len() < 1000,
+        "失败报告必须被裁剪，实际 {} 字节（会把整段原文铺进上下文）",
+        e.len()
+    );
+    assert!(e.contains("已截断"), "被截掉的部分要如实报出来: {e}");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// 匹配失败时的错误报告必须含「最相似行」提示与行内容，便于模型重新读取后修正。
 #[tokio::test]
 async fn 匹配失败报告含相似行线索() {
@@ -303,8 +344,7 @@ async fn 匹配失败报告含相似行线索() {
         e.contains("最相似第") && e.contains("fn main() {"),
         "应给出最相似行内容作为线索: {e}"
     );
-    assert!(e.contains("read_file"), "应提示重新读取原文: {e}");
-    // 文件未被改动
+    assert!(e.contains("read_file"), "应提示重新读取原文: {e}"); // 文件未被改动
     assert_eq!(
         std::fs::read_to_string(d.join("h.txt")).unwrap(),
         "fn main() {\n    println!(\"hello\");\n}\n"

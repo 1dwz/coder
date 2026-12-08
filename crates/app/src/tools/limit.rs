@@ -297,12 +297,16 @@ pub fn tail_bytes(s: &str, max_bytes: usize) -> String {
 /// | `read_file` | `fs::MAX_READ_BYTES` = 256 KiB | **5 倍，有意例外**（自带续读，理由见那里的文档） |
 /// | `search_code` | 48 KiB（`MAX_RESULT_BYTES` 量级） | 小于统一预算 |
 /// | `list_dir` | 500 项 | 远小于 |
-/// | `edit_file` | diff 预览按行裁剪 | 远小于 |
+///
+/// `edit_file` **已从本名单删除**（2026-12 审查 P1）：它以前在这里，理由是「diff 预览按行裁剪」，
+/// 而那只对 `output` 成立——失败报告把正文放在 `error` 里（`ExecuteResponse::err`），于是
+/// 一条「200 KB 的 `old_string` 没命中」能把整段原文铺进上下文。现在它走统一预算（两个字段
+/// 都裁）与落盘续读；碎片本身的裁剪在 `edit::shown`。
 ///
 /// 往这张表里加名字**必须**同时说明它自己的上限在哪——否则就是往上下文里开一个
 /// 无人把守的口子（旧实现在这里只有一个 512 KiB 的兜底，而它本身已经越线）。
 pub fn self_truncating(tool: &str) -> bool {
-    matches!(tool, "read_file" | "search_code" | "list_dir" | "edit_file")
+    matches!(tool, "read_file" | "search_code" | "list_dir")
 }
 
 /// 一条工具结果**装不下的那部分往哪去**。
@@ -364,6 +368,21 @@ pub fn fit_result(text: &str, tool: &str, next_param: Option<&str>, wire: Wire) 
     if !f.truncated {
         return ResultFit {
             text: f.lines,
+            stored: None,
+        };
+    }
+    // **触顶但恰好就是全文**：行数正好等于上限、没有下一段可续、也没有被字节截短的行。
+    // 这种情形一个字节也没丢，落盘与「上文只是开头」都是假事实：模型会据此再发一次
+    // `read_file` 白跑一轮，临时目录还多留一份完整副本（2026-12 审查 P3）。
+    if f.next_hint.is_none() && !f.line_clipped && f.shown_lines == f.total_lines {
+        let mut out = f.lines;
+        out.push_str(&format!(
+            "\n\n（共 {} 行 / {}，正好触到单次 {MAX_RESULT_LINES} 行上限，**这就是全部内容**）",
+            f.total_lines,
+            fmt_size(f.total_bytes)
+        ));
+        return ResultFit {
+            text: out,
             stored: None,
         };
     }

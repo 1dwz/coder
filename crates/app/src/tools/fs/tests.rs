@@ -186,6 +186,50 @@ async fn read_image_with_vision_returns_data() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 超大图片必须在**读盘之前**被拒绝。
+///
+/// 为何必须有（2026-12 审查 P2）：工具层别的生产者都有上限（文本 256 KiB、写入 2 MiB、
+/// 命令 8 MiB），只有图片这一路裸奔——旧实现 `std::fs::read` 全量读盘再 base64 编码
+/// （≈ 2.3× 文件大小），且同一份 base64 会落进 `messages.images` 并进下一次请求。
+/// 一张 40 MB 的 BMP 就是 ≈93 MB 瞬时内存。
+///
+/// 如何证明「没读盘」：用**稀疏文件**造一个超限体积、内容全零的文件。若实现仍先读盘，
+/// 它会把 8 MiB+ 全读进来（用例仍能跑，但批量跑时会明显变慢）；真正的判据是错误文案
+/// 与「带 images 数据为空」，两者一齐红灯就说明它走到了读盘之后。
+///
+/// 反向对照：把 `MAX_IMAGE_BYTES` 判据删掉 → 本用例红（改成 ok + 携带图片）。
+#[tokio::test]
+async fn read_image_oversize_rejected_before_read() {
+    let dir = std::env::temp_dir().join(format!("coder-tools-fs-img-big-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("huge.bmp");
+    let f = std::fs::File::create(&p).unwrap();
+    f.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+    drop(f);
+
+    let ctx = ToolContext::new(&dir, true);
+    let r = read_file(&ctx, &json!({"path": "huge.bmp"})).await;
+    assert!(!r.ok, "超限图片必须拒绝: {:?}", r.output);
+    let e = r.error.as_deref().unwrap_or("");
+    assert!(e.contains("图片过大"), "应明确说清是体积问题: {e}");
+    assert!(
+        e.contains(&MAX_IMAGE_BYTES.to_string()),
+        "必须给出上限值，模型才知道要缩到多少: {e}"
+    );
+    assert!(r.images.is_empty(), "拒绝时不得携带图片数据");
+
+    // vision=false 且文件超大：必须先报「不支持图片」——说明能力判定也在读盘前
+    let r2 = read_file(&ToolContext::new(&dir, false), &json!({"path": "huge.bmp"})).await;
+    assert!(!r2.ok);
+    assert!(
+        r2.error.as_deref().unwrap_or("").contains("不支持图片"),
+        "能力判定必须早于体积/读盘: {:?}",
+        r2.error
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 回归护栏：超大文件读取必须截断并明确说明——无上限时一次 read_file 会把整个
 /// `read_file` 的上限是统一预算的**有意例外**，幅度必须被钉住。
 ///

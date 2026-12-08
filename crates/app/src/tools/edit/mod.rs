@@ -236,10 +236,25 @@ fn count(h: &str, n: &str) -> Vec<usize> {
 fn line(s: &str, p: usize) -> usize {
     s[..p.min(s.len())].bytes().filter(|&b| b == b'\n').count() + 1
 }
+/// 工具结果里**预览**一段文本：转义 + 截断。
+///
+/// 为什么要截断（2026-12 审查 P1）：`edit_file` 的失败报告会把模型给的整段 `old_string`
+/// 原样回显（「未找到 `…`」），而它可能就是从文件里拄来的 200 KB 片段；`similar()` 回显的
+/// 「最相似那一行」同样可能是一条 min.js / 单行 JSON 的全部。预览的用途只是让模型认出
+/// 「我拄的是哪一段」，前 160 字符够用；被截掉的长度如实报出来，不让它以为原文就这么短。
 fn shown(s: &str) -> String {
-    s.replace('\n', "\\n")
+    const PREVIEW_CHARS: usize = 160;
+    let total = s.chars().count();
+    let head: String = s.chars().take(PREVIEW_CHARS).collect();
+    let escaped = head
+        .replace('\n', "\\n")
         .replace('\r', "\\r")
-        .replace('\t', "\\t")
+        .replace('\t', "\\t");
+    if total > PREVIEW_CHARS {
+        format!("{escaped}…（共 {total} 字符，已截断）")
+    } else {
+        escaped
+    }
 }
 
 /// 检测原文的行尾风格：返回 (主导行尾, 是否混合, 逐行行尾序列)。

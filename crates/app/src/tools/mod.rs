@@ -459,37 +459,42 @@ pub(crate) fn results_to_json(
     //    按语义定的——`run_command` 刻意保「头 1000 + 尾 1000」，因为报错与最终结论在尾部；
     //    这一层只会保头，二次裁会把尾部那半段**正好切掉**（实测：`FINAL_ERROR_MARKER` 消失）。
     let self_bounded = tool_spilled || limit::self_truncating(tool);
-    if !self_bounded {
-        if let Some(out) = obj
-            .get("output")
-            .and_then(|o| o.as_str())
-            .map(str::to_string)
-        {
-            // 外层 JSON 已占的字节要先扣掉：裁剪是把摘要**塞回这个外层**的，
-            // 不扣就是在预算之外再加一项（`Wire` 文档里有完整理由）。
-            //
-            // `stored` 此时已在 `obj` 里（且排在 `output` 后面）：整个序列化减去 output 那一段，
-            // 剩下的就是「外层 + 其它字段」的准确字节数。
-            let without_output = serde_json::to_string(&*obj)
-                .map(|s| s.len().saturating_sub(limit::wire_bytes(&out)))
-                .unwrap_or(0);
-            let f = limit::fit_result(
-                &out,
-                tool,
-                Some("start_line"),
-                limit::Wire::JsonValue {
-                    prefix: without_output,
-                },
-            );
-            // 条件必须包含 `f.stored.is_some()`：落盘成功但摘要文本恰好等于原文（例如原文
-            // 只有一行且被行数预算判超）时，字段里那个路径是模型回读全文的**唯一**依据。
-            if f.stored.is_some() || f.text != out {
-                if let Some(p) = &f.stored {
-                    obj.insert("stored".into(), p.clone().into());
-                }
-                obj.insert("output".into(), f.text.into());
-            }
+    // **一个字段一个字段地裁**（`output` 与 `error` 都要裁）。
+    //
+    // 旧实现只看 `output`（2026-12 审查 P1）：而 `ExecuteResponse::err` 把正文放进 `error`，
+    // 于是 `edit_file` 一条「`old_string` 200 KB 没命中」的失败能把整段原文铺进上下文，
+    // 而它在 `self_truncating` 白名单里被放行的理由是「diff 预览按行裁剪」——那句话
+    // 只对 `output` 成立。现在统一预算对两个字段一视同仁；条目落盘后模型可回读全文。
+    let fit_field = |obj: &mut serde_json::Map<String, serde_json::Value>, field: &str| {
+        let Some(raw) = obj.get(field).and_then(|o| o.as_str()).map(str::to_string) else {
+            return;
+        };
+        if raw.is_empty() {
+            return;
         }
+        // 外层 JSON 已占的字节要先扣掉：裁剪是把摘要**塞回这个外层**的，
+        // 不扣就是在预算之外再加一项（`Wire` 文档里有完整理由）。
+        let without = serde_json::to_string(&*obj)
+            .map(|s| s.len().saturating_sub(limit::wire_bytes(&raw)))
+            .unwrap_or(0);
+        let f = limit::fit_result(
+            &raw,
+            tool,
+            Some("start_line"),
+            limit::Wire::JsonValue { prefix: without },
+        );
+        // 条件必须包含 `f.stored.is_some()`：落盘成功但摘要文本恰好等于原文（例如原文
+        // 只有一行且被行数预算判超）时，字段里那个路径是模型回读全文的**唯一**依据。
+        if f.stored.is_some() || f.text != raw {
+            if let Some(p) = &f.stored {
+                obj.insert("stored".into(), p.clone().into());
+            }
+            obj.insert(field.to_string(), f.text.into());
+        }
+    };
+    if !self_bounded {
+        fit_field(obj, "output");
+        fit_field(obj, "error");
     }
     v
 }

@@ -132,10 +132,22 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ExecuteResponse {
         .map(|n| (n as u8).clamp(SEV_ERROR, SEV_HINT))
         .unwrap_or(SEV_WARNING);
     let target = resolve(ctx.cwd(), raw);
-    let (files, skipped) = match collect(&target, max_files) {
-        Ok(x) => x,
-        Err(e) => return ExecuteResponse::err(e),
-    };
+    // **目录遍历要进线程池**（2026-12 审查 P2）：`collect` 内的 `walk` 是同步 `std::fs::read_dir`
+    // 递归（上限 2000 项、深 2），在网络盘上可达数秒；它原本直接占着 Tokio worker 线程。
+    // `read_file` 的行范围、`list_dir` 的逐项元数据同一个问题，三处一并修正。
+    let target2 = target.clone();
+    let (files, skipped) =
+        match tokio::task::spawn_blocking(move || collect(&target2, max_files)).await {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) => return ExecuteResponse::err(e),
+            // `JoinError` 单独报：压成「路径不存在」会让模型去查一个根本没问题的目录。
+            Err(e) => {
+                return ExecuteResponse::err(format!(
+                    "收集脚本时后台任务失败: {e}（路径: {}）",
+                    target.display()
+                ))
+            }
+        };
     if files.is_empty() {
         return ExecuteResponse::err(format!(
             "没有找到 AHK 脚本：{}（认的扩展名：{}）",

@@ -478,3 +478,37 @@ fn compose_空输出必须明说已成功执行() {
         "空输出必须说明命令已成功执行（否则模型无法与「失败且未捕获」区分）: {out:?}"
     );
 }
+
+/// 空输出时的结论**必须按实际结局分档**，不得无条件说「成功」。
+///
+/// 为何必须有（2026-12 审查 P2）：旧实现无条件写「命令已执行成功」，而尾部又追加
+/// `Exit code: 1` / 「命令超时」——同一段文本里两句话自相矛盾。触发极常见：
+/// `git diff --quiet`（无差异即退出码 1 且零输出）、`Select-String -Quiet`、
+/// `x && echo ok` 这类「退出码即答案」的命令全是这种形态。
+///
+/// 反向对照：把 `compose` 里那句改回无条件「已执行成功」→ 本用例两条断言都红。
+#[test]
+fn compose_空输出时失败与超时不得说成成功() {
+    let sh = ShellInfo {
+        name: "pwsh".into(),
+        program: std::path::PathBuf::from("pwsh"),
+        flag: "-Command",
+        is_powershell: true,
+    };
+    let failed = compose(&sh, b"", b"", Some(1), false, 60, false).0;
+    assert!(
+        !failed.contains("成功"),
+        "非零退出码不得说成已成功执行: {failed:?}"
+    );
+    assert!(
+        failed.contains("退出码 1"),
+        "必须把真实退出码写进结论: {failed:?}"
+    );
+
+    let timed_out = compose(&sh, b"", b"", None, true, 60, false).0;
+    assert!(
+        !timed_out.contains("成功"),
+        "超时不得说成已成功执行: {timed_out:?}"
+    );
+    assert!(timed_out.contains("超时"), "{timed_out:?}");
+}

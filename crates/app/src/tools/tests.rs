@@ -485,6 +485,39 @@ async fn wait_task_可被取消立即打断() {
 /// `tools::limit::tests::两种体积口径对同一正文判决不同` 按行为断言（已实测：换掉体积
 /// 函数即红）。
 ///
+/// 统一裁剪必须**同时覆盖 `error` 字段**。
+///
+/// 为何必须有（2026-12 审查 P1）：`ExecuteResponse::err` 把正文放进 `error`，旧实现只裁 `output`，
+/// 于是 `edit_file` 一条「几百 KB 的 `old_string` 没命中」能整段铺进上下文——而它当时还在
+/// `limit::self_truncating` 白名单里（理由是「diff 预览按行裁剪」，那句话只对 `output` 成立）。
+///
+/// 反向对照：把 `fit_field` 的 `error` 那一行删掉 → 本条红（`error` 原文长度不变且无 stored）。
+#[test]
+fn 超预算的错误文本也会被裁剪并落盘() {
+    let body = (0..crate::tools::limit::MAX_RESULT_LINES)
+        .map(|_| "e".repeat(120))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(body.len() > crate::tools::limit::MAX_RESULT_BYTES);
+    let resp = crate::contracts::ExecuteResponse::err(body.clone());
+    let r = results_to_json(resp, "edit_file");
+
+    let err = r["error"].as_str().unwrap_or_default();
+    assert!(
+        err.len() < body.len(),
+        "错误文本没被裁剪（{} ≥ {}）——它会整段铺进上下文",
+        err.len(),
+        body.len()
+    );
+    let stored = r["stored"].as_str().unwrap_or_default();
+    assert!(!stored.is_empty(), "裁剪后必须给出回读全文的路径");
+    assert_eq!(
+        std::fs::read_to_string(stored).ok().as_deref(),
+        Some(body.as_str()),
+        "落盘的必须是完整原文"
+    );
+}
+
 /// 这里只钉两件事：**统一裁剪真的接在这个入口上**（构造一条超预算结果，必须落盘），
 /// 以及落盘的是完整原文。
 #[test]

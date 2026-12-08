@@ -445,9 +445,21 @@ fn compose(
     //
     // 两者都空时必须**明说「跑了但没输出」**（2026-11-24，对账 SWE-agent 的 ACI 原则）：
     // 一句 `(无输出)` 只陈述了「空」，而空与「命令没执行 / 失败且未捕获」在模型眼里
-    // 同形——它会去重跑一次或换命令。显式带上成功语义，模型才不必怀疑。
+    // 同形——它会去重跑一次或换命令。
+    //
+    // **但这句结论必须按实际结局分档**（2026-12 审查 P2）：旧实现无条件写「已执行成功」，
+    // 而紧随其后的尾部还可能追加「Exit code: 1」甚至「命令超时」——同一段文本里两句话
+    // 自相矛盾。触发极常见：`git diff --quiet`（无差异即 exit 1 且零输出）、
+    // `Select-String -Quiet`、`x && echo ok` 这类「退出码即答案」的命令全是这种形态。
     let raw = if out.trim().is_empty() && err.trim().is_empty() {
-        "(命令已执行成功，没有产生任何输出)".to_string()
+        if timed_out {
+            "(命令超时且没有产生任何输出)".to_string()
+        } else {
+            match exit {
+                Some(0) | None => "(命令已执行成功，没有产生任何输出)".to_string(),
+                Some(c) => format!("(命令已执行但失败（退出码 {c}），没有产生任何输出)"),
+            }
+        }
     } else if out.trim().is_empty() {
         format!("--- stderr ---\n{err}")
     } else if err.trim().is_empty() {

@@ -191,10 +191,52 @@ fn image_mime_by_magic(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// `read_file` 读图片的体积上限：8 MiB。
+///
+/// 数值与用户上传侧的 `routes::chat::MAX_CHAT_IMAGE_BYTES` 同口径（那边是 8 MiB）；
+/// 两处若分叉就是一类悄悄放行的口子，改一处必须对一眼另一处。
+///
+/// 为何必须有（2026-12 审查 P2）：工具层别的生产者都有上限（文本 256 KiB、写入 2 MiB、
+/// 命令 8 MiB），只有图片这一路裸奔——`std::fs::read` 全量读盘再 base64 编码 ≈ 2.3× 文件
+/// 大小进内存，同一份 base64 还会落进 `messages.images`（`prune_tool_images` 只按**条数**
+/// 收敛，不看体积），并作为多模态输入进下一次请求。一张 40 MB 的 BMP 就是 ≈93 MB 瞬时占用。
+pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// read_file 的图片读取路径：魔数优先、扩展名兜底判定为图片后：
 /// - 模型支持图片（vision=true）→ 返回说明文本 + 图片数据（base64，供上层作为图片投喂模型）；
 /// - 模型不支持图片（vision=false）→ 返回明确错误，提示当前模型不支持图片输入。
 pub fn read_image_file(full: &Path, vision: bool) -> ExecuteResponse {
+    // **体积与能力判定都必须在读盘之前**（2026-12 审查 P2）：旧实现先 `std::fs::read` 全量
+    // 读入并 base64 编码，再判 `!vision`——不支持图片的模型读一张 40 MB 的图，会先把 ≈93 MB
+    // 搬进内存再告诉用户「我看不了图」。
+    let size = match std::fs::metadata(full) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            return ExecuteResponse::err(format!(
+                "读取图片失败: {}（{e}）。若是「拒绝访问」请确认它不是目录、且当前账户可读。",
+                full.display()
+            ))
+        }
+    };
+    if !vision {
+        // 这里只能用扩展名推 mime（魔数还没读，也不应该为了报一句错去读）：
+        // 文案的重点是「当前模型不支持」，路径与字节数已经足够定位。
+        let mime = image_mime_by_ext(full).unwrap_or("application/octet-stream");
+        return ExecuteResponse::err(format!(
+            "当前模型不支持图片输入，无法读取图片文件: {}（{}，{} 字节）。\
+             请改用支持图片输入的模型，或提供文本形式的描述。",
+            full.display(),
+            mime,
+            size
+        ));
+    }
+    if size > MAX_IMAGE_BYTES {
+        return ExecuteResponse::err(format!(
+            "图片过大（{size} 字节，上限 {MAX_IMAGE_BYTES} 字节）：{}。\
+             请先缩小或裁剪后再读；如果只需要其中的文字，改用 OCR/识别命令并把**文本结果**读回来。",
+            full.display()
+        ));
+    }
     let bytes = match std::fs::read(full) {
         Ok(b) => b,
         // 必须带路径：裸 IO 错误在 Windows 上常只有 `拒绝访问 (os error 5)` /
@@ -210,15 +252,6 @@ pub fn read_image_file(full: &Path, vision: bool) -> ExecuteResponse {
     let mime = image_mime_by_magic(&bytes)
         .or_else(|| image_mime_by_ext(full))
         .unwrap_or("application/octet-stream");
-    if !vision {
-        return ExecuteResponse::err(format!(
-            "当前模型不支持图片输入，无法读取图片文件: {}（{}，{} 字节）。\
-             请改用支持图片输入的模型，或提供文本形式的描述。",
-            full.display(),
-            mime,
-            bytes.len()
-        ));
-    }
     use base64::Engine as _;
     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let mut resp = ExecuteResponse::ok(format!(
@@ -328,13 +361,30 @@ pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteRe
         return read_image_file(&full, ctx.vision);
     }
     // 请求了行范围 → 走行范围读取（内存/扫描都有界，不附 256KB 全文截断说明）。
+    //
+    // **同步 IO 必须进线程池**（2026-12 审查 P2）：`read_line_range` 走
+    // `encoding::read_text_file_lines`——同步顺序扫描，上限 `LINE_SCAN_LIMIT_BYTES`(16 MiB)。
+    // 网络盘 / 休眠磁盘上可达数秒，而它阻塞的是 Tokio worker 线程：同期同进程的 SSE 推送、
+    // 其余 run 的流式落库一起排队。`routes/files.rs` 把**同一个**函数包在 `spawn_blocking` 里
+    // 并注明了这一点（「网络共享/休眠磁盘可达数秒」），工具层这一路漏了。
     if start_line != 1 || end_raw.is_some() {
-        return read_line_range(
-            &full,
-            path,
-            start_line as usize,
-            end_raw.map(|e| e as usize),
-        );
+        let full2 = full.clone();
+        let path2 = path.to_string();
+        let start = start_line as usize;
+        let end = end_raw.map(|e| e as usize);
+        return match tokio::task::spawn_blocking(move || {
+            read_line_range(&full2, &path2, start, end)
+        })
+        .await
+        {
+            Ok(resp) => resp,
+            // `JoinError` 必须单独报（同 `search.rs` 的口径）：压成「读取失败」会让模型
+            // 去重试一个永远失败的文件，而真正的原因是后台线程 panic 或被取消。
+            Err(e) => ExecuteResponse::err(format!(
+                "读取行范围时后台任务失败: {e}（文件: {}）",
+                full.display()
+            )),
+        };
     }
     match encoding::read_text_file_bounded(&full, MAX_READ_BYTES) {
         Ok(r) => {
@@ -559,13 +609,18 @@ pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse
 async fn entry_line(entry: &tokio::fs::DirEntry) -> serde_json::Value {
     let name = entry.file_name().to_string_lossy().to_string();
     // `symlink_metadata` 不跟随链接；`follow_metadata` 跟随（用于解析链接目标）。
+    //
+    // **用 `tokio::fs` 而不是 `std::fs`**（2026-12 审查 P2）：一次 `list_dir` 最多扫 4000 项，
+    // 每项两次 stat——在网络盘上是 8000 次阻塞调用，而它们原本跑在 Tokio worker 线程上，
+    // 同期同进程的 SSE 推送与其余 run 的落库一起排队。同目录只读的 `entry.metadata()`
+    // 已经是异步版本，只有这两个链接分支漏了。
     let path = entry.path();
-    let is_link = match std::fs::symlink_metadata(&path) {
+    let is_link = match tokio::fs::symlink_metadata(&path).await {
         Ok(m) => m.file_type().is_symlink(),
         Err(_) => false,
     };
     if is_link {
-        let (target, size) = match std::fs::metadata(&path) {
+        let (target, size) = match tokio::fs::metadata(&path).await {
             Ok(m) if m.is_dir() => ("dir", 0),
             Ok(m) => ("file", m.len()),
             Err(_) => ("?", 0), // 悬空链接：目标不存在
