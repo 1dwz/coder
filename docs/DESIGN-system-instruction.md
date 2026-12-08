@@ -346,7 +346,8 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 - `GET /api/prompt?cwd=|session_id=`：主 agent 的 system + 首轮上下文 + `role_source`
   （**恒为字符串**；空串 = 内置身份，否则是生效的那个来源；内置档的标签是
-  `内置 ` + `roles::DEFAULT_NAME`，即 `内置 Default`）。
+  `内置 ` + `roles::DEFAULT_NAME`，即 `内置 Coder`）。响应还带 `sections`：各段字符数，
+  第一段恒为 `base`。
 
 `GET /api/prompt` 与运行**同源**：直接调 `agent::build_system_prompt`，
 不另写装配，避免「预览说一套、实际发一套」。
