@@ -28,12 +28,18 @@ pub fn list(state: &SharedState, parent_session: &str) -> anyhow::Result<Value> 
                 // 结论卡优先（队友常只调 `finish_task` 交付、不写正文），没有才退回正文。
                 child_conclusion(state, &s.id)
                     .or_else(|| {
-                        state
-                            .db
-                            .subagent_summary(&s.id)
-                            .ok()
-                            .flatten()
-                            .map(|t| tail_chars(&t, SUMMARY_MAX_CHARS))
+                        // 读失败不当成「没结论」（`.coder/memory/代码质量基线.md`）：
+                        // 这里只影响展示，所以降级为 `None` 并留一条 warn。
+                        match state.db.subagent_summary(&s.id) {
+                            Ok(t) => t.map(|t| tail_chars(&t, SUMMARY_MAX_CHARS)),
+                            Err(e) => {
+                                tracing::warn!(
+                                    child = %s.id,
+                                    "名册读取队友结论失败，该行将不展示摘要: {e:#}"
+                                );
+                                None
+                            }
+                        }
                     })
                     .map(|t| clip_chars(&t, SUMMARY_MAX_CHARS))
             }
@@ -60,6 +66,65 @@ pub fn list(state: &SharedState, parent_session: &str) -> anyhow::Result<Value> 
             "max_depth": MAX_DEPTH,
         },
     }))
+}
+
+// ---------------------------------------------------------------- 工具侧名册
+
+/// 工具结果里每条 `summary` 的字符上限（`include_summary=false` 时的缺省形态）。
+///
+/// 名册是**盘点**用的，不是读结论用的：一句话够模型判断「这条要不要细看」，
+/// 4000 字符 × 16 个队友会把一次盘点变成一次上下文事故（那是 HTTP 端点与
+/// `include_summary=true` 才该付的代价）。
+pub const LIST_SUMMARY_MAX_CHARS: usize = 120;
+
+/// [`list`] 的**工具侧**形态：载荷与 HTTP 端点逐字节相同，只把 `summary` 折叠成一行短句。
+///
+/// 为什么要两个函数而不是给 `list` 加参数：`GET /api/sessions/:id/subagents` 的载荷是
+/// 前端右栏的契约（`docs/DESIGN-*` 与前端一起读它），给它加一个「默认裁剪」的分支，
+/// 哪天默认值一改就会静默改变线上响应。这里是在**已经算好的结果**上做一处投影，
+/// `list` 本身一个字节都没动。
+///
+/// `full_summary = true` 时与 [`list`] 完全等价（模型明确要看全文时才付这份体积）。
+pub fn list_for_tool(
+    state: &SharedState,
+    parent_session: &str,
+    full_summary: bool,
+) -> anyhow::Result<Value> {
+    let mut v = list(state, parent_session)?;
+    if full_summary {
+        return Ok(v);
+    }
+    if let Some(rows) = v.get_mut("teammates").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut() {
+            let folded = match row.get("summary").and_then(Value::as_str) {
+                Some(t) => clip_chars(&fold_one_line(t), LIST_SUMMARY_MAX_CHARS),
+                None => continue,
+            };
+            row["summary"] = Value::String(folded);
+        }
+    }
+    Ok(v)
+}
+
+/// 折叠成一行：换行 / 制表 / 连续空白压成一个空格。
+///
+/// 名册摘要与过程读数的每一行都走这一份：两处各写一遍时，一边忘了处理 `\r\n`
+/// 就会在界面上显示成两行，而没有任何断言会红。
+pub(super) fn fold_one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    out
 }
 
 // ---------------------------------------------------------------- 文案
@@ -299,7 +364,10 @@ fn tail_chars(s: &str, max: usize) -> String {
 }
 
 /// 截断到 `max` 个字符并补省略标记（UTF-8 边界安全）。
-fn clip_chars(s: &str, max: usize) -> String {
+///
+/// `pub(super)`：`subagent/transcript.rs` 的每一行也走这一份口径——同一份「怎么截」
+/// 在交付文案与过程读数里出现两种写法，用户读到的两处截断就会长得不一样。
+pub(super) fn clip_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     if s.chars().count() > max {
         out.push('…');

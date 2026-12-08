@@ -2010,8 +2010,8 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 | 工具 | 说明 |
 | --- | --- |
-| `read_file` / `write_file` / `list_dir` | 文件读写与目录浏览（相对路径基于会话 cwd，绝对路径直接使用）；`read_file` 可选 `start_line` / `end_line`（1 起、双端包含）只取某几行，**读大文件的中段不需要走 shell**。无行范围时按字节上限（256 KiB）截断并给出续读的 `start_line`：截断点落在行中间时，续读从**那一行**重新开始并声明该行不完整（否则余下半行永久丢失）。**能力边界**：`start_line`/`end_line` 是行号，**切不动超长单行**——一行本身超过 256 KiB 时给出该行开头并标明「已达本次字节上限、后面还有未读出的部分」（列范围不受这个上限约束，见 `search_code`）；不会把「装不下」说成「这一行是空的」 | `edit_file` | 定点编辑（增强编辑引擎）：按上下文替换/插入，失败时报出相似片段位置。**歧义一律拒改**：`old_string` 命中多处而未给 `replace_all` / `occurrence` 时返回失败并报出「出现 N 次」；`replace_all=true` 替换**全部**命中（不是只改第一处）；`occurrence` 从 1 起，**`0` 与负数报错**（不静默读成「要求唯一」） |报成 os error 5 / 267） |
-| `edit_file` | 定点编辑（增强编辑引擎）：按上下文替换/插入，失败时报出相似片段位置 |
+| `read_file` / `write_file` / `list_dir` | 文件读写与目录浏览（相对路径基于会话 cwd，绝对路径直接使用）；`read_file` 可选 `start_line` / `end_line`（1 起、双端包含）只取某几行，**读大文件的中段不需要走 shell**。无行范围时按字节上限（256 KiB）截断并给出续读的 `start_line`：截断点落在行中间时，续读从**那一行**重新开始并声明该行不完整（否则余下半行永久丢失）。**能力边界**：`start_line`/`end_line` 是行号，**切不动超长单行**——一行本身超过 256 KiB 时给出该行开头并标明「已达本次字节上限、后面还有未读出的部分」（列范围不受这个上限约束，见 `search_code`）；不会把「装不下」说成「这一行是空的」 |
+| `edit_file` | 定点编辑（增强编辑引擎）：按上下文替换/插入，失败时报出相似片段位置。**歧义一律拒改**：`old_string` 命中多处而未给 `replace_all` / `occurrence` 时返回失败并报出「出现 N 次」；`replace_all=true` 替换**全部**命中（不是只改第一处）；`occurrence` 从 1 起，**`0` 与负数报错**（不静默读成「要求唯一」） |
 | `search_code` | 按内容搜索工作目录（**字面子串**，非正则）：`文件:行号: 内容`；`patterns` 可给多个子串取**或**（取代 `a|b` 正则写法），`context` 可附带命中行前后各 N 行（0-20；**负数报错**，不静默当 0——那会把「要上下文」反转成「不要」）；自动跳过 .git / target / node_modules 等噪声目录与二进制文件；结果默认 100 条、最多扫描 4000 个文件 |
 | `ahk_diagnostics` | **AutoHotkey v2 静态诊断**（内置语言服务，不需要真的执行脚本）：返回 `行:列 严重级 消息`——语法错误、未赋值变量、参数个数不符、缺失的 `#Include`。`path` **必填**（`.ahk` / `.ah2` / `.ahk2` 文件或目录；目录扫两层、缺省诊断 20 个、最多 50 个）；`min_severity` 缺省 2（只报错误与警告，hint 默认隐藏并报出隐藏条数）。**写完 `.ahk` 之后宿主已经自动跑过一次**并把结果接在写入结果后面，故通常无需手动调用。需要 Node ≥ 18（`CODER_NODE` 见 §8）；「超时未判定」与「无诊断」是两种结论，不会混作一谈。设计取舍见 `DESIGN-ahk-lsp.md` |
 | `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止、stdin 支持、输出头尾截断 + 全量落盘、**剥除 ANSI 颜色转义**（命令输出里的控制序列不会进结果、不会落库）、可选 **`description`**（一句话说明，显示在命令卡折叠态替代命令原文；完整命令点开仍逐字可见）。`run_background` 同样支持 `description` |
@@ -2024,6 +2024,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 | `get_goal` / `create_goal` / `update_goal` | 持久目标的读写（见 §2.15）：`get_goal` 只读；`create_goal` 只在用户/系统**显式要求**时新建，已有未完成目标时失败；`update_goal` 只能标记 `complete` / `blocked` / `paused`（`paused` 必须来自用户明确要求），恢复与预算状态由用户或宿主控制。三个工具在 `goal_enabled` 关闭时**完全不下发** |
 | `request_teammate` / `assign_task` / `wait_teammate` / `list_teammates` / `dismiss_teammate` | **队友**（取舍见 `docs/DESIGN-subagent.md`）：`request_teammate(role?, task?)` 申请一个常驻队友并自动分配 `coder-0001` 这样的短名字；`assign_task(teammate, task)` 给已有队友派活或续接同一个子会话（它看得到自己的历史，看不到本对话）；`wait_teammate` 有界等待最新一轮（缺省 120s、上限 900s——超时返回 `running:true` 的**进展读数**，不是失败）；`list_teammates` 给名册与上限；`dismiss_teammate` 删除队友与全部历史（运行中要 `force`）。结论每轮只交付一次：本任务里等到，或者跑完自动回注一条「队友交付」消息。上限：并发 8、名册 16、不能再带队、任务正文 ≤ 8000 字节。队友**看不到本对话、也看不到别的队友**，且**不能向你提问**。它跑在自己的会话里，进度与结论在右栏「队友」块（可停止、可删除、可点开看完整过程）；那个会话不进侧栏 |
+| `get_teammate_transcript` | 只读地看队友**做过什么**（与上面「收结论」不同）：`teammate` 必填（名字或子会话 id），`run_id` 可指定某一轮（缺省最新），`max_lines` 限长。回执给渲染好的逐行过程（它收到的指令、它调过的工具与各自结果、它写过的正文）连同 `lines`（本次给出的行数）与 `truncated`（被限长时为真）。不改任何状态，也不占交付认领，所以随时可以重看 |
 
 以上即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
 `use_command` / `mcp_reconnect` / `todo_write` / `finish_task` 是**条件性内置工具**，
@@ -2031,7 +2032,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 其中 `todo_write` / `finish_task` 是**协议工具**。目标工具同样条件性追加，
 判据是 `goal::enabled`（`tool_assembly::append_goal_defs`）；子代理工具也一样，
 判据是「**本会话不是子代理会话**」（`subagent::can_dispatch`，`append_subagent_defs`）——
-队友不得再带队，所以它自己看不到这五个工具。
+队友不得再带队，所以它自己看不到这六个工具。
 
 ### 6.2 查询 API
 

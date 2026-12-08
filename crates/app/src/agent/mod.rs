@@ -491,10 +491,17 @@ pub(crate) async fn assemble_tool_defs(
     // 子代理工具：判据「本会话不是子代理会话」（子代理不得再派，深度上限 `MAX_DEPTH`）。
     // `session` 为 `None`（无会话上下文：工具清单 / 预览）时按「允许」处理——那份清单回答
     // 「有哪些能力」，与「本轮给不给它」是两件事（与目标工具同一取向）。
-    crate::tool_assembly::append_subagent_defs(
-        &mut defs,
-        session.is_none_or(|s| crate::subagent::can_dispatch(&state.db, s)),
-    );
+    //
+    // 判据**只算一次**：下面两个门用的是同一个值。以前两边各调一次 `can_dispatch`，每次
+    // 都读一行 `sessions`，而且「这两个门说的是同一件事」只能靠两处都写对来维持。
+    let can_dispatch = session.map(|s| crate::subagent::can_dispatch(&state.db, s));
+    crate::tool_assembly::append_subagent_defs(&mut defs, can_dispatch.unwrap_or(true));
+    // 队友会话**不下发**提问工具（判据 = `can_dispatch` 的反面，与上面共用同一个值）。
+    // `session` 为 `None` 时整段跳过：无会话上下文的那份清单回答的是「有哪些能力」，
+    // 不该因为「没有会话」就被当成队友会话而少列一个工具。
+    if let Some(can_dispatch) = can_dispatch {
+        crate::tool_assembly::drop_ask_def_for_subagent(&mut defs, !can_dispatch);
+    }
     // **不做任何裁剪**：`apply_pipeline` 由调用方（[`build_tool_defs`]）执行。
     (defs, skill_names, command_names)
 }

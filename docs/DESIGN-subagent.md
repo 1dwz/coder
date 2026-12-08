@@ -32,22 +32,44 @@
 `run_loop` 每轮从 `load_history` 重建该会话的消息，所以上一轮的任务、工具结果、结论与
 压缩摘要都在。角色绑定在首条消息后锁定，续接不会换身份。
 
-## 2. 五个工具
+## 2. 六个工具
 
 | 工具 | 作用 | 立刻返回什么 |
 |---|---|---|
-| `request_teammate(role?, task?)` | 申请队友；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id}` |
-| `assign_task(teammate, task)` | 给已有队友派活 / 续接 | 同上；忙时 `ok:false, busy:true, run_id` |
-| `wait_teammate(teammate, timeout_secs?)` | 有界等待（默认 120 秒，上限 900 秒） | 终态 → 结论正文；未结束 → `running: true` + 进展读数 |
-| `list_teammates()` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
-| `dismiss_teammate(teammate, force?)` | 删除队友与全部历史；运行中要 `force` | `{deleted:true}` 或 `{busy:true, run_id}` |
+| `request_teammate(role?, task?, name?)` | 申请队友；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id, can_spawn}` |
+| `assign_task(teammate, task)` | 给已有队友派活 / 续接 | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
+| `wait_teammate(teammate, timeout_secs?)` | 有界等待（默认 120 秒，上限 900 秒） | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`；此前已交付过则 `already_delivered:true, delivered:false`（**仍带 `output` 全文**） |
+| `get_teammate_transcript(teammate, run_id?, max_lines?)` | 只读：看队友的**过程**（指令、每次工具调用与结果、正文），不改任何状态 | `{ok, has_result, output, teammate, lines, truncated}` |
+| `list_teammates(include_summary?)` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
+| `dismiss_teammate(teammate, force?)` | 删除队友与全部历史；运行中要 `force` | `{ok, deleted, has_result, output, last_result, teammate}` 或 `{busy:true, run_id}` |
 
-五个工具只在**主会话**下发（`subagent::can_dispatch` + `tool_assembly::append_subagent_defs`）；
+六个工具只在**主会话**下发（`subagent::can_dispatch` + `tool_assembly::append_subagent_defs`）；
 队友会话拿不到它们，执行侧还有 `MAX_DEPTH` 深度闸门。
+
+四条容易误读的契约细节：
+
+- **`teammate.can_spawn` 恒为 `false`，主语是那个队友**：它指的是「这个队友不能再带队」
+  （队友会话在装配阶段就少了这六个定义），**不是**「调用方没有权限」。`request_teammate`
+  本身只可能在能带队的会话里成功，所以顶层不再回这个字段——把 `false` 读成「这次申请被拒」
+  会让调用方去重试一个结构上不可能成功的请求。
+- **过程渲染是逐行文本**：首行 `[队友过程] 名字（会话 id，任务 run，状态 s）`，其后是
+  `▶ 指令` / `→ 工具` / `← 结果` / `💬 正文` 四类行。`lines` 是**本次给出的行数**（与正文行数
+  通常相等），窗口里还有更早的行没给时 `truncated: true`——展示器据此把「没读完」与
+  「没内容」分开说，两个读数不能互相兼职。
+- **名册的 `summary` 在工具侧只给一行（≤120 字符）**，`include_summary=true` 才是全文：
+  名册回答的是「谁在、谁忙」，一次塞满全文会让它吃掉整段上下文。服务端读数端点（§6）
+  仍然逐条给全文——裁剪只发生在工具这一层。
+- **`dismiss_teammate` 的 `output` 里已经写着删前最后一份结论**，`last_result` 是同一份文本的
+  机读副本（配合 `has_result`）。展示器只画一条正文出口（`output`）：两段都铺上去，
+  用户会看到同一份结论两遍。
 
 ## 3. 名字与上限
 
-- 自动名：`<role>-0001`，例如 `coder-0001`、`reviewer-0001`。不开放自定义名字。
+- 自动名：`<role>-0001`，例如 `coder-0001`、`reviewer-0001`。
+- **`name` 是别名，不是身份**：可以带上自己的名字，但只有满足全部约束才被接受——
+  ① 2~24 字符、只用 `[a-z0-9_-]`；② **不能长得像自动名**（`<role>-<四位序号>` 这种形态
+  一律拒）。第二条不是洁癖：旧上下文里的 `coder-0001` 是一个已经指向过某个队友的句柄，
+  允许别人再叫这个名字，就等于让同一个名字同时指两个队友，而两边的历史都不会报错。
 - 序号按**父会话 + 角色**存在 `settings`（`team_seq:<parent>:<role>`），单调递增；
   删除后不复用——旧上下文里的 `coder-0001` 不会突然指向新队友。
 - **并发 8**（`MAX_ACTIVE_TEAMMATES`）：所有子会话里 `pending`/`running` 的 run 总数。
@@ -78,6 +100,11 @@
 `settings`（键 `subagent_delivery:<child_run_id>`）的一次原子 `INSERT OR IGNORE`。
 每一轮 run 都有自己的认领键，所以续接不会吞掉上一轮结论，也不会重复交付。
 
+**`already_delivered` 不等于「这次没有结论」**：认领键约束的是**交付**，不是**重读**。
+所以「此前已交付过」这一档仍然带回完整正文（`has_result:true` / `already_delivered:true` /
+`delivered:false`），模型想再看一遍随时可以。把它做成空壳会让「重读」变成不可能，
+而「重复交付」与「重复阅读」是两件事——前端也因此必须让这一档的展开体与正常交付同形。
+
 写终态的路径有六条，而回注只挂在 `agent::finalize_run` 一处；其余五条会绕开回注。
 所以「终态 + 无交付认领」被当成一份待办清单交给维护轮补齐
 （`Db::undelivered_subagent_runs`，单轮 `HEAL_BATCH` 条）。自愈窗口必须与标记保留窗口
@@ -94,6 +121,9 @@
 （**只有终态才给**，运行中给 `null`——那是过程稿）、`active` 是正在跑的条数。
 `limits` 给 `max_active` / `max_teammates` / `max_depth`。前端只做投影。
 
+端点的 `summary` **不裁剪**：`list_teammates` 工具侧那一行摘要（§2）只作用于工具结果，
+这里仍然逐条给全文——右栏要展示的是完整结论，喂给模型的是索引。
+
 `GET /api/sessions` 也带回队友会话（`parent_session_id` 非空）；侧栏按它过滤顶层项，
 缩进与过滤是**呈现**决定。
 
@@ -103,7 +133,12 @@
 |---|---|
 | 右栏「队友」块 | 名字（可点开子会话）+ 角色 + 状态词 + 相位 + 「停止」/「删除」+ 结论折叠 |
 | 回注消息 | `kind=subagent_result` → `notice` 折叠卡，标签「队友交付」（不是用户气泡） |
-| 工具行 | 五个工具各有展示器（`toolview/presenters/protocol.ts`） |
+| 工具行 | 六个工具各有展示器（`toolview/presenters/protocol.ts`） |
+
+过程卡（`get_teammate_transcript`）的折叠行给「**多少行 + 那个队友什么状态**」，展开体是
+过程正文；被截断时读数里会有「· 已截断」。这三件事都取自载荷（`lines` / `truncated` /
+`teammate.status`），不在前端自己数：`lines` 是本次给了几行，`truncated` 才是「还有没给的」
+——两者互换就会把一份未读完的过程说成完整。
 
 运行中的队友**不展示结论**（即使载荷里带了正文）——把过程稿当结论会让用户以为它做完了。
 删除按钮走 `DELETE /api/sessions/:id`，服务端先取消活跃 run、再级联删除。
@@ -116,6 +151,7 @@
 
 - **没有队友间通信**：它们互相看不到，只能各自向父会话汇报。
 - **不指定 cwd**：队友与父会话在同一个工作区（允许模型指定别的目录等于给它一个越出授权的写入面）。
-- **没有提问通道**：队友的 `ToolContext.ask` 为 `None`，`ask_user_question` 会立刻如实拒绝。
+- **没有提问通道**：队友会话**根本不下发** `ask_user_question`（装配阶段就少了这个定义），
+  而不是「调了会如实拒绝」——后者要模型先写一次必然失败的调用，再从错误里学到这件事。
 - **不做忙时任务队列**：忙时拒绝，由编排者等待或换人。
 - **不做结构化结论再加工**：父会话拿到的是结论卡的纯文本渲染 + 「去哪看全文」。

@@ -33,12 +33,14 @@
 //!
 //! - **并发**：每个父会话同时最多 [`MAX_ACTIVE_TEAMMATES`] 个队友在跑；
 //! - **名册**：每个父会话最多 [`MAX_TEAMMATES`] 个常驻队友（含空闲）；
-//! - **深度**：队友不得再带队（[`MAX_DEPTH`] = 1），且下发侧不给它这五个工具；
+//! - **深度**：队友不得再带队（[`MAX_DEPTH`] = 1），且下发侧不给它这六个工具；
 //! - **任务正文**：[`MAX_TASK_BYTES`]（超长正文是「把整段对话转发给队友」的信号，
 //!   而队友本来就看不到父会话的历史）；
 //! - **等待**：默认 [`WAIT_DEFAULT_SECS`]、上限 [`WAIT_MAX_SECS`]，与 `wait_task` 同一口径
 //!   （超时返回进展读数并交回控制权，**不是**错误）。
 
+/// `Instant` / `Duration` 实际只被 `subagent/wait` 的轮询用到，但它经 `use super::*`
+/// 从本模块取——留在这一处，两个文件各 import 一遍就会出现「改了一处、另一处没跟上」。
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -47,8 +49,18 @@ use crate::db::Session;
 use crate::state::SharedState;
 
 mod report;
-pub use report::list;
-use report::{child_conclusion, render_result_text};
+use report::{child_conclusion, render_result_text, LIST_SUMMARY_MAX_CHARS};
+pub use report::{list, list_for_tool};
+/// 队友名字：别名净化、自动号判据与自动编号（从本文件切出，见其模块文档）。
+mod name;
+use name::{is_auto_name, next_teammate_name, sanitize_alias};
+/// 队友的**过程读数**（`get_teammate_transcript`）：只读，不参与交付认领。
+mod transcript;
+pub use transcript::transcript;
+use transcript::{TRANSCRIPT_DEFAULT_LINES, TRANSCRIPT_MAX_LINES, TRANSCRIPT_MIN_LINES};
+/// `wait_teammate` 的有界等待与交付（从本文件切出，见其模块文档）。
+mod wait;
+pub use wait::wait;
 
 /// 申请队友工具名。
 pub const REQUEST_TOOL: &str = "request_teammate";
@@ -60,6 +72,8 @@ pub const WAIT_TOOL: &str = "wait_teammate";
 pub const LIST_TOOL: &str = "list_teammates";
 /// 删除队友工具名。
 pub const DISMISS_TOOL: &str = "dismiss_teammate";
+/// 读队友某一轮**过程**的工具名（只读；与结论交付互不相干）。
+pub const TRANSCRIPT_TOOL: &str = "get_teammate_transcript";
 
 /// 每个父会话**同时在跑**（`pending`/`running`）的队友 run 上限。
 ///
@@ -94,6 +108,26 @@ const SUMMARY_MAX_CHARS: usize = 4000;
 /// 队友名字的最大字符数（`sessions.title` 只是面板里的一行）。
 const NAME_MAX_CHARS: usize = 40;
 
+/// 别名（`request_teammate(name=…)`）的最小字符数。
+const ALIAS_MIN: usize = 2;
+/// 别名的最大字符数。
+const ALIAS_MAX: usize = 24;
+
+/// 申请回执里 `teammate.can_spawn` 的取值：**这个队友**不能再带队（深度上限 1）。
+///
+/// 主语是刚建出来的那个队友，**不是申请者会话**：申请者此刻一定还能带队（队友会话根本
+/// 不下发 `request_teammate`，还有 [`MAX_DEPTH`] 的 `depth_gate`），把它挂在顶层回执上
+/// 会被读成「我这个会话不能再带队」——与事实相反。
+///
+/// 值恒为 `false`：字段存在的意义是把「别指望队友再拆一层」写成一条机器可读的字段，
+/// 而不是让模型从工具描述里自己推。它与 [`NO_SPAWN_NOTE`] 是同一件事实的两种说法
+/// （一个给机器读，一个给模型读）。
+pub const CAN_SPAWN: bool = false;
+
+/// 申请成功回执末尾的那句（见 [`CAN_SPAWN`]）。
+const NO_SPAWN_NOTE: &str =
+    "队友会话里不提供队友工具（深度上限 1）：要继续拆的活，让它写进自己的汇报里交回给你。";
+
 /// 等待轮询的初始间隔（毫秒）。
 const POLL_START_MS: u64 = 400;
 /// 等待轮询的间隔上限（毫秒）：指数退避封顶，避免长等待变成高频查库。
@@ -104,7 +138,7 @@ pub const HEAL_BATCH: usize = 8;
 
 // ---------------------------------------------------------------- 工具定义
 
-/// 五个队友工具的定义（由 `tool_assembly::append_subagent_defs` 条件性追加）。
+/// 六个队友工具的定义（由 `tool_assembly::append_subagent_defs` 条件性追加）。
 pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
     use crate::tool_schema::{boolean, params_object, string};
     let max_chars = MAX_TASK_BYTES;
@@ -112,11 +146,14 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
         crate::contracts::ToolDef {
             name: REQUEST_TOOL.into(),
             description: format!(
-                "申请一个**常驻队友**（一个独立的子会话 + 固定角色），返回自动生成的短名字，                 例如 `coder-0001`。申请后可以反复用 assign_task 派活；它跑完不会消失。\
+                "申请一个**常驻队友**（一个独立的子会话 + 固定角色），返回自动生成的短名字，\
+                 例如 `coder-0001`。申请后可以反复用 assign_task 派活；它跑完不会消失。\
                  可选 `task` 同时派第一件活；省略就只建队友，等 assign_task。\
                  队友看不到本次对话，但能看到**它自己**的历次任务与结论。\
-                 每个父会话最多 {MAX_TEAMMATES} 个队友、同时最多 {MAX_ACTIVE_TEAMMATES} 个在跑；\
-                 队友不能再申请队友。",
+                 每个父会话最多 {MAX_TEAMMATES} 个队友、同时最多 {MAX_ACTIVE_TEAMMATES} 个在跑。\
+                 回执里的 `teammate.can_spawn` 恒为 false：**这个队友**不能再带队\
+                 （队友会话里不提供队友工具，深度上限 1），\
+                 要继续拆的活请写进它自己的汇报里交回给你。",
                 MAX_TEAMMATES = MAX_TEAMMATES,
                 MAX_ACTIVE_TEAMMATES = MAX_ACTIVE_TEAMMATES
             ),
@@ -134,6 +171,15 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                     )),
                     false,
                 ),
+                (
+                    "name",
+                    string().desc(&format!(
+                        "可选。给这个队友起一个你认得出来的名字（别名），代替自动号。\
+                         只保留小写字母、数字、`_`、`-`，长度 {ALIAS_MIN}..={ALIAS_MAX}；\
+                         形如 `<角色>-0001` 的自动号形状会被拒绝（自动号不复用就是靠它保证的）。"
+                    )),
+                    false,
+                ),
             ]),
         },
         crate::contracts::ToolDef {
@@ -142,8 +188,9 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 "给一个已申请的队友派活，或给它**续接**新指令。\
                  新指令会成为该子会话里的一条 user 消息：队友按它自己的历史（上一轮产物、\
                  结论、工具结果）继续，不会看到父会话。\
-                 队友正在跑时会被拒绝并返回当前 run_id；先 wait_teammate 或换一个队友。\
-                 同时最多 {MAX_ACTIVE_TEAMMATES} 个队友在跑。",
+                 队友正在跑时会被拒绝（`busy`），回执里的 `teammate.run_id` 与顶层 `run_id`\
+                 是同一个任务，`teammate.status` 是它此刻的真实状态——按那个 id 去 wait_teammate，\
+                 或者换一个队友。同时最多 {MAX_ACTIVE_TEAMMATES} 个队友在跑。",
                 MAX_ACTIVE_TEAMMATES = MAX_ACTIVE_TEAMMATES
             ),
             parameters: params_object(&[
@@ -165,11 +212,15 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
         crate::contracts::ToolDef {
             name: WAIT_TOOL.into(),
             description: format!(
-                "等一个队友的**最新一轮**跑完，拿回它的结论。\
+                "等一个队友的**最新一轮**跑完，拿回它的结论。结论正文**一定在工具结果里**\
+                 （`output`），`has_result` 告诉你这一轮有没有可交付的内容（它既没写正文、\
+                 也没留结论卡时为 false——那就用 get_teammate_transcript 看它卡在哪一步）。\
                  默认只等 {WAIT_DEFAULT_SECS} 秒（最多 {WAIT_MAX_SECS}）：超时**不是失败**，\
-                 它返回「还在跑」的进展读数并把控制权交回你——可以继续做别的，稍后再等一次，\
-                 或者先结束本轮（它跑完会自动回注一条「队友交付」消息）。\
-                 同一个队友的每一轮结论只会交付一次：已经交付过再等，会如实告诉你它交过了。",
+                 它返回「还在跑」的进展读数（`running:true`）并把控制权交回你——可以继续做别的，\
+                 稍后再等一次，或者先结束本轮（它跑完会自动回注一条「队友交付」消息）。\
+                 同一份结论只会被**交付**一次；已经交付过再等，仍然把那段正文再给你一份\
+                 （`already_delivered:true`，读一遍不占交付次数）——重复一份正文的代价，\
+                 远小于为了「要不要重读」再猜一轮。",
                 WAIT_DEFAULT_SECS = WAIT_DEFAULT_SECS,
                 WAIT_MAX_SECS = WAIT_MAX_SECS
             ),
@@ -192,16 +243,27 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
         },
         crate::contracts::ToolDef {
             name: LIST_TOOL.into(),
-            description: "列出本会话申请过的队友：名字、角色、最新状态与 run id，\
-                          以及并发 / 名册上限。上下文被压缩或进程重启后用它找回谁是谁。"
-                .into(),
-            parameters: params_object(&[]),
+            description: format!(
+                "列出本会话申请过的队友：名字、角色、最新状态与 run id，以及并发 / 名册上限。\
+                 上下文被压缩或进程重启后用它找回谁是谁。\
+                 缺省每条结论摘要只有一行（≤{LIST_SUMMARY_MAX_CHARS} 字符）：名册是**盘点**用的，\
+                 要读全文就再调一次并传 include_summary=true，或者直接等那一轮的结论。"
+            ),
+            parameters: params_object(&[(
+                "include_summary",
+                boolean().desc(&format!(
+                    "可选。true = 摘要给全文（≤{SUMMARY_MAX_CHARS} 字符，体积大得多）；\
+                     缺省 false = 折叠成一行、截到 {LIST_SUMMARY_MAX_CHARS} 字符。"
+                )),
+                false,
+            )]),
         },
         crate::contracts::ToolDef {
             name: DISMISS_TOOL.into(),
             description: "删除一个队友及其全部历史（会话、消息、run、绑定）。**不可恢复**；\
-                          只在确定不再需要时用。队友正在跑时默认拒绝，`force=true` 会先取消防间\
-                          再删除。"
+                          只在确定不再需要时用。回执带**删前的最后一份结论**（`output` 与\
+                          `last_result`，`has_result` 说明它到底有没有留下结论），因为删完就再也\
+                          读不到它了。队友正在跑时默认拒绝，`force=true` 会先取消防问再删除。"
                 .into(),
             parameters: params_object(&[
                 (
@@ -212,6 +274,42 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 (
                     "force",
                     boolean().desc("可选。队友正在跑时是否先停止再删除（缺省 false）。"),
+                    false,
+                ),
+            ]),
+        },
+        crate::contracts::ToolDef {
+            name: TRANSCRIPT_TOOL.into(),
+            description: format!(
+                "读一个队友**某一轮的过程**（它调了哪些工具、命令回显了什么、哪一步停下），\
+                 用来核对结论里的关键数字是测出来的还是估出来的——**不用为每个数字让它重跑一遍**。\
+                 这是只读视图：不改变交付状态，同一轮可以读任意多次，已经等过结论也照样能读。\
+                 每行一条消息：`▶ 指令` / `→ 工具调用` / `💬 正文` / `← 工具结果`；\
+                 只给最近的 {TRANSCRIPT_DEFAULT_LINES} 行（可用 max_lines 调，{TRANSCRIPT_MIN_LINES}..={TRANSCRIPT_MAX_LINES}），\
+                 超长时从**前**砍（越靠后越接近它卡住的那一步）。"
+            ),
+            parameters: params_object(&[
+                (
+                    "teammate",
+                    string().desc(
+                        "队友名字（`coder-0001`）、子会话 id，或某一轮的 run_id。",
+                    ),
+                    true,
+                ),
+                (
+                    "run_id",
+                    string().desc(
+                        "可选。只读哪一轮；缺省 = 该队友最新一轮。给一个别人家的 run_id 会报错，\
+                         不会静默改读最新一轮。",
+                    ),
+                    false,
+                ),
+                (
+                    "max_lines",
+                    string().desc(&format!(
+                        "可选。返回多少行（从尾部取），{TRANSCRIPT_MIN_LINES}..={TRANSCRIPT_MAX_LINES}，\
+                         缺省 {TRANSCRIPT_DEFAULT_LINES}。字符串或数字都收。"
+                    )),
                     false,
                 ),
             ]),
@@ -300,9 +398,9 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
             return err;
         }
     }
-    let name = match next_teammate_name(state, parent_session, &role) {
+    let name = match teammate_name(state, parent_session, &role, args) {
         Ok(n) => n,
-        Err(e) => return json!({ "ok": false, "error": format!("分配队友编号失败: {e}") }),
+        Err(err) => return err,
     };
     // 与父代理在**同一个工作区**：允许模型指定别的目录等于给它一个越出授权的写入面。
     let child = match state
@@ -334,10 +432,11 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         return json!({
             "ok": true,
             "output": format!(
-                "已申请队友「{name}」（角色 {role}，会话 {}）。它现在空闲；用 assign_task(teammate=\"{name}\", task=…) 派活。",
-                child.id
+                "已申请队友「{name}」（角色 {role}，会话 {}）。它现在空闲；用 assign_task(teammate=\"{name}\", task=…) 派活。{}",
+                child.id,
+                NO_SPAWN_NOTE
             ),
-            "teammate": teammate_json(&child, &role, None, None),
+            "teammate": request_teammate_json(&child, &role, None, None),
         });
     }
     match start_task(state, &child.id, task) {
@@ -345,10 +444,11 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
             "ok": true,
             "output": format!(
                 "已申请队友「{name}」（角色 {role}，会话 {}）并派了第一件活（任务 {}）。\
-                 要拿结论就调 wait_teammate(teammate=\"{name}\")，不等它会自动回注「队友交付」消息。",
-                child.id, run.id
+                 要拿结论就调 wait_teammate(teammate=\"{name}\")，不等它会自动回注「队友交付」消息。\
+                 {}",
+                child.id, run.id, NO_SPAWN_NOTE
             ),
-            "teammate": teammate_json(&child, &role, Some(&run.status), Some(&run.id)),
+            "teammate": request_teammate_json(&child, &role, Some(&run.status), Some(&run.id)),
             "run_id": run.id,
         }),
         Err(err) => err,
@@ -388,17 +488,36 @@ pub fn assign(state: &SharedState, parent_session: &str, depth: u8, args: &Value
         }
     };
     if let Ok(true) = state.db.session_has_active_run(&child.id) {
-        let run_id = state.db.latest_run(&child.id).ok().flatten().map(|r| r.id);
+        // 活跃 run 的**真实** status 与 run_id 一起给：`pending` 与 `running` 对模型是两种
+        // 处置（前者还没开始、后者别打断），而顶层有 run_id、`teammate.run_id` 却是 null
+        // 会让前端与模型各读一半（`服务器权威.md`：同一事实只能有一个作者）。
+        // 读失败与「没有任务」不是同一种情况：塌成 `None` 会让回执给出 `run_id: null`，
+        // 正好是本次要修的那个缺陷在另一个入口复发。这里显式分开：`Err` 记 warn 后降级，
+        // 回执里宁可缺 `run_id` / `status`，也不许把「读不到」说成「没在跑」。
+        let active = match state.db.latest_run(&child.id) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    child = %child.id,
+                    "判定队友忙时读不到最近一次任务，回执将缺 run_id/status: {e:#}"
+                );
+                None
+            }
+        };
+        let run_id = active.as_ref().map(|r| r.id.clone());
+        let status = active.as_ref().map(|r| r.status.clone());
+        let role = crate::session_roles::effective(&state.db, &child.id);
         return json!({
             "ok": false,
             "busy": true,
             "error": format!(
-                "队友「{}」正在跑（run {}）。先 wait_teammate 收结论，或者换一个队友。",
+                "队友「{}」正在跑（run {}，{}）。先 wait_teammate 收结论，或者换一个队友。",
                 child.title,
-                run_id.as_deref().unwrap_or("?")
+                run_id.as_deref().unwrap_or("?"),
+                status.as_deref().unwrap_or("状态未知")
             ),
             "run_id": run_id,
-            "teammate": teammate_json(&child, &crate::session_roles::effective(&state.db, &child.id), None, None),
+            "teammate": teammate_json(&child, &role, status.as_deref(), run_id.as_deref()),
         });
     }
     if let Some(err) = active_cap(state, parent_session) {
@@ -416,8 +535,41 @@ pub fn assign(state: &SharedState, parent_session: &str, depth: u8, args: &Value
             "teammate": teammate_json(&child, &role, Some(&run.status), Some(&run.id)),
             "run_id": run.id,
         }),
-        Err(err) => err,
+        // 竞态兜底：上面的 check 与这里的 insert 之间可能有另一个入口抢先建 run
+        // （`SessionBusy`）。那条路径同样要把 `teammate` 补齐，否则「忙」的回执在这里
+        // 又退回「顶层有 run_id、teammate 为 null」的旧形态。
+        Err(mut err) => {
+            fill_busy_teammate(state, &child, &role, &mut err);
+            err
+        }
     }
+}
+
+/// 把 `start_task` 的 `SessionBusy` 回执补成与「先判忙」那条同样的形状。
+///
+/// 只在这一种回执上生效（`busy == true` 且带 `run_id`）：其它错误（会话被删、建 run 失败）
+/// 里那个 id 未必是活跃 run，硬塞一个 `teammate` 会把「失败了」说成「它在跑」。
+fn fill_busy_teammate(state: &SharedState, child: &Session, role: &str, err: &mut Value) {
+    if err.get("busy").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let Some(run_id) = err
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    // DB 读不得把 `Err` 与 `Ok(None)` 塌成同一种结果（`frontend/gates/dbWriteDiscipline`）：
+    // 读不到就如实缺 `status`，但日志里必须留下痕迹。
+    let status = match state.db.get_run(&run_id) {
+        Ok(r) => r.map(|r| r.status),
+        Err(e) => {
+            tracing::warn!(run = %run_id, "读 run 失败，忙回执里 status 只能缺省: {e:#}");
+            None
+        }
+    };
+    err["teammate"] = teammate_json(child, role, status.as_deref(), Some(&run_id));
 }
 
 /// 取任务正文；`required` 为真时缺失/空串直接报错。
@@ -472,29 +624,69 @@ fn active_cap(state: &SharedState, parent_session: &str) -> Option<Value> {
     }
 }
 
-/// 下一个队友名字：`<role>-0001`、`<role>-0002`。
+/// 决定这个队友叫什么：给了别名就用别名，否则按角色发自动号。
 ///
-/// 序号按父会话 + 角色单调递增（存在 settings），删除后不复用：父会话上下文里旧的
-/// `coder-0001` 不会突然指向一个新队友。
-fn next_teammate_name(
+/// 别名的三条理由（缺一条就会造出「名字指向别的东西」）：
+/// - **净化后再校验**：只留 `[a-z0-9_-]`。别名是给模型和用户对暗号用的句柄，
+///   带空格 / 中文 / 表情的名字在 `assign_task(teammate=…)` 里会被引号与分词吃掉。
+/// - **长度 2..=24**：1 个字符无法区分任何东西；超过 24 会让 `list_teammates` 的一行错位。
+/// - **拒绝自动号形状**（`<role>-0001`）：自动号不复用是「旧上下文里的 `coder-0001`
+///   不会突然指向新队友」的唯一保证；允许手填这个形状就等于把这个保证交回给模型。
+///
+/// 重名不覆盖、不自动加后缀：报错并点名冲突的那个名字——「我以为派给 review-2、
+/// 实际是 review」这种分叉不会有任何报错，只会在结论里体现出来。
+fn teammate_name(
     state: &SharedState,
     parent_session: &str,
     role: &str,
-) -> anyhow::Result<String> {
-    let seq = state.db.next_team_seq(parent_session, role)?;
-    Ok(format!("{}-{seq:04}", role_prefix(role)))
-}
-
-fn role_prefix(role: &str) -> String {
-    let mut p: String = role
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    if p.is_empty() {
-        p.push_str("agent");
+    args: &Value,
+) -> Result<String, Value> {
+    let raw = args
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if raw.is_empty() {
+        return next_teammate_name(state, parent_session, role)
+            .map_err(|e| json!({ "ok": false, "error": format!("分配队友编号失败: {e}") }));
     }
-    p.truncate(NAME_MAX_CHARS - 5); // 留出 "-0001"
-    p.to_ascii_lowercase()
+    let alias = sanitize_alias(raw);
+    if alias.chars().count() < ALIAS_MIN || alias.chars().count() > ALIAS_MAX {
+        return Err(json!({
+            "ok": false,
+            "error": format!(
+                "名字 {raw:?} 清洗后是 {alias:?}，长度必须在 {ALIAS_MIN}..={ALIAS_MAX} 之间\
+                 （只保留小写字母、数字、`_`、`-`）"
+            ),
+        }));
+    }
+    if is_auto_name(&alias) {
+        return Err(json!({
+            "ok": false,
+            "error": format!(
+                "名字 {alias} 看起来像自动号（`<角色>-0001`），这个形状被保留给自动编号：\
+                 自动号删除后不复用，正是为了让旧上下文里的名字不会指向新队友。\
+                 换一个别名，例如 `{alias}-a`。"
+            ),
+        }));
+    }
+    let existing = match state.db.subagent_children(parent_session) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(session = %parent_session, "校验队友别名时读名册失败: {e:#}");
+            return Err(json!({ "ok": false, "error": format!("读取队友名册失败: {e}") }));
+        }
+    };
+    if let Some((dup, _)) = existing.iter().find(|(s, _)| s.title == alias) {
+        return Err(json!({
+            "ok": false,
+            "error": format!(
+                "名字 {alias} 已被队友 {}（会话 {}）占用：换一个，或者先用 dismiss_teammate 删掉它。",
+                dup.title, dup.id
+            ),
+        }));
+    }
+    Ok(alias)
 }
 
 /// 在父子会话范围内解析队友：名字（`sessions.title`）或子会话 id。
@@ -567,96 +759,20 @@ fn teammate_json(child: &Session, role: &str, status: Option<&str>, run_id: Opti
     })
 }
 
-/// 有界等待一个队友最新一轮的结论。
+/// 申请回执里的 `teammate`：公共形状 + `can_spawn`（见 [`CAN_SPAWN`]）。
 ///
-/// **超时不是失败**：它返回 `running: true` 与进展读数，控制权交回模型——与 `wait_task`
-/// 同一语义（见 `.coder/memory/后台任务计时契约.md`）。把它写成 `ok:false` 会诱导模型
-/// 反复重试同一个等待，而真实的处置是「先做别的」。
-pub async fn wait(state: &SharedState, parent_session: &str, args: &Value) -> Value {
-    let target = args
-        .get("teammate")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    if target.is_empty() {
-        return json!({
-            "ok": false,
-            "error": "teammate 不能为空：给 request_teammate 返回的名字、子会话 id 或 run id",
-        });
-    }
-    let (child, run_id) = match resolve_target(state, parent_session, target) {
-        Ok(Some(x)) => x,
-        Ok(None) => {
-            // 目标存在但还没有任何 run：这是「空闲队友」，不是「找不到」。
-            if let Ok(Some(child)) = resolve_teammate(state, parent_session, target) {
-                return json!({
-                    "ok": false,
-                    "output": format!(
-                        "队友「{}」还没派过活（空闲，会话 {}）。用 assign_task 给它派一件。",
-                        child.title, child.id
-                    ),
-                    "teammate": teammate_json(
-                        &child,
-                        &crate::session_roles::effective(&state.db, &child.id),
-                        None,
-                        None,
-                    ),
-                });
-            }
-            return json!({
-                "ok": false,
-                "error": format!(
-                    "没找到队友 {target}：它必须是由本会话申请的（别的会话的队友看不到）"
-                ),
-            });
-        }
-        Err(e) => {
-            tracing::warn!(target, "解析队友目标失败: {e:#}");
-            return json!({ "ok": false, "error": format!("读取队友失败: {e}") });
-        }
-    };
-    let timeout = requested_timeout(args);
-    let deadline = Instant::now() + Duration::from_secs(timeout);
-    let mut interval = POLL_START_MS;
-    loop {
-        let run = match state.db.get_run(&run_id) {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                return json!({
-                    "ok": false,
-                    "error": format!("队友的任务 {run_id} 已不存在（会话可能被删了）"),
-                })
-            }
-            Err(e) => {
-                tracing::warn!(run = %run_id, "等待队友时读取任务失败: {e:#}");
-                return json!({ "ok": false, "error": format!("读取队友任务失败: {e}") });
-            }
-        };
-        if is_terminal(&run.status) {
-            return deliver(state, parent_session, &child, &run);
-        }
-        if Instant::now() >= deadline {
-            return json!({
-                "ok": true,
-                "running": true,
-                "waited_secs": timeout,
-                "output": format!(
-                    "队友「{}」还在跑（已等 {timeout} 秒，当前状态 {}）。\
-                     这不是失败：可以继续做别的，稍后再调 wait_teammate；\
-                     或者先把本轮做完，它跑完会回注一条「队友交付」消息。",
-                    child.title, run.status
-                ),
-                "teammate": {
-                    "session_id": child.id,
-                    "run_id": run_id,
-                    "title": child.title,
-                    "status": run.status,
-                },
-            });
-        }
-        tokio::time::sleep(Duration::from_millis(interval)).await;
-        interval = (interval * 2).min(POLL_MAX_MS);
-    }
+/// **只有申请回执带它**：这个字段讲的是「这个队友能不能再带队」，而等结论 / 名册 /
+/// 删除那些回执回答的是别的问题。把它撒到六个工具的同名对象上，就等于多出五处要
+/// 同步的形状，而没有任何一个消费者会读它们。
+fn request_teammate_json(
+    child: &Session,
+    role: &str,
+    status: Option<&str>,
+    run_id: Option<&str>,
+) -> Value {
+    let mut t = teammate_json(child, role, status, run_id);
+    t["can_spawn"] = json!(CAN_SPAWN);
+    t
 }
 
 /// 把 `teammate` 参数解析成 `(子会话, run_id)`。
@@ -692,89 +808,6 @@ fn resolve_target(
         return Ok(None);
     };
     Ok(Some((child, run.id)))
-}
-
-/// 等到的终态：认领并交付；已被别的出口交付过就如实说出来。
-fn deliver(
-    state: &SharedState,
-    parent_session: &str,
-    child: &Session,
-    run: &crate::db::Run,
-) -> Value {
-    let run_id = run.id.as_str();
-    let status = run.status.as_str();
-    match state.db.claim_subagent_delivery(run_id, "tool") {
-        Ok(true) => {}
-        Ok(false) => {
-            return json!({
-                "ok": true,
-                "already_delivered": true,
-                "output": format!(
-                    "队友「{}」的结论已经交付过了（跑完时回注过一条「队友交付」消息，\
-                     内容在那里）。它的会话 {} 仍可打开看完整过程。",
-                    child.title, child.id
-                ),
-                "teammate": {
-                    "name": child.title,
-                    "session_id": child.id,
-                    "run_id": run_id,
-                    "status": status,
-                },
-            })
-        }
-        Err(e) => {
-            tracing::error!(run = %run_id, "认领队友交付失败: {e:#}");
-            return json!({ "ok": false, "error": format!("认领队友结论失败: {e}") });
-        }
-    }
-    let summary = state.db.subagent_summary(&child.id).unwrap_or_else(|e| {
-        tracing::warn!(child = %child.id, "读取队友结论失败: {e:#}");
-        None
-    });
-    let conclusion = child_conclusion(state, &child.id);
-    let text = render_result_text(
-        child,
-        run_id,
-        status,
-        summary.as_deref(),
-        conclusion.as_deref(),
-        run.error.as_deref(),
-    );
-    tracing::info!(
-        parent = %parent_session,
-        child = %child.id,
-        run = %run_id,
-        status,
-        "队友结论已由 wait_teammate 交付"
-    );
-    json!({
-        "ok": status == "done",
-        "output": text,
-        "teammate": {
-            "name": child.title,
-            "session_id": child.id,
-            "run_id": run_id,
-            "status": status,
-        },
-    })
-}
-
-/// 读取 `timeout_secs`：非数字/0 走缺省，超过上限即夹到上限（不报错——夹上限是保护，
-/// 而「多要了几秒」不值得占用一轮工具调用去纠正）。
-fn requested_timeout(args: &Value) -> u64 {
-    let raw = args.get("timeout_secs").and_then(|v| {
-        v.as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-    });
-    match raw {
-        Some(n) if n > 0 => n.min(WAIT_MAX_SECS),
-        _ => WAIT_DEFAULT_SECS,
-    }
-}
-
-/// 终态取值与 `runs.status` 同一集合（见 `.coder/memory/agent-任务生命周期.md`）。
-fn is_terminal(status: &str) -> bool {
-    matches!(status, "done" | "error" | "cancelled" | "interrupted")
 }
 
 // ---------------------------------------------------------------- 终态回注
@@ -956,7 +989,16 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
     let role = crate::session_roles::effective(&state.db, &child.id);
     let active = state.db.session_has_active_run(&child.id).unwrap_or(false);
     if active && !force {
-        let run_id = state.db.latest_run(&child.id).ok().flatten().map(|r| r.id);
+        let run_id = match state.db.latest_run(&child.id) {
+            Ok(r) => r.map(|r| r.id),
+            Err(e) => {
+                tracing::warn!(
+                    child = %child.id,
+                    "判定队友是否在跑时读不到最近一次任务，回执将缺 run_id: {e:#}"
+                );
+                None
+            }
+        };
         return json!({
             "ok": false,
             "busy": true,
@@ -975,9 +1017,59 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         }
         state.runs.cancel_session_runs(&child.id);
     }
+    // **删之前**把最后一份读出来：`delete_session` 之后消息与 run 一起没了，
+    // 而「这个队友到底交付了什么」正是用户下一步要拿它去改代码的东西。
+    // 读失败不能阻断删除（用户明确要求删），但必须让他知道拿到的是空的。
+    let last_run = match state.db.latest_run(&child.id) {
+        Ok(r) => r,
+        Err(e) => {
+            // 读失败**不阻断删除**：用户明确要求删。代价是 `last_result` 缺 run 信息，
+            // 所以 `last_status` 落成 `unknown`，日志里点明「最后一份可能不完整」。
+            tracing::warn!(
+                child = %child.id,
+                "删除队友前读取最后一份任务失败，last_result 可能不完整: {e:#}"
+            );
+            None
+        }
+    };
+    let last_status = last_run
+        .as_ref()
+        .map(|r| r.status.clone())
+        .unwrap_or_else(|| "unknown".into());
+    let last_summary = state.db.subagent_summary(&child.id).unwrap_or_else(|e| {
+        tracing::warn!(child = %child.id, "删除队友前读取结论失败: {e:#}");
+        None
+    });
+    let last_conclusion = child_conclusion(state, &child.id);
+    let has_result = last_conclusion
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty())
+        || last_summary
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty());
+    let last_result = has_result.then(|| {
+        render_result_text(
+            &child,
+            last_run
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .unwrap_or("（没有任务）"),
+            &last_status,
+            last_summary.as_deref(),
+            last_conclusion.as_deref(),
+            last_run.as_ref().and_then(|r| r.error.as_deref()),
+        )
+    });
     if let Err(e) = state.db.delete_session(&child.id) {
         tracing::error!(child = %child.id, "删除队友会话失败: {e:#}");
-        return json!({ "ok": false, "error": format!("删除队友失败: {e}") });
+        return json!({
+            "ok": false,
+            "has_result": has_result,
+            "error": format!("删除队友失败（历史未删除）: {e}"),
+            "last_result": last_result,
+        });
     }
     if let Err(e) = crate::session_models::remove(&state.db, &child.id) {
         tracing::warn!(child = %child.id, "队友已删除，但会话级模型残留剔除失败: {e:#}");
@@ -986,10 +1078,23 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         tracing::warn!(child = %child.id, "队友已删除，但会话级角色残留剔除失败: {e:#}");
     }
     tracing::info!(parent = %parent_session, child = %child.id, name = %child.title, "已删除队友");
+    let output = match &last_result {
+        Some(text) => format!(
+            "已删除队友「{}」（会话 {}）。历史已清，这是删前最后一份结论：\n{text}",
+            child.title, child.id
+        ),
+        None => format!(
+            "已删除队友「{}」（会话 {}）。历史已清：它没有留下任何结论\
+             （既没写正文，也没有结论卡），所以没有可带回的内容。",
+            child.title, child.id
+        ),
+    };
     json!({
         "ok": true,
         "deleted": true,
-        "output": format!("已删除队友「{}」（会话 {}），它的历史不再存在。", child.title, child.id),
+        "has_result": has_result,
+        "output": output,
+        "last_result": last_result,
         "teammate": teammate_json(&child, &role, None, None),
     })
 }
@@ -1002,6 +1107,15 @@ fn bool_arg(args: &Value, key: &str) -> bool {
         }),
         None => false,
     }
+}
+
+/// 布尔型工具参数的**对外**入口（`bool_arg` 的唯一实现）。
+///
+/// 为什么允许字符串：模型把 `boolean` 参数写成 `"true"` / `"1"` 是常态，
+/// 而 `as_bool()` 对字符串一律返回 `None`——直接用它会让一个「要全文」的请求
+/// 静默退化成「要摘要」，两边都不报错。
+pub fn tool_flag(args: &Value, key: &str) -> bool {
+    bool_arg(args, key)
 }
 
 #[cfg(test)]

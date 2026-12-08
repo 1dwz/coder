@@ -124,6 +124,9 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "wait_teammate" => Some(crate::subagent::WAIT_TOOL),
         "list_teammates" => Some(crate::subagent::LIST_TOOL),
         "dismiss_teammate" => Some(crate::subagent::DISMISS_TOOL),
+        "get_teammate_transcript" => Some(crate::subagent::TRANSCRIPT_TOOL),
+        "get_transcript" => Some(crate::subagent::TRANSCRIPT_TOOL),
+        "teammate_transcript" => Some(crate::subagent::TRANSCRIPT_TOOL),
 
         _ => None,
     }

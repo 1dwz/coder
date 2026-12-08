@@ -1,0 +1,345 @@
+//! 派发闸门：深度、并发、任务正文与工具下发形状。
+//!
+//! 夹具与 import 由父模块 `subagent::tests` 提供（`use super::*;`）。
+
+use super::*;
+
+// ---------------------------------------------------------------- 上限与闸门
+
+#[tokio::test]
+async fn 子代理不能再派子代理() {
+    let (state, parent, dir) = with_parent("sub-depth");
+    let out = super::request(
+        &state,
+        &parent,
+        super::MAX_DEPTH,
+        &json!({"task": "干点活"}),
+    );
+    assert_eq!(out["ok"], false, "深度到顶必须拒绝: {out}");
+    let msg = out["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains(&super::MAX_DEPTH.to_string()),
+        "拒绝文案要点出上限值（模型据此改做法）: {msg}"
+    );
+    // 反证：同一份参数在深度 0 下**不会**因为深度被拒（可能因别的原因失败，
+    // 但错误文案里不得再出现深度上限那句话）。
+    let ok_depth = super::request(&state, &parent, 0, &json!({"task": "干点活"}));
+    assert!(
+        !ok_depth["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("深度上限"),
+        "深度 0 不该被深度闸门拦下: {ok_depth}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 并发上限按正在跑的子代理数裁() {
+    let (state, parent, dir) = with_parent("sub-concurrency");
+    for i in 0..super::MAX_ACTIVE_TEAMMATES {
+        seed_active_child(&state, &parent, &format!("子{i}"));
+    }
+    assert_eq!(
+        state.db.count_active_children(&parent).unwrap(),
+        super::MAX_ACTIVE_TEAMMATES,
+        "夹具没造够活跃子代理，后面的断言就是空转"
+    );
+    let out = super::request(&state, &parent, 0, &json!({"task": "再来一个"}));
+    assert_eq!(out["ok"], false, "已达上限必须拒绝: {out}");
+    let msg = out["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains(&super::MAX_ACTIVE_TEAMMATES.to_string()),
+        "文案要点出上限值: {msg}"
+    );
+    // 上限只数「正在跑」：把一个子代理收尾，闸门立刻放行（否则跑完的会永久占位）。
+    let (_, run_id) = seed_active_child(&state, &parent, "要收尾的");
+    state.db.finish_run_or_log(&run_id, "done", None);
+    assert_eq!(
+        state.db.count_active_children(&parent).unwrap(),
+        super::MAX_ACTIVE_TEAMMATES,
+        "收尾一个之后活跃数应回落到上限（夹具里一共 MAX+1 个）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 任务正文必须自包含且有上限() {
+    let (state, parent, dir) = with_parent("sub-task");
+    // request 的 task 可选：空 task 只建一个空闲队友，不算错误。
+    let idle = super::request(&state, &parent, 0, &json!({ "task": "   " }));
+    assert_eq!(idle["ok"], true, "空 task 应只建空闲队友: {idle}");
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    // 真正派活时必须给正文。
+    let empty = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "   " }),
+    );
+    assert_eq!(empty["ok"], false, "空任务必须拒绝: {empty}");
+    let huge = super::request(
+        &state,
+        &parent,
+        0,
+        &json!({ "task": "x".repeat(super::MAX_TASK_BYTES + 1) }),
+    );
+    assert_eq!(huge["ok"], false, "超长任务必须拒绝: {huge}");
+    let msg = huge["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains(&super::MAX_TASK_BYTES.to_string()),
+        "文案要点出字节上限: {msg}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 子代理会话**不挂提问通道**。
+///
+/// 结构判据（跑真实工具轮要起执行器，成本远大于这条不变量）：子代理的问题卡片落在
+/// **它自己的**会话里，而那个会话不进侧栏——用户在主视图看不到，只会挂到超时。
+/// 修法是执行期不给 `AskHandle`（`ask::execute` 的 `None` 分支当场如实拒绝）。
+///
+/// 反向对照（已实测）：把 `tool_round.rs` 里 `if subagent_depth == 0 { … }` 的包裹去掉
+/// → 第一处 `expect` 就红（找不到深度闸门）。
+#[test]
+fn 子代理会话不挂提问通道() {
+    let src = include_str!("../../agent/tool_round.rs");
+    let guard = src
+        .find("if subagent_depth == 0 {")
+        .expect("找不到深度闸门：提问通道必须只给主会话");
+    let ask = src
+        .find(".with_ask(")
+        .expect("找不到 with_ask 调用点——本判据需要跟着实现更新");
+    assert!(
+        guard < ask,
+        "提问通道必须包在深度闸门里：子代理会话拿不到 AskHandle，否则它的问题会挂到超时"
+    );
+}
+
+/// 子代理会话的 `<capabilities>` **不含**「可派发的角色」：它不能再派（深度上限 1）。
+///
+/// 列了会怎样：模型以为自己能再拆一层，于是把活推给下一个子代理，而那一步必然失败
+/// （`depth >= MAX_DEPTH`）——白付一份 token 换一次错误。
+///
+/// 反向对照：把 `capabilities_text` 里的 `can_dispatch` 判据删掉 → 本用例红。
+#[tokio::test]
+async fn 子代理会话不列可派发的角色() {
+    let (state, parent, dir) = with_parent("sub-role-cap");
+    let out = super::request(&state, &parent, 0, &json!({"task": "干点活"}));
+    assert_eq!(out["ok"], true, "派发应成功: {out}");
+    let child = out["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    let cwd = state.db.get_session(&parent).unwrap().unwrap().cwd;
+    // 主会话：这一段必须在（否则模型不知道有角色可派）。
+    let parent_caps =
+        crate::agent::capabilities_text(&cwd, state.as_ref(), Some(&parent), "").await;
+    assert!(
+        parent_caps.contains("可派发的角色"),
+        "主会话必须看到可派发的角色清单: {parent_caps}"
+    );
+    let child_caps = crate::agent::capabilities_text(&cwd, state.as_ref(), Some(child), "").await;
+    assert!(
+        !child_caps.contains("可派发的角色"),
+        "子代理不能再派，不该为这份清单付费: {child_caps}"
+    );
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
+    state.runs.request_cancel(run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 队友忙时续接必须拒绝并返回当前 run_id；空闲后同一队友可继续派活。
+#[tokio::test]
+async fn 忙队友拒绝派活且返回run_id() {
+    let (state, parent, dir) = with_parent("team-busy");
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    let child = idle["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    let run = state
+        .runs
+        .create_with_images(child, "占着", None)
+        .expect("建活跃 run 失败");
+
+    let busy = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "再来一件" }),
+    );
+    assert_eq!(busy["ok"], false, "忙时必须拒绝: {busy}");
+    assert_eq!(busy["busy"], true, "要区分「忙」与「失败」: {busy}");
+    assert_eq!(busy["run_id"], run.id, "要返回当前 run_id: {busy}");
+
+    state.db.finish_run_or_log(&run.id, "done", None);
+    let ok = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "再来一件" }),
+    );
+    assert_eq!(ok["ok"], true, "空闲后应可派活: {ok}");
+    let new_run = ok["teammate"]["run_id"].as_str().expect("缺 run_id");
+    state.runs.request_cancel(new_run);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **忙回执的 `teammate` 与顶层 `run_id` 指向同一个活跃任务**，且带真实 status。
+///
+/// 守的失败模式（实测）：顶层有 `run_id` 而 `teammate.run_id` 是 null —— 两个消费者
+/// （前端右栏与模型）各读到一半，读到 null 的那一边会去等一个不存在的轮次。
+///
+/// 反向对照：把 `teammate_json(..., None, None)` 改回去（`status`/`run_id` 都给 None）
+/// → 第二、三条断言红。
+#[tokio::test]
+async fn 忙回执的teammate字段指向同一个活跃任务() {
+    let (state, parent, dir) = with_parent("team-busy-shape");
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    let child = idle["teammate"]["session_id"].as_str().expect("缺 id");
+    let run = state
+        .runs
+        .create_with_images(child, "占着", None)
+        .expect("建活跃 run 失败");
+
+    let busy = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "再来一件" }),
+    );
+    assert_eq!(busy["ok"], false, "忙时必须拒绝: {busy}");
+    assert_eq!(busy["run_id"], run.id, "顶层 run_id 是当前活跃任务: {busy}");
+    assert_eq!(
+        busy["teammate"]["run_id"], run.id,
+        "teammate.run_id 必须与顶层同一个任务（不许 null）: {busy}"
+    );
+    assert_eq!(
+        busy["teammate"]["status"], "pending",
+        "要给出该活跃 run 的真实 status: {busy}"
+    );
+    assert_eq!(busy["teammate"]["name"], name, "{busy}");
+    assert_eq!(busy["teammate"]["role"], "coder", "{busy}");
+    state.runs.request_cancel(&run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- 忙回执
+
+/// **`SessionBusy` 竞态兜底的回执与「先判忙」那条同形**（`fill_busy_teammate`）。
+///
+/// 守的失败模式：`start_task` 在建 run 时撞上另一个入口抢先插行，这条路径曾经只回
+/// `{busy, run_id}`、没有 `teammate` —— 与先判忙那条形状不一致，前端右栏读不到任务，
+/// 也就是「顶层有 run_id、teammate 却是 null」的旧缺陷在竞态入口复发。
+/// 它无法从 `assign` 的公开行为稳定触发（要挤在 check 与 insert 之间），所以直接打这个
+/// 兜底函数。
+///
+/// 反向对照：把 `teammate_json(..., Some(&run_id))` 的最后一个实参改回 `None` →
+/// 第二条断言红；把 `status.as_deref()` 改成 `None` → 第三条也红。
+#[test]
+fn 竞态兜底回执与先判忙同形() {
+    let (state, parent, dir) = with_parent("team-busy-fill");
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let child = state
+        .db
+        .get_session(idle["teammate"]["session_id"].as_str().expect("缺 id"))
+        .expect("读队友失败")
+        .expect("队友应存在");
+    let run = state
+        .runs
+        .create_with_images(&child.id, "占着", None)
+        .expect("建活跃 run 失败");
+    // 只给 `start_task` 在竞态路径上会返回的那三个键。
+    let mut err = json!({ "ok": false, "busy": true, "run_id": run.id });
+    super::fill_busy_teammate(&state, &child, "coder", &mut err);
+    assert_eq!(err["ok"], false, "兜底不得把「忙」改写成成功: {err}");
+    assert_eq!(
+        err["teammate"]["run_id"], run.id,
+        "teammate.run_id 必须与顶层同一个任务（不许 null）: {err}"
+    );
+    assert_eq!(
+        err["teammate"]["status"], "pending",
+        "要给出该活跃 run 的真实 status: {err}"
+    );
+    assert_eq!(err["teammate"]["session_id"], child.id, "{err}");
+    assert_eq!(err["teammate"]["role"], "coder", "{err}");
+    state.runs.request_cancel(&run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- 下发侧：提问工具
+
+/// **队友会话不下发 `ask_user_question`**（下发侧），执行期拒绝是第二道。
+///
+/// 守的失败模式：队友的问题卡片落在它自己的会话里，而那个会话不进侧栏——用户在主视图
+/// 看不到，只能挂到超时。下发一个注定被拒的工具还会诱使模型白调一轮。
+///
+/// 反向对照：把 `drop_ask_def_for_subagent` 的 `retain` 删掉（变成空函数）→
+/// 第二条断言红；把 `is_subagent` 判据去掉 → 第一条（主会话仍保留它）红。
+#[test]
+fn 队友会话不下发提问工具() {
+    let mut defs = vec![
+        crate::contracts::ToolDef {
+            name: crate::ask::TOOL_NAME.into(),
+            description: String::new(),
+            parameters: json!({}),
+        },
+        crate::contracts::ToolDef {
+            name: "read_file".into(),
+            description: String::new(),
+            parameters: json!({}),
+        },
+    ];
+    // 主会话：原样保留（不能因为「可能是队友」而把主会话的提问能力也摘掉）。
+    let mut main = defs.clone();
+    crate::tool_assembly::drop_ask_def_for_subagent(&mut main, false);
+    assert!(
+        main.iter().any(|d| d.name == crate::ask::TOOL_NAME),
+        "主会话必须保留 ask_user_question"
+    );
+    // 队友会话：摘掉它，其余不动。
+    crate::tool_assembly::drop_ask_def_for_subagent(&mut defs, true);
+    assert!(
+        !defs.iter().any(|d| d.name == crate::ask::TOOL_NAME),
+        "队友会话不得下发 ask_user_question: {:?}",
+        defs.iter().map(|d| d.name.clone()).collect::<Vec<_>>()
+    );
+    assert!(
+        defs.iter().any(|d| d.name == "read_file"),
+        "只摘提问工具，别顺手删别的"
+    );
+}
+
+// ---------------------------------------------------------------- 下发侧：提问工具
+
+/// 六个队友工具都在定义里，且 transcript 的 description 能自证「只读」。
+///
+/// 反向对照：把 `TRANSCRIPT_TOOL` 的定义删掉 → 第一条断言红（但工具名仍在 `resolve_builtin_tool`
+/// 里，执行期照样能用——这正是「下发了却报未知工具」的反面形态，所以必须两条都守）。
+#[test]
+fn 六个队友工具都在定义里() {
+    let names: Vec<String> = super::tool_defs().into_iter().map(|d| d.name).collect();
+    for want in [
+        super::REQUEST_TOOL,
+        super::ASSIGN_TOOL,
+        super::WAIT_TOOL,
+        super::LIST_TOOL,
+        super::DISMISS_TOOL,
+        super::TRANSCRIPT_TOOL,
+    ] {
+        assert!(
+            names.iter().any(|n| n == want),
+            "缺工具定义 `{want}`（实际：{names:?}）"
+        );
+    }
+    let transcript = super::tool_defs()
+        .into_iter()
+        .find(|d| d.name == super::TRANSCRIPT_TOOL)
+        .expect("缺 transcript 定义");
+    assert!(
+        transcript.description.contains("只读"),
+        "description 必须说明它是只读视图（否则模型会以为读一次就交付掉了）: {}",
+        transcript.description
+    );
+}

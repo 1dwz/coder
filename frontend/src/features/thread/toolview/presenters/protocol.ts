@@ -175,16 +175,21 @@ function shortId(v: unknown): string {
  *
  * 折叠行要说清三件事：**申请了什么**（名字 / 角色）、**会话短 id**、**成没成**。
  * 名字是后面 `assign_task` / `wait_teammate` 的唯一句柄，所以它必须在折叠行上可见。
+ *
+ * 结果没给名字时（申请失败、或载荷里没有 `teammate` 子对象）退到入参 `name` 别名：它是
+ * 用户自己起的那个句柄，比一句角色词条更能认出「这是哪个队友」。不退这一步的话，一次失败
+ * 的申请会被画成「角色 coder」，看起来像申请成功了。
  */
 export function requestTeammateView(args: unknown, result: string | undefined): ToolView {
   const a = argsOf(args)
   const env = parseEnvelope(result)
   const t = teammateOf(env.raw)
   const name = typeof t?.name === 'string' ? t.name : ''
+  const nameArg = strArg(a, 'name') ?? ''
   const role = strArg(a, 'role') ?? ''
   const task = strArg(a, 'task') ?? ''
   const firstTaskLine = task.split('\n').find((l) => l.trim()) ?? ''
-  const target = name || (role ? `角色 ${role}` : firstTaskLine.slice(0, 60)) || '（未指定角色）'
+  const target = name || nameArg || (role ? `角色 ${role}` : firstTaskLine.slice(0, 60)) || '（未指定角色）'
   const session = shortId(t?.session_id)
   const status = typeof t?.status === 'string' ? t.status : ''
   return {
@@ -243,8 +248,12 @@ export function assignTaskView(args: unknown, result: string | undefined): ToolV
  *
  * 三态**不得合并**（它们对用户的含义完全不同）：
  * - `running: true` → 「还在跑」，这是**进展读数**而不是失败（超时即返回它）；
- * - `already_delivered` → 「已交付过」，结论在回注的那条消息里，不再重复给；
+ * - `already_delivered` → 「已交付过」，这一轮的结论**此前已经交付过**；exactly-once 约束的是
+ *   「只交付一次」，不是「只许读一次」——载荷里仍然带完整正文，所以展开体与正常交付同形。
+ *   画成空壳会让「想再看一遍结论」变成不可能，而模型重读是正常动作；
  * - 其余 → 正常交付（带结论正文）。
+ *
+ * 三态共用同一条正文出口（`bodyText`）：**差异只在胶囊，不在内容**。
  */
 export function waitTeammateView(args: unknown, result: string | undefined): ToolView {
   const a = argsOf(args)
@@ -280,6 +289,44 @@ export function waitTeammateView(args: unknown, result: string | undefined): Too
   }
 }
 
+/**
+ * 读队友过程（`get_teammate_transcript`，只读）。
+ *
+ * 折叠行给两件只有它才知道的事：**读到了多少行**、**那个队友现在是什么状态**。名字进
+ * `target`——它是其余队友工具的唯一句柄，换个名字就是另一个队友的过程。
+ *
+ * `lines` 是**本次给出的行数**（发过来的正文有几行就报几行），优先取载荷读数、缺了才自己数：
+ * 展示器不编读数，后端给了就信它。真正说明「还有没给的」是 `truncated`——它只在这里出现，
+ * 一份被截断的过程若不说，用户会以为队友只说了这么多，于是把「没读完」当成「没内容」。
+ */
+export function getTeammateTranscriptView(args: unknown, result: string | undefined): ToolView {
+  const a = argsOf(args)
+  const env = parseEnvelope(result)
+  const raw = env.raw ?? {}
+  const t = teammateOf(raw)
+  const text = bodyText(env)
+  const reported = typeof raw.lines === 'number' && Number.isFinite(raw.lines) ? raw.lines : undefined
+  const lines = reported ?? (text ? text.split('\n').length : 0)
+  const truncated = raw.truncated === true
+  const status = typeof t?.status === 'string' ? t.status : ''
+  const name = typeof t?.name === 'string' ? t.name : ''
+  return {
+    glyph: '▤',
+    verb: '队友过程',
+    target: (name || strArg(a, 'teammate')) ?? '（未指定）',
+    role: 'row',
+    stats: [
+      // 0 行不编成「0 行」：那一格的含义是「读到了多少」，没读到就该说没有
+      { text: lines > 0 ? `${lines} 行${truncated ? ' · 已截断' : ''}` : '无过程' },
+      { text: status ? statusWord(status) : '' },
+    ],
+    // 只读工具：成败归状态胶囊，不占读数格（与 `mcp_reconnect` 同形）
+    state: outcomeState(result, env.ok, '已读取', '读取失败'),
+    sev: env.ok ? 0 : 3,
+    body: { kind: 'text', text },
+  }
+}
+
 /** 队友名册（`list_teammates`）：一行一个，空闲也要显示出来。 */
 export function listTeammatesView(_args: unknown, result: string | undefined): ToolView {
   const env = parseEnvelope(result)
@@ -305,7 +352,16 @@ export function listTeammatesView(_args: unknown, result: string | undefined): T
   }
 }
 
-/** 删除队友（`dismiss_teammate`）：`busy:true` 是「正在跑、需要 force」，不是故障。 */
+/**
+ * 删除队友（`dismiss_teammate`）：`busy:true` 是「正在跑、需要 force」，不是故障。
+ *
+ * 删除是**不可逆**的（会话与全部历史一起没了），因此后端的 `output` **已经**把删前最后一份
+ * 结论写进去了；载荷里那份 `last_result` 是给程序读的同一份文本。
+ *
+ * 所以展开体**只能有一条正文出口**（`bodyText(env)`）：再拿 `last_result` 拼一段，
+ * 两段逐字相同，用户点开看见同一份结论两遍（2026-12 审查 P2 实测）。
+ * 判据是「同一件事只画一次」——不是「把能拿到的字段都铺上去」。
+ */
 export function dismissTeammateView(args: unknown, result: string | undefined): ToolView {
   const a = argsOf(args)
   const env = parseEnvelope(result)

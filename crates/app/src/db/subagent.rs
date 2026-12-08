@@ -25,6 +25,13 @@ use super::*;
 /// 突然指向另一个队友）。
 pub const TEAM_SEQ_KEY_PREFIX: &str = "team_seq:";
 
+/// 单次读取队友过程读数的**硬**上行数（[`Db::run_transcript_rows`] 的夹取上限）。
+///
+/// 与工具侧的行数上限（`subagent::transcript::MAX_TRANSCRIPT_LINES`）同量级但刻意分开：
+/// 工具侧是「模型要多少」，这里防的是「调用方传一个荒谬的数字把整段历史拉进内存」。
+/// 多出来的一行是给「还有更早的」留的判据（调用方会传 `max_lines + 1`）。
+pub const MAX_TRANSCRIPT_ROWS: usize = 256;
+
 impl Db {
     /// 建一个**子代理会话**：`parent_session_id` 回指派发者。
     ///
@@ -192,6 +199,70 @@ impl Db {
         )?;
         let mut rows = stmt.query_map([child_session_id], |r| r.get::<_, String>(0))?;
         Ok(rows.next().transpose()?)
+    }
+
+    /// 队友**某一轮**的消息窗口（工具 `get_teammate_transcript` 的唯一数据源）。
+    ///
+    /// # 窗口的定义（三条，缺一就串味）
+    ///
+    /// - **起点**：该 run 的 `runs.user_message_id`（它自己那条指令）；为空时退回
+    ///   `messages.created_at >= runs.created_at`。两段都要有：字段为空是**真实形态**
+    ///   （`run_exec` 落库前一瞬、以及测试直接建 run 时），只靠字段会让窗口整段消失。
+    /// - **终点**：同会话**下一个** run 的 `user_message_id`（`created_at` / `id` 双键排序）；
+    ///   它为空时退回 `messages.created_at < nxt.created_at`；连下一个 run 都没有则不设上限。
+    ///   三档缺一不可：`user_message_id` 为 NULL 是**持久形态**（回填失败只 `warn`），
+    ///   只靠字段作上界会让判据变成「无上界」——下一轮的消息整段落进上一轮的读数里。
+    ///   两侧口径必须对称：起点有 `created_at` 兜底，终点也必须有。
+    /// - **可见性**：只取 `superseded_by IS NULL`。压缩掉的行不是模型当时看到的东西，
+    ///   把它们拼进来会让「它卡在哪一步」读错。
+    ///
+    /// # 为什么要单独一个查询，而不是 `load_history` 再切片
+    ///
+    /// 后者会把**整段**历史（含被取代行、含前几轮）拉进内存再丢，而 `messages` 是库里
+    /// 最长的表；队友会话可以被反复续接，行数没有上限。这里 `LIMIT` 直接压到库上
+    /// （多取一行由调用方判断是否还有更早的），单次代价与 `limit` 成正比。
+    ///
+    /// 返回序为**倒序**（最新一条在前）：调用方取的是「尾部 max_lines 条」，
+    /// 倒序 + LIMIT 恰好就是尾部，取完再反转即是时间序。
+    pub fn run_transcript_rows(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Message>> {
+        let limit = limit.clamp(1, MAX_TRANSCRIPT_ROWS) as i64;
+        let conn = self.lock()?;
+        // `cur` 为空（run 已不存在）时所有比较都是 NULL ⇒ 零行，不报错：
+        // 「任务没了」由调用方按 `get_run` 判，这里只负责取数。
+        let sql = format!(
+            "WITH cur AS (
+                 SELECT user_message_id AS umid, created_at AS cat FROM runs WHERE id = ?2
+             ), nxt AS (
+                 SELECT user_message_id AS umid, created_at AS cat FROM runs
+                  WHERE session_id = ?1
+                    AND (created_at > (SELECT cat FROM cur)
+                         OR (created_at = (SELECT cat FROM cur) AND id > ?2))
+                  ORDER BY created_at ASC, id ASC LIMIT 1
+             )
+             SELECT {cols}
+               FROM messages m
+              WHERE m.session_id = ?1
+                AND m.superseded_by IS NULL
+                AND CASE WHEN (SELECT umid FROM cur) IS NOT NULL
+                         THEN m.id >= (SELECT umid FROM cur)
+                         ELSE m.created_at >= (SELECT cat FROM cur) END
+                AND CASE WHEN (SELECT umid FROM nxt) IS NOT NULL
+                         THEN m.id < (SELECT umid FROM nxt)
+                         WHEN (SELECT cat FROM nxt) IS NOT NULL
+                         THEN m.created_at < (SELECT cat FROM nxt)
+                         ELSE 1 END
+              ORDER BY m.id DESC
+              LIMIT ?3",
+            cols = MESSAGE_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![session_id, run_id, limit], row_to_message)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// 已终态、却**没有任何交付认领**的子代理 run（周期维护自愈的输入）。

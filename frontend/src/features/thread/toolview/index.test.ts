@@ -157,6 +157,153 @@ describe('注册表：内置工具都有专属展示器', () => {
   })
 })
 
+/**
+ * 队友子系统的两条「再读」路径：**重读一份已经交付过的结论**、**读队友的过程**。
+ *
+ * 两条用例守的是同一个失败形态：载荷里有正文，展示器却画成空壳。它不报错、不影响功能，
+ * 只是用户点开卡片什么都看不到——而「看不到」与「队友根本没做完」长得一模一样。
+ *
+ * 每条用例都在注释里写明「改坏哪一处会让它变红」；这是它作为回归用例的唯一理由。
+ */
+describe('队友：重读结论与过程', () => {
+  it('get_teammate_transcript：折叠行有名字与行数，展开体是过程正文', () => {
+    // 改坏哪一处会红：`verb` 改回别的词、或 body 不再取 `bodyText(env)`（画成空壳）、
+    // 或行数改成「按正文行数」而忽略载荷里的真实读数。
+    const v = present(
+      'get_teammate_transcript',
+      { teammate: 'coder-0001' },
+      JSON.stringify({
+        ok: true,
+        has_result: true,
+        output:
+          '[队友过程] coder-0001（sess-1，run-1，状态 完成）\n▶ 指令: 核对构建脚本\n→ read_file {"path":"build.ps1"}',
+        lines: 3,
+        truncated: false,
+        teammate: { name: 'coder-0001', session_id: 'abcdef123456', run_id: 'r1', status: 'done' },
+      }),
+    )
+    expect(v.verb).toBe('队友过程')
+    expect(v.target).toBe('coder-0001')
+    // 读数格取载荷里的真实行数（截断时正文行数会少于它，两者不能混用）
+    expect(v.stats[0]?.text).toBe('3 行')
+    expect(v.stats[1]?.text).toBe('完成')
+    expect(v.body.kind).toBe('text')
+    expect(v.body.kind === 'text' ? v.body.text : '').toContain('▶ 指令')
+  })
+
+  it('get_teammate_transcript：行数取载荷读数而不是自己数正文，被截断要显式说出来', () => {
+    // 改坏哪一处会红：把 `raw.lines` 那一档删掉、只数正文行数 → 第一句从 40 行变成 2 行；
+    // 把 `truncated` 那段拼字删掉 → 也是。
+    // 口径（2026-12 审查 P3 校正）：`lines` 是**本次给出的行数**，真实回执里它与正文行数
+    // 通常相等；这里故意让两者不等，只为证明取值**来源**是载荷而不是自己的字符串计数。
+    // 真正说明「还有没给的」是 `truncated`——两份读数不能互相兼职。
+    const v = present(
+      'get_teammate_transcript',
+      { teammate: 'coder-0001' },
+      JSON.stringify({ ok: true, output: 'a\nb', lines: 40, truncated: true, teammate: { name: 'coder-0001' } }),
+    )
+    expect(v.stats[0]?.text).toBe('40 行 · 已截断')
+  })
+
+  it('get_teammate_transcript：载荷没给行数时按正文兜底', () => {
+    // 改坏哪一处会红：把兜底整行删掉 → 第一格变成「无过程」（一句话的正文不该读成没内容）。
+    const v = present(
+      'get_teammate_transcript',
+      { teammate: 'coder-0001' },
+      JSON.stringify({ ok: true, output: 'a\nb', teammate: { name: 'coder-0001' } }),
+    )
+    expect(v.stats[0]?.text).toBe('2 行')
+  })
+
+  it('get_teammate_transcript：结果没带名字时用入参里的队友名', () => {
+    // 改坏哪一处会红：target 只认 `teammate.name`、不看入参 `teammate` → 目标变成「（未指定）」。
+    const v = present(
+      'get_teammate_transcript',
+      { teammate: 'coder-0002' },
+      JSON.stringify({ ok: false, error: '没找到队友' }),
+    )
+    expect(v.target).toBe('coder-0002')
+    expect(v.state?.tone).toBe('fail')
+  })
+
+  it('wait_teammate：已交付过也带完整结论（改回空壳形状必须变红）', () => {
+    // 契约：`already_delivered` 只表示「这一轮不再重复交付」，载荷仍带完整正文。
+    // 改坏哪一处会红：① 展示器不再用 `bodyText(env)`（body 变空）；② 载荷改回旧空壳形状
+    //   （去掉 `output`）——两种都会让下面两句同时失败。
+    const v = present(
+      'wait_teammate',
+      { teammate: 'coder-0001' },
+      JSON.stringify({
+        ok: true,
+        has_result: true,
+        already_delivered: true,
+        delivered: false,
+        output: '结论正文：三处已改完，构建通过',
+        teammate: { name: 'coder-0001', session_id: 'abcdef123456', run_id: 'r1', status: 'done' },
+      }),
+    )
+    expect(v.state?.label).toBe('已交付过')
+    const body = v.body.kind === 'text' ? v.body.text : ''
+    expect(body).toBe('结论正文：三处已改完，构建通过')
+    expect(v.stats[1]?.text).toBe('1 行')
+  })
+
+  it('dismiss_teammate：删前最后一份结论在展开体里恰好出现一次', () => {
+    // 真实回执：后端已经把结论写进 `output`，`last_result` 是同一份文本的**机读副本**。
+    // 改坏哪一处会红：展开体再把 `last_result` 拼一段 → 计数从 1 变 2。
+    // 为何用**出现次数**而不是 `includes`：后者的反例是“同一段话跑两遍”，
+    // 而那正是本条要守的形态——`includes` 对它绿得毫无区别。
+    const conclusion = '最后结论：三处已核对完，无残留'
+    const v = present(
+      'dismiss_teammate',
+      { teammate: 'coder-0001' },
+      JSON.stringify({
+        ok: true,
+        deleted: true,
+        has_result: true,
+        output: `已删除「coder-0001」，历史已清。这是删前最后一份结论：\n${conclusion}`,
+        last_result: conclusion,
+        teammate: { name: 'coder-0001', session_id: 'abcdef123456', status: 'done' },
+      }),
+    )
+    expect(v.state?.label).toBe('已删除')
+    const body = v.body.kind === 'text' ? v.body.text : ''
+    expect(body.split(conclusion).length - 1).toBe(1)
+    expect(body).toContain('历史已清')
+  })
+
+  it('dismiss_teammate：没有删前结论时不自己编一段', () => {
+    // 反向面：没有结论的那次删除，展开体就是回执本身，不得多出一个「删前最后一份结论」小标题。
+    // 改坏哪一处会红：把 `last_result` 的拼接加回来（即使只有 `has_result` 为真时才拼，
+    // 也会让下面第一句的 `""` 变成一段废标题）。
+    const v = present(
+      'dismiss_teammate',
+      { teammate: 'coder-0001' },
+      JSON.stringify({
+        ok: true,
+        deleted: true,
+        has_result: false,
+        last_result: '',
+        output: '已删除「coder-0001」',
+      }),
+    )
+    const body = v.body.kind === 'text' ? v.body.text : ''
+    expect(body).toBe('已删除「coder-0001」')
+    expect(body).not.toContain('删前最后一份结论')
+  })
+
+  it('request_teammate：结果没给名字时用 name 别名占位', () => {
+    // 改坏哪一处会红：target 去掉 `nameArg` 这一档 → 目标退回「角色 reviewer」，
+    // 一次失败的申请会被读成「申请了一个 reviewer」。
+    const v = present(
+      'request_teammate',
+      { name: 'reviewer-x', role: 'reviewer' },
+      JSON.stringify({ ok: false, error: '名字已被占用' }),
+    )
+    expect(v.target).toBe('reviewer-x')
+  })
+})
+
 describe('parseCommandOutput：stdout/stderr/退出码', () => {
   it('两段都在时按标记切开', () => {
     const r = parseCommandOutput('--- stdout ---\nok line\n--- stderr ---\nbad line\n\nExit code: 1')
@@ -340,7 +487,16 @@ describe('present：ok:false 一律补失败胶囊（不论展示器是否自报
  * 或把 `resolveState` 改回「`state` 无条件优先」→ 本组红。
  */
 describe('协议类展示器：无结果时不自报成功', () => {
-  it.each(['mcp_reconnect', 'request_teammate', 'assign_task', 'wait_teammate', 'list_teammates', 'dismiss_teammate', 'todo_write'])(
+  it.each([
+    'mcp_reconnect',
+    'request_teammate',
+    'assign_task',
+    'wait_teammate',
+    'get_teammate_transcript',
+    'list_teammates',
+    'dismiss_teammate',
+    'todo_write',
+  ])(
     '%s 无结果时不得声明胶囊',
     (key) => {
       const v = present(key, {}, undefined)

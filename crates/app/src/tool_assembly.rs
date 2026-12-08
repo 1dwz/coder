@@ -102,5 +102,34 @@ pub fn append_subagent_defs(defs: &mut Vec<crate::contracts::ToolDef>, allowed: 
     }
 }
 
+/// 队友会话**不下发** `ask_user_question`。
+///
+/// 判据是「本会话不是队友会话」的反面（调用方用 [`crate::subagent::can_dispatch`] 算）。
+/// 为什么在**下发侧**再摘一次，而不是只靠执行期拒绝（`ask::execute` 的 `None` 分支）：
+///
+/// - 下发一个注定失败的工具有直接代价——模型会照描述调它，白付一轮 token 换一句拒绝；
+///   而这个工具的描述还写着「只在需要用户拍板时用」，它会让模型以为这条路是通的。
+/// - 队友的问题卡片落在**它自己的**会话里，而那个会话不进侧栏：用户在主视图根本
+///   看不到，只能挂到超时才收场（`subagent/tests.rs::子代理会话不挂提问通道` 记的正是这个形态）。
+///
+/// 两道都要留（防御纵深）：下发侧摘掉是「不诱发」，执行期拒绝是「幻觉也要拦住」——
+/// 模型仍可能凭历史记忆直接发一个同名调用。
+///
+/// `session` 为 `None`（工具清单 / `GET /api/tools`）时调用方不调本函数：
+/// 那份清单回答「有哪些能力」，与「这个会话给不给它」是两件事。
+pub fn drop_ask_def_for_subagent(defs: &mut Vec<crate::contracts::ToolDef>, is_subagent: bool) {
+    if !is_subagent {
+        return;
+    }
+    let before = defs.len();
+    defs.retain(|d| d.name != crate::ask::TOOL_NAME);
+    if defs.len() != before {
+        tracing::debug!(
+            removed = before - defs.len(),
+            "下发闸门：队友会话不下发 ask_user_question"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests;

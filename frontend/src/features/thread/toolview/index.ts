@@ -31,6 +31,7 @@ import { editFileView, listDirView, readFileView, writeFileView } from '@/featur
 import {
   assignTaskView,
   dismissTeammateView,
+  getTeammateTranscriptView,
   listTeammatesView,
   mcpReconnectView,
   requestTeammateView,
@@ -76,6 +77,7 @@ export const PRESENTERS: Record<string, Presenter> = {
   request_teammate: requestTeammateView,
   assign_task: assignTaskView,
   wait_teammate: waitTeammateView,
+  get_teammate_transcript: getTeammateTranscriptView,
   list_teammates: listTeammatesView,
   dismiss_teammate: dismissTeammateView,
 

@@ -377,10 +377,19 @@ pub(super) async fn execute_tool_round(
                         Ok(crate::subagent::wait(state, session_id, &args).await)
                     }
                     Some(name) if name == crate::subagent::LIST_TOOL => Ok(
-                        match crate::subagent::list(state, session_id) {
+                        match crate::subagent::list_for_tool(
+                            state,
+                            session_id,
+                            crate::subagent::tool_flag(&args, "include_summary"),
+                        ) {
                             Ok(v) => v,
                             Err(e) => serde_json::json!({ "ok": false, "error": format!("读取队友名册失败: {e}") }),
                         },
+                    ),
+                    // 过程读数：**只读**（不认领交付、不写库），所以放在同步分支里也不占
+                    // 交付次数。它答的是「它到底做了什么」，与 `wait` 的「它交付了什么」互补。
+                    Some(name) if name == crate::subagent::TRANSCRIPT_TOOL => Ok(
+                        crate::subagent::transcript(state, session_id, &args),
                     ),
                     Some(name) if name == crate::subagent::DISMISS_TOOL => Ok(
                         crate::subagent::dismiss(state, session_id, call_ctx.subagent_depth, &args),

@@ -10,6 +10,9 @@ A teammate is a real, named child session with a fixed role. It is **not** a one
   tool results and conclusions. It does not see the parent conversation.
 - Wait for the latest round with `wait_teammate(teammate=…)`; list the roster with
   `list_teammates()`; remove a teammate with `dismiss_teammate(teammate=…)`.
+- Read one round's **process** with `get_teammate_transcript(teammate=…)`: it is read-only (it
+  never counts as a delivery), and it answers "where did it stop, and was this number measured or
+  estimated" — inspect the few numbers you doubt instead of re-running the whole verification.
 - A teammate is busy while its latest run is `pending`/`running`; assigning to a busy teammate
   is rejected. Wait, or use another teammate.
 - Limits: at most 8 active teammates and 16 teammates in the roster per parent session.

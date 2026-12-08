@@ -1,0 +1,242 @@
+//! 派发与续接：真的建出子会话与 run、角色钉住、删除连带。
+//!
+//! 夹具与 import 由父模块 `subagent::tests` 提供（`use super::*;`）。
+
+use super::*;
+
+#[tokio::test]
+async fn 派发会真的建出子会话与任务并走spawn_run() {
+    let (state, parent, dir) = with_parent("sub-dispatch");
+    let out = super::request(&state, &parent, 0, &json!({"task": "核对一下构建脚本"}));
+    assert_eq!(out["ok"], true, "派发应成功: {out}");
+    let child = out["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
+    // 子会话必须回指派发者（否则右栏与回注都找不到它）。
+    let s = state.db.get_session(child).unwrap().expect("子会话应存在");
+    assert_eq!(s.parent_session_id.as_deref(), Some(parent.as_str()));
+    // 任务必须真的落在库里（不是只在返回值里）。
+    let run = state.db.get_run(run_id).unwrap().expect("子任务应存在");
+    assert_eq!(run.session_id, child);
+    assert!(
+        matches!(run.status.as_str(), "pending" | "running" | "done"),
+        "任务状态应是 pending/running/done 之一: {}",
+        run.status
+    );
+    // 收尾：本次派发真的启动了执行器（mock 分支），不等它跑完就取消，
+    // 免得它在测试结束时还在写库。
+    state.runs.request_cancel(run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 派发必须走登记回调而不是裸spawn() {
+    // 结构判据（不是行为测试）：跑一次真实派发要起执行器与 LLM，秒级到分钟级；
+    // 而「有没有裸 spawn」一旦被改回来不会有任何编译错误——只有真出事时才发现。
+    // 见 `.coder/memory/验证方法与工作区卫生.md`「不是所有改动都值得写行为测试」。
+    //
+    // 反向对照：把 `dispatch` 里那行 `state.runs.spawn_run(&run.id)` 换成
+    // `tokio::spawn(async {})` → 本用例红。
+    let src = include_str!("../../subagent.rs");
+    assert!(
+        !src.contains("tokio::spawn("),
+        "子代理派发不得裸 spawn：panic 后 finalize 不会执行，子会话的 \
+         idx_runs_one_active 会永久拦住它后续的每一次派发"
+    );
+    assert!(
+        src.contains("state.runs.spawn_run(&run.id)"),
+        "派发必须经 `RunManager::spawn_run`（登记的实现就是 agent::spawn_run，带 panic 兜底）"
+    );
+}
+
+/// 删父会话必须连带删掉它的子代理会话。
+///
+/// 为什么（7x24 的资源有界）：子代理会话不进侧栏，用户**没有单独的删除入口**；
+/// 父会话删掉后它们会变成「既看不见也删不掉」的孤儿——库只涨不缩，且没有任何界面
+/// 读数会提示。反向对照：把 `delete_session` 里那个 children 循环删掉 → 本用例红。
+#[test]
+fn 删父会话一并删掉子代理会话() {
+    let (state, parent, dir) = with_parent("sub-del-cascade");
+    let (child, _run) = seed_active_child(&state, &parent, "跟着父会话走");
+    state.db.delete_session(&parent).expect("删父会话失败");
+    assert!(state.db.get_session(&parent).unwrap().is_none());
+    assert!(
+        state.db.get_session(&child).unwrap().is_none(),
+        "子代理会话不得变成孤儿（它不在侧栏，用户删不掉它）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 派发者会话不存在时不回注也不建会话() {
+    let (state, parent, dir) = with_parent("sub-parent-gone");
+    let (child, run_id) = seed_active_child(&state, &parent, "孤儿");
+    state.db.finish_run_or_log(&run_id, "done", None);
+    state.db.delete_session(&parent).unwrap();
+    super::on_child_finished(&state, &child, &run_id, "done", None);
+    assert!(
+        state.db.get_session(&parent).unwrap().is_none(),
+        "回注不得把被删的父会话重建出来"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 派发可以指定角色：子会话的 `effective` 必须是它。
+///
+/// 守的失败模式：`role` 参数写进了工具定义、却没人读——计划里写了、描述里写了，
+/// 实际影响为零，而调用方以为派给了审查员。
+///
+/// 反向对照：把 `dispatch` 里那段 `session_roles::set` 删掉 → 本用例红
+/// （`effective` 会回落到全局默认 `coder`）。
+#[tokio::test]
+async fn 派发可指定角色且真的钉在子会话上() {
+    let (state, parent, dir) = with_parent("sub-role");
+    let out = super::request(
+        &state,
+        &parent,
+        0,
+        &json!({"task": "审一下这段代码的边界处理", "role": "reviewer"}),
+    );
+    assert_eq!(out["ok"], true, "派发应成功: {out}");
+    let child = out["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    assert_eq!(
+        crate::session_roles::effective(&state.db, child),
+        "reviewer",
+        "`effective` 是「子代理实际用谁」的唯一判据"
+    );
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
+    state.runs.request_cancel(run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- 派发指定角色
+
+/// 未知角色必须 `ok:false` 并**列出可选项**，不许静默回落到默认。
+///
+/// 回落是这里最坏的形态：「我派给了 reviewer，实际是 coder」，两边都看不出异常。
+/// 反向对照：把 `dispatch` 里的 `exists` 校验删掉（直接采用传入 id）→ 本用例红。
+#[tokio::test]
+async fn 派发未知角色报错并列出可选() {
+    let (state, parent, dir) = with_parent("sub-role-bad");
+    let out = super::request(
+        &state,
+        &parent,
+        0,
+        &json!({"task": "干点活", "role": "nope"}),
+    );
+    assert_eq!(out["ok"], false, "未知角色必须拒绝: {out}");
+    let msg = out["error"].as_str().unwrap_or_default();
+    assert!(msg.contains("nope"), "错误要点名用户给的那个 id: {msg}");
+    assert!(
+        msg.contains("reviewer") && msg.contains("coder"),
+        "错误里必须列出可选 id（模型据此改正，否则只能盲猜）: {msg}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 不指定角色 = 内置默认（`coder`），**并钉住**（不是「跟随全局默认」）。
+///
+/// 为什么是内置默认而不是继承父会话角色：入口角色只有通用执行者与编排者，
+/// 继承会让「编排者派出的子代理也自以为在编排」，而 `MAX_DEPTH` 只拦得住第二轮。
+///
+/// 反向对照（实测）：把 `bind` 整段删掉（不写绑定）→ 本用例红。
+/// 用例特意先把**全局默认**改成 `orchestrator`：不钉住时子代理会跟着变成 orchestrator，
+/// 差异因此可见——这也是本用例存在的理由（固定值断言本身在两种实现下都可能绿）。
+#[tokio::test]
+async fn 派发不指定角色就是内置默认() {
+    let (state, parent, dir) = with_parent("sub-role-default");
+    crate::roles::select(&state.db, "orchestrator").expect("设为编排者失败");
+    let out = super::request(&state, &parent, 0, &json!({"task": "干点活"}));
+    assert_eq!(out["ok"], true, "派发应成功: {out}");
+    let child = out["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    assert_eq!(
+        crate::session_roles::effective(&state.db, child),
+        crate::roles::DEFAULT_ID,
+        "缺省角色必须是内置默认，且不能被全局默认带走"
+    );
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
+    state.runs.request_cancel(run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 续接在**同一个子会话**里建新 run：历史保留，新指令只追加，不新建队友。
+#[tokio::test]
+async fn 续接在同一子会话里承接历史() {
+    let (state, parent, dir) = with_parent("team-continue");
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    let child = idle["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+
+    // 模拟第一轮：任务、结论都落库，run 终态。
+    let run1 = state
+        .runs
+        .create_with_images(child, "第一轮任务", None)
+        .expect("建第一轮失败");
+    state
+        .db
+        .insert_message(
+            child,
+            crate::db::NewMessage {
+                role: "user",
+                content: Some("第一轮任务"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .db
+        .insert_message(
+            child,
+            crate::db::NewMessage {
+                role: "assistant",
+                content: Some("第一轮结论：A 已修好"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state.db.finish_run_or_log(&run1.id, "done", None);
+
+    let out = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "把 A 再加一个回归测试" }),
+    );
+    assert_eq!(out["ok"], true, "续接应成功: {out}");
+    let child2 = out["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    assert_eq!(child2, child, "续接必须落在同一个子会话，而不是新建一个");
+    let run2 = state
+        .db
+        .get_run(out["teammate"]["run_id"].as_str().expect("缺 run_id"))
+        .unwrap()
+        .expect("第二轮 run 应存在");
+    assert_eq!(run2.user_content, "把 A 再加一个回归测试");
+    assert_ne!(run2.id, run1.id, "续接必须是新 run");
+
+    let history = state.db.load_history(child).unwrap();
+    let text: Vec<&str> = history
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    assert!(text.contains(&"第一轮任务"), "历史缺第一轮任务: {text:?}");
+    assert!(
+        text.contains(&"第一轮结论：A 已修好"),
+        "续接必须承接第一轮结论: {text:?}"
+    );
+    assert_eq!(
+        crate::session_roles::effective(&state.db, child),
+        "coder",
+        "续接不能改变角色绑定"
+    );
+    state.runs.request_cancel(&run2.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
