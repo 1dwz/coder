@@ -85,3 +85,27 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
 2026-12-07 实测：`UserPromptSubmit` / `PostToolUse` / `Stop` 三个事件都真跑过，单次几十毫秒，
 不拖慢工具轮；它的 LLM 审查分支（Stop / commit）因 pip 装 agent-sdk 超时不可用——那是插件
 自己的限制（`~/.claude/security/agent-sdk-venv.timeout`），不是本仓的。
+
+## 两个「守卫可以被打日志这件事本身解除」的洞（2026-12 对抗审查已修）
+
+1. **批量编辑只过了一个文件**。`edit_file` 支持 `files[]` 一次改多个文件，而
+   `claude_input` 只把**顶层** `path` 译成 `file_path`。于是「只允许改工作区里的文件」这类守卫
+   看到的是顶层那个文件、验过并放行，实际写的却是 `files[]` 里的另一个路径——事后 `ran=1`、
+   `errors` 空，与「守卫真的通过了」完全同形。现在 `matcher::edit_batch_targets` 把每个文件
+   拆成一个 target 逐次过 `PreToolUse`，任一个 deny 即整批拒绝。
+   **为什么不把多路径塞进一个 `file_path`**：所有按单路径写的前缀匹配守卫会集体失效。
+   批量形态下 hook 的 `updatedInput` 无法合并回整批 → 忽略并 `warn!`（静默忽略更糟）。
+2. **输出超限时拒绝被当成放行**。`hooks/exec.rs` 里读 stdout 的 `let read_out = tokio::spawn(...)` 块用的是 `take(MAX_OUTPUT_BYTES)`，读满即当 EOF。
+   一个「先打大段日志、最后才写 deny JSON」的 hook 于是得到一个**没有结论**的输出，
+   而旧代码把「没有结论」当放行。现在多读 1 字节判截断（`RunOutput::stdout_truncated`），
+   截断即 fail-closed，理由点名「超过 64 KiB」与修法。
+   **代价有意接受**：爱打印的 hook 会开始拦——但多拦一次会立刻撞上点名原因，该拦没拦则完全静默。
+
+## 门禁陷阱：`#[cfg(test)]` 之后的用例要真的在模块里
+
+`noBareUnwrap.test.mjs` 按花括号配平剥掉 `#[cfg(test)]` 后面的那个块。若用例被追加到
+**文件末尾**而 `mod tests` 的闭括号在它前面，用例就落在模块外：编译能过（`#[test]` 仍生效），
+但门禁把它的 `.unwrap()` 当成生产代码 → 红。症状是「门禁说我用了裸 unwrap，可那一行明明是测试」。
+判据：`rustfmt` 不会帮你发现，`cargo test` 也不会；只有门禁会。
+
+
