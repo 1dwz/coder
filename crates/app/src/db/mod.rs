@@ -69,6 +69,7 @@ pub use self::types::MessageNotInSession;
 pub use self::types::NewMessage;
 pub use self::types::QueueFull;
 pub use self::types::Run;
+pub use self::types::RunEvent;
 pub use self::types::RunInput;
 pub use self::types::Session;
 pub use self::types::SessionBusy;

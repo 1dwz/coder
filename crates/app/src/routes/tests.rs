@@ -554,6 +554,105 @@ async fn 终态摘要可作为合法终态事件重放() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 读一帧 SSE（活跃 run 的流不会自行结束，只能逐帧取，不能 `to_bytes` 到底）。
+async fn read_sse_frame(body: &mut axum::body::Body) -> String {
+    use http_body::Body as _;
+    use std::pin::Pin;
+    let frame = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)),
+    )
+    .await
+    .expect("等待 SSE 帧超时（活跃 run 不应自行收尾）")
+    .expect("SSE 流提前结束")
+    .expect("SSE 帧错误");
+    let data = frame.into_data().expect("应是 data 帧");
+    String::from_utf8_lossy(&data).into_owned()
+}
+
+/// 订阅起点快照：`since=0` 的第一帧必须是 `blocks_persisted`，且**先于任何重放帧**。
+///
+/// 守的失败模式（2026-12-08 操作者报「瞬间渲染出一大堆等待的命令 又瞬间消失」）：
+/// 重放按事件日志顺序先发 `block_start`、后发对应的 `block_persisted`，而前端逐帧
+/// 归约、边收边渲染。于是**早已落库**的历史工具块会先以「运行中」卡片出现，等声明
+/// 到达才被摘掉——运行中的会话切回 / F5 时整屏闪一下。快照必须排在所有重放帧之前，
+/// 前端才能从第一帧起就把它们判为历史（内容由 `/messages` 的历史行承载）。
+///
+/// 反向对照：删掉 `if since == 0 { … persisted_snapshot_payload … }` 那段 / 把它移到
+/// 重放循环之后 → 第一条断言红（首帧变成 `block_start`）。
+#[tokio::test]
+async fn 订阅起点快照先于任何重放帧() {
+    let (state, dir) = crate::test_support::state("persisted-snapshot");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "进行中", None).unwrap();
+    db.update_run_status(&run.id, "running").unwrap();
+    // 一条历史工具块 + 它的落库声明（重放顺序：块开启在前、声明在后）
+    db.append_run_event(
+        &run.id,
+        r#"{"type":"block_start","block_id":"tool-1","block_type":"tool","status":"running","data":{}}"#,
+    )
+    .unwrap();
+    db.append_run_event(
+        &run.id,
+        r#"{"type":"block_persisted","message_id":7,"block_ids":["tool-1"]}"#,
+    )
+    .unwrap();
+    db.append_run_event(
+        &run.id,
+        r#"{"type":"block_start","block_id":"tool-2","block_type":"tool","status":"running","data":{}}"#,
+    )
+    .unwrap();
+
+    let resp = runs::run_events(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        HeaderMap::new(),
+        AxumQuery(RunEventsQuery { since: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let first = read_sse_frame(&mut body).await;
+    assert!(
+        first.contains("\"type\":\"blocks_persisted\"") && first.contains("\"tool-1\":7"),
+        "首帧必须是订阅起点快照并带上已有映射: {first:?}"
+    );
+    assert!(
+        !first.contains("block_start"),
+        "快照必须排在所有重放帧之前，首帧不得是 block_start: {first:?}"
+    );
+    let second = read_sse_frame(&mut body).await;
+    assert!(
+        second.contains("\"type\":\"block_start\"") && second.contains("\"block_id\":\"tool-1\""),
+        "快照之后才按日志顺序重放: {second:?}"
+    );
+
+    // since>0（断线续传）不发快照：客户端本就持有此前累积的同一份映射。
+    let events = db.list_run_events(&run.id, 0).unwrap();
+    let resp2 = runs::run_events(
+        State(state),
+        AxumPath(run.id.clone()),
+        HeaderMap::new(),
+        AxumQuery(RunEventsQuery {
+            since: Some(events[1].id),
+        }),
+    )
+    .await;
+    let mut body2 = resp2.into_body();
+    let resumed = read_sse_frame(&mut body2).await;
+    assert!(
+        !resumed.contains("blocks_persisted"),
+        "续传不应重复下发起点快照: {resumed:?}"
+    );
+    assert!(
+        resumed.contains("\"block_id\":\"tool-2\""),
+        "续传应直接从游标之后重放: {resumed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 回归护栏：会话仍在跑时，`GET /messages` 不得把进行中的工具调用写成中断占位。
 ///
 /// 实测（2026-09-21）：进程一直活着，一个长工具尚未返回，刷新会话却看到

@@ -168,6 +168,33 @@ describe('pendingBlocks：按后端声明摘掉已落库的块', () => {
   })
 })
 
+describe('persistedAtSubscribe：订阅起点快照让历史块从第一帧起就不渲染', () => {
+  it('历史快照还没加载（rows 为空）也必须摘掉——否则重放会整屏闪出「运行中」', () => {
+    // 2026-12-08 操作者报：「瞬间渲染出一大堆等待的命令 又瞬间消失」。
+    // since=0 重放按日志顺序先发 block_start、后发 block_persisted；这些块在订阅前
+    // 就已落库，本端从未把它们当成「正在流的内容」渲染过。
+    const blocks: Block[] = [text('b1', '旧正文'), tool('b-tool', 'call-A', 'running')]
+    const persisted = { b1: 100, 'b-tool': 101 }
+    const atSubscribe = new Set(['b1', 'b-tool'])
+
+    expect(pendingBlocks([], blocks, persisted, atSubscribe)).toEqual([])
+    // 对照：同一输入不走快照时必须保留（旧规则：行还没进快照，先摘会闪）。
+    // 反向对照：删掉 `pendingBlocksWith` 里 `persistedAtSubscribe.has(b.id)` → 上面那条红。
+    expect(pendingBlocks([], blocks, persisted).map((b) => b.id)).toEqual(['b1', 'b-tool'])
+  })
+
+  it('快照之外的实时落库仍走「等历史快照确认」的旧规则', () => {
+    // 订阅之后才流过的内容不能被这条新判据误摘：它只有 live 这一份（行还没进快照）。
+    const blocks: Block[] = [text('b-live', '刚落库'), text('b-flight', '流式中')]
+    const persisted = { 'b-live': 200 }
+    const atSubscribe = new Set<string>()
+    expect(pendingBlocks([], blocks, persisted, atSubscribe).map((b) => b.id)).toEqual([
+      'b-live',
+      'b-flight',
+    ])
+  })
+})
+
 describe('indexHistory：历史快照的读数', () => {
   it('assistant 行取自己的 id，工具行取结果行的 id，占位行不入索引', () => {
     const idx = indexHistory([
@@ -186,8 +213,8 @@ describe('indexHistory：历史快照的读数', () => {
   })
 })
 
-describe('pendingCallIds：live 里正在渲染的调用', () => {
-  it('只列工具块，且入参是过滤后的 live（已落库的调用不在其中）', () => {
+describe('pendingCallIds：live 里出现过的调用（入参是全部 live 块）', () => {
+  it('只列工具块；调用是否已落库不影响——占位行要藏是另一件事', () => {
     const blocks: Block[] = [
       text('b1', '正文'),
       tool('b-tool', 'call-A', 'running'),

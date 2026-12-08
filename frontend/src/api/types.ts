@@ -858,6 +858,16 @@ export type ChatEvent =
    * 压缩取代让行消失），猜错的症状就是「插入的气泡跑到更早的内容之前」。
    */
   | { type: 'block_persisted'; message_id: number; block_ids: string[] }
+  /**
+   * 订阅起点快照：`since=0` 重放**之前**先到的「已经落库的块」聚合表
+   * （`block_id → messages.id`）。
+   *
+   * 它与后续逐条到达的 `block_persisted` 同源，但到达顺序不同：重放按日志顺序先发
+   * `block_start`、后发声明，客户端逐帧渲染会把早已落库的历史工具块先画成「运行中」，
+   * 声明到达后再摘掉——正是「一大堆等待的命令瞬间出现又瞬间消失」。本快照让这些块
+   * 从第一帧起就被判为历史（见 `live/reduce.ts` 的 `persistedAtSubscribe`）。
+   */
+  | { type: 'blocks_persisted'; blocks: Record<string, number> }
   | { type: 'compacted'; dropped_count: number; tokens_before: number; tokens_after: number; summary_id?: number | null }
   | { type: 'cancelled' }
   | { type: 'session_title'; session_id: string }

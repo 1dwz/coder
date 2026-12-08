@@ -89,6 +89,10 @@ CREATE INDEX idx_run_events_run ON run_events(run_id, id);
   「这个块的内容已成历史行」是 `block_persisted`（带 `message_id` 与 `block_ids`，
   前端只凭它把 live 块换成消息列表里的那一行；成因与判据见
   `.coder/memory/前端流式与消息流.md` 的「live 与 DB 的双重渲染」）；另有 `usage` / `error` / `done`。
+  `since=0` 重放前另有**一帧没有 seq 的 `blocks_persisted` 快照**（`block_id → messages.id`）：
+  重放按日志顺序先发块开启、后发落库声明，逐帧渲染会把早已落库的历史工具块先画成
+  「运行中」再撤掉（切回运行中会话 / F5 时整屏闪一下）；快照让前端从第一帧起就把这些块
+  判为历史。它只是对「订阅那一刻库里已有什么」的聚合陈述，不推进客户端游标。
   早期曾为每一种事实同时发一条 legacy 事件（`delta` / `tool_start` / `tool_result`）与一条 typed 事件，
   造成「正文翻倍」这类线上缺陷；双发已归一，旧类型在启动迁移时清除。
   `block_persisted` 与 `block_done` **不可合并**：前者比后者晚一次 DB 写，提前摘掉 live 块会让内容闪一下。

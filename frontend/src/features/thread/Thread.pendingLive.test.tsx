@@ -181,4 +181,45 @@ describe('流式期不重复渲染已落库内容', () => {
     // 而且留下的必须是 live 那张（可作答）。历史占位行没有 runId，不会有提交按钮。
     expect(container.querySelector('.f-live .f-tool')).toBeTruthy()
   })
+
+  it('订阅起点快照里的历史工具块从第一帧起就不渲染（重放不再闪出「运行中」）', () => {
+    // 操作者症状（2026-12-08）：「有时候会瞬间渲染出一大堆等待的命令 又瞬间消失」。
+    // 成因：`since=0` 重放按事件日志顺序先发 `block_start`、后发 `block_persisted`，
+    // 逐帧渲染会把**早已落库**的历史工具块先画成「运行中」卡片，声明到达后再摘掉。
+    // 修法：服务端在重放前先发 `blocks_persisted` 快照（`block_id → messages.id`），
+    // 前端把快照里的块从第一帧起就判为历史（`pendingLive.ts`）。
+    //
+    // 这里按真实到达顺序驱动 store：快照 → block_start（声明还没到）→ 渲染。
+    // 历史快照故意**不含结果行**（切回会话时读到的是旧缓存）：此时 `cut()` 会为
+    // assistant 的 tool_calls 产出一张「等待」占位行——它和重放出来的运行中卡一样是
+    // 假事实，两张都必须不出现（都由「全部 live 块」的 `pendingCallIds` 兜住）。
+    // 反向对照：删掉 `persistedAtSubscribe.has(b.id)` → 运行中卡出现（1 张）；
+    // 把 `pendingCallIds` 改回只吃过滤后的 `liveBlocks` → 占位行出现（1 张）。两条都红。
+    const calls = JSON.stringify([
+      {
+        id: 'call-A',
+        type: 'function',
+        function: { name: 'run_command', arguments: '{"command":"echo hi"}' },
+      },
+    ])
+    useLive.getState().begin('s1', 'r1')
+    useLive.getState().apply({ type: 'blocks_persisted', blocks: { 'b-tool': 3 } }, null)
+    useLive.getState().apply(
+      {
+        type: 'block_start',
+        block_id: 'b-tool',
+        block_type: 'tool',
+        status: 'running',
+        data: { call_id: 'call-A', tool: 'run_command', args: { command: 'echo hi' } },
+      },
+      1,
+    )
+    const { container } = renderWith([
+      msg({ role: 'user', id: 1, content: '开始' }),
+      msg({ role: 'assistant', id: 2, content: null, tool_calls: calls }),
+    ])
+
+    expect(container.querySelectorAll('.f-tool')).toHaveLength(0)
+    expect(container.querySelector('.f-live .f-tool')).toBeNull()
+  })
 })

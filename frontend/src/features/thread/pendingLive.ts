@@ -28,6 +28,13 @@ import type { Block } from '@/live/reduce'
  *
  * 两步合起来：`persisted[blockId] === messageId` 且 `messageId ∈ 快照`。
  *
+ * **例外：订阅起点快照里的块无条件摘**（2026-12-08）。`since=0` 重放按日志顺序
+ * 先发 `block_start`、后发 `block_persisted`，逐帧渲染会让**订阅前就已落库**的历史
+ * 工具块先以「运行中」出现、声明到达后再消失——切回运行中会话 / F5 时整屏闪一下。
+ * 这些块在本端从未作为「正在流的内容」出现过，第 2 步的防闪保护对它们不适用：
+ * 它们的内容在任何时刻都由历史行（或被取代后的检查点）承载。后端在重放前用
+ * `blocks_persisted` 首帧把这份集合交过来（`LiveState.persistedAtSubscribe`）。
+ *
  * # 为什么不能再用「正文全等 / call_id」去猜（旧实现的失败面，已删除）
  *
  * 旧判据是「历史里存在一条内容完全相同的 assistant 行 / 一个有结果的 tool 行」。它建立在
@@ -50,8 +57,9 @@ export function pendingBlocks(
   rows: readonly Row[],
   blocks: readonly Block[],
   persisted: PersistedBlocks,
+  persistedAtSubscribe: ReadonlySet<string> = new Set(),
 ): Block[] {
-  return pendingBlocksWith(indexHistory(rows), blocks, persisted)
+  return pendingBlocksWith(indexHistory(rows), blocks, persisted, persistedAtSubscribe)
 }
 
 /** 后端声明的对应关系：`block_id` → `messages.id`。 */
@@ -110,9 +118,18 @@ export function pendingBlocksWith(
   index: HistoryIndex,
   blocks: readonly Block[],
   persisted: PersistedBlocks,
+  /**
+   * 订阅起点快照里已落库的块（`blocks_persisted` 首帧）。传空集 = 旧行为。
+   *
+   * 对这些块**不再看历史快照**：它们在订阅之前就是历史了，本端从未把它们的 live
+   * 副本当成「正在流的内容」渲染过；若等快照确认再摘，重放期间会先把整段历史画成
+   * 「运行中」再撤销——那正是用户看到的闪烁。
+   */
+  persistedAtSubscribe: ReadonlySet<string> = new Set(),
 ): Block[] {
   if (blocks.length === 0) return []
   return blocks.filter((b) => {
+    if (persistedAtSubscribe.has(b.id)) return false
     const messageId = persisted[b.id]
     if (messageId === undefined) return true
     if (index.visible.has(messageId)) return false
@@ -121,14 +138,17 @@ export function pendingBlocksWith(
 }
 
 /**
- * live 里**尚未被历史承载**的工具调用 id（供 `Thread` 抑制历史里的占位工具行）。
+ * live 里出现过的工具调用 id（供 `Thread` 抑制历史里的占位工具行）。
  *
- * 为什么要抑制：`cut()` 对「assistant 声明了 tool_calls、结果行还没落库」也会产出一行
- * `tool`（`result === undefined`）。那一行是**进行中**的占位，而 live 里同一调用有一张
- * 完整卡（带作答入口、带进度）。两者同时渲染 = 同一次调用两张卡。
+ * 为什么要抑制：`cut()` 对「assistant 声明了 tool_calls、**当前快照里**还没有结果行」
+ * 会产出一行 `tool`（`result === undefined`）。那一行是**进行中**的占位，而 live 里同一
+ * 调用有完整状态。两者同时渲染 = 同一次调用两张卡。
  *
- * 入参必须是**已经滤掉已落库块**的那一份（`Thread` 的 `liveBlocks`）：那一份里出现的
- * 调用才轮到 live 渲染；已落库的调用不在其中，历史行照常渲染。
+ * 入参是**全部 live 块**（`Thread` 的 `mine.blocks`），不是过滤后的渲染集合：
+ * 订阅起点快照里已落库的调用虽不再渲染 live 副本，但它的结果行可能还没进当前历史
+ * 快照（切会话读到旧缓存），`cut()` 仍会产出那张「等待」占位——它同样是假事实
+ * （服务端已声明结果行存在），必须一起藏掉（2026-12-08）。等重拉带回结果行，
+ * 历史行照常渲染。
  */
 export function pendingCallIds(blocks: readonly Block[]): ReadonlySet<string> {
   const ids = new Set<string>()

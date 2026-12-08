@@ -18,7 +18,7 @@ use crate::agent;
 
 use crate::state::SharedState;
 
-use crate::event::{stream_error_payload, stream_retryable_error_payload};
+use crate::event::{stream_error_payload, stream_retryable_error_payload, ChatEvent};
 
 use super::{bad_request, error_response, server_err, session_not_found, validate_input};
 
@@ -454,6 +454,39 @@ pub(super) async fn run_status(
     }
 }
 
+/// 从重放窗口聚合成 [`ChatEvent::BlocksPersisted`] 快照的载荷（`since=0` 时先于重放发送）。
+///
+/// 只解析前缀命中的 `block_persisted` 帧：它们是**每行落库一条、体积很小**的声明，
+/// 而 `block_done` 可能带着整段工具结果——不能为了做快照把每一帧都反序列化一遍。
+/// serde 的内部标签（`tag = "type"`）恒定排在 JSON 最前，因此前缀筛查是可靠的；
+/// 任何一条解析失败都**跳过而不中断**：快照只影响「少闪一下」，绝不值得让流失败。
+///
+/// 返回 `None` 表示这个窗口里没有已落库的块（新 run 的前几秒就是这种形态）。
+fn persisted_snapshot_payload(events: &[crate::db::RunEvent]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Persisted {
+        message_id: i64,
+        #[serde(default)]
+        block_ids: Vec<String>,
+    }
+    let mut blocks = std::collections::BTreeMap::new();
+    for e in events {
+        if !e.payload.starts_with(r#"{"type":"block_persisted""#) {
+            continue;
+        }
+        let Ok(p) = serde_json::from_str::<Persisted>(&e.payload) else {
+            continue;
+        };
+        for id in p.block_ids {
+            blocks.insert(id, p.message_id);
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&ChatEvent::BlocksPersisted { blocks }).ok()
+}
+
 /// 任务事件流（SSE）：① 重放 DB（id > since，无容量上限）→ ② 切实时广播（seq 去重）。
 /// 广播丢帧（Lagged）回 DB 补齐；无活跃执行者时退化为 DB 轮询；任务终态后正常收尾。
 /// 客户端断开只断订阅，任务不受影响。每条事件的 id = seq（Last-Event-ID 断点续传）。
@@ -521,6 +554,23 @@ pub(super) async fn run_events(
         // ① DB 重放（起点之后全部历史，无容量问题）
         match state.db.list_run_events(&run_id, since) {
             Ok(events) => {
+                // ⓪ **订阅起点快照先于任何重放帧**（`since=0` 才需要）。
+                //
+                // 重放严格按事件日志顺序，而日志里 `block_start` 在前、`block_persisted`
+                // 在后（后者要等落库）。逐帧渲染的客户端会把早已落库的历史工具块先画成
+                // 「运行中」卡片，声明到达后再摘掉——F5 / 切回运行中会话时整屏闪一下
+                // （2026-12-08 操作者报「一大堆等待的命令瞬间出现又瞬间消失」）。
+                //
+                // 快照没有 seq（`tx.send((None, ...))`）：它不是日志里的事实，只是对
+                // 「此刻库里已有什么」的聚合陈述，不能推进客户端的重放游标。
+                // `since>0` 的续传客户端已经持有此前累积的同一份映射，不必重发。
+                if since == 0 {
+                    if let Some(payload) = persisted_snapshot_payload(&events) {
+                        if tx.send((None, payload)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
                 for e in events {
                     // 结构化 seq 直接来自 run_events.id，避免下游为取 id 再解析整条 payload
                     if tx.send((Some(e.id), e.payload)).await.is_err() {

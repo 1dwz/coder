@@ -123,19 +123,35 @@ export function Thread({ sessionId }: { sessionId: string }) {
    */
   const historyIndex = useMemo(() => indexHistory(rows), [rows])
   const liveBlocks = useMemo(
-    () => (mine ? pendingBlocksWith(historyIndex, mine.blocks, mine.persisted) : []),
-    [historyIndex, mine?.blocks, mine?.persisted],
+    () =>
+      mine
+        ? pendingBlocksWith(
+            historyIndex,
+            mine.blocks,
+            mine.persisted,
+            mine.persistedAtSubscribe,
+          )
+        : [],
+    [historyIndex, mine?.blocks, mine?.persisted, mine?.persistedAtSubscribe],
   )
   /**
    * 交给 DOM 的历史行。
    *
-   * 与 `rows` 的唯一差别：**live 里正在渲染的那次工具调用**，其在历史里的占位行
+   * 与 `rows` 的唯一差别：**live 里出现过的工具调用**，其在历史里的占位行
    * （`result === undefined`）要藏掉——否则同一次调用会同时出现两张卡：历史那张是
    * 只读占位（拿不到 `runId`，也就没有作答入口与进度），live 那张才是完整的。
    *
    * 只藏**没有结果**的占位行；有结果的是历史事实。
+   *
+   * 入参是**全部 live 块**而不是过滤后的 `liveBlocks`（2026-12-08）：已落库的调用
+   * 虽不再渲染 live 副本，但它的结果行可能还没进当前历史快照（切会话读到旧缓存），
+   * `cut()` 会为它产出一张「等待」占位——那张同样是假事实，必须一起藏掉。等
+   * `/messages` 重拉把结果行带回来后，历史行照常渲染。
    */
-  const pendingCalls = useMemo(() => pendingCallIds(liveBlocks), [liveBlocks])
+  const pendingCalls = useMemo(
+    () => pendingCallIds(mine?.blocks ?? []),
+    [mine?.blocks],
+  )
   const renderRows = useMemo(
     () =>
       pendingCalls.size === 0

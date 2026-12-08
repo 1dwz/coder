@@ -82,6 +82,17 @@ export type LiveState = {
    * 留在 `rows` 之后——表现为「插入的气泡跑到了更早的内容之前」。
    */
   persisted: Readonly<Record<string, number>>
+  /**
+   * **订阅那一刻就已经落库**的块 id（来自 `blocks_persisted` 起点快照）。
+   *
+   * 与 `persisted` 的差别是**时机**：这些块在本端订阅之前就是历史了，本端从未把它们
+   * 当过「正在流式的内容」渲染。因此它们不需要「等历史快照确认再摘」的保护——那条
+   * 保护是为了避免**刚流过的**内容闪一下；若对重放块也照此办理，反而会把整段历史
+   * 先画成「运行中」再摘掉，制造相反的闪烁（2026-12-08 实测症状）。
+   *
+   * 判据见 `features/thread/pendingLive.ts::pendingBlocksWith`。
+   */
+  persistedAtSubscribe: ReadonlySet<string>
   /** 需要重拉会话列表的信号（标题生成） */
   refreshSessions: number
   /**
@@ -116,6 +127,7 @@ export function initLive(ctx: { sessionId: string; runId: string; now: number })
     refreshMessages: 0,
     refreshSessions: 0,
     persisted: {},
+    persistedAtSubscribe: new Set(),
     goalStatus: null,
     startedAt: ctx.now,
   }
@@ -319,6 +331,24 @@ function reduceCore(state: LiveState, ev: ChatEvent | TerminalEvent, ctx: Ctx): 
       const persisted: Record<string, number> = { ...state.persisted }
       for (const id of ids) persisted[id] = e.message_id
       return { ...state, persisted, refreshMessages: state.refreshMessages + 1 }
+    }
+    case 'blocks_persisted': {
+      // 订阅起点快照（`since=0` 重放的首帧，先于任何 `block_start`）。
+      // 合并进映射，并把这些 id 记进「订阅前就已经是历史」的集合——渲染层对它们
+      // 不再等历史快照确认（见 `pendingLive.ts` 的判据与实测症状）。
+      //
+      // **不自增 `refreshMessages`**：这些行属于挂载时那次 `/messages` 拉取，
+      // 逐条触发重拉只会在重放期间制造请求风暴；后续逐条到达的 `block_persisted`
+      // 仍照旧自增（它们才是「刚刚落库」的信号）。
+      const entries = Object.entries(e.blocks ?? {})
+      if (entries.length === 0) return state
+      const persisted: Record<string, number> = { ...state.persisted }
+      const atSubscribe = new Set(state.persistedAtSubscribe)
+      for (const [id, messageId] of entries) {
+        persisted[id] = messageId
+        atSubscribe.add(id)
+      }
+      return { ...state, persisted, persistedAtSubscribe: atSubscribe }
     }
     case 'compacted':
     case 'context_injected':

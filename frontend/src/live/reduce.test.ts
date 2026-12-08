@@ -246,6 +246,37 @@ describe('终态与状态机', () => {
     })
   })
 
+  describe('blocks_persisted（订阅起点快照）', () => {
+    it('合并映射，并把这些块记入「订阅前已是历史」集合', () => {
+      const s = feed([
+        { type: 'blocks_persisted', blocks: { b1: 100, b2: 101 } },
+        { type: 'block_start', block_id: 'b1', block_type: 'text', status: 'running', data: {} },
+      ])
+      expect(s.persisted).toEqual({ b1: 100, b2: 101 })
+      expect([...s.persistedAtSubscribe].sort()).toEqual(['b1', 'b2'])
+    })
+
+    it('不自增 refreshMessages：这些行属于挂载时那次拉取，逐条重拉只会制造请求风暴', () => {
+      // 独立于 `block_persisted`（那条是「刚刚落库」，必须重拉）。
+      const s = feed([{ type: 'blocks_persisted', blocks: { b1: 1 } }])
+      expect(s.refreshMessages).toBe(0)
+    })
+
+    it('空快照不改状态（新 run 的前几秒没有可声明的块）', () => {
+      const s = feed([{ type: 'blocks_persisted', blocks: {} }])
+      expect(s.persisted).toEqual({})
+      expect(s.persistedAtSubscribe.size).toBe(0)
+    })
+
+    it('不改原状态（纯函数）', () => {
+      const before = fresh()
+      const after = reduce(before, { type: 'blocks_persisted', blocks: { b1: 3 } } as ChatEvent, ctx())
+      expect(before.persisted).toEqual({})
+      expect(before.persistedAtSubscribe.size).toBe(0)
+      expect(after.persisted).toEqual({ b1: 3 })
+    })
+  })
+
   it('error 与 cancelled 是两个不同的终态，且都不会显示成 done', () => {
     const err = feed([{ type: 'error', message: '上游 429' }])
     expect(err.status).toBe('error')
