@@ -247,7 +247,21 @@ pub(crate) async fn serve_swappable(listener: LanListener, app: axum::Router) {
                         hyper_util::rt::TokioExecutor::new(),
                     );
                     // 零字节连接 / 慢头部：hyper 1.x 的默认值是 `None`（无限等）。
-                    builder.http1().header_read_timeout(HEADER_READ_TIMEOUT);
+                    //
+                    // **`header_read_timeout` 必须配一个 `Timer`**（`TokioExecutor` 只实现
+                    // `Executor`，不实现 `hyper::rt::Timer`）。少了这个 `.timer(...)`，
+                    // hyper 在需要计时的时候直接拿不到 timer，于是**每一条连接都当场
+                    // 出错关闭**——实测症状是客户端连上之后一个字节都收不到就被 RST，
+                    // 而进程、任务、日志全都正常（`连接处理结束` 只走 `debug!`，默认不落盘）。
+                    // 这一条在任何单元用例里都测不出来，只能靠真实往返（见本模块末尾的
+                    // `serve_swappable` 用例）与部署后探针。
+                    let timer = || hyper_util::rt::TokioTimer::new();
+                    builder
+                        .http1()
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .timer(timer());
+                    // HTTP/2 分支同样需要 timer（auto builder 会按协商结果走其中之一）。
+                    builder.http2().timer(timer());
                     if let Err(e) = builder.serve_connection_with_upgrades(io, svc).await {
                         tracing::debug!(err = %e, "连接处理结束");
                     }
@@ -381,6 +395,55 @@ mod tests {
         assert!(got.is_some(), "应当交出数据帧");
     }
 
+    /// **真实往返**：`serve_swappable` 起的连接必须能真的把一个请求答出来。
+    ///
+    /// 守的失败模式（2026-12-08 实测）：给 `Builder` 设了 `header_read_timeout` 却忘了配
+    /// `Timer`，hyper 在需要计时时拿不到 timer，于是**每一条连接都当场出错关闭**——
+    /// 客户端连上之后一个字节都收不到就被 RST，而进程、任务、日志全部正常
+    /// （hyper 的报错只走 `debug!`，默认不落盘）。部署后被打挂过一次：所有 HTTP 端点
+    /// 全不可用，但 `/api/health` 之外的内部路径照跑，看起来像「网络问题」。
+    ///
+    /// 这一条只能靠**真起监听 + 真发请求**来守：`TimeoutBody` 与三道界的单元用例都在
+    /// 函数层面跑，全都测不出「装配后一条连接都活不下来」。
+    ///
+    /// 反向对照：删掉 `.timer(timer())` → 本用例在 `read_to_end` 处失败（连接被关）。
+    #[tokio::test]
+    async fn serve_swappable起的连接能真的答一个请求() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑随机端口");
+        listener.set_nonblocking(true).expect("非阻塞");
+        let addr = listener.local_addr().expect("本地地址");
+        let l = tokio::net::TcpListener::from_std(listener).expect("转 tokio 监听器");
+        let holder: crate::watch::LanListener = std::sync::Arc::new(std::sync::Mutex::new(Some(l)));
+
+        let app = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let handle = tokio::spawn(serve_swappable(holder, app));
+        // accept 循环每 5ms 轮询一次，给它一点时间进入循环。
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("连上");
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        stream
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("写请求");
+        let mut buf = Vec::new();
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut buf),
+        )
+        .await
+        .expect("5 秒内必须读到响应（连接被当场关闭时这里返回 Ok(0)）");
+        got.expect("读响应");
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            text.contains("200 OK"),
+            "连接必须能真的答出响应，而不是被关掉: {text:?}"
+        );
+        assert!(text.contains("pong"), "响应体要对: {text:?}");
+
+        handle.abort();
+    }
+
     /// 传输层的三道界必须**真的接在装配链上**（不只定义了常量）。
     ///
     /// 守的失败模式：常量与函数都写好了，但 `http_app` / `serve_swappable` 里忘了调用
@@ -406,6 +469,11 @@ mod tests {
         assert!(
             src.contains(concat!("header_read_timeout(", "HEADER_READ_TIMEOUT)")),
             "零字节连接只能靠 hyper 的 header_read_timeout 收掉"
+        );
+        // 设了超时却不配 Timer = 每条连接当场关闭（实测打挂过一次全部端点）。
+        assert!(
+            src.contains(concat!(".timer(", "timer())")),
+            "header_read_timeout 必须配 hyper::rt::Timer，否则连接全部立即失败"
         );
         assert!(
             src.contains(concat!("try_", "acquire_owned()")),
