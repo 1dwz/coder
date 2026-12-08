@@ -112,9 +112,8 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 五条硬规则：
 
 1. **等级是单一维度**，不再是「开关 + 等级」两个字段（后者天然产生「等级有值但开关是 off」这种
-   必须靠约定排除的组合，也表达不了「这个模型不支持 xhigh」）。旧字段会被
-   `settings::migrate_legacy_thinking` 迁移一次：旧 `thinking=off` → 新 `off` 等级；
-   旧 `on` + `thinking_effort=X` → 新 `X`。迁移后旧键不再写回（`skip_serializing`）。
+   必须靠约定排除的组合，也表达不了「这个模型不支持 xhigh」）。旧字段 `thinking` / `thinking_effort`
+   已不存在：serde 直接忽略，不会影响 `thinking_level`，也不会被写回。
 2. **等级先按模型能力收敛**（`thinking::clamp_level`）：请求 `max` 而模型只声明到 `high` 时发
    `high`；先向上找最近的更高等级，再向下找，都没有则 `off`。
 3. **关闭思考必须发关闭形态**（`thinking.type=disabled` / `reasoning.effort="none"` /
