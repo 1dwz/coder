@@ -9,7 +9,7 @@
 //!
 //! # 载体
 //!
-//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`worker`（通用执行者，默认）、
+//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`worker`（显示名 Coder，默认）、
 //!   `orchestrator`（编排）、`architect`（架构）、`reviewer`（审查）、`researcher`（研究）。
 //!   前两个是**入口角色**（能在新建会话 / 默认角色里选），后三个只能靠
 //!   `dispatch_subagent(role=…)` 进入——专业角色出现在会话下拉里只会让用户误选。

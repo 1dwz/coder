@@ -1032,13 +1032,13 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 | id | 名称 | 定位 | 能否在新建会话里选（`entry`） |
 | --- | --- | --- | --- |
-| `worker` | Default | 通用执行者（默认） | **是** |
-| `orchestrator` | 编排者 | 拆解任务、分派给专业角色、汇总结论 | **是** |
+| `worker` | Coder | 通用执行者（默认）：面向工程落地，最小修改、改完主动验证 | **是** |
+| `orchestrator` | 编排者 | 任务路由与调度：简单任务派 Coder，复杂任务按 Researcher→Architect→Coder→Reviewer 流转并汇总 | **是** |
 | `architect` | 架构师 | 先问清问题再出计划，不写代码 | 否 |
 | `reviewer` | 审查员 | 只读审查，交付「会在哪里坏」 | 否 |
 | `researcher` | 研究员 | 外部检索与取证，结论必须带证据 | 否 |
 
-   - `worker` 的正文就是内置 Default（`Default.md` + Coder 开篇）；其余四个住
+   - `worker` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；其余四个住
      `crates/app/src/prompt_builtin/roles/`（一角色一份 `.md`，文件名即 id），
      **格式与用户角色文件完全一致**——想改就复制到 `<数据目录>/Agents/` 下改个 id。
    - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点，
