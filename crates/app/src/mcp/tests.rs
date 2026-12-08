@@ -2062,3 +2062,136 @@ async fn 连接参数变化必须重连() {
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&proj);
 }
+
+// ---------------------------------------------------------------------------
+// 配置读不出来 ≠ 配置是空的（2026-12 对抗审查第十四轮 P1）
+//
+// 旧实现把「文件不存在」「I/O 失败」「解析失败」压成同一个空表。三条后果依次加重：
+//   a) 内存里该层条目被当「文件里删了」而对账掉（连接被 drop，用户看到服务器全消失）；
+//   b) 指纹照记，于是**这一层永久失配**——用户修好文件也不重读，只能手动 reload；
+//   c) 写回是「以内存快照整份覆盖盘上那份」，一次开关动作就把整份配置抹成 `{}`，
+//      无备份、无回显、界面全绿。
+// ---------------------------------------------------------------------------
+
+/// 解析失败时**条目与指纹都不动**，且文件修好后自动恢复（无需手动 reload）。
+///
+/// 三条断言对应的失效模式：
+/// 1. 把坏文件读成空表 → 有序条目被对账掉（本条抓这个）；
+/// 2. 照记指纹 → 修好文件也不重读（第 3 条的恢复断言抓这个，且它断言的正是
+///    「不推进指纹」这个修法本身）；
+/// 3. 恢复后条目必须回来，且带上新内容（证明是重读出来的，不是残留）。
+///
+/// 反向对照：把 `reload_scope` 的 `Err` 分支改回 `Some(self.reconcile_scope(scope,
+/// Vec::new(), true).await)` —— 第 1、3 条同时红（条目先被清空，且指纹推进后不再重读）。
+#[tokio::test]
+async fn 配置解析失败时条目与指纹都保持不动() {
+    let data = tmp_mcp_dir("bad-global-data");
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": { "gh": { "command": "cmd", "lifecycle": "lazy" } } }"#,
+    );
+    let mgr = McpManager::load(&data);
+    assert_eq!(
+        mgr.configured_names("").await,
+        vec!["gh".to_string()],
+        "前置条件：好的配置必须真的读进来了（否则本用例退化成假护栏）"
+    );
+    let fp_before = *mgr.global_fp.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 把一个字段写成字符串：整份文件解析失败（现实中很常见的一种手误）
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": { "gh": { "command": "cmd", "enabled": "false" } } }"#,
+    );
+    mgr.reload_if_changed(&[]).await;
+    assert_eq!(
+        mgr.configured_names("").await,
+        vec!["gh".to_string()],
+        "读不出来不等于「文件里删了」：条目必须原样留着（连接不能被 drop）"
+    );
+    assert_eq!(
+        *mgr.global_fp.lock().unwrap_or_else(|e| e.into_inner()),
+        fp_before,
+        "读失败不得推进指纹——推进了下一轮就直接 continue，这一层永久失配"
+    );
+
+    // 修好文件：不手动 reload，周期任务自己就该捡回来
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": { "gh": { "command": "cmd", "lifecycle": "lazy", "whenUse": "查 issue" } } }"#,
+    );
+    mgr.reload_if_changed(&[]).await;
+    assert!(
+        mgr.read_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "恢复可读后必须清掉护栏标记，否则写回会一直被拒"
+    );
+    let when_use = {
+        let guard = mgr.servers.read().await;
+        guard
+            .iter()
+            .find(|s| s.name == "gh")
+            .map(|s| s.config.when_use_text())
+    };
+    assert_eq!(
+        when_use.as_deref(),
+        Some("查 issue"),
+        "恢复后必须是**重读**出来的新内容，不是残留的旧条目"
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// 某一层读不出来时，**任何写回都被拒绝**，盘上原文件一字不动。
+///
+/// 这是本轮那条 P1 的直接护栏。真实序列（无需任何额外故障）：
+/// 1. 手改全局 `mcp.json` 把一个字段写成字符串 → 整份解析失败 → 内存里全局层是空的；
+/// 2. 用户在设置页对一个**项目级** server 点「禁用」→ `persist_config` 组装出的
+///    全局层仍是空的 → 而 `write_config_if_needed` 的唯一豁免是「无条目**且文件不存在**」，
+///    文件存在，于是写 `{"mcpServers": {}}`。用户整份全局配置一条不剩。
+///
+/// 反向对照：删掉 `persist_config` 里 `if scope_failed("") { bail }` 那段 →
+/// 本用例两条断言都红（返回 Ok，且文件被改写）。
+#[tokio::test]
+async fn 某层读不出来时写回一致拒绝而不是抹平整份配置() {
+    let data = tmp_mcp_dir("garbled-writeback-data");
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": { "global-one": { "command": "cmd", "enabled": "false" } } }"#,
+    );
+    let root = tmp_mcp_dir("garbled-writeback-root");
+    write_project_entry(&root, "proj-one", "cmd");
+    let cwd = root.to_string_lossy().to_string();
+    let mgr = McpManager::load_with_project(&data, &root);
+    assert_eq!(
+        mgr.configured_names(&cwd).await,
+        vec!["proj-one".to_string()],
+        "前置条件：项目层条目必须在（否则本条测不到写回路径）"
+    );
+
+    let before = std::fs::read_to_string(data.join("mcp.json")).unwrap();
+    let err = mgr
+        .set_enabled(&cwd, "proj-one", false)
+        .await
+        .expect_err("全局层读不出来时写回必须被拒绝");
+    assert!(
+        err.contains("读不出来"),
+        "拒绝理由必须点名原因（用户才知道去修文件而不是重试），实际: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(data.join("mcp.json")).unwrap(),
+        before,
+        "拒绝写回时盘上原文件必须一字不动——写半份比不写更糟"
+    );
+    // 那条坏文件本身因为解析不了，一次开关动作就能被抹成 `{}`；
+    // 断言它的**关键内容**还在，而不是只比长度。
+    assert!(
+        before.contains("global-one"),
+        "前置条件：坏文件里确实有用户的条目"
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&root);
+}

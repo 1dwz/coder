@@ -27,14 +27,23 @@ impl PluginManager {
     /// （不阻塞服务启动）。`http` 为共享客户端（见 `llm::build_client`）。
     ///
     /// 记录文件指纹，供 [`PluginManager::reload_if_changed`] 判定后续变更。
+    /// **读不出来时不记录指纹**：一旦记下，`current == known` 就会直接 return，
+    /// 用户修好文件也不重读（只能手动重载）。不记则周期任务下一轮自然重试。
     pub fn load(data_dir: &Path, http: reqwest::Client) -> Self {
         let path = data_dir.join("plugins.json");
-        let plugins = parse_plugins_file(&path);
+        let (plugins, fp, read_failed) = match parse_plugins_file(&path) {
+            Ok(v) => (v, crate::hot_reload::fingerprint_of(&path), false),
+            Err(e) => {
+                tracing::warn!("plugins.json 读不出来，按空配置启动且不记指纹（下一轮重试）: {e}");
+                (Vec::new(), None, true)
+            }
+        };
         Self {
             data_dir: data_dir.to_path_buf(),
             plugins: RwLock::new(plugins),
             http,
-            fingerprint: std::sync::Mutex::new(crate::hot_reload::fingerprint_of(&path)),
+            fingerprint: std::sync::Mutex::new(fp),
+            read_failed: std::sync::atomic::AtomicBool::new(read_failed),
             revision: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -61,18 +70,50 @@ impl PluginManager {
                 return None;
             }
         }
-        Some(self.reload().await)
+        // **指纹必须取在读之前**（与 `mcp::McpManager::reload_if_changed` 同一纪律）：
+        // `reload` 内部要 `connect_many`（拉 HTTP manifest，秒级窗口），
+        // 若在对账**之后**才取指纹，这整段窗口里对文件的改动会被当成「已生效」记下——
+        // 内存是 A、盘上是 B、指纹相等 → 永不重载，无任何提示。
+        Some(self.reload_with_fp(current).await)
     }
 
     /// 无条件重读配置并对账（不受指纹限制）。供手动重载 API 使用。
     pub async fn reload(&self) -> ReloadOutcome {
+        let fp = crate::hot_reload::fingerprint_of(&self.config_path());
+        self.reload_with_fp(fp).await
+    }
+
+    /// `fp` 是**开始读之前**取下的指纹（见 [`PluginManager::reload_if_changed`]）。
+    ///
+    /// 读不出来就**什么都不动**：不对账（那会把内存里的好插件当「文件里删了」而清空）、
+    /// 不推进指纹（推进了就是「把这次没读成记成已生效」，文件完好却永不重读）。
+    async fn reload_with_fp(&self, fp: crate::hot_reload::FileFingerprint) -> ReloadOutcome {
         let path = self.config_path();
-        let desired = parse_plugins_file(&path);
-        let outcome = self.reconcile(desired).await;
-        // 无论对账结果如何都要刷新指纹：否则文件一致不变时会每轮重复重载。
-        *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) =
-            crate::hot_reload::fingerprint_of(&path);
-        outcome
+        match parse_plugins_file(&path) {
+            Ok(desired) => {
+                let recovered = self
+                    .read_failed
+                    .swap(false, std::sync::atomic::Ordering::AcqRel);
+                if recovered {
+                    tracing::info!("plugins.json 恢复可读，重新对账");
+                }
+                let outcome = self.reconcile(desired).await;
+                // 对账成功后刷新指纹（读前那只）：否则文件不变时会每轮重复重载。
+                *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) = fp;
+                outcome
+            }
+            Err(e) => {
+                let first = !self
+                    .read_failed
+                    .swap(true, std::sync::atomic::Ordering::AcqRel);
+                // 只在**首次**失败时 warn：周期任务每轮都重试，逐轮打日志会把一个
+                // 静态的坏文件刷成一片噪声，而真正的新信息只有「开始坏了」。
+                if first {
+                    tracing::warn!("plugins.json 读不出来，条目与指纹保持不变: {e}");
+                }
+                ReloadOutcome::default()
+            }
+        }
     }
 
     /// 把当前内存条目对账到 `desired`（重读后的文件视图）。返回变更摘要。

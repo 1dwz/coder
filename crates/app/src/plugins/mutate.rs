@@ -181,7 +181,21 @@ impl PluginManager {
     }
 
     /// 把当前内存配置写回 `plugins.json`（保持声明顺序）。
+    ///
+    /// **上一次读盘失败时拒写**（2026-12 对抗审查第十四轮 P1，不可逆数据丢失）：
+    /// 写回是「以内存快照**整份覆盖**盘上那份」。若启动时 `plugins.json` 读不出来
+    /// （语法错 / 字段类型错），内存里是空的，此时 `upsert` / `remove` 一执行就把
+    /// 用户整份插件配置抹成 `{"plugins": []}`——写回成功、界面全绿、无副本。
+    /// 真实序列：手改配置时把一个字段写成字符串 → 整份解析失败 → 用户在设置页
+    /// 加一个插件 → 原有插件全部消失。
     async fn persist_config(&self) -> anyhow::Result<()> {
+        if self.read_failed.load(std::sync::atomic::Ordering::Acquire) {
+            anyhow::bail!(
+                "plugins.json 当前读不出来（语法或字段类型错误），为免抹掉已有配置，\
+                 本次改动没有写回。先修好 {} 再重试。",
+                self.config_path().display()
+            );
+        }
         let guard = self.plugins.read().await;
         let cfg = PluginConfigFile {
             plugins: guard.iter().map(|p| p.config.clone()).collect(),

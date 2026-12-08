@@ -5,7 +5,7 @@
 
 use crate::mcp::{project_config_path_for, McpConfigFile, McpManager, McpServerConfig, McpStatus};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 impl McpManager {
@@ -150,6 +150,25 @@ impl McpManager {
                 }
             }
         }
+        // 写回是「以内存快照**整份覆盖**盘上那份」，所以先确认这份快照真的是从盘上读出来的。
+        //
+        // 护栏（2026-12 对抗审查 P1，不可逆数据丢失）：若某 scope 的上一次读盘失败，
+        // 内存里它那份是**空的**（或上一次成功读到的旧值）+ 本次改动。用空的那份去写，
+        // 就是把用户整份配置抹成 `{"mcpServers": {}}`——写回成功、界面全绿、无副本。
+        // 现实触发序列：改 mcp.json 时把一个字段写成字符串（`"enabled": "false"`），
+        // 整份解析失败 → 内存空 → 用户下次在设置页点「禁用」→ 盘上一条不剩。
+        let failed: BTreeSet<String> = {
+            let guard = self.read_failed.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let scope_failed = |key: &str| failed.contains(key);
+        if scope_failed("") {
+            anyhow::bail!(
+                "全局 mcp.json 当前读不出来（语法或字段类型错误），为免抹掉已有配置，本次改动没有写回。\
+                 先修好 {} 再重试。",
+                self.config_path().display()
+            );
+        }
         // 仅当该来源有条目、或该文件原本就存在时才写回：避免凭空创建空的 mcp.json
         // （例：只在全局配置了 server 时，不能凭空在每个工作区里造出空项目文件）。
         write_config_if_needed(&self.config_path(), global)?;
@@ -160,6 +179,12 @@ impl McpManager {
                 tracing::error!(root = %key, "MCP 条目所属的工作区根不在注册表里，跳过写回");
                 continue;
             };
+            if scope_failed(&key) {
+                anyhow::bail!(
+                    "工作区 {key} 的 .coder/mcp.json 当前读不出来（语法或字段类型错误），\
+                     为免抹掉已有配置，本次改动没有写回。先修好那份文件再重试。"
+                );
+            }
             write_config_if_needed(&project_config_path_for(path), entries)?;
         }
         Ok(())

@@ -120,6 +120,22 @@ where
     });
 }
 
+/// 「局域网开关当前该是什么」的唯一判据。
+///
+/// **三态不可合并**：`Ok(Some("1"))` = 开；`Ok(Some(_))` / `Ok(None)` = 关（用户确实没开）；
+/// `Err` = **读不出来**——它不是「关」。
+///
+/// 把 `Err` 压成 `false` 的后果：一次瞬时读库失败就把已在服务的局域网访问切回
+/// 127.0.0.1，同网段设备当场掉线，而日志里只有一行「已关闭」，与用户真的关掉它
+/// 完全同形。启动路径（`boot.rs`）的做法是 `?` 直接失败退出，两边同一口径：
+/// 「读不出来」必须能被归因，不能被当成一个正常取值。
+pub(crate) fn lan_want(v: Result<Option<String>, impl std::fmt::Display>) -> Result<bool, String> {
+    match v {
+        Ok(v) => Ok(v.as_deref() == Some("1")),
+        Err(e) => Err(format!("读取 lan_enabled 失败，本轮保持当前监听不变: {e}")),
+    }
+}
+
 /// 局域网开关的**唯一持有者**：常驻任务，按固定间隔读取 `lan_enabled` 并就地切换监听器。
 ///
 /// 为何需要：`lan_enabled` 原先只在进程启动时读一次，设置页保存后必须重启服务器才生效。
@@ -160,13 +176,12 @@ pub(crate) fn spawn_lan_supervisor(state: SharedState, port: u16, initial: bool)
             let current = current.clone();
             async move {
                 use std::sync::atomic::Ordering;
-                let want = state
-                    .db
-                    .get_setting("lan_enabled")
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some("1");
+                // 读库失败 ≠ 用户关掉了（2026-12 对抗审查第十四轮 P2）。
+                // 旧写法 `.ok().flatten()` 把瞬时读失败压成「关」，于是发一次就把已在服务的
+                // 局域网访问切回 127.0.0.1——同网段设备当场掉线，而日志里只有一行
+                // 「已关闭」，与用户真的关掉它完全同形。现在失败就是失败：本轮不动，
+                // 由本轮心跳记 `last_failure`（不进 `status`：重启修不好库读不出来）。
+                let want = lan_want(state.db.get_setting("lan_enabled"))?;
                 if want == current.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -402,6 +417,31 @@ mod tests {
         assert!(
             !busy.load(Ordering::SeqCst),
             "超上界中止后标志必须清，否则一次不返回的握手让热重载永久停摆"
+        );
+    }
+
+    /// 局域网开关的三态不可合并：**读不出来 ≠ 关**。
+    ///
+    /// 守的失败模式：一次瞬时读库失败被压成 `false`，于是已在服务的局域网访问被切回
+    /// 127.0.0.1——同网段设备当场掉线，日志里只有一行「已关闭」，与用户真的关掉它同形。
+    ///
+    /// 反向对照：把 `lan_want` 的 `Err` 分支改成 `Ok(false)` → 第 3 条断言红。
+    #[test]
+    fn 局域网开关读不出来不得当成关() {
+        let yes: Result<Option<String>, String> = Ok(Some("1".to_string()));
+        let no: Result<Option<String>, String> = Ok(Some("0".to_string()));
+        let unset: Result<Option<String>, String> = Ok(None);
+        let broken: Result<Option<String>, String> = Err("database is locked".to_string());
+        assert!(lan_want(yes).unwrap(), "配了 1 就是开");
+        assert!(!lan_want(no).unwrap(), "配了 0 就是关");
+        assert!(
+            !lan_want(unset).unwrap(),
+            "没配过仍是关（这是正常情形，不是故障）"
+        );
+        let err = lan_want(broken).expect_err("读失败必须是 Err——压成 false 就会静默下线");
+        assert!(
+            err.contains("lan_enabled"),
+            "错误必须点名是哪个开关读不出来，实际: {err}"
         );
     }
 }

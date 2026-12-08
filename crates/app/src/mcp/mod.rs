@@ -61,7 +61,7 @@
 //! 原因：MCP 工具的 schema 是固定注入的上下文开销，实测一份全量 IDA/逆向工具链约 21 万
 //! token/请求——与任务无关时纯属浪费，而「这个任务要不要用 IDA」只有看到任务的模型才知道。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -160,6 +160,14 @@ pub struct McpManager {
     /// **不要**把它下沉到每个根里：同一个全局文件会在 N 个根里各存一份指纹，
     /// 全局文件一变就要对账 N 次，而第一次就把它记成「已生效」了——其余 N-1 次白跑。
     global_fp: Mutex<crate::hot_reload::FileFingerprint>,
+    /// 读不出来的 scope 键（`""` = 全局层，其余为归一化根键）。
+    ///
+    /// 存在的理由：读失败时内存里这个 scope 的条目**保持上一次成功读到的那份**，而写回是
+    /// 「以内存快照整份覆盖盘上那份」（[`McpManager::persist_config`]）。若启动时就没读到
+    /// （解析错误 / I/O 错误），内存里是**空**的——此时任何一次开关动作都会把盘上那份
+    /// 覆盖成 `{"mcpServers": {}}`，修一个引号就能找回的配置变成一条不剩。
+    /// 因此写回前必须确认该 scope 的**上一次读盘是成功的**，否则拒写并告诉用户先修文件。
+    read_failed: Mutex<BTreeSet<String>>,
     /// 工具集合代次：任何可能改变「已连接 server 的工具集合」的动作都使其 +1。
     ///
     /// 消费者是 `agent::CapabilitySnapshot`——它决定**每个工具轮**是否重建下发集合。

@@ -113,17 +113,32 @@ pub struct Skill {
     pub layer: SkillLayer,
 }
 
+/// 读库失败是否已经报过（`resolve_dir` 每轮都会被调，逐轮 `warn` 会把一个静态故障刷成噪声，
+/// 而真正的新信息只有「开始读不出来了」）。
+static SKILLS_DIR_READ_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// **全局**技能目录：settings.skills_dir 优先，默认 `<数据目录>/skills`（`%APPDATA%\coder\skills`）。
 ///
 /// 只回答全局那一层——工作区那层由 [`resolve_scope`] 拼装（它需要 `cwd`）。
 /// 设置页的「技能目录」字段对应的正是本函数，改动它不影响工作区内的 `.coder/skills`。
+///
+/// **读不出来 ≠ 没配**（2026-12 对抗审查第十四轮 P3）：旧写法 `if let Ok(Some(..))` 把读库
+/// 失败静默吞成「回落到默认目录」，用户看到的是「我配的技能目录自己没了」，而日志里零记录。
+/// 仍不能不回落（那会让每个任务都少一套能力），但必须留下可归因的记录。
 pub fn resolve_dir(db: &Db) -> PathBuf {
-    if let Ok(Some(custom)) = db.get_setting("skills_dir") {
-        if !custom.trim().is_empty() {
-            return PathBuf::from(custom.trim());
+    match db.get_setting("skills_dir") {
+        Ok(Some(custom)) if !custom.trim().is_empty() => PathBuf::from(custom.trim()),
+        Ok(_) => crate::paths::skills_dir(),
+        Err(e) => {
+            if !SKILLS_DIR_READ_WARNED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                tracing::warn!(
+                    "读取 skills_dir 失败，本轮回落到默认技能目录（用户自定义的那份本轮看不到）: {e:#}"
+                );
+            }
+            crate::paths::skills_dir()
         }
     }
-    crate::paths::skills_dir()
 }
 
 // ---------------------------------------------------------------------------

@@ -109,6 +109,14 @@ pub struct PluginManager {
     /// `plugins.json` 的上次读取指纹（存在性 + mtime + 大小），供热重载判定「变没变」。
     /// 固定长度，不随运行时间增长（7x24 标准）。
     fingerprint: std::sync::Mutex<crate::hot_reload::FileFingerprint>,
+    /// `plugins.json` 上一次读盘是否失败（`true` = 读不出来）。
+    ///
+    /// 两道用处：① 读失败时**不按空配置对账**，保留上一次成功读到的那份；
+    /// ② 写回是「以内存快照整份覆盖盘上那份」（[`PluginManager::persist_config`]），
+    /// 若启动就读不出来，内存是**空的**——此时任何一次开关动作都会把盘上那份覆盖成
+    /// `{"plugins": []}`，修一个引号就能找回的配置变成一条不剩。所以写回前必须确认
+    /// 上一次读盘是成功的。固定长度，不随运行时间增长。
+    read_failed: std::sync::atomic::AtomicBool,
     /// **工具集合代次**：任何可能改变「已连接插件及其工具清单」的动作都 +1。
     ///
     /// 与 `mcp::McpManager::revision` 同因同法。agent 循环每轮用它判断「能力边界变了没」

@@ -190,8 +190,15 @@ async fn 热重载_增删改按差量对账() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 文件损坏时热重载不得清空已有条目之外的运行时状态，也不得 panic。
-/// （解析失败 → 视作空列表 → 全部 removed；这是既有的「配置损坏不阻塞」语义。）
+/// 文件损坏时热重载不得 panic，**也不得把已有条目当「文件里删了」清掉**。
+///
+/// 语义变更（2026-12 对抗审查第十四轮 P1）：旧语义是「解析失败 → 视作空列表 → 全部
+/// removed」。那条语义与写回叠在一起就是数据丢失：内存清空后的下一次 `upsert` /
+/// `remove` 会拿空快照整份覆盖盘上那份，所以这里改成「读不出来就什么都不动」。
+/// 修好文件后必须**自动**恢复（证明是重读出来的，不是残留）。
+///
+/// 反向对照：把 `reload_with_fp` 的 `Err` 分支改成 `self.reconcile(Vec::new()).await` →
+/// 第 2、3 条断言红。
 #[tokio::test]
 async fn 热重载_文件损坏不panic() {
     let dir = tmp_dir("hotreload-bad");
@@ -205,14 +212,22 @@ async fn 热重载_文件损坏不panic() {
     // 写坏文件
     std::fs::write(dir.join("plugins.json"), "{ not json").unwrap();
     let out = mgr.reload_if_changed().await.expect("损坏文件也应变指纹");
-    assert_eq!(out.removed, vec!["ok".to_string()], "{out:?}");
+    assert_eq!(
+        out.removed,
+        Vec::<String>::new(),
+        "读不出来不等于「文件里删了」：条目必须原样留着（{out:?}）"
+    );
+    assert_eq!(mgr.status().await.len(), 1, "坏文件不得让已有插件消失");
     // 修好后能恢复
     std::fs::write(
         dir.join("plugins.json"),
         r#"{ "plugins": [ { "name": "fixed", "url": "http://127.0.0.1:1", "enabled": false } ] }"#,
     )
     .unwrap();
-    let out = mgr.reload_if_changed().await.expect("修复后应重载");
+    let out = mgr
+        .reload_if_changed()
+        .await
+        .expect("修复后应重载（指纹未推进）");
     assert_eq!(out.added, vec!["fixed".to_string()], "{out:?}");
     assert_eq!(mgr.status().await.len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -924,4 +939,42 @@ fn set_readonly(path: &std::path::Path, ro: bool) {
     let mut perms = std::fs::metadata(path).unwrap().permissions();
     perms.set_readonly(ro);
     std::fs::set_permissions(path, perms).unwrap();
+}
+
+/// 配置读不出来时**任何写回都被拒绝**，盘上原文件一字不动。
+///
+/// 本轮那条 P1 的直接护栏（与 `mcp` 侧同名用例同因同法）。真实序列：
+/// 1. 手改 `plugins.json` 把一个字段写成字符串 → 整份解析失败 → 内存里插件是空的；
+/// 2. 用户在设置页加一个插件（`POST /api/plugins/servers`）；
+/// 3. `persist_config` 拿这份空快照整份覆盖 → 原有插件全部消失，无副本、无回显。
+///
+/// 反向对照：删掉 `persist_config` 开头那段 `if read_failed { bail }` →
+/// 本用例两条断言都红（返回 Ok，且文件被改写）。
+#[tokio::test]
+async fn 配置读不出来时写回一致拒绝而不是抹平整份配置() {
+    let dir = tmp_dir("garbled-writeback");
+    let path = dir.join("plugins.json");
+    let garbled = r#"{ "plugins": [ { "name": "keepme", "url": 123 } ] }"#;
+    std::fs::write(&path, garbled).unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    assert!(
+        mgr.status().await.is_empty(),
+        "前置条件：坏配置不阻塞启动，内存里是空的"
+    );
+
+    let err = mgr
+        .upsert_with_remove_vars(cfg("newone", "http://127.0.0.1:1"), None, &[])
+        .await
+        .expect_err("读不出来时写回必须被拒绝");
+    assert!(
+        err.contains("读不出来"),
+        "拒绝理由必须点名原因（用户才知道去修文件而不是重试），实际: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        garbled,
+        "拒绝写回时盘上原文件必须一字不动——写半份比不写更糟"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

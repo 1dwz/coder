@@ -10,7 +10,7 @@ use crate::mcp::{
 
 use crate::hot_reload::{fingerprint_of, FileFingerprint, ReloadOutcome};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -43,15 +43,33 @@ impl McpManager {
     }
 
     /// 构造：读全局文件 + 逐个读已给定的项目根。
+    ///
+    /// 读不出来的 scope 记入 [`McpManager::read_failed`] 并**不记录它的指纹**：
+    /// 指纹一旦记下，下一轮 `current == known` 就直接 `continue`，这个 scope 会永久失配
+    /// （用户修好文件也不生效，只能手动 `POST /api/mcp/reload`）。不记则下一轮自然重试。
     fn assemble(data_dir: &Path, roots: Vec<(String, PathBuf)>) -> Self {
         let global = data_dir.join("mcp.json");
-        let mut servers = read_scope(&global, None);
-        let global_fp = fingerprint_of(&global);
+        let mut failed: BTreeSet<String> = BTreeSet::new();
+        let (mut servers, global_fp) = match read_scope(&global, None) {
+            Ok(v) => (v, fingerprint_of(&global)),
+            Err(_) => {
+                failed.insert(String::new());
+                (Vec::new(), None)
+            }
+        };
         let mut registry: BTreeMap<String, RootEntry> = BTreeMap::new();
         for (key, path) in roots {
             let file = project_config_path_for(&path);
-            let fp = fingerprint_of(&file);
-            servers.extend(read_scope(&file, Some(&key)));
+            let fp = match read_scope(&file, Some(&key)) {
+                Ok(v) => {
+                    servers.extend(v);
+                    fingerprint_of(&file)
+                }
+                Err(_) => {
+                    failed.insert(key.clone());
+                    None
+                }
+            };
             registry.insert(
                 key,
                 RootEntry {
@@ -67,6 +85,7 @@ impl McpManager {
             servers: RwLock::new(servers),
             roots: Mutex::new(registry),
             global_fp: Mutex::new(global_fp),
+            read_failed: Mutex::new(failed),
             revision: AtomicU64::new(0),
         }
     }
@@ -140,7 +159,9 @@ impl McpManager {
         if !is_new && current == known {
             return None;
         }
-        let outcome = self.reload_scope(Some(&key), &file).await;
+        // 读失败时不推进指纹（否则下一轮 `current == known` 直接 continue，永久失配），
+        // 也不假装「处理过了」——返回 None 让调用方知道什么都没发生。
+        let outcome = self.reload_scope(Some(&key), &file).await?;
         if let Some(r) = self
             .roots
             .lock()
@@ -180,9 +201,14 @@ impl McpManager {
         let global = self.config_path();
         let current = fingerprint_of(&global);
         if *self.global_fp.lock().unwrap_or_else(|e| e.into_inner()) != current {
-            outcome.merge(self.reload_scope(None, &global).await);
-            *self.global_fp.lock().unwrap_or_else(|e| e.into_inner()) = current;
-            touched = true;
+            // 读失败：**不推进指纹、不动内存条目**。
+            // 推进了指纹 = 把「这次没读成」记成「已生效」，文件完好却永远不再重读；
+            // 动内存 = 把 I/O 抖动变成「服务器全消失」（连接被 drop）。
+            if let Some(o) = self.reload_scope(None, &global).await {
+                outcome.merge(o);
+                *self.global_fp.lock().unwrap_or_else(|e| e.into_inner()) = current;
+                touched = true;
+            }
         }
         // ③ 已登记根：**未变化的根一个连接都不动**（否则热重载会退化成全量重连）。
         let roots: Vec<(String, PathBuf, FileFingerprint)> = {
@@ -198,7 +224,10 @@ impl McpManager {
             if current == known {
                 continue;
             }
-            outcome.merge(self.reload_scope(Some(&key), &file).await);
+            let outcome = self.reload_scope(Some(&key), &file).await;
+            if outcome.is_none() {
+                continue;
+            }
             if let Some(r) = self
                 .roots
                 .lock()
@@ -233,8 +262,12 @@ impl McpManager {
         let mut outcome = self.ensure_root(cwd).await.unwrap_or_default();
         let global = self.config_path();
         let global_fp = fingerprint_of(&global);
-        outcome.merge(self.reload_scope(None, &global).await);
-        *self.global_fp.lock().unwrap_or_else(|e| e.into_inner()) = global_fp;
+        // 读失败不推进指纹：强制重载如果也把「这次没读成」记成「已生效」，
+        // 用户修好文件后反而要再手动重载一次才生效。
+        if let Some(o) = self.reload_scope(None, &global).await {
+            outcome.merge(o);
+            *self.global_fp.lock().unwrap_or_else(|e| e.into_inner()) = global_fp;
+        }
         let roots: Vec<(String, PathBuf)> = match root_key(cwd) {
             Some(key) => {
                 let registered = self
@@ -264,7 +297,9 @@ impl McpManager {
         for (key, path) in roots {
             let file = project_config_path_for(&path);
             let fp = fingerprint_of(&file);
-            outcome.merge(self.reload_scope(Some(&key), &file).await);
+            if self.reload_scope(Some(&key), &file).await.is_none() {
+                continue;
+            }
             if let Some(r) = self
                 .roots
                 .lock()
@@ -347,9 +382,40 @@ impl McpManager {
     ///
     /// 指纹的形状与存储槽位（全局一个槽 / 每个根一个槽）由调用方负责——两者形状不同，
     /// 而「取指纹与读配置必须在同一瞬间」的纪律由调用方保证（它在读之前取、写回同一个值）。
-    async fn reload_scope(&self, scope: Option<&str>, path: &Path) -> ReloadOutcome {
-        let desired = read_scope(path, scope);
-        self.reconcile_scope(scope, desired, true).await
+    ///
+    /// **读不出来就返回 `None` 且什么都没动**：既不对账（那会把内存里的好条目当「文件里
+    /// 删了」而丢掉连接），也不清 `read_failed`（写回护栏还指着它）。
+    async fn reload_scope(&self, scope: Option<&str>, path: &Path) -> Option<ReloadOutcome> {
+        let key = scope.unwrap_or_default().to_string();
+        match read_scope(path, scope) {
+            Ok(desired) => {
+                let recovered = self
+                    .read_failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                if recovered {
+                    tracing::info!(scope = %key, "MCP 配置恢复可读，该层重新对账");
+                }
+                Some(self.reconcile_scope(scope, desired, true).await)
+            }
+            Err(e) => {
+                let first = self
+                    .read_failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone());
+                // 只在**首次**失败时 warn：周期任务每轮都会重试，逐轮打日志会把
+                // 一个静态的坏文件刷成一片噪声，而真正的新信息只有「开始坏了」。
+                if first {
+                    tracing::warn!(
+                        scope = %key,
+                        "MCP 配置读不出来，该层条目与指纹保持不变（不按空配置对账）: {e}"
+                    );
+                }
+                None
+            }
+        }
     }
 
     /// 把 `scope` 的条目对账到 `desired`（重读后的文件视图）。返回变更摘要。

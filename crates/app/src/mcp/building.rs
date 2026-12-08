@@ -8,25 +8,33 @@ use crate::mcp::{ConfigSource, McpConfigFile, McpServer, McpServerConfig, McpSta
 use std::collections::HashMap;
 use std::path::Path;
 
-/// 读取单个 mcp.json 并解析；不存在/为空/损坏均返回空表（仅 warn/error，不阻塞）。
+/// 读取单个 mcp.json 并解析。
+///
+/// **返回 `Result` 而不是空表**（2026-12 对抗审查 P1）：`NotFound` 确实是空（用户没配），
+/// 但「读不出来」与「解析不了」不是——旧实现把三者压成同一个空 `HashMap`，于是
+/// ① 一次 I/O 抖动或一个字段类型写错，内存里这个 scope 的条目就全被当成「文件里删了」
+///    而对账掉（连接被 drop，用户看到「服务器全没了」）；
+/// ② 更糟的是紧接着的写回：任何一次开关动作都拿这份**空快照**去覆盖盘上那份，
+///    修一个引号就能找回的配置变成一条不剩，且写回成功、界面全绿。
+///
 /// 与 rules / identity / agents / skills 同一解码口径：mcp.json 可能被 Windows 记事本
 /// 以 UTF-16LE（“Unicode”）或 UTF-8+BOM 保存——`read_to_string` 对前者直接 Err、
 /// 对后者把 BOM 留给 serde_json 导致解析失败，**整个 MCP 配置被静默丢弃**。
-fn read_config_file(path: &Path) -> HashMap<String, McpServerConfig> {
+fn read_config_file(path: &Path) -> Result<HashMap<String, McpServerConfig>, String> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(e) => {
             tracing::error!(path = %path.display(), "读取 mcp.json 失败: {e}");
-            return HashMap::new();
+            return Err(format!("读取 {path:?} 失败: {e}"));
         }
     };
     let text = crate::encoding::decode_file_bytes(&bytes).text;
     match serde_json::from_str::<McpConfigFile>(&text) {
-        Ok(cfg) => cfg.mcp_servers,
+        Ok(cfg) => Ok(cfg.mcp_servers),
         Err(e) => {
             tracing::error!(path = %path.display(), "解析 mcp.json 失败: {e}");
-            HashMap::new()
+            Err(format!("解析 {path:?} 失败: {e}"))
         }
     }
 }
@@ -37,12 +45,15 @@ fn read_config_file(path: &Path) -> HashMap<String, McpServerConfig> {
 /// （[`crate::mcp::McpManager::visible`]）判定「项目覆盖全局」。
 /// 为何不在这里合并：合并后就只剩一条条目，它的 `config_root` 到底属于谁就说不清了
 /// ——改配置时不知道该写回哪个文件，删项目文件时也回不到全局那份（只能整条消失）。
-pub(in crate::mcp) fn read_scope(path: &Path, root: Option<&str>) -> Vec<McpServer> {
+pub(in crate::mcp) fn read_scope(
+    path: &Path,
+    root: Option<&str>,
+) -> Result<Vec<McpServer>, String> {
     let (source, config_root) = match root {
         None => (ConfigSource::Global, None),
         Some(key) => (ConfigSource::Project, Some(std::path::PathBuf::from(key))),
     };
-    let mut servers: Vec<McpServer> = read_config_file(path)
+    let mut servers: Vec<McpServer> = read_config_file(path)?
         .into_iter()
         .map(|(name, config)| {
             tracing::info!(
@@ -65,7 +76,7 @@ pub(in crate::mcp) fn read_scope(path: &Path, root: Option<&str>) -> Vec<McpServ
         .collect();
     // 排序：确定性顺序，便于日志/展示稳定（HashMap 迭代顺序随机）
     servers.sort_by(|a, b| a.name.cmp(&b.name));
-    servers
+    Ok(servers)
 }
 
 // ---------------------------------------------------------------------------
