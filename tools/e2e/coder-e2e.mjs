@@ -21,7 +21,15 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
-const CODER = join(ROOT, 'dist', 'coder', 'coder.exe')
+// coder 二进制：默认用 `target/release` 的**刚构建产物**，而不是 `dist` 里那份**已部署**的旧 exe。
+//
+// 为什么：`build.ps1` 在**[2.5/3] 部署之前**跑本脚本，它自己那句注释写的就是「这里验的
+// 是刚落盘的这个产物」——而旧写法读 `dist/coder/coder.exe`，那是**上一次**部署的二进制。
+// 2026-12-08 实测正面撞上：新产物因一处 hyper timer 缺失而起不来，e2e 却跑着旧版
+// 全绿们当年；最后是 `dist` 里那份旧 exe 被手动拉起才看到 panic。
+// 这就是「验错对象」——它比「没验」更糟。
+const CODER =
+  process.env.CODER_E2E_BIN || join(ROOT, 'target', 'release', 'coder.exe')
 // mock 随仓分发（`tools/llm-mock/`），可用 CODER_E2E_MOCK 覆盖。
 const MOCK =
   process.env.CODER_E2E_MOCK || join(ROOT, 'tools', 'llm-mock', 'llm-mock-server.exe')
