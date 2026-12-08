@@ -180,7 +180,7 @@ impl Rule {
     }
 }
 
-/// 收集自定义规则：根 `AGENTS.md` + 宿主层 + 全局层 + 工作区层（每层按相对路径排序）。
+/// 收集自定义规则：根 `AGENTS.md` + 全局层 + 工作区层（每层按相对路径排序）。
 /// 任何一步失败都跳过（warn），保证 agent 循环不因规则问题中断。
 pub fn collect(cwd: &str) -> Vec<Rule> {
     let mut out: Vec<Rule> = Vec::new();
@@ -208,7 +208,7 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
     if !out.is_empty() {
         let bytes: usize = out.iter().map(|r| r.body.len()).sum();
         tracing::info!(
-            "已载入 {} 条规则（AGENTS.md / 宿主 / 全局 / 工作区，共 {} 字节）",
+            "已载入 {} 条规则（AGENTS.md / 全局 / 工作区，共 {} 字节）",
             out.len(),
             bytes
         );
@@ -390,7 +390,7 @@ fn render_builtin_discipline(out: &mut String) {
     out.push_str("\n\n");
 }
 
-/// 渲染 system 的**规则部分**：`AGENTS.md` 全文 → 宿主规则 → 全局规则 → 工作区规则。
+/// 渲染 system 的**规则部分**：`AGENTS.md` 全文 → 全局规则 → 工作区规则。
 ///
 /// `touched` 是本轮「上下文里的文件」（相对工作区、正斜杠），用于 `globs` 判定；
 /// 传空切片等于「没有文件在上下文里」，`Glob` 档规则退化为只列介绍行。
@@ -398,9 +398,6 @@ fn render_builtin_discipline(out: &mut String) {
 /// 每层**只给未展开正文的规则列介绍行**（名称 + 档位 + 描述 + 路径 + globs），
 /// 正文该附的直接附上；介绍行的唯一用途是「按路径 `read_file` 读全文」，
 /// 正文已经在场时再列一遍是纯重复。
-///
-/// **宿主层的自指要说明**：`coder-*` 的介绍行里写的是它自己的绝对路径，不解释一句
-/// 「磁盘上那份是副本、改了会被覆盖」的话，第一个失望的用户就是模型自己。
 pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
     let mut out = String::new();
 
@@ -452,7 +449,7 @@ pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
 ///
 /// 与 [`render_for_prompt`] 的差别只有一处：**每一条规则的正文都展开**，不再按档位
 /// （`description` / 未命中的 `globs`）退化成介绍行。块结构与块标题沿用同一套
-/// （`AGENTS.md` 全文 → 宿主 → 全局 → 工作区），但引导语去掉——那行说的是
+/// （`AGENTS.md` 全文 → 全局 → 工作区），但引导语去掉——那行说的是
 /// 「未展开的用 `read_file` 读」，而这里没有未展开的规则了。
 ///
 /// # 为什么主对话不这么做

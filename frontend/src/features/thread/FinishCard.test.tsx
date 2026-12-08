@@ -138,71 +138,25 @@ describe('结论卡：块列表渲染', () => {
 
 describe('结论卡：只有一种形状', () => {
   it('没有 blocks 的卡不报错，也不谎称「旧格式」', () => {
-    // 情形一：完全没有 blocks（v4 的 blocks 必填非空，这里只防历史/截断结果）
-    const a = renderCard({ ok: true, finished: true, v: 4, status: 'done' })
+    renderCard({ ok: true, finished: true, v: 4, status: 'done' })
     expect(screen.getByText('（本轮没有分块内容）')).toBeTruthy()
     expect(screen.queryByText(/旧版/)).toBeNull()
-    a.unmount()
-
-    // 情形二：v2 的 `sections` 历史数据——不渲染、也不编造旧版说明
-    const b = renderCard({
-      ok: true,
-      finished: true,
-      report: { sections: [{ k: 'did', items: ['不该被渲染出来'] }] } as never,
-    })
-    expect(screen.queryByText('不该被渲染出来')).toBeNull()
-    expect(b.container.querySelectorAll('.f-finish__sec').length).toBe(0)
-    expect(screen.queryByText(/旧版结论卡/)).toBeNull()
   })
 
-  it('v3 历史卡：块取自 report.blocks，summary 作为结论正文保留（不是标题）', () => {
-    // 2026-11 删 summary 时这里曾断言「summary 不渲染」——那是错的：v3 卡的块往往只有
-    // 分组标题（「做了什么」），结论那句在 summary 里。只渲染 blocks 等于把结论删掉。
-    // 判据用**真实 v3 形状**：summary 是结论，块是分组标题 + 条目。
-    const r = renderCard({
-      ok: true,
-      finished: true,
-      v: 3,
-      summary: '修好了重启后成员车道被占住的问题',
-      status: 'done',
-      report: {
-        blocks: [{ t: 'list', title: '做了什么', items: ['成员 run 落 interrupted'] }],
-      },
-    } as unknown as FinishResult)
-    expect(screen.getByText('修好了重启后成员车道被占住的问题')).toBeTruthy()
-    expect(screen.getByText('做了什么')).toBeTruthy()
-    expect(screen.getByText('成员 run 落 interrupted')).toBeTruthy()
-    // summary 放在块之前：历史卡里它就是开头那句结论。
-    const text = r.container.querySelector('.f-finish')?.textContent ?? ''
-    expect(text.indexOf('修好了重启后')).toBeLessThan(text.indexOf('做了什么'))
-    // 有 summary 时不再补「（本轮没有分块内容）」。
-    expect(screen.queryByText('（本轮没有分块内容）')).toBeNull()
-  })
-
-  it('v3 历史卡只有 summary、没有 blocks 时也只显示结论一句', () => {
-    renderCard({
-      ok: true,
-      finished: true,
-      v: 3,
-      summary: '只有一句话的旧卡',
-      status: 'done',
-    } as unknown as FinishResult)
-    expect(screen.getByText('只有一句话的旧卡')).toBeTruthy()
-    expect(screen.queryByText('（本轮没有分块内容）')).toBeNull()
-  })
-
-  it('v4 新卡即使残留 summary 键也不显示它（该字段只在历史形状里才有意义）', () => {
-    // 判据：外层有 `blocks`（哪怕是空数组）就是 v4 —— summary 一律不读。
+  it('残留摘要与旧包装层都不渲染', () => {
+    // 字段已从类型里删除，但库里旧行仍可能带着它们；渲染判据只看外层 blocks。
     renderCard({
       ok: true,
       finished: true,
       v: 4,
       status: 'done',
       summary: '不该出现的旧字段',
+      report: { blocks: [{ t: 'text', v: '不该出现的旧块' }] },
       blocks: [{ t: 'text', v: '新卡正文' }],
     } as unknown as FinishResult)
     expect(screen.getByText('新卡正文')).toBeTruthy()
     expect(screen.queryByText('不该出现的旧字段')).toBeNull()
+    expect(screen.queryByText('不该出现的旧块')).toBeNull()
   })
 
   it('blocks 为空数组时同样走「没有分块内容」而非报错', () => {
