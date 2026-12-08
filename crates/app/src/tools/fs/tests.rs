@@ -1275,3 +1275,38 @@ async fn 行范围截断的续读提示在残行上必须指回那一行() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `read_file` 的行号前缀也占输出预算（2026-12 对抗审查第十七轮 P3）。
+///
+/// 守的失败模式：`MAX_READ_BYTES` 约束的是**交出去的字节**，而旧实现只在读侧按它截正文。
+/// 13 万行、每行一个字符的文件：正文 128KiB 达标，加上「5 位行号 + 制表符」就变成
+/// 约 1MB——两层截断都放行。声明 256KiB 却交 1MB，「有界」这句话就被作废了。
+///
+/// 断言三条：输出不超过预算（留出提示行的余量）、真的一行都没少到不可用
+/// （至少有内容）、提示行说清还有多少行没显示且给出续读方式。
+///
+/// 反向对照：把 `if out.len() + line.len() > MAX_READ_BYTES && shown > 0` 改成
+/// `if false` → 第 1 条断言红。
+#[test]
+fn 行号前缀也计入读取预算() {
+    // 直接测渲染：读侧的行为（按字节截断）与它正交，造一个超长行集合更直接。
+    let lines: Vec<(usize, String)> = (1..=200_000).map(|i| (i, "x".to_string())).collect();
+    let out = render_lines(&lines, 1, None, Some(200_000), 400_000);
+
+    assert!(
+        out.len() <= MAX_READ_BYTES + 512,
+        "输出必须落在预算内（多出来的是那句提示行），实际 {} 字节 > {}",
+        out.len(),
+        MAX_READ_BYTES
+    );
+    assert!(
+        out.len() > MAX_READ_BYTES / 2,
+        "不能因为预算判据写错而只交出一两行，实际 {} 字节",
+        out.len()
+    );
+    assert!(
+        out.contains("未显示") && out.contains("start_line"),
+        "截断时必须说清剩余多少行、怎么续读（否则模型会以为文件就到这里）: {}",
+        &out[out.len().saturating_sub(200)..]
+    );
+}

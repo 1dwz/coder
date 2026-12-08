@@ -443,8 +443,23 @@ fn render_lines(
              行号仅供定位，old_string 不要带上行号与制表符]\n"
         ),
     };
-    for (no, text) in lines {
-        out.push_str(&format!("{no:>LINE_NO_WIDTH$}\t{text}\n"));
+    // **输出预算也要算上行号前缀**（2026-12 对抗审查第十七轮 P3）：`MAX_READ_BYTES`
+    // 约束的是**交出去的字节**，而旧实现只在读侧按它截正文——13 万行、每行一个字符的文件，
+    // 正文 128KiB 达标，加上「5 位行号 + 制表符」就变成约 1MB，两层截断都放行。
+    // 声明 256KiB 却交 1MB，等于把「有界」这句话作废。
+    for (shown, (no, text)) in lines.iter().enumerate() {
+        let line = format!("{no:>LINE_NO_WIDTH$}\t{text}\n");
+        if out.len() + line.len() > MAX_READ_BYTES && shown > 0 {
+            // 至少要交出一行：否则「预算比一行还小」时会返回空正文，
+            // 那比超出预算更让人无从下手。
+            let rest = lines.len() - shown;
+            out.push_str(&format!(
+                "…（已到单次读取的字节上限 {MAX_READ_BYTES} 字节，剩余 {rest} 行未显示；\
+                 用 start_line 从这里续读）\n"
+            ));
+            break;
+        }
+        out.push_str(&line);
     }
     out
 }

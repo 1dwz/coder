@@ -28,7 +28,7 @@ pub const MAX_EDIT_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub fn def() -> ToolDef {
     ToolDef {
         name: TOOL_NAME.into(),
-        description: "精确编辑一个或多个文本文件。支持旧式 path/old_string/new_string，以及批量 edits[{oldText,newText,occurrence}] 和 files[]。默认 exact 匹配；options.fuzzy=auto 允许行尾/行末空白/Unicode 标点差异，aggressive 还忽略大小写。批量编辑均对原始内容匹配；默认部分成功仍写入并逐条报告，requireAll=true 时任一失败则全部不写入，dryRun=true 只预览。失败报告包含行号、出现次数、相似文本和修复建议。\n## 必填（最容易漏）：`path` 必填，且 `old_string` 与 `edits` **至少给一个**。\n\
+        description: "精确编辑一个或多个文本文件。支持旧式 path/old_string/new_string，以及批量 edits[{oldText,newText,occurrence}] 和 files[]。默认 options.fuzzy=auto（容忍行尾与行末空白、Unicode 标点差异）；要严格逐字匹配传 options.fuzzy=off，忽略大小写传 options.fuzzy=aggressive。批量编辑均对原始内容匹配；默认部分成功仍写入并逐条报告，requireAll=true 时任一失败则全部不写入，dryRun=true 只预览。失败报告包含行号、出现次数、相似文本和修复建议。\n## 必填（最容易漏）：`path` 必填，且 `old_string` 与 `edits` **至少给一个**。\n\
             只传 path 会被拒（「缺少 edits 或 old_string」）——没有任何内容要改时不该调用本工具。\n\
             ## `oldText` 必须在文件里**唯一**：出现 0 次报「未找到」，出现多次报「出现 N 次」。\n\
             三条出路：① 带上前后几行让片段唯一；② `edits[].occurrence: <第几处>`（1 起）；③ 确要全改就传 `replace_all: true`。\n\

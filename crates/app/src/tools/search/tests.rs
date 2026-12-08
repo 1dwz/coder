@@ -548,3 +548,49 @@ async fn search_code的context负数要报错而不是静默当成零() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 扫描上限必须**把被跳过的文件也算进去**（2026-12 对抗审查第十七轮 P2）。
+///
+/// 守的失败模式：`stats.files` 只在「真的按文本读进去了」之后自增，于是
+/// `MAX_FILES_SCANNED` 对「超大文件 / 二进制 / 读不出来」三类根本不计名额——
+/// 一棵全是二进制的目录树可以一直扫下去，墙钟无界，而结果里还显示「扫描了 0 个文件」，
+/// 与 description 说的「最多 4000 个文件」正相反。
+///
+/// 静态判据（真造 4000 个二进制文件太慢）：早退判据必须读 `stats.visited`，
+/// 且 `visited` 必须在 `metadata` 之后、大小/二进制判断**之前**自增。
+///
+/// 反向对照：把早退判据改回 `stats.files >= MAX_FILES_SCANNED` → 第一条断言红。
+#[test]
+fn 扫描上限必须统计被跳过的文件() {
+    let src = include_str!("../search.rs");
+    let early = src
+        .find("MAX_FILES_SCANNED {")
+        .expect("找不到早退判据（判据已失联）");
+    let line_start = src[..early].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let guard = &src[line_start..early];
+    assert!(
+        guard.contains("stats.visited"),
+        "早退判据必须用 `stats.visited`（含被跳过的文件），实际这一行是: {guard}"
+    );
+    assert!(
+        !guard.contains("stats.files"),
+        "不得用 `stats.files`：它不含被跳过的文件，二进制树能无限扫下去: {guard}"
+    );
+
+    // `visited` 的自增点必须在 `metadata` 之后、两个 `files_skipped` 分支之前。
+    let meta = src
+        .find("let Ok(meta) = std::fs::metadata(path)")
+        .expect("找不到 metadata");
+    let visited = src[meta..]
+        .find("stats.visited += 1")
+        .map(|i| meta + i)
+        .expect("metadata 之后必须给 visited 记数（否则跳过的文件照样不占名额）");
+    let first_skip = src[meta..]
+        .find("stats.files_skipped += 1")
+        .map(|i| meta + i)
+        .expect("找不到跳过分支");
+    assert!(
+        visited < first_skip,
+        "visited 必须在**跳过判断之前**自增，否则被跳过的那些文件仍然不占名额"
+    );
+}

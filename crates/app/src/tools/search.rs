@@ -137,6 +137,13 @@ struct Stats {
     dirs_skipped: usize,
     /// 跳过的文件数（二进制或超过大小上限）。
     files_skipped: usize,
+    /// **看过的文件总数**（含被跳过的）：早退判据用它。
+    ///
+    /// 为何不能只看 `files`（2026-12 对抗审查第十七轮 P2）：`files` 只在「真的按文本
+    /// 读进去了」之后才自增，于是 `MAX_FILES_SCANNED` 对「超大文件 / 二进制 / 读不出来」
+    /// 这三类**根本不计名额**——一棵全是二进制的目录树可以一直扫下去，墙钟无界，
+    /// 而结果里还会显示「扫描了 0 个文件」，与 description 说的「最多 4000 个文件」相反。
+    visited: usize,
     /// 读不出来的条目数（权限、链接失效等）。
     unreadable: usize,
     /// 触到上限（结果条数或扫描文件数）→ 结果可能不完整。
@@ -330,7 +337,7 @@ fn run_blocking(
                     &mut files_matched,
                     &mut stats,
                 );
-                if stats.matched >= q.max_results || stats.files >= MAX_FILES_SCANNED {
+                if stats.matched >= q.max_results || stats.visited >= MAX_FILES_SCANNED {
                     // 外层只按**命中数**与**扫描文件数**早退；不能用 hits.len()（带 context 时
                     // 一个文件就能把输出行数顶过 max_results，使后续文件全部被误删）。
                     // 两个上限都表示「结果不完整」，都要标 capped。
@@ -463,11 +470,15 @@ fn scan_file(
 ) {
     let Ok(meta) = std::fs::metadata(path) else {
         stats.unreadable += 1;
+        stats.visited += 1;
         return;
     };
     if !meta.is_file() {
         return;
     }
+    // 看过就算一个名额（不管后面会不会被跳过）——`MAX_FILES_SCANNED` 保的是**墙钟**，
+    // 而「跳过一个」同样要付一次 metadata + 目录遍历的代价。
+    stats.visited += 1;
     if meta.len() > MAX_FILE_BYTES {
         stats.files_skipped += 1;
         return;
