@@ -209,28 +209,51 @@ pub fn parse_command_args(
 /// 所以 `build_process` 给子进程设了 `process_group(0)`（自成一组，pgid == pid），
 /// 这里用 `kill -9 -<pid>` 打整个组。两处必须成对：少了 `process_group` 负号
 /// 就指向一个不存在的组（或更糟：命中别的进程组）；少了负号则只杀 shell 本身。
-pub fn kill_tree(pid: u32) {
+///
+/// 返回 `true` = 清理命令**真的执行成功**；`false` = 失败（权限不足 / 进程不存在 /
+/// 无 `kill` 或 `taskkill` 命令）。
+///
+/// **为什么需要返回值**（2026-12 对抗审查第十六轮 P2）：旧实现把 `output()` 整个
+/// `let _ =` 丢掉，而三处调用方都无条件回报「整个进程树已杀」——那是**没验证过就下的结论**。
+/// 用户看到「已终止」、托盘却还列着它，两边不一致且无任何线索可归因。
+pub fn kill_tree(pid: u32) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
+        // `taskkill` 的退出码才是判据：0 = 至少杀了一个，1 = 没找到 / 无权限。
+        // 对**已结束**的进程它是 1（桌上无事可做），所以正常退出路径上这里返回 false
+        // 不代表出了事——调用方只在「我们确实指望它杀东西」的地方（cancel / 超时）把
+        // false 当告警。
+        match std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output()
+        {
+            Ok(o) => o.status.success(),
+            Err(e) => {
+                tracing::warn!(pid, "调用 taskkill 失败（进程树可能仍在跑）: {e}");
+                false
+            }
+        }
     }
     #[cfg(not(windows))]
     {
         // 负 pid = 「向进程组发送信号」。先礼后兵没有意义（这里是被取消/超时后的
         // 兜底清理），直接用 SIGKILL 与其语义一致。
         let group = format!("-{pid}");
-        let _ = std::process::Command::new("kill")
+        let grouped = std::process::Command::new("kill")
             .args(["-9", &group])
-            .output();
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
         // 兜底：若 `process_group` 因平台差异未生效（如某些非 Linux 目标），
         // 组 kill 会失败，此时再按单 pid 杀一次，至少杀掉 shell 本身。
-        let _ = std::process::Command::new("kill")
+        let single = std::process::Command::new("kill")
             .args(["-9", &pid.to_string()])
-            .output();
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        grouped || single
     }
 }
 

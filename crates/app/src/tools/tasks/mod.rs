@@ -538,14 +538,26 @@ impl TaskManager {
                 format!("已是 {} 状态，无需终止", lock_ok(&task.inner).status),
             );
         }
-        if let Some(pid) = lock_ok(&task.inner).pid {
-            exec::kill_tree(pid);
+        let killed = match lock_ok(&task.inner).pid {
+            Some(pid) => exec::kill_tree(pid),
+            // 根本没有 pid（还没起来就被取消）：进程树不存在，这条不构成失败。
+            None => true,
+        };
+        if !killed {
+            tracing::warn!(
+                task = %task.id,
+                "终止命令未成功：进程树可能仍残留（权限不足或已无此进程）——托盘状态已置 killed，但不要当作「已干净」"
+            );
         }
         // 走唯一收敛点：置 killed + 放行看门狗 + 触发注入。
         // 并发窗口（另一线程刚好把它标成 completed）下 `finish` 返回 None，
         // 此时如实回报当前状态而不是「已终止」。
         let msg = match self.finish(&task, "killed", None) {
-            Some(_) => "已终止（整个进程树已杀）".to_string(),
+            Some(_) if killed => "已终止（整个进程树已杀）".to_string(),
+            // **没验证成功就不要说已杀**：文案与日志必须一致地指向同一个事实。
+            Some(_) => {
+                "已置 terminated，但进程树清理未成功（详见日志），可能仍有残留进程".to_string()
+            }
             None => format!("已是 {} 状态，无需终止", lock_ok(&task.inner).status),
         };
         (true, msg)
@@ -856,12 +868,30 @@ impl TaskManager {
             // 终态收敛点（唯一）：置状态 + 取快照 + 放行看门狗 + 触发注入。
             // `finish` 自身幂等——看门狗已标 timed_out / `kill()` 已标 killed 时直接返回 None，
             // 不会把它们的终态覆盖成 completed。
+            //
+            // **收尾还要清一次进程组**（2026-12 对抗审查第十六轮 P2）。
+            //
+            // 为何 `child.wait()` 不意味着全收干净：子进程是 `sh -c "…"`，它 fork 出去的
+            // 孙进程不被 `wait` 管。两条路径会留下孤儿：
+            // ① 正常结束——shell 退出了但它启动的后台命令（`cmd &`、启动器 → 真实进程）还活着；
+            // ② shell 被外部杀掉而孙进程存活。它们不在任何任务表里，注册表 1 小时后
+            //    驱逐掉 pid 就**彻底无从回收**（占端口 / 持锁 / 吃 CPU）。
+            //
+            // **顺序先 finish 再杀**（与看门狗同一理由）：此路径上进程已经退出，
+            // 若先杀再 finish，窗口里 PID 可能已被系统分配给别的进程 → 误杀无关进程。
+            // 先 finish 拿到 Some 才动手，窗口自然关闭。
             let finish_status = if code == Some(0) {
                 "completed"
             } else {
                 "failed"
             };
-            tm_w.finish(&task_w, finish_status, code);
+            if tm_w.finish(&task_w, finish_status, code).is_some() {
+                if let Some(pid) = lock_ok(&task_w.inner).pid {
+                    // 失败不告警：进程已退出时 taskkill / kill 都会返回失败，
+                    // 那是本路径的**正常**读数，不是故障。
+                    exec::kill_tree(pid);
+                }
+            }
         });
 
         // 看门狗：超时终止整个进程树。任务正常结束/被 kill 时被 `done` 提前唤醒，

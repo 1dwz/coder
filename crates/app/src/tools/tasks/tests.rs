@@ -1706,3 +1706,87 @@ fn 取消分支也必须经settle而不是裸返回取消提示() {
         "没找到经 settle 的取消出口（判据已失联）"
     );
 }
+
+/// 清理失败必须如实返回，不得让调用方无条件说「整个进程树已杀」
+/// （2026-12 对抗审查第十六轮 P2）。
+///
+/// 守的失败模式：`kill_tree` 把 `taskkill` / `kill` 的输出整个 `let _ =` 丢掉，
+/// 而三处调用方都无条件回报「已终止（整个进程树已杀）」。权限不足或进程已不存在时
+/// 用户看到「已终止」、托盘却还列着它——两边不一致，且没有任何线索可归因。
+///
+/// 用一个几乎不可能存在的 PID：`taskkill /PID 4000000000` 与 `kill -9 -4000000000`
+/// 都必然失败，于是这条断言与平台无关。
+///
+/// 反向对照：把 `kill_tree` 的返回值改回 `()`（或恒 `true`）→ 本用例红。
+#[test]
+fn 清理失败时kill_tree必须返回false() {
+    assert!(
+        !exec::kill_tree(4_000_000_000),
+        "杀一个不存在的 PID 必须返回 false——这个返回值是「已杀」文案的唯一依据"
+    );
+}
+
+/// 清理失败时**不得说成「已杀」**：文案必须与日志指向同一个事实。
+///
+/// 把 task 的 pid 换成一个不存在的值来构造失败（真实的 `echo` 子进程照常跑完，
+/// 本用例只断言文案与状态，不断言那个进程）。
+///
+/// 反向对照：把 `kill` 里的 `Some(_) if killed` 改回 `Some(_)`（无条件说已杀）→ 本用例红。
+#[test]
+fn 清理失败时kill不得谎报已杀() {
+    let tm = TaskManager::new();
+    let t = tm.create("echo hi", 60, None, None);
+    // 伪造一个杀不掉的 pid：进程树清理必然失败
+    lock_ok(&t.inner).pid = Some(4_000_000_000);
+
+    let (found, msg) = tm.kill(&t.id);
+    assert!(found, "找到任务时仍应 found=true（状态确实被置了）");
+    assert_eq!(lock_ok(&t.inner).status, "killed");
+    assert!(
+        !msg.contains("整个进程树已杀"),
+        "清理失败时不得说成已杀，否则用户以为了干净、实际残留: {msg}"
+    );
+    assert!(
+        msg.contains("未成功"),
+        "必须如实说明清理没成功（否则无从归因）: {msg}"
+    );
+}
+
+/// 正常结束的路径也要清一次进程组（2026-12 对抗审查第十六轮 P2）。
+///
+/// 守的失败模式：子进程是 `sh -c "…"` / `cmd /c …`，它 fork 出去的孙进程不受
+/// `child.wait()` 管辖。两条路径会留下孤儿：
+/// ① 正常结束——shell 退出，但它启动的后台命令（`cmd &`、启动器 → 真实进程）还活着；
+/// ② shell 被外部杀掉而孙进程存活。
+/// 它们不在任何任务表里，注册表 1 小时后驱逐掉 pid 就彻底无从回收（占端口 / 持锁 / 吃 CPU）。
+///
+/// 静态判据（行为上难做：要构造「孤儿孙进程」依赖各平台的进程组 / `start /b` 语义，
+/// 且用例本身得去枚举系统进程，慢且脆。本仓同类判据一律走这个形态，理由写在
+/// `agent/tests/reasoning.rs` 同一处）：在「结束回收」那个 spawn 块里，
+/// `tm_w.finish(` 之后必须出现 `exec::kill_tree(`。
+///
+/// 反向对照：把那段 `if let Some(pid) = … { exec::kill_tree(pid); }` 删掉 → 本用例红。
+#[test]
+fn 正常结束也要清一次进程组() {
+    let src = include_str!("mod.rs");
+    let start = src
+        .find("// 结束回收")
+        .expect("找不到「结束回收」注释（改名前先改本判据）");
+    let end = src[start..]
+        .find("// 看门狗：超时终止整个进程树")
+        .map(|i| start + i)
+        .expect("找不到看门狗段的开头（判据已失联）");
+    let body = &src[start..end];
+
+    let finish = body
+        .find("tm_w.finish(")
+        .expect("找不到 `tm_w.finish(` —— 结束回收块被改写了");
+    let kill = body.find("exec::kill_tree(").unwrap_or_else(|| {
+        panic!("正常结束路径必须清一次进程组，否则 shell 留下的孙进程永远无从回收:\n{body}")
+    });
+    assert!(
+        finish < kill,
+        "顺序必须是先 finish 再杀（先杀后 finish 会让「任务刚好已结束」的窗口里\n\
+         杀掉一个已被回收的 PID——它可能已被系统分配给别的进程）"
+    );
+}

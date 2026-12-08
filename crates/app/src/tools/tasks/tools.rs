@@ -32,12 +32,15 @@ fn get_task(tm: &TaskManager, args: &serde_json::Value) -> Result<Arc<Task>, Exe
         return Err(ExecuteResponse::err("缺少 task_id 参数"));
     };
     tm.get(id).ok_or_else(|| {
-        // 区分两种情形：任务仅存于内存，主进程重启后历史任务全部丢失；
-        // 否则即 ID 无效。附上当前内存中的任务清单便于核对。
+        // 区分三种情形：① ID 无效；② 进程重启（任务仅存于内存）；③ **已过保留窗口被驱逐**
+        // （2026-12 对抗审查第十六轮 P3）。漏掉③的症状是：文案说「服务已重启」，而同一句里
+        // 列出的「当前内存中的任务」明明有别的、甚至更新的任务——两个读数自相矛盾，用户会
+        // 去查一个根本不存在的重启。
         let known = tm.summary();
         ExecuteResponse::err(format!(
             "任务 {id} 不存在。可能原因：① ID 无效（核对 run_background 返回的 task_id）；\
-             ② 服务已重启，历史任务丢失（任务仅保存在内存中，需重新 run_background）。\n\
+             ② 服务已重启，历史任务丢失（任务仅保存在内存中，需重新 run_background）；\
+             ③ 该任务已结束超过保留窗口（终态任务在内存里留不住那么久，后续读取就查不到了）。\n\
              当前内存中的任务: {known}"
         ))
     })
@@ -374,13 +377,21 @@ pub async fn kill_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
             lock_ok(&task.inner).status
         ));
     }
-    if let Some(pid) = lock_ok(&task.inner).pid {
-        exec::kill_tree(pid);
+    let killed = match lock_ok(&task.inner).pid {
+        Some(pid) => exec::kill_tree(pid),
+        None => true,
+    };
+    if !killed {
+        tracing::warn!(task = %task.id, "终止命令未成功：进程树可能仍残留");
     }
     // 走唯一收敛点：置 killed + 放行看门狗 + 触发注入。
     // 并发窗口下 `finish` 返回 None（另一线程刚好把它标成终态），如实回报当前状态。
     let msg = match tm.finish(&task, "killed", None) {
-        Some(_) => format!("任务 {} 已终止（整个进程树已杀）。", task.id),
+        Some(_) if killed => format!("任务 {} 已终止（整个进程树已杀）。", task.id),
+        Some(_) => format!(
+            "任务 {} 已置 terminated，但进程树清理未成功（详见日志），可能仍有残留进程。",
+            task.id
+        ),
         None => format!(
             "任务 {} 已是 {} 状态，无需终止。",
             task.id,
