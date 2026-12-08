@@ -190,6 +190,60 @@ pub(in crate::db) const ACTIVE_RUN_STREAM_CAP: i64 = 2000;
 /// 每 64 条跑一次即可把条数控制在 `CAP + STRIDE` 附近，代价可忽略。
 pub(in crate::db) const STREAM_PRUNE_STRIDE: i64 = 64;
 
+/// 一个活跃 run 里**结构类事件**（`block_start` / `block_done`）的保留条数。
+///
+/// 为何必须有（2026-12 审查 P1，本机实测）：旧实现只裁 `block_delta`，于是
+/// `block_start`（带完整工具入参）/ `block_done`（带完整工具**结果**）在终态之前没有任何上界。
+/// 一个 `/goal` 长任务（Stop 判定在同一条 run 里续跑）在终态之前压了 **12,688 行 / 7.57 MB**，
+/// 而唯一受约束的 `block_delta` 只占 259 KB——剩下 96% 全是这两类。
+///
+/// 为何裁掉是安全的：`block_done` 携带该块**完整正文**，且落库后 `block_persisted` 会让前端
+/// 摘掉 live 副本；重连重放拿到的只是「最近窗口内」的状态，更早的历史本来就来自 `/messages`。
+/// 真正不能裁的是终态与目标事件，它们每 run 只几条，且根本不在下面的白名单里。
+pub(in crate::db) const ACTIVE_RUN_EVENT_CAP: i64 = 4000;
+
+/// 按「保留最新 `cap` 条 `predicate` 匹配的行」裁剪一个 run 的事件。
+///
+/// 判据用「先算边界 id、再范围删」而不是 `NOT IN (SELECT … LIMIT cap)`：后者要逐行判定
+/// 它是否在那 cap 个 id 里，成本 O(本 run 行数)；流式帧是逐 token 累积的，
+/// 那条写法会让总成本 ≈ 行数²/节流步长。
+fn cap_by_predicate(
+    conn: &Connection,
+    run_id: &str,
+    predicate: &str,
+    cap: i64,
+    what: &str,
+) -> anyhow::Result<()> {
+    let boundary: Option<i64> = conn
+        .query_row(
+            &format!(
+                "SELECT id FROM run_events
+                  WHERE run_id=?1 AND {predicate}
+                  ORDER BY id DESC LIMIT 1 OFFSET ?2"
+            ),
+            rusqlite::params![run_id, cap],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // 窗口还没满（匹配行不足 cap+1 条）：什么都不用做。
+    let Some(boundary) = boundary else {
+        return Ok(());
+    };
+    let removed = conn.execute(
+        &format!(
+            "DELETE FROM run_events
+               WHERE run_id=?1
+                 AND id <= ?2
+                 AND {predicate}"
+        ),
+        rusqlite::params![run_id, boundary],
+    )?;
+    if removed > 0 {
+        tracing::debug!(run = %run_id, count = removed, kind = what, "事件日志：裁剪过量的活跃事件");
+    }
+    Ok(())
+}
+
 pub(in crate::db) fn cap_active_run_events(conn: &Connection, run_id: &str) -> anyhow::Result<()> {
     // 判据走 [`payload_json`]：这是**每条流式事件追加时**都要跑的热路径，而历史库里
     // 可能已经存在半截 payload 行——旧版 `RunSink::emit` 每写一条就 `UPDATE` 回写 seq
@@ -199,43 +253,31 @@ pub(in crate::db) fn cap_active_run_events(conn: &Connection, run_id: &str) -> a
     // 变成「该 run 此后每次追加事件都失败」——而调用方 `RunSink::emit` 把 append 失败
     // 当作 DB 故障并**终止任务**，于是脏行会废掉整条任务。
     let is_delta = payload_json("$.type");
-    // 保留窗口的**下界**：倒序数第 `CAP + 1` 条 `block_delta` 的 id。它是窗口外最近的一条，
+    // 保留窗口的**下界**：倒序数第 `CAP + 1` 条匹配行的 id。它是窗口外最近的一条，
     // 所以判据是 `id <= 它`（含）——写成 `id <` 会把它留下，窗口变成 CAP+1 条：
     // 不是上界事故，但「保留最新 N 条」这句承诺就与实现对不上了，而多出来的那条没有任何读者。
     //
-    // 为什么要先算一条边界，而不是直接 `DELETE … WHERE id NOT IN (SELECT … ORDER BY id DESC LIMIT CAP)`：
-    // 旧写法要让 DELETE 对**本 run 的每一行**做一次「是否在那 2000 个 id 里」的判定，
-    // 成本 O(本 run 行数)；而流式帧是逐 token 累积的（一次长输出实测 11,211 行），
-    // 于是一个 run 的总成本 ≈ 行数² / 节流步长（1.2 万行 ≈ 190 次扫描、平均扫 6000 行）。
-    // 按边界删只有「倒序数 CAP+1 条」的固定开销（走 idx_run_events_run 的反向扫，
-    // 数够了就停）加一次范围删，与 run 总行数无关。
-    let boundary: Option<i64> = conn
-        .query_row(
-            &format!(
-                "SELECT id FROM run_events
-                  WHERE run_id=?1 AND {is_delta} = 'block_delta'
-                  ORDER BY id DESC LIMIT 1 OFFSET ?2"
-            ),
-            rusqlite::params![run_id, ACTIVE_RUN_STREAM_CAP],
-            |r| r.get(0),
-        )
-        .optional()?;
-    // 窗口还没满（`block_delta` 不足 CAP+1 条）：什么都不用做。
-    let Some(boundary) = boundary else {
-        return Ok(());
-    };
-    let removed = conn.execute(
-        &format!(
-            "DELETE FROM run_events
-               WHERE run_id=?1
-                 AND id <= ?2
-                 AND {is_delta} = 'block_delta'"
-        ),
-        rusqlite::params![run_id, boundary],
+    // ① 流式增量帧：`ACTIVE_RUN_STREAM_CAP` 窗口（原判据不变）。
+    cap_by_predicate(
+        conn,
+        run_id,
+        &format!("{is_delta} = 'block_delta'"),
+        ACTIVE_RUN_STREAM_CAP,
+        "block_delta",
     )?;
-    if removed > 0 {
-        tracing::debug!(run = %run_id, count = removed, "事件日志：裁剪过量的流式帧");
-    }
+    // ② 结构类事件：`ACTIVE_RUN_EVENT_CAP` 窗口（2026-12 审查 P1）。
+    //
+    // **白名单而不是黑名单**：只裁这一张表里的类型。新增一种高频大体积事件时必须把它加进来，
+    // 否则它默认无界——这个方向是有意选的：宁可在评审时漏看一眼，也不把「新类型」默认删掉
+    // 而砸掉一条还没人知道依赖它的事件。终态摘要（`outcome` / `done` / `cancelled` / `error`）
+    // 与 `goal_updated` / `block_persisted` / `usage` **永不进这张表**。
+    cap_by_predicate(
+        conn,
+        run_id,
+        &format!("{is_delta} IN ('block_start','block_done')"),
+        ACTIVE_RUN_EVENT_CAP,
+        "block_start|block_done",
+    )?;
     Ok(())
 }
 
@@ -274,19 +316,27 @@ pub fn reclaim_free_pages_on(conn: &Connection) -> anyhow::Result<()> {
 
 /// [`reclaim_free_pages_on`] 的回收部分（不含 WAL 截断，由外层无条件负责）。
 pub(in crate::db) fn reclaim_free_pages_inner(conn: &Connection) -> anyhow::Result<()> {
-    let page_count = pragma_i64(conn, "page_count");
-    let page_size = pragma_i64(conn, "page_size").max(1);
+    // 读不出 PRAGMA 就是**本项失败**，不得 early-return `Ok(())`：那会让维护轮把
+    // 「空闲页回收」记成成功，而库文件实际一字节没交还。
+    let Some(page_count) = pragma_i64(conn, "page_count") else {
+        anyhow::bail!("读取 PRAGMA page_count 失败：无法判断是否有空闲页（本轮不当作成功）");
+    };
+    let page_size = pragma_i64(conn, "page_size").unwrap_or(0).max(1);
     if page_count <= 0 {
         return Ok(());
     }
-    let before = pragma_i64(conn, "freelist_count");
+    let Some(before) = pragma_i64(conn, "freelist_count") else {
+        anyhow::bail!("读取 PRAGMA freelist_count 失败：无法判断空闲页数量");
+    };
     if before == 0 {
         // 无空闲页可回收（WAL 截断已由外层完成）。
         return Ok(());
     }
     // 增量回收（仅对**真实**处于 INCREMENTAL 模式的库有效；否则为 no-op）。
     conn.execute_batch("PRAGMA incremental_vacuum")?;
-    let after_incremental = pragma_i64(conn, "freelist_count");
+    let Some(after_incremental) = pragma_i64(conn, "freelist_count") else {
+        anyhow::bail!("增量回收后读取 PRAGMA freelist_count 失败：无法确认回收效果");
+    };
     if after_incremental == 0 {
         tracing::info!(
             freed_pages = before,
@@ -339,7 +389,14 @@ pub(in crate::db) fn reclaim_free_pages(conn: &Connection) -> anyhow::Result<()>
 }
 
 /// 读取一个返回单个整数的 PRAGMA（`PRAGMA x` 的列名即 `x`）。缺失/非整数时返回 0。
-pub(in crate::db) fn pragma_i64(conn: &Connection, name: &str) -> i64 {
+/// 读一个整数 PRAGMA。**读不出时返回 `None`，不再压成 0**。
+///
+/// 为何（2026-12 审查 P2）：`page_count` / `freelist_count` 读失败时压成 0 →
+/// `reclaim_free_pages_inner` 把它当成「没有空闲页」early-return `Ok(())`，于是
+/// `maintain_storage` 把「空闲页回收」记为**成功**——这是全仓唯一一处把「读失败」压成
+/// 成功的地方：库文件永久只涨不缩，而 `failed_rounds` 不涨、健康端点全绿。
+/// 与 `schema_version` 同口径（那里也是「压成 0 会把读失败说成全新空库」，于是返回 `None`）。
+pub(in crate::db) fn pragma_i64(conn: &Connection, name: &str) -> Option<i64> {
     conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0))
-        .unwrap_or(0)
+        .ok()
 }

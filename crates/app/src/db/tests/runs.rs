@@ -303,7 +303,7 @@ fn quick_check_检出页级损坏() {
             .lock()
             .unwrap()
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-        page_size = pragma_i64(&db.lock().unwrap(), "page_size");
+        page_size = pragma_i64(&db.lock().unwrap(), "page_size").unwrap_or(0);
     }
     // 把文件截短到「页数 × 页大小 - 半个页」：页表声明的页数多于文件实际容纳的整页，
     // 这是 quick_check 必然检出的结构性不一致（比随机改写字节可靠得多）。
@@ -489,6 +489,66 @@ fn prune_removes_all_stale_events_keeps_active() {
     prune_stale_run_events(&db.lock().unwrap()).unwrap();
     assert_eq!(db.list_run_events(&active.id, 0).unwrap().len(), 2);
     assert_eq!(db.list_run_events(&done.id, 0).unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 结构类事件（`block_start` / `block_done`）在**终态之前也必须有界**，
+/// 而终态 / 目标事件永不裁。
+///
+/// 为何必须有（2026-12 审查 P1，本机实测）：旧实现只裁 `block_delta`，于是一个 `/goal`
+/// 长任务（Stop 判定在同一条 run 里续跑）在终态之前压了 **12,688 行 / 7.57 MB**，
+/// 而 `block_delta` 只占 259 KB——剩下 96% 全是 `block_start`（带完整工具入参）与
+/// `block_done`（带完整工具**结果**）。
+///
+/// 为何裁掉是安全的：`block_done` 携带该块完整正文，落库后 `block_persisted` 会让前端
+/// 摘掉 live 副本；重连重放拿到的只是「最近窗口内」的状态，更早的历史来自 `/messages`。
+/// 终态摘要（`outcome`）与 `goal_updated` **不在白名单里**，因此永不进裁剪。
+///
+/// 反向对照：把 `cap_active_run_events` 里第二个 `cap_by_predicate` 调用删掉 → 本条红
+/// （`block_start` 会累积到全部写入条数）；把 `'outcome'` 加进白名单 → 终态断言红。
+#[test]
+fn 活跃run结构事件也有上限但终态与目标事件永不裁() {
+    let dir = std::env::temp_dir().join("coder-test-active-event-cap");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\event-cap").unwrap();
+    let run = db.create_run(&s.id, "t", None).unwrap();
+
+    // 一条终态摘要 + 一条目标事件：两者都必须活到最后。
+    db.append_run_event(&run.id, r#"{"type":"outcome","status":"done"}"#)
+        .unwrap();
+    db.append_run_event(&run.id, r#"{"type":"goal_updated","status":"active"}"#)
+        .unwrap();
+
+    let total = ACTIVE_RUN_EVENT_CAP + STREAM_PRUNE_STRIDE * 2;
+    for i in 0..total {
+        db.append_run_event(
+            &run.id,
+            &format!(r#"{{"type":"block_start","block_id":"b{i}"}}"#),
+        )
+        .unwrap();
+    }
+
+    let all = db.list_run_events(&run.id, 0).unwrap();
+    let count_of = |ty: &str| {
+        all.iter()
+            .filter(|e| {
+                serde_json::from_str::<serde_json::Value>(&e.payload)
+                    .ok()
+                    .and_then(|v| v["type"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some(ty)
+            })
+            .count()
+    };
+    let starts = count_of("block_start");
+    assert!(
+        starts > 0 && (starts as i64) <= ACTIVE_RUN_EVENT_CAP + STREAM_PRUNE_STRIDE,
+        "结构类事件必须裁到窗口内（写入 {total} 条，实际剩 {starts} 条）"
+    );
+    assert_eq!(count_of("outcome"), 1, "终态摘要永不裁");
+    assert_eq!(count_of("goal_updated"), 1, "目标事件永不裁");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

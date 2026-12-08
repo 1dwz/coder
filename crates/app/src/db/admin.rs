@@ -37,6 +37,14 @@ impl Db {
     /// 也无法反映「WAL 无限增长」这类长期运行问题。
     pub fn disk_usage(&self) -> DbDiskUsage {
         let Some(main) = self.path() else {
+            // **留痕**（2026-12 审查 P2）：下面的字节读数会全是 0，而 0 与「读失败」
+            // 在健康读数里不可区分——`wal_dominant` 还会因此判成「WAL 不占主导」，
+            // 把一个危险态报成安全。把这三个字节读数改成 `Option<u64>` 要连带改
+            // `/api/health` 的契约与前端类型（另一件事），这里先把「读不出来」记进日志，
+            // 否则它连一条归因线索都没有。
+            tracing::warn!(
+                "数据库路径读取失败（PRAGMA database_list 无 file）：本次磁盘占用读数全部为 0，不是「确实为 0」"
+            );
             return DbDiskUsage::default();
         };
         let size_of = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -391,6 +399,9 @@ impl Db {
     /// 保留 `-wal` 原有的创建时间。判读方法细节见 `.coder/memory/数据库丢失取证.md`。
     pub fn file_stats(&self) -> DbFileStats {
         let Some(main) = self.path() else {
+            tracing::warn!(
+                "数据库路径读取失败（PRAGMA database_list 无 file）：本次文件取证读数全部为 0，不是「确实为 0」"
+            );
             return DbFileStats::default();
         };
         let mut wal_path = main.as_os_str().to_owned();

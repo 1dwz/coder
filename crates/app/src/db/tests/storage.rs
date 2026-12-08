@@ -11,7 +11,7 @@ fn new_db_enables_incremental_auto_vacuum() {
     let _ = std::fs::remove_dir_all(&dir);
     let db = Db::open(&dir).unwrap();
     assert_eq!(
-        pragma_i64(&db.lock().unwrap(), "auto_vacuum"),
+        pragma_i64(&db.lock().unwrap(), "auto_vacuum").unwrap_or(0),
         AUTO_VACUUM_INCREMENTAL
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -48,7 +48,7 @@ fn new_db_sets_pragmas_required_for_7x24() {
         );
         // synchronous：0=OFF / 1=NORMAL / 2=FULL / 3=EXTRA
         assert_eq!(
-            pragma_i64(&conn, "synchronous"),
+            pragma_i64(&conn, "synchronous").unwrap_or(0),
             1,
             "synchronous 应为 NORMAL(1)：FULL 让每条事件多一次 fsync，OFF 断电会损坏库"
         );
@@ -88,13 +88,13 @@ fn reclaim_shrinks_file_after_session_delete() {
         .unwrap();
         let _ = i;
     }
-    let pages_before = pragma_i64(&db.lock().unwrap(), "page_count");
+    let pages_before = pragma_i64(&db.lock().unwrap(), "page_count").unwrap_or(0);
     let bytes_before = std::fs::metadata(dir.join("data.db"))
         .map(|m| m.len())
         .unwrap_or(0);
     db.delete_session(&s.id).unwrap();
     reclaim_free_pages(&db.lock().unwrap()).unwrap();
-    let pages_after = pragma_i64(&db.lock().unwrap(), "page_count");
+    let pages_after = pragma_i64(&db.lock().unwrap(), "page_count").unwrap_or(0);
     assert!(
         pages_after < pages_before,
         "回收后页数应下降：{pages_after} !< {pages_before}"
@@ -134,8 +134,14 @@ fn reclaim_handles_pragma_set_but_never_converted_db() {
         .unwrap();
         c.execute_batch("DELETE FROM big WHERE id % 2 = 0").unwrap();
         // 此时 pragma 已读 2，但库未转换；空闲页存在。
-        assert_eq!(pragma_i64(&c, "auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
-        assert!(pragma_i64(&c, "freelist_count") > 0, "应有空闲页");
+        assert_eq!(
+            pragma_i64(&c, "auto_vacuum").unwrap_or(0),
+            AUTO_VACUUM_INCREMENTAL
+        );
+        assert!(
+            pragma_i64(&c, "freelist_count").unwrap_or(0) > 0,
+            "应有空闲页"
+        );
     }
     // 经 Db::open 走完整路径（create_schema → migrate → prune → reclaim）
     let db = Db::open(&dir).unwrap();
@@ -143,7 +149,7 @@ fn reclaim_handles_pragma_set_but_never_converted_db() {
         .lock()
         .unwrap()
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-    let freelist = pragma_i64(&db.lock().unwrap(), "freelist_count");
+    let freelist = pragma_i64(&db.lock().unwrap(), "freelist_count").unwrap_or(0);
     assert_eq!(
         freelist, 0,
         "未转换的库也必须被真正回收（incremental_vacuum 失效→回退 VACUUM）"
@@ -176,19 +182,19 @@ fn maintain_storage_运行期回收空闲页() {
     let bytes_before = std::fs::metadata(dir.join("data.db"))
         .map(|m| m.len())
         .unwrap_or(0);
-    let pages_before = pragma_i64(&db.lock().unwrap(), "page_count");
+    let pages_before = pragma_i64(&db.lock().unwrap(), "page_count").unwrap_or(0);
 
     // 运行期删数据（不走 open，因此不会触发启动期回收）
     db.delete_session(&s.id).unwrap();
     assert!(
-        pragma_i64(&db.lock().unwrap(), "freelist_count") > 0,
+        pragma_i64(&db.lock().unwrap(), "freelist_count").unwrap_or(0) > 0,
         "前置条件：删除后应产生空闲页"
     );
 
     // 周期维护应收紧文件（保留窗口取 24h，与 `boot::MAINTENANCE_KEEP_SECS` 同值；
     // 本用例关心的是「维护会不会动手」，窗口值不影响判据）
     db.maintain_storage(24 * 3600).unwrap();
-    let pages_after = pragma_i64(&db.lock().unwrap(), "page_count");
+    let pages_after = pragma_i64(&db.lock().unwrap(), "page_count").unwrap_or(0);
     assert!(
         pages_after < pages_before,
         "运行期维护应收紧页数：{pages_after} !< {pages_before}"
@@ -206,10 +212,10 @@ fn maintain_storage_运行期回收空闲页() {
     );
 
     // 幂等且廉价：空闲页已为 0 时再次调用不得报错、不改变页数
-    let pages_settled = pragma_i64(&db.lock().unwrap(), "page_count");
+    let pages_settled = pragma_i64(&db.lock().unwrap(), "page_count").unwrap_or(0);
     db.maintain_storage(24 * 3600).unwrap();
     assert_eq!(
-        pragma_i64(&db.lock().unwrap(), "page_count"),
+        pragma_i64(&db.lock().unwrap(), "page_count").unwrap_or(0),
         pages_settled,
         "无空闲页时应为 no-op"
     );

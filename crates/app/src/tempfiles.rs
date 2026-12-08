@@ -62,23 +62,52 @@ pub(crate) fn purge_matching_in(
     removed
 }
 
-/// 命令输出落盘文件的文件名判据（`out-<ms>-<seq>.txt`）。
+/// 剥掉原子写留下的临时后缀，返回到「目标文件名」。
+///
+/// `text::write_atomic` 先写 `<名>.<pid>.<4位hex>.tmp` 再 rename；写失败（磁盘满 / 权限）
+/// 或进程在 write 与 rename 之间被杀（每次 `build.ps1` 部署都会发生）就留下一份残留。
+///
+/// 为何必须剥（2026-12 审查 P2）：三条回收判据都要求 `ends_with(".txt")`，于是这类
+/// 残留**永不认领**——粘贴那条单份最多 5 MiB，而且落在**用户工作区**的 `.coder/tmp` 里。
+///
+/// 只剥离**完整形态**（`.pid.4hex.tmp`）：`a.txt.tmp` 这种手写临时名不是本仓产物，
+/// 不在认领范围内（既有用例 `tempfiles` 就钉着这一条）。
+fn strip_atomic_suffix(name: &str) -> &str {
+    let Some(rest) = name.strip_suffix(".tmp") else {
+        return name;
+    };
+    let Some((stem, hex)) = rest.rsplit_once('.') else {
+        return name;
+    };
+    if hex.len() != 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return name;
+    }
+    match stem.rsplit_once('.') {
+        Some((base, pid)) if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
+/// 命令输出落盘文件的文件名判据（`out-<ms>-<seq>.txt`，含其原子写临时兄弟）。
 pub(crate) fn is_spill_file(name: &str) -> bool {
-    name.starts_with("out-") && name.ends_with(".txt")
+    let n = strip_atomic_suffix(name);
+    n.starts_with("out-") && n.ends_with(".txt")
 }
 
-/// 大文本粘贴落盘文件的文件名判据（`paste<nanos>.txt`）。
+/// 大文本粘贴落盘文件的文件名判据（`paste<nanos>.txt`，含其原子写临时兄弟）。
 pub(crate) fn is_paste_file(name: &str) -> bool {
-    name.starts_with("paste") && name.ends_with(".txt")
+    let n = strip_atomic_suffix(name);
+    n.starts_with("paste") && n.ends_with(".txt")
 }
 
-/// 工具结果落盘文件的文件名判据（`tool-<ms>-<seq>-<工具名>.txt`）。
+/// 工具结果落盘文件的文件名判据（`tool-<ms>-<seq>-<工具名>.txt`，含其原子写临时兄弟）。
 ///
 /// 前缀 `tool-` 与命令输出的 `out-`、粘贴的 `paste` 互不重叠：文件名的第一段
 /// 就是归属判据，**不得**靠「再检查目录」补区分——那会让三份回收逻辑都多一次
 /// 判断，而这个判断只在一处需要（见 `tools::spill::dir`）。
 pub(crate) fn is_tool_output_file(name: &str) -> bool {
-    name.starts_with("tool-") && name.ends_with(".txt")
+    let n = strip_atomic_suffix(name);
+    n.starts_with("tool-") && n.ends_with(".txt")
 }
 
 #[cfg(test)]
@@ -157,6 +186,33 @@ mod tests {
         // 落盘目录里可能出现的其它残留不得被本判据认领
         assert!(!is_tool_output_file("tool-1-0001-read_file.txt.tmp"));
         assert!(!is_tool_output_file("notes.txt"));
+    }
+
+    /// 原子写的**临时兄弟**必须被对应判据认领。
+    ///
+    /// 为何必须有（2026-12 审查 P2）：`text::write_atomic` 的临时名是 `<名>.<pid>.<4位hex>.tmp`；
+    /// 写失败（磁盘满 / 权限）或进程在 write 与 rename 之间被杀（每次部署都会发生）就留下
+    /// 一份残留。旧三条判据都要求 `ends_with(".txt")`，于是一份**永不认领**的残留会长期
+    /// 占盘——粘贴那条单份最多 5 MiB，而且落在用户工作区的 `.coder/tmp` 里。
+    ///
+    /// 反向对照：把 `strip_atomic_suffix` 改成直接返回 `name` → 本条红。
+    #[test]
+    fn 原子写临时兄弟必须被认领() {
+        assert!(
+            is_spill_file("out-123-4.txt.9876.abcd.tmp"),
+            "命令输出的临时兄弟必须被认领"
+        );
+        assert!(
+            is_paste_file("paste123456.txt.9876.abcd.tmp"),
+            "粘贴的临时兄弟必须被认领（它落在用户工作区）"
+        );
+        assert!(
+            is_tool_output_file("tool-123-4-read_file.txt.9876.abcd.tmp"),
+            "工具结果的临时兄弟必须被认领"
+        );
+        // 不得越权：前缀不对的临时兄弟仍然不认领
+        assert!(!is_spill_file("tool-123-4-read_file.txt.9876.abcd.tmp"));
+        assert!(!is_paste_file("out-123-4.txt.9876.abcd.tmp"));
     }
 
     /// 目录不存在时返回 0（正常状态），不得当错误/不得 panic。
