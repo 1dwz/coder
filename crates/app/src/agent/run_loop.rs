@@ -19,6 +19,17 @@ pub(super) async fn run_exec(
     sink: &RunSink,
 ) -> Option<String> {
     let out = run_exec_inner(state, session_id, user_content, sink).await;
+    // **收尾补记「最后一段」**：循环里每个轮边界已经把（上一下记账点→那时刻）累进
+    // `run_seconds`（见下方 `reset_wall_clock_mark`）。这里补的是「最后一个轮边界到此刻」。
+    //
+    // **必须用记账点，不能用 `sink.elapsed_secs()`**：后者是**整段 run**（从 entry 注册起算），
+    // 拿它补最后一笔会把已经逐轮累加过的时间再算一遍——实测取消 / error 路径下
+    // `run_seconds` ≈ 真实的 2 倍（10 分钟的 run 记成 19 分钟），预算提示与完成回执跟着全错
+    // （2026-12 对抗审查 P2）。放在这里而不是 `after_run`：这里对**所有**退出路径都生效。
+    let since = sink.wall_clock_mark();
+    if let Err(e) = crate::goal::manager::account_wall_clock(&state.db, session_id, since) {
+        tracing::warn!(session = %session_id, "目标墙钟收尾记账失败，最后一段未计入: {e:#}");
+    }
     state.goal.end_turn(session_id);
     out
 }
@@ -51,7 +62,10 @@ async fn run_exec_inner(
     let hooks = crate::hooks::HookSet::load(&cwd);
     // 「一次请求」的起点（Qoder \`writtenAt\`）：每次进入本函数（含 Stop 判定 deny 之后的
     // 续跑轮）重新起算。目标计时在 \`goal::manager::account_wall_clock\` 里累进库列。
-    let (_turn_seq, mut turn_written_at) = state.goal.begin_turn(session_id);
+    let (_turn_seq, _turn_written_at) = state.goal.begin_turn(session_id);
+    // 目标耗时记账点归 `sink` 所有（同一个 run 的读数只有一个作者）：`RunEntry` 里那份
+    // 由 `started_at` 初始化，此处对齐到 `begin_turn` —— 两者只差构造循环的那几毫秒。
+    sink.reset_wall_clock_mark();
     // 请求开头是否在目标模式下（Qoder hook 上下文的 `goalActive` / `goalId`）在
     // `spawn_run` 注册活跃位时已经取过——这里**不**再取：覆盖它会把「取消先于执行」
     // 那条路径的取值换成执行时的（那时 Stop 判定可能已把 complete 的目标删掉）。
@@ -366,8 +380,12 @@ async fn run_exec_inner(
     // \`retryAsStopHook\`/\`after_hook_continuation\`），不退出 run；\`Allow\` 才真的收尾。
     //
     // 提示是宿主文本，不落库（与 \`goal_steer\` / 续写提示同一口径：刷新后不应作为
-    // 「用户说过的话」重放）。本轮时长在 deny 时记进本轮的 wall-clock 起点（Qoder 的
-    // \`writtenAt\` 口径），下次迭代重新起算。
+    // 「用户说过的话」重放）。
+    //
+    // **deny 后不要重置记账点**（2026-12 对抗审查 P3）：旧实现把 `turn_written_at` 重置为
+    // `now`，于是「本轮开头到 deny 那一刻」那一段永久丢失（一次 45 s 的轮次下次从 0 起算）
+    // ——目标触顶暂停或正常完成时系统性地少记。记账点只在下一次轮首由
+    // `reset_wall_clock_mark` 一次性推进并记掉上一段，本处不能动它。
     macro_rules! stop_check {
         () => {
             if crate::goal::stop::has_goal(state, session_id) {
@@ -375,7 +393,7 @@ async fn run_exec_inner(
                     state,
                     session_id,
                     sink,
-                    Some(turn_written_at),
+                    Some(sink.wall_clock_mark()),
                 );
                 if let Some(text) = decision.injection {
                     tracing::info!(
@@ -386,7 +404,7 @@ async fn run_exec_inner(
                     );
                     messages.push(ChatMessage::text("user", text));
                     msg_ids.push(None);
-                    turn_written_at = std::time::Instant::now(); let _ = turn_written_at;
+                    // 不重置记账点（见 `stop_check` 上方注释）：下一轮轮首会一次性记掉。
                     continue;
                 }
             }
@@ -517,7 +535,7 @@ async fn run_exec_inner(
         // 目标 wall-clock：每轮请求前把自上次记账以来走过的秒数累进目标的 `run_seconds`
         // （Qoder \`wallClockLastAccountedAt\` 的口径；只对 active 目标累加）。
         {
-            let since = std::mem::replace(&mut turn_written_at, std::time::Instant::now());
+            let since = sink.reset_wall_clock_mark();
             // 记账失败只少记时长（下一轮会从新的起点继续），不终止本轮；但必须留痕。
             if let Err(e) = crate::goal::manager::account_wall_clock(&state.db, session_id, since) {
                 tracing::warn!(session = %session_id, "目标墙钟记账失败，本轮时长未计入: {e:#}");

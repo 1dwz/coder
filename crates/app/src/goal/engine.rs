@@ -117,14 +117,16 @@ pub fn budget_wrap_up(goal: &SessionGoal) -> String {
 /// - `cancelled`（用户点停止 / 进程恢复时取消）→ `paused`（`pauseForInterrupt`）。
 /// - `error` → `usage_limited`（上游限流）或 `blocked`。
 ///
-/// `elapsed_secs` 取自 run 的活跃时长（`RunSink::elapsed_secs`），只用于把「本次 run
-/// 没走 Stop 判定就结束了」的那段耗时补进 `run_seconds`（然后由迁移结算）。
+/// `elapsed_secs` 已删（2026-12 对抗审查 P2）：它曾是**整段 run**，与循环里逐轮
+/// 累加的那几笔重叠，取消 / error 收尾时 `run_seconds` ≈ 真实的 2 倍。最后一段现在由
+/// 产生它的地方记：`agent::run_loop::run_exec` 的包装层（正常退出）与
+/// `agent::finalize_panicked_run`（panic 跳过包装层），两者都用 `RunSink::wall_clock_mark()`。
+/// 本函数**不再管耗时**，只做状态迁移与续跑判定。
 pub async fn after_run(
     state: &SharedState,
     session_id: &str,
     run_status: &str,
     error_kind: Option<&str>,
-    elapsed_secs: u64,
     sink: &RunSink,
 ) -> bool {
     // Qoder `qEo`：记账以「请求开头是否在目标模式下」（hook 上下文的 `goalActive` / `goalId`）
@@ -132,20 +134,6 @@ pub async fn after_run(
     // 第一笔记账由它的 Stop 判定做。
     let at_start = super::state::goal_at_start(&state.goal, session_id);
     state.goal.clear_goal_at_start(session_id);
-    // 「本次 run 从最后一个轮边界到结束」的那段耗时。旧实现 `let _ = elapsed_secs` 把它
-    // 整个丢了：用户在第一次 LLM 调用（或一次长工具调用）期间点停止，那整段谁也不记，
-    // 之后 resume 的 `time_used_seconds` / 预算提示 / 完成回执全部偏小，而且没有任何
-    // 日志提示少记（2026-12 审查 P2）。
-    //
-    // 位置：三条分支**之前**——`cancelled` / `error` 的 settle 会把已累的 `run_seconds`
-    // 结进 `time_used_seconds`，所以这段必须先累进去才不会被漏掉；`done` 分支则按
-    // 上方注释「只记耗时」的本意，本来就应该在这里记。
-    if elapsed_secs > 0 && at_start.as_ref().is_some_and(|g| g.active) {
-        let secs = i64::try_from(elapsed_secs).unwrap_or(i64::MAX);
-        if let Err(e) = state.db.add_session_goal_run_seconds(session_id, secs) {
-            tracing::warn!(session = %session_id, "补记目标耗时失败（读数会偏小）: {e:#}");
-        }
-    }
     let goal = match manager::refresh(&state.db, session_id) {
         Ok(Some(g)) => g,
         Ok(None) => {
@@ -163,9 +151,20 @@ pub async fn after_run(
             if !at_start.is_some_and(|g| g.active) {
                 return false;
             }
-            if let Ok(Some(change)) = manager::pause_for_interrupt(&state.db, session_id) {
-                super::stop::emit_state_changed(&change, false);
-                super::emit_updated(sink, change.goal.as_ref());
+            // **不得用 `if let Ok(Some(…))`**（2026-12 对抗审查 P3）：写库失败时 `Err` 被整条丢掉（连一行
+            // warn 都没有），目标停在 active、`time_used` 未结算，而本函数返回 `false` 使
+            // `settle_after_run` 不 kickoff——用户看到「目标还在跑」却没有任何 run 在跑，事后库里也
+            // 查不到原因（违反「降级要留痕」）。同 `:166` 下方 `set_goal` 的 match 口径。
+            match manager::pause_for_interrupt(&state.db, session_id) {
+                Ok(Some(change)) => {
+                    super::stop::emit_state_changed(&change, false);
+                    super::emit_updated(sink, change.goal.as_ref());
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    session = %session_id,
+                    "收尾时暂停目标失败（目标仍 active，需人工 /goal resume）: {e:#}"
+                ),
             }
             false
         }
@@ -199,13 +198,20 @@ pub async fn after_run(
                 }
                 return false;
             }
-            if let Ok(Some(change)) = manager::mark_blocked(
+            match manager::mark_blocked(
                 &state.db,
                 session_id,
                 Origin::new(manager::TRIGGER_GOAL_MANAGER, "run_error"),
             ) {
-                super::stop::emit_state_changed(&change, false);
-                super::emit_updated(sink, change.goal.as_ref());
+                Ok(Some(change)) => {
+                    super::stop::emit_state_changed(&change, false);
+                    super::emit_updated(sink, change.goal.as_ref());
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    session = %session_id,
+                    "收尾时标记目标 blocked 失败（目标仍 active）: {e:#}"
+                ),
             }
             false
         }

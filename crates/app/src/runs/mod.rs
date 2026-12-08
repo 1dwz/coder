@@ -55,15 +55,19 @@ struct RunEntry {
     /// 各新建一份的结果是旁路 sink 永远读到 `None`——于是一次「先 rate_limit 重试、
     /// 随后 panic」的 run 会被 `goal::engine::after_run("error", None, …)` 判成
     /// **blocked（必须人工 resume）**，而它明明是额度耗尽（`usage_limited`，可自动续跑）。
-    /// 与 `inbox` / `started_at` 同一条口径：**同一个 run 的读数只有一个作者**。
+    /// 与 `inbox` / `wall_clock_from` 同一条口径：**同一个 run 的读数只有一个作者**。
     last_error: Arc<Mutex<Option<String>>>,
     last_retry_kind: Arc<Mutex<Option<String>>>,
-    /// 本 run 进入执行状态的时刻（目标计费用）。
+    /// 目标耗时的**上次记账点**（`goal::manager::account_wall_clock` 的起点）。
     ///
-    /// 用 `Instant` 而不是墙钟：目标耗时要的是「真的过了多久」，不受系统时间调整影响。
-    /// 存 entry 而不是每次现算：`sink_for_session` / `sink_for_run` 派生出的旁路 sink
-    /// 必须与主 sink 读到**同一个**起点，否则同一次检查会出现两个耗时。
-    started_at: std::time::Instant,
+    /// 为何不是「本 run 的起点」（那正是修掉的那处缺陷）：目标记账是**分段**做的——
+    /// 每轮请求前把「上次记账点到现在」累进 `run_seconds`，收尾时再把最后一段补上。
+    /// 两处必须共用同一个「上次记账点」，否则收尾那一笔会把已经逐轮累加过的整段 run
+    /// 再算一遍（实测取消 / error 路径下 `run_seconds` ≈ 真实的 2 倍，预算提示与完成回执全错）。
+    ///
+    /// 住在 entry 而不是 sink 构造处各新建一份：`sink_for_session` / `sink_for_run` 派生的
+    /// 旁路 sink 与主 sink 必须看到同一个记账点（panic 路径的收尾补记正是走旁路 sink）。
+    wall_clock_from: Arc<Mutex<std::time::Instant>>,
     /// 本 run 的**轮次序号**（live 块 id 的序号来源）。
     ///
     /// 住在 entry 而不是 sink 构造处各新建一份：旁路 sink（`sink_for_session` /
@@ -179,6 +183,7 @@ impl RunManager {
         // 纳秒时间戳让每个 entry 落在互不相交的区间上，且同一 entry 内仍然严格 +1。
         let round_seq = Arc::new(std::sync::atomic::AtomicU64::new(entry_epoch()));
         let started_at = std::time::Instant::now();
+        let wall_clock_from = Arc::new(Mutex::new(started_at));
         map.insert(
             run_id.to_string(),
             RunEntry {
@@ -189,7 +194,7 @@ impl RunManager {
                 last_error: last_error.clone(),
                 last_retry_kind: last_retry_kind.clone(),
                 round_seq: round_seq.clone(),
-                started_at,
+                wall_clock_from: wall_clock_from.clone(),
             },
         );
         Some(RunSink {
@@ -202,7 +207,7 @@ impl RunManager {
             last_retry_kind,
             inbox,
             round_seq,
-            started_at,
+            wall_clock_from,
         })
     }
 
@@ -231,7 +236,7 @@ impl RunManager {
             last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
             round_seq: entry.round_seq.clone(),
-            started_at: entry.started_at,
+            wall_clock_from: entry.wall_clock_from.clone(),
         })
     }
 
@@ -254,7 +259,7 @@ impl RunManager {
             last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
             round_seq: entry.round_seq.clone(),
-            started_at: entry.started_at,
+            wall_clock_from: entry.wall_clock_from.clone(),
         })
     }
 
@@ -492,8 +497,8 @@ pub struct RunSink {
     /// 渲染集合里**的块，表现为「这一轮正文一个字都不显示」（内容最终对，只是不流式）。
     /// 序号只增不减，与数组长度彻底解耦。
     round_seq: Arc<std::sync::atomic::AtomicU64>,
-    /// 本 run 进入执行状态的时刻（见 `RunEntry.started_at`）。
-    started_at: std::time::Instant,
+    /// 目标耗时的上次记账点（见 `RunEntry.wall_clock_from`）。
+    wall_clock_from: Arc<Mutex<std::time::Instant>>,
 }
 
 impl RunSink {
@@ -633,12 +638,24 @@ impl RunSink {
         &self.run_id
     }
 
-    /// 本 run 已执行多少秒（目标计费用）。
+    /// 目标耗时的上次记账点（**只读，不动它**）。收尾补记最后一段用。
+    pub fn wall_clock_mark(&self) -> std::time::Instant {
+        *self
+            .wall_clock_from
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 把记账点重置为此刻，返回旧值（即「自上次记账点到此刻」的那一段）。
     ///
-    /// 不叫「用时」而叫「已执行」：它从活跃 entry 注册起算，含排队与等待重试的时间；
-    /// 目标系统要回答的是「这个目标占用了多久」，等待也属于占用。
-    pub fn elapsed_secs(&self) -> u64 {
-        self.started_at.elapsed().as_secs()
+    /// 两处调用：每轮请求前（累加分段）、Stop 判定 deny 后的续跑轮。
+    /// 收尾**不得**调它——补记要的是「最后一段」，重置会把起点抹掉。
+    pub fn reset_wall_clock_mark(&self) -> std::time::Instant {
+        let mut g = self
+            .wall_clock_from
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *g, std::time::Instant::now())
     }
 
     /// 队列里是否有**尚未注入**的补入输入（收尾边界判据）。

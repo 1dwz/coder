@@ -191,8 +191,8 @@ fn 回退到某条用户消息时截断其后全部历史() {
 /// 回退历史时必须把**会话目标**一并清掉（与 `delete_session_rows` 同口径）。
 ///
 /// 为什么：回退后那些轮次已不在历史里，而目标若仍 `active`，`turns_used` 记的是已被删的
-/// 轮次；进程重启后 `resume_active_goals` 会为它续跑——用户看到「我清掉了历史，agent 又
-/// 开始自己跑」，而模型只能对着半截上下文往前跑。
+/// 轮次；`goal::stop::resume_active_goals` 是空实现（重启不续跑），它会一直停在 active 直到
+/// 用户手动 `/goal resume`——那次续跑只能对着半截上下文往前走。
 ///
 /// 反向对照：删掉 `truncate_from_message` 事务里那句
 /// `DELETE FROM session_goals WHERE session_id=?1` → 本用例红。

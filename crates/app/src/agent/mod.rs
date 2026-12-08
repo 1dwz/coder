@@ -94,8 +94,9 @@ pub fn spawn_run(state: SharedState, run_id: String) -> tokio::task::JoinHandle<
 /// 为什么不能只做「落终态 + 释放 entry」：`finalize_run` 还做另外三件事，而它们都不是
 /// 可选的收尾装饰——
 /// - `goal::engine::after_run`：目标记账与状态迁移（`error` → `usage_limited` / `blocked`）。
-///   漏了它，目标会**永久停在 active 且轮次/耗时永不结算**，重启后 `resume_active_goals`
-///   还会为它续跑；
+///   漏了它，目标会**永久停在 active 且轮次/耗时永不结算**。注意**没有任何自愈**：
+///   `goal::stop::resume_active_goals` 是空实现（重启后不续跑，见它的注释），没人会把它
+///   拉回来，只能由用户 `/goal resume`；
 /// - `turn_budget::finish`：`AppState.turn_counts` 的键含 `run_id`（永不复用），
 ///   漏了就随 panic 次数**单调泄漏**，违反 7x24 的「长期存活的 HashMap 必须有清理」；
 /// - `settle_after_run`：`promote_queued_run` 的调用点之一（其余是 `queue_run` 端点、
@@ -134,16 +135,19 @@ async fn finalize_panicked_run(
     // 目标记账与状态迁移要先于终态落库：它也往本 run 的事件流里写 `GoalUpdated`，
     // 而 `finish_run` 会把重型事件裁掉（与 `finalize_run` 的同名注释同一个理由）。
     if let (Some(session_id), Some(sink)) = (session_id.as_deref(), sink) {
+        // **panic 路径要自己补记最后一段**：`run_exec` 的包装层把收尾记账放在
+        // `run_exec_inner(...).await` 之后，而 panic 会把那一行整个跳掉。
+        // 判据仍是记账点而不是 `sink.elapsed_secs()`（后者是整段 run，会把已逐轮
+        // 累加过的部分再算一遍——见 `run_exec` 的注释）。
+        if let Err(e) =
+            crate::goal::manager::account_wall_clock(&state.db, session_id, sink.wall_clock_mark())
+        {
+            tracing::warn!(session = %session_id, "panic 收尾：目标墙钟补记失败: {e:#}");
+        }
         let error_kind = sink.last_retry_kind();
-        let _ = crate::goal::engine::after_run(
-            state,
-            session_id,
-            "error",
-            error_kind.as_deref(),
-            sink.elapsed_secs(),
-            sink,
-        )
-        .await;
+        let _ =
+            crate::goal::engine::after_run(state, session_id, "error", error_kind.as_deref(), sink)
+                .await;
     }
     state.db.finish_run_or_log(run_id, "error", Some(detail));
     tracing::info!(run = %run_id, status = "error", "任务结束（panic 兜底）");
@@ -269,9 +273,25 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
             Err(e) => {
                 tracing::error!(run = %run_id, "插入 user 消息失败: {e:#}");
                 sink.emit(&ChatEvent::error(format!("保存消息失败: {e}")));
+                // **目标结算不能漏**（2026-12 对抗审查 P3）：这是终态路径之一，而 ①②④ 都做了、
+                // ③ 一件没做——目标会停在 active、轮次与耗时永不结算，也没有任何日志说明原因。
+                // 顺序同 `finalize_run`：目标记账必须先于终态落库（`finish_run` 会把重型事件裁掉）。
+                // 本路径从未进入执行循环，所以记账点就是 `started_at`（整段）——那是正确的。
+                if let Err(e2) = crate::goal::manager::account_wall_clock(
+                    &state.db,
+                    &run.session_id,
+                    sink.wall_clock_mark(),
+                ) {
+                    tracing::warn!(session = %run.session_id, "目标墙钟补记失败: {e2:#}");
+                }
+                let _ =
+                    crate::goal::engine::after_run(&state, &run.session_id, "error", None, &sink)
+                        .await;
                 state
                     .db
                     .finish_run_or_log(&run_id, "error", Some("保存消息失败"));
+                turn_budget::finish(&state, &run.session_id, &run_id);
+                state.goal.end_turn(&run.session_id);
                 state.runs.finish(&run_id);
                 // 同上一条：这是终态路径之一，队列必须在这里推一次（维护轮另有兜底，
                 // 但那样会白白多等一分钟；用户此刻看到的就是「排队中」卡住）。
@@ -479,15 +499,9 @@ async fn finalize_run(
     //
     // 返回值只回答「目标还 active 吗」；真正续跑必须等活跃 entry 释放之后。
     let error_kind = sink.last_retry_kind();
-    let goal_may_continue = crate::goal::engine::after_run(
-        state,
-        session_id,
-        status,
-        error_kind.as_deref(),
-        sink.elapsed_secs(),
-        sink,
-    )
-    .await;
+    let goal_may_continue =
+        crate::goal::engine::after_run(state, session_id, status, error_kind.as_deref(), sink)
+            .await;
     match &text {
         Some(t) => {
             sink.emit(&ChatEvent::Done { text: t.clone() });

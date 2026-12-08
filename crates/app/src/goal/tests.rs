@@ -2340,27 +2340,47 @@ fn stop判定_记账失败必须留痕并放行() {
     );
 }
 
-/// `after_run` 收到 `elapsed_secs` 必须真的记进目标耗时。
+/// 目标耗时：轮边界记账 + 收尾记账**不得把同一段时间算两遍**。
 ///
-/// 旧实现第一行 `let _ = elapsed_secs;` 把它丢了：用户在第一次 LLM 调用（或一次长工具
-/// 调用）期间点停止，从最后一个轮边界到取消那一刻的整段**谁也不记**——之后 resume 的
-/// `time_used_seconds`、预算提示、完成回执全部偏小，而且没有任何日志提示少记
-/// （2026-12 审查 P2）。
+/// 旧实现让「最后一段」用 `sink.elapsed_secs()`（整段 run，从 entry 注册起算）补记，
+/// 而循环里每个轮边界已经把「上次记账点→那时刻」累进 `run_seconds`——两笔重叠，
+/// 取消 / error 收尾时读数 ≈ 真实的 2 倍（10 分钟的 run 记成 19 分钟），预算提示与
+/// 完成回执跟着全错（2026-12 对抗审查 P2）。
 ///
-/// 为何是结构断言：`after_run` 要 `SharedState` + `RunSink` 两个夹具，而「记了但记在
-/// settle 之后」在行为上仍会绿。判据落在两件事上：不得收下就丢，且必须真调
-/// `add_session_goal_run_seconds`（`run_seconds` 的唯一写入口）。
+/// 行为判据（不是源码形状）：模拟一次两段各 ≈1.1 秒的 run——轮边界记一段、收尾记一段。
+/// 正确口径 `run_seconds == 2`；若收尾拿整段（`started_at`）就是 `1 + 2 = 3`。
+/// 为何必须是行为断言：上一版的判据只查源码里出现过 `add_session_goal_run_seconds`，
+/// 把重复计数改回去它照样绿——它测的是「写了没」而不是「算得对不对」。
 ///
-/// 反向对照：把 `let _ = elapsed_secs;` 加回去、或删掉那段补记 → 本条红。
-#[test]
-fn 收尾补记本次run的墙钟耗时() {
-    let src = include_str!("engine.rs");
-    assert!(
-        !src.contains("let _ = elapsed_secs;"),
-        "不得把该参数收下就丢——那样「最后一次轮边界到收尾」的耗时就没人记"
+/// 反向对照：把 `RunSink::wall_clock_mark` 改成返回 `self.started_at`（旧的整段口径）
+/// → 本条红（3 ≠ 2）。
+#[tokio::test]
+async fn 目标耗时不得把同一段时间记两遍() {
+    let (state, dir) = crate::test_support::state("goal-wallclock-once");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    set_user_goal(&db, &sid, "目标", Some(50), None);
+    let run = db.create_run(&sid, "跑一轮", None).unwrap();
+    let sink = state
+        .runs
+        .ensure_active(&run.id, &sid)
+        .expect("注册活跃 entry");
+
+    // 轮边界：记「从 entry 注册到现在」这一段
+    sink.reset_wall_clock_mark();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let boundary = sink.reset_wall_clock_mark();
+    manager::account_wall_clock(&db, &sid, boundary).unwrap();
+
+    // 收尾：记「从最后轮边界到现在」这一段（`run_exec` 包装层同样的做法）
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    manager::account_wall_clock(&db, &sid, sink.wall_clock_mark()).unwrap();
+
+    let used = manager::refresh(&db, &sid).unwrap().unwrap().run_seconds;
+    assert_eq!(
+        used, 2,
+        "两段各 ≈1.1 秒应记 2 秒；3 说明收尾拿整段 run 又算了一遍（旧缺陷）"
     );
-    assert!(
-        src.contains("add_session_goal_run_seconds"),
-        "必须真的写进 `run_seconds`（对外读数是 time_used + run_seconds）"
-    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
