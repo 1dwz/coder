@@ -24,7 +24,7 @@ const MAX_RECOVERIES: u32 = 3;
 /// 恢复计数的持久形态。
 ///
 /// `attempt` = **连续**无进展的重启次数；`progress` = 上次恢复时该会话的最大消息 id。
-/// 旧库只存过纯整数（`"1"`），解析失败时按 `attempt` 兼容、`progress` 记 0。
+/// 解析失败一律按默认值（`attempt` 0，不知情），至少不会误判成已触顶。
 #[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct RecoveryState {
     attempt: u32,
@@ -41,17 +41,8 @@ fn cancel_key(run_id: &str) -> String {
 }
 
 fn parse_recovery_state(raw: Option<&str>) -> RecoveryState {
-    let Some(raw) = raw else {
-        return RecoveryState::default();
-    };
-    if let Ok(state) = serde_json::from_str::<RecoveryState>(raw) {
-        return state;
-    }
-    // 兼容旧库的纯整数形态；坏值按 0（不知情）处理，至少不会误判成已触顶。
-    RecoveryState {
-        attempt: raw.trim().parse().unwrap_or(0),
-        progress: 0,
-    }
+    raw.and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default()
 }
 
 /// 单条 run 的恢复裁定（真实副作用在 [`recover_one`] 内完成）。
