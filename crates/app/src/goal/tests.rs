@@ -842,10 +842,7 @@ fn stop判定_active时拒绝收尾并计一轮() {
     set_user_goal(&state.db, &sid, "目标", Some(10), None);
     let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
     assert_eq!(d.action, crate::goal::stop::StopAction::Deny);
-    assert_eq!(
-        d.reason, "Goal still active - model has not called update_goal(status=\"complete\")",
-        "Qoder 原文"
-    );
+    assert_eq!(d.reason_code, "active_continue", "Qoder 遥测 reason");
     assert_eq!(d.turns_used, 1, "Stop 判定先 recordTurn");
     assert_eq!(
         d.continuation_kind, "full",
@@ -874,10 +871,7 @@ fn stop判定_触顶时自动暂停() {
     assert_eq!(d.turns_used, 2);
     assert!(d.turn_limit_reached);
     assert_eq!(d.continuation_kind, "none");
-    assert_eq!(
-        d.reason,
-        "Goal auto-paused after reaching the hard turn limit (2 turns). Use /goal resume to continue."
-    );
+    assert_eq!(d.reason_code, "safety_limit");
     assert_eq!(load(&state.db, &sid).status, db::GOAL_STATUS_PAUSED);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -906,7 +900,7 @@ fn stop判定_完成时删除目标() {
     seed_status(&state.db, &sid, db::GOAL_STATUS_COMPLETE);
     let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
     assert_eq!(d.action, crate::goal::stop::StopAction::Allow);
-    assert_eq!(d.reason, "Goal completed via update_goal tool");
+    assert_eq!(d.reason_code, "completed");
     assert!(
         state.db.session_goal(&sid).unwrap().is_none(),
         "complete 是终态，Stop 删掉它"
@@ -914,14 +908,14 @@ fn stop判定_完成时删除目标() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// paused → "Goal paused by user"；其余非 active → "Goal halted: <status>"，都不计轮次。
+/// paused → reason_code `paused`；其余非 active → 状态名，都不计轮次。
 #[test]
-fn stop判定_非active原因原文() {
+fn stop判定_非active原因码() {
     let (state, dir, sid, sink) = fixture("goal-stop-halted");
     seed_status(&state.db, &sid, db::GOAL_STATUS_PAUSED);
     assert_eq!(
-        crate::goal::stop::stop_decision(&state, &sid, &sink, None).reason,
-        "Goal paused by user"
+        crate::goal::stop::stop_decision(&state, &sid, &sink, None).reason_code,
+        "paused"
     );
     for status in [
         db::GOAL_STATUS_BLOCKED,
@@ -931,7 +925,7 @@ fn stop判定_非active原因原文() {
         seed_status(&state.db, &sid, status);
         let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
         assert_eq!(d.action, crate::goal::stop::StopAction::Allow);
-        assert_eq!(d.reason, format!("Goal halted: {status}"));
+        assert_eq!(d.reason_code, status);
         assert_eq!(load(&state.db, &sid).turns_used, 0, "非 active 不计轮次");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1665,7 +1659,6 @@ async fn 取消任务暂停目标并发原文提示() {
         crate::goal::state::GoalAtStart {
             active: false,
             status: None,
-            goal_id: None,
         },
     );
     let app = crate::routes::router().with_state(state.clone());
@@ -1732,7 +1725,6 @@ fn stop遥测字段按qoder逐分支取值() {
         let d = crate::goal::stop::stop_decision(&state, &sid, &sink, None);
         assert_eq!(d.reason_code, status, "遥测 reason 直接填状态名");
         assert_eq!(d.status, status);
-        assert_eq!(d.reason, format!("Goal halted: {status}"), "返回文案另算");
         assert_eq!(d.max_turns, db::DEFAULT_GOAL_MAX_TURNS, "maxTurns 不被清零");
         assert!(
             !d.turn_limit_reached,
@@ -2020,48 +2012,6 @@ async fn 非法轮次参数不建目标并回原文错误() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Stop 判定的五条 `reason`（实现里的常量）与反编译原文逐字一致、且 `stop_decision` 真的用它们。
-///
-/// 反向对照：把 `REASON_STILL_ACTIVE` 里的 `-` 改成 `—` → 第 5 条红；
-/// 把 `stop_decision` 的 paused 分支改回手写字面量并改一个字 → 第 2 条红。
-#[test]
-fn stop判定文案逐字等于原文() {
-    use crate::goal::stop::{
-        REASON_AUTO_PAUSED, REASON_COMPLETE, REASON_HALTED_PREFIX, REASON_PAUSED,
-        REASON_STILL_ACTIVE,
-    };
-    let golden: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/goal-templates.json"
-    )))
-    .expect("原文副本必须是合法 JSON");
-    let want = |k: &str| golden.get(k).and_then(|v| v.as_str()).unwrap_or("<缺键>");
-    assert_eq!(REASON_COMPLETE, want("stop_complete"));
-    assert_eq!(REASON_PAUSED, want("stop_paused"));
-    assert_eq!(
-        format!("{REASON_HALTED_PREFIX}blocked"),
-        want("stop_halted").replace("<status>", "blocked")
-    );
-    assert_eq!(REASON_AUTO_PAUSED, want("stop_auto_paused"));
-    assert_eq!(REASON_STILL_ACTIVE, want("stop_still_active"));
-    // TUI 侧的「自动暂停」info 行是**另一句**（与 Stop hook 的 reason 并存，见 §七 V5）。
-    assert_eq!(want("tui_auto_paused_reason"), "safety-limit");
-    assert_eq!(
-        format!(
-            "{}{}{}",
-            want("tui_auto_paused_head"),
-            "3/5",
-            want("tui_auto_paused_tail")
-        ),
-        "Goal auto-paused: reached the turn limit (3/5 turns). Use /goal resume to continue (grants a fresh block of turns), or /goal clear to drop it."
-    );
-    assert_ne!(
-        want("tui_auto_paused_tail"),
-        want("stop_auto_paused"),
-        "两处措辞不同，不能合并成常量"
-    );
-}
-
 /// `/goal` 的回执（实现里的常量）与原文副本逐字一致。
 ///
 /// 反向对照：把 `ACK_NO_PAUSED_RESUME` 的句号删掉 → 本用例红。
@@ -2085,15 +2035,6 @@ fn 命令回执逐字等于原文() {
     assert_eq!(ACK_RESUMED, want("ack_resumed"));
     assert_eq!(ACK_RESUMED_TURNS, want("ack_resumed_turns"));
     assert_eq!(ACK_SET, want("ack_set"));
-    // 计数视图（仅浏览器宿主可见的分支）也必须与原文一致。
-    assert_eq!(
-        crate::goal::engine::ACK_NO_GOAL_VIEW,
-        want("ack_no_goal_view")
-    );
-    assert_eq!(
-        crate::goal::engine::ACK_UNDEFINED_GOAL,
-        want("ack_undefined_goal")
-    );
 }
 
 /// 工具回执（实现里的常量）与原文副本逐字一致。
@@ -2102,8 +2043,8 @@ fn 命令回执逐字等于原文() {
 #[test]
 fn 工具回执逐字等于原文() {
     use crate::goal::tool::{
-        ACK_BAD_STATUS, ACK_BLOCKED_NOTE, ACK_BLOCK_FAILED, ACK_CREATE_EXISTS,
-        ACK_CREATE_EXISTS_DISPLAY, ACK_NO_GOAL, ACK_UPDATE_NO_GOAL,
+        ACK_BAD_STATUS, ACK_BLOCKED_NOTE, ACK_BLOCK_FAILED, ACK_CREATE_EXISTS, ACK_NO_GOAL,
+        ACK_UPDATE_NO_GOAL,
     };
     let golden: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -2113,10 +2054,6 @@ fn 工具回执逐字等于原文() {
     let want = |k: &str| golden.get(k).and_then(|v| v.as_str()).unwrap_or("<缺键>");
     assert_eq!(ACK_NO_GOAL, want("tool_ack_no_goal"));
     assert_eq!(ACK_CREATE_EXISTS, want("tool_ack_create_exists"));
-    assert_eq!(
-        ACK_CREATE_EXISTS_DISPLAY,
-        want("tool_ack_create_exists_display")
-    );
     assert_eq!(ACK_UPDATE_NO_GOAL, want("tool_ack_update_no_goal"));
     assert_eq!(ACK_BLOCKED_NOTE, want("tool_ack_blocked_note"));
     assert_eq!(ACK_BLOCK_FAILED, want("tool_ack_block_failed"));

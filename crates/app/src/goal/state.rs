@@ -28,9 +28,6 @@ pub struct GoalAtStart {
     pub active: bool,
     /// 请求开头目标的状态（无目标时 `None`）。
     pub status: Option<String>,
-    /// Qoder hook 上下文的 `goalId`（同一请求内只取一次；遥测关联用）。
-    #[allow(dead_code)]
-    pub goal_id: Option<String>,
 }
 
 /// 最近一次成功建出的 kickoff run id（`routes::goal` 据此回 202 并让前端切到新 run）。
@@ -108,13 +105,11 @@ mod tests {
             GoalAtStart {
                 active: true,
                 status: Some("active".into()),
-                goal_id: Some("g1".into()),
             },
         );
         let got = goal_at_start(&slot, "s1").expect("刚记下");
         assert!(got.active);
         assert_eq!(got.status.as_deref(), Some("active"));
-        assert_eq!(got.goal_id.as_deref(), Some("g1"));
 
         set_started_run(&slot, "s1", "run-1");
         assert_eq!(

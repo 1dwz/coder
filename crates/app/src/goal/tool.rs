@@ -29,9 +29,6 @@ pub const UPDATE_GOAL_TOOL_NAME: &str = "update_goal";
 /// 工具回执原文（Qoder `Lko`；`docs/goal-templates.json` 的 `tool_ack_*` 键由 `工具回执逐字等于原文` 校验）。
 pub const ACK_NO_GOAL: &str = "No active goal.";
 pub const ACK_CREATE_EXISTS: &str = "cannot create a new goal because this thread already has a goal; use UpdateGoal only when the existing goal is complete";
-/// Qoder 的 `returnDisplay` 通道；本仓工具结果只有一段 `tool_result`（差异报告 D15），原文保留。
-#[allow(dead_code)]
-pub const ACK_CREATE_EXISTS_DISPLAY: &str = "Goal already exists.";
 pub const ACK_UPDATE_NO_GOAL: &str = "Error: No active goal to update.";
 pub const ACK_BLOCKED_NOTE: &str = "The goal loop is halted. Report the blocker to the user and stop; the user can revive the goal with /goal resume.";
 pub const ACK_BLOCK_FAILED: &str =

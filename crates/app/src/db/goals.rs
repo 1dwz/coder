@@ -179,43 +179,10 @@ impl Db {
         Ok(row)
     }
 
-    /// 测试用的「工具式」新建：**已有未完成目标时返回 `None`**。
-    ///
-    /// 生产路径走 `goal::manager::set_goal`（它与 Qoder 的 `setGoal` 同构：同一个分支既
-    /// 改字段也替换）；这里保留只读同一张表的写入口，供持久层用例直接造前置状态。
-    ///
-    /// 「未完成」= 状态不是 `complete`（含 paused / blocked / budget_limited）：
-    /// 那些都是「还没做完、用户可以恢复」的目标，新建会把它静默顶掉。
-    #[allow(dead_code)]
-    pub fn insert_session_goal(
-        &self,
-        session_id: &str,
-        objective: &str,
-        token_budget: Option<i64>,
-        max_turns: i64,
-        credits_budget: Option<f64>,
-    ) -> anyhow::Result<Option<SessionGoal>> {
-        let conn = self.lock()?;
-        if let Some(existing) = read_goal(&conn, session_id)? {
-            if existing.status != GOAL_STATUS_COMPLETE {
-                return Ok(None);
-            }
-        }
-        write_goal(
-            &conn,
-            session_id,
-            objective,
-            token_budget,
-            max_turns,
-            credits_budget,
-        )?;
-        read_goal(&conn, session_id)
-    }
-
     /// 覆盖式写入（用户 `/goal <objective>`）：任何旧目标都被替换，计数器归零。
     ///
-    /// 与 [`Self::insert_session_goal`] 的差别是**权力来源**：工具只能在没有未完成目标时
-    /// 新建；用户显式发的 `/goal` 是「我说了算」，可以替换任何目标。
+    /// 工具新建走 `goal::manager::set_goal`（它先判「已有未完成目标」再写）；用户显式发的
+    /// `/goal` 是「我说了算」，可以替换任何目标。
     pub fn replace_session_goal(
         &self,
         session_id: &str,

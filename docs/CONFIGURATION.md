@@ -473,8 +473,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 
 **宿主规则层已删除（`crates/common/build-in-rules/` 下的 11 份 `coder-*.md`，2026-12 整层移除）**：
 行为条款并入 `Default.md`，机制说明搬成 `MECHANISM`；`common` 的 rust-embed 内嵌与
-`rules::host` 释放模块已删除。旧版本留在 `<数据目录>/rules/` 的 `coder-*.md` 副本由
-`rules/legacy.rs::sweep` 启动时清掉——不清理的话它们会被当成用户全局规则继续进上下文。
+`rules::host` 释放模块已删除。旧版本的磁盘副本不做清理或兼容。
 
 内置正文**不参与规则层叠**、不与用户规则同名冲突、也不可通过文件覆盖（只能改代码）。
 单个工具的使用规则不在这些常量里，而在该工具的 `description`（随请求 `tools` 字段下发）。

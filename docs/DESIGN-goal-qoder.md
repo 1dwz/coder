@@ -295,7 +295,7 @@ create_goal 已有目标: "cannot create a new goal because this thread already 
 ### 1.10 原文副本的 `ack_*` 键与 §1.9 的差异（只记文本来源）
 
 - `ack_no_goal_view` / `ack_undefined_goal`：裸 `/goal` 的 `fFs` 两个分支（**仅浏览器宿主**可见；
-  Coder 没有状态卡，见 D14）。
+  Coder 没有状态卡，未实现也不保留这两条回执，见 D14）。
 - `ack_set` 写成 `[ | Max turns: N|unlimited]`，是把原文里的两种形态（`N` 与 `unlimited`）合成一条；
   实现按轮次预算二选一代入。
 - `ack_*` 里的 `<objective>` / `X/Y` 是占位符，与 `stop_*` 的 `<status>`、`vwt_tail` 的 `{{…}}` 同一约定。
@@ -750,7 +750,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D2 | 持久化：Qoder 每会话一个 JSON（原子 rename）；Coder 用 `session_goals` 行 | Coder 的会话/任务状态本来就住 SQLite；行的读写点只有 `db::goals`，仍然是「失去它之后仍知道它的那一侧」（服务端） |
 | D3 | 轮次/墙钟/积分的落点：Qoder 内存 + 每次 `storage.save`；Coder 先记「请求开头是否在目标下」，收尾时 `record_turn` + `account_session_goal` 一次结账 | Coder 的 run 是一次请求（可能跨多轮 LLM 调用），没有逐轮收尾点；结算是同一组数据的等价记账 |
 | D4 | `credits`：Qoder 有 `creditsBudget/creditsUsed` 与 kickoff 的 `credits budget:` 段；Coder 没有 credits 来源 | 字段与提示原文都保留（默认 `none` / `0`），但没有任何写入方；`usage_limited` / `budget_limited` 的**上游写入方**同样待验证（V3），Coder 现由宿主按 `rate_limit` / token 预算写入 |
-| D5 | `L8l`（「A goal has been set.」全文）在 Qoder 协议路径里不可达 | 原文 `jqe`（`L8l`）被 `dud` 与 `vwt` 拼在更短的 Goal state 行里；`GOAL_SET_PROMPT` 仍逐字保留并有单测，但没有任何调用方（与原文一致） |
+| D5 | `L8l`（「A goal has been set.」全文）在 Qoder 协议路径里不可达 | 原文 `jqe`（`L8l`）被 `dud` 与 `vwt` 拼在更短的 Goal state 行里；本仓不保留不可达模板（无调用方的常量已删除） |
 | D6 | `sdk_*` 触发器与 `ExitPlanMode + startGoal` | Coder 没有 SDK 门面与计划模式批准入口；对应状态迁移（S1/S3/S8）已由 `/goal`、工具与 Stop hook 覆盖。`exit_plan_mode` 触发器未实现（无入口，不臆造） |
 | D7 | Qoder `pEt = 100`（GoalManager 对象初值）与设置默认 20 | Coder 以设置键 `goal_max_turns` 为**唯一**默认来源，缺省 20（= Qoder `chatSession.goalMaxTurns` 的默认）；构造期 `100` 在 Qoder 里会被设置同步覆盖，Coder 不复制这个不可观测的中间值 |
 | D8 | ~~目标正文上限~~ | **已消除**（2026-11-26）：Coder 删掉 20,000 字符护栏，`validate_objective` 与原文 `hNn` 同口径——只拒空白，不设长度上限（`目标正文只拒空白不设长度上限` 断言 100,000 字符合法） |
@@ -759,8 +759,8 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D11 | `goal_state` 附件的 `time used:` 行 | Qoder 用 `timeUsedSeconds`（含本轮未结算时长）；Coder 用 `time_used_seconds + run_seconds`。行内其余文字逐字一致（`其它模型可见正文与原文一致` 逐行比骨架，仅该行另判） |
 | D12 | 运行中改目标时，Qoder 只「插 `G8l` 提示 + `continueGoalIfIdle()`」；Coder 额外让 kickoff 立刻触发 | 本仓没有 Qoder worker 那种「请求刚提交时 `isTurnRunning()` 为假」的中间态：`is_turn_running` 在整个请求期间为真。只照搬顺序会让适配层**永不插入**提示、目标也永不启动。现在的落点：先 `request_input`（`kind=goal_objective`）追平顺序，再调 kickoff——会话真有活跃 run 时 kickoff 让位给收尾挂起（与 Qoder 让位分支同一结果） |
 | D13 | Goal 重试 | Qoder 协议层没有 Goal 级重试入口（重试属于 run）；Coder 同样不新增，run 级重试后由 Stop 判定自然续跑（`goal_still_active`） | 与原文一致；记录在此以免被当成遗漏 |
-| D14 | 裸 `/goal` 的 `**Goal:** … **Status:** … **Turns:** … **Time:** …` 状态卡与 `No active goal. Use /goal …` 提示 | 本仓的目标条常驻会话顶部（有目标就显示正文/状态/轮次/token/耗时），没有把同一份信息再渲染成一条聊天卡片；`ACK_NO_GOAL_VIEW` / `ACK_UNDEFINED_GOAL` 两条原文保留并逐字校验，但没有调用方（与 `L8l` 同理） | 前端 `GoalBar` 已覆盖同一信息；补卡片会和目标条重复且两种措辞迟早分叉 |
-| D15 | `create_goal` 已有目标时的 `returnDisplay: "Goal already exists."` | 本仓工具结果只有一段 `tool_result` 文本，没有 Qoder 的 `returnDisplay` 通道 | `ACK_CREATE_EXISTS_DISPLAY` 保留并逐字校验，无调用方（模型看到的是长句，与原文的模型可见文本一致） |
+| D14 | 裸 `/goal` 的 `**Goal:** … **Status:** … **Turns:** … **Time:** …` 状态卡与 `No active goal. Use /goal …` 提示 | 本仓的目标条常驻会话顶部（有目标就显示正文/状态/轮次/token/耗时），没有把同一份信息再渲染成一条聊天卡片；无调用方的回执常量已删除 | 前端 `GoalBar` 已覆盖同一信息；补卡片会和目标条重复且两种措辞迟早分叉 |
+| D15 | `create_goal` 已有目标时的 `returnDisplay: "Goal already exists."` | 本仓工具结果只有一段 `tool_result` 文本，没有 Qoder 的 `returnDisplay` 通道 | 模型看到的仍是长句 `ACK_CREATE_EXISTS`（与原文的模型可见文本一致）；`returnDisplay` 常量已删除 |
 | D16 | 恢复按钮的可用状态 | Qoder **目标条**（§1.16）只要有目标、不在 `complete`、不忙碌就给「恢复」按钮（`label = active ? pause : resume`），按下去对 `usage_limited` / `budget_limited` 只会得到 `No paused goal to resume.`；Coder 的 `canResume` 只给 `paused` / `blocked`（与 `activateAfterResume` 同一判据），点不到注定失败的按钮 | 按钮是宿主视图，不是状态机；不把「可点的错误按钮」复刻成功能 |
 | D17 | 「目标模式」输入开关 | Qoder 的 composer 有 `goalModeSelected` 开关，选中后首轮输入带 `goalSetInput` + `goalMaxTurns`；Coder 的目标模式就是「设了目标」本身（输入框直接发 `/goal`） | 两种入口落到同一状态机；Coder 没有独立的「仅本轮生效」开关语义 |
 | D18 | 带 `turnId` 的目标改动冲突校验 | Qoder 宿主允许渲染层携带期望的 `turnId`，turn 已换就拒绝（会话冲突） | Coder 的命令端点没有 turn 概念（一次 `/goal` 就是不建 run 的状态改动），因此不复制这条冲突校验 |

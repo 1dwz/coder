@@ -115,10 +115,6 @@ pub(crate) const MESSAGE_STATS_TTL_MS: u128 = 10_000;
 ///
 /// 取值：`0` = 尚未校验（刚起、或校验未及运行），`1` = 通过，`2` = 失败。
 /// 用整数而非 `bool`：需要一个「未知」态与「通过」区分开，前者不应让健康判定变红。
-/// 数据目录的新类型（tuple struct 内的 `pub(crate) name: Type` 形态会让 rustc 报语法错）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DirPath(pub(crate) PathBuf);
-
 /// 一次终态落库失败的重试项（[`Db::finish_run_or_log`] 入队，周期维护重试）。
 #[derive(Debug, Clone)]
 pub(crate) struct FinishRetry {
@@ -145,14 +141,13 @@ pub struct Db {
     /// 停在 `running`，`idx_runs_one_active` 锁死该会话，只能等下一次进程重启恢复。
     pub(crate) finish_retries: Arc<Mutex<Vec<FinishRetry>>>,
     /// 数据目录（打开时的那一个）。目标模块的进程级锁按它分键，并行测试互不阻塞。
-    #[allow(dead_code)]
-    pub(crate) dir: DirPath,
+    pub(crate) dir: PathBuf,
 }
 
 impl Db {
-    /// 本库所在的数据目录（见字段文档：只用于进程级锁分键，不作为路径推导入口）。
+    /// 本库所在的数据目录（只用于进程级锁分键，不作为路径推导入口）。
     pub(crate) fn data_dir(&self) -> &std::path::Path {
-        self.dir.0.as_path()
+        self.dir.as_path()
     }
 }
 

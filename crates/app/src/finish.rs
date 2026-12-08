@@ -31,9 +31,8 @@
 //! `{"blocks":[{"t":"text"}]}` 这样渲染出来一个像素都没有的卡不算交付（见
 //! [`has_visible_content`]）。「至少有一块」与「至少有一块带内容」是两条判据。
 //!
-//! **历史数据**（v1 的 HTML 串、v2 的 `sections`、v3 的 `report.blocks`）在读取侧只做
-//! 兼容识别，不迁移线上 `messages.tool_result`：改写风险高于收益。今天的新调用只接受
-//! 上面的形状，旧字段传进来会得到明确报错与改写指引。
+//! **历史形状只做读取侧救援**：v3 的 `report.blocks` 会被搬到外层（交付物本身不能丢），
+//! `summary` 字段直接报错并给出改写指引。线上 `messages.tool_result` 不做迁移改写。
 //!
 //! ## 不截断
 //!
@@ -59,8 +58,7 @@ use serde_json::{json, Map, Value};
 
 pub const TOOL_NAME: &str = "finish_task";
 
-/// 结果形状版本。4 = `{status, blocks}`（无 summary、无 report 包装）；
-/// 3 及更早是 `{summary, status, report:{blocks}}`，读侧兼容。
+/// 结果形状版本。4 = `{status, blocks}`（无 summary、无 report 包装）。
 pub const CONTRACT_VERSION: u64 = 4;
 
 /// 结论 `status` 的合法取值（在**外层**）。

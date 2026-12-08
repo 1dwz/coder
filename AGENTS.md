@@ -50,8 +50,7 @@
 
 **宿主规则层已删除（2026-12 整层移除）**：`crates/common/build-in-rules/`、`common` 的 rust-embed 内嵌、
 `rules::host`、`<数据目录>/rules/coder-*.md` 的释放与覆盖都不在了。那一批 11 份的正文一部分
-搬成内置纪律 `discipline.md`（行为条款），一部分搬成 `mechanism.md`。磁盘上旧版本留下的 `coder-*.md` 副本
-由 `rules::legacy::sweep` 启动时清掉。
+搬成内置纪律 `discipline.md`（行为条款），一部分搬成 `mechanism.md`。旧版磁盘副本不做清理与兼容。
 
 优先级：**`<数据目录>/rules/` 下的用户全局规则 < `.coder/rules/` 工作区规则**，
 同名时更具体那层整体覆盖（不是合并）。

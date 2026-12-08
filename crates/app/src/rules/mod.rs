@@ -36,9 +36,6 @@
 //! 正文（行为条款），一部分是规则 / 记忆的**机制说明**，后者搬成内部变量
 //! [`crate::prompt_builtin::MECHANISM`]，不再落盘、也不作为规则文件出现。
 //!
-//! 旧版本留在磁盘上的 `coder-*.md` 副本由 [`crate::rules::legacy::sweep`] 在启动时清掉——
-//! 不清理的话它们会被当成**全局规则**继续注入 36 KB。
-//!
 //! # 为什么宿主说明曾经也是规则（2026-11-26 重构）
 //!
 //! 它曾经是**另一套机制**：`crates/common/build-in-docs/*.md` → 启动释放到
@@ -73,9 +70,6 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-
-/// 旧宿主规则副本的清理：`<数据目录>/rules/coder-*.md`。
-pub mod legacy;
 
 /// 内置纪律：任何角色都生效的执行纪律，随 `<rules>` 段下发（见 [`builtin::DISCIPLINE`]）。
 pub mod builtin;

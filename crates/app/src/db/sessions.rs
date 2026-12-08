@@ -316,7 +316,7 @@ impl Db {
             changes: Arc::new(std::sync::atomic::AtomicU64::new(INTEGRITY_UNKNOWN)),
             stats_cache: Arc::new(std::sync::Mutex::new(MessageStatsCache::default())),
             finish_retries: Arc::new(Mutex::new(Vec::new())),
-            dir: DirPath(data_dir.to_path_buf()),
+            dir: data_dir.to_path_buf(),
         };
         db.quick_check()?;
         Ok(db)

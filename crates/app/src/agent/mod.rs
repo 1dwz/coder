@@ -802,17 +802,11 @@ pub(crate) fn replay_message_of(m: &crate::db::Message) -> Option<ChatMessage> {
     }
 }
 
-/// 历史重建：把 role=="summary" 的消息解析回摘要 user 消息（前缀与 compact 生成时一致）。
-/// 兼容纯文本摘要（JSON 解析失败时把 content 原样当摘要）。
-/// 解析一条 `role="summary"` 的消息为检查点。
-///
-/// **只认当前信封形状**（2026-11-17 收紧）：`{ "checkpoint": "<全文>" }`。
-/// 旧实现还有两级兜底（缺 `checkpoint` 时取 `summary` 重新拼、再不行把整段当纯文本），
-/// 那是为「同一实例里更早写下的检查点」服务的——而现在版本不符的库会在启动时
-/// 归档重建（见 `Db::open`），库里的数据只可能由当前代码写出，这两级再也走不到。
+/// 解析一条 `role="summary"` 的消息为检查点：**只认当前信封形状**
+/// `{ "checkpoint": "<全文>" }`。
 ///
 /// 解析失败返回 `None`（该行不进上下文）：宁可让一次检查点丢失，也不把一段
-/// 形状不明的 JSON / 纯文本当检查点塞进请求——那会让模型"读到"一份它无法信任的摘要。
+/// 形状不明的 JSON / 纯文本当检查点塞进请求——那会让模型「读到」一份它无法信任的摘要。
 fn parse_summary_message(m: &crate::db::Message) -> Option<ChatMessage> {
     let content = m.content.as_deref()?;
     let text = serde_json::from_str::<serde_json::Value>(content)

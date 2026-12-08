@@ -37,31 +37,13 @@ pub enum StopAction {
 
 /// 一次 Stop 判定的完整结果（落进 `goal_stop_decision` 遥测）。
 ///
-/// 字段按 Qoder `nRo` 返回的两个东西拆开：`action` / `injection` 是 hook 契约（`decision` /
-/// `modelInjection`），其余是同一个 hook 调 `zme` 留痕时的载荷（`status` / `reason` /
-/// `continuationKind` / 三项计数）。两者不得互相顶替。
-/// Stop hook 的 5 条 `reason` 原文（Qoder `nRo/…` 的返回值；`docs/goal-templates.json` 的 `stop_*` 键
-/// 由 `stop判定文案逐字等于原文` 逐字校验）。`N turns` 在 [`REASON_AUTO_PAUSED`] 里是占位符。
-pub const REASON_COMPLETE: &str = "Goal completed via update_goal tool";
-pub const REASON_PAUSED: &str = "Goal paused by user";
-pub const REASON_HALTED_PREFIX: &str = "Goal halted: ";
-pub const REASON_AUTO_PAUSED: &str =
-    "Goal auto-paused after reaching the hard turn limit (N turns). Use /goal resume to continue.";
-pub const REASON_STILL_ACTIVE: &str =
-    "Goal still active - model has not called update_goal(status=\"complete\")";
+/// `action` / `injection` 是 hook 契约（Qoder `decision` / `modelInjection`）；其余是同一
+/// hook 调 `zme` 留痕时的载荷（`status` / `reason_code` / `continuation_kind` / 三项计数）。
 #[derive(Debug, Clone)]
 pub struct StopDecision {
     pub action: StopAction,
-    /// Qoder hook 的 `reason`（原文，也是调用方/模型看到的文案；**不是**遥测的 `goal_stop_reason`）：
-    /// `Goal completed via update_goal tool` / `Goal paused by user` / `Goal halted: <status>` /
-    /// `Goal auto-paused after reaching the hard turn limit (N turns). Use /goal resume to continue.` /
-    /// `Goal still active - model has not called update_goal(status="complete")`。
-    ///
-    /// 本仓没有第二处消费者（hook 返回值由 `action` / `injection` 表达），只做诊断留档。
-    #[allow(dead_code)]
-    pub reason: String,
     /// 遥测 `goal_stop_reason`（Qoder `zme` 的 `reason`）：`completed` / `paused` / `<halted status>` /
-    /// `safety_limit` / `active_continue`——与 [`Self::reason`] 是两个字段，不得混用。
+    /// `safety_limit` / `active_continue`。
     pub reason_code: &'static str,
     /// 给下一次请求的 user 文本（仅 `Deny`）。
     pub injection: Option<String>,
@@ -137,12 +119,10 @@ fn decide(
     // Qoder 在进入状态分支**之前**取一次 `hardTurnLimit()`，之后每个分支都用它。
     let hard_limit = goal.max_turns;
     let snapshot = |action: StopAction,
-                    reason: String,
                     code: &'static str,
                     kind: &'static str,
                     status: &'static str| StopDecision {
         action,
-        reason,
         reason_code: code,
         injection: None,
         continuation_kind: kind,
@@ -165,28 +145,15 @@ fn decide(
                 tracing::warn!(session = %session_id, "目标完成后删除失败: {e:#}");
             }
             super::emit_updated(sink, None);
-            return snapshot(
-                StopAction::Allow,
-                REASON_COMPLETE.to_string(),
-                "completed",
-                "none",
-                "complete",
-            );
+            return snapshot(StopAction::Allow, "completed", "none", "complete");
         }
         crate::db::GOAL_STATUS_PAUSED => {
-            return snapshot(
-                StopAction::Allow,
-                REASON_PAUSED.to_string(),
-                "paused",
-                "none",
-                "paused",
-            )
+            return snapshot(StopAction::Allow, "paused", "none", "paused")
         }
         // blocked / usage_limited / budget_limited：遥测 reason 就是状态名本身。
         other => {
             return snapshot(
                 StopAction::Allow,
-                format!("{REASON_HALTED_PREFIX}{other}"),
                 halted_status(other),
                 "none",
                 halted_status(other),
@@ -241,7 +208,6 @@ fn decide(
             .unwrap_or(goal);
         return StopDecision {
             action: StopAction::Allow,
-            reason: REASON_AUTO_PAUSED.replace("N turns", &format!("{hard_limit} turns")),
             reason_code: "safety_limit",
             injection: None,
             continuation_kind: "none",
@@ -264,7 +230,6 @@ fn decide(
     let (kind, text) = super::turn_prompt(&goal);
     StopDecision {
         action: StopAction::Deny,
-        reason: REASON_STILL_ACTIVE.to_string(),
         reason_code: "active_continue",
         injection: Some(text),
         continuation_kind: kind.as_str(),
@@ -292,7 +257,6 @@ fn halted_status(status: &str) -> &'static str {
 fn allow(goal_id: Option<String>) -> StopDecision {
     StopDecision {
         action: StopAction::Allow,
-        reason: String::new(),
         reason_code: "",
         injection: None,
         continuation_kind: "none",
@@ -323,12 +287,10 @@ pub fn goal_at_start(state: &SharedState, session_id: &str) -> super::state::Goa
         Ok(Some(goal)) => super::state::GoalAtStart {
             active: goal.is_active(),
             status: Some(goal.status),
-            goal_id: Some(goal.goal_id),
         },
         _ => super::state::GoalAtStart {
             active: false,
             status: None,
-            goal_id: None,
         },
     }
 }

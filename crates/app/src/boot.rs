@@ -116,15 +116,6 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         );
     }
 
-    // 旧版宿主规则副本清理：`<数据目录>/rules/coder-*.md` 是**上一版**释放到磁盘的，宿主层
-    // 已整层删除，不清理的话规则系统会把它们当成用户全局规则继续注入。只删该前缀，
-    // 用户自己的规则一个字节都不动；失败只告警，不阻塞启动。
-    match crate::rules::legacy::sweep() {
-        Ok(n) if n > 0 => tracing::info!(count = n, "启动维护：清理旧版宿主规则副本"),
-        Ok(_) => {}
-        Err(e) => tracing::warn!("清理旧版宿主规则失败（不影响运行）: {e:#}"),
-    }
-
     // 角色目录：`<数据目录>/Agents/` 为空时落一份示例。已有文件则一字不动——
     // 这里不是预设播种，只是让「一角色一个 md」这件事在首次使用时有可照抄的形状。
     crate::roles::ensure_example();

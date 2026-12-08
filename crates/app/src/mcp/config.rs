@@ -111,10 +111,6 @@ pub struct McpServerConfig {
     /// 连接与工具调用超时（毫秒；缺省回落 30s/60s）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_timeout_ms: Option<u64>,
-    /// 兼容字段（当前未使用，仅解析容忍，避免 pi 配置里的 idleTimeout 被丢弃）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[allow(dead_code)]
-    pub idle_timeout: Option<u64>,
     /// 何时该连接本 server 的一句话提示（如「需要反编译 / 交叉引用 / 固件分析时」）。
     ///
     /// **写给模型做选型**，只影响展示（首轮上下文段 / `GET /api/mcp/servers` / 设置页卡片），

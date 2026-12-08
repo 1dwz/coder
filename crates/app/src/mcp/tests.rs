@@ -2002,7 +2002,6 @@ fn 展示字段清单里的键必须真的存在于配置里() {
         enabled: true,
         lifecycle: None,
         request_timeout_ms: None,
-        idle_timeout: None,
         when_use: Some("提示".into()),
         extra: Default::default(),
     };

@@ -238,14 +238,8 @@ pub struct CommandOutcome {
     pub replay: bool,
 }
 
-/// 命令失败的两类：用户能自己纠正的（400）与宿主故障（500）。
 /// `/goal` 命令的回执原文（Qoder 斜杠命令的 info 行；`docs/goal-templates.json` 的 `ack_*` 键
 /// 由 `命令回执逐字等于原文` 逐字校验）。`<objective>` / `N|unlimited` / `X/Y` 是占位符。
-/// 两个 `fFs` 分支只在浏览器宿主里出现（详见差异报告 D14）；Coder 没有状态卡，原文保留供逐字核对。
-#[allow(dead_code)]
-pub const ACK_NO_GOAL_VIEW: &str = "No active goal. Use /goal `<description>` to create one.";
-#[allow(dead_code)]
-pub const ACK_UNDEFINED_GOAL: &str = "No active goal.";
 pub const ACK_CLEARED: &str = "Goal cleared.";
 pub const ACK_NO_GOAL_CLEAR: &str = "No active goal to clear.";
 /// `fud`（`/goal pause`）：**只有**这一句（`pFs(`Goal paused: ${objective}`)`）。
