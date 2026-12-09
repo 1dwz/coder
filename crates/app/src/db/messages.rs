@@ -31,18 +31,27 @@ impl Db {
         msg: NewMessage<'_>,
     ) -> anyhow::Result<Message> {
         let ts = crate::clock::now_rfc3339();
+        // **落库前的最后一道遮蔽**：`messages` 表是长期留存的唯一副本，一旦真实 token 写进去，
+        // 它就再也追不回来了（备份、导出的会话、F5 后重拉的正文都会带上它）。这里也是**用户**
+        // 粘贴正文的唯一入口——模型自己看不到真实值，但用户会把真实值贴进聊天框，而那条路不经过
+        // 工具漏斗。`images` 不碰（base64，替换只会毁图）。
+        let content = crate::tokens::scrub_opt_text(msg.content);
+        let tool_calls = crate::tokens::scrub_opt_text(msg.tool_calls);
+        let tool_args = crate::tokens::scrub_opt_text(msg.tool_args);
+        let tool_result = crate::tokens::scrub_opt_text(msg.tool_result);
+        let reasoning = crate::tokens::scrub_opt_text(msg.reasoning);
         conn.execute(
             "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, images, kind, reasoning, created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             rusqlite::params![
                 session_id,
                 msg.role,
-                msg.content,
-                msg.tool_calls,
+                content.as_deref(),
+                tool_calls.as_deref(),
                 msg.tool_call_id,
                 msg.tool_name,
-                msg.tool_args,
-                msg.tool_result,
+                tool_args.as_deref(),
+                tool_result.as_deref(),
                 msg.prompt_tokens,
                 msg.completion_tokens,
                 msg.total_tokens,
@@ -50,7 +59,7 @@ impl Db {
                 None::<i64>, // cache_write_tokens：同上
                 msg.images,
                 msg.kind,
-                msg.reasoning,
+                reasoning.as_deref(),
                 ts
             ],
         )?;
@@ -58,12 +67,12 @@ impl Db {
             id: conn.last_insert_rowid(),
             session_id: session_id.into(),
             role: msg.role.into(),
-            content: msg.content.map(String::from),
-            tool_calls: msg.tool_calls.map(String::from),
+            content,
+            tool_calls,
             tool_call_id: msg.tool_call_id.map(String::from),
             tool_name: msg.tool_name.map(String::from),
-            tool_args: msg.tool_args.map(String::from),
-            tool_result: msg.tool_result.map(String::from),
+            tool_args,
+            tool_result,
             prompt_tokens: msg.prompt_tokens,
             completion_tokens: msg.completion_tokens,
             total_tokens: msg.total_tokens,
@@ -74,7 +83,7 @@ impl Db {
             surface_seq: None,
             images: msg.images.map(String::from),
             kind: msg.kind.map(String::from),
-            reasoning: msg.reasoning.map(String::from),
+            reasoning,
             created_at: ts,
         })
     }

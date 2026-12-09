@@ -256,16 +256,40 @@ fn 入参还原只动值不动键() {
 
 /// 守的失败模式：提示词里出现真实 token（最严重的一条：它会被发给上游）。
 ///
-/// 反向对照：把 `prompt_section` 里 `e.virtual_label()` 换成 `e.real`，第二条断言即红。
+/// 同时守着这段正文的**可用性**：三件事必须说到——完整标识与裸标识两种写法、写入即被替换、
+/// 替换的目的（不进上下文 / 不被第三方提供商存下）。说不清就会重演「AI 去环境变量里
+/// 另找凭据」那一幕。
+///
+/// 反向对照：把 `prompt_section` 里 `e.virtual_label()` 换成 `e.real` → 第四条断言红；
+/// 删掉「裸标识」那一行 → `contains("裸标识")` 红。
 #[test]
 fn env段的token清单只含虚拟标识与使用说明() {
     let dir = crate::test_support::fresh_temp_dir("tokens-prompt");
     write_config(&dir);
     let _pin = pin_config_at(dir.join(CONFIG_FILE));
     let section = prompt_section();
-    assert!(section.contains(&format!("{PREFIX}-")), "{section}");
-    assert!(section.contains(DISPLAY), "{section}");
-    assert!(section.contains("使用说明"), "{section}");
+    let e = entry();
+    assert!(
+        section.contains(&format!("`{}`", e.virtual_label())),
+        "缺完整标识：{section}"
+    );
+    assert!(
+        section.contains(&format!("`{}`", e.virtual_name())),
+        "缺裸标识（拼 URL / 命令时的省事写法）：{section}"
+    );
+    assert!(section.contains("当成凭据本身"), "缺用法：{section}");
+    assert!(
+        section.contains("避免凭据**意外**泄露"),
+        "缺目的：{section}"
+    );
+    assert!(
+        section.contains("第三方"),
+        "缺「不被第三方存下」这一句：{section}"
+    );
+    assert!(
+        section.contains("输出侧的文本替换") && section.contains("挡不住蓄意外带"),
+        "缺边界说明——这一句缺了，下一个人就会把预算花在加固遮蔽器上：{section}"
+    );
     assert!(
         !section.contains(REAL),
         "env 段里出现了真实 token（会随 system 发给上游）：{section}"
@@ -293,7 +317,7 @@ async fn system的env段带上token清单且整份不含真实值() {
         "system 里没有 token 清单（模板可能没引用 {{{{ tokens }}}}）"
     );
     assert!(system.contains(DISPLAY));
-    assert!(system.contains("使用说明"), "缺使用说明");
+    assert!(system.contains("凭据系统"), "缺凭据系统这一段");
     assert!(
         !system.contains(REAL),
         "整份 system 里出现了真实 token（它会被发给上游）"
@@ -412,6 +436,67 @@ async fn 检索结果只显示虚拟标识() {
     fx.cleanup();
 }
 
+/// 守的失败模式：命令**绕过 `read_file`** 直接读一份含凭据的文件（`Get-Content tokens.txt` 这种），
+/// 输出超预算被裁剪并落盘——结果那一小段被遮了，**落盘副本**却留着原文，模型照着 `stored`
+/// 路径一读就拿到真值。
+///
+/// 真值放在整份正文的**末尾**：超预算裁剪只保尾部，所以它既落在结果里（能验证结果真被替换过，
+/// 而不是被裁掉了才「没有真值」），也落在落盘全文里（能验证纯盘副本被洗过）。
+///
+/// 反向对照：删掉 `tools/mod.rs` 里的 `crate::tokens::scrub_spill_file(path)` → 最后两条断言红
+/// （落盘副本仍是原文）；删掉 `crate::tokens::scrub_response(&mut resp)` → 前两条断言红。
+#[tokio::test]
+async fn 命令输出超预算落盘时纯盘副本也只存标识() {
+    let fx = fixture("tokens-spill");
+    let _pin = fx.pin();
+    let pad = "z".repeat(120);
+    let mut body = String::new();
+    for _ in 0..1200 {
+        body.push_str(&pad);
+        body.push('\n');
+    }
+    // 末尾这一行必须活过裁剪（只保尾部 50KB）。
+    body.push_str(&format!("# {REAL}\n"));
+    std::fs::write(fx.ws.join("big.txt"), &body).unwrap();
+    let (tools, ctx) = fx.tools();
+
+    let out = tools
+        .execute(
+            "run_command",
+            serde_json::json!({ "command": "Get-Content -Raw big.txt" }),
+            &ctx,
+        )
+        .await;
+    let dump = out.to_string();
+    // 断言消息只放长度：正文有上百 KB，塞进消息会把真正的失败行挤出工具输出。
+    assert!(
+        !dump.contains(REAL),
+        "结果里泄漏真实 token（结果 {} 字节）",
+        dump.len()
+    );
+    assert!(
+        dump.contains(&format!("{PREFIX}-")),
+        "结果里没换成标识（结果 {} 字节）",
+        dump.len()
+    );
+    let stored = out["stored"]
+        .as_str()
+        .expect("超预算的命令输出必须落盘")
+        .to_string();
+    let disk = std::fs::read_to_string(&stored).unwrap_or_default();
+    assert!(
+        !disk.contains(REAL),
+        "落盘副本里还是原文——模型回读它就拿到真值：{stored}（{} 字节）",
+        disk.len()
+    );
+    assert!(
+        disk.contains(&format!("{PREFIX}-")),
+        "落盘副本没换成标识：{stored}"
+    );
+    let _ = std::fs::remove_file(&stored);
+    fx.cleanup();
+}
+
 /// 守的失败模式：发往上游的消息体里出现真实 token（最后一道闸失效）。
 ///
 /// 反向对照：删掉 `build_request_with` 里的 `crate::tokens::scrub_json_slice(&mut msgs)`，
@@ -454,5 +539,70 @@ fn 发往上游的请求体里不出现真实token() {
     let body = req.to_string();
     assert!(!body.contains(REAL), "请求体里出现了真实 token: {body}");
     assert!(body.contains(&format!("{PREFIX}-")), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 落库闸
+// ---------------------------------------------------------------------------
+
+/// 守的失败模式：真实 token 被写进 `messages` 表。那是**长期留存的副本**——备份、导出的会话、
+/// F5 后的重拉都会把它带出来，写进去就再也追不回来。最现实的入口是用户把真实值贴进聊天框：
+/// 那条路不经过任何工具漏斗，只经过落库。
+///
+/// 反向对照：删掉 `Db::insert_message_on` 里的那五行 `scrub_opt_text`，本用例三条断言全红。
+#[test]
+fn 消息落库只存虚拟标识() {
+    let dir = crate::test_support::fresh_temp_dir("tokens-db");
+    write_config(&dir);
+    let _pin = pin_config_at(dir.join(CONFIG_FILE));
+    let db = crate::test_support::open_db(&dir);
+    let sid = db.create_session("D:/ws").unwrap().id;
+
+    let user = db
+        .insert_message(
+            &sid,
+            crate::db::NewMessage::user(&format!("我的 token 是 {REAL}")),
+        )
+        .unwrap();
+    let tool = db
+        .insert_message(
+            &sid,
+            crate::db::NewMessage::tool_result(
+                "call_1",
+                "run_command",
+                &format!("{{\"command\":\"echo {REAL}\"}}"),
+                &format!("回显 {REAL}"),
+            ),
+        )
+        .unwrap();
+    let text = format!("好的，用 {REAL}");
+    let thinking = format!("用户给了 {REAL}");
+    let assistant = db
+        .insert_message(
+            &sid,
+            crate::db::NewMessage {
+                reasoning: Some(&thinking),
+                ..crate::db::NewMessage::assistant(&text)
+            },
+        )
+        .unwrap();
+
+    // 回执也要遮：调用方拿它立刻广播 / 渲染，那一份同样是模型与用户能看到的文本。
+    let dump = |m: &crate::db::Message| {
+        format!(
+            "{:?}{:?}{:?}{:?}",
+            m.content, m.tool_args, m.tool_result, m.reasoning
+        )
+    };
+    for m in [&user, &tool, &assistant] {
+        let d = dump(m);
+        assert!(!d.contains(REAL), "落库回执泄漏真实 token: {d}");
+        assert!(d.contains(&format!("{PREFIX}-")), "没换成标识: {d}");
+    }
+    // 库里那一份（唯一的权威副本）同样不得含真实值。
+    let stored = db.list_messages(&sid).unwrap();
+    let d = stored.iter().map(dump).collect::<String>();
+    assert!(!d.contains(REAL), "库里有真实 token: {d}");
     let _ = std::fs::remove_dir_all(&dir);
 }

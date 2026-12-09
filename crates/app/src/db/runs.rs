@@ -787,6 +787,10 @@ struct ToolRow<'a> {
 fn insert_tool_row_after(conn: &Connection, row: &ToolRow<'_>) -> anyhow::Result<i64> {
     // 参数原样带入（供前端回放命令摘要）；声明时无参数则用空对象占位。
     let args_json = if row.args.is_empty() { "{}" } else { row.args };
+    // 与 `insert_message_on` 同一道落库闸：这条路径直接写表、不经过那一个函数，漏了它就是
+    // 一条「工具结果里的真实 token 进库」的窄路（工具卡与 F5 重建都从这行读）。
+    let args_json = crate::tokens::real_to_virtual(args_json);
+    let text = crate::tokens::real_to_virtual(row.text);
     conn.execute(
         "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, images, kind, created_at)\n         VALUES(?1,'tool',NULL,NULL,?2,?3,?4,?5,NULL,NULL,NULL,NULL,NULL,NULL,NULL,?6)",
         rusqlite::params![
@@ -794,7 +798,7 @@ fn insert_tool_row_after(conn: &Connection, row: &ToolRow<'_>) -> anyhow::Result
             row.call_id,
             row.tool_name,
             args_json,
-            row.text,
+            text,
             crate::clock::now_rfc3339()
         ],
     )?;
