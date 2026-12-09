@@ -8,7 +8,7 @@ fn tmp_db(name: &str) -> (Db, std::path::PathBuf) {
 #[test]
 fn 会话级模型互相隔离并持久化() {
     let (db, dir) = tmp_db("coder-test-session-models");
-    assert!(load(&db).is_empty());
+    assert!(load_checked(&db).unwrap().is_empty());
     assert_eq!(set(&db, "s1", "模型A").unwrap(), Some("模型A".to_string()));
     assert_eq!(set(&db, "s2", "模型B").unwrap(), Some("模型B".to_string()));
     // 重读模拟重启
@@ -44,7 +44,7 @@ fn 空值清除与remove清理() {
 fn 脏数据回落空表() {
     let (db, dir) = tmp_db("coder-test-session-models-bad");
     db.set_setting(KEY, "not-json").unwrap();
-    assert!(load(&db).is_empty());
+    assert!(load_checked(&db).unwrap().is_empty());
     assert_eq!(get(&db, "s1"), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -52,8 +52,8 @@ fn 脏数据回落空表() {
 /// **写路径（`set` / `remove`）不得用会静默回落空表的 `load`。**
 ///
 /// 这是一条源码判据：要让 `get_setting` 单独失败得毒化连接锁，而那会让同一测试里
-/// 其它查询先失败（见 `转写与验证方法.md` 的「毒化锁造读失败的两种假绿」），
-/// 行为用例会变成假绿。
+/// 其它查询先失败（见 `.coder/memory/验证方法与工作区卫生.md` 里「用毒化锁造读失败」
+/// 那一类假绿形态），行为用例会变成假绿。
 ///
 /// 守的是数据丢失：`set` 是「读全量 → 改一项 → 整份写回」。读库失败时若 `load` 返回
 /// 空表，`save` 就会把整份映射覆盖成只剩当前这一项——**其它会话的模型指定全部消失**，
@@ -115,5 +115,68 @@ fn 写路径不得用会回落空表的load() {
     assert!(
         rm_code.contains("map_load(db, key)?"),
         "kv::map_remove 必须用 map_load（读库失败上抛）——用会回落空表的读会把整份映射写没"
+    );
+}
+
+/// **单值读路径（`session_models::get` / `session_roles::bound`）不得把「读库失败」
+/// 塌成「没设过」。**
+///
+/// 守的是一条静默降级：读失败回落 `None` 与「用户从没设过」在行为上**一模一样**，
+/// 本轮会静默改用全局默认模型 / 默认角色（用户以为自己还在用会话指定的那个）。
+/// 所以两处都必须走 `kv::map_get_or`——它在回落前 `warn` 一次，且是这一族的
+/// **唯一实现**（两处各写一份 `match … Err(e) => warn!` 就会漂成两种文案）。
+///
+/// 为什么是源码判据而不是行为用例：要让读库单独失败得毒化连接锁，同一条理由见上面
+/// 那条用例（毒化会让同一测试里的其它查询先失败，结果是假绿）。
+///
+/// 反向对照（两条都验过）：
+/// - 把 `get` 改成 `load_checked(db).unwrap_or_default().remove(..)` → 第 2 断言红；
+/// - 把 `kv::map_get_or` 里的 `map_load(db, key)` 换成会吞错的读 → 第 3 断言红。
+#[test]
+fn 单值读路径不得把读库失败塌成没设过() {
+    let strip = |body: &str| -> String {
+        body.lines()
+            .map(|l| match l.find("//") {
+                Some(i) => &l[..i],
+                None => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let window = |src: &'static str, at: &str, n: usize| -> String {
+        let start = src.find(at).unwrap_or_else(|| panic!("找不到 {at}"));
+        strip(&src[start..].lines().take(n).collect::<Vec<_>>().join("\n"))
+    };
+
+    // ① 会话级模型：读路径必须走共享实现。
+    let models = include_str!("../session_models.rs");
+    let get_code = window(models, "pub fn get(", 14);
+    assert!(
+        get_code.contains("map_get_or("),
+        "session_models::get 必须走 kv::map_get_or——自己 match 会漏掉 warn，回落与「没设过」无法区分"
+    );
+    assert!(
+        !get_code.contains(".unwrap_or_default()"),
+        "get 不得把读失败压成空表 / None：那与「用户没设过」在行为上完全一样"
+    );
+
+    // ② 会话级角色：同一条判据（同族形态不得只修一处）。
+    let roles = include_str!("../session_roles.rs");
+    let bound_code = window(roles, "fn bound(db: &Db", 8);
+    assert!(
+        bound_code.contains("map_get_or("),
+        "session_roles::bound 必须走 kv::map_get_or——读失败要留痕，不能与「没绑过」混同"
+    );
+
+    // ③ 共享实现本身：读失败上抛的读法 + 必须真留痕。
+    let kv = include_str!("../settings/kv.rs");
+    let or_code = window(kv, "pub fn map_get_or", 16);
+    assert!(
+        or_code.contains("map_load(db, key)"),
+        "kv::map_get_or 必须用 map_load（读库失败上抛）——用会吞错的读就分不出两种处境"
+    );
+    assert!(
+        or_code.contains("tracing::warn!"),
+        "kv::map_get_or 必须 warn：回落之前不留痕，等于把「读故障」说成「用户没设过」"
     );
 }

@@ -93,8 +93,14 @@ pub fn prune_orphans(db: &Db, alive: &std::collections::BTreeSet<String>) -> any
     Ok(orphans.len())
 }
 
+/// 该会话的绑定原文（`None` = 没有绑定行**或**读库失败——后者由 [`map_get_or`] 记日志）。
+///
+/// 为什么读失败也回落 `None`：调用方 [`effective`] 返回的是角色 id 而非 `Result`，
+/// 这条链上没有 5xx 可挂（一次读故障不该让整轮任务失败）。但回落**必须留痕**，
+/// 否则「用户没绑过」与「这一次没读出来」在行为上完全一样，用户看到的是
+/// 「我设过的角色自己变回默认了」。
 fn bound(db: &Db, session_id: &str) -> Option<String> {
-    load_checked(db).ok()?.remove(session_id)
+    crate::settings::kv::map_get_or(db, crate::roles::BINDINGS_KEY, session_id, "会话级角色绑定")
 }
 
 /// 全部绑定：读库失败上抛；解析失败回落空表（那是坏值，覆盖它就是恢复）。

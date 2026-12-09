@@ -98,6 +98,31 @@ pub fn map_load(db: &Db, key: &str) -> anyhow::Result<std::collections::BTreeMap
     }
 }
 
+/// 读 JSON 对象键里**某一个键的值**（读库失败时 `warn` 一次再回落 `None`）。
+///
+/// 为什么不能直接用 [`map_load`] + `.ok()`：`map_load` 把读失败上抛是对的（写路径必须
+/// 5xx，而不是拿空表把真实数据抹掉），但**有些读路径上没有 `Result` 可挂**——它们是
+/// 「解析用途 → 用哪个模型 / 哪个角色」的单值查询，一次读故障不该让整轮任务失败。
+/// 这些路径真正的问题是**把「读不到」与「用户没设过」压成同一个 `None`**：后者是本仓
+/// 最典型的静默降级形态——一次瞬时读失败会表现成「我设过的选择自己变回了默认」，
+/// 而现场只能猜。
+///
+/// 所以这里只做一件事：**回落之前先 `warn`**，带上 key 与 id，让日志能直接回答
+/// 「哪个会话的哪一项没读出来」。`what` 是给人读的中文标签（如「会话级模型指定」）。
+pub fn map_get_or(db: &Db, key: &str, id: &str, what: &str) -> Option<String> {
+    match map_load(db, key) {
+        Ok(mut m) => m.remove(id),
+        Err(e) => {
+            tracing::warn!(
+                key,
+                id,
+                "读取{what}失败：本次回落到默认值（**不是**「该会话没设过」）: {e:#}"
+            );
+            None
+        }
+    }
+}
+
 /// 写一个 JSON 对象值（与 [`map_load`] 配对）。
 pub fn map_save(
     db: &Db,
