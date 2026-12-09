@@ -622,7 +622,7 @@ pub async fn run_command(
         // 而裸 IO 错误只会给一个错误码，模型无从判断该改命令还是改目录。
         Err(e) => {
             return ExecuteResponse::err(format!(
-                "启动命令失败: {}（在 {} 下，shell={}）。若提示找不到程序，改用可执行文件全路径；                 若提示目录不存在，先确认工作目录。",
+                "启动命令失败: {}（在 {} 下，shell={}）。若提示找不到程序，改用可执行文件全路径；若提示目录不存在，先确认工作目录。",
                 e,
                 cwd.display(),
                 sh.program.display()
