@@ -1,4 +1,4 @@
-//! 设置页：SettingsDto / purpose_views / model-catalog / LAN URL 探测 / put_settings
+//! 设置页：SettingsDto / purpose_views / 本机模型发现 / LAN URL 探测 / put_settings
 //!
 
 use super::*;
@@ -164,48 +164,7 @@ fn purpose_views(state: &SharedState) -> Vec<PurposeView> {
     ]
 }
 
-#[derive(Deserialize)]
-pub(super) struct CatalogQuery {
-    /// 查询词（模型 id 或它的一部分）。空 = 返回空表（不返回全量）。
-    pub(in crate::routes) q: Option<String>,
-    /// 返回条数（缺省 20，上限 `model_catalog::MAX_SEARCH_LIMIT`）。
-    pub(in crate::routes) limit: Option<usize>,
-}
-
-/// 模型目录候选查询（`GET /api/model-catalog?q=glm-5.3`）。
-///
-/// 供设置页「自动填充」使用：用户输入 Model ID 时列出目录里的匹配项及其参数。
-/// **只读**，不触发任何网络请求——数据来自常驻维护任务维护的本地缓存。
-pub(in crate::routes) async fn model_catalog_search(
-    State(state): State<SharedState>,
-    AxumQuery(q): AxumQuery<CatalogQuery>,
-) -> Response {
-    let query = q.q.unwrap_or_default();
-    let limit = q
-        .limit
-        .unwrap_or(crate::model_catalog::DEFAULT_SEARCH_LIMIT);
-    let Some(snap) = state.catalog.snapshot() else {
-        // 还没有任何目录（首次启动且尚未拉取成功）。**如实报出**而不是空表：
-        // 前端据此显示「目录还没就绪」，而不是让用户以为「上游没有这个模型」。
-        return Json(serde_json::json!({
-            "ready": false,
-            "updated_at": serde_json::Value::Null,
-            "age_secs": serde_json::Value::Null,
-            "results": [],
-        }))
-        .into_response();
-    };
-    let results = crate::model_catalog::search(&snap, &query, limit);
-    Json(serde_json::json!({
-        "ready": true,
-        "updated_at": snap.updated_at,
-        "age_secs": snap.age_secs(),
-        "results": results,
-    }))
-    .into_response()
-}
-
-/// 本地网关模型发现（`POST /api/model-catalog/local`）。
+/// 本地网关模型发现（`POST /api/models/discover-local`）。
 ///
 /// 请求体：`{ base_url?, api_key? }`。缺省值只用于**本机网关**（`LOCAL_GATEWAY`），
 /// 不是「随便猜一个上游」——设置页的「发现本地模型」按钮就是这么调的。
@@ -276,28 +235,13 @@ pub(in crate::routes) async fn discover_local_models(
     .into_response()
 }
 
-/// `POST /api/model-catalog/local` 的请求体。
+/// `POST /api/models/discover-local` 的请求体。
 #[derive(Deserialize)]
 pub(in crate::routes) struct LocalDiscoveryReq {
     #[serde(default)]
     pub(in crate::routes) base_url: String,
     #[serde(default)]
     pub(in crate::routes) api_key: String,
-}
-
-/// 手动刷新模型目录（`POST /api/model-catalog/reload`）。
-///
-/// 与 `POST /api/mcp/reload` 同口径：不必等下一轮维护。失败返回 500 并保留现有缓存。
-pub(in crate::routes) async fn model_catalog_reload(State(state): State<SharedState>) -> Response {
-    match crate::model_catalog::refresh(&state.catalog, &state.http, &state.data_dir).await {
-        Ok(n) => Json(serde_json::json!({
-            "ok": true,
-            "models": n,
-            "updated_at": state.catalog.snapshot().map(|s| s.updated_at),
-        }))
-        .into_response(),
-        Err(e) => server_err(e.context("刷新模型目录失败（已保留现有缓存）")),
-    }
 }
 
 pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) -> Response {

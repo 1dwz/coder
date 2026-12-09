@@ -518,8 +518,6 @@ t('client.ts 声明的响应字段必须在前端被读取（否则后端报了�
     ['context_window', 'compactPreview 无生产调用方（已登记）'],
     ['auto_threshold_reached', 'compactPreview 无生产调用方（已登记）'],
     ['message_count', 'compactPreview 无生产调用方（已登记）'],
-    // `modelCatalogReload`：调用方只关心成功/失败与缓存失效，模型**数量**是诊断信息。
-    ['models', '模型数量仅作诊断，UI 用缓存条数'],
     // `rewind` 的 `deleted`：回退后界面靠重取 messages 反映结果（少了几条一目了然），
     // 条数只会多一行提示，不承载新的操作。
     ['deleted', '回退条数仅作诊断，界面用重取后的 messages 呈现'],

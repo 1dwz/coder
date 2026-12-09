@@ -27,11 +27,6 @@ pub struct AppState {
     /// 测试会并发装配多个 `SharedState`，进程级读数会被后开的那个覆盖
     /// （`Db` 的完整性读数踩过同一个坑）。
     pub residents: Arc<crate::resident::ResidentRegistry>,
-    /// models.dev 模型目录缓存（上游模型参数的事实源，供设置页自动填充）。
-    ///
-    /// 挂状态而不是进程级 `static`：测试会并发装配多个 `SharedState`，
-    /// 进程级读数会互相覆盖（与 `Db` 完整性读数、`residents` 同一理由）。
-    pub catalog: Arc<crate::model_catalog::ModelCatalog>,
     /// 数据目录（`%APPDATA%\coder`，测试里指向各自的临时目录）。
     ///
     /// 为什么放进状态而不是让各处现调 `paths::data_dir()`：那个函数读环境变量，

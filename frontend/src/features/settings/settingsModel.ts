@@ -77,7 +77,7 @@ export const SETTINGS_TAB_INFO: readonly SettingsTabInfo[] = [
     desc: '模型库（上游地址 / Key / 上下文窗口 / 思考配置）与每个用途实际用哪一个。',
     keywords:
       'model llm 模型 供应商 provider api key base url 上下文 context 窗口 window 思考 reasoning ' +
-      '强度 effort 用途 purpose 绑定 默认 default 视觉 vision 目录 catalog 自动填充',
+      '强度 effort 用途 purpose 绑定 默认 default 视觉 vision 端点 endpoint 来源 自动发现 网关',
   },
   {
     key: 'extensions',
@@ -227,6 +227,55 @@ export function digitsOnly(raw: string): string {
 /** 一个模型在列表里的可编辑字段（`llm_models` 整份提交，字段名与后端 `ModelCfg` 对齐）。 */
 export function emptyModel(): LlmModel {
   return { name: '', base_url: '', api_key: '', model: '', context_window: 0, max_tokens: 0, vision: false }
+}
+
+/** 来源标记：与后端 `settings::discovery::SOURCE_LOCAL_GATEWAY` 逐字一致。 */
+export const MODEL_SOURCE_LOCAL_GATEWAY = 'local_gateway'
+
+/** 这条配置是否由「本机网关自动发现」导入（空/未知来源一律算手工）。 */
+export function isLocalGatewayModel(m: LlmModel): boolean {
+  return String(m.source ?? '').trim() === MODEL_SOURCE_LOCAL_GATEWAY
+}
+
+export type ModelGroup = {
+  /** 归一化后的分组键（空串 = 未填 Base URL 的那一组）。 */
+  key: string
+  /** 组内第一条的原始 Base URL（用于展示，不改写）。 */
+  baseUrl: string
+  models: LlmModel[]
+  /** 组内自动发现 / 手工添加的条数。 */
+  auto: number
+  manual: number
+}
+
+/**
+ * 按端点分组：同一 `base_url` 的模型归到一组。
+ *
+ * 为什么必须分组（2026-12 操作者报「自动采集没有区分」）：网关自动发现会把同一
+ * 地址下的 50 个模型逐个展开成卡片，每条都重复一遍协议、主机与 Key 状态——
+ * 用户看不出「这些是同一条上游」「哪些是自动扫进来的」。分组后组头只说一次端点，
+ * 组内用来源计数区分自动/手工。
+ *
+ * 归一化只用于**判等**（去尾斜杠、小写），展示仍用组内第一条的原文。
+ * 组的顺序 = 端点首次出现的顺序（不重排：用户刚添加的那条不会突然跳走）。
+ */
+export function groupModelsByEndpoint(models: readonly LlmModel[]): ModelGroup[] {
+  const groups = new Map<string, ModelGroup>()
+  for (const m of models) {
+    const key = String(m.base_url ?? '')
+      .trim()
+      .replace(/\/+$/, '')
+      .toLowerCase()
+    let g = groups.get(key)
+    if (!g) {
+      g = { key, baseUrl: String(m.base_url ?? '').trim(), models: [], auto: 0, manual: 0 }
+      groups.set(key, g)
+    }
+    g.models.push(m)
+    if (isLocalGatewayModel(m)) g.auto += 1
+    else g.manual += 1
+  }
+  return [...groups.values()]
 }
 
 /**

@@ -100,6 +100,15 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
 
     let db = db::Db::open(&data_dir)?;
 
+    // 一次性回填：旧版自动导入的模型在库里没有 `source` 标记，不补的话新版界面会把
+    // 它们全显示成「手动添加」（见 `settings::discovery::backfill_source_marker`）。
+    // 失败只记 warn：它只影响界面的来源区分，不影响模型能否使用。
+    match crate::settings::discovery::backfill_source_marker(&db) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "已回填旧模型的来源标记（本机网关）"),
+        Err(e) => tracing::warn!("回填模型来源标记失败（不影响使用）: {e:#}"),
+    }
+
     // 记录进程起始时刻：健康端点的 uptime 从服务启动算起，而非首次探测算起。
     health::mark_start();
 
@@ -153,15 +162,9 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         tool_schema_cache: tool_catalog::ToolSchemaCache::new(),
         data_dir: data_dir.clone(),
         residents: Arc::new(resident::ResidentRegistry::new()),
-        catalog: Arc::new(model_catalog::ModelCatalog::new()),
         goal: crate::session_slot::GoalSlot::new(),
         turn_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
-
-    // 模型目录缓存（models.dev）：只在启动时读盘一次，缺了不影响任何既有功能，
-    // 首轮维护会重新拉取。因此这里**不阻塞启动**（不在这里发网络请求）。
-    let catalog_loaded = state.catalog.load_from_disk(&state.data_dir);
-    tracing::info!(models = catalog_loaded, "模型目录缓存就绪");
 
     // 后台任务终态回调：任务结束 → 结果回注所属会话（空闲时自动开一轮）。
     //
@@ -289,11 +292,10 @@ pub(crate) async fn recover_after_restart(state: SharedState) {
     crate::goal::stop::resume_active_goals(&state);
 }
 
-/// 维护周期（秒）：回收过期落盘文件、按判据刷新模型目录。
+/// 维护周期（秒）：回收过期落盘文件、回收孤儿行、维护数据库空间。
 ///
 /// 取 300（5 分钟）而非小时级：回收侧的成本很低（一次目录枚举 + 按 mtime 删除，
-/// 加一条主键查询），而模型目录在**首次拉取失败**时需要按 `model_catalog::RETRY_SECS`
-/// 重试——维护轮若是一小时一次，那条重试节流就永远轮不到，用户要等一小时才有候选。
+/// 加一条主键查询），而会话队列兜底、终态事件回收都依赖这个节奏。
 /// 保留窗口（`MAINTENANCE_KEEP_SECS` = 24h）远大于本周期，不会误删新文件。
 ///
 /// # 单轮最坏耗时必须 < `interval × 3`（`resident::STALL_TICK_MULTIPLE`）
@@ -532,16 +534,6 @@ async fn maintenance_round(state: &SharedState) -> Result<(), String> {
             }
         }
         Err(e) => tracing::warn!("周期维护：扫描停滞会话队列失败（下轮重试）: {e:#}"),
-    }
-    // 模型目录（models.dev）：按 REFRESH_SECS 判据跳过未过期的轮次，因此实际是
-    // 「每小时检查一次、每天真下载一次」。失败只记日志，下一轮维护自然重试；
-    // 已有快照在失败时**保留**（见 model_catalog 模块文档）。
-    match model_catalog::refresh_if_stale(&state.catalog, &state.http, &state.data_dir).await {
-        Some(Ok(n)) => tracing::info!(models = n, "周期维护：模型目录已刷新"),
-        Some(Err(e)) => {
-            tracing::warn!("周期维护：模型目录刷新失败（保留现有缓存，下轮重试）: {e:#}")
-        }
-        None => {}
     }
     // 日志落盘：按天轮转后的历史文件按 LOG_KEEP_DAYS 删除。
     // 放在这里而不是 logging 模块自建定时器：维护任务已是唯一回收入口，

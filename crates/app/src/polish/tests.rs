@@ -727,6 +727,7 @@ fn point_model_at(state: &SharedState, base_url: &str, model: &str) {
         thinking_map: String::new(),
         thinking_format: "auto".into(),
         effort_mode: "auto".into(),
+        source: String::new(),
         turn_budget_limits: None,
     };
     crate::settings::save_models(&state.db, &[cfg], "stub").unwrap();

@@ -200,14 +200,18 @@ describe('端点表单 · 新建与修改共用一张', () => {
 })
 
 describe('端点行 · 列表形态', () => {
-  it('副标题带「协议 · 主机 · 上游 id」，且上游 id 完整可读（不截断）', () => {
+  it('协议与主机在组头只出现一次，行内只留上游 id（完整可读、不截断）', () => {
     const { container } = renderSection(SETTINGS)
+    const head = container.querySelector('.f-set__endpoint-head')
+    expect(head, '找不到端点组头').toBeTruthy()
+    const headText = (head?.textContent ?? '').replace(/\s+/g, ' ')
+    expect(headText).toContain('OpenAI 兼容')
+    expect(headText).toContain('127.0.0.1:3099')
     const sub = container.querySelector('.f-set__model-sub')
-    expect(sub, '找不到端点行副标题').toBeTruthy()
-    const text = (sub?.textContent ?? '').replace(/\s+/g, ' ')
-    expect(text).toContain('OpenAI 兼容')
-    expect(text).toContain('127.0.0.1:3099')
+    expect(sub, '找不到模型副标题').toBeTruthy()
     expect(sub?.querySelector('.f-set__model-upstream')?.textContent).toBe('qwen3.8-max')
+    // 旧形态每条卡片都重复一遍主机；分组后行内不该再出现主机
+    expect(sub?.textContent).not.toContain('127.0.0.1:3099')
   })
 
   it('能力标记来自既有字段（上下文 / 最多 / 视觉 / 思考），auto 不占位', () => {
@@ -243,12 +247,59 @@ describe('端点行 · 列表形态', () => {
     expect(badges).toContain('思考降级')
   })
 
-  it('同名上游 id 靠主机区分（两条配置同名时都能看到主机）', () => {
+  it('同名上游 id 靠主机区分（两条配置同名时组头分别给出主机）', () => {
     const a: LlmModel = { ...MODEL, name: 'A', base_url: 'http://127.0.0.1:3099/v1' }
     const b: LlmModel = { ...MODEL, name: 'B', base_url: 'http://127.0.0.1:4099/v1' }
     const { container } = renderSection({ ...SETTINGS, llm_models: [a, b] })
-    const hosts = Array.from(container.querySelectorAll('.f-set__model-host')).map((h) => h.textContent)
+    const hosts = Array.from(container.querySelectorAll('.f-set__endpoint-host')).map((h) => h.textContent)
     expect(hosts).toEqual(['127.0.0.1:3099', '127.0.0.1:4099'])
+  })
+})
+
+describe('来源区分 · 端点分组', () => {
+  const auto: LlmModel = { ...MODEL, name: 'Auto', model: 'auto-id', source: 'local_gateway' }
+  const manual: LlmModel = { ...MODEL, name: 'Manual', model: 'manual-id' }
+
+  it('同一地址归一组：组头只出现一次地址，来源分别计数，行内标出自动发现', () => {
+    const { container } = renderSection({ ...SETTINGS, llm_models: [auto, manual] })
+    const groups = container.querySelectorAll('.f-set__endpoint-group')
+    expect(groups.length).toBe(1)
+    const headText = (groups[0]!.querySelector('.f-set__endpoint-head')!.textContent ?? '')
+      .replace(/\s+/g, ' ')
+    expect(headText).toContain('127.0.0.1:3099')
+    expect(headText).toContain('自动发现 1')
+    expect(headText).toContain('手动 1')
+    const rowBadges = Array.from(groups[0]!.querySelectorAll('.f-set__model-main .u-badge')).map(
+      (b) => (b.textContent ?? '').trim(),
+    )
+    expect(rowBadges).toContain('自动发现')
+  })
+
+  it('不同地址 = 不同组，来源不会互相染色', () => {
+    const other: LlmModel = { ...manual, name: 'Other', base_url: 'http://127.0.0.1:4099/v1' }
+    const { container } = renderSection({ ...SETTINGS, llm_models: [auto, other] })
+    expect(container.querySelectorAll('.f-set__endpoint-group').length).toBe(2)
+    const heads = Array.from(container.querySelectorAll('.f-set__endpoint-head')).map((h) =>
+      (h.textContent ?? '').replace(/\s+/g, ' '),
+    )
+    expect(heads[0]).toContain('自动发现 1')
+    expect(heads[0]).not.toContain('手动')
+    expect(heads[1]).toContain('手动 1')
+    expect(heads[1]).not.toContain('自动发现')
+  })
+
+  it('超过 5 条才出现筛选框；筛选只过滤视图，不改动全量列表', () => {
+    const many = Array.from({ length: 6 }, (_, i) => ({
+      ...MODEL,
+      name: `M${i}`,
+      model: `id-${i}`,
+    }))
+    const { container } = renderSection({ ...SETTINGS, llm_models: many })
+    const filter = container.querySelector('.f-set__model-filter') as HTMLInputElement
+    expect(filter, '超过 5 条应出现筛选框').toBeTruthy()
+    fireEvent.change(filter, { target: { value: 'id-3' } })
+    expect(container.querySelectorAll('.f-set__model').length).toBe(1)
+    expect(container.querySelector('.f-set__model-name')?.textContent).toBe('M3')
   })
 })
 
@@ -334,8 +385,8 @@ describe('布局对称 · 三处对齐不变量（2026-11 操作者报「ui 不�
    * 截图里的三处不对称，各自成因不同，都在**真实浏览器**里量过：
    *
    * 1. **两个并排输入框不等宽**（358 vs 307）：「查候选」按钮与输入框同处一个
-   *    flex 行，占走 ~51px。修法是把按钮提到标签行（`Field` 的 `labelAside`）。
-   *    静态判据：Model ID 的控件里**不得**再出现按钮。
+   *    flex 行，占走 ~51px。候选目录已整体移除，Model ID 与显示名称现在都是整列宽。
+   *    静态判据：控件里只有 input，不得再出现按钮或候选列表。
    * 2. **用途表列宽逐行不同**（290/451/387/22）：每行各自成栅格，`auto` 列按
    *    该行内容算。修法是外层一套列定义 + 每行 `display: contents`。
    *    静态判据：`.f-set__purposes` 有列定义且 `.f-set__purpose` 是 contents。
@@ -348,18 +399,15 @@ describe('布局对称 · 三处对齐不变量（2026-11 操作者报「ui 不�
    * 而这三条退化形态都**不会让任何功能测试变红**，静态判据能在 `npm test` 里
    * 立刻拦住。几何由 `dom-check` 的「390px 不横向溢出」兜底。
    */
-  it('Model ID 的控件里不再放按钮（按钮在标签行，两个输入框才能等宽）', () => {
+  it('Model ID 控件只有输入框（候选目录已移除，两个输入框等宽）', () => {
     const { container } = renderSection(SETTINGS)
     fireEvent.click(screen.getByRole('button', { name: '编辑' }))
     const modelInput = container.ownerDocument.getElementById('dlg-model')
     expect(modelInput, '找不到 Model ID 输入框').toBeTruthy()
-    // 控件容器里只有 input（+ 折叠的候选列表），没有 button
-    const control = modelInput!.closest('.f-set__catalog')!
-    expect(control.querySelectorAll('button').length).toBe(0)
-    // 「查候选」仍在，且在标签行里
-    const aside = modelInput!.closest('.u-field')!.querySelector('.u-field__label-aside')
-    expect(aside, '「查候选」应移到标签行').toBeTruthy()
-    expect(aside!.querySelector('button')?.textContent).toContain('查候选')
+    const field = modelInput!.closest('.u-field')!
+    expect(field.querySelectorAll('button').length).toBe(0)
+    expect(field.querySelector('.f-set__catalog')).toBeNull()
+    expect(field.querySelector('.u-field__label-aside')).toBeNull()
   })
 
   it('用途表用 display: contents 共享外层一套列定义（否则列宽逐行不同）', () => {

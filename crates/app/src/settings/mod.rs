@@ -89,6 +89,15 @@ pub struct ModelCfg {
     /// 是否发送 `reasoning_effort`：`auto`（探测）/ `on` / `off`。
     #[serde(default)]
     pub effort_mode: String,
+    /// 条目的来源标记：空串 = 手工添加；[`discovery::SOURCE_LOCAL_GATEWAY`] =
+    /// 由「发现本机模型」自动导入。
+    ///
+    /// 它只影响界面的分组与徽标，**不参与**任何解析/请求逻辑——但必须有：
+    /// 从同一个网关自动扫进来的 50 条与用户手填的一条，在列表里长得一模一样时，
+    /// 用户无法判断「这条删了以后还会不会被自动加回来」，也无法一眼看出哪些是
+    /// 自动采集的。来源是写入方（发现流程）知道、读取方无法推断的事实，因此落库。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
 }
 
 impl ModelCfg {
@@ -106,6 +115,7 @@ impl ModelCfg {
             .map(|f| f.as_str().to_string())
             .unwrap_or_else(|| crate::thinking::Format::Auto.as_str().to_string());
         self.effort_mode = crate::thinking::normalize_effort_mode(&self.effort_mode);
+        self.source = self.source.trim().to_string();
     }
 
     /// 由本模型配置算出思考发送计划（等级 / 格式 / effort 的映射规则全在 [`crate::thinking`]）。

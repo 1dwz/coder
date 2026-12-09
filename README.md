@@ -94,7 +94,6 @@ crates/app/src/
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式；
                                llm/tokens.rs 是启发式 token 估算的唯一实现
   settings/ session_models.rs   模型配置与用途解析链、按会话选模型
-  model_catalog.rs             models.dev 模型目录缓存（设置页自动填充的上游事实源）
   runs/ db/                    任务生命周期（RunManager / RunSink）与 SQLite 存储、恢复查询
   subagent.rs                  队友（持久子会话）：request_teammate / assign_task / wait_teammate /
                                list_teammates / dismiss_teammate + 终态回注。队友就是独立会话里的

@@ -11,7 +11,6 @@
 //! <数据目录>/skills/      全局技能目录（每个技能一个子目录，含 SKILL.md）
 //! <数据目录>/rules/       全局规则（与工作区 .coder/rules/ 同一套 frontmatter，项目级同名覆盖它）
 //! <数据目录>/memory/      全局记忆库（跨工作区的事实缓存；只注入介绍行，正文按需 read_file）
-//! <数据目录>/model_catalog.json  models.dev 模型目录缓存（整体覆盖写）
 //! ```
 //!
 //! 项目级配置（相对于**会话 cwd**，即会话的工作目录）位于 `<cwd>/.coder/` 下，

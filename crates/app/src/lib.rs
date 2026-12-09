@@ -51,7 +51,6 @@ mod llm;
 mod logging;
 mod mcp;
 mod memory;
-mod model_catalog;
 mod panic_guard;
 mod paths;
 mod pins;

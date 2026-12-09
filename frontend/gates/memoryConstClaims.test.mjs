@@ -135,7 +135,6 @@ function dimOfName(name) {
  * 只认**确实无法从文本读出数值**的那些；能读却故意不读的写清原因。
  */
 const SKIP = new Map([
-  ['模型配置与用途绑定.md:REFRESH_SECS', '写作「每天一次」，是周期描述不是数值'],
   ['配置与装配.md:MAX_MEMORY_NAME_CHARS', '三个常量共在一个括号组、各自无数值（只说明超限行为）'],
   ['配置与装配.md:MAX_MEMORY_DESC_CHARS', '同上'],
   ['工具层与输出上限.md:MAX_BYTES', '只写「唯一来源」，不给数值'],

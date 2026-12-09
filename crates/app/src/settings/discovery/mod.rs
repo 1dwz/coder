@@ -1,4 +1,5 @@
-//! 本地网关模型自动发现：把 `GET {base_url}/models` 里有真实数据的条目注册进模型列表。
+//! 本地网关模型自动发现：把 `GET {base_url}/models` 里有真实数据的条目注册进模型列表，
+//! 并打上 [`SOURCE_LOCAL_GATEWAY`] 来源标记（界面据此与手填条目区分）。
 //!
 //! # 为什么住 `settings` 而不是 `llm`
 //!
@@ -38,6 +39,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use super::ModelCfg;
@@ -50,6 +52,12 @@ pub const LOCAL_GATEWAY: &str = "http://127.0.0.1:3099/v1";
 /// 本机网关的 API Key 兜底值。本机网关（manifold 类型）用固定的 `root`，
 /// 不是真实凭据——它连的是同一台机器上的回环端口，没有跨网络暴露面。
 pub const LOCAL_GATEWAY_KEY: &str = "root";
+
+/// 自动发现写入的条目在 [`ModelCfg::source`] 上的标记。
+///
+/// 空串（缺省）= 手工添加。把它落库而不是由界面按 base_url 猜：
+/// 用户完全可能手填同一个网关的地址，而「这条删了会不会被自动加回来」不能靠猜。
+pub const SOURCE_LOCAL_GATEWAY: &str = "local_gateway";
 
 /// 单次发现的整体超时。本机回环实测 < 100 ms；给 8 秒是为了容纳「网关刚启动还在加载
 /// 上游清单」这种情形，同时不至于让用户对着按钮等到超时判定的边缘。
@@ -113,7 +121,7 @@ pub fn is_usable_entry(id: &str, context: u64, output: u64, configured: Option<b
 
 /// 上游条目的**防御式**读取（不用强类型 derive）。
 ///
-/// 与 `model_catalog` 同一取向：上游是外部数据，强类型反序列化对任何一处字段不符都会让
+/// 与 `llm` 的响应解析同一取向：上游是外部数据，强类型反序列化对任何一处字段不符都会让
 /// **整份**失败——一个畸形条目就让「所有模型都发现不了」，而报错指向一段无法定位的 JSON。
 /// 这里改成字段级宽容：读不出就用默认值，由 [`is_usable_entry`] 决定去留。
 fn jstr(v: Option<&serde_json::Value>) -> String {
@@ -210,6 +218,7 @@ pub fn parse_discovery(body: &[u8], base_url: &str, api_key: &str) -> anyhow::Re
             context_window: context,
             max_tokens: output,
             vision,
+            source: SOURCE_LOCAL_GATEWAY.to_string(),
             ..ModelCfg::default()
         });
         if models.len() >= MAX_MODELS {
@@ -252,6 +261,48 @@ pub async fn discover(
         anyhow::bail!("响应体过大（{} 字节）", bytes.len());
     }
     parse_discovery(&bytes, base_url, api_key)
+}
+
+/// 一次性回填：旧版本已经自动导入、但库里还没有 `source` 标记的条目。
+///
+/// 为什么需要：来源标记是 2026-12 才落库的；升级前同步进来的 50 条在库里没有标记，
+/// 新版界面会把它们全部显示成「手动添加」——与用户的认知相反（那些正是自动采集的）。
+///
+/// 判据故意收紧到「三条同时成立」：无标记 + `base_url` 归一后等于本机网关 +
+/// `api_key` 等于内置 key。这只会命中旧版自动发现（或用户手工照抄本机网关）的条目；
+/// 其它网关/其它 key 一条都不碰。跑过一次即写 `model_source_backfill_v1`，
+/// 之后手工新增的同地址条目不会再被"顺手"改标（那时它确实是手工添加的）。
+pub fn backfill_source_marker(db: &crate::db::Db) -> anyhow::Result<usize> {
+    const MARKER: &str = "model_source_backfill_v1";
+    if db.get_setting(MARKER)?.as_deref() == Some("1") {
+        return Ok(0);
+    }
+    let raw = db.get_setting("llm_models")?.unwrap_or_default();
+    if raw.trim().is_empty() {
+        db.set_setting(MARKER, "1")?;
+        return Ok(0);
+    }
+    // 解析失败不得当成空表继续写：那会把一份坏值覆盖成空列表。
+    let mut models: Vec<ModelCfg> = serde_json::from_str(&raw)
+        .context("旧模型列表不是合法 JSON，跳过来源回填（未做任何改动）")?;
+    let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+    let local = norm(LOCAL_GATEWAY);
+    let mut changed = 0;
+    for m in &mut models {
+        if m.source.is_empty()
+            && norm(&m.base_url) == local
+            && m.api_key.trim() == LOCAL_GATEWAY_KEY
+        {
+            m.source = SOURCE_LOCAL_GATEWAY.to_string();
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        let active = crate::settings::default_model_name_checked(db)?;
+        crate::settings::save_models(db, &models, &active)?;
+    }
+    db.set_setting(MARKER, "1")?;
+    Ok(changed)
 }
 
 /// 把请求错误包上端点地址——`reqwest` 的错误只说「连接被拒绝」，不说是哪个地址。

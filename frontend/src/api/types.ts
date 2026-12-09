@@ -659,6 +659,13 @@ export type LlmModel = {
   thinking_format?: string
   effort_mode?: string
   /**
+   * 来源标记：缺省 = 手工添加；`local_gateway` = 由「发现本机模型」自动导入。
+   *
+   * 界面按它分组/打徽标。**不要用 base_url 推断**：用户完全可能手填同一个网关，
+   * 而「这条删了以后还会不会被自动加回来」是写入方才知道的事实。
+   */
+  source?: string
+  /**
    * 轮次预算档位表（可选）。配了它，模型在每次回答后会看到
    * `You have N turns left to complete the task.`；不配 = 不发提醒。
    * 与 `/goal` 的轮次上限无关（Qoder 的 turn budget 取 run 级上限，Coder 没有）。
@@ -739,39 +746,8 @@ export type SettingsPatch = Partial<
   >
 >
 
-// ---- 模型目录（GET /api/model-catalog?q=&limit=） ----
-
 /**
- * 目录里的一条候选（`model_catalog::CatalogEntry`）。
- *
- * 用途是「填 Model ID 时的自动填充」：它给出上下文窗口 / 最大输出 / 视觉 / 思考强度，
- * 用户不用去翻供应商文档。字段名为空表示目录没给，**不得**当成 0 或 false 写回配置。
- */
-export type CatalogEntry = {
-  id: string
-  name?: string
-  provider?: string
-  provider_name?: string
-  api?: string
-  canonical?: string
-  context?: number
-  output?: number
-  vision?: boolean
-  reasoning?: boolean
-  effort?: string[]
-  providers?: number
-}
-
-export type ModelCatalogResponse = {
-  /** false = 目录还没就绪（首次启动尚未拉取成功）。**不是**「上游没有这个模型」 */
-  ready: boolean
-  updated_at?: number | null
-  age_secs?: number | null
-  results: CatalogEntry[]
-}
-
-/**
- * 本地网关模型发现结果（`POST /api/model-catalog/local`）。
+ * 本地网关模型发现结果（`POST /api/models/discover-local`）。
  *
  * `usable` 是「有真实元数据的条目数」，`total` 是上游返回的全部条目数——
  * 两者不等是常态（占位行没有上下文/输出，无法调用）。`skipped` 给出每条被跳过的原因，

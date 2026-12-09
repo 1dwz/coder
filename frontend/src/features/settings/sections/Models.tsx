@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
-import type { CatalogEntry, LlmModel, ModelPurpose, Settings, SettingsPatch } from '@/api/types'
+import type { LlmModel, ModelPurpose, Settings, SettingsPatch } from '@/api/types'
 import { useSettingsActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
-import { useModelCatalog } from '@/state/query'
 import { Badge, Button, Field, Modal } from '@/ui'
 import { Grid, LoadError, Loading, Section, errText } from '@/features/settings/ui'
 import { DiscoverModelsButton } from '@/features/settings/sections/DiscoverModelsButton'
@@ -17,6 +16,8 @@ import {
   duplicateModelIds,
   emptyModel,
   endpointPreview,
+  groupModelsByEndpoint,
+  isLocalGatewayModel,
   isModelNameDegraded,
   isThinkingDegraded,
   modelCaps,
@@ -30,7 +31,7 @@ import {
 } from '@/features/settings/settingsModel'
 
 /**
- * 「模型」分区：模型库 + 用途绑定 + 失效引用 + 模型目录自动填充。
+ * 「模型」分区：模型库（按端点分组、标出来源）+ 用途绑定 + 失效引用。
  *
  * ## 三条纪律（每一条都对应一类静默失效）
  *
@@ -153,7 +154,11 @@ function PurposeSection({ settings }: { settings: Settings }) {
 
   const optionsFor = (p: ModelPurpose) => {
     const opts = [{ value: '', label: '（跟随上一层）' }]
-    for (const n of names) opts.push({ value: n, label: n })
+    // 选项里带上来源：两个同名模型在不同端点上时，用途绑定必须能看出选的是哪一种来源
+    // （本机网关自动发现的条目会随同步被重新加入，手填的不会）。
+    for (const m of settings.llm_models) {
+      opts.push({ value: m.name, label: isLocalGatewayModel(m) ? `${m.name}（本机网关）` : m.name })
+    }
     // 已绑定但已不在库里的名字必须**保留成一项**，否则下拉会显示成第一条
     // （看起来像「跟随上一层」），用户保存一次就把原绑定改成别的了。
     if (p.bound && !names.includes(p.bound)) opts.push({ value: p.bound, label: `${p.bound}（已不存在）` })
@@ -273,8 +278,8 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
    *
    * **为什么把旧的两步向导并进来**（2026-11 改版，参考 Cline 的 Edit endpoint）：
    * 旧形态是「新建走两步（先问连哪个上游，再问能做什么）+ 修改走单页」两个组件。
-   * 当时的前提是「新建时上游信息完全未知，一次铺开是十来个空框」；但 Model ID
-   * 现在有目录候选、Base URL 在本机实践里几乎恒为同一个网关，两步只换来
+   * 当时的前提是「新建时上游信息完全未知，一次铺开是十来个空框」；但 Base URL
+   * 在本机实践里几乎恒为同一个网关，两步只换来
    * 「多一次点击 + 一次焦点迁移 + 一半字段在第二屏才看见」，
    * 而且两套表单长相不同，用户改一个模型时找不到新建时见过的字段。
    * 单页用**分组**承担原来的分隔作用：连哪个上游 / 能做什么 / 怎么思考。
@@ -300,6 +305,17 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
     return () => window.clearTimeout(t)
   }, [confirmDel])
   const [busy, setBusy] = useState(false)
+  /** 按名称 / Model ID / 地址筛选。模型库可能有几十条（本机网关一次发现 50 条）。 */
+  const [filter, setFilter] = useState('')
+  const visible = useMemo(() => {
+    const term = filter.trim().toLowerCase()
+    if (!term) return settings.llm_models
+    return settings.llm_models.filter((m) =>
+      [m.name, m.model, m.base_url].some((v) => String(v ?? '').toLowerCase().includes(term)),
+    )
+  }, [settings.llm_models, filter])
+  /** 同一端点的模型归到一组：组头只说一次地址，组内按来源计数区分自动/手工。 */
+  const groups = useMemo(() => groupModelsByEndpoint(visible), [visible])
   /** 同名上游 id 才需要靠主机区分（判据见 `duplicateModelIds` 用法）。 */
   const dupIds = useMemo(() => duplicateModelIds(settings.llm_models), [settings.llm_models])
 
@@ -372,16 +388,16 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
     <Section
       ico={settingsTabInfo('models').ico}
       title="模型库"
-      desc="每个模型 = 上游地址 + Key + Model ID + 能力参数。用途绑定只能选这里的模型。"
+      desc="按端点分组；「自动发现」由本机网关同步而来，与手工添加分开标记。用途绑定只能选这里的模型。"
       actions={
         <>
           {/*
-            「发现本地模型」：读本机网关的 `/v1/models`，只把**有真实元数据**的条目
-            只补不覆盖地并进来。服务端做这件事，key 不进前端（见
-            `crates/app/src/settings/discovery/mod.rs` 的模块文档）。
+            「同步本机网关」：读 `{base}/models`，只把**有真实元数据**的条目只补不覆盖地
+            并进来，并打上 `local_gateway` 来源标记。服务端做这件事，key 不进前端
+            （见 `crates/app/src/settings/discovery/mod.rs` 的模块文档）。
 
             列表非空时也留这个按钮：用户新增一个网关后想「补齐这个网关的模型」就靠它；
-            落库规则保证已有条目一个字段都不会被动。
+            落库规则保证已有条目一个字段都不会被动，手工条目的来源也不会被改写。
           */}
           <DiscoverModelsButton
             settings={settings}
@@ -397,103 +413,145 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
     >
       {settings.llm_models.length === 0 ? (
         <p className="f-set__hint">
-          还没有配置任何模型。点右上「发现本地模型」从本机网关
-          （<code>http://127.0.0.1:3099/v1</code>）自动导入，或「＋ 添加模型」手工配置。
+          还没有配置任何模型。点右上「同步本机网关」自动导入（会标记来源），或「＋ 添加模型」手工配置。
         </p>
       ) : null}
-      <ul className="f-set__models">
-        {settings.llm_models.map((m, index) => {
-          const refs = refsOf(settings, m.name)
-          const isDefault = m.name === settings.llm_active
-          const caps = modelCaps(m)
-          // 同一个上游 id 出现在多条配置里时，副标题要带主机才能分辨（判据逐字相等）
-          const sharedId = dupIds.has(String(m.model ?? '').trim())
-          const host = upstreamHost(m.base_url)
-          const degraded = isThinkingDegraded(m, settings.thinking.degraded)
-          return (
-            // key 不能用名字：重名时两条的 key 撞车，React 会复用错节点（展开态、
-            // 二次确认态都会跟着串）。下标 + 名字既稳定又能区分。
-            <li key={`${m.name}-${index}`} className="f-set__model">
-              {/*
-                端点行（参考 Cline 的 API Configuration 列表）：主标题 + 状态徽标，
-                副标题是「协议 · 上游主机 · 上游 id」。旧形态把 Model ID 挤在主标题同一行，
-                于是它被 `max-width: 24ch` 截断成省略号——而它恰恰是最需要完整可读的一项
-                （大小写敏感的 id，`qwen3.8-flash` 与 `Qwen3.8-Flash` 是两个上游）。
-                副标题独占一行后可以 `overflow-wrap: anywhere` 折行，不再截断。
-              */}
-              <div className="f-set__model-main">
-                <span className="f-set__model-name" title={m.name}>
-                  {m.name}
-                </span>
-                {isDefault ? <Badge tone="ok">默认</Badge> : null}
-                {degraded ? (
-                  <Badge tone="warn" title="该模型的思考参数被上游 4xx 拒绝过，已自动降级为不发送思考参数">
-                    思考降级
-                  </Badge>
-                ) : null}
-                <span className="f-set__spacer" />
-                <Button
-                  size="sm"
-                  tone="ghost"
-                  disabled={busy}
-                  onClick={() => setForm({ draft: m, selfName: m.name })}
-                >
-                  编辑
-                </Button>
-                <Button
-                  size="sm"
-                  tone={confirmDel === index ? 'danger' : 'ghost'}
-                  disabled={busy}
-                  title={
-                    confirmDel === index
-                      ? '再点一次确认删除（绑定到它的用途会回落到上一层）'
-                      : refs.length > 0
-                        ? `被 ${refs.length} 处引用：${refs.join('、')}`
-                        : '删除这个模型'
-                  }
-                  onClick={() => void del(m, index)}
-                >
-                  {confirmDel === index ? '确认删除' : '删除'}
-                </Button>
-              </div>
-              <p className="f-set__model-sub">
-                <span className="f-set__model-proto">{UPSTREAM_PROTOCOL}</span>
-                {host ? (
-                  <>
-                    <span className="f-set__model-dot" aria-hidden="true">
-                      ·
+      {/*
+        筛选框只在「多到需要找」时出现（> 5 条）：本机网关一次会导入几十条。
+        注意它只过滤视图，**不改变** `settings.llm_models`——所有保存仍基于全量列表。
+      */}
+      {settings.llm_models.length > 5 ? (
+        <div className="f-set__model-toolbar">
+          <input
+            className="u-input f-set__model-filter"
+            type="search"
+            value={filter}
+            placeholder="按名称 / Model ID / 地址筛选"
+            aria-label="筛选模型"
+            onChange={(e) => setFilter(e.target.value)}
+          />
+          <span className="f-set__dim">
+            显示 {visible.length} / {settings.llm_models.length}
+          </span>
+        </div>
+      ) : null}
+      {settings.llm_models.length > 0 && visible.length === 0 ? (
+        <p className="f-set__hint">没有匹配「{filter}」的模型。</p>
+      ) : null}
+      {groups.map((g) => (
+        <div key={g.key || '__no-base'} className="f-set__endpoint-group">
+          {/*
+            组头 = 端点身份。同一地址下的几十个模型不再各自重复「协议 · 主机」，
+            而那正是「自动采集没有区分」的来源：每条看起来都像一份独立配置。
+          */}
+          <div className="f-set__endpoint-head">
+            <span className="f-set__endpoint-host" title={g.baseUrl || undefined}>
+              {upstreamHost(g.baseUrl) || '未填 Base URL'}
+            </span>
+            <span className="f-set__model-proto">{UPSTREAM_PROTOCOL}</span>
+            {g.auto > 0 ? (
+              <Badge tone="ok" title="由「同步本机网关」自动导入">
+                自动发现 {g.auto}
+              </Badge>
+            ) : null}
+            {g.manual > 0 ? <Badge tone="dim">手动 {g.manual}</Badge> : null}
+            <span className="f-set__spacer" />
+            {g.baseUrl ? (
+              <span className="f-set__endpoint-url" title={g.baseUrl}>
+                {g.baseUrl}
+              </span>
+            ) : null}
+          </div>
+          <ul className="f-set__models">
+            {g.models.map((m) => {
+              const index = settings.llm_models.indexOf(m)
+              const refs = refsOf(settings, m.name)
+              const isDefault = m.name === settings.llm_active
+              const caps = modelCaps(m)
+              const sharedId = dupIds.has(String(m.model ?? '').trim())
+              const degraded = isThinkingDegraded(m, settings.thinking.degraded)
+              // 纯自动发现组由组头统一说明；只有混合组才需要逐行标出哪条是自动的，
+              // 否则 50 行会重复 50 个「自动发现」徽标，反而盖住真正的状态项。
+              const mixed = g.auto > 0 && g.manual > 0
+              return (
+                // key 不能用名字：重名时两条的 key 撞车，React 会复用错节点（展开态、
+                // 二次确认态都会跟着串）。下标 + 名字既稳定又能区分。
+                <li key={`${m.name}-${index}`} className="f-set__model">
+                  <div className="f-set__model-main">
+                    <span className="f-set__model-name" title={m.name}>
+                      {m.name}
                     </span>
-                    <span className="f-set__model-host" title={m.base_url}>
-                      {host}
-                    </span>
-                  </>
-                ) : null}
-                {/* 重名 id 必须点名主机；不重名时也显示 id（它是这个配置的身份） */}
-                <span className="f-set__model-dot" aria-hidden="true">
-                  ·
-                </span>
-                <code
-                  className="f-set__model-upstream"
-                  title={sharedId ? `上游 Model ID（与另一条配置相同，靠主机区分）：${m.model}` : `上游 Model ID：${m.model}`}
-                >
-                  {m.model || '（未配置 Model ID）'}
-                </code>
-              </p>
-              {caps.length > 0 ? (
-                <p className="f-set__model-caps">
-                  {caps.map((c) => (
-                    <Badge key={c.key} tone={c.tone} title={c.title}>
-                      {c.label}
-                    </Badge>
-                  ))}
-                </p>
-              ) : null}
-              {refs.length > 0 ? <p className="f-set__model-refs">被引用：{refs.join('、')}</p> : null}
-              {m.base_url ? null : <p className="f-set__warn">Base URL 为空：这个模型无法发起请求</p>}
-            </li>
-          )
-        })}
-      </ul>
+                    {isDefault ? <Badge tone="ok">默认</Badge> : null}
+                    {mixed && isLocalGatewayModel(m) ? (
+                      <Badge
+                        tone="dim"
+                        title="由「同步本机网关」自动导入；删除后下次同步会重新加入"
+                      >
+                        自动发现
+                      </Badge>
+                    ) : null}
+                    {degraded ? (
+                      <Badge tone="warn" title="该模型的思考参数被上游 4xx 拒绝过，已自动降级为不发送思考参数">
+                        思考降级
+                      </Badge>
+                    ) : null}
+                    <span className="f-set__spacer" />
+                    <Button
+                      size="sm"
+                      tone="ghost"
+                      disabled={busy}
+                      onClick={() => setForm({ draft: m, selfName: m.name })}
+                    >
+                      编辑
+                    </Button>
+                    <Button
+                      size="sm"
+                      tone={confirmDel === index ? 'danger' : 'ghost'}
+                      disabled={busy}
+                      title={
+                        confirmDel === index
+                          ? '再点一次确认删除（绑定到它的用途会回落到上一层）'
+                          : refs.length > 0
+                            ? `被 ${refs.length} 处引用：${refs.join('、')}`
+                            : '删除这个模型'
+                      }
+                      onClick={() => void del(m, index)}
+                    >
+                      {confirmDel === index ? '确认删除' : '删除'}
+                    </Button>
+                  </div>
+                  <p className="f-set__model-sub">
+                    <code
+                      className="f-set__model-upstream"
+                      title={
+                        sharedId
+                          ? `上游 Model ID（与另一条配置相同，按端点区分）：${m.model}`
+                          : `上游 Model ID：${m.model}`
+                      }
+                    >
+                      {m.model || '（未配置 Model ID）'}
+                    </code>
+                    {sharedId ? (
+                      <span className="f-set__dim">· 与另一条配置同 ID（按端点区分）</span>
+                    ) : null}
+                  </p>
+                  {caps.length > 0 ? (
+                    <p className="f-set__model-caps">
+                      {caps.map((c) => (
+                        <Badge key={c.key} tone={c.tone} title={c.title}>
+                          {c.label}
+                        </Badge>
+                      ))}
+                    </p>
+                  ) : null}
+                  {refs.length > 0 ? <p className="f-set__model-refs">被引用：{refs.join('、')}</p> : null}
+                  {m.base_url ? null : <p className="f-set__warn">Base URL 为空：这个模型无法发起请求</p>}
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      ))}
 
       {form ? (
         <EndpointDialog
@@ -606,25 +664,32 @@ function EndpointDialog({
    * （按名字删会连带删掉另一条）。这个判断只有拿到兜底后的草稿才做得了。
    */
   const [submitProblems, setSubmitProblems] = useState<string[]>([])
+  /**
+   * 是否已经点过「添加 / 保存修改」。
+   *
+   * 空表单刚打开就在字段旁铺满红字，是「先把用户骂一顿」而不是帮忙；旧实现正是这样
+   * （实测截图：三个必填项全是红的）。校验本身一条没少，只是**提交后才显形**：
+   * 点保存时若有问题，第一次点击负责把它们亮出来，第二次点击才可能真正保存。
+   */
+  const [attempted, setAttempted] = useState(false)
   const isEdit = form.selfName !== undefined
   /**
-   * 校验结果 = 共用校验（`modelProblems`，新建与修改同一份）**减掉「空显示名」**——
+   * 保存前的守卫 = 共用校验（`modelProblems`，新建与修改同一份）**减掉「空显示名」**——
    * 但只在 Model ID 已填时减掉。
    *
    * 理由：提交时会把**空显示名兜底成 Model ID**（见下面保存按钮里那一行），
-   * 所以「名字空着」在这个前提下并不是一个会写坏配置的问题。若仍按它禁用保存，
-   * 兜底永远走不到——用户填完 Model ID 与 Base URL 后看到「添加」是灰的，
-   * 而提示里只说「显示名称不能为空」，他得先随便起个名字才能存，
-   * 于是那个兜底等于不存在（实测：本次改版第一版就是这样，点了没反应）。
+   * 所以「名字空着」在这个前提下并不是一个会写坏配置的问题。
    */
-  const problems = modelProblems(local, all, form.selfName).filter(
+  const guardProblems = modelProblems(local, all, form.selfName).filter(
     (p) => !(local.model.trim() && /^显示名称不能为空/.test(p)),
   )
+  /** 字段旁展示用：未提交过就保持空白。 */
+  const problems = attempted ? guardProblems : []
 
   return (
     <Modal
       open
-      title={isEdit ? `编辑端点 · ${form.selfName ?? ''}` : '添加端点'}
+      title={isEdit ? `编辑模型 · ${form.selfName ?? ''}` : '添加模型'}
       onClose={onClose}
       size="md"
       footer={
@@ -652,14 +717,17 @@ function EndpointDialog({
           ) : null}
           <Button
             tone="primary"
-            disabled={problems.length > 0 || saving}
+            disabled={saving}
             onClick={async () => {
+              setAttempted(true)
               setSaving(true)
               setSubmitProblems([])
               try {
+                // 第一次点击先把问题亮出来（按钮不再预先禁用：否则用户面对一个灰按钮，
+                // 还得自己猜哪一项没填）。问题存在就直接停在这里；列表已由 `guardProblems`
+                // 渲染，不再重复塞进 `submitProblems`（那会同一句话出现两遍）。
+                if (guardProblems.length > 0) return
                 // 没填显示名时用 Model ID 兜底：一个空名字会变成列表里一行没有标题的卡。
-                // 兜底放在**提交前**而不是输入时：输入时改值会让用户正在敲的字被顶掉，
-                // 而 `modelProblems` 对空名的拦截仍然生效（兜底后就不再是空名）。
                 const draft = local.name.trim() ? local : { ...local, name: local.model.trim() }
                 // 兜底值要再过一次校验：它可能撞上另一条配置的显示名。重名不只是看着难看
                 // ——「删除」曾按名字定位，两条同名时会把两条一起删掉（2026-12 审查发现）。
@@ -686,8 +754,8 @@ function EndpointDialog({
         <FormGroup title="能做什么" desc="上下文窗口与输出上限决定自动压缩与请求体里的 max_tokens；0 = 未知 / 由上游决定。">
           <ModelAbilityFields draft={local} setDraft={setLocal} idPrefix="dlg" thinking={thinking} />
         </FormGroup>
-        {problems.length > 0 || submitProblems.length > 0 ? (
-          <ProblemsList problems={[...problems, ...submitProblems]} />
+        {attempted && (guardProblems.length > 0 || submitProblems.length > 0) ? (
+          <ProblemsList problems={[...guardProblems, ...submitProblems]} />
         ) : null}
       </div>
     </Modal>
@@ -724,12 +792,7 @@ function ProblemsList({ problems }: { problems: string[] }) {
 }
 
 /**
- * 上游三件套 + Model ID 自动填充 + 端点预览。
- *
- * 自动填充的行为（三条都必须如此）：
- * 1. **不覆盖已填的值**：只有用户点候选才写进去；打字本身只影响候选列表；
- * 2. **只填空着的字段**：填了上下文窗口又点一条候选，不该把它改回目录里的值；
- * 3. **目录没就绪要说出来**（`ready=false`），不能说「没有候选」——那是编造事实。
+ * 上游三件套 + 端点预览。
  *
  * **端点预览**（`endpointPreview`）显示的是**实际会被请求的地址**
  * `<base_url>/chat/completions`，与 `llm/http.rs::endpoint` 逐字同源。
@@ -747,23 +810,7 @@ function ModelUpstreamFields({
   problems: string[]
   idPrefix: string
 }) {
-  const [catalogOpen, setCatalogOpen] = useState(false)
-  const { data: catalog, isLoading: catalogLoading, error: catalogError } = useModelCatalog(catalogOpen ? draft.model : '')
   const endpoint = endpointPreview(draft.base_url)
-
-  const apply = (e: CatalogEntry) => {
-    setDraft((m) => ({
-      ...m,
-      model: m.model.trim() ? m.model : e.id,
-      name: m.name.trim() ? m.name : e.name || e.id,
-      context_window: m.context_window ? m.context_window : e.context || 0,
-      max_tokens: m.max_tokens ? m.max_tokens : e.output || 0,
-      vision: m.vision ? m.vision : Boolean(e.vision),
-    }))
-    setCatalogOpen(false)
-  }
-
-  const hits = catalog?.results ?? []
   return (
     <>
       {/*
@@ -792,69 +839,16 @@ function ModelUpstreamFields({
         <Field
           label="Model ID"
           id={`${idPrefix}-model`}
-          hint="上游认识的那个 id（大小写敏感）；填两个字符以上可以查目录自动填充"
+          hint="上游认识的那个 id（大小写敏感）。本机网关的可用 id 可直接用「同步本机网关」导入"
           error={problems.find((p) => /Model ID/.test(p))}
-          /*
-            「查候选」按钮放在**标签行右端**（`labelAside`），不再与输入框同处一行。
-            旧写法把按钮和输入框塞进同一个 flex 行：按钮吃掉约 50px，于是 Model ID
-            输入框比左边「显示名称」窄一截（实测 307 vs 358），两个框的右端对不齐——
-            而它们在同一行、标签一样高，这种不齐最刺眼。按钮移到标签行后，
-            两个输入框都是整列宽。
-          */
-          labelAside={
-            <Button
-              size="sm"
-              tone="ghost"
-              disabled={draft.model.trim().length < 2}
-              aria-expanded={catalogOpen}
-              onClick={() => setCatalogOpen((v) => !v)}
-            >
-              {catalogOpen ? '收起候选' : '查候选'}
-            </Button>
-          }
           control={
-            <div className="f-set__catalog">
-              <input
-                className="u-input"
-                id={`${idPrefix}-model`}
-                value={draft.model}
-                placeholder="deepseek-v4.1-flash"
-                onChange={(e) => setDraft((m) => ({ ...m, model: e.target.value }))}
-              />
-              {catalogOpen ? (
-                <div className="f-set__catalog-list" role="listbox" aria-label="模型目录候选">
-                  {catalogLoading ? <p className="f-set__hint">查询中…</p> : null}
-                  {catalogError ? <p className="f-set__warn">候选查询失败：{errText(catalogError)}</p> : null}
-                  {catalog && !catalog.ready ? (
-                    <p className="f-set__hint">
-                      模型目录还没就绪（首次启动尚未拉取成功）。可以手填 Model ID，不影响使用。
-                    </p>
-                  ) : null}
-                  {catalog && catalog.ready && hits.length === 0 ? (
-                    <p className="f-set__hint">目录里没有匹配「{draft.model}」的条目——可以直接手填。</p>
-                  ) : null}
-                  {hits.map((e) => (
-                    <button
-                      key={`${e.provider}-${e.id}`}
-                      type="button"
-                      role="option"
-                      aria-selected={false}
-                      className="f-set__catalog-item"
-                      onClick={() => apply(e)}
-                    >
-                      <span className="f-set__catalog-id">{e.id}</span>
-                      <span className="f-set__catalog-meta">
-                        {e.provider_name || e.provider}
-                        {e.context ? ` · ${Math.round(e.context / 1000)}k` : ''}
-                        {e.output ? ` · 最多 ${e.output}` : ''}
-                        {e.vision ? ' · 视觉' : ''}
-                        {e.reasoning ? ' · 思考' : ''}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-            </div>
+            <input
+              className="u-input"
+              id={`${idPrefix}-model`}
+              value={draft.model}
+              placeholder="deepseek-v4.1-flash"
+              onChange={(e) => setDraft((m) => ({ ...m, model: e.target.value }))}
+            />
           }
         />
       </Grid>
@@ -955,7 +949,7 @@ function ModelAbilityFields({
         <Field
           label="上下文窗口"
           id={`${idPrefix}-ctx`}
-          hint="tokens；0 = 未知（不参与自动压缩判据）。目录候选会带这个值"
+          hint="tokens；0 = 未知（不参与自动压缩判据）。「同步本机网关」会带上这个值"
           control={
             <NumDraftInput
               id={`${idPrefix}-ctx`}
@@ -1099,7 +1093,7 @@ function ModelAbilityFields({
  * 三条行为：
  * 1. 输入时只留数字（`digitsOnly`），同步把解析值写进草稿（空 = 0，
  *    0 在这两个字段里是合法语义：未知 / 不指定）；
- * 2. 草稿被**外部**改值（目录候选自动填充）时同步显示值——但只在未聚焦时，
+ * 2. 草稿被**外部**改值时同步显示值——但只在未聚焦时，
  *    否则用户正在敲的这一位会被覆盖（与 `ui.tsx::NumField` 同一口径）；
  * 3. 失焦时把文本归一成草稿值的标准写法（去前导零等）。
  */

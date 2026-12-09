@@ -77,7 +77,6 @@ export const queryKeys = {
    */
   schedulePreview: (kind: string, spec: string) => ['schedulePreview', kind, spec] as const,
   runs: (sessionId: string) => ['runs', sessionId] as const,
-  modelCatalog: (q: string) => ['modelCatalog', q] as const,
   pins: ['pins'] as const,
   workspaceNames: ['workspaceNames'] as const,
   queue: (sid: string) => ['queue', sid] as const,
@@ -345,23 +344,6 @@ export function useBackgroundTasks() {
     queryFn: ({ signal }) => api.runs({ sessionId: sessionId ?? undefined, limit: 50, signal }),
     staleTime: 10_000,
     refetchInterval: 15_000,
-    retry: 0,
-  })
-}
-
-/**
- * 模型目录候选。`q` 为空时**不发请求**（后端空查询返回空表，发请求没有意义）。
- *
- * 失败静默：目录是「自动填充的便利」，拉不到不该在模型表单上弹错误——
- * 用户手填 Model ID 本来就是完全合法的路径。
- */
-export function useModelCatalog(q: string) {
-  const term = q.trim()
-  return useQuery({
-    queryKey: queryKeys.modelCatalog(term),
-    queryFn: ({ signal }) => api.modelCatalog(term, 20, signal),
-    enabled: term.length >= 2,
-    staleTime: 60_000,
     retry: 0,
   })
 }

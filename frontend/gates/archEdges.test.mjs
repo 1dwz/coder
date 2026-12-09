@@ -215,7 +215,6 @@ const KNOWN_REVERSE_EDGES = new Map([
   ['state -> tool_catalog', '同上（schema 缓存）'],
   ['state -> runs', '同上'],
   ['state -> resident', '同上'],
-  ['state -> model_catalog', '同上'],
   ['state -> db', '同上'],
 ])
 

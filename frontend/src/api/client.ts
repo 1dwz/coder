@@ -6,7 +6,6 @@ import type {
   GoalResponse,
   Health,
   MessagesResponse,
-  ModelCatalogResponse,
   LocalDiscoveryResponse,
   RunRow,
   RunStatus,
@@ -777,20 +776,6 @@ export const api = {
       { method: 'POST', body: { enabled } },
     ),
 
-  /** 模型目录候选（设置弹窗填 Model ID 时自动填充）。**只读**，不触发上游请求。 */
-  modelCatalog: (q: string, limit = 20, signal?: AbortSignal) =>
-    request<ModelCatalogResponse>('/api/model-catalog', {
-      signal,
-      query: { q, limit },
-    }),
-
-  /** 手动刷新模型目录（不必等下一轮维护；失败保留现有缓存）。超时给足：它要真的去拉上游。 */
-  modelCatalogReload: () =>
-    request<{ ok: boolean; models: number; updated_at?: number | null }>(
-      '/api/model-catalog/reload',
-      { method: 'POST', timeoutMs: 120_000 },
-    ),
-
   /**
    * 从网关发现模型并**直接落库**（只补不覆盖）。
    *
@@ -799,7 +784,7 @@ export const api = {
    * 超时给 30s：服务端那次请求的硬上限是 8s，加上读改写库仍有富余。
    */
   discoverLocalModels: (opts: { baseUrl?: string; apiKey?: string } = {}) =>
-    request<LocalDiscoveryResponse>('/api/model-catalog/local', {
+    request<LocalDiscoveryResponse>('/api/models/discover-local', {
       method: 'POST',
       body: { base_url: opts.baseUrl ?? '', api_key: opts.apiKey ?? '' },
       timeoutMs: 30_000,

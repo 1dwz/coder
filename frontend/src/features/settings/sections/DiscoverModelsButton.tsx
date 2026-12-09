@@ -1,6 +1,6 @@
 /**
- * 「发现本地模型」按钮：读本机网关的 `/v1/models`，只把**有真实元数据**的条目
- * 只补不覆盖地并进模型列表。
+ * 「同步本机网关」按钮：读本机网关的 `/v1/models`，只把**有真实元数据**的条目
+ * 只补不覆盖地并进模型列表，并打上 `local_gateway` 来源标记（列表里显示为「自动发现」）。
  *
  * # 为什么单独一个文件
  *
@@ -45,12 +45,12 @@ export function DiscoverModelsButton(props: {
       const tail = skipped > 0 ? `（跳过 ${skipped} 个占位项）` : ''
       props.onSaved(
         r.added > 0
-          ? `已从 ${r.endpoint} 发现 ${r.usable} 个模型，新增 ${r.added} 个${tail}`
-          : `发现 ${r.usable} 个模型，均已在列表中${tail}`,
+          ? `已从 ${r.endpoint} 同步 ${r.usable} 个模型，新增 ${r.added} 个（标记为本机网关）${tail}`
+          : `本机网关的 ${r.usable} 个模型都已在列表中${tail}`,
       )
     } catch (e) {
       // 不吞错：`errText` 给出「端点 + 状态码」，用户据此判断是网关没起来还是 key 不对。
-      notifyError(e, `发现本地模型失败：${errText(e)}`)
+      notifyError(e, `同步本机网关失败：${errText(e)}`)
     } finally {
       setLocalBusy(false)
       props.onBusy(false)
@@ -58,8 +58,8 @@ export function DiscoverModelsButton(props: {
   }
 
   return (
-    <Button size="sm" disabled={busy} onClick={run}>
-      发现本地模型
+    <Button size="sm" disabled={busy} onClick={run} title="读取本机网关的 /models，只补不覆盖；导入的条目标记为「自动发现」">
+      同步本机网关
     </Button>
   )
 }

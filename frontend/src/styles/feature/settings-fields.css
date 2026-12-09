@@ -581,50 +581,66 @@
   padding-left: 1.2em;
 }
 
-/* 模型目录候选 */
-.f-set__catalog {
-  display: grid;
-  gap: 2px;
+/*
+ * 模型筛选：本机网关一次同步可能导入几十条，先给一个筛选框再铺列表。
+ * 它只过滤视图，不改变 `llm_models`（所有保存仍基于全量列表）。
+ */
+.f-set__model-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
   min-width: 0;
 }
 
-.f-set__catalog-list {
-  display: grid;
-  gap: 1px;
-  max-height: 200px;
-  overflow: auto;
-  border: 1px solid var(--line2);
-  border-radius: var(--radius-sm);
-  padding: 2px;
+.f-set__model-filter {
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 360px;
 }
 
-.f-set__catalog-item {
+/*
+ * 端点分组：组头只说一次「地址 + 协议 + 来源计数」，组内模型不再各自重复。
+ *
+ * 这是「自动采集没有区分」的结构性修法：旧形态把同一网关的 50 个模型逐个展开成
+ * 卡片，每张都写着同样的主机与协议，看起来像 50 份独立配置；分组后「它们同属
+ * 一个上游」是版面上直接可读的事实，来源（自动发现 / 手动）则由组头徽标区分。
+ */
+.f-set__endpoint-group {
+  display: grid;
+  gap: var(--sp-1);
+  min-width: 0;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line);
+}
+
+.f-set__endpoint-group:first-of-type {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.f-set__endpoint-head {
   display: flex;
   align-items: baseline;
   gap: 6px;
   flex-wrap: wrap;
-  text-align: left;
-  padding: 2px 4px;
-  border-radius: var(--radius-sm);
   min-width: 0;
 }
 
-.f-set__catalog-item:hover {
-  background: var(--panel-2);
-}
-
-.f-set__catalog-id {
+.f-set__endpoint-host {
   font-family: var(--font-mono);
-  font-size: var(--fs-11);
+  font-size: var(--fs-115);
   color: var(--text);
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.f-set__catalog-meta {
+.f-set__endpoint-url {
   color: var(--text-faint);
+  font-family: var(--font-mono);
   font-size: var(--fs-11);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
 }
 
 /* 插件变量 */

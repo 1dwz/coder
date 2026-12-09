@@ -63,7 +63,6 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
 | 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/`（含 `rules/builtin/base/`） | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把基础规则 / 身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。**基础规则住 `rules/builtin/base/`**（`BASE_SYSTEM_RULES`，进 `base` 段、先于角色，任何角色都在场）；身份优先级：会话角色（`Agents/*.md`）> 内置 Coder（id `coder`）；`.coder/append_system.md` 追加在末尾（工作区身份文件 `.coder/system.md` / `.pi/system.md` 已删除）。身份正文（`Default.md`）只装人格与工程准则 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
-| 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
 | 跨层契约（底层） | `contracts.rs`、`event.rs`、`http_respond.rs` | 只被依赖、不依赖业务：`contracts.rs` 是工具定义与执行结果的形状（`ToolDef` / `ExecuteResponse` / `ImagePart`，2026-12 从已删除的 `crates/common` 并入），`event.rs` 是 run 事件契约的唯一来源，`http_respond.rs` 收口响应形状与抽取器错误 | 不得长出任何业务依赖（`archEdges` 的契约层判据守这条：`contracts -> db` 会直接报红） |
 
@@ -255,8 +254,8 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 ### 6.1 启动顺序（`boot::run` → `bootstrap`）
 
 `bootstrap()` 依次：打开 DB → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP
-client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` → 读盘载入模型目录缓存
-（不联网）→ **登记后台任务终态回调**（`background_inject::deliver`，见 §6.4）→
+client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` →
+**登记后台任务终态回调**（`background_inject::deliver`，见 §6.4）→
 拉起三个常驻任务（维护 / MCP watch / 插件 watch）。
 
 回到 `main` 后：`recover_runs`（续跑重启前未完成的任务）→ `goal::stop::resume_active_goals`
@@ -280,7 +279,7 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 
 | 任务 | 职责 | 间隔 |
 | --- | --- | --- |
-| maintenance | 回收过期落盘文件（命令输出、粘贴）、孤儿活跃 entry、DB 空间与 WAL；按 `REFRESH_SECS` / `RETRY_SECS` 判据刷新 models.dev 模型目录缓存 | 分钟级 |
+| maintenance | 回收过期落盘文件（命令输出、粘贴）、孤儿活跃 entry、DB 空间与 WAL | 分钟级 |
 | mcp_watch | `mcp.json` 指纹热重载（差量对账） | 秒级 |
 | plugin_watch | `plugins.json` 指纹热重载 | 秒级 |
 | lan_supervisor | 读 `lan_enabled` 并就地切换监听器 | 秒级 |
@@ -351,8 +350,7 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 
 **数据目录**（默认 `%APPDATA%\coder`，`CODER_DATA_DIR` 覆盖）：
 `data.db`（SQLite，含 `-wal`/`-shm`）、
-`mcp.json`、`plugins.json`、`skills/`（全局层）、
-`model_catalog.json`（models.dev 模型目录缓存，整体覆盖写）。
+`mcp.json`、`plugins.json`、`skills/`（全局层）。
 
 **项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`rules/`、
 `memory/`、`commands/`、`skills/`。项目级 system 定制只剩 `.coder/append_system.md`

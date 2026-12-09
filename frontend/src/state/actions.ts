@@ -92,14 +92,8 @@ export function useSettingsActions() {
       await qc.invalidateQueries({ queryKey: ['settings'] })
       return r
     },
-    /** 模型目录刷新（设置弹窗「模型」分区的「刷新候选」）。失败保留现有缓存。 */
-    async modelCatalogReload() {
-      const r = await api.modelCatalogReload()
-      await qc.invalidateQueries({ queryKey: ['modelCatalog'] })
-      return r
-    },
     /**
-     * 从网关发现模型并落库（设置弹窗「模型」分区的「发现本地模型」）。
+     * 从网关发现模型并落库（设置弹窗「模型」分区的「同步本机网关」）。
      *
      * **必须刷 `settings`**：这个动作改的是 `llm_models`（整份列表），不刷就得到
      * 「提示说加了 50 个，列表里一个都没有」——服务端已经写好了，界面还停在旧快照。

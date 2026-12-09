@@ -83,6 +83,10 @@ fn 解析真实形状只留有数据的条目() {
     assert_eq!(m.context_window, 1_000_000);
     assert_eq!(m.max_tokens, 384_000);
     assert!(m.vision, "input_modalities 含 image ⇒ vision");
+    assert_eq!(
+        m.source, SOURCE_LOCAL_GATEWAY,
+        "发现导入的条目必须带来源标记，界面据此与手填条目区分"
+    );
     // 跳过的两条必须给出可读原因，而不是静默丢弃。
     assert_eq!(d.skipped.len(), 2);
     assert!(
@@ -165,12 +169,17 @@ fn 合并只补不覆盖且按上游id判重() {
         "用户手改过的字段不得被自动发现覆盖"
     );
     assert_eq!(existing[0].api_key, "手改的 key");
+    assert_eq!(
+        existing[0].source, "",
+        "已被手填的同名条目不得被打上「自动发现」标记——来源是写入方的事实，不能猜"
+    );
 
-    // 换一个没见过的模型 → 必须加进去。
+    // 换一个没见过的模型 → 必须加进去，且带来源标记。
     let mut fresh = Vec::new();
     let added = merge_into(&mut fresh, &d.models);
     assert_eq!(added, 1);
     assert_eq!(fresh[0].model, "deepseek-v4.1-flash");
+    assert_eq!(fresh[0].source, SOURCE_LOCAL_GATEWAY);
 }
 
 /// 同名模型来自**不同网关**时不判重：它们的上下文与计费不同，是两个可独立选择的条目。
@@ -199,4 +208,62 @@ fn 缺名字时用id兜底() {
         "top_provider":{"max_completion_tokens":100}}]}"#;
     let d = parse_discovery(body.as_bytes(), "http://gw/v1", "").unwrap();
     assert_eq!(d.models[0].name, "m-1");
+}
+
+/// 旧版自动导入的条目（无 source、地址与 key 都是本机网关）一次性回填来源标记。
+///
+/// 守的失败模式：升级后界面把 50 条自动采集的模型全说成「手动添加」——正是用户
+/// 抱怨「自动采集没有区分」的形态。判据收紧到三条同时成立，其它网关/其它 key 不碰；
+/// 跑过一次写 marker，之后手工新增的同地址条目不会被顺手改标。
+#[test]
+fn 旧自动导入条目一次性补来源标记() {
+    let (db, dir) = crate::test_support::db("discovery-backfill");
+    let auto = ModelCfg {
+        name: "auto".into(),
+        base_url: LOCAL_GATEWAY.into(),
+        api_key: LOCAL_GATEWAY_KEY.into(),
+        model: "m1".into(),
+        ..ModelCfg::default()
+    };
+    let other = ModelCfg {
+        name: "other".into(),
+        base_url: "https://example.com/v1".into(),
+        api_key: "k".into(),
+        model: "m2".into(),
+        ..ModelCfg::default()
+    };
+    crate::settings::save_models(&db, &[auto, other], "auto").unwrap();
+
+    assert_eq!(
+        backfill_source_marker(&db).unwrap(),
+        1,
+        "只命中本机网关地址 + 内置 key 的无标记条目"
+    );
+    let models = crate::settings::load_models(&db);
+    assert_eq!(models[0].source, SOURCE_LOCAL_GATEWAY);
+    assert_eq!(models[1].source, "", "其它网关的条目不得被改标");
+    assert_eq!(
+        backfill_source_marker(&db).unwrap(),
+        0,
+        "marker 落库后不得重复回填"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 坏 JSON 必须报错且**不改动**原值（回填是数据迁移，不能把坏值覆盖成空表）。
+#[test]
+fn 来源回填遇坏JSON不改动原值() {
+    let (db, dir) = crate::test_support::db("discovery-backfill-bad");
+    db.set_setting("llm_models", "{not json").unwrap();
+    let err = backfill_source_marker(&db).expect_err("坏 JSON 必须报错");
+    assert!(
+        format!("{err:#}").contains("JSON"),
+        "错误要点名 JSON: {err:#}"
+    );
+    assert_eq!(
+        db.get_setting("llm_models").unwrap().as_deref(),
+        Some("{not json"),
+        "坏值必须原样保留"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
