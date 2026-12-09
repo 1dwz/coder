@@ -422,7 +422,8 @@ impl Db {
     /// `Db::open` 会创建一个空库，其创建时间就等于那一刻（实测 9/15 09:35:16 即当日启动时刻，
     /// **不是**事故发生时刻）。若 `data.db` / `-wal` / `-shm` 三者创建时间**完全相同**，
     /// 说明整个三元组是一起新建的（当时它们都不存在）；普通重启只会更新 mtime、
-    /// 保留 `-wal` 原有的创建时间。判读方法细节见 `.coder/memory/数据库丢失取证.md`。
+    /// 保留 `-wal` 原有的创建时间。判读方法细节见 `.coder/memory/数据与回收.md`
+    /// 的「数据丢失取证与已知风险」一节。
     pub fn file_stats(&self) -> DbFileStats {
         let Some(main) = self.path() else {
             tracing::warn!(

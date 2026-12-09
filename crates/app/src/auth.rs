@@ -138,7 +138,7 @@ fn unauthorized() -> Response {
 /// `POST /api/auth`：校验口令并下发会话 Cookie。
 ///
 /// 为什么用 Cookie 而不是让前端自己带 header：任务事件流走 `EventSource`
-/// （见 `frontend/src/api.js`），浏览器不给它加自定义头，只有 Cookie 会自动带上。
+/// （见 `frontend/src/api/sse.ts`），浏览器不给它加自定义头，只有 Cookie 会自动带上。
 #[derive(serde::Deserialize)]
 pub struct LoginReq {
     #[serde(default)]

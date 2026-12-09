@@ -91,7 +91,7 @@ pub(super) async fn render_system(
     let memory = crate::rules::render_memory(&memory_items);
     let memory_root = crate::memory::root_dir(&memory_items);
     let capabilities = capabilities_text(cwd, state, session, role_src).await;
-    // 角色正文可能是用户写的模板片段（`.coder/system.md` 的 `{{ env }}`）；
+    // 角色正文是用户写的角色文件，可能带模板片段（角色文件里的 `{{ env }}`）；
     // 内置 Default 是常量、不含模板语法，
     // 走同一个入口不会改变结果。
     let mut scope =

@@ -27,6 +27,10 @@
 //     含 `*` 的形态按 glob 问「crates 下有没有文件匹配」。**这是 D1–D3 那类缺陷的守卫**：
 //     ③⑤⑥ 三种扫描面都不含 `crates/**`，于是模块文档里写着一个已删除的目录，
 //     读者照做而零反馈。刻意不设白名单（理由与反向对照写在用例上方）。
+//   · Rust 注释里的**跨载体引用**（§⑥‴）：同一批注释里的 `.coder/memory/x.md`、
+//     `.coder/rules/x.md`、`docs/x.md`、`frontend/src/x.tsx` 也必须落地。⑥″ 只认 `crates/`
+//     前缀，于是「判读方法见 `.coder/memory/某记忆.md`」这类引用在记忆改名后断得干干净净，
+//     而代码、测试、门禁全绿（2026-12 实测 20 处，全是旧记忆名与已重构的前端文件）。
 //
 // 取向：**宁可漏报，不可误报**（误报会让人直接把这条门禁关掉，等于没有）。
 // 因此对所有可疑形态（通配 `*`、花括号展开、省略号、占位符 `<..>`）一律跳过。
@@ -797,6 +801,66 @@ register('⑥″ Rust 注释里以 crates/ 开头的路径真实存在（含通�
       '这类注释读者会照着做，而照做的结果既不会被编译也不会被注入、且没有任何反馈。\n' +
       '修法二选一：① 改成现行落点（查现位置用 `search_code`，不要猜）；\n' +
       '           ② 若它本就指「这里曾经有过东西」，把句子写成明确的历史声明（含「曾经/已删除」等词）。\n  ' +
+      bad.join('\n  '),
+  )
+})
+
+/**
+ * ⑥‴：Rust 注释里的**跨载体引用**（`.coder/` / `docs/` / `frontend/` 前缀）必须落地。
+ *
+ * 为什么需要（2026-12 实测 20 处）：⑥″ 只认 `crates/` 前缀。于是模块文档里最常见的
+ * 那种写法——「判读方法见 `.coder/memory/某记忆.md`」「分发形态见 `frontend/src/x.tsx`」
+ * ——完全在射程之外。记忆合并 / 改名（`数据库丢失取证.md` → `数据与回收.md`、
+ * `文件读取与编码探测.md` → `读工具与编码探测.md`）与前端重构（`api.js` → `api/sse.ts`、
+ * `toolCards.jsx` → `features/thread/toolview/ToolCard.tsx`）之后，这些引用全部指向
+ * 不存在的文件，而**编译、测试、门禁全绿**：注释不参与编译，读者按它去找只会扑空。
+ *
+ * 判据与 ⑥″ 完全同一套顺序（整行注释 → 历史窗口 → 占位符 → 存在性），只多两处：
+ *   · `RUNTIME_PATHS` 豁免：`.coder/mcp.json` / `.coder/tmp/…` 这类「用户建了才有」的位置
+ *     「现在不存在」是正常状态，把它们判红等于逼人往白名单里塞运行期路径；
+ *   · `frontend/` 前缀按仓库根判一次（`pathExists` 会再试 `frontend/` 前缀，对已有形态无害）。
+ *
+ * 刻意仍然只看**整行注释**：字符串字面量里出现 `.coder/…` 多半是测试在造临时工作区，
+ * 把它算进来会让「用例自己 mkdir 一个路径」被判成断链。
+ *
+ * 反向对照（2026-12 实测）：把 `crates/app/src/db/mod.rs` 注释里的
+ * `.coder/memory/数据与回收.md` 改回旧名 `.coder/memory/database-schema.md` → 红并点名该行；
+ * 还原即绿。历史声明分支也验过：`identity.rs` 里「`.coder/system.md` 已删除、不再读取」
+ * 不报（那是本仓有意保留旧名的形态）。
+ */
+const DOC_OTHER_PATH = /`((?:\.coder|docs|frontend)\/[^`\s)\]]+)`/g
+
+register('⑥‴ Rust 注释里的 .coder/ docs/ frontend/ 路径真实存在', () => {
+  assert.ok(CRATE_RS_FILES.length > 200, `只扫到 ${CRATE_RS_FILES.length} 个 .rs——扫描面可能不对`)
+  assert.ok(RUNTIME_PATHS.length > 5, `运行期路径白名单只剩 ${RUNTIME_PATHS.length} 条——判据可能被改空`)
+
+  const bad = []
+  let checked = 0
+  for (const f of CRATE_RS_FILES) {
+    const lines = readFileSync(path.join(ROOT, f), 'utf8').split(/\r?\n/)
+    lines.forEach((line, idx) => {
+      if (!line.trimStart().startsWith('//')) return // 整行注释才算文档
+      if (inHistoricalContext(lines, idx)) return // 「曾经/已删除」式的历史声明放行
+      for (const m of line.matchAll(DOC_OTHER_PATH)) {
+        const p = m[1].split('::')[0].replace(/[.,;:]+$/, '')
+        if (!p) continue
+        if (isPlaceholder(p)) continue // `<名>` / `*` / `…` 是占位与模式，不是具体路径
+        if (RUNTIME_PATHS.some((s) => p.startsWith(s))) continue
+        checked += 1
+        if (!pathExists(p)) bad.push(`${f}:${idx + 1}  →  ${p}（不存在）`)
+      }
+    })
+  }
+  // 扫描面自检：本仓注释里这类引用有上百处，掉到个位数说明判据已失联（例如前缀改了名）。
+  assert.ok(checked >= 40, `只核对到 ${checked} 条跨载体引用（<40）——判据的扫描面可能已失联`)
+  assert.deepEqual(
+    bad,
+    [],
+    'Rust 注释里写的 .coder/ docs/ frontend/ 路径不存在（记忆改名 / 文件已重构）。\n' +
+      '这类注释读者会照着去读，而注释不参与编译：全绿的构建不代表引用是对的。\n' +
+      '修法三选一：① 改成现路径（查现名字用 `search_code`，不要猜）；\n' +
+      '           ② 若它本就指「这里曾经有过东西」，把句子写成明确的历史声明（含「已删除/曾」等词）；\n' +
+      '           ③ 若它是运行期位置（用户建了才有），把该前缀加进 RUNTIME_PATHS。\n  ' +
       bad.join('\n  '),
   )
 })

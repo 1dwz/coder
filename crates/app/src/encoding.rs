@@ -111,7 +111,7 @@ const DETECT_BYTES: usize = 4096;
 ///    截断而 `had_errors`，反而把正确的回退挡掉（要先对样本本身跑 `repair_tail` 才可用）。
 /// 真要修得专门设回退判据 + 多语种对照样本，会动到 latin-1 / Big5 / Shift_JIS 的判定，
 /// 属独立的检测精度改动，本次只保证两条路径同源。结论见
-/// `.coder/memory/文件读取与编码探测.md`。
+/// `.coder/memory/读工具与编码探测.md`。
 fn guess_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     let head = &bytes[..bytes.len().min(DETECT_BYTES)];
     let mut det = chardetng::EncodingDetector::new();

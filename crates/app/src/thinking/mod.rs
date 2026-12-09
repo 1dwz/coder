@@ -336,7 +336,7 @@ pub fn resolve_format(spec: &str, base_url: &str, model: &str) -> Format {
 /// 消息会让整份请求 400：
 /// 「The `reasoning_content` in the thinking mode must be passed back to the API.」
 /// 这个 400 与「思考参数不被支持」毫无关系，去掉思考参数救不了它
-/// （2026-11-06 实测，见 `.coder/memory/llm-响应兼容与重试.md`）。
+/// （2026-11-06 实测，见 `.coder/memory/llm-响应与重试.md`）。
 ///
 /// 判据：**按上游宿主与模型名认 DeepSeek**（与 manifold `chatReplaysReasoning` 同口径），
 /// 或者用户显式把 `thinking_format` 设成 `deepseek`——那等于声明「这个自定义网关是

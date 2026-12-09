@@ -316,7 +316,7 @@ pub(in crate::llm) fn build_request(
 ///
 /// 为什么是**具名**而不是 `"required"`：`required` 让模型自己挑一个工具，辅助调用
 /// 只有一个工具时它与具名等价，但具名对异构网关更好支持（本机网关两者实测都接受，
-/// 见 `.coder/memory/llm-响应兼容与重试.md` 的读数），且语义上是「必须交这份产物」
+/// 见 `.coder/memory/llm-响应与重试.md` 的读数），且语义上是「必须交这份产物」
 /// 而不是「必须做点什么」。
 pub(in crate::llm) fn forced_tool_choice(name: &str) -> serde_json::Value {
     serde_json::json!({ "type": "function", "function": { "name": name } })

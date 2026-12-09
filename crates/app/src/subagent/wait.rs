@@ -18,7 +18,7 @@ use super::*;
 /// 有界等待一个队友最新一轮的结论。
 ///
 /// **超时不是失败**：它返回 `running: true` 与进展读数，控制权交回模型——与 `wait_task`
-/// 同一语义（见 `.coder/memory/后台任务计时契约.md`）。把它写成 `ok:false` 会诱导模型
+/// 同一语义（见 `.coder/memory/子代理分发.md`）。把它写成 `ok:false` 会诱导模型
 /// 反复重试同一个等待，而真实的处置是「先做别的」。
 pub async fn wait(state: &SharedState, parent_session: &str, args: &Value) -> Value {
     let target = args

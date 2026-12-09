@@ -250,12 +250,14 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             // 主库创建时间（Unix 毫秒）。**必须配合本次开机时刻解读**：开机后首次启动
             // coder 且 `data.db` 不存在时，创建时间就等于那一刻（= 正常启动信号，
             // 不是「事故指纹」）。若与 `-wal`/`-shm` 创建时间完全相同 → 三者是一起新建的。
-            // 判读方法见 `.coder/memory/数据库丢失取证.md`。
+            // 判读方法见 `.coder/memory/数据与回收.md` 的「数据丢失取证与已知风险」一节。
             "main_created_ms": forensic.main_created_ms,
             "wal_exists": forensic.wal_exists,
-            // 最近一次「schema 版本不符 → 归档并重建」留下的副本时间戳（null = 从未重建）。
-            // 重建是成功路径，只有这一条读数能让「会话怎么全没了」在界面上直接可查；
-            // 旧数据在 `<数据目录>/data.db.rebuild-<该时间戳>` 里。见 `docs/CONFIGURATION.md` §8.1。
+            // 最近一次「升级前落下的库副本」时间戳（null = 从未留过副本）。
+            // 现值口径是**逐级迁移前**的快照 `data.db.premigrate-<该时间戳>`；旧口径留下的
+            // `data.db.rebuild-<该时间戳>` 一并认（历史文件，仍可能是回滚点）。
+            // 迁移是**成功路径**，日志里只有一行 info，只有这一条读数能让「库刚被迁移过、
+            // 回滚点在哪」在界面上直接可查。见 `docs/CONFIGURATION.md` §8.1。
             "last_snapshot_stamp": forensic.last_snapshot_stamp,
             // 当前库结构版本（null = 读不出来，不得压成 0）。
             "schema_version": forensic.schema_version,

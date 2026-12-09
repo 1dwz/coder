@@ -525,7 +525,7 @@ pub(super) async fn save_paste(
         // **必须原子写**：`std::fs::write` 在进程被杀 / 磁盘满时留下**半截文件**，
         // 而那份内容正是用户指望按路径读回来的粘贴原文（最多 5 MiB）。
         // 这是「原子写漏一处等于没有」的最后一个漏网者——其余落盘点都走
-        // `crate::text::write_atomic*`（见 `.coder/memory/清理与级联的三处静默陷阱.md` §3）。
+        // `crate::text::write_atomic*`（见 `.coder/memory/数据与回收.md` 的「凡写工作区文件都必须走 `write_atomic`」）。
         crate::text::write_atomic_bytes(&write_to, &bytes)
             .map_err(|e| std::io::Error::other(e.to_string()))
     })

@@ -586,7 +586,7 @@ fn fill_busy_teammate(state: &SharedState, child: &Session, role: &str, err: &mu
     else {
         return;
     };
-    // DB 读不得把 `Err` 与 `Ok(None)` 塌成同一种结果（`frontend/gates/dbWriteDiscipline`）：
+    // DB 读不得把 `Err` 与 `Ok(None)` 塌成同一种结果（`frontend/gates/dbWriteDiscipline.test.mjs`）：
     // 读不到就如实缺 `status`，但日志里必须留下痕迹。
     let status = match state.db.get_run(&run_id) {
         Ok(r) => r.map(|r| r.status),

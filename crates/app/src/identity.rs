@@ -1,7 +1,7 @@
 //! 主 agent 的身份正文：会话绑定的角色（`<数据目录>/Agents/<id>.md`），或内置 Default。
 //!
 //! 两者都**只替换 system 模板里的 `role` 变量**，其余变量照常注入。
-//! 工作区身份文件 `.coder/system.md` / `.pi/system.md` **不读**；换身份只写角色文件。
+//! 工作区身份文件 `.coder/system.md` / `.pi/system.md` **已删除、不再读取**；换身份只写角色文件。
 //!
 //! # 优先级
 //!

@@ -429,7 +429,7 @@ fn spill(content: &str) -> Option<String> {
     // **原子写**：这个文件会被写进工具结果、供模型按路径回看完整输出。裸写在中途被杀
     // （看门狗重启、取消）时留下半截文件，而它**看起来**是「这条命令的全部输出」——
     // 模型会据此判断「后面没有报错」。与 `edit_file` 结果文件同一纪律
-    // （见 `.coder/memory/清理与级联的三处静默陷阱.md` §3）。
+    // （见 `.coder/memory/数据与回收.md` 的「凡写工作区文件都必须走 `write_atomic`」）。
     crate::text::write_atomic(&path, content).ok()?;
     Some(path.to_string_lossy().into_owned())
 }
