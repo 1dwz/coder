@@ -30,6 +30,26 @@ async fn get_status(state: &crate::state::SharedState, uri: &str) -> axum::http:
     app.oneshot(req).await.unwrap().status()
 }
 
+/// 同 [`get_status`]，但把响应体也带回来。
+///
+/// 本文件有两条判据要看**文案**而不只是状态码：同一条事实被两个端点报成两句话
+/// （「工作区不可访问」 vs 「服务端内部错误」）恰好是要区分的那个东西，
+/// 只看状态码时这种退化仍然「绿」得起来。
+async fn get_json(
+    state: &crate::state::SharedState,
+    uri: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let app = super::super::router().with_state(state.clone());
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    (status, crate::test_support::json_body(resp).await)
+}
+
 /// 未知会话的队列端点必须 404（不是 200 空队列）。
 ///
 /// 反向对照：删掉 `list_queue` 里的 `assert_session_exists` → 本用例红（变 200）。
@@ -75,19 +95,27 @@ async fn 未知会话的active_run端点回404() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 工作区不可访问时，文件列表必须**报错**，不能回 200 空列表。
+/// 工作区不可访问时，**两个端点必须给出同一个答案**：不可预览 / 列不出来都是「工作区没了」，
+/// 不是服务端缺陷。
 ///
-/// 守的失败模式（2026-12 审查 P3）：`collect_files` 开头是
+/// 守的失败模式（2026-12 审查）：`collect_files` 开头曾经是
 /// `let Ok(rd) = std::fs::read_dir(dir) else { return; }`——读目录失败整层静默返回，
 /// `list_files` 只把 `JoinError`（阻塞任务 panic/取消）当失败。于是会话的 cwd 被删 /
-/// 改名 / 是已断开的 UNC 路径时，前端显示「这个工作区没有文件」，而同一会话的
-/// `GET /api/file` 对同一个 cwd 回 400「工作区不可访问」——**同一条事实两个答案，
-/// 错的那一边还是静默的**。
+/// 改名 / 是已断开的 UNC 路径时：
+/// - `/api/files` 回 **200 空列表**——前端显示「这个工作区没有文件」，而那份文件清单
+///   是 @ 引用唯一的来源，用户以为真的没有文件；
+/// 修掉「静默」之后又留下第二个毛病：同一个事实两个答案——`/api/file` 回
+/// **400「工作区不可访问」**，`/api/files` 回 **500「服务端内部错误（错误编号 …）」**。
+/// 500 在本仓的含义是「重启我」，而重启治不好一个被用户删掉的目录；代价还是双向的：
+/// 用户被引导去查服务端，服务端日志被一行不是故障的 ERROR 刷满（实浏：一份 8MB 的
+/// `coder.log` 里 5 条 ERROR 有 4 条是它）。
 ///
-/// 反向对照：删掉 `list_files` 里 `if files.is_empty() { return server_err(...) }`
-/// 那一段 → 本用例从 500 变 200，红。
+/// 反向对照①：把 `list_files` 里 `if files.is_empty() { return workspace_unreachable(..) }`
+/// 整段删掉 → 状态码从 400 变 200，本用例红。
+/// 反向对照②：把它改回 `server_err(..)`（即回到「同一事实两个答案」）→ 状态码变 500、
+/// 文案变「服务端内部错误」，本用例两条断言同时红。
 #[tokio::test]
-async fn 工作区不可访问时文件列表不得回空列表() {
+async fn 工作区不可访问时两个端点给出同一个答案() {
     let (state, dir) = crate::test_support::state("files-unreadable-cwd");
     // 造一个「存在过、后来没了」的工作区：不能直接删 `dir`（它是本状态的数据目录）。
     let gone = dir.join("gone-workspace");
@@ -98,7 +126,7 @@ async fn 工作区不可访问时文件列表不得回空列表() {
         .expect("建会话");
     std::fs::remove_dir_all(&gone).expect("删掉工作区（模拟被删 / 改名 / UNC 断开）");
 
-    let status = get_status(&state, &format!("/api/files?session_id={}&q=", s.id)).await;
+    let (status, body) = get_json(&state, &format!("/api/files?session_id={}&q=", s.id)).await;
     assert_ne!(
         status,
         axum::http::StatusCode::OK,
@@ -106,8 +134,33 @@ async fn 工作区不可访问时文件列表不得回空列表() {
     );
     assert_eq!(
         status,
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        "这是服务端读盘失败，不是客户端请求不合法"
+        axum::http::StatusCode::BAD_REQUEST,
+        "与 /api/file 同口径：工作区没了是环境条件，不是服务端故障（500 = 「重启我」）"
+    );
+    let msg = body["error"].as_str().unwrap_or_default().to_string();
+    assert!(
+        msg.contains("工作区不可访问"),
+        "文案必须点名真实原因，实际: {msg}"
+    );
+    assert!(
+        msg.contains("gone-workspace"),
+        "文案必须带上出事的路径（用户手上常有多个工作区），实际: {msg}"
+    );
+    assert!(
+        !msg.contains("服务端"),
+        "不得把环境条件说成服务端缺陷，实际: {msg}"
+    );
+
+    // 同一个 cwd 的另一条路径（预览）必须给出**同一句话**。
+    let (pstatus, pbody) =
+        get_json(&state, &format!("/api/file?session_id={}&path=x.txt", s.id)).await;
+    assert_eq!(pstatus, status, "两个端点对同一个事实必须同状态码");
+    assert!(
+        pbody["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("工作区不可访问"),
+        "/api/file 的文案必须与 /api/files 同口径"
     );
 
     // 能读的工作区仍要正常返回（收紧不得误杀）。

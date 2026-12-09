@@ -49,6 +49,27 @@ pub(in crate::routes) fn paste_file_name(ts: u128, seq: u64) -> String {
     format!("paste{ts}-{seq:04}.txt")
 }
 
+/// 「工作区不可访问」的**唯一**出口（`/api/file` 与 `/api/files` 共用）。
+///
+/// 判据是「用户 / 环境把会话的工作目录弄没了」——被删、改名、UNC 断开、盘符未挂载。
+/// **这不是服务端缺陷**：重启进程修不好它，而 500 的语义恰恰是「重启我」。
+///
+/// 为什么必须共用一个出口：同一条事实两个答案本身就是缺陷。此前 `/api/file` 回
+/// 400「工作区不可访问」、`/api/files` 回 500「服务端内部错误」——同一秒里的两个
+/// 端点对同一个 cwd 各说各话，而 500 那一侧还会写一条 ERROR 日志。
+/// 实测代价（2026-12）：一份 8MB 的 `coder.log` 里 5 条 ERROR 有 4 条是「工作区被删」，
+/// 真正需要被看见的服务端故障被同一句话淹没。
+///
+/// 文案必须**带上路径**：用户手上通常有好几个会话 / 工作区，只说「不可访问」还要自己猜。
+pub(in crate::routes) fn workspace_unreachable(
+    cwd: &str,
+    reason: &dyn std::fmt::Display,
+) -> Response {
+    // 留痕但**不是** ERROR：这是环境条件，重启进程不会改变它。
+    tracing::warn!(cwd = %cwd, "工作区不可访问: {reason}");
+    bad_request(format!("工作区不可访问: {cwd}（{reason}）"))
+}
+
 /// @ 引用文件候选：递归列出会话工作目录下的文件（相对路径，/ 分隔，忽略大小写子串匹配 q）。
 pub(super) async fn list_files(
     State(state): State<SharedState>,
@@ -93,7 +114,7 @@ pub(super) async fn list_files(
         // 没有文件」，而同一会话的 `/api/file` 对同一个 cwd 回 400「工作区不可访问」——
         // 同一条事实两个答案，且错的那一边是**静默**的（2026-12 审查 P3）。
         if files.is_empty() {
-            return server_err(anyhow::anyhow!("扫描工作区文件失败: {e}"));
+            return workspace_unreachable(&session.cwd, &e);
         }
         // 部分目录读不出来但拿到了结果：降级可以，但必须留痕（不能长得跟全部成功一样）。
         tracing::warn!(
@@ -212,7 +233,7 @@ pub(super) async fn preview_file(
     }
     let root = match std::fs::canonicalize(&session.cwd) {
         Ok(p) => p,
-        Err(e) => return bad_request(format!("工作区不可访问: {e}")),
+        Err(e) => return workspace_unreachable(&session.cwd, &e),
     };
     // 数据目录可能还不存在（全新安装、`CODER_DATA_DIR` 指了别的盘）——不存在就等于没有
     // 这一档，而不是把预览整个拒掉。
