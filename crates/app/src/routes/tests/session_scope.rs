@@ -228,3 +228,58 @@ async fn 预览目录要说这是目录而不是权限拒绝() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **行号超出文件末尾时必须说清**，不能回 `ok:true` + 空 `lines`。
+///
+/// 守的是静默空（2026-12 实测）：对一份 91 行的文件请求 `line=99999`，回的是
+/// `200 {ok:true, lines:[], total_lines:91}`——前端只看到一片空白，既不知道文件有多少行，
+/// 也看不出是自己点错了。带 `line` 的入口全是 `path:line` 跳转，行号过时（文件被截短）
+/// 恰恰是最常见的情形。
+///
+/// 反向对照：删掉 `preview_file` 里判 `read.total_lines` 的那一段 → 回 200 + `lines:[]`，
+/// 本用例红。`line=0` 不在此列：它被 `max(1)` 归一成 1，是合法的「看文件头」。
+#[tokio::test]
+async fn 行号超出文件末尾必须明说() {
+    let (state, dir) = crate::test_support::state("preview-line-oob");
+    let ws = dir.join("ws-line-oob");
+    std::fs::create_dir_all(&ws).expect("建工作区");
+    std::fs::write(ws.join("short.txt"), "a\nb\nc\n").expect("写小文件");
+    let s = state
+        .db
+        .create_session(&ws.to_string_lossy())
+        .expect("建会话");
+
+    let (status, body) = get_json(
+        &state,
+        &format!("/api/file?session_id={}&path=short.txt&line=99999", s.id),
+    )
+    .await;
+    let msg = body["error"].as_str().unwrap_or_default().to_string();
+    assert_eq!(
+        status,
+        axum::http::StatusCode::BAD_REQUEST,
+        "行号过界必须如实拒绝，不得回 ok:true + 空行: {body}"
+    );
+    assert!(
+        msg.contains("99999") && msg.contains("共 3 行"),
+        "文案必须同时给出请求的行号与文件实际行数，实际: {msg}"
+    );
+
+    // 合法行号仍照常返回（收紧不得误杀）。
+    let (ok_status, ok_body) = get_json(
+        &state,
+        &format!("/api/file?session_id={}&path=short.txt&line=2", s.id),
+    )
+    .await;
+    assert_eq!(
+        ok_status,
+        axum::http::StatusCode::OK,
+        "合法行号必须照常: {ok_body}"
+    );
+    assert!(
+        ok_body["lines"].as_array().is_some_and(|a| !a.is_empty()),
+        "合法行号必须返回内容: {ok_body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

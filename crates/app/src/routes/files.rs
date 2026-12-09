@@ -272,6 +272,16 @@ pub(super) async fn preview_file(
     if read.binary {
         return bad_request("这是二进制文件，无法按文本预览");
     }
+    // 行号超出末尾时**必须明说**：回 `ok:true` + 空 `lines` 时前端只显示一片空白，
+    // 既不知道文件有多少行、也看不出自己点错了（实测 `line=99999` 对 91 行的文件）。
+    // 只在 `total_lines` 有值（已扫到文件尾）时判：大文件没扫到尾时不知道总数，不能臆造。
+    if let Some(total) = read.total_lines {
+        if total > 0 && want > total {
+            return bad_request(format!(
+                "行号 {want} 超出文件末尾（{rel} 共 {total} 行）；不带 line 参数可看文件头"
+            ));
+        }
+    }
     let lines: Vec<serde_json::Value> = read
         .lines
         .iter()
