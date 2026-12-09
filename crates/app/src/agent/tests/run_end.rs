@@ -942,8 +942,22 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
 ///
 /// 反向对照：把 `stream_round` 的 `Some(&on_retry)` 改回 `None`（旧行为），
 /// 本用例第一条断言即红。
+///
+/// **必须串行跑**（2026-12 实测：全量并行时这条偶发红，而单跑与 `--test-threads=1`
+/// 全量均绿）：`crate::llm::noop_retry_wait()` 写的是**进程级** `OnceLock`，同目录的
+/// `瞬时抖动不消耗溢出压缩的配额` / `溢出错误仍会尝试压缩后重试` 走默认退避器——
+/// 并行时它们把这条用例的重试等待推回首档阶梯（3s），而下面的轮询窗口也是 3s，
+/// `retry` 事件还没写就被判成不存在。生产环境只有一个退避器，所以这里锁住；
+/// 放宽 polling 上限等于把「窗口被挤掉」这个真实信号一起弱化。
 #[tokio::test]
 async fn 重试期间向前端发出retry事件并最终成功() {
+    // 互斥用 `tokio::sync::Mutex`（跨 await 持有）：`std::sync::Mutex` 的 guard 一旦跨
+    // await 就会被 clippy 的 `await_holding_lock` 判红，而这条用例整段都在 await。
+    static SERIAL: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _serial = SERIAL
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
