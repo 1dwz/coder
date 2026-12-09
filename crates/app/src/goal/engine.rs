@@ -642,6 +642,10 @@ pub fn set_goal_and_start(
     // 所以 `dud` 版本只在「此刻真空闲」时能保证用上；收尾窗口里用户拿到的是 `vwt`。
     let idle = !state.goal.is_turn_running(session_id)
         && state.runs.active_run_for_session(session_id).is_none();
+    // 返回值只回答「建没建出 run」，**不回答成败**：没建出来可能是四种正常情形之一
+    // （会话已有活跃 run / 目标已不 active / 队列优先 / 并发抢活跃位失败），
+    // 而真正的异常（建 run 写库失败）在 `stop::start_kickoff` 里已经带原因 warn 过。
+    // 断言“失败必须有日志”由那一处保证，不是由这里的一个 `if`。
     if idle && slash_body {
         let _ = super::stop::kickoff_now_slash(state, session_id);
     } else {

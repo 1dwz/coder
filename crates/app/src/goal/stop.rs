@@ -432,7 +432,17 @@ fn start_kickoff(state: &SharedState, session_id: &str, goal: &SessionGoal, text
     let run = match state.runs.create_with_images(session_id, text, None) {
         Ok(run) => run,
         Err(e) => {
-            tracing::info!(session = %session_id, "续跑建 run 失败（并发抢活跃位等正常竞态）: {e}");
+            // 这一句是本仓仅有的「目标卡死」观测点，必须说清**它让什么停下来**：
+            // 建不出 run 就意味着没有下一轮，也就永远不会有 Stop 判定来重试——
+            // 只有新一轮 `continue_if_idle_with`（用户再次 set/resume，或另一条 run 收尾）
+            // 或用户手跳 `/goal resume` 能把它推开。只说「建 run 失败」的日志，事后读的人
+            // 看不出目标已经停在那里了。
+            tracing::warn!(
+                session = %session_id,
+                goal = %goal.goal_id,
+                "续跑建 run 失败，目标停在 active 且本轮不会自动重试（并发抢活跃位等正常竞态；\
+                 若持续出现请确认没有卡住的活跃 run）: {e}"
+            );
             return false;
         }
     };

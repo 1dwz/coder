@@ -149,6 +149,8 @@ pub(super) async fn run_dispatch(state: SharedState, run_id: String) -> Option<S
                 state.runs.finish(&run_id);
                 // 同上一条：这是终态路径之一，队列必须在这里推一次（维护轮另有兜底，
                 // 但那样会白白多等一分钟；用户此刻看到的就是「排队中」卡住）。
+                // `settle_after_run` 不返回 `Err`（它内部把「推不到」当成正常结果），
+                // 所以这里是 `let _` 而不是 `if let Err`——后者是永远不成立的分支。
                 let _ = settle_after_run(&state, &run.session_id, false);
                 return None;
             }

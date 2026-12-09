@@ -167,6 +167,10 @@ async fn finalize_panicked_run(
         // 一样，只能在该会话里手发一条消息才恢复（2026-12 审查 P2）。
         // `end_turn` 只是 `remove`，重入安全，与正常路径调两次也无害。
         state.goal.end_turn(session_id);
+        // 留痕而不是丢弃：`settle_after_run` 是「这一轮结束后推队列 / 放行目标续跑」的
+        // 唯一入口，它内部与失败不返回 `Err`（`promote_queued_run` 自己吞掉并把错误
+        // 变成「没推到」），所以这里的 `let _` 实际上**不会丢弃任何错误**——保留它比
+        // 伪造一个永远不成立的分支更好。真正会失败的库读写住在它内部，那些点各自有 warn。
         let _ = settle_after_run(state, session_id, false);
     }
 }
@@ -310,6 +314,7 @@ async fn finalize_run(
     turn_budget::finish(state, session_id, run_id);
     // 先释放本 run 的活跃 entry，才能让会话队列的 `promote_queued_run` 放行。
     state.runs.finish(run_id);
+    // 同上：`settle_after_run` 不返回 `Err`，失败点在它内部的库读写上（各自有 warn）。
     let _ = settle_after_run(state, session_id, goal_may_continue);
     // 子代理终态回注：本 run 若属于**子代理会话**，结论要送回它的派发者。
     // 位置要求：终态已落库（`finish_run_or_log` 之后）、本会话的队列已推进（上面一行之后）——
