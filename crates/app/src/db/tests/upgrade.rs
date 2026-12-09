@@ -199,3 +199,143 @@ fn 归档副本不因反复重建被回收() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- v17 结构升级
+
+fn plan_text(conn: &rusqlite::Connection, sql: &str) -> String {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    // `EXPLAIN` 不执行查询，但 rusqlite 仍会校验参数个数；绑一组 NULL 让带 `?1` 的
+    // 生产 SQL 能原样拿来做计划断言（计划在 prepare 时就定了，绑定值不影响它）。
+    let nulls: Vec<Option<i64>> = vec![None; stmt.parameter_count()];
+    let params: Vec<&dyn rusqlite::ToSql> =
+        nulls.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    let rows: Vec<String> = stmt
+        .query_map(params.as_slice(), |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rows.join(" | ")
+}
+
+/// **v17 补的索引必须真的建出来**（而不是写了一条没人执行的 DDL）。
+///
+/// 守的失败模式：`create_indexes` 里一条 `CREATE INDEX IF NOT EXISTS` 被写错表名/列名、
+/// 或名字与已有索引撞车时，SQLite 对 `IF NOT EXISTS` 是**静默跳过**；于是
+/// 「以为加了索引」与「实际全表扫」在库里不可区分——而性能退化永不报错。
+///
+/// 反向对照：删掉 `idx_messages_tool_image` 那一行 → 本用例红并点名它。
+#[test]
+fn v17新增索引必须真的建出来() {
+    let (db, dir) = crate::test_support::db("schema-v17-indexes");
+    let conn = db.lock().unwrap();
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for want in [
+        "idx_sessions_updated",
+        "idx_sessions_cwd",
+        "idx_messages_kind",
+        "idx_messages_session_id",
+        "idx_messages_tool_image",
+        "idx_runs_status",
+    ] {
+        assert!(
+            names.iter().any(|n| n == want),
+            "缺索引 {want}：索引清单 {names:?}"
+        );
+    }
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 索引不仅要建出来，还要**被规划器选中**。
+///
+/// 这条专治一种看起来「已经修好了」的失败：索引建了但规划器不用它（条件不匹配、或被
+/// 另一条更便宜的索引抢走），于是查询仍是全表扫，而库里一切正常、不报错。实测取证
+/// （2026-12，`node:sqlite` 上对同一批 DDL 跑 `EXPLAIN QUERY PLAN`）：
+///
+/// - `tool_touched_paths`（每次 system 装配）→ `idx_messages_session_id`；
+/// - 会话内图片回收 → `idx_messages_kind`（等值列全覆盖，比部分索引更优）；
+/// - **全局**图片回收（`prune_tool_images_on`）→ `idx_messages_tool_image`；
+///   去掉这个部分索引就变成 `SCAN messages`（全表）。
+///
+/// 三条查询恰好覆盖三个不同的索引，因此每条断言都有独立的反向对象。
+/// 反向对照：删 `idx_messages_session_id` → 第一条红；删 `idx_messages_tool_image` →
+/// 第三条红（计划变 `SCAN messages`）。
+#[test]
+fn v17关键查询必须走索引而不是全表扫() {
+    let (db, dir) = crate::test_support::db("schema-v17-plans");
+    let conn = db.lock().unwrap();
+    let plan = plan_text(
+        &conn,
+        "SELECT tool_args FROM messages\n             WHERE session_id=?1 AND role='tool' AND tool_args IS NOT NULL\n               AND tool_name IN ('read_file','write_file','edit_file')\n             ORDER BY id DESC LIMIT 50",
+    );
+    assert!(
+        plan.contains("idx_messages_session_id"),
+        "取最近 N 条工具消息必须走 (session_id,id) 索引，实际计划：{plan}"
+    );
+    let plan = plan_text(
+        &conn,
+        "UPDATE messages SET images=NULL\n              WHERE session_id=?1 AND kind='tool_image'\n                AND images IS NOT NULL AND images <> ''",
+    );
+    assert!(
+        plan.contains("idx_messages_kind"),
+        "会话内图片回收必须走 (session_id,kind) 索引，实际计划：{plan}"
+    );
+    // 全局回收：没有 session_id 条件，而 `idx_messages_kind` 的前缀是 session_id，
+    // 服务不了它——这条只有部分索引能救，否则就是 `SCAN messages`。
+    let plan = plan_text(
+        &conn,
+        "UPDATE messages SET images=NULL, content='x'\n              WHERE kind='tool_image' AND images IS NOT NULL AND images <> ''\n                AND id NOT IN (SELECT id FROM (\n                        SELECT id, row_number() OVER (PARTITION BY session_id ORDER BY id DESC) AS rn\n                          FROM messages\n                         WHERE kind = 'tool_image' AND images IS NOT NULL AND images <> ''\n                    ) WHERE rn <= 3)",
+    );
+    assert!(
+        plan.contains("idx_messages_tool_image"),
+        "全局图片回收必须走部分索引（否则每次扫整张 messages，而图片是最大的行），实际计划：{plan}"
+    );
+    let plan = plan_text(
+        &conn,
+        "SELECT id, cwd, title FROM sessions ORDER BY updated_at DESC LIMIT 50",
+    );
+    assert!(
+        plan.contains("idx_sessions_updated"),
+        "侧栏列表必须走 updated_at 索引而不是全表排序，实际计划：{plan}"
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `runs.status` 只认六个值：写错一个必须被 SQLite 拒写。
+///
+/// 守的失败模式：这些字面量同时被 `idx_runs_one_active` 的部分索引与十余条 SQL 引用。
+/// 拼错一个值（例如把终态写成 `blocked`）时，旧 schema 会**静默接受**：该 run 既不进活跃集
+/// （不阻提交）也不是任何终态（不会被回收 / 重试），而 `session_has_active_run` 永远报 false——
+/// 症状是「一个会话可以同时跑两个任务」，无从排查。
+///
+/// 反向对照：把 `status` 的 CHECK 去掉（只留 `TEXT NOT NULL`）→ 本用例红（插入成功）。
+#[test]
+fn 非法任务状态必须被拒写() {
+    let (db, dir) = crate::test_support::db("schema-v17-run-status-check");
+    let s = db.create_session(r"D:\tmp\status-check").unwrap();
+    let err = db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO runs(id, session_id, user_content, status, created_at, updated_at)
+             VALUES('r-bad', ?1, 't', 'blocked', 't', 't')",
+            [&s.id],
+        )
+        .expect_err("非法状态必须被 CHECK 拒写（否则它既不活跃也非终态，会话可同时跑两个任务）");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("CHECK") || msg.to_lowercase().contains("constraint"),
+        "拒写原因必须是 CHECK 约束，而不是别的错误: {msg}"
+    );
+    // 合法的活跃状态仍必须能写（否则本用例只证明了「什么都写不进去」）。
+    db.create_run(&s.id, "正常任务", None)
+        .expect("pending 是合法状态，必须能写入");
+    let _ = std::fs::remove_dir_all(&dir);
+}

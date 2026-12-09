@@ -17,10 +17,10 @@ fn new_db_enables_incremental_auto_vacuum() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 打开新库后，7×24 必需的三条 pragma 都在。
+/// 打开新库后，7×24 必需的四条 pragma 都在。
 ///
-/// 为什么值得钉（2026-11-24）：这三条各自对应一个已经踩过的真实故障形态，且**没有
-/// 任何编译器或现有用例会注意到它们消失**——
+/// 为什么值得钉（2026-11-24 新增前三条，2026-12 v17 补 `journal_size_limit`）：这些各自对应
+/// 一个已经踩过的真实故障形态，且**没有任何编译器或现有用例会注意到它们消失**——
 /// · `journal_mode=WAL`：读写并发（run 事件写入与 SSE 重放不互相阻塞）。退回默认的
 ///   `delete` 模式会在重放期把写入卡住。
 /// · `synchronous=NORMAL`：WAL 下崩溃至多丢最近一个事务而**不损坏库**。退回默认
@@ -28,9 +28,12 @@ fn new_db_enables_incremental_auto_vacuum() {
 ///   可能损坏库。
 /// · `busy_timeout`：锁竞争时等待而非立刻 `SQLITE_BUSY`。此前未设置时，「主 run 与恢复
 ///   调度并发写」会偶发被判成 DB 故障并终止任务。
+/// · `journal_size_limit`：自动 checkpoint 后收缩 `-wal`。没有它时 WAL 文件停在历史峰值
+///   （开发期实测 4.14 MB 对主库 647 KB），而「已提交数据只在 WAL 里」是丢数据的危险态。
 ///
 /// 反向对照（2026-11-24 实测）：把 `journal_mode` 那行注释掉 → 本用例红并报
-/// 「journal_mode 应为 wal，实测 delete」。
+/// 「journal_mode 应为 wal，实测 delete」。v17 同法验过 `journal_size_limit`：注释掉那行 →
+/// 读回 -1，断言红。
 #[test]
 fn new_db_sets_pragmas_required_for_7x24() {
     let dir = std::env::temp_dir().join("coder-test-pragmas");
@@ -51,6 +54,14 @@ fn new_db_sets_pragmas_required_for_7x24() {
             pragma_i64(&conn, "synchronous").unwrap_or(0),
             1,
             "synchronous 应为 NORMAL(1)：FULL 让每条事件多一次 fsync，OFF 断电会损坏库"
+        );
+        // journal_size_limit：自动 checkpoint 后把 `-wal` 截到该上限（默认 -1 = 不截）。
+        // 没有它时 `-wal` 只在维护轮的 `wal_checkpoint(TRUNCATE)` 收缩，两次维护之间停在
+        // 历史峰值（实测线上 4.14 MB 对主库 647 KB，即 `/api/health` 的 `wal_dominant`）。
+        let limit = pragma_i64(&conn, "journal_size_limit").unwrap_or(-1);
+        assert!(
+            limit > 0,
+            "journal_size_limit 必须是正数（否则自动 checkpoint 不收缩 -wal），实测 {limit}"
         );
         let timeout: i64 = conn
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))

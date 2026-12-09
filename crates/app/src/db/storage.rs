@@ -152,6 +152,19 @@ pub(in crate::db) const ORPHAN_SESSION_SWEEP_LIMIT: usize = 50;
 ///
 /// [`prune_stale_run_events`] 盖不到它们：它的判据要求 run **仍在** `runs` 里。
 ///
+/// # 为什么用 `EXCEPT` 而不是 `NOT IN`（v17）
+///
+/// 旧判据是 `WHERE session_id NOT IN (SELECT id FROM sessions)`——反连接无法用索引跳过，
+/// SQLite 只能**全表扫** `messages` / `run_events`。而这两张表恰好是本库的两大体量：
+/// 实测一份 39 MB 的历史库里 `tool_result` 占 98%，`run_events` 占体积约 60%。
+/// 于是「稳态下一条孤儿都没有」的每一轮维护都要把整库读一遍，代价与历史长度成正比。
+///
+/// 改用「先取**出现过的键**（`SELECT DISTINCT session_id FROM messages`，只读索引页，
+/// 不读任何正文/图片列）再 `EXCEPT` 掉仍存在的行」后，扫描面从「表（含最大的 payload 列）」
+/// 降到「索引」——这是 id 上建索引的**真正用途**，也是 v17 补 `idx_messages_session_id` 的理由。
+/// 语义逐字等价：`messages.session_id` / `run_events.run_id` 都是 `NOT NULL`，
+/// 不会出现 `NOT IN` 遇 NULL 的语义差异。
+///
 /// # 有界
 ///
 /// 单轮最多删 `limit` 条（按 id 升序，可预测）：一次意外残留是**个位数**，
@@ -160,17 +173,26 @@ pub(in crate::db) fn prune_orphan_rows_on(
     conn: &Connection,
     limit: usize,
 ) -> anyhow::Result<(usize, usize)> {
+    if limit == 0 {
+        return Ok((0, 0));
+    }
     let events = conn.execute(
         "DELETE FROM run_events WHERE id IN (
              SELECT id FROM run_events
-              WHERE run_id NOT IN (SELECT id FROM runs)
+              WHERE run_id IN (
+                  SELECT DISTINCT run_id FROM run_events
+                  EXCEPT SELECT id FROM runs
+              )
               ORDER BY id LIMIT ?1)",
         [limit as i64],
     )?;
     let messages = conn.execute(
         "DELETE FROM messages WHERE id IN (
              SELECT id FROM messages
-              WHERE session_id NOT IN (SELECT id FROM sessions)
+              WHERE session_id IN (
+                  SELECT DISTINCT session_id FROM messages
+                  EXCEPT SELECT id FROM sessions
+              )
               ORDER BY id LIMIT ?1)",
         [limit as i64],
     )?;

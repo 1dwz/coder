@@ -9,7 +9,17 @@ use super::*;
 /// 版本号是「库结构与代码是否匹配」的唯一判据，见 [`Db::open`]：相同 → 直接用；
 /// 全新安装 → 建表；比程序新 → 拒绝启动；其余一律归档成 `data.db.rebuild-<stamp>`
 /// 后重建空库（**不做跨版本迁移**，见 `schema.rs` 模块文档）。
-pub(crate) const SCHEMA_VERSION: i64 = 16;
+///
+/// 版本历史（只记「升级时用户能感知到什么」与「为什么值得破一次重建」）：
+///
+/// - v16：2026-12 删除迁移层后的基线（11 张业务表 + `settings`）。
+/// - v17：结构审查后的访问路径升级——`runs.status` 六态 CHECK；补 6 条被真实查询用到
+///   但此前缺失的索引（`sessions(updated_at)` / `sessions(cwd)` / `messages(session_id,kind)` /
+///   `messages(session_id,id)` / `messages` 的工具图片部分索引 / `runs(status)`）；
+///   连接层补 `PRAGMA journal_size_limit`（WAL 自动 checkpoint 后也收缩）与
+///   维护轮 `PRAGMA optimize`（规划器统计跟随数据分布与索引变化更新）。
+///   升级时旧库按既有口径归档重建（`data.db.rebuild-<stamp>`）。
+pub(crate) const SCHEMA_VERSION: i64 = 17;
 
 /// 归档旧库副本，返回时间戳。
 ///
@@ -185,6 +195,14 @@ impl Db {
         // synchronous=NORMAL：WAL 下的安全档位（崩溃至多丢最近一个事务，不会损坏库），
         // 相比 FULL 显著减少每次提交的 fsync，事件日志逐条写入是主要受益路径。
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // journal_size_limit：**自动 checkpoint 之后**把 `-wal` 截到该上限。
+        //
+        // 此前只有维护轮的 `wal_checkpoint(TRUNCATE)` 会收缩 WAL，而两次维护之间（以及维护被
+        // 占用失败的那几轮）自动 checkpoint 只合并、不缩文件——实测线上 `-wal` 曾停在
+        // 4.14 MB 而主库 647 KB（`/api/health` 的 `db.wal_dominant` 就是这条危险态）。
+        // 设上限让「文件大小」跟随「实际待合并量」，而不是停在历史峰值；
+        // 取值 64 MB：远高于单轮任务的正常 WAL 量（实测 MB 级），又拦住失控增长。
+        conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
 
         // 建表 → 建索引（顺序强制：索引引用的列必须先存在）→ 打上版本号。
         // DDL 带 `IF NOT EXISTS`，对版本号已相同的库是空操作。

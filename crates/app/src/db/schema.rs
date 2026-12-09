@@ -8,6 +8,22 @@
 //!
 //! `messages` 的列序即 [`row_to_message`] 的取值下标，新增列一律追加到末尾
 //! （`sessions` 同理，见 `SESSION_COLUMNS`）。
+//!
+//! # 结构审查的三条刻意决定（v17 逐条复核过，别逆着改）
+//!
+//! 1. **不开 `PRAGMA foreign_keys`**。删会话后执行器要到下一个协作点才停，中间仍会往已删
+//!    会话写 `messages` / `run_events`（`storage.rs::prune_orphan_rows_on` 就是给这些行收尸的）。
+//!    开了外键，这些写会**报错**，而 `RunSink::emit` 把 append 失败当 DB 故障并终止任务——
+//!    一次「用户删了正在跑的会话」就会变成任务崩溃。孤儿行由周期维护按「会话/任务已不存在」
+//!    回收，比外键更贴合这套生命周期。
+//! 2. **小表不用 `WITHOUT ROWID`**。收益只有省掉一个隐式主键索引，代价是主键列被内联进
+//!    **每一条**二级索引：`session_goals` 会把 `objective`（可能上千字）塞进 `status` 索引，
+//!    `run_execs` / `run_file_edits` 同理把 `detail` / `path` 塞进各自的会话索引。
+//!    行数少（上限 = 会话数 / 任务数）时省下的那一个 B 树远小于索引膨胀。
+//! 3. **`messages.kind` 不加 CHECK**。它是**开放式**标记（`context` / `input` / `tool_image` /
+//!    `background_task` / `subagent_result` / `workspace_files` …），新增一种注入段不该要求
+//!    一次「旧库归档重建」。`runs.status` 相反：那六个值是部分索引与十余条 SQL 硬编码引用的
+//!    封闭集合，写错不报错却会让会话永久锁死或永久不锁，因此必须由 CHECK 兜住。
 
 use super::*;
 
@@ -79,7 +95,15 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             user_content TEXT NOT NULL,
             images TEXT,
             user_message_id INTEGER,
-            status TEXT NOT NULL,
+            -- 六态封闭集合：`pending` / `running` 为活跃，其余四个为终态。
+            --
+            -- 为什么必须由 CHECK 兜住（而不是靠调用方自觉）：这些字面量同时被
+            -- `idx_runs_one_active` 的部分索引、`recover_runs`、孤儿回收与十余条 SQL 引用。
+            -- 拼错一个值不会报任何错，只会让该会话**永远不认为自己有活跃任务**
+            -- （部分索引不覆盖那一行）或永久锁死（拼成另一个活跃值），症状是「点发送没反应、
+            -- 也不报错」。写入非法值时 SQLite 直接拒写，`finish_run` 于是返回 Err 进重试队列并记
+            -- error 日志——故障变成可观测的，而不是一条悄悄躺在库里的错行。
+            status TEXT NOT NULL CHECK (status IN ('pending','running','done','error','cancelled','interrupted')),
             phase TEXT,
             error TEXT,
             created_at TEXT NOT NULL,
@@ -261,7 +285,39 @@ pub(in crate::db) fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_run_execs_session ON run_execs(session_id, created_at);
         -- 到点触发每 `schedule::TICK_SECS` 跑一次的过滤与排序（`enabled` + `next_run_at`）。
         CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due
-            ON scheduled_tasks(enabled, next_run_at);",
+            ON scheduled_tasks(enabled, next_run_at);
+        -- 侧栏首屏：`list_sessions_with_runs` 的 `ORDER BY s.updated_at DESC LIMIT n`。
+        -- 没有它时 SQLite 要把整张 sessions 拉出来排序——会话数随时间只增不减。
+        CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at);
+        -- 工作区维度去重与分组（`distinct_session_cwds` / `distinct_active_session_cwds`，
+        -- 后者每 5 秒跑一次给 MCP 项目层保活用）。
+        CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd);
+        -- 注入段的幂等判据：`has_kind_message` / `has_context_message` 在**每次 system 装配**
+        -- 时都查一次（每个 run、每次重建上下文）。`idx_messages_visible` 只能用到
+        -- `session_id` 前缀，`kind` 不在索引里，长会话每次都要回表逐行过滤。
+        CREATE INDEX IF NOT EXISTS idx_messages_kind ON messages(session_id, kind);
+        -- 按 id 序取「最近 N 条」的四条查询（`max_message_id` / `tool_touched_paths` 的
+        -- `ORDER BY id DESC LIMIT 50` / `last_prompt_tokens` 的 `LIMIT 1` /
+        -- `find_tool_result_id`）。`idx_messages_visible` 的行序是
+        -- `(session_id, superseded_by, surface_seq)`，倒扫给不出 id 降序，于是旧实现
+        -- 必须扫完该会话的**全部**索引项再排序。
+        CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);
+        -- 工具图片回收的**部分索引**：主要服务 `prune_tool_images_on`（维护轮兜底，全局不分会话）——
+        -- 它要遍历**所有**会话的 `kind='tool_image'` 行，而 `idx_messages_kind` 的前缀是
+        -- `session_id`，无法服务无会话条件的查询（实测计划：保留本索引 = `SCAN messages USING
+        -- INDEX idx_messages_tool_image`；删掉它 = `SCAN messages` 全表扫）。
+        -- 图片是库里最大的行（单张全屏截图 base64 约 4.98 MB），「扫表」与「扫几百个索引项」相差很大。
+        --
+        -- 会话内的两条（`Db::prune_tool_images` / `tool_image_states`）带 `session_id`，
+        -- 规划器选 `idx_messages_kind`（等值列全覆盖）——两者不重叠，各司一个查询面。
+        --
+        -- 注意：部分索引只在「查询的 WHERE 蕴含 index 的 WHERE」时使用，因此那条全局 SQL 的
+        -- `kind = 'tool_image'` 必须逐字保留（含子查询里的那一份）。
+        CREATE INDEX IF NOT EXISTS idx_messages_tool_image
+            ON messages(session_id, id) WHERE kind = 'tool_image';
+        -- 按状态扫 runs：启动恢复（`recover_runs`）、终态事件回收的子查询、健康读数的活跃计数。
+        -- 活跃态那半边已由 `idx_runs_one_active` 覆盖；本索引主要服务四个**终态**值。
+        CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);",
     )?;
     // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
     // （应用层 check-then-insert 非原子，两个并发 /api/chat 可双双通过检查）。

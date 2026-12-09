@@ -289,6 +289,22 @@ impl Db {
                 tracing::warn!("周期维护：空闲页回收/WAL 截断失败（下轮重试）: {e:#}");
                 failed.push("空闲页回收");
             }
+            // 查询规划器统计（`PRAGMA optimize`）。为何必须接在这里：
+            //
+            // 本仓的查询计划靠着多个索引与一个**部分**索引（`idx_messages_tool_image`）；
+            // 没有 `sqlite_stat1` 时规划器按默认选择率估值，而真实数据一旦偏离
+            // （例如「工具图片只占千分之三」或「终态 run 占绝大多数」），它就会选错路径、
+            // 把一次索引查找退化成全表扫。`PRAGMA optimize` 只在统计**确实过期**时才跑
+            // `ANALYZE`，稳态下是一条空指令，所以每轮调用是廉价的。
+            //
+            // 它是独立一项：库被占用（SQLITE_BUSY）时这一项失败不应把其余回收记成没发生。
+            match conn.execute_batch("PRAGMA optimize") {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::warn!("周期维护：查询规划器统计更新失败（下轮重试）: {e:#}");
+                    failed.push("规划器统计");
+                }
+            }
             // 兜底回收：终态 run 的重型事件在常规路径已由 finish_run 清掉，这里覆盖异常残留。
             if let Err(e) = prune_stale_run_events(&conn) {
                 tracing::warn!("周期维护：终态任务重型事件回收失败（下轮重试）: {e:#}");

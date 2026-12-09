@@ -2466,6 +2466,24 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 新增 schema 变更时的做法：`SCHEMA_VERSION += 1`。`frontend/gates/schemaVersion.test.mjs` 守两条：
 改了 DDL 必须升版本；`db/migrations/` 不得被重新引入。
 
+**当前版本（2026-12，v17）**：一次**访问路径**升级，不改任何业务语义，但会让旧库归档重建：
+
+| 改动 | 为什么 |
+| --- | --- |
+| `runs.status` 六态 `CHECK` | 那六个字面量同时被部分索引与十余条 SQL 引用；拼错不报错却会让会话永久锁死或永不锁定 |
+| `sessions(updated_at)` / `sessions(cwd)` | 侧栏首屏按 `updated_at` 排序、工作区去重每 5 秒一次，此前都是全表扫 + 排序 |
+| `messages(session_id, kind)` | 注入段的幂等判据在**每次 system 装配**时都查（`has_kind_message`） |
+| `messages(session_id, id)` | 按 id 倒序取最近 N 条（工具访问过的文件、最近一次 prompt token） |
+| `messages` 工具图片**部分索引** | 全局图片回收（维护轮）此前扫整张 `messages`，而图片是库里最大的行 |
+| `runs(status)` | 启动恢复、终态事件回收的子查询、健康读数的活跃计数 |
+| `PRAGMA journal_size_limit` | 自动 checkpoint 后收缩 `-wal`，不让它停在历史峰值（维持 `db.wal_dominant` 不成立） |
+| 维护轮 `PRAGMA optimize` | 规划器统计跟随数据分布与索引变化（新增索引/部分索引后尤其重要） |
+
+同时明确三条**不改**的结构决定（详见 `crates/app/src/db/schema.rs` 模块文档）：不开
+`PRAGMA foreign_keys`（删会话后执行器仍在写，开了会**报错并终止任务**，孤儿行改由周期维护收）、
+小表不用 `WITHOUT ROWID`（主键列会被内联进每条二级索引）、`messages.kind` 不加 `CHECK`
+（它是开放式标记，新增一种注入段不该要求一次归档重建）。
+
 #### 从回滚点恢复：怎么把副本变回可用的库
 
 归档副本是**普通 SQLite 文件**（`VACUUM INTO` 的产物），用法是「先换掉当前库，再装回匹配那个版本的
