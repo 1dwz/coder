@@ -17,6 +17,29 @@
 //      `background-color` 计算值 + 伪元素拇指的实测宽度；
 //   · 「窄屏导航放得下」= 六项右端 vs 容器右边（390px 下修前溢出 18px）。
 //
+// ## 界面缩放（`<html>` 的 `zoom`）与「量到的是什么单位」
+//
+// 2026-12 起 `<html>` 上默认带 `zoom: 1.1`（设置页「界面缩放」，缺省 110%）。
+// 它改变取数口径，是本文件最容易集体假红的地方：
+//
+//   · `getBoundingClientRect()` 返回**视觉**像素（布局值 × zoom）；
+//   · `getComputedStyle()` 的 `width` / `border-width` 返回**布局**像素（不乘 zoom）。
+//
+// 混着比就是拿放大后的数去比没放大的数。实测症状：`.f-set__nav-item` 的
+// `border-left: 2px` 报成 `1.81818px`（= 2 / 1.1），而屏幕上它比 2px **更粗**（2.2px）——
+// 判据 `parseFloat(w) >= 2` 于是假红两条（选中态强调条、未选中项的 transparent 占位）。
+//
+// 规矩：**要么两边都取 rect，要么把 computed 的值乘回当前 zoom 再比。阈值一律不动**——
+// 阈值表达的是「视觉上至少 N px」，这个语义在四档缩放下都不该变。
+//   · 强调条：`parseFloat(borderLeftWidth) * zoom >= 2`
+//   · 图标：字形墨迹（文本 Range 的 rect）vs 图标格子（span 的 rect），两边都是视觉像素
+//
+// 反向对照（每条都真跑过）：
+//   · 把 `.f-set__nav-item` 的 `border-left` 改成 `1px` → 乘以 1.1 得 1.1 < 2 → 强调条那条红；
+//   · 把未选中项的占位改成 `border-left: none`（去掉 transparent 占位）→ 占位那条红；
+//   · 把 `.f-set__nav-ico` 的 `width` 改小到 `0.7em` → 墨迹 12.5 > 格子 10.6 → 图标那条红。
+//   **不许**把 2 改成 1.8 或删断言：那等于承认「2px 强调条」这条判据不成立。
+//
 // 用法：node frontend/gates/settingsVisualCheck.mjs [base]
 //   base 省略时指向 http://127.0.0.1:7610/（线上实例）
 //   改前端源码但还没部署时，先 `cd frontend && npm run dev`，再传 http://localhost:5174/
@@ -393,9 +416,20 @@ try {
       if (!active || !idle) return JSON.stringify({ err: 'no-active' });
       const a = getComputedStyle(active);
       const i = getComputedStyle(idle);
+      /*
+       * 界面缩放：computed style 的宽度是**布局**像素，而它会先被 <html> 的 zoom
+       * 视觉放大一次（2px 在 110% 下报 1.81818px，屏幕上却更粗 = 2.2px）。
+       * 判据要的是「视觉至少 2px」，所以乘回当前 zoom 再比，阈值 2 不动。
+       * 反向对照见文件头（border-left 改 1px → 1.1 仍红）。
+       * 注意本段在模板字符串里：注释中不能出现反引号（会在行内终止模板串）。
+       */
+      const z = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
       return JSON.stringify({
+        zoom: z,
         activeBorderLeft: a.borderLeftWidth + ' ' + a.borderLeftColor,
         idleBorderLeft: i.borderLeftWidth + ' ' + i.borderLeftColor,
+        activeVisual: Math.round(parseFloat(a.borderLeftWidth) * z * 1000) / 1000,
+        idleVisual: Math.round(parseFloat(i.borderLeftWidth) * z * 1000) / 1000,
         activeBg: a.backgroundColor,
         idleBg: i.backgroundColor,
       });
@@ -403,25 +437,43 @@ try {
   )
   check(
     '导航选中态有左侧强调条（第二通道，不只换底色）',
-    parseFloat(navActive.activeBorderLeft) >= 2 && navActive.activeBorderLeft !== navActive.idleBorderLeft,
-    `active=${navActive.activeBorderLeft} idle=${navActive.idleBorderLeft}`,
+    navActive.activeVisual >= 2 && navActive.activeBorderLeft !== navActive.idleBorderLeft,
+    `active=${navActive.activeBorderLeft}（视觉 ${navActive.activeVisual}px @zoom ${navActive.zoom}）` +
+      ` idle=${navActive.idleBorderLeft}`,
   )
   check(
     '未选中项有同宽 transparent 占位（点一下不会位移）',
-    parseFloat(navActive.idleBorderLeft) >= 2,
-    navActive.idleBorderLeft,
+    navActive.idleVisual >= 2,
+    `${navActive.idleBorderLeft}（视觉 ${navActive.idleVisual}px @zoom ${navActive.zoom}）`,
   )
 
   // ---- ⑦ 导航图标是普通符号字形（不是彩色 emoji） ----
   const icons = JSON.parse(
     await evaluate(`(() => {
+      const z = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
       const els = [...document.querySelectorAll('.f-set__nav-ico')];
       return JSON.stringify(els.map((e) => {
         const t = (e.textContent || '').trim();
         const cp = t ? t.codePointAt(0) : 0;
-        const r = e.getBoundingClientRect();
-        const cell = getComputedStyle(e).width;
-        return { ch: t, cp: cp.toString(16), w: Math.round(r.width * 10) / 10, cell };
+        const cell = e.getBoundingClientRect().width;
+        /*
+         * 字形占多宽必须看**文本自身**的盒子：这个 span 有显式 width: 1.2em，
+         * 它的 rect 恒等于格子宽——拿 rect 去比 computed style 的 width
+         * 比的是同一个数的「视觉 px vs 布局 px」，110% 下必然得出 16.5 > 15 的假红。
+         * 真实失败形态是「字形比格子宽，压到相邻标签上」，所以量 Range 的墨迹盒子。
+         * 注意本段在模板字符串里：注释中不能出现反引号。
+         */
+        const rg = document.createRange();
+        rg.selectNodeContents(e);
+        const ink = rg.getBoundingClientRect().width;
+        return {
+          ch: t,
+          cp: cp.toString(16),
+          cell: Math.round(cell * 10) / 10,
+          ink: Math.round(ink * 10) / 10,
+          cssWidth: getComputedStyle(e).width,
+          zoom: z,
+        };
       }));
     })()`),
   )
@@ -449,9 +501,11 @@ try {
     icons.map((i) => `${i.ch}=U+${i.cp.toUpperCase()}`).join(' '),
   )
   check(
-    '图标不溢出它所在的格子（溢出会把标签推偏几像素）',
-    icons.every((i) => i.w <= parseFloat(i.cell) + 1),
-    icons.map((i) => `${i.ch}: ${i.w}/${i.cell}`).join(' '),
+    '字形不溢出图标格子（溢出会压到相邻标签上）',
+    icons.every((i) => i.ink <= i.cell + 1),
+    icons
+      .map((i) => `${i.ch}: 字 ${i.ink} / 格 ${i.cell}（css ${i.cssWidth}，zoom ${i.zoom}）`)
+      .join(' '),
   )
 
   // ---- ⑧ 搜索空态给下一步 ----

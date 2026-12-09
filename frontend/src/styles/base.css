@@ -26,16 +26,24 @@
    * 也是窄屏布局实际可用下限。低于它时页面转为整页横滚（`documentElement.scrollWidth`
    * 仍为 360），而不是被继续压碎——碎掉的布局比横向滚动难用得多。
    *
+   * `calc(360px / var(--ui-scale, 1))`（2026-12，界面缩放）：`min-width` 是**布局长度**，
+   * 会被 `<html>` 上的 `zoom` 再乘一次——写死 360px 时 110% 档的**视觉**下限变成 396px，
+   * 于是 390px 视口永远多出 6px 横滚（线上实测 `scrollWidth=396 / clientWidth=390`，
+   * `dom-check` 与 `ui-polish-check` 的 390px 判据同批变红；量出来的溢出元素是
+   * `.app__top/.app__body/...` 一整列 396px 宽的容器，不是某个控件）。除一次 `--ui-scale`
+   * 之后 100/110/125/150% 四档的**视觉**下限都还是 360px；缩放在 100% 时与原值逐像素相同。
+   * `html` 与 `body` 两条都要除：body 少除一条，它自己就会撑破 html 的 327px 逻辑宽。
+   *
    * 注意 `body { overflow: hidden }`（下面那条）会阻止 body 自己出滚动条，
    * 所以横滚必须由 `html` 承担：`min-width` 在 html 上生效、`overflow-x` 留给 html。
    */
   html {
-    min-width: 360px;
+    min-width: calc(360px / var(--ui-scale, 1));
     overflow-x: auto;
   }
 
   body {
-    min-width: 360px;
+    min-width: calc(360px / var(--ui-scale, 1));
     background: var(--bg);
     color: var(--text);
     font-family: var(--font-sans);

@@ -238,12 +238,19 @@
    * 可点面积由 7px 纵向内边距给（实测高 29px ≥ 24），横向只是字距。
    * 口径只住这一处：上面 `.f-set__nav-item { width: auto }` 里不要再写一份，
    * 写早一份也没用——同权重后出现的那份胜出，两份只会让人改一处漏一处。
+   *
+   * 5px → 2px（2026-12 字号整条上调一档）：`--fs-115` 从 11.5px 变 12.5px，两字标签
+   * 宽 +2px/项，八项就又超了——线上实测 `lastRight=391 / navRight=354`、`navOverflow=33`
+   * （`settingsVisualCheck` ⑨ 红；`ui-polish-check` 与 `dom-check` 的 390px 判据同批红）。
+   * 收到 2px 后每项 −6px（视觉实测 40.5 → 33.9），八项共 −53px：
+   * **实测 `lastRight=338 ≤ navRight=354`、`navOverflow=0`**，还剩 16px 余量。
+   * 这是本文件里**唯一**一处 `padding-inline`：再加一份就是两条互相覆盖的声明。
    */
   .f-set__nav-ico {
     display: none;
   }
   .f-set__nav-item {
-    padding-inline: 5px;
+    padding-inline: 2px;
   }
   /*
    * 底栏的说明句与快捷键提示在窄屏隐藏：它们把一行挤成三行（实测 390px 下
