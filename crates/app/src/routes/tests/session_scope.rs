@@ -177,3 +177,54 @@ async fn 工作区不可访问时两个端点给出同一个答案() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **预览一个目录时，文案必须说「这是目录」**，不能把 Windows 的 `os error 5`
+/// （拒绝访问）当成原因报出去。
+///
+/// 守的失败模式（2026-12 实测）：`GET /api/file?…&path=src`（`src` 是目录）回的是
+/// 「读不了 src: 拒绝访问。 (os error 5)」——用户会去查 ACL，而真正的原因是「这是个
+/// 目录」。目录与无权限是两件完全不同的事，修法也不同（换个路径 vs 改权限）。
+///
+/// 反向对照：删掉 `preview_file` 里的 `path.is_dir()` 分支 → 文案变「读不了 … 拒绝访问」，
+/// 本用例红。
+#[tokio::test]
+async fn 预览目录要说这是目录而不是权限拒绝() {
+    let (state, dir) = crate::test_support::state("preview-dir");
+    let ws = dir.join("ws-with-dir");
+    std::fs::create_dir_all(ws.join("sub")).expect("建工作区与子目录");
+    std::fs::write(ws.join("sub").join("keep.txt"), "x").expect("写子文件");
+    let s = state
+        .db
+        .create_session(&ws.to_string_lossy())
+        .expect("建会话");
+
+    let (status, body) = get_json(&state, &format!("/api/file?session_id={}&path=sub", s.id)).await;
+    let msg = body["error"].as_str().unwrap_or_default().to_string();
+    assert_eq!(
+        status,
+        axum::http::StatusCode::BAD_REQUEST,
+        "目录不是文件，必须拒绝: {body}"
+    );
+    assert!(
+        msg.contains("目录"),
+        "文案必须点明「这是目录」，实际: {msg}"
+    );
+    assert!(
+        !msg.contains("拒绝访问"),
+        "不得把目录说成权限问题（用户会去查 ACL，要改的却不是权限），实际: {msg}"
+    );
+
+    // 目录里的文件本身必须照常可预览（放宽不得误杀）。
+    let (fstatus, fbody) = get_json(
+        &state,
+        &format!("/api/file?session_id={}&path=sub/keep.txt", s.id),
+    )
+    .await;
+    assert_eq!(
+        fstatus,
+        axum::http::StatusCode::OK,
+        "文件必须照常预览: {fbody}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

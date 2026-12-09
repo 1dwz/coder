@@ -249,6 +249,14 @@ pub(super) async fn preview_file(
         Ok(p) => p,
         Err(e) => return bad_request(e),
     };
+    // 目录不是文件：`read_text_file_lines` 对目录在 Windows 上回 `os error 5`（拒绝访问），
+    // 于是文案变成「读不了 src: 拒绝访问」——用户会去查 ACL，而真实原因是「这是个目录」。
+    // 判据放在读取之前：一次 `is_dir` 就把两种完全不同的处境分开，且不必进阻塞线程池。
+    if path.is_dir() {
+        return bad_request(format!(
+            "{rel} 是目录，不是文件；列出目录里的文件请用 /api/files?session_id=…&q=…"
+        ));
+    }
     // `line` 是 1 起的绝对行号；没给就看文件头。
     let want = q.line.unwrap_or(1).max(1);
     let (start, end) = preview_window(want);
