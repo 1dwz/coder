@@ -17,7 +17,7 @@ Qoder 的 Goal 是一个 **Stop hook 驱动的续跑循环**：目标状态在 `
 
 ### 续跑提示 · `N8l`（`HCA`；kind = `full`）
 
-`renderContinuationPrompt()`；当 `H8l` 段落被 `Xct` 使用后，`H8l` 原文本仍可从 N8l 的公共尾段 `Olo` 推出（两者共享同一尾段，见 §1.8）。
+`renderContinuationPrompt()`；当 `H8l` 段落被 `Xct` 使用后，`H8l` 原文本仍可从 N8l 的公共尾段 `Olo` 推出（两者共享同一尾段，见下面「公共尾段 · `Olo`」一节）。
 
 ```text
 Continue working toward the active thread goal.
@@ -706,7 +706,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 
 > 本节在实现完成后补写。凡与上文原文**不一致**之处逐条列在这里；没有列出的分支即为逐条对应。
 
-### 1.13 子 Goal 的结论：原文里**没有**（不是待验证）
+### 8.0 子 Goal 的结论：原文里**没有**（不是待验证）
 
 用户目标里列的「子 Goal / 子任务的层级关系与依赖逻辑」在 Qoder 的 Goal 系统里**不存在**，证据三路互相印证：
 
@@ -717,7 +717,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 一次全文检索（`docs/goal-templates.json` 41 条原文 + 静态关键词扫描）：`child goal` / `sub-goal` / `sub_goal` / `subGoal` / `parentGoal` / `childGoals` / `goalTree` / `dependsOn` / `goalDependencies` / `autoSplit` 全部 0 命中；`dependent` 63 处全是 JSON Schema 的 `dependentSchemas/dependentRequired`、git 的 `--independent` 等无关语境。
 
 **因此**：Coder 侧「同会话至多一个目标 + 无层级字段」与原文同构；**不**额外发明子目标树或依赖调度（那会引入原文没有的状态与分支，属于偏离复刻）。会话之间是天然并列关系（Qoder 无跨会话目标链，Coder 也按会话各存一行）。
-## 八、复刻落点与差异报告8.1 逐分支落点
+### 8.1 逐分支落点
 
 | Qoder 原文 | Coder 实现 | 守它的用例（`goal/tests.rs` 等） |
 | --- | --- | --- |
