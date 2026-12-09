@@ -922,6 +922,18 @@
   cursor: pointer;
 }
 
+/*
+ * 候选被截断时的说明行（`@` 只展示前 N 条）。
+ *
+ * 与 `--empty` 同一位置、同一声调，但**不抢**候选行的视觉：它说的是「还有更多」，
+ * 而不是「什么都没有」。不带底边线，避免看起来像一条可选候选。
+ */
+.f-composer__pop-note {
+  padding: 2px var(--sp-2) 4px;
+  color: var(--text-faint);
+  font-size: var(--fs-115);
+}
+
 .f-composer__pop-key {
   font-family: var(--font-mono);
   color: var(--bright);

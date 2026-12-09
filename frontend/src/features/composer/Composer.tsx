@@ -40,6 +40,24 @@ import { decidePaste, spillInsertText, spillNotice } from '@/features/composer/p
 import { isImeComposing } from '@/text/keyboard'
 
 /**
+ * `@` 候选一次展示几条。
+ *
+ * 与 `mention.ts::buildFileCandidates` 的缺省值**必须相等**（那边不传就按 8 切）：
+ * 这里用它判「列表是不是被截了」，两边漂移就会在「刚好 8 条」时静默不提示。
+ * `mention.test.ts` 的「缺省上限与界面判据同值」钉住这一对。
+ */
+const FILE_CANDIDATE_LIMIT = 8
+
+/**
+ * 后端 `GET /api/files` 单次返回上限（`routes/files.rs::FILE_LIST_LIMIT`）。
+ *
+ * 前端拿不到这份清单的完整度：超过 200 个工作区里，靠后的文件**搜名字也搜不到**。
+ * 两个用途：① `@` 无匹配时把它写进提示（否则用户会把「没列进来」当成「真没有」）；
+ * ② 它是**展示**值，不参与筛选；真的需要改它时先改后端。
+ */
+const FILE_LIST_LIMIT = 200
+
+/**
  * 输入区：Enter 发送 / Shift+Enter 换行 / Esc 停止 / @ 引用文件 / / 命令与技能 / 图片三入口。
  *
  * 五条关键判据（都来自旧实现的真实踩坑）：
@@ -584,7 +602,25 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
       ) : null}
 
       {pop && candidates.length > 0 ? (
-        <ul className="f-composer__pop" role="listbox" aria-label={pop.kind === '@' ? '引用文件' : '命令与技能'}>
+        <>
+          {/*
+            **截断提示放在列表外面、列表之前**（而不是列表末尾）：
+            ① 它是「列表被截了」的说明，不是一条候选（在列表里会被读屏读成第 N 项）；
+            ② 列表已在底部贴输入区，再在它下面插一行会把候选挤动（输入区高度的即时变化比
+               一行提示更刺眼）。放上面只在「候选从不满到满」时跳一次。
+          */}
+          {pop.kind === '@' && candidates.length === FILE_CANDIDATE_LIMIT ? (
+            /*
+             * `useMemo` 里已 `slice(0, 8)`：一个常见关键词（`src` / `test`）能匹配上百个文件，
+             * 而列表没有任何提示——用户会以为「就这 8 个」，分不清「清单不全」与「真只有这几个」。
+             * `↑`/`↓` 的循环边界同样在这个上限上（`candidates.length`）。
+             * 与 `list_dir` 的「共见 N / 已列出 M」同一把尺：截断必须给可执行出口。
+             */
+            <div className="f-composer__pop-note" role="status">
+              只显示前 {FILE_CANDIDATE_LIMIT} 条：继续输入以缩小范围，或直接手写 @相对路径
+            </div>
+          ) : null}
+          <ul className="f-composer__pop" role="listbox" aria-label={pop.kind === '@' ? '引用文件' : '命令与技能'}>
           {/*
             分组渲染：`/` 的候选来自两个来源（流程命令 / 技能），混成一列就分不清
             「点下去会发生什么」。分组顺序与 `SLASH_GROUPS` 同源。
@@ -648,6 +684,7 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
                 </li>
               ))}
         </ul>
+        </>
       ) : pop && candidates.length === 0 && filesFailure && !filesFailureMuted ? (
         /*
          * 文件清单**拉取失败**与「真的没有匹配」是两件事，不能都说成「没有匹配」。
@@ -671,7 +708,7 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
         <div className="f-composer__pop f-composer__pop--empty" role="status">
           {pop.kind === '/'
             ? `没有匹配「/${pop.query}」的命令或技能`
-            : `没有匹配「${pop.query}」的文件`}
+            : `没有匹配「${pop.query}」的文件（清单最多列 ${FILE_LIST_LIMIT} 条，可直接手写 @相对路径）`}
         </div>
       ) : null}
 

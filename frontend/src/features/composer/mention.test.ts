@@ -129,6 +129,20 @@ describe('buildFileCandidates', () => {
     expect(items[0]?.insert).toBe('@src/features/composer/Composer.tsx ')
     expect(items[0]?.group).toBeNull()
   })
+
+  /**
+   * 缺省上限必须等于界面用到的那个值（`Composer.FILE_CANDIDATE_LIMIT = 8`）。
+   *
+   * 界面靠 `candidates.length === FILE_CANDIDATE_LIMIT` 判「列表被截了、要不要提示」。
+   * 两边漂移的症状很隐蔽：只在「刚好 N 条」时静默不提示（或少提示一次），
+   * 而大仓库里这恰好是最常见的形态。
+   *
+   * 反向对照：把这里的缺省值改成 5 → 本用例红（实际返回 8 条）。
+   */
+  it('缺省上限与界面判据同值（都是 8）', () => {
+    const files = Array.from({ length: 20 }, (_, i) => `file-${i}.ts`)
+    expect(buildFileCandidates('', files)).toHaveLength(8)
+  })
 })
 
 describe('spliceTrigger：替换触发段', () => {

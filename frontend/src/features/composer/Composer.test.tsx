@@ -224,6 +224,45 @@ describe('输入区：/ 命令与技能补全', () => {
     await waitFor(() => expect(screen.getByText(/没有匹配/)).toBeTruthy())
   })
 
+  it('@ 候选满屏时要说明只列了几条，而不是假装“就这 8 个”', async () => {
+    // 一个常见关键词（`src`）在大仓里能匹配上百个文件，界面只 `slice(0, 8)`。
+    // 列表底部没有任何提示时，用户分不清「清单不全」与「真只有这 8 个」。
+    //
+    // 反向对照：把 `candidates.length === FILE_CANDIDATE_LIMIT` 那个分支删掉 → 本用例红；
+    // 把它改回 `> FILE_CANDIDATE_LIMIT`（永远不成立）→ 本用例同样红。
+    const files = Array.from({ length: 50 }, (_, i) => `src/mod-${i}.ts`)
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchInterval: false, staleTime: Infinity } },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const path = String(url)
+        if (path.startsWith('/api/files')) return new Response(JSON.stringify(files), { status: 200 })
+        if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
+        if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
+        if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [], dirs: [] }), { status: 200 })
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+    render(
+      <QueryClientProvider client={client}>
+        <Composer sessionId="s1" cwd="D:\\ws\\demo" />
+      </QueryClientProvider>,
+    )
+    const ta = screen.getByRole('textbox', { name: '输入消息' }) as HTMLTextAreaElement
+    fireEvent.change(ta, { target: { value: '@src' } })
+    await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(8))
+    expect(screen.getByText(/只显示前 8 条/)).toBeTruthy()
+
+    // 能筛到 8 条以下时不能还挂着这句话（它说的是「被截了」）。
+    // `src/mod-1` 能匹配 11 条（mod-1 / mod-10..mod-19），仍超 8 条——必须再收窄一次，
+    // 否则这一句就在它**确实**被截的情况下消失，反过来也是错。
+    fireEvent.change(ta, { target: { value: '@src/mod-1.ts' } })
+    await waitFor(() => expect(screen.queryByText(/只显示前 8 条/)).toBeNull())
+    expect(screen.getAllByRole('option')).toHaveLength(1)
+  })
+
   /**
    * `@` 候选**拉取失败**必须原样说出原因，且不许报「没有匹配」。
    *
