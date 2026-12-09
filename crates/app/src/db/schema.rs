@@ -6,10 +6,13 @@
 //! `SCHEMA_VERSION` 判定：相同直接用；全新安装建表；旧版本 `VACUUM INTO` 归档成
 //! `data.db.rebuild-<stamp>` 后重建空库；比程序新则拒绝启动。
 //!
+//! **v1 是重设后的基线**（2026-12-09）：此前的 v1..v17 只在版本历史里留一行说明，
+//! 库里不再保留任何升级路径。这条线之后加列/加索引即 +1，仍走归档重建。
+//!
 //! `messages` 的列序即 [`row_to_message`] 的取值下标，新增列一律追加到末尾
 //! （`sessions` 同理，见 `SESSION_COLUMNS`）。
 //!
-//! # 结构审查的三条刻意决定（v17 逐条复核过，别逆着改）
+//! # 结构审查的四条刻意决定（v1 基线逐条复核过，别逆着改）
 //!
 //! 1. **不开 `PRAGMA foreign_keys`**。删会话后执行器要到下一个协作点才停，中间仍会往已删
 //!    会话写 `messages` / `run_events`（`storage.rs::prune_orphan_rows_on` 就是给这些行收尸的）。
@@ -24,6 +27,10 @@
 //!    `background_task` / `subagent_result` / `workspace_files` …），新增一种注入段不该要求
 //!    一次「旧库归档重建」。`runs.status` 相反：那六个值是部分索引与十余条 SQL 硬编码引用的
 //!    封闭集合，写错不报错却会让会话永久锁死或永久不锁，因此必须由 CHECK 兜住。
+//! 4. **每条封闭集合都由 CHECK 兜住**（v1 基线补齐）：`messages.role` / `runs.status` /
+//!    `scheduled_tasks.kind` 三个字符串枚举，`run_inputs.consumed` / `run_execs.ok` /
+//!    `scheduled_tasks.enabled` 三个布尔列。判据是「拼错的值会不会让功能静默失效」，
+//!    会，就必须让 SQLite 当场拒写。**开放集合一律不加**（见上一条的 `kind`）。
 
 use super::*;
 
@@ -54,7 +61,12 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
         CREATE TABLE IF NOT EXISTS messages(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT NOT NULL,
-            role TEXT NOT NULL,
+            -- 四态封闭集合：`user` / `assistant` / `tool` / `summary`（压缩摘要行）。
+            --
+            -- 与 `kind` 相反，`role` 是**封闭**的：它同时是 LLM 协议字段（上游要按它组装
+            -- 请求体），多一个值就等于发一份上游不认的请求。拼错的形态是静默的——
+            -- 行照写、历史照读，只是那一轮上下文被上游忽略或被判成非法请求。
+            role TEXT NOT NULL CHECK (role IN ('user','assistant','tool','summary')),
             content TEXT,
             tool_calls TEXT,
             tool_call_id TEXT,
@@ -122,7 +134,10 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             content TEXT NOT NULL,
             images TEXT,
             kind TEXT,
-            consumed INTEGER NOT NULL DEFAULT 0,
+            -- 布尔列由 CHECK 收成 0/1：写入侧恒传 bool，但 SQL 里任何一处写成字符串
+            -- （'false' / 'true'）SQLite 都会**照收**，而读侧按 `!= 0` 判定 ⇒ 'false'
+            -- 被读成「已消费」，待补注入的输入从此静默消失。
+            consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed IN (0,1)),
             message_id INTEGER,
             created_at TEXT NOT NULL
         );
@@ -217,7 +232,10 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             tool TEXT NOT NULL,
             detail TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            ok INTEGER NOT NULL DEFAULT 1,
+            -- 同 `run_inputs.consumed`：交付门禁按 `ok=1` / `ok=0` 两侧判定，
+            -- 而 SQLite 会把 'false' 存成字符串——那一行在两条判据里**都不存在**，
+            -- 于是「跑过且失败」退化成「一次都没试」或反之，且没有任何报错。
+            ok INTEGER NOT NULL DEFAULT 1 CHECK (ok IN (0,1)),
             PRIMARY KEY(run_id, tool, detail)
         );
         -- 定时任务：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
@@ -238,9 +256,13 @@ pub(in crate::db) fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             cwd TEXT NOT NULL,
             prompt TEXT NOT NULL,
             -- 'cron'（spec = 5 字段表达式）或 'interval'（spec = 秒数）
-            kind TEXT NOT NULL,
+            --
+            -- 封闭集合：这两个字面量被 `schedule::parse` 与 `next_run_at` 的计算共同引用，
+            -- 拼错一个值不报错，只会让那条任务**永不触发**（每轮 tick 解析失败后被跳过，
+            -- 而 `last_error` 只在触发时才有机会写），症状是「定时任务配好了但从不运行」。
+            kind TEXT NOT NULL CHECK (kind IN ('cron','interval')),
             spec TEXT NOT NULL,
-            enabled INTEGER NOT NULL DEFAULT 1,
+            enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
             -- 下一次触发的 Unix 秒；0 = 尚未计算
             next_run_at INTEGER NOT NULL DEFAULT 0,
             -- 该任务专属会话：首次触发时创建，之后每次触发都复用它（用户点得进去）

@@ -7,6 +7,7 @@ import type {
   Health,
   MessagesResponse,
   ModelCatalogResponse,
+  LocalDiscoveryResponse,
   RunRow,
   RunStatus,
   RunsResponse,
@@ -789,6 +790,20 @@ export const api = {
       '/api/model-catalog/reload',
       { method: 'POST', timeoutMs: 120_000 },
     ),
+
+  /**
+   * 从网关发现模型并**直接落库**（只补不覆盖）。
+   *
+   * key 由服务端持有：本机网关的 key 走后端常量，前端不接触任何凭据。
+   * 传 `{}` 即用本机默认网关（`http://127.0.0.1:3099/v1` + 内置 key）。
+   * 超时给 30s：服务端那次请求的硬上限是 8s，加上读改写库仍有富余。
+   */
+  discoverLocalModels: (opts: { baseUrl?: string; apiKey?: string } = {}) =>
+    request<LocalDiscoveryResponse>('/api/model-catalog/local', {
+      method: 'POST',
+      body: { base_url: opts.baseUrl ?? '', api_key: opts.apiKey ?? '' },
+      timeoutMs: 30_000,
+    }),
 
   // ---- 后台任务（设置弹窗「运行」分区） ----
   tasks: (opts: { status?: string; limit?: number; signal?: AbortSignal } = {}) =>

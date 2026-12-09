@@ -31,6 +31,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 
+/// 本地网关模型自动发现（`GET {base}/models` → 有数据的条目并进模型列表）。
+pub mod discovery;
+
 /// `settings` 表里「值是 JSON 数组」的键的统一读法。
 ///
 /// 唯一目的是把「读库失败」与「没有值/值已损坏」分开：前者必须上抛，否则消费方的

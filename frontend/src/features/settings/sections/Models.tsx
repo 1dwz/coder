@@ -6,6 +6,7 @@ import { useNotice } from '@/state/notify'
 import { useModelCatalog } from '@/state/query'
 import { Badge, Button, Field, Modal } from '@/ui'
 import { Grid, LoadError, Loading, Section, errText } from '@/features/settings/ui'
+import { DiscoverModelsButton } from '@/features/settings/sections/DiscoverModelsButton'
 import {
   UPSTREAM_PROTOCOL,
   buildThinkingMap,
@@ -374,6 +375,20 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
       desc="每个模型 = 上游地址 + Key + Model ID + 能力参数。用途绑定只能选这里的模型。"
       actions={
         <>
+          {/*
+            「发现本地模型」：读本机网关的 `/v1/models`，只把**有真实元数据**的条目
+            只补不覆盖地并进来。服务端做这件事，key 不进前端（见
+            `crates/app/src/settings/discovery/mod.rs` 的模块文档）。
+
+            列表非空时也留这个按钮：用户新增一个网关后想「补齐这个网关的模型」就靠它；
+            落库规则保证已有条目一个字段都不会被动。
+          */}
+          <DiscoverModelsButton
+            settings={settings}
+            disabled={busy}
+            onSaved={onSaved}
+            onBusy={setBusy}
+          />
           <Button size="sm" disabled={busy} onClick={() => setForm({ draft: emptyModel() })}>
             ＋ 添加模型
           </Button>
@@ -381,7 +396,10 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
       }
     >
       {settings.llm_models.length === 0 ? (
-        <p className="f-set__hint">还没有配置任何模型。点右上「＋ 添加模型」开始。</p>
+        <p className="f-set__hint">
+          还没有配置任何模型。点右上「发现本地模型」从本机网关
+          （<code>http://127.0.0.1:3099/v1</code>）自动导入，或「＋ 添加模型」手工配置。
+        </p>
       ) : null}
       <ul className="f-set__models">
         {settings.llm_models.map((m, index) => {

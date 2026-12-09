@@ -205,6 +205,86 @@ pub(in crate::routes) async fn model_catalog_search(
     .into_response()
 }
 
+/// 本地网关模型发现（`POST /api/model-catalog/local`）。
+///
+/// 请求体：`{ base_url?, api_key? }`。缺省值只用于**本机网关**（`LOCAL_GATEWAY`），
+/// 不是「随便猜一个上游」——设置页的「发现本地模型」按钮就是这么调的。
+///
+/// 行为：请求 `{base}/models` → 只留「有数据」的条目 → **只补不覆盖**地并入模型列表 →
+/// 落库。返回 `{discovered, added, usable, total, skipped, models, active}`。
+///
+/// 为什么写库（而不是只回一份候选让前端自己 PUT）：前端拿到的 `LlmModel` 与后端
+/// `ModelCfg` 是两份结构，前端再序列化一遍必然漂移；而且「补哪些、留哪些」的判据
+/// （按 name 去重、不覆盖用户手改的字段）属于服务端规则，写在前端就成了第二份实现。
+pub(in crate::routes) async fn discover_local_models(
+    State(state): State<SharedState>,
+    Json(req): Json<LocalDiscoveryReq>,
+) -> Response {
+    let base = if req.base_url.trim().is_empty() {
+        crate::settings::discovery::LOCAL_GATEWAY.to_string()
+    } else {
+        req.base_url.trim().to_string()
+    };
+    let key = if req.api_key.trim().is_empty() {
+        crate::settings::discovery::LOCAL_GATEWAY_KEY.to_string()
+    } else {
+        req.api_key.trim().to_string()
+    };
+    let discovered = match crate::settings::discovery::discover(&state.http, &base, &key).await {
+        Ok(d) => d,
+        Err(e) => return server_err(e.context("发现本地模型失败")),
+    };
+
+    // 读—改—写回整份：`llm_models` 是单键 JSON 数组，只补不覆盖需要看到全量。
+    // 读失败必须上抛（`load_models` 读失败会返回空表 ⇒ 覆盖掉用户全部配置）。
+    let mut models = match state.db.get_setting("llm_models") {
+        Ok(Some(raw)) if !raw.trim().is_empty() => {
+            match serde_json::from_str::<Vec<crate::settings::ModelCfg>>(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    // 解析失败不得当成空表继续写：那会把一份坏值覆盖成「只有新发现的模型」，
+                    // 用户原有的条目全部消失，且没有任何错误提示。
+                    return server_err(
+                        anyhow::anyhow!(e).context("库里 llm_models 不是合法 JSON，拒绝覆盖写入"),
+                    );
+                }
+            }
+        }
+        Ok(_) => Vec::new(),
+        Err(e) => return server_err(e.context("读取现有模型列表失败，未做任何改动")),
+    };
+    let before = models.len();
+    let added = crate::settings::discovery::merge_into(&mut models, &discovered.models);
+    let active = crate::settings::default_model_name_checked(&state.db).unwrap_or_default();
+    // 没有任何新增时也写一次：这一步是幂等的，且能让「发现成功但已全部存在」与
+    // 「发现失败」在界面之外可区分（写库成功即真实）。
+    if added > 0 || models.len() != before {
+        if let Err(e) = crate::settings::save_models(&state.db, &models, &active) {
+            return server_err(e.context("保存模型列表失败"));
+        }
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "endpoint": discovered.endpoint,
+        "total": discovered.total,
+        "usable": discovered.usable,
+        "added": added,
+        "skipped": discovered.skipped,
+        "models": discovered.models,
+        "active": active,
+    }))
+    .into_response()
+}
+
+/// `POST /api/model-catalog/local` 的请求体。
+#[derive(Deserialize)]
+pub(in crate::routes) struct LocalDiscoveryReq {
+    #[serde(default)]
+    pub(in crate::routes) base_url: String,
+    #[serde(default)]
+    pub(in crate::routes) api_key: String,
+}
+
 /// 手动刷新模型目录（`POST /api/model-catalog/reload`）。
 ///
 /// 与 `POST /api/mcp/reload` 同口径：不必等下一轮维护。失败返回 500 并保留现有缓存。

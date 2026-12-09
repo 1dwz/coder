@@ -21,6 +21,8 @@ mod run_execs;
 mod goals;
 mod inputs;
 mod messages;
+/// schema 版本闸门与逐级迁移链（`v1 → … → LATEST`），见其模块文档。
+mod migrations;
 mod runs;
 /// 定时任务（`scheduled_tasks` 表）：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
 mod scheduled;

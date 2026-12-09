@@ -4,22 +4,27 @@
 
 use super::*;
 
-/// 权威 schema 的版本号。**任何**改动 [`create_schema`] / [`create_indexes`] 的提交都必须 +1。
+/// 权威 schema 的版本号。**任何**改动 [`create_schema`] / [`create_indexes`] 的提交都必须 +1，
+/// 并在 `migrations.rs` 的 `MIGRATIONS` 里补一步。
 ///
 /// 版本号是「库结构与代码是否匹配」的唯一判据，见 [`Db::open`]：相同 → 直接用；
-/// 全新安装 → 建表；比程序新 → 拒绝启动；其余一律归档成 `data.db.rebuild-<stamp>`
-/// 后重建空库（**不做跨版本迁移**，见 `schema.rs` 模块文档）。
+/// 全新安装 → 建表；比程序新 → 拒绝启动；其余走 [`crate::db::migrations`] 的**逐级迁移链**
+/// （`vN → vN+1 → … → LATEST`），迁移前落一份 `data.db.premigrate-<stamp>` 快照。
 ///
-/// 版本历史（只记「升级时用户能感知到什么」与「为什么值得破一次重建」）：
+/// # 版本的语义（2026-12-09 重设）
 ///
-/// - v16：2026-12 删除迁移层后的基线（11 张业务表 + `settings`）。
-/// - v17：结构审查后的访问路径升级——`runs.status` 六态 CHECK；补 6 条被真实查询用到
-///   但此前缺失的索引（`sessions(updated_at)` / `sessions(cwd)` / `messages(session_id,kind)` /
-///   `messages(session_id,id)` / `messages` 的工具图片部分索引 / `runs(status)`）；
-///   连接层补 `PRAGMA journal_size_limit`（WAL 自动 checkpoint 后也收缩）与
-///   维护轮 `PRAGMA optimize`（规划器统计跟随数据分布与索引变化更新）。
-///   升级时旧库按既有口径归档重建（`data.db.rebuild-<stamp>`）。
-pub(crate) const SCHEMA_VERSION: i64 = 17;
+/// 计数从这一轮重新开始，且**v1 是「重设前的最后形状」**（13 张表、封闭集合无 CHECK），
+/// v2 才是当前代码的形状（补上五个 CHECK）。这样迁移链 `v1 → v2` 真实存在，
+/// 「迁移不丢数据」才有可验证的对象；旧编号世代的库（16 / 17）结构上等于 v1，
+/// 因此天然落进同一级迁移，不需要另写兼容代码。
+///
+/// - v1..v17（旧计数）：结构从「sessions + messages」长到 13 张表；末段补了
+///   `runs.status` 六态 CHECK 与六条真实查询用到的索引。旧计数下每次升版都走
+///   「归档 + 重建」，2026-12-09 那次 v16→v17 就是这样把用户数据归档成
+///   `data.db.rebuild-<stamp>` 的——**这条口径已被迁移链取代**。
+/// - **v2（本次）**：给五个封闭集合补 CHECK（`messages.role`、`scheduled_tasks.kind` /
+///   `enabled`、`run_inputs.consumed`、`run_execs.ok`），把「拼错的值静默失效」挡在写入侧。
+pub(crate) const SCHEMA_VERSION: i64 = 2;
 
 /// 归档旧库副本，返回时间戳。
 ///
@@ -28,12 +33,14 @@ pub(crate) const SCHEMA_VERSION: i64 = 17;
 ///
 /// 归档失败**必须上抛**：调用方随后会删除原库，没有副本就删等于静默丢数据。
 /// **不按数量回收**：它可能是这台机器上最后一份含用户数据的副本，是回滚点而非缓存。
-fn archive_for_rebuild(conn: &Connection, db_path: &Path) -> anyhow::Result<String> {
-    snapshot_database(conn, db_path, "rebuild")
-}
-
-/// `VACUUM INTO` 一份完整快照到 `<db>.rebuild-<stamp>`。
-fn snapshot_database(conn: &Connection, db_path: &Path, kind: &str) -> anyhow::Result<String> {
+///
+/// 迁移层的快照走同一份实现（`migrations::snapshot_database`），两条路径的副本形态必须一致：
+/// 回滚时人只会按文件名找，形态分叉会让「哪份能用」变成猜测。
+pub(crate) fn snapshot_database(
+    conn: &Connection,
+    db_path: &Path,
+    kind: &str,
+) -> anyhow::Result<String> {
     let stamp = crate::clock::stamp_millis();
     let dest = db_path.with_file_name(format!(
         "{}.{kind}-{stamp}",
@@ -48,66 +55,6 @@ fn snapshot_database(conn: &Connection, db_path: &Path, kind: &str) -> anyhow::R
     tracing::info!(snapshot = %dest.display(), kind, "已落数据库快照");
     Ok(stamp)
 }
-
-/// 删除库的三个文件（主库 + `-wal` + `-shm`）。
-///
-/// 只在**归档副本已经落盘**之后调用（见 [`archive_for_rebuild`]），且调用前必须
-/// 已 `drop` 连接——Windows 上打开中的文件不能删除。
-///
-/// `-wal` / `-shm` 必须一起删：只删主库会留下一份含旧事务的 WAL，重建出的空库
-/// 打开时可能回放它。文件不存在不算错误。
-fn remove_db_files(db_path: &Path) -> anyhow::Result<()> {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut p = db_path.as_os_str().to_owned();
-        p.push(suffix);
-        let p = std::path::PathBuf::from(p);
-        match std::fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("删除旧库文件失败: {}", p.display())),
-        }
-    }
-    Ok(())
-}
-
-/// 读 `PRAGMA user_version`，**失败必须上抛**（不能像 [`pragma_i64`] 那样压成 0）。
-///
-/// 这条是 2026-11-20 数据丢失事故的判据分界：`pragma_i64` 的「失败返回 0」对
-/// `page_count` 这类维护读数是合理默认值，但对版本闸门是灾难——「读不出来」与
-/// 「版本号是 0」被压成同一个值，后者意味着「删库重建」。
-fn read_user_version(conn: &Connection) -> anyhow::Result<i64> {
-    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-        .context(
-            "读取 PRAGMA user_version 失败（库可能已损坏或被独占锁住），已保留原文件、拒绝启动",
-        )
-}
-
-/// 库里一张用户表都没有（= 全新安装刚建出来的空文件，而不是「有数据但版本旧」）。
-///
-/// 判据只数 `type='table'` 且名字不以 `sqlite_` 开头的行：SQLite 自己会建
-/// `sqlite_sequence` 之类的内部表，把它们数进来会让「空库」永远判成「有数据」。
-fn is_empty_database(conn: &Connection) -> anyhow::Result<bool> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(n == 0)
-}
-
-/// 库真的能被 SQLite 读吗：能查出 `sqlite_master` 才算。
-///
-/// 为什么不能只看 [`read_user_version`] 成功与否：新建的空库对任何 PRAGMA 都会返回
-/// 合法值，但「文件不是 SQLite」的形态在 `Connection::open` 时是**惰性**失败的
-/// （SQLite 不校验文件头，第一次真正读页才报 `file is not a database`）。
-/// 因此必须主动读一次真实表结构；读不到就是「不是库」，而不是「版本号不同」。
-fn is_sqlite_database(conn: &Connection) -> bool {
-    conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
-        r.get::<_, i64>(0)
-    })
-    .is_ok()
-}
-
 impl Db {
     /// 取数据库连接锁。
     ///
@@ -137,54 +84,20 @@ impl Db {
         let conn = Connection::open(&db_path)
             .with_context(|| format!("打开数据库失败: {}", db_path.display()))?;
 
-        // — schema 版本闸门：相同直接用；全新安装建表；其余归档重建；库比程序新拒绝 —
+        // — 启动前的两段闸门：只读预检 → 连接层 PRAGMA → 迁移 —
         //
-        //   ① `user_version == SCHEMA_VERSION` → 直接用；
-        //   ② **全新安装**（版本号 0 且库里一张表都没有）→ 直接建表，不落归档；
-        //   ③ `found > SCHEMA_VERSION`（库比程序新）→ **Err，保留原文件**。
-        //      这只意味着 exe 被换回了旧版——重建会把新版数据全部归档掉，绝不允许；
-        //   ④ 读不出 `user_version` / 不是 SQLite → Err 上抛并保留原文件；
-        //   ⑤ 其余（旧版本）→ `VACUUM INTO` 归档成 `data.db.rebuild-<stamp>`，
-        //      删三件套，重建空库。**不做跨版本迁移**（不保留兼容代码）。
-        //
-        // **归档是改动原库的前置条件，不是可选项**：删除之前快照必须已经落盘，
-        // 否则一次失败的快照就等于静默丢数据。
-        //
-        // 「全新安装」这一支不能省：新库的 `user_version` 天然是 0，若不区分，
-        // 每次首次启动都会给自己造一份归档垃圾。
+        // 顺序不能换：
+        // ① `preflight` **只读**，回答「这个文件能不能动」（不是 SQLite / 版本比程序新 →
+        //    拒绝启动且一个字节都不改）。它必须在 PRAGMA 之前：`journal_mode=WAL` 会改
+        //    文件头，先设再拒绝启动就违反了「保留原文件」这条承诺；
+        // ② `auto_vacuum` 是持久化属性且只在「库里还没有表」时可设，因此必须排在
+        //    `prepare`（会建表/重建表）之前；
+        // ③ `prepare` 做实际的建表或逐级迁移。
         let mut conn = conn;
-        let found = read_user_version(&conn)?;
-        let empty_file = found == 0 && is_empty_database(&conn)?;
-        if found != SCHEMA_VERSION && !empty_file {
-            if !is_sqlite_database(&conn) {
-                anyhow::bail!(
-                    "{} 不是可用的 SQLite 数据库（读不出 sqlite_master），已保留原文件、拒绝启动。                     文件名不是 data.db 时请人工检查；确实要重建请先把它移走再启动。",
-                    db_path.display()
-                );
-            }
-            if found > SCHEMA_VERSION {
-                anyhow::bail!(
-                    "数据库 schema 版本 v{found} 比程序新（程序期望 v{SCHEMA_VERSION}）：\
-                     可执行文件被换回了旧版。已保留原文件、拒绝启动（重建会把新版数据归档掉）。"
-                );
-            }
-            let stamp = archive_for_rebuild(&conn, &db_path)?;
-            tracing::warn!(
-                found,
-                want = SCHEMA_VERSION,
-                snapshot = %stamp,
-                "数据库 schema 版本不符（v{found} → v{SCHEMA_VERSION}）：旧库已归档为 data.db.rebuild-{stamp}，重建空库"
-            );
-            // 必须先释放连接：Windows 上打开中的文件不能删除。
-            drop(conn);
-            remove_db_files(&db_path)?;
-            conn = Connection::open(&db_path)
-                .with_context(|| format!("重建数据库失败: {}", db_path.display()))?;
-        }
+        let preflight_version = migrations::preflight(&conn)?;
 
         // auto_vacuum=INCREMENTAL：让删除会话/清理事件后回收的空闲页可被 incremental_vacuum
-        // 交还文件系统，避免库文件只涨不缩。**必须在建表之前设置**（表一旦存在就改不动，
-        // 改完还要 VACUUM 才生效）。
+        // 交还文件系统，避免库文件只涨不缩。
         conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         // WAL：读写并发（主 run 事件写入与 SSE 订阅端重放不再互相阻塞）。
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -204,11 +117,34 @@ impl Db {
         // 取值 64 MB：远高于单轮任务的正常 WAL 量（实测 MB 级），又拦住失控增长。
         conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
 
-        // 建表 → 建索引（顺序强制：索引引用的列必须先存在）→ 打上版本号。
-        // DDL 带 `IF NOT EXISTS`，对版本号已相同的库是空操作。
-        create_schema(&conn)?;
-        create_indexes(&conn)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        // — schema 版本闸门：**在启动服务之前**完成检测与升级 —
+        //
+        // 全部规则收敛在 `db::migrations::prepare`，这里只负责转调与本文件的少量日志：
+        // 判据写两处必然漂移，而漂移的后果是「结构已变、版本没变」这类只能运行时暴露的缺陷。
+        let report = migrations::prepare(&mut conn, &db_path)?;
+        debug_assert_eq!(
+            report.from, preflight_version,
+            "预检与迁移读到的版本必须一致"
+        );
+        if report.rebuilt {
+            tracing::warn!(
+                from = report.from,
+                to = report.to,
+                "数据库结构无法迁移，已归档旧库并重建空库"
+            );
+        }
+        if report.migrated {
+            tracing::info!(
+                from = report.from,
+                to = report.to,
+                snapshot = ?report.snapshot,
+                "数据库已升级到当前版本"
+            );
+        }
+
+        // 建表 → 建索引在 `migrations::prepare` 里已按分支各跑过一遍（它的每一支都以
+        // 「结构已对齐当前代码」结束），此处不再重复：重复调用虽由 `IF NOT EXISTS` 兜住，
+        // 但「谁负责建表」有两个作者时，分支判断迟早漂移。
 
         // ── 启动维护：三步都**只是空间优化，失败绝不致命** ──────────────────
         //

@@ -770,6 +770,28 @@ export type ModelCatalogResponse = {
   results: CatalogEntry[]
 }
 
+/**
+ * 本地网关模型发现结果（`POST /api/model-catalog/local`）。
+ *
+ * `usable` 是「有真实元数据的条目数」，`total` 是上游返回的全部条目数——
+ * 两者不等是常态（占位行没有上下文/输出，无法调用）。`skipped` 给出每条被跳过的原因，
+ * 界面据此解释「为什么少了这些」而不是让用户以为发现失败。
+ */
+export type LocalDiscoveryResponse = {
+  ok: boolean
+  /** 实际请求的 models 端点（回显，便于确认打到了哪个地址）。 */
+  endpoint: string
+  total: number
+  usable: number
+  /** 本次实际新增的条数（已存在的按 `(base_url, model)` 判重跳过）。 */
+  added: number
+  skipped: { id: string; reason: string }[]
+  /** 发现到的模型配置（已含 base_url / api_key）。 */
+  models: LlmModel[]
+  /** 发现后的默认模型名（空 = 未设置）。 */
+  active: string
+}
+
 // ---- 后台任务（GET /api/tasks） ----
 
 /**

@@ -1,4 +1,4 @@
-//! 路由表：71 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：72 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -103,6 +103,9 @@ pub fn router() -> Router<SharedState> {
         // `boot.rs::spawn_maintenance` 维护，这两个端点只读/触发一次拉取。
         .route("/api/model-catalog", get(model_catalog_search))
         .route("/api/model-catalog/reload", post(model_catalog_reload))
+        // 本地网关模型发现：读 `{base}/models`，只把「有数据」的条目**只补不覆盖**地
+        // 并进模型列表。key 走服务端（不进前端），字段映射只有一份实现。
+        .route("/api/model-catalog/local", post(discover_local_models))
         .route(
             "/api/tools",
             get(catalog::list_tools)

@@ -195,6 +195,15 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
     // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
     spawn_maintenance(state.clone());
 
+    // 首次启动的模型自举：模型列表为空时，从本机网关发现一次并落库。
+    //
+    // **只在这个条件下动手**：`llm_models` 非空时一个字段都不碰——那是用户配置过的库，
+    // 自动发现没有资格往里塞条目（用户可能刻意只留两个模型，多塞 50 个就是灾难）。
+    // 空列表则是「刚清库 / 首次安装」，此时任何模型都没有，填进去只有收益。
+    //
+    // 失败不致命：网关没起来时启动照常，设置页可以手动再点一次「发现本地模型」。
+    autoconfig_local_models(&state).await;
+
     // 定时任务：到点检查（见 `spawn_schedule_runner` 的间隔理由）。
     spawn_schedule_runner(state.clone());
 
@@ -207,6 +216,66 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
 
     tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
     Ok(state)
+}
+
+/// 首次启动的模型自举：模型列表为空时从本机网关发现一次并落库。
+///
+/// # 为什么只在「列表为空」时动手
+///
+/// 这是唯一能自动写用户配置的条件：`llm_models` 为空意味着没有任何模型可用（既没有默认
+/// 模型也没有候选），此时不填等于服务不可用。列表非空则完全是用户的地盘——自动发现往
+/// 里塞 50 条会把「我刻意只留两个」变成一屏噪声，而那种改动**没有任何提示**。
+///
+/// # 为什么在启动期做而不是只留按钮
+///
+/// 用户清库重建后的第一件事是打开界面问一句话；此时没有模型意味着**第一次交互必然失败**，
+/// 而失败信息（「没有可用模型」）指向的是「去设置页配一个」，用户还得知道要配什么。
+/// 启动期自举把这一步变成「打开就能用」。
+///
+/// 失败一律只记日志：网关没起来、key 不对、上游超时都不该阻止服务启动——设置页有手动入口。
+async fn autoconfig_local_models(state: &SharedState) {
+    let existing = match state.db.get_setting("llm_models") {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => {
+            // 读失败不猜：把「读不到」当空列表会覆盖用户配置（本仓 2026-10-29 事故同形）。
+            tracing::warn!("启动自举：读取 llm_models 失败，跳过本地模型发现: {e:#}");
+            return;
+        }
+    };
+    if !existing.trim().is_empty() && existing.trim() != "[]" {
+        tracing::debug!("启动自举：模型列表已有内容，跳过本地模型发现");
+        return;
+    }
+    let base = crate::settings::discovery::LOCAL_GATEWAY;
+    let key = crate::settings::discovery::LOCAL_GATEWAY_KEY;
+    let found = match crate::settings::discovery::discover(&state.http, base, key).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("启动自举：发现本地模型失败（可在设置页手动重试）: {e:#}");
+            return;
+        }
+    };
+    if found.models.is_empty() {
+        tracing::warn!(
+            total = found.total,
+            "启动自举：本机网关没有任何带元数据的模型（全部是占位行），未写入任何配置"
+        );
+        return;
+    }
+    let mut models: Vec<crate::settings::ModelCfg> = Vec::new();
+    let added = crate::settings::discovery::merge_into(&mut models, &found.models);
+    // 默认模型取第一条：它必须是**可用**的（`is_usable` 判 Base URL 非空，发现结果恒满足）。
+    let active = models.first().map(|m| m.name.clone()).unwrap_or_default();
+    match crate::settings::save_models(&state.db, &models, &active) {
+        Ok(()) => tracing::info!(
+            added,
+            skipped = found.skipped.len(),
+            active = %active,
+            endpoint = %found.endpoint,
+            "启动自举：已从本机网关写入模型列表"
+        ),
+        Err(e) => tracing::error!("启动自举：保存模型列表失败: {e:#}"),
+    }
 }
 
 /// 重启后的遗留状态恢复。

@@ -98,6 +98,19 @@ export function useSettingsActions() {
       await qc.invalidateQueries({ queryKey: ['modelCatalog'] })
       return r
     },
+    /**
+     * 从网关发现模型并落库（设置弹窗「模型」分区的「发现本地模型」）。
+     *
+     * **必须刷 `settings`**：这个动作改的是 `llm_models`（整份列表），不刷就得到
+     * 「提示说加了 50 个，列表里一个都没有」——服务端已经写好了，界面还停在旧快照。
+     * 也要刷 `prompt`：系统提示词里的模型身份行跟着变。
+     */
+    async discoverLocalModels(opts: { baseUrl?: string; apiKey?: string } = {}) {
+      const r = await api.discoverLocalModels(opts)
+      await qc.invalidateQueries({ queryKey: ['settings'] })
+      await qc.invalidateQueries({ queryKey: ['prompt'] })
+      return r
+    },
     /** 终止一个后台任务（进程树）。终态后清单会自己变（有任务在跑时 5s 轮询）。 */
     async cancelTask(id: string) {
       const r = await api.cancelTask(id)

@@ -458,7 +458,7 @@ fn 排期为0的定时任务也必须被捞出来() {
         .execute(
             "INSERT INTO scheduled_tasks(id,title,cwd,prompt,kind,spec,enabled,next_run_at,
                                         run_count,created_at,updated_at)
-             VALUES('s0','t',?1,'p','daily','0 9 * * *',1,0,0,?2,?2)",
+             VALUES('s0','t',?1,'p','cron','0 9 * * *',1,0,0,?2,?2)",
             rusqlite::params![r"D:\tmp", crate::clock::now_rfc3339()],
         )
         .expect("插入损坏行应成功（本用例的前提）");
