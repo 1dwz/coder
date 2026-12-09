@@ -17,7 +17,8 @@
 //!
 //! # 版本的语义（2026-12-09 重设，旧兼容代码已全部删除）
 //!
-//! 计数重新开始：**v1 是基线形状**（13 张表、封闭集合无 CHECK），v2 起每改一次结构 +1。
+//! 计数重新开始：**v1 是重设前最后一版的形状**（13 张表；`runs.status` 已有六态 CHECK，
+//! 其余五个封闭集合没有），v2 起每改一次结构 +1。
 //! 迁移链因此真实存在（`v1 → v2` 是本轮那一步），「迁移不丢数据」才有可验证的对象。
 //!
 //! **不识别任何旧编号世代的库**（旧计数的 16 / 17）：那类库的 `user_version` 大于
@@ -74,9 +75,7 @@ pub(crate) struct VersionReport {
     pub to: i64,
     /// 是否执行过迁移。`false` = 版本本就相同。
     pub migrated: bool,
-    /// 是否走了「归档 + 重建空库」的兜底。
-    pub rebuilt: bool,
-    /// 落盘快照的时间戳（`premigrate` 或 `rebuild` 的 `-<stamp>` 后缀）。
+    /// 落盘快照的时间戳（`premigrate-<stamp>` 的后缀）。
     pub snapshot: Option<String>,
 }
 
@@ -362,7 +361,8 @@ pub(crate) fn preflight(conn: &Connection) -> anyhow::Result<i64> {
     if found > LATEST {
         anyhow::bail!(
             "数据库 schema 版本 v{found} 比程序新（程序期望 v{LATEST}）：\
-             可执行文件被换回了旧版。已保留原文件、拒绝启动。"
+             可能是可执行文件被换回了旧版，或这是版本计数重设之前的旧编号库\
+             （旧世代只允许一次性人工归档重置）。已保留原文件、拒绝启动。"
         );
     }
     Ok(found)
@@ -388,7 +388,6 @@ pub(crate) fn prepare(conn: &mut Connection, db_path: &Path) -> anyhow::Result<V
             from: 0,
             to: LATEST,
             migrated: false,
-            rebuilt: false,
             snapshot: None,
         });
     }
@@ -406,7 +405,6 @@ pub(crate) fn prepare(conn: &mut Connection, db_path: &Path) -> anyhow::Result<V
             from: found,
             to: LATEST,
             migrated: false,
-            rebuilt: false,
             snapshot: None,
         });
     }
@@ -433,7 +431,6 @@ pub(crate) fn prepare(conn: &mut Connection, db_path: &Path) -> anyhow::Result<V
         from: found,
         to: LATEST,
         migrated: true,
-        rebuilt: false,
         snapshot: Some(stamp),
     })
 }

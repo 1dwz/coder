@@ -6,10 +6,10 @@ Windows 上的自托管 AI 编程服务器：Rust（axum + SQLite）后端 + Rea
 
 - 版本：`coder --version`（唯一来源 `Cargo.toml`），或 `GET /api/health` 的 `version` 字段。
 - 发版记录：[`CHANGELOG.md`](CHANGELOG.md)。
-- **数据库版本不符即归档重建，不做跨版本迁移**：`data.db` 的 `user_version` 与代码的 `SCHEMA_VERSION`
-  不符时（全新安装除外），先 `VACUUM INTO` 归档成 `data.db.rebuild-<时间戳>` 再重建空库（历史不保留，
-  副本是回滚点、不按数量回收，`/api/health` 的 `db.last_rebuild_stamp` 报出）；库比程序新则拒绝启动。
-  见 `docs/CONFIGURATION.md` §8.1。
+- **数据库升级走逐级迁移，不做归档重建**：`data.db` 的 `user_version` 低于代码的 `SCHEMA_VERSION`
+  时，先落 `data.db.premigrate-<时间戳>` 快照（回滚点，不按数量回收），再逐级迁移；每级一个事务，
+  失败回滚、库停在上一步，数据完好。版本比程序新或文件不是 SQLite 时拒绝启动并保留原文件。
+  旧编号世代（v16/v17）不识别，只允许一次性人工归档重置。见 `docs/CONFIGURATION.md` §8.1。
 
 ## 快速开始
 

@@ -15,13 +15,15 @@ pub struct DbFileStats {
     pub wal_exists: bool,
     /// `-wal` 字节数（不存在时为 0）
     pub wal_bytes: u64,
-    /// 最近一次「版本不符 → 归档并重建」留下的副本时间戳（`YYYYMMDD-HHMMSSmmm`）。
+    /// 最近一份数据库快照的时间戳（`YYYYMMDD-HHMMSSmmm`）。
     ///
-    /// 为什么必须报出来：重建是**成功路径**（`Db::open` 返回 Ok），日志里只有一行 warn，
-    /// 而用户看到的是「我的会话全没了」。有了这个读数，`/api/health` 就能直接回答
-    /// 「库是不是刚被重建过、旧数据在哪个副本里」——否则取证只能靠翻日志与文件创建时间。
-    /// `None` = 目录里没有任何 `data.db.rebuild-*`。
-    pub last_rebuild_stamp: Option<String>,
+    /// 为什么必须报出来：迁移是**成功路径**（`Db::open` 返回 Ok），日志里只有一行 info，
+    /// 而用户可能只看到「怎么重启了一下」。有了这个读数，`/api/health` 就能直接回答
+    /// 「库最近有没有被迁移过、回滚点在哪」——否则取证只能靠翻日志与文件创建时间。
+    ///
+    /// 取 `data.db.premigrate-*`（迁移前快照）与旧口径留下的 `data.db.rebuild-*` 中
+    /// 时间戳最大的那份；`None` = 目录里一份快照都没有。
+    pub last_snapshot_stamp: Option<String>,
     /// 当前库的 `PRAGMA user_version`（取不到时为 `None`，**不是 0**：
     /// 0 会被读成「全新空库」）。
     pub schema_version: Option<i64>,

@@ -256,7 +256,7 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             // 最近一次「schema 版本不符 → 归档并重建」留下的副本时间戳（null = 从未重建）。
             // 重建是成功路径，只有这一条读数能让「会话怎么全没了」在界面上直接可查；
             // 旧数据在 `<数据目录>/data.db.rebuild-<该时间戳>` 里。见 `docs/CONFIGURATION.md` §8.1。
-            "last_rebuild_stamp": forensic.last_rebuild_stamp,
+            "last_snapshot_stamp": forensic.last_snapshot_stamp,
             // 当前库结构版本（null = 读不出来，不得压成 0）。
             "schema_version": forensic.schema_version,
             "active_runs": state.db.active_run_count(),

@@ -1,7 +1,10 @@
-//! 迁移链的机械判据：链完整性、迁移不丢数据、旧世代补齐、失败不回滚数据。
+//! 迁移链的机械判据：链完整性、迁移不丢数据、迁移后结构收敛、失败停在上一版且数据完好。
 //!
 //! 这些用例都直接在临时目录里造库再 `Db::open`，因此走的是**生产路径**
 //! （`migrations::prepare`），没有测试专用后门。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use super::*;
 
@@ -193,5 +196,292 @@ fn 迁移快照不因反复迁移被回收() {
         snapshots >= 5,
         "迁移快照必须逐轮保留（实际 {snapshots} 份）；删掉它们等于删掉唯一的回滚点"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 把一张表降回 v1 形状：去掉 v2 才补的 CHECK，v1 已有的列与列序保持不变。
+///
+/// 这是**历史夹具**，不是生产路径。搬数据只搬「两边都存在的列」——与生产
+/// `rebuild_table` 同一口径。这样未来版本给这些表加列时，v1 夹具仍保持历史形状，
+/// 新增列由迁移步骤补上，收敛用例继续有效，而不是先炸在夹具构造上。
+fn downgrade_table(conn: &Connection, target: &str, temp: &str, ddl: &str) {
+    conn.execute_batch(&format!("DROP TABLE IF EXISTS {temp}; {ddl};"))
+        .unwrap_or_else(|e| panic!("建 {target} 的 v1 形状表失败: {e}"));
+    let target_cols = columns_of(conn, target);
+    let temp_cols = columns_of(conn, temp);
+    let shared: Vec<&str> = temp_cols
+        .iter()
+        .map(String::as_str)
+        .filter(|c| target_cols.iter().any(|t| t == c))
+        .collect();
+    let list = shared.join(", ");
+    conn.execute_batch(&format!(
+        "INSERT INTO {temp}({list}) SELECT {list} FROM {target};
+         DROP TABLE {target};
+         ALTER TABLE {temp} RENAME TO {target};"
+    ))
+    .unwrap_or_else(|e| panic!("把 {target} 降回 v1 形状失败: {e}"));
+}
+
+fn columns_of(conn: &Connection, table: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+/// 把一个当前形状的库整体降成 v1（只差 v2 补的五处 CHECK）。
+fn downgrade_to_v1(conn: &Connection) {
+    downgrade_table(
+        conn,
+        "messages",
+        "messages_v1",
+        "CREATE TABLE messages_v1(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT,
+            tool_calls TEXT,
+            tool_call_id TEXT,
+            tool_name TEXT,
+            tool_args TEXT,
+            tool_result TEXT,
+            prompt_tokens INTEGER,
+            completion_tokens INTEGER,
+            total_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            superseded_by INTEGER,
+            compacted_at TEXT,
+            surface_seq REAL,
+            images TEXT,
+            kind TEXT,
+            reasoning TEXT,
+            created_at TEXT NOT NULL
+        )",
+    );
+    downgrade_table(
+        conn,
+        "run_inputs",
+        "run_inputs_v1",
+        "CREATE TABLE run_inputs_v1(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            images TEXT,
+            kind TEXT,
+            consumed INTEGER NOT NULL DEFAULT 0,
+            message_id INTEGER,
+            created_at TEXT NOT NULL
+        )",
+    );
+    downgrade_table(
+        conn,
+        "run_execs",
+        "run_execs_v1",
+        "CREATE TABLE run_execs_v1(
+            run_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            tool TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            ok INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY(run_id, tool, detail)
+        )",
+    );
+    downgrade_table(
+        conn,
+        "scheduled_tasks",
+        "scheduled_tasks_v1",
+        "CREATE TABLE scheduled_tasks_v1(
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            spec TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            next_run_at INTEGER NOT NULL DEFAULT 0,
+            session_id TEXT,
+            last_run_at INTEGER,
+            last_run_id TEXT,
+            last_error TEXT,
+            last_skip_at INTEGER,
+            last_skip_reason TEXT,
+            run_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+    );
+}
+
+/// 造一个 v1 形状、带真实数据的库，返回临时目录。
+fn v1_database_with_data(tag: &str) -> PathBuf {
+    let (db, dir) = crate::test_support::db(tag);
+    let s = db.create_session("D:/migrate-v1-fixture").unwrap();
+    db.insert_message(&s.id, crate::db::NewMessage::user("v1 形状里的用户消息"))
+        .unwrap();
+    db.insert_message(
+        &s.id,
+        crate::db::NewMessage::assistant("v1 形状里的模型回复"),
+    )
+    .unwrap();
+    drop(db);
+    {
+        let conn = Connection::open(dir.join("data.db")).unwrap();
+        downgrade_to_v1(&conn);
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+    dir
+}
+
+/// 结构签名：`type:name → 归一化 SQL`。
+///
+/// 归一化只抹掉**不构成形状差异**的东西：注释、空白、`ALTER TABLE RENAME` 给表名
+/// 加的双引号、`IF NOT EXISTS`（SQLite 落 `sqlite_master` 时已剥掉）。列定义、约束、
+/// 索引列与顺序必须逐字相等——那才是「结构一致」的定义。
+fn schema_signature(conn: &Connection) -> BTreeMap<String, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master
+              WHERE type IN ('table','index') AND sql IS NOT NULL
+                AND name NOT LIKE 'sqlite_%'",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows.into_iter()
+        .map(|(ty, name, sql)| (format!("{ty}:{name}"), normalize_sql(&sql)))
+        .collect()
+}
+
+fn normalize_sql(sql: &str) -> String {
+    let without_comments = sql
+        .lines()
+        .map(|line| line.split("--").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    without_comments
+        .replace(['"', '`', '[', ']'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// **迁移后的结构必须与全新安装逐字一致**（归一化注释/空白/引号后）。
+///
+/// 守的失败模式：某一步迁移漏了 DDL（例如只改了 `create_schema`，老库却没人补），
+/// 老库升上来缺列 / 缺索引 / 缺 CHECK，而版本号已经推到最新——此后新老用户的库
+/// 永久分叉，症状只在运行时以 `no such column` 或「约束没生效」暴露。
+///
+/// 反向对照：删掉 `step_v1_to_v2` 里 `messages` 的 CHECK → 本用例点名 `table:messages` 不一致。
+#[test]
+fn 迁移后的结构与全新安装完全一致() {
+    let (fresh, fresh_dir) = crate::test_support::db("migrate-schema-fresh");
+    drop(fresh);
+    let migrated_dir = v1_database_with_data("migrate-schema-v1");
+    {
+        let db = Db::open(&migrated_dir).unwrap();
+        assert_eq!(db.file_stats().schema_version, Some(LATEST));
+        let sessions = db.list_sessions_with_runs(10).unwrap();
+        assert_eq!(sessions.len(), 1, "迁移不丢会话");
+        assert_eq!(
+            db.load_history(&sessions[0].0.id).unwrap().len(),
+            2,
+            "迁移不丢消息"
+        );
+    }
+
+    let fresh_conn = Connection::open(fresh_dir.join("data.db")).unwrap();
+    let migrated_conn = Connection::open(migrated_dir.join("data.db")).unwrap();
+    let fresh_sig = schema_signature(&fresh_conn);
+    let migrated_sig = schema_signature(&migrated_conn);
+    for (key, fresh_sql) in &fresh_sig {
+        match migrated_sig.get(key) {
+            Some(migrated_sql) if migrated_sql == fresh_sql => {}
+            Some(migrated_sql) => panic!(
+                "{key} 迁移后的结构 ≠ 全新安装：\n  全新: {fresh_sql}\n  迁移: {migrated_sql}"
+            ),
+            None => panic!("迁移后的库缺少 {key}（全新安装有）"),
+        }
+    }
+    for key in migrated_sig.keys() {
+        assert!(
+            fresh_sig.contains_key(key),
+            "迁移后的库多出 {key}（全新安装没有）"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&migrated_dir);
+}
+
+/// **迁移失败必须停在上一版且数据一行不动**：失败可回滚是「不丢数据」的另一半。
+///
+/// 造一个 v1 库并写入一条 v2 的 CHECK 不认的 role（`human`）。迁移重建 `messages`
+/// 时 SQLite 拒写 → 事务回滚。判据：`Db::open` 返回 Err、`user_version` 仍是 1、
+/// 三条消息（含坏行）逐字还在、迁移前快照存在且同样含这三条。
+///
+/// 反向对照：让 `run_chain` 在失败时也提交（或先写版本号）→ `user_version` 变 2，
+/// 本用例红。
+#[test]
+fn 迁移失败停在上一步且数据一行不动() {
+    let dir = v1_database_with_data("migrate-failure-rollback");
+    {
+        let conn = Connection::open(dir.join("data.db")).unwrap();
+        conn.execute(
+            "INSERT INTO messages(session_id, role, content, created_at)
+             VALUES((SELECT id FROM sessions LIMIT 1), 'human', 'CHECK 不认的脏行', 't')",
+            [],
+        )
+        .unwrap();
+    }
+    let err = match Db::open(&dir) {
+        Ok(_) => panic!("脏数据让迁移步骤失败时，Db::open 必须返回 Err 而不是带着半成品启动"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("迁移"),
+        "错误必须是「迁移失败」，实际: {err:#}"
+    );
+
+    let after = Connection::open(dir.join("data.db")).unwrap();
+    let ver: i64 = after
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 1, "失败后必须停在上一版 v1，而不是把版本推到 v2");
+    let n: i64 = after
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 3, "迁移失败不得丢任何一行（含触发失败的脏行）");
+    let bad: String = after
+        .query_row("SELECT content FROM messages WHERE role='human'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(bad, "CHECK 不认的脏行", "原行必须原样保留，供人工处置");
+
+    let snapshots: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".premigrate-"))
+        .collect();
+    assert_eq!(snapshots.len(), 1, "迁移失败也必须留有迁移前快照");
+    let snap = Connection::open(snapshots[0].path()).unwrap();
+    let sn: i64 = snap
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sn, 3, "快照里必须是迁移前的三条消息");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
