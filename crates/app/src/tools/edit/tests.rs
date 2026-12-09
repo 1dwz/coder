@@ -1085,7 +1085,10 @@ async fn 超过上限的文件在读之前就拒绝() {
 /// 「未写入任何文件」）。
 #[tokio::test]
 async fn 写盘阶段失败时不得说成未写入任何文件() {
-    let d = std::env::temp_dir().join(format!("coder-edit-all-{}", std::process::id()));
+    // 目录名必须与本文件里其它用例**互不相同**：前缀重复 ⇒ 两个并行用例共用同一个目录，
+    // 各自的 `remove_dir_all` 会把对方正在用的文件删掉（实测 `require_all_一个失败则全不写入`
+    // 因此偶发 `NotFound`）。
+    let d = std::env::temp_dir().join(format!("coder-edit-partial-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("a.txt"), "alpha\n").unwrap();
