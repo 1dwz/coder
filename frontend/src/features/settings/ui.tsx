@@ -642,11 +642,11 @@ export function SettingsHead({
  *   表单字段用它：`auto-fit` 会让同一批字段在宽窗口里排成 4 列、在窄窗口排成 2 列，
  *   而**同一个分区里两次打开弹窗看到的列数可能不同**——操作者截图里「强行挤 4 列」
  *   就是这么来的（1440px 宽弹窗下 260px 下限刚好放得下 4 列）。
- * - `cols` 省略 → `auto-fit` + 260px 下限（卡片列表用：卡片宽度一致，列数随容器变是对的）。
+ * - `cols` 省略 → `auto-fit` + 280px 下限（卡片列表用：卡片宽度一致，列数随容器变是对的）。
  */
 export function Grid({
   children,
-  min = '260px',
+  min = '280px',
   cols,
 }: {
   children: React.ReactNode

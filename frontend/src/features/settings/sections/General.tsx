@@ -4,7 +4,7 @@ import type { Settings } from '@/api/types'
 import { useSessionActions, useSettingsActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
 import { themeBadgeLabel, useThemeControl } from '@/app/themeControl'
-import type { ToolDensity } from '@/app/theme'
+import { UI_SCALES, type ToolDensity } from '@/app/theme'
 import { CUE, playCue, readSoundEnabled, unlockAudio, writeSoundEnabled } from '@/app/sound'
 import { Button, Field, Row } from '@/ui'
 import { Grid, KV, LoadError, Loading, NumField, RANGES, Section, SelectField, Toggle, errText } from '@/features/settings/ui'
@@ -56,7 +56,7 @@ export function GeneralSection({
 
 
 /**
- * 「外观」分区：主题与字号——**这两项在界面上唯一的修改入口**。
+ * 「外观」分区：主题、界面缩放与字号——**这几项在界面上唯一的修改入口**。
  *
  * # 为什么只能有一处
  *
@@ -65,9 +65,11 @@ export function GeneralSection({
  * 设置页浅色」而无法判断哪个是真的。操作者遂要求把主题收进设置页——顶栏那个已删除，
  * 新增主题入口前先读 `App.tsx` 顶栏那段注释（那里记着当时的宽度实测）。
  *
- * 这两个读数都是**跨会话的本地偏好**（住 `localStorage` + `<html data-theme>` /
- * `--font-scale`），而不是服务端设置——所以它们**不走** `PUT /api/settings`，也与
- * `SettingsPatch` 契约无关（`gates/settingsContract.test.mjs` 比对的是可写字段集，本组不参与）。
+ * 这几个读数都是**跨会话的本地偏好**（住 `localStorage` + `<html data-theme>` /
+ * `--font-scale` / `documentElement.style.zoom`），而不是服务端设置——所以它们**不走**
+ * `PUT /api/settings`，也与 `SettingsPatch` 契约无关（`gates/settingsContract.test.mjs`
+ * 比对的是可写字段集，本组不参与）。**别顺手把 `coder.uiScale` 加进 `SettingsPatch`**：
+ * 后端 `deny_unknown_fields`，多一个键就是 422，而这条偏好本来就只属于这台机器的这块屏。
  *
  * # 字号这条曾经是死链路（2026-11）
  *
@@ -79,14 +81,32 @@ export function GeneralSection({
  * 现在滑块就在这里，`id="set-font"` 是自动化定位用的稳定锚点（改 id 要同步改引用它的用例）。
  * `#set-theme` 同理：它是主题在自动化里的唯一稳定定位（用例 `Settings.test.tsx`
  * 与 `App.test.tsx` 的反向断言都靠它区分「设置页里的那个」与「曾经在顶栏的那个」）。
+ *
+ * # 界面缩放（`#set-zoom`，2026-12）
+ *
+ * 操作者报「1920 屏上原始字号完全看不清」。字号令牌已整条上调一档，但那只是**基准**：
+ * 每个人的屏距与视力不同，所以再给一档 100/110/125/150% 的整体缩放（缺省 110%）。
+ * 它乘的是 `documentElement.style.zoom`，与「正文字号」是两件事，理由写在
+ * `theme.ts::UI_SCALES` 的注释里（一句话：`--font-scale` 只动继承链上的文字，
+ * 动不了写了 `var(--fs-*)` 的界面部件）。
  */
 function AppearanceSection() {
-  const { theme, setTheme, resolved, fontScale, setFontScale, density, setToolDensity } = useThemeControl()
+  const { theme, setTheme, resolved, fontScale, setFontScale, density, setToolDensity, uiScale, setUiScale } = useThemeControl()
+  /*
+   * 下拉选项从 `UI_SCALES` 生成（单一来源），**并在当前值不在档位里时把它补上去**：
+   * 存储里可能是 devtools 写进去的 1.15，四档下拉遇到它会把选中项显示成空白——
+   * 界面于是「看起来没设置缩放」，而实际已经缩了。补一条真实档位比静默回退诚实。
+   */
+  const zoomOptions = UI_SCALES.map((s) => ({ value: String(s), label: `${Math.round(s * 100)}%` }))
+  if (!zoomOptions.some((o) => o.value === String(uiScale))) {
+    zoomOptions.push({ value: String(uiScale), label: `${Math.round(uiScale * 100)}%` })
+    zoomOptions.sort((a, b) => Number(a.value) - Number(b.value))
+  }
   return (
     <Section
       ico={settingsTabInfo('general').ico}
       title="外观"
-      desc="主题与正文字号。这两项只存在本机浏览器（localStorage），不写服务端设置。"
+      desc="主题、界面缩放与字号。这几项都只存在本机浏览器（localStorage），不写服务端设置。"
     >
       <SelectField
         id="set-theme"
@@ -106,6 +126,23 @@ function AppearanceSection() {
         }
       />
       {/*
+        界面缩放：**整块界面**等比放大（缩放 `documentElement` 的 zoom），与下面的
+        「正文字号」不是一件事——后者只乘 `--font-scale`，只有继承链上的文字跟着变。
+        档位离散（100/110/125/150%）：zoom 会把可用逻辑宽度按倍数缩小，任意值会让
+        窄窗口直接挤出一栏，离散档位才能保证「每一档在 1440 / 1920 上都不溢出」。
+      */}
+      <SelectField
+        id="set-zoom"
+        label="界面缩放"
+        value={String(uiScale)}
+        options={zoomOptions}
+        onChange={(v) => setUiScale(Number(v))}
+        hint={
+          '整块界面等比放大（字号、内边距、按钮、弹窗一起）。缺省 110%——100% 在 1440/1920 上偏小。' +
+          '想让正文再大一点用它下面的「正文字号」，那档只放大文字不动布局。'
+        }
+      />
+      {/*
         字号用原生 `range`：0.9–1.3 是一条连续档，用数字框反而要用户猜步长。
         `step=0.05` 与 `applyFontScale` 的两位小数精度对齐；读数写在右侧
         （原生 `range` 不显示当前值，否则用户只能靠看正文猜）。
@@ -113,7 +150,7 @@ function AppearanceSection() {
       <Field
         label="正文字号"
         id="set-font"
-        hint="只放大正文字号（含聊天气泡与工具行）；界面其余部分走固定字号令牌，不跟着变。"
+        hint="只放大正文字号（含聊天气泡与工具行）；界面其余部分走固定字号令牌，不跟着变——要整体放大请用上面的「界面缩放」。"
         aside={<span className="f-set__dim">{Math.round(fontScale * 100)}%</span>}
         control={
           <input

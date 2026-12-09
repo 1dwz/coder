@@ -21,12 +21,15 @@ import '@/styles/feature/settings.css'
 import '@/styles/feature/settings-fields.css'
 import '@/styles/feature/notice.css'
 import { App } from '@/app/App'
-import { applyFontScale, applyTheme, applyToolDensity, readFontScale, readTheme, readToolDensity, prefersLightNow, resolveTheme } from '@/app/theme'
+import { applyFontScale, applyTheme, applyToolDensity, applyUiScale, readFontScale, readTheme, readToolDensity, readUiScale, prefersLightNow, resolveTheme } from '@/app/theme'
 
 // 首屏应用主题：index.html 的内联脚本已经设过一次（防 FOUC），
 // 这里再按同一套规则算一遍——内联脚本只覆盖 dark/light，paper 只有这里认识。
 applyTheme(resolveTheme(readTheme(), prefersLightNow()))
 applyFontScale(readFontScale())
+// 界面缩放：内联脚本设过 zoom（防「先小后大」跳一帧），这里按**同一套规则**再算一遍
+// ——内联脚本里那段是手写的钳制，改默认值/范围必须同时改两处（`uiScale.test.tsx` 会核对）。
+applyUiScale(readUiScale())
 // 工具行密度也在这里铺一次（`index.html` 不管它：它只影响工具行的行距，
 // 默认档就是无属性，不需要防闪——先深后浅那一下是颜色问题）。
 applyToolDensity(readToolDensity())

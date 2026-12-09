@@ -68,7 +68,9 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  min-height: 30px;
+  /* 32：内部输入框 `--fs-115` 上调后实测 27px 高，外壳自己带 1px 边框与 0 上下内边距，
+     取 32 让「⌕ + 输入框 + ✕」三者竖直居中且不至于贴边（30 会紧贴）。 */
+  min-height: 32px;
   padding: 0 6px;
   background: var(--panel-2);
   border: 1px solid var(--line);

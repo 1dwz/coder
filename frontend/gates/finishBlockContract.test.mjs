@@ -176,8 +176,9 @@ t('预览窗口行号列不得被压缩、正文列可换行（flex 行里的已
  * 限高判据的**上界住在哪**（2026-12 版式改造后的口径）。
  *
  * 旧版式：预览直接挂在会无限长高的弹窗正文里，所以判据要求 `.f-peek__code` 自己带
- * `max-height`。新版式：预览弹窗是 `.u-modal--xl`（`height: 86vh` **固定**），代码区
- * `flex: 1; min-height: 0` 在父级高度里分配，“长文件不许把弹窗顶成整屏”因此由父级把守。
+ * `max-height`。新版式：预览弹窗是 `.u-modal--xl`（`height: calc(86vh / var(--ui-scale, 1))`
+ * **固定**），代码区 `flex: 1; min-height: 0` 在父级高度里分配，“长文件不许把弹窗顶成
+ * 整屏”因此由父级把守。
  * 判据改成两条通道，任一成立即可——**两条都真能失效**：
  *   · A：代码区自己有 `max-height`；
  *   · B：代码区 `flex: 1` + `min-height: 0`（缺了 `min-height: 0`，flex 子项按内容
@@ -185,12 +186,17 @@ t('预览窗口行号列不得被压缩、正文列可换行（flex 行里的已
  *
  * 反向对照（2026-12 实测）：删 `min-height: 0` → 红（“没有上界”）；
  * 把 `.u-modal--xl` 的 `height` 改回 `max-height` → 红（弹窗高度会跟着内容长）。
+ *
+ * 2026-12（界面缩放）：固定高度从裸 `86vh` 改成 `calc(86vh / var(--ui-scale, 1))`——
+ * `vh` 不随 `zoom` 折算，露出来会让 125%/150% 档的弹窗高过视口（真机实测
+ * top=-130 bottom=1031 / 视口 900）。判定随之接受两种写法，**仍要求是带 vh 的固定高度**：
+ * 改成 `height: 100%` 或删掉 `height` 一样红。
  */
 t('预览窗口有上界且内滚、保留缩进（不得把弹窗顶成整屏）', () => {
   const code = cssRule(FEATURES_CSS, '.f-peek__code')
   assert.match(code, /overflow\s*:\s*auto/, '缺少 overflow:auto：窗口内滚不动')
   const selfCap = /max-height\s*:/.test(code)
-  const modalFixedHeight = /(?:^|[\s;])height\s*:\s*\d+(?:\.\d+)?vh/.test(
+  const modalFixedHeight = /(?:^|[\s;])height\s*:\s*(?:\d+(?:\.\d+)?vh|calc\(\s*\d+(?:\.\d+)?vh\s*\/\s*var\(--ui-scale)/.test(
     cssRule(UI_CSS, '.u-modal--xl'),
   )
   const flexCap = /flex\s*:\s*1/.test(code) && /min-height\s*:\s*0/.test(code) && modalFixedHeight

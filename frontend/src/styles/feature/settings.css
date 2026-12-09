@@ -22,7 +22,7 @@
  */
 .f-set__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(var(--f-set-grid-min, 260px), 100%), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(var(--f-set-grid-min, 280px), 100%), 1fr));
   gap: var(--sp-3) var(--sp-4);
   min-width: 0;
 }
@@ -205,9 +205,12 @@
 /*
  * 开关（`role="switch"`）：一眼可辨的开/关，且不靠颜色单通道。
  *
- * 40×24 而不是 34×18：18px 高低于可点尺寸下限（实测修前 34×18），而这个开关是
- * **操作即写库**的（不等失焦），点空 = 静默改配置。24 高同时让它与同排的
- * `min-height: 24px` 按钮对齐。
+ * 44×26 而不是 34×18：18px 高低于可点尺寸下限（实测修前 34×18），而这个开关是
+ * **操作即写库**的（不等失焦），点空 = 静默改配置。26 高同时让它与同排的
+ * 输入框（30px，`--fs-115` 上调后）与 `min-height: 24px` 按钮在同一行里居中不突兀。
+ *
+ * 40×24 → 44×26（2026-12 字号上调一档）：同一排的输入框从 28 高变成 30，开关若原地
+ * 不动，视觉上就缩了一号。滑块 16 → 18 按同样的比例（轨道高 − 2×border − 2×2 内边距）。
  *
  * 开/关三通道：位置（滑块的左/右）、底色（`--ok` 混色 / 中性）、边框色。
  * 只靠颜色的话，色觉障碍用户读不出状态（这两个开关的默认值方向相反，
@@ -215,8 +218,8 @@
  */
 .f-set__switch {
   flex: none;
-  width: 40px;
-  height: 24px;
+  width: 44px;
+  height: 26px;
   border-radius: 999px;
   border: 1px solid var(--line2);
   background: var(--panel-2);
@@ -245,21 +248,21 @@
 
 .f-set__knob {
   display: block;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   background: var(--text-faint);
   transition: transform 120ms ease-out, background 120ms ease-out;
 }
 
 /*
- * 行程 = 内容宽 − 滑块宽 = (40 − 2×1 border − 2×2 padding) − 16 = 18px。
+ * 行程 = 内容宽 − 滑块宽 = (44 − 2×1 border − 2×2 padding) − 18 = 20px。
  * 写死像素而不是百分比：`translateX` 的百分比是相对**滑块自身**宽度算的，
  * 用百分比会让大小不一的滑块跑到轨道外（这里刚好恒定，但语义上仍是错的）。
  */
 .f-set__switch--on .f-set__knob {
   background: var(--ok);
-  transform: translateX(18px);
+  transform: translateX(20px);
 }
 
 .f-set__check {

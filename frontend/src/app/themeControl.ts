@@ -4,15 +4,18 @@ import {
   applyFontScale,
   applyTheme,
   applyToolDensity,
+  applyUiScale,
   readFontScale,
   readTheme,
   readToolDensity,
+  readUiScale,
   prefersLightNow,
   resolveTheme,
   watchSystemTheme,
   writeFontScale,
   writeTheme,
   writeToolDensity,
+  writeUiScale,
   type ResolvedTheme,
   type Theme,
   type ToolDensity,
@@ -43,6 +46,8 @@ type ThemeSnapshot = {
   fontScale: number
   /** 工具行密度档（`data-tool-density`）。 */
   density: ToolDensity
+  /** 界面缩放倍数（`documentElement.style.zoom`，1.0–1.5）。 */
+  uiScale: number
 }
 
 /**
@@ -63,11 +68,18 @@ function readSnapshotFromStorage(): ThemeSnapshot {
     resolved: resolveTheme(theme, prefersLightNow()),
     fontScale: readFontScale(),
     density: readToolDensity(),
+    uiScale: readUiScale(),
   }
 }
 
 function sameSnapshot(a: ThemeSnapshot, b: ThemeSnapshot): boolean {
-  return a.theme === b.theme && a.resolved === b.resolved && a.fontScale === b.fontScale && a.density === b.density
+  return (
+    a.theme === b.theme &&
+    a.resolved === b.resolved &&
+    a.fontScale === b.fontScale &&
+    a.density === b.density &&
+    a.uiScale === b.uiScale
+  )
 }
 
 /** 通知所有订阅者。只有快照真的变了才通知，否则 React 会多做一轮空渲染。 */
@@ -84,10 +96,14 @@ function publish(next: ThemeSnapshot): void {
  * 另一个实例的值没跟上」。`prefersLight` 由调用方给，是为了让系统变更事件直接使用
  * 事件里的新值，而不是再读一次媒体查询。
  */
-function applyThemePreference(theme: Theme, prefersLight: boolean, fontScale: number): void {
+function applyThemePreference(
+  theme: Theme,
+  prefersLight: boolean,
+  base: Omit<ThemeSnapshot, 'theme' | 'resolved'>,
+): void {
   const resolved = resolveTheme(theme, prefersLight)
   applyTheme(resolved)
-  publish({ theme, resolved, fontScale, density: snapshot.density })
+  publish({ ...base, theme, resolved })
 }
 
 /**
@@ -101,11 +117,13 @@ function resyncFromStorage(): void {
   const theme = readTheme()
   const fontScale = readFontScale()
   const density = readToolDensity()
+  const uiScale = readUiScale()
   const resolved = resolveTheme(theme, prefersLightNow())
   applyTheme(resolved)
   applyFontScale(fontScale)
   applyToolDensity(density)
-  publish({ theme, resolved, fontScale, density })
+  applyUiScale(uiScale)
+  publish({ theme, resolved, fontScale, density, uiScale })
 }
 
 /**
@@ -117,7 +135,7 @@ function resyncFromStorage(): void {
  */
 function onSystemThemeChange(prefersLight: boolean): void {
   if (snapshot.theme !== 'system') return
-  applyThemePreference('system', prefersLight, snapshot.fontScale)
+  applyThemePreference('system', prefersLight, snapshot)
 }
 
 /** `useSyncExternalStore` 的订阅入口：模块级函数，引用稳定。 */
@@ -153,7 +171,7 @@ function getServerSnapshot(): ThemeSnapshot {
  */
 function setTheme(next: Theme): void {
   writeTheme(next)
-  applyThemePreference(next, prefersLightNow(), snapshot.fontScale)
+  applyThemePreference(next, prefersLightNow(), snapshot)
 }
 
 /**
@@ -187,6 +205,20 @@ function setToolDensity(next: ToolDensity): void {
   publish({ ...snapshot, density: stored })
 }
 
+/**
+ * 界面缩放（100/110/125/150%）。
+ *
+ * 与字号、密度同一套三件事：持久化 → 写 DOM → 发布快照。这里多一个约束：
+ * 应用动作写的是 `documentElement.style.zoom`，**必须**在发布快照之前完成，
+ * 否则会出现「下拉框已经显示 150%、界面还是 110%」的一帧。
+ */
+function setUiScale(next: number): void {
+  writeUiScale(next)
+  const stored = readUiScale()
+  applyUiScale(stored)
+  publish({ ...snapshot, uiScale: stored })
+}
+
 export function useThemeControl() {
   const state = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
   return {
@@ -197,6 +229,8 @@ export function useThemeControl() {
     setFontScale,
     density: state.density,
     setToolDensity,
+    uiScale: state.uiScale,
+    setUiScale,
   }
 }
 
