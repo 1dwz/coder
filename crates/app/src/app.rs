@@ -161,9 +161,22 @@ async fn jsonify_extractor_errors(
         return resp;
     }
     let limit = MAX_REQUEST_BODY_BYTES;
+    // 抽取器原文（英文，形如 `Failed to deserialize query string: missing field
+    // \`session_id\``）：附进 `detail` 而不是丢掉。理由（2026-12 实测）：400 这一档同时
+    // 承载「JSON 语法错 / Query 反序列化失败 / Path 反序列化失败」三件不同的事，而
+    // 缺字段时的文案「类型不对」会把排查带偏——实测 `/api/file?path=…`（漏了必填的
+    // `session_id`）回的就是「类型不对」，真正的原因是「少了哪个字段」。
+    // `error` 仍是人读文案（前端只读它，不变），`detail` 给模型与排查。
+    let (parts, body) = resp.into_parts();
+    let detail = axum::body::to_bytes(body, 4096)
+        .await
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::text::truncate_chars(&s, 300));
     // 四档文案互不重叠：把 400（JSON 写坏了）与 422（字段名写错了）混成一句，
-    // 两种完全不同的修法看起来一样。抽取器的英文原文不进正文，只对排查有意义。
-    let error = match status {
+    // 两种完全不同的修法看起来一样。抽取器的英文原文进 `detail`，不进 `error`。
+    let error = match parts.status {
         axum::http::StatusCode::PAYLOAD_TOO_LARGE => {
             format!("请求体过大（上限 {limit} 字节）；长文本请改用大文本粘贴或 @引用文件")
         }
@@ -171,11 +184,15 @@ async fn jsonify_extractor_errors(
             "请求头 Content-Type 必须是 application/json".to_string()
         }
         axum::http::StatusCode::BAD_REQUEST => {
-            "请求格式不合法（JSON 语法错误，或查询参数/路径参数类型不对）".to_string()
+            "请求格式不合法（JSON 语法错误，或查询参数/路径参数缺失/类型不对）".to_string()
         }
         _ => "请求体与接口约定不符（字段缺失或类型不对）".to_string(),
     };
-    (status, axum::Json(serde_json::json!({ "error": error }))).into_response()
+    let mut payload = serde_json::json!({ "error": error });
+    if let Some(detail) = detail {
+        payload["detail"] = serde_json::Value::String(detail);
+    }
+    (parts.status, axum::Json(payload)).into_response()
 }
 
 /// 服务监听地址：`lan_enabled` 决定绑定 `0.0.0.0`（同网段设备可访问）还是仅 `127.0.0.1`。

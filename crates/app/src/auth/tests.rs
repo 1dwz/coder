@@ -558,6 +558,36 @@ async fn 语法错误的400与content_type不对的415必须是json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **抽取器错误必须带抽取器原文（`detail`）**，不能只有一句「请求格式不合法」。
+///
+/// 守的是一条实打实的误导（2026-12 实测）：`GET /api/file?path=…` 漏了必填的
+/// `session_id` 时回的是 400「请求格式不合法（JSON 语法错误，或查询参数/路径参数
+/// 缺失/类型不对）」——排查方向直接指错：真正的原因是「少了哪个字段」，不是类型。
+/// 现在 `detail` 带上抽取器原文，缺字段时能直接读到 `missing field \`session_id\``。
+///
+/// 前端只读 `error`，行为不变；`detail` 是给模型与排查的。
+///
+/// 反向对照：把 `jsonify_extractor_errors` 里取 `detail` 的那一段删掉 → 本用例红
+/// （JSON 里没有 `detail`）。
+#[tokio::test]
+async fn 抽取器错误要带原文细节() {
+    let (state, dir) = crate::test_support::state("extractor-detail");
+    let app = crate::http_app(state.clone());
+
+    // `/api/file` 的 `session_id` 是必填，这里刻意漏掉。
+    let (status, _ct, body) = hit_full(&app, "GET", "/api/file?path=x", String::new()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "实际: {status}: {body}");
+    let v: serde_json::Value =
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("400 响应体不是 JSON: {e}: {body}"));
+    let detail = v["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("session_id"),
+        "detail 必须点名缺的那个字段（原文形如 `missing field `session_id``），实际: {v}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **业务层自己的 JSON 400 不得被二次包装。**
 ///
 /// `jsonify_extractor_errors` 放宽到 400 之后，最大的风险是把它应该放过的东西也改了。

@@ -64,7 +64,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/`（含 `rules/builtin/base/`） | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把基础规则 / 身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。**基础规则住 `rules/builtin/base/`**（`BASE_SYSTEM_RULES`，进 `base` 段、先于角色，任何角色都在场）；身份优先级：会话角色（`Agents/*.md`）> 内置 Coder（id `coder`）；`.coder/append_system.md` 追加在末尾（工作区身份文件 `.coder/system.md` / `.pi/system.md` 已删除）。身份正文（`Default.md`）只装人格与工程准则 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
-| 跨层契约（底层） | `contracts.rs`、`event.rs`、`http_respond.rs` | 只被依赖、不依赖业务：`contracts.rs` 是工具定义与执行结果的形状（`ToolDef` / `ExecuteResponse` / `ImagePart`，2026-12 从已删除的 `crates/common` 并入），`event.rs` 是 run 事件契约的唯一来源，`http_respond.rs` 收口响应形状与抽取器错误 | 不得长出任何业务依赖（`archEdges` 的契约层判据守这条：`contracts -> db` 会直接报红） |
+| 跨层契约（底层） | `contracts.rs`、`event.rs`、`http_respond.rs` | 只被依赖、不依赖业务：`contracts.rs` 是工具定义与执行结果的形状（`ToolDef` / `ExecuteResponse` / `ImagePart`，2026-12 从已删除的 `crates/common` 并入），`event.rs` 是 run 事件契约的唯一来源，`http_respond.rs` 收口**业务层**响应形状（`error_response` / `bad_request` / `server_err`），**抽取器与传输层**的错误由 `app.rs::jsonify_extractor_errors` 统一改写成同一份 JSON 契约（带 `error` 人读文案 + `detail` 抽取器原文） | 不得长出任何业务依赖（`archEdges` 的契约层判据守这条：`contracts -> db` 会直接报红） |
 
 **判据**：如果一段逻辑同时需要 HTTP 类型和 agent 类型，那它多半放错了——本仓
 用 DTO 与事件契约把两侧隔开（`event.rs` 是唯一的事件契约来源）。
