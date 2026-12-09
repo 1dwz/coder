@@ -905,6 +905,23 @@
   font-size: var(--fs-115);
 }
 
+/*
+ * 拉取失败态的关闭按钮。
+ *
+ * 用文字链接形态而不是普通 `button` 的默认框：它旁边那句错误文案是**主要信息**，
+ * 关闭只是附属动作。`aria-*` / 焦点环 / 24px 可点面积仍由全局控件规则给。
+ */
+.f-composer__pop--empty button {
+  margin-left: var(--sp-2);
+  padding: 0 var(--sp-1);
+  background: none;
+  border: 0;
+  color: var(--accent);
+  font-size: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .f-composer__pop-key {
   font-family: var(--font-mono);
   color: var(--bright);

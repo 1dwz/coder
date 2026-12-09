@@ -63,6 +63,19 @@ type UiState = {
   setSidebarOpen: (v: boolean) => void
 
   /**
+   * 用户主动关掉了「文件清单拉取失败」的提示（按会话分桶）。
+   *
+   * 为什么要可关：会话 cwd 被删 / 接开的网络共享断开后，这条读取**每个会话实例都会重试一次**
+   * （`staleTime` 15s），而用户可能刻意保留这个会话（里面有历史）。单靠「关不掉」的常驻错误条
+   * 会让人以为必须处理它才能继续用。
+   *
+   * **仅住内存**：它只影响本机这一屏 UI，不是服务端事实（判据见 `.coder/rules/服务器权威.md`）；
+   * 刷新后重新评估一次是合理的——那时目录可能已经回来了。
+   */
+  filesErrorDismissed: Record<string, boolean>
+  dismissFilesError: (sessionId: string) => void
+
+  /**
    * 会话列表本次要多少条（侧栏底部的「显示更早的会话」翻倍）。
    *
    * 为什么需要它：后端单次返回有硬上限（内存有界），而写死的上限会让第 501 条以后的
@@ -123,6 +136,9 @@ export function writeSidebarOpen(open: boolean): void {
 
 export const useUi = create<UiState>((set) => ({
   drafts: {},
+  filesErrorDismissed: {},
+  dismissFilesError: (sessionId) =>
+    set((s) => ({ filesErrorDismissed: { ...s.filesErrorDismissed, [sessionId]: true } })),
   setDraft: (sessionId, text) => set((s) => ({ drafts: { ...s.drafts, [sessionId]: text } })),
   clearDraft: (sessionId) =>
     set((s) => {

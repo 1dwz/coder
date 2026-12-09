@@ -224,6 +224,62 @@ describe('输入区：/ 命令与技能补全', () => {
     await waitFor(() => expect(screen.getByText(/没有匹配/)).toBeTruthy())
   })
 
+  /**
+   * `@` 候选**拉取失败**必须原样说出原因，且不许报「没有匹配」。
+   *
+   * 守的失败模式（2026-12）：`GET /api/files` 回 400「工作区不可访问: <路径>（原因）」时，
+   * 组件只看 `data`——`@` 层显示「没有匹配「」的文件」，等于告诉用户「这个工作区一个文件
+   * 都没有」。两种处境要求的动作相反（换关键词 vs 处理工作区/换目录），合成一句就
+   * 把人送去改词，永远改不好。
+   *
+   * 反向对照（两向）：
+   * ① 删掉失败分支（只留 `candidates.length === 0` 那一条）→ 第二条断言红（渲染成「没有匹配」）。
+   * ② 把「关闭后什么也不说」改成回落到「没有匹配」→ 最后一条断言红。
+   */
+  it('@ 候选拉取失败要说原因，关掉提示也不许改口说「没有匹配」', async () => {
+    useUi.setState({ drafts: {}, draftsImages: {}, filesErrorDismissed: {} })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchInterval: false, staleTime: Infinity } },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const path = String(url)
+        if (path.startsWith('/api/files')) {
+          return new Response(
+            JSON.stringify({ error: '工作区不可访问: D:\\ws\\gone（系统找不到指定的路径。 (os error 3)）' }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (path.startsWith('/api/sessions')) return new Response(JSON.stringify([]), { status: 200 })
+        if (path.startsWith('/api/commands')) return new Response(JSON.stringify({ commands: [] }), { status: 200 })
+        if (path.startsWith('/api/skills')) return new Response(JSON.stringify({ skills: [], dirs: [] }), { status: 200 })
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+    render(
+      <QueryClientProvider client={client}>
+        <Composer sessionId="s1" cwd="D:\\ws\\gone" />
+      </QueryClientProvider>,
+    )
+    const ta = screen.getByRole('textbox', { name: '输入消息' }) as HTMLTextAreaElement
+    fireEvent.change(ta, { target: { value: '@' } })
+
+    await waitFor(() => expect(screen.getByText(/工作区不可访问/)).toBeTruthy())
+    expect(
+      screen.queryByText(/没有匹配/),
+      '拉取失败不是「没有匹配」：两种处境要用户做的事完全相反',
+    ).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭提示' }))
+    await waitFor(() => expect(screen.queryByText(/工作区不可访问/)).toBeNull())
+    expect(
+      screen.queryByText(/没有匹配/),
+      '关掉提示不等于告诉用户「这个工作区没有文件」',
+    ).toBeNull()
+    useUi.setState({ filesErrorDismissed: {} })
+  })
+
   it('技能重名时不产生 React 重复 key（备份目录会重复上报同一个技能）', async () => {
     // 实测：`/api/skills` 里 `skill-autohotkey-v2` 出现过两次（备份目录/符号链接），
     // 按名字做 key 会触发 "Encountered two children with the same key" 警告，

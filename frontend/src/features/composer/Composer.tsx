@@ -64,7 +64,9 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
   /** 长文本粘贴落盘（`POST /api/paste`，与创建任务无关的写动作） */
   const pasteActions = usePasteActions()
   const polish = usePolishAction(sessionId)
-  const { data: files } = useFiles(sessionId)
+  const { data: files, error: filesError } = useFiles(sessionId)
+  const filesErrorDismissed = useUi((s) => s.filesErrorDismissed[sessionId] ?? false)
+  const dismissFilesError = useUi((s) => s.dismissFilesError)
   const { data: commands } = useCommands(cwd)
   const { data: skills } = useSkills(cwd)
   const { data: messages } = useMessages(sessionId)
@@ -295,6 +297,19 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
       (commands?.commands ?? []) as CommandRow[],
     )
   }, [pop, files, skills, commands])
+
+  /**
+   * `@` 候选的两种「空」必须分开报（判据只在这里算一次）：
+   * - `filesFailure` 非空：**文件清单拉取失败**（会话 cwd 被删 / 改名 / 网络共享受断开），
+   *   后端已经给出带路径与 OS 原因的可执行文案，原样透出；
+   * - 否则才是真的「没有匹配」。
+   *
+   * 合成一句话（都说成「没有匹配」）的代价是**把人送去改关键词**，而真正要改的是工作区。
+   * 与右栏「还没建清单 / 读取失败」两种空态分开同一把尺。
+   */
+  const filesFailure = pop?.kind === '@' && filesError ? describeError(filesError) : null
+  /** 用户已主动关掉失败提示：此时**什么也不说**——「没有匹配」在这时是谎话。 */
+  const filesFailureMuted = filesFailure !== null && filesErrorDismissed
 
   /**
    * 长文本粘贴落盘（`POST /api/paste`）。
@@ -633,7 +648,24 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
                 </li>
               ))}
         </ul>
-      ) : pop && candidates.length === 0 ? (
+      ) : pop && candidates.length === 0 && filesFailure && !filesFailureMuted ? (
+        /*
+         * 文件清单**拉取失败**与「真的没有匹配」是两件事，不能都说成「没有匹配」。
+         *
+         * 2026-12 真实缺陷：会话 cwd 被删 / 改名 / 网络共享受断开时，`GET /api/files` 回
+         * 400「工作区不可访问: <路径>（原因）」，而这里只看 `data`（没有数据）——于是
+         * 用户打 `@` 看到的是「没有匹配「」的文件」，意思是「这个工作区一个文件都没有」。
+         * 两者要求的行为完全不同：一个是「换个词」，另一个是「工作区出事了」，而用户会
+         * 去改关键词，永远改不好。错误原因必须原样透出（后端那句话已经带路径与 OS 原因）；
+         * 同时给一个关闭入口——这个会话可能还留着旧历史，用户有权继续用它。
+         */
+        <div className="f-composer__pop f-composer__pop--empty" role="status">
+          <span>{filesFailure}</span>
+          <button type="button" onClick={() => dismissFilesError(sessionId)}>
+            关闭提示
+          </button>
+        </div>
+      ) : pop && candidates.length === 0 && !filesFailure ? (
         // 「打了 / 却什么都没有」必须说出来：本机可能确实没有命令定义（`/api/commands`
         // 返回空数组），此时静默无反应会被当成功能坏了。
         <div className="f-composer__pop f-composer__pop--empty" role="status">
