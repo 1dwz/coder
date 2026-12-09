@@ -113,6 +113,19 @@ describe('会话模型切换', () => {
     expect(container.textContent).toContain('glm-5.3')
   })
 
+  it('菜单每项都带端点：同 id 的 3099 / 3002 两条配置不再看起来一样', async () => {
+    renderPicker({
+      models: [
+        model('deepseek-v4.1-flash'),
+        model('wb-deepseek-v4.1-flash', 'http://127.0.0.1:3002/v1'),
+      ],
+    })
+    const list = await openMenu()
+    const labels = options(list).map((o) => o.textContent)
+    expect(labels).toContain('deepseek-v4.1-flash · 127.0.0.1:3099')
+    expect(labels).toContain('wb-deepseek-v4.1-flash · 127.0.0.1:3002')
+  })
+
   it('已指定模型时触发按钮回显该模型', async () => {
     renderPicker({ session: { model: 'deepseek-v4.1-flash' } })
     const trigger = (await screen.findByLabelText('会话模型')) as HTMLButtonElement

@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 
 import type { SessionRow } from '@/api/types'
+import { modelOptionLabel } from '@/features/settings/settingsModel'
 import { describeError } from '@/live/finalize'
 import { useSessionActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
@@ -85,9 +86,13 @@ export function SessionModelPicker({
     // 前端拿到的 `LlmModel` 没有 `is_usable` 字段，所以看 `base_url`——两处口径必须一致，
     // 否则会出现「界面允许选、后端解析时跳过它」。
     const usable = (baseUrl: string) => baseUrl.trim().length > 0
+    // 菜单项一律带端点：显示名允许相近，不同端点上还可能存在同一个上游 id 的两条
+    // 配置；只写名字时用户无法判断「这一项打的是哪个网关」（实测 3099 与 3002 两条
+    // `deepseek-v4.1-flash`，菜单里看起来完全一样）。触发按钮与旁边那格仍只写名字：
+    // 名字在保存时已保证唯一，且那两处空间只够一行，加端点反而会截断。
     const list: PickerOption[] = models.map((m) => ({
       value: m.name,
-      label: usable(m.base_url) ? m.name : `${m.name}（Base URL 为空，不可用）`,
+      label: usable(m.base_url) ? modelOptionLabel(m) : `${m.name}（Base URL 为空，不可用）`,
       disabled: !usable(m.base_url),
     }))
     if (current && !list.some((o) => o.value === current)) {
