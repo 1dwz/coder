@@ -188,12 +188,21 @@ async fn 会话token汇总带上当前生效模型的上下文窗口() {
         "会话级模型决定窗口——取全局默认会让占用率差数倍而界面看不出来: {v}"
     );
 
-    // ③ 不存在的会话也必须给出窗口（0 或全局值），且**不得 500**：
-    //    底栏对未知会话只是不渲染占用率，不该让整个读数请求失败。
-    let v = get("/api/sessions/__nope__/tokens".to_string(), state.clone()).await;
-    assert!(
-        v["context_window"].is_number(),
-        "未知会话也必须回一个数值型窗口（前端据此决定是否渲染占用率）: {v}"
+    // ③ 不存在的会话必须 404，且**不得 500**（读库故障才是 500）。
+    //    这一条曾经写成「也必须给出窗口、不得失败」——那是把「会话没了」与「这个会话
+    //    还没用过 token」压成同一个 200 全零读数，底栏于是显示一个看起来正常的
+    //    「0 / 400k」。同族 `messages` / `todos` / `goal` / `queue` / `active-run` 都是 404。
+    let app = super::router().with_state(state.clone());
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/sessions/__nope__/tokens")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::NOT_FOUND,
+        "未知会话的 token 读数必须 404（200 + 全零与「真的没用过」不可区分），且不得 500"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
