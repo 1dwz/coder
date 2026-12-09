@@ -137,6 +137,62 @@ async fn 派发未知角色报错并列出可选() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 不可派发的角色（`orchestrator`）必须被拒，并列出**可派发**的 id + 替代动作。
+///
+/// 守的失败模式：把一份「不亲自写代码、全靠派活」的角色派下去，它没有队友工具，
+/// 产出是一份没人执行的计划，而父会话以为有人在干——两边都看不出异常。
+/// 静默回落成 `coder` 同样是错：「我派给了 X」与「实际在跑的是 Y」永远对不上号。
+///
+/// 反向对照（已实测）：把 `request` 里的 `Some(r) if !r.dispatchable =>` 分支删掉
+/// （退回只看 `find` 是否有结果）→ `ok` 变 true 并真的建出队友会话，第一条断言红。
+#[tokio::test]
+async fn 不可派发的角色被拒并列出可派发清单() {
+    let (state, parent, dir) = with_parent("sub-role-nodispatch");
+    let out = super::request(
+        &state,
+        &parent,
+        0,
+        &json!({"task": "干点活", "role": "orchestrator"}),
+    );
+    assert_eq!(out["ok"], false, "不可派发角色必须拒绝: {out}");
+    assert!(
+        state.db.count_children(&parent).unwrap() == 0,
+        "拒绝必须发生在建会话之前（否则名册里会留下一个没人用的空队友）"
+    );
+    let msg = out["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("orchestrator"),
+        "错误要点名用户给的那个 id: {msg}"
+    );
+    assert!(
+        msg.contains("不能作为队友派发"),
+        "要说清是「不能这样用」而不是「不存在」: {msg}"
+    );
+    for id in ["coder", "architect", "reviewer", "researcher"] {
+        assert!(
+            msg.contains(id),
+            "错误里必须列出可派发的 {id}（模型据此改正，否则只能盲猜）: {msg}"
+        );
+    }
+    // 可派发清单那一段里不得再出现 orchestrator 自己（错误开头当然要点它的名）。
+    let list_part = msg.split("可派发的角色：").nth(1).unwrap_or_default();
+    assert!(
+        !list_part.is_empty() && !list_part.contains("orchestrator"),
+        "可派发清单里不得再出现 orchestrator 自己: {msg}"
+    );
+    // 反证：同一夹具下派可派发角色仍然成功——拒绝只针对投放判据，不是把派发整体关掉。
+    let ok = super::request(
+        &state,
+        &parent,
+        0,
+        &json!({"task": "干点活", "role": "architect"}),
+    );
+    assert_eq!(ok["ok"], true, "可派发角色不该被拦: {ok}");
+    let run_id = ok["teammate"]["run_id"].as_str().expect("缺 run_id");
+    state.runs.request_cancel(run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 不指定角色 = 内置默认（`coder`），**并钉住**（不是「跟随全局默认」）。
 ///
 /// 为什么是内置默认而不是继承父会话角色：入口角色只有通用执行者与编排者，

@@ -148,6 +148,48 @@ async fn 子代理会话不列可派发的角色() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 「可派发的角色」段**只列真能派的**：`orchestrator` 是入口角色（能在新建会话里选），
+/// 但它被派下来没有队友工具可用（深度上限 1 靠「队友会话不下发队友工具」实现）——
+/// 列进这一段的后果模型真的会去派它，换回一份没人执行的计划。
+///
+/// 守的失败模式（已由实测渲染文本确认）：这段原本把 `roles::list()` 全部塞进去，
+/// `orchestrator` 与三个专业角色并列，而它们在这一形态下地位并不相同。
+///
+/// 反向对照（已实测）：把 `system_assembly` 里的 `crate::roles::dispatchable()` 改回
+/// `crate::roles::list()` → 第一条断言红（段里又出现 `- orchestrator`）。
+#[tokio::test]
+async fn 可派发的角色段不含编排者() {
+    let _pin = crate::test_support::pin_data_dir("sub-role-caps");
+    let (state, parent, dir) = with_parent("sub-role-caps");
+    let cwd = state.db.get_session(&parent).unwrap().unwrap().cwd;
+    let caps = crate::agent::capabilities_text(&cwd, state.as_ref(), Some(&parent), "").await;
+    let at = caps
+        .find("## 可派发的角色")
+        .unwrap_or_else(|| panic!("主会话必须看到可派发的角色段: {caps}"));
+    let rest = &caps[at..];
+    // 只量**这一段**：后面还有命令 / 技能段，它们提到某个 id 与投放判据无关。
+    let seg = match rest.find("\n## ") {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    let listed: Vec<&str> = seg
+        .lines()
+        .filter_map(|l| l.strip_prefix("- "))
+        .map(|l| l.split('（').next().unwrap_or_default())
+        .collect();
+    assert!(
+        !listed.contains(&"orchestrator"),
+        "不可派发的角色不得进这一段的清单（模型会照它派）: {seg}"
+    );
+    for id in ["coder", "architect", "reviewer", "researcher"] {
+        assert!(
+            listed.contains(&id),
+            "可派发的 {id} 必须仍在清单里（否则模型再也派不到它）: {seg}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 队友忙时续接必须拒绝并返回当前 run_id；空闲后同一队友可继续派活。
 #[tokio::test]
 async fn 忙队友拒绝派活且返回run_id() {

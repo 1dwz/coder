@@ -26,7 +26,7 @@ Apply for a new teammate only when the work is independent enough to run in para
 
 ### File and metadata
 - One role per markdown file. The file name without its extension is the role id (`architect.md` → `architect`).
-- Frontmatter recognizes exactly two keys: `name` (display name) and `description` (when to dispatch this role). Write the trigger in `description`; do not restate the title.
+- Frontmatter recognizes three keys: `name` (display name), `description` (when to dispatch this role), and `dispatchable` (optional). Write the trigger in `description`; do not restate the title. `dispatchable` only matters when it is `false`: that keeps the role out of the dispatch list and makes dispatch attempts fail with a reason, because the role needs something a teammate session does not have (the question channel, or the tools to run other teammates). Omit the key otherwise.
 - A built-in professional role (`architect`, `reviewer`, `researcher`, `orchestrator`) must contain three sections: `## 职责边界`, `## 输入契约`, and `## 输出契约`. A user role intended for dispatch should use the same shape.
 - Built-in professional roles ship with the host. A user file with the same id is ignored; do not rely on overriding a built-in role.
 

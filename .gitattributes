@@ -14,4 +14,7 @@ crates/app/resources/ahk-lsp/** text eol=lf
 # 症状还很隐蔽：`agent` 的两条身份用例（断言 system 里逐字包含 `DEFAULT_ROLE`）在
 # autocrlf 检出下红、在 LF 检出下绿，看上去像代码缺陷。
 crates/app/src/prompt_builtin/**/*.md text eol=lf
-crates/app/src/rules/builtin/*.md text eol=lf
+# 基础规则住在 `rules/builtin/base/`，所以这里必须用 `**`：旧写法 `builtin/*.md` 的 `*` 不跨 `/`，
+# 一份 base 规则都盖不到——它们在 autocrlf 检出下就是 CRLF，`include_str!` 快照跟着变，
+# 正是上面那条注释说的字节不稳定（2026-12 发现并修正这套 glob）。
+crates/app/src/rules/builtin/**/*.md text eol=lf

@@ -182,16 +182,21 @@ pub(crate) async fn capabilities_text(
         sections.extend(crate::system_prompt::mcp_servers_section(loadable));
     }
 
-    // 可派发的角色清单：与 `request_teammate` **同一判据**（`can_dispatch` + 工具下发门）。
+    // 可派发的角色清单：与 `request_teammate` **同一判据**（`can_dispatch` + 工具下发门 +
+    // `roles::dispatchable`）。
     // 队友会话不付这份钱——它不能再带队（与 `append_subagent_defs` 同一判据），
     // 列了只会让模型以为自己能再拆一层。
+    //
+    // 只列 `roles::dispatchable()`（而不是 `roles::list()`）：清单里出现的东西必须能直接
+    // 拿去用。`list()` 含入口角色 `orchestrator`，而它被派下来就没有队友工具可用——
+    // 列了它等于指着模型去白跑一轮。这条过滤与 `subagent::request` 的拒绝共用同一个来源。
     if let Some(sid) = session {
         if crate::subagent::can_dispatch(&state.db, sid)
             && pipeline
                 .check(crate::subagent::REQUEST_TOOL, crate::subagent::REQUEST_TOOL)
                 .allowed()
         {
-            let roles = crate::roles::list();
+            let roles = crate::roles::dispatchable();
             sections.extend(crate::system_prompt::roles_section(
                 roles.into_iter().map(|r| (r.id, r.name, r.description)),
             ));

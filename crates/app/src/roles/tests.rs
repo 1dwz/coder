@@ -139,6 +139,79 @@ fn 目录为空时写入可装载的示例() {
     });
 }
 
+/// 用户角色的投放判据只认 frontmatter 的 `dispatchable`：显式 `false` 才不可派发，
+/// 缺键（以及写错的值）一律可派发。
+///
+/// 守的失败模式：`task-writer` 这类「靠与操作者多轮问答工作」的用户角色被列进派发清单
+/// 并真的被派下去，而子代理既没有提问通道也没有队友工具——它要么卡到超时，要么自己编答案。
+/// 反过来把可派发的角色静默藏起来也不行：模型再也不会派它，而没人会发现少了一个选项。
+///
+/// 反向对照（已实测）：把 `role_at` 里的 `dispatchable: dispatchable_of(fm.head)` 改成 `true`
+/// → `writer` 重新出现在 `dispatchable()` 里，第一条断言红。
+#[test]
+fn 用户角色靠frontmatter声明不可派发() {
+    with_data_dir(|_| {
+        let dir = root();
+        write_role(
+            &dir,
+            "writer.md",
+            "---\nname: 写手\ndescription: 靠多轮提问写东西\ndispatchable: false\n---\n正文\n",
+        );
+        write_role(
+            &dir,
+            "plain.md",
+            "---\nname: 普通\ndescription: 没写这个键\n---\n正文\n",
+        );
+        // 只有**显式** false 才算不可派发：拼错的值不当成红灯（多列一行只多一行，
+        // 而把一个真能派的角色藏起来没人会发现）。
+        write_role(
+            &dir,
+            "typo.md",
+            "---\nname: 拼错\ndescription: 值写错了\ndispatchable: no\n---\n正文\n",
+        );
+        // 行内 YAML 注释不得让 false 失效：`frontmatter::value` 不剥 `#`，这一条钉住
+        // `dispatchable_of` 自己做截断（否则用户加一句说明就让保护静默失效）。
+        write_role(
+            &dir,
+            "noted.md",
+            "---\nname: 带注释\ndescription: 行内注释\ndispatchable: false # 靠多轮提问，子代理没有提问通道\n---\n正文\n",
+        );
+        let all = list();
+        let of = |id: &str| {
+            all.iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("缺角色 {id}"))
+                .dispatchable
+        };
+        assert!(!of("writer"), "显式 dispatchable: false 必须生效");
+        assert!(of("plain"), "缺键一律可派发");
+        assert!(of("typo"), "只有显式 false 才算不可派发");
+        assert!(
+            !of("noted"),
+            "行内 `#` 注释不是值的一部分：`dispatchable: false # 备注` 必须仍生效"
+        );
+        let listed = dispatchable();
+        let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"writer"),
+            "不可派发的用户角色不得进 dispatchable(): {ids:?}"
+        );
+        assert!(
+            ids.contains(&"plain") && ids.contains(&"architect"),
+            "可派发的（含内置）必须都在: {ids:?}"
+        );
+        // 不可派发 ≠ 不可选：两个标记互不蕴含，这条改动不得把入口划分带偏。
+        assert!(
+            all.iter().filter(|r| !r.builtin).all(|r| r.entry),
+            "用户角色恒为入口角色，投放判据不改变这一点"
+        );
+        assert!(
+            exists("writer"),
+            "exists() 仍须认它——它只是不能当队友，不是不存在"
+        );
+    });
+}
+
 /// 内置角色池的元数据必须完整：`description` 会进 `<capabilities>` 的「可派发的角色」清单，
 /// 空描述等于那一行只有 id 与名字——模型无法判断什么时候该派它。
 ///
@@ -185,6 +258,32 @@ fn 内置角色元数据完整且入口划分正确() {
             entry_roles().iter().filter(|r| r.builtin).count(),
             2,
             "entry_roles() 必须与上面的入口集合一致"
+        );
+        // 投放判据（与「能不能被选为会话身份」是两件事）：通用执行者与三个专业角色可派成队友，
+        // `orchestrator` **不可** ——队友会话不下发队友工具，它「不亲自写代码、全靠派活」的
+        // 正文没有出口，派它等于派一个只会写计划的角色。能选不能派，所以上面两边的集合不相等。
+        //
+        // 反向对照：删掉 `orchestrator.md` 的 `dispatchable: false`（或把 `dispatchable_of`
+        // 改成恒 `true`）→ 第一条断言里会多出 `orchestrator`，本用例红。
+        let dispatchable_ids: Vec<&str> = builtin
+            .iter()
+            .filter(|r| r.dispatchable)
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(
+            dispatchable_ids,
+            vec!["architect", "coder", "researcher", "reviewer"],
+            "内置池的投放判据变了：`dispatchable: false` 是 orchestrator.md 里的元数据，不是 Rust 字面量"
+        );
+        let listed = dispatchable();
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|r| r.builtin)
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            dispatchable_ids,
+            "dispatchable() 必须与上面的投放集合一致（它是清单与派发共用的唯一来源）"
         );
     });
 }

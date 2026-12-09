@@ -78,12 +78,20 @@
 
 ## 4. 角色参数（`request_teammate(role=…)`）
 
-- 入口角色只有 `coder`（缺省）与 `orchestrator`，专业角色（`architect` / `reviewer` /
-  `researcher`）也能申请——它们都是可派发的角色。
-- **校验走 `roles::exists`**（含非入口），与设置页的 `selectable_id`（只收入口）是两套——
-  混成一套两边都错。
-- **未知 id 不静默回落**：返回 `ok:false` 并列出可选 id。回落会变成「我申请了 reviewer，
-  实际是 coder」，两边都看不出异常。
+- 入口角色只有 `coder`（缺省）与 `orchestrator`；专业角色（`architect` / `reviewer` /
+  `researcher`）只能从这里进。
+- **「存在」不等于「能当队友」**：能否派发是角色文件 frontmatter 的 `dispatchable`（缺省 true，
+  只有显式 `false` 才不可派发；唯一解析实现 `roles::dispatchable_of`）。`orchestrator.md` 写
+  `false` ——队友会话不下发队友工具，它「不亲自写代码、全靠派活」的正文没有出口；靠与操作者
+  多轮问答工作的用户角色同理（子代理没有提问通道）。`<capabilities>` 的角色清单只取
+  `roles::dispatchable()`，与派发校验同源。入口可选与可派发**互不蕴含**：一个能选不能派，
+  另一个能派不能选。
+- **三套校验分开**：`roles::exists` / `roles::find` 管「id 存不存在」；`roles::dispatchable`（读
+  角色文件 frontmatter）管「能不能派成队友」；设置页的 `roles::selectable_id`（只收入口）管
+  「能不能选成会话身份」。任意两条混成一套两边都错：要么专业角色出现在下拉里，要么派发被拒
+  （清单成空承诺），要么把不可派发的角色列进清单叫模型白跑一轮。
+- **未知 id 与不可派发都不静默回落**：返回 `ok:false`；未知 id 列出全部 id，不可派发列出
+  **可派发**的 id 加替代动作。回落会变成「我申请了 reviewer，实际是 coder」，两边都看不出异常。
 - 角色绑定在建 run 之前写入；失败就不建任务（否则会留下一个 pending run，重启后被恢复
   调度捡起时会以全局默认身份跑）。`coder` 存空串 = 「明确用内置默认、不跟随全局变化」。
 

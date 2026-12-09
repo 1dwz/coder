@@ -13,6 +13,7 @@
 //!   `orchestrator`（编排）、`architect`（架构）、`reviewer`（审查）、`researcher`（研究）。
 //!   前两个是**入口角色**（能在新建会话 / 默认角色里选），后三个只能靠
 //!   `request_teammate(role=…)` 进入——专业角色出现在会话下拉里只会让用户误选。
+//!   `orchestrator` 能选**不能派**（见下表三条判据）：它被派下来没有队友工具可用。
 //! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id。
 //!   放进去即可，下一次读取生效；没有热重载，也不需要重启。用户角色都是入口角色。
 //!
@@ -20,15 +21,21 @@
 //! 其余四个住 `prompt_builtin/roles/<id>.md`，格式与用户角色文件**完全一致**——
 //! 用户想改就把那份复制到 `<数据目录>/Agents/` 下改（同名会被内置压掉，所以改个 id）。
 //!
-//! # 两套校验必须分开
+//! # 三条判据必须分开
 //!
-//! | 用途 | 函数 | 允许非入口角色 |
+//! | 用途 | 函数 | 判据来源 |
 //! | --- | --- | --- |
-//! | 设置页 / 新建会话选默认角色 | [`selectable_id`] | **否** |
-//! | `request_teammate(role=…)` 指定角色 | [`exists`] | **是** |
+//! | 设置页 / 新建会话选默认角色 | [`selectable_id`] | `entry`（内置 `Builtin::entry`，用户角色恒 true） |
+//! | 能不能被 `request_teammate(role=…)` 派成队友 | [`dispatchable`] | 角色文件 frontmatter 的 `dispatchable` |
+//! | 「这个 id 存在吗」 | [`exists`] | 清单元数据 |
+//!
+//! **入口可选与可派发互不蕴含**，两个方向都有现成的反例：内置 `orchestrator` 是入口
+//! （能在新建会话里选）却**不可派发**（队友会话不下发队友工具，派它只能拿到一份没人执行的计划）；
+//! 专业角色（`architect` / `reviewer` / `researcher`）相反，能派不能选。所以三条判据各自读
+//! 自己的来源，谁也不能拿另一条近似。
 //!
 //! 混成一套的后果两边都错：要么专业角色出现在新建会话下拉里（用户会选），
-//! 要么派发时被拒（清单成空承诺）。
+//! 要么派发时被拒（清单成空承诺），要么把 `orchestrator` 列进派发清单叫模型白跑一轮。
 //!
 //! # 文件契约
 //!
@@ -40,8 +47,9 @@
 //! 角色正文（整份替换 role）
 //! ```
 //!
-//! `name` / `description` 都可省：缺省分别取文件名与正文首个非空行。正文为空、疑似二进制、
-//! 读失败的文件**逐份跳过并告警**，绝不阻塞其它角色或任务执行。
+//! `name` / `description` / `dispatchable` 都可省：前两个缺省分别取文件名与正文首个非空行，
+//! `dispatchable` 缺省 `true`。正文为空、疑似二进制、读失败的文件**逐份跳过并告警**，
+//! 绝不阻塞其它角色或任务执行。
 //!
 //! # 生效与锁定
 //!
@@ -168,7 +176,25 @@ pub struct Role {
     pub builtin: bool,
     /// 能否在「新建会话 / 默认角色」里被选中；非入口角色只能靠派发指定。
     pub entry: bool,
+    /// 能否被 `request_teammate(role=…)` 派成队友（frontmatter `dispatchable`，缺省 true）。
+    ///
+    /// 与 `entry` **互不蕴含**：`orchestrator` 能选不能派，专业角色能派不能选。
+    pub dispatchable: bool,
     pub source: Option<PathBuf>,
+}
+
+/// frontmatter `dispatchable` 键的**唯一解析实现**（[`role_at`] 与 [`builtin_roles`] 共用）。
+///
+/// 只有**显式** `false` 表示「不能作为队友派发」；缺键、写错值（`no` / 空串 / `0`）一律按
+/// 可派发处理。两条失败侧的代价不对称：多列一行只是清单多一行，而把一个真能派的角色
+/// 静默藏起来，模型就再也不会派它——没有人会发现少了一个选项。
+fn dispatchable_of(head: &str) -> bool {
+    // YAML 的**行内注释不是值的一部分**（`dispatchable: false # 靠多轮提问…`）。
+    // `frontmatter::value` 的单行分支只做 trim + 去成对引号，不剥 `#`，所以不在这里截断的话，
+    // 一句注释就让 `false` 变成「不是 false」——保护静默失效，而界面上看不出来（2026-12 评审发现）。
+    let raw = crate::frontmatter::value(head, "dispatchable").unwrap_or_default();
+    let value = raw.split('#').next().unwrap_or("").trim();
+    !value.eq_ignore_ascii_case("false")
 }
 
 /// 外部角色目录：`<数据目录>/Agents`。
@@ -218,6 +244,7 @@ fn role_at(path: &Path) -> Option<Role> {
         builtin: false,
         // 用户放进去的 `.md` 就是入口：他写了它，就是想能在界面里选到。
         entry: true,
+        dispatchable: dispatchable_of(fm.head),
         source: Some(path.to_path_buf()),
     })
 }
@@ -235,6 +262,9 @@ fn builtin_roles() -> Vec<Role> {
                     body: crate::prompt_builtin::DEFAULT_ROLE.to_string(),
                     builtin: true,
                     entry: b.entry,
+                    // `src` 为空的 `coder` 复用内置 Default 身份，没有自己的 frontmatter：
+                    // 通用执行者恒可派发。
+                    dispatchable: true,
                     source: None,
                 };
             }
@@ -254,6 +284,7 @@ fn builtin_roles() -> Vec<Role> {
                 body: fm.body.trim().to_string(),
                 builtin: true,
                 entry: b.entry,
+                dispatchable: dispatchable_of(fm.head),
                 source: None,
             }
         })
@@ -289,6 +320,16 @@ pub fn list() -> Vec<Role> {
 /// 能进「新建会话 / 默认角色」下拉的角色（入口角色），按 id 排序。
 pub fn entry_roles() -> Vec<Role> {
     list().into_iter().filter(|r| r.entry).collect()
+}
+
+/// 能被 `request_teammate(role=…)` 派成队友的角色，按 id 排序。
+///
+/// `<capabilities>` 的「可派发的角色」段与 [`crate::subagent::request`] 的拒绝文案都只认它：
+/// 清单里出现的东西必须能直接拿去用（见 [`crate::system_prompt::roles_section`]）。
+/// 它**不是** [`list`] 的子集过滤器就完了——`list()` 仍要给出全部角色（`/api/agents` 与
+/// 会话身份选择都读它），两条消费路径各取所需。
+pub fn dispatchable() -> Vec<Role> {
+    list().into_iter().filter(|r| r.dispatchable).collect()
 }
 
 pub fn find(id: &str) -> Option<Role> {

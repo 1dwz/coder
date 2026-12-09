@@ -135,7 +135,8 @@ where
 /// 只在能派发的会话里注入（调用方判 `subagent::can_dispatch`）：子代理不能再派子代理，
 /// 这一段对它没有意义，每轮白付一次 token。
 ///
-/// 顺序由调用方保证稳定（`roles::list()` 已按 id 排序）：逐字节稳定 = 不击穿上游前缀缓存。
+/// 顺序由调用方保证稳定（`roles::dispatchable()` 由 `roles::list()` 过滤而来、保序）：
+/// 逐字节稳定 = 不击穿上游前缀缓存。
 pub fn roles_section<I, S, T, U>(roles: I) -> Option<Section>
 where
     I: IntoIterator<Item = (S, T, U)>,

@@ -359,12 +359,38 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         Some(id) => id.to_string(),
         None => crate::roles::DEFAULT_ID.to_string(),
     };
-    if !crate::roles::exists(&role) {
-        let ids: Vec<String> = crate::roles::list().into_iter().map(|r| r.id).collect();
-        return json!({
-            "ok": false,
-            "error": format!("角色 `{role}` 不存在。可选：{}", ids.join(" / ")),
-        });
+    match crate::roles::find(&role) {
+        None => {
+            let ids: Vec<String> = crate::roles::list().into_iter().map(|r| r.id).collect();
+            return json!({
+                "ok": false,
+                "error": format!("角色 `{role}` 不存在。可选：{}", ids.join(" / ")),
+            });
+        }
+        // **「存在」不等于「能当队友」**：`orchestrator` 与靠多轮提问工作的用户角色都是入口角色，
+        // 但队友会话既不下发队友工具（深度上限 1）、也没有向操作者提问的通道。派下去只会
+        // 产出一份没人执行的计划，而两边都看不出异常（父会话以为有人在做）。
+        //
+        // 拒绝必须列出**可派发**的 id 并给出替代动作：静默回落成 `coder` 会让
+        // 「我派给了 X」与「实际在跑的是 Y」永远对不上号。
+        Some(r) if !r.dispatchable => {
+            let ids: Vec<String> = crate::roles::dispatchable()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            return json!({
+                "ok": false,
+                "error": format!(
+                    "角色 `{role}`（{}）不能作为队友派发：它的工作方式依赖只有主会话才有的东西——\
+                     队友会话不下发队友工具，也没有向操作者提问的通道，派下去只会产出一份没人执行的计划。\
+                     可派发的角色：{}。\
+                     要么你自己按它的工作方式把这件事做完，要么改派上面某个可派发角色。",
+                    r.name,
+                    ids.join(" / ")
+                ),
+            });
+        }
+        Some(_) => {}
     }
     let Some(parent) = (match state.db.get_session(parent_session) {
         Ok(s) => s,
