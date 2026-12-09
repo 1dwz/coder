@@ -59,6 +59,13 @@ summary: 真实 token 只住 <数据目录>/tokens.txt 与实际执行；其余�
 删 `scrub_response` → 读 / 检索用例红；删入参还原 → 写文件与命令用例红；删请求体遮蔽 →
 上游用例红；删模板里的 `{{ tokens }}` → system 段用例红。
 
+## 本机现状（2026-12-09 冒烟后）
+
+`<数据目录>/tokens.txt` 里已有一条三段配置（`github-pat|我的个人github token|<真实值>`），
+部署后 `GET /api/prompt?cwd=<工作区>` 的 env 段能见到 `ghp_9f3ab2c7d1e4f5a6b7c8d9e0f1a2b3c4d5e6`
+与使用说明，整份响应里搜不到真实值；用该标识写文件 / 跑命令时磁盘与命令收到真实值，而工具结果
+与回读只显示标识。要换凭据就改这一行的第 3 段（标识会随之变成新的 12 位 hash）。
+
 ## 踩过的坑
 
 - **用例不得改进程级 `CODER_DATA_DIR`**：改了它，同一进程里其它读 `paths::data_dir()` 的用例
