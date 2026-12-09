@@ -237,6 +237,16 @@ export function isLocalGatewayModel(m: LlmModel): boolean {
   return String(m.source ?? '').trim() === MODEL_SOURCE_LOCAL_GATEWAY
 }
 
+/**
+ * 用途绑定下拉里的一项。**必须带端点**：显示名是用户可改的标签，不同端点上完全可能
+ * 出现两个看起来一样的模型（同一个上游 id、相近的名字）；只写名字时用户只能靠记忆
+ * 区分「这条是 3099 的还是 3002 的」——这正是 2026-12 操作者报「完全看不出来不同」。
+ */
+export function modelOptionLabel(m: LlmModel): string {
+  const host = upstreamHost(m.base_url)
+  return host ? `${m.name} · ${host}` : m.name
+}
+
 export type ModelGroup = {
   /** 归一化后的分组键（空串 = 未填 Base URL 的那一组）。 */
   key: string
@@ -288,7 +298,16 @@ export function modelProblems(draft: LlmModel, all: LlmModel[], selfName?: strin
   const out: string[] = []
   const name = draft.name.trim()
   if (!name) out.push('显示名称不能为空（它是用途绑定与模型选择器里显示的那个名字）')
-  else if (all.some((m) => m.name === name && m.name !== selfName)) out.push(`显示名称「${name}」已被占用`)
+  else if (all.some((m) => m.name === name && m.name !== selfName)) {
+    // 名字是用途绑定的键，必须唯一；但只报「已被占用」会让用户在两个端点间无路可走。
+    // 直接给出带端点的建议名，把「怎么区分」变成一次点击就能照抄的答案。
+    const host = upstreamHost(draft.base_url)
+    out.push(
+      host
+        ? `显示名称「${name}」已被占用；建议写成「${name}@${host}」以标明端点`
+        : `显示名称「${name}」已被占用；建议在名称后加上端点，如「${name}@127.0.0.1:3002」`,
+    )
+  }
   if (!String(draft.model ?? '').trim()) out.push('Model ID 不能为空（上游认识的那个 id，如 deepseek-v4.1-flash）')
   if (!String(draft.base_url ?? '').trim()) out.push('Base URL 不能为空（含协议与端口，如 http://127.0.0.1:3099/v1）')
   const cw = Number(draft.context_window ?? 0)

@@ -565,3 +565,44 @@ describe('改名时的后果告知', () => {
     vi.unstubAllGlobals()
   })
 })
+
+describe('用途绑定与命名 · 端点身份（2026-12 操作者报「同名完全看不出来不同」）', () => {
+  it('用途下拉的每一项都带 host:port，不靠用户自造前缀区分', () => {
+    renderSection({
+      ...SETTINGS,
+      llm_models: [
+        MODEL,
+        { ...MODEL, name: 'Qwen3.8 Max @3002', base_url: 'http://127.0.0.1:3002/v1' },
+      ],
+      model_purposes: [
+        {
+          kind: 'chat',
+          bound: 'Qwen3.8 Max',
+          effective: 'Qwen3.8 Max',
+          configured: true,
+          source: 'default',
+        },
+      ],
+    } as unknown as Settings)
+    const select = screen.getByLabelText('主对话使用的模型') as HTMLSelectElement
+    const labels = Array.from(select.querySelectorAll('option')).map((o) => o.textContent)
+    expect(labels).toContain('Qwen3.8 Max · 127.0.0.1:3099')
+    expect(labels).toContain('Qwen3.8 Max @3002 · 127.0.0.1:3002')
+  })
+
+  it('显示名撞车时给出带端点的建议名，而不是只报「已被占用」', async () => {
+    renderSection(SETTINGS)
+    fireEvent.click(screen.getByRole('button', { name: '＋ 添加模型' }))
+    fireEvent.change(await screen.findByLabelText('显示名称'), { target: { value: 'Qwen3.8 Max' } })
+    fireEvent.change(screen.getByLabelText('Model ID'), { target: { value: 'other-id' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'http://127.0.0.1:3002/v1' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    expect(screen.getAllByText(/已被占用/).length).toBeGreaterThan(0)
+    expect(
+      screen.getAllByText(/Qwen3\.8 Max@127\.0\.0\.1:3002/).length,
+      '应把建议名直接写出来（含端点）',
+    ).toBeGreaterThan(0)
+  })
+})

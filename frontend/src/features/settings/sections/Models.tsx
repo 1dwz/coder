@@ -21,6 +21,7 @@ import {
   isModelNameDegraded,
   isThinkingDegraded,
   modelCaps,
+  modelOptionLabel,
   migrateModelName,
   modelProblems,
   refsOf,
@@ -154,10 +155,10 @@ function PurposeSection({ settings }: { settings: Settings }) {
 
   const optionsFor = (p: ModelPurpose) => {
     const opts = [{ value: '', label: '（跟随上一层）' }]
-    // 选项里带上来源：两个同名模型在不同端点上时，用途绑定必须能看出选的是哪一种来源
-    // （本机网关自动发现的条目会随同步被重新加入，手填的不会）。
+    // 选项一律带端点：显示名是用户可改的标签，不同端点上的两个模型可能同名/同 id，
+    // 只写名字时用户无法判断「这条绑的是哪个上游」。
     for (const m of settings.llm_models) {
-      opts.push({ value: m.name, label: isLocalGatewayModel(m) ? `${m.name}（本机网关）` : m.name })
+      opts.push({ value: m.name, label: modelOptionLabel(m) })
     }
     // 已绑定但已不在库里的名字必须**保留成一项**，否则下拉会显示成第一条
     // （看起来像「跟随上一层」），用户保存一次就把原绑定改成别的了。
@@ -532,7 +533,15 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
                       {m.model || '（未配置 Model ID）'}
                     </code>
                     {sharedId ? (
-                      <span className="f-set__dim">· 与另一条配置同 ID（按端点区分）</span>
+                      <>
+                        <span className="f-set__model-dot" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="f-set__model-host" title={m.base_url}>
+                          {upstreamHost(m.base_url) || '未填地址'}
+                        </span>
+                        <span className="f-set__dim">与另一条配置同 ID</span>
+                      </>
                     ) : null}
                   </p>
                   {caps.length > 0 ? (
@@ -689,7 +698,13 @@ function EndpointDialog({
   return (
     <Modal
       open
-      title={isEdit ? `编辑模型 · ${form.selfName ?? ''}` : '添加模型'}
+      title={
+        isEdit
+          ? `编辑模型 · ${form.selfName ?? ''}${
+              upstreamHost(form.draft.base_url) ? ` · ${upstreamHost(form.draft.base_url)}` : ''
+            }`
+          : '添加模型'
+      }
       onClose={onClose}
       size="md"
       footer={
