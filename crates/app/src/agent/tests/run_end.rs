@@ -445,6 +445,96 @@ async fn 未改模型时多轮system逐字节一致() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **只改执行参数（不改模型）也必须从下一个工具轮起生效**。
+///
+/// 守的失败模式：`cfg` 原先只在 `model_identity` 变化时才被整体替换 ⇒ 用户改的只是
+/// 窗口 / 输出上限 / 端点时，本 run 内一直按**旧值**执行。界面读库拿到新值、循环拿旧值，
+/// 同一条事实两个答案。真实症状（2026-12 实测）：把窗口从 1M 调到 400k，顶栏按库里的
+/// 新窗口算出「454k / 400k = 113%」，却始终不触发自动压缩——阈值仍按旧窗口的 85 万算。
+///
+/// 探针用 `max_tokens`：它与 `context_window` 是同一次 `load_llm_config` 解析出的
+/// **同一个 `cfg`** 的字段，只是它出现在请求体里、可以直接断言。窗口本身没有请求体字段，
+/// 本用例不声称单独验证它（判据本身由 `context` 模块的单测覆盖）。
+///
+/// 反向对照：把 `cfg = next_cfg` 挪回 `if identity_changed` 内 → 第二条请求的
+/// `max_tokens` 仍是 1111，本用例红。
+#[tokio::test]
+async fn 运行中只改输出上限也从下一个工具轮起生效() {
+    let _pin = crate::test_support::pin_data_dir("model-exec-hot-data");
+    let (state, dir) = test_state("model-exec-hot");
+    // 闸门：把「第一轮请求在飞」做成确定性窗口，在其中改配置
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let stub = stub_llm_gated(
+        vec![
+            sse_tool_call_id("call_1", "list_dir", serde_json::json!({})),
+            sse_finish_task(None, "改完上限继续干完了"),
+        ],
+        Some(gate.clone()),
+        false,
+    )
+    .await;
+    // 同一个模型，只换 `max_tokens`：`model_identity`（配置名 / 上游 id / 图片能力）逐字不变
+    let models = |max_tokens: u64| {
+        vec![crate::settings::ModelCfg {
+            name: "同一个模型".into(),
+            base_url: format!("http://{}/v1", stub.addr),
+            api_key: "root".into(),
+            model: "same-id".into(),
+            context_window: 1_000_000,
+            max_tokens,
+            vision: false,
+            ..crate::settings::ModelCfg::default()
+        }]
+    };
+    crate::settings::save_models(&state.db, &models(1111), "同一个模型").unwrap();
+    let (_sid, run_id) = session_with_run(&state, &dir, "先看一眼目录");
+
+    let running = spawn_run(state.clone(), run_id.clone());
+
+    // ── 窗口：第一轮请求已抵达上游、尚未返回 ────────────────────────
+    for _ in 0..300 {
+        if !stub.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(stub.requests().len(), 1, "第一轮请求应已在飞");
+    crate::settings::save_models(&state.db, &models(2222), "同一个模型").unwrap();
+
+    gate.add_permits(2);
+    tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("任务必须跑完")
+        .expect("任务不应 panic");
+
+    let reqs = stub.requests();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "工具轮 + 收尾轮，不应有额外请求: {}",
+        reqs.len()
+    );
+    assert_eq!(
+        reqs[0]["max_tokens"].as_u64(),
+        Some(1111),
+        "第一轮按改动前的配置"
+    );
+    assert_eq!(
+        reqs[1]["max_tokens"].as_u64(),
+        Some(2222),
+        "运行中改执行参数必须从下一个工具轮起生效（旧实现要等到下一个任务）"
+    );
+    // 执行参数不在提示词里 ⇒ system 逐字节不动，上游前缀缓存不被无谓击穿
+    assert_eq!(
+        stub.contents_of(0, "system"),
+        stub.contents_of(1, "system"),
+        "只改执行参数时不得重写 system 前缀"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **热切的 `vision` 真的改变 `read_file` 的行为**：旧模型（不支持图片）读图被拒，
 /// 切到支持图片的模型后**下一个工具轮**的同一调用就能读到图（能力面与提示词面同源，不允许只改一边）。
 ///

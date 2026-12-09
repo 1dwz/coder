@@ -21,11 +21,14 @@ export function useSettingsActions() {
     /**
      * 保存设置（**只发改动的那几项**）。
      *
-     * 四个后果必须一起发生，否则界面与库会分叉：
+     * 五个后果必须一起发生，否则界面与库会分叉：
      * 1. 失效 `settings`（该工作区的分桶）；
      * 2. 失效 `prompt`（system 里含模型身份行与记忆/规则，换模型后预览会过期）；
      * 3. 失效 `sessions`（会话级模型标签、队列状态跟随）；
-     * 4. 打一个「已保存」时间戳：设置弹窗在**背后**，全局提示条看不见，
+     * 4. 失效 `sessionTokens`（底栏「上下文 N / M」的分母是**服务端解析出的窗口**：
+     *    改了模型的上下文窗口而不重拉，顶栏会继续显示旧分母，用户看到的是
+     *    「改了不生效」——而真正的执行侧早已按新值判定压缩）；
+     * 5. 打一个「已保存」时间戳：设置弹窗在**背后**，全局提示条看不见，
      *    底栏那颗 `✓ 已自动保存` 就是弹窗内唯一能回答「落盘了吗」的东西。
      */
     async save(patch: SettingsPatch) {
@@ -34,6 +37,9 @@ export function useSettingsActions() {
       await qc.invalidateQueries({ queryKey: ['settings'] })
       await qc.invalidateQueries({ queryKey: ['prompt'] })
       await qc.invalidateQueries({ queryKey: queryKeys.sessions })
+      // 前缀失效（`['sessionTokens']`）：设置是全局动作，这里不知道当前打开的是哪个会话，
+      // 而只有被订阅的那一份会真的重拉，代价可忽略。
+      await qc.invalidateQueries({ queryKey: ['sessionTokens'] })
     },
     async mcpReload(cwd: string | null) {
       await api.mcpReload(cwd)
