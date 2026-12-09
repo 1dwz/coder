@@ -69,6 +69,11 @@ pub struct SystemVars<'a> {
     pub capabilities: &'a str,
     /// 环境段（工作目录 / OS / 命令执行口径 / 模型事实）。
     pub env: &'a str,
+    /// env 段里的**本机认证 token 清单**（`github-pat-<hash>|<展示名>` + 使用说明）。
+    ///
+    /// 与 [`Self::env`] 是两个变量、同一段：`env` 会被 `refresh_env` 按整段匹配做模型热切换，
+    /// 而 token 清单与模型无关，混进去就会被那次替换一起挪走。空串 = 这台机器没配 token。
+    pub tokens: &'a str,
     /// 环境段的属性值，与 [`env_text`] **同源**（同一处计算出两遍，不各自解析）。
     pub cwd: &'a str,
     /// `std::env::consts::OS`
@@ -101,6 +106,7 @@ impl<'a> SystemVars<'a> {
             memory_root: "",
             capabilities: "",
             env,
+            tokens: "",
             cwd: "",
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
@@ -245,6 +251,7 @@ fn template_context(vars: &SystemVars) -> minijinja::Value {
         memory_root => vars.memory_root,
         capabilities => vars.capabilities,
         env => vars.env,
+        tokens => vars.tokens,
         cwd => vars.cwd,
         os => vars.os,
         arch => vars.arch,
@@ -493,7 +500,11 @@ fn fallback_join(vars: &SystemVars) -> String {
                 " cwd=\"{}\" os=\"{}\" arch=\"{}\" shell=\"{}\" model=\"{}\" vision=\"{}\"",
                 vars.cwd, vars.os, vars.arch, vars.shell, vars.model_name, vars.vision
             ),
-            vars.env,
+            &[vars.env.trim_end(), vars.tokens.trim_end()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
         ),
     ]
     .into_iter()

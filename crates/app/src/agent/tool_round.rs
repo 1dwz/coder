@@ -233,7 +233,12 @@ pub(super) async fn execute_tool_round(
                     hook_notes.push(text);
                 }
                 for msg in &decision.system_messages {
-                    tracing::info!(run = %sink.run_id(), "hook 提示: {msg}");
+                    // 日志同样只留虚拟标识：hook 脚本可能把文件正文（含真实 token）打进提示里。
+                    tracing::info!(
+                        run = %sink.run_id(),
+                        "hook 提示: {}",
+                        crate::tokens::real_to_virtual(msg)
+                    );
                 }
                 if decision.blocked {
                     blocked = Some(decision.reason);
@@ -516,14 +521,19 @@ pub(super) async fn execute_tool_round(
                 hook_notes.push(text);
             }
             for msg in &decision.system_messages {
-                tracing::info!(run = %sink.run_id(), "hook 提示: {msg}");
+                // 同上：日志里也不得出现真实 token（hook 的提示可以是任意文本）。
+                tracing::info!(
+                    run = %sink.run_id(),
+                    "hook 提示: {}",
+                    crate::tokens::real_to_virtual(msg)
+                );
             }
             if decision.blocked {
                 tracing::info!(
                     run = %sink.run_id(),
                     tool = %tool_name,
                     "hook 对本条工具结果有反馈: {}",
-                    decision.reason
+                    crate::tokens::real_to_virtual(&decision.reason)
                 );
                 hook_notes.push(format!("hook 反馈：{}", decision.reason));
             }
@@ -533,6 +543,12 @@ pub(super) async fn execute_tool_round(
                 annotate_tool_result(outcome, &hook_notes.join("\n"))
             }
         };
+        // **兜底遮蔽**：这一份要交给模型、落库、渲染成工具卡。内置工具已经在自己那道漏斗里
+        // 遮蔽过（`BuiltinTools::execute`），但 MCP / 插件 / 队友 / 命令 / 收尾这些**不经过**
+        // 它的工具只能靠这里——它们同样可能把文件正文原样吐出来。同一份判据（`crate::tokens`）
+        // 调两次是幂等的，成本只是一次读盘。
+        let mut outcome = outcome;
+        crate::tokens::scrub_json(&mut outcome);
         results[i] = Some(outcome);
     }
     if !persist_tool_results(

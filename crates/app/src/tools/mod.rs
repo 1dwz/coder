@@ -313,6 +313,11 @@ impl BuiltinTools {
         ctx: &ToolContext,
     ) -> serde_json::Value {
         let started = std::time::Instant::now();
+        // **入参先还原**：模型手里只有虚拟标识（`crate::tokens`），落盘 / 执行之前必须换回真实
+        // token——否则它写进文件、拼进命令的就是一串假的标识，而工具会「成功地」做错事。
+        // 放在 `execute` 的理由与下面的遮蔽相同：这是全部内置工具调用的唯一漏斗。
+        let mut args = args;
+        crate::tokens::restore_json_in_place(&mut args);
         let mut resp = self.dispatch(tool, &args, ctx).await;
         // 写 AHK 脚本之后**自动**跑一次静态诊断，把结果接在同一条工具结果后面。
         //
@@ -321,6 +326,15 @@ impl BuiltinTools {
         // 而不是「模型记得调 ahk_diagnostics」这种靠自觉的约定。判据与文案住 `ahk_lsp`。
         if matches!(tool, "write_file" | "edit_file") {
             ahk_lsp::after_write(ctx, tool, &args, &mut resp).await;
+        }
+        // **出参再遮蔽**：结果要交给模型、落库、渲染成工具卡，三处同源，所以就地换
+        // （`output` / `error` 里可能是文件正文、命令回显、diff 预览——真实 token 都不该出现）。
+        // 放在本层而不是各工具实现里：这是唯一漏斗，谁都不用记得自己做一遍。
+        crate::tokens::scrub_response(&mut resp);
+        // 落盘副本（`run_command` 超长 stdout 的全文、本层裁剪落的那份）同样要洗：
+        // 文件留在临时目录里，模型还能用 `read_file` 回读——磁盘上那份不该比结果多出东西。
+        if let Some(path) = resp.stored.as_deref() {
+            crate::tokens::scrub_spill_file(path);
         }
         resp.duration_ms = Some(started.elapsed().as_millis() as u64);
         results_to_json(resp, tool)

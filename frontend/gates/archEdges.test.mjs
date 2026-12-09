@@ -155,7 +155,11 @@ const CONTRACT_MODULES = ['event', 'http_respond', 'contracts']
  * - `thinking`：不得依赖 `settings`（规则与类型只能 settings → thinking）。
  * - `text` / `clock` / `paths`：纯工具，不应知道任何业务概念。
  */
-const BASE_MODULES = ['db', 'llm', 'thinking', 'text', 'clock', 'paths', 'encoding', 'glob', 'tool_schema', 'protocol_tools']
+const BASE_MODULES = ['db', 'llm', 'thinking', 'text', 'clock', 'paths', 'encoding', 'glob', 'tool_schema', 'protocol_tools',
+  // `tokens`：本地认证 token 的虚拟标识与遮蔽判据。它是**基础能力**（工具层、agent 层与 llm 层
+  // 都要调它），自己只依赖 `paths` / `encoding` / `contracts`；一旦它反向依赖工具或编排层，
+  // 「真实 token 只出现在配置与执行里」这条判据就会开始跟着业务漂移。
+  'tokens']
 const BASE_FORBIDDEN = new Set([
   'agent', 'routes', 'runs', 'tools', 'tool_catalog', 'state', 'mcp', 'plugins',
   'skills',
@@ -192,6 +196,7 @@ const KNOWN_REVERSE_EDGES = new Map([
   ['tools -> workspaces', '工作区存在性判据'],
   ['tools -> tempfiles', '命令执行的临时落盘要按时间窗回收'],
   ['tools -> text', '工具实现的截断/安全落盘'],
+  ['tools -> tokens', '统一漏斗要在入参还原与结果遮蔽处调 token 判据；判据唯一实现住 tokens（基础层），工具层只调它'],
   ['tools -> paths', 'AHK 语言服务的解包目标住在数据目录下（唯一实现 `paths::data_dir`），工具要把它落盘'],
   ['rules -> tools', '规则正文要过工具下发同一判据（见 `.coder/rules/系统指令构建.md`）'],
   ['memory -> tools', '同上：记忆索引的注入判据与工具下发同源'],

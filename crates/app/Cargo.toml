@@ -45,6 +45,10 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio"] }
 tower = { version = "0.5", features = ["util"] }
 minijinja = "2"
+# token 虚拟标识的唯一来源：`github-pat-<sha256 前 12 位>` 必须稳定且不可逆。
+# 用现成实现而不是手写 SHA-256：手写版本一旦有位运算笔误，症状是「标识看起来正常、
+# 但同一 token 在两次运行里不一样」——静默击穿上游前缀缓存，且没有任何东西会报。
+sha2 = "0.11"
 # hook 的 `matcher` 按 claude 口径就是正则（`Edit.*` / `^Edit$` / `mcp__.*__write.*`）。
 # 手写一个「差不多的匹配器」会让用户现成的 matcher 静默不命中，而配置看起来完全正确。
 regex = "1"

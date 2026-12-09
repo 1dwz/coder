@@ -127,6 +127,7 @@ fn 模板引用全部变量() {
         "memory_root",
         "capabilities",
         "env",
+        "tokens",
         "cwd",
         "os",
         "arch",

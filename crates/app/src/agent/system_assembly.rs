@@ -81,6 +81,9 @@ pub(super) async fn render_system(
     let role_src = role_input.body;
     let facts = crate::prompt_render::env_facts(cwd, model_identity);
     let env = crate::prompt_render::env_text(cwd, model_identity);
+    // system env 段里的 token 清单（虚拟标识 + 使用说明）。真实 token 不进提示词：
+    // 这一段的内容由 `crate::tokens::prompt_section` 生成，它只读前缀 / 展示名 / 摘要。
+    let tokens = crate::tokens::prompt_section();
     let rules = crate::rules::render_for_prompt(&crate::rules::collect(cwd), touched);
     // 记忆索引与它的根目录**同源**（同一个 `items` 算两遍）：与 `<env>` 属性同一口径，
     // 否则会出现「属性说 A、正文说 B」。
@@ -91,7 +94,10 @@ pub(super) async fn render_system(
     // 角色正文可能是用户写的模板片段（`.coder/system.md` 的 `{{ env }}`）；
     // 内置 Default 是常量、不含模板语法，
     // 走同一个入口不会改变结果。
-    let scope = crate::prompt_render::SystemVars::with_builtins(role_src, &rules, &memory, &env);
+    let mut scope =
+        crate::prompt_render::SystemVars::with_builtins(role_src, &rules, &memory, &env);
+    // 角色 / 追加段是模板片段，它们写 `{{ tokens }}` 时也拿得到同一份清单（与 `{{ env }}` 同契约）。
+    scope.tokens = &tokens;
     let role = crate::prompt_render::render_fragment(role_src, &scope);
     let vars = crate::prompt_render::SystemVars {
         // 基础规则是唯一**先于角色**下发的段：任何角色文件都替换不到它。
@@ -104,6 +110,7 @@ pub(super) async fn render_system(
         memory_root: &memory_root,
         capabilities: &capabilities,
         env: &env,
+        tokens: &tokens,
         cwd: &facts.cwd,
         os: &facts.os,
         arch: &facts.arch,

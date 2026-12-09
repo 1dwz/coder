@@ -343,10 +343,15 @@ pub(crate) fn build_request_with(
     // （2026-11-06 实测）。读配置原件还保住了 `thinking_format = deepseek` 的显式声明。
     let replay_reasoning =
         crate::thinking::replays_reasoning(cfg.thinking.format, &cfg.base_url, &cfg.model);
-    let msgs: Vec<serde_json::Value> = messages
+    let mut msgs: Vec<serde_json::Value> = messages
         .iter()
         .filter_map(|m| message_to_json(m, replay_reasoning))
         .collect();
+    // **发往上游的最后一道 token 闸**：整份消息（正文 / 思考 / 工具参数）里的真实 token 一律换成
+    // 虚拟标识。前面的漏斗（内置工具、工具轮）已经遮蔽过，但报错文案、hook 反馈、压缩摘要、
+    // 历史会话里仍可能漏出真实值——那是唯一的出口，也是「真实 token 绝不进上下文」的机械保证。
+    // 换的是**已序列化的消息**而不是 `ChatMessage`：一处覆盖全部字段，不会漏掉后来新增的键。
+    crate::tokens::scrub_json_slice(&mut msgs);
     let mut req = serde_json::json!({ "model": cfg.model, "messages": msgs });
     if !tools.is_empty() {
         req["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);

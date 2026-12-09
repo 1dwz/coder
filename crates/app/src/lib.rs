@@ -93,6 +93,9 @@ mod text;
 mod thinking;
 mod title;
 mod todo;
+/// 本地认证秘钥 token：真实值只留在本机配置与实际执行里，其余文本一律只出现虚拟标识
+/// （配置读取、虚拟标识派生、双向替换与兜底清洗的唯一实现，见模块文档）。
+mod tokens;
 /// 工具集合的装配（条件性追加 / 下发闸门）：编排层职责，认识每个工具定义所在的模块。
 mod tool_assembly;
 mod tool_catalog;

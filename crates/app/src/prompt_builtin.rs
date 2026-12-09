@@ -114,7 +114,11 @@ system_parts! {
     "rules" => "<rules>\n{{ rules }}\n\n{{ mechanism }}\n</rules>\n\n",
     "memory" => "<memory scope=\"index\" path=\"{{ memory_root }}\">\n{{ memory }}\n</memory>\n\n",
     "capabilities" => "<capabilities>\n{{ capabilities }}\n</capabilities>\n\n",
-    "env" => "<env cwd=\"{{ cwd }}\" os=\"{{ os }}\" arch=\"{{ arch }}\" shell=\"{{ shell }}\" model=\"{{ model_name }}\" vision=\"{{ vision }}\">\n{{ env }}\n</env>",
+    // `<env>` 段装两件事：环境事实（上面那六行的正文，`env_text`）与本机认证 token 的
+    // 虚拟标识清单（`{{ tokens }}`，见 `crate::tokens`）。后者是**独立变量**而不是拼进
+    // `env_text`：`env_text` 的产物被 `refresh_env` 按整段匹配做模型热切换，
+    // 把 token 清单塞进去会让那次替换一起挪走它。`tokens` 为空时这一段自然消失。
+    "env" => "<env cwd=\"{{ cwd }}\" os=\"{{ os }}\" arch=\"{{ arch }}\" shell=\"{{ shell }}\" model=\"{{ model_name }}\" vision=\"{{ vision }}\">\n{{ env }}\n{{ tokens }}\n</env>",
 }
 
 #[cfg(test)]
