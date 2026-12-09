@@ -2712,4 +2712,5 @@ mock 缺失时该步**跳过并告警**（环境没准备好 ≠ 代码坏了）
 | 任务一直 running | 先看 `GET /api/health` 的 `uptime_secs`：进程刚起说明发生过重启。**任务重启后由 `recover_runs` 自动续跑**（不会停在 running）。查日志与 `GET /api/runs/:id/status` |
 | 改了 `.coder/append_system.md` / 角色文件 / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）。追加段在**每轮**装配时读取，下一轮即生效；但首轮 system 已落库的部分不会改写历史。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃） |
 | 写了 `.coder/system.md` / `.pi/system.md` 不生效 | 这两条身份覆盖通道**已删除**（不再兼容其它编程工具的配置）。换身份只能写角色文件 `<数据目录>/Agents/<id>.md` 再选它（见 §2.9） |
+| 接口回「请求格式不合法（JSON 语法错误，或查询参数/路径参数缺失/类型不对）」 | 抽取器的原话在同一个响应体的 `detail` 字段里（形如 `missing field session_id`）——那一句才说得清是缺字段、类型错还是 JSON 写坏了。`error` 是人读文案，前端只读它 |
 
