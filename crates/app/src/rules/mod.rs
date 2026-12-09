@@ -281,7 +281,7 @@ fn read_rule_dir(dir: &Path, layer: RuleLayer, out: &mut Vec<Rule>) {
 /// 递归收集 `*.md` 规则文件（跳过隐藏文件/目录与深度超限的子树）。
 fn walk_rule_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > MAX_RULE_DEPTH {
-        tracing::warn!("规则目录深度超过 {MAX_RULE_DEPTH}: {}", dir.display());
+        report_depth_limit(dir, MAX_RULE_DEPTH, is_rule_file, "规则");
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -342,10 +342,7 @@ fn collect_subdir_agents(root: &Path, out: &mut Vec<Rule>) {
 /// 递归查找 `AGENTS.md`（不跟随目录链接、跳过隐藏项与 [`AGENTS_SKIP_DIRS`]）。
 fn walk_agents_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > AGENTS_MAX_DEPTH {
-        tracing::warn!(
-            "AGENTS.md 遍历深度超过 {AGENTS_MAX_DEPTH}: {}",
-            dir.display()
-        );
+        report_depth_limit(dir, AGENTS_MAX_DEPTH, is_agents_file, AGENTS_FILE);
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -369,6 +366,74 @@ fn walk_agents_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             out.push(e.path());
         }
     }
+}
+
+/// 名字是不是 `AGENTS.md`（`walk_agents_files` 与深度上限判据共用的同一把尺子）。
+fn is_agents_file(name: &str) -> bool {
+    name == AGENTS_FILE
+}
+
+/// 走到深度上限、准备放弃一个子树时该报什么。
+///
+/// 它就是 [`report_depth_limit`] 的**告警判据本身**（而不是藏在它里面的一个 `if`）：
+/// 判据要能被用例直接审，否则「只在真的漏了文件时才 warn」这条承诺由谁来守？
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DepthSignal {
+    /// 该子树里**确有一份**本该被载入的文件：warn（用户需要知道的事实）。
+    Warn,
+    /// 只是走到这里就不再下探：debug（排查「我的规则为什么没生效」时才需要）。
+    Debug,
+}
+
+/// 走到深度上限、准备放弃一个子树时该报什么级别。
+///
+/// # 为什么不能无条件 `warn!`
+///
+/// 这里原先在**每一个**到达上限的目录上打一条 WARN。一个正常仓库里这类目录成百上千
+/// （`src/tools/…`、`frontend/features/…`），而它们绝大多数根本没有规则文件。
+/// 实测代价（2026-12）：一份 8MB 的 `coder.log` 里 **48107 条 WARN 全是这一句**，
+/// 同期真正的告警与错误一共只有 35 条（其中 4 条「工作区被删」、13 条 LLM 重试）
+/// ——日志的可读性被这一句吃完，而它一次也没回答过「我的规则为什么没生效」。
+///
+/// 判据：只有**真的有一份文件因此没被载入**才值得 warn。检查只看一层
+/// （一次 `read_dir` 列名字，不为诊断付出真正的递归代价）——更深处的规则不会触发 warn，
+/// 但被跳过的目录仍逐条记在 `debug` 里，排查时把日志级别调低就能看到全貌。
+fn report_depth_limit(dir: &Path, limit: usize, is_candidate: fn(&str) -> bool, kind: &str) {
+    match depth_limit_signal(dir, is_candidate) {
+        DepthSignal::Warn => tracing::warn!(
+            path = %dir.display(),
+            "{kind}超出遍历深度上限 {limit}，此处的文件不会被载入（上移它，或减少目录层级）"
+        ),
+        DepthSignal::Debug => tracing::debug!(
+            path = %dir.display(),
+            "{kind}遍历在深度上限 {limit} 处停止下探（该目录没有规则文件）"
+        ),
+    }
+}
+
+/// 深度上限处的告警级别（判据主体；纯文件系统事实，可单独审）。
+fn depth_limit_signal(dir: &Path, is_candidate: fn(&str) -> bool) -> DepthSignal {
+    if depth_limit_skipped_file(dir, is_candidate) {
+        DepthSignal::Warn
+    } else {
+        DepthSignal::Debug
+    }
+}
+
+/// 这个被跳过的子目录里是否**直接**有一份本该被载入的文件。
+///
+/// 跳过的口径与两个 walker 一致：隐藏项不算，条目必须是普通文件。
+/// 目录读不出来返回 `false`（读不出来就等于没有——与 walker 自己的容错同口径）。
+fn depth_limit_skipped_file(dir: &Path, is_candidate: fn(&str) -> bool) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        !name.starts_with('.')
+            && is_candidate(&name)
+            && e.file_type().map(|t| t.is_file()).unwrap_or(false)
+    })
 }
 
 /// 只认 `*.md`（Cursor：扩展名决定是否被规则系统识别，别的扩展名一律忽略）。

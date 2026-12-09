@@ -818,3 +818,85 @@ fn 命中集合与渲染一致() {
     }
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+/// 深度上限的**告警判据**：只有真的有一份文件因此没被载入，才值得 `warn`。
+///
+/// 守的失败模式（2026-12）：原先每走到一个超过上限的目录就无条件 `warn!`，
+/// 而正常仓库里这类目录成百上千、几乎没有规则文件。实测一份 8MB 的 `coder.log`
+/// 里 **48107 条 WARN 全是这一句**，同期真正的告警与错误一共 35 条——
+/// 日志被一句不回答任何问题的话吃满，真正的故障反而没人看见。
+///
+/// 反向对照：把 `depth_limit_signal` 改成恒回 `DepthSignal::Warn`（即删掉
+/// 「真的漏了文件吗」这一问）→ 本用例第一段（空目录必须判为 Debug）红。
+#[test]
+fn 深度上限只在真的漏掉文件时才告警() {
+    let dir = std::env::temp_dir().join("coder-rules-depth-signal");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 空目录：走到这里只是不再下探，没有任何文件被跳过。
+    assert_eq!(depth_limit_signal(&dir, is_agents_file), DepthSignal::Debug);
+    assert_eq!(depth_limit_signal(&dir, is_rule_file), DepthSignal::Debug);
+
+    // 只有更深一层才有文件：本层依然没有「被跳过的文件」。
+    std::fs::create_dir_all(dir.join("deeper")).unwrap();
+    std::fs::write(dir.join("deeper").join("AGENTS.md"), "x").unwrap();
+    assert_eq!(depth_limit_signal(&dir, is_agents_file), DepthSignal::Debug);
+
+    // 本层真的有一份：这才是用户需要知道的事实。
+    std::fs::write(dir.join("AGENTS.md"), "x").unwrap();
+    assert_eq!(depth_limit_signal(&dir, is_agents_file), DepthSignal::Warn);
+    // `AGENTS.md` 本身是 `.md`，对「规则层」那把尺子也算命中——两层口径不同是有意的
+    // （规则层只按扩展名认文件），要紧的是**换成别的文件后结论跟着变**。
+    std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+    assert_eq!(depth_limit_signal(&dir, is_agents_file), DepthSignal::Debug);
+    assert_eq!(depth_limit_signal(&dir, is_rule_file), DepthSignal::Debug);
+
+    std::fs::write(dir.join("note.md"), "x").unwrap();
+    assert_eq!(depth_limit_signal(&dir, is_rule_file), DepthSignal::Warn);
+    assert_eq!(depth_limit_signal(&dir, is_agents_file), DepthSignal::Debug);
+
+    // 隐藏项不算（与两个 walker 的「名字以点开头即跳过」同口径）。
+    std::fs::remove_file(dir.join("note.md")).unwrap();
+    std::fs::write(dir.join(".hidden.md"), "x").unwrap();
+    assert_eq!(depth_limit_signal(&dir, is_rule_file), DepthSignal::Debug);
+
+    // 目录不存在：读不出来 = 没有（与 walker 自己的容错同口径）。
+    assert_eq!(
+        depth_limit_signal(&dir.join("nope"), is_agents_file),
+        DepthSignal::Debug
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 深度上限**真的被遵守**，且上限以内的照收：`AGENTS.md` 的父目录在 depth ≤ 4 时载入，
+/// depth 5 时静默不载入（只有 `depth_limit_skipped_file` 会为它发一条 warn）。
+///
+/// 此前没有任何用例碰过这条边界：上限值可以随便改，改坏了没人红。
+///
+/// 反向对照：把 `AGENTS_MAX_DEPTH` 改成 3 → `a/b/c/d` 那一份不再被收集，第一条断言红。
+#[test]
+fn 子目录AGENTS的深度上限恰好卡在第四层() {
+    let _pin = crate::test_support::pin_data_dir("rules-depth-limit");
+    let dir = std::env::temp_dir().join("coder-rules-depth-limit");
+    let _ = std::fs::remove_dir_all(&dir);
+    let inside = dir.join("a/b/c/d");
+    let beyond = inside.join("e");
+    std::fs::create_dir_all(&beyond).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "ROOT").unwrap();
+    std::fs::write(inside.join("AGENTS.md"), "AT_FOUR").unwrap();
+    std::fs::write(beyond.join("AGENTS.md"), "AT_FIVE").unwrap();
+
+    let rules = collect(&dir.to_string_lossy());
+    assert!(
+        rules.iter().any(|r| r.name == "AGENTS.md (a/b/c/d)"),
+        "上限以内的子目录 AGENTS.md 必须被收集: {:?}",
+        rules.iter().map(|r| &r.name).collect::<Vec<_>>()
+    );
+    assert!(
+        !rules.iter().any(|r| r.name == "AGENTS.md (a/b/c/d/e)"),
+        "超出上限的那份不得被收集"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
