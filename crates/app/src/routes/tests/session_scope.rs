@@ -283,3 +283,33 @@ async fn 行号超出文件末尾必须明说() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **未知会话的 tokens 端点必须 404**（不是 200 + 一排 0）。
+///
+/// 守的失败模式（2026-12 实测）：同族的 `messages` / `todos` / `goal` / `queue` /
+/// `active-run` / `subagents` 对不存在的会话都回 404，只有 `/tokens` 回 200 + 全零读数。
+/// 而全零恰好是「这个会话真的还没用过 token」的**合法**读数——调用方分不出两者，底栏
+/// 于是显示一个看起来正常的「0 / 400k」，用户以为上下文是空的。
+///
+/// 反向对照：删掉 `session_tokens` 开头的 `assert_session_exists` → 状态码从 404 变
+/// 200，本用例红。
+#[tokio::test]
+async fn 未知会话的tokens端点回404() {
+    let (state, dir) = crate::test_support::state("tokens-unknown-session");
+    assert_eq!(
+        get_status(&state, "/api/sessions/__nope__/tokens").await,
+        axum::http::StatusCode::NOT_FOUND,
+        "tokens 必须与 messages/todos/goal/queue/active-run/subagents 同口径"
+    );
+    // 真实会话仍 200（收紧不得误杀）。
+    let s = state
+        .db
+        .create_session(&dir.to_string_lossy())
+        .expect("建会话");
+    assert_eq!(
+        get_status(&state, &format!("/api/sessions/{}/tokens", s.id)).await,
+        axum::http::StatusCode::OK,
+        "存在的会话必须照常回读数"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

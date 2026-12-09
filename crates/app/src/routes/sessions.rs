@@ -575,6 +575,13 @@ pub(in crate::routes) async fn session_tokens(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    // 会话本身必须存在：否则回 200 + 一整排 0，调用方分不出「这个会话真的没用过 token」
+    // 与「会话已经没了」（实测 2026-12：`/api/sessions/__nope__/tokens` 曾回全零 200）。
+    // 同族 `messages` / `todos` / `goal` / `queue` / `active-run` / `subagents` 都是 404，
+    // 这里必须同口径——底栏的占用率读数是按会话取的，会话没了就没有答案可言。
+    if let Err(resp) = super::respond::assert_session_exists(&state, &id) {
+        return *resp;
+    }
     let main = state.db.message_token_totals(&id);
     let current_prompt = state.db.last_prompt_tokens(&id);
     match (main, current_prompt) {
