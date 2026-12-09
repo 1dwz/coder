@@ -15,6 +15,7 @@ import {
   Toggle,
   errText,
 } from '@/features/settings/ui'
+import { settingsTabInfo } from '@/features/settings/settingsModel'
 import {
   EVERY_UNITS,
   KIND_FIELD_OPTIONS,
@@ -217,6 +218,7 @@ export function SchedulesSection({ cwd }: { cwd: string | null }) {
 
   return (
     <Section
+      ico={settingsTabInfo('schedules').ico}
       title="定时任务"
       desc="到点自动开一轮普通任务；触发在服务端，关掉浏览器照跑。"
       actions={

@@ -11,6 +11,9 @@
 //    「改了看着生效、刷新就回退」，而界面上完全看不出区别。
 // ④ **分区与路由注册表同源**：`SETTINGS_TABS` 少一个分区，导航里就少一项，
 //    而没有任何东西会报错。
+// ④″ **导航分组与分区注册表同源**：分组是导航的渲染依据（每个分组里第一个可见项前面
+//    插一条标题），而它是一份**并列**的清单——某个 key 没被任何分组收下时，那个分区
+//    从导航里**静默消失**（导航不报错，只是少了一项），而搜索还能搜到它。
 //
 // 反向对照（每条都实测过，见各用例注释里的「反向对照」）。
 import assert from 'node:assert/strict'
@@ -331,6 +334,65 @@ t('④′ 分区解析没有别名表：认不出的 key 直接回落 general', 
     body[0],
     /return isSettingsTab\(k\) \? k : 'general'/,
     'parseSettingsTab 必须「合法就返回自身，否则 general」；多一层别名就多一份会漂移的清单',
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ④″ 导航分组 ⇄ 分区注册表
+// ---------------------------------------------------------------------------
+
+t('④″ 导航分组展开后与 SETTINGS_TABS 逐项一致（每个 key 恰好一次、顺序一致）', () => {
+  /*
+   * 为什么必须钉死（2026-12 设置页重设计的配套判据）：
+   * 分组导航的渲染依据是 `SETTINGS_NAV_GROUPS`——「每个分组里第一个可见项前面插一条标题」
+   * 抽出项列表靠的是遍历**分组里的 keys**。于是某个 key 没被任何分组收下时，
+   * 那个分区**不会出现在导航里**（不是排错位置，是根本没有按钮），而搜索结果、直接 URL、
+   * 已存的路由都还能进——三种状态互相矛盾，而静态判据全绿、功能测试也不红。
+   *
+   * 四个方向都要管（只看总数是不够的）：
+   *   - 漏一个 key → 那个分区从导航里消失；
+   *   - 多一个 key（分区已删而分组没跟）→ 导航里多一个点了没内容的按钮；
+   *   - 重复一个 key → 那个分区在导航里出现两次，`dom-check` 的数量/顺序判据跟着错位；
+   *   - 顺序不一致 → 导航顺序与导航文案的声称不符，而分组标题的位置也跟着错。
+   * 所以判据只能是**展开后与 `SETTINGS_TABS` 逐项 deepEqual**。
+   *
+   * 解析不失联的自检也要写：两边都解成空数组时 deepEqual 恒真（本仓反复出过的假绿形态）。
+   *
+   * 反向对照（已实测）：
+   *   - 把 `'role'` 从分组里删掉 → 本用例红并点名 `role`；
+   *   - 把 `'models'` 与 `'extensions'` 交换位置 → 本用例红并点名 `models`（首个不一致项）；
+   *   - 把 `'models'` 写两次 → 本用例红（多出一次）。
+   */
+  const model = readFileSync(join(SRC, 'features/settings/settingsModel.ts'), 'utf8')
+  const tabs = /export const SETTINGS_TABS = \[([^\]]+)\]/.exec(model)
+  assert.ok(tabs, 'settingsModel.ts 里找不到 SETTINGS_TABS')
+  const keys = [...tabs[1].matchAll(/'(\w+)'/g)].map((m) => m[1])
+
+  const decl = /export const SETTINGS_NAV_GROUPS[\s\S]*?\n\]/.exec(model)
+  assert.ok(
+    decl,
+    'settingsModel.ts 里找不到 `export const SETTINGS_NAV_GROUPS = [ … ]`——分组导航的唯一定义源不见了',
+  )
+  /*
+   * 只取 `keys: [ … ]` 里的字符串字面量。类型注解里的 `readonly SettingsTab[]` 也含
+   * `keys: [ ]` 的形状，但它里面没有引号字面量，抽出来是空数组——不影响结果，
+   * 所以不必为它单独写分支（多一条分支就多一份会漂移的判据）。
+   */
+  const flat = [...decl[0].matchAll(/keys:\s*\[([^\]]*)\]/g)].flatMap((m) => [
+    ...m[1].matchAll(/'([\w-]+)'/g),
+  ].map((x) => x[1]))
+
+  // 自检：两侧都解成空集时下面的 deepEqual 恒真
+  assert.ok(keys.length >= 6, `只解析到 ${keys.length} 个分区（基线 6）——SETTINGS_TABS 解析失配`)
+  assert.ok(flat.length >= 6, `只解析到 ${flat.length} 个分组 key（基线 6）——SETTINGS_NAV_GROUPS 解析失配`)
+
+  assert.deepEqual(
+    flat,
+    keys,
+    'SETTINGS_NAV_GROUPS 展开后必须按序等于 SETTINGS_TABS（每个 key 恰好一次）。\n' +
+      `实际分组：${flat.join(', ')}\n分区注册表：${keys.join(', ')}\n` +
+      '漏掉的 key = 那个分区从导航里消失（搜索仍能搜到，三种状态互相矛盾）；' +
+      '重复或顺序不一致会让导航项与 SETTINGS_TAB_INFO 错位。',
   )
 })
 

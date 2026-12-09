@@ -125,6 +125,15 @@
     white-space: nowrap;
   }
   /*
+   * 横向条里**分组标题必须隐起来**：它是纵向侧栏的视觉分类，一旦变成横向流的
+   * 一格，就会把「常用 | 通用 角色 | 能力 | 模型 …」断成好几截，看起像三项之
+   * 间多了一个分区。隐藏而不是改成行内小字：横向条只有一行高，任何额外文字都会
+   * 把导航项挤到下一行（而 `overflow-y: hidden` 会把它们直接裁掉）。
+   */
+  .f-set__nav-group {
+    display: none;
+  }
+  /*
    * 横向条里空态不得 nowrap：它会与三个建议入口挤在同一行，
    * 实测 390px 下整行需要 420px（说明句 + 三颗胶囊），把最右那颗裁掉。
    */
@@ -133,6 +142,41 @@
     align-items: center;
     white-space: nowrap;
     overflow-x: auto;
+  }
+  /*
+ * 设置行（标签左 / 控件右的两列栅格）在窄屏必须**退回单列**。
+ *
+ * 不退的后果不是「有点挤」：遮屏下正文可用宽只剩 330~360px，两列各分一半后
+ * 标签列约 150px（中文标签会折成两行）、控件列的下限又夹到 58%——
+ * 二者相加超过容器宽，`.f-set__body` 的 `overflow: auto` 会**静默裁掉右端**
+ *（CDP 的 390px 判据量的就是 `scrollWidth - clientWidth`）。
+ *
+ * 开关行同理：`minmax(0, 1fr) auto` 里的 `auto` 是 40px 的开关，
+ * 标签列被压到 290px 时它仍然只占一行，但标签会先折行——单列下二者上下堆叠，
+ * 开关靠右下（`justify-self: end` 在单列里仍生效，右缘与卡片内边距对齐）。
+ */
+  .f-set__sec-body .u-field,
+  .f-set__sec-body .f-set__toggle {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  /*
+   * 光改 `grid-template-columns` **不够**（2026-12 评审实测的 P1）：
+   * 宽屏那条把 `__head` / `__row` / `__hint` / `__error` 都钉了显式列号
+   * （`.u-field__row { grid-column: 2 }`），而 CSS Grid 里「放到第 2 列」会
+   * **自动生成一条隐式 `auto` 列**——于是「单列」实际是 `1fr + auto`，手机上
+   * 每个字段依旧是「标签被压到 164~240px + 控件只剩 182px」，只是不再溢出（所以
+   * 所有静态门禁与 390px 溢出判据都绿）。显式列号必须一起还原。
+   *
+   * `grid-row` 也要一起还原：只把 `grid-column` 改回 `auto` 而留着 `grid-row: 2`，
+   * 错误行会被插到**标签与输入框之间**（实测 head t234.8 / err t257.2 / row t278.8）。
+   * 两轴都回 `auto`，子项就按 DOM 顺序排：标签 → 控件 → 提示/错误。
+   */
+  .f-set__sec-body .u-field > .u-field__head,
+  .f-set__sec-body .u-field > .u-field__row,
+  .f-set__sec-body .u-field > .u-field__hint,
+  .f-set__sec-body .u-field > .u-field__error {
+    grid-column: auto;
+    grid-row: auto;
   }
   /*
    * 工具行的窄屏回落（2026-12 由原第二条 900px 块并进来）。
@@ -185,13 +229,21 @@
    *
    * 为什么是隐藏图标而不是缩字号或缩内边距：图标在这里**不承担信息**
    * （六个分区名都是两字中文，自解释），而 11.5px 已接近可读下限。
-   * 隐藏后每项 ≈ 35px，六项共约 230px，完整放得下也能横滚兑底。
+   * 隐藏后每项 ≈ 35px，八项共约 280px，完整放得下也能横滚兑底。
+   *
+   * 横向内边距**必须比桌面窄**（2026-12 重做后踩的坑）：桌面是 `7px 8px`，
+   * 而横向条是「固定宽度的一行塞八项」，每项两侧各多 3px 就是 8 × 6 = 48px——
+   * 实测 390px 下末项被推到 `lastRight=389 / navRight=357`（溢出 32px，
+   * `settingsVisualCheck` ⑨ 当场变红）。收到 5px 后末项回到 341 < 357。
+   * 可点面积由 7px 纵向内边距给（实测高 29px ≥ 24），横向只是字距。
+   * 口径只住这一处：上面 `.f-set__nav-item { width: auto }` 里不要再写一份，
+   * 写早一份也没用——同权重后出现的那份胜出，两份只会让人改一处漏一处。
    */
   .f-set__nav-ico {
     display: none;
   }
   .f-set__nav-item {
-    padding-inline: var(--sp-2);
+    padding-inline: 5px;
   }
   /*
    * 底栏的说明句与快捷键提示在窄屏隐藏：它们把一行挤成三行（实测 390px 下
@@ -588,6 +640,29 @@
   flex-wrap: wrap;
   gap: var(--sp-2);
   margin-left: auto;
+}
+
+/*
+ * 降低动效偏好（**必须住在本文件的末尾**，2026-12 评审实测的 P2）。
+ *
+ * 媒体查询**不加特异性**：同权重后写者胜。这块原先写在 `settings-shell.css`
+ * （排在 `settings.css` / `settings-fields.css` **之前**），而 `.f-set__switch`
+ * 的 `transition` 声明在 `settings.css`、`.f-set__saved` 的在 `settings-fields.css`
+ * ——于是 `transition: none` 被后加载的三条盖回去，实测开关/滑块/回执仍是 `0.12s`，
+ * 只有声明在 shell 内的导航项与搜索框真的关掉了。
+ *
+ * 本文件是 `FEATURE_PIECES` 的**最后一片**，写在这里才压得住前面所有分片。
+ * 同一坑已经在 `settings-fields.css` 的 720px 块里记过一次（换了文件又踩），
+ * 以后新加过渡时不要另建一个「减少动效」块：往这里加选择器。
+ */
+@media (prefers-reduced-motion: reduce) {
+  .f-set__nav-item,
+  .f-set__search,
+  .f-set__switch,
+  .f-set__knob,
+  .f-set__saved {
+    transition: none;
+  }
 }
 
 /*

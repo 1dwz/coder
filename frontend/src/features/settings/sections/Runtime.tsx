@@ -7,6 +7,7 @@ import { useNotice } from '@/state/notify'
 import { useBackgroundTasks, useHealth, useRuns } from '@/state/query'
 import { Badge, Button, Row } from '@/ui'
 import { KV, LoadError, Loading, Section, errText } from '@/features/settings/ui'
+import { settingsTabInfo } from '@/features/settings/settingsModel'
 
 /**
  * 「运行」分区：健康读数、后台任务、任务历史、存储占用。
@@ -55,7 +56,11 @@ function HealthSection() {
   if (isLoading) return <Loading what="健康读数" />
   if (error || !data) return <LoadError what="健康读数" error={errText(error)} onRetry={() => void refetch()} />
   return (
-    <Section title="服务状态与存储" desc="来自 /api/health 的真实读数（不是常量）。">
+    <Section
+      ico={settingsTabInfo('runtime').ico}
+      title="服务状态与存储"
+      desc="来自 /api/health 的真实读数（不是常量）。"
+    >
       <KV rows={healthRows(data)} />
       {data.status !== 'ok' ? (
         <p className="f-set__err">
@@ -117,7 +122,11 @@ function ResidentsSection() {
   const r = data.residents
   if (!r) {
     return (
-      <Section title="常驻后台任务" desc="周期维护 / 定时任务到点检查 / MCP 热重载 / 插件热重载 / 局域网监听的心跳。">
+      <Section
+        ico={settingsTabInfo('runtime').ico}
+        title="常驻后台任务"
+        desc="周期维护 / 定时任务到点检查 / MCP 热重载 / 插件热重载 / 局域网监听的心跳。"
+      >
         <p className="f-set__hint">后端未提供这个读数（旧版本）。</p>
       </Section>
     )
@@ -125,6 +134,7 @@ function ResidentsSection() {
   const stalled = r.list.filter((x) => x.stalled)
   return (
     <Section
+      ico={settingsTabInfo('runtime').ico}
       title="常驻后台任务"
       desc="每项按各自间隔跑一轮；「停摆」= 连续三倍间隔没有成功完成（会被汇总成 resident_stalled 降级）。"
       actions={
@@ -197,6 +207,7 @@ function TasksSection() {
   const running = data?.stats.running ?? 0
   return (
     <Section
+      ico={settingsTabInfo('runtime').ico}
       title="后台任务"
       desc="run_background 启动的 shell 进程。列表只反映本次进程启动以来的任务（重启即清空）。"
       actions={
@@ -277,6 +288,7 @@ function RunsSection({ sessionId }: { sessionId: string | null }) {
   const { data, isLoading, error, refetch } = useRuns(sessionId)
   return (
     <Section
+      ico={settingsTabInfo('runtime').ico}
       title="任务历史"
       desc={sessionId ? '当前会话的任务（最近 50 条）' : '全部会话的任务（最近 50 条）'}
       actions={

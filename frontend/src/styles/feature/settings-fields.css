@@ -666,6 +666,8 @@
   font-family: var(--font-mono);
   font-size: var(--fs-11);
   color: var(--ok);
+  /* 回执里带时间戳/计数时不要因字宽变化而抽动（它就在「完成」按钮左边） */
+  font-variant-numeric: tabular-nums;
   transition: color 120ms ease;
 }
 

@@ -1,6 +1,7 @@
 import { useCommands, useRules, useSkills, useTools } from '@/state/query'
 import { Badge, Button, Row } from '@/ui'
 import { Clamp, Grid, KV, LoadError, Loading, Section, errText } from '@/features/settings/ui'
+import { settingsTabInfo } from '@/features/settings/settingsModel'
 
 /**
  * 「扩展」分区：项目规则 / 技能 / 命令（只读清单）。
@@ -50,6 +51,7 @@ function RulesSection({ cwd }: { cwd: string | null }) {
   const { data, isLoading, error, refetch } = useRules(cwd)
   return (
     <Section
+      ico={settingsTabInfo('extensions').ico}
       title="项目规则"
       desc="AGENTS.md（恒全量）+ 全局与工作区两层的 .coder/rules/。同名时工作区那份胜出。"
       actions={
@@ -134,6 +136,7 @@ function CatalogSection({ cwd }: { cwd: string | null }) {
   return (
     <>
       <Section
+        ico={settingsTabInfo('extensions').ico}
         title="技能与命令"
         desc="技能用 use_skill 按需加载正文；命令是流程指引，人用 /命令名，模型用 use_command。"
       >
@@ -216,7 +219,11 @@ function CatalogSection({ cwd }: { cwd: string | null }) {
         </Grid>
       </Section>
 
-      <Section title="工具清单" desc="下发给模型的内置 / MCP / 插件工具（只读）。">
+      <Section
+        ico={settingsTabInfo('extensions').ico}
+        title="工具清单"
+        desc="下发给模型的内置 / MCP / 插件工具（只读）。"
+      >
         {tools.isLoading ? <Loading what="工具" /> : null}
         {tools.error ? <LoadError what="工具" error={errText(tools.error)} onRetry={() => void tools.refetch()} /> : null}
         {tools.data ? (

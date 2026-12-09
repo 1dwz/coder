@@ -1,367 +1,13 @@
 @layer feature {
-/* settings.css — 设置弹窗：外壳、导航、表单基件（输入框 / 开关 / 键值表 / 列表行）。
+/* settings.css — 设置弹窗的**表单基件**与各字段形态：输入框行、开关、字号滑块、
+ * 勾选框、键值表、列表行、排期表单、二维码/口令块。外壳（布局 / 左栏 / 卡片表头）在
+ * `settings-shell.css`，它**先加载**（理由见那个文件头）。
  *
  * 本文件是 features.css 按关心点切出来的一片（2026-12），层与顺序都没变：
  * 每片自带 `@layer feature { … }`，同名层的规则按**出现顺序**累积，
  * 所以 main.tsx 里的 import 顺序 = 原文件里这些段的顺序，改顺序会改同权重声明的胜负。
  * 切分是纯搬家（语义一行未改），判据见 gates/fileSize.test.mjs 与 narrowLayout ⑧。
  */
-/* ---- 设置（大弹窗） ----
- *
- * 形态：**覆盖在会话之上的弹窗**，不是全屏页面（2026-10-29 改）。
- * 三段式 flex（头 / 滚动的正文 / 常驻的底）——高度固定，正文是唯一滚动区，
- * 于是切分区时弹窗高度恒定。
- *
- * 历史（别再重演）：更早的弹窗版只写 `max-height: 86vh` 而没有 `height`，
- * 切分区时高度跟着内容跳（实测 1440×900 下从 814 掉到 514，**抖动 300px**）。
- * 靠「写死高度」压症状是错的，靠**三段式 + 唯一滚动区**才是对的：
- * 整块 `overflow-y: auto` 会让底部的动作条落到折叠线以下（实测 scrollHeight 1368
- * vs clientHeight 831，动作条在视口外），而滚动过程中页面上没有任何迹象表明下面还有按钮。
- */
-.f-set__layout {
-  display: grid;
-  grid-template-columns: var(--set-nav) minmax(0, 1fr);
-  min-height: 0;
-  min-width: 0;
-  height: 100%;
-}
-
-/*
- * 左栏：搜索 + 导航。自己滚（与正文各滚各的）。
- *
- * 背景比正文略沉一档：没这条时左栏与正文是同一块色面，两层之间只有一条 1px 竖线
- * （深色主题下实测几乎看不见，截图里整个弹窗像一整个色块）。
- */
-.f-set__side {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  gap: var(--sp-2);
-  padding: var(--sp-2);
-  border-right: 1px solid var(--line);
-  background: var(--panel);
-  min-width: 0;
-  min-height: 0;
-}
-
-.f-set__search {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-
-.f-set__search-ico {
-  color: var(--text-faint);
-  font-size: var(--fs-115);
-  flex: none;
-}
-
-.f-set__search-input {
-  flex: 1;
-  min-width: 0;
-}
-
-.f-set__search-x {
-  flex: none;
-  color: var(--text-faint);
-  padding: 0 4px;
-}
-
-.f-set__nav {
-  display: grid;
-  align-content: start;
-  gap: 1px;
-  overflow: auto;
-  min-height: 0;
-}
-
-/*
- * 导航项：`width: 100%` 是**纵向侧栏**里的正确值。
- * 窄屏把它搬成横向条时必须显式覆盖成 `auto`（见文件末的窄屏段）——否则项宽变成
- * 「分组宽」并与内容互相决定、**循环放大**（旧树实测导航 scrollWidth 膨胀到 1484px，
- * 末项被推到屏幕左侧 -269px，回滚也回不来）。
- *
- * 选中态不靠颜色单通道：左侧 2px 强调条 + 提亮底色，两者同时出现（低亮屏、
- * 色弱下至少还能看到那条竖线）。`transparent` 占位让未选中项不位移。
- */
-.f-set__nav-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 5px 6px;
-  border-radius: var(--radius-sm);
-  border-left: 2px solid transparent;
-  color: var(--text-dim);
-  font-size: var(--fs-115);
-  text-align: left;
-  min-width: 0;
-}
-
-.f-set__nav-item:hover {
-  background: var(--panel-2);
-  color: var(--text);
-}
-
-.f-set__nav-item--active {
-  background: var(--panel-2);
-  border-left-color: var(--accent);
-  color: var(--bright);
-}
-
-/*
- * 导航图标的字形格。
- *
- * `1.2em`（≈13.8px @11.5px）：本机实测这一族符号字形的渲染宽度最大 13px，
- * 1.1em（12.65px）会让最宽的那个溢出格子、把它右边的标签推偏几像素；
- * 再宽就没有理由了——窄屏每多 1px × 6 项都可能把末项挤出横向条（见媒体查询）。
- */
-.f-set__nav-ico {
-  flex: none;
-  width: 1.2em;
-  text-align: center;
-  color: var(--text-faint);
-}
-
-.f-set__nav-item:hover .f-set__nav-ico,
-.f-set__nav-item--active .f-set__nav-ico {
-  color: var(--accent);
-}
-
-/*
- * 导航项的键盘焦点环单列一档（2px）而不是沿用全局的 1px。
- * 实测（settingsVisualCheck 的真实 Tab）：弹窗打开后键盘的第一个落点就是导航，
- * 而 1px 的强调色环在深色侧栏上几乎看不见（对比 .u-input 与 .f-set__range 的 2px）。
- */
-.f-set__nav-item:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
-.f-set__nav-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-/*
- * 搜索无结果的空态（`f-set__nav-empty`）。
- *
- * 三件事都要：说明为什么空（原本文案保留）、给下一步（三个常用入口）、
- * 且**不能**把左栏撑宽 —— 它是 `grid` 的一行，横排的按钮行必须 `flex-wrap`。
- */
-.f-set__nav-empty {
-  display: grid;
-  gap: var(--sp-1);
-  padding: var(--sp-1) 2px;
-  min-width: 0;
-}
-
-.f-set__nav-suggests {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-1);
-  min-width: 0;
-}
-
-.f-set__nav-suggest {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  min-height: 24px;
-  border: 1px solid var(--line2);
-  border-radius: 999px;
-  color: var(--text-dim);
-  font-size: var(--fs-11);
-  white-space: nowrap;
-}
-
-.f-set__nav-suggest:hover {
-  border-color: var(--border-hover);
-  background: var(--hover);
-  color: var(--text);
-}
-
-/*
- * 右栏：头 + 唯一滚动区。
- * `min-height: 0` 不可省：grid/flex 子项默认 `min-height: auto` 会被内容撑高，
- * 于是正文根本不滚、弹窗溢出（旧树同一处教训：内容高 1232px 而视口只有 844）。
- */
-.f-set__main {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  min-width: 0;
-  min-height: 0;
-}
-
-.f-set__head {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sp-2);
-  padding: var(--sp-3) var(--sp-4);
-  border-bottom: 1px solid var(--line);
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.f-set__head-text {
-  min-width: 0;
-  flex: 1 1 220px;
-}
-
-/*
- * 标题分层（2026-11 实测）：修前 h2 是 13px、h3 是 11.5px、字段标签也是 11.5px，
- * 三者只差 1.5px —— 一屏下去读不出「我在哪个分区 / 这一块叫什么 / 这个字段叫什么」。
- * 现在：页面标题 15px > 分区标题 13px > 字段标签 11.5px，逐级递减 1.5px 左右。
- * 分区标题仍用等宽字（终端的子标题语感），页面标题用回正文字族：等宽字在大字号下
- * 汉字会显得散（中英混排时字距不匀）。
- */
-.f-set__head-text h2 {
-  font-size: var(--fs-15);
-  color: var(--bright);
-  font-weight: 600;
-  letter-spacing: 0.01em;
-}
-
-.f-set__head-desc {
-  color: var(--text-dim);
-  font-size: var(--fs-115);
-  margin-top: 3px;
-}
-
-.f-set__head-grow,
-.f-set__spacer {
-  flex: 1;
-}
-
-.f-set__head-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  flex: none;
-}
-
-/* 视觉隐藏但读屏可读：`#settings-title` 给对话框命名，不必在界面上重复一遍标题 */
-.f-set__head-hint {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
-}
-
-/*
- * 正文：**唯一滚动区**。
- *
- * 三条都是「不报错、只是难看」的修正：
- * 1. `scrollbar-gutter: stable`：分区内容高度差异很大（实测通用 1215px / 预览 554px，
- *    而可视区恰好 554px），不带 `stable` 时切到短分区滚动条消失、整块正文横向跳 10px——
- *    用户正盯着某个字段时它会左右移一下。
- * 2. 内边距 `--sp-4`（16px）：修前 12px，而分区卡片自己也有边框，
- *    贴边时圆角与边框挨在一起，看着像被裁。
- * 3. 分区之间的间距 `--sp-3`（12px）：卡片自带边框，比纯文字时（16px）略紧反而更清楚。
- */
-.f-set__body {
-  overflow: auto;
-  scrollbar-gutter: stable;
-  padding: var(--sp-4);
-  display: grid;
-  gap: var(--sp-3);
-  align-content: start;
-  min-width: 0;
-  min-height: 0;
-}
-
-/* 底：常驻（在 `.u-modal__foot` 槽里，不进滚动的正文）。 */
-.f-set__foot {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  width: 100%;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.f-set__foot-note {
-  color: var(--text-faint);
-  font-size: var(--fs-11);
-  flex: 1 1 200px;
-  min-width: 0;
-}
-
-.f-set__foot-hint {
-  color: var(--text-faint);
-  font-size: var(--fs-11);
-  flex: none;
-}
-
-/*
- * 分区（卡片）。
- *
- * 修前六个分区是**六块平铺文字**，之间只有 16px 空白：一屏下去要靠逐行读才知道
- * 哪一行是标题（操作者截图里的「一堵墙」）。现在每个分区是一张 `--panel` 底的卡片：
- *
- * - 弹窗本身是 `--surface-raised`（比 `--panel` 亮），卡片比它暗一档 = 视觉上「凹进去的
- *   分组」，而不是又一层浮起来的东西（浮层叠浮层会让深度语义失效）；
- * - 标题与正文之间加一条 hairline：标题不再是「加粗一行字」，而是这一块的表头。
- */
-.f-set__section {
-  display: grid;
-  gap: var(--sp-3);
-  padding: var(--sp-3);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--panel);
-  min-width: 0;
-}
-
-.f-set__sec-head {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sp-2);
-  min-width: 0;
-  flex-wrap: wrap;
-  padding-bottom: var(--sp-2);
-  border-bottom: 1px solid var(--line);
-}
-
-.f-set__sec-title {
-  flex: 1 1 220px;
-  min-width: 0;
-}
-
-.f-set__sec-title h3 {
-  font-size: var(--fs-13);
-  font-family: var(--font-mono);
-  color: var(--bright);
-  font-weight: 600;
-}
-
-.f-set__sec-desc {
-  color: var(--text-dim);
-  font-size: var(--fs-11);
-  margin-top: 3px;
-  line-height: 1.55;
-}
-
-.f-set__sec-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  flex: none;
-}
-
-.f-set__sec-body {
-  display: grid;
-  gap: var(--sp-2);
-  min-width: 0;
-}
 
 /*
  * 分区内的两列栅格：`auto-fit` + `minmax(min(…, 100%), 1fr)` 让「窄屏自然堆叠」
@@ -523,7 +169,14 @@
   border-radius: var(--radius-sm);
 }
 
-/* 开关（`role="switch"`）：一眼可辨的开/关，且不靠颜色单通道 */
+/*
+ * 开关行：**默认形态**（flex + 允许换行）。
+ *
+ * 这一份只用于「不在分区正文里」的开关行（模型编辑弹窗里那几个）：那里没有「标签左 /
+ * 控件右」的脊线可言，插件式横排更紧凑，也不会因为列宽不够而把开关推到下一行。
+ * 分区正文里的开关行由 `.f-set__sec-body .f-set__toggle` 改成两列栅格
+ * （见那个规则块：它们需要与同页的输入行对齐到同一条右继）。
+ */
 .f-set__toggle {
   display: flex;
   align-items: center;
@@ -570,7 +223,10 @@
   padding: 0 2px;
   display: flex;
   align-items: center;
-  transition: background 120ms ease-out, border-color 120ms ease-out;
+  /* 触屏上不要 300ms 双击缩放延迟：开关是「点一下就是写库」的控件，
+     延迟期间用户会以为没点到而再点一次 */
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .f-set__switch:hover:not(:disabled) {
@@ -661,22 +317,89 @@
 }
 
 /*
- * 字段与开关：**控制件也共享同一个行宽**。
+ * ## 设置行：标签左 / 控件右，共用一条右对齐脊线（2026-12 重做）
  *
- * 实测（1440×900）：一张卡片内部宽 1130px，而「主题」下拉只有四个选项、
- * 「提问超时」输入框里只有 4 个数字——它们各自铺满 1130px（截图里三个控件
- * 三条对齐的长横杠，是整个设置页最「未设计」的一处）。
+ * 修前这里是 `max-width: var(--prose-width)`：把单列字段整体压到左侧 667px，
+ * 于是 1440×900 下一张卡片内部 1130px，右侧 **500px 全空**——那是「未设计」感的最大来源。
+ * 而它当年的确修掉了一个真问题：控件铺满 1130px 时，一个只有四个选项的下拉也横跨整行。
  *
- * 收到的分寸与散文一致（`--prose-width`）：只收单列字段（多列栅格的单元本身比它窄，
- * 不受影响），卡片、列表、表、模型行继续铺满 —— 那些是数据，越宽越好用。
+ * 现在改成**两列栅格**：标签占左列（吃掉所有富余）、控件占右列（有上限 `--set-ctl-w`），
+ * 同一分区里所有控件的左右缘落在同一条竖线上。两条修法不矛盾：
+ * 「控件不要无限宽」是真的，办法是把控件对齐到一条脊线，而不是把整行缩窄。
  *
- * 附带修掉的一处关联：开关行原本是「标签在左、开关在 900px 之外的右端」，
- * 中间空得让人无法确认那个开关属于哪一行。收窄到行宽后开关退到 638px 处，
- * 与它的说明文字在同一视野内。
+ * ## 四条实现约束（每一条都对应一种看得见的错）
+ *
+ * 1. **用后代选择器而不是直接子项**：字段既可能是 `.f-set__sec-body` 的直接子项，
+ *    也可能包在 `Grid` 里（`.f-set__grid > .u-field`）——只写 `>` 时栅格里的字段仍是
+ *    旧的单列堆叠，同一页两套行形态。
+ * 2. **`minmax(0, …)` 两侧都要**：`1fr` 的默认下限是 min-content，长路径 / 长 URL
+ *    会把左列顶宽，右列被挤到容器外且不产生滚动条（本仓记过这种静默形态）。
+ * 3. **`.u-field__hint` 只给列定位，不改 position**：收起态的说明是 `absolute`
+ *    浮层（`z-index: 30`），展开时不得推动下文（`ui-polish-check` 量的是
+ *    「展开后 `field.nextElementSibling` 的 top 不变」）。把它改成 `static` 会把
+ *    浮层变回「插入一行」，整片表单跳一下。
+ * 4. **行内两行式**（`grid-row: 2` 只剩说明 / 错误）：说明与错误横跨两列，
+ *    否则它们会挤在控件列里、被控件宽度截成好几行。
  */
-.f-set__body .u-field,
-.f-set__body .f-set__toggle {
-  max-width: var(--prose-width);
+.f-set__sec-body .u-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, min(var(--set-ctl-w), 58%));
+  column-gap: var(--sp-4);
+  row-gap: 4px;
+  align-items: center;
+  min-width: 0;
+}
+
+.f-set__sec-body .u-field > .u-field__head {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+.f-set__sec-body .u-field > .u-field__row {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+}
+
+.f-set__sec-body .u-field > .u-field__hint,
+.f-set__sec-body .u-field > .u-field__error {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+/*
+ * 开关行同口径：文字左 / 开关右端对齐到同一条脊线。
+ *
+ * 原来的 `display: flex; flex-wrap: wrap` 被这里的 `grid` 覆盖：flex 下开关会紧跟在
+ * 文字后面（文字只有一行时开关停在 200px 处），逐行的开关位置随标签长度变化，
+ * 一眼看不出该点哪一个——那正是修前「开关在 900px 之外的右端」的同一个问题，
+ * 只是方向相反。改为栅格后 `justify-self: end` 把它固定在控件列右缘。
+ * `.f-set__toggle-text` 的 `flex: 1 1 200px` 在 grid 里不生效、也无害（不改它）。
+ */
+.f-set__sec-body .f-set__toggle {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--sp-4);
+  align-items: center;
+  min-width: 0;
+}
+
+.f-set__sec-body .f-set__toggle > .f-set__switch {
+  justify-self: end;
+}
+
+/*
+ * 键盘焦点环：设置正文里的原生控件统一 2px 实心。
+ *
+ * 全局 `:focus-visible` 只有 1px（`base.css`），而本页自绘的两处（`.f-set__nav-item` 与
+ * `.f-set__range`）都是 2px——同一页里两种环宽，Tab 一遍就能看出不一致。
+ * **只限设置正文**：全局那条 1px 是有意为之的（对话流里有大量行内链接，2px 环会把行撑开），
+ * 不在这里连带改它。
+ */
+.f-set__body :is(input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 /* 键值表 */
@@ -718,6 +441,8 @@
   font-size: var(--fs-115);
   min-width: 0;
   overflow-wrap: anywhere;
+  /* 读数是数字（字节 / 计数 / 时长）：等宽数字后，行与行的位数才对齐 */
+  font-variant-numeric: tabular-nums;
 }
 
 /*

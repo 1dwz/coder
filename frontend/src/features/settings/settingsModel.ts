@@ -139,6 +139,27 @@ export function settingsTabInfo(key: SettingsTab): SettingsTabInfo {
 }
 
 /**
+ * 导航的**分组**（标题 + 属于它的分区 key）。
+ *
+ * 为什么要有这一层（2026-12 设置页重设计）：八个分区平铺在一列里时，「模型」与「预览」
+ * 在视觉上是同一类东西——用户想找「连接 MCP」得从第一项往下逐个读分区名。分三组
+ * （常用 / 能力 / 运行）之后，扫读从「读八行」变成「读三行标题」，再往那一组里找。
+ *
+ * 两条硬约束：
+ * 1. **必须与 `SETTINGS_TABS` 逐项一致**（同一个 key 恰好一次、顺序一致）。分组标题是
+ *    视觉分类，不改也说不出「哪个分区排在前面」——两份清单漂移的后果是某个分区从
+ *    导航里**静默消失**（它不属于任何分组，也就没被渲染），而界面上只是少了一项。
+ *    判据：`gates/settingsContract.test.mjs` 的 ④″ 展开本常量与 `SETTINGS_TABS` 逐项比对。
+ * 2. **title 用中文短词，不造新名词**：分组标题是路标，不是术语表；「能力」「运行」
+ *    都是本仓 `docs/` 里已经在用的词。
+ */
+export const SETTINGS_NAV_GROUPS: readonly { title: string; keys: readonly SettingsTab[] }[] = [
+  { title: '常用', keys: ['general', 'role'] },
+  { title: '能力', keys: ['models', 'extensions', 'integrations'] },
+  { title: '运行', keys: ['schedules', 'runtime', 'preview'] },
+] as const
+
+/**
  * 搜索过滤：按 label / key / keywords 逐词匹配（空白分隔的多个词必须**全部**命中）。
  *
  * 为什么要求全部命中而不是任一：用户输入「mcp 插件」时想要的是同时涉及两者的分区，

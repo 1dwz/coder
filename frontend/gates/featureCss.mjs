@@ -15,12 +15,17 @@ import { fileURLToPath } from 'node:url'
 
 const SRC = fileURLToPath(new URL('../src/', import.meta.url))
 
-/** 七片分片（相对 `frontend/src/`），**顺序即 main.tsx 的 import 顺序**。 */
+/** 八片分片（相对 `frontend/src/`），**顺序即 main.tsx 的 import 顺序**。
+ *
+ * `settings-shell.css` 排在 `settings.css` **之前**（2026-12 设置页重设计时切的第二层）：
+ * 外壳给默认形态，表单基件在它之上覆盖。顺序写反了不会报错，只会让某几条覆盖反过来。
+ */
 export const FEATURE_PIECES = [
   'styles/feature/thread.css',
   'styles/feature/toolview.css',
   'styles/feature/composer.css',
   'styles/feature/panels.css',
+  'styles/feature/settings-shell.css',
   'styles/feature/settings.css',
   'styles/feature/settings-fields.css',
   'styles/feature/notice.css',

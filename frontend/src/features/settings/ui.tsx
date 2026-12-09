@@ -1,8 +1,14 @@
-import { useLayoutEffect, useEffect, useRef, useState } from 'react'
+import { Fragment, useLayoutEffect, useEffect, useRef, useState } from 'react'
 
 import { type SettingsTab } from '@/app/routes'
 import { Bar, Button, Field } from '@/ui'
-import { RANGES, digitsOnly, parseNum, settingsTabInfo } from '@/features/settings/settingsModel'
+import {
+  RANGES,
+  SETTINGS_NAV_GROUPS,
+  digitsOnly,
+  parseNum,
+  settingsTabInfo,
+} from '@/features/settings/settingsModel'
 import { isImeComposing } from '@/text/keyboard'
 
 /**
@@ -13,21 +19,37 @@ import { isImeComposing } from '@/text/keyboard'
  * 「模型分区的数字框超范围会被拦、运行分区不会」——旧树就有过这种不对称。
  */
 
-/** 分区内容块：标题 + 说明 + 内容。 */
+/**
+ * 分区内容块：标题 + 说明 + 内容。
+ *
+ * `ico` 是**分区自己的图标**（与导航项同一个字形，来源是 `settingsTabInfo(key).ico`）。
+ * 为什么让调用方传而不是这里按 title 去查：`Section` 不知道自己在哪个分区（同一分区里
+ * 有好几张卡片，例如「通用」下的外观 / 提示音 / 提问），在这里查就得再写一份「title →
+ * 分区」的映射表——那正是两份会漂移的清单。
+ *
+ * 不传就不渲染图标（空串与 undefined 同处理）：`Section` 也被不属任何分区的空白态用。
+ */
 export function Section({
   title,
   desc,
+  ico,
   children,
   actions,
 }: {
   title: string
   desc?: string
+  ico?: string
   children: React.ReactNode
   actions?: React.ReactNode
 }) {
   return (
     <section className="f-set__section" aria-label={title}>
       <header className="f-set__sec-head">
+        {ico ? (
+          <span className="f-set__sec-ico" aria-hidden="true">
+            {ico}
+          </span>
+        ) : null}
         <div className="f-set__sec-title">
           <h3>{title}</h3>
           {desc ? <p className="f-set__sec-desc">{desc}</p> : null}
@@ -494,6 +516,21 @@ export function SettingsNav({
   setQuery: (v: string) => void
   onPick: (k: SettingsTab) => void
 }) {
+  /*
+   * 分组标题的插入点：**每个分组里第一个当前可见的项**。
+   *
+   * 为什么不能直接按 `SETTINGS_NAV_GROUPS` 全量渲染：搜索会把分区过滤掉（甚至整组
+   * 滤空）。按全量渲染会在「该组一个项都不剩」时留下一条悬空的组名（下面什么都没有），
+   * 也会在「组内第一个项被滤掉」时把标题放在第二个项前面——两者都是看起来就对不上的状态。
+   * 所以插入点必须与**当前可见列表**求交，不能假设全部可见。
+   */
+  const visible = new Set(groups.map((g) => g.key))
+  const headOf = new Map<SettingsTab, string>()
+  for (const g of SETTINGS_NAV_GROUPS) {
+    const first = g.keys.find((k) => visible.has(k))
+    if (first) headOf.set(first, g.title)
+  }
+
   return (
     <div className="f-set__side">
       <div className="f-set__search">
@@ -515,18 +552,30 @@ export function SettingsNav({
       </div>
       <nav className="f-set__nav" aria-label="设置分区">
         {groups.map((g) => (
-          <button
-            key={g.key}
-            type="button"
-            className={`f-set__nav-item${g.key === active ? ' f-set__nav-item--active' : ''}`}
-            onClick={() => onPick(g.key)}
-            aria-current={g.key === active ? 'page' : undefined}
-          >
-            <span className="f-set__nav-ico" aria-hidden="true">
-              {g.ico}
-            </span>
-            <span className="f-set__nav-label">{g.label}</span>
-          </button>
+          <Fragment key={g.key}>
+            {/*
+              分组标题：`aria-hidden` + `div`，**绝不能**是 `.f-set__nav-item`——
+              那个类名是「一个分区」的唯一定义，`dom-check` 会拿它的数量与顺序
+              与 `SETTINGS_TAB_INFO` 逐项比对，多一个就全错位。标题也不绞进键盘与读屏
+              序（分区名已经逐条读到了，再说一遍「常用 / 能力 / 运行」是噪音）。
+            */}
+            {headOf.has(g.key) ? (
+              <div className="f-set__nav-group" aria-hidden="true">
+                {headOf.get(g.key)}
+              </div>
+            ) : null}
+            <button
+              type="button"
+              className={`f-set__nav-item${g.key === active ? ' f-set__nav-item--active' : ''}`}
+              onClick={() => onPick(g.key)}
+              aria-current={g.key === active ? 'page' : undefined}
+            >
+              <span className="f-set__nav-ico" aria-hidden="true">
+                {g.ico}
+              </span>
+              <span className="f-set__nav-label">{g.label}</span>
+            </button>
+          </Fragment>
         ))}
         {groups.length === 0 ? (
           <div className="f-set__nav-empty">

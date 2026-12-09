@@ -5,6 +5,7 @@ import { navigate } from '@/app/routes'
 import { usePromptPreview } from '@/state/query'
 import { Badge, Button, Row } from '@/ui'
 import { LoadError, Loading, Section, errText } from '@/features/settings/ui'
+import { settingsTabInfo } from '@/features/settings/settingsModel'
 
 /**
  * 「预览」分区：主 agent 的 system 全文 + 身份来源 + 首轮上下文。
@@ -53,7 +54,11 @@ export function PreviewSection({
 
   if (!cwd) {
     return (
-      <Section title="系统提示词" desc="与真实运行同源（同一个装配实现）。">
+      <Section
+        ico={settingsTabInfo('preview').ico}
+        title="系统提示词"
+        desc="与真实运行同源（同一个装配实现）。"
+      >
         {/*
           空态必须给一个出口。修前这里只有一段说明，页面到此为止 ——
           用户唯一能做的是按 Esc，而他想知道的是「那我要怎么才能看到它」。
@@ -73,6 +78,7 @@ export function PreviewSection({
   return (
     <>
       <Section
+        ico={settingsTabInfo('preview').ico}
         title="系统提示词"
         desc="主 agent 实际收到的 system（与运行同源：同一个装配实现，不另写一份）。"
         actions={
@@ -119,6 +125,7 @@ export function PreviewSection({
       </Section>
 
       <Section
+        ico={settingsTabInfo('preview').ico}
         title="首轮上下文"
         desc="会话第一轮附在 user 消息前的那一段：可用技能、按需加载的 MCP server、可用命令。"
         actions={
@@ -142,7 +149,11 @@ export function PreviewSection({
         )}
       </Section>
 
-      <Section title="当前生效的模型" desc="主对话实际使用的那一个（与「模型」分区同源）。">
+      <Section
+        ico={settingsTabInfo('preview').ico}
+        title="当前生效的模型"
+        desc="主对话实际使用的那一个（与「模型」分区同源）。"
+      >
         {/*
           "无可用模型" 是个**结论**，而 `settings` 还没读到 / 读失败时根本没有依据。
           旧实现把两种情况都渲染成绿色 `tone="ok"` 的「无可用模型」——用户会跑去

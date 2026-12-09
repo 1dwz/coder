@@ -598,6 +598,16 @@ try {
    * 判据要守的仍然是「多字段行真的排成两列、两个字段同 y 不同 x」。真正有这个形态
    * 的是模型端点表单（显示名称 / Model ID），所以改为显式打开那个子弹窗再量——
    * 这也顺带证明了第二层弹窗能开（嵌套弹窗的 Esc 栈另有 `modalEsc` 守着）。
+   *
+   * **取哪一个 `.u-modal`（2026-12 修正取证指针）**：设置页自己就是一个 `.u-modal`
+   * （`.u-modal--xl.f-set`），编辑端点子弹窗是排在它**之后**的 `.u-modal--md`。原先
+   * 写 `document.querySelector('.u-modal')` 拿到的是设置弹窗，而设置弹窗在「模型」分区下
+   * 一个固定栅格都没有 → 三项判据永久假红（实测 `fixedInside=0`，子弹窗里是
+   * `f-set__group-body` 下的 `346px 346px` / 两个子项）。改成取**最后一个**（最上层）。
+   *
+   * 反向对照：把点「编辑」那一步改成不点 → 报 `no-fixed-grid`（因为此时文档里唯一的
+   * 栅格也不存在了）；把 `Grid cols={2}` 改成 `cols={1}` → 报「排成 2 列」失败，
+   * `grid-template-columns` 只剩一段宽度。
    */
   const openedModel = await evaluate(`(async () => {
     history.pushState({}, '', '/settings/models');
@@ -614,9 +624,10 @@ try {
 
   const grid2 = JSON.parse(
     await evaluate(`(() => {
-      const modal = document.querySelector('.u-modal');
+      const modals = [...document.querySelectorAll('.u-modal')];
+      const modal = modals.length ? modals[modals.length - 1] : null;
       const grid = modal ? modal.querySelector('.f-set__grid--fixed') : null;
-      if (!grid) return JSON.stringify({ err: 'no-fixed-grid' });
+      if (!grid) return JSON.stringify({ err: 'no-fixed-grid', modals: modals.length });
       const cols = getComputedStyle(grid).gridTemplateColumns;
       const fields = [...grid.children].slice(0, 2).map((n) => {
         const r = n.getBoundingClientRect();

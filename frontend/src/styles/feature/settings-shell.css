@@ -1,0 +1,505 @@
+@layer feature {
+/* settings-shell.css — 设置弹窗的**外壳**：整块布局、左栏（搜索 + 分组导航）、右栏头、正文滚动区，
+ * 以及分区卡片（表头 / 标题 / 说明 / 正文槽）。
+ *
+ * 本文件是 features.css 按关心点切出来的一片（2026-12 设置页重设计时从 settings.css 再切一层）：
+ * 每片自带 `@layer feature { … }`，同名层的规则按**出现顺序**累积，
+ * 所以 main.tsx 里的 import 顺序 = 这里的语义顺序，改顺序会改同权重声明的胜负。
+ *
+ * ## 为什么它排在 settings.css **之前**（不要颠倒）
+ *
+ * 外壳的职责是「给出默认形态」，表单基件的职责是「在默认形态之上覆盖」。
+ * 同名层按出现顺序累积、后写者胜，于是后加载的那份才是覆盖面更具体的那一层。
+ * 把外壳挪到后面，会让外壳里对外壳元素的声明压过表单侧对同一元素的调整——
+ * 那是「改了却看不到效果」的经典形态，而页面上一切正常，没有任何报错。
+ *
+ * 判据：`gates/narrowLayout.test.mjs` ⑧′ 逐项比对 main.tsx 与 gates/featureCss.mjs 的顺序。
+ */
+
+/* ---- 设置（大弹窗） ----
+ *
+ * 形态：**覆盖在会话之上的弹窗**，不是全屏页面（2026-10-29 改）。
+ * 三段式 flex（头 / 滚动的正文 / 常驻的底）——高度固定，正文是唯一滚动区，
+ * 于是切分区时弹窗高度恒定。
+ *
+ * 历史（别再重演）：更早的弹窗版只写 `max-height: 86vh` 而没有 `height`，
+ * 切分区时高度跟着内容跳（实测 1440×900 下从 814 掉到 514，**抖动 300px**）。
+ * 靠「写死高度」压症状是错的，靠**三段式 + 唯一滚动区**才是对的：
+ * 整块 `overflow-y: auto` 会让底部的动作条落到折叠线以下（实测 scrollHeight 1368
+ * vs clientHeight 831，动作条在视口外），而滚动过程中页面上没有任何迹象表明下面还有按钮。
+ */
+.f-set__layout {
+  display: grid;
+  grid-template-columns: var(--set-nav) minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+}
+
+/*
+ * 左栏：搜索 + 导航。自己滚（与正文各滚各的）。
+ *
+ * 背景比正文略沉一档：没这条时左栏与正文是同一块色面，两层之间只有一条 1px 竖线
+ * （深色主题下实测几乎看不见，截图里整个弹窗像一整个色块）。
+ */
+.f-set__side {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-right: 1px solid var(--line);
+  background: var(--panel);
+  min-width: 0;
+  min-height: 0;
+}
+
+/*
+ * 搜索框：**填充式**，不是「一条裸输入框 + 一个图标」。
+ *
+ * 修前它是「⌕ + 一个贴边的 `.u-input` + ✕」，三者各是一块独立矩形 —— 输入框自己的
+ * 1px 边框在 212px 宽的左栅里看起来就是一条线，而搜索是左栅里唯一的常驻入口。
+ * 现在外壳自己画边框与底色（`--panel-2` 比左栅的 `--panel` 亮一档：提示「这里可以打字」），
+ * 内部输入框的边框与底色收成透明——**必须收**，否则就是双层边框（外壳 1px + 输入框 1px，
+ * 中间隔 6px 内边距，看起来像两圈不同色的框套在一起）。
+ *
+ * `:focus-within` 把边框换成强调色：焦点在内部 input 上，外壳自己拿不到 `:focus-visible`。
+ */
+.f-set__search {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 30px;
+  padding: 0 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  min-width: 0;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.f-set__search:focus-within {
+  border-color: var(--accent);
+}
+
+.f-set__search-ico {
+  color: var(--text-faint);
+  font-size: var(--fs-115);
+  flex: none;
+}
+
+.f-set__search-input {
+  flex: 1;
+  min-width: 0;
+  /* 两层边框的解法：内部输入框不画自己的框与底（理由见 `.f-set__search` 的注释） */
+  border-color: transparent;
+  background: transparent;
+}
+
+.f-set__search-x {
+  flex: none;
+  color: var(--text-faint);
+  padding: 0 4px;
+}
+
+.f-set__nav {
+  display: grid;
+  align-content: start;
+  gap: 1px;
+  overflow: auto;
+  min-height: 0;
+  /*
+   * 导航到底时不要把滚动「传给」正文：两层各自滚，语义是两件事
+   * （左栏是「去哪」，正文是「这一页有什么」）。没有这一条时，在左栏末尾继续滚
+   * 会把正文一起卷走——用户以为「设置页莫名跳了」。
+   */
+  overscroll-behavior: contain;
+}
+
+/*
+ * 分组标题（`常用` / `能力` / `运行`）。
+ *
+ * 八个分区平铺在一列里时，扫读要读完八个标签才知道某一项在哪；分组后先读三行标题
+ * 再往组里找。为此它必须**看上去是分类而不是一项**：字号更小、色阶更弱（faint）、
+ * 上方多一行留白（与上一组的最后一项分开），并且**不参与键盘序**（组件里给了
+ * `aria-hidden`，它是纯视觉分组，分区名本身已经逐个读过）。
+ *
+ * 为什么不用全大写 + letter-spacing 那一套：「常用 / 能力 / 运行」是中文，
+ * 中文没有大小写，加大字距只会让两个字**散开**——那是把英文标签的排版习惯硬搬过来。
+ * 第一组的上内边距压小（`--sp-1`）：紧贴在搜索框下面时那一大段白会把搜索框与第一组
+ * 推成两段无关的东西。
+ */
+.f-set__nav-group {
+  padding: var(--sp-3) 8px 4px;
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  min-width: 0;
+}
+
+.f-set__nav-group:first-child {
+  padding-top: var(--sp-1);
+}
+
+/*
+ * 导航项：`width: 100%` 是**纵向侧栏**里的正确值。
+ * 窄屏把它搬成横向条时必须显式覆盖成 `auto`（见文件末的窄屏段）——否则项宽变成
+ * 「分组宽」并与内容互相决定、**循环放大**（旧树实测导航 scrollWidth 膨胀到 1484px，
+ * 末项被推到屏幕左侧 -269px，回滚也回不来）。
+ *
+ * 选中态不靠颜色单通道：左侧 2px 强调条 + 提亮底色，两者同时出现（低亮屏、
+ * 色弱下至少还能看到那条竖线）。`transparent` 占位让未选中项不位移。
+ *
+ * 尺寸：`7px 8px` 内边距 + `8px` 间距。内边距从 5px 抬到 7px 是为了命中区
+ * （24px 是 WCAG 2.5.8 的下限，导航项在触控板上是高频目标）；图标与标签之间
+ * 从 6px 到 8px，是因为图标格是 1.2em（≈13.8px）而中文字形留白更小，
+ * 6px 时两个字看起来贴着图标。
+ */
+.f-set__nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  border-left: 2px solid transparent;
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+  text-align: left;
+  min-width: 0;
+  /* 触屏上不要 300ms 双击缩放延迟（导航是高频点击目标） */
+  touch-action: manipulation;
+  /* 数字读数（分区名的数字后缀、徽标数）等宽对齐，且不抖宽 */
+  font-variant-numeric: tabular-nums;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.f-set__nav-item:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.f-set__nav-item--active {
+  background: var(--panel-2);
+  border-left-color: var(--accent);
+  color: var(--bright);
+}
+
+/*
+ * 导航图标的字形格。
+ *
+ * `1.2em`（≈13.8px @11.5px）：本机实测这一族符号字形的渲染宽度最大 13px，
+ * 1.1em（12.65px）会让最宽的那个溢出格子、把它右边的标签推偏几像素；
+ * 再宽就没有理由了——窄屏每多 1px × 6 项都可能把末项挤出横向条（见媒体查询）。
+ */
+.f-set__nav-ico {
+  flex: none;
+  width: 1.2em;
+  text-align: center;
+  color: var(--text-faint);
+}
+
+.f-set__nav-item:hover .f-set__nav-ico,
+.f-set__nav-item--active .f-set__nav-ico {
+  color: var(--accent);
+}
+
+/*
+ * 导航项的键盘焦点环单列一档（2px）而不是沿用全局的 1px。
+ * 实测（settingsVisualCheck 的真实 Tab）：弹窗打开后键盘的第一个落点就是导航，
+ * 而 1px 的强调色环在深色侧栏上几乎看不见（对比 .u-input 与 .f-set__range 的 2px）。
+ */
+.f-set__nav-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.f-set__nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/*
+ * 搜索无结果的空态（`f-set__nav-empty`）。
+ *
+ * 三件事都要：说明为什么空（原本文案保留）、给下一步（三个常用入口）、
+ * 且**不能**把左栏撑宽 —— 它是 `grid` 的一行，横排的按钮行必须 `flex-wrap`。
+ */
+.f-set__nav-empty {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-1) 2px;
+  min-width: 0;
+}
+
+.f-set__nav-suggests {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.f-set__nav-suggest {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  min-height: 24px;
+  border: 1px solid var(--line2);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.f-set__nav-suggest:hover {
+  border-color: var(--border-hover);
+  background: var(--hover);
+  color: var(--text);
+}
+
+/*
+ * 右栏：头 + 唯一滚动区。
+ * `min-height: 0` 不可省：grid/flex 子项默认 `min-height: auto` 会被内容撑高，
+ * 于是正文根本不滚、弹窗溢出（旧树同一处教训：内容高 1232px 而视口只有 844）。
+ */
+.f-set__main {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.f-set__head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.f-set__head-text {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+/*
+ * 标题分层（2026-12 重做）：页面标题 17px > 分区标题 14px > 字段标签 11.5px。
+ *
+ * 历史：更早一版是 13 / 11.5 / 11.5（完全没层级），上一轮抬到 15 / 13 / 11.5——
+ * 分区标题与字段标签仍只差 1.5px，100% 缩放下看不出来。现在每级差 2.5~3px，
+ * 才读得出「我在哪个分区 / 这一块叫什么 / 这个字段叫什么」三层。
+ *
+ * `text-wrap: balance`：标题很短（两到六个字），换行点只会在字与字之间；
+ * 不管时最后一行可能只剩一个字，平衡后两行长度接近。
+ *
+ * 分区标题仍用等宽字（终端的子标题语感），页面标题用回正文字族：等宽字在大字号下
+ * 汉字会显得散（中英混排时字距不匀），但 17px 是弹窗里最大的字，必须正文字族。
+ */
+.f-set__head-text h2 {
+  font-size: var(--fs-17);
+  color: var(--bright);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-wrap: balance;
+}
+
+.f-set__head-desc {
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+  margin-top: 3px;
+}
+
+.f-set__head-grow,
+.f-set__spacer {
+  flex: 1;
+}
+
+.f-set__head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+/* 视觉隐藏但读屏可读：`#settings-title` 给对话框命名，不必在界面上重复一遍标题 */
+.f-set__head-hint {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/*
+ * 正文：**唯一滚动区**。
+ *
+ * 三条都是「不报错、只是难看」的修正：
+ * 1. `scrollbar-gutter: stable`：分区内容高度差异很大（实测通用 1215px / 预览 554px，
+ *    而可视区恰好 554px），不带 `stable` 时切到短分区滚动条消失、整块正文横向跳 10px——
+ *    用户正盯着某个字段时它会左右移一下。
+ * 2. 内边距 `--sp-4`（16px）：修前 12px，而分区卡片自己也有边框，
+ *    贴边时圆角与边框挨在一起，看着像被裁。
+ * 3. 分区之间的间距 `--sp-3`（12px）：卡片自带边框，比纯文字时（16px）略紧反而更清楚。
+ *
+ * 4. **版心 `--set-measure`（1040px，2026-12）**：1440×900 下弹窗内容宽约 1180px，
+ *    卡片撑满时「设置行」的标签在 265px、控件在 1017px，中间空 750px——重设计前
+ *    的空白在右侧，收窄后又跑到中间，两种都是「没设计」的观感。
+ *    限宽后左右留白对称，卡片本身变窄，标签到控件的距离少 140px。
+ *    用 `padding-inline: max(...)` 而不是给内容套一层 wrapper：`body` 是唯一滚动区，
+ *    包一层会让 `scrollbar-gutter: stable` 的稳定带落在 wrapper 外面（滚动条与内容脱开），
+ *    而 padding 方案的百分比按**父**宽解析，不存在「自身宽由自身 padding 决定」的循环。
+ *    窄屏 `< 1072px` 时 `max()` 取 `--sp-4`，行为与改前逐像素相同（门禁不受影响）。
+ */
+.f-set__body {
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: var(--sp-4);
+  padding-inline: max(var(--sp-4), calc((100% - var(--set-measure)) / 2));
+  display: grid;
+  gap: var(--sp-3);
+  align-content: start;
+  min-width: 0;
+  min-height: 0;
+  /* 滚到底时不要把滚动传给背后的会话流（弹窗盖着的是一整个聊天页） */
+  overscroll-behavior: contain;
+}
+
+/* 底：常驻（在 `.u-modal__foot` 槽里，不进滚动的正文）。 */
+.f-set__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.f-set__foot-note {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.f-set__foot-hint {
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  flex: none;
+}
+
+/*
+ * 分区（卡片）。
+ *
+ * 修前六个分区是**六块平铺文字**，之间只有 16px 空白：一屏下去要靠逐行读才知道
+ * 哪一行是标题（操作者截图里的「一堵墙」）。现在每个分区是一张 `--panel` 底的卡片：
+ *
+ * - 弹窗本身是 `--surface-raised`（比 `--panel` 亮），卡片比它暗一档 = 视觉上「凹进去的
+ *   分组」，而不是又一层浮起来的东西（浮层叠浮层会让深度语义失效）；
+ * - 标题与正文之间加一条 hairline：标题不再是「加粗一行字」，而是这一块的表头。
+ *
+ * ## 内边距**归零**，由表头与正文各自带（2026-12）
+ *
+ * 表头要能**贯穿卡片全宽**（左缘的图标格与卡片边框之间是一段均匀的底色带，
+ * 而不是先缩进 12px 再开始）——那才是「表头」。卡片自己再加 padding 的话，表头两侧
+ * 一定会再缩一截，成了「卡片里又套了一个小矩形」。
+ *
+ * 圆角分别写在表头与正文上（上圆角 / 下圆角），**不能**用 `overflow: hidden/clip` 兜：
+ * 那会把 `.u-field__hint` 的浮层说明一起剪掉（它是 `position: absolute; z-index: 30`
+ * 的浮层，父级一剪就永远看不到了；`ui-polish-check` 就是这条的探针）。
+ */
+/*
+ * 弹窗本体圆角（圆角阶梓的最外一级）。
+ *
+ * 阶梯的语义是「越外层越圆」：弹窗 14px > 分区卡 10px > 小件 4~6px。
+ * 只给卡片写上 10px 而弹窗还是 `--radius`（6px）时，**内层比外层更圆**——
+ * 恰好是阶梯要避免的「分不出谁包着谁」（2026-12 评审实测：section=10px / modal=6px）。
+ *
+ * 为何只限 `.f-set` 而不是 `.u-modal`：本仓其它弹窗（确认框、编辑端点子弹窗）
+ * 里没有 10px 的卡片，把它们的圆角也改到 14px 只是为了「统一」——而本仓的纪律是
+ * 不为“更整齐”改无关表面。`.f-set` 是设置弹窗自己的类名（`.u-modal--xl.f-set`）。
+ */
+.f-set {
+  border-radius: var(--radius-xl);
+}
+
+.f-set__section {
+  display: grid;
+  gap: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  min-width: 0;
+}
+
+.f-set__sec-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  min-width: 0;
+  flex-wrap: wrap;
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+
+/*
+ * 分区图标（与导航项同一个字形，来源是 `settingsTabInfo(key).ico`）。
+ *
+ * `width: 1.4em` 而不是让 glyph 自己撑：这是**字形格**，六个分区图标必须占同一宽度，
+ * 否则「外观」与「模型」两张卡片的标题左缘会差一两像素（而它们是同一列）。
+ * `--accent` 染色：图标回答「这是哪一类」，属于分层信息而不是装饰。
+ */
+.f-set__sec-ico {
+  flex: none;
+  font-size: var(--fs-13);
+  width: 1.4em;
+  text-align: center;
+  color: var(--accent);
+  /* 与标题文字基线对齐：图标字号比 h3 小一档，居中会让它浮起来 */
+  margin-top: 1px;
+}
+
+.f-set__sec-title {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.f-set__sec-title h3 {
+  font-size: var(--fs-14);
+  font-family: var(--font-mono);
+  color: var(--bright);
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+.f-set__sec-desc {
+  color: var(--text-dim);
+  font-size: var(--fs-11);
+  margin-top: 3px;
+  line-height: 1.55;
+}
+
+.f-set__sec-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+.f-set__sec-body {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  min-width: 0;
+}
+}

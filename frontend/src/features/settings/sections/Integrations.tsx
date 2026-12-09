@@ -6,6 +6,7 @@ import { useNotice } from '@/state/notify'
 import { useMcpServers, usePlugins } from '@/state/query'
 import { Badge, Button, Field, Modal, Row } from '@/ui'
 import { LoadError, Loading, Section, errText } from '@/features/settings/ui'
+import { settingsTabInfo } from '@/features/settings/settingsModel'
 
 /**
  * 「集成」分区：MCP server 与 HTTP 插件。
@@ -82,6 +83,7 @@ function McpSection({ cwd }: { cwd: string | null }) {
 
   return (
     <Section
+      ico={settingsTabInfo('integrations').ico}
       title="MCP 服务器"
       desc="外部 MCP server 的连接状态与工具注入。配置写在 mcp.json（全局 + 项目级）。"
       actions={
@@ -328,6 +330,7 @@ function PluginSection() {
 
   return (
     <Section
+      ico={settingsTabInfo('integrations').ico}
       title="工具插件"
       desc="HTTP 插件：一个 URL 提供 manifest，声明自己的工具与变量。写回 plugins.json。"
       actions={

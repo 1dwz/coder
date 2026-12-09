@@ -25,6 +25,7 @@ import {
   removeModelAt,
   upstreamHost,
   upsertModel,
+  settingsTabInfo,
 } from '@/features/settings/settingsModel'
 
 /**
@@ -160,6 +161,7 @@ function PurposeSection({ settings }: { settings: Settings }) {
 
   return (
     <Section
+      ico={settingsTabInfo('models').ico}
       title="用途绑定"
       desc="每个用途实际用哪个模型。空 = 跟随上一层；右侧是后端的解析结论（与执行期同源）。"
     >
@@ -367,6 +369,7 @@ function ModelLibrarySection({ settings, onSaved }: { settings: Settings; onSave
 
   return (
     <Section
+      ico={settingsTabInfo('models').ico}
       title="模型库"
       desc="每个模型 = 上游地址 + Key + Model ID + 能力参数。用途绑定只能选这里的模型。"
       actions={
@@ -1140,7 +1143,11 @@ function DanglingSection({ settings }: { settings: Settings }) {
   }
 
   return (
-    <Section title="失效引用" desc="这些名字被绑定了，但模型库里没有它——执行期会静默跳过并回落上一层。">
+    <Section
+      ico={settingsTabInfo('models').ico}
+      title="失效引用"
+      desc="这些名字被绑定了，但模型库里没有它——执行期会静默跳过并回落上一层。"
+    >
       <ul className="f-set__list">
         {dangling.map((d) => (
           <li key={d.name} className="f-set__row">

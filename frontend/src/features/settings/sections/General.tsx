@@ -12,7 +12,7 @@ import { loginUrl, pickQrUrl } from '@/state/lanLink'
 import { isImeComposing } from '@/text/keyboard'
 import { copyText } from '@/text/clipboard'
 import { useSaveWithNotice } from '@/features/settings/saveNotice'
-import { GOAL_TURNS_CHOICES } from '@/features/settings/settingsModel'
+import { GOAL_TURNS_CHOICES, settingsTabInfo } from '@/features/settings/settingsModel'
 import { QrCode } from '@/features/settings/QrCode'
 
 /**
@@ -84,6 +84,7 @@ function AppearanceSection() {
   const { theme, setTheme, resolved, fontScale, setFontScale, density, setToolDensity } = useThemeControl()
   return (
     <Section
+      ico={settingsTabInfo('general').ico}
       title="外观"
       desc="主题与正文字号。这两项只存在本机浏览器（localStorage），不写服务端设置。"
     >
@@ -158,6 +159,7 @@ function SoundSection() {
   const [on, setOn] = useState(readSoundEnabled)
   return (
     <Section
+      ico={settingsTabInfo('general').ico}
       title="提示音"
       desc="任务结束与模型提问时发出提示音。只存在本机浏览器（localStorage），不写服务端设置。"
     >
@@ -210,6 +212,7 @@ function AskSection({ settings }: { settings: Settings }) {
   const save = useSaveWithNotice()
   return (
     <Section
+      ico={settingsTabInfo('general').ico}
       title="提问"
       desc="ask_user_question 的等待上限。"
     >
@@ -248,6 +251,7 @@ function GoalSection({ settings }: { settings: Settings }) {
   const maxTurns = String(settings.goal_max_turns ?? 20)
   return (
     <Section
+      ico={settingsTabInfo('general').ico}
       title="持久目标（/goal）"
       desc="给会话一个持久目标：每轮结束后若目标仍未完成，宿主自动开下一轮，直到完成、暂停、预算耗尽或出错。"
     >
@@ -294,6 +298,7 @@ function SkillsDirSection({ settings }: { settings: Settings }) {
   const current = settings.skills_dir
   return (
     <Section
+      ico={settingsTabInfo('general').ico}
       title="全局技能目录"
       desc="这里设的是**全局**技能目录（SKILL.md）。各工作区自己的 .coder/skills 不受它影响，且优先于它。留空使用默认（数据目录下的 skills）。"
     >
@@ -419,6 +424,7 @@ function LanSection({ settings }: { settings: Settings }) {
 
   return (
     <Section
+      ico={settingsTabInfo('general').ico}
       title="局域网访问"
       desc="开启后本服务监听 0.0.0.0，同网段的设备可用下面的地址访问。改动立即生效，无需重启。"
     >

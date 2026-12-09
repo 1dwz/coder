@@ -6,6 +6,7 @@ import { useAgentActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
 import { Badge, Button, Row } from '@/ui'
 import { LoadError, Loading, Section } from '@/features/settings/ui'
+import { settingsTabInfo } from '@/features/settings/settingsModel'
 
 /**
  * 「角色」分区：选**新会话**用哪个角色，并说明每个角色是什么、来自哪个文件。
@@ -57,14 +58,22 @@ export function RoleSection() {
 
   if (isLoading) {
     return (
-      <Section title="角色" desc="主代理现在是谁。">
+      <Section
+        ico={settingsTabInfo('role').ico}
+        title="角色"
+        desc="主代理现在是谁。"
+      >
         <Loading what="角色" />
       </Section>
     )
   }
   if (error) {
     return (
-      <Section title="角色" desc="主代理现在是谁。">
+      <Section
+        ico={settingsTabInfo('role').ico}
+        title="角色"
+        desc="主代理现在是谁。"
+      >
         <LoadError what="角色" error={describeError(error)} onRetry={() => void refetch()} />
       </Section>
     )
@@ -75,6 +84,7 @@ export function RoleSection() {
 
   return (
     <Section
+      ico={settingsTabInfo('role').ico}
       title="角色"
       desc="新会话用哪个角色。角色是一份 Markdown，整份替换 system 的 role 段。"
       actions={
