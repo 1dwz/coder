@@ -65,7 +65,7 @@ pub const MAX_SKILL_DESC_CHARS: usize = 100;
 ///
 /// 为什么要上限：`globs: **/*` 这类宽模式会让十来个技能的正文（每个上限
 /// [`DEFAULT_BODY_LIMIT`]）一次性进上下文，那一轮请求直接翻几倍且**不会报错**。
-/// 超出的那些仍列在「可用技能」段里，模型照常能 `use_skill` 取——降级是「晚一步」，
+/// 超出的那些仍列在「可用知识库」段里，模型照常能 `use_skill` 取——降级是「晚一步」，
 /// 不是「拿不到」。
 ///
 /// 上限在**注入器**里生效（`agent::skill_inject`）：它先按「这条调用是否已经在会话里」
@@ -316,7 +316,7 @@ fn body(text: &str) -> String {
     crate::text::truncate_bytes_with_note(
         body,
         DEFAULT_BODY_LIMIT,
-        "…（技能正文过长，已截断；完整文件: 可用 read_file 读取）",
+        "…（知识库条目正文过长，已截断；完整文件: 可用 read_file 读取）",
     )
 }
 
@@ -333,11 +333,11 @@ pub fn tool_def_def() -> crate::contracts::ToolDef {
 pub fn tool_def() -> serde_json::Value {
     serde_json::json!({
         "name": "use_skill",
-        "description": "加载指定技能（Skill）的完整说明文档。技能清单见系统提示；当任务命中某技能的适用场景时，先调用本工具获取详细工作流程再执行。",
+        "description": "加载指定知识库条目的完整说明文档。知识库清单见系统提示；当任务命中某条目的适用场景时，先调用本工具获取详细流程再执行。",
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "技能名称，见系统提示中的技能清单"}
+                "name": {"type": "string", "description": "知识库条目名称，见系统提示中的知识库清单"}
             },
             "required": ["name"]
         }
@@ -377,7 +377,7 @@ pub fn execute_use_skill(scope: &Scope, args: &serde_json::Value) -> ExecuteResp
     let Some(skill) = skills.iter().find(|s| s.name == name) else {
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         return ExecuteResponse::err(format!(
-            "技能 {name} 不存在。可用技能: {}",
+            "知识库条目 {name} 不存在。可用条目: {}",
             if names.is_empty() {
                 "(无)".into()
             } else {
@@ -389,11 +389,11 @@ pub fn execute_use_skill(scope: &Scope, args: &serde_json::Value) -> ExecuteResp
         Some(text) => {
             let b = body(&text);
             ExecuteResponse::ok(format!(
-                "# 技能: {}\n{}\n\n（技能目录: {}）",
+                "# 知识库条目: {}\n{}\n\n（条目目录: {}）",
                 skill.name, b, skill.path
             ))
         }
-        None => ExecuteResponse::err(format!("读取技能失败: {}", skill.path)),
+        None => ExecuteResponse::err(format!("读取知识库条目失败: {}", skill.path)),
     }
 }
 

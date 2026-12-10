@@ -8,7 +8,7 @@ fn sample_skills() -> Vec<(&'static str, &'static str)> {
 fn 技能段含清单与加载指引() {
     let section = skills_section(sample_skills()).expect("非空清单必须产生段");
     let ctx = render_sections(std::slice::from_ref(&section));
-    assert!(ctx.contains("## 可用技能"));
+    assert!(ctx.contains("## 可用知识库"));
     assert!(ctx.contains("- git-commit: 规范化提交代码"));
     assert!(ctx.contains("use_skill"), "段文必须给出加载入口: {ctx}");
 
@@ -42,7 +42,10 @@ fn 技能段超限截断且省略提示可执行() {
         "上限外的第一条不得出现"
     );
     let tail = ctx.lines().last().expect("必须有收尾行");
-    assert!(tail.contains("共 43 个技能"), "省略提示要说明总数: {tail}");
+    assert!(
+        tail.contains("共 43 个知识库条目"),
+        "省略提示要说明总数: {tail}"
+    );
     assert!(
         tail.contains("use_skill"),
         "省略提示必须给出取全的办法（不是只报一个计数）: {tail}"

@@ -35,7 +35,7 @@ use std::collections::HashSet;
 /// 单个上下文分段：稳定标题 + 正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
-    /// 分段标题（不含 `##` 前缀），如 `"可用技能"`。
+    /// 分段标题（不含 `##` 前缀），如 `"可用知识库"`。
     pub title: String,
     /// 分段正文（不含标题行）。
     pub body: String,
@@ -87,7 +87,7 @@ pub fn render_sections(sections: &[Section]) -> String {
     body
 }
 
-/// 技能清单段（`(名称, 一行描述)`）。同名技能按首次出现去重；空清单返回 `None`。
+/// 知识库条目清单段（`(名称, 一行描述)`）。同名条目按首次出现去重；空清单返回 `None`。
 ///
 /// 超过 [`crate::skills::MAX_SKILLS_IN_PROMPT`] 时截断并**在段内声明省略数与取全的办法**：
 /// 只写「此处仅列前 N 个」对模型不是可执行的下一步（它连第 N+1 个的名字都看不到）。
@@ -102,8 +102,8 @@ where
         return None;
     }
     let mut lines = vec![
-        "当任务命中下列技能的适用场景时，先调用 use_skill(name=技能名) \
-         加载完整工作流程，再按流程执行："
+        "当任务命中下列知识库条目的适用场景时，先调用 use_skill(name=条目名) \
+         加载完整内容，再按其流程执行："
             .to_string(),
     ];
     let shown = skills.len().min(crate::skills::MAX_SKILLS_IN_PROMPT);
@@ -119,18 +119,18 @@ where
         // 省略提示必须是可执行的：告诉模型「没列出来的照样能按名加载」，
         // 而不是只给它一个它无法消化的计数。
         lines.push(format!(
-            "- （共 {} 个技能，此处仅列前 {shown} 个；未列出的技能仍可用 `use_skill(name=…)` 按名加载，\
-             名称可读 `crate::skills` 对应的技能目录：工作区 `.coder/skills` 或全局技能目录）",
+            "- （共 {} 个知识库条目，此处仅列前 {shown} 个；未列出的条目仍可用 `use_skill(name=…)` 按名加载，\
+             名称可读对应的知识库目录：工作区 `.coder/skills` 或全局知识库目录）",
             skills.len()
         ));
     }
-    Some(Section::new("可用技能", &lines.join("\n")))
+    Some(Section::new("可用知识库", &lines.join("\n")))
 }
 
 /// 「可派发的角色」清单段（`(id, 名称, 一句话)`）。空清单返回 `None`。
 ///
 /// **每行必须给 id**：模型拿 `name` 去填 `request_teammate(role=…)` 一定失败。
-/// 这与技能清单「省略提示必须可执行」是同一条判据：清单里出现的东西必须能直接拿去用。
+/// 这与知识库条目清单「省略提示必须可执行」是同一条判据：清单里出现的东西必须能直接拿去用。
 ///
 /// 只在能派发的会话里注入（调用方判 `subagent::can_dispatch`）：子代理不能再派子代理，
 /// 这一段对它没有意义，每轮白付一次 token。
@@ -171,7 +171,7 @@ where
 ///
 /// 为什么必须有这一段：`lazy` server 的工具**不预先下发**（见 `crate::mcp` 的
 /// 「按需加载」一节），模型若不知道有它们存在，就无从知道「这个任务可以用 IDA 工具链」
-/// ——这份清单是那条能力的**唯一入口**。与技能清单同思想：上下文里只放「名称 + 一句话」，
+/// ——这份清单是那条能力的**唯一入口**。与知识库条目清单同思想：上下文里只放「名称 + 一句话」，
 /// 重量级的工具 schema 由模型主动 `mcp_reconnect` 拉取。
 ///
 /// 第三列是配置里的 `whenUse`（空串 = 没配）：工具不预先下发时，模型只能靠这句话判断
@@ -186,7 +186,7 @@ where
     T: Into<String>,
     U: Into<String>,
 {
-    // 名称去重走与技能清单**同一个**实现；其余两列保持 (传输, 提示) 的配对关系。
+    // 名称去重走与知识库条目清单**同一个**实现；其余两列保持 (传输, 提示) 的配对关系。
     let servers = dedup_by_first(
         servers
             .into_iter()
@@ -216,9 +216,9 @@ where
 /// 清单按名称去重（保留首次出现的顺序与其余列）。
 ///
 /// 「重复」的**唯一判据**：名称 `trim` 后相同即视为同一条，第二条起整条丢弃。
-/// 技能清单与 MCP 清单共用它，不各写一份（两份必然漂移，且漂移不报错）。
+/// 知识库条目清单与 MCP 清单共用它，不各写一份（两份必然漂移，且漂移不报错）。
 ///
-/// `trim` 不是防御性编程：MCP 名称来自 JSON 配置，`" name "` 会被原样保留；技能名称由
+/// `trim` 不是防御性编程：MCP 名称来自 JSON 配置，`" name "` 会被原样保留；条目名称由
 /// 目录扫描解析（不带空白）。只按 `==` 比较时「同一个 server 写了两遍、其中一遍带空格」
 /// 会进清单两行，而 `mcp_reconnect` 只认其中一种写法。
 fn dedup_by_first<T>(items: impl IntoIterator<Item = (String, T)>) -> Vec<(String, T)> {

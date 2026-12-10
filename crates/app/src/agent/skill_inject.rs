@@ -1,14 +1,14 @@
-//! 文件触发的技能注入：模型读到 / 改过某类文件时，宿主替它补一条**真实的 `use_skill` 调用对**。
+//! 文件触发的知识库条目注入：模型读到 / 改过某类文件时，宿主替它补一条**真实的 `use_skill` 调用对**。
 //!
 //! # 为什么是「补一条工具调用」而不是把正文塞进 system
 //!
-//! `use_skill` 是这套系统的**唯一**「取技能正文」入口。把同一份正文再塞一个 system 变量，
-//! 就有了两条入口：一条常驻、一条按需，两边迟早对不上（比如技能文件被改了，system 里那份
+//! `use_skill` 是这套系统的**唯一**「取知识库条目正文」入口。把同一份正文再塞一个 system 变量，
+//! 就有了两条入口：一条常驻、一条按需，两边迟早对不上（比如条目文件被改了，system 里那份
 //! 是这一轮开头读的，工具结果那份是刚读的）。补一条工具对则只有一个语义：
-//! **加载技能 = 一次 use_skill 调用**，触发者是谁（模型自己 / 宿主替它）不影响结果形状。
+//! **加载条目 = 一次 use_skill 调用**，触发者是谁（模型自己 / 宿主替它）不影响结果形状。
 //!
 //! 副产品是**透明**：它落库、进历史、前端渲染成普通工具卡——用户看得见「读到 .ahk → 自动
-//! 加载了 AHK 技能」，而不是后台悄悄多出几千 token。
+//! 加载了 AHK 知识库条目」，而不是后台悄悄多出几千 token。
 //!
 //! # 判重：按「整条调用对是否还在会话里」
 //!
@@ -49,13 +49,13 @@ fn synthetic_call_id() -> String {
     format!("host-use-skill-{ms}-{n}")
 }
 
-/// 从一次 `use_skill` 调用的参数里取出技能名（模型可能给出任何形状，解析不出即视为不匹配）。
+/// 从一次 `use_skill` 调用的参数里取出知识库条目名（模型可能给出任何形状，解析不出即视为不匹配）。
 fn called_skill(args: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(args).ok()?;
     Some(v.get("name")?.as_str()?.to_string())
 }
 
-/// 会话（`messages`）里是否已有**完整的一条**加载该技能的调用对。
+/// 会话（`messages`）里是否已有**完整的一条**加载该条目的调用对。
 ///
 /// 「完整」= 声明这次调用的 assistant 消息 **与** 带同一 `tool_call_id` 的 tool 结果都在。
 /// 只命中一半（compaction 吞掉了其中一条）时返回 false，让调用方补一条新的——
@@ -76,7 +76,7 @@ pub(crate) fn already_loaded(messages: &[ChatMessage], skill: &str) -> bool {
     })
 }
 
-/// 本轮该补的技能：命中 `globs`、且会话里还没有完整的加载调用对（按名字排序，截断到上限）。
+/// 本轮该补的条目：命中 `globs`、且会话里还没有完整的加载调用对（按名字排序，截断到上限）。
 ///
 /// 抽成独立函数是为了**能单测判据**：真正执行注入要 `AppState` + `RunSink` + DB，
 /// 而「该不该补」是纯逻辑。
@@ -93,7 +93,7 @@ pub(crate) fn pending(
         tracing::warn!(
             hit = want.len(),
             cap = crate::skills::MAX_INJECTED_SKILLS,
-            "命中 globs 的技能超过上限，仅补前 {} 条 use_skill（其余仍可用 use_skill 取）",
+            "命中 globs 的知识库条目超过上限，仅补前 {} 条 use_skill（其余仍可用 use_skill 取）",
             crate::skills::MAX_INJECTED_SKILLS
         );
         want.truncate(crate::skills::MAX_INJECTED_SKILLS);
@@ -101,7 +101,7 @@ pub(crate) fn pending(
     want
 }
 
-/// 补齐本条 `touched` 里命中 `globs` 却还没加载的技能。
+/// 补齐本条 `touched` 里命中 `globs` 却还没加载的条目。
 ///
 /// 每一条都走**与模型自己调用完全相同的链路**（`execute_tool_round`）：广播 BlockStart →
 /// 路由到 `skills::execute_use_skill` → `persist_tool_results` 落库并回填 `messages`。
@@ -171,7 +171,7 @@ pub(crate) async fn inject_triggered_skills(
             run = %sink.run_id(),
             skill = %skill.name,
             trigger = %skill.globs.join(", "),
-            "文件命中技能 globs，已补一条 use_skill 调用"
+            "文件命中知识库条目 globs，已补一条 use_skill 调用"
         );
         if !execute_tool_round(
             state,

@@ -69,7 +69,7 @@ fn augment(scope: &crate::skills::Scope, cwd: &str, content: &str) -> String {
             match (skill_hit, command_hit) {
                 (Some(body), _) => {
                     extra.push_str(&format!(
-                        "\n\n[技能调用 /{name}] 用户显式调用该技能，以下是技能完整说明，请严格按其流程执行任务：\n\n{body}"
+                        "\n\n[知识库条目调用 /{name}] 用户显式调用该条目，以下是它的完整内容，请严格按其流程执行任务：\n\n{body}"
                     ));
                     rest = tail;
                 }
@@ -82,7 +82,7 @@ fn augment(scope: &crate::skills::Scope, cwd: &str, content: &str) -> String {
                 }
                 (None, None) => {
                     extra.push_str(&format!(
-                        "\n\n[提示] 用户输入了 /{name}，但该技能与命令都不存在（可用技能与命令见系统提示清单），请向用户确认。"
+                        "\n\n[提示] 用户输入了 /{name}，但该知识库条目与命令都不存在（可用知识库与命令见系统提示清单），请向用户确认。"
                     ));
                 }
             }

@@ -390,6 +390,46 @@ fn 记忆分层判据随基础规则下发且默认工作区层() {
     );
 }
 
+/// 知识库口径与「模型自主维护」的落点必须随基础规则下发。
+///
+/// 守两个失败模式：
+/// ① 这一层被改回旧称「技能」——两套说法并存时，模型会把知识库条目当成另一类东西，
+///    盘点与检索的措辞也跟着分叉（本轮改动的初衷就是消灭这两套说法）；
+/// ② 「模型可以自己新建 / 修改 / 删除条目」与那两条目录被悄悄删掉——那时模型仍旧写记忆
+///    却不再写知识库，而落盘路径一失，它就去猜一个不存在的目录。
+///
+/// 反向对照（已实测）：把 `<workspace>/.coder/skills/<name>/SKILL.md` 那句删掉、
+/// 或把标题改回 `### Skill Distillation`、或正文里写回「技能」→ 本用例点名对应条目。
+#[test]
+fn 知识库口径与自主维护落点随基础规则下发() {
+    let body = include_str!("../rules/builtin/base/memory.md");
+    for needle in [
+        "### Knowledge Base Distillation",
+        "You own this layer",
+        "create, edit and delete entries",
+        "<workspace>/.coder/skills/<name>/SKILL.md",
+        "<Coder data directory>/skills/<name>/SKILL.md",
+    ] {
+        assert!(body.contains(needle), "基础规则的知识库段缺 {needle}");
+    }
+    assert!(
+        !body.contains("技能"),
+        "基础规则里还留着旧称「技能」：两套说法并存会把同一层讲成两个东西"
+    );
+    assert!(
+        !MECHANISM.contains("技能"),
+        "机制说明里还留着旧称「技能」（它每轮进 rules 段，模型会照它叫）"
+    );
+    assert!(
+        MECHANISM.contains("知识库"),
+        "机制说明缺知识库目录——模型不知道该往哪写条目"
+    );
+    assert!(
+        crate::rules::builtin::BASE_SYSTEM_RULES.contains(body),
+        "知识库段没有进入 BaseSystemRules——写了却不下发"
+    );
+}
+
 #[test]
 fn 待办工具说明含强制使用要求() {
     let d = crate::todo::tool_def().description;

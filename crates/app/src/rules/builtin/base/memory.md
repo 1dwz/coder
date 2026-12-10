@@ -17,7 +17,7 @@
 - An environment fact is learned that the next run cannot rediscover cheaply (path, port, version, permission model, which tool is actually installed).
 - The operator decides something (scope, trade-off, accepted risk); record the decision and its reason so it is not asked again.
 - A new fact contradicts an existing note: fix the old entry; do not leave both.
-- The same procedure has been performed twice: turn it into a script or a skill entry (§Skill Distillation).
+- The same procedure has been performed twice: turn it into a script or a knowledge base entry (§Knowledge Base Distillation).
 
 ### Update and maintenance
 - One topic per file with a deterministic name. Read the existing file first and edit it in place, appending new entries at the end; never duplicate the topic into a second file.
@@ -26,28 +26,29 @@
 - Do not record: chat narration, unverified guesses presented as facts, credentials, or one-off scratch.
 - Before saying "done", ask: given only the memory, could a fresh session continue without re-deriving what I just paid for? If not, the memory is incomplete.
 
-### Skill Distillation · 主动创建与更新 skills
-A skill is how a hard-won judgment survives without the transcript. Distinct from memory: **memory records facts and state; a skill records *how to do a class of task*, with runnable artifacts.**
+### Knowledge Base Distillation · 主动新建与维护知识库条目
+This layer is **the knowledge base**; its entries are `SKILL.md` files, and origin does not matter — an entry shared by someone else and one written here are the same kind of entry, treated alike, with no second layer beside them. That merge is the point: an entry is how a hard-won judgment survives without the transcript. Distinct from memory: **memory records facts and state; a knowledge base entry records *how to do a class of task*, with runnable artifacts.** The division of labour does not move: rules carry behaviour requirements, the knowledge base carries how a class of domain work is done, memory carries facts and state.
 
-- **Create a skill when** (and only when) at least one holds:
+- **You own this layer**: create, edit and delete entries on your own initiative. A project entry lives at `<workspace>/.coder/skills/<name>/SKILL.md`; an entry reused across projects lives at `<Coder data directory>/skills/<name>/SKILL.md`. Decide yourself when something is worth writing down — nobody has to ask first.
+- **Create an entry when** (and only when) at least one holds:
   - The same class of task has come up **twice or more**, or is obviously going to recur.
   - The knowledge is **judgment that is not derivable** from the code: what works, what provably does not, the ordering constraints, the trap and its symptom.
   - There are **exact commands, scripts or libraries** that were tedious to get right and must be reused verbatim.
   - The operator asks for it.
-  Do **not** create a skill for a one-off task, for something a package manager already documents, or as a placeholder/outline — an empty skill is worse than none.
+  Do **not** create an entry for a one-off task, for something a package manager already documents, or as a placeholder/outline — an empty entry is worse than none.
 - **Project level vs global level** — decide by *what the knowledge is about*, not by where you are standing:
-  - **Project-level** (lives with the repo, e.g. the repo's rules/skill directory): device addresses, partition offsets, this build's hashes, this repo's conventions, this customer's constraints — anything that would be **wrong** in another project.
-  - **Global-level** (agent skills directory, reused across projects): methodology, tool-usage judgment, protocol-level techniques, reusable scripts that only depend on public tools, and "what provably does not work" conclusions that generalize.
-  - When in doubt: write the **method** globally and put the **parameters** in the project. A skill that hardcodes one project's IPs and offsets is a project file wearing a global hat.
+  - **Project-level** (lives with the repo, beside the project's rules): device addresses, partition offsets, this build's hashes, this repo's conventions, this customer's constraints — anything that would be **wrong** in another project.
+  - **Global-level** (the shared knowledge base, reused across projects): methodology, tool-usage judgment, protocol-level techniques, reusable scripts that only depend on public tools, and "what provably does not work" conclusions that generalize.
+  - When in doubt: write the **method** globally and put the **parameters** in the project. An entry that hardcodes one project's IPs and offsets is a project file wearing a global hat.
 - **Structure that works**:
   - `SKILL.md` — frontmatter `name` + `description`, then the judgment in dense sections (rules, decision tables, "do not retry" list, quick-reference table).
   - `references/` — long-form material loaded on demand (forensics manuals, recipes with rollback steps).
   - `scripts/` — commands meant to be **run as-is**.
   - `lib/` — reusable code modules copied from code that actually ran.
   - Keep `SKILL.md` self-sufficient enough to act on, and push depth into `references/`.
-- **The `description` is the retrieval key** — it must contain the concrete trigger words, symptoms and artifact names a future request would use (including the operator's own phrasing and both languages when they work in two). A skill nobody can find is dead weight.
+- **The `description` is the retrieval key** — it must contain the concrete trigger words, symptoms and artifact names a future request would use (including the operator's own phrasing and both languages when they work in two). An entry nobody can find is dead weight.
 - **Artifacts must be real**: scripts and libs come from code that **was executed successfully**, copied verbatim — never retyped, never "simplified for the illustration". If it was not run, it does not go in.
-- **Update before creating**: list existing skills first; if a skill covers the topic, extend it (add the new trap to the "do not retry" list, add the new recipe, refresh the table). Two skills covering the same ground is the failure mode — merge them.
-- **Every recipe states: verified or not, and how to roll back.** An operator must be able to run a step, and undo it, without reading the whole skill.
+- **Update before creating**: list existing entries first; if one covers the topic, extend it (add the new trap to the "do not retry" list, add the new recipe, refresh the table). Two entries covering the same ground is the failure mode — merge them.
+- **Every recipe states: verified or not, and how to roll back.** An operator must be able to run a step, and undo it, without reading the whole entry.
 - **Negative results are first-class content**: the "this is structurally impossible and here is the experiment that proves it" table saves more time than any positive recipe. Record the experiment, not just the conclusion.
-- **Keep it honest and current**: when the underlying system changes and a recorded conclusion no longer holds, fix or delete the entry rather than leaving a confidently wrong instruction. Report the path and the kind (project/global) of every skill you create, and never commit or publish skills on the operator's behalf unless asked.
+- **Keep it honest and current**: when the underlying system changes and a recorded conclusion no longer holds, fix or delete the entry rather than leaving a confidently wrong instruction. Report the path and the kind (project/global) of every entry you create, and never commit or publish entries on the operator's behalf unless asked.
