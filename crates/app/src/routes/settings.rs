@@ -20,6 +20,16 @@ pub(in crate::routes) struct SettingsDto {
     /// 那个；用户有权为它们各挑一个便宜、快的。执行期只看 `Purpose::Polish` 那条链。
     #[serde(default)]
     pub(in crate::routes) llm_polish_model: String,
+    /// 模型的周期同步间隔（秒；`0` = 关闭）。
+    ///
+    /// 后端已钳到 `0 | MIN_SYNC_INTERVAL_SECS..=MAX_SYNC_INTERVAL_SECS`，前端拿到的就是生效值——
+    /// 不在前端再钳一次（两份判据必然漂移，「界面上 5 秒、实际跑 5 分钟」就是那样货的）。
+    pub(in crate::routes) model_sync_interval_secs: u64,
+    /// 用户删掉、不再同步回来的模型引用（`(base_url, model)`）。
+    ///
+    /// 写入方是服务端（`PUT /api/settings` 看差集自己落库），读侧只用它回答
+    /// 「已忽略 N 个」并提供「全部恢复」。
+    pub(in crate::routes) model_sync_ignored: Vec<crate::settings::discovery::ModelRef>,
     /// **各用途的解析结果**（主对话 / 默认模型）：界面据此显示
     /// 「这个用途实际在用哪个模型、值来自哪一层、哪条绑定失效了」。
     ///
@@ -167,14 +177,19 @@ fn purpose_views(state: &SharedState) -> Vec<PurposeView> {
 /// 本地网关模型发现（`POST /api/models/discover-local`）。
 ///
 /// 请求体：`{ base_url?, api_key? }`。缺省值只用于**本机网关**（`LOCAL_GATEWAY`），
-/// 不是「随便猜一个上游」——设置页的「发现本地模型」按钮就是这么调的。
+/// 不是「随便猜一个上游」——设置页的「同步本机网关」按钮就是这么调的。
 ///
-/// 行为：请求 `{base}/models` → 只留「有数据」的条目 → **只补不覆盖**地并入模型列表 →
-/// 落库。返回 `{discovered, added, usable, total, skipped, models, active}`。
+/// 行为：请求 `{base}/models` → 只留「有数据」的条目 → **只补不覆盖**地并入模型列表（
+/// 已有的条目只刷上游基线，生效字段一个不动）→ 落库。返回
+/// `{ok, endpoint, total, usable, added, refreshed, ignored, skipped, models, active}`。
 ///
-/// 为什么写库（而不是只回一份候选让前端自己 PUT）：前端拿到的 `LlmModel` 与后端
+/// why 写库（而不是只回一份候选让前端自己 PUT）：前端拿到的 `LlmModel` 与后端
 /// `ModelCfg` 是两份结构，前端再序列化一遍必然漂移；而且「补哪些、留哪些」的判据
-/// （按 name 去重、不覆盖用户手改的字段）属于服务端规则，写在前端就成了第二份实现。
+/// （按 `(base_url, model)` 判重、不覆盖用户手改的字段、跳过删过的条目）属于服务端规则，
+/// 写在前端就成了第二份实现。
+///
+/// **网络请求在锁外、读—改—写在锁内**：一次发现最长 8 秒，把读库之后的整段时间占住
+/// 锁会让用户在这期间的保存被静默写回旧值（写锁与理由见 `settings::models_write_lock`）。
 pub(in crate::routes) async fn discover_local_models(
     State(state): State<SharedState>,
     Json(req): Json<LocalDiscoveryReq>,
@@ -194,40 +209,24 @@ pub(in crate::routes) async fn discover_local_models(
         Err(e) => return server_err(e.context("发现本地模型失败")),
     };
 
-    // 读—改—写回整份：`llm_models` 是单键 JSON 数组，只补不覆盖需要看到全量。
-    // 读失败必须上抛（`load_models` 读失败会返回空表 ⇒ 覆盖掉用户全部配置）。
-    let mut models = match state.db.get_setting("llm_models") {
-        Ok(Some(raw)) if !raw.trim().is_empty() => {
-            match serde_json::from_str::<Vec<crate::settings::ModelCfg>>(&raw) {
-                Ok(v) => v,
-                Err(e) => {
-                    // 解析失败不得当成空表继续写：那会把一份坏值覆盖成「只有新发现的模型」，
-                    // 用户原有的条目全部消失，且没有任何错误提示。
-                    return server_err(
-                        anyhow::anyhow!(e).context("库里 llm_models 不是合法 JSON，拒绝覆盖写入"),
-                    );
-                }
-            }
-        }
-        Ok(_) => Vec::new(),
-        Err(e) => return server_err(e.context("读取现有模型列表失败，未做任何改动")),
+    // 读—改—写回整份（含忽略清单）的唯一实现。读失败/坏值会在这里停下来，
+    // 不会把库里的模型配置覆盖成「只有新发现的模型」。
+    let report = match crate::settings::discovery::apply_discovery(&state.db, &discovered.models) {
+        Ok(r) => r,
+        Err(e) => return server_err(e.context("写入模型列表失败，未做任何改动")),
     };
-    let before = models.len();
-    let added = crate::settings::discovery::merge_into(&mut models, &discovered.models);
     let active = crate::settings::default_model_name_checked(&state.db).unwrap_or_default();
-    // 没有任何新增时也写一次：这一步是幂等的，且能让「发现成功但已全部存在」与
-    // 「发现失败」在界面之外可区分（写库成功即真实）。
-    if added > 0 || models.len() != before {
-        if let Err(e) = crate::settings::save_models(&state.db, &models, &active) {
-            return server_err(e.context("保存模型列表失败"));
-        }
-    }
     Json(serde_json::json!({
         "ok": true,
         "endpoint": discovered.endpoint,
         "total": discovered.total,
         "usable": discovered.usable,
-        "added": added,
+        "added": report.added,
+        // 「新增了 N 条」与「上游读数变了 N 条」是两件事，分开报：前者影响列表，
+        // 后者影响的是「上游报的值 / 你填的值」那个对照。
+        "refreshed": report.refreshed,
+        // 用户删过的条目不会再被加回来；这个数字回答「为什么只有 43 而不是 50」。
+        "ignored": report.ignored,
         "skipped": discovered.skipped,
         "models": discovered.models,
         "active": active,
@@ -303,6 +302,12 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         Ok(v) => v,
         Err(e) => return server_err(e),
     };
+    // 忽略清单读不出就读不出 500：降级成空数组会让界面说「已忽略 0 个」，
+    // 而用户随之点「全部恢复」的那一下会把真实清单抹掉（与 `model_references` 同一条判据）。
+    let model_sync_ignored = match crate::settings::discovery::load_ignored(&state.db) {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
+    };
     Json(SettingsDto {
         skills_dir,
         llm_models: crate::settings::load_models(&state.db),
@@ -311,6 +316,8 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         llm_polish_model,
         model_purposes: purpose_views(&state),
         model_references,
+        model_sync_interval_secs: crate::settings::discovery::sync_interval_secs(&state.db),
+        model_sync_ignored,
         thinking: ThinkingOptions::current(),
         lan_enabled,
         lan_urls,
@@ -529,6 +536,28 @@ pub(in crate::routes) struct SettingsPut {
     /// 同一条形态：只认「显式传了才写」，不在写入时重算任何东西。
     #[serde(default)]
     pub(in crate::routes) llm_polish_model: Option<String>,
+    /// 模型的周期同步间隔（秒）。`0` = 关闭；其余钳到 `MIN..=MAX`（写错一个数字
+    /// 不该让整份设置存不进去，与 `ask_timeout_secs` 同口径）。
+    #[serde(default)]
+    pub(in crate::routes) model_sync_interval_secs: Option<u64>,
+    /// 忽略清单的**整份替换**。
+    ///
+    /// 唯一合法的写入场景是界面上那个「全部恢复」按钮（提交空数组）。为什么允许它可写：
+    /// 「算了，还是把我删的那些都同步回来」是**用户意图**，服务端无从推导——
+    /// 前端不可能知道用户删过哪些（它只看到当前列表）。
+    /// 其余时候这里不传，忽略清单的增删由服务端自己维护（见 `model_sync_removed`）。
+    #[serde(default)]
+    pub(in crate::routes) model_sync_ignored: Option<Vec<crate::settings::discovery::ModelRef>>,
+    /// 本次**被用户删掉**的条目（前端删除行时传）。
+    ///
+    /// 为什么这个必须由前端说：差集分不清「删了这条」与「改了这条的名字」——
+    /// 两者在新列表里一模一样。而后果完全不同：前者要记忽略（否则下一轮同步把它加回来），
+    /// 后者绝不能记（否则用户改完名，旧 id 的条目永远同步不回来）。
+    /// 为什么它不是「服务端事实」：库里的终态确实只剩新列表，但**这个终态是怎么来的**
+    /// （删了一条 vs 改了一条）只有做动作的那一侧知道。
+    /// 不传时退回差集推断（兼容旧前端与直连 API）。
+    #[serde(default)]
+    pub(in crate::routes) model_sync_removed: Option<Vec<crate::settings::discovery::ModelRef>>,
     /// 局域网监听开关（保存后立即生效，无需重启）
     #[serde(default)]
     pub(in crate::routes) lan_enabled: Option<bool>,
@@ -601,15 +630,80 @@ pub(in crate::routes) async fn put_settings(
                     }
                 }
             };
-            crate::settings::save_models(&state.db, models, &active)?;
+            // 读—改—写**全在锁内**（`settings::models_write_lock`）：周期同步的
+            // 「读库」与「写库」之间夹着一次网络请求（最长 8 秒），不锁就会把用户
+            // 这一次保存整份写回旧值，而两边都返回成功。
+            let _guard = crate::settings::models_write_lock();
+            let stored = crate::settings::load_models_checked(&state.db)?;
+            let mut incoming = models.clone();
+            // 上游基线是**服务端写的事实**，前端整份提交时不带它（它不属于表单）。
+            // 不搬过来的后果：改一下上下文窗口，那条的「上游报的是多少」就被静默擦掉。
+            let carried = crate::settings::discovery::carry_baseline(&mut incoming, &stored);
+            // 删了就不再同步回来 / 加回来就不再忽略。
+            //
+            // 两条来源，**显式优先**：
+            //   ① `model_sync_removed`（前端在删除行时传）——它知道「用户按的是删除」，
+            //      而差集分不清删除与改名（两者在差集里长得一模一样）。
+            //   ② 差集（兜底：直连 API 或旧前端）。不兜底会漏掉真实删除。
+            match crate::settings::discovery::load_ignored(&state.db) {
+                Ok(mut ignored) => {
+                    let mut tomb = crate::settings::discovery::tombstone_explicit(
+                        &mut ignored,
+                        &stored,
+                        req.model_sync_removed.as_deref().unwrap_or_default(),
+                    );
+                    // 显式清掉的不重复算（它们本来也不会进差集分支）。
+                    // **空列表不是「删了很多」**：那叫「清空模型库」，它的语义是「不要这些模型了」，
+                    // 而不是「以后也别再同步回来」。把 50 条全记成忽略＝用户下次想同步回来时，
+                    // 得先去面板里点「全部恢复」——而那时他已经忘了自己是怎么把库清空的。
+                    // （实测踩到：清空后 ignored=49、再同步 added=0，看起来像“同步坏了”。）
+                    if !incoming.is_empty() {
+                        tomb += crate::settings::discovery::tombstone_deleted(
+                            &mut ignored,
+                            &stored,
+                            &incoming,
+                        );
+                    }
+                    let cleared =
+                        crate::settings::discovery::reconcile_ignored(&mut ignored, &incoming);
+                    if tomb > 0 || cleared > 0 {
+                        crate::settings::discovery::save_ignored(&state.db, &ignored)?;
+                        tracing::info!(
+                            tomb = tomb,
+                            cleared = cleared,
+                            total = ignored.len(),
+                            "模型同步：忽略清单已更新"
+                        );
+                    }
+                }
+                // 读不出就**跳过记账**但照存模型：一个坏掉的忽略清单不该让用户
+                // 连模型都改不了。降级要留痕（上面已经 warn），不能静默。
+                Err(e) => {
+                    tracing::warn!("忽略清单读不出，本次跳过同步记账（模型列表照常保存）: {e:#}")
+                }
+            }
+            crate::settings::save_models(&state.db, &incoming, &active)?;
+            if carried > 0 {
+                tracing::debug!(carried, "模型保存：已搬回上游基线（不参与任何执行路径）");
+            }
             // 用户改了模型配置 → 清掉这些模型的「思考参数被上游拒绝」记忆，
             // 重新给一次机会（否则改了格式/等级，降级记忆还在，新配置永远不会被尝试）。
-            for m in models {
+            for m in &incoming {
                 crate::llm::forget_thinking_rejection(&m.name);
             }
         } else if let Some(active) = &req.llm_active {
-            // 仅切换当前模型
-            state.db.set_setting("llm_active", active)?;
+            // 仅切换当前模型。
+            //
+            // **空串不等于「把默认模型清掉」**：前端从不发空串来表达意图（`SettingsPatch` 的
+            // 可选字段不传就是不改），而空串一旦写进去，所有「跟随默认」的用途就落在 mock 上。
+            // 真实的坑（ 2026-12 部署后手动验 API 时踩到）：只发 `{model_sync_ignored: []}`
+            // （“全部恢复”按钮就是这种只改一项的补丁），而旧实现把 `active` 读成了空串并写入，
+            // 于是模型全部回来但默认模型变成空——用户在界面上只看到一个空掉的“默认”徽标。
+            if active.trim().is_empty() {
+                tracing::debug!("收到空的 llm_active，忽略（清默认模型不是一个合法意图）");
+            } else {
+                state.db.set_setting("llm_active", active)?;
+            }
         }
         // 标题模型绑定：**原样写入**（含空串 = 清除绑定、跟随默认）。
         //
@@ -625,6 +719,16 @@ pub(in crate::routes) async fn put_settings(
             state
                 .db
                 .set_setting(crate::settings::POLISH_MODEL_KEY, polish_model.trim())?;
+        }
+        // 模型周期同步间隔：钳制后写库，常驻任务下一轮就读到（无需重启）。
+        if let Some(secs) = req.model_sync_interval_secs {
+            let effective = crate::settings::discovery::save_sync_interval(&state.db, secs)?;
+            tracing::info!(secs = effective, "模型同步：间隔已更新（0 = 关闭）");
+        }
+        // 忽略清单的整份替换（目前唯一的合法调用是界面上的「全部恢复」）。
+        if let Some(list) = &req.model_sync_ignored {
+            crate::settings::discovery::save_ignored(&state.db, list)?;
+            tracing::info!(total = list.len(), "模型同步：忽略清单已被整份替换");
         }
         // 提问设置：钳制到合法范围后写库。钳制（而不是 400 拒绝）
         // 与其它设置的宽容口径一致：写错一个数字不该让整份设置存不进去。

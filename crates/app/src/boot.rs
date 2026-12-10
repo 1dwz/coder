@@ -204,8 +204,14 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
     // 自动发现没有资格往里塞条目（用户可能刻意只留两个模型，多塞 50 个就是灾难）。
     // 空列表则是「刚清库 / 首次安装」，此时任何模型都没有，填进去只有收益。
     //
-    // 失败不致命：网关没起来时启动照常，设置页可以手动再点一次「发现本地模型」。
+    // 失败不致命：网关没起来时启动照常，设置页可以手动再点一次「发现本机网关」。
     autoconfig_local_models(&state).await;
+
+    // 模型的**周期同步**：把网关新增的模型补进来、把上游读数刷新到基线。
+    //
+    // 与上面那个自举不同，它**不写用户没同意过的东西**：只同步「已经带自动来源条目」的
+    // 网关（即用户已经点过一次同步的），且跳过用户删过的条目；间隔可在设置页改（0 = 关）。
+    spawn_model_sync(state.clone());
 
     // 定时任务：到点检查（见 `spawn_schedule_runner` 的间隔理由）。
     spawn_schedule_runner(state.clone());
@@ -237,15 +243,15 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
 ///
 /// 失败一律只记日志：网关没起来、key 不对、上游超时都不该阻止服务启动——设置页有手动入口。
 async fn autoconfig_local_models(state: &SharedState) {
-    let existing = match state.db.get_setting("llm_models") {
-        Ok(v) => v.unwrap_or_default(),
+    let stored = match crate::settings::load_models_checked(&state.db) {
+        Ok(v) => v,
         Err(e) => {
             // 读失败不猜：把「读不到」当空列表会覆盖用户配置（本仓 2026-10-29 事故同形）。
             tracing::warn!("启动自举：读取 llm_models 失败，跳过本地模型发现: {e:#}");
             return;
         }
     };
-    if !existing.trim().is_empty() && existing.trim() != "[]" {
+    if !stored.is_empty() {
         tracing::debug!("启动自举：模型列表已有内容，跳过本地模型发现");
         return;
     }
@@ -254,7 +260,7 @@ async fn autoconfig_local_models(state: &SharedState) {
     let found = match crate::settings::discovery::discover(&state.http, base, key).await {
         Ok(d) => d,
         Err(e) => {
-            tracing::warn!("启动自举：发现本地模型失败（可在设置页手动重试）: {e:#}");
+            tracing::warn!("启动自举：发现本机模型失败（可在设置页手动重试）: {e:#}");
             return;
         }
     };
@@ -265,20 +271,146 @@ async fn autoconfig_local_models(state: &SharedState) {
         );
         return;
     }
-    let mut models: Vec<crate::settings::ModelCfg> = Vec::new();
-    let added = crate::settings::discovery::merge_into(&mut models, &found.models);
-    // 默认模型取第一条：它必须是**可用**的（`is_usable` 判 Base URL 非空，发现结果恒满足）。
-    let active = models.first().map(|m| m.name.clone()).unwrap_or_default();
-    match crate::settings::save_models(&state.db, &models, &active) {
-        Ok(()) => tracing::info!(
-            added,
-            skipped = found.skipped.len(),
-            active = %active,
-            endpoint = %found.endpoint,
-            "启动自举：已从本机网关写入模型列表"
-        ),
+    // 写回与按钮 / 周期同步**同一条实现**（`apply_discovery`）：它包含「读不出就停」
+    // 「跳过已忽略」「无改动不写」三条判据。此处列表刚从库里确认是空的，所以效果就是全量写入。
+    match crate::settings::discovery::apply_discovery(&state.db, &found.models) {
+        Ok(report) => {
+            // 空库自举要顺手定一个默认模型：否则「有 43 个模型但所有用途都没绑定」，
+            // 界面上的默认徽标是空的，用户还得先去另一个分区选一下。
+            // 只在 `llm_active` **确实是空**时写：不能把用户在启动瞬间刚设好的值覆盖。
+            let active = crate::settings::default_model_name_checked(&state.db);
+            if let (Ok(a), Some(first)) = (active, found.models.first()) {
+                if a.trim().is_empty() {
+                    if let Err(e) = state.db.set_setting("llm_active", &first.name) {
+                        tracing::warn!("启动自举：写默认模型失败: {e:#}");
+                    }
+                }
+            }
+            tracing::info!(
+                added = report.added,
+                skipped = found.skipped.len(),
+                endpoint = %found.endpoint,
+                "启动自举：已从本机网关写入模型列表"
+            );
+        }
         Err(e) => tracing::error!("启动自举：保存模型列表失败: {e:#}"),
     }
+}
+
+/// 启动**模型的周期同步**。
+///
+/// # 它做什么
+///
+/// 每 `MODEL_SYNC_TICK_SECS` 醒一次，若距上次同步已超过用户设的间隔（缺省 30 分钟）：
+/// 对每个「已经有自动发现条目的网关」重新发一次 `/models`，把新模型补进列表、
+/// 把上游读数刷到每条的基线。**一个已经生效的字段都不改**（只补不覆盖）。
+///
+/// # 三个边界
+///
+/// - **只同步已同意的网关**：目标端点从「带 `source=local_gateway` 的条目」里取。
+///   用户从未点过同步的网关不碰——自动发现没有资格往空配置里塞 43 条。
+/// - **用户删过的不再回来**：忽略清单由 `PUT /api/settings` 看差集自己维护，这里只看它。
+/// - **失败不拦下一轮**：网关没起来时本轮记 `Err`（进 `failed_rounds` / `last_failure`，
+///   **不进** `status`——外部程序连不上不是「重启本进程」能修的），且同样推迟到下一个间隔
+///   再试，不会每 60 秒去敲一次死网关。
+fn spawn_model_sync(state: SharedState) {
+    let handle = state
+        .residents
+        .register(RESIDENT_MODEL_SYNC, MODEL_SYNC_TICK_SECS);
+    let registry = state.residents.clone();
+    // 上次真正发过同步的 Unix 秒（0 = 还没发过，即启动后第一轮就会跑）。
+    //
+    // 用 `AtomicU64` 而不是闭包里的 `let mut`：闭包每轮返回的 future 若借走
+    // 闭包自身的可变借用，`FnMut() -> Fut` 就要求一个无法表达的生命周期。
+    let last_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    tokio::spawn(async move {
+        let st = state.clone();
+        resident::drive(registry, handle, move || {
+            let state = st.clone();
+            let last_at = last_at.clone();
+            async move { model_sync_round(&state, &last_at).await }
+        })
+        .await;
+    });
+}
+
+/// 同步循环的**单轮**执行体（panic 隔离边界恰好是「一轮」）。
+async fn model_sync_round(
+    state: &SharedState,
+    last_at: &std::sync::atomic::AtomicU64,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let interval = crate::settings::discovery::sync_interval_secs(&state.db);
+    if interval == 0 {
+        return Ok(()); // 用户在设置页关掉了
+    }
+    let now = crate::clock::unix_secs();
+    let last = last_at.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < interval {
+        return Ok(());
+    }
+    // 目标端点：从「已经带自动来源的条目」取 `(base_url, api_key)`。
+    // 不用 `load_models`（它把读失败降级成空表）：空表在这里会被读成「没有需要同步的网关」，
+    // 于是库读失败一轮就静默不干活。
+    let models = crate::settings::load_models_checked(&state.db)
+        .map_err(|e| format!("读取模型列表失败: {e:#}"))?;
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for m in models
+        .iter()
+        .filter(|m| m.source == crate::settings::discovery::SOURCE_LOCAL_GATEWAY)
+    {
+        let base = m.base_url.trim().to_string();
+        if base.is_empty() {
+            continue;
+        }
+        let pair = (base, m.api_key.clone());
+        if !targets.contains(&pair) {
+            targets.push(pair);
+        }
+        if targets.len() >= MAX_SYNC_ENDPOINTS {
+            break;
+        }
+    }
+    if targets.is_empty() {
+        // 还没有任何自动发现条目（用户从未点过同步）：无事可做，但**算成功**——
+        // 这不是失败，只是没有对象。
+        last_at.store(now, Ordering::Relaxed);
+        tracing::debug!("模型同步：没有带自动来源的网关，跳过本轮");
+        return Ok(());
+    }
+    // 先落时间戳再干活：网关彻底死掉时也必须推迟到下一个间隔，不能每 60 秒敲一次。
+    last_at.store(now, Ordering::Relaxed);
+    let mut added = 0usize;
+    let mut refreshed = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for (base, key) in &targets {
+        match crate::settings::discovery::discover(&state.http, base, key).await {
+            Ok(d) => match crate::settings::discovery::apply_discovery(&state.db, &d.models) {
+                Ok(r) => {
+                    added += r.added;
+                    refreshed += r.refreshed;
+                }
+                Err(e) => failed.push(format!("{base} 写库失败: {e:#}")),
+            },
+            Err(e) => failed.push(format!("{base}: {e:#}")),
+        }
+    }
+    if added > 0 || refreshed > 0 {
+        tracing::info!(
+            added,
+            refreshed,
+            endpoints = targets.len(),
+            "模型同步：本轮到点同步完成"
+        );
+    } else {
+        tracing::debug!(endpoints = targets.len(), "模型同步：上游读数无变化");
+    }
+    if !failed.is_empty() {
+        // 部分失败也算「本轮未完成」：`failed_rounds` 与 `last_failure` 是它唯一的可见处。
+        // 注意这**不进** `status`——网关是外部程序，重启本进程修不好它。
+        return Err(failed.join("；"));
+    }
+    Ok(())
 }
 
 /// 重启后的遗留状态恢复。
@@ -323,6 +455,24 @@ pub(crate) const RESIDENT_PLUGIN_WATCH: &str = "plugin_watch";
 pub(crate) const RESIDENT_LAN_SUPERVISOR: &str = "lan_supervisor";
 /// 定时任务的到点检查。名字进 `/api/health` 的 `residents[].name`（读数契约，只此一处）。
 pub(crate) const RESIDENT_SCHEDULE: &str = "schedule";
+/// 模型的周期同步（发现本机网关新模型 / 刷新上游基线）。
+pub(crate) const RESIDENT_MODEL_SYNC: &str = "model_sync";
+
+/// 模型同步循环的**打点**间隔（秒）。
+///
+/// 它**不是**同步间隔：真正的间隔是用户在设置页选的 `model_sync_interval_secs`
+/// （缺省 30 分钟）。循环每 60 秒醒来一次，看一眼「到点了吗」就回去睡。
+///
+/// 为何不直接把间隔注册成 ticker：那样改完设置必须重启才能生效，而设置页的
+/// 其它项都是当场生效的。60 秒的 ticker 每轮只读一个 settings 键，代价可忽略；
+/// 停摆判据也变成「这个循环还在转吗」（3 × 60s），与用户选的同步间隔无关——
+/// 否则把间隔设成 1 小时时，一次较慢的同步就会把 `stalled` 报成真。
+pub(crate) const MODEL_SYNC_TICK_SECS: u64 = 60;
+/// 单轮最多同步几个网关。
+///
+/// 上限的用途是给停摆判据一个可算的上界（`8 × FETCH_TIMEOUT_SECS` = 64s < 3 × tick）。
+/// 实际数量就是用户配置过的、带自动来源的网关数（正常 1 个）。
+const MAX_SYNC_ENDPOINTS: usize = 8;
 
 /// 启动**定时任务**的到点检查：每 `schedule::TICK_SECS`（20s）看一眼有没有该跑的任务。
 ///

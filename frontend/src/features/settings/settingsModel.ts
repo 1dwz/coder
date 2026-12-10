@@ -238,6 +238,87 @@ export function isLocalGatewayModel(m: LlmModel): boolean {
 }
 
 /**
+ * 模型周期同步的可选间隔（秒；`0` = 关闭）。
+ *
+ * 为何是固定档位而不是自由输入：同步间隔是**调度参数**，写错一个数字（5 → 5 秒）
+ * 会让循环每轮都在发 HTTP 请求。档位下限 300 与后端 `MIN_SYNC_INTERVAL_SECS`
+ * 同口径；后端还会再钳一次，两边钳同一个值是为了让界面显示的就是生效值。
+ */
+export const SYNC_INTERVAL_CHOICES: { secs: number; label: string }[] = [
+  { secs: 0, label: '关闭（只手动同步）' },
+  { secs: 300, label: '每 5 分钟' },
+  { secs: 1800, label: '每 30 分钟' },
+  { secs: 3600, label: '每 1 小时' },
+  { secs: 21600, label: '每 6 小时' },
+]
+
+/** 千位分隔（不依赖 `toLocaleString` 的本地化结果：测试与截图上要稳定）。 */
+export function fmtTokens(n: number): string {
+  return String(Math.trunc(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+/**
+ * 一处「本地值与上游读数不一致」。
+ *
+ * **纯读时投影**：不存库、不参与执行。`local` 是当前生效值（用户的决定），
+ * `upstream` 是上次同步记下的上游读数。
+ */
+export type ModelDrift = {
+  field: 'context_window' | 'max_tokens' | 'vision'
+  label: string
+  local: number | boolean
+  upstream: number | boolean
+}
+
+/**
+ * 这条模型有哪些字段与上游读数不一致（空数组 = 一致，或从未同步过）。
+ *
+ * 为什么要它：用户把 `deepseek-v4.1-flash` 的窗口从上游报的 1,000,000 改成 400,000
+ * 是一个**合法决定**（压开销），同步永远不覆盖它。但界面上从此看不出上游报多少，
+ * 上游真变了也看不见——于是「我明明设了 400k」与「上游偷偷升到 2M 了」两件事
+ * 都只能靠记忆。这个函数把两份读数摆在一起。
+ *
+ * 判据只比较**上游真的报过**的字段（`undefined` / `0` 视为未报，不算歧义）：
+ * `vision` 上游总报（`input_modalities`），`max_tokens` / `context_window` 在
+ * 「有数据」判据下恒 > 0，所以不会把「未报」误报成「不一致」。
+ */
+export function modelDrift(m: LlmModel): ModelDrift[] {
+  const up = m.synced
+  if (!up) return []
+  const out: ModelDrift[] = []
+  const ctx = Number(up.context_window ?? 0)
+  if (ctx > 0 && ctx !== Number(m.context_window ?? 0)) {
+    out.push({ field: 'context_window', label: '上下文窗口', local: Number(m.context_window ?? 0), upstream: ctx })
+  }
+  const max = Number(up.max_tokens ?? 0)
+  if (max > 0 && max !== Number(m.max_tokens ?? 0)) {
+    out.push({ field: 'max_tokens', label: '最大输出', local: Number(m.max_tokens ?? 0), upstream: max })
+  }
+  if (typeof up.vision === 'boolean' && up.vision !== Boolean(m.vision)) {
+    out.push({ field: 'vision', label: '视觉输入', local: Boolean(m.vision), upstream: up.vision })
+  }
+  return out
+}
+
+/**
+ * 把上游读数套到这条模型上（「按上游」按钮）。
+ *
+ * 只动 `modelDrift` 报的那几个字段，其余原样——尤其是 `api_key` / 思考参数 / 名字：
+ * 一个「恢复上游值」的动作没有资格顺手改用户的适配决定。
+ * `synced` 保留：它是「上游报过什么」的记录，不是待清空的草稿。
+ */
+export function applyUpstream(m: LlmModel): LlmModel {
+  const up = m.synced
+  if (!up) return m
+  return {
+    ...m,
+    context_window: Number(up.context_window ?? m.context_window ?? 0),
+    max_tokens: Number(up.max_tokens ?? m.max_tokens ?? 0),
+    vision: typeof up.vision === 'boolean' ? up.vision : Boolean(m.vision),
+  }
+}
+
+/**
  * 用途绑定下拉里的一项。**必须带端点**：显示名是用户可改的标签，不同端点上完全可能
  * 出现两个看起来一样的模型（同一个上游 id、相近的名字）；只写名字时用户只能靠记忆
  * 区分「这条是 3099 的还是 3002 的」——这正是 2026-12 操作者报「完全看不出来不同」。
@@ -334,7 +415,16 @@ export function upsertModel(all: LlmModel[], draft: LlmModel, selfName?: string)
   if (selfName === undefined) return [...all, row]
   const idx = all.findIndex((m) => m.name === selfName)
   if (idx < 0) return [...all, row]
-  return all.map((m, i) => (i === idx ? row : m))
+  /*
+   * 上游基线必须跟着**旧行**走，不能跟着表单草稿走。
+   *
+   * `synced` 不在表单里（它是服务端写的事实），而 `row` 是 `{...draft}`——草稿里没有这个字段，
+   * 直接替换就等于「改一下显示名，这条的上游读数就没了」。表单里加一个隐藏字段也解决不了：
+   * 那会让「它不是表单字段」这条界线消失，而下一个改表单的人会把它当成可编辑项渲染出来。
+   */
+  const prev = all[idx]!
+  const kept: LlmModel = { ...row, ...(row.synced === undefined && prev.synced !== undefined ? { synced: prev.synced } : {}) }
+  return all.map((m, i) => (i === idx ? kept : m))
 }
 
 /**

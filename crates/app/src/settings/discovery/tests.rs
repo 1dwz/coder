@@ -158,9 +158,9 @@ fn 合并只补不覆盖且按上游id判重() {
         ..ModelCfg::default()
     }];
     let d = parse_discovery(REAL_SHAPE.as_bytes(), "http://127.0.0.1:3099/v1", "root").unwrap();
-    let added = merge_into(&mut existing, &d.models);
+    let report = merge_into(&mut existing, &d.models, &[]);
     assert_eq!(
-        added, 0,
+        report.added, 0,
         "同一个 (base_url, model) 不得重复加入，即使展示名不同"
     );
     assert_eq!(existing.len(), 1);
@@ -173,13 +173,297 @@ fn 合并只补不覆盖且按上游id判重() {
         existing[0].source, "",
         "已被手填的同名条目不得被打上「自动发现」标记——来源是写入方的事实，不能猜"
     );
+    assert_eq!(
+        existing[0].synced.as_ref().map(|s| s.context_window),
+        Some(1_000_000),
+        "生效字段不覆盖，但**上游基线必须写进去**：否则界面永远回答不了「上游报多少」"
+    );
+    assert_eq!(report.refreshed, 1, "初次写入基线算一次刷新");
+
+    // 再跑一次同一个响应：基线没变，就不应该再计一次刷新（否则每轮日志都是白噪声）。
+    let report = merge_into(&mut existing, &d.models, &[]);
+    assert_eq!(report.refreshed, 0, "基线未变时不得重复计刷新");
 
     // 换一个没见过的模型 → 必须加进去，且带来源标记。
     let mut fresh = Vec::new();
-    let added = merge_into(&mut fresh, &d.models);
-    assert_eq!(added, 1);
+    let report = merge_into(&mut fresh, &d.models, &[]);
+    assert_eq!(report.added, 1);
     assert_eq!(fresh[0].model, "deepseek-v4.1-flash");
     assert_eq!(fresh[0].source, SOURCE_LOCAL_GATEWAY);
+}
+
+/// 上游读数变了（网关把窗口从 1M 提到 2M）：只刷基线，**仍不动用户的 400k**。
+///
+/// 守的失败模式：把「刷新上游读数」实现成「把上游值写进生效字段」——那会在用户毫不知情的
+/// 情况下改掉他被得死死的压缩阈值（本仓的上下文压缩就是按 `context_window` 算的）。
+#[test]
+fn 上游读数变了只刷基线不动生效值() {
+    let body1 = r#"{"data":[{"id":"m","name":"M","context_length":1000000,
+        "top_provider":{"max_completion_tokens":8000}}]}"#;
+    let body2 = r#"{"data":[{"id":"m","name":"M","context_length":2000000,
+        "top_provider":{"max_completion_tokens":8000}}]}"#;
+    let mut list = Vec::new();
+    merge_into(
+        &mut list,
+        &parse_discovery(body1.as_bytes(), "http://gw/v1", "k")
+            .unwrap()
+            .models,
+        &[],
+    );
+    // 用户把它改成 400k
+    list[0].context_window = 400_000;
+    let report = merge_into(
+        &mut list,
+        &parse_discovery(body2.as_bytes(), "http://gw/v1", "k")
+            .unwrap()
+            .models,
+        &[],
+    );
+    assert_eq!(report.added, 0);
+    assert_eq!(report.refreshed, 1, "上游读数变了，必须计一次刷新");
+    assert_eq!(list[0].context_window, 400_000, "生效值不得被覆盖");
+    assert_eq!(
+        list[0].synced.as_ref().unwrap().context_window,
+        2_000_000,
+        "基线必须跟上上游"
+    );
+}
+
+/// 删过的条目不得被同步回来（忽略清单）。
+///
+/// 守的失败模式（加周期同步时必然发生）：用户在设置页删了 30 条不用的模型，
+/// 下一轮同步全加回来——每 30 分钟一次，而用户的删除动作在界面上看不出任何效果。
+#[test]
+fn 忽略清单拦住已被删除的条目() {
+    let d = parse_discovery(REAL_SHAPE.as_bytes(), "http://127.0.0.1:3099/v1", "root").unwrap();
+    let ignored = vec![ModelRef::new(
+        "http://127.0.0.1:3099/v1",
+        "deepseek-v4.1-flash",
+    )];
+    let mut list = Vec::new();
+    let report = merge_into(&mut list, &d.models, &ignored);
+    assert_eq!(report.added, 0, "忽略清单里的条目不得被加回来");
+    assert_eq!(report.ignored, 1, "要如实报出「因忽略而跳过 1 条」");
+    assert!(list.is_empty());
+
+    // 地址写成尾斜杠 / 大小写不同也必须命中（归一化与判重同口径）。
+    let ignored = vec![ModelRef::new(
+        "HTTP://127.0.0.1:3099/v1/",
+        "DeepSeek-V4.1-Flash",
+    )];
+    let mut list = Vec::new();
+    assert_eq!(merge_into(&mut list, &d.models, &ignored).added, 0);
+}
+
+/// 删除 → 落忽略项；加回 → 清忽略项。两者都由**服务端看差集**得出，不由前端上报。
+///
+/// 反向对照：把 `tombstone_deleted` 里的 `ignored.contains` 改成永远回 false → 最后一条断言红。
+#[test]
+fn 差集推出忽略清单() {
+    let stored = vec![
+        ModelCfg {
+            name: "auto".into(),
+            base_url: "http://gw/v1".into(),
+            model: "m1".into(),
+            source: SOURCE_LOCAL_GATEWAY.into(),
+            ..ModelCfg::default()
+        },
+        ModelCfg {
+            name: "auto2".into(),
+            base_url: "http://gw/v1".into(),
+            model: "m2".into(),
+            source: SOURCE_LOCAL_GATEWAY.into(),
+            ..ModelCfg::default()
+        },
+        ModelCfg {
+            name: "manual".into(),
+            base_url: "http://gw/v1".into(),
+            model: "m3".into(),
+            ..ModelCfg::default()
+        },
+    ];
+    // 用户删了 m1 与 m3（m3 是手工条目）
+    let incoming = vec![stored[1].clone()];
+    let mut ignored: Vec<ModelRef> = Vec::new();
+    let added = tombstone_deleted(&mut ignored, &stored, &incoming);
+    assert_eq!(added, 1, "只记自动发现条目的删除");
+    assert_eq!(ignored[0].model, "m1");
+    assert!(
+        ignored.iter().all(|r| r.model != "m3"),
+        "手工条目的删除不记账：下次同步本来也不会把它加回来"
+    );
+
+    // 同一份差集再跑一次不得重复记账
+    assert_eq!(tombstone_deleted(&mut ignored, &stored, &incoming), 0);
+
+    // 用户把 m1 手工加回来 → 它的忽略项必须被清掉（否则「加回来了却不更新」无解）
+    let back = vec![stored[0].clone(), stored[1].clone()];
+    assert_eq!(reconcile_ignored(&mut ignored, &back), 1);
+    assert!(ignored.is_empty());
+}
+
+/// 改显示名不是删除：同一 `(base_url, model)` 换了名字，不得被记进忽略清单。
+///
+/// 守的失败模式：用户在设置页把某条自动发现条目改了名字（不改 Model ID）→ 整份提交里
+/// 旧行「消失」、新行「出现」，前端不带 `model_sync_removed` → 差集把这一对当成
+/// 「删了旧的、加了新的」→ 忽略清单里记下这个 model id → 之后网关**真实**再出现这个 id
+/// （用户在编辑弹窗里改了一下 Model ID 又改回来、手工重加）时会被无声跳过，
+/// 而用户唯一的动作只是改了个名。
+///
+/// 反向对照：把 `renamed` 判断改成恒 false（退回纯差集），本用例第一条断言会红。
+#[test]
+fn 改名不当成删除记账() {
+    let auto = |name: &str, model: &str| ModelCfg {
+        name: name.into(),
+        base_url: "http://gw/v1".into(),
+        model: model.into(),
+        source: SOURCE_LOCAL_GATEWAY.into(),
+        ..ModelCfg::default()
+    };
+    let stored = vec![auto("auto", "m1"), auto("auto2", "m2")];
+
+    // ① 纯改名（m1 从 "auto" 改成 "我的主力"）：不记账
+    let mut renamed = stored.clone();
+    renamed[0].name = "我的主力".into();
+    let mut ignored: Vec<ModelRef> = Vec::new();
+    assert_eq!(
+        tombstone_deleted(&mut ignored, &stored, &renamed),
+        0,
+        "同一 id 换了显示名不是删除"
+    );
+    assert!(ignored.is_empty());
+
+    // ② 改名 + 真删（m2 根本不在新列表里）：只记 m2
+    let only_renamed = vec![renamed[0].clone()];
+    assert_eq!(tombstone_deleted(&mut ignored, &stored, &only_renamed), 1);
+    assert_eq!(ignored.len(), 1);
+    assert_eq!(ignored[0].model, "m2", "真删的那条照常记账");
+}
+
+/// 保存模型时把库里的上游基线搬到提交上来的条目上（前端不感知这个字段）。
+///
+/// 守的失败模式：用户只改一下上下文窗口 → 整份提交里没有 `synced` → 该条基线被静默抹掉。
+#[test]
+fn 保存时搬回上游基线() {
+    let stored = vec![ModelCfg {
+        name: "m".into(),
+        base_url: "http://gw/v1".into(),
+        model: "m1".into(),
+        context_window: 400_000,
+        synced: Some(SyncedMeta {
+            name: "M1".into(),
+            context_window: 1_000_000,
+            max_tokens: 8000,
+            vision: true,
+        }),
+        ..ModelCfg::default()
+    }];
+    // 前端整份提交：字段齐全，但没有 synced（它不在表单里）
+    let mut incoming = vec![ModelCfg {
+        name: "m".into(),
+        base_url: "http://gw/v1".into(),
+        model: "m1".into(),
+        context_window: 300_000,
+        ..ModelCfg::default()
+    }];
+    assert_eq!(carry_baseline(&mut incoming, &stored), 1);
+    assert_eq!(
+        incoming[0].synced.as_ref().map(|s| s.context_window),
+        Some(1_000_000)
+    );
+    assert_eq!(incoming[0].context_window, 300_000, "搬基线不得改生效值");
+
+    // 换了上游 id 就是另一个可调用目标：不搬（旧基线不能冒充新目标的上游读数）。
+    let mut other = vec![ModelCfg {
+        name: "m".into(),
+        base_url: "http://gw/v1".into(),
+        model: "m2".into(),
+        ..ModelCfg::default()
+    }];
+    assert_eq!(carry_baseline(&mut other, &stored), 0);
+    assert!(other[0].synced.is_none());
+}
+
+/// 上下文窗口的第三条来源 `manifold.max_context` / `max_output`。
+///
+/// 守的失败模式（本机网关实测）：只认 `context_length` 与 `top_provider.*` 时，
+/// 一个只在 `manifold` 段里报读数的网关会被当成「全是占位行」→ 发现结果 0 条。
+#[test]
+fn 上下文与输出支持_manifold_回退() {
+    let body = r#"{"data":[{"id":"m","name":"M",
+        "manifold":{"configured":true,"max_context":131072,"max_output":8192}}]}"#;
+    let d = parse_discovery(body.as_bytes(), "http://gw/v1", "").unwrap();
+    assert_eq!(d.usable, 1, "只在 manifold 段报读数也必须算「有元数据」");
+    assert_eq!(d.models[0].context_window, 131_072);
+    assert_eq!(d.models[0].max_tokens, 8_192);
+}
+
+/// 端到端：`apply_discovery` 把「只补不覆盖 + 基线 + 忽略清单 + 无改动不写」四件事一起做对。
+///
+/// 反向对照（三条，已各自手算）：
+/// - 把 `merge_into` 里的 `ignored_keys.contains` 删掉 → 第二条断言红（被删的又回来了）；
+/// - 把 `apply_discovery` 的 `report.changed()` 去掉 → 第三次调用的“无改动”断言仍绿，
+///   但它守的是另一件事（不空写），所以本用例改成断言「基线没被覆盖」；
+/// - 把 `e.synced = m.synced.clone()` 换成同时写 `context_window` → 第一条断言红。
+#[test]
+fn 应用发现结果时保留手改值并记住基线() {
+    let (db, dir) = crate::test_support::db("discovery-apply");
+    let d = parse_discovery(REAL_SHAPE.as_bytes(), "http://127.0.0.1:3099/v1", "root").unwrap();
+    assert_eq!(apply_discovery(&db, &d.models).unwrap().added, 1);
+    let mut models = crate::settings::load_models(&db);
+    assert_eq!(models.len(), 1);
+    // 用户把窗口从 1M 改成 400k 并保存
+    models[0].context_window = 400_000;
+    crate::settings::save_models(&db, &models, "").unwrap();
+    // 再同步一次：生效值不动，基线仍然是上游的 1M
+    let report = apply_discovery(&db, &d.models).unwrap();
+    assert_eq!(report.added, 0);
+    let models = crate::settings::load_models(&db);
+    assert_eq!(models[0].context_window, 400_000, "手改值不得被覆盖");
+    assert_eq!(
+        models[0].synced.as_ref().map(|s| s.context_window),
+        Some(1_000_000),
+        "基线必须是上游的读数"
+    );
+    // 用户删掉它 → 落忽略项 → 再同步不得回来
+    crate::settings::save_models(&db, &[], "").unwrap();
+    let mut ignored = load_ignored(&db).unwrap();
+    assert_eq!(
+        tombstone_deleted(&mut ignored, &[models[0].clone()], &[]),
+        1
+    );
+    save_ignored(&db, &ignored).unwrap();
+    let report = apply_discovery(&db, &d.models).unwrap();
+    assert_eq!(report.added, 0, "删过的条目不得被同步回来");
+    assert_eq!(report.ignored, 1);
+    assert!(crate::settings::load_models(&db).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 同步间隔：`0` = 关闭，其余钳到 `MIN..=MAX`，非数字回落缺省（且不得静默）。
+#[test]
+fn 同步间隔的钳制与缺省() {
+    let (db, dir) = crate::test_support::db("discovery-interval");
+    assert_eq!(
+        sync_interval_secs(&db),
+        DEFAULT_SYNC_INTERVAL_SECS,
+        "未设置时取缺省"
+    );
+    assert_eq!(save_sync_interval(&db, 0).unwrap(), 0);
+    assert_eq!(sync_interval_secs(&db), 0, "0 = 关闭");
+    assert_eq!(save_sync_interval(&db, 5).unwrap(), MIN_SYNC_INTERVAL_SECS);
+    assert_eq!(sync_interval_secs(&db), MIN_SYNC_INTERVAL_SECS);
+    assert_eq!(
+        save_sync_interval(&db, u64::MAX).unwrap(),
+        MAX_SYNC_INTERVAL_SECS
+    );
+    db.set_setting(SYNC_INTERVAL_KEY, "abc").unwrap();
+    assert_eq!(
+        sync_interval_secs(&db),
+        DEFAULT_SYNC_INTERVAL_SECS,
+        "非法值回落缺省（而不是 0 静默关闭）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 同名模型来自**不同网关**时不判重：它们的上下文与计费不同，是两个可独立选择的条目。
@@ -195,7 +479,7 @@ fn 同名模型跨网关不判重() {
         "top_provider":{"max_completion_tokens":131072}}]}"#;
     let d = parse_discovery(body.as_bytes(), "http://127.0.0.1:3099/v1", "root").unwrap();
     assert_eq!(
-        merge_into(&mut existing, &d.models),
+        merge_into(&mut existing, &d.models, &[]).added,
         1,
         "不同 base_url 下的同名模型必须各自保留"
     );

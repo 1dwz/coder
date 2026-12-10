@@ -557,7 +557,7 @@ export type Health = {
     retry_after_secs: number
   }
   /**
-   * 常驻后台任务的存活读数（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听）。
+   * 常驻后台任务的存活读数（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听 / 模型周期同步）。
    *
    * 为什么前端必须读它：后端已经把它算进 `degraded_because`（`resident_stalled`），
    * 但只给一个判据码回答不了「**哪个**任务停摆了、panic 了几次」。缺这一段时，
@@ -646,6 +646,26 @@ export type ToolsResponse = {
 
 // ---- 设置（GET /api/settings，字段见 routes/settings.rs） ----
 
+/**
+ * 上游读数快照（`ModelCfg::synced`，`settings/discovery::SyncedMeta` 的投影）。
+ *
+ * 字段只包含上游 `/models` 真的会给、且会变的那几个；思考相关参数不在里面
+ * （那是用户对本网关的适配决定，上游从不给出可信答案）。
+ */
+export type ModelSyncedMeta = {
+  /** 上游给的展示名（本地名可被改，两者独立）。 */
+  name?: string
+  context_window?: number
+  max_tokens?: number
+  vision?: boolean
+}
+
+/** 一条「某个端点上的某个上游模型」的引用（忽略清单元素）。 */
+export type ModelRef = {
+  base_url: string
+  model: string
+}
+
 export type LlmModel = {
   name: string
   base_url: string
@@ -671,6 +691,16 @@ export type LlmModel = {
    * 与 `/goal` 的轮次上限无关（Qoder 的 turn budget 取 run 级上限，Coder 没有）。
    */
   turn_budget_limits?: number[]
+  /**
+   * 上游上一次报告的读数快照（服务端写的事实，**不在表单里**）。
+   *
+   * 它不参与任何执行路径：生效的永远是上面那几个字段（用户手填的值）。
+   * 两者放在一起只为一件事——把「上游报 1,000,000 / 你填 400,000」摆到界面上，
+   * 并在上游变了的时候给你一个「按上游」的按钮。
+   *
+   * 缺席 = 这条从未被同步过（手工添加）。
+   */
+  synced?: ModelSyncedMeta
 }
 
 export type ModelPurpose = {
@@ -711,6 +741,20 @@ export type Settings = {
   llm_polish_model?: string
   model_purposes: ModelPurpose[]
   model_references: Record<string, string[]>
+  /**
+   * 模型周期同步间隔（秒；`0` = 关闭）。
+   *
+   * 后端已钳到 `0 | 300..=86400`，这里拿到的就是**生效值**——不在前端再钳一次：
+   * 两份判据必然漂移（「界面显示 5 秒、实际跑 5 分钟」就是这么来的）。
+   */
+  model_sync_interval_secs: number
+  /**
+   * 用户在设置页删掉、不再同步回来的模型引用。
+   *
+   * 写入方是**服务端**（`PUT /api/settings` 推导出来自己落库）；前端只用它回答
+   * 「已忽略 N 个」并提供「全部恢复」。清单的增删不由前端上报（见 `model_sync_removed`）。
+   */
+  model_sync_ignored: ModelRef[]
   thinking: {
     levels: string[]
     formats: string[]
@@ -727,9 +771,27 @@ export type Settings = {
   goal_max_token_budget?: number
   /** 新建目标的默认轮次上限（Qoder `chatSession.goalMaxTurns`；取值 `5/10/15/20/50/100/-1`，`-1` = 不限）。 */
   goal_max_turns?: number
+  /**
+   * 本次**被用户删掉**的条目（**只写字段**：`GET /api/settings` **不返回它**）。
+   *
+   * 为什么需要它（与 `model_sync_ignored` 的分工）：`llm_models` 的差集分不清
+   * 「删了这条」与「改了这条的名字」——两者在新列表里一模一样，而后果完全不同：
+   * 前者要记忽略（否则下一轮同步把它加回来），后者绝不能记（否则改完名，旧 id 的条目
+   * 永远同步不回来）。**这个终态是怎么来的**只有做动作的那一侧知道，所以删除行时前端说一句。
+   *
+   * 不传时后端退回差集推断（兼容旧前端与直连 API）。
+   */
+  model_sync_removed?: ModelRef[]
 }
 
-/** PUT /api/settings 只接受这些字段（其余字段会被 422 拒收，见 `SettingsPut` 的 `deny_unknown_fields`）。 */
+/** PUT /api/settings 只接受这些字段（其余字段会被 422 拒收，见 `SettingsPut` 的 `deny_unknown_fields`）。
+ *
+ * `model_sync_removed` 是**只写字段**（`GET` 不返回它）——它是一条命令（「这次删的是这几条」）
+ * 而不是一条读数；它必须出现在 `Settings` 上只是因为 `Pick` 只接受 `keyof Settings`。
+ * 不写进字段列表的**行间注释**：`frontend/gates/settingsContract.test.mjs` 的解析器
+ * （乐观的 `[^>]+` + 逐行取字段）读不到带注释行里那个 `| '…'`，于是它会把
+ * 「后端能写、前端发不出」报成真实缺陷——而实现其实是对的。契约清单只许一处，注释搬到头部。
+ */
 export type SettingsPatch = Partial<
   Pick<
     Settings,
@@ -743,6 +805,9 @@ export type SettingsPatch = Partial<
     | 'goal_enabled'
     | 'goal_max_token_budget'
     | 'goal_max_turns'
+    | 'model_sync_interval_secs'
+    | 'model_sync_removed'
+    | 'model_sync_ignored'
   >
 >
 
@@ -761,6 +826,10 @@ export type LocalDiscoveryResponse = {
   usable: number
   /** 本次实际新增的条数（已存在的按 `(base_url, model)` 判重跳过）。 */
   added: number
+  /** 已有条目的**上游基线被刷新**的条数（上游读数变了；生效字段一个没动）。 */
+  refreshed?: number
+  /** 因在「已忽略」清单里而被跳过的条数（用户删过它）。 */
+  ignored?: number
   skipped: { id: string; reason: string }[]
   /** 发现到的模型配置（已含 base_url / api_key）。 */
   models: LlmModel[]

@@ -27,9 +27,8 @@
 //! 2. **失效必须可见**：每个 problem 都会随 [`Resolution::problems`] 带到 `GET /api/settings`，
 //!    界面得以显示「这条绑定没生效」。静默回落正是「我明明配了却没生效」的成因。
 
-use serde::{Deserialize, Serialize};
-
 use crate::db::Db;
+use serde::{Deserialize, Serialize};
 
 /// 本地网关模型自动发现（`GET {base}/models` → 有数据的条目并进模型列表）。
 pub mod discovery;
@@ -98,6 +97,34 @@ pub struct ModelCfg {
     /// 自动采集的。来源是写入方（发现流程）知道、读取方无法推断的事实，因此落库。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+    /// 上游**上一次**报告的能力元数据快照（`GET {base}/models` 的读数）。
+    ///
+    /// 它不是第二个事实来源，而是「上游是这么说的，用户是这么填的」这两份读数的**对照**：
+    /// 落库的是**上游基线**，生效的仍是上面那几个字段（用户手填的值永远不会被覆盖）。
+    ///
+    /// 为什么需要它（2026-12 操作者实例）：`deepseek-v4.1-flash` 的上游窗口是 1,000,000，
+    /// 用户故意改成 400,000 来压住开销。**只补不覆盖**保住了这个决定，但界面从此再也
+    /// 回答不了「上游现在报多少」——上游若把窗口提到 2M，用户看不到；想把 400k 改回
+    /// 上游值，也只能靠记忆手打。有这份基线，界面上就能并排显示两个值并一键「按上游」。
+    ///
+    /// 空缺（`None`）= 这条从未被同步过（手工条目，或同步发生在引入本字段之前）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced: Option<crate::settings::discovery::SyncedMeta>,
+}
+
+/// 进程内**唯一**的 `llm_models` 读—改—写锁。
+///
+/// 为什么必须有：`llm_models` 是**单键整份覆盖**。发现/周期同步这条路的「读库」与「写库」
+/// 之间夹着一次**网络请求**（最长 `discovery::FETCH_TIMEOUT_SECS` = 8 秒），而用户此刻
+/// 完全可能在设置页保存一次模型改动 —— 于是同步会把用户的整份改动写回旧值，
+/// 而两边都返回成功、界面上看不出任何异常（2026-12 加周期同步时发现的真实窗口）。
+///
+/// 用法固定：**网络请求在锁外，读—改—写三件在锁内**，且锁内不得 `await`（`std` 锁）。
+pub fn models_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // 中毒也要继续：这把锁保护的是「一次读改写不要交错」，前一个持锁者 panic 之后
+    // 数据仍然是自洽的（要么写完了、要么没写），`unwrap()` 会让此后每次保存都 panic。
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl ModelCfg {
@@ -253,24 +280,38 @@ fn get(db: &Db, key: &str) -> String {
 }
 
 /// 读取全部模型配置（已归一化）。
+///
+/// 读不到就当空模型库：这是**只读投影**（解析链、`GET /api/settings` 的读侧）的用法。
+/// 要在此基础上「读—改—写回整份」的路径一律用 [`load_models_checked`]——
+/// 空表写回去等于把用户全部模型配置清空。
 pub fn load_models(db: &Db) -> Vec<ModelCfg> {
-    let raw = get(db, "llm_models");
-    if raw.trim().is_empty() {
-        return Vec::new();
-    }
-    match serde_json::from_str::<Vec<ModelCfg>>(&raw) {
-        Ok(mut models) => {
-            for model in &mut models {
-                model.normalize();
-            }
-            models
-        }
+    match load_models_checked(db) {
+        Ok(models) => models,
         Err(e) => {
             // 解析失败不能静默变成“没有模型”：那会让所有用途同时失效且无从归因。
-            tracing::warn!(error = %e, "llm_models 解析失败，按空模型库处理");
+            tracing::warn!("读取 llm_models 失败，按空模型库处理: {e:#}");
             Vec::new()
         }
     }
+}
+
+/// 读取全部模型配置，**读不出就报错**（供读—改—写回路径使用）。
+///
+/// 与 [`load_models`] 的唯一差别是失败口径：那里降级成空表（界面能显示成「没配模型」），
+/// 这里上抛，因为调用方会把结果**整份写回**——把一次瞬时读失败或一个坏 JSON 当成空表写回去，
+/// 用户的全部模型配置就没了，而且屏幕上一个错字都不会出现。
+pub fn load_models_checked(db: &Db) -> anyhow::Result<Vec<ModelCfg>> {
+    let raw = db.get_setting("llm_models")?.unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut models: Vec<ModelCfg> = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!(e))
+        .map_err(|e| e.context("库里 llm_models 不是合法 JSON，拒绝覆盖写入"))?;
+    for model in &mut models {
+        model.normalize();
+    }
+    Ok(models)
 }
 
 /// 默认模型名（`llm_active`）。

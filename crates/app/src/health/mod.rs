@@ -319,7 +319,7 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         "residents": {
             // 常驻后台任务的存活读数。
             //
-            // 为何必须有：这四个循环（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听）
+            // 为何必须有：这五个循环（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听 / 模型周期同步）
             // 原先都是裸 `tokio::spawn(loop { … })`，一次 panic 就永久停摆，而 `/api/health`
             // 仍报 ok、`uptime_secs` 照样增长。「活着但不可用」是 7x24 标准里要求必须
             // 被健康端点反映的状态，而这是唯一能回答「后台还在干活吗」的读数。

@@ -284,20 +284,34 @@ Model ID / 地址过滤视图，不改变保存时的全量列表）。
 
 | 端点 | 说明 |
 | --- | --- |
-| `POST /api/models/discover-local` | 请求体 `{base_url?, api_key?}`，两者缺省即本机网关 `http://127.0.0.1:3099/v1` + 内置 key。返回 `{ok, endpoint, total, usable, added, skipped[], models[], active}` |
+| `POST /api/models/discover-local` | 请求体 `{base_url?, api_key?}`，两者缺省即本机网关 `http://127.0.0.1:3099/v1` + 内置 key。返回 `{ok, endpoint, total, usable, added, refreshed, ignored, skipped[], models[], active}` |
 
 四条行为约定：
 
-1. **只补不覆盖**：判重口径是 `(base_url, model)` 而不是展示名。已存在的条目**一个字段都不动**
-   ——用户可能手改过上下文、思考等级或 key，自动发现没有资格覆盖这些决定。
-2. **只收「有数据」的条目**：`id` 非空 + 上下文 > 0 + 最大输出 > 0 + 不是网关显式标记为
-   `configured: false` 的占位行。本机网关实测 77 条里只有 50 条满足——其余是占位行，
-   选中它们会在第一次请求时被上游 400（或悄悄不做历史裁剪）。`skipped[]` 逐条给出跳过原因。
-3. **key 不进前端**：请求由服务端发出（本机网关的 key 是后端常量）。浏览器直连会把凭据
+1. **已存在的条目「只补不覆盖」**：判重口径是 `(base_url, model)` 而不是展示名。
+   `context_window` / `max_tokens` / `vision` / `name` / `api_key` 是**用户的决定**，同步只刷新
+   上游读数基线（`synced`，见下一条），**一个生效字段都不改**——实测场景是把
+   `deepseek-v4.1-flash` 的窗口从上游报的 1,000,000 压到 400,000 来省钱。
+2. **上游读数基线（`text`→`ModelCfg.synced`）**：每条落库记录「上游上一次报的名字 / 上下文 /
+   最大输出 / 图片能力」。它不参与任何执行路径，只用于界面上的「上游报 1,000,000 / 你填 400,000」
+   对照与「按上游」按钮——上游把窗口提到 2M 时你能看见，想改回上游值也不用靠记忆手打。
+3. **删了就不再同步回来**：设置页删掉一条自动发现条目时，它的 `(base_url, model)` 进忽略清单
+   （`llm_models_ignored`），后续同步跳过它。清单的增删由**服务端**维护：前端删除行时显式传
+   `model_sync_removed`（差集分不清「删了这条」与「改了这条的名字」），把一条加回列表会自动解除
+   其忽略项。界面上的「全部恢复」（`model_sync_ignored: []`）是唯一一次整份替换。
+4. **只收「有数据」的条目**：`id` 非空 + 上下文 > 0 + 最大输出 > 0 + 不是网关显式标记为
+   `configured: false` 的占位行。上下文/输出三个位置依次看：`context_length`、
+   `top_provider.context_length`、`manifold.max_context`（输出对应 `max_completion_tokens` /
+   `top_provider.max_completion_tokens` / `manifold.max_output`）。本机网关实测 65 条里 43 条满足，
+   其余是占位行；`skipped[]` 逐条给出跳过原因。
+5. **key 不进前端**：请求由服务端发出（本机网关的 key 是后端常量）。浏览器直连会把凭据
    写进前端产物或 localStorage，且局域网访问时 `127.0.0.1` 指向手机自己。
-4. **来源落库**：新导入的条目写 `source=local_gateway`（界面「自动发现」）；已存在的手工条目
-   **不会**被打上这个标记。删除一条自动发现条目后，下次同步会重新加入——这正是
-   「自动发现 / 手动」需要区分的原因。
+
+**周期同步**：常驻任务 `model_sync` 每 60 秒醒一次，到点（间隔 `model_sync_interval_secs`，
+缺省 1800 秒，`0` = 关闭，钳到 `300..=86400`）对**已经有自动发现条目的网关**重新读一次 `/models`：
+新模型补进来、上游读数刷到基线，生效字段仍一个不动。用户从未点过同步的网关不会被碰，
+而「今天网关上线了什么新模型」不必再手动点按钮。失败只记 `failed_rounds` / `last_failure`
+（网关是外部程序，不给 `status` 加降级）。
 
 **升级回填**：来源标记是 2026-12 才落库的。启动时跑一次 `backfill_source_marker`：只把
 「无标记 + `base_url` 归一等于本机网关 + `api_key` 等于内置 key」的条目补成 `local_gateway`，
@@ -966,7 +980,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 | --- | --- |
 | `status` | `ok` / `degraded`。**它回答的是「这个进程还能不能对外服务、要不要重启它」**，不是「一切是否完美」。**`degraded` 时端点返回 503**，但响应体仍是完整读数 |
 | **`degraded_because`** | 触发 `degraded` 的**判据码**数组（正常时为空数组）：`db_probe_failed` / `integrity_check_failed` / `resident_stalled`。**只有「进程可用性」判据能进这里**——数据路径坏了、完整性校验没过、常驻维护循环停摆，三件的处方都是「重启 / 立刻查」。**外部能力缺失（MCP / 插件连不上）不属于这一族**：进程本身完全可用（HTTP / DB / SSE / 任务都在跑），重启既修不好外部程序、又会打断正在跑的任务。要看外部能力就读 `mcp` / `plugins` 分区的失败计数与失败清单。第一版把两族混在一起，于是本机一个 `lazy` MCP server 一次握手失败就让界面顶部一直挂着「后端降级」——它不会自愈、重启也白搭，唯一效果是让人忽略**所有**降级提示 |
-| **`residents.total` / `.omitted` / `.list`** | 常驻后台任务的**存活读数**（周期维护 / 定时任务到点检查 / MCP 热重载 / 插件热重载 / 局域网监听）。每项：`{name, interval_secs, age_secs, panics, last_panic?, failed_rounds, last_failure?, stalled, last_round_ms}`。存在的理由：这些循环停摆时 HTTP 仍正常响应、`uptime_secs` 照样增长，磁盘却不再被回收、配置改了也不再生效——「活着但不可用」只能靠这条读数看出来。`panics > 0` = 至少有一轮**崩了**（已被自愈接住，原因看 `last_panic`）；`failed_rounds > 0` = 至少有一轮**跑了但没干成**（端口被占用、这一轮库空间回收不完整……原因看 `last_failure`）。两者分开记：前者是本仓缺陷（重启可能就好），后者是外部条件（重启修不好）。`stalled` = 已连续三倍间隔没**跑完一轮**（阈值 `resident::STALL_TICK_MULTIPLE`）；心跳取「跑完」而非「开始执行」，但**panic 轮不推进心跳**（持续 panic 的循环必须显示停摆），**失败轮推进心跳**（否则一次端口占用就会让 health 永久 503 并让看门狗无限重启）。任一 `stalled` 即降级为 `resident_stalled`。`last_round_ms` 只由成功轮次刷新。`omitted` 是超上限时的省略数（可能不为 0 时必须报出来，读数面板上“少一行”最容易骗人）。设置 → 运行 的「常驻后台任务」块逐项展示它（间隔 / 距上次成功 / panic 次数 / `last_panic`，停摆项标红并计数，`omitted > 0` 时明说「另有 N 个未列出」）；旧版服务器没这个字段时界面显「后端未提供这个读数」并**不**报警，**不**显示成「共 0 个全部正常」 |
+| **`residents.total` / `.omitted` / `.list`** | 常驻后台任务的**存活读数**（周期维护 / 定时任务到点检查 / MCP 热重载 / 插件热重载 / 局域网监听 / 模型周期同步）。每项：`{name, interval_secs, age_secs, panics, last_panic?, failed_rounds, last_failure?, stalled, last_round_ms}`。存在的理由：这些循环停摆时 HTTP 仍正常响应、`uptime_secs` 照样增长，磁盘却不再被回收、配置改了也不再生效——「活着但不可用」只能靠这条读数看出来。`panics > 0` = 至少有一轮**崩了**（已被自愈接住，原因看 `last_panic`）；`failed_rounds > 0` = 至少有一轮**跑了但没干成**（端口被占用、这一轮库空间回收不完整……原因看 `last_failure`）。两者分开记：前者是本仓缺陷（重启可能就好），后者是外部条件（重启修不好）。`stalled` = 已连续三倍间隔没**跑完一轮**（阈值 `resident::STALL_TICK_MULTIPLE`）；心跳取「跑完」而非「开始执行」，但**panic 轮不推进心跳**（持续 panic 的循环必须显示停摆），**失败轮推进心跳**（否则一次端口占用就会让 health 永久 503 并让看门狗无限重启）。任一 `stalled` 即降级为 `resident_stalled`。`last_round_ms` 只由成功轮次刷新。`omitted` 是超上限时的省略数（可能不为 0 时必须报出来，读数面板上“少一行”最容易骗人）。设置 → 运行 的「常驻后台任务」块逐项展示它（间隔 / 距上次成功 / panic 次数 / `last_panic`，停摆项标红并计数，`omitted > 0` 时明说「另有 N 个未列出」）；旧版服务器没这个字段时界面显「后端未提供这个读数」并**不**报警，**不**显示成「共 0 个全部正常」 |
 | **`mcp.failed_detail` / `plugins.failed_detail`** | 失败条目的 `[{name, error}]`（MCP 侧多一个 `kind`：`permanent` = 改配置才有用 / `transient` = 再等等），按名称有序，最多 20 条、原因截到 200 字符（末尾带 `…`）。计数只回答「坏了几个」，**名字才回答得了「坏的是哪一个」**——没有它就得去翻启动日志，而这条读数的存在意义正是不必翻日志。**外部能力连不上不再让 `status` 变 `degraded`，这里与「运行」面板的 MCP / 插件行就是它在健康读数里的唯一出口**。设置页的「存储与运行状态」卡片把它拼进该行提示（`失败的是：xxx`）。旧版服务器没这个字段时界面退回笼统说法，**不**显示成「没有失败项」 |
 | `runs.active_entries` | 内存活跃订阅数（长期上涨即 entry 未释放） |
 | `runs.queued_total` | 全局待执行队列深度（队列堆积的唯一全局信号） |

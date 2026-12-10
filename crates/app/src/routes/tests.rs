@@ -2376,6 +2376,9 @@ async fn 改模型不得静默重置默认模型() {
         goal_max_turns: None,
         llm_title_model: None,
         llm_polish_model: None,
+        model_sync_interval_secs: None,
+        model_sync_ignored: None,
+        model_sync_removed: None,
     };
 
     // 初始：两个模型，默认第二个（刻意不是列表首项）
@@ -2449,7 +2452,141 @@ async fn 改模型不得静默重置默认模型() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// 提问超时（`ask_timeout_secs`）必须**能写也能读**，且两侧钳制同口径。
+/// 清空模型库 ≠「以后也别同步回来」。
+///
+/// 缺陷是 2026-12 在真机上实测踩到的（部署后手点 API）：清空 `llm_models` 后 49 条全被
+/// 差集记成「已忽略」，再同步 `added=0`——看上去像同步坏了，用户只能靠面板里那个
+/// 「全部恢复」才能自救，而那时他已经忘了自己是怎么把库清空的。
+///
+/// **顺带确认的边界**：清空后把模型补回来时，默认模型必须有值（`active` 计算已包含
+/// 「库里为空 → 回落首个」这条）；这里一并钉死，免得以后又把那条规则改掉。
+///
+/// 反向对照（已实测）：恢复 `tombstone_deleted` 的无条件调用 → 第二条断言红（left: 2, right: 0）。
+#[tokio::test]
+async fn 清空模型库不得把全部条目记成已忽略() {
+    let (state, dir) = crate::test_support::state("settings-clear-models");
+    let put_models = |models: Vec<crate::settings::ModelCfg>, active: Option<&str>| SettingsPut {
+        skills_dir: None,
+        llm_models: Some(models),
+        llm_active: active.map(str::to_string),
+        lan_enabled: None,
+        ask_timeout_secs: None,
+        goal_enabled: None,
+        goal_max_token_budget: None,
+        goal_max_turns: None,
+        llm_title_model: None,
+        llm_polish_model: None,
+        model_sync_interval_secs: None,
+        model_sync_ignored: None,
+        model_sync_removed: None,
+    };
+    // 两条自动发现条目（来源标记 = 差集会计账的那一类）
+    let mut auto_a = settings_model("A", "http://gw/v1");
+    auto_a.source = crate::settings::discovery::SOURCE_LOCAL_GATEWAY.into();
+    let mut auto_b = settings_model("B", "http://gw/v1");
+    auto_b.source = crate::settings::discovery::SOURCE_LOCAL_GATEWAY.into();
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put_models(vec![auto_a.clone(), auto_b.clone()], Some("A"))),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+
+    // ① 清空模型库：不得把这两条记成「已忽略」
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put_models(Vec::new(), None)),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(crate::settings::load_models(&state.db).len(), 0);
+    assert_eq!(
+        crate::settings::discovery::load_ignored(&state.db)
+            .unwrap()
+            .len(),
+        0,
+        "清空的语义是「不要这些模型」，不是「以后也别同步回来」"
+    );
+
+    // ② 把模型补回来 → 默认模型必须是列表里真实存在的名字（不能是空串）
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put_models(vec![auto_a.clone(), auto_b.clone()], None)),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(crate::settings::load_models(&state.db).len(), 2);
+    assert_eq!(
+        crate::settings::default_model_name(&state.db),
+        "A",
+        "默认模型是空串而列表非空时必须补一个，否则所有用途静默回落到 mock"
+    );
+
+    // ③ 只改一项（“全部恢复”按钮就是这么发的：只有 model_sync_ignored）——**不传 llm_active**
+    // 就不得把它写空。这是 `llm_models` 与 `llm_active` 分支之间那条边：只要路由把“没传”读成
+    // “传了空串”，只改一项的补丁就会把默认模型抹掉（本仓真实踩到过）。
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(SettingsPut {
+            skills_dir: None,
+            llm_models: None,
+            llm_active: None,
+            lan_enabled: None,
+            ask_timeout_secs: None,
+            goal_enabled: None,
+            goal_max_token_budget: None,
+            goal_max_turns: None,
+            llm_title_model: None,
+            llm_polish_model: None,
+            model_sync_interval_secs: None,
+            model_sync_ignored: Some(Vec::new()),
+            model_sync_removed: None,
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::settings::default_model_name(&state.db),
+        "A",
+        "只改一项的补丁不得把默认模型写空"
+    );
+
+    // ④ 改**显示名**（功能面板之外最常见的编辑）：不得把旧名字记成「已删除」。
+    // 前端改名只发 `llm_models`、不带 `model_sync_removed`，差集看到的是「旧行消失、新行出现」。
+    let mut renamed = auto_a.clone();
+    renamed.name = "A 改名后".into();
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put_models(vec![renamed.clone(), auto_b.clone()], None)),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::settings::discovery::load_ignored(&state.db)
+            .unwrap()
+            .len(),
+        0,
+        "改名不是删除：记了忽略，用户以后想再要这个 id 就会被同步无声跳过"
+    );
+
+    // ⑤ 真删（模型根本不在新列表里）照常记账
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put_models(vec![renamed], None)),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::settings::discovery::load_ignored(&state.db)
+            .unwrap()
+            .len(),
+        1,
+        "真删的条目必须被记住，否则周期同步会把它加回来"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 ///
 /// 为什么必须有这一条：设置项曾出现过「只在读侧存在」的形态——读侧一直在读它，
 /// 而 `SettingsPut` 里没有同名字段，于是 PUT 上去被 serde 静默丢掉
@@ -2472,6 +2609,9 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         goal_max_turns: None,
         llm_title_model: None,
         llm_polish_model: None,
+        model_sync_interval_secs: None,
+        model_sync_ignored: None,
+        model_sync_removed: None,
     };
     let body_of = |state: &crate::state::SharedState| get_settings(State(state.clone()));
 
@@ -2544,6 +2684,9 @@ async fn 标题模型可写可读且不影响默认模型() {
         goal_max_turns: None,
         llm_title_model: title.map(str::to_string),
         llm_polish_model: None,
+        model_sync_interval_secs: None,
+        model_sync_ignored: None,
+        model_sync_removed: None,
     };
 
     // 先写入两个模型，默认是 A
@@ -3464,6 +3607,9 @@ async fn 默认轮次预算只接受可选项() {
         goal_max_turns: n,
         llm_title_model: None,
         llm_polish_model: None,
+        model_sync_interval_secs: None,
+        model_sync_ignored: None,
+        model_sync_removed: None,
     };
     let res = put_settings(State(state.clone()), axum::Json(put(Some(10)))).await;
     assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);

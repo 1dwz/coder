@@ -69,6 +69,88 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// 上限留着防「某网关把整个 models.dev 镜像出来」。
 pub const MAX_MODELS: usize = 500;
 
+/// 「用户已忽略」清单的容量上限。
+///
+/// 为什么会超过几十条：周期同步会把网关新增的模型持续并进来，用户逐条删掉的量随时间线性
+/// 增长（本机网关一次就有 43 条有数据）。到上限后**保留旧条目、新条目不记**——
+/// 两者都会导致「删了又回来」，但保留旧的至少不会让已经被压下去的条目复活一片。
+pub const MAX_IGNORED: usize = 500;
+
+/// 「用户已删除、不要再同步回来」清单在 settings 里的键。
+///
+/// 它的作者是**服务端**：用户在设置页删掉一条自动发现条目时，`PUT /api/settings` 看到的是
+/// 「库里这份与提交上来那份的差集」，由服务端自己推出「这条被删了」并落库。
+/// 前端不（也不该）上报「我删了谁」——那是服务端查得到的事实。
+pub const IGNORED_KEY: &str = "llm_models_ignored";
+
+/// 上游**上一次报告**的能力元数据快照，落在 [`ModelCfg::synced`] 上。
+///
+/// 字段故意只有「上游真的会给、且会变」的那几个：名称、上下文窗口、最大输出、图片能力。
+/// `thinking_*` 不在里面——那些是用户对本网关的适配决定，上游 `/models` 从不给出可信答案。
+///
+/// **为什么不在里面放时间戳**：同步每轮都会读到一份基线，若把「读取时间」也落库，
+/// 那么即使上游一个字节没变，每轮也要重写一遍整份 `llm_models`（每 30 分钟一次的真实写盘）。
+/// 「这条为什么现在没有基线」用「它是手工条目」回答得起；「上次同步是什么时候」回答不了，
+/// 那属于常驻任务读数（`/api/health` 的 `residents[name=model_sync]`），不该抄进模型配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncedMeta {
+    /// 上游给的展示名（如 `DeepSeek V4.1 Flash`）。本地名 `ModelCfg::name` 可被改，两者独立。
+    #[serde(default)]
+    pub name: String,
+    /// 上游报告的上文窗口（> 0；没有这个值的条目根本进不来，见 [`is_usable_entry`]）。
+    #[serde(default)]
+    pub context_window: u64,
+    /// 上游报告的最大输出。
+    #[serde(default)]
+    pub max_tokens: u64,
+    /// 上游报告的图片输入能力。
+    #[serde(default)]
+    pub vision: bool,
+}
+
+/// 一条「哪个端点上的哪个上游模型」的引用（忽略清单的元素）。
+///
+/// 判重口径与 [`merge_into`] **完全一致**：`(base_url, model)`，不是展示名。
+/// 归一化（去首末空白、去尾斜杠、小写）在 [`ModelRef::key`] 里做，存库也存归一后的值——
+/// 手写 JSON、尾斜杠差异、大小写差异都不该让一个「已忽略」失救。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelRef {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// 归一化一个地址：去空白、去尾斜杠、转小写。**唯一实现**（判重与忽略清单共用）。
+fn norm_addr(s: &str) -> String {
+    s.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// 归一化一个上游 model id：只去空白、转小写（id 中间不会有斜杠语义）。
+fn norm_model(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+impl ModelRef {
+    /// 由一对连接信息构造归一化引用。
+    pub fn new(base_url: &str, model: &str) -> Self {
+        Self {
+            base_url: norm_addr(base_url),
+            model: norm_model(model),
+        }
+    }
+
+    /// 与 [`merge_into`] 同口径的身份键。
+    pub fn key(&self) -> (String, String) {
+        (norm_addr(&self.base_url), norm_model(&self.model))
+    }
+
+    /// 这条引用是否指向某个具体可调用目标（空地址或空 id 的引用永远不匹配任何东西）。
+    pub fn is_valid(&self) -> bool {
+        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+}
+
 /// 一次发现的结果（直接序列化给前端）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Discovery {
@@ -132,6 +214,13 @@ fn ju64(v: Option<&serde_json::Value>) -> u64 {
     v.and_then(|x| x.as_u64()).unwrap_or(0)
 }
 
+/// 取第一个 > 0 的值。上游会把同一个读数摆在好几个位置，且**先出现的那个未必是有的**
+/// （本机网关的 `context_length` 与 `manifold.max_context` 同时存在，但 `auto` / `fast`
+/// 这两个条目前者缺失、后者是 `0`——两者都拿不到就是真的没有，不是解析失配）。
+fn first_positive(vals: impl IntoIterator<Item = u64>) -> u64 {
+    vals.into_iter().find(|v| *v > 0).unwrap_or(0)
+}
+
 /// 解析一份 `/v1/models` 响应体，返回 [`Discovery`]。
 ///
 /// `base_url` / `api_key` 由调用方给：它们是要写进每个 `ModelCfg` 的**连接信息**，
@@ -150,29 +239,30 @@ pub fn parse_discovery(body: &[u8], base_url: &str, api_key: &str) -> anyhow::Re
     let mut skipped: Vec<Skipped> = Vec::new();
     for item in list {
         let id = jstr(item.get("id"));
-        // 上下文：优先 `context_length`，退回 `top_provider.context_length`。
-        let context = {
-            let direct = ju64(item.get("context_length"));
-            if direct > 0 {
-                direct
-            } else {
-                ju64(
-                    item.get("top_provider")
-                        .and_then(|t| t.get("context_length")),
-                )
-            }
-        };
-        let output = {
-            let direct = ju64(item.get("max_completion_tokens"));
-            if direct > 0 {
-                direct
-            } else {
-                ju64(
-                    item.get("top_provider")
-                        .and_then(|t| t.get("max_completion_tokens")),
-                )
-            }
-        };
+        // 上下文与输出：三个可能的位置依次看，**取第一个 > 0 的**。
+        //
+        // 三条来源都实测存在（本机网关 2026-12 的真实响应）：
+        //   `context_length`（顶层，OpenRouter 风格）、
+        //   `top_provider.context_length`（OpenRouter 的嵌套形态）、
+        //   `manifold.max_context`（本机网关自己的扩展段）。
+        // 第三个是这次补上的：漏了它就只能看得懂一半网关，而症状是「模型明明有元数据，
+        // 却被当成占位行跳过」——列表里少了一拔能用的，且用户无从知道为什么。
+        let context = first_positive([
+            ju64(item.get("context_length")),
+            ju64(
+                item.get("top_provider")
+                    .and_then(|t| t.get("context_length")),
+            ),
+            ju64(item.get("manifold").and_then(|m| m.get("max_context"))),
+        ]);
+        let output = first_positive([
+            ju64(item.get("max_completion_tokens")),
+            ju64(
+                item.get("top_provider")
+                    .and_then(|t| t.get("max_completion_tokens")),
+            ),
+            ju64(item.get("manifold").and_then(|m| m.get("max_output"))),
+        ]);
         // `configured` 只在 manifold 段里出现；缺段 = 未知（None）。
         let configured = item
             .get("manifold")
@@ -210,15 +300,27 @@ pub fn parse_discovery(body: &[u8], base_url: &str, api_key: &str) -> anyhow::Re
                 n
             }
         };
+        // 基线里的名字取**上游原文**（未回退到 id 也存原值）：
+        // 「上游没说名字」与「上游就叫这个 id」是两件事，前者在界面上该显示为空（未报）。
+        let name_for_baseline = jstr(item.get("name"));
         models.push(ModelCfg {
             name,
             base_url: base.clone(),
             api_key: api_key.to_string(),
-            model: id,
+            model: id.clone(),
             context_window: context,
             max_tokens: output,
             vision,
             source: SOURCE_LOCAL_GATEWAY.to_string(),
+            // 基线就是这次读到的上游读数本身。新条目与基线没必要留两份值，
+            // 但它必须存在：以后用户在设置页改了任何一个字段，界面才回答得起
+            // 「上游原本报的是多少」。
+            synced: Some(SyncedMeta {
+                name: name_for_baseline,
+                context_window: context,
+                max_tokens: output,
+                vision,
+            }),
             ..ModelCfg::default()
         });
         if models.len() >= MAX_MODELS {
@@ -316,7 +418,7 @@ impl<T> WithEndpoint<T> for Result<T, reqwest::Error> {
     }
 }
 
-/// 把发现结果并入现有模型列表：**只补不覆盖**。
+/// 把发现结果并入现有模型列表：**只补不覆盖**，同时刷新上游基线。
 ///
 /// # 判重口径：`(base_url, model)`，不是 `name`
 ///
@@ -328,27 +430,355 @@ impl<T> WithEndpoint<T> for Result<T, reqwest::Error> {
 /// 加上 `base_url` 是因为**同名模型可以来自不同网关**（本机 3099 与官方 API 都叫
 /// `glm-5.3`，但上下文与计费不同），跨网关不应互相判重。
 ///
-/// 已存在的条目一个字段都不碰——用户可能手改过上下文、思考等级或 key，
-/// 自动发现没有资格覆盖这些决定。
+/// # 已存在的条目：生效字段一个不动，只刷基线
 ///
-/// 返回实际新增的条数。`MAX_MODELS` 之外的部分不并入（防总量无界）。
-pub fn merge_into(existing: &mut Vec<ModelCfg>, discovered: &[ModelCfg]) -> usize {
-    let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
-    let mut added = 0;
+/// `context_window` / `max_tokens` / `vision` / `name` / `api_key` 是**用户的决定**：
+/// 用户完全可能把 `deepseek-v4.1-flash` 的窗口从上游报的 1M 改成 400k 来压住开销，
+/// 自动发现没有资格覆盖它。所以这里只写 [`ModelCfg::synced`]（上游读数快照）——
+/// 它不参与任何执行路径，只用来回答界面上的「上游报的是多少」。
+///
+/// # `ignored`：用户删过的条目不再回来
+///
+/// 忽略清单是服务端根据「库里的清单 ⇄ 用户提交上来的清单」的差集推出来的
+/// （[`tombstone_deleted`]），写入方不是前端。周期同步必须看它，否则「删了又回」会
+/// 每 30 分钟发生一次，而用户的删除动作在界面上看不出任何效果。
+pub fn merge_into(
+    existing: &mut Vec<ModelCfg>,
+    discovered: &[ModelCfg],
+    ignored: &[ModelRef],
+) -> MergeReport {
+    let ignored_keys: std::collections::HashSet<(String, String)> =
+        ignored.iter().map(|r| r.key()).collect();
+    let mut report = MergeReport::default();
     for m in discovered {
-        if existing.len() >= MAX_MODELS {
-            break;
+        let key = ModelRef::new(&m.base_url, &m.model).key();
+        if ignored_keys.contains(&key) {
+            report.ignored += 1;
+            continue;
         }
-        let dup = existing
-            .iter()
-            .any(|e| norm(&e.model) == norm(&m.model) && norm(&e.base_url) == norm(&m.base_url));
-        if dup {
+        if let Some(e) = existing
+            .iter_mut()
+            .find(|e| ModelRef::new(&e.base_url, &e.model).key() == key)
+        {
+            // 只刷基线；值真的变了才算一次刷新（否则每轮都是「刷新 43 条」的白噪声）。
+            if e.synced != m.synced {
+                e.synced = m.synced.clone();
+                report.refreshed += 1;
+            }
+            continue;
+        }
+        if existing.len() >= MAX_MODELS {
+            report.dropped += 1;
             continue;
         }
         existing.push(m.clone());
+        report.added += 1;
+    }
+    report
+}
+
+/// `merge_into` 的记账。三项分开而不是一个总数：
+/// 「新增了 3 条」与「上游读数变了 3 条」是两件完全不同的事，合并后界面与日志都只能猜。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergeReport {
+    /// 新增的条数。
+    pub added: usize,
+    /// 基线被**真正刷新**的条数（上游读数与上一份不同）。
+    pub refreshed: usize,
+    /// 命中忽略清单而跳过的条数（用户删过它）。
+    pub ignored: usize,
+    /// 因总量上限 `MAX_MODELS` 而没收下的条数。
+    pub dropped: usize,
+}
+
+impl MergeReport {
+    /// 这一轮有没有真的改动（决定要不要写库：无改动就不写，避免周期性空写）。
+    pub fn changed(&self) -> bool {
+        self.added > 0 || self.refreshed > 0
+    }
+}
+
+/// 读取忽略清单。
+///
+/// # 读失败 / 坏值为什么上抛而不当空表
+///
+/// 空表 + 紧接着的写回 = 把用户攒了几个月的忽略清单清空，于是下一次同步把他删掉的
+/// 几十条模型全部加回来（而他只是重启了一次/一次瞬时的读错）。这与 `llm_models`
+/// 自己的「读失败不得当空表」是同一条判据；调用方的处置是**本轮不同步**。
+pub fn load_ignored(db: &crate::db::Db) -> anyhow::Result<Vec<ModelRef>> {
+    let raw = db.get_setting(IGNORED_KEY)?.unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut list: Vec<ModelRef> = serde_json::from_str(&raw).with_context(|| {
+        format!("{IGNORED_KEY} 不是合法的模型引用数组，本轮不同步（未做任何改动）")
+    })?;
+    list.retain(|r| r.is_valid());
+    for r in &mut list {
+        *r = ModelRef::new(&r.base_url, &r.model);
+    }
+    list.truncate(MAX_IGNORED);
+    Ok(list)
+}
+
+/// 整份写入忽略清单（去重、归一化、封顶）。
+pub fn save_ignored(db: &crate::db::Db, list: &[ModelRef]) -> anyhow::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<ModelRef> = Vec::new();
+    for r in list.iter().filter(|r| r.is_valid()) {
+        let n = ModelRef::new(&r.base_url, &r.model);
+        if seen.insert(n.key()) {
+            out.push(n);
+        }
+        if out.len() >= MAX_IGNORED {
+            break;
+        }
+    }
+    db.set_setting(IGNORED_KEY, &serde_json::to_string(&out)?)?;
+    Ok(())
+}
+
+/// 把「库里这条自动发现条目已经不在用户提交的清单里」变成忽略项。
+///
+/// 只在**自动发现**的条目上生效（`source == SOURCE_LOCAL_GATEWAY`）：手工条目被删就是
+/// 不想要了，但下次同步本来也不会把它加回来（同步只收上游报告上来的），记一笔只会
+/// 让清单长满永不匹配的噪声。
+///
+/// # 改名不是删除
+///
+/// 前端改某条自动发现条目的**显示名**时（`PUT` 只发 `llm_models`、不带
+/// `model_sync_removed`），旧行在差集里与新行一模一样：`(base_url, model)` 没变、只是
+/// 名字不同。若按差集记忽略，上游**下一次真实出现这个 id** 时（网关下架又上架、周期同步
+/// 轮换清单、或用户在别处看到它想手工加回来）就会被无限期跳过；而用户这边已经没有任何
+/// 可见的「删除」动作——他只改了个名字。
+///
+/// 判据取「改名有痕迹」：`stored` 里有且 `incoming` 里没有的旧**名字**，必须能在
+/// `incoming` 里作为**新名字**找到（同一个 `(base_url, model)`）。这在本层只看得到两份
+/// 快照时推得出来，不需要前端多说一句话。真正的删除（旧名字根本不在了）照常记账。
+///
+/// 返回新增的忽略条数。
+pub fn tombstone_deleted(
+    ignored: &mut Vec<ModelRef>,
+    stored: &[ModelCfg],
+    incoming: &[ModelCfg],
+) -> usize {
+    use std::collections::{HashMap, HashSet};
+    let alive: HashSet<(String, String)> = incoming
+        .iter()
+        .map(|m| ModelRef::new(&m.base_url, &m.model).key())
+        .collect();
+    // 旧名字 → 新名字（按身份键）。同一身份上出现过两个旧名字时只留一个：只要有一个
+    // 旧名字仍存续，「这条被改名了」就成立。
+    let stored_names: HashMap<(String, String), HashSet<&str>> =
+        stored.iter().fold(HashMap::new(), |mut acc, m| {
+            acc.entry(ModelRef::new(&m.base_url, &m.model).key())
+                .or_default()
+                .insert(m.name.trim());
+            acc
+        });
+    let incoming_names: HashSet<&str> = incoming.iter().map(|m| m.name.trim()).collect();
+    let mut seen: HashSet<(String, String)> = ignored.iter().map(|r| r.key()).collect();
+    let mut added = 0;
+    for m in stored {
+        if m.source != SOURCE_LOCAL_GATEWAY {
+            continue;
+        }
+        let key = ModelRef::new(&m.base_url, &m.model).key();
+        if alive.contains(&key) || !seen.insert(key.clone()) {
+            continue;
+        }
+        // 改名而非删除：同一个身份键仍有旧名字在 `incoming` 里存活。
+        let renamed = stored_names
+            .get(&key)
+            .is_some_and(|names| names.iter().any(|n| incoming_names.contains(n)));
+        if renamed {
+            continue;
+        }
+        if ignored.len() >= MAX_IGNORED {
+            break;
+        }
+        ignored.push(ModelRef {
+            base_url: key.0,
+            model: key.1,
+        });
         added += 1;
     }
     added
+}
+
+/// 显式声明「这几条被我删了」→ 记进忽略清单（只对自动发现条目生效）。
+///
+/// 与 [`tombstone_deleted`]（看差集）的分工：差集分不清删除与改名，而后果完全不同——
+/// 前者要记忽略（否则下一轮同步把它加回来），后者绝不能记（否则改了名就再也同步不回来）。
+///
+/// `stored` 用来判「这条确实是自动发现的」：用户删一条**手工条目**不该进忽略清单
+/// （同步本来也不会把它加回来，记了只会让清单长满永不匹配的噪声）。
+///
+/// 返回新增的忽略条数。
+pub fn tombstone_explicit(
+    ignored: &mut Vec<ModelRef>,
+    stored: &[ModelCfg],
+    removed: &[ModelRef],
+) -> usize {
+    let auto: std::collections::HashSet<(String, String)> = stored
+        .iter()
+        .filter(|m| m.source == SOURCE_LOCAL_GATEWAY)
+        .map(|m| ModelRef::new(&m.base_url, &m.model).key())
+        .collect();
+    let mut seen: std::collections::HashSet<(String, String)> =
+        ignored.iter().map(|r| r.key()).collect();
+    let mut added = 0;
+    for r in removed {
+        if !r.is_valid() {
+            continue;
+        }
+        let key = ModelRef::new(&r.base_url, &r.model).key();
+        if !auto.contains(&key) || !seen.insert(key.clone()) {
+            continue;
+        }
+        if ignored.len() >= MAX_IGNORED {
+            break;
+        }
+        ignored.push(ModelRef {
+            base_url: key.0,
+            model: key.1,
+        });
+        added += 1;
+    }
+    added
+}
+
+/// 用户手工把一条模型**加回来**时清掉它的忽略项（他改主意了）。
+///
+/// 不清理的后果：用户删错了、手工重填一遍，界面看着一切正常，而下次同步时这一条
+/// 因为还在忽略清单里而被跳过——「我明明加回来了，为什么上游值不更新」无解。
+pub fn reconcile_ignored(ignored: &mut Vec<ModelRef>, incoming: &[ModelCfg]) -> usize {
+    let alive: std::collections::HashSet<(String, String)> = incoming
+        .iter()
+        .map(|m| ModelRef::new(&m.base_url, &m.model).key())
+        .collect();
+    let before = ignored.len();
+    ignored.retain(|r| !alive.contains(&r.key()));
+    before - ignored.len()
+}
+
+/// 一轮发现的**落库写回**：读—改—写三件全在锁内。
+///
+/// # 为什么必须是一个函数
+///
+/// 三个调用点（设置页按钮、启动自举、常驻周期同步）都要做同一个动作，而它包含三条
+/// 都会静默出错的判据：
+/// 1. **读不出就停**（[`crate::settings::load_models_checked`]）：当空表写回 = 抹掉全部配置；
+/// 2. **删过的不能再回来**（[`load_ignored`] + [`merge_into`]）；
+/// 3. **网络请求必须在锁外，读—改—写在锁内**（[`crate::settings::models_write_lock`]），
+///    否则一次发现（最长 8 秒）会把用户同时在设置页做的保存整份写回旧值。
+///
+/// `discovered` 是已经拿到手的发现结果（网络部分由调用方做，才能把它摆在锁外）。
+pub fn apply_discovery(db: &crate::db::Db, discovered: &[ModelCfg]) -> anyhow::Result<MergeReport> {
+    let _guard = crate::settings::models_write_lock();
+    let mut models = crate::settings::load_models_checked(db)?;
+    let ignored = load_ignored(db)?;
+    let report = merge_into(&mut models, discovered, &ignored);
+    // 无改动就不写：周期同步每 30 分钟跑一次，空写会让整份 JSON 反复落盘（WAL 也跟着长）。
+    if report.changed() {
+        let active = crate::settings::default_model_name_checked(db)?;
+        crate::settings::save_models(db, &models, &active)?;
+    }
+    Ok(report)
+}
+
+/// 周期同步间隔在 settings 里的键。
+///
+/// `0` = 关闭周期同步（只留设置页那个按钮与启动自举）。缺省 `DEFAULT_SYNC_INTERVAL_SECS`。
+pub const SYNC_INTERVAL_KEY: &str = "model_sync_interval_secs";
+
+/// 缺省同步间隔：30 分钟。
+///
+/// 为何不是更短：网关的模型清单变动是**天极**的（新模型上线 / 下架），而每轮要发 1~8 个
+/// HTTP 请求。5 分钟一轮完全是白跑；30 分钟对一个自迭代的工具已经足够「新模型自己就出现了」。
+/// 用户在设置页可以选 5 分钟 / 30 分钟 / 1 小时 / 关闭。
+pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 1800;
+
+/// 周期同步间隔的下限（秒）。
+///
+/// 单轮最坏耗时 = `MAX_SYNC_ENDPOINTS × FETCH_TIMEOUT_SECS` = 64s，而停摆判据是
+/// 「连续 `interval × 3` 没有成功完成」。间隔低于 5 分钟时，一个网关全死就能把
+/// `stalled` 当真（假警报会让外部看门狗重启进程）。
+pub const MIN_SYNC_INTERVAL_SECS: u64 = 300;
+
+/// 间隔上限（一天）。再大就等于关闭，而「关闭」有专门的 `0`。
+pub const MAX_SYNC_INTERVAL_SECS: u64 = 24 * 3600;
+
+/// 读取同步间隔（秒）。读失败 / 值非法一律回落缺省值并 `warn`。
+///
+/// 为何宽容：这是调度参数，写错一个数字不该让周期同步永久停摆。但**不能静默**：
+/// 用户把 5 分钟写成了 5（秒），钳到下限也会变成 5 分钟，日志里得能看出来。
+pub fn sync_interval_secs(db: &crate::db::Db) -> u64 {
+    let raw = match db.get_setting(SYNC_INTERVAL_KEY) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!("读取模型同步间隔失败，按缺省 30 分钟: {e:#}");
+            return DEFAULT_SYNC_INTERVAL_SECS;
+        }
+    };
+    let t = raw.trim();
+    if t.is_empty() {
+        return DEFAULT_SYNC_INTERVAL_SECS;
+    }
+    match t.parse::<u64>() {
+        Ok(0) => 0,
+        Ok(v) => v.clamp(MIN_SYNC_INTERVAL_SECS, MAX_SYNC_INTERVAL_SECS),
+        Err(_) => {
+            tracing::warn!(value = t, "模型同步间隔不是数字，按缺省 30 分钟");
+            DEFAULT_SYNC_INTERVAL_SECS
+        }
+    }
+}
+
+/// 写入同步间隔（钳到 `0 | MIN..=MAX`，`0` = 关闭）。
+pub fn save_sync_interval(db: &crate::db::Db, secs: u64) -> anyhow::Result<u64> {
+    let v = if secs == 0 {
+        0
+    } else {
+        secs.clamp(MIN_SYNC_INTERVAL_SECS, MAX_SYNC_INTERVAL_SECS)
+    };
+    db.set_setting(SYNC_INTERVAL_KEY, &v.to_string())?;
+    Ok(v)
+}
+
+/// 把库里已有的上游基线搬到用户提交上来的同一条目上。
+///
+/// # 为何需要
+///
+/// [`ModelCfg::synced`] 是**服务端写的事实**（发现/同步流程），而 `PUT /api/settings` 的
+/// `llm_models` 是前端整份提交的列表——前端并不感知这个字段（也不应该：它不属于表单）。
+/// 不做搬移的话，用户**只要改一下上下文窗口**，那条的上游基线就丢了，于是界面从
+/// 「上游 1,000,000 / 本地 400,000」变回「上游未知」：一次无关的编辑擦掉了一个事实，
+/// 而界面上看不出任何异常。
+///
+/// 判重口径与 [`merge_into`] 完全一致：`(base_url, model)`。用户改了 `base_url` 或
+/// `model` 的，就是另一个可调用目标了，基线的搬移自然失效（正确）。
+///
+/// 返回实际搬过来的条数（只用于日志与断言）。
+pub fn carry_baseline(incoming: &mut [ModelCfg], stored: &[ModelCfg]) -> usize {
+    let mut by_key: std::collections::HashMap<(String, String), SyncedMeta> =
+        std::collections::HashMap::new();
+    for m in stored {
+        if let Some(s) = &m.synced {
+            by_key.insert(ModelRef::new(&m.base_url, &m.model).key(), s.clone());
+        }
+    }
+    let mut carried = 0;
+    for m in incoming.iter_mut() {
+        if m.synced.is_some() {
+            continue;
+        }
+        if let Some(s) = by_key.get(&ModelRef::new(&m.base_url, &m.model).key()) {
+            m.synced = Some(s.clone());
+            carried += 1;
+        }
+    }
+    carried
 }
 
 #[cfg(test)]
