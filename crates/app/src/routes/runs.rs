@@ -380,6 +380,14 @@ pub(super) async fn retry_run(
             Err(e) if e.is::<crate::db::SessionGone>() => {
                 return error_response(StatusCode::NOT_FOUND, e.to_string())
             }
+            // 分组并发上限：与 `SessionBusy` 一样是客户端错，但处置不同（429 而非 409）。
+            Err(e) if e.is::<crate::db::ConcurrencyFull>() => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
             Err(e) => return server_err(e),
         };
     agent::spawn_run(state.clone(), new_run.id.clone());

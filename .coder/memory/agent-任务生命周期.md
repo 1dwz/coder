@@ -1,6 +1,6 @@
 ---
-description: agent 任务生命周期（终态回收 / 取消 / finish 收尾与改动读数 / 队列 / 后台任务 / 定时任务）与已知坑
-summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两个来源；所有 run 派发必须走 spawn_run；定时任务到点必推进排期、忙则跳过、不补跑
+description: agent 任务生命周期（三层并发上限 / 终态回收 / 取消 / finish 收尾与改动读数 / 队列 / 后台任务 / 定时任务）与已知坑
+summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 64）；网关看到 2 并发不是被限住；真正天花板是单请求 87 万 token 的上下文体积
 ---
 
 # agent 任务生命周期
@@ -8,6 +8,35 @@ summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两�
 适用条件：排查「任务莫名中断 / 卡在 running / 显示成功但没做事 / 停止无效 / F5 后正文丢失」时。
 顺序：`GET /api/health` 的 `runs.active_entries` → `runs` 表 `status='running'` 的 `updated_at` →
 是否 panic → 是否进程被杀（`recover_runs` 会重新拉起）。
+
+## 并发上限（三层，各管一摊）
+
+「网关只看到 2 个并发请求」这类现象，先分清是**被限住了**还是**本来就只这么多**：
+
+| 层 | 常量 / 位置 | 管什么 | 超限行为 |
+| --- | --- | --- | --- |
+| 单会话 | `idx_runs_one_active` + `create_run_if_idle` | 一个会话至多一条活跃 run | `SessionBusy` → 409 |
+| 会话**组** | `Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP` = 9 | 父会话自己那条 + 全部子会话合计 | `ConcurrencyFull` → 429 |
+| 子会话 | `subagent::MAX_ACTIVE_TEAMMATES` = 8 | 只看子会话，不含父会话那条 | 工具回执 `ok:false` |
+| 连接 | `app::MAX_CONNECTIONS` = 64 | 同时打开的 TCP 连接 | **直接断开，不回 503** |
+
+**全局没有 run 数上限**：N 个父会话各自 9 个名额，上界是 `9 × N`。
+`/api/health` 的 `runs.active_entries` 与 `db.active_runs` 是真实在跑条数（两者应相等）。
+
+**取证方法（不要靠猜）：**
+
+1. `Invoke-RestMethod http://127.0.0.1:7610/api/health` 看 `db.active_runs`；
+2. 日志里数同时在飞：`LLM 流式调用已建立`（+1）/ `LLM 流式调用完成`（-1）累加取峰值；
+3. 两者对不上才说明有闸门在拦。
+
+实测（2026-12-10，5 会话 + 子会话）：`active_runs = 5`，日志峰值也是 5 —— **网关看到的「2」
+是它自己的采样/聚合口径，不是 coder 被限住了**。
+
+## 真正的性能天花板不是锁，是上下文体积
+
+同一时段实测单请求 `est_tokens` 达 **871914**（`messages=634`），`prompt_tokens=515485`。
+单个请求就吃掉整条链路的时间，并发数再多也换不来吞吐——调并发上限之前先看 token。
+超过 50 万 token 的请求是**上下文压缩没生效**的信号（压缩失败会降级为硬裁剪并记 WARN）。
 
 ## 终态与事件日志
 

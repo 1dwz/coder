@@ -138,6 +138,15 @@ pub(in crate::routes) async fn chat(
             Err(e) if e.is::<crate::db::SessionGone>() => {
                 return error_response(StatusCode::NOT_FOUND, e.to_string())
             }
+            // 分组并发上限（父会话 + 子会话合计）是**客户端**错：等一条跑完就好，
+            // 因此 429 而不是 500。与 ``QueueFull`` / ``InputFull`` 同一口径。
+            Err(e) if e.is::<crate::db::ConcurrencyFull>() => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
             Err(e) => return server_err(e),
         };
     // 经由 `agent::spawn_run` 而非裸 spawn：任务 future panic 时能补一次终态收尾，

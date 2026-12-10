@@ -622,6 +622,26 @@ impl Db {
         if session_exists == 0 {
             return Err(anyhow::Error::new(SessionGone));
         }
+        // 事务内检查 ①.5：**分组并发上限**（父会话 + 子会话合计）。
+        //
+        // 与检查②同一个事务，才能拦住「两个子会话同时派活、各自看到 8 个名额」这种
+        // check-then-insert 竞态。这里不是重复检查 `MAX_ACTIVE_TEAMMATES`：
+        // 那条在 `subagent::active_cap` 里只管**子会话**，不算父会话自己那条，也不在此事务内。
+        let root = group_root(&tx, session_id)?;
+        let group_active: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM runs r
+               JOIN sessions s ON s.id = r.session_id
+              WHERE COALESCE(s.parent_session_id, s.id) = ?1
+                AND r.status IN ('pending','running')",
+            [&root],
+            |r| r.get(0),
+        )?;
+        if group_active >= Self::MAX_ACTIVE_RUNS_PER_SESSION_GROUP {
+            return Err(anyhow::Error::new(ConcurrencyFull {
+                limit: Self::MAX_ACTIVE_RUNS_PER_SESSION_GROUP,
+                active: group_active,
+            }));
+        }
         // 事务内检查 ②：与索引同条件（pending/running 视为活跃）
         let active: Option<String> = tx
             .query_row(
@@ -644,6 +664,37 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(Run::pending(id, session_id, user_content, images, ts))
+    }
+
+    /// 每个会话**组**（父会话 + 它的全部子会话）同时在跑的任务数上限。
+    ///
+    /// 为什么需要这条分组闸门：防重复的那两个机制都不管**数量**——
+    /// `idx_runs_one_active` 保证「一个会话只有一条活跃 run」，`MAX_ACTIVE_TEAMMATES`
+    /// 保证「子会话同时在跑的不超过 8 条」，但两者都不限制「主任务 + 8 条子任务」
+    /// 这个合计值落地的并发总量。本地 12 核机器上 9 条独立模型循环已是交互可接受的
+    /// 上限（与 `MAX_ACTIVE_TEAMMATES` 的注释同一口径），因此取 `1 + 8 = 9`：
+    /// 主会话自己那条 + 它名下全部子会话。
+    ///
+    /// 它**是分组上限而不是全局上限**：另一个父会话有它自己的 9 个名额，
+    /// 所以 N 个会话的上界是 `9 × N`。全局那一侧由传输层的
+    /// `app::MAX_CONNECTIONS` 与运行期读数（`/api/health` 的 `active_entries`）看着。
+    pub const MAX_ACTIVE_RUNS_PER_SESSION_GROUP: i64 = 9;
+
+    /// 某会话所属分组（父会话 + 子会话）此刻在跑的 run 数。
+    ///
+    /// 判据口径与 [`Db::count_active_children`] 一致（`pending` / `running` 都算），
+    /// 但数的是**整组**：父会话自己那条也计入。`parent_session_id` 为空时分组就是它自己。
+    pub fn count_active_runs_in_group(&self, session_id: &str) -> anyhow::Result<i64> {
+        let conn = self.lock()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM runs r
+               JOIN sessions s ON s.id = r.session_id
+              WHERE COALESCE(s.parent_session_id, s.id) = ?1
+                AND r.status IN ('pending','running')",
+            [group_root(&conn, session_id)?],
+            |r| r.get(0),
+        )?;
+        Ok(n)
     }
 
     /// 事件重放：run_id 且 id > after_id，按 id 升序。
@@ -697,6 +748,31 @@ impl Db {
     /// 无鉴权端点，活跃窗口内 inbox / `run_inputs` 若无上限即可把内存和磁盘灌满。
     /// 上限取 100：远超正常纠偏次数，又能挡住滥用。`finish_run` 会清掉该 run 的输入行。
     pub const MAX_INPUTS_PER_RUN: i64 = 100;
+}
+
+/// 解析一条会话所属的分组根（父会话 + 子会话的唯一分组键）。
+///
+/// 分组键取 `parent_session_id`（子会话）或自己（父会话）。写成 SQL 里的
+/// `COALESCE(s.parent_session_id, s.id)` 同样能算，但事务内与事务外两处各写一遍
+/// 会在「哪天改了分组语义」时只改一处。集中到这里，调用方只需要拿到根 id。
+///
+/// **先查根、再数计数**而不是一条 SQL 完成：一条 SQL 要自己回表取父 id，
+/// 而这里两个调用点（事务内 / 事务外）都需要一个可对比的 `String`。
+/// 会话不存在时退回 `session_id` 本身——调用方在自己那个事务里已经先判过了存在性。
+fn group_root(conn: &Connection, session_id: &str) -> anyhow::Result<String> {
+    let parent: Option<Option<String>> = conn
+        .query_row(
+            "SELECT parent_session_id FROM sessions WHERE id=?1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match parent {
+        // 找到了且是子会话 → 用父会话作键
+        Some(Some(p)) => p,
+        // 找到了且是父会话（或会话不存在）→ 用自己作键
+        Some(None) | None => session_id.to_string(),
+    })
 }
 
 /// 扫描会话历史里「声明了但没有对应结果」的工具调用。

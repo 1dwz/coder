@@ -634,6 +634,30 @@ fn depth_gate(depth: u8) -> Option<Value> {
 }
 
 fn active_cap(state: &SharedState, parent_session: &str) -> Option<Value> {
+    // 先判**分组**合计（父会话自己那条 + 全部子会话）：这是真正的并发上界。
+    //
+    // 为什么要比下一层先判：`MAX_ACTIVE_TEAMMATES` 只看子会话，父会话自己那条不在其中，
+    // 于是「父会话在跑 + 8 个队友在跑」= 9 条循环，而当时它的文案却说「最多 8 个队友」——
+    // 用户看到的是「我只有 8 个怎么就被拒了」。分组判据把父会话自己也算进来，
+    // 两者现在说同一件事（`Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP`）。
+    match state.db.count_active_runs_in_group(parent_session) {
+        Ok(n) if n >= crate::db::Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP => {
+            return Some(json!({
+                "ok": false,
+                "error": format!(
+                    "本会话（含子会话）同时最多 {} 个任务在跑（当前 {} 个）。先 wait_teammate 收掉一个，\
+                     或者自己把这件事做完。",
+                    crate::db::Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP,
+                    n
+                ),
+            }))
+        }
+        Ok(_) => {}
+        Err(e) => {
+            // 与从前同一口径：读不到就按未超限继续（另一层判据仍在）。
+            tracing::warn!(session = %parent_session, "统计分组活跃任务失败，按未超限继续: {e:#}");
+        }
+    }
     match state.db.count_active_children(parent_session) {
         Ok(n) if n >= MAX_ACTIVE_TEAMMATES => Some(json!({
             "ok": false,
@@ -757,6 +781,18 @@ fn start_task(
             }
             if e.downcast_ref::<crate::db::SessionGone>().is_some() {
                 return Err(json!({ "ok": false, "error": "队友会话已被删除" }));
+            }
+            // 分组并发上限（父会话 + 子会话合计）：是本次派活的对象不合适，
+            // 不是宿主故障。文案要给可执行出路，而不是「创建队友任务失败」这种无信息告警。
+            if let Some(full) = e.downcast_ref::<crate::db::ConcurrencyFull>() {
+                return Err(json!({
+                    "ok": false,
+                    "error": format!(
+                        "本会话（含子会话）同时最多 {} 个任务在跑（当前 {} 个）。先 wait_teammate 收掉一个，\
+                         或自己把这件事做完，再派新的。",
+                        full.limit, full.active
+                    ),
+                }));
             }
             tracing::error!(child = %child_session, "创建队友任务失败: {e:#}");
             return Err(json!({ "ok": false, "error": format!("创建队友任务失败: {e}") }));

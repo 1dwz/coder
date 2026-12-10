@@ -61,6 +61,7 @@ pub use self::scheduled::{
     NewScheduledTask, ScheduleFull, ScheduledTask, ScheduledTaskPatch, KIND_CRON, KIND_INTERVAL,
 };
 
+pub use self::types::ConcurrencyFull;
 pub use self::types::ContextRow;
 pub use self::types::InputFull;
 pub use self::types::Message;

@@ -420,6 +420,35 @@ impl std::fmt::Display for SessionBusy {
 
 impl std::error::Error for SessionBusy {}
 
+/// 「这一组会话（父会话 + 它的全部子会话）同时在跑的任务数已达上限」。
+///
+/// 这是**客户端**错（HTTP 429），不是服务端故障：等一条跑完就能再提交。
+///
+/// 为什么用独立类型而不是把 `SessionBusy` 加个字段：两者的处置完全不同——
+/// `SessionBusy` 说的是「**这一个**会话自己有任务在跑」（等它或取消它），
+/// 本类型说的是「**整组**加起来满了」（换个会话也满，得先收掉一个队友）。
+/// 塌成同一个类型，文案就只能二选一，而错的那一种会把用户引向无效操作。
+#[derive(Debug, Clone)]
+pub struct ConcurrencyFull {
+    /// 生效的上限（父会话 + 子会话合计的在跑任务数）。
+    pub limit: i64,
+    /// 此刻在跑的条数。
+    pub active: i64,
+}
+
+impl std::fmt::Display for ConcurrencyFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "本会话（含子会话）同时最多 {} 个任务在跑（当前 {} 个）。先等一条跑完，\
+             或取消不需要的，再提交",
+            self.limit, self.active
+        )
+    }
+}
+
+impl std::error::Error for ConcurrencyFull {}
+
 /// 「会话已不存在」——同样是客户端错（HTTP 404），不是服务端故障。
 #[derive(Debug, Clone)]
 pub struct SessionGone;

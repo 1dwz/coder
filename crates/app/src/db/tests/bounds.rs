@@ -251,3 +251,111 @@ fn 已消费的补入输入不占待注入名额() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------
+// 会话组并发上限（父会话 + 子会话合计）
+// ---------------------------------------------------------------------
+
+/// **主任务 + 子任务合计撞上限必须拒，且拒的是 `ConcurrencyFull` 而不是 `SessionBusy`。**
+///
+/// 守的失败模式：三条判据原先各管一摊——`idx_runs_one_active` 只管「单会话一条」、
+/// `MAX_ACTIVE_TEAMMATES` 只管「子会话八条」，而它们**谁都不管总数**。于是
+/// 「父会话 1 条 + 8 个队友」刚好 9 条，第 10 条（新开一个子会话派活）会被静默接纳：
+/// 本地 12 核机器的交互被拖死，而日志里一条告警也没有。
+///
+/// 反向对照：把 `create_run_if_idle` 里那段分组计数检查删掉 → 本用例红（第 10 条会被接纳）。
+#[test]
+fn 会话组并发上限_主任务加子任务合计撞顶则拒() {
+    let dir = std::env::temp_dir().join("coder-test-group-concurrency");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let parent = db.create_session(r"D:\tmp\group-cap").unwrap();
+
+    // ① 父会话自己那条占一个名额
+    let root_run = db.create_run_if_idle(&parent.id, "主任务", None).unwrap();
+    assert_eq!(db.count_active_runs_in_group(&parent.id).unwrap(), 1);
+
+    // ② 其余名额由子会话填满（每个子会话各一条）
+    let mut children = Vec::new();
+    for i in 1..Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP {
+        let child = db
+            .create_subagent_session(&parent.id, r"D:\tmp\group-cap", &format!("队友{i}"))
+            .unwrap();
+        db.create_run_if_idle(&child.id, "子任务", None)
+            .unwrap_or_else(|e| panic!("上限内的第 {i} 条子任务不应被拒: {e}"));
+        children.push(child);
+    }
+    assert_eq!(
+        db.count_active_runs_in_group(&parent.id).unwrap(),
+        Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP,
+        "前提：分组应刚好满额（父 1 + 子 {}）",
+        Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP - 1
+    );
+    // 子会话视角数到的也是同一个数：分组键认父会话，不认「我是谁」
+    assert_eq!(
+        db.count_active_runs_in_group(&children[0].id).unwrap(),
+        Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP,
+        "从子会话查分组时必须算整组，否则两个入口给出两个上界"
+    );
+
+    // ③ 第 10 条：新建一个子会话再派活，撞分组上限
+    let overflow = db
+        .create_subagent_session(&parent.id, r"D:\tmp\group-cap", "溢出队友")
+        .unwrap();
+    let err = db
+        .create_run_if_idle(&overflow.id, "超出的任务", None)
+        .expect_err("撞分组上限必须拒绝");
+    assert!(
+        err.is::<ConcurrencyFull>(),
+        "必须是 ConcurrencyFull（429），不是 SessionBusy（409）：该会话自己空闲，
+         整组才满——押成 409 会让用户去等一个永远不会来的「本会话空闲」。实际: {err:?}"
+    );
+    assert_eq!(
+        db.count_active_runs_in_group(&parent.id).unwrap(),
+        Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP,
+        "被拒的那次不得留下 run 行"
+    );
+
+    // ④ 收掉一条（父会话那条终态）→ 名额放开
+    db.finish_run(&root_run.id, "done", None).unwrap();
+    db.create_run_if_idle(&overflow.id, "现在可以了", None)
+        .expect("分组腾出名额后必须接纳");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **分组上限是「每组」而不是「全局」：另一个父会话有它自己的九个名额。**
+///
+/// 守的失败模式：把分组计数写成全库 `COUNT(*)` 也能让上一条用例变绿，
+/// 但两个互不相干的会话会互相撑死——而它们的用户没有任何关系。
+///
+/// 反向对照：把分组 SQL 的 `WHERE COALESCE(s.parent_session_id, s.id) = ?1` 去掉
+/// （只按 `status` 数全库）→ 本用例红。
+#[test]
+fn 会话组并发上限不跨父会话共享() {
+    let dir = std::env::temp_dir().join("coder-test-group-concurrency-scope");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+
+    let a = db.create_session(r"D:\tmp\group-a").unwrap();
+    db.create_run_if_idle(&a.id, "A 的任务", None).unwrap();
+    for i in 1..Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP {
+        let child = db
+            .create_subagent_session(&a.id, r"D:\tmp\group-a", &format!("A队友{i}"))
+            .unwrap();
+        db.create_run_if_idle(&child.id, "子任务", None).unwrap();
+    }
+
+    // B 完全独立：它有完整的九个名额
+    let b = db.create_session(r"D:\tmp\group-b").unwrap();
+    db.create_run_if_idle(&b.id, "B 的任务", None)
+        .expect("B 组不该受 A 组满额影响");
+    assert_eq!(db.count_active_runs_in_group(&b.id).unwrap(), 1);
+    assert_eq!(
+        db.count_active_runs_in_group(&a.id).unwrap(),
+        Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP,
+        "A 组自己的读数不受 B 影响"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
