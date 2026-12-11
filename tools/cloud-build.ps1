@@ -138,7 +138,7 @@ function Dispatch-Workflow([string]$name) {
     }
 }
 
-function Wait-NewRun([string]$name, [datetime]$deadline, [int[]]$Exclude = @()) {
+function Wait-NewRun([string]$name, [datetime]$deadline, [long[]]$Exclude = @()) {
     while ((Get-Date) -lt $deadline) {
         $r = Get-WorkflowRuns $name |
             Where-Object { $_.headSha -eq $headSha -and ($Exclude -notcontains $_.databaseId) } |
@@ -155,7 +155,9 @@ function Wait-NewRun([string]$name, [datetime]$deadline, [int[]]$Exclude = @()) 
 # 会立刻假绿（并接着去下载旧的 artifact），已 failed 时会误报失败。这是验证过的真实缺陷。
 $baseline = @{}
 foreach ($wf in @($Workflow, $GatesWorkflow)) {
-    $baseline[$wf] = @(Get-WorkflowRuns $wf | ForEach-Object { $_.databaseId })
+    # run id 是 Int64（实测 48731805349 已超 Int32）：收进 [long[]] 再传，
+    # 否则 Wait-NewRun 的参数转换会抛「Value was either too large or too small for an Int32」。
+    $baseline[$wf] = [long[]]@(Get-WorkflowRuns $wf | ForEach-Object { [long]$_.databaseId })
 }
 
 $pushed = $false
