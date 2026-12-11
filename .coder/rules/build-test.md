@@ -51,7 +51,8 @@
   「编前端」和「编后端」拆成互不依赖的两个 job。
 - **artifact 是账户级 500MB 池**（与 Packages 共享）：`retention-days` 保持 2，跑完由脚本删旧 run；
   池满的表现是「后期每轮 upload 都失败」。
-- **门禁分片只切执行，不切判据**：`check.ps1 -Shard N/M` 按 `index % M` 轮转，N 片合起来等于一次全量。
+- **门禁分片只切执行，不切判据**：`check.ps1 -Shard N/M` 按每步 `Weight` 贪心均衡（LPT），
+  N 片合起来等于一次全量；实测 3 片是 470 / 231 / 230s（470 是 app lib 测试自身的下限）。
 
 ## 内层循环
 

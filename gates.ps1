@@ -25,36 +25,36 @@ $script:GateCpuMask = $script:GateCpuBudget.Mask
 # 步骤表：Name 给人看，Cmd/Args 是真正执行的命令，Dir 是执行目录（相对仓库根）。
 $GateSteps = @(
     @{ Name = 'rustfmt（全仓格式）';     Cmd = 'cargo'; Args = @('fmt', '--all', '--', '--check'); Dir = '';
-       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock'); Weight = 8 }
     @{ Name = 'clippy（零告警）';        Cmd = 'cargo'; Args = @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'); Dir = '';
-       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock'); Weight = 150 }
     # 测试住在 lib（70 个 `#[cfg(test)] mod tests`）。用 `--bins` 会跑 **0 个用例**而退出码是 0
     # ——那正是本仓记过的「门禁说有成百上千用例、实际一个都没执行」形态，所以同时钉一条用例数下限。
     @{ Name = 'Rust 测试（app lib）';   Cmd = 'cargo'; Args = @('test', '-p', 'app', '--lib'); Dir = ''; MinTests = 950;
-       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock'); Weight = 470 }
     # `mdtable` 是根 workspace 的成员，但 `-p app --lib` 覆盖不到它的用例（单测 + 真跑二进制的集成用例）。
     # 不单列这一行，那 100 项用例就只存在于「有人手动 cd 进去跑」的世界里。
     @{ Name = 'Rust 测试（mdtable 工具）'; Cmd = 'cargo'; Args = @('test', '-p', 'mdtable'); Dir = '';
-       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock'); Weight = 25 }
     # **类型检查必须进门禁**（2026-10-31 实测）：`vite build` 只做转译、**不做类型检查**，
     # 因此「用了没导入的标识符」能一路构建成功并部署上线（实测：`tsc --noEmit` 报
     # TS2304，而 `npm run build` 退出码 0、dist 正常产出）。原判据是旧树那四道 JS 静态
     # 检查的替代品，但那四道已随旧树删除，这条却一直没被补上——中间这段时间
     # 「tsc 覆盖一切」只是文档里的一句话，没有任何门禁在执行它。
     @{ Name = '前端类型检查（tsc）';     Cmd = 'npm';   Args = @('run', 'typecheck'); Dir = 'frontend';
-       Globs = @('frontend/**') }
+       Globs = @('frontend/**'); Weight = 20 }
     # 前端门禁读的东西**比 `frontend/` 宽**：`refIntegrity` 读 `.coder/memory` / `.coder/rules` /
     # `docs/` / `AGENTS.md`，`instructionDedup` 读 `AGENTS.md` 与内置规则，`architectureDoc`
     # 读 `docs/DESIGN-*.md`。所以这几个路径必须落进本步骤的 Globs，否则「只改了记忆」的改动会
     # 被 `-Changed` 判成「没有步骤需要跑」——那正是假绿。
     @{ Name = '前端契约测试 + 静态检查'; Cmd = 'npm';   Args = @('test'); Dir = 'frontend';
-       Globs = @('frontend/**', 'docs/**', '.coder/**', 'AGENTS.md') }
+       Globs = @('frontend/**', 'docs/**', '.coder/**', 'AGENTS.md'); Weight = 130 }
     # 前端端到端：自带最小 HTTP 服务与一个刻意无人监听的端口，不需要 coder 在跑，
     # 所以留在默认门禁里（它们守护的是「重启窗口 → 失联横幅 → 自动收起」这条真实路径）。
     @{ Name = '前端端到端（横幅生命周期）'; Cmd = 'npm'; Args = @('run', 'test:e2e'); Dir = 'frontend';
-       Globs = @('frontend/**') }
+       Globs = @('frontend/**'); Weight = 25 }
     @{ Name = '前端构建（vite）';        Cmd = 'npm';   Args = @('run', 'build'); Dir = 'frontend';
-       Globs = @('frontend/**') }
+       Globs = @('frontend/**'); Weight = 25 }
     # 供应链漏洞扫描。为什么它必须进门禁：一次性升级只能修好**当下**的漏洞，而
     # `Cargo.lock` 每次 `cargo update` / 加新依赖都会重新引入。实测代价是这条门禁
     # 从「9 条 RUSTSEC 漏洞」降到 0 —— 而这些漏洞**没有任何一条**会让 clippy 或
@@ -66,13 +66,13 @@ $GateSteps = @(
     #                        训练出「这条门禁偶尔红，忽略它」的习惯）
     #   · 离线 / 索引拉不到 -> 跳过并告警（同上；-SkipAudit 可显式关掉）
     @{ Name = '供应链漏洞（cargo audit）'; Cmd = 'cargo'; Args = @('audit'); Dir = ''; Audit = $true;
-       Globs = @('Cargo.toml', 'Cargo.lock', 'crates/**') }
+       Globs = @('Cargo.toml', 'Cargo.lock', 'crates/**'); Weight = 60 }
     # 上面那条的分流判据本身也是代码，也会漂移。`tools/audit-branch-check.ps1` 用
     # 七条真实输出（含事故原样）逐档验证五分支，其中一条专防「真漏洞被 Fetching
     # 字样劫走成 SKIP」这个漏报方向——实测把判据顺序写反时恰好只有它变红；
     # 另一条专防「stderr 未收集的残缺日志被网络判据说成 SKIP」。
     @{ Name = '供应链分流判据（七条）'; Cmd = 'pwsh'; Args = @('tools/audit-branch-check.ps1'); Dir = ''; Side = 'backend';
-       Globs = @('tools/**', 'crates/**', 'Cargo.toml', 'Cargo.lock') }
+       Globs = @('tools/**', 'crates/**', 'Cargo.toml', 'Cargo.lock'); Weight = 3 }
     # 前端依赖的已知漏洞（与 `cargo audit` 对等）。2026-11-15 实测：`happy-dom` 带着一个
     # high 漏洞躺了很久，而任何测试都不会因此变红——后端有 audit、前端一直没有。
     #
@@ -90,14 +90,14 @@ $GateSteps = @(
     #      「供应链漏洞（npm audit）」名下——报告会写「audit 失败」，而 audit 其实 SKIP/通过。
     #      这与本表开头「环境没准备好和代码坏了必须分开判」的原则直接冲突。
     @{ Name = '供应链漏洞（npm audit）'; Cmd = 'npm'; Args = @('run', 'test:audit'); Dir = 'frontend';
-       Globs = @('frontend/package.json', 'frontend/package-lock.json') }
+       Globs = @('frontend/package.json', 'frontend/package-lock.json'); Weight = 15 }
 )
 
 # 依赖外部服务的用例默认不进门禁：网关离线时它们必红，而「环境没准备好」和「代码坏了」
 # 混在同一个退出码里，会让人干脆跳过整个门禁。显式 -E2E 才追加。
 $GateNeedsGateway = @(
     @{ Name = '端到端（真实网关）'; Cmd = 'cargo'; Args = @('test', '-p', 'app', '--lib', '--', '--ignored'); Dir = '';
-       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock') }
+       Globs = @('crates/**', 'Cargo.toml', 'Cargo.lock'); Weight = 120 }
 )
 
 # 「跳过」的哨兵值：与「通过（0）」和「失败（>0 / -1 异常）」都区分开。
@@ -280,8 +280,18 @@ function Get-GatePlan {
 .SYNOPSIS
     把选中的步骤按 `N/M` 切出第 N 片（1 起）。
 .DESCRIPTION
-    按下标轮转（`index % M`）：交错的分配让各片的**慢步骤**分布均匀，
-    而连续切分会让第一片独占 fmt + clippy + cargo test 三块最贵的。
+    按**估算耗时（`Weight`）贪心均衡**（LPT：长的先排，每次放进当前最轻的片）。
+
+    为什么不用下标轮转（旧实现 `index % M`）：它隐含「慢步骤在表里散开」这个假设，
+    而真实耗时差可达 100 倍（rustfmt 8s vs `cargo test -p app --lib` 470s）。
+    云端实测 3 片时轮转的结果是：片3 独得 `app test` + `npm test` + `cargo audit`
+    共 598s，片1/2 只有 200~300s——墙钟取决于最重那片，并行等于没并行。
+
+    权重是**相对秒数**（依据 2026-12 GitHub runner 实测 + 本机读数），只用于分片平衡，
+    不参与任何判据；新增步骤没写 `Weight` 就按 1 算（宁可分得不均，也不要分崩）。
+
+    不变量（仍必须成立）：**N 片合起来 = 全量**，每步只出现一次；执行顺序在片内按
+    步骤表原顺序（不按权重序，保持可读与依赖关系）。
     分片只切「执行」，不改变「该不该跑」——所以它在 `Select-GateSteps` 里是最后一步。
 #>
 function Split-GateShard {
@@ -295,12 +305,30 @@ function Split-GateShard {
     if ($m -lt 1) { throw "Split-GateShard: 分片总数必须 ≥1，收到 $m" }
     if ($n -lt 1 -or $n -gt $m) { throw "Split-GateShard: 片号必须在 1..$m 之间，收到 $n" }
 
-    $out = @()
-    for ($i = 0; $i -lt @($Steps).Count; $i++) {
-        if (($i % $m) -eq ($n - 1)) { $out += @($Steps)[$i] }
+    $list = @($Steps)
+    $loads = @(0) * $m
+    $assign = @()
+    for ($k = 0; $k -lt $m; $k++) { $assign += , @() }
+
+    # 权重降序（同权重保持表内顺序，保证结果确定：同一份输入每次得到同一份分片）。
+    $order = @()
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $w = if ($list[$i].ContainsKey('Weight')) { [int]$list[$i].Weight } else { 1 }
+        $order += [pscustomobject]@{ Index = $i; Weight = $w }
     }
-    # 同 `Get-ChangedPaths`：不加逗号。空片是合法结果（片数多于步骤数），
-    # 调用方用 `@(...)` 包住即可得到空数组。
+    $sorted = $order | Sort-Object -Property @{ Expression = 'Weight'; Descending = $true },
+                                              @{ Expression = 'Index'; Descending = $false }
+
+    foreach ($item in $sorted) {
+        $target = 0
+        for ($k = 1; $k -lt $m; $k++) { if ($loads[$k] -lt $loads[$target]) { $target = $k } }
+        $loads[$target] += $item.Weight
+        $assign[$target] = @($assign[$target]) + $item.Index
+    }
+
+    # 片内按原始顺序返回（Sort-Object 对空数组返回空，@() 包住后结果仍是数组）。
+    $out = @()
+    foreach ($ord in @($assign[$n - 1] | Sort-Object)) { $out += $list[$ord] }
     return $out
 }
 
@@ -566,8 +594,17 @@ function Invoke-Gates {
         $json = Publish-GatePlan -Plan $planned
         Write-Host ''
         Write-Host "==> 门禁计划：$($planned.Reason)" -ForegroundColor Cyan
-        if ($Shard) { Write-Host "    分片：$Shard（本片 $($selected.Count) 项）" -ForegroundColor DarkGray }
-        foreach ($s in $selected) { Write-Host "    · $($s.Name)" -ForegroundColor DarkGray }
+        if ($Shard) {
+            # 带上本片的估算耗时：均衡不均一看就知道（分片算法的唯一验收判据）。
+            $shardWeight = (@($selected | ForEach-Object {
+                if ($_.ContainsKey('Weight')) { [int]$_.Weight } else { 1 }
+            }) | Measure-Object -Sum).Sum
+            Write-Host ("    分片：{0}（本片 {1} 项，估算 {2}s）" -f $Shard, $selected.Count, $shardWeight) -ForegroundColor DarkGray
+        }
+        foreach ($s in $selected) {
+            $w = if ($s.ContainsKey('Weight')) { " ~$($s.Weight)s" } else { '' }
+            Write-Host "    · $($s.Name)$w" -ForegroundColor DarkGray
+        }
         if ($Plan) {
             Write-Host $json
             return , @()
