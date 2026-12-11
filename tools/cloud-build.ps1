@@ -114,29 +114,9 @@ if ($DryRun) {
     return
 }
 
-# ---------- 3. 推送（push 本身触发 build-windows） ----------
-# **推送前先记下「已有的 run id」**：同一个 HEAD 可以有多轮 run（重编一次、门禁一次），
-# 只按 headSha 找「最新一个」会把上一轮的 run 当成这一轮触发的结果——那个 run 已 success 时
-# 会立刻假绿（并接着去下载旧的 artifact），已 failed 时会误报失败。这是验证过的真实缺陷。
-$baseline = @{}
-foreach ($wf in @($Workflow, $GatesWorkflow)) {
-    $baseline[$wf] = @(Get-WorkflowRuns $wf | ForEach-Object { $_.databaseId })
-}
-
-$pushed = $false
-if ($NoPush -or $Rerun) {
-    Note "跳过推送（$(if ($Rerun) { '-Rerun' } else { '-NoPush' })）"
-} elseif ($ahead -gt 0) {
-    Info "==> 推送 $ahead 个提交到 $Remote/$Branch"
-    & git -C $Root push $Remote "HEAD:$Branch"
-    if ($LASTEXITCODE -ne 0) { throw "git push 失败（exit=$LASTEXITCODE）" }
-    $pushed = $true
-    $remoteSha = $headSha
-} else {
-    Note "远端已是 $headShort，无需推送"
-}
-
-# ---------- 4. 找到 / 触发两个 run ----------
+# ---------- 3. 找到 / 触发 run（辅助函数） ----------
+# 这几个函数必须定义在「推送」之前：推送前要先取 baseline，而 baseline 用的是
+# Get-WorkflowRuns。放到后面会在第一次调用时报「术语不被识别」。
 function Get-WorkflowRuns([string]$name, [int]$limit = 20) {
     $json = & gh run list --repo $repo --workflow $name --branch $Branch --limit $limit `
         --json databaseId,headSha,status,conclusion,createdAt,event 2>$null
@@ -169,6 +149,29 @@ function Wait-NewRun([string]$name, [datetime]$deadline, [int[]]$Exclude = @()) 
     return $null
 }
 
+# ---------- 4. 推送（push 本身触发 build-windows） ----------
+# **推送前先记下「已有的 run id」**：同一个 HEAD 可以有多轮 run（重编一次、门禁一次），
+# 只按 headSha 找「最新一个」会把上一轮的 run 当成这一轮触发的结果——那个 run 已 success 时
+# 会立刻假绿（并接着去下载旧的 artifact），已 failed 时会误报失败。这是验证过的真实缺陷。
+$baseline = @{}
+foreach ($wf in @($Workflow, $GatesWorkflow)) {
+    $baseline[$wf] = @(Get-WorkflowRuns $wf | ForEach-Object { $_.databaseId })
+}
+
+$pushed = $false
+if ($NoPush -or $Rerun) {
+    Note "跳过推送（$(if ($Rerun) { '-Rerun' } else { '-NoPush' })）"
+} elseif ($ahead -gt 0) {
+    Info "==> 推送 $ahead 个提交到 $Remote/$Branch"
+    & git -C $Root push $Remote "HEAD:$Branch"
+    if ($LASTEXITCODE -ne 0) { throw "git push 失败（exit=$LASTEXITCODE）" }
+    $pushed = $true
+    $remoteSha = $headSha
+} else {
+    Note "远端已是 $headShort，无需推送"
+}
+
+# ---------- 5. 找 / 触发两个 run ----------
 # build：push 触发的那个 run 优先（不重复触发、不浪费额度）。-Rerun / -NoPush 都走 dispatch。
 $buildRun = $null
 if ($pushed) {
@@ -250,7 +253,7 @@ if ($failed.Count -gt 0) {
     throw "云端未通过：$($failed -join ', ')"
 }
 
-# ---------- 5. 下载产物 ----------
+# ---------- 6. 下载产物 ----------
 $dest = Join-Path $OutRoot $headShort
 if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
@@ -264,7 +267,7 @@ if (-not (Test-Path $exe)) { throw "artifact 里没有 coder.exe：$dest" }
 if (-not (Test-Path $infoPath)) { throw "artifact 里没有 build-info.json：$dest" }
 $info = Get-Content $infoPath -Raw | ConvertFrom-Json
 
-# ---------- 6. 校验：下载到的东西到底是不是本地 HEAD 那一份 ----------
+# ---------- 7. 校验：下载到的东西到底是不是本地 HEAD 那一份 ----------
 # 三层证据，缺一不可（只比对文件名等于什么都没验）：
 #   ① build-info.json 的 sha 必须等于本地 HEAD；
 #   ② 云端不应标记 dirty（我们拒绝未提交改动，除非 -AllowDirty）；
@@ -287,7 +290,7 @@ Write-Host ("    ✓ 校验通过：sha=$($info.short)、未标记 dirty、二�
 Write-Host ("    coder.exe {0} MB，sha256 {1}" -f $sizeMb, $info.exe_sha256) -ForegroundColor DarkGray
 Write-Host ("    云端工具链：{0} / node {1}" -f ($info.rustc -replace '^rustc ', ''), $info.node) -ForegroundColor DarkGray
 
-# ---------- 7. 部署（可选） ----------
+# ---------- 8. 部署（可选） ----------
 if ($Deploy) {
     $distDir = Join-Path $Root 'dist\coder'
     $newFile = Join-Path $distDir 'coder.exe.new'
@@ -343,7 +346,7 @@ if ($Deploy) {
     }
 }
 
-# ---------- 8. 清理：artifact 池是账户级 500MB，不主动清后期必然 upload 失败 ----------
+# ---------- 9. 清理：artifact 池是账户级 500MB，不主动清后期必然 upload 失败 ----------
 if (-not $NoPrune) {
     $keep = @($runs.Keys | ForEach-Object { $runs[$_] })
     foreach ($wf in @($Workflow, $GatesWorkflow)) {
