@@ -138,6 +138,12 @@ async fn 子代理会话不列可派发的角色() {
         parent_caps.contains("可派发的角色"),
         "主会话必须看到可派发的角色清单: {parent_caps}"
     );
+    // 只有名单不够：模型会把「列出来的东西」当成可选菜单，默认仍是自己干。
+    // 反向对照：把 `roles_section` 的引导语改回「参数填 id（左列，不是名称）：」→ 本断言红。
+    assert!(
+        parent_caps.contains("不是展示清单"),
+        "角色清单必须带「判定该派就派」的指引，否则它只是一串 id: {parent_caps}"
+    );
     let child_caps = crate::agent::capabilities_text(&cwd, state.as_ref(), Some(child), "").await;
     assert!(
         !child_caps.contains("可派发的角色"),
