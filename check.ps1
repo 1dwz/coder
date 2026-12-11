@@ -40,6 +40,13 @@ $Root = $PSScriptRoot
 # 步骤表 / 判据 / 汇总的唯一实现。dot-source 不执行任何步骤（见该文件头部）。
 . (Join-Path $Root 'gates.ps1')
 
+# 全量门禁会在本机跑 clippy + cargo test（满载编译）。要「完全不在本地编译」，用
+# `pwsh ./build.ps1 -WithGates`（云端 3 分片并行，与编译同时跑）。这里只提示，不阻止。
+# `-Plan` 不执行任何步骤，不该被这条提示干扰；`-Frontend` / `-Fast` 不编 Rust。
+if (-not $Fast -and -not $Frontend -and -not $Plan) {
+    Write-Host '  提示：全量门禁会在本机编译 Rust（clippy + cargo test）。云端跑用：pwsh ./build.ps1 -WithGates' -ForegroundColor DarkGray
+}
+
 $results = Invoke-Gates -Fast:$Fast -Backend:$Backend -Frontend:$Frontend -E2E:$E2E -SkipAudit:$SkipAudit `
     -Changed:$Changed -Base $Base -Shard $Shard -Plan:$Plan
 $failed = Get-GateFailureCount $results

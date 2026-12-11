@@ -25,7 +25,8 @@
 #   ③ **缓存是验收标准，不是优化**：冷跑十几分钟全在 334 个 crate 的依赖编译上。
 #      验收「第二次跑明显快于第一次」，而不是「编出产物」。
 #
-# 触发：`push`（推上来就编）+ `workflow_dispatch`（不改代码重编）。两者同时写会双跑，
+# 触发：`push`（推上来就编，但**纯文档 / 规则 / 记忆的提交不触发**——见 `paths-ignore`）
+# + `workflow_dispatch`（不改代码重编：`pwsh ./build.ps1 -Rerun`）。两者同时写会双跑，
 # 同一 commit 两个 run 抢同一个 cache key 会谁都存不上，因此配 `concurrency.cancel-in-progress`。
 # 本地脚本（tools/cloud-build.ps1）先等 push 触发的 run，等不到才 dispatch。
 name: build-windows
@@ -33,6 +34,14 @@ name: build-windows
 on:
   push:
     branches: [main]
+    # 纯文档 / 规则 / 记忆的提交不触发编译：它们不进二进制，编一遍只是白烧额度。
+    # 想在这种情况下重编：`pwsh ./build.ps1 -Rerun`（走 workflow_dispatch）。
+    # **不要**把 `crates/**` / `frontend/**` / `Cargo.*` / `tools/**` 加进来：
+    # tools/ 下的脚本被 workflow 直接调用（check.ps1 等），改了就得重验。
+    paths-ignore:
+      - '**.md'
+      - '.coder/**'
+      - 'docs/**'
   workflow_dispatch:
 
 # 一个分支同一时刻只跑一个 run：连续推送时旧 run 自动取消，不会两份并行编译互抢 cache key。
