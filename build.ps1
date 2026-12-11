@@ -1,7 +1,28 @@
-# build.ps1 — 编译并部署到 dist\coder\coder.exe.new，然后**验证**外部看门狗完成替换与重启
+# build.ps1 — **默认把编译交给云端**（GitHub Actions），下载产物后部署到 dist\coder\coder.exe.new，
+# 然后验证外部看门狗完成替换与重启。
 #
-# 机制：产物写到一个**不被运行进程占用**的 coder.exe.new，由外部看门狗（或手动触发）
-# 将其替换为 coder.exe 并重启。因此构建只需「编译 + 复制到 .new」，无需停进程/停看门狗。
+# 为什么默认改云端（2026-12 操作者反馈「每次更新迭代电脑很卡」）：
+#   release 全量编译会在 40~100 秒内把 12 个逻辑核占满，桌面拖窗口都卡；原有缓解手段
+#   （`cpu-guard.ps1` 钉核到 67%）只能把痛苦摊长——构建变慢 20%，卡顿只是小一点。
+#   真实解是把满载的那十几分钟搬到 GitHub 的 runner：本机只付推送 + 下载的几 MB 流量。
+#
+# 两条路径：
+#   pwsh ./build.ps1                  # **默认**：云端编译（frontend 在 ubuntu、build 在 windows）
+#                                     #   → 下载 → 校验 build-info.sha == 本地 HEAD → 写 .new → 验证重启
+#   pwsh ./build.ps1 -WithGates       # 同上，并且云端并行跑全套门禁（gates.yml，3 分片）
+#   pwsh ./build.ps1 -NoDeploy        # 只编译并下载，不动 dist（产物在 ..\cloudbuild-downloads\coder\）
+#   pwsh ./build.ps1 -Local           # 退回本机编译（诊断 / 对比产物差异 / 云端不可用时）
+#   pwsh ./build.ps1 -Local -SkipFrontend   # 本机编译并复用现有 dist
+#
+# 常见坑（云端路径）：
+#   · **云端编的是 HEAD，不是工作树**：未提交的改动不在产物里，所以脚本会直接拒绝脏工作树。
+#   · **必须先有 GitHub 凭据**：用 `gh auth token`（脚本自己注入 GH_TOKEN）。
+#   · 下完后会重新校验 CODER_BUILD 字符串真在 exe 里——只比对文件名不叫“验证”。
+#
+# 下面保留的是 `-Local` 路径的原有说明（门禁、限流、看门狗双判据），改本地逻辑时看。
+#
+# 机制（本地路径）：产物写到一个**不被运行进程占用**的 coder.exe.new，由外部看门狗（或手动
+# 触发）将其替换为 coder.exe 并重启。因此构建只需「编译 + 复制到 .new」，无需停进程/停看门狗。
 #
 # **门禁先行**（2026-10-31）：本脚本第一步就跑 `gates.ps1` 的完整门禁，任一失败即中止，
 # 不再继续编译。为什么要这样：
@@ -42,12 +63,21 @@
 #   因此这里做三件事：每 10s 一行心跳（含**实际占用核数**与 CPU 配额）、把官方
 #   亲和性配额还原成全部核心、把优先级提到 AboveNormal。
 #
-# 用法：
-#   pwsh ./build.ps1                 # 完整构建（门禁 → 前端 → 后端 → 部署 .new）
-#   pwsh ./build.ps1 -SkipFrontend   # 跳过前端构建（前端源码未改动时用；门禁照跑）
-#   pwsh ./build.ps1 -NoGates        # 只诊断用：跳过门禁直接构建（**不要**用于交付）
-#   pwsh ./build.ps1 -NoPriorityGuard -NoAffinityFix   # 诊断用：复现被限速的原状
+# 用法（默认云端；下面这批是 `-Local` 路径的用法）：
+#   pwsh ./build.ps1 -Local              # 本机完整构建（门禁 → 前端 → 后端 → 部署 .new）
+#   pwsh ./build.ps1 -Local -SkipFrontend   # 跳过前端构建（前端源码未改动时用；门禁照跑）
+#   pwsh ./build.ps1 -Local -NoGates     # 只诊断用：跳过门禁直接构建（**不要**用于交付）
+#   pwsh ./build.ps1 -Local -NoPriorityGuard -NoAffinityFix   # 诊断用：复现被限速的原状
 param(
+    # 本地编译（诊断用）。**默认不走这条路径**：默认把 release 编译交给云端 GitHub Actions，
+    # 本机只推送与下载，否则 12 个核会被吃满、桌面卡顿。
+    [switch]$Local,
+    # 云端路径：同时云端跑全套门禁（gates.yml，3 分片并行，与编译并行）。
+    [switch]$WithGates,
+    # 云端路径：只编译并下载，不动 dist\coder\coder.exe.new（默认会部署并等看门狗重启）。
+    [switch]$NoDeploy,
+    # 云端路径：不自动删除旧 run / artifact（默认保留最近 3 次）。
+    [switch]$NoPrune,
     [switch]$SkipFrontend,
     # 仅供诊断/反向对照：跳过开工前的门禁。交付路径上绝不要用它 ——
     # 它绕过的正是「测试不过就不构建」这条保证。
@@ -64,6 +94,30 @@ $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
 $Dist = Join-Path $Root 'dist\coder'
 
+# ---------- 默认路径：云端编译（本机不跑 cargo） ----------
+# 这里只做三件事：参数互斥校验 → 转调 tools/cloud-build.ps1 → 把它的退出码原样传出去。
+# 重活全在 workflow 里（.github/workflows/build-windows.yml 与 gates.yml）。
+if (-not $Local) {
+    $localOnly = @()
+    if ($SkipFrontend) { $localOnly += '-SkipFrontend' }
+    if ($NoGates) { $localOnly += '-NoGates' }
+    if ($ForceGates) { $localOnly += '-ForceGates' }
+    if ($NoPriorityGuard) { $localOnly += '-NoPriorityGuard' }
+    if ($NoAffinityFix) { $localOnly += '-NoAffinityFix' }
+    if ($localOnly.Count -gt 0) {
+        throw "这些开关只对本地编译有效：$($localOnly -join ' / ')——云端路径不需要它们（连同 -Local 使用）"
+    }
+    $cloudArgs = @{}
+    if (-not $NoDeploy) { $cloudArgs['Deploy'] = $true }
+    if ($WithGates) { $cloudArgs['WithGates'] = $true }
+    if ($NoPrune) { $cloudArgs['NoPrune'] = $true }
+    & (Join-Path $Root 'tools\cloud-build.ps1') @cloudArgs
+    # 云端路径的退出码就是本脚本的退出码：cloud-build.ps1 在自己成功时显式 exit 0，
+    # 所以这里不会被上一条 git/gh 命令的残留退出码污染。
+    exit $LASTEXITCODE
+}
+
+# ---------- 本地路径（-Local）：以下为原有实现 ----------
 # 门禁步骤表 / 判据 / 汇总的唯一实现。dot-source 不执行任何步骤。
 . (Join-Path $Root 'gates.ps1')
 

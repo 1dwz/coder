@@ -1,0 +1,177 @@
+# 云端 Windows 编译：本地只「推送 / 下载」，release 编译不再占用本机 CPU。
+#
+# 为什么要把编译搬走：本机 12 核，`cargo build --release --workspace` 满载时桌面明显卡
+# （`build.ps1 -Local` 的 CPU 限流就是为此存在，代价是构建变慢）。
+# 把满载的十几分钟放进 GitHub 的 runner，本机只付推送与下载的几 MB 流量。
+#
+# ## 两条 workflow 的分工（并发点在哪）
+#
+#   build-windows.yml（本文件）       frontend(ubuntu) → build(windows) → artifact coder-windows
+#   gates.yml（门禁，按需触发）       frontend(ubuntu) → gate(windows) × 3 分片并行
+#
+#   · **前端放 ubuntu**：npm ci + vite build 与 Rust 无关，ubuntu runner 计费 1x 而且更快，
+#     产出 `frontend-dist` artifact 供 Windows job 用。build job 因此**不装 node_modules**。
+#   · **门禁在另一条 workflow**：push 触发的 run 带不了 input（「要不要跑门禁」是需要
+#     按需决定的开关），而两条 workflow 各有自己的 concurrency group，可以**同时**跑
+#     —— 门禁不阻塞产物下载。这就是「多并发」的落点。
+#
+# ## 三条硬约束（改本文件前先读，都是踩过的坑）
+#
+#   ① **产物只能是 Windows 二进制**：`crates/app` 有 `cfg(windows)` 专属依赖
+#      （windows-sys 的 Job Object / Toolhelp），ubuntu 编不出可部署的 coder.exe。
+#   ② **dist 必须先于任何 cargo 步骤存在**：`crates/app/src/routes/mod.rs` 用
+#      `#[folder = "../../frontend/dist"]` 把 dist 编进 exe（rust-embed），dist 缺失时
+#      clippy / test / build **全部**编译失败。所以 build job 先下载前端产物。
+#   ③ **缓存是验收标准，不是优化**：冷跑十几分钟全在 334 个 crate 的依赖编译上。
+#      验收「第二次跑明显快于第一次」，而不是「编出产物」。
+#
+# 触发：`push`（推上来就编）+ `workflow_dispatch`（不改代码重编）。两者同时写会双跑，
+# 同一 commit 两个 run 抢同一个 cache key 会谁都存不上，因此配 `concurrency.cancel-in-progress`。
+# 本地脚本（tools/cloud-build.ps1）先等 push 触发的 run，等不到才 dispatch。
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# 一个分支同一时刻只跑一个 run：连续推送时旧 run 自动取消，不会两份并行编译互抢 cache key。
+# （concurrency 是 run 级，同一个 run 内的多个 job / matrix 分片不受它影响。）
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI 里关掉增量：缓存命中靠 target 目录；增量数据在 CI 只是体积负担。
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: '1'
+  # **必须 100**：本仓 `cpu-guard.ps1` 默认只给 67% 的核（留核给桌面），那是为本机设计
+  # 的；在 CI 上照用等于把 4 核 runner 砍成 2 核，编译时间翻倍。
+  CODER_CPU_PERCENT: '100'
+
+jobs:
+  # ---------- 1. 前端产物（ubuntu，1x 计费） ----------
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: npm ci
+        working-directory: frontend
+        run: npm ci --no-fund --no-audit
+
+      # vite 的 `__BUILD__` 在构建期跑 `git rev-parse --short HEAD`，
+      # 所以 checkout 必须保留 .git —— 否则前端与后端算出的 build id 不等的
+      # 症状是界面恒亮「新版本已部署 · 刷新」（ADR-19 的反向故障）。
+      - name: vite build
+        working-directory: frontend
+        run: npm run build
+
+      - name: upload frontend-dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist/
+          retention-days: 2
+          if-no-files-found: error
+
+  # ---------- 2. 编译 release 产物 ----------
+  build:
+    needs: [frontend]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # fetch-depth 1 够用：build.rs 只跑 `git rev-parse --short HEAD` 与
+      # `git status --porcelain`。但**不能连 .git 都不要**——没有 .git 时
+      # CODER_BUILD 退化成编译时间戳，与前端 __BUILD__ 永久不等。
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # cargo 侧唯一缓存（restore + save 由它处理）。key 含 Cargo.lock 哈希与 rustc 版本，
+      # 依赖不变时只重编本仓 crate —— 这是「热跑分钟级」的全部来源。
+      # `cache-on-failure: true` 对应「编译炸了也别重下依赖」：单步 actions/cache 的
+      # post-save 只在 job 成功时跑，那正是「连错 5 次 = 重下 5 次」的机制。
+      - name: cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          shared-key: release-windows
+          cache-on-failure: true
+
+      - name: 取前端产物（dist 缺失则 rust-embed 编译失败）
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      # 不装 node_modules：dist 已由 frontend job 产出，这一步只编译 Rust。
+      - name: cargo build --release
+        run: cargo build --release --workspace
+
+      # 产物冒烟：证明 exe 真能跑起来（`--version` 在任何副作用之前返回，
+      # 见 crates/app/src/boot.rs），而不是「编译成功但启动即退」。
+      - name: 产物冒烟（--version / --help）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target/release/coder.exe'
+          if (-not (Test-Path $exe)) { throw "构建产物不存在: $exe" }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version 退出码 $LASTEXITCODE" }
+          & $exe --help | Select-Object -First 5
+          if ($LASTEXITCODE -ne 0) { throw "--help 退出码 $LASTEXITCODE" }
+
+      # 打包：exe + build-info.json。info 里的 sha 是本地脚本校验
+      # 「下载到的产物就是本地 HEAD 那一份」的唯一依据——没有它只能靠文件名猜。
+      - name: 打包 artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item target/release/coder.exe out/coder.exe
+          $porcelain = @(git status --porcelain --untracked-files=no)
+          $file = Get-Item out/coder.exe
+          $info = [ordered]@{
+            sha          = (git rev-parse HEAD)
+            short        = (git rev-parse --short HEAD)
+            dirty        = ($porcelain.Count -gt 0)
+            ref          = '${{ github.ref }}'
+            trigger      = '${{ github.event_name }}'
+            run_id       = '${{ github.run_id }}'
+            run_number   = '${{ github.run_number }}'
+            rustc        = (& rustc --version)
+            cargo        = (& cargo --version)
+            built_at_utc = (Get-Date).ToUniversalTime().ToString('o')
+            exe_bytes    = $file.Length
+            exe_sha256   = (Get-FileHash out/coder.exe -Algorithm SHA256).Hash.ToLower()
+          }
+          $info | ConvertTo-Json | Set-Content -Path out/build-info.json -Encoding utf8
+          Get-Content out/build-info.json
+
+      - name: upload coder-windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: coder-windows
+          path: out/
+          # 产物下载到本地后云端留着只占账户 500MB artifact 池（与 Packages 共享），
+          # 池满的表现是「后期每轮 upload 都失败」。本地脚本下完就删 run，这里留 2 天兜底。
+          retention-days: 2
+          if-no-files-found: error
+
+

@@ -1,0 +1,360 @@
+# tools/cloud-build.ps1 — 让 GitHub Actions 编 Windows 产物，本机只推送与下载。
+#
+# 为什么有这个脚本：本机 12 核，`cargo build --release --workspace` 满载时桌面明显卡。
+# `build.ps1 -Local` 用 CPU 限流缓解（代价是慢 20%），本脚本直接把满载负载搬去云端。
+# 云端产物是**同一个 Windows 二进制**（不是 Linux 交叉产物）：`crates/app` 有
+# `cfg(windows)` 专属依赖，只有 windows runner 编得出可部署的 coder.exe。
+#
+# 一轮的成本结构（这才是脚本存在的意义，不是「能编出东西」）：
+#   冷跑：cargo 依赖树 334 crate 全编 → 十几分钟（云端 4 核，与本地 12 核不可比）
+#   热跑：rust-cache 命中 → 只编改动的 crate → 分钟级
+# 缓存属于**仓库 + ref**：所以固定推 `origin` 的 `main`，不要中途改名或换分支，
+# 换了 = 缓存清零，第一轮又变冷跑。
+#
+# 与 build.ps1 的关系：`build.ps1`（默认）就是调用本脚本的薄封装；
+# `build.ps1 -Local` 才是本机编译路径（诊断 / 排查产物差异时用）。
+#
+# 用法：
+#   pwsh ./tools/cloud-build.ps1                  # 推送 → 触发 → 等待 → 下载到 ..\cloudbuild-downloads\coder
+#   pwsh ./tools/cloud-build.ps1 -Deploy          # 下完写 dist\coder\coder.exe.new（看门狗接管重启）
+#   pwsh ./tools/cloud-build.ps1 -WithGates       # 同时云端跑门禁（独立 workflow，3 分片并行）
+#   pwsh ./tools/cloud-build.ps1 -Rerun           # 不改代码重编一次
+#   pwsh ./tools/cloud-build.ps1 -DryRun          # 只打印将要做什么
+param(
+    # 只下载不推送（HEAD 已在远端时仍会 dispatch 一次：push 没变化不会触发 run）
+    [switch]$NoPush,
+    # 不改代码，直接再编一次
+    [switch]$Rerun,
+    # 同时触发云端门禁（gates.yml）。门禁与编译是两条独立 workflow，**并行**跑，
+    # 两边都绿才下载产物 —— 这就是「多并发」的落点：门禁不阻塞产物。
+    [switch]$WithGates,
+    # 下载完成后写 dist\coder\coder.exe.new —— **这会触发看门狗替换并重启 coder**，
+    # 当前会话会被打断（预期行为，`recover_runs` 会续跑）。默认关闭：只下载不部署。
+    [switch]$Deploy,
+    # 只打印计划，不执行 git / gh / 文件写入
+    [switch]$DryRun,
+    # 允许工作树有未提交改动。云端编的是 HEAD，未提交的改动**不在**产物里，
+    # 所以默认拒绝——避免「本地看着改了、部署上去却没生效」这种最难查的偏差。
+    [switch]$AllowDirty,
+    [string]$Workflow = 'build-windows.yml',
+    [string]$GatesWorkflow = 'gates.yml',
+    [string]$Branch = 'main',
+    [string]$Remote = 'origin',
+    # 下载根目录；实际落在 <OutRoot>\<short-sha>\
+    [string]$OutRoot = '',
+    # 等待上限（分钟）。门禁 3 片并行时通常先于编译完成，这个上限看最慢的那条。
+    [int]$TimeoutMinutes = 60,
+    # 跑完保留最近几次 run（更早的删掉；账户 artifact 池只有 500MB，与 Packages 共享）
+    [int]$KeepRuns = 3,
+    [switch]$NoPrune
+)
+
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path -Parent $PSScriptRoot
+if (-not $OutRoot) { $OutRoot = Join-Path (Split-Path -Parent $Root) 'cloudbuild-downloads\coder' }
+
+function Info($msg) { Write-Host $msg -ForegroundColor Cyan }
+function Note($msg) { Write-Host "    $msg" -ForegroundColor DarkGray }
+function Warn($msg) { Write-Host "    $msg" -ForegroundColor Yellow }
+
+# ---------- 0. 环境 ----------
+# gh 走 Go 的 TLS，不需要代理；**git 走 schannel，本机直连必炸**
+#（`schannel: failed to receive handshake`），所以 git 操作前必须设代理。
+foreach ($tool in 'gh', 'git') {
+    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "缺少工具: $tool（gh 见 https://cli.github.com）" }
+}
+if (-not $env:HTTP_PROXY) { $env:HTTP_PROXY = 'http://127.0.0.1:7897' }
+if (-not $env:HTTPS_PROXY) { $env:HTTPS_PROXY = 'http://127.0.0.1:7897' }
+# gh 默认「未登录」但 token 其实在 Windows 凭据管理器里，显式注入环境变量。
+if (-not $env:GH_TOKEN) {
+    $token = (& gh auth token 2>$null | Out-String).Trim()
+    if (-not $token) { throw "拿不到 GitHub token：先执行 gh auth login，或设 `$env:GH_TOKEN" }
+    $env:GH_TOKEN = $token
+}
+
+$repo = (& gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
+$login = (& gh api user --jq .login).Trim()
+Info "==> 云端编译（$repo，身份=$login，分支=$Branch$(if ($WithGates) { '，含门禁' }))"
+
+# ---------- 1. 源码状态：云端编的是 HEAD，本地必须一致 ----------
+$headSha = (& git -C $Root rev-parse HEAD | Out-String).Trim()
+$headShort = (& git -C $Root rev-parse --short HEAD | Out-String).Trim()
+$dirty = @(& git -C $Root status --porcelain --untracked-files=no)
+Note "HEAD = $headShort（$headSha）"
+if ($dirty.Count -gt 0) {
+    if (-not $AllowDirty) {
+        Warn "工作树有 $($dirty.Count) 个未提交改动："
+        $dirty | Select-Object -First 10 | ForEach-Object { Warn "  $_" }
+        throw "云端只会编 HEAD 里的代码。要么提交后再跑，要么加 -AllowDirty（产物不含未提交改动）。"
+    }
+    Warn "工作树有 $($dirty.Count) 个未提交改动，-AllowDirty 允许继续：产物**不含**这些改动。"
+}
+
+# ---------- 2. 本地与远端的关系 ----------
+& git -C $Root fetch $Remote --quiet
+if ($LASTEXITCODE -ne 0) { throw "git fetch 失败（exit=$LASTEXITCODE）：本机 git 走 schannel，直连会报 handshake 失败，确认代理 127.0.0.1:7897 在跑" }
+$remoteSha = (& git -C $Root rev-parse --verify --quiet "$Remote/$Branch" | Out-String).Trim()
+if (-not $remoteSha) { throw "远端没有分支 $Remote/$Branch：先 git push -u $Remote HEAD:$Branch" }
+$ahead = [int]((& git -C $Root rev-list --count "$Remote/$Branch..HEAD" | Out-String).Trim())
+$behind = [int]((& git -C $Root rev-list --count "HEAD..$Remote/$Branch" | Out-String).Trim())
+Note "$Remote/$Branch = $($remoteSha.Substring(0, 7))，本地领先 $ahead / 落后 $behind"
+if ($behind -gt 0) {
+    throw "本地落后远端 $behind 个提交：先 git pull --rebase 再跑（否则推送会被拒，或把远端历史覆盖掉）"
+}
+
+if ($DryRun) {
+    Info "==> -DryRun：将会执行"
+    Note "1) $(if ($ahead -gt 0 -and -not $NoPush -and -not $Rerun) { "git push $Remote HEAD:$Branch（领先 $ahead 个提交）" } else { "不推送，直接 dispatch" })"
+    Note "2) gh workflow run $Workflow --ref $Branch"
+    if ($WithGates) { Note "3) gh workflow run $GatesWorkflow --ref $Branch（与编译并行，3 分片）" }
+    Note "4) 并行等待，上限 $TimeoutMinutes 分钟"
+    Note "5) gh run download -n coder-windows -D $OutRoot\$headShort"
+    Note "6) 校验 build-info.json 的 sha == $headSha，且 coder.exe 内含 CODER_BUILD=$headShort"
+    if ($Deploy) { Note "7) 写 dist\coder\coder.exe.new（看门狗会替换并重启 coder）" }
+    return
+}
+
+# ---------- 3. 推送（push 本身触发 build-windows） ----------
+$pushed = $false
+if ($NoPush -or $Rerun) {
+    Note "跳过推送（$(if ($Rerun) { '-Rerun' } else { '-NoPush' })）"
+} elseif ($ahead -gt 0) {
+    Info "==> 推送 $ahead 个提交到 $Remote/$Branch"
+    & git -C $Root push $Remote "HEAD:$Branch"
+    if ($LASTEXITCODE -ne 0) { throw "git push 失败（exit=$LASTEXITCODE）" }
+    $pushed = $true
+    $remoteSha = $headSha
+} else {
+    Note "远端已是 $headShort，无需推送"
+}
+
+# ---------- 4. 找到 / 触发两个 run ----------
+function Get-WorkflowRuns([string]$name, [int]$limit = 20) {
+    $json = & gh run list --repo $repo --workflow $name --branch $Branch --limit $limit `
+        --json databaseId,headSha,status,conclusion,createdAt,event 2>$null
+    if (-not $json) { return @() }
+    return @($json | ConvertFrom-Json)
+}
+
+function Dispatch-Workflow([string]$name) {
+    # 推送后 GitHub 需要几秒索引新 workflow 文件；首次加 workflow 时必然 404，
+    # 这里重试而不是让人工再敲一遍。
+    $tries = 0
+    while ($true) {
+        $tries++
+        & gh workflow run $name --repo $repo --ref $Branch
+        if ($LASTEXITCODE -eq 0) { return }
+        if ($tries -ge 4) { throw "gh workflow run $name 连续失败 $tries 次（远端 $Branch 上是否已有该文件？）" }
+        Warn "dispatch $name 失败，等待 GitHub 索引后重试（$tries/4）…"
+        Start-Sleep -Seconds 6
+    }
+}
+
+function Wait-NewRun([string]$name, [datetime]$deadline) {
+    while ((Get-Date) -lt $deadline) {
+        $r = Get-WorkflowRuns $name | Where-Object { $_.headSha -eq $headSha } | Select-Object -First 1
+        if ($r) { return $r }
+        Start-Sleep -Seconds 5
+    }
+    return $null
+}
+
+# build：push 触发的那个 run 优先（不重复触发、不浪费额度）。
+$buildRun = $null
+if ($Rerun) {
+    $buildRun = Get-WorkflowRuns $Workflow | Select-Object -First 1
+} elseif ($pushed) {
+    $buildRun = Wait-NewRun $Workflow (Get-Date).AddSeconds(90)
+    if ($buildRun) { Note "push 触发的 run 已出现：$($buildRun.databaseId)" }
+}
+if (-not $buildRun) {
+    Info "==> 触发 $Workflow"
+    Dispatch-Workflow $Workflow
+    $buildRun = Wait-NewRun $Workflow (Get-Date).AddSeconds(120)
+}
+if (-not $buildRun) { throw "找不到本 commit（$headShort）对应的 $Workflow run：去 $repo 的 Actions 页确认 workflow 存在且已启用" }
+
+$runs = [ordered]@{ 'build' = $buildRun.databaseId }
+
+# gates：独立 workflow，与 build 并行。即使 push 已触发 build，门禁也要显式 dispatch
+# （push 触发的 run 带不了 input，而且两条 workflow 各有自己的 concurrency group，不互相取消）。
+if ($WithGates) {
+    Info "==> 触发 $GatesWorkflow（与编译并行）"
+    Dispatch-Workflow $GatesWorkflow
+    $gateRun = Wait-NewRun $GatesWorkflow (Get-Date).AddSeconds(120)
+    if (-not $gateRun) { throw "找不到本 commit 对应的 $GatesWorkflow run" }
+    $runs['gates'] = $gateRun.databaseId
+}
+
+Info ("==> 等待：{0}（上限 {1} 分钟；进度见 {2}/actions）" -f `
+    (($runs.Keys | ForEach-Object { "$_=$($runs[$_])" }) -join '，'), $TimeoutMinutes, $repo)
+$started = Get-Date
+
+# 轮询而不是 `gh run watch`：watch 在 pwsh 下是全屏刷新（重定向时是一堆控制序列），
+# 多 run 并行时也拼不起来；这里每 20s 打一行真实状态，退出码自己判。
+$final = @{}
+$lastLine = ''
+$deadline = $started.AddMinutes($TimeoutMinutes)
+while ((Get-Date) -lt $deadline) {
+    $allDone = $true
+    $parts = @()
+    foreach ($k in $runs.Keys) {
+        $d = & gh run view $runs[$k] --repo $repo --json status,conclusion,jobs | ConvertFrom-Json
+        $final[$k] = $d
+        if ($d.status -ne 'completed') { $allDone = $false }
+        $step = @($d.jobs | ForEach-Object { $_.steps } | Where-Object { $_.status -eq 'in_progress' } | Select-Object -First 1)
+        $parts += ("{0}={1}" -f $k, $(if ($d.status -eq 'completed') { $d.conclusion } elseif ($step.Count) { "跑 $($step[0].name)" } else { $d.status }))
+    }
+    $line = ("[{0,4:N0}s] {1}" -f ((Get-Date) - $started).TotalSeconds, ($parts -join ' | '))
+    if ($line -ne $lastLine) { Note $line; $lastLine = $line }
+    if ($allDone) { break }
+    Start-Sleep -Seconds 20
+}
+
+$elapsed = ((Get-Date) - $started).TotalSeconds
+Info ("==> 结论（本次等待 {0:N0}s）" -f $elapsed)
+foreach ($k in $runs.Keys) {
+    $c = if ($final[$k]) { $final[$k].conclusion } else { '未完成/超时' }
+    Write-Host ("    {0,-6} {1}" -f $k, $c) -ForegroundColor $(if ($c -eq 'success') { 'Green' } else { 'Yellow' })
+}
+
+# 分步耗时表：调缓存策略的唯一依据（先量，再优化；不要凭直觉加缓存）。
+foreach ($k in $runs.Keys) {
+    $stepRows = & gh api "repos/$repo/actions/runs/$($runs[$k])/jobs" --jq '.jobs[].steps[] | "\(.number)\t\(((.completed_at|fromdate)-(.started_at|fromdate)))\t\(.name)"' 2>$null
+    if (-not $stepRows) { continue }
+    Write-Host ''
+    Write-Host "    $k 分步耗时（秒）" -ForegroundColor DarkGray
+    foreach ($row in ($stepRows -split "`n" | Where-Object { $_.Trim() })) {
+        $p = $row -split "`t"
+        if ($p.Count -ge 3) { Write-Host ("    {0,5}s  {1}" -f $p[1], $p[2]) -ForegroundColor DarkGray }
+    }
+}
+Write-Host ''
+
+$failed = @($runs.Keys | Where-Object { -not $final[$_] -or $final[$_].conclusion -ne 'success' })
+if ($failed.Count -gt 0) {
+    foreach ($k in $failed) {
+        Warn "$k 未成功（$(if ($final[$k]) { $final[$k].conclusion } else { '超时未完成' })）："
+        $log = & gh run view $runs[$k] --repo $repo --log-failed 2>$null
+        if ($log) { ($log -split "`n" | Select-Object -Last 200) | ForEach-Object { Write-Host "    $_" } }
+        else { Warn "  （gh 没给出失败日志，直接看 $repo/actions/runs/$($runs[$k])）" }
+    }
+    throw "云端未通过：$($failed -join ', ')"
+}
+
+# ---------- 5. 下载产物 ----------
+$dest = Join-Path $OutRoot $headShort
+if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+Info "==> 下载 artifact 到 $dest"
+& gh run download $runs['build'] --repo $repo --name coder-windows --dir $dest
+if ($LASTEXITCODE -ne 0) { throw "artifact 下载失败（exit=$LASTEXITCODE）" }
+
+$exe = Join-Path $dest 'coder.exe'
+$infoPath = Join-Path $dest 'build-info.json'
+if (-not (Test-Path $exe)) { throw "artifact 里没有 coder.exe：$dest" }
+if (-not (Test-Path $infoPath)) { throw "artifact 里没有 build-info.json：$dest" }
+$info = Get-Content $infoPath -Raw | ConvertFrom-Json
+
+# ---------- 6. 校验：下载到的东西到底是不是本地 HEAD 那一份 ----------
+# 三层证据，缺一不可（只比对文件名等于什么都没验）：
+#   ① build-info.json 的 sha 必须等于本地 HEAD；
+#   ② 云端不应标记 dirty（我们拒绝未提交改动，除非 -AllowDirty）；
+#   ③ 二进制里必须真的含这个 short sha —— CODER_BUILD 是 option_env! 编进去的字符串，
+#      这是「产物由这份源码编出来」在字节层面的证据，而不是流程上的假设。
+$fail = @()
+if ($info.sha -ne $headSha) { $fail += "build-info.sha=$($info.sha) 与本地 HEAD=$headSha 不一致" }
+if ($info.dirty -and -not $AllowDirty) { $fail += '云端构建标记为 dirty（源码在云端被改过？）' }
+$bytes = [System.IO.File]::ReadAllBytes($exe)
+$hay = [System.Text.Encoding]::Latin1.GetString($bytes)
+if ($hay.IndexOf($headShort, [StringComparison]::Ordinal) -lt 0) {
+    $fail += "coder.exe 里找不到 $headShort（CODER_BUILD 未嵌入该提交？）"
+}
+if ($fail.Count -gt 0) {
+    $fail | ForEach-Object { Warn "✗ $_" }
+    throw "产物校验失败：这份 coder.exe 不能证明是本地 HEAD（$headShort）编出来的"
+}
+$sizeMb = [math]::Round($info.exe_bytes / 1MB, 1)
+Write-Host ("    ✓ 校验通过：sha=$($info.short)、未标记 dirty、二进制内含 CODER_BUILD" ) -ForegroundColor Green
+Write-Host ("    coder.exe {0} MB，sha256 {1}" -f $sizeMb, $info.exe_sha256) -ForegroundColor DarkGray
+Write-Host ("    云端工具链：{0} / node {1}" -f ($info.rustc -replace '^rustc ', ''), $info.node) -ForegroundColor DarkGray
+
+# ---------- 7. 部署（可选） ----------
+if ($Deploy) {
+    $distDir = Join-Path $Root 'dist\coder'
+    $newFile = Join-Path $distDir 'coder.exe.new'
+    New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+    # 覆盖 .new 之前确认没有别的构建正在写它（build.ps1 -Local 与并发会话都可能写）
+    if (Test-Path $newFile) {
+        $age = ((Get-Date) - (Get-Item $newFile).LastWriteTime).TotalSeconds
+        if ($age -lt 120) { throw "dist\coder\coder.exe.new 刚被写过（${age}s 前），另一个构建可能正在部署；等它完成再跑" }
+    }
+    Copy-Item $exe $newFile -Force
+    Info "==> 已写入 $newFile，等待看门狗替换并重启"
+    # 验证时间线落盘：重启会杀掉本脚本的父进程，落盘日志是事后唯一取证
+    $logFile = Join-Path $Root '.tmp\cloud-build-deploy.log'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $logFile) | Out-Null
+    $log = { param($m) Add-Content -Path $logFile -Value ("{0:yyyy-MM-dd HH:mm:ss.fff} $m" -f (Get-Date)) }
+    & $log "cloud-build 部署开始：$headShort（build run $($runs['build'])）"
+
+    $t0 = Get-Date
+    $consumed = $false
+    while (((Get-Date) - $t0).TotalSeconds -lt 60) {
+        if (-not (Test-Path $newFile)) { $consumed = $true; break }
+        Start-Sleep -Milliseconds 300
+    }
+    if (-not $consumed) {
+        & $log 'FAIL: .new 60s 未被消费'
+        Warn 'coder.exe.new 60 秒未被消费：外部看门狗可能没在运行。产物已就位，看门狗恢复后会自动接管；本次部署尚未生效。'
+        exit 1
+    }
+    & $log (".new 已被消费（+{0:N1}s）" -f ((Get-Date) - $t0).TotalSeconds)
+    Note (".new 已被消费（{0:N1}s）" -f ((Get-Date) - $t0).TotalSeconds)
+
+    $healthUrl = "http://127.0.0.1:$($env:CODER_PORT ?? '7610')/api/health"
+    $healthy = $null
+    while (((Get-Date) - $t0).TotalSeconds -lt 120) {
+        try {
+            $r = Invoke-RestMethod -Uri $healthUrl -Method GET -TimeoutSec 3 -ErrorAction Stop
+            if ($r.status) { $healthy = $r; break }
+        } catch { Start-Sleep -Milliseconds 500 }
+    }
+    if (-not $healthy) {
+        & $log 'FAIL: /api/health 120s 未应答'
+        Warn "产物已被消费但 $healthUrl 120 秒内未应答：新进程可能启动失败（见 %APPDATA%\coder\logs\coder.log）"
+        exit 1
+    }
+    # 部署后的**真实**版本读数：新进程自报的 build 必须等于刚下的这个 commit。
+    # 不核对这一步，「新版本已部署」提示是否消除就只能靠刷页面猜。
+    $liveBuild = $healthy.build
+    & $log "部署生效：/api/health build=$liveBuild（期望 $headShort）"
+    if ($liveBuild -and $liveBuild -notlike "$headShort*") {
+        Warn "/api/health 报 build=$liveBuild，期望 $headShort —— 可能看门狗尚未完成重启，稍后自查"
+    } else {
+        Note ("✓ 部署已生效：/api/health build=$liveBuild（全程 {0:N1}s）" -f ((Get-Date) - $t0).TotalSeconds)
+    }
+}
+
+# ---------- 8. 清理：artifact 池是账户级 500MB，不主动清后期必然 upload 失败 ----------
+if (-not $NoPrune) {
+    $keep = @($runs.Keys | ForEach-Object { $runs[$_] })
+    foreach ($wf in @($Workflow, $GatesWorkflow)) {
+        $live = @(Get-WorkflowRuns $wf | Where-Object { -not ($keep -contains $_.databaseId) })
+        $stale = $live | Select-Object -Skip ([math]::Max(0, $KeepRuns - 1))
+        foreach ($r in $stale) {
+            & gh run delete $r.databaseId --repo $repo 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { Note "已删除旧 run $($r.databaseId)（$wf, $($r.createdAt)）" }
+        }
+    }
+}
+
+Info '==> 完成'
+Write-Host "    产物目录：$dest" -ForegroundColor Green
+if (-not $Deploy) {
+    Write-Host '    未部署（默认只下载）。要部署：pwsh ./tools/cloud-build.ps1 -NoPush -Deploy' -ForegroundColor DarkGray
+}
+
+# 显式 exit 0：上面最后几条命令是 `gh run delete … 2>$null`，失败时会把 $LASTEXITCODE
+# 留成非 0。调用方（build.ps1）拿 $LASTEXITCODE 当本脚本的成败，不清零就会把一次
+# 完全成功的构建报成失败。
+exit 0
