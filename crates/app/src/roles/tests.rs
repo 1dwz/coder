@@ -287,3 +287,105 @@ fn 内置角色元数据完整且入口划分正确() {
         );
     });
 }
+
+/// 随二进制发给**每一个工作区**的内置正文：身份正文、基础规则、内置角色。
+///
+/// 与 `frontend/gates/builtinRuleScope.test.mjs` 同一套靶子。**动态收集**：新增一份正文
+/// 自动进判据，手写清单的失效形态是静默的（新文件永久不参与，而门禁照样全绿）。
+fn builtin_bodies() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = vec![(
+        "Default.md".to_string(),
+        crate::prompt_builtin::DEFAULT_ROLE.to_string(),
+    )];
+    for dir in ["src/rules/builtin/base", "src/prompt_builtin/roles"] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        let mut paths: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "md"))
+            .collect();
+        paths.sort();
+        for p in paths {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                out.push((format!("{dir}/{name}"), text));
+            }
+        }
+    }
+    out
+}
+
+/// 内置正文提到的角色 id 必须**真的能被派**，否则同一行必须写明它不可派。
+///
+/// 守的失败模式（本仓真实发生过，是「角色几乎不主动申请队友」的直接成因之一）：
+/// `Default.md` 曾写「多写域并行拆解（`orchestrator`）」，而 `orchestrator` 是入口角色、
+/// `dispatchable: false`——模型照着正文派一次就拿到报错，之后往往不再尝试派发，
+/// 整条并行链路就此静默失效，而没有任何报错指向那行正文。正文里的角色 id 与角色池的
+/// `dispatchable` 是两个各自漂移的事实，只有机械判据能把它们钉在一起。
+///
+/// 判据只认**反引号包裹的 token**：那是角色 id 在正文里的唯一写法，也是模型会照抄的形态。
+/// 不可派发的角色并非不能出现（`orchestrator` 本来就是「派活的那一方」），但同一行必须
+/// 交代它不可派——那才是有用的说明，而不是一句会导致失败的指令。
+///
+/// 反向对照（已实测）：把 `Default.md` 里的「（入口角色，不能派成队友）」改回
+/// 「（`orchestrator`）」→ 本用例点名该文件与该行行号。
+#[test]
+fn 内置正文提到的角色必须真能派发() {
+    with_data_dir(|_| {
+        let bodies = builtin_bodies();
+        // 自检：路径漂了就会对着空集报绿，这是本仓记过的假绿形态。
+        assert!(
+            bodies.len() >= 6 && bodies.iter().any(|(n, _)| n == "Default.md"),
+            "只收集到 {} 份内置正文（身份正文必须在内），路径漂了本判据就不守任何东西: {:?}",
+            bodies.len(),
+            bodies.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+        );
+
+        let all: Vec<String> = list().into_iter().map(|r| r.id).collect();
+        let can: Vec<String> = dispatchable().into_iter().map(|r| r.id).collect();
+        // 「同一行交代清楚」的判法：命中任一说明词即视为已交代（中英文各留两种写法）。
+        const NOTES: [&str; 6] = [
+            "不可派发",
+            "不能派",
+            "入口角色",
+            "派不了",
+            "cannot be dispatched",
+            "entry role",
+        ];
+
+        let mut bad = Vec::new();
+        for (name, body) in &bodies {
+            for (i, line) in body.lines().enumerate() {
+                // 反引号内的片段 = 奇数位；`skip(1).step_by(2)` 正好取到它们。
+                let hits: Vec<&str> = line
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .map(str::trim)
+                    .filter(|tok| {
+                        all.iter().any(|id| id == tok) && !can.iter().any(|id| id == tok)
+                    })
+                    .collect();
+                if !hits.is_empty() && !NOTES.iter().any(|n| line.contains(n)) {
+                    bad.push(format!(
+                        "{name}:{} 提到 `{}`，但这一行没说它不可派发\n      {}",
+                        i + 1,
+                        hits.join("` / `"),
+                        line.trim()
+                    ));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "内置正文在引导模型去派一个派不了的角色（它会照做，然后拿到报错并不再尝试）：\n  - {}",
+            bad.join("\n  - ")
+        );
+    });
+}

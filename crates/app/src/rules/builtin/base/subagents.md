@@ -21,13 +21,43 @@ A teammate is a real, named child session with a fixed role. It is **not** a one
 - Dismissal deletes the session and its whole history; it is irreversible. Use it only when the
   teammate is no longer needed. `force=true` stops a running teammate first.
 
-Reuse a teammate for follow-up work instead of applying for a new one for every small task.
-Apply for a new teammate only when the work is independent enough to run in parallel.
+### Solo is a decision, not the default
+
+A teammate is a real execution lane. Using it is a decision you state out loud, never a reward
+reserved for work that already looks huge. Before starting anything that spans more than one file,
+run one check:
+
+- Answering it needs several unfamiliar files, call chains or upstream docs → dispatch
+  `role="researcher"` and keep your own part moving meanwhile.
+- It changes two or more write domains that share no files → one teammate per domain, in parallel,
+  with the shared contract agreed before the first dispatch.
+- The change is large, or touches data, auth or another irreversible path → dispatch
+  `role="reviewer"` over the finished diff once your own verification passes.
+- Two or more mutually exclusive designs exist and choosing wrong is expensive → dispatch
+  `role="architect"` for the trade-off before any code is written.
+- The same mechanical edit repeats across many sites → one teammate, one dispatch, one report.
+
+Stay solo when the whole job is one file, one step, one runnable check, or the answer is already in
+front of you. That is a valid outcome. What is not valid is silently grinding through a multi-day job
+alone: if you keep it solo although the work did span several files, say so in one line and say why.
+
+### Handling out work does not mean waiting idle
+
+A dispatch returns a handle, not a result. Send the work, go do your own part, collect with
+`wait_teammate` afterwards — never dispatch and then sit idle, and never wait on one teammate while
+another could already be starting. Collecting one at a time throws away the parallelism that
+justified the dispatch in the first place.
+
+- A `wait_teammate` timeout is not a failure: it reports progress and hands control back. Continue
+  your own work, wait again later, or end your turn — a finished teammate's conclusion is delivered
+  back to you either way.
+- `list_teammates` before applying for another one: a teammate from an earlier round takes
+  follow-up work through `assign_task`, and the roster is finite.
 
 ### File and metadata
 - One role per markdown file. The file name without its extension is the role id (`architect.md` → `architect`).
 - Frontmatter recognizes three keys: `name` (display name), `description` (when to dispatch this role), and `dispatchable` (optional). Write the trigger in `description`; do not restate the title. `dispatchable` only matters when it is `false`: that keeps the role out of the dispatch list and makes dispatch attempts fail with a reason, because the role needs something a teammate session does not have (the question channel, or the tools to run other teammates). Omit the key otherwise.
-- A built-in professional role (`architect`, `reviewer`, `researcher`, `orchestrator`) must contain three sections: `## 职责边界`, `## 输入契约`, and `## 输出契约`. A user role intended for dispatch should use the same shape.
+- A built-in professional role (`architect`, `reviewer`, `researcher`, `orchestrator`) must contain three sections: `## 职责边界`, `## 输入契约`, and `## 输出契约`. A user role intended for dispatch should use the same shape — `orchestrator` is an entry role and cannot be dispatched, because a teammate session is not given the dispatch tools.
 - Built-in professional roles ship with the host. A user file with the same id is ignored; do not rely on overriding a built-in role.
 
 ### 职责边界
