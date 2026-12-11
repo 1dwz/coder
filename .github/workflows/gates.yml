@@ -39,6 +39,12 @@ env:
   # `cpu-guard.ps1` 默认只给 67% 的核（那是为本机桌面留核用的）。CI 上照用等于把
   # 4 核 runner 砍成 2 核，门禁时间翻倍。
   CODER_CPU_PERCENT: '100'
+  # **时区必须对齐本机（UTC+8）**：门禁里有两条按本地时间断言的用例——
+  # `clock::tests::落库时间戳为本地偏移`（Rust，读 chrono::Local = 系统时区）与
+  # `workspaceModel.test.ts::shortTime`（Node，读 TZ）。GitHub runner 默认 UTC，
+  # 不设的话这两条在云端必红，而本机永远绿 —— 那是环境差异，不是代码缺陷。
+  # 注意：`TZ` 只影响 Node；Rust 侧还要下面的 `tzutil` 把**系统**时区改掉。
+  TZ: Asia/Shanghai
 
 jobs:
   frontend:
@@ -98,9 +104,26 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # 系统时区（Rust `chrono::Local` 读的就是它，`TZ` 环境变量对 Rust 无效）。
+      # runner 是管理员，tzutil 可用。验证读数会打印在日志里。
+      - name: 设置系统时区（Asia/Shanghai）
+        shell: pwsh
+        run: |
+          tzutil /s "China Standard Time"
+          tzutil /g
+
+      # 门禁里的 `cargo audit` 在本机是装好的，云端 runner 没有 —— 而 gates.ps1 对
+      # 「命令不存在」的分流不一定能识别（实测云端直接 exit=101 判红）。用预编译二进制
+      # 安装（秒级，不是 `cargo install` 那几分钟源码编译）。
+      - name: 安装 cargo-audit（门禁步骤依赖它）
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
       # 门禁是 debug 产物（clippy / test），与 release 缓存分开，否则两边的 target
       # 会互相覆盖、谁都命中不了。三片共用同一个 shared-key：它们编的是同一份代码，
-      # 只是跑不同步骤，命中同一份 target 正是想要的。
+      # 只是跑不同步骤，命中同一份 target 正是想要的；并行写同一 key 时只有一份能存上
+      # （日志会出现 `Unable to reserve cache`）——**属预期，不是失败**。
       - name: cargo cache
         uses: Swatinem/rust-cache@v2
         with:

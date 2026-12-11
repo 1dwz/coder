@@ -115,6 +115,14 @@ if ($DryRun) {
 }
 
 # ---------- 3. 推送（push 本身触发 build-windows） ----------
+# **推送前先记下「已有的 run id」**：同一个 HEAD 可以有多轮 run（重编一次、门禁一次），
+# 只按 headSha 找「最新一个」会把上一轮的 run 当成这一轮触发的结果——那个 run 已 success 时
+# 会立刻假绿（并接着去下载旧的 artifact），已 failed 时会误报失败。这是验证过的真实缺陷。
+$baseline = @{}
+foreach ($wf in @($Workflow, $GatesWorkflow)) {
+    $baseline[$wf] = @(Get-WorkflowRuns $wf | ForEach-Object { $_.databaseId })
+}
+
 $pushed = $false
 if ($NoPush -or $Rerun) {
     Note "跳过推送（$(if ($Rerun) { '-Rerun' } else { '-NoPush' })）"
@@ -150,27 +158,27 @@ function Dispatch-Workflow([string]$name) {
     }
 }
 
-function Wait-NewRun([string]$name, [datetime]$deadline) {
+function Wait-NewRun([string]$name, [datetime]$deadline, [int[]]$Exclude = @()) {
     while ((Get-Date) -lt $deadline) {
-        $r = Get-WorkflowRuns $name | Where-Object { $_.headSha -eq $headSha } | Select-Object -First 1
+        $r = Get-WorkflowRuns $name |
+            Where-Object { $_.headSha -eq $headSha -and ($Exclude -notcontains $_.databaseId) } |
+            Select-Object -First 1
         if ($r) { return $r }
         Start-Sleep -Seconds 5
     }
     return $null
 }
 
-# build：push 触发的那个 run 优先（不重复触发、不浪费额度）。
+# build：push 触发的那个 run 优先（不重复触发、不浪费额度）。-Rerun / -NoPush 都走 dispatch。
 $buildRun = $null
-if ($Rerun) {
-    $buildRun = Get-WorkflowRuns $Workflow | Select-Object -First 1
-} elseif ($pushed) {
-    $buildRun = Wait-NewRun $Workflow (Get-Date).AddSeconds(90)
+if ($pushed) {
+    $buildRun = Wait-NewRun $Workflow (Get-Date).AddSeconds(90) $baseline[$Workflow]
     if ($buildRun) { Note "push 触发的 run 已出现：$($buildRun.databaseId)" }
 }
 if (-not $buildRun) {
     Info "==> 触发 $Workflow"
     Dispatch-Workflow $Workflow
-    $buildRun = Wait-NewRun $Workflow (Get-Date).AddSeconds(120)
+    $buildRun = Wait-NewRun $Workflow (Get-Date).AddSeconds(120) $baseline[$Workflow]
 }
 if (-not $buildRun) { throw "找不到本 commit（$headShort）对应的 $Workflow run：去 $repo 的 Actions 页确认 workflow 存在且已启用" }
 
@@ -181,7 +189,7 @@ $runs = [ordered]@{ 'build' = $buildRun.databaseId }
 if ($WithGates) {
     Info "==> 触发 $GatesWorkflow（与编译并行）"
     Dispatch-Workflow $GatesWorkflow
-    $gateRun = Wait-NewRun $GatesWorkflow (Get-Date).AddSeconds(120)
+    $gateRun = Wait-NewRun $GatesWorkflow (Get-Date).AddSeconds(120) $baseline[$GatesWorkflow]
     if (-not $gateRun) { throw "找不到本 commit 对应的 $GatesWorkflow run" }
     $runs['gates'] = $gateRun.databaseId
 }
