@@ -157,6 +157,11 @@ jobs:
             run_number   = '${{ github.run_number }}'
             rustc        = (& rustc --version)
             cargo        = (& cargo --version)
+            # target triple 必须记下来：本机是 `x86_64-pc-windows-gnu`（strip 生效，~25 MB），
+            # 云端是 `x86_64-pc-windows-msvc`（strip 在 MSVC 上被忽略，~32 MB 且依赖 VCRUNTIME140）。
+            # 不记它的话，「为什么产物相差 7 MB」会被当成构建退化去查。
+            target       = (((& rustc -vV) | Select-String '^host:') -replace '^host:\s*', '').Trim()
+            runner       = $env:RUNNER_OS
             built_at_utc = (Get-Date).ToUniversalTime().ToString('o')
             exe_bytes    = $file.Length
             exe_sha256   = (Get-FileHash out/coder.exe -Algorithm SHA256).Hash.ToLower()
