@@ -63,7 +63,14 @@ $targets = @(
 ) | Where-Object { Test-Path $_ }
 
 if (-not $targets) {
-    if (-not $Quiet) { Write-Host '没有找到任何 incremental 目录（可能从未构建过）' }
+    # 必须**无条件**说明 dry-run：门禁 `pruneTarget.test.mjs` 的③ 把「输出里有 dry-run
+    # 这三个字」当成「默认不删」的凭证。原先这一支只说「可能从未构建过」——本机永远走不到
+    # （总有增量目录），但在云端 runner 上不跑任何 cargo 步骤的分片里就是这条路径，
+    # 实测直接让门禁变红（2026-12-11）。
+    if (-not $Quiet) {
+        Write-Host '没有找到任何 incremental 目录（可能从未构建过）'
+        Write-Host '这是 **dry-run**：没有任何可回收量，也没删任何东西。' -ForegroundColor Yellow
+    }
     exit 0
 }
 
