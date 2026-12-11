@@ -1,5 +1,11 @@
 # 变更记录
 
+- **变更：编译默认在 GitHub Actions 完成，本机不再跑 release 编译**。`pwsh ./build.ps1` 现在推送代码
+  → 云端编译（前端在 ubuntu、后端在 windows）→ 下载 `coder.exe` → 校验后写 `dist\coder\coder.exe.new`
+  → 看门狗替换重启。本机 release 全量编译会在 40~100 秒内吃满 12 核、桌面卡顿，这是把它搬走的唯一理由。
+  门禁也能一起上云：`pwsh ./build.ps1 -WithGates`（3 分片并行，与编译**同时**跑）；诊断或云端不可用时用
+  `pwsh ./build.ps1 -Local` 回到本机路径。产物有三层校验（`build-info.json` 的 sha == 本地 HEAD、
+  云端未 dirty、二进制内含该提交号），任一层不过就拒绝部署。见 README 与 `docs/CONFIGURATION.md` §9。
 - **新增：模型自动同步（周期拉取 + 上游读数对照 + 删除免疫）**。
 
   1. **周期同步**：常驻任务 `model_sync` 每 60 秒醒一次，到点（间隔可在设置页选）重新读**已经有

@@ -2612,6 +2612,7 @@ $env:CODER_DATA_DIR = "D:\coder-data"
 ## 9. 构建说明
 
 前置要求：Rust（stable，含 MSVC 工具链）、Node.js + npm（仅前端源码变更时需要）。
+**默认路径（云端编译）只额外需要 `gh` CLI 已登录**（`gh auth token` 能取到 token）。
 
 ```powershell
 # 静态门禁（退出码 = 失败步骤数，0 为全绿）
@@ -2636,10 +2637,45 @@ cargo build --release -p app  # 产物: target/release/coder.exe
 cargo check -p app --lib            # 类型检查，改一行约 3～6s
 cargo test  -p app --lib <filter>   # 跑筛选用例（带增量，全量约 1100 个用例约 13s）
 
-# 发布构建与部署：门禁 → 前端(vite) → 后端(release --workspace) → 写产物
-pwsh ./build.ps1
-pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend/dist/index.html）
+# 发布构建与部署
+pwsh ./build.ps1                 # **默认云端编译**：推送 → Actions 编 → 下载 → 校验 → 写 dist/coder/coder.exe.new
+pwsh ./build.ps1 -WithGates      # 同上 + 云端并行门禁（gates.yml，3 分片）
+pwsh ./build.ps1 -NoDeploy       # 只编并下载（产物在 ..\cloudbuild-downloads\coder\<短 sha>\）
+pwsh ./build.ps1 -Local          # 本机编译（诊断 / 云端不可用；原门禁 → vite → cargo → 部署链路）
+pwsh ./build.ps1 -Local -SkipFrontend   # 本机编译且前端源码未改动时（需已有 frontend/dist/index.html）
 ```
+
+### 云端编译（默认路径：`build.ps1` → `tools/cloud-build.ps1`）
+
+本机 release 全量编译会在 40~100 秒内吃满 12 核，桌面明显卡；`cpu-guard.ps1` 的钉核限流
+只是把痛苦摊长（构建慢 20%）。所以**编译默认在 GitHub Actions**，本机只付推送 + 下载的几 MB 流量。
+
+| 路径 | 命令 | 作用 |
+| --- | --- | --- |
+| 云端编译（默认） | `pwsh ./build.ps1` | 推送 → frontend(ubuntu) + build(windows) → 下载 → 校验 → 写 `dist\coder\coder.exe.new` |
+| 云端编译 + 门禁 | `pwsh ./build.ps1 -WithGates` | 再加 `gates.yml`：`check.ps1 -Shard` 3 分片并行，与编译**同时**跑 |
+| 只下载不部署 | `pwsh ./build.ps1 -NoDeploy` | 产物落在 `..\cloudbuild-downloads\coder\<短 sha>\` |
+| 本机编译 | `pwsh ./build.ps1 -Local` | 原路径（门禁 → vite → cargo → 部署），诊断 / 云端不可用时用 |
+
+三条约束（都是踩过的坑）：
+
+1. **云端编的是 HEAD，不是工作树**：未提交改动不在产物里，脚本遇到脏工作树直接拒绝（`-AllowDirty` 放行并告警）。
+2. **`frontend/dist` 必须先于任何 cargo 步骤存在**：`crates/app/src/routes/mod.rs` 用
+   `#[folder = "../../frontend/dist"]` 把 dist 编进 exe（rust-embed），dist 缺失时 clippy / test / build
+   **全部**编译失败。所以 frontend 是独立 job，两个 Windows job 都 `needs` 它。
+3. **产物校验三层**：`build-info.json` 的 sha == 本地 HEAD、云端未标记 dirty、二进制里含短 sha
+   （`CODER_BUILD` 是 `option_env!` 编进去的字符串）。只比对文件名不叫验证。
+
+缓存（验收标准是「第二次跑明显快于第一次」，不是「编出产物」）：
+
+- Rust：`Swatinem/rust-cache`（key 含 `Cargo.lock` 哈希与 rustc 版本；`cache-on-failure: true`
+  让编译失败也留下已下载的依赖——单步 `actions/cache` 只在 job 成功时 post-save，那正是
+  「连错 5 次 = 重下 5 次」的机制）。
+- 前端：`actions/setup-node` 自带的 npm 缓存（`frontend/package-lock.json`）。
+- **`CODER_CPU_PERCENT=100` 必须设**：`cpu-guard.ps1` 默认只给 67% 的核（那是为本机桌面留的），
+  CI 上照用等于把 4 核 runner 砍成 2 核，编译时间翻倍。
+- 缓存属于**仓库 + ref**：迭代期不要改仓库名或换分支，换了 = 缓存清零，下一轮又是冷跑
+  （冷跑是热跑的十几倍）。产物下载到本地后云端只留 2 天（artifact 池是账户级 500MB）。
 
 ### 门禁步骤（`gates.ps1` 是唯一实现）
 
@@ -2693,8 +2729,12 @@ pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend
 **`-Changed` / `-Plan` 一律不落门禁收据**：收据是「这份工作区全量绿过」的凭据，
 子集通过不能冒充它。`build.ps1` 仍走全量（它不带 `-Changed`）。
 
-**`build.ps1` 第一步就跑这份表（只是排除「前端构建」——它随后自己会跑一次）；任一失败即中止，
-不继续编译**。所以 `check.ps1; build.ps1` 不会把测试跑两遍。仅诊断时 `build.ps1 -NoGates` 可绕过。
+**`build.ps1 -Local` 第一步就跑这份表（只是排除「前端构建」——它随后自己会跑一次）；任一失败即中止，
+不继续编译**。所以 `check.ps1; build.ps1 -Local` 不会把测试跑两遍。仅诊断时 `build.ps1 -Local -NoGates` 可绕过。
+
+**云端门禁（`gates.yml`）不另写一套命令**：它直接调 `check.ps1 -Shard N/M`（`matrix` 3 片并行），
+与本地共用 `gates.ps1` 的步骤表与判据。在 workflow 里重写一遍 `cargo test` / `clippy` 就是
+第二处实现，两处必然漂移，而漂移的症状是「CI 绿、本地红」这类假绿。
 
 **`build.ps1` 在编译成功后、部署之前还跑一步「真实端到端」**（`tools/e2e/coder-e2e.mjs`）：
 用**刚落盘的这个产物** + 内置 `tools/llm-mock/` 的确定性 mock 跑完整任务链路——普通一轮、
@@ -2702,9 +2742,10 @@ pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend
 这里要验的是新产物（等看门狗替换完再验，验到的可能是另一个二进制）。
 mock 缺失时该步**跳过并告警**（环境没准备好 ≠ 代码坏了），`CODER_E2E_MOCK` 可指向别处。
 
-- **前端已内嵌**：`frontend/dist` 通过 rust-embed 编译进二进制，正常运行无需额外部署前端文件；只有前端源码变更后才需要重跑 `build.ps1`（或 `npm run build` + `cargo build`）。
-- **`build.ps1` 不覆盖 `dist/coder/coder.exe`，也不重启任何进程**：它只把
-  `target/release/coder.exe` 复制为**不被运行进程占用**的 `dist/coder/coder.exe.new`，然后验证看门狗消费产物且新进程已服务 `/api/health`（双判据；看门狗不在位或新进程起不来时如实报错，不再假装完成）。
+- **前端已内嵌**：`frontend/dist` 通过 rust-embed 编译进二进制，正常运行无需额外部署前端文件；只有前端源码变更后才需要重跑 `build.ps1`（云端）或 `build.ps1 -Local`（本机）。
+- **`build.ps1` 不覆盖 `dist/coder/coder.exe`，也不重启任何进程**：它只把新产物复制为**不被运行进程占用**的
+  `dist/coder/coder.exe.new`，然后验证看门狗消费产物且新进程已服务 `/api/health`（双判据；看门狗不在位或新进程起不来时如实报错，不再假装完成）。
+  云端路径会额外核对 `/api/health` 的 `build` 字段等于刚下载的那个 commit。
   真正的替换与重启由仓库外的 AutoHotkey 看门狗（`hotkey.ahk`，跑在 `AutoHotkey64.exe` 里）完成（约 2 秒内）。因此：
   **不要手工替换/重启 `coder.exe`**（会与看门狗争抢文件造成重启竞态），也不要「先停服务再编译」。
   细节、判据与恢复链路见 `.coder/rules/build-test.md`（权威）。

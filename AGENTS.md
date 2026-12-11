@@ -86,9 +86,12 @@ docs（`docs/`，给人读）。谁压谁、各写什么见 `.coder/rules/规则
 
 ## 构建与部署
 
-- **部署是默认交付动作：不要先问，改完直接跑 `pwsh ./build.ps1`**。外部看门狗会自动替换 `.new` 并重启；
+- **部署是默认交付动作：不要先问，改完直接跑 `pwsh ./build.ps1`**——它默认把编译推到 GitHub Actions，
+  本机只推送与下载，**不在本机跑 release 编译**。外部看门狗自动替换 `.new` 并重启；
   重启打断当前会话是预期（`recover_runs` 会续跑）。
-- 提交前用 `pwsh ./check.ps1` 过全部门禁（退出码 0；只验证、不部署）。
-- 内层循环只跑筛选用例，提交前才跑全量；命令与 `--lib` 口径见 `.coder/rules/build-test.md`。
-- 编译与门禁统一经 `Invoke-CpuLimited` 限流（`cpu-guard.ps1`，默认 67%）；新脚本不要自己 `& cargo`。
+- **禁止在本机跑 `cargo build --release --workspace`**：那正是被搬走的负载；本机只允许 `cargo check` / 筛选用例这类诊断。
+- 提交前用 `pwsh ./check.ps1` 过全部门禁（退出码 0；只验证、不部署）；要连同编译一起在云端过门禁用
+  `pwsh ./build.ps1 -WithGates`。
+- 云端链路的约束（缓存、dist 与 rust-embed 的先后、产物三层校验）与内层循环口径见 `.coder/rules/build-test.md`。
+- `-Local` 路径的编译与门禁统一经 `Invoke-CpuLimited` 限流（`cpu-guard.ps1`，默认 67%）；新脚本不要自己 `& cargo`。
 - 重启后读 `.coder/memory/索引-结论去哪查.md` 的「续跑须知」，不要从头重来。

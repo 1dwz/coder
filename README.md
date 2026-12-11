@@ -15,21 +15,25 @@ Windows 上的自托管 AI 编程服务器：Rust（axum + SQLite）后端 + Rea
 
 ```powershell
 pwsh ./check.ps1        # 静态门禁（10 步，见下）：fmt / clippy / Rust 测试 / tsc / 前端契约 / e2e / 构建 / audit
-pwsh ./build.ps1        # 先跑同一份门禁，再构建并组装 dist/coder（前端 vite + 后端 release）
+pwsh ./build.ps1        # 云端编译（GitHub Actions）+ 下载 + 部署到 dist\coder（本机不跑 cargo）
 cd dist\coder; .\coder.exe
 ```
 
 - 打开 `http://127.0.0.1:7610`。未配置模型时进入 **mock 模式**（回复列出已注册工具），开箱可跑。
 - 配模型：设置 → 模型，填 Base URL / API Key / 模型 ID（详见 `docs/CONFIGURATION.md` §1）。
-- 只想改后端时跳过前端：`pwsh ./build.ps1 -SkipFrontend`（门禁照跑，只跳过 vite 产物）。
+- **默认编译在云端**（`build.ps1` → `tools/cloud-build.ps1`）：本地 release 编译会吃满 12 核、桌面卡顿，
+  所以只推送与下载。`pwsh ./build.ps1 -WithGates` 连同门禁一起在云端跑（3 分片并行）；
+  `pwsh ./build.ps1 -Local` 退回本机编译（诊断用，可配 `-SkipFrontend`）。
 - 自动化：通过 HTTP API 提交任务（见 `docs/CONFIGURATION.md` §3）；进程只有一个入口（服务端）。
 
-**门禁步骤只有一份实现**（`gates.ps1`，`check.ps1` 与 `build.ps1` 都 dot-source 它）：
+**门禁步骤只有一份实现**（`gates.ps1`，`check.ps1` 与本地编译路径都 dot-source 它）：
 fmt / clippy / `cargo test -p app --lib` / `cargo test -p mdtable` / `npm run typecheck` /
 `npm test` / `npm run test:e2e` / `npm run build` / `cargo audit` / 供应链分流判据 /
 `npm run test:audit`（清单与各步守什么见 `docs/CONFIGURATION.md` §9）。
-`build.ps1` 开工第一件事就是跑它（只排除「前端构建」——随后自己会跑一次），**任一失败即中止，
-不编译**。所以 `check.ps1; build.ps1` 不会把测试跑两遍。
+云端门禁（`.github/workflows/gates.yml`）**直接调用 `check.ps1 -Shard N/M`**，不是另写一套——
+两处各写一份必然漂移，而漂移的症状是「CI 绿、本地红」。
+`pwsh ./build.ps1 -Local` 开工第一件事就是跑这份表（只排除「前端构建」——随后自己会跑一次），
+**任一失败即中止，不编译**。所以 `check.ps1; build.ps1 -Local` 不会把测试跑两遍。
 
 常用开关（`check.ps1`）：`-Fast` 只跑 fmt+clippy、`-Backend` 只跑 Rust、`-Frontend` 只跑前端、
 `-E2E` 追加要打本地 LLM 网关的端到端用例（默认不跑，避免把「环境没准备好」混进退出码）。
@@ -48,8 +52,13 @@ fmt / clippy / `cargo test -p app --lib` / `cargo test -p mdtable` / `npm run ty
 
 ```text
 Cargo.toml / Cargo.lock        workspace = crates/app + crates/mdtable
-build.ps1 check.ps1            构建部署 / 静态门禁（见上文用法）
-gates.ps1                      门禁步骤表与判据的**唯一实现**（上面两个脚本都 dot-source 它）
+build.ps1                      默认云端编译 + 下载 + 部署（-Local 退回本机；-WithGates 云端门禁）
+check.ps1                      静态门禁一键检查（步骤表与判据在 gates.ps1）
+gates.ps1                      门禁步骤表与判据的**唯一实现**（本地脚本与云端 workflow 共用）
+tools/cloud-build.ps1         云端编译驱动：推送 → 触发/等待 → 下载 → 三层校验 → 可选部署
+.github/workflows/
+  build-windows.yml           云端编译：frontend(ubuntu) → build(windows) → 冒烟 → artifact
+  gates.yml                   云端门禁：frontend(ubuntu) → gate(windows) × 3 分片并行（check.ps1 -Shard）
 tools/audit-branch-check.ps1   供应链扫描五分支判据的自检（七条真实输出，含事故原样）
 tools/ui-hierarchy-probe.mjs   UI 层级探针（真实 Chrome）：命令卡折叠高度 / 诊断折叠 / placeholder 颜色
 tools/theme-probe.mjs          主题入口探针（设置页切换 / 顶栏无主题控件 / 持久化）
