@@ -368,9 +368,7 @@ fn 内置正文提到的角色必须真能派发() {
                     .skip(1)
                     .step_by(2)
                     .map(str::trim)
-                    .filter(|tok| {
-                        all.iter().any(|id| id == tok) && !can.iter().any(|id| id == tok)
-                    })
+                    .filter(|tok| all.iter().any(|id| id == tok) && !can.iter().any(|id| id == tok))
                     .collect();
                 if !hits.is_empty() && !NOTES.iter().any(|n| line.contains(n)) {
                     bad.push(format!(
