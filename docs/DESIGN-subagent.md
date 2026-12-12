@@ -37,7 +37,7 @@
 | 工具 | 作用 | 立刻返回什么 |
 |---|---|---|
 | `request_teammate(role?, task?, name?)` | 申请队友；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id, can_spawn}` |
-| `assign_task(teammate, task)` | 给已有队友派活 / 续接 | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
+| `assign_task(teammate, task, insert?)` | 给已有队友派活 / 续接；`insert=true` 改成**插话**（见 §2.1） | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
 | `wait_teammate(teammate, timeout_secs?)` | 有界等待（默认 120 秒，上限 900 秒） | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`；此前已交付过则 `already_delivered:true, delivered:false`（**仍带 `output` 全文**） |
 | `get_teammate_transcript(teammate, run_id?, max_lines?)` | 只读：看队友的**过程**（指令、每次工具调用与结果、正文），不改任何状态 | `{ok, has_result, output, teammate, lines, truncated}` |
 | `list_teammates(include_summary?)` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
@@ -63,6 +63,32 @@
   机读副本（配合 `has_result`）。展示器只画一条正文出口（`output`）：两段都铺上去，
   用户会看到同一份结论两遍。
 
+### 2.1 运行中插话（`assign_task(insert=true)`）
+
+队友正在跑时有两种送话方式，语义完全不同，不能合并：
+
+| 方式 | 效果 | 什么时候用 |
+|---|---|---|
+| `assign_task(teammate, task)` | 忙时 `ok:false, busy:true`，不写入任何东西 | 要它**做新活**：等这一轮结束再派 |
+| `assign_task(teammate, task, insert=true)` | 把 task **并进它当前那一轮**，在下一个轮次边界生效 | 它跑偏了要补一句约束、或补一个它现在就需要确定的值 |
+
+契约要点：
+
+- **判据是内存里的活跃 entry**（`RunManager::active_run_for_session`），不是 `runs.status`：
+  输入要被消费，必须有主循环在轮边界排空 inbox；`pending` 的 run 没有 entry，插进去没人读，
+  而库里看起来「有活跃 run」。
+- **不新建 run、不参与交付认领**：这一轮的终态出口与结论归属一概不变（`claim_subagent_delivery`
+  不在这条路径上）。
+- 三条失败路径都必须**如实报失败**并给出路：队友没在跑（`inserted:false` + 「去掉 insert
+  直接派活」）、判活跃与落库之间那一轮刚好收尾（`Ok(None)` →「这段话没有被写入」）、
+  待注入队列满（`InputFull`，别重发同一段）。
+- 落库的 `kind` 是 `input`：插进来的话在队友会话里渲染成「↩ 任务执行中插入」，与用户自己
+  补入的那句同形——这是「执行中插入」这一事实，不是「谁说的」。
+- 插话是**主会话模型的工具调用**（`assign_task(insert=true)`），不是用户界面入口：
+  用户没有「往队友里插话」的框——那是主输入框的事，而它只作用于当前打开的会话。
+  插话对用户可见的只有两处：工具卡上的「插话 / 已插入」，以及队友会话里那条
+  「↩ 任务执行中插入」消息（消息 `kind` 是 `input`，与用户自己的补入同形）。
+
 ## 3. 名字与上限
 
 - 自动名：`<role>-0001`，例如 `coder-0001`、`reviewer-0001`。
@@ -75,6 +101,8 @@
 - **并发 8**（`MAX_ACTIVE_TEAMMATES`）：所有子会话里 `pending`/`running` 的 run 总数。
 - **名册 16**（`MAX_TEAMMATES`）：含空闲；`dismiss_teammate` 回收。
 - 队友忙时 `assign_task` 直接拒绝并返回当前 `run_id`；不做任务队列（一期）。
+  要往**正在跑的那一轮**里送话用 `assign_task(insert=true)`（§2.1）——那不是排队，
+  也不新开一轮。
 
 ## 4. 角色参数（`request_teammate(role=…)`）
 
@@ -167,7 +195,7 @@
 |---|---|
 | 右栏「队友」块 | 名字（可点开子会话）+ 角色 + 状态词 + 相位 + 「停止」/「删除」+ 结论折叠 |
 | 回注消息 | `kind=subagent_result` → `notice` 折叠卡，标签「队友交付」（不是用户气泡） |
-| 工具行 | 六个工具各有展示器（`toolview/presenters/protocol.ts`） |
+| 工具行 | 六个工具各有展示器（`toolview/presenters/protocol.ts`）；`assign_task(insert=true)` 的折叠行写「插话」，不与「已派活」合并 |
 
 过程卡（`get_teammate_transcript`）的折叠行给「**多少行 + 那个队友什么状态**」，展开体是
 过程正文；被截断时读数里会有「· 已截断」。这三件事都取自载荷（`lines` / `truncated` /
@@ -187,5 +215,7 @@
 - **不指定 cwd**：队友与父会话在同一个工作区（允许模型指定别的目录等于给它一个越出授权的写入面）。
 - **没有提问通道**：队友会话**根本不下发** `ask_user_question`（装配阶段就少了这个定义），
   而不是「调了会如实拒绝」——后者要模型先写一次必然失败的调用，再从错误里学到这件事。
-- **不做忙时任务队列**：忙时拒绝，由编排者等待或换人。
+- **不做忙时任务队列**：忙时拒绝，由编排者等待或换人。要往忙着的队友那一轮里送话用
+  `insert=true`（§2.1）——它是**插话**（并进当前轮），不是排队（等这一轮结束后当新任务跑），
+  两者不共用一条路径。
 - **不做结构化结论再加工**：父会话拿到的是结论卡的纯文本渲染 + 「去哪看全文」。

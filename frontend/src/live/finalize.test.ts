@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { answerLanded, isSubagentSession } from '@/live/finalize'
+import { ApiError } from '@/api/client'
+import { answerLanded, describeError, isSubagentSession } from '@/live/finalize'
 import { initLive } from '@/live/reduce'
 import type { LiveState } from '@/live/reduce'
 
@@ -49,6 +50,29 @@ describe('answerLanded：正文是否已进库', () => {
       persisted: { b1: 10 },
     }
     expect(answerLanded(live)).toBe(false)
+  })
+})
+
+/**
+ * 409 的文案必须来自后端（同一状态码有多种含义）。
+ *
+ * 409 起码有三个来源：提交新任务时会话已有活跃轮次、往 run 里补入时那一轮已收尾、
+ * 回退历史时有任务在跑。旧实现一律说「该会话已有正在执行的任务」，在后两种场景里
+ * 正好说反——用户会去停一个根本不存在的任务（与 404 / 413 同一取向：后端文案更准）。
+ *
+ * 反向对照：把 `describeError` 的 409 分支改回硬编码那句话 → 第 1 条红（拿到的是默认句）。
+ */
+describe('describeError：409 用后端报文', () => {
+  it('带具体原因时透出后端原文', () => {
+    const e = new ApiError('http', '任务当前不在运行，无法插入消息；请改用普通消息提交', {
+      status: 409,
+    })
+    expect(describeError(e)).toBe('任务当前不在运行，无法插入消息；请改用普通消息提交')
+  })
+
+  it('报文是 HTTP 409 空壳时才退回默认文案', () => {
+    const e = new ApiError('http', 'HTTP 409', { status: 409 })
+    expect(describeError(e)).toBe('该会话已有正在执行的任务：可以「排队」或先停止当前任务')
   })
 })
 

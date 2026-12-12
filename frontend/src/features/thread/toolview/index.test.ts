@@ -90,6 +90,31 @@ describe('注册表：内置工具都有专属展示器', () => {
     expect(busy.state?.label).toBe('正在跑')
     expect(busy.state?.tone).toBe('run')
 
+    // 插话（`insert=true`）：成功与失败都**不得**说成「已派活 / 派活失败」——
+    // 那段话没新开一轮，用户若看到「已派活」会以为队友重新开始了。
+    // 反向对照：把 `assignTaskView` 里的 `inserted` 分支删掉（回到只看 `env.ok`）→ 前两条红。
+    const inserted = present(
+      'assign_task',
+      { teammate: 'coder-0001', task: '只改前端', insert: true },
+      JSON.stringify({
+        ok: true,
+        inserted: true,
+        output: '已插入队友当前轮',
+        teammate: { name: 'coder-0001', session_id: 'abcdef123456', role: 'coder', status: 'running' },
+      }),
+    )
+    expect(inserted.verb).toBe('插话')
+    expect(inserted.state?.label).toBe('已插入')
+
+    const insertFailed = present(
+      'assign_task',
+      { teammate: 'coder-0001', task: '只改前端', insert: true },
+      JSON.stringify({ ok: false, inserted: false, error: '队友没在跑', run_id: 'r2' }),
+    )
+    expect(insertFailed.verb).toBe('插话')
+    expect(insertFailed.state?.label).toBe('插入失败')
+    expect(insertFailed.state?.tone).toBe('fail')
+
     const waiting = present(
       'wait_teammate',
       { teammate: 'coder-0001' },

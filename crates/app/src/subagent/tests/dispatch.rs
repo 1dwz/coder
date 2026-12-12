@@ -296,3 +296,121 @@ async fn 续接在同一子会话里承接历史() {
     state.runs.request_cancel(&run2.id);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- 运行中插话
+
+/// 队友在跑时 `insert=true` 把话并进**当前那一轮**：不新建 run，内容落进待注入队列。
+///
+/// 守的失败模式：把「插话」做成「再建一轮」——回执看起来一样，而队友丢掉正在做的上下文、
+/// 用户以为只补了一句话。reverse control：把 `insert_to_running` 里那次 `request_input`
+/// 换成 `start_task` → 「最新一轮仍是原 run」与「待注入队列里没有这段话」两条断言同时红。
+#[tokio::test]
+async fn 运行中插话并进当前那一轮而不是新建一轮() {
+    let (state, parent, dir) = with_parent("sub-insert-run");
+    let (child, run_id) = seed_active_child(&state, &parent, "插一句话的队友");
+    // `seed_active_child` 只建库行，没有内存 entry；而 `request_input` 只认活跃 entry
+    // （无 entry → `Ok(None)` 且不入库），所以显式注册，模拟「主循环已经在跑」。
+    let sink = state
+        .runs
+        .ensure_active(&run_id, &child)
+        .expect("注册 entry");
+    let out = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": child, "task": "只改前端，后端别动", "insert": true }),
+    );
+    assert_eq!(out["ok"], true, "插话应成功: {out}");
+    assert_eq!(out["inserted"], true, "回执必须带 inserted=true: {out}");
+    assert_eq!(out["run_id"], run_id, "插入的目标必须是正在跑的那一轮");
+    // 没有新建 run：最新一轮仍是原来那条。
+    let latest = state
+        .db
+        .latest_run(&child)
+        .expect("读最近一轮失败")
+        .expect("应至少有原来那一轮");
+    assert_eq!(latest.id, run_id, "插话不得新建 run（否则队友丢上下文）");
+    // 内容真的进了待注入队列（而不是只写在返回值里）。
+    let pending: Vec<String> = sink.take_inputs().into_iter().map(|p| p.content).collect();
+    assert!(
+        pending.iter().any(|c| c == "只改前端，后端别动"),
+        "待注入队列里应有这段话: {pending:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 队友空闲时 `insert=true` 必须被拒，并给出可执行的出路（去掉 insert 直接派活）。
+///
+/// 守的失败模式：把「没在跑」当成功回一句「已插入」——内容根本没写进任何队列，
+/// 而模型以为队友看到了（`.coder/rules/服务器权威.md`：错误不得压成成功）。
+/// reverse control：把 `insert_to_running` 的无活跃 entry 分支改成 `start_task` →
+/// `ok` 变 true 且真的建出新一轮，前两条断言红。
+#[tokio::test]
+async fn 空闲时插话被拒并指路到普通派活() {
+    let (state, parent, dir) = with_parent("sub-insert-idle");
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    let child = idle["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    let out = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "补充一句", "insert": true }),
+    );
+    assert_eq!(out["ok"], false, "空闲时插话必须被拒: {out}");
+    assert_eq!(out["inserted"], false, "不得谎报已插入: {out}");
+    let msg = out["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("去掉 insert"),
+        "拒结必须给出可执行的替代动作（模型据此改正）: {msg}"
+    );
+    assert!(
+        state.db.latest_run(child).unwrap().is_none(),
+        "拒绝不得建出 run"
+    );
+    // 反证：同一夹具去掉 insert 就能派活——拒绝只针对「没有可插入的轮次」，
+    // 不是把派活整体关掉。
+    let ok = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": name, "task": "补充一句" }),
+    );
+    assert_eq!(ok["ok"], true, "普通派活不该被拦: {ok}");
+    let run_id = ok["teammate"]["run_id"].as_str().expect("缺 run_id");
+    state.runs.request_cancel(run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 账户竞态：内存 entry 还在、库里这一轮已经收尾 → 插入必须如实报失败。
+///
+/// 守的失败模式：`request_input` 回 `Ok(None)` 时代码把它当成成功（`let _ = ...`），
+/// 回执说「已插入」而文字没有落库。reverse control：把 `Ok(None)` 分支改成和
+/// `Ok(Some(_))` 同一回执 → 本用例 `inserted == false` 断言红。
+#[tokio::test]
+async fn 插话遇上一轮刚好结束时如实报失败() {
+    let (state, parent, dir) = with_parent("sub-insert-race");
+    let (child, run_id) = seed_active_child(&state, &parent, "刚好收尾的队友");
+    let _sink = state
+        .runs
+        .ensure_active(&run_id, &child)
+        .expect("注册 entry");
+    // 库里先终态，内存 entry 还在（真实竞态窗口的同一形态）。
+    state.db.finish_run_or_log(&run_id, "done", None);
+    let out = super::assign(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": child, "task": "补充一句话", "insert": true }),
+    );
+    assert_eq!(out["ok"], false, "插不进去时必须报失败: {out}");
+    assert_eq!(out["inserted"], false, "不得谎报已插入: {out}");
+    let msg = out["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("没有被写入"),
+        "要明说「这段话没有被写入」，而不是「已插入」: {msg}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

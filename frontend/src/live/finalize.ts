@@ -189,7 +189,15 @@ export function useRewindAndSend(sessionId: string | null) {
 /** 具体的失败要给出可执行的提示，而不是一句「请求失败」。 */
 export function describeError(e: unknown): string {
   if (e instanceof ApiError) {
-    if (e.status === 409) return '该会话已有正在执行的任务：可以「排队」或先停止当前任务'
+    if (e.status === 409) {
+      // 409 起码有三个来源：提交新任务时会话已有活跃轮次、往 run 里补入时该 run 已经收尾、
+      // 回退历史时有任务在跑。旧实现一律说「该会话已有正在执行的任务」，在后两种场景里
+      // 正好说反——用户会去停一个不存在的任务（2026-12：队友插话遇到刚收尾时看到的便是这句）。
+      // 后端每一处 409 都带了具体原因，与 404 / 413 同一取向：优先用它。
+      const msg = e.message
+      if (msg && !/^HTTP\s/.test(msg)) return msg
+      return '该会话已有正在执行的任务：可以「排队」或先停止当前任务'
+    }
     if (e.status === 404) {
       // 404 有多个来源（会话不存在 / 排队条目已被开始执行 / run 已消失）。
       // 无条件说「会话不存在」在「撤销一条已经被出队的排队任务」时是错的——

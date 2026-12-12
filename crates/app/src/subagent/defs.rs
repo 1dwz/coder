@@ -1,0 +1,201 @@
+//! 队友六个工具的定义（由 `tool_assembly::append_subagent_defs` 条件性追加）。
+//!
+//! 2026-12 从 `subagent.rs` 切出：`frontend/gates/fileSize.test.mjs` 的单文件上限是 1200 行，
+//! 而工具定义是一整块「只描述、不执行」的声明，与执行逻辑没有共享的可变状态——切开之后
+//! 两个文件都能一句话说清职责。**只搬位置，语义一行未改**：判据是切分前后
+//! `cargo test -p app --lib subagent::tests` 的 `test result: ok. N passed` 里 N 逐字相等。
+
+use super::*;
+
+/// 六个队友工具的定义（由 `tool_assembly::append_subagent_defs` 条件性追加）。
+pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
+    use crate::tool_schema::{boolean, params_object, string};
+    let max_chars = MAX_TASK_BYTES;
+    vec![
+        crate::contracts::ToolDef {
+            name: REQUEST_TOOL.into(),
+            description: format!(
+                "先判再派：想到「我自己也能做」时再问一句「派出去能不能并行」——跨多个文件、\
+                 多个独立验证、需要独立复核或方案取舍时就派，别把整条流水线一个人串完。\
+                 申请一个**常驻队友**（一个独立的子会话 + 固定角色），返回自动生成的短名字，\
+                 例如 `coder-0001`。申请后可以反复用 assign_task 派活；它跑完不会消失。\
+                 可选 `task` 同时派第一件活；省略就只建队友，等 assign_task。\
+                 队友看不到本次对话，但能看到**它自己**的历次任务与结论。\
+                 每个父会话最多 {MAX_TEAMMATES} 个队友、同时最多 {MAX_ACTIVE_TEAMMATES} 个在跑。\
+                 回执里的 `teammate.can_spawn` 恒为 false：**这个队友**不能再带队\
+                 （队友会话里不提供队友工具，深度上限 1），\
+                 要继续拆的活请写进它自己的汇报里交回给你。",
+                MAX_TEAMMATES = MAX_TEAMMATES,
+                MAX_ACTIVE_TEAMMATES = MAX_ACTIVE_TEAMMATES
+            ),
+            parameters: params_object(&[
+                (
+                    "role",
+                    string().desc("可选。队友角色，缺省 = `coder`（通用执行者）。需要先定方案用 architect，只读审查用 reviewer，外部取证用 researcher。可选 id 见 system 的「可派发的角色」段；未知 id 返回错误并列出可选项。"),
+                    false,
+                ),
+                (
+                    "task",
+                    string().desc(&format!(
+                        "可选。第一件任务正文（≤{max_chars} 字节）：目标、范围、约束、完成判据、\
+                         要汇报什么。省略则只创建空闲队友。"
+                    )),
+                    false,
+                ),
+                (
+                    "name",
+                    string().desc(&format!(
+                        "可选。给这个队友起一个你认得出来的名字（别名），代替自动号。\
+                         只保留小写字母、数字、`_`、`-`，长度 {ALIAS_MIN}..={ALIAS_MAX}；\
+                         形如 `<角色>-0001` 的自动号形状会被拒绝（自动号不复用就是靠它保证的）。"
+                    )),
+                    false,
+                ),
+            ]),
+        },
+        crate::contracts::ToolDef {
+            name: ASSIGN_TOOL.into(),
+            description: format!(
+                "给一个已申请的队友派活，或给它**续接**新指令。\
+                 新指令会成为该子会话里的一条 user 消息：队友按它自己的历史（上一轮产物、\
+                 结论、工具结果）继续，不会看到父会话。\
+                 队友正在跑时默认被拒绝（`busy`），回执里的 `teammate.run_id` 与顶层 `run_id`\
+                 是同一个任务，`teammate.status` 是它此刻的真实状态——按那个 id 去 wait_teammate，\
+                 或者换一个队友；要把一句话送进**正在跑的那一轮**，改用 `insert=true`。\
+                 `insert=true` 只是**插话**：不新建一轮，把 task 并进它当前那一轮，在它的下一个\
+                 轮次边界生效（不打断正在进行的模型调用）——用于它跑偏了要补一句约束、或补一个\
+                 它现在就需要确定的值。这时 task 是补充信息/纠偏而不是新任务；它没在跑时会被拒绝\
+                 （没有可插入的轮次，去掉 insert 直接派活）。同时最多 {MAX_ACTIVE_TEAMMATES} 个队友在跑。",
+                MAX_ACTIVE_TEAMMATES = MAX_ACTIVE_TEAMMATES
+            ),
+            parameters: params_object(&[
+                (
+                    "teammate",
+                    string().desc("request_teammate 返回的名字（如 `coder-0001`）或子会话 id。"),
+                    true,
+                ),
+                (
+                    "task",
+                    string().desc(&format!(
+                        "任务正文（≤{max_chars} 字节）。续接时可以承接该队友上一轮的产物，\
+                         但不要假设它看过父会话。`insert=true` 时它是插给当前那一轮的补充信息。"
+                    )),
+                    true,
+                ),
+                (
+                    "insert",
+                    boolean().desc(
+                        "可选。true = 插话而不是派活：把 task 并进队友**正在跑的那一轮**，\
+                         在它的下一个轮次边界生效，不新建一轮。它没在跑时会拒绝。"
+                    ),
+                    false,
+                ),
+            ]),
+        },
+        crate::contracts::ToolDef {
+            name: WAIT_TOOL.into(),
+            description: format!(
+                "等一个队友的**最新一轮**跑完，拿回它的结论。结论正文**一定在工具结果里**\
+                 （`output`），`has_result` 告诉你这一轮有没有可交付的内容（它既没写正文、\
+                 也没留结论卡时为 false——那就用 get_teammate_transcript 看它卡在哪一步）。\
+                 默认只等 {WAIT_DEFAULT_SECS} 秒（最多 {WAIT_MAX_SECS}）：超时**不是失败**，\
+                 它返回「还在跑」的进展读数（`running:true`）并把控制权交回你——可以继续做别的，\
+                 稍后再等一次，或者先结束本轮（它跑完会自动回注一条「队友交付」消息）。\
+                 同一份结论只会被**交付**一次；已经交付过再等，仍然把那段正文再给你一份\
+                 （`already_delivered:true`，读一遍不占交付次数）——重复一份正文的代价，\
+                 远小于为了「要不要重读」再猜一轮。",
+                WAIT_DEFAULT_SECS = WAIT_DEFAULT_SECS,
+                WAIT_MAX_SECS = WAIT_MAX_SECS
+            ),
+            parameters: params_object(&[
+                (
+                    "teammate",
+                    string().desc(
+                        "队友名字（`coder-0001`）、子会话 id，或某一轮的 run_id（想等旧的一轮时用）。",
+                    ),
+                    true,
+                ),
+                (
+                    "timeout_secs",
+                    string().desc(&format!(
+                        "可选。本次最多等多少秒（缺省 {WAIT_DEFAULT_SECS}，上限 {WAIT_MAX_SECS}）。"
+                    )),
+                    false,
+                ),
+            ]),
+        },
+        crate::contracts::ToolDef {
+            name: LIST_TOOL.into(),
+            description: format!(
+                "列出本会话申请过的队友：名字、角色、最新状态与 run id，以及并发 / 名册上限。\
+                 上下文被压缩或进程重启后用它找回谁是谁。\
+                 缺省每条结论摘要只有一行（≤{LIST_SUMMARY_MAX_CHARS} 字符）：名册是**盘点**用的，\
+                 要读全文就再调一次并传 include_summary=true，或者直接等那一轮的结论。"
+            ),
+            parameters: params_object(&[(
+                "include_summary",
+                boolean().desc(&format!(
+                    "可选。true = 摘要给全文（≤{SUMMARY_MAX_CHARS} 字符，体积大得多）；\
+                     缺省 false = 折叠成一行、截到 {LIST_SUMMARY_MAX_CHARS} 字符。"
+                )),
+                false,
+            )]),
+        },
+        crate::contracts::ToolDef {
+            name: DISMISS_TOOL.into(),
+            description: "删除一个队友及其全部历史（会话、消息、run、绑定）。**不可恢复**；\
+                          只在确定不再需要时用。回执带**删前的最后一份结论**（`output` 与\
+                          `last_result`，`has_result` 说明它到底有没有留下结论），因为删完就再也\
+                          读不到它了。队友正在跑时默认拒绝，`force=true` 会先取消防问再删除。"
+                .into(),
+            parameters: params_object(&[
+                (
+                    "teammate",
+                    string().desc("队友名字（`coder-0001`）或子会话 id。"),
+                    true,
+                ),
+                (
+                    "force",
+                    boolean().desc("可选。队友正在跑时是否先停止再删除（缺省 false）。"),
+                    false,
+                ),
+            ]),
+        },
+        crate::contracts::ToolDef {
+            name: TRANSCRIPT_TOOL.into(),
+            description: format!(
+                "读一个队友**某一轮的过程**（它调了哪些工具、命令回显了什么、哪一步停下），\
+                 用来核对结论里的关键数字是测出来的还是估出来的——**不用为每个数字让它重跑一遍**。\
+                 这是只读视图：不改变交付状态，同一轮可以读任意多次，已经等过结论也照样能读。\
+                 每行一条消息：`▶ 指令` / `→ 工具调用` / `💬 正文` / `← 工具结果`；\
+                 只给最近的 {TRANSCRIPT_DEFAULT_LINES} 行（可用 max_lines 调，{TRANSCRIPT_MIN_LINES}..={TRANSCRIPT_MAX_LINES}），\
+                 超长时从**前**砍（越靠后越接近它卡住的那一步）。"
+            ),
+            parameters: params_object(&[
+                (
+                    "teammate",
+                    string().desc(
+                        "队友名字（`coder-0001`）、子会话 id，或某一轮的 run_id。",
+                    ),
+                    true,
+                ),
+                (
+                    "run_id",
+                    string().desc(
+                        "可选。只读哪一轮；缺省 = 该队友最新一轮。给一个别人家的 run_id 会报错，\
+                         不会静默改读最新一轮。",
+                    ),
+                    false,
+                ),
+                (
+                    "max_lines",
+                    string().desc(&format!(
+                        "可选。返回多少行（从尾部取），{TRANSCRIPT_MIN_LINES}..={TRANSCRIPT_MAX_LINES}，\
+                         缺省 {TRANSCRIPT_DEFAULT_LINES}。字符串或数字都收。"
+                    )),
+                    false,
+                ),
+            ]),
+        },
+    ]
+}

@@ -212,6 +212,9 @@ export function requestTeammateView(args: unknown, result: string | undefined): 
  *
  * `busy:true` 是**正常拒绝**（队友正在跑），不是系统故障；胶囊要说清这一点，
  * 否则用户会以为工具坏了。
+ *
+ * `inserted:true` 是**插话**（`insert=true`）而不是派活：那段话只是并进了队友正在跑的
+ * 那一轮，没有新开一轮。两者共用「已派活」会让用户以为队友重新开始了。
  */
 export function assignTaskView(args: unknown, result: string | undefined): ToolView {
   const a = argsOf(args)
@@ -221,9 +224,15 @@ export function assignTaskView(args: unknown, result: string | undefined): ToolV
     (strArg(a, 'teammate') ?? (typeof t?.name === 'string' ? t.name : '')) || '（未指定队友）'
   const status = typeof t?.status === 'string' ? t.status : ''
   const busy = env.raw?.busy === true
+  // 「是不是插话」看**调用意图**（入参 `insert`）或回执的 `inserted`，不只看回执：
+  // 插话失败时载荷是 `inserted:false`，若只看它，一次失败的插话会被画成「派活失败」——
+  // 用户会以为模型派了新活、而队友其实什么也没接。
+  const insertArg = a.insert === true || a.insert === 'true'
+  const inserted = env.raw?.inserted === true
+  const isInsert = inserted || insertArg
   return {
     glyph: '⇢',
-    verb: '派活',
+    verb: isInsert ? '插话' : '派活',
     target,
     role: 'row',
     stats: [
@@ -233,11 +242,15 @@ export function assignTaskView(args: unknown, result: string | undefined): ToolV
     state:
       result === undefined
         ? undefined
-        : busy
-          ? { label: '正在跑', tone: 'run' as const }
-          : env.ok
-            ? { label: '已派活', tone: 'ok' as const }
-            : { label: '派活失败', tone: 'fail' as const },
+        : isInsert
+          ? env.ok
+            ? { label: '已插入', tone: 'ok' as const }
+            : { label: '插入失败', tone: 'fail' as const }
+          : busy
+            ? { label: '正在跑', tone: 'run' as const }
+            : env.ok
+              ? { label: '已派活', tone: 'ok' as const }
+              : { label: '派活失败', tone: 'fail' as const },
     sev: env.ok ? 0 : 3,
     body: { kind: 'text', text: bodyText(env) },
   }
