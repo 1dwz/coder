@@ -393,18 +393,31 @@ async fn 运行中切模型从下一个工具轮起生效() {
         sys1.contains("- 图片输入：支持"),
         "自述的图片能力必须跟着新模型走（否则模型会按旧能力行事）: {sys1}"
     );
-    // ③ 改的只是环境段那几行：system 的其余部分逐字节不动（前缀缓存只在真变了的那一轮失效）
+    // ③ 改的只是**环境段（属性 + 正文）**：system 的其余部分逐字节不动
+    //    （前缀缓存只在真变了的那一轮失效）。
+    //
+    //    归一化用 `env_segment` 而不是 `env_text`：段里还有 model= / vision= 两个属性，
+    //    它们也必须跟着换（旧实现只换正文，于是「属性说旧模型、正文说新模型」并存）。
+    let tokens = crate::tokens::prompt_section();
+    let seg_old =
+        crate::prompt_render::env_segment(&dir.to_string_lossy(), &tokens, Some(&old_identity()));
+    let seg_new =
+        crate::prompt_render::env_segment(&dir.to_string_lossy(), &tokens, Some(&new_identity()));
+    assert!(
+        sys0.contains(&seg_old) && sys1.contains(&seg_new),
+        "前提：两轮 system 里都能整段定位环境段（否则 replace 什么都没换）"
+    );
     assert_eq!(
-        sys0.replace(
-            &crate::prompt_render::env_text(&dir.to_string_lossy(), Some(&old_identity())),
-            "<env>"
-        ),
-        sys1.replace(
-            &crate::prompt_render::env_text(&dir.to_string_lossy(), Some(&new_identity())),
-            "<env>"
-        ),
+        sys0.replace(&seg_old, "<env>"),
+        sys1.replace(&seg_new, "<env>"),
         "除环境段外，两轮 system 必须逐字节相同（不得顺带重写整份前缀）"
     );
+    // 属性与正文一起换：只换正文会留下 `model="旧模型"` 与「图片输入：支持」并存的段。
+    assert!(
+        sys1.contains("model=\"新模型\"") && sys1.contains("vision=\"true\""),
+        "热切换后属性必须同步成新事实: {sys1}"
+    );
+    assert!(!sys1.contains("旧模型"), "system 里不得再提旧模型: {sys1}");
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

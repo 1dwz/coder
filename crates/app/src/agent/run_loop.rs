@@ -444,6 +444,9 @@ async fn run_exec_inner(
             cfg = next_cfg;
             if identity_changed {
                 let old_identity = std::mem::replace(&mut model_identity, next_identity);
+                // 段里的 token 清单是环境段的一部分：整段替换要把它一起带上，
+                // 否则新段比旧段少一段内容，替换后这份清单静默消失。
+                let tokens = crate::tokens::prompt_section();
                 let replaced = messages
                     .first()
                     .and_then(|m| m.content.as_deref())
@@ -451,6 +454,7 @@ async fn run_exec_inner(
                         crate::prompt_render::refresh_env(
                             sys,
                             &cwd,
+                            &tokens,
                             Some(&old_identity),
                             Some(&model_identity),
                         )

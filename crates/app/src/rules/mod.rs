@@ -762,21 +762,25 @@ fn display_path(source: &str) -> String {
     source.replace('\\', "/")
 }
 
-/// 规则来源的展示路径：工作区规则归一为正斜杠后从 `/.coder/` 起截取（如
-/// `.coder/rules/<名>.md`，相对 cwd 能解析）；数据目录里的规则给**绝对路径**。
+/// 规则来源的展示路径：**模型照抄它就能 `read_file` 打开那个文件**。
 ///
-/// 为什么两者不同：`read_file` 按**会话 cwd** 解析，而 cwd 是工作区、不是数据目录——
-/// 写成 `rules/<名>` 时这条路径必然解析失败（实测 `os error 3`），
-/// 「未展开正文的按路径读全文」这句话就成了空头支票。
+/// - 工作区内的规则（含子目录 `AGENTS.md`）归一为正斜杠后从 `/.coder/` 起截取，形如
+///   `.coder/rules/<名>.md`：相对 cwd 能解析，短且可照抄。
+/// - 工作区外的（`<数据目录>/rules/` 的全局层）给**绝对路径**。
+///
+/// 为什么必须是绝对路径：`read_file` 按**会话 cwd** 解析，而 cwd 是工作区、不是数据目录。
+/// 2026-12 实测缺陷：全局层规则曾渲染成 `rules/<名>.md`，模型照抄得到 `os error 3`
+/// ——「未展开正文的按路径读全文」这句承诺在全局层上一直是空头支票，而提示词里
+/// 没有任何迹象表明那里读不到（全局层常见的正是「无包不发」这类**必须先读**的规则）。
+///
+/// 正向护栏（不靠人记）：[`crate::rules::tests::规则介绍行给出的路径必须能真的读到文件`]
+/// 把渲染结果里的路径逐条 `is_file()` 一遍。
 fn rel_source(source: &str) -> String {
     let norm = display_path(source);
     if let Some(i) = norm.find("/.coder/") {
         return norm[i + 1..].to_string();
     }
-    let root = display_path(&crate::paths::rules_dir().to_string_lossy());
-    if let Some(rest) = norm.strip_prefix(&format!("{root}/")) {
-        return format!("rules/{rest}");
-    }
+    // 不在工作区的规则**不外推相对路径**：cwd 与它无关，相对形态必然解析到别处。
     norm
 }
 

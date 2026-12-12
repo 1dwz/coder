@@ -71,8 +71,10 @@ pub struct SystemVars<'a> {
     pub env: &'a str,
     /// env 段里的**本机认证 token 清单**（`github-pat-<hash>|<展示名>` + 使用说明）。
     ///
-    /// 与 [`Self::env`] 是两个变量、同一段：`env` 会被 `refresh_env` 按整段匹配做模型热切换，
-    /// 而 token 清单与模型无关，混进去就会被那次替换一起挪走。空串 = 这台机器没配 token。
+    /// 与 [`Self::env`] 是两个变量、同一段：`env` 只由 cwd 与模型事实决定（[`env_text`]，
+    /// 它同时是 `refresh_env` 定位环境段的匹配键），token 清单来自另一个来源
+    /// （`tokens::prompt_section`）。混进 `env_text` 会让「环境段 = f(cwd, 模型)」凭空多一个
+    /// 隐藏输入，而 hot switch 的匹配键正是这段文本。空串 = 这台机器没配 token。
     pub tokens: &'a str,
     /// 环境段的属性值，与 [`env_text`] **同源**（同一处计算出两遍，不各自解析）。
     pub cwd: &'a str,
@@ -184,8 +186,8 @@ pub fn env_text(cwd: &str, model: Option<&crate::settings::ModelIdentity>) -> St
 /// 环境事实：**属性值与正文的唯一来源**。
 ///
 /// `<env cwd="…" os="…" arch="…" shell="…" model="…" vision="…">` 的六个属性与它下面那几行正文
-/// 全部从这里取，一条判据一处实现——各算一遍会出现「属性说 A、正文说 B」，
-/// 而 `refresh_env` 的热切换只做整段替换、不碰属性。
+/// 全部从这里取，一条判据一处实现——各算一遍会出现「属性说 A、正文说 B」。
+/// 热切换（[`refresh_env`]）也按整段替换：属性与正文一起换，不留半新半旧的段。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvFacts {
     /// 工作目录（反斜杠已归一为正斜杠）。
@@ -300,24 +302,78 @@ pub fn render_fragment(fragment: &str, vars: &SystemVars) -> String {
 
 /// 把已渲染的 system 里的**环境段**就地换成新事实（模型热切换用）。
 ///
-/// 只替换 [`env_text`] 的产物，system 的其余部分（角色 / 规则 / 记忆）逐字节不动——
-/// 它们的快照语义是「每个 run 取一次」（改文件从下一个任务起生效），本函数不该顺带刷新它们。
+/// 替换的粒度是**整段 `<env …>…</env>`**（属性 + 正文），不是只替换正文：
+/// 段里同时住着 `model=` / `vision=` 两个属性与「- 模型：…」那两行，只换正文会留下
+/// 「属性说旧模型、正文说新模型」——而「属性与正文同源」正是这一段存在的理由。旧实现
+/// 只替换正文，于是热切换后 system 里两种事实并存：模型按 `vision=` 属性判断自己能不能看图，
+/// 按正文判断自己是谁，两边给出相反答案。
 ///
-/// 返回 `Some(新文本)` = 真的换掉了；`None` = 没换（旧环境段不在 `system` 里，或新旧相同）。
-/// 调用方对 `None` 要自己拿主意：本函数无法区分这两种情形，而「system 说的模型 ≠ 本轮请求的
-/// 模型」是必须避免的（模型会照着旧事实说自己看不了图片）。
+/// 段文本由 [`env_segment`] 用模板里那一份 `env` 片段渲染——**不在 Rust 里拼标签**，
+/// 标签只有 `prompt_builtin::SYSTEM_PARTS` 一个作者。
+///
+/// system 的其余部分（角色 / 规则 / 记忆 / 能力清单）逐字节不动：它们的快照语义是
+/// 「每个 run 取一次」（改文件从下一个任务起生效），本函数不该顺带刷新它们。
+///
+/// 返回 `Some(新文本)` = 真的换掉了；`None` = 没换：旧环境段不在 `system` 里（自定义指令
+/// 改过它、或 system 结构被外部改过）、新旧相同、或段渲染失败。调用方对 `None` 要自己拿主意
+/// ——本函数无法区分这些情形，而「system 说的模型 ≠ 本轮请求的模型」是必须避免的
+/// （模型会照着旧事实说自己看不了图片），所以 `run_loop` 在 `None` 时整份重渲染一次。
 pub fn refresh_env(
     system: &str,
     cwd: &str,
+    tokens: &str,
     old: Option<&crate::settings::ModelIdentity>,
     new: Option<&crate::settings::ModelIdentity>,
 ) -> Option<String> {
-    let old_env = env_text(cwd, old);
-    let new_env = env_text(cwd, new);
-    if old_env == new_env || !system.contains(&old_env) {
+    let old_seg = env_segment(cwd, tokens, old);
+    let new_seg = env_segment(cwd, tokens, new);
+    if old_seg.is_empty() || old_seg == new_seg || !system.contains(&old_seg) {
         return None;
     }
-    Some(system.replacen(&old_env, &new_env, 1))
+    Some(system.replacen(&old_seg, &new_seg, 1))
+}
+
+/// `<env>` 段的完整文本（**属性 + 正文一起**）：渲染自模板里 `env` 那一份片段。
+///
+/// 两个消费者：装配路径经 `SYSTEM_PARTS` 整体渲染，本函数只服务 [`refresh_env`] 的
+/// 「整段就地替换」。两者共用同一个模板片段，所以段文本逐字节相同——这条由
+/// `prompt_render::tests::环境段在整份system里可整段定位` 守着（它先断言
+/// `system.contains(env_segment(...))`，替换才可能真的命中）。
+///
+/// `tokens` 必须传进来而不是留空：段里也有 `{{ tokens }}`，留空会让新段比旧段少一段内容，
+/// 替换后的 system 就静默丢掉了凭据清单。
+///
+/// 渲染失败返回空串（调用方据此退回整份重渲染），不返回半个段。
+pub fn env_segment(
+    cwd: &str,
+    tokens: &str,
+    model: Option<&crate::settings::ModelIdentity>,
+) -> String {
+    let facts = env_facts(cwd, model);
+    let env = env_text(cwd, model);
+    let mut vars = SystemVars::with_builtins("", "", "", &env);
+    vars.tokens = tokens;
+    vars.cwd = &facts.cwd;
+    vars.os = &facts.os;
+    vars.arch = &facts.arch;
+    vars.shell = &facts.shell;
+    vars.model_name = &facts.model_name;
+    vars.vision = facts.vision_attr();
+    let Some((_, frag)) = crate::prompt_builtin::SYSTEM_PARTS
+        .iter()
+        .find(|(name, _)| *name == "env")
+    else {
+        // 模板里没有 env 段 = 段集合被改坏：让调用方走整份重渲染（那里会点名）。
+        tracing::warn!("模板里找不到 env 段，热切换退回整份重渲染");
+        return String::new();
+    };
+    match render_vars(frag, &vars) {
+        Ok(seg) => seg,
+        Err(e) => {
+            tracing::warn!("env 段渲染失败，热切换退回整份重渲染: {e}");
+            String::new()
+        }
+    }
 }
 
 /// 折成一行：内部任何空白（含换行 / 制表）压成单个空格——用户填的模型名若含换行，

@@ -77,7 +77,7 @@ pub const MECHANISM: &str = include_str!("prompt_builtin/mechanism.md");
 /// # 属性与正文同源
 ///
 /// `<env>` 的六个属性与它的正文都由 [`crate::prompt_render::env_text`] 的**一次调用**
-/// 产出，否则会出现「属性说 A、正文说 B」，而 `refresh_env` 的热切换只做整段替换、不碰属性。
+/// 产出，否则会出现「属性说 A、正文说 B」——热切换（`refresh_env`）按整段替换，属性也一起换。
 ///
 /// **文件触发的技能正文不在 system 里**：`SKILL.md` 的 `globs` 命中时，宿主补的是一条
 /// `use_skill` 工具调用对（见 `agent::skill_inject`）——技能只有「被加载」一种形态。
@@ -113,8 +113,9 @@ system_parts! {
     "capabilities" => "<capabilities>\n{{ capabilities }}\n</capabilities>\n\n",
     // `<env>` 段装两件事：环境事实（上面那六行的正文，`env_text`）与本机认证 token 的
     // 虚拟标识清单（`{{ tokens }}`，见 `crate::tokens`）。后者是**独立变量**而不是拼进
-    // `env_text`：`env_text` 的产物被 `refresh_env` 按整段匹配做模型热切换，
-    // 把 token 清单塞进去会让那次替换一起挪走它。`tokens` 为空时这一段自然消失。
+    // `env_text`：`env_text` 的产物被 `refresh_env` 用作「模型热切换」时定位环境段的匹配键，
+    // 它是 cwd 与模型事实的纯函数；token 清单的输入是另一个来源，混进去会让匹配键多一个
+    // 隐藏维度。`tokens` 为空时这一段自然消失（`refresh_env` 的整段替换同时带上它）。
     "env" => "<env cwd=\"{{ cwd }}\" os=\"{{ os }}\" arch=\"{{ arch }}\" shell=\"{{ shell }}\" model=\"{{ model_name }}\" vision=\"{{ vision }}\">\n{{ env }}\n{{ tokens }}\n</env>",
 }
 

@@ -624,6 +624,59 @@ fn 全局层规则参与注入且工作区同名覆盖() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// 介绍行里给出的读取路径，模型照抄就必须能打开那个文件。
+///
+/// 守的失败模式（2026-12 实测）：全局层规则的来源路径曾渲染成 `rules/<名>.md`——
+/// 它相对**会话 cwd** 解析，而文件在 `<数据目录>/rules/` 下，于是「未展开正文的按路径
+/// `read_file` 读全文」这句承诺在全局层上一直是空头支票（实测 `os error 3`）。
+/// 而全局层常见的恰是「动手前必读」这类规则，读不到就等于没有。
+///
+/// 判据是**拿渲染结果里的字符串去 `is_file()`**，不是比对字面量：路径换一种写法但仍可读
+/// 不该红（工作区层给相对 cwd 的 `.coder/rules/…`、全局层给绝对路径），而「写法变了、
+/// 读不到」一定红。两种来源形态都在审视范围内。
+///
+/// 反向对照（已实测）：把 `rel_source` 的全局层分支改回 `format!("rules/{rest}")`，
+/// 断言报「介绍行给的路径 … 读不到（按会话 cwd 解析成 …）」。
+#[test]
+fn 规则介绍行给出的路径必须能真的读到文件() {
+    let _pin = crate::test_support::pin_data_dir("rules-path");
+    // 全局层这条只有 description（Description 档 → 只列介绍行，正文全靠按路径读）。
+    write_global_rule(
+        "g-read-me.md",
+        "---\ndescription: 全局层必读\n---\n动手前先读这份。\n",
+    );
+    let ws = make_ws("path");
+    let rules = collect(&ws);
+    let out = render_for_prompt(&rules, &[]);
+
+    let mut checked = 0;
+    for r in rules.iter().filter(|r| !r.wants_body(&[])) {
+        let shown = rel_source(&r.source);
+        assert!(
+            out.contains(&format!("；{shown}）")),
+            "介绍行里没有出现路径 {shown}（渲染与来源不一致）：\n{out}"
+        );
+        let as_path = std::path::Path::new(&shown);
+        let abs = if as_path.is_absolute() {
+            as_path.to_path_buf()
+        } else {
+            std::path::Path::new(&ws).join(as_path)
+        };
+        assert!(
+            abs.is_file(),
+            "介绍行给的路径 {shown} 读不到（按会话 cwd 解析成 {}）：模型照抄必然失败\n{out}",
+            abs.display()
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 2,
+        "两种来源形态都要被审到（全局层 + 工作区层），实得 {checked}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 /// 同名自定义规则（不论哪一层）只留一条：交付给模型的清单里不得同时出现两份同名规则。
 #[test]
 fn 自定义规则同名只留一条() {
@@ -678,6 +731,15 @@ fn 记忆是独立变量且与规则分开() {
     assert!(
         !mem.contains("C:/ws/.coder/memory"),
         "只有一层时正文不得重复目录（目录在 path 属性里）: {mem}"
+    );
+    // 行首只有文件名，所以导语**必须**写出拼法：属性 + 行首文件名。
+    // 少了这句，一行光秃秃的 `facts.md` 对 `read_file` 是不可直接照抄的
+    // （按 cwd 解析到工作区根，那里没有这个文件）——「按文件名读取」不是可执行指令。
+    //
+    // 反向对照（已实测）：把导语改回「用 `read_file` 按文件名读取」，本断言即红。
+    assert!(
+        mem.contains("`<memory path>` 属性 + 行首文件名"),
+        "导语必须写明完整路径怎么拼（属性 + 行首文件名），否则文件名不可直接读: {mem}"
     );
     assert!(
         !mem.contains("### ") && !mem.contains("## 记忆库"),

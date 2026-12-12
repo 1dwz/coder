@@ -98,6 +98,19 @@ pub(super) async fn render_system(
         crate::prompt_render::SystemVars::with_builtins(role_src, &rules, &memory, &env);
     // 角色 / 追加段是模板片段，它们写 `{{ tokens }}` 时也拿得到同一份清单（与 `{{ env }}` 同契约）。
     scope.tokens = &tokens;
+    // 环境事实也一并填好：角色片段写 `{{ cwd }}` / `{{ model_name }}` 时必须拿到与主模板
+    // **同一份**值。留空的表现是「渲染成功、值是空串」——提示词里留下一句「工作目录：」，
+    // 而没有任何报错（`{{ env }}` 能用的假象会让人以为单变量也能用）。
+    //
+    // `base` 与 `mechanism` 仍是空（`with_builtins` 的默认）：它们住在别的段里，
+    // 角色片段再渲一遍等于让同一条纪律在 system 里出现两次。
+    scope.cwd = &facts.cwd;
+    scope.os = &facts.os;
+    scope.arch = &facts.arch;
+    scope.shell = &facts.shell;
+    scope.model_name = &facts.model_name;
+    scope.vision = facts.vision_attr();
+    scope.role_source = role_input.source;
     let role = crate::prompt_render::render_fragment(role_src, &scope);
     let vars = crate::prompt_render::SystemVars {
         // 基础规则是唯一**先于角色**下发的段：任何角色文件都替换不到它。

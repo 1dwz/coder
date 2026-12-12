@@ -209,6 +209,59 @@ async fn 项目文件里的模板变量会被渲染() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// 角色片段能取到与环境段**同一份**的单变量事实（`cwd` / `os` / `shell` / `model_name` / `vision`）。
+///
+/// 守的失败模式（2026-12）：角色 / 追加段走 `render_fragment`，而它用的 `SystemVars` 只填了
+/// `env` 与 `tokens` 两个变量——`{{ cwd }}`、`{{ model_name }}` 一类单变量渲染成**空串**：
+/// 渲染成功、没有报错，提示词里留下「工作目录：」这种半截句子。`{{ env }}` 却是好的，
+/// 于是作者完全有理由相信单变量也能用（那正是最难发现的一种不一致）。
+///
+/// 判据是「值等于事实」而不是「非空」：空串与「cwd 恰好为空」在断言上不可区分。
+///
+/// 反向对照（已实测）：把 `render_system` 里补 `scope.cwd` 的那几行删掉，本用例即红。
+#[tokio::test]
+async fn 角色片段能取到与环境段同一份事实() {
+    let ws = crate::test_support::fresh_temp_dir("agent-system-frag-vars");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-system-frag-vars-data");
+    let db = crate::test_support::open_db(&crate::test_support::fresh_temp_dir(
+        "db-agent-system-frag-vars",
+    ));
+    let (state, _data) = crate::test_support::state("agent-system-frag-vars-state");
+
+    let data = std::path::PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap());
+    std::fs::create_dir_all(data.join("Agents")).unwrap();
+    std::fs::write(
+        data.join("Agents/frag.md"),
+        "CWD={{ cwd }}\nOS={{ os }}\nSHELL={{ shell }}\nMODEL={{ model_name }}\nVISION={{ vision }}\n",
+    )
+    .unwrap();
+    crate::roles::select(&db, "frag").unwrap();
+
+    let identity = crate::settings::ModelIdentity {
+        name: "探针模型".into(),
+        upstream: "probe-id".into(),
+        vision: true,
+    };
+    let got = build_system_text(&db, &state, &cwd, None, Some(&identity), &[]).await;
+    let want_cwd = cwd.replace('\\', "/");
+    for (label, want) in [
+        ("CWD", want_cwd.as_str()),
+        ("OS", std::env::consts::OS),
+        ("SHELL", "pwsh"),
+        ("MODEL", "探针模型"),
+        ("VISION", "true"),
+    ] {
+        assert!(
+            got.contains(&format!("{label}={want}")),
+            "角色片段里的 {{{{{label}}}}} 没拿到与 `<env>` 同一份事实（期望 {label}={want}）：\n{got}"
+        );
+    }
+
+    crate::roles::select(&db, crate::roles::DEFAULT_ID).unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 /// 只放 append 时保留内置模板，append 仍在末尾。
 #[tokio::test]
 async fn 只放追加文件时保留内置模板() {

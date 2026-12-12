@@ -281,9 +281,52 @@ fn 同一输入逐字节稳定() {
     assert_eq!(render(t, &v), render(t, &v));
 }
 
-/// 模型热切换只换环境段，其余逐字节不动。
+/// 环境段在整份 system 里**可整段定位**：这是 `refresh_env` 能就地替换的前提。
+///
+/// 守的失败模式：`env_segment`（单独渲染一次 `env` 片段）与 `render_with_sections`
+/// （逐段渲染再去空行）产出的字节一旦不同，`system.contains(旧段)` 就恒假——热切换于是
+/// 每次都退回「整份重渲染」，而这条退化没有任何断言会红（只是慢，模型事实仍然对）。
+///
+/// 反向对照（已实测）：给 `env_segment` 的结果补一个行尾换行，本用例即红——逐段路径的
+/// `keep_trailing_newline` 只管模板末尾，它是最后一个段且模板不以换行结尾。
 #[test]
-fn 刷新环境段不动其余部分() {
+fn 环境段在整份system里可整段定位() {
+    let id = crate::settings::ModelIdentity {
+        name: "新模型".into(),
+        upstream: "new".into(),
+        vision: true,
+    };
+    let tokens = "- 凭据：`github-pat-abc`";
+    let facts = env_facts("D:/w", Some(&id));
+    let env = env_text("D:/w", Some(&id));
+    let mut v = SystemVars::with_builtins("角色X", "规则Y", "记忆Z", &env);
+    v.tokens = tokens;
+    v.cwd = &facts.cwd;
+    v.os = &facts.os;
+    v.arch = &facts.arch;
+    v.shell = &facts.shell;
+    v.model_name = &facts.model_name;
+    v.vision = facts.vision_attr();
+    let (system, _) = render_with_sections(&v);
+    let seg = env_segment("D:/w", tokens, Some(&id));
+    assert!(!seg.is_empty(), "env 段渲染失败（模板里找不到 env 片段？）");
+    assert!(
+        system.contains(&seg),
+        "整份 system 里定位不到环境段——refresh_env 会永远退回整份重渲染。\n\
+         段={seg:?}\n整份={system:?}"
+    );
+}
+
+/// 模型热切换只换环境段：属性（`model=` / `vision=`）与正文必须**一起**换。
+///
+/// 守的失败模式（2026-12 实测）：旧实现只替换 `env_text` 的正文，属性留在旧事实里——
+/// 于是 system 同时说两件相反的事：`vision="false"` 与「- 图片输入：支持」。模型按属性
+/// 判断能力、按正文判断身份，两边各自自洽，而没有任何报错。
+///
+/// 反向对照（已实测）：把 `refresh_env` 换回 `replacen(env_text(旧), env_text(新))`，
+/// 「属性必须跟着正文一起换」那条即红。
+#[test]
+fn 模型热切换时环境段属性与正文一起换() {
     let old = crate::settings::ModelIdentity {
         name: "旧模型".into(),
         upstream: "old".into(),
@@ -294,16 +337,38 @@ fn 刷新环境段不动其余部分() {
         upstream: "new".into(),
         vision: true,
     };
-    let before = render(
-        crate::prompt_builtin::SYSTEM_TEMPLATE,
-        &vars("角色X", "规则Y", "记忆Z", &env_text("D:/w", Some(&old))),
-    );
-    let after = refresh_env(&before, "D:/w", Some(&old), Some(&new)).expect("应当替换");
-    assert!(after.contains("新模型"), "{after}");
-    assert!(!after.contains("旧模型"), "{after}");
-    assert!(after.contains("角色X") && after.contains("规则Y") && after.contains("记忆Z"));
+    let tokens = "- 凭据：`github-pat-abc`";
+    let facts = env_facts("D:/w", Some(&old));
+    let env = env_text("D:/w", Some(&old));
+    let mut v = SystemVars::with_builtins("角色X", "规则Y", "记忆Z", &env);
+    v.tokens = tokens;
+    v.cwd = &facts.cwd;
+    v.os = &facts.os;
+    v.arch = &facts.arch;
+    v.shell = &facts.shell;
+    v.model_name = &facts.model_name;
+    v.vision = facts.vision_attr();
+    let before = render(crate::prompt_builtin::SYSTEM_TEMPLATE, &v);
     assert!(
-        refresh_env(&after, "D:/w", Some(&old), Some(&new)).is_none(),
+        before.contains("model=\"旧模型\"") && before.contains("vision=\"false\""),
+        "前提：属性先渲染成旧事实\n{before}"
+    );
+
+    let after = refresh_env(&before, "D:/w", tokens, Some(&old), Some(&new)).expect("应当替换");
+    assert!(after.contains("新模型"), "{after}");
+    assert!(
+        !after.contains("旧模型"),
+        "属性 / 正文都不得再提旧模型（只换正文会留下 model=\"旧模型\"）: {after}"
+    );
+    assert!(
+        after.contains("model=\"新模型\"") && after.contains("vision=\"true\""),
+        "属性必须跟着正文一起换成新事实: {after}"
+    );
+    assert!(after.contains("角色X") && after.contains("规则Y") && after.contains("记忆Z"));
+    // token 清单是同一段的一部分：整段替换不得把它弄丢。
+    assert!(after.contains(tokens), "替换后丢了凭据清单: {after}");
+    assert!(
+        refresh_env(&after, "D:/w", tokens, Some(&old), Some(&new)).is_none(),
         "已替换过再调一次不该再换"
     );
 }
