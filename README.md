@@ -94,7 +94,8 @@ crates/app/src/
                                每轮进 <capabilities>，工作区不存在提示走首轮 user 消息
   prompt_render.rs             system 装配：minijinja 模板渲染 + env 段生成 + 模型热切换时的 env 刷新
   prompt_builtin.rs            内置提示词与内置正文（身份 DEFAULT_ROLE / TEMPLATE）；
-                               身份正文住同目录的 prompt_builtin/Default.md（include_str! 内嵌）
+                               身份正文住同目录的 prompt_builtin/Default.md（include_str! 内嵌），
+                               内置模式正文住 prompt_builtin/roles/*.md（一角色一份）
   rules/builtin/base/          基础规则 BaseSystemRules（记忆 / 规则引擎 / AGENTS.md / 子代理 /
                                工具协议 / 执行纪律），进 system 的 base 段，先于角色
   event.rs                     前后端事件契约（ChatEvent）与终态帧构造——跨层契约，
@@ -120,7 +121,12 @@ crates/app/src/
                                工具参数 schema DSL——纯函数，不依赖任何业务模块
   tool_assembly.rs             工具集合装配（条件性追加 / 下发闸门）：认识每个工具定义
                                所在的模块；目录只管命名空间与 schema 缓存
-  identity.rs                  主 agent 身份正文：角色（Agents/<id>.md）/ 内置 Coder（id coder）
+  identity.rs                  主 agent 身份正文：角色（Agents/<id>.md 或 Zoo-Code customModes YAML）
+                               / 内置 Coder（id coder）
+  roles.rs                     角色 / 模式池：10 个内置模式、Agents 目录装载、解析层别名、
+                               groups 能力组（ToolPolicy 在装配期与执行期共用一份判据）
+  roles/import.rs              Zoo-Code `customModes` YAML 的解析（roleDefinition / whenToUse /
+                               customInstructions / groups）
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
                                 全局层是 <数据目录>/rules/（只有用户自己的规则）；旧版释放到
