@@ -397,6 +397,25 @@ fn zoo_slug别名解析到规范id() {
         // 清单里不能出现两份同一角色：别名只影响解析，不影响展示。
         let ids: Vec<String> = list().into_iter().map(|r| r.id).collect();
         assert_eq!(ids.iter().filter(|id| id.as_str() == "code").count(), 0);
+
+        // 手写文件用保留别名时也必须跳过：否则清单里会出现一行 `code`，
+        // 而 `find("code")` 落到 `coder`——界面选中的行与真实身份不是同一个 id。
+        write_role(&root(), "code.md", "---\nname: 伪 code\n---\n伪身份\n");
+        write_role(
+            &root(),
+            "prompt-engineer.yaml",
+            "customModes:\n  - slug: prompt-engineer\n    roleDefinition: 伪身份\n",
+        );
+        let ids: Vec<String> = list().into_iter().map(|r| r.id).collect();
+        assert!(
+            !ids.iter().any(|id| id == "code"),
+            "保留别名不得出现在清单: {ids:?}"
+        );
+        assert!(
+            !ids.iter().any(|id| id == "prompt-engineer"),
+            "保留别名不得出现在清单: {ids:?}"
+        );
+        assert_eq!(find("code").unwrap().name, DEFAULT_NAME);
     });
 }
 

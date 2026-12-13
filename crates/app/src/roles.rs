@@ -15,6 +15,7 @@
 //!   `request_teammate(role=…)` 进入——审查与研究是「被调用的一次性职责」，出现在会话下拉里
 //!   只会让用户误选一个读不了代码的身份去写代码。
 //!   `orchestrator` 能选**不能派**（见下表三条判据）：它被派下来没有队友工具可用。
+//!   保留别名（`code` / `prompt-engineer`）不能作为用户角色 id；手写文件用这些 id 会被跳过并告警。
 //! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id。
 //!   同一个目录下的 `*.yaml` / `*.yml` 采用 **Zoo-Code `customModes` 导出格式**，一个文件
 //!   可含多个模式（`slug` 即 id）。放进去即可，下一次读取生效；没有热重载，也不需要重启。
@@ -193,6 +194,16 @@ fn canonical_id(id: &str) -> String {
         .find(|(alias, _)| alias.eq_ignore_ascii_case(id))
         .map(|(_, target)| (*target).to_string())
         .unwrap_or_else(|| id.to_string())
+}
+
+/// 别名是**保留 slug**：用户不能把它当自己的角色 id。清单与导入共用这条判据。
+///
+/// 不跳过时会出现「清单里有一行 `code`，点选却落到 `coder`」：`find` 走别名规范化，
+/// 而 `list` 不做，两处对同一个 id 给出不同答案。
+fn is_reserved_alias(id: &str) -> bool {
+    ALIASES
+        .iter()
+        .any(|(alias, _)| alias.eq_ignore_ascii_case(id))
 }
 
 /// 内置角色池。
@@ -567,6 +578,10 @@ pub fn list() -> Vec<Role> {
     });
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in user {
+        if is_reserved_alias(&r.id) {
+            tracing::warn!(path = ?r.source, id = %r.id, "外部角色使用了保留别名，已跳过");
+            continue;
+        }
         // 当前是「内置优先」：用户那份不覆盖内置，只告警。换一种做法的代价（静默改变
         // 派发目标）比「改不了内置角色」严重得多。
         if BUILTINS.iter().any(|b| b.id == r.id) {

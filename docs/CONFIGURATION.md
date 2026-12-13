@@ -1091,7 +1091,9 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      （`roles::dispatchable`，判据是 frontmatter 的 `dispatchable`，只有显式 `false` 生效）；
      `roles::find` 回答「这个 id 存不存在」（含别名）。三条**互不蕴含**：`orchestrator` 能选不能派，
      reviewer / researcher 能派不能选。
-   - 用户放的 `.md` / `.yaml` 都是入口角色（他写了它就是想能选到）。
+   - 用户放的 `.md` / `.yaml` 都是入口角色（他写了它就是想能选到）；**保留别名
+     `code` / `prompt-engineer` 除外**——它们不能作为用户角色 id，手写文件会被跳过并告警，
+     避免出现「清单里有一行、点选却落到别名目标」的分叉。
 
    - `GET /api/agents?session_id=` 给清单（每行带 `entry` / `selectable`）、全局默认与
      本会话的 `session_selected` / `locked`；

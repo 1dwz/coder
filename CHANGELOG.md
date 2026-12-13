@@ -11,6 +11,8 @@
      `roleDefinition` / `whenToUse` / `customInstructions` 会拆回三段，再导入不会多出两层标题。
   3. **删除**：只删外部角色；内置角色返回 403。删除是设置页两段式确认，手写的多模式
      YAML 不会被界面拆分改写（提示直接编辑文件）。
+  4. **保留别名不可占用**：`code` / `prompt-engineer` 只能作为解析别名，手写角色文件用它们
+     会被跳过并告警；否则清单里会出现一个点选后落到别的 id 的幽灵行。
 
   接口：`POST /api/agents/import`、`GET /api/agents/:id/export`、`DELETE /api/agents/:id`。
   文档见 `docs/CONFIGURATION.md` §2.9。
