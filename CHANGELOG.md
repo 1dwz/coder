@@ -1,18 +1,45 @@
 # 变更记录
 
+- **升级：补齐 Zoo-Code 模式语义，并纳入整套角色（2026-12-14）**。角色系统从「能读 YAML」
+  推进到「按 Zoo-Code 的真实语义执行」：
+
+  1. **`code` 成为独立内置模式**（Senior Software Engineer，正文来自 工作区外 Zoo-Code 参考目录的 code.yaml），
+     不再作为 `coder` 的解析别名。默认 `coder` 仍是通用工程执行者；`code` 专注生产级代码实现。
+     这样用户整套角色里的 `code.yaml` 既能在清单里按 `code` 选中，也不会出现「别名挡住导入」。
+  2. **新增 `ask` 内置模式**（Zoo-Code 默认模式之一）：只读问答，能读文件 / 调用只读 MCP /
+     提问，但没有 `edit` 与 `command`；作为队友派发时没有提问通道，因此 `dispatchable: false`。
+  3. **显式空 `groups` = 没有工作区工具**。旧实现把 `groups: []` 当成「不限制」，与 Zoo-Code
+     编排者的语义相反；现在用 `groups_declared` 区分「键没写（旧角色兼容，不限制）」与
+     「显式空集（只保留结单 / 待办 / 队友等宿主内在工具）」。
+  4. **实现 `allowedMcpServers`**：缺键 = 全部，`[]` = 一个都不允许，列表 = 按 server 精确放行。
+     它同时作用于工具下发、`<capabilities>` 的 MCP 段、执行期调用与 `mcp_reconnect` 的目标；
+     插件工具不受影响。拒绝文案会点名 `allowedMcpServers`，不会误报成「缺少 mcp 组」。
+  5. **保留 `description` 与未知组边界**：YAML 的 `description` 不再被 `whenToUse` 的首行覆盖；
+     `browser` 作为 Zoo-Code 废弃组静默剔除，其它未知组直接拒绝，避免静默放宽权限。
+  6. 设置页角色行新增「无工作区工具」「MCP: … / 无 MCP」徽标；`/api/agents` 与
+     `/api/agents/:id/body` 新增 `groups_declared` / `allowed_mcp_servers` 字段。
+  7. 导出会保留 `description` / `allowedMcpServers` / 空 `groups`；导入 → 导出 → 再导入
+     不会把「无工具」变成「不限制」。
+
+  护栏：`roles::tests::显式空groups只保留宿主内在工具`、
+  `roles::tests::allowed_mcp_servers按server精确过滤`、
+  `roles::manage::tests::空groups与空mcp列表往返不丢失`、
+  `agent::tests::角色能力组进入工具下发集合`（含 `code` / `ask` 两个新模式）。
+
 - **新增：角色文件可以导入、导出、删除（设置 → 角色）**。以前只能把 `.md` / `.yaml` 手动
   丢进 `<数据目录>/Agents/`，界面看不到格式，也无法把内置模式复制出来改。现在：
 
   1. **导入**：把 Zoo-Code 导出的 `customModes` YAML 粘进设置页，一个文件可含多个模式；
      每个模式写成独立的 `Agents/<slug>.yaml`。先整批校验再落盘：撞内置 id、保留别名
-     （`code` / `prompt-engineer`）、同名文件已存在都会整批拒绝（同名覆盖需显式勾选）；
+     （`prompt-engineer`；当时 `code` 也在此列，2026-12-14 已拆成独立内置模式）、
+     同名文件已存在都会整批拒绝（同名覆盖需显式勾选）；
      中途写盘失败会把已写文件恢复原字节，不留半成品。
   2. **导出**：任意角色（含内置）都能导出为单模式 YAML，文件名为 `<id>.yaml`。
      `roleDefinition` / `whenToUse` / `customInstructions` 会拆回三段，再导入不会多出两层标题。
   3. **删除**：只删外部角色；内置角色返回 403。删除是设置页两段式确认，手写的多模式
      YAML 不会被界面拆分改写（提示直接编辑文件）。
-  4. **保留别名不可占用**：`code` / `prompt-engineer` 只能作为解析别名，手写角色文件用它们
-     会被跳过并告警；否则清单里会出现一个点选后落到别的 id 的幽灵行。
+  4. **保留别名不可占用**：`prompt-engineer`（以及当时的 `code`）只能作为解析别名，
+     手写角色文件用它们会被跳过并告警；否则清单里会出现一个点选后落到别的 id 的幽灵行。
 
   接口：`POST /api/agents/import`、`GET /api/agents/:id/export`、`DELETE /api/agents/:id`。
   文档见 `docs/CONFIGURATION.md` §2.9。
@@ -27,8 +54,8 @@
 
 - **新增：Zoo-Code 模式池与能力组（角色系统升级）**。内置角色从 5 个扩到 10 个：新增
   `debug`（调试专家）、`full-auto`（Full-Auto 交付）、`python`、`ahk`、`system-prompt-for-engineers`
-  （系统提示词工程师）；`architect` 从「派发专用」改为可在新建会话里直接选。`code` 是 `coder`
-  的解析层别名，按 Zoo-Code 导出的模式文件可以直接派发。
+  （系统提示词工程师）；`architect` 从「派发专用」改为可在新建会话里直接选。当时 `code` 是 `coder`
+  的解析层别名（2026-12-14 已拆成独立内置模式，见顶部条目），按 Zoo-Code 导出的模式文件可以直接派发。
 
   角色文件现在能吃两种载体：一份 `.md`（文件名即 id），或 Zoo-Code 的 `customModes`
   YAML（`*.yaml` / `*.yml`，一个文件可含多个 `slug`）。`roleDefinition` / `whenToUse` /

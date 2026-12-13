@@ -181,7 +181,8 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         Some(id) => id.to_string(),
         None => crate::roles::DEFAULT_ID.to_string(),
     };
-    // 先规范成**规范 id**：`code` → `coder` 这类别名不能带进绑定与回执。
+    // 先规范成**规范 id**：`prompt-engineer` → `system-prompt-for-engineers` 这类别名
+    // 不能带进绑定与回执。
     let role = match crate::roles::find(&role) {
         None => {
             let ids: Vec<String> = crate::roles::list().into_iter().map(|r| r.id).collect();

@@ -41,6 +41,7 @@ const AGENTS: AgentRow[] = [
     name: 'Coder',
     description: '默认执行者',
     groups: ['read', 'edit'],
+    groups_declared: true,
     selectable: true,
     dispatchable: true,
     builtin: true,
@@ -51,6 +52,7 @@ const AGENTS: AgentRow[] = [
     name: '审查员',
     description: '只读复核',
     groups: ['read'],
+    groups_declared: true,
     selectable: false,
     dispatchable: true,
     builtin: true,
@@ -60,11 +62,23 @@ const AGENTS: AgentRow[] = [
     name: 'Docs Writer',
     description: '只写文档',
     groups: ['read', 'edit'],
+    groups_declared: true,
     file_restrictions: [{ group: 'edit', regex: '\\.md$', description: '只改 Markdown' }],
     selectable: true,
     dispatchable: true,
     builtin: false,
     source: 'C:/data/Agents/docs-writer.yaml',
+  },
+  {
+    id: 'orchestrator-like',
+    name: '编排者',
+    description: '只派活，不碰工作区',
+    groups: [],
+    groups_declared: true,
+    allowed_mcp_servers: [],
+    selectable: false,
+    dispatchable: false,
+    builtin: true,
   },
 ]
 
@@ -96,8 +110,10 @@ describe('角色分区 · 生命周期', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: /Coder/ })).toBeTruthy())
 
     expect(screen.getByText('审查员')).toBeTruthy()
-    expect(screen.getByText('子代理专用')).toBeTruthy()
+    expect(screen.getAllByText('子代理专用').length).toBeGreaterThanOrEqual(1)
     expect(screen.getByText('编辑受限')).toBeTruthy()
+    expect(screen.getByText('无工作区工具')).toBeTruthy()
+    expect(screen.getByText('无 MCP')).toBeTruthy()
     // 审查员那一行没有按钮承载它的名字（名字是 span），Coder 与外部角色才是按钮。
     expect(screen.queryByRole('button', { name: /审查员/ })).toBeNull()
     expect(screen.getAllByRole('button', { name: '删除' })).toHaveLength(1)

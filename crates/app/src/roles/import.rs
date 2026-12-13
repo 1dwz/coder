@@ -25,9 +25,15 @@ pub struct ZooMode {
     pub name: String,
     pub role_definition: String,
     pub when_to_use: String,
+    /// Zoo-Code `description`：与 `whenToUse` 分开的短说明（清单/选型用）。
+    pub description: String,
     pub custom_instructions: String,
     pub groups: Vec<ToolGroup>,
     pub file_restrictions: Vec<FileRestriction>,
+    /// Zoo-Code `allowedMcpServers`：None = 全部，Some([]) = 一个都不允许。
+    pub allowed_mcp_servers: Option<Vec<String>>,
+    /// 本仓扩展：能否作为队友派发（Zoo-Code 没有这个字段，导出/导入时保留）。
+    pub dispatchable: bool,
 }
 
 impl ZooMode {
@@ -110,9 +116,12 @@ fn parse_mode(chunk: &[&str]) -> Result<ZooMode, String> {
         name: String::new(),
         role_definition: String::new(),
         when_to_use: String::new(),
+        description: String::new(),
         custom_instructions: String::new(),
         groups: Vec::new(),
         file_restrictions: Vec::new(),
+        allowed_mcp_servers: None,
+        dispatchable: true,
     };
 
     let mut i = 1;
@@ -131,14 +140,25 @@ fn parse_mode(chunk: &[&str]) -> Result<ZooMode, String> {
         if key_lower == "groups" {
             if rest.trim().is_empty() {
                 // 块列表：`- read` 与 Zoo-Code 的受限组 `- - edit` 都走这一条。
-                let (groups, restrictions, next) = parse_groups_block(chunk, i + 1, indent);
+                let (groups, restrictions, next) = parse_groups_block(chunk, i + 1, indent)?;
                 mode.groups = groups;
                 mode.file_restrictions = restrictions;
                 i = next;
                 continue;
             }
-            mode.groups = parse_groups(rest);
+            mode.groups = parse_groups(rest)?;
             i += 1;
+            continue;
+        }
+        if key_lower == "allowedmcpservers" {
+            if rest.trim().is_empty() {
+                let (servers, next) = parse_string_list_block(chunk, i + 1, indent);
+                mode.allowed_mcp_servers = Some(servers);
+                i = next;
+            } else {
+                mode.allowed_mcp_servers = Some(parse_string_list(rest));
+                i += 1;
+            }
             continue;
         }
         let Some((block, next)) = block_value(chunk, i, indent, rest) else {
@@ -148,6 +168,11 @@ fn parse_mode(chunk: &[&str]) -> Result<ZooMode, String> {
                 "name" => mode.name = v,
                 "roledefinition" | "role_definition" => mode.role_definition = v,
                 "whentouse" | "when_to_use" => mode.when_to_use = v,
+                "description" => mode.description = v,
+                "dispatchable" => {
+                    let raw = v.split('#').next().unwrap_or("").trim();
+                    mode.dispatchable = !raw.eq_ignore_ascii_case("false");
+                }
                 "custominstructions" | "custom_instructions" => mode.custom_instructions = v,
                 _ => {}
             }
@@ -157,6 +182,7 @@ fn parse_mode(chunk: &[&str]) -> Result<ZooMode, String> {
         match key_lower.as_str() {
             "roledefinition" | "role_definition" => mode.role_definition = block,
             "whentouse" | "when_to_use" => mode.when_to_use = block,
+            "description" => mode.description = block,
             "custominstructions" | "custom_instructions" => mode.custom_instructions = block,
             _ => {}
         }
@@ -223,13 +249,74 @@ fn unescape_double(inner: &str) -> String {
     out
 }
 
-fn parse_groups(raw: &str) -> Vec<ToolGroup> {
+fn parse_groups(raw: &str) -> Result<Vec<ToolGroup>, String> {
+    let v = raw.trim();
+    let v = v.strip_prefix('[').unwrap_or(v);
+    let v = v.strip_suffix(']').unwrap_or(v);
+    let mut groups = Vec::new();
+    for token in v.split(|c: char| c == ',' || c.is_whitespace()) {
+        append_group(&mut groups, token)?;
+    }
+    Ok(groups)
+}
+
+/// 加入一个能力组。Zoo-Code 的 `browser` 已被官方 schema 静默剔除（deprecated），
+/// 未知组必须报错：静默忽略会让 `groups: [browser]` 落到空集，而空集在旧实现里
+/// 曾等于「不限制」——一个只允许浏览器的模式反而拿到全部工作区工具。
+fn append_group(groups: &mut Vec<ToolGroup>, raw: &str) -> Result<(), String> {
+    let token = unquote(raw);
+    if token.is_empty() {
+        return Ok(());
+    }
+    if token.eq_ignore_ascii_case("browser") {
+        return Ok(());
+    }
+    let Some(group) = ToolGroup::parse(&token) else {
+        return Err(format!(
+            "未知能力组 `{token}`（支持 read/edit/command/mcp/modes/ask）"
+        ));
+    };
+    push_group(groups, group);
+    Ok(())
+}
+
+/// 解析 Zoo-Code `allowedMcpServers` 的行内列表（`[github, fs]` / `github, fs`）。
+fn parse_string_list(raw: &str) -> Vec<String> {
     let v = raw.trim();
     let v = v.strip_prefix('[').unwrap_or(v);
     let v = v.strip_suffix(']').unwrap_or(v);
     v.split(|c: char| c == ',' || c.is_whitespace())
-        .filter_map(ToolGroup::parse)
+        .map(unquote)
+        .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// 解析 `allowedMcpServers:` 的 YAML 块列表（`- github`）。缩进回到键层即结束。
+fn parse_string_list_block(
+    lines: &[&str],
+    start: usize,
+    key_indent: usize,
+) -> (Vec<String>, usize) {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        if indent_of(line) <= key_indent {
+            break;
+        }
+        if let Some(item) = line.trim_start().strip_prefix('-') {
+            let v = unquote(item.trim_start());
+            if !v.is_empty() {
+                out.push(v);
+            }
+        }
+        i += 1;
+    }
+    (out, i)
 }
 
 /// 解析 `groups:` 块列表，含 Zoo-Code 的受限组：
@@ -249,7 +336,7 @@ fn parse_groups_block(
     lines: &[&str],
     start: usize,
     key_indent: usize,
-) -> (Vec<ToolGroup>, Vec<FileRestriction>, usize) {
+) -> Result<(Vec<ToolGroup>, Vec<FileRestriction>, usize), String> {
     let mut groups: Vec<ToolGroup> = Vec::new();
     let mut restrictions: Vec<FileRestriction> = Vec::new();
     let mut i = start;
@@ -271,47 +358,66 @@ fn parse_groups_block(
         let item = item.trim_start();
         if let Some(inner) = item.strip_prefix('-') {
             let inner = inner.trim_start();
-            if let Some(group) = ToolGroup::parse(inner) {
-                push_group(&mut groups, group);
-                let mut regex = String::new();
-                let mut description = String::new();
-                i += 1;
-                while i < lines.len() {
-                    let l = lines[i];
-                    if l.trim().is_empty() {
-                        i += 1;
-                        continue;
-                    }
-                    if indent_of(l) <= indent {
-                        break;
-                    }
-                    let t = l.trim_start();
-                    let t = t.strip_prefix('-').map(str::trim_start).unwrap_or(t);
-                    if let Some((k, v)) = t.split_once(':') {
-                        match k.trim().to_ascii_lowercase().as_str() {
-                            "fileregex" => regex = unquote(v.trim()),
-                            "description" => description = unquote(v.trim()),
-                            _ => {}
-                        }
-                    }
+            let token = unquote(inner);
+            let deprecated = token.eq_ignore_ascii_case("browser");
+            let Some(group) = ToolGroup::parse(&token) else {
+                if deprecated {
+                    // 已废弃组：静默剔除，但仍要消费它下面的 fileRegex/description 行。
                     i += 1;
+                    while i < lines.len() {
+                        let l = lines[i];
+                        if l.trim().is_empty() {
+                            i += 1;
+                            continue;
+                        }
+                        if indent_of(l) <= indent {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
                 }
-                if !regex.trim().is_empty() {
-                    restrictions.push(FileRestriction {
-                        group,
-                        regex,
-                        description,
-                    });
-                }
-                continue;
-            }
-        }
-        if let Some(group) = ToolGroup::parse(item) {
+                return Err(format!(
+                    "未知能力组 `{token}`（支持 read/edit/command/mcp/modes/ask）"
+                ));
+            };
             push_group(&mut groups, group);
+            let mut regex = String::new();
+            let mut description = String::new();
+            i += 1;
+            while i < lines.len() {
+                let l = lines[i];
+                if l.trim().is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if indent_of(l) <= indent {
+                    break;
+                }
+                let t = l.trim_start();
+                let t = t.strip_prefix('-').map(str::trim_start).unwrap_or(t);
+                if let Some((k, v)) = t.split_once(':') {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "fileregex" => regex = unquote(v.trim()),
+                        "description" => description = unquote(v.trim()),
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            if !regex.trim().is_empty() {
+                restrictions.push(FileRestriction {
+                    group,
+                    regex,
+                    description,
+                });
+            }
+            continue;
         }
+        append_group(&mut groups, item)?;
         i += 1;
     }
-    (groups, restrictions, i)
+    Ok((groups, restrictions, i))
 }
 
 fn push_group(groups: &mut Vec<ToolGroup>, group: ToolGroup) {
@@ -494,6 +600,57 @@ mod tests {
         let modes = parse(text).unwrap();
         assert_eq!(modes.len(), 1, "块正文里的 `- slug:` 不是列表项: {modes:?}");
         assert!(modes[0].custom_instructions.contains("not-a-mode"));
+    }
+
+    #[test]
+    fn 解析描述与allowedMcpServers() {
+        let text = r#"customModes:
+  - slug: mcp-mode
+    name: MCP Mode
+    description: 只用 GitHub 的 MCP 模式
+    roleDefinition: 写代码
+    whenToUse: 需要 GitHub 时
+    allowedMcpServers:
+      - github
+      - "fs"
+    groups:
+      - read
+      - mcp
+"#;
+        let m = &parse(text).unwrap()[0];
+        assert_eq!(m.description, "只用 GitHub 的 MCP 模式");
+        assert_eq!(
+            m.allowed_mcp_servers,
+            Some(vec!["github".to_string(), "fs".to_string()])
+        );
+        assert_eq!(m.groups, vec![ToolGroup::Read, ToolGroup::Mcp]);
+    }
+
+    #[test]
+    fn allowedMcpServers空列表与缺键不同() {
+        let base = "customModes:\n  - slug: x\n    name: X\n    roleDefinition: x\n";
+        assert_eq!(parse(base).unwrap()[0].allowed_mcp_servers, None);
+        let empty = format!("{base}    allowedMcpServers: []\n");
+        assert_eq!(
+            parse(&empty).unwrap()[0].allowed_mcp_servers,
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn 显式空groups被解析为空集() {
+        let text =
+            "customModes:\n  - slug: x\n    name: X\n    roleDefinition: x\n    groups: []\n";
+        let m = &parse(text).unwrap()[0];
+        assert!(m.groups.is_empty());
+    }
+
+    #[test]
+    fn 未知能力组报错且browser被剔除() {
+        let bad = "customModes:\n  - slug: x\n    name: X\n    roleDefinition: x\n    groups: [read, typo]\n";
+        assert!(parse(bad).unwrap_err().contains("未知能力组"));
+        let legacy = "customModes:\n  - slug: x\n    name: X\n    roleDefinition: x\n    groups: [browser, read]\n";
+        assert_eq!(parse(legacy).unwrap()[0].groups, vec![ToolGroup::Read]);
     }
 
     #[test]

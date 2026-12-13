@@ -227,6 +227,8 @@ fn 内置角色元数据完整且入口划分正确() {
             vec![
                 "ahk",
                 "architect",
+                "ask",
+                "code",
                 "coder",
                 "debug",
                 "full-auto",
@@ -252,8 +254,8 @@ fn 内置角色元数据完整且入口划分正确() {
             );
             assert!(!r.body.trim().is_empty(), "{} 正文为空", r.id);
             assert!(
-                !r.groups.is_empty(),
-                "{} 缺 groups（空 = 不限制，等于悄悄绕过角色契约）",
+                r.groups_declared,
+                "{} 必须显式声明 groups（缺键是旧角色兼容，内置模式不能走这条兼容）",
                 r.id
             );
         }
@@ -269,6 +271,8 @@ fn 内置角色元数据完整且入口划分正确() {
             vec![
                 "ahk",
                 "architect",
+                "ask",
+                "code",
                 "coder",
                 "debug",
                 "full-auto",
@@ -295,6 +299,7 @@ fn 内置角色元数据完整且入口划分正确() {
             vec![
                 "ahk",
                 "architect",
+                "code",
                 "coder",
                 "debug",
                 "full-auto",
@@ -303,7 +308,7 @@ fn 内置角色元数据完整且入口划分正确() {
                 "reviewer",
                 "system-prompt-for-engineers"
             ],
-            "内置池的投放判据变了：`dispatchable: false` 是 orchestrator.md 里的元数据，不是 Rust 字面量"
+            "内置池的投放判据变了：`dispatchable: false` 是角色文件里的元数据，不是 Rust 字面量"
         );
         let listed = dispatchable();
         assert_eq!(
@@ -320,6 +325,7 @@ fn 内置角色元数据完整且入口划分正确() {
         // - 架构师可以写设计文档，所以有 edit；
         // - 审查/研究不能改工作区，所以没有 edit（command 仍留给 git diff / rg 这类只读命令）。
         assert!(of("architect").groups.contains(&ToolGroup::Edit));
+        assert!(of("code").groups.contains(&ToolGroup::Edit));
         assert!(!of("reviewer").groups.contains(&ToolGroup::Edit));
         assert!(!of("researcher").groups.contains(&ToolGroup::Edit));
         assert!(of("reviewer").groups.contains(&ToolGroup::Read));
@@ -327,8 +333,10 @@ fn 内置角色元数据完整且入口划分正确() {
         // 「绝对自包含、禁止提问」，工具集必须同步收紧。
         assert!(of("coder").groups.contains(&ToolGroup::Ask));
         assert!(of("orchestrator").groups.contains(&ToolGroup::Ask));
+        assert!(of("ask").groups.contains(&ToolGroup::Ask));
         for id in [
             "architect",
+            "code",
             "debug",
             "full-auto",
             "python",
@@ -383,39 +391,50 @@ fn zoo_yaml模式可直接作为角色装载() {
     });
 }
 
-/// Zoo-Code 的 slug 与本仓规范 id 不同时，解析层别名保证两边都能用。
+/// `code` 是独立内置模式（用户 Zoo-Code 角色集里的 Primary Implementer），
+/// 不能退化成 `coder` 的别名；`prompt-engineer` 仍保留为解析层别名。
 #[test]
-fn zoo_slug别名解析到规范id() {
+fn zoo_slug中code是独立模式而prompt_engineer仍是别名() {
     with_data_dir(|_| {
-        assert_eq!(find("code").expect("code 必须可解析").id, DEFAULT_ID);
-        assert_eq!(selectable_id("code").unwrap(), DEFAULT_ID);
+        let code = find("code").expect("code 必须是真实内置角色");
+        assert_eq!(code.id, "code");
+        assert!(code.builtin);
+        assert_ne!(code.id, DEFAULT_ID);
+        assert!(
+            code.name.contains("Senior Software Engineer"),
+            "code 的显示名要能区分默认 Coder: {}",
+            code.name
+        );
+        assert_eq!(selectable_id("code").unwrap(), "code");
+        assert_eq!(find("coder").unwrap().id, DEFAULT_ID);
+
         assert_eq!(
             find("prompt-engineer").expect("短名必须可解析").id,
             "system-prompt-for-engineers"
         );
-        assert!(find("code").is_some());
-        // 清单里不能出现两份同一角色：别名只影响解析，不影响展示。
+        // 清单里 code 只能出现一次（它是真实角色，不是别名）。
         let ids: Vec<String> = list().into_iter().map(|r| r.id).collect();
-        assert_eq!(ids.iter().filter(|id| id.as_str() == "code").count(), 0);
+        assert_eq!(ids.iter().filter(|id| id.as_str() == "code").count(), 1);
 
-        // 手写文件用保留别名时也必须跳过：否则清单里会出现一行 `code`，
-        // 而 `find("code")` 落到 `coder`——界面选中的行与真实身份不是同一个 id。
+        // 用户文件撞内置 code：内置优先，不能被伪身份顶掉。
         write_role(&root(), "code.md", "---\nname: 伪 code\n---\n伪身份\n");
+        // 手写文件用保留别名时跳过：别名只做解析，不能成为可删除的角色 id。
         write_role(
             &root(),
             "prompt-engineer.yaml",
             "customModes:\n  - slug: prompt-engineer\n    roleDefinition: 伪身份\n",
         );
         let ids: Vec<String> = list().into_iter().map(|r| r.id).collect();
-        assert!(
-            !ids.iter().any(|id| id == "code"),
-            "保留别名不得出现在清单: {ids:?}"
+        assert_eq!(
+            ids.iter().filter(|id| id.as_str() == "code").count(),
+            1,
+            "内置 code 不得被用户文件覆盖，也不得出现两份: {ids:?}"
         );
         assert!(
             !ids.iter().any(|id| id == "prompt-engineer"),
             "保留别名不得出现在清单: {ids:?}"
         );
-        assert_eq!(find("code").unwrap().name, DEFAULT_NAME);
+        assert_ne!(find("code").unwrap().name, "伪 code");
     });
 }
 
@@ -429,8 +448,10 @@ fn 角色能力组裁工作区与提问() {
             description: String::new(),
             when_to_use: String::new(),
             body: "body".into(),
+            groups_declared: true,
             groups,
             file_restrictions: Vec::new(),
+            allowed_mcp_servers: None,
             builtin: false,
             entry: true,
             dispatchable: true,
@@ -469,6 +490,126 @@ fn 角色能力组裁工作区与提问() {
     assert!(unrestricted.allows("ask_user_question"));
 }
 
+/// Zoo-Code `groups: []` 是「没有工作区能力」，不是「不限制」。编排名义上的模式
+/// 只应该保留宿主内在工具（结单 / 待办 / 队友），不能因为空集就拿到全部工具。
+#[test]
+fn 显式空groups只保留宿主内在工具() {
+    let empty = Role {
+        id: "orchestrator-like".into(),
+        name: "Orchestrator".into(),
+        description: String::new(),
+        when_to_use: String::new(),
+        body: "body".into(),
+        groups_declared: true,
+        groups: Vec::new(),
+        file_restrictions: Vec::new(),
+        allowed_mcp_servers: None,
+        builtin: false,
+        entry: true,
+        dispatchable: true,
+        source: None,
+    };
+    let policy = ToolPolicy::for_role(&empty);
+    for host in [
+        "finish_task",
+        "todo_write",
+        "request_teammate",
+        "wait_teammate",
+    ] {
+        assert!(policy.allows(host), "宿主内在工具 {host} 必须保留");
+    }
+    for workspace in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+        "mcp_reconnect",
+        "mcp__github__create_issue",
+        "ask_user_question",
+    ] {
+        assert!(
+            !policy.allows(workspace),
+            "显式空 groups 不得放行工作区工具 {workspace}"
+        );
+    }
+
+    // 缺键（旧 .md 角色）仍是不限制：兼容层不能被这次收紧误伤。
+    let legacy = Role {
+        groups_declared: false,
+        groups: Vec::new(),
+        ..empty
+    };
+    let legacy = ToolPolicy::for_role(&legacy);
+    assert!(legacy.allows("write_file"));
+    assert!(legacy.allows("run_command"));
+}
+
+/// Zoo-Code `allowedMcpServers`：组放行后还要按 server 精确过滤；
+/// `Some([])` 是「一个 MCP server 都不允许」，与缺键的「全部允许」不同。
+#[test]
+fn allowed_mcp_servers按server精确过滤() {
+    let role = Role {
+        id: "github-only".into(),
+        name: "GitHub only".into(),
+        description: String::new(),
+        when_to_use: String::new(),
+        body: "body".into(),
+        groups_declared: true,
+        groups: vec![ToolGroup::Read, ToolGroup::Mcp],
+        file_restrictions: Vec::new(),
+        allowed_mcp_servers: Some(vec!["github".into()]),
+        builtin: false,
+        entry: true,
+        dispatchable: true,
+        source: None,
+    };
+    let policy = ToolPolicy::for_role(&role);
+    assert!(policy.allows("mcp__github__create_issue"));
+    assert!(!policy.allows("mcp__filesystem__read_file"));
+    let reason = policy
+        .check("mcp__filesystem__read_file")
+        .expect("未列出的 server 必须拒绝");
+    assert!(
+        reason.contains("allowedMcpServers") && reason.contains("filesystem"),
+        "拒绝文案要点名限制与 server: {reason}"
+    );
+    assert!(
+        policy
+            .check_call(
+                "mcp_reconnect",
+                &serde_json::json!({"server":"filesystem"}),
+                "D:/repo"
+            )
+            .is_some(),
+        "不允许的 server 也不能被 mcp_reconnect 拉起"
+    );
+    assert!(policy
+        .check_call(
+            "mcp_reconnect",
+            &serde_json::json!({"server":"github"}),
+            "D:/repo"
+        )
+        .is_none());
+    assert!(
+        policy
+            .check_call(
+                "mcp_reconnect",
+                &serde_json::json!({"server":"*"}),
+                "D:/repo"
+            )
+            .is_some(),
+        "有 MCP 白名单时 `*` 会刷新到不允许的 server，必须拒绝"
+    );
+
+    let none = ToolPolicy::for_role(&Role {
+        allowed_mcp_servers: Some(Vec::new()),
+        ..role
+    });
+    assert!(!none.allows("mcp__github__create_issue"));
+    let reason = none.check("mcp__github__create_issue").unwrap();
+    assert!(reason.contains("（空）"), "{reason}");
+}
+
 /// Zoo-Code `fileRegex`：执行期按 `write_file` / `edit_file` 的目标路径判定。
 #[test]
 fn 文件正则只放行匹配的编辑路径() {
@@ -478,12 +619,14 @@ fn 文件正则只放行匹配的编辑路径() {
         description: String::new(),
         when_to_use: String::new(),
         body: "body".into(),
+        groups_declared: true,
         groups: vec![ToolGroup::Edit, ToolGroup::Read],
         file_restrictions: vec![FileRestriction {
             group: ToolGroup::Edit,
             regex: r"\.(md|mdx)$".into(),
             description: "只改 Markdown".into(),
         }],
+        allowed_mcp_servers: None,
         builtin: false,
         entry: true,
         dispatchable: true,

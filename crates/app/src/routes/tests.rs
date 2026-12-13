@@ -1890,7 +1890,7 @@ async fn 内置角色的显示名在清单与正文两处一致() {
     )
     .await;
     let body = crate::test_support::json_body(resp).await;
-    // 按 id 找，不按「第一个 builtin」找：内置角色池现在有五个（2026-12），
+    // 按 id 找，不按「第一个 builtin」找：内置角色池现在有十二个（2026-12），
     // 清单按 id 排序，第一个是 `architect`——「第一个内置」不再是 `coder`。
     let builtin = body["agents"]
         .as_array()

@@ -32,8 +32,12 @@ fn row(role: &crate::roles::Role, selected: &str) -> serde_json::Value {
         "description": role.description,
         // 完整的 Zoo-Code `whenToUse`：设置页只放一行，但前端/调试接口需要能拿到全文。
         "when_to_use": role.when_to_use,
-        // 能力组（`read` / `edit` / `command` / `mcp`）；空数组 = 不限制（旧角色）。
+        // 能力组（`read` / `edit` / `command` / `mcp` / `modes` / `ask`）。
+        // `groups_declared=false` 才是「不限制」；显式 `groups: []` 是「没有工作区能力」。
         "groups": role.groups.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+        "groups_declared": role.groups_declared,
+        // Zoo-Code `allowedMcpServers`：null = 全部，[] = 一个都不允许。
+        "allowed_mcp_servers": role.allowed_mcp_servers,
         // Zoo-Code `fileRegex`：只限制 `edit` 的目标路径。
         "file_restrictions": role.file_restrictions.iter().map(|r| serde_json::json!({
             "group": r.group.as_str(),
@@ -161,6 +165,8 @@ pub(in crate::routes) async fn agent_body(
         "description": role.description,
         "when_to_use": role.when_to_use,
         "groups": role.groups.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+        "groups_declared": role.groups_declared,
+        "allowed_mcp_servers": role.allowed_mcp_servers,
         "file_restrictions": role.file_restrictions.iter().map(|r| serde_json::json!({
             "group": r.group.as_str(),
             "regex": r.regex,

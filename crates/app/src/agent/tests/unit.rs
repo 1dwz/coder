@@ -1857,6 +1857,35 @@ async fn 角色能力组进入工具下发集合() {
         "通用执行者保留提问能力: {names:?}"
     );
 
+    crate::session_roles::set(&state.db, &sid, Some("code")).unwrap();
+    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(
+        names.contains(&"write_file") && names.contains(&"edit_file"),
+        "code 模式是代码实现主力，必须能写/改文件: {names:?}"
+    );
+    assert!(
+        !names.contains(&"ask_user_question"),
+        "code 模式正文要求自包含推进，不得拿到提问工具: {names:?}"
+    );
+
+    crate::session_roles::set(&state.db, &sid, Some("ask")).unwrap();
+    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(names.contains(&"read_file"), "ask 模式必须能读: {names:?}");
+    assert!(
+        !names.contains(&"write_file") && !names.contains(&"edit_file"),
+        "ask 模式不得改工作区: {names:?}"
+    );
+    assert!(
+        !names.contains(&"run_command"),
+        "ask 模式不跑命令: {names:?}"
+    );
+    assert!(
+        names.contains(&"ask_user_question"),
+        "ask 模式需要澄清时能提问: {names:?}"
+    );
+
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&data);
 }

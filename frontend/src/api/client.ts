@@ -1008,8 +1008,15 @@ export type AgentRow = {
   description?: string
   /** 完整的 Zoo-Code `whenToUse`（列表只显示 description，悬停显示全文） */
   when_to_use?: string
-  /** 能力组：read / edit / command / mcp；空数组 = 不限制 */
+  /** 能力组：read / edit / command / mcp / modes / ask */
   groups?: string[]
+  /**
+   * `groups` 键是否显式声明。false / 缺省 = 旧角色兼容（不限制）；
+   * true + 空 groups = Zoo-Code 的「没有工作区能力」。
+   */
+  groups_declared?: boolean
+  /** Zoo-Code `allowedMcpServers`：null / 缺省 = 全部；[] = 一个都不允许。 */
+  allowed_mcp_servers?: string[] | null
   /** Zoo-Code `fileRegex`：只限制 edit 的目标路径。 */
   file_restrictions?: FileRestriction[]
   selectable: boolean
@@ -1038,6 +1045,8 @@ export type AgentBody = {
   description?: string
   when_to_use?: string
   groups?: string[]
+  groups_declared?: boolean
+  allowed_mcp_servers?: string[] | null
   file_restrictions?: FileRestriction[]
   builtin: boolean
   source?: string | null

@@ -9,13 +9,14 @@
 //!
 //! # 载体
 //!
-//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`coder`（默认）、`orchestrator`、
-//!   `architect`、`debug`、`full-auto`、`python`、`ahk`、`system-prompt-for-engineers`、
-//!   `reviewer`、`researcher`。前八个是**入口角色**（能在新建会话 / 默认角色里选），最后两个只能靠
-//!   `request_teammate(role=…)` 进入——审查与研究是「被调用的一次性职责」，出现在会话下拉里
-//!   只会让用户误选一个读不了代码的身份去写代码。
-//!   `orchestrator` 能选**不能派**（见下表三条判据）：它被派下来没有队友工具可用。
-//!   保留别名（`code` / `prompt-engineer`）不能作为用户角色 id；手写文件用这些 id 会被跳过并告警。
+//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`coder`（默认）、`code`、`ask`、
+//!   `orchestrator`、`architect`、`debug`、`full-auto`、`python`、`ahk`、
+//!   `system-prompt-for-engineers`、`reviewer`、`researcher`。前十个是**入口角色**
+//!   （能在新建会话 / 默认角色里选），最后两个只能靠 `request_teammate(role=…)` 进入——
+//!   审查与研究是「被调用的一次性职责」，出现在会话下拉里只会让用户误选一个读不了代码
+//!   的身份去写代码。`orchestrator` 与 `ask` 能选**不能派**（见下表三条判据）：前者被派
+//!   下来没有队友工具可用，后者没有提问通道。保留别名 `prompt-engineer` 不能作为用户角色
+//!   id；手写文件用这个 id 会被跳过并告警。
 //! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id。
 //!   同一个目录下的 `*.yaml` / `*.yml` 采用 **Zoo-Code `customModes` 导出格式**，一个文件
 //!   可含多个模式（`slug` 即 id）。放进去即可，下一次读取生效；没有热重载，也不需要重启。
@@ -52,7 +53,9 @@
 //! ```
 //!
 //! `name` / `description` / `dispatchable` / `groups` 都可省：前两个缺省分别取文件名与
-//! 正文首个非空行，`dispatchable` 缺省 `true`，`groups` 缺省「不限制」（兼容旧角色）。
+//! 正文首个非空行，`dispatchable` 缺省 `true`，`groups` 缺省「不限制」（兼容旧角色）；
+//! 显式写 `groups:` / `groups: []` 则是「没有工作区能力」——Zoo-Code 的编排者就是这种模式。
+//! `allowed_mcp_servers` 缺省 = 全部 MCP server；显式空列表 = 一个都不允许。
 //! `groups` 是 Zoo-Code 的能力组语义：`read` / `edit` / `command` / `mcp`，外加本仓的
 //! `ask`（是否允许 `ask_user_question`）。它只裁剪**工作区能力与提问**；
 //! `finish_task` / `todo_write` / 目标 / 队友这些宿主内在工具永不裁剪（否则一个只读角色
@@ -85,8 +88,8 @@ use crate::db::Db;
 /// **id 与显示名是两个东西**：id 是 setting 里存的值、是接口路径参数，也是
 /// 「与内置同名的角色文件要被忽略」的判据（[`crate::roles::list`]）。
 /// 2026-12 操作者要求把默认角色整体绑定为 Coder，id 由 `worker` 改为 `coder`。
-/// 唯一保留的别名是 Zoo-Code 的 `code` → `coder`（见 [`ALIASES`]）：它是外部模式文件里最
-/// 常见的 slug，不认它会让「按 Zoo-Code 导出的模式」在导入后派发失败。
+/// `code` 是独立内置模式，不是别名；唯一保留的别名是 `prompt-engineer` →
+/// `system-prompt-for-engineers`（见 [`ALIASES`]）。
 pub const DEFAULT_ID: &str = "coder";
 
 /// 内置默认角色的**显示名**。
@@ -127,6 +130,9 @@ pub enum ToolGroup {
     Edit,
     Command,
     Mcp,
+    /// Zoo-Code 的 `modes` 组（`new_task` / `switch_mode`）。本仓的队友工具永远下发，
+    /// 因此它不参与工具过滤；保留该值只为让真实模式文件能无损导入 / 导出。
+    Modes,
     /// 是否允许 `ask_user_question`。Zoo-Code 没有这一组；它对应「绝对自包含、禁止提问」
     /// 那类模式契约——不给这一组，模型只能做工程假设并把假设写进交付，而不是停下来问。
     Ask,
@@ -148,6 +154,7 @@ impl ToolGroup {
             "edit" => Some(ToolGroup::Edit),
             "command" => Some(ToolGroup::Command),
             "mcp" => Some(ToolGroup::Mcp),
+            "modes" => Some(ToolGroup::Modes),
             "ask" | "interaction" => Some(ToolGroup::Ask),
             _ => None,
         }
@@ -159,6 +166,7 @@ impl ToolGroup {
             ToolGroup::Edit => "edit",
             ToolGroup::Command => "command",
             ToolGroup::Mcp => "mcp",
+            ToolGroup::Modes => "modes",
             ToolGroup::Ask => "ask",
         }
     }
@@ -181,10 +189,11 @@ pub struct FileRestriction {
 
 /// Zoo-Code slug 兼容别名。只做**解析层**别名：清单仍只出现规范 id，避免同一角色
 /// 在设置页出现两次。
-const ALIASES: &[(&str, &str)] = &[
-    ("code", DEFAULT_ID),
-    ("prompt-engineer", "system-prompt-for-engineers"),
-];
+///
+/// `code` 不是别名：它是随版本发布的内置模式（与默认 `coder` 并列，正文来自用户
+/// 的 Zoo-Code `code.yaml`）。把 `code` 映射到 `coder` 会让用户整套角色里的
+/// `code.yaml` 既不能导入、也无法按 Zoo-Code 的 id 选中。
+const ALIASES: &[(&str, &str)] = &[("prompt-engineer", "system-prompt-for-engineers")];
 
 /// 把外部 slug 解析成规范 id；未知 id 原样返回（由 [`find`] 决定是否存在）。
 fn canonical_id(id: &str) -> String {
@@ -198,8 +207,8 @@ fn canonical_id(id: &str) -> String {
 
 /// 别名是**保留 slug**：用户不能把它当自己的角色 id。清单与导入共用这条判据。
 ///
-/// 不跳过时会出现「清单里有一行 `code`，点选却落到 `coder`」：`find` 走别名规范化，
-/// 而 `list` 不做，两处对同一个 id 给出不同答案。
+/// 不跳过时会出现「清单里有一行 `prompt-engineer`，点选却落到规范 id」：`find` 走别名
+/// 规范化，而 `list` 不做，两处对同一个 id 给出不同答案。
 fn is_reserved_alias(id: &str) -> bool {
     ALIASES
         .iter()
@@ -216,6 +225,16 @@ const BUILTINS: &[Builtin] = &[
     Builtin {
         id: DEFAULT_ID,
         src: "",
+        entry: true,
+    },
+    Builtin {
+        id: "code",
+        src: include_str!("prompt_builtin/roles/code.md"),
+        entry: true,
+    },
+    Builtin {
+        id: "ask",
+        src: include_str!("prompt_builtin/roles/ask.md"),
         entry: true,
     },
     Builtin {
@@ -265,7 +284,7 @@ const BUILTINS: &[Builtin] = &[
     },
 ];
 
-/// `coder` 的 `description`（其余四个从各自 frontmatter 里读）。
+/// `coder` 的 `description`（其余内置角色从各自 frontmatter 里读）。
 ///
 /// 它是「可派发的角色」清单里那一行的人读说明，也是 `/api/agents` 的字段。
 /// 写一句「什么时候派它」，不是复述名字。
@@ -305,10 +324,19 @@ pub struct Role {
     pub when_to_use: String,
     /// 正文（已 trim）。整份替换 `role`。
     pub body: String,
-    /// 能力组；**空 = 不限制**（兼容没有 `groups` 的旧角色）。
+    /// `groups` 键是否被显式写出。
+    ///
+    /// 这是 Zoo-Code 与旧角色的分界线：**没写** = 不限制（旧 `.md` 兼容），
+    /// **写了但为空** = 没有任何工作区能力（Zoo-Code `groups: []` 的真实语义，
+    /// orchestrator 就是这种模式）。只靠 `groups.is_empty()` 会把后者误读成
+    /// 「不限制」，等于给一个本该只能派活的模式放开全部工具。
+    pub groups_declared: bool,
+    /// 能力组；`groups_declared == false` 时为空表示不限制，否则空表示禁止全部工作区工具。
     pub groups: Vec<ToolGroup>,
     /// 路径级限制（Zoo-Code `fileRegex`）；只影响 `write_file` / `edit_file`。
     pub file_restrictions: Vec<FileRestriction>,
+    /// Zoo-Code `allowedMcpServers`：`None` = 全部 MCP server；`Some([])` = 一个都不允许。
+    pub allowed_mcp_servers: Option<Vec<String>>,
     /// 随二进制发布（不在 `<数据目录>/Agents/` 里）。
     pub builtin: bool,
     /// 能否在「新建会话 / 默认角色」里被选中；非入口角色只能靠派发指定。
@@ -338,18 +366,56 @@ fn dispatchable_of(head: &str) -> bool {
 ///
 /// 空值 = **不限制**（不是「什么都不允许」）。旧角色没有这个键，把它们一夜变成只读是
 /// 一次静默的能力回收；「没写」与「写了四个组」必须同义，才能向后兼容。
-fn groups_of(head: &str) -> Vec<ToolGroup> {
-    let raw = crate::frontmatter::value(head, "groups").unwrap_or_default();
+fn groups_of(head: &str) -> (Vec<ToolGroup>, bool) {
+    // 键存在但值为空（`groups:` / `groups: []`）= 显式声明「没有工作区能力」。
+    // 键完全不存在 = 旧角色兼容，不限制。
+    let Some(raw) = crate::frontmatter::value(head, "groups") else {
+        return (Vec::new(), false);
+    };
     let value = raw.split('#').next().unwrap_or("").trim();
     let value = value
         .strip_prefix('[')
         .unwrap_or(value)
         .strip_suffix(']')
         .unwrap_or(value);
-    values(value)
-        .into_iter()
-        .filter_map(ToolGroup::parse)
-        .collect()
+    let mut groups = Vec::new();
+    for token in values(value) {
+        // Zoo-Code 已废弃 `browser`，解析层静默剔除（与官方 schema 的 preprocess 一致）。
+        if token.eq_ignore_ascii_case("browser") {
+            continue;
+        }
+        match ToolGroup::parse(token) {
+            Some(group) => push_group_unique(&mut groups, group),
+            None => tracing::warn!(role_key = %token, "角色 groups 含未知能力组，已忽略"),
+        }
+    }
+    (groups, true)
+}
+
+/// Zoo-Code `allowedMcpServers` 的 frontmatter 写法（`.md` 角色也支持）：
+/// `allowed_mcp_servers: github, fs` / `[github, fs]`。键不存在 = 不限制。
+fn allowed_mcp_servers_of(head: &str) -> Option<Vec<String>> {
+    let raw = crate::frontmatter::value(head, "allowed_mcp_servers")
+        .or_else(|| crate::frontmatter::value(head, "allowedMcpServers"))?;
+    let value = raw.split('#').next().unwrap_or("").trim();
+    let value = value
+        .strip_prefix('[')
+        .unwrap_or(value)
+        .strip_suffix(']')
+        .unwrap_or(value);
+    Some(
+        values(value)
+            .into_iter()
+            .map(|s| s.trim_matches('"').trim_matches('\'').to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
+fn push_group_unique(groups: &mut Vec<ToolGroup>, group: ToolGroup) {
+    if !groups.contains(&group) {
+        groups.push(group);
+    }
 }
 
 /// frontmatter 的 `when_to_use` / Zoo-Code 风格 `whenToUse`。
@@ -410,6 +476,8 @@ fn role_at(path: &Path) -> Option<Role> {
         .trim()
         .to_string();
     let when_to_use = when_to_use_of(fm.head);
+    let (groups, groups_declared) = groups_of(fm.head);
+    let allowed_mcp_servers = allowed_mcp_servers_of(fm.head);
     Some(Role {
         id,
         name,
@@ -420,8 +488,10 @@ fn role_at(path: &Path) -> Option<Role> {
         },
         when_to_use,
         body: body.to_string(),
-        groups: groups_of(fm.head),
+        groups_declared,
+        groups,
         file_restrictions: Vec::new(),
+        allowed_mcp_servers,
         builtin: false,
         // 用户放进去的 `.md` 就是入口：他写了它，就是想能在界面里选到。
         entry: true,
@@ -476,7 +546,16 @@ fn roles_at(path: &Path) -> Vec<Role> {
                 tracing::warn!(path = %path.display(), slug = %m.slug, "模式正文为空，已跳过");
                 return None;
             }
-            let description = one_line(&m.when_to_use);
+            let description = if !m.description.trim().is_empty() {
+                m.description.trim().to_string()
+            } else {
+                let line = one_line(&m.when_to_use);
+                if line.is_empty() {
+                    one_line(&m.role_definition)
+                } else {
+                    line
+                }
+            };
             Some(Role {
                 id: m.slug.clone(),
                 name: if m.name.trim().is_empty() {
@@ -484,18 +563,17 @@ fn roles_at(path: &Path) -> Vec<Role> {
                 } else {
                     m.name.clone()
                 },
-                description: if description.is_empty() {
-                    one_line(&m.role_definition)
-                } else {
-                    description
-                },
+                description,
                 when_to_use: m.when_to_use.clone(),
                 body,
+                // Zoo-Code 的 `groups` 是必填字段：文件里没写/写空都按「没有工作区能力」处理。
+                groups_declared: true,
                 groups: m.groups.clone(),
                 file_restrictions: m.file_restrictions.clone(),
+                allowed_mcp_servers: m.allowed_mcp_servers.clone(),
                 builtin: false,
                 entry: true,
-                dispatchable: true,
+                dispatchable: m.dispatchable,
                 source: Some(path.to_path_buf()),
             })
         })
@@ -514,8 +592,10 @@ fn builtin_roles() -> Vec<Role> {
                     description: DEFAULT_DESC.to_string(),
                     when_to_use: DEFAULT_WHEN.to_string(),
                     body: crate::prompt_builtin::DEFAULT_ROLE.to_string(),
+                    groups_declared: true,
                     groups: ToolGroup::ALL.to_vec(),
                     file_restrictions: Vec::new(),
+                    allowed_mcp_servers: None,
                     builtin: true,
                     entry: b.entry,
                     // `src` 为空的 `coder` 复用内置 Default 身份，没有自己的 frontmatter：
@@ -535,6 +615,8 @@ fn builtin_roles() -> Vec<Role> {
                 .trim()
                 .to_string();
             let when_to_use = when_to_use_of(fm.head);
+            let (groups, groups_declared) = groups_of(fm.head);
+            let allowed_mcp_servers = allowed_mcp_servers_of(fm.head);
             Role {
                 id: b.id.to_string(),
                 name,
@@ -545,8 +627,10 @@ fn builtin_roles() -> Vec<Role> {
                 },
                 when_to_use,
                 body: fm.body.trim().to_string(),
-                groups: groups_of(fm.head),
+                groups_declared,
+                groups,
                 file_restrictions: Vec::new(),
+                allowed_mcp_servers,
                 builtin: true,
                 entry: b.entry,
                 dispatchable: dispatchable_of(fm.head),
@@ -704,10 +788,14 @@ pub fn select(db: &Db, id: &str) -> anyhow::Result<()> {
 pub struct ToolPolicy {
     /// 生效角色 id（只用于拒绝文案，让模型知道「是谁的契约」拒绝了它）。
     role: String,
-    /// 空 = 不限制（旧角色兼容）。
+    /// `groups` 是否被显式声明；false = 旧角色兼容（不限制）。
+    groups_declared: bool,
+    /// 声明的工作区能力组。
     groups: Vec<ToolGroup>,
     /// Zoo-Code `fileRegex` 限制；空 = 不限制路径。
     file_restrictions: Vec<FileRestriction>,
+    /// Zoo-Code `allowedMcpServers`；None = 全部，Some([]) = 一个都不允许。
+    allowed_mcp_servers: Option<Vec<String>>,
 }
 
 impl ToolPolicy {
@@ -715,34 +803,82 @@ impl ToolPolicy {
     pub fn unrestricted() -> Self {
         Self {
             role: String::new(),
+            groups_declared: false,
             groups: Vec::new(),
             file_restrictions: Vec::new(),
+            allowed_mcp_servers: None,
         }
     }
 
     pub fn for_role(role: &Role) -> Self {
         Self {
             role: role.id.clone(),
+            groups_declared: role.groups_declared,
             groups: role.groups.clone(),
             file_restrictions: role.file_restrictions.clone(),
+            allowed_mcp_servers: role.allowed_mcp_servers.clone(),
+        }
+    }
+
+    /// Zoo-Code `allowedMcpServers` 的单 server 判定（`None` = 全部；`Some([])` = 全禁）。
+    pub fn allows_mcp_server(&self, server: &str) -> bool {
+        match &self.allowed_mcp_servers {
+            // `*` = 刷新当前已连接的全部 server；只在不限制 MCP 时允许。
+            // 有白名单时刷新全部会碰到模式不允许的 server，不能放行。
+            None => true,
+            Some(_) if server == "*" => false,
+            Some(list) => list.iter().any(|s| s.eq_ignore_ascii_case(server)),
         }
     }
 
     pub fn allows(&self, tool: &str) -> bool {
-        if self.groups.is_empty() || HOST_INTRINSIC.contains(&tool) {
+        if HOST_INTRINSIC.contains(&tool) {
             return true;
         }
-        match tool_group(tool) {
-            // 动态注册工具没有组语义：它们不是工作区能力，默认放行。
-            None => true,
-            Some(group) => self.groups.contains(&group),
+        // 旧 `.md` 角色没有 groups 键：保持「不限制」，不能把兼容层变成静默的能力回收。
+        if !self.groups_declared {
+            return true;
         }
+        let Some(group) = tool_group(tool) else {
+            // 动态注册工具没有组语义：它们不是工作区能力，默认放行。
+            return true;
+        };
+        if !self.groups.contains(&group) {
+            return false;
+        }
+        if group == ToolGroup::Mcp {
+            if let Some(server) = mcp_server_of(tool) {
+                return self.allows_mcp_server(&server);
+            }
+        }
+        true
     }
 
     /// `None` = 放行；`Some(reason)` = 拒绝及人读原因（装配期与执行期共用）。
     pub fn check(&self, tool: &str) -> Option<String> {
         if self.allows(tool) {
             return None;
+        }
+        // 组已放行、但 `allowedMcpServers` 排除了这个 server：原因必须说清是哪条限制，
+        // 不能回报成「缺少 mcp 组」（那会让模型去改一个根本不缺的组）。
+        if let Some(server) = mcp_server_of(tool) {
+            if self.groups_declared && self.groups.contains(&ToolGroup::Mcp) {
+                let allowed = self
+                    .allowed_mcp_servers
+                    .as_ref()
+                    .map(|list| {
+                        if list.is_empty() {
+                            "（空）".to_string()
+                        } else {
+                            list.join(", ")
+                        }
+                    })
+                    .unwrap_or_else(|| "全部".to_string());
+                return Some(format!(
+                    "角色 `{}` 的 `allowedMcpServers` 只允许 [{}]，不包含 server `{}`，因此拒绝调用 `{tool}`。这是角色契约的硬限制；需要该 server 请让操作者换角色。",
+                    self.role, allowed, server
+                ));
+            }
         }
         let group = tool_group(tool)?;
         let allowed = self
@@ -767,6 +903,30 @@ impl ToolPolicy {
     pub fn check_call(&self, tool: &str, args: &serde_json::Value, cwd: &str) -> Option<String> {
         if let Some(reason) = self.check(tool) {
             return Some(reason);
+        }
+        // `mcp_reconnect` 是 Mcp 组的宿主入口：组放行后还要看目标 server 是否在
+        // `allowedMcpServers` 里。否则模式可以拉起一个它根本不允许使用的 server
+        // （工具仍然会被过滤，但子进程/网络副作用已经发生）。
+        if tool == "mcp_reconnect" {
+            if let Some(server) = args.get("server").and_then(serde_json::Value::as_str) {
+                if !self.allows_mcp_server(server.trim()) {
+                    let allowed = self
+                        .allowed_mcp_servers
+                        .as_ref()
+                        .map(|list| {
+                            if list.is_empty() {
+                                "（空）".to_string()
+                            } else {
+                                list.join(", ")
+                            }
+                        })
+                        .unwrap_or_else(|| "全部".to_string());
+                    return Some(format!(
+                        "角色 `{}` 的 `allowedMcpServers` 只允许 [{}]，不包含 server `{}`，因此拒绝 `mcp_reconnect`。",
+                        self.role, allowed, server.trim()
+                    ));
+                }
+            }
         }
         if self.file_restrictions.is_empty() {
             return None;
@@ -808,6 +968,16 @@ impl ToolPolicy {
             bad.join("、")
         ))
     }
+}
+
+/// 从 MCP 工具全名 `mcp__<server>__<tool>` 取出 server 名；非 MCP 工具返回 None。
+fn mcp_server_of(tool: &str) -> Option<String> {
+    crate::tool_catalog::split_external_full_name(
+        tool,
+        crate::mcp::TOOL_PREFIX,
+        crate::mcp::TOOL_SEPARATOR,
+    )
+    .map(|(server, _)| server)
 }
 
 /// 取 `write_file` / `edit_file` 的目标路径（`edit_file` 支持 `path` 与 `files[]` 两种形态）。

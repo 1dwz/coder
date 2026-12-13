@@ -78,6 +78,9 @@ pub fn export_yaml(role: &Role) -> String {
     let mut out = String::from("customModes:\n");
     out.push_str(&format!("  - slug: {}\n", quote(&role.id)));
     out.push_str(&format!("    name: {}\n", quote(&role.name)));
+    if !role.description.trim().is_empty() {
+        push_block(&mut out, "description", &role.description);
+    }
     push_block(&mut out, "roleDefinition", &role_definition);
     if !when_to_use.is_empty() {
         push_block(&mut out, "whenToUse", &when_to_use);
@@ -85,7 +88,14 @@ pub fn export_yaml(role: &Role) -> String {
     if !custom_instructions.trim().is_empty() {
         push_block(&mut out, "customInstructions", &custom_instructions);
     }
-    push_groups(&mut out, &role.groups, &role.file_restrictions);
+    push_dispatchable(&mut out, role.dispatchable);
+    push_allowed_mcp_servers(&mut out, role.allowed_mcp_servers.as_deref());
+    push_groups(
+        &mut out,
+        role.groups_declared,
+        &role.groups,
+        &role.file_restrictions,
+    );
     out
 }
 
@@ -251,6 +261,9 @@ fn export_mode_yaml(mode: &import::ZooMode) -> String {
     let mut out = String::from("customModes:\n");
     out.push_str(&format!("  - slug: {}\n", quote(&mode.slug)));
     out.push_str(&format!("    name: {}\n", quote(&mode.name)));
+    if !mode.description.trim().is_empty() {
+        push_block(&mut out, "description", &mode.description);
+    }
     push_block(&mut out, "roleDefinition", &mode.role_definition);
     if !mode.when_to_use.trim().is_empty() {
         push_block(&mut out, "whenToUse", &mode.when_to_use);
@@ -258,7 +271,11 @@ fn export_mode_yaml(mode: &import::ZooMode) -> String {
     if !mode.custom_instructions.trim().is_empty() {
         push_block(&mut out, "customInstructions", &mode.custom_instructions);
     }
-    push_groups(&mut out, &mode.groups, &mode.file_restrictions);
+    push_dispatchable(&mut out, mode.dispatchable);
+    push_allowed_mcp_servers(&mut out, mode.allowed_mcp_servers.as_deref());
+    // 从 Zoo-Code 解析出来的模式一定显式声明 groups（官方 schema 必填），
+    // 因此空集必须导出成 `groups: []`，不能省略——省略会被读回成「不限制」。
+    push_groups(&mut out, true, &mode.groups, &mode.file_restrictions);
     out
 }
 
@@ -281,8 +298,18 @@ fn push_block(out: &mut String, key: &str, value: &str) {
     }
 }
 
-fn push_groups(out: &mut String, groups: &[super::ToolGroup], restrictions: &[FileRestriction]) {
+fn push_groups(
+    out: &mut String,
+    declared: bool,
+    groups: &[super::ToolGroup],
+    restrictions: &[FileRestriction],
+) {
+    if !declared {
+        return;
+    }
     if groups.is_empty() {
+        // 显式空集：Zoo-Code 的 `groups: []`（只有宿主内在工具，如编排者）。
+        out.push_str("    groups: []\n");
         return;
     }
     out.push_str("    groups:\n");
@@ -303,6 +330,28 @@ fn push_groups(out: &mut String, groups: &[super::ToolGroup], restrictions: &[Fi
                 ));
             }
         }
+    }
+}
+
+/// 本仓扩展 `dispatchable`：只有 false 才写，避免给 Zoo-Code 文件增加无意义噪声。
+fn push_dispatchable(out: &mut String, dispatchable: bool) {
+    if !dispatchable {
+        out.push_str("    dispatchable: false\n");
+    }
+}
+
+/// Zoo-Code `allowedMcpServers`：None 时整键省略；Some([]) 显式写空列表。
+fn push_allowed_mcp_servers(out: &mut String, servers: Option<&[String]>) {
+    let Some(servers) = servers else {
+        return;
+    };
+    if servers.is_empty() {
+        out.push_str("    allowedMcpServers: []\n");
+        return;
+    }
+    out.push_str("    allowedMcpServers:\n");
+    for server in servers {
+        out.push_str(&format!("      - {}\n", quote(server)));
     }
 }
 
@@ -428,6 +477,37 @@ mod tests {
     }
 
     #[test]
+    fn 空groups与空mcp列表往返不丢失() {
+        let _pin = pin_data_dir("roles-import-empty-groups");
+        let yaml = r#"customModes:
+  - slug: orchestrator-like
+    name: Orchestrator Like
+    description: 只派活，不碰工作区
+    roleDefinition: 你只负责编排。
+    groups: []
+    allowedMcpServers: []
+    dispatchable: false
+"#;
+        import_yaml(yaml, false).unwrap();
+        let role = super::super::find("orchestrator-like").unwrap();
+        assert!(role.groups_declared);
+        assert!(role.groups.is_empty());
+        assert_eq!(role.allowed_mcp_servers, Some(Vec::new()));
+        assert_eq!(role.description, "只派活，不碰工作区");
+        assert!(!role.dispatchable, "本仓扩展 dispatchable 必须保留");
+
+        let exported = export_yaml(&role);
+        assert!(exported.contains("groups: []"), "{exported}");
+        assert!(exported.contains("allowedMcpServers: []"), "{exported}");
+        assert!(exported.contains("dispatchable: false"), "{exported}");
+        let back = import::parse(&exported).unwrap();
+        assert!(back[0].groups.is_empty());
+        assert!(!back[0].dispatchable);
+        assert_eq!(back[0].allowed_mcp_servers, Some(Vec::new()));
+        assert_eq!(back[0].description, "只派活，不碰工作区");
+    }
+
+    #[test]
     fn 同名文件必须显式覆盖且失败时不留半成品() {
         let _pin = pin_data_dir("roles-import-conflict");
         import_yaml(YAML, false).unwrap();
@@ -442,7 +522,7 @@ mod tests {
 
         // 同一批里第二个模式冲突时，第一个也不能落盘。
         let batch = replacement.replace("docs-writer", "docs-writer-b")
-            + "  - slug: code\n    name: Alias\n    roleDefinition: x\n";
+            + "  - slug: prompt-engineer\n    name: Alias\n    roleDefinition: x\n";
         let before = super::super::find("docs-writer-b");
         assert!(before.is_none());
         let err = import_yaml(&batch, false).unwrap_err();
@@ -477,7 +557,7 @@ mod tests {
     #[test]
     fn 保留别名不能作为新slug() {
         let _pin = pin_data_dir("roles-alias");
-        let yaml = YAML.replace("docs-writer", "code");
+        let yaml = YAML.replace("docs-writer", "prompt-engineer");
         let err = import_yaml(&yaml, false).unwrap_err();
         assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
     }

@@ -122,6 +122,14 @@ pub(crate) async fn inject_triggered_skills(
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
+    // 角色能力组：读不到 `use_skill` 的模式（例如只有 command / 队友能力的编排者）
+    // 不该被宿主替它补一条注定被执行期拒绝的调用。判据与工具下发共用 `ToolPolicy`。
+    let policy = crate::session_roles::effective_role(&state.db, Some(session_id))
+        .map(|r| crate::roles::ToolPolicy::for_role(&r))
+        .unwrap_or_else(crate::roles::ToolPolicy::unrestricted);
+    if !policy.allows(TOOL) {
+        return true;
+    }
     let want = pending(scope, touched, messages);
     if want.is_empty() {
         return true;

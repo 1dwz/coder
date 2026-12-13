@@ -215,7 +215,7 @@ export function RoleSection() {
               setYamlText(e.target.value)
               setImportMsg('')
             }}
-            placeholder={'customModes:\n  - slug: docs-writer\n    name: Docs Writer\n    roleDefinition: |-\n      ...\n    groups:\n      - read\n      - edit'}
+            placeholder={'customModes:\n  - slug: docs-writer\n    name: Docs Writer\n    description: 只改文档\n    roleDefinition: |-\n      ...\n    groups:\n      - read\n      - edit\n    allowedMcpServers:\n      - github'}
           />
           <Row wrap>
             <label className="f-set__role-import-overwrite">
@@ -278,6 +278,25 @@ export function RoleSection() {
                   {g}
                 </Badge>
               ))}
+              {a.groups_declared && (a.groups?.length ?? 0) === 0 ? (
+                <Badge tone="warn" title="Zoo-Code groups: []：没有工作区工具，只剩结单/待办/队友">
+                  无工作区工具
+                </Badge>
+              ) : null}
+              {Array.isArray(a.allowed_mcp_servers) ? (
+                <Badge
+                  tone={a.allowed_mcp_servers.length === 0 ? 'warn' : 'dim'}
+                  title={
+                    a.allowed_mcp_servers.length === 0
+                      ? 'allowedMcpServers: []：一个 MCP server 都不允许'
+                      : `allowedMcpServers: ${a.allowed_mcp_servers.join(', ')}`
+                  }
+                >
+                  {a.allowed_mcp_servers.length === 0
+                    ? '无 MCP'
+                    : `MCP: ${a.allowed_mcp_servers.join(', ')}`}
+                </Badge>
+              ) : null}
               {(a.file_restrictions ?? []).map((r, i) => (
                 <Badge
                   key={`${r.group}-${i}`}

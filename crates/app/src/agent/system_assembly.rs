@@ -174,10 +174,17 @@ pub(crate) async fn capabilities_text(
     instruction: &str,
 ) -> String {
     let pipeline = crate::pipeline::Pipeline::new(cwd);
+    // 角色能力组与工具下发共用同一份 `ToolPolicy`：段文里叫模型去调的工具，必须真的
+    // 会下发。只问 `pipeline` 会让「只读 / 无工作区工具」的模式在上下文里看到
+    // `use_skill` / `mcp_reconnect` 的指引，而 tools 里根本没有它们。
+    let policy = session
+        .and_then(|sid| crate::session_roles::effective_role(&state.db, Some(sid)))
+        .map(|r| crate::roles::ToolPolicy::for_role(&r))
+        .unwrap_or_else(crate::roles::ToolPolicy::unrestricted);
     let mut sections: Vec<crate::system_prompt::Section> = Vec::new();
 
     // 技能段：门过了才列。技能清单与工具装配同一作用域（`skills::resolve_scope`）。
-    if pipeline.check("use_skill", "use_skill").allowed() {
+    if pipeline.check("use_skill", "use_skill").allowed() && policy.allows("use_skill") {
         let skills =
             crate::skills::list_in_dirs(&crate::skills::resolve_scope(&state.db, cwd, session));
         // 直接按值交给构造器：它内部 `into()` 就是转移，这里再 `.iter()` + `clone()` 一遍
@@ -190,8 +197,17 @@ pub(crate) async fn capabilities_text(
     // 可按需加载的 MCP server 清单：`lazy` 的工具不预先下发，模型必须知道有这些 server
     // 存在、各自适合什么场景，才能主动 `mcp_reconnect` 取用。
     // `loadable_servers` 本就返回 `Vec<(String, String, String)>`，按值传入即可。
-    if pipeline.check("mcp_reconnect", "mcp_reconnect").allowed() {
-        let loadable = state.mcp.loadable_servers(cwd).await;
+    if pipeline.check("mcp_reconnect", "mcp_reconnect").allowed() && policy.allows("mcp_reconnect")
+    {
+        let loadable: Vec<(String, String, String)> = state
+            .mcp
+            .loadable_servers(cwd)
+            .await
+            .into_iter()
+            // Zoo-Code `allowedMcpServers` 只影响 MCP 能力：清单里也不能出现
+            // 模式不允许的 server，否则模型会先调 `mcp_reconnect` 再拿到一轮拒绝。
+            .filter(|(name, _, _)| policy.allows_mcp_server(name))
+            .collect();
         sections.extend(crate::system_prompt::mcp_servers_section(loadable));
     }
 
@@ -221,6 +237,7 @@ pub(crate) async fn capabilities_text(
         && pipeline
             .check(crate::commands::TOOL_NAME, crate::commands::TOOL_NAME)
             .allowed()
+        && policy.allows(crate::commands::TOOL_NAME)
     {
         let list = crate::commands::available(cwd);
         sections.push(crate::system_prompt::Section::new(

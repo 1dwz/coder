@@ -28,8 +28,9 @@ pub fn effective(db: &Db, session_id: &str) -> String {
         None => crate::roles::selected_id(db),
         Some(v) if v.trim().is_empty() => crate::roles::DEFAULT_ID.to_string(),
         Some(v) => match crate::roles::find(&v) {
-            // 返回**规范 id**：绑定里可能是 Zoo-Code 的 slug 别名（`code` → `coder`），
-            // 也可能大小写不同；下游拿它去查正文/算能力组时必须看到同一个 id。
+            // 返回**规范 id**：绑定里可能是 Zoo-Code 的 slug 别名
+            // （`prompt-engineer` → `system-prompt-for-engineers`），也可能大小写不同；
+            // 下游拿它去查正文/算能力组时必须看到同一个 id。
             Some(role) => role.id,
             None => {
                 tracing::warn!(session = %session_id, bound = %v, "会话绑定的角色已不存在，回落到全局默认");

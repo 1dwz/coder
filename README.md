@@ -123,10 +123,11 @@ crates/app/src/
                                所在的模块；目录只管命名空间与 schema 缓存
   identity.rs                  主 agent 身份正文：角色（Agents/<id>.md 或 Zoo-Code customModes YAML）
                                / 内置 Coder（id coder）
-  roles.rs                     角色 / 模式池：10 个内置模式、Agents 目录装载、解析层别名、
+  roles.rs                     角色 / 模式池：12 个内置模式、Agents 目录装载、解析层别名、
                                groups 能力组（ToolPolicy 在装配期与执行期共用一份判据）
   roles/import.rs              Zoo-Code `customModes` YAML 的解析（roleDefinition / whenToUse /
-                               customInstructions / groups / fileRegex）
+                               description / customInstructions / groups / fileRegex /
+                               allowedMcpServers）
   roles/manage.rs              角色文件生命周期：Zoo-Code YAML 导入 / 单模式导出 / 外部角色删除
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
