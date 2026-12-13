@@ -1728,3 +1728,62 @@ async fn 首轮消息落库后释放runs里的图片副本() {
         "图片必须留在消息行里（释放的是副本，不是唯一一份）"
     );
 }
+
+/// 全局默认思考等级必须真的进入**主对话**的请求配置。
+///
+/// 为什么不能只靠 `settings` 那一层的单测：那里验的是「函数算得对」，
+/// 这里验的是「主对话那条路径真的调了它」。入口函数加对了、调用点没换，是本仓
+/// 最高频的静默失效——用户设了默认等级，请求体里却一个思考字段都没有，
+/// 而界面上看不出任何异常（2026-12-13 在活服务上实测：42 条模型全空、确实一个字段都不发）。
+///
+/// 反向对照：把 `round_support::load_llm_config` 里的 `thinking_plan_for` 改回
+/// `cfg.thinking_plan()` → 第二条断言红（level 变回 None）。
+#[tokio::test]
+async fn 全局默认思考等级进入主对话请求配置() {
+    let (state, dir) = test_state("agent-thinking-default");
+    let model = |level: &str| crate::settings::ModelCfg {
+        name: "m".into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "deepseek-v4.1-flash".into(),
+        thinking_level: level.into(),
+        ..Default::default()
+    };
+
+    // 两级都空 → 不发送任何思考参数（与引入全局默认前逐字一致）
+    crate::settings::save_models(&state.db, &[model("")], "m").unwrap();
+    let (llm, _) = load_llm_config(&state, "s1")
+        .await
+        .expect("应解析出可用模型");
+    assert!(
+        llm.thinking.is_follow(),
+        "模型与全局默认都未指定时不得凭空发思考字段"
+    );
+
+    // 设全局默认 → 主对话配置跟着变（该模型自己没指定等级）
+    state
+        .db
+        .set_setting(crate::settings::THINKING_LEVEL_KEY, "high")
+        .unwrap();
+    let (llm, _) = load_llm_config(&state, "s1")
+        .await
+        .expect("应解析出可用模型");
+    assert_eq!(
+        llm.thinking.level,
+        Some(crate::thinking::Level::High),
+        "全局默认必须进主对话的请求计划，否则那项设置在界面上是假的"
+    );
+    assert_eq!(
+        llm.thinking.format,
+        crate::thinking::Format::Deepseek,
+        "格式仍按模型自己的地址/模型名探测，全局默认只替换等级"
+    );
+
+    // 模型级指定 → 覆盖全局默认
+    crate::settings::save_models(&state.db, &[model("low")], "m").unwrap();
+    let (llm, _) = load_llm_config(&state, "s1")
+        .await
+        .expect("应解析出可用模型");
+    assert_eq!(llm.thinking.level, Some(crate::thinking::Level::Low));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
