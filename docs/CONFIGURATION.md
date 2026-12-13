@@ -1014,7 +1014,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 ## 2.9 单系统提示词（角色 + `.coder/append_system.md`）
 
-主 agent **只有一条 system 装配路径**；身份可以选，内置模式池随版本发布（团队编排仍是删除状态；`request_teammate` 是队友分发，不是旧成员子会话编排）：
+主 agent **只有一条 system 装配路径**；身份可以选，内置模式池随版本发布（旧的成员子会话 / `team_*` 编排仍是删除状态；`request_teammate` 是**独立会话**的队友分发，不是旧成员子会话编排）：
 
 1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**六个标签**装配而成：
    `base` / `role` / `rules` / `memory` / `capabilities` / `env`。
@@ -1067,6 +1067,10 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    - **Zoo-Code 模式文件直接可读**：把导出的 `customModes` YAML 放进 `Agents/` 即可；
      `roleDefinition` → 身份正文，`whenToUse` → 「何时使用」，`customInstructions` → 「工作准则」，
      `groups` → 能力组。未知键忽略，坏文件逐份跳过并告警。
+   - **`fileRegex` 不是展示字段**：Zoo-Code 的受限组（`- - edit` + `fileRegex` / `description`）
+     会保留为 `edit` 的路径级限制。装配期仍下发 `write_file` / `edit_file`，执行期按会话 cwd
+     相对路径逐条匹配；不匹配就拒绝并给出正则与说明。`read` / `command` / `mcp` 不参与路径限制。
+     导入时会先编译正则，非法正则整批拒绝；手写文件里的坏正则按“不匹配”处理并告警。
    - **能力组只裁工作区能力与提问**：`read`（读文件 / 技能 / 命令定义）、`edit`（写 / 改文件）、
      `command`（执行命令与后台任务）、`mcp`（MCP / 插件 / `mcp_reconnect`），外加本仓的
      `ask`（允许 `ask_user_question`）。`finish_task` / `todo_write` / 目标 / 队友这些宿主内在
@@ -1089,18 +1093,30 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    - `GET /api/agents?session_id=` 给清单（每行带 `entry` / `selectable`）、全局默认与
      本会话的 `session_selected` / `locked`；
      `POST /api/agents/select` 带 `session_id` 改这一条会话，不带则改新会话的默认值；
-     `GET /api/agents/:id/body` 取正文（含内置角色）。
+     `GET /api/agents/:id/body` 取正文（含内置角色）；`POST /api/agents/import`
+     吃 Zoo-Code `customModes` YAML；`GET /api/agents/:id/export` 给可迁移的单模式 YAML；
+     `DELETE /api/agents/:id` 只删**外部**角色（内置 403）。
+   - **导入/导出/删除的边界**：导入把每个模式写成独立的 `Agents/<slug>.yaml`，目标已存在时
+     必须显式 `overwrite=true`（否则整批 409，不写半个文件）；slug 不能撞内置 id 或保留别名
+     （`code` / `prompt-engineer`）；同名角色已来自 `.md` 或另一份文件时拒绝导入，宁可让用户
+     先删除旧角色，也不做“写了但清单里看不见”的静默覆盖。导出会把
+     `roleDefinition` / `whenToUse` / `customInstructions` 拆回三段，导回去不会多出两层标题。
+     多模式手写 YAML 可被只读发现，但界面删除只收单模式文件，避免改写用户原文。
    - **会话级且开口即锁**：首条 user 消息落库后切换返回 409——system 是请求的第一个 token，
      历史是在另一个身份下生成的。
    - 换角色只影响 `role`；规则 / 记忆 / 能力清单 / 环境照常注入，**没有东西能压过它**
-     （工作区身份文件已删除）。**团队编排没有恢复**：没有成员子会话、委派工具或名册。
+     （工作区身份文件已删除）。**旧的成员子会话 / `team_*` 编排没有恢复**；当前有的是
+     `request_teammate` 队友分发（独立会话 + 六个工具 + 名册，见 §6.4），以及 `orchestrator`
+     作为入口角色使用这些工具。
 
 > 2026-11-28 的删除把「角色」与「团队编排」一起移除了；2026-11-29 只恢复角色这一半。
 
-## 2.10 多角色团队与编排模式（已移除）
+## 2.10 旧的成员子会话与 `team_*` 编排（已移除）
 
-2026-11-28 已整份删除：Orchestrator、角色名册、委派工具、成员子会话、验收轮与前端名册条都不再存在。
-会话没有团队配置、编排开关或相关端点（角色选择是独立功能，见 §2.9；它不是编排）。
+2026-11-28 已整份删除：旧成员子会话、`team_*` 工具、验收轮、团队配置表与编排端点。
+**当前不是「没有多角色协作」**：`request_teammate` / `assign_task` 等队友工具与 `orchestrator`
+入口角色仍在（见 §6.4），只是它们建立在**独立会话**上，不恢复旧的成员子会话树。
+角色选择仍是独立身份功能（§2.9），不等于编排。
 遗留的历史表与列已随 2026-12 的 schema 重置一并移除（迁移基线 v1 起不再有它们）。
 
 ## 2.11 会话与工作区的命名

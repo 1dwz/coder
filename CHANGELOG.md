@@ -1,5 +1,26 @@
 # 变更记录
 
+- **新增：角色文件可以导入、导出、删除（设置 → 角色）**。以前只能把 `.md` / `.yaml` 手动
+  丢进 `<数据目录>/Agents/`，界面看不到格式，也无法把内置模式复制出来改。现在：
+
+  1. **导入**：把 Zoo-Code 导出的 `customModes` YAML 粘进设置页，一个文件可含多个模式；
+     每个模式写成独立的 `Agents/<slug>.yaml`。先整批校验再落盘：撞内置 id、保留别名
+     （`code` / `prompt-engineer`）、同名文件已存在都会整批拒绝（同名覆盖需显式勾选）；
+     中途写盘失败会把已写文件恢复原字节，不留半成品。
+  2. **导出**：任意角色（含内置）都能导出为单模式 YAML，文件名为 `<id>.yaml`。
+     `roleDefinition` / `whenToUse` / `customInstructions` 会拆回三段，再导入不会多出两层标题。
+  3. **删除**：只删外部角色；内置角色返回 403。删除是设置页两段式确认，手写的多模式
+     YAML 不会被界面拆分改写（提示直接编辑文件）。
+
+  接口：`POST /api/agents/import`、`GET /api/agents/:id/export`、`DELETE /api/agents/:id`。
+  文档见 `docs/CONFIGURATION.md` §2.9。
+
+- **新增：Zoo-Code `fileRegex` 受限编辑组**。真实 Zoo-Code 模式里的
+  `groups: [- - edit, fileRegex: \.md$]` 以前会被解析器当成未知项，模型静默失去 `edit`。
+  现在受限组保留为 `edit` 的路径级限制：装配期仍下发写工具，执行期按会话 cwd 相对路径匹配，
+  不匹配就拒绝（拒绝文案带正则与 `description`）。导入先编译正则，非法正则整批拒绝；
+  导出会写回 `- - edit` + `fileRegex`，往返不丢限制。设置页角色行显示「编辑受限」徽标。
+
 - **新增：Zoo-Code 模式池与能力组（角色系统升级）**。内置角色从 5 个扩到 10 个：新增
   `debug`（调试专家）、`full-auto`（Full-Auto 交付）、`python`、`ahk`、`system-prompt-for-engineers`
   （系统提示词工程师）；`architect` 从「派发专用」改为可在新建会话里直接选。`code` 是 `coder`
@@ -11,8 +32,8 @@
 
   **能力组是硬限制，不只是展示**：`read` / `edit` / `command` / `mcp` 在工具装配期裁剪、
   执行期再拒一次。`reviewer` 与 `researcher` 没有 `edit`，因此拿不到 `write_file` /
-  `edit_file`；`finish_task` / `todo_write` / 提问 / 目标 / 队友这些宿主内在工具永不裁剪，
-  只读角色仍能结单。设置页角色行会显示能力组徽标，悬停显示完整 `when_to_use`。
+  `edit_file`；`finish_task` / `todo_write` / 目标 / 队友这些宿主内在工具永不裁剪，
+  提问由 `ask` 组单独管，只读角色仍能结单。设置页角色行会显示能力组徽标，悬停显示完整 `when_to_use`。
 
   接口同步：`GET /api/agents` 每行新增 `when_to_use` / `groups` / `dispatchable`；
   `GET /api/agents/:id/body` 也带 `when_to_use` / `groups`。文档见

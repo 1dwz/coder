@@ -333,6 +333,19 @@ export function useAgentActions() {
       return r
     },
     body: (id: string) => api.agentBody(id),
+    importYaml: async (yaml: string, overwrite = false) => {
+      const r = await api.importAgents(yaml, overwrite)
+      await qc.invalidateQueries({ queryKey: ['agents'] })
+      await qc.invalidateQueries({ queryKey: ['prompt'] })
+      return r
+    },
+    exportYaml: (id: string) => api.exportAgent(id),
+    remove: async (id: string) => {
+      const r = await api.deleteAgent(id)
+      await qc.invalidateQueries({ queryKey: ['agents'] })
+      await qc.invalidateQueries({ queryKey: ['prompt'] })
+      return r
+    },
   }
 }
 

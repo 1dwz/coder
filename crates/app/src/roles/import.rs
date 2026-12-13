@@ -16,7 +16,7 @@
 //!
 //! 解析结果由 `roles::roles_at` 转成 [`super::Role`]；本模块不读盘、不碰全局状态。
 
-use super::ToolGroup;
+use super::{FileRestriction, ToolGroup};
 
 /// 一个 Zoo-Code 自定义模式。字段名与导出 YAML 的 camelCase 一一对应。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +27,7 @@ pub struct ZooMode {
     pub when_to_use: String,
     pub custom_instructions: String,
     pub groups: Vec<ToolGroup>,
+    pub file_restrictions: Vec<FileRestriction>,
 }
 
 impl ZooMode {
@@ -111,6 +112,7 @@ fn parse_mode(chunk: &[&str]) -> Result<ZooMode, String> {
         when_to_use: String::new(),
         custom_instructions: String::new(),
         groups: Vec::new(),
+        file_restrictions: Vec::new(),
     };
 
     let mut i = 1;
@@ -128,26 +130,11 @@ fn parse_mode(chunk: &[&str]) -> Result<ZooMode, String> {
         let key_lower = key.to_ascii_lowercase();
         if key_lower == "groups" {
             if rest.trim().is_empty() {
-                // 块列表：`groups:` 之后、缩进更深且以 `- ` 开头的行。
-                let mut j = i + 1;
-                while j < chunk.len() {
-                    let l = chunk[j];
-                    if l.trim().is_empty() {
-                        j += 1;
-                        continue;
-                    }
-                    let Some(item) = l.trim_start().strip_prefix('-') else {
-                        break;
-                    };
-                    if indent_of(l) <= indent {
-                        break;
-                    }
-                    if let Some(g) = ToolGroup::parse(item) {
-                        mode.groups.push(g);
-                    }
-                    j += 1;
-                }
-                i = j;
+                // 块列表：`- read` 与 Zoo-Code 的受限组 `- - edit` 都走这一条。
+                let (groups, restrictions, next) = parse_groups_block(chunk, i + 1, indent);
+                mode.groups = groups;
+                mode.file_restrictions = restrictions;
+                i = next;
                 continue;
             }
             mode.groups = parse_groups(rest);
@@ -199,12 +186,41 @@ fn indent_of(line: &str) -> usize {
 
 fn unquote(raw: &str) -> String {
     let v = raw.trim();
-    for q in ['"', '\''] {
-        if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
-            return v[1..v.len() - 1].to_string();
-        }
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        return unescape_double(&v[1..v.len() - 1]);
+    }
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        // YAML 单引号里只有 `''` 是转义，反斜杠是字面量（正则常用）。
+        return v[1..v.len() - 1].replace("''", "'");
     }
     v.to_string()
+}
+
+/// 双引号标量的基本转义。`fileRegex` 经 `serde_json` 导出后是 `"\\.md$"`，
+/// 不还原就会把「一个反斜杠」变成「两个」，导入回来的正则从此不匹配。
+fn unescape_double(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(other) => {
+                // 未知转义按字面保留反斜杠，避免把 `\.` 这类正则写法吃掉。
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn parse_groups(raw: &str) -> Vec<ToolGroup> {
@@ -214,6 +230,94 @@ fn parse_groups(raw: &str) -> Vec<ToolGroup> {
     v.split(|c: char| c == ',' || c.is_whitespace())
         .filter_map(ToolGroup::parse)
         .collect()
+}
+
+/// 解析 `groups:` 块列表，含 Zoo-Code 的受限组：
+///
+/// ```yaml
+/// groups:
+///   - read
+///   - - edit
+///     - fileRegex: \.(md|mdx)$
+///       description: Markdown only
+///   - command
+/// ```
+///
+/// 返回 `(groups, restrictions, 下一个下标)`。受限组的 `fileRegex` / `description`
+/// 住在紧随其后的更深缩进行里；遇到下一个列表项（缩进 ≤ 组项缩进）就结束。
+fn parse_groups_block(
+    lines: &[&str],
+    start: usize,
+    key_indent: usize,
+) -> (Vec<ToolGroup>, Vec<FileRestriction>, usize) {
+    let mut groups: Vec<ToolGroup> = Vec::new();
+    let mut restrictions: Vec<FileRestriction> = Vec::new();
+    let mut i = start;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        let indent = indent_of(line);
+        if indent <= key_indent {
+            break;
+        }
+        let Some(item) = line.trim_start().strip_prefix('-') else {
+            // 受限组内部可能还有 `description:` 这类非列表行；由内层循环消费。
+            i += 1;
+            continue;
+        };
+        let item = item.trim_start();
+        if let Some(inner) = item.strip_prefix('-') {
+            let inner = inner.trim_start();
+            if let Some(group) = ToolGroup::parse(inner) {
+                push_group(&mut groups, group);
+                let mut regex = String::new();
+                let mut description = String::new();
+                i += 1;
+                while i < lines.len() {
+                    let l = lines[i];
+                    if l.trim().is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    if indent_of(l) <= indent {
+                        break;
+                    }
+                    let t = l.trim_start();
+                    let t = t.strip_prefix('-').map(str::trim_start).unwrap_or(t);
+                    if let Some((k, v)) = t.split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "fileregex" => regex = unquote(v.trim()),
+                            "description" => description = unquote(v.trim()),
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                if !regex.trim().is_empty() {
+                    restrictions.push(FileRestriction {
+                        group,
+                        regex,
+                        description,
+                    });
+                }
+                continue;
+            }
+        }
+        if let Some(group) = ToolGroup::parse(item) {
+            push_group(&mut groups, group);
+        }
+        i += 1;
+    }
+    (groups, restrictions, i)
+}
+
+fn push_group(groups: &mut Vec<ToolGroup>, group: ToolGroup) {
+    if !groups.contains(&group) {
+        groups.push(group);
+    }
 }
 
 /// 若 `rest` 是块标量头（`>`, `>-`, `|`, `|-` …），返回 `(值, 下一个下标)`；
@@ -396,5 +500,29 @@ mod tests {
     fn 非法slug被拒绝() {
         let text = "customModes:\n  - slug: bad slug\n    roleDefinition: x\n";
         assert!(parse(text).is_err());
+    }
+
+    #[test]
+    fn 受限edit组保留能力组与fileRegex() {
+        let text = r#"customModes:
+  - slug: docs
+    name: Docs
+    roleDefinition: 只改文档
+    groups:
+      - read
+      - - edit
+        - fileRegex: \.(md|mdx)$
+          description: Markdown only
+      - command
+"#;
+        let m = &parse(text).unwrap()[0];
+        assert_eq!(
+            m.groups,
+            vec![ToolGroup::Read, ToolGroup::Edit, ToolGroup::Command]
+        );
+        assert_eq!(m.file_restrictions.len(), 1);
+        assert_eq!(m.file_restrictions[0].group, ToolGroup::Edit);
+        assert_eq!(m.file_restrictions[0].regex, r"\.(md|mdx)$");
+        assert_eq!(m.file_restrictions[0].description, "Markdown only");
     }
 }

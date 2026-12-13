@@ -688,6 +688,23 @@ export const api = {
   agentBody: (id: string, signal?: AbortSignal) =>
     request<AgentBody>(`/api/agents/${encodeURIComponent(id)}/body`, { signal }),
 
+  /** 导入 Zoo-Code `customModes` YAML；同名外部角色需显式 `overwrite`。 */
+  importAgents: (yaml: string, overwrite = false) =>
+    request<AgentImportResult>('/api/agents/import', {
+      method: 'POST',
+      body: { yaml, overwrite },
+    }),
+
+  /** 导出单模式 YAML（内置角色也可导出，用于复制后改 slug）。 */
+  exportAgent: (id: string, signal?: AbortSignal) =>
+    request<AgentExport>(`/api/agents/${encodeURIComponent(id)}/export`, { signal }),
+
+  /** 删除外部角色；内置角色由后端 403 拒绝。 */
+  deleteAgent: (id: string) =>
+    request<{ deleted: string }>(`/api/agents/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
   commands: (cwd: string, signal?: AbortSignal) =>
     request<{ commands: CommandRow[] }>('/api/commands', { signal, query: { cwd } }),
 
@@ -993,6 +1010,8 @@ export type AgentRow = {
   when_to_use?: string
   /** 能力组：read / edit / command / mcp；空数组 = 不限制 */
   groups?: string[]
+  /** Zoo-Code `fileRegex`：只限制 edit 的目标路径。 */
+  file_restrictions?: FileRestriction[]
   selectable: boolean
   dispatchable?: boolean
   builtin: boolean
@@ -1019,9 +1038,29 @@ export type AgentBody = {
   description?: string
   when_to_use?: string
   groups?: string[]
+  file_restrictions?: FileRestriction[]
   builtin: boolean
   source?: string | null
   body: string
+}
+
+/** `POST /api/agents/import`：Zoo-Code `customModes` 导入结果。 */
+export type AgentImportResult = {
+  imported: string[]
+  overwritten: string[]
+}
+
+/** `GET /api/agents/:id/export`：可直接下载/再导入的单模式 YAML。 */
+export type AgentExport = {
+  id: string
+  filename: string
+  yaml: string
+}
+
+export type FileRestriction = {
+  group: string
+  regex: string
+  description?: string
 }
 
 export type McpServerRow = {

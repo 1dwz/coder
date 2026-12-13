@@ -8,6 +8,22 @@ import { Badge, Button, Row } from '@/ui'
 import { LoadError, Loading, Section } from '@/features/settings/ui'
 import { settingsTabInfo } from '@/features/settings/settingsModel'
 
+/** 把导出文本落成下载文件。非浏览器环境（测试）没有 `createObjectURL` 时静默跳过。 */
+function downloadText(filename: string, text: string) {
+  if (typeof URL.createObjectURL !== 'function') return false
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/yaml;charset=utf-8' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  // 立刻 revoke 会让部分浏览器拿到空文件；一秒钟足够下载开始。
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  return true
+}
+
 /**
  * 「角色」分区：选**新会话**用哪个角色，并说明每个角色是什么、来自哪个文件。
  *
@@ -25,9 +41,16 @@ export function RoleSection() {
   const { data, isLoading, error, refetch } = useAgents()
   const actions = useAgentActions()
   const notifyError = useNotice((s) => s.notifyError)
+  const notifyInfo = useNotice((s) => s.notifyInfo)
   const [saving, setSaving] = useState<string | null>(null)
   const [peek, setPeek] = useState<string | null>(null)
   const [peekBody, setPeekBody] = useState<string>('')
+  const [importOpen, setImportOpen] = useState(false)
+  const [yamlText, setYamlText] = useState('')
+  const [overwrite, setOverwrite] = useState(false)
+  const [importing, setImporting] = useState(false)
+  const [importMsg, setImportMsg] = useState('')
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null)
 
   async function commit(id: string) {
     if (saving) return
@@ -53,6 +76,66 @@ export function RoleSection() {
       setPeekBody(b.body)
     } catch (e) {
       setPeekBody(`读取失败：${describeError(e)}`)
+    }
+  }
+
+  async function doImport() {
+    if (!yamlText.trim()) {
+      setImportMsg('先粘贴一份 Zoo-Code `customModes` YAML。')
+      return
+    }
+    setImporting(true)
+    setImportMsg('')
+    try {
+      const r = await actions.importYaml(yamlText, overwrite)
+      const created = r.imported.length
+      const replaced = r.overwritten.length
+      const text = `已导入 ${created} 个新角色${replaced ? `，覆盖 ${replaced} 个` : ''}。`
+      setImportMsg(text)
+      setYamlText('')
+      setOverwrite(false)
+      notifyInfo(text)
+    } catch (e) {
+      setImportMsg(describeError(e))
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  async function doExport(id: string) {
+    if (saving) return
+    setSaving(id)
+    try {
+      const r = await actions.exportYaml(id)
+      if (downloadText(r.filename, r.yaml)) {
+        notifyInfo(`已导出 ${r.filename}`)
+      } else {
+        setPeek(id)
+        setPeekBody(r.yaml)
+        notifyInfo('当前环境不能下载文件，已在正文里展开 YAML，可手动复制。')
+      }
+    } catch (e) {
+      notifyError(`导出角色失败：${describeError(e)}`)
+    } finally {
+      setSaving(null)
+    }
+  }
+
+  async function doDelete(id: string) {
+    if (saving) return
+    if (pendingDelete !== id) {
+      setPendingDelete(id)
+      return
+    }
+    setSaving(id)
+    try {
+      await actions.remove(id)
+      setPendingDelete(null)
+      notifyInfo(`已删除角色 ${id}`)
+    } catch (e) {
+      notifyError(`删除角色失败：${describeError(e)}`)
+    } finally {
+      setSaving(null)
     }
   }
 
@@ -88,9 +171,21 @@ export function RoleSection() {
       title="角色"
       desc="新会话用哪个角色。角色是一份 Markdown，整份替换 system 的 role 段。"
       actions={
-        <Button size="sm" tone="ghost" onClick={() => void refetch()}>
-          刷新
-        </Button>
+        <Row>
+          <Button
+            size="sm"
+            tone={importOpen ? 'primary' : 'ghost'}
+            onClick={() => {
+              setImportOpen((v) => !v)
+              setImportMsg('')
+            }}
+          >
+            导入 YAML
+          </Button>
+          <Button size="sm" tone="ghost" onClick={() => void refetch()}>
+            刷新
+          </Button>
+        </Row>
       }
     >
       <p className="f-set__hint">
@@ -103,33 +198,121 @@ export function RoleSection() {
         角色是<strong>会话级</strong>的：发出第一条消息后锁定。想让已有对话换角色，请新建会话。
         换身份只有这一条路。
       </p>
+      {importOpen ? (
+        <div className="f-set__role-import">
+          <p className="f-set__hint">
+            粘贴 Zoo-Code 导出的 <code>customModes</code> YAML（一个文件可含多个模式）。
+            每个模式会写成独立的 <code>Agents/&lt;slug&gt;.yaml</code>；内置 id、保留别名与
+            已存在的同名角色会被拒绝。
+          </p>
+          <textarea
+            aria-label="Zoo-Code 模式 YAML"
+            className="f-set__role-import-text"
+            rows={10}
+            spellCheck={false}
+            value={yamlText}
+            onChange={(e) => {
+              setYamlText(e.target.value)
+              setImportMsg('')
+            }}
+            placeholder={'customModes:\n  - slug: docs-writer\n    name: Docs Writer\n    roleDefinition: |-\n      ...\n    groups:\n      - read\n      - edit'}
+          />
+          <Row wrap>
+            <label className="f-set__role-import-overwrite">
+              <input
+                type="checkbox"
+                checked={overwrite}
+                onChange={(e) => setOverwrite(e.target.checked)}
+              />{' '}
+              覆盖同名外部角色
+            </label>
+            <Button size="sm" tone="primary" disabled={importing} onClick={() => void doImport()}>
+              {importing ? '导入中…' : '导入'}
+            </Button>
+            <Button
+              size="sm"
+              tone="ghost"
+              disabled={importing}
+              onClick={() => {
+                setImportOpen(false)
+                setImportMsg('')
+              }}
+            >
+              收起
+            </Button>
+          </Row>
+          {importMsg ? (
+            <p className="f-set__role-import-msg" role="status">
+              {importMsg}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       {agents.length === 0 ? <p className="f-set__hint">没有可选角色（后端未返回清单）。</p> : null}
       {agents.map((a) => {
         const active = selected === a.id
         return (
           <div key={a.id} className={`f-set__role${active ? ' f-set__role--active' : ''}`}>
             <Row wrap>
-              <Button
-                size="sm"
-                tone={active ? 'primary' : 'ghost'}
-                aria-busy={saving === a.id}
-                disabled={saving !== null && saving !== a.id}
-                onClick={() => void commit(a.id)}
-              >
-                {active ? '✓ ' : ''}
-                {a.name}
-              </Button>
+              {a.selectable ? (
+                <Button
+                  size="sm"
+                  tone={active ? 'primary' : 'ghost'}
+                  aria-busy={saving === a.id}
+                  disabled={saving !== null && saving !== a.id}
+                  onClick={() => void commit(a.id)}
+                >
+                  {active ? '✓ ' : ''}
+                  {a.name}
+                </Button>
+              ) : (
+                <span className="f-set__role-desc">{a.name}</span>
+              )}
               <code>{a.id}</code>
               {a.builtin ? <Badge tone="dim">内置</Badge> : <Badge tone="ok">外部</Badge>}
               {a.default ? <Badge tone="dim">默认</Badge> : null}
+              {a.selectable ? null : <Badge tone="dim">子代理专用</Badge>}
+              {a.dispatchable === false ? <Badge tone="warn">不可派发</Badge> : null}
               {(a.groups ?? []).map((g) => (
                 <Badge key={g} tone="dim">
                   {g}
                 </Badge>
               ))}
+              {(a.file_restrictions ?? []).map((r, i) => (
+                <Badge
+                  key={`${r.group}-${i}`}
+                  tone="warn"
+                  title={`${r.description || '受限编辑'}：/${r.regex}/`}
+                >
+                  编辑受限
+                </Badge>
+              ))}
+              <Button
+                size="sm"
+                tone="ghost"
+                disabled={saving !== null && saving !== a.id}
+                onClick={() => void doExport(a.id)}
+              >
+                导出
+              </Button>
               <Button size="sm" tone="ghost" onClick={() => void openPeek(a.id)}>
                 {peek === a.id ? '收起正文' : '看正文'}
               </Button>
+              {a.builtin ? null : (
+                <Button
+                  size="sm"
+                  tone={pendingDelete === a.id ? 'danger' : 'ghost'}
+                  disabled={saving !== null && saving !== a.id}
+                  title={
+                    pendingDelete === a.id
+                      ? '再点一次确认删除；删除后不可恢复'
+                      : '删除这个外部角色文件'
+                  }
+                  onClick={() => void doDelete(a.id)}
+                >
+                  {pendingDelete === a.id ? '确认删除' : '删除'}
+                </Button>
+              )}
             </Row>
             {/*
               说明用 `f-set__role-desc`（11.5px / `--text-dim`）而不是 `f-set__hint`：

@@ -3,9 +3,9 @@
 //! # 它是什么，不是什么
 //!
 //! 角色只回答「以什么身份答」：正文整份替换 `<role>`，规则 / 记忆 / 能力清单 / 环境照常注入
-//! （见 [`crate::identity`]）。它**不**带工具白名单、不派生
-//! 协作模式、不创建成员会话——团队编排已于 2026-11-29 整份删除，角色是那次删除里被误伤、
-//! 随后恢复的独立功能。
+//! （见 [`crate::identity`]）。它**不**带完整工具白名单，也不派生协作模式或成员会话；
+//! 可选的 `groups` 只裁工作区能力与提问。旧的成员子会话编排已删除，角色是那次删除里被
+//! 误伤、随后恢复的独立功能；队友分发（`request_teammate`）走独立会话，也不在此处。
 //!
 //! # 载体
 //!
@@ -118,7 +118,7 @@ struct Builtin {
 
 /// Zoo-Code 模式的能力组：只裁剪工作区能力（读写 / 命令 / 外部工具）。
 ///
-/// **不是**工具白名单：`finish_task` / `todo_write` / 提问 / 目标 / 队友等宿主内在工具
+/// **不是**工具白名单：`finish_task` / `todo_write` / 目标 / 队友等宿主内在工具
 /// 永远下发。角色说「我只读」时，它仍然要能结单、能更新待办，否则任务只能超时。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ToolGroup {
@@ -161,6 +161,21 @@ impl ToolGroup {
             ToolGroup::Ask => "ask",
         }
     }
+}
+
+/// Zoo-Code 的受限能力组：`- - edit` + `fileRegex` 只允许编辑匹配的文件。
+///
+/// 只挂在 `edit` 上；`read` / `command` / `mcp` 没有路径级限制。没有这条时，真实
+/// Zoo-Code 模式里的 `- - edit` 会被解析器当成未知项静默丢掉，模型会突然失去
+/// `edit` 能力——看起来像「导入成功但角色不能写文件」，比报错更难查。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRestriction {
+    /// 受限的能力组（当前只有 `Edit`）。
+    pub group: ToolGroup,
+    /// Zoo-Code 的 `fileRegex`（Rust `regex` 语法；常见 JS 写法可直接用）。
+    pub regex: String,
+    /// 人读说明（Zoo-Code `description`），用于拒绝文案与设置页提示。
+    pub description: String,
 }
 
 /// Zoo-Code slug 兼容别名。只做**解析层**别名：清单仍只出现规范 id，避免同一角色
@@ -281,6 +296,8 @@ pub struct Role {
     pub body: String,
     /// 能力组；**空 = 不限制**（兼容没有 `groups` 的旧角色）。
     pub groups: Vec<ToolGroup>,
+    /// 路径级限制（Zoo-Code `fileRegex`）；只影响 `write_file` / `edit_file`。
+    pub file_restrictions: Vec<FileRestriction>,
     /// 随二进制发布（不在 `<数据目录>/Agents/` 里）。
     pub builtin: bool,
     /// 能否在「新建会话 / 默认角色」里被选中；非入口角色只能靠派发指定。
@@ -393,6 +410,7 @@ fn role_at(path: &Path) -> Option<Role> {
         when_to_use,
         body: body.to_string(),
         groups: groups_of(fm.head),
+        file_restrictions: Vec::new(),
         builtin: false,
         // 用户放进去的 `.md` 就是入口：他写了它，就是想能在界面里选到。
         entry: true,
@@ -463,6 +481,7 @@ fn roles_at(path: &Path) -> Vec<Role> {
                 when_to_use: m.when_to_use.clone(),
                 body,
                 groups: m.groups.clone(),
+                file_restrictions: m.file_restrictions.clone(),
                 builtin: false,
                 entry: true,
                 dispatchable: true,
@@ -485,6 +504,7 @@ fn builtin_roles() -> Vec<Role> {
                     when_to_use: DEFAULT_WHEN.to_string(),
                     body: crate::prompt_builtin::DEFAULT_ROLE.to_string(),
                     groups: ToolGroup::ALL.to_vec(),
+                    file_restrictions: Vec::new(),
                     builtin: true,
                     entry: b.entry,
                     // `src` 为空的 `coder` 复用内置 Default 身份，没有自己的 frontmatter：
@@ -515,6 +535,7 @@ fn builtin_roles() -> Vec<Role> {
                 when_to_use,
                 body: fm.body.trim().to_string(),
                 groups: groups_of(fm.head),
+                file_restrictions: Vec::new(),
                 builtin: true,
                 entry: b.entry,
                 dispatchable: dispatchable_of(fm.head),
@@ -661,7 +682,7 @@ pub fn select(db: &Db, id: &str) -> anyhow::Result<()> {
 
 /// 角色能力策略：把 `groups` 翻译成「这个工具能不能用」。
 ///
-/// **只有工作区能力受组约束**。宿主内在工具（结单 / 待办 / 提问 / 目标 / 队友）永不裁剪：
+/// **只有工作区能力与提问受组约束**。宿主内在工具（结单 / 待办 / 目标 / 队友）永不裁剪：
 /// 一个 `groups: read` 的审查员如果连 `finish_task` 都拿不到，任务只能跑到超时；而它
 /// 本来也不会写文件。两者不是同一种权限，不能共用一张白名单。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -670,6 +691,8 @@ pub struct ToolPolicy {
     role: String,
     /// 空 = 不限制（旧角色兼容）。
     groups: Vec<ToolGroup>,
+    /// Zoo-Code `fileRegex` 限制；空 = 不限制路径。
+    file_restrictions: Vec<FileRestriction>,
 }
 
 impl ToolPolicy {
@@ -678,6 +701,7 @@ impl ToolPolicy {
         Self {
             role: String::new(),
             groups: Vec::new(),
+            file_restrictions: Vec::new(),
         }
     }
 
@@ -685,6 +709,7 @@ impl ToolPolicy {
         Self {
             role: role.id.clone(),
             groups: role.groups.clone(),
+            file_restrictions: role.file_restrictions.clone(),
         }
     }
 
@@ -717,6 +742,96 @@ impl ToolPolicy {
             group.as_str(),
             group.as_str()
         ))
+    }
+
+    /// 路径级限制：`write_file` / `edit_file` 的每个目标路径都要过 `fileRegex`。
+    ///
+    /// 装配期只能裁到「组」这一层（模型要等参数生成后才知道写哪个文件），因此这里
+    /// **执行期必须再判一次**。判定对象是**会话 cwd 相对路径**（绝对路径落在 cwd 下时
+    /// 先剥前缀），与 Zoo-Code 把 `fileRegex` 应用在工作区相对路径上的口径一致。
+    pub fn check_call(&self, tool: &str, args: &serde_json::Value, cwd: &str) -> Option<String> {
+        if let Some(reason) = self.check(tool) {
+            return Some(reason);
+        }
+        if self.file_restrictions.is_empty() {
+            return None;
+        }
+        let paths = tool_paths(tool, args);
+        if paths.is_empty() {
+            return None;
+        }
+        let bad: Vec<String> = paths
+            .into_iter()
+            .filter(|p| {
+                let rel = normalize_rel(p, cwd);
+                !self
+                    .file_restrictions
+                    .iter()
+                    .filter(|r| r.group == ToolGroup::Edit)
+                    .any(|r| regex_matches(&r.regex, &rel))
+            })
+            .collect();
+        if bad.is_empty() {
+            return None;
+        }
+        let rules = self
+            .file_restrictions
+            .iter()
+            .filter(|r| r.group == ToolGroup::Edit)
+            .map(|r| {
+                if r.description.trim().is_empty() {
+                    format!("`{}`", r.regex)
+                } else {
+                    format!("`{}`（{}）", r.regex, r.description)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        Some(format!(
+            "角色 `{}` 的 `edit` 能力允许修改的文件正则是 {rules}；这些路径不匹配：{}。             这是角色契约的硬限制；需要编辑其它文件请让操作者换角色，或把该写域派给别的队友。",
+            self.role,
+            bad.join("、")
+        ))
+    }
+}
+
+/// 取 `write_file` / `edit_file` 的目标路径（`edit_file` 支持 `path` 与 `files[]` 两种形态）。
+///
+/// `@` 前缀是 `edit_file` 的显式相对路径写法，和路径本身一起归一；不是路径的字段不猜。
+fn tool_paths(tool: &str, args: &serde_json::Value) -> Vec<String> {
+    match tool {
+        "write_file" | "edit_file" => {}
+        _ => return Vec::new(),
+    }
+    let mut out = Vec::new();
+    if let Some(p) = args.get("path").and_then(serde_json::Value::as_str) {
+        out.push(p.trim().trim_start_matches('@').to_string());
+    }
+    if let Some(files) = args.get("files").and_then(serde_json::Value::as_array) {
+        for f in files {
+            if let Some(p) = f.get("path").and_then(serde_json::Value::as_str) {
+                out.push(p.trim().trim_start_matches('@').to_string());
+            }
+        }
+    }
+    out
+}
+
+fn normalize_rel(path: &str, cwd: &str) -> String {
+    let p = path.trim().replace('\\', "/");
+    let base = cwd.trim().replace('\\', "/");
+    let base = base.trim_end_matches('/');
+    let rel = p.strip_prefix(base).unwrap_or(&p);
+    rel.trim_start_matches('/').to_string()
+}
+
+fn regex_matches(pattern: &str, path: &str) -> bool {
+    match regex::Regex::new(pattern) {
+        Ok(re) => re.is_match(path),
+        Err(e) => {
+            tracing::warn!(pattern, "角色 fileRegex 无效，按不匹配处理: {e}");
+            false
+        }
     }
 }
 
@@ -780,6 +895,11 @@ pub fn ensure_example() {
 
 /// Zoo-Code `customModes` YAML 的解析（外部模式文件的唯一入口）。
 mod import;
+
+/// 角色文件生命周期：导入 / 导出 / 删除。
+mod manage;
+
+pub use manage::{delete_user, export_yaml, import_yaml, ManageError};
 
 #[cfg(test)]
 mod tests;

@@ -139,6 +139,51 @@
   overflow-wrap: anywhere;
 }
 
+/* 导入面板：与角色卡同一档底色，但用更强边框区分「这是操作区，不是一张角色卡」。 */
+.f-set__role-import {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--line2);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  min-width: 0;
+}
+
+.f-set__role-import-text {
+  width: 100%;
+  min-width: 0;
+  padding: var(--sp-2);
+  border: 1px solid var(--line2);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  line-height: var(--lh-preview);
+  resize: vertical;
+}
+
+.f-set__role-import-text:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.f-set__role-import-overwrite {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+}
+
+.f-set__role-import-msg {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--fs-115);
+  overflow-wrap: anywhere;
+}
+
 /*
  * 空态（预览分区「还没有会话」）：说明 + 一个出口。
  *

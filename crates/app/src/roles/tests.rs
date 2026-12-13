@@ -411,6 +411,7 @@ fn 角色能力组裁工作区与提问() {
             when_to_use: String::new(),
             body: "body".into(),
             groups,
+            file_restrictions: Vec::new(),
             builtin: false,
             entry: true,
             dispatchable: true,
@@ -447,6 +448,72 @@ fn 角色能力组裁工作区与提问() {
     assert!(unrestricted.allows("write_file"));
     assert!(unrestricted.allows("run_command"));
     assert!(unrestricted.allows("ask_user_question"));
+}
+
+/// Zoo-Code `fileRegex`：执行期按 `write_file` / `edit_file` 的目标路径判定。
+#[test]
+fn 文件正则只放行匹配的编辑路径() {
+    let role = Role {
+        id: "docs".into(),
+        name: "Docs".into(),
+        description: String::new(),
+        when_to_use: String::new(),
+        body: "body".into(),
+        groups: vec![ToolGroup::Edit, ToolGroup::Read],
+        file_restrictions: vec![FileRestriction {
+            group: ToolGroup::Edit,
+            regex: r"\.(md|mdx)$".into(),
+            description: "只改 Markdown".into(),
+        }],
+        builtin: false,
+        entry: true,
+        dispatchable: true,
+        source: None,
+    };
+    let policy = ToolPolicy::for_role(&role);
+    assert!(policy
+        .check_call(
+            "write_file",
+            &serde_json::json!({"path":"docs/a.md"}),
+            "D:/repo"
+        )
+        .is_none());
+    assert!(policy
+        .check_call(
+            "write_file",
+            &serde_json::json!({"path":"D:/repo/docs/b.mdx"}),
+            "D:/repo"
+        )
+        .is_none());
+    let reason = policy
+        .check_call(
+            "write_file",
+            &serde_json::json!({"path":"src/main.rs"}),
+            "D:/repo",
+        )
+        .expect("非 Markdown 必须拒绝");
+    assert!(
+        reason.contains("只改 Markdown"),
+        "拒绝文案要带限制说明: {reason}"
+    );
+    assert!(
+        policy
+            .check_call(
+                "edit_file",
+                &serde_json::json!({"files":[{"path":"a.txt"},{"path":"b.md"}]}),
+                "D:/repo",
+            )
+            .is_some(),
+        "批量编辑里只要有一个不匹配就拒绝"
+    );
+    // 只读工具不受路径限制影响。
+    assert!(policy
+        .check_call(
+            "read_file",
+            &serde_json::json!({"path":"src/main.rs"}),
+            "D:/repo"
+        )
+        .is_none());
 }
 
 /// 随二进制发给**每一个工作区**的内置正文：身份正文、基础规则、内置角色。

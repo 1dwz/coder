@@ -123,12 +123,12 @@ pub(super) async fn execute_tool_round(
     let role_policy = crate::session_roles::effective_role(&state.db, Some(session_id))
         .map(|r| crate::roles::ToolPolicy::for_role(&r))
         .unwrap_or_else(crate::roles::ToolPolicy::unrestricted);
-    let verdict = |tool_name: &str| -> Option<String> {
+    let verdict = |tool_name: &str, args: &serde_json::Value| -> Option<String> {
         let canonical = canonical_tool_name(tool_name);
         pipeline
             .check(&canonical, tool_name)
             .reason
-            .or_else(|| role_policy.check(&canonical))
+            .or_else(|| role_policy.check_call(&canonical, args, cwd))
     };
     // 阶段二：普通工具顺序执行。
     //
@@ -180,7 +180,7 @@ pub(super) async fn execute_tool_round(
         // 受限工具本就不在下发的 `tools` 数组里，但模型仍可能幻觉出同名调用（或它的变形名，
         // 如 `write-file`）。这里必须显式拒绝——否则会落到下面的正常分发路径去改本机文件 /
         // 执行命令，那正是这道门禁要挡掉的东西。
-        if let Some(reason) = verdict(&tool_name) {
+        if let Some(reason) = verdict(&tool_name, &prepared_args[i]) {
             tracing::info!(
                 run = %sink.run_id(),
                 tool = %tool_name,

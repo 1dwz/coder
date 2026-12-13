@@ -1,4 +1,4 @@
-//! 路由表：70 条 .route( 声明（唯一装配点，按路径顺序）
+//! 路由表：73 条 .route( 声明（唯一装配点，按路径顺序）
 //!
 
 use super::*;
@@ -14,10 +14,13 @@ pub fn router() -> Router<SharedState> {
         .route("/api/session", post(create_session))
         .route("/api/sessions", get(list_sessions))
         // 角色：一角色一份 Markdown（`<数据目录>/Agents/*.md`），只替换 system 的 role 段。
-        // 与团队编排无关——编排已删除，角色是独立身份功能。
+        // 与旧的成员子会话编排无关：角色是独立身份功能，队友分发走独立会话。
         .route("/api/agents", get(agents::list_agents))
         .route("/api/agents/select", post(agents::select_agent))
+        .route("/api/agents/import", post(agents::import_agents))
         .route("/api/agents/:id/body", get(agents::agent_body))
+        .route("/api/agents/:id/export", get(agents::export_agent))
+        .route("/api/agents/:id", delete(agents::delete_agent))
         // 单会话读：**只有 DELETE**。`GET /api/sessions/:id` 已删除——它曾是给
         // 「当前会话是否还在列表里」做的探针，而列表 DTO 与它同形，前端从列表就能
         // 回答同一个问题（`routeCoverage` 会把「后端有、前端零调用点」判红）。

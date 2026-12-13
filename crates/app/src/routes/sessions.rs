@@ -556,7 +556,7 @@ fn pending_run_inputs_json(state: &SharedState, session_id: &str) -> Vec<serde_j
 ///
 /// - 全部读数都是**单会话口径**：`message_token_totals(&id)` 只统计本会话的消息。
 ///   旧注释称它们「合计（主会话 + 成员子会话）」并承诺 `children` 分项——
-///   **团队编排已删除**（没有成员子会话），响应里从来没有 `children`，
+///   **旧的成员子会话编排已删除**，响应里从来没有 `children`（队友是独立会话，不是子会话），
 ///   `prompt_tokens` 等顶层字段就是本会话的合计，`main` 与它同值只因为底栏按它取值。
 ///   注释里把「同一事实写了两个作者」，读代码的人会以为需要去找子会话的分项。
 /// - 实收是**求和之后**才算一次（`prompt - cache_read - cache_write` 截零）。

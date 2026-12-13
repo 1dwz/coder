@@ -126,7 +126,8 @@ crates/app/src/
   roles.rs                     角色 / 模式池：10 个内置模式、Agents 目录装载、解析层别名、
                                groups 能力组（ToolPolicy 在装配期与执行期共用一份判据）
   roles/import.rs              Zoo-Code `customModes` YAML 的解析（roleDefinition / whenToUse /
-                               customInstructions / groups）
+                               customInstructions / groups / fileRegex）
+  roles/manage.rs              角色文件生命周期：Zoo-Code YAML 导入 / 单模式导出 / 外部角色删除
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
                                 全局层是 <数据目录>/rules/（只有用户自己的规则）；旧版释放到
