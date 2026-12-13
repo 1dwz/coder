@@ -1824,6 +1824,22 @@ async fn 角色能力组进入工具下发集合() {
         names.contains(&"finish_task"),
         "宿主内在工具不得被角色能力组裁掉: {names:?}"
     );
+    assert!(
+        !names.contains(&"ask_user_question"),
+        "审查员没有 ask 组，不得拿到提问工具: {names:?}"
+    );
+
+    crate::session_roles::set(&state.db, &sid, Some("debug")).unwrap();
+    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(
+        !names.contains(&"ask_user_question"),
+        "调试模式正文禁止提问，工具集必须同步: {names:?}"
+    );
+    assert!(
+        names.contains(&"write_file"),
+        "调试模式仍要能改代码: {names:?}"
+    );
 
     crate::session_roles::set(&state.db, &sid, Some("coder")).unwrap();
     let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
@@ -1835,6 +1851,10 @@ async fn 角色能力组进入工具下发集合() {
     assert!(
         names.contains(&"edit_file"),
         "通用执行者必须能改文件: {names:?}"
+    );
+    assert!(
+        names.contains(&"ask_user_question"),
+        "通用执行者保留提问能力: {names:?}"
     );
 
     let _ = std::fs::remove_dir_all(&ws);

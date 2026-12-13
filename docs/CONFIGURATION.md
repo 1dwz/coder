@@ -1050,14 +1050,14 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 | id | 名称 | 定位 | 能力组（`groups`） | 入口（`entry`） | 可派发（`dispatchable`） |
 | --- | --- | --- | --- | --- | --- |
-| `coder` | Coder | 通用执行者（默认）：最小修改、改完主动验证 | read / edit / command / mcp | **是** | 是 |
-| `orchestrator` | 编排者 | 任务路由与调度；不亲自承担大段编码 | read / edit / command / mcp | **是** | **否**（队友会话不下发队友工具） |
-| `architect` | 首席架构师 | 契约、权衡、NFR、里程碑与回滚 | read / edit / command / mcp | **是** | 是 |
-| `debug` | 调试专家 | 先复现、再二分、只做最小修复 | read / edit / command / mcp | **是** | 是 |
-| `full-auto` | Full-Auto 交付智能体 | 一句话进、完美结果出，自主重试与验收 | read / edit / command / mcp | **是** | 是 |
-| `python` | Python 工程师 | Python 专项：uv + 类型 + pytest | read / edit / command / mcp | **是** | 是 |
-| `ahk` | AHK v2 工程师 | AutoHotkey v2 专项，`ahk_diagnostics` 验证 | read / edit / command / mcp | **是** | 是 |
-| `system-prompt-for-engineers` | 系统提示词工程师 | 设计 / 评审 / 评测系统提示词与行为契约 | read / edit / command / mcp | **是** | 是 |
+| `coder` | Coder | 通用执行者（默认）：最小修改、改完主动验证 | read / edit / command / mcp / ask | **是** | 是 |
+| `orchestrator` | 编排者 | 任务路由与调度；不亲自承担大段编码 | read / edit / command / mcp / ask | **是** | **否**（队友会话不下发队友工具） |
+| `architect` | 首席架构师 | 契约、权衡、NFR、里程碑与回滚 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
+| `debug` | 调试专家 | 先复现、再二分、只做最小修复 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
+| `full-auto` | Full-Auto 交付智能体 | 一句话进、完美结果出，自主重试与验收 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
+| `python` | Python 工程师 | Python 专项：uv + 类型 + pytest | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
+| `ahk` | AHK v2 工程师 | AutoHotkey v2 专项，`ahk_diagnostics` 验证 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
+| `system-prompt-for-engineers` | 系统提示词工程师 | 设计 / 评审 / 评测系统提示词与行为契约 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
 | `reviewer` | 审查员 | 只读审查，交付「会在哪里坏」 | read / command / mcp（**无 edit**） | 否 | 是 |
 | `researcher` | 研究员 | 只读取证，结论必须带证据 | read / command / mcp（**无 edit**） | 否 | 是 |
 
@@ -1067,10 +1067,15 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    - **Zoo-Code 模式文件直接可读**：把导出的 `customModes` YAML 放进 `Agents/` 即可；
      `roleDefinition` → 身份正文，`whenToUse` → 「何时使用」，`customInstructions` → 「工作准则」，
      `groups` → 能力组。未知键忽略，坏文件逐份跳过并告警。
-   - **能力组只裁工作区能力**：`read`（读文件 / 技能 / 命令定义）、`edit`（写 / 改文件）、
-     `command`（执行命令与后台任务）、`mcp`（MCP / 插件 / `mcp_reconnect`）。
-     `finish_task` / `todo_write` / 提问 / 目标 / 队友这些宿主内在工具**永不裁剪**——只读角色
-     仍要能结单。判据在 `roles::ToolPolicy`，**装配期与执行期共用**：不下发 + 幻觉调用也拒绝。
+   - **能力组只裁工作区能力与提问**：`read`（读文件 / 技能 / 命令定义）、`edit`（写 / 改文件）、
+     `command`（执行命令与后台任务）、`mcp`（MCP / 插件 / `mcp_reconnect`），外加本仓的
+     `ask`（允许 `ask_user_question`）。`finish_task` / `todo_write` / 目标 / 队友这些宿主内在
+     工具**永不裁剪**——只读角色仍要能结单。`architect` / `debug` / `full-auto` / `python` /
+     `ahk` / `system-prompt-for-engineers` 的正文写了「绝对自包含、禁止提问」，所以没有 `ask` 组；
+     `coder` 与 `orchestrator` 保留提问。判据在 `roles::ToolPolicy`，**装配期与执行期共用**：
+     不下发 + 幻觉调用也拒绝。
+   - **`ask` 是本仓扩展，不是 Zoo-Code 的组**：导入的 `customModes` 默认没有它；要让导入模式
+     可以提问，就在 `groups` 里显式加 `ask`。旧用户角色没有 `groups` 时仍然不限制（含提问）。
    - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点。
    - **解析层别名**：Zoo-Code 的 `code` → `coder`，`prompt-engineer` → `system-prompt-for-engineers`。
      别名只影响解析，清单里不会出现同一角色的两份。

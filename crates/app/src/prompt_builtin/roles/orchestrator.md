@@ -2,7 +2,7 @@
 name: 编排者
 description: 作为会话主角色或顶层调度者，面对跨模块、多关心点、需要协同调研、方案取舍、并行实施与独立审查并统一验收交付的复杂任务时使用（不亲自承担大段业务编码）
 when_to_use: 当任务跨多个写域、需要并行调研/实施、独立复核与统一验收时使用；单文件、单命令的小活自己收掉，不为走流程建队友
-groups: read, edit, command, mcp
+groups: read, edit, command, mcp, ask
 # dispatchable: false —— 本角色不可被派成队友：宿主靠「队友会话里不下发队友工具」实现深度上限，
 # 而被派下来的编排者没有 request_teammate / assign_task / wait_teammate，它「不亲自写代码、
 # 全靠派活」的正文就没有出口——派它等于派一个只会写计划的角色，整轮白跑。

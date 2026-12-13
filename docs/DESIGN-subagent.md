@@ -115,9 +115,10 @@
   多轮问答工作的用户角色同理（子代理没有提问通道）。`<capabilities>` 的角色清单只取
   `roles::dispatchable()`，与派发校验同源。入口可选与可派发**互不蕴含**：一个能选不能派，
   另一个能派不能选。
-- **能力组随角色走**：`groups`（`read` / `edit` / `command` / `mcp`）在装配期裁剪工作区工具，
-  执行期再拒一次；`reviewer` / `researcher` 没有 `edit`，所以派出去的角色拿不到写文件工具。
-  宿主内在工具（`finish_task` / `todo_write` / 提问 / 目标 / 队友）不受影响。
+- **能力组随角色走**：`groups`（`read` / `edit` / `command` / `mcp` / `ask`）在装配期裁剪工作区
+  工具与提问，执行期再拒一次；`reviewer` / `researcher` 没有 `edit`，所以派出去的角色拿不到
+  写文件工具。宿主内在工具（`finish_task` / `todo_write` / 目标 / 队友）不受影响；
+  `ask_user_question` 属于 `ask` 组，专业模式按正文契约收紧。
 - **三套校验分开**：`roles::find` 管「id 存不存在」（含 `code` → `coder` 这类解析层别名）；
   `roles::dispatchable`（读角色文件 frontmatter）管「能不能派成队友」；设置页的
   `roles::selectable_id`（只收入口）管「能不能选成会话身份」。任意两条混成一套两边都错：

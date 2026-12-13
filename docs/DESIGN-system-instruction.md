@@ -297,8 +297,9 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 所以换角色不会把它们一起换掉（见 §5）。
 
 **角色的边界**：角色换 `role` 的正文，并可用 `groups` 声明**工作区能力组**
-（`read` / `edit` / `command` / `mcp`）；它仍不创建成员会话、不派生子系统。能力组只裁
-工作区工具，`finish_task` / `todo_write` / 提问 / 目标 / 队友这些宿主内在工具永不裁剪。
+（`read` / `edit` / `command` / `mcp`）与 `ask`（是否允许 `ask_user_question`）；它仍不创建
+成员会话、不派生子系统。能力组只裁工作区工具与提问，`finish_task` / `todo_write` / 目标 /
+队友这些宿主内在工具永不裁剪。
 角色是身份**唯一**的可配置载体，按会话生效与锁定。
 
 **Zoo-Code 模式兼容**：`<数据目录>/Agents/*.yaml` / `*.yml` 的 `customModes` 导出格式是一等

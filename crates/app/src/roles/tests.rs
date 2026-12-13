@@ -323,6 +323,25 @@ fn 内置角色元数据完整且入口划分正确() {
         assert!(!of("reviewer").groups.contains(&ToolGroup::Edit));
         assert!(!of("researcher").groups.contains(&ToolGroup::Edit));
         assert!(of("reviewer").groups.contains(&ToolGroup::Read));
+        // 提问是模式契约的一部分：默认 Coder 与编排者可以问；其余专业模式正文写了
+        // 「绝对自包含、禁止提问」，工具集必须同步收紧。
+        assert!(of("coder").groups.contains(&ToolGroup::Ask));
+        assert!(of("orchestrator").groups.contains(&ToolGroup::Ask));
+        for id in [
+            "architect",
+            "debug",
+            "full-auto",
+            "python",
+            "ahk",
+            "system-prompt-for-engineers",
+            "reviewer",
+            "researcher",
+        ] {
+            assert!(
+                !of(id).groups.contains(&ToolGroup::Ask),
+                "{id} 的正文禁止提问，groups 不得包含 ask"
+            );
+        }
     });
 }
 
@@ -383,7 +402,7 @@ fn zoo_slug别名解析到规范id() {
 
 /// 角色能力组的判据：只裁工作区能力，宿主内在工具永远保留。
 #[test]
-fn 角色能力组只裁工作区能力() {
+fn 角色能力组裁工作区与提问() {
     fn role(groups: Vec<ToolGroup>) -> Role {
         Role {
             id: "probe".into(),
@@ -406,7 +425,10 @@ fn 角色能力组只裁工作区能力() {
         "只读角色仍必须能结单，否则任务只能超时"
     );
     assert!(read_only.allows("todo_write"));
-    assert!(read_only.allows("ask_user_question"));
+    assert!(
+        !read_only.allows("ask_user_question"),
+        "没有 ask 组的角色不能提问——这是「绝对自包含、禁止提问」模式契约的硬边界"
+    );
     assert!(
         read_only.allows("custom_dynamic_tool"),
         "动态工具没有组语义，默认放行"
@@ -417,9 +439,14 @@ fn 角色能力组只裁工作区能力() {
     let reason = read_only.check("write_file").expect("必须给出拒绝原因");
     assert!(reason.contains("edit"), "拒绝原因要点名缺哪一组: {reason}");
 
+    let with_ask = ToolPolicy::for_role(&role(vec![ToolGroup::Read, ToolGroup::Ask]));
+    assert!(with_ask.allows("ask_user_question"));
+    assert!(!with_ask.allows("write_file"), "ask 组不得顺带放开写文件");
+
     let unrestricted = ToolPolicy::unrestricted();
     assert!(unrestricted.allows("write_file"));
     assert!(unrestricted.allows("run_command"));
+    assert!(unrestricted.allows("ask_user_question"));
 }
 
 /// 随二进制发给**每一个工作区**的内置正文：身份正文、基础规则、内置角色。

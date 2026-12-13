@@ -18,6 +18,11 @@
   `GET /api/agents/:id/body` 也带 `when_to_use` / `groups`。文档见
   `docs/CONFIGURATION.md` §2.9 与 `docs/DESIGN-system-instruction.md` §7.2。
 
+  **提问也进了能力组**：`ask` 是 `groups` 的第五项（本仓扩展，Zoo-Code 只有四组）。
+  `architect` / `debug` / `full-auto` / `python` / `ahk` / `system-prompt-for-engineers`
+  的正文都写了「绝对自包含、禁止提问」，所以工具集不再给它们 `ask_user_question`；
+  `coder` 与 `orchestrator` 保留。导入的 `customModes` 默认没有 `ask`，要提问就显式加。
+
 - **新增：全局默认思考等级（设置 → 模型 → 思考默认值）**。此前思考等级只能逐模型手填，
   而模型库通常由「发现本机网关」一次导入几十条、每条都是空串——于是请求体里
   **一个思考字段都没有发出**，界面上完全看不出异常（实测：本机 42 条全空）。

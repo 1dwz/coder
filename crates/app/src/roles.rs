@@ -52,9 +52,10 @@
 //!
 //! `name` / `description` / `dispatchable` / `groups` 都可省：前两个缺省分别取文件名与
 //! 正文首个非空行，`dispatchable` 缺省 `true`，`groups` 缺省「不限制」（兼容旧角色）。
-//! `groups` 是 Zoo-Code 的能力组语义：`read` / `edit` / `command` / `mcp`；它只裁剪
-//! **工作区能力**，`finish_task` / `todo_write` / 提问 / 目标 / 队友这些宿主内在工具永不裁剪
-//! （否则一个只读角色连任务都结不了）。
+//! `groups` 是 Zoo-Code 的能力组语义：`read` / `edit` / `command` / `mcp`，外加本仓的
+//! `ask`（是否允许 `ask_user_question`）。它只裁剪**工作区能力与提问**；
+//! `finish_task` / `todo_write` / 目标 / 队友这些宿主内在工具永不裁剪（否则一个只读角色
+//! 连任务都结不了）。
 //! 正文为空、疑似二进制、读失败的文件**逐份跳过并告警**，绝不阻塞其它角色或任务执行。
 //!
 //! # 生效与锁定
@@ -125,6 +126,9 @@ pub enum ToolGroup {
     Edit,
     Command,
     Mcp,
+    /// 是否允许 `ask_user_question`。Zoo-Code 没有这一组；它对应「绝对自包含、禁止提问」
+    /// 那类模式契约——不给这一组，模型只能做工程假设并把假设写进交付，而不是停下来问。
+    Ask,
 }
 
 impl ToolGroup {
@@ -133,6 +137,7 @@ impl ToolGroup {
         ToolGroup::Edit,
         ToolGroup::Command,
         ToolGroup::Mcp,
+        ToolGroup::Ask,
     ];
 
     /// Zoo-Code 的 `groups` 取值（大小写不敏感）。未知值返回 `None`，由调用方忽略。
@@ -142,6 +147,7 @@ impl ToolGroup {
             "edit" => Some(ToolGroup::Edit),
             "command" => Some(ToolGroup::Command),
             "mcp" => Some(ToolGroup::Mcp),
+            "ask" | "interaction" => Some(ToolGroup::Ask),
             _ => None,
         }
     }
@@ -152,6 +158,7 @@ impl ToolGroup {
             ToolGroup::Edit => "edit",
             ToolGroup::Command => "command",
             ToolGroup::Mcp => "mcp",
+            ToolGroup::Ask => "ask",
         }
     }
 }
@@ -718,7 +725,6 @@ impl ToolPolicy {
 /// 名单是**白名单**：新增内置工具默认按工作区能力归类，`pipeline::MUTATING_TOOLS` 与
 /// `roles::tests` 的两条清单用例会把「新工具忘了归类」变成红色。
 const HOST_INTRINSIC: &[&str] = &[
-    "ask_user_question",
     "todo_write",
     "finish_task",
     "get_goal",
@@ -743,6 +749,7 @@ fn tool_group(tool: &str) -> Option<ToolGroup> {
     match tool {
         "read_file" | "list_dir" | "search_code" | "ahk_diagnostics" | "use_skill"
         | "use_command" => Some(ToolGroup::Read),
+        "ask_user_question" => Some(ToolGroup::Ask),
         "write_file" | "edit_file" => Some(ToolGroup::Edit),
         "run_command" | "run_background" | "wait_task" | "get_task_output" | "kill_task" => {
             Some(ToolGroup::Command)
