@@ -275,6 +275,51 @@ fn 模型设置驱动传输计划() {
     assert!(cfg.thinking_plan().is_follow());
 }
 
+/// 全局默认思考等级（`THINKING_LEVEL_KEY`）：只在模型未单独指定时生效，
+/// 且只替换**等级**（格式/能力声明仍取模型的）。
+///
+/// 反向对照：把 `thinking_plan_for` 改回直接 `cfg.thinking_plan()` → 第二条断言红
+/// （level 变回 None），而它描述的正是用户在设置页设了默认却「一个字段都不发」的形态。
+#[test]
+fn 全局默认思考等级只在模型未单独指定时生效() {
+    let (db, dir) = tmp_db("coder-test-default-thinking-level");
+    let mut a = model("A", "http://127.0.0.1:3099/v1");
+    a.model = "deepseek-v4-pro".into();
+    a.normalize();
+
+    // 两级都空 → 一个字段都不发（与引入全局默认前逐字一致）
+    assert!(
+        thinking_plan_for(&db, &a).is_follow(),
+        "全局与模型都未指定时不得凭空发思考字段"
+    );
+
+    // 只设全局 → 跟随它，且探测出的格式仍来自模型自己的上游
+    db.set_setting(THINKING_LEVEL_KEY, "high").unwrap();
+    let plan = thinking_plan_for(&db, &a);
+    assert_eq!(plan.level, Some(crate::thinking::Level::High));
+    assert_eq!(
+        plan.format,
+        crate::thinking::Format::Deepseek,
+        "全局默认只替换等级，格式探测仍看模型自己的地址/模型名"
+    );
+
+    // 模型级非空 → 它胜出（全局只是兼容默认）
+    let mut b = a.clone();
+    b.thinking_level = "low".into();
+    assert_eq!(
+        thinking_plan_for(&db, &b).level,
+        Some(crate::thinking::Level::Low)
+    );
+
+    // 归一与宽容：同义写法落成标准名，认不出的词回落「不指定」
+    db.set_setting(THINKING_LEVEL_KEY, " High ").unwrap();
+    assert_eq!(default_thinking_level(&db), "high");
+    db.set_setting(THINKING_LEVEL_KEY, "ultra").unwrap();
+    assert!(thinking_plan_for(&db, &a).is_follow());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 引用计数：界面据此提示「删这个模型会影响哪些用途」。
 #[test]
 fn 引用计数覆盖各用途() {

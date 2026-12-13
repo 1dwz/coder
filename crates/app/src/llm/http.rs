@@ -665,6 +665,14 @@ pub(crate) fn forget_thinking_rejection(model: &str) {
     }
 }
 
+/// 清空整份降级记忆。**全局默认思考等级被改动**时调用：那次改动影响的是所有
+/// 机制上未单独指定等级的模型，而降级记忆是按模型名记的——只清被改的那一个无从谈起。
+pub(crate) fn clear_thinking_rejections() {
+    if let Ok(mut guard) = THINKING_REJECTED.lock() {
+        guard.clear();
+    }
+}
+
 /// 正在被降级的模型名清单，供 `GET /api/settings` 如实展示。
 ///
 /// 「失效必须可见」：降级是静默的（任务照常成功），不展示出来用户就永远不知道

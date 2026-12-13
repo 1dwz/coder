@@ -40,6 +40,15 @@ pub(in crate::routes) struct SettingsDto {
     /// 模型名 → 引用它的用途描述（界面用来提示「删这个会影响谁」）。
     #[serde(default)]
     pub(in crate::routes) model_references: std::collections::BTreeMap<String, Vec<String>>,
+    /// 全局默认思考等级（`settings::THINKING_LEVEL_KEY`；空串 = 未指定 = 不发送任何思考参数）。
+    ///
+    /// 与模型条目里那个同名 `thinking_level` 的区别只在**层级**：模型级非空时它胜出，
+    /// 否则用这一条。生效链的唯一实现在 `settings::thinking_plan_for`。
+    ///
+    /// 为什么必须有全局一级：模型库往往是「发现本机网关」一次导入四十几条，逐条都是空串，
+    /// 于是请求体里一个思考字段都不发——用户看到的是「思考等级写了却完全不起作用」。
+    #[serde(default)]
+    pub(in crate::routes) thinking_level: String,
     /// 思考等级的**可选项与预算映射**（前端不再硬编码这张表，改数值只需改一处）。
     #[serde(default)]
     pub(in crate::routes) thinking: ThinkingOptions,
@@ -318,6 +327,7 @@ pub(in crate::routes) async fn get_settings(State(state): State<SharedState>) ->
         model_references,
         model_sync_interval_secs: crate::settings::discovery::sync_interval_secs(&state.db),
         model_sync_ignored,
+        thinking_level: crate::settings::default_thinking_level(&state.db),
         thinking: ThinkingOptions::current(),
         lan_enabled,
         lan_urls,
@@ -558,6 +568,13 @@ pub(in crate::routes) struct SettingsPut {
     /// 不传时退回差集推断（兼容旧前端与直连 API）。
     #[serde(default)]
     pub(in crate::routes) model_sync_removed: Option<Vec<crate::settings::discovery::ModelRef>>,
+    /// 全局默认思考等级（空串 = 未指定 = 不发送任何思考参数）。
+    ///
+    /// 归一为 `crate::thinking::Level` 的标准写法；认不出的词当作空串（宽容，
+    /// 与模型级 `thinking_level` 同一条归一规则）。写它会**清空整份思考降级记忆**：
+    /// 用户改了默认就该重新给一次机会，而降级记忆按模型名记——只清一个是无从谈起。
+    #[serde(default)]
+    pub(in crate::routes) thinking_level: Option<String>,
     /// 局域网监听开关（保存后立即生效，无需重启）
     #[serde(default)]
     pub(in crate::routes) lan_enabled: Option<bool>,
@@ -589,6 +606,19 @@ pub(in crate::routes) async fn put_settings(
     };
     let result = (|| -> anyhow::Result<()> {
         put("skills_dir", &req.skills_dir)?;
+        if let Some(level) = &req.thinking_level {
+            // 归一在写入侧做：库里只存标准写法，读取侧（`default_thinking_level`）才不用
+            // 把「High」「 high 」这类同义写法再容错一遍。
+            let norm = crate::thinking::Level::parse(level)
+                .map(|l| l.as_str().to_string())
+                .unwrap_or_default();
+            state
+                .db
+                .set_setting(crate::settings::THINKING_LEVEL_KEY, &norm)?;
+            // 降级记忆是按模型名记的，而这一改动影响的是「所有未单独指定等级的模型」，
+            // 因此整份清空（与单模型保存时只清那一个的分工）。
+            crate::llm::clear_thinking_rejections();
+        }
         if let Some(lan) = req.lan_enabled {
             // 局域网监听开关：写 settings；常驻的 `spawn_lan_supervisor` 会在 ≤2s 内读到并
             // 就地切换监听地址（无需重启）。

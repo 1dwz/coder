@@ -263,7 +263,9 @@ fn llm_config_for(state: &SharedState, session_id: &str) -> anyhow::Result<LlmCo
     let cfg = crate::settings::active_model_for_session(&state.db, Some(session_id))
         .ok_or_else(|| anyhow::anyhow!("未配置可用的模型，无法生成摘要"))?;
     // 思考计划要在字段被 move 进 LlmConfig **之前**算（与 `agent::load_llm_config` 同一顺序）。
-    let thinking = cfg.thinking_plan();
+    // 与主对话同一入口（`thinking_plan_for`）：否则手动压缩会在「主对话带思考等级、
+    // 摘要不带」上分叉，命中同一条上游缓存前缀时反而多一种请求形状。
+    let thinking = crate::settings::thinking_plan_for(&state.db, &cfg);
     Ok(LlmConfig {
         base_url: cfg.base_url,
         api_key: cfg.api_key,

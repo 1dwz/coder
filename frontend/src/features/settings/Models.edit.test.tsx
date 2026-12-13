@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { LlmModel, Settings } from '@/api/types'
 import { ModelsSection } from '@/features/settings/sections/Models'
+import { modelCaps } from '@/features/settings/settingsModel'
 import { useNotice } from '@/state/notify'
 
 /**
@@ -227,6 +228,27 @@ describe('端点行 · 列表形态', () => {
     expect(caps.some((c) => c.includes('auto'))).toBe(false)
   })
 
+  /**
+   * 模型自己未设等级时，行内必须显示**实际会发什么**（全局默认）。
+   *
+   * 反向对照：把 `modelCaps(m, settings.thinking_level)` 改回 `modelCaps(m)` → 本条红。
+   */
+  it('模型未设等级时行内标出「跟随默认」的实际等级', () => {
+    const { container } = renderSection({
+      ...SETTINGS,
+      llm_models: [{ ...MODEL, thinking_level: '' }],
+      thinking_level: 'high',
+    } as unknown as Settings)
+    const caps = Array.from(container.querySelectorAll('.f-set__model-caps .u-badge')).map((b) =>
+      (b.textContent ?? '').trim(),
+    )
+    expect(caps).toContain('思考 跟随默认 high')
+    // 模型自己指定了等级时不能出现「跟随默认」——那一行说的是本模型的值
+    expect(
+      modelCaps({ ...MODEL, thinking_level: 'max' }, 'high').some((c) => c.label.includes('跟随默认')),
+    ).toBe(false)
+  })
+
   it('Base URL 为空时排在最前并给出后果（is_usable() 判它不可用）', () => {
     const broken: LlmModel = { ...MODEL, name: 'Broken', base_url: '' }
     const { container } = renderSection({ ...SETTINGS, llm_models: [broken] })
@@ -446,6 +468,44 @@ describe('思考能力勾选组 · 与后端同源', () => {
     const levels = box.getAllByRole('checkbox').map((c) => c.getAttribute('aria-label'))
     // 顺序与 `thinking.levels` 逐字相同（那是后端的权威顺序，从低到高）
     expect(levels).toEqual(SETTINGS.thinking.levels.map((l) => `支持思考等级 ${l}`))
+  })
+})
+
+describe('全局默认思考等级', () => {
+  /**
+   * 守的失败形态：用户把这一项当成「我已经设好思考了」，而请求体里一个字段都没有。
+   *
+   * 两件事必须同时成立才会真的生效：① 选项来自后端 `thinking.levels`（前端不能自己硬编码
+   * 一张表，后端加了等级界面就漏）；② 改动写进**顶层** `thinking_level`（写进 `llm_models`
+   * 或写成别的键，后端 `deny_unknown_fields` 会 422，而界面只报一句保存失败）。
+   *
+   * 反向对照：把 `save({ thinking_level: v })` 改成别的键名 → 本条红。
+   */
+  it('下拉选项来自后端等级清单，改动写进顶层 thinking_level', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT' && String(input).includes('/api/settings')) {
+        return new Response(null, { status: 204 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderSection({ ...SETTINGS, thinking_level: '' } as unknown as Settings)
+
+    const select = (await screen.findByLabelText('默认思考等级')) as HTMLSelectElement
+    // 空值那项是「不指定」，其余顺序与后端 `thinking.levels` 逐字相同（从低到高）
+    expect([...select.options].map((o) => o.value)).toEqual(['', ...SETTINGS.thinking.levels])
+
+    fireEvent.change(select, { target: { value: 'high' } })
+    await waitFor(() => {
+      const puts = fetchMock.mock.calls.filter(
+        ([u, i]) => String(u).includes('/api/settings') && (i as RequestInit)?.method === 'PUT',
+      )
+      expect(puts).toHaveLength(1)
+      expect(JSON.parse(String(((puts[0]![1] as RequestInit).body)))).toEqual({
+        thinking_level: 'high',
+      })
+    })
+    vi.unstubAllGlobals()
   })
 })
 

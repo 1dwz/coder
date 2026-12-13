@@ -173,8 +173,10 @@ t('①′ 设置页里出现的每个可写字段名都真的在 SettingsPatch �
     for (const m of src.matchAll(/patch\.(\w+)\s*=/g)) used.add(m[1])
   }
   // 只保留「看起来像设置键」的那些（其余是普通对象字面量，比如 `{ min: …, max: … }`）
+  // `thinking_level` 单独列出而不是靠 `llm_\w+`：它是全局默认思考等级（键名与模型条目内
+  // 的同名字段一致，不带 `llm_` 前缀），漏进这里就等于这项写错字段名也不报。
   const candidates = [...used].filter((k) =>
-    /^(ask_timeout_secs|skills_dir|llm_\w+|lan_\w+)$/.test(k),
+    /^(ask_timeout_secs|skills_dir|llm_\w+|lan_\w+|thinking_level)$/.test(k),
   )
   assert.ok(candidates.length >= 4, `只识别到 ${candidates.length} 个设置键（基线 4）——判据已失联`)
   const bad = candidates.filter((k) => !front.has(k))

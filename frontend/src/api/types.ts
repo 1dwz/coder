@@ -755,6 +755,13 @@ export type Settings = {
    * 「已忽略 N 个」并提供「全部恢复」。清单的增删不由前端上报（见 `model_sync_removed`）。
    */
   model_sync_ignored: ModelRef[]
+  /**
+   * 全局默认思考等级（`settings::THINKING_LEVEL_KEY`；空串 = 未指定 = 不发送任何思考参数）。
+   *
+   * 与模型条目里同名的 `thinking_level` 的区别只在**层级**：模型级非空时它胜出，
+   * 否则用这一条。生效链唯一实现是后端 `settings::thinking_plan_for`。
+   */
+  thinking_level?: string
   thinking: {
     levels: string[]
     formats: string[]
@@ -800,6 +807,7 @@ export type SettingsPatch = Partial<
     | 'llm_active'
     | 'llm_title_model'
     | 'llm_polish_model'
+    | 'thinking_level'
     | 'lan_enabled'
     | 'ask_timeout_secs'
     | 'goal_enabled'

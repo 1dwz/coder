@@ -2366,6 +2366,7 @@ async fn 设置视图带出各用途的生效模型与来源() {
 async fn 改模型不得静默重置默认模型() {
     let (state, dir) = crate::test_support::state("settings-llm-active-keep");
     let put_models = |models: Vec<crate::settings::ModelCfg>, active: Option<&str>| SettingsPut {
+        thinking_level: None,
         skills_dir: None,
         llm_models: Some(models),
         llm_active: active.map(str::to_string),
@@ -2466,6 +2467,7 @@ async fn 改模型不得静默重置默认模型() {
 async fn 清空模型库不得把全部条目记成已忽略() {
     let (state, dir) = crate::test_support::state("settings-clear-models");
     let put_models = |models: Vec<crate::settings::ModelCfg>, active: Option<&str>| SettingsPut {
+        thinking_level: None,
         skills_dir: None,
         llm_models: Some(models),
         llm_active: active.map(str::to_string),
@@ -2528,6 +2530,7 @@ async fn 清空模型库不得把全部条目记成已忽略() {
     let res = put_settings(
         State(state.clone()),
         axum::Json(SettingsPut {
+            thinking_level: None,
             skills_dir: None,
             llm_models: None,
             llm_active: None,
@@ -2599,6 +2602,7 @@ async fn 清空模型库不得把全部条目记成已忽略() {
 async fn 提问超时可写可读且两侧钳制同口径() {
     let (state, dir) = crate::test_support::state("settings-ask-timeout");
     let put = |n: Option<u64>| SettingsPut {
+        thinking_level: None,
         skills_dir: None,
         llm_models: None,
         llm_active: None,
@@ -2674,6 +2678,7 @@ async fn 提问超时可写可读且两侧钳制同口径() {
 async fn 标题模型可写可读且不影响默认模型() {
     let (state, dir) = crate::test_support::state("settings-title-model");
     let put = |title: Option<&str>, models: Option<Vec<crate::settings::ModelCfg>>| SettingsPut {
+        thinking_level: None,
         skills_dir: None,
         llm_models: models,
         llm_active: None,
@@ -3597,6 +3602,7 @@ fn 设置写入的每个字段都被处理() {
 async fn 默认轮次预算只接受可选项() {
     let (state, dir) = crate::test_support::state("settings-goal-max-turns");
     let put = |n: Option<i64>| SettingsPut {
+        thinking_level: None,
         skills_dir: None,
         llm_models: None,
         llm_active: None,

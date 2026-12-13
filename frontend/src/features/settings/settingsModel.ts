@@ -579,7 +579,7 @@ type ModelCap = {
  * 2. **0 = 未设置**（后端 `ModelCfg` 的约定），不出标记而不是显示「0k 上下文」。
  * 3. **缺 Base URL 排最前**：那是唯一会让这个模型彻底不可用的项（`is_usable()` 判它）。
  */
-export function modelCaps(m: LlmModel): ModelCap[] {
+export function modelCaps(m: LlmModel, defaultLevel = ''): ModelCap[] {
   const out: ModelCap[] = []
   if (!String(m.base_url ?? '').trim()) {
     out.push({
@@ -600,8 +600,19 @@ export function modelCaps(m: LlmModel): ModelCap[] {
   if (m.vision) {
     out.push({ key: 'vision', label: '视觉', tone: 'ok', title: '这个模型能看图（图片以 image_url 形式发过去）' })
   }
-  if (m.thinking_level) {
-    out.push({ key: 'think', label: `思考 ${m.thinking_level}`, tone: 'dim', title: '思考等级（实际发送哪个字段取决于上游）' })
+  const own = String(m.thinking_level ?? '').trim()
+  if (own) {
+    out.push({ key: 'think', label: `思考 ${own}`, tone: 'dim', title: '思考等级（实际发送哪个字段取决于上游）' })
+  } else if (String(defaultLevel ?? '').trim()) {
+    // 模型自己没指定等级、但全局默认有值时，**必须把实际会发什么显示出来**：
+    // 否则「模型行写着没设思考」与「请求里其实带着全局默认的等级」两者在界面上
+    // 长得一模一样，而它们的行为完全不同。
+    out.push({
+      key: 'think',
+      label: `思考 跟随默认 ${String(defaultLevel).trim()}`,
+      tone: 'dim',
+      title: '这条没有单独指定等级，跟随全局默认思考等级（设置 → 模型 → 思考默认值）',
+    })
   }
   const fmt = String(m.thinking_format ?? '').trim()
   if (fmt && fmt !== 'auto') out.push({ key: 'fmt', label: `格式 ${fmt}`, tone: 'dim' })

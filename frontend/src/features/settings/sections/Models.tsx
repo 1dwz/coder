@@ -4,7 +4,7 @@ import type { LlmModel, ModelPurpose, ModelRef, Settings, SettingsPatch } from '
 import { useSettingsActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
 import { Badge, Button } from '@/ui'
-import { LoadError, Loading, Section, errText } from '@/features/settings/ui'
+import { Grid, LoadError, Loading, Section, SelectField, errText } from '@/features/settings/ui'
 import { DiscoverModelsButton } from '@/features/settings/sections/DiscoverModelsButton'
 import { ModelSyncPanel } from '@/features/settings/sections/ModelSyncPanel'
 import { EndpointDialog } from '@/features/settings/sections/EndpointDialog'
@@ -27,6 +27,73 @@ import {
   upsertModel,
   settingsTabInfo,
 } from '@/features/settings/settingsModel'
+
+/**
+ * 全局默认思考等级：一条设置，对所有「未单独指定等级」的模型生效。
+ *
+ * ## 为何必须有这一块（一个真实的静默失效）
+ *
+ * 思考等级原本只能进模型行的手改：`ModelCfg.thinking_level` 缺省是空串 = **不发送任何
+ * 思考参数**。而模型库通常是一整批导入的（「发现本机网关」一次 40+ 条），于是：
+ * 后端那套 7 档等级 / 9 种发送格式 / 能力收敛一个字也没用上，请求体里一个思考字段都没有，
+ * 而界面上看不出任何异常——用户只会觉得「思考设了却完全不起作用」。
+ *
+ * 设一次这一项，所有没有单独指定等级的模型立刻跟随，不必点开 40 次。
+ *
+ * ## 为什么只能改全局与「哪个模型带什么格式」分开
+ *
+ * 这一项只决定**等级**（想多用力）；它不碰模型的 `thinking_map` / `thinking_format` /
+ * `effort_mode`——那三项是「这个上游怎么认字段」的适配事实，逐模型不同。把全局值盖过去
+ * 会把另一家网关的配置带进请求，发出去的字段被上游静默忽略（比不发更难排查）。
+ */
+function ThinkingLevelSection({ settings }: { settings: Settings }) {
+  const actions = useSettingsActions()
+  const notifyInfo = useNotice((s) => s.notifyInfo)
+  const notifyError = useNotice((s) => s.notifyError)
+  const value = String(settings.thinking_level ?? '')
+  const levels = settings.thinking.levels
+  /** 跟随全局默认的模型数（模型行内等级为空即跟随）。 */
+  const following = settings.llm_models.filter(
+    (m) => !String(m.thinking_level ?? '').trim(),
+  ).length
+
+  const save = async (v: string) => {
+    try {
+      await actions.save({ thinking_level: v })
+      notifyInfo(
+        v ? `默认思考等级已设为 ${v}` : '默认思考等级已清除：不再发送任何思考参数',
+      )
+    } catch (e) {
+      // 不改本地读数（服务端没写成，界面就不能说已生效）。
+      notifyError(e, '默认思考等级保存失败')
+    }
+  }
+
+  return (
+    <Section
+      ico={settingsTabInfo('models').ico}
+      // 标题不能取「思考等级」：`Section` 的 `aria-label` 就是标题，而模型弹窗里那个
+      // 等级下拉的 label 文本正是「思考等级」——两者的 `getByLabelText` 会撞车
+      // （实测：7 条既有用例报 “Found multiple elements”）。
+      title="思考默认值"
+      desc="对没有单独指定等级的模型生效；模型行里的等级非空时覆盖这一条。"
+    >
+      <Grid cols={1}>
+        <SelectField
+          id="set-thinking-level"
+          label="默认思考等级"
+          value={value}
+          options={[
+            { value: '', label: '不指定（请求体里不发任何思考字段）' },
+            ...levels.map((l) => ({ value: l, label: l })),
+          ]}
+          onChange={(v) => void save(v)}
+          hint={`当前 ${following} 个模型跟随这一条。「不指定」= 完全跟随上游默认（推理模型通常默认就思考）；选具体等级后才会真正写字段，具体写哪个字段由每个模型自己的格式（auto 时按地址与模型名探测）与能力声明决定。`}
+        />
+      </Grid>
+    </Section>
+  )
+}
 
 /**
  * 「模型」分区：模型库（按端点分组、标出来源）+ 用途绑定 + 失效引用。
@@ -72,6 +139,7 @@ export function ModelsSection({
 
   return (
     <>
+      <ThinkingLevelSection settings={settings} />
       <PurposeSection settings={settings} />
       <ModelLibrarySection settings={settings} onSaved={notify} busy={busy} onBusy={setBusy} />
       {/*
@@ -524,7 +592,7 @@ function ModelLibrarySection({
               const index = settings.llm_models.indexOf(m)
               const refs = refsOf(settings, m.name)
               const isDefault = m.name === settings.llm_active
-              const caps = modelCaps(m)
+              const caps = modelCaps(m, settings.thinking_level)
               const sharedId = dupIds.has(String(m.model ?? '').trim())
               const degraded = isThinkingDegraded(m, settings.thinking.degraded)
               // 纯自动发现组由组头统一说明；只有混合组才需要逐行标出哪条是自动的，

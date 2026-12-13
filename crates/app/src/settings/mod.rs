@@ -360,6 +360,56 @@ pub fn active_model_for_session(db: &Db, session_id: Option<&str>) -> Option<Mod
     resolve_model(db, Purpose::Chat { session_id }).model
 }
 
+/// 全局默认思考等级的设置键。
+///
+/// 与模型内部的 `ModelCfg.thinking_level` **同名不同层**：那个是「这个模型怎么想」，
+/// 这个是「没单独特指过的模型默认怎么想」。键名故意一致（同一个语义概念），层级由
+/// 读取路径区分——[`default_thinking_level`] 只读库，模型级只读 `ModelCfg`。
+///
+/// 为什么需要它：等级原本只能逐模型手填，而「发现本机网关」一次导入 40+ 条，每条都
+/// 是空串 → 一个思考字段都不发。用户设一次全局默认，就能让所有未单独指定的模型
+/// 立刻真正带上思考等级，不必逐行点开 40 次。
+pub const THINKING_LEVEL_KEY: &str = "thinking_level";
+
+/// 全局默认思考等级（空串 = 未指定 = 不发送任何思考参数）。
+///
+/// 归一到 [`crate::thinking::Level`] 的标准写法；认不出的词回落空串（宽容，
+/// 与 `ModelCfg::normalize` 同一口径：写错一个词不该让整份设置不可用）。
+pub fn default_thinking_level(db: &Db) -> String {
+    crate::thinking::Level::parse(&get(db, THINKING_LEVEL_KEY))
+        .map(|l| l.as_str().to_string())
+        .unwrap_or_default()
+}
+
+/// 某个模型**真正生效**的思考发送计划（层级：模型级 → 全局默认 → 不发送）。
+///
+/// **唯一入口**：主对话（`agent::load_llm_config`）与手动压缩
+/// （`agent::manual_compaction::llm_config_for`）都必须调它，不要自己拼
+/// `cfg.thinking_plan()`——那样全局默认对那条路径静默失效，而界面上「思考等级」
+/// 看起来是设过的。
+///
+/// 为什么全局默认只替换**等级**、`thinking_map` / `thinking_format` / `effort_mode`
+/// 仍取模型自己的：等级是「这一轮想多用力」，是用户对当前任务的偏好，可以全局一个值；
+/// 后三个是「这个上游怎么认字段」的适配事实，逐模型不同，全局覆盖会把另一家网关的
+/// 配置带过去——发出去的字段被上游静默忽略，比不发更难排查。
+pub fn thinking_plan_for(db: &Db, cfg: &ModelCfg) -> crate::thinking::Plan {
+    if !cfg.thinking_level.trim().is_empty() {
+        return cfg.thinking_plan();
+    }
+    let level = default_thinking_level(db);
+    if level.is_empty() {
+        return crate::thinking::Plan::follow();
+    }
+    crate::thinking::plan(
+        &level,
+        &cfg.thinking_map,
+        &cfg.thinking_format,
+        &cfg.effort_mode,
+        &cfg.base_url,
+        &cfg.model,
+    )
+}
+
 /// 标题生成用途绑定的设置键。
 ///
 /// 与 `llm_active`（默认模型）**并列**而不是复用它：标题生成是辅助调用，

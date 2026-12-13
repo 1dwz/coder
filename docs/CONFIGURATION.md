@@ -98,6 +98,13 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 的 `clampThinkingLevel` / `getSupportedThinkingLevels`，`packages/ai/src/api/openai-completions.ts`
 的 `thinkingFormat` 分支）。`ModelCfg` 四个字段（都带 `#[serde(default)]`，老库读回即默认值）：
 
+**两级生效**：模型条目里的 `thinking_level` 非空时它胜出，否则用**全局默认**（`PUT /api/settings`
+的顶层 `thinking_level`，设置页「模型 → 思考默认值」）；两级都空 = 不发送任何思考参数。
+全局默认只替换**等级**，`thinking_map` / `thinking_format` / `effort_mode` 永远逐模型取 ——
+那三项是「这个上游怎么认字段」的适配事实，全局覆盖会把另一家网关的配置带过去
+（发出去的字段被上游静默忽略）。生效链唯一实现 `settings::thinking_plan_for`，
+主对话与手动压缩共用；标题生成与指令优化**不走**它（它们显式要求 `off`）。
+
 | 字段 | 取值 | 行为 |
 | --- | --- | --- |
 | `thinking_level` | `""`（默认，不指定）/ `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 空串→**不发任何思考参数**（跟随上游默认）；否则按能力收敛后按格式发送 |
