@@ -1787,3 +1787,56 @@ async fn 全局默认思考等级进入主对话请求配置() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 角色能力组必须真的作用在**下发集合**上，而不只是接口字段。
+///
+/// 守的失败模式：`roles.rs` 解析出了 `groups`、设置页也显示了，但 `build_tool_defs`
+/// 没接这条判据——模型照样拿到 `write_file`，审查员角色「只读」的承诺是假的。
+///
+/// 反向对照：删掉 `build_tool_defs` 里的 `apply_role_policy` 调用 → 第一条断言红。
+#[tokio::test]
+async fn 角色能力组进入工具下发集合() {
+    let ws = crate::test_support::fresh_temp_dir("agent-role-groups");
+    let cwd = ws.to_string_lossy().to_string();
+    let (state, data) = test_state("agent-role-groups-data");
+    let sid = state.db.create_session(&cwd).unwrap().id;
+
+    crate::session_roles::set(&state.db, &sid, Some("reviewer")).unwrap();
+    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(
+        !names.contains(&"write_file"),
+        "审查员不得拿到写文件工具: {names:?}"
+    );
+    assert!(
+        !names.contains(&"edit_file"),
+        "审查员不得拿到改文件工具: {names:?}"
+    );
+    assert!(
+        names.contains(&"read_file"),
+        "审查员必须能读文件: {names:?}"
+    );
+    assert!(
+        names.contains(&"run_command"),
+        "审查员要能跑 git diff / rg: {names:?}"
+    );
+    assert!(
+        names.contains(&"finish_task"),
+        "宿主内在工具不得被角色能力组裁掉: {names:?}"
+    );
+
+    crate::session_roles::set(&state.db, &sid, Some("coder")).unwrap();
+    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(
+        names.contains(&"write_file"),
+        "通用执行者必须能写文件: {names:?}"
+    );
+    assert!(
+        names.contains(&"edit_file"),
+        "通用执行者必须能改文件: {names:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&data);
+}

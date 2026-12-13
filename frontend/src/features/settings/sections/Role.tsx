@@ -94,9 +94,10 @@ export function RoleSection() {
       }
     >
       <p className="f-set__hint">
-        角色放在 <code>{data?.root ?? '（数据目录）/Agents'}</code>，一个 <code>.md</code> 一个角色，
-        文件名即 id。顶部 frontmatter 的 <code>name</code> 与 <code>description</code> 只影响这里的
-        展示，正文整份替换身份。
+        角色放在 <code>{data?.root ?? '（数据目录）/Agents'}</code>：一个 <code>.md</code> 一个角色，
+        文件名即 id；<code>.yaml</code> / <code>.yml</code> 直接吃 Zoo-Code 的{' '}
+        <code>customModes</code> 导出格式。顶部 frontmatter 的 <code>name</code> /{' '}
+        <code>description</code> 只影响展示，<code>groups</code> 决定工作区能力，正文整份替换身份。
       </p>
       <p className="f-set__hint">
         角色是<strong>会话级</strong>的：发出第一条消息后锁定。想让已有对话换角色，请新建会话。
@@ -121,6 +122,11 @@ export function RoleSection() {
               <code>{a.id}</code>
               {a.builtin ? <Badge tone="dim">内置</Badge> : <Badge tone="ok">外部</Badge>}
               {a.default ? <Badge tone="dim">默认</Badge> : null}
+              {(a.groups ?? []).map((g) => (
+                <Badge key={g} tone="dim">
+                  {g}
+                </Badge>
+              ))}
               <Button size="sm" tone="ghost" onClick={() => void openPeek(a.id)}>
                 {peek === a.id ? '收起正文' : '看正文'}
               </Button>
@@ -130,7 +136,9 @@ export function RoleSection() {
               它是这一行的**内容**（「这个角色是什么人」），不是脚注；
               而来源路径才是脚注，继续用 `f-set__dim`。
             */}
-            <p className="f-set__role-desc">{a.description || '（没有说明）'}</p>
+            <p className="f-set__role-desc" title={a.when_to_use || a.description}>
+              {a.description || '（没有说明）'}
+            </p>
             {a.source ? (
               <p className="f-set__dim f-set__role-src">
                 来源：<code>{a.source}</code>

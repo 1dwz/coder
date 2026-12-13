@@ -97,7 +97,7 @@ fn 选择校验只收真实存在的角色() {
             "要说清怎么才能用它: {err}"
         );
         assert!(
-            exists("reviewer"),
+            find("reviewer").is_some(),
             "但派发校验（exists）必须认它——两套校验分开正是为了让专业角色能派不能选"
         );
         write_role(&root(), "x.md", "正文\n");
@@ -206,8 +206,8 @@ fn 用户角色靠frontmatter声明不可派发() {
             "用户角色恒为入口角色，投放判据不改变这一点"
         );
         assert!(
-            exists("writer"),
-            "exists() 仍须认它——它只是不能当队友，不是不存在"
+            find("writer").is_some(),
+            "find() 仍须认它——它只是不能当队友，不是不存在"
         );
     });
 }
@@ -225,13 +225,18 @@ fn 内置角色元数据完整且入口划分正确() {
         assert_eq!(
             ids,
             vec![
+                "ahk",
                 "architect",
                 "coder",
+                "debug",
+                "full-auto",
                 "orchestrator",
+                "python",
                 "researcher",
-                "reviewer"
+                "reviewer",
+                "system-prompt-for-engineers"
             ],
-            "内置 id 是契约；默认角色本次整体改为 coder，不保留 worker 兼容"
+            "内置 id 是契约；新增角色只能追加，不能改名（settings 里存的就是这些 id）"
         );
         for r in &builtin {
             assert!(!r.name.trim().is_empty(), "{} 缺 name", r.id);
@@ -240,10 +245,20 @@ fn 内置角色元数据完整且入口划分正确() {
                 "{} 缺 description（会进 capabilities 清单）",
                 r.id
             );
+            assert!(
+                !r.when_to_use.trim().is_empty(),
+                "{} 缺 when_to_use（模式选型与 /api/agents 都要它）",
+                r.id
+            );
             assert!(!r.body.trim().is_empty(), "{} 正文为空", r.id);
+            assert!(
+                !r.groups.is_empty(),
+                "{} 缺 groups（空 = 不限制，等于悄悄绕过角色契约）",
+                r.id
+            );
         }
-        // 入口只有两个：通用执行者与编排者。专业角色靠派发进入——出现在新建会话下拉里
-        // 只会让用户选一个「只能审查 / 只能研究」的身份去写代码。
+        // 入口 = 用户能在「新建会话 / 默认角色」里选到的模式。审查 / 研究是派发职责，
+        // 出现在下拉里只会让用户选一个读不了代码的身份去写代码。
         let entry: Vec<&str> = builtin
             .iter()
             .filter(|r| r.entry)
@@ -251,20 +266,25 @@ fn 内置角色元数据完整且入口划分正确() {
             .collect();
         assert_eq!(
             entry,
-            vec!["coder", "orchestrator"],
+            vec![
+                "ahk",
+                "architect",
+                "coder",
+                "debug",
+                "full-auto",
+                "orchestrator",
+                "python",
+                "system-prompt-for-engineers"
+            ],
             "入口角色集合变了就要同步前端文案"
         );
         assert_eq!(
             entry_roles().iter().filter(|r| r.builtin).count(),
-            2,
+            entry.len(),
             "entry_roles() 必须与上面的入口集合一致"
         );
-        // 投放判据（与「能不能被选为会话身份」是两件事）：通用执行者与三个专业角色可派成队友，
-        // `orchestrator` **不可** ——队友会话不下发队友工具，它「不亲自写代码、全靠派活」的
-        // 正文没有出口，派它等于派一个只会写计划的角色。能选不能派，所以上面两边的集合不相等。
-        //
-        // 反向对照：删掉 `orchestrator.md` 的 `dispatchable: false`（或把 `dispatchable_of`
-        // 改成恒 `true`）→ 第一条断言里会多出 `orchestrator`，本用例红。
+        // 投放判据：`orchestrator` 能选不能派——队友会话不下发队友工具，它「不亲自写代码、
+        // 全靠派活」的正文没有出口。判据只读 `orchestrator.md` 的 `dispatchable: false`。
         let dispatchable_ids: Vec<&str> = builtin
             .iter()
             .filter(|r| r.dispatchable)
@@ -272,7 +292,17 @@ fn 内置角色元数据完整且入口划分正确() {
             .collect();
         assert_eq!(
             dispatchable_ids,
-            vec!["architect", "coder", "researcher", "reviewer"],
+            vec![
+                "ahk",
+                "architect",
+                "coder",
+                "debug",
+                "full-auto",
+                "python",
+                "researcher",
+                "reviewer",
+                "system-prompt-for-engineers"
+            ],
             "内置池的投放判据变了：`dispatchable: false` 是 orchestrator.md 里的元数据，不是 Rust 字面量"
         );
         let listed = dispatchable();
@@ -285,7 +315,111 @@ fn 内置角色元数据完整且入口划分正确() {
             dispatchable_ids,
             "dispatchable() 必须与上面的投放集合一致（它是清单与派发共用的唯一来源）"
         );
+        let of = |id: &str| builtin.iter().find(|r| r.id == id).unwrap();
+        // 能力组是角色契约的一部分，不是展示装饰：
+        // - 架构师可以写设计文档，所以有 edit；
+        // - 审查/研究不能改工作区，所以没有 edit（command 仍留给 git diff / rg 这类只读命令）。
+        assert!(of("architect").groups.contains(&ToolGroup::Edit));
+        assert!(!of("reviewer").groups.contains(&ToolGroup::Edit));
+        assert!(!of("researcher").groups.contains(&ToolGroup::Edit));
+        assert!(of("reviewer").groups.contains(&ToolGroup::Read));
     });
+}
+
+/// Zoo-Code `customModes` YAML 是一等角色来源：一个文件可含多个模式，slug 即 id，
+/// `groups` / `whenToUse` 原样带进角色。
+///
+/// 反向对照：把 `roles_at` 的 yaml 分支删掉 → `find("yaml-mode")` 返回 None，本用例红。
+#[test]
+fn zoo_yaml模式可直接作为角色装载() {
+    with_data_dir(|_| {
+        let dir = root();
+        write_role(
+            &dir,
+            "team.yaml",
+            r#"customModes:
+  - slug: yaml-mode
+    name: YAML 模式
+    roleDefinition: >-
+      你是一个从 Zoo-Code 导入的角色。
+    whenToUse: >-
+      当任务需要验证 YAML 导入时使用。
+    customInstructions: |-
+      - 只做被要求的事。
+    groups:
+      - read
+      - command
+    source: project
+"#,
+        );
+        let r = find("yaml-mode").expect("YAML 模式必须被装载");
+        assert!(!r.builtin);
+        assert!(r.entry, "外部模式默认是入口角色");
+        assert_eq!(r.name, "YAML 模式");
+        assert!(r.body.contains("你是一个从 Zoo-Code 导入的角色。"));
+        assert!(r.body.contains("## 何时使用"));
+        assert!(r.body.contains("## 工作准则"));
+        assert_eq!(r.groups, vec![ToolGroup::Read, ToolGroup::Command]);
+        assert!(r.when_to_use.contains("验证 YAML 导入"));
+    });
+}
+
+/// Zoo-Code 的 slug 与本仓规范 id 不同时，解析层别名保证两边都能用。
+#[test]
+fn zoo_slug别名解析到规范id() {
+    with_data_dir(|_| {
+        assert_eq!(find("code").expect("code 必须可解析").id, DEFAULT_ID);
+        assert_eq!(selectable_id("code").unwrap(), DEFAULT_ID);
+        assert_eq!(
+            find("prompt-engineer").expect("短名必须可解析").id,
+            "system-prompt-for-engineers"
+        );
+        assert!(find("code").is_some());
+        // 清单里不能出现两份同一角色：别名只影响解析，不影响展示。
+        let ids: Vec<String> = list().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids.iter().filter(|id| id.as_str() == "code").count(), 0);
+    });
+}
+
+/// 角色能力组的判据：只裁工作区能力，宿主内在工具永远保留。
+#[test]
+fn 角色能力组只裁工作区能力() {
+    fn role(groups: Vec<ToolGroup>) -> Role {
+        Role {
+            id: "probe".into(),
+            name: "Probe".into(),
+            description: String::new(),
+            when_to_use: String::new(),
+            body: "body".into(),
+            groups,
+            builtin: false,
+            entry: true,
+            dispatchable: true,
+            source: None,
+        }
+    }
+    let read_only = ToolPolicy::for_role(&role(vec![ToolGroup::Read]));
+    assert!(read_only.allows("read_file"));
+    assert!(read_only.allows("use_skill"));
+    assert!(
+        read_only.allows("finish_task"),
+        "只读角色仍必须能结单，否则任务只能超时"
+    );
+    assert!(read_only.allows("todo_write"));
+    assert!(read_only.allows("ask_user_question"));
+    assert!(
+        read_only.allows("custom_dynamic_tool"),
+        "动态工具没有组语义，默认放行"
+    );
+    assert!(!read_only.allows("write_file"));
+    assert!(!read_only.allows("run_command"));
+    assert!(!read_only.allows("mcp__server__tool"));
+    let reason = read_only.check("write_file").expect("必须给出拒绝原因");
+    assert!(reason.contains("edit"), "拒绝原因要点名缺哪一组: {reason}");
+
+    let unrestricted = ToolPolicy::unrestricted();
+    assert!(unrestricted.allows("write_file"));
+    assert!(unrestricted.allows("run_command"));
 }
 
 /// 随二进制发给**每一个工作区**的内置正文：身份正文、基础规则、内置角色。

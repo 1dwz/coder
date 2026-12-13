@@ -989,7 +989,12 @@ export type AgentRow = {
   id: string
   name: string
   description?: string
+  /** 完整的 Zoo-Code `whenToUse`（列表只显示 description，悬停显示全文） */
+  when_to_use?: string
+  /** 能力组：read / edit / command / mcp；空数组 = 不限制 */
+  groups?: string[]
   selectable: boolean
+  dispatchable?: boolean
   builtin: boolean
   /** 是否是当前的全局默认（新会话从它起步） */
   default?: boolean
@@ -1012,6 +1017,8 @@ export type AgentBody = {
   id: string
   name: string
   description?: string
+  when_to_use?: string
+  groups?: string[]
   builtin: boolean
   source?: string | null
   body: string

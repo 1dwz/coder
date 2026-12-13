@@ -181,7 +181,8 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         Some(id) => id.to_string(),
         None => crate::roles::DEFAULT_ID.to_string(),
     };
-    match crate::roles::find(&role) {
+    // 先规范成**规范 id**：`code` → `coder` 这类别名不能带进绑定与回执。
+    let role = match crate::roles::find(&role) {
         None => {
             let ids: Vec<String> = crate::roles::list().into_iter().map(|r| r.id).collect();
             return json!({
@@ -212,8 +213,8 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
                 ),
             });
         }
-        Some(_) => {}
-    }
+        Some(r) => r.id,
+    };
     let Some(parent) = (match state.db.get_session(parent_session) {
         Ok(s) => s,
         Err(e) => {

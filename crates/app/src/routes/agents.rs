@@ -2,7 +2,7 @@
 //!
 //! - `GET  /api/agents?session_id=` → `{ root, selected, session_selected?, locked?, agents[] }`
 //! - `POST /api/agents/select`       → `{ selected }`
-//! - `GET  /api/agents/:id/body`     → `{ id, name, description, body, source }`
+//! - `GET  /api/agents/:id/body`     → `{ id, name, description, when_to_use, groups, body, source }`
 //!
 //! 带 `session_id` = 改这一条会话的绑定（会话已开口则 409）；不带 = 改新会话的默认值。
 //! 两者分开写入：旧实现两条路径都先写全局，于是「在 A 会话里换个角色」会悄悄换掉以后
@@ -26,11 +26,16 @@ fn row(role: &crate::roles::Role, selected: &str) -> serde_json::Value {
         "id": role.id,
         "name": role.name,
         "description": role.description,
+        // 完整的 Zoo-Code `whenToUse`：设置页只放一行，但前端/调试接口需要能拿到全文。
+        "when_to_use": role.when_to_use,
+        // 能力组（`read` / `edit` / `command` / `mcp`）；空数组 = 不限制（旧角色）。
+        "groups": role.groups.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
         // `selectable` = 「能在新建会话 / 默认角色里选」，与 `entry` 同一个事实（两字留给旧前端）。
-        // 专业角色（`architect` / `reviewer` / `researcher`）**不是入口**——它们靠派发进入，
-        // 出现在下拉里只会让用户选一个「只能审查」的身份去写代码。
+        // 审查 / 研究角色**不是入口**——它们靠派发进入，出现在下拉里只会让用户选一个
+        // 「只能看」的身份去写代码。
         "selectable": role.entry,
         "entry": role.entry,
+        "dispatchable": role.dispatchable,
         "builtin": role.builtin,
         "default": role.id == selected,
         "source": role.source.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -144,6 +149,8 @@ pub(in crate::routes) async fn agent_body(
         "id": role.id,
         "name": role.name,
         "description": role.description,
+        "when_to_use": role.when_to_use,
+        "groups": role.groups.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
         // 以前这里对非默认角色硬编码 `false`：内置 `reviewer` 的正文页于是会说
         // 「不是内置」——两个字段各写一份判断，漂移时界面自洽而事实错。
         "builtin": role.builtin,

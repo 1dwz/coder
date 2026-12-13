@@ -119,6 +119,8 @@ rules/builtin/base/*.md            基础规则（BaseSystemRules）：rules / d
                                    agents-md / subagents / tools 六份，进 system 的 base 段，**先于角色**
 prompt_builtin/Default.md          Coder 身份正文（人格 + 工程准则 + 角色锚定）——**只装人格与工作方式**，
                                    角色文件整份替换它
+prompt_builtin/roles/*.md          内置模式池（架构 / 调试 / Full-Auto / Python / AHK / 提示词 /
+                                   编排 / 审查 / 研究）：身份正文 + `when_to_use` + `groups`
 prompt_builtin/mechanism.md        规则 / 记忆的机制说明（{{ mechanism }}，进 rules 段末尾）
 DEFAULT_ROLE                       一段 Coder 开篇 + Default.md
 SYSTEM_TEMPLATE                    装配模板（六个标签：base / role / rules / memory / capabilities / env）
@@ -190,7 +192,7 @@ SYSTEM_TEMPLATE                    装配模板（六个标签：base / role / r
 | `prompt_builtin::tests::内置正文无红线` | 身份与六份基础规则都：非空 / 无反斜杠 / 无时间词（base 文件已进 `all()`） |
 | `prompt_builtin::tests::基础规则住base段而不随角色消失` | 纪律标题不得回到身份正文；且渲染出的 system 以 base 段开头并含纪律正文（常量非空 ≠ 下发） |
 | `prompt_builtin::tests::五大核心模块齐备` | 记忆 / 规则引擎 / AGENTS.md / 子代理 / 工具协议五节都在 `BASE_SYSTEM_RULES` 里 |
-| `agent::tests::carry::每个内置角色都继承基础规则` | 五个内置角色渲染出的 system 都含五节，且 base 在角色之前 |
+| `agent::tests::carry::每个内置角色都继承基础规则` | 全部内置角色渲染出的 system 都含五节，且 base 在角色之前 |
 
 **拒绝域的沿革**：2026-11-20 曾整段删除（操作者要求「彻底删除」），守它的
 `身份段的拒绝口径与拒绝域一致` 也一并移除；2026-11-29 随 Pi 正文移植，拒绝口径以
@@ -294,8 +296,15 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 内置 Default 是「人格 + Coder 工程准则」；基础规则独立住在 base 段（先于角色），
 所以换角色不会把它们一起换掉（见 §5）。
 
-**角色的边界**：角色只换 `role` 的正文，不派生执行模式、不带工具白名单、不创建成员会话。
-它是身份**唯一**的可配置载体，按会话生效与锁定。
+**角色的边界**：角色换 `role` 的正文，并可用 `groups` 声明**工作区能力组**
+（`read` / `edit` / `command` / `mcp`）；它仍不创建成员会话、不派生子系统。能力组只裁
+工作区工具，`finish_task` / `todo_write` / 提问 / 目标 / 队友这些宿主内在工具永不裁剪。
+角色是身份**唯一**的可配置载体，按会话生效与锁定。
+
+**Zoo-Code 模式兼容**：`<数据目录>/Agents/*.yaml` / `*.yml` 的 `customModes` 导出格式是一等
+来源（`roles/import.rs`）：`roleDefinition` → 身份正文，`whenToUse` → 「何时使用」，
+`customInstructions` → 「工作准则」，`groups` → 能力组。`code` / `prompt-engineer` 是解析层
+别名，清单里仍只出现规范 id。
 
 ### 7.3 不重建旧 `mode` / 多角色轴
 
@@ -305,9 +314,11 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 一个 `.md` 换 `role`，可切换、按会话锁定，与编排无关。界面上的「角色」只指这份身份，
 不再有「编排 / 团队」这一维。
 
-实现落点：`identity.rs`（按优先级读取身份正文与来源）、`roles.rs`（装载 `Agents/*.md`）、
-`session_roles.rs`（会话绑定与锁定）、`agent/system_assembly.rs`（变量取值与追加段）、
-`prompt_builtin::DEFAULT_ROLE`（内置 Default 正文）。
+实现落点：`identity.rs`（按优先级读取身份正文与来源）、`roles.rs`（装载 `Agents/*.md` /
+`*.yaml`、内置模式池与 `ToolPolicy`）、`session_roles.rs`（会话绑定与锁定）、
+`agent/system_assembly.rs`（变量取值与追加段）、`tool_assembly::apply_role_policy`
+（装配期裁剪）、`agent/tool_round.rs`（执行期再拒一次）、`prompt_builtin::DEFAULT_ROLE`
+（内置 Default 正文）。
 用户视角的语义见 `docs/CONFIGURATION.md` §2.9。
 
 ### 7.4 宿主规则层（`crates/common/build-in-rules/`，**已删除**）

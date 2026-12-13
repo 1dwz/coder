@@ -1042,32 +1042,44 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 追加文件**只作用于主 agent**；项目级要求仍可写进
 `AGENTS.md` 或 `.coder/rules/`（由 `rules` 变量注入）。
 
-**角色**（2026-11-29 恢复）：一个角色 = `<数据目录>/Agents/` 下的一份 `.md`，文件名即 id，
-正文整份替换 `role`。放进去下一次装配即生效，没有热重载也不需要重启。
+**角色 / 模式**（2026-12 升级为 Zoo-Code 模式语义）：一个角色 = `<数据目录>/Agents/` 下的
+一份 `.md`（文件名即 id），或一份 `.yaml` / `.yml`（Zoo-Code `customModes` 导出格式，一个文件
+可含多个模式，`slug` 即 id）。正文整份替换 `role`。放进去下一次装配即生效，没有热重载也不需要重启。
 
-**内置角色池**（2026-12，随二进制发布，不可编辑）：
+**内置模式池**（2026-12，随二进制发布，不可编辑）：
 
-| id | 名称 | 定位 | 能否在新建会话里选（`entry`） | 能否被派成队友（`dispatchable`） |
-| --- | --- | --- | --- | --- |
-| `coder` | Coder | 通用执行者（默认）：面向工程落地，最小修改、改完主动验证 | **是** | 是 |
-| `orchestrator` | 编排者 | 任务路由与调度：简单任务派 Coder，复杂任务按 Researcher→Architect→Coder→Reviewer 流转并汇总 | **是** | **否**（队友会话不下发队友工具，派它只能拿到一份没人执行的计划） |
-| `architect` | 架构师 | 先问清问题再出计划，不写代码 | 否 | 是 |
-| `reviewer` | 审查员 | 只读审查，交付「会在哪里坏」 | 否 | 是 |
-| `researcher` | 研究员 | 外部检索与取证，结论必须带证据 | 否 | 是 |
+| id | 名称 | 定位 | 能力组（`groups`） | 入口（`entry`） | 可派发（`dispatchable`） |
+| --- | --- | --- | --- | --- | --- |
+| `coder` | Coder | 通用执行者（默认）：最小修改、改完主动验证 | read / edit / command / mcp | **是** | 是 |
+| `orchestrator` | 编排者 | 任务路由与调度；不亲自承担大段编码 | read / edit / command / mcp | **是** | **否**（队友会话不下发队友工具） |
+| `architect` | 首席架构师 | 契约、权衡、NFR、里程碑与回滚 | read / edit / command / mcp | **是** | 是 |
+| `debug` | 调试专家 | 先复现、再二分、只做最小修复 | read / edit / command / mcp | **是** | 是 |
+| `full-auto` | Full-Auto 交付智能体 | 一句话进、完美结果出，自主重试与验收 | read / edit / command / mcp | **是** | 是 |
+| `python` | Python 工程师 | Python 专项：uv + 类型 + pytest | read / edit / command / mcp | **是** | 是 |
+| `ahk` | AHK v2 工程师 | AutoHotkey v2 专项，`ahk_diagnostics` 验证 | read / edit / command / mcp | **是** | 是 |
+| `system-prompt-for-engineers` | 系统提示词工程师 | 设计 / 评审 / 评测系统提示词与行为契约 | read / edit / command / mcp | **是** | 是 |
+| `reviewer` | 审查员 | 只读审查，交付「会在哪里坏」 | read / command / mcp（**无 edit**） | 否 | 是 |
+| `researcher` | 研究员 | 只读取证，结论必须带证据 | read / command / mcp（**无 edit**） | 否 | 是 |
 
-   - `coder` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；其余四个住
+   - `coder` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；其余九个住
      `crates/app/src/prompt_builtin/roles/`（一角色一份 `.md`，文件名即 id），
      **格式与用户角色文件完全一致**——想改就复制到 `<数据目录>/Agents/` 下改个 id。
-   - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点，
-     被外部文件占掉之后「选默认」或「派给 reviewer」会指向一份可随时删除的正文。
+   - **Zoo-Code 模式文件直接可读**：把导出的 `customModes` YAML 放进 `Agents/` 即可；
+     `roleDefinition` → 身份正文，`whenToUse` → 「何时使用」，`customInstructions` → 「工作准则」，
+     `groups` → 能力组。未知键忽略，坏文件逐份跳过并告警。
+   - **能力组只裁工作区能力**：`read`（读文件 / 技能 / 命令定义）、`edit`（写 / 改文件）、
+     `command`（执行命令与后台任务）、`mcp`（MCP / 插件 / `mcp_reconnect`）。
+     `finish_task` / `todo_write` / 提问 / 目标 / 队友这些宿主内在工具**永不裁剪**——只读角色
+     仍要能结单。判据在 `roles::ToolPolicy`，**装配期与执行期共用**：不下发 + 幻觉调用也拒绝。
+   - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点。
+   - **解析层别名**：Zoo-Code 的 `code` → `coder`，`prompt-engineer` → `system-prompt-for-engineers`。
+     别名只影响解析，清单里不会出现同一角色的两份。
    - **三套校验分开**：新建会话 / 全局默认只收**入口角色**（`roles::selectable_id`，
-     传入专业角色会返回 400 并说明它只能由 `request_teammate` 指定）；派发只收**可派发角色**
-     （`roles::dispatchable`，判据是角色文件 frontmatter 的 `dispatchable`，只有显式 `false` 生效）；
-     `roles::exists` 只管「这个 id 存不存在」。三条**互不蕴含**：`orchestrator` 能选不能派，
-     专业角色能派不能选。混成一套两边都错：要么专业角色出现在下拉里（用户会选一个
-     「只能审查」的身份去写代码），要么派发被拒（清单成空承诺），要么把不可派发的角色
-     列进清单叫模型白跑一轮。
-   - 用户放的 `.md` 都是入口角色（他写了它就是想能选到）。
+     传入非入口角色会返回 400 并说明它只能由 `request_teammate` 指定）；派发只收**可派发角色**
+     （`roles::dispatchable`，判据是 frontmatter 的 `dispatchable`，只有显式 `false` 生效）；
+     `roles::find` 回答「这个 id 存不存在」（含别名）。三条**互不蕴含**：`orchestrator` 能选不能派，
+     reviewer / researcher 能派不能选。
+   - 用户放的 `.md` / `.yaml` 都是入口角色（他写了它就是想能选到）。
 
    - `GET /api/agents?session_id=` 给清单（每行带 `entry` / `selectable`）、全局默认与
      本会话的 `session_selected` / `locked`；

@@ -27,16 +27,29 @@ pub fn effective(db: &Db, session_id: &str) -> String {
     match bound(db, session_id) {
         None => crate::roles::selected_id(db),
         Some(v) if v.trim().is_empty() => crate::roles::DEFAULT_ID.to_string(),
-        Some(v) => {
-            let v = v.trim();
-            if crate::roles::exists(v) {
-                v.to_string()
-            } else {
+        Some(v) => match crate::roles::find(&v) {
+            // 返回**规范 id**：绑定里可能是 Zoo-Code 的 slug 别名（`code` → `coder`），
+            // 也可能大小写不同；下游拿它去查正文/算能力组时必须看到同一个 id。
+            Some(role) => role.id,
+            None => {
                 tracing::warn!(session = %session_id, bound = %v, "会话绑定的角色已不存在，回落到全局默认");
                 crate::roles::selected_id(db)
             }
-        }
+        },
     }
+}
+
+/// 会话 / 全局默认的**实际生效角色**（`None` = 该 id 不存在，调用方按不限制处理）。
+///
+/// 为什么住这里而不是 `roles`：解析需要「会话绑定 → 全局默认」这条链，而
+/// `session_roles` 本来就依赖 `roles`；把函数放回 `roles` 会让两个模块成环
+/// （`archAcyclic` 实测会红）。`None` 分支只是「没有会话上下文」时读全局默认。
+pub fn effective_role(db: &Db, session: Option<&str>) -> Option<crate::roles::Role> {
+    let id = match session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => effective(db, id),
+        None => crate::roles::selected_id(db),
+    };
+    crate::roles::find(&id)
 }
 
 /// 该会话是否已锁定：库里已有 user 消息即锁定。

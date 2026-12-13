@@ -34,6 +34,28 @@ pub fn apply_pipeline(defs: &mut Vec<crate::contracts::ToolDef>, cwd: &str) {
     }
 }
 
+/// 按角色的 `groups` 裁剪工作区能力（Zoo-Code 模式语义）。
+///
+/// 与 [`apply_pipeline`] 同一位置：**必须在追加完条件项之后、进缓存之前**。两者分开是
+/// 因为判据来源不同（工作区是否存在 vs 角色契约），但都只能在这一个窗口里发生——放进
+/// `get_or_build` 内部会让缓存键与实际下发集合脱节。
+///
+/// 宿主内在工具（结单 / 待办 / 提问 / 目标 / 队友）不受影响，判据在
+/// [`crate::roles::ToolPolicy::allows`]。
+pub fn apply_role_policy(
+    defs: &mut Vec<crate::contracts::ToolDef>,
+    policy: &crate::roles::ToolPolicy,
+) {
+    let before = defs.len();
+    defs.retain(|d| policy.allows(&d.name));
+    if defs.len() != before {
+        tracing::debug!(
+            removed = before - defs.len(),
+            "角色能力组：已从下发集合中剔除不允许的工具"
+        );
+    }
+}
+
 /// 追加条件性内置工具。
 ///
 /// 追加条件：

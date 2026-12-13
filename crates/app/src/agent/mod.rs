@@ -457,6 +457,14 @@ pub(crate) async fn build_tool_defs(
 ) -> (Vec<crate::contracts::ToolDef>, Vec<String>, Vec<String>) {
     let (mut defs, skill_names, command_names) = assemble_tool_defs(state, cwd, session).await;
     crate::tool_assembly::apply_pipeline(&mut defs, cwd);
+    // 角色能力组：只有**有会话上下文**时才裁剪。`session = None` 的调用点回答的是
+    // 「本机有哪些能力」（工具清单 / mock 回复），不该被全局默认角色的契约限死。
+    if let Some(sid) = session {
+        let policy = crate::session_roles::effective_role(&state.db, Some(sid))
+            .map(|r| crate::roles::ToolPolicy::for_role(&r))
+            .unwrap_or_else(crate::roles::ToolPolicy::unrestricted);
+        crate::tool_assembly::apply_role_policy(&mut defs, &policy);
+    }
     (defs, skill_names, command_names)
 }
 

@@ -1,5 +1,23 @@
 # 变更记录
 
+- **新增：Zoo-Code 模式池与能力组（角色系统升级）**。内置角色从 5 个扩到 10 个：新增
+  `debug`（调试专家）、`full-auto`（Full-Auto 交付）、`python`、`ahk`、`system-prompt-for-engineers`
+  （系统提示词工程师）；`architect` 从「派发专用」改为可在新建会话里直接选。`code` 是 `coder`
+  的解析层别名，按 Zoo-Code 导出的模式文件可以直接派发。
+
+  角色文件现在能吃两种载体：一份 `.md`（文件名即 id），或 Zoo-Code 的 `customModes`
+  YAML（`*.yaml` / `*.yml`，一个文件可含多个 `slug`）。`roleDefinition` / `whenToUse` /
+  `customInstructions` 分别落成身份正文、「何时使用」与「工作准则」；`groups` 落成能力组。
+
+  **能力组是硬限制，不只是展示**：`read` / `edit` / `command` / `mcp` 在工具装配期裁剪、
+  执行期再拒一次。`reviewer` 与 `researcher` 没有 `edit`，因此拿不到 `write_file` /
+  `edit_file`；`finish_task` / `todo_write` / 提问 / 目标 / 队友这些宿主内在工具永不裁剪，
+  只读角色仍能结单。设置页角色行会显示能力组徽标，悬停显示完整 `when_to_use`。
+
+  接口同步：`GET /api/agents` 每行新增 `when_to_use` / `groups` / `dispatchable`；
+  `GET /api/agents/:id/body` 也带 `when_to_use` / `groups`。文档见
+  `docs/CONFIGURATION.md` §2.9 与 `docs/DESIGN-system-instruction.md` §7.2。
+
 - **新增：全局默认思考等级（设置 → 模型 → 思考默认值）**。此前思考等级只能逐模型手填，
   而模型库通常由「发现本机网关」一次导入几十条、每条都是空串——于是请求体里
   **一个思考字段都没有发出**，界面上完全看不出异常（实测：本机 42 条全空）。
