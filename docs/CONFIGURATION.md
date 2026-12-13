@@ -1014,7 +1014,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 ## 2.9 单系统提示词（角色 + `.coder/append_system.md`）
 
-主 agent **只有一条 system 装配路径**；身份可以选，但没有预设或编排模式（团队编排已删除）：
+主 agent **只有一条 system 装配路径**；身份可以选，内置模式池随版本发布（团队编排仍是删除状态；`request_teammate` 是队友分发，不是旧成员子会话编排）：
 
 1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**六个标签**装配而成：
    `base` / `role` / `rules` / `memory` / `capabilities` / `env`。
