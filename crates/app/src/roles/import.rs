@@ -69,6 +69,11 @@ pub fn parse(text: &str) -> Result<Vec<ZooMode>, String> {
 
 /// `- slug: xxx`（允许 `- slug : xxx`，允许前导空白）。
 fn is_slug_line(line: &str) -> bool {
+    // 只认**列表项缩进**（0–4 空格）的 `- slug:`。块标量里的示例文本可能有同样的
+    // 字面量（缩进更深），把它当成新模式会把一份文件切成两半。
+    if indent_of(line) > 4 {
+        return false;
+    }
     let t = line.trim_start();
     let Some(rest) = t.strip_prefix('-') else {
         return false;
@@ -90,6 +95,14 @@ fn parse_mode(chunk: &[&str]) -> Result<ZooMode, String> {
     let slug = unquote(raw_slug);
     if slug.is_empty() {
         return Err("slug 为空".into());
+    }
+    if !slug
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "slug `{slug}` 含非法字符（只允许 ASCII 字母/数字/-/_）"
+        ));
     }
     let mut mode = ZooMode {
         slug,
@@ -361,5 +374,27 @@ mod tests {
     fn 没有customModes时报错而不是空清单() {
         assert!(parse("name: nope\n").is_err());
         assert!(parse("customModes:\n").is_err());
+    }
+
+    #[test]
+    fn 块正文里的slug示例不会被切成新模式() {
+        let text = r#"customModes:
+  - slug: x
+    name: X
+    roleDefinition: 正文
+    customInstructions: |-
+      - 示例：
+        - slug: not-a-mode
+    whenToUse: 用我
+"#;
+        let modes = parse(text).unwrap();
+        assert_eq!(modes.len(), 1, "块正文里的 `- slug:` 不是列表项: {modes:?}");
+        assert!(modes[0].custom_instructions.contains("not-a-mode"));
+    }
+
+    #[test]
+    fn 非法slug被拒绝() {
+        let text = "customModes:\n  - slug: bad slug\n    roleDefinition: x\n";
+        assert!(parse(text).is_err());
     }
 }
