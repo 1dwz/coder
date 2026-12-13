@@ -20,6 +20,8 @@
   现在受限组保留为 `edit` 的路径级限制：装配期仍下发写工具，执行期按会话 cwd 相对路径匹配，
   不匹配就拒绝（拒绝文案带正则与 `description`）。导入先编译正则，非法正则整批拒绝；
   导出会写回 `- - edit` + `fileRegex`，往返不丢限制。设置页角色行显示「编辑受限」徽标。
+  **边界**：它只约束编辑工具；同一个模式若还给了 `command`，仍可经 shell 写任意文件，
+  需要硬隔离时不要同时给 `command`。
 
 - **新增：Zoo-Code 模式池与能力组（角色系统升级）**。内置角色从 5 个扩到 10 个：新增
   `debug`（调试专家）、`full-auto`（Full-Auto 交付）、`python`、`ahk`、`system-prompt-for-engineers`

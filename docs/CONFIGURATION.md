@@ -1071,6 +1071,9 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      会保留为 `edit` 的路径级限制。装配期仍下发 `write_file` / `edit_file`，执行期按会话 cwd
      相对路径逐条匹配；不匹配就拒绝并给出正则与说明。`read` / `command` / `mcp` 不参与路径限制。
      导入时会先编译正则，非法正则整批拒绝；手写文件里的坏正则按“不匹配”处理并告警。
+     **边界**：`fileRegex` 只约束 `write_file` / `edit_file`。同一个模式如果还给了 `command`，
+     模型仍可经 shell 写任意文件；需要硬隔离时不要同时给 `command`，或用独立工作区 / 系统权限
+     做真正的边界。
    - **能力组只裁工作区能力与提问**：`read`（读文件 / 技能 / 命令定义）、`edit`（写 / 改文件）、
      `command`（执行命令与后台任务）、`mcp`（MCP / 插件 / `mcp_reconnect`），外加本仓的
      `ask`（允许 `ask_user_question`）。`finish_task` / `todo_write` / 目标 / 队友这些宿主内在
