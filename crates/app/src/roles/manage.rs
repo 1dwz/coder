@@ -119,12 +119,12 @@ pub fn import_yaml(text: &str, overwrite: bool) -> Result<ImportReport, ManageEr
                 "slug `{slug}` 是保留别名；请换一个 id（别名不会出现在角色清单里）"
             )));
         }
-        if !seen.insert(slug.clone()) {
+        if !seen.insert(slug.to_ascii_lowercase()) {
             return Err(ManageError::Invalid(format!(
-                "同一份导入里有重复 slug `{slug}`"
+                "同一份导入里有重复 slug `{slug}`（大小写不敏感）"
             )));
         }
-        if BUILTINS.iter().any(|b| b.id == slug) {
+        if BUILTINS.iter().any(|b| b.id.eq_ignore_ascii_case(&slug)) {
             return Err(ManageError::Conflict(format!(
                 "slug `{slug}` 与内置角色同名；内置 id 是回落与派发的锚点，不能覆盖"
             )));
@@ -145,8 +145,14 @@ pub fn import_yaml(text: &str, overwrite: bool) -> Result<ImportReport, ManageEr
         }
 
         let target = dir.join(format!("{slug}.yaml"));
-        let current = existing.iter().find(|r| r.id == slug);
+        let current = existing.iter().find(|r| r.id.eq_ignore_ascii_case(&slug));
         if let Some(current) = current {
+            if current.id != slug {
+                return Err(ManageError::Conflict(format!(
+                    "角色 `{}` 已存在；`{slug}` 只差大小写，Windows 上会写到同一个文件，请换一个 slug",
+                    current.id
+                )));
+            }
             let same_file = current
                 .source
                 .as_deref()
@@ -474,5 +480,14 @@ mod tests {
         let yaml = YAML.replace("docs-writer", "code");
         let err = import_yaml(&yaml, false).unwrap_err();
         assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
+    }
+
+    #[test]
+    fn 大小写不同的slug在同一批里被拒绝() {
+        let _pin = pin_data_dir("roles-case");
+        let batch = format!("{YAML}{}", YAML.replace("docs-writer", "DOCS-WRITER"));
+        let err = import_yaml(&batch, false).unwrap_err();
+        assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
+        assert!(!root().join("docs-writer.yaml").exists());
     }
 }
