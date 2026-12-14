@@ -1,0 +1,164 @@
+/** 左侧栏：新建会话、搜索、按工作区分组的会话列表、设置入口。 */
+import { useMemo, useState } from 'react'
+
+import { api } from '../lib/api'
+import { baseName, fmtWhen } from '../lib/fmt'
+import { describeError } from '../lib/hooks'
+import type { SessionRow } from '../lib/types'
+import { Button, IconButton } from './kit'
+
+export function Sidebar({
+  sessions,
+  currentId,
+  onPick,
+  onNew,
+  onSettings,
+  onChanged,
+  onClose,
+}: {
+  sessions: SessionRow[]
+  currentId: string | null
+  onPick: (id: string) => void
+  onNew: (id: string) => void
+  onSettings: () => void
+  onChanged: () => void
+  onClose?: () => void
+}) {
+  const [query, setQuery] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+  const [confirm, setConfirm] = useState<string | null>(null)
+
+  const groups = useMemo(() => {
+    const rows = sessions
+      .filter((s) => !s.parent_session_id)
+      .filter((s) =>
+        query.trim()
+          ? `${s.title} ${s.cwd}`.toLowerCase().includes(query.trim().toLowerCase())
+          : true,
+      )
+    const map = new Map<string, SessionRow[]>()
+    for (const s of rows) {
+      const list = map.get(s.cwd) ?? []
+      list.push(s)
+      map.set(s.cwd, list)
+    }
+    return [...map.entries()].sort((a, b) => b[1][0]!.updated_at.localeCompare(a[1][0]!.updated_at))
+  }, [sessions, query])
+
+  const create = async () => {
+    setCreating(true)
+    setErr(null)
+    try {
+      const r = await api.pickWorkspace()
+      if (!r.cwd) return
+      const s = await api.createSession(r.cwd)
+      onNew(s.id)
+      onClose?.()
+    } catch (e) {
+      setErr(describeError(e))
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  const remove = async (id: string) => {
+    if (confirm !== id) {
+      setConfirm(id)
+      window.setTimeout(() => setConfirm((c) => (c === id ? null : c)), 3000)
+      return
+    }
+    setConfirm(null)
+    try {
+      await api.deleteSession(id)
+      onChanged()
+    } catch (e) {
+      setErr(describeError(e))
+    }
+  }
+
+  return (
+    <aside className="rail" aria-label="会话">
+      <div className="rail__top">
+        <span className="rail__logo" aria-hidden="true">
+          C
+        </span>
+        <span className="rail__name">coder</span>
+      </div>
+
+      <div className="rail__actions">
+        <Button tone="ghost" onClick={() => void create()} disabled={creating}>
+          ＋ 新建会话
+        </Button>
+      </div>
+
+      <div className="rail__search">
+        <input
+          type="search"
+          value={query}
+          placeholder="搜索会话 / 工作区"
+          aria-label="搜索会话"
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        {query ? (
+          <button type="button" className="rail__clear" aria-label="清除搜索" onClick={() => setQuery('')}>
+            ✕
+          </button>
+        ) : null}
+      </div>
+
+      <div className="rail__scroll">
+        {err ? <p className="notice notice--err">{err}</p> : null}
+        {groups.length === 0 ? <p className="empty">还没有会话</p> : null}
+        {groups.map(([cwd, list]) => (
+          <section className="rail__group" key={cwd}>
+            <button type="button" className="rail__grouphead" title={cwd}>
+              <span className="rail__grouplabel">{baseName(cwd) || cwd}</span>
+              <span>{list.length}</span>
+            </button>
+            {list.map((s) => {
+              const ask = Boolean(s.active_run?.pending_ask)
+              const run = s.active_run?.status === 'running' || s.active_run?.status === 'connecting'
+              return (
+                <div key={s.id} style={{ display: 'flex', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className={`rail__item${s.id === currentId ? ' rail__item--on' : ''}`}
+                    onClick={() => {
+                      onPick(s.id)
+                      onClose?.()
+                    }}
+                    title={`${s.title}\n${s.cwd}`}
+                  >
+                    <span className={`rail__dot${ask ? ' rail__dot--ask' : run ? ' rail__dot--run' : ''}`} />
+                    <span className="rail__label">{s.title || '（未命名会话）'}</span>
+                    {s.queued > 0 ? <span className="rail__time">+{s.queued}</span> : null}
+                    <span className="rail__time">{fmtWhen(s.updated_at)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="rail__del"
+                    aria-label={`删除会话 ${s.title}`}
+                    title={confirm === s.id ? '再点一次确认删除' : '删除会话'}
+                    onClick={() => void remove(s.id)}
+                    style={confirm === s.id ? { opacity: 1, color: 'var(--err)' } : undefined}
+                  >
+                    {confirm === s.id ? '确认' : '✕'}
+                  </button>
+                </div>
+              )
+            })}
+          </section>
+        ))}
+      </div>
+
+      <div className="rail__foot">
+        <span>{sessions.filter((s) => !s.parent_session_id).length} 个会话</span>
+        <span className="app__grow" />
+        <IconButton title="设置" onClick={onSettings}>
+          ⚙
+        </IconButton>
+      </div>
+    </aside>
+  )
+}

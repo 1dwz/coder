@@ -1,0 +1,172 @@
+/**
+ * 门禁：布局的结构不变量。
+ *
+ * 每条都对应一次**真实踩过的坑**（都是静默的：不报错、不白屏，只是某个区块被压扁或浮层
+ * 压住了内容）：
+ * ① 侧栏的栅格行数必须与子项数一致——少一行时 `1fr` 会落到搜索框上（实测被拉成 660px）；
+ * ② 对话区分两段：滚动视口 + 输入区；"回到最新"必须落在视口里，不能压住输入区；
+ * ③ 输入框是唯一可滚动的输入面（`max-height` + `overflow:auto`）；
+ * ④ 模态是固定浮层、正文自己滚、底栏常驻；
+ * ⑤ 窄屏把侧栏变成覆盖抽屉（不是"隐藏后无处可达"）；
+ * ⑥ 字号阶梯严格递减（相邻至少差 1px，且最弱一档 ≥12px）；
+ * ⑦ 用户气泡靠底色 + 右对齐 + 内容宽，不靠边框。
+ */
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
+const read = (p) => readFileSync(join(ROOT, p), 'utf8')
+const strip = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '')
+
+import { readdirSync } from 'node:fs'
+const STYLE_FILES = readdirSync(join(ROOT, 'src/styles')).filter((f) => f.endsWith('.css')).sort()
+const CSS = STYLE_FILES.map((f) => strip(read(`src/styles/${f}`))).join('\n')
+const TOKENS = strip(read('src/styles/tokens.css'))
+const SIDEBAR = read('src/ui/Sidebar.tsx')
+const CHAT = read('src/ui/Chat.tsx')
+const KIT = read('src/ui/kit.tsx')
+
+function rule(css, selector) {
+  const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const m = new RegExp(`${esc}\\s*\\{([^}]*)\\}`).exec(css)
+  assert.ok(m, `找不到规则 ${selector} { … }——判据已失联，先修本门禁`)
+  return m[1]
+}
+
+function media(maxWidth) {
+  const head = `@media (max-width: ${maxWidth}px)`
+  const at = CSS.indexOf(head)
+  assert.ok(at >= 0, `找不到 ${head} 块`)
+  const open = CSS.indexOf('{', at)
+  let depth = 0
+  let i = open
+  for (; i < CSS.length; i++) {
+    if (CSS[i] === '{') depth++
+    else if (CSS[i] === '}') {
+      depth--
+      if (depth === 0) break
+    }
+  }
+  return CSS.slice(open + 1, i)
+}
+
+/** 剥掉所有 @media 块：桌面断言不能读到窄屏声明（同名选择器在窄屏块里也出现）。 */
+function withoutMedia(css) {
+  const out = []
+  let i = 0
+  while (i < css.length) {
+    const at = css.indexOf('@media', i)
+    if (at < 0) {
+      out.push(css.slice(i))
+      break
+    }
+    out.push(css.slice(i, at))
+    const open = css.indexOf('{', at)
+    if (open < 0) break
+    let depth = 0
+    let j = open
+    for (; j < css.length; j++) {
+      if (css[j] === '{') depth++
+      else if (css[j] === '}') {
+        depth--
+        if (depth === 0) break
+      }
+    }
+    i = j + 1
+  }
+  return out.join('')
+}
+
+const DESKTOP = withoutMedia(CSS)
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+t('① 侧栏栅格行数 ≥ 子项数（少一行会让 1fr 落到搜索框上）', () => {
+  const rail = rule(DESKTOP, '.rail')
+  const rows = /grid-template-rows:\s*([^;]+);/.exec(rail)
+  assert.ok(rows, '.rail 必须显式声明 grid-template-rows')
+  const count = rows[1].trim().split(/\s+(?![^(]*\))/).length
+  const children = (SIDEBAR.match(/className="rail__(top|actions|search|scroll|foot)"/g) ?? []).length
+  assert.ok(children >= 4, `Sidebar 里只数到 ${children} 个顶层段（判据失联？）`)
+  assert.ok(count >= children, `.rail 声明了 ${count} 行，但 Sidebar 有 ${children} 个顶层段——多出来的子项会落进隐式行`)
+})
+
+t('② 对话区分「滚动视口 + 输入区」，浮层按钮在视口内', () => {
+  const chat = rule(DESKTOP, '.chat')
+  assert.match(chat, /grid-template-rows:\s*minmax\(0,\s*1fr\)\s+auto/, '.chat 必须是「视口 + 输入区」两段')
+  const viewport = rule(DESKTOP, '.chat__viewport')
+  assert.match(viewport, /position:\s*relative/, '.chat__viewport 必须是定位基准（浮层不能相对整页定位）')
+  assert.match(rule(DESKTOP, '.jump'), /position:\s*absolute/, '"回到最新"必须是视口内浮层，不能进流把内容顶下去')
+  assert.match(CHAT, /chat__viewport/, 'Chat 必须把滚动区包进 .chat__viewport（否则浮层会压住输入区）')
+})
+
+t('③ 输入框是唯一可滚动的输入面', () => {
+  const input = rule(DESKTOP, '.composer__input')
+  assert.match(input, /max-height:/, '输入框必须限高')
+  assert.match(input, /overflow:\s*auto/, '输入框超过限高要自己滚，不能把输入区顶出屏幕')
+  assert.match(input, /resize:\s*none/, '输入框不能手动拖拽改高（会打乱自动高度）')
+})
+
+t('④ 模态：固定浮层 + 正文自己滚 + 底栏常驻', () => {
+  assert.match(rule(DESKTOP, '.scrim'), /position:\s*fixed/, '遮罩必须 fixed（相对整页）')
+  assert.match(rule(DESKTOP, '.modal'), /max-height:/, '模态必须限高')
+  const body = rule(DESKTOP, '.modal__body')
+  assert.match(body, /overflow:\s*auto/, '模态正文必须自己滚')
+  assert.match(body, /min-height:\s*0/, '模态正文 min-height:0（flex 子项默认 auto 会把弹窗撑破）')
+  assert.match(KIT, /e\.key === 'Escape'/, '模态必须能被 Esc 关闭')
+  assert.match(KIT, /aria-modal="true"/, '模态必须有 aria-modal（读屏要知道这是一层浮层）')
+})
+
+t('⑤ 窄屏侧栏是覆盖抽屉，不是"隐藏后无处可达"', () => {
+  const narrow = media(900)
+  assert.match(narrow, /\.rail\s*\{[^}]*display:\s*none/, '窄屏要隐藏常驻侧栏')
+  assert.match(narrow, /\.rail--open\s*\{[^}]*position:\s*fixed/, '窄屏抽屉必须 fixed（覆盖而不是挤占）')
+  assert.match(narrow, /\.rail__scrim\s*\{[^}]*position:\s*fixed/, '抽屉必须有遮罩（点外面能关）')
+  assert.match(CSS, /\.rail-toggle\s*\{[^}]*display:\s*none/, '宽屏不显示 ☰（侧栏常驻，再放一个开关是重复入口）')
+})
+
+t('⑥ 字号阶梯严格递减且不小于 12px', () => {
+  const px = (name) => {
+    const m = new RegExp(`--${name}:\\s*([\\d.]+)px`).exec(TOKENS)
+    assert.ok(m, `tokens.css 缺 --${name}`)
+    return Number(m[1])
+  }
+  const md = px('fs-md')
+  const sm = px('fs-sm')
+  const xs = px('fs-xs')
+  assert.ok(md - sm >= 1, `正文 ${md}px 与次级 ${sm}px 差不到 1px（读不出层级）`)
+  assert.ok(sm - xs >= 1, `次级 ${sm}px 与最小号 ${xs}px 差不到 1px`)
+  assert.ok(xs >= 12, `最小字号 ${xs}px 低于 12px（读不清）`)
+})
+
+t('⑦ 圆角阶梯单调（越大越外层）', () => {
+  const n = (k) => Number(new RegExp(`--r-${k}:\\s*([\\d.]+)px`).exec(TOKENS)?.[1])
+  assert.ok(n('sm') < n('md') && n('md') < n('lg') && n('lg') < n('xl'), '圆角必须逐级变大：sm < md < lg < xl')
+})
+
+t('⑧ 用户气泡靠底色 + 右对齐 + 内容宽（不靠边框）', () => {
+  const bubble = rule(DESKTOP, '.msg--user')
+  assert.match(bubble, /align-self:\s*flex-end/, '用户消息必须右对齐')
+  assert.match(bubble, /background:\s*var\(--bubble\)/, '用户消息必须有独立底色')
+  assert.match(bubble, /max-width:/, '用户消息必须限宽（一句话不该铺满整行）')
+  assert.match(bubble, /border-radius:/, '用户消息必须有圆角（气泡形态）')
+})
+
+let failed = 0
+for (const [name, fn] of cases) {
+  try {
+    fn()
+    console.log(`  ok  ${name}`)
+  } catch (e) {
+    failed++
+    console.error(`  FAIL ${name}\n       ${String(e.message).replace(/\n/g, '\n       ')}`)
+  }
+}
+if (failed > 0) {
+  console.error(`layout: ${failed}/${cases.length} 失败`)
+  process.exit(1)
+}
+console.log(`layout: 全部 ${cases.length} 个用例通过`)

@@ -1,0 +1,248 @@
+/* 设置弹窗、口令门与响应式断点（同名断点全仓只保留一处）。 */
+/* ============================ 设置 ============================ */
+
+.set {
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+}
+
+.set__nav {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  padding: 4px 8px 12px 12px;
+  border-right: 1px solid var(--line);
+  overflow: auto;
+}
+
+.set__navitem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  text-align: left;
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}
+
+.set__navitem:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.set__navitem--on {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.set__body {
+  overflow: auto;
+  padding: 4px 20px 20px;
+  min-height: 0;
+}
+
+.set__h2 {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  color: var(--text-strong);
+  margin: 8px 0 4px;
+}
+
+.set__desc {
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+  margin-bottom: 16px;
+}
+
+.set__section {
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  padding: 16px;
+  margin-bottom: 14px;
+}
+
+.set__section h3 {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 4px;
+}
+
+.set__section > p {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  margin-bottom: 14px;
+}
+
+.set__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.set__row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.set__row:first-of-type {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.set__rowmain {
+  flex: 1;
+  min-width: 0;
+}
+
+.set__rowtitle {
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+.set__rowhint {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.modelrow {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+
+.modelrow:first-of-type {
+  border-top: 0;
+}
+
+.modelrow__name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.modelrow__name b {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ============================ 口令门 ============================ */
+
+.gate {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg);
+}
+
+.gate__card {
+  width: min(400px, 100%);
+  display: grid;
+  gap: 14px;
+  padding: 24px;
+  border-radius: var(--r-xl);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-lg);
+}
+
+.gate__card h1 {
+  font-size: var(--fs-lg);
+  color: var(--text-strong);
+}
+
+.gate__card p {
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}
+
+.gate__err {
+  font-size: var(--fs-xs);
+  color: var(--err);
+}
+
+/* ============================ 响应式 ============================ */
+
+@media (max-width: 1200px) {
+  .app,
+  .app--noaside {
+    grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  }
+  .aside {
+    display: none;
+  }
+}
+
+
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+@media (max-width: 900px) {
+  .app__usage {
+    display: none;
+  }
+  .rail-toggle {
+    display: inline-grid;
+  }
+  .app,
+  .app--noaside {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rail {
+    display: none;
+  }
+  .rail--open {
+    display: grid;
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(84vw, var(--rail-w));
+    z-index: 45;
+    box-shadow: var(--shadow-lg);
+  }
+  .rail__scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 44;
+    background: var(--scrim);
+  }
+  .chat__column,
+  .composer {
+    padding-inline: 16px;
+  }
+  .set {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .set__nav {
+    grid-auto-flow: column;
+    grid-auto-columns: max-content;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+  }
+  .set__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

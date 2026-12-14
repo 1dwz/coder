@@ -1,42 +1,13 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="dark" data-tool-density="comfortable">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
     <title>coder</title>
-    <script>
-      // 主题引导：必须在 CSS 之前跑完，否则浅色用户会看到一帧黑底（FOUC）。
-      // 只有主题、字号与界面缩放允许内联在这里——ADR-28：index.html 里不得有任何敏感数据
-      // （静态壳对所有非 /api/ 路径免口令，能公开的就是这几行）。
-      ;(() => {
-        try {
-          const t = localStorage.getItem('coder.theme') || 'system'
-          const dark =
-            t === 'dark' ||
-            (t === 'system' && !window.matchMedia('(prefers-color-scheme: light)').matches)
-          document.documentElement.dataset.theme = dark ? 'dark' : 'light'
-          const size = localStorage.getItem('coder.fontSize')
-          if (size) document.documentElement.style.setProperty('--font-scale', size)
-          // 界面缩放：不在这里设的话，110% 的用户会先看到满屏小字再跳大（一帧抖动）。
-          // 钳制口径必须是 `theme.ts::readUiScale` 的镜象（缺省 1.1、范围 1–1.5）：
-          // 这段跑在模块加载之前，import 不了，只能写第二份——两处一致性由
-          // `src/app/uiScale.test.tsx` 读本文件核对（改一处漏一处会红）。
-          const clampScale = (v) => Math.min(1.5, Math.max(1, Math.round(v * 100) / 100))
-          const raw = localStorage.getItem('coder.uiScale')
-          const n = raw === null || raw.trim() === '' ? NaN : Number(raw)
-          const scale = Number.isFinite(n) ? clampScale(n) : 1.1
-          // zoom 与 --ui-scale 必须成对（`vh` 不随 zoom 折算，弹窗高度靠它除回来）
-          document.documentElement.style.zoom = String(scale)
-          document.documentElement.style.setProperty('--ui-scale', String(scale))
-        } catch {
-          /* 隐私模式下 localStorage 会抛错：保持默认深色即可，不要白屏 */
-        }
-      })()
-    </script>
   </head>
   <body>
     <div id="root"></div>
-    <noscript>coder 需要 JavaScript。请启用后刷新页面。</noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
