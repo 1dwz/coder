@@ -334,31 +334,39 @@ if ($Deploy) {
     Note (".new 已被消费（{0:N1}s）" -f ((Get-Date) - $t0).TotalSeconds)
 
     $healthUrl = "http://127.0.0.1:$($env:CODER_PORT ?? '7610')/api/health"
+    # **等到报对本 commit 为止**，而不是「端点一旦应答就收工」：旧进程在 .new 被拿走之后
+    # 还要存活几秒才退出，第一口应答很可能是它——2026-12-14 实测就这样把已经成功的部署
+    # 报成「报 build=0c3a961，可能尚未重启」，每次部署都触发一次假警报。
     $healthy = $null
+    $saw = $null
+    $buildOf = { param($r) if ($r.build) { "$($r.build)" } else { "$($r.frontend_build)" } }
     while (((Get-Date) - $t0).TotalSeconds -lt 120) {
         try {
             $r = Invoke-RestMethod -Uri $healthUrl -Method GET -TimeoutSec 3 -ErrorAction Stop
-            if ($r.status) { $healthy = $r; break }
-        } catch { Start-Sleep -Milliseconds 500 }
+            if ($r.status) {
+                $saw = $r
+                $b = & $buildOf $r
+                if ($b -and ($headSha.StartsWith($b) -or $b.StartsWith($headShort))) { $healthy = $r; break }
+            }
+        } catch { }
+        Start-Sleep -Milliseconds 500
     }
-    if (-not $healthy) {
+    if (-not $saw) {
         & $log 'FAIL: /api/health 120s 未应答'
         Warn "产物已被消费但 $healthUrl 120 秒内未应答：新进程可能启动失败（见 %APPDATA%\coder\logs\coder.log）"
         exit 1
     }
-    # 部署后的**真实**版本读数：新进程自报的 build 必须等于刚下的这个 commit。
-    # 判据用哪个字段：`build`（后端烘进的 CODER_BUILD）优先，没有则看 `frontend_build`
-    # （内嵌前端包的 __BUILD__）。两者**都没有**时如实报出来，不要拿一句「已生效」代替核对。
-    $liveBuild = $healthy.build
-    if (-not $liveBuild) { $liveBuild = $healthy.frontend_build }
-    & $log "部署生效：/api/health build=$liveBuild（期望 $headShort）"
-    if (-not $liveBuild) {
-        Warn "/api/health 没给 build / frontend_build：无法核对部署是否真的生效（看门狗可能还没重启）"
-    } elseif (-not ($headSha.StartsWith("$liveBuild") -or "$liveBuild".StartsWith($headShort))) {
-        Warn "/api/health 报 build=$liveBuild，期望 $headShort —— 可能看门狗尚未完成重启，稍后自查"
-    } else {
-        Note ("✓ 部署已生效：/api/health build=$liveBuild（全程 {0:N1}s）" -f ((Get-Date) - $t0).TotalSeconds)
+    $liveBuild = & $buildOf $saw
+    & $log "部署后读数：/api/health build=$liveBuild（期望 $headShort）"
+    if (-not $healthy) {
+        if (-not $liveBuild) {
+            Warn '/api/health 没给 build / frontend_build：无法核对部署是否真的生效（看门狗可能还没重启）'
+        } else {
+            Warn "/api/health 120s 内一直报 build=$liveBuild，期望 $headShort —— 新进程可能没拿到产物（看 %APPDATA%\coder\logs\coder.log）"
+        }
+        exit 1
     }
+    Note ("✓ 部署已生效：/api/health build=$liveBuild（全程 {0:N1}s）" -f ((Get-Date) - $t0).TotalSeconds)
 }
 
 # ---------- 9. 清理：artifact 池是账户级 500MB，不主动清后期必然 upload 失败 ----------
