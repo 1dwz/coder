@@ -49,10 +49,11 @@ $GateSteps = @(
     # 被 `-Changed` 判成「没有步骤需要跑」——那正是假绿。
     @{ Name = '前端契约测试 + 静态检查'; Cmd = 'npm';   Args = @('test'); Dir = 'frontend';
        Globs = @('frontend/**', 'docs/**', '.coder/**', 'AGENTS.md'); Weight = 130 }
-    # 前端端到端：自带最小 HTTP 服务与一个刻意无人监听的端口，不需要 coder 在跑，
-    # 所以留在默认门禁里（它们守护的是「重启窗口 → 失联横幅 → 自动收起」这条真实路径）。
-    @{ Name = '前端端到端（横幅生命周期）'; Cmd = 'npm'; Args = @('run', 'test:e2e'); Dir = 'frontend';
-       Globs = @('frontend/**'); Weight = 25 }
+    # 前端端到端（旧树的「重启窗口 → 失联横幅 → 自动收起」）**已随 2026-12 整份重写删除**：
+    # `npm run test:e2e` / `gates/e2e-smoke.mjs` 不存在了，留着这一行只会让 `check.ps1` 永久红
+    # （而一条永久红的门禁会训练出「整张表都不看」的习惯）。当前的失联提示是顶栏那个
+    # conn 徽标（`App.tsx`），它没有自动化用例；真实二进制链路由 `tools/e2e/coder-e2e.mjs`
+    # （`verify-all.ps1` 的 e2e 项）覆盖。要补回横幅用例，就在这里加一条**真能跑**的步骤。
     @{ Name = '前端构建（vite）';        Cmd = 'npm';   Args = @('run', 'build'); Dir = 'frontend';
        Globs = @('frontend/**'); Weight = 25 }
     # 供应链漏洞扫描。为什么它必须进门禁：一次性升级只能修好**当下**的漏洞，而
@@ -76,11 +77,13 @@ $GateSteps = @(
     # 前端依赖的已知漏洞（与 `cargo audit` 对等）。2026-11-15 实测：`happy-dom` 带着一个
     # high 漏洞躺了很久，而任何测试都不会因此变红——后端有 audit、前端一直没有。
     #
-    # **它需要网络**（官方 registry 的 audit 端点；本机默认镜像不实现该端点，返回 404），
-    # 所以走单独的入口，并按与 `cargo audit` 相同的三档分流：
-    #   · 扫到 high/critical -> 失败
-    #   · 拿不到报告（离线 / 镜像不支持）-> SKIP 并打印原因（判据在门禁脚本内部）
-    # `run-all.mjs` 默认排除它；本步骤显式跑它，因此无需 -E2E。
+    # 实现是 `frontend/gates/audit.mjs`（入口 `npm run test:audit`）：
+    #   · 扫到 high/critical（且不在豁免表里）-> exit 1，失败；
+    #   · 拿不到报告（离线 / 镜像不实现 audit 端点）-> 打印 `SKIP:` 并 exit 0，
+    #     本表见到 `SKIP:` 就记 ⊘ skip（见下面「脚本自报 SKIP」那段），不冒充 ✓；
+    #   · 允许显式登记「上游无修复版本」的 GHSA（按 **advisory id** 而不是包名豁免）。
+    # **它需要网络**（官方 registry 的 audit 端点；本机默认镜像不实现该端点），同
+    # `cargo audit` 一样可用 `-SkipAudit` 显式关掉。
     #
     # **只能跑这一个门禁，不能用 `test:online`**（2026-11-16 实测缺陷）：`test:online`
     # 带 `GATES_ONLINE=1` 跑的是**全部 37 个门禁**，而 `check.ps1` 里「前端契约测试」
@@ -402,6 +405,14 @@ function Invoke-GateStep($step) {
     }
     # $null 一律按失败：PS 5.1 在某些路径下不会设置 ExitCode，「空」不能当成通过。
     if ($null -eq $code) { $code = -1 }
+
+    # 「脚本自报 SKIP」：有些步骤的「环境没准备好」无法用退出码表达（例如 npm audit 的镜像
+    # 不实现端点，判据只能在脚本里）。约定：输出里有以 `SKIP:` 开头的行 = 本次未验证，
+    # 记 ⊘ skip 并在回执里显示——**不能因为退出码是 0 就把它算成 ✓**
+    # （否则「镜像不支持」会被读成「零漏洞」，正是本表开头要防的假绿）。
+    if ($code -eq 0 -and (($lines -join "`n") -match '(?m)^SKIP:')) {
+        return $SkipCode
+    }
 
     # 供应链扫描的三档分流（判据写在 $GateSteps 里 audit 项的注释）。
     #

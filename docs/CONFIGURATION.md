@@ -2762,12 +2762,11 @@ pwsh ./build.ps1 -Local -SkipFrontend   # 本机编译且前端源码未改动�
 | Rust 测试（app lib） | `cargo test -p app --lib` | 单测；另钉用例数下限（`--bins` 静默跑 0 个会红） |
 | Rust 测试（mdtable） | `cargo test -p mdtable` | workspace 成员，`-p app` 覆盖不到 |
 | 前端类型检查 | `npm run typecheck`（`tsc --noEmit`） | **用了没导入 / 未声明标识符**——`vite build` 只转译不查类型，这条缺了坏代码能直接上线 |
-| 前端契约 + 单测 | `npm test` | 门禁 + vitest |
-| 前端端到端 | `npm run test:e2e` | 重启窗口 → 失联横幅 → 自动收起 |
+| 前端契约 + 单测 | `npm test` | 7 道门禁（`tokens` / `contrast` / `layout` / `routes` / `contract` / `code` / `schedule`；地图见 `.coder/memory/前端总览.md`） |
 | 前端构建 | `npm run build` | vite 产物（rust-embed 在编译期内嵌） |
 | 供应链漏洞 | `cargo audit` | 漏洞直接失败；未安装/离线按「跳过并告警」 |
 | 供应链分流判据 | `pwsh tools/audit-branch-check.ps1` | 上面那条的分档判据本身（七条真实输出） |
-| 供应链漏洞（前端） | `npm run test:audit`（在 `frontend`） | `happy-dom` 曾带 high 漏洞躺了很久而测试全绿；需官方 registry（本机镜像不实现 audit 端点），拿不到报告时 SKIP 并打印原因。**只跑 `npmAudit` 一个门禁**（`--only`），不得改回 `test:online`：后者带 `GATES_ONLINE=1` 跑全部门禁，与上一步「前端契约 + 单测」重复，且会把别处的红挂在 audit 名下 |
+| 供应链漏洞（前端） | `npm run test:audit`（在 `frontend`，实现在 `gates/audit.mjs`） | 扫 high/critical；需官方 registry（本机镜像不实现 audit 端点），拿不到报告时打印 `SKIP:` 并让这一步记作 ⊘ skip（退出码 0 不算 ✓）。允许显式登记「上游无修复版本」的 GHSA，按 advisory id 而不是包名豁免 |
 
 `check.ps1 -E2E` 会再追加一步「端到端（真实网关）」（`cargo test -p app --lib -- --ignored`），
 默认不跑：它要打本地 LLM 网关，离线必红。

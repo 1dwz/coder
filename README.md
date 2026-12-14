@@ -28,7 +28,7 @@ cd dist\coder; .\coder.exe
 
 **门禁步骤只有一份实现**（`gates.ps1`，`check.ps1` 与本地编译路径都 dot-source 它）：
 fmt / clippy / `cargo test -p app --lib` / `cargo test -p mdtable` / `npm run typecheck` /
-`npm test` / `npm run test:e2e` / `npm run build` / `cargo audit` / 供应链分流判据 /
+`npm test`（前端 7 道门禁）/ `npm run build` / `cargo audit` / 供应链分流判据 /
 `npm run test:audit`（清单与各步守什么见 `docs/CONFIGURATION.md` §9）。
 云端门禁（`.github/workflows/gates.yml`）**直接调用 `check.ps1 -Shard N/M`**，不是另写一套——
 两处各写一份必然漂移，而漂移的症状是「CI 绿、本地红」。
@@ -162,19 +162,19 @@ crates/app/resources/          不在 src 里的随二进制分发的运行时�
   ahk-lsp/                     第三方产物（thqby 的 AutoHotkey v2 语言服务，LGPL-3.0）：
                                来源 / 提交号 / 校验值与义务见其中 NOTICE.md
 
-frontend/                      React 19 + TypeScript 前端（vite）——**唯一**前端树
-  src/app/                     应用外壳（App.tsx）与路由（routes.ts：URL 是唯一真相）
-  src/ui/                      原子件（Box / Row / Bar / Badge / Button / Field / Modal /
-                               Toolbar / ErrorBoundary）——**只接受 props**
-  src/features/                按特性分：thread / composer / sidebar / panels / settings / goal
-  src/api/                     唯一出网层（client.ts 的类型与路径契约 / sse.ts / types.ts）
-  src/state/                   Query（服务端事实）/ Zustand（纯 UI）/ notify（提示条写入）
-  src/styles/                  tokens.css（颜色唯一来源）+ base.css + feature/ 七片（@layer feature）
-  src/**/*.test.ts(x)          vitest 用例（组件与纯逻辑）
-  gates/                       门禁（`node gates/run-all.mjs`）+ 真实浏览器验收 dom-check.mjs
+frontend/                      React 19 + TypeScript 前端（vite）——**唯一**前端树（2026-12 从零重写）
+  src/lib/                     数据层：api（唯一出网层）/ live（SSE 归约）/ rows（消息→行）/
+                               hooks（usePoll 等）/ fmt / md / store / types / schedule-draft
+  src/ui/                      组件层：kit（纯控件，只看 props）/ Sidebar / Chat / Message /
+                               ToolCard / Composer / Aside / Settings + settings/（一个分区一个文件）
+  src/App.tsx                  外壳：路由（/s/:id、/settings?s=<id>）/ 主题 / 口令门 / 抽屉
+  src/styles/                  tokens.css（颜色唯一来源）+ base / shell / chat / tools / composer /
+                               panels / settings 七片
+  gates/                       7 道门禁（`node gates/run-all.mjs`；`audit.mjs` 单独跑，需网络）
   dist/                        vite 产物，经 rust-embed 编进 exe（故已 gitignore）
 
-旧前端树 `frontend-legacy/`（JS/JSX）已于 2026-10-29 整份删除，不要按它改代码。
+旧前端树 `frontend-legacy/`（JS/JSX）与 2026-12 重写前的 `src/ui|features|state|app|live|api|text`
+均已删除，不要按它们改代码；回滚点是 git tag `pre-frontend-rewrite`。
 
 docs/                          面向人的文档；索引与分层职责见 docs/README.md
 .coder/rules/                  规则（祈使句，每轮注入）

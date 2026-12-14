@@ -446,23 +446,26 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 
 ### 9.5 门禁与验收
 
-`npm test` = `node frontend/gates/run-all.mjs`（仓库契约门禁）+ `vitest run`（组件与纯逻辑）。
-门禁地图见 `.coder/memory/前端总览.md`；两条与本节直接相关的：
+`npm test` = `node frontend/gates/run-all.mjs`（7 个纯 node 脚本，~0.4s，不引测试框架）。
+门禁地图与每道门的判据见 `.coder/memory/前端总览.md`；与本节直接相关的两道：
 
-- **`narrowLayout.test.mjs`**：弹窗三段式高度、窄屏横向条、多按钮行换行、提示条宽度。
-  读 CSS 前**必须先剥注释**——注释里的示例声明会让判据假绿（实测踩过）。
-- **`settingsContract.test.mjs`**：设置可写字段与后端 `SettingsPut` 双向一致、
-  提示写入通道唯一、每个设置项都接写回、分区注册表与别名表完整。
+- **`routes.test.mjs`**：前端每个 `/api/...` 都必须在 `crates/app/src/routes/table.rs` 里，
+  反向每条后端路由要有调用点或写进带理由的 `EXEMPT`（白名单不得指向已删路由）。
+- **`contract.test.mjs`**：每张前端 DTO 类型钉到一个后端符号（struct 的 `pub` 字段或那个
+  函数的 `json!` 键），要求 TS 声明的字段 ⊆ 后端真的下发的字段。
+  存在的理由：手写 DTO 写错字段名既不编译错也不 404，只会让界面某块空白（2026-12 重写过
+  后真实发生过两起：定时列表整块空白行、队友点击无反应）。
 
-**验收口径是 `#root` 非空 + 真实交互**，不是「构建通过」：
-构建绿 + 静态门禁绿 + 单测绿都不代表界面能起来。真实浏览器验收用
-`node frontend/gates/dom-check.mjs [url]`（CDP 直连本机 Chrome，不依赖 browser MCP）。
+纯逻辑的用例与门禁合居：`schedule.test.mjs` 直接 `import` `src/lib/schedule-draft.ts`
+（Node 26 在 import 时剥类型），跑计划任务控件 ⇄ cron 的真实实现。
 
-**TypeScript 替代了旧树的四道 JS 静态检查**：`tsc --noEmit` 一次覆盖
-「用了没导入」（`noUnusedLocals`）、「未声明的标识符」、「同作用域内先引用后声明」
-这三类；它们曾是 check-imports / check-unused-imports / check-undefined / check-tdz
-四份脚本（旧树，已删除）。`stripNoise.mjs` 仍在 `frontend/gates/` 里，供需要「什么算代码」
-的静态判据共用。
+**验收口径是「真实浏览器里做了一遍」**，不是「构建通过」：构建绿 + 静态门禁绿都不代表
+界面能起来、更不代表点得动。真实浏览器验收用 `node tools/cdp-shot.mjs <url> <out.png>`
+（CDP 直连本机 Chrome/Edge，不依赖 browser MCP；可在页内执行 JS 完成多步操作）。
+
+**TypeScript 是唯一静态类型门禁**：`tsc --noEmit` 覆盖「用了没导入」（`noUnusedLocals`）、
+「未声明的标识符」、「同作用域内先引用后声明」。旧树那四道 JS 静态检查与 22 道 JS 门禁
+已随 2026-12 重写删除。
 
 ---
 
