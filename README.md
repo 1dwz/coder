@@ -60,8 +60,7 @@ tools/cloud-build.ps1         云端编译驱动：推送 → 触发/等待 → 
   build-windows.yml           云端编译：frontend(ubuntu) → build(windows) → 冒烟 → artifact
   gates.yml                   云端门禁：frontend(ubuntu) → gate(windows) × 3 分片并行（check.ps1 -Shard）
 tools/audit-branch-check.ps1   供应链扫描五分支判据的自检（七条真实输出，含事故原样）
-tools/ui-hierarchy-probe.mjs   UI 层级探针（真实 Chrome）：命令卡折叠高度 / 诊断折叠 / placeholder 颜色
-tools/theme-probe.mjs          主题入口探针（设置页切换 / 顶栏无主题控件 / 持久化）
+tools/cdp-shot.mjs             真 Chrome 截图 + 页内执行 JS（CDP，不装 Playwright）：视觉验收与造多步操作的取证样本
 tools/osc-probe.mjs            ANSI 净化探针（OSC 超链接 / OSC 标题 / CSI 必须剥净，正文不得被吞）
 tools/make-osc-probe-file.py   造 osc-probe 需要的样本文件（含 OSC 8 / BEL / CSI）
 tools/prune-target.ps1         构建缓存回收（见 `.coder/rules/长期维护规程.md` 七）

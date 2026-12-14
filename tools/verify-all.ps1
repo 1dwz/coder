@@ -7,9 +7,12 @@
 # 它**不是门禁**：不进 `gates.ps1`，也不该进 `check.ps1`（那会让提交前必跑的路径依赖网络与浏览器）。
 #
 # 用法：
-#   pwsh ./tools/verify-all.ps1                # 跑全部六套
+#   pwsh ./tools/verify-all.ps1                # 跑全部
 #   pwsh ./tools/verify-all.ps1 -Only probe,e2e
-#   pwsh ./tools/verify-all.ps1 -SkipBrowser   # 无 GUI 环境：跳过三套要 Chrome 的
+#   pwsh ./tools/verify-all.ps1 -SkipBrowser   # 无 GUI 环境（当前没有要浏览器的套件，开关保留兼容）
+#
+# 真浏览器的视觉验收不在本脚本里（它不是断言）：
+#   node tools/cdp-shot.mjs <url> <out.png> [w] [h] [waitMs] [execJs]（详见 `.coder/memory/前端总览.md`）
 #
 # 前提：服务在跑（默认 http://127.0.0.1:7610，可用 -Base 覆盖；e2e 自起实例，不需要）。
 # 退出码：0 全过；1 有失败；2 前置不满足（服务没起来）。
@@ -101,21 +104,11 @@ if (Want 'ignored') {
     }
 }
 if (-not $SkipBrowser) {
-    if (Want 'theme') {
-        Run 'theme' '④ 真浏览器：主题入口唯一且生效' {
-            node tools/theme-probe.mjs "$Base/"
-        }
-    }
-    if (Want 'ui') {
-        Run 'ui' '⑤ 真浏览器：UI 层级（命令卡摘要 / 诊断折叠 / placeholder 对比度）' {
-            node tools/ui-hierarchy-probe.mjs "$Base/"
-        }
-    }
-    if (Want 'dom') {
-        Run 'dom' '⑥ 真浏览器：界面契约（挂载 / 设置弹窗 / 分区 / 读数不撒谎）' {
-            node frontend/gates/dom-check.mjs "$Base/"
-        }
-    }
+    # 2026-12 前端整份重写时，旧的三个真浏览器断言套件（主题入口 / UI 层级 / 界面契约）
+    # 随它们断言的 UI 一起消失：#set-theme / .app__theme* / .app__model /
+    # frontend/gates/dom-check.mjs 都已不存在。留着只会给下一轮制造噪声。
+    # 真浏览器视觉验收改用 tools/cdp-shot.mjs（见 .coder/memory/前端总览.md）。
+    Write-Host '  （无真浏览器断言套件；视觉验收用 tools/cdp-shot.mjs）' -ForegroundColor DarkGray
 }
 
 Write-Host ""
