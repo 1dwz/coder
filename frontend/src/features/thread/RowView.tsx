@@ -78,31 +78,80 @@ export function RowList({
    */
   ckpt?: (row: CheckpointRow) => ReactNode
 }) {
+  /**
+   * 每轮（两次用户发言之间）的工具调用总数。
+   *
+   * 用途只有一个：在轮首画一行「本轮 N 次调用」的摘要。参考稿的轮首有
+   * 「已完成 1m15s」那一行，它是整轮活动的温度计；我们手里**没有**可信的耗时
+   * （`messages` 表只有 `created_at`，而工具调用的时间戳散在多行里，
+   * 算出来的是「最后一行到第一行」的跨度，不是执行时长），所以只报**能数准的**：
+   * 调用条数。宁可少报一项，不编一个假时长。
+   */
+  const groups = groupToolRows(rows)
+  const turnCalls = groups.map((g, i) => {
+    if (g.tool) return 0
+    const kind = g.items[0]!.kind
+    if (!TURN_START.has(kind)) return 0
+    let n = 0
+    for (let j = i + 1; j < groups.length; j++) {
+      const gj = groups[j]!
+      if (!gj.tool && TURN_START.has(gj.items[0]!.kind)) break
+      if (gj.tool) n += gj.items.length
+    }
+    return n
+  })
+
   return (
     <>
-      {groupToolRows(rows).map((g) =>
-        g.tool ? (
-          <HistoryTools
-            key={`tools-${g.items[0]!.key}`}
-            items={g.items.filter(isToolRow)}
-            sessionId={sessionId}
-            liveCalls={liveCalls}
-            runActive={runActive}
-          />
-        ) : (
-          <RowView
-            key={g.items[0]!.key}
-            row={g.items[0]!}
-            sessionId={sessionId}
-            ckpt={ckpt}
-            liveCalls={liveCalls}
-            runActive={runActive}
-          />
-        ),
-      )}
+      {(() => {
+        /*
+         * 每轮只画一次「头像 + 名字」+ 一行调用数摘要（参考稿的口径）。
+         *
+         * 一轮里模型会写多条 assistant 消息（每次工具调用前后各一段），逐条挂头会让
+         * 屏幕上出现「C coder」叠七八行；只在**这一轮的第一条**挂，头就变成了
+         * 「这一轮从这里开始」的锚点。判据只看前一条的 kind。
+         */
+        let lastKind: string | undefined
+        return groups.map((g, i) => {
+          const first = g.items[0]!
+          const turnHead = !g.tool && TURN_START.has(first.kind)
+          const head =
+            !g.tool && first.kind === 'assistant' && lastKind !== 'assistant' && lastKind !== 'tool'
+          lastKind = g.items[g.items.length - 1]!.kind
+          return (
+            <Fragment key={g.tool ? `tools-${first.key}` : first.key}>
+              {turnHead && turnCalls[i]! > 0 ? (
+                <div className="f-turn__bar" aria-hidden="true">
+                  <span className="f-turn__count">{turnCalls[i]} 次调用</span>
+                </div>
+              ) : null}
+              {g.tool ? (
+                <HistoryTools
+                  items={g.items.filter(isToolRow)}
+                  sessionId={sessionId}
+                  liveCalls={liveCalls}
+                  runActive={runActive}
+                />
+              ) : (
+                <RowView
+                  row={first}
+                  sessionId={sessionId}
+                  ckpt={ckpt}
+                  liveCalls={liveCalls}
+                  runActive={runActive}
+                  head={head}
+                />
+              )}
+            </Fragment>
+          )
+        })
+      })()}
     </>
   )
 }
+
+/** 哪些行算「一轮的开始」（用户发言 / 运行中插入 / 回注 / 检查点）。 */
+const TURN_START = new Set(['user', 'inserted', 'notice', 'checkpoint'])
 
 /**
  * 把连续的工具行归拢成组（`tool: true` = 这一组要包进 `.f-thread__tools`）。
@@ -138,6 +187,7 @@ export function RowView({
   ckpt,
   liveCalls,
   runActive,
+  head,
 }: {
   row: ThreadRow
   sessionId: string
@@ -147,6 +197,8 @@ export function RowView({
   liveCalls?: ReadonlySet<string>
   /** 本会话此刻还有活跃 run（见 `RowList`）。 */
   runActive?: boolean
+  /** 本条是这一轮的第一条 assistant（要画头像 + 名字）。判据在 `RowList`。 */
+  head?: boolean
 }) {
   const rewindAndSend = useRewindAndSend(sessionId)
   // 编辑态只属于用户消息；其它 kind 用不到，但 hooks 不能条件调用，所以放在顶层。
@@ -300,6 +352,7 @@ export function RowView({
       <AssistantText
         text={row.msg.content ?? ''}
         reasoning={row.msg.reasoning ?? null}
+        head={head ?? false}
       />
     )
   }
@@ -363,9 +416,12 @@ export function ReasoningBlock({ text, elapsedMs }: { text: string; elapsedMs?: 
 function AssistantText({
   text,
   reasoning,
+  head = false,
 }: {
   text: string
   reasoning: string | null
+  /** 这一轮的第一条：画头像 + 名字（见 `RowList` 的判据）。 */
+  head?: boolean
 }) {
   const html = useMemo(() => renderMarkdown(text), [text])
   // 没有正文就不渲染 `.f-msg__body`：一个空的 markdown 容器在界面上是一条空白行
@@ -375,6 +431,15 @@ function AssistantText({
   // 「输出了一大段最后变成一小点」。结论在 `finish_task` 的工具卡里，那一块另有渲染器。
   return (
     <div className="f-msg f-msg--ai">
+      {/* 模型名字行：参考稿每条回答上面的「头像 + 名字」。只在轮首出现一次。 */}
+      {head ? (
+        <div className="f-msg__head">
+          <span className="f-msg__avatar" aria-hidden="true">
+            C
+          </span>
+          <span className="f-msg__name">coder</span>
+        </div>
+      ) : null}
       <ReasoningBlock text={reasoning ?? ''} />
       {hasText ? (
         <div className="f-msg__body f-md" dangerouslySetInnerHTML={{ __html: html }} />

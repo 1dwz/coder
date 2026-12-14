@@ -1,24 +1,17 @@
-/* 应用外壳与三栏布局（PLAN §5.3）。
+/* 应用外壳：顶栏 / 三栏 / 底栏 / 抽屉 / 口令门（2026-12 全量重写）。
  *
- * 断点（与文档一致）：
- * - ≥1180px：三栏（侧栏 252 / 主区自适应 / 右栏 268）
- * - 900–1180：两栏（右栏折到主区上方，这里用隐藏右栏 + 面板按钮表达）
- * - <900：单栏（侧栏收进 ☰）
- * 用 `grid-template-columns` 的 `auto` 而不是写死宽度：侧栏收起时不需要第二套断点。
+ * 参考稿的结构：**顶栏极窄、侧栏与会话区之间只有一条极淡的分隔、输入区是浮起来的卡片**。
+ * 断点沿用原口径：
+ * - ≥1181px：三栏（侧栏 / 主区 / 右栏）
+ * - 900–1180：两栏（右栏隐藏）
+ * - <900：单栏（侧栏变覆盖抽屉）
  */
 
 .app {
   display: grid;
-  /* 三行：顶栏组（含横幅）/ 主区 / 状态栏。主区用 minmax(0,1fr) 才能让内部滚动条生效。 */
+  /* 三行：顶栏组（含横幅）/ 主区 / 状态栏 */
   grid-template-rows: auto minmax(0, 1fr) auto;
-  /*
-   * 列必须**显式夹住**，理由与 `.app__main` 那条一样：只声明行时列是**隐式**列，
-   * 默认值 `auto` 会被内部任何不可收缩内容的 min-content 撑开。
-   * 实测（2026-11）：360px 视口下任何一个不可收缩的长内容（如顶栏曾放的会话模型
-   * 下拉）都能把隐式列撑到数百 px，于是 `.app__body` / `footer` 全都跟着变宽——
-   * 正文右侧被裁掉，`documentElement.scrollWidth` 远超视口。
-   * 整页横滚与「某一栏没适配」是两回事：这里必须由栅格自己夹住。
-   */
+  /* 列必须显式夹住：只声明行时列是隐式 `auto` 轨，会被内部不可收缩内容撑开 */
   grid-template-columns: minmax(0, 1fr);
   height: 100%;
   background: var(--bg);
@@ -26,7 +19,6 @@
 
 .app__top {
   display: grid;
-  /* 同上：横幅可能很长，隐式列 auto 会让它撑破整页 */
   grid-template-columns: minmax(0, 1fr);
   align-content: start;
 }
@@ -35,29 +27,22 @@
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-1) var(--sp-2);
+  height: 44px;
+  padding: 0 var(--sp-3) 0 var(--sp-2);
   border-bottom: 1px solid var(--line);
-  background: var(--panel);
+  background: var(--bg);
   font-size: var(--fs-115);
   min-width: 0;
 }
 
+/* 品牌是次要的一格：会话标题才是这一行要说的事 */
 .app__brand {
   font-family: var(--font-mono);
-  /*
-   * 品牌是**次要**的一格，会话标题才是这一行要说的事。
-   *
-   * 修前两者都是同一档亮色粗体，而会话标题恰好也叫 `coder`（新会话默认取目录名），
-   * 顶栏于是显示成「coder coder ✎」——看起来像渲染坏了。层级反过来之后，
-   * 同一组文字读成「这是哪个应用 › 在哪条任务上」，重复不再是缺陷而是结构。
-   */
   color: var(--text-faint);
-  font-weight: 400;
+  font-weight: 500;
   letter-spacing: 0.02em;
 }
 
-/* 品牌与标题之间的分隔符：只有一个字符，由 `.app__title` 的前置伪元素给出，
-   不新增 DOM 节点（顶栏的每一格宽度都紧张）。编辑态不画（输入框前面挂一个 `›` 只会更乱）。 */
 .app__title:not(.app__title--editing)::before {
   content: '›';
   flex: none;
@@ -65,22 +50,15 @@
   color: var(--text-faint);
 }
 
-/*
- * 标题 + 铅笔（两处可改名：顶栏与侧栏）。
- *
- * `flex: none` + `min-width: 0` 两者都要：
- * - `flex: none` 让它不成为顶栏里唯一的可收缩项（本仓记过 `.bar-hint` 被压成 12px 竖条）；
- * - 但内部还要能收（`min-width: 0`）——标题可能很长，靠内部的 `text-overflow` 截断，
- *   而不是去抢 `.app__spacer` 的宽度。
- */
 .app__title {
   flex: none;
   display: inline-flex;
   align-items: center;
   gap: 2px;
   min-width: 0;
-  max-width: 40ch;
+  max-width: 44ch;
   color: var(--bright);
+  font-weight: 500;
 }
 
 .app__title-text {
@@ -90,12 +68,10 @@
   white-space: nowrap;
 }
 
-/* 铅笔：只在悬停/聚焦时显形，但**始终占位**（不占位会让标题在鼠标移入时左右跳）。 */
+/* 铅笔：始终占位（不占位会让标题在鼠标移入时左右跳），悬停才显形 */
 .app__title-edit {
   flex: none;
-  opacity: 0.55;
-  /* 命中区 24px（WCAG 2.5.8）：修前实测 17×24——图标本身窄，命中区也跟着窄，
-     而「重命名」是顶栏上唯一的可写入口。图标仍按原字号渲染。 */
+  opacity: 0;
   min-width: 24px;
   min-height: 24px;
   padding: 0 2px;
@@ -103,33 +79,31 @@
   align-items: center;
   justify-content: center;
   line-height: 1;
+  color: var(--text-faint);
+  transition: opacity 120ms ease;
 }
 
 .app__title:hover .app__title-edit,
 .app__title-edit:focus-visible {
-  opacity: 1;
+  opacity: 0.85;
 }
 
-/*
- * 编辑态：输入框接管整格宽度。
- *
- * `grid` 而不是继续 `inline-flex`：`<input>` 在 flex 行里默认会被内容压成很窄的一格
- * （它的 `size` 缺省是 20 个字符，但不 `flex: 1` 就不会去抢宽度）。
- */
 .app__title--editing {
   flex: 1 1 auto;
   min-width: 8ch;
-  max-width: 40ch;
+  max-width: 44ch;
 }
 
 .app__title--editing .f-title__input {
   flex: 1 1 auto;
   min-width: 0;
   font-size: var(--fs-13);
-  padding: 1px 4px;
+  padding: 3px 6px;
+  border: 1px solid var(--line2);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
 }
 
-/* 归一后为空的当场提示：不能让用户按了 Enter 才发现不能交。 */
 .f-title__err {
   flex: none;
   margin-left: var(--sp-1);
@@ -142,62 +116,30 @@
   flex: 1;
 }
 
-/*
- * 顶栏**不再有**主题选择器（2026-11：主题的唯一入口是设置 →「通用 → 外观」）。
- * 这里曾有一组 `.app__theme` / `.app__theme-now` 规则与「极窄窗口隐藏实际生效色」那条媒体查询，
- * 已连同窄屏「两个下拉各占一半」的宽度分配一起删掉。别把它加回来：两个入口各持一个
- * `<select>` 时值可以不同源（顶栏显示深色、设置页显示浅色），而顶栏的宽度预算
- * 只在「只有一个下拉」时才是宽松的。
- */
-
-/*
-  输入区工具栏里的**向上选择器**（会话模型，见 `ui/ListPicker.tsx`）。
-
-  2026-11 操作者要求：从右上角顶栏移到输入框上方、并**向上展开**。原生 `<select>` 的弹出
-  方向 CSS 管不到，故换成 button + role=listbox 菜单；`.app__model` 是菜单的定位基准
-  （`bottom: 100%` 锚在触发按钮上方——输入区贴着屏幕底部，向下展开会被裁掉）。
-  类名沿用 `.app__model*`，避免一次搬家改一整套门禁。
-
-  `flex: none` + `nowrap` 不是风格：工具栏是 flex 行且允许换行，模型名可能很长
-  （`deepseek-v4.1-flash` 之类），必须靠 max-width + ellipsis 收，
-  而不是让它去抢剩余宽度。窄屏下额外的宽度分配见文件末尾的媒体查询。
-
-  高度由 `u-btn--sm` 的 `min-height: 24px` 接管（触发按钮同时带这两个类）：
-  会话模型控件曾是原生 `<select>`，实测只有 **19px** 高，是整条工具栏里唯一的
-  低于 WCAG 2.5.8 可点下限的控件——它还会置灰，置灰后第一次点击不生效，
-  用户只会觉得「点了没反应」。
-*/
+/* ---- 会话模型选择器（工具栏里的向上弹出控件） ---- */
 .app__model {
   flex: none;
   display: inline-flex;
   align-items: center;
+  gap: var(--sp-1);
   min-width: 0;
-  /* 向上弹出菜单的定位基准（`.app__model-menu` 用 bottom: 100% 锚在按钮上方）。 */
   position: relative;
 }
 
-/*
-  `.u-btn--sm` 给的是「小按钮」的通用外观（浅底 + 1px 边），这里只补三件它不管的事：
-  等宽字体（模型名/预设名是标识符，不是自然语言）、逐字截断、以及最大宽度。
-  `white-space: nowrap` 是**必须**：原生 select 时代这一格在多行布局 + 中文回退字体下
-  会把「默认」折到第二行（屏幕上就是灰块里多出孤零零一行字）。
-*/
 .app__model-select {
   font-family: var(--font-mono);
   font-size: var(--fs-11);
   color: var(--text-dim);
-  background: var(--panel-2);
-  border: 1px solid var(--line);
+  background: transparent;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  padding: 1px 4px;
-  /* 名字通常比宽度长：给上限 + ellipsis，不能让工具栏被它推宽。 */
+  padding: 2px 6px;
   max-width: 22ch;
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
 }
 
-/* 触发按钮：承载「标签 + ▾ 箭头」两件事，用 flex 让箭头稳定贴在右端。 */
 .app__model-trigger {
   display: inline-flex;
   align-items: center;
@@ -208,11 +150,12 @@
 }
 
 .app__model-trigger:hover:not(:disabled) {
-  background: var(--panel);
+  background: var(--hover);
+  color: var(--text);
 }
 
 .app__model-trigger:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
   outline-offset: 1px;
 }
 
@@ -226,6 +169,7 @@
 .app__model-caret {
   flex: none;
   color: var(--text-faint);
+  font-size: 9px;
   transition: transform 120ms ease;
 }
 
@@ -233,16 +177,7 @@
   transform: rotate(180deg);
 }
 
-/*
- * 向上弹出的菜单。
- *
- * `bottom: 100%` 是需求本身：输入区贴着屏幕底部，原生/向下菜单会被视口裁掉。
- * 限高 + 内滚：模型可以有几十个，不限高会顶满整屏、把上方对话全遮住。
- * z-index 25：高于 composer 的 @ 补全浮层（20），低于弹窗/口令门（40/45）。
- *
- * `max-width` 用 `em` 而不是 `ch`：`ch` 量的只是「0」的宽度，菜单里混着中文
- * （「跟随默认」「内置身份」），按 `ch` 限宽会把它们挤成两行。
- */
+/* 向上弹出：输入区贴着屏幕底部，向下展开会被视口裁掉 */
 .app__model-menu {
   position: absolute;
   bottom: 100%;
@@ -251,31 +186,25 @@
   min-width: 100%;
   width: max-content;
   max-width: min(80vw, 30em);
-  max-height: 240px;
+  max-height: 260px;
   overflow-x: hidden;
   overflow-y: auto;
   white-space: nowrap;
-  margin: 0 0 2px;
+  margin: 0 0 6px;
   padding: var(--sp-1);
   list-style: none;
   background: var(--panel-3);
   border: 1px solid var(--line2);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   box-shadow: var(--shadow-pop);
 }
 
-/*
- * 选项内部**必须再显式 nowrap 一次**：`white-space` 会继承，但 `li` 一旦被某个
- * 未来的规则改成 `normal`，`.app__model-menu-label` 的 `overflow: hidden` 就会把
- * 文案折成多行再裁——实测读过「选项高度从 23.6 变 40+、菜单出现横向滚动条」.
- * 这里与菜单本体各写一条是**有意冗余**（同 `.app__model` 的 min-width 一类）。
- */
 .app__model-menu [role='option'] {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
-  padding: 3px var(--sp-1);
+  padding: 5px var(--sp-2);
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-size: var(--fs-11);
@@ -284,23 +213,12 @@
   white-space: nowrap;
 }
 
-/*
- * 主文案可以被收窄，但**右侧 hint 不许被压**：`flex: none` + 主文案 `min-width: 0`。
- * 反过来写的话，长预设名会把「3 个技能」挤成 `3 个技…`——而那个提示的全部价值
- * 就是让人一眼看出当前生效的是哪个模型。
- */
 .app__model-menu-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-/*
- * hint 单行 + 自带上限：这一格吃的是**预设的 description**，可以是一整段话。
- * 不设 `max-width` 时它会把整个菜单撑到 968px（实测：`scrollWidth 964` 对一个
- * 380px 的选项），而菜单只能横向滚——而它是最不需要读完的一格。
- * 截断后 `title` 给全量（见 `ListPicker`），需要细节的人悬停即可。
- */
 .app__model-menu-hint {
   flex: none;
   max-width: 24ch;
@@ -313,7 +231,7 @@
 
 .app__model-menu [role='option']:hover,
 .app__model-menu [role='option']:focus-visible {
-  background: var(--panel-2);
+  background: var(--hover);
   outline: none;
 }
 
@@ -332,14 +250,9 @@
   color: var(--accent);
 }
 
-/*
- * 菜单底部那行**不可选摘要**（当前生效的模型名）。
- * 它不是 option：不进 ↑/↓ 循环、没有 hover 高亮，视觉上也要与可选项分开
- * （一条分隔线 + 更小的字号），否则用户会尝试点它。
- */
 .app__model-menu-note {
   margin-top: var(--sp-1);
-  padding: 3px var(--sp-1) 1px;
+  padding: 4px var(--sp-2) 2px;
   border-top: 1px solid var(--line);
   font-family: var(--font-mono);
   font-size: var(--fs-11);
@@ -348,43 +261,22 @@
   cursor: default;
 }
 
-/*
- * 锁定的会话模型控件：只置灰，不在旁边写「已锁定」。
- *
- * 为什么不能只靠 `disabled` 自带的浏览器默认：那个灰在深色主题上几乎看不出来，
- * 用户会以为「可以点但没反应」。
- *
- * **底色不动**（不能退到 `--panel`）：在浅色主题里 `--panel` 比 `--panel-2` **更暗**、
- * 但在深色主题里更亮——于是同一句声明在两个主题下效果相反。
- * 保持原底色、只降文字色 + 整块 `opacity`，两个主题里都是「变淡即不可用」。
- * `cursor: not-allowed` 是悬停时就告诉人「不能点」，不必先点一下才发现。
- */
 .app__model--locked .app__model-select {
   color: var(--text-faint);
   opacity: 0.55;
   cursor: not-allowed;
 }
 
-/* 锁定态不随悬停变亮：`--panel-2` 的 hover 高亮会把它重新变得像可点。 */
 .app__model--locked .app__model-select:hover {
-  background: var(--panel-2);
+  background: transparent;
 }
 
 .app__model-select:disabled {
   cursor: not-allowed;
 }
 
-/*
-  失效的会话指定（模型被删/改名/停用）：后端会静默回退到默认层，
-  界面必须让这件事可见——用告警色，而不是让它看起来跟正常选项一样。
-
-  只用**真实存在的令牌**：`--warn` 在 `tokens.css` 里有定义；`--line2` 是更醒目的边框档。
-  不要凭空写 `--warn-ink` 这类名字——未定义变量的 `var()` 会静默失教（落到继承值），
-  而 `tokens.test.mjs` 只查 `var(--x)` 是否定义，不会阻止这种“看起来在设色、实际没生效”。
-*/
 .app__model-select--stale {
   color: var(--warn);
-  border-color: var(--line2);
 }
 
 .app__model--empty {
@@ -395,19 +287,6 @@
   white-space: nowrap;
 }
 
-/*
- * 「跟随默认」时实际生效的模型名（紧跟触发按钮）。
- *
- * **这一格必须完整可读**：它的全部价值就是让人确认「现在到底在用什么」，
- * 截断等于没写。实测读数（1280×900，11px Cascadia Mono）：
- *   `deepseek-v4.1-flash` 自然宽 **122.5px**，旧的 `max-width: 16ch` 只有 **103px**
- *   → scrollWidth 122 / clientWidth 103，省略号落在第 9 个字形上，
- *   等宽字体下屏幕上就是两个杂点（操作者截图里的 `deepseek-v4.1-…` 变形）。
- *
- * 所以上限改成 `12em`（11px 下 = 132px，装得下 122.5px），并且仍是
- * **单行 + ellipsis**：极端长的自定义模型名最多被截，不会推宽工具栏。
- * `title` 恒为全名，悬停可读；窄屏整格隐藏（见下面的媒体查询）。
- */
 .app__model-hint {
   font-family: var(--font-mono);
   font-size: var(--fs-11);
@@ -419,7 +298,6 @@
   white-space: nowrap;
 }
 
-/* 窄屏：工具栏空间紧张，「跟随默认」的补充说明让位给可点的控件本身 */
 @media (max-width: 560px) {
   .app__model-hint {
     display: none;
@@ -431,27 +309,14 @@
   font-size: var(--fs-11);
   color: var(--text-faint);
   padding: 1px 6px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
+  border-radius: 999px;
+  background: var(--panel-2);
 }
 
+/* ---- 三栏 ---- */
 .app__body {
   display: grid;
-  /*
-   * 三档列宽（**唯一来源就在本文件**，见文件头的分层说明）：
-   * - ≥1181px：侧栏 / 主区 / 右栏；
-   * - 900–1180：右栏隐藏（`feature/notice.css` 里 `.f-panels { display: none }`），两列；
-   * - <900：单列，侧栏变成覆盖抽屉。
-   *
-   * 三档必须写在一起：`.app__body` 的规则散在两份样式表里时，**层与源顺序**
-   * 会让某一档静默失效。实测（2026-11）：这些覆盖曾写在 `features.css`（现已按关心点切成
- * `styles/feature/` 七片）的
-   * `@layer feature` 块内（该块从未闭合），而这里的基规则在层外 ——
-   * 未分层样式恒胜于任何层，于是 900px 与 390px 下仍是三列 252/1fr/268：
-   * 主区被压到 **252px**（等于侧栏宽度），第一列的位置放的是正文。
-   * 而整页 `scrollWidth` 并不超标、页面上也看不出「有东西被裁」——
-   * 只有量 `.app__main` 的宽度才看得见。
-   */
+  /* 三档列宽**只在这里定义**（侧栏 / 主区 / 右栏） */
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--rightbar-w);
   min-height: 0;
 }
@@ -465,7 +330,6 @@
     grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
   }
 
-  /* 侧栏收起时只剩一列：不能沿用两列（那会把主区挤到侧栏宽度） */
   .app__body--narrow {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -478,15 +342,7 @@
   }
 }
 
-/*
- * 手机端（<640px）：**动作落进拇指区**。
- *
- * 依据是 2026-11 手机实测（390×844 @DPR3）：侧栏抽屉关闭后，会话列表、设置、
- * 新建这三个入口只存在于 ☰ 抽屉里，也就是**每一次换会话都要「点左上角 → 点某一行」
- * 两步，而且先去屏幕最远处**。顶栏因此多出两个按钮：设置（齿轮）与新建（＋）。
- *
- * 只在这一档出现：宽屏上设置走侧栏底部、新建走侧栏顶部，顶栏再放一份就是重复入口。
- */
+/* 手机端两个常用入口（设置 / 新建）：只在这一档出现 */
 .app__head-set,
 .app__head-new {
   display: none;
@@ -499,21 +355,7 @@
   }
 }
 
-/*
- * 窄屏抽屉（<900px）：侧栏不再是一列，而是**覆盖在正文之上的浮层**。
- *
- * 为什么必须有它：那一档 `.f-sidebar { display: none }`，而 ☰ 只是切换
- * 「要不要渲染 Sidebar」——渲染了也一样被 CSS 藏起来，于是窄屏**完全没有会话入口**，
- * 按钮看起来「点了没反应」。
- *
- * 三条约束（缺一条就变成新的毛病）：
- * 1. **宽度有上限**（`min(84vw, var(--sidebar-w))`）：固定 252px 在 390 屏上会盖住
- *    三分之二的正文；
- * 2. **可滚动**（`overflow-y: auto`）：会话多时抽屉自己滚，不把遮罩撑出屏幕；
- * 3. 层级必须**低于设置弹窗**：弹窗（`.u-modal-scrim`）是 40，抽屉取 35、遮罩 34。
- *    取同值会按源顺序决胜——`app.css` 在 `ui.css` 之前被 import，于是弹窗会被
- *    抽屉盖住（真实浏览器里就是「设置打不开」）。
- */
+/* 窄屏抽屉：侧栏改成覆盖在正文之上的浮层 */
 .app__drawer {
   position: fixed;
   inset: 0 auto 0 0;
@@ -524,33 +366,24 @@
   overflow-y: auto;
   background: var(--panel);
   border-right: 1px solid var(--line2);
-  box-shadow: var(--shadow-pop);
+  border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+  box-shadow: var(--shadow-modal);
 }
 
-/* 抽屉里的侧栏要占满抽屉高度，而不是它自己在栅格里那一条 */
 .app__drawer > .f-sidebar {
   display: grid;
   height: 100%;
   min-height: 0;
-  border-right: 0;
 }
 
 .app__scrim {
   position: fixed;
   inset: 0;
   z-index: 34;
-  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  background: var(--scrim);
 }
 
-/*
- * 局域网口令门：覆盖整个界面。
- *
- * 盖住一切是**语义要求**而不是偷懒：此刻首屏那批请求全部 401，界面上的每一块都是
- * 「加载失败」——把它们露出来等于用七八种措辞说同一件事（没输口令）。
- * `z-index: 45` 高于设置弹窗的 40：口令门背后连弹窗都不该可交互。
- *
- * 卡片与弹窗同源（`--surface-raised` + `--shadow-modal`），不另造一层观感。
- */
+/* 局域网口令门：盖住一切（此刻背后每一块都是「加载失败」） */
 .app__gate {
   position: fixed;
   inset: 0;
@@ -565,10 +398,10 @@
 .app__gate-card {
   width: min(420px, 100%);
   display: grid;
-  gap: var(--sp-2);
-  padding: var(--sp-4);
+  gap: var(--sp-3);
+  padding: var(--sp-5);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   background: var(--surface-raised);
   box-shadow: var(--shadow-modal);
 }
@@ -581,29 +414,17 @@
 
 .app__main {
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto;  /*
-   * 列必须**显式夹住**，不能只写 `grid-template-rows`。
-   *
-   * 只声明行时，列是**隐式**列，其默认值是 `auto` —— 会被内部任何不可收缩内容的
-   * min-content 撑开，而 `min-width: 0` 在这条路径上**不管用**（它约束的是本元素的
-   * 盒子，不是网格轨道的尺寸计算）。
-   *
-   * 实测（2026-11，操作者报「右侧状态面板覆盖主聊天流内容」）：排队里有一条 767 字符
-   * 的指令、`.f-queue__text` 是 `white-space: nowrap`，于是这一列从 680px 被撑到
-   * **6672px**，整个主区横向伸到右栏底下，正文与工具行看起来像被右栏浮层遮住——
-   * 其实右栏是正常栅格列，是主区自己长出去了。同屏读数：
-   * `bodyCols=252px 680px 268px` 而 `mainCols=6672.66px`。
-   */
+  grid-template-rows: minmax(0, 1fr) auto;
+  /* 列必须显式夹住：只写 rows 时列是隐式 auto 轨 */
   grid-template-columns: minmax(0, 1fr);
   min-height: 0;
   min-width: 0;
-  border-left: 1px solid var(--line);
 }
 
 .app__foot {
-  padding: 2px var(--sp-2);
+  padding: 3px var(--sp-3);
   border-top: 1px solid var(--line);
-  background: var(--panel);
+  background: var(--bg);
   font-size: var(--fs-11);
   color: var(--text-faint);
   min-width: 0;
@@ -616,56 +437,35 @@
   text-overflow: ellipsis;
 }
 
-/**
- * 底栏 token 统计。
- *
- * `flex: none` 是必需的，不是装饰：底栏是 flex 行，`.app__mono`（cwd）会
- * 无限收缩。没有它时 token 读数会被压成一条竖线——
- * 实测同族事故：旧树的 `.bar-hint` 在 901px 被压成 12px 竖条、整条溢出 118px。
- * 读数必须完整可读，让出空间的应该是 cwd（它有 `text-overflow: ellipsis`）。
- */
 .app__tokens {
   flex: none;
   color: var(--text-dim);
   cursor: help;
 }
 
-/*
- * 顶栏与底栏的窄屏形态。
- *
- * 顶栏桌面形态是一个 flex 行：☰ / 品牌 / 标题 / 徽标 / spacer / 构建 / 设置 / 新建。
- * 模型切换已移到输入区工具栏，不在这一行里了。窄屏下顶栏**允许换行**
- * 并隐藏纯装饰项（品牌 / 构建），标题与按钮同排、靠 ellipsis 收口。
- * 底栏同理（cwd + token 读数 + 连接态）。
- */
+/* 窄屏形态 */
 @media (max-width: 560px) {
   .app__head {
     flex-wrap: wrap;
     row-gap: 2px;
-    padding: 2px var(--sp-2);
+    height: auto;
+    min-height: 42px;
+    padding: 4px var(--sp-2);
     font-size: var(--fs-11);
   }
 
-  /*
-   * 手机端每一行高度都是稀缺资源（390×844 的正文区只有 ~610px）：
-   * 顶栏按钮给到 28px 触控高度、底栏压到 1px 内边距，把省下的像素还给对话流。
-   */
   .app__head > .u-btn--sm {
     min-height: 28px;
   }
 
   .app__foot {
-    padding: 1px var(--sp-2);
+    padding: 2px var(--sp-2);
   }
 
-  /* 品牌与构建标识在窄屏是纯装饰：让位给标题 */
   .app__brand {
     display: none;
   }
 
-  /* 品牌隐藏时那个 `›` 前缀就成了孤儿（前面什么都没有），一并去掉。
-     选择器必须带上 `:not(.app__title--editing)` 才能压过上面那条
-     （同特异性时后者胜出）——只写 `.app__title::before` 实测无效。 */
   .app__title:not(.app__title--editing)::before {
     content: none;
   }
@@ -674,33 +474,16 @@
     display: none;
   }
 
-  /*
-   * 标题与顶栏按钮同排，靠 ellipsis 收口。
-   *
-   * 旧值是 `flex: 1 1 100%`（独占一行）：那会把顶栏顶到两行，而 390×844 上正文区
-   * 只剩 ~610px。`min-width: 6ch` 是 flex 收缩的下限——低于它宁可换行，
-   * 也不把标题压成一个字。
-   */
   .app__title {
     flex: 1 1 8ch;
     min-width: 6ch;
     max-width: none;
   }
 
-  /* spacer 在换行布局里会把后面的控件推到新一行，反而浪费整行 */
   .app__head .app__spacer {
     display: none;
   }
 
-  /*
-   * 模型下拉搬到输入区工具栏后，`.u-toolbar` 本身允许换行（`flex-wrap: wrap`），
-   * 所以这里**不再**需要旧顶栏那套 `width: 0; flex: 1 1 0` 的占满整行技巧——
-   * 那套技巧是专为「下拉与标题挤在同一条不换行的顶栏行」设计的，搬进会换行的
-   * 工具栏后反而会把控件拉满整行、挤掉「优化指令 / 压缩上下文」按钮。
-   * 工具栏里的宽度上限与 ellipsis 走 `.app__model-select` 的基础规则即可。
-   */
-
-  /* 底栏：换行，cwd 拿走一整行，读数与连接态排第二行 */
   .app__foot .u-row {
     flex-wrap: wrap;
     row-gap: 0;
@@ -710,15 +493,6 @@
     max-width: 100%;
   }
 
-  /*
-   * 底栏的 token 读数在窄屏占**整整一行**（它自带「↑45m ↓418k · 上下文 258k/800k (32%)
-   * · 缓存 96% · 含子任务」这种长串），实测把底栏从 23px 顶到 58px ——
-   * 而正文区在 390×844 的屏上只剩 ~500px 高。
-   *
-   * 取舍：**整条隐藏**，不是折两行。它承载的「上下文占用」在输入区上方的压缩按钮旁
-   * 仍有出路（点「压缩上下文」时后端会回一条含折叠条数的提示），而底栏的职责是
-   * 「我在哪、连没连上」——那两项必须留得下。
-   */
   .app__tokens {
     display: none;
   }
@@ -726,15 +500,23 @@
 
 .app__empty {
   display: grid;
-  place-content: center start;
+  place-content: center;
+  justify-items: center;
   gap: var(--sp-3);
   padding: var(--sp-5);
   color: var(--text-dim);
+  text-align: center;
 }
 
 .app__empty h1 {
-  font-family: var(--font-mono);
-  font-size: var(--fs-15);
+  font-family: var(--font-sans);
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--bright);
 }
 
+.app__empty p {
+  max-width: 42em;
+  color: var(--text-dim);
+}

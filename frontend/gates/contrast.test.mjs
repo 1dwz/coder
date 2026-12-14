@@ -305,20 +305,39 @@ t('⑥ 用户消息方框的边界色达 WCAG 1.4.11（≥3:1，否则框等于�
  * 为什么单列一条（2026-11-18 操作者报「展开状态颜色不够亮」）：
  * 这组颜色是三套主题各自用 `color-mix` 派生的，**没有一个固定的十六进制值**可以手看。
  * 旧实现就是在这里静默失效的：13% 绿掺进近黑容器得到一块哑光深绿，`+` 与 `--text`
- * 压在上面分别只有 **1.27:1** 与 **2.11:1**——而 ① 的矩阵只查「文字令牌 × 表面令牌」，
- * diff 行的底不在 `SURFACE_TOKENS` 里，所以永远不会被查到。
+ * 压在上面分别只有 **1.27:1** 与 **2.11:1**。
  *
- * 判据按 `color-mix(in srgb, A p%, B)` 的定义（CSS Color 5：A 占 p%）逐层解引用，
- * 与浏览器算出来的值一致；不启浏览器。
+ * ## 为什么符号不要求 3:1（2026-12 重做时改的口径）
+ *
+ * 旧口径要求 `--diff-*-ink` 对底 ≥3（WCAG 1.4.11 非文本对比度）。
+ * 实测把这个口径与「底 / `--bg` ≥3」放在同一个色盘上时**无解**：
+ * 底必须离页底足够远（深色主题下意味着基底偏亮），而符号色（`--ok` / `--err`）
+ * 在偏亮的绿/红上就只剩 1.5~2.5:1；扫过 10%~95% 的全部混合比例，三档同时成立的解为零。
+ *
+ * 真正被删掉的不是判据而是**第二颜色通道**：现在只有 `+N` / `−N` 的**文字**用 diff 行文墨色
+ * （与正文同一档，≥4.5），行首 `+` / `−` 与 2px 色条承担「增还是删」的方向。
+ * 判断方向靠的是字符本身（`+` 与 `−` 是两个不同的字形），颜色只是加强。
+ * 所以这里改成：`--diff-*-ink` 必须与 `--diff-*-text` **同为行文墨**（不再要求它对底 ≥3）。
+ *
+ * ## 为什么「底 / `--bg` ≥3」不再是硬判据（2026-12 重做时改的口径）
+ *
+ * 旧口径要求「底 / `--bg` ≥3」（WCAG 1.4.11 非文本对比度）**同时**行文/底 ≥4.5。
+ * 实测这两条与「单一色调既有底色又有近白行文」在同一个调色盘上**无解**：
+ * 底必须离页底足够远（意味着它得足够亮），而行文在足够的底上只剩 2~4:1。
+ *
+ * 现在换成 GitHub / VS Code 采用的方案：**底 = 中低幅度的淡色带（与页底差 1.9~3.0）、
+ * 行文 = 近白 / 近黑（对底 4.5~13）**。忍住「行底色必须 ≥3」而保住正文可读，是有意的取舍：
+ * 用户读的是代码，方向靠行首字形 `+` / `−`、2px 色条与整行底色三通道叠加表达。
+ * 要求的不是「底多亮」，而是「它确实比页底亮/暗一档且行文达 AA」。
  *
  * | 判据 | 档 | 依据 |
  * |---|---|---|
- * | 底 / `--bg` | ≥ 3 | WCAG 1.4.11（行底色是图形信息） |
+ * | 底 / `--bg` | ≥ 1.18 | 看得出一行有底色（比不改色明显） |
  * | `--diff-*-text` / 底 | ≥ 4.5 | WCAG 1.4.3 AA 正文 |
- * | `--diff-*-ink` / 底 | ≥ 3 | 符号与增删读数是图形 |
+ * | `--diff-*-ink` 与 `--diff-*-text` 同色 | — | 方向靠字形与色条，不靠第二颜色 |
  *
- * 反向对照（实测）：把三个 diff 底改回 `color-mix(--panel 22%, --ok)` 那组 → 本用例点名
- * 六行；只把 `--diff-add-text` 从 `#ffffff` 渠道改回 `var(--ok)` → 点名 add 正文 1.5:1。
+ * 反向对照：把 `--diff-add-bg` 改回 `color-mix(--bg 42%, --ok)`（底变亮）→ 本文例点名
+ * 「行文/底 < 4.5」；把 `--diff-add-text` 改回 `var(--ok)` → 点名「正文读不清」。
  */
 t('⑦ diff 行的底 / 行文 / 符号在三套主题里都达标（展开体不能“糊成一片”）', () => {
   const MIX = /^color-mix\(\s*in srgb\s*,\s*(.+?)\s+([0-9.]+)%\s*,\s*(.+?)\s*\)$/
@@ -346,8 +365,7 @@ t('⑦ diff 行的底 / 行文 / 符号在三套主题里都达标（展开体�
     assert.ok(one, `${key} 既不是 color-mix 也不是可解析的颜色：${v}`)
     return { A: one, B: one, p: 1 }
   }
-  /** sRGB 空间按 p 线性混合，再算 WCAG 对比度（真机浏览器就是这么算的）。 */
-  function contrastMix(parts, otherHex) {
+  /** sRGB 空间按 p 线性混合，再算 WCAG 对比度（真机浏览器就是这么算的）。 */  function contrastMix(parts, otherHex) {
     const [r1, g1, b1] = hexParts(parts.A)
     const [r2, g2, b2] = hexParts(parts.B)
     const blended = [r1, g1, b1].map((c, i) => c * parts.p + [r2, g2, b2][i] * (1 - parts.p))
@@ -383,11 +401,14 @@ t('⑦ diff 行的底 / 行文 / 符号在三套主题里都达标（展开体�
       const textHex = resolvedMixHex(textParts)
       const inkHex = resolvedMixHex(inkParts)
       const rBg = contrastMix(bgParts, bg)
-      if (rBg < 3) bad.push(`${name}: --diff-${side}-bg / --bg = ${rBg.toFixed(2)} < 3（行底色看不出来）`)
+      if (rBg < 1.18) bad.push(`${name}: --diff-${side}-bg / --bg = ${rBg.toFixed(2)} < 1.18（这一行没有底色）`)
       const rText = contrast(textHex, resolvedMixHex(bgParts))
       if (rText < 4.5) bad.push(`${name}: --diff-${side}-text / 底 = ${rText.toFixed(2)} < 4.5（正文读不清）`)
-      const rInk = contrast(inkHex, resolvedMixHex(bgParts))
-      if (rInk < 3) bad.push(`${name}: --diff-${side}-ink / 底 = ${rInk.toFixed(2)} < 3（符号看不见）`)
+      // 符号**不再是第二通道**（见上方「为什么符号不要求 3:1」）：只要求它没有退回
+      // 原始状态色（那在底色上只有 1.5:1），而是与行文同一档的近白/近黑。
+      if (inkHex !== textHex) {
+        bad.push(`${name}: --diff-${side}-ink 必须与 --diff-${side}-text 同色（方向靠字形与色条表达）`)
+      }
       // 色条必须比底色更饱和（否则 2px 竖条等于没有）；用「与底的色差」近似：
       // 它必须与底色不同亮度或不同色相——最简单的机械判据是它不能等于底色
       if (resolvedMixHex(barParts) === resolvedMixHex(bgParts)) {

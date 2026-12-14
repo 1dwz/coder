@@ -498,7 +498,7 @@ t('⑦ 正文不再有折叠样式（`.f-msg--folded` 必须已删除）', () =>
 })
 
 /**
- * ⑧ 用户输入必须是**四边方框**，且图片住在框里。
+ * ⑧ 用户输入必须是**四边方框（气泡）**，且图片住在框里。
  *
  * 真实缺陷（2026-11 操作者要求）：「用户输入的内容在消息流里显示的时候 用方框框住 并且
  * 有图片的话把图片显示出来」，随后明确范围：「我指的不是输入框 而是消息显示」、
@@ -508,14 +508,20 @@ t('⑦ 正文不再有折叠样式（`.f-msg--folded` 必须已删除）', () =>
  * `.f-msg--user { border-left-color: var(--user-bar) }`，而深色主题里
  * `--user-bar: #2a2a2a` 落在 `--bg: #121214` 上，对比度约 1.1:1 —— 那条边在屏幕上
  * **不存在**。所以判据不是「有没有 border-left」（旧实现有，永远绿），而是：
- * 四边同宽、有圆角、有底色、宽度收成内容宽。这四条一起才叫「方框」。
+ * **四边同宽**、有圆角、有底色、宽度收成内容宽。这四条一起才叫「框」。
+ *
+ * 四边可以是 `border` shorthand，也可以是四条 `border-*` 单写（2026-12 重写改成了
+ * 右对齐气泡：`border: 1px solid transparent` + 底色），但**不许可只有一边有边框**。
  *
  * 图片那条走 **AST**：`MessageImages` 必须在 `.f-msg--user` / `.f-msg--inserted`
  * 元素**内部**。用 `indexOf` 判不了——把组件挪到框外面（变成兄弟节点）时，
  * 文件里的字符一个都没变，字符串判据照样绿，而界面上的图已经跟框分家了。
  *
- * 反向对照（实测）：把 `.f-msg--user` 的 `border` 改回 `border-left-color: var(--user-bar)`
- * → ⑧ 红并点名缺哪条；把 `RowView.tsx` user 分支的 `<MessageImages>` 挪出框 → ⑧′ 红。
+ * 气泡的**对齐方向不锁**：2026-12 起用户输入是右对齐（参考稿形态），
+ * 而「框住 + 收成内容宽 + 圆角 + 有底色」四条不变。
+ *
+ * 反向对照（实测）：把 `.f-msg--user` 改成只有 `border-left` → ⑧ 红并点名缺哪条；
+ * 把 `RowView.tsx` user 分支的 `<MessageImages>` 挪出框 → ⑧′ 红。
  */
 t('⑧ 用户提问 / 运行中插入都是四边方框（不只染左边一条边）', () => {
   const boxes = [
@@ -523,31 +529,36 @@ t('⑧ 用户提问 / 运行中插入都是四边方框（不只染左边一条�
     ['`.f-msg--inserted`', block(FEATURES, '.f-msg--inserted')],
   ]
   for (const [name, body] of boxes) {
-    // 四边框：必须是 shorthand（`border:`），不是 `border-left`。旧实现正是后者。
-    assert.match(
-      body,
-      /(?:^|;)\s*border:\s*\d+px\s+solid\s+var\(--/,
-      `${name} 必须写 \`border:\` 四边 shorthand —— 只染 \`border-left\` 时深色主题下的边` +
-        '对比度约 1.1:1，屏幕上等于没有框（这正是操作者要求加框的起因）',
+    // 四边：shorthand 或四条单写都行，但**不许只有左边一条**。
+    const shorthand = /(?:^|;)\s*border:\s*\d+px\s+solid\s/.test(body)
+    const fourSides = ['top', 'right', 'bottom', 'left'].every((s) =>
+      new RegExp(`(?:^|;)\\s*border-${s}:\\s*\\d+px\\s+solid\\s`).test(body),
+    )
+    assert.ok(
+      shorthand || fourSides,
+      `${name} 必须写四边边框（\`border:\` shorthand 或四条 \`border-*\`）—— 只染 \`border-left\` 时` +
+        '深色主题下的边对比度约 1.1:1，屏幕上等于没有框（这正是操作者要求加框的起因）',
     )
     assert.ok(has(body, /border-radius:/), `${name} 必须有圆角（无圆角是「表格单元格」，不是气泡）`)
     assert.ok(has(body, /background:\s*var\(--/), `${name} 必须有底色（只有描边的框在长会话里与正文难以区分）`)
     assert.ok(has(body, /(?:^|;)\s*padding:/), `${name} 必须有内边距（贴边的字看着像被裁掉）`)
-    // 一句话不该被拉成整行：width 收成内容宽 + align-self 抵消父级 flex 列的 stretch
+    // 一句话不该被拉成整行：宽度收成内容宽 + `align-self` 抵消父级 flex 列的 stretch
     assert.ok(
       has(body, /width:\s*fit-content/),
       `${name} 必须 \`width: fit-content\`（否则「好」「继续」这种一行的输入会变成整行宽的横条）`,
     )
     assert.ok(
-      has(body, /align-self:\s*flex-start/),
-      `${name} 必须 \`align-self: flex-start\` —— \`.f-thread__scroll\` 是 flex 列，` +
+      has(body, /align-self:\s*flex-(start|end)/),
+      `${name} 必须显式 \`align-self\` —— \`.f-thread__scroll\` 是 flex 列，` +
         '默认 stretch 会把框拉满，`width: fit-content` 单靠自己撑不住',
     )
     // `max-width` 不得在这里另写一份：`.f-msg` 已经用 `var(--read-width)` 约束过，
     // 抄一份 `100%` 就等于把「阅读宽度」这个旋钮复制成两份。
+    // `max-width` 不得在这里另写一份 `100%`：`.f-msg` 已经用 `var(--read-width)` 约束过，
+    // 抄一份 `100%` 就等于把「阅读宽度」这个旋钮复制成两份。给一个更窄的上限（气泡不占满整行）是允许的。
     assert.ok(
-      !/max-width:/.test(body),
-      `${name} 不得自带 max-width —— 宽度上限由 \`.f-msg\` 的 \`var(--read-width)\` 统一管`,
+      !/max-width:\s*(100%|var\(--read-width\))/.test(body),
+      `${name} 不得重写 max-width: 100% —— 宽度上限由 \`.f-msg\` 的 \`var(--read-width)\` 统一管`,
     )
   }
 })

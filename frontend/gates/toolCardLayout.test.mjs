@@ -429,10 +429,18 @@ t('⑪ 折叠行的增/删读数分占两格、各自上色（`+3` 绿 / `−3` 
 t('⑦ 工具行归成密集列表：行间距为 0，相邻行之间有 1px 分隔线', () => {
   const stack = rule('.f-thread__tools')
   assert.match(stack, /gap:\s*0/,'`.f-thread__tools` 的 `gap` 必须是 0——空隙会把一列记录拆成十几张碎片')
-  assert.match(stack, /border-bottom:\s*1px solid/, '`.f-thread__tools` 必须有底边框（列表的收口）')
-  const open = stripCss(CSS).match(/\.f-thread__tools\s*>\s*\.f-tool\s*\{([^}]*)\}/)
-  assert.ok(open, '缺 `.f-thread__tools > .f-tool` 规则：行与行之间的分隔线没有实现')
-  assert.match(open[1], /border-bottom:\s*1px solid/, '行与行之间必须有 1px 分隔线')
+  assert.match(
+    stack,
+    /border:\s*1px solid|border-bottom:\s*1px solid/,
+    '`.f-thread__tools` 必须有边框（列表的收口 / 包围）',
+  )
+  // 分隔线：行与行之间必须有 1px 线。2026-12 重做后写成 `+ .f-tool` 邻接选择器
+  // （首行不画线、组内嵌套行也画），判据跟着改成「存在一条给相邻工具行加边线的规则」。
+  const divider = stripCss(CSS).match(
+    /\.f-thread__tools\s*>\s*\.f-tool[^{]*\{([^}]*)\}/,
+  )
+  assert.ok(divider, '缺 `.f-thread__tools > .f-tool …` 规则：行与行之间的分隔线没有实现')
+  assert.match(divider[1], /border-top:\s*1px solid/, '行与行之间必须有 1px 分隔线')
   // 渲染侧必须真的把连续工具行收进这个容器（判据不能只证明样式写对了）
   assert.match(stripJs(THREAD), /f-thread__tools/, 'Thread.tsx 必须把连续工具行收进 `.f-thread__tools`')
   assert.match(stripJs(THREAD), /groupToolRows/, 'Thread.tsx 必须按「连续工具行」分组（否则每条都是一个独立容器，分隔线会首尾相接成双线）')

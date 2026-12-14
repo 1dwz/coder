@@ -629,7 +629,7 @@ function LiveView({
    */
   return (
     <div className="f-live">
-      {groupLiveBlocks(blocks).map((g) =>
+      {groupLiveBlocks(blocks).map((g, i) =>
         g.tool ? (
           <LiveTools
             key={`ltools-${g.items[0]!.id}`}
@@ -638,7 +638,13 @@ function LiveView({
             sessionId={sessionId}
           />
         ) : (
-          <LiveBlock key={g.items[0]!.id} block={g.items[0]!} runId={runId} sessionId={sessionId} />
+          <LiveBlock
+            key={g.items[0]!.id}
+            block={g.items[0]!}
+            runId={runId}
+            sessionId={sessionId}
+            head={i === 0}
+          />
         ),
       )}
     </div>
@@ -704,15 +710,27 @@ function LiveBlock({
   block,
   runId,
   sessionId,
+  head = false,
 }: {
   block: Block
   runId: string
   sessionId: string
+  /** 本轮第一块：画头像 + 名字（与历史那条路径同一口径）。 */
+  head?: boolean
 }) {
   if (block.kind === 'text') {
     const html = renderMarkdown(block.text)
     return (
       <div className="f-msg f-msg--ai f-msg--live">
+        {head ? (
+          <div className="f-msg__head">
+            <span className="f-msg__avatar" aria-hidden="true">
+              C
+            </span>
+            <span className="f-msg__name">coder</span>
+            <span className="f-msg__running">· 生成中</span>
+          </div>
+        ) : null}
         <div className="f-msg__body f-md" dangerouslySetInnerHTML={{ __html: html }} />
       </div>
     )

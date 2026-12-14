@@ -1,8 +1,10 @@
 /*
- * 基础层：重置 + 排版基线 + 滚动条。**只写元素级规则**，组件样式一律在各 feature 下。
+ * 基础层：重置 + 排版基线 + 滚动条。只写元素级规则，组件样式一律在各 feature 下。
  *
- * 为什么不引 normalize.css：本应用是单页面板，需要重置的只有 margin/padding/box-sizing
- * 与表单控件的继承；一份 60 行的规则比一个包更好读，也不会在升级时改掉观感。
+ * 2026-12 重写要点：
+ * - 滚动条改成「几乎看不见」的细条（参考稿里滚动条不存在，只有内容）；
+ * - 焦点环改成 2px 半透明强调色 + 1px offset，键盘用户看得见、鼠标用户不被打断；
+ * - 中文字重统一 400，避免 Windows 下 YaHei 的合成粗体糊成一片。
  */
 
 @layer reset, tokens, base, ui, feature;
@@ -21,25 +23,12 @@
     margin: 0;
   }
 
-  /*
-   * 最低宽度兜底：360px = 手机端 1080×2420 物理像素 @DPR3 的 **CSS 宽度**，
-   * 也是窄屏布局实际可用下限。低于它时页面转为整页横滚（`documentElement.scrollWidth`
-   * 仍为 360），而不是被继续压碎——碎掉的布局比横向滚动难用得多。
-   *
-   * `calc(360px / var(--ui-scale, 1))`（2026-12，界面缩放）：`min-width` 是**布局长度**，
-   * 会被 `<html>` 上的 `zoom` 再乘一次——写死 360px 时 110% 档的**视觉**下限变成 396px，
-   * 于是 390px 视口永远多出 6px 横滚（线上实测 `scrollWidth=396 / clientWidth=390`，
-   * `dom-check` 与 `ui-polish-check` 的 390px 判据同批变红；量出来的溢出元素是
-   * `.app__top/.app__body/...` 一整列 396px 宽的容器，不是某个控件）。除一次 `--ui-scale`
-   * 之后 100/110/125/150% 四档的**视觉**下限都还是 360px；缩放在 100% 时与原值逐像素相同。
-   * `html` 与 `body` 两条都要除：body 少除一条，它自己就会撑破 html 的 327px 逻辑宽。
-   *
-   * 注意 `body { overflow: hidden }`（下面那条）会阻止 body 自己出滚动条，
-   * 所以横滚必须由 `html` 承担：`min-width` 在 html 上生效、`overflow-x` 留给 html。
-   */
+  /* 最低宽度兜底：360px 是手机端可用宽度下限，再窄就整页横滚而不是压碎布局。
+     `--ui-scale` 要除一次：`zoom` 会把这个布局长度再乘一遍。 */
   html {
     min-width: calc(360px / var(--ui-scale, 1));
     overflow-x: auto;
+    scrollbar-gutter: stable;
   }
 
   body {
@@ -49,6 +38,7 @@
     font-family: var(--font-sans);
     font-size: calc(var(--fs-13) * var(--font-scale, 1));
     line-height: var(--lh-body);
+    letter-spacing: 0.005em;
     -webkit-font-smoothing: antialiased;
     overflow: hidden; /* 滚动交给内部区域：整页滚动会让状态栏跑掉 */
   }
@@ -85,6 +75,7 @@
 
   button {
     cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
   }
 
   a {
@@ -101,54 +92,66 @@
   kbd,
   samp {
     font-family: var(--font-mono);
-    font-size: 0.95em;
+    font-size: 0.94em;
   }
 
   :focus-visible {
-    outline: 1px solid var(--accent);
+    outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
     outline-offset: 1px;
+    border-radius: var(--radius-sm);
   }
 
   ::selection {
-    background: color-mix(in srgb, var(--accent) 35%, transparent);
+    background: color-mix(in srgb, var(--accent) 32%, transparent);
+  }
+
+  /* 图片一律按像素渲染，避免缩略图发虚 */
+  img {
+    -webkit-user-drag: none;
   }
 }
 
 @layer base {
-  /* 终端里的滚动条是「细窄暗色」的，默认那根会打断色带 */
+  /* 细滚动条：默认那根在深色界面上是一条亮色竖杠，比内容还显眼 */
   * {
     scrollbar-width: thin;
     scrollbar-color: var(--line2) transparent;
   }
 
   *::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: 8px;
+    height: 8px;
   }
 
   *::-webkit-scrollbar-thumb {
     background: var(--line2);
-    border-radius: 6px;
-    border: 2px solid var(--bg);
+    border-radius: 8px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: var(--border-hover);
+    background-clip: content-box;
   }
 
   *::-webkit-scrollbar-track {
     background: transparent;
   }
 
-  /* 只在键盘操作时出现的跳转目标（无障碍）：鼠标用户看不到这层噪声。
-   *
-   * 焦点态放**左下角**，不是左上角：左上角正好压住顶栏的 ☰ 按钮，
-   * 于是「键盘用户按 Tab 聚焦跳转链接」之后，☰ 点不动了（Playwright 报元素被遮挡，
-   * 真人用鼠标点也点不到）——2026-10-27 e2e 实测抓到。左下角是空白区，不遮任何控件。
-   */
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  /* 键盘用户的跳转目标：只在聚焦时出现，落在左下角（左上角会压住 ☰） */
   .skip-link {
     position: absolute;
     left: -9999px;
     bottom: 0;
     z-index: 100;
-    background: var(--panel);
+    background: var(--panel-3);
     border: 1px solid var(--line2);
+    border-radius: var(--radius-sm);
     padding: var(--sp-2) var(--sp-3);
   }
 
@@ -157,7 +160,6 @@
     bottom: calc(var(--sp-6, 28px));
   }
 
-  /* 屏幕阅读器专用（视觉上不占位） */
   .sr-only {
     position: absolute;
     width: 1px;

@@ -979,13 +979,14 @@ export function Composer({ sessionId, cwd }: { sessionId: string; cwd: string })
             </>
           ) : (
             <>
-              <Button size="sm" tone="primary" className="f-composer__send" title="发送（Enter）" onClick={() => void submit('send')} disabled={!canSubmit || busy}>
+              <Button size="sm" tone="primary" className="f-composer__send" aria-label="发送" title="发送（Enter）" onClick={() => void submit('send')} disabled={!canSubmit || busy}>
                 {/*
-                  箭头带 `aria-hidden`：按钮的可访问名必须仍是「发送」——
-                  e2e 用 `getByRole('button', { name: /^(发送|排队)$/ })` 定位它，
-                  名字变成「↑ 发送」会让那条断言静默失效（它只在别的分支上通过）。
+                  圆形主操作的图标：可访问名由 `aria-label` 给出（仍是「发送」），
+                  箭头本身 aria-hidden —— 读屏/e2e 拿到的名字不会变成「↑」。
+                  文字标签用 `sr-only` 留在无障碍树与 DOM 里（e2e 按名字定位也靠它）。
                 */}
-                <span aria-hidden="true">↑</span> 发送
+                <span aria-hidden="true">↑</span>
+                <span className="f-composer__send-label">发送</span>
               </Button>
             </>
           )}
