@@ -11,12 +11,19 @@ import { Settings, type SettingsTab } from './ui/Settings'
 import { Sidebar } from './ui/Sidebar'
 import { Badge, Button, IconButton, Modal } from './ui/kit'
 
-type Route = { view: 'chat'; id: string | null } | { view: 'settings' }
+/**
+ * 路由。设置弹窗**带着当前会话**（`/settings?s=<id>`）：能力清单、角色选用、定时任务表单
+ * 都按会话取工作区，丢掉它就会变成「同一个人在这个页面上看到两份不同的能力」。
+ */
+type Route = { view: 'chat'; id: string | null } | { view: 'settings'; id: string | null }
 
 function parseRoute(): Route {
   const m = /^\/s\/([^/]+?)\/?$/.exec(window.location.pathname)
   if (m) return { view: 'chat', id: decodeURIComponent(m[1]!) }
-  if (window.location.pathname.startsWith('/settings')) return { view: 'settings' }
+  if (window.location.pathname.startsWith('/settings')) {
+    const s = new URLSearchParams(window.location.search).get('s')
+    return { view: 'settings', id: s || null }
+  }
   return { view: 'chat', id: null }
 }
 
@@ -40,7 +47,7 @@ export function App() {
   const [fontScale, setFontScale] = useState(() => Number(readPref(PREF.font, '1')) || 1)
 
   const { sessions, error: sessionsError, conn, reload: reloadSessions } = useSessions()
-  const currentId = route.view === 'chat' ? route.id : null
+  const currentId = route.id
   const session = useMemo(
     () => sessions.find((s) => s.id === currentId) ?? null,
     [sessions, currentId],
@@ -112,7 +119,13 @@ export function App() {
 
   const go = useCallback((next: Route) => {
     const url =
-      next.view === 'settings' ? '/settings' : next.id ? `/s/${encodeURIComponent(next.id)}` : '/'
+      next.view === 'settings'
+        ? next.id
+          ? `/settings?s=${encodeURIComponent(next.id)}`
+          : '/settings'
+        : next.id
+          ? `/s/${encodeURIComponent(next.id)}`
+          : '/'
     window.history.pushState({}, '', url)
     setRoute(next)
     setDrawer(false)
@@ -133,7 +146,7 @@ export function App() {
       onNew={(id) => go({ view: 'chat', id })}
       onSettings={() => {
         setTab('general')
-        go({ view: 'settings' })
+        go({ view: 'settings', id: currentId })
       }}
       onChanged={reloadSessions}
       onClose={() => setDrawer(false)}
@@ -178,7 +191,7 @@ export function App() {
               title="设置"
               onClick={() => {
                 setTab('general')
-                go({ view: 'settings' })
+                go({ view: 'settings', id: currentId })
               }}
             >
               ⚙
@@ -251,13 +264,15 @@ export function App() {
           <Settings
             tab={tab}
             onTab={setTab}
+            sessionId={currentId}
+            cwd={session?.cwd ?? null}
             theme={theme}
             onTheme={setTheme}
             density={density}
             onDensity={setDensity}
             fontScale={fontScale}
             onFontScale={setFontScale}
-            onClose={() => go({ view: 'chat', id: currentId })}
+            onOpenSession={(id) => go({ view: 'chat', id })}
           />
         </Modal>
       ) : null}

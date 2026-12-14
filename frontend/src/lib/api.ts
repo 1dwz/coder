@@ -9,22 +9,27 @@
  * 3. **类型只写后端确实下发的字段**（见 `types.ts` 的注释）。
  */
 import type {
-  AgentRow,
+  AgentsView,
   CommandCfg,
   FileEntry,
   GitView,
   Goal,
   Health,
-  McpServer,
   Msg,
   QueueItem,
+  RulesView,
   Run,
+  SchedulePreview,
   ScheduleRow,
+  McpServersView,
+  PluginsView,
   SessionRow,
   Settings,
-  SubagentRow,
-  TodoItem,
+  SubagentsView,
+  TasksView,
+  TodosView,
   Tokens,
+  ToolsView,
 } from './types'
 
 export class ApiError extends Error {
@@ -84,6 +89,16 @@ const q = (o: Record<string, string | number | boolean>) =>
 
 export type ImagePart = { mime: string; data: string }
 
+/** 新建定时任务的请求体（`routes/schedules.rs::ScheduleCreateReq`，`deny_unknown_fields`）。 */
+export type ScheduleDraft = {
+  title: string
+  cwd: string
+  prompt: string
+  kind: string
+  spec: string
+  enabled?: boolean
+}
+
 export const api = {
   health: () => get<Health>('/api/health'),
 
@@ -108,9 +123,9 @@ export const api = {
   tokens: (id: string) => get<Tokens>(`/api/sessions/${encodeURIComponent(id)}/tokens`),
   git: (id: string) => get<GitView>(`/api/sessions/${encodeURIComponent(id)}/git`),
   todos: (id: string) =>
-    get<{ todos?: TodoItem[] }>(`/api/sessions/${encodeURIComponent(id)}/todos`),
+    get<TodosView>(`/api/sessions/${encodeURIComponent(id)}/todos`),
   subagents: (id: string) =>
-    get<{ subagents?: SubagentRow[] }>(`/api/sessions/${encodeURIComponent(id)}/subagents`),
+    get<SubagentsView>(`/api/sessions/${encodeURIComponent(id)}/subagents`),
   goal: (id: string) => get<{ goal: Goal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`),
   goalCommand: (id: string, line: string) =>
     post<{ goal: Goal | null; run?: Run | null }>(
@@ -168,25 +183,54 @@ export const api = {
   // ---- 设置 / 目录 ----
   settings: () => get<Settings>('/api/settings'),
   saveSettings: (body: Partial<Settings>) => put<{ ok: boolean }>('/api/settings', body),
-  agents: () => get<AgentRow[] | { agents: AgentRow[] }>('/api/agents'),
-  selectAgent: (id: string) => post<{ ok: boolean }>('/api/agents/select', { id }),
-  mcpServers: () => get<McpServer[] | { servers: McpServer[] }>('/api/mcp/servers'),
+  agents: (sessionId?: string | null) =>
+    get<AgentsView>(sessionId ? `/api/agents?${q({ session_id: sessionId })}` : '/api/agents'),
+  selectAgent: (id: string, sessionId?: string | null) =>
+    post<{ selected: string }>(
+      '/api/agents/select',
+      sessionId ? { id, session_id: sessionId } : { id },
+    ),
+  mcpServers: () => get<McpServersView>('/api/mcp/servers'),
   mcpReload: () => post<{ ok: boolean }>('/api/mcp/reload'),
   mcpAction: (name: string, action: 'reconnect' | 'stop' | 'enabled', enabled?: boolean) =>
     post<{ ok: boolean }>(
       `/api/mcp/servers/${encodeURIComponent(name)}/${action}`,
       action === 'enabled' ? { enabled } : undefined,
     ),
-  plugins: () => get<McpServer[] | { servers: McpServer[] }>('/api/plugins/servers'),
+  plugins: () => get<PluginsView>('/api/plugins/servers'),
   pluginAction: (name: string, action: 'reconnect' | 'stop' | 'enabled', enabled?: boolean) =>
     post<{ ok: boolean }>(
       `/api/plugins/servers/${encodeURIComponent(name)}/${action}`,
       action === 'enabled' ? { enabled } : undefined,
     ),
-  schedules: () => get<ScheduleRow[] | { schedules: ScheduleRow[] }>('/api/schedules'),
-  runSchedule: (id: number) => post<{ ok: boolean }>(`/api/schedules/${id}/run`),
-  deleteSchedule: (id: number) => del<{ ok: boolean }>(`/api/schedules/${id}`),
+  // ---- 定时任务（时间字段是 Unix 秒，见 `types.ts`）----
+  schedules: () => get<{ tasks: ScheduleRow[]; limit: number }>('/api/schedules'),
+  createSchedule: (body: ScheduleDraft) => post<ScheduleRow>('/api/schedules', body),
+  updateSchedule: (id: string, body: Partial<ScheduleDraft>) =>
+    req<ScheduleRow>('PATCH', `/api/schedules/${encodeURIComponent(id)}`, body),
+  previewSchedule: (kind: string, spec: string) =>
+    post<SchedulePreview>('/api/schedules/preview', { kind, spec }),
+  runSchedule: (id: string) =>
+    post<{ ok: boolean; run_id?: string; session_id?: string }>(
+      `/api/schedules/${encodeURIComponent(id)}/run`,
+    ),
+  deleteSchedule: (id: string) => del<void>(`/api/schedules/${encodeURIComponent(id)}`),
   skills: () => get<{ skills?: unknown[] }>('/api/skills'),
+
+  // ---- 后台任务（只反映本次进程启动以来的任务）----
+  tasks: (status?: string, limit?: number) =>
+    get<TasksView>(
+      `/api/tasks?${q({ limit: limit ?? 20, ...(status ? { status } : {}) })}`,
+    ),
+  cancelTask: (id: string) =>
+    post<{ ok: boolean; id: string; message: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/cancel`,
+    ),
+
+  // ---- 清单（设置 → 能力）----
+  tools: (sessionId: string | null) =>
+    get<ToolsView>(`/api/tools?${q({ session_id: sessionId ?? '' })}`),
+  rules: (sessionId: string) => get<RulesView>(`/api/rules?${q({ session_id: sessionId })}`),
 
   // ---- 口令 ----
   login: (token: string) => post<{ ok: boolean }>('/api/auth', { token }),

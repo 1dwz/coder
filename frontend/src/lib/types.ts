@@ -110,24 +110,71 @@ export type Settings = {
   goal_max_token_budget: number
 }
 
+/** 角色行（`routes/agents.rs::row`）。`groups_declared=false` 才是「不限制」。 */
 export type AgentRow = {
   id: string
-  name?: string
+  name: string
   description?: string
-  builtin?: boolean
   when_to_use?: string
-  [k: string]: unknown
+  groups?: string[]
+  groups_declared?: boolean
+  allowed_mcp_servers?: string[] | null
+  file_restrictions?: { group: string; regex: string; description?: string }[]
+  selectable?: boolean
+  entry?: boolean
+  dispatchable?: boolean
+  builtin?: boolean
+  default?: boolean
+  source?: string | null
 }
 
-export type McpServer = {
-  name: string
-  status?: string
-  connected?: boolean
-  enabled?: boolean
-  tools?: number
-  error?: string | null
-  [k: string]: unknown
+export type AgentsView = {
+  root: string
+  selected: string
+  agents: AgentRow[]
+  /** 只有带 `session_id` 请求时才有：本会话角色已锁定（任务已开始过）。 */
+  locked?: boolean
+  session_selected?: string
 }
+
+/**
+ * MCP server 的一行（`mcp/calling.rs::status(cwd)`）。
+ *
+ * 判「在不在线」看 `status === 'connected'`；`tools` 是**工具名数组**，不是数量。
+ */
+export type McpServerRow = {
+  name: string
+  transport?: string
+  lifecycle?: string
+  whenUse?: string
+  enabled?: boolean
+  source?: string
+  configRoot?: string | null
+  status?: string
+  error?: string | null
+  tools?: string[]
+}
+
+/** 原生插件的一行（`plugins/calling.rs::status()`）。 */
+export type PluginRow = {
+  name: string
+  url?: string
+  vars_keys?: string[]
+  enabled?: boolean
+  status?: string
+  error?: string | null
+  tools?: string[]
+  has_instructions?: boolean
+}
+
+export type McpServersView = {
+  config_path: string
+  cwd: string
+  project_config_path?: string | null
+  servers: McpServerRow[]
+}
+
+export type PluginsView = { config_path: string; servers: PluginRow[] }
 
 export type Health = {
   status: string
@@ -144,7 +191,8 @@ export type Health = {
   residents: { list: { name: string; age_secs: number; stalled: boolean; panics: number }[] }
 }
 
-export type TodoItem = { id?: string; content?: string; text?: string; status?: string; [k: string]: unknown }
+/** 待办一项（`todo::execute` 的 `json!` 键：`id` / `content` / `status`）。 */
+export type TodoItem = { id: string; content: string; status: string }
 export type GitView = {
   branch?: string
   ahead?: number
@@ -153,23 +201,137 @@ export type GitView = {
   changes?: { xy?: string; path?: string }[]
   [k: string]: unknown
 }
+/**
+ * 队友名册的一行（`subagent::report::list` 的 `teammates[]`）。
+ *
+ * **导航键是 `session_id`**，不是 `id`：队友就是一条普通会话，后端不给 `id` 别名。
+ */
 export type SubagentRow = {
-  id?: string
-  name?: string
-  title?: string
-  status?: string
-  summary?: string
-  [k: string]: unknown
+  session_id: string
+  name: string
+  role?: string
+  created_at?: string
+  updated_at?: string
+  run_id?: string | null
+  status?: string | null
+  phase?: string | null
+  summary?: string | null
 }
+
+/**
+ * 定时任务（`db/scheduled.rs::ScheduledTask`）。
+ *
+ * 字段时间**全是 Unix 秒**（`next_run_at` / `last_run_at`），不是 ISO 串；
+ * 标题字段叫 `title`、指令字段叫 `prompt`、排期表达式叫 `spec`——没有
+ * `instruction` / `cron` / `next_run` 这几个名字（2026-12 曾按旧前端那样猜过一次，
+ * 结果整块列表只剩空白行）。`contract` 门禁现在钉着这层对应关系。
+ */
 export type ScheduleRow = {
-  id: number
+  id: string
+  title: string
   cwd: string
-  instruction: string
-  cron?: string
-  enabled?: boolean
-  next_run?: string | null
-  last_run?: string | null
-  [k: string]: unknown
+  prompt: string
+  kind: string
+  spec: string
+  enabled: boolean
+  next_run_at: number
+  session_id?: string
+  last_run_at?: number
+  last_run_id?: string
+  last_error?: string
+  last_skip_at?: number
+  last_skip_reason?: string
+  run_count: number
+  created_at: string
+  updated_at: string
+  last_run_status?: string | null
+  last_run_error?: string | null
+}
+
+/** 排期预览（`POST /api/schedules/preview` 的返回体）。 */
+export type SchedulePreview = {
+  valid: boolean
+  message?: string
+  kind?: string
+  spec?: string
+  next_runs?: number[]
+}
+
+/** 后台任务（`tools/tasks/mod.rs::list_snapshots` 的一行）。时间字段是 Unix 秒。 */
+export type TaskRow = {
+  id: string
+  command: string
+  status: string
+  exit_code?: number | null
+  pid?: number | null
+  timeout: number
+  created_at: number
+  started_at?: number | null
+  ended_at?: number | null
+  duration_ms: number
+  active: boolean
+  stdout_bytes: number
+  stderr_bytes: number
+  stdout_tail: string
+  stderr_tail: string
+  output_truncated: boolean
+  session_id?: string | null
+  run_id?: string | null
+}
+
+export type TasksView = {
+  tasks: TaskRow[]
+  stats: { total: number; running: number }
+  durable: boolean
+}
+
+/** 工具清单的一行（`tool_catalog` + MCP/插件工具；`group` 由服务端给）。 */
+export type ToolRow = {
+  name: string
+  description: string
+  group?: string
+  dynamic?: boolean
+  mcp?: boolean
+  plugin?: boolean
+}
+
+export type ToolsView = {
+  tools: ToolRow[]
+  mcp_tools: ToolRow[]
+  plugin_tools: ToolRow[]
+  dynamic_tools?: string[]
+}
+
+/** 规则清单的一行（`rules::collect` 的投影，`layer` 是「全局 / 工作区 / 对话」）。 */
+export type RuleRow = {
+  name: string
+  description: string
+  apply: string
+  alwaysApply: boolean
+  globs: string[]
+  layer: string
+  source: string
+  bytes: number
+  preview: string
+}
+
+export type RulesView = { cwd: string; rules: RuleRow[] }
+
+/** 待办清单（`GET /api/sessions/:id/todos`）。`todos:null` = 这个会话还没建过清单。 */
+export type TodosView = {
+  ok: boolean
+  todos: { todos?: TodoItem[]; total?: number; completed?: number; cancelled?: number } | null
+  active?: boolean
+  run_exists?: boolean
+  run_id?: string
+  updated_at?: string
+}
+
+/** 队友名册（`GET /api/sessions/:id/subagents`）。 */
+export type SubagentsView = {
+  teammates: SubagentRow[]
+  active: number
+  limits: { max_active: number; max_teammates: number; max_depth: number }
 }
 
 /** 运行期块（SSE 归约后的投影；与后端 `BlockStart/Delta/Done` 的 data 字段同名） */

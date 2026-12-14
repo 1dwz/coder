@@ -37,6 +37,55 @@ export function fmtWhen(iso: string): string {
   return d.getFullYear() === new Date(now).getFullYear() ? md : `${d.getFullYear()}-${md}`
 }
 
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+/**
+ * Unix 秒 → 「今天 09:00 / 明天 09:00 / 12-16 09:00」。
+ *
+ * 定时任务的到点时刻是**服务端算好的 Unix 秒**（`next_run_at`），不是 ISO 串，
+ * 也不是「几分钟后」这种相对量：用户判断 cron 写没写对，靠的是具体钟点。
+ */
+export function fmtAt(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 0) return '—'
+  const d = new Date(secs * 1000)
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  const today = new Date()
+  const sameDay = (a: Date, b: Date) => a.toDateString() === b.toDateString()
+  if (sameDay(d, today)) return `今天 ${hm}`
+  if (sameDay(d, new Date(today.getTime() + 86_400_000))) return `明天 ${hm}`
+  const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+  return d.getFullYear() === today.getFullYear() ? `${md} ${hm}` : `${d.getFullYear()}-${md} ${hm}`
+}
+
+/** Unix 秒 → 「3 小时后 / 5 分钟前」（到点时刻的远近，与 `fmtAt` 搭配读）。 */
+export function fmtRelative(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 0) return ''
+  const diff = secs * 1000 - Date.now()
+  const abs = Math.abs(diff)
+  const after = diff >= 0
+  if (abs < 60_000) return after ? '即将' : '刚刚'
+  const mins = Math.round(abs / 60_000)
+  if (mins < 60) return after ? `${mins} 分钟后` : `${mins} 分钟前`
+  const hours = Math.round(abs / 3_600_000)
+  if (hours < 24) return after ? `${hours} 小时后` : `${hours} 小时前`
+  const days = Math.round(abs / 86_400_000)
+  return after ? `${days} 天后` : `${days} 天前`
+}
+
+/** 毫秒 → `840ms` / `3.2s` / `12s` / `1m30s` / `2h5m`（服务端已算好 `duration_ms`，不自己相减）。 */
+export function fmtDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  const s = ms / 1000
+  if (s < 10) return `${s.toFixed(1)}s`
+  if (s < 60) return `${Math.round(s)}s`
+  const m = Math.floor(s / 60)
+  const rest = Math.round(s % 60)
+  if (m < 60) return rest ? `${m}m${rest}s` : `${m}m`
+  const h = Math.floor(m / 60)
+  return m % 60 ? `${h}h${m % 60}m` : `${h}h`
+}
+
 export function shortPath(p: string, keep = 3): string {
   const parts = p.replace(/\\/g, '/').split('/').filter(Boolean)
   if (parts.length <= keep) return parts.join('/')

@@ -1,8 +1,10 @@
-/** 右栏：待办 / 队友（子代理）/ Git / 运行时读数。全部是服务端读数，客户端只投影。 */
+/** 右栏：待办 / 队友 / 后台任务 / Git / 运行时读数。全部是服务端读数，客户端只投影。 */
+import { useState } from 'react'
+
 import { api } from '../lib/api'
-import { fmtBytes, pickArray } from '../lib/fmt'
-import { usePoll } from '../lib/hooks'
-import type { GitView, SessionRow, SubagentRow, TodoItem } from '../lib/types'
+import { fmtAt, fmtBytes, fmtDuration } from '../lib/fmt'
+import { describeError, usePoll } from '../lib/hooks'
+import type { GitView, SessionRow, SubagentRow, TaskRow } from '../lib/types'
 
 const MARK: Record<string, string> = {
   pending: '○',
@@ -11,28 +13,61 @@ const MARK: Record<string, string> = {
   cancelled: '✕',
 }
 
-export function Aside({ session, onPickSession }: { session: SessionRow | null; onPickSession: (id: string) => void }) {
+/** 命令只显示首行：多行命令在 140px 宽的卡片里会把整块顶长。 */
+export function firstLine(s: string, max = 90): string {
+  const line = (s ?? '').split('\n')[0] ?? ''
+  return line.length > max ? `${line.slice(0, max)}…` : line
+}
+
+export function Aside({
+  session,
+  onPickSession,
+}: {
+  session: SessionRow | null
+  onPickSession: (id: string) => void
+}) {
   const sid = session?.id ?? ''
   const todos = usePoll(
-    async () => (sid ? pickArray<TodoItem>(await api.todos(sid)) : []),
+    async () => (sid ? await api.todos(sid) : null),
     [sid],
     5000,
     Boolean(sid),
   )
   const subs = usePoll(
-    async () => (sid ? pickArray<SubagentRow>(await api.subagents(sid)) : []),
+    async () => (sid ? await api.subagents(sid) : null),
     [sid],
     5000,
     Boolean(sid),
   )
+  // 后台任务只活在**本次进程**里（`durable:false`），所以没有会话也要能看：它是
+  // 整台机器的读数，不是某个会话的读数。
+  const tasks = usePoll(() => api.tasks('running', 10), [], 4000)
   const git = usePoll(async () => (sid ? await api.git(sid) : null), [sid], 8000, Boolean(sid))
   const health = usePoll(() => api.health(), [], 6000)
 
-  const todoList: TodoItem[] = todos.data ?? []
+  const [killErr, setKillErr] = useState<string | null>(null)
+  const [killing, setKilling] = useState<string | null>(null)
+
+  const todoList = todos.data?.todos?.todos ?? []
   const done = todoList.filter((t) => t.status === 'completed').length
-  const subsList: SubagentRow[] = subs.data ?? []
+  const stale = todos.data?.todos ? todos.data.active === false : false
+  const subsList: SubagentRow[] = subs.data?.teammates ?? []
+  const running: TaskRow[] = tasks.data?.tasks ?? []
   const g: GitView | null = git.data ?? null
   const h = health.data
+
+  const kill = async (id: string) => {
+    setKilling(id)
+    setKillErr(null)
+    try {
+      await api.cancelTask(id)
+      tasks.reload()
+    } catch (e) {
+      setKillErr(describeError(e))
+    } finally {
+      setKilling(null)
+    }
+  }
 
   return (
     <aside className="aside" aria-label="会话读数">
@@ -43,6 +78,7 @@ export function Aside({ session, onPickSession }: { session: SessionRow | null; 
             {todoList.length ? `${done}/${todoList.length}` : '—'}
           </span>
         </div>
+        {stale ? <p className="set__rowhint">上次任务留下的清单</p> : null}
         {todoList.length === 0 ? (
           <p className="set__rowhint">没有待办清单</p>
         ) : (
@@ -53,7 +89,7 @@ export function Aside({ session, onPickSession }: { session: SessionRow | null; 
                 className={`todo${t.status === 'completed' ? ' todo--done' : t.status === 'in_progress' ? ' todo--doing' : ''}`}
               >
                 <span className="todo__mark">{MARK[t.status ?? ''] ?? '○'}</span>
-                <span>{String(t.content ?? t.text ?? '')}</span>
+                <span>{t.content}</span>
               </li>
             ))}
           </ul>
@@ -63,27 +99,65 @@ export function Aside({ session, onPickSession }: { session: SessionRow | null; 
       <section className="card">
         <div className="card__head">
           <span className="card__title">队友</span>
-          <span className="card__meta">{subsList.length || '—'}</span>
+          <span className="card__meta">
+            {subsList.length ? `${subs.data?.active ?? 0}/${subsList.length}` : '—'}
+          </span>
         </div>
         {subsList.length === 0 ? (
           <p className="set__rowhint">没有派出的队友</p>
         ) : (
           <ul className="list">
-            {subsList.map((s, i) => (
-              <li key={s.id ?? i} className="list__row">
-                <b
-                  style={{ cursor: s.id ? 'pointer' : undefined }}
-                  onClick={() => s.id && onPickSession(s.id)}
-                  title={s.summary ?? ''}
+            {subsList.map((s) => (
+              <li key={s.session_id} className="list__row">
+                <button
+                  type="button"
+                  className="linkbtn"
+                  onClick={() => onPickSession(s.session_id)}
+                  title={s.summary ?? s.role ?? ''}
                 >
-                  {s.title ?? s.name ?? s.id}
-                </b>
+                  {s.name || s.session_id}
+                </button>
                 <span className="app__grow" />
-                <span className="badge">{s.status ?? ''}</span>
+                <span className="badge">{s.status ?? '—'}</span>
               </li>
             ))}
           </ul>
         )}
+      </section>
+
+      <section className="card">
+        <div className="card__head">
+          <span className="card__title">后台任务</span>
+          <span className="card__meta">
+            {tasks.data ? `${tasks.data.stats.running}/${tasks.data.stats.total}` : '—'}
+          </span>
+        </div>
+        {killErr ? <p className="notice notice--err">{killErr}</p> : null}
+        {running.length === 0 ? (
+          <p className="set__rowhint">没有在跑的后台命令</p>
+        ) : (
+          <ul className="list">
+            {running.map((t) => (
+              <li key={t.id} className="taskrow">
+                <span className="taskrow__cmd mono" title={t.command}>
+                  {firstLine(t.command)}
+                </span>
+                <span className="taskrow__meta">{fmtDuration(t.duration_ms)}</span>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  disabled={killing === t.id}
+                  onClick={() => void kill(t.id)}
+                >
+                  {killing === t.id ? '终止中' : '终止'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {tasks.data && !tasks.data.durable ? (
+          <p className="set__rowhint">只含本次进程启动以来的任务</p>
+        ) : null}
       </section>
 
       <section className="card">
@@ -135,6 +209,8 @@ export function Aside({ session, onPickSession }: { session: SessionRow | null; 
             <dd className="mono">{fmtBytes(h.rss_bytes)}</dd>
             <dt>构建</dt>
             <dd className="mono">{h.frontend_build ?? h.version}</dd>
+            <dt>启动</dt>
+            <dd className="mono">{h.uptime_secs > 0 ? fmtAt(Math.round(Date.now() / 1000) - h.uptime_secs) : '—'}</dd>
           </dl>
         )}
       </section>

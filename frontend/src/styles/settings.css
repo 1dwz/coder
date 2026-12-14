@@ -141,6 +141,178 @@
   white-space: nowrap;
 }
 
+/* ============================ 能力清单（工具 / 规则） ============================ */
+
+.invg {
+  margin-bottom: 14px;
+}
+
+.invg__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+
+.invg__name {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-dim);
+  letter-spacing: 0.02em;
+}
+
+.inv {
+  padding: 4px 0;
+}
+
+.inv > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  padding: 3px 0;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  list-style: none;
+}
+
+.inv > summary::-webkit-details-marker {
+  display: none;
+}
+
+.inv > summary::before {
+  content: '›';
+  flex: none;
+  color: var(--text-faint);
+  transition: transform 120ms ease;
+}
+
+.inv[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.inv > summary:hover .inv__title {
+  color: var(--accent);
+}
+
+.inv__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inv__body {
+  margin: 2px 0 6px 18px;
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.inv__preview {
+  margin: 0 0 6px 18px;
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+}
+
+/* ============================ 计划任务控件 ============================ */
+
+.sched__line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+
+.sched__label {
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}
+
+.sched__num {
+  width: 84px;
+}
+
+.sched__block {
+  margin: 14px 0 4px;
+}
+
+.sched__head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.sched__adv {
+  margin: 6px 0 2px;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.chip--on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  color: var(--text);
+}
+
+.chip__x {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+  line-height: 1;
+}
+
+.chip__x:hover {
+  color: var(--err);
+}
+
+.sched__summary {
+  display: grid;
+  gap: 2px;
+  margin: 12px 0 6px;
+}
+
+.sched__preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 6px 0 4px;
+}
+
+.sched__bad {
+  font-size: var(--fs-xs);
+  color: var(--err);
+}
+
+.sched__actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 /* ============================ 口令门 ============================ */
 
 .gate {
