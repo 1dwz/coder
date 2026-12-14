@@ -280,8 +280,17 @@ if ($info.sha -ne $headSha) { $fail += "build-info.sha=$($info.sha) 与本地 HE
 if ($info.dirty -and -not $AllowDirty) { $fail += '云端构建标记为 dirty（源码在云端被改过？）' }
 $bytes = [System.IO.File]::ReadAllBytes($exe)
 $hay = [System.Text.Encoding]::Latin1.GetString($bytes)
-if ($hay.IndexOf($headShort, [StringComparison]::Ordinal) -lt 0) {
-    $fail += "coder.exe 里找不到 $headShort（CODER_BUILD 未嵌入该提交？）"
+# ③ 二进制里必须真的含 CODER_BUILD。**比对对象取 build-info.json 里声明的 short，
+# 不是本地的 `git rev-parse --short`**：short 的位数取决于该仓库的对象库（本地 7 位冲突时
+# git 给 8 位，云端浅克隆给 7 位）。2026-12-14 真实踩到：本地 `db46798d`、云端烘进
+# `db46798`，拿本地那串去搜二进制会误报「未嵌入 CODER_BUILD」，把一个好产物丢掉重编。
+$embedded = [string]$info.short
+if (-not $embedded) {
+    $fail += 'build-info.json 没有 short 字段，无法做字节层校验'
+} elseif (-not $headSha.StartsWith($embedded)) {
+    $fail += "build-info.short=$embedded 不是本地 HEAD=$headSha 的前缀"
+} elseif ($hay.IndexOf($embedded, [StringComparison]::Ordinal) -lt 0) {
+    $fail += "coder.exe 里找不到 $embedded（CODER_BUILD 未嵌入该提交？）"
 }
 if ($fail.Count -gt 0) {
     $fail | ForEach-Object { Warn "✗ $_" }
@@ -338,10 +347,14 @@ if ($Deploy) {
         exit 1
     }
     # 部署后的**真实**版本读数：新进程自报的 build 必须等于刚下的这个 commit。
-    # 不核对这一步，「新版本已部署」提示是否消除就只能靠刷页面猜。
+    # 判据用哪个字段：`build`（后端烘进的 CODER_BUILD）优先，没有则看 `frontend_build`
+    # （内嵌前端包的 __BUILD__）。两者**都没有**时如实报出来，不要拿一句「已生效」代替核对。
     $liveBuild = $healthy.build
+    if (-not $liveBuild) { $liveBuild = $healthy.frontend_build }
     & $log "部署生效：/api/health build=$liveBuild（期望 $headShort）"
-    if ($liveBuild -and $liveBuild -notlike "$headShort*") {
+    if (-not $liveBuild) {
+        Warn "/api/health 没给 build / frontend_build：无法核对部署是否真的生效（看门狗可能还没重启）"
+    } elseif (-not ($headSha.StartsWith("$liveBuild") -or "$liveBuild".StartsWith($headShort))) {
         Warn "/api/health 报 build=$liveBuild，期望 $headShort —— 可能看门狗尚未完成重启，稍后自查"
     } else {
         Note ("✓ 部署已生效：/api/health build=$liveBuild（全程 {0:N1}s）" -f ((Get-Date) - $t0).TotalSeconds)

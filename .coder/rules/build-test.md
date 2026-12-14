@@ -14,7 +14,11 @@
   `-AllowDirty` 可放行，但产物不含那些改动。
 - **产物校验三层，任一不过就拒部署**：`build-info.json` 的 sha == 本地 HEAD、云端未标记 dirty、
   二进制里含短 sha（`CODER_BUILD` 是 `option_env!` 编进去的字符串）。
-- **部署后核对真实读数**：`/api/health` 的 `build` 必须等于刚下载的那个 commit。
+  **短 sha 一律取 `build-info.json.short` 去搜，不要拿本地 `git rev-parse --short`**：它的位数
+  取决于对象库（本地 7 位冲突时给 8 位、云端浅克隆给 7 位），2026-12-14 真实报过
+  “coder.exe 里找不到 db46798d” 而二进制里有的是 `db46798`（好产物被当成验不过）。
+- **部署后核对真实读数**：`/api/health` 的 `build`（没有则 `frontend_build`）必须是本次 commit
+  的前缀；两个字段都拿不到时如实报“无法核对”，不要用一句“已生效”代替。
 - **缓存属于仓库 + ref**：迭代期固定 `origin/main`，不要换仓库名或分支——换了缓存清零，下一轮冷跑。
 
 ## 部署：看门狗接管
