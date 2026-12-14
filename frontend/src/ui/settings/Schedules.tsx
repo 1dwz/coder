@@ -157,6 +157,8 @@ export function Schedules({
       secs: intervalSeconds(form.amount, form.unit),
       times: form.times,
       days: form.days,
+      advanced: form.advanced,
+      rawSpec: form.rawSpec,
     })
     if (problem) {
       setErr(problem)

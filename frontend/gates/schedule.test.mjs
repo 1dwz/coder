@@ -114,6 +114,10 @@ t('⑩ 保存前自检：拦住空标题 / 空目录 / 空指令 / 太密的间�
   )
   assert.match(validateForm({ ...base, kind: 'cron', times: [] }) ?? '', /时间点/)
   assert.match(validateForm({ ...base, kind: 'cron', days: [] }) ?? '', /星期/)
+  // 高级（直接写 cron）：时间点/星期不参与，改看 rawSpec
+  const adv = { ...base, kind: 'cron', times: [], days: [], advanced: true }
+  assert.match(validateForm({ ...adv, rawSpec: '  ' }) ?? '', /cron 表达式/)
+  assert.equal(validateForm({ ...adv, rawSpec: '0 9 * * 1-5' }), null)
 })
 
 let failed = 0

@@ -171,6 +171,9 @@ export function validateForm(args: {
   times: string[]
   /** 定时模式的星期 */
   days: number[]
+  /** 定时模式里选了「直接写 cron」：此时时间点/星期不参与，改看 `rawSpec` */
+  advanced?: boolean
+  rawSpec?: string
 }): string | null {
   if (!args.title.trim()) return '标题不能为空'
   if (!args.cwd.trim()) return '工作目录不能为空（必须是绝对路径）'
@@ -180,6 +183,7 @@ export function validateForm(args: {
     if (args.secs > MAX_INTERVAL_SECS) return '间隔不能超过 366 天'
     return null
   }
+  if (args.advanced) return (args.rawSpec ?? '').trim() ? null : 'cron 表达式不能为空'
   const times = normalizeTimes(args.times)
   if (times.length === 0) return '至少加一个时间点'
   if (args.days.length === 0) return '至少选一个星期'
