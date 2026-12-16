@@ -938,6 +938,8 @@ mod tool_names;
 
 /// 重启恢复：停在「等用户作答」上的任务继续等（见模块文档）。
 mod ask_resume;
+/// 模型热切换：每个工具轮把库里的配置同步进本轮（从 `run_loop` 的循环首段抽出）。
+mod model_sync;
 /// 轮次循环的配套判据（续写提示 / carry 落库 / 注入标记），见模块文档。
 mod round_support;
 mod run_loop;

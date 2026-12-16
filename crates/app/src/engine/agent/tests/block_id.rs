@@ -243,7 +243,14 @@ async fn tool结果落库后广播block_persisted且id与落库行一致() {
 fn 主循环不得设轮次上限() {
     for (name, src) in [
         ("round_support.rs", include_str!("../round_support.rs")),
-        ("run_loop.rs", include_str!("../run_loop.rs")),
+        (
+            "run_loop.rs + model_sync.rs",
+            concat!(
+                include_str!("../run_loop.rs"),
+                "\n",
+                include_str!("../model_sync.rs")
+            ),
+        ),
     ] {
         // 只认**代码行**：注释里出现 `MAX_ROUNDS` 是在记录这段历史，不是引入上限。
         let offending: Vec<&str> = src
