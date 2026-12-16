@@ -292,7 +292,7 @@ fn token读数读失败不得压成零() {
 /// 反向对照：把任一处改回 `run_event_max_seq(&…).unwrap_or(0)` → 本条红。
 #[test]
 fn 事件游标读失败不得压成零() {
-    let src = include_str!("runs.rs");
+    let src = concat!(include_str!("runs.rs"), "\n", include_str!("runs/sse.rs"));
     assert!(
         !src.contains("run_event_max_seq(&run_id).unwrap_or(0)"),
         "`run_status` 把事件游标读失败压成 0——前端会以为是「还没事件」并从头重放"
@@ -4063,7 +4063,7 @@ fn 插件保存的写盘失败必须报500而不是400() {
 /// 第 2 条断言红（判据串用 `concat!` 拼，源码里不留完整字面量，避免自指假绿）。
 #[test]
 fn sse要先订阅再重放() {
-    let src = include_str!("runs.rs");
+    let src = concat!(include_str!("runs.rs"), "\n", include_str!("runs/sse.rs"));
     let sub_at = src
         .find(concat!("let mut live = state.runs.", "subscribe(&run_id)"))
         .expect("找不到「重放前先订阅」那一行（改名后本判据失联）");
