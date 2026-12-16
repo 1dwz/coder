@@ -13,9 +13,9 @@
 //!   （[`decide`]）。旧版的 `RULES` 把「含糊处写成『待确认：…』」当成正确写法教给模型，
 //!   于是用户拿到的往往是一条自己还得再做决定才能执行的草稿。
 //! - **弱模型的不合格要补救**：小参数量模型最常见的两种不合格是「产物为空 / 参数被截断」
-//!   与「产物里还留着提问」。一次追问（[`repair::REPAIR_EMPTY`] / [`repair::REPAIR_QUESTIONS`]）能用极小的
+//!   与「产物里还留着提问」。一次追问（`REPAIR_EMPTY` / `REPAIR_QUESTIONS`）能用极小的
 //!   额外开销把成功率拉回来；追问同样受同一个硬墙约束，且最多一次（[`POLISH_MAX_REPAIRS`]）。
-//! - **用哪个模型由用户定**：`settings::Purpose::Polish` 那条链（优化模型 → 默认模型 →
+//! - **用哪个模型由用户定**：`config::settings::Purpose::Polish` 那条链（优化模型 → 默认模型 →
 //!   首个可用模型），绑定键是 `llm_polish_model`。它是短输出辅助调用，不该被迫跑在主对话
 //!   那个最大最慢的模型上。
 //! - **只读**：本模块不改库、不写消息、不建 run。用户点按钮只是「改写草稿」，改写结果回填
@@ -23,7 +23,7 @@
 //!   从没发过的消息。
 //! - **上下文由宿主拼**：模型不该自己探索工作区（那要工具、要多轮、要几十秒）。宿主把
 //!   `AGENTS.md` + 全部规则正文 + 全部记忆正文 + 最近对话尾段一次性拼进 system，一次调用
-//!   拿到结果。收集口径与主对话同一份（`rules::collect` / `memory::collect`），但
+//!   拿到结果。收集口径与主对话同一份（`prompt::rules::collect` / `prompt::memory::collect`），但
 //!   **渲染档位是有意不同的**：polish 给全量正文，主对话给「索引 + 按需读取」——
 //!   前者点一次付一次，后者每个 run 都要付（见 `docs/DESIGN-system-instruction.md`）。
 //! - **输入与输出有界，上下文不再截断**：输入指令与模型输出各有一道字符上限；拼进去的
@@ -235,7 +235,7 @@ pub fn prepare(
             .ok_or_else(|| {
                 anyhow::anyhow!("未配置可用的模型，无法优化指令（请先在设置页配置模型）")
             })?;
-    // 思考计划要在把字段搬进 `LlmConfig` **之前**算（与 `agent::load_llm_config` 同一顺序）。
+    // 思考计划要在把字段搬进 `LlmConfig` **之前**算（与 `engine::agent::load_llm_config` 同一顺序）。
     //
     // 为什么不是旧的「固定 `Plan::follow()`」：那是为了「改写不需要思考」而写的，但它表达
     // 错了——`follow()` 是「不发思考字段」，对基线就思考的模型等于**关不掉**（旧注释自己
@@ -570,7 +570,7 @@ async fn ask(
 
 /// 一次走完两段。
 ///
-/// **只存在于测试**：生产路径（`routes/polish.rs`）必须把两段分开——`prepare` 要进
+/// **只存在于测试**：生产路径（`api/routes/polish.rs`）必须把两段分开——`prepare` 要进
 /// `spawn_blocking`，`finish` 要在 async 上下文里跑。封一个 `async` 的合体入口给生产用，
 /// 就是在邀请下一个人把阻塞的 DB 读重新拉回 async worker 上（那是本模块刚修掉的缺陷），
 /// 而 clippy 的 dead_code 也会提醒：没人该调它。
@@ -650,12 +650,10 @@ pub(crate) use context::{build_context, recent_user_images};
 /// 「待决句」判据与确定性删除的唯一实现（搬进子模块是因为 `polish.rs` 撞过 1200 行上限）。
 ///
 /// 外部（路由层与测试）只认这几个导出，子模块内部细节不外露。
-pub use decide::{decide_with_removed, strip_identity_leak};
+pub use decide::{decide, decide_with_removed, strip_identity_leak};
 
 // 只在测试里被 `use super::*` 取用的符号：生产路径不读它们，因此单独留在 cfg(test) 里。
 #[cfg(test)]
 pub(crate) use context::render_session_context;
 #[cfg(test)]
 pub(crate) use context::{MAX_SESSION_CONTEXT_CHARS, PER_ITEM_CHARS, RECENT_TURNS};
-#[cfg(test)]
-pub(crate) use decide::decide;
