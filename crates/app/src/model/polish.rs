@@ -10,7 +10,7 @@
 //! - **产物必须是「已决策」的指令**：草稿里含糊的地方由改写器自己选一个合理做法、写成事实，
 //!   **不得把选择丢回用户**（问句 / 「是否需要…」/「由你决定」）。这条不只靠提示词：
 //!   [`finish`] 会判定产物里还有没有这类句子，有一次追问补救，最后还有一道确定性删除兜底
-//!   （[`decide`]）。旧版的 `RULES` 把「含糊处写成『待确认：…』」当成正确写法教给模型，
+//!   （`decide`）。旧版的 `RULES` 把「含糊处写成『待确认：…』」当成正确写法教给模型，
 //!   于是用户拿到的往往是一条自己还得再做决定才能执行的草稿。
 //! - **弱模型的不合格要补救**：小参数量模型最常见的两种不合格是「产物为空 / 参数被截断」
 //!   与「产物里还留着提问」。一次追问（`REPAIR_EMPTY` / `REPAIR_QUESTIONS`）能用极小的
@@ -650,10 +650,12 @@ pub(crate) use context::{build_context, recent_user_images};
 /// 「待决句」判据与确定性删除的唯一实现（搬进子模块是因为 `polish.rs` 撞过 1200 行上限）。
 ///
 /// 外部（路由层与测试）只认这几个导出，子模块内部细节不外露。
-pub use decide::{decide, decide_with_removed, strip_identity_leak};
+pub use decide::{decide_with_removed, strip_identity_leak};
 
 // 只在测试里被 `use super::*` 取用的符号：生产路径不读它们，因此单独留在 cfg(test) 里。
 #[cfg(test)]
 pub(crate) use context::render_session_context;
 #[cfg(test)]
 pub(crate) use context::{MAX_SESSION_CONTEXT_CHARS, PER_ITEM_CHARS, RECENT_TURNS};
+#[cfg(test)]
+pub(crate) use decide::decide;
