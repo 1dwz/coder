@@ -192,9 +192,9 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 | \`goal::tests::关闭开关时不下发目标工具\` / \`关闭功能后仍可暂停与清除\` | 总开关的边界 |
 | \`goal::prompt::tests::*\` | 七份模板逐字、cadence、占位符口径、XML 转义、恢复正文单空格 |
 | \`routes::tests::清除目标的提示落进会话\` / \`默认轮次预算只接受可选项\` | HTTP 面的回执落点与设置写入 |
-| \`frontend/src/features/goal/goalModel.test.ts\` / \`GoalBar.test.tsx\` | 轮次读数、\`canResume\` 只认 paused/blocked、按钮组合 |
-| \`frontend/src/live/reduce.test.ts\` | \`notice\` 事件成为提示块且重放不重复 |
-| \`frontend/gates/routeCoverage.test.mjs\` / \`schemaVersion.test.mjs\` / \`archAcyclic.test.mjs\` | 端点有前端调用点、改 DDL 同提交升版本、\`tool_catalog\` 不反向依赖 \`goal\` |
+| \`frontend/src/features/chat/Chat.tsx\`（GoalBar 内联） | 轮次读数、\`canResume\` 只认 paused/blocked、按钮组合（重构后无独立单测） |
+| \`frontend/src/api/sse.ts::applyEvent\`（重构后无独立单测） | \`notice\` 事件成为提示块且重放不重复 |
+| \`frontend/gates/routes.test.mjs\` / \`contract.test.mjs\` | 端点有前端调用点、DTO 字段由后端下发（\`schemaVersion\` / \`archAcyclic\` 已随旧门禁删除） |
 
 ## 6. 当时否掉的方案
 

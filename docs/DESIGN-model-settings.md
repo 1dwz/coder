@@ -4,7 +4,7 @@
 >
 > 本文记录「为什么长成这样、当初否掉了什么」，不记录会漂移的具体值（字段名、行号、界面草图）。
 > 现行事实看三处：`docs/CONFIGURATION.md` §1.1.1（用途）/ §1.1.2（思考等级）/ §1.1.3（编辑界面）、
-> `.coder/memory/模型配置与用途绑定.md`、以及 `crates/app/src/settings/` 与 `thinking/`。
+> `.coder/memory/模型配置与用途绑定.md`、以及 `crates/app/src/config/settings/` 与 `thinking/`。
 >
 > 文中「首版被推翻」两段是**刻意的**：它们记录的是不要退回去的理由。
 

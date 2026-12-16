@@ -9,7 +9,8 @@
 进程内注册表在服务端，客户端的一切副本都必须是可重拉覆盖的读视图。
 
 四条硬要求、真实违例表与判据边界**只在** `.coder/rules/服务器权威.md`（每轮注入）；
-机械判据是 `frontend/gates/serverAuthority.test.mjs`。改这条规则就改那一处。
+当前实际存在的前端机械判据是 `frontend/gates/code.test.mjs` ② 与 `contract.test.mjs`
+（原 `serverAuthority.test.mjs` 已随 2026-12 前端重写删除）。改这条规则就改那一处。
 
 ## 索引
 
@@ -29,16 +30,17 @@ docs（`docs/`，给人读）。谁压谁、各写什么见 `.coder/rules/规则
 要让一条要求**全局生效**（所有工作区、每轮都在场），落点只有内置正文：
 
 1. **基础规则**（冲突优先级 / 记忆系统 / AGENTS.md 解析 / 子代理标准 / 工具协议 / 执行纪律）
-   → `crates/app/src/rules/builtin/base/`，组成 `BaseSystemRules`，进 system 的 base 段，
-   **先于角色**，换任何角色都在场；人格与 Coder 工程准则 → `crates/app/src/prompt_builtin/Default.md`
-   （进 role 段）；规则 / 记忆机制 → `crates/app/src/prompt_builtin/mechanism.md`（进 rules 段）。
+   → `crates/app/src/prompt/rules/builtin/base/`，组成 `BaseSystemRules`，进 system 的 base 段，
+   **先于角色**，换任何角色都在场；人格与 Coder 工程准则 → `crates/app/src/prompt/builtin/Default.md`
+   （进 role 段）；规则 / 记忆机制 → `crates/app/src/prompt/builtin/mechanism.md`（进 rules 段）。
 2. **优先级只有一条**：内置基础规则 > 项目 `AGENTS.md` / `.coder/rules/` > 角色专属指令。
    角色只能改工作方式与交付风格，不能放宽基础规则或项目规则。
 3. **同一次改动里重编部署**——以上都是 `include_str!` 编译期快照，只改 md 等于一段没人看得见的正文。
 
 **纪律与人格必须分居两个文件**：角色文件是**整份替换** `<role>` 的，纪律写在里面时换角色会
 把它静默带走。判据与五类错位形态见 `.coder/rules/内置规则维护.md`；机械判据是
-`frontend/gates/builtinRuleScope.test.mjs`。
+`cargo test -p app --lib prompt::builtin` 与 `cargo test -p app --lib prompt::roles`
+（原 `builtinRuleScope.test.mjs` 已随旧树删除）。
 
 优先级：**`<数据目录>/rules/` 用户全局规则 < `.coder/rules/` 工作区规则**，同名时更具体那层整体覆盖。
 
@@ -64,8 +66,8 @@ docs（`docs/`，给人读）。谁压谁、各写什么见 `.coder/rules/规则
 
 ## 文档同步义务
 
-- 新增 `docs/DESIGN-*.md`：同一次改动在 `docs/README.md` 定位表登记一行并写明定位（`architectureDoc.test.mjs` 把守）。
-- 跨模块契约、执行顺序、启动流程变了就同步 `docs/DESIGN-architecture.md`（门禁拿文档符号核对源码）。
+- 新增 `docs/DESIGN-*.md`：同一次改动在 `docs/README.md` 定位表登记一行并写明定位（当前无机械门禁，人工核对）。
+- 跨模块契约、执行顺序、启动流程变了就同步 `docs/DESIGN-architecture.md`（与 `README.md`「目录结构」互为入口）。
 - 用户可见能力与配置以 `docs/CONFIGURATION.md` 为准；**删小节留空号，不要重编号**。
 - 改完检索旧字面量（端口 / 路径 / 常量 / 工具名）并同步记忆与规则，见 `.coder/rules/规则与记忆时效性.md`。
 

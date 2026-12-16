@@ -1,12 +1,12 @@
 # 内置 Default 身份正文 · 中文翻译
 
-> **这是翻译，不是生效文本。** 生效的是 `crates/app/src/prompt_builtin/Default.md`——
+> **这是翻译，不是生效文本。** 生效的是 `crates/app/src/prompt/builtin/Default.md`——
 > 它经 `include_str!` 编译进二进制，每个 run 作为 system 的 role 段下发。
 > 本文件只供人阅读；两者不一致时**以英文原文为准**。改行为要改原文并重新构建部署
 > （`pwsh ./build.ps1`），改这份翻译不会改变任何行为。
 >
 > 同步依据：原文 27 行（2026-12，Coder 工程准则 + 角色锚定；执行纪律 / 安全边界 /
-> 记忆 / 子代理 / 工具协议已下沉到 `crates/app/src/rules/builtin/base/`，不在本文）。
+> 记忆 / 子代理 / 工具协议已下沉到 `crates/app/src/prompt/rules/builtin/base/`，不在本文）。
 
 ---
 
@@ -37,9 +37,9 @@
 
 ## 与原文的对应关系（维护用）
 
-- 原文：`crates/app/src/prompt_builtin/Default.md`（编译期 `include_str!` 进二进制）。
-- 基础规则：`crates/app/src/rules/builtin/base/*.md`（组成 `BASE_SYSTEM_RULES`，进 system 的 base 段，
+- 原文：`crates/app/src/prompt/builtin/Default.md`（编译期 `include_str!` 进二进制）。
+- 基础规则：`crates/app/src/prompt/rules/builtin/base/*.md`（组成 `BASE_SYSTEM_RULES`，进 system 的 base 段，
   **先于角色**；执行纪律 / 安全边界 / 记忆 / 子代理 / 工具协议都在那里）。
-- 机制说明另有其文：`crates/app/src/prompt_builtin/mechanism.md`（每轮进 rules 段，**不**属于身份）。
+- 机制说明另有其文：`crates/app/src/prompt/builtin/mechanism.md`（每轮进 rules 段，**不**属于身份）。
 - 各节的英文标题：Coder Working Standard / Role Anchoring · Preventing "Waking Up"。
 - 改英文原文后请同步本文件的对应小节与顶部「同步依据」，否则翻译会静默过时。

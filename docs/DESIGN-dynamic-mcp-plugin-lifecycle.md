@@ -44,10 +44,10 @@ system + tools + messages
 
 实现文件：
 
-- `crates/app/src/tool_catalog.rs`：跨 run 的最终 schema 缓存 + 两道进缓存前的闸门；
-- `crates/app/src/state.rs`：共享 `ToolSchemaCache`；
-- `crates/app/src/agent/mod.rs`：`build_round_tools` 每轮装配并取缓存；`CapabilitySnapshot` 判定边界是否变化（两次 `metadata`，不读盘不解析）；
-- `crates/app/src/boot.rs`：`mcp.json` / `plugins.json` 的指纹周期热重载任务在此拉起（`watch.rs` 里每约 5 秒一轮，改配置无需重启）；要立即生效用 `POST /api/mcp/reload` / `POST /api/plugins/reload`；
+- `crates/app/src/tools/catalog.rs`：跨 run 的最终 schema 缓存 + 两道进缓存前的闸门；
+- `crates/app/src/platform/state.rs`：共享 `ToolSchemaCache`；
+- `crates/app/src/engine/agent/mod.rs`：`build_round_tools` 每轮装配并取缓存；`CapabilitySnapshot` 判定边界是否变化（两次 `metadata`，不读盘不解析）；
+- `crates/app/src/boot/mod.rs`：`mcp.json` / `plugins.json` 的指纹周期热重载任务在此拉起（`watch.rs` 里每约 5 秒一轮，改配置无需重启）；要立即生效用 `POST /api/mcp/reload` / `POST /api/plugins/reload`；
 - `mcp/mod.rs`、`plugins/mod.rs`：提供当前已连接工具定义，连接/断开后的下一次快照自动变化。
 
 ## 生命周期语义

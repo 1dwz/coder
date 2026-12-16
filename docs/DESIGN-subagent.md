@@ -6,10 +6,10 @@
 本文只写**现在是什么样、为什么这样**；规则性约束在
 [`../.coder/rules/`](../.coder/rules/) 与根 [`AGENTS.md`](../AGENTS.md)。
 
-代码落点：`crates/app/src/subagent.rs`（工具与生命周期）、
-`crates/app/src/subagent/report.rs`（名册与交付文案）、`crates/app/src/db/subagent.rs`
-（持久层投影、序号与交付认领）、`crates/app/src/routes/runs.rs::session_subagents`（读数端点）、
-`frontend/src/features/panels/Panels.tsx`（右栏「队友」块）。
+代码落点：`crates/app/src/engine/subagent.rs`（工具与生命周期）、
+`crates/app/src/engine/subagent/report.rs`（名册与交付文案）、`crates/app/src/platform/db/subagent.rs`
+（持久层投影、序号与交付认领）、`crates/app/src/api/routes/runs.rs::session_subagents`（读数端点）、
+ `frontend/src/features/panels/Aside.tsx`（右栏「队友」块）。
 
 ## 1. 形态：队友就是「独立会话 + 普通 run」
 
@@ -137,8 +137,8 @@
 
 | 载体 | 段 | 回答什么 |
 |---|---|---|
-| 基础规则 `crates/app/src/rules/builtin/base/subagents.md` 的「Solo is a decision, not the default」 | base（任何角色都在场） | **什么时候派**：五条触发条件 + 单干时的说明义务 |
-| `crates/app/src/prompt_builtin/Default.md`「双模式运行规则」 | role（可被角色文件整份替换） | **默认动作与节奏**：先判定再动手，派完接着干自己那部分 |
+| 基础规则 `crates/app/src/prompt/rules/builtin/base/subagents.md` 的「Solo is a decision, not the default」 | base（任何角色都在场） | **什么时候派**：五条触发条件 + 单干时的说明义务 |
+| `crates/app/src/prompt/builtin/Default.md`「双模式运行规则」 | role（可被角色文件整份替换） | **默认动作与节奏**：先判定再动手，派完接着干自己那部分 |
 | `<capabilities>` 的「可派发的角色」清单 | capabilities（只对能派发的会话注入） | **派谁**：每行的 id + 一句话适用场景 |
 
 三条实测出来的教训：
@@ -152,7 +152,7 @@
 - **正文提到的角色必须真能派。** `Default.md` 曾写「多写域并行拆解（`orchestrator`）」，而
   `orchestrator` 是入口角色、`dispatchable: false`——模型照正文派一次就拿到报错，之后往往
   不再尝试，现象就是「几乎不主动申请队友，一个人苦干」。护栏住
-  `crates/app/src/roles/tests.rs` 的「内置正文提到的角色必须真能派发」用例：正文里反引号包裹的
+  `crates/app/src/prompt/roles/tests.rs` 的「内置正文提到的角色必须真能派发」用例：正文里反引号包裹的
   token 若等于某个不可派发角色 id，同一行必须写明它不可派发（已做反向对照，改回
   `orchestrator` 即红并点名行号）。
 

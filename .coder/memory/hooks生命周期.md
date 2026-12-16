@@ -6,7 +6,7 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
 
 **适用**：任何「用户的 hook 配置在本仓没反应」「拦了却没拦」「Stop hook 让任务一直转」的判断。
 权威说明 `docs/DESIGN-hooks.md`（现状描述），配置写法 `docs/CONFIGURATION.md` §3。
-代码在 `crates/app/src/hooks/`（`mod` / `config` / `matcher` / `exec` / `tests`）。
+代码在 `crates/app/src/integrations/hooks/`（`mod` / `config` / `matcher` / `exec` / `tests`）。
 
 ## 判据归属（改任何一处前先认这四条）
 

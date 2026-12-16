@@ -11,7 +11,7 @@ summary: codex 是 .cmd 脚本（Rust 里必须 cmd /c）；正文取 stdout 最
 
 > **子代理与它是两回事。** 子代理在本仓是「独立会话里的一个普通 run」（`request_teammate` /
 > `assign_task` / `wait_teammate`，见 `.coder/memory/子代理分发.md`），**不**是专为派 codex 造的中间层；
-> 旧的 `run_subagent`（`crates/app/src/subagent/`，已删除，2026-12 移除，判据见 `docs/DESIGN-codex-parity.md` §3）天生只为一个外部执行器服务。
+> 旧的 `run_subagent`（`crates/app/src/engine/subagent/`，已删除，2026-12 移除，判据见 `docs/DESIGN-codex-parity.md` §3）天生只为一个外部执行器服务。
 > 要让 codex 干活就直接跑命令：结果进工具卡、能回查、能 `kill_task`。
 
 ## 本机事实（2026-11-29 实测）

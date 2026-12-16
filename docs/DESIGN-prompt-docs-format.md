@@ -2,7 +2,7 @@
 
 > **时效定位**：**历史记录（2026-11-26 起已不再落地）**。
 > 本文描述的 `crates/common/build-in-docs/` + `<数据目录>/docs/` + `<index>` 三段链路
-> **整份删除**，宿主说明并入规则系统：源在 `crates/app/src/rules/builtin/base/`（六份
+> **整份删除**，宿主说明并入规则系统：源在 `crates/app/src/prompt/rules/builtin/base/`（六份
 > Markdown），编译期内嵌进 `BASE_SYSTEM_RULES`，由 `<base>` 段每轮下发（**不释放到磁盘**）。
 > 现行口径见
 > `.coder/rules/系统指令构建.md` 与 `docs/DESIGN-system-instruction.md`。
@@ -151,7 +151,7 @@ description: 一句话说清「什么情况下该读这份」，含触发关键�
 
 1. **首部必须是 YAML frontmatter**，其中必须有 `description`。它既是索引行的来源，也是模型
    「该不该读」的唯一判据。**与规则、记忆文件同一形态**——三者解析同一入口
-   （`crates/app/src/frontmatter.rs`），没有第二套语法要记。
+   （`crates/app/src/platform/frontmatter.rs`），没有第二套语法要记。
 2. **没用 frontmatter 时不会报错，只会静默降级**：索引里那一行变成
    `（无 description，按需自行判断）`。这是 2026-11-19 之前用 `<!Hit:` 首行形态的原因之一被推翻的地方——
    统一形态的收益（只记一套语法）大于「少打三行 `---`」。

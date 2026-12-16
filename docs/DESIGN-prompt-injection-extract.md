@@ -2,8 +2,8 @@
 
 > **方案稿（2026-11-18）** 本文回答「一次请求里，规则与记忆各自有哪些字段、哪几种情况会
 > 进 system、哪几种只进一行、哪几种完全不出现」。所有结论都来自读源码，不是推断。
-> 权威实现：`crates/app/src/rules/mod.rs`、`crates/app/src/memory.rs`、
-> `crates/app/src/frontmatter.rs`。
+> 权威实现：`crates/app/src/prompt/rules/mod.rs`、`crates/app/src/prompt/memory.rs`、
+> `crates/app/src/platform/frontmatter.rs`。
 >
 > **时效定位**：§1 / §2 的提取与渲染口径是现状描述；§3 / §4 是当时的方案记录——
 > 里面的 `<index>` 标签与「宿主自带规则层」（`<数据目录>/rules/coder-*.md`）**都已删除**，

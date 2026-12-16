@@ -88,7 +88,7 @@ when: 用户提出新功能或行为变更（含「我想添加 xxx」「加一�
 | 端点 | `GET /api/commands?cwd=`（全量 + `when` + `source` + 两个目录路径） |
 | 首轮上下文段 | 标题「可用命令」，由 `agent::build_initial_context` 注入，门见 §2.6 |
 | 人的入口 | `agent::augment_user_content`（`/命令名` → 注入指引 + 保留命令后的文本） |
-| 前端 | `frontend/src/features/composer/mention.ts` 的「流程命令」分组 |
+| 前端 | `frontend/src/features/chat/Composer.tsx` 的「流程命令」分组（逻辑内联） |
 
 ## 4. 边界（不得过度声称）
 
@@ -111,7 +111,7 @@ when: 用户提出新功能或行为变更（含「我想添加 xxx」「加一�
 | `commands::tests::注入判据看模式指令` | 引用即注入、不引用即不注入（内置默认模式指令不引用，因此**默认真身也不注入**） |
 | `agent/tests.rs::默认模式指令自带行为要求且不注入命令段` | 默认对话首轮上下文**不得**注入命令清单段 |
 | `routes::tests::工具清单覆盖白名单可列出的全部内置名` | `use_command` 出现在 `/api/tools` 清单里（门禁与下发同源） |
-| `frontend/src/features/composer/mention.test.ts` | 「流程命令」分组、`when` 进副标题、可被查询命中、不传第四参时行为不变 |
+| （原 `frontend/src/features/composer/mention.test.ts` 已随旧树删除） | 「流程命令」分组、`when` 进副标题、可被查询命中、不传第四参时行为不变——重构后逻辑内联在 `Composer.tsx`，无独立单测 |
 
 ## 6. 当时否掉的其它做法
 

@@ -15,7 +15,7 @@ summary: 真实 token 只住 <数据目录>/tokens.txt 与实际执行；其余�
 （写进文件、拼进命令、填进配置）。其余一切文本——工具结果、messages、run_events、日志、
 发往上游的上下文、工具卡、system 的 env 段——只出现虚拟标识。
 
-作者唯一：判据与替换实现都住 `crates/app/src/tokens/mod.rs`，接入点只调用它，不自带第二份。
+作者唯一：判据与替换实现都住 `crates/app/src/security/tokens/mod.rs`，接入点只调用它，不自带第二份。
 
 ## 边界：这是输出侧过滤，不是隔离边界
 
@@ -75,7 +75,7 @@ summary: 真实 token 只住 <数据目录>/tokens.txt 与实际执行；其余�
 
 ## 反向对照（改坏了怎么发现）
 
-`crates/app/src/tokens/tests.rs` 的 19 条用例各自写明「删掉哪一处会变红」，已逐一实测：
+`crates/app/src/security/tokens/tests.rs` 的 19 条用例各自写明「删掉哪一处会变红」，已逐一实测：
 删 `scrub_response` → 读 / 检索用例红；删入参还原 → 写文件与命令用例红；删 `execute` 里的
 `scrub_spill_file` → 「命令输出超预算落盘时纯盘副本也只存标识」红；删请求体遮蔽 → 上游用例红；
 删模板里的 `{{ tokens }}` → system 段用例红；删 `insert_message_on` 的落库遮蔽 →

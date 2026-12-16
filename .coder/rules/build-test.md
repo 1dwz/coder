@@ -95,7 +95,7 @@
 
 `cd frontend` → `npm run typecheck`（**不可省**，vite build 只转译不查类型）→ `npm test` →
 `npm run test:e2e` → `npm run build`。云端路径下这套在 `gates.yml`（`-WithGates`）与
-`build-windows.yml` 的 `frontend` job 里跑。真实界面验收用 `node frontend/gates/dom-check.mjs [url]`；
+`build-windows.yml` 的 `frontend` job 里跑。真实界面验收用 `node tools/cdp-shot.mjs [url] [out.png]`；
 门禁读 CSS/源码前**必须先剥注释**。
 
 ## 自迭代闭环

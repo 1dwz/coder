@@ -2,7 +2,7 @@
 
 **时效定位**：**现状描述**（2026-12-07 落地）。外部契约取证于 2026-12-06 的
 claude hooks 官方参考（`code.claude.com/docs/en/hooks`）与 codex 的 hooks 说明；
-本仓侧的判据以代码为准（`crates/app/src/hooks/`，按符号名寻址，不引行号）。
+本仓侧的判据以代码为准（`crates/app/src/integrations/hooks/`，按符号名寻址，不引行号）。
 
 ## 1. 要解决的问题
 

@@ -1,8 +1,8 @@
 # 右栏读数（待办 / 队友 / Git / 运行）
 
 > **时效定位**：**现状描述**（2026-11 起）。可变具体值（端点、字段名、常量、上限）
-> 一律以 `crates/app/src/git/mod.rs`、`crates/app/src/db/todos.rs`、
-> `frontend/src/features/panels/Panels.tsx` 与 `.coder/memory/` 为准，本文只记设计取舍。
+> 一律以 `crates/app/src/workspace/git/mod.rs`、`crates/app/src/platform/db/todos.rs`、
+ > `frontend/src/features/panels/Aside.tsx` 与 `.coder/memory/` 为准，本文只记设计取舍。
 
 ## 1. 要解决的问题
 
@@ -30,7 +30,7 @@
 **队友为什么必须在这里有一块**（2026-12）：队友跑在独立会话里，而那个会话不进侧栏
 （`groupByWorkspace` 按 `parent_session_id` 过滤成顶层项）。也就是说「派出去之后主视图
 看不到任何进展」是它的默认状态——这块读数不是附加面板，是那个功能在界面上的唯一可见面。
-它的状态 / 结论 / 活跃数**全部由服务端算**（`crates/app/src/subagent/report.rs::list`），
+它的状态 / 结论 / 活跃数**全部由服务端算**（`crates/app/src/engine/subagent/report.rs::list`），
 前端只做投影；运行中的队友不展示结论（那是过程稿，见 `DESIGN-subagent.md` §6）。
 
 ## 3. 三个关键取舍

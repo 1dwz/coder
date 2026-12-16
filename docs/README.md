@@ -22,7 +22,7 @@
 - 想知道**代码怎么分层、一次任务怎么跑完、该往哪改** → [`DESIGN-architecture.md`](./DESIGN-architecture.md)（**改代码前先读这篇**）
 - 想改**主 agent 的 system / 内置 Default 身份** → `CONFIGURATION.md` §2.9 + [`DESIGN-system-instruction.md`](./DESIGN-system-instruction.md)
 - 想**直接读懂内置 Default 身份正文写了什么**（不想读英文）→ [`REFERENCE-Default-zh.md`](./REFERENCE-Default-zh.md)
-  （中文翻译，**只供阅读**：生效的是 `crates/app/src/prompt_builtin/Default.md`）
+  （中文翻译，**只供阅读**：生效的是 `crates/app/src/prompt/builtin/Default.md`）
 - 想知道**命令机制（`/命令名` / `use_command`）** → `CONFIGURATION.md` §5.5 + [`DESIGN-commands.md`](./DESIGN-commands.md)
 - 想知道**持久目标 `/goal`** → `CONFIGURATION.md` §2.15 + [`DESIGN-goal.md`](./DESIGN-goal.md)
   （复刻依据与原文：[`DESIGN-goal-qoder.md`](./DESIGN-goal-qoder.md)）
@@ -38,18 +38,18 @@
 ## 设计文档一览
 
 每篇都必须在这里登记一行，并写明它是**现状描述**还是**设计依据**。
-`frontend/gates/architectureDoc.test.mjs` 把守「新写的 DESIGN 必须登记」与「表里无死链」。
+（原 `frontend/gates/architectureDoc.test.mjs` 已随旧树删除；登记与死链现在人工核对。）
 
 | 文件 | 讲什么 | 定位 |
 | --- | --- | --- |
 | `DESIGN-architecture.md` | **架构总览**：分层与职责边界、一次任务从提交到收尾的完整链路、事件契约、启动与四个常驻任务、扩展点落点表、三条不变式 | 现状描述 |
-| `DESIGN-system-instruction.md` | 系统指令架构：六段模板（`base` / `role` / `rules` / `memory` / `capabilities` / `env`）、`BaseSystemRules` 五模块 + 执行纪律、三类内容的放置判据、身份正文 `prompt_builtin/Default.md`、内置模式池 + Zoo-Code `customModes` 兼容与 `groups` / `fileRegex` 能力限制、角色导入导出、默认角色 Coder（id `coder`）来源优先级、预览端点 | 现状描述 |
+| `DESIGN-system-instruction.md` | 系统指令架构：六段模板（`base` / `role` / `rules` / `memory` / `capabilities` / `env`）、`BaseSystemRules` 五模块 + 执行纪律、三类内容的放置判据、身份正文 `prompt/builtin/Default.md`、内置模式池 + Zoo-Code `customModes` 兼容与 `groups` / `fileRegex` 能力限制、角色导入导出、默认角色 Coder（id `coder`）来源优先级、预览端点 | 现状描述 |
 | `DESIGN-commands.md` | 命令机制：为什么与技能分开、`when` 触发条件、人机双入口共用一份定义、同名时技能优先、`external` 闸门 | 现状描述 |
 | `DESIGN-goal.md` | 持久目标：目标是服务端事实、Stop hook 驱动续跑、停止=暂停、轮次/预算记账口径、三个模型工具与用户命令共用状态机、边界 | 现状描述 |
 | `DESIGN-goal-qoder.md` | Qoder CN Goal 系统的逆向记录（复刻依据）：七份提示原文、`nRo` Stop hook 分支表与 `zme` 字段、`/goal` 命令回执原文、阈值与接口清单、待验证项、与 Coder 的差异 | 设计依据 |
 | `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置的**决策依据**（为什么单维度等级、为什么不发预算、为什么按用途分解析链） | 现状描述 |
 | `DESIGN-task-persistence.md` | 任务与 SSE 连接解耦、F5 不杀任务、事件日志持久化 | 现状描述 |
-| `DESIGN-frontend-foreground.md` | 页面可见性判定、三条回前台对齐路径、seq 比对发现静默失效、重启窗口横幅自愈、后台完成提醒 | 现状描述 |
+| `DESIGN-frontend-foreground.md` | 页面可见性判定、三条回前台对齐路径、seq 比对发现静默失效、重启窗口横幅自愈、后台完成提醒 | **历史设计**（2026-12 重写后实现不在当前树） |
 | `DESIGN-right-panel.md` | 右栏四块读数（待办 / 队友 / Git / 运行）：为什么工作面在前、待办为什么落表、git 读数为什么在后端、队友为什么必须在这里有可见面、上游重试横幅的归约级修法 | 现状描述 |
 | `DESIGN-subagent.md` | 队友（持久子会话）：为什么是「独立会话里的普通 run」、六个工具与续接、三个出口与 exactly-once 认领、并发 8 / 名册 16、服务端读数端点、前端呈现、删除与边界 | 现状描述 |
 | `DESIGN-dynamic-mcp-plugin-lifecycle.md` | 工具 schema 缓存与 MCP/插件运行期启停 | 现状描述 |
@@ -69,13 +69,11 @@
 - `PLAN-<主题>.md`：**待执行计划**。写清每步的验收判据与回滚方式；执行完毕后删除，
   或把结论并入对应的 `DESIGN-*.md`。命名约定新增于 2026-12（本次审计计划是第一个使用它的文件）。
 - `research/<主题>.md`：**外部项目调研存档**，定位是「不要当本仓现状读」。它按设计引用上游仓库的
-  路径与符号，因此 `refIntegrity` 对它跳过代码符号与仓库路径两项校验（相对链接仍校验）。
-  上游会改，存档里的结论带调研日期；**读到与上游现状冲突时以上游为准**。
+  路径与符号；上游会改，存档里的结论带调研日期；**读到与上游现状冲突时以上游为准**。
 
 **不要为了「名字整齐」重命名既有文件**：文件名与 § 号是交叉引用锚点——
-`AGENTS.md`、`.coder/rules/`、`.coder/memory/`、`crates/app/src/routes/mod.rs` 的注释，
-以及 `frontend/gates/uiCopy.test.mjs` 里写死的 `../../docs/CONFIGURATION.md` 路径都按字面寻址。
-改名会让这些引用静默失效，而断言存在性的测试不一定变红。
+`AGENTS.md`、`.coder/rules/`、`.coder/memory/`、`crates/app/src/api/routes/mod.rs` 的注释，
+以及 `CONFIGURATION.md` 里的字面路径都按它们寻址。改名会让这些引用静默失效。
 
 ## 三篇的分工边界（避免重复表述）
 
@@ -87,9 +85,9 @@
 
 ## 改代码时的文档同步义务
 
-以下位置由**测试**钉住，改了对应行为而没改文档，门禁会红：
+以下内容必须人工同步（原 `uiCopy` 等前端门禁随旧树删除，当前没有机械门禁）：
 
-- `frontend/gates/uiCopy.test.mjs`：`CONFIGURATION.md` §1.5 必须写明「工作目录不是沙箱」与「唯一的安全措施是访问口令」。
+- `CONFIGURATION.md` §1.5 必须写明「工作目录不是沙箱」与「唯一的安全措施是访问口令」。
 
 其余无门禁的事实（端口、端点、常量、界面入口）靠自觉：改动后在本目录与 `.coder/rules/`、
 `.coder/memory/` 内**检索旧值字面量**并同步，见 `.coder/rules/规则与记忆时效性.md`。

@@ -1,14 +1,9 @@
 # 前端页面可见性感知与事件流自愈设计
 
-> **时效定位**：**现状描述**（2026-11 按新树 `frontend/src/**` 回写）。
->
-> 现行实现：`src/state/visibility.ts`（判据）、`src/state/resync.ts`（回前台对齐）、
-> `src/live/runWatch.ts`（终态与提醒）、`src/state/connection.ts`（连接状态机）。
-> 判据测试在对应的 `*.test.ts(x)`；本机真实浏览器验收用 `node frontend/gates/dom-check.mjs`。
->
-> **2026-11 精简**：本文原先逐段描述旧树（`frontend-legacy/`）的 `visibility.js` /
-> `connectivity.js` / `App.jsx`，那些文件已于 2026-10-29 整份删除。判据与踩过的坑保留，
-> 实现落点换成新树。
+> **时效定位**：**历史设计**（2026-11 按当时的前端树写）。2026-12 前端重写后，
+> `src/state/visibility.ts` / `resync.ts` / `live/runWatch.ts` / `connection.ts` 均不在当前树；
+> 当前与「页面可见性 / 断线重连」相关的实现只有 `app/App.tsx` 的连接徽标、
+> `state/hooks.ts` 的轮询与 `api/sse.ts` 的重放。本文保留根因与判据，供重新实现时参考。
 
 ## 1. 根因：任务与连接解耦，但视图重建完全依赖 SSE
 

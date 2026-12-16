@@ -4,8 +4,8 @@
 > 删除、内置文档下沉）集中在 §9，不在正文里重复。
 >
 > 本文描述主 agent 的 system 装配、**三类内容的放置判据**、内置正文的载体、规则与记忆注入，以及预览端点。
-> 权威实现：`crates/app/src/prompt_render.rs`、`crates/app/src/prompt_builtin.rs`、
-> `crates/app/src/identity.rs`、`agent/system_assembly.rs::render_system`、
+> 权威实现：`crates/app/src/prompt/render.rs`、`crates/app/src/prompt/builtin.rs`、
+> `crates/app/src/prompt/identity.rs`、`agent/system_assembly.rs::render_system`、
 > `rules::render_for_prompt`、`memory::render_for_prompt`。
 > 改文案前的归属判定与红线见 `.coder/rules/系统指令构建.md`。
 
@@ -81,7 +81,7 @@
 
 **技能正文不由 system 承载**（`<capabilities>` 里只有清单）：`SKILL.md` 的 `globs` 命中本会话读写过的文件时，宿主补的是一条
 真实的 `use_skill` 调用对（`assistant(tool_calls)` + 工具结果），见
-`crates/app/src/agent/skill_inject.rs`。技能因此只有「被加载」一种形态，不因触发者是谁
+`crates/app/src/engine/agent/skill_inject.rs`。技能因此只有「被加载」一种形态，不因触发者是谁
 （模型自己 / 宿主替它）而多出一段常驻 system——那会让同一份正文出现两个来源。
 
 `env` 由 `prompt_render::env_text(cwd, model)` 生成，**刻意不含当前时间**：分钟级时间戳会让
@@ -355,7 +355,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 | 内容 | 住哪 |
 |---|---|
 | 身份 + Coder 工程准则 | `prompt_builtin::DEFAULT_ROLE`（`Default.md` 正文；可被角色文件 `Agents/<id>.md` 替换） |
-| 基础规则（所有工作区、任何角色） | `crates/app/src/rules/builtin/base/*.md`（`BASE_SYSTEM_RULES` 进 system 的 base 段，**先于角色**；五模块 + 执行纪律） |
+| 基础规则（所有工作区、任何角色） | `crates/app/src/prompt/rules/builtin/base/*.md`（`BASE_SYSTEM_RULES` 进 system 的 base 段，**先于角色**；五模块 + 执行纪律） |
 | 行为纪律（本项目） | `AGENTS.md` + `.coder/rules/` |
 | 规则与记忆怎么工作 | `prompt_builtin/mechanism.md`（`MECHANISM`，每轮进 rules 段） |
 | 环境（cwd / OS / 模型） | `prompt_render::env_text` |
@@ -407,7 +407,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 - `ENGINEERING_FACTS` 常量：2026-11-18 并入内置技能正文，`engineering_facts` 变量从模板里移除；
   2026-11 技能整族删除后改为注入规则，随后事实页也被操作者删除。
 - `DEFAULT_INSTRUCTIONS` 常量与 `<instructions>` 标签：2026-11-20 整段删除。行为要求改住
-  `AGENTS.md` / `.coder/rules/`、基础规则 `crates/app/src/rules/builtin/base/`
+  `AGENTS.md` / `.coder/rules/`、基础规则 `crates/app/src/prompt/rules/builtin/base/`
   或工具 `description`，身份段（`Default.md`）只回答「我是谁」。
 - **基础规则独立成段（2026-12 末）**：执行纪律从身份正文搬出，与记忆 / 规则引擎 /
   AGENTS.md / 子代理 / 工具协议组成 `BaseSystemRules`（`rules/builtin/base/`），

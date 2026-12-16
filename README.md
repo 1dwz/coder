@@ -71,110 +71,53 @@ assets/app-icon.ico            前端桌面壳（Pake）图标
 
 crates/mdtable/                独立小工具 `mdtable`：Markdown（GFM）表格 → CSV（CLI，不被 app 依赖）
 
-crates/app/src/
-  lib.rs                       库根：全部模块声明与 `run`（转调 boot::run）；60+ 个测试模块随 lib 编译，
-                               `cargo test -p app --lib` 是单测入口
-  main.rs                      进程入口薄壳（bin）：只有 `#[tokio::main]` + 调 `coder_app::run`
-  app.rs                       http_app（路由合并 + 中间件）、请求体上限（MAX_REQUEST_BODY_BYTES）、
-                               抽取器错误 JSON 化（jsonify_extractor_errors）、
-                               serve_swappable（可换监听的 accept 循环）、监听地址/端口、防火墙放行
-  boot.rs                      run（进程主体：日志/panic hook/参数分流）、bootstrap、recover_after_restart、
-                               周期维护（spawn_maintenance /
-                               maintenance_round）、长期目标轮级重试、常驻任务名与间隔常量
-  watch.rs                     mcp / plugins 指纹热重载、局域网监听自愈（LanListener / lan_listener）
-  runner.rs                    启动恢复：上次中断遗留的 running/pending 任务重新调度
-  cli.rs                       CLI 参数（--version / --help；已删参数报错退出）
-  agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
-                               build_system_prompt、压缩 compaction；子模块按关心点切：
-                               round_support（续写提示 / 收尾结果判定与 carry 落库 / 注入标记）、
-                               system_assembly（system 与首轮上下文的装配入口）、
-                               context_assembly（历史重建 / 上下文段与插入消息注入）
-  system_prompt.rs             上下文段（Section + render_sections）：技能 / lazy MCP / 命令三段
-                               每轮进 <capabilities>，工作区不存在提示走首轮 user 消息
-  prompt_render.rs             system 装配：minijinja 模板渲染 + env 段生成 + 模型热切换时的 env 刷新
-  prompt_builtin.rs            内置提示词与内置正文（身份 DEFAULT_ROLE / TEMPLATE）；
-                               身份正文住同目录的 prompt_builtin/Default.md（include_str! 内嵌），
-                               内置模式正文住 prompt_builtin/roles/*.md（一角色一份）
-  rules/builtin/base/          基础规则 BaseSystemRules（记忆 / 规则引擎 / AGENTS.md / 子代理 /
-                               工具协议 / 执行纪律），进 system 的 base 段，先于角色
-  event.rs                     前后端事件契约（ChatEvent）与终态帧构造——跨层契约，
-                               不依赖任何业务实现（从 agent/ 迁出，见 lib.rs 的模块注释）
-  http_respond.rs              HTTP 响应构造与错误出口（auth 与 routes 共用）
-  llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式；
-                               llm/tokens.rs 是启发式 token 估算的唯一实现
-  settings/ session_models.rs   模型配置与用途解析链、按会话选模型
-  runs/ db/                    任务生命周期（RunManager / RunSink）与 SQLite 存储、恢复查询
-  subagent.rs                  队友（持久子会话）：request_teammate / assign_task / wait_teammate /
-                               list_teammates / dismiss_teammate + 终态回注。队友就是独立会话里的
-                               普通 run，续接在同一子会话里再建 run，派发经
-                               RunManager 登记的启动回调（不直接依赖 agent/，否则成环）
-  routes/                      HTTP 面（含 runs / sessions / settings / tools / health 等）
-  health/                      /api/health 的真实读数（探针失败即 503，不硬编码）
-  tools/ tool_catalog.rs        内置工具分发；schema 缓存与装配；下发/执行共用一处门禁
-                               （工作区只读回退）。tasks/ 内部按关心点切：
-                               生命周期（注册表 / 看门狗 / 终态）、tools（四个工具入口）、
-                               view（渲染与输出窗口切分）
-  pipeline.rs                  工具能力门禁（工作区不存在⇒只读）：装配期与执行期共用的
-                               唯一判据（装配期在 tool_assembly::apply_pipeline）
-  encoding.rs / glob.rs / tool_schema.rs   通用小工具：编码探测与转换、Glob 匹配、
-                               工具参数 schema DSL——纯函数，不依赖任何业务模块
-  tool_assembly.rs             工具集合装配（条件性追加 / 下发闸门）：认识每个工具定义
-                               所在的模块；目录只管命名空间与 schema 缓存
-  identity.rs                  主 agent 身份正文：角色（Agents/<id>.md 或 Zoo-Code customModes YAML）
-                               / 内置 Coder（id coder）
-  roles.rs                     角色 / 模式池：12 个内置模式、Agents 目录装载、解析层别名、
-                               groups 能力组（ToolPolicy 在装配期与执行期共用一份判据）
-  roles/import.rs              Zoo-Code `customModes` YAML 的解析（roleDefinition / whenToUse /
-                               description / customInstructions / groups / fileRegex /
-                               allowedMcpServers）
-  roles/manage.rs              角色文件生命周期：Zoo-Code YAML 导入 / 单模式导出 / 外部角色删除
-  commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
-  rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引。
-                                全局层是 <数据目录>/rules/（只有用户自己的规则）；旧版释放到
-                                那里的 coder-*.md 副本由 rules/legacy.rs 启动时清掉
-  memory.rs                    记忆库：跨会话的事实缓存，两层（工作区 `.coder/memory/` / 全局）
-  skills.rs                    技能（两层：工作区 .coder/skills / 全局）
-  mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）
-  ask/ finish/ todo.rs         阻塞式提问；结束任务；结构化待办（右栏「待办」块的数据源）
-  goal/                        /goal 持久目标（移植自 codex）：状态机、自动续跑、预算记账、
-                               get_goal / create_goal / update_goal 三个工具；表在 db/goals.rs
-  schedule/                    定时任务：「路径 + 指令 + 排期」到点开一轮普通任务。
-                               cron/ 是 5 字段表达式的解析与下一次时刻（含单测），
-                               run_due 到点建会话 + 建 run（经 RunManager 派发）；
-                               常驻循环在 boot.rs，表在 db/scheduled.rs
-  workspaces.rs folders.rs pins.rs title.rs   工作区、目录、置顶别名、会话标题生成
-  git/                         工作区 git 读数（右栏「Git」块的数据源，只读、有界、不写盘）
-  polish.rs                    指令优化：输入区「优化指令」按钮的后端（一次非流式调用，
-                               上下文 = AGENTS.md + 规则 + 记忆索引 + 最近对话尾段）
-  resident.rs                  常驻后台任务的自愈与存活观测（panic 接管 + 停摆判据）
-  panic_guard/                 线程级 panic 隔离（一个任务炸掉不得带走整个进程）
-  tempfiles.rs                 临时落盘的按时间窗回收（唯一实现）
-  hot_reload.rs paths.rs state.rs text.rs frontmatter.rs auth.rs clock.rs win_dialog.rs
-                               配置指纹监测、数据目录、共享状态、文本截断、元数据解析、
-                               局域网口令与访问令牌、时钟、系统对话框
-  logging.rs                   日志落盘：stdout + `<数据目录>/logs/coder.log` 双写，
-                               按天轮转、按 LOG_KEEP_DAYS 由周期维护删除（磁盘有界）
-  tools/ahk_lsp/               AHK v2 静态诊断（内置语言服务）：assets 解包随仓分发的产物，
-                               client 是 LSP 会话，mod 是工具定义与「写完 .ahk 自动报诊断」
-  （各模块的 #[cfg(test)] mod tests 与 test_support.rs 为测试脚手架）
-
-crates/app/resources/          不在 src 里的随二进制分发的运行时资源
+crates/app/src/                后端：按子系统分目录；每个目录的 mod.rs 写职责与依赖方向
+  main.rs                      bin 薄壳：#[tokio::main] + 调 coder_app::run
+  lib.rs                       模块根：12 个子系统目录的 mod 声明 + run 入口；测试随 lib 编译
+  boot/                        进程装配：app（HTTP 接线 / 请求体边界 / 监听 / 防火墙）、
+                               启动编排与维护轮（mod.rs）、CLI、重启恢复、MCP/插件/监听巡检
+  api/                         HTTP 面：routes/（一个关心点一个文件 + table 装配点）、
+                               respond（状态码与错误出口）、health/（真实读数）
+  contracts/                   跨层契约：ToolDef / ExecuteResponse / ImagePart、ChatEvent 与终态帧
+  engine/                      任务执行：agent（轮次 / 工具轮 / 压缩 / 消息投影）、runs（活跃注册表 /
+                               事件出口）、context、subagent、goal、schedule、ask / finish / todo、
+                               background_inject、verification、file_edits
+  prompt/                      模型看到什么：builtin（Default.md / mechanism.md / roles/*.md）/
+                               rules（含 builtin/base/）/ memory / skills / commands / roles /
+                               identity / system / render / touched
+  model/                       模型调用：llm（流式 / 重试 / 错误分类 / token 估算）、thinking、
+                               title（会话标题）、polish（指令优化）
+  config/                      配置：settings（含模型发现）、session_models、session_roles
+  integrations/                外部能力：mcp（JSON-RPC）、plugins（REST 三端点）、hooks（生命周期脚本）
+  tools/                       内置工具与装配：fs / edit / search / exec / tasks / ahk_lsp / spill /
+                               limit / presentation / registry / mcp_reconnect；catalog（schema 缓存）/
+                               assembly（下发闸门）/ schema（DSL）/ pipeline（能力门禁）/ protocol
+  workspace/                   工作区元数据：workspaces / folders / pins / git（只读）
+  platform/                    基础设施：db（SQLite / 迁移）、logging、paths、clock、text、glob、
+                               encoding、frontmatter、tempfiles、panic_guard、hot_reload、state、
+                               session_slot、resident、win_dialog
+  security/                    局域网口令与鉴权门（auth）、本地秘钥虚拟标识（tokens）
+  test_support.rs              测试脚手架（#[cfg(test)]）
+crates/app/resources/          随二进制分发的运行时资源
   ahk-lsp/                     第三方产物（thqby 的 AutoHotkey v2 语言服务，LGPL-3.0）：
                                来源 / 提交号 / 校验值与义务见其中 NOTICE.md
 
-frontend/                      React 19 + TypeScript 前端（vite）——**唯一**前端树（2026-12 从零重写）
-  src/lib/                     数据层：api（唯一出网层）/ live（SSE 归约）/ rows（消息→行）/
-                               hooks（usePoll 等）/ fmt / md / store / types / schedule-draft
-  src/ui/                      组件层：kit（纯控件，只看 props）/ Sidebar / Chat / Message /
-                               ToolCard / Composer / Aside / Settings + settings/（一个分区一个文件）
-  src/App.tsx                  外壳：路由（/s/:id、/settings?s=<id>）/ 主题 / 口令门 / 抽屉
+frontend/                      React 19 + TypeScript 前端（vite）——**唯一**前端树
+  src/app/                     外壳：App.tsx（路由 / 主题 / 抽屉 / 设置弹窗）+ router / prefs / Gate
+  src/api/                     出网层：client（唯一 fetch）/ sse（事件归约）/ types（DTO）
+  src/state/                   hooks（轮询 / SSE 订阅与重拉）
+  src/text/                    纯函数：fmt（格式化 / diff）/ md（Markdown 净化渲染）
+  src/components/              kit.tsx（纯控件，只看 props）
+  src/features/                chat（Chat / Message / ToolCard / Composer / rows）/ sidebar /
+                               panels（Aside）/ settings（Settings + sections/ + schedule-draft）
   src/styles/                  tokens.css（颜色唯一来源）+ base / shell / chat / tools / composer /
                                panels / settings 七片
   gates/                       7 道门禁（`node gates/run-all.mjs`；`audit.mjs` 单独跑，需网络）
   dist/                        vite 产物，经 rust-embed 编进 exe（故已 gitignore）
 
-旧前端树 `frontend-legacy/`（JS/JSX）与 2026-12 重写前的 `src/ui|features|state|app|live|api|text`
-均已删除，不要按它们改代码；回滚点是 git tag `pre-frontend-rewrite`。
+旧前端树 `frontend-legacy/`（JS/JSX）已删除；2026-12 重写把旧 `src/ui|live|lib` 与旧 `features`
+子目录整体替换为上面的五层。`features` / `state` / `app` 等**目录名相同但内容不同**，
+不要按旧树的文件名找代码；回滚点是 git tag `pre-frontend-rewrite`。
 
 docs/                          面向人的文档；索引与分层职责见 docs/README.md
 .coder/rules/                  规则（祈使句，每轮注入）

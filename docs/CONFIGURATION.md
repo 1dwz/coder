@@ -22,21 +22,20 @@
 
 > 编号有缺口（§2.8、§4 没有对应小节）：它们的 §号保留为**空号**，**不要为了连续而重编号**
 > —— `.coder/memory/`、`AGENTS.md` 与源码注释都以字面 §号交叉引用本节（例如 §1.5 被
-> `frontend/gates/uiCopy.test.mjs` 与 `routes/mod.rs` 的注释引用）。新增小节请**补一个未被占用的新号**
+> `crates/app/src/api/routes/mod.rs` 的注释引用）。新增小节请**补一个未被占用的新号**
 > 并登记上面的导航表。
 
 **界面入口的统一口径**（本文各处只写分区名，不再重复描述形态）：设置是**覆盖式大弹窗**
-（不是全屏页面；会话仍在背后，关掉就能立刻验证），共**八个**分区，键 → 显示名依次为
-`general` 通用、`role` 角色、`models` 模型、`extensions` 扩展、`integrations` 集成、
-`schedules` 定时、`runtime` 运行、`preview` 预览。权威清单在
-`frontend/src/features/settings/settingsModel.ts::SETTINGS_TAB_INFO`，
+（不是全屏页面；会话仍在背后，关掉就能立刻验证），共**七个**分区，键 → 显示名依次为
+`general` 通用、`models` 模型、`agents` 角色、`inventory` 能力、`ext` 扩展、
+`schedules` 定时、`runtime` 运行。权威清单在
+`frontend/src/features/settings/Settings.tsx::TABS`，
 布局契约与验收方法见 `.coder/memory/前端布局与可读性.md`。
 
-**分区键**：URL 里的 `<tab>` 只认八个分区自身的 key。已删除分区的旧书签与未知 key
-一律落 `general`，不白屏。
+**分区键**：URL 只带会话（`/settings?s=<id>`），分区是组件本地状态；未知 key 一律落 `general`，不白屏。
 
-**每个改动当场落盘**：没有底部保存按钮、没有「未保存」标记（唯一写入路径是
-`frontend/src/state/actions.ts::useSettingsActions().save`，只发改动的项）。
+**每个改动当场落盘**：没有底部保存按钮、没有「未保存」标记（唯一写 `PUT /api/settings` 的
+调用点是 `frontend/src/features/settings/sections/Models.tsx`，其余分区各走自己的端点）。
 `PUT /api/settings` 带 `deny_unknown_fields`：写错字段名会**立刻 422**，而不是静默丢掉。
 
 Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配置、上下文压缩、工具系统、MCP 与 HTTP 插件、规则、环境变量与构建说明。
@@ -371,7 +370,7 @@ curl http://127.0.0.1:7610/api/settings
 
 > **`PUT /api/settings` 是部分更新**：`SettingsPut` 的每个字段都是 `Option`，**没写的字段不动**。
 > 因此不必先 `GET` 再整份回写（那种写法容易把 `api_key` 覆盖成空）。
-> 模型字段名集合以 `crates/app/src/settings/mod.rs::ModelCfg` 为准。
+> 模型字段名集合以 `crates/app/src/config/settings/mod.rs::ModelCfg` 为准。
 
 ### 1.3 mock 模式
 
@@ -448,14 +447,14 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 早先的两个变量已先后下沉，**不要再按旧名去找**：`engineering_facts`（路径 / 端口 / 库名 / 编码口径）
 已回到代码与记忆（`.coder/memory/`）；`mechanism_facts`（规则与记忆怎么工作）先下沉成文档，
 后并入规则系统，**2026-12 宿主规则层整层删除后搬回内部变量**：源在
-`crates/app/src/prompt_builtin/mechanism.md`，经 `{{ mechanism }}` 进 `<rules>` 段末尾，不落盘、
+`crates/app/src/prompt/builtin/mechanism.md`，经 `{{ mechanism }}` 进 `<rules>` 段末尾，不落盘、
 不作为规则文件。`<index>` 标签随之删除，**不要按旧名去找那一段**。
 
 `.coder/append_system.md` 存在且非空时经同一套变量渲染后作为**最后一个非空段**追加。
 
 
 
-- **上下文段**分两类，生命周期不同（`crates/app/src/system_prompt.rs` 只提供 `Section` 与
+- **上下文段**分两类，生命周期不同（`crates/app/src/prompt/system.rs` 只提供 `Section` 与
   `render_sections`，具体段落由装配点 `agent::system_assembly` 给出）：
   - **每轮进 `<capabilities>`**：**可用技能清单** + **可按需加载的 MCP 服务器清单** +
     **可用命令清单**（`capabilities_text`）。它们回答「有什么可加载」，第 5 轮同样需要，
@@ -478,7 +477,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 
 #### 1.4.1 内置系统指令（代码常量）
 
-内置正文是 `crates/app/src/prompt_builtin.rs` 里的**常量**；身份正文经 `include_str!` 取自同目录的
+内置正文是 `crates/app/src/prompt/builtin.rs` 里的**常量**；身份正文经 `include_str!` 取自同目录的
 `prompt_builtin/Default.md`（2026-11-29 整份移植 Pi 指令），不落盘副本、不参与规则层叠：
 
 | 常量 / 文件 | 用途 |
@@ -517,22 +516,21 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
   不存在「改了 md 忘了重建」；但**没重新构建部署就等于没改**（用户在跑旧二进制）。
 - **工具专属规则下沉到工具 `description`**：`todo_write` / `finish_task` /
   `run_command` 等的专属纪律写在各自 `ToolDef.description`（随请求 `tools` 字段原生下发）。
-- 契约由测试守（`prompt_builtin::tests` / `prompt_render::tests`）：内置正文**非空、无反斜杠、
+- 契约由测试守（`prompt::builtin::tests` / `prompt::render::tests`）：内置正文**非空、无反斜杠、
   无时间词**；模板必须引用全部内置变量（漏一个 = 那段正文写了却不下发）；模板写坏时退回固定拼接；
   空变量不留空行；身份段不得出现 `【…】` 段头引用；`Default.md` 不得残留上游名字 `Pi`；
   拆出/并入的条款必须真的随版本下发，且不得再引用不存在的载体；
   载体说明里不得出现本仓不存在的名字（`.Pi/memory` / `INDEX.md`）。
-  跨载体重复由 `frontend/gates/instructionDedup.test.mjs` 守（汉字连续重合 >16 字、英文连续词串
-  ≥8 词即红）。英文与中文之间的**语义**重复仍无机械判据——所以通用行为只住
-  `AGENTS.md` / `.coder/rules/`，别处不复述同一句（同一门禁守被删的中文复述不得回填）。
+  跨载体重复当前无机械门禁（原 `frontend/gates/instructionDedup.test.mjs` 已随旧树删除）；
+  通用行为只住 `AGENTS.md` / `.coder/rules/`，别处不复述同一句。
 - 体积**不设上限**（2026-11 操作者要求整族删除）：system 全长 /
-  alwaysApply 规则合计 / `AGENTS.md` / 记忆索引体量四条棘轮已连同 `frontend/gates/contextBudget.test.mjs`
-  里的断言一起删掉，`rules::collect` 不再截断正文，上下文段渲染（`system_prompt::render_sections`）
+  alwaysApply 规则合计 / `AGENTS.md` / 记忆索引体量四条棘轮已删除（原 `contextBudget.test.mjs`
+  随旧树删除），`prompt::rules::collect` 不再截断正文，上下文段渲染（`prompt::system::render_sections`）
   不再因超预算丢弃段。
-  该门禁文件仍在，但只剩**容量**两项：记忆条数 ≤60 与每条记忆必须有 `description`
-  （那两条守的是「静默丢东西」，不是字节数）。
+  记忆**条数无上限**（`MAX_MEMORY_ITEMS` 已删），但每条必须有 `description`（Rust 测试守）；
+  名称 / 描述 / 摘要按字符截断只是单条索引槽宽。
 - **身份与基础规则分家**：`DEFAULT_ROLE` 只承载 Coder 人格与工程准则；
-  执行纪律、安全边界、记忆 / 规则 / 子代理 / 工具协议住在 `rules/builtin/base/`
+  执行纪律、安全边界、记忆 / 规则 / 子代理 / 工具协议住在 `prompt/rules/builtin/base/`
   （`BASE_SYSTEM_RULES`，进 `base` 段，先于角色）。
   工作区级行为要求进 `AGENTS.md` / `.coder/rules/`（`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除）。
   客观事实（路径 / 端口 / 库名 / 编码口径）以代码与实测为准，不写进提示词；
@@ -589,22 +587,14 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 ```
 
-#### 手机扫码登录（免手输口令）
+#### 局域网地址
 
-设置 → 通用 → 局域网访问卡片里有一张二维码，手机相机扫一下即可：链接形如
-`http://192.168.1.5:7610/#t=<口令>`，前端读到后自动 `POST /api/auth` 完成登录并重载页面。
+设置 → 通用 → 局域网访问卡片列出 `settings.lan_urls` 里的地址，供手机 / 其它设备手输。
+当前前端**没有二维码**，也不支持 URL 哈希（`#t=`）自动登录；口令只能手输，或脚本用
+`Authorization: Bearer <口令>`。
 
-- 口令放在 **URL 哈希**里（`#t=`）而不是查询串：哈希只在浏览器本地，永不发给服务端，
-  因此不会进服务端访问日志、`Referer` 或中间代理的请求行；前端读出后立刻用
-  `history.replaceState` 抹掉地址栏里那一份（否则会一并写进浏览历史与书签）。
-- 本机有多张网卡时卡片里可切换二维码对应的地址（`settings.lan_urls`）。
-- 二维码等同于口令：轮换口令后旧码立即失效，此时扫码会落到口令门并提示重新扫码。
-- 二维码由前端自己生成（`frontend/src/text/qr.ts`，零依赖，字节模式 / 纠错等级 M /
-  版本 1..10，上限 213 字节），**不经任何第三方图床**——口令不能寄给外人。
-  正确性由独立实现钉住：基准矩阵来自 python-qrcode（`frontend/scripts/gen-qr-fixtures.py`，
-  `--roundtrip` 会用 ZXing 解码回读），逐模块比对在 `frontend/src/text/qr.test.ts`。
-- 口令门（`frontend/src/features/panels/TokenGate.tsx`）**覆盖整个界面**而不是在各处显示
-  「加载失败」：任一 API 401 都只在 `api/client.ts` 一处广播，调用点不各自分支。
+- 口令门（`frontend/src/app/Gate.tsx`）**覆盖整个界面**而不是在各处显示「加载失败」：
+  任一 API 401 都只在 `api/client.ts` 一处广播，调用点不各自分支。
 
 口径与边界：
 
@@ -766,8 +756,8 @@ LAN 上另一台设备提交的任务同样要挡住。
 
 #### 前端
 
-输入框按钮区一个 `🗜 压缩上下文` 胶囊（与「只读」开关同款），状态机在
-`frontend/src/features/composer/compactModel.ts`（纯函数、可单测；`compactModel.test.ts`）。
+输入框按钮区一个 `🗜 压缩上下文` 胶囊（与「只读」开关同款），实现就在
+`frontend/src/features/chat/Composer.tsx` 的 `compact()`（调 `api.compactNow`，跑完重拉消息）。
 
 - **连点**：`compactBegin` 在 `phase==='running'` 时原样返回。后端没有去重，
   两次并发摘要会把同一批历史压两遍（第二次的 `superseded_range` 已不含第一次折叠掉的行 → 白烧 token 并多一条检查点）。
@@ -995,7 +985,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 | `messages.bytes` | 正文与工具结果的字符数合计，**不含图片** |
 | **`messages.images_bytes`** | 图片 base64 的字符数合计（见 §2.6）。必须与 `bytes` 分开看 |
 | **`llm.last_call` / `llm.age_secs`** | 最近一次**已结束**的 LLM 调用：`{at_unix_ms, ok, mode, model, attempts, error}`；`null` = 本次进程还没调用过（界面显示 `—`，不得显示成成功或失败）。`mode` 取 `chat`（非流式整次）或 `stream_setup`（**仅**流式建立阶段——正文失败发生在返回通道里，建立成功不等于整轮成功，所以界面写「已连通」）。`attempts` 是**实际发出的请求数**，重试过几次一眼可见。**这条读数不参与 `status` 判定**：它是历史事实，只会被下一次成功盖掉，接进降级判据会让页面在上游早已恢复之后仍长期报红。护栏：`health::tests::最近一次LLM调用进读数但不影响status`。为什么不做主动探测：实测上游 chat 连续报错时 `GET /v1/models` 仍返回 200，探测等于把红说成绿 |
-| **`frontend_build`** | 后端**编译期**的构建标识（`build.rs` 写入的 `CODER_BUILD`）。前端把它与页面里的 `__BUILD__` 比对：不一致 = 页面跑的是旧 bundle，于是**自动装载新版本**（判据实现在 `frontend/src/app/autoReload.ts`）。判据只比提交号（丢 `+dirty`），`dev` / 缺字段一律不触发；有未发送草稿、页面不可见、同一构建已自动刷过一次时不刷（退回顶部那颗按钮） |
+| **`frontend_build`** | 后端**编译期**的构建标识（`build.rs` 写入的 `CODER_BUILD`）。前端把它与页面里的 `__BUILD__` 比对；当前只用于 `frontend/src/app/App.tsx` 顶栏徽标（没有自动刷新逻辑）。判据只比提交号（丢 `+dirty`），`dev` / 缺字段一律不显示为一致 |
 | `db.main_bytes` / `.wal_bytes` / `.wal_dominant` | 物理占用；回收会让它回落，所以容量趋势要看上面两个逻辑读数 |
 | **`logging`** | 日志落盘状态：`{disk_ok, degraded_since_ms, failed_writes, reopens, retry_after_secs}`。`disk_ok: false` = 当前**没有可写的日志文件**（目录建不出来 / 文件被别的程序独占 / 目录只读 / 写失败后正在退避重试），此时日志只剩 stdout——**看门狗拉起的进程 stdout 无处可去，降级期间日志会全丢**。没有这条读数，「日志里查不到原因」与「事故根本没留下日志」就无法区分。<br>`reopens` 单调增长，是自愈真的发生过的证据（实现每 `retry_after_secs` 重开一次，跨天轮转成功同样计一次）。**不参与 `status`**：日志丢了进程仍然可用，重启也修不好一个被占用的文件 |
 | **`pake`** / **`notify`** | **已移除**（2026-12 整份删除桌面通知与桌面壳联动子系统）：两者都不参与 `status` 判定，删后没有降级码变化 |
@@ -1064,7 +1054,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 | `researcher` | 研究员 | 只读取证，结论必须带证据 | read / command / mcp（**无 edit**） | 否 | 是 |
 
    - `coder` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；其余十一个住
-     `crates/app/src/prompt_builtin/roles/`（一角色一份 `.md`，文件名即 id），
+     `crates/app/src/prompt/builtin/roles/`（一角色一份 `.md`，文件名即 id），
      **格式与用户角色文件完全一致**——想改就复制到 `<数据目录>/Agents/` 下改个 id。
      `code` 的正文来自你给的 Zoo-Code 参考目录里的 code.yaml（Senior Software Engineer），与默认 `coder` 并列：
      `coder` 是通用工程执行者，`code` 是专注生产级代码实现的专业模式。
@@ -1205,6 +1195,9 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 ---
 
 ## 2.12 提示音与「没在看」提醒（标题徽标 / 侧栏圆点；桌面通知已移除）
+
+> **2026-12 前端重写后此节未落地**：当前 `frontend/src` 没有提示音、标题徽标或侧栏未读圆点；
+> 以下保留删前实现口径，供重新实现时对照，不要按它排查「为什么没响」。
 
 「设置 → 通用」里的**提示音**开关（`任务完成与需要作答时发出提示音`）。两个触发点：
 
@@ -1717,7 +1710,7 @@ curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
 
 cron 支持 `*` / `n` / `a-b` / `*/n` / `a-b/n` / `a/n` / `a,b`（可混用）；周字段 `0` 与 `7`
 都是周日；日与周**都限定**时取「或」（Vixie cron 语义）。解析实现在
-`crates/app/src/schedule/cron.rs`，界面不自带第二份 cron 判据。
+`crates/app/src/engine/schedule/cron.rs`，界面不自带第二份 cron 判据。
 
 ### 触发语义（五条）
 
@@ -1818,7 +1811,7 @@ github-pat|我的个人github token|ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | `llm::http::build_request_with` | 整份消息再遮蔽一次 | 发往上游的最后一道闸 |
 | `db::insert_message_on` / `insert_tool_row_after` | 落库前把各文本字段换成标识 | 消息表（含用户正文、工具参数 / 结果、思考） |
 
-实现与判据只住 `crates/app/src/tokens/`；反向对照（删掉其中任一处替换，对应回归用例立刻变红）
+实现与判据只住 `crates/app/src/security/tokens/`；反向对照（删掉其中任一处替换，对应回归用例立刻变红）
 写在该模块的用例注释里。
 
 ### 边界：这是输出侧过滤，不是隔离边界
@@ -2049,11 +2042,11 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 `GET /api/rules` 每条返回 `apply` / `alwaysApply` / `globs` / **`layer`**（`内置` / `全局` / `工作区`），
 并单列 `builtin` 内置规则清单（含落盘 `path`）。**本仓 `.coder/rules/*.md` 全部标了 `alwaysApply: true`**
 （否则正文不再每轮送达）。其中 `长期维护规程.md` 是**无人评审场景**的行为门槛：改动闭环、
-架构稳定性（层间依赖方向由 `frontend/gates/archEdges.test.mjs` 守）、质量与文档同步、
-发版与数据安全。规则正文里点名的门禁都必须真实存在——`schemaVersion` / `archEdges` /
-`moduleDocs` 三道就是为「没有第二双眼睛」补的机械判据。
+架构稳定性（叶子模块依赖方向人工审；原 `archEdges` 已随旧门禁删除）、质量与文档同步、
+发版与数据安全。规则正文里点名的门禁必须真实存在——当前实际门禁见
+`.coder/rules/规则与记忆时效性.md` 的表。
 
-工作区根目录清单**不进上下文文字段**：它由 `rules::collect_root_files` + `rules::render_root_files`
+工作区根目录清单**不进上下文文字段**：它由 `prompt::rules::collect_root_files` + `prompt::rules::render_root_files`
 取到后，在首轮注入为一次 `list_dir` 的**工具调用 + 结果** —— 模型看到的与它自己调 `list_dir`
 得到的结果**同形同源**。落库两行：`assistant`（带 `tool_calls`、`kind='workspace_files'`）+
 `tool`（结果正文），判据即该 `kind` 标记，只在会话首轮注入一次。
@@ -2157,7 +2150,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 并由 `prompt_builtin::tests::记忆元数据事实与解析器一致` 双向核对（事实里点名的键必须真被读、
 解析器真读的键必须在事实里点名）。
 
-**上限**（`crates/app/src/memory.rs`）：**条数无上限**（`MAX_MEMORY_ITEMS` 已于 2026-12 删除）；
+**上限**（`crates/app/src/prompt/memory.rs`）：**条数无上限**（`MAX_MEMORY_ITEMS` 已于 2026-12 删除）；
 单条仍有字符上限——名称 `MAX_MEMORY_NAME_CHARS` = 80、描述 `MAX_MEMORY_DESC_CHARS` = 120、
 摘要 `MAX_MEMORY_SUMMARY_CHARS` = 80。
 目录里有几份就进几条索引，输出顺序由「层顺序 + 目录内文件名排序」完全决定
@@ -2165,12 +2158,12 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 **没有驱逐，就没有「写进去却不在索引里」这回事**；代价是索引随条目数增长，每轮都买一次 token，
 所以收拾旧条目只能靠写者主动做：合并同主题、删过程叙述、过期的就地改（见
-`rules/builtin/base/memory.md` 的 `Write triggers` 与 `Update and maintenance`）。
-`frontend/gates/contextBudget.test.mjs` 盯的是剩下那件事：每条都有 `description`
+`prompt/rules/builtin/base/memory.md` 的 `Write triggers` 与 `Update and maintenance`）。
+`cargo test -p app --lib prompt::memory` 盯的是剩下那件事：每条都有 `description`
 （缺 description 时索引行回退到正文首行且**不剥 markdown**，`# 标题` 会连井号一起进提示词）。
 索引体量阀值与条数阀值均已按要求删除。
-行为口径是内置基础规则 `rules/builtin/base/memory.md`（短期 / 长期记忆、检索与写入触发、
-负结果怎么记、什么时候做成技能）与 `mechanism.md`（路径速查、元数据 frontmatter）。
+行为口径是内置基础规则 `prompt/rules/builtin/base/memory.md`（短期 / 长期记忆、检索与写入触发、
+负结果怎么记、什么时候做成技能）与 `prompt/builtin/mechanism.md`（路径速查、元数据 frontmatter）。
 
 二进制与读取失败逐条跳过，非 UTF-8 编码（GBK 等）经 `encoding::decode_file_bytes` 正确转码，
 绝不阻塞任务。
@@ -2231,7 +2224,7 @@ curl "http://127.0.0.1:7610/api/tools"
 
 模型可以**阻塞式**向用户提 1-4 个选择题，把用户的选择当作工具结果拿到后再继续。
 与「在正文里发问」的区别是后者**不阻塞**——正文发问时模型会按自己的假设继续往下做，
-用户看到问题时改动已经落地了。实现见 `crates/app/src/ask.rs`。
+用户看到问题时改动已经落地了。实现见 `crates/app/src/engine/ask.rs`。
 
 - **参数**：`questions`（1-4 个）；每项 `{ question, header(≤16 字符), options(2-4 个), multiSelect? }`；
   每个选项 `{ label(≤60 字符), description, preview? }`（`preview` 是选中时展示的 Markdown，仅单选有效）。
@@ -2263,13 +2256,14 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 载荷与后端 `ask::Submission` 同形。校验失败**不投递**（一份对不上问题的答案会让模型拿到无法对应的东西），
 且条目在投递成功前不会被摘掉——因此「改对之后用同一个 `call_id` 再提交」一定能送到。
 
-前端：卡片 `frontend/src/features/thread/AskCard.tsx`，数据层 `frontend/src/features/thread/askModel.ts`（保留行标签与后端
+ 前端：提问卡片内联在 `frontend/src/features/chat/Chat.tsx`（`AskCard`），提交走 `api.answer`
+（`frontend/src/api/client.ts`，保留行标签与后端
 `ask::CUSTOM_LABEL` 逐字一致，两侧各有测试钉住）。
 
 ### 6.4 任务结论卡（`finish_task`）
 
 **结论只出现一次，就是块列表。** `blocks` 是**按顺序渲染的块列表**，渲染成一张**结论卡**
-（`frontend/src/features/thread/FinishCard.tsx`）放在对话末尾；同一轮模型写出的正文
+（`frontend/src/features/chat/ToolCard.tsx` 的 `finish_task` 卡片）放在对话末尾；同一轮模型写出的正文
 **原样留在对话流里**，不折叠、不藏（2026-11 操作者要求「完全不需要任何折叠」）。
 
 - 为什么这么定：实测（2026-10-08，本机 7 次结束任务）有 **6 次**同轮正文与一句话摘要都非空、
@@ -2330,7 +2324,7 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 `kv` 露星号、表格露反引号——看着像坏了。块级 Markdown（`note` / `md`）走完整 `renderMarkdown`。
 
 **`path:line` 点开的是预览窗口**：`GET /api/file?session_id=&path=&line=`
-（`crates/app/src/routes/files.rs::preview_file`，前端 `features/thread/FilePeek.tsx`）。
+（`crates/app/src/api/routes/files.rs::preview_file`，前端 `features/thread/FilePeek.tsx`）。
 只读**三类位置**：会话工作区、数据目录（`skills/` / `memory/` / `Agents/` / `logs/`——技能与记忆
 由 agent 直接改，天然在工作区外）、以及本会话内工具真正读写过的路径（`Db::tool_touched_paths`）。
 判据是 canonicalize 后的**真实路径**：其余位置与 `..` / 软链逃逸一律 400，且文案点名这三类。
@@ -2353,7 +2347,7 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 
 **内容不截断（2026-11）**：结论卡的任何内容（块标题、条目、单元格、
 `text`/`note`/`md`/`code` 正文）**一律原样落地**——宿主不设字数、条数、块数或列数上限，
-也不在体积超限时丢块。字节层面的上限（`crates/app/src/agent/tool_names.rs` 的
+也不在体积超限时丢块。字节层面的上限（`crates/app/src/engine/agent/tool_names.rs` 的
 `cap_tool_result_text`）同样对 `finish_task` 放行。
 
 - **为什么连字节上限也要豁免**：它切的是结果 JSON 字符串，被切一半的 JSON 前端解析不出结论形状，
@@ -2554,7 +2548,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 #### 数据库版本：逐级迁移（`v1 → v2 → … → LATEST`）
 
 `data.db` 里带 `PRAGMA user_version`，进程启动时**在启动服务之前**与代码里的
-`SCHEMA_VERSION` 比较，由 `crates/app/src/db/migrations.rs` 的 `preflight` / `prepare` 分流：
+`SCHEMA_VERSION` 比较，由 `crates/app/src/platform/db/migrations.rs` 的 `preflight` / `prepare` 分流：
 
 | 打开时的状态 | 动作 |
 | --- | --- |
@@ -2583,8 +2577,8 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 3. 若改的是约束（CHECK / 主键 / 列类型），必须用 `rebuild_table` 走「建新表 → 搬交集列 →
    删旧表 → 改名」——SQLite 不支持用 `ALTER TABLE` 改约束。
 
-`frontend/gates/schemaVersion.test.mjs` 守三条：改了 DDL 必须升版本；升了版本必须有对应步骤；
-迁移层必须被 `Db::open` 真正调用。
+当前无独立 `schemaVersion` 前端门禁（已随旧树删除）；三条约束由 `db::测试` 与人工审守住：
+改了 DDL 必须升版本；升了版本必须有对应步骤；迁移层必须被 `Db::open` 真正调用。
 
 **当前版本 v2（2026-12-09）**：v1 = 重设前最后一版的形状（13 张表；`runs.status` 已有
 六态 CHECK，其余五个封闭集合没有），v2 给那五个封闭集合补 CHECK——都是「拼错一个值就
@@ -2598,7 +2592,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 | `run_inputs.consumed` | 同上 ⇒ 待补注入的输入被读成「已消费」，静默消失 |
 | `run_execs.ok` | 同上 ⇒ 交付门禁的两条判据都不认这一行 |
 
-同时明确三条**不改**的结构决定（详见 `crates/app/src/db/schema.rs` 模块文档）：不开
+同时明确三条**不改**的结构决定（详见 `crates/app/src/platform/db/schema.rs` 模块文档）：不开
 `PRAGMA foreign_keys`（删会话后执行器仍在写，开了会**报错并终止任务**，孤儿行改由周期维护收）、
 小表不用 `WITHOUT ROWID`（主键列会被内联进每条二级索引）、`messages.kind` 不加 `CHECK`
 （它是开放式标记，新增一种注入段不该要求一次迁移）。
@@ -2631,7 +2625,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 解析优先级：`CODER_DATA_DIR` 环境变量（非空即用，最高优先）→ 平台默认：Windows `%APPDATA%\coder`（Roaming，`APPDATA` 缺失时回落 `~/.coder`）/ 类 Unix `$XDG_DATA_HOME/coder`（未设置则 `~/.local/share/coder`）。
 
-> 系统指令固定文案是 `crates/app/src/prompt_builtin.rs` 的常量（见 §1.4.1）。
+> 系统指令固定文案是 `crates/app/src/prompt/builtin.rs` 的常量（见 §1.4.1）。
 > 技能（Skills）分两层，顺序即优先级：`<工作区>/.coder/skills` →
 > 全局（`<数据目录>/skills`，或 `skills_dir` 覆盖），同名技能以更具体那一层为准。
 > `.pi/skills` 兼容层已删除（不再兼容其它编程工具的配置）。
@@ -2732,7 +2726,7 @@ pwsh ./build.ps1 -Local -SkipFrontend   # 本机编译且前端源码未改动�
 三条约束（都是踩过的坑）：
 
 1. **云端编的是 HEAD，不是工作树**：未提交改动不在产物里，脚本遇到脏工作树直接拒绝（`-AllowDirty` 放行并告警）。
-2. **`frontend/dist` 必须先于任何 cargo 步骤存在**：`crates/app/src/routes/mod.rs` 用
+2. **`frontend/dist` 必须先于任何 cargo 步骤存在**：`crates/app/src/api/routes/mod.rs` 用
    `#[folder = "../../frontend/dist"]` 把 dist 编进 exe（rust-embed），dist 缺失时 clippy / test / build
    **全部**编译失败。所以 frontend 是独立 job，两个 Windows job 都 `needs` 它。
 3. **产物校验三层**：`build-info.json` 的 sha == 本地 HEAD、云端未标记 dirty、二进制里含短 sha
@@ -2782,8 +2776,8 @@ pwsh ./build.ps1 -Local -SkipFrontend   # 本机编译且前端源码未改动�
 | 改动 | 会跑的步骤 |
 | --- | --- |
 | `crates/**`、`Cargo.toml`、`Cargo.lock` | rustfmt / clippy / Rust 测试（app lib + mdtable）/ cargo audit / 供应链分流判据 |
-| `frontend/**` | tsc / 前端契约 + 单测 / 前端 e2e / vite 构建 |
-| `docs/**`、`.coder/**`、`AGENTS.md` | 前端契约 + 单测（`refIntegrity` / `instructionDedup` / `architectureDoc` 读这些） |
+| `frontend/**` | tsc / 前端契约 + 单测 / vite 构建 |
+| `docs/**`、`.coder/**`、`AGENTS.md` | **无机械步骤**（旧前端门禁已删；文档同步靠人工审） |
 | `frontend/package*.json` | 上述前端步骤 + `npm run test:audit` |
 | `tools/**` | 供应链分流判据 |
 

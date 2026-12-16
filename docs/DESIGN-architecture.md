@@ -1,6 +1,6 @@
 # 架构总览
 
-> **时效说明**：2026-11 已把前端落点按新树（`frontend/src/**`，React 19 + TypeScript）回写；
+> **时效说明**：2026-12-16 已按后端子系统目录与前端 `app/api/state/text/components/features` 分层回写；
 > 旧树（`frontend-legacy/`）已于 2026-10-29 整份删除。
 
 
@@ -27,7 +27,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
                                              user 消息 → 恢复未消费补入输入）
                                                   └─ run_exec 轮次循环
                                                        ├─ LLM 流式调用（llm/）
-                                                       ├─ 工具轮（tools/ + mcp/ + plugins/）
+ ├─ 工具轮（tools/ + integrations/）
                                                        └─ 每步事件 → run_events 表 + 内存广播
                                                                                   │
                                              finalize_run（落终态 → 释放 entry → 推进队列）
@@ -36,38 +36,35 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 
 关键取舍：**任务生命周期与 SSE 连接解耦**。事件先落 `run_events` 再广播，所以连接断了
 只影响订阅者，不影响任务；重连后按 `Last-Event-ID` 从库里补齐。这条不变式贯穿
-`runs/`、`routes/runs.rs` 与前端 `src/api/sse.ts`，改动这三处时都要维持它。
+`engine::runs`、`api::routes::runs` 与前端 `src/api/sse.ts`，改动这三处时都要维持它。
 
 ---
 
 ## 2. 代码分层（改代码时先定位层次）
 
-本仓按**关心点**分层，不按技术类型分层。新增功能请先判断它属于哪一层：
+本仓按**子系统**分目录：目录是命名空间，叶子模块才是依赖节点。新增功能先判断它属于哪个子系统：
 
-> 层表覆盖 `crates/app/src` 的每个顶层模块；新增模块必须在这里多一行。
+> 目录表覆盖 `crates/app/src` 的每个顶层目录；新增子模块必须在对应目录的 `mod.rs` 与这里各多一行。
+> 目录本身没有代码，`mod.rs` 只做声明；叶子模块之间不得成环，目录之间的聚合边只用于导航。
 
-| 层 | 目录/文件 | 职责 | 不该做的事 |
+| 子系统 | 子模块 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
-| 进程装配 | `main.rs`（入口）与 `app.rs` / `boot.rs` / `watch.rs` / `runner.rs` / `cli.rs`、`state.rs`、`paths.rs`、`session_slot.rs`、`touched.rs` | 启动顺序、常驻任务、共享状态、路径解析；`session_slot.rs` 是会话级进程内小槽（`AppState` 持有，`goal` 只经 `goal::state` 存不透明载荷）；`touched.rs` 是本会话「上下文里的文件」的**唯一实现**（`agent` 与 `polish` 共用，确保优化时与真跑时看到的规则集同一批） | 不含业务判定 |
-| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `schedules` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `hooks` / `health` / `catalog` / `tool_registry` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
-| 任务生命周期 | `runs/`、`agent/`、`context/`、`subagent.rs` | 活跃注册表、事件出口、轮次循环、上下文压缩（分组 / 摘要 / 硬裁剪）；`subagent.rs` 是**子代理**（`request_teammate` / `assign_task` / `wait_teammate` / `list_teammates` / `dismiss_teammate` / `get_teammate_transcript` 六个工具 + 终态回注）：子代理就是独立会话里的一个普通 run，生命周期 / 终态摘要 / `done` 判据全部复用本层，不另建一套 | 不解析 HTTP；`subagent` 不得直接依赖 `agent`（会成环），派发经 `RunManager::spawn_run` 的登记回调 |
-| 模型调用 | `llm/` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算 | 不含业务规则；不认识会话与工具 |
-| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/`、`git/`、`memory.rs`、`thinking/` | 能做什么 | 不管权限（权限在 `pipeline`） |
-| 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
-| 定时任务 | `schedule/`（+ `db/scheduled.rs`） | 一条「路径 + 指令 + 排期」的到点触发：`schedule/cron.rs` 解析 5 字段表达式并算出下一次时刻，`schedule::run_due` 到点建一条专属会话 + 一轮**普通** run | 不自己执行任务（经 `RunManager::spawn_run` 交给执行器）；不抄 run 的状态（`runs` 是唯一作者，列表查询现取） |
-| 交付读数 | `file_edits.rs`（+ `db/file_edits/`） | 写类工具（`write_file` / `edit_file`）执行前后的文件对比 → 增删行数；交付时装配 `finish_task` 的 `files` 块（只认本 run 的记账） | 不自己跑工具、不估算：读不出的文件（二进制 / 超上限）不计入并记日志；`run_command` 里写出的文件不在账上 |
-| 交付门禁 | `verification.rs`（+ `db/run_execs/`） | **改了文件就必须真跑过**：成功的 `run_command` / `run_background` 落 `run_execs`，`finish_task` 在解析参数前据此判一次（只认本 run）；`status=blocked` 放行，读不出读数时降级放行并告警 | 不解析结论文本、不猜意图：只回答「跑没跑过」，不问「跑通了没有」（后者由模型在 `checks` 块里按真实结果陈述） |
-| 能力门禁 | `pipeline.rs` | **能不能做**（工作区只读回退） | 不实现工具本身 |
-| 秘钥遮蔽 | `tokens/` | **本地认证 token 的虚拟标识**：读 `<数据目录>/tokens.txt`（三段一行）、由真实值派生 `前缀-<sha256 前 12 位>\|展示名`、双向替换与递归兜底清洗。真实值只留配置与实际执行，工具结果 / 消息 / 事件 / 日志 / 上游上下文只出现虚拟标识 | 不认工具、不认会话：接入点（工具有限漏斗、工具轮收尾、上游请求体）自己调用它；判据只有这一份 |
-| 生命周期钩子 | `hooks/`（`config` / `matcher` / `exec`） | 在**提示词提交、每次工具调用前后、收尾**四个时机跑用户自己的脚本，并按它的回答改变宿主行为（拒绝 / 改写参数 / 追加上下文 / 本轮不许收尾）。配置读 claude `.claude/settings.json` 与 codex `.codex/hooks.json` 的**同一个形状**，工具名与参数在两个方向上互译（`Bash` ↔ `run_command`、`file_path` ↔ `path`） | 不实现工具、不解析工具语义：只回答「允许 / 拒绝 / 改参数 / 补一句事实 / 继续本轮」；配置每个 run 读一次，不常驻、不注册表 |
-| 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `identity.rs`、`roles.rs`、`session_roles.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/`（含 `rules/builtin/base/`） | 模型看到什么 | 装配只有一条路径：`prompt_builtin::SYSTEM_TEMPLATE` 把基础规则 / 身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system。**基础规则住 `rules/builtin/base/`**（`BASE_SYSTEM_RULES`，进 `base` 段、先于角色，任何角色都在场）；身份优先级：会话角色（`Agents/*.md`）> 内置 Coder（id `coder`）；`.coder/append_system.md` 追加在末尾（工作区身份文件 `.coder/system.md` / `.pi/system.md` 已删除）。身份正文（`Default.md`）只装人格与工程准则 |
-| 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
-| 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
-| 跨层契约（底层） | `contracts.rs`、`event.rs`、`http_respond.rs` | 只被依赖、不依赖业务：`contracts.rs` 是工具定义与执行结果的形状（`ToolDef` / `ExecuteResponse` / `ImagePart`，2026-12 从已删除的 `crates/common` 并入），`event.rs` 是 run 事件契约的唯一来源，`http_respond.rs` 收口**业务层**响应形状（`error_response` / `bad_request` / `server_err`），**抽取器与传输层**的错误由 `app.rs::jsonify_extractor_errors` 统一改写成同一份 JSON 契约（带 `error` 人读文案 + `detail` 抽取器原文） | 不得长出任何业务依赖（`archEdges` 的契约层判据守这条：`contracts -> db` 会直接报红） |
+| 进程装配 | `boot/`：`app`、`mod`（run / bootstrap / maintenance）、`watch`、`runner`、`cli`；`platform/state`、`platform/paths`、`platform/session_slot` | 启动顺序、HTTP 应用接线、监听与防火墙、常驻任务、配置热重载巡检、重启恢复、参数分流；`session_slot` 是会话级进程内小槽（`AppState` 持有，`goal` 只经 `engine::goal::state` 存不透明载荷） | 不含业务判定 |
+| HTTP 面 | `api/`：`routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `schedules` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `hooks` / `health` / `catalog` / `tool_registry` / `webassets` / `respond`；`mod` 与 `table` 是装配点）、`respond`、`health/` | 解析请求、状态码分流、组装 DTO、健康读数 | 不写 agent 逻辑、不直接操作别的模块内部 |
+| 跨层契约 | `contracts/`：`mod`（`ToolDef` / `ExecuteResponse` / `ImagePart`）、`event`（`ChatEvent` 与终态帧） | 只被依赖、不依赖业务：`event` 是 run 事件契约的唯一来源；`api::respond` 收口**业务层**响应形状，**抽取器与传输层**错误由 `boot::app::jsonify_extractor_errors` 改写成同一份 JSON 契约 | 不得长出业务依赖（`contracts -> platform::db` 即违约） |
+| 任务执行 | `engine/`：`agent/`（轮次 / 工具轮 / 压缩 / 消息投影）、`runs/`（活跃注册表 / 事件出口）、`context/`、`subagent/`、`ask` / `finish` / `todo`、`goal/`、`schedule/`、`background_inject`、`verification`、`file_edits` | 活跃注册表、事件出口、轮次循环、上下文压缩；`subagent` 就是独立会话里的普通 run（六个工具 + 终态回注）；`schedule` 到点建一条普通 run；`file_edits` 记改动行数；`verification` 判「改了文件有没有真跑过」 | 不解析 HTTP；`subagent` 不得直接依赖 `agent`（派发经 `RunManager::spawn_run` 的登记回调）；交付读数不估算 |
+| 提示词 | `prompt/`：`builtin`（`Default.md` / `mechanism.md` / `roles/*.md`）、`rules/`（含 `builtin/base/`）、`memory`、`skills`、`commands`、`roles`、`identity`、`system`、`render`、`touched` | 模型每轮看到什么；装配只有一条路径：`builtin::SYSTEM_TEMPLATE` 把基础规则 / 身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system；`touched` 是「上下文里的文件」的唯一实现，`agent` 与 `polish` 共用 | 不负责模型调用；基础规则只住 `prompt/rules/builtin/base/`；身份正文只装人格与工程准则 |
+| 模型调用 | `model/`：`llm/`、`thinking/`、`title`、`polish` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算、思考等级、会话标题、指令优化 | 不含业务规则；不知道会话状态机；`llm::tokens` 是 token 估算的唯一实现 |
+| 配置 | `config/`：`settings/`（含 `discovery`）、`session_models`、`session_roles` | 设置读写、模型发现、按会话解析模型与角色 | 不把解析结果复制成第二份事实 |
+| 外部能力 | `integrations/`：`mcp/`（JSON-RPC）、`plugins/`（REST 三端点）、`hooks/`（生命周期脚本） | 在提示词提交、工具调用前后、收尾四个时机跑用户脚本；三条轴各自独立解析、独立热重载 | 不实现内置工具、不改任务状态机；hooks 只回答允许 / 拒绝 / 改参数 / 补一句 / 继续本轮 |
+| 内置工具 | `tools/`：`fs` / `edit` / `search` / `exec` / `tasks` / `ahk_lsp` / `spill` / `limit` / `presentation` / `registry` / `mcp_reconnect`；装配 `catalog` / `assembly` / `schema` / `pipeline` / `protocol` | 能做什么；schema 缓存与下发闸门；`pipeline` 是**能不能做**的唯一判据（工作区只读回退） | 不实现门禁之外的事；权限判据只住 `tools::pipeline` |
+| 工作区 | `workspace/`：`workspaces`、`folders`、`pins`、`git/` | 工作区目录、置顶别名、git 只读读数 | 不把启动时那一个根当成全局事实 |
+| 基础设施 | `platform/`：`db/`、`logging`、`paths`、`clock`、`text/`、`glob`、`encoding/`、`frontmatter`、`tempfiles`、`panic_guard`、`hot_reload`、`state`、`session_slot`、`resident/`、`win_dialog` | SQL / 事务 / 迁移、日志、路径、纯文本工具、共享状态、常驻任务心跳 | 不含业务规则；`db` 里的领域表投影由调用方解释 |
+| 安全边界 | `security/`：`auth`（局域网口令 + 鉴权门）、`tokens/`（秘钥虚拟标识） | 真实值只留配置与实际执行；工具结果 / 消息 / 事件 / 日志 / 上游上下文只出现虚拟标识 | 不认工具、不认会话：接入点自己调用 |
+| 测试脚手架 | `test_support.rs` | `#[cfg(test)]` 临时数据目录与装配 fixture | 不进生产路径 |
 
 **判据**：如果一段逻辑同时需要 HTTP 类型和 agent 类型，那它多半放错了——本仓
-用 DTO 与事件契约把两侧隔开（`event.rs` 是唯一的事件契约来源）。
+用 DTO 与事件契约把两侧隔开（`contracts::event` 是唯一的事件契约来源）。
 
 ---
 
@@ -125,7 +122,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
    广播失败会让该轮结果永不入库，而 assistant 的 `tool_calls` 已落库 → DB 留下永久
    「有调用无结果」缺口。
 
-**门禁只有一处判据**：`pipeline.rs::Pipeline::check`，装配期（决定下发哪些工具）
+**门禁只有一处判据**：`tools::pipeline::Pipeline::check`，装配期（决定下发哪些工具）
 与执行期（决定放不放行）**共用**它。历史事故是两处各写一份，留下「不下发但照样执行」
 的旁路且不报错。判据只有一层：工作区只读回退（目录不存在时拒绝写类）。
 
@@ -150,7 +147,7 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 继续」的非法时序上。续跑则相反，必须在活跃 entry 释放**之后**、且队列真没动时才建。
 收尾前的 Stop 判定（`goal::stop::stop_decision`）是另一条路径：目标仍 active 时它返回
 `deny`，让 `run_exec` 在同一 run 内继续下一迭代——不经过 `finalize_run`。
-停止按钮会把 active 目标迁成 `paused`（`routes/runs.rs::cancel_run` 直接迁 + 发原文提示，
+ 停止按钮会把 active 目标迁成 `paused`（`api::routes::runs::cancel_run` 直接迁 + 发原文提示，
 `after_run` 按请求开头的快照兜底；判据与全部迁移表见 `docs/DESIGN-goal.md` §2.3）。
 
 `finalize_run` 同时用 `sink.last_error()` 落 `runs.error`，所以**任何**终止路径都必须
@@ -184,12 +181,12 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
   `Db::place_message_before` 定位在**本轮正文行之前**：那段内容属于更早的一轮，按自增 id
   追加会让 F5 后的顺序与流式期相反）。
 - **结论只交付一次**：`finish_task` 的结果（`{status, blocks[]}`）由工具行承载，渲染成结论卡
-  （`frontend/src/features/thread/FinishCard.tsx`；历史 v3 卡的 `summary` 由
+  （`frontend/src/features/chat/ToolCard.tsx`；历史 v3 卡的 `summary` 由
   `legacySummaryOf` 单独兜底显示）；没有 summary、没有 report 包装层，
-  第一块就是用户读到的开头。结论是**结构化 DSL**（九种块，见 `finish.rs::report_contract`），
+ 结论是**结构化 DSL**（九种块，见 `engine::finish::report_contract`），
   前端按块渲染；`md` 块做净化后再显示。用户文档见 `CONFIGURATION.md`。
-  **其中 `files` 块不归模型写**：写类工具的改动由 `file_edits.rs` 在工具执行处记账
-  （`db/file_edits` 表的 `run_file_edits`，同一 run 同一路径累加），交付时装配并替换掉
+  **其中 `files` 块不归模型写**：写类工具的改动由 `engine::file_edits` 在工具执行处记账
+ （`platform/db/file_edits` 表的 `run_file_edits`，同一 run 同一路径累加），交付时装配并替换掉
   模型那一份——模型看不到真实行数，它写的只能是估算。
   判据与实测见 `.coder/memory/agent-任务生命周期.md`。
 - **正文不折叠、不藏**（2026-11）：模型的每段正文都原样进入对话流；没有「过程叙述折叠」，
@@ -231,25 +228,25 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 
 ## 6. 启动与常驻任务
 
-### 6.0 进程装配的物理布局（P5 起）
+### 6.0 进程装配的物理布局
 
-`crates/app` 同时有 lib 与 bin：`lib.rs` 是模块根（全部 `mod` 声明、全局重导出与 `run`），
+`crates/app` 同时有 lib 与 bin：`lib.rs` 是模块根（12 个子系统目录的 `mod` 声明与 `run`），
 `main.rs` 只剩 `#[tokio::main]` 调 lib 入口（测试随 lib 编译，`--lib` 是单测入口）。
-启动主体在 `boot.rs::run`，请求体边界搬进 `app.rs`：
+启动主体在 `boot/mod.rs::run`，HTTP 应用与监听器在 `boot/app.rs`：
 
 | 文件 | 关心点 |
 |---|---|
-| `app.rs` | `http_app`（路由合并 + 三层中间件）、`MAX_REQUEST_BODY_BYTES`、`jsonify_extractor_errors`、`serve_swappable`、`lan_bind_addr` / `server_port`、防火墙放行 |
-| `boot.rs` | `run`（进程主体）、`bootstrap`、`recover_after_restart`、`spawn_maintenance` + `maintenance_round`、常驻任务名与间隔常量 |
-| `watch.rs` | `spawn_mcp_watch` / `spawn_plugin_watch`（指纹差量对账）、`spawn_lan_supervisor` + `LanListener` / `lan_listener` |
-| `runner.rs` | `recover_runs`（重启后恢复未完成任务） |
-| `cli.rs` | `wants_version` / `wants_help` / `print_help` |
+| `boot/app.rs` | `http_app`（路由合并 + 三层中间件）、`MAX_REQUEST_BODY_BYTES`、`jsonify_extractor_errors`、`serve_swappable`、`lan_bind_addr` / `server_port`、防火墙放行 |
+| `boot/mod.rs` | `run`（进程主体）、`bootstrap`、`recover_after_restart`、`spawn_maintenance` + `maintenance_round`、常驻任务名与间隔常量 |
+| `boot/watch.rs` | `spawn_mcp_watch` / `spawn_plugin_watch`（指纹差量对账）、`spawn_lan_supervisor` + `LanListener` / `lan_listener` |
+| `boot/runner.rs` | `recover_runs`（重启后恢复未完成任务） |
+| `boot/cli.rs` | `wants_version` / `wants_help` / `print_help` |
 
-**这里与目录里的 `mod.rs` 规则不同**：`lib.rs` 是 crate 的**根**，它的子模块是彼此的
-**兄弟**而不是后代，所以没有 `use super::*` 这条链。每个子文件显式 `use crate::*;`，
-`lib.rs` 用 `pub(crate) use self::<文件>::*;` 把整段重新导出到 crate 根
-（逐项 `pub(crate) use self::x::Y;` 会被判 `unused import`，实测 1 条警告）。
-外部（`routes/settings.rs` 的 `crate::server_port`）因此照旧可达。
+`boot/mod.rs` 用 `pub(crate) use self::app::*;` 把 app 的公共项提到 `boot::`（`crate::boot::server_port`
+因此可达），`runner` / `watch` / `cli` 的项用 `use self::…::*;` 供 `boot::run` 裸名调用。
+子文件用 `use super::*` 取兄弟绑定 + 显式 `use crate::<子系统>::*` 取其它子系统。
+**`lib.rs` 不再做全量 glob 重导出**：外部一律写 `crate::<子系统>::<模块>`；
+这条规则使得「模块住哪个目录」与「调用点写什么」始终同一份事实。
 
 ### 6.1 启动顺序（`boot::run` → `bootstrap`）
 
@@ -329,7 +326,7 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
   同一个事实两种形态，违反「流式期渲染必须与 F5 后一致」铁律。
   护栏：`agent::tests::后台任务回注的kind贯通到落库与事件`。
 - **前端三档统一为卡片**：待生效档头部标「等待生效」。切点判据
-  （`frontend/src/features/thread/cut.ts`）把 `background_task` 与 `input` 同等对待——
+  （`frontend/src/features/chat/rows.ts`）把 `background_task` 与 `input` 同等对待——
   两者共用同一个轮边界注入点，不跳过它会让 F5 后历史切点前移、切点之前的工具行被
   blocks 再渲染一遍（实测旧判据切点 4、新判据 1）。
 - **删会话级联**：`delete_session` 在取消 run **之前**调
@@ -372,12 +369,12 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 
 | 想做的事 | 落点 | 别忘了 |
 | --- | --- | --- |
-| 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `pipeline.rs::MUTATING_TOOLS` 分类（有测试守着）、前端工具展示注册表（`features/thread/toolview/`） |
-| 改主 agent 的系统提示词 | 身份：角色文件 `<数据目录>/Agents/<id>.md`；追加：`.coder/append_system.md`；随版本发布的内置正文：`prompt_builtin.rs` 的常量 | 身份只换 `role` 变量，规则 / 记忆 / 环境照常注入；加新段 = 加变量 + 改 `SYSTEM_TEMPLATE` 位置（不在 Rust 里拼） |
-| 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |
+| 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `tools::pipeline::MUTATING_TOOLS` 分类（有测试守着）、前端工具展示注册表（`frontend/src/features/chat/ToolCard.tsx`） |
+| 改主 agent 的系统提示词 | 身份：角色文件 `<数据目录>/Agents/<id>.md`；追加：`.coder/append_system.md`；随版本发布的内置正文：`prompt::builtin` 的常量 | 身份只换 `role` 变量，规则 / 记忆 / 环境照常注入；加新段 = 加变量 + 改 `SYSTEM_TEMPLATE` 位置（不在 Rust 里拼） |
+| 加一个 HTTP 端点 | `api/routes/` 下按关心点分子模块 | 状态码分流用 `api::respond`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |
 | 加一个 MCP server / 插件 | 配置文件，热重载自动接管 | 两条轴各自独立解析，写错一条不影响另一条 |
-| 加一个事件类型 | `event.rs` + 前端 `subscribeRun` | 终态必须是 `type=done/cancelled` **或** `terminal:true`，否则前端不收尾 |
-| 加一个落盘文件 | 接入 `boot.rs::spawn_maintenance`（`main` 经 `pub(crate) use` 重导出） | 只挂 `bootstrap` 等于没有回收（不重启的进程永不清理） |
+| 加一个事件类型 | `contracts::event` + 前端 `api/sse.ts` | 终态必须是 `type=done/cancelled` **或** `terminal:true`，否则前端不收尾 |
+| 加一个落盘文件 | 接入 `boot::spawn_maintenance` | 只挂 `bootstrap` 等于没有回收（不重启的进程永不清理） |
 
 ---
 
@@ -388,50 +385,43 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 所以**改前端必须重跑 `build.ps1`（不带 `-SkipFrontend`）**，否则服务端仍伺服旧 bundle。
 旧树（`frontend-legacy/`，JS/JSX）已于 2026-10-29 整份删除。
 
-### 9.1 四层与依赖方向
+### 9.1 分层与依赖方向
 
-| 层 | 目录 | 约束（由 `frontend/gates/archBoundary.test.mjs` 机械把守） |
+| 层 | 目录 | 约束（由 `frontend/gates/code.test.mjs` ② 机械把守） |
 | --- | --- | --- |
-| 原子件 | `src/ui/` | **只接受 props**：不 import `state/ api/ features/ live/ app/` |
-| 特性 | `src/features/` | 不直接 import `api/**` 的**运行期值**（`import type` 允许，编译后被擦除） |
-| 数据层 | `src/api/` | 不 import react（纯 fetch + 类型，可在 node 里直接跑） |
+| 外壳 | `src/app/` | `App.tsx` 只持有跨视图状态；`router.ts` / `prefs.ts` / `Gate.tsx` 各一块 |
+| 出网层 | `src/api/` | 不 import react；不认识组件 / 状态 / 外壳（`client` / `sse` / `types`） |
+| 纯文本 | `src/text/` | 纯函数：`fmt` / `md`；不 import react / 上层 |
 | 状态 | `src/state/` | 不 import `.tsx`（状态层不认识组件） |
+| 原子件 | `src/components/` | **只接受 props**：不 import `api/ state/ features/ app/` |
+| 特性 | `src/features/` | 按视图分：`chat/`、`sidebar/`、`panels/`、`settings/`；可组合下层 |
+| 样式 | `src/styles/` | 颜色只来自 `tokens.css` |
 
-状态的三个来源不许互相复制：**URL** = 当前视图（`src/app/routes.ts`）、
-**Query** = 服务端事实（`src/state/query.ts`）、**Zustand** = 纯 UI
-（`src/state/ui.ts` 草稿与折叠态、`src/state/notify.ts` 提示条）。
-写服务端状态的动作集中在 `src/state/actions.ts`——「谁在改服务端状态」只有一处可回答，
-失效点也不会散到几十个组件里。
+状态的三个来源不许互相复制：**URL** = 当前视图（`src/app/router.ts`）、**服务端读数** = 轮询 / SSE
+（`src/state/hooks.ts`）、**组件本地 state**。没有全局 store 库：跨组件共享的只有主题/密度
+（写 `<html>` 的 data 属性 + localStorage）。写服务端状态的动作集中在 `hooks.ts` 的 `reload()`。
 
 ### 9.2 设置是**覆盖式大弹窗**，不是视图
 
-设置（`src/features/settings/`）渲染成 `<Modal size="xl">` 覆在会话之上，URL 仍是
-`/settings/<tab>`（URL 是唯一真相，刷新/前进后退都落回同一分区）。
-| 八个分区（键 → 显示名）：`"general"` 通用、`"role"` 角色、`"models"` 模型、
-`"extensions"` 扩展、`"integrations"` 集成、`"schedules"` 定时、`"runtime"` 运行、`"preview"` 预览。
-这些键名只住在前端（`settingsModel.ts::SETTINGS_TABS`），本档用引号包裹而不是写成裸
-标识符：本节的门禁会拿反引号里的裸名字去 `crates/app/src` 里找，前端专有名字写进去会
-变成假红。未知 tab key 一律落 `"general"`。
+设置（`src/features/settings/Settings.tsx`）渲染成 `<Modal wide>` 覆在会话之上；URL 带会话
+（`/settings?s=<id>`），分区是组件本地状态（`SettingsTab`）。
+七个分区：`general` 通用、`models` 模型、`agents` 角色、`inventory` 能力、`ext` 扩展、
+`schedules` 定时、`runtime` 运行。未知 key 一律落 `general`。
 
 - **形状**：三段式 flex（头 / 唯一滚动区 / 常驻底），弹窗高度恒定。
   只写 `max-height` 而没有固定高度会让切分区时高度跟着内容跳（实测抖 300px）。
 - **写回**：每个改动当场落盘，没有保存条；`PUT /api/settings` 带
   `deny_unknown_fields`，写错字段名立刻 422 而不是静默丢掉。
-- **提示**：全局一条（`state/notify.ts` → `features/panels/NoticeHost.tsx`），
-  字段级只有数字框的越界提示。`aborted`（用户自己取消）不弹。
+- **提示**：错误在各分区行内显示；`aborted`（用户自己取消）不弹。
 
 细则与反向对照见 `.coder/memory/前端布局与可读性.md`。
 
-### 9.3 会话级读数必须带归属（跨实现仍然成立）
+### 9.3 会话级读数必须带归属
 
-「当前回合长什么样」的几项读数——`busy` / `phase` / `retry`——**是一个东西**：
-都由「这一条 run 现在到哪一步」决定，且都只允许出现在它自己的会话里。
-它们曾经是各自独立的 state，归属靠四套判据分别维持，**漏一处的后果一律是
-「上一个会话的读数被画到当前会话上」**（撤销条、只读标记、待执行队列都各自漏过一次）。
-
-现在的判据只有一条：**读数的键必须含 `sessionId`**（`state/live.ts` 的 `owner` 就是
-``${sessionId}:${runId}``）。推论：**不要**再加「切换会话时记得清一下」这类复位行——
-那种约定每多一条切换路径就会漏一次。
+`busy` / `phase` / `retry` 都来自 `useRun(session.active_run?.id)` 返回的 `live`；hook 在
+`runId` 变化时先 `setLive(null)` 再订阅（见 `src/state/hooks.ts`）。推论：**不要**把 live
+读数提升成 App 级可变 state，也不要在切会话时手写「记得清一下」——归属由 `runId` 这个
+依赖键保证；多一条切换路径就会多漏一次。
 
 ### 9.4 显示「还有多久」只认绝对时刻
 
@@ -449,14 +439,14 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 `npm test` = `node frontend/gates/run-all.mjs`（7 个纯 node 脚本，~0.4s，不引测试框架）。
 门禁地图与每道门的判据见 `.coder/memory/前端总览.md`；与本节直接相关的两道：
 
-- **`routes.test.mjs`**：前端每个 `/api/...` 都必须在 `crates/app/src/routes/table.rs` 里，
+- **`routes.test.mjs`**：前端每个 `/api/...` 都必须在 `crates/app/src/api/routes/table.rs` 里，
   反向每条后端路由要有调用点或写进带理由的 `EXEMPT`（白名单不得指向已删路由）。
 - **`contract.test.mjs`**：每张前端 DTO 类型钉到一个后端符号（struct 的 `pub` 字段或那个
   函数的 `json!` 键），要求 TS 声明的字段 ⊆ 后端真的下发的字段。
   存在的理由：手写 DTO 写错字段名既不编译错也不 404，只会让界面某块空白（2026-12 重写过
   后真实发生过两起：定时列表整块空白行、队友点击无反应）。
 
-纯逻辑的用例与门禁合居：`schedule.test.mjs` 直接 `import` `src/lib/schedule-draft.ts`
+纯逻辑的用例与门禁合居：`schedule.test.mjs` 直接 `import` `src/features/settings/schedule-draft.ts`
 （Node 26 在 import 时剥类型），跑计划任务控件 ⇄ cron 的真实实现。
 
 **验收口径是「真实浏览器里做了一遍」**，不是「构建通过」：构建绿 + 静态门禁绿都不代表
