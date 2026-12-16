@@ -108,7 +108,7 @@ CREATE INDEX idx_run_events_run ON run_events(run_id, id);
   （`recover_attempt:*` / `cancel_requested:*`）在 `finish_run` 的终态事务里删除，
   周期维护另有 `prune_run_control_keys` 兜底清扫。
 
-## 4. 任务管理器（`runs/` + `state.rs`）
+## 4. 任务管理器（`engine/runs/` + `platform/state.rs`）
 
 ```rust
 pub struct RunManager {
