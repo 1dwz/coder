@@ -17,7 +17,7 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 | --- | --- | --- | --- |
 | 单会话 | `idx_runs_one_active` + `create_run_if_idle` | 一个会话至多一条活跃 run | `SessionBusy` → 409 |
 | 会话**组** | `Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP` = 9 | 父会话自己那条 + 全部子会话合计 | `ConcurrencyFull` → 429 |
-| 子会话 | `subagent::MAX_ACTIVE_TEAMMATES` = 8 | 只看子会话，不含父会话那条 | 工具回执 `ok:false` |
+| 子会话 | `engine::subagent::MAX_ACTIVE_TEAMMATES` = 8 | 只看子会话，不含父会话那条 | 工具回执 `ok:false` |
 | 连接 | `app::MAX_CONNECTIONS` = 64 | 同时打开的 TCP 连接 | **直接断开，不回 503** |
 
 **全局没有 run 数上限**：N 个父会话各自 9 个名额，上界是 `9 × N`。
@@ -40,7 +40,7 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 
 ## 终态与事件日志
 
-`db::finish_run` 在**同一事务**里 `UPDATE runs`、删掉该 run 的**重型流式事件**（按 `not outcome`
+`platform::db::finish_run` 在**同一事务**里 `UPDATE runs`、删掉该 run 的**重型流式事件**（按 `not outcome`
 整段清）、**并写一条紧凑 `outcome` 摘要**。终态 run 的 `run_events` 恒为 **1 行**；想看「怎么结束的」
 直接查它。摘要形状与 `event::terminal_payload` 同构（一处实现）：
 `{type:"done|error|cancelled", outcome:true, terminal:true, status, message}`。
@@ -94,7 +94,7 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
   不可逆删除 / 凭据 / 对外发布。判据 `desc_tests.rs::进度汇报不得当交付`（双向反向对照）。
 - 无工具 + 无正文：追问一次（`EMPTY_ROUND_HINT`），仍空轮则 error。
 - `finished:true` 但 `ok:false` **不得**收尾。同轮混发其它工具时，本轮全跑完再结束。
-- **终态正文必须落进 `messages`**（`agent::round_support::persist_carry`）：被截断 / 断流时已流式
+- **终态正文必须落进 `messages`**（`engine::agent::round_support::persist_carry`）：被截断 / 断流时已流式
   交付、但没有自己 assistant 行的半截正文，收尾时补成一条消息，否则 **F5 之后丢一段**。两条不变量：
   ① 经 `Db::place_message_before` 落在本轮 assistant 行**之前**；② 落库失败 / 纯空白也**照常走
   `stop_check!()`**——早期 `None => return` 会让 `/goal` 在 DB 写失败时被静默终止。
@@ -103,7 +103,7 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 `continues_used`（截断与断流续写）/ `reasoning_continues_used`（只想不写）。
 **共存型预算不能互相吃**：截断/断流是**环境**故障，`reasoning_only` 是**行为**故障，
 处置相似但预算独立。断流续写不再另设计数器（它与 `continues_used` 是同一事件的同一处置）。
-护栏 `agent::tests::只想不写不消耗截断续写的配额`。
+护栏 `engine::agent::tests::只想不写不消耗截断续写的配额`。
 
 ## `finish_task` 的结论契约
 
@@ -115,7 +115,7 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 ## 「改动」块由宿主算
 
 - 模型看不见真实行数，它写的 `add`/`del` 只能是估算。改动量由宿主在**工具执行处**测量：
-  `agent::execute_tool_round` 执行前后各拍一次快照（`file_edits::snapshot` / `record`），差异落
+  `engine::agent::execute_tool_round` 执行前后各拍一次快照（`file_edits::snapshot` / `record`），差异落
   `run_file_edits`（主键 `(run_id, path)`，同一 run 同一路径**累加**）。交付时
   `file_edits::attach_files_block` 装成 `files` 块并**整块替换**模型的估算。
 - 口径：累计改动（+5 再 −5 = `+5 −5`）；只统计 `write_file` / `edit_file`；内容没变不产生记录；
@@ -133,9 +133,9 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 `finalize_run` 三件事顺序不可换：① `db.finish_run` → ② `state.runs.finish` → ③ `promote_queued_run`。
 推进提前会被「本会话已有活跃 run 就让位」的守卫静默跳过。`promote_queued_run` 用 `dequeue_run`
 （取出即删），随后 `create_with_mode` 失败**必须重新入队**。护栏
-`agent::tests::队列推进创建失败时把任务放回而不是丢弃`。
+`engine::agent::tests::队列推进创建失败时把任务放回而不是丢弃`。
 
-## panic 隔离：所有 run 派发必须走 `agent::spawn_run`
+## panic 隔离：所有 run 派发必须走 `engine::agent::spawn_run`
 
 裸 `tokio::spawn` 下任务 panic 后 `finalize_run` 永不执行 → `runs.status` 永停 `running`、
 entry 泄漏、`idx_runs_one_active` **永久**拦住该会话：单点 panic 放大成会话永久不可用。
@@ -151,12 +151,12 @@ entry 泄漏、`idx_runs_one_active` **永久**拦住该会话：单点 panic �
 ## 工具循环缺口的持久化
 
 `assistant(tool_calls)` 先入库、tool 结果**后**入库，进程在两者之间被杀即留下「有调用无结果」。
-`heal_orphan_tool_calls` 只在内存补；`db::backfill_dangling_tool_results` 把占位行**落盘**，两个调用点
+`heal_orphan_tool_calls` 只在内存补；`platform::db::backfill_dangling_tool_results` 把占位行**落盘**，两个调用点
 缺一即漏：`run_exec` 入口处与 `routes/sessions.rs::list_messages`。
 
 **会话仍有 pending/running 时绝对不能补**（`Db::session_has_active_run`）：未返回的 tool 是进行中。
 **扫描与插入必须同事务**；占位行锚定在声明它的 assistant 之后；只补缺失项、不改写已有结果。
-**唯一例外：那次调用正在等用户作答**：`run_exec` 入口**先** `agent::ask_resume::resume_pending_ask`
+**唯一例外：那次调用正在等用户作答**：`run_exec` 入口**先** `engine::agent::ask_resume::resume_pending_ask`
 再补写，否则会宣告提问结束、模型自问自答。
 
 ## 上游流异常与空闲上限
@@ -171,8 +171,8 @@ entry 泄漏、`idx_runs_one_active` **永久**拦住该会话：单点 panic �
 
 - 每轮工具结果入库前必须过 `llm/util.rs::redact_secrets`（上游错误页会回显 `Authorization` / `sk-…`，
   这些文本会落库并注入后续每轮）。实现要害：`replace_range` 后搜索起点必须推到替换点**之后**。
-- mock 分支的工具清单必须与真实下发**同源**（`agent::collect_available_tool_names`）。
-- 假 LLM 端到端驱动 `run_chat` 用 `agent/tests.rs::stub_llm`：脚本条数 = 断言里的请求条数；
+- mock 分支的工具清单必须与真实下发**同源**（`engine::agent::collect_available_tool_names`）。
+- 假 LLM 端到端驱动 `run_chat` 用 `engine/agent/tests.rs::stub_llm`：脚本条数 = 断言里的请求条数；
   `context_window: 0` 避免压缩；先把会话标题改成非默认；**不要用 `list_run_events` 断言 Done 正文**
   （终态只留摘要），观测点是 `messages`。
 
@@ -183,7 +183,7 @@ entry 泄漏、`idx_runs_one_active` **永久**拦住该会话：单点 panic �
 - 重启恢复只**取**不删：`take_pending_run_inputs` 重放即可。**禁止按 `message_id IS NULL` 删行**——
   它同时命中「用户刚敲、还没轮到注入」的行，每次部署都会静默吞掉在飞的纠偏。
 - 行只以两种方式消失：本事务回填关联，或 `finish_run` 先把未落成的条目转成 `messages` 再回收。
-- 护栏：`db::inputs_tests::补入插入与回填必须同时成立`、`恢复路径不得删除尚未落成消息的补入输入`
+- 护栏：`platform::db::inputs_tests::补入插入与回填必须同时成立`、`恢复路径不得删除尚未落成消息的补入输入`
   （结构断言；原子性在行为上不可观测）。
 
 ## 后台任务的计时与交付契约
@@ -234,5 +234,5 @@ entry 泄漏、`idx_runs_one_active` **永久**拦住该会话：单点 panic �
 - `Db::enqueue_run` 的 `INSERT … SELECT … WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?)` 是**唯一
   作者**：0 行即 `SessionGone`。路由层「先查会话、再入队」两步不同事务，中间删会话会插出孤儿行。
 - **孤儿行会永久打转**：维护轮捞进 `promote_queued_run` → `SessionGone` → 又放回。护栏
-  `db::tests::入队对已删除会话不得留下孤儿行`、`agent::tests::队列任务所属会话已删时必须丢弃而不是放回`。
+  `platform::db::tests::入队对已删除会话不得留下孤儿行`、`engine::agent::tests::队列任务所属会话已删时必须丢弃而不是放回`。
 - **`promote_queued_run` 里不要再加 `SessionGone` 早退**：那是没有独立判据的双保险。

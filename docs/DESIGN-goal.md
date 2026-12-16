@@ -30,16 +30,16 @@
 不采用「从最近一条目标工具结果反推」：状态会被**系统**改写（预算耗尽、轮次出错、用户暂停），
 那些改写没有模型工具调用，从结果反推会把「系统事实」说成「模型决定」。
 
-状态机与写入只有一份实现（`db::goals`）；`goal` 模块只决定「什么时候迁移」。
+状态机与写入只有一份实现（`platform::db::goals`）；`goal` 模块只决定「什么时候迁移」。
 
 ### 2.2 续跑挂在 run 终态之后，不在流式循环里套内循环
 
 Qoder 有**两个**续跑入口（原文 §4.2 / §4.3），本仓各有一个落点：
 
-1. **Stop hook**（`goal::stop::stop_decision`）：一次请求要以 `finish_task`/正文收尾时判定——
+1. **Stop hook**（`engine::goal::stop::stop_decision`）：一次请求要以 `finish_task`/正文收尾时判定——
    目标 active 就 `deny`，把续跑提示推成下一条 user 消息**继续同一个 run**（`run_exec` 的
    循环边界），不新建 run。
-2. **idle 续跑**（`goal::stop::kickoff_now` / `kickoff_or_defer` / `flush_pending_kickoff`）：
+2. **idle 续跑**（`engine::goal::stop::kickoff_now` / `kickoff_or_defer` / `flush_pending_kickoff`）：
    设置/恢复目标之后立刻开一轮；收尾窗口（`finalize_run` 释放活跃 entry **之后**）再 flush
    挂起的那一条。
 
@@ -53,17 +53,17 @@ Qoder 有**两个**续跑入口（原文 §4.2 / §4.3），本仓各有一个�
 
 两处接线保证它不会落空：
 
-- 请求开头是否在目标下由 `spawn_run` 记一次（`goal::state::goal_at_start`，小槽本体是 `crate::session_slot::GoalSlot`；Qoder `qEo` 的
+- 请求开头是否在目标下由 `spawn_run` 记一次（`engine::goal::state::goal_at_start`，小槽本体是 `crate::platform::session_slot::GoalSlot`；Qoder `qEo` 的
   `goalActive`），取消先于执行也不丢；收尾时 `after_run` 再按同一份快照兜底（否则
   取消信号正好落在收尾窗口时会漏掉暂停）。
-- 提示走 `goal::engine::announce`：有活跃事件流就发 `ChatEvent::Notice`，没有就落一条
+- 提示走 `engine::goal::engine::announce`：有活跃事件流就发 `ChatEvent::Notice`，没有就落一条
   `kind = "goal_notice"` 的会话行——刷新后仍在。
 
 ### 2.4 预算按真实 usage 记账，跨过即停下
 
-每轮 LLM 调用结束、`persist_usage` 拿到真实 usage 时记账（`goal::engine::account_round_usage`）；
+每轮 LLM 调用结束、`persist_usage` 拿到真实 usage 时记账（`engine::goal::engine::account_round_usage`）；
 **轮次与墙钟在同一处结账**（Qoder `recordTurn` + `updateTimeUsed`），且只在「请求开头就在
-目标下」时记（`goal::engine::counts_toward_goal`，原文 `qEo` 的 `goal_active`）——kickoff 那条
+目标下」时记（`engine::goal::engine::counts_toward_goal`，原文 `qEo` 的 `goal_active`）——kickoff 那条
 run 是「跑到一半才设上目标」，它的一轮由 Stop 判定记：
 
 - 计数口径：`输入 - 缓存读 + 输出`（缓存写仍计入）。与底栏「实收」不同，后者减掉缓存写。
@@ -81,13 +81,13 @@ run 是「跑到一半才设上目标」，它的一轮由 Stop 判定记：
 七份文本（`N8l` full / `H8l` sparse / `J8l` wrap_up / `O8l` turn_limit / `G8l` 目标被改写 /
 `Olo` 公共尾段 / `L8l`）与四处合成正文（`vwt` kickoff、`dud` 的 `/goal` 版、`pud` 的
 `Goal resumed.`、`qne` 每轮 `goal_state` 附件）**逐字**取自 Qoder 原文，住在
-`goal::prompt` 的常量里；`prompt::tests::模板逐字等于原文` 逐字比对。
+`engine::goal::prompt` 的常量里；`prompt::tests::模板逐字等于原文` 逐字比对。
 
 只做了两处宿主适配，都不改模型看到的原文：
 
 1. 工具名占位符 `{{ update_goal_tool }}` 填的是本仓工具名 `update_goal`（Qoder 同名）。
 2. `goal_state` 附件按 Qoder `Lmo` 的注入时机（**每轮**、仅 active）作为轮边界临时消息；
-   Qoder 用附件通道，本仓用带前缀的 user 消息（前缀判据见 `goal::is_goal_prompt`）。
+   Qoder 用附件通道，本仓用带前缀的 user 消息（前缀判据见 `engine::goal::is_goal_prompt`）。
 
 渲染不做模板引擎：占位符只有 `{{ name }}` 一种，按值表顺序单次扫描替换，替换值不被二次扫描。
 目标正文一律经 `escape_xml_text`（只转 `&`、`<`、`>`，与原文 `Vne` 一致）。
@@ -123,7 +123,7 @@ run 是「跑到一半才设上目标」，它的一轮由 Stop 判定记：
 
 Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.5）：重启后只能由 Stop 判定
 （用户再发一句话）或显式 \`/goal resume\` 驱动。因此 \`boot::recover_after_restart\` 在
-\`recover_runs\` 之后调用的 \`goal::engine::resume_active_goals\` 是**空实现**（函数只为
+\`recover_runs\` 之后调用的 \`engine::goal::engine::resume_active_goals\` 是**空实现**（函数只为
 「这里查过、结论如此」留痕）。仍 active 的目标在会话里如实显示，用户点「恢复」即续跑。
 
 > 被 codex 移植误加进来的「启动扫描续 active 目标」已删除：它会在用户没有意图时
@@ -142,10 +142,10 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 | --- | --- |
 | 表 | \`session_goals\`（主键 \`session_id\`，删会话级联；列含 \`max_turns\` / \`turns_used\` / \`credits_budget\` / \`credits_used\` / \`run_seconds\`） |
 | 状态 | \`active\` / \`paused\` / \`blocked\` / \`usage_limited\` / \`budget_limited\` / \`complete\` |
-| 工具 | \`get_goal\` / \`create_goal\` / \`update_goal\`（\`goal::tool::tool_defs\`，随总开关追加；描述与参数逐字来自原文） |
+| 工具 | \`get_goal\` / \`create_goal\` / \`update_goal\`（\`engine::goal::tool::tool_defs\`，随总开关追加；描述与参数逐字来自原文） |
 | 端 | \`GET\` / \`POST\` / \`DELETE /api/sessions/:id/goal\`（\`Set\` 成功开跑回 202；\`POST\` 体带 \`notice\` / \`replay\`） |
-| 命令 | \`/goal <目标> [--turns N]\`、\`/goal pause\|resume\|clear\|view\|status\`、裸 \`/goal\`（= 查看，Qoder \`fFs\`）；`--turns` 非法 / 只有参数无正文 / \`set\` 弃用都按原文回执（`goal::USAGE_TEXT` / `invalid_turns_text` / `DEPRECATED_SET_TEXT`）；解析唯一实现 \`goal::parse_command\` |
-| Stop hook | \`goal::stop::stop_decision\`（\`deny\` 注入续跑提示继续本轮；\`allow\` 收尾） |
+| 命令 | \`/goal <目标> [--turns N]\`、\`/goal pause\|resume\|clear\|view\|status\`、裸 \`/goal\`（= 查看，Qoder \`fFs\`）；`--turns` 非法 / 只有参数无正文 / \`set\` 弃用都按原文回执（`engine::goal::USAGE_TEXT` / `invalid_turns_text` / `DEPRECATED_SET_TEXT`）；解析唯一实现 \`engine::goal::parse_command\` |
+| Stop hook | \`engine::goal::stop::stop_decision\`（\`deny\` 注入续跑提示继续本轮；\`allow\` 收尾） |
 | 事件 | \`ChatEvent::GoalUpdated { goal }\`（\`null\` = 清除）、\`ChatEvent::Notice { text }\`（clear/pause 回执与停止提示） |
 | \`messages.kind\` | \`goal_continuation\`（续跑/设置/改写提示）、\`goal_resumed\`（\`Goal resumed.\`）、\`goal_notice\`（状态提示行）、\`goal_objective\`（运行中改写目标的 steering） |
 | 设置 | \`goal_enabled\`（缺省开，宿主扩展）、\`goal_max_turns\`（默认轮次上限，可选 \`5/10/15/20/50/100/-1\`）、\`goal_max_token_budget\`（0 = 不限，宿主扩展） |
@@ -175,22 +175,22 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 
 | 用例 | 守什么 |
 | --- | --- |
-| \`goal::tests::新建目标字段与计数归零\` / \`正文变了就替换并清零计数\` | S1 / S2（新 id、计数归零） |
-| \`goal::tests::只改状态时保留计数与耗时\` | S3（只改状态不动计数） |
-| \`goal::tests::只有active才计轮次\` / \`停下时结算运行时长\` | \`recordTurn\` 只认 active；停下结算 \`run_seconds\` |
-| \`goal::tests::暂停只从active出发\` / \`阻塞只从active出发\` / \`恢复只认暂停与阻塞\` | S4 / S6 / S8 的守卫 |
-| \`goal::tests::恢复时按用满与否续轮次预算\` | \`grantFreshTurnBudget\`（用满 → \`turnsUsed + 默认轮次\`；不限保持 -1） |
-| \`goal::tests::token预算恰好用光即停下\` / \`credits预算触顶即停下\` | \`>=\` 边界与 \`budget_limited\` 优先级 |
-| \`goal::tests::stop判定_*\` | \`nRo\` 的每个分支与 cadence 五档 |
-| \`goal::tests::stop遥测字段按qoder逐分支取值\` / \`stop遥测_暂停在触顶时标记turnLimitReached\` | \`zme\` 的 \`status\` / \`reason\` / \`turnLimitReached\`，以及无目标不发事件 |
-| \`goal::tests::取消任务暂停目标并发原文提示\` | 取消 = \`pauseForInterrupt\` + 原文提示；非目标 run 不碰目标 |
-| \`goal::tests::记账只算请求开头就在目标下的轮次\` / \`goal::state::tests::类型表往返\` | \`qEo\` 的 \`goalActive\` 快照 |
-| \`goal::tests::裸goal命令只查看不建run\` | \`fFs\`：裸 \`/goal\` 只看状态 |
-| \`goal::tests::暂停恢复清除的回执\` / \`恢复回执用恢复前的turn计数\` / \`清除与暂停回执走重播\` | \`dud\`/\`pud\`/\`fud\`/\`gud\`/\`pFs\` 的回执原文与重播标记 |
-| \`goal::tests::idle续跑建轮与让位\` / \`收尾窗口内的续跑被挂起后再放行\` | \`continueGoalIfIdle\` 的四道让位与 \`onTurnSettled\` 的 flush |
-| \`goal::tests::忙碌时改目标补入当前任务\` | 运行中改目标注入 \`G8l\` |
-| \`goal::tests::关闭开关时不下发目标工具\` / \`关闭功能后仍可暂停与清除\` | 总开关的边界 |
-| \`goal::prompt::tests::*\` | 七份模板逐字、cadence、占位符口径、XML 转义、恢复正文单空格 |
+| \`engine::goal::tests::新建目标字段与计数归零\` / \`正文变了就替换并清零计数\` | S1 / S2（新 id、计数归零） |
+| \`engine::goal::tests::只改状态时保留计数与耗时\` | S3（只改状态不动计数） |
+| \`engine::goal::tests::只有active才计轮次\` / \`停下时结算运行时长\` | \`recordTurn\` 只认 active；停下结算 \`run_seconds\` |
+| \`engine::goal::tests::暂停只从active出发\` / \`阻塞只从active出发\` / \`恢复只认暂停与阻塞\` | S4 / S6 / S8 的守卫 |
+| \`engine::goal::tests::恢复时按用满与否续轮次预算\` | \`grantFreshTurnBudget\`（用满 → \`turnsUsed + 默认轮次\`；不限保持 -1） |
+| \`engine::goal::tests::token预算恰好用光即停下\` / \`credits预算触顶即停下\` | \`>=\` 边界与 \`budget_limited\` 优先级 |
+| \`engine::goal::tests::stop判定_*\` | \`nRo\` 的每个分支与 cadence 五档 |
+| \`engine::goal::tests::stop遥测字段按qoder逐分支取值\` / \`stop遥测_暂停在触顶时标记turnLimitReached\` | \`zme\` 的 \`status\` / \`reason\` / \`turnLimitReached\`，以及无目标不发事件 |
+| \`engine::goal::tests::取消任务暂停目标并发原文提示\` | 取消 = \`pauseForInterrupt\` + 原文提示；非目标 run 不碰目标 |
+| \`engine::goal::tests::记账只算请求开头就在目标下的轮次\` / \`engine::goal::state::tests::类型表往返\` | \`qEo\` 的 \`goalActive\` 快照 |
+| \`engine::goal::tests::裸goal命令只查看不建run\` | \`fFs\`：裸 \`/goal\` 只看状态 |
+| \`engine::goal::tests::暂停恢复清除的回执\` / \`恢复回执用恢复前的turn计数\` / \`清除与暂停回执走重播\` | \`dud\`/\`pud\`/\`fud\`/\`gud\`/\`pFs\` 的回执原文与重播标记 |
+| \`engine::goal::tests::idle续跑建轮与让位\` / \`收尾窗口内的续跑被挂起后再放行\` | \`continueGoalIfIdle\` 的四道让位与 \`onTurnSettled\` 的 flush |
+| \`engine::goal::tests::忙碌时改目标补入当前任务\` | 运行中改目标注入 \`G8l\` |
+| \`engine::goal::tests::关闭开关时不下发目标工具\` / \`关闭功能后仍可暂停与清除\` | 总开关的边界 |
+| \`engine::goal::prompt::tests::*\` | 七份模板逐字、cadence、占位符口径、XML 转义、恢复正文单空格 |
 | \`routes::tests::清除目标的提示落进会话\` / \`默认轮次预算只接受可选项\` | HTTP 面的回执落点与设置写入 |
 | \`frontend/src/features/chat/Chat.tsx\`（GoalBar 内联） | 轮次读数、\`canResume\` 只认 paused/blocked、按钮组合（重构后无独立单测） |
 | \`frontend/src/api/sse.ts::applyEvent\`（重构后无独立单测） | \`notice\` 事件成为提示块且重放不重复 |

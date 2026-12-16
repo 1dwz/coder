@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "coder 前端（2026-12 从零重写）：React 19 + Vite，自写 store 与 SSE 归约，无 UI 框架",
+  "description": "coder 前端（2026-12 从零重写）：React 19 + Vite，无 UI 框架",
   "scripts": {
     "dev": "vite --port 5174 --strictPort",
     "build": "vite build",

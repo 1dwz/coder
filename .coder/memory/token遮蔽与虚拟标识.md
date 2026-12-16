@@ -56,8 +56,8 @@ summary: 真实 token 只住 <数据目录>/tokens.txt 与实际执行；其余�
 | 位置 | 做什么 |
 |---|---|
 | `tools::BuiltinTools::execute` | 入参还原 + 结果遮蔽（`output` / `error`）+ 洗 `stored` 落盘副本 |
-| `agent::tool_round` | 结果再遮蔽一次——MCP / 插件 / 队友 / 收尾这些**不经过** execute |
-| `db::messages::insert_message_on` / `db::runs::insert_tool_row_after` | 落库闸：写 `messages` / 工具行之前洗一遍。**用户把真值贴进聊天框**那条路不经过任何工具漏斗，而 `messages` 是长期留存的唯一副本 |
+| `engine::agent::tool_round` | 结果再遮蔽一次——MCP / 插件 / 队友 / 收尾这些**不经过** execute |
+| `platform::db::messages::insert_message_on` / `platform::db::runs::insert_tool_row_after` | 落库闸：写 `messages` / 工具行之前洗一遍。**用户把真值贴进聊天框**那条路不经过任何工具漏斗，而 `messages` 是长期留存的唯一副本 |
 | `llm::http::build_request_with` | 整份消息再遮蔽一次——发往上游的最后一道闸 |
 
 再遮蔽是幂等的，串三次的代价只是一次读盘。
@@ -111,7 +111,7 @@ summary: 真实 token 只住 <数据目录>/tokens.txt 与实际执行；其余�
 - **用例不得改进程级 `CODER_DATA_DIR`**：改了它，同一进程里其它读 `paths::data_dir()` 的用例
   会在那个窗口里读到本用例的临时目录（实测 `tools::limit` 的落盘副本与 `ahk_lsp::assets` 的
   解包路径间歇性红）。用 `tokens::pin_config_at`（线程局部注入，只在 test 构建存在）。
-- 洗 `stored` 落盘副本必须走 `crate::text::write_atomic`：模型会立刻 `read_file` 回读它，
+- 洗 `stored` 落盘副本必须走 `crate::platform::text::write_atomic`：模型会立刻 `read_file` 回读它，
   裸写会读到半截内容，且 `text::tests::生产路径不得有裸文件写` 会红。
 - 「命令里填了虚拟标识到底有没有被执行成真实值」不能靠结果里有没有虚拟标识判断——遮蔽会把
   两种情形抹平。要让命令自己比较（`$v -eq '<真实值>'` 输出 `True`），或用裸标识打一次只读接口看

@@ -9,7 +9,7 @@
 > **2026-11-26 追加**：§3 / §4 里点名的 `build-in-docs` 目录与 `internal_docs` 模块**已删除**，
 > 宿主说明整份并入规则系统（当时的 `crates/common/build-in-rules/` → `<数据目录>/rules/` → 经 `<rules>` 下发）。
 > **2026-12 再追加**：宿主规则层也**已删除（整层移除）**——`crates/common/build-in-rules/`、rust-embed 内嵌、
-> `rules::host` 已删除；行为条款并入内置身份正文，机制说明搬成内部变量 `MECHANISM`。
+> `prompt::rules::host` 已删除；行为条款并入内置身份正文，机制说明搬成内部变量 `MECHANISM`。
 > 顶层标签从 6 个降到 **5 个**（`<index>` 随之删除）。下面的内容是当时的记录，读的时候按这两条校正。
 > **2026-12 第三次追加**：基础规则拆成 `BaseSystemRules` 并**新增 `base` 段**（先于角色下发），
 > 顶层标签回到 **6 个**：`base` / `role` / `rules` / `memory` / `capabilities` / `env`；`<index>` 仍不存在。
@@ -22,7 +22,7 @@
 
 **P3 / P5 未做，且已判定不做**（不是遗漏，别按本文补回去）：
 
-- **P3 · 规则介绍行下沉**：现在 `rules::render_for_prompt` 仍输出介绍行。改动它会同时动
+- **P3 · 规则介绍行下沉**：现在 `prompt::rules::render_for_prompt` 仍输出介绍行。改动它会同时动
   `<rules>` 与 `<index>` 两处归属，收益是几 KB，风险是规则命中路径——没有实测支撑就不动。
 - **P5 · 收尾**：方案里点名的两道门禁（`gates/promptShape.test.mjs`、`gates/docsFormat.test.mjs`）
   均未建；替代它们的是 `instructionDedup.test.mjs`（同一句只住一处）与
@@ -43,22 +43,22 @@
 ## 1 · 现状盘点（改动前的基线，**只作历史读**）
 
 > 下表是 2026-11 改造**之前**的注入构成，保留它是为了看懂当年的取舍；
-> 现在的变量与标签以 `.coder/rules/系统指令构建.md` 与 `prompt_builtin::SYSTEM_TEMPLATE` 为准。
+> 现在的变量与标签以 `.coder/rules/系统指令构建.md` 与 `prompt::builtin::SYSTEM_TEMPLATE` 为准。
 
 | 当时每轮注入什么 | 量级 | 来源 | 模型是否每次都用到 |
 |---|---|---|---|
 | `role` 身份 | 420 B | `DEFAULT_ROLE` / 预设 | 是（决定人格） |
 | `instructions` 行为契约 | 6.4 KB | 旧常量 `DEFAULT_INSTRUCTIONS`（已删） | 已删除：变量与内容都不再存在 |
 | `mechanism_facts` 机制事实 | 2.6 KB | 旧常量 `MECHANISM_FACTS`（已下沉成文件） | 只有碰规则/记忆时才要 |
-| `rules` AGENTS.md + 规则介绍行 | 6 KB + N×行 | `rules::render_for_prompt` | AGENTS.md 是；介绍行是「待选菜单」 |
+| `rules` AGENTS.md + 规则介绍行 | 6 KB + N×行 | `prompt::rules::render_for_prompt` | AGENTS.md 是；介绍行是「待选菜单」 |
 | `memory` 记忆索引 | 8 KB（满库 60 条） | `memory::render_for_prompt` | 只有查历史结论时 |
-| `env` 环境段 | 0.3 KB | `prompt_render::env_text` | 是（工作目录/模型事实上限） |
+| `env` 环境段 | 0.3 KB | `prompt::render::env_text` | 是（工作目录/模型事实上限） |
 
 **改动前的三条事实**（写方案时要踩在上面，不能凭印象）：
 
-- `prompt_builtin.rs` 里 `SYSTEM_TEMPLATE` 当时是 minijinja 六变量：
+- `prompt/builtin.rs` 里 `SYSTEM_TEMPLATE` 当时是 minijinja 六变量：
   `{{ role }} / {{ instructions }} / {{ mechanism_facts }} / {{ rules }} / {{ memory }} / {{ env }}`。
-- `prompt_render::render` 失败时退回 `fallback_join`（固定拼接，形态必须与模板一致）。
+- `prompt::render::render` 失败时退回 `fallback_join`（固定拼接，形态必须与模板一致）。
 - 工程事实**已经**下沉过一次：内置技能正文（`coder-update-config`，落盘到
   `<数据目录>/skills/`；2026-11 技能整族删除，配置事实后来也不再写进提示词），
   这是本方案要扩大执行范围的**先例**。
@@ -131,7 +131,7 @@
      搬进来后首轮 user 消息只剩「工作区不存在」这类一次性通知。
    - **`env` 必须常驻**：工作目录错了会让模型在整个错误的目录里动手，代价远高于 4 行 token。
      它的六个属性（`cwd`/`os`/`arch`/`shell`/`model`/`vision`）与正文**同源**
-     （都由 `prompt_render::env_text` 一次调用产出），否则会出现「属性说 A、正文说 B」。
+     （都由 `prompt::render::env_text` 一次调用产出），否则会出现「属性说 A、正文说 B」。
 
 > ~~需要你拍板的取舍：`env` 是否收进 `<role>` 属性~~ —— **已定：`env` 独立成标签**。
 > 收进 `<role>` 只省一个标签，却要把 `refresh_env` 的整段替换判据改成属性级替换，
@@ -195,7 +195,7 @@
 ## 4 · 释放机制：内嵌 + 落盘 + 漂移对齐
 
 新增一个模块（**计划名 `internal_docs`，落地时建在 `crates/app/src/` 下**；该模块与它配套的
-`build-in-docs` 目录**已于 2026-11-26 删除**，职责并入 `rules::host`——而 `rules::host` 本身已删除（2026-12）），当时的职责三件事：
+`build-in-docs` 目录**已于 2026-11-26 删除**，职责并入 `prompt::rules::host`——而 `prompt::rules::host` 本身已删除（2026-12）），当时的职责三件事：
 
 ```
 1) 编译期内嵌：由 common crate 用
@@ -271,13 +271,13 @@ common 已经是「共享、零业务依赖」的位置，再加一个 crate 只
 
 | 位置 | 改动 | 理由 |
 |---|---|---|
-| `prompt_builtin::SYSTEM_TEMPLATE` | 换成 XML 骨架（6 个标签） | 编排只在这里，不散到 Rust |
-| `prompt_render::SystemVars` | 删 `instructions` / `mechanism_facts`，增 `docs_index` / `capabilities` | 变量与骨架一一对应 |
-| `prompt_render::env_text` | 不动；`refresh_env` 的判据跟着 `<env>` 标签走 | 判据只有一处 |
-| `prompt_render::fallback_join` | 跟着模板改（否则渲染失败时退回旧格式，两套并存） | 兜底也必须是新形态 |
-| `agent::system_assembly::render_system` | 组装 `index` 段（读 `<数据目录>/docs/` 的清单） | 装配入口唯一 |
+| `prompt::builtin::SYSTEM_TEMPLATE` | 换成 XML 骨架（6 个标签） | 编排只在这里，不散到 Rust |
+| `prompt::render::SystemVars` | 删 `instructions` / `mechanism_facts`，增 `docs_index` / `capabilities` | 变量与骨架一一对应 |
+| `prompt::render::env_text` | 不动；`refresh_env` 的判据跟着 `<env>` 标签走 | 判据只有一处 |
+| `prompt::render::fallback_join` | 跟着模板改（否则渲染失败时退回旧格式，两套并存） | 兜底也必须是新形态 |
+| `engine::agent::system_assembly::render_system` | 组装 `index` 段（读 `<数据目录>/docs/` 的清单） | 装配入口唯一 |
 | `system_prompt::render_sections`（原 `ContextBuilder`，已拆成纯函数） | 技能 / MCP / 命令三段改成 `<capabilities>` 变量；首轮 user 消息只留工作区不存在通知 | 能力清单每轮都要参与判断 |
-| `rules::render_for_prompt` | 介绍行仍在（P3 未做，见 §8.1） | 改它会同时动 `<rules>` 与 `<index>` 的归属 |
+| `prompt::rules::render_for_prompt` | 介绍行仍在（P3 未做，见 §8.1） | 改它会同时动 `<rules>` 与 `<index>` 的归属 |
 | `memory::render_for_prompt` | 不动（已是索引形态） | 已达标 |
 | `routes/prompt.rs` | 响应里带 `index_files` 字段，便于设置页预览 | 预览与运行同源 |
 | `crates/common` 的 `Cargo.toml`（该 crate 已删除） | 新增 `rust-embed` 依赖 | 只多一个轻依赖，不拉任何代码 |
@@ -316,10 +316,10 @@ common 已经是「共享、零业务依赖」的位置，再加一个 crate 只
 方案里规划的门禁（`gates/promptShape.test.mjs`、`gates/docsFormat.test.mjs`）**未建**，
 见 §8.1。现在守着这项改造的是既有门禁：
 
-1. `prompt_builtin::tests::骨架标签集合固定` — 数 `SYSTEM_TEMPLATE` 里的 `^<(\w+)` 去重，
+1. `prompt::builtin::tests::骨架标签集合固定` — 数 `SYSTEM_TEMPLATE` 里的 `^<(\w+)` 去重，
    必须恰好等于 `{role, rules, memory, index, capabilities, env}`。
    反向：加第七个标签、或删 `capabilities`，即红。
-2. `prompt_builtin::tests::内置正文无红线` — 身份段非空、无反斜杠、无时间词。
+2. `prompt::builtin::tests::内置正文无红线` — 身份段非空、无反斜杠、无时间词。
 3. `instructionDedup.test.mjs` — 内嵌文档与内置技能正文 / 工具 `description` / `AGENTS.md` /
    规则两两不得逐句重复（下沉后的唯一防回归手段：内容不许长回两处）。
 4. `refIntegrity.test.mjs` — 内嵌文档与规则里引用的仓库路径、代码符号必须真的存在。

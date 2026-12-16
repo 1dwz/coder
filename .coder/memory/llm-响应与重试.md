@@ -5,7 +5,7 @@ summary: 溢出识别必须排除限流（误判会永久改掉活动上下文�
 
 # LLM 响应兼容与重试
 
-适用条件：改 `llm/` 的响应解析 / 流式读取 / 错误分类、`agent/` 的恢复预算、`polish.rs`，
+适用条件：改 `llm/` 的响应解析 / 流式读取 / 错误分类、`engine/agent/` 的恢复预算、`polish.rs`，
 或排查「任务莫名结束 / 正文只有一半 / 只有思考没有正文 / 上游 200 却报解析失败」时。
 
 ## 正确值（别凭记忆）
@@ -146,10 +146,10 @@ summary: 溢出识别必须排除限流（误判会永久改掉活动上下文�
 
 ## 「上下文里的文件」（`touched_paths`）
 
-**没有独立表**：从消息历史推导——`db::tool_touched_paths(session_id)` 取最近 `MAX_TOUCHED_ARGS`
+**没有独立表**：从消息历史推导——`platform::db::tool_touched_paths(session_id)` 取最近 `MAX_TOUCHED_ARGS`
 条 `role='tool'` 且 `tool_name IN ('read_file','write_file','edit_file')` 的消息，从 `tool_args`
 抽 `path` 与 `edit_file` 的 `files[].path`。消费方：`ContextHits::compute`（轮边界比命中集合变了没）、
-`manual_compaction` / `polish` / `routes::prompt`、`rules::body_rule_names`。
+`manual_compaction` / `polish` / `routes::prompt`、`prompt::rules::body_rule_names`。
 
 口径比 crush 的 `read_files` 宽：含写与改，因为规则 `globs` 关心「这个文件是不是本轮工作的一部分」。
 **不做独立表**（多一张表就多写入时机与级联删除）。已修的坑：旧代码用**上一轮**的 `touched` 重算，
@@ -170,9 +170,9 @@ summary: 溢出识别必须排除限流（误判会永久改掉活动上下文�
 
 ## 优化指令的全量上下文
 
-- **两档渲染不是一份**：主对话用 `rules::render_for_prompt` + `memory::render_for_prompt`（索引行）；
-  polish 用 `rules::render_full_for_prompt` + `memory::render_full_for_prompt`（正文）。
-  两条链共用 `collect`，`polishContract.test.mjs` 读的是**全量那两个函数名**。
+- **两档渲染不是一份**：主对话用 `prompt::rules::render_for_prompt` + `memory::render_for_prompt`（索引行）；
+  polish 用 `prompt::rules::render_full_for_prompt` + `memory::render_full_for_prompt`（正文）。
+  两条链共用 `collect`；重构后无独立单测，改 polish 时人工确认它读的是**全量那两个函数名**。
 - 全量档约 28.4 万字符；同前缀第二次 `cache_read_token` 命中 99.93%，端到端只从 40.3s 降到 37.0s
   ——**瓶颈是输出生成，不是 prefill**。查网关 `request_logs.cache_read_token`，别用耗时判断缓存。
 - **`in_chars` 不是上下文大小**（是用户草稿的字符数）；注入量看 `ctx_chars`。

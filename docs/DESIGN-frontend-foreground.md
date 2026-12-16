@@ -155,7 +155,7 @@ EventSource 明确进入 CLOSED 是容易处理的（有 `onerror`）。**难的
 - **后端契约**（`cargo test -p app --lib`）：`routes::tests::运行状态端点返回权威游标与终态标志`
   覆盖 ① `seq` 与 `run_events.id` 同源 ② 活跃 run `terminal=false` ③ 终态 run `terminal=true`
   且 `error` 如实透传 ④ 不存在的 run 判为终态。
-- **真实浏览器**：`node frontend/gates/dom-check.mjs [url]`（CDP 直连本机 Chrome）。
+ - **真实浏览器**：`node tools/cdp-shot.mjs [url] [out.png]`（CDP 直连本机 Chrome；原 `dom-check.mjs` 已删）。
   手工版：发一条长任务 → 切到别的标签页停留 1 分钟以上 → 切回，应立刻看到进度继续
   （或直接呈现已完成结果），**无需 F5**。
 - **模拟重启**：把 `/api/` 全部 abort 等同宕机，清除拦截等同服务上线。

@@ -48,7 +48,7 @@
    再比时间是猜：会话里跑过 A（有清单）、B（没清单）时，猜法会把 A 的清单标成 B 的。
 
 因此 `session_todos` 一行一个会话（主键就是 `session_id`）：规模上限 = 会话数，
-且随 `delete_session_rows` 级联删除（`db::todos::tests::删除会话时清单一并回收` 钉住）。
+且随 `delete_session_rows` 级联删除（`platform::db::todos::tests::删除会话时清单一并回收` 钉住）。
 写入点唯一在 `todo::execute_and_persist`，且**只有 `ok:true` 的调用才落库**——
 一次被拒的调用（条数超限 / status 写错）没有改变任何清单状态。
 
@@ -114,7 +114,8 @@
   健康态用文字 + 圆点（圆点 `aria-hidden`，读屏已读到文字）。
 - **右栏自身不得横向溢出**：待办正文与 git 路径都是长字符串，
   一条 `nowrap` 就能把 268px 的列顶到几千像素，而整页 `scrollWidth` 不会超标
-  （溢出被 `.f-panels` 自己的 `overflow:auto` 吸收了）。`ui-polish-check.mjs` 量这一条。
+（溢出被 `.panels` 自己的 `overflow:auto` 吸收了）。真实浏览器手工验收时量这一条
+（原 `ui-polish-check.mjs` 已随旧树删除）。
 
 ## 5. 这次一并修掉的缺陷：上游重试横幅不消失
 
@@ -136,15 +137,15 @@
 | 层 | 用例 / 门禁 |
 |---|---|
 | git 解析器 | `git::tests`（真实输出原文、空格路径、重命名 TAB、冲突行、`(initial)`、detached、畸形行） |
-| git 工作区裁剪 | `git::tests::前缀匹配按段而不是字面量开头` / `折叠的未跟踪目录仍算本工作区` / `展示路径相对工作区` / `工作区在仓库子目录时只报本工作区的改动` / `工作区是仓库根时不裁剪` |
-| git 端点 | `git::tests::非仓库目录返回repo_false而不是错误` / `真仓库的改动计数与文件清单` / `干净仓库的计数是零而不是读不到` / `目录不存在返回失败而不是干净` |
-| 待办存储 | `db::todos::tests`（覆盖式写、级联回收） |
-| 待办端点 | `routes::tests::会话待办端点三种形态都分开报`（真 HTTP 栈，含 404 分流） |
-| Git 端点 | `routes::tests::会话git端点在非仓库目录上不是错误`（真 HTTP 栈） |
-| 右栏渲染 | `features/panels/Panels.test.tsx`（16 条） |
-| retry 归约 | `live/reduce.test.ts` 的「上游恢复时重试横幅立即清空」「重试途中不得清空」 |
-| 真实浏览器 | `frontend/gates/ui-polish-check.mjs` 的右栏段（块标题顺序、指标卡、圆点、自身不溢出） |
-| 静态契约 | `feedbackVisibility.test.mjs`（事实 vs 故障的语气分流） |
+| git 工作区裁剪 | `workspace::git::tests::前缀匹配按段而不是字面量开头` / `折叠的未跟踪目录仍算本工作区` / `展示路径相对工作区` / `工作区在仓库子目录时只报本工作区的改动` / `工作区是仓库根时不裁剪` |
+| git 端点 | `workspace::git::tests::非仓库目录返回repo_false而不是错误` / `真仓库的改动计数与文件清单` / `干净仓库的计数是零而不是读不到` / `目录不存在返回失败而不是干净` |
+| 待办存储 | `platform::db::todos::tests`（覆盖式写、级联回收） |
+| 待办端点 | `api::routes::tests::会话待办端点三种形态都分开报`（真 HTTP 栈，含 404 分流） |
+| Git 端点 | `api::routes::tests::会话git端点在非仓库目录上不是错误`（真 HTTP 栈） |
+| 右栏渲染 | 重构后无独立单测（`features/panels/Aside.tsx`） |
+| retry 归约 | `api/sse.ts` 的 notice 归约（重构后无独立单测） |
+| 真实浏览器 | 手工验收右栏：块标题顺序、指标卡、圆点、自身不溢出（原 `ui-polish-check.mjs` 已删） |
+| 静态契约 | 无机械判据（原 `feedbackVisibility.test.mjs` 已删） |
 
 **反向对照（已实测）**：
 - 把 `git/mod.rs` 的「不是仓库」改成 `ok:false` → `非仓库目录返回repo_false而不是错误` 红；
@@ -152,7 +153,7 @@
 - 把 `reduce` 的 `RETRY_CLEARING` 清除逻辑注掉 → 「上游恢复…立即清空」红；
 - 把 `Panels` 的 error 分支改回一句固定文案 → `feedbackVisibility` 红；
 - 把 `execute_and_persist` 里的 `save_session_todos` 删掉 → `合法清单落库且工具回执不变` 红
-  （这条守的是「`agent/tool_round` 有没有接线」：改回 `execute(&args)` 时工具照旧
+  （这条守的是「`engine/agent/tool_round` 有没有接线」：改回 `execute(&args)` 时工具照旧
   `ok:true`、模型照旧推进，**没有任何报错**，只有右栏永远显示「还没建清单」）。
 
 ## 7. 未覆盖 / 已知边界

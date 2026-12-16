@@ -390,7 +390,7 @@ Yfo: isSubagent || purpose !== "main"          → undefined（不注入）
 - `Xne`（`additional_turns`）：`You have used up all turns but have not yet completed the task. You are granted an additional ${additionalTurns} turns to continue and complete the task.`
 - `Wne`（`turn_budget_exhausted`）：`You have used up all turns but have not yet completed the task.`（`Xne` 前缀与之同句）。
 
-**Coder 现状（2026-11-26 已接入）**：正文四段逐字入库（`goal/prompt.rs` 的 `TURN_BUDGET_GUIDANCE` / `remaining_turns_reminder` / `additional_turns_reminder` / `TURN_BUDGET_EXHAUSTED`，由 `turn_budget提醒逐字等于原文` 逐字比对）；判据（`Jfo` / `getSnapshot` / `Yfo` 三路输出）在 `TurnBudget::new` / `TurnBudget::snapshot` / `turn_budget_messages`，由 `turn_budget快照按原文档位分段`、`turn_budget注入顺序与原文一致` 钉住。**注入点**：`agent/turn_budget.rs` 在 `run_exec` 里按 run 累计 `turnCount`（每完成一次模型回答 +1），`run_loop` 在**发请求之前**用当前 `turnCount` 取出 `turn_budget_messages` 的结果并作为一条临时 user 消息注入（不落库；同一 turn 只注入一次，对应原文 `zfo` 的 `e !== i.turnCount`）；档位表来自 `ModelCfg::turn_budget_limits`（`None` = 原文的「无服务端配置」→ 不注入）。端到端见 `agent::tests::轮次预算提醒按run累计且第一轮只发指引`。
+**Coder 现状（2026-11-26 已接入）**：正文四段逐字入库（`engine/goal/prompt.rs` 的 `TURN_BUDGET_GUIDANCE` / `remaining_turns_reminder` / `additional_turns_reminder` / `TURN_BUDGET_EXHAUSTED`，由 `turn_budget提醒逐字等于原文` 逐字比对）；判据（`Jfo` / `getSnapshot` / `Yfo` 三路输出）在 `TurnBudget::new` / `TurnBudget::snapshot` / `turn_budget_messages`，由 `turn_budget快照按原文档位分段`、`turn_budget注入顺序与原文一致` 钉住。**注入点**：`engine/agent/turn_budget.rs` 在 `run_exec` 里按 run 累计 `turnCount`（每完成一次模型回答 +1），`run_loop` 在**发请求之前**用当前 `turnCount` 取出 `turn_budget_messages` 的结果并作为一条临时 user 消息注入（不落库；同一 turn 只注入一次，对应原文 `zfo` 的 `e !== i.turnCount`）；档位表来自 `ModelCfg::turn_budget_limits`（`None` = 原文的「无服务端配置」→ 不注入）。端到端见 `engine::agent::tests::轮次预算提醒按run累计且第一轮只发指引`。
 
 ### 1.15 SDK 入参错误原文（`hNn` / `jct` / `ENn`）
 
@@ -719,7 +719,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 **因此**：Coder 侧「同会话至多一个目标 + 无层级字段」与原文同构；**不**额外发明子目标树或依赖调度（那会引入原文没有的状态与分支，属于偏离复刻）。会话之间是天然并列关系（Qoder 无跨会话目标链，Coder 也按会话各存一行）。
 ### 8.1 逐分支落点
 
-| Qoder 原文 | Coder 实现 | 守它的用例（`goal/tests.rs` 等） |
+| Qoder 原文 | Coder 实现 | 守它的用例（`engine/goal/tests.rs` 等） |
 | --- | --- | --- |
 | `nRo` 无目标 → `{allow}`，**不发** `zme` | `stop::stop_decision` 的 `allow(None)`（`emitted=false`） | `stop遥测字段按qoder逐分支取值` |
 | `complete` → `clearGoal` + `allow` | `decide` 的 `complete` 分支 | `stop判定_完成时删除目标` |
@@ -727,19 +727,19 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | `blocked/usage_limited/budget_limited` → `allow("Goal halted: <s>")`，`zme.reason=<s>` | 同左（`halted_status`），`max_turns` 取进分支前的 `hardTurnLimit()` | `stop遥测字段按qoder逐分支取值` |
 | active → `recordTurn()` → `jne(turnsUsed,maxTurns)` | `manager::record_turn` + `over_limit` | `stop判定_触顶时自动暂停` |
 | 触顶 → `pauseForSafetyLimit()` + `allow`，`turnLimitReached:true` | `manager::pause_for_safety_limit`；`status="paused"` | `stop遥测_暂停在触顶时标记turnLimitReached` |
-| 未触顶 → `renderTurnPrompt()` → `deny` | `goal::turn_prompt`（cadence 五档） | `stop判定_按cadence选模板` |
+| 未触顶 → `renderTurnPrompt()` → `deny` | `engine::goal::turn_prompt`（cadence 五档） | `stop判定_按cadence选模板` |
 | `continueGoalIfIdle` 四道让位（收尾挂起、正跑不动、队列优先、空闲开跑） | `stop::continue_if_idle_with`（`kickoff_now` / `kickoff_now_slash` / `kickoff_or_defer` 都经它） | `idle续跑建轮与让位`、`收尾窗口内的续跑被挂起后再放行`、`收尾段按队列与挂起位分支` |
-| `onTurnSettled` → `flushPendingGoalKickoff`（放行挂起、**只放行不登记**） | `agent::settle_after_run` → `stop::take_pending_kickoff` + `start_pending_kickoff`（`Settled::{Queued,Idle,KickedOff}`） | `普通run收尾时目标active不凭空续跑`、`收尾段按队列与挂起位分支` |
+| `onTurnSettled` → `flushPendingGoalKickoff`（放行挂起、**只放行不登记**） | `engine::agent::settle_after_run` → `stop::take_pending_kickoff` + `start_pending_kickoff`（`Settled::{Queued,Idle,KickedOff}`） | `普通run收尾时目标active不凭空续跑`、`收尾段按队列与挂起位分支` |
 | `startGoalKickoff` → `vwt` | `prompt::kickoff` | `模板逐字等于原文`、`idle续跑建轮与让位` |
 | `pud` resume 正文 `Goal resumed. ${pRe}` | `prompt::resumed`（单空格，已修双空格） | `恢复正文前缀后只有一个空格` |
 | `pud` 回执 `Goal resumed: <o>[ \| Turns: X/Y]`（用恢复前计数） | `engine::run_command` 的 `Resume` 分支 | `恢复回执用恢复前的turn计数`、`暂停恢复清除的回执` |
 | `fud/gud` 经 `pFs` 重播 info 行 | `CommandOutcome.replay` → `engine::announce`（事件或 `kind="goal_notice"` 消息行） | `清除目标的提示落进会话`、`清除与暂停回执走重播` |
 | `mFs.action`：裸 `/goal` → `fFs` 只看状态 | `Command::SetFromFile` → 与 `View` 同义（**删除**了「读 `.coder/goal.md` 自动开跑」的扩展） | `裸goal命令只查看不建run` |
 | 取消 = `pauseForInterrupt` + `Goal paused: …. Use /goal resume to continue.` | `routes::runs::cancel_run` + `after_run` | `取消任务暂停目标并发原文提示` |
-| `qEo` 的 `goalActive` 每请求取一次 | `goal::state::goal_at_start`（小槽 `crate::session_slot::GoalSlot`；`spawn_run` 时记，`after_run` 用后清） | `模型调用记账只结token不记轮次`、`类型表往返` |
+| `qEo` 的 `goalActive` 每请求取一次 | `engine::goal::state::goal_at_start`（小槽 `crate::platform::session_slot::GoalSlot`；`spawn_run` 时记，`after_run` 用后清） | `模型调用记账只结token不记轮次`、`类型表往返` |
 | `setGoalMaxTurns(null)` → 20，可选值 `[5,10,15,20,50,100,-1]` | `routes::settings` 的 `goal_max_turns` + 前端下拉 | `默认轮次预算只接受可选项` |
 
-| `Yfo({model,purpose,isSubagent,maxTurns})` 的 turn-budget 提醒（§1.14）：`turn===0` → `Zne`，否则 `[Xne?]+Kne`，`exhausted` → `Wne`；`turnCount` 按 run 累计 | `goal::prompt` 的 `TurnBudget::{new,snapshot}` + `turn_budget_messages`；`agent::turn_budget` 的 `reset/turn_count/note_completed/finish/reminder_messages`；`run_loop` 在每次模型回答后 `note_completed`、在**请求前**按当前 `turnCount` 注入（同 turn 只注入一次）。`Jfo` 的 `maxTurns` 参数（run 级上限）在 Coder 恒为 `None`（见 D9 / `RUN_TURN_LIMIT`） | `turn_budget快照按原文档位分段`、`turn_budget注入顺序与原文一致`、`没有档位表就一条都不注入`、`轮次计数按会话与run隔离`、`轮次预算提醒按run累计且第一轮只发指引` |
+| `Yfo({model,purpose,isSubagent,maxTurns})` 的 turn-budget 提醒（§1.14）：`turn===0` → `Zne`，否则 `[Xne?]+Kne`，`exhausted` → `Wne`；`turnCount` 按 run 累计 | `engine::goal::prompt` 的 `TurnBudget::{new,snapshot}` + `turn_budget_messages`；`engine::agent::turn_budget` 的 `reset/turn_count/note_completed/finish/reminder_messages`；`run_loop` 在每次模型回答后 `note_completed`、在**请求前**按当前 `turnCount` 注入（同 turn 只注入一次）。`Jfo` 的 `maxTurns` 参数（run 级上限）在 Coder 恒为 `None`（见 D9 / `RUN_TURN_LIMIT`） | `turn_budget快照按原文档位分段`、`turn_budget注入顺序与原文一致`、`没有档位表就一条都不注入`、`轮次计数按会话与run隔离`、`轮次预算提醒按run累计且第一轮只发指引` |
 | 目标条耗时 `WMt/GMt/KMt/YMt`（§1.16）：三段式、active 每秒刷新、一律 `HH:MM:SS` | 前端 `features/chat/Chat.tsx` 的 GoalBar（耗时计算内联；重构后无独立单测） | — |
 
 ### 8.2 不可避免的差异（逐条原因）
@@ -747,7 +747,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | # | 差异 | 原因 |
 | --- | --- | --- |
 | D1 | 宿主提示的「不进上下文标记」：Qoder 用 `isMeta:true`；Coder 用正文前缀判定 `messages.kind`（`goal_continuation` / `goal_resumed` / `goal_notice`） | Coder 的模型请求只有 `role/content`，没有 Qoder 的 meta 通道；前缀判定读的就是模型看到的原文，语义等价 |
-| D2 | 持久化：Qoder 每会话一个 JSON（原子 rename）；Coder 用 `session_goals` 行 | Coder 的会话/任务状态本来就住 SQLite；行的读写点只有 `db::goals`，仍然是「失去它之后仍知道它的那一侧」（服务端） |
+| D2 | 持久化：Qoder 每会话一个 JSON（原子 rename）；Coder 用 `session_goals` 行 | Coder 的会话/任务状态本来就住 SQLite；行的读写点只有 `platform::db::goals`，仍然是「失去它之后仍知道它的那一侧」（服务端） |
 | D3 | 轮次/墙钟/积分的落点：Qoder 内存 + 每次 `storage.save`；Coder 先记「请求开头是否在目标下」，收尾时 `record_turn` + `account_session_goal` 一次结账 | Coder 的 run 是一次请求（可能跨多轮 LLM 调用），没有逐轮收尾点；结算是同一组数据的等价记账 |
 | D4 | `credits`：Qoder 有 `creditsBudget/creditsUsed` 与 kickoff 的 `credits budget:` 段；Coder 没有 credits 来源 | 字段与提示原文都保留（默认 `none` / `0`），但没有任何写入方；`usage_limited` / `budget_limited` 的**上游写入方**同样待验证（V3），Coder 现由宿主按 `rate_limit` / token 预算写入 |
 | D5 | `L8l`（「A goal has been set.」全文）在 Qoder 协议路径里不可达 | 原文 `jqe`（`L8l`）被 `dud` 与 `vwt` 拼在更短的 Goal state 行里；本仓不保留不可达模板（无调用方的常量已删除） |
@@ -766,7 +766,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | D18 | 带 `turnId` 的目标改动冲突校验 | Qoder 宿主允许渲染层携带期望的 `turnId`，turn 已换就拒绝（会话冲突） | Coder 的命令端点没有 turn 概念（一次 `/goal` 就是不建 run 的状态改动），因此不复制这条冲突校验 |
 | D19 | `Goal 更新缺少有效参数。` | Qoder 宿主缺参数时抛这句 | Coder 的对应路径是 `/goal` 解析：缺正文回原文 `Usage: …`，非法轮次回 `Invalid --turns value …`（都是 worker 侧原文，见 D 系列上表） |
 
-| D20 | ~~Turn budget 系统提醒只入库、不注入~~ | **已解决**（2026-11-26）：注入点接入 `agent/turn_budget.rs` + `run_loop` 的轮边界，`turnCount` 按 run 累计；`Yfo` 的 `maxTurns` 入参（原文来自 run 级「Max Turns Per Run」）在 Coder 恒为 `None`，因为 Coder 已删掉 run 级硬上限——这只会让档位表不被截断，不影响提醒本身。唯一的适配是**档位表来源**——原文由服务端 feature gate `dynamic_turn_budget` 按模型 key 下发（缺省 `CTc`）；Coder 没有这个下发渠道，档位表落在 `ModelCfg.turn_budget_limits`（`None` = 原文「无配置」→ 不注入，与 `VCi` 返回 `undefined` 同义）。「内置模型」这一道（`model.source === al`）在 Coder 里没有对应概念，因此只保留 `purpose === "main"` 与「非子 agent」两道——Coder 当前只有主对话一种 purpose、没有子 agent 入口，这两道恒成立 |
+| D20 | ~~Turn budget 系统提醒只入库、不注入~~ | **已解决**（2026-11-26）：注入点接入 `engine/agent/turn_budget.rs` + `run_loop` 的轮边界，`turnCount` 按 run 累计；`Yfo` 的 `maxTurns` 入参（原文来自 run 级「Max Turns Per Run」）在 Coder 恒为 `None`，因为 Coder 已删掉 run 级硬上限——这只会让档位表不被截断，不影响提醒本身。唯一的适配是**档位表来源**——原文由服务端 feature gate `dynamic_turn_budget` 按模型 key 下发（缺省 `CTc`）；Coder 没有这个下发渠道，档位表落在 `ModelCfg.turn_budget_limits`（`None` = 原文「无配置」→ 不注入，与 `VCi` 返回 `undefined` 同义）。「内置模型」这一道（`model.source === al`）在 Coder 里没有对应概念，因此只保留 `purpose === "main"` 与「非子 agent」两道——Coder 当前只有主对话一种 purpose、没有子 agent 入口，这两道恒成立 |
 | D21 | `Kne` 零剩余走独立整句 | 原文 `remainingTurns === 0` 时命中独立字面量 `You have 0 turns left…`；Coder 的 `remaining_turns_reminder(0)` 同样返回整句（此前若把 0 代进 `+ 后缀` 模板会得到「You have 0 turns left left…」——本轮已按原文修正并用单测钉住） |
 
 | D22 | `/goal pause` 回执多带 ` Use /goal resume to continue.` | 原文 `fud` 只回 `Goal paused: <objective>`；后缀只属于点停止（宿主 `cancelOngoingRequest`） | 拆成 `ACK_PAUSED`（`/goal pause`）与 `PAUSE_INTERRUPT_SUFFIX`（点停止）两段，副本新增 `ack_paused` / `pause_interrupt_suffix`；`暂停回执按入口分两句` |

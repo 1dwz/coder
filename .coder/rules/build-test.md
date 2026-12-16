@@ -102,7 +102,7 @@
 
 改源码 → `build.ps1`（云端）→ 看门狗替换并重启 → `recover_runs` 恢复未完成任务。
 
-- `recover_runs` **必须用 `agent::spawn_run`**，不能用裸 `tokio::spawn(run_chat)`。
+- `recover_runs` **必须用 `engine::agent::spawn_run`**，不能用裸 `tokio::spawn(run_chat)`。
 - 终态正文必须同落 `messages` 表：只写事件不写消息，刷新即丢。
 - 工具循环缺口由 `heal_orphan_tool_calls` 自愈；上下文由 DB 消息重建。
 

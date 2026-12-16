@@ -48,7 +48,7 @@ fn main() {
         }
     }
     // 工作树里的已跟踪文件。**路径口径**：`git ls-files` 在子目录里跑时输出的是
-    // **相对当前目录**的路径（实测：cwd=crates/app 时得到 `Cargo.toml`、`src/agent/…`，
+    // **相对当前目录**的路径（实测：cwd=crates/app 时得到 `Cargo.toml`、`src/engine/agent/…`，
     // 不是 `crates/app/src/…`）。而 build.rs 的 cwd 就是 `crates/app`，
     // 所以这里直接 `rerun-if-changed={f}`，**不要**再加 `../../` 前缀——
     // 加了会让 225 条路径全部指向不存在的文件，cargo 静默忽略，缺陷原样保留。

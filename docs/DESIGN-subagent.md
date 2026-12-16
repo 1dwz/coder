@@ -18,7 +18,7 @@
 | 队友是一个会话 | `sessions.parent_session_id` 回指父会话；`sessions.title` 是自动名（`coder-0001`） |
 | 队友的角色 | `session_roles` 的会话绑定（申请时固定，续接不改变） |
 | 每次任务 | `runs` 里一行，与主任务同形 |
-| 执行 | `RunManager::spawn_run` 登记的回调（实现是 `agent::spawn_run`，带 panic 兜底） |
+| 执行 | `RunManager::spawn_run` 登记的回调（实现是 `engine::agent::spawn_run`，带 panic 兜底） |
 | 终态 | `runs.status`，终态摘要沿用 `finish_run`（`run_events` 恒为 1 行 outcome） |
 
 因此队友**没有**第二套生命周期：panic 收尾、`done` 的两个来源、取消语义、
@@ -43,7 +43,7 @@
 | `list_teammates(include_summary?)` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
 | `dismiss_teammate(teammate, force?)` | 删除队友与全部历史；运行中要 `force` | `{ok, deleted, has_result, output, last_result, teammate}` 或 `{busy:true, run_id}` |
 
-六个工具只在**主会话**下发（`subagent::can_dispatch` + `tool_assembly::append_subagent_defs`）；
+六个工具只在**主会话**下发（`engine::subagent::can_dispatch` + `tools::assembly::append_subagent_defs`）；
 队友会话拿不到它们，执行侧还有 `MAX_DEPTH` 深度闸门。
 
 四条容易误读的契约细节：
@@ -162,7 +162,7 @@
 |---|---|---|
 | `wait_teammate` 的工具结果 | 模型主动等 | 父任务上下文 |
 | 终态回注（`messages.kind = subagent_result`） | 队友跑完、没人等 | 父会话历史（`notice` 折叠卡，标签「队友交付」） |
-| 维护轮自愈（`subagent::heal_undelivered`） | 终态了但前两个出口都没跑过 | 父会话历史 |
+| 维护轮自愈（`engine::subagent::heal_undelivered`） | 终态了但前两个出口都没跑过 | 父会话历史 |
 | 右栏「队友」块 | 用户 | 只读投影，**不参与交付** |
 
 前两者**只能发生一个**。裁定在库里：`Db::claim_subagent_delivery` 是对
@@ -174,13 +174,13 @@
 `delivered:false`），模型想再看一遍随时可以。把它做成空壳会让「重读」变成不可能，
 而「重复交付」与「重复阅读」是两件事——前端也因此必须让这一档的展开体与正常交付同形。
 
-写终态的路径有六条，而回注只挂在 `agent::finalize_run` 一处；其余五条会绕开回注。
+写终态的路径有六条，而回注只挂在 `engine::agent::finalize_run` 一处；其余五条会绕开回注。
 所以「终态 + 无交付认领」被当成一份待办清单交给维护轮补齐
 （`Db::undelivered_subagent_runs`，单轮 `HEAL_BATCH` 条）。自愈窗口必须与标记保留窗口
 **同值**。
 
 **交付文案里的「结论」有两个来源，顺序固定**：先取结论卡（`finish_task` 的 `blocks`，
-由 `subagent/report.rs::render_finish_blocks` 渲染成纯文本），没有再退到最后一条 assistant
+由 `engine/subagent/report.rs::render_finish_blocks` 渲染成纯文本），没有再退到最后一条 assistant
 正文。队友常建完东西直接 `finish_task`、不写正文，只搬正文会让父代理自己再核一遍。
 
 ## 6. 服务端读数：`GET /api/sessions/:id/subagents`

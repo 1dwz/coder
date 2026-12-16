@@ -15,7 +15,7 @@
 
 ### 1.1 从文件里提哪几个字段
 
-`rules::read_rule` 只读 **4 个 frontmatter 键**，其余**静默忽略**：
+`prompt::rules::read_rule` 只读 **4 个 frontmatter 键**，其余**静默忽略**：
 
 | 键 | 取法 | 缺省 | 落在哪 |
 |---|---|---|---|
@@ -41,8 +41,8 @@ description 非空              → Description  只注入一行摘要，正文�
 三者都没有                    → Manual       只注入一行，且标注「需显式提及」
 ```
 
-**「本轮上下文命中」的唯一判据**：`db::tool_touched_paths` —— 本会话内
-`read_file` / `write_file` / `edit_file` 的 `path` 参数，经 `rules::rel_path` 归一成
+**「本轮上下文命中」的唯一判据**：`platform::db::tool_touched_paths` —— 本会话内
+`read_file` / `write_file` / `edit_file` 的 `path` 参数，经 `prompt::rules::rel_path` 归一成
 **相对工作区、正斜杠**后，用 `glob::matches` 逐个比。**没有「编辑器当前标签页」这一维。**
 
 ### 1.3 每次渲染实际拼出什么（`render_for_prompt`）
@@ -68,7 +68,7 @@ description 非空              → Description  只注入一行摘要，正文�
 **这条路径是 `read_file` 的入参，所以它必须读得到**：工作区内的规则给相对 cwd 的形态
 （`.coder/rules/<名>.md`、子目录规则给绝对路径），`<数据目录>/rules/` 的全局层给**绝对路径**
 ——它不在工作区里，写成 `rules/<名>.md` 会被按 cwd 解析到别处（2026-12 实测 `os error 3`）。
-护栏：`rules::tests::规则介绍行给出的路径必须能真的读到文件`。
+护栏：`prompt::rules::tests::规则介绍行给出的路径必须能真的读到文件`。
 
 所以一条规则的**四档在提示词里的可见差异**是：
 
@@ -173,9 +173,9 @@ description 非空              → Description  只注入一行摘要，正文�
 
 | 载体 | 取哪个键 | 解析点 |
 |---|---|---|
-| `.coder/rules/*.md` | `alwaysApply` / `globs` / `description` / `name` | `rules::Rule::apply` |
+| `.coder/rules/*.md` | `alwaysApply` / `globs` / `description` / `name` | `prompt::rules::Rule::apply` |
 | `.coder/memory/*.md` | `name` / `description` / `summary`（白名单） | `memory::read_item` |
-| `<数据目录>/rules/coder-*.md`（宿主自带） | 同上四键 | 同一个 `rules::read_rule` |
+| `<数据目录>/rules/coder-*.md`（宿主自带） | 同上四键 | 同一个 `prompt::rules::read_rule` |
 
 **旧坑已消失**：以前 docs 用 `<!Hit:` 首行，`frontmatter::split` 对它返回 `head = ""`，
 那一行会留在正文里；反过来把 `<!Hit:` 写进规则文件会被当正文注入。两种头部语法并存时，

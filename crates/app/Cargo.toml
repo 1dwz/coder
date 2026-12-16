@@ -8,7 +8,7 @@ name = "coder"
 path = "src/main.rs"
 
 # 全部模块与测试住在 lib 里（`src/lib.rs`），`main.rs` 只是调用 `coder_app::run` 的薄壳。
-# 名字不用 `app`：crate 内有一个同名模块 `mod app;`，两者同时进命名空间会引起歧义。
+# 名字不用 `app`：与 bin 名区分，且 lib 内已有 `boot::app` 子模块。
 [lib]
 name = "coder_app"
 path = "src/lib.rs"

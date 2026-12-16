@@ -17,7 +17,7 @@
 > | `run_chat_inner(state, session_id, content, &sink, true)` | 入口统一为 `run_dispatch(state, run_id, model_override)`，内部调 `run_exec` |
 > | `sink.is_cancelled()` | `sink.cancelled()`（同步判据）+ `sink.cancelled_changed()`（可打断的等待，用于与工具执行、摘要、LLM 建立竞速） |
 > | `sink.emit(ev).await` **恒成功** | `sink.emit(&ev) -> bool`：返回 false 表示**落库失败（DB 故障）**，调用方以 error 收尾；与「客户端断开」无关，后者只断订阅 |
-> | `backfill_tool_results`（断开补插） | 拆成写入侧 `db::backfill_dangling_tool_results`（`run_exec` 入口先补历史缺口）与读取侧 `heal_orphan_tool_calls`（只修内存序列，不写库） |
+> | `backfill_tool_results`（断开补插） | 拆成写入侧 `platform::db::backfill_dangling_tool_results`（`run_exec` 入口先补历史缺口）与读取侧 `heal_orphan_tool_calls`（只修内存序列，不写库） |
 > | `startChat(sid, content)` / `subscribeRun(runId, onEvent)` | 均已扩参（模式 `mode`、图片、`since` 等），`subscribeRun` 的 `since` **必须从 0 重放** |
 >
 > 现行表结构、事件回收与恢复链路的权威读数在 `.coder/memory/数据与回收.md` 与
@@ -30,7 +30,7 @@
 
 | # | 环节 | 现状 | 问题 |
 |---|---|---|---|
-| 1 | 提交 | `POST /api/chat` → `tokio::spawn(agent::run_chat)`，事件经 mpsc → SSE 流 | 任务与 SSE 连接**同时诞生** |
+| 1 | 提交 | `POST /api/chat` → `tokio::spawn(engine::agent::run_chat)`，事件经 mpsc → SSE 流 | 任务与 SSE 连接**同时诞生** |
 | 2 | 事件 | `emit(tx, ev) = tx.send(ev).await.is_ok()` | **接收端断开 → 返回 false → agent 循环 `return None` 终止** |
 | 3 | 断开 | F5 刷新 → 浏览器关闭 fetch → axum 销毁 SSE 流 → `ReceiverStream` drop → `rx` 关闭 | 下一次 `tx.send` 失败 → **任务被杀** |
 | 4 | 状态 | busy / runPhase / runningToolsRef / 打字机队列 / 流式气泡全在 React 内存 | 刷新即丢，无法恢复 |
@@ -139,7 +139,7 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 > `wait_task`（上限 24h）/ `run_command`（上限 5min）把停止按钮顶到几分钟以后，即用户报的
 > 「点了停止没反应」。现行行为以本节为准；杀整个进程树的强取消仍不做。
 
-## 5. `agent/` 改造（事件通道解耦）
+## 5. `engine/agent/` 改造（事件通道解耦）
 
 - `run_chat(state, session_id, user_content) -> Option<String>` **签名去掉 tx**：
   ```rust
@@ -152,17 +152,17 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
   ```
 - 所有 `emit(&tx, ...)` / `tx.send(...)` → `sink.emit(ev).await`；**删除全部"客户端断开 → return None / backfill 补插"分支**（事件已入日志，任务不再因连接消失而中断）。
 - `stream_round` / `try_recover` 与压缩降级路径的参数均改为 `&RunSink`（实际拆到
-  `agent/compaction.rs`：`compact_with_llm` / `apply_compaction` / `degrade_trim` /
+  `engine/agent/compaction.rs`：`compact_with_llm` / `apply_compaction` / `degrade_trim` /
   `apply_hard_trim` / `try_recover`）。
 - **messages 表仍作最终归档**：工具结果 / 最终回答照常 insert_message（刷新历史会话用）；`heal_orphan_tool_calls` 只读自愈保留（兼容旧脏数据）。
 - “断开补插”分支删除（事件日志已覆盖），但**进程被杀留下的缺口仍要补**：现行实现是写入侧
-  `db::backfill_dangling_tool_results`（`run_exec` 入口先扫历史）+ 读取侧
+  `platform::db::backfill_dangling_tool_results`（`run_exec` 入口先扫历史）+ 读取侧
   `heal_orphan_tool_calls`（只修内存序列、不写库，幂等）。
 - **例外：缺口是「正在等用户作答」时不能补占位**（2026-11-27 实测事故）。提问
   （`ask_user_question`）挂起在进程内注册表上，进程重启后那次调用没有结果，但它缺失的
   语义是「用户在作答」而不是「中断」——补占位等于宣告提问结束，模型随即按自己的假设
   继续执行（用户看到的是「问题卡片还在屏幕上，后台已经在跑下一条命令」）。
-  因此 `run_exec` 入口在统一补写**之前**先调 `agent::ask_resume::resume_pending_ask`：
+  因此 `run_exec` 入口在统一补写**之前**先调 `engine::agent::ask_resume::resume_pending_ask`：
   判据是历史（最后一条悬空调用是提问 = 没结论），重启后**接着等**，拿到回答 / 超时后经
   `Db::settle_dangling_round` 落成真实工具结果行（同轮其它调用按声明顺序补占位）。
   「这次等多久」查不出来，落在一枚只记截止时刻的标记上（`Db::set_blocked_ask`，
@@ -237,7 +237,7 @@ export function subscribeRun(runId, onEvent) {
 | F5 / 切会话 / 关标签页 | 任务继续，事件持续写库；回来即可恢复 | 本次核心目标 |
 | 网络抖动 / 电脑睡眠 | EventSource 自动重连 + Last-Event-ID 续传 | 免费获得 |
 | 切换期间任务已完成 | 重放 or messages API 都能看到完整归档 | DB 双来源一致 |
-| **后端进程重启** | **自动恢复**：启动时把 pending/running 任务重新调度执行；上下文由 DB 消息重建（user 消息幂等插入、工具缺口由 heal_orphan_tool_calls 自愈），从最后一个完整边界继续；**唯一例外是那次调用正在等用户作答**——重启后接着等（`agent::ask_resume`），不落「结果缺失」占位；其余执行中的工具结果丢失时 LLM 收到占位说明自行决策 | 已实现（recover_runs + ask_resume） |
+| **后端进程重启** | **自动恢复**：启动时把 pending/running 任务重新调度执行；上下文由 DB 消息重建（user 消息幂等插入、工具缺口由 heal_orphan_tool_calls 自愈），从最后一个完整边界继续；**唯一例外是那次调用正在等用户作答**——重启后接着等（`engine::agent::ask_resume`），不落「结果缺失」占位；其余执行中的工具结果丢失时 LLM 收到占位说明自行决策 | 已实现（recover_runs + ask_resume） |
 | 同会话并发 | 同 session 同时只允许一个活跃 run（create 409/409 Conflict），多会话天然并行 | 与现有前端 busy 语义对齐 |
 | 取消 | 协作式：正在执行的工具与取消信号竞速（取消即 drop future，子进程随之被杀）；终态发 cancelled 事件 | 不做杀进程树级强取消 |
 | 事件量 | **已有三层回收**（旧写法「不清理，可后续加保留策略」已作废，别据此重复造轮子）：① 活跃 run 每次追加后裁到窗口（`ACTIVE_RUN_STREAM_CAP` = 2000 帧，每 64 条裁一次）；② `finish_run` 终态只留一条 `outcome` 摘要（与写终态同事务）；③ 周期维护按窗口清旧终态 run 的事件 + `VACUUM`/WAL 截断。数值与理由见 `.coder/memory/数据与回收.md` | — |

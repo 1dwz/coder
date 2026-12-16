@@ -30,13 +30,13 @@ system + tools + messages
 
 ## 工具快照
 
-最终 schema 由以下来源按固定顺序装配（`agent::build_tool_defs` 是唯一装配点）：
+最终 schema 由以下来源按固定顺序装配（`engine::agent::build_tool_defs` 是唯一装配点）：
 
 1. 内置工具；
 2. 已连接 MCP server 的工具；
 3. 已连接 HTTP 插件的工具；
-4. 条件性内置工具（`use_skill` / `mcp_reconnect` / `todo_write` / `finish_task`，由 `tool_assembly::append_conditional_defs` 并入）；
-5. 进缓存前过一道门禁：`tool_assembly::apply_pipeline`（工作区只读回退：工作区目录不存在时剔除写类工具；旧版曾另有 `apply_tool_policy` 按本工作区 `.coder/tools.json` 收窄，**该机制已于 2026-10-08 删除**）。
+4. 条件性内置工具（`use_skill` / `mcp_reconnect` / `todo_write` / `finish_task`，由 `tools::assembly::append_conditional_defs` 并入）；
+5. 进缓存前过一道门禁：`tools::assembly::apply_pipeline`（工作区只读回退：工作区目录不存在时剔除写类工具；旧版曾另有 `apply_tool_policy` 按本工作区 `.coder/tools.json` 收窄，**该机制已于 2026-10-08 删除**）。
 
 **必须先排序再去重**（按 `name`，保留首次出现）：外部工具可能与内置或追加项同名，重复 name 会让上游以 400 `the tool name is invalid or duplicated` 拒收**整个请求**。排序同时使「保留哪一个」与调用方传入顺序无关（确定性输出），MCP server 连接完成顺序不同不会产生无意义的 schema 顺序变化。
 
@@ -134,7 +134,7 @@ MCP 当前支持运行时启停和重连；MCP server 的新增、编辑、删�
 7. MCP/plugin 的普通调用、重试、压缩和取消行为不变；
 8. 外部工具与追加项撞名时全名不重复（否则整个请求被上游 400 拒收）。
 
-`tool_catalog.rs` 现有用例覆盖 **1、2、8**（去重四条 + 「同名 mcp 与插件工具全名不冲突」）、**5 的一侧**（`get_or_build不自行追加条件工具`），以及两道闸门各自的行为（只读过滤、白名单收窄、未裁剪时集合不变、开关面覆盖每个内置工具）。**3 与 4 没有独立用例**，只被「完整定义参与缓存键」这一实现细节间接保证——别把它当已验证性质；要改缓存键时先补这两条。
+`tools::catalog.rs` 现有用例覆盖 **1、2、8**（去重四条 + 「同名 mcp 与插件工具全名不冲突」）、**5 的一侧**（`get_or_build不自行追加条件工具`），以及两道闸门各自的行为（只读过滤、白名单收窄、未裁剪时集合不变、开关面覆盖每个内置工具）。**3 与 4 没有独立用例**，只被「完整定义参与缓存键」这一实现细节间接保证——别把它当已验证性质；要改缓存键时先补这两条。
 
 交付前执行：
 

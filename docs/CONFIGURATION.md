@@ -278,7 +278,7 @@ Model ID / 地址过滤视图，不改变保存时的全量列表）。
 **设置页没有底部保存按钮**：新增/修改之外的操作（用途下拉、失效引用清除、设为默认、删除模型）
 都是**操作即写**；「通用」里的技能目录、提问超时与目标预算上限在**失焦或按 Enter** 时写。
 落盘时机与理由见 `.coder/memory/前端布局与可读性.md` 的「写回时机」一节。
-- 三个辅助调用（标题 `title.rs`、指令优化 `polish.rs`、上下文压缩摘要 `agent/compaction.rs`）
+- 三个辅助调用（标题 `title.rs`、指令优化 `polish.rs`、上下文压缩摘要 `engine/agent/compaction.rs`）
   **都不自己设 `max_tokens`**，只透传模型配置的那个值（未设 = 不写该字段、由上游决定）。
   长度改在结果侧封顶：标题 24 字符、改写 20 000 字符；摘要不封顶（它永远比原文短）。
   给它们小预算的后果实测是相反的：基线就思考的模型会把预算吃光，回来一段空正文。
@@ -410,7 +410,7 @@ curl http://127.0.0.1:7610/api/settings
 否则先投递 `LlmError::Incomplete`（可重试）再关闭通道。旧实现无条件补一个 `Done`，
 于是半截正文被当成「模型说完了」写进历史——这正是「输出一半就没有了」的根因。
 
-中断后的补救在 `agent::stream_round`，按**已收到多少内容**分两种（两者都记 `RecoveryBudget` 的
+中断后的补救在 `engine::agent::stream_round`，按**已收到多少内容**分两种（两者都记 `RecoveryBudget` 的
 不同计数、都有硬上限，禁止无穷重试）：
 
 - **什么都没收到**（含首包前断开）：重发本轮流，零代价。
@@ -430,11 +430,11 @@ curl http://127.0.0.1:7610/api/settings
 **主 agent 只有一条 system 装配路径**（详见 §2.9）：
 
 ```
-system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把**六个标签**装配而成
+system 消息 = 一份 minijinja 模板（prompt::builtin::SYSTEM_TEMPLATE）把**六个标签**装配而成
 ├─ <base>          内置基础规则 BaseSystemRules（rules/builtin/base/*.md）：记忆系统 /
 │                  全局规则引擎 / AGENTS.md 解析 / 子代理标准 / 工具协议 / 执行纪律。
 │                  **先于角色，任何角色都在场，项目与角色都不能覆盖**
-├─ <role>          内置 DEFAULT_ROLE（Coder 身份，正文住 prompt_builtin/Default.md）；可被
+├─ <role>          内置 DEFAULT_ROLE（Coder 身份，正文住 prompt/builtin/Default.md）；可被
 │                  角色文件（`<数据目录>/Agents/<id>.md`）替换（**只换这一段**）
 ├─ <rules>         AGENTS.md（根全量 + 子树按需命中）+ 全局规则 + 工作区规则里
 │                  `alwaysApply: true` 与命中 `globs` 的正文（其余只列介绍行）
@@ -455,7 +455,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 
 
 - **上下文段**分两类，生命周期不同（`crates/app/src/prompt/system.rs` 只提供 `Section` 与
-  `render_sections`，具体段落由装配点 `agent::system_assembly` 给出）：
+  `render_sections`，具体段落由装配点 `engine::agent::system_assembly` 给出）：
   - **每轮进 `<capabilities>`**：**可用技能清单** + **可按需加载的 MCP 服务器清单** +
     **可用命令清单**（`capabilities_text`）。它们回答「有什么可加载」，第 5 轮同样需要，
     只发一次会让模型回头翻历史。
@@ -478,14 +478,14 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 #### 1.4.1 内置系统指令（代码常量）
 
 内置正文是 `crates/app/src/prompt/builtin.rs` 里的**常量**；身份正文经 `include_str!` 取自同目录的
-`prompt_builtin/Default.md`（2026-11-29 整份移植 Pi 指令），不落盘副本、不参与规则层叠：
+`prompt/builtin/Default.md`（2026-11-29 整份移植 Pi 指令），不落盘副本、不参与规则层叠：
 
 | 常量 / 文件 | 用途 |
 | --- | --- |
 | `BASE_SYSTEM_RULES` | 内置基础规则（`rules/builtin/base/*.md`）：记忆系统 / 全局规则引擎 / `AGENTS.md` 解析 / 子代理文件标准 / 工具调用规范 / 执行纪律。进 system 的 `base` 段，**先于角色，任何角色都在场** |
 | `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `Default.md`（项目/角色文件可只替换这一段） |
-| `prompt_builtin/Default.md` | Coder 身份正文（人格 / 工程准则：最小修改、可维护性、改完主动验证 / 角色锚定） |
-| `MECHANISM` | 规则与记忆的机制说明（`prompt_builtin/mechanism.md`）：规则四档、同名覆盖、写在哪一层、记忆 frontmatter 键 |
+| `prompt/builtin/Default.md` | Coder 身份正文（人格 / 工程准则：最小修改、可维护性、改完主动验证 / 角色锚定） |
+| `MECHANISM` | 规则与记忆的机制说明（`prompt/builtin/mechanism.md`）：规则四档、同名覆盖、写在哪一层、记忆 frontmatter 键 |
 | `SYSTEM_TEMPLATE` | 把六个标签装配成 system 的 minijinja 模板 |
 
 \* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。
@@ -496,14 +496,14 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 
 **宿主规则层已删除（`crates/common/build-in-rules/` 下的 11 份 `coder-*.md`，2026-12 整层移除）**：
 行为条款搬到 `rules/builtin/base/`，机制说明搬成 `MECHANISM`；`common` 的 rust-embed 内嵌与
-`rules::host` 释放模块已删除。旧版本的磁盘副本不做清理或兼容。
+`prompt::rules::host` 释放模块已删除。旧版本的磁盘副本不做清理或兼容。
 
 内置正文**不参与规则层叠**、不与用户规则同名冲突、也不可通过文件覆盖（只能改代码）。
 单个工具的使用规则不在这些常量里，而在该工具的 `description`（随请求 `tools` 字段下发）。
 
 **机制事实的载体搬了三次**（同一个东西，不是三份）：2026-11-19 它是常量 `MECHANISM_FACTS`；
 随后下沉成独立说明文件、并入规则系统成为宿主规则；**2026-12 宿主规则层删除后回到内部变量
-`MECHANISM`**（`prompt_builtin/mechanism.md`，经 `{{ mechanism }}` 每轮进 `<rules>`）。
+`MECHANISM`**（`prompt/builtin/mechanism.md`，经 `{{ mechanism }}` 每轮进 `<rules>`）。
 当初把它从 system 里拿掉的理由是「一千多字符并不是每轮都需要」；现在它回来了，因为
 **规则与记忆的用法一旦不在场，模型会反复问同一件事**（能写哪些 frontmatter 键、放哪一层），
 而那比一千多字符贵。
@@ -512,7 +512,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
 > 一份正文不在提示词里、靠启动时落盘到 `<数据目录>/builtin-rules/` 供模型按路径读取。
 > 该目录与整套落盘/覆盖机制已删除（旧副本由启动时的 `paths::purge_legacy_builtin_rules` 清掉）。
 
-- **改文案 = 改常量**：`cargo` 跟踪 `prompt_builtin.rs` 与 `Default.md`（`include_str!`），改动自动触发重编，
+- **改文案 = 改常量**：`cargo` 跟踪 `prompt/builtin.rs` 与 `Default.md`（`include_str!`），改动自动触发重编，
   不存在「改了 md 忘了重建」；但**没重新构建部署就等于没改**（用户在跑旧二进制）。
 - **工具专属规则下沉到工具 `description`**：`todo_write` / `finish_task` /
   `run_command` 等的专属纪律写在各自 `ToolDef.description`（随请求 `tools` 字段原生下发）。
@@ -534,7 +534,7 @@ system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把*
   （`BASE_SYSTEM_RULES`，进 `base` 段，先于角色）。
   工作区级行为要求进 `AGENTS.md` / `.coder/rules/`（`DEFAULT_INSTRUCTIONS` 已于 2026-11-20 整段删除）。
   客观事实（路径 / 端口 / 库名 / 编码口径）以代码与实测为准，不写进提示词；
-  其中**规则与记忆这两套机制怎么用**住 `MECHANISM`（`prompt_builtin/mechanism.md`）。
+  其中**规则与记忆这两套机制怎么用**住 `MECHANISM`（`prompt/builtin/mechanism.md`）。
   跨工具**调用形状**的通用条款住在 `base/tools.md`，本项目的细则住
   `.coder/rules/工具调用纪律.md`。
 
@@ -644,9 +644,9 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 ```
 
 五个字段**一个都不能少**，其中 `checkpoint` 是历史重建**唯一读取**的那个：
-`agent::parse_summary_message` 只取 `content.checkpoint`，缺它就是 `None`（该行不进上下文），
-`summary` 只用于 UI 展示。字段集只在 `agent::compaction::checkpoint_envelope` 一处定义，
-`frontend/gates/compactContract.test.mjs` 会对齐文档与它。
+`engine::agent::parse_summary_message` 只取 `content.checkpoint`，缺它就是 `None`（该行不进上下文），
+`summary` 只用于 UI 展示。字段集只在 `engine::agent::compaction::checkpoint_envelope` 一处定义，
+当前无独立门禁（原 `compactContract.test.mjs` 已删），改字段时同步 `parse_summary_message`。
 
 历史重建（新开请求/刷新页面后再对话）时，`role="summary"` 的消息被解析回摘要 user 消息，置于最前、紧跟 system。
 
@@ -663,7 +663,7 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 > 注意：**流式响应不完整**（`LlmError::Incomplete`）**不走压缩**（见 §1.3）。
 > 它要么重发（无输出时）要么续写（有半截输出时），压缩既无助于传输层故障、还会改历史。
 
-**恢复动作按错误分类分三档**（`LlmError::recovery()`，`agent::try_recover` 的唯一判据）：
+**恢复动作按错误分类分三档**（`LlmError::recovery()`，`engine::agent::try_recover` 的唯一判据）：
 
 | 档 | 触发错误 | 动作 |
 | --- | --- | --- |
@@ -697,7 +697,7 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 > 会降级成**落库的硬裁剪**（把历史行标记 `superseded_by`，替换语义），于是「API key 填错」
 > 这种与上下文长度毫无关系的故障，会在报错之前永久改掉这个会话的活动上下文 ——
 > 重试拿到的还是同一个 401，代价付了、收益为零。护栏：
-> `agent::tests::非溢出错误只报错不动上下文`（把实现改回无条件压缩，该用例会红）。
+> `engine::agent::tests::非溢出错误只报错不动上下文`（把实现改回无条件压缩，该用例会红）。
 >
 > 流式中断后重试，中断前已实时转发给前端的 delta 会随重试重复出现，属可接受的降级表现。
 
@@ -714,7 +714,7 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 出现第二套压缩实现是这里最容易腐烂的方式：两条路径的信封字段会漂移，
 而漂移要到「重启后重建历史」时才暴露。
 
-**四条边界**（实现：`agent/manual_compaction.rs`，护栏：`agent::tests` 里 11 条 `手动压缩*/压不动*/空会话*/读库失败*/预览*/摘要不缩小*/摘要调用超时*/有任务在跑*/未配置模型*/会话不存在*`）：
+**四条边界**（实现：`engine/agent/manual_compaction.rs`，护栏：`engine::agent::tests` 里 11 条 `手动压缩*/压不动*/空会话*/读库失败*/预览*/摘要不缩小*/摘要调用超时*/有任务在跑*/未配置模型*/会话不存在*`）：
 
 | 边界 | 为什么 | 被改坏会怎样 |
 | --- | --- | --- |
@@ -742,9 +742,9 @@ LAN 上另一台设备提交的任务同样要挡住。
 
 504 单列的理由与「优化指令」按钮那条（§2.14 内的「优化指令」按钮）同一档：连接一直好好的，只是上游模型没在预算内回话，
 正确处置是重试或换一个更快的模型，而不是「改改输入再试」。分档的唯一实现是
-`routes/settings.rs::compact_error_status`（用例直接调它，避免守自己的副本），
-两侧超时口径（`COMPACT_DEADLINE_SECS` ↔ 前端 `COMPACT_TIMEOUT_MS = 150s`）由
-`frontend/gates/compactContract.test.mjs` 把守——**客户端必须更晚到期**，
+`api/routes/settings.rs::compact_error_status`（用例直接调它，避免守自己的副本），
+两侧超时口径（`COMPACT_DEADLINE_SECS` ↔ 前端 `COMPACT_TIMEOUT_MS = 150s`）当前无独立门禁
+（原 `compactContract.test.mjs` 已随旧树删除）；改常量时两处必须同改——**客户端必须更晚到期**，
 否则先到期的是浏览器，`fetch` 被 abort 后前端只能报「服务在期限内没有响应」，
 504 永远发不出去。
 
@@ -766,9 +766,8 @@ LAN 上另一台设备提交的任务同样要挡住。
 - **预览过期**：开新回合时 `compactResetForTurn` 作废一次性反馈与旧估算。
 - **超时**：`api.compactNow` 显式传 `COMPACT_TIMEOUT_MS = 150s`（后端 `COMPACT_DEADLINE_SECS = 120`
   + 30s 回程余量）；`api.compactPreview` **不传**——它只读库 + 估算，用 20s 默认值，
-  给它 150s 只会让一次真的卡住多等两分半才显形。两侧大小关系与「执行端点必须引用常量」
-  由 `frontend/gates/compactContract.test.mjs` 把守（判据实现与「优化指令」共用
-  `frontend/gates/timeoutContract.mjs`）。
+  给它 150s 只会让一次真的卡住多等两分半才显形。两侧大小关系当前无机械门禁
+  （`compactContract` / `timeoutContract` 均已随旧树删除），改常量时人工核对。
 
 脏响应（缺 `compacted` 字段 / 类型不对 / 数组 / 字符串）一律判**失败**而不是「没压成」：
 「没压成」是在断言后端告诉我们它没动历史，而我们根本不知道——不能替后端说一句它没说过的话。
@@ -954,7 +953,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 落库在 `messages.images`（base64 JSON 数组）。**一张全屏截图实测 2.82 MB PNG / 3.75 MB base64**
 （1600x900）。这一列因此必须有上界：
 
-- 每个会话只保留最近 **3** 张工具图片（`db::TOOL_IMAGE_KEEP_LAST`）。
+- 每个会话只保留最近 **3** 张工具图片（`platform::db::TOOL_IMAGE_KEEP_LAST`）。
 - 超出的旧图**只回收 base64**，正文保留并在末尾追加一句
   「（该图片已回收：会话内只保留最近 3 张工具图片。需要这张图请重新执行对应工具。）」——
   人和模型都看得懂图片为什么没了，而不是凭空少一条消息。
@@ -1006,7 +1005,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 主 agent **只有一条 system 装配路径**；身份可以选，内置模式池随版本发布（旧的成员子会话 / `team_*` 编排仍是删除状态；`request_teammate` 是**独立会话**的队友分发，不是旧成员子会话编排）：
 
-1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把**六个标签**装配而成：
+1. system 由 minijinja 模板（`prompt::builtin::SYSTEM_TEMPLATE`）把**六个标签**装配而成：
    `base` / `role` / `rules` / `memory` / `capabilities` / `env`。
    `base` 是内置基础规则 `BaseSystemRules`，先于角色下发，角色文件替换不到它。
    每个变量住哪、为什么这么分，见 `docs/DESIGN-system-instruction.md`。
@@ -1016,7 +1015,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    | --- | --- | --- |
    | 1 | 会话绑定的角色（`<数据目录>/Agents/<id>.md`，按会话锁定） | `角色 <id>` |
    | 2 | 全局默认角色（同一目录，`agent_role` 设置） | `角色 <id>` |
-   | 3 | 内置 Default（`prompt_builtin::DEFAULT_ROLE`，正文住 `prompt_builtin/Default.md`；id 与显示名都是 `coder` / `Coder`） | `内置 Coder` |
+   | 3 | 内置 Default（`prompt::builtin::DEFAULT_ROLE`，正文住 `prompt/builtin/Default.md`；id 与显示名都是 `coder` / `Coder`） | `内置 Coder` |
 
    **身份只有这一条来源链**：`.coder/system.md` 与 `.pi/system.md` 两个工作区身份文件
    已删除（操作者要求不再兼容其它编程工具的配置），写了也不生效。
@@ -1300,7 +1299,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 - `live/runEnd.ts`：收尾/提问两条信号 + 按 run（提问按 `runId:callId`）去重（有界 Set）。
   `state/live.ts::cueAsk` 在提问卡首次出现时同时触发。
 - `live/runWatch.ts`：从会话列表轮询补记**其他会话**的收尾（`endedRuns`）与新挂起提问
-  （`newPendingAsks`）+ hook；数据源是 `active_run.pending_ask`（后端 `routes/sessions.rs`
+数据源是 `active_run.pending_ask`（后端 `api/routes/sessions.rs`
   从 `AskRegistry::pending_run_ids()` 补齐）。
 - `state/query.ts::useSessions`：`refetchIntervalInBackground: true`（后台轮询是上面那条的来源）。
 - `live/finalize.ts`：终态分支里调用（ADR-03 唯一收尾入口；会话标题取自 sessions 缓存）。
@@ -1409,14 +1408,11 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
 - 发送后图片在**对话流的气泡里**以缩略图显示（点开看原图）；纯图片的消息气泡里只有图，
   不再是一片空白。图片不进正文，所以气泡渲染必须读 `messages.images` 那一列
   （实现：`features/chat/Message.tsx` 的 `imagesOf`；重构后无独立单测）。
-- **用户说的话一律是四边方框**（2026-11 操作者要求「用方框框住」，并明确「不是输入框，
-  而是消息显示」「包括任务执行中插入」）：普通提问用 `--user-bar` 灰框，运行中插入用
-  `--accent` 蓝框，两者形态相同、只换语义色与角标。模型正文仍只是左侧一条 2px 语义条——
-  「谁在说话」靠**形状**区分，不只靠颜色。图片、正文、插入角标都在方框**内部**
-  （实现：`styles/chat.css` 的 `.msg--user` / `.msg--inserted`；结构判据在
-  `frontend/gates/layout.test.mjs` 的 ⑧ / ⑧′；原 `Thread.boxed.test.tsx` 已随旧树删除）。
-  框边色有硬下限：`--user-bar` 对 `--bg` 与 `--panel-2` 都必须 ≥3:1（WCAG 1.4.11），
-  判据在 `frontend/gates/contrast.test.mjs` 的 ⑥——旧值只有 1.15~1.38:1，等于没画框。
+- **用户消息是右侧气泡**：普通提问 `.msg--user`（`--bubble` 底 + 20px 圆角，右下 6px）；
+  运行中插入 `.msg--inserted` 同形状，另加 1px `--accent` 45% 描边与顶部「运行中插入」角标。
+  图片、正文、角标都在气泡**内部**；模型正文仍只是左侧一条 2px 语义条——「谁在说话」靠
+  **形状与左右**区分（实现：`styles/chat.css`；结构判据 `frontend/gates/layout.test.mjs` ⑧，
+  气泡底色与页底可分辨由 `frontend/gates/contrast.test.mjs` ③ 守）。
 - 为避免上游把「只有一个 image_url 块」的请求当成空消息，纯图片消息的**请求体**会多一句
   宿主说明（`llm::http::IMAGE_ONLY_HINT`，只发给模型、**不落库**）：正文与历史里仍然是
   用户什么都没写的原样。
@@ -1475,7 +1471,7 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
     合计最多 4 张（`polish::MAX_CONTEXT_IMAGES`）。**仅当该模型支持视觉时才发**——`image_url`
     对不支持视觉的上游是 400，而改写是一次点击动作。纯图无文字也能点「优化」。
   - 下面这些硬约束仍适用：上下文由服务端拼（前端只发草稿与图）；`globs` 档按**本会话**读写过的
-    文件命中（与真实运行同一实现 `crate::touched`）；最近对话只查需要的行、不读整个会话的工具结果。
+    文件命中（与真实运行同一实现 `crate::prompt::touched`）；最近对话只查需要的行、不读整个会话的工具结果。
 - **`has_context` 只统计实质内容**（规则 / 记忆 / 会话上下文），不含「工作区路径」那一行，
   也不含「用户原始指令」那一段（后者就是你自己这句话）。前两者都没有时它才是 `false`，
   界面会提示「改写只基于你这句话本身」。回执里另有 `scene`（`new` / `in_session`）落到日志，
@@ -1567,7 +1563,7 @@ curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
 | --- | --- |
 | 候选来源 | `GET /api/files?session_id=`，递归扫会话工作目录（相对路径、`/` 分隔、忽略大小写子串匹配） |
 | 返回形状 | **裸字符串数组**（不是 `{files:[…]}`；按对象解析会让候选恒空且补全层永不出现） |
-| 扫描深度 | 8 层（`routes/files.rs::FILE_WALK_DEPTH`） |
+| 扫描深度 | 8 层（`api/routes/files.rs::FILE_WALK_DEPTH`） |
 | **条数上限** | **200**（`FILE_LIST_LIMIT`，先排序再截） |
 
 两条边界值得知道（都是故意的，但会在真实仓库里露出来）：
@@ -1806,9 +1802,9 @@ github-pat|我的个人github token|ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | 位置 | 做什么 | 覆盖 |
 | --- | --- | --- |
 | `tools::BuiltinTools::execute` | 入参还原、结果遮蔽（含落盘副本） | 全部内置工具（读 / 写 / 检索 / 命令 / 后台任务输出） |
-| `agent::tool_round` | 结果再遮蔽一次 | MCP / 插件 / 队友等**不经过** execute 的工具 |
+| `engine::agent::tool_round` | 结果再遮蔽一次 | MCP / 插件 / 队友等**不经过** execute 的工具 |
 | `llm::http::build_request_with` | 整份消息再遮蔽一次 | 发往上游的最后一道闸 |
-| `db::insert_message_on` / `insert_tool_row_after` | 落库前把各文本字段换成标识 | 消息表（含用户正文、工具参数 / 结果、思考） |
+| `platform::db::insert_message_on` / `insert_tool_row_after` | 落库前把各文本字段换成标识 | 消息表（含用户正文、工具参数 / 结果、思考） |
 
 实现与判据只住 `crates/app/src/security/tokens/`；反向对照（删掉其中任一处替换，对应回归用例立刻变红）
 写在该模块的用例注释里。
@@ -1965,8 +1961,8 @@ curl "http://127.0.0.1:7610/api/hooks?cwd=D:/your/workspace"
 | `<工作区>/.coder/rules/` | 递归收集（深度上限 `MAX_RULE_DEPTH` = 4）全部 `*.md`，按相对路径排序；非 `.md` 扩展名与 `.` 开头的隐藏项忽略 |
 
 **层叠（同名时更具体的一层胜出，不会两份并存）**：内置 < 全局 < 工作区。<br>
-实现分两处：收集期由 `rules::read_rule_dir` 用工作区那份**替换**同名全局那条（位置留在原处）；
-渲染期由 `rules::render_for_prompt` 丢掉与任一自定义规则同名的内置规则。
+实现分两处：收集期由 `prompt::rules::read_rule_dir` 用工作区那份**替换**同名全局那条（位置留在原处）；
+渲染期由 `prompt::rules::render_for_prompt` 丢掉与任一自定义规则同名的内置规则。
 两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
 
 `AGENTS.md` 与其它规则的三点不同：**恒全量**（不解析 frontmatter、不参与四档机制）、
@@ -1980,7 +1976,7 @@ curl "http://127.0.0.1:7610/api/hooks?cwd=D:/your/workspace"
 | `MAX_RULE_DEPTH` | 4 | 规则目录递归深度上限 |
 | `MAX_RULE_DESC_CHARS` | 120 | 规则介绍（`description` / 正文首行）字符上限 |
 | `PREVIEW_CHARS` | 200 | `GET /api/rules` 每条规则的预览字符数 |
-| `db::MAX_TOUCHED_ARGS` | 50 | `globs` 判定回溯的工具消息条数上限 |
+| `platform::db::MAX_TOUCHED_ARGS` | 50 | `globs` 判定回溯的工具消息条数上限 |
 
 **条数与正文长度都不设上限**：作者放多少份、每份写多少，就注入多少，两者只影响 token 账单。
 旧实现有两道截断——条数闸（`MAX_RULE_COUNT` = 50，超了 `break` 掉整层剩余文件）与
@@ -2010,8 +2006,8 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 
 ### 5.4 规则生效方式（Cursor 四档）与目录清单
 
-规则按层叠顺序（全局 < 工作区），全部经 `rules::render_for_prompt` 进 system 模板的 `rules` 变量。
-生效方式**完全沿用 Cursor 的三字段交互表**（判定唯一实现在 `rules::Rule::apply`）：
+规则按层叠顺序（全局 < 工作区），全部经 `prompt::rules::render_for_prompt` 进 system 模板的 `rules` 变量。
+生效方式**完全沿用 Cursor 的三字段交互表**（判定唯一实现在 `prompt::rules::Rule::apply`）：
 
 | `alwaysApply` | `description` | `globs` | 档位 | `apply` 值 | 行为 |
 | --- | --- | --- | --- | --- | --- |
@@ -2022,18 +2018,18 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 
 **`globs` 在无 IDE 的宿主上按什么匹配**：本仓没有编辑器「打开的文件」这维，
 因此用 **工具访问作为代理**——`rules` 的命中输入是**本会话内工具读写过的文件**
-（`db::tool_touched_paths`：`read_file` / `write_file` / `edit_file` 的 `path`，`edit_file` 的
+（`platform::db::tool_touched_paths`：`read_file` / `write_file` / `edit_file` 的 `path`，`edit_file` 的
 `files[].path` 也收），归一为相对工作区、正斜杠后逐个与模式比（`glob::matches`）。
 这就是「模型看过那个文件，规则就到它眼前」——与 Cursor 的编辑器上下文同语义。
 
-- **轮间生效**：命中集合在工具轮之间会变（上一轮刚读了某个文件），因此 `agent::run_exec`
-  每个轮边界比一次 `rules::body_rule_names`；变了才重渲染 system（稳态下 system 一个字节不动，
+- **轮间生效**：命中集合在工具轮之间会变（上一轮刚读了某个文件），因此 `engine::agent::run_exec`
+  每个轮边界比一次 `prompt::rules::body_rule_names`；变了才重渲染 system（稳态下 system 一个字节不动，
   不击穿上游前缀缓存）。
-- **回看窗口**：只回看最近 `db::MAX_TOUCHED_ARGS`（50）条工具消息——早已退出上下文窗口的
+- **回看窗口**：只回看最近 `platform::db::MAX_TOUCHED_ARGS`（50）条工具消息——早已退出上下文窗口的
   文件不再算「在上下文里」。
 - **预览端点**：带 `session_id` 时用该会话的真实历史；只给 `cwd` 时无历史可查，
   表现为 Glob 档只列介绍行（与一轮刚开头的真实行为一致）。
-- **`globs` 语义**（`tools/glob.rs`，逐条测试钉住）：`*` 不跨 `/`；`**` 跨任意层且能吞零层
+- **`globs` 语义**（`platform/glob.rs`，逐条测试钉住）：`*` 不跨 `/`；`**` 跨任意层且能吞零层
   （`src/**/*.rs` 命中 `src/main.rs`）；`?` 单字符；逗号分隔多个模式；空模式恒不命中。
 
 规则 frontmatter 字段：`name`（缺省取文件名去扩展名）、`description`（缺省取正文首行，上限
@@ -2052,7 +2048,7 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 工作区根**一层**条目名（目录带尾随 `/`），只给名称不给大小/时间，上限 `MAX_ROOT_ITEMS` = 200 条；
 目录不存在/不可读 → 清单为空 → 不注入（该场景另有「工作区目录不存在」段说明）。
 
-**记忆索引住在 system（§5.6），不在首轮上下文**：`rules::render_memory` 的产物进 system 模板的
+**记忆索引住在 system（§5.6），不在首轮上下文**：`prompt::rules::render_memory` 的产物进 system 模板的
 `memory` 变量（与 `rules` 并列，位置由模板定）。原首轮上下文的「工作区记忆」段**仍不得加回**——两者载体不同，
 别混（见 `.coder/rules/系统指令构建.md`）。
 
@@ -2123,7 +2119,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 **注入什么**：只注入**介绍行**（文件名 + 体积 + 描述 + 正文开头一段），正文一律按需 `read_file`
 （与规则里无 `globs` 且非 `alwaysApply` 的那两档同一思想）。因此记忆条数增长不会线性吃掉上下文预算，
-而模型仍知道「库里有什么、该读哪一个」。**装配单点**是 `rules::render_memory`。
+而模型仍知道「库里有什么、该读哪一个」。**装配单点**是 `prompt::rules::render_memory`。
 
 **行形态与规则清单同构**：一句导语 + 一行一份 `- 文件名（体积）：什么时候读`。
 记忆与规则在 system 里并排出现，读法必须一致——尤其**行首必须是文件名**，它是 `read_file` 的入参，
@@ -2145,8 +2141,8 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 **frontmatter 只有这三个键有天接收方**（`memory.rs::read_item` 是唯一解析点）：
 `name` / `description` / `summary`。**其余键一律被静默忽略**——想加字段必须先改解析器，
-否则写进去等于进黑洞。这条事实同时写进了 `prompt_builtin/mechanism.md`（机制说明，每轮进 `<rules>`），
-并由 `prompt_builtin::tests::记忆元数据事实与解析器一致` 双向核对（事实里点名的键必须真被读、
+否则写进去等于进黑洞。这条事实同时写进了 `prompt/builtin/mechanism.md`（机制说明，每轮进 `<rules>`），
+并由 `prompt::builtin::tests::记忆元数据事实与解析器一致` 双向核对（事实里点名的键必须真被读、
 解析器真读的键必须在事实里点名）。
 
 **上限**（`crates/app/src/prompt/memory.rs`）：**条数无上限**（`MAX_MEMORY_ITEMS` 已于 2026-12 删除）；
@@ -2201,10 +2197,10 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 以上即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
 `use_command` / `mcp_reconnect` / `todo_write` / `finish_task` 是**条件性内置工具**，
-由 `tool_assembly::append_conditional_defs` 与其余工具走同一条装配流水线；
+由 `tools::assembly::append_conditional_defs` 与其余工具走同一条装配流水线；
 其中 `todo_write` / `finish_task` 是**协议工具**。目标工具同样条件性追加，
-判据是 `goal::enabled`（`tool_assembly::append_goal_defs`）；子代理工具也一样，
-判据是「**本会话不是子代理会话**」（`subagent::can_dispatch`，`append_subagent_defs`）——
+判据是 `engine::goal::enabled`（`tools::assembly::append_goal_defs`）；子代理工具也一样，
+判据是「**本会话不是子代理会话**」（`engine::subagent::can_dispatch`，`append_subagent_defs`）——
 队友不得再带队，所以它自己看不到这六个工具。
 
 ### 6.2 查询 API
@@ -2273,12 +2269,12 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 - **同一段话不得交付两次**：模型先把完整答案写成正文、被收尾追问后又把同一段答案写进 `blocks`，
   界面上就是「一遍完整正文 + 一张内容相同的结论卡」（操作者 2026-11 报的「输出重复」）。
   两处模型侧指令同口径挡住它：`finish.rs` 的写作规则要求交付走 `blocks`、正文只写过程与下一步；
-  收尾追问 `agent/round_support.rs::FINISH_NUDGE_HINT` 明说那段正文已经交付、不要在 `blocks` 里重复它
+  收尾追问 `engine/agent/round_support.rs::FINISH_NUDGE_HINT` 明说那段正文已经交付、不要在 `blocks` 里重复它
   （旧文案写「调用 finish_task 交付结论」，等于要求它重新产出）。
   两句都是**软约束**（模型可以不听），机械判据只到「两处都写着」：
   `crates/app/src/tools/desc_tests.rs` 的「交付不得在正文与结论块里各写一遍」。
 - **进度汇报不是交付**：模型写到「已完成 A，还剩 B，要不要继续？」就停时，收尾追问只拉回一次
-  （`agent/round_support.rs::FINISH_NUDGE_HINT`），拉不回来那段正文就是最终结果——所以「一次做完」
+  （`engine/agent/round_support.rs::FINISH_NUDGE_HINT`），拉不回来那段正文就是最终结果——所以「一次做完」
   必须落在模型侧：内置身份正文（`Default.md` 的「No Mid-Process Requests for Approval」与自查闸）
   与追问文案点名同一批句式，并把「允许停下来问人」收窄到不可逆删除 / 凭据 / 对外发布三件事；
   `Default.md` 的「三个状态的门槛不一样」同时把 `partial` 限死为「被外部挡住」，「还剩几步」不算。
@@ -2286,7 +2282,7 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
   （反向对照：删掉任一侧的标记即红）。
 - 成功的 `finish_task` 不再渲染工具行（结论就是那张卡）；**失败/未收尾**的调用照常渲染成
   普通工具行，让用户看见它没成功。判据是结果里的 `ok:true` **且** `finished:true`，
-  与后端 `agent::last_finish_result` 同口径。
+  与后端 `engine::agent::last_finish_result` 同口径。
 
 #### 6.4.1 块列表（v4，2026-11）
 
@@ -2388,8 +2384,8 @@ HTML 结论卡渲染器（旧树，已删除——现行结论卡是结构化 JS
 
 #### 6.4.3 前后端清单必须一致（静默失效点）
 
-`finish::BLOCK_TYPES`（模型能写哪些 `t`）与 `FinishCard.tsx::BLOCK_RENDERERS`
-（哪些 `t` 有渲染器）由 `frontend/gates/finishBlockContract.test.mjs` 逐字比对。
+`finish::BLOCK_TYPES`（模型能写哪些 `t`）与 `ToolCard.tsx` 的块渲染器当前无机械门禁
+（原 `finishBlockContract.test.mjs` 已随旧树删除）；改 `BLOCK_TYPES` 时必须同步前端渲染器。
 漂移的症状是**静默的**：后端多一种 → 界面上出现「未识别的块」；前端多一种 →
 那个渲染器永远用不上。同一门禁还核对工具 description 里列全了所有块类型
 （模型只读 description，漏一种就永远收不到那一种）。
@@ -2574,7 +2570,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 3. 若改的是约束（CHECK / 主键 / 列类型），必须用 `rebuild_table` 走「建新表 → 搬交集列 →
    删旧表 → 改名」——SQLite 不支持用 `ALTER TABLE` 改约束。
 
-当前无独立 `schemaVersion` 前端门禁（已随旧树删除）；三条约束由 `db::测试` 与人工审守住：
+当前无独立 `schemaVersion` 前端门禁（已随旧树删除）；三条约束由 `platform::db::测试` 与人工审守住：
 改了 DDL 必须升版本；升了版本必须有对应步骤；迁移层必须被 `Db::open` 真正调用。
 
 **当前版本 v2（2026-12-09）**：v1 = 重设前最后一版的形状（13 张表；`runs.status` 已有
@@ -2641,7 +2637,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 超出的技能仍列在「可用技能」清单里，模型照常能 `use_skill` 取。
 
 **判重按「整条调用对是否还在会话里」**：声明与结果两条都在 → 跳过（不重复塞正文）；
-被压缩或硬裁剪吞掉后，下次碰到同类文件会再补一次。判据在 `agent::skill_inject::already_loaded`
+被压缩或硬裁剪吞掉后，下次碰到同类文件会再补一次。判据在 `engine::agent::skill_inject::already_loaded`
 ——只看「调用声明还在」是不够的：压缩会成对吞消息，那会造成「模型手里没正文、宿主却认定已加载」。
 
 ```markdown
@@ -2659,7 +2655,7 @@ globs: **/*.ahk,**/*.ahk2
 `globs` 只由技能自己声明，宿主里没有「某扩展名 → 某技能」的硬编码表。
 
 它跟着「上下文里的文件」走：那份文件的取法是本会话**最近 50 条**工具消息
-（`db::MAX_TOUCHED_ARGS`），所以更早的访问掉出窗口后，技能也不会再被补——
+（`platform::db::MAX_TOUCHED_ARGS`），所以更早的访问掉出窗口后，技能也不会再被补——
 不想一直背着几千 token 的话，这正是它不该被无限期保留的理由。
 
 示例：
@@ -2773,7 +2769,7 @@ pwsh ./build.ps1 -Local -SkipFrontend   # 本机编译且前端源码未改动�
 | 改动 | 会跑的步骤 |
 | --- | --- |
 | `crates/**`、`Cargo.toml`、`Cargo.lock` | rustfmt / clippy / Rust 测试（app lib + mdtable）/ cargo audit / 供应链分流判据 |
-| `frontend/**` | tsc / 前端契约 + 单测 / vite 构建 |
+| `frontend/**`、`crates/app/src/**`（前端门禁读后端 DTO/路由表） | tsc / 前端契约 + 单测 / vite 构建 |
 | `docs/**`、`.coder/**`、`AGENTS.md` | **无机械步骤**（旧前端门禁已删；文档同步靠人工审） |
 | `frontend/package*.json` | 上述前端步骤 + `npm run test:audit` |
 | `tools/**` | 供应链分流判据 |
