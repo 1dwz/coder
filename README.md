@@ -108,7 +108,7 @@ frontend/                      React 19 + TypeScript 前端（vite）——**唯
   src/state/                   hooks（轮询 / SSE 订阅与重拉）
   src/text/                    纯函数：fmt（格式化 / diff）/ md（Markdown 净化渲染）
   src/components/              kit.tsx（纯控件，只看 props）
-  src/features/                chat（Chat / Message / ToolCard / Composer / rows）/ sidebar /
+  src/features/                chat（Chat / AskCard / Message / ToolCard / Composer / rows）/ sidebar /
                                panels（Aside）/ settings（Settings + sections/ + schedule-draft）
   src/styles/                  tokens.css（颜色唯一来源）+ base / shell / chat / tools / composer /
                                panels / settings 七片
