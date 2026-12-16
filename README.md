@@ -14,7 +14,7 @@ Windows 上的自托管 AI 编程服务器：Rust（axum + SQLite）后端 + Rea
 ## 快速开始
 
 ```powershell
-pwsh ./check.ps1        # 静态门禁（10 步，见下）：fmt / clippy / Rust 测试 / tsc / 前端契约 / e2e / 构建 / audit
+pwsh ./check.ps1        # 静态门禁（10 步，见下）：fmt / clippy / Rust 测试 / tsc / 前端契约 / 构建 / audit / 供应链
 pwsh ./build.ps1        # 云端编译（GitHub Actions）+ 下载 + 部署到 dist\coder（本机不跑 cargo）
 cd dist\coder; .\coder.exe
 ```
