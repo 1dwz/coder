@@ -601,6 +601,9 @@ fn 日志落盘降级时读数如实报出且状态不变() {
         .enable_all()
         .build()
         .expect("建测试运行时");
+    // `snapshot` 还会读进程级完整性覆盖；兄弟用例会临时把它设成 false，
+    // 与 `sink_test_lock` 一起持住才能让两条读数都稳定。
+    let _ig = rt.block_on(INTEGRITY_TEST_LOCK.lock());
     let snap = rt.block_on(snapshot(&state));
 
     let lg = &snap["logging"];
