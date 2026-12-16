@@ -1,4 +1,4 @@
-//! 内置工具集：文件操作（fs）+ 命令执行（shell）+ 检索，直接编译进主程序。
+//! 内置工具集与装配：文件 / 编辑 / 检索 / 命令 / 任务 / AHK 语言服务，直接编译进主程序。
 //!
 //! - [`BuiltinTools`]：持有 Shell 探测结果与后台任务管理器，注册进 AppState；
 //! - `all_defs()`：全部工具定义（LLM 请求体 tools + 系统提示词工具清单共用）；
@@ -21,15 +21,15 @@ pub mod shell;
 pub mod spill;
 pub mod tasks;
 
-/// 工具集合装配（条件性追加 / 下发闸门）。
+/// 工具集合装配（条件性追加 / 下发闸门）：编排层职责，认识每个工具定义所在的模块。
 pub(crate) mod assembly;
-/// 跨 run 的工具 schema 缓存。
+/// 跨 run 的工具 schema 缓存与两道进缓存前的闸门。
 pub(crate) mod catalog;
-/// 工具能力门禁（工作区只读回退）。
+/// 工具能力门禁（工作区只读回退）：装配期与执行期共用的**唯一**判据。
 pub(crate) mod pipeline;
-/// 协议工具名单（动态注册不得顶掉它们）。
+/// 协议工具名单（`finish_task` / `todo_write`）：动态注册不得顶掉它们。
 pub(crate) mod protocol;
-/// 工具参数 schema DSL。
+/// 工具参数 schema DSL：纯 JSON 构造，供工具定义与插件注册共用。
 pub(crate) mod schema;
 
 use std::path::{Path, PathBuf};

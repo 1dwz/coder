@@ -13,9 +13,9 @@
 //! - [`api`] HTTP 面（路由 / 响应出口 / 健康读数）
 //! - [`contracts`] 跨层契约（工具定义、run 事件）
 //! - [`engine`] 任务执行（run / agent / 上下文 / 目标 / 定时 / 子代理 / 交付读数）
-//! - [`prompt`] 模型看到的提示词与工作区注入源（规则 / 记忆 / 技能 / 角色）
+//! - [`prompt`] 模型看到的提示词与工作区注入源（身份 / 规则 / 记忆 / 技能 / 命令）
 //! - [`model`] 模型调用（llm / thinking / title / polish）
-//! - [`config`] 配置（settings / session_models）
+//! - [`config`] 配置（settings / session_models / session_roles）
 //! - [`integrations`] 外部能力（MCP / 插件 / hooks）
 //! - [`workspace`] 工作区元数据（目录 / 置顶 / git）
 //! - [`platform`] 基础设施（db / 日志 / 路径 / 文本 / 共享状态）

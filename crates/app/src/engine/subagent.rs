@@ -272,7 +272,7 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
     } else {
         Some(role.as_str())
     };
-    if let Err(e) = crate::prompt::session_roles::set(&state.db, &child.id, bind) {
+    if let Err(e) = crate::config::session_roles::set(&state.db, &child.id, bind) {
         tracing::error!(child = %child.id, role = %role, "队友角色绑定失败: {e:#}");
         return json!({
             "ok": false,
@@ -344,7 +344,7 @@ pub fn assign(state: &SharedState, parent_session: &str, depth: u8, args: &Value
     // 「它正在跑」这一个前提。写反了就是「队友在跑时既不能插话也不能派活」——功能存在
     // 但永远用不上，而且两边都不报错。
     if bool_arg(args, "insert") {
-        let role = crate::prompt::session_roles::effective(&state.db, &child.id);
+        let role = crate::config::session_roles::effective(&state.db, &child.id);
         return insert_to_running(state, &child, &role, task);
     }
     if let Ok(true) = state.db.session_has_active_run(&child.id) {
@@ -352,7 +352,7 @@ pub fn assign(state: &SharedState, parent_session: &str, depth: u8, args: &Value
         // 处置（前者还没开始、后者别打断），而顶层有 run_id、`teammate.run_id` 却是 null
         // 会让前端与模型各读一半（`服务器权威.md`：同一事实只能有一个作者）。
         let (run_id, status) = latest_run_of(state, &child);
-        let role = crate::prompt::session_roles::effective(&state.db, &child.id);
+        let role = crate::config::session_roles::effective(&state.db, &child.id);
         return json!({
             "ok": false,
             "busy": true,
@@ -370,7 +370,7 @@ pub fn assign(state: &SharedState, parent_session: &str, depth: u8, args: &Value
     if let Some(err) = active_cap(state, parent_session) {
         return err;
     }
-    let role = crate::prompt::session_roles::effective(&state.db, &child.id);
+    let role = crate::config::session_roles::effective(&state.db, &child.id);
     match start_task(state, &child.id, task) {
         Ok(run) => json!({
             "ok": true,
@@ -962,7 +962,7 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         }
         Err(e) => return json!({ "ok": false, "error": format!("读取队友失败: {e}") }),
     };
-    let role = crate::prompt::session_roles::effective(&state.db, &child.id);
+    let role = crate::config::session_roles::effective(&state.db, &child.id);
     let active = state.db.session_has_active_run(&child.id).unwrap_or(false);
     if active && !force {
         let run_id = match state.db.latest_run(&child.id) {
@@ -1050,7 +1050,7 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
     if let Err(e) = crate::config::session_models::remove(&state.db, &child.id) {
         tracing::warn!(child = %child.id, "队友已删除，但会话级模型残留剔除失败: {e:#}");
     }
-    if let Err(e) = crate::prompt::session_roles::remove(&state.db, &child.id) {
+    if let Err(e) = crate::config::session_roles::remove(&state.db, &child.id) {
         tracing::warn!(child = %child.id, "队友已删除，但会话级角色残留剔除失败: {e:#}");
     }
     tracing::info!(parent = %parent_session, child = %child.id, name = %child.title, "已删除队友");

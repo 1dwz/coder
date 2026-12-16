@@ -179,7 +179,7 @@ pub(crate) async fn capabilities_text(
     // 会下发。只问 `pipeline` 会让「只读 / 无工作区工具」的模式在上下文里看到
     // `use_skill` / `mcp_reconnect` 的指引，而 tools 里根本没有它们。
     let policy = session
-        .and_then(|sid| crate::prompt::session_roles::effective_role(&state.db, Some(sid)))
+        .and_then(|sid| crate::config::session_roles::effective_role(&state.db, Some(sid)))
         .map(|r| crate::prompt::roles::ToolPolicy::for_role(&r))
         .unwrap_or_else(crate::prompt::roles::ToolPolicy::unrestricted);
     let mut sections: Vec<crate::prompt::system::Section> = Vec::new();

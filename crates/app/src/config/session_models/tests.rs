@@ -161,7 +161,7 @@ fn 单值读路径不得把读库失败塌成没设过() {
     );
 
     // ② 会话级角色：同一条判据（同族形态不得只修一处）。
-    let roles = include_str!("../../prompt/session_roles.rs");
+    let roles = include_str!("../session_roles.rs");
     let bound_code = window(roles, "fn bound(db: &Db", 8);
     assert!(
         bound_code.contains("map_get_or("),

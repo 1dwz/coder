@@ -78,7 +78,7 @@ pub fn remove(db: &Db, session_id: &str) -> anyhow::Result<()> {
 
 /// **兜底回收**：剔掉指向已删会话的模型选择，返回剔掉的条数。
 ///
-/// 与 [`crate::prompt::session_roles::prune_orphans`] 同一理由与同一形态：删除责任在调用方，
+/// 与 [`crate::config::session_roles::prune_orphans`] 同一理由与同一形态：删除责任在调用方，
 /// 而删除路径不止一条，漏一处就是一批永不回收的条目（实测在 `session_presets`
 /// 那一张上真的漏了）。
 ///

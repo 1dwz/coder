@@ -48,7 +48,7 @@ pub fn list(state: &SharedState, parent_session: &str) -> anyhow::Result<Value> 
         rows.push(json!({
             "session_id": s.id,
             "name": s.title,
-            "role": crate::prompt::session_roles::effective(&state.db, &s.id),
+            "role": crate::config::session_roles::effective(&state.db, &s.id),
             "created_at": s.created_at,
             "updated_at": s.updated_at,
             "run_id": brief.as_ref().map(|b| b.id.clone()),

@@ -474,7 +474,7 @@ pub(crate) async fn build_tool_defs(
     // 角色能力组：只有**有会话上下文**时才裁剪。`session = None` 的调用点回答的是
     // 「本机有哪些能力」（工具清单 / mock 回复），不该被全局默认角色的契约限死。
     if let Some(sid) = session {
-        let policy = crate::prompt::session_roles::effective_role(&state.db, Some(sid))
+        let policy = crate::config::session_roles::effective_role(&state.db, Some(sid))
             .map(|r| crate::prompt::roles::ToolPolicy::for_role(&r))
             .unwrap_or_else(crate::prompt::roles::ToolPolicy::unrestricted);
         crate::tools::assembly::apply_role_policy(&mut defs, &policy);

@@ -23,7 +23,7 @@ pub(in crate::api::routes) async fn create_session(
         Ok(s) => {
             // 会话一建出来身份就钉住当前的默认角色：之后改全局默认不影响它，
             // 与「发出第一条消息后锁定」同一口径（见 `session_roles`）。
-            if let Err(e) = crate::prompt::session_roles::bind_new_session(&state.db, &s.id) {
+            if let Err(e) = crate::config::session_roles::bind_new_session(&state.db, &s.id) {
                 tracing::warn!(session = %s.id, "钉住会话角色失败（将跟随全局默认）: {e:#}");
             }
             Json(session_dto(&s, true, None)).into_response()
@@ -410,7 +410,7 @@ pub(in crate::api::routes) async fn delete_session(
             if let Err(e) = crate::config::session_models::remove(&state.db, &id) {
                 tracing::warn!(session = %id, "会话已删除，但会话级模型残留剔除失败: {e:#}");
             }
-            if let Err(e) = crate::prompt::session_roles::remove(&state.db, &id) {
+            if let Err(e) = crate::config::session_roles::remove(&state.db, &id) {
                 tracing::warn!(session = %id, "会话已删除，但会话级角色残留剔除失败: {e:#}");
             }
             StatusCode::NO_CONTENT.into_response()

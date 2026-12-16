@@ -122,7 +122,7 @@ pub(super) async fn execute_tool_round(
     // 角色能力组：与下发侧 `build_tool_defs` 同一份判据（`roles::ToolPolicy`）。
     // 下发侧剔除解决「模型看不见」，这里再拒一次解决「模型凭历史记忆幻觉出同名调用」——
     // 只做前者会留下一条绕过角色契约的旁路。
-    let role_policy = crate::prompt::session_roles::effective_role(&state.db, Some(session_id))
+    let role_policy = crate::config::session_roles::effective_role(&state.db, Some(session_id))
         .map(|r| crate::prompt::roles::ToolPolicy::for_role(&r))
         .unwrap_or_else(crate::prompt::roles::ToolPolicy::unrestricted);
     let verdict = |tool_name: &str, args: &serde_json::Value| -> Option<String> {

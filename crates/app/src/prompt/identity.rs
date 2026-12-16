@@ -5,7 +5,7 @@
 //!
 //! # 优先级
 //!
-//! 1. 会话绑定角色 → 全局默认角色（见 [`crate::prompt::session_roles`]）
+//! 1. 会话绑定角色 → 全局默认角色（见 [`crate::config::session_roles`]）
 //! 2. 内置 Default（id 是 `coder`）
 //!
 //! 项目级追加段仍旧保留，见 [`APPEND_FILE`]。
@@ -73,7 +73,7 @@ fn resolve_role(db: &crate::platform::db::Db, session: Option<&str>) -> (String,
 /// 时一致；写入绑定前由路由层拒绝不存在的会话。
 fn role_id_for(db: &crate::platform::db::Db, session: Option<&str>) -> String {
     match session.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => crate::prompt::session_roles::effective(db, id),
+        Some(id) => crate::config::session_roles::effective(db, id),
         None => crate::prompt::roles::selected_id(db),
     }
 }

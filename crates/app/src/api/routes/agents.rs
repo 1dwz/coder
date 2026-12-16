@@ -78,13 +78,13 @@ pub(in crate::api::routes) async fn list_agents(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match crate::prompt::session_roles::is_locked(&state.db, sid) {
+        match crate::config::session_roles::is_locked(&state.db, sid) {
             Ok(locked) => {
                 if let Some(map) = body.as_object_mut() {
                     map.insert("locked".into(), serde_json::json!(locked));
                     map.insert(
                         "session_selected".into(),
-                        serde_json::json!(crate::prompt::session_roles::effective(&state.db, sid)),
+                        serde_json::json!(crate::config::session_roles::effective(&state.db, sid)),
                     );
                 }
             }
@@ -117,10 +117,10 @@ pub(in crate::api::routes) async fn select_agent(
             Ok(None) => return super::respond::session_not_found(),
             Err(e) => return super::respond::server_err(e),
         }
-        match crate::prompt::session_roles::is_locked(&state.db, sid) {
+        match crate::config::session_roles::is_locked(&state.db, sid) {
             Ok(false) => {}
             Ok(true) => {
-                let bound = crate::prompt::session_roles::effective(&state.db, sid);
+                let bound = crate::config::session_roles::effective(&state.db, sid);
                 return super::respond::error_response(
                     axum::http::StatusCode::CONFLICT,
                     format!("本会话已开始（角色：{bound}），不能切换角色；换角色请新建会话"),
@@ -135,7 +135,7 @@ pub(in crate::api::routes) async fn select_agent(
     };
     match sid {
         Some(sid) => {
-            if let Err(e) = crate::prompt::session_roles::set(&state.db, sid, Some(&selected)) {
+            if let Err(e) = crate::config::session_roles::set(&state.db, sid, Some(&selected)) {
                 return super::respond::server_err(e);
             }
         }

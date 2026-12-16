@@ -103,7 +103,7 @@ async fn 派发可指定角色且真的钉在子会话上() {
         .as_str()
         .expect("缺 session_id");
     assert_eq!(
-        crate::prompt::session_roles::effective(&state.db, child),
+        crate::config::session_roles::effective(&state.db, child),
         "reviewer",
         "`effective` 是「子代理实际用谁」的唯一判据"
     );
@@ -211,7 +211,7 @@ async fn 派发不指定角色就是内置默认() {
         .as_str()
         .expect("缺 session_id");
     assert_eq!(
-        crate::prompt::session_roles::effective(&state.db, child),
+        crate::config::session_roles::effective(&state.db, child),
         crate::prompt::roles::DEFAULT_ID,
         "缺省角色必须是内置默认，且不能被全局默认带走"
     );
@@ -289,7 +289,7 @@ async fn 续接在同一子会话里承接历史() {
         "续接必须承接第一轮结论: {text:?}"
     );
     assert_eq!(
-        crate::prompt::session_roles::effective(&state.db, child),
+        crate::config::session_roles::effective(&state.db, child),
         "coder",
         "续接不能改变角色绑定"
     );

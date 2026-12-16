@@ -1,5 +1,22 @@
 use super::*;
 
+/// 进程级 PATH 是全局资源：`find_in_path_排除分支生效` 会临时替换它，而
+/// `detect_posix_…` 会读它。两个测试并行跑时，后者可能读到前者留下的临时 PATH
+/// （2026-12-16 实测：期望标准 Git bash，实际拿到 `coder-shell-probe-<pid>`）。
+/// 用同一把模块内锁把它们串行化；这是测试隔离，不是产品约束。
+static PATH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 无论断言是否 panic，都要把 PATH 还原（否则会污染后续并行测试）。
+struct PathRestore(Option<std::ffi::OsString>);
+impl Drop for PathRestore {
+    fn drop(&mut self) {
+        match self.0.as_ref() {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
+
 /// `exclude_contains` 排除分支：命中排除子串的候选必须被跳过、继续向后查找。
 ///
 /// 这是 `detect()` 用来排除 System32 下 WSL bash 的唯一机制（WSL 的路径语义与
@@ -7,6 +24,7 @@ use super::*;
 /// 用一个自有目录构造可控的 PATH，避免依赖本机实际安装。
 #[test]
 fn find_in_path_排除分支生效() {
+    let _lock = PATH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!("coder-shell-probe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     // 第一个目录：在 system32 风格路径下放一个「该被排除」的候选
@@ -19,8 +37,8 @@ fn find_in_path_排除分支生效() {
     std::fs::write(normal_dir.join("bash.exe"), b"y").unwrap();
 
     let path = std::env::join_paths([excluded_dir.clone(), normal_dir.clone()]).unwrap();
-    // 保存并替换 PATH（进程级环境变量，测试内串行使用；恢复放 finally 段）
-    let saved = std::env::var_os("PATH");
+    // 保存并替换 PATH（进程级环境变量；靠上面的锁与其它读 PATH 的测试串行）
+    let _restore = PathRestore(std::env::var_os("PATH"));
 
     std::env::set_var("PATH", &path);
     // 不排除时应命中最前面的（System32 里的那个）
@@ -37,10 +55,7 @@ fn find_in_path_排除分支生效() {
     // 找不到任何候选时返回 None
     assert_eq!(find_in_path("no-such-tool-xyz.exe", None), None);
 
-    match saved {
-        Some(v) => std::env::set_var("PATH", v),
-        None => std::env::remove_var("PATH"),
-    }
+    drop(_restore);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -74,6 +89,7 @@ fn detect_返回自洽描述() {
 /// 该用例红。
 #[test]
 fn detect_posix_能猜到没在PATH上的git_bash() {
+    let _lock = PATH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 候选清单本身必须指向 Git for Windows 的 bin\bash.exe（错拼一处就等于形同虚设）
     let candidates = posix_candidates();
     assert!(!candidates.is_empty(), "标准安装位置候选不应为空");

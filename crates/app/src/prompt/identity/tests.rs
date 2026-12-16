@@ -121,7 +121,7 @@ fn 角色与会话绑定按优先级生效() {
     // 会话绑定优先于全局默认
     crate::prompt::roles::select(&db, crate::prompt::roles::DEFAULT_ID).unwrap();
     let sid = db.create_session(&ws.to_string_lossy()).unwrap().id;
-    crate::prompt::session_roles::set(&db, &sid, Some("critic")).unwrap();
+    crate::config::session_roles::set(&db, &sid, Some("critic")).unwrap();
     let got = load(&db, ws.to_string_lossy().as_ref(), Some(&sid));
     assert_eq!(got.role.as_deref(), Some("只评不改。"));
 

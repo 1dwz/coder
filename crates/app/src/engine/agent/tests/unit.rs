@@ -1804,7 +1804,7 @@ async fn 角色能力组进入工具下发集合() {
     let (state, data) = test_state("agent-role-groups-data");
     let sid = state.db.create_session(&cwd).unwrap().id;
 
-    crate::prompt::session_roles::set(&state.db, &sid, Some("reviewer")).unwrap();
+    crate::config::session_roles::set(&state.db, &sid, Some("reviewer")).unwrap();
     let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert!(
@@ -1832,7 +1832,7 @@ async fn 角色能力组进入工具下发集合() {
         "审查员没有 ask 组，不得拿到提问工具: {names:?}"
     );
 
-    crate::prompt::session_roles::set(&state.db, &sid, Some("debug")).unwrap();
+    crate::config::session_roles::set(&state.db, &sid, Some("debug")).unwrap();
     let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert!(
@@ -1844,7 +1844,7 @@ async fn 角色能力组进入工具下发集合() {
         "调试模式仍要能改代码: {names:?}"
     );
 
-    crate::prompt::session_roles::set(&state.db, &sid, Some("coder")).unwrap();
+    crate::config::session_roles::set(&state.db, &sid, Some("coder")).unwrap();
     let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert!(
@@ -1860,7 +1860,7 @@ async fn 角色能力组进入工具下发集合() {
         "通用执行者保留提问能力: {names:?}"
     );
 
-    crate::prompt::session_roles::set(&state.db, &sid, Some("code")).unwrap();
+    crate::config::session_roles::set(&state.db, &sid, Some("code")).unwrap();
     let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert!(
@@ -1872,7 +1872,7 @@ async fn 角色能力组进入工具下发集合() {
         "code 模式正文要求自包含推进，不得拿到提问工具: {names:?}"
     );
 
-    crate::prompt::session_roles::set(&state.db, &sid, Some("ask")).unwrap();
+    crate::config::session_roles::set(&state.db, &sid, Some("ask")).unwrap();
     let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert!(names.contains(&"read_file"), "ask 模式必须能读: {names:?}");

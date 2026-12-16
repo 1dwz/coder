@@ -664,7 +664,7 @@ async fn maintenance_round(state: &SharedState) -> Result<(), String> {
                 ),
                 (
                     "会话级角色",
-                    crate::prompt::session_roles::prune_orphans(&state.db, &alive),
+                    crate::config::session_roles::prune_orphans(&state.db, &alive),
                 ),
             ] {
                 match r {
