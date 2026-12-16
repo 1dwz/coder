@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::db::Db;
-use crate::state::{AppState, SharedState};
+use crate::platform::db::Db;
+use crate::platform::state::{AppState, SharedState};
 
 /// 造一个全新的临时目录（若已存在则先清空）。
 ///
@@ -36,18 +36,18 @@ pub fn state_with_dir(dir: &Path) -> SharedState {
     let db = open_db(dir);
     let state = Arc::new(AppState {
         db: db.clone(),
-        runs: Arc::new(crate::runs::RunManager::new(db.clone())),
+        runs: Arc::new(crate::engine::runs::RunManager::new(db.clone())),
         tools: Arc::new(crate::tools::BuiltinTools::new()),
-        mcp: Arc::new(crate::mcp::McpManager::load(dir)),
-        plugins: Arc::new(crate::plugins::PluginManager::load(
+        mcp: Arc::new(crate::integrations::mcp::McpManager::load(dir)),
+        plugins: Arc::new(crate::integrations::plugins::PluginManager::load(
             dir,
-            crate::llm::build_client(),
+            crate::model::llm::build_client(),
         )),
-        http: crate::llm::build_client(),
-        tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        residents: Arc::new(crate::resident::ResidentRegistry::new()),
+        http: crate::model::llm::build_client(),
+        tool_schema_cache: crate::tools::catalog::ToolSchemaCache::new(),
+        residents: Arc::new(crate::platform::resident::ResidentRegistry::new()),
         data_dir: dir.to_path_buf(),
-        goal: crate::session_slot::GoalSlot::new(),
+        goal: crate::platform::session_slot::GoalSlot::new(),
         turn_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
     // 与 `boot.rs::bootstrap` 同构：登记「怎么启动一个 run」。
@@ -61,7 +61,7 @@ pub fn state_with_dir(dir: &Path) -> SharedState {
         let weak = Arc::downgrade(&state);
         state.runs.set_spawn_hook(Arc::new(move |run_id| {
             if let Some(st) = weak.upgrade() {
-                crate::agent::spawn_run(st, run_id.to_string());
+                crate::engine::agent::spawn_run(st, run_id.to_string());
             }
         }));
     }
@@ -102,7 +102,7 @@ pub fn state(tag: &str) -> (SharedState, PathBuf) {
 ///
 /// ⚠️ **必须绑到变量上**（如 `let _pin = pin_data_dir("tag");`）：写成 `let _ =` 会立刻 Drop。
 /// 且本守卫会**阻塞其他持 `ENV_LOCK` 的用例**（互相串行），因此不要把它包住耗时很长的范围。
-pub fn pin_data_dir(tag: &str) -> crate::paths::EnvGuard {
+pub fn pin_data_dir(tag: &str) -> crate::platform::paths::EnvGuard {
     let dir = fresh_temp_dir(&format!("data-pin-{tag}"));
     pin_data_dir_at(&dir)
 }
@@ -113,8 +113,8 @@ pub fn pin_data_dir(tag: &str) -> crate::paths::EnvGuard {
 /// 本函数钉到已经准备好的目录（用例自己往里写了配置，或要跨多次调用复用同一份）。
 ///
 /// 调用方**必须自己清目录**（本函数不建也不删）。
-pub fn pin_data_dir_at(dir: &Path) -> crate::paths::EnvGuard {
-    let guard = crate::paths::EnvGuard::lock_now();
+pub fn pin_data_dir_at(dir: &Path) -> crate::platform::paths::EnvGuard {
+    let guard = crate::platform::paths::EnvGuard::lock_now();
     let prev = std::env::var("CODER_DATA_DIR").ok();
     std::env::set_var("CODER_DATA_DIR", dir);
     guard.with_prev(prev)

@@ -181,7 +181,7 @@ fn validate_name(name: &str) -> Result<(), String> {
             "工具名不得使用保留前缀 {RESERVED_MCP_PREFIX} / {RESERVED_PLUGIN_PREFIX}（外部工具命名空间）"
         ));
     }
-    if crate::protocol_tools::is_protocol(name) {
+    if crate::tools::protocol::is_protocol(name) {
         return Err(format!("{name} 是协议工具，不允许被动态注册覆盖"));
     }
     Ok(())

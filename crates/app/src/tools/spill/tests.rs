@@ -106,13 +106,20 @@ fn 回收只删过期的落盘文件() {
     let past = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(3600))
         .unwrap();
-    crate::tempfiles::purge_matching_in(&iso, past, crate::tempfiles::is_tool_output_file);
+    crate::platform::tempfiles::purge_matching_in(
+        &iso,
+        past,
+        crate::platform::tempfiles::is_tool_output_file,
+    );
     assert!(fresh.exists(), "未过期的不得被删");
 
     // ② cutoff 在未来 → 两者都算过期（名字判据正确才都能删到）
     let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-    let n =
-        crate::tempfiles::purge_matching_in(&iso, future, crate::tempfiles::is_tool_output_file);
+    let n = crate::platform::tempfiles::purge_matching_in(
+        &iso,
+        future,
+        crate::platform::tempfiles::is_tool_output_file,
+    );
     assert!(n >= 1, "过期的落盘文件必须被回收（实际回收 {n} 个）");
     assert!(!old.exists(), "过期文件不得残留");
     assert!(!fresh.exists(), "cutoff 在未来时它也算过期");

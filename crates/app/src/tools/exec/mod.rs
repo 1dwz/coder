@@ -355,7 +355,7 @@ pub fn build_process(
 /// # 为什么字节兜底必须保尾（2026-11-20 实测缺陷）
 ///
 /// 行数路径早就是「头 1000 + 尾 1000」，可一旦撞上 50KB 字节上限，旧实现用
-/// [`crate::text::truncate_bytes`] 从**头部**切——于是「25500 行、保留头 1000 + 尾 1000」
+/// [`crate::platform::text::truncate_bytes`] 从**头部**切——于是「25500 行、保留头 1000 + 尾 1000」
 /// 那句提示看着成立，实际交出去的只有开头那 50KB：**尾巴（报错、失败用例、最终结论）
 /// 恰恰是模型最需要的那几十行被砍掉了**，而提示里还写着「保留…+ 尾 1000 行」。
 /// 改成按尾切后，两条路径的方向一致，也才与 `run_command` 描述的「保留头尾」相符。
@@ -430,7 +430,7 @@ fn spill(content: &str) -> Option<String> {
     // （看门狗重启、取消）时留下半截文件，而它**看起来**是「这条命令的全部输出」——
     // 模型会据此判断「后面没有报错」。与 `edit_file` 结果文件同一纪律
     // （见 `.coder/memory/数据与回收.md` 的「凡写工作区文件都必须走 `write_atomic`」）。
-    crate::text::write_atomic(&path, content).ok()?;
+    crate::platform::text::write_atomic(&path, content).ok()?;
     Some(path.to_string_lossy().into_owned())
 }
 
@@ -444,7 +444,11 @@ pub fn cleanup_spill_dir(older_than: Duration) -> usize {
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(older_than) else {
         return 0;
     };
-    crate::tempfiles::purge_matching_in(&spill_dir(), cutoff, crate::tempfiles::is_spill_file)
+    crate::platform::tempfiles::purge_matching_in(
+        &spill_dir(),
+        cutoff,
+        crate::platform::tempfiles::is_spill_file,
+    )
 }
 
 /// 把 stdout/stderr 合成最终文本。
@@ -492,7 +496,7 @@ fn compose(
     };
     // 剥 ANSI：本函数是 `run_command` 结果文本的唯一生产者，剥在这里下游不可能漏。
     // 理由与判据见 `text::strip_ansi_str`（实测证据：库内 229/3245 条 tool 结果含 CSI）。
-    let raw = match crate::text::strip_ansi_str(&raw) {
+    let raw = match crate::platform::text::strip_ansi_str(&raw) {
         std::borrow::Cow::Borrowed(_) => raw,
         std::borrow::Cow::Owned(clean) => clean,
     };

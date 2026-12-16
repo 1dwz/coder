@@ -83,7 +83,7 @@ const CASES = [
   {
     ts: 'ScheduleRow',
     label: 'db/scheduled.rs::ScheduledTask（struct）',
-    rust: 'crates/app/src/db/scheduled.rs',
+    rust: 'crates/app/src/platform/db/scheduled.rs',
     anchor: /pub struct ScheduledTask \{/,
     kind: 'struct',
     min: 12,
@@ -91,7 +91,7 @@ const CASES = [
   {
     ts: 'TodoItem',
     label: 'todo.rs::execute（json 键）',
-    rust: 'crates/app/src/todo.rs',
+    rust: 'crates/app/src/engine/todo.rs',
     anchor: /pub fn execute\(args: &Value\) -> Value \{/,
     kind: 'json',
     min: 3,
@@ -99,7 +99,7 @@ const CASES = [
   {
     ts: 'SubagentRow',
     label: 'subagent/report.rs::list（json 键）',
-    rust: 'crates/app/src/subagent/report.rs',
+    rust: 'crates/app/src/engine/subagent/report.rs',
     anchor: /pub fn list\(state: &SharedState, parent_session: &str\)/,
     kind: 'json',
     min: 6,
@@ -115,7 +115,7 @@ const CASES = [
   {
     ts: 'ToolRow',
     label: 'routes/catalog.rs::list_tools（json 键）',
-    rust: 'crates/app/src/routes/catalog.rs',
+    rust: 'crates/app/src/api/routes/catalog.rs',
     anchor: /async fn list_tools\(/,
     kind: 'json',
     min: 4,
@@ -123,7 +123,7 @@ const CASES = [
   {
     ts: 'RuleRow',
     label: 'routes/files.rs::list_rules（json 键）',
-    rust: 'crates/app/src/routes/files.rs',
+    rust: 'crates/app/src/api/routes/files.rs',
     anchor: /async fn list_rules\(/,
     kind: 'json',
     min: 8,
@@ -131,7 +131,7 @@ const CASES = [
   {
     ts: 'McpServerRow',
     label: 'mcp/calling.rs::status（json 键）',
-    rust: 'crates/app/src/mcp/calling.rs',
+    rust: 'crates/app/src/integrations/mcp/calling.rs',
     anchor: /pub async fn status\(&self, cwd: &str\) -> Vec<serde_json::Value> \{/,
     kind: 'json',
     min: 8,
@@ -139,7 +139,7 @@ const CASES = [
   {
     ts: 'PluginRow',
     label: 'plugins/calling.rs::status（json 键）',
-    rust: 'crates/app/src/plugins/calling.rs',
+    rust: 'crates/app/src/integrations/plugins/calling.rs',
     anchor: /pub async fn status\(&self\) -> Vec<serde_json::Value> \{/,
     kind: 'json',
     min: 6,
@@ -147,8 +147,8 @@ const CASES = [
   {
     ts: 'AgentRow',
     label: 'routes/agents.rs::row（json 键）',
-    rust: 'crates/app/src/routes/agents.rs',
-    anchor: /fn row\(role: &crate::roles::Role, selected: &str\) -> serde_json::Value \{/,
+    rust: 'crates/app/src/api/routes/agents.rs',
+    anchor: /fn row\(role: &crate::prompt::roles::Role, selected: &str\) -> serde_json::Value \{/,
     kind: 'json',
     min: 8,
   },

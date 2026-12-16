@@ -212,7 +212,7 @@ impl OutBuf {
         };
         let joined = slice.join("\n");
         // 绝大多数输出不含 ESC，`strip_ansi_str` 会零分配直接借回原串。
-        let text = match crate::text::strip_ansi_str(&joined) {
+        let text = match crate::platform::text::strip_ansi_str(&joined) {
             std::borrow::Cow::Borrowed(_) => joined,
             std::borrow::Cow::Owned(clean) => clean,
         };
@@ -297,7 +297,7 @@ pub struct Task {
     pub created_at: i64,
     /// **归属会话**：启动它的会话 id（`None` = 无会话上下文，如单元测试 / 无 run 的调用）。
     ///
-    /// 为什么必须有：任务结束时要知道把结果送回哪个会话（见 `crate::background_inject`），
+    /// 为什么必须有：任务结束时要知道把结果送回哪个会话（见 `crate::engine::background_inject`），
     /// 删会话时要知道哪些进程是它的（[`TaskManager::kill_by_session`]）。
     /// 没有任何归属的任务两项都做不了——只保留既有能力（工具层的 get/wait/kill）。
     pub session_id: Option<String>,
@@ -315,7 +315,7 @@ pub struct Task {
 }
 
 /// 一条后台任务的**终态快照**：任务结束的那一刻把需要的信息一次拷出，
-/// 供注入回调（[`crate::background_inject`]）使用。
+/// 供注入回调（[`crate::engine::background_inject`]）使用。
 ///
 /// 为什么快照而不是让回调拿 `Arc<Task>`：回调跑在任务结束路径上，若它回头去锁
 /// `task.inner`，就与「拿 task 引用的其它路径」（get / wait / list）产生额外的锁竞争；

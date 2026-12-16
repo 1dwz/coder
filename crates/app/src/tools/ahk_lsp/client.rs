@@ -538,7 +538,7 @@ impl Session {
         };
         // 编码探测复用读取工具那一份：`.ahk` 里 GBK / UTF-16 都存在，按 UTF-8 硬读会
         // 把中文注释变成替换字符，行号仍对但消息里会出现 `�`。
-        let text = crate::encoding::decode_file_bytes(&bytes).text;
+        let text = crate::platform::encoding::decode_file_bytes(&bytes).text;
         let uri = file_uri(path);
         let id = self.next_id;
         self.next_id += 1;

@@ -7,7 +7,7 @@ use crate::contracts::{ExecuteResponse, ToolDef};
 use serde_json::json;
 
 use super::ToolContext;
-use crate::encoding;
+use crate::platform::encoding;
 
 pub fn defs() -> Vec<ToolDef> {
     vec![
@@ -279,7 +279,7 @@ const MAGIC_PEEK_BYTES: usize = 12;
 /// 打不开（不存在/无权限）时返回 `None`，由调用方走常规文本路径给出可读错误。
 fn peek_head(path: &Path) -> Option<Vec<u8>> {
     // 与 `error::read_text_file_bounded` 共用同一条「有界前缀读」循环。
-    crate::encoding::read_head(path, MAGIC_PEEK_BYTES)
+    crate::platform::encoding::read_head(path, MAGIC_PEEK_BYTES)
         .ok()
         .map(|(head, _total)| head)
 }
@@ -605,7 +605,7 @@ pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse
             ));
         }
     }
-    match crate::text::write_atomic_async(&full, content.as_bytes()).await {
+    match crate::platform::text::write_atomic_async(&full, content.as_bytes()).await {
         Ok(_) => ExecuteResponse::ok(format!(
             "已写入 {}（{} 字节）",
             full.display(),

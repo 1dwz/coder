@@ -496,7 +496,7 @@ fn scan_file(
     // UTF-8 走零拷贝快路径；否则交给统一解码入口（GBK / UTF-16 等，与 mcp.json 同一实现）。
     let text = match String::from_utf8(bytes) {
         Ok(t) => t,
-        Err(e) => crate::encoding::decode_file_bytes(e.as_bytes()).text,
+        Err(e) => crate::platform::encoding::decode_file_bytes(e.as_bytes()).text,
     };
     let shown = display_path(cwd, path);
     let hit = |line: &str| -> bool {
@@ -625,9 +625,9 @@ fn include_matches(include: &[String], cwd: &Path, path: &Path) -> bool {
         .strip_prefix(cwd)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| name.clone());
-    include
-        .iter()
-        .any(|pat| crate::glob::matches(pat, &name) || crate::glob::matches(pat, &rel))
+    include.iter().any(|pat| {
+        crate::platform::glob::matches(pat, &name) || crate::platform::glob::matches(pat, &rel)
+    })
 }
 
 /// 展示用路径：落在工作目录内则给相对路径，否则给原路径；分隔符统一成 `/`（跨平台可读）。

@@ -8,7 +8,7 @@
 //!
 //! 共同形态：**schema 允许的输入组合里，有一半是必然失败的**，而描述没说。
 //! 所以每个描述都必须显式写出「必填项 + 至少给一个的组合」，否则模型只能靠试错。
-use crate::finish;
+use crate::engine::finish;
 use crate::tools;
 
 /// 从 `agent/round_support.rs` 源码里取出某个 hint 常量的定义文本。
@@ -17,7 +17,7 @@ use crate::tools;
 /// 「这些文案写给模型看的那几句」。找不到时 panic 并**点名**——改名 / 挪走必须当场暴露，
 /// 否则扫描面静默变空，全绿是假绿。
 fn hint_const(name: &str) -> String {
-    const SRC: &str = include_str!("../agent/round_support.rs");
+    const SRC: &str = include_str!("../engine/agent/round_support.rs");
     let start = SRC
         .find(&format!("const {name}: &str = \""))
         .unwrap_or_else(|| panic!("round_support 里找不到 {name} 的定义——改名要同步本用例"));
@@ -220,7 +220,7 @@ fn 交付不得在正文与结论块里各写一遍() {
 fn 进度汇报不得当交付() {
     let hint = hint_const("FINISH_NUDGE_HINT");
     // 基础规则而不是人格：角色文件整份替换 role 段，这条要求住在身份里会跟着消失。
-    let discipline = crate::rules::builtin::BASE_SYSTEM_RULES;
+    let discipline = crate::prompt::rules::builtin::BASE_SYSTEM_RULES;
     for (mark, what) in [
         ("should I continue", "「要不要继续」这类请示不算交付"),
         ("outward publication", "允许停下问人的三件事里的对外发布"),

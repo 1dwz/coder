@@ -75,9 +75,9 @@ fn 工具描述不得声称已删除的守护() {
 #[test]
 fn ANSI剥除只许有一处实现() {
     // 日志侧必须是转出，不得自带函数体
-    let logging = include_str!("../logging.rs");
+    let logging = include_str!("../platform/logging.rs");
     assert!(
-        logging.contains("pub use crate::text::strip_ansi_bytes as strip_ansi;"),
+        logging.contains("pub use crate::platform::text::strip_ansi_bytes as strip_ansi;"),
         "logging.rs 必须从 text 转出 strip_ansi（否则就是又长了一份实现）"
     );
     assert!(
@@ -85,7 +85,7 @@ fn ANSI剥除只许有一处实现() {
         "logging.rs 里又长出 strip_ansi 的函数体了——判据已收敛到 text::strip_ansi_bytes"
     );
     // 正面对照：共享实现确实还在（否则「到处都没有」也能让上面两条通过）
-    let text = include_str!("../text.rs");
+    let text = include_str!("../platform/text.rs");
     assert!(text.contains("pub fn strip_ansi_bytes("));
     assert!(text.contains("pub fn strip_ansi_str("));
 }
@@ -122,7 +122,7 @@ async fn 动态注册工具可分发且注销后报未知() {
     let def = crate::contracts::ToolDef {
         name: "probe_dyn".into(),
         description: "注册表验收探针".into(),
-        parameters: crate::tool_schema::params_object(&[]),
+        parameters: crate::tools::schema::params_object(&[]),
     };
     t.register_dynamic_tool(def).unwrap();
     assert!(t.registered_defs().iter().any(|d| d.name == "probe_dyn"));
@@ -578,12 +578,12 @@ fn 读取类工具的落盘路径不被放行分支抹掉() {
         "stored": "C:/tmp/tool-1-0001-read_file.txt"
     });
     // 模拟 `persist_tool_results` 的两步：先按工具名裁，再决定回写什么。
-    let (text, capped) = crate::agent::cap_tool_result_text(
+    let (text, capped) = crate::engine::agent::cap_tool_result_text(
         serde_json::to_string_pretty(&result).unwrap_or_default(),
         "read_file",
     );
     assert!(capped.is_none(), "读取类工具不在这一层裁（它们自己裁过）");
-    let inherited = crate::agent::inherited_stored(&result);
+    let inherited = crate::engine::agent::inherited_stored(&result);
     assert_eq!(
         inherited.as_deref(),
         Some("C:/tmp/tool-1-0001-read_file.txt"),

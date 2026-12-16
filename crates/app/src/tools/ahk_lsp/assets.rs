@@ -42,7 +42,7 @@
 //! （`<数据目录>/ahk-lsp/<版本>/`），升级版本时天然换目录，不需要「先删再写」的
 //! 迁移逻辑；同版本下按**大小**判断是否已解包，命中则跳过写入。
 //!
-//! 解包用本仓既有的原子写（`crate::text::write_atomic_async`）：同步启动期间被看门狗
+//! 解包用本仓既有的原子写（`crate::platform::text::write_atomic_async`）：同步启动期间被看门狗
 //! 强杀时，半截 `server.js` 会让下一次 `node` 直接语法错误，而症状是「诊断偶尔全空」。
 
 use std::path::PathBuf;
@@ -83,7 +83,7 @@ pub const RUNTIME_FILES: [&str; 8] = [
 
 /// 解包目录（`<数据目录>/ahk-lsp/<版本>`）。
 fn extract_dir() -> PathBuf {
-    crate::paths::data_dir()
+    crate::platform::paths::data_dir()
         .join("ahk-lsp")
         .join(BUNDLE_VERSION)
 }
@@ -130,7 +130,7 @@ pub async fn ensure_bundle() -> Result<PathBuf, String> {
                 .await
                 .map_err(|e| format!("创建解包目录失败 {}（{e}）", parent.display()))?;
         }
-        crate::text::write_atomic_async(&path, &asset.data)
+        crate::platform::text::write_atomic_async(&path, &asset.data)
             .await
             .map_err(|e| format!("写出 AHK 语言服务失败 {}（{e}）", path.display()))?;
     }

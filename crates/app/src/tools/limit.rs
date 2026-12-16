@@ -174,7 +174,7 @@ pub fn fit(
     let (cut, by_bytes) = if joined.len() > max_bytes {
         match mode {
             Slice::Head => (
-                crate::text::truncate_bytes(&joined, max_bytes).to_string(),
+                crate::platform::text::truncate_bytes(&joined, max_bytes).to_string(),
                 true,
             ),
             Slice::Tail => (tail_bytes(&joined, max_bytes), true),
@@ -268,7 +268,7 @@ fn by_bytes_hint(bytes_cut_lines: bool, shown_lines: usize, total_lines: usize) 
 
 /// 从尾部取最多 `max_bytes` 字节，起点回退到最近的 UTF-8 字符边界。
 ///
-/// 与 [`crate::text::truncate_bytes`] 成对：那边保头、这边保尾。命令输出与任务输出
+/// 与 [`crate::platform::text::truncate_bytes`] 成对：那边保头、这边保尾。命令输出与任务输出
 /// 都必须保尾——报错与最终结论在最后几行，保头只剩一堆进度噪声。
 pub fn tail_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {

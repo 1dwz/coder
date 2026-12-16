@@ -1,7 +1,7 @@
 //! Enhanced file editing engine inspired by the pi edit-tool extension.
 //! Supports legacy old_string/new_string and batched, multi-file edits.
 
-use crate::encoding;
+use crate::platform::encoding;
 
 use super::fs::resolve_path;
 use crate::contracts::{ExecuteResponse, ToolDef};
@@ -817,12 +817,12 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
             // 裸写在断电 / 看门狗强杀 / 磁盘满时会留下**半截文件**：一组批量编辑写到第 k 个
             // 文件时进程被杀，那个文件就成了 0 字节或半截源码，且无从回滚——`edit_file` 是
             // 改源码的主入口，这条路径损坏的代价是用户的工程本身。`write_file` 一直用原子写
-            // （`crate::text::write_atomic_async`），两个写工具在这一点上必须同口径；此前这里
+            // （`crate::platform::text::write_atomic_async`），两个写工具在这一点上必须同口径；此前这里
             // 是唯一的例外，改一处漏一处的典型形态。
             //
             // 语义不变：rename 覆盖对「目标不存在」同样成立（会创建它），失败时临时文件被清理，
             // 目标保持原样——下面的失败报告与计数回滚照旧生效。
-            if let Err(e) = crate::text::write_atomic_async(&path, &bytes).await {
+            if let Err(e) = crate::platform::text::write_atomic_async(&path, &bytes).await {
                 // 写入失败：文件保持原样，但此前逐条 ✓ 行已按「匹配成功」输出，
                 // 这里补一条明确的整体失败说明并回滚计数，避免报告自相矛盾
                 // （显示 ✓ 却实际未落盘，会让模型误以为改动已生效）。

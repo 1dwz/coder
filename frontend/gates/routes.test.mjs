@@ -3,7 +3,7 @@
  *
  * 为什么需要：路径写错（少个 s、`/api/file` 与 `/api/files` 混用）时后端回 404 HTML，
  * 前端只看到「解析错误」，而类型检查对字符串 URL 无能为力。
- * 判据的唯一来源是装配点 `crates/app/src/routes/table.rs`。
+ * 判据的唯一来源是装配点 `crates/app/src/api/routes/table.rs`。
  *
  * ① 前端每个 `/api/...` 都能匹配到一条后端路由；
  * ② 后端每条路由至少有一个前端调用点，或在 `EXEMPT` 里写明「故意不接」的理由。
@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const SRC = join(ROOT, 'frontend/src')
-const TABLE = readFileSync(join(ROOT, 'crates/app/src/routes/table.rs'), 'utf8')
+const TABLE = readFileSync(join(ROOT, 'crates/app/src/api/routes/table.rs'), 'utf8')
 
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {

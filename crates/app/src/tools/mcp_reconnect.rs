@@ -10,7 +10,7 @@
 //!    上下文会列出清单；模型据此主动连接，其工具从**下一轮**起进入可用工具列表。
 //! 2. **重连自救**：会话中途某 server 掉线，或改完 server 代码后要重载工具。
 
-use crate::llm::ToolSchema;
+use crate::model::llm::ToolSchema;
 
 /// `mcp_reconnect` 工具定义：连接 / 重连某个外部 MCP server。
 pub fn mcp_reconnect_tool_def() -> ToolSchema {

@@ -21,6 +21,17 @@ pub mod shell;
 pub mod spill;
 pub mod tasks;
 
+/// 工具集合装配（条件性追加 / 下发闸门）。
+pub(crate) mod assembly;
+/// 跨 run 的工具 schema 缓存。
+pub(crate) mod catalog;
+/// 工具能力门禁（工作区只读回退）。
+pub(crate) mod pipeline;
+/// 协议工具名单（动态注册不得顶掉它们）。
+pub(crate) mod protocol;
+/// 工具参数 schema DSL。
+pub(crate) mod schema;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -60,12 +71,12 @@ pub struct ToolContext {
     ///
     /// 用 `None` 而不是「等超时」表达「没有界面」：让工具**立刻**如实拒绝并给出替代做法，
     /// 而不是让 agent 空等到超时。判据在 `agent::execute_tool_round`（唯一构造点）。
-    pub ask: Option<crate::ask::AskHandle>,
+    pub ask: Option<crate::engine::ask::AskHandle>,
     /// `ask_user_question` 的等待上限（秒）。
     ///
     /// 取值来自设置 `ask_timeout_secs`，由唯一构造点 `agent::execute_tool_round`
-    /// 每工具轮写一次（解析唯一实现在 [`crate::ask::setting_ask_timeout`]）。
-    /// 默认 [`crate::ask::ANSWER_TIMEOUT_SECS`]：测试与无 run 上下文直接拿到的行为与历史一致。
+    /// 每工具轮写一次（解析唯一实现在 [`crate::engine::ask::setting_ask_timeout`]）。
+    /// 默认 [`crate::engine::ask::ANSWER_TIMEOUT_SECS`]：测试与无 run 上下文直接拿到的行为与历史一致。
     pub ask_timeout_secs: u64,
     /// 当前 run 所属的会话 id（`None` = 无 run 上下文，如单元测试 / 直接调用）。
     ///
@@ -99,7 +110,7 @@ impl ToolContext {
             vision,
             cancel: None,
             ask: None,
-            ask_timeout_secs: crate::ask::ANSWER_TIMEOUT_SECS,
+            ask_timeout_secs: crate::engine::ask::ANSWER_TIMEOUT_SECS,
             session_id: None,
             run_id: None,
             subagent_depth: 0,
@@ -124,7 +135,7 @@ impl ToolContext {
 
     /// 附加「可被用户在界面上作答」的投递通道（链式，仅主会话的工具轮使用）。
     /// 语义与调用点见字段文档；无 run 上下文不得调用它。
-    pub fn with_ask(mut self, ask: crate::ask::AskHandle) -> Self {
+    pub fn with_ask(mut self, ask: crate::engine::ask::AskHandle) -> Self {
         self.ask = Some(ask);
         self
     }
@@ -167,11 +178,11 @@ impl ToolContext {
 }
 
 /// 内置工具集：shell 探测（进程启动时确定一次）+ 后台任务管理器（进程存活期内有效）
-/// + 用户提问注册表（跨请求共享，见 [`crate::ask`]）。
+/// + 用户提问注册表（跨请求共享，见 [`crate::engine::ask`]）。
 pub struct BuiltinTools {
     sh: Arc<ShellInfo>,
     tm: Arc<TaskManager>,
-    ask: Arc<crate::ask::AskRegistry>,
+    ask: Arc<crate::engine::ask::AskRegistry>,
     /// 工具注册表：内置定义装配一次，动态工具可运行期增删（见 [`registry`]）。
     registry: registry::ToolRegistry,
 }
@@ -183,7 +194,7 @@ impl BuiltinTools {
         Self {
             sh: Arc::new(sh),
             tm: Arc::new(TaskManager::new()),
-            ask: crate::ask::AskRegistry::new(),
+            ask: crate::engine::ask::AskRegistry::new(),
             registry: registry::ToolRegistry::new(Self::builtin_defs()),
         }
     }
@@ -194,7 +205,7 @@ impl BuiltinTools {
     /// （`ask::execute` 经 `ToolContext` 拿到句柄），唯一消费者是回答端点；
     /// 挂在工具集上使「工具注册的通道」与「路由投递的通道」是同一个对象，
     /// 不存在两处各持一份、互相收不到对方信号的中间态。
-    pub fn ask_registry(&self) -> &Arc<crate::ask::AskRegistry> {
+    pub fn ask_registry(&self) -> &Arc<crate::engine::ask::AskRegistry> {
         &self.ask
     }
 
@@ -211,7 +222,7 @@ impl BuiltinTools {
             .chain(std::iter::once(search::def()))
             .chain(std::iter::once(ahk_lsp::def()))
             .chain(shell_defs())
-            .chain(std::iter::once(crate::ask::tool_def_def()))
+            .chain(std::iter::once(crate::engine::ask::tool_def_def()))
             .collect()
     }
 
@@ -250,7 +261,7 @@ impl BuiltinTools {
     }
 
     /// 工具状态（前端展示）：全部工具均为内置（无外部进程）。
-    /// 是否可用由**工作区只读回退**决定（见 [`crate::pipeline::Pipeline`]）。
+    /// 是否可用由**工作区只读回退**决定（见 [`crate::tools::pipeline::Pipeline`]）。
     pub fn status(&self) -> Vec<serde_json::Value> {
         self.registered_defs()
             .into_iter()
@@ -313,11 +324,11 @@ impl BuiltinTools {
         ctx: &ToolContext,
     ) -> serde_json::Value {
         let started = std::time::Instant::now();
-        // **入参先还原**：模型手里只有虚拟标识（`crate::tokens`），落盘 / 执行之前必须换回真实
+        // **入参先还原**：模型手里只有虚拟标识（`crate::security::tokens`），落盘 / 执行之前必须换回真实
         // token——否则它写进文件、拼进命令的就是一串假的标识，而工具会「成功地」做错事。
         // 放在 `execute` 的理由与下面的遮蔽相同：这是全部内置工具调用的唯一漏斗。
         let mut args = args;
-        crate::tokens::restore_json_in_place(&mut args);
+        crate::security::tokens::restore_json_in_place(&mut args);
         let mut resp = self.dispatch(tool, &args, ctx).await;
         // 写 AHK 脚本之后**自动**跑一次静态诊断，把结果接在同一条工具结果后面。
         //
@@ -330,11 +341,11 @@ impl BuiltinTools {
         // **出参再遮蔽**：结果要交给模型、落库、渲染成工具卡，三处同源，所以就地换
         // （`output` / `error` 里可能是文件正文、命令回显、diff 预览——真实 token 都不该出现）。
         // 放在本层而不是各工具实现里：这是唯一漏斗，谁都不用记得自己做一遍。
-        crate::tokens::scrub_response(&mut resp);
+        crate::security::tokens::scrub_response(&mut resp);
         // 落盘副本（`run_command` 超长 stdout 的全文、本层裁剪落的那份）同样要洗：
         // 文件留在临时目录里，模型还能用 `read_file` 回读——磁盘上那份不该比结果多出东西。
         if let Some(path) = resp.stored.as_deref() {
-            crate::tokens::scrub_spill_file(path);
+            crate::security::tokens::scrub_spill_file(path);
         }
         resp.duration_ms = Some(started.elapsed().as_millis() as u64);
         results_to_json(resp, tool)
@@ -366,8 +377,8 @@ impl BuiltinTools {
             // （见 `ask::setting_ask_timeout`）。这里读 ctx 而不是直接读常量：
             // 同一工具在不同上下文里可能用不同时限，而「当前是哪种上下文」只有
             // 构造 ToolContext 的 agent 循环知道。
-            crate::ask::TOOL_NAME => {
-                crate::ask::execute(
+            crate::engine::ask::TOOL_NAME => {
+                crate::engine::ask::execute(
                     ctx.ask.as_ref(),
                     args,
                     std::time::Duration::from_secs(ctx.ask_timeout_secs),

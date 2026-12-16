@@ -137,7 +137,11 @@ fn cleanup_spill_只删过期out文件() {
 
     let now = SystemTime::now();
     let purge = |dir: &std::path::Path, cutoff| {
-        crate::tempfiles::purge_matching_in(dir, cutoff, crate::tempfiles::is_spill_file)
+        crate::platform::tempfiles::purge_matching_in(
+            dir,
+            cutoff,
+            crate::platform::tempfiles::is_spill_file,
+        )
     };
     // cutoff 在过去 → 所有文件都「未过期」，一个都不删
     assert_eq!(purge(&dir, now - Duration::from_secs(3600)), 0);
@@ -195,7 +199,7 @@ fn truncate_未超限不截断() {
 /// 构造：前 1000 行是进度噪声（每行 20 字节），后 1000 行里最后一行是 `error:`。
 /// 中间省略后头尾合计约 40KB，仍未过 50KB——于是把行做大到超限。
 ///
-/// 反向对照：把 `super::limit::tail_bytes` 改回 `crate::text::truncate_bytes`，
+/// 反向对照：把 `super::limit::tail_bytes` 改回 `crate::platform::text::truncate_bytes`，
 /// 下面的 `contains("error:")` 立即变红。
 #[test]
 fn truncate_字节兜底保留尾部报错() {

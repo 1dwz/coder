@@ -878,7 +878,7 @@ async fn read_file_行范围_utf16大文件按码元切行() {
 ///
 /// 为什么不断言「一定是 GBK / 正文一定是中文」：实测 chardetng 对大 GBK 文件会猜成
 /// `windows-1252`（4/16/64/256 KiB 样本全错），那是检测精度局限（见
-/// `crate::encoding::guess_encoding` 与 `.coder/memory/读工具与编码探测.md`）。
+/// `crate::platform::encoding::guess_encoding` 与 `.coder/memory/读工具与编码探测.md`）。
 /// 而**行号与内容必须同源**：同一个文件走整份解码与走行范围流式解码，
 /// 拿到的正文得逐字一致，否则模型会拿着错位的行号去 `edit_file`。
 #[tokio::test]
@@ -909,7 +909,7 @@ async fn read_file_行范围_非UTF8与整份路径同源() {
     );
 
     // 同源：同一行在两条路径上逐字一致（不管检测结 guess 成什么）
-    let whole = crate::encoding::decode_file_bytes(&gbk);
+    let whole = crate::platform::encoding::decode_file_bytes(&gbk);
     let want = whole
         .text
         .lines()

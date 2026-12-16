@@ -73,7 +73,7 @@ pub fn write_full(text: &str, tool: &str) -> Option<String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("tool-{ms}-{seq:04}-{}.txt", safe_stem(tool)));
-    crate::text::write_atomic(&path, text).ok()?;
+    crate::platform::text::write_atomic(&path, text).ok()?;
     Some(path.to_string_lossy().into_owned())
 }
 
@@ -108,7 +108,11 @@ pub fn cleanup_tool_outputs(older_than: std::time::Duration) -> usize {
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(older_than) else {
         return 0;
     };
-    crate::tempfiles::purge_matching_in(&dir(), cutoff, crate::tempfiles::is_tool_output_file)
+    crate::platform::tempfiles::purge_matching_in(
+        &dir(),
+        cutoff,
+        crate::platform::tempfiles::is_tool_output_file,
+    )
 }
 
 /// 一个 `stored` 路径是否**真的会被某条回收判据认领**。
@@ -135,8 +139,8 @@ pub fn is_reclaimable(stored: &str) -> bool {
     };
     let in_tool = parent == dir();
     let in_shell = parent == crate::tools::exec::spill_dir();
-    (in_tool && crate::tempfiles::is_tool_output_file(name))
-        || (in_shell && crate::tempfiles::is_spill_file(name))
+    (in_tool && crate::platform::tempfiles::is_tool_output_file(name))
+        || (in_shell && crate::platform::tempfiles::is_spill_file(name))
 }
 
 #[cfg(test)]
