@@ -9,9 +9,9 @@
  */
 import { useState } from 'react'
 
-import { api } from '../../lib/api'
-import { fmtAt, fmtRelative } from '../../lib/fmt'
-import { usePoll } from '../../lib/hooks'
+import { api } from '../../../api/client'
+import { fmtAt, fmtRelative } from '../../../text/fmt'
+import { usePoll } from '../../../state/hooks'
 import {
   ALL_DAYS,
   WEEKDAYS,
@@ -24,9 +24,9 @@ import {
   parseTime,
   validateForm,
   type IntervalUnit,
-} from '../../lib/schedule-draft'
-import type { SchedulePreview } from '../../lib/types'
-import { Badge, Button, Field, IconButton, Segmented } from '../kit'
+} from '../schedule-draft'
+import type { SchedulePreview } from '../../../api/types'
+import { Badge, Button, Field, IconButton, Segmented } from '../../../components/kit'
 
 type Form = {
   title: string

@@ -1,15 +1,15 @@
 /** 对话区：历史行 + live 块 + 目标条 + 输入区。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { api } from '../lib/api'
-import { fmtClock } from '../lib/fmt'
-import { describeError } from '../lib/hooks'
-import type { LiveState } from '../lib/live'
-import { buildRows, type Row } from '../lib/rows'
-import type { Goal, Msg, QueueItem, SessionRow } from '../lib/types'
+import { api } from '../../api/client'
+import { fmtClock } from '../../text/fmt'
+import { describeError } from '../../state/hooks'
+import type { LiveState } from '../../api/sse'
+import { buildRows, type Row } from './rows'
+import type { Goal, Msg, QueueItem, SessionRow } from '../../api/types'
 import { AssistantMessage, CheckpointRow, NoticeRow, ToolGroup, UserMessage } from './Message'
 import { Composer } from './Composer'
-import { Button, Spinner } from './kit'
+import { Button, Spinner } from '../../components/kit'
 import { ToolCard, type ToolData } from './ToolCard'
 
 function AskCard({

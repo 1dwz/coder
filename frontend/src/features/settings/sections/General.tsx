@@ -1,7 +1,7 @@
 /** 设置 → 通用：外观（只存本机）+ 局域网访问读数。 */
-import { api } from '../../lib/api'
-import { usePoll } from '../../lib/hooks'
-import { Field, Segmented } from '../kit'
+import { api } from '../../../api/client'
+import { usePoll } from '../../../state/hooks'
+import { Field, Segmented } from '../../../components/kit'
 
 export function General({
   theme,

@@ -1,10 +1,10 @@
 /** 设置 → 模型：进程级模型列表（名字 / 上游 id / 端点 / key / 窗口 / 输出上限）。 */
 import { useEffect, useState } from 'react'
 
-import { api } from '../../lib/api'
-import { describeError } from '../../lib/hooks'
-import type { ModelCfg, Settings as SettingsDto } from '../../lib/types'
-import { Button, Field, IconButton, Spinner } from '../kit'
+import { api } from '../../../api/client'
+import { describeError } from '../../../state/hooks'
+import type { ModelCfg, Settings as SettingsDto } from '../../../api/types'
+import { Button, Field, IconButton, Spinner } from '../../../components/kit'
 
 export function Models() {
   const [models, setModels] = useState<ModelCfg[] | null>(null)

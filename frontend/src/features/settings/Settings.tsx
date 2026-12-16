@@ -1,11 +1,11 @@
-/** 设置弹窗外壳：左侧分区导航 + 右侧正文。每个分区一个文件（都在 `ui/settings/`）。 */
-import { Agents } from './settings/Agents'
-import { Extensions } from './settings/Extensions'
-import { General } from './settings/General'
-import { Inventory } from './settings/Inventory'
-import { Models } from './settings/Models'
-import { Runtime } from './settings/Runtime'
-import { Schedules } from './settings/Schedules'
+/** 设置弹窗外壳：左侧分区导航 + 右侧正文。每个分区一个文件（都在 `sections/`）。 */
+import { Agents } from './sections/Agents'
+import { Extensions } from './sections/Extensions'
+import { General } from './sections/General'
+import { Inventory } from './sections/Inventory'
+import { Models } from './sections/Models'
+import { Runtime } from './sections/Runtime'
+import { Schedules } from './sections/Schedules'
 import type { SettingsTab } from './Settings.types'
 
 export type { SettingsTab }

@@ -1,8 +1,8 @@
 /** 设置 → 运行：服务端进程现场读数 + 常驻循环心跳（只读）。 */
-import { api } from '../../lib/api'
-import { fmtBytes } from '../../lib/fmt'
-import { usePoll } from '../../lib/hooks'
-import { Badge, Spinner } from '../kit'
+import { api } from '../../../api/client'
+import { fmtBytes } from '../../../text/fmt'
+import { usePoll } from '../../../state/hooks'
+import { Badge, Spinner } from '../../../components/kit'
 
 export function Runtime() {
   const { data } = usePoll(() => api.health(), [], 4000)

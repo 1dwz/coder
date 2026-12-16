@@ -7,7 +7,7 @@
  */
 import { useState } from 'react'
 
-import { asRecord, asString, diffLines, diffStats, fmtClock, type DiffRow } from '../lib/fmt'
+import { asRecord, asString, diffLines, diffStats, fmtClock, type DiffRow } from '../../text/fmt'
 
 export type ToolData = {
   tool: string

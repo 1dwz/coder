@@ -2,10 +2,10 @@
 import { useState } from 'react'
 import type { ReactNode } from 'react'
 
-import { api } from '../../lib/api'
-import { describeError, usePoll } from '../../lib/hooks'
-import type { McpServerRow, PluginRow } from '../../lib/types'
-import { Badge, Button, Toggle } from '../kit'
+import { api } from '../../../api/client'
+import { describeError, usePoll } from '../../../state/hooks'
+import type { McpServerRow, PluginRow } from '../../../api/types'
+import { Badge, Button, Toggle } from '../../../components/kit'
 
 function statusTone(status?: string): 'ok' | 'warn' | 'err' | 'dim' {
   if (status === 'connected') return 'ok'

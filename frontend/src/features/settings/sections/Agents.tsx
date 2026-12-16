@@ -6,10 +6,10 @@
  */
 import { useState } from 'react'
 
-import { api } from '../../lib/api'
-import { describeError, usePoll } from '../../lib/hooks'
-import type { AgentRow } from '../../lib/types'
-import { Badge, Button, Spinner } from '../kit'
+import { api } from '../../../api/client'
+import { describeError, usePoll } from '../../../state/hooks'
+import type { AgentRow } from '../../../api/types'
+import { Badge, Button, Spinner } from '../../../components/kit'
 
 function capsLabel(a: AgentRow): string | null {
   if (a.groups_declared && (a.groups ?? []).length === 0) return '无工作区工具'

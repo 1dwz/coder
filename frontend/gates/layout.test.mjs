@@ -24,9 +24,9 @@ import { readdirSync } from 'node:fs'
 const STYLE_FILES = readdirSync(join(ROOT, 'src/styles')).filter((f) => f.endsWith('.css')).sort()
 const CSS = STYLE_FILES.map((f) => strip(read(`src/styles/${f}`))).join('\n')
 const TOKENS = strip(read('src/styles/tokens.css'))
-const SIDEBAR = read('src/ui/Sidebar.tsx')
-const CHAT = read('src/ui/Chat.tsx')
-const KIT = read('src/ui/kit.tsx')
+const SIDEBAR = read('src/features/sidebar/Sidebar.tsx')
+const CHAT = read('src/features/chat/Chat.tsx')
+const KIT = read('src/components/kit.tsx')
 
 function rule(css, selector) {
   const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

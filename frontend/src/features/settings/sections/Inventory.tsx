@@ -7,11 +7,11 @@
  */
 import { useMemo, useState } from 'react'
 
-import { api } from '../../lib/api'
-import { fmtBytes } from '../../lib/fmt'
-import { usePoll } from '../../lib/hooks'
-import type { RuleRow, ToolRow } from '../../lib/types'
-import { Badge, Field, Spinner } from '../kit'
+import { api } from '../../../api/client'
+import { fmtBytes } from '../../../text/fmt'
+import { usePoll } from '../../../state/hooks'
+import type { RuleRow, ToolRow } from '../../../api/types'
+import { Badge, Field, Spinner } from '../../../components/kit'
 
 const APPLY_LABEL: Record<string, string> = {
   always: '总是注入',

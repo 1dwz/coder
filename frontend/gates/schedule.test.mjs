@@ -1,5 +1,5 @@
 /**
- * 门禁：计划任务式排期 ⇄ cron 的映射（`src/lib/schedule-draft.ts`）。
+ * 门禁：计划任务式排期 ⇄ cron 的映射（`src/features/settings/schedule-draft.ts`）。
  *
  * 为什么值得一道门禁：这段映射错了不会报错，只会「按错误的时间跑任务」——例如把
  * 「周一至周五」写成 `*`（天天跑）、把周日的 `0` 当成周一（差一天）、把多个时间点的
@@ -20,7 +20,7 @@ import {
   normalizeTimes,
   timesFromCron,
   validateForm,
-} from '../src/lib/schedule-draft.ts'
+} from '../src/features/settings/schedule-draft.ts'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])

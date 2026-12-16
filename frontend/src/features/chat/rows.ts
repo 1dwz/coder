@@ -1,5 +1,5 @@
 /** 消息 → 渲染行（纯函数，可单测）。一轮 = 两次用户发言之间。 */
-import type { Msg } from './types'
+import type { Msg } from '../../api/types'
 
 export type Row =
   | { kind: 'user'; m: Msg; key: string; head: boolean }

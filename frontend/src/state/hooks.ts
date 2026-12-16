@@ -7,9 +7,9 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { ApiError, api } from './api'
-import { openRun, type LiveState } from './live'
-import type { Goal, Msg, QueueItem, SessionRow, Tokens } from './types'
+import { ApiError, api } from '../api/client'
+import { openRun, type LiveState } from '../api/sse'
+import type { Goal, Msg, QueueItem, SessionRow, Tokens } from '../api/types'
 
 export type Conn = 'online' | 'offline' | 'degraded'
 

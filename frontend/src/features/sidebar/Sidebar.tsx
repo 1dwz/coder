@@ -1,11 +1,11 @@
 /** 左侧栏：新建会话、搜索、按工作区分组的会话列表、设置入口。 */
 import { useMemo, useState } from 'react'
 
-import { api } from '../lib/api'
-import { baseName, fmtWhen } from '../lib/fmt'
-import { describeError } from '../lib/hooks'
-import type { SessionRow } from '../lib/types'
-import { Button, IconButton } from './kit'
+import { api } from '../../api/client'
+import { baseName, fmtWhen } from '../../text/fmt'
+import { describeError } from '../../state/hooks'
+import type { SessionRow } from '../../api/types'
+import { Button, IconButton } from '../../components/kit'
 
 export function Sidebar({
   sessions,

@@ -1,41 +1,18 @@
 /** 应用外壳：路由 / 主题 / 连接态 / 口令门 / 侧栏抽屉 / 设置弹窗。 */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
-import { AUTH_REQUIRED, api } from './lib/api'
-import { fmtTokens } from './lib/fmt'
-import { useGoal, useMessages, useQueue, useRun, useSessions, useTokens } from './lib/hooks'
-import type { SessionRow } from './lib/types'
-import { Aside } from './ui/Aside'
-import { Chat } from './ui/Chat'
-import { Settings, type SettingsTab } from './ui/Settings'
-import { Sidebar } from './ui/Sidebar'
-import { Badge, Button, IconButton, Modal } from './ui/kit'
-
-/**
- * 路由。设置弹窗**带着当前会话**（`/settings?s=<id>`）：能力清单、角色选用、定时任务表单
- * 都按会话取工作区，丢掉它就会变成「同一个人在这个页面上看到两份不同的能力」。
- */
-type Route = { view: 'chat'; id: string | null } | { view: 'settings'; id: string | null }
-
-function parseRoute(): Route {
-  const m = /^\/s\/([^/]+?)\/?$/.exec(window.location.pathname)
-  if (m) return { view: 'chat', id: decodeURIComponent(m[1]!) }
-  if (window.location.pathname.startsWith('/settings')) {
-    const s = new URLSearchParams(window.location.search).get('s')
-    return { view: 'settings', id: s || null }
-  }
-  return { view: 'chat', id: null }
-}
-
-const PREF = { theme: 'coder.theme', density: 'coder.density', font: 'coder.fontScale' }
-
-function readPref(key: string, fallback: string): string {
-  try {
-    return localStorage.getItem(key) ?? fallback
-  } catch {
-    return fallback
-  }
-}
+import { AUTH_REQUIRED, api } from '../api/client'
+import { fmtTokens } from '../text/fmt'
+import { useGoal, useMessages, useQueue, useRun, useSessions, useTokens } from '../state/hooks'
+import type { SessionRow } from '../api/types'
+import { Aside } from '../features/panels/Aside'
+import { Chat } from '../features/chat/Chat'
+import { Settings, type SettingsTab } from '../features/settings/Settings'
+import { Sidebar } from '../features/sidebar/Sidebar'
+import { Badge, Button, IconButton, Modal } from '../components/kit'
+import { Gate } from './Gate'
+import { PREF, readPref } from './prefs'
+import { parseRoute, routeUrl, type Route } from './router'
 
 export function App() {
   const [route, setRoute] = useState<Route>(parseRoute)
@@ -118,15 +95,7 @@ export function App() {
   }, [])
 
   const go = useCallback((next: Route) => {
-    const url =
-      next.view === 'settings'
-        ? next.id
-          ? `/settings?s=${encodeURIComponent(next.id)}`
-          : '/settings'
-        : next.id
-          ? `/s/${encodeURIComponent(next.id)}`
-          : '/'
-    window.history.pushState({}, '', url)
+    window.history.pushState({}, '', routeUrl(next))
     setRoute(next)
     setDrawer(false)
   }, [])
@@ -282,51 +251,3 @@ export function App() {
   )
 }
 
-/** 局域网口令门：覆盖在一切之上（此刻背后每一块都是 401）。 */
-function Gate({ onPass }: { onPass: () => void }) {
-  const [token, setToken] = useState('')
-  const [err, setErr] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  return (
-    <div className="gate">
-      <form
-        className="gate__card"
-        onSubmit={async (e) => {
-          e.preventDefault()
-          setBusy(true)
-          setErr(null)
-          try {
-            await api.login(token.trim())
-            onPass()
-            window.location.reload()
-          } catch (e2) {
-            setErr(e2 instanceof Error ? e2.message : String(e2))
-          } finally {
-            setBusy(false)
-          }
-        }}
-      >
-        <h1>需要口令</h1>
-        <p>这台设备通过局域网访问，请输入服务端「设置 → 通用」里显示的访问口令。</p>
-        <input
-          type="password"
-          value={token}
-          autoFocus
-          placeholder="访问口令"
-          onChange={(e) => setToken(e.target.value)}
-          style={{
-            padding: '10px 14px',
-            borderRadius: 12,
-            border: '1px solid var(--line)',
-            background: 'var(--bg)',
-            color: 'var(--text)',
-          }}
-        />
-        {err ? <p className="gate__err">{err}</p> : null}
-        <Button tone="primary" type="submit" disabled={busy || !token.trim()}>
-          {busy ? '验证中…' : '进入'}
-        </Button>
-      </form>
-    </div>
-  )
-}

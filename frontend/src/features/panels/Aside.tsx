@@ -1,10 +1,10 @@
 /** 右栏：待办 / 队友 / 后台任务 / Git / 运行时读数。全部是服务端读数，客户端只投影。 */
 import { useState } from 'react'
 
-import { api } from '../lib/api'
-import { fmtAt, fmtBytes, fmtDuration } from '../lib/fmt'
-import { describeError, usePoll } from '../lib/hooks'
-import type { GitView, SessionRow, SubagentRow, TaskRow } from '../lib/types'
+import { api } from '../../api/client'
+import { fmtAt, fmtBytes, fmtDuration } from '../../text/fmt'
+import { describeError, usePoll } from '../../state/hooks'
+import type { GitView, SessionRow, SubagentRow, TaskRow } from '../../api/types'
 
 const MARK: Record<string, string> = {
   pending: '○',

@@ -18,7 +18,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
-const TS = readFileSync(join(ROOT, 'frontend/src/lib/types.ts'), 'utf8')
+const TS = readFileSync(join(ROOT, 'frontend/src/api/types.ts'), 'utf8')
 
 const read = (rel) => readFileSync(join(ROOT, rel), 'utf8')
 

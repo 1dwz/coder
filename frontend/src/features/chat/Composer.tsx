@@ -1,11 +1,11 @@
 /** 输入区：草稿 / 附图 / @ 与 / 补全 / 发送·排队·插入·停止 / 优化指令 / 压缩上下文 / 会话模型。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { api, type ImagePart } from '../lib/api'
-import { describeError } from '../lib/hooks'
-import type { LiveState } from '../lib/live'
-import type { CommandCfg, ModelCfg, SessionRow } from '../lib/types'
-import { Button, Spinner } from './kit'
+import { api, type ImagePart } from '../../api/client'
+import { describeError } from '../../state/hooks'
+import type { LiveState } from '../../api/sse'
+import type { CommandCfg, ModelCfg, SessionRow } from '../../api/types'
+import { Button, Spinner } from '../../components/kit'
 
 /** 草稿按会话隔离，切来切去不丢（模块级，随页面生命周期存活）。 */
 const DRAFTS = new Map<string, string>()

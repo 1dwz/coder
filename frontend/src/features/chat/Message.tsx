@@ -1,11 +1,11 @@
 /** 一行消息的渲染：用户气泡 / 模型正文 + 思考 / 回注 / 检查点 / 工具组。 */
 import { useMemo } from 'react'
 
-import { fmtClock } from '../lib/fmt'
-import { renderMarkdown } from '../lib/md'
-import type { Msg } from '../lib/types'
+import { fmtClock } from '../../text/fmt'
+import { renderMarkdown } from '../../text/md'
+import type { Msg } from '../../api/types'
 import { ToolCard, type ToolData } from './ToolCard'
-import { Button } from './kit'
+import { Button } from '../../components/kit'
 
 function imagesOf(m: Msg): string[] {
   if (!m.images) return []

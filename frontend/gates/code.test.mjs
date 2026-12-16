@@ -2,8 +2,9 @@
  * 门禁：代码卫生。判据都是"改了会留下长期成本"的形态，不查风格。
  *
  * ① 单文件 ≤ 700 行：超过就该按关心点拆（本仓曾出现过 1400 行的单文件，改一处要读全文）；
- * ② 依赖方向：`lib/**` 不得 import `ui/**` 或 `App`（数据层不认识组件），
- *    `ui/kit.tsx` 不得 import `lib/**`（纯控件只吃 props）；
+ * ② 依赖方向：`api/**` / `text/**` 是纯层（不出网到 react，不认识组件），
+ *    `state/**` 不认识组件，`components/**` 只吃 props；
+ *    `features/**` 可以向下用这些层，反向依赖由本条拦住；
  * ③ 不留 `console.log`：调试输出会进生产包，且会与真正的错误日志混在一起；
  * ④ 不使用 `any`：`strict` 打开后 `any` 是唯一的逃生口，一处出现整条链路失去类型保护；
  * ⑤ 状态提示必须走 UI（`alert` 只在两处明确的人机确认里允许）。
@@ -45,23 +46,24 @@ t(`① 单文件 ≤ ${MAX_LINES} 行`, () => {
   assert.deepEqual(bad, [], `这些文件太长，按关心点拆开：\n  ${bad.join('\n  ')}`)
 })
 
-t('② 依赖方向：数据层不 import 组件；纯控件不 import 数据层', () => {
+t('② 依赖方向：api/text 纯、state 不认识组件、components 只吃 props', () => {
   const bad = []
+  const hits = (i, dirs) => new RegExp(`(^|/)(${dirs.join('|')})/`).test(i)
   for (const f of files.filter((x) => x.endsWith('.ts') || x.endsWith('.tsx'))) {
     const name = rel(f)
-    const text = read(f)
-    const imports = [...text.matchAll(/from\s+'([^']+)'/g)].map((m) => m[1])
-    if (name.startsWith('lib/')) {
-      for (const i of imports) {
-        if (i.includes('/ui/') || i.startsWith('./ui/') || i.includes('App')) {
-          bad.push(`${name} → ${i}（数据层不该认识组件）`)
-        }
-      }
+    const imports = [...read(f).matchAll(/from\s+'([^']+)'/g)].map((m) => m[1])
+    const reject = (why, pred) => {
+      for (const i of imports) if (pred(i)) bad.push(`${name} → ${i}（${why}）`)
     }
-    if (name === 'ui/kit.tsx') {
-      for (const i of imports) {
-        if (i.includes('lib/')) bad.push(`${name} → ${i}（纯控件只吃 props）`)
-      }
+    if (name.startsWith('api/') || name.startsWith('text/')) {
+      reject('出网 / 纯文本层不 import react', (i) => i === 'react' || i.startsWith('react-dom'))
+      reject('数据层不认识组件', (i) => hits(i, ['state', 'features', 'components', 'app']))
+    }
+    if (name.startsWith('state/')) {
+      reject('状态层不认识组件', (i) => hits(i, ['features', 'components', 'app']))
+    }
+    if (name.startsWith('components/')) {
+      reject('纯控件只吃 props', (i) => hits(i, ['api', 'state', 'features', 'app']))
     }
   }
   assert.deepEqual(bad, [], `依赖方向被打破：\n  ${bad.join('\n  ')}`)
