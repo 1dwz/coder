@@ -104,7 +104,7 @@ Invoke-RestMethod -Method Delete -Uri "$Base/api/sessions/$sid" -TimeoutSec 15 |
 # ---------- ② 运行中补入：补入正文必须恰好落成一条用户消息 ----------
 Write-Host '② 运行中补入'
 $sid = New-Session
-$R = Send-Chat $sid '读 crates/app/src/text.rs 的第 1 到第 20 行，然后用一句话总结。'
+$R = Send-Chat $sid '读 crates/app/src/platform/text.rs 的第 1 到第 20 行，然后用一句话总结。'
 Start-Sleep -Seconds 3
 $null = Invoke-RestMethod -Method Post -Uri "$Base/api/runs/$($R.id)/input" -ContentType 'application/json' `
     -Body (@{ content = '补充要求：总结里必须出现「补充已收到」四个字。' } | ConvertTo-Json) -TimeoutSec 20
@@ -117,7 +117,7 @@ Invoke-RestMethod -Method Delete -Uri "$Base/api/sessions/$sid" -TimeoutSec 15 |
 # ---------- ③ 回退的三档客户端错误 + 正路径 ----------
 Write-Host '③ 回退判据'
 $sid = New-Session
-$run = Send-Chat $sid '读 crates/app/src/text.rs 的第 1 到第 10 行，用一句话总结。'
+$run = Send-Chat $sid '读 crates/app/src/platform/text.rs 的第 1 到第 10 行，用一句话总结。'
 $firstUser = @(Messages $sid | Where-Object { $_.role -eq 'user' })[0]
 $code = StatusOf 'Post' "$Base/api/sessions/$sid/rewind" @{ message_id = [int]$firstUser.id }
 Check '回退：有活跃任务 → 409' ($code -eq 409) "HTTP $code"
@@ -208,7 +208,7 @@ function GoalCmd($sid, $command) {
         -Body (@{ command = $command } | ConvertTo-Json) -TimeoutSec 40
 }
 function GoalOf($sid) { (Invoke-RestMethod -Uri "$Base/api/sessions/$sid/goal" -TimeoutSec 15).goal }
-$null = GoalCmd $sid '/goal 读 crates/app/src/text.rs 的第 1 到第 5 行，复述第 1 行原文。--turns 1'
+$null = GoalCmd $sid '/goal 读 crates/app/src/platform/text.rs 的第 1 到第 5 行，复述第 1 行原文。--turns 1'
 Start-Sleep -Milliseconds 800
 $g1 = GoalOf $sid
 Check '目标：set 之后 active 且 --turns 生效' ($g1.status -eq 'active' -and [int]$g1.max_turns -eq 1) "status=$($g1.status) turns=$($g1.turns_used)/$($g1.max_turns)"

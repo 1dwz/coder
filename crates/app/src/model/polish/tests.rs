@@ -588,7 +588,7 @@ async fn stub_gateway(
                                 "function": {
                                     "name": forced,
                                     "arguments": serde_json::json!({
-                                        "instruction": "把 crates/app/src/polish.rs 的超时预算写成常量"
+                                        "instruction": "把 crates/app/src/model/polish.rs 的超时预算写成常量"
                                     }).to_string()
                                 }
                             }]
@@ -758,7 +758,7 @@ async fn 端到端强制单个工具并取回结构化产物() {
 
     let out = optimize(&state, &sid, "把超时改成常量").await.unwrap();
     assert_eq!(
-        out.instruction, "把 crates/app/src/polish.rs 的超时预算写成常量",
+        out.instruction, "把 crates/app/src/model/polish.rs 的超时预算写成常量",
         "产物必须来自工具参数"
     );
     assert!(out.via_tool, "走的必须是工具路径");
@@ -953,7 +953,7 @@ async fn 优化走自己绑定的模型而不是主对话的() {
     let out = optimize(&state, &sid, "把 A 改成 B").await.unwrap();
     assert_eq!(
         out.instruction,
-        "把 crates/app/src/polish.rs 的超时预算写成常量"
+        "把 crates/app/src/model/polish.rs 的超时预算写成常量"
     );
     assert_eq!(
         bodies.lock().unwrap().len(),

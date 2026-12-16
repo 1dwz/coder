@@ -140,5 +140,5 @@ if ($Apply) {
 # 当前构建是否还有效：给一句可执行的确认命令，而不是让人凭感觉
 Write-Host ''
 Write-Host '清理是安全的判据（改一行后应仍是增量速度，不是全量重编）：' -ForegroundColor DarkGray
-Write-Host '    Add-Content crates/app/src/text.rs "`n// probe"; cargo test -p app --lib --no-run' -ForegroundColor DarkGray
+Write-Host '    Add-Content crates/app/src/platform/text.rs "`n// probe"; cargo test -p app --lib --no-run' -ForegroundColor DarkGray
 Write-Host '    预期 ~15s（增量）；若 ~70s 说明清掉了在用的缓存' -ForegroundColor DarkGray

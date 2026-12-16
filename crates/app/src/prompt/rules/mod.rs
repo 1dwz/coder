@@ -50,9 +50,9 @@
 //!
 //! | 内容 | 落点 |
 //! |---|---|
-//! | **基础规则**（优先级 / 执行纪律 / 记忆 / AGENTS.md / 子代理 / 工具）：换任何角色都不许丢 | `crates/app/src/rules/builtin/base/`（[`builtin::BASE_SYSTEM_RULES`]，**任何角色都在场的 base 段**，改完必须重编部署） |
-//! | 身份与人格（这个人是谁、语气、锚定） | `crates/app/src/prompt_builtin/Default.md`（`include_str!` 进 role 段，**改完必须重编部署**） |
-//! | 规则 / 记忆的机制怎么工作（写在哪、怎么触发、同名怎么覆盖） | `crates/app/src/prompt_builtin/mechanism.md`（`{{ mechanism }}` 进 `<rules>` 段末尾） |
+//! | **基础规则**（优先级 / 执行纪律 / 记忆 / AGENTS.md / 子代理 / 工具）：换任何角色都不许丢 | `crates/app/src/prompt/rules/builtin/base/`（[`builtin::BASE_SYSTEM_RULES`]，**任何角色都在场的 base 段**，改完必须重编部署） |
+//! | 身份与人格（这个人是谁、语气、锚定） | `crates/app/src/prompt/builtin/Default.md`（`include_str!` 进 role 段，**改完必须重编部署**） |
+//! | 规则 / 记忆的机制怎么工作（写在哪、怎么触发、同名怎么覆盖） | `crates/app/src/prompt/builtin/mechanism.md`（`{{ mechanism }}` 进 `<rules>` 段末尾） |
 //! | 只对本工作区生效的行为约束 | 工作区根 `AGENTS.md` 或 `.coder/rules/` 下的 `.md` |
 //!
 //! **基础规则与人格分居两个载体**（2026-12）：角色文件整份替换 role 段，纪律住在身份正文里

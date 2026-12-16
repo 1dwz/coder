@@ -1,7 +1,7 @@
 /**
  * 运行事件流（SSE）→ live 块。
  *
- * 契约在 `crates/app/src/event.rs`：每条帧是一个 JSON，`type` 是事件名，
+ * 契约在 `crates/app/src/contracts/event.rs`：每条帧是一个 JSON，`type` 是事件名，
  * `block_start/delta/done` 的 `data` 字段承载内容，`block_persisted`/`blocks_persisted`
  * 声明「这些块已经落成消息行」。
  *

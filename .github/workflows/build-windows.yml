@@ -19,7 +19,7 @@
 #
 #   ① **产物只能是 Windows 二进制**：`crates/app` 有 `cfg(windows)` 专属依赖
 #      （windows-sys 的 Job Object / Toolhelp），ubuntu 编不出可部署的 coder.exe。
-#   ② **dist 必须先于任何 cargo 步骤存在**：`crates/app/src/routes/mod.rs` 用
+#   ② **dist 必须先于任何 cargo 步骤存在**：`crates/app/src/api/routes/mod.rs` 用
 #      `#[folder = "../../frontend/dist"]` 把 dist 编进 exe（rust-embed），dist 缺失时
 #      clippy / test / build **全部**编译失败。所以 build job 先下载前端产物。
 #   ③ **缓存是验收标准，不是优化**：冷跑十几分钟全在 334 个 crate 的依赖编译上。
@@ -134,7 +134,7 @@ jobs:
         run: cargo build --release --workspace
 
       # 产物冒烟：证明 exe 真能跑起来（`--version` 在任何副作用之前返回，
-      # 见 crates/app/src/boot.rs），而不是「编译成功但启动即退」。
+      # 见 crates/app/src/boot/mod.rs），而不是「编译成功但启动即退」。
       - name: 产物冒烟（--version / --help）
         shell: pwsh
         run: |

@@ -214,7 +214,7 @@ impl BuiltinTools {
     /// 生产调用方：[`Self::new`]（建注册表）与 [`Self::builtin_tool_names`]（外部工具影子检测）。
     ///
     /// 这里只放**恒可用**的内置工具；条件性追加项（`use_skill` / `use_command` /
-    /// 目标工具）由 `tool_assembly` 按运行时判据追加。
+ /// 目标工具）由 `tools::assembly` 按运行时判据追加。
     fn builtin_defs() -> Vec<crate::contracts::ToolDef> {
         fs::defs()
             .into_iter()

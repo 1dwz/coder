@@ -11,7 +11,7 @@
 //! ```
 //!
 //! 项目根**不是一个进程级单例**：它与规则 / 记忆同一口径，按**当前会话的 cwd** 解析
-//! （`crates/app/src/agent/mod.rs` 的 `rules::collect(cwd)` 那一层）。
+//! （`crates/app/src/engine/agent/mod.rs` 的 `rules::collect(cwd)` 那一层）。
 //! 一个「按项目」的配置若在启动时加载成单例，它实际上就是全局级——换目录开会话时指向的
 //! 仍是启动目录，另有配置的工作区被完全忽略。因此本模块的**读路径一律带 `cwd`**，
 //! 条目按 [`McpServer::config_root`] 归属到各自的根。

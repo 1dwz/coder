@@ -2,7 +2,7 @@
  * 设置 → 定时：计划任务式的排期控件（间隔 / 定时）。
  *
  * 界面只说两件事：**每隔多久**，或**哪些天的哪几个时刻**。表达式由
- * `lib/schedule-draft.ts` 生成（纯函数、有门禁），排期是否成立由服务端
+ * `features/settings/schedule-draft.ts` 生成（纯函数、有门禁），排期是否成立由服务端
  * `POST /api/schedules/preview` 回答——前端不另写一份 cron 解析。
  *
  * 字段名按后端 `ScheduledTask` 来：`title` / `prompt` / `kind` / `spec`，时间是 Unix 秒。

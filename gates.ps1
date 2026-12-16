@@ -43,12 +43,11 @@ $GateSteps = @(
     # 「tsc 覆盖一切」只是文档里的一句话，没有任何门禁在执行它。
     @{ Name = '前端类型检查（tsc）';     Cmd = 'npm';   Args = @('run', 'typecheck'); Dir = 'frontend';
        Globs = @('frontend/**'); Weight = 20 }
-    # 前端门禁读的东西**比 `frontend/` 宽**：`refIntegrity` 读 `.coder/memory` / `.coder/rules` /
-    # `docs/` / `AGENTS.md`，`instructionDedup` 读 `AGENTS.md` 与内置规则，`architectureDoc`
-    # 读 `docs/DESIGN-*.md`。所以这几个路径必须落进本步骤的 Globs，否则「只改了记忆」的改动会
-    # 被 `-Changed` 判成「没有步骤需要跑」——那正是假绿。
+    # 前端门禁只读 `frontend/**`：旧树那批读 `.coder/memory` / `docs/` / `AGENTS.md` 的门禁
+    # （`refIntegrity` / `instructionDedup` / `architectureDoc`）已随 2026-12 重写删除。
+    # 因此文档改动不再触发本步骤——文档同步现在靠人工审，不要假装有机械判据。
     @{ Name = '前端契约测试 + 静态检查'; Cmd = 'npm';   Args = @('test'); Dir = 'frontend';
-       Globs = @('frontend/**', 'docs/**', '.coder/**', 'AGENTS.md'); Weight = 130 }
+       Globs = @('frontend/**'); Weight = 130 }
     # 前端端到端（旧树的「重启窗口 → 失联横幅 → 自动收起」）**已随 2026-12 整份重写删除**：
     # `npm run test:e2e` / `gates/e2e-smoke.mjs` 不存在了，留着这一行只会让 `check.ps1` 永久红
     # （而一条永久红的门禁会训练出「整张表都不看」的习惯）。当前的失联提示是顶栏那个

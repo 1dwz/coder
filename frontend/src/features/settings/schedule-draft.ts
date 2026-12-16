@@ -1,9 +1,9 @@
 /**
  * 定时任务的「计划任务式」排期：间隔 ⇄ 分段，全部是纯函数（可单测、可被门禁直接跑）。
  *
- * 后端只认两样东西（`crates/app/src/schedule/mod.rs`）：
+ * 后端只认两样东西（`crates/app/src/engine/schedule/mod.rs`）：
  * - `kind: interval` + `spec: 秒数`（60 秒 – 366 天）
- * - `kind: cron` + `spec: 5 字段表达式`（`crates/app/src/schedule/cron.rs`）
+ * - `kind: cron` + `spec: 5 字段表达式`（`crates/app/src/engine/schedule/cron.rs`）
  *
  * 界面上的「每 10 分钟」与「每天 10:00 / 12:00 / 15:00，周一至周五」都只是这两种形式的
  * 两种说法。映射只有这一份实现：写成两处就会出现「界面上看到 10:00、实际跑 9:00」。
