@@ -1,17 +1,164 @@
-//! 交给改写器的上下文组装：两种场景、按轮裁剪、会话上下文的三类事实。
+//! 交给改写器的上下文：两种场景、按轮裁剪、会话上下文的三类事实与全部预算常量。
 //!
 //! 为什么单独一个文件：`polish.rs` 的主体是「一次调用的生命周期」（prepare → finish →
 //! 追问 → 判定 → 确定性删除），而本节只回答一个问题——**这次点击该让模型看到什么**。
-//! 两者改动理由完全不同，混在一个文件里会让 `fileSize` 的 1200 行上限先撞上来。
+//! 两者改动理由完全不同，混在一个文件里会让两处改动互相牵着走。
 //!
-//! 搬出来**语义一行未改**：段序、预算口径、判据、常量值全部照搬（只把
-//! `crate::model::polish::` 换成了 `super::`）。
+//! 预算常量也住在这里：它们与裁剪判据是同一件事（改常量必须同时看
+//! [`render_session_context`] 的分配顺序），分居两处迟早出现「常量改了、口径没跟上」。
+//!
+//! 搬进来时**语义一行未改**：段序、预算口径、判据、常量值全部照搬。
 
-use super::{
-    ContextItemKind, ContextParts, ContextRow, Scene, MAX_CONTEXT_IMAGES, MAX_RAW_CHARS,
-    MAX_RECENT_CHARS, MAX_SESSION_ROWS, PER_ITEM_CHARS, PER_TURN_ITEMS, RECENT_TURNS,
-};
+use super::MAX_INSTRUCTION_CHARS;
 use crate::platform::state::SharedState;
+
+/// 拼进 system 的「会话上下文」预算（字符）。
+///
+/// 为什么是 4000：它要装下 [`RECENT_TURNS`] 轮的「用户说过的 + 提问决策 + 交付摘要」，
+/// 而每项已按 [`PER_ITEM_CHARS`] 截过。实测本机一段三轮对话拼出来 1.5k～3k 字符。
+/// 名字保留 `MAX_RECENT_CHARS`（上一版叫这个）：它是同一笔预算，只是粒度从「条」改成了「轮」。
+const MAX_RECENT_CHARS: usize = 4_000;
+/// 会话上下文最多回溯多少轮「用户输入」（一轮 = 一条 user 正文及其后的工具与结论）。
+/// 不按消息条数取：一轮里可能夹着几十条工具消息，按条数取会让「最近几轮」变成
+/// 「最近半轮」。按轮取才是「当前意图」的正确粒度。
+pub(crate) const RECENT_TURNS: usize = 3;
+/// 每轮最多带几条附带事实（提问决策 / 结论 / 助手正文）。
+const PER_TURN_ITEMS: usize = 4;
+/// 每条附带事实的截断长度（字符）：提问的选项、结论卡的块都可能很长。
+pub(crate) const PER_ITEM_CHARS: usize = 600;
+/// 会话上下文的总预算（字符）。与 [`MAX_RECENT_CHARS`] 同值，分两处是因为语义不同：
+/// 后者是上一版的名字（预算口径），前者是裁剪侧实际用的那个名字。
+#[cfg(test)]
+pub(crate) const MAX_SESSION_CONTEXT_CHARS: usize = MAX_RECENT_CHARS;
+/// 会话上下文的**行数上限**（防御性兜底）。
+///
+/// 真正的选择依据是「轮」，行数只防一个极端：一轮里的提问 / 结论异常多时不要把整段历史
+/// 读回来。超过它时 `recent_context_messages` 的 `LIMIT` 会截断。
+const MAX_SESSION_ROWS: usize = RECENT_TURNS * (PER_TURN_ITEMS + 1) * 4;
+/// 一次改写最多附带几张历史图（含当前草稿里的）。
+///
+/// 取 4：多数「看图改指令」的场景是一两张截图 + 一两条补充，而 4 张大图的请求体已经是
+/// 几 MB 量级。超过就只取**最近的**几张（信息密度最高的那几张）。
+pub(crate) const MAX_CONTEXT_IMAGES: usize = 4;
+/// 「## 用户原始指令」段的上限（字符）。它通常就是输入框里那句话（已限 8000），
+/// 这里再兜一道，避免调用方绕过 `MAX_INSTRUCTION_CHARS` 直接调 `build_context`。
+const MAX_RAW_CHARS: usize = MAX_INSTRUCTION_CHARS;
+
+/// 拼进 system 的上下文 + 「里面有没有实质内容」。
+///
+/// 两件事**一次算出来**：判据要复用同一批渲染结果（规则 / 记忆 / 会话上下文 / 原始指令），
+/// 各算一遍就是三次读盘 + 两次查库（会话上下文走 SQL），而 `prepare` 在
+/// `spawn_blocking` 里跑、持着单连接锁。
+///
+/// 返回的 bool 只统计**实质内容**，不含「## 工作区」那一行路径——详见 [`super::Optimized::has_context`]。
+#[derive(Debug, Default)]
+pub struct ContextParts {
+    pub text: String,
+    pub substantive: bool,
+    /// 这次给模型看的是哪种场景（`New` / `InSession`），供日志与调用方读数。
+    pub scene: Scene,
+}
+
+/// 两种上下文场景——**判据是「这个会话有没有历史」，不是「输入框里有没有字」**。
+///
+/// 分开的理由：新开会话时用户打的往往是第一句话，多塞任何东西都是噪声；而会话中
+/// 用户打的往往是「接着说」的半句话，缺了前几轮就有歧义。两者的段集合因此不同，
+/// 但**公共部分（工作区 / 规则 / 记忆 / 原始指令）完全同一份实现**——不复制粘贴。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scene {
+    /// 新开会话：`AGENTS.md` + 规则 + 记忆 + 用户原始指令。
+    #[default]
+    New,
+    /// 会话中：上面四样 + **会话上下文**（最近几轮用户输入 / 提问决策 / 结论）。
+    InSession,
+}
+
+impl Scene {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scene::New => "new",
+            Scene::InSession => "in_session",
+        }
+    }
+}
+
+/// 会话上下文原料的一行（形状定义在 db::types，查询也在 db）。
+pub use crate::platform::db::ContextRow;
+
+/// 会话上下文里可以出现的一类事实。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextItemKind {
+    /// 用户输入（一轮的开头）
+    UserInput,
+    /// `ask_user_question` 的问与答（用户替模型做的**决定**）
+    Ask,
+    /// `finish_task` 交出的结论（上一轮交付了什么）
+    Finish,
+    /// 助手的普通正文（没调工具就直接回车的那句）
+    AssistantText,
+}
+
+/// 一条已裁剪的历史事实（只留渲染需要的部分）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextItem {
+    pub kind: ContextItemKind,
+    pub body: String,
+}
+
+impl ContextItem {
+    fn render(&self) -> String {
+        match self.kind {
+            ContextItemKind::UserInput => format!("- 用户：{}", self.body),
+            ContextItemKind::Ask => format!("- 提问与决策：{}", self.body),
+            ContextItemKind::Finish => format!("- 上一轮交付：{}", self.body),
+            ContextItemKind::AssistantText => format!("- 助手：{}", self.body),
+        }
+    }
+}
+
+impl ContextRow {
+    /// 这一行能不能成为会话上下文的一项；不能则返回 `None`（工具结果、注入段等）。
+    fn as_context_item(&self) -> Option<ContextItem> {
+        match self.role.as_str() {
+            "user" => Some(ContextItem {
+                kind: ContextItemKind::UserInput,
+                body: render_user_input(self)?,
+            }),
+            "assistant" => {
+                let body = self.content.trim();
+                if body.is_empty() {
+                    return None;
+                }
+                Some(ContextItem {
+                    kind: ContextItemKind::AssistantText,
+                    body: crate::platform::text::truncate_chars(body, PER_ITEM_CHARS),
+                })
+            }
+            "tool" => {
+                // 只收两类工具：提问（用户做的决定）与收尾（上一轮交付了什么）。
+                // 其它工具（读文件 / 跑命令）的结果对「改写这句话」没有信息量，且体积最大。
+                let name = self.tool_name.as_deref().unwrap_or_default();
+                let body = if name == crate::engine::ask::TOOL_NAME {
+                    render_ask_pair(self.tool_args.as_deref(), self.tool_result.as_deref())?
+                } else if name == crate::engine::finish::TOOL_NAME {
+                    render_finish(self.tool_args.as_deref())?
+                } else {
+                    return None;
+                };
+                let kind = if name == crate::engine::ask::TOOL_NAME {
+                    ContextItemKind::Ask
+                } else {
+                    ContextItemKind::Finish
+                };
+                Some(ContextItem {
+                    kind,
+                    body: crate::platform::text::truncate_chars(&body, PER_ITEM_CHARS),
+                })
+            }
+            _ => None,
+        }
+    }
+}
 
 /// 拼接交给改写器的上下文。**只有这一个入口**，两件事一次算出：
 ///

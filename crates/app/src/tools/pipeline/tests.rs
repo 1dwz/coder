@@ -139,7 +139,7 @@ fn 内置工具全部被显式分类() {
 ///
 /// 为什么需要单独一条（2026-11-20 实测出来的假绿）：上一条只遍历
 /// `BuiltinTools::builtin_tool_names()`，而条件性追加的工具根本不在那个清单里——
-/// 它们由 `tool_assembly::append_conditional_defs` 追加。把其中一个从
+/// 它们由 `tools::assembly::append_conditional_defs` 追加。把其中一个从
 /// `MUTATING_TOOLS` 里删掉再跑上一条，它照样全绿，于是「漏分类即红」这句注释对
 /// 一半的工具是不成立的。
 ///

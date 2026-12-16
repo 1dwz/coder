@@ -1,4 +1,4 @@
-//! `tool_assembly` 的契约测试：条件性工具的追加与去重。
+//! `tools::assembly` 的契约测试：条件性工具的追加与去重。
 
 use super::*;
 

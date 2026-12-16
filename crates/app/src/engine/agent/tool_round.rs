@@ -33,7 +33,7 @@ pub(super) async fn execute_tool_round(
     // 与 `with_cancel` 同属带外上下文——两者都从 sink / 调用参数就地取，不额外查库。
     // 子代理层级：本会话是不是子代理会话（`sessions.parent_session_id` 非空）。
     // 每工具轮查一次（与下面的 `skill_scope` 同一数量级），不是每个工具调用一次。
-    // 判据住 `subagent::is_subagent_session`：下发侧（`tool_assembly`）与这里同源。
+    // 判据住 `subagent::is_subagent_session`：下发侧（`tools::assembly`）与这里同源。
     // 两个用途共用这一个值：`ToolContext`（`request_teammate` 的深度闸门）与提问通道
     // （子代理拿不到 `AskHandle`，见下面构造 `call_ctx` 处）。
     let subagent_depth = u8::from(crate::engine::subagent::is_subagent_session(

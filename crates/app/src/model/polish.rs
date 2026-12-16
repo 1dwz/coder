@@ -13,7 +13,7 @@
 //!   （[`decide`]）。旧版的 `RULES` 把「含糊处写成『待确认：…』」当成正确写法教给模型，
 //!   于是用户拿到的往往是一条自己还得再做决定才能执行的草稿。
 //! - **弱模型的不合格要补救**：小参数量模型最常见的两种不合格是「产物为空 / 参数被截断」
-//!   与「产物里还留着提问」。一次追问（[`REPAIR_EMPTY`] / [`REPAIR_QUESTIONS`]）能用极小的
+//!   与「产物里还留着提问」。一次追问（[`repair::REPAIR_EMPTY`] / [`repair::REPAIR_QUESTIONS`]）能用极小的
 //!   额外开销把成功率拉回来；追问同样受同一个硬墙约束，且最多一次（[`POLISH_MAX_REPAIRS`]）。
 //! - **用哪个模型由用户定**：`settings::Purpose::Polish` 那条链（优化模型 → 默认模型 →
 //!   首个可用模型），绑定键是 `llm_polish_model`。它是短输出辅助调用，不该被迫跑在主对话
@@ -47,37 +47,6 @@ pub const MAX_INSTRUCTION_CHARS: usize = 8_000;
 /// 超限截断而不是报错——用户已经等了一次调用，此时把结果丢掉比给一份被截断的结果更糟。
 /// 它不做用户可见的「已截断」提示（[`crate::platform::text::truncate_chars`] 会补 `…`）。
 pub const MAX_OUTPUT_CHARS: usize = 20_000;
-/// 拼进 system 的「会话上下文」预算（字符）。
-///
-/// 为什么是 4000：它要装下 [`RECENT_TURNS`] 轮的「用户说过的 + 提问决策 + 交付摘要」，
-/// 而每项已按 [`PER_ITEM_CHARS`] 截过。实测本机一段三轮对话拼出来 1.5k～3k 字符。
-/// 名字保留 `MAX_RECENT_CHARS`（上一版叫这个）：它是同一笔预算，只是粒度从「条」改成了「轮」。
-const MAX_RECENT_CHARS: usize = 4_000;
-/// 会话上下文最多回溯多少轮「用户输入」（一轮 = 一条 user 正文及其后的工具与结论）。
-/// 不按消息条数取：一轮里可能夹着几十条工具消息，按条数取会让「最近几轮」变成
-/// 「最近半轮」。按轮取才是「当前意图」的正确粒度。
-const RECENT_TURNS: usize = 3;
-/// 每轮最多带几条附带事实（提问决策 / 结论 / 助手正文）。
-const PER_TURN_ITEMS: usize = 4;
-/// 每条附带事实的截断长度（字符）：提问的选项、结论卡的块都可能很长。
-const PER_ITEM_CHARS: usize = 600;
-/// 会话上下文的总预算（字符）。与 [`MAX_RECENT_CHARS`] 同值，分两处是因为语义不同：
-/// 后者是上一版的名字（预算口径），前者是裁剪侧实际用的那个名字。
-#[cfg(test)]
-pub(super) const MAX_SESSION_CONTEXT_CHARS: usize = MAX_RECENT_CHARS;
-/// 会话上下文的**行数上限**（防御性兜底）。
-///
-/// 真正的选择依据是「轮」，行数只防一个极端：一轮里的提问 / 结论异常多时不要把整段历史
-/// 读回来。超过它时 `recent_context_messages` 的 `LIMIT` 会截断。
-const MAX_SESSION_ROWS: usize = RECENT_TURNS * (PER_TURN_ITEMS + 1) * 4;
-/// 一次改写最多附带几张历史图（含当前草稿里的）。
-///
-/// 取 4：多数「看图改指令」的场景是一两张截图 + 一两条补充，而 4 张大图的请求体已经是
-/// 几 MB 量级。超过就只取**最近的**几张（信息密度最高的那几张）。
-pub const MAX_CONTEXT_IMAGES: usize = 4;
-/// 「## 用户原始指令」段的上限（字符）。它通常就是输入框里那句话（已限 8000），
-/// 这里再兜一道，避免调用方绕过 `MAX_INSTRUCTION_CHARS` 直接调 `build_context`。
-const MAX_RAW_CHARS: usize = MAX_INSTRUCTION_CHARS;
 
 /// **整笔**优化调用的硬时限（秒）：含重试等待与上游响应，从此算起。
 ///
@@ -159,20 +128,6 @@ const RULES: &str = "\
 不要改写大小写、不要补全成你以为的样子。
 - **语言跟随用户**：用户用中文就写中文，用英文就写英文。
 - **长度**：通常比原文略长即可；原文本来就清楚时，只做轻微整理，不要为了显得用力而膨胀。";
-
-/// 「上一版什么都没交」时的追问正文。
-///
-/// 写入常量而不是拼在调用处：弱模型的两类不合格需要**两句不同的纠正**，\
-/// 而两处的判据必须与 [`judge`] 同源——各自拼一句就会演变成「判据改了、文案没改」。
-const REPAIR_EMPTY: &str = "\
-上一版没有交回可用的改写正文。请只调用一次 `submit_optimized_instruction`，\
-把改写后的指令正文放进 `instruction` 参数；不要解释、不要提问、不要留空。";
-
-/// 「上一版里还留着提问 / 待确认」时的追问正文。
-const REPAIR_QUESTIONS: &str = "\
-上一版结果里还有向用户提问、或把选择丢回给用户的句子。请重写一遍：每一处含糊都由你选一个\
-最合理的做法写成明确要求，不得出现问号，不得写「是否需要…」「要不要…」「请你确认…」\
-「待确认」「由你决定」这类句子，只调用一次 `submit_optimized_instruction`。";
 
 /// 改写器 system 的固定部分（不含工作区上下文）。
 const POLISH_SYSTEM: &str = "\
@@ -299,7 +254,7 @@ pub fn prepare(
     );
 
     // `has_context` 只统计**实质内容**（规则 / 记忆 / 会话上下文），不含「## 工作区」那一行路径，
-    // 也不含「## 用户原始指令」——后者就是用户这句话本身（详 [`ContextParts`] 的注释）。
+    // 也不含「## 用户原始指令」——后者就是用户这句话本身（详 [`context::ContextParts`] 的注释）。
     let context = build_context(&session.cwd, state, session_id, raw);
     let has_context = context.substantive;
     let scene = context.scene;
@@ -666,476 +621,41 @@ pub(crate) fn off_thinking(
     )
 }
 
-/// 从一次回复里取出「可用的改写产物」，并回答它是不是从工具参数来的。
-///
-/// 优先级：工具参数 > 正文。两边跑的都是同一条 [`clean_output`]：降级（上游不认
-/// `tool_choice`）后走的仍是正文路径，那边「剥围栏 / 剥前言」必须保留。
-///
-/// 旧实现只认「整份 JSON 能解析 + 只有一个固定键名」，于是**弱模型**（小参数量、输出易被
-/// 截断、爱自己换键名）在参数形态上就会失败——用户看到的是「模型没有返回任何内容」，
-/// 而模型其实已经把正文写完了。宽容判据见 [`instruction_from_arguments`]。
-fn extract_output(reply: &ChatReply) -> (String, bool) {
-    if let Some(args) = reply
-        .message
-        .tool_calls
-        .as_ref()
-        .and_then(|calls| calls.iter().find(|c| c.function.name == TOOL_NAME))
-        .map(|c| c.function.arguments.as_str())
-    {
-        if let Some(text) = instruction_from_arguments(args) {
-            if !text.trim().is_empty() {
-                return (text, true);
-            }
-        }
-        tracing::warn!(
-            tool = TOOL_NAME,
-            args_chars = args.chars().count(),
-            "工具参数里没有可用的 instruction，回落正文"
-        );
-    }
-    let content = reply.message.content.as_deref().unwrap_or_default();
-    (instruction_from_content(content), false)
-}
-
-/// 产物可能出现的键名（按优先级）；旧实现只认第一个。
-///
-/// 为什么要兼容这些：小参数模型拿到 `{instruction: string}` 的 schema 后，实际输出里
-/// 写成 `text` / `content` / `optimized_instruction` 的比例实测很高——它们交的是**正确内容**，
-/// 只是键名不合契约。把它当「没有产物」丢掉，用户只能重试碰运气。
-const INSTRUCTION_KEYS: [&str; 8] = [
-    "instruction",
-    "optimized_instruction",
-    "optimizedInstruction",
-    "text",
-    "content",
-    "result",
-    "rewritten",
-    "prompt",
-];
-
-/// 从工具 `arguments` 里取改写正文，**尽量宽容**。
-///
-/// 实测的三种不合契约形态（它们在旧实现里都等于「没有产物」）：
-/// ① 参数被截断（`{"instruction": "把 A 改成 B`）：整份反序列化失败，但正文是完整的；
-/// ② 键名写成 `text` / `content` / `optimized_instruction`；
-/// ③ 直接把纯正文塞进 arguments（根本不写 JSON）。
-///
-/// 宽容的代价只是「多一轮尝试」，而反方向的代价是「用户重试一次、再花一次钱」。
-fn instruction_from_arguments(args: &str) -> Option<String> {
-    let raw = strip_whole_fence(args.trim());
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    // ① 整份是合法 JSON
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
-        // 整份就是一个 JSON 字符串（`"把 A 改成 B"`）：去掉那对引号与转义。
-        if let serde_json::Value::String(s) = &v {
-            if !s.trim().is_empty() {
-                return Some(s.clone());
-            }
-        }
-        if let Some(t) = text_from_json(&v) {
-            return Some(t);
-        }
-    }
-    // ② 前后有垃圾（模型把 JSON 包在说明里）：只取第一个 `{` 到最后一个 `}`
-    if let Some(t) = text_from_braced(raw) {
-        return Some(t);
-    }
-    // ③ 括号都没闭合（被截断）：从键名后面把字符串读出来
-    if let Some(t) = text_from_raw_key(raw) {
-        return Some(t);
-    }
-    // ④ 完全不是 JSON：模型把正文直接写进了 arguments，那它就是产物
-    if !raw.starts_with('{') {
-        return Some(raw.to_string());
-    }
-    None
-}
-
-/// 从已解析的 JSON 里取正文：先按 [`INSTRUCTION_KEYS`] 找，再接受「只有一个字符串值」的对象。
-fn text_from_json(v: &serde_json::Value) -> Option<String> {
-    let obj = v.as_object()?;
-    for key in INSTRUCTION_KEYS {
-        if let Some(x) = obj.get(key) {
-            match x {
-                serde_json::Value::String(s) if !s.trim().is_empty() => return Some(s.clone()),
-                serde_json::Value::String(_) | serde_json::Value::Null => {}
-                // 非字符串（数组 / 对象）也算「上游形状不守契约」：to_string 出来的内容
-                // 至少可读；直接丢掉会让用户以为模型什么都没交。
-                other => return Some(other.to_string()),
-            }
-        }
-    }
-    // 只含一个字符串字段时（`{"value": "…"}`）也接受；多个时无法判断哪个是产物，放弃。
-    let mut strings = obj
-        .values()
-        .filter_map(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty());
-    let first = strings.next()?;
-    if strings.next().is_none() {
-        return Some(first.to_string());
-    }
-    None
-}
-
-/// 只取第一个 `{` 到最后一个 `}` 之间的那段再解析（容忍前后夹带说明文字）。
-fn text_from_braced(raw: &str) -> Option<String> {
-    let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_str(&raw[start..=end]).ok()?;
-    text_from_json(&v)
-}
-
-/// 从**未闭合**的 JSON 串里把 `"instruction": "…"` 读出来。
-///
-/// 弱模型最常见的硬失败是「输出被 max_tokens 或网关截断」：JSON 后半截没了，但正文本身
-/// 完整。旧实现整份解析失败即放弃——把已经写好的正文连同用户的时间一起丢掉。
-fn text_from_raw_key(raw: &str) -> Option<String> {
-    for key in INSTRUCTION_KEYS {
-        let needle = format!("\"{key}\"");
-        let Some(i) = raw.find(&needle) else { continue };
-        let rest = raw[i + needle.len()..].trim_start();
-        let Some(rest) = rest.strip_prefix(':').map(str::trim_start) else {
-            continue;
-        };
-        let Some(mut it) = rest.strip_prefix('"').map(str::chars) else {
-            continue;
-        };
-        let mut out = String::new();
-        while let Some(c) = it.next() {
-            match c {
-                '\\' => match it.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('/') => out.push('/'),
-                    Some('u') => {
-                        let hex: String = (0..4).filter_map(|_| it.next()).collect();
-                        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                            Some(ch) => out.push(ch),
-                            None => out.push_str(&format!("\\u{hex}")),
-                        }
-                    }
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => break,
-                },
-                '"' => return Some(out),
-                c => out.push(c),
-            }
-        }
-        // 被截断在半截：已读到的部分就是正文，别再丢掉
-        if !out.trim().is_empty() {
-            return Some(out);
-        }
-    }
-    None
-}
-
-/// 正文整段就是那段 JSON 时，取 `instruction` 而不是把 JSON 当指令回填。
-///
-/// 有的模型不调工具，却把 `{"instruction": "…"}` 写进 `content`（实测于小参数模型）。
-/// 直接回填那段 JSON，用户还得自己把壳剥掉。
-fn instruction_from_content(content: &str) -> String {
-    let trimmed = strip_whole_fence(content.trim()).trim();
-    if trimmed.starts_with('{') {
-        if let Some(text) = text_from_braced(trimmed) {
-            if !text.trim().is_empty() {
-                return text;
-            }
-        }
-    }
-    content.to_string()
-}
-
-/// 一次产物的可用性判定：[`finish`] 的补救与报错都只看它。
-///
-/// 两个维度刻意**不分级**：空串是「没有产物」，待决语句是「产物不能用」，两者都需要
-/// 追问一次；而判据一旦分档，下一步就会有人给它们各写一套处理，最后还是合并回来。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OutputIssue {
-    empty: bool,
-    pending: usize,
-}
-
-impl OutputIssue {
-    fn needs_repair(self) -> bool {
-        self.empty || self.pending > 0
-    }
-
-    /// 新产物是否**严格更好**：空串最差，其次按待决语句数。
-    ///
-    /// 「不更差就不换」是有意的：追问回来的东西往往换了措辞，拿持平的一组去替换只会
-    /// 让用户看到与首版不同的文本，却得不到任何改善。
-    fn is_better_than(self, old: Self) -> bool {
-        if self.empty {
-            return false;
-        }
-        if old.empty {
-            return true;
-        }
-        self.pending < old.pending
-    }
-}
-
-/// 判定一次产物：空串？还留着几处待询问句？
-fn judge(out: &str) -> OutputIssue {
-    OutputIssue {
-        empty: out.trim().is_empty(),
-        pending: decide(out).1,
-    }
-}
-
-/// 追问正文的**唯一入口**（判据与文案同处一函数，防止「判据改了、文案没改」）。
-fn repair_nudge(issue: OutputIssue) -> &'static str {
-    if issue.empty {
-        REPAIR_EMPTY
-    } else {
-        REPAIR_QUESTIONS
-    }
-}
-
-/// 把上一版（可能为空）如实贴回去 + 一条针对性的纠正要求。
-///
-/// **不带 assistant 的 `tool_calls`**：那要求下一条消息是配对的 tool 结果，而本模块不跑
-/// 多轮工具循环；把它当引文塞进一条 user 消息，所有上游都接受。
-fn repair_prompt(prev: &str, nudge: &str) -> String {
-    let prev = prev.trim();
-    if prev.is_empty() {
-        format!("上一版没有返回任何可用的正文。\n\n{nudge}")
-    } else {
-        format!(
-            "上一版结果不合格，原文如下：\n<<<\n{}\n>>>\n\n{nudge}",
-            crate::platform::text::truncate_chars(prev, MAX_OUTPUT_CHARS)
-        )
-    }
-}
-
-/// 拼进 system 的上下文 + 「里面有没有实质内容」。
-///
-/// 两件事**一次算出来**：判据要复用同一批渲染结果（规则 / 记忆 / 会话上下文 / 原始指令），
-/// 各算一遍就是三次读盘 + 两次查库（会话上下文走 SQL），而 `prepare` 在
-/// `spawn_blocking` 里跑、持着单连接锁。
-///
-/// 返回的 bool 只统计**实质内容**，不含「## 工作区」那一行路径——详见 [`Optimized::has_context`]。
-#[derive(Debug, Default)]
-pub struct ContextParts {
-    pub text: String,
-    pub substantive: bool,
-    /// 这次给模型看的是哪种场景（`New` / `InSession`），供日志与调用方读数。
-    pub scene: Scene,
-}
-
-/// 两种上下文场景——**判据是「这个会话有没有历史」，不是「输入框里有没有字」**。
-///
-/// 分开的理由：新开会话时用户打的往往是第一句话，多塞任何东西都是噪声；而会话中
-/// 用户打的往往是「接着说」的半句话，缺了前几轮就有歧义。两者的段集合因此不同，
-/// 但**公共部分（工作区 / 规则 / 记忆 / 原始指令）完全同一份实现**——不复制粘贴。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Scene {
-    /// 新开会话：`AGENTS.md` + 规则 + 记忆 + 用户原始指令。
-    #[default]
-    New,
-    /// 会话中：上面四样 + **会话上下文**（最近几轮用户输入 / 提问决策 / 结论）。
-    InSession,
-}
-
-impl Scene {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Scene::New => "new",
-            Scene::InSession => "in_session",
-        }
-    }
-}
-
-/// 会话上下文原料的一行（形状定义在 db::types，查询也在 db）。
-pub use crate::platform::db::ContextRow;
-
-/// 会话上下文里可以出现的一类事实。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContextItemKind {
-    /// 用户输入（一轮的开头）
-    UserInput,
-    /// `ask_user_question` 的问与答（用户替模型做的**决定**）
-    Ask,
-    /// `finish_task` 交出的结论（上一轮交付了什么）
-    Finish,
-    /// 助手的普通正文（没调工具就直接回车的那句）
-    AssistantText,
-}
-
-/// 一条已裁剪的历史事实（只留渲染需要的部分）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextItem {
-    pub kind: ContextItemKind,
-    pub body: String,
-}
-
-impl ContextItem {
-    fn render(&self) -> String {
-        match self.kind {
-            ContextItemKind::UserInput => format!("- 用户：{}", self.body),
-            ContextItemKind::Ask => format!("- 提问与决策：{}", self.body),
-            ContextItemKind::Finish => format!("- 上一轮交付：{}", self.body),
-            ContextItemKind::AssistantText => format!("- 助手：{}", self.body),
-        }
-    }
-}
-
-impl ContextRow {
-    /// 这一行能不能成为会话上下文的一项；不能则返回 `None`（工具结果、注入段等）。
-    fn as_context_item(&self) -> Option<ContextItem> {
-        match self.role.as_str() {
-            "user" => Some(ContextItem {
-                kind: ContextItemKind::UserInput,
-                body: context::render_user_input(self)?,
-            }),
-            "assistant" => {
-                let body = self.content.trim();
-                if body.is_empty() {
-                    return None;
-                }
-                Some(ContextItem {
-                    kind: ContextItemKind::AssistantText,
-                    body: crate::platform::text::truncate_chars(body, PER_ITEM_CHARS),
-                })
-            }
-            "tool" => {
-                // 只收两类工具：提问（用户做的决定）与收尾（上一轮交付了什么）。
-                // 其它工具（读文件 / 跑命令）的结果对「改写这句话」没有信息量，且体积最大。
-                let name = self.tool_name.as_deref().unwrap_or_default();
-                let body = if name == crate::engine::ask::TOOL_NAME {
-                    context::render_ask_pair(
-                        self.tool_args.as_deref(),
-                        self.tool_result.as_deref(),
-                    )?
-                } else if name == crate::engine::finish::TOOL_NAME {
-                    context::render_finish(self.tool_args.as_deref())?
-                } else {
-                    return None;
-                };
-                let kind = if name == crate::engine::ask::TOOL_NAME {
-                    ContextItemKind::Ask
-                } else {
-                    ContextItemKind::Finish
-                };
-                Some(ContextItem {
-                    kind,
-                    body: crate::platform::text::truncate_chars(&body, PER_ITEM_CHARS),
-                })
-            }
-            _ => None,
-        }
-    }
-}
-
-/// 清理模型输出，得到「可以直接回填输入框」的正文。
-///
-/// 三件事，都是实测里模型真会做的事：
-/// 1. **整段包在代码围栏里**（```…```）——回填后输入框里出现三个反引号，用户还得手删；
-/// 2. **带一句前言**（「优化后的指令如下：」）——它不是指令的一部分；
-/// 3. 末尾多余的空白行。
-///
-/// 只剥**整体**包裹的围栏：正文内部本来就可能含代码块，按行删围栏会把用户的示例代码破坏掉。
-pub fn clean_output(raw: &str) -> String {
-    let mut t = raw.trim();
-    t = strip_leading_label(t);
-    t = strip_whole_fence(t);
-    t = strip_leading_label(t);
-    let t = t.trim();
-    // 三个以上连续空行压成两个（模型爱在段落之间留一大片）。
-    let mut out: Vec<&str> = Vec::new();
-    let mut blank = 0usize;
-    for line in t.lines() {
-        if line.trim().is_empty() {
-            blank += 1;
-            if blank > 2 {
-                continue;
-            }
-        } else {
-            blank = 0;
-        }
-        out.push(line);
-    }
-    crate::platform::text::truncate_chars(out.join("\n").trim_end(), MAX_OUTPUT_CHARS)
-}
-
-/// 剥掉模型爱加的一行前言：`优化后的指令：` / `改写结果：` / `Here is ...:` 之类。
-///
-/// 判据收紧到「整行只有『标签 + 冒号』」：`目标：把 X 改成 Y` 这种**正文本身**就以冒号
-/// 分节，绝不能当成前言剥掉——那会把用户真正的第一节整个删掉。
-fn strip_leading_label(s: &str) -> &str {
-    const LABELS: [&str; 7] = [
-        "优化后的指令",
-        "优化后",
-        "改写后的指令",
-        "改写后",
-        "改写结果",
-        "优化结果",
-        "结果",
-    ];
-    let Some(first) = s.split_inclusive('\n').next() else {
-        return s;
-    };
-    let head = first.trim();
-    let is_label = LABELS.iter().any(|l| {
-        ['：', ':']
-            .iter()
-            .any(|sep| head == format!("{l}{sep}") || head == format!("**{l}**{sep}"))
-    });
-    if is_label {
-        &s[first.len()..]
-    } else {
-        s
-    }
-}
-
-/// 剥掉**整体**包裹的 Markdown 代码围栏（首行 ```lang、末行 ```）。
-fn strip_whole_fence(s: &str) -> &str {
-    let t = s.trim();
-    if !t.starts_with("```") {
-        return t;
-    }
-    let after_open = match t.find('\n') {
-        Some(i) => &t[i + 1..],
-        None => return t,
-    };
-    let trimmed_end = after_open.trim_end();
-    if !trimmed_end.ends_with("```") {
-        return t;
-    }
-    let body = &trimmed_end[..trimmed_end.len() - 3];
-    // 只有**一对**围栏时才剥：正文里还有 ``` 说明那是内容里的代码块。
-    if body.contains("```") {
-        return t;
-    }
-    body.trim()
-}
-
 mod context;
 mod decide;
+mod output;
+mod repair;
 #[cfg(test)]
 mod tests;
 
+/// 回复整形：从模型回复里取出正文，并清理成「可直接回填输入框」的形态。
+///
+/// 为什么单独一个文件：这里的判据（键名宽容 / 截断补救 / 围栏与前言剥离）随「弱模型
+/// 实际交什么」持续调整，而本文件的主体是调用生命周期——两者改动理由不同。
+pub use output::clean_output;
+pub(crate) use output::extract_output;
+
+/// 产物合格性判定与追问补救：判据、追问文案与「上一版贴回去」的组装同住一处，
+/// 防止出现「判据改了、文案没改」。
+pub(crate) use repair::{judge, repair_nudge, repair_prompt};
+
+/// 上下文：两种场景、按轮裁剪、会话上下文的三类事实与全部预算常量。
+///
+/// 入口只有 `pub(crate)` 级：外部消费者只调 `prepare` / `finish`，没人该直接从外面拼
+/// 上下文（那会绕开 `has_context` 与 `scene` 的判据）。
+pub use context::Scene;
+pub(crate) use context::MAX_CONTEXT_IMAGES;
+pub(crate) use context::{build_context, recent_user_images};
+
 /// 「待决句」判据与确定性删除的唯一实现（搬进子模块是因为 `polish.rs` 撞过 1200 行上限）。
 ///
-/// 外部（`routes::polish` 与测试）只认这两个导出，子模块内部细节不外露。
-pub use decide::{decide, decide_with_removed, strip_identity_leak};
+/// 外部（路由层与测试）只认这几个导出，子模块内部细节不外露。
+pub use decide::{decide_with_removed, strip_identity_leak};
 
+// 只在测试里被 `use super::*` 取用的符号：生产路径不读它们，因此单独留在 cfg(test) 里。
 #[cfg(test)]
 pub(crate) use context::render_session_context;
-/// 上下文组装的两个入口与「最近用户图片」。
-///
-/// 只有 `pub(crate)` 级：外部消费者只调 `prepare` / `finish`，没人该直接从外面拼上下文
-/// （那会绕开 `has_context` 与 `scene` 的判据）。
-pub(crate) use context::{build_context, recent_user_images};
+#[cfg(test)]
+pub(crate) use context::{MAX_SESSION_CONTEXT_CHARS, PER_ITEM_CHARS, RECENT_TURNS};
+#[cfg(test)]
+pub(crate) use decide::decide;

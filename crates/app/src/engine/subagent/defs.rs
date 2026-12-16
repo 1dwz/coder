@@ -1,4 +1,4 @@
-//! 队友六个工具的定义（由 `tool_assembly::append_subagent_defs` 条件性追加）。
+//! 队友六个工具的定义（由 `tools::assembly::append_subagent_defs` 条件性追加）。
 //!
 //! 2026-12 从 `subagent.rs` 切出：`frontend/gates/fileSize.test.mjs` 的单文件上限是 1200 行，
 //! 而工具定义是一整块「只描述、不执行」的声明，与执行逻辑没有共享的可变状态——切开之后
@@ -7,7 +7,7 @@
 
 use super::*;
 
-/// 六个队友工具的定义（由 `tool_assembly::append_subagent_defs` 条件性追加）。
+/// 六个队友工具的定义（由 `tools::assembly::append_subagent_defs` 条件性追加）。
 pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
     use crate::tools::schema::{boolean, params_object, string};
     let max_chars = MAX_TASK_BYTES;

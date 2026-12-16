@@ -309,7 +309,7 @@ pub fn render_fragment(fragment: &str, vars: &SystemVars) -> String {
 /// 按正文判断自己是谁，两边给出相反答案。
 ///
 /// 段文本由 [`env_segment`] 用模板里那一份 `env` 片段渲染——**不在 Rust 里拼标签**，
-/// 标签只有 `prompt_builtin::SYSTEM_PARTS` 一个作者。
+/// 标签只有 `prompt::builtin::SYSTEM_PARTS` 一个作者。
 ///
 /// system 的其余部分（角色 / 规则 / 记忆 / 能力清单）逐字节不动：它们的快照语义是
 /// 「每个 run 取一次」（改文件从下一个任务起生效），本函数不该顺带刷新它们。
@@ -337,7 +337,7 @@ pub fn refresh_env(
 ///
 /// 两个消费者：装配路径经 `SYSTEM_PARTS` 整体渲染，本函数只服务 [`refresh_env`] 的
 /// 「整段就地替换」。两者共用同一个模板片段，所以段文本逐字节相同——这条由
-/// `prompt_render::tests::环境段在整份system里可整段定位` 守着（它先断言
+/// `prompt::render::tests::环境段在整份system里可整段定位` 守着（它先断言
 /// `system.contains(env_segment(...))`，替换才可能真的命中）。
 ///
 /// `tokens` 必须传进来而不是留空：段里也有 `{{ tokens }}`，留空会让新段比旧段少一段内容，
@@ -418,7 +418,7 @@ pub struct SectionStat {
 ///
 /// 与 [`render`] 用同一份模板数据（[`crate::prompt::builtin::SYSTEM_PARTS`]）、同一个变量集合
 /// （`template_context`）、同一个去空行实现（`collapse_measured`）；差别只是「按段切一遍，
-/// 好知道谁的体积是多少」。**逐段渲染再拼接与整份渲染逐字节相同**，`prompt_render::tests`
+/// 好知道谁的体积是多少」。**逐段渲染再拼接与整份渲染逐字节相同**，`prompt::render::tests`
 /// 有一条对拍守着这件事。
 ///
 /// 失败处理与 [`render`] 一致：退回固定拼接并 `error!`。此时没有分段读数可报，

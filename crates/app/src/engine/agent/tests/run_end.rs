@@ -1252,7 +1252,7 @@ async fn 重试期间向前端发出retry事件并最终成功() {
 /// 已随项目级工具开关删除，但「执行期必须拦」这个保证不能跟着消失——现在它由
 /// `crate::tools::pipeline::Pipeline` 承担。
 ///
-/// 单系统没有模式：**system 由 `prompt_builtin::SYSTEM_TEMPLATE` 的六个标签装配**
+/// 单系统没有模式：**system 由 `prompt::builtin::SYSTEM_TEMPLATE` 的六个标签装配**
 /// （`base` / `role` / `rules` / `memory` / `capabilities` / `env`，base 在最前）。
 ///
 /// 覆盖的验收点：六标签齐且有序；MCP 状态 / 工具插件 / 工作区记忆不再各自成段；
@@ -1301,8 +1301,8 @@ async fn 系统提示词写明模型身份与图片能力() {
 
 /// 自定义角色（只写角色定义）时，环境 / 规则 / 记忆由模板按它们的位置注入。
 ///
-/// 这条守的是**装配链**（`build_system_text` → `render_system` → `prompt_render::render`）：
-/// `prompt_render.rs` 的单测只证渲染函数本身，证不到角色覆盖真的经它下发。
+/// 这条守的是**装配链**（`build_system_text` → `render_system` → `prompt::render::render`）：
+/// `prompt/render.rs` 的单测只证渲染函数本身，证不到角色覆盖真的经它下发。
 ///
 /// 端到端：`ask_user_question` 必须**真的阻塞**，并把用户的回答作为工具结果交给模型。
 ///

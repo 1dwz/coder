@@ -23,7 +23,7 @@
 //!   用户角色都是入口角色。
 //!
 //! `coder` 的正文就是 [`crate::prompt::builtin::DEFAULT_ROLE`]（`Default.md` + Coder 开篇）；
-//! 其余九个住 `prompt_builtin/roles/<id>.md`，格式与用户角色文件**完全一致**——
+//! 其余九个住 `prompt/builtin/roles/<id>.md`，格式与用户角色文件**完全一致**——
 //! 用户想改就把那份复制到 `<数据目录>/Agents/` 下改（同名会被内置压掉，所以改个 id）。
 //!
 //! # 三条判据必须分开
@@ -109,7 +109,7 @@ pub const BINDINGS_KEY: &str = "session_presets";
 
 /// 一个内置角色。
 ///
-/// 带 `src` 的从 `prompt_builtin/roles/<id>.md` 读（`include_str!`，frontmatter 里写 `name` /
+/// 带 `src` 的从 `prompt/builtin/roles/<id>.md` 读（`include_str!`，frontmatter 里写 `name` /
 /// `description`）；`src` 为空的那个是 `coder`，正文取 [`crate::prompt::builtin::DEFAULT_ROLE`]——
 /// **不另存一份**，否则同一段身份正文会有两个作者。
 struct Builtin {

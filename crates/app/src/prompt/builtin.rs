@@ -13,7 +13,7 @@
 
 /// 内置 Default 身份：没有选定角色时，主 agent 的唯一身份。
 ///
-/// 正文住 `prompt_builtin/Default.md`（纯 Markdown）；这里**只补一行标题** `# Coder`。
+/// 正文住 `prompt/builtin/Default.md`（纯 Markdown）；这里**只补一行标题** `# Coder`。
 /// 身份宣言（你是谁、双模式定位、三类例外之外不额外拒答）只有 `Default.md` 开篇一个作者：
 /// 前缀再写一遍「你是……」会让渲染出的身份段开头连着一两段说同一件事，而身份正文没有第二个
 /// 作者去核它（原前缀那段已在修复中删掉，护栏 `身份声明在角色段里只出现一次` 守着不再长回来）。
@@ -33,7 +33,7 @@ pub const DEFAULT_ROLE: &str = concat!("# Coder\n\n", include_str!("builtin/Defa
 
 /// 规则与记忆的**机制说明**：写在哪、怎么触发、同名怎么覆盖、记忆能写哪些字段、旧条目怎么收拾。
 ///
-/// 正文住 `prompt_builtin/mechanism.md`。它是**内部变量**，不是规则文件：作为
+/// 正文住 `prompt/builtin/mechanism.md`。它是**内部变量**，不是规则文件：作为
 /// `{{ mechanism }}` 进 `<rules>` 段末尾，每轮都在场（按规则档位反而会退化成只列介绍行）。
 ///
 /// **它不进 `DEFAULT_ROLE`**：身份可以被角色文件整份替换，机制说明不行——换一个角色后
@@ -65,7 +65,7 @@ pub const MECHANISM: &str = include_str!("builtin/mechanism.md");
 ///
 /// **除此之外加内容不许加标签，要加就加规则**（写进 `.coder/rules/`、
 /// `<数据目录>/rules/`，或基础规则目录里的对应模块）。判据由
-/// `prompt_builtin::tests::骨架标签集合固定` 守着。
+/// `prompt::builtin::tests::骨架标签集合固定` 守着。
 ///
 /// # 为什么没有「文档索引」标签
 ///
@@ -96,7 +96,7 @@ macro_rules! system_parts {
         ///
         /// 生产路径走 [`SYSTEM_PARTS`]（逐段渲染，为了拿到各段体积）；这一份是**同一批
         /// 字面量的另一种拼法**，留给「整份渲染 vs 逐段渲染」的对拍与人工核对模板全文
-        /// （`prompt_render::tests::逐段渲染与整份渲染逐字节相同`）。
+        /// （`prompt::render::tests::逐段渲染与整份渲染逐字节相同`）。
         #[allow(dead_code)]
         pub const SYSTEM_TEMPLATE: &str = concat!($($text),*);
     };

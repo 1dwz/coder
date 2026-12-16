@@ -79,7 +79,7 @@ async fn 半截正文被消费后不得残留到下一轮() {
 /// ④ 已删除的工作区身份文件 `.coder/system.md` / `.pi/system.md` **不再有任何效果**
 ///    （写了也不读，既不进 `<role>` 也不出现在追加位置）。
 ///
-/// 反向对照：把 `build_system_text` 里的 `ov.role.unwrap_or(prompt_builtin::DEFAULT_ROLE)` 改回「整份替换模板」
+/// 反向对照：把 `build_system_text` 里的 `ov.role.unwrap_or(prompt::builtin::DEFAULT_ROLE)` 改回「整份替换模板」
 /// 的旧写法，断言 ② 即红；把 `identity::read_role` 接回去，断言 ④ 即红。
 #[tokio::test]
 async fn 角色文件只替换角色且追加恒在末尾() {
@@ -91,7 +91,7 @@ async fn 角色文件只替换角色且追加恒在末尾() {
     ));
     let (state, _data) = crate::test_support::state("agent-system-override-state");
 
-    // 没有角色、没有项目文件 → 内置 Default（正文来自 `prompt_builtin::DEFAULT_ROLE`，随二进制走）
+    // 没有角色、没有项目文件 → 内置 Default（正文来自 `prompt::builtin::DEFAULT_ROLE`，随二进制走）
     let builtin = build_system_text(&db, &state, &cwd, None, None, &[]).await;
     assert!(
         builtin.contains(crate::prompt::builtin::DEFAULT_ROLE),
@@ -282,7 +282,7 @@ async fn 只放追加文件时保留内置模板() {
 }
 
 /// 装配链路**不因长度拒绝或截断任何一段**（端到端：`identity::load` → `rules::collect`
-/// → `rules::render_for_prompt` → `prompt_render::render`）。
+/// → `rules::render_for_prompt` → `prompt::render::render`）。
 ///
 /// 旧实现有两道长度闸：规则正文单条 64 KiB 截断、全部规则合计 256 KiB 后忽略；
 /// 两者都作用于 `rules` 变量，而 `rules` 恰好是 `AGENTS.md + 全局 + 工作区` 三段拼起来的。

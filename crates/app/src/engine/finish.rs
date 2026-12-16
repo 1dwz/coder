@@ -172,7 +172,7 @@ const WRITING_RULES: &str = "写作规则：\n\
 /// 工具定义的**唯一**入口。
 ///
 /// 名字带 `_def` 是本仓的既有约定（`todo::tool_def_def` / `commands::tool_def_def` …，
-/// `tool_assembly` / `routes/catalog` / `protocol_tools` 三处按同一张表装配）；
+/// `tools::assembly` / `api/routes/catalog` / `tools::protocol` 三处按同一张表装配）；
 /// 这里曾同时有 `tool_def()` 与 `tool_def_def()` 两个等价入口，纯历史遗留。
 pub fn tool_def_def() -> crate::contracts::ToolDef {
     use crate::tools::schema::{enum_str, params_object};

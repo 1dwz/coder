@@ -236,7 +236,7 @@ fn 身份正文不再引用已删除的工作区身份文件() {
 ///
 /// # 载体：规则与记忆的机制说明（[`MECHANISM`]）
 ///
-/// 「东西在哪」的说明住 `prompt_builtin/mechanism.md`，经 `MECHANISM` 进 `<rules>` 段末尾。
+/// 「东西在哪」的说明住 `prompt/builtin/mechanism.md`，经 `MECHANISM` 进 `<rules>` 段末尾。
 /// 反向对照：把 `.coder\memory` 改成 `.Pi/memory`，本用例即红。
 #[test]
 fn 契约引用的载体与仓库实况一致() {
@@ -453,7 +453,7 @@ fn 待办工具说明含强制使用要求() {
 /// 那段正文最初是内置常量（`ENGINEERING_FACTS`，后改名 `MECHANISM_FACTS`），2026-11 曾下沉成
 /// 内嵌文档（`crates/common/build-in-docs/`），2026-11-26 并进规则系统的宿主规则，
 /// 2026-12 宿主规则层整层删除后又搬回**内部变量**——就是现在的 [`MECHANISM`]（正文住
-/// `prompt_builtin/mechanism.md`，经 `{{ mechanism }}` 进 `<rules>` 段末尾）。
+/// `prompt/builtin/mechanism.md`，经 `{{ mechanism }}` 进 `<rules>` 段末尾）。
 /// **判据一字不改，只是换了读的地方**——这正是不许把护栏删掉的
 /// 理由：漂移风险跟载体搬家无关。
 ///
