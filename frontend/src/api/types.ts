@@ -1,5 +1,5 @@
 /**
- * 后端契约类型（唯一来源：`crates/app/src/api/routes` 与 `db/types.rs` 的 serde 字段名）。
+ * 后端契约类型（唯一来源：`crates/app/src/api/routes` 与 `crates/app/src/platform/db/types.rs` 的 serde 字段名）。
  *
  * 这里**只**声明前端真的读写的字段。后端多给的字段一律忽略（`serde_json` 少读字段不会
  * 报错，多读一个不存在的字段才会让屏幕上出现 `undefined`）——所以宁可少写。

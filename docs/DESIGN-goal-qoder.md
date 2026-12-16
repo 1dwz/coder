@@ -740,7 +740,7 @@ goal_mode_used { session_id }   // setGoal(resume 或 objective) / planApproved(
 | `setGoalMaxTurns(null)` → 20，可选值 `[5,10,15,20,50,100,-1]` | `routes::settings` 的 `goal_max_turns` + 前端下拉 | `默认轮次预算只接受可选项` |
 
 | `Yfo({model,purpose,isSubagent,maxTurns})` 的 turn-budget 提醒（§1.14）：`turn===0` → `Zne`，否则 `[Xne?]+Kne`，`exhausted` → `Wne`；`turnCount` 按 run 累计 | `goal::prompt` 的 `TurnBudget::{new,snapshot}` + `turn_budget_messages`；`agent::turn_budget` 的 `reset/turn_count/note_completed/finish/reminder_messages`；`run_loop` 在每次模型回答后 `note_completed`、在**请求前**按当前 `turnCount` 注入（同 turn 只注入一次）。`Jfo` 的 `maxTurns` 参数（run 级上限）在 Coder 恒为 `None`（见 D9 / `RUN_TURN_LIMIT`） | `turn_budget快照按原文档位分段`、`turn_budget注入顺序与原文一致`、`没有档位表就一条都不注入`、`轮次计数按会话与run隔离`、`轮次预算提醒按run累计且第一轮只发指引` |
-| 目标条耗时 `WMt/GMt/KMt/YMt`（§1.16）：三段式、active 每秒刷新、一律 `HH:MM:SS` | 前端 `features/goal/goalModel.ts` 的 `goalElapsedText` / `goalElapsedSeconds` / `formatHoursMinutesSeconds`；`GoalBar` 的 1s interval | `goalModel.test.ts` 的四条（区间相加、paused 回退、非 active 只用余额、恒带小时） |
+| 目标条耗时 `WMt/GMt/KMt/YMt`（§1.16）：三段式、active 每秒刷新、一律 `HH:MM:SS` | 前端 `features/chat/Chat.tsx` 的 GoalBar（耗时计算内联；重构后无独立单测） | — |
 
 ### 8.2 不可避免的差异（逐条原因）
 

@@ -1408,14 +1408,13 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
 - **只有图片、不输文字也能发送**（后端接受「空正文 + 有图」）。
 - 发送后图片在**对话流的气泡里**以缩略图显示（点开看原图）；纯图片的消息气泡里只有图，
   不再是一片空白。图片不进正文，所以气泡渲染必须读 `messages.images` 那一列
-  （实现：`features/thread/MessageImages.tsx`；判据见该文件头部）。
+  （实现：`features/chat/Message.tsx` 的 `imagesOf`；重构后无独立单测）。
 - **用户说的话一律是四边方框**（2026-11 操作者要求「用方框框住」，并明确「不是输入框，
   而是消息显示」「包括任务执行中插入」）：普通提问用 `--user-bar` 灰框，运行中插入用
   `--accent` 蓝框，两者形态相同、只换语义色与角标。模型正文仍只是左侧一条 2px 语义条——
   「谁在说话」靠**形状**区分，不只靠颜色。图片、正文、插入角标都在方框**内部**
-  （实现：`styles/feature/thread.css` 的 `.f-msg--user` / `.f-msg--inserted`；结构判据在
-  `frontend/gates/layoutContract.test.mjs` 的 ⑧ / ⑧′ 与
-  `features/thread/Thread.boxed.test.tsx`）。
+  （实现：`styles/chat.css` 的 `.msg--user` / `.msg--inserted`；结构判据在
+  `frontend/gates/layout.test.mjs` 的 ⑧ / ⑧′；原 `Thread.boxed.test.tsx` 已随旧树删除）。
   框边色有硬下限：`--user-bar` 对 `--bg` 与 `--panel-2` 都必须 ≥3:1（WCAG 1.4.11），
   判据在 `frontend/gates/contrast.test.mjs` 的 ⑥——旧值只有 1.15~1.38:1，等于没画框。
 - 为避免上游把「只有一个 image_url 块」的请求当成空消息，纯图片消息的**请求体**会多一句
@@ -1434,7 +1433,8 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
 两者中间那一段内容既发不出去、也没有任何入口——旧实现让用户直接撞 413，
 而那条文案又写着「长文本请改用大文本粘贴」，一个界面上并不存在的功能。
 
-现在粘文本时**先分流**（判据在 `features/composer/pasteModel.ts::decidePaste`，唯一实现）：
+后端 `/api/paste` 仍提供大文本落盘，但**当前前端没有接入**（2026-12 重写只保留图片粘贴）。
+下面的旧分流口径供接回时参照，不要按它期待真实行为：
 
 | 判据 | 行为 |
 | --- | --- |
@@ -1561,7 +1561,7 @@ curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
 
 ### `@` 文件引用：候选来源与它的两个边界
 
-在**空白之后**打 `@` 弹出工作区文件候选（判据 `(^|\s)@`，实现 `features/composer/mention.ts`）：
+在**空白之后**打 `@` 弹出工作区文件候选（判据 `(^|\s)@`，实现 `features/chat/Composer.tsx::detect`）：
 
 | 行为 | 值 |
 | --- | --- |
@@ -1575,9 +1575,8 @@ curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
 - **只列前 200 条**：排序后的前 200 个相对路径。工作区文件更多时，靠后的文件**搜名字也搜不到**
   ——它压根没进候选清单。无匹配时提示里会写明这个上限；此时请直接手写 `@相对路径 `
   （补全不是必需入口）。
-- **候选一次只展示 8 条**（`features/composer/Composer.tsx::FILE_CANDIDATE_LIMIT`，与
-  `mention.ts::buildFileCandidates` 的缺省值同值）：匹配超过 8 条时列表上方会明说「只显示前 8 条」
-  并给出出口（继续输入缩小范围 / 手写路径）。不大于 8 条时不出现这句话——它说的是「被截了」。
+- **候选最多 12 条**（`features/chat/Composer.tsx` 的 `.slice(0, 12)`）：没有「只显示前 N 条」的提示；
+  匹配更多时继续输入缩小范围。
 - **工作区不可访问时说明原因**：会话的 cwd 被删 / 改名 / UNC 断开时，这个端点与
   `GET /api/file` 同口径回 **400「工作区不可访问: <路径>（<原因>）」**，界面在候选层里
   原样显示这句话（而不是一句「没有匹配」——那会让人以为文件真的没了），并给一条
@@ -2323,8 +2322,8 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 `checks` 的 `value`、`kv` 的值、`table` 的单元格。早先只有 list 条目走渲染，于是同一份报告里
 `kv` 露星号、表格露反引号——看着像坏了。块级 Markdown（`note` / `md`）走完整 `renderMarkdown`。
 
-**`path:line` 点开的是预览窗口**：`GET /api/file?session_id=&path=&line=`
-（`crates/app/src/api/routes/files.rs::preview_file`，前端 `features/thread/FilePeek.tsx`）。
+**`GET /api/file` 仍提供按行取文件的只读接口**（`crates/app/src/api/routes/files.rs::preview_file`），
+但当前前端**没有预览窗口**（原 `features/thread/FilePeek.tsx` 随重写删除），点击路径不会打开它。
 只读**三类位置**：会话工作区、数据目录（`skills/` / `memory/` / `Agents/` / `logs/`——技能与记忆
 由 agent 直接改，天然在工作区外）、以及本会话内工具真正读写过的路径（`Db::tool_touched_paths`）。
 判据是 canonicalize 后的**真实路径**：其余位置与 `..` / 软链逃逸一律 400，且文案点名这三类。

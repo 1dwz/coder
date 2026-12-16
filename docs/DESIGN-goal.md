@@ -149,7 +149,7 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 | 事件 | \`ChatEvent::GoalUpdated { goal }\`（\`null\` = 清除）、\`ChatEvent::Notice { text }\`（clear/pause 回执与停止提示） |
 | \`messages.kind\` | \`goal_continuation\`（续跑/设置/改写提示）、\`goal_resumed\`（\`Goal resumed.\`）、\`goal_notice\`（状态提示行）、\`goal_objective\`（运行中改写目标的 steering） |
 | 设置 | \`goal_enabled\`（缺省开，宿主扩展）、\`goal_max_turns\`（默认轮次上限，可选 \`5/10/15/20/50/100/-1\`）、\`goal_max_token_budget\`（0 = 不限，宿主扩展） |
-| 前端 | \`features/goal/GoalBar.tsx\`（目标条：轮次 / tokens / 耗时 + 暂停·恢复·清除）、\`goalModel.ts\`（纯判据） |
+| 前端 | \`features/chat/Chat.tsx\`（GoalBar 内联：轮次 / tokens / 耗时 + 暂停·恢复·清除） |
 
 ## 4. 边界与未做
 
