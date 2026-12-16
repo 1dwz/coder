@@ -6,7 +6,7 @@
 //! 新增一个内置工具时只改一处；散在前端则每个客户端各写一遍，必然分叉。
 //!
 //! **不做**的事：不生成 diff 内容、不做语法高亮、不改版式。这里只给「用哪种卡片」的信号，
-//! 具体呈现仍由前端决定（前端按 `card` 分发形态，见 `frontend/src/features/thread/toolview/ToolCard.tsx`）。
+//! 具体呈现仍由前端决定（前端按 `card` 分发形态，见 `frontend/src/features/chat/ToolCard.tsx`）。
 
 use serde_json::{json, Value};
 

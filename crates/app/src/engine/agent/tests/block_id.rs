@@ -140,7 +140,7 @@ async fn 恢复同一个run后块id序号不得与重启前撞车() {
 /// 护栏（接线）：tool 结果落库后必须广播 `block_persisted`，且 `message_id` **就是**
 /// 刚刚落库的那一行。
 ///
-/// 前端只认这条声明来把 live 工具卡换成历史行（`frontend/src/features/thread/pendingLive.ts`）。
+/// 前端只认这条声明来把 live 工具卡换成历史行（`frontend/src/features/chat/Chat.tsx` 的 `live.persisted` 过滤）。
 /// 事件没发 → 那张卡在历史行之外再出现一遍（repeat）；`message_id` 不是落库那一条 →
 /// 前端匹配不上任何行，同样留一个永不消失的 live 副本。两种都不会有报错。
 ///
