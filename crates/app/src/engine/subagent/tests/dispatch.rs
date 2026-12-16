@@ -38,7 +38,13 @@ fn 派发必须走登记回调而不是裸spawn() {
     //
     // 反向对照：把 `dispatch` 里那行 `state.runs.spawn_run(&run.id)` 换成
     // `tokio::spawn(async {})` → 本用例红。
-    let src = include_str!("../../subagent.rs");
+    // 判据扫**两份文件**：`start_task` 与其他派活实现住在 `subagent/dispatch.rs`，
+    // 只扫 `subagent.rs` 会让本判据随文件切分静默失联（实现搬走了、断言却还在旧文件里找）。
+    let src = concat!(
+        include_str!("../../subagent.rs"),
+        "\n",
+        include_str!("../../subagent/dispatch.rs")
+    );
     assert!(
         !src.contains("tokio::spawn("),
         "子代理派发不得裸 spawn：panic 后 finalize 不会执行，子会话的 \

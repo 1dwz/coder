@@ -1,8 +1,8 @@
 //! 队友名字：别名净化、自动号判据与自动编号。
 //!
 //! 从 `subagent.rs` 按关心点切出（2026-12，单文件已到 1150 行的搬运线）。**只搬位置、
-//! 语义未改**：`super::*` 取到 `subagent` 的常量，`subagent.rs` 再把要用的几个名字
-//! `use` 回来，调用点一字未动。
+//! 语义未改**：`super::*` 取到 `subagent` 的常量，`dispatch.rs` 直接 `use super::name::{…}`
+//! 取要用的几个名字；测试经父模块的 `cfg(test) use name::is_auto_name` 取用。
 
 use super::*;
 
