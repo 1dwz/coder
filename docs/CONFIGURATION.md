@@ -2384,11 +2384,14 @@ HTML 结论卡渲染器（旧树，已删除——现行结论卡是结构化 JS
 
 #### 6.4.3 前后端清单必须一致（静默失效点）
 
-`finish::BLOCK_TYPES`（模型能写哪些 `t`）与 `ToolCard.tsx` 的块渲染器当前无机械门禁
-（原 `finishBlockContract.test.mjs` 已随旧树删除）；改 `BLOCK_TYPES` 时必须同步前端渲染器。
+`finish::BLOCK_TYPES`（模型能写哪些 `t`）、前端 `features/chat/report-plan.ts::BLOCK_KINDS`
+与 `features/chat/ReportCard.tsx` 的 `case` 集合由门禁 `frontend/gates/finish-blocks.test.mjs`
+三向比对（**数组同序**：后端注释写明顺序即推荐书写顺序）。改 `BLOCK_TYPES` 时必须同步前端清单与渲染器。
+（旧树里的 `finishBlockContract.test.mjs` 与 `FinishCard.tsx` 已随 2026-12 前端重写删除；
+「没有机械门禁」的那段窗口由这道新门禁关上。）
 漂移的症状是**静默的**：后端多一种 → 界面上出现「未识别的块」；前端多一种 →
-那个渲染器永远用不上。同一门禁还核对工具 description 里列全了所有块类型
-（模型只读 description，漏一种就永远收不到那一种）。
+那个渲染器永远用不上。模型只读 description（`report_contract()` 一份文本，
+无独立门禁），漏一种就永远收不到那一种。
 
 ## 7. MCP 与工具插件（外部工具）
 
@@ -2749,7 +2752,7 @@ pwsh ./build.ps1 -Local -SkipFrontend   # 本机编译且前端源码未改动�
 | Rust 测试（app lib） | `cargo test -p app --lib` | 单测；另钉用例数下限（`--bins` 静默跑 0 个会红） |
 | Rust 测试（mdtable） | `cargo test -p mdtable` | workspace 成员，`-p app` 覆盖不到 |
 | 前端类型检查 | `npm run typecheck`（`tsc --noEmit`） | **用了没导入 / 未声明标识符**——`vite build` 只转译不查类型，这条缺了坏代码能直接上线 |
-| 前端契约 + 单测 | `npm test` | 7 道门禁（`tokens` / `contrast` / `layout` / `routes` / `contract` / `code` / `schedule`；地图见 `.coder/memory/前端总览.md`） |
+| 前端契约 + 单测 | `npm test` | 8 道门禁（`tokens` / `contrast` / `layout` / `routes` / `contract` / `code` / `schedule` / `finish-blocks`；地图见 `.coder/memory/前端总览.md`） |
 | 前端构建 | `npm run build` | vite 产物（rust-embed 在编译期内嵌） |
 | 供应链漏洞 | `cargo audit` | 漏洞直接失败；未安装/离线按「跳过并告警」 |
 | 供应链分流判据 | `pwsh tools/audit-branch-check.ps1` | 上面那条的分档判据本身（七条真实输出） |

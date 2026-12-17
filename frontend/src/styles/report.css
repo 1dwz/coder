@@ -1,0 +1,306 @@
+/**
+ * `finish_task` 交付卡的样式（`features/chat/ReportCard.tsx`）。
+ *
+ * 为什么单独一份而不是追加进 `tools.css`：`gates/code.test.mjs ①` 的硬上限是 700 行，
+ * 而这张卡有九种块、自带表格/代码/清单/条目四套版式，正好是一个独立的关心点。
+ * 颜色只能走 `tokens.css` 的令牌（`gates/tokens.test.mjs`）：这里没有任何字面量，
+ * 三档语气也只换 `--ok` / `--warn` / `--err`，不各调一套底色。
+ */
+
+/* ---- finish_task 交付卡（ReportCard）：九种结论块 ---- */
+.report {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--sp-1) 0 var(--sp-2);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  min-width: 0;
+}
+
+.report__head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+/* 结论状态：三档只换文字颜色，底色/边框保持一套，避免三套主题各自调色。 */
+.report__status {
+  padding: 1px var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+}
+.report__status[data-status='done'] {
+  color: var(--ok);
+}
+.report__status[data-status='partial'] {
+  color: var(--warn);
+}
+.report__status[data-status='blocked'] {
+  color: var(--err);
+}
+
+.report__block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.report__h {
+  margin: 0;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-dim);
+}
+
+/* text / md：同一套排版（模型在 text 里也会写行内代码与粗体，见 report-plan.ts 的文件头）。 */
+.report__text,
+.report__md {
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.report__text > :first-child,
+.report__md > :first-child {
+  margin-top: 0;
+}
+.report__text > :last-child,
+.report__md > :last-child {
+  margin-bottom: 0;
+}
+.report__text p,
+.report__md p,
+.report__text ul,
+.report__md ul,
+.report__text ol,
+.report__md ol {
+  margin: 0 0 var(--sp-2);
+}
+.report__text ul,
+.report__md ul,
+.report__text ol,
+.report__md ol {
+  padding-left: var(--sp-5);
+}
+.report__text code,
+.report__md code {
+  padding: 1px 4px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.report__text pre,
+.report__md pre {
+  margin: 0 0 var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+}
+.report__text pre code,
+.report__md pre code {
+  padding: 0;
+  background: none;
+  font-size: inherit;
+}
+.report__text table,
+.report__md table {
+  border-collapse: collapse;
+}
+.report__text th,
+.report__md th,
+.report__text td,
+.report__md td {
+  padding: var(--sp-1) var(--sp-2);
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+
+.report__list {
+  margin: 0;
+  padding-left: var(--sp-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.report__list li {
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.report__checks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.report__check {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) minmax(0, max-content);
+  gap: var(--sp-2);
+  align-items: baseline;
+}
+.report__mark {
+  font-family: var(--font-mono);
+  text-align: center;
+  color: var(--text-faint);
+}
+.report__check[data-ok='true'] .report__mark {
+  color: var(--ok);
+}
+.report__check[data-ok='false'] .report__mark {
+  color: var(--err);
+}
+.report__label {
+  overflow-wrap: anywhere;
+}
+.report__value {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.report__files {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.report__file {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+.report__path {
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.report__nums {
+  flex: none;
+  display: flex;
+  gap: var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
+.report__kv {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.report__kvrow {
+  display: grid;
+  grid-template-columns: minmax(0, 30%) minmax(0, 1fr);
+  gap: var(--sp-3);
+  align-items: baseline;
+}
+.report__kvrow dt {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+}
+.report__kvrow dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.report__tablewrap {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  overflow-x: auto;
+}
+.report__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+.report__table th {
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  font-weight: 600;
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.report__table td {
+  padding: var(--sp-2) var(--sp-3);
+  border-top: 1px solid var(--line);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.report__table tbody tr:first-child td {
+  border-top: 0;
+}
+
+/* 代码块：交付内容要能读全，所以不给 max-height，只横向滚动。 */
+.report__codewrap {
+  position: relative;
+}
+.report__code {
+  margin: 0;
+  padding: 24px var(--sp-4) var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  color: var(--text);
+}
+.report__lang {
+  position: absolute;
+  top: var(--sp-2);
+  right: var(--sp-3);
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+/* 语气：三档只换左边框颜色（底色一套），与徽章的做法一致。 */
+.report__note {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.report__note[data-tone='ok'] {
+  border-left-color: var(--ok);
+}
+.report__note[data-tone='warn'] {
+  border-left-color: var(--warn);
+}
+.report__note[data-tone='err'] {
+  border-left-color: var(--err);
+}
+
+/* 成功但没有任何可展示的块（后端「只删不补」的交付）：一句说明，不留空白。 */
+.report__empty {
+  margin: 0;
+  padding: var(--sp-2) 0;
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}

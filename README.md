@@ -28,7 +28,7 @@ cd dist\coder; .\coder.exe
 
 **门禁步骤只有一份实现**（`gates.ps1`，`check.ps1` 与本地编译路径都 dot-source 它）：
 fmt / clippy / `cargo test -p app --lib` / `cargo test -p mdtable` / `npm run typecheck` /
-`npm test`（前端 7 道门禁）/ `npm run build` / `cargo audit` / 供应链分流判据 /
+`npm test`（前端 8 道门禁）/ `npm run build` / `cargo audit` / 供应链分流判据 /
 `npm run test:audit`（清单与各步守什么见 `docs/CONFIGURATION.md` §9）。
 云端门禁（`.github/workflows/gates.yml`）**直接调用 `check.ps1 -Shard N/M`**，不是另写一套——
 两处各写一份必然漂移，而漂移的症状是「CI 绿、本地红」。
@@ -108,11 +108,11 @@ frontend/                      React 19 + TypeScript 前端（vite）——**唯
   src/state/                   hooks（轮询 / SSE 订阅与重拉）
   src/text/                    纯函数：fmt（格式化 / diff）/ md（Markdown 净化渲染）
   src/components/              kit.tsx（纯控件，只看 props）
-  src/features/                chat（Chat / AskCard / Message / ToolCard / Composer / rows）/ sidebar /
+  src/features/                chat（Chat / AskCard / Message / ToolCard / ReportCard / Composer / rows）/ sidebar /
                                panels（Aside）/ settings（Settings + sections/ + schedule-draft）
-  src/styles/                  tokens.css（颜色唯一来源）+ base / shell / chat / tools / composer /
-                               panels / settings 七片
-  gates/                       7 道门禁（`node gates/run-all.mjs`；`audit.mjs` 单独跑，需网络）
+  src/styles/                  tokens.css（颜色唯一来源）+ base / shell / chat / tools / report /
+                               composer / panels / settings 八片
+  gates/                       8 道门禁（`node gates/run-all.mjs`；`audit.mjs` 单独跑，需网络）
   dist/                        vite 产物，经 rust-embed 编进 exe（故已 gitignore）
 
 旧前端树 `frontend-legacy/`（JS/JSX）已删除；2026-12 重写把旧 `src/ui|live|lib` 与旧 `features`

@@ -8,6 +8,8 @@
 import { useState } from 'react'
 
 import { asRecord, asString, diffLines, diffStats, fmtClock, type DiffRow } from '../../text/fmt'
+import { planFromTool, reportTitle, statusLabel } from './report-plan'
+import { ReportCard } from './ReportCard'
 
 export type ToolData = {
   tool: string
@@ -96,9 +98,26 @@ function clampText(t: string, max = 60_000): string {
 export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(defaultOpen)
   const meta = metaOf(data)
-  const target = targetOf(data)
-  const diff = diffOf(data)
   const view = data.view ?? data.tool
+  // `finish_task` 的交付结论：`result.blocks` 是宿主装配后的权威形态（含模型不写的 `files` 改动段），
+  // 不是数组才退回 `args.blocks`。展开区只有这几种出口，**没有一条**落到 JSON dump：
+  // 有块 → 卡片；失败 → 错误文案（没带文案也要说「未成功」）；成功但没块 → 一句可读提示。
+  const report = view === 'finish_task' ? planFromTool(data.args, data.result) : null
+  const hasReport = report !== null && report.blocks.length > 0
+  const reportError = report?.error
+  const reportFailed = report?.failed === true
+  // 成功但没有任何块：**不管权威形态在不在场**都算「没东西可展示」，
+  // 否则 `{"ok":true,"status":"done"}`（无 blocks 字段）就只能退回 `<pre>` dump。
+  // `running` 除外：那一刻该显示的是「进行中…」。
+  const emptyReport = report !== null && !hasReport && !reportError && !reportFailed && data.status !== 'running'
+  const emptyText = report?.authoritative ? '本次交付没有可展示的内容块' : '没有可展示的交付内容'
+  const target =
+    hasReport && report
+      ? reportTitle(report)
+      : emptyReport && report && report.authoritative
+        ? statusLabel(report.status)
+        : targetOf(data)
+  const diff = diffOf(data)
   const isTerm = ['run_command', 'run_background', 'wait_task', 'get_task_output', 'kill_task'].includes(view)
   const command = asRecord(data.args).command
   const stateLabel = data.status === 'running' ? '进行中' : data.status === 'error' ? '失败' : '完成'
@@ -150,6 +169,11 @@ export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaul
             {data.elapsedMs ? <span>{fmtClock(new Date(Date.now()).toISOString())}</span> : null}
           </div>
           {diff ? <Diff rows={diff.rows} /> : null}
+          {hasReport && report ? <ReportCard report={report} /> : null}
+          {reportError ? <p className="notice notice--err">{reportError}</p> : null}
+          {/* 失败但服务端没给文案：不能说成「成功但没有内容」，也不能静默。 */}
+          {reportFailed && !reportError ? <p className="notice notice--err">调用未成功（未返回错误说明）</p> : null}
+          {emptyReport ? <p className="report__empty">{emptyText}</p> : null}
           {isTerm && typeof command === 'string' ? (
             <>
               <div className="term__cmd">{command}</div>
@@ -158,7 +182,7 @@ export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaul
               </pre>
             </>
           ) : null}
-          {!diff && !isTerm ? (
+          {!hasReport && !reportError && !reportFailed && !emptyReport && !diff && !isTerm ? (
             <pre className="pre">
               {clampText(
                 data.result ??

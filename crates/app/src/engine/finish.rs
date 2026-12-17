@@ -261,8 +261,9 @@ pub struct ParsedFinish {
 /// 解析并校验参数，返回可直接回填的结构化结果。
 pub fn execute(args: &Value) -> Value {
     match parse_finish(args) {
-        // 成功形状用字面量写死（不用 Map 逐个 insert）：frontend/gates/finishBlockContract.test.mjs
-        // 直接解析本文件的 BLOCK_TYPES，与前端 FinishCard.tsx::BLOCK_RENDERERS 逐项比对。
+        // 成功形状用字面量写死（不用 Map 逐个 insert）：frontend/gates/finish-blocks.test.mjs
+        // 直接解析本文件的 BLOCK_TYPES，与前端 report-plan.ts::BLOCK_KINDS（同序）以及
+        // ReportCard.tsx 的 case 集合逐项比对。两处各写一份块清单必然分叉，所以判据只钉这一份。
         Ok(p) => json!({
             "ok": true,
             "finished": true,
