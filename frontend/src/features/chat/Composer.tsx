@@ -4,8 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, type ImagePart } from '../../api/client'
 import { describeError } from '../../state/hooks'
 import type { LiveState } from '../../api/sse'
-import type { CommandCfg, ModelCfg, SessionRow } from '../../api/types'
+import type { CommandCfg, SessionRow } from '../../api/types'
 import { Button, Spinner } from '../../components/kit'
+import { useModelMenu } from './ModelMenu'
 
 /** 草稿按会话隔离，切来切去不丢（模块级，随页面生命周期存活）。 */
 const DRAFTS = new Map<string, string>()
@@ -35,8 +36,7 @@ export function Composer({
   const [files, setFiles] = useState<string[]>([])
   const [commands, setCommands] = useState<CommandCfg[]>([])
   const [pick, setPick] = useState(0)
-  const [models, setModels] = useState<ModelCfg[] | null>(null)
-  const [modelMenu, setModelMenu] = useState(false)
+  const modelMenu = useModelMenu(session, onSessions)
   const ta = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
 
@@ -52,14 +52,6 @@ export function Composer({
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.4)}px`
   }, [draft])
-
-  useEffect(() => {
-    if (!modelMenu || models) return
-    void api
-      .settings()
-      .then((s) => setModels(s.llm_models ?? []))
-      .catch(() => setModels([]))
-  }, [modelMenu, models])
 
   // ---- @ 文件 / / 命令 补全 ----
   const refreshCandidates = useCallback(
@@ -320,14 +312,7 @@ export function Composer({
             ＋
           </button>
 
-          <button
-            type="button"
-            className="composer__chip"
-            title="会话模型（跟随设置为空）"
-            onClick={() => setModelMenu((v) => !v)}
-          >
-            {session.model ?? '跟随默认'}
-          </button>
+          {modelMenu.chip}
 
           <button type="button" className="composer__chip" title="把草稿改写成更可执行的指令" onClick={() => void polish()} disabled={busy || !draft.trim()}>
             {busy ? <Spinner /> : '✨'} 优化指令
@@ -388,39 +373,7 @@ export function Composer({
         </div>
       ) : null}
 
-      {modelMenu ? (
-        <div className="composer__menu" role="listbox" aria-label="会话模型">
-          <button
-            type="button"
-            role="option"
-            aria-selected={!session.model}
-            onClick={async () => {
-              await api.setSessionModel(session.id, '')
-              setModelMenu(false)
-              onSessions()
-            }}
-          >
-            跟随默认
-          </button>
-          {(models ?? []).map((m) => (
-            <button
-              key={m.name}
-              type="button"
-              role="option"
-              aria-selected={session.model === m.name}
-              onClick={async () => {
-                await api.setSessionModel(session.id, m.name)
-                setModelMenu(false)
-                onSessions()
-              }}
-            >
-              {m.name}
-              <small>{m.model || ''}</small>
-            </button>
-          ))}
-          {models && models.length === 0 ? <button type="button" disabled>（未配置模型）</button> : null}
-        </div>
-      ) : null}
+      {modelMenu.menu}
     </div>
   )
 }
