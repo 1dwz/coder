@@ -38,6 +38,9 @@ mod tools;
 mod workspace;
 
 #[cfg(test)]
+mod meta_tests;
+
+#[cfg(test)]
 mod test_support;
 
 /// 进程入口：参数解析、server / headless 分流、HTTP 服务驱动。

@@ -54,3 +54,12 @@ pub fn toggle(db: &Db, cwd: &str) -> anyhow::Result<(bool, Vec<String>)> {
     save(db, &cwds)?;
     Ok((pinned, cwds))
 }
+
+// 下面这四条的护栏价值全靠「被编译」：`workspace/pins/tests.rs` 从 2026-12 的重组里
+// 落了单 —— 文件在、断言在，但本模块从未 `mod tests;`，于是 `cargo test` 永远看不见它
+// （其中一条是「读库失败不得抹掉已有置顶」的静默数据丢失护栏）。
+//
+// 放在文件末尾：`leaf-scc.cjs` 按第一个 `#[cfg(test)]` 截断后数依赖边，提前放会让
+// `use crate::platform::db::Db` / `platform::paths` 这两条边对环检测隐身。
+#[cfg(test)]
+mod tests;
