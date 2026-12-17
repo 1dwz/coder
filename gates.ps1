@@ -687,7 +687,7 @@ function Get-GateFailureCount($results) {
 $GateInputFiles = @(
     'Cargo.toml', 'Cargo.lock', 'gates.ps1', 'check.ps1', 'build.ps1',
     'frontend/package.json', 'frontend/package-lock.json', 'frontend/tsconfig.json',
-    'frontend/vite.config.ts', 'frontend/vitest.config.ts',
+    'frontend/vite.config.ts',
     'frontend/index.html'
 )
 $GateInputDirs = @(

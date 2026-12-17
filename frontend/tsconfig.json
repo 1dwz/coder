@@ -20,6 +20,6 @@
     "types": ["vite/client", "node"],
     "paths": { "@/*": ["./src/*"] }
   },
-  "include": ["src", "vite.config.ts", "vitest.config.ts", "gates/*.mjs"],
+  "include": ["src", "vite.config.ts", "gates/*.mjs"],
   "exclude": ["node_modules", "dist"]
 }
