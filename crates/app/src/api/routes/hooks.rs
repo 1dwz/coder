@@ -11,6 +11,7 @@
 //! 与真实运行**同源**：直接调 [`crate::integrations::hooks::HookSet::load`]，不另写一份装配。
 
 use axum::extract::{Query as AxumQuery, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -39,7 +40,14 @@ pub(super) async fn list_hooks(
         // 工作区解析不出来时**照样报 hook 层的真实状态**：hook 的落点里只有项目层需要 cwd，
         // 用户层三层与 cwd 无关。这里如实降级成「按进程工作目录解析」并把这个事实写进响应，
         // 而不是 400——诊断端点在地址给错时仍然有用。
-        Err(resp) => {
+        // **只限 400（没给来源）/ 404（会话不存在）**：5xx 是读库失败等服务端故障，
+        // 把它塌成 200 + 进程 cwd 读数会让面板把「库坏了」显示成一份正常的 hook 装配。
+        Err(resp)
+            if matches!(
+                resp.status(),
+                StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+            ) =>
+        {
             let fallback = std::env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
@@ -57,6 +65,7 @@ pub(super) async fn list_hooks(
             }
             return Json(body).into_response();
         }
+        Err(resp) => return *resp,
     };
     Json(crate::integrations::hooks::HookSet::load(&cwd).describe()).into_response()
 }
@@ -134,6 +143,46 @@ mod tests {
         assert!(
             v["warning"].is_null(),
             "正常解析时 warning 必须是 null: {v}"
+        );
+    }
+
+    /// `session_id` 反查读库失败（500）不得降级成 200 + 进程 cwd 读数。
+    ///
+    /// 故障注入：毒化 `Db` 连接互斥锁（与 `engine::goal::tests::目标工具读库失败不伪装成无目标`
+    /// 同一手法）。反向对照：把状态判断去掉、恢复成一概降级 → 状态变 200 且 body 变成带
+    /// `warning` 的 hook 读数，第一条断言红。
+    #[tokio::test]
+    async fn 会话读库失败返回500不降级() {
+        let (state, dir) = crate::test_support::state("hooks-route-db-fail");
+        let ws = crate::test_support::fresh_temp_dir("hooks-route-db-fail-ws");
+        let ws_str = ws.to_string_lossy().into_owned();
+        let sid = state.db.create_session(&ws_str).unwrap().id;
+        // 注入前先确认正常读取可用，否则下面的 500 证明不了是读库失败造成的。
+        assert!(state.db.get_session(&sid).unwrap().is_some());
+
+        let conn = state.db.conn.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = conn.lock().unwrap();
+            panic!("毒化数据库连接锁（测试注入，用于制造读库失败）");
+        })
+        .join();
+        assert!(
+            state.db.get_session(&sid).is_err(),
+            "故障注入未生效：读库仍成功"
+        );
+
+        let (status, v) =
+            get_hooks(state, &format!("/api/hooks?session_id={}", encode(&sid))).await;
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "读库失败必须原样返回 500，不得降级成 200 读数: {v}"
+        );
+        assert!(
+            v.get("warning").is_none() && v["error"].is_string(),
+            "500 响应应是错误体，不是带 warning 的 hook 读数: {v}"
         );
     }
 

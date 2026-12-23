@@ -242,12 +242,12 @@ export function Aside({
         <div className="card__head">
           <span className="card__title">运行</span>
           <span className="card__meta">
-            {h
-              ? h.status === 'ok'
-                ? `up ${Math.round(h.uptime_secs / 60)}m`
-                : '已降级'
-              : health.error
-                ? '读取失败'
+            {health.error
+              ? '读取失败'
+              : h
+                ? h.status === 'ok'
+                  ? `up ${Math.round(h.uptime_secs / 60)}m`
+                  : '已降级'
                 : '—'}
           </span>
         </div>

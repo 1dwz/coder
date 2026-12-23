@@ -51,8 +51,11 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
    `~/.claude/plugins/installed_plugins.json` 的 `installPath`（不是目录名猜的）。
    `reason` 会直接说是哪一层关的。
 1. 设置页「扩展 → 生命周期钩子 / Hooks」直接读出这份装配读数（`plugins` 与 `sources` 两段都在，
-   停用插件只在 `plugins` 里）；也可 `curl "http://127.0.0.1:7610/api/hooks?cwd=<工作区>"`。没打开会话时
-   后端按进程工作目录降级，并在响应 `warning` 里写明，面板照实显示——不要猜。
+   停用插件只在 `plugins` 里）；也可 `curl "http://127.0.0.1:7610/api/hooks?cwd=<工作区>"`。没给
+   `cwd`/`session_id`（400）或 `session_id` 对应会话不存在（404）时，后端按进程工作目录降级并返回
+   200，在响应 `warning` 里写明（含原状态码），面板照实显示——不要猜。**读库失败（500）不降级**：
+   原样返回 500 错误体（`server_err`），不会伪装成 200 + 进程 cwd 读数（护栏：
+   `api::routes::hooks::tests::会话读库失败返回500不降级`）。
 2. 事件名拼错 / 用了本仓不支持的事件（`SessionStart` / `PreCompact` / `Notification` / `Subagent*` /
    `PermissionRequest`）→ 进 `unsupported`，**跳过不报错是设计**。
 3. `type` 不是 `command`（`http` / `mcp_tool` / `prompt` / `agent`）→ 同样进 `unsupported`。
