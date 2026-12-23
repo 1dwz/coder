@@ -109,15 +109,14 @@ run 是「跑到一半才设上目标」，它的一轮由 Stop 判定记：
 总开关关闭后：**设置与恢复被拒**（400），但**暂停与清除仍然可用**——功能被关掉之后，
 已有目标必须仍能停下来，否则它就是一个关不掉的自动续跑源。
 
-### 2.7 目标中间轮静音
+### 2.7 目标中间轮静音（已整份移除）
 
-目标可以连续跑几十轮；每轮结束都响提示音/计未读徽标等于噪声。判据：
+目标可以连续跑几十轮；每轮结束都响提示音/计未读徽标等于噪声。**这整套提醒与静音逻辑已不存在**：
 
-- 后端：目标的续跑判定（目标 active 且轮次未耗尽）决定「这一轮是不是真收尾」；
-  原生通知与桌面壳联动已整份移除（§2.12），故不再有「中间轮不弹通知」那条分支。
-- 前端：`live.goalStatus === 'active'` 且本轮 `done` → 不响完成音、不发「没在看」信号。
-
-收尾那一轮（`complete` / `paused` / `blocked` / 预算耗尽）照常提醒。
+- 后端：原生通知与桌面壳联动已整份移除（`CONFIGURATION.md` §2.12），不再有「中间轮不弹通知」那条分支；
+  目标的续跑判定（目标 active 且轮次未耗尽）仍负责决定「这一轮是不是真收尾」（是否继续）。
+- 前端：当前 `frontend/src` 没有提示音、标题未读徽标或「没在看」信号，也没有 `goalStatus` 相关实现
+  （见 `CONFIGURATION.md` §2.12），所以不存在「active 时静音、收尾轮才提醒」的分支。
 
 ### 2.8 启动恢复：不扫描、不自动续跑（与原文一致）
 
@@ -193,7 +192,7 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 | \`engine::goal::prompt::tests::*\` | 七份模板逐字、cadence、占位符口径、XML 转义、恢复正文单空格 |
 | \`routes::tests::清除目标的提示落进会话\` / \`默认轮次预算只接受可选项\` | HTTP 面的回执落点与设置写入 |
 | \`frontend/src/features/chat/Chat.tsx\`（GoalBar 内联） | 当前只读展示目标正文 / 状态 / 轮次与「刷新」按钮（旧树 \`canResume\` / 暂停·恢复·清除按钮组合已随重写删除；重构后无独立单测） |
-| \`frontend/src/api/sse.ts::applyEvent\`（重构后无独立单测） | \`notice\` 事件成为提示块且重放不重复 |
+| \`frontend/gates/sse.test.mjs\`（直接 import \`frontend/src/api/sse.ts\`） | \`notice\` 按 SSE seq 幂等不重复；\`retry\` / \`streamError\` 横幅清理、\`done\` / \`cancelled\` 不残留；\`openRun\` 把 SSE id 当 seq 传入 |
 | \`frontend/gates/routes.test.mjs\` / \`contract.test.mjs\` | 端点有前端调用点、DTO 字段由后端下发（\`schemaVersion\` / \`archAcyclic\` 已随旧门禁删除） |
 
 ## 6. 当时否掉的方案

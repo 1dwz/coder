@@ -43,8 +43,9 @@ $GateSteps = @(
     # 「tsc 覆盖一切」只是文档里的一句话，没有任何门禁在执行它。
     @{ Name = '前端类型检查（tsc）';     Cmd = 'npm';   Args = @('run', 'typecheck'); Dir = 'frontend';
        Globs = @('frontend/**'); Weight = 20 }
-    # 前端门禁除了 `frontend/**`，还读后端 DTO / 路由表（`contract.test.mjs` 的 9 个文件与
-    # `routes.test.mjs` 的 `api/routes/table.rs`），所以 `crates/app/src/**` 也必须触发。
+    # 前端门禁除了 `frontend/**`，还读后端 DTO / 路由表（`contract.test.mjs` 的 16 张表 / 11 个后端文件、
+    # `routes.test.mjs` 的 `api/routes/table.rs`、`finish-blocks.test.mjs` 的 `engine/finish.rs`），
+    # 所以 `crates/app/src/**` 也必须触发。
     # 旧树那批读 `.coder/memory` / `docs/` / `AGENTS.md` 的门禁（`refIntegrity` / `instructionDedup` /
     # `architectureDoc`）已随 2026-12 重写删除；文档改动不再触发（靠人工审）。
     @{ Name = '前端契约测试 + 静态检查'; Cmd = 'npm';   Args = @('test'); Dir = 'frontend';
