@@ -43,14 +43,16 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
 
 ## 「配了却没生效」的排查顺序
 
-0. 先看 `GET /api/hooks` 的 `shell`：是 pwsh 而脚本用 POSIX 写法 → 全部静默不生效（见硨6）。
+0. 先看 `GET /api/hooks` 的 `shell`：是 pwsh 而脚本用 POSIX 写法 → 全部静默不生效（见坑 6）。
 0.5 再看 `unsupported` 与 `errors`：codex 的 `commandWindows` / `statusMessage` / `additionalContextLimit`
    与内联 `[hooks]`（`config.toml` 里的）本仓都不实现，但它们**会被点名**，不是消失。
 0.6 插件里的 hook 看不到：先看读数的 `plugins` 段（`enabled` / `reason`）。三层 settings 的
    `enabledPlugins` 按 id 逐键合并；已安装但没提 → 启用；插件根来自
    `~/.claude/plugins/installed_plugins.json` 的 `installPath`（不是目录名猜的）。
    `reason` 会直接说是哪一层关的。
-1. `curl "http://127.0.0.1:7610/api/hooks?cwd=<工作区>"` —— 再看装配读数，不要猜。
+1. 设置页「扩展 → 生命周期钩子 / Hooks」直接读出这份装配读数（`plugins` 与 `sources` 两段都在，
+   停用插件只在 `plugins` 里）；也可 `curl "http://127.0.0.1:7610/api/hooks?cwd=<工作区>"`。没打开会话时
+   后端按进程工作目录降级，并在响应 `warning` 里写明，面板照实显示——不要猜。
 2. 事件名拼错 / 用了本仓不支持的事件（`SessionStart` / `PreCompact` / `Notification` / `Subagent*` /
    `PermissionRequest`）→ 进 `unsupported`，**跳过不报错是设计**。
 3. `type` 不是 `command`（`http` / `mcp_tool` / `prompt` / `agent`）→ 同样进 `unsupported`。
@@ -65,8 +67,11 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
 - `shell` 字段（配置里的那个）被忽略：固定 POSIX shell 优先（不在 `PATH` 上也会去 Git 标准位置找），
   都找不到才用本机 shell 并 `warn`；
 - `matcher` 之外的权限规则语法（`Bash(rm *)` 那类 `if` 条件）不解析——本仓权限模型只有
-  「工作区是否可写」一维；
-- 设置页没有 hooks 面板（`GET /api/hooks` 在 `routeCoverage` 的白名单里，理由写在那一行）。
+  「工作区是否可写」一维。
+
+设置页 hooks 面板已接上（`frontend/src/features/settings/sections/Hooks.tsx`，挂在「扩展」分区，只读），
+`GET /api/hooks` 已从 `frontend/gates/routes.test.mjs` 的 EXEMPT 移除；`sources` 与 `plugins` 两份读数
+都由面板展示。
 
 ## 插件 hooks 的四个实测事实（2026-12-07，官方 `security-guidance` 2.0.23）
 

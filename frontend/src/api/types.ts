@@ -176,19 +176,154 @@ export type McpServersView = {
 
 export type PluginsView = { config_path: string; servers: PluginRow[] }
 
+/** `GET /api/hooks` 的顶层读数（`hooks/mod.rs::describe()`）。`warning` 恒在场，正常为 null。 */
+export type HooksView = {
+  cwd: string
+  shell: string
+  enabled: boolean
+  warning: string | null
+  handlers: number
+  supported_events: string[]
+  events: HookEventRow[]
+  sources: HookSourceRow[]
+  plugins: HookPluginRow[]
+}
+
+/** 每个支持的事件一组（即使没有 handler，后端也会列出事件）。 */
+export type HookEventRow = {
+  event: string
+  handlers: HookMatcherRow[]
+}
+
+/** 事件下一个 matcher 组（`matcher` 为 null 表示任意）。 */
+export type HookMatcherRow = {
+  matcher: string | null
+  items: HookItemRow[]
+}
+
+/** 一条实际装配的 handler。 */
+export type HookItemRow = {
+  command: string
+  timeout_ms: number
+  async: boolean
+  onFailure: string
+  layer: string
+  source: string
+}
+
+/** 一个配置来源：坏文件与不支持的项由后端点名（配了没生效）。 */
+export type HookSourceRow = {
+  path: string
+  layer: string
+  handlers: number
+  disableAllHooks: boolean | null
+  errors: string[]
+  unsupported: string[]
+}
+
+/** 发现的 hook 插件（含停用的；停用插件不会出现在 sources 里）。 */
+export type HookPluginRow = {
+  id: string
+  name: string
+  root: string
+  enabled: boolean
+  reason: string
+  handlers: number
+  sources: string[]
+  unsupported: string[]
+}
+
+/** `GET /api/health` 的失败明细项：插件只有 `{name,error}`，MCP 多一个 `kind`。 */
+export type HealthFailure = {
+  name: string
+  error: string
+  kind?: string
+}
+
+/** 最近一次已结束的 LLM 调用（`model/llm/record.rs::LastLlmCall`）。 */
+export type HealthLlmCall = {
+  at_unix_ms: number
+  ok: boolean
+  mode: string
+  model: string
+  attempts: number
+  error: string | null
+}
+
+/** 常驻后台任务的一行（`platform/resident.rs::ResidentStatus`）。 */
+export type HealthResident = {
+  name: string
+  interval_secs: number
+  age_secs: number
+  panics: number
+  last_panic?: string | null
+  failed_rounds: number
+  last_failure?: string | null
+  stalled: boolean
+  last_round_ms: number
+}
+
+/** `GET /api/health`（`api/health/mod.rs::snapshot` 的 json! 键；降级时 HTTP 503 仍带完整快照）。 */
 export type Health = {
   status: string
+  degraded_because: string[]
   version: string
   frontend_build?: string
   uptime_secs: number
-  rss_bytes: number
-  db: { ok: boolean; main_bytes: number; schema_version: number; integrity_ok: boolean }
-  mcp: { connected: number; total: number; failed: number; idle: number }
-  plugins: { connected: number; total: number }
-  runs: { active_entries: number; queued_total: number }
+  /** Windows 可取 RSS；取不到为 null（不是 0）。 */
+  rss_bytes: number | null
+  db: {
+    ok: boolean
+    integrity_ok: boolean | null
+    main_bytes: number
+    wal_bytes: number
+    shm_bytes: number
+    total_bytes: number
+    wal_dominant: boolean
+    main_created_ms: number
+    wal_exists: boolean
+    last_snapshot_stamp: string | null
+    schema_version: number | null
+    active_runs: number
+  }
+  mcp: {
+    connected: number
+    total: number
+    idle: number
+    failed: number
+    failed_permanent: number
+    failed_transient: number
+    failed_detail: HealthFailure[]
+  }
+  plugins: {
+    connected: number
+    total: number
+    idle: number
+    failed: number
+    failed_detail: HealthFailure[]
+  }
+  runs: { active_entries: number; queued_total: number | null }
   tasks: { running: number; total: number }
-  messages: { total: number; images_bytes: number }
-  residents: { list: { name: string; age_secs: number; stalled: boolean; panics: number }[] }
+  messages: {
+    total: number | null
+    superseded: number | null
+    bytes: number | null
+    images_bytes: number | null
+  }
+  ask: { pending: number; answered_total: number }
+  logging: {
+    disk_ok: boolean
+    degraded_since_ms: number | null
+    failed_writes: number
+    reopens: number
+    retry_after_secs: number
+  }
+  llm: { last_call: HealthLlmCall | null; age_secs: number | null }
+  residents: {
+    total: number
+    omitted: number
+    list: HealthResident[]
+  }
 }
 
 /** 待办一项（`todo::execute` 的 `json!` 键：`id` / `content` / `status`）。 */

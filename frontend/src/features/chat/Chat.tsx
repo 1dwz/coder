@@ -16,25 +16,35 @@ import { ToolCard, type ToolData } from './ToolCard'
 export function Chat({
   session,
   messages,
+  msgError,
   live,
   queue,
+  queueError,
   goal,
+  goalError,
   onRefetch,
   onSessions,
   onGoal,
+  onQueue,
 }: {
   session: SessionRow
   messages: Msg[]
+  msgError: string | null
   live: LiveState | null
   queue: QueueItem[]
+  queueError: string | null
   goal: Goal | null
+  goalError: string | null
   onRefetch: () => void
   onSessions: () => void
   onGoal: () => void
+  onQueue: () => void
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
   const [atBottom, setAtBottom] = useState(true)
+  const [retryErr, setRetryErr] = useState<string | null>(null)
+  const [queueActErr, setQueueActErr] = useState<string | null>(null)
 
   const { rows, calls } = useMemo(() => buildRows(messages), [messages])
   const persisted = live?.persisted
@@ -94,12 +104,22 @@ export function Chat({
       <div className="chat__viewport">
       <div className="chat__scroll" ref={scrollRef} onScroll={onScroll}>
         <div className="chat__column">
-          {rows.length === 0 && liveBlocks.length === 0 ? (
+          {rows.length === 0 && liveBlocks.length === 0 && !msgError ? (
             <div className="empty">
               <h3>开始对话</h3>
               <p>在下面输入你的第一条指令。可以 @ 引用文件、粘贴截图，或直接描述要改什么。</p>
             </div>
           ) : null}
+
+          {msgError ? (
+            <p className="notice notice--err">
+              读取消息失败：{msgError}{' '}
+              <Button size="sm" tone="ghost" onClick={onRefetch}>
+                重新读取
+              </Button>
+            </p>
+          ) : null}
+
 
           {rows.map((row) => {
             const callsInTurn = calls.get(row.key)?.calls ?? 0
@@ -198,7 +218,9 @@ export function Chat({
             </p>
           ) : null}
 
-          {live?.streamError ? <p className="notice notice--warn">{live.streamError}</p> : null}
+          {live?.streamError && live.status !== 'error' ? (
+            <p className="notice notice--warn">{live.streamError}</p>
+          ) : null}
           {live?.status === 'error' ? (
             <p className="notice notice--err">
               执行失败：{live.streamError ?? '未知错误'}{' '}
@@ -207,8 +229,15 @@ export function Chat({
                   size="sm"
                   tone="ghost"
                   onClick={async () => {
-                    await api.retryRun(live.runId)
-                    onRefetch()
+                    if (!live.runId) return
+                    setRetryErr(null)
+                    try {
+                      await api.retryRun(live.runId)
+                      onRefetch()
+                      onSessions()
+                    } catch (e) {
+                      setRetryErr(describeError(e))
+                    }
                   }}
                 >
                   重试
@@ -216,6 +245,7 @@ export function Chat({
               ) : null}
             </p>
           ) : null}
+          {retryErr ? <p className="notice notice--err">重试失败：{retryErr}</p> : null}
           {live?.status === 'cancelled' ? <p className="notice">任务已停止</p> : null}
         </div>
       </div>
@@ -228,7 +258,15 @@ export function Chat({
       </div>
 
       <div>
-        {goal && !goalDone ? (
+        {goalError ? (
+          <p className="notice notice--err">
+            读取目标失败：{goalError}{' '}
+            <Button size="sm" tone="ghost" onClick={onGoal}>
+              重新读取
+            </Button>
+          </p>
+        ) : null}
+        {goal && !goalDone && !goalError ? (
           <div className="goalbar">
             <span className="badge badge--accent">目标</span>
             <span className="goalbar__objective" title={String(goal.objective ?? '')}>
@@ -243,7 +281,17 @@ export function Chat({
           </div>
         ) : null}
 
-        {queue.length > 0 ? (
+        {queueError ? (
+          <p className="notice notice--err">
+            读取排队失败：{queueError}{' '}
+            <Button size="sm" tone="ghost" onClick={onQueue}>
+              重新读取
+            </Button>
+          </p>
+        ) : null}
+        {queueActErr ? <p className="notice notice--err">撤销排队失败：{queueActErr}</p> : null}
+
+        {!queueError && queue.length > 0 ? (
           <div className="queue">
             <div className="queue__row" style={{ color: 'var(--warn)' }}>
               排队 {queue.length} 条 · 当前任务结束后依次执行
@@ -259,8 +307,14 @@ export function Chat({
                   className="iconbtn"
                   title="撤销这条排队"
                   onClick={async () => {
-                    await api.dequeue(session.id, q.id)
-                    onSessions()
+                    setQueueActErr(null)
+                    try {
+                      await api.dequeue(session.id, q.id)
+                      onSessions()
+                      onQueue()
+                    } catch (e) {
+                      setQueueActErr(describeError(e))
+                    }
                   }}
                 >
                   ✕

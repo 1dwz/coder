@@ -4,6 +4,8 @@
  * 三条纪律：
  * 1. **错误只有一种形状**：非 2xx 一律抛 `ApiError`，消息取后端 `{error}`（后端的文案
  *    已经带路径与原因，前端不重写）；401 额外派发一个全局事件，由口令门接住。
+ *    例外只有显式声明的 `okStatuses`：`/api/health` 的 503 本身带完整降级快照，
+ *    当成功读数解析；500/504 等未放行的状态码仍抛错。
  * 2. **不缓存、不重试**：所有重试都在调用方（轮询 / 用户点重试），否则一个万次轮询会
  *    在断网时变成重试风暴。
  * 3. **类型只写后端确实下发的字段**（见 `types.ts` 的注释）。
@@ -15,6 +17,7 @@ import type {
   GitView,
   Goal,
   Health,
+  HooksView,
   Msg,
   QueueItem,
   RulesView,
@@ -43,7 +46,12 @@ export class ApiError extends Error {
 /** 401 的全局信号（口令门订阅它）。 */
 export const AUTH_REQUIRED = 'coder:auth-required'
 
-async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
+type ReqOpts = {
+  /** 这些非 2xx 状态码也按成功读数解析（目前只有 `/api/health` 的 503）。 */
+  okStatuses?: number[]
+}
+
+async function req<T>(method: string, url: string, body?: unknown, opts?: ReqOpts): Promise<T> {
   const init: RequestInit = { method, headers: {} }
   if (body !== undefined) {
     init.headers = { 'content-type': 'application/json' }
@@ -60,11 +68,13 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
     throw new ApiError(401, '需要口令')
   }
   const text = await res.text()
-  if (!res.ok) {
+  const accepted = (opts?.okStatuses ?? []).includes(res.status)
+  if (!res.ok && !accepted) {
     let msg = text
     try {
-      const v = JSON.parse(text) as { error?: string }
+      const v = JSON.parse(text) as { error?: string; message?: string }
       if (v.error) msg = v.error
+      else if (v.message) msg = v.message
     } catch {
       /* 非 JSON 错误体：原样用文本 */
     }
@@ -78,7 +88,7 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   }
 }
 
-const get = <T>(url: string) => req<T>('GET', url)
+const get = <T>(url: string, opts?: ReqOpts) => req<T>('GET', url, undefined, opts)
 const post = <T>(url: string, body?: unknown) => req<T>('POST', url, body)
 const put = <T>(url: string, body?: unknown) => req<T>('PUT', url, body)
 const del = <T>(url: string) => req<T>('DELETE', url)
@@ -100,7 +110,8 @@ export type ScheduleDraft = {
 }
 
 export const api = {
-  health: () => get<Health>('/api/health'),
+  /** 503 也是读数：后端在降级时返回完整快照（`status:'degraded'` + `degraded_because`）。 */
+  health: () => get<Health>('/api/health', { okStatuses: [503] }),
 
   // ---- 会话 ----
   sessions: (limit?: number) =>
@@ -202,6 +213,11 @@ export const api = {
     post<{ ok: boolean }>(
       `/api/plugins/servers/${encodeURIComponent(name)}/${action}`,
       action === 'enabled' ? { enabled } : undefined,
+    ),
+  /** 有会话带 `session_id`；否则有 cwd 带 `cwd`；都没有则空查询（后端降级并回 warning）。 */
+  hooks: (sessionId?: string | null, cwd?: string | null) =>
+    get<HooksView>(
+      `/api/hooks?${q(sessionId ? { session_id: sessionId } : cwd ? { cwd } : {})}`,
     ),
   // ---- 定时任务（时间字段是 Unix 秒，见 `types.ts`）----
   schedules: () => get<{ tasks: ScheduleRow[]; limit: number }>('/api/schedules'),

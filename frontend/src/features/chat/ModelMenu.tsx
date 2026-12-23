@@ -11,26 +11,53 @@
 import { useEffect, useState } from 'react'
 
 import { api } from '../../api/client'
+import { describeError } from '../../state/hooks'
 import type { ModelCfg, SessionRow } from '../../api/types'
 
 export function useModelMenu(session: SessionRow, onSessions: () => void) {
   const [models, setModels] = useState<ModelCfg[] | null>(null)
+  const [loadErr, setLoadErr] = useState<string | null>(null)
+  const [actErr, setActErr] = useState<string | null>(null)
+  const [retryTick, setRetryTick] = useState(0)
   const [modelMenu, setModelMenu] = useState(false)
 
   useEffect(() => {
-    if (!modelMenu || models) return
+    if (!modelMenu || models !== null) return
+    let alive = true
+    setLoadErr(null)
     void api
       .settings()
-      .then((s) => setModels(s.llm_models ?? []))
-      .catch(() => setModels([]))
-  }, [modelMenu, models])
+      .then((s) => {
+        if (alive) setModels(s.llm_models ?? [])
+      })
+      .catch((e) => {
+        if (alive) setLoadErr(describeError(e))
+      })
+    return () => {
+      alive = false
+    }
+  }, [modelMenu, models, retryTick])
+
+  const pick = async (name: string) => {
+    setActErr(null)
+    try {
+      await api.setSessionModel(session.id, name)
+      setModelMenu(false)
+      onSessions()
+    } catch (e) {
+      setActErr(describeError(e))
+    }
+  }
 
   const chip = (
     <button
       type="button"
       className="composer__chip"
       title="会话模型（跟随设置为空）"
-      onClick={() => setModelMenu((v) => !v)}
+      onClick={() => {
+        setActErr(null)
+        setModelMenu((v) => !v)
+      }}
     >
       {session.model ?? '跟随默认'}
     </button>
@@ -42,11 +69,7 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
         type="button"
         role="option"
         aria-selected={!session.model}
-        onClick={async () => {
-          await api.setSessionModel(session.id, '')
-          setModelMenu(false)
-          onSessions()
-        }}
+        onClick={() => void pick('')}
       >
         跟随默认
       </button>
@@ -56,17 +79,29 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
           type="button"
           role="option"
           aria-selected={session.model === m.name}
-          onClick={async () => {
-            await api.setSessionModel(session.id, m.name)
-            setModelMenu(false)
-            onSessions()
-          }}
+          onClick={() => void pick(m.name)}
         >
           {m.name}
           <small>{m.model || ''}</small>
         </button>
       ))}
-      {models && models.length === 0 ? <button type="button" disabled>（未配置模型）</button> : null}
+      {loadErr ? <p className="notice notice--err">读取模型列表失败：{loadErr}</p> : null}
+      {loadErr ? (
+        <button type="button" onClick={() => setRetryTick((t) => t + 1)}>
+          重试读取模型
+        </button>
+      ) : null}
+      {actErr ? <p className="notice notice--err">切换模型失败：{actErr}</p> : null}
+      {!models && !loadErr ? (
+        <button type="button" disabled>
+          （读取模型中…）
+        </button>
+      ) : null}
+      {models && models.length === 0 ? (
+        <button type="button" disabled>
+          （未配置模型）
+        </button>
+      ) : null}
     </div>
   ) : null
 

@@ -43,6 +43,22 @@ export function emptyLive(runId: string): LiveState {
   }
 }
 
+/** 给当前 live（或新建的空 live）挂上流错误；下一条成功事件会把它清回 null。 */
+export function withStreamError(live: LiveState | null, runId: string, msg: string): LiveState {
+  return { ...(live ?? emptyLive(runId)), streamError: msg }
+}
+
+/**
+ * 这些成功事件证明上游已恢复，到达时必须清掉「正在重试」横幅。
+ * `retry` 事件本身不算（连续重试时横幅要继续留着）。
+ */
+const RETRY_CLEARING: ReadonlySet<string> = new Set([
+  'block_start',
+  'block_delta',
+  'block_done',
+  'usage',
+])
+
 function upsert(blocks: LiveBlock[], id: string, make: () => LiveBlock): LiveBlock[] {
   const i = blocks.findIndex((b) => b.id === id)
   if (i < 0) return [...blocks, make()]
@@ -56,8 +72,15 @@ function textOf(d: Record<string, unknown>): string {
   return typeof v === 'string' ? v : ''
 }
 
-/** 一次事件 → 新状态 + 需要触发的副作用。`ev` 是已解析的帧对象。 */
-export function applyEvent(prev: LiveState, ev: Record<string, unknown>, blockType?: string): Step {
+/**
+ * 一次事件 → 新状态 + 需要触发的副作用。`ev` 是已解析的帧对象。
+ * `seq` 来自 SSE 的 `id:` 行（重放幂等用）；缺省时通知块仍按旧形状编号。
+ */
+export function applyEvent(
+  prev: LiveState,
+  ev: Record<string, unknown>,
+  seq?: number | null,
+): Step {
   const type = String(ev.type ?? '')
   const effects: Effect[] = []
   let state = prev
@@ -186,25 +209,29 @@ export function applyEvent(prev: LiveState, ev: Record<string, unknown>, blockTy
       }
       break
     case 'notice': {
-      const id = `notice-${blocks.length}-${String(ev.text ?? '').slice(0, 8)}`
+      const text = String(ev.text ?? '')
+      // 重放（断线重连 / 切回）会按 seq 重复投递同一条通知：按 seq 去重。
+      const id = seq != null ? `notice-${seq}` : `notice-${blocks.length}-${text.slice(0, 8)}`
+      if (blocks.some((b) => b.id === id)) break
       state = {
         ...state,
-        blocks: [...blocks, { kind: 'notice', id, text: String(ev.text ?? '') }],
+        blocks: [...blocks, { kind: 'notice', id, text }],
       }
       break
     }
     case 'done':
-      state = { ...state, status: 'done', retry: null, pendingAsk: false }
+      state = { ...state, status: 'done', retry: null, streamError: null, pendingAsk: false }
       effects.push('refetch', 'sessions')
       break
     case 'cancelled':
-      state = { ...state, status: 'cancelled', retry: null }
+      state = { ...state, status: 'cancelled', retry: null, streamError: null }
       effects.push('refetch', 'sessions')
       break
     case 'error':
       state = {
         ...state,
         status: ev.terminal === true ? 'error' : state.status,
+        retry: null,
         streamError: String(ev.message ?? '执行失败'),
       }
       if (ev.terminal === true) effects.push('refetch', 'sessions')
@@ -212,7 +239,14 @@ export function applyEvent(prev: LiveState, ev: Record<string, unknown>, blockTy
     default:
       break
   }
-  void blockType
+  // 成功事件（含 usage / 未知旁路不算 retry 清除，见 RETRY_CLEARING）到达 = 上游恢复。
+  if (state.retry !== null && RETRY_CLEARING.has(type)) {
+    state = { ...state, retry: null }
+  }
+  // 任何非 error 事件都说明流已重新连通（EventSource 重连后第一条事件），摘掉中断横幅。
+  if (type !== 'error' && state.streamError !== null) {
+    state = { ...state, streamError: null }
+  }
   return { state, effects }
 }
 
@@ -236,7 +270,9 @@ export function openRun(
     } catch {
       return
     }
-    const step = applyEvent(state, ev)
+    const raw = m.lastEventId
+    const n = raw ? Number(raw) : NaN
+    const step = applyEvent(state, ev, Number.isFinite(n) ? n : null)
     state = step.state
     onStep(step)
   }
@@ -246,7 +282,10 @@ export function openRun(
       es.close()
       return
     }
-    onErr('事件流中断，正在自动重连…')
+    const msg = '事件流中断，正在自动重连…'
+    state = withStreamError(state, runId, msg)
+    onStep({ state, effects: [] })
+    onErr(msg)
   }
   return () => es.close()
 }

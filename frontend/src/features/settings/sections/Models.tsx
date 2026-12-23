@@ -1,5 +1,5 @@
 /** 设置 → 模型：进程级模型列表（名字 / 上游 id / 端点 / key / 窗口 / 输出上限）。 */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 import { api } from '../../../api/client'
 import { describeError } from '../../../state/hooks'
@@ -12,7 +12,9 @@ export function Models() {
   const [err, setErr] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
 
-  useEffect(() => {
+  const load = useCallback(() => {
+    setErr(null)
+    setModels(null)
     void api
       .settings()
       .then((s) => {
@@ -21,6 +23,10 @@ export function Models() {
       })
       .catch((e) => setErr(describeError(e)))
   }, [])
+
+  useEffect(() => {
+    load()
+  }, [load])
 
   const patch = (i: number, k: keyof ModelCfg, v: string | number | boolean) => {
     setModels((prev) => (prev ? prev.map((m, j) => (j === i ? { ...m, [k]: v } : m)) : prev))
@@ -38,7 +44,21 @@ export function Models() {
     }
   }
 
-  if (!models) return <Spinner label="读取模型" />
+  if (!models) {
+    if (err) {
+      return (
+        <>
+          <h3 className="set__h2">模型</h3>
+          <p className="set__desc">模型列表是进程级设置；会话可以在输入区的模型按钮上单独覆盖。</p>
+          <p className="notice notice--err">读取模型设置失败：{err}</p>
+          <Button size="sm" onClick={load}>
+            重新读取
+          </Button>
+        </>
+      )
+    }
+    return <Spinner label="读取模型" />
+  }
 
   return (
     <>

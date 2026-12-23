@@ -77,7 +77,7 @@ export function Settings({
         {tab === 'models' ? <Models /> : null}
         {tab === 'agents' ? <Agents sessionId={sessionId} /> : null}
         {tab === 'inventory' ? <Inventory sessionId={sessionId} /> : null}
-        {tab === 'ext' ? <Extensions /> : null}
+        {tab === 'ext' ? <Extensions sessionId={sessionId} /> : null}
         {tab === 'schedules' ? (
           <Schedules sessionId={sessionId} cwd={cwd} onOpenSession={onOpenSession} />
         ) : null}

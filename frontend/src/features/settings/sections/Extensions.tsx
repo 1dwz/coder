@@ -3,9 +3,10 @@ import { useState } from 'react'
 import type { ReactNode } from 'react'
 
 import { api } from '../../../api/client'
+import { Hooks } from './Hooks'
 import { describeError, usePoll } from '../../../state/hooks'
 import type { McpServerRow, PluginRow } from '../../../api/types'
-import { Badge, Button, Toggle } from '../../../components/kit'
+import { Badge, Button, Spinner, Toggle } from '../../../components/kit'
 
 function statusTone(status?: string): 'ok' | 'warn' | 'err' | 'dim' {
   if (status === 'connected') return 'ok'
@@ -89,7 +90,7 @@ function PluginLine({
   )
 }
 
-export function Extensions() {
+export function Extensions({ sessionId }: { sessionId: string | null }) {
   const mcp = usePoll(() => api.mcpServers(), [], 4000)
   const plugins = usePoll(() => api.plugins(), [], 4000)
   const [err, setErr] = useState<string | null>(null)
@@ -116,13 +117,26 @@ export function Extensions() {
       <section className="set__section">
         <h3>MCP</h3>
         <p>server 的工具会按名字下发到当前会话。</p>
-        {mcpRows.length === 0 ? <p className="set__rowhint">没有配置 MCP server</p> : null}
-        {mcpRows.map((s) => (
-          <ServerLine key={s.name} s={s} onAct={(fn) => void act(fn)} />
-        ))}
-        {mcp.data?.config_path ? (
-          <p className="set__rowhint mono">配置：{mcp.data.config_path}</p>
-        ) : null}
+        {mcp.error ? (
+          <>
+            <p className="notice notice--err">读取 MCP server 失败：{mcp.error}</p>
+            <Button size="sm" tone="ghost" onClick={mcp.reload}>
+              重新读取
+            </Button>
+          </>
+        ) : !mcp.data ? (
+          <Spinner label="读取 MCP" />
+        ) : (
+          <>
+            {mcpRows.length === 0 ? <p className="set__rowhint">没有配置 MCP server</p> : null}
+            {mcpRows.map((s) => (
+              <ServerLine key={s.name} s={s} onAct={(fn) => void act(fn)} />
+            ))}
+            {mcp.data.config_path ? (
+              <p className="set__rowhint mono">配置：{mcp.data.config_path}</p>
+            ) : null}
+          </>
+        )}
         <div style={{ marginTop: 12 }}>
           <Button size="sm" onClick={() => void act(() => api.mcpReload())}>
             重新加载全部
@@ -133,14 +147,29 @@ export function Extensions() {
       <section className="set__section">
         <h3>插件</h3>
         <p>原生动态库插件（与服务端同进程）。</p>
-        {pluginRows.length === 0 ? <p className="set__rowhint">没有安装插件</p> : null}
-        {pluginRows.map((s) => (
-          <PluginLine key={s.name} p={s} act={act} />
-        ))}
-        {plugins.data?.config_path ? (
-          <p className="set__rowhint mono">配置：{plugins.data.config_path}</p>
-        ) : null}
+        {plugins.error ? (
+          <>
+            <p className="notice notice--err">读取插件失败：{plugins.error}</p>
+            <Button size="sm" tone="ghost" onClick={plugins.reload}>
+              重新读取
+            </Button>
+          </>
+        ) : !plugins.data ? (
+          <Spinner label="读取插件" />
+        ) : (
+          <>
+            {pluginRows.length === 0 ? <p className="set__rowhint">没有安装插件</p> : null}
+            {pluginRows.map((s) => (
+              <PluginLine key={s.name} p={s} act={act} />
+            ))}
+            {plugins.data.config_path ? (
+              <p className="set__rowhint mono">配置：{plugins.data.config_path}</p>
+            ) : null}
+          </>
+        )}
       </section>
+
+      <Hooks sessionId={sessionId} />
     </>
   )
 }

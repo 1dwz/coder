@@ -1,7 +1,7 @@
 /** 设置 → 通用：外观（只存本机）+ 局域网访问读数。 */
 import { api } from '../../../api/client'
 import { usePoll } from '../../../state/hooks'
-import { Field, Segmented } from '../../../components/kit'
+import { Button, Field, Segmented, Spinner } from '../../../components/kit'
 
 export function General({
   theme,
@@ -18,7 +18,7 @@ export function General({
   fontScale: number
   onFontScale: (v: number) => void
 }) {
-  const { data } = usePoll(() => api.settings(), [], 0)
+  const { data, error, reload } = usePoll(() => api.settings(), [], 0)
   return (
     <>
       <h3 className="set__h2">外观</h3>
@@ -65,7 +65,16 @@ export function General({
       <h3 className="set__h2">局域网访问</h3>
       <p className="set__desc">同一网段的设备可以直接打开下面的地址；口令由服务端生成。</p>
       <section className="set__section">
-        {data?.lan_enabled ? (
+        {error ? (
+          <>
+            <p className="notice notice--err">读取局域网设置失败：{error}</p>
+            <Button size="sm" onClick={reload}>
+              重新读取
+            </Button>
+          </>
+        ) : !data ? (
+          <Spinner label="读取设置" />
+        ) : data.lan_enabled ? (
           <div className="list">
             {(data.lan_urls ?? []).map((u) => (
               <div key={u} className="list__row">

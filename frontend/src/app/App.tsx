@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { AUTH_REQUIRED, api } from '../api/client'
 import { fmtTokens } from '../text/fmt'
-import { useGoal, useMessages, useQueue, useRun, useSessions, useTokens } from '../state/hooks'
+import { describeError, useGoal, useMessages, useQueue, useRun, useSessions, useTokens } from '../state/hooks'
 import type { SessionRow } from '../api/types'
 import { Aside } from '../features/panels/Aside'
 import { Chat } from '../features/chat/Chat'
@@ -22,6 +22,7 @@ export function App() {
   const [theme, setTheme] = useState(() => readPref(PREF.theme, 'dark'))
   const [density, setDensity] = useState(() => readPref(PREF.density, 'comfortable'))
   const [fontScale, setFontScale] = useState(() => Number(readPref(PREF.font, '1')) || 1)
+  const [renameErr, setRenameErr] = useState<string | null>(null)
 
   const { sessions, error: sessionsError, conn, reload: reloadSessions } = useSessions()
   const currentId = route.id
@@ -34,9 +35,12 @@ export function App() {
   const { live, reloadToken } = useRun(session?.active_run?.id ?? null, (e) => {
     if (e === 'sessions') reloadSessions()
   })
-  const { queue, reload: reloadQueue } = useQueue(currentId, Boolean(session?.active_run))
-  const { goal, reload: reloadGoal } = useGoal(currentId)
-  const tokens = useTokens(currentId)
+  const { queue, error: queueError, reload: reloadQueue } = useQueue(
+    currentId,
+    Boolean(session?.active_run),
+  )
+  const { goal, error: goalError, reload: reloadGoal } = useGoal(currentId)
+  const { tokens, error: tokensError } = useTokens(currentId)
 
   // 落库事件到达 → 重拉消息（live 层只声明「已成历史」，不自己拼历史）
   useEffect(() => {
@@ -98,13 +102,19 @@ export function App() {
     window.history.pushState({}, '', routeUrl(next))
     setRoute(next)
     setDrawer(false)
+    setRenameErr(null)
   }, [])
 
   const rename = async (s: SessionRow) => {
     const next = window.prompt('会话标题', s.title)
     if (next === null || !next.trim() || next === s.title) return
-    await api.renameSession(s.id, next.trim())
-    reloadSessions()
+    setRenameErr(null)
+    try {
+      await api.renameSession(s.id, next.trim())
+      reloadSessions()
+    } catch (e) {
+      setRenameErr(describeError(e))
+    }
   }
 
   const sidebar = (
@@ -167,17 +177,29 @@ export function App() {
             </IconButton>
           </header>
 
+          <div className="app__banner">
+            {renameErr ? (
+              <p className="notice notice--err" role="alert">
+                重命名失败：{renameErr}
+              </p>
+            ) : null}
+          </div>
+
           {session ? (
             <Chat
               key={session.id}
               session={session}
               messages={messages}
+              msgError={msgError}
               live={live}
               queue={queue}
+              queueError={queueError}
               goal={goal}
+              goalError={goalError}
               onRefetch={reloadMessages}
               onSessions={reloadSessions}
               onGoal={reloadGoal}
+              onQueue={reloadQueue}
             />
           ) : (
             <div className="empty" style={{ alignSelf: 'center' }}>
@@ -192,7 +214,11 @@ export function App() {
               {session?.cwd ?? '（未打开会话）'}
             </span>
             <span className="app__grow" />
-            {tokens ? (
+            {tokensError ? (
+              <span className="app__usage" title={tokensError}>
+                用量读取失败：{tokensError}
+              </span>
+            ) : tokens ? (
               <span className="app__usage" title="本会话累计用量">
                 ↑{fmtTokens(tokens.prompt_tokens)} ↓{fmtTokens(tokens.completion_tokens)}
                 {tokens.context_window > 0

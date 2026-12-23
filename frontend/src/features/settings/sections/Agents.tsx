@@ -45,15 +45,24 @@ export function Agents({ sessionId }: { sessionId: string | null }) {
       <p className="set__desc">
         角色决定 system 的 role 段。{sessionId ? '切换只影响当前会话。' : '先打开一条会话，再在这里选定角色。'}
       </p>
-      {error || err ? <p className="notice notice--err">{error ?? err}</p> : null}
-      {locked ? (
+      {error ? (
+        <>
+          <p className="notice notice--err">{error}</p>
+          <Button size="sm" onClick={reload}>
+            重新读取
+          </Button>
+        </>
+      ) : err ? (
+        <p className="notice notice--err">{err}</p>
+      ) : null}
+      {!error && locked ? (
         <p className="notice notice--warn">
           本会话已开始（角色：{data?.session_selected ?? data?.selected}），不能切换；换角色请新建会话。
         </p>
       ) : null}
       <section className="set__section">
-        {rows.length === 0 ? <p className="set__rowhint">没有可用的角色</p> : null}
-        {rows.map((a) => {
+        {!error && data && rows.length === 0 ? <p className="set__rowhint">没有可用的角色</p> : null}
+        {!error && rows.map((a) => {
           const on = (sessionId ? data?.session_selected : data?.selected) === a.id
           const cap = capsLabel(a)
           return (
@@ -85,7 +94,7 @@ export function Agents({ sessionId }: { sessionId: string | null }) {
           )
         })}
       </section>
-      {data?.root ? <p className="set__rowhint mono">角色目录：{data.root}</p> : null}
+      {!error && data?.root ? <p className="set__rowhint mono">角色目录：{data.root}</p> : null}
     </>
   )
 }

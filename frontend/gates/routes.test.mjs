@@ -120,7 +120,6 @@ const EXEMPT = new Map([
   ['GET /api/dirs', '单目录浏览：工作区选择走系统对话框，没有独立入口'],
   ['POST /api/auth/rotate', '口令轮换只从本机 CLI 触发；界面里重排会打断已连设备'],
   ['GET /api/prompt', 'system 全文预览：诊断用途，且会把内部指令铺到屏幕上'],
-  ['GET /api/hooks', 'hook 装配观测：只在排查时用'],
   ['POST /api/tools', '工具注册表写入：运维动作，界面保持只读'],
   ['DELETE /api/tools', '同上'],
   ['GET /api/runs', '全局 run 列表：右栏与 /api/health 已覆盖「在跑什么」'],

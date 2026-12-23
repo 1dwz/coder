@@ -305,6 +305,9 @@ impl HookSet {
     }
 
     /// 供 `GET /api/hooks` 与设置页使用：**真实**装配结果（含坏文件与不支持的项）。
+    ///
+    /// `warning` 始终在场：正常解析时为 `null`；路由层拿不到工作区而按进程工作目录降级时
+    /// 覆写成说明字符串。让键固定存在，前端契约门禁（`contract.test.mjs`）才能钉住它。
     pub fn describe(&self) -> serde_json::Value {
         let events: Vec<serde_json::Value> = config::SUPPORTED_EVENTS
             .iter()
@@ -330,6 +333,7 @@ impl HookSet {
             "cwd": self.cwd,
             "shell": self.shell.name,
             "enabled": !self.disabled,
+            "warning": serde_json::Value::Null,
             "handlers": self.total,
             "supported_events": config::SUPPORTED_EVENTS,
             "events": events,

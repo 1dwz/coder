@@ -45,6 +45,7 @@ pub(super) async fn list_hooks(
                 .unwrap_or_default();
             let set = crate::integrations::hooks::HookSet::load(&fallback);
             let mut body = set.describe();
+            // `describe()` 始终带 `warning`（正常为 null），这里把它覆写成真正的降级说明。
             if let Some(obj) = body.as_object_mut() {
                 obj.insert(
                     "warning".into(),
@@ -58,4 +59,104 @@ pub(super) async fn list_hooks(
         }
     };
     Json(crate::integrations::hooks::HookSet::load(&cwd).describe()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt as _;
+
+    async fn get_hooks(state: SharedState, uri: &str) -> (StatusCode, serde_json::Value) {
+        let app = axum::Router::new()
+            .route("/api/hooks", get(list_hooks))
+            .with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, crate::test_support::json_body(resp).await)
+    }
+
+    fn encode(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.as_bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(*b as char)
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+
+    /// 没有工作区来源时不是 400：按进程工作目录降级，且响应里带 `warning` 字符串。
+    /// 反向对照：去掉 `describe()` 的 `warning` 键 → 路由器覆写前它不在，契约会失联；
+    /// 去掉降级分支里的覆写 → 本用例红。
+    #[tokio::test]
+    async fn 无法解析工作区时降级读数带warning() {
+        let (state, dir) = crate::test_support::state("hooks-route-warning");
+        let (status, v) = get_hooks(state, "/api/hooks?").await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status, StatusCode::OK, "降级也必须 200 并给出真实读数: {v}");
+        assert!(
+            v["warning"].is_string(),
+            "必须写明读数按进程工作目录计算: {v}"
+        );
+        assert!(v["events"].is_array(), "仍然要带真实装配读数: {v}");
+    }
+
+    /// 带 `session_id` 时按会话的 cwd 解析（面板带当前会话走这条），`warning` 为 null。
+    #[tokio::test]
+    async fn 会话id按会话工作区解析且warning为null() {
+        let (state, dir) = crate::test_support::state("hooks-route-session");
+        let ws = std::env::temp_dir().join(format!("coder-hooks-route-sws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+        let sid = state.db.create_session(&ws_str).unwrap().id;
+        let (status, v) =
+            get_hooks(state, &format!("/api/hooks?session_id={}", encode(&sid))).await;
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["cwd"], ws_str, "必须按会话 cwd 解析: {v}");
+        assert!(
+            v["warning"].is_null(),
+            "正常解析时 warning 必须是 null: {v}"
+        );
+    }
+
+    /// 给了 cwd 时正常解析：回显该 cwd，`warning` 为 null。
+    #[tokio::test]
+    async fn 给了cwd时warning为null() {
+        let (state, dir) = crate::test_support::state("hooks-route-cwd");
+        let ws = std::env::temp_dir().join(format!("coder-hooks-route-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+        let (status, v) = get_hooks(state, &format!("/api/hooks?cwd={}", encode(&ws_str))).await;
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["cwd"], ws_str, "必须按给定 cwd 解析: {v}");
+        assert!(
+            v.as_object().is_some_and(|o| o.contains_key("warning")),
+            "{v}"
+        );
+        assert!(
+            v["warning"].is_null(),
+            "正常解析时 warning 必须是 null: {v}"
+        );
+    }
 }

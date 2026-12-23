@@ -152,6 +152,68 @@ const CASES = [
     kind: 'json',
     min: 8,
   },
+  // 健康快照是嵌套 DTO（`Health` + 子表），全部钉在 `health::snapshot` 的 `json!` 上；
+  // 降级时 503 也返回这一份，所以字段名错就是「降级原因/失败明细整块空白」。
+  {
+    ts: 'Health',
+    label: 'api/health/mod.rs::snapshot（json 键）',
+    rust: 'crates/app/src/api/health/mod.rs',
+    anchor: /pub async fn snapshot\(state: &SharedState\) -> serde_json::Value \{/,
+    kind: 'json',
+    min: 30,
+  },
+  // hooks 观测：视图是扁平的嵌套 DTO（`HooksView` + 五张子表），都钉在同一个同源符号上。
+  // `min` 是 `describe()` 全程（含嵌套 json）的键数下界：只留顶层 9 个键时当场红。
+  {
+    ts: 'HooksView',
+    label: 'integrations/hooks/mod.rs::describe（json 键）',
+    rust: 'crates/app/src/integrations/hooks/mod.rs',
+    anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
+    kind: 'json',
+    min: 24,
+  },
+  {
+    ts: 'HookEventRow',
+    label: 'integrations/hooks/mod.rs::describe（json 键）',
+    rust: 'crates/app/src/integrations/hooks/mod.rs',
+    anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
+    kind: 'json',
+    min: 24,
+    minFields: 2,
+  },
+  {
+    ts: 'HookMatcherRow',
+    label: 'integrations/hooks/mod.rs::describe（json 键）',
+    rust: 'crates/app/src/integrations/hooks/mod.rs',
+    anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
+    kind: 'json',
+    min: 24,
+    minFields: 2,
+  },
+  {
+    ts: 'HookItemRow',
+    label: 'integrations/hooks/mod.rs::describe（json 键）',
+    rust: 'crates/app/src/integrations/hooks/mod.rs',
+    anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
+    kind: 'json',
+    min: 24,
+  },
+  {
+    ts: 'HookSourceRow',
+    label: 'integrations/hooks/mod.rs::describe（json 键）',
+    rust: 'crates/app/src/integrations/hooks/mod.rs',
+    anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
+    kind: 'json',
+    min: 24,
+  },
+  {
+    ts: 'HookPluginRow',
+    label: 'integrations/hooks/mod.rs::describe（json 键）',
+    rust: 'crates/app/src/integrations/hooks/mod.rs',
+    anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
+    kind: 'json',
+    min: 24,
+  },
 ]
 
 const cases = []
@@ -172,7 +234,12 @@ for (const c of CASES) {
       `${c.label} 只解析出 ${rustKeys.size} 个键（期望 ≥${c.min}）——锚点还在但内容变了`,
     )
     const declared = tsFields(c.ts)
-    assert.ok(declared.size >= 3, `${c.ts} 只声明了 ${declared.size} 个字段（类型被掏空了？）`)
+    // 默认 ≥3 防类型被掏空；真正只有两个键的 DTO（如 `{ event, handlers }`）可显式写 `minFields: 2`。
+    const minFields = c.minFields ?? 3
+    assert.ok(
+      declared.size >= minFields,
+      `${c.ts} 只声明了 ${declared.size} 个字段（期望 ≥${minFields}；类型被掏空了？）`,
+    )
     const missing = [...declared].filter((k) => !rustKeys.has(k)).sort()
     assert.deepEqual(
       missing,

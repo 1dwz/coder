@@ -11,7 +11,7 @@ import { api } from '../../../api/client'
 import { fmtBytes } from '../../../text/fmt'
 import { usePoll } from '../../../state/hooks'
 import type { RuleRow, ToolRow } from '../../../api/types'
-import { Badge, Field, Spinner } from '../../../components/kit'
+import { Badge, Button, Field, Spinner } from '../../../components/kit'
 
 const APPLY_LABEL: Record<string, string> = {
   always: '总是注入',
@@ -65,72 +65,81 @@ export function Inventory({ sessionId }: { sessionId: string | null }) {
       <p className="set__desc">
         工具与规则都由服务端下发；这里只读。{sessionId ? '' : '未打开会话时看不到项目层（MCP / 工作区规则）。'}
       </p>
-      {tools.error ? <p className="notice notice--err">{tools.error}</p> : null}
+      {tools.error ? (
+        <>
+          <p className="notice notice--err">{tools.error}</p>
+          <Button size="sm" onClick={tools.reload}>
+            重新读取
+          </Button>
+        </>
+      ) : null}
       <section className="set__section">
         <Field label="过滤（工具名 / 说明 / 规则名）">
           <input type="text" value={needle} onChange={(e) => setNeedle(e.target.value)} placeholder="例如 edit / mcp / 前端" />
         </Field>
       </section>
 
-      <section className="set__section">
-        <h3>工具</h3>
-        <p>
-          内置 {builtinCount} 个 · MCP {tools.data?.mcp_tools?.length ?? 0} 个 · 插件{' '}
-          {tools.data?.plugin_tools?.length ?? 0} 个
-        </p>
-        {groups.length === 0 ? <p className="set__rowhint">没有匹配的内置工具</p> : null}
-        {groups.map(([name, rows]) => (
-          <div key={name} className="invg">
-            <div className="invg__head">
-              <span className="invg__name">{name}</span>
-              <span className="card__meta">{rows.length}</span>
+      {!tools.error ? (
+        <section className="set__section">
+          <h3>工具</h3>
+          <p>
+            内置 {builtinCount} 个 · MCP {tools.data?.mcp_tools?.length ?? 0} 个 · 插件{' '}
+            {tools.data?.plugin_tools?.length ?? 0} 个
+          </p>
+          {groups.length === 0 ? <p className="set__rowhint">没有匹配的内置工具</p> : null}
+          {groups.map(([name, rows]) => (
+            <div key={name} className="invg">
+              <div className="invg__head">
+                <span className="invg__name">{name}</span>
+                <span className="card__meta">{rows.length}</span>
+              </div>
+              {rows.map((t) => (
+                <details className="inv" key={t.name}>
+                  <summary>
+                    <span className="mono inv__title">{t.name}</span>
+                    {t.dynamic ? <Badge tone="accent">动态</Badge> : null}
+                  </summary>
+                  <p className="inv__body">{t.description || '（没有说明）'}</p>
+                </details>
+              ))}
             </div>
-            {rows.map((t) => (
-              <details className="inv" key={t.name}>
-                <summary>
-                  <span className="mono inv__title">{t.name}</span>
-                  {t.dynamic ? <Badge tone="accent">动态</Badge> : null}
-                </summary>
-                <p className="inv__body">{t.description || '（没有说明）'}</p>
-              </details>
-            ))}
-          </div>
-        ))}
+          ))}
 
-        {mcpTools.length > 0 ? (
-          <div className="invg">
-            <div className="invg__head">
-              <span className="invg__name">MCP</span>
-              <span className="card__meta">{mcpTools.length}</span>
+          {mcpTools.length > 0 ? (
+            <div className="invg">
+              <div className="invg__head">
+                <span className="invg__name">MCP</span>
+                <span className="card__meta">{mcpTools.length}</span>
+              </div>
+              {mcpTools.map((t) => (
+                <details className="inv" key={t.name}>
+                  <summary>
+                    <span className="mono inv__title">{t.name}</span>
+                  </summary>
+                  <p className="inv__body">{t.description || '（没有说明）'}</p>
+                </details>
+              ))}
             </div>
-            {mcpTools.map((t) => (
-              <details className="inv" key={t.name}>
-                <summary>
-                  <span className="mono inv__title">{t.name}</span>
-                </summary>
-                <p className="inv__body">{t.description || '（没有说明）'}</p>
-              </details>
-            ))}
-          </div>
-        ) : null}
+          ) : null}
 
-        {pluginTools.length > 0 ? (
-          <div className="invg">
-            <div className="invg__head">
-              <span className="invg__name">插件</span>
-              <span className="card__meta">{pluginTools.length}</span>
+          {pluginTools.length > 0 ? (
+            <div className="invg">
+              <div className="invg__head">
+                <span className="invg__name">插件</span>
+                <span className="card__meta">{pluginTools.length}</span>
+              </div>
+              {pluginTools.map((t) => (
+                <details className="inv" key={t.name}>
+                  <summary>
+                    <span className="mono inv__title">{t.name}</span>
+                  </summary>
+                  <p className="inv__body">{t.description || '（没有说明）'}</p>
+                </details>
+              ))}
             </div>
-            {pluginTools.map((t) => (
-              <details className="inv" key={t.name}>
-                <summary>
-                  <span className="mono inv__title">{t.name}</span>
-                </summary>
-                <p className="inv__body">{t.description || '（没有说明）'}</p>
-              </details>
-            ))}
-          </div>
-        ) : null}
-      </section>
+          ) : null}
+        </section>
+      ) : null}
 
       <section className="set__section">
         <h3>规则</h3>
@@ -140,8 +149,8 @@ export function Inventory({ sessionId }: { sessionId: string | null }) {
             : '打开一条会话后才能列出规则——规则是按工作区生效的'}
         </p>
         {rules.error ? <p className="notice notice--err">{rules.error}</p> : null}
-        {rules.data && ruleRows.length === 0 ? <p className="set__rowhint">没有规则</p> : null}
-        {ruleRows.map((r) => (
+        {!rules.error && rules.data && ruleRows.length === 0 ? <p className="set__rowhint">没有规则</p> : null}
+        {!rules.error && ruleRows.map((r) => (
           <details className="inv" key={r.source}>
             <summary>
               <span className="inv__title">{r.name}</span>

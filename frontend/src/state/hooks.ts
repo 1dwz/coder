@@ -8,8 +8,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { ApiError, api } from '../api/client'
-import { openRun, type LiveState } from '../api/sse'
+import { openRun, withStreamError, type LiveState } from '../api/sse'
 import type { Goal, Msg, QueueItem, SessionRow, Tokens } from '../api/types'
+import { freshData, freshError, pollKey } from './poll-key'
 
 export type Conn = 'online' | 'offline' | 'degraded'
 
@@ -29,8 +30,10 @@ export function usePoll<T>(
   intervalMs: number,
   enabled = true,
 ): { data: T | undefined; error: string | null; reload: () => void } {
-  const [data, setData] = useState<T | undefined>(undefined)
-  const [error, setError] = useState<string | null>(null)
+  // deps 变化立即换 key：旧 data/error 在本次 render 就作废（不等 effect 跑完）。
+  const key = pollKey(enabled, deps)
+  const [entry, setEntry] = useState<{ key: string; data: T } | null>(null)
+  const [errEntry, setErrEntry] = useState<{ key: string; error: string } | null>(null)
   const fnRef = useRef(fn)
   fnRef.current = fn
   const [tick, setTick] = useState(0)
@@ -44,10 +47,10 @@ export function usePoll<T>(
       try {
         const v = await fnRef.current()
         if (!alive) return
-        setData(v)
-        setError(null)
+        setEntry({ key, data: v })
+        setErrEntry(null)
       } catch (e) {
-        if (alive) setError(describeError(e))
+        if (alive) setErrEntry({ key, error: describeError(e) })
       }
       if (alive && intervalMs > 0) timer = window.setTimeout(run, intervalMs)
     }
@@ -56,10 +59,14 @@ export function usePoll<T>(
       alive = false
       window.clearTimeout(timer)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [intervalMs, enabled, tick, ...deps])
+    // deps 的内容由 key 捕获（数组本身每次 render 都是新引用，不能直接进依赖表）。
+  }, [key, intervalMs, enabled, tick])
 
-  return { data, error, reload }
+  return {
+    data: freshData(entry, key),
+    error: freshError(errEntry, key),
+    reload,
+  }
 }
 
 /** 会话列表（3s 轮询：任务状态、排队数、未读都靠它对齐）。 */
@@ -102,22 +109,20 @@ export function useRun(
   live: LiveState | null
   reloadToken: number
 } {
-  const [live, setLive] = useState<LiveState | null>(null)
+  const [entry, setEntry] = useState<{ runId: string; live: LiveState } | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const effectRef = useRef(onEffect)
   effectRef.current = onEffect
   const refetchTimer = useRef(0)
 
   useEffect(() => {
-    if (!runId) {
-      setLive(null)
-      return undefined
-    }
-    setLive(null)
+    if (!runId) return undefined
+    let active = true
     const close = openRun(
       runId,
       (step) => {
-        setLive(step.state)
+        if (!active) return
+        setEntry({ runId, live: step.state })
         let refetch = false
         for (const e of step.effects) {
           if (e === 'refetch') refetch = true
@@ -130,48 +135,59 @@ export function useRun(
         }
       },
       (msg) => {
-        setLive((s) => (s ? { ...s, streamError: msg } : s))
+        if (!active) return
+        setEntry((prev) => ({
+          runId,
+          live: withStreamError(prev && prev.runId === runId ? prev.live : null, runId, msg),
+        }))
       },
     )
     return () => {
+      active = false
       window.clearTimeout(refetchTimer.current)
       close()
     }
   }, [runId])
 
+  // runId 变化后旧 live 立即作废（不等 effect 清空），避免切会话时把上一任务的块画在下一会话。
+  const live = runId && entry && entry.runId === runId ? entry.live : null
   return { live, reloadToken }
 }
 
 /** 待执行队列：只在有活跃 run 时轮询。 */
-export function useQueue(sid: string | null, active: boolean): {
-  queue: QueueItem[]
-  reload: () => void
-} {
-  const { data, reload } = usePoll(
+export function useQueue(
+  sid: string | null,
+  active: boolean,
+): { queue: QueueItem[]; error: string | null; reload: () => void } {
+  const { data, error, reload } = usePoll(
     async () => (sid ? (await api.queue(sid)).queue : []),
     [sid],
     active ? 2500 : 15000,
     Boolean(sid),
   )
-  return { queue: data ?? [], reload }
+  return { queue: data ?? [], error, reload }
 }
 
-export function useGoal(sid: string | null): { goal: Goal | null; reload: () => void } {
-  const { data, reload } = usePoll(
+export function useGoal(
+  sid: string | null,
+): { goal: Goal | null; error: string | null; reload: () => void } {
+  const { data, error, reload } = usePoll(
     async () => (sid ? (await api.goal(sid)).goal : null),
     [sid],
     10000,
     Boolean(sid),
   )
-  return { goal: data ?? null, reload }
+  return { goal: data ?? null, error, reload }
 }
 
-export function useTokens(sid: string | null): Tokens | null {
-  const { data } = usePoll(
+export function useTokens(
+  sid: string | null,
+): { tokens: Tokens | null; error: string | null; reload: () => void } {
+  const { data, error, reload } = usePoll(
     async () => (sid ? await api.tokens(sid) : null),
     [sid],
     12000,
     Boolean(sid),
   )
-  return data ?? null
+  return { tokens: data ?? null, error, reload }
 }

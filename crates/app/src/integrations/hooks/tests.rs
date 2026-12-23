@@ -315,6 +315,24 @@ fn disableAllHooks按层覆盖() {
     assert_eq!(s.describe()["enabled"], false);
 }
 
+/// `describe()` 始终带 `warning` 键：正常解析时为 `null`，路由降级时覆写成说明字符串。
+/// 反向对照：删掉 `describe()` 里的 `"warning"` → 本用例红（前端 contract 门禁也会红）。
+#[test]
+fn describe始终带warning且正常时为null() {
+    let dir = temp_dir("describe-warning");
+    let s = HookSet::load_from(dir.to_str().unwrap(), Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+    let v = s.describe();
+    assert!(
+        v.as_object().is_some_and(|o| o.contains_key("warning")),
+        "warning 键必须始终在场: {v}"
+    );
+    assert!(
+        v["warning"].is_null(),
+        "正常解析时 warning 必须是 null: {v}"
+    );
+}
+
 /// 事件级端到端：真的跑一条命令（`exit 2` 在 bash 与 pwsh 下语义一致）。
 ///
 /// 反向对照：把 `HookSet::pre_tool_use` 里的 `dispatch` 改成直接返回

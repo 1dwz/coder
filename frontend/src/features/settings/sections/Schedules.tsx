@@ -76,15 +76,24 @@ export function Schedules({
       <h3 className="set__h2">定时任务</h3>
       <p className="set__desc">
         两种排期：间隔（每 N 分钟）或定时（每周几的哪几个时刻）。到点会新建一条会话并跑一轮普通任务；
-        停机期间不补跑。当前 {rows.length}/{limit} 条。
+        停机期间不补跑。当前 {data ? `${rows.length}/${limit}` : '—'} 条。
         {sessionId ? '表单的工作目录默认取当前会话。' : '先打开一条会话，新建时就能自动带上工作目录。'}
       </p>
-      {error || err ? <p className="notice notice--err">{error ?? err}</p> : null}
+      {error ? (
+        <>
+          <p className="notice notice--err">{error}</p>
+          <Button size="sm" onClick={reload}>
+            重新读取
+          </Button>
+        </>
+      ) : err ? (
+        <p className="notice notice--err">{err}</p>
+      ) : null}
       {notice ? <p className="notice">{notice}</p> : null}
 
       <section className="set__section">
-        {rows.length === 0 ? <p className="set__rowhint">还没有计划任务</p> : null}
-        {rows.map((s) => (
+        {!error && data && rows.length === 0 ? <p className="set__rowhint">还没有计划任务</p> : null}
+        {!error && rows.map((s) => (
           <div className="set__row" key={s.id}>
             <div className="set__rowmain">
               <div className="set__rowtitle">
