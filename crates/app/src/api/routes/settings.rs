@@ -230,7 +230,13 @@ pub(in crate::api::routes) async fn discover_local_models(
             Ok(r) => r,
             Err(e) => return server_err(e.context("写入模型列表失败，未做任何改动")),
         };
-    let active = crate::config::settings::default_model_name_checked(&state.db).unwrap_or_default();
+    // 这次读失败**不得**压成空串：那会让响应仍是 `ok:true` 却报 `active:""`，
+    // 把一次读库故障说成「没有生效模型」。与同函数其它读/写失败同口径——走 `server_err`。
+    // （`apply_discovery` 的 `MergeReport` 只有计数，不含 active，无法复用。）
+    let active = match crate::config::settings::default_model_name_checked(&state.db) {
+        Ok(v) => v,
+        Err(e) => return server_err(e.context("读取当前默认模型失败")),
+    };
     Json(serde_json::json!({
         "ok": true,
         "endpoint": discovered.endpoint,

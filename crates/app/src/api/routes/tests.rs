@@ -2677,8 +2677,101 @@ async fn 清空模型库不得把全部条目记成已忽略() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// **读库失败不得被压成成功**：`POST /api/models/discover-local` 在 `apply_discovery` 成功之后
+/// 还要读一次默认模型（`active`）。旧写法 `.unwrap_or_default()` 把这次读失败压成空串，
+/// 响应仍是 200 且 `ok:true`、`active` 为空串，把库故障伪装成「没有生效模型」。
 ///
-/// 为什么必须有这一条：设置项曾出现过「只在读侧存在」的形态——读侧一直在读它，
+/// 造故障的手段与 `kv.rs` / `health::tests` 同形（只用生产读路径，无测试后门）：毒化整把
+/// 连接锁会先让 `apply_discovery` 失败，测不到本处；这里改为把 `settings` 表换成视图，
+/// 只让 `key='llm_active'` 的读取报错（`json_extract` 对非法 JSON 报 `malformed JSON`），
+/// 其余键照常可读——于是 `apply_discovery`（发现集为空、无改动故不写库也不读 `llm_active`）
+/// 成功，故障恰好落在随后那一次 active 读取上。
+///
+/// 反向对照（已实测）：恢复 `.unwrap_or_default()` → 本用例在状态码断言处红（200 ≠ 500）。
+#[tokio::test]
+async fn 本地模型发现读默认模型失败必须报500而不是空active() {
+    let (state, dir) = crate::test_support::state("settings-discover-active-read-fail");
+
+    // 桩网关：`data: []` → 发现集为空，`apply_discovery` 无改动（不写库、不读 llm_active）。
+    let app = Router::new().route(
+        "/v1/models",
+        get(|| async { axum::Json(serde_json::json!({ "data": [] })) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    state.db.set_setting("llm_active", "A").unwrap();
+
+    let req = || LocalDiscoveryReq {
+        base_url: format!("http://{addr}/v1"),
+        api_key: "k".into(),
+    };
+
+    // 前置：健康的库上同一请求必须成功并如实回 active（否则下面 500 可能因别的原因成立）。
+    let ok_resp = discover_local_models(State(state.clone()), axum::Json(req())).await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_body = crate::test_support::json_body(ok_resp).await;
+    assert_eq!(ok_body["ok"], true);
+    assert_eq!(
+        ok_body["active"], "A",
+        "正常路径必须原样回在读库里的默认模型"
+    );
+
+    // 故障注入：只有 key='llm_active' 的读取会失败，其余键仍正常。
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch(concat!(
+            "ALTER TABLE settings RENAME TO settings_real; ",
+            "CREATE VIEW settings AS ",
+            "SELECT key, CASE WHEN key = 'llm_active' ",
+            "THEN json_extract(key, '$.x') ",
+            "ELSE value END AS value ",
+            "FROM settings_real;",
+        ))
+        .unwrap();
+    }
+    assert!(
+        state.db.get_setting("llm_active").is_err(),
+        "前置自检：故障注入未生效"
+    );
+    assert!(
+        state.db.get_setting("llm_models").is_ok(),
+        "前置自检：只能让目标键读失败，其它键必须照常可读"
+    );
+
+    let resp = discover_local_models(State(state.clone()), axum::Json(req())).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "读默认模型失败是服务端故障，不得返回成功"
+    );
+    let body = crate::test_support::json_body(resp).await;
+    assert!(
+        body.get("ok").is_none(),
+        "失败时不得带 ok:true（把读失败说成发现成功）: {body}"
+    );
+    assert!(
+        body.get("active").is_none(),
+        "读失败不得被压成空 active（那等于宣称「没有生效模型」）: {body}"
+    );
+    let msg = body["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("错误编号 err-"),
+        "500 必须带可检索的错误编号: {body}"
+    );
+    assert!(
+        !msg.contains("malformed") && !msg.contains("JSON"),
+        "内部库措辞不得回显给客户端: {body}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+///
+/// 为什么必须有这一条：设置项曾出现过「只在读侧存在」的形态
 /// 而 `SettingsPut` 里没有同名字段，于是 PUT 上去被 serde 静默丢掉
 /// 且返回 204。用户改了、刷新又变回去，而日志/响应/界面都没有任何异常。
 /// 那时的测试也全绿：只测了「读缺省值」与「乱写回落默认」，没测「写进去能不能读出来」。
