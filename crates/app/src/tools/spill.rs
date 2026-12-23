@@ -26,7 +26,7 @@
 //! 回收口径见 [`cleanup_tool_outputs`]：按 mtime 保留 `MAINTENANCE_KEEP_SECS`，
 //! 与命令输出落盘（`exec`）共用 `tempfiles::purge_matching_in` 这一份实现。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 单个工具结果进入上下文前的**行数**预算。
 pub const MAX_LINES: usize = 2000;
@@ -43,28 +43,27 @@ pub const MAX_BYTES: usize = 50 * 1024;
 /// （一个是「这条命令的完整 stdout」，一个是「这次工具调用的完整结果」），
 /// 混一个目录会让回收判据必须靠文件名前缀区分，而那正是两个前缀各写一份的开始。
 ///
-/// `CODER_TOOL_OUTPUT_DIR` 可覆盖它（**仅供测试隔离**）：`cargo test` 默认多线程并行，
-/// 而回收用例必须在一个「只有自己可控文件」的目录里做「把 cutoff 推到未来全删」这种破坏性
-/// 判定——共用全局临时目录时，它会把并行用例刚落盘的 `A` / `B` 一起删掉，症状是
-/// 随机一条 `同名工具并发落盘不互相覆盖` 失败（实测并行 5 轮复现 4 次）。
+/// 目录固定，**不读任何测试专用环境变量**：进程级变量会污染同进程的并行用例
+/// （`tools::limit` 等也经 [`write_full`] 落盘）。测试隔离靠 `write_full_in` /
+/// `cleanup_in` 的显式目录参数，见 `spill/tests.rs`。
 pub fn dir() -> PathBuf {
-    if let Ok(v) = std::env::var("CODER_TOOL_OUTPUT_DIR") {
-        let v = v.trim();
-        if !v.is_empty() {
-            return PathBuf::from(v);
-        }
-    }
     std::env::temp_dir().join("coder-tool-output")
 }
 
-/// 把完整结果落盘，返回绝对路径；失败返回 `None`（调用方必须如实告知）。
+/// 把完整结果落盘到 [`dir`]，返回绝对路径；失败返回 `None`（调用方必须如实告知）。
 ///
 /// 原子写：裸写在中途被杀（看门狗重启、取消）会留下半截文件，而它**看起来**就是
 /// 「这次工具调用的全部结果」——模型会据此相信「后面没有残留错误」。与 `exec::spill`
 /// 同一纪律（`text::write_atomic`）。
 pub fn write_full(text: &str, tool: &str) -> Option<String> {
-    let dir = dir();
-    std::fs::create_dir_all(&dir).ok()?;
+    write_full_in(&dir(), text, tool)
+}
+
+/// [`write_full`] 的显式目录版本：把完整结果落盘到 `dir`，返回绝对路径；失败返回 `None`。
+///
+/// 目录由调用方给出：生产走 [`dir`]，测试走每条用例独占的临时子目录。
+fn write_full_in(dir: &Path, text: &str, tool: &str) -> Option<String> {
+    std::fs::create_dir_all(dir).ok()?;
     // 毫秒时间戳 + 进程内单调序号：同一毫秒内并发截断（并行工具调用）不会互相覆盖。
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -100,16 +99,21 @@ fn safe_stem(tool: &str) -> String {
     }
 }
 
-/// 清理落盘目录中**修改时间早于** `older_than` 前的 `tool-*.txt`，返回删除数量。
+/// 清理 [`dir`] 中**修改时间早于** `older_than` 前的 `tool-*.txt`，返回删除数量。
 ///
 /// 与 `exec::cleanup_spill_dir` 共用 `tempfiles::purge_matching_in`：取不到 mtime 就跳过、
 /// 单个文件删失败不影响其余（见 `tempfiles` 模块文档的两条口径）。
 pub fn cleanup_tool_outputs(older_than: std::time::Duration) -> usize {
+    cleanup_in(&dir(), older_than)
+}
+
+/// [`cleanup_tool_outputs`] 的显式目录版本：清理 `dir` 中的过期 `tool-*.txt`，返回删除数量。
+fn cleanup_in(dir: &Path, older_than: std::time::Duration) -> usize {
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(older_than) else {
         return 0;
     };
     crate::platform::tempfiles::purge_matching_in(
-        &dir(),
+        dir,
         cutoff,
         crate::platform::tempfiles::is_tool_output_file,
     )
