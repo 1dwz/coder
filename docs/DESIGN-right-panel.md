@@ -145,14 +145,14 @@
 | 待办端点 | `api::routes::tests::会话待办端点三种形态都分开报`（真 HTTP 栈，含 404 分流） |
 | Git 端点 | `api::routes::tests::会话git端点在非仓库目录上不是错误`（真 HTTP 栈） |
 | 右栏渲染 | 重构后无独立单测（`features/panels/Aside.tsx`） |
-| retry 归约 | `api/sse.ts` 的 notice 归约（重构后无独立单测） |
+| retry 归约 | `frontend/gates/sse.test.mjs`（直接 import `api/sse.ts`：notice 按 SSE id/seq 幂等、retry/streamError 清理、openRun） |
 | 真实浏览器 | 手工验收右栏：块标题顺序、指标卡、圆点、自身不溢出（原 `ui-polish-check.mjs` 已删） |
 | 静态契约 | 无机械判据（原 `feedbackVisibility.test.mjs` 已删） |
 
 **反向对照（已实测）**：
 - 把 `git/mod.rs` 的「不是仓库」改成 `ok:false` → `非仓库目录返回repo_false而不是错误` 红；
 - 把 `report` 里的 `in_scope` 过滤去掉（`filter(|_e| true)`）→ `工作区在仓库子目录时只报本工作区的改动` 红，且失败读数正是缺陷原状（`changed: 4` 且混入 `outside.txt` / `work/other.txt`）；
-- 把 `reduce` 的 `RETRY_CLEARING` 清除逻辑注掉 → 「上游恢复…立即清空」红；
+- 把 `applyEvent` 的 `RETRY_CLEARING` 清除逻辑注掉 → `sse.test.mjs` ①② 红；
 - （旧树记录）把 `Panels` 的 error 分支改回一句固定文案 → 当时由 `feedbackVisibility.test.mjs` 守红；该门禁已随 2026-12 重写删除，当前无机械判据；
 - 把 `execute_and_persist` 里的 `save_session_todos` 删掉 → `合法清单落库且工具回执不变` 红
   （这条守的是「`engine/agent/tool_round` 有没有接线」：改回 `execute(&args)` 时工具照旧
