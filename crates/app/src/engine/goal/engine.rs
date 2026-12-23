@@ -345,8 +345,11 @@ pub fn run_command(
             )
             .map_err(|e| CommandError::internal(format!("暂停目标失败: {e}")))?;
             let Some(change) = change else {
+                // 读库失败不得压成「确实没有目标」：Err 必须按内部故障上抛，否则瞬时库故障
+                // 会被回成 `No active goal to pause.` 的正常成功（与同函数其它读点同口径）。
                 return Ok(CommandOutcome {
-                    goal: manager::get_goal(db, session_id).ok().flatten(),
+                    goal: manager::get_goal(db, session_id)
+                        .map_err(|e| CommandError::internal(format!("读取目标失败: {e}")))?,
                     run: None,
                     notice: Some(ACK_NO_GOAL_PAUSE.to_string()),
                     replay: true,
@@ -430,8 +433,10 @@ pub fn run_command(
             )
             .map_err(|e| CommandError::internal(format!("恢复目标失败: {e}")))?
             else {
+                // 同上：这里只能把「确实没有可恢复目标」回成 notice，读库失败必须报内部错误。
                 return Ok(CommandOutcome {
-                    goal: manager::get_goal(db, session_id).ok().flatten(),
+                    goal: manager::get_goal(db, session_id)
+                        .map_err(|e| CommandError::internal(format!("读取目标失败: {e}")))?,
                     run: None,
                     notice: Some("No paused goal to resume.".to_string()),
                     replay: false,

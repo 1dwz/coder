@@ -2513,3 +2513,103 @@ fn 恢复目标时覆盖的预算必须走与设置相同的校验() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `/goal pause` / `/goal resume` 的「再次读目标失败」不得压成「确实没有目标」的正常回执。
+///
+/// 为什么用结构断言而不是行为用例：这两处都是「`manager::pause` / `activate_after_resume`
+/// 先读库并返回 `Ok(None)`，紧接着的 `get_goal` 才失败」的差值故障；本仓确定性的故障注入
+/// 只有毒化 `Db` 连接互斥锁（整库不可读），那样 `run_command` 开头的 `get_session` 就已经
+/// 失败，走不到这两行，行为用例会恒绿（同 `stop判定_记账失败必须留痕并放行` 的取舍）。
+///
+/// 反向对照：把任一处改回 `manager::get_goal(db, session_id).ok().flatten()` → 对应断言红。
+#[test]
+fn 暂停与恢复的二次读目标失败不得压成无目标回执() {
+    let src = include_str!("engine.rs");
+
+    let pause_start = src
+        .find("let Some(change) = change else {")
+        .expect("找不到 Pause 的 None 分支");
+    let pause_end = src[pause_start..]
+        .find("notice: Some(ACK_NO_GOAL_PAUSE.to_string())")
+        .map(|i| pause_start + i)
+        .expect("找不到 Pause 的 notice 行");
+    let pause_body = &src[pause_start..pause_end];
+    assert!(
+        !pause_body.contains(".ok()"),
+        "Pause 不得用 `.ok()` 吞掉读库 Err（瞬时库故障会被伪装成「确实没有 active 目标」）: {pause_body}"
+    );
+    assert!(
+        pause_body.contains("读取目标失败"),
+        "Pause 的读库失败必须按 `CommandError::internal` 上抛（与同函数其它读点同口径）"
+    );
+
+    let resume_start = src
+        .find("super::Command::Resume => {")
+        .expect("找不到 Resume 分支");
+    let resume_end = src[resume_start..]
+        .find("notice: Some(\"No paused goal to resume.\".to_string())")
+        .map(|i| resume_start + i)
+        .expect("找不到 Resume 的 notice 行");
+    let resume_body = &src[resume_start..resume_end];
+    assert!(
+        !resume_body.contains(".ok()"),
+        "Resume 不得用 `.ok()` 吞掉读库 Err（瞬时库故障会被伪装成「没有可恢复的 paused 目标」）: {resume_body}"
+    );
+    assert!(
+        resume_body.contains("读取目标失败"),
+        "Resume 的读库失败必须按 `CommandError::internal` 上抛"
+    );
+}
+
+/// 目标工具读库失败不得伪装成「没有目标 / 继续创建」。
+///
+/// 故障注入：毒化 `Db` 连接互斥锁（整库读失败，本仓唯一可稳定制造的故障路径）。
+/// 反向对照：把 `update_goal` 的读失败改回 `let Ok(Some(goal)) = ... else { ACK_UPDATE_NO_GOAL }`
+/// → 第一条断言红（返回 `Error: No active goal to update.`）；把 `create_goal` 的读失败改回
+/// `if let Ok(Some(existing)) = ...` → 第二条断言红（落到 `failed to create goal:`）。
+#[test]
+fn 目标工具读库失败不伪装成无目标() {
+    let (state, dir, sid, sink) = fixture("goal-tool-db-fail");
+    // 注入前先确认正常读取可用，否则下面的断言证明不了任何事。
+    assert!(state.db.session_goal(&sid).unwrap().is_none());
+    let conn = state.db.conn.clone();
+    let _ = std::thread::spawn(move || {
+        let _g = conn.lock().unwrap();
+        panic!("毒化数据库连接锁（测试注入，用于制造读库失败）");
+    })
+    .join();
+    assert!(
+        state.db.session_goal(&sid).is_err(),
+        "故障注入未生效：读库仍成功"
+    );
+
+    let update = crate::engine::goal::tool::execute(
+        &state,
+        &sid,
+        &sink,
+        crate::engine::goal::tool::UPDATE_GOAL_TOOL_NAME,
+        &json!({ "status": "complete" }),
+    );
+    assert!(
+        update.contains("failed to read goal"),
+        "update_goal 读库失败必须如实报读失败，不得回「没有可更新的目标」: {update}"
+    );
+    assert_ne!(
+        update,
+        crate::engine::goal::tool::ACK_UPDATE_NO_GOAL,
+        "读库失败不得压成「没有目标」: {update}"
+    );
+
+    let create = crate::engine::goal::tool::execute(
+        &state,
+        &sid,
+        &sink,
+        crate::engine::goal::tool::CREATE_GOAL_TOOL_NAME,
+        &json!({ "objective": "新目标" }),
+    );
+    assert!(
+        create.contains("failed to read goal"),
+        "create_goal 读库失败必须中止，不得把它当「没有旧目标」继续: {create}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -148,16 +148,22 @@ fn create_goal(
         return "cannot create a new goal because the objective is empty".to_string();
     }
     let max_turns = args.get("max_turns").and_then(|v| v.as_i64());
-    if let Ok(Some(existing)) = manager::refresh(&state.db, session_id) {
+    let existing = match manager::refresh(&state.db, session_id) {
+        Ok(existing) => existing,
+        Err(e) => return format!("Error: failed to read goal: {e}"),
+    };
+    if let Some(existing) = existing {
         if existing.status != db::GOAL_STATUS_COMPLETE {
             return ACK_CREATE_EXISTS.to_string();
         }
-        if let Ok(Some(change)) = manager::clear_goal(
+        match manager::clear_goal(
             &state.db,
             session_id,
             Origin::new(manager::TRIGGER_CREATE_TOOL, "completed"),
         ) {
-            super::stop::emit_state_changed(&change, false);
+            Ok(Some(change)) => super::stop::emit_state_changed(&change, false),
+            Ok(None) => {}
+            Err(e) => return format!("Error: failed to clear the completed goal: {e}"),
         }
         super::emit_updated(sink, None);
     }
@@ -204,8 +210,10 @@ fn update_goal(
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let Ok(Some(goal)) = manager::refresh(&state.db, session_id) else {
-        return ACK_UPDATE_NO_GOAL.to_string();
+    let goal = match manager::refresh(&state.db, session_id) {
+        Ok(Some(goal)) => goal,
+        Ok(None) => return ACK_UPDATE_NO_GOAL.to_string(),
+        Err(e) => return format!("Error: failed to read goal: {e}"),
     };
     if status == db::GOAL_STATUS_BLOCKED {
         match manager::mark_blocked(

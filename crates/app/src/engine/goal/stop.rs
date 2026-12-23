@@ -280,10 +280,17 @@ pub fn goal_at_start(state: &SharedState, session_id: &str) -> super::state::Goa
             active: goal.is_active(),
             status: Some(goal.status),
         },
-        _ => super::state::GoalAtStart {
+        Ok(None) => super::state::GoalAtStart {
             active: false,
             status: None,
         },
+        Err(e) => {
+            tracing::warn!(session = %session_id, "请求开头读取目标失败，按无目标处理: {e:#}");
+            super::state::GoalAtStart {
+                active: false,
+                status: None,
+            }
+        }
     }
 }
 
@@ -482,8 +489,16 @@ pub fn take_pending_kickoff(state: &SharedState, session_id: &str) -> Option<Kic
 /// 调它之前已确认（队列为空、目标仍 active、确有挂起）。目标在挂起期间被暂停/清除时这里
 /// 返回 `false`（`pendingGoalKickoff=false` 已经在取走时完成）。
 pub fn start_pending_kickoff(state: &SharedState, session_id: &str, kickoff: Kickoff) -> bool {
-    let Ok(Some(goal)) = manager::refresh(&state.db, session_id) else {
-        return false;
+    let goal = match manager::refresh(&state.db, session_id) {
+        Ok(Some(goal)) => goal,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(
+                session = %session_id,
+                "放行挂起的续跑时读取目标失败，本轮不续跑: {e:#}"
+            );
+            return false;
+        }
     };
     if !goal.is_active() {
         return false;
