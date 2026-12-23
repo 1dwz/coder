@@ -161,7 +161,7 @@
 | 出口 | 触发者 | 谁看到 |
 |---|---|---|
 | `wait_teammate` 的工具结果 | 模型主动等 | 父任务上下文 |
-| 终态回注（`messages.kind = subagent_result`） | 队友跑完、没人等 | 父会话历史（`notice` 折叠卡，标签「队友交付」） |
+| 终态回注（`messages.kind = subagent_result`） | 队友跑完、没人等 | 父会话历史（当前前端渲染为 `NoticeRow` 折叠卡，标签「子代理交付」，见 `frontend/src/features/chat/rows.ts`） |
 | 维护轮自愈（`engine::subagent::heal_undelivered`） | 终态了但前两个出口都没跑过 | 父会话历史 |
 | 右栏「队友」块 | 用户 | 只读投影，**不参与交付** |
 
@@ -200,17 +200,18 @@
 
 | 位置 | 内容 |
 |---|---|
-| 右栏「队友」块 | 名字（可点开子会话）+ 角色 + 状态词 + 相位 + 「停止」/「删除」+ 结论折叠 |
-| 回注消息 | `kind=subagent_result` → `notice` 折叠卡，标签「队友交付」（不是用户气泡） |
-| 工具行 | 六个工具各有展示器（`toolview/presenters/protocol.ts`）；`assign_task(insert=true)` 的折叠行写「插话」，不与「已派活」合并 |
+| 右栏「队友」块 | 当前 `Aside.tsx` 只显示名字（可点开子会话）+ 状态徽标（`status`）与计数；旧树的角色 / 相位 / 「停止」/「删除」按钮与结论折叠已随 2026-12 重写删除（删除会话仍走 `DELETE /api/sessions/:id`） |
+| 回注消息 | `kind=subagent_result` → `NoticeRow` 折叠卡，标签「子代理交付」（不是用户气泡） |
+| 工具行 | 当前前端 `frontend/src/features/chat/ToolCard.tsx` 按后端下发的 `view` 通用渲染（旧树 `toolview/presenters/protocol.ts` 的专用展示器与 `assign_task(insert=true)` 的「插话」专用文案已随 2026-12 重写删除） |
 
-过程卡（`get_teammate_transcript`）的折叠行给「**多少行 + 那个队友什么状态**」，展开体是
+旧树过程卡（`get_teammate_transcript`）的折叠行给「**多少行 + 那个队友什么状态**」，展开体是
 过程正文；被截断时读数里会有「· 已截断」。这三件事都取自载荷（`lines` / `truncated` /
 `teammate.status`），不在前端自己数：`lines` 是本次给了几行，`truncated` 才是「还有没给的」
-——两者互换就会把一份未读完的过程说成完整。
+——两者互换就会把一份未读完的过程说成完整。当前前端没有这套过程卡展示器（仅通用 `ToolCard`），
+`get_teammate_transcript` 的工具结果原文仍可见。
 
-运行中的队友**不展示结论**（即使载荷里带了正文）——把过程稿当结论会让用户以为它做完了。
-删除按钮走 `DELETE /api/sessions/:id`，服务端先取消活跃 run、再级联删除。
+当前前端右栏的队友条目只显示名字与状态；旧树的「运行中不展示结论」折叠与删除按钮不在当前界面。
+删除会话走 `DELETE /api/sessions/:id`，服务端先取消活跃 run、再级联删除。
 
 **删父会话会一并删掉它的队友会话**（`Db::delete_session`），并取消队友会话里的 run。
 队友会话不进侧栏，用户没有单独的删除入口；父会话被删后它们会变成「既看不见也删不掉」

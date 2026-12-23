@@ -399,7 +399,7 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 | 样式 | `src/styles/` | 颜色只来自 `tokens.css` |
 
 状态的三个来源不许互相复制：**URL** = 当前视图（`src/app/router.ts`）、**服务端读数** = 轮询 / SSE
-（`src/state/hooks.ts`）、**组件本地 state**。没有全局 store 库：跨组件共享的只有主题/密度
+（`src/state/hooks.ts`）、**组件本地 state**。没有全局 store 库：跨组件共享的只有主题/密度/字号
 （写 `<html>` 的 data 属性 + localStorage）。写服务端状态的动作集中在 `hooks.ts` 的 `reload()`。
 
 ### 9.2 设置是**覆盖式大弹窗**，不是视图
@@ -411,8 +411,8 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 
 - **形状**：三段式 flex（头 / 唯一滚动区 / 常驻底），弹窗高度恒定。
   只写 `max-height` 而没有固定高度会让切分区时高度跟着内容跳（实测抖 300px）。
-- **写回**：每个改动当场落盘，没有保存条；`PUT /api/settings` 带
-  `deny_unknown_fields`，写错字段名立刻 422 而不是静默丢掉。
+- **写回**：`Models.tsx` 的模型列表编辑有「保存」按钮（一次性 `PUT /api/settings`）；其余分区各走自己的端点。
+  `PUT /api/settings` 带 `deny_unknown_fields`，写错字段名立刻 422 而不是静默丢掉。
 - **提示**：错误在各分区行内显示；`aborted`（用户自己取消）不弹。
 
 细则与反向对照见 `.coder/memory/前端布局与可读性.md`。
@@ -437,7 +437,7 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
 
 ### 9.5 门禁与验收
 
-`npm test` = `node frontend/gates/run-all.mjs`（7 个纯 node 脚本，~0.4s，不引测试框架）。
+`npm test` = `node frontend/gates/run-all.mjs`（自动跑 `frontend/gates/*.test.mjs` 全部纯 node 脚本，不引测试框架）。
 门禁地图与每道门的判据见 `.coder/memory/前端总览.md`；与本节直接相关的两道：
 
 - **`routes.test.mjs`**：前端每个 `/api/...` 都必须在 `crates/app/src/api/routes/table.rs` 里，

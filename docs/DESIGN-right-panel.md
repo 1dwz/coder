@@ -20,10 +20,11 @@
 | 块 | 回答的问题 | 数据源 | 轮询 |
 |---|---|---|---|
 | **待办** | 这次任务还剩哪几步？ | `GET /api/sessions/:id/todos` | 5s |
-| **队友** | 我派出去的活跑得怎样了？ | `GET /api/sessions/:id/subagents` | 4s |
+| **队友** | 我派出去的活跑得怎样了？ | `GET /api/sessions/:id/subagents` | 5s |
 | **Git** | 工作区有未提交改动吗？ | `GET /api/sessions/:id/git` | 8s |
-| **运行** | 服务还健康吗？跑着几个任务？ | `/api/health` + `/api/sessions` | 30s / 已有节奏 |
+| **运行** | 服务还健康吗？跑着几个任务？ | `/api/health` | 6s |
 
+当前 `Aside.tsx` 另有一块 **后台任务**（`GET /api/tasks?status=running&limit=10`，4s）。
 排序是**工作面在前、机器面在后**：前三块随任务变化，最后一块是趋势读数。
 机器面没有被删掉——「故障可观测」的唯一界面入口就是它（7x24 标准）。
 
@@ -101,13 +102,14 @@
 载荷里两个字段把这件事**说出来**：`scope`（裁剪前缀，`""` = 整个仓库）与
 `out_of_scope`（工作区外的改动条数）。藏而不说等于让用户以为仓库是干净的。
 
-## 4. 界面纪律（都由用例钉住）
+## 4. 界面纪律
 
 - **读不到 ≠ 0**：任何读数拿不到时写「读不到」/ 整块不渲染，绝不写 0。
-  `Panels.test.tsx` 的「读不到 ≠ 0」两条用例覆盖 rss 与库体积。
-- **事实与故障分开**：Git 块 `repo:false` 走 hint 语气、读取失败走 err 语气。
-  `feedbackVisibility.test.mjs` 静态钉住这两条分支的写法。
-- **两种空态分开**：待办「还没建清单」与「读取失败」是两句话（各有用例）。
+  当前前端（2026-12 重写后）由 `features/panels/Aside.tsx` 的「读不到…」分支承接；
+  旧树 `Panels.test.tsx` 的「读不到 ≠ 0」用例已随重写删除。
+- **事实与故障分开**：Git 块 `repo:false` 走 hint 语气、读取失败走 err 语气；
+  旧树 `feedbackVisibility.test.mjs` 静态门禁已随重写删除。
+- **两种空态分开**：待办「还没建清单」与「读取失败」是两句话（当前无独立门禁）。
 - **`active:false` 必须标「上次任务」**：否则用户以为当前任务正按历史清单推进。
 - **`ahead/behind = null` 写「无上游」而不是 `↑0↓0`**：0 会被读成「与远端齐平」。
 - **状态双通道**：待办用字形（✓ ◐ ○ ✕）+ 颜色 + `aria-label` 状态词；
@@ -151,7 +153,7 @@
 - 把 `git/mod.rs` 的「不是仓库」改成 `ok:false` → `非仓库目录返回repo_false而不是错误` 红；
 - 把 `report` 里的 `in_scope` 过滤去掉（`filter(|_e| true)`）→ `工作区在仓库子目录时只报本工作区的改动` 红，且失败读数正是缺陷原状（`changed: 4` 且混入 `outside.txt` / `work/other.txt`）；
 - 把 `reduce` 的 `RETRY_CLEARING` 清除逻辑注掉 → 「上游恢复…立即清空」红；
-- 把 `Panels` 的 error 分支改回一句固定文案 → `feedbackVisibility` 红；
+- （旧树记录）把 `Panels` 的 error 分支改回一句固定文案 → 当时由 `feedbackVisibility.test.mjs` 守红；该门禁已随 2026-12 重写删除，当前无机械判据；
 - 把 `execute_and_persist` 里的 `save_session_todos` 删掉 → `合法清单落库且工具回执不变` 红
   （这条守的是「`engine/agent/tool_round` 有没有接线」：改回 `execute(&args)` 时工具照旧
   `ok:true`、模型照旧推进，**没有任何报错**，只有右栏永远显示「还没建清单」）。

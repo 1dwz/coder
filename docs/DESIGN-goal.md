@@ -149,7 +149,7 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 | 事件 | \`ChatEvent::GoalUpdated { goal }\`（\`null\` = 清除）、\`ChatEvent::Notice { text }\`（clear/pause 回执与停止提示） |
 | \`messages.kind\` | \`goal_continuation\`（续跑/设置/改写提示）、\`goal_resumed\`（\`Goal resumed.\`）、\`goal_notice\`（状态提示行）、\`goal_objective\`（运行中改写目标的 steering） |
 | 设置 | \`goal_enabled\`（缺省开，宿主扩展）、\`goal_max_turns\`（默认轮次上限，可选 \`5/10/15/20/50/100/-1\`）、\`goal_max_token_budget\`（0 = 不限，宿主扩展） |
-| 前端 | \`features/chat/Chat.tsx\`（GoalBar 内联：轮次 / tokens / 耗时 + 暂停·恢复·清除） |
+| 前端 | \`frontend/src/features/chat/Chat.tsx\`（GoalBar 内联：目标正文 / 状态 / 轮次 \`turns/max_turns\` + 「刷新」按钮；旧树的 tokens/耗时与暂停·恢复·清除按钮已随 2026-12 重写删除） |
 
 ## 4. 边界与未做
 
@@ -192,7 +192,7 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 | \`engine::goal::tests::关闭开关时不下发目标工具\` / \`关闭功能后仍可暂停与清除\` | 总开关的边界 |
 | \`engine::goal::prompt::tests::*\` | 七份模板逐字、cadence、占位符口径、XML 转义、恢复正文单空格 |
 | \`routes::tests::清除目标的提示落进会话\` / \`默认轮次预算只接受可选项\` | HTTP 面的回执落点与设置写入 |
-| \`frontend/src/features/chat/Chat.tsx\`（GoalBar 内联） | 轮次读数、\`canResume\` 只认 paused/blocked、按钮组合（重构后无独立单测） |
+| \`frontend/src/features/chat/Chat.tsx\`（GoalBar 内联） | 当前只读展示目标正文 / 状态 / 轮次与「刷新」按钮（旧树 \`canResume\` / 暂停·恢复·清除按钮组合已随重写删除；重构后无独立单测） |
 | \`frontend/src/api/sse.ts::applyEvent\`（重构后无独立单测） | \`notice\` 事件成为提示块且重放不重复 |
 | \`frontend/gates/routes.test.mjs\` / \`contract.test.mjs\` | 端点有前端调用点、DTO 字段由后端下发（\`schemaVersion\` / \`archAcyclic\` 已随旧门禁删除） |
 
@@ -226,5 +226,5 @@ Qoder 没有任何「进程重启后自动续跑」的代码路径（原文 §4.
 | \`update_goal\` 可设 \`paused\` | 只收 \`complete\` / \`blocked\` | 工具描述与 \`fjn\` 的枚举 |
 | 启动时扫描并续跑 active 目标 | \`resume_active_goals\` 空实现 | 原文 §4.5 |
 | 目标条把 \`usage_limited\` / \`budget_limited\` 当可恢复 | 只有 \`paused\` / \`blocked\` 可恢复 | \`activateAfterResume\` 的判据 |
-| 设置页没有轮次上限 | \`goal_max_turns\` 下拉（5/10/15/20/50/100/不限） | \`chatSession.goalMaxTurns\` |
+| 设置页没有轮次上限 | \`goal_max_turns\` 设置键（5/10/15/20/50/100/-1；旧设计的下拉在当前前端未实现） | \`chatSession.goalMaxTurns\` |
 

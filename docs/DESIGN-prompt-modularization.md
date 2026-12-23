@@ -25,8 +25,8 @@
 - **P3 · 规则介绍行下沉**：现在 `prompt::rules::render_for_prompt` 仍输出介绍行。改动它会同时动
   `<rules>` 与 `<index>` 两处归属，收益是几 KB，风险是规则命中路径——没有实测支撑就不动。
 - **P5 · 收尾**：方案里点名的两道门禁（`gates/promptShape.test.mjs`、`gates/docsFormat.test.mjs`）
-  均未建；替代它们的是 `instructionDedup.test.mjs`（同一句只住一处）与
-  `refIntegrity.test.mjs`（内嵌文档里的引用必须指得到真东西）。
+  均未建；当时替代它们的 `instructionDedup.test.mjs`（同一句只住一处）与
+  `refIntegrity.test.mjs`（内嵌文档里的引用必须指得到真东西）也已随 2026-12 前端重写删除。
 
 **P4 的处置**：原计划把 `DEFAULT_INSTRUCTIONS` 按段拆成 docs 文件（半下沉），
 **实际改为整段删除**——行为要求只住 `AGENTS.md` / `.coder/rules/` 或工具 `description`。
@@ -314,16 +314,13 @@ common 已经是「共享、零业务依赖」的位置，再加一个 crate 只
 ## 7 · 验证方案
 
 方案里规划的门禁（`gates/promptShape.test.mjs`、`gates/docsFormat.test.mjs`）**未建**，
-见 §8.1。现在守着这项改造的是既有门禁：
+见 §8.1。当时替代它们的 `instructionDedup.test.mjs` / `refIntegrity.test.mjs` 与 `internal_docs`
+模块均已随 2026-12 重写/删除，当前守这项改造的是 Rust 测试：
 
 1. `prompt::builtin::tests::骨架标签集合固定` — 数 `SYSTEM_TEMPLATE` 里的 `^<(\w+)` 去重，
-   必须恰好等于 `{role, rules, memory, index, capabilities, env}`。
-   反向：加第七个标签、或删 `capabilities`，即红。
+   必须恰好等于当时的标签集合（设计时为 `{role, rules, memory, index, capabilities, env}`；
+   现行标签见 `DESIGN-system-instruction.md` §8.1，`base` 已替代 `index`）。
 2. `prompt::builtin::tests::内置正文无红线` — 身份段非空、无反斜杠、无时间词。
-3. `instructionDedup.test.mjs` — 内嵌文档与内置技能正文 / 工具 `description` / `AGENTS.md` /
-   规则两两不得逐句重复（下沉后的唯一防回归手段：内容不许长回两处）。
-4. `refIntegrity.test.mjs` — 内嵌文档与规则里引用的仓库路径、代码符号必须真的存在。
-5. `internal_docs` 的落盘用例 — 整份覆盖 `coder-*`、不动用户文档。
 
 ---
 

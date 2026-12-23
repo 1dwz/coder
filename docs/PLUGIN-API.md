@@ -4,7 +4,7 @@ coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插�
 注入 agent 循环（工具全名 `ex__<plugin>__<tool>`），模型调用时 coder 转发到对应插件。
 **任何语言只要能提供 HTTP 服务即可实现插件**——无需 JSON-RPC / SSE 协议栈（区别于 MCP）。
 
-- 实现：`plugins/mod.rs`
+- 实现：`crates/app/src/integrations/plugins/`
 - 配置：`<数据目录>/plugins.json`（默认 `%APPDATA%\coder\plugins.json`）
 - 与 MCP 的关系：**独立子系统**。MCP 走 JSON-RPC 双工；插件走**纯 REST 三端点**。
 
@@ -33,9 +33,9 @@ coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插�
 | `vars` | 否 | 变量键值对（如认证 token）。coder 调用时注入 JSON body 的 `_coder.vars`，并合并到业务参数顶层；兼容旧插件仍发送旧请求头。**不回显、不写日志** |
 | `enabled` | 否 | 默认 `true`；`false` 的插件不连接也不暴露工具 |
 
-> 配置以**文件为唯一事实源**，同时**设置页可增删改**（后端写回本文件）：
-> - 设置页「插件 → ＋ 添加插件」新建、卡片「编辑」「删除」；「启用/禁用」开关也会写回 `enabled`。
-> - `vars` 值**不回显**：状态 API 只给键名；编辑时键值行留空 = 不修改该键（清空某键则点行尾「×」）。
+> 配置以**文件为唯一事实源**，可通过管理 API 增删改（后端写回本文件）：
+> - **当前前端（2026-12 重写后）** 设置 → 扩展 的插件卡片只提供启用/禁用、重连、停止；旧树的「＋ 添加插件」、卡片「编辑」「删除」与变量键值编辑不在当前界面，新增/编辑/删除需直接改文件或调 `POST/DELETE /api/plugins/servers…`（§6）。
+> - `vars` 值**不回显**：状态 API 只给键名。
 > - 也可直接手工编辑本文件。
 
 ---
@@ -72,7 +72,7 @@ coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插�
 | --- | --- | --- |
 | `name` / `version` | 否 | 插件自述，coder **不读取**（未知键直接忽略）；**工具名前缀以配置的 `name` 为准** |
 | `instructions` | 否 | **插件级系统指令片段**（描述「怎么做」），注入 system prompt 的「工具插件」段。与每工具 `description`（描述「做什么」）分开 |
-| `vars` | 否 | 插件支持的变量声明数组；每项 `{name, label?, secret?, required?, default?}`，供 coder 设置页渲染可见的变量名与输入框；缺省时 UI 回退自由键值输入 |
+| `vars` | 否 | 插件支持的变量声明数组；每项 `{name, label?, secret?, required?, default?}`（当前前端插件卡片不渲染变量声明/输入框，旧树 UI 已随 2026-12 重写删除；字段仍随状态 API 下发） |
 | `tools` | 否 | 工具数组；`name` 为空则忽略，同名只取首个 |
 | `tools[].name` | 是 | 工具名（不含命名空间前缀；最终全名为 `ex__<plugin>__<name>`） |
 | `tools[].description` | 否 | 工具描述，随 function schema 下发给模型；为空时回退「插件工具（来自插件 `xxx`）」 |
@@ -134,7 +134,7 @@ coder **不调用**此端点；仅供插件自检 / 运维探活使用。coder �
 
 为了兼容旧插件，coder 仍额外发送 `X-Coder-Session-Id` 与 `X-Coder-Cwd`；旧的 `X-Coder-Var-<key>` 变量头不再发送。新插件应从 body 读取变量。
 
-`GET /manifest` 不需要变量 body；manifest 返回的 `vars` 声明用于设置页展示变量名称、标签、是否敏感与是否必填。
+`GET /manifest` 不需要变量 body；manifest 返回的 `vars` 声明随状态 API 下发（旧树设置页用它展示变量名称、标签、是否敏感与是否必填；当前前端不展示）。
 
 ---
 
@@ -234,7 +234,7 @@ ThreadingHTTPServer(("127.0.0.1", 1234), H).serve_forever()
 ```
 
 **不需要重启 coder**：`plugins.json` 由指纹周期任务热重载（约 5 秒一轮）；要立即生效用
-`POST /api/plugins/reload`，或设置页「插件 → ＋ 添加插件 / 重连」。之后工具
+`POST /api/plugins/reload`，或在设置 → 扩展的重连按钮重连。之后工具
 `ex__demo__echo` 即可被 agent 调用。
 
 ---
@@ -256,7 +256,7 @@ ThreadingHTTPServer(("127.0.0.1", 1234), H).serve_forever()
 
 | 现象 | 排查方向 |
 | --- | --- |
-| 设置页插件卡片显示「失败」 | 插件未在线 / `url` 错误 / `/manifest` 未实现或返回非 2xx / JSON 非法；卡片会展示具体 `error` |
+| 设置 → 扩展 的插件卡片显示「失败」 | 插件未在线 / `url` 错误 / `/manifest` 未实现或返回非 2xx / JSON 非法；卡片会展示具体 `error` |
 | 工具未出现在列表中 | 插件 `status` 是否为 `connected`；`enabled` 是否为 `true`；`manifest.tools` 是否为空 |
 | 调用返回「未连接或已断开」 | 任务开始时重连失败；检查插件进程与端口，或用「重连」按钮 |
 | 调用返回「插件返回 500: …」 | 插件 `invoke` 端点的错误响应体（原样回给模型） |
