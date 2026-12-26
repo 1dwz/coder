@@ -192,10 +192,19 @@ pub async fn run(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteResponse
             needles.push(t.to_string());
         }
     }
-    // 去重（大小写不敏感的重复模式只会让命中行重复输出，不增加信息）
+    // 去重（不区分大小写时重复模式只会让命中行重复输出，不增加信息；
+    // case_sensitive=true 时 `Error` 与 `error` 是不同模式，不得被去重吞掉）
+    let case_sensitive = args
+        .get("case_sensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let mut seen: Vec<String> = Vec::new();
     needles.retain(|n| {
-        let k = n.to_lowercase();
+        let k = if case_sensitive {
+            n.clone()
+        } else {
+            n.to_lowercase()
+        };
         if seen.contains(&k) {
             false
         } else {
@@ -233,10 +242,6 @@ pub async fn run(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteResponse
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let case_sensitive = args
-        .get("case_sensitive")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let max_results = args
         .get("max_results")
         .and_then(|v| v.as_u64())

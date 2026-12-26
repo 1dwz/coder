@@ -148,7 +148,7 @@ pub async fn wait_task(
     // 必须是 **RAII**（[`WaiterGuard`]）：本函数有多条出口（已终态 / 取消 / 等待完成 /
     // 等待超时 / panic），任何一个忘了注销都会让这个任务**永久**不再注入——而症状是
     // 「没人在等它时它也不吭声」，最难发现的一类。
-    let _waiter = WaiterGuard::new(&task);
+    let mut waiter = Some(WaiterGuard::new(&task));
     // **登记后必须重查一次终态**：上面那次检查与本行之间，任务可能刚好结束而 `finish()`
     // 已经看过一个「waiters=0」的快照——那份终态于是被它认领成了 `Inject`。
     // 此处重查后走与下面相同的收尾：认领 `Tool`（会被已有归属拦下，不会覆盖）并返回。
@@ -171,6 +171,9 @@ pub async fn wait_task(
         //
         // 这条窗口只跨一次 `ctx.is_cancelled()` 判断，单测无法确定性造出时序，
         // 故由结构断言守：`取消分支也必须经settle而不是裸返回取消提示`。
+        // **先注销 waiter 再 settle**：否则 settle 重查时 `waiters` 仍为 1，finish 会跳过注入，
+        // 而随后本函数返回又不再交付终态。
+        drop(waiter.take());
         return settle(&task, || cancelled_notice(&task));
     }
 
@@ -231,6 +234,7 @@ pub async fn wait_task(
         // 把状态检查放在循环头，这一步就不依赖任何通知时序。
         if !lock_ok(&task.inner).is_active() {
             // 终态：本次工具结果即该终态的交付，认领下来（见 [`Delivery`]）。
+            drop(waiter.take());
             claim_delivery(&task, Delivery::Tool);
             return ExecuteResponse::ok(fmt_task(&task, 20));
         }
@@ -245,6 +249,7 @@ pub async fn wait_task(
             // `settle` 而不是直接返回：本出口持有 `WaiterGuard`，若任务恰恰在这段窗口里
             // 结束，`finish()` 会因为没有「未认领的终态」而跳过注入，而这里若只报「仍在运行」，
             // 那份终态就没人交付了（见 `settle` 的文档）。
+            drop(waiter.take());
             return settle(&task, || {
                 let mut text = fmt_task(&task, 20);
                 text += &format!(
@@ -268,7 +273,10 @@ pub async fn wait_task(
             // 取消：立即返回，把控制权交还 agent 循环（它会在下一处检查点优雅收尾）。
             // 后台任务本身**不**被杀：取消的是「本次 run 的等待」，不是用户的后台任务。
             // 同样走 `settle`：取消到真的离开这段代码之间，任务可能刚好结束。
-            _ = ctx.cancelled() => return settle(&task, || cancelled_notice(&task)),
+            _ = ctx.cancelled() => {
+                drop(waiter.take());
+                return settle(&task, || cancelled_notice(&task));
+            }
             // 任务结束：立即醒，不必空睡满当前退避档（见 `done_rx` 上方实测读数）。
             // `changed()` 在发送端已置位且本接收端未读过时会立即返回；
             // 若返回 `Err`（发送端被丢弃，意味着任务对象已无其它持有者），也直接进入下一轮复查。

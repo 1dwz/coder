@@ -52,28 +52,36 @@ pub(in crate::integrations::mcp) fn read_scope(
         None => (ConfigSource::Global, None),
         Some(key) => (ConfigSource::Project, Some(std::path::PathBuf::from(key))),
     };
-    let mut servers: Vec<McpServer> = read_config_file(path)?
-        .mcp_servers
-        .into_iter()
-        .map(|(name, config)| {
-            tracing::info!(
-                server = %name,
-                source = source.as_str(),
-                root = root.unwrap_or(""),
-                lifecycle = config.lifecycle.as_deref().unwrap_or("eager"),
-                enabled = config.enabled,
-                "加载 MCP server 配置"
-            );
-            McpServer {
-                name,
-                config,
-                source,
-                config_root: config_root.clone(),
-                status: McpStatus::Idle,
-                generation: 0,
-            }
-        })
-        .collect();
+    let mut servers: Vec<McpServer> = Vec::new();
+    for (name, config) in read_config_file(path)?.mcp_servers {
+        // server 名会成为工具全名 `mcp__<server>__<tool>` 的一段；含 `__` 会让
+        // `split_external_full_name` 按首个分隔符解析到别的 server，必须在这之前拒绝。
+        if name.trim().is_empty()
+            || name.contains("__")
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "{path:?} 里的 MCP server 名 `{name}` 不合法：不能为空、不能含 `__` 或空白/控制字符\
+                 （工具全名按 `mcp__<server>__<tool>` 解析，会歧义）"
+            ));
+        }
+        tracing::info!(
+            server = %name,
+            source = source.as_str(),
+            root = root.unwrap_or(""),
+            lifecycle = config.lifecycle.as_deref().unwrap_or("eager"),
+            enabled = config.enabled,
+            "加载 MCP server 配置"
+        );
+        servers.push(McpServer {
+            name,
+            config,
+            source,
+            config_root: config_root.clone(),
+            status: McpStatus::Idle,
+            generation: 0,
+        });
+    }
     // 排序：确定性顺序，便于日志/展示稳定（HashMap 迭代顺序随机）
     servers.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(servers)

@@ -314,7 +314,12 @@ impl Session {
                                 s.push_str(&String::from_utf8_lossy(&buf[..n]));
                                 // 只留尾部：崩溃栈的关键信息在最后，前面的启动日志没有诊断价值。
                                 if s.len() > STDERR_KEEP {
-                                    let cut = s.len() - STDERR_KEEP;
+                                    let mut cut = s.len() - STDERR_KEEP;
+                                    // 按字符边界回退：中文/多字节字符中间切开会 panic（读 stderr
+                                    // 任务崩溃后 Mutex 中毒，崩溃信息恒为空）。
+                                    while !s.is_char_boundary(cut) {
+                                        cut -= 1;
+                                    }
                                     *s = s[cut..].to_string();
                                 }
                             }

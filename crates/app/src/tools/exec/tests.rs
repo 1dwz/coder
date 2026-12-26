@@ -49,6 +49,7 @@ fn compose_剥掉ANSI且不吞正文() {
         false,
         60,
         false,
+        None,
     )
     .0;
     assert!(
@@ -68,10 +69,28 @@ fn compose_剥掉ANSI且不吞正文() {
         false,
         60,
         false,
+        None,
     )
     .0;
     assert!(!both.contains('\u{1b}'), "stderr 同样要剥: {both:?}");
     assert!(both.contains("boom"), "stderr 正文不得被吞: {both:?}");
+}
+
+/// PowerShell 解码器流结束时：非法字节之后的合法尾部必须保留（不得整体丢弃）。
+///
+/// 反向对照：把 `finish` 的 Ps 分支改回 `from_utf8(take).unwrap_or_default()` →
+/// 返回空串，本用例红。
+#[test]
+fn pipe_decoder_ps_finish保留非法字节后的合法尾部() {
+    let mut d = PipeDecoder::new(true);
+    let pushed = d.push(b"ok\xffbad");
+    assert_eq!(pushed, "ok", "push 只吐出坏字节之前的合法前缀");
+    let tail = d.finish();
+    assert!(
+        tail.contains("bad"),
+        "流结束时非法字节后的合法尾部不得丢: {tail:?}"
+    );
+    assert_eq!(tail, "bad", "非法字节丢弃、合法尾部原样保留: {tail:?}");
 }
 
 /// 采集层截断必须显式告知：captured_overflow=true 时输出含「采集上限」提示，
@@ -85,20 +104,20 @@ fn compose_采集截断提示() {
         is_powershell: true,
     };
     // 正常：无提示
-    let normal = compose(&sh, b"hello\n", b"", Some(0), false, 60, false).0;
+    let normal = compose(&sh, b"hello\n", b"", Some(0), false, 60, false, None).0;
     assert!(
         !normal.contains("采集上限"),
         "未溢出不应出现采集上限提示: {normal}"
     );
 
     // 溢出：必须有明确提示，且不影响既有内容
-    let over = compose(&sh, b"hello\n", b"", Some(0), false, 60, true).0;
+    let over = compose(&sh, b"hello\n", b"", Some(0), false, 60, true, None).0;
     assert!(over.contains("采集上限"), "溢出必须提示: {over}");
     assert!(over.contains("8MB"), "应写明上限大小: {over}");
     assert!(over.starts_with("hello"), "原有输出应保留: {over}");
 
     // 溢出 + 超时：两条提示共存
-    let both = compose(&sh, b"partial\n", b"", None, true, 5, true).0;
+    let both = compose(&sh, b"partial\n", b"", None, true, 5, true, None).0;
     assert!(
         both.contains("采集上限") && both.contains("命令超时"),
         "两种提示应共存: {both}"
@@ -476,7 +495,7 @@ fn compose_空输出必须明说已成功执行() {
         flag: "-Command",
         is_powershell: true,
     };
-    let out = compose(&sh, b"", b"", Some(0), false, 60, false).0;
+    let out = compose(&sh, b"", b"", Some(0), false, 60, false, None).0;
     assert!(
         out.contains("成功") && out.contains("没有产生任何输出"),
         "空输出必须说明命令已成功执行（否则模型无法与「失败且未捕获」区分）: {out:?}"
@@ -499,7 +518,7 @@ fn compose_空输出时失败与超时不得说成成功() {
         flag: "-Command",
         is_powershell: true,
     };
-    let failed = compose(&sh, b"", b"", Some(1), false, 60, false).0;
+    let failed = compose(&sh, b"", b"", Some(1), false, 60, false, None).0;
     assert!(
         !failed.contains("成功"),
         "非零退出码不得说成已成功执行: {failed:?}"
@@ -509,7 +528,7 @@ fn compose_空输出时失败与超时不得说成成功() {
         "必须把真实退出码写进结论: {failed:?}"
     );
 
-    let timed_out = compose(&sh, b"", b"", None, true, 60, false).0;
+    let timed_out = compose(&sh, b"", b"", None, true, 60, false, None).0;
     assert!(
         !timed_out.contains("成功"),
         "超时不得说成已成功执行: {timed_out:?}"

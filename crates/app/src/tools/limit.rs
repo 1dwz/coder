@@ -242,7 +242,13 @@ fn hint_for(
     if shown_lines >= total_lines {
         return None;
     }
-    let mut suggested = (shown_lines * 2).max(shown_lines + 1);
+    // `start_line` 是行号起点（不是行数预算）：下一次应从 `shown_lines + 1` 行接着读。
+    // 套用 `shown_lines * 2` 会跳过整段内容、甚至越过 EOF（读出的行号与总量对不上）。
+    let mut suggested = if param == "start_line" {
+        shown_lines.saturating_add(1)
+    } else {
+        (shown_lines * 2).max(shown_lines + 1)
+    };
     if let Some(c) = cap {
         suggested = suggested.min(c);
     }

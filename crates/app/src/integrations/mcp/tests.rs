@@ -1406,6 +1406,25 @@ async fn 代次随连接状态变化() {
     let _ = std::fs::remove_dir_all(&proj);
 }
 
+/// MCP server 名含 `__` 会让 `mcp__<server>__<tool>` 解析歧义，加载时必须拒绝。
+///
+/// 反向对照：删掉 `read_scope` 的 `name.contains("__")` 校验 → `read_scope` 返回 Ok，本用例红。
+#[test]
+fn mcp_server名含双下划线被拒绝() {
+    let dir = tmp_mcp_dir("bad-name");
+    let path = dir.join("mcp.json");
+    write_json(
+        &path,
+        r#"{ "mcpServers": { "a__b": { "command": "node" } } }"#,
+    );
+    let err = super::building::read_scope(&path, None)
+        .err()
+        .expect("含 __ 的 server 名必须被拒绝");
+    assert!(err.contains("不合法"), "{err}");
+    assert!(err.contains("a__b"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 已禁用的 MCP 条目即使被显式「重连」也不得建立连接（旧实现只判 `!is_connected()`）。
 ///
 /// 反向对照：去掉 `connect_many` 里的 `s.config.enabled` → 条目进入连接尝试并转 `failed`，

@@ -75,6 +75,23 @@ struct Opt {
     all: bool,
 }
 
+/// 词法归一（消解 `.` / `..`、忽略多余分隔）后的路径键：用于 `files[]` 去重，
+/// 不做磁盘 IO（不存在/网络盘路径也能稳定比较）。
+fn lexical_key(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn text(v: &Value, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|k| v.get(*k).and_then(Value::as_str).map(str::to_owned))
@@ -110,9 +127,16 @@ fn edits(v: &Value) -> Result<Vec<E>, String> {
             }
             Some(n) => Some(n as usize),
         };
+        let new =
+            text(&x, &["newText", "new_string", "replacement", "replace"]).ok_or_else(|| {
+                format!(
+                    "edits[{}] 缺少 newText（要删除这段内容请显式传空串 \"\"）",
+                    i + 1
+                )
+            })?;
         out.push(E {
             old: text(&x, &["oldText", "old_string", "search", "find"]).unwrap_or_default(),
-            new: text(&x, &["newText", "new_string", "replacement", "replace"]).unwrap_or_default(),
+            new,
             occurrence,
             legacy: false,
         });
@@ -159,8 +183,8 @@ fn parse(args: &Value) -> Result<(Vec<F>, Opt), String> {
     if es.is_empty() {
         let old = text(args, &["oldText", "old_string", "search", "find"])
             .ok_or("缺少 edits 或 old_string")?;
-        let new =
-            text(args, &["newText", "new_string", "replacement", "replace"]).unwrap_or_default();
+        let new = text(args, &["newText", "new_string", "replacement", "replace"])
+            .ok_or("缺少 new_string（要删除这段内容请显式传空串 \"\"）")?;
         let occ = if args
             .get("replace_all")
             .and_then(Value::as_bool)
@@ -352,7 +376,10 @@ async fn apply_file(cwd: &Path, f: &F, opt: &Opt) -> FileOutcome {
             failed: f.edits.len(),
         };
     }
-    let (ending, mixed, original_endings) = detect_line_endings(&raw);
+    // 行尾风格必须从**按编码解码后、未归一化换行**的文本里识别：`d.text` 已统一成 LF，
+    // 直接扫原始字节又会在 UTF-16/32 的 `0D 00 0A 00` 上误判成混合行尾。
+    let raw_newlines = encoding::decode_text_preserving_newlines(&raw);
+    let (ending, mixed, original_endings) = detect_line_endings(&raw_newlines);
     let base = norm(&d.text, Fuzzy::Off);
     // fuzzy 归一化文本：**全循环共用一份**，只在真需要时构造（见下面的用法）。
     let mut fuzzy_base: Option<String> = None;
@@ -594,6 +621,19 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
         Ok(x) => x,
         Err(e) => return ExecuteResponse::err(e),
     };
+    // `files[]` 里同一路径出现多次时，后一条会基于原始内容重新生成 pending 并覆盖前一条，
+    // 报告却仍逐条 ✓——第一条编辑静默丢失。解析期按词法归一路径查重，一次性拒绝。
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for f in &files {
+        let key = lexical_key(&resolve_path(cwd, &f.path));
+        if !seen.insert(key) {
+            return ExecuteResponse::err(format!(
+                "files[] 里同一路径出现多次：{}。请把同一文件的多个 edits 合并到同一个条目，\
+                 否则后一条会静默覆盖前一条。",
+                f.path
+            ));
+        }
+    }
     let mut reports = Vec::new();
     let mut total_fail = 0;
     let mut total_apply = 0;

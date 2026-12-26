@@ -59,6 +59,25 @@ async fn 命中的行号与相对路径都要正确() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `case_sensitive=true` 时 `Error` 与 `error` 是不同模式，去重不得把它们合并掉。
+///
+/// 反向对照：把去重键改回无条件 `to_lowercase()` → 第二个 `error` 被丢、文件里小写命中报 0，本用例红。
+#[tokio::test]
+async fn 区分大小写时模式去重不得忽略大小写() {
+    let dir = fixture("case-dedupe");
+    std::fs::write(dir.join("a.txt"), "only lowercase error here\n").unwrap();
+    let resp = run(
+        &ctx_in(&dir),
+        &json!({"patterns": ["Error", "error"], "case_sensitive": true}),
+    )
+    .await;
+    assert!(resp.ok, "{:?}", resp.error);
+    let out = text_of(&resp);
+    assert!(out.contains("a.txt:1:"), "小写模式不得被去重吞掉: {out}");
+    assert!(out.contains("匹配 1 处"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 新增参数回归：`patterns` 就是模型想要的 `a|b|c`（OR），不需要正则。
 ///
 /// 旧行为：只收单条 `pattern`，模型写 `"needle|other"` 会被当成一个整串去匹 → 0 命中 →

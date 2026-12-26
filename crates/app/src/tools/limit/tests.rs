@@ -119,6 +119,32 @@ fn fit_行数先到建议调大行数() {
     assert!(f.note("头 10 行").contains("max_lines 调到 20"));
 }
 
+/// `start_line` 是行号起点：续读提示必须给 `shown_lines + 1`，不能套 `max_lines` 的翻倍口径。
+///
+/// 反向对照：把 `hint_for` 的 `start_line` 特判删掉 → 提示变成 `start_line 调到 20`，本用例红。
+#[test]
+fn fit_start_line续读提示给下一行而不是翻倍() {
+    let text = (1..=100)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let f = fit(
+        &text,
+        10,
+        1 << 20,
+        Slice::Head,
+        Some("start_line"),
+        None,
+        None,
+    );
+    let hint = f.next_hint.as_ref().expect("还有 90 行未给");
+    assert!(
+        hint.contains("start_line 调到 11"),
+        "下一次应从第 11 行开始: {hint}"
+    );
+    assert!(!hint.contains("调到 20"), "不得翻倍跳过中间内容: {hint}");
+}
+
 /// 字节预算先到而**行数还有富余**时，绝不能建议调大行数——那是一句注定失败的建议。
 ///
 /// 反向对照：删掉 `hint_for` 的 `by_bytes` 分支，本用例即红。

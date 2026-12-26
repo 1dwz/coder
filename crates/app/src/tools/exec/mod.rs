@@ -94,11 +94,33 @@ impl PipeDecoder {
     pub fn finish(&mut self) -> String {
         match self {
             Self::Ps { pending } => {
-                if pending.is_empty() {
-                    return String::new();
+                // 非法字节之后可能还跟着合法尾部（例如原生命令输出混入非 UTF-8 字节后
+                // 继续打报错行）：逐段跳过非法字节并保留合法文本，只丢弃真正不完整的尾序列。
+                let mut rest = std::mem::take(pending);
+                let mut out = String::new();
+                loop {
+                    match std::str::from_utf8(&rest) {
+                        Ok(s) => {
+                            out.push_str(s);
+                            break;
+                        }
+                        Err(e) => {
+                            let valid = e.valid_up_to();
+                            if valid > 0 {
+                                out.push_str(
+                                    std::str::from_utf8(&rest[..valid]).expect("valid prefix"),
+                                );
+                                rest.drain(..valid);
+                            } else if let Some(err_len) = e.error_len() {
+                                rest.drain(..err_len);
+                            } else {
+                                // 末尾半字符：按既定口径丢弃残留，不散布 U+FFFD。
+                                break;
+                            }
+                        }
+                    }
                 }
-
-                String::from_utf8(std::mem::take(pending)).unwrap_or_default()
+                out
             }
             Self::Gbk { pending } => {
                 if pending.is_empty() {
@@ -246,14 +268,37 @@ pub fn kill_tree(pid: u32) -> bool {
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
+        if grouped {
+            return true;
+        }
         // 兜底：若 `process_group` 因平台差异未生效（如某些非 Linux 目标），
         // 组 kill 会失败，此时再按单 pid 杀一次，至少杀掉 shell 本身。
-        let single = std::process::Command::new("kill")
+        // 组杀已成功时不再补杀单 pid：子进程可能已被 `wait()` 回收，PID 复用时
+        // 会误杀无关进程。
+        std::process::Command::new("kill")
             .args(["-9", &pid.to_string()])
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false);
-        grouped || single
+            .unwrap_or(false)
+    }
+}
+
+/// Unix 取消兜底：`run_command` 的 future 被外层 `select!` 丢弃时，Drop 里杀掉整个进程组。
+#[cfg(not(windows))]
+struct KillTreeOnDrop {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+#[cfg(not(windows))]
+impl Drop for KillTreeOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(pid) = self.pid {
+            let _ = kill_tree(pid);
+        }
     }
 }
 
@@ -465,6 +510,7 @@ fn compose(
     timed_out: bool,
     timeout: u64,
     captured_overflow: bool,
+    kill_tree_ok: Option<bool>,
 ) -> (String, Option<String>) {
     let out = decode(so, sh.is_powershell);
     let err = decode(se, sh.is_powershell);
@@ -549,8 +595,12 @@ fn compose(
     }
 
     if timed_out {
-        text +=
-            &format!("\n\n[命令超时（{timeout}s），已终止整个进程树；进程未正常退出（无退出码）]");
+        let tree = match kill_tree_ok {
+            Some(true) => "已终止整个进程树",
+            Some(false) => "终止进程树的命令未成功，可能仍有残留进程",
+            None => "已尝试终止整个进程树",
+        };
+        text += &format!("\n\n[命令超时（{timeout}s），{tree}；进程未正常退出（无退出码）]");
     } else if let Some(c) = exit {
         if c != 0 {
             text += &format!("\n\nExit code: {c}");
@@ -634,6 +684,9 @@ pub async fn run_command(
         }
     };
     let pid = child.id();
+    // Windows：Job Guard 的生命周期就是整条命令；future 被取消 drop 时关句柄 → 内核杀整棵树。
+    #[cfg(windows)]
+    let _job_guard = job::assign(&child);
     let mut stdin = child.stdin.take();
     let input_bytes = input.as_deref().map(|s| s.as_bytes().to_vec());
     let stdout = child.stdout.take().expect("stdout piped");
@@ -669,6 +722,10 @@ pub async fn run_command(
     };
 
     let started = std::time::Instant::now();
+    // Unix：取消（future 被 drop）时进程组不会自动清理，Drop 守卫兜底杀整棵树。
+    #[cfg(not(windows))]
+    let mut kill_guard = KillTreeOnDrop { pid, armed: true };
+    let mut kill_tree_ok: Option<bool> = None;
     let (wait_res, timed_out) = {
         let wait = child.wait();
         match tokio::time::timeout(Duration::from_secs(a.timeout), wait).await {
@@ -676,7 +733,15 @@ pub async fn run_command(
             Err(_) => {
                 // 超时：先杀进程树，再短暂等待回收（管道将因此 EOF）
                 if let Some(p) = pid {
-                    kill_tree(p);
+                    let ok = kill_tree(p);
+                    kill_tree_ok = Some(ok);
+                    #[cfg(not(windows))]
+                    {
+                        kill_guard.armed = false;
+                    }
+                    if !ok {
+                        tracing::warn!(pid = p, "超时后终止进程树失败，可能仍有残留进程");
+                    }
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 (
@@ -689,6 +754,11 @@ pub async fn run_command(
             }
         }
     };
+    // 进程已结束/已超时：守卫解除，不再对可能被复用的 PID 补杀。
+    #[cfg(not(windows))]
+    {
+        kill_guard.armed = false;
+    }
     // 排空读取任务（子进程已退出/被杀后很快 EOF）；2s 兜底防孙进程占管道导致悬挂
     let drain = async { while readers.join_next().await.is_some() {} };
     if tokio::time::timeout(Duration::from_secs(2), drain)
@@ -718,6 +788,7 @@ pub async fn run_command(
         timed_out,
         a.timeout,
         captured_overflow,
+        kill_tree_ok,
     );
     let mut resp = response(exit, text, stored);
     resp.duration_ms = Some(started.elapsed().as_millis() as u64);

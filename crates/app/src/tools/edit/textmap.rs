@@ -7,24 +7,18 @@ use super::{norm, Fuzzy};
 ///
 /// 逐行序列用于混合行尾文件的原样还原；空行不计入主导统计（避免把
 /// 「CRLF 文件末尾的孤立 LF」之类误判为混合）。混合判定：同时存在 CRLF 与其他风格。
-pub(super) fn detect_line_endings(raw: &[u8]) -> (&'static str, bool, Vec<&'static str>) {
+pub(super) fn detect_line_endings(text: &str) -> (&'static str, bool, Vec<&'static str>) {
     let mut endings: Vec<&'static str> = Vec::new();
-    let mut i = 0;
-    while i < raw.len() {
-        match raw[i] {
-            b'\r' if raw.get(i + 1) == Some(&b'\n') => {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {
+                chars.next();
                 endings.push("\r\n");
-                i += 2;
             }
-            b'\r' => {
-                endings.push("\r");
-                i += 1;
-            }
-            b'\n' => {
-                endings.push("\n");
-                i += 1;
-            }
-            _ => i += 1,
+            '\r' => endings.push("\r"),
+            '\n' => endings.push("\n"),
+            _ => {}
         }
     }
     let crlf = endings.iter().filter(|e| **e == "\r\n").count();
@@ -116,19 +110,28 @@ pub(super) fn original_offset(
         return Some(0);
     }
     match fuzzy {
-        Fuzzy::Auto => original_offset_auto(original, normalized_offset),
+        Fuzzy::Auto => original_offset_auto(original, normalized_offset, false),
+        // `String::to_lowercase` 的上下文相关映射只有希腊终结 Σ（final sigma）会随邻字符变；
+        // 含 Σ 的文本退回参考扫描，其余（含 İ/ß 这类简单展开）按字符累加即可 O(n)。
+        Fuzzy::Aggressive if !original.contains('Σ') => {
+            original_offset_auto(original, normalized_offset, true)
+        }
         _ => original_offset_scan(original, normalized_offset, fuzzy),
     }
 }
 
-/// O(n) mapping for [`Fuzzy::Auto`]: one forward pass accumulating the normalized
-/// prefix length line by line (see [`original_offset`] for the derivation).
+/// O(n) mapping for [`Fuzzy::Auto`] / [`Fuzzy::Aggressive`]: one forward pass accumulating
+/// the normalized prefix length line by line (see [`original_offset`] for the derivation).
 ///
 /// Per line `trim_end` drops the trailing whitespace run, so we keep `open` (length
 /// of the line's non-trailing part) plus `trail` (length of the current trailing
 /// whitespace run). A non-whitespace character first folds the previous run into
-/// `open`, then counts itself.
-fn original_offset_auto(original: &str, normalized_offset: usize) -> Option<usize> {
+/// `open`, then counts itself (lowercased length in Aggressive mode).
+fn original_offset_auto(
+    original: &str,
+    normalized_offset: usize,
+    aggressive: bool,
+) -> Option<usize> {
     let mut closed = 0usize; // 已闭合行的累计归一化长度（含每行分隔的 `\n`）
     let mut open = 0usize; // 当前行 trim_end 后的长度
     let mut trail = 0usize; // 当前行尾随空白长度（trim_end 会丢弃）
@@ -164,13 +167,18 @@ fn original_offset_auto(original: &str, normalized_offset: usize) -> Option<usiz
                 trail = 0;
             }
             c if c.is_whitespace() => trail += c.len_utf8(),
-            // 智能标点在 Auto 归一化中折叠为 ASCII（长度随之变为 1 字节）。
+            // 智能标点在 Auto/Aggressive 归一化中折叠为 ASCII（长度随之变为 1 字节）。
             '“' | '”' | '‘' | '’' | '–' | '—' | '−' => {
                 open += trail + 1;
                 trail = 0;
             }
             _ => {
-                open += trail + ch.len_utf8();
+                let n = if aggressive {
+                    ch.to_lowercase().map(char::len_utf8).sum::<usize>()
+                } else {
+                    ch.len_utf8()
+                };
+                open += trail + n;
                 trail = 0;
             }
         }

@@ -335,80 +335,78 @@ pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteRe
         }
     }
     let full = resolve_path(ctx.cwd(), path);
-    // 类型错配必须说清「这是目录」，不能落到 open() 的 `拒绝访问 (os error 5)`：
-    // 那条 IO 错误读起来是「权限问题」（Windows 上打开目录就是这样失败的），
-    // 于是调用方会去查权限、改路径，而不是换成 list_dir。实测两次（2026-10-28）：
-    // `read_file crates/app/src/tools` 与 `edit_file .tmp/.../empty` 都只回 os error 5。
-    if full.is_dir() {
-        return ExecuteResponse::err(format!(
-            "{path} 是目录，不是文件：用 list_dir 看它下面有什么，再用 read_file 读具体文件"
-        ));
-    }
-    // 图片文件：走多模态读取路径（魔数优先、扩展名兜底）；vision 由 ToolContext 带外传入
-    // （不再从 args 读 `_vision`——那是旧实现把进程级能力伪装成调用参数的遗留，见 ToolContext 文档）。
-    //
-    // 只看文件头，**不做全量读**：见 `MAGIC_PEEK_BYTES`。扩展名命中时仍需读全量（那是真要把
-    // 图片交给模型），但那种情况本来就只有图片，不会把 GB 级文本拖进来。
-    if peek_head(&full).is_some_and(|head| image_mime_by_magic(&head).is_some())
-        || image_mime_by_ext(&full).is_some()
-    {
-        if start_line != 1 || end_raw.is_some() {
+    // **整条读路径的同步 IO 都进阻塞线程池**（判目录 / peek 魔数 / 读图 / 行范围 / 全文）：
+    // 网络盘、休眠盘上一次 stat/read 可达数秒，跑在 Tokio worker 上会让同进程的 SSE 推送与
+    // 其它 run 的流式落库一起排队。行范围那条早已在池里，但最常用的整份读取与判类型漏了。
+    let full2 = full.clone();
+    let path2 = path.to_string();
+    let start = start_line as usize;
+    let end = end_raw.map(|e| e as usize);
+    let vision = ctx.vision;
+    match tokio::task::spawn_blocking(move || {
+        // 类型错配必须说清「这是目录」，不能落到 open() 的 `拒绝访问 (os error 5)`：
+        // 那条 IO 错误读起来是「权限问题」（Windows 上打开目录就是这样失败的），
+        // 于是调用方会去查权限、改路径，而不是换成 list_dir。实测两次（2026-10-28）：
+        // `read_file crates/app/src/tools` 与 `edit_file .tmp/.../empty` 都只回 os error 5。
+        if full2.is_dir() {
             return ExecuteResponse::err(format!(
-                "图片文件不是文本，不支持按行读取: {}",
-                full.display()
+                "{path2} 是目录，不是文件：用 list_dir 看它下面有什么，再用 read_file 读具体文件"
             ));
         }
-        return read_image_file(&full, ctx.vision);
-    }
-    // 请求了行范围 → 走行范围读取（内存/扫描都有界，不附 256KB 全文截断说明）。
-    //
-    // **同步 IO 必须进线程池**（2026-12 审查 P2）：`read_line_range` 走
-    // `encoding::read_text_file_lines`——同步顺序扫描，上限 `LINE_SCAN_LIMIT_BYTES`(16 MiB)。
-    // 网络盘 / 休眠磁盘上可达数秒，而它阻塞的是 Tokio worker 线程：同期同进程的 SSE 推送、
-    // 其余 run 的流式落库一起排队。`routes/files.rs` 把**同一个**函数包在 `spawn_blocking` 里
-    // 并注明了这一点（「网络共享/休眠磁盘可达数秒」），工具层这一路漏了。
-    if start_line != 1 || end_raw.is_some() {
-        let full2 = full.clone();
-        let path2 = path.to_string();
-        let start = start_line as usize;
-        let end = end_raw.map(|e| e as usize);
-        return match tokio::task::spawn_blocking(move || {
-            read_line_range(&full2, &path2, start, end)
-        })
-        .await
+        // 图片文件：走多模态读取路径（魔数优先、扩展名兜底）；vision 由 ToolContext 带外传入
+        // （不再从 args 读 `_vision`——那是旧实现把进程级能力伪装成调用参数的遗留，见 ToolContext 文档）。
+        //
+        // 只看文件头，**不做全量读**：见 `MAGIC_PEEK_BYTES`。扩展名命中时仍需读全量（那是真要把
+        // 图片交给模型），但那种情况本来就只有图片，不会把 GB 级文本拖进来。
+        if peek_head(&full2).is_some_and(|head| image_mime_by_magic(&head).is_some())
+            || image_mime_by_ext(&full2).is_some()
         {
-            Ok(resp) => resp,
-            // `JoinError` 必须单独报（同 `search.rs` 的口径）：压成「读取失败」会让模型
-            // 去重试一个永远失败的文件，而真正的原因是后台线程 panic 或被取消。
-            Err(e) => ExecuteResponse::err(format!(
-                "读取行范围时后台任务失败: {e}（文件: {}）",
-                full.display()
-            )),
-        };
-    }
-    match encoding::read_text_file_bounded(&full, MAX_READ_BYTES) {
-        Ok(r) => {
-            // 二进制文件（含 NUL）拒绝按文本读取——与 edit.rs / rules.rs / identity.rs 同一口径，
-            // 否则模型拿到的是一堆乱码文本，误以为解码成功（文件实际是二进制）。
-            if r.text.contains('\0') {
+            if start != 1 || end.is_some() {
                 return ExecuteResponse::err(format!(
-                    "看起来是二进制文件（内容含 NUL 字节），无法按文本读取: {}",
-                    full.display()
+                    "图片文件不是文本，不支持按行读取: {}",
+                    full2.display()
                 ));
             }
-            let mut resp = ExecuteResponse::ok(truncate_read_text(
-                r.text,
-                r.total_bytes as usize,
-                r.truncated,
-            ));
-            resp.encoding = Some(r.encoding);
-            if !r.bom.is_empty() {
-                resp.bom = Some(r.bom);
-            }
-            resp
+            return read_image_file(&full2, vision);
         }
-        // 带路径：裸 IO 错误只报错误码，模型分不清是哪个文件出了什么事。
-        Err(e) => ExecuteResponse::err(format!("读取失败: {}（{e}）", full.display())),
+        // 请求了行范围 → 走行范围读取（内存/扫描都有界，不附 256KB 全文截断说明）。
+        if start != 1 || end.is_some() {
+            return read_line_range(&full2, &path2, start, end);
+        }
+        match encoding::read_text_file_bounded(&full2, MAX_READ_BYTES) {
+            Ok(r) => {
+                // 二进制文件（含 NUL）拒绝按文本读取——与 edit.rs / rules.rs / identity.rs 同一口径，
+                // 否则模型拿到的是一堆乱码文本，误以为解码成功（文件实际是二进制）。
+                if r.text.contains('\0') {
+                    return ExecuteResponse::err(format!(
+                        "看起来是二进制文件（内容含 NUL 字节），无法按文本读取: {}",
+                        full2.display()
+                    ));
+                }
+                let mut resp = ExecuteResponse::ok(truncate_read_text(
+                    r.text,
+                    r.total_bytes as usize,
+                    r.truncated,
+                ));
+                resp.encoding = Some(r.encoding);
+                if !r.bom.is_empty() {
+                    resp.bom = Some(r.bom);
+                }
+                resp
+            }
+            // 带路径：裸 IO 错误只报错误码，模型分不清是哪个文件出了什么事。
+            Err(e) => ExecuteResponse::err(format!("读取失败: {}（{e}）", full2.display())),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        // `JoinError` 必须单独报（同 `search.rs` 的口径）：压成「读取失败」会让模型
+        // 去重试一个永远失败的文件，而真正的原因是后台线程 panic 或被取消。
+        Err(e) => ExecuteResponse::err(format!(
+            "读取文件时后台任务失败: {e}（文件: {}）",
+            full.display()
+        )),
     }
 }
 

@@ -69,6 +69,51 @@ fn 临时名不替换扩展名() {
     );
 }
 
+/// 原子写写到符号链接路径时必须写最终目标，不得把链接替换成普通文件。
+///
+/// 反向对照：把 `write_atomic` / `write_atomic_async` 改回直接写 `path` →
+/// 链接变成普通文件、真实目标仍是旧内容，本用例红。
+#[tokio::test]
+async fn 原子写不替换符号链接而是写目标() {
+    let dir = std::env::temp_dir().join(format!("coder-test-atomic-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("real.txt");
+    let link = dir.join("link.txt");
+    std::fs::write(&target, "old").unwrap();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&target, &link).is_ok();
+    if !made {
+        // Windows 无创建符号链接权限时跳过（不把环境限制算成代码失败）。
+        eprintln!("跳过：当前账户无法创建符号链接");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    write_atomic(&link, "sync-new").unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "sync-new");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "同步原子写不得替换链接本身"
+    );
+
+    write_atomic_async(&link, b"async-new").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "async-new");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "异步原子写不得替换链接本身"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 异步原子写：覆盖后内容完整，且不残留临时文件。
 #[tokio::test]
 async fn 异步原子写覆盖且不留临时文件() {

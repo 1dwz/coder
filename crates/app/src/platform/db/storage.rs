@@ -405,7 +405,11 @@ pub(in crate::platform::db) fn reclaim_free_pages_inner(conn: &Connection) -> an
     }
     // 增量回收无效（库并非真的处于增量模式）→ 空闲页占比显著时做一次性 VACUUM。
     // 阈值 25%：低于此不值得重写整库（留空闲页给后续插入复用）；删过大会话/清理历史后触发。
-    let ratio = after_incremental as f64 / page_count as f64;
+    // 必须用**增量回收后**的 page_count：回收会缩小文件页数，拿回收前的总数当分母会低估占比。
+    let Some(page_count_after) = pragma_i64(conn, "page_count") else {
+        anyhow::bail!("增量回收后读取 PRAGMA page_count 失败：无法判断空闲页占比");
+    };
+    let ratio = after_incremental as f64 / page_count_after.max(1) as f64;
     if ratio >= VACUUM_FREELIST_RATIO {
         conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         let started = std::time::Instant::now();

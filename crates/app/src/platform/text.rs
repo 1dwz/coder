@@ -35,24 +35,50 @@ pub fn write_atomic(path: &std::path::Path, contents: &str) -> anyhow::Result<()
 /// 单独一个字节入口而不是把 `write_atomic` 改成泛型：字符串版有 20+ 个调用点，
 /// 改成 `impl AsRef<[u8]>` 会让「这里传的是什么」在调用侧不再自明。
 pub fn write_atomic_bytes(path: &std::path::Path, contents: &[u8]) -> anyhow::Result<()> {
-    let tmp = temp_sibling(path);
+    let target = resolve_write_target(path);
+    let tmp = temp_sibling(&target);
     std::fs::write(&tmp, contents)?;
     // rename 失败时清理临时文件（与 write_atomic_async 同语义），避免残留 .tmp 垃圾
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
     Ok(())
 }
 
+/// 原子写的真正落点：目标是符号链接/目录联接时解析到最终文件，避免 rename 把链接
+/// 本身替换成普通文件（原目标内容不变、链接丢失）。
+///
+/// 只在 `symlink_metadata` 确实报链接时才 `canonicalize`；悬空链接按原路径处理（写它
+/// 会失败或替换链接，由调用方收到错误）。
+fn resolve_write_target(path: &std::path::Path) -> std::path::PathBuf {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// 异步版 [`resolve_write_target`]（用 `tokio::fs` 做 stat/canonicalize）。
+async fn resolve_write_target_async(path: &std::path::Path) -> std::path::PathBuf {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(m) if m.file_type().is_symlink() => tokio::fs::canonicalize(path)
+            .await
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// 异步版原子写（用于 async 上下文，如工具执行路径）。
 ///
 /// 与 [`write_atomic`] 同语义：写同目录唯一临时文件 → `tokio::fs::rename` 覆盖。
 pub async fn write_atomic_async(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
-    let tmp = temp_sibling(path);
+    let target = resolve_write_target_async(path).await;
+    let tmp = temp_sibling(&target);
     tokio::fs::write(&tmp, contents).await?;
     // rename 失败时清理临时文件，避免残留
-    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+    if let Err(e) = tokio::fs::rename(&tmp, &target).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e);
     }

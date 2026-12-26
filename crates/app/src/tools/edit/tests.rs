@@ -148,6 +148,8 @@ fn original_offset_matches_reference() {
         "“quoted” ‘single’ – en — em − minus\n",
         "中文  mixed\t content\r\n第二行   \n第三\r",
         "a \t \n \t \r\n b",
+        // 大小写展开（Aggressive 增量映射必须与逐前缀参考实现等价）
+        "İstanbul ß ẞ Straße\nMIXED İ\n",
     ];
     for fuzzy in [Fuzzy::Auto, Fuzzy::Aggressive] {
         for s in samples {
@@ -802,30 +804,115 @@ async fn 缺少path报错() {
 #[test]
 fn detect_line_endings_识别孤立CR() {
     // 纯 CR 文件
-    let (ending, mixed, endings) = detect_line_endings(b"a\rb\rc\r");
+    let (ending, mixed, endings) = detect_line_endings("a\rb\rc\r");
     assert_eq!(ending, "\r", "纯 CR 文件主导行尾应为 \\r");
     assert!(!mixed, "风格一致不应判为混合: {endings:?}");
     assert_eq!(endings, vec!["\r", "\r", "\r"]);
 
     // 纯 LF
-    let (e2, m2, _) = detect_line_endings(b"a\nb\n");
+    let (e2, m2, _) = detect_line_endings("a\nb\n");
     assert_eq!(e2, "\n");
     assert!(!m2);
 
     // 纯 CRLF
-    let (e3, m3, _) = detect_line_endings(b"a\r\nb\r\n");
+    let (e3, m3, _) = detect_line_endings("a\r\nb\r\n");
     assert_eq!(e3, "\r\n");
     assert!(!m3);
 
     // 混合：CRLF 与其他风格并存
-    let (_, m4, _) = detect_line_endings(b"a\r\nb\n");
+    let (_, m4, _) = detect_line_endings("a\r\nb\n");
     assert!(m4, "CRLF 与 LF 并存应判为混合");
 
     // 无换行：默认 LF，且不误判为混合
-    let (e5, m5, endings5) = detect_line_endings(b"single line");
+    let (e5, m5, endings5) = detect_line_endings("single line");
     assert_eq!(e5, "\n");
     assert!(!m5);
     assert!(endings5.is_empty());
+}
+
+/// 缺失 `newText` / `new_string` 不得静默默认空串把原文删掉。
+///
+/// 反向对照：把 `edits()` / 旧式分支的 `ok_or_else` 改回 `unwrap_or_default()` →
+/// 文件被改成空串、`r.ok` 为 true，本用例红。
+#[tokio::test]
+async fn 缺少newText不得默认空串删除原文() {
+    let d = std::env::temp_dir().join(format!("coder-edit-nonew-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("a.txt"), "hello").unwrap();
+
+    let r = run(&d, &json!({"path":"a.txt","edits":[{"oldText":"hello"}]})).await;
+    assert!(!r.ok, "缺 newText 必须拒绝: {:?}", r.output);
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("newText"),
+        "错误要指明缺 newText: {:?}",
+        r.error
+    );
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "hello");
+
+    let r = run(&d, &json!({"path":"a.txt","old_string":"hello"})).await;
+    assert!(!r.ok, "旧式缺 new_string 必须拒绝: {:?}", r.output);
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("new_string"),
+        "错误要指明缺 new_string: {:?}",
+        r.error
+    );
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "hello");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `files[]` 里同一路径写两次（含 `./` 变体）必须拒绝，不能后一条静默覆盖前一条。
+///
+/// 反向对照：删掉 `run()` 开头的查重循环 → 两条都报告成功但第一条编辑丢失，本用例红。
+#[tokio::test]
+async fn files数组重复路径必须拒绝() {
+    let d = std::env::temp_dir().join(format!("coder-edit-dup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("a.txt"), "abc").unwrap();
+    let r = run(
+        &d,
+        &json!({"files":[
+            {"path":"a.txt","edits":[{"oldText":"a","newText":"X"}]},
+            {"path":"./a.txt","edits":[{"oldText":"b","newText":"Y"}]}
+        ]}),
+    )
+    .await;
+    assert!(!r.ok, "重复路径必须拒绝: {:?}", r.output);
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("多次"),
+        "错误要点名重复: {:?}",
+        r.error
+    );
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "abc");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// UTF-16LE + CRLF 文件编辑后必须保留 CRLF（旧实现按原始字节扫描把 0D 00 0A 00 误判混合）。
+///
+/// 反向对照：把 `detect_line_endings` 改回扫 `&raw` → 解析出混合行尾、整篇转 LF，本用例红。
+#[tokio::test]
+async fn utf16文件编辑保留crlf行尾() {
+    let d = std::env::temp_dir().join(format!("coder-edit-utf16-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let mut raw: Vec<u8> = vec![0xFF, 0xFE];
+    for u in "a\r\nb\r\n".encode_utf16() {
+        raw.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(d.join("w.txt"), raw).unwrap();
+
+    let r = run(
+        &d,
+        &json!({"path":"w.txt","old_string":"b","new_string":"B"}),
+    )
+    .await;
+    assert!(r.ok, "UTF-16 编辑应成功: {:?}", r.error);
+    let out = crate::platform::encoding::decode_text_preserving_newlines(
+        &std::fs::read(d.join("w.txt")).unwrap(),
+    );
+    assert_eq!(out, "a\r\nB\r\n", "UTF-16 CRLF 文件不得被改成 LF");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// 混合行尾文件的两种处理路径必须区分清楚（此前该分支无覆盖）：

@@ -147,6 +147,25 @@ fn decode_without_bom(bytes: &[u8]) -> (String, String) {
     }
 }
 
+/// 解码文件字节（保留原始换行符，不做 LF 归一化）：供需要识别行尾风格的调用方使用。
+///
+/// 与 [`decode_file_bytes`] 共用同一套 BOM/编码判定（[`decode_file_bytes`] 只是在其结果上
+/// 调 `normalize_newlines`）；按码元解码后扫描 `\r\n` / `\r` / `\n`，UTF-16/32 不会把
+/// `0D 00 0A 00` 误拆成 CR 与 LF。
+pub fn decode_text_preserving_newlines(bytes: &[u8]) -> String {
+    match bom_of(bytes) {
+        Some(spec) => {
+            let body = &bytes[spec.prefix.len()..];
+            match spec.unit_bits {
+                8 => String::from_utf8_lossy(body).into_owned(),
+                16 => decode_utf16(body, spec.encoding.ends_with("LE")),
+                _ => decode_utf32(body, spec.encoding.ends_with("LE")),
+            }
+        }
+        None => decode_without_bom(bytes).1,
+    }
+}
+
 /// 编码转换 hook：读取文件字节 → 探测编码 → 转为 UTF-8 → 统一换行符。
 pub fn decode_file_bytes(bytes: &[u8]) -> Decoded {
     let (encoding, bom, text) = match bom_of(bytes) {

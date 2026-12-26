@@ -48,7 +48,10 @@ enum Seg {
 
 /// 按 GFM 的代码段规则切分：开段是 N 个反引号，闭段必须是**恰好 N 个**反引号。
 /// 找不到闭段时，开段就是普通文本（规范：不成段的反引号 run 按字面渲染）。
-fn code_spans(s: &str) -> Vec<Seg> {
+///
+/// `trim_padding`：渲染路径按 CommonMark 去掉内容两端各一个空格（且不全为空格）；
+/// `unescape` 默认口径只还原转义，**保留代码段原始空格**。
+fn code_spans(s: &str, trim_padding: bool) -> Vec<Seg> {
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut text_start = 0usize;
@@ -80,9 +83,14 @@ fn code_spans(s: &str) -> Vec<Seg> {
                     out.push(Seg::Text(chars[text_start..i].iter().collect()));
                 }
                 let mut text: String = chars[i + open_len..j].iter().collect();
-                // 规范：内容两端各有一个空格且不全为空格时，各去掉一个
+                // 规范：内容两端各有一个空格且不全为空格时，各去掉一个（仅渲染口径）
                 let all_space = text.chars().all(|c| c == ' ');
-                if text.len() >= 2 && text.starts_with(' ') && text.ends_with(' ') && !all_space {
+                if trim_padding
+                    && text.len() >= 2
+                    && text.starts_with(' ')
+                    && text.ends_with(' ')
+                    && !all_space
+                {
                     text = text[1..text.len() - 1].to_string();
                 }
                 out.push(Seg::Code {
@@ -133,7 +141,7 @@ fn unescape_pipes(s: &str) -> String {
 pub fn unescape(raw: &str) -> String {
     let s = unescape_pipes(raw);
     let mut out = String::with_capacity(s.len());
-    for seg in code_spans(&s) {
+    for seg in code_spans(&s, false) {
         match seg {
             // 代码段原样搬运：定界反引号的个数照抄，内容里的反斜杠不动
             Seg::Code { text, ticks } => {
@@ -181,7 +189,7 @@ pub fn strip(raw: &str) -> String {
 
 fn strip_with_depth(s: &str, depth: u8) -> String {
     let mut out = String::with_capacity(s.len());
-    for seg in code_spans(s) {
+    for seg in code_spans(s, true) {
         match seg {
             Seg::Code { text, .. } => {
                 // 代码段渲染出来就是纯文本：定界反引号去掉，内容原样
@@ -560,6 +568,10 @@ mod tests {
         // 代码段里的 `\*` 保持字面（行内解析不进去）
         assert_eq!(unescape(r"`\*`"), r"`\*`");
         assert_eq!(unescape(r"`a\b`"), r"`a\b`");
+        // 默认口径不得改掉代码段内部的首尾空格（只有 --plain 渲染才按 CommonMark 去 padding）
+        assert_eq!(unescape("` a `"), "` a `");
+        assert_eq!(strip("` a `"), "a");
+        assert_eq!(unescape("`  a  `"), "`  a  `");
     }
 
     #[test]

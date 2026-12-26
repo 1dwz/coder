@@ -125,7 +125,7 @@ t('⑤ 窄屏侧栏是覆盖抽屉，不是"隐藏后无处可达"', () => {
   assert.match(narrow, /\.rail\s*\{[^}]*display:\s*none/, '窄屏要隐藏常驻侧栏')
   assert.match(narrow, /\.rail--open\s*\{[^}]*position:\s*fixed/, '窄屏抽屉必须 fixed（覆盖而不是挤占）')
   assert.match(narrow, /\.rail__scrim\s*\{[^}]*position:\s*fixed/, '抽屉必须有遮罩（点外面能关）')
-  assert.match(CSS, /\.rail-toggle\s*\{[^}]*display:\s*none/, '宽屏不显示 ☰（侧栏常驻，再放一个开关是重复入口）')
+  assert.match(DESKTOP, /\.rail-toggle\s*\{[^}]*display:\s*none/, '宽屏不显示 ☰（侧栏常驻，再放一个开关是重复入口）')
 })
 
 t('⑥ 字号阶梯严格递减且不小于 12px', () => {

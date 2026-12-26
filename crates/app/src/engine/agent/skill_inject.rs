@@ -150,8 +150,12 @@ pub(crate) async fn inject_triggered_skills(
         let calls_json = match serde_json::to_string(std::slice::from_ref(&call)) {
             Ok(j) => j,
             Err(e) => {
-                // 内部数据序列化失败 = 不变量被破坏，与 `run_loop` 同一处置。
+                // 内部数据序列化失败 = 不变量被破坏，与 `run_loop` 同一处置：
+                // 既记日志也发 Error 事件，否则终态 `runs.error` 为 NULL（用户看到无原因中断）。
                 tracing::error!("注入 use_skill 的 tool_calls 序列化失败: {e}");
+                let _ = sink.emit(&crate::contracts::event::ChatEvent::error(format!(
+                    "注入 use_skill 的 tool_calls 序列化失败: {e}"
+                )));
                 return false;
             }
         };

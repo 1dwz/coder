@@ -387,10 +387,18 @@ impl Db {
             }
         }
         // 完整性校验同样独立成项：它的代价是扫全库，失败（如库被独占）不应
-        // 让上面四项的成果被看作没发生。
-        if let Err(e) = self.quick_check() {
-            tracing::warn!("周期维护：完整性校验未完成（保留上次读数）: {e:#}");
-            failed.push("完整性校验");
+        // 让上面四项的成果被看作没发生。`quick_check()` 把页级损坏折算为 `Ok(false)`（不是 Err），
+        // 只判 Err 会让真实损坏那一轮仍记成功；false 也必须进 failed。
+        match self.quick_check() {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!("周期维护：完整性校验未通过（数据库可能损坏）");
+                failed.push("完整性校验");
+            }
+            Err(e) => {
+                tracing::warn!("周期维护：完整性校验未完成（保留上次读数）: {e:#}");
+                failed.push("完整性校验");
+            }
         }
         // 消息读数缓存同样独立成项：代价是全表扫（实测 53 ms / 11244 行），
         // 但它只在**这里**刷新，健康端点读缓存——不能让它退回每请求路径。

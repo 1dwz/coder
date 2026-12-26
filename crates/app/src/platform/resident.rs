@@ -328,7 +328,12 @@ where
                 registry.record_failure(handle.name, &reason);
             }
             Err(panic) => {
-                let reason = crate::engine::agent::panic_message(&panic);
+                let msg = crate::engine::agent::panic_message(&panic);
+                let location = crate::engine::agent::take_panic_location();
+                let reason = match &location {
+                    Some(loc) => format!("{msg}（位置 {loc}）"),
+                    None => msg,
+                };
                 tracing::error!(
                     task = handle.name,
                     "常驻任务单轮 panic，已隔离并继续下一轮: {reason}"

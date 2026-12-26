@@ -362,9 +362,19 @@ pub(super) async fn execute_tool_round(
         // PostToolUse 要把「模型/ hook 最终交给工具的那份参数」原样带给用户脚本；而 `args`
         // 马上会被移进执行体，因此在移动之前留一份。没有 hook 时不留（零开销）。
         let hook_args = (!hooks.is_empty()).then(|| args.clone());
+        // `wait_task` 自己监听取消信号并走 settle 收尾（认领/交付终态）：外层若用
+        // `biased` 的 `cancelled_changed()` 抢先 drop 它，会绕过 settle 让刚结束任务的终态
+        // 从工具结果与会话注入两个出口一起消失。故对 wait_task 让出外层取消竞速。
+        let wait_task_owns_cancel = canonical_name == "wait_task";
         let result = tokio::select! {
             biased;
-            _ = sink.cancelled_changed() => {
+            _ = async {
+                if wait_task_owns_cancel {
+                    std::future::pending::<bool>().await
+                } else {
+                    sink.cancelled_changed().await
+                }
+            } => {
                 tracing::info!(
                     run = %sink.run_id(),
                     tool = %tool_name,
