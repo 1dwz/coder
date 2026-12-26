@@ -173,7 +173,7 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 | 端点 | 方法与行为 |
 |---|---|
 | `POST /api/chat` | 语义改为**提交任务**：创建 run 入库 → 立即 `202 { run: {...} }`。不再阻塞、不再自带 SSE |
-| `GET /api/runs/:id/events?since=N` | **SSE 事件流（唯一订阅口）**：① 重放 DB `id > since`（含 `Last-Event-ID` 头支持）；② 之后走 broadcast 实时；`seq <= replay_max` 跳过；Lagged → 回 DB 补齐；客户端断开 → 只断订阅，任务不受影响。每条 `event: id=<seq>`、`data: {seq, ...ChatEvent}` |
+| `GET /api/runs/:id/events?since=N` | **SSE 事件流（唯一订阅口）**：① 重放 DB `id > since`（含 `Last-Event-ID` 头支持）；② 之后走 broadcast 实时；`seq <= replay_max` 跳过；**迟到订阅（首次重放时 run 尚未在 manager 里）拿到订阅后立刻从 DB 补齐 `last` 之后事件**；Lagged → 回 DB 补齐；**客户端断开（`tx.closed()`）后台任务立即退出**；终态若本轮已重放 outcome 摘要则不再合成第二条终态帧。客户端断开 → 只断订阅，任务不受影响。每条 `event: id=<seq>`、`data: {seq, ...ChatEvent}` |
 | `POST /api/runs/:id/cancel` | 取消 → 204 |
 | `GET /api/sessions/:id/active-run` | `{ run: {...} \| null, max_seq }`：前端挂载/切会话恢复入口 |
 | `GET /api/sessions` | 每条 Session 附 `active_run: {id,status,phase} \| null`（联查最新 run），侧栏渲染运行标记。`?limit=` 可要多条（缺省 500、硬上限 5000；侧栏底部的「显示更早的会话」用它撑大窗口——写死的上限会让第 N 条以后的会话在界面上永久不可达） |

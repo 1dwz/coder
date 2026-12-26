@@ -649,7 +649,9 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 
 ### 2.3 溢出自恢复
 
-上游返回 `400` 且报文命中溢出关键词（"context length"、"maximum context" 等）时分类为 `LlmError::Overflow`；流式中断错误同样处理：
+上游返回 `400` 且报文命中溢出关键词（"context length"、"maximum context" 等）时分类为 `LlmError::Overflow`；流式中断错误同样处理。
+**溢出/限流判据用未加 `"{status}: "` 前缀的脱敏正文**：`Throttling Error:` / `Service Unavailable:`
+这类带前缀的 400 必须落 `RateLimit`，前缀会破坏 `says_rate_limit` 的 `starts_with` 排除而误触发压缩/硬裁剪。
 
 1. **强制压缩**（忽略阈值判断）；
 2. 压缩成功 → 摘要入库、用压缩后的消息**重试本轮调用**；压缩失败 → 硬裁剪后重试；
@@ -1001,7 +1003,8 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      避免出现「清单里有一行、点选却落到别名目标」的分叉。
 
    - `GET /api/agents?session_id=` 给清单（每行带 `entry` / `selectable`）、全局默认与
-     本会话的 `session_selected` / `locked`；
+     本会话的 `session_selected` / `locked`；**带不存在的 `session_id` 回 404，读库失败回 500**
+     （不得 200 默认角色）；
      `POST /api/agents/select` 带 `session_id` 改这一条会话，不带则改新会话的默认值；
      `GET /api/agents/:id/body` 取正文（含内置角色）；`POST /api/agents/import`
      吃 Zoo-Code `customModes` YAML；`GET /api/agents/:id/export` 给可迁移的单模式 YAML；
@@ -1684,8 +1687,11 @@ github-pat|我的个人github token|ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 插件 manifest 的 `hooks` 字段（指向插件根内的 JSON 文件，或内联事件表）。装没生效看 settings 的
 `enabledPlugins`：三层（`~/.claude/settings.json` < `<工作区>/.claude/settings.json` <
 `<工作区>/.claude/settings.local.json`）**按插件 id 逐键合并**；已安装（`installed_plugins.json`）
-但三层都没提 → 启用；显式 `false` 才停用。插件脚本里的 `${CLAUDE_PLUGIN_ROOT}` /
-`${CLAUDE_PLUGIN_DATA}` 会被内联展开并注入环境变量。插件不能写 `disableAllHooks` 关掉全局。
+但三层都没提 → 启用；显式 `false` 才停用。**任一 settings 层读取/解析失败时未提及的插件按禁用处理**
+（fail-closed 并在 `GET /api/hooks` 的来源里留痕）。插件脚本里的 `${CLAUDE_PLUGIN_ROOT}` /
+`${CLAUDE_PLUGIN_DATA}`：正常路径内联展开并注入环境变量；目录值含 `$` / 反引号 / 引号 / 换行等
+shell 元字符时改用安全变量引用（POSIX `${NAME}` / PowerShell `${env:NAME}` / cmd `%NAME%`），
+防目录名命令注入。插件不能写 `disableAllHooks` 关掉全局。
 
 装上插件却在 `/api/hooks` 里看不到 handler 时，先看 §3.5 的 `plugins` 那一段。
 
@@ -1725,7 +1731,8 @@ stdin 是 JSON，公共字段与 claude 一致：`session_id`、`cwd`、`hook_ev
 并在理由里点名——这里没有权限询问通道，静默放行会让守卫型 hook 以为自己拦住了。
 
 守卫型 hook 建议加 `"onFailure": "block"`：脚本路径写错、超时、非 0/2 退出码时**按拒绝处理**，
-而不是「命令没跑成 → 放行」。缺省是放行（与 claude 一致）。
+而不是「命令没跑成 → 放行」；**`Stop` 事件同样适用**（拒绝续跑仍受 `MAX_STOP_CONTINUATIONS` 封顶）。
+缺省是放行（与 claude 一致）。
 
 ### 3.4 工具名与参数：按 claude 写就行
 
@@ -1917,7 +1924,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 | 端点 | 方法 | 作用 |
 | --- | --- | --- |
-| `/api/commands` | GET | 可用命令全量（全局 + 项目级；带 `when`、`source`）。`cwd` 决定项目级那一层 |
+| `/api/commands` | GET | 可用命令全量（全局 + 项目级；带 `when`、`source`）。`cwd` 或 `session_id`（反查会话 cwd，不存在 404）决定项目级那一层 |
 
 - **宿主不内置任何命令**：命令全部由用户自建（全局层或项目级）。这与技能「不内置」的取向一致——
   宿主只提供机制（`when` 路由、双入口、层叠），不预设流程。
@@ -2259,7 +2266,7 @@ MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<会话
 
 字段闭集（**本仓认识的字段都在下面；其余键不再被静默丢弃**）：`command` 与 `url` 二选一（stdio / streamable HTTP）、
 `args`（仅 stdio）、`env`（仅 stdio，追加到子进程环境）、`headers`（仅 HTTP，每个请求发送）、
-`enabled`（默认 true；false 的 server 既不连接也不暴露工具）、
+`enabled`（默认 true；false 的 server 既不连接也不暴露工具——显式重连/`connect_many` 同样跳过它）、
 `lifecycle`（`eager` 默认，启动连接 / `lazy` **按需**——不自动连接，工具也不预先下发，见下）、
 `requestTimeoutMs`（**同时**作用于连接与工具调用；缺省回落 30s 连接 / 60s 调用）、
 `whenUse`（可选字符串，一句话说明「什么时候该连接这个 server」；**只影响展示**——下发给模型的提示与

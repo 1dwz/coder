@@ -41,6 +41,9 @@ summary: 溢出识别必须排除限流（误判会永久改掉活动上下文�
 
 次序：**溢出判定优先于一切**；排除限流后必须有独立 `RateLimit` 档接住（否则内嵌限流掉进
 `Upstream` GiveUp）；`THINKING_REJECTED` 进程级静态量要配测试锁（并行跑会随机红）。
+**400 分类的判据必须用未加 `"{status}: "` 前缀的脱敏正文**：`says_rate_limit` 的
+`starts_with("throttling error:")` / `"service unavailable:"` 在带前缀时失配，会让
+`Throttling Error: too many tokens` 被先判成溢出（触发压缩甚至落库硬裁剪）。
 
 ## 折叠网关：418 是瞬时、403 是拒绝
 

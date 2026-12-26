@@ -29,7 +29,9 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
 2. **`ask` / `defer` 按拒绝处理**。本仓没有权限询问通道，静默放行会让守卫型 hook 以为自己拦住了
    （假绿）；理由里点名降级原因，用户才看得出是什么没生效。
 3. **失败缺省不阻塞、`onFailure:"block"` 才拦**。脚本路径写错 → 命令根本没跑 → 若判成「放行」，
-   就是一条永远开门但看起来在守的门。文档要求守卫型 hook 显式打开它。
+   就是一条永远开门但看起来在守的门。文档要求守卫型 hook 显式打开它。**`Stop` 事件没有例外**：
+   守卫型 Stop hook 起不来/超时同样按拒绝处理（续跑仍受 `MAX_STOP_CONTINUATIONS` 封顶）。
+   插件 `enabledPlugins` 任一 settings 层读取/解析失败时，未提及的插件按**禁用**（fail-closed）并留痕。
 4. **`Stop` 续跑必须封顶 8 次**（`MAX_STOP_CONTINUATIONS`）。本仓**不设轮次上限**，一条条件永不满足的
    Stop hook 能让一次任务永不结束——这是钩子唯一能击穿「无轮次上限」的入口。
 5. **行范围换算两个方向必须成对**：`start_line`/`end_line`（1 起双端包含）↔ `offset`/`limit`（0 起 + 行数），
@@ -85,6 +87,9 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
 4. 插件的 `command` 一律写 `${CLAUDE_PLUGIN_ROOT}`（实测 8 条全是），且可能带
    `if` / `asyncRewake` / `rewakeMessage` / `rewakeSummary` / `holdsTools`——本仓不实现，
    但全部进 `unsupported` 点名（`if` 最要紧：忽略会让 hook 在不该跑的时候也跑）。
+   命令里的三个占位符在正常路径内联展开；目录值含 `$` / 反引号 / 引号 / 换行等 shell 元字符时
+   改用安全变量引用（POSIX `${NAME}` / PowerShell `${env:NAME}` / cmd `%NAME%`），防命令注入。
+   插件组件路径必须 `./` 开头且不得含 `..` 或绝对路径/盘符（`.//etc/x`、`./C:/x` 都拒绝）。
 
 **怎么确证插件 hook 真跑了**（装配读数只能证明「装上了」）：本仓侧只有 `trace`/`debug` 级日志，
 所以要看插件自己的痕。`security-guidance` 写 `~/.claude/security/log.txt`（每次一行

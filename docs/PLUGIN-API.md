@@ -132,7 +132,7 @@ coder **不调用**此端点；仅供插件自检 / 运维探活使用。coder �
 | `_coder.cwd` | 会话工作目录（原样，Windows 为反斜杠路径） |
 | `_coder.vars` | 配置 `vars` 的全部变量值 |
 
-为了兼容旧插件，coder 仍额外发送 `X-Coder-Session-Id` 与 `X-Coder-Cwd`；旧的 `X-Coder-Var-<key>` 变量头不再发送。新插件应从 body 读取变量。
+为了兼容旧插件，coder 仍额外发送 `X-Coder-Session-Id` 与 `X-Coder-Cwd`；旧的 `X-Coder-Var-<key>` 变量头不再发送。新插件应从 body 读取变量。**工作目录含非可见 ASCII 字符（如中文路径）时 `X-Coder-Cwd` 会被跳过并记 warn**（非法/乱码头值会阻断请求）；`_coder.cwd` 始终带原值。
 
 `GET /manifest` 不需要变量 body；manifest 返回的 `vars` 声明随状态 API 下发（旧树设置页用它展示变量名称、标签、是否敏感与是否必填；当前前端不展示）。
 
