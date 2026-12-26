@@ -1,5 +1,21 @@
 # 变更记录
 
+- **第三轮并发审查：工具层数据安全、取消回收与等待竞态（2026-12-26）**。
+
+  1. **编辑/写入不丢数据**：`edit_file` 缺 `newText`/`new_string` 报错而不是默认空串删原文；
+     `files[]` 同一路径（含 `./` 变体）拒绝重复；UTF-16/32 文件按解码文本识别并保留 CRLF；
+     写入符号链接时写最终目标、不替换链接本身；`fuzzy=aggressive` 改单遍增量偏移映射避免 O(n²)。
+  2. **工具正确性**：`search_code` 在 `case_sensitive=true` 时按原串去重（不再合并 `Error`/`error`）；
+     `start_line` 续读提示改为 `shown_lines+1`；`read_file` 整条同步 IO 进阻塞线程池；PowerShell
+     流解码器结束时保留非法字节后的合法尾部；`mdtable` 默认模式不再改掉代码段首尾空格；AHK stderr
+     尾部按字符边界截取不 panic。
+  3. **取消与后台任务**：同步 `run_command` 取消时回收整个进程树（Windows Job / Unix Drop 守卫），
+     超时杀树失败如实写入回执；Unix 组杀成功后不再补杀单 pid；`wait_task` 自行处理取消并先注销
+     waiter 再 settle，防止终态交付丢失。
+  4. **维护与平台**：MCP server 名含 `__` 拒绝加载（避免 `mcp__<server>__<tool>` 歧义）；
+     `maintain_storage` 把 `quick_check()==false` 记为失败项；空闲页占比按增量回收后页数计算；
+     常驻任务 panic 读数带位置；`skill_inject` 序列化失败补发 Error 事件。
+
 - **第二轮并发审查：补齐 SSE 实时补齐、安全边界与状态码分流（2026-12-26）**。
 
   1. **任务事件流**：迟到订阅（连接时 run 尚未在 manager 里）拿到订阅后立刻回 DB 补齐订阅前

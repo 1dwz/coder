@@ -74,7 +74,9 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 
 `RunManager::request_cancel` 只把 `watch` 标志置 true，**不** abort future。取消检查点必须齐备：
 ① 普通工具执行 `select! { biased; cancelled_changed() => …, r = 工具体 => r }`（取消即 drop future，
-`run_command` 有 `kill_on_drop(true)`）；② `wait_task` 的 `sleep` 换成 `select!`。
+`run_command` 有 `kill_on_drop` + Job/KillTreeOnDrop 守卫回收进程树）；② **`wait_task` 例外**：
+外层不抢取消，由 `wait_task` 自己监听 `ctx.cancelled()` 并 **先撤销 WaiterGuard 再 settle**
+（`finish` 才看得到 waiters=0 去注入；否则终态从工具结果与会话注入两个出口一起丢）。
 取消信号经 `RunSink::cancel_receiver()` → `ToolContext::with_cancel(rx)`；外部 MCP / 插件拿不到，
 只能靠 ① 被 drop。**语义边界**：取消的是本次 run 的等待，不是用户的后台任务。
 
