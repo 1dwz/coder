@@ -411,6 +411,10 @@
   .composer__row {
     gap: 4px;
   }
+  /* 运行中多了 插入 / 排队 / 停止：一行塞不下会把 chip 文字截成「压缩上」——换行保证可读。 */
+  .composer__row--running {
+    flex-wrap: wrap;
+  }
   .composer__chip {
     max-width: 140px;
     padding: 4px 9px;

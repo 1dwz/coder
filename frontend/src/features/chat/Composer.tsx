@@ -313,7 +313,7 @@ export function Composer({
           }}
         />
 
-        <div className="composer__row">
+        <div className={`composer__row${running ? ' composer__row--running' : ''}`}>
           <input
             ref={fileInput}
             type="file"

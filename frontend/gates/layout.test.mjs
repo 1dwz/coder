@@ -180,6 +180,11 @@ t('⑩ 主栏 / 对话区 / 视口显式声明 minmax(0,1fr) 列（窄屏不横�
   }
   const narrow = media(900)
   assert.match(narrow, /\.composer__row\s*\{/, '窄屏必须收紧工具栏间距')
+  assert.match(
+    narrow,
+    /\.composer__row--running\s*\{[^}]*flex-wrap:\s*wrap/,
+    '窄屏运行中工具栏必须允许换行（插入/排队/停止与 chip 同挤一行会截字）',
+  )
   assert.match(narrow, /\.composer__chip\s*\{[^}]*max-width:/, '窄屏必须收紧 chip（否则工具栏把整行撑宽）')
 })
 
