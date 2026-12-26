@@ -81,23 +81,68 @@ function stripTemplates(src) {
   return out.join('')
 }
 
-/** 前端调用点（文件 + 路径形状）。 */
-function frontendPaths() {
-  const out = []
-  for (const f of walk(SRC)) {
-    const text = stripTemplates(readFileSync(f, 'utf8'))
+/** 去掉注释（块注释与行注释），避免注释里提到的 `api.xxx` 或 `/api/...` 被当成调用点。 */
+function stripComments(src) {
+  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1')
+}
+
+/**
+ * 前端调用点：方法从 `api/client.ts` 的包装体解析（`get/post/put/del/req('PATCH')`），
+ * 只有被 UI/state 代码真正调用过的包装才算「调用点」（未被引用的死包装不算覆盖后端路由）。
+ */
+function frontendCalls() {
+  const clientFile = walk(SRC).find((f) => /api[\\/]client\.ts$/.test(f))
+  if (!clientFile) throw new Error('找不到 frontend/src/api/client.ts')
+  const client = stripComments(readFileSync(clientFile, 'utf8'))
+  const apiAt = client.indexOf('export const api = {')
+  if (apiAt < 0) throw new Error('client.ts 里找不到 export const api = {')
+  const body = client.slice(apiAt)
+  const entries = [...body.matchAll(/^ {2}([A-Za-z_][A-Za-z0-9_]*):/gm)]
+  const wrappers = []
+  for (let i = 0; i < entries.length; i++) {
+    const name = entries[i][1]
+    const start = entries[i].index
+    const end = i + 1 < entries.length ? entries[i + 1].index : body.length
+    const block = body.slice(start, end)
+    const direct = block.match(/\b(get|post|put|del)(?:<[^>]*>)?\s*\(/)
+    let method = null
+    if (direct) method = direct[1] === 'del' ? 'DELETE' : direct[1].toUpperCase()
+    else {
+      const req = block.match(/\breq(?:<[^>]*>)?\s*\(\s*['"](GET|POST|PUT|PATCH|DELETE)['"]/i)
+      if (req) method = req[1].toUpperCase()
+    }
+    const pathM = stripTemplates(block).match(/['"`](\/api\/[^'"`\s]*)['"`]/)
+    if (!method || !pathM) {
+      throw new Error(`无法从 client.ts 的 api.${name} 解析方法/路径（门禁判据失联）`)
+    }
+    const path = pathM[1].split('?')[0]
+    wrappers.push({ name, method, path })
+  }
+
+  // 真正被引用的包装名：UI / state 里出现 `api.<name>(`。
+  const others = walk(SRC)
+    .filter((f) => f !== clientFile)
+    .map((f) => stripComments(readFileSync(f, 'utf8')))
+    .join('\n')
+  const used = new Set([...others.matchAll(/\bapi\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((m) => m[1]))
+
+  const active = wrappers
+    .filter((w) => used.has(w.name))
+    .map((w) => ({ ...w, file: 'src/api/client.ts' }))
+
+  // 直接使用 `/api/...` 字面量的调用点（目前只有 SSE 的 EventSource GET）。
+  for (const f of walk(SRC).filter((x) => x !== clientFile)) {
+    const text = stripTemplates(stripComments(readFileSync(f, 'utf8')))
     for (const m of text.matchAll(/['"`](\/api\/[^'"`\s]*)['"`]/g)) {
       const path = m[1].split('?')[0]
-      out.push({ file: relative(join(ROOT, 'frontend'), f).replace(/\\/g, '/'), path })
+      active.push({
+        method: 'GET',
+        path,
+        file: relative(join(ROOT, 'frontend'), f).replace(/\\/g, '/'),
+      })
     }
   }
-  const seen = new Set()
-  return out.filter((c) => {
-    const k = `${c.file} ${c.path}`
-    if (seen.has(k)) return false
-    seen.add(k)
-    return true
-  })
+  return { wrappers, active, used }
 }
 
 /** 前端段序列能否匹配后端段序列（前端 `:p` 可通配任意一段）。 */
@@ -134,39 +179,59 @@ const EXEMPT = new Map([
   ['POST /api/workspaces/rename', '工作区别名写入：同上'],
   ['POST /api/plugins/reload', '插件整体重载：设置页按 server 逐个重连，批量重载未接'],
   ['DELETE /api/plugins/servers/:name', '插件卸载：属配置动作，避免误删'],
+  ['POST /api/plugins/servers', '插件新增/编辑：界面只做启用/重连/停止，配置编辑留在 plugins.json'],
+  ['POST /api/sessions/:id/title', '重新生成标题：当前界面只支持手动改名，重新生成未接入口'],
+  ['GET /api/pins', '工作区置顶读取：当前侧栏不提供置顶入口'],
+  ['POST /api/pins/toggle', '工作区置顶写入：同上'],
+  ['GET /api/sessions/:id/compact', '手动压缩预览：当前输入框只有压缩按钮，不展示预览读数'],
+  ['GET /api/sessions/:id/active-run', '活跃 run 查询：前端用会话列表 active_run + SSE 事件流判断'],
+  ['DELETE /api/sessions/:id/goal', '清除目标：当前前端没有按钮，用户经 /goal clear 命令清除'],
+  ['GET /api/runs/:id/status', 'run 状态查询：前端靠 SSE 终态与 /api/sessions 列表，不单独轮询'],
+  ['PATCH /api/sessions/:id/queue/:qid', '排队条目编辑：界面只支持撤销，行内编辑随 2026-12 重写删除'],
+  ['GET /api/skills', '技能清单：模型侧按需加载，当前界面不列技能（routes EXEMPT 同口径）'],
+  ['GET /api/file', '文件预览：当前界面不提供预览弹窗（交付路径只展示不打开）'],
 ])
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
 const routes = backendRoutes()
-const calls = frontendPaths()
+const { wrappers, active: calls, used } = frontendCalls()
 
 t('自检：两侧都解析到足量条目', () => {
   assert.ok(routes.length >= 40, `后端只解析到 ${routes.length} 条路由（table.rs 读错？）`)
-  assert.ok(calls.length >= 20, `前端只解析到 ${calls.length} 个 /api 路径（扫描面太小）`)
+  assert.ok(wrappers.length >= 30, `前端只解析到 ${wrappers.length} 个 api 包装（client.ts 解析失联？）`)
+  assert.ok(calls.length >= 20, `前端只解析到 ${calls.length} 个真实调用点（扫描面太小）`)
+  assert.ok(used.size >= 20, `只识别到 ${used.size} 个被引用的 api 方法（调用点解析失联？）`)
 })
 
-t('① 前端每个 /api 路径都能匹配到后端路由', () => {
+t('① 前端定义的每个 `/api` 路径都能匹配到同方法后端路由', () => {
   const bad = []
-  for (const c of calls) {
-    if (!routes.some((r) => matches(c.path, r.path))) bad.push(`${c.file}: ${c.path}`)
+  for (const c of wrappers) {
+    if (!routes.some((r) => r.method === c.method && matches(c.path, r.path))) {
+      bad.push(`api.${c.name}: ${c.method} ${c.path}`)
+    }
   }
-  assert.deepEqual([...new Set(bad)], [], `前端调用了后端不存在的路径：\n  ${bad.join('\n  ')}`)
+  for (const c of calls) {
+    if (!routes.some((r) => r.method === c.method && matches(c.path, r.path))) {
+      bad.push(`${c.file}: ${c.method} ${c.path}`)
+    }
+  }
+  assert.deepEqual([...new Set(bad)], [], `前端调用了后端不存在的路径/方法：\n  ${bad.join('\n  ')}`)
 })
 
-t('② 后端每条路由都有前端调用点，或写进白名单', () => {
+t('② 后端每条路由都有真实前端调用点（同方法），或写进白名单', () => {
   const missing = []
   for (const r of routes) {
     if (r.path === '/' || r.path === '/*path') continue
-    if (calls.some((c) => matches(c.path, r.path))) continue
+    if (calls.some((c) => c.method === r.method && matches(c.path, r.path))) continue
     if (EXEMPT.has(`${r.method} ${r.path}`)) continue
     missing.push(`${r.method} ${r.path}`)
   }
   assert.deepEqual(
     missing,
     [],
-    `这些后端端点没有任何前端调用点（要么接上，要么写进 EXEMPT 并说明理由）：\n  ${missing.join('\n  ')}`,
+    `这些后端端点没有任何真实前端调用点（要么接上，要么写进 EXEMPT 并说明理由）：\n  ${missing.join('\n  ')}`,
   )
 })
 
@@ -176,6 +241,14 @@ t('③ 白名单不得指向已经不存在的路由（过期条目会让判据�
     return !routes.some((r) => r.method === method && r.path === path)
   })
   assert.deepEqual(stale, [], `白名单里有已删除的路由：\n  ${stale.join('\n  ')}`)
+})
+
+t('④ 白名单不得遮蔽已有真实调用点的路由（过期豁免）', () => {
+  const stale = [...EXEMPT.keys()].filter((k) => {
+    const [method, path] = k.split(' ')
+    return calls.some((c) => c.method === method && matches(c.path, path))
+  })
+  assert.deepEqual(stale, [], `这些路由已有真实调用点，应从 EXEMPT 移除：\n  ${stale.join('\n  ')}`)
 })
 
 let failed = 0
@@ -193,5 +266,5 @@ if (failed > 0) {
   process.exit(1)
 }
 console.log(
-  `routes: 全部 ${cases.length} 个用例通过（后端 ${routes.length} 条，前端 ${calls.length} 个调用点，白名单 ${EXEMPT.size} 条）`,
+  `routes: 全部 ${cases.length} 个用例通过（后端 ${routes.length} 条，真实调用点 ${calls.length} 个，白名单 ${EXEMPT.size} 条）`,
 )

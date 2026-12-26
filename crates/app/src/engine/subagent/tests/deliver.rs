@@ -4,6 +4,44 @@
 
 use super::*;
 
+/// 回注前必须**先读结论再认领交付**（读库失败才不会留下已认领的空结论）。
+///
+/// 行为级故障注入（只让读失败而写入仍可用）在 SQLite 单连接测试里构造代价过高，
+/// 这里按本仓既有源序判据钉住顺序；反向对照：把认领行移到 summary 读取之前 → 本用例红。
+#[test]
+fn 回注先读结论再认领交付() {
+    let src = include_str!("../../subagent.rs");
+    let read_at = src
+        .find("subagent_summary(&child.id)")
+        .expect("找不到读取队友结论正文的调用（改名后判据失联）");
+    let claim_at = src
+        .find("claim_subagent_delivery(run_id, \"inject\")")
+        .expect("找不到回注认领调用（改名后判据失联）");
+    assert!(
+        read_at < claim_at,
+        "必须先把 summary/conclusion 读出来再认领：读失败时认领会占位导致结论永久丢失"
+    );
+}
+
+/// 申请队友未启动（无 run）时必须收回空子会话，不占满名册。
+///
+/// 反向对照：删掉 `drop_fresh_teammate` 的 `delete_session` → 会话仍在，本用例红。
+#[test]
+fn 未启动的队友会话必须收回() {
+    let (state, parent, dir) = with_parent("sub-drop-fresh");
+    let idle = super::super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let child = idle["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    assert!(state.db.get_session(child).unwrap().is_some());
+    super::super::drop_fresh_teammate(&state, child);
+    assert!(
+        state.db.get_session(child).unwrap().is_none(),
+        "未启动的队友会话必须被收回"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn 交付认领只有一次能成功() {
     let (state, parent, dir) = with_parent("sub-claim");

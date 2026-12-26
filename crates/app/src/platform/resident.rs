@@ -276,8 +276,7 @@ impl ResidentHandle {
         registry.complete_round(self.name, 0);
     }
 
-    /// 记录一次 panic（同上）。
-    #[cfg(test)]
+    /// 记录一次 panic（供 [`drive`] 之外需要转交 panic 的场景与测试使用）。
     pub fn record_panic(&self, registry: &ResidentRegistry, payload: &str) {
         registry.record_panic(self.name, payload);
     }
@@ -311,6 +310,9 @@ where
 {
     let mut ticker = tokio::time::interval(Duration::from_secs(handle.interval_secs.max(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // 同一失败原因只打首次 warn（每 2 秒一条永久告警会把其它有效日志淹没）；
+    // 读数仍每轮记（`failed_rounds` 累加），成功一轮后重置以便下次复发再次告警。
+    let mut last_logged_failure: Option<String> = None;
     loop {
         ticker.tick().await;
         let round_started = std::time::Instant::now();
@@ -319,15 +321,23 @@ where
         // （与 `agent::spawn_run` 的用法同一判断）。
         match std::panic::AssertUnwindSafe(body()).catch_unwind().await {
             Ok(Ok(())) => {
-                registry.complete_round(handle.name, round_started.elapsed().as_millis() as u64)
+                last_logged_failure = None;
+                registry.complete_round(handle.name, round_started.elapsed().as_millis() as u64);
             }
             Ok(Err(reason)) => {
                 // 循环体自己已记了具体日志（它知道是哪一步失败）；这里只负责把
                 // 「这一轮没成」变成一个对外可查的记账，而不是沉在一行 warn 里。
-                tracing::warn!(task = handle.name, "常驻任务本轮未完成: {reason}");
+                // 同原因连续失败在日志侧节流（首条 warn，后续 debug），记账仍逐轮累加。
+                if last_logged_failure.as_deref() != Some(reason.as_str()) {
+                    tracing::warn!(task = handle.name, "常驻任务本轮未完成: {reason}");
+                    last_logged_failure = Some(reason.clone());
+                } else {
+                    tracing::debug!(task = handle.name, "常驻任务仍以同一原因失败（日志节流中）");
+                }
                 registry.record_failure(handle.name, &reason);
             }
             Err(panic) => {
+                last_logged_failure = None;
                 let msg = crate::engine::agent::panic_message(&panic);
                 let location = crate::engine::agent::take_panic_location();
                 let reason = match &location {

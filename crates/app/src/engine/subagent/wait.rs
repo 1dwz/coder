@@ -128,7 +128,10 @@ fn deliver(
         tracing::warn!(child = %child.id, "读取队友结论失败: {e:#}");
         None
     });
-    let conclusion = child_conclusion(state, &child.id);
+    let conclusion = child_conclusion(state, &child.id).unwrap_or_else(|e| {
+        tracing::warn!(child = %child.id, "读取队友结论卡失败，回退正文: {e:#}");
+        None
+    });
     let has_result = conclusion
         .as_deref()
         .map(str::trim)

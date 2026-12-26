@@ -9,20 +9,38 @@ use super::*;
 /// 统一执行入口：加载 run → 注册活跃 entry → 幂等插入 user 消息 → 执行 → 终态落库。
 pub(super) async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
     // 「查不到」与「读不出来」必须分开报：两者都跳过本次执行，但排查方向完全相反——
-    // 前者是任务真的不存在（调用方给错了 id / 已被删），后者是 DB 故障（任务仍停在
-    // pending，下一次恢复调度会接上）。抹成同一条 warn 会把后者指向前者。
-    let run = match state.db.get_run(&run_id) {
-        Ok(Some(run)) => run,
-        Ok(None) => {
-            tracing::warn!(run = %run_id, "任务不存在，跳过执行");
-            return None;
-        }
-        Err(e) => {
-            tracing::error!(
-                run = %run_id,
-                "读取任务失败，本次跳过执行（任务仍停在 pending，恢复调度会接上）: {e:#}"
-            );
-            return None;
+    // 前者是任务真的不存在（调用方给错了 id / 已被删），后者是 DB 故障。
+    //
+    // DB 瞬时故障做**有界短退避重试**（恢复调度只在启动跑一次，没有第二次机会）；
+    // 仍失败才放弃，且日志如实说「需重启后恢复」，不再声称恢复调度会自动接上。
+    let run = {
+        let mut attempt = 0usize;
+        loop {
+            match state.db.get_run(&run_id) {
+                Ok(Some(run)) => break run,
+                Ok(None) => {
+                    tracing::warn!(run = %run_id, "任务不存在，跳过执行");
+                    return None;
+                }
+                Err(e) => {
+                    if attempt >= 3 {
+                        tracing::error!(
+                            run = %run_id,
+                            "读取任务失败，重试 3 次仍不可用（任务停在 pending，需重启后恢复调度）: {e:#}"
+                        );
+                        return None;
+                    }
+                    let delay_ms = [200u64, 500, 1000][attempt];
+                    attempt += 1;
+                    tracing::warn!(
+                        run = %run_id,
+                        attempt,
+                        delay_ms,
+                        "读取任务失败，短暂退避后重试: {e:#}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
         }
     };
     // 停止按钮可能先于后台 spawn 生效；已取消的 pending run 不得再启动。

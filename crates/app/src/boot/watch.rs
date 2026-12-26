@@ -54,6 +54,7 @@ const LAN_WATCH_INTERVAL_SECS: u64 = 2;
 /// 情况，又能让停摆在 5 分钟内自愈。
 const RELOAD_DEADLINE_SECS: u64 = 300;
 
+#[cfg(test)]
 fn detach_round<F>(busy: std::sync::Arc<AtomicBool>, job: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -62,12 +63,20 @@ where
         busy,
         job,
         std::time::Duration::from_secs(RELOAD_DEADLINE_SECS),
+        None,
     );
 }
 
-/// [`detach_round`] 的实现（上界可变，供测试用毫秒级阀值）。
-fn detach_round_with<F>(busy: std::sync::Arc<AtomicBool>, job: F, max: std::time::Duration)
-where
+/// [`detach_round`] 的实现（上界可变，供测试用毫秒级阀值；可带常驻登记句柄记录 panic）。
+fn detach_round_with<F>(
+    busy: std::sync::Arc<AtomicBool>,
+    job: F,
+    max: std::time::Duration,
+    track: Option<(
+        Arc<crate::platform::resident::ResidentRegistry>,
+        crate::platform::resident::ResidentHandle,
+    )>,
+) where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     tokio::spawn(async move {
@@ -80,7 +89,17 @@ where
         match tokio::time::timeout(max, &mut inner).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) if e.is_panic() => {
-                tracing::error!("配置热重载任务 panic（本轮放弃，下一轮重试）: {e}");
+                let payload = e.into_panic();
+                let msg = crate::engine::agent::panic_message(&payload);
+                let loc = crate::engine::agent::take_panic_location();
+                let reason = match &loc {
+                    Some(l) => format!("{msg}（位置 {l}）"),
+                    None => msg,
+                };
+                tracing::error!("配置热重载任务 panic（本轮放弃，下一轮重试）: {reason}");
+                if let Some((registry, handle)) = track.as_ref() {
+                    handle.record_panic(registry, &reason);
+                }
             }
             Ok(Err(e)) => tracing::error!("配置热重载任务异常结束: {e}"),
             Err(_) => {
@@ -94,6 +113,23 @@ where
             }
         }
     });
+}
+
+/// 生产路径的重载派发：附带常驻任务登记，后台任务 panic 时计入 `/api/health` 的 `panics`。
+fn detach_round_tracked<F>(
+    busy: std::sync::Arc<AtomicBool>,
+    job: F,
+    registry: Arc<crate::platform::resident::ResidentRegistry>,
+    handle: crate::platform::resident::ResidentHandle,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    detach_round_with(
+        busy,
+        job,
+        std::time::Duration::from_secs(RELOAD_DEADLINE_SECS),
+        Some((registry, handle)),
+    );
 }
 
 /// 自动清 [`detach_round`] 的重入标志（含 unwind）。
@@ -112,14 +148,14 @@ impl Drop for BusyGuard {
 /// 循环体——少一步就少一种「忘了注册 → `/api/health` 里看不到它停摆」的沉默故障。
 fn spawn_resident<F, Fut>(state: &SharedState, name: &'static str, interval_secs: u64, mut body: F)
 where
-    F: FnMut(SharedState) -> Fut + Send + 'static,
+    F: FnMut(SharedState, crate::platform::resident::ResidentHandle) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
 {
     let handle = state.residents.register(name, interval_secs);
     let registry = state.residents.clone();
     let initial = state.clone();
     tokio::spawn(async move {
-        resident::drive(registry, handle, move || body(initial.clone())).await;
+        resident::drive(registry, handle, move || body(initial.clone(), handle)).await;
     });
 }
 
@@ -174,7 +210,7 @@ pub(crate) fn spawn_lan_supervisor(state: SharedState, port: u16, initial: bool)
         &state,
         RESIDENT_LAN_SUPERVISOR,
         LAN_WATCH_INTERVAL_SECS,
-        move |state| {
+        move |state, _handle| {
             let listener = listener.clone();
             let current = current.clone();
             async move {
@@ -208,14 +244,8 @@ pub(crate) fn spawn_lan_supervisor(state: SharedState, port: u16, initial: bool)
                     }
                     Err(e) => {
                         // 保持旧监听器可用，下一轮重试；不得让一次失败把服务变成不可达。
-                        // 同时把它当成「本轮没干成」上报：这是用户能看见的异常
-                        //（开关拨了却没反应），而不只是一个日志行——但**不**算停摆，
-                        // 重启修不好一个被占用的端口（见 `resident::drive` 的三种结局）。
-                        tracing::warn!(
-                            addr = %addr,
-                            err = %e,
-                            "切换监听地址失败（端口可能被占用），保持当前监听不变，稍后重试"
-                        );
+                        // 失败原因经 `Err` 交 `resident::drive` 记账；drive 对同一失败原因只打
+                        // 首条 warn（每 2 秒重复一条会把其它有效告警淹没），这里不再额外打日志。
                         return Err(format!("切换监听地址失败（{addr}）: {e}"));
                     }
                 }
@@ -263,30 +293,36 @@ pub(crate) fn spawn_mcp_watch(state: SharedState) {
         &state,
         RESIDENT_MCP_WATCH,
         MCP_WATCH_INTERVAL_SECS,
-        move |state| {
+        move |state, handle| {
             let busy = busy.clone();
+            let registry = state.residents.clone();
             async move {
                 // 上一轮的重载还在飞（正在连某个慢 server）：本轮跳过，5s 后再来。
                 if busy.swap(true, Ordering::SeqCst) {
                     return Ok(());
                 }
-                detach_round(busy, async move {
-                    // 每轮重算活跃根：它由「有活跃任务的会话 cwd ∪ 置顶工作区」决定，
-                    // 不是增量追加的集合（追加就会随历史增长）。
-                    let active = mcp::active_roots(&state.db);
-                    match state.mcp.reload_if_changed(&active).await {
-                        Some(outcome) if outcome.has_changes() => {
-                            tracing::info!(
-                                added = outcome.added.len(),
-                                changed = outcome.changed.len(),
-                                removed = outcome.removed.len(),
-                                "MCP 配置文件变化，已热重载"
-                            );
+                detach_round_tracked(
+                    busy,
+                    async move {
+                        // 每轮重算活跃根：它由「有活跃任务的会话 cwd ∪ 置顶工作区」决定，
+                        // 不是增量追加的集合（追加就会随历史增长）。
+                        let active = mcp::active_roots(&state.db);
+                        match state.mcp.reload_if_changed(&active).await {
+                            Some(outcome) if outcome.has_changes() => {
+                                tracing::info!(
+                                    added = outcome.added.len(),
+                                    changed = outcome.changed.len(),
+                                    removed = outcome.removed.len(),
+                                    "MCP 配置文件变化，已热重载"
+                                );
+                            }
+                            Some(_) => tracing::debug!("MCP 配置文件指纹变化但条目无差异"),
+                            None => {}
                         }
-                        Some(_) => tracing::debug!("MCP 配置文件指纹变化但条目无差异"),
-                        None => {}
-                    }
-                });
+                    },
+                    registry,
+                    handle,
+                );
                 // 单个 server 的连接失败属于「外部能力缺一块」，由 `mcp` 分区自己报；
                 // 本轮的职责（起一次对账）已经完成，所以总是 `Ok`。
                 Ok(())
@@ -312,26 +348,32 @@ pub(crate) fn spawn_plugin_watch(state: SharedState) {
         &state,
         RESIDENT_PLUGIN_WATCH,
         PLUGIN_WATCH_INTERVAL_SECS,
-        move |state| {
+        move |state, handle| {
             let busy = busy.clone();
+            let registry = state.residents.clone();
             async move {
                 if busy.swap(true, Ordering::SeqCst) {
                     return Ok(());
                 }
-                detach_round(busy, async move {
-                    if let Some(outcome) = state.plugins.reload_if_changed().await {
-                        if outcome.has_changes() {
-                            tracing::info!(
-                                added = outcome.added.len(),
-                                changed = outcome.changed.len(),
-                                removed = outcome.removed.len(),
-                                "插件配置文件变化，已热重载"
-                            );
-                        } else {
-                            tracing::debug!("插件配置文件指纹变化但条目无差异");
+                detach_round_tracked(
+                    busy,
+                    async move {
+                        if let Some(outcome) = state.plugins.reload_if_changed().await {
+                            if outcome.has_changes() {
+                                tracing::info!(
+                                    added = outcome.added.len(),
+                                    changed = outcome.changed.len(),
+                                    removed = outcome.removed.len(),
+                                    "插件配置文件变化，已热重载"
+                                );
+                            } else {
+                                tracing::debug!("插件配置文件指纹变化但条目无差异");
+                            }
                         }
-                    }
-                });
+                    },
+                    registry,
+                    handle,
+                );
                 // 同 `spawn_mcp_watch`：本轮的对账已交出去，单个插件连不上由 `plugins` 分区报。
                 Ok(())
             }
@@ -372,6 +414,46 @@ mod tests {
         );
     }
 
+    /// 在飞热重载任务 panic 必须计入常驻读数的 `panics` / `last_panic`（含原因）。
+    ///
+    /// 反向对照：把 `detach_round_tracked` 传 `None` → `panics` 为 0，本用例红。
+    #[tokio::test]
+    async fn detach_round_tracked_记录panic到常驻读数() {
+        let (state, dir) = crate::test_support::state("detach-tracked-panic");
+        let handle = state.residents.register("probe_reload", 60);
+        let busy = std::sync::Arc::new(AtomicBool::new(true));
+        detach_round_tracked(
+            busy.clone(),
+            async move {
+                panic!("热重载故意 panic");
+            },
+            state.residents.clone(),
+            handle,
+        );
+        for _ in 0..100 {
+            if !busy.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!busy.load(Ordering::SeqCst), "panic 后标志必须清");
+        let (list, _) = state.residents.snapshot();
+        let row = list
+            .iter()
+            .find(|r| r.name == "probe_reload")
+            .expect("应登记常驻读数");
+        assert_eq!(row.panics, 1, "热重载 panic 必须计入 panics");
+        assert!(
+            row.last_panic
+                .as_deref()
+                .unwrap_or("")
+                .contains("热重载故意 panic"),
+            "last_panic 必须留下原因: {:?}",
+            row.last_panic
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 任务 panic 时标志也必须清：`BusyGuard` 走的是 `Drop`，unwind 同样经过它。
     ///
     /// 反向对照：把 `Drop for BusyGuard` 改成只在正常结束时清 → 本用例红。
@@ -409,6 +491,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             },
             std::time::Duration::from_millis(80),
+            None,
         );
         for _ in 0..100 {
             if !busy.load(Ordering::SeqCst) {

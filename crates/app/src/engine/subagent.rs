@@ -166,6 +166,27 @@ pub fn can_dispatch(db: &crate::platform::db::Db, session_id: &str) -> bool {
 
 // ---------------------------------------------------------------- 派发
 
+/// 收回「申请队友时刚建出、但尚未启动任何 run」的空子会话及其绑定。
+///
+/// 不收回的后果：它会计入 `MAX_TEAMMATES` 名册、占满后无法再申请，且模型拿不到
+/// 该会话 id 无法自行 `dismiss_teammate` 清理。
+fn drop_fresh_teammate(state: &SharedState, child_id: &str) {
+    match state.db.delete_session(child_id) {
+        Ok(()) => {
+            if let Err(e) = crate::config::session_roles::remove(&state.db, child_id) {
+                tracing::warn!(child = %child_id, "收回未启动队友会话后清理角色绑定失败: {e:#}");
+            }
+            if let Err(e) = crate::config::session_models::remove(&state.db, child_id) {
+                tracing::warn!(child = %child_id, "收回未启动队友会话后清理模型绑定失败: {e:#}");
+            }
+            tracing::info!(child = %child_id, "队友申请未启动，已收回刚建出的空会话");
+        }
+        Err(e) => {
+            tracing::warn!(child = %child_id, "收回未启动队友会话失败（侧栏可能多一条空会话）: {e:#}")
+        }
+    }
+}
+
 /// 申请一个常驻队友。返回给模型的工具结果。
 ///
 /// `depth` 是本会话的层级（0 = 主会话）：由 [`crate::tools::ToolContext::subagent_depth`]
@@ -276,10 +297,10 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
     };
     if let Err(e) = crate::config::session_roles::set(&state.db, &child.id, bind) {
         tracing::error!(child = %child.id, role = %role, "队友角色绑定失败: {e:#}");
+        drop_fresh_teammate(state, &child.id);
         return json!({
             "ok": false,
-            "error": format!("队友角色绑定失败（已建会话 {}，未启动）: {e}", child.id),
-            "teammate": teammate_json(&child, &role, None, None),
+            "error": format!("队友角色绑定失败（刚建的会话已收回，未启动）: {e}"),
         });
     }
     tracing::info!(parent = %parent_session, child = %child.id, role = %role, "已申请队友");
@@ -306,7 +327,15 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
             "teammate": request_teammate_json(&child, &role, Some(&run.status), Some(&run.id)),
             "run_id": run.id,
         }),
-        Err(err) => err,
+        Err(err) => {
+            // 已有 run 落库（`run_id` 在场，例如 spawn 回调缺失）时保留会话：那条
+            // pending run 会被重启恢复捡起；其余失败（并发满/建 run 失败）没有任务在跑，
+            // 收回刚建的空会话，避免占满队友名册。
+            if err.get("run_id").is_none() {
+                drop_fresh_teammate(state, &child.id);
+            }
+            err
+        }
     }
 }
 
@@ -477,6 +506,29 @@ pub fn on_child_finished(
             return false;
         }
     }
+    // **先读结论再认领**：读库失败若发生在认领之后，结论会带着空文案投递且认领不撤销，
+    // 维护轮自愈按「已有认领」排除该 run —— 真实结论永久丢失。读失败直接不认领返回，
+    // 交维护轮重试。
+    let summary = match state.db.subagent_summary(&child.id) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                child = %child.id,
+                "回注前读取队友结论正文失败（不认领，交维护轮重试）: {e:#}"
+            );
+            return false;
+        }
+    };
+    let conclusion = match child_conclusion(state, &child.id) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                child = %child.id,
+                "回注前读取队友结论卡失败（不认领，交维护轮重试）: {e:#}"
+            );
+            return false;
+        }
+    };
     match state.db.claim_subagent_delivery(run_id, "inject") {
         Ok(true) => {}
         Ok(false) => return false, // 已由 `wait_teammate` 交付
@@ -485,11 +537,6 @@ pub fn on_child_finished(
             return false;
         }
     }
-    let summary = state.db.subagent_summary(&child.id).unwrap_or_else(|e| {
-        tracing::warn!(child = %child.id, "读取队友结论失败: {e:#}");
-        None
-    });
-    let conclusion = child_conclusion(state, &child.id);
     let text = render_result_text(
         &child,
         run_id,
@@ -671,7 +718,10 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         tracing::warn!(child = %child.id, "删除队友前读取结论失败: {e:#}");
         None
     });
-    let last_conclusion = child_conclusion(state, &child.id);
+    let last_conclusion = child_conclusion(state, &child.id).unwrap_or_else(|e| {
+        tracing::warn!(child = %child.id, "删除队友前读取结论卡失败，回退正文: {e:#}");
+        None
+    });
     let has_result = last_conclusion
         .as_deref()
         .map(str::trim)

@@ -27,6 +27,13 @@ pub fn list(state: &SharedState, parent_session: &str) -> anyhow::Result<Value> 
             Some("done") | Some("error") | Some("cancelled") | Some("interrupted") => {
                 // 结论卡优先（队友常只调 `finish_task` 交付、不写正文），没有才退回正文。
                 child_conclusion(state, &s.id)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(
+                            child = %s.id,
+                            "名册读取队友结论卡失败，回退正文: {e:#}"
+                        );
+                        None
+                    })
                     .or_else(|| {
                         // 读失败不当成「没结论」（`.coder/memory/代码质量基线.md`）：
                         // 这里只影响展示，所以降级为 `None` 并留一条 warn。
@@ -178,19 +185,19 @@ pub(super) fn render_result_text(
 
 /// 取队友的结论卡并渲染成纯文本。
 ///
-/// 读失败或没有卡片都返回 `None`（调用方退回 assistant 正文）：交付文案里出现
-/// 「读库失败」这种宿主噪音，对父代理没有任何可操作性。
-pub(super) fn child_conclusion(state: &SharedState, child_session: &str) -> Option<String> {
+/// 读失败或没有卡片都返回 `Ok(None)`（调用方退回 assistant 正文）；**读库失败返回 `Err`**，
+/// 让回注入口（`on_child_finished`）据此拒绝认领、交维护轮重试。
+pub(super) fn child_conclusion(
+    state: &SharedState,
+    child_session: &str,
+) -> anyhow::Result<Option<String>> {
     match state
         .db
         .last_tool_result(child_session, crate::engine::finish::TOOL_NAME)
     {
-        Ok(Some(raw)) => render_finish_blocks(&raw),
-        Ok(None) => None,
-        Err(e) => {
-            tracing::warn!(child = %child_session, "读取队友结论卡失败: {e:#}");
-            None
-        }
+        Ok(Some(raw)) => Ok(render_finish_blocks(&raw)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

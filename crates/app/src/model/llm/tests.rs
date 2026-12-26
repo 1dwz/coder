@@ -1182,6 +1182,28 @@ fn 折叠的上游状态码解析() {
     );
 }
 
+/// 流式回退到非 SSE 兼容路径时，内嵌错误必须保留原分类，不能被统一降级成 Incomplete 断流。
+///
+/// 反向对照：把 `fallback_events_from_non_sse` 改回返回 `Option` 并丢弃 `Err(e)` →
+/// 本用例拿到 Ok(None)/Err(Incomplete)，第一条断言红。
+#[test]
+fn 非sse兼容路径保留内嵌错误分类() {
+    let overflow = br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens"}}"#;
+    let err = fallback_events_from_non_sse(overflow).expect_err("内嵌溢出必须报 Err 而不是 None");
+    assert!(
+        matches!(err, LlmError::Overflow(_)),
+        "溢出必须保留为 Overflow（触发压缩）: {err:?}"
+    );
+
+    let page =
+        b"<html><head><title>502 Bad Gateway</title></head><body>502 Bad Gateway</body></html>";
+    let err = fallback_events_from_non_sse(page).expect_err("网关错误页必须报 Err");
+    assert!(
+        matches!(err, LlmError::Server { .. }),
+        "网关错误页按瞬时 Server 重试: {err:?}"
+    );
+}
+
 #[test]
 fn 溢出识别() {
     assert!(is_context_overflow("maximum context length"));

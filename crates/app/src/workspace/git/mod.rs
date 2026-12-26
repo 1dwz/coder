@@ -259,8 +259,36 @@ enum GitOut {
     /// `(退出码, stdout, stderr)`
     Done(i32, String, String),
     Timeout,
+    /// stdout/stderr 超过 [`GIT_MAX_OUTPUT_BYTES`]：在读满上限时立即杀子进程，不做无界缓冲。
+    TooLarge,
     /// 起不来（PATH 里没有 git、权限不足…）
     Spawn(String),
+}
+
+/// 有界收集一个管道：最多读 `limit` 字节，超出置 `over=true` 并停止读取。
+async fn read_limited<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut over = false;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = limit.saturating_sub(out.len());
+                if n > room {
+                    out.extend_from_slice(&chunk[..room]);
+                    over = true;
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+        }
+    }
+    (out, over)
 }
 
 /// 跑一次 git（**不经 shell**，参数是固定数组，因此不存在注入面）。
@@ -280,15 +308,56 @@ async fn run_git(cwd: &str, args: &[&str]) -> GitOut {
     #[cfg(windows)]
     cmd.creation_flags(crate::tools::exec::CREATE_NO_WINDOW);
 
-    let fut = cmd.output();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return GitOut::Spawn(e.to_string()),
+    };
+    let (Some(out_pipe), Some(err_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill().await;
+        return GitOut::Spawn("git 子进程管道未建立".to_string());
+    };
+    // **流式有界读取**（不是 `cmd.output()` 全量缓冲后再比长度）：一个几十万未跟踪文件
+    // 的仓库可在 3s 超时内让 `cmd.output()` 分配数百 MB 才被拒。两个管道并发读取避免
+    // 一方写满管道互堵；任一超限立即 abort 读取并杀子进程。
+    let fut = async move {
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn(async move { (true, read_limited(out_pipe, GIT_MAX_OUTPUT_BYTES).await) });
+        set.spawn(async move { (false, read_limited(err_pipe, GIT_MAX_OUTPUT_BYTES).await) });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut over = false;
+        while let Some(res) = set.join_next().await {
+            let Ok((is_stdout, (buf, ov))) = res else {
+                continue;
+            };
+            if ov {
+                over = true;
+                break;
+            }
+            if is_stdout {
+                stdout = buf;
+            } else {
+                stderr = buf;
+            }
+        }
+        if over {
+            set.abort_all();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return GitOut::TooLarge;
+        }
+        match child.wait().await {
+            Ok(st) => GitOut::Done(
+                st.code().unwrap_or(-1),
+                String::from_utf8_lossy(&stdout).into_owned(),
+                String::from_utf8_lossy(&stderr).into_owned(),
+            ),
+            Err(e) => GitOut::Spawn(e.to_string()),
+        }
+    };
     match tokio::time::timeout(Duration::from_millis(GIT_TIMEOUT_MS), fut).await {
         Err(_) => GitOut::Timeout,
-        Ok(Err(e)) => GitOut::Spawn(e.to_string()),
-        Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-            GitOut::Done(out.status.code().unwrap_or(-1), stdout, stderr)
-        }
+        Ok(out) => out,
     }
 }
 
@@ -372,6 +441,13 @@ pub async fn report(cwd: &str) -> serde_json::Value {
         GitOut::Timeout => serde_json::json!({
             "ok": false,
             "error": format!("git status 超过 {GIT_TIMEOUT_MS}ms 未返回（仓库过大或磁盘忙）"),
+        }),
+        GitOut::TooLarge => serde_json::json!({
+            "ok": false,
+            "error": format!(
+                "git 输出超过 {} 字节上限（未跟踪文件过多）",
+                GIT_MAX_OUTPUT_BYTES
+            ),
         }),
         GitOut::Spawn(e) => serde_json::json!({
             "ok": false,

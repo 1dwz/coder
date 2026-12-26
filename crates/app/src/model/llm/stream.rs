@@ -207,38 +207,51 @@ pub async fn chat_stream_with_retry_notified(
 /// 旧实现会把它当成「SSE 里没有 data 行」静默丢掉（或报一句无信息量的「无法解析」），
 /// 而那段 JSON 里就是完整答案——用户看到的是「任务莫名结束、没有正文」。
 /// 这里把它拆成等价的事件序列喂给消费端，与真流式的下半程完全一致。
-fn fallback_events_from_non_sse(buf: &[u8]) -> Option<Vec<StreamEvent>> {
+pub(in crate::model::llm) fn fallback_events_from_non_sse(
+    buf: &[u8],
+) -> Result<Option<Vec<StreamEvent>>, LlmError> {
     let raw = String::from_utf8_lossy(buf);
     let text = raw.trim();
     if text.is_empty() {
-        return None;
+        return Ok(None);
     }
     // ① 完整 JSON 回复体（可选地包在 SSE 的 `data: ` 前缀里）
     let json_text = text.strip_prefix("data:").map(str::trim).unwrap_or(text);
     if let Ok(resp) = serde_json::from_str::<RespBody>(json_text) {
         match reply_from_body(resp, json_text) {
             Ok(reply) => {
-                return Some(reply_to_events(&reply, "stream:true 但上游回了非流式 JSON"));
+                return Ok(Some(reply_to_events(
+                    &reply,
+                    "stream:true 但上游回了非流式 JSON",
+                )));
             }
             Err(e) => {
-                // 内嵌错误：按分类上报（不拆成事件），让重试/报错走既有链路。
+                // 内嵌错误（Overflow/Auth/RateLimit/Server…）：保留原分类上抛，
+                // 不得在外层被压成 Incomplete（那会让该压缩/退避/终止的故障变成断流）。
                 tracing::warn!("流式请求收到非流式 JSON 且内含错误: {e}");
-                return None;
+                return Err(e);
             }
         }
     }
     // ② 纯文本正文（网关直通了一个不守协议的后端）
     if let Some(t) = usable_plain_text(text) {
         if looks_like_interstitial_error(&t) {
-            return None; // 错误页：交给上层按瞬时故障重试
+            // 错误页：按瞬时故障（Server）上报，交给上层退避重试，不得降级成断流。
+            return Err(LlmError::Server {
+                retry_after: None,
+                detail: format!(
+                    "流式响应不是 SSE（疑似网关/代理错误页，已按瞬时故障处理）: {}",
+                    truncate(&redact_secrets(&t), 300)
+                ),
+            });
         }
         tracing::warn!(
             bytes = t.len(),
             "流式响应不是 SSE 也不是 JSON，按纯文本正文处理（上游未遵守协议）"
         );
-        return Some(vec![StreamEvent::Delta { text: t }]);
+        return Ok(Some(vec![StreamEvent::Delta { text: t }]));
     }
-    None
+    Ok(None)
 }
 
 /// 把一条完整回复展开为事件序列（兼容路径用）。
@@ -301,11 +314,15 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
         let mut sse_confirmed = false;
         // 上述确认的扫描游标（只扫新增字节，避免大正文下 O(n²)）
         let mut hint_scanned = 0usize;
+        // 空闲超时按**最后一条 data 事件**计时（不是「收到任意字节」）：上游每 60s
+        // 发一条 `: keep-alive\n\n` 注释帧就能无限重置旧实现的 sleep，挂起永不超时。
+        let mut idle_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(SSE_IDLE_TIMEOUT_SECS);
         loop {
             let next = tokio::select! {
                 biased;
                 _ = tx.closed() => return,
-                _ = tokio::time::sleep(Duration::from_secs(SSE_IDLE_TIMEOUT_SECS)) => {
+                _ = tokio::time::sleep_until(idle_deadline) => {
                     // 空闲超时：投递错误并退出，释放连接。消费端把 Incomplete 错误走
                     // 「重发或续写」的恢复路径，不会无限重试。
                     let _ = tx
@@ -319,11 +336,13 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
             };
             match next {
                 Some(Ok(bytes)) => {
+                    let mut saw_data = false;
                     buf.extend_from_slice(&bytes);
                     if !sse_confirmed && data_line_at(&buf, hint_scanned) {
                         // 首次确认：从头扫一遍（首个事件边界可能早已到达）
                         sse_confirmed = true;
                         scanned = 0;
+                        saw_data = true;
                     } else if !sse_confirmed {
                         hint_scanned = buf.len();
                     }
@@ -332,11 +351,18 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
                         while let Some(pos) = find_event_boundary(&buf, scanned) {
                             let raw: Vec<u8> = buf.drain(..pos).collect();
                             scanned = 0;
+                            if raw.windows(5).any(|w| w == b"data:") {
+                                saw_data = true;
+                            }
                             match emit_sse_event(&tx, &raw, &mut unparsed, &mut progress).await {
                                 EmitOutcome::Stop => return,
                                 EmitOutcome::Continue => {}
                             }
                         }
+                    }
+                    if saw_data {
+                        idle_deadline = tokio::time::Instant::now()
+                            + Duration::from_secs(SSE_IDLE_TIMEOUT_SECS);
                     }
                     // 单个 SSE 事件过大：上游异常（不换行的超长行）会让 buf 单调增长。
                     // 超限即断流上报，防止内存被一条畸形事件顶穿。上限 16 MiB：正常
@@ -376,14 +402,21 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
                         // 整段响应里一条 data 行都没有：上游回了非 SSE 正文。
                         // 兼容阶梯拆出的事件已含完整语义（正文 / 工具调用 / 结束信号 / Done），
                         // 直接下发即可——此刻就要 return，无需再维护 progress。
-                        if let Some(events) = fallback_events_from_non_sse(&tail) {
-                            if !events.is_empty() {
+                        match fallback_events_from_non_sse(&tail) {
+                            Ok(Some(events)) if !events.is_empty() => {
                                 for ev in events {
                                     let _ = tx.send(Ok(ev)).await;
                                 }
                                 tracing::info!(
                                     "流式响应不是 SSE：已按完整响应拆成事件下发（上游未遵守协议）"
                                 );
+                                return;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                // 保留内嵌错误分类（Overflow/Auth/RateLimit/Server…），
+                                // 交给上层压缩/退避/报错，不得压成 Incomplete 断流。
+                                let _ = tx.send(Err(e)).await;
                                 return;
                             }
                         }

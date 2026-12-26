@@ -161,6 +161,19 @@ fn git(dir: &std::path::Path, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// `read_limited` 必须在超过上限时截断并报 `over=true`，不能把整段输出读进内存。
+///
+/// 反向对照：把 `room` 改成 `usize::MAX` → `over` 为 false 且读入 10 字节，本用例红。
+#[tokio::test]
+async fn 有界读取超限即截断并标记() {
+    let (buf, over) = read_limited(&b"0123456789"[..], 4).await;
+    assert!(over, "超过上限必须标记 over");
+    assert_eq!(buf, b"0123", "最多保留 limit 字节");
+    let (buf2, over2) = read_limited(&b"ab"[..], 4).await;
+    assert!(!over2, "未超限不得标记 over");
+    assert_eq!(buf2, b"ab");
+}
+
 /// **不是仓库**必须是 `ok:true, repo:false`（事实），不是 `ok:false`（故障）。
 ///
 /// 反向对照：把 `not_repo` 分支改成 `ok:false` ⇒ 本用例红。
