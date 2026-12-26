@@ -175,18 +175,26 @@ pub fn default_max_turns(db: &crate::platform::db::Db) -> i64 {
 /// 缺省开启（与 codex 的 Feature::Goals 现状一致）；读库失败按**关闭**处理：
 /// 关闭只会少一个能力，误开会让无人看守的自动续跑在不知情时继续花钱。
 pub fn enabled(db: &crate::platform::db::Db) -> bool {
-    match db.get_setting(ENABLED_KEY) {
-        // 显式的假值才关闭；其它值（含手改的 `true`）按开启——缺省是开，
-        // 不能因为一个格式不认识的值把默认能力关掉。
-        Ok(Some(raw)) => !matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        ),
-        Ok(None) => true,
+    match enabled_checked(db) {
+        Ok(v) => v,
         Err(e) => {
             tracing::warn!(key = ENABLED_KEY, "读取目标开关失败，按关闭处理: {e:#}");
             false
         }
+    }
+}
+
+/// 与 [`enabled`] 同一判定，但**读库失败上抛**：写库工具要在回执里如实区分「开关关着」
+/// 与「读不出来」，不能把后者也压成「功能已关闭」。
+pub fn enabled_checked(db: &crate::platform::db::Db) -> anyhow::Result<bool> {
+    match db.get_setting(ENABLED_KEY)? {
+        // 显式的假值才关闭；其它值（含手改的 `true`）按开启——缺省是开，
+        // 不能因为一个格式不认识的值把默认能力关掉。
+        Some(raw) => Ok(!matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        )),
+        None => Ok(true),
     }
 }
 

@@ -63,7 +63,10 @@ pub fn is_locked(db: &Db, session_id: &str) -> anyhow::Result<bool> {
 
 /// 绑定并**立刻钉住**（新建会话时调用）：会话一建出来身份就固定，之后改全局默认不影响它。
 pub fn bind_new_session(db: &Db, session_id: &str) -> anyhow::Result<()> {
-    set(db, session_id, Some(&crate::prompt::roles::selected_id(db)))
+    // 读全局默认失败必须上抛：压成内置默认再写进绑定，会把一次瞬时读库故障永久钉成
+    // 「这个会话永远用 coder」，之后全局配置改了它也不会跟随。
+    let id = crate::prompt::roles::selected_id_checked(db)?;
+    set(db, session_id, Some(&id))
 }
 
 /// 写入绑定；`id` 为 `None`/空 → 绑定到内置默认（存空串，不删键）。

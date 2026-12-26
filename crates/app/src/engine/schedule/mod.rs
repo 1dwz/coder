@@ -237,6 +237,9 @@ pub fn normalize(draft: &Draft, now: u64) -> Result<Normalized, String> {
 /// 会话被用户删掉之后**重建**而不是报错：定时任务是一条长期配置，它的会话只是
 /// 「跑在哪儿」的落点。重建时换一条新会话（旧的历史随用户删除一起消失，这是他要的）。
 ///
+/// 工作目录改了也必须重建：只按 id 复用会把任务继续跑在旧目录（用户改了 `cwd`，
+/// 提示词却仍在旧工作区执行，且界面无异常）。判据是会话的 `cwd` 与任务当前值一致。
+///
 /// 返回 `(会话 id, 是不是本次新建的)`：后一项用于「建完就失败」时把这条**空会话**收回去
 /// （否则侧栏会多一条没有任何消息的「定时 · X」，而下次触发还会再建一条）。
 fn resolve_session(
@@ -245,7 +248,14 @@ fn resolve_session(
 ) -> Result<(String, bool), TriggerError> {
     if let Some(sid) = task.session_id.as_deref() {
         match state.db.get_session(sid) {
-            Ok(Some(_)) => return Ok((sid.to_string(), false)),
+            Ok(Some(s)) if s.cwd == task.cwd => return Ok((sid.to_string(), false)),
+            Ok(Some(s)) => tracing::info!(
+                schedule = %task.id,
+                session = sid,
+                old_cwd = %s.cwd,
+                new_cwd = %task.cwd,
+                "定时任务的工作目录已改变，本次重建专属会话"
+            ),
             Ok(None) => tracing::info!(
                 schedule = %task.id,
                 session = sid,

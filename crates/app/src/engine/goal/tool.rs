@@ -138,6 +138,16 @@ fn create_goal(
     sink: &RunSink,
     args: &serde_json::Value,
 ) -> String {
+    // 总开关关闭时工具本就不下发，但模型可能凭历史消息/变形名调用：执行期必须再拒一次，
+    // 否则会写入一条 active 目标（与「关闭后拒绝设置」的契约矛盾，且停止判定按关闭放行）。
+    match super::enabled_checked(&state.db) {
+        Ok(true) => {}
+        Ok(false) => {
+            return "Error: goal feature is disabled (goal_enabled=0); creating a goal is rejected."
+                .to_string();
+        }
+        Err(e) => return format!("Error: failed to read goal: {e}"),
+    }
     let objective = args
         .get("objective")
         .and_then(|v| v.as_str())

@@ -181,6 +181,33 @@ async fn 非仓库目录返回repo_false而不是错误() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **其它 git 故障不得被冒充成「不是仓库」**：`.git/config` 损坏时 git 退出码 128、
+/// rev-parse 无 root，但 stderr 是 `bad config` 而不是 `not a git repository`——
+/// 必须回 `ok:false` 带原因，不能说成「这个工作区不在 git 仓库里」。
+///
+/// 反向对照：把 `if not_repo` 改回 `if not_repo || (code != 0 && root.is_none())` → 本用例红。
+#[tokio::test]
+async fn 仓库配置损坏返回错误而不是repo_false() {
+    if !has_git() {
+        eprintln!("跳过：本机没有 git");
+        return;
+    }
+    let dir = crate::test_support::fresh_temp_dir("git-broken-config");
+    assert!(git(&dir, &["init", "-q"]), "git init 失败");
+    std::fs::write(dir.join(".git/config"), "[broken\n").unwrap();
+    let v = report(&dir.to_string_lossy()).await;
+    assert_eq!(v["ok"], false, "仓库损坏是故障不是事实：{v}");
+    assert!(v.get("repo").is_none(), "不得同时声明 repo:false: {v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("git status 失败"),
+        "错误文案要来自 git stderr: {v}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 真仓库里的三种改动都要如实出现：已暂存 / 工作区修改 / 未跟踪。
 #[tokio::test]
 async fn 真仓库的改动计数与文件清单() {

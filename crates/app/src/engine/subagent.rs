@@ -606,7 +606,19 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         Err(e) => return json!({ "ok": false, "error": format!("读取队友失败: {e}") }),
     };
     let role = crate::config::session_roles::effective(&state.db, &child.id);
-    let active = state.db.session_has_active_run(&child.id).unwrap_or(false);
+    let active = match state.db.session_has_active_run(&child.id) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(child = %child.id, "删除队友前判定是否正在运行失败，拒绝删除: {e:#}");
+            return json!({
+                "ok": false,
+                "error": format!(
+                    "无法确认队友「{}」是否正在运行（读库失败），未删除：{e}",
+                    child.title
+                ),
+            });
+        }
+    };
     if active && !force {
         let run_id = match state.db.latest_run(&child.id) {
             Ok(r) => r.map(|r| r.id),

@@ -176,6 +176,45 @@ fn 终态落库失败时入队并由维护重试() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **已落终态的 run 不得被过期的终态重试覆盖**：入队的是旧意图，期间用户点了停止
+/// 并成功落成 `cancelled`，重试若直接按 `done` 写库就把用户的停止决定静默盖掉。
+///
+/// 反向对照：删掉 `retry_pending_finishes` 里的终态跳过分支 → 重试后状态变 `done`，本用例红。
+#[test]
+fn 终态重试不覆盖已落库的终态() {
+    let (db, dir) = crate::test_support::db("finish-retry-terminal");
+    let s = db.create_session(r"D:\tmp\finish-retry-terminal").unwrap();
+    let run = db.create_run(&s.id, "任务", None).unwrap();
+    let ddl: String = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='run_events'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.lock()
+        .unwrap()
+        .execute_batch("DROP TABLE run_events;")
+        .unwrap();
+    db.finish_run_or_log(&run.id, "done", None);
+    assert_eq!(db.pending_finish_count(), 1);
+    db.lock().unwrap().execute_batch(&ddl).unwrap();
+    // 另一条终态路径先落库（用户取消）
+    assert!(db.update_run_status(&run.id, "cancelled").unwrap());
+
+    let (attempted, _) = db.retry_pending_finishes();
+    assert_eq!(attempted, 1);
+    assert_eq!(db.pending_finish_count(), 0);
+    assert_eq!(
+        db.get_run(&run.id).unwrap().unwrap().status,
+        "cancelled",
+        "过期的 done 重试不得覆盖已落库的 cancelled"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **回归护栏**：会话已被删时，任务收尾不得报「终态落库失败」、也不得入重试队列。
 ///
 /// 真实现象（2026-12-04 本机日志）：删会话时两条 `cancelled` run 各报一次
@@ -686,6 +725,61 @@ fn queued_total_计数且缺表不报错() {
     db.enqueue_run(&s.id, "排队2", None).unwrap();
     assert_eq!(db.queued_total().unwrap(), initial + 2);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **重试成功后必须清掉重试类别**：否则一次 `rate_limit` 重试恢复后，后续真失败
+///（认证 / 落库 / 序列化）会被 `finalize_run` 读成 `usage_limited`，目标被永久卡死
+///（`/goal resume` 不接受该状态）。
+///
+/// 反向对照：删掉 `emit` 里成功事件的 `clear_retry_kind()` 与 `stream_round` Ok 分支的
+/// 清理 → 第二条断言红。
+#[test]
+fn 重试成功后清空重试类别() {
+    let (rm, sink, _db, _run_id, _sid, dir) = active_run("retry-clear");
+    sink.emit(&ChatEvent::Retry {
+        scope: "llm".into(),
+        attempt: 1,
+        max_attempts: 3,
+        delay_ms: 1_000,
+        next_at: crate::platform::clock::now_rfc3339(),
+        kind: "rate_limit".into(),
+        message: "上游限流".into(),
+    });
+    assert_eq!(sink.last_retry_kind().as_deref(), Some("rate_limit"));
+    sink.emit(&ChatEvent::BlockStart {
+        block_id: "b1".into(),
+        block_type: "text".into(),
+        parent_id: None,
+        status: "streaming".into(),
+        data: serde_json::json!({"content": ""}),
+    });
+    assert_eq!(
+        sink.last_retry_kind(),
+        None,
+        "上游恢复后的成功事件必须清掉旧的重试类别"
+    );
+    sink.emit(&ChatEvent::Retry {
+        scope: "llm".into(),
+        attempt: 1,
+        max_attempts: 3,
+        delay_ms: 1_000,
+        next_at: crate::platform::clock::now_rfc3339(),
+        kind: "rate_limit".into(),
+        message: "上游限流".into(),
+    });
+    sink.emit(&ChatEvent::Usage {
+        prompt_tokens: 1,
+        completion_tokens: 1,
+        prompt_tokens_billed: 1,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        current_prompt_tokens: 1,
+        reasoning_tokens: None,
+    });
+    assert_eq!(sink.last_retry_kind(), None, "usage 同样代表调用成功");
+
+    rm.finish(&_run_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

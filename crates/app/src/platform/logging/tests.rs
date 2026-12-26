@@ -181,6 +181,46 @@ fn 日志文件打不开时读数必须如实报降级() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// **跨天轮转打不开新文件也必须置降级读数**（否则 `disk_ok=true` 而当天日志全丢）。
+///
+/// 反向对照：删掉 `rotate` 的 `else { mark_degraded(..) }` → 读数仍 `disk_ok=true`，本用例红。
+#[test]
+fn 轮转新文件打不开时读数报降级() {
+    let _g = sink_test_lock();
+    sink_state::reset();
+    let d = dir("logging-rotate-fail");
+    let w = RollingFiles::new(d.clone()).expect("临时目录可写");
+    w.write_at("2026-12-08", b"day one\n").unwrap();
+    assert!(disk_sink().disk_ok, "前置条件：正常落盘中");
+
+    // 让轮转必然失败：当前路径与轮转目标都占成非空目录（rename 与 open_append 都失败）。
+    {
+        let mut g = w.inner.lock().unwrap();
+        g.file = None;
+    }
+    fs::remove_file(d.join(CURRENT_LOG)).unwrap();
+    fs::create_dir_all(d.join(CURRENT_LOG)).unwrap();
+    fs::write(d.join(CURRENT_LOG).join("keep"), "x").unwrap();
+    let rotated = d.join("coder.log.2026-12-08");
+    fs::create_dir_all(&rotated).unwrap();
+    fs::write(rotated.join("keep"), "x").unwrap();
+
+    // 跨天写 → 走 rotate → open_append 失败
+    assert!(
+        w.write_at("2026-12-09", b"day two\n").is_ok(),
+        "日志写不进去不应向业务抛错"
+    );
+    let snap = disk_sink();
+    assert!(
+        !snap.disk_ok,
+        "轮转后没有可写文件 = 已降级，disk_ok 必须为 false（实际: {snap:?}）"
+    );
+    assert!(snap.degraded_since_ms.is_some());
+    assert!(snap.failed_writes >= 1, "失败次数要计数: {snap:?}");
+    sink_state::reset();
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// **跨天轮转成功也必须复位降级读数**（否则 `disk_ok` 会永久停在 false）。
 ///
 /// 反例（修前，2026-12 复核）：`mark_reopened` 只在 `reopen()` 里调；降级跨过午夜、

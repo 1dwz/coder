@@ -221,8 +221,10 @@ impl Inner {
                 self.file = Some(f);
                 self.on_file_ok();
             }
-            // 还是打不开：把重试推迟一个窗口，别让紧接着的每条日志都打一次盘。
+            // 还是打不开：把重试推迟一个窗口，别让紧接着的每条日志都打一次盘；
+            // 同时必须置降级读数——否则 `/api/health` 仍报 `disk_ok=true`。
             None => {
+                sink_state::mark_degraded(now_ms());
                 self.retry_at = Some(
                     std::time::Instant::now() + std::time::Duration::from_secs(REOPEN_AFTER_SECS),
                 );
@@ -250,6 +252,11 @@ impl Inner {
         // 修前这里只清 `retry_at`，降级跨过午夜、靠轮转恢复时 `disk_ok` 会永久停在 false。
         if self.file.is_some() {
             self.on_file_ok();
+        } else {
+            // 轮转失败 = 当天日志只进 stdout：必须报降级并排重试，不能静默丢整份文件日志。
+            sink_state::mark_degraded(now_ms());
+            self.retry_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(REOPEN_AFTER_SECS));
         }
     }
 

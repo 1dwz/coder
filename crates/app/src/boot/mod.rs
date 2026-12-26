@@ -65,9 +65,6 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
 
     let state = bootstrap().await?;
 
-    // 恢复上次进程中断遗留的 pending/running 任务（重启不丢任务）。
-    recover_after_restart(state.clone()).await;
-
     let port = server_port();
     // 局域网监听：设置 lan_enabled=1 时绑定 0.0.0.0（同网段设备可访问，含 localhost）；
     // 默认仅 127.0.0.1。开关在设置页改动后**立即生效**（无需重启），见 `spawn_lan_supervisor`。
@@ -77,6 +74,9 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
     // 没配）仍是「不启用」，那是正常情形。
     let lan_enabled = state.db.get_setting("lan_enabled")?.as_deref() == Some("1");
     let addr = lan_bind_addr(port, lan_enabled);
+    // **监听绑定必须早于恢复调度与常驻任务**：端口被占时进程退出、看门狗重启，
+    // 若此前已跑过 `recover_runs`，每次失败重启都会给同一批 run 的恢复计数 +1，
+    // 第 4 次直接转 `interrupted`；常驻任务也会在真正开始服务前触发定时任务/维护写库。
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     // 把启动监听器装入共享句柄：supervisor 之后的切换就是替换它，
     // accept 循环（`serve_swappable`）每轮从该句柄取「当前」监听器。
@@ -101,6 +101,10 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
 
     let app = http_app(state.clone());
 
+    // 绑定成功之后才恢复上次中断的任务并拉起常驻任务（见上面绑定位置的说明）。
+    recover_after_restart(state.clone()).await;
+    activate(&state).await;
+
     // 局域网开关监听：设置页改动后**就地重建监听器**，无需重启进程。
     spawn_lan_supervisor(state.clone(), port, lan_enabled);
 
@@ -111,10 +115,10 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
 }
 
 /// 启动序列：打开数据库 → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP client →
-/// 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` →
-/// 拉起四个常驻任务（周期维护 / 定时任务到点检查 / MCP 热重载 / 插件热重载）。
+/// 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState`。
 ///
-/// 局域网监听切换（第五个常驻任务）与 accept 循环不在本函数，见 [`spawn_lan_supervisor`]。
+/// **常驻任务不在这里拉起**：它们由监听绑定成功后的 [`activate`] 启动，避免端口绑定失败
+/// 的每次看门狗重启都先跑一轮维护/定时写库。
 pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
     let data_dir = paths::data_dir();
 
@@ -214,6 +218,14 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         }));
     }
 
+    Ok(state)
+}
+
+/// 服务真正可用之后启动的副作用：周期维护、首次模型自举与各常驻任务。
+///
+/// 与 [`bootstrap`] 分开是因为它们都有写库/触发任务的副作用，必须在监听绑定成功之后才跑；
+/// 否则端口被占导致的重启循环会在服务不可用期间不断触发定时任务、维护回收与模型发现。
+async fn activate(state: &SharedState) {
     // 周期维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
     // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
     spawn_maintenance(state.clone());
@@ -225,7 +237,7 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
     // 空列表则是「刚清库 / 首次安装」，此时任何模型都没有，填进去只有收益。
     //
     // 失败不致命：网关没起来时启动照常，设置页可以手动再点一次「发现本机网关」。
-    autoconfig_local_models(&state).await;
+    autoconfig_local_models(state).await;
 
     // 模型的**周期同步**：把网关新增的模型补进来、把上游读数刷新到基线。
     //
@@ -243,8 +255,7 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
     // 这是「AI 自己写 plugins.json 指向自建插件服务器、自主调试、给自己设计插件」的实现基础。
     spawn_plugin_watch(state.clone());
 
-    tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
-    Ok(state)
+    tracing::info!("初始化完成 | 数据目录: {}", state.data_dir.display());
 }
 
 /// 首次启动的模型自举：模型列表为空时从本机网关发现一次并落库。

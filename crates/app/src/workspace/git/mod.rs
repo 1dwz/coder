@@ -384,7 +384,10 @@ pub async fn report(cwd: &str) -> serde_json::Value {
             let not_repo = err.contains("not a git repository")
                 || err.contains("Not a git repository")
                 || err.contains("不是一个 git 仓库");
-            if not_repo || (code != 0 && root.is_none()) {
+            // 只有 stderr 明确说「不是仓库」才是事实；`code != 0 && root.is_none()` 还包括
+            // dubious ownership / 权限不足 / 仓库损坏，那些是**故障**（ok:false + stderr），
+            // 不能被伪装成「不在仓库里」。
+            if not_repo {
                 return serde_json::json!({
                     "ok": true,
                     "repo": false,

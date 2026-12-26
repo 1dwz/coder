@@ -263,6 +263,12 @@ pub(super) async fn execute_tool_round(
                             "PreToolUse hook 改写了参数（执行用新参数，卡片仍显示模型的原始请求）"
                         );
                         args = updated;
+                        // 角色文件限制 / 工作区只读回退是在 hook 之前按原参数判的：改写后的
+                        // 参数必须再过一次同一道裁定，否则 hook 能把路径换成正则之外的值。
+                        if let Some(reason) = verdict(&tool_name, &args) {
+                            blocked = Some(format!("hook 改写后的参数未通过校验：{reason}"));
+                            break;
+                        }
                     } else {
                         // 批量形态下 hook 改写的是**单个文件**的参数，而此时 `args` 里是整批：
                         // 合并回去会让一部分文件用改写值、另一部分用原值，而那种混合状态

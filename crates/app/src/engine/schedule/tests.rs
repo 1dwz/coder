@@ -249,6 +249,64 @@ async fn 到点触发_建会话建任务并推进排期() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 修改工作目录后必须重建专属会话，不得继续在旧目录跑。
+///
+/// 反向对照：把 `resolve_session` 的 `s.cwd == task.cwd` 条件删回 `Ok(Some(_))` →
+/// 返回的会话仍指向旧目录、`created` 为 false，本用例红。
+#[tokio::test]
+async fn 修改工作目录后不复用旧会话() {
+    let (state, dir) = test_support::state("sched-cwd-change");
+    let a = dir.join("a");
+    let b = dir.join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let old = state
+        .db
+        .create_scheduled_session(&a.to_string_lossy(), "定时 · 巡检")
+        .expect("建旧会话");
+    let now = crate::platform::clock::unix_secs();
+    let task = state
+        .db
+        .insert_scheduled_task(
+            &crate::platform::db::NewScheduledTask {
+                title: "巡检".into(),
+                cwd: a.to_string_lossy().to_string(),
+                prompt: "看一眼".into(),
+                kind: crate::platform::db::KIND_INTERVAL.into(),
+                spec: "3600".into(),
+                enabled: true,
+                next_run_at: now.saturating_sub(5),
+            },
+            MAX_SCHEDULES,
+        )
+        .expect("插入");
+    state
+        .db
+        .bind_scheduled_session(&task.id, &old.id)
+        .expect("绑定旧会话");
+    let updated = state
+        .db
+        .update_scheduled_task(
+            &task.id,
+            &crate::platform::db::ScheduledTaskPatch {
+                cwd: Some(b.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("更新")
+        .expect("行仍在");
+
+    let (sid, run_id) = trigger(&state, &updated).expect("触发");
+    assert_ne!(
+        sid, old.id,
+        "工作目录变了就必须新建会话，不得复用旧目录的会话"
+    );
+    let fresh = state.db.get_session(&sid).unwrap().expect("新会话");
+    assert_eq!(fresh.cwd, b.to_string_lossy(), "新会话必须落在新工作目录");
+    let _ = state.runs.request_cancel(&run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 上一次还在跑：本次只跳过并留痕，**不**再建一条 run（定时任务不排队、不叠加）。
 #[tokio::test]
 async fn 上一次还在跑_本次跳过且留痕() {

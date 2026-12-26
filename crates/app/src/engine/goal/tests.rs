@@ -1035,6 +1035,28 @@ fn 创建工具语义() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 总开关关闭时 `create_goal` 在执行期也必须拒绝（不能只靠「不下发工具」）。
+///
+/// 反向对照：删掉 `create_goal` 开头的 `!super::enabled(..)` 判断 → 本用例第一条红。
+#[test]
+fn 总开关关闭时create_goal执行期被拒() {
+    let (state, dir, sid, sink) = fixture("goal-tool-disabled");
+    state.db.set_setting("goal_enabled", "0").unwrap();
+    let out = crate::engine::goal::tool::execute(
+        &state,
+        &sid,
+        &sink,
+        crate::engine::goal::tool::CREATE_GOAL_TOOL_NAME,
+        &json!({ "objective": "不该被创建" }),
+    );
+    assert!(out.contains("disabled"), "必须明确说开关关闭: {out}");
+    assert!(
+        state.db.session_goal(&sid).unwrap().is_none(),
+        "关闭状态下不得写入任何目标行"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `update_goal` 的三种回执：没有目标、非法状态、blocked 成功 / 非 active 失败；
 /// complete 的回执带 `completion_report` 原文。
 #[test]

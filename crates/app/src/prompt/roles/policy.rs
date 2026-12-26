@@ -167,7 +167,10 @@ impl ToolPolicy {
         let bad: Vec<String> = paths
             .into_iter()
             .filter(|p| {
-                let rel = normalize_rel(p, cwd);
+                let Some(rel) = normalize_rel(p, cwd) else {
+                    // 越出工作区 / 无法归一的路径按不匹配处理（fail-closed）。
+                    return true;
+                };
                 !self
                     .file_restrictions
                     .iter()
@@ -231,12 +234,82 @@ fn tool_paths(tool: &str, args: &serde_json::Value) -> Vec<String> {
     out
 }
 
-fn normalize_rel(path: &str, cwd: &str) -> String {
+/// 把绝对路径词法归一为 `(根前缀, 分量)`；`..` 越出根返回 `None`。
+fn normalize_abs_parts(path: &str) -> Option<(String, Vec<String>)> {
     let p = path.trim().replace('\\', "/");
-    let base = cwd.trim().replace('\\', "/");
-    let base = base.trim_end_matches('/');
-    let rel = p.strip_prefix(base).unwrap_or(&p);
-    rel.trim_start_matches('/').to_string()
+    let (root, rest) = if let Some(stripped) = p.strip_prefix("//") {
+        let mut parts = stripped.split('/');
+        let server = parts.next().filter(|s| !s.is_empty())?;
+        let share = parts.next().filter(|s| !s.is_empty())?;
+        (
+            format!("//{server}/{share}"),
+            parts.collect::<Vec<_>>().join("/"),
+        )
+    } else if p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' {
+        (
+            p[..2].to_ascii_lowercase(),
+            p[2..].trim_start_matches('/').to_string(),
+        )
+    } else if p.starts_with('/') {
+        ("/".to_string(), p.trim_start_matches('/').to_string())
+    } else {
+        return None;
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s.to_string()),
+        }
+    }
+    Some((root, parts))
+}
+
+/// 取工作区相对路径（供角色 `fileRegex` 匹配）。
+///
+/// 必须**词法消解 `.`/`..` 并按分量比较根前缀**：只做字符串 `strip_prefix` 时
+/// `docs/../secret.md` 会以 `^docs/` 通过匹配却实际写到工作区根，`D:/repo2/x` 也会被
+/// `D:/repo` 误剥前缀——两条都是角色「硬限制」的绕过口子。解析不出工作区内的路径
+/// （越界 / 别的前缀）返回 `None`，调用方按不匹配处理。
+fn normalize_rel(path: &str, cwd: &str) -> Option<String> {
+    let p = path.trim().replace('\\', "/");
+    if let Some((proot, pparts)) = normalize_abs_parts(&p) {
+        let (broot, bparts) = normalize_abs_parts(cwd)?;
+        let root_same = if cfg!(windows) {
+            proot.eq_ignore_ascii_case(&broot)
+        } else {
+            proot == broot
+        };
+        if !root_same || pparts.len() < bparts.len() {
+            return None;
+        }
+        for (a, b) in pparts.iter().zip(&bparts) {
+            let same = if cfg!(windows) {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            };
+            if !same {
+                return None;
+            }
+        }
+        return Some(pparts[bparts.len()..].join("/"));
+    }
+    // 相对路径：从工作区根起算，`..` 不得逃出工作区。
+    let mut parts: Vec<String> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s.to_string()),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn regex_matches(pattern: &str, path: &str) -> bool {

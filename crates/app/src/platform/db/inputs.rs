@@ -32,6 +32,9 @@ impl Db {
         kind: Option<&str>,
     ) -> anyhow::Result<Option<RunInput>> {
         let ts = crate::platform::clock::now_rfc3339();
+        // 与 `messages` 同一口径：`run_inputs` 也会被 `pending_inputs` 回显/重启恢复/
+        // 终态转写进长期表，真实 token 不得落进去（用户会把真实值贴进纠偏框）。
+        let content = crate::security::tokens::real_to_virtual(content);
         let conn = self.lock()?;
         // 只数**还没落成消息**的那些：`MAX_INPUTS_PER_RUN` 约束的是「待注入队列的深度」，
         // 而旧实现数的是「本 run 累计插入」。两者在长任务里必然分叉：每条输入落成消息后
@@ -64,7 +67,7 @@ impl Db {
         Ok(Some(RunInput {
             id: conn.last_insert_rowid(),
             run_id: run_id.into(),
-            content: content.into(),
+            content,
             images: images.map(String::from),
             consumed: false,
             message_id: None,

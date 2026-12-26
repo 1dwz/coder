@@ -332,7 +332,7 @@ impl RunManager {
         }
         q.push(PendingInput {
             id: input.id,
-            content: content.to_string(),
+            content: input.content.clone(),
             images: images.map(String::from),
             kind: kind.map(String::from),
         });
@@ -518,6 +518,18 @@ impl RunSink {
             if let Ok(mut g) = self.last_retry_kind.lock() {
                 *g = Some(kind.clone());
             }
+        }
+        // 上游恢复信号（与前端 `RETRY_CLEARING` 同集）：重试成功后还留着旧的 `rate_limit`
+        // 会把之后一次无关失败（认证 / 序列化 / 落库）误判成额度耗尽，目标被永久锁在
+        // `usage_limited`（/goal resume 不接受它）。
+        if matches!(
+            ev,
+            ChatEvent::BlockStart { .. }
+                | ChatEvent::BlockDelta { .. }
+                | ChatEvent::BlockDone { .. }
+                | ChatEvent::Usage { .. }
+        ) {
+            self.clear_retry_kind();
         }
         let json = match serde_json::to_string(ev) {
             Ok(j) => j,
@@ -717,6 +729,14 @@ impl RunSink {
     /// 最近一次重试的错误种类（`rate_limit` / `server` / …；没有重试则 None）。
     pub fn last_retry_kind(&self) -> Option<String> {
         self.last_retry_kind.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 清掉「最近一次重试的错误种类」：上游恢复后它不再是本次失败的原因。
+    pub fn clear_retry_kind(&self) {
+        match self.last_retry_kind.lock() {
+            Ok(mut g) => *g = None,
+            Err(_) => tracing::warn!(run = %self.run_id, "清空重试类别失败（锁中毒）"),
+        }
     }
 
     /// 写入「最近一条错误原因」（供 `finalize_run` 落进 `runs.error`）。

@@ -82,6 +82,11 @@ pub(super) async fn run_dispatch(state: SharedState, run_id: String) -> Option<S
                 }
             };
             tracing::warn!(run = %run_id, status = %now, "启动前该任务已被改走，本次不再执行");
+            // entry 已在 `ensure_active` 注册：不在这里释放会占住内存活跃表（`active_count`
+            // 虚高、同会话后续任务被挡到维护轮 `prune_stale_entries`），且没人推进队列。
+            turn_budget::finish(&state, &run.session_id, &run_id);
+            state.runs.finish(&run_id);
+            let _ = settle_after_run(&state, &run.session_id, false);
             return None;
         }
         // 读失败仍继续：状态已是 running 的概率远高于不是，而不跑会留下永远 pending 的记录。

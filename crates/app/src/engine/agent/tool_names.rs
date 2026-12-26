@@ -96,16 +96,41 @@ pub(crate) fn is_finish_tool(tool: &str) -> bool {
     n == crate::engine::finish::TOOL_NAME
 }
 
+/// 把模型写出的工具名归一成小写下划线形态：`createGoal` / `Create-Goal` → `create_goal`。
+fn snake_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_lower_or_digit = false;
+    for ch in name.trim().chars() {
+        if matches!(ch, '-' | ' ' | '.') {
+            out.push('_');
+            prev_lower_or_digit = false;
+            continue;
+        }
+        if ch.is_uppercase() {
+            if prev_lower_or_digit {
+                out.push('_');
+            }
+            for l in ch.to_lowercase() {
+                out.push(l);
+            }
+            prev_lower_or_digit = false;
+            continue;
+        }
+        out.push(ch.to_ascii_lowercase());
+        prev_lower_or_digit = ch.is_alphanumeric();
+    }
+    out.split('_')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 /// 内置工具名容错匹配：把 LLM 实际调用的工具名映射为内置工具规范名。
-/// 容错规则：忽略大小写；剥离 `-tool`/`_tool` 后缀；`-` 归一为 `_`。
+/// 容错规则：忽略大小写；驼峰/连字符归一为下划线；剥离 `-tool`/`_tool` 后缀。
 /// 返回 None 表示走内置工具集（fs/shell）分发。
 pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
-    let n = name.trim().to_lowercase();
-    let stem = n
-        .strip_suffix("-tool")
-        .or_else(|| n.strip_suffix("_tool"))
-        .unwrap_or(&n)
-        .replace('-', "_");
+    let n = snake_name(name);
+    let stem = n.strip_suffix("_tool").unwrap_or(&n).to_string();
     match stem.as_str() {
         "use_skill" => Some("use_skill"),
         "use_command" => Some(crate::prompt::commands::TOOL_NAME),
@@ -239,6 +264,14 @@ mod tests {
         );
         // fs/shell 工具不在这张表里（由 `normalize_fs_tool_name` 负责）
         assert_eq!(resolve_builtin_tool("read_file"), None);
+        // 驼峰变体（模型常写）：归一化后必须命中，否则落到「未知工具」
+        assert_eq!(resolve_builtin_tool("createGoal"), Some("create_goal"));
+        assert_eq!(
+            resolve_builtin_tool("finishTask"),
+            Some(crate::engine::finish::TOOL_NAME)
+        );
+        assert_eq!(resolve_builtin_tool("useSkill"), Some("use_skill"));
+        assert_eq!(resolve_builtin_tool("Create-Goal"), Some("create_goal"));
     }
 
     /// `normalize_fs_tool_name` 的 `KNOWN` 名单必须覆盖**全部**内置工具。

@@ -156,22 +156,28 @@ pub(crate) fn persist_tool_results(
     if !pending_images.is_empty() {
         for (tool_name, tool_images) in pending_images {
             let note = format!("[工具 {tool_name} 返回图片，以下为图片内容]");
-            let img_msg_id = state
-                .db
-                .insert_message(
-                    session_id,
-                    NewMessage {
-                        role: "user",
-                        content: Some(&note),
-                        images: Some(&serde_json::to_string(&tool_images).unwrap_or_default()),
-                        // 标成工具图片：这是它与用户上传的图**唯一**的结构化区别，
-                        // 保留上限据此只回收前者（用户上传的图丢了回不来）。
-                        kind: Some(crate::platform::db::TOOL_IMAGE_MESSAGE_KIND),
-                        ..NewMessage::default()
-                    },
-                )
-                .ok()
-                .map(|m| m.id);
+            let img_msg_id = match state.db.insert_message(
+                session_id,
+                NewMessage {
+                    role: "user",
+                    content: Some(&note),
+                    images: Some(&serde_json::to_string(&tool_images).unwrap_or_default()),
+                    // 标成工具图片：这是它与用户上传的图**唯一**的结构化区别，
+                    // 保留上限据此只回收前者（用户上传的图丢了回不来）。
+                    kind: Some(crate::platform::db::TOOL_IMAGE_MESSAGE_KIND),
+                    ..NewMessage::default()
+                },
+            ) {
+                Ok(m) => Some(m.id),
+                Err(e) => {
+                    tracing::warn!(
+                        session = %session_id,
+                        tool = %tool_name,
+                        "工具图片消息落库失败（本轮模型仍可见，刷新后将丢失）: {e:#}"
+                    );
+                    None
+                }
+            };
             messages.push(ChatMessage {
                 role: "user".into(),
                 content: Some(note),

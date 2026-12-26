@@ -676,6 +676,61 @@ fn 文件正则只放行匹配的编辑路径() {
             "D:/repo"
         )
         .is_none());
+
+    // 绕过面：`docs/../secret.md` 实际写到工作区根，不得按 `^docs/` 放行；
+    // 绝对路径必须在 `D:/repo` 下（`D:/repo2/...` 不算前缀匹配）。
+    let anchored = ToolPolicy::for_role(&Role {
+        file_restrictions: vec![FileRestriction {
+            group: ToolGroup::Edit,
+            regex: r"^docs/.*\.md$".into(),
+            description: "只改 docs 下的 Markdown".into(),
+        }],
+        ..role
+    });
+    assert!(anchored
+        .check_call(
+            "write_file",
+            &serde_json::json!({"path":"docs/sub/../a.md"}),
+            "D:/repo"
+        )
+        .is_none());
+    assert!(anchored
+        .check_call(
+            "write_file",
+            &serde_json::json!({"path":"D:/repo/docs/a.md"}),
+            "D:/repo"
+        )
+        .is_none());
+    assert!(
+        anchored
+            .check_call(
+                "write_file",
+                &serde_json::json!({"path":"docs/../secret.md"}),
+                "D:/repo"
+            )
+            .is_some(),
+        ".. 消解后落在工作区根，不得匹配 ^docs/"
+    );
+    assert!(
+        anchored
+            .check_call(
+                "write_file",
+                &serde_json::json!({"path":"D:/repo2/docs/a.md"}),
+                "D:/repo"
+            )
+            .is_some(),
+        "D:/repo2 不得被 D:/repo 前缀误剥"
+    );
+    assert!(
+        anchored
+            .check_call(
+                "write_file",
+                &serde_json::json!({"path":"../outside/docs/a.md"}),
+                "D:/repo"
+            )
+            .is_some(),
+        "越出工作区的相对路径必须拒绝"
+    );
 }
 
 /// 随二进制发给**每一个工作区**的内置正文：身份正文、基础规则、内置角色。

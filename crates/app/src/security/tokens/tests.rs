@@ -548,6 +548,64 @@ fn 发往上游的请求体里不出现真实token() {
 // 落库闸
 // ---------------------------------------------------------------------------
 
+/// **运行中补入输入（`run_inputs`）与 `finish_run` 的终态补写同样是落库**：
+/// `pending_inputs` 会回显它们、终态时未消费的输入还会被转写进 `messages`，真实 token
+/// 不得经这两条路进库。
+///
+/// 反向对照：删掉 `push_run_input` 的 `real_to_virtual` 或 `finish_run` 补写处的遮蔽 →
+/// 对应断言红。
+#[test]
+fn 补入输入与终态补写只存虚拟标识() {
+    let dir = crate::test_support::fresh_temp_dir("tokens-run-input");
+    write_config(&dir);
+    let _pin = pin_config_at(dir.join(CONFIG_FILE));
+    let db = crate::test_support::open_db(&dir);
+    let sid = db.create_session("D:/ws").unwrap().id;
+    let run = db.create_run(&sid, "任务", None).unwrap();
+
+    let input = db
+        .push_run_input(&run.id, &format!("纠偏 {REAL}"), None, None)
+        .unwrap()
+        .expect("活跃 run 应接受输入");
+    assert!(
+        !input.content.contains(REAL),
+        "run_inputs 落库含真实 token: {}",
+        input.content
+    );
+    assert!(
+        input.content.contains(&format!("{PREFIX}-")),
+        "{}",
+        input.content
+    );
+
+    // 直接注入一条「历史遗留的未遮蔽行」：即使上游入口都遮了，`finish_run` 补写
+    // 进 `messages` 时也必须再洗一次（它绕过 `insert_message_on`）。
+    db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO run_inputs(run_id, content, consumed, message_id, created_at)
+             VALUES(?1,?2,0,NULL,?3)",
+            rusqlite::params![
+                run.id,
+                format!("历史行 {REAL}"),
+                crate::platform::clock::now_rfc3339()
+            ],
+        )
+        .unwrap();
+    db.finish_run(&run.id, "done", None).unwrap();
+    let stored = db
+        .list_messages(&sid)
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| m.content)
+        .collect::<String>();
+    assert!(
+        !stored.contains(REAL),
+        "finish_run 补写进 messages 的真实 token 未遮蔽: {stored}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 守的失败模式：真实 token 被写进 `messages` 表。那是**长期留存的副本**——备份、导出的会话、
 /// F5 后的重拉都会把它带出来，写进去就再也追不回来。最现实的入口是用户把真实值贴进聊天框：
 /// 那条路不经过任何工具漏斗，只经过落库。

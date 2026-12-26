@@ -30,6 +30,11 @@ pub const CANCEL_REQUESTED_KEY_PREFIX: &str = "cancel_requested:";
 /// （见 [`Db::prune_run_control_keys`]）。
 pub const BLOCKED_ASK_KEY_PREFIX: &str = "blocked_ask:";
 
+/// run 终态集合（`done` / `error` / `cancelled` / `interrupted`）。
+pub(crate) fn is_terminal_run_status(status: &str) -> bool {
+    matches!(status, "done" | "error" | "cancelled" | "interrupted")
+}
+
 /// 一次挂起中的提问（重启恢复用）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockedAsk {
@@ -217,6 +222,22 @@ impl Db {
         let attempted = items.len();
         let mut succeeded = 0usize;
         for it in items {
+            // 重试的是**旧意图**：期间另一条终态路径已经落库时，绝不能拿旧状态覆盖它
+            //（典型：done 落库失败入队 → 用户点停止走无活跃 entry 分支落成 cancelled →
+            // 重试把 cancelled 改成 done）。
+            match self.get_run(&it.run_id) {
+                Ok(Some(run)) if is_terminal_run_status(&run.status) => {
+                    tracing::warn!(
+                        run = %it.run_id,
+                        current = %run.status,
+                        stale = %it.status,
+                        "终态落库重试跳过：该 run 已有终态，保留先落库的结果"
+                    );
+                    succeeded += 1;
+                    continue;
+                }
+                _ => {}
+            }
             match self.finish_run(&it.run_id, &it.status, it.error.as_deref()) {
                 Ok(()) => {
                     succeeded += 1;
@@ -305,6 +326,8 @@ impl Db {
             for (content, images, kind) in pending {
                 // kind 沿用条目自带的（未指定则退化为 `input`，与历史行为一致）。
                 let kind = resolve_message_kind(kind.as_deref());
+                // 与 `insert_message_on` 同一道落库闸：补写可能是历史遗留的未遮蔽行。
+                let content = crate::security::tokens::real_to_virtual(&content);
                 tx.execute(
                     "INSERT INTO messages(session_id, role, content, images, kind, created_at)
                      VALUES(?1, 'user', ?2, ?3, ?4, ?5)",

@@ -754,22 +754,30 @@ pub fn selectable_id(raw: &str) -> Result<String, String> {
 pub fn selected_id(db: &Db) -> String {
     // 读失败与「没设置过」必须分开：前者说明库有问题，编一个默认值会让用户以为
     // 「我选的角色丢了」。它只影响本轮用哪个身份，所以告警后回落，不阻塞装配。
-    match db.get_setting(DEFAULT_KEY) {
-        Ok(Some(v)) => {
+    match selected_id_checked(db) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("读取默认角色失败，本轮回落到内置默认: {e:#}");
+            DEFAULT_ID.to_string()
+        }
+    }
+}
+
+/// 与 [`selected_id`] 同一判定，但**读库失败上抛**：写库/绑定新会话这类会把结果落成
+/// 永久事实的调用方必须用它——一次瞬时读失败被压成默认值再写进绑定，会话就永久钉死了。
+pub fn selected_id_checked(db: &Db) -> anyhow::Result<String> {
+    match db.get_setting(DEFAULT_KEY)? {
+        Some(v) => {
             let v = canonical_id(&v);
             // 只认**入口**角色：settings 里的值可能是旧版写的，也可能被人手改过。
             // 拿到一个非入口 id（例如 `reviewer`）就回落默认——全局默认角色是「新会话从哪个
             // 身份起步」，拿一个只能在派发时用的专业角色当默认，会让每个新会话都变成审查员。
             match list().into_iter().find(|r| r.id == v) {
-                Some(r) if r.entry => r.id,
-                _ => DEFAULT_ID.to_string(),
+                Some(r) if r.entry => Ok(r.id),
+                _ => Ok(DEFAULT_ID.to_string()),
             }
         }
-        Ok(None) => DEFAULT_ID.to_string(),
-        Err(e) => {
-            tracing::warn!("读取默认角色失败，本轮回落到内置默认: {e:#}");
-            DEFAULT_ID.to_string()
-        }
+        None => Ok(DEFAULT_ID.to_string()),
     }
 }
 

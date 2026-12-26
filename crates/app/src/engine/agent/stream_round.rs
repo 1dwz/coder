@@ -163,6 +163,9 @@ pub(super) async fn stream_round(
                 // 重试过但最终建立了：重试等待期间写入的 `retrying` 相位必须当场复位，
                 // 否则首包到来之前的这一小段时间界面仍在说「等待重试」。
                 sink.set_phase("thinking");
+                // 请求已成功建立：此前那次重试（如 rate_limit）不再代表本次调用的失败原因；
+                // 留着会让之后一次无关失败把目标误迁成 `usage_limited`（不可 resume）。
+                sink.clear_retry_kind();
                 rx
             }
             Err(e) => {
