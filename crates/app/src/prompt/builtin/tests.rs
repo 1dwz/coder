@@ -121,6 +121,8 @@ fn 内置正文不得自带段标签() {
 /// 反向对照：把 `{{ memory }}` 从 [`SYSTEM_TEMPLATE`] 里删掉，本用例即红。
 #[test]
 fn 模板引用全部变量() {
+    // 属性变量带 `| xml_attr` 过滤器（转义引号/换行）；比对前去掉过滤器，仍要求每个变量被引用。
+    let plain = SYSTEM_TEMPLATE.replace(" | xml_attr", "");
     for var in [
         "base",
         "role",
@@ -138,7 +140,7 @@ fn 模板引用全部变量() {
         "vision",
     ] {
         assert!(
-            SYSTEM_TEMPLATE.contains(&format!("{{{{ {var} }}}}")),
+            plain.contains(&format!("{{{{ {var} }}}}")),
             "模板缺变量 {{{{{var}}}}}"
         );
     }

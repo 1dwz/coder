@@ -111,7 +111,7 @@ pub fn discover(cwd: &str) -> Vec<Plugin> {
     if plugins_root().is_none() {
         return Vec::new();
     }
-    let (enabled_map, mut notes) = enabled_map(cwd);
+    let (enabled_map, mut notes, settings_broken) = enabled_map(cwd);
     let mut found: Vec<Plugin> = Vec::new();
     let mut seen_roots: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
 
@@ -134,6 +134,10 @@ pub fn discover(cwd: &str) -> Vec<Plugin> {
                 } else {
                     format!("settings 的 enabledPlugins 在 {layer} 层停用")
                 },
+            ),
+            None if settings_broken => (
+                false,
+                "settings 读取/解析失败，按禁用处理（修复后重载生效）".to_string(),
             ),
             None => (
                 true,
@@ -174,6 +178,10 @@ pub fn discover(cwd: &str) -> Vec<Plugin> {
                 } else {
                     format!("settings 的 enabledPlugins 在 {layer} 层停用")
                 },
+            ),
+            None if settings_broken => (
+                false,
+                "settings 读取/解析失败，按禁用处理（修复后重载生效）".to_string(),
             ),
             None => (
                 default_enabled,
@@ -246,7 +254,11 @@ fn installed() -> Vec<(String, PathBuf)> {
 ///
 /// 逐键合并（高层没提某个 id 就不覆盖低层）——这一点与「整份文件覆盖」不同，
 /// 所以不能用「最后一份非空的文件说了算」来实现。
-fn enabled_map(cwd: &str) -> (BTreeMap<String, (bool, &'static str)>, Vec<String>) {
+///
+/// 末位布尔 = 某一层 settings 读/解析失败或形状不合法（无法确定它是否显式停用了插件）：
+/// 调用方据此对「未提及」的插件 fail-closed 为禁用——配置文件损坏时悄悄启用旧设置里
+/// 明确关掉的插件是安全侧不可接受的。
+fn enabled_map(cwd: &str) -> (BTreeMap<String, (bool, &'static str)>, Vec<String>, bool) {
     let mut layers: Vec<(PathBuf, &'static str)> = Vec::new();
     if let Some(home) = user_home() {
         layers.push((home.join(".claude").join("settings.json"), "user"));
@@ -263,12 +275,21 @@ fn enabled_map(cwd: &str) -> (BTreeMap<String, (bool, &'static str)>, Vec<String
 /// `~/.claude/settings.json`——装配结果取决于这台机器装了什么插件。
 fn enabled_map_from(
     layers: Vec<(PathBuf, &'static str)>,
-) -> (BTreeMap<String, (bool, &'static str)>, Vec<String>) {
+) -> (BTreeMap<String, (bool, &'static str)>, Vec<String>, bool) {
     let mut map: BTreeMap<String, (bool, &'static str)> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
+    let mut broken = false;
     for (path, layer) in layers {
-        let Some(json) = read_json(&path) else {
-            continue;
+        let json = match read_json_diag(&path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(msg) => {
+                notes.push(format!(
+                    "{msg}；该层 enabledPlugins 无法确定，未提及的插件按禁用处理"
+                ));
+                broken = true;
+                continue;
+            }
         };
         let Some(v) = json.get("enabledPlugins") else {
             continue;
@@ -287,13 +308,16 @@ fn enabled_map_from(
                     map.insert(id.to_string(), (true, layer));
                 }
             }
-            _ => notes.push(format!(
-                "{}: `enabledPlugins` 既不是对象也不是数组，已忽略",
-                path.display()
-            )),
+            _ => {
+                notes.push(format!(
+                    "{}: `enabledPlugins` 既不是对象也不是数组，已忽略（未提及的插件按禁用处理）",
+                    path.display()
+                ));
+                broken = true;
+            }
         }
     }
-    (map, notes)
+    (map, notes, broken)
 }
 
 /// `@skills-dir` 插件：`<用户目录>/.claude/skills/*/` 与 `<cwd>/.claude/skills/*/`
@@ -411,6 +435,18 @@ fn resolve_component(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if after.split(['/', '\\']).any(|seg| seg == "..") {
         return Err(format!("路径 {rel} 含 `..`，已拒绝（不得越出插件根）"));
     }
+    // `./` 前缀挡不住绝对路径：`./ /etc/x`（`.//etc`）去掉前缀后仍是根路径，
+    // `./C:/x` 在 Windows 带盘符前缀，`root.join` 会直接逃出插件根。
+    let after_path = Path::new(after);
+    if after_path.is_absolute()
+        || after_path.has_root()
+        || matches!(
+            after_path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        return Err(format!("路径 {rel} 是绝对路径，已拒绝（必须相对插件根）"));
+    }
     Ok(root.join(after))
 }
 
@@ -420,9 +456,20 @@ fn read_manifest(root: &Path) -> Option<serde_json::Value> {
 
 /// 读一份 JSON（编码统一经 `encoding::decode_file_bytes`：UTF-8 BOM / UTF-16 都是合法配置）。
 fn read_json(path: &Path) -> Option<serde_json::Value> {
-    let bytes = std::fs::read(path).ok()?;
+    read_json_diag(path).ok().flatten()
+}
+
+/// 区分「文件不存在」(Ok(None)) 与「读/解析失败」(Err)：后者必须可见，不能当成没配。
+fn read_json_diag(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} 读取失败: {e}", path.display())),
+    };
     let text = crate::platform::encoding::decode_file_bytes(&bytes).text;
-    serde_json::from_str(&text).ok()
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("{} 解析失败: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -502,13 +549,24 @@ mod tests {
     }
 
     /// `..` 必须被拒绝：拼上去能读到插件根之外的文件，等于静默越权读。
-    /// 反向对照：把 `resolve_component` 里的 `..` 检查删掉 → 本用例红。
+    /// `./` 前缀也挡不住绝对路径（`.//etc/x`、`./C:/x`），必须一并拒绝。
+    /// 反向对照：把 `resolve_component` 里的 `..` / 绝对路径检查删掉 → 本用例红。
     #[test]
     fn manifest路径不得越出插件根() {
         let root = Path::new("C:/plugins/demo");
         assert!(resolve_component(root, "./hooks.json").is_ok());
         assert!(resolve_component(root, "../secret.json").is_err());
         assert!(resolve_component(root, "./a/../../secret.json").is_err());
+        assert!(
+            resolve_component(root, ".//etc/evil.json").is_err(),
+            "`.//etc` 去掉 ./ 后是根路径，必须拒绝"
+        );
+        if cfg!(windows) {
+            assert!(
+                resolve_component(root, "./C:/evil.json").is_err(),
+                "盘符前缀绝对路径必须拒绝"
+            );
+        }
         // 不以 ./ 开头的一律拒绝（官方口径），而不是「猜它相对插件根」
         assert!(resolve_component(root, "hooks.json").is_err());
     }
@@ -541,8 +599,9 @@ mod tests {
         let local = dir.join("local.json");
         std::fs::write(&user, r#"{"enabledPlugins":{"a@m":true,"b@m":false}}"#).unwrap();
         std::fs::write(&local, r#"{"enabledPlugins":{"a@m":false}}"#).unwrap();
-        let (map, notes) = enabled_map_from(vec![(user, "user"), (local, "local")]);
+        let (map, notes, broken) = enabled_map_from(vec![(user, "user"), (local, "local")]);
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(!broken, "合法 settings 不应标 broken");
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(map.get("a@m"), Some(&(false, "local")), "高层覆盖低层");
         assert_eq!(
@@ -550,5 +609,24 @@ mod tests {
             Some(&(false, "user")),
             "高层没提不能顶掉低层"
         );
+    }
+
+    /// settings 文件损坏时必须可见并 fail-closed（不能把旧设置里的 false 当成默认启用）。
+    ///
+    /// 反向对照：把 `enabled_map_from` 的 `Err` 分支改回 `continue`（不置 broken）→
+    /// 第二条断言 `broken == true` 红。
+    #[test]
+    fn enabledPlugins文件损坏按禁用处理且留痕() {
+        let dir = tmp("enabled-broken");
+        let bad = dir.join("settings.json");
+        std::fs::write(&bad, "{这不是 JSON").unwrap();
+        let (map, notes, broken) = enabled_map_from(vec![(bad, "user")]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(broken, "解析失败必须标 broken，未提及插件才能 fail-closed");
+        assert!(
+            notes.iter().any(|n| n.contains("解析失败")),
+            "必须留下可读原因: {notes:?}"
+        );
+        assert!(map.is_empty());
     }
 }

@@ -1406,6 +1406,34 @@ async fn 代次随连接状态变化() {
     let _ = std::fs::remove_dir_all(&proj);
 }
 
+/// 已禁用的 MCP 条目即使被显式「重连」也不得建立连接（旧实现只判 `!is_connected()`）。
+///
+/// 反向对照：去掉 `connect_many` 里的 `s.config.enabled` → 条目进入连接尝试并转 `failed`，
+/// 本用例第一条断言红。
+#[tokio::test]
+async fn 禁用条目重连不建立连接且工具不下发() {
+    let data = tmp_mcp_dir("disabled-reconnect-data");
+    let proj = tmp_mcp_dir("disabled-reconnect-proj");
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": {
+            "off": { "command": "definitely-not-real-binary-xyz", "enabled": false }
+        } }"#,
+    );
+    let (mgr, root) = manager(&data, &proj);
+    let outcome = mgr.reconnect_status(&root, "off").await;
+    assert_eq!(
+        outcome["status"], "idle",
+        "禁用条目重连必须跳过连接，不能进入 connecting/failed: {outcome}"
+    );
+    assert!(
+        mgr.tool_defs(&root).await.is_empty(),
+        "禁用条目的工具不得下发"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
 /// 「可按需加载的 MCP server」清单（首轮上下文的入口）只列**已启用且当前未连接**的。
 ///
 /// 为什么必须钉住：这份清单是 lazy 能力的唯一入口——少列一个，模型就永远不知道

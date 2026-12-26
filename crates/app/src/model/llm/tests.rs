@@ -1227,6 +1227,29 @@ fn 溢出识别覆盖各家真实文案() {
     }
 }
 
+/// 400 上的限流/宕机措辞不得因 `"{status}: "` 前缀绕过 `says_rate_limit` 而被错判成溢出。
+///
+/// 反向对照：把 `is_context_overflow(&detail)` / `says_rate_limit(&detail..)` 换回带前缀的
+/// `detail` → 第一条（Throttling Error: too many tokens）落 `Overflow`，本用例红。
+#[test]
+fn http400的限流措施不被状态前缀破坏() {
+    let throttled = classify_http_error(400, "Throttling Error: too many tokens", None);
+    assert!(
+        matches!(throttled, LlmError::RateLimit { .. }),
+        "400 + Throttling Error 必须按限流重试而不是压缩: {throttled:?}"
+    );
+    let unavailable = classify_http_error(400, "Service Unavailable: token limit exceeded", None);
+    assert!(
+        matches!(unavailable, LlmError::RateLimit { .. }),
+        "400 + Service Unavailable 必须进限流档而不是溢出: {unavailable:?}"
+    );
+    let overflow = classify_http_error(400, "This model's maximum context length is 8192", None);
+    assert!(
+        matches!(overflow, LlmError::Overflow(_)),
+        "真正的溢出仍要判 Overflow: {overflow:?}"
+    );
+}
+
 /// 与溢出措辞**重叠**的限流 / 宕机文案不得被认成溢出。
 ///
 /// 误归成溢出的后果比「少识别」更重：它会触发强制压缩，压缩失败则降级为

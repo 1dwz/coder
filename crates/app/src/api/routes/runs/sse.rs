@@ -181,10 +181,25 @@ pub(in crate::api::routes) async fn run_events(
             // 不重新订阅——重新订阅会丢掉两次订阅之间的事件，那正是本节要消除的窗口。
             if live.is_none() {
                 live = state.runs.subscribe(&run_id);
+                if live.is_some() {
+                    // **迟到订阅必须立刻按 last 回 DB 补齐一次**：广播只投递订阅之后的项，
+                    // 首次重放结束到这一刻之间产生的事件既不在重放里、也不在广播里；
+                    // 订阅已建立后再补，后续新事件都会进广播（重复帧由 seq<=last 去重）。
+                    if !catch_up_from_db(&state, &run_id, &tx, &mut last).await {
+                        return;
+                    }
+                }
             }
             if let Some(br) = live.as_mut() {
                 loop {
-                    match br.recv().await {
+                    let recv = tokio::select! {
+                        biased;
+                        // 客户端断开（刷新/关页）后必须退出后台 task，否则静默等待中的
+                        // run 会让它一直挂在这里（以及 live=None 时每 300ms 轮询 DB）。
+                        _ = tx.closed() => return,
+                        r = br.recv() => r,
+                    };
+                    match recv {
                         Ok((seq, payload)) => {
                             if seq <= last {
                                 continue; // 竞态窗口内已重放过的
@@ -196,32 +211,36 @@ pub(in crate::api::routes) async fn run_events(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             // 广播溢出：回 DB 补齐遗漏（DB 是权威）
-                            if let Ok(events) = state.db.list_run_events(&run_id, last) {
-                                for e in events {
-                                    if tx.send((Some(e.id), e.payload)).await.is_err() {
-                                        return;
-                                    }
-                                    last = e.id;
-                                }
+                            if !catch_up_from_db(&state, &run_id, &tx, &mut last).await {
+                                return;
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break, // 任务 finish：正常收尾
                     }
                 }
             }
+            let before_poll = last;
             match poll_once(&state, &run_id, &tx, &mut last).await {
                 Poll::Continue => {}
                 Poll::Terminal => {
                     // 与初始重放相同：任务可能在本轮轮询期间完成并清理事件，
                     // 必须发送显式终态而不是空 EOF。
-                    let payload = terminal_event_payload(&state, &run_id, last);
-                    let _ = tx.send((None, payload)).await;
+                    // 但如果本轮 poll_once 已经补出了终态 outcome 摘要（last 前进过），
+                    // 再合成一条就是重复终态帧 + 前端重复 refetch。
+                    if last == before_poll {
+                        let payload = terminal_event_payload(&state, &run_id, last);
+                        let _ = tx.send((None, payload)).await;
+                    }
                     return;
                 }
                 Poll::ReadFailed => return,
                 Poll::Closed => return,
             }
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+            }
         }
     });
 
@@ -277,6 +296,34 @@ pub(in crate::api::routes) enum Poll {
 
 /// 轮询一步：补发 DB 里 `last` 之后的全部事件，再判定是否应当收尾。
 ///
+/// 从 DB 补齐 `last` 之后的事件并推进游标；成功返回 `true`，读库失败/客户端断开返回 `false`。
+///
+/// 两处调用：广播 `Lagged`，以及**迟到订阅**（首次重放时 run 尚未在 manager 里，之后
+/// 才订阅上：广播只投递订阅后的项，订阅前产生的必须在订阅后立刻从 DB 补一次）。
+async fn catch_up_from_db(
+    state: &SharedState,
+    run_id: &str,
+    tx: &tokio::sync::mpsc::Sender<(Option<i64>, String)>,
+    last: &mut i64,
+) -> bool {
+    match state.db.list_run_events(run_id, *last) {
+        Ok(events) => {
+            for e in events {
+                if tx.send((Some(e.id), e.payload)).await.is_err() {
+                    return false;
+                }
+                *last = e.id;
+            }
+            true
+        }
+        Err(e) => {
+            tracing::error!(run = %run_id, "SSE 补事件时读库失败: {e:#}");
+            send_retryable_error(tx, "读取事件失败（服务端临时故障），客户端将自动重连").await;
+            false
+        }
+    }
+}
+
 /// **两步任何一步读库失败都必须立即结束本条流**（发可重连错误帧），不能落到下面的
 /// 终态判定继续循环。理由是 DB 故障是瞬时的：补事件失败、紧接着判终态却成功读到
 /// `Active`，旧实现就会带着一个没跟上的 `last` 每 300ms 全量重放一遍——客户端看到

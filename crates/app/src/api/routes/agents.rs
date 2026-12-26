@@ -60,7 +60,10 @@ pub(in crate::api::routes) async fn list_agents(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<AgentsQuery>,
 ) -> Response {
-    let selected = crate::prompt::roles::selected_id(&state.db);
+    let selected = match crate::prompt::roles::selected_id_checked(&state.db) {
+        Ok(v) => v,
+        Err(e) => return super::respond::server_err(e),
+    };
     // 内置角色池已在 `roles::list()` 里（含内置默认 `coder`，它曾经在这里单独拼一行——
     // 两处拼同一行会让「内置 Default」与「用户角色」的字段集合由两个作者维护）。
     let agents: Vec<serde_json::Value> = crate::prompt::roles::list()
@@ -78,6 +81,13 @@ pub(in crate::api::routes) async fn list_agents(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        // 先把「会话不存在」(404) 与「读库失败」(500) 分开：旧实现不查存在性，
+        // 并对 is_locked 的 Err 只 warn 后照回 200，前端把已锁会话显示成可切换。
+        match state.db.get_session(sid) {
+            Ok(Some(_)) => {}
+            Ok(None) => return super::respond::session_not_found(),
+            Err(e) => return super::respond::server_err(e),
+        }
         match crate::config::session_roles::is_locked(&state.db, sid) {
             Ok(locked) => {
                 if let Some(map) = body.as_object_mut() {
@@ -88,7 +98,7 @@ pub(in crate::api::routes) async fn list_agents(
                     );
                 }
             }
-            Err(e) => tracing::warn!(session = %sid, "读取角色锁定状态失败: {e:#}"),
+            Err(e) => return super::respond::server_err(e),
         }
     }
     Json(body).into_response()

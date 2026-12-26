@@ -20,6 +20,7 @@ impl McpManager {
         let guard = self.servers.read().await;
         Self::visible(&guard, cwd)
             .into_iter()
+            .filter(|s| s.config.enabled)
             .flat_map(|s| match &s.status {
                 McpStatus::Connected { tools, .. } => tools.to_vec(),
                 _ => Vec::new(),

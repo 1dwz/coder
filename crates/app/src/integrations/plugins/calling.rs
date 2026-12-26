@@ -11,6 +11,7 @@ impl PluginManager {
         let guard = self.plugins.read().await;
         guard
             .iter()
+            .filter(|p| p.config.enabled)
             .flat_map(|p| match &p.status {
                 PluginStatus::Connected { tools, .. } => tools.clone(),
                 _ => Vec::new(),

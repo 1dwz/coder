@@ -178,6 +178,13 @@ fn onFailure_block让失败变成拒绝() {
     s.fold("PreToolUse", &h, out("", "", Some(1)), &mut o);
     assert!(o.blocked);
     assert!(o.reason.contains("onFailure=block"), "{}", o.reason);
+
+    // Stop 事件没有例外：守卫型 Stop hook 起不来/超时同样必须拒绝（续跑有上限封顶）。
+    // 反向对照：把 `&& event != "Stop"` 加回去 → 这里 `blocked` 变 false，本用例红。
+    let mut stop = Outcome::default();
+    s.fold("Stop", &h, out("", "", Some(1)), &mut stop);
+    assert!(stop.blocked, "Stop 事件也必须遵守 onFailure=block");
+    assert!(stop.reason.contains("onFailure=block"), "{}", stop.reason);
 }
 
 /// 超时同样走失败面（而不是「静默放行」）。

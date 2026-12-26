@@ -62,7 +62,22 @@ pub(in crate::api::routes) async fn list_sessions(
         Ok(rows) => {
             // 工作区目录存在性：按归一路径**去重后**各判一次。几十条会话通常只落在少数几个
             // 工作区，逐个 stat 是白费；而同一工作区的多条会话必须给出**同一答案**。
-            let mut dirs = CwdDirs::default();
+            //
+            // 判定整批放进阻塞线程池：`dir_exists` 是同步 `is_dir`，会话指向已断开的 UNC /
+            // 休眠盘时每次 3s 轮询都会在 tokio worker 上阻塞到 SMB 超时，连带心跳与 SSE 排队。
+            let cwds: Vec<String> = rows.iter().map(|(s, _)| s.cwd.clone()).collect();
+            let mut dirs = match tokio::task::spawn_blocking(move || {
+                let mut d = CwdDirs::default();
+                for cwd in &cwds {
+                    let _ = d.get(cwd);
+                }
+                d
+            })
+            .await
+            {
+                Ok(d) => d,
+                Err(e) => return server_err(anyhow::anyhow!("判定工作区目录存在性失败: {e}")),
+            };
             let dtos: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|(s, mut brief)| {
@@ -171,10 +186,11 @@ pub(in crate::api::routes) async fn set_session_model(
     }
     let model = req.model.trim();
     if !model.is_empty() {
-        let exists = crate::config::settings::load_models(&state.db)
-            .iter()
-            .any(|m| m.name == model);
-        if !exists {
+        let models = match crate::config::settings::load_models_checked(&state.db) {
+            Ok(models) => models,
+            Err(e) => return server_err(e),
+        };
+        if !models.iter().any(|m| m.name == model) {
             return bad_request(format!("模型不存在: {model}"));
         }
     }

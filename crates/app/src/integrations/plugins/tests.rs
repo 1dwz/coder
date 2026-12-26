@@ -465,6 +465,77 @@ async fn 健康计数_禁用计入total不计入idle() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
+/// 非 ASCII 工作目录不得让插件请求在构造头时失败（旧实现 `req.header(HEADER_CWD, cwd)`
+/// 直接产生非法 HeaderValue，中文路径下 `send()` 一律 builder error）。
+///
+/// 反向对照：删掉 `apply_context_headers` 里的 HeaderValue 校验、改回直接 `.header(HEADER_CWD, cwd)` →
+/// `build()` 返回 Err，本用例红。
+#[test]
+fn 非ascii工作目录不阻断插件请求() {
+    let req = super::http::apply_context_headers(
+        reqwest::Client::new().post("http://127.0.0.1:1/"),
+        "s1",
+        "D:/项目/中文 目录",
+    );
+    let built = req.build().expect("非 ASCII cwd 不得让请求构造失败");
+    assert_eq!(
+        built.headers().get(super::config::HEADER_CWD),
+        None,
+        "非法头值必须跳过而不是放进请求"
+    );
+    assert_eq!(
+        built
+            .headers()
+            .get(super::HEADER_SESSION_ID)
+            .and_then(|v| v.to_str().ok()),
+        Some("s1"),
+        "ASCII 会话头仍应保留"
+    );
+
+    let ascii = super::http::apply_context_headers(
+        reqwest::Client::new().post("http://127.0.0.1:1/"),
+        "s1",
+        "D:/proj",
+    );
+    let built = ascii.build().expect("ASCII 路径应正常构建");
+    assert_eq!(
+        built
+            .headers()
+            .get(super::config::HEADER_CWD)
+            .and_then(|v| v.to_str().ok()),
+        Some("D:/proj"),
+        "ASCII 路径仍发送旧插件兼容头"
+    );
+}
+
+/// 禁用插件被显式「重连」时必须跳过连接（旧实现只判 `!is_connected()`）。
+///
+/// 反向对照：去掉 `connect_many` 里的 `p.config.enabled` → 状态变 `failed`，本用例红。
+#[tokio::test]
+async fn 禁用插件重连不建立连接() {
+    let dir = tmp_dir("disabled-reconnect");
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [
+            { "name": "off", "url": "http://127.0.0.1:1", "enabled": false }
+        ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    assert!(
+        mgr.reconnect("off").await,
+        "条目存在时 reconnect 应返回 true"
+    );
+    let rows = mgr.status().await;
+    let off = rows
+        .iter()
+        .find(|r| r["name"] == "off")
+        .expect("应列出禁用插件");
+    assert_eq!(off["status"], "idle", "禁用插件重连必须跳过连接: {off}");
+    assert!(mgr.tool_defs().await.is_empty(), "禁用插件工具不得下发");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 连接失败不残留 connecting（状态机收敛），且不影响其它插件。
 #[tokio::test]
 async fn 连接失败收敛为failed() {

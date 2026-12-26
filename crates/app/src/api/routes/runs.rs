@@ -110,11 +110,25 @@ pub(super) async fn rewind_session(
     }
     // 有活跃 run 时拒绝：截断会让内存里的 messages 序列与库分叉，
     // 而那条 run 下一轮还会往已被删的上下文里追加。
+    //
+    // 判据以 DB 为准并合并内存表：刚 `/api/chat` 落库但尚未 ensure_active 的 pending run、
+    // 或重启后 recover_runs 还没注册 entry 的 run，内存表里是 None——只看内存会把
+    // 即将执行的 run 的上下文历史截掉。
     if state.runs.active_run_for_session(&session_id).is_some() {
         return error_response(
             StatusCode::CONFLICT,
             "该会话有正在执行的任务，无法回退；请先停止或等它结束",
         );
+    }
+    match state.db.session_has_active_run(&session_id) {
+        Ok(true) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "该会话有正在执行的任务，无法回退；请先停止或等它结束",
+            );
+        }
+        Ok(false) => {}
+        Err(e) => return server_err(e),
     }
     match state.db.truncate_from_message(&session_id, req.message_id) {
         Ok(n) => Json(serde_json::json!({ "deleted": n })).into_response(),
@@ -498,10 +512,13 @@ pub(super) async fn cancel_run(
                     );
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    session = %session_id,
-                    "暂停目标失败，目标可能仍为 active（Stop hook 会把任务接着开下去）: {e:#}"
-                ),
+                Err(e) => {
+                    tracing::error!(
+                        session = %session_id,
+                        "暂停目标失败，目标仍为 active（未取消任务）: {e:#}"
+                    );
+                    return server_err(e);
+                }
             }
         }
     }

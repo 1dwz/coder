@@ -272,12 +272,37 @@ fn template_context(vars: &SystemVars) -> minijinja::Value {
 fn render_vars(template: &str, vars: &SystemVars) -> Result<String, String> {
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
+    env.add_filter("xml_attr", |s: String| xml_attr(&s));
     let out = env
         .template_from_str(template)
         .map_err(|e| e.to_string())?
         .render(template_context(vars))
         .map_err(|e| e.to_string())?;
     Ok(collapse_blank_runs(&out))
+}
+
+/// XML 属性值转义（模板 `| xml_attr` 过滤器与 `fallback_join` 共用同一条实现）。
+///
+/// 模板关闭了自动转义（正文变量必须按字面保留），属性值若直接插值，模型名 / cwd /
+/// 角色来源里的 `"` 与换行就能逃出属性，伪造 `vision="true"` 之类能力声明。
+/// 控制字符用数字字符引用保留语义且不破坏属性边界。
+pub fn xml_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
+            c if c.is_control() => out.push_str(&format!("&#{};", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// 把一个**片段**按变量渲染（不补任何缺失段）。
@@ -427,6 +452,7 @@ pub struct SectionStat {
 pub fn render_with_sections(vars: &SystemVars) -> (String, Vec<SectionStat>) {
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
+    env.add_filter("xml_attr", |s: String| xml_attr(&s));
     // **必须保留段尾换行**：段模板以「本段与下一段之间的空行」结尾，而 minijinja 默认会吃掉
     // 模板末尾的一个换行（Jinja2 的 `keep_trailing_newline=False`）。不打开它，逐段拼接出来的
     // system 每个段边界都会少一个换行——功能上无害，但 system 就与整份渲染不是同一份字节，
@@ -530,7 +556,7 @@ fn fallback_join(vars: &SystemVars) -> String {
         block("base", "", vars.base),
         block(
             "role",
-            &format!(" source=\"{}\"", vars.role_source),
+            &format!(" source=\"{}\"", xml_attr(vars.role_source)),
             vars.role,
         ),
         // 与模板保持一致：`<rules>` 段无属性（段内不只 AGENTS.md，声明它只属于
@@ -546,7 +572,7 @@ fn fallback_join(vars: &SystemVars) -> String {
         ),
         block(
             "memory",
-            &format!(" scope=\"index\" path=\"{}\"", vars.memory_root),
+            &format!(" scope=\"index\" path=\"{}\"", xml_attr(vars.memory_root)),
             vars.memory,
         ),
         block("capabilities", "", vars.capabilities),
@@ -554,7 +580,12 @@ fn fallback_join(vars: &SystemVars) -> String {
             "env",
             &format!(
                 " cwd=\"{}\" os=\"{}\" arch=\"{}\" shell=\"{}\" model=\"{}\" vision=\"{}\"",
-                vars.cwd, vars.os, vars.arch, vars.shell, vars.model_name, vars.vision
+                xml_attr(vars.cwd),
+                xml_attr(vars.os),
+                xml_attr(vars.arch),
+                xml_attr(vars.shell),
+                xml_attr(vars.model_name),
+                xml_attr(vars.vision)
             ),
             &[vars.env.trim_end(), vars.tokens.trim_end()]
                 .into_iter()

@@ -657,7 +657,8 @@ fn classify_folded(detail: &str) -> Option<LlmError> {
 fn classify_http_error(status: u16, body: &str, retry_after: Option<u64>) -> LlmError {
     // 片段会经错误文本落库进持久化上下文：先脱敏，避免网关在错误页回显的
     // Authorization / API key 随错误消息进入 DB 与后续每轮 LLM 请求。
-    let detail = format!("{status}: {}", truncate(&redact_secrets(body), 500));
+    let scrubbed = redact_secrets(body);
+    let detail = format!("{status}: {}", truncate(&scrubbed, 500));
     match status {
         401 | 403 => LlmError::Auth(detail),
         429 => LlmError::RateLimit {
@@ -679,10 +680,13 @@ fn classify_http_error(status: u16, body: &str, retry_after: Option<u64>) -> Llm
             retry_after,
             detail,
         },
-        400 if is_context_overflow(&detail) => LlmError::Overflow(detail),
+        // **判据必须用未加 `"{status}: "` 前缀的正文**：`says_rate_limit` 的
+        // `starts_with("throttling error:")` / `"service unavailable:"` 在带前缀时失配，
+        // 会让带这些措辞的 400 先命中溢出词表（`too many tokens`），误触发压缩乃至落库硬裁剪。
+        400 if is_context_overflow(&scrubbed) => LlmError::Overflow(detail),
         // 限流措辞出现在 400 上（部分网关不用 429）：必须可重试，见
         // [`classify_inband_error`] 的次序说明。
-        400 if says_rate_limit(&detail.to_ascii_lowercase()) => LlmError::RateLimit {
+        400 if says_rate_limit(&scrubbed.to_ascii_lowercase()) => LlmError::RateLimit {
             retry_after,
             detail,
         },

@@ -90,8 +90,9 @@ pub async fn run(
         "CLAUDE_PLUGIN_DATA".into(),
         serde_json::Value::String(plugin_data.clone().unwrap_or_default()),
     );
-    // 命令行里的 `${CLAUDE_PLUGIN_ROOT}` 在这里**内联展开**：PowerShell 根本不做 `$VAR` 展开
-    // （它要 `$env:VAR`），不展开的话插件 hook 在 PowerShell 机器上 100% 路径错。
+    // 命令行里的 `${CLAUDE_PLUGIN_ROOT}`：**正常路径继续内联展开**（兼容所有旧插件脚本，
+    // 含单引号包裹占位符的写法）；值里含 `$` / 反引号 / 引号 / 换行等 shell 元字符时
+    // 改为安全变量引用，防止目录名里的 `$()` 被 shell 当代码执行（注入）。
     let command = expand_placeholders(
         &handler.command,
         &[
@@ -105,6 +106,7 @@ pub async fn run(
                 plugin_data.as_deref().unwrap_or_default(),
             ),
         ],
+        sh,
     );
     let mut cmd = crate::tools::exec::build_process(sh, &command, cwd, Some(&env), true);
     let started = std::time::Instant::now();
@@ -216,11 +218,40 @@ fn shell_path(p: &Path, is_powershell: bool) -> String {
     }
 }
 
-/// 展开 `${NAME}` / `$NAME`。只展开 `vars` 里列出的名字，其余**原样保留**给 shell
-/// （`${HOME}` / `$!` 等不能被动）。
+/// 某段 shell 能否安全内联该路径值：只放行不含引号/命令替换/管道/重定向/换行的字符。
 ///
-/// 单途扫描：变量值里若含 `$`，不会被再展开一次（否则插件目录名里一个 `$` 就能注入命令）。
-fn expand_placeholders(input: &str, vars: &[(&str, &str)]) -> String {
+/// 路径里的普通字符（盘符、`/`、`\`、`~`、括号、中文）保持旧行为直接内联；一旦出现
+/// 可能被 shell 当作代码的元字符就改用变量引用（值经 `env` 传入，不再参与解析）。
+fn inline_is_safe(value: &str, sh: &ShellInfo) -> bool {
+    let dangerous: &[char] = if sh.is_powershell {
+        &[
+            '$', '`', '"', '\'', ';', '|', '&', '<', '>', '\n', '\r', '@', '#',
+        ]
+    } else if sh.flag == "/C" || sh.name.eq_ignore_ascii_case("cmd.exe") {
+        &['%', '&', '|', '<', '>', '^', '!', '"', '\n', '\r']
+    } else {
+        &[
+            '$', '`', '"', '\'', '\\', ';', '|', '&', '<', '>', '\n', '\r',
+        ]
+    };
+    !value.chars().any(|c| dangerous.contains(&c))
+}
+
+/// 把 `${NAME}` / `$NAME` 替换为内联值（安全时）或**安全 shell 变量引用**（含元字符时）。
+/// 只认 `vars` 列出的名字，其余原样保留给 shell（`${HOME}` / `$!` 不能被误改）。
+///
+/// 各 shell 的引用形态：POSIX `${NAME}`、PowerShell `${env:NAME}`（紧跟路径分隔符/后缀时
+/// 变量名边界无歧义）、cmd `%NAME%`。单途扫描：替换产物不会再次被扫描。
+fn expand_placeholders(input: &str, vars: &[(&str, &str)], sh: &ShellInfo) -> String {
+    let reference = |name: &str| -> String {
+        if sh.is_powershell {
+            format!("${{env:{name}}}")
+        } else if sh.flag == "/C" || sh.name.eq_ignore_ascii_case("cmd.exe") {
+            format!("%{name}%")
+        } else {
+            format!("${{{name}}}")
+        }
+    };
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -238,8 +269,12 @@ fn expand_placeholders(input: &str, vars: &[(&str, &str)]) -> String {
             } else {
                 end
             };
-            if let Some((_, v)) = vars.iter().find(|(k, _)| *k == name) {
-                out.push_str(v);
+            if let Some((_, value)) = vars.iter().find(|(k, _)| *k == name) {
+                if inline_is_safe(value, sh) {
+                    out.push_str(value);
+                } else {
+                    out.push_str(&reference(&name));
+                }
                 i = stop.max(i + 1);
                 continue;
             }
@@ -291,21 +326,83 @@ mod tests {
     /// `${HOME}` / `$!` 被动一下就变成另一条命令。
     #[test]
     fn 占位符只展开本仓认的三条() {
+        let sh = ShellInfo {
+            program: std::path::PathBuf::from("bash"),
+            flag: "-c",
+            name: "Git Bash".into(),
+            is_powershell: false,
+        };
         let got = expand_placeholders(
             r#"bash "${CLAUDE_PLUGIN_ROOT}/h.sh" "$CLAUDE_PLUGIN_DATA" "${HOME}" $!"#,
             &[
                 ("CLAUDE_PLUGIN_ROOT", "C:/p/root"),
                 ("CLAUDE_PLUGIN_DATA", "C:/p/data"),
             ],
+            &sh,
         );
         assert_eq!(got, r#"bash "C:/p/root/h.sh" "C:/p/data" "${HOME}" $!"#);
     }
 
-    /// 变量值里再出现 `$` 也不能被展开一次（否则插件目录名里一个 `$` 就是命令注入）。
+    /// 路径里含 `$()` / 反引号时**不得内联进命令**（否则 shell 会执行它）：
+    /// 含元字符的值改用变量引用，正常路径仍保持内联兼容旧脚本。
+    ///
+    /// 反向对照：把 `inline_is_safe` 改成恒 `true` → 输出里出现 `repo$(calc)`，
+    /// 本用例红。
     #[test]
-    fn 变量值里的美元符不会被再展开() {
-        let got = expand_placeholders("${A}", &[("A", "$B"), ("B", "boom")]);
-        assert_eq!(got, "$B");
+    fn 含元字符的目录值改引用防命令注入() {
+        let sh = ShellInfo {
+            program: std::path::PathBuf::from("bash"),
+            flag: "-c",
+            name: "Git Bash".into(),
+            is_powershell: false,
+        };
+        let got = expand_placeholders(
+            r#"bash "$CLAUDE_PROJECT_DIR/run.sh""#,
+            &[("CLAUDE_PROJECT_DIR", "C:/repo$(calc)")],
+            &sh,
+        );
+        assert!(
+            !got.contains("$(") && !got.contains("calc"),
+            "路径值不得内联进命令: {got}"
+        );
+        assert_eq!(got, r#"bash "${CLAUDE_PROJECT_DIR}/run.sh""#);
+
+        // 正常路径仍内联（旧插件脚本周到）
+        let normal = expand_placeholders(
+            r#"bash "${CLAUDE_PROJECT_DIR}/run.sh""#,
+            &[("CLAUDE_PROJECT_DIR", "C:/Users/me/proj")],
+            &sh,
+        );
+        assert_eq!(normal, r#"bash "C:/Users/me/proj/run.sh""#);
+
+        let ps = ShellInfo {
+            program: std::path::PathBuf::from("pwsh"),
+            flag: "-Command",
+            name: "PowerShell 7 (pwsh)".into(),
+            is_powershell: true,
+        };
+        let got_ps = expand_placeholders(
+            r#"& "${CLAUDE_PLUGIN_ROOT}/h.ps1""#,
+            &[("CLAUDE_PLUGIN_ROOT", r"C:\repo$(calc)")],
+            &ps,
+        );
+        assert_eq!(got_ps, r#"& "${env:CLAUDE_PLUGIN_ROOT}/h.ps1""#);
+        assert!(!got_ps.contains("calc"));
+
+        let cmd = ShellInfo {
+            program: std::path::PathBuf::from("cmd.exe"),
+            flag: "/C",
+            name: "cmd.exe".into(),
+            is_powershell: false,
+        };
+        assert_eq!(
+            expand_placeholders(
+                "%CLAUDE_PLUGIN_ROOT%\\h.cmd",
+                &[("CLAUDE_PLUGIN_ROOT", r"C:\a&b")],
+                &cmd
+            ),
+            "%CLAUDE_PLUGIN_ROOT%\\h.cmd"
+        );
     }
 
     /// Windows 路径交给 bash 后 `\` 会被吃掉（`C:\Users` → `C:Users`）：

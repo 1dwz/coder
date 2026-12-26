@@ -645,7 +645,7 @@ impl HookSet {
             let line = format!("hook 执行失败（{where_}）: {why}");
             tracing::warn!(event, "{line}");
             out.errors.push(line.clone());
-            if r.handler.on_failure_block && event != "Stop" {
+            if r.handler.on_failure_block {
                 if !out.blocked {
                     out.blocked = true;
                     out.reason =

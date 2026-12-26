@@ -72,7 +72,9 @@ pub(in crate::api::routes) async fn polish_instruction(
                 }
                 Err(e) => Err(e),
             },
-            Err(e) => Err(anyhow::anyhow!("优化任务在线程池里崩溃，本次未能执行：{e}")),
+            Err(e) => Err(crate::api::respond::ServerFault::wrap(anyhow::anyhow!(
+                "优化任务在线程池里崩溃，本次未能执行：{e}"
+            ))),
         }
     };
     match outcome {

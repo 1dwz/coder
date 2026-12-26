@@ -49,13 +49,22 @@ pub(in crate::api::routes) async fn list_skills(
 /// 而不是让一个端点同时回答两个问题。
 ///
 /// 每项带 `when`（触发条件）——它同时是「模型为何能主动路由」的依据，界面上也可展示。
-pub(in crate::api::routes) async fn list_commands(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
-    let cwd = q.cwd.trim();
+pub(in crate::api::routes) async fn list_commands(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<RulesQuery>,
+) -> Response {
+    // 与 `/api/skills`、`/api/rules` 共用双源契约：`cwd` 优先，否则 `session_id` 反查；
+    // 传了不存在的会话必须 404，而不是静默按空 cwd 只列全局命令。
+    let cwd = match super::respond::resolve_query_cwd_opt(&state, &q) {
+        Ok(cwd) => cwd,
+        Err(resp) => return *resp,
+    };
+    let cwd = cwd.trim().to_string();
     Json(serde_json::json!({
         "global_dir": crate::prompt::commands::global_dir().to_string_lossy().replace('\\', "/"),
-        "project_dir": crate::prompt::commands::project_dir(cwd)
+        "project_dir": crate::prompt::commands::project_dir(&cwd)
             .map(|p| p.to_string_lossy().replace('\\', "/")),
-        "commands": crate::prompt::commands::collect(cwd),
+        "commands": crate::prompt::commands::collect(&cwd),
     }))
     .into_response()
 }

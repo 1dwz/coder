@@ -106,7 +106,7 @@ impl McpManager {
         {
             let mut guard = self.servers.write().await;
             for s in guard.iter_mut() {
-                if targets.iter().any(|t| s.matches(t)) && !s.is_connected() {
+                if targets.iter().any(|t| s.matches(t)) && s.config.enabled && !s.is_connected() {
                     s.generation = s.generation.wrapping_add(1);
                     let gen = s.generation;
                     s.status = McpStatus::Connecting;

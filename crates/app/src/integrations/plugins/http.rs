@@ -24,18 +24,49 @@ pub(in crate::integrations::plugins) fn endpoint(base: &str, path: &str) -> Stri
 ///
 /// 变量已迁移到 invoke JSON body 的 `_coder.vars`；这里保留 session/cwd 头，
 /// 让旧插件继续获得会话上下文，同时不再把认证变量放进 header。
-fn apply_context_headers(
-    mut req: reqwest::RequestBuilder,
+///
+/// **头值必须是可见 ASCII**：工作目录含中文/控制字符时 `reqwest` 构造非法
+/// `HeaderValue` 会让整个 `send()` 返回 builder error（中文路径下所有插件调用失败）。
+/// 此时跳过该头并留痕；新插件从 body 的 `_coder.cwd` 取原值。
+pub(in crate::integrations::plugins) fn apply_context_headers(
+    req: reqwest::RequestBuilder,
     session_id: &str,
     cwd: &str,
 ) -> reqwest::RequestBuilder {
-    if !session_id.is_empty() {
-        req = req.header(HEADER_SESSION_ID, session_id);
+    let req = add_header(req, HEADER_SESSION_ID, session_id, "session_id");
+    add_header(req, HEADER_CWD, cwd, "工作目录")
+}
+
+fn add_header(
+    req: reqwest::RequestBuilder,
+    name: &'static str,
+    value: &str,
+    label: &str,
+) -> reqwest::RequestBuilder {
+    if value.is_empty() {
+        return req;
     }
-    if !cwd.is_empty() {
-        req = req.header(HEADER_CWD, cwd);
+    // 只发送可见 ASCII：`HeaderValue` 会接受 obs-text 字节，但非 ASCII 路径经 HTTP/1 头
+    // 发给对端多半乱码或触发超时；新插件从 body 的 `_coder.cwd` 拿原值。
+    if !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        tracing::warn!(
+            header = name,
+            "{} 含非可见 ASCII 字符，已跳过该头（新插件从 body._coder 读取原值）",
+            label
+        );
+        return req;
     }
-    req
+    match reqwest::header::HeaderValue::from_str(value) {
+        Ok(v) => req.header(name, v),
+        Err(_) => {
+            tracing::warn!(
+                header = name,
+                "{} 含不可入 HTTP 头的字符，已跳过该头（新插件从 body._coder 读取原值）",
+                label
+            );
+            req
+        }
+    }
 }
 
 /// 构造插件 invoke 的 JSON body。

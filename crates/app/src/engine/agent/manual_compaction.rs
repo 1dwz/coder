@@ -242,7 +242,10 @@ pub async fn preview(state: &SharedState, session_id: &str) -> anyhow::Result<se
         // 所以它是「状态说明」而不是「按钮启用条件」。
         "auto_threshold_reached": needs,
         "message_count": messages.len().saturating_sub(1),
-        "active_run": state.db.session_has_active_run(session_id)?,
+        "active_run": state
+            .db
+            .session_has_active_run(session_id)
+            .map_err(ServerFault::wrap)?,
     }))
 }
 

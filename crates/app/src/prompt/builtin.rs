@@ -104,19 +104,20 @@ macro_rules! system_parts {
 
 system_parts! {
     "base" => "<base>\n{{ base }}\n</base>\n\n",
-    "role" => "<role source=\"{{ role_source }}\">\n{{ role }}\n</role>\n\n\n",
+    "role" => "<role source=\"{{ role_source | xml_attr }}\">\n{{ role }}\n</role>\n\n\n",
     // `<rules>` 段不带属性（2026-12）：原先写的是 `scope="always" agents="AGENTS.md"`，
     // 那时段里只有 AGENTS.md。现在段里还有全局 / 工作区规则与机制说明，属性再说
     // 「只属于 AGENTS.md」就是错的——按属性判断段内容的读者会被误导。
     "rules" => "<rules>\n{{ rules }}\n\n{{ mechanism }}\n</rules>\n\n",
-    "memory" => "<memory scope=\"index\" path=\"{{ memory_root }}\">\n{{ memory }}\n</memory>\n\n",
+    "memory" => "<memory scope=\"index\" path=\"{{ memory_root | xml_attr }}\">\n{{ memory }}\n</memory>\n\n",
     "capabilities" => "<capabilities>\n{{ capabilities }}\n</capabilities>\n\n",
     // `<env>` 段装两件事：环境事实（上面那六行的正文，`env_text`）与本机认证 token 的
     // 虚拟标识清单（`{{ tokens }}`，见 `crate::security::tokens`）。后者是**独立变量**而不是拼进
     // `env_text`：`env_text` 的产物被 `refresh_env` 用作「模型热切换」时定位环境段的匹配键，
     // 它是 cwd 与模型事实的纯函数；token 清单的输入是另一个来源，混进去会让匹配键多一个
     // 隐藏维度。`tokens` 为空时这一段自然消失（`refresh_env` 的整段替换同时带上它）。
-    "env" => "<env cwd=\"{{ cwd }}\" os=\"{{ os }}\" arch=\"{{ arch }}\" shell=\"{{ shell }}\" model=\"{{ model_name }}\" vision=\"{{ vision }}\">\n{{ env }}\n{{ tokens }}\n</env>",
+    // 所有属性值都经 `xml_attr` 转义：模型名 / cwd 里的引号与换行不得逃出属性。
+    "env" => "<env cwd=\"{{ cwd | xml_attr }}\" os=\"{{ os | xml_attr }}\" arch=\"{{ arch | xml_attr }}\" shell=\"{{ shell | xml_attr }}\" model=\"{{ model_name | xml_attr }}\" vision=\"{{ vision | xml_attr }}\">\n{{ env }}\n{{ tokens }}\n</env>",
 }
 
 #[cfg(test)]

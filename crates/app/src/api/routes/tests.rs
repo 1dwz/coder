@@ -662,6 +662,124 @@ async fn 订阅起点快照先于任何重放帧() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **迟到订阅必须补回订阅前产生的事件**：连接建立时 run 还不在 manager 里（`subscribe` 为
+/// `None`），首次重放结束后 run 才被注册并产出事件——广播在订阅前发生，只落在 DB 里。
+/// 没有订阅后的 DB 补齐，这条事件在活跃期永远补不回来（界面丢内容/不流式）。
+///
+/// 反向对照：删掉 `if live.is_some() { catch_up_from_db(..) }` → 本用例在 5s 帧超时处红。
+#[tokio::test]
+async fn 迟到订阅后补齐订阅前的事件() {
+    let (state, dir) = crate::test_support::state("sse-late-sub");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "等待启动", None).unwrap();
+    db.append_run_event(
+        &run.id,
+        r#"{"type":"block_delta","block_id":"a","data":{"text":"首帧"}}"#,
+    )
+    .unwrap();
+
+    // 此刻 manager 里没有 entry：handler 的首帧重放能读到 a，但初始 subscribe 为 None。
+    let resp = runs::run_events(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        HeaderMap::new(),
+        AxumQuery(RunEventsQuery { since: None }),
+    )
+    .await;
+    let mut body = resp.into_body();
+    let first = read_sse_frame(&mut body).await;
+    assert!(first.contains("\"text\":\"首帧\""), "先收到重放帧: {first}");
+
+    // run 进入活跃（manager 里有 entry 了），只追加 DB 事件、不发广播：
+    // 模拟「订阅之前」落库的事件。
+    state
+        .runs
+        .ensure_active(&run.id, &sid)
+        .expect("注册活跃 entry");
+    db.append_run_event(
+        &run.id,
+        r#"{"type":"block_delta","block_id":"b","data":{"text":"迟到"}}"#,
+    )
+    .unwrap();
+
+    let next = read_sse_frame(&mut body).await;
+    assert!(
+        next.contains("\"text\":\"迟到\""),
+        "迟到订阅后必须从 DB 补齐订阅前的事件: {next}"
+    );
+    state.runs.finish(&run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **回退以 DB 活跃 run 为准**：刚落库但尚未注册内存 entry 的 pending run（以及重启恢复窗口）
+/// 也必须拒绝回退——否则会截掉即将执行的 run 的上下文历史。
+///
+/// 反向对照：删掉 `session_has_active_run` 那道检查 → 返回 200 且消息被删，本用例红。
+#[tokio::test]
+async fn 回退拒绝数据库里有活跃run的会话() {
+    let (state, dir) = crate::test_support::state("rewind-db-active");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let m = db
+        .insert_message(&sid, crate::platform::db::NewMessage::user("第一句"))
+        .unwrap();
+    let run = db.create_run(&sid, "待启动", None).unwrap();
+
+    let resp = super::runs::rewind_session(
+        State(state.clone()),
+        AxumPath(sid.clone()),
+        Json(super::runs::RewindReq { message_id: m.id }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "DB 里有 pending/running run 时必须拒绝回退"
+    );
+    assert!(
+        db.load_history(&sid).unwrap().iter().any(|x| x.id == m.id),
+        "被拒绝的回退不得截断消息"
+    );
+    db.finish_run_or_log(&run.id, "cancelled", None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 角色清单：不存在的 session_id 必须 404（读库失败 500），不能 200 默认角色。
+///
+/// 反向对照：去掉 `get_session` 检查 → 返回 200，本用例红。
+#[tokio::test]
+async fn 角色清单传不存在会话回404() {
+    let (state, dir) = crate::test_support::state("agents-missing-session");
+    let resp = super::agents::list_agents(
+        State(state),
+        Query(super::agents::AgentsQuery {
+            session_id: Some("no-such-session".into()),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/api/commands` 与 `/api/skills` 同口径：`session_id` 反查 cwd，会话不存在 404。
+///
+/// 反向对照：把 `list_commands` 改回只读 `q.cwd` → 不存在会话返回 200，本用例红。
+#[tokio::test]
+async fn 命令清单传不存在会话回404() {
+    let (state, dir) = crate::test_support::state("commands-missing-session");
+    let resp = super::catalog::list_commands(
+        State(state),
+        Query(files::RulesQuery {
+            cwd: String::new(),
+            session_id: "no-such-session".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 回归护栏：会话仍在跑时，`GET /messages` 不得把进行中的工具调用写成中断占位。
 ///
 /// 实测（2026-09-21）：进程一直活着，一个长工具尚未返回，刷新会话却看到

@@ -45,7 +45,7 @@ impl PluginManager {
         {
             let mut guard = self.plugins.write().await;
             for p in guard.iter_mut() {
-                if names.contains(&p.config.name) && !p.is_connected() {
+                if names.contains(&p.config.name) && p.config.enabled && !p.is_connected() {
                     p.generation = p.generation.wrapping_add(1);
                     let gen = p.generation;
                     p.status = PluginStatus::Connecting;
