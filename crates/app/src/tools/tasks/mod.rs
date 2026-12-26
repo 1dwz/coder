@@ -857,8 +857,10 @@ impl TaskManager {
             } else {
                 "failed"
             };
-            if tm_w.finish(&task_w, finish_status, code).is_some() {
-                // 兜底（Unix 与 Job 建不起来的 Windows）：按 pid 试一次。
+            // Windows 有 Job 守卫时 `finish` 置空 tree 已关句柄杀全组，此时再按旧 pid 调
+            // taskkill 会打到可能被复用的 pid；只有没有 Job 守卫（Unix / 建 Job 失败）才需兜底。
+            let had_job = lock_ok(&task_w.inner).tree.is_some();
+            if tm_w.finish(&task_w, finish_status, code).is_some() && !had_job {
                 if let Some(pid) = lock_ok(&task_w.inner).pid {
                     exec::kill_tree(pid);
                 }
@@ -889,7 +891,8 @@ impl TaskManager {
             // 会去杀一个**已被回收的 PID**——该 PID 可能已被系统分配给别的进程（误杀）。
             // 先 finish 则拿不到 Some 就不杀，窗口自然关闭。
             // 代价仅是「托盘状态早几毫秒变 timed_out」，而进程随即被真的终止。
-            if tm_t.finish(&task_t, "timed_out", None).is_some() {
+            let had_job = lock_ok(&task_t.inner).tree.is_some();
+            if tm_t.finish(&task_t, "timed_out", None).is_some() && !had_job {
                 if let Some(pid) = lock_ok(&task_t.inner).pid {
                     exec::kill_tree(pid);
                 }
