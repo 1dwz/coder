@@ -6,6 +6,7 @@
 .chat {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) auto;
   min-height: 0;
   min-width: 0;
@@ -16,6 +17,7 @@
   position: relative;
   min-height: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
 }
 
@@ -43,6 +45,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  margin-top: -12px;
   margin-bottom: -10px;
   font-size: var(--fs-xs);
   color: var(--text-faint);

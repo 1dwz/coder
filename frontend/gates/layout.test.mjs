@@ -155,6 +155,46 @@ t('⑧ 用户气泡靠底色 + 右对齐 + 内容宽（不靠边框）', () => {
   assert.match(bubble, /border-radius:/, '用户消息必须有圆角（气泡形态）')
 })
 
+t('⑨ 浮层菜单锚在输入区上方（不盖输入框、不被窗口底边裁掉）', () => {
+  const menu = rule(DESKTOP, '.composer__menu')
+  assert.match(
+    menu,
+    /bottom:\s*calc\(100%\s*\+\s*\d+px\)/,
+    '菜单必须从输入区底部向上展开（bottom: calc(100% + Npx)）',
+  )
+  assert.doesNotMatch(
+    menu,
+    /(^|[-\s])top:\s*\d+px/,
+    '菜单不能再用 top 锚定——输入区贴视口底边，向下展开会压住输入框并被窗口底边裁掉',
+  )
+  assert.match(menu, /max-height:\s*min\(/, '菜单必须限高（max-height: min(…, vh)），长列表不能顶出屏幕')
+})
+
+t('⑩ 主栏 / 对话区 / 视口显式声明 minmax(0,1fr) 列（窄屏不横向溢出）', () => {
+  for (const sel of ['.app__main', '.chat', '.chat__viewport']) {
+    assert.match(
+      rule(DESKTOP, sel),
+      /grid-template-columns:\s*minmax\(0,\s*1fr\)/,
+      `${sel} 必须声明 grid-template-columns: minmax(0, 1fr)——隐式 auto 列会按输入区 min-content 撑破视口（390px 实测 417px）`,
+    )
+  }
+  const narrow = media(900)
+  assert.match(narrow, /\.composer__row\s*\{/, '窄屏必须收紧工具栏间距')
+  assert.match(narrow, /\.composer__chip\s*\{[^}]*max-width:/, '窄屏必须收紧 chip（否则工具栏把整行撑宽）')
+})
+
+t('⑪ 窄屏抽屉是同一个 aside，不能把 .rail 再套一层', () => {
+  const sidebar = read('src/features/sidebar/Sidebar.tsx')
+  const app = read('src/app/App.tsx')
+  assert.match(sidebar, /rail\$\{open \? ' rail--open' : ''\}/, 'Sidebar 自己切换 rail--open 类')
+  assert.doesNotMatch(
+    app,
+    /className="rail rail--open"/,
+    'App 不能再把 .rail 套一层：内层会被窄屏 .rail{display:none} 隐藏，抽屉变空白',
+  )
+  assert.match(media(900), /\.rail--open\s*\{[^}]*display:\s*grid/, '窄屏 .rail--open 必须显式 display:grid')
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {

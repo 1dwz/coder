@@ -118,20 +118,19 @@ export function App() {
     }
   }
 
-  const sidebar = (
-    <Sidebar
-      sessions={sessions}
-      currentId={currentId}
-      onPick={(id) => go({ view: 'chat', id })}
-      onNew={(id) => go({ view: 'chat', id })}
-      onSettings={() => {
-        setTab('general')
-        go({ view: 'settings', id: currentId })
-      }}
-      onChanged={reloadSessions}
-      onClose={() => setDrawer(false)}
-    />
-  )
+  const sidebarProps = {
+    sessions,
+    currentId,
+    onPick: (id: string) => go({ view: 'chat', id }),
+    onNew: (id: string) => go({ view: 'chat', id }),
+    onSettings: () => {
+      setTab('general')
+      go({ view: 'settings', id: currentId })
+    },
+    onChanged: reloadSessions,
+    onClose: () => setDrawer(false),
+  }
+  const sidebar = <Sidebar {...sidebarProps} />
 
   return (
     <>
@@ -243,7 +242,7 @@ export function App() {
       {drawer ? (
         <>
           <div className="rail__scrim" onClick={() => setDrawer(false)} />
-          <div className="rail rail--open">{sidebar}</div>
+          <Sidebar {...sidebarProps} open />
         </>
       ) : null}
 

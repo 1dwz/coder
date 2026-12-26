@@ -137,12 +137,12 @@ export function Chat({
               row.kind === 'user' || row.kind === 'inserted' || row.kind === 'notice' || row.kind === 'ckpt'
             return (
               <div key={row.key} style={{ display: 'contents' }}>
+                <RowView row={row} session={session} onEdit={editMessage} />
                 {turnStart && callsInTurn > 0 ? (
                   <div className="turnbar">
                     <span className="turnbar__count">{callsInTurn} 次调用</span>
                   </div>
                 ) : null}
-                <RowView row={row} session={session} onEdit={editMessage} />
               </div>
             )
           })}

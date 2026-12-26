@@ -15,6 +15,7 @@ export function Sidebar({
   onSettings,
   onChanged,
   onClose,
+  open,
 }: {
   sessions: SessionRow[]
   currentId: string | null
@@ -23,6 +24,8 @@ export function Sidebar({
   onSettings: () => void
   onChanged: () => void
   onClose?: () => void
+  /** 窄屏抽屉形态：同一个 aside 直接换成 fixed 浮层（不能再套一层 .rail，否则内层被 display:none 隐掉）。 */
+  open?: boolean
 }) {
   const [query, setQuery] = useState('')
   const [creating, setCreating] = useState(false)
@@ -78,7 +81,7 @@ export function Sidebar({
   }
 
   return (
-    <aside className="rail" aria-label="会话">
+    <aside className={`rail${open ? ' rail--open' : ''}`} aria-label="会话">
       <div className="rail__top">
         <span className="rail__logo" aria-hidden="true">
           C

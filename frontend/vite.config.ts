@@ -36,7 +36,10 @@ export default defineConfig(({ command }) => ({
     // dev 直连生产实例（同源代理，避免 CORS 与 cookie 差异）。
     // 端口固定 5174：旧前端占 5173，两者并行是 M2–M7 的常态（ADR-16）。
     proxy: {
-      '/api': { target: 'http://127.0.0.1:7610', changeOrigin: false },
+      '/api': {
+        target: process.env.CODER_API_TARGET ?? 'http://127.0.0.1:7610',
+        changeOrigin: false,
+      },
     },
   },
   build: {

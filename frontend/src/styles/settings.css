@@ -404,6 +404,17 @@
   .composer {
     padding-inline: 16px;
   }
+  /* 窄屏工具栏：按钮与 chip 收紧，否则输入区整行把布局撑出视口（390px 实测宽 417px）。 */
+  .composer__menu {
+    left: 16px;
+  }
+  .composer__row {
+    gap: 4px;
+  }
+  .composer__chip {
+    max-width: 140px;
+    padding: 4px 9px;
+  }
   .set {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -416,5 +427,13 @@
   }
   .set__grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 触屏没有 hover：只靠 :hover 才显形的操作（编辑消息 / 删除会话）要常驻。 */
+@media (hover: none) {
+  .msg__tools,
+  .rail__del {
+    opacity: 0.75;
   }
 }

@@ -96,9 +96,10 @@ function clampText(t: string, max = 60_000): string {
 }
 
 export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaultOpen?: boolean }) {
-  const [open, setOpen] = useState(defaultOpen)
-  const meta = metaOf(data)
   const view = data.view ?? data.tool
+  // 交付结果（finish_task）本身就是最终答复：默认展开，不把交付物藏在一次点击后面。
+  const [open, setOpen] = useState(defaultOpen || view === 'finish_task')
+  const meta = metaOf(data)
   // `finish_task` 的交付结论：`result.blocks` 是宿主装配后的权威形态（含模型不写的 `files` 改动段），
   // 不是数组才退回 `args.blocks`。展开区只有这几种出口，**没有一条**落到 JSON dump：
   // 有块 → 卡片；失败 → 错误文案（没带文案也要说「未成功」）；成功但没块 → 一句可读提示。
