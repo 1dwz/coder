@@ -57,7 +57,7 @@ summary: 真实 token 只住 <数据目录>/tokens.txt 与实际执行；其余�
 |---|---|
 | `tools::BuiltinTools::execute` | 入参还原 + 结果遮蔽（`output` / `error`）+ 洗 `stored` 落盘副本 |
 | `engine::agent::tool_round` | 结果再遮蔽一次——MCP / 插件 / 队友 / 收尾这些**不经过** execute |
-| `platform::db::messages::insert_message_on` / `platform::db::runs::insert_tool_row_after` | 落库闸：写 `messages` / 工具行之前洗一遍。**用户把真值贴进聊天框**那条路不经过任何工具漏斗，而 `messages` 是长期留存的唯一副本 |
+| `platform::db::messages::insert_message_on` / `platform::db::runs::insert_tool_row_after` / `platform::db::runs::finish_run` 补写 / `platform::db::inputs::push_run_input` | 落库闸：写 `messages` / 工具行 / 终态补写的未消费输入 / `run_inputs` 之前洗一遍。**用户把真值贴进聊天框或纠偏框**那条路不经过任何工具漏斗，而 `messages`、`run_inputs`（回显/重启恢复/终态转写）都是长期留存的唯一副本 |
 | `llm::http::build_request_with` | 整份消息再遮蔽一次——发往上游的最后一道闸 |
 
 再遮蔽是幂等的，串三次的代价只是一次读盘。
