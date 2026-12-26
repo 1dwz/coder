@@ -253,12 +253,13 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 
 `bootstrap()` 依次：打开 DB → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP
 client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` →
-**登记后台任务终态回调**（`background_inject::deliver`，见 §6.4）→
-拉起三个常驻任务（维护 / MCP watch / 插件 watch）。
+**登记后台任务终态回调**（`background_inject::deliver`，见 §6.4）与 spawn hook。
+**常驻任务不在 bootstrap 拉起**。
 
-回到 `main` 后：`recover_runs`（续跑重启前未完成的任务）→ `engine::goal::stop::resume_active_goals`
-（与 Qoder 一致是**空实现**：目标不随重启自动续跑，只能由用户 `/goal resume` 或再发一句话驱动）→ 绑监听 → `ensure_token`（口令）
-→ 合并路由并挂鉴权门 → `spawn_lan_supervisor`（第四个常驻任务）→ `serve_swappable` 进入 accept 循环。
+回到 `main` 后：绑监听（端口占用直接失败退出，不消耗恢复次数）→ `ensure_token`（口令）→
+合并路由并挂鉴权门 → `recover_after_restart`（`recover_runs` + `resume_active_goals`，后者与 Qoder
+一致是空实现：目标不随重启自动续跑）→ `activate`（拉起维护 / 模型同步 / 定时任务 / MCP watch /
+插件 watch 五个常驻任务）→ `spawn_lan_supervisor`（第六个常驻任务）→ `serve_swappable` 进入 accept 循环。
 
 ### 6.2 非典型的 HTTP 服务：`serve_swappable`
 
@@ -273,11 +274,13 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 - 对端地址由这里手工注入 `ConnectInfo`，鉴权门靠它区分本机与同网段设备（漏注入会让
   本机也 401，是响亮的失败而非静默放行）。
 
-### 6.3 四个常驻任务（都经 `resident::drive`）
+### 6.3 六个常驻任务（都经 `resident::drive`）
 
 | 任务 | 职责 | 间隔 |
 | --- | --- | --- |
 | maintenance | 回收过期落盘文件（命令输出、粘贴）、孤儿活跃 entry、DB 空间与 WAL | 分钟级 |
+| model_sync | 已授权本机网关的模型周期同步 | 分钟级 |
+| schedule | 定时任务到点检查 | 20 秒 |
 | mcp_watch | `mcp.json` 指纹热重载（差量对账） | 秒级 |
 | plugin_watch | `plugins.json` 指纹热重载 | 秒级 |
 | lan_supervisor | 读 `lan_enabled` 并就地切换监听器 | 秒级 |
@@ -415,7 +418,7 @@ MCP 的项目层因此是一张**根注册表**（不是启动期那一个根）
   `PUT /api/settings` 带 `deny_unknown_fields`，写错字段名立刻 422 而不是静默丢掉。
 - **提示**：错误在各分区行内显示；`aborted`（用户自己取消）不弹。
 
-细则与反向对照见 `.coder/memory/前端布局与可读性.md`。
+细则与反向对照见 `.coder/memory/前端实现要点.md` 与 `.coder/memory/前端总览.md`。
 
 ### 9.3 会话级读数必须带归属
 

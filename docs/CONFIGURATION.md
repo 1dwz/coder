@@ -30,7 +30,7 @@
 `general` 通用、`models` 模型、`agents` 角色、`inventory` 能力、`ext` 扩展、
 `schedules` 定时、`runtime` 运行。权威清单在
 `frontend/src/features/settings/Settings.tsx::TABS`，
-布局契约与验收方法见 `.coder/memory/前端布局与可读性.md`。
+布局契约与验收方法见 `.coder/memory/前端实现要点.md` 与 `.coder/memory/前端总览.md`。
 
 **分区键**：URL 只带会话（`/settings?s=<id>`），分区是组件本地状态；未知 key 一律落 `general`，不白屏。
 
@@ -272,7 +272,7 @@ Model ID / 地址过滤视图，不改变保存时的全量列表）。
 **当前前端（2026-12 重写后）有「保存」按钮**：`Models.tsx` 的改动先留在组件 state，点「保存」
 一次性 `PUT /api/settings`（`llm_models` + `llm_active`）。旧树「无底部保存按钮、逐项操作即写」的形态已随重写删除；
 设置 → 通用当前只有外观（本地浏览器偏好）与只读局域网读数，没有技能目录、提问超时或目标预算输入。
-落盘时机与理由见 `.coder/memory/前端布局与可读性.md` 的「写回时机」一节。
+落盘时机与理由见 `.coder/memory/前端总览.md` 与 `.coder/memory/前端实现要点.md`。
 - 三个辅助调用（标题 `title.rs`、指令优化 `polish.rs`、上下文压缩摘要 `engine/agent/compaction.rs`）
   **都不自己设 `max_tokens`**，只透传模型配置的那个值（未设 = 不写该字段、由上游决定）。
   长度改在结果侧封顶：标题 24 字符、改写 20 000 字符；摘要不封顶（它永远比原文短）。
@@ -505,7 +505,7 @@ system 消息 = 一份 minijinja 模板（prompt::builtin::SYSTEM_TEMPLATE）把
 
 > 2026-10-23 之前它们是 `crates/app/resources/{prompt,rules}/*.md`，其中 `how-to-write-agent`
 > 一份正文不在提示词里、靠启动时落盘到 `<数据目录>/builtin-rules/` 供模型按路径读取。
-> 该目录与整套落盘/覆盖机制已删除（旧副本由启动时的 `paths::purge_legacy_builtin_rules` 清掉）。
+> 该目录与整套落盘/覆盖机制已删除（旧副本清理动作 `purge_legacy_builtin_rules` 也已删除，不再兼容旧副本）。
 
 - **改文案 = 改常量**：`cargo` 跟踪 `prompt/builtin.rs` 与 `Default.md`（`include_str!`），改动自动触发重编，
   不存在「改了 md 忘了重建」；但**没重新构建部署就等于没改**（用户在跑旧二进制）。
@@ -1566,7 +1566,7 @@ curl -s -X POST http://127.0.0.1:7610/api/schedules \
 
 ### 数据与有界性
 
-- 表 `scheduled_tasks`（schema v15）：上限 100 条，判据在插入语句里（`INSERT … SELECT … WHERE COUNT(*) < N`），
+- 表 `scheduled_tasks`（属于当前 schema 世代，版本号以 `platform/db/sessions.rs::SCHEMA_VERSION` 为准）：上限 100 条，判据在插入语句里（`INSERT … SELECT … WHERE COUNT(*) < N`），
   删除即精确释放。
 - 到点检查在常驻任务 `schedule` 里（`/api/health` 的 `residents[]` 可查）：间隔 20 秒、单轮最多触发 20 条。
 - run 的状态**不抄进本表**：列表查询 `LEFT JOIN runs` 现取，`runs` 是唯一作者。
@@ -1901,8 +1901,8 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 - **模型入口（主要）**：首轮上下文里的「可用命令」段会逐条列出**触发条件**，模型对照用户的话自行路由，
   命中就调 `use_command(name=命令名)` 把指引读进来，再按指引推进——**用户无需输入任何斜杠命令**。
   例：用户说「我想添加一个导出功能」→ 命中某条自建命令的触发条件 → 模型先读它再开工。
-- **人的入口**：输入区打 `/` 会列出全部命令（分组「流程命令」），选中即插入 `/命令名 `；发送时该命令的
-  完整指引随消息注入（`/命令名 后面的文字` 就是任务描述）。同名时**技能优先**（你的领域技能优先于命令）。
+- **人的入口**：输入区打 `/` 只列出**命令**（当前前端不列技能、无分组标题），选中即插入 `/命令名 `；发送时该命令的
+  完整指引随消息注入（`/命令名 后面的文字` 就是任务描述）。同名时**后端分发技能优先**（你的领域技能优先于命令）。
 
 **两层叠放**（同名以后加载者为准，项目级 > 全局）：
 
@@ -2553,7 +2553,8 @@ pwsh ./build.ps1 -Local -SkipFrontend   # 本机编译且前端源码未改动�
 
 三条约束（都是踩过的坑）：
 
-1. **云端编的是 HEAD，不是工作树**：未提交改动不在产物里，脚本遇到脏工作树直接拒绝（`-AllowDirty` 放行并告警）。
+1. **云端编的是 HEAD，不是工作树**：未提交改动不在产物里，脚本遇到脏工作树直接拒绝
+   （`pwsh ./tools/cloud-build.ps1 -AllowDirty` 放行并告警；`build.ps1` 本身没有该开关）。
 2. **`frontend/dist` 必须先于任何 cargo 步骤存在**：`crates/app/src/api/routes/mod.rs` 用
    `#[folder = "../../frontend/dist"]` 把 dist 编进 exe（rust-embed），dist 缺失时 clippy / test / build
    **全部**编译失败。所以 frontend 是独立 job，两个 Windows job 都 `needs` 它。
@@ -2571,7 +2572,8 @@ pwsh ./build.ps1 -Local -SkipFrontend   # 本机编译且前端源码未改动�
 - 缓存属于**仓库 + ref**：迭代期不要改仓库名或换分支，换了 = 缓存清零，下一轮又是冷跑
   （冷跑是热跑的十几倍）。产物下载到本地后云端只留 2 天（artifact 池是账户级 500MB）。
 - **纯文档 / 规则 / 记忆的提交不触发编译**（`paths-ignore: **.md / .coder/** / docs/**`）：
-  它们不进二进制，编一遍只是白烧额度。这种情况要重编就显式 `pwsh ./build.ps1 -Rerun`。
+  它们不进二进制，编一遍只是白烧额度。这种情况要重编就显式 `pwsh ./tools/cloud-build.ps1 -Rerun`
+  （`build.ps1` 没有 `-Rerun` 开关）。
 
 ### 门禁步骤（`gates.ps1` 是唯一实现）
 

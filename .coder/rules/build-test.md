@@ -10,8 +10,8 @@
 
 - **本机 release 编译会吃满 12 核、桌面卡顿**——这是编译搬到云端的唯一理由，也是 `cpu-guard.ps1`
   存在的原因（限流只是把痛苦摊长、构建慢 20%，不是解法）。只有 `-Local` 才走本机路径。
-- **云端编的是 HEAD，不是工作树**：未提交改动不在产物里，脚本遇到脏工作树直接拒绝；
-  `-AllowDirty` 可放行，但产物不含那些改动。
+- **云端编的是 HEAD，不是工作树**：未提交改动不在产物里，脚本遇到脏工作树直接拒绝
+  （`tools/cloud-build.ps1 -AllowDirty` 可放行，但产物不含那些改动；`build.ps1` 没有该开关）。
 - **产物校验三层，任一不过就拒部署**：`build-info.json` 的 sha == 本地 HEAD、云端未标记 dirty、
   二进制里含短 sha（`CODER_BUILD` 是 `option_env!` 编进去的字符串）。
   **短 sha 一律取 `build-info.json.short` 去搜，不要拿本地 `git rev-parse --short`**：它的位数
@@ -94,7 +94,8 @@
 ## 前端改动的验证顺序
 
 `cd frontend` → `npm run typecheck`（**不可省**，vite build 只转译不查类型）→ `npm test` →
-`npm run test:e2e` → `npm run build`。云端路径下这套在 `gates.yml`（`-WithGates`）与
+`npm run build`（旧 `npm run test:e2e` / `gates/e2e-smoke.mjs` 已随 2026-12 前端重写删除；真实网关链路用
+`tools/e2e/coder-e2e.mjs`）。云端路径下 typecheck/test/build 在 `gates.yml`（`-WithGates`）与
 `build-windows.yml` 的 `frontend` job 里跑。真实界面验收用 `node tools/cdp-shot.mjs [url] [out.png]`；
 门禁读 CSS/源码前**必须先剥注释**。
 

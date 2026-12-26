@@ -44,6 +44,10 @@ summary: 溢出识别必须排除限流（误判会永久改掉活动上下文�
 **400 分类的判据必须用未加 `"{status}: "` 前缀的脱敏正文**：`says_rate_limit` 的
 `starts_with("throttling error:")` / `"service unavailable:"` 在带前缀时失配，会让
 `Throttling Error: too many tokens` 被先判成溢出（触发压缩甚至落库硬裁剪）。
+**流式响应不是 SSE 时的兼容阶梯**（`fallback_events_from_non_sse`）：内嵌错误必须返回原 `LlmError`
+分类（Overflow/Auth/RateLimit/Server）、网关错误页按 `Server` 报；不得吞成 `None` 让外层降级成
+`Incomplete` 断流。流空闲超时按**最后一条 data 事件**计时（`sleep_until` 截止时刻仅在有 data 事件时
+刷新）：上游每 <180s 发一条 `: keep-alive` 注释帧不得无限重置计时。
 
 ## 折叠网关：418 是瞬时、403 是拒绝
 

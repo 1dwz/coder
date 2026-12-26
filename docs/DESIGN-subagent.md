@@ -106,9 +106,9 @@
 
 ## 4. 角色参数（`request_teammate(role=…)`）
 
-- 入口模式（能在新建会话里选）有八个：`coder`（缺省）、`orchestrator`、`architect`、
+- 入口模式（能在新建会话里选）有十个：`coder`（缺省）、`code`、`ask`、`orchestrator`、`architect`、
   `debug`、`full-auto`、`python`、`ahk`、`system-prompt-for-engineers`；`reviewer` / `researcher`
-  是派发专用。八个入口里除 `orchestrator` 外都能被派成队友。
+  是派发专用。十个入口里 `orchestrator` 与 `ask`（均显式 `dispatchable: false`）不可派发，其余可派成队友。
 - **「存在」不等于「能当队友」**：能否派发是角色文件 frontmatter 的 `dispatchable`（缺省 true，
   只有显式 `false` 才不可派发；唯一解析实现 `roles::dispatchable_of`）。`orchestrator.md` 写
   `false` ——队友会话不下发队友工具，它「不亲自写代码、全靠派活」的正文没有出口；靠与操作者
