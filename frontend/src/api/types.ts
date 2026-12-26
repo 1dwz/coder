@@ -44,6 +44,8 @@ export type Msg = {
   surface_seq?: number | null
   created_at: string
   render?: RenderIntent | null
+  /** 已提交但尚未落成消息（`/messages` 的 `pending_inputs`，id 为负）。 */
+  pending?: boolean
 }
 
 export type Run = {
@@ -59,12 +61,12 @@ export type QueueItem = {
 }
 
 export type Goal = {
-  objective?: string
-  status?: string
-  turns?: number
-  max_turns?: number
-  tokens?: number
-  token_budget?: number
+  objective: string
+  status: string
+  turns_used: number
+  max_turns: number
+  tokens_used: number
+  token_budget?: number | null
   [k: string]: unknown
 }
 
@@ -79,7 +81,6 @@ export type Tokens = {
   cache_hit_permille: number
 }
 
-export type FileEntry = { path: string; [k: string]: unknown }
 export type CommandCfg = { name: string; description?: string; source?: string; [k: string]: unknown }
 
 export type ModelCfg = {
@@ -328,13 +329,42 @@ export type Health = {
 
 /** 待办一项（`todo::execute` 的 `json!` 键：`id` / `content` / `status`）。 */
 export type TodoItem = { id: string; content: string; status: string }
+/** `GET /api/sessions/:id/git`（`workspace::git::report` 的三种形状，消费方必须分流处理）。 */
+export type GitCounts = {
+  changed: number
+  staged: number
+  unstaged: number
+  untracked: number
+  conflicted: number
+}
+
+export type GitFile = {
+  path: string
+  x: string
+  y: string
+  orig?: string | null
+  untracked?: boolean
+  conflicted?: boolean
+}
+
 export type GitView = {
-  branch?: string
-  ahead?: number
-  behind?: number
-  clean?: boolean
-  changes?: { xy?: string; path?: string }[]
-  [k: string]: unknown
+  ok: boolean
+  repo?: boolean
+  root?: string | null
+  branch?: string | null
+  detached?: boolean
+  oid?: string | null
+  upstream?: string | null
+  ahead?: number | null
+  behind?: number | null
+  scope?: string
+  scope_known?: boolean
+  out_of_scope?: number
+  counts?: GitCounts
+  files?: GitFile[]
+  more?: number
+  reason?: string
+  error?: string
 }
 /**
  * 队友名册的一行（`subagent::report::list` 的 `teammates[]`）。

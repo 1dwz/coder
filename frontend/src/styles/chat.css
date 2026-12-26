@@ -81,6 +81,11 @@
   white-space: pre-wrap;
 }
 
+/* 已提交、尚未落成消息（`/messages` 的 pending_inputs）：虚线提示它不是可编辑历史行。 */
+.msg--pending {
+  border: 1px dashed color-mix(in srgb, var(--warn) 55%, transparent);
+}
+
 .msg__tag {
   display: block;
   margin-bottom: 4px;

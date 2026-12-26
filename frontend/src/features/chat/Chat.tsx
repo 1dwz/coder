@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import { fmtClock } from '../../text/fmt'
 import { describeError } from '../../state/hooks'
-import type { LiveState } from '../../api/sse'
+import { liveBlockLanded, type LiveState } from '../../api/sse'
 import { buildRows, type Row } from './rows'
 import type { Goal, Msg, QueueItem, SessionRow } from '../../api/types'
 import { AssistantMessage, CheckpointRow, NoticeRow, ToolGroup, UserMessage } from './Message'
@@ -16,6 +16,7 @@ import { ToolCard, type ToolData } from './ToolCard'
 export function Chat({
   session,
   messages,
+  pendingInputs,
   msgError,
   live,
   queue,
@@ -29,6 +30,7 @@ export function Chat({
 }: {
   session: SessionRow
   messages: Msg[]
+  pendingInputs: Msg[]
   msgError: string | null
   live: LiveState | null
   queue: QueueItem[]
@@ -46,11 +48,10 @@ export function Chat({
   const [retryErr, setRetryErr] = useState<string | null>(null)
   const [queueActErr, setQueueActErr] = useState<string | null>(null)
 
-  const { rows, calls } = useMemo(() => buildRows(messages), [messages])
-  const persisted = live?.persisted
+  const { rows, calls } = useMemo(() => buildRows([...messages, ...pendingInputs]), [messages, pendingInputs])
   const liveBlocks = useMemo(
-    () => (live ? live.blocks.filter((b) => !persisted?.has(b.id)) : []),
-    [live, persisted],
+    () => (live ? live.blocks.filter((b) => !liveBlockLanded(live, b.id, messages)) : []),
+    [live, messages],
   )
   const running = live?.status === 'running'
   const askBlock = liveBlocks.find(
@@ -87,17 +88,26 @@ export function Chat({
     if (next === null) return
     const text = next.trim()
     if (!text) return
+    let rewound = false
     try {
       await api.rewind(session.id, m.id)
+      rewound = true
       await api.chat(session.id, text)
-      onRefetch()
-      onSessions()
     } catch (e) {
       window.alert(describeError(e))
+    } finally {
+      // rewind 成功后服务端已截断后续历史：无论新消息是否提交成功都要重拉，
+      // 否则界面继续显示已被删掉的旧历史。
+      if (rewound) {
+        onRefetch()
+        onSessions()
+      }
     }
   }
 
-  const goalDone = goal && ['done', 'blocked'].includes(String(goal.status ?? ''))
+  const goalDone = goal && ['complete', 'blocked'].includes(String(goal.status ?? ''))
+  const goalTurns = Number(goal?.turns_used ?? 0)
+  const goalMaxTurns = Number(goal?.max_turns ?? 0)
 
   return (
     <div className="chat">
@@ -273,7 +283,8 @@ export function Chat({
               {String(goal.objective ?? '')}
             </span>
             <span>
-              {String(goal.status ?? '')} · 第 {Number(goal.turns ?? 0)}/{Number(goal.max_turns ?? 0)} 轮
+              {String(goal.status ?? '')} ·{' '}
+              {goalMaxTurns < 0 ? `第 ${goalTurns} 轮（不限）` : `第 ${goalTurns}/${goalMaxTurns} 轮`}
             </span>
             <Button size="sm" tone="ghost" onClick={onGoal}>
               刷新
@@ -346,10 +357,11 @@ function RowView({
   session: SessionRow
   onEdit: (m: Msg) => void
 }) {
-  if (row.kind === 'user') return <UserMessage m={row.m} onEdit={onEdit} />
-  if (row.kind === 'inserted') return <UserMessage m={row.m} inserted />
+  if (row.kind === 'user')
+    return <UserMessage m={row.m} pending={row.pending} onEdit={row.pending ? undefined : onEdit} />
+  if (row.kind === 'inserted') return <UserMessage m={row.m} inserted pending={row.pending} />
   if (row.kind === 'assistant') return <AssistantMessage m={row.m} head={row.head} />
-  if (row.kind === 'notice') return <NoticeRow m={row.m} label={row.label} />
+  if (row.kind === 'notice') return <NoticeRow m={row.m} label={row.label} pending={row.pending} />
   if (row.kind === 'ckpt') return <CheckpointRow m={row.m} />
   void session
   return <ToolGroup items={row.items} />

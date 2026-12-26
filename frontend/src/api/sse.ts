@@ -19,8 +19,10 @@ export type LiveState = {
   runId: string
   status: RunStatus
   blocks: LiveBlock[]
-  /** 已落成消息行的块 id（这些块不再由 live 渲染）。 */
+  /** 订阅起点快照声明已落库的块 id（历史行承载，不再渲染 live 副本）。 */
   persisted: Set<string>
+  /** 实时 `block_persisted`：块 id → 落库后的 messages.id（等历史重拉跨过这一行再摘）。 */
+  pendingPersist: Map<string, number>
   retry: { kind: string; attempt: number; maxAttempts: number; nextAt: string; message: string } | null
   streamError: string | null
   /** 本会话此刻是否在等用户作答（ask_user_question 阻塞）。 */
@@ -37,10 +39,30 @@ export function emptyLive(runId: string): LiveState {
     status: 'running',
     blocks: [],
     persisted: new Set<string>(),
+    pendingPersist: new Map<string, number>(),
     retry: null,
     streamError: null,
     pendingAsk: false,
   }
+}
+
+/**
+ * live 块是否已经由历史承载、可以从 live 层摘掉。
+ *
+ * - 快照声明的块直接由历史承载（订阅起点已在库里）；
+ * - 实时 `block_persisted` 声明的块要等历史重拉跨过它的 `messages.id`：等于该行已到，
+ *   大于该行说明它已被压缩取代（历史同样不再显示它）。重拉失败时旧列表仍小于该 id，
+ *   live 副本继续留着——不能因为一次失败让内容从界面上消失。
+ */
+export function liveBlockLanded(
+  live: LiveState,
+  blockId: string,
+  messages: { id: number }[],
+): boolean {
+  if (live.persisted.has(blockId)) return true
+  const mid = live.pendingPersist.get(blockId)
+  if (mid === undefined) return false
+  return messages.some((m) => m.id >= mid)
 }
 
 /** 给当前 live（或新建的空 live）挂上流错误；下一条成功事件会把它清回 null。 */
@@ -172,9 +194,16 @@ export function applyEvent(
     }
     case 'block_persisted': {
       const ids = Array.isArray(ev.block_ids) ? (ev.block_ids as string[]) : []
-      const persisted = new Set(prev.persisted)
-      for (const id of ids) persisted.add(id)
-      state = { ...state, persisted }
+      const mid = typeof ev.message_id === 'number' && Number.isFinite(ev.message_id) ? ev.message_id : null
+      if (mid !== null) {
+        const pendingPersist = new Map(prev.pendingPersist)
+        for (const id of ids) pendingPersist.set(id, mid)
+        state = { ...state, pendingPersist }
+      } else {
+        const persisted = new Set(prev.persisted)
+        for (const id of ids) persisted.add(id)
+        state = { ...state, persisted }
+      }
       effects.push('refetch', 'sessions')
       break
     }

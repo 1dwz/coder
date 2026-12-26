@@ -23,16 +23,18 @@ function imagesOf(m: Msg): string[] {
 export function UserMessage({
   m,
   inserted,
+  pending,
   onEdit,
 }: {
   m: Msg
   inserted?: boolean
+  pending?: boolean
   onEdit?: (m: Msg) => void
 }) {
   const imgs = imagesOf(m)
   return (
-    <div className={`msg ${inserted ? 'msg--inserted' : 'msg--user'}`}>
-      {inserted ? <span className="msg__tag">运行中插入</span> : null}
+    <div className={`msg ${inserted ? 'msg--inserted' : 'msg--user'}${pending ? ' msg--pending' : ''}`}>
+      {pending ? <span className="msg__tag">待生效</span> : inserted ? <span className="msg__tag">运行中插入</span> : null}
       {m.content ? <span>{m.content}</span> : null}
       {imgs.length > 0 ? (
         <div className="msg__images">
@@ -77,13 +79,14 @@ export function AssistantMessage({ m, head }: { m: Msg; head: boolean }) {
   )
 }
 
-export function NoticeRow({ m, label }: { m: Msg; label: string }) {
+export function NoticeRow({ m, label, pending }: { m: Msg; label: string; pending?: boolean }) {
   const text = (m.content ?? '').replace(/^⟦ctx⟧\s*/, '')
   const firstLine = text.split('\n').find((l) => l.trim()) ?? '（空）'
   return (
     <details className="notice">
       <summary style={{ cursor: 'pointer', listStyle: 'none' }}>
-        <span className="badge">{label}</span> {firstLine.slice(0, 90)}
+        <span className="badge">{label}</span> {pending ? <span className="msg__tag">待生效</span> : null}{' '}
+        {firstLine.slice(0, 90)}
       </summary>
       <div style={{ marginTop: 10, whiteSpace: 'pre-wrap', fontSize: 'var(--fs-xs)', color: 'var(--text-faint)' }}>
         {text}

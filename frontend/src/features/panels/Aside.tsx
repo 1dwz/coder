@@ -88,6 +88,18 @@ export function Aside({
   const g: GitView | null = git.data ?? null
   const h = health.data
 
+  const gitHeadline = git.error
+    ? '—'
+    : !g
+      ? '—'
+      : g.ok === false
+        ? '读取失败'
+        : g.repo === false
+          ? '非仓库'
+          : (g.branch ?? '—')
+  const gitCounts = g?.counts
+  const gitFiles = g?.files ?? []
+
   const kill = async (id: string) => {
     setKilling(id)
     setKillErr(null)
@@ -215,7 +227,7 @@ export function Aside({
       <section className="card">
         <div className="card__head">
           <span className="card__title">Git</span>
-          <span className="card__meta">{git.error ? '—' : g?.branch ?? '—'}</span>
+          <span className="card__meta">{gitHeadline}</span>
         </div>
         {!sid ? (
           <p className="set__rowhint">未选择会话</p>
@@ -223,14 +235,28 @@ export function Aside({
           <LoadError label="读取工作区状态" error={git.error} onRetry={git.reload} />
         ) : !g ? (
           <p className="set__rowhint">读取中…</p>
+        ) : g.ok === false ? (
+          <LoadError label="读取 Git 状态" error={g.error ?? '后端未给出原因'} onRetry={git.reload} />
+        ) : g.repo === false ? (
+          <p className="set__rowhint">{g.reason ?? '这个工作区不在 git 仓库里'}</p>
         ) : (
           <>
-            <p className="set__rowhint">{g.clean ? '工作区干净' : `${g.changes?.length ?? 0} 个改动`}</p>
+            <p className="set__rowhint">
+              {!gitCounts
+                ? '后端未给出改动计数'
+                : gitCounts.changed > 0
+                  ? `${gitCounts.changed} 个改动（已暂存 ${gitCounts.staged} · 未暂存 ${gitCounts.unstaged} · 未跟踪 ${gitCounts.untracked}${gitCounts.conflicted ? ` · 冲突 ${gitCounts.conflicted}` : ''}）`
+                  : '工作区干净'}
+              {typeof g.out_of_scope === 'number' && g.out_of_scope > 0
+                ? ` · 工作区外还有 ${g.out_of_scope} 条未计入`
+                : ''}
+              {typeof g.more === 'number' && g.more > 0 ? ` · 还有 ${g.more} 条未列出` : ''}
+            </p>
             <ul className="list" style={{ marginTop: 8 }}>
-              {(g.changes ?? []).slice(0, 12).map((c, i) => (
-                <li key={i} className="gitrow">
-                  <span className="gitrow__xy">{c.xy ?? ''}</span>
-                  <span className="gitrow__path">{c.path ?? ''}</span>
+              {gitFiles.slice(0, 12).map((c) => (
+                <li key={c.path} className="gitrow">
+                  <span className="gitrow__xy">{`${c.x}${c.y}`.replaceAll('.', '·')}</span>
+                  <span className="gitrow__path">{c.path}</span>
                 </li>
               ))}
             </ul>

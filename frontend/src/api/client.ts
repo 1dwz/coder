@@ -13,7 +13,6 @@
 import type {
   AgentsView,
   CommandCfg,
-  FileEntry,
   GitView,
   Goal,
   Health,
@@ -151,7 +150,14 @@ export const api = {
   compactPreview: (id: string) =>
     get<{ dropped?: number }>(`/api/sessions/${encodeURIComponent(id)}/compact`),
   compactNow: (id: string) =>
-    post<{ ok?: boolean; dropped?: number }>(`/api/sessions/${encodeURIComponent(id)}/compact`),
+    post<{
+      compacted: boolean
+      dropped_count?: number
+      tokens_before?: number
+      tokens_after?: number
+      summary_id?: number | null
+      reason?: string
+    }>(`/api/sessions/${encodeURIComponent(id)}/compact`),
   activeRun: (id: string) =>
     get<{ run: { id: string; status: string } | null }>(
       `/api/sessions/${encodeURIComponent(id)}/active-run`,
@@ -179,8 +185,9 @@ export const api = {
     del<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/queue/${qid}`),
 
   // ---- 目录 / 补全 ----
+  /** 返回裸字符串数组（`api/routes/files.rs::list_files` 的 `Json(files)`）。 */
   files: (sessionId: string, query: string) =>
-    get<{ files: FileEntry[] }>(`/api/files?${q({ session_id: sessionId, q: query })}`),
+    get<string[]>(`/api/files?${q({ session_id: sessionId, q: query })}`),
   commands: (cwd: string) => get<{ commands: CommandCfg[] }>(`/api/commands?${q({ cwd })}`),
   previewFile: (sessionId: string, path: string, line?: number) =>
     get<{ path: string; text?: string; lines?: { no: number; text: string }[] }>(

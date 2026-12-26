@@ -31,15 +31,16 @@ export function App() {
     [sessions, currentId],
   )
 
-  const { messages, error: msgError, reload: reloadMessages } = useMessages(currentId)
+  const { messages, pendingInputs, error: msgError, reload: reloadMessages } = useMessages(currentId)
+  const { goal, error: goalError, reload: reloadGoal } = useGoal(currentId)
   const { live, reloadToken } = useRun(session?.active_run?.id ?? null, (e) => {
     if (e === 'sessions') reloadSessions()
+    else if (e === 'goal') reloadGoal()
   })
   const { queue, error: queueError, reload: reloadQueue } = useQueue(
     currentId,
     Boolean(session?.active_run),
   )
-  const { goal, error: goalError, reload: reloadGoal } = useGoal(currentId)
   const { tokens, error: tokensError } = useTokens(currentId)
 
   // 落库事件到达 → 重拉消息（live 层只声明「已成历史」，不自己拼历史）
@@ -190,6 +191,7 @@ export function App() {
               key={session.id}
               session={session}
               messages={messages}
+              pendingInputs={pendingInputs}
               msgError={msgError}
               live={live}
               queue={queue}

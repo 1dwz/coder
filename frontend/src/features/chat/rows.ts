@@ -2,11 +2,11 @@
 import type { Msg } from '../../api/types'
 
 export type Row =
-  | { kind: 'user'; m: Msg; key: string; head: boolean }
-  | { kind: 'inserted'; m: Msg; key: string; head: boolean }
+  | { kind: 'user'; m: Msg; key: string; head: boolean; pending?: boolean }
+  | { kind: 'inserted'; m: Msg; key: string; head: boolean; pending?: boolean }
   | { kind: 'assistant'; m: Msg; key: string; head: boolean }
   | { kind: 'tools'; items: Msg[]; key: string }
-  | { kind: 'notice'; m: Msg; key: string; label: string; turnHead: boolean }
+  | { kind: 'notice'; m: Msg; key: string; label: string; turnHead: boolean; pending?: boolean }
   | { kind: 'ckpt'; m: Msg; key: string; turnHead: boolean }
 
 export type TurnInfo = { calls: number }
@@ -63,17 +63,18 @@ export function buildRows(msgs: Msg[]): { rows: Row[]; calls: Map<string, TurnIn
     const key = `m-${m.id}`
     if (m.role === 'user') {
       const kind = m.kind ?? ''
+      const pending = m.pending === true
       const inserted = kind === 'input'
       const notice = kind === 'context' || kind === 'goal_continuation' || kind === 'goal_objective' || kind === 'goal_resumed' || kind === 'goal_notice' || kind === 'background_task' || kind === 'subagent_result'
       turnKey = key
       sawAssistantInTurn = false
       calls.set(key, { calls: 0 })
       if (notice) {
-        rows.push({ kind: 'notice', m, key, label: NOTICE_LABEL[kind] ?? '上下文', turnHead: true })
+        rows.push({ kind: 'notice', m, key, label: NOTICE_LABEL[kind] ?? '上下文', turnHead: true, pending })
       } else if (inserted) {
-        rows.push({ kind: 'inserted', m, key, head: true })
+        rows.push({ kind: 'inserted', m, key, head: true, pending })
       } else {
-        rows.push({ kind: 'user', m, key, head: true })
+        rows.push({ kind: 'user', m, key, head: true, pending })
       }
       continue
     }

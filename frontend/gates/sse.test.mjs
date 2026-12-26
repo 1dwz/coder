@@ -13,7 +13,7 @@
  */
 import assert from 'node:assert/strict'
 
-import { applyEvent, emptyLive, openRun, withStreamError } from '../src/api/sse.ts'
+import { applyEvent, emptyLive, liveBlockLanded, openRun, withStreamError } from '../src/api/sse.ts'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -191,6 +191,31 @@ t('⑥ openRun 把 SSE id 当 seq 传入：notice 幂等、onerror 上报且下�
   } finally {
     globalThis.EventSource = prev
   }
+})
+
+t('⑦ 实时 block_persisted 等历史重拉跨过那一行才摘 live；快照直接摘', () => {
+  let live = applyEvent(emptyLive('r1'), {
+    type: 'block_start',
+    block_id: 't1',
+    block_type: 'tool',
+    data: { tool: 'x' },
+  }).state
+  live = applyEvent(live, {
+    type: 'block_persisted',
+    message_id: 42,
+    block_ids: ['t1'],
+  }).state
+  assert.equal(live.persisted.has('t1'), false, '实时落库不得在历史重拉到该行之前直接摘掉 live 副本')
+  assert.equal(live.pendingPersist.get('t1'), 42)
+  assert.equal(liveBlockLanded(live, 't1', [{ id: 41 }]), false, '历史还停在落库行之前时 live 必须留着')
+  assert.equal(liveBlockLanded(live, 't1', [{ id: 42 }]), true, '历史已包含该行')
+  assert.equal(liveBlockLanded(live, 't1', [{ id: 50 }]), true, '该行已被压缩取代（历史已跨过它）')
+
+  const snapshot = applyEvent(emptyLive('r2'), {
+    type: 'blocks_persisted',
+    blocks: { t9: 7 },
+  }).state
+  assert.equal(liveBlockLanded(snapshot, 't9', []), true, '订阅起点快照直接判为由历史承载')
 })
 
 let failed = 0

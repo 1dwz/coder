@@ -81,19 +81,26 @@ export function useSessions(): {
   return { sessions: data ?? [], error, conn, reload }
 }
 
-/** 一条会话的完整可见历史。 */
+/** 一条会话的完整可见历史（含已提交但尚未落成消息的待生效补入输入）。 */
 export function useMessages(sid: string | null): {
   messages: Msg[]
+  pendingInputs: Msg[]
   error: string | null
   reload: () => void
 } {
   const { data, error, reload } = usePoll(
-    async () => (sid ? (await api.messages(sid)).messages : []),
+    async () =>
+      sid ? await api.messages(sid) : { messages: [], pending_inputs: [] },
     [sid],
     0,
     Boolean(sid),
   )
-  return { messages: data ?? [], error, reload }
+  return {
+    messages: data?.messages ?? [],
+    pendingInputs: data?.pending_inputs ?? [],
+    error,
+    reload,
+  }
 }
 
 /**

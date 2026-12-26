@@ -8,6 +8,17 @@ import type { CommandCfg, SessionRow } from '../../api/types'
 import { Button, Spinner } from '../../components/kit'
 import { useModelMenu } from './ModelMenu'
 
+/** 分块转 base64：整张图一次 `String.fromCharCode(...bytes)` 会在约 10 万字节以上栈溢出。 */
+function toBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf)
+  let bin = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(bin)
+}
+
 /** 草稿按会话隔离，切来切去不丢（模块级，随页面生命周期存活）。 */
 const DRAFTS = new Map<string, string>()
 
@@ -58,16 +69,21 @@ export function Composer({
     async (q: { kind: '@' | '/'; text: string }) => {
       try {
         if (q.kind === '@') {
-          const r = await api.files(session.id, q.text)
-          setFiles(r.files.map((f) => f.path).slice(0, 12))
+          const files = await api.files(session.id, q.text)
+          setFiles(files.slice(0, 12))
         } else {
           const r = await api.commands(session.cwd)
           setCommands(r.commands ?? [])
         }
         setPick(0)
-      } catch {
-        setFiles([])
-        setCommands([])
+      } catch (e) {
+        if (q.kind === '@') {
+          setFiles([])
+          setNotice(`读取文件候选失败：${describeError(e)}`)
+        } else {
+          setCommands([])
+          setNotice(`读取命令候选失败：${describeError(e)}`)
+        }
       }
     },
     [session.id, session.cwd],
@@ -86,7 +102,7 @@ export function Composer({
         key: f,
         title: `@${f}`,
         hint: '文件',
-        apply: () => setDraftBoth(`${draft}@${f} `.replace(/@[^\s@]*$/, `@${f} `)),
+        apply: () => setDraftBoth(draft.replace(/@[^\s@]*$/, `@${f} `)),
       }))
     }
     return commands
@@ -125,9 +141,12 @@ export function Composer({
         setNotice(`图片 ${f.name} 超过 8MB，已跳过`)
         continue
       }
-      const buf = await f.arrayBuffer()
-      const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)))
-      next.push({ part: { mime: f.type || 'image/png', data: b64 }, url: URL.createObjectURL(f) })
+      try {
+        const buf = await f.arrayBuffer()
+        next.push({ part: { mime: f.type || 'image/png', data: toBase64(buf) }, url: URL.createObjectURL(f) })
+      } catch (e) {
+        setNotice(`读取图片 ${f.name} 失败：${describeError(e)}`)
+      }
     }
     if (next.length) setImages((p) => [...p, ...next])
   }
@@ -203,8 +222,12 @@ export function Composer({
     setNotice('正在压缩上下文…')
     try {
       const r = await api.compactNow(session.id)
-      setNotice(`已压缩${typeof r?.dropped === 'number' ? ` ${r.dropped} 条` : ''}`)
-      onRefetch()
+      if (r.compacted) {
+        setNotice(`已压缩${typeof r.dropped_count === 'number' ? ` ${r.dropped_count} 条` : ''}`)
+        onRefetch()
+      } else {
+        setNotice(`未压缩：${r.reason || '没有可压缩的内容'}`)
+      }
     } catch (e) {
       setNotice(describeError(e))
     } finally {
