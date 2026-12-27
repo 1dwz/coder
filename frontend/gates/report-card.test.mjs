@@ -29,7 +29,7 @@ registerHooks({
   },
 })
 
-const { foldFiles, planReport, SMALL_CHANGE_LINES } = await import('../src/features/chat/report-plan.ts')
+const { foldFiles, planFromTool, planReport, SMALL_CHANGE_LINES } = await import('../src/features/chat/report-plan.ts')
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const CARD_SRC = readFileSync(join(ROOT, 'src/features/chat/ReportCard.tsx'), 'utf8')
@@ -113,6 +113,50 @@ t('⑦ 结论状态徽章只在折叠状态行出现一次（展开区不重复�
     '折叠状态行要承接结论状态徽章',
   )
   assert.match(TOOL_SRC, /view !== 'finish_task' \? \(/, 'finish_task 展开区不再重复工具原名')
+})
+
+t('⑧ 未知块降级渲染：文本 / 表格两条路，内容不丢', () => {
+  const text = planReport({
+    status: 'done',
+    blocks: [{ t: 'chart', title: '自定义', v: '纵向对比', items: ['一', { label: '二' }] }],
+  })
+  assert.equal(text.blocks.length, 1, '未知块不得整块消失')
+  assert.equal(text.blocks[0].kind, 'text')
+  assert.equal(text.blocks[0].title, '自定义')
+  assert.match(text.blocks[0].text, /纵向对比/)
+  assert.match(text.blocks[0].text, /一/)
+  assert.match(text.blocks[0].text, /二/)
+
+  const table = planReport({ blocks: [{ t: 'weird', head: ['项', '值'], rows: [['a', 'b']] }] })
+  assert.equal(table.blocks[0].kind, 'table')
+  assert.deepEqual(table.blocks[0].head, ['项', '值'])
+  assert.deepEqual(table.blocks[0].rows, [['a', 'b']])
+
+  const scalar = planReport({ blocks: [{ t: 'unknown', value: '只写了 value' }] })
+  assert.equal(scalar.blocks[0].kind, 'text')
+  assert.match(scalar.blocks[0].text, /只写了 value/)
+
+  // 权威结果里的未知块也走同一降级（不是只对 args 预览生效）。
+  const fromTool = planFromTool({}, { ok: true, status: 'done', blocks: [{ t: 'chart', v: '结果里的未知块' }] })
+  assert.equal(fromTool.blocks[0].kind, 'text')
+  assert.match(fromTool.blocks[0].text, /结果里的未知块/)
+})
+
+t('⑨ 自然语言回退预览：result / 整串 args 都能出卡', () => {
+  const r = planReport({ status: 'done', result: '一句话结论' })
+  assert.equal(r.blocks.length, 1)
+  assert.equal(r.blocks[0].kind, 'text')
+  assert.equal(r.blocks[0].text, '一句话结论')
+  assert.equal(r.status, 'done')
+
+  const s = planReport('直接一句')
+  assert.equal(s.blocks[0].text, '直接一句')
+
+  const t = planFromTool('直接一句', null)
+  assert.equal(t.blocks[0].text, '直接一句')
+
+  const empty = planReport({ status: 'done' })
+  assert.equal(empty.blocks.length, 0, '没有 blocks 也没有可回退文本时不得编造内容')
 })
 
 let failed = 0

@@ -2065,7 +2065,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `background_wait` / `background_output` / `background_kill` | 后台任务等待 / 读输出 / 终止。`background_wait` 默认等 120s、上限 86400s，**`timeout_secs=0` = 等到任务终态**（上限为任务剩余执行时限）；自己处理取消并先注销 waiter 再 settle（终态交付不因竞态丢失）；`background_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
 | `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
 | `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status}]` 整份替换上一份；`status` 取 `pending` / `in_progress` / `completed` / `cancelled`，同刻只允许一个 `in_progress`）。多步任务先建清单再动手，每完成一项就更新；一步就能办完的事不建 |
-| `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。参数只有 `{status, blocks[]}` 两项（见 §6.4.1），渲染成一张**结论卡**显示在对话末尾（见 §6.4）；本轮正文原样留在对话流里，不折叠 |
+| `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。支持结构化 `{status?, blocks[]}` 与自然语言回退 `{status?, result}`（`status` 缺省 done），渲染成一张**结论卡**显示在对话末尾（见 §6.4）；本轮正文原样留在对话流里，不折叠 |
 | `use_skill` / `use_command` | `use_skill` 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段；`use_command` 加载命令指引，清单见上下文的「可用命令」段 |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 | `get_goal` / `create_goal` / `update_goal` | 持久目标的读写（见 §2.15）：`get_goal` 只读；`create_goal` 只在用户/系统**显式要求**时新建，已有未完成目标时失败；`update_goal` 只能标记 `complete` / `blocked` / `paused`（`paused` 必须来自用户明确要求），恢复与预算状态由用户或宿主控制。三个工具在 `goal_enabled` 关闭时**完全不下发** |
@@ -2166,21 +2166,37 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
   普通工具行，让用户看见它没成功。判据是结果里的 `ok:true` **且** `finished:true`，
   与后端 `engine::agent::last_finish_result` 同口径。
 
-#### 6.4.1 块列表（v4，2026-11）
+#### 6.4.1 块列表（v4，2026-11；2026-12 加入自然语言回退）
 
-报告形状**只有一种**：`{status, blocks[]}`——两项都在**外层**，没有 `summary`，也没有
-`report` 包装层（2026-11 操作者要求删除）。`status` 取 `done` / `partial` / `blocked`，
-`blocks` 是非空数组，**第一块就是用户读到的开头**。
+报告的主形状是 `{status?, blocks[]}`：没有 `summary`，也没有 `report` 包装层（2026-11 操作者要求删除）。
+`status` 取 `done` / `partial` / `blocked`，**可省略（缺省 `done`）**，并把常见同义词
+（`completed` / `成功` / `部分完成` / `失败` 等）归一；`blocks` 是非空数组，**第一块就是用户读到的开头**。
+
+**自然语言回退**（2026-12，对齐 Roo Code `attempt_completion` / Gemini CLI `complete_task` 的
+单字符串交付工具）：小模型写不好嵌套 DSL 时，可直接传 `{status?, result: "结论正文"}`（也认
+`text` / `content` / `message` / `answer` / `output` 等近义键），或直接把整段结论作为参数
+字符串 / 把 blocks 数组作为参数。`result` 会被落成一个 `md` 块；`blocks` 同时存在时以 `blocks` 为准。
+
+**形状宽容只到「抖动」为止**：`blocks` / `items` 是转义过的 JSON 字符串、单个块对象没包数组、
+块字段用了近义键（`type` / `kind`、`text` / `content`、`items` / `entries`）、块 `t` 用了别名
+（`markdown` → `md`、`paragraph` → `text`、`warning` → `note`）、字符串块 → `text` 块，
+都在本地归一；**解不开的 JSON 字符串仍报错**（不得把解析失败静默当成成功）。
+每次失败都回给模型可执行的修正提示：同时给出最简写法 `SIMPLE_HINT` 与结构化写法 `SHAPE_HINT`。
 
 `blocks` 里的块**整体都没内容**（正文、条目、表头、行全空）时同样会被拒：空块本身保留
-（带 `title` 的空分组是有意的分组标题），但一份渲染出来一个像素都没有的卡不算交付。
+（带 `title` 的空分组是有意的分组标题），但一份渲染出来一个像素都没有的卡不算交付；
+若同时给了 `result`，则回退到 `result` 文本。
 
-> 旧字段不解析：`report` / `summary` 传进来会被忽略，只有外层 `status` 与 `blocks` 生效。
-> `SHAPE_HINT` 只用于报错文案。
+> 旧 `report` 包装：`{report: {blocks}}` / `report` 数组 / `report` 字符串会被容忍（不丢旧调用）；
+> `summary` 仅作为自然语言回退的兼容键，**模型侧文案不出现这个词**（`tools::desc_tests` 把守）。
+> `SHAPE_HINT` 与 `SIMPLE_HINT` 只用于报错文案。
 >
-> 模型侧指令（`finish::report_contract` 加 `PURPOSE` / 两个可照抄示例 / 写作规则）是
+> 模型侧指令（`finish::report_contract` 加 `PURPOSE` / 可照抄示例 / 写作规则）是
 > **九行块词汇表加示例**，不写否定句——描述里连 `summary` 这个词都不出现，
-> 免得模型照着它写。
+> 免得模型照着它写。工具 schema 的 `status` / `result` / `blocks` 都可选（无 `required`），
+> 小模型可以直接传 `result`。未知块 `t` 两端都有降级出口：后端 `take_unknown` 原样保留
+> `v` / `items` / 表格字段，前端 `report-plan.ts` 降级成文本或表格，`ReportCard.tsx` 的
+> `default` 再兑底成可读文本（不抛错）；门禁 `finish-blocks.test.mjs` ⑤ 把守。
 
 `blocks` **顺序即渲染顺序**（前后端都不排序），块数不设上限。每块的 `t` 是渲染器名：
 

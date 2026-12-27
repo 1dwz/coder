@@ -511,15 +511,12 @@ pub(super) async fn execute_tool_round(
                         // 为什么在 `finish::execute` 之前：门禁的判据是「跑没跑过」，
                         // 与结论文本无关；先拒可以省掉一次解析，也让模型看到的错误只有
                         // 一条（「先跑验证」），而不是先被告知「block 的 v 字段为空」。
-                        let requested = args
-                            .get("status")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
+                        let requested = crate::engine::finish::requested_status(&args);
                         match crate::engine::verification::gate(
                             &state.db,
                             session_id,
                             sink.run_id(),
-                            requested,
+                            &requested,
                         ) {
                             Err(msg) => Ok(serde_json::json!({ "ok": false, "error": msg })),
                             Ok(()) => {

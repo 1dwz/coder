@@ -105,6 +105,21 @@ t('④ report_contract() 文案里九种块都出现', () => {
   )
 })
 
+t('⑤ 未知块两端都有降级出口（不报错、不崩卡）', () => {
+  const card = READ(CARD)
+  const plan = READ(KINDS)
+  const rust = READ(BACKEND)
+  assert.ok(!/assertNever\s*\(\s*block\s*\)/.test(card), 'ReportCard 不得让未知块抛 assertNever')
+  assert.match(card, /default:\s*\{/, 'ReportCard.tsx 的 default 分支必须降级渲染未知块')
+  assert.match(card, /report__unknown/, '未知块降级必须有可见的兜底样式类')
+  assert.match(plan, /default:\s*\{/, 'report-plan.ts 的 default 分支必须把未知 t 降级成已知块')
+  assert.match(rust, /fn take_unknown/, '后端必须保留未知 t 的原样保留路径')
+  assert.ok(
+    !rust.includes('fn normalize_block(raw: &Value) -> Result<Value, String> {\n    let obj = raw.as_object()'),
+    'normalize_block 不得退回「未知 t 直接报错」的旧形态',
+  )
+})
+
 let failed = 0
 for (const [name, fn] of cases_) {
   try {

@@ -1,12 +1,12 @@
 /**
  * `finish_task` 的交付卡片：把 `report-plan.ts` 归一好的块画出来。
  *
- * 只吃 `Report`，不碰原始参数——九种块各一个渲染器，未知 `t` 在归一化时已经降级成
- * `text`，所以这里没有「其他」分支。
+ * 只吃 `Report`，不碰原始参数——九种块各一个渲染器；未知 `t` 在归一化（`report-plan.ts`）
+ * 时已降级成文本或表格，这里再加一层 `default` 兜底：万一运行时冒出未知 `kind`，
+ * 也只画一段可读文本，绝不让整张交付卡抛错。
  *
- * 漏写一档必须**编译不过**（而不是运行时画出一个没正文的块）：`tsconfig` 没开
- * `noImplicitReturns`，光靠「九档都手写了」不构成判据，所以末尾的 `assertNever` 把
- * 「所有档都覆盖」变成一次真实的类型检查。
+ * 枚举覆盖由 `frontend/gates/finish-blocks.test.mjs` ② 做机械比对（九种块与后端
+ * `BLOCK_TYPES` 双向相等）；`default` 只承接未来新增的未知块。
  *
  * **`text` 与 `md` 走同一条 Markdown 管线**（`renderMarkdown`：marked + DOMPurify）。
  * 理由：模型读到的契约里 `text` 明写「支持 `行内代码` 与 **粗体**」——用纯文本渲染会把
@@ -27,14 +27,6 @@ import { foldFiles, SMALL_CHANGE_LINES, type BlockView, type CheckItem, type Fil
 
 /** 检查项的记号：通过 / 不通过 / 只报读数。 */
 const CHECK_MARK = { true: '✓', false: '✗' } as const
-
-/**
- * 穷尽检查：`block` 在这里已被窄化成 `never`，一旦 `BlockView` 多出没写 `case` 的一档，
- * 这一行就是编译错误（`tsconfig` 没有 `noImplicitReturns`，不靠它就只是「恰好写全了」）。
- */
-function assertNever(block: never): never {
-  throw new Error(`未处理的交付块：${JSON.stringify(block)}`)
-}
 
 function Block({ block, onPeek }: { block: BlockView; onPeek?: (path: string, line?: number) => void }) {
   return (
@@ -114,8 +106,12 @@ function Body({ block, onPeek }: { block: BlockView; onPeek?: (path: string, lin
           {block.text}
         </p>
       )
-    default:
-      return assertNever(block)
+    default: {
+      // 未知块兜底降级：不假设 `kind` 之外还有 `text`，序列化整块交给用户辨认。
+      const raw = block as unknown as { text?: unknown }
+      const text = typeof raw?.text === 'string' ? raw.text : ''
+      return <pre className="report__unknown">{text || JSON.stringify(block as unknown)}</pre>
+    }
   }
 }
 

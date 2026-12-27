@@ -1,5 +1,17 @@
 # 变更记录
 
+- **`finish_task` 小模型友好：支持 `result` 自然语言回退、可省 status、宽容块形状与可执行错误提示（2026-12-28）**。
+
+  1. 参照主流完成工具（Roo Code `attempt_completion` / Gemini CLI `complete_task` 只收单个 `result` 字符串；
+     OpenAI Codex / Claude Code 没有单独的 finish 工具、以最终正文收尾），新增自然语言回退：`{status?, result}`、
+     `text` / `content` / `message` 等近义键、整串 args 与数组 args 都可交付（落成 `md` 块）；`status` 可省略（缺省 done）
+     并接受常见同义词。工具 schema 的 `status`/`result`/`blocks` 均为可选（无 `required`）。
+  2. 放宽入参形状：块字段近义名（`type`/`kind`、`text`/`content`、`items`/`entries`）、块类型别名（`markdown` → `md`、
+     `paragraph` → `text`、`warning` → `note` 等）、字符串块、缺失 `t` 的推断；**解不开的 JSON 字符串仍报错**；
+     每次失败同时给出 `SIMPLE_HINT` 与 `SHAPE_HINT` 可执行修正提示。验证门禁改读同一份 status 归一。
+  3. 前端交付卡：`report-plan.ts` 兼容自然语言回退与未知块降级（文本 / 表格 / 散字段），`ReportCard.tsx` 的
+     `default` 改为可读文本兜底（不再 `assertNever` 抛错）；补 `finish-blocks.test.mjs` ⑤ 与 `report-card.test.mjs` ⑧⑨。
+
 - **内置角色池精简为 7 个通用工程角色，领域专用角色改由用户在 `Agents/` 自建（2026-12-28）**。
 
   对照主流 agent 产品的内置角色池（Claude Code Explore / Plan / general-purpose，OpenCode build / plan / general / explore，Codex default / explorer / worker，Gemini CLI codebase_investigator / cli_help / generalist，Roo Code Code / Ask / Architect / Debug / Orchestrator）：

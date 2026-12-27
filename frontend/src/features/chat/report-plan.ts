@@ -2,8 +2,9 @@
  * `finish_task` 的交付结论 → 可渲染的报告（纯函数：不含 JSX、不碰 DOM、不读时间）。
  *
  * 契约在服务端 `crates/app/src/engine/finish.rs`（`CONTRACT_VERSION = 4`）：
- * `{status: 'done' | 'partial' | 'blocked', blocks: [{t, title?, …}]}`，九种块
- * （`text` / `list` / `checks` / `files` / `kv` / `table` / `code` / `md` / `note`）。
+ * 结构化形状 `{status?, blocks: [{t, title?, …}]}`（九种块：`text` / `list` / `checks` /
+ * `files` / `kv` / `table` / `code` / `md` / `note`），以及自然语言回退 `{result}`
+ * （或整串 args）。未知 `t` 不丢——服务端放行、前端 `default` 降级为文本或表格。
  *
  * ## 为什么要容错
  *
@@ -124,18 +125,50 @@ function scalar(v: unknown): string {
   return ''
 }
 
-/** 正文取词：`v` → `text` → 空（老格式把正文写在 `text` 里）。 */
+/** 正文取词：`v` → `text` → `content` → `body` → `value` → `message` → `markdown`（与后端容忍面一致）。 */
 function bodyOf(o: Record<string, unknown>): string {
-  const v = scalar(o.v)
-  return v || scalar(o.text)
+  for (const k of ['v', 'text', 'content', 'body', 'value', 'message', 'markdown', 'md']) {
+    const s = scalar(o[k])
+    if (s) return s
+  }
+  return ''
+}
+
+/** 自然语言回退字段（与后端 `RESULT_KEYS` 同面，仅用于 result 尚未到达时的预览）。 */
+const RESULT_KEYS = [
+  'result',
+  'text',
+  'content',
+  'message',
+  'answer',
+  'output',
+  'final',
+  'response',
+  'body',
+  'markdown',
+  'md',
+  'summary',
+] as const
+
+function fallbackTextOf(o: Record<string, unknown>): string {
+  for (const k of RESULT_KEYS) {
+    const s = scalar(o[k])
+    if (s) return s
+  }
+  if (isObj(o.report)) return fallbackTextOf(o.report)
+  if (typeof o.report === 'string') {
+    const t = o.report.trim()
+    if (t && !t.startsWith('[') && !t.startsWith('{')) return t
+  }
+  return ''
 }
 
 function titleOf(o: Record<string, unknown>): string {
-  return scalar(o.title)
+  return scalar(o.title) || scalar(o.heading)
 }
 
 function langOf(o: Record<string, unknown>): string {
-  return scalar(o.lang).slice(0, 24)
+  return (scalar(o.lang) || scalar(o.language)).slice(0, 24)
 }
 
 function toneOf(o: Record<string, unknown>): Tone {
@@ -265,8 +298,10 @@ function kvItems(v: unknown): KvItem[] {
  */
 function tableOf(o: Record<string, unknown>): { head: string[]; rows: string[][] } {
   const cell = (c: unknown) => asString(c).trim()
-  const head = asArray(o.head).map(cell)
-  const rows = asArray(o.rows).map((row) => {
+  const rawHead = o.head ?? o.headers ?? o.columns
+  const rawRows = o.rows ?? o.data
+  const head = asArray(rawHead).map(cell)
+  const rows = asArray(rawRows).map((row) => {
     if (Array.isArray(row)) return row.map(cell)
     // 行本身也可能是字符串化的一维数组（同一个抖动）；单值行当单列表格（不丢整行）。
     const parsed = typeof row === 'string' ? tryParse(row) : undefined
@@ -282,10 +317,70 @@ function tableOf(o: Record<string, unknown>): { head: string[]; rows: string[][]
   return { head, rows: aligned }
 }
 
+/** 块类型别名（与后端 `canonical_block_type` 同面，仅用于 result 尚未到达时的 args 预览）。 */
+const KIND_ALIASES: Record<string, BlockKind> = {
+  txt: 'text',
+  paragraph: 'text',
+  plain: 'text',
+  content: 'text',
+  body: 'text',
+  section: 'text',
+  summary: 'text',
+  markdown: 'md',
+  snippet: 'code',
+  pre: 'code',
+  shell: 'code',
+  bash: 'code',
+  command: 'code',
+  console: 'code',
+  terminal: 'code',
+  bullets: 'list',
+  bullet: 'list',
+  bullet_list: 'list',
+  steps: 'list',
+  items: 'list',
+  check: 'checks',
+  checklist: 'checks',
+  verification: 'checks',
+  tests: 'checks',
+  test: 'checks',
+  file: 'files',
+  changes: 'files',
+  changed_files: 'files',
+  modified_files: 'files',
+  diff: 'files',
+  keyvalue: 'kv',
+  key_value: 'kv',
+  fields: 'kv',
+  properties: 'kv',
+  props: 'kv',
+  metrics: 'kv',
+  pairs: 'kv',
+  tbl: 'table',
+  grid: 'table',
+  notice: 'note',
+  hint: 'note',
+  tip: 'note',
+  info: 'note',
+  alert: 'note',
+  warning: 'note',
+  warn: 'note',
+  success: 'note',
+  error: 'note',
+  err: 'note',
+}
+
+function kindOf(raw: Record<string, unknown>): string {
+  const t = scalar(raw.t) || scalar(raw.type) || scalar(raw.kind) || scalar(raw.block_type) || scalar(raw.blockType)
+  const key = t.trim().toLowerCase()
+  if ((BLOCK_KINDS as readonly string[]).includes(key)) return key
+  return KIND_ALIASES[key] ?? key
+}
+
 /** 一块 → 视图。返回 `null` = 画不出内容（**整块跳过**，不留零像素块）。 */
 function oneBlock(raw: unknown): BlockView | null {
   if (!isObj(raw)) return null
-  const t = scalar(raw.t)
+  const t = kindOf(raw)
   const title = titleOf(raw) || undefined
   const text = bodyOf(raw)
   switch (t) {
@@ -316,40 +411,33 @@ function oneBlock(raw: unknown): BlockView | null {
       const { head, rows } = tableOf(raw)
       return head.length > 0 || rows.length > 0 || title ? { kind: 'table', title, head, rows } : null
     }
-    // 未知 t（含缺失 t）：服务端放行、前端降级成文本。带 `title` 的空块保留
-    // ——它是有意的分组标题（`finish.rs` 的「空块本身保留」）。
+    // 未知 t（含缺失 t）：服务端放行、前端降级渲染。有 `head`/`rows` 的按表格画，
+    // 否则正文 + items 行；都不能为空时才保留 `title`（它是有意的分组标题）。
     //
     // `items` 不能丢：后端 `take_unknown` 会原样保留它，`has_visible_content` 也把非空
     // `items` 算作可见内容——所以 `{"t":"weird","items":["条目一"]}` 是**后端会接受**的交付。
-    // 只读 `v` / `text` 会让这种块整块消失，最后只能退回 JSON dump。
     default: {
-      const lines = unknownItems(raw.items)
-      const body = text || lines.join('\n')
+      const { head, rows } = tableOf(raw)
+      if (head.length > 0 || rows.length > 0) return { kind: 'table', title, head, rows }
+      const lines = unknownItems(raw)
+      const body = [text, lines.join('\n')].filter(Boolean).join('\n') || unknownFields(raw)
       return body || title ? { kind: 'text', title, text: body } : null
     }
   }
 }
 
-/**
- * 未知 `t` 的 `items` → 文本行。
- *
- * 条目形状不归这里定（模型写什么都可能），所以按「能取出哪一格就用哪一格」的顺序取：
- * 字符串 / `{v}` / `{text}` / `{label}` / `{path}`；都不是就看能不能序列化成一行
- * ——宁可显示一个普通对象，也不让整块消失（后端 `take_unknown` 已把它原样收下了）。
- *
- * 序列化要截断：结论卡不截断正文，但这里是「猜不出语义的原始条目」，一整份嵌套 JSON
- * 会把卡片撑成一团乱码（前 200 字符足够让人认出「这是我自己写的那个对象」）。
- */
-function unknownItems(v: unknown): string[] {
+/** 未知块的 items 来源（比后端更宽容：items / entries / list / children / values）。 */
+function unknownItems(raw: Record<string, unknown>): string[] {
+  const source = raw.items ?? raw.entries ?? raw.list ?? raw.children ?? raw.values
   const out: string[] = []
-  for (const it of asArray(v)) {
+  for (const it of asArray(source)) {
     if (typeof it === 'string') {
       const s = it.trim()
       if (s) out.push(`· ${s}`)
       continue
     }
     if (isObj(it)) {
-      const s = bodyOf(it) || scalar(it.label) || scalar(it.path)
+      const s = bodyOf(it) || scalar(it.label) || scalar(it.path) || scalar(it.k)
       if (s) {
         out.push(`· ${s}`)
         continue
@@ -358,10 +446,33 @@ function unknownItems(v: unknown): string[] {
       if (json && json !== '{}') out.push(`· ${json.length > 200 ? `${json.slice(0, 200)}…` : json}`)
       continue
     }
-    const raw = scalar(it)
-    if (raw) out.push(`· ${raw}`)
+    const rawScalar = scalar(it)
+    if (rawScalar) out.push(`· ${rawScalar}`)
   }
   return out
+}
+
+/** 未知块里认不出语义的散字段：逐行列出，保证不整块消失（长值截 200 字）。 */
+function unknownFields(o: Record<string, unknown>): string {
+  const skip = new Set([
+    't', 'type', 'kind', 'block_type', 'blockType', 'title', 'heading', 'head', 'headers', 'columns',
+    'rows', 'data', 'items', 'entries', 'list', 'children', 'values', 'v', 'text', 'content', 'body',
+    'value', 'message', 'markdown', 'md',
+  ])
+  const out: string[] = []
+  for (const [k, v] of Object.entries(o)) {
+    if (skip.has(k)) continue
+    const s = scalar(v)
+    if (s) {
+      out.push(`· ${k}: ${s.length > 200 ? `${s.slice(0, 200)}…` : s}`)
+      continue
+    }
+    if (isObj(v) || Array.isArray(v)) {
+      const json = JSON.stringify(v)
+      if (json && json !== '{}' && json !== '[]') out.push(`· ${k}: ${json.length > 200 ? `${json.slice(0, 200)}…` : json}`)
+    }
+  }
+  return out.join('\n')
 }
 
 /**
@@ -369,8 +480,27 @@ function unknownItems(v: unknown): string[] {
  * **无法归一时返回 `blocks: []`**，调用方据此退回通用视图（不会出现空白卡）。
  */
 export function planReport(args: unknown): Report {
+  if (typeof args === 'string') {
+    const text = args.trim()
+    return {
+      status: null,
+      blocks: text ? [{ kind: 'text', text }] : [],
+      authoritative: false,
+    }
+  }
+  if (Array.isArray(args)) return { status: null, blocks: blocksOf(args), authoritative: false }
   if (!isObj(args)) return { status: null, blocks: [], authoritative: false }
-  return { status: statusOf(args), blocks: blocksOf(args.blocks), authoritative: false }
+  const rawBlocks =
+    args.blocks ??
+    (isObj(args.report) ? args.report.blocks : undefined) ??
+    (Array.isArray(args.report) ? args.report : undefined)
+  let blocks = blocksOf(rawBlocks)
+  // 自然语言回退预览：没有 blocks 时读 result / text / content / …（与后端同一回退面）。
+  if (blocks.length === 0) {
+    const text = fallbackTextOf(args)
+    if (text) blocks = [{ kind: 'text', text }]
+  }
+  return { status: statusOf(args), blocks, authoritative: false }
 }
 
 /**
@@ -400,9 +530,10 @@ export function planFromTool(args: unknown, result: unknown): Report {
       : { status: null, blocks: [], authoritative: true, failed: true }
   }
   const hasAuthoritative = isObj(res) && Array.isArray(res.blocks)
+  const fallback = planReport(args)
   return {
-    status: isObj(res) ? statusFrom(res, base) : statusOf(base),
-    blocks: hasAuthoritative ? blocksOf(res.blocks) : blocksOf(base.blocks),
+    status: isObj(res) ? statusFrom(res, base) : fallback.status,
+    blocks: hasAuthoritative ? blocksOf(res.blocks) : fallback.blocks,
     authoritative: hasAuthoritative,
   }
 }

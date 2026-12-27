@@ -109,10 +109,13 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 
 ## `finish_task` 的结论契约
 
-- 形状 `{status, blocks[]}`：块 `t ∈ text|list|checks|files|kv|table|code|md|note`（白名单
-  `finish.rs::BLOCK_TYPES`，**未知 `t` 放行**，前端降级渲染）。**任何字段都不限长度**。
-- **唯一校验点** `finish.rs::validate_blocks`；空块保留，静默丢块曾导致正常正文一起消失。
-- 旧字段 `summary` / `report` 不解析（传入即忽略）；v3 卡不兼容。
+- 形状 `{status?, blocks[]}`（`status` 可省，缺省 done；同义词归一到 done/partial/blocked）
+  与自然语言回退 `{status?, result}`（或整串 args / 数组 args）：块 `t ∈ text|list|checks|files|kv|table|code|md|note`
+  （白名单 `finish.rs::BLOCK_TYPES`，**未知 `t` 放行，前端降级文本/表格**）。**任何字段都不限长度**。
+- **唯一校验点** `finish.rs::parse_finish`（内部 `validate_blocks`）；空块保留，静默丢块曾导致正常正文一起消失。
+- 块形状宽容（`type`/`kind`、`text`/`content`、`t` 别名、字符串块、单字符串 items、缺失 t 推断）；
+  **解不开的 JSON 字符串仍报错**（不静默当成功）；每次失败同时给 `SIMPLE_HINT` 与 `SHAPE_HINT`。
+- 验证门禁读同一份 status 归一（`finish::requested_status`）；缺省 status 也按 done 受门禁约束。
 
 ## 「改动」块由宿主算
 

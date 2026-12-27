@@ -97,22 +97,171 @@ fn 解不开的blocks字符串仍然报错() {
 // 外层形状
 // ---------------------------------------------------------------------------
 
+/// `status`：可省略（缺省 `done`）、同义词归一；认不出的值报错并给出可执行的修正提示。
+///
+/// 反向对照：去掉 `normalize_status` 的同义词分支 → `completed` 那条断言红。
 #[test]
-fn status必须在外层且是枚举值() {
-    assert!(parse_finish(&json!({"blocks": [{"t": "text", "v": "x"}]})).is_err());
-    assert!(
-        parse_finish(&json!({"status": "finished", "blocks": [{"t": "text", "v": "x"}]})).is_err()
-    );
-    for s in STATUSES {
-        let p = parse_finish(&json!({"status": s, "blocks": [{"t": "text", "v": "x"}]})).unwrap();
-        assert_eq!(p.status, s);
+fn status可省略且同义词归一_未知值报错() {
+    // 省略 status（包括旧形状里只有 blocks）：缺省 done，不再因为少一个字段拒掉小模型。
+    let p = parse_finish(&json!({"blocks": [{"t": "text", "v": "x"}]})).unwrap();
+    assert_eq!(p.status, "done");
+    for (raw, want) in [
+        ("done", "done"),
+        ("completed", "done"),
+        ("SUCCESS", "done"),
+        ("已完成", "done"),
+        ("partial", "partial"),
+        ("部分完成", "partial"),
+        ("blocked", "blocked"),
+        ("失败", "blocked"),
+    ] {
+        let p = parse_finish(&json!({"status": raw, "blocks": [{"t": "text", "v": "x"}]}))
+            .unwrap_or_else(|e| panic!("status={raw} 应接受: {e}"));
+        assert_eq!(p.status, want, "status={raw}");
     }
+    let e = parse_finish(&json!({"status": "finished_weird", "blocks": [{"t": "text", "v": "x"}]}))
+        .expect_err("未知 status 必须报错");
+    assert!(
+        e.contains("done") && e.contains("partial") && e.contains("blocked"),
+        "报错要列出合法取值: {e}"
+    );
+    assert!(
+        e.contains("result") && e.contains("blocks"),
+        "报错要带可照抄的修正形状: {e}"
+    );
+}
+
+/// 自然语言回退：`result` / `text` / 整串 args / 数组 args 都能交付（对齐主流单字符串完成工具）。
+///
+/// 反向对照：把 `parse_finish` 的 `Value::String` / `fallback_text_of` 分支删掉 →
+/// 本用例的 result 与整串两条断言红。
+#[test]
+fn 自然语言回退可用() {
+    // 1. 最简写法：只传 result（status 缺省 done）。
+    let p = parse_finish(&json!({"result": "任务完成：改了 a.rs。"})).unwrap();
+    assert_eq!(p.status, "done");
+    assert_eq!(types(&p), vec!["md"]);
+    assert_eq!(p.report.blocks[0]["v"], "任务完成：改了 a.rs。");
+
+    // 2. 带 status 与 result。
+    let p = parse_finish(&json!({"status": "partial", "result": "做了 A，B 未完成"})).unwrap();
+    assert_eq!(p.status, "partial");
+    assert_eq!(p.report.blocks[0]["v"], "做了 A，B 未完成");
+
+    // 3. 常见近义键（text / content / message / answer / output）。
+    for key in ["text", "content", "message", "answer", "output"] {
+        let p = parse_finish(&json!({ key: "正文" }))
+            .unwrap_or_else(|e| panic!("回退键 {key} 应可用: {e}"));
+        assert_eq!(p.report.blocks[0]["v"], "正文", "key={key}");
+    }
+
+    // 4. 整串 args 就是结论正文。
+    let p = parse_finish(&json!("直接一句话结论")).unwrap();
+    assert_eq!(p.status, "done");
+    assert_eq!(p.report.blocks[0]["v"], "直接一句话结论");
+
+    // 5. args 是数组 = blocks 数组。
+    let p = parse_finish(&json!([{"t": "text", "v": "数组里的结论"}])).unwrap();
+    assert_eq!(p.report.blocks[0]["v"], "数组里的结论");
+
+    // 6. 整串是双重编码的完整 args。
+    let p = parse_finish(&json!("{\"status\":\"done\",\"result\":\"嵌套字符串\"}")).unwrap();
+    assert_eq!(p.report.blocks[0]["v"], "嵌套字符串");
+
+    // 生产入口真的返回 ok:true。
+    let out = execute(&json!({"result": "一句话"}));
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["finished"], true);
+    assert_eq!(out["status"], "done");
+    assert_eq!(out["blocks"][0]["v"], "一句话");
+
+    // 空白字符串 / 空白 result 仍然报错（不把空交付当成功）。
+    assert!(parse_finish(&json!("   ")).is_err());
+    assert!(parse_finish(&json!({"result": "   "})).is_err());
+}
+
+/// 块形状的宽容：近义字段名、块类型别名、字符串块、单字符串 items、缺失 t 的推断。
+///
+/// 反向对照：把 `canonical_block_type` 的 `markdown` 分支删掉 → `md` 那条断言红。
+#[test]
+fn 块形状宽容覆盖小模型常见写法() {
+    let p = parse_finish(&json!({
+        "status": "done",
+        "blocks": [
+            "字符串块也能交付",
+            {"type": "markdown", "text": "# 标题"},
+            {"kind": "paragraph", "content": "段落"},
+            {"t": "list", "entries": "单个条目"},
+            {"t": "checks", "items": [{"name": "cargo test", "result": "ok", "passed": "true", "details": "log"}]},
+            {"t": "files", "items": [{"file": "src/a.rs", "added": "8", "deletions": 2}]},
+            {"t": "kv", "items": [{"key": "耗时", "value": "1.2s"}]},
+            {"t": "table", "headers": ["项", "值"], "rows": [["a", "b"]]},
+            {"t": "code", "language": "rust", "content": "fn main() {}"},
+            {"t": "warning", "value": "注意"},
+            {"title": "推断为 text", "v": "没有 t"},
+            {"items": ["推断为 list"]},
+            {"path": "src/inferred.rs"}
+        ]
+    }))
+    .unwrap();
+    let b = &p.report.blocks;
+    assert_eq!(b[0]["t"], "text");
+    assert_eq!(b[0]["v"], "字符串块也能交付");
+    assert_eq!(b[1]["t"], "md");
+    assert_eq!(b[1]["v"], "# 标题");
+    assert_eq!(b[2]["t"], "text");
+    assert_eq!(b[2]["v"], "段落");
+    assert_eq!(b[3]["items"], json!(["单个条目"]));
+    assert_eq!(b[4]["items"][0]["label"], "cargo test");
+    assert_eq!(b[4]["items"][0]["value"], "ok");
+    assert_eq!(b[4]["items"][0]["ok"], true);
+    assert_eq!(b[4]["items"][0]["detail"], "log");
+    assert_eq!(b[5]["items"][0]["path"], "src/a.rs");
+    assert_eq!(b[5]["items"][0]["add"], 8);
+    assert_eq!(b[5]["items"][0]["del"], 2);
+    assert_eq!(b[6]["items"][0]["k"], "耗时");
+    assert_eq!(b[6]["items"][0]["v"], "1.2s");
+    assert_eq!(b[7]["head"], json!(["项", "值"]));
+    assert_eq!(b[8]["lang"], "rust");
+    assert_eq!(b[8]["v"], "fn main() {}");
+    assert_eq!(b[9]["t"], "note");
+    assert_eq!(b[9]["tone"], "warn");
+    assert_eq!(b[9]["v"], "注意");
+    assert_eq!(b[10]["t"], "text");
+    assert_eq!(b[11]["t"], "list");
+    assert_eq!(b[12]["t"], "files");
+    assert_eq!(b[12]["items"][0]["path"], "src/inferred.rs");
+}
+
+/// 失败时回给模型的修正提示必须可执行（两条路径都给，且 `SIMPLE_HINT` 自己可解析）。
+#[test]
+fn 失败提示带可执行的修正形状() {
+    let shape: Value = serde_json::from_str(SHAPE_HINT).unwrap();
+    parse_finish(&shape).expect("SHAPE_HINT 自己必须能通过校验");
+    let simple: Value = serde_json::from_str(SIMPLE_HINT).unwrap();
+    parse_finish(&simple).expect("SIMPLE_HINT 自己必须能通过校验");
+
+    for bad in [
+        json!({"foo": 1}),
+        json!({"status": "done"}),
+        json!({"status": "done", "blocks": []}),
+        json!({"status": "done", "blocks": [{"t": "text"}]}),
+    ] {
+        let e = parse_finish(&bad).expect_err("应报错");
+        assert!(
+            e.contains("result") && e.contains("blocks"),
+            "错误要同时指出 result 与 blocks 两条路: {e}"
+        );
+    }
+    // 解不开的 blocks 字符串：报错，并告诉模型可以直接用 result。
+    let e = parse_finish(&json!({"status": "done", "blocks": "[{broken"})).unwrap_err();
+    assert!(e.contains("result") && e.contains("解析失败"), "{e}");
 }
 
 #[test]
 fn blocks必填且不能为空数组() {
-    let e = parse_finish(&json!({"status": "done"})).expect_err("缺 blocks 必须报错");
-    assert!(e.contains("blocks"), "{e}");
+    let e = parse_finish(&json!({"status": "done"})).expect_err("缺 blocks 且没有 result 必须报错");
+    assert!(e.contains("blocks") && e.contains("result"), "{e}");
     let e = parse_finish(&json!({"status": "done", "blocks": []})).expect_err("空数组必须报错");
     assert!(e.contains("至少要有一块"), "{e}");
     let e = parse_finish(&json!({"status": "done", "blocks": "x"})).expect_err("非数组必须报错");
@@ -122,19 +271,21 @@ fn blocks必填且不能为空数组() {
 #[test]
 fn 漏写必填项时错误文案给出可照抄的完整形状() {
     for bad in [
-        json!({"blocks": [{"t": "text", "v": "x"}]}),
+        json!({"foo": 1}),
         json!({"status": "done"}),
         json!({"status": "done", "blocks": []}),
     ] {
         let e = parse_finish(&bad).expect_err("应报错");
         assert!(
-            e.contains("\"status\"") && e.contains("\"blocks\""),
-            "错误文案必须带完整外层形状，模型才能照着改：{e}"
+            e.contains("\"status\"") && e.contains("\"blocks\"") && e.contains("\"result\""),
+            "错误文案必须带完整外层形状（含自然语言回退），模型才能照着改：{e}"
         );
     }
-    // SHAPE_HINT 本身必须是**可解析的合法调用**（否则模型照抄也会被拒）。
+    // SHAPE_HINT 与 SIMPLE_HINT 本身必须是**可解析的合法调用**（否则模型照抄也会被拒）。
     let shape: Value = serde_json::from_str(SHAPE_HINT).unwrap();
     parse_finish(&shape).expect("SHAPE_HINT 自己必须能通过校验");
+    let simple: Value = serde_json::from_str(SIMPLE_HINT).unwrap();
+    parse_finish(&simple).expect("SIMPLE_HINT 自己必须能通过校验");
 }
 
 #[test]
@@ -150,7 +301,7 @@ fn 结果形状只有status与blocks() {
     assert!(v.get("truncated").is_none(), "宿主不截断结论：{v}");
 
     // 失败路径：ok:false + 可读原因，且**没有** finished 标记（循环会继续）。
-    let bad = execute(&json!({"blocks": [{"t": "text", "v": "x"}]}));
+    let bad = execute(&json!({"status": "bogus", "blocks": [{"t": "text", "v": "x"}]}));
     assert_eq!(bad["ok"], false);
     assert!(bad.get("finished").is_none());
     assert!(bad["error"].as_str().unwrap().contains("status"));
@@ -553,35 +704,29 @@ fn json_examples(desc: &str) -> Vec<String> {
 }
 
 #[test]
-fn schema_的_properties_只有_status_与_blocks() {
-    let params = tool_def_def().parameters.to_string();
+fn schema_的properties含status_result_blocks且无必填() {
+    let params = tool_def_def().parameters.clone();
+    let text = params.to_string();
+    assert!(text.contains("\"status\"") || text.contains("status"), "{text}");
+    assert!(text.contains("blocks"), "{text}");
     assert!(
-        params.contains("\"status\"") || params.contains("status"),
-        "{params}"
-    );
-    assert!(params.contains("blocks"), "{params}");
-    assert!(
-        !params.contains("summary"),
-        "schema 里不该再有 summary：{params}"
+        text.contains("\"result\""),
+        "自然语言回退字段 result 必须出现在 schema 里（小模型只靠它就能调用）: {text}"
     );
     assert!(
-        !params.contains("report"),
-        "schema 里不该再有 report 包装：{params}"
+        !text.contains("summary"),
+        "schema 里不该再有 summary：{text}"
     );
-    // 根上的形状与 `tool_schema.rs` 的约定一致：参数根**不写** `additionalProperties`
-    // （OpenAI 协议里根是开放对象；写死会让带额外键的调用在部分网关被整体拒收），
-    // `required` 精确等于两项必填——多写一个会让模型被迫编造，少写一个会退回试错。
+    assert!(!text.contains("report"), "schema 里不该再有 report 包装：{text}");
+    // 根上的形状与 `tool_schema.rs` 的约定一致：参数根**不写** `additionalProperties`。
     assert!(
-        tool_def_def()
-            .parameters
-            .get("additionalProperties")
-            .is_none(),
+        params.get("additionalProperties").is_none(),
         "参数根不得写 additionalProperties（见 tool_schema.rs 头部的约定）"
     );
-    assert_eq!(
-        tool_def_def().parameters["required"],
-        json!(["status", "blocks"]),
-        "两项必填都要写进 schema，不能只写在描述里"
+    // 三项都是可选：status 有缺省 done，result / blocks 二选一即可（没有必填列表）。
+    assert!(
+        params.get("required").is_none(),
+        "schema 不应再强制 status+blocks 必填，否则小模型没有自然语言回退路径: {params}"
     );
 }
 // ---------------------------------------------------------------------------

@@ -9,16 +9,19 @@
 //! 本模块只定义 schema、解析与校验；真正的「结束循环」发生在 `agent::run_exec`，
 //! 因为那是唯一知道任务生命周期的地方。这里返回的 JSON 只作为 tool 结果回填。
 //!
-//! ## 唯一一种形状：`{status, blocks}`
+//! ## 两种入口形状：`{status, blocks}` 与自然语言回退 `{result}`
 //!
-//! - **没有 summary**（2026-11 操作者要求删除）：一段摘要既不是正文、又要与结论卡
-//!   其它部分抢位置，读起来是「结论被浓缩成了口号」。`blocks` 的第一块就是用户
-//!   读到的开头，模型要说的全都在这里。
-//! - `status` 在**外层**（`done | partial | blocked`），缺了直接报错。
-//! - `blocks` 是一个**有序的块数组**，每块 `t` 是渲染器名
-//!   （`text/list/checks/files/kv/table/code/md/note`）。这是模型要遵守的 DSL：
-//!   自由度是「组合哪些块、按什么顺序」，不是「发明新语法」。
-//!   没有「标题」层：每块自带可选 `title`，长文用 `md` / `text` 块承载小节。
+//! - **结构化**：`status`（`done | partial | blocked`，可省略，缺省 `done`）在外层，`blocks` 是
+//!   有序的块数组，每块 `t` 是渲染器名（`text/list/checks/files/kv/table/code/md/note`）。
+//!   **没有 summary**（2026-11 操作者要求删除）：`blocks` 的第一块就是用户读到的开头。
+//! - **自然语言回退**（2026-12，对齐 Roo Code `attempt_completion` / Gemini CLI `complete_task`
+//!   的单字符串 schema）：小模型无法稳定写出嵌套 DSL 时，直接传
+//!   `{"status":"done","result":"结论正文"}` 或干脆把整段结论作为参数；宿主把它落成一个
+//!   `md` 块。`status` 也接受常见同义词（`completed` / `成功` / `部分完成` 等）。
+//! - **入参宽容只能到「形状抖动」为止**：`blocks` / `items` 是双重编码的 JSON 字符串、单个块
+//!   对象没包数组、字段名用了 `type` / `text` / `content` 等近义键、块 `t` 用别名（`markdown` /
+//!   `paragraph`）——这些在本地归一；**解不开的 JSON 字符串仍报错**，不得把解析失败静默当成成功。
+//!   调用失败的错误文案必须给出可执行的下一步（最简写法与结构化写法都附上）。
 //! - **`files` 块不归模型写**：改动量是可测量的事实（写类工具执行前后的文件对比），
 //!   由宿主在交付时装配（[`apply_system_files_block`] + `crate::engine::file_edits`）。模型即便
 //!   写了一块，也会被权威读数整块替换——模型看不到真实行数，它的数字只能是估算。
@@ -60,13 +63,16 @@ pub const CONTRACT_VERSION: u64 = 4;
 /// 结论 `status` 的合法取值（在**外层**）。
 pub const STATUSES: [&str; 3] = ["done", "partial", "blocked"];
 
-/// 报错文案专用的最小完整形状。
-///
-/// **不再用于工具描述**（2026-11）：描述教的是九行块词汇表 + 可照抄示例，
-/// 一份「只有 md 一块」的最小形状会让模型把结论写成一句话。两处各写一份形状会漂移，
-/// 所以这一份只服务报错；`parse_finish` 的每条错误都带它。
+/// 报错文案专用的最小结构化形状。
 pub const SHAPE_HINT: &str =
     r#"{"status": "done", "blocks": [{"t": "md", "v": "结论正文（Markdown）"}]}"#;
+
+/// 最简调用形状：自然语言结论交给 `result`（小模型首选，对齐主流单字符串交付工具）。
+pub const SIMPLE_HINT: &str = r#"{"status": "done", "result": "结论正文（Markdown）"}"#;
+
+fn shape_help() -> String {
+    format!("最简写法：{SIMPLE_HINT}；结构化写法：{SHAPE_HINT}")
+}
 
 /// Allowed tones for the `note` block.
 pub const NOTE_TONES: [&str; 4] = ["info", "ok", "warn", "err"];
@@ -83,7 +89,8 @@ pub const BLOCK_TYPES: [&str; 9] = [
 /// **complete, copyable block**. Keep it to one line per type — the examples in the tool
 /// description carry the composition, this carries the vocabulary.
 pub fn report_contract() -> &'static str {
-    "必填两项，都在外层：status（done | partial | blocked）与 blocks（非空数组）。\n\
+    "结构化写法（blocks）：status 可选（done | partial | blocked，缺省 done），blocks 是块数组；\n\
+     不想写结构化块时，把结论放进 result 字符串即可（见示例 0）。\n\
      每块是一个对象，t 决定渲染器；下面每行就是一个可以直接照抄的块：\n\
      - text: {\"t\":\"text\",\"v\":\"一段正文，支持 `行内代码` 与 **粗体**\"}\n\
      - list: {\"t\":\"list\",\"title\":\"做了什么\",\"items\":[\"条目一\",\"条目二\"]}\n\
@@ -98,7 +105,8 @@ pub fn report_contract() -> &'static str {
      title 可选；tone 取 info | ok | warn | err。items 的写法随 t 变：list 直接写字符串，\
      checks / files / kv 写对象（字段见上）。checks 的条目可以带可选的 `detail`（完整日志或失败原因，\
      前端点开这一行才展开）。\n\
-     **blocks 直接写成 JSON 数组**：不要再把它包成字符串，也不要只写一个块对象。"
+     **blocks 直接写成 JSON 数组**：不要再把它包成字符串，也不要只写一个块对象；\
+     写不出来时直接传 result 字符串（最简写法）。"
 }
 
 /// The structured schema for the `blocks` array.
@@ -139,8 +147,14 @@ const PURPOSE: &str = "结束当前任务，并交付一份结构化结论。\n\
      调用它，本轮才正常收尾；只输出正文、不调用它，任务会继续。\n\
      已交付完整结果、简单问答、或确实无法继续时才调用；还有未完成的查证 / 编码 / 测试 / 关联改动时不要调用。";
 
+/// Example 0 — the natural-language fallback. Smallest possible call.
+const EXAMPLE_SIMPLE: &str = "示例 0（最简单的自然语言交付，小模型优先用这个）：\n\
+     ```json\n\
+     {\"status\":\"done\",\"result\":\"`cargo test -p app --lib` 只跑库内用例。\"}\n\
+     ```";
+
 /// Example 1 — a plain answer. Kept tiny so the model sees the floor, not the ceiling.
-const EXAMPLE_PLAIN: &str = "示例 1（简单问答）：\n\
+const EXAMPLE_PLAIN: &str = "示例 1（简单结构化问答）：\n\
      ```json\n\
      {\"status\":\"done\",\"blocks\":[{\"t\":\"md\",\"v\":\"`cargo test -p app --lib` 只跑库内用例。\"}]}\n\
      ```";
@@ -166,8 +180,8 @@ const WRITING_RULES: &str = "写作规则：\n\
      - 不限长度：宿主不截断任何正文或条目，按信息密度写全，同一结论只写一次。\n\
      - **不要自己写 files 块**：宿主按本 run 里写类工具（write_file / edit_file）的真实改动生成它；\n\
      你写的数字会被丢掉，不必估算。\n\
-     - **交付走 blocks**：需要用户读到的内容写在 blocks 里；你在正文里写的散文只作过程中的说明\
-     （读到什么、下一步打算怎么做）。同一段话不要在正文与 blocks 里重复——那会让用户把同一段话读两遍。\n\
+     - **交付走 result 或 blocks**：需要用户读到的内容写在 result 字符串（最简单）或 blocks 里；你在正文里写的散文只作过程中的说明\
+     （读到什么、下一步打算怎么做）。同一段话不要在正文与 result / blocks 里重复——那会让用户把同一段话读两遍。\n\
      - 只用上面列出的字段；不要发明新的键或新的嵌套层。";
 
 /// 工具定义的**唯一**入口。
@@ -176,10 +190,12 @@ const WRITING_RULES: &str = "写作规则：\n\
 /// `tools::assembly` / `api/routes/catalog` / `tools::protocol` 三处按同一张表装配）；
 /// 这里曾同时有 `tool_def()` 与 `tool_def_def()` 两个等价入口，纯历史遗留。
 pub fn tool_def_def() -> crate::contracts::ToolDef {
-    use crate::tools::schema::{enum_str, params_object};
+    use crate::tools::schema::{enum_str, params_object, string};
     let description = [
         PURPOSE,
+        "最简单的调用方式（不确定结构化块怎么写就用这个）：(1) 只传 result 字符串，或 (2) 传 status + result；status 可省略（缺省 done）。结构化写法必填 blocks（status 可省），见下面的块词汇表。",
         report_contract(),
+        EXAMPLE_SIMPLE,
         EXAMPLE_PLAIN,
         EXAMPLE_DELIVERED,
         WRITING_RULES,
@@ -191,13 +207,18 @@ pub fn tool_def_def() -> crate::contracts::ToolDef {
         parameters: params_object(&[
             (
                 "status",
-                enum_str(&STATUSES).desc("done | partial | blocked。最外层必填"),
-                true,
+                enum_str(&STATUSES).desc("done | partial | blocked；可省略，缺省 done"),
+                false,
+            ),
+            (
+                "result",
+                string().desc("自然语言结论（Markdown）。最简单写法：只传这一项；与 blocks 同时给时优先用 blocks"),
+                false,
             ),
             (
                 "blocks",
-                blocks_schema().desc("结构化结论块，最外层，与 status 平级；第一块是开头"),
-                true,
+                blocks_schema().desc("结构化结论块（可选，与 result 二选一）；第一块是开头"),
+                false,
             ),
         ]),
     }
@@ -276,51 +297,255 @@ pub fn execute(args: &Value) -> Value {
     }
 }
 
-/// `finish_task` 的完整解析入口。
+/// `finish_task` 的完整解析入口（**唯一校验点**）。
 ///
-/// # 为什么错误文案要带**完整可照抄的外层结构**
+/// 两种入口形状：
+/// - 结构化：`{status?, blocks}`；`blocks` 按 [`as_array_lenient`] 容忍形状抖动；
+/// - 自然语言回退：`{status?, result}`（`text` / `content` / `message` / `answer` /
+///   `summary` / `output` 等近义键也认），或把整段结论直接作为 args 字符串 / 数组。
 ///
-/// 线上实测（2026-10-30）：本会话 11 次 `finish_task` 调用有 5 次被拒（45%），
-/// 全部是「必填项漏写 / 放错层级」而非内容错误。说明齐全、schema 正确，模型照样漏——
-/// 因为它是在写一份嵌套 JSON，缺的是一次可以照着看的完整形状。所以错误文案把
-/// 外层形状整份给出来：代价是错误串长几十字，收益是模型重试一次就能改对。
+/// 错误文案一律带可执行的下一步（[`SIMPLE_HINT`] 与 [`SHAPE_HINT`]），因为模型重试一次
+/// 就是一轮上游请求。**解不开的 JSON 字符串必须报错**——把乱码当内容比让模型重写一次更糟。
 pub fn parse_finish(args: &Value) -> Result<ParsedFinish, String> {
-    let Some(obj) = args.as_object() else {
-        return Err(format!("参数必须是对象。正确形状：{SHAPE_HINT}"));
-    };
-    let status = obj
-        .get("status")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .ok_or_else(|| format!("缺 status。它必须在**最外层**。正确形状：{SHAPE_HINT}"))?;
-    validate_status(&status)?;
-    let blocks_value = obj
+    match args {
+        Value::String(s) => parse_string_args(s),
+        Value::Array(_) => parse_blocks_only(args),
+        Value::Object(obj) => parse_object_args(obj),
+        other => Err(format!(
+            "参数必须是 JSON 对象（收到 {}）。可以直接把结论写成普通文本，或用最简写法；{}",
+            json_kind(other),
+            shape_help()
+        )),
+    }
+}
+
+/// 模型把整份参数写成一个字符串（双重编码 / 直接给最终答案）时的入口。
+fn parse_string_args(raw: &str) -> Result<ParsedFinish, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(format!("参数是空字符串——请写出结论正文。{}", shape_help()));
+    }
+    let looks_json = text.starts_with('{') || text.starts_with('[');
+    if looks_json {
+        match serde_json::from_str::<Value>(text) {
+            Ok(v @ Value::Object(_)) => {
+                let structural = v.as_object().is_some_and(|o| {
+                    ["status", "blocks", "report", "result"]
+                        .iter()
+                        .any(|k| o.contains_key(*k))
+                });
+                if structural {
+                    return parse_finish(&v);
+                }
+                // 结论本身就是一段 JSON 文本（不是 finish_task 结构）：当正文交付。
+            }
+            Ok(v @ Value::Array(_)) => return parse_blocks_only(&v),
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!(
+                    "参数是字符串且看起来像 JSON，但解析失败（{e}）。请直接传 JSON 对象，或把结论写成普通文本；{}",
+                    shape_help()
+                ));
+            }
+        }
+    }
+    Ok(text_finish("done", text))
+}
+
+/// 直接把 `blocks` 数组当整份参数（`args` 是数组时）。
+fn parse_blocks_only(blocks: &Value) -> Result<ParsedFinish, String> {
+    let report = validate_blocks(blocks)?;
+    if report.blocks.is_empty() || !report.blocks.iter().any(has_visible_content) {
+        return Err(format!(
+            "blocks 不能为空，且至少要有一块带内容的块（例如 {{\"t\":\"md\",\"v\":\"结论正文\"}}）。{}",
+            shape_help()
+        ));
+    }
+    Ok(ParsedFinish {
+        status: "done".to_string(),
+        report,
+    })
+}
+
+fn parse_object_args(obj: &Map<String, Value>) -> Result<ParsedFinish, String> {
+    let status = normalize_requested_status(obj)?;
+    // 1. `blocks` 的位置：外层 > `report` 对象里的 `blocks` > `report` 数组 / JSON 字符串。
+    let report_obj = obj.get("report").and_then(Value::as_object);
+    let blocks_src: Option<Value> = obj
         .get("blocks")
         .filter(|v| !v.is_null())
         .cloned()
-        .ok_or_else(|| {
-            format!("缺 blocks。它必须在**最外层**，与 status 平级。正确形状：{SHAPE_HINT}")
-        })?;
-    let report = validate_blocks(&blocks_value)?;
-    if report.blocks.is_empty() {
-        return Err(format!(
-            "blocks 不能为空：结论至少要有一块（例如 {{\"t\":\"md\",\"v\":\"结论正文\"}}）。\
-             正确形状：{SHAPE_HINT}"
-        ));
+        .or_else(|| {
+            report_obj
+                .and_then(|r| r.get("blocks"))
+                .filter(|v| !v.is_null())
+                .cloned()
+        })
+        .or_else(|| match obj.get("report") {
+            Some(v @ Value::Array(_)) => Some(v.clone()),
+            Some(Value::String(s))
+                if s.trim_start().starts_with('[') || s.trim_start().starts_with('{') =>
+            {
+                Some(Value::String(s.clone()))
+            }
+            _ => None,
+        });
+    let fallback = fallback_text_of(obj);
+    if let Some(src) = blocks_src {
+        // 形状/解析错误一律上抛（即使同时给了 result）：不得把解析失败静默当成成功。
+        let report = validate_blocks(&src)?;
+        if report.blocks.is_empty() {
+            return finish_or_fallback(status, report, fallback, "blocks 不能为空：结论至少要有一块");
+        }
+        if !report.blocks.iter().any(has_visible_content) {
+            return finish_or_fallback(
+                status,
+                report,
+                fallback,
+                "blocks 里的块都没有内容（正文 / 条目 / 表头 / 行全空），会渲染成一张空白卡片",
+            );
+        }
+        return Ok(ParsedFinish { status, report });
     }
-    // 「空块保留」与「至少要有一块」曾经互相抵消：`{status:"done","blocks":[{"t":"text"}]}`
-    // 会被判成功——任务正常结束，结论卡上**一个像素都没有**，日志一切正常。
-    //
-    // 空块本身仍然保留（它们是有意的分组标题，见 [`normalize_block`]），但**整份都没有
-    // 可见内容**不算交付，必须让模型重写一次。
-    if !report.blocks.iter().any(has_visible_content) {
+    // 2. 没有 blocks：自然语言回退（result / text / content / message / …）。
+    if let Some(text) = fallback {
+        return Ok(text_finish(&status, &text));
+    }
+    Err(format!(
+        "缺 blocks（结构化块数组）或 result（自然语言结论）。最简写法：{SIMPLE_HINT}；结构化写法：{SHAPE_HINT}"
+    ))
+}
+
+fn finish_or_fallback(
+    status: String,
+    report: Report,
+    fallback: Option<String>,
+    why: &str,
+) -> Result<ParsedFinish, String> {
+    if report.blocks.is_empty() || !report.blocks.iter().any(has_visible_content) {
+        if let Some(text) = fallback {
+            tracing::debug!("finish_task 的 blocks 没有可见内容，改用 result 自然语言结论");
+            return Ok(text_finish(&status, &text));
+        }
         return Err(format!(
-            "blocks 里的块都没有内容（正文 / 条目 / 表头 / 行全空），会渲染成一张空白卡片。\
-             至少写一块带内容的块（例如 {{\"t\":\"md\",\"v\":\"结论正文\"}}）。\
-             正确形状：{SHAPE_HINT}"
+            "{why}。至少写一块带内容的块（例如 {{\"t\":\"md\",\"v\":\"结论正文\"}}）；没有结构化内容时直接写 {SIMPLE_HINT}；{}",
+            shape_help()
         ));
     }
     Ok(ParsedFinish { status, report })
+}
+
+fn text_finish(status: &str, text: &str) -> ParsedFinish {
+    let text = text.trim();
+    ParsedFinish {
+        status: status.to_string(),
+        report: Report {
+            blocks: vec![json!({ "t": "md", "v": text })],
+        },
+    }
+}
+
+/// 交付请求里的 `status`（给验证门禁 `verification::gate` 用——门禁在解析之前跑）。
+///
+/// 与 [`parse_finish`] 同一判据：缺省 `done`；常见同义词归一到三值；认不出的原样返回
+/// （随后 `parse_finish` 会给出可执行的 status 错误）。`report.status`（旧包装）也认。
+pub fn requested_status(args: &Value) -> String {
+    let raw = status_raw(args);
+    match raw {
+        Some(s) if !s.trim().is_empty() => normalize_status(&s)
+            .map(str::to_string)
+            .unwrap_or(s),
+        _ => "done".to_string(),
+    }
+}
+
+fn status_raw(args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    let pick = |o: &Map<String, Value>| {
+        o.get("status")
+            .filter(|v| !v.is_null())
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.trim().to_string()),
+                other => Some(other.to_string()),
+            })
+            .filter(|s| !s.trim().is_empty())
+    };
+    pick(obj).or_else(|| {
+        obj.get("report")
+            .and_then(Value::as_object)
+            .and_then(pick)
+    })
+}
+
+fn normalize_requested_status(obj: &Map<String, Value>) -> Result<String, String> {
+    let raw = status_raw(&Value::Object(obj.clone()));
+    match raw {
+        None => {
+            tracing::debug!("finish_task 未提供 status，按缺省 done 处理");
+            Ok("done".to_string())
+        }
+        Some(raw) if raw.trim().is_empty() => Ok("done".to_string()),
+        Some(raw) => normalize_status(&raw).map(str::to_string).ok_or_else(|| {
+            format!(
+                "status 只接受 done / partial / blocked（收到 {raw:?}）；可省略 status（缺省 done）。{}",
+                shape_help()
+            )
+        }),
+    }
+}
+
+/// `status` 的唯一归一判据：大小写不敏感 + 常见同义词（含中文）。
+fn normalize_status(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "done" | "complete" | "completed" | "finish" | "finished" | "success" | "succeeded"
+        | "successful" | "ok" | "完成" | "已完成" | "成功" => Some("done"),
+        "partial" | "partially_done" | "partial_done" | "part" | "部分" | "部分完成" => {
+            Some("partial")
+        }
+        "blocked" | "block" | "failed" | "fail" | "failure" | "error" | "受阻" | "阻塞"
+        | "失败" => Some("blocked"),
+        _ => None,
+    }
+}
+
+/// 自然语言回退字段（按优先级）。`summary` 只在这里兼容旧调用，**不教给模型**
+/// （工具描述里不得出现这个词——`tools::desc_tests` 把守）。
+const RESULT_KEYS: &[&str] = &[
+    "result", "text", "content", "message", "answer", "output", "final", "response", "body",
+    "markdown", "md", "summary",
+];
+
+fn fallback_text_of(obj: &Map<String, Value>) -> Option<String> {
+    for key in RESULT_KEYS {
+        if let Some(v) = obj.get(*key) {
+            if let Some(text) = stringify_text(v) {
+                return Some(text);
+            }
+        }
+    }
+    match obj.get("report") {
+        Some(Value::Object(rep)) => fallback_text_of(rep),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if !t.is_empty() && !t.starts_with('[') && !t.starts_with('{') {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "布尔值",
+        Value::Number(_) => "数字",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
 }
 
 /// 这一块有没有**用户能看见的内容**（正文、条目、表头、行）。
@@ -344,19 +569,7 @@ fn has_visible_content(block: &Value) -> bool {
     })
 }
 
-/// 校验 `status` 取值（拼错就报错，不猜）。
-pub fn validate_status(status: &str) -> Result<(), String> {
-    if STATUSES.contains(&status) {
-        return Ok(());
-    }
-    Err(format!(
-        "status 只接受 done/partial/blocked，收到 {status:?}"
-    ))
-}
-
-/// 校验 `blocks` 数组。**唯一校验点**，只服务 [`parse_finish`]（`status` 由它先取出并
-/// [`validate_status`]）：模块外没有任何调用点，`pub` 只会诱人在这里加第二份校验。
-///
+/// 校验 `blocks` 数组。**唯一校验点**，只服务 [`parse_finish`]：
 /// 规则与 [`report_contract`] 逐条对应：**只校形状，不裁内容**。
 /// - 逐块按 `t` 分派到 [`normalize_block`]，**不设块数上限**；
 /// - 整体**不设字数上限**，也不丢 `md`/`code`、不丢尾块（见文件头「不截断」）；
@@ -368,83 +581,111 @@ fn validate_blocks(v: &Value) -> Result<Report, String> {
     // ② `blocks` 是一个**单个块对象**（忘了包数组）。
     // 两者在库里的现场与「模型下一轮就写对了」一一对应（2026-12-04 查到 5 条全是这个样子），
     // 所以它们不是「不会写」，而是抖动——为此拒掉一次、让模型再跑一轮（真实上游请求）贵得多。
-    let list = match as_array_lenient(v) {
-        Some(list) => {
+    let list = match as_array_lenient(v, "blocks") {
+        Ok(list) => {
             if !v.is_array() {
                 tracing::warn!(
-                    kind = if v.is_string() { "string" } else { "object" },
-                    "finish_task 的 blocks 不是一个数组（模型把 JSON 写成了字符串/单块），已在本地按容忍规则解开"
+                    kind = json_kind(v),
+                    "finish_task 的 blocks 不是数组（模型写成了字符串/单块），已在本地按宽容规则解开"
                 );
             }
             list
         }
-        None if v.is_null() => return Err("blocks 不能为空数组或 null".into()),
-        // 解不出来就报原本那条错：**把乱码当内容**比让模型重写一次坏得多。
-        None => return Err("blocks 必须是数组（每个块是 {t, …}）".into()),
+        Err(e) => {
+            return Err(format!(
+                "blocks 必须是数组（每个块是 {{t, …}}）：{e}。没有结构化内容时直接写 {SIMPLE_HINT}；{}",
+                shape_help()
+            ));
+        }
     };
     let mut blocks: Vec<Value> = Vec::with_capacity(list.len());
-    for raw in &list {
-        blocks.push(normalize_block(raw)?);
+    for (i, raw) in list.iter().enumerate() {
+        if raw.is_null() {
+            tracing::warn!(index = i, "finish_task 的 blocks 含 null 项，已跳过");
+            continue;
+        }
+        let block = normalize_block(raw).map_err(|e| format!("blocks[{i}]：{e}"))?;
+        blocks.push(block);
     }
     Ok(Report { blocks })
 }
 
-/// 把「被当成字符串又塞回来的 JSON」解开（最多两层）。
+/// 宽容取数组：解最多两层字符串化 JSON；单个对象当只有一个元素。
 ///
-/// 只在**能解析成 JSON** 时才替换；解析失败原样返回，让调用方报它本来该报的错。
-/// 两层是上限：`"\"[…]\""` → `"[…]"` → `[…]`，再多就不是抖动而是另一回事了。
-fn unescape_json(v: &Value) -> Value {
+/// 只在**能解析成 JSON** 时才替换；解析失败返回 `Err`——「宽容」只能宽到「形状抖动」
+/// 为止，不得宽到「猜模型的意图」或「把乱码当内容」。
+fn as_array_lenient(v: &Value, label: &str) -> Result<Vec<Value>, String> {
     let mut cur = v.clone();
     for _ in 0..2 {
         let Value::String(s) = &cur else { break };
-        let Ok(parsed) = serde_json::from_str::<Value>(s.trim()) else {
-            break;
-        };
-        cur = parsed;
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{label} 不能为空字符串"));
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(parsed) => cur = parsed,
+            Err(e) if trimmed.starts_with('[') || trimmed.starts_with('{') => {
+                return Err(format!("{label} 是 JSON 字符串但解析失败（{e}）"));
+            }
+            Err(_) => return Err(format!("{label} 必须是数组（收到普通字符串）")),
+        }
     }
-    cur
+    match cur {
+        Value::Array(list) => Ok(list),
+        Value::Object(_) => Ok(vec![cur]),
+        other => Err(format!(
+            "{label} 必须是数组（收到{}）",
+            json_kind(&other)
+        )),
+    }
 }
 
-/// 宽容取数组：解一层字符串化 JSON，并把「单个对象」当成只有一个元素。
+/// 归一化单个块：`t` 必填（缺失时按字段推断）；其余字段按 `t` 分派。
 ///
-/// 返回 `None` 表示**确实不是数组**（数字 / 布尔 / 解不开的字符串），由调用方报错——
-/// 「宽容」只能宽到「形状抖动」为止，不得宽到「猜模型的意图」。
-fn as_array_lenient(v: &Value) -> Option<Vec<Value>> {
-    match unescape_json(v) {
-        Value::Array(list) => Some(list),
-        obj @ Value::Object(_) => Some(vec![obj]),
-        _ => None,
-    }
-}
-
-/// 归一化单个块：`t` 必填非空；其余字段按 `t` 分派。
-///
-/// **只判形状，不判长度，也不判「有没有内容」**：把「看起来为空」的块静默丢掉曾是
-/// 一次真实缺陷（正常长度的正文块被当空块丢掉，九块只剩五块），所以这里没有第二个
-/// 布尔返回值。
+/// 字段名容忍近义写法（`type` / `kind`、`text` / `content`、`items` / `entries`），
+/// 块类型容忍常见别名（`markdown` → `md`、`paragraph` → `text`）。
+/// **只判形状，不判长度，也不判「有没有内容」**。
 fn normalize_block(raw: &Value) -> Result<Value, String> {
-    let obj = raw
-        .as_object()
-        .ok_or_else(|| "blocks 的每一项必须是对象 {t, …}".to_string())?;
-    let t = obj
-        .get("t")
-        .and_then(|s| s.as_str())
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "blocks[].t 必填（text|list|checks|files|kv|table|code|md|note）".to_string()
-        })?;
+    let obj = match raw {
+        Value::String(s) => {
+            let text = s.trim();
+            if text.is_empty() {
+                return Err("字符串块是空的；请写成 {\"t\":\"text\",\"v\":\"…\"} 或去掉它".to_string());
+            }
+            return Ok(json!({ "t": "text", "v": text }));
+        }
+        Value::Object(o) => o,
+        other => {
+            return Err(format!(
+                "必须是对象 {{t, …}}（收到{}）；字符串会按 text 块处理",
+                json_kind(other)
+            ));
+        }
+    };
+    let (t, tone_override) = match first_string(obj, &["t", "type", "kind", "block_type", "blockType"])
+    {
+        Some(raw_t) => canonical_block_type(raw_t),
+        None => match infer_block_type(obj) {
+            Some(inferred) => (inferred.to_string(), None),
+            None if has_any_content_key(obj) => ("text".to_string(), None),
+            None => {
+                return Err(format!(
+                    "t 必填（{}）；这个块里也没有标题 / 正文 / items。例如 {{\"t\":\"text\",\"v\":\"…\"}}",
+                    BLOCK_TYPES.join("|")
+                ));
+            }
+        },
+    };
     let mut out = Map::new();
-    out.insert("t".into(), Value::String(t.to_string()));
-    if let Some(title) = obj.get("title").and_then(|s| s.as_str()) {
-        let title = title.trim();
+    out.insert("t".into(), Value::String(t.clone()));
+    if let Some(title) = first_string(obj, &["title", "heading"]) {
         if !title.is_empty() {
             out.insert("title".into(), Value::String(title.to_string()));
         }
     }
-    // 未知 t：正文/条目原样保留（前端降级渲染），不让模型为猜枚举反复重试。
-    match t {
-        "text" | "note" | "code" | "md" => take_text_block(obj, t, &mut out)?,
+    // 未知 t：正文/条目/表格原样保留（前端降级渲染），不让模型为猜枚举反复重试。
+    match t.as_str() {
+        "text" | "note" | "code" | "md" => take_text_block(obj, &t, tone_override, &mut out)?,
         "list" => take_items(obj, &mut out, list_item)?,
         "checks" => take_items(obj, &mut out, check_item)?,
         "files" => take_items(obj, &mut out, file_item)?,
@@ -455,41 +696,143 @@ fn normalize_block(raw: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// 块类型别名 → 规范 `t`；note 类别名顺带返回默认 tone。
+fn canonical_block_type(raw: &str) -> (String, Option<&'static str>) {
+    let key = raw.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "text" | "txt" | "paragraph" | "p" | "plain" | "plain_text" | "content" | "body"
+        | "section" | "summary" => ("text".into(), None),
+        "md" | "markdown" => ("md".into(), None),
+        "code" | "snippet" | "pre" | "shell" | "bash" | "cmd" | "command" | "console"
+        | "terminal" => ("code".into(), None),
+        "list" | "bullets" | "bullet" | "bullet_list" | "ul" | "ol" | "steps" | "items" => {
+            ("list".into(), None)
+        }
+        "checks" | "check" | "checklist" | "checks_list" | "verification" | "verify" | "tests"
+        | "test" => ("checks".into(), None),
+        "files" | "file" | "changes" | "changed_files" | "modified_files" | "diff" => {
+            ("files".into(), None)
+        }
+        "kv" | "keyvalue" | "key_value" | "key-value" | "fields" | "properties" | "props"
+        | "metrics" | "pairs" => ("kv".into(), None),
+        "table" | "tbl" | "grid" => ("table".into(), None),
+        "note" | "notice" | "hint" | "tip" | "info" | "alert" | "warning" | "warn" | "success"
+        | "error" | "err" => {
+            let tone = match key.as_str() {
+                "warning" | "warn" | "alert" => Some("warn"),
+                "error" | "err" => Some("err"),
+                "success" => Some("ok"),
+                _ => None,
+            };
+            ("note".into(), tone)
+        }
+        _ => (raw.trim().to_string(), None),
+    }
+}
+
+fn infer_block_type(obj: &Map<String, Value>) -> Option<&'static str> {
+    if obj.get("head").is_some()
+        || obj.get("headers").is_some()
+        || obj.get("columns").is_some()
+        || obj.get("rows").is_some()
+        || obj.get("data").is_some()
+    {
+        return Some("table");
+    }
+    if let Some(items) = items_source(obj) {
+        let list = as_array_lenient(items, "items").unwrap_or_default();
+        if let Some(o) = list.iter().find_map(Value::as_object) {
+            if o.contains_key("path") || o.contains_key("file") || o.contains_key("filename") {
+                return Some("files");
+            }
+            if o.contains_key("k") || o.contains_key("key") {
+                return Some("kv");
+            }
+            if o.contains_key("label")
+                || o.contains_key("ok")
+                || o.contains_key("passed")
+                || o.contains_key("detail")
+                || o.contains_key("details")
+            {
+                return Some("checks");
+            }
+        }
+        if list.first().is_some_and(|x| x.is_array()) {
+            return Some("kv");
+        }
+        return Some("list");
+    }
+    if obj.contains_key("path") || obj.contains_key("file") {
+        return Some("files");
+    }
+    if (obj.contains_key("label") || obj.contains_key("name"))
+        && (obj.contains_key("ok")
+            || obj.contains_key("passed")
+            || obj.contains_key("value")
+            || obj.contains_key("detail"))
+    {
+        return Some("checks");
+    }
+    if obj.contains_key("k") || obj.contains_key("key") {
+        return Some("kv");
+    }
+    if obj.contains_key("tone") {
+        return Some("note");
+    }
+    if obj.contains_key("lang") || obj.contains_key("language") || obj.contains_key("syntax") {
+        return Some("code");
+    }
+    if ["v", "text", "content", "body", "value", "message", "markdown", "md"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    {
+        return Some("text");
+    }
+    None
+}
+
+fn has_any_content_key(obj: &Map<String, Value>) -> bool {
+    [
+        "title", "heading", "v", "text", "content", "body", "value", "message", "items",
+        "entries", "list", "children", "checks", "files", "head", "headers", "columns", "rows",
+        "data", "lang", "language", "tone",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k))
+}
+
+fn first_string<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// `text` / `note` / `code` / `md`：段落或长正文，**一律不限字数**。
-///
-/// 四种块只差一个附属字段（`note` 的 `tone`、`code` 的 `lang`），取正文的逻辑完全相同；
-/// 分成 `take_text_like` / `take_long_like` 两份时它们各自演进，`note` 曾因此漏掉
-/// `v` 的容错。附属字段在这里逐档处理，正文只有一条路径。
 fn take_text_block(
     obj: &Map<String, Value>,
     t: &str,
+    tone_override: Option<&'static str>,
     out: &mut Map<String, Value>,
 ) -> Result<(), String> {
-    if let Some(v) = opt_text(obj, "v")? {
+    if let Some(v) = extract_body_text(obj) {
         out.insert("v".into(), Value::String(v));
     }
     match t {
         "note" => {
-            // 语气是**封闭枚举**：拼错的 tone 会让 `note` 落回 info 色（前端按缺省处理），
-            // 与用户以为的警示色不符，所以不在枚举里就不写。
-            let tone = obj
-                .get("tone")
-                .and_then(|s| s.as_str())
-                .map(|s| s.trim())
-                .filter(|s| NOTE_TONES.contains(s));
+            let tone = first_string(obj, &["tone"])
+                .and_then(normalize_tone)
+                .or(tone_override);
             if let Some(tone) = tone {
                 out.insert("tone".into(), Value::String(tone.to_string()));
             }
         }
         "code" => {
-            if let Some(lang) = obj.get("lang").and_then(|s| s.as_str()) {
-                let lang = lang.trim();
-                if !lang.is_empty() {
-                    out.insert(
-                        "lang".into(),
-                        Value::String(lang.chars().take(24).collect::<String>()),
-                    );
-                }
+            if let Some(lang) = first_string(obj, &["lang", "language", "syntax"]) {
+                out.insert(
+                    "lang".into(),
+                    Value::String(lang.chars().take(24).collect::<String>()),
+                );
             }
         }
         _ => {}
@@ -497,36 +840,96 @@ fn take_text_block(
     Ok(())
 }
 
-/// 归一化一个 `list` 条目：字符串与 `{v}` / `{text}` 都接受。
+fn normalize_tone(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "info" | "information" | "neutral" => Some("info"),
+        "ok" | "success" | "passed" | "good" => Some("ok"),
+        "warn" | "warning" | "alert" => Some("warn"),
+        "err" | "error" | "failed" | "danger" => Some("err"),
+        _ => None,
+    }
+}
+
+/// 正文取词：从 `v` / `text` / `content` / `body` / `value` / `message` / … 里取第一段非空文本。
+fn extract_body_text(obj: &Map<String, Value>) -> Option<String> {
+    for key in [
+        "v", "text", "content", "body", "value", "message", "markdown", "md", "detail",
+        "summary",
+    ] {
+        if let Some(v) = obj.get(key) {
+            if let Some(t) = stringify_text(v) {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn stringify_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+        Value::Array(list) => {
+            let lines: Vec<String> = list.iter().filter_map(stringify_text).collect();
+            let joined = lines.join("\n");
+            let joined = joined.trim();
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined.to_string())
+            }
+        }
+        Value::Object(o) => {
+            if o.is_empty() {
+                None
+            } else {
+                extract_body_text(o).or_else(|| Some(v.to_string()))
+            }
+        }
+        Value::Null => None,
+    }
+}
+
+/// 归一化一个 `list` 条目：字符串与 `{v}` / `{text}` / `{content}` 都接受。
 fn list_item(item: &Value) -> Option<Value> {
     match item {
         Value::String(s) => Some(Value::String(norm_text(s))),
-        // 对象形态也接受 `{v: "…"}`：模型偶尔会把条目规整成对象。
-        Value::Object(o) => o
-            .get("v")
-            .or_else(|| o.get("text"))
-            .and_then(|x| x.as_str())
-            .map(|s| Value::String(norm_text(s))),
+        Value::Object(o) => extract_body_text(o).map(Value::String),
         _ => None,
     }
 }
 
 /// 归一化一个 `checks` 条目。字符串退化成「只有标签的检查项」：比整条丢掉更接近模型本意。
-///
-/// `detail`（可选）：完整日志 / 失败原因，前端点开那一行才展开。空白串当没写（否则前端会
-/// 画出「点开什么都没有」的按钮）；内部换行原样保留（日志是多行的）。
 fn check_item(item: &Value) -> Option<Value> {
     match item {
         Value::Object(o) => {
-            let label = o.get("label").and_then(|s| s.as_str())?;
+            let label = first_string(o, &["label", "name", "title", "check", "test"])?;
             let mut m = json!({ "label": norm_text(label) });
-            if let Some(v) = o.get("value") {
+            if let Some(v) = ["value", "result", "output", "actual"]
+                .iter()
+                .find_map(|k| o.get(*k))
+            {
                 m["value"] = json!(norm_text(&value_text(v)));
             }
-            if let Some(ok) = o.get("ok").and_then(|b| b.as_bool()) {
+            let ok = bool_of(o.get("ok"))
+                .or_else(|| bool_of(o.get("passed")))
+                .or_else(|| bool_of(o.get("pass")))
+                .or_else(|| bool_of(o.get("success")))
+                .or_else(|| first_string(o, &["status"]).and_then(parse_ok_str));
+            if let Some(ok) = ok {
                 m["ok"] = json!(ok);
             }
-            if let Some(detail) = o.get("detail") {
+            if let Some(detail) = ["detail", "details", "log", "stderr"]
+                .iter()
+                .find_map(|k| o.get(*k))
+            {
                 let detail = norm_text(&value_text(detail));
                 if !detail.is_empty() {
                     m["detail"] = json!(detail);
@@ -539,17 +942,46 @@ fn check_item(item: &Value) -> Option<Value> {
     }
 }
 
-/// 归一化一个 `files` 条目：字符串即路径；对象必须有 `path`。
+fn bool_of(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => parse_ok_str(s),
+        Value::Number(n) => Some(n.as_i64().unwrap_or(1) != 0),
+        _ => None,
+    }
+}
+
+fn parse_ok_str(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "ok" | "okay" | "pass" | "passed" | "success" | "yes" | "通过" | "成功" => {
+            Some(true)
+        }
+        "false" | "fail" | "failed" | "error" | "no" | "未通过" | "失败" => Some(false),
+        _ => None,
+    }
+}
+
+/// 归一化一个 `files` 条目：字符串即路径；对象必须有 `path`（或 `file` / `filename`）。
 fn file_item(item: &Value) -> Option<Value> {
     match item {
         Value::String(s) => Some(json!({ "path": norm_text(s) })),
         Value::Object(o) => {
-            let path = o.get("path").and_then(|s| s.as_str())?;
+            let path = first_string(o, &["path", "file", "filename", "name"])?;
             let mut m = json!({ "path": norm_text(path) });
-            for key in ["line", "add", "del"] {
-                if let Some(n) = o.get(key).and_then(|v| v.as_i64()) {
-                    m[key] = json!(n);
-                }
+            if let Some(n) = ["line", "start_line"].iter().find_map(|k| int_of(o.get(*k))) {
+                m["line"] = json!(n);
+            }
+            if let Some(n) = ["add", "added", "additions"]
+                .iter()
+                .find_map(|k| int_of(o.get(*k)))
+            {
+                m["add"] = json!(n);
+            }
+            if let Some(n) = ["del", "deleted", "deletions"]
+                .iter()
+                .find_map(|k| int_of(o.get(*k)))
+            {
+                m["del"] = json!(n);
             }
             Some(m)
         }
@@ -557,17 +989,18 @@ fn file_item(item: &Value) -> Option<Value> {
     }
 }
 
-/// 归一化一个 `kv` 条目。两种形态：`{k, v}` 与紧凑的两元素数组 `["k", "v"]`。
-///
-/// 两元素数组必须支持（旧实现有，删 summary 的那次改动里被误删）：`normalize_items` 用
-/// `filter_map` 逐项过滤，`None` 就是**整条静默消失**——`ok:true`、卡片上少一行读数、
-/// 没有任何日志与报错。而它恰是模型最常写的紧凑形态。
-///
-/// 反向对照：`finish/tests.rs::条目的容错形态都被接受` 里有 `["内存峰值", "312 MB"]`，
-/// 去掉本分支即红。
+fn int_of(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// 归一化一个 `kv` 条目：`{k, v}` / `{key, value}` / 紧凑两元素数组 `["k", "v"]`。
 fn kv_item(item: &Value) -> Option<Value> {
     match item {
-        Value::Array(pair) if pair.len() == 2 => {
+        Value::Array(pair) if pair.len() >= 2 => {
             let k = pair[0].as_str()?;
             Some(json!({
                 "k": norm_text(k),
@@ -575,9 +1008,9 @@ fn kv_item(item: &Value) -> Option<Value> {
             }))
         }
         Value::Object(o) => {
-            let k = o.get("k").and_then(|s| s.as_str())?;
+            let k = first_string(o, &["k", "key", "name", "label"])?;
             let mut m = json!({ "k": norm_text(k) });
-            if let Some(v) = o.get("v").or_else(|| o.get("value")) {
+            if let Some(v) = ["v", "value", "val", "text"].iter().find_map(|key| o.get(*key)) {
                 m["v"] = json!(norm_text(&value_text(v)));
             }
             Some(m)
@@ -591,35 +1024,81 @@ fn take_items<F>(obj: &Map<String, Value>, out: &mut Map<String, Value>, f: F) -
 where
     F: Fn(&Value) -> Option<Value>,
 {
-    let items = normalize_items(obj, f)?;
+    let mut items = normalize_items(obj, &f)?;
+    // 模型可能把单个条目直接写在块对象上（`{"t":"files","path":"a.rs"}` /
+    // `{"t":"checks","label":"cargo test","ok":true}`）——没有 `items` 时把块自身
+    // 当作单个条目；同理 `{"t":"list","v":"只有一条"}`。
+    if items.is_empty() {
+        if let Some(single) = f(&Value::Object(obj.clone())) {
+            items.push(single);
+        }
+    }
     out.insert("items".into(), Value::Array(items));
     Ok(())
 }
 
+const ITEM_KEYS: &[&str] = &[
+    "items", "entries", "list", "children", "values", "checks", "files", "rows",
+];
+
+fn items_source(obj: &Map<String, Value>) -> Option<&Value> {
+    ITEM_KEYS
+        .iter()
+        .find_map(|k| obj.get(*k).filter(|v| !v.is_null()))
+}
+
+/// 归一化 `items` 数组：逐项走 `f`，`None` 表示该项形状不可用（跳过）。
+fn normalize_items<F>(obj: &Map<String, Value>, f: &F) -> Result<Vec<Value>, String>
+where
+    F: Fn(&Value) -> Option<Value>,
+{
+    let Some(raw) = items_source(obj) else {
+        return Ok(Vec::new());
+    };
+    match as_array_lenient(raw, "blocks[].items") {
+        Ok(list) => Ok(list.iter().filter_map(|x| f(x)).collect()),
+        Err(e) => {
+            // 普通字符串当成单项（不是 JSON 文本，也不存在解析失败）。
+            if let Value::String(s) = raw {
+                let t = s.trim();
+                if !t.is_empty() && !t.starts_with('[') && !t.starts_with('{') {
+                    return Ok(vec![Value::String(t.to_string())]
+                        .iter()
+                        .filter_map(|x| f(x))
+                        .collect());
+                }
+            }
+            Err(format!(
+                "{e}；items 要写成数组，例如 [\"条目一\", \"条目二\"]"
+            ))
+        }
+    }
+}
+
 /// `table`：`head` 定列数，`rows` 与它对齐（**不丢整行**）。
 fn take_table(obj: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<(), String> {
-    let head: Vec<Value> = match obj.get("head") {
+    let head: Vec<Value> = match obj.get("head").or(obj.get("headers")).or(obj.get("columns")) {
         None | Some(Value::Null) => Vec::new(),
-        Some(v) => match as_array_lenient(v) {
-            Some(list) => list
-                .iter()
-                .map(|c| Value::String(norm_text(&value_text(c))))
-                .collect(),
-            None => return Err("blocks[].head 必须是字符串数组".into()),
-        },
+        Some(v) => lenient_cells(v, "blocks[].head")?
+            .iter()
+            .map(|c| Value::String(norm_text(&value_text(c))))
+            .collect(),
     };
     let cols = head.len();
-    let rows: Vec<Value> = match obj.get("rows") {
+    let rows: Vec<Value> = match obj.get("rows").or(obj.get("data")) {
         None | Some(Value::Null) => Vec::new(),
-        Some(v) => match as_array_lenient(v) {
-            None => return Err("blocks[].rows 必须是二维数组".into()),
-            Some(list) => list
+        Some(v) => match as_array_lenient(v, "blocks[].rows") {
+            Err(e) => {
+                return Err(format!(
+                    "{e}；rows 要写成二维数组，例如 [[\"a\",\"b\"]]"
+                ));
+            }
+            Ok(list) => list
                 .iter()
                 .map(|row| match row {
-                    // 行本身也可能是字符串化的一维数组（同一个抖动）。
                     Value::Array(_) | Value::String(_) => {
-                        let cells = as_array_lenient(row)
-                            .unwrap_or_else(|| vec![Value::String(norm_text(&value_text(row)))]);
+                        let cells = as_array_lenient(row, "blocks[].rows[]")
+                            .unwrap_or_else(|_| vec![Value::String(norm_text(&value_text(row)))]);
                         Value::Array(
                             cells
                                 .iter()
@@ -628,7 +1107,16 @@ fn take_table(obj: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<
                                 .collect(),
                         )
                     }
-                    // 单值行：当作单列表格，避免整行被丢。
+                    Value::Object(o) if cols > 0 => Value::Array(
+                        head.iter()
+                            .map(|h| {
+                                let key = h.as_str().unwrap_or_default();
+                                Value::String(norm_text(&value_text(
+                                    o.get(key).unwrap_or(&Value::Null),
+                                )))
+                            })
+                            .collect(),
+                    ),
                     other => Value::Array(vec![Value::String(norm_text(&value_text(other)))]),
                 })
                 .collect(),
@@ -639,12 +1127,49 @@ fn take_table(obj: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<
     Ok(())
 }
 
-/// 未知 `t`：`v` / `items` 原样保留（去首尾空白，不限长度），前端降级渲染。
+fn lenient_cells(v: &Value, label: &str) -> Result<Vec<Value>, String> {
+    match as_array_lenient(v, label) {
+        Ok(list) => Ok(list),
+        Err(e) => match v {
+            Value::String(s)
+                if !s.trim().is_empty()
+                    && !s.trim().starts_with('[')
+                    && !s.trim().starts_with('{') =>
+            {
+                Ok(vec![Value::String(s.clone())])
+            }
+            _ => Err(e),
+        },
+    }
+}
+
+/// 未知 `t`：`v` / `items` / 表格字段原样保留（去首尾空白，不限长度），前端降级渲染。
 fn take_unknown(obj: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<(), String> {
-    if let Some(v) = opt_text(obj, "v")? {
+    if let Some(v) = extract_body_text(obj) {
         out.insert("v".into(), Value::String(v));
     }
-    if let Some(Value::Array(list)) = obj.get("items") {
+    let is_table_like = obj.get("head").is_some()
+        || obj.get("headers").is_some()
+        || obj.get("columns").is_some()
+        || obj.get("rows").is_some();
+    if is_table_like {
+        take_table(obj, out)?;
+        return Ok(());
+    }
+    if let Some(raw) = items_source(obj) {
+        let list = match as_array_lenient(raw, "blocks[].items") {
+            Ok(list) => list,
+            Err(e) => match raw {
+                Value::String(s)
+                    if !s.trim().is_empty()
+                        && !s.trim().starts_with('[')
+                        && !s.trim().starts_with('{') =>
+                {
+                    vec![Value::String(s.clone())]
+                }
+                _ => return Err(e),
+            },
+        };
         let items = list
             .iter()
             .map(|item| match item {
@@ -655,38 +1180,6 @@ fn take_unknown(obj: &Map<String, Value>, out: &mut Map<String, Value>) -> Resul
         out.insert("items".into(), Value::Array(items));
     }
     Ok(())
-}
-
-/// 取可选文本字段：**只去首尾空白，不截断**。空串/NULL 视为「没写」。
-fn opt_text(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                return Ok(None);
-            }
-            Ok(Some(t.to_string()))
-        }
-        // 数字/布尔当成文本：`{t:"text", v:42}` 是模型常写的形态，
-        // 报错只会白费一轮请求，而它想说的就是「42」。
-        Some(other) => Ok(Some(norm_text(&value_text(other)))),
-    }
-}
-
-/// 归一化 `items` 数组：逐项走 `f`，`None` 表示该项形状不可用（跳过）。
-fn normalize_items<F>(obj: &Map<String, Value>, f: F) -> Result<Vec<Value>, String>
-where
-    F: Fn(&Value) -> Option<Value>,
-{
-    match obj.get("items") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        // 与 `blocks` 同一类抖动：`items` 整段写成转义过的 JSON 文本。
-        Some(v) => match as_array_lenient(v) {
-            Some(list) => Ok(list.iter().filter_map(&f).collect()),
-            None => Err("blocks[].items 必须是数组".into()),
-        },
-    }
 }
 
 fn value_text(v: &Value) -> String {
