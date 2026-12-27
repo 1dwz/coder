@@ -118,6 +118,16 @@ export function GripIcon({ size = 16 }: { size?: number }) {
   )
 }
 
+export function DotsIcon({ size = 16 }: { size?: number }) {
+  return (
+    <Icon size={size}>
+      <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    </Icon>
+  )
+}
+
 export function StarIcon({ size = 14, filled = false }: { size?: number; filled?: boolean }) {
   return (
     <Icon size={size} fill={filled}>

@@ -285,29 +285,37 @@
   white-space: nowrap;
 }
 
+/* 工作区标题行的「⋯」：三个并排小图标（重命名 / 置顶 / 新建会话）已收进它弹出的菜单，
+ * 点击区放大到 24px、加上悬停底色——22px 的纯图标既难点也认不出是什么。 */
 .rail__grouptool {
   flex: none;
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 6px;
   color: var(--text-faint);
   opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
 }
 
 .rail__grouphead:hover .rail__grouptool,
 .rail__grouptool:focus-visible,
-.rail__grouptool--on {
+.rail__grouptool--open {
   opacity: 1;
 }
 
-.rail__grouptool:hover:not(:disabled) {
+.rail__grouptool:hover:not(:disabled),
+.rail__grouptool--open {
   background: var(--surface-2);
   color: var(--text);
 }
 
-.rail__grouptool--on {
+/* 已置顶的标记（只读，不再是一个可点的星）：置顶分组排在前面是主线索，这里补一朵小星。 */
+.rail__pinmark {
+  flex: none;
+  display: grid;
+  place-items: center;
   color: var(--warn);
 }
 

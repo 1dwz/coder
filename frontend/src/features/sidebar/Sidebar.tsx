@@ -11,6 +11,7 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   CalendarClockIcon,
+  DotsIcon,
   EditIcon,
   FolderIcon,
   GearIcon,
@@ -27,6 +28,9 @@ type WsGroup = { cwd: string; list: SessionRow[] }
 
 const ROW_MENU_W = 196
 const ROW_MENU_H = 112
+/** 工作区「⋯」菜单：三条条目 + 一条分隔线（尺寸用于算上/下翻面，不负责样式）。 */
+const WS_MENU_W = 196
+const WS_MENU_H = 150
 
 export function Sidebar({
   sessions,
@@ -79,6 +83,10 @@ export function Sidebar({
   const [picker, setPicker] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [rowMenu, setRowMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  // 工作区标题行的「⋯」菜单（重命名 / 置顶 / 在此新建会话）。
+  // 三个图标并排在那里又小又难认（点击区 22px、只在悬停时冒出来）——收进一个菜单，
+  // 选项写成文字。key 是 `normCwd(cwd)`，与分组键同源。
+  const [wsMenu, setWsMenu] = useState<{ key: string; x: number; y: number } | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   // 稳定引用：Modal 的副作用依赖 onClose，内联箭头会让会话轮询每次都重跑焦点/滚动锁副作用。
   const closePicker = useCallback(() => setPicker(false), [])
@@ -135,17 +143,19 @@ export function Sidebar({
   }, [searchOpen])
 
   useEffect(() => {
-    if (!rowMenu && !menuOpen) return undefined
+    if (!rowMenu && !menuOpen && !wsMenu) return undefined
     const onDown = (e: PointerEvent) => {
       const t = e.target
       if (t instanceof Element && t.closest('[data-rail-menu]')) return
       setRowMenu(null)
       setMenuOpen(false)
+      setWsMenu(null)
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setRowMenu(null)
         setMenuOpen(false)
+        setWsMenu(null)
       }
     }
     window.addEventListener('pointerdown', onDown)
@@ -154,7 +164,7 @@ export function Sidebar({
       window.removeEventListener('pointerdown', onDown)
       window.removeEventListener('keydown', onKey)
     }
-  }, [rowMenu, menuOpen])
+  }, [rowMenu, menuOpen, wsMenu])
 
   const { pinnedGroups, groups } = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -235,7 +245,25 @@ export function Sidebar({
         : r.bottom + 6
     setConfirm(null)
     setMenuOpen(false)
+    setWsMenu(null)
     setRowMenu({ id, x, y })
+  }
+
+  /** 工作区标题行「⋯」：菜单位置跟按钮对齐（右边放不下往左挪、下面放不下翻到上面）。 */
+  const openWsMenu = (e: MouseEvent<HTMLButtonElement>, key: string) => {
+    if (wsMenu?.key === key) {
+      setWsMenu(null)
+      return
+    }
+    const r = e.currentTarget.getBoundingClientRect()
+    const x = Math.max(8, Math.min(r.right - WS_MENU_W, window.innerWidth - WS_MENU_W - 8))
+    const y =
+      r.bottom + 6 + WS_MENU_H > window.innerHeight
+        ? Math.max(8, r.top - WS_MENU_H - 6)
+        : r.bottom + 6
+    setRowMenu(null)
+    setMenuOpen(false)
+    setWsMenu({ key, x, y })
   }
 
   const rename = async (s: SessionRow) => {
@@ -307,37 +335,22 @@ export function Sidebar({
           ) : (
             <>
               <span className="rail__grouplabel">{name}</span>
+              {pinned ? (
+                <span className="rail__pinmark" role="img" aria-label="已置顶" title="已置顶">
+                  <StarIcon filled />
+                </span>
+              ) : null}
               <button
                 type="button"
-                className="rail__grouptool"
-                title="重命名工作区（只改显示名，不动真实路径）"
-                aria-label={`重命名工作区 ${name}`}
-                onClick={() => {
-                  setWsDraft(alias)
-                  setRenamingWs(key)
-                }}
+                className={`rail__grouptool${wsMenu?.key === key ? ' rail__grouptool--open' : ''}`}
+                title="工作区操作（重命名 / 置顶 / 在此新建会话）"
+                aria-label={`工作区操作 ${name}`}
+                aria-haspopup="menu"
+                aria-expanded={wsMenu?.key === key}
+                data-rail-menu
+                onClick={(e) => openWsMenu(e, key)}
               >
-                ✎
-              </button>
-              <button
-                type="button"
-                className={`rail__grouptool${pinned ? ' rail__grouptool--on' : ''}`}
-                title={pinned ? '取消置顶工作区' : '置顶工作区'}
-                aria-label={pinned ? `取消置顶 ${cwd}` : `置顶 ${cwd}`}
-                aria-pressed={pinned}
-                onClick={() => void togglePin(cwd)}
-              >
-                <StarIcon filled={pinned} />
-              </button>
-              <button
-                type="button"
-                className="rail__grouptool"
-                title="在此工作区新建会话"
-                aria-label={`在 ${name} 新建会话`}
-                onClick={() => void createAt(cwd)}
-                disabled={creating}
-              >
-                <PlusIcon size={15} />
+                <DotsIcon />
               </button>
             </>
           )}
@@ -384,6 +397,16 @@ export function Sidebar({
   }
 
   const menuSession = rowMenu ? sessions.find((s) => s.id === rowMenu.id) ?? null : null
+
+  // 「⋯」菜单要操作的那个工作区：先从置顶分组找、再从普通分组找（分组对象才有真实 cwd）。
+  const wsTarget = wsMenu
+    ? (() => {
+        const pin = pinnedGroups.find((g) => normCwd(g.cwd) === wsMenu.key)
+        if (pin) return { cwd: pin.cwd, pinned: true }
+        const rest = groups.find((g) => normCwd(g.cwd) === wsMenu.key)
+        return rest ? { cwd: rest.cwd, pinned: false } : null
+      })()
+    : null
 
   return (
     <>
@@ -496,7 +519,13 @@ export function Sidebar({
           ) : null}
         </div>
 
-        <div className="rail__scroll" onScroll={() => setRowMenu(null)}>
+        <div
+          className="rail__scroll"
+          onScroll={() => {
+            setRowMenu(null)
+            setWsMenu(null)
+          }}
+        >
           {err ? <p className="notice notice--err">{err}</p> : null}
           {namesErr ? <p className="notice notice--warn">{namesErr}</p> : null}
           <p className="rail__section">工作区</p>
@@ -520,6 +549,56 @@ export function Sidebar({
           </button>
         </div>
       </aside>
+
+      {wsMenu && wsTarget ? (
+        <div
+          className="rail__rowmenu"
+          role="menu"
+          aria-label="工作区操作"
+          data-rail-menu
+          style={{ left: wsMenu.x, top: wsMenu.y }}
+        >
+          <button
+            type="button"
+            className="rail__menuitem"
+            role="menuitem"
+            onClick={() => {
+              setWsMenu(null)
+              setWsDraft(aliasOf(wsTarget.cwd))
+              setRenamingWs(wsMenu.key)
+            }}
+          >
+            <EditIcon />
+            重命名工作区
+          </button>
+          <button
+            type="button"
+            className="rail__menuitem"
+            role="menuitem"
+            onClick={() => {
+              setWsMenu(null)
+              void togglePin(wsTarget.cwd)
+            }}
+          >
+            <StarIcon filled={wsTarget.pinned} />
+            {wsTarget.pinned ? '取消置顶' : '置顶工作区'}
+          </button>
+          <div className="rail__menusep" />
+          <button
+            type="button"
+            className="rail__menuitem"
+            role="menuitem"
+            disabled={creating}
+            onClick={() => {
+              setWsMenu(null)
+              void createAt(wsTarget.cwd)
+            }}
+          >
+            <PlusIcon size={16} />
+            在此新建会话
+          </button>
+        </div>
+      ) : null}
 
       {rowMenu && menuSession ? (
         <div
