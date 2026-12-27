@@ -164,7 +164,7 @@
   font-size: var(--fs-xs);
 }
 
-/* ---- 输入区工具行（会话模型 / 优化指令 / 压缩上下文平铺） ---- */
+/* ---- 输入区工具行（角色 / 会话模型 / 优化指令 / 压缩上下文平铺） ---- */
 .composer__menu button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -446,6 +446,61 @@
 .modelcard__reset:hover {
   background: var(--hover);
   color: var(--text);
+}
+
+/* ---- 角色弹层（与会话模型弹层同一形态：复用 .modelmenu 的行/列表/底栏） ---- */
+/* 头部一句说明：锁定与否由服务端 `locked` 决定，前端不按「有没有历史」自己判。 */
+.rolemenu__head {
+  flex: none;
+  display: grid;
+  gap: 2px;
+  padding: 12px 14px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.rolemenu__title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.rolemenu__sub {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+/* 角色行比模型行多一行说明：名称 + 一句选型提示两行叠放，右侧仍是尾标。 */
+.composer__menu .rolemenu__row {
+  align-items: flex-start;
+  padding: 8px 10px;
+}
+
+.rolemenu__main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  text-align: left;
+}
+
+.rolemenu__hint {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  line-height: 1.45;
+  /* 说明最多两行：长 whenToUse 不该把弹层撑成一篇文章（完整正文在设置 → 角色 → 看正文）。 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.composer__menu .rolemenu__row:disabled {
+  opacity: 0.55;
+}
+
+/* 当前项即使 disabled（锁定时不可点）也要读得出「它是当前角色」，不能糊成一片灰。 */
+.composer__menu .rolemenu__row--cur:disabled {
+  opacity: 1;
 }
 
 .thumbs {

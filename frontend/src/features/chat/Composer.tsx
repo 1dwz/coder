@@ -1,4 +1,4 @@
-/** 输入区：草稿 / 附图 / @ 与 / 补全 / 发送·排队·插入·停止 / 附件 / 工具行（会话模型、优化指令、压缩上下文，平铺不折叠）。 */
+/** 输入区：草稿 / 附图 / @ 与 / 补全 / 发送·排队·插入·停止 / 附件 / 工具行（会话角色、会话模型、优化指令、压缩上下文，平铺不折叠）。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { api, type ImagePart } from '../../api/client'
@@ -9,6 +9,7 @@ import type { SkillRow } from '../../api/types.extra'
 import { fmtTokens } from '../../text/fmt'
 import { Button } from '../../components/kit'
 import { useModelMenu } from './ModelMenu'
+import { useRoleMenu } from './RoleMenu'
 import { decidePaste, spillInsertText, spillNotice } from './paste'
 
 /** 分块转 base64：整张图一次 `String.fromCharCode(...bytes)` 会在约 10 万字节以上栈溢出。 */
@@ -53,6 +54,7 @@ export function Composer({
   const [skills, setSkills] = useState<SkillRow[]>([])
   const [pick, setPick] = useState(0)
   const modelMenu = useModelMenu(session, onSessions)
+  const roleMenu = useRoleMenu(session)
   const ta = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
 
@@ -401,6 +403,16 @@ export function Composer({
           <button
             type="button"
             className="composer__chip"
+            data-rolemenu-trigger
+            title="会话角色：只作用当前会话；发出第一条消息后锁定"
+            onClick={() => roleMenu.open()}
+          >
+            <span aria-hidden="true">◈</span>
+            <span className="composer__chiplabel">角色：{roleMenu.summary}</span>
+          </button>
+          <button
+            type="button"
+            className="composer__chip"
             title="会话模型与思考等级：只作用当前会话"
             onClick={() => modelMenu.open()}
           >
@@ -481,6 +493,7 @@ export function Composer({
 
       {modelMenu.menu}
       {modelMenu.card}
+      {roleMenu.menu}
     </div>
   )
 }

@@ -185,6 +185,18 @@ const CASES = [
     kind: 'json',
     min: 8,
   },
+  // 角色清单的顶层读数：`selected` / `session_selected` / `locked` 是「当前是谁、锁没锁」的
+  // 唯一来源（输入区弹层与设置页都读它）。写错字段名不会报错，只会让 chip 显示错身份、
+  // 或把已锁会话显示成可切换。`root` / `agents` 由 json! 给，另两个由 map.insert 补。
+  {
+    ts: 'AgentsView',
+    label: 'routes/agents.rs::list_agents（json 键 + insert）',
+    rust: 'crates/app/src/api/routes/agents.rs',
+    anchor: /async fn list_agents\(/,
+    kind: 'json',
+    min: 4,
+    minFields: 5,
+  },
   // 健康快照是嵌套 DTO（`Health` + 子表），全部钉在 `health::snapshot` 的 `json!` 上；
   // 降级时 503 也返回这一份，所以字段名错就是「降级原因/失败明细整块空白」。
   {

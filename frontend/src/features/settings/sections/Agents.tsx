@@ -3,20 +3,17 @@
  *
  * `选用` 只切**当前会话**（后端拿到 `session_id` 就走会话绑定）。会话一旦开始过，
  * 角色就锁定——后端回 409 并说明原因，界面把这句话原样显示，不自己编判据。
+ * 没有打开会话时这里的「设为默认」改的是**新会话的默认角色**（不带 `session_id`）。
  * 另外支持：正文预览、导出 YAML、导入 Zoo-Code customModes、删除外部角色。
+ *
+ * 「能不能选 / 当前是谁 / 受限徽标」的判据与输入区弹层共用 `features/chat/role-menu.ts` 一份。
  */
 import { useState } from 'react'
 
 import { api } from '../../../api/client'
 import { describeError, usePoll } from '../../../state/hooks'
-import type { AgentRow } from '../../../api/types'
+import { capsLabel, effectiveId, isEntry, roleHint } from '../../chat/role-menu'
 import { Badge, Button, Field, Spinner } from '../../../components/kit'
-
-function capsLabel(a: AgentRow): string | null {
-  if (a.groups_declared && (a.groups ?? []).length === 0) return '无工作区工具'
-  if (a.allowed_mcp_servers && a.allowed_mcp_servers.length === 0) return '无 MCP'
-  return null
-}
 
 function downloadText(filename: string, text: string): boolean {
   if (typeof URL.createObjectURL !== 'function') return false
@@ -46,6 +43,7 @@ export function Agents({ sessionId }: { sessionId: string | null }) {
 
   const rows = data?.agents ?? []
   const locked = data?.locked === true
+  const current = effectiveId(data, sessionId)
 
   const say = (text: string) => {
     setNotice(text)
@@ -60,6 +58,23 @@ export function Agents({ sessionId }: { sessionId: string | null }) {
       reload()
     } catch (e) {
       setErr(describeError(e))
+      // 409（会话已开口）等权威判定：重拉一次让锁定提示回到服务端读数。
+      reload()
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  /** 改全局默认（新会话的起步身份）：不带 session_id，与「选用」是两条互不影响的写入。 */
+  const pickDefault = async (id: string) => {
+    setBusy(`default:${id}`)
+    setErr(null)
+    try {
+      await api.selectAgent(id, null)
+      reload()
+      say(`已把新会话的默认角色设为 ${id}`)
+    } catch (e) {
+      setErr(`设置默认角色失败：${describeError(e)}`)
     } finally {
       setBusy(null)
     }
@@ -147,7 +162,10 @@ export function Agents({ sessionId }: { sessionId: string | null }) {
         <div className="set__rowmain">
           <h3 className="set__h2">角色</h3>
           <p className="set__desc" style={{ marginBottom: 0 }}>
-            角色决定 system 的 role 段。{sessionId ? '切换只影响当前会话。' : '先打开一条会话，再在这里选定角色。'}
+            角色决定 system 的 role 段。
+            {sessionId
+              ? '「选用」只影响当前会话；「设为默认」影响以后新建的会话。'
+              : '没有打开会话：这里只能改新会话的默认角色；要换某条会话的角色，先打开它。'}
           </p>
         </div>
         <Button
@@ -230,8 +248,9 @@ export function Agents({ sessionId }: { sessionId: string | null }) {
       <section className="set__section">
         {!error && data && rows.length === 0 ? <p className="set__rowhint">没有可用的角色</p> : null}
         {!error && rows.map((a) => {
-          const on = (sessionId ? data?.session_selected : data?.selected) === a.id
+          const on = current === a.id
           const cap = capsLabel(a)
+          const entry = isEntry(a)
           return (
             <div className="set__row" key={a.id} style={{ flexWrap: 'wrap' }}>
               <div className="set__rowmain">
@@ -239,11 +258,12 @@ export function Agents({ sessionId }: { sessionId: string | null }) {
                   {a.name || a.id}
                   {a.default ? ' · 默认' : ''}
                 </div>
-                <div className="set__rowhint">{a.description ?? a.when_to_use ?? ''}</div>
+                <div className="set__rowhint">{roleHint(a)}</div>
                 {a.source ? <div className="set__rowhint mono">来源：{a.source}</div> : null}
               </div>
               {a.builtin ? <Badge>内置</Badge> : <Badge tone="ok">外部</Badge>}
               {cap ? <Badge tone="warn">{cap}</Badge> : null}
+              {entry ? null : <Badge tone="dim">仅派发</Badge>}
               {a.dispatchable === false ? <Badge tone="dim">不可派发</Badge> : null}
               <Button size="sm" tone="ghost" disabled={busy === `export:${a.id}`} onClick={() => void doExport(a.id)}>
                 导出
@@ -263,18 +283,38 @@ export function Agents({ sessionId }: { sessionId: string | null }) {
                 </Button>
               )}
               {on ? (
-                <Badge tone="ok">当前</Badge>
+                <Badge tone="ok">{sessionId ? '本会话当前' : '默认'}</Badge>
               ) : (
                 <Button
                   size="sm"
                   tone="ghost"
-                  disabled={locked || busy === a.id || !sessionId}
-                  title={!sessionId ? '先打开一条会话' : locked ? '本会话角色已锁定' : undefined}
+                  disabled={!entry || locked || busy === a.id || !sessionId}
+                  title={
+                    !entry
+                      ? '专业角色只能由 request_teammate 派发指定'
+                      : !sessionId
+                        ? '先打开一条会话'
+                        : locked
+                          ? '本会话角色已锁定'
+                          : undefined
+                  }
                   onClick={() => void pick(a.id)}
                 >
                   {busy === a.id ? '切换中' : '选用'}
                 </Button>
               )}
+              {/* 全局默认：不带 session_id 的 select，改的是以后新建会话的起步身份。 */}
+              {entry && !a.default ? (
+                <Button
+                  size="sm"
+                  tone="ghost"
+                  disabled={busy === `default:${a.id}`}
+                  title="设为新会话的默认角色（不影响已有会话）"
+                  onClick={() => void pickDefault(a.id)}
+                >
+                  {busy === `default:${a.id}` ? '写入中' : '设为默认'}
+                </Button>
+              ) : null}
               {peek?.id === a.id ? (
                 <pre className="inv__preview" style={{ flexBasis: '100%', maxHeight: '32vh', overflow: 'auto' }}>
                   {peek.body}

@@ -18,6 +18,7 @@ import {
 import { AskCard, askOf } from './AskCard'
 import { ReasonCard } from './ReasonCard'
 import { Composer } from './Composer'
+import { notifyRoleLock } from './RoleMenu'
 import { Button, Spinner } from '../../components/kit'
 import { ToolCard, type ToolData } from './ToolCard'
 import { FilePeek } from './FilePeek'
@@ -67,6 +68,11 @@ export function Chat({
   const [loadedIds, setLoadedIds] = useState<number[]>([])
   const pendingCenter = useRef<number | null>(null)
   const full = useMessagesFull(session.id, loadedIds.length > 0)
+  // 历史重拉后让角色读数复核一次锁定状态（首条 user 消息落库即锁）。判据仍是服务端 `locked`，
+  // 这里只是「什么时候该再问一次」的时机，不在前端按历史行自己判锁。
+  useEffect(() => {
+    notifyRoleLock()
+  }, [messages])
   const batches = useMemo(() => {
     const map = new Map<number, Msg[]>()
     if (full.messages.length === 0 || loadedIds.length === 0) return map

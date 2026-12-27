@@ -9,7 +9,7 @@
  * 设计对齐参考图（2026-12-27）：
  * - 弹层：分段标签「默认 / 自定义」→ 紧凑单行模型列表（当前项高亮）→ 底部「⚙ 模型管理」；
  * - 悬停/聚焦某行弹出左侧详情卡：名称、提供商、思考强度圆点滑轨（最小 ↔ 最大）；
- * - 入口是输入区工具栏上平铺的「会话模型」chip（会话模型 / 优化指令 / 压缩上下文均直接平铺）。
+ * - 入口是输入区工具栏上平铺的「会话模型」chip（角色 / 会话模型 / 优化指令 / 压缩上下文均直接平铺）。
  *
  * 标签映射依据 `ModelCfg.source`：`local_gateway`（自动同步）→ 默认；其余（手工添加）→ 自定义。
  * 思考强度写**会话级覆盖**（`POST /api/sessions/:id/thinking`，只作用当前会话）；未覆盖时
@@ -211,13 +211,13 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
     : ''
   const tabModels = all.filter((m) => (tab === 'default' ? isAuto(m) : !isAuto(m)))
 
-  /** 打开弹层（由输入区「⋯」二级菜单里的「会话模型」项触发）。 */
+  /** 打开弹层（由输入区工具栏上平铺的「会话模型」chip 触发）。 */
   const open = () => {
     setActErr(null)
     setModelMenu(true)
   }
 
-  /** 二级菜单那一行显示的当前读数：模型名 + 生效思考等级。 */
+  /** chip 上显示的当前读数：模型名 + 生效思考等级。 */
   const summary = `${session.model ?? '跟随默认'}${effectiveLevel ? ` · 思考 ${levelLabel(effectiveLevel)}` : ''}`
 
   const menu = modelMenu ? (
