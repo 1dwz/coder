@@ -46,6 +46,7 @@
 .composer__row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   min-height: 36px;
 }
@@ -72,6 +73,23 @@
 .composer__chip:hover {
   background: var(--hover);
   color: var(--text);
+}
+
+.composer__chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer__chip:disabled:hover {
+  background: var(--surface-2);
+  color: var(--text-dim);
+}
+
+.composer__chiplabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .send {
@@ -146,35 +164,10 @@
   font-size: var(--fs-xs);
 }
 
-/* ---- 输入区「⋯」二级菜单（会话模型 / 优化指令 / 压缩上下文） ---- */
-.composer__chip--more {
-  justify-content: center;
-  min-width: 32px;
-  padding: 5px 10px;
-  font-size: var(--fs-md);
-  line-height: 1.1;
-}
-
-.composer__chip--open,
-.composer__chip--more:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
+/* ---- 输入区工具行（会话模型 / 优化指令 / 压缩上下文平铺） ---- */
 .composer__menu button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
-}
-
-.composer__more {
-  width: min(300px, calc(100vw - 32px));
-}
-
-.composer__more button span:last-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .composer__menu.modelmenu {
