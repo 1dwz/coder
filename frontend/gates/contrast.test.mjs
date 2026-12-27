@@ -5,6 +5,9 @@
  * ② diff 行的底色必须与页底可分辨（≥1.18），行文对底达 AA；
  * ③ 用户气泡的底色与页底要分得开（气泡靠底色定义，不像终端靠边框）。
  *
+ * 主题清单从 `tokens.css` **动态发现**（`:root` = dark，加全部 `html[data-theme='…']`）：
+ * 新增主题自动进入全部校验，不需要（也不允许）把它写进白名单才跑。
+ *
  * 为什么必须机器算：「各自都合法、组合起来读不清」是这类界面最常见的真实事故
  * （浅灰字压在中灰底上，各自挑不出毛病）。
  */
@@ -16,7 +19,10 @@ import { fileURLToPath } from 'node:url'
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const css = readFileSync(join(ROOT, 'src/styles/tokens.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
 
-const THEMES = ['dark', 'light', 'night']
+const THEMES = [
+  'dark',
+  ...[...css.matchAll(/html\[data-theme='([a-z0-9-]+)'\]\s*\{/g)].map((m) => m[1]),
+]
 const TEXTS = ['--text', '--text-dim', '--text-faint', '--text-strong']
 const SURFACES = ['--bg', '--rail', '--surface', '--surface-2', '--surface-3', '--hover', '--bubble']
 
@@ -75,7 +81,8 @@ const hex = (rgb) => '#' + rgb.map((c) => c.toString(16).padStart(2, '0')).join(
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
-t('自检：三套主题都解析出足量颜色令牌', () => {
+t('自检：每套主题都解析出足量颜色令牌', () => {
+  assert.ok(THEMES.length >= 5, `只发现 ${THEMES.length} 套主题（新增主题必项自动进入对比度校验）`)
   for (const name of THEMES) {
     const table = vars(themeBlock(name))
     const resolved = [...table.keys()].filter((k) => resolve(table.get(k), table))

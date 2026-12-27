@@ -132,6 +132,8 @@ html[data-theme='light'] {
   --shadow-md: 0 8px 24px rgb(20 26 34 / 12%);
   --shadow-lg: 0 24px 64px rgb(20 26 34 / 18%);
   --scrim: color-mix(in srgb, #0d1014 35%, transparent);
+  --thumb-veil: color-mix(in srgb, #24262b 25%, transparent);
+  --on-veil: #ffffff;
 }
 
 html[data-theme='night'] {
@@ -166,6 +168,181 @@ html[data-theme='night'] {
   --diff-add-ink: color-mix(in srgb, var(--ok) 45%, #ffffff);
   --diff-del-bg: color-mix(in srgb, var(--err) 18%, var(--bg));
   --diff-del-ink: color-mix(in srgb, var(--err) 45%, #ffffff);
+  --mag: #c9a3f0;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 30%);
+  --shadow-md: 0 8px 24px rgb(0 0 0 / 38%);
+  --shadow-lg: 0 24px 64px rgb(0 0 0 / 55%);
+  --scrim: color-mix(in srgb, #000000 55%, transparent);
+  --thumb-veil: color-mix(in srgb, #000000 55%, transparent);
+  --on-veil: #ffffff;
+}
+
+/* VS Code Dark+（官方默认深色主题的调色板；surface/hover 收紧到 AA 所需对比度） */
+html[data-theme='vscode-dark'] {
+  --bg: #1e1e1e;
+  --rail: #252526;
+  --surface: #2d2d30;
+  --surface-2: #333337;
+  --surface-3: #3c3c41;
+  --hover: #3a3a3f;
+  --line: #2f2f33;
+  --line-strong: #45454b;
+  --code-bg: #161616;
+  --code-border: #45454b;
+  --syn-kw: #569cd6;
+  --syn-str: #ce9178;
+  --syn-com: #7a9e6a;
+  --syn-var: #9cdcfe;
+  --syn-num: #b5cea8;
+  --syn-op: #d4d4d4;
+  --text: #d4d4d4;
+  --text-dim: #b8b8b8;
+  --text-faint: #adadad;
+  --text-strong: #ffffff;
+  --accent: #3794ff;
+  --accent-ink: #0b1220;
+  --ok: #4ec9b0;
+  --warn: #cca700;
+  --err: #f14c4c;
+  --mag: #c586c0;
+  --bubble: #2a2d2e;
+  --bubble-ink: #ffffff;
+  --diff-add-bg: color-mix(in srgb, var(--ok) 22%, var(--bg));
+  --diff-add-ink: color-mix(in srgb, var(--ok) 45%, #ffffff);
+  --diff-del-bg: color-mix(in srgb, var(--err) 20%, var(--bg));
+  --diff-del-ink: color-mix(in srgb, var(--err) 45%, #ffffff);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 30%);
+  --shadow-md: 0 8px 24px rgb(0 0 0 / 38%);
+  --shadow-lg: 0 24px 64px rgb(0 0 0 / 55%);
+  --scrim: color-mix(in srgb, #000000 58%, transparent);
+  --thumb-veil: color-mix(in srgb, #000000 55%, transparent);
+  --on-veil: #ffffff;
+}
+
+/* VS Code Light+（官方默认浅色主题的调色板；文字压深到 AA 线以上） */
+html[data-theme='vscode-light'] {
+  --bg: #ffffff;
+  --rail: #f3f3f3;
+  --surface: #f8f8f8;
+  --surface-2: #f0f0f0;
+  --surface-3: #e7e7e7;
+  --hover: #e0e0e0;
+  --line: #e5e5e5;
+  --line-strong: #c8c8c8;
+  --code-bg: #e8ecf1;
+  --code-border: #b9c2cd;
+  --syn-kw: #0b3fc7;
+  --syn-str: #a31515;
+  --syn-com: #267a26;
+  --syn-var: #001080;
+  --syn-num: #08664a;
+  --syn-op: #333333;
+  --text: #333333;
+  --text-dim: #555555;
+  --text-faint: #5e5e5e;
+  --text-strong: #000000;
+  --accent: #007acc;
+  --accent-ink: #ffffff;
+  --ok: #1f8b4c;
+  --warn: #8a6410;
+  --err: #c0382f;
+  --mag: #7a3e9e;
+  --bubble: #e8ecf2;
+  --bubble-ink: #14181d;
+  --diff-add-bg: color-mix(in srgb, var(--ok) 28%, #ffffff);
+  --diff-add-ink: color-mix(in srgb, var(--ok) 62%, #000000);
+  --diff-del-bg: color-mix(in srgb, var(--err) 26%, #ffffff);
+  --diff-del-ink: color-mix(in srgb, var(--err) 62%, #000000);
+  --shadow-sm: 0 1px 2px rgb(20 26 34 / 8%);
+  --shadow-md: 0 8px 24px rgb(20 26 34 / 12%);
+  --shadow-lg: 0 24px 64px rgb(20 26 34 / 18%);
+  --scrim: color-mix(in srgb, #0d1014 35%, transparent);
+  --thumb-veil: color-mix(in srgb, #24262b 25%, transparent);
+  --on-veil: #ffffff;
+}
+
+/* JetBrains Darcula（IntelliJ 经典深色主题调色板） */
+html[data-theme='darcula'] {
+  --bg: #2b2b2b;
+  --rail: #313335;
+  --surface: #3c3f41;
+  --surface-2: #424548;
+  --surface-3: #4a4d50;
+  --hover: #44484b;
+  --line: #3f4244;
+  --line-strong: #5a5d60;
+  --code-bg: #1f2020;
+  --code-border: #5a5d60;
+  --syn-kw: #d98b4a;
+  --syn-str: #8ec07c;
+  --syn-com: #9a9a9a;
+  --syn-var: #c9a0e0;
+  --syn-num: #7fb0d6;
+  --syn-op: #c5c9cd;
+  --text: #d0d4d8;
+  --text-dim: #bfc5cb;
+  --text-faint: #bcc2c9;
+  --text-strong: #ffffff;
+  --accent: #589df6;
+  --accent-ink: #0b1220;
+  --ok: #6a9e4f;
+  --warn: #c9a227;
+  --err: #ff6b68;
+  --mag: #b58cd6;
+  --bubble: #36393b;
+  --bubble-ink: #e6e7e8;
+  --diff-add-bg: color-mix(in srgb, var(--ok) 22%, var(--bg));
+  --diff-add-ink: color-mix(in srgb, var(--ok) 45%, #ffffff);
+  --diff-del-bg: color-mix(in srgb, var(--err) 20%, var(--bg));
+  --diff-del-ink: color-mix(in srgb, var(--err) 45%, #ffffff);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 30%);
+  --shadow-md: 0 8px 24px rgb(0 0 0 / 38%);
+  --shadow-lg: 0 24px 64px rgb(0 0 0 / 55%);
+  --scrim: color-mix(in srgb, #000000 55%, transparent);
+  --thumb-veil: color-mix(in srgb, #000000 55%, transparent);
+  --on-veil: #ffffff;
+}
+
+/* Solarized Light（Ethan Schoonover 调色板；阅读文字与语法色压深到 AA） */
+html[data-theme='solarized-light'] {
+  --bg: #fdf6e3;
+  --rail: #eee8d5;
+  --surface: #fffbee;
+  --surface-2: #f3ecd8;
+  --surface-3: #e8e1cc;
+  --hover: #e2dbc6;
+  --line: #e3dcc8;
+  --line-strong: #c9c1a8;
+  --code-bg: #f1ead3;
+  --code-border: #b9b199;
+  --syn-kw: #5b6e00;
+  --syn-str: #17746b;
+  --syn-com: #5c6b6a;
+  --syn-var: #1f5fa0;
+  --syn-num: #a8391a;
+  --syn-op: #3b4f56;
+  --text: #3b4f56;
+  --text-dim: #4b5f66;
+  --text-faint: #4e6269;
+  --text-strong: #001a20;
+  --accent: #1f6fa8;
+  --accent-ink: #ffffff;
+  --ok: #5b7f00;
+  --warn: #9a6e00;
+  --err: #c52a26;
+  --mag: #6c5fb8;
+  --bubble: #e9e2cd;
+  --bubble-ink: #002b36;
+  --diff-add-bg: color-mix(in srgb, var(--ok) 28%, #ffffff);
+  --diff-add-ink: color-mix(in srgb, var(--ok) 62%, #000000);
+  --diff-del-bg: color-mix(in srgb, var(--err) 26%, #ffffff);
+  --diff-del-ink: color-mix(in srgb, var(--err) 62%, #000000);
+  --shadow-sm: 0 1px 2px rgb(60 52 30 / 10%);
+  --shadow-md: 0 8px 24px rgb(60 52 30 / 14%);
+  --shadow-lg: 0 24px 64px rgb(60 52 30 / 20%);
+  --scrim: color-mix(in srgb, #002b36 35%, transparent);
+  --thumb-veil: color-mix(in srgb, #586e75 25%, transparent);
+  --on-veil: #ffffff;
 }
 
 /* 工具密度：只压行高与字号，不动布局 */

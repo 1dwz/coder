@@ -76,6 +76,10 @@ export function General({
                 { value: 'dark', label: '深色' },
                 { value: 'light', label: '浅色' },
                 { value: 'night', label: '夜间' },
+                { value: 'vscode-dark', label: 'VS Code 深' },
+                { value: 'vscode-light', label: 'VS Code 浅' },
+                { value: 'darcula', label: 'Darcula' },
+                { value: 'solarized-light', label: 'Solarized 浅' },
               ]}
             />
           </Field>

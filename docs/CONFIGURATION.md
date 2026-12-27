@@ -219,7 +219,7 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 > 均已随重写删除（当前 `ModelMenu.tsx` 只列模型名与上游 id；后端 `resolve_model` 静默跳过失效模型的口径仍成立）。
 > 模型是**整会话**属性，当前放在输入区 chip 而非设置页（设置 → 模型的全局默认 `llm_active` 影响所有会话）。
 
-> **外观入口**（2026-12 前端重写后）：设置 → 通用 → 「外观」提供主题（深色 / 浅色 / 夜间）、工具行密度
+> **外观入口**（2026-12 前端重写后）：设置 → 通用 → 「外观」提供主题（深色 / 浅色 / 夜间 / VS Code 深 / VS Code 浅 / Darcula / Solarized 浅）、工具行密度
 > 与正文字号滑块（90%–125%），全部存本机 `localStorage`（键 `coder.theme` / `coder.density` / `coder.fontScale`，
 > 见 `frontend/src/app/prefs.ts`），不走 `PUT /api/settings`；没有旧树的独立「界面缩放」控件与 URL 锚点。
 

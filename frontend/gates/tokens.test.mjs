@@ -6,7 +6,8 @@
  *    换主题必然漏掉一两处，而漏掉的那处看起来"只是没变"，不会报错；
  * ② 每个 `var(--x)` 都在 `tokens.css` 里定义过——CSS 没有「引用了不存在的变量就报错」，
  *    它会静默落到继承值，界面上表现为某一块突然变成透明/黑色；
- * ③ 三套主题覆盖同一批语义令牌——少一个就会在浅色主题下掉回深色值。
+ * ③ 每套主题覆盖同一批语义颜色令牌（从 `tokens.css` 动态发现 `:root` 与全部
+ *    `html[data-theme='…']` 块）——少一个就会在该主题下掉回深色值。
  *
  * 为什么住在 node 而不引测试框架：这三条是**纯文本判据**，跑一次 30ms。
  */
@@ -72,23 +73,39 @@ t('② 每个 var(--x) 都在 tokens.css 里定义过', () => {
   assert.deepEqual([...new Set(missing)], [], `引用了未定义的令牌：\n  ${missing.join('\n  ')}`)
 })
 
-t('③ 三套主题覆盖同一批语义令牌', () => {
-  const blocks = {}
-  for (const name of ['dark', 'light', 'night']) {
+t('③ 每套主题覆盖同一批语义令牌', () => {
+  const themeNames = [
+    'dark',
+    ...[...tokens.matchAll(/html\[data-theme='([a-z0-9-]+)'\]\s*\{/g)].map((m) => m[1]),
+  ]
+  const unique = [...new Set(themeNames)]
+  assert.ok(unique.length >= 5, `只发现 ${unique.length} 套主题（新增主题必须能被本节发现并校验）`)
+  const blockOf = (name) => {
     const re =
       name === 'dark'
         ? /:root\s*\{([\s\S]*?)\n\}/m
         : new RegExp(`html\\[data-theme='${name}'\\]\\s*\\{([\\s\\S]*?)\\n\\}`, 'm')
     const m = re.exec(tokens)
     assert.ok(m, `找不到主题块 ${name}`)
-    blocks[name] = new Set([...m[1].matchAll(/(--[a-z0-9-]+)\s*:/g)].map((x) => x[1]))
+    return m[1]
   }
-  const need = ['bg', 'surface', 'surface-2', 'text', 'text-dim', 'line', 'accent', 'ok', 'warn', 'err']
-  for (const k of need) {
-    for (const name of ['light', 'night']) {
-      assert.ok(blocks[name].has(`--${k}`), `主题 ${name} 缺 --${k}（会掉回深色值）`)
-    }
+  const colorTokens = (block) =>
+    new Set(
+      [...block.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/g)]
+        .filter((m) => /#[0-9a-fA-F]{3,8}|rgba?\(|color-mix\(/.test(m[2]))
+        .map((m) => m[1]),
+    )
+  const rootSet = colorTokens(blockOf('dark'))
+  assert.ok(rootSet.size >= 20, `:root 只解析出 ${rootSet.size} 个颜色令牌`)
+  const missingAll = []
+  for (const name of unique) {
+    const set = colorTokens(blockOf(name))
+    const missing = [...rootSet].filter((k) => !set.has(k))
+    const extra = [...set].filter((k) => !rootSet.has(k))
+    if (missing.length > 0) missingAll.push(`${name} 缺: ${missing.join(', ')}`)
+    if (extra.length > 0) missingAll.push(`${name} 多出（:root 没有）: ${extra.join(', ')}`)
   }
+  assert.deepEqual(missingAll, [], `主题间语义令牌集合不一致：\n  ${missingAll.join('\n  ')}`)
 })
 
 let failed = 0

@@ -1,5 +1,14 @@
 # 变更记录
 
+- **新增 4 套 UI 配色主题：VS Code Dark+ / VS Code Light+ / JetBrains Darcula / Solarized Light（2026-12-28）**。
+
+  从主流编辑器 / 终端主题调色板提取颜色，按 `tokens.css` 的语义令牌体系落成新主题块（不新增令牌名）：
+  `vscode-dark` / `vscode-light` / `darcula` / `solarized-light`；主题切换入口仍是设置 → 通用 → 「主题」同一份
+  `Segmented`（`app/prefs.ts` 的 `coder.theme`，无第三套机制）。`tokens.test.mjs` ③ 与 `contrast.test.mjs`
+  改为**动态发现全部主题**：每套主题必须覆盖同一批语义颜色令牌，4 文字 × 7 表面 AA（strong 7:1）等判据
+  对全部 7 套主题同样生效（不达标色相就地调到达标，未放宽任何阈值）；同时补齐 `light` / `night` 先前
+  缺的 `--mag` / `--shadow-*` / `--scrim` / `--thumb-veil` / `--on-veil` 令牌。
+
 - **右栏「后台任务」改为只显示当前会话名下任务（2026-12-28）**。
 
   `GET /api/tasks` 新增可选 `session_id` 查询参数：只返回该会话名下的任务，`stats`（total/running）同口径，
