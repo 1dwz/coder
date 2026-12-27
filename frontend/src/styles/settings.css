@@ -114,31 +114,100 @@
   color: var(--text-faint);
 }
 
-.modelrow {
-  display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto;
-  gap: 10px;
+/* 模型列表：顶部「当前默认模型」摘要 + 每行一条（名称/徽标/元信息 + 右侧操作）。
+ * 行内操作允许换行（窄屏或长按钮文案不得把行撑出视口）。 */
+.modelhead {
+  display: flex;
   align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.modelhead__label {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.modelhead__name {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
+.modelrow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   padding: 10px 0;
   border-top: 1px solid var(--line);
+  min-width: 0;
 }
 
-.modelrow:first-of-type {
+/* 第一行紧贴 .modelhead（空列表时中间是「还没有配置模型」那行文字，不会有模型行）。 */
+.modelhead + .modelrow {
   border-top: 0;
+  padding-top: 0;
 }
 
-.modelrow__name {
+.modelrow__main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.modelrow__title {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  font-size: var(--fs-sm);
+  color: var(--text);
 }
 
-.modelrow__name b {
+.modelrow__title b {
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.modelrow__meta {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelrow__acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.modelcheck {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}
+
+.set__actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
 }
 
 /* ============================ 能力清单（工具 / 规则） ============================ */
@@ -431,6 +500,14 @@
   }
   .set__grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  /* 模型行：窄屏把操作区换到下一行（名称列先保住完整宽度）。 */
+  .modelrow {
+    flex-wrap: wrap;
+  }
+  .modelrow__acts {
+    width: 100%;
+    justify-content: flex-start;
   }
 }
 

@@ -27,6 +27,7 @@ import type {
   PluginsView,
   SessionRow,
   Settings,
+  SettingsPatch,
   SubagentsView,
   TasksView,
   TodosView,
@@ -200,7 +201,7 @@ export const api = {
 
   // ---- 设置 / 目录 ----
   settings: () => get<Settings>('/api/settings'),
-  saveSettings: (body: Partial<Settings>) => put<{ ok: boolean }>('/api/settings', body),
+  saveSettings: (body: SettingsPatch) => put<{ ok: boolean }>('/api/settings', body),
   agents: (sessionId?: string | null) =>
     get<AgentsView>(sessionId ? `/api/agents?${q({ session_id: sessionId })}` : '/api/agents'),
   selectAgent: (id: string, sessionId?: string | null) =>

@@ -111,6 +111,17 @@ export type Settings = {
   goal_max_token_budget: number
 }
 
+/** `PUT /api/settings` 的只写字段：`(base_url, model)` 引用（`discovery::ModelRef`）。 */
+export type ModelRef = { base_url: string; model: string }
+
+/**
+ * 可提交的设置补丁。
+ *
+ * 只包含 `SettingsPut` 真的接收的键（后端 `deny_unknown_fields`，多传一个字段整份 422）。
+ * `model_sync_removed` 不在 `Settings` 里：它是「这次删了哪几条」的动作声明，不是可读状态。
+ */
+export type SettingsPatch = Partial<Settings> & { model_sync_removed?: ModelRef[] }
+
 /** 角色行（`routes/agents.rs::row`）。`groups_declared=false` 才是「不限制」。 */
 export type AgentRow = {
   id: string
