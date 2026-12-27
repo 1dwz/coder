@@ -211,7 +211,8 @@ async fn tool结果落库后广播block_persisted且id与落库行一致() {
             &results,
             &[7u64],
             &mut messages,
-            &mut msg_ids
+            &mut msg_ids,
+            &mut Vec::new()
         ),
         "落库与广播都应成功"
     );
@@ -256,6 +257,88 @@ async fn tool结果落库后广播block_persisted且id与落库行一致() {
     assert!(
         done_at < persist_at,
         "block_persisted 必须晚于 block_done: {types:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 同批多个工具：**每条工具一结束就广播自己的 block_done**，且它的 `started_at_ms`
+/// 在真正开始执行时才取 —— 事件顺序是 `start(A) < done(A) < start(B) < done(B)`。
+///
+/// 失败模式（2026-12-27 操作者截图）：同批工具共享批次起点，且 BlockDone 拖到整批末
+/// 统一广播 —— 快工具（编辑文件）的卡片跟着最慢那条（13.4s 的执行命令）一起停表，
+/// 两张卡都显示 13.4s。
+///
+/// 反向对照：把 BlockStart 改回准备循环里一次广播 / 把 persist 改回整批末统一调用，
+/// 「done(A) 必须早于 start(B)」这条断言即红。
+#[tokio::test]
+async fn 同批工具各自开始与完成_快工具的耗时不被最慢那条拖住() {
+    let (state, dir) = test_state("tool-per-call-timing");
+    std::fs::write(dir.join("a.txt"), "A").unwrap();
+    std::fs::write(dir.join("b.txt"), "B").unwrap();
+    let cwd = dir.to_string_lossy().into_owned();
+    let db = state.db.clone();
+    let sid = db.create_session(&cwd).unwrap().id;
+    let run = db.create_run(&sid, "读两个文件", None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    let call = |id: &str, path: &str| crate::model::llm::ToolCall {
+        id: id.into(),
+        r#type: "function".into(),
+        function: crate::model::llm::ToolCallFunction {
+            name: "read_file".into(),
+            arguments: format!(r#"{{"path":"{path}"}}"#),
+        },
+    };
+    let calls = vec![call("call_a", "a.txt"), call("call_b", "b.txt")];
+    let hooks = crate::integrations::hooks::HookSet::load(&cwd);
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    let mut msg_ids: Vec<Option<i64>> = Vec::new();
+    assert!(
+        crate::engine::agent::tool_round::execute_tool_round(
+            &state,
+            &sid,
+            &cwd,
+            &sink,
+            &calls,
+            false,
+            &hooks,
+            &mut messages,
+            &mut msg_ids,
+        )
+        .await,
+        "工具轮应成功完成"
+    );
+
+    let events: Vec<serde_json::Value> = db
+        .list_run_events(&run.id, 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| serde_json::from_str(&e.payload).ok())
+        .collect();
+    let at = |ty: &str, call_id: &str| -> usize {
+        events
+            .iter()
+            .position(|e| {
+                e["type"] == ty && e["block_type"] == "tool" && e["data"]["call_id"] == call_id
+            })
+            .unwrap_or_else(|| panic!("缺 {ty} {call_id}: {events:?}"))
+    };
+    let (sa, da, sb, db_at) = (
+        at("block_start", "call_a"),
+        at("block_done", "call_a"),
+        at("block_start", "call_b"),
+        at("block_done", "call_b"),
+    );
+    assert!(
+        sa < da && da < sb && sb < db_at,
+        "每条工具必须完成后再开始下一条（不得整批先广播 start、再整批广播 done）：\
+         start_a={sa} done_a={da} start_b={sb} done_b={db_at}"
+    );
+    assert!(
+        events[sa]["data"]["started_at_ms"].is_number()
+            && events[sb]["data"]["started_at_ms"].is_number(),
+        "每条工具的 block_start 都要带自己的 started_at_ms（实时计时起点）"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

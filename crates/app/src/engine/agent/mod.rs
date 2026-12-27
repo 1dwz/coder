@@ -848,7 +848,7 @@ pub(super) fn strip_images_if_no_vision(
 }
 
 /// 阶段三：工具结果广播 + 落库 + 回填（见 `tool_results` 模块）。
-pub(super) use tool_results::persist_tool_results;
+pub(super) use tool_results::{flush_tool_images, persist_tool_results};
 
 // 只在测试里被取用（`tests/unit.rs` 的 `use super::*` 链）：生产路径不读它们。
 //

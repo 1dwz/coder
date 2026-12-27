@@ -2,8 +2,9 @@
 //!
 //! 从 `agent/mod.rs` 抽出（该文件已到 1200 行上限）：这里整块都是「一批工具结果
 //! 跑完之后要做的四件事」——广播 `BlockDone`、按序落库、回填 `messages`/`msg_ids`、
-//! 以及工具图片的回收。它们**必须同序同批**完成，所以住在一个函数里；
-//! 而与轮次编排（何时调用）无关，所以不必住在主循环那个文件里。
+//! 以及工具图片的回收。工具结果**逐条**调用 [`persist_tool_results`]（工具一结束就落库 + 广播，
+//! `BlockDone` 的 `elapsed_ms` 就是它自己的耗时，不跟着同批最慢的那条等），
+//! 整批结束后再由 [`flush_tool_images`] 统一追加工具图片。
 //!
 //! # 两条不可颠倒的顺序
 //!
@@ -16,10 +17,17 @@
 //! [`cap_tool_result_text`] 与 `inherited_stored` 的文档。
 
 use super::*;
-/// 阶段三：按 `calls` 原始顺序统一广播 BlockDone + 落库 + 回填 `messages`/`msg_ids`。
+/// 阶段三中**单条工具**的落库 + 广播（`BlockDone` → `BlockPersisted`）。
 ///
-/// 使 **DB 行顺序与 `calls` 顺序严格一致**——否则历史重建时 tool 结果的先后会漂移，
-/// 与 assistant 声明的调用顺序对不上。
+/// 调用方按 `calls` 原始顺序逐条调用（传单元素切片）：工具一结束就落库并广播
+/// `BlockDone`，所以 `elapsed_ms` / 计时停表的时刻只属于这条工具自己，
+/// 不会跟着同批最慢的那条一起等（同批工具顺序执行，共用批次起点时快工具会显示
+/// 成最慢那条的耗时——操作者截图里的 13.4s × 2）。
+///
+/// 也接受多元素切片（按 `calls` 顺序写库，保证历史重建时 tool 结果顺序与
+/// assistant 声明的调用顺序一致）。**先落库，后广播**的顺序不可颠倒。
+///
+/// 工具图片不在这里追加：由整批结束后的 [`flush_tool_images`] 统一处理。
 ///
 /// 返回 `false` 表示广播失败（DB 故障），调用方应以 error 收尾。
 #[allow(clippy::too_many_arguments)]
@@ -32,15 +40,8 @@ pub(crate) fn persist_tool_results(
     elapsed: &[u64],
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
+    pending_images: &mut Vec<(String, Vec<ImagePart>)>,
 ) -> bool {
-    // 本批工具结果产出的图片（工具名 + 图片），**收集到整批 tool 结果之后统一追加**。
-    //
-    // 为什么不能在产出它的那条 tool 结果后就地追加：图片只能随 user 消息投喂，而
-    // 「assistant(tool_calls) → 连续 tool 结果」必须配成连续块——并行批次里第 k 个调用
-    // 返回图片时，就地追加会发出 `assistant(3 调用) → tool → tool → user(图片) → tool`，
-    // 上游按块校验直接 400「tool calls and tool results do not match」（实测 2026-09-28：
-    // 图片行落库 11ms 后的下一次请求即被拒，此后 12 次重试全败）。
-    let mut pending_images: Vec<(String, Vec<ImagePart>)> = Vec::new();
     for (i, call) in calls.iter().enumerate() {
         let tool_name = call.function.name.clone();
         // `execute_tool_round` 保证每个槽位都填过（解析失败 / 门禁拒绝 / hook 拒绝 / 取消 /
@@ -151,70 +152,88 @@ pub(crate) fn persist_tool_results(
             pending_images.push((tool_name, tool_images));
         }
     }
-    // 整批 tool 结果已入座，此时追加图片消息才不会切断「assistant(tool_calls) → 连续 tool
-    // 结果」的配对。逐条落库并 push（与 tool 结果同序），保证 msg_ids 与 messages 仍严格等长。
-    if !pending_images.is_empty() {
-        for (tool_name, tool_images) in pending_images {
-            let note = format!("[工具 {tool_name} 返回图片，以下为图片内容]");
-            let img_msg_id = match state.db.insert_message(
-                session_id,
-                NewMessage {
-                    role: "user",
-                    content: Some(&note),
-                    images: Some(&serde_json::to_string(&tool_images).unwrap_or_default()),
-                    // 标成工具图片：这是它与用户上传的图**唯一**的结构化区别，
-                    // 保留上限据此只回收前者（用户上传的图丢了回不来）。
-                    kind: Some(crate::platform::db::TOOL_IMAGE_MESSAGE_KIND),
-                    ..NewMessage::default()
-                },
-            ) {
-                Ok(m) => Some(m.id),
-                Err(e) => {
-                    tracing::warn!(
-                        session = %session_id,
-                        tool = %tool_name,
-                        "工具图片消息落库失败（本轮模型仍可见，刷新后将丢失）: {e:#}"
-                    );
-                    None
-                }
-            };
-            messages.push(ChatMessage {
-                role: "user".into(),
-                content: Some(note),
-                tool_calls: None,
-                tool_call_id: None,
-                images: tool_images,
-                reasoning: None,
-            });
-            msg_ids.push(img_msg_id);
-        }
-        // 回收超出上限的工具图片（单张全屏截图 base64 实测约 4.98 MB）。
-        // 当场做、不等小时级维护：一次连拍几十张的任务会先把库撑起来。
-        if let Err(e) = state.db.prune_tool_images(session_id) {
-            tracing::warn!(session = %session_id, "工具图片回收失败（下轮维护重试）: {e:#}");
-        }
-        // **内存历史也要跟上**：发给模型的是 `messages`，不是库。只回收库里而不清内存，
-        // 本 run 剩下的每一轮仍然会带上全部历史截图（几十 MB 的请求体）。
-        // 判据取自库里的 `kind`：`ChatMessage` 没有 kind，用正文前缀去认会在改文案时
-        // 静默失效，还有把**用户上传**的图一起清掉的风险（那些不在这张表里，天然不会被波及）。
-        match state.db.tool_image_states(session_id) {
-            Ok(states) => {
-                for (i, m) in messages.iter_mut().enumerate() {
-                    if m.images.is_empty() {
-                        continue;
-                    }
-                    let Some(id) = msg_ids.get(i).copied().flatten() else {
-                        continue;
-                    };
-                    if states.iter().any(|(sid, kept)| *sid == id && !*kept) {
-                        m.images.clear();
-                    }
-                }
-            }
+    true
+}
+
+/// 整批工具结果入座**之后**再追加工具图片消息（顺序不可提前）。
+///
+/// 为什么不能在某条 tool 结果后就地追加：图片只能随 user 消息投喂，而
+/// 「assistant(tool_calls) → 连续 tool 结果」必须配成连续块——并行批次里第 k 个调用
+/// 返回图片时，就地追加会发出 `assistant(3 调用) → tool → tool → user(图片) → tool`，
+/// 上游按块校验直接 400「tool calls and tool results do not match」（实测 2026-09-28：
+/// 图片行落库 11ms 后的下一次请求即被拒，此后 12 次重试全败）。
+///
+/// 逐条落库并 push（与 tool 结果同序），保证 `msg_ids` 与 `messages` 仍严格等长；
+/// 随后回收超出保留上限的工具图片（当场做，不等小时级维护）。
+pub(crate) fn flush_tool_images(
+    state: &AppState,
+    session_id: &str,
+    pending_images: Vec<(String, Vec<ImagePart>)>,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) {
+    if pending_images.is_empty() {
+        return;
+    }
+    for (tool_name, tool_images) in pending_images {
+        let note = format!("[工具 {tool_name} 返回图片，以下为图片内容]");
+        let img_msg_id = match state.db.insert_message(
+            session_id,
+            NewMessage {
+                role: "user",
+                content: Some(&note),
+                images: Some(&serde_json::to_string(&tool_images).unwrap_or_default()),
+                // 标成工具图片：这是它与用户上传的图**唯一**的结构化区别，
+                // 保留上限据此只回收前者（用户上传的图丢了回不来）。
+                kind: Some(crate::platform::db::TOOL_IMAGE_MESSAGE_KIND),
+                ..NewMessage::default()
+            },
+        ) {
+            Ok(m) => Some(m.id),
             Err(e) => {
-                tracing::warn!(session = %session_id, "读取工具图片状态失败（本轮仍会带着已回收的旧图）: {e:#}")
+                tracing::warn!(
+                    session = %session_id,
+                    tool = %tool_name,
+                    "工具图片消息落库失败（本轮模型仍可见，刷新后将丢失）: {e:#}"
+                );
+                None
             }
+        };
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: Some(note),
+            tool_calls: None,
+            tool_call_id: None,
+            images: tool_images,
+            reasoning: None,
+        });
+        msg_ids.push(img_msg_id);
+    }
+    // 回收超出上限的工具图片（单张全屏截图 base64 实测约 4.98 MB）。
+    // 当场做、不等小时级维护：一次连拍几十张的任务会先把库撑起来。
+    if let Err(e) = state.db.prune_tool_images(session_id) {
+        tracing::warn!(session = %session_id, "工具图片回收失败（下轮维护重试）: {e:#}");
+    }
+    // **内存历史也要跟上**：发给模型的是 `messages`，不是库。只回收库里而不清内存，
+    // 本 run 剩下的每一轮仍然会带上全部历史截图（几十 MB 的请求体）。
+    // 判据取自库里的 `kind`：`ChatMessage` 没有 kind，用正文前缀去认会在改文案时
+    // 静默失效，还有把**用户上传**的图一起清掉的风险（那些不在这张表里，天然不会被波及）。
+    match state.db.tool_image_states(session_id) {
+        Ok(states) => {
+            for (i, m) in messages.iter_mut().enumerate() {
+                if m.images.is_empty() {
+                    continue;
+                }
+                let Some(id) = msg_ids.get(i).copied().flatten() else {
+                    continue;
+                };
+                if states.iter().any(|(sid, kept)| *sid == id && !*kept) {
+                    m.images.clear();
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(session = %session_id, "读取工具图片状态失败（本轮仍会带着已回收的旧图）: {e:#}")
         }
     }
-    true
 }

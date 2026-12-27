@@ -1,4 +1,5 @@
-//! 一轮工具的完整闭环（`execute_tool_round`）：广播 BlockStart → 顺序执行 → 落库回填
+//! 一轮工具的完整闭环（`execute_tool_round`）：逐条广播 BlockStart → 顺序执行 → 完成即落库回填；
+//! 每条的计时只属于它自己（不跟同批最慢那条共用起点与停表时刻）。
 //!
 //! 三段之间单向引用（主循环 → 工具轮 / 流式），因此只有被调方 `pub(super)`；
 //! 对 `mod.rs` 的依赖走 `use super::*`。
@@ -48,11 +49,9 @@ pub(super) async fn execute_tool_round(
     // 而作用域可能在任务中途被用户改（设置页 `skills_dir`）。这里算出的集合既是「能读到的技能」
     // 也是拒绝文案里列出的「可用技能」——两处同源，才不会出现「提示里列了它、调用却说没有」。
     let skill_scope = crate::prompt::skills::resolve_scope(&state.db, cwd, Some(session_id));
-    // 批次内所有工具块在轮次开头一起下发，因此它们共享同一个「块出现时刻」：
-    // 前端据此给进行中的卡片显示实时计时（`block_done.data.elapsed_ms` 才是该工具
-    // 自己的执行耗时）。批量里靠后的调用会连带等前面的执行完——这段等待也真实存在于
-    // 用户眼前，计入读数是诚实的。
-    let started_at_ms = crate::platform::clock::unix_millis();
+    // 每个工具块自己的「出现时刻」在它**真正开始执行**时取（见循环里的 `emit_tool_start`）：
+    // 不再让同批工具共享批次起点 —— 共享时前端给多张运行中卡片显示同一个计时，
+    // 快工具会跟着最慢那条一起跳到它的耗时（操作者截图里两张卡都是 13.4s）。
     let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
     // 参数 JSON 解析失败的原因（与 `prepared_args` 同下标）。
     //
@@ -76,12 +75,17 @@ pub(super) async fn execute_tool_round(
                 }
             };
         parse_errors.push(parse_error);
-        // 规范名只算一次：`view`（展示器键）与 `presentation`（卡片形态）都从它出发。
-        // 各算一次就会在容错规则变化时出现「展示器键是新的、卡片还是旧的」。
+        prepared_args.push(args);
+    }
+
+    // 工具开始只发 typed 一条（`data` 已含 `call_id`）。用闭包而不是复制一份发射代码：
+    // 正常执行与三条「未执行」分支（参数坏 / 门禁拒 / hook 拒）都必须有自己的 block_start，
+    // 否则后面的 block_done 对不上块 id。
+    let emit_tool_start = |i: usize, started_at_ms: u64| -> bool {
+        let call = &calls[i];
         let canonical = canonical_tool_name(&call.function.name);
-        // 工具开始**只发 typed 一条**（早先还同时发一条 `tool_start`，前端靠
-        // `claimKeyOf` 按 `call_id` 认领才不出两张卡；`data` 已含 `call_id`，见下）。
-        if !sink.emit(&ChatEvent::BlockStart {
+        let args = prepared_args[i].clone();
+        sink.emit(&ChatEvent::BlockStart {
             block_id: tool_block_id(sink.run_id(), &call.id),
             block_type: "tool".into(),
             parent_id: None,
@@ -112,11 +116,8 @@ pub(super) async fn execute_tool_round(
                     true,
                 ),
             }),
-        }) {
-            return false; // DB 故障：以 error 收尾（非连接断开，任务不再被客户端影响）
-        }
-        prepared_args.push(args);
-    }
+        })
+    };
 
     // 单条调用的门禁裁定（工作区只读回退）。
     //
@@ -154,18 +155,44 @@ pub(super) async fn execute_tool_round(
     let ask_timeout = crate::engine::ask::setting_ask_timeout(&state.db);
     // 本轮是否登记过挂起提问（登记了就要在结果落库之后清标记，见循环末尾）。
     let mut ask_waited = false;
+    // 本批工具结果产出的图片（工具名 + 图片），**整批结束后**由 `flush_tool_images` 统一追加。
+    let mut pending_images: Vec<(String, Vec<ImagePart>)> = Vec::new();
+    // 每完成一条工具就立即落库 + 广播 BlockDone（传单元素切片）：`elapsed_ms` 就是该工具
+    // 自己的耗时，不等到整批结束再统一广播（否则快工具会跟着最慢那条一起停表）。
+    macro_rules! persist_i {
+        ($i:expr) => {{
+            if !persist_tool_results(
+                state,
+                session_id,
+                sink,
+                &calls[$i..=$i],
+                &results[$i..=$i],
+                &elapsed[$i..=$i],
+                messages,
+                msg_ids,
+                &mut pending_images,
+            ) {
+                return false; // DB 故障：以 error 收尾
+            }
+        }};
+    }
     for (i, call) in calls.iter().enumerate() {
         // 协作式取消：同一轮可能有多条工具调用，每执行前检查一次。
         // 否则模型一轮发 N 条长命令时，Stop 要等到全部跑完（可达数分钟）才生效。
         if sink.cancelled() {
             tracing::info!(run = %sink.run_id(), "任务被取消，跳过剩余工具调用（第 {i}/{} 条）", calls.len());
-            // 剩余工具留空结果占位，保持 calls ↔ results 配对，由下方统一回填
-            for slot in results.iter_mut().skip(i) {
-                if slot.is_none() {
-                    *slot = Some(serde_json::json!({
+            // 剩余工具留空结果占位，保持 calls ↔ results 配对；同样要有自己的 block_start
+            // 与完成事件（不能对不存在的块发 block_done）。
+            for j in i..calls.len() {
+                if results[j].is_none() {
+                    if !emit_tool_start(j, crate::platform::clock::unix_millis()) {
+                        return false;
+                    }
+                    results[j] = Some(serde_json::json!({
                         "ok": false,
                         "error": "任务已取消，该工具未执行",
                     }));
+                    persist_i!(j);
                 }
             }
             break;
@@ -178,7 +205,11 @@ pub(super) async fn execute_tool_round(
                 tool = %tool_name,
                 "工具参数 JSON 解析失败，未执行"
             );
+            if !emit_tool_start(i, crate::platform::clock::unix_millis()) {
+                return false;
+            }
             results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
+            persist_i!(i);
             continue;
         }
         let mut args = prepared_args[i].clone();
@@ -197,7 +228,11 @@ pub(super) async fn execute_tool_round(
                 tool = %tool_name,
                 "工作区目录不存在（只读回退），拒绝执行写类工具"
             );
+            if !emit_tool_start(i, crate::platform::clock::unix_millis()) {
+                return false;
+            }
             results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
+            persist_i!(i);
             continue;
         }
         // **PreToolUse hook**（claude / codex 兼容）：模型已经决定要调什么，此刻就是
@@ -296,15 +331,24 @@ pub(super) async fn execute_tool_round(
                     tool = %tool_name,
                     "PreToolUse hook 拒绝执行: {reason}"
                 );
+                if !emit_tool_start(i, crate::platform::clock::unix_millis()) {
+                    return false;
+                }
                 results[i] = Some(serde_json::json!({
                     "ok": false,
                     "error": format!("hook 拒绝执行 {canonical_name}：{reason}"),
                 }));
+                persist_i!(i);
                 continue;
             }
         }
         // 内置工具名容错匹配（模型常仿照命名幻觉出 use-skill 等），
         // use_skill 为内置工具（读取技能文档），其余走内置工具集分发
+        // 该调用**真正开始执行**才广播 block_start：`started_at_ms` 是这一次调用的起点，
+        // 不与其他调用共享（共享起点会让快工具跟着最慢那条一起计时）。
+        if !emit_tool_start(i, crate::platform::clock::unix_millis()) {
+            return false;
+        }
         let started = std::time::Instant::now();
         // 工具执行必须与取消信号竞速。**这是「停止按钮无效」的核心修复**：
         // 循环顶部（上面那条 `sink.cancelled()`）只在进入工具**之前**检查，
@@ -586,12 +630,11 @@ pub(super) async fn execute_tool_round(
         let mut outcome = outcome;
         crate::security::tokens::scrub_json(&mut outcome);
         results[i] = Some(outcome);
+        persist_i!(i);
     }
-    if !persist_tool_results(
-        state, session_id, sink, calls, &results, &elapsed, messages, msg_ids,
-    ) {
-        return false; // DB 故障：以 error 收尾
-    }
+    // 整批 tool 结果已落库、入座：图片消息只能在此之后统一追加（否则切断
+    // `assistant(tool_calls) → 连续 tool 结果` 的配对，上游直接 400）。
+    flush_tool_images(state, session_id, pending_images, messages, msg_ids);
     // 提问已有结论（答了 / 超时 / 放弃 / 参数校验失败）：标记必须清掉。
     // 顺序不可颠倒——**结果落库之后**才清，反过来会留下「有结论但没落库」的空档，
     // 那时重启恢复会按标记再等一次，用户得重复作答。落库失败时不清（本轮以 error 收尾，
