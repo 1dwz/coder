@@ -2612,8 +2612,8 @@ async fn 设置视图带出各用途的生效模型与来源() {
     assert_eq!(chat["source"], "default");
     assert_eq!(
         body["model_purposes"].as_array().unwrap().len(),
-        3,
-        "三条用途：主对话 + 会话标题 + 指令优化"
+        4,
+        "四条用途：主对话 + 会话标题 + 指令优化 + 代码定位"
     );
 
     // 引用表：删除提示据此生成（少一项就会出现「删了才发现某用途指向它」）
@@ -2631,6 +2631,19 @@ async fn 设置视图带出各用途的生效模型与来源() {
     assert_eq!(title["configured"], false);
     assert_eq!(title["effective"], "默认", "未绑定时生效值就是默认模型");
     assert_eq!(title["source"], "default", "来源必须如实说是「默认模型」");
+
+    // 代码定位这一行是解析链里**唯一不回落默认模型**的用途：未绑定时生效值为空
+    // （工具那边据此如实报「未绑定定位模型」），不是默认模型。
+    let locate = body["model_purposes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "locate")
+        .expect("用途视图必须含代码定位这一行（否则设置页里没有它的绑定入口）");
+    assert_eq!(locate["bound"], "");
+    assert_eq!(locate["configured"], false);
+    assert_eq!(locate["effective"], "", "定位未绑定时不回落默认模型");
+    assert_eq!(body["llm_locate_model"], "");
 
     // 思考可选项与降级状态由后端下发（前端不硬编码等级表/格式表）
     assert_eq!(body["thinking"]["levels"][0], "off");
@@ -2670,6 +2683,7 @@ async fn 改模型不得静默重置默认模型() {
             goal_max_turns: None,
             llm_title_model: None,
             llm_polish_model: None,
+            llm_locate_model: None,
             model_sync_interval_secs: None,
             model_sync_ignored: None,
             model_sync_removed: None,
@@ -2772,6 +2786,7 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             goal_max_turns: None,
             llm_title_model: None,
             llm_polish_model: None,
+            llm_locate_model: None,
             model_sync_interval_secs: None,
             model_sync_ignored: None,
             model_sync_removed: None,
@@ -2835,6 +2850,7 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             goal_max_turns: None,
             llm_title_model: None,
             llm_polish_model: None,
+            llm_locate_model: None,
             model_sync_interval_secs: None,
             model_sync_ignored: Some(Vec::new()),
             model_sync_removed: None,
@@ -3000,6 +3016,7 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         goal_max_turns: None,
         llm_title_model: None,
         llm_polish_model: None,
+        llm_locate_model: None,
         model_sync_interval_secs: None,
         model_sync_ignored: None,
         model_sync_removed: None,
@@ -3077,6 +3094,7 @@ async fn 标题模型可写可读且不影响默认模型() {
             goal_max_turns: None,
             llm_title_model: title.map(str::to_string),
             llm_polish_model: None,
+            llm_locate_model: None,
             model_sync_interval_secs: None,
             model_sync_ignored: None,
             model_sync_removed: None,
@@ -4003,6 +4021,7 @@ async fn 默认轮次预算只接受可选项() {
         goal_max_turns: n,
         llm_title_model: None,
         llm_polish_model: None,
+        llm_locate_model: None,
         model_sync_interval_secs: None,
         model_sync_ignored: None,
         model_sync_removed: None,

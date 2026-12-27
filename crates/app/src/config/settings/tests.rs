@@ -170,6 +170,57 @@ fn 优化模型绑定_生效且与标题互不影响() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `locate_code` 的定位用途：只认自己的绑定，**未绑定不回落默认模型**（空 = 没有可用模型）。
+///
+/// 为什么单独钉：另两条辅助用途（标题 / 优化）都是「绑定 → 默认 → 首个可用」，
+/// 这一条是整条链里唯一的例外。如果它也回落默认，定位工具就会拿主对话模型（最贵的那个）
+/// 去跑子循环，而界面上看不出任何异常。
+///
+/// 反向对照（已实测）：把 `Purpose::Locate` 分支里的 `return result;` 删掉 →
+/// 第 ① 条立即变红（未绑定时 resolve 出了默认模型）。
+#[test]
+fn 定位模型绑定_只认自己的绑定且不回落默认() {
+    let (db, dir) = tmp_db("coder-test-locate-model");
+    let models = vec![model("A", "http://a"), model("免费小模型", "http://f")];
+    save_models(&db, &models, "A").unwrap();
+
+    // ① 未绑定 → 空（不是默认模型）
+    let r = resolve_model(&db, Purpose::Locate);
+    assert!(r.model.is_none(), "未绑定定位模型时不得回落到默认模型");
+    assert_eq!(locate_model_name(&db), "");
+
+    // ② 绑定后 → 就是它，来源如实是「用途绑定」
+    db.set_setting(LOCATE_MODEL_KEY, "免费小模型").unwrap();
+    let r = resolve_model(&db, Purpose::Locate);
+    assert_eq!(r.model.unwrap().name, "免费小模型");
+    assert_eq!(r.source, Some(ModelSource::PurposeBinding));
+
+    // ③ 主对话不受影响
+    assert_eq!(active_model(&db).unwrap().name, "A");
+
+    // ④ 绑定失效 → 跳过并如实报 problem，仍是空（不回落默认）
+    db.set_setting(LOCATE_MODEL_KEY, "不存在的模型").unwrap();
+    let r = resolve_model(&db, Purpose::Locate);
+    assert!(r.model.is_none(), "失效绑定也不得回落到默认模型");
+    assert!(
+        r.problems.iter().any(|p| p.contains("不存在的模型")),
+        "失效绑定必须如实上报: {:?}",
+        r.problems
+    );
+
+    // ⑤ 引用表说得出「谁在用这个模型」
+    db.set_setting(LOCATE_MODEL_KEY, "免费小模型").unwrap();
+    assert_eq!(
+        references(&db, &Default::default())
+            .unwrap()
+            .get("免费小模型")
+            .unwrap(),
+        &vec!["代码定位".to_string()]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn 无可用模型时返回None() {
     let (db, dir) = tmp_db("coder-test-model-none");
