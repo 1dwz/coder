@@ -70,12 +70,17 @@ pub(super) fn round_block_ids(run_id: &str, n: u64) -> RoundBlockIds {
 impl RoundBlockIds {
     /// 本轮**真的存在**的块：块是懒创建的，没吐正文就没有 `text` 块，
     /// 报一个不存在的块只会给前端一条指向空气的声明。
-    pub fn existing(&self, has_text: bool, has_reasoning: bool) -> Vec<String> {
+    ///
+    /// `reasoning_emitted` 是「思考块**曾经开过**」（不限于内容非空）：只有空白字符的
+    /// `reasoning_content` 会被 `reasoning_text_or_none` 归一成 `None` 不落库，但它那个
+    /// live 块已经发过 `block_start`/`block_done`。不把 id 一并声明，那条空胶囊就永远
+    /// 摘不掉，在界面上与历史行的「思考过程」并排出现两遍（2026-12-27 实测）。
+    pub fn existing(&self, has_text: bool, reasoning_emitted: bool) -> Vec<String> {
         let mut ids = Vec::new();
         if has_text {
             ids.push(self.text.clone());
         }
-        if has_reasoning {
+        if reasoning_emitted {
             ids.push(self.reasoning.clone());
         }
         ids
@@ -121,6 +126,9 @@ pub(super) async fn stream_round(
     // 轮次序号在 `loop` **外面**领：同一轮内的重试必须复用同一个 id（否则前半段与后半段的
     // 增量会落到两个块上，前端各开一个）。序号来源与消息条数无关，见 [`round_block_ids`]。
     let round_seq = sink.begin_round();
+    // 本轮的思考块是否**开过**（`block_start` 已发）。只空白字符的思考会被归一成 `None`、
+    // 不落库，但 live 块已经在客户端存在——落库声明必须把它一并拎上，否则那条空胶囊摘不掉。
+    let mut reasoning_block_emitted = false;
     loop {
         // 重试通知：每次重试即将开始时发一条 `retry` 事件。
         //
@@ -295,6 +303,7 @@ pub(super) async fn stream_round(
                             return None;
                         }
                         reasoning_open = true;
+                        reasoning_block_emitted = true;
                     }
                     reasoning_text.push_str(&text);
                     if !sink.emit(&ChatEvent::BlockDelta {
@@ -358,7 +367,7 @@ pub(super) async fn stream_round(
                 close_reasoning!();
                 emit_text_done!();
                 let reasoning = reasoning_text_or_none(&reasoning_text);
-                let blocks = block_ids.existing(has_text(&message), reasoning.is_some());
+                let blocks = block_ids.existing(has_text(&message), reasoning_block_emitted);
                 return Some(RoundOutcome {
                     message,
                     finish_reason: Some(INCOMPLETE_REASON.to_string()),
@@ -430,7 +439,7 @@ pub(super) async fn stream_round(
             }
         }
         let reasoning = reasoning_text_or_none(&reasoning_text);
-        let blocks = block_ids.existing(has_text(&message), reasoning.is_some());
+        let blocks = block_ids.existing(has_text(&message), reasoning_block_emitted);
         return Some(RoundOutcome {
             message,
             finish_reason: reason_for_caller,

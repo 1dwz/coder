@@ -14,7 +14,7 @@
  */
 import assert from 'node:assert/strict'
 
-import { applyEvent, emptyLive, liveBlockLanded, openRun, withStreamError } from '../src/api/sse.ts'
+import { applyEvent, emptyLive, liveBlockLanded, liveBlockVisible, openRun, withStreamError } from '../src/api/sse.ts'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -256,6 +256,44 @@ t('⑧ block_start 的 started_at_ms 落到 startedAtMs（缺失/非法为 undef
     undefined,
     'started_at_ms=0 是时钟异常哨兵，不得被当成有效起点',
   )
+})
+
+t('⑨ 空白思考（后端归一成 None 不落库）不渲染：live 层不许留一条摘不掉的空「思考过程」', () => {
+  // 实测形状（2026-12-27）：模型只回了一个空格的 reasoning，后端 `reasoning_text_or_none`
+  // 把它当成没有思考→不落库、也不发 block_persisted；live 侧就永远留着那条胶囊，
+  // 与历史行里的「思考过程」并排出现两遍。
+  let live = applyEvent(emptyLive('r1'), {
+    type: 'block_start',
+    block_id: 'blank',
+    block_type: 'reasoning',
+    data: { content: '' },
+  }).state
+  live = applyEvent(live, { type: 'block_done', block_id: 'blank', data: { content: ' ', elapsed_ms: 2554 } }).state
+  const blank = live.blocks[0]
+  assert.equal(blank?.kind === 'reasoning' && blank.done, true, '先确认块确实走到 done')
+  assert.equal(liveBlockVisible(live, blank, []), false, '空白思考完成后不得留在 live 层')
+
+  // 流式中的空白块（还没 done）保留——那是「正在思考」的中间态，不是残留。
+  const streaming = applyEvent(emptyLive('r1'), {
+    type: 'block_start',
+    block_id: 's1',
+    block_type: 'reasoning',
+    data: { content: '' },
+  }).state.blocks[0]
+  assert.equal(liveBlockVisible(live, streaming, []), true, '未完成的思考块照常渲染')
+
+  // 有内容的思考仍由「是否已落库」决定去留，不因本条判据被误杀。
+  let real = applyEvent(emptyLive('r2'), {
+    type: 'block_start',
+    block_id: 'real',
+    block_type: 'reasoning',
+    data: { content: '' },
+  }).state
+  real = applyEvent(real, { type: 'block_done', block_id: 'real', data: { content: '想想看', elapsed_ms: 900 } }).state
+  const realBlock = real.blocks[0]
+  assert.equal(liveBlockVisible(real, realBlock, []), true, '有内容的思考在落库声明到达前必须留着')
+  real = applyEvent(real, { type: 'block_persisted', message_id: 12, block_ids: ['real'] }).state
+  assert.equal(liveBlockVisible(real, realBlock, [{ id: 12 }]), false, '历史已跨过该行后仍由落库判据摘掉')
 })
 
 let failed = 0

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import { fmtClock } from '../../text/fmt'
 import { describeError, useMessagesFull } from '../../state/hooks'
-import { liveBlockLanded, type LiveState } from '../../api/sse'
+import { liveBlockVisible, type LiveState } from '../../api/sse'
 import { buildRows, type Row } from './rows'
 import type { Goal, LiveBlock, Msg, QueueItem, SessionRow } from '../../api/types'
 import {
@@ -81,7 +81,7 @@ export function Chat({
     [merged, pendingInputs],
   )
   const liveBlocks = useMemo(
-    () => (live ? live.blocks.filter((b) => !liveBlockLanded(live, b.id, messages)) : []),
+    () => (live ? live.blocks.filter((b) => liveBlockVisible(live, b, messages)) : []),
     [live, messages],
   )
   // 连续的工具块合并进同一个 .activity 容器（与历史 ToolGroup 同构：行间用 .tool + .tool 细线分隔）。

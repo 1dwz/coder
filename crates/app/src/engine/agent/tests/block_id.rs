@@ -8,6 +8,44 @@ use super::*;
 // live 块 ↔ 历史行：`block_persisted` 的块 id 与落库 id
 // ---------------------------------------------------------------------------
 
+/// 护栏：**只空白字符的思考块**也必须被落库声明拎上（否则前端那条空「思考过程」永远摘不掉）。
+///
+/// 失败模式（2026-12-27 实测）：模型偶发只回 `" "`（单空格）的 `reasoning_content`。
+/// `reasoning_text_or_none` 把它归一成 `None` 不落库，而块 id 清单若按「归一后还有没有内容」
+/// （`reasoning.is_some()`）来报，这个已经发过 `block_start`/`block_done` 的块就永远没人声明
+/// 它落库——前端 live 层留下一条摘不掉的空胶囊，与历史行里的「思考过程」并排出现两遍
+/// （操作者截图报「有重复的思考显示」）。
+///
+/// 判据取结构（`include_str!`）而不是起 stub 流：这里要钉的是「声明时用的标志是哪一个」，
+/// 与 `主循环不得设轮次上限` 同一手法。
+/// 反向对照：把 `existing(has_text(&message), reasoning_block_emitted)` 改回
+/// `reasoning.is_some()` → 本用例红。
+#[test]
+fn 空白思考块的id也必须被落库声明拎上() {
+    let src = include_str!("../stream_round.rs");
+    let calls: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("block_ids.existing("))
+        .collect();
+    assert!(
+        calls.len() >= 2,
+        "两处 `blocks` 构造点都得在（正常收尾 + 断流半截），实际: {calls:?}"
+    );
+    assert!(
+        calls.iter().all(|l| l.contains("reasoning_block_emitted")),
+        "落库声明的思考块判据必须是「块开过」，不是「归一后还有内容」: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|l| l.contains("reasoning.is_some()")),
+        "`reasoning.is_some()` 会漏掉空白思考块（模型只回一个空格时那条空胶囊永远摘不掉）: {calls:?}"
+    );
+    assert!(
+        src.contains("reasoning_block_emitted = true"),
+        "标志必须在发出 reasoning 块 `block_start` 的那一处被置位"
+    );
+}
+
 /// 护栏：一轮的两个块 id 只有**一个**构造点，且「只报真的存在的块」。
 ///
 /// 为什么值得钉死格式：这两个 id 同时用于 `block_start`/`block_delta` 的下发与落库后的

@@ -65,6 +65,25 @@ export function liveBlockLanded(
   return messages.some((m) => m.id >= mid)
 }
 
+/**
+ * live 块该不该出现在界面上（`Chat.tsx` 拼接 live 层时唯一的过滤判据）。
+ *
+ * 除了「已由历史承载」（`liveBlockLanded`），还挡一类**永远摘不掉的空思考**：
+ * 模型偶尔只吐一个空格级的 `reasoning_content`，后端按 `reasoning_text_or_none`
+ * 把它归一成 `None`、不落库（也不认它有内容），于是那条 `block_persisted` 不会出现——
+ * live 里就永远留着一条「思考过程 · Xs」空胶囊，和历史行里的「思考过程」并排出现两遍
+ * （2026-12-27 实测：一屏两条重复的思考）。空白思考本来就没有可读内容，不渲染。
+ */
+export function liveBlockVisible(
+  live: LiveState,
+  b: LiveBlock,
+  messages: { id: number }[],
+): boolean {
+  if (liveBlockLanded(live, b.id, messages)) return false
+  if (b.kind === 'reasoning' && b.done && !b.text.trim()) return false
+  return true
+}
+
 /** 给当前 live（或新建的空 live）挂上流错误；下一条成功事件会把它清回 null。 */
 export function withStreamError(live: LiveState | null, runId: string, msg: string): LiveState {
   return { ...(live ?? emptyLive(runId)), streamError: msg }
