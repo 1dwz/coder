@@ -534,6 +534,8 @@ export type TasksView = {
   tasks: TaskRow[]
   stats: { total: number; running: number }
   durable: boolean
+  /** 过滤回显：传了 `session_id` 就是该会话，未传为 null（全局）。 */
+  session_id?: string | null
 }
 
 /** 工具清单的一行（`tool_catalog` + MCP/插件工具；`group` 由服务端给）。 */

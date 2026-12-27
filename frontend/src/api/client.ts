@@ -329,9 +329,13 @@ export const api = {
     }),
 
   // ---- 后台任务（只反映本次进程启动以来的任务）----
-  tasks: (status?: string, limit?: number) =>
+  tasks: (status?: string, limit?: number, sessionId?: string | null) =>
     get<TasksView>(
-      `/api/tasks?${q({ limit: limit ?? 20, ...(status ? { status } : {}) })}`,
+      `/api/tasks?${q({
+        limit: limit ?? 20,
+        ...(status ? { status } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
+      })}`,
     ),
   cancelTask: (id: string) =>
     post<{ ok: boolean; id: string; message: string }>(

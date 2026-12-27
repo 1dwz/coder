@@ -1,5 +1,13 @@
 # 变更记录
 
+- **右栏「后台任务」改为只显示当前会话名下任务（2026-12-28）**。
+
+  `GET /api/tasks` 新增可选 `session_id` 查询参数：只返回该会话名下的任务，`stats`（total/running）同口径，
+  响应带 `session_id` 过滤回显（不传 = 全局、回显 null）。右栏 `Aside` 改为按当前会话轮询
+  `GET /api/tasks?status=running&limit=10&session_id=<sid>`；设置 → 运行的「后台任务」面板仍是不带
+  `session_id` 的全局清单，不删任何端点。`contract.test.mjs` 补 `TasksView` 映射，`routes.test.mjs` ⑤
+  守过滤参数两端一致；Rust 单测与路由测试守按会话过滤与 stats 同口径。
+
 - **修复：设置 → 定时 → 编辑表单改完指令点「完成」不保存（2026-12-28）**。
 
   设置弹窗底部「完成」（以及 Esc / 点遮罩）以前直接关闭弹窗，不提交内联的定时任务编辑表单，

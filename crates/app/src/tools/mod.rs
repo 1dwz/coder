@@ -276,8 +276,18 @@ impl BuiltinTools {
     }
 
     /// 后台任务只读快照（任务管理面板）。见 [`tasks::TaskManager::list_snapshots`]。
-    pub fn task_snapshots(&self, status: Option<&str>, limit: usize) -> Vec<serde_json::Value> {
-        self.tm.list_snapshots(status, limit)
+    pub fn task_snapshots(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        self.tm.list_snapshots(status, limit, session_id)
+    }
+
+    /// 按会话过滤的后台任务规模 `(总数, 运行中数)`；`None` = 全部。
+    pub fn task_stats_for(&self, session_id: Option<&str>) -> (usize, usize) {
+        self.tm.stats_for(session_id)
     }
 
     /// 终止一个后台任务（HTTP 管理端点）。返回 `None` = 任务不存在。

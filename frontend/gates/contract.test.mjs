@@ -108,9 +108,21 @@ const CASES = [
     ts: 'TaskRow',
     label: 'tools/tasks/mod.rs::list_snapshots（json 键）',
     rust: 'crates/app/src/tools/tasks/mod.rs',
-    anchor: /pub fn list_snapshots\(&self, status: Option<&str>, limit: usize\)/,
+    anchor: /pub fn list_snapshots\(/,
     kind: 'json',
     min: 15,
+  },
+  // `/api/tasks` 的顶层读数：`tasks` / `stats` / `durable` / `session_id`。
+  // `session_id` 是会话过滤的回显（右栏按当前会话取数、设置页全局）；写错字段名会让
+  // 前端误以为过滤没生效、或者拿不到回显。
+  {
+    ts: 'TasksView',
+    label: 'routes/tasks.rs::list_tasks（json 键）',
+    rust: 'crates/app/src/api/routes/tasks.rs',
+    anchor: /pub\(super\) async fn list_tasks\(/,
+    kind: 'json',
+    min: 4,
+    minFields: 4,
   },
   {
     ts: 'Goal',

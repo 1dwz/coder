@@ -829,13 +829,14 @@ LAN 上另一台设备提交的任务同样要挡住。
 
 ### 前端入口（2026-12 前端重写后）
 
-- **后台任务**：右栏（`frontend/src/features/panels/Aside.tsx` 的「后台任务」块）轮询
-  `GET /api/tasks?status=running&limit=10`，只列出**运行中**任务的首行命令、耗时与「终止」按钮
-  （调 `POST /api/tasks/:id/cancel`），并注明「只含本次进程启动以来的任务」。
+- **后台任务**：右栏（`frontend/src/features/panels/Aside.tsx` 的「后台任务（本会话）」块）轮询
+  `GET /api/tasks?status=running&limit=10&session_id=<当前会话>`，只列出**当前会话名下**的运行中任务
+  的首行命令、耗时与「终止」按钮（调 `POST /api/tasks/:id/cancel`）；`stats` 同口径。
+  不传 `session_id` 的全局清单只住在设置 → 运行的「后台任务」面板。
 - **任务历史 / 失败详情**：设置 → 运行（`frontend/src/features/settings/sections/Runtime.tsx`）新增「任务历史」
   面板：`GET /api/runs`（可按当前会话 / 全部会话与状态过滤，最多 50 条），显示 active / queued / active_entries
   计数与每条 run 的状态、正文摘要、时间、错误，活跃项可「取消」、终态项可「重试」，点正文打开对应会话。
-  同页新增「后台任务」面板：`GET /api/tasks` 列出全部状态后台任务（含 stdout/stderr 尾部与「已截断」、
+  同页新增「后台任务」面板：`GET /api/tasks`（不带 `session_id` = 全局）列出全部状态后台任务（含 stdout/stderr 尾部与「已截断」、
   退出码、耗时、输出查看与「终止」）。
 - **重试当前失败任务**：当前只在对话区 `Chat.tsx` 的任务错误提示上提供「重试」按钮
   （`POST /api/runs/:id/retry`，针对当前会话当前失败的 run）。
@@ -854,7 +855,7 @@ LAN 上另一台设备提交的任务同样要挡住。
 | --- | --- | --- |
 | `/api/runs` | GET | 任务列表。query：`session_id`、`status`（逗号分隔多值）、`limit`（默认 50，夹到 1–200）。返回 `{ runs, limit, stats: { active, queued, active_entries } }`；每条 run 的字段见下 |
 | `/api/runs/:id/retry` | POST | 重试一个**终态**任务：复制其原始输入（正文 + 图片）建新 run。非终态 → 409；不存在 → 404；成功 → 202 `{ run }` |
-| `/api/tasks` | GET | 后台任务清单。query：`status`、`limit`（默认 100，夹到 1–500）。返回 `{ tasks, stats: { total, running }, durable: false }` |
+| `/api/tasks` | GET | 后台任务清单。query：`status`、`limit`（默认 100，夹到 1–500）、`session_id`（只返回该会话名下任务，`stats` 同口径；不传 = 全局）。返回 `{ tasks, stats: { total, running }, durable: false, session_id }`（`session_id` 是过滤回显，未传为 null） |
 | `/api/tasks/:id/cancel` | POST | 终止后台任务（整个进程树），幂等；不存在 → 404 |
 
 ```bash

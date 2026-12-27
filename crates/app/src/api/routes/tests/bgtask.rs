@@ -220,6 +220,69 @@ async fn 删父会话一并取消子代理会话的任务() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `GET /api/tasks?session_id=` 只返回该会话名下的任务，stats 同口径；不传为全局。
+///
+/// 守的失败模式：右栏「后台任务」以前拿的是整台服务器的任务清单，用户看不出哪些
+/// 属于当前会话、还可能误杀别的会话的后台进程（操作者 2026-12 报的混淆）。
+///
+/// 反向对照：把 `list_tasks` 里的 `task_stats_for(session)` 换回全局 `task_stats()` →
+/// 本条 `stats.total` 断言红；把 `task_snapshots(..., session)` 的会话参数去掉 → 任务条数红。
+#[tokio::test]
+async fn 任务列表按会话过滤且stats同口径() {
+    async fn get_json(app: axum::Router, uri: String) -> serde_json::Value {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert!(resp.status().is_success(), "GET /api/tasks 应成功");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    let (state, dir) = crate::test_support::state("tasks-session-filter");
+    let s_a = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let s_b = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let t_a1 = spawn_bg(&state, &s_a.id).await;
+    let t_a2 = spawn_bg(&state, &s_a.id).await;
+    let t_b = spawn_bg(&state, &s_b.id).await;
+
+    let app = super::super::router().with_state(state.clone());
+    let a = get_json(app.clone(), format!("/api/tasks?session_id={}", s_a.id)).await;
+    let a_tasks = a["tasks"].as_array().expect("tasks 应为数组");
+    assert_eq!(a_tasks.len(), 2, "只应返回 s_a 的两个任务: {a}");
+    assert!(
+        a_tasks
+            .iter()
+            .all(|t| t["session_id"].as_str() == Some(s_a.id.as_str())),
+        "全部任务的 session_id 必须是 s_a: {a}"
+    );
+    assert_eq!(a["stats"]["total"], 2, "stats.total 必须按会话过滤: {a}");
+    assert_eq!(a["stats"]["running"], 2, "stats.running 必须按会话过滤: {a}");
+    assert_eq!(a["session_id"].as_str(), Some(s_a.id.as_str()), "响应要回显过滤的 session_id");
+    assert_eq!(a["durable"], false);
+
+    let b = get_json(app.clone(), format!("/api/tasks?session_id={}", s_b.id)).await;
+    let b_tasks = b["tasks"].as_array().expect("tasks 应为数组");
+    assert_eq!(b_tasks.len(), 1, "只应返回 s_b 的一个任务: {b}");
+    assert_eq!(b_tasks[0]["session_id"].as_str(), Some(s_b.id.as_str()));
+    assert_eq!(b["stats"]["total"], 1);
+    assert_eq!(b["session_id"].as_str(), Some(s_b.id.as_str()));
+
+    // 不传 session_id = 全局清单（设置页）：三个任务都在，session_id 回显为 null。
+    let all = get_json(app, "/api/tasks".to_string()).await;
+    let all_tasks = all["tasks"].as_array().expect("tasks 应为数组");
+    assert!(all_tasks.len() >= 3, "全局清单应含全部任务: {all}");
+    assert!(all["stats"]["total"].as_u64().unwrap_or(0) >= 3);
+    assert!(all["session_id"].is_null(), "未过滤时会话回显为 null: {all}");
+
+    for id in [&t_a1, &t_a2, &t_b] {
+        let _ = state.tools.kill_background_task(id);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 删一个没有后台任务的会话：行为与今天一致（无副作用、不报错）。
 #[tokio::test]
 async fn 删无后台任务的会话无副作用() {

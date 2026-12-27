@@ -24,7 +24,9 @@
 | **Git** | 工作区有未提交改动吗？ | `GET /api/sessions/:id/git` | 8s |
 | **运行** | 服务还健康吗？跑着几个任务？ | `/api/health` | 6s |
 
-当前 `Aside.tsx` 另有一块 **后台任务**（`GET /api/tasks?status=running&limit=10`，4s）。
+当前 `Aside.tsx` 另有一块 **后台任务（本会话）**（`GET /api/tasks?status=running&limit=10&session_id=<sid>`，4s）。
+不传 `session_id` 的全局清单只在设置 → 运行（`Runtime.tsx`）：右栏回答的是「我当前会话还有哪些命令在跑」，
+不是「整台服务器上有哪些命令在跑」（后者会让人分不清归属、还可能误杀别的会话的进程）。
 排序是**工作面在前、机器面在后**：前三块随任务变化，最后一块是趋势读数。
 机器面没有被删掉——「故障可观测」的唯一界面入口就是它（7x24 标准）。
 

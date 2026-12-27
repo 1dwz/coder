@@ -224,6 +224,18 @@ t('④ 白名单不得遮蔽已有真实调用点的路由（过期豁免）', (
   assert.deepEqual(stale, [], `这些路由已有真实调用点，应从 EXEMPT 移除：\n  ${stale.join('\n  ')}`)
 })
 
+t('⑤ /api/tasks 的会话过滤参数两端一致（右栏只取当前会话）', () => {
+  const client = stripComments(readFileSync(join(ROOT, 'frontend/src/api/client.ts'), 'utf8'))
+  const tasksSrc = readFileSync(join(ROOT, 'crates/app/src/api/routes/tasks.rs'), 'utf8')
+  const aside = stripComments(readFileSync(join(ROOT, 'frontend/src/features/panels/Aside.tsx'), 'utf8'))
+  const tasksApi = client.slice(client.indexOf('tasks: ('), client.indexOf('cancelTask:'))
+  assert.match(tasksApi, /sessionId\?:\s*string\s*\|\s*null/, 'api.tasks 必须接受可选 sessionId')
+  assert.match(tasksApi, /session_id:\s*sessionId/, 'api.tasks 必须把 sessionId 发成 session_id 查询参数')
+  assert.match(tasksSrc, /session_id:\s*Option<String>/, '后端 TaskQuery 必须接受 session_id')
+  assert.match(tasksSrc, /task_stats_for\(session\)/, '后端 stats 也必须按会话过滤')
+  assert.match(aside, /api\.tasks\('running',\s*10,\s*sid\)/, '右栏必须传当前会话 id，不得取全局任务')
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {

@@ -27,24 +27,34 @@ pub(super) struct TaskQuery {
     /// 返回条数上限（默认 100，夹到 1..=500）
     #[serde(default)]
     pub(super) limit: Option<usize>,
+    /// 按会话过滤：只返回该会话名下的任务（右栏只展示当前会话；设置页不传 = 全局）。
+    #[serde(default)]
+    pub(super) session_id: Option<String>,
 }
 
-/// 后台任务清单：`{ tasks: [...], stats: { total, running } }`。
+/// 后台任务清单：`{ tasks: [...], stats: { total, running }, durable, session_id }`。
 ///
 /// 任务注册表是**纯内存**的（进程重启即丢，见 [`crate::tools::tasks`] 模块文档），
 /// 因此响应里如实带上这一点，避免调用方把「空列表」误解为「从来没跑过任务」。
+/// `session_id` 是过滤回显：传了就只算该会话的任务与 stats；没传 = 全局。
 pub(super) async fn list_tasks(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<TaskQuery>,
 ) -> Response {
     let status = q.status.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(100);
-    let (total, running) = state.tools.task_stats();
+    let session = q
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (total, running) = state.tools.task_stats_for(session);
     Json(serde_json::json!({
-        "tasks": state.tools.task_snapshots(status, limit),
+        "tasks": state.tools.task_snapshots(status, limit, session),
         "stats": { "total": total, "running": running },
         // 如实声明生命周期边界：本列表只反映**本次进程**启动以来的任务。
         "durable": false,
+        "session_id": session,
     }))
     .into_response()
 }

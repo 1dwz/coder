@@ -416,19 +416,32 @@ impl TaskManager {
         lock_ok(&self.tasks).get(id).cloned()
     }
 
-    /// 任务快照（只读，供 HTTP 面板展示）：按创建时间倒序，可选按状态过滤。
+    /// 任务快照（只读，供 HTTP 面板展示）：按创建时间倒序，可选按状态 / 会话过滤。
     ///
-    /// **只读快照而非 `Arc<Task>`**：`Task` 内涵 `Mutex<TaskInner>` 与输出缓冲，
+    /// **只读快照而非 `Arc<Task>`**：`Task` 内含 `Mutex<TaskInner>` 与输出缓冲，
     /// 直接把引用交出去会让 HTTP 层自行持锁与序列化，容易与工具路径相互阻塞；
     /// 这里在持锁期间把需要的字段一次拷出（含输出尾预览），锁不跨函数边界。
     ///
+    /// `session_id = Some(sid)` 时只返回该会话名下的任务（右栏按当前会话展示）；
+    /// `None` 时不限会话（设置页的全局后台任务清单）。
+    ///
     /// `limit` 夹到 1..=500，防一次拉出全表（注册表本身有 `MAX_TASKS` 上限，
     /// 此处是 HTTP 层的独立护栏）。
-    pub fn list_snapshots(&self, status: Option<&str>, limit: usize) -> Vec<serde_json::Value> {
+    pub fn list_snapshots(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Vec<serde_json::Value> {
         let tasks = lock_ok(&self.tasks);
         let mut items: Vec<serde_json::Value> = tasks
             .values()
             .filter_map(|t| {
+                if let Some(want) = session_id {
+                    if t.session_id.as_deref() != Some(want) {
+                        return None;
+                    }
+                }
                 let inner = lock_ok(&t.inner);
                 if let Some(want) = status {
                     if inner.status != want {
@@ -560,12 +573,19 @@ impl TaskManager {
 
     /// 注册表规模自省：`(总数, 运行中数)`。健康端点据此暴露内存有界性指标。
     pub fn stats(&self) -> (usize, usize) {
+        self.stats_for(None)
+    }
+
+    /// 按会话过滤的注册表规模：`Some(sid)` 只数该会话名下的任务；`None` = 全部。
+    /// 与 [`Self::list_snapshots`] 同一过滤判据（`Task.session_id` 精确匹配）。
+    pub fn stats_for(&self, session_id: Option<&str>) -> (usize, usize) {
         let tasks = lock_ok(&self.tasks);
-        let active = tasks
+        let matched: Vec<&Arc<Task>> = tasks
             .values()
-            .filter(|t| lock_ok(&t.inner).is_active())
-            .count();
-        (tasks.len(), active)
+            .filter(|t| session_id.is_none_or(|sid| t.session_id.as_deref() == Some(sid)))
+            .collect();
+        let active = matched.iter().filter(|t| lock_ok(&t.inner).is_active()).count();
+        (matched.len(), active)
     }
 
     /// 当前内存中全部任务的 ID + 状态清单（供错误提示核对；按 ID 即时间序，最多列 20 条）

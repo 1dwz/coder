@@ -71,9 +71,14 @@ export function Aside({
     5000,
     Boolean(sid),
   )
-  // 后台任务只活在**本次进程**里（`durable:false`），所以没有会话也要能看：它是
-  // 整台机器的读数，不是某个会话的读数。
-  const tasks = usePoll(() => api.tasks('running', 10), [], 4000)
+  // 后台任务只活在**本次进程**里（`durable:false`），但右栏只展示**当前会话名下**的任务：
+  // 全局清单保留在设置页「运行 → 后台任务」（不带 session_id）。
+  const tasks = usePoll(
+    async () => (sid ? await api.tasks('running', 10, sid) : null),
+    [sid],
+    4000,
+    Boolean(sid),
+  )
   const git = usePoll(async () => (sid ? await api.git(sid) : null), [sid], 8000, Boolean(sid))
   const health = usePoll(() => api.health(), [], 6000)
 
@@ -187,18 +192,20 @@ export function Aside({
 
       <section className="card">
         <div className="card__head">
-          <span className="card__title">后台任务</span>
+          <span className="card__title">后台任务（本会话）</span>
           <span className="card__meta">
             {tasks.error ? '—' : tasks.data ? `${tasks.data.stats.running}/${tasks.data.stats.total}` : '—'}
           </span>
         </div>
         {killErr ? <p className="notice notice--err">{killErr}</p> : null}
-        {tasks.error ? (
+        {!sid ? (
+          <p className="set__rowhint">未选择会话</p>
+        ) : tasks.error ? (
           <LoadError label="读取后台任务" error={tasks.error} onRetry={tasks.reload} />
         ) : !tasks.data ? (
           <p className="set__rowhint">读取中…</p>
         ) : running.length === 0 ? (
-          <p className="set__rowhint">没有在跑的后台命令</p>
+          <p className="set__rowhint">本会话没有在跑的后台命令</p>
         ) : (
           <ul className="list">
             {running.map((t) => (
@@ -220,7 +227,7 @@ export function Aside({
           </ul>
         )}
         {!tasks.error && tasks.data && !tasks.data.durable ? (
-          <p className="set__rowhint">只含本次进程启动以来的任务</p>
+          <p className="set__rowhint">只含本会话、本次进程启动以来的任务（全局清单见设置 → 运行）</p>
         ) : null}
       </section>
 

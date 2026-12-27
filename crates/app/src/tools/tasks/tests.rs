@@ -1095,7 +1095,7 @@ fn list_snapshots_字段完整且倒序() {
     let t1 = tm.create("echo one", 60, None, None);
     let t2 = tm.create("echo two", 60, None, None);
 
-    let all = tm.list_snapshots(None, 100);
+    let all = tm.list_snapshots(None, 100, None);
     assert_eq!(all.len(), 2);
     // 倒序：后创建的 t2 在前（同毫秒时以 id 稳定次序，t2 的 id 更大）
     assert_eq!(all[0]["id"].as_str().unwrap(), t2.id.as_str());
@@ -1126,7 +1126,7 @@ fn list_snapshots_字段完整且倒序() {
     assert!(all[0]["pid"].is_null());
 
     // limit 生效（夹到 >=1）
-    assert_eq!(tm.list_snapshots(None, 1).len(), 1);
+    assert_eq!(tm.list_snapshots(None, 1, None).len(), 1);
 
     // 状态过滤：全部置为 completed 后，按 running 过滤应为空
     for t in [&t1, &t2] {
@@ -1134,8 +1134,35 @@ fn list_snapshots_字段完整且倒序() {
         inner.status = "completed".into();
         inner.ended_at = Some(now_ms());
     }
-    assert!(tm.list_snapshots(Some("running"), 100).is_empty());
-    assert_eq!(tm.list_snapshots(Some("completed"), 100).len(), 2);
+    assert!(tm.list_snapshots(Some("running"), 100, None).is_empty());
+    assert_eq!(tm.list_snapshots(Some("completed"), 100, None).len(), 2);
+}
+
+/// 按会话过滤：只返回该会话名下的任务，stats 同口径；不传会话时仍为全局。
+///
+/// 反向对照：去掉 `list_snapshots` 里的 `session_id` 过滤 → 第一条 len 断言红
+/// （右栏就会再次显示整台服务器的后台任务）。
+#[test]
+fn list_snapshots_按会话过滤且stats同口径() {
+    let tm = TaskManager::new();
+    tm.create("cmd-a1", 60, Some("s-a".into()), Some("r-a".into()));
+    tm.create("cmd-a2", 60, Some("s-a".into()), Some("r-a".into()));
+    tm.create("cmd-b", 60, Some("s-b".into()), Some("r-b".into()));
+    tm.create("cmd-none", 60, None, None);
+
+    let all = tm.list_snapshots(None, 100, None);
+    assert_eq!(all.len(), 4, "不传会话时是全局清单");
+    let a = tm.list_snapshots(None, 100, Some("s-a"));
+    assert_eq!(a.len(), 2, "只应返回 s-a 的两个任务: {a:?}");
+    assert!(a.iter().all(|t| t["session_id"] == "s-a"));
+    let b = tm.list_snapshots(None, 100, Some("s-b"));
+    assert_eq!(b.len(), 1, "只应返回 s-b 的一个任务: {b:?}");
+    assert!(tm.list_snapshots(None, 100, Some("ghost")).is_empty());
+
+    assert_eq!(tm.stats_for(None), (4, 4), "全局 stats 不变");
+    assert_eq!(tm.stats_for(Some("s-a")), (2, 2), "stats 按会话过滤");
+    assert_eq!(tm.stats_for(Some("s-b")), (1, 1));
+    assert_eq!(tm.stats_for(Some("ghost")), (0, 0));
 }
 
 /// **`background_wait` / 终态回执里的尾巴被截断时，必须说出来。**
@@ -1197,7 +1224,7 @@ fn list_snapshots_带出stderr的尾巴() {
     let err_text = "error: cannot find crate `foo`\n";
     let t = seeded_task(&tm, "", err_text, "failed");
 
-    let items = tm.list_snapshots(None, 10);
+    let items = tm.list_snapshots(None, 10, None);
     let row = items
         .iter()
         .find(|v| v["id"] == serde_json::json!(t.id))
@@ -1437,7 +1464,7 @@ fn 按会话终止放行看门狗() {
 fn 快照含归属字段() {
     let tm = TaskManager::new();
     tm.create("cmd", 60, Some("s-9".into()), Some("run-9".into()));
-    let items = tm.list_snapshots(None, 10);
+    let items = tm.list_snapshots(None, 10, None);
     let item = items.first().expect("应有快照");
     assert_eq!(item["session_id"], "s-9");
     assert_eq!(item["run_id"], "run-9");
@@ -1448,7 +1475,7 @@ fn 快照含归属字段() {
 fn 快照无归属时为null() {
     let tm = TaskManager::new();
     tm.create("cmd", 60, None, None);
-    let items = tm.list_snapshots(None, 10);
+    let items = tm.list_snapshots(None, 10, None);
     assert!(items[0]["session_id"].is_null());
     assert!(items[0]["run_id"].is_null());
 }
