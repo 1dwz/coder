@@ -15,6 +15,7 @@ import { Elapsed } from './Elapsed'
 import { planFromTool, reportTitle, statusLabel } from './report-plan'
 import { ReportCard } from './ReportCard'
 import { parseEnvelope, planTool, type ToolView } from './tool-result'
+import { toolTitle } from './tool-title'
 
 export type ToolData = {
   tool: string
@@ -54,16 +55,6 @@ function metaOf(d: ToolData): { icon: string; verb: string } {
     return { icon: '⇄', verb: `${server ?? 'MCP'}${name ? ` · ${name}` : ''}` }
   }
   return { icon: '◇', verb: view.replace(/^ex__/, '') }
-}
-
-function targetOf(d: ToolData): string {
-  const a = asRecord(d.args)
-  for (const k of ['path', 'file_path', 'command', 'pattern', 'query', 'objective', 'name', 'url']) {
-    const v = a[k]
-    if (typeof v === 'string' && v.trim()) return v.trim()
-  }
-  if (typeof d.args === 'string') return d.args.slice(0, 160)
-  return ''
 }
 
 type DiffInfo = { rows: DiffRow[]; add: number; del: number }
@@ -132,7 +123,7 @@ export function ToolCard({
       ? reportTitle(report)
       : emptyReport && report && report.authoritative
         ? statusLabel(report.status)
-        : targetOf(data)
+        : toolTitle(data)
   const diff = diffOf(data)
   const env = parseEnvelope(data.result)
   const plan = planTool(data, env)
