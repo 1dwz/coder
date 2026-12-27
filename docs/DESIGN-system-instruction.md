@@ -110,6 +110,12 @@ system 每分钟变化一次，击穿上游 KV cache 前缀复用。模型事实
 反过来把项目文件按字面拼进去，作者就失去了用变量的能力。失败策略也不同——整份模板失败要
 退回固定拼接（不能产出空 system），片段失败按原文保留（丢一段比丢整个 system 代价小）。
 
+**未定义变量不做沉默处理（2026-12 修）**：`render_vars` 与 `render_with_sections` 都设了
+`UndefinedBehavior::SemiStrict`——片段里 `{{ 未提供的变量 }}` 打印时报错，进 `render_fragment`
+的「按原文保留 + warn」兜底；minijinja 默认的 `Lenient` 会把它渲染成空串，文字消失且无日志，
+与「不截断：作者写多少就下发多少」相反。`{% if 未定义 %}` 在 `SemiStrict` 下仍判假（只让打印失败）。
+`base` / `mechanism` 在**角色与追加**两个片段里都留空（追加片段拿的是清掉这两个字段的副本）。
+
 ## 5. 内置正文的载体
 
 内置正文现在分三处，各管一段：
@@ -214,6 +220,8 @@ alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条棘轮与 `cont
   子树 `AGENTS.md` 是根的增量，冲突时更近的优先于祖先。
   frontmatter 三字段 `alwaysApply` / `globs` / `description`，四档判定唯一实现在
   `prompt::rules::Rule::apply`。`globs` 的命中依据是本会话内工具读写过的文件（无 IDE 上下文这一维）。
+  同名覆盖不适用于这一条：规则名与根 `AGENTS.md` 重名的被 `read_rule_dir` 跳过并告警
+  （否则 `.coder/rules/x.md` 写 `name: AGENTS.md` 会把恒全量的根文件静默顶掉）。
 - 记忆：工作区 `.coder/memory/` > 全局 `<数据目录>/memory/`；只注入介绍行，正文按需
   `read_file`。渲染按层分组，组头给一次目录、条目只写相对文件名。
 
@@ -374,7 +382,9 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
   自定义角色是 `角色 <id>`）。响应还带 `sections`：各段字符数，第一段恒为 `base`。
 
 `GET /api/prompt` 与运行**同源**：直接调 `engine::agent::build_system_prompt`，
-不另写装配，避免「预览说一套、实际发一套」。
+不另写装配，避免「预览说一套、实际发一套」。无 `session_id` 时没有「会话归属」可查：
+`<capabilities>` 的可派发角色清单按主会话处理（与 `tool_assembly` 的 `session == None` 同口径），
+否则预览会比真实运行少一段（已修）。
 
 ## 9. 历史（已删除，仅供追溯）
 

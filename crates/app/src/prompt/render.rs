@@ -273,6 +273,11 @@ fn render_vars(template: &str, vars: &SystemVars) -> Result<String, String> {
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
     env.add_filter("xml_attr", |s: String| xml_attr(&s));
+    // 未知变量必须**报错**（进 `render_fragment` 的「按原文保留 + 告警」兜底），不能静默渲染成空串：
+    // 角色 / 追加文件是用户写的片段，作者写一个本仓不提供的变量名（或只是举个 `{{ … }}` 的例子）时，
+    // minijinja 默认的 `Lenient` 会把它抹掉且不告警——文字消失，与「不截断：作者写多少就下发多少」相反。
+    // `SemiStrict` 仍允许 `{% if 未知 %}`（判假），只让**打印**未定义值失败。
+    env.set_undefined_behavior(minijinja::UndefinedBehavior::SemiStrict);
     let out = env
         .template_from_str(template)
         .map_err(|e| e.to_string())?
@@ -453,6 +458,8 @@ pub fn render_with_sections(vars: &SystemVars) -> (String, Vec<SectionStat>) {
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
     env.add_filter("xml_attr", |s: String| xml_attr(&s));
+    // 与 `render_vars` 同一口径：模板里出现未定义变量是**错误**，不许静默渲染成空串。
+    env.set_undefined_behavior(minijinja::UndefinedBehavior::SemiStrict);
     // **必须保留段尾换行**：段模板以「本段与下一段之间的空行」结尾，而 minijinja 默认会吃掉
     // 模板末尾的一个换行（Jinja2 的 `keep_trailing_newline=False`）。不打开它，逐段拼接出来的
     // system 每个段边界都会少一个换行——功能上无害，但 system 就与整份渲染不是同一份字节，

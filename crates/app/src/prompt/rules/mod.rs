@@ -269,6 +269,16 @@ fn read_rule_dir(dir: &Path, layer: RuleLayer, out: &mut Vec<Rule>) {
         let Some(rule) = read_rule(&p, &name, false, layer) else {
             continue;
         };
+        // 规则名与根 `AGENTS.md` 重名会把它**顶掉**（下面的同名覆盖按 `name` 比，不区分是谁）：
+        // `.coder/rules/x.md` 的 frontmatter 写 `name: AGENTS.md` 时，工作区那份「恒全量硬约束」
+        // 就被静默替换了。跳过并点名（宁可这条规则不生效，也不许它偷偷覆盖硬约束）。
+        if rule.name == AGENTS_FILE {
+            tracing::warn!(
+                path = %p.display(),
+                "规则名与根 AGENTS.md 冲突（name: AGENTS.md），已忽略该规则"
+            );
+            continue;
+        }
         if let Some(slot) = out.iter_mut().find(|r| r.name == rule.name) {
             tracing::info!(rule = %rule.name, layer = layer_label, "同名规则覆盖低层那份");
             *slot = rule;

@@ -155,6 +155,26 @@ async fn 子代理会话不列可派发的角色() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 无会话上下文（预览端点 `?cwd=` 形态）也要列出可派发角色：`None` 不是「不能派」，
+/// 只是「还没有会话」——与 `tool_assembly` 同一取向（那里 `session == None` 时队友工具照常下发）。
+///
+/// 守的失败模式：旧实现只在 `Some(sid)` 时才列，`/api/prompt?cwd=…` 比真实运行少一段，
+/// 「预览与运行同源」不成立，而两边都不报错。
+///
+/// 反向对照：把 `capabilities_text` 的 `unwrap_or(true)` 改回「只在 Some 时列」→ 本用例红。
+#[tokio::test]
+async fn 无会话上下文的预览也列可派发角色() {
+    let _pin = crate::test_support::pin_data_dir("sub-role-caps-nosession");
+    let (state, parent, dir) = with_parent("sub-role-caps-nosession");
+    let cwd = state.db.get_session(&parent).unwrap().unwrap().cwd;
+    let caps = crate::engine::agent::capabilities_text(&cwd, state.as_ref(), None, "").await;
+    assert!(
+        caps.contains("## 可派发的角色"),
+        "没有会话上下文（预览）也必须看到可派发的角色清单: {caps}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 「可派发的角色」段**只列真能派的**：`orchestrator` 是入口角色（能在新建会话里选），
 /// 但它被派下来没有队友工具可用（深度上限 1 靠「队友会话不下发队友工具」实现）——
 /// 列进这一段的后果模型真的会去派它，换回一份没人执行的计划。

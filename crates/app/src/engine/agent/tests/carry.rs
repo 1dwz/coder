@@ -209,6 +209,49 @@ async fn 项目文件里的模板变量会被渲染() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// 追加段片段看不到 `base` / `mechanism`：它们住在别的段里，片段再渲一遍等于同一段纪律
+/// 在 system 里出现两次（与角色片段同一契约——角色片段拿的是 `with_builtins` 的空默认）。
+///
+/// 守的失败模式：追加段用的是填满的 `vars`（给整份模板用的那一份），`.coder/append_system.md`
+/// 写 `{{ base }}` 就会把整份基础规则再注入一次；`{{ mechanism }}` 同理。
+///
+/// 反向对照：把 `render_system` 里追加段的 `&fragment_vars` 改回 `&vars` → 下面两条
+///「标题只出现一次」的断言红。
+#[tokio::test]
+async fn 追加段看不到基础规则与机制说明() {
+    let ws = crate::test_support::fresh_temp_dir("agent-append-no-base");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-append-no-base-data");
+    let db = crate::test_support::open_db(&crate::test_support::fresh_temp_dir(
+        "db-agent-append-no-base-data",
+    ));
+    let (state, _data) = crate::test_support::state("agent-append-no-base-state");
+    std::fs::create_dir_all(ws.join(".coder")).unwrap();
+    std::fs::write(
+        ws.join(".coder/append_system.md"),
+        "APPEND_TAIL_MARKER\n\n{{ base }}\n{{ mechanism }}",
+    )
+    .unwrap();
+
+    let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    assert!(
+        got.contains("APPEND_TAIL_MARKER"),
+        "追加段本体必须在场: {got}"
+    );
+    assert!(
+        !got.contains("{{ base }}") && !got.contains("{{ mechanism }}"),
+        "片段变量未被渲染（追加段本来就不应该拿到这两个变量）: {got}"
+    );
+    for heading in ["## 全局规则引擎", "## 路径速查"] {
+        let n = got.matches(heading).count();
+        assert_eq!(
+            n, 1,
+            "`{heading}` 在 system 里出现了 {n} 次：追加段把 base / mechanism 复制了一遍"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 /// 角色片段能取到与环境段**同一份**的单变量事实（`cwd` / `os` / `shell` / `model_name` / `vision`）。
 ///
 /// 守的失败模式（2026-12）：角色 / 追加段走 `render_fragment`，而它用的 `SystemVars` 只填了

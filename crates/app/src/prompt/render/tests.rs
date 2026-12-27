@@ -201,6 +201,36 @@ fn 角色里的模板记号按字面保留() {
     assert!(out.contains("{{ env }}"), "变量值必须按字面保留:\n{out}");
 }
 
+/// 片段里的**未知变量**不得被静默渲染成空串：整段按原文保留并告警（`render_fragment` 的失败兜底）。
+///
+/// 守的失败模式：角色文件 / `.coder/append_system.md` 是用户写的模板片段，作者写一个
+/// 本仓不提供的变量名（或只是举个 `{{ … }}` 的例子）时，minijinja 默认的 `Lenient`
+/// 未定义语义会把它渲染成空串——文字消失、无日志，与「作者写多少就下发多少」相反。
+///
+/// 反向对照：去掉 `render_vars` 里的 `set_undefined_behavior(SemiStrict)` → 第一条断言红
+/// （输出变成「前缀  后缀」）。
+#[test]
+fn 片段里的未知变量按原文保留() {
+    let v = vars("角色", "规则", "记忆", "环境W");
+    // 变量名用 ASCII：minijinja 的标识符不接受中文，用中文名会因为**语法错**走兜底，
+    // 那样两条断言都是假绿（不修 SemiStrict 也能过）。
+    let out = render_fragment("前缀 {{ not_a_var }} 后缀", &v);
+    assert!(
+        out.contains("{{ not_a_var }}"),
+        "未知变量必须按原文保留（不得静默变空）: {out:?}"
+    );
+    assert!(
+        !out.contains("前缀  后缀"),
+        "未知变量被渲染成空串了（还是 Lenient）: {out:?}"
+    );
+    // 已知变量照常渲染（片段模板能力不能因这条修法被关掉）。
+    let known = render_fragment("环境={{ env }}", &v);
+    assert!(known.contains("环境W"), "已知变量没渲染: {known:?}");
+    // `SemiStrict`：`{% if 未知 %}` 仍判假（只让打印未定义值失败，不是整段报错）。
+    let cond = render_fragment("{% if nope %}A{% endif %}B", &v);
+    assert_eq!(cond, "B", "if 未定义应判假而不是让整段失败: {cond:?}");
+}
+
 /// 模型事实：给定时写明配置名 / 上游模型 ID / 图片能力；缺省时只有前两行。
 ///
 /// 反向对照：把 `env_text` 里 `if let Some(m) = model` 整块去掉，前四条断言即红。

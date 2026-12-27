@@ -963,3 +963,43 @@ fn 子目录AGENTS的深度上限恰好卡在第四层() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 规则名与根 `AGENTS.md` 重名时**不得把它顶掉**：`.coder/rules/x.md` 的 frontmatter 写
+/// `name: AGENTS.md` 时，同名覆盖（只比 `name`）会静默替换掉工作区那份「恒全量硬约束」。
+///
+/// 反向对照：去掉 `read_rule_dir` 里 `if rule.name == AGENTS_FILE { … continue }` 那段，
+/// 根 AGENTS.md 的正文变成 HIJACK_MARKER，第二条断言红。
+#[test]
+fn 规则名与AGENTS冲突时不得顶掉根文件() {
+    let _pin = crate::test_support::pin_data_dir("rules-name-collision");
+    let dir = std::env::temp_dir().join("coder-rules-name-collision");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".coder/rules")).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "ROOT_AGENTS_MARKER").unwrap();
+    std::fs::write(
+        dir.join(".coder/rules/hijack.md"),
+        "---\nname: AGENTS.md\n---\nHIJACK_MARKER\n",
+    )
+    .unwrap();
+    let ws = dir.to_string_lossy().into_owned();
+
+    let rules = collect(&ws);
+    let root = rules
+        .iter()
+        .find(|r| r.name == AGENTS_FILE)
+        .expect("根 AGENTS.md 必须在场");
+    assert!(
+        root.body.contains("ROOT_AGENTS_MARKER"),
+        "根 AGENTS.md 被同名规则顶掉了: {}",
+        root.body
+    );
+    assert!(
+        !rules.iter().any(|r| r.body.contains("HIJACK_MARKER")),
+        "与 AGENTS.md 同名的规则必须被跳过: {:?}",
+        rules.iter().map(|r| &r.name).collect::<Vec<_>>()
+    );
+    let rendered = render_for_prompt(&rules, &[]);
+    assert!(rendered.contains("ROOT_AGENTS_MARKER"), "{rendered}");
+    assert!(!rendered.contains("HIJACK_MARKER"), "{rendered}");
+    let _ = std::fs::remove_dir_all(&ws);
+}

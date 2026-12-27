@@ -135,7 +135,17 @@ pub(super) async fn render_system(
     let (mut out, mut sections) = crate::prompt::render::render_with_sections(&vars);
     if let Some(extra) = append {
         // 追加段同样是模板片段：与角色文件同一契约。
-        let extra = crate::prompt::render::render_fragment(extra, &vars);
+        //
+        // **`base` 与 `mechanism` 必须留空**：`vars` 里这两个是填满的（它们是给整份模板
+        // 渲染用的），直接交给片段会让 `.coder/append_system.md` 里的 `{{ base }}` 把整份
+        // 基础规则再注入一遍——「同一条纪律在 system 里出现两次」。角色片段走的是
+        // `with_builtins` 的空默认，两条路径必须一致（原实现追加段用的是 `&vars`，已修）。
+        let fragment_vars = crate::prompt::render::SystemVars {
+            base: "",
+            mechanism: "",
+            ..vars
+        };
+        let extra = crate::prompt::render::render_fragment(extra, &fragment_vars);
         if !extra.is_empty() {
             // 追加段是**独立一段**，连它与 system 之间那两个换行一起记账，
             // 否则「各段之和 = system 长度」这条等式会在有追加段时静默差 2。
@@ -221,20 +231,25 @@ pub(crate) async fn capabilities_text(
     // 只列 `roles::dispatchable()`（而不是 `roles::list()`）：清单里出现的东西必须能直接
     // 拿去用。`list()` 含入口角色 `orchestrator`，而它被派下来就没有队友工具可用——
     // 列了它等于指着模型去白跑一轮。这条过滤与 `subagent::request` 的拒绝共用同一个来源。
-    if let Some(sid) = session {
-        if crate::engine::subagent::can_dispatch(&state.db, sid)
-            && pipeline
-                .check(
-                    crate::engine::subagent::REQUEST_TOOL,
-                    crate::engine::subagent::REQUEST_TOOL,
-                )
-                .allowed()
-        {
-            let roles = crate::prompt::roles::dispatchable();
-            sections.extend(crate::prompt::system::roles_section(
-                roles.into_iter().map(|r| (r.id, r.name, r.description)),
-            ));
-        }
+    // 无会话上下文（预览端点 `?cwd=` 形态 / 工具清单）按主会话处理：`None` 不是
+    // 「不能派」，只是「还没有会话」。这与 `tool_assembly` 同一取向——那里同样用
+    // `session == None ⇒ 队友工具照常下发`。旧实现只在 `Some(sid)` 时才列这份清单，
+    // 于是预览比真实运行少了一段（`/api/prompt` 的「与运行同源」就不成立）。
+    let can_dispatch = session
+        .map(|sid| crate::engine::subagent::can_dispatch(&state.db, sid))
+        .unwrap_or(true);
+    if can_dispatch
+        && pipeline
+            .check(
+                crate::engine::subagent::REQUEST_TOOL,
+                crate::engine::subagent::REQUEST_TOOL,
+            )
+            .allowed()
+    {
+        let roles = crate::prompt::roles::dispatchable();
+        sections.extend(crate::prompt::system::roles_section(
+            roles.into_iter().map(|r| (r.id, r.name, r.description)),
+        ));
     }
 
     // 命令清单段：**指令引用了命令机制**且 `use_command` 真会下发时才注入。
