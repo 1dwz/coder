@@ -200,6 +200,27 @@ t('⑪ 窄屏抽屉是同一个 aside，不能把 .rail 再套一层', () => {
   assert.match(media(900), /\.rail--open\s*\{[^}]*display:\s*grid/, '窄屏 .rail--open 必须显式 display:grid')
 })
 
+t('⑫ 用户气泡的「编辑」按钮不占流内高度（悬停才显形却撑出底部空白）', () => {
+  // 真实踩过的坑：`.msg__tools` 放在流内、`opacity: 0` 仍占约 27px 高度，
+  // 于是**每个**用户气泡底部都多出一段空条（短消息看着像缺一块）。
+  assert.match(
+    rule(DESKTOP, '.msg--user'),
+    /position:\s*relative/,
+    '用户气泡必须是定位基准：编辑按钮挂在它左侧的空白带里',
+  )
+  const tools = rule(DESKTOP, '.msg__tools')
+  assert.match(
+    tools,
+    /position:\s*absolute/,
+    '.msg__tools 必须绝对定位——在流内时 opacity:0 也占高度，气泡底部恒留一段空白',
+  )
+  assert.match(
+    tools,
+    /padding-right:/,
+    '按钮与气泡之间留一条 padding「桥」：指针移向按钮途中父级 :hover 不许断',
+  )
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {

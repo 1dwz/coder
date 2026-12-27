@@ -63,6 +63,10 @@
 }
 
 .msg--user {
+  /* 定位基准：悬停才显形的「编辑」按钮（`.msg__tools`）挂在气泡左侧的空白带里，
+   * 绝对定位让它**不占位**——写在流内时（opacity:0 仍占高度）每个气泡底部都会多出
+   * 约 27px 的空条，短消息看起来像缺了一块。 */
+  position: relative;
   align-self: flex-end;
   max-width: min(78%, 620px);
   padding: 11px 16px;
@@ -146,10 +150,18 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 悬停才显形的操作（编辑）：**绝对定位在气泡左侧**，不参与流内布局（否则 opacity:0 也照样
+ * 撑出底部空白）。`padding-right` 是「桥」：指针从气泡移向按钮时经过它，父级 `:hover` 不会在
+ * 6px 的缝里中断，按钮不会刚显形就消失。 */
 .msg__tools {
+  position: absolute;
+  right: 100%;
+  top: 50%;
+  transform: translateY(-50%);
   display: flex;
   gap: 6px;
-  margin-top: 6px;
+  padding-right: 6px;
+  white-space: nowrap;
   opacity: 0;
   transition: opacity 120ms ease;
 }

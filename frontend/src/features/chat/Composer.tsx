@@ -176,6 +176,11 @@ export function Composer({
     setNotice(null)
   }
 
+  // 当前活跃 run 的权威来源：`session.active_run` 是会话列表轮询给的，`live.runId` 要等 SSE
+  // 第一帧才落地。插入/停止都靠它——只看 `live` 时，页面刚打开那半秒点「插入」会报
+  // 「当前没有运行中的任务」、点「停止」则静默不动，而任务其实正在跑。
+  const activeRunId = live?.runId ?? session.active_run?.id ?? null
+
   /** 长文本粘贴落盘：合成 `@相对路径 ` 插到光标处（草稿按会话最新值重算）。 */
   const spillPaste = async (text: string, at: number) => {
     setSpilling(true)
@@ -210,8 +215,8 @@ export function Composer({
       }
       const parts = images.map((i) => i.part)
       if (mode === 'insert') {
-        if (!live?.runId) throw new Error('当前没有运行中的任务')
-        await api.inputToRun(live.runId, text, parts)
+        if (!activeRunId) throw new Error('当前没有运行中的任务')
+        await api.inputToRun(activeRunId, text, parts)
         setNotice('已插入：模型走到下一轮边界时并入，不会丢')
       } else if (mode === 'queue' || running) {
         await api.enqueue(session.id, text, parts)
@@ -230,9 +235,9 @@ export function Composer({
   }
 
   const stop = async () => {
-    if (!live?.runId) return
+    if (!activeRunId) return
     try {
-      await api.cancel(live.runId)
+      await api.cancel(activeRunId)
       setNotice('已请求停止')
     } catch (e) {
       setNotice(describeError(e))
