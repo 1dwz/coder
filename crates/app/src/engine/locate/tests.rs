@@ -127,6 +127,21 @@ async fn 定位子会话_工具集裁为最小集且system不走六段模板() {
     assert!(sys.chars().count() < 2000, "应远小于主会话的 ~70K 字符");
     assert!(!sys.contains("<base>"), "不走六段模板");
     assert!(ctx.is_empty());
+    // `build_system_text`（轮边界规则变化重渲染 / 模型热切换的整份重渲染兜底）必须同判据，
+    // 否则一次 rules_changed 就会把最小 system 换回 70 K 六段模板。
+    let text = crate::engine::agent::build_system_text(
+        &state.db,
+        &state,
+        &cwd,
+        Some(&child.id),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        text, sys,
+        "build_system_text 与 build_system_prompt 的最小 system 同源"
+    );
 
     let (full, _, _) =
         crate::engine::agent::build_system_prompt(&cwd, &state, Some(&normal.id), None, &[]).await;

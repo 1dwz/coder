@@ -12,6 +12,13 @@
 当前实际存在的前端机械判据是 `frontend/gates/code.test.mjs` ② 与 `contract.test.mjs`
 （原 `serverAuthority.test.mjs` 已随 2026-12 前端重写删除）。改这条规则就改那一处。
 
+## 代码定位：先 `locate_code`
+
+- 要找「某符号在哪定义 / 某功能在哪实现 / 某段逻辑在哪」——**先调 `locate_code(question=…)`**：
+  一次调用给出 `hits[{path,start,end,symbol,why,anchor}]`（服务端校验过的坐标），比多轮 `search_code` + `read_file` 省轮次。
+- 拿到 `hits` 就按 `path` + `start/end` 用 `read_file` 精确读那几行；坐标不对或工具返回 `not_found` / `cut` 再回退 `search_code`。
+- 精确字面量（字符串、错误文本、配置键）仍用 `search_code`——它更准、更快。
+
 ## 索引
 
 | 想查什么 | 去哪 |

@@ -38,19 +38,7 @@ pub async fn build_system_prompt(
     // 这里只给最小指令 + env 段（工作目录等事实还得有，不然它不知道相对路径的基准）。
     if let Some(sid) = session {
         if crate::engine::locate::is_locate_session(&state.db, sid) {
-            let env = crate::prompt::render::env_text(cwd, model_identity);
-            let body = crate::engine::locate::MINIMAL_SYSTEM;
-            let system = format!("{body}\n\n{env}");
-            let stats = vec![
-                crate::prompt::render::SectionStat {
-                    name: "role",
-                    chars: body.chars().count(),
-                },
-                crate::prompt::render::SectionStat {
-                    name: "env",
-                    chars: env.chars().count(),
-                },
-            ];
+            let (system, stats) = minimal_system(cwd, model_identity);
             return (system, String::new(), stats);
         }
     }
@@ -75,6 +63,31 @@ pub async fn build_system_prompt(
     .await;
     let context = build_initial_context(cwd).await;
     (system, context, sections)
+}
+
+/// 一次性定位子会话的最小 system（`build_system_prompt` 与 `build_system_text` **共用同一份**）。
+///
+/// 两个入口必须同判据：`build_system_text` 是「规则 globs 命中集合变化」时重渲染 system 用的
+/// （`run_loop` 轮边界），也是模型热切换的整份重渲染兑底。如果它漏了最小分支，就会把
+/// 定位子会话的最小 system 换回 70 K 字符的六段模板（之前就是这样的）。
+fn minimal_system(
+    cwd: &str,
+    model_identity: Option<&crate::config::settings::ModelIdentity>,
+) -> (String, Vec<crate::prompt::render::SectionStat>) {
+    let env = crate::prompt::render::env_text(cwd, model_identity);
+    let body = crate::engine::locate::MINIMAL_SYSTEM;
+    let system = format!("{body}\n\n{env}");
+    let stats = vec![
+        crate::prompt::render::SectionStat {
+            name: "role",
+            chars: body.chars().count(),
+        },
+        crate::prompt::render::SectionStat {
+            name: "env",
+            chars: env.chars().count(),
+        },
+    ];
+    (system, stats)
 }
 
 /// 把各变量渲染成 system 全文；`append` 渲染后追加在**最后**。
@@ -335,6 +348,13 @@ pub async fn build_system_text(
     model_identity: Option<&crate::config::settings::ModelIdentity>,
     touched: &[String],
 ) -> String {
+    // 与 `build_system_prompt` 同判据：定位子会话永远拿最小 system —— 包括这里的「轮边界
+    // 重渲染」（规则 globs 命中集合变了）与模型热切换的整份重渲染兑底。
+    if let Some(sid) = session {
+        if crate::engine::locate::is_locate_session(db, sid) {
+            return minimal_system(cwd, model_identity).0;
+        }
+    }
     let ov = crate::prompt::identity::load(db, cwd, session);
     let role_source = crate::prompt::identity::role_source(db, session);
     let role = ov
