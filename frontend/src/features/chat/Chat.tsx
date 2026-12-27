@@ -103,6 +103,14 @@ export function Chat({
     return items
   }, [liveBlocks])
   const running = live?.status === 'running'
+  // 列尾状态行只说一句：当前这一步在干什么（与上方块自己的头行不重复）。
+  const liveTail = liveBlocks[liveBlocks.length - 1]
+  const liveLabel =
+    liveTail?.kind === 'reasoning' && !liveTail.done
+      ? '正在思考'
+      : liveTail?.kind === 'tool' && liveTail.status === 'running'
+        ? '正在执行工具'
+        : '正在生成'
   const askBlock = liveBlocks.find(
     (b) => b.kind === 'tool' && (b.view ?? b.tool) === 'ask_user_question' && b.status === 'running',
   )
@@ -280,12 +288,13 @@ export function Chat({
             if (b.kind === 'text') {
               return (
                 <div className="msg msg--ai" key={it.key}>
+                  {/* 流式期不往头行右端放「生成中」：那行是时间戳的位置，单独跟一个状态词既读不出
+                      层级、又被自动边距推到整行最右。状态统一由列尾的 `.live-status` 说一次。 */}
                   <div className="msg__head">
                     <span className="avatar" aria-hidden="true">
                       C
                     </span>
                     <span className="msg__name">coder</span>
-                    <span className="msg__time">生成中</span>
                   </div>
                   <div className="md" style={{ whiteSpace: 'pre-wrap' }}>
                     {b.text}
@@ -299,7 +308,10 @@ export function Chat({
               return (
                 <div className="msg msg--ai" key={it.key}>
                   <details className="reason">
-                    <summary>思考过程{b.elapsedMs ? ` · ${(b.elapsedMs / 1000).toFixed(1)}s` : ''}</summary>
+                    <summary>
+                      思考过程
+                      {b.elapsedMs ? <span className="reason__dur">{(b.elapsedMs / 1000).toFixed(1)}s</span> : null}
+                    </summary>
                     <div className="reason__body">{b.text || '…'}</div>
                   </details>
                 </div>
@@ -328,10 +340,9 @@ export function Chat({
           ) : null}
 
           {running ? (
-            <div className="typing" aria-label="正在生成">
-              <i />
-              <i />
-              <i />
+            <div className="live-status" role="status" aria-live="polite">
+              <span className="live-status__dot" aria-hidden="true" />
+              <span>{liveLabel}</span>
             </div>
           ) : null}
 

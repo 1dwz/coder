@@ -138,9 +138,22 @@
 .tool__state--error {
   background: var(--err);
 }
-.tool__state--running {
-  background: var(--accent);
-  animation: pulse 1.4s infinite ease-in-out;
+
+/* 进行中不用一个孤零零的小圆点：转圈一眼就能读出「在跑」，且与已完成的实心点分得开。 */
+.tool__spin {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @keyframes pulse {
@@ -557,11 +570,15 @@
 .queue {
   display: grid;
   gap: 6px;
+  /* 与输入区同一列宽（composer 是 max-width: column-w 再左右各 28px 内边距）：
+   * 不写这两行时 .queue 会撑满整个对话区（2026-12-27 操作者截图的真实形态）。 */
+  width: calc(100% - 56px);
+  max-width: calc(var(--column-w) - 56px);
+  margin: 0 auto 8px;
   padding: 10px 12px;
   border-radius: var(--r-md);
   background: var(--surface);
   border: 1px solid var(--line);
-  margin-bottom: 8px;
 }
 
 .queue__row {
@@ -618,27 +635,6 @@
   font-size: var(--fs-xs);
   box-shadow: var(--shadow-md);
   z-index: 5;
-}
-
-.typing {
-  display: flex;
-  gap: 5px;
-  padding: 4px 0;
-}
-
-.typing i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-faint);
-  animation: blink 1.2s infinite ease-in-out;
-}
-
-.typing i:nth-child(2) {
-  animation-delay: 0.2s;
-}
-.typing i:nth-child(3) {
-  animation-delay: 0.4s;
 }
 
 /* ---- 提问卡 ---- */

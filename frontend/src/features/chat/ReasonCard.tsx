@@ -18,12 +18,7 @@ export function ReasonCard({ text, startedAtMs }: { text: string; startedAtMs?: 
       <div className="reason-card__head">
         <span className="reason-card__dot" aria-hidden="true" />
         <span>思考中</span>
-        {startedAtMs ? (
-          <>
-            <span aria-hidden="true">·</span>
-            <Elapsed sinceMs={startedAtMs} />
-          </>
-        ) : null}
+        {startedAtMs ? <Elapsed sinceMs={startedAtMs} /> : null}
       </div>
       <div
         className="reason-card__body"

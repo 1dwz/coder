@@ -318,17 +318,22 @@
   margin-bottom: 0;
 }
 
+/* 折叠态「思考过程」是一行**满宽的低调条**（而不是一枚孤零零的胶囊）：它与流式期的
+ * `.reason-card` 是同一件东西（同一张卡的展开 / 收起两态），视觉上要能认出是一回事。 */
 .reason > summary {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
-  padding: 3px 10px 3px 8px;
-  border-radius: 999px;
+  width: 100%;
+  padding: 6px 12px 6px 10px;
+  border-radius: var(--r-md);
   background: var(--surface);
-  color: var(--text-faint);
+  border: 1px solid var(--line);
+  color: var(--text-dim);
   font-size: var(--fs-xs);
   list-style: none;
   cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
 }
 
 .reason > summary::-webkit-details-marker {
@@ -338,6 +343,7 @@
 .reason > summary::before {
   content: '▸';
   font-size: 9px;
+  color: var(--text-faint);
 }
 
 .reason[open] > summary::before {
@@ -345,7 +351,15 @@
 }
 
 .reason > summary:hover {
-  color: var(--text-dim);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+/* 已耗时贴在条尾（不与标签挤在一起） */
+.reason__dur {
+  margin-left: auto;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
 }
 
 .reason__body {
@@ -385,6 +399,11 @@
   color: var(--text-faint);
 }
 
+/* 已耗时贴到卡片右端，与下方工具卡的单行读数同一位置。 */
+.reason-card__head .elapsed {
+  margin-left: auto;
+}
+
 .reason-card__dot {
   width: 8px;
   height: 8px;
@@ -412,4 +431,24 @@
 .elapsed {
   font-variant-numeric: tabular-nums;
   color: var(--text-faint);
+}
+
+/* 列尾的「在干什么」状态行（代替原来那三个圆点）：一个脉动小点 + 一句词，
+ * 与思考卡 / 工具卡的状态读数同一语言。 */
+.live-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 4px;
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}
+
+.live-status__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1.4s infinite ease-in-out;
 }

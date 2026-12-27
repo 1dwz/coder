@@ -166,13 +166,15 @@ export function ToolCard({
             <span>{(durationMs / 1000).toFixed(1)}s</span>
           ) : null}
         </span>
-        <span
-          className={`tool__state tool__state--${
-            data.status === 'error' ? 'error' : data.status === 'running' ? 'running' : 'ok'
-          }`}
-          title={stateLabel}
-          aria-label={stateLabel}
-        />
+        {data.status === 'running' ? (
+          <span className="tool__spin" role="img" aria-label={stateLabel} title={stateLabel} />
+        ) : (
+          <span
+            className={`tool__state tool__state--${data.status === 'error' ? 'error' : 'ok'}`}
+            title={stateLabel}
+            aria-label={stateLabel}
+          />
+        )}
       </button>
 
       {open ? (
