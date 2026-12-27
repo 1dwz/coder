@@ -149,6 +149,7 @@
 /* ---- 模型切换弹层（对齐参考图：分段标签 / 紧凑列表 / 模型管理底栏 / 悬停详情卡） ---- */
 .composer__chip--model {
   gap: 6px;
+  max-width: min(300px, 62vw);
 }
 
 .composer__chip--open,
@@ -386,6 +387,14 @@
   color: var(--text-dim);
 }
 
+.modelcard__cur {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .modelcard__info {
   display: inline-grid;
   place-items: center;
@@ -440,17 +449,8 @@
 
 .modelcard__foot {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 4px;
-}
-
-.modelcard__level {
-  flex: 1;
-  text-align: right;
-  font-size: var(--fs-xs);
-  color: var(--accent);
-  font-weight: 600;
+  justify-content: flex-end;
+  margin-top: 6px;
 }
 
 .modelcard__reset {

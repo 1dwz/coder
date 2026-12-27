@@ -220,7 +220,7 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
       className={`composer__chip composer__chip--model${
         modelMenu ? ' composer__chip--open' : ''
       }${session.model ? ' composer__chip--override' : ''}`}
-      title="会话模型与思考强度：只作用当前会话"
+      title="会话模型与思考等级：只作用当前会话"
       aria-haspopup="dialog"
       aria-expanded={modelMenu}
       onClick={() => {
@@ -233,7 +233,7 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
       </span>
       <span className="composer__chiptext">{session.model ?? '跟随默认'}</span>
       {effectiveLevel ? (
-        <span className="composer__chiplvl">{levelLabel(effectiveLevel)}</span>
+        <span className="composer__chiplvl">思考 {levelLabel(effectiveLevel)}</span>
       ) : null}
       <span className="composer__caret" aria-hidden>
         ▾
@@ -361,7 +361,8 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
         <div className="modelcard__provider">{providerOf(hover.base_url)}</div>
         <div className="modelcard__sep" />
         <div className="modelcard__label">
-          <span>思考强度</span>
+          <span>思考等级</span>
+          <span className="modelcard__cur">{hoverLevel ? levelLabel(hoverLevel) : '未指定'}</span>
           <i
             className="modelcard__info"
             title="只作用当前会话；未覆盖时依次取模型自己的等级、全局默认"
@@ -373,7 +374,7 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
           <span>最小</span>
           <span>最大</span>
         </div>
-        <div className="modelcard__track" role="group" aria-label="思考强度">
+        <div className="modelcard__track" role="group" aria-label="思考等级">
           {levels.map((l) => {
             const on = hoverLevel === l
             return (
@@ -382,18 +383,15 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
                 type="button"
                 className={`modelcard__dot${on ? ' modelcard__dot--on' : ''}`}
                 title={levelLabel(l)}
-                aria-label={`思考强度 ${levelLabel(l)}`}
+                aria-label={`思考等级 ${levelLabel(l)}`}
                 aria-pressed={on}
                 onClick={() => void pickThinking(l)}
               />
             )
           })}
         </div>
-        <div className="modelcard__foot">
-          <span className="modelcard__level">
-            {hoverLevel ? levelLabel(hoverLevel) : '未指定'}
-          </span>
-          {session.thinking_level ? (
+        {session.thinking_level ? (
+          <div className="modelcard__foot">
             <button
               type="button"
               className="modelcard__reset"
@@ -402,8 +400,8 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
             >
               跟随默认
             </button>
-          ) : null}
-        </div>
+          </div>
+        ) : null}
       </div>
     ) : null
 
