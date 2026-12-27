@@ -301,11 +301,19 @@ Model ID / 地址过滤视图，不改变保存时的全量列表）。
    `model_sync_removed`（差集分不清「删了这条」与「改了这条的名字」），把一条加回列表会自动解除
    其忽略项。界面上的「全部恢复」（`model_sync_ignored: []`）是唯一一次整份替换。
 4. **只收「有数据」的条目**：`id` 非空 + 上下文 > 0 + 最大输出 > 0 + 不是网关显式标记为
-   `configured: false` 的占位行。上下文/输出三个位置依次看：`context_length`、
-   `top_provider.context_length`、`manifold.max_context`（输出对应 `max_completion_tokens` /
-   `top_provider.max_completion_tokens` / `manifold.max_output`）。本机网关实测 65 条里 43 条满足，
-   其余是占位行；`skipped[]` 逐条给出跳过原因。
-5. **key 不进前端**：请求由服务端发出（本机网关的 key 是后端常量）。浏览器直连会把凭据
+   `configured: false` 的占位行。上下文 / 输出多个位置依次看（取第一个 > 0）：
+   上下文 = `context_length` / `top_provider.context_length` / `max_input_tokens`（LiteLLM 别名）/
+   `manifold.max_context`；输出 = `max_completion_tokens` / `top_provider.max_completion_tokens` /
+   `max_output_tokens`（LiteLLM 别名）/ `manifold.max_output`。图片能力优先看顶层
+   `supports_vision`，缺失时退回 `architecture.input_modalities` 含 `image`。本机网关实测
+   75 条里 53 条满足（2026-12-27），其余是占位行；`skipped[]` 逐条给出跳过原因。
+5. **思考等级映射（`thinking_levels` / `thinking_level_map`，2026-12-27 起顶层给）**：
+   新发现的条目把自己的 `thinking_map` 拷成白名单与取值（如 `off=none,low,high,max`）：
+   `thinking_levels` 定可选等级，`thinking_level_map` 给「等级 → 上游 effort 值」
+   （`null` = 隐藏该等级）；与等级名相同的值省略 `=值`。两处都没有 → 留空（= 未声明 =
+   coder 默认集合），上游没给思考元数据不等于不支持思考。它属于**生效字段**：只在新增条目时
+   采用上游值，已有条目由「只补不覆盖」保留用户改过的设置，也不进 `synced` 基线。
+6. **key 不进前端**：请求由服务端发出（本机网关的 key 是后端常量）。浏览器直连会把凭据
    写进前端产物或 localStorage，且局域网访问时 `127.0.0.1` 指向手机自己。
 
 **周期同步**：常驻任务 `model_sync` 每 60 秒醒一次，到点（间隔 `model_sync_interval_secs`，

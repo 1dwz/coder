@@ -1,12 +1,13 @@
 //! 本地模型发现：解析口径、「有数据」判据、只补不覆盖的合并规则。
 //!
 //! 夹具来自本机网关 `http://127.0.0.1:3099/v1/models` 的**真实响应**（2026-12-09 实测
-//! 77 条、其中 50 条有数据）。用真形状而非手写理想形状，是因为占位行与真实行的差异
-//! 恰好就在 `manifold.configured` / `context_length` 这几个字段上——用理想形状测不到它。
+//! 77 条、其中 50 条有数据；2026-12-27 格式更新后 75 条、53 条有数据，见 [`NEW_SHAPE`]）。
+//! 用真形状而非手写理想形状，是因为占位行与真实行的差异恰好就在 `manifold.configured` /
+//! `context_length` 这几个字段上——用理想形状测不到它。
 
 use super::*;
 
-/// 一份最小但形状真实的响应：一条有数据的、一条占位行、一条缺输出的。
+/// 一份最小但形状真实的旧版响应：一条有数据的、一条占位行、一条缺输出的。
 const REAL_SHAPE: &str = r#"{"data":[
   {"id":"deepseek-v4.1-flash","object":"model","name":"DeepSeek V4.1 Flash",
    "context_length":1000000,"top_provider":{"context_length":1000000,"max_completion_tokens":384000},
@@ -15,6 +16,23 @@ const REAL_SHAPE: &str = r#"{"data":[
   {"id":"balanced-model","object":"model","owned_by":"manifold",
    "manifold":{"schema_version":1,"configured":false,"priced":false}},
   {"id":"no-output","name":"No Output","context_length":131072,
+   "manifold":{"schema_version":1,"configured":true}}
+]}"#;
+
+/// 2026-12-27 起本机网关的新版形状：顶层多了 LiteLLM 别名（`max_input_tokens` /
+/// `max_output_tokens` / `supports_vision`）与思考等级（`thinking_levels` /
+/// `thinking_level_map`），不再给 `context_length` / `top_provider` 以外的旧顶层键。
+/// 夹具按真实响应的键位裁剪（只留解析器读到的字段）。
+const NEW_SHAPE: &str = r#"{"data":[
+  {"id":"deepseek-v4.1-flash","object":"model","mode":"chat","name":"DeepSeek V4.1 Flash",
+   "max_input_tokens":1000000,"max_output_tokens":384000,
+   "supports_vision":true,"supports_function_calling":true,"supports_reasoning":true,
+   "thinking_levels":["off","low","high","max"],
+   "thinking_level_map":{"off":"none","low":"low","high":"high","max":"max","minimal":null,"medium":null},
+   "manifold":{"schema_version":1,"configured":true,"priced":true,"max_context":1000000,"max_output":384000,
+               "thinking_level_map":{"off":"none","low":"low","high":"high","max":"max"}}},
+  {"id":"no-thinking","name":"No Thinking","max_input_tokens":131072,"max_output_tokens":8192,
+   "supports_vision":false,
    "manifold":{"schema_version":1,"configured":true}}
 ]}"#;
 
@@ -382,6 +400,80 @@ fn 保存时搬回上游基线() {
     }];
     assert_eq!(carry_baseline(&mut other, &stored), 0);
     assert!(other[0].synced.is_none());
+}
+
+/// 新版形状（2026-12-27）的解析：别名读数、`supports_vision`、思考等级映射都要接上。
+///
+/// 守的失败模式：
+/// ① 只认旧键（`context_length` / `top_provider.*`）→ 只给 LiteLLM 别名的条目被当成占位行跳过；
+/// ② 忽略 `thinking_levels` / `thinking_level_map` → 新发现的模型少一份能力声明
+///    （`thinking_map` 为空 = coder 默认集合，模型自己支持的等级/取值全丢）。
+#[test]
+fn 解析新版形状_别名能力位与思考等级() {
+    let d = parse_discovery(NEW_SHAPE.as_bytes(), "http://127.0.0.1:3099/v1", "root").unwrap();
+    assert_eq!(d.usable, 2, "两条都有元数据");
+
+    let m = &d.models[0];
+    assert_eq!(
+        m.context_window, 1_000_000,
+        "顶层 max_input_tokens 别名必须读出来"
+    );
+    assert_eq!(
+        m.max_tokens, 384_000,
+        "顶层 max_output_tokens 别名必须读出来"
+    );
+    assert!(m.vision, "supports_vision=true ⇒ vision");
+    assert_eq!(
+        m.thinking_map, "off=none,low,high,max",
+        "thinking_levels 定白名单，thinking_level_map 给 off=非等级名 的取值；\
+         与等级名相同的值（low/high/max）省略 =值"
+    );
+
+    let plain = &d.models[1];
+    assert_eq!(plain.context_window, 131_072);
+    assert_eq!(plain.max_tokens, 8_192);
+    assert!(!plain.vision);
+    assert_eq!(
+        plain.thinking_map, "",
+        "上游没给思考元数据 = 未声明（coder 默认集合），不是「不支持思考」"
+    );
+}
+
+/// 只有 `thinking_level_map`、没有 `thinking_levels` 时按 pi 语义推导可选等级：
+/// 键存在且为 null → 隐藏；字符串 → 可选；键缺失 → 默认 `off..high`。
+/// 顶层映射缺失时退回 `manifold.thinking_level_map`（同值副本）。
+#[test]
+fn 思考等级_缺清单时按pi语义从映射推导() {
+    let body = r#"{"data":[{"id":"m","context_length":1000,
+        "top_provider":{"max_completion_tokens":100},
+        "thinking_level_map":{"low":"low","max":"max","minimal":null}}]}"#;
+    let d = parse_discovery(body.as_bytes(), "http://gw/v1", "").unwrap();
+    assert_eq!(
+        d.models[0].thinking_map, "off,low,medium,high,max",
+        "minimal 被 null 隐藏、xhigh 未声明不在默认集合里；off/medium/high 走默认可用"
+    );
+
+    let body = r#"{"data":[{"id":"m","context_length":1000,
+        "top_provider":{"max_completion_tokens":100},
+        "manifold":{"configured":true,"thinking_level_map":{"high":"high"}}}]}"#;
+    let d = parse_discovery(body.as_bytes(), "http://gw/v1", "").unwrap();
+    assert_eq!(
+        d.models[0].thinking_map, "off,minimal,low,medium,high",
+        "顶层缺 thinking_level_map 时退回 manifold 段里的同值副本"
+    );
+}
+
+/// `supports_vision` 与 `architecture.input_modalities` 同时存在时以前者为准。
+#[test]
+fn supports_vision优先于architecture() {
+    let body = r#"{"data":[{"id":"m","context_length":1000,
+        "top_provider":{"max_completion_tokens":100},
+        "supports_vision":false,"architecture":{"input_modalities":["text","image"]}}]}"#;
+    let d = parse_discovery(body.as_bytes(), "http://gw/v1", "").unwrap();
+    assert!(
+        !d.models[0].vision,
+        "有 supports_vision 就不看旧的能力推导位置"
+    );
 }
 
 /// 上下文窗口的第三条来源 `manifold.max_context` / `max_output`。

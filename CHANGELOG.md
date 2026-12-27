@@ -1,5 +1,20 @@
 # 变更记录
 
+- **模型发现同步本机网关新 `/v1/models` 格式（2026-12-27）**。
+
+  本机网关（3099）把模型元数据提到顶层：`max_input_tokens` / `max_output_tokens`（LiteLLM 别名）、
+  `supports_vision` / `supports_reasoning` / `supports_function_calling` / `structured_output`、
+  `thinking_levels` + `thinking_level_map`（思考等级清单与映射，同值副本在 `manifold.thinking_level_map`）、
+  `pricing` / `default_parameters` / `description` / `family` / `knowledge` / `release_date`。
+
+  1. `settings::discovery::parse_discovery` 读数链补上两个 LiteLLM 别名（上下文 / 输出）；图片能力优先读
+     `supports_vision`，缺它才退回 `architecture.input_modalities`。
+  2. 新增 `thinking_map_spec`：把 `thinking_levels`（白名单）+ `thinking_level_map`（等级 → 上游 effort，
+     `null` 隐藏）转成 `ModelCfg.thinking_map`（如 `off=none,low,high,max`；与等级名相同的值省略 `=值`）；
+     缺清单时按 pi 语义从映射推（缺键 → 默认 `off..high`）。两处都没有 → 留空（未声明 = 默认集合）。
+     它属于生效字段：只在**新增条目**时采用上游值，已有条目由「只补不覆盖」保留用户设置。
+  3. 测试新增新版夹具 `NEW_SHAPE` 与 3 条用例（别名/能力位/思考等级、缺清单时从映射推导与
+     `manifold` 兜底、`supports_vision` 优先于 `architecture`）；文档 `docs/CONFIGURATION.md` 同步字段位置。
 - **前端四项交互改进：工具卡结构化、工具区间距压缩、思考过程限高滚动、网页内工作区弹窗（2026-12-27）**。
 
   1. **工具卡不再 dump JSON**：新增纯函数 `frontend/src/features/chat/tool-result.ts` 解析后端统一信封

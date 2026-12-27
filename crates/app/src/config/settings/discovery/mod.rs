@@ -221,6 +221,78 @@ fn first_positive(vals: impl IntoIterator<Item = u64>) -> u64 {
     vals.into_iter().find(|v| *v > 0).unwrap_or(0)
 }
 
+/// 思考等级清单的权威顺序（与 `crate::model::thinking::Level::ALL` 同序，但这里只认字符串：
+/// 上游是外部数据，未知等级名直接丢弃，不进 `thinking_map`）。
+const LEVEL_ORDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// 映射里**缺失键**时的默认可用等级（pi 语义：`off..high`；`xhigh` / `max` 必须显式声明）。
+const DEFAULT_THINKING_LEVELS: [&str; 5] = ["off", "minimal", "low", "medium", "high"];
+
+/// 从上游条目的思考元数据生成 `ModelCfg::thinking_map` 文本（`等级` 或 `等级=上游取值`）。
+///
+/// 2026-12-27 起本机网关把思考等级提到 `/v1/models` 顶层：
+/// - `thinking_levels`：可选等级清单（从低到高，网关已按 pi 语义推导）；
+/// - `thinking_level_map`：等级 → 上游 effort 值（`null` = 隐藏该等级）；同值副本在
+///   `manifold.thinking_level_map`（顶层缺失时用那份兜底）。
+///
+/// 两处都没有 → 返回空串（= 未声明 = coder 的默认集合）：上游没给思考元数据 ≠ 不支持思考。
+/// 映射值与等级名相同（`high` → `"high"`）时省略 `=值`：`Plan::on_value` 本就用等级名本身。
+fn thinking_map_spec(item: &serde_json::Value) -> String {
+    let map = item
+        .get("thinking_level_map")
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            item.get("manifold")
+                .and_then(|m| m.get("thinking_level_map"))
+                .filter(|v| v.is_object())
+        });
+    let mut levels: Vec<String> = Vec::new();
+    if let Some(arr) = item.get("thinking_levels").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                let l = s.trim().to_ascii_lowercase();
+                if LEVEL_ORDER.contains(&l.as_str()) && !levels.contains(&l) {
+                    levels.push(l);
+                }
+            }
+        }
+    } else if let Some(m) = map {
+        // 没有清单时按 pi 语义从映射推：键存在且为 null → 隐藏；字符串 → 可选；
+        // 键缺失 → 走默认集合（`off..high`）。
+        for lvl in LEVEL_ORDER {
+            let offered = match m.get(lvl) {
+                Some(serde_json::Value::Null) => false,
+                Some(v) => v.is_string(),
+                None => DEFAULT_THINKING_LEVELS.contains(&lvl),
+            };
+            if offered {
+                levels.push(lvl.to_string());
+            }
+        }
+    }
+    if levels.is_empty() {
+        return String::new();
+    }
+    levels.sort_by_key(|l| {
+        LEVEL_ORDER
+            .iter()
+            .position(|x| x == l)
+            .unwrap_or(usize::MAX)
+    });
+    let spec: Vec<String> = levels
+        .iter()
+        .map(|lvl| match map.and_then(|m| m.get(lvl.as_str())) {
+            Some(serde_json::Value::String(v))
+                if !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case(lvl) =>
+            {
+                format!("{lvl}={}", v.trim())
+            }
+            _ => lvl.clone(),
+        })
+        .collect();
+    crate::model::thinking::normalize_map_spec(&spec.join(","))
+}
+
 /// 解析一份 `/v1/models` 响应体，返回 [`Discovery`]。
 ///
 /// `base_url` / `api_key` 由调用方给：它们是要写进每个 `ModelCfg` 的**连接信息**，
@@ -239,20 +311,21 @@ pub fn parse_discovery(body: &[u8], base_url: &str, api_key: &str) -> anyhow::Re
     let mut skipped: Vec<Skipped> = Vec::new();
     for item in list {
         let id = jstr(item.get("id"));
-        // 上下文与输出：三个可能的位置依次看，**取第一个 > 0 的**。
+        // 上下文与输出：多个可能的位置依次看，**取第一个 > 0 的**。
         //
-        // 三条来源都实测存在（本机网关 2026-12 的真实响应）：
-        //   `context_length`（顶层，OpenRouter 风格）、
-        //   `top_provider.context_length`（OpenRouter 的嵌套形态）、
-        //   `manifold.max_context`（本机网关自己的扩展段）。
-        // 第三个是这次补上的：漏了它就只能看得懂一半网关，而症状是「模型明明有元数据，
-        // 却被当成占位行跳过」——列表里少了一拔能用的，且用户无从知道为什么。
+        // 来源（本机网关 2026-12-27 的真实响应）：
+        //   `context_length` / `max_input_tokens`（顶层，OpenRouter / LiteLLM 口径）、
+        //   `top_provider.context_length` / `top_provider.max_completion_tokens`（OpenRouter 嵌套）、
+        //   `max_output_tokens`（顶层，LiteLLM 别名）、
+        //   `manifold.max_context` / `manifold.max_output`（本机网关扩展段）。
+        // 漏掉任何一种位置都会把有元数据的条目当成占位行跳过（`manifold.*` 那次就是这么补的）。
         let context = first_positive([
             ju64(item.get("context_length")),
             ju64(
                 item.get("top_provider")
                     .and_then(|t| t.get("context_length")),
             ),
+            ju64(item.get("max_input_tokens")),
             ju64(item.get("manifold").and_then(|m| m.get("max_context"))),
         ]);
         let output = first_positive([
@@ -261,6 +334,7 @@ pub fn parse_discovery(body: &[u8], base_url: &str, api_key: &str) -> anyhow::Re
                 item.get("top_provider")
                     .and_then(|t| t.get("max_completion_tokens")),
             ),
+            ju64(item.get("max_output_tokens")),
             ju64(item.get("manifold").and_then(|m| m.get("max_output"))),
         ]);
         // `configured` 只在 manifold 段里出现；缺段 = 未知（None）。
@@ -284,14 +358,19 @@ pub fn parse_discovery(body: &[u8], base_url: &str, api_key: &str) -> anyhow::Re
             });
             continue;
         }
-        let vision = item
-            .get("architecture")
-            .and_then(|a| a.get("input_modalities"))
-            .and_then(|m| m.as_array())
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
-            });
+        // 能力位优先用顶层 `supports_vision`（LiteLLM 口径，2026-12-27 起本机网关都给）；
+        // 旧网关/其它网关只有 `architecture.input_modalities`，缺前者时退回它。
+        let vision = match item.get("supports_vision").and_then(|v| v.as_bool()) {
+            Some(v) => v,
+            None => item
+                .get("architecture")
+                .and_then(|a| a.get("input_modalities"))
+                .and_then(|m| m.as_array())
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
+                }),
+        };
         let name = {
             let n = jstr(item.get("name"));
             if n.trim().is_empty() {
@@ -311,6 +390,9 @@ pub fn parse_discovery(body: &[u8], base_url: &str, api_key: &str) -> anyhow::Re
             context_window: context,
             max_tokens: output,
             vision,
+            // 思考等级映射：只在**新增条目**时采用上游读到的值；已有条目由 `merge_into`
+            // 保留用户自己的设置（与 context / max_tokens / vision 同一条「只补不覆盖」规则）。
+            thinking_map: thinking_map_spec(item),
             source: SOURCE_LOCAL_GATEWAY.to_string(),
             // 基线就是这次读到的上游读数本身。新条目与基线没必要留两份值，
             // 但它必须存在：以后用户在设置页改了任何一个字段，界面才回答得起
