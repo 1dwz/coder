@@ -91,3 +91,47 @@ fn 从文本里抠json_容忍围栏与前后噪音() {
     assert_eq!(v.unwrap()["summary"], "s");
     assert!(extract_json("完全不是 JSON").is_none());
 }
+
+/// 定位子会话**最小化**：工具集只剩四件、system 不走六段模板；主会话不受影响。
+///
+/// 守的失败模式（v1 实测）：子会话继承了主会话那 ~33 K token 的六段指令系统与整套工具
+/// schema，首轮 input_tokens 33.4 K——「最小 agent」名不副实。
+#[tokio::test]
+async fn 定位子会话_工具集裁为最小集且system不走六段模板() {
+    let _pin = crate::test_support::pin_data_dir("locate-min");
+    let (state, dir) = crate::test_support::state("locate-minimal");
+    let cwd = dir.to_str().unwrap().to_string();
+    let normal = state.db.create_session(&cwd).unwrap();
+    let (defs, _s, _c) =
+        crate::engine::agent::build_tool_defs(&state, &cwd, Some(&normal.id)).await;
+    assert!(
+        defs.iter().any(|d| d.name == "write_file"),
+        "主会话仍应有写工具（不受最小集影响）"
+    );
+
+    let child = state
+        .db
+        .create_subagent_session(&normal.id, &cwd, "locate render_for_prompt")
+        .unwrap();
+    assert!(is_locate_session(&state.db, &child.id), "title 前缀认人");
+    let (defs, _s, _c) = crate::engine::agent::build_tool_defs(&state, &cwd, Some(&child.id)).await;
+    let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    names.sort_unstable();
+    let mut want = CHILD_TOOLS.to_vec();
+    want.sort_unstable();
+    assert_eq!(names, want, "定位子会话只该拿到最小工具集");
+
+    let (sys, ctx, _stats) =
+        crate::engine::agent::build_system_prompt(&cwd, &state, Some(&child.id), None, &[]).await;
+    assert!(sys.contains(MINIMAL_SYSTEM), "最小 system 必须在最前");
+    assert!(sys.chars().count() < 2000, "应远小于主会话的 ~70K 字符");
+    assert!(!sys.contains("<base>"), "不走六段模板");
+    assert!(ctx.is_empty());
+
+    let (full, _, _) =
+        crate::engine::agent::build_system_prompt(&cwd, &state, Some(&normal.id), None, &[]).await;
+    assert!(
+        full.chars().count() > sys.chars().count(),
+        "主会话仍是全量 system"
+    );
+}

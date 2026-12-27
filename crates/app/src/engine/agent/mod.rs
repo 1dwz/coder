@@ -392,6 +392,9 @@ pub(crate) enum Settled {
 
 /// 本轮下发的工具集合：装配 / 过滤 / 缓存键（见 `tool_assembly` 的模块文档）。
 mod tool_assembly;
+/// 只给测试用（生产路径不经它）：`engine::locate` 的用例要断言「定位子会话的工具集最小化」。
+#[cfg(test)]
+pub(crate) use tool_assembly::build_tool_defs;
 pub(crate) use tool_assembly::CapabilitySnapshot;
 use tool_assembly::{build_round_tools, collect_available_tool_names};
 mod compaction;
@@ -855,7 +858,7 @@ pub(super) use tool_results::{flush_tool_images, persist_tool_results};
 // 放文件末尾、与 `mod tests;` 并列：`leaf-scc.cjs` 按**第一个** `#[cfg(test)]` 截断后
 // 再数依赖边，放在前面会让本模块的对外引用从环检测里静默消失（504 → 502 已发生过两次）。
 #[cfg(test)]
-use tool_assembly::{assemble_tool_defs, build_tool_defs};
+use tool_assembly::assemble_tool_defs;
 
 #[cfg(test)]
 mod tests;

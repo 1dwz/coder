@@ -35,6 +35,42 @@ pub const MAX_LIMIT: usize = 10;
 /// `question` 的字符上限（超长的话是「把整段对话贴进来」的信号）。
 const MAX_QUESTION_CHARS: usize = 2000;
 
+/// 定位子会话的 title 前缀（同一坦白两用：给用户读、给 [`is_locate_session`] 认人）。
+///
+/// 为什么用 title 而不是另存一个标记键：子会话很快就要删，title 随会话一起消失，
+/// **不需要额外的回收**；而 `settings` 里的标记键一旦进程被杀就会留下孤儿。
+pub const TITLE_PREFIX: &str = "locate ";
+
+/// 定位子会话的最小 system（**不走六段模板**：不注基础规则 / AGENTS.md / 规则 / 记忆 / 能力段）。
+///
+/// 主会话的 system 在本仓约 70 K 字符（~33 K token）——那是给「写代码的主代理」的；
+/// 定位子会话只需要定位，整份注进去只会拖慢小模型、把它带偏。
+pub const MINIMAL_SYSTEM: &str = "你是代码定位子代理：只找代码位置，不修改任何文件，也不执行命令。\n\
+\n\
+只用 search_code / read_file / list_dir / finish_task 这四件工具：\n\
+1. 先用 search_code 找候选（符号名、拼法变体、调用点都试）。\n\
+2. 用 read_file（带 start_line / end_line）确认命中真的对。\n\
+3. 最后必须调用 finish_task 收尾：把下面这份 JSON 放进一个 text 块。\n\
+{\"summary\":\"一句话结论\",\"hits\":[{\"path\":\"相对路径\",\"start\":1,\"end\":2,\"symbol\":null,\"why\":\"为什么是它\",\"anchor\":\"start..end 里真实存在的一行原文\"}]}";
+
+/// 定位子会话允许的工具（最小集）。`tool_assembly::build_tool_defs` 的过滤与它同源。
+pub(crate) const CHILD_TOOLS: &[&str] = &["search_code", "read_file", "list_dir", "finish_task"];
+
+/// 这个会话是不是一次性的定位子会话（按 title 前缀认）。
+///
+/// 读失败按「不是」处理并告警：把一次 DB 抖动升级成「这个会话被当成定位子会话、
+/// 裁成最小 system」比退回全量更危险。
+pub fn is_locate_session(db: &crate::platform::db::Db, session_id: &str) -> bool {
+    match db.get_session(session_id) {
+        Ok(Some(s)) => s.title.starts_with(TITLE_PREFIX),
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "判断定位子会话时读会话失败（按否处理）: {e:#}");
+            false
+        }
+    }
+}
+
 /// 轮询子 run 状态的初始间隔（毫秒）与封顶（指数退避）。
 const POLL_START_MS: u64 = 150;
 const POLL_MAX_MS: u64 = 2_000;
@@ -146,7 +182,7 @@ pub async fn run(
     }
 
     // 一次性子会话：title 带问题片段，便于用户在日志/库里认出它。
-    let title = format!("locate {}", snippet_chars(&question, 24));
+    let title = format!("{TITLE_PREFIX}{}", snippet_chars(&question, 24));
     let child = match state
         .db
         .create_subagent_session(parent_session, cwd, &title)

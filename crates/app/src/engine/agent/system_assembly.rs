@@ -31,6 +31,29 @@ pub async fn build_system_prompt(
     model_identity: Option<&crate::config::settings::ModelIdentity>,
     touched: &[String],
 ) -> (String, String, Vec<crate::prompt::render::SectionStat>) {
+    // 一次性定位子会话（`locate_code` 的后端）：**最小 system**。
+    //
+    // 它跑在便宜的小模型上、只干「找位置」一件事；主会话那 70 K 字符的六段模板
+    // （基础规则 / AGENTS.md / 规则 / 记忆 / 能力段）对小模型没有帮助，只会拖慢并带偏。
+    // 这里只给最小指令 + env 段（工作目录等事实还得有，不然它不知道相对路径的基准）。
+    if let Some(sid) = session {
+        if crate::engine::locate::is_locate_session(&state.db, sid) {
+            let env = crate::prompt::render::env_text(cwd, model_identity);
+            let body = crate::engine::locate::MINIMAL_SYSTEM;
+            let system = format!("{body}\n\n{env}");
+            let stats = vec![
+                crate::prompt::render::SectionStat {
+                    name: "role",
+                    chars: body.chars().count(),
+                },
+                crate::prompt::render::SectionStat {
+                    name: "env",
+                    chars: env.chars().count(),
+                },
+            ];
+            return (system, String::new(), stats);
+        }
+    }
     let ov = crate::prompt::identity::load(&state.db, cwd, session);
     let role_source = crate::prompt::identity::role_source(&state.db, session);
     let role = ov

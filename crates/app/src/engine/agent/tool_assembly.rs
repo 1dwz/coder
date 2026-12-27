@@ -83,6 +83,12 @@ pub(crate) async fn build_tool_defs(
             .map(|r| crate::prompt::roles::ToolPolicy::for_role(&r))
             .unwrap_or_else(crate::prompt::roles::ToolPolicy::unrestricted);
         crate::tools::assembly::apply_role_policy(&mut defs, &policy);
+        // 一次性定位子会话（`locate_code` 的后端）：**只留最小工具集**（search_code /
+        // read_file / list_dir / finish_task）。不是「再裁一遍」——它不走主代理的工具面：
+        // 技能 / 命令 / MCP / 插件 / 目标 / 队友 这些定义对「找位置」没有用，只会撑大 schema。
+        if crate::engine::locate::is_locate_session(&state.db, sid) {
+            defs.retain(|d| crate::engine::locate::CHILD_TOOLS.contains(&d.name.as_str()));
+        }
     }
     (defs, skill_names, command_names)
 }
