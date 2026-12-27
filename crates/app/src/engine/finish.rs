@@ -467,9 +467,9 @@ fn status_raw(args: &Value) -> Option<String> {
     let pick = |o: &Map<String, Value>| {
         o.get("status")
             .filter(|v| !v.is_null())
-            .and_then(|v| match v {
-                Value::String(s) => Some(s.trim().to_string()),
-                other => Some(other.to_string()),
+            .map(|v| match v {
+                Value::String(s) => s.trim().to_string(),
+                other => other.to_string(),
             })
             .filter(|s| !s.trim().is_empty())
     };
@@ -1063,15 +1063,15 @@ where
         return Ok(Vec::new());
     };
     match as_array_lenient(raw, "blocks[].items") {
-        Ok(list) => Ok(list.iter().filter_map(|x| f(x)).collect()),
+        Ok(list) => Ok(list.iter().filter_map(f).collect()),
         Err(e) => {
             // 普通字符串当成单项（不是 JSON 文本，也不存在解析失败）。
             if let Value::String(s) = raw {
                 let t = s.trim();
                 if !t.is_empty() && !t.starts_with('[') && !t.starts_with('{') {
-                    return Ok(vec![Value::String(t.to_string())]
+                    return Ok([Value::String(t.to_string())]
                         .iter()
-                        .filter_map(|x| f(x))
+                        .filter_map(f)
                         .collect());
                 }
             }
