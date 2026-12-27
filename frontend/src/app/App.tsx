@@ -106,6 +106,17 @@ export function App() {
     setRenameErr(null)
   }, [])
 
+  // 模型弹窗底部「模型管理」：直接打开设置并切到「模型」分区（不走 URL 参数）。
+  useEffect(() => {
+    const onOpenSettings = (e: Event) => {
+      const detail = (e as CustomEvent<{ tab?: SettingsTab }>).detail
+      setTab(detail?.tab ?? 'general')
+      go({ view: 'settings', id: currentId })
+    }
+    window.addEventListener('coder:open-settings', onOpenSettings)
+    return () => window.removeEventListener('coder:open-settings', onOpenSettings)
+  }, [currentId, go])
+
   const rename = async (s: SessionRow) => {
     const next = window.prompt('会话标题', s.title)
     if (next === null || !next.trim() || next === s.title) return

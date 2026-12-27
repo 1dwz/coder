@@ -335,8 +335,6 @@ export function Composer({
             ＋
           </button>
 
-          {modelMenu.chip}
-
           <button type="button" className="composer__chip" title="把草稿改写成更可执行的指令" onClick={() => void polish()} disabled={busy || !draft.trim()}>
             {busy ? <Spinner /> : '✨'} 优化指令
           </button>
@@ -346,6 +344,8 @@ export function Composer({
           </button>
 
           <span className="composer__grow" />
+
+          {modelMenu.chip}
 
           {running ? (
             <>
@@ -397,6 +397,7 @@ export function Composer({
       ) : null}
 
       {modelMenu.menu}
+      {modelMenu.card}
     </div>
   )
 }

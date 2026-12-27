@@ -1,27 +1,27 @@
-/** 会话模型选择：chip 触发器 + 下拉弹窗（从 Composer 切出）。
+/** 会话模型选择：chip 触发器 + 下拉弹层 + 悬停详情卡（从 Composer 切出）。
  *
- * 为什么是 hook 而不是组件：chip 与菜单在 **DOM 里不在一处**——chip 在 `.composer__row`
- * 内，而菜单是 `.composer` 的直接子节点、在 `.composer__box` 之后（`position: absolute`
- * 相对 `.composer` 定位）。若把两者包进同一个组件，菜单随之落进 `.composer__box`，
- * `.composer__box:focus-within` 就会被菜单按钮点亮（焦点进菜单时整个输入框边框变 accent），
- * Tab 顺序与两个 `.composer__menu` 的层叠顺序也会跟着变。
+ * 为什么是 hook 而不是组件：chip 在 `.composer__row` 内，而弹层与详情卡是 `.composer` 的
+ * 直接子节点（`position: absolute` 相对 `.composer` 定位）。若把它们包进同一个组件，
+ * 弹层随之落进 `.composer__box`，`.composer__box:focus-within` 就会被弹层按钮点亮
+ * （焦点进弹层时整个输入框边框变 accent），Tab 顺序与两个 `.composer__menu` 的层叠顺序
+ * 也会跟着变。所以本模块只产出一对 JSX 片段，由 Composer 各自摆回原位。
  *
- * 所以本模块只产出一对 JSX 片段，由 Composer 各自摆回原位。
+ * 设计对齐参考图（2026-12-27）：
+ * - 弹层：分段标签「默认 / 自定义」→ 紧凑单行模型列表（当前项高亮）→ 底部「⚙ 模型管理」；
+ * - 悬停/聚焦某行弹出左侧详情卡：名称、提供商、思考强度圆点滑轨（最小 ↔ 最大）；
+ * - chip：`⚡ 模型名 思考强度 ▾`，位于输入区右侧（发送按钮旁）。
  *
- * 弹窗内容：头部（标题 + 提示 + 关闭）→ 搜索框（模型多时按名称/上游 id 过滤）→
- * 思考强度滑轨（圆点选等级，写会话级覆盖；「跟随默认」清除）→ 可滚列表（「跟随默认」+
- * 每个模型：名称、上游 id · 窗口、默认/视觉/思考等级/思考降级徽标、当前打勾）→ 底栏
- * 当前会话模型。Esc 或点外部关闭；打开时焦点落在搜索框。
- *
- * chip 显示：`⚡ 模型名 · 思考强度 ▾`（思考强度 = 会话覆盖 → 模型级 → 全局默认）。
+ * 标签映射依据 `ModelCfg.source`：`local_gateway`（自动同步）→ 默认；其余（手工添加）→ 自定义。
+ * 思考强度写**会话级覆盖**（`POST /api/sessions/:id/thinking`，只作用当前会话）；未覆盖时
+ * 依次取模型自己的 `thinking_level` / 全局默认（与后端 `thinking_plan_for` 同一条链）。
+ * 参考图顶部的「错峰折扣倒计时」条后端没有对应数据，不做假，故未实现。
  */
 import { useEffect, useRef, useState } from 'react'
 
 import { api } from '../../api/client'
 import { describeError } from '../../state/hooks'
-import type { SessionRow, Settings } from '../../api/types'
-import { Badge, Button } from '../../components/kit'
-import { fmtTokens } from '../../text/fmt'
+import type { ModelCfg, SessionRow, Settings } from '../../api/types'
+import { Button } from '../../components/kit'
 
 const LEVEL_LABELS: Record<string, string> = {
   off: '关闭',
@@ -37,16 +37,33 @@ function levelLabel(level: string): string {
   return LEVEL_LABELS[level] ?? level
 }
 
+function providerOf(baseUrl: string): string {
+  const u = baseUrl.trim()
+  if (!u) return '未填 Base URL'
+  try {
+    return `OpenAI Compatible · ${new URL(u).host}`
+  } catch {
+    return `OpenAI Compatible · ${u}`
+  }
+}
+
+type TabKey = 'default' | 'custom'
+const isAuto = (m: ModelCfg) => m.source === 'local_gateway'
+
 export function useModelMenu(session: SessionRow, onSessions: () => void) {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [loadErr, setLoadErr] = useState<string | null>(null)
   const [actErr, setActErr] = useState<string | null>(null)
   const [retryTick, setRetryTick] = useState(0)
   const [modelMenu, setModelMenu] = useState(false)
-  const [q, setQ] = useState('')
-  const searchRef = useRef<HTMLInputElement>(null)
+  const [tab, setTab] = useState<TabKey>('default')
+  const [hover, setHover] = useState<ModelCfg | null>(null)
+  const [cardPos, setCardPos] = useState<{ top: number; right: number } | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const chipRef = useRef<HTMLButtonElement>(null)
+  const cardRef = useRef<HTMLDivElement>(null)
+  const hideTimer = useRef<number | null>(null)
+  const tabTouched = useRef(false)
 
   // 挂载时先拉一次（chip 上要显示思考强度），每次打开再拉一次（设置页可能刚改过列表）。
   useEffect(() => {
@@ -65,13 +82,24 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
     }
   }, [modelMenu, retryTick])
 
+  // 打开时：焦点落在弹层上、按当前模型来源选初始标签、清掉上次的悬停卡。
   useEffect(() => {
     if (!modelMenu) return
-    const t = window.setTimeout(() => searchRef.current?.focus(), 0)
+    tabTouched.current = false
+    setHover(null)
+    const t = window.setTimeout(() => menuRef.current?.focus(), 0)
     return () => window.clearTimeout(t)
   }, [modelMenu])
 
-  // 模型多（本机 53 条）时当前选中项可能在列表深处：打开时把它滚进视口。
+  useEffect(() => {
+    if (!modelMenu || !settings || tabTouched.current) return
+    const cur = (settings.llm_models ?? []).find(
+      (m) => m.name === (session.model ?? settings.llm_active),
+    )
+    setTab(cur && cur.source && !isAuto(cur) ? 'custom' : 'default')
+  }, [modelMenu, settings, session.model])
+
+  // 模型多（本机 53 条）时当前选中项可能在列表深处：切标签/打开时把它滚进视口。
   useEffect(() => {
     if (!modelMenu || !settings) return
     const t = window.setTimeout(() => {
@@ -79,7 +107,7 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
       if (cur instanceof HTMLElement) cur.scrollIntoView({ block: 'nearest' })
     }, 0)
     return () => window.clearTimeout(t)
-  }, [modelMenu, settings])
+  }, [modelMenu, settings, tab])
 
   useEffect(() => {
     if (!modelMenu) return
@@ -89,7 +117,13 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
     const onDown = (e: MouseEvent) => {
       const t = e.target instanceof Node ? e.target : null
       if (!t) return
-      if (menuRef.current?.contains(t) || chipRef.current?.contains(t)) return
+      if (
+        menuRef.current?.contains(t) ||
+        chipRef.current?.contains(t) ||
+        cardRef.current?.contains(t)
+      ) {
+        return
+      }
       setModelMenu(false)
     }
     document.addEventListener('keydown', onKey)
@@ -100,11 +134,51 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
     }
   }, [modelMenu])
 
+  useEffect(
+    () => () => {
+      if (hideTimer.current) window.clearTimeout(hideTimer.current)
+    },
+    [],
+  )
+
+  const hideCardSoon = () => {
+    if (hideTimer.current) window.clearTimeout(hideTimer.current)
+    hideTimer.current = window.setTimeout(() => {
+      const overMenu = menuRef.current?.matches(':hover') ?? false
+      const overCard = cardRef.current?.matches(':hover') ?? false
+      if (!overMenu && !overCard) setHover(null)
+    }, 220)
+  }
+
+  const cancelHide = () => {
+    if (hideTimer.current) {
+      window.clearTimeout(hideTimer.current)
+      hideTimer.current = null
+    }
+  }
+
+  const showCard = (m: ModelCfg, row: HTMLElement) => {
+    cancelHide()
+    setHover(m)
+    const menu = menuRef.current
+    const composer = menu?.parentElement
+    if (menu && composer) {
+      const cr = composer.getBoundingClientRect()
+      const mr = menu.getBoundingClientRect()
+      const rr = row.getBoundingClientRect()
+      // 卡片在 `.composer` 坐标系里可以是负的 top（浮在输入区上方）；按**视口**夹住不越界。
+      const h = cardRef.current?.offsetHeight ?? 168
+      const absTop = Math.max(8, Math.min(rr.top - 6, window.innerHeight - h - 8))
+      setCardPos({ top: absTop - cr.top, right: cr.right - mr.left + 14 })
+    }
+  }
+
   const pick = async (name: string) => {
     setActErr(null)
     try {
       await api.setSessionModel(session.id, name)
       setModelMenu(false)
+      setHover(null)
       onSessions()
     } catch (e) {
       setActErr(describeError(e))
@@ -121,21 +195,23 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
     }
   }
 
+  const openSettings = () => {
+    setModelMenu(false)
+    window.dispatchEvent(new CustomEvent('coder:open-settings', { detail: { tab: 'models' } }))
+  }
+
   const all = settings?.llm_models ?? []
   const active = settings?.llm_active ?? ''
-  const degraded = settings?.thinking?.degraded ?? []
   const levels = settings?.thinking?.levels ?? []
   const curModelName = session.model ?? active
   const curModel = all.find((m) => m.name === curModelName)
   // 生效等级：会话覆盖 → 模型级 → 全局默认（与后端 `thinking_plan_for` 同一条链）。
   const effectiveLevel =
     (session.thinking_level ?? '') || curModel?.thinking_level || settings?.thinking_level || ''
-  const needle = q.trim().toLowerCase()
-  const shown = needle
-    ? all.filter((m) =>
-        [m.name, m.model, m.base_url].some((x) => (x ?? '').toLowerCase().includes(needle)),
-      )
-    : all
+  const hoverLevel = hover
+    ? (session.thinking_level ?? '') || hover.thinking_level || settings?.thinking_level || ''
+    : ''
+  const tabModels = all.filter((m) => (tab === 'default' ? isAuto(m) : !isAuto(m)))
 
   const chip = (
     <button
@@ -149,7 +225,6 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
       aria-expanded={modelMenu}
       onClick={() => {
         setActErr(null)
-        setQ('')
         setModelMenu((v) => !v)
       }}
     >
@@ -172,105 +247,50 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
       className="composer__menu modelmenu"
       role="dialog"
       aria-label="切换会话模型"
+      tabIndex={-1}
     >
-      <header className="modelmenu__head">
-        <div className="modelmenu__titles">
-          <b className="modelmenu__title">切换会话模型</b>
-          <span className="modelmenu__hint">只作用当前会话 · 全局默认在「设置 → 模型」</span>
-        </div>
-        <button
-          type="button"
-          className="iconbtn modelmenu__close"
-          title="关闭"
-          aria-label="关闭模型菜单"
-          onClick={() => setModelMenu(false)}
-        >
-          ✕
-        </button>
-      </header>
-
-      <div className="modelmenu__searchwrap">
-        <input
-          ref={searchRef}
-          type="text"
-          className="modelmenu__search"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          placeholder="搜索名称 / 上游 id"
-          aria-label="搜索模型"
-          spellCheck={false}
-        />
-        {settings ? (
-          <span className="modelmenu__count">
-            {shown.length}/{all.length}
-          </span>
-        ) : null}
+      <div className="modelmenu__tabs" role="tablist" aria-label="模型来源">
+        {(['default', 'custom'] as TabKey[]).map((k) => (
+          <button
+            key={k}
+            type="button"
+            role="tab"
+            aria-selected={tab === k}
+            className={`modelmenu__tab${tab === k ? ' modelmenu__tab--on' : ''}`}
+            onClick={() => {
+              tabTouched.current = true
+              setTab(k)
+              setHover(null)
+            }}
+          >
+            {k === 'default' ? '默认' : '自定义'}
+          </button>
+        ))}
       </div>
 
-      {levels.length > 0 ? (
-        <div className="modelmenu__think">
-          <div className="modelmenu__thinkhead">
-            <span className="modelmenu__thinklabel">思考强度</span>
-            <span className="modelmenu__thinkcur">
-              {effectiveLevel ? levelLabel(effectiveLevel) : '未指定'}
+      <div
+        className="modelmenu__list"
+        role="listbox"
+        aria-label="会话模型"
+        onMouseLeave={hideCardSoon}
+      >
+        {tab === 'default' ? (
+          <button
+            type="button"
+            role="option"
+            aria-selected={!session.model}
+            className={`modelmenu__row${!session.model ? ' modelmenu__row--cur' : ''}`}
+            onClick={() => void pick('')}
+          >
+            <span className="modelmenu__bolt" aria-hidden>
+              ⌂
             </span>
-            <span className="modelmenu__grow" />
-            {session.thinking_level ? (
-              <button
-                type="button"
-                className="modelmenu__reset"
-                title="清除本会话的覆盖，回退模型级 / 全局默认"
-                onClick={() => void pickThinking('')}
-              >
-                跟随默认
-              </button>
-            ) : null}
-          </div>
-          <div className="modelmenu__track" role="group" aria-label="思考强度">
-            {levels.map((l) => {
-              const on = effectiveLevel === l
-              return (
-                <button
-                  key={l}
-                  type="button"
-                  className={`modelmenu__dot${on ? ' modelmenu__dot--on' : ''}`}
-                  title={levelLabel(l)}
-                  aria-label={`思考强度 ${levelLabel(l)}`}
-                  aria-pressed={on}
-                  onClick={() => void pickThinking(l)}
-                />
-              )
-            })}
-          </div>
-          <div className="modelmenu__thinkends" aria-hidden>
-            <span>最小</span>
-            <span>最大</span>
-          </div>
-        </div>
-      ) : null}
-
-      <div className="modelmenu__list" role="listbox" aria-label="会话模型">
-        <button
-          type="button"
-          role="option"
-          aria-selected={!session.model}
-          className={`modelmenu__row${!session.model ? ' modelmenu__row--cur' : ''}`}
-          onClick={() => void pick('')}
-        >
-          <span className="modelmenu__main">
             <span className="modelmenu__name">跟随默认</span>
-            <span className="modelmenu__sub">
-              {active ? `全局默认：${active}` : '尚未设置全局默认模型'}
-            </span>
-          </span>
-          {!session.model ? (
-            <span className="modelmenu__check" aria-hidden>
-              ✓
-            </span>
-          ) : null}
-        </button>
+            <span className="modelmenu__tail">{active || '未设置'}</span>
+          </button>
+        ) : null}
 
-        {shown.map((m) => {
+        {tabModels.map((m) => {
           const cur = session.model === m.name
           return (
             <button
@@ -279,38 +299,31 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
               role="option"
               aria-selected={cur}
               className={`modelmenu__row${cur ? ' modelmenu__row--cur' : ''}`}
+              onMouseEnter={(e) => showCard(m, e.currentTarget)}
+              onFocus={(e) => showCard(m, e.currentTarget)}
+              onMouseLeave={hideCardSoon}
+              onBlur={hideCardSoon}
               onClick={() => void pick(m.name)}
             >
-              <span className="modelmenu__main">
-                <span className="modelmenu__name">{m.name}</span>
-                <span className="modelmenu__sub mono">
-                  {m.model || '（无上游 id）'}
-                  {m.context_window > 0 ? ` · ${fmtTokens(m.context_window)}` : ''}
-                </span>
+              <span className="modelmenu__bolt" aria-hidden>
+                ⚡
               </span>
-              <span className="modelmenu__tags">
-                {active === m.name ? <Badge tone="accent">默认</Badge> : null}
-                {m.vision ? <Badge>视觉</Badge> : null}
-                {m.thinking_level ? <Badge>思考 {levelLabel(m.thinking_level)}</Badge> : null}
-                {degraded.includes(m.model) || degraded.includes(m.name) ? (
-                  <Badge tone="warn">思考降级</Badge>
-                ) : null}
+              <span className="modelmenu__name">{m.name}</span>
+              <span className="modelmenu__tail">
+                {active === m.name ? '默认' : cur ? '✓' : ''}
               </span>
-              {cur ? (
-                <span className="modelmenu__check" aria-hidden>
-                  ✓
-                </span>
-              ) : null}
             </button>
           )
         })}
 
         {!settings && !loadErr ? <div className="modelmenu__msg">读取模型中…</div> : null}
         {settings && all.length === 0 ? (
-          <div className="modelmenu__msg">还没有配置模型。到「设置 → 模型」添加。</div>
+          <div className="modelmenu__msg">还没有配置模型。到「模型管理」添加。</div>
         ) : null}
-        {settings && all.length > 0 && shown.length === 0 ? (
-          <div className="modelmenu__msg">没有匹配「{q.trim()}」的模型</div>
+        {settings && all.length > 0 && tabModels.length === 0 ? (
+          <div className="modelmenu__msg">
+            {tab === 'default' ? '没有自动同步的模型' : '还没有自定义模型 · 在「模型管理」添加'}
+          </div>
         ) : null}
         {loadErr ? (
           <div className="modelmenu__msg modelmenu__msg--err">
@@ -326,16 +339,73 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
       </div>
 
       <footer className="modelmenu__foot">
-        {session.model ? (
-          <span>
-            当前会话：<b>{session.model}</b>
-          </span>
-        ) : (
-          <span>当前会话跟随全局默认</span>
-        )}
+        <button type="button" className="modelmenu__manage" onClick={openSettings}>
+          <span aria-hidden>⚙</span>
+          <span>模型管理</span>
+        </button>
       </footer>
     </div>
   ) : null
 
-  return { chip, menu }
+  const card =
+    modelMenu && hover && cardPos && levels.length > 0 ? (
+      <div
+        ref={cardRef}
+        className="modelcard"
+        role="tooltip"
+        style={{ top: cardPos.top, right: cardPos.right }}
+        onMouseEnter={cancelHide}
+        onMouseLeave={hideCardSoon}
+      >
+        <div className="modelcard__name">{hover.name}</div>
+        <div className="modelcard__provider">{providerOf(hover.base_url)}</div>
+        <div className="modelcard__sep" />
+        <div className="modelcard__label">
+          <span>思考强度</span>
+          <i
+            className="modelcard__info"
+            title="只作用当前会话；未覆盖时依次取模型自己的等级、全局默认"
+          >
+            i
+          </i>
+        </div>
+        <div className="modelcard__ends" aria-hidden>
+          <span>最小</span>
+          <span>最大</span>
+        </div>
+        <div className="modelcard__track" role="group" aria-label="思考强度">
+          {levels.map((l) => {
+            const on = hoverLevel === l
+            return (
+              <button
+                key={l}
+                type="button"
+                className={`modelcard__dot${on ? ' modelcard__dot--on' : ''}`}
+                title={levelLabel(l)}
+                aria-label={`思考强度 ${levelLabel(l)}`}
+                aria-pressed={on}
+                onClick={() => void pickThinking(l)}
+              />
+            )
+          })}
+        </div>
+        <div className="modelcard__foot">
+          <span className="modelcard__level">
+            {hoverLevel ? levelLabel(hoverLevel) : '未指定'}
+          </span>
+          {session.thinking_level ? (
+            <button
+              type="button"
+              className="modelcard__reset"
+              title="清除本会话的覆盖，回退模型级 / 全局默认"
+              onClick={() => void pickThinking('')}
+            >
+              跟随默认
+            </button>
+          ) : null}
+        </div>
+      </div>
+    ) : null
+
+  return { chip, menu, card }
 }
