@@ -413,11 +413,11 @@ export function Composer({
           <button
             type="button"
             className="composer__chip"
-            title="会话模型与思考等级：只作用当前会话"
+            title={`会话模型与思考等级：只作用当前会话。当前：${modelMenu.summary}`}
             onClick={() => modelMenu.open()}
           >
             <span aria-hidden="true">⚡</span>
-            <span className="composer__chiplabel">会话模型：{modelMenu.summary}</span>
+            <span className="composer__chiplabel">{modelMenu.summary}</span>
           </button>
           <button
             type="button"

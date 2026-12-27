@@ -21,7 +21,7 @@ const css = readFileSync(join(ROOT, 'src/styles/tokens.css'), 'utf8').replace(/\
 
 const THEMES = [
   'dark',
-  ...[...css.matchAll(/html\[data-theme='([a-z0-9-]+)'\]\s*\{/g)].map((m) => m[1]),
+  ...[...css.matchAll(/html\[data-theme='([a-z0-9-]+)'\](?:[^{\n]*)\{/g)].map((m) => m[1]),
 ]
 const TEXTS = ['--text', '--text-dim', '--text-faint', '--text-strong']
 const SURFACES = ['--bg', '--rail', '--surface', '--surface-2', '--surface-3', '--hover', '--bubble']
@@ -32,7 +32,7 @@ function themeBlock(name) {
     assert.ok(m, '找不到 :root 块')
     return m[1]
   }
-  const m = new RegExp(`html\\[data-theme='${name}'\\]\\s*\\{([\\s\\S]*?)\\n\\}`, 'm').exec(css)
+  const m = new RegExp(`html\\[data-theme='${name}'\\][^{\\n]*\\{([\\s\\S]*?)\\n\\}`, 'm').exec(css)
   assert.ok(m, `找不到主题块 ${name}`)
   return m[1]
 }
@@ -178,6 +178,53 @@ t('⑤ 代码块与卡片/页底分得开（代码底 + 边框都能辨）', () 
     if (borderR < 1.3) bad.push(`${name}: --code-border / --surface = ${borderR.toFixed(2)}（边框看不出来）`)
   }
   assert.deepEqual(bad, [], `代码块与卡片分不开：\n  ${bad.join('\n  ')}`)
+})
+
+t('⑥ 表面阶梯方向正确（卡片靠亮度差定义，不靠边框）', () => {
+  // 真实踩过的坑（2026-12-28 操作者截图）：新加的四套主题把浅色主题的卡片调得比页底暗、
+  // 深色主题的浮起层调得比卡片暗——整套界面糊成一片平面，「差点意思」。
+  // 设计语言：深色 = 页底最暗、逐层提亮；浅色 = 页底带灰、卡片白、浮起层压暗。
+  // 相邻层亮度差 ≥0.0015（近黑区 sRGB 差 3~5/255 即此量级，再小肉眼分不出）。
+  const bad = []
+  const MIN = 0.0015
+  for (const name of THEMES) {
+    const table = vars(themeBlock(name))
+    const L = (k) => {
+      const c = resolve(table.get(k), table)
+      assert.ok(c, `${name}: ${k} 解析不出颜色`)
+      return lum(c)
+    }
+    const bg = L('--bg')
+    const rail = L('--rail')
+    const surface = L('--surface')
+    const s2 = L('--surface-2')
+    const s3 = L('--surface-3')
+    const hover = L('--hover')
+    const dark = bg < 0.2
+    const gap = (a, b, label) => {
+      if (Math.abs(b - a) < MIN) bad.push(`${name}: ${label} 几乎同色（Δlum ${Math.abs(b - a).toFixed(4)} < ${MIN}）`)
+    }
+    gap(bg, rail, 'bg/rail')
+    gap(rail, surface, 'rail/surface')
+    gap(surface, s2, 'surface/surface-2')
+    gap(s2, s3, 'surface-2/surface-3')
+    gap(s3, hover, 'surface-3/hover')
+    if (dark) {
+      if (!(rail > bg && surface > rail && s2 > surface && s3 > s2 && hover > s3)) {
+        bad.push(`${name}: 深色必须逐层提亮 bg<rail<surface<surface-2<surface-3<hover`)
+      }
+      // 卡片是主阅读面，必须明显浮在侧栏之上（原始缺陷：vscode-dark/darcula 卡片与侧栏几乎同亮）。
+      if (surface - rail < 0.004) bad.push(`${name}: 深色卡片必须比侧栏亮 ≥0.004（实际 Δ${(surface - rail).toFixed(4)}）`)
+    } else {
+      // 浅色：页底带灰（不是白），卡片提亮到近白，浮起层逐层压暗。
+      if (bg > 0.95) bad.push(`${name}: 浅色页底太接近白（lum ${bg.toFixed(3)}），卡片浮不起来`)
+      if (surface < 0.97) bad.push(`${name}: 浅色卡片必须近白（lum ${surface.toFixed(3)} < 0.97），否则与页底糊成一片`)
+      if (!(surface > bg && surface > rail)) bad.push(`${name}: 浅色卡片必须比页底/侧栏亮`)
+      if (!(s2 < surface && s3 < s2 && hover < s3)) bad.push(`${name}: 浅色浮起层必须逐层压暗 surface>surface-2>surface-3>hover`)
+    }
+    if (Math.abs(L('--bubble') - bg) < 0.01) bad.push(`${name}: 气泡与页底亮度差 <0.01`)
+  }
+  assert.deepEqual(bad, [], `表面阶梯不成立（界面会糊成一片平面）：\n  ${bad.join('\n  ')}`)
 })
 
 let failed = 0

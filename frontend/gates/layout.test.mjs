@@ -262,6 +262,35 @@ t('⑮ 输入区右侧操作组整组换行并右对齐（停止按钮不再被�
   }
 })
 
+t('⑯ 输入区宽度不足时 chip 先收缩、操作组永不被挤走', () => {
+  // 真实缺陷（2026-12-28 操作者截图）：1568 宽下 chips+操作组总宽 798px > 可用 794px，
+  // 发送按钮被甩到第二行、模型 chip 截成「思考最…」。修法：chip 可收缩（flex-shrink+min-width:0），
+  // 操作组 flex:none + nowrap——宁可 chip 截字，也不把按钮挤走。
+  const chip = rule(DESKTOP, '.composer__chip')
+  assert.match(chip, /min-width:\s*0/, 'chip 必须 min-width:0 才能收缩截字（inline-flex 默认 min-auto 不缩）')
+  assert.match(chip, /flex:\s*0 1 auto/, 'chip 必须可收缩（flex-shrink 1），放得下时仍按内容宽')
+  const actions = rule(DESKTOP, '.composer__actions')
+  assert.match(actions, /flex:\s*none/, '操作组不得被压缩')
+  assert.match(actions, /flex-wrap:\s*nowrap/, '操作组内部绝不换行（停止按钮不能被拆去左下角）')
+})
+
+t('⑰ 右栏待办行与工具卡待办容器样式隔离（容器底/边框不得漏到行上）', () => {
+  // 真实缺陷（2026-12-28 操作者截图）：tools.css 的 `.todo`（工具卡容器）带背景/边框/grid，
+  // 右栏每行 li 也挂 `.todo`，`.list > .todo` 只覆盖部分属性 → 浅色主题下整列待办变灰块压字。
+  const row = rule(DESKTOP, '.list > .todo')
+  assert.match(row, /background:\s*transparent/, '右栏待办行默认必须透明底（容器底漏下来就是灰块）')
+  assert.match(row, /border:\s*0/, '右栏待办行不得带工具卡容器的边框')
+  assert.match(row, /display:\s*flex/, '右栏待办行是 flex 行，不是工具卡的 grid 容器')
+})
+
+t('⑱ 顶栏子项可收缩（窄屏不横向溢出）', () => {
+  // 真实缺陷（2026-12-28 实测 390px）：inline-grid/flex 子项 min-width:auto 拒绝收缩，
+  // 顶栏 min-content 500px 把整页撑出视口。修法：顶栏子项统一 min-width:0 + 可收缩。
+  const child = rule(DESKTOP, '.app__header > *')
+  assert.match(child, /min-width:\s*0/, '顶栏子项必须 min-width:0（auto 会让图标/徽标拒绝收缩）')
+  assert.match(child, /flex-shrink:\s*1/, '顶栏子项必须可收缩')
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {

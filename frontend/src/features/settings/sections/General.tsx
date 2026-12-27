@@ -6,6 +6,7 @@ import { copyText } from '../../../text/clipboard'
 import { describeError, usePoll } from '../../../state/hooks'
 import type { Settings, SettingsPatch } from '../../../api/types'
 import { Badge, Button, Field, Segmented, Spinner, Toggle } from '../../../components/kit'
+import { ThemePicker } from './ThemePicker'
 
 const GOAL_TURNS = [5, 10, 15, 20, 50, 100, -1] as const
 const ASK_MIN = 10
@@ -68,20 +69,7 @@ export function General({
       <section className="set__section">
         <div className="set__grid">
           <Field label="主题">
-            <Segmented
-              ariaLabel="主题"
-              value={theme}
-              onChange={onTheme}
-              options={[
-                { value: 'dark', label: '深色' },
-                { value: 'light', label: '浅色' },
-                { value: 'night', label: '夜间' },
-                { value: 'vscode-dark', label: 'VS Code 深' },
-                { value: 'vscode-light', label: 'VS Code 浅' },
-                { value: 'darcula', label: 'Darcula' },
-                { value: 'solarized-light', label: 'Solarized 浅' },
-              ]}
-            />
+            <ThemePicker value={theme} onChange={onTheme} />
           </Field>
           <Field label="工具行密度">
             <Segmented

@@ -76,7 +76,7 @@ t('② 每个 var(--x) 都在 tokens.css 里定义过', () => {
 t('③ 每套主题覆盖同一批语义令牌', () => {
   const themeNames = [
     'dark',
-    ...[...tokens.matchAll(/html\[data-theme='([a-z0-9-]+)'\]\s*\{/g)].map((m) => m[1]),
+    ...[...tokens.matchAll(/html\[data-theme='([a-z0-9-]+)'\](?:[^{\n]*)\{/g)].map((m) => m[1]),
   ]
   const unique = [...new Set(themeNames)]
   assert.ok(unique.length >= 5, `只发现 ${unique.length} 套主题（新增主题必须能被本节发现并校验）`)
@@ -84,7 +84,7 @@ t('③ 每套主题覆盖同一批语义令牌', () => {
     const re =
       name === 'dark'
         ? /:root\s*\{([\s\S]*?)\n\}/m
-        : new RegExp(`html\\[data-theme='${name}'\\]\\s*\\{([\\s\\S]*?)\\n\\}`, 'm')
+        : new RegExp(`html\\[data-theme='${name}'\\][^{\\n]*\\{([\\s\\S]*?)\\n\\}`, 'm')
     const m = re.exec(tokens)
     assert.ok(m, `找不到主题块 ${name}`)
     return m[1]

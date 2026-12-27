@@ -44,6 +44,17 @@
   min-width: 0;
 }
 
+/* 窄屏顶栏子项必须可收缩：inline-grid/flex 的 min-width:auto 会让图标与徽标
+   拒绝收缩，390px 实测整行 500px 横向溢出。标题 ellipsis、其余 flex-shrink。 */
+.app__header > * {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.app__header .app__title {
+  flex: 0 1 auto;
+}
+
 .app__brand {
   font-size: var(--fs-sm);
   color: var(--text-faint);

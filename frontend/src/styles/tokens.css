@@ -11,10 +11,10 @@
   /* 表面：底 → 侧栏 → 卡片 → 浮起 → 悬停 */
   --bg: #0e0f11;
   --rail: #121316;
-  --surface: #17181b;
-  --surface-2: #1d1f23;
-  --surface-3: #24262b;
-  --hover: #2a2d33;
+  --surface: #1a1b1f;
+  --surface-2: #202227;
+  --surface-3: #26282d;
+  --hover: #2c2f35;
 
   /* 线 */
   --line: #24262b;
@@ -33,7 +33,7 @@
   /* 文字四档 */
   --text: #e9eaec;
   --text-dim: #a2a6ad;
-  --text-faint: #8f949d;
+  --text-faint: #959aa3;
   --text-strong: #ffffff;
 
   /* 强调与状态 */
@@ -57,8 +57,6 @@
   --shadow-md: 0 8px 24px rgb(0 0 0 / 38%);
   --shadow-lg: 0 24px 64px rgb(0 0 0 / 55%);
   --scrim: color-mix(in srgb, #000000 58%, transparent);
-  --thumb-veil: color-mix(in srgb, #24262b 80%, transparent);
-  --on-veil: #ffffff;
   --thumb-veil: color-mix(in srgb, #000000 55%, transparent);
   --on-veil: #ffffff;
 
@@ -95,7 +93,7 @@
   --column-w: 880px;
 }
 
-html[data-theme='light'] {
+html[data-theme='light'], .themepick__opt[data-theme='light'] {
   --bg: #f6f7f9;
   --rail: #f0f2f5;
   --surface: #ffffff;
@@ -136,13 +134,13 @@ html[data-theme='light'] {
   --on-veil: #ffffff;
 }
 
-html[data-theme='night'] {
+html[data-theme='night'], .themepick__opt[data-theme='night'] {
   --bg: #101110;
   --rail: #141514;
-  --surface: #191b19;
-  --surface-2: #1f211f;
-  --surface-3: #262826;
-  --hover: #2c2f2c;
+  --surface: #1c1e1c;
+  --surface-2: #222422;
+  --surface-3: #282a28;
+  --hover: #2e312e;
   --line: #262826;
   --line-strong: #343734;
   --code-bg: #080908;
@@ -155,7 +153,7 @@ html[data-theme='night'] {
   --syn-op: #a3a69f;
   --text: #e6e7e3;
   --text-dim: #a3a69f;
-  --text-faint: #94988f;
+  --text-faint: #979b92;
   --text-strong: #f7f8f4;
   --accent: #86b0a8;
   --accent-ink: #0c1512;
@@ -177,18 +175,19 @@ html[data-theme='night'] {
   --on-veil: #ffffff;
 }
 
-/* VS Code Dark+（官方默认深色主题的调色板；surface/hover 收紧到 AA 所需对比度） */
-html[data-theme='vscode-dark'] {
+/* VS Code Dark+（官方编辑器色保留在代码块；聊天表面按本仓设计语言重排：
+   页底最暗 → 侧栏 → 卡片 → 浮起逐层提亮，卡片靠亮度差而不是边框定义） */
+html[data-theme='vscode-dark'], .themepick__opt[data-theme='vscode-dark'] {
   --bg: #1e1e1e;
   --rail: #252526;
-  --surface: #2d2d30;
+  --surface: #2b2b2e;
   --surface-2: #333337;
   --surface-3: #3c3c41;
-  --hover: #3a3a3f;
-  --line: #2f2f33;
-  --line-strong: #45454b;
+  --hover: #404046;
+  --line: #35353a;
+  --line-strong: #4a4a51;
   --code-bg: #161616;
-  --code-border: #45454b;
+  --code-border: #4a4a51;
   --syn-kw: #569cd6;
   --syn-str: #ce9178;
   --syn-com: #7a9e6a;
@@ -205,7 +204,7 @@ html[data-theme='vscode-dark'] {
   --warn: #cca700;
   --err: #f14c4c;
   --mag: #c586c0;
-  --bubble: #2a2d2e;
+  --bubble: #38383d;
   --bubble-ink: #ffffff;
   --diff-add-bg: color-mix(in srgb, var(--ok) 22%, var(--bg));
   --diff-add-ink: color-mix(in srgb, var(--ok) 45%, #ffffff);
@@ -219,15 +218,16 @@ html[data-theme='vscode-dark'] {
   --on-veil: #ffffff;
 }
 
-/* VS Code Light+（官方默认浅色主题的调色板；文字压深到 AA 线以上） */
-html[data-theme='vscode-light'] {
-  --bg: #ffffff;
-  --rail: #f3f3f3;
-  --surface: #f8f8f8;
-  --surface-2: #f0f0f0;
-  --surface-3: #e7e7e7;
+/* VS Code Light+（官方浅色调色板；表面阶梯与深色同向：页底灰 → 卡片白，
+   卡片靠「比页底亮」浮起，而不是比页底暗压下去） */
+html[data-theme='vscode-light'], .themepick__opt[data-theme='vscode-light'] {
+  --bg: #f3f3f3;
+  --rail: #e8e8e8;
+  --surface: #ffffff;
+  --surface-2: #f5f5f5;
+  --surface-3: #e9e9e9;
   --hover: #e0e0e0;
-  --line: #e5e5e5;
+  --line: #e0e0e0;
   --line-strong: #c8c8c8;
   --code-bg: #e8ecf1;
   --code-border: #b9c2cd;
@@ -247,7 +247,7 @@ html[data-theme='vscode-light'] {
   --warn: #8a6410;
   --err: #c0382f;
   --mag: #7a3e9e;
-  --bubble: #e8ecf2;
+  --bubble: #e3ebf5;
   --bubble-ink: #14181d;
   --diff-add-bg: color-mix(in srgb, var(--ok) 28%, #ffffff);
   --diff-add-ink: color-mix(in srgb, var(--ok) 62%, #000000);
@@ -261,24 +261,25 @@ html[data-theme='vscode-light'] {
   --on-veil: #ffffff;
 }
 
-/* JetBrains Darcula（IntelliJ 经典深色主题调色板） */
-html[data-theme='darcula'] {
+/* JetBrains Darcula（IntelliJ 经典深色；表面阶梯重排为页底最暗、卡片提亮，
+   语法色用 Darcula 官方高亮色，浅到在更暗的代码底上仍达 AA） */
+html[data-theme='darcula'], .themepick__opt[data-theme='darcula'] {
   --bg: #2b2b2b;
   --rail: #313335;
-  --surface: #3c3f41;
-  --surface-2: #424548;
-  --surface-3: #4a4d50;
-  --hover: #44484b;
-  --line: #3f4244;
-  --line-strong: #5a5d60;
-  --code-bg: #1f2020;
-  --code-border: #5a5d60;
-  --syn-kw: #d98b4a;
-  --syn-str: #8ec07c;
-  --syn-com: #9a9a9a;
-  --syn-var: #c9a0e0;
-  --syn-num: #7fb0d6;
-  --syn-op: #c5c9cd;
+  --surface: #383a3c;
+  --surface-2: #404345;
+  --surface-3: #484b4e;
+  --hover: #4c5053;
+  --line: #43464a;
+  --line-strong: #5a5e63;
+  --code-bg: #232525;
+  --code-border: #5a5e63;
+  --syn-kw: #cc7832;
+  --syn-str: #7c956d;
+  --syn-com: #8d8d8d;
+  --syn-var: #a081b1;
+  --syn-num: #6897bb;
+  --syn-op: #a9b7c6;
   --text: #d0d4d8;
   --text-dim: #bfc5cb;
   --text-faint: #bcc2c9;
@@ -289,7 +290,7 @@ html[data-theme='darcula'] {
   --warn: #c9a227;
   --err: #ff6b68;
   --mag: #b58cd6;
-  --bubble: #36393b;
+  --bubble: #45484a;
   --bubble-ink: #e6e7e8;
   --diff-add-bg: color-mix(in srgb, var(--ok) 22%, var(--bg));
   --diff-add-ink: color-mix(in srgb, var(--ok) 45%, #ffffff);
@@ -303,24 +304,25 @@ html[data-theme='darcula'] {
   --on-veil: #ffffff;
 }
 
-/* Solarized Light（Ethan Schoonover 调色板；阅读文字与语法色压深到 AA） */
-html[data-theme='solarized-light'] {
+/* Solarized Light（Ethan Schoonover 调色板；base3 页底 → 提亮卡片，
+   语法色用 Solarized  accent 的深档，在浅代码底上达 AA） */
+html[data-theme='solarized-light'], .themepick__opt[data-theme='solarized-light'] {
   --bg: #fdf6e3;
   --rail: #eee8d5;
-  --surface: #fffbee;
-  --surface-2: #f3ecd8;
-  --surface-3: #e8e1cc;
-  --hover: #e2dbc6;
-  --line: #e3dcc8;
+  --surface: #fffdf4;
+  --surface-2: #f6efdb;
+  --surface-3: #ece5cf;
+  --hover: #e7dfc8;
+  --line: #e6dfca;
   --line-strong: #c9c1a8;
-  --code-bg: #f1ead3;
+  --code-bg: #f4ecd7;
   --code-border: #b9b199;
-  --syn-kw: #5b6e00;
-  --syn-str: #17746b;
-  --syn-com: #5c6b6a;
-  --syn-var: #1f5fa0;
-  --syn-num: #a8391a;
-  --syn-op: #3b4f56;
+  --syn-kw: #606e00;
+  --syn-str: #1e746d;
+  --syn-com: #616a6a;
+  --syn-var: #1e6ca4;
+  --syn-num: #ba3072;
+  --syn-op: #566c73;
   --text: #3b4f56;
   --text-dim: #4b5f66;
   --text-faint: #4e6269;
@@ -331,7 +333,7 @@ html[data-theme='solarized-light'] {
   --warn: #9a6e00;
   --err: #c52a26;
   --mag: #6c5fb8;
-  --bubble: #e9e2cd;
+  --bubble: #eee8d5;
   --bubble-ink: #002b36;
   --diff-add-bg: color-mix(in srgb, var(--ok) 28%, #ffffff);
   --diff-add-ink: color-mix(in srgb, var(--ok) 62%, #000000);

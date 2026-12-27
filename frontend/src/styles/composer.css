@@ -61,12 +61,19 @@
   gap: 6px;
   margin-left: auto;
   flex: none;
+  /* 操作组自身绝不内部换行：宽度再窄也是整组落到下一行（仍贴右），
+     而不是把停止按钮拆去左下角。 */
+  flex-wrap: nowrap;
 }
 
 .composer__chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  /* 宽度不够时 chip 先收缩截字（min-width:0），操作组 flex:none 永远不被挤走；
+     放得下时按内容宽（flex-shrink 只在溢出时生效）。220px 是单枚上限。 */
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 220px;
   padding: 5px 12px;
   border-radius: 999px;

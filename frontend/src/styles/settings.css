@@ -85,6 +85,106 @@
   gap: 14px;
 }
 
+/* ---- 主题选择器：每个选项渲染该主题自己的令牌（data-theme 作用域），选前可见 ---- */
+.themepick {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 8px;
+}
+
+.themepick__opt {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  text-align: left;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.themepick__opt:hover {
+  border-color: var(--line-strong);
+}
+
+.themepick__opt--on {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* 色板：一个迷你窗口——页底上叠侧栏条与卡片，卡片里强调色 + 正文 + 代码底。
+   全部用该选项 data-theme 作用域内的变量，换主题自动跟着变。 */
+.themepick__swatch {
+  position: relative;
+  display: block;
+  height: 52px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.themepick__swatch i {
+  position: absolute;
+  display: block;
+}
+
+.themepick__rail {
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 24%;
+  background: var(--rail);
+}
+
+.themepick__surface {
+  left: 32%;
+  right: 7%;
+  top: 14%;
+  bottom: 14%;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.themepick__accent {
+  left: 38%;
+  top: 26%;
+  width: 26%;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+
+.themepick__text {
+  left: 38%;
+  top: 45%;
+  width: 44%;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--text-dim);
+}
+
+.themepick__code {
+  left: 38%;
+  top: 60%;
+  width: 34%;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+}
+
+.themepick__label {
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+}
+
+.themepick__opt--on .themepick__label {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .set__row {
   display: flex;
   align-items: center;
