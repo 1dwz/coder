@@ -91,11 +91,22 @@ pub async fn run_background(
         task.done.send_replace(true); // 启动失败也要放掉看门狗
         return ExecuteResponse::err(e);
     }
-    ExecuteResponse::ok(format!(
-        "后台任务已启动。\n任务 ID: {}\n命令: {}\n超时: {}s\n\n\
-         用 wait_task(task_id=\"{}\") 自动等待完成，或 get_task_output / kill_task 管理。",
-        task.id, task.command, a.timeout, task.id
-    ))
+    ExecuteResponse::ok(started_notice(&task.id, &task.command, a.timeout))
+}
+
+/// `run_background` 成功回执的正文。
+///
+/// 它与工具描述是同一口径：**启动后接着做别的工作，不要立刻 `wait_task` 空等**。
+/// 旧回执写的是「用 wait_task 自动等待完成」——那是模型「一启动就干等」的
+/// 最直接引导（每次调用都能看到，比描述更靠前），不要再写回去。
+/// 护栏：`tools::tasks::tests::启动回执不得引导立刻wait_task`。
+pub(super) fn started_notice(task_id: &str, command: &str, timeout: u64) -> String {
+    format!(
+        "后台任务已启动。\n任务 ID: {task_id}\n命令: {command}\n超时: {timeout}s\n\n\
+         接着做别的能做的工作，不要立刻 wait_task 空等——没人在等时，任务结束会自动把结果送进会话。\n\
+         只有后续步骤确实依赖它的输出，才 wait_task(task_id=\"{task_id}\")；\
+         平时可用 get_task_output 看进度、kill_task 提前终止。",
+    )
 }
 
 /// 等待期间的取消提示：明确告知「任务未结束、等待已中止、可用 get_task_output 查看进度」。
@@ -255,7 +266,9 @@ pub async fn wait_task(
                 text += &format!(
                     "\n\n等待超时（{max_wait}s），任务仍在运行。\n\
                      这段等待内：输出 {}（累计 {} 字节），已运行 {}。\n\
-                     输出在增长说明它在干活——可再次 wait_task 继续等，或用 get_task_output 看进度；\
+                     这是进展读数，不是失败：可以先去推进别的工作（没人在等时，任务结束会自动把结果送进会话），\
+                     后续步骤确实依赖它时再 wait_task。\n\
+                     输出在增长说明它在干活，也可以用 get_task_output 看进度；\
                      输出长时间不增长则可能挂死，可考虑 kill_task 后换个做法。",
                     if grew > 0 {
                         format!("增长 {grew} 字节")

@@ -2052,7 +2052,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `search_code` | 按内容搜索工作目录（**字面子串**，非正则）：`文件:行号: 内容`；`patterns` 可给多个子串取**或**（取代 `a|b` 正则写法；`case_sensitive=true` 时按原串去重，不合并 `Error`/`error`），`context` 可附带命中行前后各 N 行（0-20；**负数报错**，不静默当 0——那会把「要上下文」反转成「不要」）；自动跳过 .git / target / node_modules 等噪声目录与二进制文件；结果默认 100 条、最多扫描 4000 个文件 |
 | `ahk_diagnostics` | **AutoHotkey v2 静态诊断**（内置语言服务，不需要真的执行脚本）：返回 `行:列 严重级 消息`——语法错误、未赋值变量、参数个数不符、缺失的 `#Include`。`path` **必填**（`.ahk` / `.ah2` / `.ahk2` 文件或目录；目录扫两层、缺省诊断 20 个、最多 50 个）；`min_severity` 缺省 2（只报错误与警告，hint 默认隐藏并报出隐藏条数）。**写完 `.ahk` 之后宿主已经自动跑过一次**并把结果接在写入结果后面，故通常无需手动调用。需要 Node ≥ 18（`CODER_NODE` 见 §8）；「超时未判定」与「无诊断」是两种结论，不会混作一谈。设计取舍见 `DESIGN-ahk-lsp.md` |
 | `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止（Windows Job Object / Unix 进程组；取消/超时/drop 都回收整棵树，超时清理失败会在回执里注明）、stdin 支持、输出头尾截断 + 全量落盘、**剥除 ANSI 颜色转义**（命令输出里的控制序列不会进结果、不会落库）、可选 **`description`**（一句话说明，显示在命令卡折叠态替代命令原文；完整命令点开仍逐字可见）。`run_background` 同样支持 `description` |
-| `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id |
+| `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id。**启动后不要求模型空等**：没人在等时任务进入终态会自动把结果回注所属会话（`kind='background_task'`）；只有后续步骤确实依赖它的输出时才 `wait_task`，等待超时返回的是进展读数而不是失败 |
 | `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止。`wait_task` 自己处理取消并先注销 waiter 再 settle（终态交付不因竞态丢失）；`get_task_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
 | `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
 | `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status}]` 整份替换上一份；`status` 取 `pending` / `in_progress` / `completed` / `cancelled`，同刻只允许一个 `in_progress`）。多步任务先建清单再动手，每完成一项就更新；一步就能办完的事不建 |

@@ -745,8 +745,9 @@ impl TaskManager {
             // **先放锁**：`summary()` 会再拿同一把 `tasks` 锁，而 `std::Mutex` 不可重入。
             drop(map);
             anyhow::bail!(
-                "已有 {active} 个后台任务在运行，达到上限 {}。先用 wait_task 等其中一些跑完，\
-                 或用 kill_task 终止不需要的，再启动新的任务。当前内存中的任务: {}",
+                "已有 {active} 个后台任务在运行，达到上限 {}。先用 kill_task 终止不需要的，\
+                 或等其中一些跑完（它们结束时会自动把结果送进会话并腾出名额），再启动新的任务。\
+                 当前内存中的任务: {}",
                 Self::MAX_ACTIVE_TASKS,
                 self.summary()
             );

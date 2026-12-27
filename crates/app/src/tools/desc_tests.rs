@@ -95,6 +95,52 @@ fn 后台任务描述必须提醒重启后task_id失效() {
     assert_eq!(checked, 3, "应检查到 3 个后台任务工具，实际 {checked} 个");
 }
 
+/// 后台任务两个工具的描述必须给同一口径：**启动后接着做别的，不空等**。
+///
+/// 守的失败模式（操作者观测）：`run_background` 之后模型总是立刻 `wait_task` 干等。
+/// 旧描述写的是「启动后用 wait_task(task_id) 等它」—— 那就是直接引导；而
+/// 没人在等时任务结束**会自动回注**会话，干等没有意义。
+///
+/// 反向对照：把 run_background 的描述改回「启动后用 wait_task(task_id) 等它」
+/// → 本用例第一条断言即红。
+#[test]
+fn 后台任务描述不得引导启动后立刻wait_task() {
+    let defs = tools::shell_defs();
+    let rb = defs
+        .iter()
+        .find(|t| t.name == "run_background")
+        .expect("run_background 描述必须存在");
+    let wt = defs
+        .iter()
+        .find(|t| t.name == "wait_task")
+        .expect("wait_task 描述必须存在");
+    assert!(
+        !rb.description.contains("启动后用 wait_task"),
+        "run_background 描述不得把 wait_task 写成启动后的默认动作：{}",
+        rb.description
+    );
+    assert!(
+        rb.description.contains("不要立刻 wait_task") && rb.description.contains("依赖"),
+        "run_background 描述必须给出：启动后继续做别的，只有依赖其输出才 wait_task：{}",
+        rb.description
+    );
+    assert!(
+        rb.description.contains("自动"),
+        "run_background 描述必须说明任务结束会自动把结果送进会话（不等的理由）：{}",
+        rb.description
+    );
+    assert!(
+        wt.description.contains("只在后续步骤确实依赖"),
+        "wait_task 描述必须写明它只在真依赖时才调：{}",
+        wt.description
+    );
+    assert!(
+        wt.description.contains("不是失败"),
+        "wait_task 描述必须写明超时返回的是进展读数而非失败：{}",
+        wt.description
+    );
+}
+
 /// 已删除的契约字段不得出现在**发给模型的文字**里——描述、`items` 说明、续写/追问提示。
 ///
 /// 2026-11 删 `summary` 与 `report` 包装时，工具描述已清干净，但收尾追问仍写着
