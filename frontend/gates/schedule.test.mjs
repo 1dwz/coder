@@ -8,6 +8,9 @@
  * Node 26 直接能 import `.ts`（类型剥离），所以这里跑的是**真实实现**，不是复制粘贴。
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import {
   ALL_DAYS,
@@ -118,6 +121,23 @@ t('⑩ 保存前自检：拦住空标题 / 空目录 / 空指令 / 太密的间�
   const adv = { ...base, kind: 'cron', times: [], days: [], advanced: true }
   assert.match(validateForm({ ...adv, rawSpec: '  ' }) ?? '', /cron 表达式/)
   assert.equal(validateForm({ ...adv, rawSpec: '0 9 * * 1-5' }), null)
+})
+
+t('⑪ 设置弹窗「完成」会提交未保存的定时编辑（不再直关丢修改）', () => {
+  const root = fileURLToPath(new URL('..', import.meta.url))
+  const app = readFileSync(join(root, 'src/app/App.tsx'), 'utf8')
+  const form = readFileSync(join(root, 'src/features/settings/sections/ScheduleForm.tsx'), 'utf8')
+  const schedules = readFileSync(join(root, 'src/features/settings/sections/Schedules.tsx'), 'utf8')
+  assert.match(app, /settingsCommitRef/, 'App 设置弹窗必须持有提交钩子')
+  assert.match(app, /const finishSettings = async \(\) =>/, '完成/关闭必须走 finishSettings')
+  assert.match(app, /onClick=\{\(\) => void finishSettings\(\)\}/, '底部「完成」必须调用 finishSettings')
+  assert.match(form, /onRegisterCommit\(async \(\) => \{/, 'ScheduleForm 必须向弹窗注册提交入口')
+  assert.match(
+    form,
+    /JSON\.stringify\(form\) !== JSON\.stringify\(initial\.current\)/,
+    '没改过时不发无意义 PATCH',
+  )
+  assert.match(schedules, /onRegisterCommit=\{registerCommit\}/, '定时分区必须把注册入口传给编辑表单')
 })
 
 let failed = 0

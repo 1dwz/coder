@@ -168,6 +168,11 @@ t('⑩ edit_file 批量 edits（oldText/newText）与 files[] 也计入 diff 读
   })
   assert.ok(batch, '批量 edits 应算出 diff')
   assert.ok(batch.add >= 1 && batch.del >= 1, `批量 edits 不得是 +0 −0: ${JSON.stringify(batch)}`)
+  assert.ok(
+    batch.rows.some((r) => r.k === 'del' && r.text === 'b'),
+    `oldText 的旧行必须进 diff（只读 old_string 会算出一条空 del）: ${JSON.stringify(batch.rows)}`,
+  )
+  assert.ok(batch.rows.some((r) => r.k === 'add' && r.text === 'B'))
 
   const files = diffOf('edit_file', {
     files: [
@@ -177,11 +182,16 @@ t('⑩ edit_file 批量 edits（oldText/newText）与 files[] 也计入 diff 读
   })
   assert.ok(files)
   assert.ok(files.add >= 2 && files.del >= 1, `files[] 批量编辑要汇总: ${JSON.stringify(files)}`)
+  assert.ok(files.rows.some((r) => r.k === 'del' && r.text === 'x'), 'files[].edits 的 oldText 要进 diff')
+  assert.ok(files.rows.some((r) => r.k === 'add' && r.text === 'y'))
 
   const legacy = diffOf('edit_file', { path: 'x.ts', old_string: 'one', new_string: 'two' })
   assert.ok(legacy && legacy.add >= 1 && legacy.del >= 1)
+  assert.ok(legacy.rows.some((r) => r.k === 'del' && r.text === 'one'))
   const alias = diffOf('edit_file', { path: 'x.ts', search: 'foo', replace: 'bar' })
   assert.ok(alias && alias.add >= 1 && alias.del >= 1)
+  assert.ok(alias.rows.some((r) => r.k === 'del' && r.text === 'foo'))
+  assert.ok(alias.rows.some((r) => r.k === 'add' && r.text === 'bar'))
   assert.equal(diffOf('edit_file', { path: 'x.ts' }), null, '没有可 diff 的编辑时返回 null，不画 +0 −0')
 })
 
