@@ -206,7 +206,6 @@ export type AgentRow = {
   groups?: string[]
   groups_declared?: boolean
   allowed_mcp_servers?: string[] | null
-  file_restrictions?: { group: string; regex: string; description?: string }[]
   selectable?: boolean
   entry?: boolean
   dispatchable?: boolean

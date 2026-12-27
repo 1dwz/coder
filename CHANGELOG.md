@@ -1,5 +1,17 @@
 # 变更记录
 
+- **移除：角色系统的 YAML 导入导出与外部角色删除（2026-12-28）**。
+
+  Zoo-Code `customModes` YAML 载体被判定为无用功能，整份删除：后端解析器
+  `prompt/roles/import.rs` 与生命周期模块 `prompt/roles/manage.rs`、三个端点
+  `POST /api/agents/import` / `GET /api/agents/:id/export` / `DELETE /api/agents/:id`、
+  设置 → 角色的「导入 YAML / 导出 / 删除」入口及对应 API 包装全部移除；
+  `Agents/` 下的 `.yaml` / `.yml` 不再被装载（护栏 `roles::tests::yaml文件不再被装载为角色`）。
+  只为 YAML 服务的 `modes` 能力组、`fileRegex` 路径级编辑限制与 `browser` 废弃组剔除一并删除。
+  **保留不动**：角色选用 / 设为默认 / 正文预览、`groups` 能力组裁剪、`allowed_mcp_servers`
+  白名单、会话锁定。角色的增删改现在直接编辑 `<数据目录>/Agents/` 下的 `.md` 文件，
+  下一次读取即生效。文档见 `docs/CONFIGURATION.md` §2.9。
+
 - **修复：设置 → 定时 → 编辑后点「完成」改了指令仍不生效（2026-12-28）**。
 
   上一版把「保存未提交编辑」注册给设置弹窗的提交钩子只在挂载时注册一次（effect 依赖表里没有 `form`），

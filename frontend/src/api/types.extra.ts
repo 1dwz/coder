@@ -83,17 +83,12 @@ export type AgentBody = {
   groups: string[]
   groups_declared: boolean
   allowed_mcp_servers: string[] | null
-  file_restrictions: { group: string; regex: string; description: string }[]
   builtin: boolean
   entry: boolean
   selectable: boolean
   source: string | null
   body: string
 }
-
-export type AgentImportResult = { imported: string[]; overwritten: string[] }
-
-export type AgentExport = { id: string; filename: string; yaml: string }
 
 export type LocalDiscoveryResult = {
   ok: boolean

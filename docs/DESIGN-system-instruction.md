@@ -310,11 +310,10 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 队友这些宿主内在工具永不裁剪。
 角色是身份**唯一**的可配置载体，按会话生效与锁定。
 
-**Zoo-Code 模式兼容**：`<数据目录>/Agents/*.yaml` / `*.yml` 的 `customModes` 导出格式是一等
-来源（`roles/import.rs`）：`roleDefinition` → 身份正文，`whenToUse` → 「何时使用」，
-`customInstructions` → 「工作准则」，`groups` → 能力组。`ask` 是独立内置入口模式；
-当前没有解析层别名（旧 `prompt-engineer` 已删除），清单里只出现真实角色 id。受限组 `- - edit` + `fileRegex` 落成 `ToolPolicy` 的路径级
-限制，执行期按 cwd 相对路径匹配；它不是只读展示字段。
+**YAML 载体已删除**（2026-12 操作者要求）：`<数据目录>/Agents/` 只装载 `.md`；
+Zoo-Code `customModes` 解析（原 `roles/import.rs`）、导入/导出/删除端点与
+`fileRegex` 路径级限制一并移除。`ask` 是独立内置入口模式；
+当前没有解析层别名（旧 `prompt-engineer` 已删除），清单里只出现真实角色 id。
 
 ### 7.3 不重建旧 `mode` / 多角色轴
 
@@ -325,8 +324,8 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 2026-11-29 恢复的独立功能**（那次删除误伤了它）：一个 `.md` 换 `role`，可切换、按会话锁定。
 界面上的「角色」仍只指这份身份，不等于旧团队配置。
 
-实现落点：`identity.rs`（按优先级读取身份正文与来源）、`roles.rs`（装载 `Agents/*.md` /
-`*.yaml`、内置模式池与 `ToolPolicy`）、`session_roles.rs`（会话绑定与锁定）、
+实现落点：`identity.rs`（按优先级读取身份正文与来源）、`roles.rs`（装载 `Agents/*.md`、
+内置模式池与 `ToolPolicy`）、`session_roles.rs`（会话绑定与锁定）、
 `engine/agent/system_assembly.rs`（变量取值与追加段）、`tools::assembly::apply_role_policy`
 （装配期裁剪）、`engine/agent/tool_round.rs`（执行期再拒一次）、`prompt::builtin::DEFAULT_ROLE`
 （内置 Default 正文）。

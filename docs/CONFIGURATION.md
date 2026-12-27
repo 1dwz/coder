@@ -961,9 +961,10 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 追加文件**只作用于主 agent**；项目级要求仍可写进
 `AGENTS.md` 或 `.coder/rules/`（由 `rules` 变量注入）。
 
-**角色 / 模式**（2026-12 升级为 Zoo-Code 模式语义）：一个角色 = `<数据目录>/Agents/` 下的
-一份 `.md`（文件名即 id），或一份 `.yaml` / `.yml`（Zoo-Code `customModes` 导出格式，一个文件
-可含多个模式，`slug` 即 id）。正文整份替换 `role`。放进去下一次装配即生效，没有热重载也不需要重启。
+**角色 / 模式**：一个角色 = `<数据目录>/Agents/` 下的一份 `.md`（文件名即 id）。
+正文整份替换 `role`。放进去下一次装配即生效，没有热重载也不需要重启。
+Zoo-Code `customModes` YAML 载体与导入/导出/删除端点已整份删除（2026-12 操作者要求）：
+`.yaml` / `.yml` 不再被装载；角色的增删改直接编辑该目录下的 `.md` 文件。
 
 **内置模式池**（随二进制发布，不可编辑）：
 
@@ -984,36 +985,23 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      用户可在 `<数据目录>/Agents/` 下按需添加（旧 id `ahk` / `python` / `code` / `full-auto` /
      `system-prompt-for-engineers` 不再是保留名额，同名 `.md` 可直接被装载）。
      内置池只保留通用工程角色，与主流 agent 产品的精简内置池（2~4 个通用角色）对齐。
-   - **Zoo-Code 模式文件直接可读**：把导出的 `customModes` YAML 放进 `Agents/` 即可；
-     `roleDefinition` → 身份正文，`whenToUse` → 「何时使用」，`description` → 清单短说明，
-     `customInstructions` → 「工作准则」，`groups` → 能力组，`allowedMcpServers` → MCP server 白名单。
-     未知键忽略；未知能力组、坏文件逐份跳过/拒绝并告警。
-   - **`fileRegex` 不是展示字段**：Zoo-Code 的受限组（`- - edit` + `fileRegex` / `description`）
-     会保留为 `edit` 的路径级限制。装配期仍下发 `write_file` / `edit_file`，执行期按会话 cwd
-     相对路径逐条匹配；不匹配就拒绝并给出正则与说明。`read` / `command` / `mcp` 不参与路径限制。
-     匹配前按词法消解 `.` / `..` 并按分量校验工作区前缀——`docs/../secret.md` 与 `D:/repo2/x` 不会被
-     误当成工作区内路径（越出工作区 / 无法归一的路径按不匹配拒绝）。
-     导入时会先编译正则，非法正则整批拒绝；手写文件里的坏正则按“不匹配”处理并告警。
-     **边界**：`fileRegex` 只约束 `write_file` / `edit_file`。同一个模式如果还给了 `command`，
-     模型仍可经 shell 写任意文件；需要硬隔离时不要同时给 `command`，或用独立工作区 / 系统权限
-     做真正的边界。
    - **能力组只裁工作区能力与提问**：`read`（读文件 / 技能 / 命令定义）、`edit`（写 / 改文件）、
-     `command`（执行命令与后台任务）、`mcp`（MCP / 插件 / `mcp_reconnect`），外加 Zoo-Code 的
-     `modes`（本仓队友工具永远下发，保留该值只为无损往返）与本仓的 `ask`（允许
+     `command`（执行命令与后台任务）、`mcp`（MCP / 插件 / `mcp_reconnect`），外加本仓的 `ask`（允许
      `ask_user_question`）。`finish_task` / `todo_write` / 目标 / 队友这些宿主内在工具
      **永不裁剪**——只读角色仍要能结单。`architect` / `debug` / `reviewer` /
      `researcher` 的正文写了「绝对自包含、禁止提问」，所以没有 `ask` 组；
      `coder`、`ask` 与 `orchestrator` 保留提问。判据在 `roles::ToolPolicy`，**装配期与执行期共用**：
      不下发 + 幻觉调用也拒绝。
    - **`groups` 的空集必须区分两种含义**：键完全不写 = 旧 `.md` 角色兼容（不限制）；
-     显式 `groups:` / `groups: []` = **没有工作区工具**（Zoo-Code 编排者的真实语义）。
-     只靠「数组为空」判断会把后者误读成「不限制」，等于给一个本该只派活的模式放开全部工具。
-     `browser` 是 Zoo-Code 已废弃组，解析层静默剔除；其它未知组直接拒绝，不静默放行。
-   - **`allowedMcpServers` 按 server 精确过滤**：缺键 = 全部允许；`[]` = 一个都不允许；
+     显式 `groups:` / `groups: []` = **没有工作区工具**（只派活的编排型角色的真实语义）。
+     只靠「数组为空」判断会把后者误读成「不限制」，等于给一个本该只派活的角色放开全部工具。
+     未知能力组告警后忽略，不静默放行。
+   - **`allowed_mcp_servers` 按 server 精确过滤**（camelCase 别名 `allowedMcpServers` 也认）：
+     缺键 = 全部允许；`[]` = 一个都不允许；
      `[github, fs]` = 只放行列出的 server。它同时作用于工具下发、能力清单里的 MCP 段、
      执行期调用与 `mcp_reconnect` 的目标；插件工具不受它影响。
-   - **`ask` 是本仓扩展，不是 Zoo-Code 的组**：导入的 `customModes` 默认没有它；要让导入模式
-     可以提问，就在 `groups` 里显式加 `ask`。旧用户角色没有 `groups` 时仍然不限制（含提问）。
+   - **`ask` 是本仓扩展组**：要让角色可以提问，就在 `groups` 里显式加 `ask`。
+     旧用户角色没有 `groups` 时仍然不限制（含提问）。
    - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点；
      已删除的旧内置 id 不再是保留名额，用户可用同名文件在 `Agents/` 下自行添加。
    - **没有解析层别名**：`prompt-engineer` 随领域角色一并删除；已删除角色需由用户
@@ -1023,22 +1011,16 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      （`roles::dispatchable`，判据是 frontmatter 的 `dispatchable`，只有显式 `false` 生效）；
      `roles::find` 回答「这个 id 存不存在」。三条**互不蕴含**：`orchestrator` 与 `ask`
      能选不能派，reviewer / researcher 能派不能选。
-   - 用户放的 `.md` / `.yaml` 都是入口角色（他写了它就是想能选到）。
+   - 用户放的 `.md` 都是入口角色（他写了它就是想能选到）。
 
    - `GET /api/agents?session_id=` 给清单（每行带 `entry` / `selectable`）、全局默认与
      本会话的 `session_selected` / `locked`；**带不存在的 `session_id` 回 404，读库失败回 500**
      （不得 200 默认角色）；
      `POST /api/agents/select` 带 `session_id` 改这一条会话，不带则改新会话的默认值；
-     `GET /api/agents/:id/body` 取正文（含内置角色）；`POST /api/agents/import`
-     吃 Zoo-Code `customModes` YAML；`GET /api/agents/:id/export` 给可迁移的单模式 YAML；
-     `DELETE /api/agents/:id` 只删**外部**角色（内置 403）。
-   - **导入/导出/删除的边界**：导入把每个模式写成独立的 `Agents/<slug>.yaml`，目标已存在时
-     必须显式 `overwrite=true`（否则整批 409，不写半个文件）；slug 不能撞内置 id；
-     同名角色已来自 `.md` 或另一份文件时拒绝导入，宁可让用户
-     先删除旧角色，也不做“写了但清单里看不见”的静默覆盖。导出会把
-     `roleDefinition` / `whenToUse` / `customInstructions` 拆回三段，并保留 `description` /
-     `allowedMcpServers` / 空 `groups`，导回去不会多出两层标题、也不会把「无工具」变成「不限制」。
-     多模式手写 YAML 可被只读发现，但界面删除只收单模式文件，避免改写用户原文。
+     `GET /api/agents/:id/body` 取正文（含内置角色）。
+     导入 / 导出 / 删除三端点（`POST /api/agents/import`、`GET /api/agents/:id/export`、
+     `DELETE /api/agents/:id`）已随 YAML 载体一并删除：角色的增删改直接编辑
+     `<数据目录>/Agents/` 下的 `.md` 文件，下一次读取即生效。
    - **前端入口（两处，判据共用 `frontend/src/features/chat/role-menu.ts` 一份）**：
      ① **输入区「◈ 角色：<名称>」chip**（`frontend/src/features/chat/RoleMenu.tsx`，与「会话模型」chip 同形态）
      打开向上展开的弹层：只列**入口角色**（`entry`/`selectable` 为 false 的专业角色不出现），当前项高亮标「当前」，
@@ -1046,10 +1028,9 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      只改这一条会话）。已锁定的会话里所有行不可点、头部写明「本会话已开始，角色已锁定」，chip 读数带「· 已锁定」；
      底栏「⚙ 角色管理」跳设置 → 角色。清单只在弹层打开时拉（`GET /api/agents?session_id=`），不做常驻轮询。
      ② **设置 → 角色**（`frontend/src/features/settings/sections/Agents.tsx`）：角色行提供
-     「看正文」（`GET /api/agents/:id/body`）、「导出」（`GET /api/agents/:id/export`，下载 YAML；
-     不能下载时展开 YAML）、外部角色「删除」（二次确认，`DELETE /api/agents/:id`）、「选用」（带会话）/ 已锁提示、
+     「看正文」（`GET /api/agents/:id/body`）、「选用」（带会话）/ 已锁提示、
      **「设为默认」**（不带 `session_id`，改新会话的起步身份，与「选用」是两条互不影响的写入）；
-     非入口角色标「仅派发」且不给「选用」按钮；顶部「导入 YAML」展开文本域 + `overwrite` 勾选 → `POST /api/agents/import`。
+     非入口角色标「仅派发」且不给「选用」按钮。导入 YAML / 导出 / 外部角色删除入口已删除。
    - **会话级且开口即锁**：首条 user 消息落库后切换返回 409——system 是请求的第一个 token，
      历史是在另一个身份下生成的。
    - 换角色只影响 `role`；规则 / 记忆 / 能力清单 / 环境照常注入，**没有东西能压过它**

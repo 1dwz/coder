@@ -252,7 +252,7 @@ pub(crate) async fn capabilities_text(
             .loadable_servers(cwd)
             .await
             .into_iter()
-            // Zoo-Code `allowedMcpServers` 只影响 MCP 能力：清单里也不能出现
+            // MCP server 白名单只影响 MCP 能力：清单里也不能出现
             // 模式不允许的 server，否则模型会先调 `mcp_reconnect` 再拿到一轮拒绝。
             .filter(|(name, _, _)| policy.allows_mcp_server(name))
             .collect();

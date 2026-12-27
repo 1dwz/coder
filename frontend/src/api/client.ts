@@ -38,8 +38,6 @@ import type {
 import type {
   AddToolBody,
   AgentBody,
-  AgentExport,
-  AgentImportResult,
   AuthRotateResult,
   CompactPreview,
   FilePreview,
@@ -350,15 +348,9 @@ export const api = {
   removeTool: (name: string) =>
     del<{ ok: boolean; name: string }>(`/api/tools?${q({ name })}`),
 
-  // ---- 角色（导入/导出/正文/删除）----
+  // ---- 角色（正文预览）----
   agentBody: (id: string) =>
     get<AgentBody>(`/api/agents/${encodeURIComponent(id)}/body`),
-  importAgents: (yaml: string, overwrite = false) =>
-    post<AgentImportResult>('/api/agents/import', { yaml, overwrite }),
-  exportAgent: (id: string) =>
-    get<AgentExport>(`/api/agents/${encodeURIComponent(id)}/export`),
-  deleteAgent: (id: string) =>
-    del<{ deleted: string }>(`/api/agents/${encodeURIComponent(id)}`),
 
   /** 文件预览（结论卡 `path:line` 点开的那一眼，后端切好窗口）。 */
   filePreview: (sessionId: string, path: string, line?: number) =>

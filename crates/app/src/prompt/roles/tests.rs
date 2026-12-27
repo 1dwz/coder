@@ -316,12 +316,15 @@ fn 内置角色元数据完整且入口划分正确() {
     });
 }
 
-/// Zoo-Code `customModes` YAML 是一等角色来源：一个文件可含多个模式，slug 即 id，
-/// `groups` / `whenToUse` 原样带进角色。
+/// YAML 载体已整份删除（2026-12 操作者要求）：`Agents/` 下的 `.yaml` / `.yml` 不再被装载。
 ///
-/// 反向对照：把 `roles_at` 的 yaml 分支删掉 → `find("yaml-mode")` 返回 None，本用例红。
+/// 守的失败模式：只删了导入/导出端点却把只读发现的 yaml 分支留下——用户放进去的
+/// YAML 仍会静默变成可选角色，而文档与界面都说它不存在。
+///
+/// 反向对照：把 `roles_at` 改回认 yaml（或让 `role_at` 去掉扩展名判据）→
+/// `find("yaml-mode")` 不再是 None，本用例红。
 #[test]
-fn zoo_yaml模式可直接作为角色装载() {
+fn yaml文件不再被装载为角色() {
     with_data_dir(|_| {
         let dir = root();
         write_role(
@@ -332,25 +335,18 @@ fn zoo_yaml模式可直接作为角色装载() {
     name: YAML 模式
     roleDefinition: >-
       你是一个从 Zoo-Code 导入的角色。
-    whenToUse: >-
-      当任务需要验证 YAML 导入时使用。
-    customInstructions: |-
-      - 只做被要求的事。
     groups:
       - read
       - command
-    source: project
 "#,
         );
-        let r = find("yaml-mode").expect("YAML 模式必须被装载");
-        assert!(!r.builtin);
-        assert!(r.entry, "外部模式默认是入口角色");
-        assert_eq!(r.name, "YAML 模式");
-        assert!(r.body.contains("你是一个从 Zoo-Code 导入的角色。"));
-        assert!(r.body.contains("## 何时使用"));
-        assert!(r.body.contains("## 工作准则"));
-        assert_eq!(r.groups, vec![ToolGroup::Read, ToolGroup::Command]);
-        assert!(r.when_to_use.contains("验证 YAML 导入"));
+        write_role(&dir, "plain.yml", "slug: yml-mode\nname: YML\n");
+        assert!(find("yaml-mode").is_none(), "YAML 载体已删除，不得再装载");
+        assert!(find("yml-mode").is_none());
+        assert!(find("team").is_none(), "文件名也不得当 id 回落装载");
+        // 同目录的 .md 不受影响。
+        write_role(&dir, "ok.md", "正文\n");
+        assert!(find("ok").is_some());
     });
 }
 
@@ -402,7 +398,6 @@ fn 角色能力组裁工作区与提问() {
             body: "body".into(),
             groups_declared: true,
             groups,
-            file_restrictions: Vec::new(),
             allowed_mcp_servers: None,
             builtin: false,
             entry: true,
@@ -442,7 +437,7 @@ fn 角色能力组裁工作区与提问() {
     assert!(unrestricted.allows("ask_user_question"));
 }
 
-/// Zoo-Code `groups: []` 是「没有工作区能力」，不是「不限制」。编排名义上的模式
+/// 显式 `groups: []` 是「没有工作区能力」，不是「不限制」。只派活的角色
 /// 只应该保留宿主内在工具（结单 / 待办 / 队友），不能因为空集就拿到全部工具。
 #[test]
 fn 显式空groups只保留宿主内在工具() {
@@ -454,7 +449,6 @@ fn 显式空groups只保留宿主内在工具() {
         body: "body".into(),
         groups_declared: true,
         groups: Vec::new(),
-        file_restrictions: Vec::new(),
         allowed_mcp_servers: None,
         builtin: false,
         entry: true,
@@ -496,7 +490,7 @@ fn 显式空groups只保留宿主内在工具() {
     assert!(legacy.allows("run_command"));
 }
 
-/// Zoo-Code `allowedMcpServers`：组放行后还要按 server 精确过滤；
+/// MCP server 白名单：组放行后还要按 server 精确过滤；
 /// `Some([])` 是「一个 MCP server 都不允许」，与缺键的「全部允许」不同。
 #[test]
 fn allowed_mcp_servers按server精确过滤() {
@@ -508,7 +502,6 @@ fn allowed_mcp_servers按server精确过滤() {
         body: "body".into(),
         groups_declared: true,
         groups: vec![ToolGroup::Read, ToolGroup::Mcp],
-        file_restrictions: Vec::new(),
         allowed_mcp_servers: Some(vec!["github".into()]),
         builtin: false,
         entry: true,
@@ -527,28 +520,16 @@ fn allowed_mcp_servers按server精确过滤() {
     );
     assert!(
         policy
-            .check_call(
-                "mcp_reconnect",
-                &serde_json::json!({"server":"filesystem"}),
-                "D:/repo"
-            )
+            .check_call("mcp_reconnect", &serde_json::json!({"server":"filesystem"}))
             .is_some(),
         "不允许的 server 也不能被 mcp_reconnect 拉起"
     );
     assert!(policy
-        .check_call(
-            "mcp_reconnect",
-            &serde_json::json!({"server":"github"}),
-            "D:/repo"
-        )
+        .check_call("mcp_reconnect", &serde_json::json!({"server":"github"}))
         .is_none());
     assert!(
         policy
-            .check_call(
-                "mcp_reconnect",
-                &serde_json::json!({"server":"*"}),
-                "D:/repo"
-            )
+            .check_call("mcp_reconnect", &serde_json::json!({"server":"*"}))
             .is_some(),
         "有 MCP 白名单时 `*` 会刷新到不允许的 server，必须拒绝"
     );
@@ -560,129 +541,6 @@ fn allowed_mcp_servers按server精确过滤() {
     assert!(!none.allows("mcp__github__create_issue"));
     let reason = none.check("mcp__github__create_issue").unwrap();
     assert!(reason.contains("（空）"), "{reason}");
-}
-
-/// Zoo-Code `fileRegex`：执行期按 `write_file` / `edit_file` 的目标路径判定。
-#[test]
-fn 文件正则只放行匹配的编辑路径() {
-    let role = Role {
-        id: "docs".into(),
-        name: "Docs".into(),
-        description: String::new(),
-        when_to_use: String::new(),
-        body: "body".into(),
-        groups_declared: true,
-        groups: vec![ToolGroup::Edit, ToolGroup::Read],
-        file_restrictions: vec![FileRestriction {
-            group: ToolGroup::Edit,
-            regex: r"\.(md|mdx)$".into(),
-            description: "只改 Markdown".into(),
-        }],
-        allowed_mcp_servers: None,
-        builtin: false,
-        entry: true,
-        dispatchable: true,
-        source: None,
-    };
-    let policy = ToolPolicy::for_role(&role);
-    assert!(policy
-        .check_call(
-            "write_file",
-            &serde_json::json!({"path":"docs/a.md"}),
-            "D:/repo"
-        )
-        .is_none());
-    assert!(policy
-        .check_call(
-            "write_file",
-            &serde_json::json!({"path":"D:/repo/docs/b.mdx"}),
-            "D:/repo"
-        )
-        .is_none());
-    let reason = policy
-        .check_call(
-            "write_file",
-            &serde_json::json!({"path":"src/main.rs"}),
-            "D:/repo",
-        )
-        .expect("非 Markdown 必须拒绝");
-    assert!(
-        reason.contains("只改 Markdown"),
-        "拒绝文案要带限制说明: {reason}"
-    );
-    assert!(
-        policy
-            .check_call(
-                "edit_file",
-                &serde_json::json!({"files":[{"path":"a.txt"},{"path":"b.md"}]}),
-                "D:/repo",
-            )
-            .is_some(),
-        "批量编辑里只要有一个不匹配就拒绝"
-    );
-    // 只读工具不受路径限制影响。
-    assert!(policy
-        .check_call(
-            "read_file",
-            &serde_json::json!({"path":"src/main.rs"}),
-            "D:/repo"
-        )
-        .is_none());
-
-    // 绕过面：`docs/../secret.md` 实际写到工作区根，不得按 `^docs/` 放行；
-    // 绝对路径必须在 `D:/repo` 下（`D:/repo2/...` 不算前缀匹配）。
-    let anchored = ToolPolicy::for_role(&Role {
-        file_restrictions: vec![FileRestriction {
-            group: ToolGroup::Edit,
-            regex: r"^docs/.*\.md$".into(),
-            description: "只改 docs 下的 Markdown".into(),
-        }],
-        ..role
-    });
-    assert!(anchored
-        .check_call(
-            "write_file",
-            &serde_json::json!({"path":"docs/sub/../a.md"}),
-            "D:/repo"
-        )
-        .is_none());
-    assert!(anchored
-        .check_call(
-            "write_file",
-            &serde_json::json!({"path":"D:/repo/docs/a.md"}),
-            "D:/repo"
-        )
-        .is_none());
-    assert!(
-        anchored
-            .check_call(
-                "write_file",
-                &serde_json::json!({"path":"docs/../secret.md"}),
-                "D:/repo"
-            )
-            .is_some(),
-        ".. 消解后落在工作区根，不得匹配 ^docs/"
-    );
-    assert!(
-        anchored
-            .check_call(
-                "write_file",
-                &serde_json::json!({"path":"D:/repo2/docs/a.md"}),
-                "D:/repo"
-            )
-            .is_some(),
-        "D:/repo2 不得被 D:/repo 前缀误剥"
-    );
-    assert!(
-        anchored
-            .check_call(
-                "write_file",
-                &serde_json::json!({"path":"../outside/docs/a.md"}),
-                "D:/repo"
-            )
-            .is_some(),
-        "越出工作区的相对路径必须拒绝"
-    );
 }
 
 /// 随二进制发给**每一个工作区**的内置正文：身份正文、基础规则、内置角色。

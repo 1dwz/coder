@@ -140,7 +140,7 @@ pub(super) async fn execute_tool_round(
         pipeline
             .check(&canonical, tool_name)
             .reason
-            .or_else(|| role_policy.check_call(&canonical, args, cwd))
+            .or_else(|| role_policy.check_call(&canonical, args))
     };
     // 阶段二：普通工具顺序执行。
     //

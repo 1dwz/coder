@@ -34,7 +34,7 @@ pub fn apply_pipeline(defs: &mut Vec<crate::contracts::ToolDef>, cwd: &str) {
     }
 }
 
-/// 按角色的 `groups` 裁剪工作区能力（Zoo-Code 模式语义）。
+/// 按角色的 `groups` 裁剪工作区能力与提问。
 ///
 /// 与 [`apply_pipeline`] 同一位置：**必须在追加完条件项之后、进缓存之前**。两者分开是
 /// 因为判据来源不同（工作区是否存在 vs 角色契约），但都只能在这一个窗口里发生——放进

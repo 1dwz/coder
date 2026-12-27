@@ -17,9 +17,9 @@
 //!   下来没有队友工具可用，后者没有提问通道。领域专用角色（语言 / 提示词工程等）不内置，
 //!   需要时由用户在 `<数据目录>/Agents/` 下按需添加。
 //! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id。
-//!   同一个目录下的 `*.yaml` / `*.yml` 采用 **Zoo-Code `customModes` 导出格式**，一个文件
-//!   可含多个模式（`slug` 即 id）。放进去即可，下一次读取生效；没有热重载，也不需要重启。
-//!   用户角色都是入口角色。
+//!   放进去即可，下一次读取生效；没有热重载，也不需要重启。用户角色都是入口角色。
+//!   Zoo-Code `customModes` YAML 载体与导入/导出端点已整份删除（2026-12 操作者要求）：
+//!   `.yaml` / `.yml` 不再被装载。
 //!
 //! `coder` 的正文就是 [`crate::prompt::builtin::DEFAULT_ROLE`]（`Default.md` + Coder 开篇）；
 //! 其余六个住 `prompt/builtin/roles/<id>.md`，格式与用户角色文件**完全一致**——
@@ -53,9 +53,9 @@
 //!
 //! `name` / `description` / `dispatchable` / `groups` 都可省：前两个缺省分别取文件名与
 //! 正文首个非空行，`dispatchable` 缺省 `true`，`groups` 缺省「不限制」（兼容旧角色）；
-//! 显式写 `groups:` / `groups: []` 则是「没有工作区能力」——Zoo-Code 的编排者就是这种模式。
+//! 显式写 `groups:` / `groups: []` 则是「没有工作区能力」（只派活的编排型角色就是这种模式）。
 //! `allowed_mcp_servers` 缺省 = 全部 MCP server；显式空列表 = 一个都不允许。
-//! `groups` 是 Zoo-Code 的能力组语义：`read` / `edit` / `command` / `mcp`，外加本仓的
+//! `groups` 取值：`read` / `edit` / `command` / `mcp`，外加本仓的
 //! `ask`（是否允许 `ask_user_question`）。它只裁剪**工作区能力与提问**；
 //! `finish_task` / `todo_write` / 目标 / 队友这些宿主内在工具永不裁剪（否则一个只读角色
 //! 连任务都结不了）。
@@ -118,7 +118,7 @@ struct Builtin {
     entry: bool,
 }
 
-/// Zoo-Code 模式的能力组：只裁剪工作区能力（读写 / 命令 / 外部工具）。
+/// 角色的能力组：只裁剪工作区能力（读写 / 命令 / 外部工具）与提问。
 ///
 /// **不是**工具白名单：`finish_task` / `todo_write` / 目标 / 队友等宿主内在工具
 /// 永远下发。角色说「我只读」时，它仍然要能结单、能更新待办，否则任务只能超时。
@@ -128,11 +128,8 @@ pub enum ToolGroup {
     Edit,
     Command,
     Mcp,
-    /// Zoo-Code 的 `modes` 组（`new_task` / `switch_mode`）。本仓的队友工具永远下发，
-    /// 因此它不参与工具过滤；保留该值只为让真实模式文件能无损导入 / 导出。
-    Modes,
-    /// 是否允许 `ask_user_question`。Zoo-Code 没有这一组；它对应「绝对自包含、禁止提问」
-    /// 那类模式契约——不给这一组，模型只能做工程假设并把假设写进交付，而不是停下来问。
+    /// 是否允许 `ask_user_question`。对应「绝对自包含、禁止提问」那类角色契约——
+    /// 不给这一组，模型只能做工程假设并把假设写进交付，而不是停下来问。
     Ask,
 }
 
@@ -145,14 +142,13 @@ impl ToolGroup {
         ToolGroup::Ask,
     ];
 
-    /// Zoo-Code 的 `groups` 取值（大小写不敏感）。未知值返回 `None`，由调用方忽略。
+    /// frontmatter `groups` 的取值（大小写不敏感）。未知值返回 `None`，由调用方告警后忽略。
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "read" => Some(ToolGroup::Read),
             "edit" => Some(ToolGroup::Edit),
             "command" => Some(ToolGroup::Command),
             "mcp" => Some(ToolGroup::Mcp),
-            "modes" => Some(ToolGroup::Modes),
             "ask" | "interaction" => Some(ToolGroup::Ask),
             _ => None,
         }
@@ -164,25 +160,9 @@ impl ToolGroup {
             ToolGroup::Edit => "edit",
             ToolGroup::Command => "command",
             ToolGroup::Mcp => "mcp",
-            ToolGroup::Modes => "modes",
             ToolGroup::Ask => "ask",
         }
     }
-}
-
-/// Zoo-Code 的受限能力组：`- - edit` + `fileRegex` 只允许编辑匹配的文件。
-///
-/// 只挂在 `edit` 上；`read` / `command` / `mcp` 没有路径级限制。没有这条时，真实
-/// Zoo-Code 模式里的 `- - edit` 会被解析器当成未知项静默丢掉，模型会突然失去
-/// `edit` 能力——看起来像「导入成功但角色不能写文件」，比报错更难查。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileRestriction {
-    /// 受限的能力组（当前只有 `Edit`）。
-    pub group: ToolGroup,
-    /// Zoo-Code 的 `fileRegex`（Rust `regex` 语法；常见 JS 写法可直接用）。
-    pub regex: String,
-    /// 人读说明（Zoo-Code `description`），用于拒绝文案与设置页提示。
-    pub description: String,
 }
 
 /// 把外部 slug 解析成规范 id：当前没有解析层别名，只去首尾空白；未知 id 原样返回
@@ -268,7 +248,7 @@ pub struct Role {
     pub id: String,
     pub name: String,
     pub description: String,
-    /// 完整「何时使用」正文（Zoo-Code `whenToUse` / frontmatter `when_to_use`）。
+    /// 完整「何时使用」正文（frontmatter `when_to_use` / `whenToUse`）。
     ///
     /// 与 `description` 分开：`description` 是一行选型提示（进能力清单），这一份是
     /// 人读/模型读的完整路由说明（进 `/api/agents` 与角色预览，不进每轮 system）。
@@ -277,16 +257,13 @@ pub struct Role {
     pub body: String,
     /// `groups` 键是否被显式写出。
     ///
-    /// 这是 Zoo-Code 与旧角色的分界线：**没写** = 不限制（旧 `.md` 兼容），
-    /// **写了但为空** = 没有任何工作区能力（Zoo-Code `groups: []` 的真实语义，
-    /// orchestrator 就是这种模式）。只靠 `groups.is_empty()` 会把后者误读成
-    /// 「不限制」，等于给一个本该只能派活的模式放开全部工具。
+    /// **没写** = 不限制（旧 `.md` 兼容），**写了但为空** = 没有任何工作区能力
+    /// （只派活的编排型角色就是这种模式）。只靠 `groups.is_empty()` 会把后者误读成
+    /// 「不限制」，等于给一个本该只能派活的角色放开全部工具。
     pub groups_declared: bool,
     /// 能力组；`groups_declared == false` 时为空表示不限制，否则空表示禁止全部工作区工具。
     pub groups: Vec<ToolGroup>,
-    /// 路径级限制（Zoo-Code `fileRegex`）；只影响 `write_file` / `edit_file`。
-    pub file_restrictions: Vec<FileRestriction>,
-    /// Zoo-Code `allowedMcpServers`：`None` = 全部 MCP server；`Some([])` = 一个都不允许。
+    /// MCP server 白名单：`None` = 全部 MCP server；`Some([])` = 一个都不允许。
     pub allowed_mcp_servers: Option<Vec<String>>,
     /// 随二进制发布（不在 `<数据目录>/Agents/` 里）。
     pub builtin: bool,
@@ -331,10 +308,6 @@ fn groups_of(head: &str) -> (Vec<ToolGroup>, bool) {
         .unwrap_or(value);
     let mut groups = Vec::new();
     for token in values(value) {
-        // Zoo-Code 已废弃 `browser`，解析层静默剔除（与官方 schema 的 preprocess 一致）。
-        if token.eq_ignore_ascii_case("browser") {
-            continue;
-        }
         match ToolGroup::parse(token) {
             Some(group) => push_group_unique(&mut groups, group),
             None => tracing::warn!(role_key = %token, "角色 groups 含未知能力组，已忽略"),
@@ -343,8 +316,8 @@ fn groups_of(head: &str) -> (Vec<ToolGroup>, bool) {
     (groups, true)
 }
 
-/// Zoo-Code `allowedMcpServers` 的 frontmatter 写法（`.md` 角色也支持）：
-/// `allowed_mcp_servers: github, fs` / `[github, fs]`。键不存在 = 不限制。
+/// MCP server 白名单的 frontmatter 写法：
+/// `allowed_mcp_servers: github, fs` / `[github, fs]`（camelCase 别名也认）。键不存在 = 不限制。
 fn allowed_mcp_servers_of(head: &str) -> Option<Vec<String>> {
     let raw = crate::platform::frontmatter::value(head, "allowed_mcp_servers")
         .or_else(|| crate::platform::frontmatter::value(head, "allowedMcpServers"))?;
@@ -369,7 +342,7 @@ fn push_group_unique(groups: &mut Vec<ToolGroup>, group: ToolGroup) {
     }
 }
 
-/// frontmatter 的 `when_to_use` / Zoo-Code 风格 `whenToUse`。
+/// frontmatter 的 `when_to_use`（camelCase 别名 `whenToUse` 也认）。
 fn when_to_use_of(head: &str) -> String {
     crate::platform::frontmatter::value(head, "when_to_use")
         .or_else(|| crate::platform::frontmatter::value(head, "whenToUse"))
@@ -441,7 +414,6 @@ fn role_at(path: &Path) -> Option<Role> {
         body: body.to_string(),
         groups_declared,
         groups,
-        file_restrictions: Vec::new(),
         allowed_mcp_servers,
         builtin: false,
         // 用户放进去的 `.md` 就是入口：他写了它，就是想能在界面里选到。
@@ -467,68 +439,9 @@ fn read_role_text(path: &Path) -> Option<String> {
     Some(crate::platform::encoding::decode_file_bytes(&raw).text)
 }
 
-/// 一个文件可能产出的全部角色：`.md` 一份；Zoo-Code `customModes` YAML 一个文件可含多个。
+/// 一个文件产出的角色：只认 `.md`（文件名即 id）。YAML 载体已删除，其它扩展名不装载。
 fn roles_at(path: &Path) -> Vec<Role> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
-    if ext.eq_ignore_ascii_case("md") {
-        return role_at(path).into_iter().collect();
-    }
-    if !(ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")) {
-        return Vec::new();
-    }
-    let Some(text) = read_role_text(path) else {
-        return Vec::new();
-    };
-    let modes = match import::parse(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), "Zoo-Code 模式文件解析失败，已跳过: {e}");
-            return Vec::new();
-        }
-    };
-    modes
-        .into_iter()
-        .filter_map(|m| {
-            let body = m.render_body();
-            if body.trim().is_empty() {
-                tracing::warn!(path = %path.display(), slug = %m.slug, "模式正文为空，已跳过");
-                return None;
-            }
-            let description = if !m.description.trim().is_empty() {
-                m.description.trim().to_string()
-            } else {
-                let line = one_line(&m.when_to_use);
-                if line.is_empty() {
-                    one_line(&m.role_definition)
-                } else {
-                    line
-                }
-            };
-            Some(Role {
-                id: m.slug.clone(),
-                name: if m.name.trim().is_empty() {
-                    m.slug.clone()
-                } else {
-                    m.name.clone()
-                },
-                description,
-                when_to_use: m.when_to_use.clone(),
-                body,
-                // Zoo-Code 的 `groups` 是必填字段：文件里没写/写空都按「没有工作区能力」处理。
-                groups_declared: true,
-                groups: m.groups.clone(),
-                file_restrictions: m.file_restrictions.clone(),
-                allowed_mcp_servers: m.allowed_mcp_servers.clone(),
-                builtin: false,
-                entry: true,
-                dispatchable: m.dispatchable,
-                source: Some(path.to_path_buf()),
-            })
-        })
-        .collect()
+    role_at(path).into_iter().collect()
 }
 
 /// 内置角色池 → `Role` 列表。
@@ -545,7 +458,6 @@ fn builtin_roles() -> Vec<Role> {
                     body: crate::prompt::builtin::DEFAULT_ROLE.to_string(),
                     groups_declared: true,
                     groups: ToolGroup::ALL.to_vec(),
-                    file_restrictions: Vec::new(),
                     allowed_mcp_servers: None,
                     builtin: true,
                     entry: b.entry,
@@ -580,7 +492,6 @@ fn builtin_roles() -> Vec<Role> {
                 body: fm.body.trim().to_string(),
                 groups_declared,
                 groups,
-                file_restrictions: Vec::new(),
                 allowed_mcp_servers,
                 builtin: true,
                 entry: b.entry,
@@ -756,16 +667,9 @@ pub fn ensure_example() {
     }
 }
 
-/// Zoo-Code `customModes` YAML 的解析（外部模式文件的唯一入口）。
-mod import;
-
-/// 角色文件生命周期：导入 / 导出 / 删除。
-mod manage;
-
-/// 角色能力策略：`groups` / `allowedMcpServers` / `fileRegex` → 「这个工具能不能用」。
+/// 角色能力策略：`groups` / MCP server 白名单 → 「这个工具能不能用」。
 mod policy;
 
-pub use manage::{delete_user, export_yaml, import_yaml, ManageError};
 pub use policy::ToolPolicy;
 
 #[cfg(test)]
