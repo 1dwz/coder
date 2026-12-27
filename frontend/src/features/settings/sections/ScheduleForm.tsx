@@ -114,6 +114,11 @@ export function ScheduleForm({
   const isEdit = Boolean(editing)
   // 打开时的初始值：用于判断「用户是否真的改过」，避免「完成」时把没改动的表单也 PATCH 一遍。
   const initial = useRef<Form | null>(form)
+  // 最新草稿的读数。注册给「完成」的提交入口只挂一次（依赖表里没有 form），
+  // 在它里面直接读 `form` 会永远读到挂载那一刻的初值 → 「改了指令却说不脏」→
+  // 点「完成」直接关掉丢修改（操作者 2026-12-28 复现：一次 PATCH 都没发出去）。
+  const formRef = useRef<Form | null>(form)
+  formRef.current = form
   const saveRef = useRef<() => Promise<boolean>>(async () => true)
 
   const fail = (e: unknown) =>
@@ -201,11 +206,14 @@ export function ScheduleForm({
 
   // 设置弹窗底部「完成」/ Esc / 点遮罩关闭前，先问当前编辑表单是否要保存脏改动：
   // 改了指令却只点「完成」时以前直接关掉丢修改（操作者 2026-12 报的「再次打开发现没变动」）。
+  // 脏检查必须读 `formRef.current`（每次渲染刷新）——effect 的依赖表里没有 form，
+  // 闭包里的 `form` 永远是挂载时的初值，那样比出来的「没改动」恒为真。
   useEffect(() => {
     if (!isEdit || !onRegisterCommit) return
     onRegisterCommit(async () => {
-      if (!form) return true
-      const dirty = JSON.stringify(form) !== JSON.stringify(initial.current)
+      const cur = formRef.current
+      if (!cur) return true
+      const dirty = JSON.stringify(cur) !== JSON.stringify(initial.current)
       if (!dirty) return true
       return saveRef.current()
     })

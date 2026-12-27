@@ -132,10 +132,19 @@ t('⑪ 设置弹窗「完成」会提交未保存的定时编辑（不再直关�
   assert.match(app, /const finishSettings = async \(\) =>/, '完成/关闭必须走 finishSettings')
   assert.match(app, /onClick=\{\(\) => void finishSettings\(\)\}/, '底部「完成」必须调用 finishSettings')
   assert.match(form, /onRegisterCommit\(async \(\) => \{/, 'ScheduleForm 必须向弹窗注册提交入口')
+  // 注册进去的闭包只挂一次（effect 依赖表里没有 form）：直接读渲染作用域的 `form`
+  // 会永远读到挂载那一刻的初值，脏检查恒为「没改动」→ 点「完成」一次 PATCH 都发不出去
+  // （2026-12-28 操作者复现的「改指令后保存不生效」就是这么来的）。
+  assert.match(form, /formRef\.current = form/, '脏检查必须读最新 form（formRef 每次渲染刷新）')
   assert.match(
     form,
+    /JSON\.stringify\(cur\) !== JSON\.stringify\(initial\.current\)/,
+    '没改过时不发无意义 PATCH（拿最新草稿与初值比）',
+  )
+  assert.doesNotMatch(
+    form,
     /JSON\.stringify\(form\) !== JSON\.stringify\(initial\.current\)/,
-    '没改过时不发无意义 PATCH',
+    '脏检查不得直接读渲染作用域的 form：effect 只挂一次，闭包里的 form 永远是初值',
   )
   assert.match(schedules, /onRegisterCommit=\{registerCommit\}/, '定时分区必须把注册入口传给编辑表单')
 })
