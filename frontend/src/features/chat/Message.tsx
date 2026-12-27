@@ -1,10 +1,9 @@
 /** 一行消息的渲染：用户气泡 / 模型正文 + 思考 / 回注 / 检查点 / 工具组。 */
 import { useMemo } from 'react'
 
-import { fmtClock } from '../../text/fmt'
-import { renderMarkdown } from '../../text/md'
 import type { Msg } from '../../api/types'
 import type { EarlierState } from './earlier'
+import { renderMarkdown } from '../../text/md'
 import { ToolCard, type ToolData } from './ToolCard'
 import { Button } from '../../components/kit'
 
@@ -62,20 +61,19 @@ export function UserMessage({
   )
 }
 
-export function AssistantMessage({ m, head }: { m: Msg; head: boolean }) {
+/**
+ * 模型回答：不再渲染「头像 + coder + 时间」头行。
+ *
+ * 该头行在真实使用中一直「跳来跳去」：流式期的每个 live 文本块都画一遍（一轮里多段文本
+ * 就多枚重复的 `C coder`），落库后的历史行又只在每轮第一条 assistant 上画一次——
+ * 同一条消息在流式→落库的瞬间头行凭空出现/消失，还会与相邻块叠出两枚。
+ * 正文与模型的对应关系由无框正文自身表达，状态只由列尾 `.live-status` 说一次。
+ */
+export function AssistantMessage({ m }: { m: Msg }) {
   const html = useMemo(() => (m.content ? renderMarkdown(m.content) : ''), [m.content])
   const reasoning = m.reasoning?.trim() ?? ''
   return (
     <div className="msg msg--ai">
-      {head ? (
-        <div className="msg__head">
-          <span className="avatar" aria-hidden="true">
-            C
-          </span>
-          <span className="msg__name">coder</span>
-          <span className="msg__time">{fmtClock(m.created_at)}</span>
-        </div>
-      ) : null}
       {reasoning ? (
         <details className="reason">
           <summary>思考过程</summary>

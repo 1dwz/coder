@@ -20,6 +20,16 @@
   --line: #24262b;
   --line-strong: #33363c;
 
+  /* 代码块与语法高亮：代码底比页底更暗、边框比 --line 更亮，一眼与气泡/卡片分开 */
+  --code-bg: #060708;
+  --code-border: #30363d;
+  --syn-kw: #c792ea;
+  --syn-str: #a5d6a7;
+  --syn-com: #7d8590;
+  --syn-var: #79c0ff;
+  --syn-num: #f0a35e;
+  --syn-op: #a2a6ad;
+
   /* 文字四档 */
   --text: #e9eaec;
   --text-dim: #a2a6ad;
@@ -94,6 +104,14 @@ html[data-theme='light'] {
   --hover: #e2e7ee;
   --line: #e3e7ec;
   --line-strong: #cdd3db;
+  --code-bg: #eef1f5;
+  --code-border: #b9c2cd;
+  --syn-kw: #7137a8;
+  --syn-str: #1b6d33;
+  --syn-com: #5a6370;
+  --syn-var: #1f4f9c;
+  --syn-num: #8a4a00;
+  --syn-op: #4a5563;
   --text: #22262c;
   --text-dim: #59606a;
   --text-faint: #616874;
@@ -125,6 +143,14 @@ html[data-theme='night'] {
   --hover: #2c2f2c;
   --line: #262826;
   --line-strong: #343734;
+  --code-bg: #080908;
+  --code-border: #3a3d3a;
+  --syn-kw: #c9a3f0;
+  --syn-str: #93d6a4;
+  --syn-com: #7f8a80;
+  --syn-var: #86b6d8;
+  --syn-num: #e0b06a;
+  --syn-op: #a3a69f;
   --text: #e6e7e3;
   --text-dim: #a3a69f;
   --text-faint: #94988f;

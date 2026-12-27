@@ -116,39 +116,8 @@
   cursor: zoom-in;
 }
 
-.msg__head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-  font-size: var(--fs-xs);
-  color: var(--text-faint);
-}
-
-.avatar {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  background: linear-gradient(140deg, var(--surface-3), var(--surface-2));
-  border: 1px solid var(--line-strong);
-  color: var(--text);
-  font-size: var(--fs-xs);
-  font-weight: 700;
-  flex: none;
-}
-
-.msg__name {
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: 600;
-}
-
-.msg__time {
-  margin-left: auto;
-  font-variant-numeric: tabular-nums;
-}
+/* 模型回答不画「头像 + coder + 时间」头行（见 `Message.tsx::AssistantMessage` 的说明：
+ * 流式期每块都画、历史行每轮只画一次，头行会凭空出现/消失并叠出两枚）。 */
 
 /* 悬停才显形的操作（编辑）：**绝对定位在气泡左侧**，不参与流内布局（否则 opacity:0 也照样
  * 撑出底部空白）。`padding-right` 是「桥」：指针从气泡移向按钮时经过它，父级 `:hover` 不会在
@@ -248,8 +217,8 @@
   margin: 0 0 12px;
   padding: 14px 16px;
   border-radius: var(--r-md);
-  border: 1px solid var(--line);
-  background: var(--surface);
+  border: 1px solid var(--code-border);
+  background: var(--code-bg);
   overflow: auto;
   max-height: 60vh;
 }
@@ -451,4 +420,26 @@
   border-radius: 50%;
   background: var(--accent);
   animation: pulse 1.4s infinite ease-in-out;
+}
+
+/* ---- 语法高亮（`text/highlight.ts` 产出的 span） ---- */
+/* 颜色只走 `tokens.css` 的语法令牌；每套主题下对 `--code-bg` 都达 WCAG AA（`gates/contrast.test.mjs` ④）。 */
+.hl-kw {
+  color: var(--syn-kw);
+}
+.hl-str {
+  color: var(--syn-str);
+}
+.hl-com {
+  color: var(--syn-com);
+  font-style: italic;
+}
+.hl-var {
+  color: var(--syn-var);
+}
+.hl-num {
+  color: var(--syn-num);
+}
+.hl-op {
+  color: var(--syn-op);
 }

@@ -352,6 +352,34 @@ fn 条目的容错形态都被接受() {
     assert_eq!(b[3]["items"][2]["v"], "312 MB");
 }
 
+/// 检查项的可选明细 `detail` 必须原样保留到交付结果里。
+///
+/// 守的失败模式：`check_item` 只抄 `label` / `value` / `ok` 三键，模型写的 `detail` 被静默丢掉 ——
+/// 前端「点这一行展开详细日志」就永远没有内容可展开（点了是空白）。去掉 `check_item` 里
+/// 拷贝 `detail` 的那一段，本断言即红。
+#[test]
+fn 检查项的可选明细原样保留而空白明细不写() {
+    let p = parse_finish(&ok(json!([
+        {
+            "t": "checks",
+            "items": [
+                {"label": "cargo test", "value": "1195 passed", "ok": true, "detail": "  running 1195 tests\n  test result: ok  "},
+                {"label": "空明细", "detail": "   "}
+            ]
+        }
+    ])))
+    .unwrap();
+    let items = p.report.blocks[0]["items"].as_array().unwrap();
+    assert_eq!(
+        items[0]["detail"], "running 1195 tests\n  test result: ok",
+        "只去首尾空白，日志内部换行原样保留"
+    );
+    assert!(
+        items[1].get("detail").is_none(),
+        "空白明细当没写：否则前端会画出点开没有内容的按钮"
+    );
+}
+
 #[test]
 fn 表格的列数按head对齐() {
     // 多出来的格子渲染不出来，留着只会让「表格宽度」在前后端各算一遍。

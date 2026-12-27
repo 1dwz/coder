@@ -2,7 +2,23 @@
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 
+import { highlightHtml, isScriptLang } from './highlight'
+
 marked.setOptions({ gfm: true, breaks: true })
+
+/**
+ * 围栏代码块里的 shell / PowerShell 上语法高亮（`text/highlight.ts`）。
+ * 返回 `false` = 交给 marked 默认渲染器：没有声明脚本语言的块保持原样，不猜语言。
+ */
+marked.use({
+  renderer: {
+    code({ text, lang }) {
+      const l = (lang ?? '').trim().split(/\s+/)[0] ?? ''
+      if (!isScriptLang(l)) return false
+      return `<pre class="hl-pre"><code class="hl-code language-${l.toLowerCase()}">${highlightHtml(text, l)}</code></pre>`
+    },
+  },
+})
 
 const TASK_ITEM = /^(\s*(?:[-*+]|\d+[.)])\s+)\[([ xX])\]\s+/
 

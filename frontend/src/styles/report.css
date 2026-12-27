@@ -99,9 +99,9 @@
 .report__md pre {
   margin: 0 0 var(--sp-2);
   padding: var(--sp-3);
-  border: 1px solid var(--line);
+  border: 1px solid var(--code-border);
   border-radius: var(--r-md);
-  background: var(--bg);
+  background: var(--code-bg);
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
@@ -141,7 +141,7 @@
 .report__checks {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-1);
+  gap: var(--sp-2);
 }
 /* 两列：记号 + 正文。**不能**是三列 `16px minmax(0,1fr) minmax(0,max-content)`——
  * 读数是 max-content 撑开的长串（如「13/13 文件全绿（…）」）时，1fr 列被挤到 0，
@@ -152,6 +152,42 @@
   grid-template-columns: 16px minmax(0, 1fr);
   gap: var(--sp-2);
   align-items: baseline;
+  width: 100%;
+  padding: 4px 6px;
+  border-radius: var(--r-sm);
+  line-height: 1.55;
+  text-align: left;
+}
+/* 带明细的检查项整行可点（展开 / 收起），悬停给一点底色反馈。 */
+.report__check--toggle {
+  transition: background 120ms ease;
+}
+.report__check--toggle:hover {
+  background: var(--surface-2);
+}
+.report__check--toggle .report__label::after {
+  content: ' ▸';
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+}
+.report__check--toggle[aria-expanded='true'] .report__label::after {
+  content: ' ▾';
+}
+/* 明细正文：代码底 + 代码边框，与结论卡其余内容分开（展开的单行日志）。 */
+.report__checkdetail {
+  margin: 2px 0 2px 24px;
+  padding: 10px 12px;
+  max-height: 30vh;
+  overflow: auto;
+  border: 1px solid var(--code-border);
+  border-radius: var(--r-md);
+  background: var(--code-bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .report__checkbody {
   display: flex;
@@ -164,6 +200,7 @@
 }
 .report__mark {
   font-family: var(--font-mono);
+  font-weight: 700;
   text-align: center;
   color: var(--text-faint);
 }
@@ -192,6 +229,11 @@
   display: flex;
   flex-direction: column;
   gap: var(--sp-1);
+}
+/* 「展开其余 N 个文件」按钮：贴着文件列左缘，不占满整行。 */
+.report__fold {
+  align-self: flex-start;
+  margin-top: 2px;
 }
 .report__file {
   display: flex;
@@ -273,9 +315,9 @@
 .report__code {
   margin: 0;
   padding: 24px var(--sp-4) var(--sp-4);
-  border: 1px solid var(--line);
+  border: 1px solid var(--code-border);
   border-radius: var(--r-md);
-  background: var(--bg);
+  background: var(--code-bg);
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: var(--fs-sm);

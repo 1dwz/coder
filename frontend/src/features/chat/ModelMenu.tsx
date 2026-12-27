@@ -1,15 +1,15 @@
-/** 会话模型选择：chip 触发器 + 下拉弹层 + 悬停详情卡（从 Composer 切出）。
+/** 会话模型选择：弹层 + 悬停详情卡（从 Composer 切出）。
  *
- * 为什么是 hook 而不是组件：chip 在 `.composer__row` 内，而弹层与详情卡是 `.composer` 的
- * 直接子节点（`position: absolute` 相对 `.composer` 定位）。若把它们包进同一个组件，
+ * 为什么是 hook 而不是组件：`open()` 由输入区的「⋯」二级菜单项触发，而弹层与详情卡是 `.composer`
+ * 的直接子节点（`position: absolute` 相对 `.composer` 定位）。若把它们包进同一个组件，
  * 弹层随之落进 `.composer__box`，`.composer__box:focus-within` 就会被弹层按钮点亮
- * （焦点进弹层时整个输入框边框变 accent），Tab 顺序与两个 `.composer__menu` 的层叠顺序
- * 也会跟着变。所以本模块只产出一对 JSX 片段，由 Composer 各自摆回原位。
+ * （焦点进弹层时整个输入框边框变 accent），Tab 顺序与多个 `.composer__menu` 的层叠顺序
+ * 也会跟着变。所以本模块只产出一对 JSX 片段与一个 `open()`，由 Composer 各自摆回原位。
  *
  * 设计对齐参考图（2026-12-27）：
  * - 弹层：分段标签「默认 / 自定义」→ 紧凑单行模型列表（当前项高亮）→ 底部「⚙ 模型管理」；
  * - 悬停/聚焦某行弹出左侧详情卡：名称、提供商、思考强度圆点滑轨（最小 ↔ 最大）；
- * - chip：`⚡ 模型名 思考强度 ▾`，位于输入区右侧（发送按钮旁）。
+ * - 入口已从工具栏 chip 收进「⋯」二级菜单（主视图只留输入框 / 发送·停止 / 附件）。
  *
  * 标签映射依据 `ModelCfg.source`：`local_gateway`（自动同步）→ 默认；其余（手工添加）→ 自定义。
  * 思考强度写**会话级覆盖**（`POST /api/sessions/:id/thinking`，只作用当前会话）；未覆盖时
@@ -60,7 +60,6 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
   const [hover, setHover] = useState<ModelCfg | null>(null)
   const [cardPos, setCardPos] = useState<{ top: number; right: number } | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
-  const chipRef = useRef<HTMLButtonElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
   const hideTimer = useRef<number | null>(null)
   const tabTouched = useRef(false)
@@ -119,7 +118,6 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
       if (!t) return
       if (
         menuRef.current?.contains(t) ||
-        chipRef.current?.contains(t) ||
         cardRef.current?.contains(t)
       ) {
         return
@@ -213,33 +211,14 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
     : ''
   const tabModels = all.filter((m) => (tab === 'default' ? isAuto(m) : !isAuto(m)))
 
-  const chip = (
-    <button
-      ref={chipRef}
-      type="button"
-      className={`composer__chip composer__chip--model${
-        modelMenu ? ' composer__chip--open' : ''
-      }${session.model ? ' composer__chip--override' : ''}`}
-      title="会话模型与思考等级：只作用当前会话"
-      aria-haspopup="dialog"
-      aria-expanded={modelMenu}
-      onClick={() => {
-        setActErr(null)
-        setModelMenu((v) => !v)
-      }}
-    >
-      <span className="composer__chipbolt" aria-hidden>
-        ⚡
-      </span>
-      <span className="composer__chiptext">{session.model ?? '跟随默认'}</span>
-      {effectiveLevel ? (
-        <span className="composer__chiplvl">思考 {levelLabel(effectiveLevel)}</span>
-      ) : null}
-      <span className="composer__caret" aria-hidden>
-        ▾
-      </span>
-    </button>
-  )
+  /** 打开弹层（由输入区「⋯」二级菜单里的「会话模型」项触发）。 */
+  const open = () => {
+    setActErr(null)
+    setModelMenu(true)
+  }
+
+  /** 二级菜单那一行显示的当前读数：模型名 + 生效思考等级。 */
+  const summary = `${session.model ?? '跟随默认'}${effectiveLevel ? ` · 思考 ${levelLabel(effectiveLevel)}` : ''}`
 
   const menu = modelMenu ? (
     <div
@@ -405,5 +384,5 @@ export function useModelMenu(session: SessionRow, onSessions: () => void) {
       </div>
     ) : null
 
-  return { chip, menu, card }
+  return { menu, card, open, summary }
 }

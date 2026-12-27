@@ -776,7 +776,7 @@ LAN 上另一台设备提交的任务同样要挡住。
 
 #### 前端（2026-12 前端重写后）
 
-输入框按钮区有一个 `压缩上下文` 胶囊（`frontend/src/features/chat/Composer.tsx` 的 `compact()`）；
+输入区「⋯」二级菜单里有一个 `压缩上下文` 项（`frontend/src/features/chat/Composer.tsx` 的 `compact()`）；
 `busy` 或任务运行中时禁用。点击先调用 `api.compactPreview`（`GET /api/sessions/:id/compact`）：
 `active_run=true` 时直接提示有任务在运行并停止；否则在输入区上方显示估算读数（`est_tokens` /
 `context_window` / `message_count`），再调用 `api.compactNow`（`POST /api/sessions/:id/compact`，未设显式超时）。
@@ -1301,7 +1301,7 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
 
 ### 「优化指令」按钮
 
-输入区底部有一个「优化指令」按钮：把当前草稿交给模型改写一次，
+输入区「⋯」二级菜单里有「优化指令」：把当前草稿交给模型改写一次，
 结果**回填输入框**，发不发送仍由你决定。
 
 > **当前前端（2026-12 重写后）**：`Composer.tsx::polish()` 只把返回的 `r.instruction` 回填并显示
@@ -2179,8 +2179,8 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 | --- | --- | --- |
 | `text` | `v` | 一段正文（行内 `code` 与**粗体**生效） |
 | `list` | `title?`, `items[]`（字符串） | 条目列表 |
-| `checks` | `title?`, `items[]`（`{label, value?, ok?}`） | 带 ✓ / ✗ / · 标记的检查项 |
-| `files` | `title?`, `items[]`（`{path, line?, add?, del?}`） | 改动文件 + 增删行数；`path:line` 可点击打开文件预览弹窗（`FilePeek`，`GET /api/file`）。**条目与数字由宿主生成**（见下） |
+| `checks` | `title?`, `items[]`（`{label, value?, ok?, detail?}`） | 带 ✓ / ✗ / · 标记的检查项；带 `detail` 的行整行可点，展开明细日志 |
+| `files` | `title?`, `items[]`（`{path, line?, add?, del?}`） | 改动文件 + 增删行数；变更行数 < 5 的文件默认折叠（可点「展开其余 N 个文件」）；`path:line` 可点击打开文件预览弹窗（`FilePeek`，`GET /api/file`）。**条目与数字由宿主生成**（见下） |
 | `kv` | `title?`, `items[]`（`{k, v}` 或两元素数组） | 键值两列（读数/指标） |
 | `table` | `title?`, `head[]`, `rows[][]` | 表格（列数按 `head` 对齐） |
 | `code` | `title?`, `lang?`, `v` | 命令输出/代码块（保留换行，限高滚动） |

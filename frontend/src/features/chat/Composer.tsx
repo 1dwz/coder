@@ -1,4 +1,4 @@
-/** 输入区：草稿 / 附图 / @ 与 / 补全 / 发送·排队·插入·停止 / 优化指令 / 压缩上下文 / 会话模型。 */
+/** 输入区：草稿 / 附图 / @ 与 / 补全 / 发送·排队·插入·停止 / 附件 / ⋯ 二级菜单（优化指令、压缩上下文、会话模型）。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { api, type ImagePart } from '../../api/client'
@@ -7,7 +7,7 @@ import type { LiveState } from '../../api/sse'
 import type { CommandCfg, SessionRow } from '../../api/types'
 import type { SkillRow } from '../../api/types.extra'
 import { fmtTokens } from '../../text/fmt'
-import { Button, Spinner } from '../../components/kit'
+import { Button } from '../../components/kit'
 import { useModelMenu } from './ModelMenu'
 import { decidePaste, spillInsertText, spillNotice } from './paste'
 
@@ -48,6 +48,7 @@ export function Composer({
   const [spilling, setSpilling] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [query, setQuery] = useState<{ kind: '@' | '/'; text: string } | null>(null)
+  const [moreOpen, setMoreOpen] = useState(false)
   const [files, setFiles] = useState<string[]>([])
   const [commands, setCommands] = useState<CommandCfg[]>([])
   const [skills, setSkills] = useState<SkillRow[]>([])
@@ -55,6 +56,8 @@ export function Composer({
   const modelMenu = useModelMenu(session, onSessions)
   const ta = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
+  const moreRef = useRef<HTMLDivElement>(null)
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
 
   const setDraftBoth = (v: string) => {
     DRAFTS.set(session.id, v)
@@ -104,6 +107,26 @@ export function Composer({
     const t = window.setTimeout(() => void refreshCandidates(query), 150)
     return () => window.clearTimeout(t)
   }, [query, refreshCandidates])
+
+  // 「⋯」二级菜单：点外面或 Esc 关闭（与模型弹层同一套外部点击口径）。
+  useEffect(() => {
+    if (!moreOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) setMoreOpen(false)
+    }
+    const onDown = (e: MouseEvent) => {
+      const t = e.target instanceof Node ? e.target : null
+      if (!t) return
+      if (moreRef.current?.contains(t) || moreBtnRef.current?.contains(t)) return
+      setMoreOpen(false)
+    }
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('mousedown', onDown)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('mousedown', onDown)
+    }
+  }, [moreOpen])
 
   const candidates: Candidate[] = useMemo(() => {
     if (!query) return []
@@ -397,17 +420,20 @@ export function Composer({
             ＋
           </button>
 
-          <button type="button" className="composer__chip" title="把草稿改写成更可执行的指令" onClick={() => void polish()} disabled={busy || spilling || !draft.trim()}>
-            {busy ? <Spinner /> : '✨'} 优化指令
-          </button>
-
-          <button type="button" className="composer__chip" title="把早期消息折叠成检查点（先预览估算再压缩）" onClick={() => void compact()} disabled={busy || spilling || running}>
-            压缩上下文
+          {/* 低频操作收进二级菜单：主视图只留输入框 / 发送·停止 / 附件。 */}
+          <button
+            ref={moreBtnRef}
+            type="button"
+            className={`composer__chip composer__chip--more${moreOpen ? ' composer__chip--open' : ''}`}
+            title="更多操作：优化指令 / 压缩上下文 / 会话模型"
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            onClick={() => setMoreOpen((v) => !v)}
+          >
+            ⋯
           </button>
 
           <span className="composer__grow" />
-
-          {modelMenu.chip}
 
           {running ? (
             <>
@@ -455,6 +481,49 @@ export function Composer({
               {c.hint ? <small>{c.hint.slice(0, 24)}</small> : null}
             </button>
           ))}
+        </div>
+      ) : null}
+
+      {moreOpen ? (
+        <div className="composer__menu composer__more" role="menu" aria-label="更多操作" ref={moreRef}>
+          <button
+            type="button"
+            role="menuitem"
+            title="会话模型与思考等级：只作用当前会话"
+            onClick={() => {
+              setMoreOpen(false)
+              modelMenu.open()
+            }}
+          >
+            <span aria-hidden="true">⚡</span>
+            <span>会话模型：{modelMenu.summary}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            title="把草稿改写成更可执行的指令"
+            disabled={busy || spilling || !draft.trim()}
+            onClick={() => {
+              setMoreOpen(false)
+              void polish()
+            }}
+          >
+            <span aria-hidden="true">✨</span>
+            <span>优化指令</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            title="把早期消息折叠成检查点（先预览估算再压缩）"
+            disabled={busy || spilling || running}
+            onClick={() => {
+              setMoreOpen(false)
+              void compact()
+            }}
+          >
+            <span aria-hidden="true">⇣</span>
+            <span>压缩上下文</span>
+          </button>
         </div>
       ) : null}
 

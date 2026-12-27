@@ -15,9 +15,15 @@
  * 所以「哪一块会被解释成 Markdown」是可预期的：只有 `text` / `md`。
  *
  * 不截断、不折叠：结论卡是交付物本身（见 `finish.rs` 的「不截断」段）。
+ * 例外是 `files` 的「智能折叠」：变更行数 < 5 的小改动（文档、配置）默认收起，按钮可展开——
+ * 折叠只影响初始可见性，原文一字不丢。
  */
+import { useState } from 'react'
+
+import { Button } from '../../components/kit'
 import { renderMarkdown } from '../../text/md'
-import { statusLabel, type BlockView, type Report } from './report-plan'
+import { CodeText } from './Code'
+import { foldFiles, SMALL_CHANGE_LINES, statusLabel, type BlockView, type CheckItem, type FileItem, type Report } from './report-plan'
 
 /** 检查项的记号：通过 / 不通过 / 只报读数。 */
 const CHECK_MARK = { true: '✓', false: '✗' } as const
@@ -54,58 +60,9 @@ function Body({ block, onPeek }: { block: BlockView; onPeek?: (path: string, lin
         </ul>
       )
     case 'checks':
-      return (
-        <div className="report__checks">
-          {block.items.map((it, i) => (
-            <div className="report__check" key={i} data-ok={it.ok === undefined ? undefined : it.ok ? 'true' : 'false'}>
-              <span className="report__mark" aria-hidden="true">
-                {it.ok === undefined ? '·' : CHECK_MARK[it.ok ? 'true' : 'false']}
-              </span>
-              {/* 标签 + 读数放同一个格子再各自换行：三列栅格时第三列 `max-content` 会把标签列
-                  挤成 1 字宽的竖排（长读数如「13/13 文件全绿（…）」实测把整行压成竖文）。 */}
-              <span className="report__checkbody">
-                <span className="report__label">{it.label}</span>
-                {it.value ? <code className="report__value">{it.value}</code> : null}
-              </span>
-            </div>
-          ))}
-        </div>
-      )
+      return <Checks items={block.items} />
     case 'files':
-      return (
-        <div className="report__files">
-          {block.items.map((it, i) => {
-            const inner = (
-              <>
-                <code className="report__path">
-                  {it.path}
-                  {it.line === undefined ? '' : `:${it.line}`}
-                </code>
-                <span className="report__nums">
-                  {/* 0 不画符号：纯新增文件的 `del` 就是 0，`−0` 是噪声（后端 `line_diff` 会给 0）。 */}
-                  {it.add ? <span className="tool__add">+{it.add}</span> : null}
-                  {it.del ? <span className="tool__del">−{it.del}</span> : null}
-                </span>
-              </>
-            )
-            return onPeek ? (
-              <button
-                type="button"
-                className="report__file report__file--peek"
-                key={i}
-                title="点开预览改动位置附近的原文"
-                onClick={() => onPeek(it.path, it.line)}
-              >
-                {inner}
-              </button>
-            ) : (
-              <div className="report__file" key={i}>
-                {inner}
-              </div>
-            )
-          })}
-        </div>
-      )
+      return <Files items={block.items} onPeek={onPeek} />
     case 'kv':
       return (
         <dl className="report__kv">
@@ -146,7 +103,9 @@ function Body({ block, onPeek }: { block: BlockView; onPeek?: (path: string, lin
       return (
         <div className="report__codewrap">
           {block.lang ? <span className="report__lang">{block.lang}</span> : null}
-          <pre className="report__code">{block.text}</pre>
+          <pre className="report__code">
+            <CodeText text={block.text} lang={block.lang} />
+          </pre>
         </div>
       )
     case 'note':
@@ -158,6 +117,120 @@ function Body({ block, onPeek }: { block: BlockView; onPeek?: (path: string, lin
     default:
       return assertNever(block)
   }
+}
+
+/**
+ * 检查项清单：✓ 绿 / ✗ 红 / · 灰；带 `detail` 的行整行可点，展开后在同处显示完整日志
+ * （同一时刻只开一行，再点收起）。
+ *
+ * 守的失败模式：明细只在模型写 `detail` 时出现（模型没写就不给「点了什么都没有」的按钮）。
+ */
+function Checks({ items }: { items: CheckItem[] }) {
+  const [open, setOpen] = useState<number | null>(null)
+  return (
+    <div className="report__checks">
+      {items.map((it, i) => {
+        const okState = it.ok === undefined ? undefined : it.ok ? 'true' : 'false'
+        const mark = it.ok === undefined ? '·' : CHECK_MARK[it.ok ? 'true' : 'false']
+        const head = (
+          <>
+            <span
+              className="report__mark"
+              aria-hidden="true"
+              title={it.ok === undefined ? '读数' : it.ok ? '通过' : '未通过'}
+            >
+              {mark}
+            </span>
+            {/* 标签 + 读数放同一个格子再各自换行：三列栅格时第三列 `max-content` 会把标签列
+                挤成 1 字宽的竖排（长读数如「13/13 文件全绿（…）」实测把整行压成竖文）。 */}
+            <span className="report__checkbody">
+              <span className="report__label">{it.label}</span>
+              {it.value ? <code className="report__value">{it.value}</code> : null}
+            </span>
+          </>
+        )
+        const detail = it.detail
+        if (!detail) {
+          return (
+            <div className="report__check" key={i} data-ok={okState}>
+              {head}
+            </div>
+          )
+        }
+        const isOpen = open === i
+        return (
+          <div className="report__checkitem" key={i}>
+            <button
+              type="button"
+              className="report__check report__check--toggle"
+              data-ok={okState}
+              aria-expanded={isOpen}
+              title={isOpen ? '收起详细日志' : '展开详细日志'}
+              onClick={() => setOpen(isOpen ? null : i)}
+            >
+              {head}
+            </button>
+            {isOpen ? <pre className="report__checkdetail">{detail}</pre> : null}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/**
+ * 改动文件列表：默认只列主要改动（`add + del ≥ 5`），小改动（文档 / 配置）收进「展开」按钮。
+ * 判据在 `report-plan.ts::foldFiles`（`gates/report-card.test.mjs` 把守）；完全展开后按原顺序全列。
+ */
+function Files({
+  items,
+  onPeek,
+}: {
+  items: FileItem[]
+  onPeek?: (path: string, line?: number) => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const { shown, folded } = foldFiles(items)
+  const visible = expanded ? items : shown
+  return (
+    <div className="report__files">
+      {visible.map((it, i) => {
+        const inner = (
+          <>
+            <code className="report__path">
+              {it.path}
+              {it.line === undefined ? '' : `:${it.line}`}
+            </code>
+            <span className="report__nums">
+              {/* 0 不画符号：纯新增文件的 `del` 就是 0，`−0` 是噪声（后端 `line_diff` 会给 0）。 */}
+              {it.add ? <span className="tool__add">+{it.add}</span> : null}
+              {it.del ? <span className="tool__del">−{it.del}</span> : null}
+            </span>
+          </>
+        )
+        return onPeek ? (
+          <button
+            type="button"
+            className="report__file report__file--peek"
+            key={`${it.path}:${i}`}
+            title="点开预览改动位置附近的原文"
+            onClick={() => onPeek(it.path, it.line)}
+          >
+            {inner}
+          </button>
+        ) : (
+          <div className="report__file" key={`${it.path}:${i}`}>
+            {inner}
+          </div>
+        )
+      })}
+      {folded.length > 0 ? (
+        <Button size="sm" tone="ghost" className="report__fold" onClick={() => setExpanded((v) => !v)}>
+          {expanded ? '收起小改动' : `展开其余 ${folded.length} 个文件（变更 < ${SMALL_CHANGE_LINES} 行）`}
+        </Button>
+      ) : null}
+    </div>
+  )
 }
 
 export function ReportCard({

@@ -38,8 +38,8 @@ import { asString } from '../../text/fmt'
 export const BLOCK_KINDS = ['text', 'list', 'checks', 'files', 'kv', 'table', 'code', 'md', 'note'] as const
 export type BlockKind = (typeof BLOCK_KINDS)[number]
 
-/** `checks` 的一条：`ok` 缺省 = 只报读数不判对错。 */
-export type CheckItem = { label: string; value?: string; ok?: boolean }
+/** `checks` 的一条：`ok` 缺省 = 只报读数不判对错；`detail` 是可选的可展开明细日志。 */
+export type CheckItem = { label: string; value?: string; ok?: boolean; detail?: string }
 /** `files` 的一条：行号与增删行数都是可缺省的读数。 */
 export type FileItem = { path: string; line?: number; add?: number; del?: number }
 /** `kv` 的一条。 */
@@ -179,6 +179,11 @@ function checkItems(v: unknown): CheckItem[] {
     const item: CheckItem = { label }
     if (it.value !== undefined && it.value !== null) item.value = asString(it.value).trim()
     if (typeof it.ok === 'boolean') item.ok = it.ok
+    // `detail`（可选）：完整日志 / 失败原因，前端点开这一行才显示。空白串当没写。
+    if (it.detail !== undefined && it.detail !== null) {
+      const detail = asString(it.detail).trim()
+      if (detail) item.detail = detail
+    }
     out.push(item)
   }
   return out
@@ -206,6 +211,31 @@ function fileItems(v: unknown): FileItem[] {
     out.push(item)
   }
   return out
+}
+
+/**
+ * 「改动文件」列表的智能折叠判据：变更行数（add + del）**小于**此值的文件默认收起。
+ * 阈值放这里而不是组件里：`gates/report-card.test.mjs` 直接 import 本函数跑真实实现。
+ */
+export const SMALL_CHANGE_LINES = 5
+
+/**
+ * 把 `files` 条目拆成「默认展示」与「默认折叠（小改动）」两组。
+ *
+ * 三条判定：
+ * - 变更行数 = `add + del`（缺省按 0）；**恰等于 5 算大改动**（「< 5」才折叠）；
+ * - 有主要文件也有小改动 → 只展开主要文件，小改动收进折叠组；
+ * - **全部都是小改动时不折**（否则卡片上只剩一个折叠按钮，一个文件名都不剩）。
+ */
+export function foldFiles(
+  items: FileItem[],
+  threshold = SMALL_CHANGE_LINES,
+): { shown: FileItem[]; folded: FileItem[] } {
+  const lines = (it: FileItem) => (it.add ?? 0) + (it.del ?? 0)
+  const major = items.filter((it) => lines(it) >= threshold)
+  const minor = items.filter((it) => lines(it) < threshold)
+  if (major.length === 0 || minor.length === 0) return { shown: items, folded: [] }
+  return { shown: major, folded: minor }
 }
 
 /** `kv` 条目：`{k, v}` 或紧凑的两元素数组 `["k", "v"]`（模型最常写的形态）。 */

@@ -234,6 +234,15 @@ t('⑬ 交付卡的检查项是「记号 + 一条正文」两列（读数长串�
   assert.match(body, /flex-wrap:\s*wrap/, '标签与读数必须能各自换行（放不下时读数落下一行）')
 })
 
+t('⑭ 模型回答不再画消息头行（流式每块都画、历史每轮只画一次 → 跳来跳去并叠出两枚）', () => {
+  // 真实缺陷（2026-12-27 操作者截图）：流式期一条消息里出现两枚「C coder 生成中」空头行，
+  // 落库后头行又只在每轮第一条 assistant 上出现——同一条消息在流式→落库瞬间头行凭空出现/消失。
+  // 修法是整块删掉模型回答的头行（时间戳一并去掉）；改回任何一处渲染即红。
+  assert.doesNotMatch(CSS, /\.msg__head\s*\{/, 'chat.css 不得再有 .msg__head 样式')
+  assert.doesNotMatch(read('src/features/chat/Message.tsx'), /msg__head/, '历史消息不得再画头行')
+  assert.doesNotMatch(read('src/features/chat/Chat.tsx'), /msg__head/, '流式文本块不得再画头行')
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {

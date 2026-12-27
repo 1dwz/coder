@@ -146,48 +146,35 @@
   font-size: var(--fs-xs);
 }
 
-/* ---- 模型切换弹层（对齐参考图：分段标签 / 紧凑列表 / 模型管理底栏 / 悬停详情卡） ---- */
-.composer__chip--model {
-  gap: 6px;
-  max-width: min(300px, 62vw);
+/* ---- 输入区「⋯」二级菜单（会话模型 / 优化指令 / 压缩上下文） ---- */
+.composer__chip--more {
+  justify-content: center;
+  min-width: 32px;
+  padding: 5px 10px;
+  font-size: var(--fs-md);
+  line-height: 1.1;
 }
 
 .composer__chip--open,
-.composer__chip--model:hover {
+.composer__chip--more:hover {
   background: var(--hover);
   color: var(--text);
 }
 
-.composer__chipbolt {
-  flex: none;
-  color: var(--warn);
-  font-size: 13px;
-  line-height: 1;
+.composer__menu button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
-.composer__chip--override .composer__chiptext {
-  color: var(--text);
-  font-weight: 600;
+.composer__more {
+  width: min(300px, calc(100vw - 32px));
 }
 
-.composer__chiptext {
+.composer__more button span:last-child {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.composer__chiplvl {
-  flex: none;
-  color: var(--text-dim);
-  font-size: var(--fs-xs);
-}
-
-.composer__caret {
-  flex: none;
-  margin-left: -2px;
-  font-size: 10px;
-  line-height: 1;
-  color: var(--text-faint);
 }
 
 .composer__menu.modelmenu {

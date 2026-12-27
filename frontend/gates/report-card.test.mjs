@@ -1,0 +1,121 @@
+/**
+ * 门禁：结论卡（`report-plan.ts` + `ReportCard.tsx`）的两处交互判据。
+ *
+ * ① `files` 智能折叠（`foldFiles`）：变更行数 < 5 的文件默认收起，恰好 5 算大改动；
+ *    全是小改动时不折（否则卡片上只剩按钮、没有一个文件名）。
+ * ② `checks` 的可选明细 `detail`：归一后保留（去首尾空白）、空白串当没写。
+ * ③ 静态接线：`ReportCard.tsx` 真的用了 `foldFiles` 与 `aria-expanded`（逻辑在、组件不接 = 假绿）。
+ */
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { registerHooks } from 'node:module'
+
+/**
+ * `report-plan.ts` 里是 Vite 风格的无扩展名相对导入（`'../../text/fmt'`），Node ESM 不会自动补 `.ts`。
+ * 这道门禁要跑真实实现，所以注册一个只补 `.ts` 的解析钩子（只在解析失败时兜底，不改变其它语义）。
+ */
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    try {
+      return nextResolve(specifier, context)
+    } catch (e) {
+      if (specifier.startsWith('.') && !/\.[a-z]+$/i.test(specifier)) {
+        return nextResolve(`${specifier}.ts`, context)
+      }
+      throw e
+    }
+  },
+})
+
+const { foldFiles, planReport, SMALL_CHANGE_LINES } = await import('../src/features/chat/report-plan.ts')
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
+const CARD_SRC = readFileSync(join(ROOT, 'src/features/chat/ReportCard.tsx'), 'utf8')
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+const f = (path, add, del) => ({ path, add, del })
+
+t('① 阈值是 5：恰好 5 行算大改动，4 行折叠', () => {
+  assert.equal(SMALL_CHANGE_LINES, 5)
+  const { shown, folded } = foldFiles([f('big.rs', 3, 2), f('small.md', 2, 2)])
+  assert.deepEqual(shown.map((x) => x.path), ['big.rs'])
+  assert.deepEqual(folded.map((x) => x.path), ['small.md'])
+})
+
+t('② 混合列表保留原顺序拆两半（缺 add/del 按 0）', () => {
+  const items = [
+    f('docs/a.md', 1, 0),
+    f('src/a.rs', 8, 2),
+    f('config.json', 0, 0),
+    { path: 'src/b.rs' },
+    f('src/c.rs', 0, 9),
+  ]
+  const { shown, folded } = foldFiles(items)
+  assert.deepEqual(shown.map((x) => x.path), ['src/a.rs', 'src/c.rs'])
+  assert.deepEqual(folded.map((x) => x.path), ['docs/a.md', 'config.json', 'src/b.rs'])
+  // 原数组不被修改
+  assert.equal(items.length, 5)
+})
+
+t('③ 全是小改动时不折（否则卡片只剩一个按钮）', () => {
+  const items = [f('a.md', 1, 0), f('b.yml', 0, 2)]
+  const { shown, folded } = foldFiles(items)
+  assert.deepEqual(shown, items)
+  assert.deepEqual(folded, [])
+})
+
+t('④ 全是大改动时也没有折叠按钮', () => {
+  const items = [f('a.rs', 10, 0), f('b.rs', 0, 5)]
+  const { shown, folded } = foldFiles(items)
+  assert.deepEqual(shown, items)
+  assert.deepEqual(folded, [])
+})
+
+t('⑤ checks 的 detail 保留（去首尾空白、换行保留），空白当没写', () => {
+  const report = planReport({
+    status: 'done',
+    blocks: [
+      {
+        t: 'checks',
+        items: [
+          { label: 'cargo test', value: '1195 passed', ok: true, detail: '  running 1195 tests\n  ok  ' },
+          { label: '空明细', detail: '   ' },
+          { label: '无明细', ok: false },
+        ],
+      },
+    ],
+  })
+  const block = report.blocks[0]
+  assert.equal(block.kind, 'checks')
+  assert.equal(block.items[0].detail, 'running 1195 tests\n  ok')
+  assert.equal('detail' in block.items[1], false, '空白 detail 不得保留（会画出点开没内容的按钮）')
+  assert.equal('detail' in block.items[2], false)
+  assert.equal(block.items[2].ok, false)
+})
+
+t('⑥ ReportCard 真的接上了折叠与展开（静态不变量）', () => {
+  assert.match(CARD_SRC, /foldFiles\(items\)/, 'ReportCard 必须调用 foldFiles')
+  assert.match(CARD_SRC, /expanded \? items : shown/, '展开后按原顺序全列')
+  assert.match(CARD_SRC, /aria-expanded=\{isOpen\}/, '带明细的检查项必须有 aria-expanded')
+  assert.match(CARD_SRC, /report__checkdetail/, '展开区必须渲染明细')
+})
+
+let failed = 0
+for (const [name, fn] of cases) {
+  try {
+    fn()
+    console.log(`  ok  ${name}`)
+  } catch (e) {
+    failed++
+    console.error(`  FAIL ${name}\n       ${String(e.message).replace(/\n/g, '\n       ')}`)
+  }
+}
+if (failed > 0) {
+  console.error(`report-card: ${failed}/${cases.length} 失败`)
+  process.exit(1)
+}
+console.log(`report-card: 全部 ${cases.length} 个用例通过`)

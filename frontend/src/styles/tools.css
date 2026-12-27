@@ -186,8 +186,8 @@
   margin: 0;
   padding: 14px 16px;
   border-radius: var(--r-md);
-  background: var(--bg);
-  border: 1px solid var(--line);
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
   line-height: 1.6;
@@ -200,8 +200,8 @@
 
 .diff {
   border-radius: var(--r-md);
-  border: 1px solid var(--line);
-  background: var(--bg);
+  border: 1px solid var(--code-border);
+  background: var(--code-bg);
   overflow: auto;
   max-height: 46vh;
   font-family: var(--font-mono);
@@ -259,7 +259,7 @@
   padding: 10px 14px;
   border-radius: var(--r-md) var(--r-md) 0 0;
   background: var(--surface-2);
-  border: 1px solid var(--line);
+  border: 1px solid var(--code-border);
   border-bottom: 0;
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
@@ -276,8 +276,8 @@
 .term__out {
   padding: 10px 14px;
   border-radius: 0 0 var(--r-md) var(--r-md);
-  border: 1px solid var(--line);
-  background: var(--bg);
+  border: 1px solid var(--code-border);
+  background: var(--code-bg);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
   line-height: 1.6;

@@ -12,6 +12,7 @@ import { useState } from 'react'
 
 import { asRecord, asString, diffLines, diffStats, fmtDuration, type DiffRow } from '../../text/fmt'
 import { Elapsed } from './Elapsed'
+import { CodeText } from './Code'
 import { planFromTool, reportTitle, statusLabel } from './report-plan'
 import { ReportCard } from './ReportCard'
 import { parseEnvelope, planTool, type ToolView } from './tool-result'
@@ -232,7 +233,11 @@ function TermBody({ v }: { v: Extract<ToolView, { kind: 'term' }> }) {
   const hasExitLine = v.failed || (v.exitCode !== undefined && v.exitCode !== 0)
   return (
     <>
-      {v.command ? <div className="term__cmd">{v.command}</div> : null}
+      {v.command ? (
+        <div className="term__cmd">
+          <CodeText text={v.command} forceScript />
+        </div>
+      ) : null}
       <pre className={`term__out${v.failed ? ' term__out--err' : ''}${v.command ? '' : ' term__out--solo'}`}>
         {clampText(output)}
       </pre>

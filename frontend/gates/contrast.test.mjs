@@ -137,6 +137,42 @@ t('③ 用户气泡与页底分得开（气泡靠底色而不是边框）', () =
   assert.deepEqual(bad, [], `气泡与页底几乎同色（看起来像没有气泡）：\n  ${bad.join('\n  ')}`)
 })
 
+t('④ 语法高亮每个颜色在每套主题下对代码底达 AA（≥4.5）', () => {
+  const SYN = ['--syn-kw', '--syn-str', '--syn-com', '--syn-var', '--syn-num', '--syn-op']
+  const bad = []
+  for (const name of THEMES) {
+    const table = vars(themeBlock(name))
+    const codeBg = resolve(table.get('--code-bg'), table)
+    assert.ok(codeBg, `${name}: --code-bg 解析不出颜色`)
+    for (const key of SYN) {
+      const ink = resolve(table.get(key), table)
+      if (!ink) {
+        bad.push(`${name}: ${key} 在 tokens.css 里缺定义（会掉回默认色）`)
+        continue
+      }
+      const r = ratio(ink, codeBg)
+      if (r < 4.5) bad.push(`${name}: ${key} ${hex(ink)} on --code-bg ${hex(codeBg)} = ${r.toFixed(2)} < 4.5`)
+    }
+  }
+  assert.deepEqual(bad, [], `语法高亮对比度不达 WCAG AA：\n  ${bad.join('\n  ')}`)
+})
+
+t('⑤ 代码块与卡片/页底分得开（代码底 + 边框都能辨）', () => {
+  const bad = []
+  for (const name of THEMES) {
+    const table = vars(themeBlock(name))
+    const surface = resolve(table.get('--surface'), table)
+    const codeBg = resolve(table.get('--code-bg'), table)
+    const border = resolve(table.get('--code-border'), table)
+    assert.ok(surface && codeBg && border, `${name}: --surface/--code-bg/--code-border 解析不出颜色`)
+    const bgR = ratio(codeBg, surface)
+    const borderR = ratio(border, surface)
+    if (bgR < 1.1) bad.push(`${name}: --code-bg / --surface = ${bgR.toFixed(2)}`)
+    if (borderR < 1.3) bad.push(`${name}: --code-border / --surface = ${borderR.toFixed(2)}（边框看不出来）`)
+  }
+  assert.deepEqual(bad, [], `代码块与卡片分不开：\n  ${bad.join('\n  ')}`)
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {

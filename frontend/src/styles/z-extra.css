@@ -109,8 +109,8 @@
   overflow: auto;
   padding: 8px 0;
   border-radius: var(--r-md);
-  border: 1px solid var(--line);
-  background: var(--surface-2);
+  border: 1px solid var(--code-border);
+  background: var(--code-bg);
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   line-height: 1.55;

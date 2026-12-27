@@ -96,7 +96,8 @@ pub fn report_contract() -> &'static str {
      - md: {\"t\":\"md\",\"title\":\"细节\",\"v\":\"Markdown 正文\"}\n\
      - note: {\"t\":\"note\",\"tone\":\"warn\",\"v\":\"需要注意的一句\"}\n\
      title 可选；tone 取 info | ok | warn | err。items 的写法随 t 变：list 直接写字符串，\
-     checks / files / kv 写对象（字段见上）。\n\
+     checks / files / kv 写对象（字段见上）。checks 的条目可以带可选的 `detail`（完整日志或失败原因，\
+     前端点开这一行才展开）。\n\
      **blocks 直接写成 JSON 数组**：不要再把它包成字符串，也不要只写一个块对象。"
 }
 
@@ -121,7 +122,7 @@ pub fn blocks_schema() -> crate::tools::schema::Schema {
         (
             "items",
             array(any()).desc(
-                "list：字符串数组（[\"a\",\"b\"]）；checks：{label, value?, ok?}；files：**由宿主按真实工具改动生成，不要自己写**；kv：{k, v}",
+                "list：字符串数组（[\"a\",\"b\"]）；checks：{label, value?, ok?, detail?}；files：**由宿主按真实工具改动生成，不要自己写**；kv：{k, v}",
             ),
             false,
         ),
@@ -511,6 +512,9 @@ fn list_item(item: &Value) -> Option<Value> {
 }
 
 /// 归一化一个 `checks` 条目。字符串退化成「只有标签的检查项」：比整条丢掉更接近模型本意。
+///
+/// `detail`（可选）：完整日志 / 失败原因，前端点开那一行才展开。空白串当没写（否则前端会
+/// 画出「点开什么都没有」的按钮）；内部换行原样保留（日志是多行的）。
 fn check_item(item: &Value) -> Option<Value> {
     match item {
         Value::Object(o) => {
@@ -521,6 +525,12 @@ fn check_item(item: &Value) -> Option<Value> {
             }
             if let Some(ok) = o.get("ok").and_then(|b| b.as_bool()) {
                 m["ok"] = json!(ok);
+            }
+            if let Some(detail) = o.get("detail") {
+                let detail = norm_text(&value_text(detail));
+                if !detail.is_empty() {
+                    m["detail"] = json!(detail);
+                }
             }
             Some(m)
         }

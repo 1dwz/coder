@@ -288,14 +288,9 @@ export function Chat({
             if (b.kind === 'text') {
               return (
                 <div className="msg msg--ai" key={it.key}>
-                  {/* 流式期不往头行右端放「生成中」：那行是时间戳的位置，单独跟一个状态词既读不出
-                      层级、又被自动边距推到整行最右。状态统一由列尾的 `.live-status` 说一次。 */}
-                  <div className="msg__head">
-                    <span className="avatar" aria-hidden="true">
-                      C
-                    </span>
-                    <span className="msg__name">coder</span>
-                  </div>
+                  {/* 不画「头像 + coder」头行：流式期每个 live 文本块都画一遍，而历史行只在
+                      每轮第一条 assistant 上画一次——头行会凭空出现/消失并在相邻块叠出两枚。
+                      状态统一由列尾的 `.live-status` 说一次。 */}
                   <div className="md" style={{ whiteSpace: 'pre-wrap' }}>
                     {b.text}
                   </div>
@@ -452,7 +447,7 @@ function RowView({
   if (row.kind === 'user')
     return <UserMessage m={row.m} pending={row.pending} onEdit={row.pending ? undefined : onEdit} />
   if (row.kind === 'inserted') return <UserMessage m={row.m} inserted pending={row.pending} />
-  if (row.kind === 'assistant') return <AssistantMessage m={row.m} head={row.head} />
+  if (row.kind === 'assistant') return <AssistantMessage m={row.m} />
   if (row.kind === 'notice') return <NoticeRow m={row.m} label={row.label} pending={row.pending} />
   if (row.kind === 'ckpt') return <CheckpointRow m={row.m} earlier={checkpoint ?? undefined} />
   void session
