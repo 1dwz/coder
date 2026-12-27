@@ -9,7 +9,8 @@
      变量 / 关键字 / 数字 / 运算符），围栏代码块（`md.ts`）、命令卡命令行与交付卡 `code` 块上色；
      颜色全走 `--syn-*` 令牌，三套主题对 `--code-bg` 均达 WCAG AA（`contrast.test.mjs` ④；
      `gates/highlight.test.mjs` 守不丢字符 / HTML 转义 / 类名一致）。搜索卡折叠行右侧空白展示
-     搜索关键词与命中计数（`searchSummary`，运行中显示「搜索中…」）。
+     搜索关键词与命中计数（`searchSummary`，运行中显示「搜索中…」）；`read_file` 折叠行在路径后
+     显示本次读取的行范围（`1-100` / `150-200` / `1-end`，`tool-title.ts::readRange`）。
   3. **列表呼吸感**：右栏卡片内边距 14→16、待办行加内边距与 `line-height: 1.55`；交付卡检查项行距与
      间距加大。
   4. **交付卡 `files` 智能折叠**：变更行数（`add + del`）< 5 的文件默认收起，按钮可展开 / 收起

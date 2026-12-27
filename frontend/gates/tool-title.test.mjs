@@ -10,7 +10,7 @@
  */
 import assert from 'node:assert/strict'
 
-import { toolTitle } from '../src/features/chat/tool-title.ts'
+import { readRange, toolTitle } from '../src/features/chat/tool-title.ts'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -68,6 +68,23 @@ t('取不到任何字段：原始参数截断，不出 undefined', () => {
   assert.equal(toolTitle({ tool: 'run_command', args: 'plain-text-args' }), 'plain-text-args')
   assert.equal(toolTitle({ tool: 'run_command', args: {} }), '')
   assert.equal(toolTitle({ tool: 'run_command', args: null }), '')
+})
+
+t('read_file 折叠行行范围：1-100 / 150-200 / 1-end', () => {
+  assert.equal(readRange({ tool: 'read_file', args: { path: 'a.ts' } }), '1-end')
+  assert.equal(readRange({ tool: 'read_file', args: { path: 'a.ts', start_line: 150, end_line: 200 } }), '150-200')
+  assert.equal(readRange({ tool: 'read_file', args: { path: 'a.ts', start_line: 150 } }), '150-end')
+  assert.equal(readRange({ tool: 'read_file', args: { path: 'a.ts', end_line: 100 } }), '1-100')
+  // 模型会把行号写成数字串：与后端 parse_line_no 一样接受
+  assert.equal(readRange({ tool: 'read_file', args: { path: 'a.ts', start_line: '10', end_line: '11' } }), '10-11')
+  assert.equal(
+    readRange({ tool: 'read_file', args: JSON.stringify({ path: 'a.ts', start_line: 1, end_line: 100 }) }),
+    '1-100',
+  )
+  // 非 read_file / 参数解不开：不给范围（不猜）
+  assert.equal(readRange({ tool: 'search_code', args: { path: 'a.ts', start_line: 1, end_line: 100 } }), '')
+  assert.equal(readRange({ tool: 'read_file', args: 'not-json' }), '')
+  assert.equal(readRange({ tool: 'read_file', args: null }), '')
 })
 
 let failed = 0

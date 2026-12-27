@@ -16,7 +16,7 @@ import { CodeText } from './Code'
 import { planFromTool, reportTitle, statusLabel } from './report-plan'
 import { ReportCard } from './ReportCard'
 import { parseEnvelope, planTool, searchSummary, type ToolView } from './tool-result'
-import { toolTitle } from './tool-title'
+import { readRange, toolTitle } from './tool-title'
 
 export type ToolData = {
   tool: string
@@ -132,6 +132,7 @@ export function ToolCard({
   const diff = diffOf(data)
   const env = parseEnvelope(data.result)
   const plan = planTool(data, env)
+  const range = readRange(data)
   const durationMs = plan.durationMs ?? data.elapsedMs
   const stateLabel = data.status === 'running' ? '进行中' : data.status === 'error' ? '失败' : '完成'
 
@@ -159,6 +160,8 @@ export function ToolCard({
               </span>
             ) : null}
             {target ? <span className="tool__target">{target}</span> : null}
+            {/* read_file：把本次读取的行范围补在路径后面（1-100 / 150-200 / 1-end）。 */}
+            {range ? <span className="tool__sub">{range}</span> : null}
             {/* 搜索卡：把关键词 + 命中计数补在折叠行右侧的空白里（不展开也能看见）。 */}
             {plan.kind === 'search' ? <span className="tool__sub">{searchSummary(plan)}</span> : null}
           </span>
