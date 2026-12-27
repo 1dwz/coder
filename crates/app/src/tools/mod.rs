@@ -548,7 +548,8 @@ fn shell_defs() -> Vec<crate::contracts::ToolDef> {
              • ANSI 颜色转义会被剥掉，命令带的控制序列不进入结果\n\
              stdin 支持：命令需要输入时用 input 参数，如 {\"command\":\"grep ERROR\",\"input\":\"a\\nERROR b\\nc\"}\n\
              需要反复试错、多步编排或超过一行的命令：先用 write_file 落一个临时脚本（路径要确定性给出），再在同一轮调用本工具执行——写脚本与跑脚本必须放在同一轮发出，不得拆成两轮往返。\n\
-             超过 5 分钟的长任务请改用 background_run（用法见该工具说明）。\n\
+             **本工具是同步前台命令：会一直阻塞到进程退出或看门狗超时**。常驻、不会自己退出的进程（dev server / watch / serve / 任何服务）必须改用 background_run——用本工具跑它只会白等超时再被杀掉整棵进程树。\n\
+             预计超过 5 分钟的长任务也改用 background_run（用法见该工具说明）。\n\
              **顺手给 description**：一句话说明这条命令在做什么（15~40 字），它会成为命令卡折叠态的标题，             用户回看时不用读完整条命令。只在命令较长或意图不明显时写；`ls` 这种一目了然的可省略。
              PowerShell 语法：命令由 pwsh -Command 直接执行（argv 直传，无中间 shell），禁止嵌套 powershell/pwsh -NoProfile -Command \\\"...\\\" 包装——外层会把双引号内的 $ 变量先插值成空；含 $ 的字符串用单引号（如 '$f'、'$env:VAR'），字符串内需引号时用反引号转义（`\\\"），不要用反斜杠。",
             serde_json::json!({

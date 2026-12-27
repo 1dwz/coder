@@ -93,6 +93,28 @@ fn pipe_decoder_ps_finish保留非法字节后的合法尾部() {
     assert_eq!(tail, "bad", "非法字节丢弃、合法尾部原样保留: {tail:?}");
 }
 
+/// 超时回执必须把「常驻进程」指向 `background_run`。
+///
+/// 守的失败模式（操作者 2026-12 报「用执行命令跑后台指令直接卡死」）：同步命令撞
+/// 看门狗后只说「命令超时」，模型不知道是工具选错了，往往原地再跑一遍、再白等 60s。
+///
+/// 反向对照：把 `compose` 超时分支里那句 background_run 提示删掉 → 本用例即红。
+#[test]
+fn compose_超时回执把常驻进程指向background_run() {
+    let sh = ShellInfo {
+        name: "pwsh".into(),
+        program: std::path::PathBuf::from("pwsh"),
+        flag: "-Command",
+        is_powershell: true,
+    };
+    let t = compose(&sh, b"", b"", None, true, 60, false, None).0;
+    assert!(t.contains("命令超时"), "超时回执应标出超时: {t}");
+    assert!(
+        t.contains("常驻") && t.contains("background_run"),
+        "超时回执必须提示常驻进程改用 background_run: {t}"
+    );
+}
+
 /// 采集层截断必须显式告知：captured_overflow=true 时输出含「采集上限」提示，
 /// 否则超量输出被静默丢弃、统计低报真实数据量。
 #[test]

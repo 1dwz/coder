@@ -152,6 +152,41 @@ fn 后台任务描述不得引导启动后立刻background_wait() {
     );
 }
 
+/// `run_command` 必须把「常驻 / 不会自己退出的进程」指向 `background_run`。
+///
+/// 守的失败模式（操作者 2026-12 报「怎么用执行命令来执行后台命令，直接卡死」）：
+/// `npm run dev` 这类常驻进程被交给同步的 `run_command`，它会一直阻塞到 60s 看门狗
+/// 超时并杀掉整棵进程树，整轮白等。旧描述只说「超过 5 分钟的长任务改用 background_run」
+/// ——dev server 启动只要几秒，模型据此判断它不是「长任务」，于是掉进去。
+/// 同案的另一半是 `.coder/skills/frontend-dev-preview/SKILL.md` 里留着改名前的旧工具名
+/// （`bash-run-background` / `bash-wait-task`，仓里不存在），模型看到不存在的工具名后
+/// 退而选 `run_command`；那条在工作区文件里，没有机械门禁守着。
+///
+/// 反向对照：把描述里「常驻 / 不会自己退出 / 一直阻塞」那几句删掉 → 本用例即红。
+#[test]
+fn run_command描述必须把常驻进程指向background_run() {
+    let defs = tools::shell_defs();
+    let rc = defs
+        .iter()
+        .find(|t| t.name == "run_command")
+        .expect("run_command 描述必须存在");
+    assert!(
+        rc.description.contains("常驻") && rc.description.contains("不会自己退出"),
+        "run_command 描述必须点名「常驻 / 不会自己退出的进程」这一形态：{}",
+        rc.description
+    );
+    assert!(
+        rc.description.contains("一直阻塞"),
+        "run_command 描述必须说明它是同步阻塞的（模型以为它很快返回）：{}",
+        rc.description
+    );
+    assert!(
+        near(&rc.description, "常驻", "background_run", 80),
+        "run_command 描述必须在同一句里把常驻进程指向 background_run：{}",
+        rc.description
+    );
+}
+
 /// 已删除的契约字段不得出现在**发给模型的文字**里——描述、`items` 说明、续写/追问提示。
 ///
 /// 2026-11 删 `summary` 与 `report` 包装时，工具描述已清干净，但收尾追问仍写着

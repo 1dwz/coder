@@ -600,7 +600,10 @@ fn compose(
             Some(false) => "终止进程树的命令未成功，可能仍有残留进程",
             None => "已尝试终止整个进程树",
         };
-        text += &format!("\n\n[命令超时（{timeout}s），{tree}；进程未正常退出（无退出码）]");
+        text += &format!(
+            "\n\n[命令超时（{timeout}s），{tree}；进程未正常退出（无退出码）。\
+             若这是常驻、不会自己退出的进程（dev server / watch / 服务），改用 background_run 起]"
+        );
     } else if let Some(c) = exit {
         if c != 0 {
             text += &format!("\n\nExit code: {c}");
