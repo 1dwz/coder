@@ -4,7 +4,7 @@
  * 与拆分前唯一的可见差异：表单自己的错误（预览/创建失败）由容器顶部移到本组件内展示，
  * 仍渲染在 `{form ? …}` 之外，所以关闭表单后发生的失败也有一条出口。
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { api } from '../../../api/client'
 import { fmtAt } from '../../../text/fmt'
@@ -97,18 +97,24 @@ export function ScheduleForm({
   onCreated,
   editing,
   onEditingDone,
+  onRegisterCommit,
 }: {
   cwd: string | null
   onCreated: (message: string) => void
   /** 编辑已有排期时传它：表单直接以已保存值为初值，提交走 PATCH。 */
   editing?: ScheduleRow | null
   onEditingDone?: () => void
+  /** 把「保存当前草稿」的入口交给设置弹窗底部的「完成」（关闭设置时自动保存脏编辑）。 */
+  onRegisterCommit?: (fn: (() => Promise<boolean>) | null) => void
 }) {
   const [form, setForm] = useState<Form | null>(() => (editing ? formFromRow(editing) : null))
   const [preview, setPreview] = useState<SchedulePreview | null>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const isEdit = Boolean(editing)
+  // 打开时的初始值：用于判断「用户是否真的改过」，避免「完成」时把没改动的表单也 PATCH 一遍。
+  const initial = useRef<Form | null>(form)
+  const saveRef = useRef<() => Promise<boolean>>(async () => true)
 
   const fail = (e: unknown) =>
     setErr(e instanceof Error ? e.message : String(e))
@@ -138,8 +144,12 @@ export function ScheduleForm({
     }
   }
 
-  const create = async () => {
-    if (!form) return
+  /**
+   * 提交草稿（新建 / 保存共用）。返回 `true` = 已保存或本来就不需要保存（设置弹窗可关闭）；
+   * `false` = 校验 / 请求失败，错误已显示在表单内，设置弹窗不得关闭。
+   */
+  const save = async (): Promise<boolean> => {
+    if (!form) return true
     const { kind, spec } = draftOf(form)
     const problem = validateForm({
       title: form.title,
@@ -154,7 +164,7 @@ export function ScheduleForm({
     })
     if (problem) {
       setErr(problem)
-      return
+      return false
     }
     setBusy(true)
     setErr(null)
@@ -179,12 +189,28 @@ export function ScheduleForm({
       } else {
         onCreated(`已新建：${row.title}，下次 ${fmtAt(row.next_run_at)}`)
       }
+      return true
     } catch (e) {
       fail(e)
+      return false
     } finally {
       setBusy(false)
     }
   }
+  saveRef.current = save
+
+  // 设置弹窗底部「完成」/ Esc / 点遮罩关闭前，先问当前编辑表单是否要保存脏改动：
+  // 改了指令却只点「完成」时以前直接关掉丢修改（操作者 2026-12 报的「再次打开发现没变动」）。
+  useEffect(() => {
+    if (!isEdit || !onRegisterCommit) return
+    onRegisterCommit(async () => {
+      if (!form) return true
+      const dirty = JSON.stringify(form) !== JSON.stringify(initial.current)
+      if (!dirty) return true
+      return saveRef.current()
+    })
+    return () => onRegisterCommit(null)
+  }, [isEdit, onRegisterCommit])
 
   const draft = form ? draftOf(form) : null
   const expanded = form && form.kind === 'cron' && !form.advanced ? expandTimes(form.times) : []
@@ -388,7 +414,7 @@ export function ScheduleForm({
           </div>
 
           <div className="sched__actions">
-            <Button tone="primary" disabled={busy} onClick={() => void create()}>
+            <Button tone="primary" disabled={busy} onClick={() => void save()}>
               {busy ? (isEdit ? '保存中…' : '创建中…') : isEdit ? '保存' : '创建'}
             </Button>
             <Button

@@ -163,6 +163,22 @@ export function App() {
     setRenameErr(null)
   }, [])
 
+  // 设置弹窗底部「完成」/ Esc / 点遮罩：先让当前分区把未保存的表单（定时编辑）提交完，
+  // 保存失败时留在弹窗里露出错误，而不是直接关闭丢修改。
+  const settingsCommitRef = useRef<(() => Promise<boolean>) | null>(null)
+  const registerSettingsCommit = useCallback((fn: (() => Promise<boolean>) | null) => {
+    settingsCommitRef.current = fn
+  }, [])
+  const finishSettings = async () => {
+    const commit = settingsCommitRef.current
+    if (commit) {
+      const ok = await commit()
+      if (!ok) return
+    }
+    settingsCommitRef.current = null
+    go({ view: 'chat', id: currentId })
+  }
+
   // 模型弹窗底部「模型管理」：直接打开设置并切到「模型」分区（不走 URL 参数）。
   useEffect(() => {
     const onOpenSettings = (e: Event) => {
@@ -358,9 +374,9 @@ export function App() {
         <Modal
           wide
           title="设置"
-          onClose={() => go({ view: 'chat', id: currentId })}
+          onClose={() => void finishSettings()}
           footer={
-            <Button tone="primary" onClick={() => go({ view: 'chat', id: currentId })}>
+            <Button tone="primary" onClick={() => void finishSettings()}>
               完成
             </Button>
           }
@@ -377,6 +393,7 @@ export function App() {
             fontScale={fontScale}
             onFontScale={setFontScale}
             onOpenSession={(id) => go({ view: 'chat', id })}
+            registerCommit={registerSettingsCommit}
           />
         </Modal>
       ) : null}

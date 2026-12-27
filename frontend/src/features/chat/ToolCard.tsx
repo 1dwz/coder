@@ -10,11 +10,12 @@
  */
 import { useState } from 'react'
 
-import { asRecord, asString, diffLines, diffStats, fmtDuration, type DiffRow } from '../../text/fmt'
+import { fmtDuration, type DiffRow } from '../../text/fmt'
 import { Elapsed } from './Elapsed'
 import { CodeText } from './Code'
 import { planFromTool, reportTitle, statusLabel } from './report-plan'
 import { ReportCard } from './ReportCard'
+import { diffOf } from './tool-diff'
 import { parseEnvelope, planTool, searchSummary, type ToolView } from './tool-result'
 import { readRange, toolTitle } from './tool-title'
 
@@ -59,38 +60,6 @@ function metaOf(d: ToolData): { icon: string; verb: string } {
   return { icon: '◇', verb: view.replace(/^ex__/, '') }
 }
 
-type DiffInfo = { rows: DiffRow[]; add: number; del: number }
-
-function diffOf(d: ToolData): DiffInfo | null {
-  const view = d.view ?? d.tool
-  const a = asRecord(d.args)
-  const hunks: { before: string; after: string }[] = []
-  if (view === 'edit_file') {
-    if (Array.isArray(a.edits)) {
-      for (const e of a.edits) {
-        const r = asRecord(e)
-        hunks.push({ before: asString(r.old_string ?? ''), after: asString(r.new_string ?? '') })
-      }
-    } else if (typeof a.old_string === 'string' || typeof a.new_string === 'string') {
-      hunks.push({ before: asString(a.old_string ?? ''), after: asString(a.new_string ?? '') })
-    }
-  } else if (view === 'write_file') {
-    hunks.push({ before: '', after: asString(a.content ?? '') })
-  } else {
-    return null
-  }
-  if (hunks.length === 0) return null
-  const rows: DiffRow[] = []
-  for (const h of hunks) {
-    const r = diffLines(h.before, h.after)
-    // 多个 hunk 之间插一行省略，避免读成一处连续修改
-    if (rows.length > 0) rows.push({ k: 'ctx', no: 0, text: '⋯' })
-    rows.push(...r)
-  }
-  const { add, del } = diffStats(rows)
-  return { rows, add, del }
-}
-
 function clampText(t: string, max = 60_000): string {
   return t.length > max ? `${t.slice(0, max)}\n…（已截断，共 ${t.length} 字）` : t
 }
@@ -130,7 +99,7 @@ export function ToolCard({
       : emptyReport && report && report.authoritative
         ? statusLabel(report.status)
         : toolTitle(data)
-  const diff = diffOf(data)
+  const diff = diffOf(view, data.args)
   const env = parseEnvelope(data.result)
   const plan = planTool(data, env)
   const range = readRange(data)

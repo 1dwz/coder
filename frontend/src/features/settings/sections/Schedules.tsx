@@ -21,10 +21,12 @@ export function Schedules({
   sessionId,
   cwd,
   onOpenSession,
+  registerCommit,
 }: {
   sessionId: string | null
   cwd: string | null
   onOpenSession: (id: string) => void
+  registerCommit?: (fn: (() => Promise<boolean>) | null) => void
 }) {
   const { data, error, reload } = usePoll(() => api.schedules(), [], 8000)
   const [err, setErr] = useState<string | null>(null)
@@ -174,6 +176,7 @@ export function Schedules({
           key={editing.id}
           cwd={cwd}
           editing={editing}
+          onRegisterCommit={registerCommit}
           onCreated={(m) => {
             reload()
             say(m)

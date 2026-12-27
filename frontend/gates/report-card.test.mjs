@@ -30,6 +30,7 @@ registerHooks({
 })
 
 const { foldFiles, planFromTool, planReport, SMALL_CHANGE_LINES } = await import('../src/features/chat/report-plan.ts')
+const { diffOf } = await import('../src/features/chat/tool-diff.ts')
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const CARD_SRC = readFileSync(join(ROOT, 'src/features/chat/ReportCard.tsx'), 'utf8')
@@ -157,6 +158,31 @@ t('⑨ 自然语言回退预览：result / 整串 args 都能出卡', () => {
 
   const empty = planReport({ status: 'done' })
   assert.equal(empty.blocks.length, 0, '没有 blocks 也没有可回退文本时不得编造内容')
+})
+
+t('⑩ edit_file 批量 edits（oldText/newText）与 files[] 也计入 diff 读数', () => {
+  // 反向对照：改回只读 old_string/new_string → 本案的批量两条断言全红（原 bug：+0 −0）。
+  const batch = diffOf('edit_file', {
+    path: 'docs/a.md',
+    edits: [{ oldText: 'a\nb', newText: 'a\nB\nC' }],
+  })
+  assert.ok(batch, '批量 edits 应算出 diff')
+  assert.ok(batch.add >= 1 && batch.del >= 1, `批量 edits 不得是 +0 −0: ${JSON.stringify(batch)}`)
+
+  const files = diffOf('edit_file', {
+    files: [
+      { path: 'a.ts', edits: [{ oldText: 'x', newText: 'y' }] },
+      { path: 'b.ts', edits: [{ oldText: 'p\nq', newText: 'p\nq\nr' }] },
+    ],
+  })
+  assert.ok(files)
+  assert.ok(files.add >= 2 && files.del >= 1, `files[] 批量编辑要汇总: ${JSON.stringify(files)}`)
+
+  const legacy = diffOf('edit_file', { path: 'x.ts', old_string: 'one', new_string: 'two' })
+  assert.ok(legacy && legacy.add >= 1 && legacy.del >= 1)
+  const alias = diffOf('edit_file', { path: 'x.ts', search: 'foo', replace: 'bar' })
+  assert.ok(alias && alias.add >= 1 && alias.del >= 1)
+  assert.equal(diffOf('edit_file', { path: 'x.ts' }), null, '没有可 diff 的编辑时返回 null，不画 +0 −0')
 })
 
 let failed = 0

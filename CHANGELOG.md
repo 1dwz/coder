@@ -1,5 +1,18 @@
 # 变更记录
 
+- **修复：设置 → 定时 → 编辑表单改完指令点「完成」不保存（2026-12-28）**。
+
+  设置弹窗底部「完成」（以及 Esc / 点遮罩）以前直接关闭弹窗，不提交内联的定时任务编辑表单，
+  再次打开看到旧值。现在 `ScheduleForm` 把待提交的脏编辑注册给设置弹窗：关闭前先走与「保存」
+  按钮同一个 `save()`，保存成功再关；校验/请求失败时留在弹窗并显示错误。没改过时不发无意义的 PATCH。
+
+- **修复：编辑文件工具卡显示 `+0 −0`（2026-12-28）**。
+
+  `ToolCard` 的 diff 只读了 `old_string` / `new_string`，而 `edit_file` 的批量参数是
+  `edits[{oldText, newText}]` 与 `files[]`（后端还容忍 `search`/`find`、`replacement`/`replace`），
+  导致绝大多数编辑卡增删行数为 0。diff 计算抽到纯模块 `features/chat/tool-diff.ts` 并覆盖全部
+  参数形状；`report-card.test.mjs` ⑥ 直接 import 真实现守回归。
+
 - **`finish_task` 小模型友好：支持 `result` 自然语言回退、可省 status、宽容块形状与可执行错误提示（2026-12-28）**。
 
   1. 参照主流完成工具（Roo Code `attempt_completion` / Gemini CLI `complete_task` 只收单个 `result` 字符串；

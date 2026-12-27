@@ -34,6 +34,7 @@ export function Settings({
   fontScale,
   onFontScale,
   onOpenSession,
+  registerCommit,
 }: {
   tab: SettingsTab
   onTab: (t: SettingsTab) => void
@@ -49,6 +50,8 @@ export function Settings({
   onFontScale: (v: number) => void
   /** 「立即运行」建出新会话后跳过去（不在设置里凭空展示一条别的会话）。 */
   onOpenSession: (id: string) => void
+  /** 当前分区把「保存未提交表单」的入口挂给设置弹窗底部「完成」（定时编辑用）。 */
+  registerCommit?: (fn: (() => Promise<boolean>) | null) => void
 }) {
   return (
     <div className="set">
@@ -82,7 +85,12 @@ export function Settings({
         {tab === 'preview' ? <Preview cwd={cwd} sessionId={sessionId} /> : null}
         {tab === 'ext' ? <Extensions sessionId={sessionId} cwd={cwd} /> : null}
         {tab === 'schedules' ? (
-          <Schedules sessionId={sessionId} cwd={cwd} onOpenSession={onOpenSession} />
+          <Schedules
+            sessionId={sessionId}
+            cwd={cwd}
+            onOpenSession={onOpenSession}
+            registerCommit={registerCommit}
+          />
         ) : null}
         {tab === 'runtime' ? (
           <Runtime sessionId={sessionId} onOpenSession={onOpenSession} />
