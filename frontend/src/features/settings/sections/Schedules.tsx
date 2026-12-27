@@ -12,6 +12,7 @@ import { useState } from 'react'
 import { api } from '../../../api/client'
 import { fmtAt, fmtRelative } from '../../../text/fmt'
 import { usePoll } from '../../../state/hooks'
+import type { ScheduleRow } from '../../../api/types'
 import { describeSpec } from '../schedule-draft'
 import { Badge, Button, IconButton } from '../../../components/kit'
 import { ScheduleForm } from './ScheduleForm'
@@ -30,6 +31,7 @@ export function Schedules({
   const [notice, setNotice] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [confirmId, setConfirmId] = useState<string | null>(null)
+  const [editing, setEditing] = useState<ScheduleRow | null>(null)
 
   const rows = data?.tasks ?? []
   const limit = data?.limit ?? 0
@@ -139,6 +141,15 @@ export function Schedules({
                   size="sm"
                   tone="ghost"
                   disabled={busyId === s.id}
+                  title="编辑标题 / 工作目录 / 指令 / 排期"
+                  onClick={() => setEditing(s)}
+                >
+                  编辑
+                </Button>
+                <Button
+                  size="sm"
+                  tone="ghost"
+                  disabled={busyId === s.id}
                   onClick={() =>
                     void act(
                       s.id,
@@ -158,14 +169,28 @@ export function Schedules({
         ))}
       </section>
 
-      <ScheduleForm
-        cwd={cwd}
-        onCreated={(m) => {
-          // 与拆分前 `reload(); …; say(...)` 同序：先刷新列表，再给回执。
-          reload()
-          say(m)
-        }}
-      />
+      {editing ? (
+        <ScheduleForm
+          key={editing.id}
+          cwd={cwd}
+          editing={editing}
+          onCreated={(m) => {
+            reload()
+            say(m)
+          }}
+          onEditingDone={() => setEditing(null)}
+        />
+      ) : null}
+      {editing ? null : (
+        <ScheduleForm
+          cwd={cwd}
+          onCreated={(m) => {
+            // 与拆分前 `reload(); …; say(...)` 同序：先刷新列表，再给回执。
+            reload()
+            say(m)
+          }}
+        />
+      )}
     </>
   )
 }

@@ -8,8 +8,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { ApiError, api } from '../api/client'
-import { openRun, withStreamError, type LiveState } from '../api/sse'
+import { emptyLive, openRun, withStreamError, type LiveState } from '../api/sse'
 import type { Goal, Msg, QueueItem, SessionRow, Tokens } from '../api/types'
+import type { RunStatusView } from '../api/types.extra'
 import { freshData, freshError, pollKey } from './poll-key'
 
 export type Conn = 'online' | 'offline' | 'degraded'
@@ -69,19 +70,19 @@ export function usePoll<T>(
   }
 }
 
-/** 会话列表（3s 轮询：任务状态、排队数、未读都靠它对齐）。 */
-export function useSessions(): {
+/** 会话列表（3s 轮询：任务状态、排队数、未读都靠它对齐）。`limit` 撑大窗口时传入。 */
+export function useSessions(limit?: number): {
   sessions: SessionRow[]
   error: string | null
   conn: Conn
   reload: () => void
 } {
-  const { data, error, reload } = usePoll(() => api.sessions(), [], 3000)
+  const { data, error, reload } = usePoll(() => api.sessions(limit), [limit], 3000)
   const conn: Conn = error ? (data ? 'degraded' : 'offline') : 'online'
   return { sessions: data ?? [], error, conn, reload }
 }
 
-/** 一条会话的完整可见历史（含已提交但尚未落成消息的待生效补入输入）。 */
+/** 一条会话的可见历史（压缩点之后；含已提交但尚未落成消息的待生效补入输入）。 */
 export function useMessages(sid: string | null): {
   messages: Msg[]
   pendingInputs: Msg[]
@@ -90,7 +91,7 @@ export function useMessages(sid: string | null): {
 } {
   const { data, error, reload } = usePoll(
     async () =>
-      sid ? await api.messages(sid) : { messages: [], pending_inputs: [] },
+      sid ? await api.messages(sid, false) : { messages: [], pending_inputs: [] },
     [sid],
     0,
     Boolean(sid),
@@ -104,14 +105,50 @@ export function useMessages(sid: string | null): {
 }
 
 /**
+ * 含被压缩取代行的全量历史（`include_superseded=true`）。
+ *
+ * 只在用户点「加载更早的消息」后挂载（`enabled`），避免进会话就读上千行旧历史。
+ */
+export function useMessagesFull(
+  sid: string | null,
+  enabled: boolean,
+): { messages: Msg[]; loaded: boolean; error: string | null; reload: () => void } {
+  const { data, error, reload } = usePoll(
+    async () =>
+      sid ? await api.messages(sid, true) : { messages: [], pending_inputs: [] },
+    [sid],
+    0,
+    Boolean(sid) && enabled,
+  )
+  return {
+    messages: data?.messages ?? [],
+    loaded: data !== undefined,
+    error: enabled ? error : null,
+    reload,
+  }
+}
+
+/**
  * 订阅活跃 run 的事件流，并把它归约成 live 状态。
  *
  * **只在 runId 变化时重订阅**：`onPersist` 等回调走 ref，避免父组件每次渲染都重开
  * EventSource（每次重开都会 `since=0` 全量重放，长会话下是几 MB 流量）。
  */
+/** runStatus 的终态读数 → 前端 live 终态（不建流；历史正文改从 `/messages` 加载）。 */
+export function terminalLive(runId: string, st: RunStatusView): LiveState {
+  const status: LiveState['status'] =
+    st.status === 'done' ? 'done' : st.status === 'cancelled' ? 'cancelled' : 'error'
+  return {
+    ...emptyLive(runId),
+    status,
+    streamError: status === 'error' ? (st.error ?? '执行失败') : null,
+  }
+}
+
 export function useRun(
   runId: string | null,
   onEffect: (e: 'refetch' | 'sessions' | 'goal' | 'title') => void,
+  sessionId: string | null = null,
 ): {
   live: LiveState | null
   reloadToken: number
@@ -125,36 +162,135 @@ export function useRun(
   useEffect(() => {
     if (!runId) return undefined
     let active = true
-    const close = openRun(
-      runId,
-      (step) => {
+    let close: (() => void) | null = null
+    let probed = false
+    let terminalDone = false
+
+    const bumpRefetch = () => {
+      window.clearTimeout(refetchTimer.current)
+      refetchTimer.current = window.setTimeout(() => setReloadToken((t) => t + 1), 120)
+    }
+
+    const finishTerminal = (st: RunStatusView) => {
+      if (!active || terminalDone) return
+      terminalDone = true
+      setEntry({ runId, live: terminalLive(runId, st) })
+      effectRef.current('sessions')
+      bumpRefetch()
+    }
+
+    const connect = () => {
+      if (!active || close) return
+      close = openRun(
+        runId,
+        (step) => {
+          if (!active) return
+          setEntry({ runId, live: step.state })
+          if (step.state.status !== 'running') {
+            terminalDone = true
+            if (close) {
+              close()
+              close = null
+            }
+          }
+          let refetch = false
+          for (const e of step.effects) {
+            if (e === 'refetch') refetch = true
+            else effectRef.current(e)
+          }
+          if (refetch) bumpRefetch()
+        },
+        (msg) => {
+          if (!active) return
+          setEntry((prev) => ({
+            runId,
+            live: withStreamError(prev && prev.runId === runId ? prev.live : null, runId, msg),
+          }))
+        },
+      )
+    }
+
+    // 先问一次权威状态：已终态就不建流（终态 run 没有实时事件，历史正文由 /messages 加载）。
+    void api.runStatus(runId)
+      .then((st) => {
         if (!active) return
-        setEntry({ runId, live: step.state })
-        let refetch = false
-        for (const e of step.effects) {
-          if (e === 'refetch') refetch = true
-          else effectRef.current(e)
-        }
-        if (refetch) {
-          // 落库事件常常连着来（一轮多个块）：合并成一次重拉。
-          window.clearTimeout(refetchTimer.current)
-          refetchTimer.current = window.setTimeout(() => setReloadToken((t) => t + 1), 120)
-        }
-      },
-      (msg) => {
+        probed = true
+        if (st.terminal) finishTerminal(st)
+        else connect()
+      })
+      .catch(() => {
         if (!active) return
-        setEntry((prev) => ({
-          runId,
-          live: withStreamError(prev && prev.runId === runId ? prev.live : null, runId, msg),
-        }))
-      },
-    )
+        probed = true
+        connect()
+      })
+
+    // 页面回到前台 / 恢复网络时重新校正一次：后台标签页的 SSE 可能被节流/掐断。
+    const recheck = () => {
+      if (!active || !probed || terminalDone) return
+      if (typeof document !== 'undefined' && document.hidden) return
+      void api.runStatus(runId)
+        .then((st) => {
+          if (!active) return
+          if (st.terminal) {
+            if (close) {
+              close()
+              close = null
+            }
+            finishTerminal(st)
+          } else {
+            effectRef.current('sessions')
+          }
+        })
+        .catch(() => {
+          /* 探测失败不改变已有流 */
+        })
+    }
+    const onVisible = () => {
+      if (typeof document === 'undefined' || !document.hidden) recheck()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('online', recheck)
+    window.addEventListener('focus', recheck)
+
     return () => {
       active = false
       window.clearTimeout(refetchTimer.current)
-      close()
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('online', recheck)
+      window.removeEventListener('focus', recheck)
+      if (close) close()
     }
   }, [runId])
+
+  // 无已知 run 时探测最新 run：切会话/挂载/回前台若服务端已有活跃 run，重拉会话列表恢复订阅。
+  useEffect(() => {
+    if (!sessionId || runId) return undefined
+    let alive = true
+    const probe = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      void api.activeRun(sessionId)
+        .then((r) => {
+          if (!alive || !r.run) return
+          if (['pending', 'running', 'connecting'].includes(r.run.status)) {
+            effectRef.current('sessions')
+          }
+        })
+        .catch(() => {
+          /* 探测失败不制造噪声：sessions 轮询仍会给出读数 */
+        })
+    }
+    probe()
+    const onVisible = () => {
+      if (typeof document === 'undefined' || !document.hidden) probe()
+    }
+    window.addEventListener('online', probe)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      alive = false
+      window.removeEventListener('online', probe)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [sessionId, runId])
 
   // runId 变化后旧 live 立即作废（不等 effect 清空），避免切会话时把上一任务的块画在下一会话。
   const live = runId && entry && entry.runId === runId ? entry.live : null

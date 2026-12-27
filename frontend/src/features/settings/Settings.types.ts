@@ -4,6 +4,7 @@ export type SettingsTab =
   | 'models'
   | 'agents'
   | 'inventory'
+  | 'preview'
   | 'ext'
   | 'schedules'
   | 'runtime'

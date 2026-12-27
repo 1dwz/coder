@@ -12,6 +12,8 @@ import { fmtBytes } from '../../../text/fmt'
 import { usePoll } from '../../../state/hooks'
 import type { RuleRow, ToolRow } from '../../../api/types'
 import { Badge, Button, Field, Spinner } from '../../../components/kit'
+import { DynamicTools } from './DynamicTools'
+import { Skills } from './Skills'
 
 const APPLY_LABEL: Record<string, string> = {
   always: '总是注入',
@@ -166,6 +168,13 @@ export function Inventory({ sessionId }: { sessionId: string | null }) {
           </details>
         ))}
       </section>
+
+      <Skills sessionId={sessionId} />
+
+      <DynamicTools
+        dynamic={tools.data?.dynamic_tools ?? []}
+        onChanged={tools.reload}
+      />
     </>
   )
 }

@@ -102,7 +102,15 @@ function clampText(t: string, max = 60_000): string {
   return t.length > max ? `${t.slice(0, max)}\n…（已截断，共 ${t.length} 字）` : t
 }
 
-export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaultOpen?: boolean }) {
+export function ToolCard({
+  data,
+  defaultOpen = false,
+  onPeek,
+}: {
+  data: ToolData
+  defaultOpen?: boolean
+  onPeek?: (path: string, line?: number) => void
+}) {
   const view = data.view ?? data.tool
   // 交付结果（finish_task）本身就是最终答复：默认展开，不把交付物藏在一次点击后面。
   const [open, setOpen] = useState(defaultOpen || view === 'finish_task')
@@ -183,7 +191,7 @@ export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaul
             {typeof durationMs === 'number' && durationMs > 0 ? <span>{fmtDuration(durationMs)}</span> : null}
           </div>
           {diff ? <Diff rows={diff.rows} /> : null}
-          {hasReport && report ? <ReportCard report={report} /> : null}
+          {hasReport && report ? <ReportCard report={report} onPeek={onPeek} /> : null}
           {reportError ? <p className="notice notice--err">{reportError}</p> : null}
           {/* 失败但服务端没给文案：不能说成「成功但没有内容」，也不能静默。 */}
           {reportFailed && !reportError ? <p className="notice notice--err">调用未成功（未返回错误说明）</p> : null}

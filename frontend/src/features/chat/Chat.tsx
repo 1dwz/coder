@@ -3,16 +3,32 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { api } from '../../api/client'
 import { fmtClock } from '../../text/fmt'
-import { describeError } from '../../state/hooks'
+import { describeError, useMessagesFull } from '../../state/hooks'
 import { liveBlockLanded, type LiveState } from '../../api/sse'
 import { buildRows, type Row } from './rows'
 import type { Goal, LiveBlock, Msg, QueueItem, SessionRow } from '../../api/types'
-import { AssistantMessage, CheckpointRow, NoticeRow, ToolGroup, UserMessage } from './Message'
+import {
+  AssistantMessage,
+  CheckpointRow,
+  NoticeRow,
+  ToolGroup,
+  UserMessage,
+  type EarlierProps,
+} from './Message'
 import { AskCard, askOf } from './AskCard'
 import { ReasonCard } from './ReasonCard'
 import { Composer } from './Composer'
 import { Button, Spinner } from '../../components/kit'
 import { ToolCard, type ToolData } from './ToolCard'
+import { FilePeek } from './FilePeek'
+import { GoalBar } from './GoalBar'
+import { QueueBar } from './QueueBar'
+import {
+  checkpointDropped,
+  earlierBatch,
+  mergeEarlier,
+  type EarlierState,
+} from './earlier'
 
 export function Chat({
   session,
@@ -47,9 +63,23 @@ export function Chat({
   const pinned = useRef(true)
   const [atBottom, setAtBottom] = useState(true)
   const [retryErr, setRetryErr] = useState<string | null>(null)
-  const [queueActErr, setQueueActErr] = useState<string | null>(null)
+  const [peek, setPeek] = useState<{ path: string; line?: number } | null>(null)
+  const [loadedIds, setLoadedIds] = useState<number[]>([])
+  const pendingCenter = useRef<number | null>(null)
+  const full = useMessagesFull(session.id, loadedIds.length > 0)
+  const batches = useMemo(() => {
+    const map = new Map<number, Msg[]>()
+    if (full.messages.length === 0 || loadedIds.length === 0) return map
+    for (const id of loadedIds) map.set(id, earlierBatch(full.messages, id))
+    return map
+  }, [full.messages, loadedIds])
+  const merged = useMemo(() => mergeEarlier(messages, batches), [messages, batches])
+  const mergedIds = useMemo(() => new Set(merged.map((m) => m.id)), [merged])
 
-  const { rows, calls } = useMemo(() => buildRows([...messages, ...pendingInputs]), [messages, pendingInputs])
+  const { rows, calls } = useMemo(
+    () => buildRows([...merged, ...pendingInputs]),
+    [merged, pendingInputs],
+  )
   const liveBlocks = useMemo(
     () => (live ? live.blocks.filter((b) => !liveBlockLanded(live, b.id, messages)) : []),
     [live, messages],
@@ -94,6 +124,57 @@ export function Chat({
     setAtBottom((v) => (v === bottom ? v : bottom))
   }, [])
 
+  const closePeek = useCallback(() => setPeek(null), [])
+
+  const loadEarlier = (id: number) => {
+    if (loadedIds.includes(id)) {
+      if (full.error) full.reload()
+      return
+    }
+    pendingCenter.current = id
+    setLoadedIds((v) => [...v, id])
+  }
+
+  // 加载更早的批次到位后，把所属检查点卡滚到视口中央（时间线分界处）。
+  useEffect(() => {
+    const id = pendingCenter.current
+    if (id === null) return
+    const batch = batches.get(id)
+    if (!batch || batch.length === 0) return
+    pendingCenter.current = null
+    pinned.current = false
+    setAtBottom(false)
+    const center = () => {
+      const scroller = scrollRef.current
+      const el = document.getElementById(`ckpt-${id}`)
+      if (!scroller || !el) return
+      const delta = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+      scroller.scrollTop = scroller.scrollTop + delta - (scroller.clientHeight - el.offsetHeight) / 2
+    }
+    center()
+    requestAnimationFrame(center)
+  }, [batches])
+
+  const earlierFor = (m: Msg): EarlierProps => {
+    const id = m.id
+    const requested = loadedIds.includes(id)
+    const state: EarlierState = !requested
+      ? 'idle'
+      : full.error
+        ? 'error'
+        : !full.loaded
+          ? 'loading'
+          : (batches.get(id)?.some((x) => mergedIds.has(x.id)) ?? false)
+            ? 'done'
+            : 'empty'
+    return {
+      total: checkpointDropped(m),
+      state,
+      error: full.error ?? undefined,
+      onLoad: () => loadEarlier(id),
+    }
+  }
+
   const jump = () => {
     const el = scrollRef.current
     if (!el) return
@@ -124,10 +205,6 @@ export function Chat({
     }
   }
 
-  const goalDone = goal && ['complete', 'blocked'].includes(String(goal.status ?? ''))
-  const goalTurns = Number(goal?.turns_used ?? 0)
-  const goalMaxTurns = Number(goal?.max_turns ?? 0)
-
   return (
     <div className="chat">
       <div className="chat__viewport">
@@ -156,7 +233,13 @@ export function Chat({
               row.kind === 'user' || row.kind === 'inserted' || row.kind === 'notice' || row.kind === 'ckpt'
             return (
               <div key={row.key} style={{ display: 'contents' }}>
-                <RowView row={row} session={session} onEdit={editMessage} />
+                <RowView
+                  row={row}
+                  session={session}
+                  onEdit={editMessage}
+                  onPeek={(path, line) => setPeek({ path, line })}
+                  checkpoint={row.kind === 'ckpt' ? earlierFor(row.m) : null}
+                />
                 {turnStart && callsInTurn > 0 ? (
                   <div className="turnbar">
                     <span className="turnbar__count">{callsInTurn} 次调用</span>
@@ -182,7 +265,13 @@ export function Chat({
                       startedAtMs: b.startedAtMs,
                       error: b.error,
                     }
-                    return <ToolCard data={data} key={b.id} />
+                    return (
+                      <ToolCard
+                        data={data}
+                        key={b.id}
+                        onPeek={(path, line) => setPeek({ path, line })}
+                      />
+                    )
                   })}
                 </div>
               )
@@ -301,64 +390,23 @@ export function Chat({
             </Button>
           </p>
         ) : null}
-        {goal && !goalDone && !goalError ? (
-          <div className="goalbar">
-            <span className="badge badge--accent">目标</span>
-            <span className="goalbar__objective" title={String(goal.objective ?? '')}>
-              {String(goal.objective ?? '')}
-            </span>
-            <span>
-              {String(goal.status ?? '')} ·{' '}
-              {goalMaxTurns < 0 ? `第 ${goalTurns} 轮（不限）` : `第 ${goalTurns}/${goalMaxTurns} 轮`}
-            </span>
-            <Button size="sm" tone="ghost" onClick={onGoal}>
-              刷新
-            </Button>
-          </div>
+        {goal && !goalError ? (
+          <GoalBar
+            sessionId={session.id}
+            goal={goal}
+            onGoal={onGoal}
+            onSessions={onSessions}
+          />
         ) : null}
 
-        {queueError ? (
-          <p className="notice notice--err">
-            读取排队失败：{queueError}{' '}
-            <Button size="sm" tone="ghost" onClick={onQueue}>
-              重新读取
-            </Button>
-          </p>
-        ) : null}
-        {queueActErr ? <p className="notice notice--err">撤销排队失败：{queueActErr}</p> : null}
-
-        {!queueError && queue.length > 0 ? (
-          <div className="queue">
-            <div className="queue__row" style={{ color: 'var(--warn)' }}>
-              排队 {queue.length} 条 · 当前任务结束后依次执行
-            </div>
-            {queue.map((q, i) => (
-              <div className="queue__row" key={q.id}>
-                <span>{i + 1}</span>
-                <span className="queue__text" title={q.content}>
-                  {q.content}
-                </span>
-                <button
-                  type="button"
-                  className="iconbtn"
-                  title="撤销这条排队"
-                  onClick={async () => {
-                    setQueueActErr(null)
-                    try {
-                      await api.dequeue(session.id, q.id)
-                      onSessions()
-                      onQueue()
-                    } catch (e) {
-                      setQueueActErr(describeError(e))
-                    }
-                  }}
-                >
-                  ✕
-                </button>
-              </div>
-            ))}
-          </div>
-        ) : null}
+        <QueueBar
+          sessionId={session.id}
+          items={queue}
+          error={queueError}
+          activeRunId={live?.runId ?? session.active_run?.id ?? null}
+          onSessions={onSessions}
+          onQueue={onQueue}
+        />
 
         <Composer
           session={session}
@@ -369,6 +417,10 @@ export function Chat({
           onGoal={onGoal}
         />
       </div>
+
+      {peek ? (
+        <FilePeek sessionId={session.id} target={peek} onClose={closePeek} />
+      ) : null}
     </div>
   )
 }
@@ -377,19 +429,23 @@ function RowView({
   row,
   session,
   onEdit,
+  onPeek,
+  checkpoint,
 }: {
   row: Row
   session: SessionRow
   onEdit: (m: Msg) => void
+  onPeek: (path: string, line?: number) => void
+  checkpoint: EarlierProps | null
 }) {
   if (row.kind === 'user')
     return <UserMessage m={row.m} pending={row.pending} onEdit={row.pending ? undefined : onEdit} />
   if (row.kind === 'inserted') return <UserMessage m={row.m} inserted pending={row.pending} />
   if (row.kind === 'assistant') return <AssistantMessage m={row.m} head={row.head} />
   if (row.kind === 'notice') return <NoticeRow m={row.m} label={row.label} pending={row.pending} />
-  if (row.kind === 'ckpt') return <CheckpointRow m={row.m} />
+  if (row.kind === 'ckpt') return <CheckpointRow m={row.m} earlier={checkpoint ?? undefined} />
   void session
-  return <ToolGroup items={row.items} />
+  return <ToolGroup items={row.items} onPeek={onPeek} />
 }
 
 export function ChatLoading() {

@@ -5,8 +5,11 @@ import { api, type ImagePart } from '../../api/client'
 import { describeError } from '../../state/hooks'
 import type { LiveState } from '../../api/sse'
 import type { CommandCfg, SessionRow } from '../../api/types'
+import type { SkillRow } from '../../api/types.extra'
+import { fmtTokens } from '../../text/fmt'
 import { Button, Spinner } from '../../components/kit'
 import { useModelMenu } from './ModelMenu'
+import { decidePaste, spillInsertText, spillNotice } from './paste'
 
 /** 分块转 base64：整张图一次 `String.fromCharCode(...bytes)` 会在约 10 万字节以上栈溢出。 */
 function toBase64(buf: ArrayBuffer): string {
@@ -42,10 +45,12 @@ export function Composer({
   const [draft, setDraft] = useState(() => DRAFTS.get(session.id) ?? '')
   const [images, setImages] = useState<{ part: ImagePart; url: string }[]>([])
   const [busy, setBusy] = useState(false)
+  const [spilling, setSpilling] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [query, setQuery] = useState<{ kind: '@' | '/'; text: string } | null>(null)
   const [files, setFiles] = useState<string[]>([])
   const [commands, setCommands] = useState<CommandCfg[]>([])
+  const [skills, setSkills] = useState<SkillRow[]>([])
   const [pick, setPick] = useState(0)
   const modelMenu = useModelMenu(session, onSessions)
   const ta = useRef<HTMLTextAreaElement>(null)
@@ -72,8 +77,12 @@ export function Composer({
           const files = await api.files(session.id, q.text)
           setFiles(files.slice(0, 12))
         } else {
-          const r = await api.commands(session.cwd)
+          const [r, sk] = await Promise.all([
+            api.commands(session.cwd),
+            api.skills(session.id).catch(() => null),
+          ])
           setCommands(r.commands ?? [])
+          setSkills(sk?.skills ?? [])
         }
         setPick(0)
       } catch (e) {
@@ -82,6 +91,7 @@ export function Composer({
           setNotice(`读取文件候选失败：${describeError(e)}`)
         } else {
           setCommands([])
+          setSkills([])
           setNotice(`读取命令候选失败：${describeError(e)}`)
         }
       }
@@ -105,16 +115,25 @@ export function Composer({
         apply: () => setDraftBoth(draft.replace(/@[^\s@]*$/, `@${f} `)),
       }))
     }
-    return commands
-      .filter((c) => c.name?.includes(query.text))
-      .slice(0, 12)
+    const skillItems: Candidate[] = skills
+      .filter((s) => s.name?.includes(query.text))
+      .map((s) => ({
+        key: `skill:${s.name}`,
+        title: `/${s.name}`,
+        hint: `技能 · ${s.description ?? ''}`,
+        apply: () => setDraftBoth(`${draft.replace(/\/[^\s/]*$/, `/${s.name} `)}`),
+      }))
+    const skillNames = new Set(skills.map((s) => s.name))
+    const commandItems: Candidate[] = commands
+      .filter((c) => c.name?.includes(query.text) && !skillNames.has(c.name))
       .map((c) => ({
-        key: c.name,
+        key: `cmd:${c.name}`,
         title: `/${c.name}`,
         hint: c.description ?? '',
         apply: () => setDraftBoth(`${draft.replace(/\/[^\s/]*$/, `/${c.name} `)}`),
       }))
-  }, [query, files, commands, draft])
+    return [...skillItems, ...commandItems].slice(0, 12)
+  }, [query, files, commands, skills, draft])
 
   const detect = (value: string, caret: number) => {
     const before = value.slice(0, caret)
@@ -155,6 +174,24 @@ export function Composer({
     setDraftBoth('')
     setImages([])
     setNotice(null)
+  }
+
+  /** 长文本粘贴落盘：合成 `@相对路径 ` 插到光标处（草稿按会话最新值重算）。 */
+  const spillPaste = async (text: string, at: number) => {
+    setSpilling(true)
+    setNotice(null)
+    try {
+      const r = await api.paste(session.id, text)
+      const insert = spillInsertText(r.path)
+      const cur = DRAFTS.get(session.id) ?? ''
+      const pos = Math.min(Math.max(at, 0), cur.length)
+      setDraftBoth(`${cur.slice(0, pos)}${insert}${cur.slice(pos)}`)
+      setNotice(spillNotice(r.path, r.bytes))
+    } catch (e) {
+      setNotice(`长文本落盘失败：${describeError(e)}`)
+    } finally {
+      setSpilling(false)
+    }
   }
 
   // ---- 提交 ----
@@ -219,8 +256,16 @@ export function Composer({
 
   const compact = async () => {
     setBusy(true)
-    setNotice('正在压缩上下文…')
+    setNotice('正在检查上下文…')
     try {
+      const pre = await api.compactPreview(session.id)
+      if (pre.active_run) {
+        setNotice('有任务正在运行，无法压缩上下文；等它结束再试')
+        return
+      }
+      setNotice(
+        `正在压缩上下文（估算 ${fmtTokens(pre.est_tokens)} / 窗口 ${fmtTokens(pre.context_window) || '未知'} tokens，${pre.message_count} 条消息）…`,
+      )
       const r = await api.compactNow(session.id)
       if (r.compacted) {
         setNotice(`已压缩${typeof r.dropped_count === 'number' ? ` ${r.dropped_count} 条` : ''}`)
@@ -235,7 +280,7 @@ export function Composer({
     }
   }
 
-  const canSend = Boolean(draft.trim() || images.length > 0)
+  const canSend = Boolean(draft.trim() || images.length > 0) && !spilling
 
   return (
     <div className="composer">
@@ -279,7 +324,19 @@ export function Composer({
             if (files.some((f) => f.type.startsWith('image/'))) {
               e.preventDefault()
               void addImages(files)
+              return
             }
+            // 文本粘贴：只在「不落盘就一定发不出去」那一档拦截（图片/短文本保持原生行为）。
+            const raw = e.clipboardData.getData('text/plain')
+            if (!raw) return
+            const decision = decidePaste(raw)
+            if (decision.kind === 'inline') return
+            e.preventDefault()
+            if (decision.kind === 'reject') {
+              setNotice(decision.error)
+              return
+            }
+            void spillPaste(raw, e.currentTarget.selectionStart ?? raw.length)
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return
@@ -335,11 +392,11 @@ export function Composer({
             ＋
           </button>
 
-          <button type="button" className="composer__chip" title="把草稿改写成更可执行的指令" onClick={() => void polish()} disabled={busy || !draft.trim()}>
+          <button type="button" className="composer__chip" title="把草稿改写成更可执行的指令" onClick={() => void polish()} disabled={busy || spilling || !draft.trim()}>
             {busy ? <Spinner /> : '✨'} 优化指令
           </button>
 
-          <button type="button" className="composer__chip" title="把早期消息折叠成检查点" onClick={() => void compact()} disabled={busy || running}>
+          <button type="button" className="composer__chip" title="把早期消息折叠成检查点（先预览估算再压缩）" onClick={() => void compact()} disabled={busy || spilling || running}>
             压缩上下文
           </button>
 

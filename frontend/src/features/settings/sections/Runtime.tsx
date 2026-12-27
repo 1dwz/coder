@@ -1,7 +1,10 @@
-/** 设置 → 运行：服务端进程现场读数 + 常驻循环心跳（只读）。 */
+/** 设置 → 运行：健康读数、常驻循环、全局任务历史、全部后台任务（只读 + 终止）。 */
+import { useState } from 'react'
+
 import { api } from '../../../api/client'
 import { fmtBytes } from '../../../text/fmt'
-import { usePoll } from '../../../state/hooks'
+import { describeError, usePoll } from '../../../state/hooks'
+import type { TaskRow } from '../../../api/types'
 import { Badge, Button, Spinner } from '../../../components/kit'
 
 const REASON_LABEL: Record<string, string> = {
@@ -15,7 +18,13 @@ function reasonLabel(code: string): string {
   return label ? `${code}（${label}）` : code
 }
 
-export function Runtime() {
+export function Runtime({
+  sessionId,
+  onOpenSession,
+}: {
+  sessionId: string | null
+  onOpenSession: (id: string) => void
+}) {
   const { data, error, reload } = usePoll(() => api.health(), [], 4000)
   if (error) {
     return (
@@ -129,6 +138,250 @@ export function Runtime() {
             </p>
           ))}
       </section>
+      <RunsSection sessionId={sessionId} onOpenSession={onOpenSession} />
+      <BackgroundTasks />
     </>
+  )
+}
+
+const TERMINAL = new Set(['done', 'error', 'cancelled', 'interrupted'])
+
+function runTone(status: string): 'ok' | 'warn' | 'err' | 'dim' {
+  if (status === 'error' || status === 'interrupted') return 'err'
+  if (status === 'running' || status === 'pending') return 'warn'
+  if (TERMINAL.has(status)) return 'dim'
+  return 'ok'
+}
+
+function RunsSection({
+  sessionId,
+  onOpenSession,
+}: {
+  sessionId: string | null
+  onOpenSession: (id: string) => void
+}) {
+  const [scope, setScope] = useState<'session' | 'all'>(sessionId ? 'session' : 'all')
+  const [status, setStatus] = useState('')
+  const [busy, setBusy] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const { data, error, reload } = usePoll(
+    () =>
+      api.runs({
+        sessionId: scope === 'session' && sessionId ? sessionId : null,
+        status: status || undefined,
+        limit: 50,
+      }),
+    [scope, status, sessionId],
+    6000,
+  )
+
+  const act = async (id: string, fn: () => Promise<unknown>, label: string) => {
+    setBusy(id + label)
+    setErr(null)
+    try {
+      await fn()
+      reload()
+    } catch (e) {
+      setErr(`${label}失败：${describeError(e)}`)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <section className="set__section">
+      <div className="set__row" style={{ borderTop: 0, paddingTop: 0, flexWrap: 'wrap' }}>
+        <div className="set__rowmain">
+          <h3>任务历史</h3>
+          <p>全局任务列表（按创建时间倒序，最多 50 条）；终态任务可重试，活跃任务可取消。</p>
+        </div>
+        <select
+          className="modelhead__select"
+          aria-label="任务范围"
+          value={scope}
+          onChange={(e) => setScope(e.target.value as 'session' | 'all')}
+        >
+          <option value="session" disabled={!sessionId}>
+            当前会话
+          </option>
+          <option value="all">全部会话</option>
+        </select>
+        <select
+          className="modelhead__select"
+          aria-label="任务状态过滤"
+          value={status}
+          onChange={(e) => setStatus(e.target.value)}
+        >
+          <option value="">全部状态</option>
+          <option value="pending,running">进行中 / 排队</option>
+          <option value="error,interrupted">失败 / 中断</option>
+          <option value="done">已完成</option>
+          <option value="cancelled">已取消</option>
+        </select>
+        <Button size="sm" tone="ghost" onClick={reload}>
+          刷新
+        </Button>
+      </div>
+      {err ? <p className="notice notice--err">{err}</p> : null}
+      {error ? (
+        <>
+          <p className="notice notice--err">读取任务历史失败：{error}</p>
+          <Button size="sm" onClick={reload}>
+            重新读取
+          </Button>
+        </>
+      ) : !data ? (
+        <Spinner label="读取任务历史" />
+      ) : (
+        <>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+            <Badge>活跃 run {data.stats.active}</Badge>
+            <Badge>排队 {data.stats.queued ?? '—'}</Badge>
+            <Badge>活跃 entry {data.stats.active_entries}</Badge>
+          </div>
+          {data.runs.length === 0 ? (
+            <p className="set__rowhint">没有任务记录</p>
+          ) : (
+            <div className="list">
+              {data.runs.map((r) => {
+                const active = r.status === 'pending' || r.status === 'running'
+                return (
+                  <div key={r.id} className="list__row" style={{ flexWrap: 'wrap' }}>
+                    <Badge tone={runTone(r.status)}>{r.status}</Badge>
+                    <button
+                      type="button"
+                      className="linkbtn"
+                      title={`打开会话 ${r.session_id}`}
+                      onClick={() => onOpenSession(r.session_id)}
+                    >
+                      {r.user_content.trim().slice(0, 60) || r.id.slice(0, 8)}
+                    </button>
+                    <span className="set__rowhint mono">{r.created_at.replace('T', ' ').slice(0, 16)}</span>
+                    {r.error ? <span className="notice notice--err" style={{ padding: '2px 6px' }}>{r.error.slice(0, 120)}</span> : null}
+                    <span className="app__grow" />
+                    {active ? (
+                      <Button
+                        size="sm"
+                        tone="ghost"
+                        disabled={busy === r.id + '取消'}
+                        onClick={() => void act(r.id, () => api.cancel(r.id), '取消')}
+                      >
+                        取消
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        tone="ghost"
+                        disabled={busy === r.id + '重试'}
+                        onClick={() => void act(r.id, () => api.retryRun(r.id), '重试')}
+                      >
+                        重试
+                      </Button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+function BackgroundTasks() {
+  const { data, error, reload } = usePoll(() => api.tasks(undefined, 30), [], 5000)
+  const [err, setErr] = useState<string | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [open, setOpen] = useState<Record<string, boolean>>({})
+
+  const kill = async (t: TaskRow) => {
+    setBusy(t.id)
+    setErr(null)
+    try {
+      await api.cancelTask(t.id)
+      reload()
+    } catch (e) {
+      setErr(`终止后台任务失败：${describeError(e)}`)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <section className="set__section">
+      <div className="set__row" style={{ borderTop: 0, paddingTop: 0 }}>
+        <div className="set__rowmain">
+          <h3>后台任务</h3>
+          <p>
+            run_background 启动的 shell 进程（本次进程启动以来；重启即清空）。终止会结束整个进程树。
+          </p>
+        </div>
+        <Button size="sm" tone="ghost" onClick={reload}>
+          刷新
+        </Button>
+      </div>
+      {err ? <p className="notice notice--err">{err}</p> : null}
+      {error ? (
+        <>
+          <p className="notice notice--err">读取后台任务失败：{error}</p>
+          <Button size="sm" onClick={reload}>
+            重新读取
+          </Button>
+        </>
+      ) : !data ? (
+        <Spinner label="读取后台任务" />
+      ) : data.tasks.length === 0 ? (
+        <p className="set__rowhint">当前没有后台任务</p>
+      ) : (
+        <div className="list">
+          {data.tasks.map((t) => {
+            const expanded = open[t.id] === true
+            const hasTail = Boolean(t.stdout_tail?.trim() || t.stderr_tail?.trim())
+            return (
+              <div key={t.id} className="list__row" style={{ flexWrap: 'wrap' }}>
+                <Badge tone={t.status === 'running' ? 'warn' : t.status === 'failed' ? 'err' : 'dim'}>
+                  {t.status}
+                </Badge>
+                <span className="mono" style={{ overflowWrap: 'anywhere', maxWidth: '100%' }} title={t.command}>
+                  {t.command}
+                </span>
+                <span className="set__rowhint">
+                  {t.duration_ms > 0 ? `${(t.duration_ms / 1000).toFixed(1)}s` : ''}
+                  {t.exit_code !== null && t.exit_code !== undefined ? ` · 退出码 ${t.exit_code}` : ''}
+                  {t.output_truncated ? ' · 输出已截断' : ''}
+                </span>
+                <span className="app__grow" />
+                {hasTail ? (
+                  <Button
+                    size="sm"
+                    tone="ghost"
+                    onClick={() => setOpen((o) => ({ ...o, [t.id]: !o[t.id] }))}
+                  >
+                    {expanded ? '收起输出' : '查看输出'}
+                  </Button>
+                ) : null}
+                {t.status === 'running' ? (
+                  <Button
+                    size="sm"
+                    tone="ghost"
+                    disabled={busy === t.id}
+                    onClick={() => void kill(t)}
+                  >
+                    {busy === t.id ? '终止中…' : '终止'}
+                  </Button>
+                ) : null}
+                {expanded ? (
+                  <pre className="inv__preview" style={{ flexBasis: '100%', maxHeight: '24vh', overflow: 'auto' }}>
+                    {t.stdout_tail?.trim() || '（无标准输出）'}
+                    {t.stderr_tail?.trim() ? `\n[stderr]\n${t.stderr_tail}` : ''}
+                  </pre>
+                ) : null}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </section>
   )
 }

@@ -112,6 +112,26 @@ export type ModelCfg = {
   /** `reasoning_effort` 三态（`auto` / `on` / `off`）。 */
   effort_mode: string
   source?: string
+  /** 上游上一次报告的元数据快照（`discovery::SyncedMeta`）；缺省 = 从未同步过。 */
+  synced?: SyncedMeta | null
+}
+
+/** `config/settings/discovery.rs::SyncedMeta`：上游读数的基线，只用于对照，不参与执行。 */
+export type SyncedMeta = {
+  name: string
+  context_window: number
+  max_tokens: number
+  vision: boolean
+}
+
+/** 模型用途的解析结果（`routes/settings.rs::PurposeView`）。 */
+export type ModelPurpose = {
+  kind: string
+  bound: string
+  effective: string
+  configured: boolean
+  source?: string | null
+  problems?: string[]
 }
 
 /** 思考配置的可选项与降级状态（`routes/settings.rs::ThinkingOptions`，后端下发）。 */
@@ -131,6 +151,14 @@ export type Settings = {
   llm_polish_model: string
   thinking_level: string
   thinking: ThinkingOptions
+  /** 模型周期同步间隔（秒；0 = 关闭；后端已钳到合法值）。 */
+  model_sync_interval_secs: number
+  /** 用户删掉、不再同步回来的模型引用（`(base_url, model)`）。 */
+  model_sync_ignored: ModelRef[]
+  /** 各用途（chat / title / polish）的解析结果，由后端算。 */
+  model_purposes: ModelPurpose[]
+  /** 模型显示名 → 引用它的用途描述（删除/改名前的提示）。 */
+  model_references: Record<string, string[]>
   lan_enabled: boolean
   lan_urls: string[]
   lan_token: string
@@ -147,9 +175,24 @@ export type ModelRef = { base_url: string; model: string }
  * 可提交的设置补丁。
  *
  * 只包含 `SettingsPut` 真的接收的键（后端 `deny_unknown_fields`，多传一个字段整份 422）。
+ * 只读派生字段（`model_purposes` / `model_references` / `thinking` / `lan_urls` / `lan_token`）不在其中。
  * `model_sync_removed` 不在 `Settings` 里：它是「这次删了哪几条」的动作声明，不是可读状态。
  */
-export type SettingsPatch = Partial<Settings> & { model_sync_removed?: ModelRef[] }
+export type SettingsPatch = Partial<{
+  skills_dir: string
+  llm_models: ModelCfg[]
+  llm_active: string
+  llm_title_model: string
+  llm_polish_model: string
+  model_sync_interval_secs: number
+  model_sync_ignored: ModelRef[]
+  thinking_level: string
+  lan_enabled: boolean
+  ask_timeout_secs: number
+  goal_enabled: boolean
+  goal_max_token_budget: number
+  goal_max_turns: number
+}> & { model_sync_removed?: ModelRef[] }
 
 /** 角色行（`routes/agents.rs::row`）。`groups_declared=false` 才是「不限制」。 */
 export type AgentRow = {

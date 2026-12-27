@@ -457,6 +457,9 @@
   .app--noaside {
     grid-template-columns: var(--rail-w) minmax(0, 1fr);
   }
+  .app--rail-off {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .aside {
     display: none;
   }
@@ -553,7 +556,8 @@
 /* 触屏没有 hover：只靠 :hover 才显形的操作（编辑消息 / 删除会话）要常驻。 */
 @media (hover: none) {
   .msg__tools,
-  .rail__del {
+  .rail__more,
+  .rail__grouptool {
     opacity: 0.75;
   }
 }

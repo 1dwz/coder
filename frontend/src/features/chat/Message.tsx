@@ -4,8 +4,16 @@ import { useMemo } from 'react'
 import { fmtClock } from '../../text/fmt'
 import { renderMarkdown } from '../../text/md'
 import type { Msg } from '../../api/types'
+import type { EarlierState } from './earlier'
 import { ToolCard, type ToolData } from './ToolCard'
 import { Button } from '../../components/kit'
+
+export type EarlierProps = {
+  total: number
+  state: EarlierState
+  error?: string
+  onLoad: () => void
+}
 
 function imagesOf(m: Msg): string[] {
   if (!m.images) return []
@@ -95,7 +103,7 @@ export function NoticeRow({ m, label, pending }: { m: Msg; label: string; pendin
   )
 }
 
-export function CheckpointRow({ m }: { m: Msg }) {
+export function CheckpointRow({ m, earlier }: { m: Msg; earlier?: EarlierProps }) {
   let dropped = 0
   let before = 0
   let after = 0
@@ -109,8 +117,9 @@ export function CheckpointRow({ m }: { m: Msg }) {
   } catch {
     /* 旧库纯文本：整份当正文 */
   }
+  const count = earlier && earlier.total > 0 ? `${earlier.total} 条` : '更早的'
   return (
-    <div className="ckpt">
+    <div className="ckpt" id={`ckpt-${m.id}`}>
       <div className="ckpt__head">
         <span className="badge badge--accent">上下文检查点</span>
         <span className="ckpt__meta">
@@ -118,6 +127,33 @@ export function CheckpointRow({ m }: { m: Msg }) {
           {before > 0 || after > 0 ? `估算 ${before} → ${after} tokens` : ''}
         </span>
       </div>
+      {earlier ? (
+        <div className="ckpt__earlier">
+          {earlier.state === 'idle' ? (
+            <>
+              <Button size="sm" tone="ghost" onClick={earlier.onLoad}>
+                加载更早的 {count}消息
+              </Button>
+              <span className="set__rowhint">默认只读压缩点之后；更早的原文仍在库中，需要时再取</span>
+            </>
+          ) : earlier.state === 'loading' ? (
+            <span className="set__rowhint">读取中…</span>
+          ) : earlier.state === 'done' ? (
+            <span className="set__rowhint">↑ 更早的 {count}原文已加载（在卡片上方）</span>
+          ) : earlier.state === 'empty' ? (
+            <span className="set__rowhint">
+              库里查不到被这条检查点折叠的消息{earlier.total > 0 ? `（信封记着 ${earlier.total} 条）` : ''}
+            </span>
+          ) : (
+            <>
+              <span className="notice notice--err">读取更早的消息失败：{earlier.error ?? '未知错误'}</span>
+              <Button size="sm" tone="ghost" onClick={earlier.onLoad}>
+                重试
+              </Button>
+            </>
+          )}
+        </div>
+      ) : null}
       <details>
         <summary style={{ cursor: 'pointer', fontSize: 'var(--fs-xs)', color: 'var(--text-faint)' }}>
           查看摘要
@@ -129,7 +165,13 @@ export function CheckpointRow({ m }: { m: Msg }) {
 }
 
 /** 连续工具调用：一张卡片里一行一次调用。 */
-export function ToolGroup({ items }: { items: Msg[] }) {
+export function ToolGroup({
+  items,
+  onPeek,
+}: {
+  items: Msg[]
+  onPeek?: (path: string, line?: number) => void
+}) {
   return (
     <div className="activity">
       {items.map((m) => {
@@ -149,7 +191,7 @@ export function ToolGroup({ items }: { items: Msg[] }) {
           // 历史行没有「运行中」这一档：没有结果行 = 当时被中断
           status: m.tool_result === null || m.tool_result === undefined ? 'error' : 'ok',
         }
-        return <ToolCard key={m.id} data={data} />
+        return <ToolCard key={m.id} data={data} onPeek={onPeek} />
       })}
     </div>
   )

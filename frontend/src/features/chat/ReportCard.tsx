@@ -30,16 +30,16 @@ function assertNever(block: never): never {
   throw new Error(`未处理的交付块：${JSON.stringify(block)}`)
 }
 
-function Block({ block }: { block: BlockView }) {
+function Block({ block, onPeek }: { block: BlockView; onPeek?: (path: string, line?: number) => void }) {
   return (
     <section className="report__block" data-t={block.kind}>
       {block.title ? <h4 className="report__h">{block.title}</h4> : null}
-      <Body block={block} />
+      <Body block={block} onPeek={onPeek} />
     </section>
   )
 }
 
-function Body({ block }: { block: BlockView }) {
+function Body({ block, onPeek }: { block: BlockView; onPeek?: (path: string, line?: number) => void }) {
   switch (block.kind) {
     case 'text':
       return <div className="report__text" dangerouslySetInnerHTML={{ __html: renderMarkdown(block.text) }} />
@@ -70,19 +70,36 @@ function Body({ block }: { block: BlockView }) {
     case 'files':
       return (
         <div className="report__files">
-          {block.items.map((it, i) => (
-            <div className="report__file" key={i}>
-              <code className="report__path">
-                {it.path}
-                {it.line === undefined ? '' : `:${it.line}`}
-              </code>
-              <span className="report__nums">
-                {/* 0 不画符号：纯新增文件的 `del` 就是 0，`−0` 是噪声（后端 `line_diff` 会给 0）。 */}
-                {it.add ? <span className="tool__add">+{it.add}</span> : null}
-                {it.del ? <span className="tool__del">−{it.del}</span> : null}
-              </span>
-            </div>
-          ))}
+          {block.items.map((it, i) => {
+            const inner = (
+              <>
+                <code className="report__path">
+                  {it.path}
+                  {it.line === undefined ? '' : `:${it.line}`}
+                </code>
+                <span className="report__nums">
+                  {/* 0 不画符号：纯新增文件的 `del` 就是 0，`−0` 是噪声（后端 `line_diff` 会给 0）。 */}
+                  {it.add ? <span className="tool__add">+{it.add}</span> : null}
+                  {it.del ? <span className="tool__del">−{it.del}</span> : null}
+                </span>
+              </>
+            )
+            return onPeek ? (
+              <button
+                type="button"
+                className="report__file report__file--peek"
+                key={i}
+                title="点开预览改动位置附近的原文"
+                onClick={() => onPeek(it.path, it.line)}
+              >
+                {inner}
+              </button>
+            ) : (
+              <div className="report__file" key={i}>
+                {inner}
+              </div>
+            )
+          })}
         </div>
       )
     case 'kv':
@@ -139,7 +156,13 @@ function Body({ block }: { block: BlockView }) {
   }
 }
 
-export function ReportCard({ report }: { report: Report }) {
+export function ReportCard({
+  report,
+  onPeek,
+}: {
+  report: Report
+  onPeek?: (path: string, line?: number) => void
+}) {
   if (report.blocks.length === 0) return null
   const label = statusLabel(report.status)
   return (
@@ -152,7 +175,7 @@ export function ReportCard({ report }: { report: Report }) {
         </div>
       ) : null}
       {report.blocks.map((b, i) => (
-        <Block block={b} key={i} />
+        <Block block={b} key={i} onPeek={onPeek} />
       ))}
     </div>
   )

@@ -162,31 +162,7 @@ function matches(front, back) {
  * 键的形状与 `table.rs` 的字面量逐字一致。
  */
 const EXEMPT = new Map([
-  ['POST /api/auth/rotate', '口令轮换只从本机 CLI 触发；界面里重排会打断已连设备'],
-  ['GET /api/prompt', 'system 全文预览：诊断用途，且会把内部指令铺到屏幕上'],
-  ['POST /api/tools', '工具注册表写入：运维动作，界面保持只读'],
-  ['DELETE /api/tools', '同上'],
-  ['GET /api/runs', '全局 run 列表：右栏与 /api/health 已覆盖「在跑什么」'],
-  ['POST /api/models/discover-local', '本机模型发现：设置页当前只做手工编辑'],
-  ['POST /api/pick-workspace', '工作区选择改为网页内嵌目录浏览弹窗（/api/dirs），不再打开系统文件夹对话框'],
-  ['POST /api/paste', '粘贴落盘：新前端把图片随消息直接提交（base64），不需要落盘通道'],
-  ['POST /api/agents/import', '角色导入：解析 Zoo-Code customModes 属管理动作，界面只做选用'],
-  ['GET /api/agents/:id/body', '角色正文预览：编辑器未实现（角色编辑留在文件层）'],
-  ['GET /api/agents/:id/export', '角色导出：同上'],
-  ['DELETE /api/agents/:id', '删除外部角色：先不给界面一键删身份的能力'],
-  ['GET /api/workspaces/names', '工作区别名：侧栏显示目录末段，别名编辑未接入'],
-  ['POST /api/workspaces/rename', '工作区别名写入：同上'],
-  ['POST /api/plugins/reload', '插件整体重载：设置页按 server 逐个重连，批量重载未接'],
-  ['DELETE /api/plugins/servers/:name', '插件卸载：属配置动作，避免误删'],
-  ['POST /api/plugins/servers', '插件新增/编辑：界面只做启用/重连/停止，配置编辑留在 plugins.json'],
-  ['POST /api/sessions/:id/title', '重新生成标题：当前界面只支持手动改名，重新生成未接入口'],
-  ['GET /api/sessions/:id/compact', '手动压缩预览：当前输入框只有压缩按钮，不展示预览读数'],
-  ['GET /api/sessions/:id/active-run', '活跃 run 查询：前端用会话列表 active_run + SSE 事件流判断'],
-  ['DELETE /api/sessions/:id/goal', '清除目标：当前前端没有按钮，用户经 /goal clear 命令清除'],
-  ['GET /api/runs/:id/status', 'run 状态查询：前端靠 SSE 终态与 /api/sessions 列表，不单独轮询'],
-  ['PATCH /api/sessions/:id/queue/:qid', '排队条目编辑：界面只支持撤销，行内编辑随 2026-12 重写删除'],
-  ['GET /api/skills', '技能清单：模型侧按需加载，当前界面不列技能（routes EXEMPT 同口径）'],
-  ['GET /api/file', '文件预览：当前界面不提供预览弹窗（交付路径只展示不打开）'],
+  // 2026-12-27 已把全部后端能力接到界面：保留空表，后续新增「故意不接」的路由时才加回并写明理由。
 ])
 
 const cases = []

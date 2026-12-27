@@ -12,6 +12,15 @@
   grid-template-columns: var(--rail-w) minmax(0, 1fr);
 }
 
+/* 侧栏收起（宽屏）：主栏占掉侧栏那一列，右栏仍在时保留一格 */
+.app--rail-off {
+  grid-template-columns: minmax(0, 1fr) var(--aside-w);
+}
+
+.app--rail-off.app--noaside {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .app__main {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -90,69 +99,108 @@
   font-family: var(--font-mono);
 }
 
-/* ☰ 只在窄屏出现：宽屏侧栏常驻，再放一个开关就是重复入口 */
+/* 侧栏开关平时不出现（侧栏自带开关）；收起后或窄屏抽屉时才露出来 */
 .rail-toggle {
   display: none;
+}
+
+.app--rail-off .rail-toggle {
+  display: inline-grid;
 }
 
 
 
 /* ============================ 侧栏 ============================ */
 
-/* 五段：品牌 / 新建 / 搜索 / 列表（唯一伸缩段）/ 页脚。行数必须与子项数一致——
-   少写一行时最后一个子项会掉进隐式行，而 `1fr` 会落到搜索框上（实测搜索框被拉成 660px） */
+/* 五段：顶栏工具 / 导航 / 搜索（条件展开）/ 列表（唯一伸缩段）/ 页脚。
+   显式写 grid-row：搜索段关掉后其余段不串位；行数必须与子项数一致——少写一行时
+   `1fr` 会掉到错误的行上 */
 .rail {
   display: grid;
   grid-template-rows: auto auto auto minmax(0, 1fr) auto;
-  gap: 10px;
-  padding: 14px 12px 10px;
+  gap: 4px;
+  padding: 10px 8px 8px;
   background: var(--rail);
   border-right: 1px solid var(--line);
   min-height: 0;
 }
 
 .rail__top {
+  grid-row: 1;
+}
+
+.rail__toolbar {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 2px;
   padding: 0 4px;
 }
 
-.rail__logo {
+.rail__tool {
+  width: 30px;
+  height: 30px;
   display: grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
+  flex: none;
   border-radius: 8px;
-  background: linear-gradient(140deg, var(--accent), var(--mag));
-  color: var(--accent-ink);
-  font-weight: 700;
-  font-size: var(--fs-xs);
+  color: var(--text-dim);
+  transition: background 120ms ease, color 120ms ease;
 }
 
-.rail__name {
-  font-size: var(--fs-sm);
-  font-weight: 600;
+.rail__tool:hover:not(:disabled) {
+  background: var(--surface);
   color: var(--text);
 }
 
-.rail__actions {
-  display: flex;
-  gap: 6px;
+.rail__tool:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
-.rail__actions .btn {
-  flex: 1;
+.rail__actions {
+  grid-row: 2;
+}
+
+.rail__nav {
+  display: grid;
+  gap: 1px;
+}
+
+.rail__navitem {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  color: var(--text);
+  font-size: var(--fs-md);
+  line-height: 1.4;
+  text-align: left;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.rail__navitem svg {
+  flex: none;
+  color: var(--text-dim);
+}
+
+.rail__navitem:hover,
+.rail__navitem--on {
+  background: var(--surface);
 }
 
 .rail__search {
+  grid-row: 3;
   position: relative;
+  padding: 2px 2px 4px;
 }
 
 .rail__search input {
   width: 100%;
   padding: 8px 30px 8px 12px;
-  border-radius: 999px;
+  border-radius: 10px;
   background: var(--surface);
   border: 1px solid transparent;
   color: var(--text);
@@ -170,7 +218,7 @@
 
 .rail__clear {
   position: absolute;
-  right: 4px;
+  right: 8px;
   top: 50%;
   transform: translateY(-50%);
   width: 24px;
@@ -181,30 +229,51 @@
   color: var(--text-faint);
 }
 
+.rail__clear:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
 .rail__scroll {
+  grid-row: 4;
   overflow: auto;
   min-height: 0;
   padding-right: 2px;
 }
 
+.rail__section {
+  margin: 16px 10px 6px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text-faint);
+}
+
 .rail__group {
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 
 .rail__grouphead {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
-  padding: 6px 8px;
-  border-radius: var(--r-sm);
-  color: var(--text-faint);
-  font-size: var(--fs-xs);
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: var(--text-dim);
+  font-size: var(--fs-md);
+  line-height: 1.4;
   text-align: left;
 }
 
 .rail__grouphead:hover {
   background: var(--surface);
+  color: var(--text);
+}
+
+.rail__folder {
+  flex: none;
+  display: grid;
+  place-items: center;
   color: var(--text-dim);
 }
 
@@ -214,33 +283,76 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 600;
 }
 
-.rail__item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: var(--r-md);
-  color: var(--text-dim);
-  text-align: left;
-  transition: background 120ms ease, color 120ms ease;
+.rail__grouptool {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-faint);
+  opacity: 0;
 }
 
-.rail__item:hover {
-  background: var(--surface);
-  color: var(--text);
+.rail__grouphead:hover .rail__grouptool,
+.rail__grouptool:focus-visible,
+.rail__grouptool--on {
+  opacity: 1;
 }
 
-.rail__item--on {
+.rail__grouptool:hover:not(:disabled) {
   background: var(--surface-2);
   color: var(--text);
 }
 
+.rail__grouptool--on {
+  color: var(--warn);
+}
+
+.rail__grouphint {
+  margin: 0;
+  padding: 4px 10px 6px 34px;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.rail__row {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+}
+
+.rail__item {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 6px 7px 34px;
+  border-radius: 8px;
+  color: var(--text);
+  font-size: var(--fs-md);
+  line-height: 1.4;
+  text-align: left;
+  transition: background 120ms ease;
+}
+
+.rail__item:hover {
+  background: var(--hover);
+}
+
+.rail__item--on {
+  background: var(--surface-3);
+}
+
 .rail__dot {
-  flex: none;
+  position: absolute;
+  left: 16px;
+  top: 50%;
+  transform: translateY(-50%);
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -261,7 +373,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--fs-sm);
 }
 
 .rail__time {
@@ -271,81 +382,108 @@
   font-variant-numeric: tabular-nums;
 }
 
-.rail__del {
+.rail__more {
   flex: none;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
+  margin-right: 2px;
+  display: grid;
+  place-items: center;
   border-radius: 6px;
   color: var(--text-faint);
   opacity: 0;
-  display: grid;
-  place-items: center;
+  transition: opacity 120ms ease, background 120ms ease;
 }
 
-.rail__row {
-  display: flex;
-  align-items: center;
-}
-
-/* 删除按钮与 .rail__item 是兄弟节点（不是后代）：写成后代选择器永远不命中，按钮恒 opacity:0、人点不到。 */
-.rail__row:hover .rail__del,
-.rail__del:focus-visible {
+.rail__row:hover .rail__more,
+.rail__more:focus-visible,
+.rail__more--open {
   opacity: 1;
 }
 
-.rail__del:hover {
-  background: color-mix(in srgb, var(--err) 20%, transparent);
-  color: var(--err);
+.rail__more:hover {
+  background: var(--surface-2);
+  color: var(--text);
 }
 
 .rail__foot {
+  grid-row: 5;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 4px 0;
+  padding: 4px 4px 0;
   border-top: 1px solid var(--line);
   color: var(--text-faint);
   font-size: var(--fs-xs);
 }
 
-.rail__section {
-  margin: 4px 8px 2px;
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--text-faint);
-}
+/* ---- 浮层菜单（顶部菜单 / 会话操作）---- */
 
-.rail__groupcount {
-  flex: none;
-  font-variant-numeric: tabular-nums;
-}
-
-.rail__grouptool {
-  flex: none;
+.rail__popmenu {
+  position: absolute;
+  top: 36px;
+  left: 96px;
+  z-index: 50;
+  width: 140px;
+  padding: 5px;
   display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  color: var(--text-faint);
-  font-size: var(--fs-xs);
+  gap: 1px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-md);
 }
 
-.rail__grouptool:hover:not(:disabled) {
-  background: var(--surface-2);
+.rail__rowmenu {
+  position: fixed;
+  z-index: 60;
+  width: 196px;
+  padding: 6px;
+  display: grid;
+  gap: 1px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-md);
+}
+
+.rail__menuitem {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
   color: var(--text);
+  font-size: var(--fs-sm);
+  text-align: left;
 }
 
-.rail__grouptool--on {
-  color: var(--warn);
+.rail__menuitem svg {
+  flex: none;
+  color: var(--text-dim);
 }
 
-.rail__grouphint {
-  margin: 0;
-  padding: 4px 10px 6px;
-  font-size: var(--fs-xs);
-  color: var(--text-faint);
+.rail__menuitem:hover {
+  background: var(--surface-2);
+}
+
+.rail__menuitem--danger {
+  color: var(--err);
+}
+
+.rail__menuitem--danger svg {
+  color: var(--err);
+}
+
+.rail__menuitem--danger:hover {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+}
+
+.rail__menusep {
+  height: 1px;
+  margin: 4px;
+  background: var(--line);
 }
 
 /* ---- 工作区选择弹窗 ---- */

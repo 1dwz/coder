@@ -4,6 +4,7 @@ import { Extensions } from './sections/Extensions'
 import { General } from './sections/General'
 import { Inventory } from './sections/Inventory'
 import { Models } from './sections/Models'
+import { Preview } from './sections/Preview'
 import { Runtime } from './sections/Runtime'
 import { Schedules } from './sections/Schedules'
 import type { SettingsTab } from './Settings.types'
@@ -15,6 +16,7 @@ const TABS: readonly (readonly [SettingsTab, string])[] = [
   ['models', '模型'],
   ['agents', '角色'],
   ['inventory', '能力'],
+  ['preview', '提示词'],
   ['ext', '扩展'],
   ['schedules', '定时'],
   ['runtime', '运行'],
@@ -77,11 +79,14 @@ export function Settings({
         {tab === 'models' ? <Models /> : null}
         {tab === 'agents' ? <Agents sessionId={sessionId} /> : null}
         {tab === 'inventory' ? <Inventory sessionId={sessionId} /> : null}
-        {tab === 'ext' ? <Extensions sessionId={sessionId} /> : null}
+        {tab === 'preview' ? <Preview cwd={cwd} sessionId={sessionId} /> : null}
+        {tab === 'ext' ? <Extensions sessionId={sessionId} cwd={cwd} /> : null}
         {tab === 'schedules' ? (
           <Schedules sessionId={sessionId} cwd={cwd} onOpenSession={onOpenSession} />
         ) : null}
-        {tab === 'runtime' ? <Runtime /> : null}
+        {tab === 'runtime' ? (
+          <Runtime sessionId={sessionId} onOpenSession={onOpenSession} />
+        ) : null}
       </div>
     </div>
   )

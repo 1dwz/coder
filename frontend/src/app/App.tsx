@@ -1,5 +1,5 @@
 /** 应用外壳：路由 / 主题 / 连接态 / 口令门 / 侧栏抽屉 / 设置弹窗。 */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { AUTH_REQUIRED, api } from '../api/client'
 import { fmtTokens } from '../text/fmt'
@@ -10,6 +10,7 @@ import { Chat } from '../features/chat/Chat'
 import { Settings, type SettingsTab } from '../features/settings/Settings'
 import { Sidebar } from '../features/sidebar/Sidebar'
 import { Badge, Button, IconButton, Modal } from '../components/kit'
+import { PanelLeftIcon } from '../features/sidebar/icons'
 import { Gate } from './Gate'
 import { PREF, readPref } from './prefs'
 import { parseRoute, routeUrl, type Route } from './router'
@@ -18,13 +19,21 @@ export function App() {
   const [route, setRoute] = useState<Route>(parseRoute)
   const [tab, setTab] = useState<SettingsTab>('general')
   const [drawer, setDrawer] = useState(false)
+  const [railHidden, setRailHidden] = useState(false)
   const [gate, setGate] = useState(false)
   const [theme, setTheme] = useState(() => readPref(PREF.theme, 'dark'))
   const [density, setDensity] = useState(() => readPref(PREF.density, 'comfortable'))
   const [fontScale, setFontScale] = useState(() => Number(readPref(PREF.font, '1')) || 1)
   const [renameErr, setRenameErr] = useState<string | null>(null)
+  const [titleErr, setTitleErr] = useState<string | null>(null)
+  const [sessionsLimit, setSessionsLimit] = useState<number | undefined>(undefined)
+  // 顶栏 ← / →：沿浏览器历史前进后退。idx 记在 history.state 里，popstate 读回它判断两端。
+  const navIdx = useRef(0)
+  const navMax = useRef(0)
+  const [canBack, setCanBack] = useState(false)
+  const [canForward, setCanForward] = useState(false)
 
-  const { sessions, error: sessionsError, conn, reload: reloadSessions } = useSessions()
+  const { sessions, error: sessionsError, conn, reload: reloadSessions } = useSessions(sessionsLimit)
   const currentId = route.id
   const session = useMemo(
     () => sessions.find((s) => s.id === currentId) ?? null,
@@ -33,10 +42,14 @@ export function App() {
 
   const { messages, pendingInputs, error: msgError, reload: reloadMessages } = useMessages(currentId)
   const { goal, error: goalError, reload: reloadGoal } = useGoal(currentId)
-  const { live, reloadToken } = useRun(session?.active_run?.id ?? null, (e) => {
-    if (e === 'sessions') reloadSessions()
-    else if (e === 'goal') reloadGoal()
-  })
+  const { live, reloadToken } = useRun(
+    session?.active_run?.id ?? null,
+    (e) => {
+      if (e === 'sessions') reloadSessions()
+      else if (e === 'goal') reloadGoal()
+    },
+    currentId,
+  )
   const { queue, error: queueError, reload: reloadQueue } = useQueue(
     currentId,
     Boolean(session?.active_run),
@@ -48,6 +61,26 @@ export function App() {
     if (reloadToken > 0) reloadMessages()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadToken])
+
+  // 回到前台 / 恢复网络时把可能被后台节流而过期的读数对齐一次。
+  useEffect(() => {
+    const resync = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      reloadSessions()
+      reloadMessages()
+      reloadGoal()
+      reloadQueue()
+    }
+    const onVisible = () => resync()
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('online', resync)
+    window.addEventListener('focus', resync)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('online', resync)
+      window.removeEventListener('focus', resync)
+    }
+  }, [reloadSessions, reloadMessages, reloadGoal, reloadQueue])
 
   useEffect(() => {
     reloadQueue()
@@ -94,14 +127,38 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    const onPop = () => setRoute(parseRoute())
+    const st = window.history.state as { __idx?: number; __max?: number } | null
+    if (typeof st?.__idx === 'number') {
+      navIdx.current = st.__idx
+      navMax.current = Math.max(navMax.current, st.__idx)
+      if (typeof st.__max === 'number') navMax.current = Math.max(navMax.current, st.__max)
+    } else {
+      window.history.replaceState({ __idx: 0, __max: 0 }, '', window.location.href)
+    }
+    setCanBack(navIdx.current > 0)
+    setCanForward(navIdx.current < navMax.current)
+  }, [])
+
+  useEffect(() => {
+    const onPop = () => {
+      const st = window.history.state as { __idx?: number } | null
+      if (typeof st?.__idx === 'number') navIdx.current = st.__idx
+      setCanBack(navIdx.current > 0)
+      setCanForward(navIdx.current < navMax.current)
+      setRoute(parseRoute())
+    }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
 
   const go = useCallback((next: Route) => {
-    window.history.pushState({}, '', routeUrl(next))
+    const idx = navIdx.current + 1
+    navIdx.current = idx
+    navMax.current = idx
+    window.history.pushState({ __idx: idx, __max: idx }, '', routeUrl(next))
     setRoute(next)
+    setCanBack(idx > 0)
+    setCanForward(false)
     setDrawer(false)
     setRenameErr(null)
   }, [])
@@ -129,6 +186,16 @@ export function App() {
     }
   }
 
+  const regenerateTitle = async (s: SessionRow) => {
+    setTitleErr(null)
+    try {
+      await api.regenerateTitle(s.id)
+      reloadSessions()
+    } catch (e) {
+      setTitleErr(describeError(e))
+    }
+  }
+
   const sidebarProps = {
     sessions,
     currentId,
@@ -138,36 +205,61 @@ export function App() {
       setTab('general')
       go({ view: 'settings', id: currentId })
     },
+    onSchedules: () => {
+      setTab('schedules')
+      go({ view: 'settings', id: currentId })
+    },
     onChanged: reloadSessions,
     onClose: () => setDrawer(false),
+    onCollapse: () => setRailHidden(true),
+    onBack: () => window.history.back(),
+    onForward: () => window.history.forward(),
+    canBack,
+    canForward,
+    hasMore: sessions.length >= (sessionsLimit ?? 500) && (sessionsLimit ?? 500) < 5000,
+    onLoadMore: () => setSessionsLimit(Math.min(5000, (sessionsLimit ?? 500) + 500)),
   }
   const sidebar = <Sidebar {...sidebarProps} />
 
   return (
     <>
-      <div className={`app${currentId ? '' : ' app--noaside'}`}>
-        {sidebar}
+      <div
+        className={`app${currentId ? '' : ' app--noaside'}${railHidden ? ' app--rail-off' : ''}`}
+      >
+        {railHidden ? null : sidebar}
 
         <main className="app__main">
           <header className="app__header">
             <button
               type="button"
               className="iconbtn rail-toggle"
-              aria-label="会话列表"
-              onClick={() => setDrawer(true)}
+              aria-label="展开侧栏"
+              title="展开侧栏"
+              onClick={() => {
+                if (window.matchMedia('(max-width: 900px)').matches) setDrawer(true)
+                else setRailHidden(false)
+              }}
             >
-              ☰
+              <PanelLeftIcon />
             </button>
             <span className="app__brand">coder</span>
             {session ? (
-              <button
-                type="button"
-                className="app__title"
-                onClick={() => void rename(session)}
-                title="点击重命名"
-              >
-                {session.title || '（未命名会话）'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="app__title"
+                  onClick={() => void rename(session)}
+                  title="点击重命名"
+                >
+                  {session.title || '（未命名会话）'}
+                </button>
+                <IconButton
+                  title="用模型重新生成会话标题（取本会话第一句话）"
+                  onClick={() => void regenerateTitle(session)}
+                >
+                  ↻
+                </IconButton>
+              </>
             ) : null}
             {session && !session.cwd_exists ? <Badge tone="err">工作区已删除</Badge> : null}
             <span className="app__grow" />
@@ -192,6 +284,11 @@ export function App() {
             {renameErr ? (
               <p className="notice notice--err" role="alert">
                 重命名失败：{renameErr}
+              </p>
+            ) : null}
+            {titleErr ? (
+              <p className="notice notice--err" role="alert">
+                重新生成标题失败：{titleErr}
               </p>
             ) : null}
           </div>

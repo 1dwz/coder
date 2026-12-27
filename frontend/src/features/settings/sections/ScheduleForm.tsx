@@ -8,7 +8,7 @@ import { useState } from 'react'
 
 import { api } from '../../../api/client'
 import { fmtAt } from '../../../text/fmt'
-import type { SchedulePreview } from '../../../api/types'
+import type { SchedulePreview, ScheduleRow } from '../../../api/types'
 import { Button, Field, Segmented } from '../../../components/kit'
 import {
   ALL_DAYS,
@@ -16,9 +16,11 @@ import {
   cronFromTimes,
   daysLabel,
   expandTimes,
+  intervalInput,
   intervalSeconds,
   normalizeTimes,
   parseTime,
+  timesFromCron,
   validateForm,
   type IntervalUnit,
 } from '../schedule-draft'
@@ -59,17 +61,54 @@ function draftOf(f: Form): { kind: string; spec: string } {
   return { kind: 'cron', spec: f.advanced ? f.rawSpec.trim() : cronFromTimes(f.times, f.days) }
 }
 
+/** 已有排期 → 表单草稿：间隔按小时/分钟回填，能读懂的 cron 回填到控件，读不懂的原样走高级框。 */
+function formFromRow(row: ScheduleRow): Form {
+  const base = blank(row.cwd)
+  if (row.kind === 'interval') {
+    const secs = Number(row.spec)
+    const iv = intervalInput(Number.isFinite(secs) ? secs : 600)
+    return { ...base, title: row.title, prompt: row.prompt, kind: 'interval', amount: iv.amount, unit: iv.unit }
+  }
+  const parsed = timesFromCron(row.spec)
+  if (!parsed) {
+    return {
+      ...base,
+      title: row.title,
+      prompt: row.prompt,
+      kind: 'cron',
+      advanced: true,
+      rawSpec: row.spec,
+    }
+  }
+  return {
+    ...base,
+    title: row.title,
+    prompt: row.prompt,
+    kind: 'cron',
+    times: parsed.times,
+    days: parsed.days,
+    timeInput: parsed.times[0] ?? '09:00',
+    rawSpec: row.spec,
+  }
+}
+
 export function ScheduleForm({
   cwd,
   onCreated,
+  editing,
+  onEditingDone,
 }: {
   cwd: string | null
   onCreated: (message: string) => void
+  /** 编辑已有排期时传它：表单直接以已保存值为初值，提交走 PATCH。 */
+  editing?: ScheduleRow | null
+  onEditingDone?: () => void
 }) {
-  const [form, setForm] = useState<Form | null>(null)
+  const [form, setForm] = useState<Form | null>(() => (editing ? formFromRow(editing) : null))
   const [preview, setPreview] = useState<SchedulePreview | null>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+  const isEdit = Boolean(editing)
 
   const fail = (e: unknown) =>
     setErr(e instanceof Error ? e.message : String(e))
@@ -120,16 +159,26 @@ export function ScheduleForm({
     setBusy(true)
     setErr(null)
     try {
-      const row = await api.createSchedule({
+      const draft = {
         title: form.title.trim(),
         cwd: form.cwd.trim(),
         prompt: form.prompt.trim(),
         kind,
         spec,
-      })
+      }
+      const row = editing ? await api.updateSchedule(editing.id, draft) : await api.createSchedule(draft)
       setForm(null)
       setPreview(null)
-      onCreated(`已新建：${row.title}，下次 ${fmtAt(row.next_run_at)}`)
+      if (editing) {
+        onCreated(
+          row.next_run_at > 0
+            ? `已保存：${row.title}，下次 ${fmtAt(row.next_run_at)}`
+            : `已保存：${row.title}`,
+        )
+        onEditingDone?.()
+      } else {
+        onCreated(`已新建：${row.title}，下次 ${fmtAt(row.next_run_at)}`)
+      }
     } catch (e) {
       fail(e)
     } finally {
@@ -150,7 +199,7 @@ export function ScheduleForm({
       {err ? <p className="notice notice--err">{err}</p> : null}
       {form ? (
         <section className="set__section">
-          <h3>新建计划任务</h3>
+          <h3>{isEdit ? '编辑计划任务' : '新建计划任务'}</h3>
           <p>标题同时是该任务专属会话的标题；工作目录必须是绝对路径。</p>
           <div className="set__grid">
             <Field label="标题">
@@ -340,7 +389,7 @@ export function ScheduleForm({
 
           <div className="sched__actions">
             <Button tone="primary" disabled={busy} onClick={() => void create()}>
-              {busy ? '创建中…' : '创建'}
+              {busy ? (isEdit ? '保存中…' : '创建中…') : isEdit ? '保存' : '创建'}
             </Button>
             <Button
               tone="ghost"
@@ -348,13 +397,14 @@ export function ScheduleForm({
                 setForm(null)
                 setPreview(null)
                 setErr(null)
+                if (isEdit) onEditingDone?.()
               }}
             >
               取消
             </Button>
           </div>
         </section>
-      ) : (
+      ) : isEdit ? null : (
         <Button
           onClick={() => {
             setErr(null)

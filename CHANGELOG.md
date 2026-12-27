@@ -1,5 +1,54 @@
 # 变更记录
 
+- **前后端功能全量接上：清空 routes 门禁 EXEMPT（2026-12-27）**。
+
+  `frontend/gates/routes.test.mjs` 的 EXEMPT 从 25 条清到 0 条：84 条后端路由全部有真实前端调用点。
+
+  1. **设置补全**：
+     - 通用：提问超时 `ask_timeout_secs`、持久目标开关 / 默认轮次 / token 预算、全局技能目录（含系统文件夹浏览
+       `POST /api/pick-workspace`）、局域网开关 / 口令复制 / 重新生成（`POST /api/auth/rotate`）。
+     - 模型：用途绑定下拉（`llm_title_model` / `llm_polish_model`，展示实际生效 / 来源 / `problems`）、模型引用提示、
+       「自动同步」面板（同步间隔、已同步 / 已忽略、与上游不一致字段对照与「按上游 / 全部按上游」、
+       「同步本机网关」`POST /api/models/discover-local`、「全部恢复」忽略项）。
+     - 角色：正文预览（`GET /api/agents/:id/body`）、导出（`GET /api/agents/:id/export`）、外部角色删除
+       （`DELETE /api/agents/:id`）、导入 Zoo-Code YAML（`POST /api/agents/import`）。
+     - 能力：技能清单（`GET /api/skills`，含两层目录与是否存在）、动态工具注册 / 注销（`POST/DELETE /api/tools`）。
+     - 新增「提示词」分区：`GET /api/prompt` 的 system 全文、首段上下文、身份 / 模型来源与失效绑定提示。
+     - 扩展：MCP 请求按当前会话 `cwd` 解析项目级配置（修此前不带 `cwd` 看不到 `.coder/mcp.json` 的缺口）；
+       插件支持「重新加载全部」、添加 / 编辑（名称、URL、启用、变量，`POST /api/plugins/servers`）与删除
+       （`DELETE /api/plugins/servers/:name`）。
+     - 运行：新增「任务历史」（`GET /api/runs`，按会话 / 状态过滤，活跃可取消、终态可重试、点击打开会话）与
+       「后台任务」全量列表（`GET /api/tasks`，输出尾部与终止）；常驻任务等原有读数不变。
+     - 定时：支持编辑已有排期（`PATCH /api/schedules/:id`），回填间隔 / cron 控件或走高级框。
+  2. **会话与对话补全**：
+     - 大文本粘贴落盘（`POST /api/paste`）：`Composer` 对超阈值文本落盘并在光标处插入 `@相对路径 `；
+     - 手动压缩先调 `GET /api/sessions/:id/compact` 预览（有活跃任务直接提示，显示估算 token / 消息数）；
+     - 检查点卡「加载更早的消息」：`useMessagesFull` 按需拉 `include_superseded=true`，按 `superseded_by`
+       分批插入所属检查点之前（嵌套递归去重、失败可重试、加载后滚动到分界卡）；`api.messages` 恒显式传
+       `include_superseded`（默认 false 只看可见集）；
+     - 目标条支持暂停 / 恢复 / 清除（`DELETE /api/sessions/:id/goal`），显示 tokens / 耗时；
+     - 排队条支持行内编辑（`PATCH /api/sessions/:id/queue/:qid`）与「立刻插入当前任务」；
+     - 结论卡 `files` 的 `path:line` 可点开文件预览（`GET /api/file`，`FilePeek.tsx`：目标行高亮、复制路径/内容、重试）；
+     - 顶栏标题 `↻` 重新生成（`POST /api/sessions/:id/title`）；侧栏工作区分组头 ✎ 重命名别名
+       （`GET /api/workspaces/names`、`POST /api/workspaces/rename`）；
+     - 会话列表「显示更早的会话」（`GET /api/sessions?limit=` 撑大窗口）；
+     - 活跃 run 查询 / run 状态查询接入：`useRun` 订阅前与回到前台时用 `GET /api/runs/:id/status` 校正终态，
+       无活跃 run 时用 `GET /api/sessions/:id/active-run` 探测恢复订阅；前台 / 在线事件同时重拉消息、会话、目标、队列；
+     - `/` 补全合并技能与命令（技能在前、同名技能优先去重）。
+  3. **结构与契约**：新增 `api/types.extra.ts`（补全 DTO）与 `styles/z-extra.css`；`SettingsPatch` 改为显式可写字段；
+     `.coder/memory` 中前端总览 / 前端实现要点 / 模型配置与用途绑定 / 角色与模式 / 命令与提问 / 配置与装配已同步；
+     `docs/CONFIGURATION.md` 清掉已过时的「当前前端未提供 / 未接入」段落；侧栏按参考图重写（见上一条）。
+
+- **侧栏按新参考图重写（2026-12-27）**。
+
+  - 顶栏改为「侧栏收起 / 后退 / 前进 / 菜单（设置）」，导航列出「新的任务 / 自动化 / 搜索」；
+    「自动化」打开设置弹窗的定时分区，「搜索」按需展开过滤框，宽屏收起侧栏后由主栏顶栏同一图标展开。
+  - 工作区统一收在「工作区」标题下（文件夹图标 + 名称，置顶工作区排最前），会话行只在运行/提问时显示
+    状态点；悬停/聚焦出现六点菜单（`重命名` / 二次确认的 `永久删除`，均走已有接口），替换原行尾 ✕。
+  - 参考图中的云端切换与批量操作 / 归档 / 标记未读 / 置顶会话等项在 coder 没有后端能力，未添加。
+  - 无头 Edge 截图核对：暗色 / 浅色 / 选中态 / 会话菜单 / 收起态 / 390×844 抽屉；门禁 `layout` / `code` /
+    `tokens` 通过（`routes` 的失败来自工作区里另一处未提交改动新增的调用点，与本次无关）。
+
 - **思考中卡片与进行中工具卡的实时时间计数（2026-12-27）**。
 
   1. **进行中的思考是一张卡片**：新增 `frontend/src/features/chat/ReasonCard.tsx`。流式期

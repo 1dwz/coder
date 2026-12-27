@@ -11,6 +11,7 @@ import './styles/report.css'
 import './styles/composer.css'
 import './styles/panels.css'
 import './styles/settings.css'
+import './styles/z-extra.css'
 
 const root = document.getElementById('root')
 if (!root) throw new Error('#root 缺失')

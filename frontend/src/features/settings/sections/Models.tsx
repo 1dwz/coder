@@ -18,6 +18,13 @@ import type { ModelCfg, SettingsPatch } from '../../../api/types'
 import { Badge, Button, IconButton, Spinner } from '../../../components/kit'
 import { fmtTokens } from '../../../text/fmt'
 import { ModelForm } from './ModelForm'
+import { ModelSync } from './ModelSync'
+
+const PURPOSE_LABEL: Record<string, string> = {
+  chat: '主对话',
+  title: '会话标题',
+  polish: '指令优化',
+}
 
 function blankModel(): ModelCfg {
   return {
@@ -44,12 +51,15 @@ export function Models() {
   /** `index === models.length` 表示新增；草稿只在弹窗里改，保存才提交。 */
   const [edit, setEdit] = useState<{ index: number; draft: ModelCfg } | null>(null)
   const [confirm, setConfirm] = useState<number | null>(null)
+  const [syncing, setSyncing] = useState(false)
 
   const models = data?.llm_models ?? []
   const active = data?.llm_active ?? ''
   const activeRow = models.find((m) => m.name === active)
   const thinking = data?.thinking ?? { levels: [], formats: [], effort_modes: [], degraded: [] }
   const globalThinking = data?.thinking_level ?? ''
+  const purposes = data?.model_purposes ?? []
+  const references = data?.model_references ?? {}
 
   const say = (text: string) => {
     setNotice(text)
@@ -103,6 +113,38 @@ export function Models() {
       say(isNew ? `已添加 ${m.name}` : '已保存')
     } catch (e) {
       setFormErr(describeError(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const setPurpose = async (kind: 'llm_title_model' | 'llm_polish_model', model: string) => {
+    setBusy(`purpose:${kind}`)
+    setErr(null)
+    try {
+      await api.saveSettings(
+        kind === 'llm_title_model' ? { llm_title_model: model } : { llm_polish_model: model },
+      )
+      reload()
+      say(model ? `已绑定 ${PURPOSE_LABEL[kind] ?? kind} → ${model}` : `已清除 ${PURPOSE_LABEL[kind] ?? kind} 的绑定`)
+    } catch (e) {
+      setErr(describeError(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const syncSaved = async (patch: SettingsPatch, text: string): Promise<boolean> => {
+    setBusy('sync')
+    setErr(null)
+    try {
+      if (Object.keys(patch).length > 0) await api.saveSettings(patch)
+      reload()
+      if (text) say(text)
+      return true
+    } catch (e) {
+      setErr(describeError(e))
+      return false
     } finally {
       setBusy(null)
     }
@@ -177,6 +219,59 @@ export function Models() {
             <span className="set__rowhint">模型自身未单独指定时生效</span>
           </div>
 
+          <div className="set__section" style={{ border: 0, padding: 0, margin: '4px 0 14px' }}>
+            <h3 style={{ marginBottom: 8 }}>用途绑定</h3>
+            {purposes.length === 0 ? (
+              <p className="set__rowhint">后端未下发用途解析结果</p>
+            ) : (
+              purposes.map((p) => {
+                const key = p.kind === 'title' ? 'llm_title_model' : p.kind === 'polish' ? 'llm_polish_model' : null
+                return (
+                  <div key={p.kind} className="modelrow" style={{ borderTop: '1px solid var(--line)' }}>
+                    <div className="modelrow__main">
+                      <div className="modelrow__title">
+                        <b>{PURPOSE_LABEL[p.kind] ?? p.kind}</b>
+                        {p.kind === 'chat' ? <Badge tone="dim">由默认模型决定</Badge> : null}
+                        {p.problems && p.problems.length > 0 ? <Badge tone="warn">绑定失效</Badge> : null}
+                      </div>
+                      <div className="modelrow__meta">
+                        实际生效：{p.effective || '（无可用模型）'}
+                        {p.source ? ` · 来源 ${p.source}` : ''}
+                        {p.problems && p.problems.length > 0 ? ` · ${p.problems.join('；')}` : ''}
+                      </div>
+                    </div>
+                    {key ? (
+                      <select
+                        className="modelhead__select"
+                        aria-label={`${PURPOSE_LABEL[p.kind] ?? p.kind} 模型绑定`}
+                        value={p.bound}
+                        disabled={busy === `purpose:${key}`}
+                        onChange={(e) => void setPurpose(key, e.target.value)}
+                      >
+                        <option value="">跟随默认模型</option>
+                        {models.map((m) => (
+                          <option key={m.name} value={m.name}>
+                            {m.name}
+                          </option>
+                        ))}
+                        {p.bound && !models.some((m) => m.name === p.bound) ? (
+                          <option value={p.bound}>{p.bound}（已失效）</option>
+                        ) : null}
+                      </select>
+                    ) : null}
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          <ModelSync
+            settings={data!}
+            onSaved={syncSaved}
+            busy={busy !== null || syncing}
+            onBusy={setSyncing}
+          />
+
           {models.length === 0 ? <p className="set__rowhint">还没有配置模型</p> : null}
           {models.map((m, i) => {
             const isActive = !!active && m.name === active
@@ -204,6 +299,11 @@ export function Models() {
                   <div className="modelrow__meta mono" title={meta}>
                     {meta}
                   </div>
+                  {references[m.name] && references[m.name]!.length > 0 ? (
+                    <div className="modelrow__meta" title={`被引用：${references[m.name]!.join('、')}`}>
+                      被引用：{references[m.name]!.join('、')}
+                    </div>
+                  ) : null}
                 </div>
                 {confirm === i ? (
                   <div className="modelrow__acts">

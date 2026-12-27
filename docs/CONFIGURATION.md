@@ -77,19 +77,18 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 
 **为什么标题要单独一条链**：自动标题是每次新建会话都要跑一次的短输出调用，
 让它跑在用户为「写代码」选的（往往是最大最贵的）模型上，既慢又贵，而它只需要「读一句话、
-写一句话」的能力。用途由设置键 `llm_title_model` 决定（留空 = 跟随默认模型）；旧树在设置页「模型 → 用途绑定」有一行「会话标题」，当前前端未提供该界面，可经 `PUT /api/settings` 设置。
+写一句话」的能力。用途由设置键 `llm_title_model` 决定（留空 = 跟随默认模型）；设置页「模型 → 用途绑定」有「会话标题」下拉（写 `llm_title_model`，留空 = 跟随默认模型）。
 标题调用的重试与总时限也独立于主对话（2 次 / 120s，见 `title::TITLE_MAX_RETRIES`）：
 它在后台跑、没人在等，抖两次不成就保留原标题。
 
 **「优化指令」同理但更极端**：它也是短输出辅助调用（用户点一下、等几十秒），主对话模型往往是
 最慢的那个；弱模型在这件事上反而常常更好（不用推理、只改写）。用途由设置键 `llm_polish_model` 决定
-（留空 = 跟随默认模型；旧树「设置页 → 模型 → 用途绑定」的「指令优化」一行不在当前界面）。绑定的模型被删 / 改名 / 停用时
+（留空 = 跟随默认模型；设置页「模型 → 用途绑定」有「指令优化」下拉）。绑定的模型被删 / 改名 / 停用时
 **不会让按钮失效**：解析链跳过它、回落默认模型，并把「这条绑定没生效」记进
 `model_purposes[].problems`。
 
 - **解析不报错，失效要可见**：候选模型被删/改名/未启用（`base_url` 为空）时**跳过并继续下一层**，
-  同时把「哪个绑定没生效」记进 `GET /api/settings` 的 `model_purposes[].problems`（旧树设置页「模型」分区有
-  **失效引用**一节展示并逐条清除；当前前端不展示这些字段）。
+  同时把「哪个绑定没生效」记进 `GET /api/settings` 的 `model_purposes[].problems`（设置页「模型」的用途绑定行显示每个用途的实际生效模型、来源与 `problems`，将失效用途改回「跟随默认模型」即可清除；每个模型行也列出「被引用」用途）。
 
 ### 1.1.2 思考等级（模型能力 × 发送格式）
 
@@ -98,7 +97,7 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 的 `thinkingFormat` 分支）。`ModelCfg` 四个字段（都带 `#[serde(default)]`，老库读回即默认值）：
 
 **两级生效**：模型条目里的 `thinking_level` 非空时它胜出，否则用**全局默认**（`PUT /api/settings`
-的顶层 `thinking_level`；旧树设置页有「思考默认值」控件，当前前端未提供）；两级都空 = 不发送任何思考参数。
+的顶层 `thinking_level`；设置 → 模型顶部有「全局默认思考等级」下拉）；两级都空 = 不发送任何思考参数。
 全局默认只替换**等级**，`thinking_map` / `thinking_format` / `effort_mode` 永远逐模型取 ——
 那三项是「这个上游怎么认字段」的适配事实，全局覆盖会把另一家网关的配置带过去
 （发出去的字段被上游静默忽略）。生效链唯一实现 `settings::thinking_plan_for`，
@@ -223,8 +222,8 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 
 ### 1.1.3 模型编辑界面：端点分组 + 一张表单（改完就落盘）
 
-> **当前前端（2026-12 重写后）的实际界面**：`frontend/src/features/settings/sections/Models.tsx` 是模型列表视图：顶部「当前默认模型」摘要 + 「全局默认思考等级」下拉，每行名称 / 徽标（默认、视觉、思考 <等级>、思考降级、自动同步）/ 元信息与行内操作（设为默认 / 编辑 / 删除），底部「＋ 添加模型」；编辑在弹窗 `ModelForm.tsx`（名称 / 上游 Model ID / Base URL / API key / 上下文窗口 / 输出上限 / 视觉，以及「思考配置（可选）」：思考等级、思考参数格式、reasoning_effort 发送策略、支持的思考等级 `thinking_map`，模型在降级名单里时给出提示）。
-> 下文的端点分组、用途绑定下拉、失效引用清除、思考等级勾选组与「同步本机网关」按钮均为旧树界面或后端已有接口，当前界面**未实现**；后端设置键与端点仍按下文/代码。
+> **当前前端（2026-12 重写后，2026-12-27 补全）的实际界面**：`frontend/src/features/settings/sections/Models.tsx` 是模型列表视图：顶部「当前默认模型」摘要 + 「全局默认思考等级」下拉 + **用途绑定**（主对话 / 会话标题 / 指令优化：显示实际生效、来源与失效 problems，后两项可下拉绑定 `llm_title_model` / `llm_polish_model`），接着是**自动同步**（`ModelSync.tsx`：同步间隔、已同步/已忽略计数、与上游不一致的字段对照与「按上游 / 全部按上游」、「同步本机网关」、`全部恢复` 忽略项），再往下是模型行（名称 / 徽标（默认、视觉、思考 <等级>、思考降级、自动同步）/ 元信息 / 「被引用」用途 / 行内操作：设为默认、编辑、删除）与「＋ 添加模型」；编辑在弹窗 `ModelForm.tsx`（名称 / 上游 Model ID / Base URL / API key / 上下文窗口 / 输出上限 / 视觉，以及「思考配置（可选）」：思考等级、思考参数格式、reasoning_effort 发送策略、支持的思考等级 `thinking_map`，模型在降级名单里时给出提示）。
+> 下文关于端点分组 / 勾选组 / 失效引用等段落是设计背景说明；当前界面提供等价的列表视图与下拉/行内操作（见上），后端设置键与端点按下文/代码。
 > 会话级模型切换在输入区右侧的 chip（`frontend/src/features/chat/ModelMenu.tsx`，`⚡ 模型名 思考 <等级> ▾`）打开的弹层：
 > 分段标签「默认（自动同步）/ 自定义（手工添加）」→ 紧凑单行列表（「跟随默认」在默认标签首行，当前项高亮，行尾显示默认/✓）
 > → 悬停/聚焦一行在左侧弹出详情卡（名称、提供商 `OpenAI Compatible · host`、思考等级徽章 + 圆点滑轨）→ 底栏「⚙ 模型管理」（直接打开设置→模型）。
@@ -287,9 +286,7 @@ Model ID / 地址过滤视图，不改变保存时的全量列表）。
 不是配置名——匹配必须用它（`name="qwen3.8-flash"` / `model="Qwen3.8-Flash"` 时拿 name 比
 永远不命中，而那正是最需要看到徽标的模型）。
 
-**当前前端（2026-12 重写后）有「保存」按钮**：`Models.tsx` 的改动先留在组件 state，点「保存」
-一次性 `PUT /api/settings`（`llm_models` + `llm_active`）。旧树「无底部保存按钮、逐项操作即写」的形态已随重写删除；
-设置 → 通用当前只有外观（本地浏览器偏好）与只读局域网读数，没有技能目录、提问超时或目标预算输入。
+**当前前端（2026-12-27 补全后）**：`Models.tsx` 的设为默认、删除、用途绑定、同步间隔、按上游等行内操作逐项 `PUT /api/settings` 后重拉；模型编辑弹窗（`ModelForm`）有显式「保存」一次性写回。设置 → 通用包含外观（本地浏览器偏好）与行为参数：提问超时、持久目标开关 / 默认轮次 / token 预算、全局技能目录（带系统文件夹浏览 `POST /api/pick-workspace`）以及局域网开关 / 口令复制 / 重新生成。
 落盘时机与理由见 `.coder/memory/前端总览.md` 与 `.coder/memory/前端实现要点.md`。
 - 三个辅助调用（标题 `title.rs`、指令优化 `polish.rs`、上下文压缩摘要 `engine/agent/compaction.rs`）
   **都不自己设 `max_tokens`**，只透传模型配置的那个值（未设 = 不写该字段、由上游决定）。
@@ -597,7 +594,7 @@ system 消息 = 一份 minijinja 模板（prompt::builtin::SYSTEM_TEMPLATE）把
 
 - 口令在**进程启动时**生成并写入 `settings.lan_token`（32 位十六进制，系统 CSPRNG），
   重启后保持不变。
-- 查看/复制：设置 → 通用 的「局域网访问」块（只读展示 `lan_urls` 与 `lan_token`）。当前界面没有重新生成按钮（旧树控件已随 2026-12 重写删除）；设置键 `lan_token` 可由服务端设置写入。
+- 查看/复制/重新生成：设置 → 通用 的「局域网访问」块展示 `lan_urls` 与 `lan_token`（含开关 `lan_enabled`、复制口令、重新生成按钮 → `POST /api/auth/rotate`；重新生成会提示其它设备下线）。复制走 Clipboard API，非安全上下文回落 `execCommand`。
 - 提交方式二选一：
   - 浏览器：首次会被挡住，界面弹出口令输入框 → `POST /api/auth` → 下发
     `coder_session` 会话 Cookie（此后自动携带，`EventSource` 也生效）。
@@ -780,31 +777,26 @@ LAN 上另一台设备提交的任务同样要挡住。
 #### 前端（2026-12 前端重写后）
 
 输入框按钮区有一个 `压缩上下文` 胶囊（`frontend/src/features/chat/Composer.tsx` 的 `compact()`）；
-`busy` 或任务运行中时禁用。点击调用 `api.compactNow`（`POST /api/sessions/:id/compact`，未设显式超时），
-期间在输入区上方显示本地回执「正在压缩上下文…」；返回 `compacted=true` 时显示「已压缩 N 条」
-（`dropped_count`）并重拉消息（`onRefetch`），`compacted=false` 时显示「未压缩：<reason>」且不重拉
-（后端明确没改任何库）；HTTP 失败显示错误原文。回执只是 `Composer` 组件本地状态，
-随组件卸载/切换消失，**不再**经过旧树的全局提示通道（原 `state/notify` / `NoticeHost` 已不存在）。
+`busy` 或任务运行中时禁用。点击先调用 `api.compactPreview`（`GET /api/sessions/:id/compact`）：
+`active_run=true` 时直接提示有任务在运行并停止；否则在输入区上方显示估算读数（`est_tokens` /
+`context_window` / `message_count`），再调用 `api.compactNow`（`POST /api/sessions/:id/compact`，未设显式超时）。
+返回 `compacted=true` 时显示「已压缩 N 条」并重拉消息（`onRefetch`），`compacted=false` 时显示
+「未压缩：<reason>」且不重拉；HTTP 失败显示错误原文。回执只是 `Composer` 组件本地状态。
 
-当前前端**没有**以下旧树（2026-12 重写前）能力，相关文件与测试均已从树中删除，不要按它们排查：
+已补全的旧能力：
 
-- **手动压缩预览 UI**：`api.compactPreview` 仍在 `api/client.ts` 中定义但无调用点；
-  `GET /api/sessions/:id/compact` 后端仍可用（只读估算）。
-- **连点状态机 / 切会话归属 / 回执自动消失**：旧树的 `runCompact` / `compactBegin` /
-  `compactSettled` / `compactRejected` / `compactResetForTurn` 与 `Composer.compact.test.tsx` 均不存在；
-  当前只靠按钮 `disabled={busy || running}` 与组件本地 `notice`。
-- **检查点落地提示与自动聚焦**：旧树的 `useCheckpointLanding` / `useInsertedLanding` 与
-  `useCheckpointLanding.test.ts` / `Thread.checkpointScroll.test.tsx` 均不存在。当前 `Chat.tsx`
-  只在用户位于底部（pinned）时随内容增长滚到底，不提供「已折叠 N 条」提示条，也不自动滚动到检查点。
-- **压缩后的历史按需读取（加载更早）**：旧树的 `CheckpointCard` / `EarlierState` /
-  `earlierMessages.ts` / `RowView.tsx` 与 `earlierMessages.test.ts` / `Thread.earlier.test.tsx` 均不存在。
-  当前 `CheckpointRow`（`frontend/src/features/chat/Message.tsx`）只显示检查点徽标、折叠条数/估算
-  与可展开的「查看摘要」，**没有**「加载更早」入口。
+- **手动压缩预览**：`compact()` 里的 `compactPreview` 调用（见上）。
+- **压缩后的历史按需读取（加载更早）**：`CheckpointRow`（`frontend/src/features/chat/Message.tsx`）带
+  「加载更早的 N 条消息」按钮；`Chat.tsx` 维护 `loadedIds`，点击后才挂载 `useMessagesFull`
+  （`api.messages(id, true)`，全量），由 `earlier.ts::earlierBatch` 按 `superseded_by === 检查点 id` 分批、
+  `mergeEarlier` 插到所属检查点卡之前（去重并递归展开嵌套检查点），加载到位后把卡片滚到视口中央；
+  读取失败显示原因与「重试」。
+- **仍没有**：旧树的连点状态机 / 切会话归属（当前靠 `disabled={busy || running}` 与组件本地 `notice`）、
+  检查点落地提示条与自动聚焦（当前只在加载更早后滚动到分界检查点）。
 
-**`include_superseded` 的后端口径**：`GET /api/sessions/:id/messages` 的 `include_superseded`
-后端缺省仍为 `true`（`#[serde(default = "default_true")]`），不传参数等于全量拉取。当前前端
-`api.messages(id)` 不传该参数（因此按默认拉全量）；旧树曾显式写 `{ include_superseded: false }`
-并由 `api.test.ts` 钉住，该测试已随 2026-12 重写删除（`api.js::getMessages` 亦为旧树代码）。
+**`include_superseded` 口径**：`GET /api/sessions/:id/messages` 后端缺省为 `true`；前端
+`api.messages(id, includeSuperseded = false)` **恒显式**传 `include_superseded`（默认 `false` 只看压缩点后的
+可见集；点「加载更早」才以 `true` 取全量），不再依赖「省略参数」表达 false。
 
 #### 后端 → 前端的两处通知
 
@@ -832,9 +824,11 @@ LAN 上另一台设备提交的任务同样要挡住。
 - **后台任务**：右栏（`frontend/src/features/panels/Aside.tsx` 的「后台任务」块）轮询
   `GET /api/tasks?status=running&limit=10`，只列出**运行中**任务的首行命令、耗时与「终止」按钮
   （调 `POST /api/tasks/:id/cancel`），并注明「只含本次进程启动以来的任务」。
-- **任务历史 / 失败详情**：当前前端**没有**任务历史面板（设置 → 运行只展示健康读数与常驻任务心跳；
-  `GET /api/runs` 仍可用）。旧树的「任务历史 + 状态筛选 + 后台任务 stdout/stderr 尾部与『已截断』」
-  面板已随 2026-12 重写删除，不要按旧界面找它。
+- **任务历史 / 失败详情**：设置 → 运行（`frontend/src/features/settings/sections/Runtime.tsx`）新增「任务历史」
+  面板：`GET /api/runs`（可按当前会话 / 全部会话与状态过滤，最多 50 条），显示 active / queued / active_entries
+  计数与每条 run 的状态、正文摘要、时间、错误，活跃项可「取消」、终态项可「重试」，点正文打开对应会话。
+  同页新增「后台任务」面板：`GET /api/tasks` 列出全部状态后台任务（含 stdout/stderr 尾部与「已截断」、
+  退出码、耗时、输出查看与「终止」）。
 - **重试当前失败任务**：当前只在对话区 `Chat.tsx` 的任务错误提示上提供「重试」按钮
   （`POST /api/runs/:id/retry`，针对当前会话当前失败的 run）。
 - 后台任务终态回注所属会话、在对话流里渲染成默认折叠卡片的**后端行为仍然存在**（口径见 §2.13 末段）。
@@ -1042,6 +1036,10 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      `roleDefinition` / `whenToUse` / `customInstructions` 拆回三段，并保留 `description` /
      `allowedMcpServers` / 空 `groups`，导回去不会多出两层标题、也不会把「无工具」变成「不限制」。
      多模式手写 YAML 可被只读发现，但界面删除只收单模式文件，避免改写用户原文。
+   - **前端入口（设置 → 角色，`frontend/src/features/settings/sections/Agents.tsx`）**：角色行提供
+     「看正文」（`GET /api/agents/:id/body`）、「导出」（`GET /api/agents/:id/export`，下载 YAML；
+     不能下载时展开 YAML）、外部角色「删除」（二次确认，`DELETE /api/agents/:id`）、「选用」/ 已锁提示；
+     顶部「导入 YAML」展开文本域 + `overwrite` 勾选 → `POST /api/agents/import`。
    - **会话级且开口即锁**：首条 user 消息落库后切换返回 409——system 是请求的第一个 token，
      历史是在另一个身份下生成的。
    - 换角色只影响 `role`；规则 / 记忆 / 能力清单 / 环境照常注入，**没有东西能压过它**
@@ -1080,19 +1078,16 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
    固有歧义（有意接受）：把标题改回恰好等于目录名会被视作「仍是默认值」，可能被重新生成一次。
    **首轮正文为空的（只发了图片）不生成**：标题模型拿到的预览是空串，它只能对着自己的 system
    编一个名字（实测把一个纯图片会话命名成「会话标题生成器」），而「只生成一次」会让那个名字永久留着。
-2′. **手动重新生成**：后端仍提供 `POST /api/sessions/:id/title`（重算标题，不要求仍是默认标题）；
-   当前前端 `api.regenerateTitle` 只是封装，界面没有调用点/按钮（旧树的顶栏 `↻` 已随 2026-12
-   重写删除）。原文仍取**第一条** user 正文（不取「最近在讲什么」）——否则同一会话在不同时间点
+2′. **手动重新生成**：后端 `POST /api/sessions/:id/title`（重算标题，不要求仍是默认标题）；
+   当前前端顶栏会话标题旁有 `↻` 按钮（`frontend/src/app/App.tsx::regenerateTitle`），调用后重拉会话列表，
+   失败在顶栏下方提示。原文仍取**第一条** user 正文（不取「最近在讲什么」）——否则同一会话在不同时间点
    会得到题材完全不同的标题。
    写入仍走 `rename_session_if_default(新值, 发起时的旧值)`：上游调用的几秒里用户又手改了一次，
    他的字不会被换掉。
-3. 用户手动重命名：当前前端**只有聊天顶栏的标题按钮**（`frontend/src/app/App.tsx` 的 `rename()`）：
-   点击弹出 `window.prompt('会话标题', …)`，提交调 `api.renameSession` 并重拉列表。侧栏会话行没有铅笔/内联编辑；
-   旧树的 `features/sidebar/SessionTitleEditor.tsx`、`state/rename.ts`、`state/renameModel.ts::shouldEdit`
-   均已随 2026-12 前端重写删除。工作区改名同样没有 UI（后端 `/api/workspaces/rename` 仍在）。
-
-> **2026-12 前端重写后**：旧树的 `SessionTitleEditor.tsx` / `state/rename.ts` / `state/renameModel.ts`
-> 与侧栏、顶栏两处内联编辑均已删除；当前只有上一条描述的单点 `window.prompt` 入口。
+3. 用户手动重命名：顶栏标题按钮点击弹出 `window.prompt('会话标题', …)` 调 `api.renameSession` 并重拉列表；
+   侧栏会话行悬停六点菜单里的「重命名」同样走 `api.renameSession`（`frontend/src/features/sidebar/Sidebar.tsx`）。
+   工作区别名：侧栏工作区分组头的 ✎ 打开行内输入框，写 `POST /api/workspaces/rename`，返回的权威 `names`
+   直接覆盖分组标题（留空 = 清除别名回落目录名）；`GET /api/workspaces/names` 在侧栏加载。
 
 手动标题走 `title::normalize_manual_title`：折叠空白（含换行）为单空格、去首尾、按 **Unicode
 字符**截断到 60。它与清洗模型输出的 `clean_title` 故意不同 —— 剥引号、剥 Markdown 前缀、
@@ -1100,7 +1095,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 ### 新建会话与空白工作区
 
-侧栏顶部的 `＋ 新建会话` 打开**网页内**工作区选择弹窗（`frontend/src/features/sidebar/WorkspacePicker.tsx`），
+侧栏导航的 `＋ 新的任务` 打开**网页内**工作区选择弹窗（`frontend/src/features/sidebar/WorkspacePicker.tsx`），
 不再调用 `POST /api/pick-workspace` 打开系统文件夹对话框：
 
 - 「已知工作区」快捷列表 = 置顶工作区 ∪ 会话列表里的 distinct `cwd`（按 `normCwd` 归一去重，与后端
@@ -1110,9 +1105,13 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 - 「在此工作区新建会话」→ `POST /api/session` 创建并切过去；「新建空工作区」→ `POST /api/new-workspace`
   （在数据目录下建 `YYYYMMDD-xxxxxx` 目录）后直接建会话。失败原因在弹窗内联显示（不用 `window.alert`）。
 
-侧栏工作区分组头提供置顶开关（`GET /api/pins` 读取、`POST /api/pins/toggle` 切换并回填返回的 `pins`）与 `＋`
-（直接在该工作区新建会话，不必经过弹窗）；置顶工作区排在最前（「置顶」分组），即使没有任何会话也常驻并
-显示「暂无会话」。后端 `POST /api/pick-workspace` 路由保留但界面不再调用——`gates/routes.test.mjs` 的 EXEMPT
+侧栏各工作区分组头（文件夹图标 + 工作区名，悬停显示）提供置顶开关（`GET /api/pins` 读取、
+`POST /api/pins/toggle` 切换并回填返回的 `pins`）与 `＋`（直接在该工作区新建会话，不必经过弹窗）；
+所有工作区统一列在「工作区」标题下，置顶的排在最前，即使没有任何会话也常驻并显示「暂无会话」。
+会话行悬停/聚焦显示六点菜单（重命名直接走 `/api/sessions/:id/rename`，永久删除两次点确认）。
+
+侧栏顶栏提供侧栏收起/展开、浏览器历史后退/前进与菜单（设置）；「自动化」直接打开设置弹窗的定时分区，
+「搜索」展开会话/工作区过滤框。宽屏侧栏收起后由主栏顶栏的同一面板图标展开，窄屏仍是覆盖抽屉。后端 `POST /api/pick-workspace` 路由保留但界面不再调用——`gates/routes.test.mjs` 的 EXEMPT
 已登记该条（并在接上真实调用后移除了 `dirs` / `pins` / `pins/toggle` / `new-workspace` 四条豁免）。
 
 ### 改名不改变会话顺序
@@ -1221,8 +1220,10 @@ Toast 静默消失（`Show()` 仍返回成功）、壳的默认安装路径要�
 - 任务已终态时插入返回 **409**：它不会入库，界面会把正文与图片**回填输入框**并提示改用发送。
 - 刷新不丢（后端口径）：未生效的插入仍可由 `GET /api/sessions/:id/messages` 的 `pending_inputs`
   回读，当前前端按上一条渲染为「待生效」气泡。
-- 排队队列可逐条**撤销**（✕，`DELETE /api/sessions/:id/queue/:qid`）；旧树的**编辑**（✎ → 行内 textarea）
-  已随 2026-12 重写删除（当前前端没有编辑入口）。
+- 排队队列可逐条**撤销**（✕，`DELETE /api/sessions/:id/queue/:qid`）、**编辑**（✎ → 行内输入框，
+  Enter/失焦 `PATCH /api/sessions/:id/queue/:qid` 只改正文、Esc 取消）与**立刻插入当前任务**
+  （↑：先 `POST /api/runs/:id/input` 再撤销队列条目；无活跃 run 时禁用）。见
+  `frontend/src/features/chat/QueueBar.tsx`。
 
 ### 后台任务结果回注：当前前端用通用折叠卡（旧树为三档专用卡片）
 
@@ -1271,7 +1272,7 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
 - 图片随消息落库并进入后续每轮上下文；工具自己产出的图片按 §2.6 的保留上限回收，
   **用户上传的不在回收范围内**。
 
-### 长文本粘贴（后端能力，前端当前未接入）
+### 长文本粘贴（前后端已接入）
 
 后端有两个**差 5 倍**的正文上限：单条消息正文 **1 MiB**（`MAX_CHAT_CONTENT_BYTES`，
 `/api/chat`、`/api/runs/:id/input`、`/api/sessions/:id/queue` 共用），
@@ -1279,8 +1280,8 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
 两者中间那一段内容既发不出去、也没有任何入口——旧实现让用户直接撞 413，
 而那条文案又写着「长文本请改用大文本粘贴」，一个界面上并不存在的功能。
 
-后端 `/api/paste` 仍提供大文本落盘，但**当前前端没有接入**（2026-12 重写只保留图片粘贴）。
-下面的旧分流口径供接回时参照，不要按它期待真实行为：
+前端 `Composer` 的 `onPaste` 只拦截超阈值文本并调用 `api.paste`（`frontend/src/features/chat/paste.ts`
+的 `decidePaste` 是唯一判据，落盘后在光标处插入 `@相对路径 ` 并显示落盘提示）：
 
 | 判据 | 行为 |
 | --- | --- |
@@ -1361,7 +1362,7 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
   因为要装下十几万 token，冷启动一次约 60 秒（同前缀的第二次靠上游前缀缓存降到几秒），
   所以上面那两级时限都抬高了。
 - **模型**：走「优化指令」自己的用途链（`llm_polish_model` → 默认模型 → 首个可用模型）。
- 设置键 `llm_polish_model` 就是它（旧树「设置页 → 模型 → 用途绑定」的「指令优化」一行不在当前界面）；留空 = 跟随默认模型。
+ 设置键 `llm_polish_model` 就是它（设置页「模型 → 用途绑定」有「指令优化」下拉）；留空 = 跟随默认模型。
   绑定失效（被删 / 改名 / 停用）时按钮**不会失效**：跳过它、回落默认模型，
   并把这条绑定记进 `model_purposes[].problems`。未配置任何可用模型时返回 400 并说明是模型问题。
 - **降级**：个别上游不认强制工具（实测本机 6 个模型里有 1 个对带 `tool_choice` 的请求回 400）。
@@ -1400,11 +1401,10 @@ curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
 
 ### `/` 斜杠补全：流程命令
 
-当前前端（2026-12 重写后）在**行首**打 `/` 弹出候选，候选只来自 `GET /api/commands?cwd=`
-（`frontend/src/features/chat/Composer.tsx`）：按命令名做包含匹配、最多 12 条。
-命令本身来自 `<数据目录>/commands/*.md` 与 `<工作区>/.coder/commands/*.md`（宿主**不内置**任何命令）。
-当前前端**不列出技能**——`api.skills` 在 `client.ts` 有封装但无调用点，旧树「流程命令 + 技能」两组已随
-2026-12 重写删除。
+当前前端在**行首**打 `/` 弹出候选，合并 `GET /api/commands?cwd=`（命令）与 `GET /api/skills?session_id=`
+（技能）两份清单（`frontend/src/features/chat/Composer.tsx`）：技能在前、同名时按技能优先去重，最多 12 条。
+命令来自 `<数据目录>/commands/*.md` 与 `<工作区>/.coder/commands/*.md`；技能来自 `<工作区>/.coder/skills`
+与全局技能目录。
 
 - 选中后插入 `/名字 `，继续写正文即可；发送时由后端按「技能优先、命令其次」分发。
 - `↑`/`↓` 移动、`Enter`/`Tab` 选中、`Esc` 关闭。**补全层开着时 `Enter` 不会发送消息**。
@@ -1451,10 +1451,10 @@ curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
 | `/goal resume` | 恢复（只对「已暂停 / 已阻塞」有效）；空闲时立即续跑；用满过轮次的目标会按默认轮次续轮 |
 | `/goal clear` | 清除目标 |
 
-- 输入区上方的**目标条**（`frontend/src/features/chat/Chat.tsx` 内联）显示 `目标` 徽标、目标正文、
-  `状态 · 第 turns_used/max_turns 轮`（`max_turns = -1` 显示「第 N 轮（不限）」）与「刷新」按钮；
-  状态为 `complete` / `blocked` 时目标条隐藏。当前前端**没有** tokens / 耗时读数，也没有旧树的
-  暂停/恢复/清除按钮（这些操作仍可通过 `/goal` 命令或 HTTP API 调用；旧树控件随 2026-12 重写删除）。
+- 输入区上方的**目标条**（`frontend/src/features/chat/GoalBar.tsx`）显示 `目标 · <中文状态>` 徽标、
+  目标正文、`turns_used/max_turns`（`-1` 显示不限）、`tokens_used`（有预算时带 `/budget`）与耗时
+  （`time_used_seconds + run_seconds`，有值才显示）；所有状态都可见，提供**暂停**（active）、
+  **恢复**（paused/blocked）、**清除**（二次确认，`DELETE /api/sessions/:id/goal`）按钮，操作失败行内提示。
 - 「点停止」= 暂停目标（Qoder 同款），并提示 `Goal paused: <目标>. Use /goal resume to continue.`。
 - 目标命令**不能排队**（`POST /api/sessions/:id/queue` 返回 400）：队列条目将来只会被当作
   普通消息执行，目标根本不会设置。忙碌时直接发送——目标会生效（运行中改目标会以原文提示
@@ -1937,8 +1937,9 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 - **模型入口（主要）**：首轮上下文里的「可用命令」段会逐条列出**触发条件**，模型对照用户的话自行路由，
   命中就调 `use_command(name=命令名)` 把指引读进来，再按指引推进——**用户无需输入任何斜杠命令**。
   例：用户说「我想添加一个导出功能」→ 命中某条自建命令的触发条件 → 模型先读它再开工。
-- **人的入口**：输入区打 `/` 只列出**命令**（当前前端不列技能、无分组标题），选中即插入 `/命令名 `；发送时该命令的
-  完整指引随消息注入（`/命令名 后面的文字` 就是任务描述）。同名时**后端分发技能优先**（你的领域技能优先于命令）。
+- **人的入口**：输入区打 `/` 同时列出**技能与命令**（当前前端 `Composer.tsx` 合并 `GET /api/skills` 与
+  `GET /api/commands`，技能在前、同名按技能优先去重，最多 12 条；无分组标题），选中即插入 `/名字 `；
+  发送时该命令 / 技能的完整指引随消息注入（`/名字 后面的文字` 就是任务描述）。同名时**后端分发技能优先**。
 
 **两层叠放**（同名以后加载者为准，项目级 > 全局）：
 
@@ -2080,7 +2081,10 @@ curl "http://127.0.0.1:7610/api/tools"
 `mcp_tools` 为已连接 MCP server 的工具（`mcp__<server>__<tool>`），`plugin_tools` 为已连接 HTTP 插件的工具
 （`ex__<plugin>__<tool>`）。前端入口：设置 → 能力（`inventory` 分区，`Inventory.tsx`）的「工具」一节
 （按来源分为内置 / MCP / 插件三组，各条默认折叠；同页另有只读的「规则」清单）。
-当前界面没有技能清单一节（`api.skills` 无调用点）。后台任务仅存于内存，主进程重启后丢失。
+设置 → 能力 → **技能**一节列出生效技能与两层技能目录（`GET /api/skills?session_id=`，标出每个目录是否存在）；
+同页还有**动态工具**一节（`GET /api/tools` 的 `dynamic_tools`：注册 `POST /api/tools`（名称 / 说明 / 可选
+type=object 的 JSON Schema）与二次确认注销 `DELETE /api/tools?name=`）；设置 → 提示词列出 system 全文、
+首段上下文与身份 / 模型来源（`GET /api/prompt`）。后台任务仅存于内存，主进程重启后丢失。
 
 ### 6.3 用户提问（`ask_user_question`）
 
@@ -2094,7 +2098,8 @@ curl "http://127.0.0.1:7610/api/tools"
   各字段长度、重复问题、重复选项名，以及**保留选项名** `其他（自行输入）`——那一行由宿主自动追加，
   模型自己写同名选项会被拒，并收到一句可读的报错（含该怎么改）。
 - **等待上限可配置**（默认 1800 秒 = 30 分钟）：设置键 `ask_timeout_secs`（范围 10–86400 秒，
-  `PUT /api/settings` 可写）；**当前前端设置 → 通用 没有这一项**（旧树界面控件已随 2026-12 重写删除）。
+  `PUT /api/settings` 可写）；设置 → 通用 → 「提问」有数字输入（失焦 / Enter 落盘）。同分区还有
+  持久目标（`goal_enabled` / `goal_max_turns` / `goal_max_token_budget`）与全局技能目录（`skills_dir`）。
   超时后本次提问作废，模型收到一份**可执行**的说明
   （按自己的判断继续、把假设写进交付说明），不会被诱导重试同一问题。
   （跨会话唤醒轮曾用更短的 120 秒上限；该子系统已移除，现在只有这一个上限。）
@@ -2175,7 +2180,7 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 | `text` | `v` | 一段正文（行内 `code` 与**粗体**生效） |
 | `list` | `title?`, `items[]`（字符串） | 条目列表 |
 | `checks` | `title?`, `items[]`（`{label, value?, ok?}`） | 带 ✓ / ✗ / · 标记的检查项 |
-| `files` | `title?`, `items[]`（`{path, line?, add?, del?}`） | 改动文件 + 增删行数；`path:line` 当前**不可点**（前端未接预览，见下）。**条目与数字由宿主生成**（见下） |
+| `files` | `title?`, `items[]`（`{path, line?, add?, del?}`） | 改动文件 + 增删行数；`path:line` 可点击打开文件预览弹窗（`FilePeek`，`GET /api/file`）。**条目与数字由宿主生成**（见下） |
 | `kv` | `title?`, `items[]`（`{k, v}` 或两元素数组） | 键值两列（读数/指标） |
 | `table` | `title?`, `head[]`, `rows[][]` | 表格（列数按 `head` 对齐） |
 | `code` | `title?`, `lang?`, `v` | 命令输出/代码块（保留换行，限高滚动） |
@@ -2186,8 +2191,9 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 `checks` 的 `value`、`kv` 的值、`table` 的单元格。早先只有 list 条目走渲染，于是同一份报告里
 `kv` 露星号、表格露反引号——看着像坏了。块级 Markdown（`note` / `md`）走完整 `renderMarkdown`。
 
-**`GET /api/file` 仍提供按行取文件的只读接口**（`crates/app/src/api/routes/files.rs::preview_file`），
-但当前前端**没有预览窗口**（原 `features/thread/FilePeek.tsx` 随重写删除），点击路径不会打开它。
+**`GET /api/file` 是结论卡 `files` 路径点开的文件预览**（`frontend/src/features/chat/FilePeek.tsx`：
+`ReportCard` 的 `files` 条目可点，弹窗显示后端切好的窗口、目标行高亮、位置/总行数/编码/截断徽标，
+可复制路径 / 内容，失败给重试；后端实现 `crates/app/src/api/routes/files.rs::preview_file`）。
 只读**三类位置**：会话工作区、数据目录（`skills/` / `memory/` / `Agents/` / `logs/`——技能与记忆
 由 agent 直接改，天然在工作区外）、以及本会话内工具真正读写过的路径（`Db::tool_touched_paths`）。
 判据是 canonicalize 后的**真实路径**：其余位置与 `..` / 软链逃逸一律 400，且文案点名这三类。
@@ -2378,8 +2384,10 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 | `/api/plugins/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | 插件重连 / 断开 / 启停（启停写回 plugins.json） |
 
 前端入口：设置 → 扩展（`ext` 分区，`frontend/src/features/settings/sections/Extensions.tsx`）里的 MCP 与插件两节：
-MCP 支持「重新加载全部」与每项启停 / 重连 / 停止；插件卡片当前只提供启停 / 重连 / 停止
-（新增 / 编辑 / 删除插件与变量编辑不在当前界面，管理 API 仍在；详见 `docs/PLUGIN-API.md` §6）。
+MCP 请求按当前会话 `cwd` 解析项目级配置，支持「重新加载全部」与每项启停 / 重连 / 停止；
+插件支持「重新加载全部」（`POST /api/plugins/reload`）、「＋ 添加插件」与行内「编辑 / 删除」（`PluginForm.tsx`：
+名称 / URL / 启用 / 变量编辑，已有变量值不回显、留空不改、显式删除走 `remove_vars`；`POST /api/plugins/servers`、
+`DELETE /api/plugins/servers/:name`），以及每项启停 / 重连 / 停止。详见 `docs/PLUGIN-API.md` §6。
 
 ---
 ## 8. 环境变量

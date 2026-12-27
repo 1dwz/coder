@@ -1,0 +1,152 @@
+/* 补全功能的增量样式（文件预览 / 检查点加载更早 / 队列编辑 / 工作区别名 / 文件路径可点）。 */
+
+/* ---- 工作区重命名输入与加载更多 ---- */
+.rail__rename {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.rail__rename:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+}
+
+.rail__loadmore {
+  display: block;
+  margin: 10px auto 4px;
+  padding: 4px 12px;
+  border-radius: var(--r-sm);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+}
+
+.rail__loadmore:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* ---- 检查点：加载更早的消息 ---- */
+.ckpt__earlier {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+/* ---- 排队条目编辑 ---- */
+.queue__input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.queue__input:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+}
+
+.goalbar__usage {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+/* ---- 结论卡文件路径可点 ---- */
+.report__file--peek {
+  width: 100%;
+  padding: 2px 4px;
+  border-radius: var(--r-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.report__file--peek:hover {
+  background: var(--surface-2);
+}
+
+.report__file--peek:hover .report__path {
+  color: var(--text);
+}
+
+/* ---- 文件预览弹窗 ---- */
+.peek {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.peek__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.peek__pos {
+  font-family: var(--font-mono);
+}
+
+.peek__enc {
+  font-family: var(--font-mono);
+}
+
+.peek__code {
+  max-height: 60vh;
+  overflow: auto;
+  padding: 8px 0;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+}
+
+.peek__line {
+  display: flex;
+  gap: 10px;
+  padding: 0 12px;
+  white-space: pre;
+}
+
+.peek__line--target {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.peek__n {
+  flex: none;
+  width: 4.5ch;
+  text-align: right;
+  color: var(--text-faint);
+  user-select: none;
+}
+
+.peek__line--target .peek__n {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.peek__t {
+  color: var(--text);
+  white-space: pre;
+}
+
+.peek__fail {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}

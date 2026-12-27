@@ -1,7 +1,24 @@
-/** 设置 → 通用：外观（只存本机）+ 局域网访问读数。 */
+/** 设置 → 通用：外观（本机） + 服务端行为参数（提问超时 / 持久目标 / 技能目录 / 局域网）。 */
+import { useState } from 'react'
+
 import { api } from '../../../api/client'
-import { usePoll } from '../../../state/hooks'
-import { Button, Field, Segmented, Spinner } from '../../../components/kit'
+import { copyText } from '../../../text/clipboard'
+import { describeError, usePoll } from '../../../state/hooks'
+import type { Settings, SettingsPatch } from '../../../api/types'
+import { Badge, Button, Field, Segmented, Spinner, Toggle } from '../../../components/kit'
+
+const GOAL_TURNS = [5, 10, 15, 20, 50, 100, -1] as const
+const ASK_MIN = 10
+const ASK_MAX = 86400
+const GOAL_BUDGET_MAX = 100_000_000
+
+function clampNum(raw: string, min: number, max: number): number | undefined {
+  const t = raw.trim()
+  if (!t) return undefined
+  const n = Number(t)
+  if (!Number.isFinite(n)) return undefined
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
 
 export function General({
   theme,
@@ -19,6 +36,31 @@ export function General({
   onFontScale: (v: number) => void
 }) {
   const { data, error, reload } = usePoll(() => api.settings(), [], 0)
+  const [err, setErr] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const say = (text: string) => {
+    setNotice(text)
+    window.setTimeout(() => setNotice(null), 3000)
+  }
+
+  const save = async (patch: SettingsPatch, label: string): Promise<boolean> => {
+    setBusy(true)
+    setErr(null)
+    try {
+      await api.saveSettings(patch)
+      reload()
+      say(`${label}已保存`)
+      return true
+    } catch (e) {
+      setErr(describeError(e))
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <>
       <h3 className="set__h2">外观</h3>
@@ -62,34 +104,290 @@ export function General({
         </div>
       </section>
 
-      <h3 className="set__h2">局域网访问</h3>
-      <p className="set__desc">同一网段的设备可以直接打开下面的地址；口令由服务端生成。</p>
-      <section className="set__section">
-        {error ? (
-          <>
-            <p className="notice notice--err">读取局域网设置失败：{error}</p>
-            <Button size="sm" onClick={reload}>
-              重新读取
+      <h3 className="set__h2">行为与网络</h3>
+      <p className="set__desc">以下设置写回服务端，改动立即生效。</p>
+      {error ? (
+        <>
+          <p className="notice notice--err">读取设置失败：{error}</p>
+          <Button size="sm" onClick={reload}>
+            重新读取
+          </Button>
+        </>
+      ) : !data ? (
+        <Spinner label="读取设置" />
+      ) : (
+        <>
+          {err ? <p className="notice notice--err">{err}</p> : null}
+          {notice ? <p className="notice">{notice}</p> : null}
+          <AskSection settings={data} save={save} busy={busy} />
+          <GoalSection settings={data} save={save} busy={busy} />
+          <SkillsDirSection settings={data} save={save} busy={busy} />
+          <LanSection settings={data} save={save} busy={busy} reload={reload} say={say} setErr={setErr} />
+        </>
+      )}
+    </>
+  )
+}
+
+type SaveFn = (patch: SettingsPatch, label: string) => Promise<boolean>
+
+function AskSection({ settings, save, busy }: { settings: Settings; save: SaveFn; busy: boolean }) {
+  const [text, setText] = useState(String(settings.ask_timeout_secs ?? ''))
+  const commit = () => {
+    const v = clampNum(text, ASK_MIN, ASK_MAX)
+    if (v === undefined || v === settings.ask_timeout_secs) return
+    void save({ ask_timeout_secs: v }, '提问超时').then((ok) => {
+      if (ok) setText(String(v))
+    })
+  }
+  return (
+    <section className="set__section">
+      <h3>提问</h3>
+      <p>ask_user_question 的等待上限。超时即作废本次提问，由模型按自己的判断继续。</p>
+      <div className="set__grid">
+        <Field label="普通对话：提问超时（秒）" hint={`范围 ${ASK_MIN}–${ASK_MAX}`}>
+          <input
+            type="number"
+            min={ASK_MIN}
+            max={ASK_MAX}
+            value={text}
+            disabled={busy}
+            onChange={(e) => setText(e.target.value)}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return
+              if (e.key === 'Enter') e.currentTarget.blur()
+            }}
+          />
+        </Field>
+      </div>
+    </section>
+  )
+}
+
+function GoalSection({ settings, save, busy }: { settings: Settings; save: SaveFn; busy: boolean }) {
+  const on = settings.goal_enabled !== false
+  const turns = String(settings.goal_max_turns ?? 20)
+  const [budget, setBudget] = useState(String(settings.goal_max_token_budget ?? 0))
+  const commitBudget = () => {
+    const v = clampNum(budget, 0, GOAL_BUDGET_MAX)
+    if (v === undefined || v === settings.goal_max_token_budget) return
+    void save({ goal_max_token_budget: v }, '目标预算上限').then((ok) => {
+      if (ok) setBudget(String(v))
+    })
+  }
+  return (
+    <section className="set__section">
+      <h3>持久目标（/goal）</h3>
+      <p>每轮结束后若目标仍未完成，宿主自动开下一轮，直到完成、暂停、预算耗尽或出错。</p>
+      <div className="set__row">
+        <div className="set__rowmain">
+          <div className="set__rowtitle">启用 /goal 持久目标</div>
+          <div className="set__rowhint">关闭后模型不再获得目标工具，已有目标行保留。</div>
+        </div>
+        <Toggle
+          label="启用 /goal 持久目标"
+          checked={on}
+          onChange={(v) => void save({ goal_enabled: v }, '持久目标开关')}
+        />
+      </div>
+      <div className="set__grid">
+        <Field label="默认轮次上限" hint="新建目标或 /goal 未写 --turns 时使用；-1 = 不限">
+          <select
+            value={turns}
+            disabled={busy}
+            onChange={(e) => void save({ goal_max_turns: Number(e.target.value) }, '目标轮次上限')}
+          >
+            {GOAL_TURNS.map((n) => (
+              <option key={n} value={String(n)}>
+                {n === -1 ? '不限' : n === 20 ? '20 轮（默认）' : `${n} 轮`}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="单个目标 token 预算上限（0 = 不设上限）">
+          <input
+            type="number"
+            min={0}
+            max={GOAL_BUDGET_MAX}
+            value={budget}
+            disabled={busy}
+            onChange={(e) => setBudget(e.target.value)}
+            onBlur={commitBudget}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return
+              if (e.key === 'Enter') e.currentTarget.blur()
+            }}
+          />
+        </Field>
+      </div>
+    </section>
+  )
+}
+
+function SkillsDirSection({ settings, save, busy }: { settings: Settings; save: SaveFn; busy: boolean }) {
+  const [text, setText] = useState(settings.skills_dir ?? '')
+  const [browseErr, setBrowseErr] = useState<string | null>(null)
+  const current = settings.skills_dir ?? ''
+  const commit = () => {
+    const next = text.trim()
+    if (next === current) return
+    void save({ skills_dir: next }, '技能目录')
+  }
+  const browse = async () => {
+    setBrowseErr(null)
+    try {
+      const r = await api.pickWorkspace()
+      if (!r.cwd) return
+      setText(r.cwd)
+      await save({ skills_dir: r.cwd.trim() }, '技能目录')
+    } catch (e) {
+      setBrowseErr(describeError(e))
+    }
+  }
+  return (
+    <section className="set__section">
+      <h3>全局技能目录</h3>
+      <p>
+        这里设的是全局技能目录（SKILL.md）。各工作区自己的 .coder/skills 不受它影响，且优先于它。留空使用默认（数据目录下的 skills）。
+      </p>
+      {browseErr ? (
+        <p className="notice notice--err">选择目录失败：{browseErr}</p>
+      ) : null}
+      <div className="set__grid">
+        <Field label="目录" hint="改完立即生效：下一次会话的首轮上下文按新目录列出技能">
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              type="text"
+              value={text}
+              disabled={busy}
+              placeholder={current || '（使用默认目录）'}
+              onChange={(e) => setText(e.target.value)}
+              onBlur={commit}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return
+                if (e.key === 'Enter') e.currentTarget.blur()
+              }}
+              style={{ flex: 1, minWidth: 0 }}
+            />
+            <Button size="sm" tone="ghost" onClick={() => void browse()} disabled={busy}>
+              浏览…
             </Button>
-          </>
-        ) : !data ? (
-          <Spinner label="读取设置" />
-        ) : data.lan_enabled ? (
-          <div className="list">
-            {(data.lan_urls ?? []).map((u) => (
+          </div>
+        </Field>
+      </div>
+      <div className="set__actions">
+        <Button
+          size="sm"
+          tone="ghost"
+          onClick={() => setText(current)}
+          disabled={text === current}
+        >
+          还原
+        </Button>
+        <span className="set__rowhint">实际生效：{current || '（默认目录）'}</span>
+      </div>
+    </section>
+  )
+}
+
+function LanSection({
+  settings,
+  save,
+  busy,
+  reload,
+  say,
+  setErr,
+}: {
+  settings: Settings
+  save: SaveFn
+  busy: boolean
+  reload: () => void
+  say: (text: string) => void
+  setErr: (msg: string | null) => void
+}) {
+  const [copied, setCopied] = useState(false)
+  const [rotating, setRotating] = useState(false)
+
+  const copy = async () => {
+    if (await copyText(settings.lan_token)) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2000)
+      say('已复制访问口令')
+    } else {
+      say('浏览器不允许自动复制，请手动选中口令复制')
+    }
+  }
+
+  const rotate = async () => {
+    setRotating(true)
+    setErr(null)
+    try {
+      const r = await api.rotateAuth()
+      reload()
+      say('口令已轮换：其它设备需用新口令重新登录')
+      if (await copyText(r.token)) {
+        setCopied(true)
+        window.setTimeout(() => setCopied(false), 2000)
+      }
+    } catch (e) {
+      setErr(`口令轮换失败：${describeError(e)}`)
+    } finally {
+      setRotating(false)
+    }
+  }
+
+  return (
+    <section className="set__section">
+      <h3>局域网访问</h3>
+      <p>开启后服务监听 0.0.0.0，同网段设备可用下面的地址访问。改动立即生效，无需重启。</p>
+      <div className="set__row">
+        <div className="set__rowmain">
+          <div className="set__rowtitle">允许局域网访问</div>
+          <div className="set__rowhint">关闭时只监听本机回环；开启会同步 Windows 防火墙入站规则。</div>
+        </div>
+        <Toggle
+          label="允许局域网访问"
+          checked={settings.lan_enabled}
+          onChange={(v) => void save({ lan_enabled: v }, '局域网访问')}
+        />
+      </div>
+      {settings.lan_enabled ? (
+        <div className="list">
+          {(settings.lan_urls ?? []).length > 0 ? (
+            (settings.lan_urls ?? []).map((u) => (
               <div key={u} className="list__row">
                 <span className="mono">{u}</span>
               </div>
-            ))}
+            ))
+          ) : (
             <div className="list__row">
-              <span>口令</span>
-              <b className="mono">{data.lan_token || '（未设置）'}</b>
+              <span className="set__rowhint">没有探测到可用的局域网地址（网卡未连接或没有默认路由）</span>
             </div>
+          )}
+          <div className="list__row">
+            <span>口令</span>
+            <b className="mono">{settings.lan_token || '（未设置）'}</b>
+            <span className="app__grow" />
+            {settings.lan_token ? (
+              <Button size="sm" tone="ghost" onClick={() => void copy()} disabled={busy}>
+                {copied ? '已复制' : '复制'}
+              </Button>
+            ) : null}
+            <Button size="sm" tone="ghost" onClick={() => void rotate()} disabled={busy || rotating}>
+              {rotating ? '轮换中…' : '重新生成'}
+            </Button>
           </div>
-        ) : (
-          <p className="set__rowhint">局域网访问未开启（只监听本机回环）</p>
-        )}
-      </section>
-    </>
+        </div>
+      ) : (
+        <p className="set__rowhint">局域网访问未开启（只监听本机回环）</p>
+      )}
+      {settings.lan_enabled ? (
+        <p className="notice notice--warn">
+          重新生成口令会让其它已登录设备下线（它们的 Cookie 是旧值）；本机不受影响。
+        </p>
+      ) : null}
+      {settings.lan_enabled ? <Badge tone="dim">口令用于手机 / 其它设备访问</Badge> : null}
+    </section>
   )
 }

@@ -35,6 +35,22 @@ import type {
   Tokens,
   ToolsView,
 } from './types'
+import type {
+  AddToolBody,
+  AgentBody,
+  AgentExport,
+  AgentImportResult,
+  AuthRotateResult,
+  CompactPreview,
+  FilePreview,
+  LocalDiscoveryResult,
+  PluginUpsertBody,
+  PromptView,
+  RunStatusView,
+  RunsView,
+  SkillsView,
+  WorkspaceName,
+} from './types.extra'
 
 export class ApiError extends Error {
   status: number
@@ -134,9 +150,10 @@ export const api = {
       { level },
     ),
 
-  messages: (id: string) =>
+  /** `includeSuperseded` 恒显式传递：后端缺省 true（全量），默认 false 只看压缩点之后的可见集。 */
+  messages: (id: string, includeSuperseded = false) =>
     get<{ messages: Msg[]; pending_inputs?: Msg[] }>(
-      `/api/sessions/${encodeURIComponent(id)}/messages`,
+      `/api/sessions/${encodeURIComponent(id)}/messages?${q({ include_superseded: includeSuperseded })}`,
     ),
   tokens: (id: string) => get<Tokens>(`/api/sessions/${encodeURIComponent(id)}/tokens`),
   git: (id: string) => get<GitView>(`/api/sessions/${encodeURIComponent(id)}/git`),
@@ -150,13 +167,22 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/goal`,
       { command: line },
     ),
+  clearGoal: (id: string) =>
+    del<{ goal: Goal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`),
   polish: (id: string, instruction: string, images: ImagePart[] = []) =>
     post<{ instruction: string; has_context?: boolean; repaired?: boolean }>(
       `/api/sessions/${encodeURIComponent(id)}/polish`,
       { instruction, images },
     ),
   compactPreview: (id: string) =>
-    get<{ dropped?: number }>(`/api/sessions/${encodeURIComponent(id)}/compact`),
+    get<CompactPreview>(`/api/sessions/${encodeURIComponent(id)}/compact`),
+  prompt: (cwd: string | null, sessionId: string | null) =>
+    get<PromptView>(
+      `/api/prompt?${q({
+        ...(cwd ? { cwd } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
+      })}`,
+    ),
   compactNow: (id: string) =>
     post<{
       compacted: boolean
@@ -167,7 +193,7 @@ export const api = {
       reason?: string
     }>(`/api/sessions/${encodeURIComponent(id)}/compact`),
   activeRun: (id: string) =>
-    get<{ run: { id: string; status: string } | null }>(
+    get<{ run: { id: string; status: string } | null; max_seq: number }>(
       `/api/sessions/${encodeURIComponent(id)}/active-run`,
     ),
   rewind: (id: string, messageId: number) =>
@@ -184,31 +210,38 @@ export const api = {
     post<{ ok: boolean }>(`/api/runs/${runId}/input`, { content, images }),
   answer: (runId: string, body: unknown) => post<{ ok: boolean }>(`/api/runs/${runId}/answer`, body),
   runStatus: (runId: string) =>
-    get<{ status: string; pending_ask?: boolean }>(`/api/runs/${runId}/status`),
+    get<RunStatusView>(`/api/runs/${runId}/status`),
 
   queue: (id: string) => get<{ queue: QueueItem[] }>(`/api/sessions/${encodeURIComponent(id)}/queue`),
   enqueue: (id: string, content: string, images: ImagePart[] = []) =>
     post<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/queue`, { content, images }),
   dequeue: (id: string, qid: number) =>
     del<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/queue/${qid}`),
+  /** 只改正文：图片由服务端原样保留（后端 `PATCH` 只收 content）。 */
+  editQueue: (id: string, qid: number, content: string) =>
+    req<QueueItem>('PATCH', `/api/sessions/${encodeURIComponent(id)}/queue/${qid}`, { content }),
 
   // ---- 目录 / 补全 ----
   /** 返回裸字符串数组（`api/routes/files.rs::list_files` 的 `Json(files)`）。 */
   files: (sessionId: string, query: string) =>
     get<string[]>(`/api/files?${q({ session_id: sessionId, q: query })}`),
   commands: (cwd: string) => get<{ commands: CommandCfg[] }>(`/api/commands?${q({ cwd })}`),
-  previewFile: (sessionId: string, path: string, line?: number) =>
-    get<{ path: string; text?: string; lines?: { no: number; text: string }[] }>(
-      `/api/file?${q({ session_id: sessionId, path, ...(line ? { line } : {}) })}`,
-    ),
   /** 目录浏览（网页内工作区选择弹窗）：空路径 → 后端默认基础目录。 */
   dirs: (path: string) => get<DirsView>(`/api/dirs?${q({ path })}`),
-  /** 保留包装：后端路由仍在，但界面已改用网页内目录浏览弹窗（不再打开系统文件夹对话框）。 */
   pickWorkspace: () => post<{ cwd?: string | null }>('/api/pick-workspace'),
   newWorkspace: () => post<{ cwd?: string | null }>('/api/new-workspace'),
   pins: () => get<{ pins: string[] }>('/api/pins'),
   togglePin: (cwd: string) =>
     post<{ pinned: boolean; pins: string[] }>('/api/pins/toggle', { cwd }),
+  workspaceNames: () => get<{ names: WorkspaceName[] }>('/api/workspaces/names'),
+  renameWorkspace: (cwd: string, name: string) =>
+    post<{ names: WorkspaceName[] }>('/api/workspaces/rename', { cwd, name }),
+  /** 大文本粘贴落盘（`<cwd>/.coder/tmp/paste*.txt`），返回相对路径与字节数。 */
+  paste: (sessionId: string, content: string) =>
+    post<{ path: string; abs_path: string; bytes: number }>('/api/paste', {
+      session_id: sessionId,
+      content,
+    }),
 
   // ---- 设置 / 目录 ----
   settings: () => get<Settings>('/api/settings'),
@@ -220,14 +253,36 @@ export const api = {
       '/api/agents/select',
       sessionId ? { id, session_id: sessionId } : { id },
     ),
-  mcpServers: () => get<McpServersView>('/api/mcp/servers'),
-  mcpReload: () => post<{ ok: boolean }>('/api/mcp/reload'),
-  mcpAction: (name: string, action: 'reconnect' | 'stop' | 'enabled', enabled?: boolean) =>
+  /** MCP 的项目级配置按会话 cwd 解析：带 cwd 才看得见/改得到 `.coder/mcp.json`。 */
+  mcpServers: (cwd?: string | null) =>
+    get<McpServersView>(
+      `/api/mcp/servers?${q({ ...(cwd ? { cwd } : {}) })}`,
+    ),
+  mcpReload: (cwd?: string | null) =>
+    post<{ ok: boolean; added: string[]; changed: string[]; removed: string[] }>(
+      `/api/mcp/reload?${q({ ...(cwd ? { cwd } : {}) })}`,
+    ),
+  mcpAction: (
+    name: string,
+    action: 'reconnect' | 'stop' | 'enabled',
+    enabled?: boolean,
+    cwd?: string | null,
+  ) =>
     post<{ ok: boolean }>(
-      `/api/mcp/servers/${encodeURIComponent(name)}/${action}`,
+      `/api/mcp/servers/${encodeURIComponent(name)}/${action}?${q({ ...(cwd ? { cwd } : {}) })}`,
       action === 'enabled' ? { enabled } : undefined,
     ),
   plugins: () => get<PluginsView>('/api/plugins/servers'),
+  pluginReload: () =>
+    post<{ ok: boolean; added: string[]; changed: string[]; removed: string[] }>(
+      '/api/plugins/reload',
+    ),
+  pluginUpsert: (body: PluginUpsertBody) =>
+    post<{ ok: boolean; servers: unknown[] }>('/api/plugins/servers', body),
+  pluginRemove: (name: string) =>
+    del<{ ok: boolean; servers: unknown[] }>(
+      `/api/plugins/servers/${encodeURIComponent(name)}`,
+    ),
   pluginAction: (name: string, action: 'reconnect' | 'stop' | 'enabled', enabled?: boolean) =>
     post<{ ok: boolean }>(
       `/api/plugins/servers/${encodeURIComponent(name)}/${action}`,
@@ -250,7 +305,28 @@ export const api = {
       `/api/schedules/${encodeURIComponent(id)}/run`,
     ),
   deleteSchedule: (id: string) => del<void>(`/api/schedules/${encodeURIComponent(id)}`),
-  skills: () => get<{ skills?: unknown[] }>('/api/skills'),
+  /** 技能清单：带会话（或 cwd）才看得到工作区 `.coder/skills` 那一层。 */
+  skills: (sessionId?: string | null) =>
+    get<SkillsView>(
+      `/api/skills?${q({ ...(sessionId ? { session_id: sessionId } : {}) })}`,
+    ),
+
+  // ---- 全局任务 ----
+  runs: (opts: { sessionId?: string | null; status?: string; limit?: number } = {}) =>
+    get<RunsView>(
+      `/api/runs?${q({
+        ...(opts.sessionId ? { session_id: opts.sessionId } : {}),
+        ...(opts.status ? { status: opts.status } : {}),
+        ...(opts.limit ? { limit: opts.limit } : {}),
+      })}`,
+    ),
+
+  // ---- 模型发现（只补不覆盖地并入模型列表）----
+  discoverLocal: (opts: { baseUrl?: string; apiKey?: string } = {}) =>
+    post<LocalDiscoveryResult>('/api/models/discover-local', {
+      base_url: opts.baseUrl ?? '',
+      api_key: opts.apiKey ?? '',
+    }),
 
   // ---- 后台任务（只反映本次进程启动以来的任务）----
   tasks: (status?: string, limit?: number) =>
@@ -266,7 +342,27 @@ export const api = {
   tools: (sessionId: string | null) =>
     get<ToolsView>(`/api/tools?${q({ session_id: sessionId ?? '' })}`),
   rules: (sessionId: string) => get<RulesView>(`/api/rules?${q({ session_id: sessionId })}`),
+  addTool: (body: AddToolBody) => post<{ ok: boolean; name: string }>('/api/tools', body),
+  removeTool: (name: string) =>
+    del<{ ok: boolean; name: string }>(`/api/tools?${q({ name })}`),
+
+  // ---- 角色（导入/导出/正文/删除）----
+  agentBody: (id: string) =>
+    get<AgentBody>(`/api/agents/${encodeURIComponent(id)}/body`),
+  importAgents: (yaml: string, overwrite = false) =>
+    post<AgentImportResult>('/api/agents/import', { yaml, overwrite }),
+  exportAgent: (id: string) =>
+    get<AgentExport>(`/api/agents/${encodeURIComponent(id)}/export`),
+  deleteAgent: (id: string) =>
+    del<{ deleted: string }>(`/api/agents/${encodeURIComponent(id)}`),
+
+  /** 文件预览（结论卡 `path:line` 点开的那一眼，后端切好窗口）。 */
+  filePreview: (sessionId: string, path: string, line?: number) =>
+    get<FilePreview>(
+      `/api/file?${q({ session_id: sessionId, path, ...(line ? { line } : {}) })}`,
+    ),
 
   // ---- 口令 ----
   login: (token: string) => post<{ ok: boolean }>('/api/auth', { token }),
+  rotateAuth: () => post<AuthRotateResult>('/api/auth/rotate'),
 }
