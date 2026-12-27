@@ -94,6 +94,13 @@ function textOf(d: Record<string, unknown>): string {
   return typeof v === 'string' ? v : ''
 }
 
+/** `block_start.data.started_at_ms`：块出现时刻（Unix 毫秒）。缺失/非法一律 undefined——
+ *  前端不拿「自己第一次看到这个块的时刻」冒充起点（刷新后计时会从头开始）。 */
+function startedAtOf(d: Record<string, unknown>): number | undefined {
+  const v = d.started_at_ms
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined
+}
+
 /**
  * 一次事件 → 新状态 + 需要触发的副作用。`ev` 是已解析的帧对象。
  * `seq` 来自 SSE 的 `id:` 行（重放幂等用）；缺省时通知块仍按旧形状编号。
@@ -122,7 +129,13 @@ export function applyEvent(
       } else if (btype === 'reasoning') {
         state = {
           ...state,
-          blocks: upsert(blocks, id, () => ({ kind: 'reasoning', id, text: textOf(data), done: false })),
+          blocks: upsert(blocks, id, () => ({
+            kind: 'reasoning',
+            id,
+            text: textOf(data),
+            done: false,
+            startedAtMs: startedAtOf(data),
+          })),
         }
       } else if (btype === 'tool') {
         const pres = (data.presentation ?? {}) as Record<string, unknown>
@@ -138,6 +151,7 @@ export function applyEvent(
             args: data.args,
             status: 'running',
             card: typeof pres.card === 'string' ? pres.card : undefined,
+            startedAtMs: startedAtOf(data),
           })),
         }
       } else {

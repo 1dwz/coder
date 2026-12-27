@@ -48,6 +48,11 @@ pub(super) async fn execute_tool_round(
     // 而作用域可能在任务中途被用户改（设置页 `skills_dir`）。这里算出的集合既是「能读到的技能」
     // 也是拒绝文案里列出的「可用技能」——两处同源，才不会出现「提示里列了它、调用却说没有」。
     let skill_scope = crate::prompt::skills::resolve_scope(&state.db, cwd, Some(session_id));
+    // 批次内所有工具块在轮次开头一起下发，因此它们共享同一个「块出现时刻」：
+    // 前端据此给进行中的卡片显示实时计时（`block_done.data.elapsed_ms` 才是该工具
+    // 自己的执行耗时）。批量里靠后的调用会连带等前面的执行完——这段等待也真实存在于
+    // 用户眼前，计入读数是诚实的。
+    let started_at_ms = crate::platform::clock::unix_millis();
     let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
     // 参数 JSON 解析失败的原因（与 `prepared_args` 同下标）。
     //
@@ -88,6 +93,10 @@ pub(super) async fn execute_tool_round(
                 "call_id": call.id,
                 "run_id": sink.run_id(),
                 "tool": call.function.name,
+                // 块出现时刻（Unix 毫秒）：前端对进行中的卡片按它实时计时。
+                // 必须是服务端时间（重放/F5 后仍能还原起点），客户端不得拿「自己第一次
+                // 看到这个块的时刻」冒充——那会让刷新后的计时从头开始。
+                "started_at_ms": started_at_ms,
                 // 归一化后的工具名（**展示器键**）：模型会把 `read_file` 写成 `Read-File`，
                 // 执行期靠 `resolve_builtin_tool` / `normalize_fs_tool_name` 认出来，
                 // 展示期必须拿到**同一个结果**——客户端再自己归一化一遍就是第二份判据

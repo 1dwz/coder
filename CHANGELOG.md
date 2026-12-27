@@ -1,5 +1,20 @@
 # 变更记录
 
+- **思考中卡片与进行中工具卡的实时时间计数（2026-12-27）**。
+
+  1. **进行中的思考是一张卡片**：新增 `frontend/src/features/chat/ReasonCard.tsx`。流式期
+     （`reasoning` 块 `done=false`）不再渲染「胶囊 + 外置盒子」，而是一张卡片：头部「思考中 · 12.3s」，
+     正文最高 4 行（`max-height: calc(1.6em * 4)`），新内容进来时自动滚到最新一行（用户手动往上翻
+     就停，翻回底部恢复跟随）；完成后落回可折叠的「思考过程」胶囊（历史行保持不变）。
+  2. **计时起点由服务端给**：`block_start.data.started_at_ms`（Unix 毫秒，新增 `clock::unix_millis`）
+     随思考块与工具块下发（同一批工具调用共享「块出现时刻」），前端 `sse.ts` 归约成 `startedAtMs`
+     （缺失 / `0` 一律 undefined，不拿客户端挂载时刻冒充起点——F5 重放后依然准确）。
+  3. **进行中的工具卡显示实时计时**：新增 `features/chat/Elapsed.tsx`，`ToolCard` 在 `running` 时每
+     100ms 刷新读数（`0.8s` → `12.4s` → `1m30s`），完成后换回服务端 `elapsed_ms`。
+  4. 测试：`frontend/gates/sse.test.mjs` 新增 ⑧（`started_at_ms` → `startedAtMs`；0/缺失为 undefined；
+     反向对照：去掉解析即红）；`platform/clock/tests.rs` 新增 `unix_millis_是当前毫秒级时间`
+     （反向对照：改成 `.as_secs()` 即红）。
+
 - **模型弹窗按参考图重做（2026-12-27）**。
 
   - 详情卡与 chip 的文案统一为「思考等级」；详情卡标题行直接显示当前等级徽章（如「思考等级 [低]」），

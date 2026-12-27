@@ -68,5 +68,17 @@ pub fn unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// 当前 Unix 毫秒（自 1970 起的毫秒数）。
+///
+/// 给「前端实时计时」用（`block_start.data.started_at_ms`）：秒级精度下 `3.2s` 的读数
+/// 只能显示成整秒。取不到时返回 0（与 [`unix_secs`] 同口径：0 = 时钟异常，调用方按它
+/// 不显示计时处理，不伪装成「刚开始」）。
+pub fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests;

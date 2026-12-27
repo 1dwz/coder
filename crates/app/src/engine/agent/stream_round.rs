@@ -285,7 +285,12 @@ pub(super) async fn stream_round(
                             block_type: "reasoning".into(),
                             parent_id: None,
                             status: "streaming".into(),
-                            data: serde_json::json!({"content": ""}),
+                            // 块出现时刻（Unix 毫秒）：思考卡片的实时计时起点（重放/F5
+                            // 后仍能还原；客户端自己记挂载时刻会让计时从头开始）。
+                            data: serde_json::json!({
+                                "content": "",
+                                "started_at_ms": crate::platform::clock::unix_millis(),
+                            }),
                         }) {
                             return None;
                         }

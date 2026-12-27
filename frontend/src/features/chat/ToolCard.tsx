@@ -11,6 +11,7 @@
 import { useState } from 'react'
 
 import { asRecord, asString, diffLines, diffStats, fmtDuration, type DiffRow } from '../../text/fmt'
+import { Elapsed } from './Elapsed'
 import { planFromTool, reportTitle, statusLabel } from './report-plan'
 import { ReportCard } from './ReportCard'
 import { parseEnvelope, planTool, type ToolView } from './tool-result'
@@ -22,6 +23,8 @@ export type ToolData = {
   result?: string
   status: 'running' | 'ok' | 'error'
   elapsedMs?: number
+  /** 进行中卡片的计时起点（Unix 毫秒，`block_start.data.started_at_ms`）；历史行没有。 */
+  startedAtMs?: number
   error?: string
 }
 
@@ -156,7 +159,11 @@ export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaul
               <span className="tool__del">−{diff.del}</span>
             </>
           ) : null}
-          {typeof durationMs === 'number' && durationMs > 400 ? (
+          {data.status === 'running' ? (
+            data.startedAtMs ? (
+              <Elapsed sinceMs={data.startedAtMs} />
+            ) : null
+          ) : typeof durationMs === 'number' && durationMs > 400 ? (
             <span>{(durationMs / 1000).toFixed(1)}s</span>
           ) : null}
         </span>

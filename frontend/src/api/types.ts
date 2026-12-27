@@ -542,7 +542,7 @@ export type SubagentsView = {
 /** 运行期块（SSE 归约后的投影；与后端 `BlockStart/Delta/Done` 的 data 字段同名） */
 export type LiveBlock =
   | { kind: 'text'; id: string; text: string; done: boolean }
-  | { kind: 'reasoning'; id: string; text: string; done: boolean; elapsedMs?: number }
+  | { kind: 'reasoning'; id: string; text: string; done: boolean; elapsedMs?: number; startedAtMs?: number }
   | {
       kind: 'tool'
       id: string
@@ -555,6 +555,8 @@ export type LiveBlock =
       status: 'running' | 'ok' | 'error'
       card?: string
       elapsedMs?: number
+      /** 块出现时刻（Unix 毫秒，`block_start.data.started_at_ms`）：进行中卡片的实时计时起点。 */
+      startedAtMs?: number
       error?: string
     }
   | { kind: 'notice'; id: string; text: string }

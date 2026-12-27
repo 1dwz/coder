@@ -9,7 +9,8 @@
  * 直接 import 真实 `sse.ts`（纯函数 + 假 EventSource）。反向对照：
  * - 删掉 `RETRY_CLEARING` 清理 → ①② 红；
  * - 去掉 `streamError` 清理 → ③ 红；
- * - notice 改回 `blocks.length` 拼 id → ④ ⑤ 红。
+ * - notice 改回 `blocks.length` 拼 id → ④ ⑤ 红；
+ * - `started_at_ms` 不落到块的 `startedAtMs`（或 0 被当成有效起点）→ ⑧ 红。
  */
 import assert from 'node:assert/strict'
 
@@ -216,6 +217,45 @@ t('⑦ 实时 block_persisted 等历史重拉跨过那一行才摘 live；快照
     blocks: { t9: 7 },
   }).state
   assert.equal(liveBlockLanded(snapshot, 't9', []), true, '订阅起点快照直接判为由历史承载')
+})
+
+t('⑧ block_start 的 started_at_ms 落到 startedAtMs（缺失/非法为 undefined，不编造起点）', () => {
+  const tool = applyEvent(emptyLive('r1'), {
+    type: 'block_start',
+    block_id: 't1',
+    block_type: 'tool',
+    data: { tool: 'wait_task', started_at_ms: 1798370000123 },
+  }).state.blocks[0]
+  assert.equal(
+    tool?.kind === 'tool' ? tool.startedAtMs : null,
+    1798370000123,
+    '工具卡实时计时的起点必须来自服务端 started_at_ms（拿客户端挂载时刻会让 F5 后从头计时）',
+  )
+
+  const reasoning = applyEvent(emptyLive('r1'), {
+    type: 'block_start',
+    block_id: 'b1',
+    block_type: 'reasoning',
+    data: { content: '', started_at_ms: 1798370000456 },
+  }).state.blocks[0]
+  assert.equal(
+    reasoning?.kind === 'reasoning' ? reasoning.startedAtMs : null,
+    1798370000456,
+    '思考卡片的计时起点必须来自服务端 started_at_ms',
+  )
+
+  // 缺字段 / 0（旧事件、时钟异常）：没有起点就不显示计时，绝不退回客户端此刻。
+  const legacy = applyEvent(emptyLive('r1'), {
+    type: 'block_start',
+    block_id: 't2',
+    block_type: 'tool',
+    data: { tool: 'wait_task', started_at_ms: 0 },
+  }).state.blocks[0]
+  assert.equal(
+    legacy?.kind === 'tool' ? legacy.startedAtMs : 'missing',
+    undefined,
+    'started_at_ms=0 是时钟异常哨兵，不得被当成有效起点',
+  )
 })
 
 let failed = 0

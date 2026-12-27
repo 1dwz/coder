@@ -351,3 +351,53 @@
   max-height: calc(1.6em * 4 + 26px);
   overflow: auto;
 }
+
+/* ---- 思考中卡片（streaming 的「中间状态」） ---- */
+/* 流式期思考块不再是「胶囊 + 外置盒子」：整块一张卡片，正文最高 4 行，新内容进来时自己滚到底。 */
+.reason-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.reason-card__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.reason-card__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+  animation: pulse 1.4s infinite ease-in-out;
+}
+
+.reason-card__body {
+  min-width: 0;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  /* 最高 4 行（em 相对本元素字号）：超出在卡片内滚，`ReasonCard` 每次文本增长都贴到最新一行。 */
+  max-height: calc(1.6em * 4);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+/* 实时计时读数（进行中的工具卡 / 思考卡片）：定宽数字，读数跳动时宽度不抖。 */
+.elapsed {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}

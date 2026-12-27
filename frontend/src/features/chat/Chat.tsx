@@ -9,6 +9,7 @@ import { buildRows, type Row } from './rows'
 import type { Goal, LiveBlock, Msg, QueueItem, SessionRow } from '../../api/types'
 import { AssistantMessage, CheckpointRow, NoticeRow, ToolGroup, UserMessage } from './Message'
 import { AskCard, askOf } from './AskCard'
+import { ReasonCard } from './ReasonCard'
 import { Composer } from './Composer'
 import { Button, Spinner } from '../../components/kit'
 import { ToolCard, type ToolData } from './ToolCard'
@@ -178,6 +179,7 @@ export function Chat({
                       result: b.result,
                       status: b.status,
                       elapsedMs: b.elapsedMs,
+                      startedAtMs: b.startedAtMs,
                       error: b.error,
                     }
                     return <ToolCard data={data} key={b.id} />
@@ -203,9 +205,11 @@ export function Chat({
               )
             }
             if (b.kind === 'reasoning') {
+              // 进行中的思考是「中间状态」：卡片限高 4 行、跟着最新内容滚；完成后再落回折叠胶囊。
+              if (!b.done) return <ReasonCard key={it.key} text={b.text} startedAtMs={b.startedAtMs} />
               return (
                 <div className="msg msg--ai" key={it.key}>
-                  <details className="reason" open={!b.done}>
+                  <details className="reason">
                     <summary>思考过程{b.elapsedMs ? ` · ${(b.elapsedMs / 1000).toFixed(1)}s` : ''}</summary>
                     <div className="reason__body">{b.text || '…'}</div>
                   </details>

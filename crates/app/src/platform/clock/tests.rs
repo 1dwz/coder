@@ -38,6 +38,26 @@ fn unix_secs_是当前秒级时间() {
     );
 }
 
+/// `unix_millis` 必须是**当前**的毫秒级 Unix 时间，且与 `unix_secs` 同一刻度。
+///
+/// 反向对照：把实现改成 `.as_secs()`（秒当毫秒）→ 掉出毫秒级区间，第一条红；
+/// 换成另一套时钟 / 另一个纪元 → 第二条红。
+#[test]
+fn unix_millis_是当前毫秒级时间() {
+    const Y2020_MS: u64 = 1_577_836_800_000;
+    const Y2100_MS: u64 = 4_102_444_800_000;
+    let ms = unix_millis();
+    assert!(
+        (Y2020_MS..Y2100_MS).contains(&ms),
+        "unix_millis 应落在 [2020, 2100) 的毫秒级区间内，实际 {ms}（单位或纪元可能错了）"
+    );
+    let secs = unix_secs();
+    assert!(
+        (ms / 1000).abs_diff(secs) <= 5,
+        "unix_millis 与 unix_secs 应同一刻度，实际 ms={ms} secs={secs}"
+    );
+}
+
 /// 与 `stamp_millis` 的**年**一致：两条独立取时路径不能各走各的时钟。
 ///
 /// 判据故意只比年份而不是精确秒：两次调用之间有真实时间流逝，
