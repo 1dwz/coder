@@ -1,5 +1,21 @@
 # 变更记录
 
+- **对话与侧栏几处体验修正（2026-12-27）**。
+
+  1. **命令卡折叠态显示「命令简介」**：`run_command` / `run_background` 的卡片标题改为优先取模型写的
+     `description`（一句话说清这步在干什么），没写简介才回落到命令原文；完整命令行点开展开区仍逐字可见。
+     判据收在 `frontend/src/features/chat/tool-title.ts`（`gates/tool-title.test.mjs` 把守）。
+  2. **用户气泡底部不再多一截空白**：悬停才显形的「编辑」按钮（`.msg__tools`）改为绝对定位在气泡左侧，
+     不再占流内高度（此前 `opacity: 0` 仍占约 27px，每个用户气泡底部恒留一条空条）。
+  3. **修复「重复的思考显示」**：模型偶发只回一个空格级 `reasoning_content` 时，该思考块既没内容落库
+     也不再被 `block_persisted` 认领，live 层会永远留着一条空「思考过程」胶囊，与历史行里的那条并排出现。
+     后端落库声明改为按「思考块开过」判（`stream_round.rs::reasoning_block_emitted`），
+     前端 live 过滤同时丢弃已结束的空白思考（`sse.ts::liveBlockVisible`，`gates/sse.test.mjs` ⑨）。
+  4. **运行中「插入 / 停止」不再偶发失灵**：活跃 run 取 `session.active_run` 与 `live.runId` 二者其一，
+     页面刚打开、SSE 尚未连上那半秒点「插入」不再报「当前没有运行中的任务」，「停止」也不再静默不动。
+  5. **侧栏工作区标题行三个图标收进「⋯」菜单**：重命名工作区 / 置顶工作区 / 在此新建会话改为带文字说明的
+     菜单项；已置顶的工作区在标题旁留一枚不可点的小星标记。
+
 - **前后端功能全量接上：清空 routes 门禁 EXEMPT（2026-12-27）**。
 
   `frontend/gates/routes.test.mjs` 的 EXEMPT 从 25 条清到 0 条：84 条后端路由全部有真实前端调用点。
