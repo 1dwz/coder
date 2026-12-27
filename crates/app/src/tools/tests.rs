@@ -13,10 +13,10 @@ fn dispatch_covers_all_defs() {
         // AHK 静态诊断：插在 search_code 之后、shell 系列之前（与 builtin_defs 的串联顺序一致）
         "ahk_diagnostics",
         "run_command",
-        "run_background",
-        "wait_task",
-        "get_task_output",
-        "kill_task",
+        "background_run",
+        "background_wait",
+        "background_output",
+        "background_kill",
         "ask_user_question",
     ];
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
@@ -193,7 +193,7 @@ fn tmp_ctx() -> ToolContext {
     ToolContext::new(tmp_cwd(), false)
 }
 
-/// 从 run_background 的返回文本里提取任务 ID。
+/// 从 background_run 的返回文本里提取任务 ID。
 ///
 /// 格式为「任务 ID: t<毫秒>-<序号>」，即「任务 ID:」后的第一个词。
 /// 两处测试都靠它拿 id 去 wait/kill，格式一旦改动必须同步本函数——
@@ -390,14 +390,14 @@ async fn run_command_字节兜底只保尾则提示不说保头() {
     );
 }
 
-/// 后台任务生命周期（P8 文档配套验证：wait_task 等待真实后台任务完成）。
+/// 后台任务生命周期（P8 文档配套验证：background_wait 等待真实后台任务完成）。
 #[tokio::test]
 async fn background_task_lifecycle() {
     let t = BuiltinTools::new();
     let ctx = tmp_ctx();
     let r = t
         .execute(
-            "run_background",
+            "background_run",
             serde_json::json!({ "command": "Write-Output 'bg-done'" }),
             &ctx,
         )
@@ -406,7 +406,7 @@ async fn background_task_lifecycle() {
     let id = task_id_of(out);
     let w = t
         .execute(
-            "wait_task",
+            "background_wait",
             serde_json::json!({ "task_id": id, "timeout_secs": 15 }),
             &ctx,
         )
@@ -417,21 +417,21 @@ async fn background_task_lifecycle() {
     assert!(wout.contains("退出码:"), "应给出退出码字段: {wout}");
 }
 
-/// 回归护栏（停止按钮无效）：`wait_task` 必须能被取消信号**立即**打断。
+/// 回归护栏（停止按钮无效）：`background_wait` 必须能被取消信号**立即**打断。
 ///
 /// 旧实现是纯 `sleep` 轮询、完全不感知取消，等待上限又是 24 小时：用户点停止后
 /// 信号虽已发出却无人在等，agent 一直卡在工具 `.await` 上，表现为「停止无效、
 /// 无法终止」。这里用一个长跑后台任务（60s）验证：取消后应在数百毫秒内返回，
 /// 且结果明确说明「等待已中止、后台任务仍在运行」。
 #[tokio::test]
-async fn wait_task_可被取消立即打断() {
+async fn background_wait_可被取消立即打断() {
     let t = BuiltinTools::new();
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let ctx = tmp_ctx().with_cancel(cancel_rx);
     // 后台任务睡 60s：远长于本测试允许的取消响应时间
     let r = t
         .execute(
-            "run_background",
+            "background_run",
             serde_json::json!({
                 "command": "Start-Sleep -Seconds 60; Write-Output 'never'",
                 "timeout_secs": 120
@@ -442,12 +442,12 @@ async fn wait_task_可被取消立即打断() {
     let out = r["output"].as_str().unwrap_or_default();
     let id = task_id_of(out);
 
-    // 100ms 后发出取消，然后等待 wait_task（上限 30s，若不可取消会一直等到任务结束）
+    // 100ms 后发出取消，然后等待 background_wait（上限 30s，若不可取消会一直等到任务结束）
     let t2 = std::sync::Arc::new(t);
     let t3 = t2.clone();
     let waiter = tokio::spawn(async move {
         t3.execute(
-            "wait_task",
+            "background_wait",
             serde_json::json!({ "task_id": id, "timeout_secs": 30 }),
             &ctx,
         )
@@ -459,7 +459,7 @@ async fn wait_task_可被取消立即打断() {
 
     let res = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
         .await
-        .expect("取消后 wait_task 必须及时返回（旧实现会一直等到任务结束）")
+        .expect("取消后 background_wait 必须及时返回（旧实现会一直等到任务结束）")
         .expect("任务不应 panic");
     let elapsed = started.elapsed();
     assert!(
@@ -609,13 +609,13 @@ fn 读取类工具的落盘路径不被放行分支抹掉() {
 /// 为一个纯展示字段引入运行期拼接不划算。**替代方案是判据**：让测试把常量值
 /// 拼成期望串，再去描述里找。改任一侧都立刻红，逼人同步两边。
 ///
-/// 同时验证「参数 schema 里的默认值说明」——`run_background` / `wait_task` 的数字
+/// 同时验证「参数 schema 里的默认值说明」——`background_run` / `background_wait` 的数字
 /// 写在 `timeout_secs` / `poll_interval_secs` 的 `description` 字段里，同样是契约的一部分。
 ///
 /// 反向对照（2026-11-24 实测，四个方向）：
 /// · 描述里「最大 300s」改成「最大 400s」→ 红；
 /// · `SYNC_HARD_LIMIT` 300 → 301 → 红；
-/// · `wait_task` 的「默认 120 秒」改成 130 → 红；
+/// · `background_wait` 的「默认 120 秒」改成 130 → 红；
 /// · `MAX_POLL_INTERVAL_SECS` 60 → 61 → 红。
 #[test]
 fn 工具描述里的数字与常量一致() {
@@ -673,45 +673,56 @@ fn 工具描述里的数字与常量一致() {
         format!("{}KB", exec::MAX_BYTES / 1024),
     );
 
-    // run_background：主体描述 + schema 的 timeout_secs 说明
+    // background_run：主体描述 + schema 的 timeout_secs 说明
     check(
-        "run_background",
+        "background_run",
         false,
         format!("最大 {} 小时", exec::ASYNC_HARD_LIMIT / 3600),
     );
     check(
-        "run_background",
+        "background_run",
         true,
         format!("默认 {}", exec::ASYNC_DEFAULT_TIMEOUT),
     );
+    check("background_run", false, "timeout_secs=0".to_string());
 
-    // wait_task：主体描述与 schema 都写了默认等待与退避参数
+    // background_wait：主体描述与 schema 都写了默认等待与退避参数
     check(
-        "wait_task",
+        "background_wait",
         false,
         format!("默认只等 {DEFAULT_WAIT_SECS} 秒"),
     );
-    check("wait_task", true, format!("默认 {DEFAULT_WAIT_SECS}"));
+    check("background_wait", true, format!("默认 {DEFAULT_WAIT_SECS}"));
+    check("background_wait", false, "timeout_secs=0".to_string());
+    check("background_wait", true, "0 = 等到任务结束".to_string());
     check(
-        "wait_task",
+        "background_wait",
         true,
         format!("默认 {DEFAULT_POLL_INTERVAL_SECS}"),
     );
-    check("wait_task", true, format!("最小 {MIN_POLL_INTERVAL_SECS}"));
-    check("wait_task", true, format!("封顶 {MAX_POLL_INTERVAL_SECS}"));
     check(
-        "wait_task",
+        "background_wait",
+        true,
+        format!("最小 {MIN_POLL_INTERVAL_SECS}"),
+    );
+    check(
+        "background_wait",
+        true,
+        format!("封顶 {MAX_POLL_INTERVAL_SECS}"),
+    );
+    check(
+        "background_wait",
         false,
         format!("最大 {}", exec::ASYNC_HARD_LIMIT),
     );
 
-    // get_task_output：schema 的 max_lines 说明
+    // background_output：schema 的 max_lines 说明
     check(
-        "get_task_output",
+        "background_output",
         true,
         format!("默认 {DEFAULT_OUTPUT_LINES}"),
     );
-    check("get_task_output", true, format!("{MAX_OUTPUT_LINES}"));
+    check("background_output", true, format!("{MAX_OUTPUT_LINES}"));
 
     // search_code：schema 里的 max_results / context 上界
     use crate::tools::search::{DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_RESULTS};

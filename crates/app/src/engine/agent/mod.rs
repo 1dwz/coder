@@ -450,7 +450,7 @@ pub(super) fn tool_block_id(run_id: &str, call_id: &str) -> String {
 /// 那两条事件**一条都没有**；而本函数只把结果行补进库。
 ///
 /// 不补事件时前端会怎样：live 块从事件流重建后永远停在 `running`。实测一条 8 小时的
-/// 任务里积了 16 张永远「进行中」的卡（`wait_task` 12 / `run_command` 2 / `wait_teammate` 2），
+/// 任务里积了 16 张永远「进行中」的卡（`background_wait` 12 / `run_command` 2 / `wait_teammate` 2），
 /// 而那些调用在库里早已有结果；若历史行又被上下文压缩取代，那片「进行中」就成了
 /// 那段历史在界面上**唯一**的存在。
 ///

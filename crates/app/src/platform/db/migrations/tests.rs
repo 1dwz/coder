@@ -8,6 +8,142 @@ use std::path::PathBuf;
 
 use super::*;
 
+/// v2 → v3：后台工具改名的一次性数据迁移（旧名从历史库抹平；畸形行原样保留不阻断）。
+///
+/// 守的失败模式：新代码只认新名，而历史 `messages.tool_name` / `tool_calls`、
+/// `run_events.payload`、`run_execs.tool` 里仍是旧名 → 旧工具卡渲染成通用卡、历史工具调用
+/// 与结果名不一致。反向对照：删掉 `step_v2_to_v3` 里任一处 UPDATE → 对应断言红。
+#[test]
+fn v3迁移重写旧后台工具名且不碰自由文本与畸形行() {
+    let dir = std::env::temp_dir().join(format!(
+        "coder-test-migrate-v3-tool-names-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(Db::open(&dir).unwrap());
+    let p = dir.join("data.db");
+    {
+        let c = Connection::open(&p).unwrap();
+        c.execute(
+            "INSERT INTO messages(session_id, role, content, tool_calls, tool_name, created_at) \
+             VALUES('s1','assistant',NULL,?1,NULL,'2026-01-01T00:00:00Z')",
+            rusqlite::params![
+                r#"[{"id":"c1","type":"function","function":{"name":"wait_task","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"Kill-Task","arguments":"{}"}}]"#
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO messages(session_id, role, content, tool_calls, tool_name, created_at) \
+             VALUES('s1','assistant',NULL,'not-json',NULL,'2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        for (tool, call) in [
+            ("run_background", "c1"),
+            ("get_task_output", "c2"),
+            ("kill_task", "c3"),
+        ] {
+            c.execute(
+                "INSERT INTO messages(session_id, role, tool_call_id, tool_name, created_at) \
+                 VALUES('s1','tool',?1,?2,'2026-01-01T00:00:00Z')",
+                rusqlite::params![call, tool],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO run_events(run_id, payload, created_at) VALUES('r1',?1,'2026-01-01T00:00:00Z')",
+            rusqlite::params![
+                r#"{"type":"block_start","block_type":"tool","data":{"tool":"wait_task","view":"wait_task","result":"自由文本里的 wait_task 不改"}}"#
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO run_events(run_id, payload, created_at) VALUES('r1','{broken json','2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO run_execs(run_id, session_id, tool, detail, created_at, ok) \
+             VALUES('r1','s1','run_background','cargo build','2026-01-01T00:00:00Z',1)",
+            [],
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 2).unwrap();
+    }
+    let db = Db::open(&dir).unwrap();
+    assert_eq!(
+        db.file_stats().schema_version,
+        Some(LATEST),
+        "v2 库应升到 LATEST（v3）"
+    );
+    drop(db);
+    let c = Connection::open(&p).unwrap();
+    // ① tool_name
+    let names: Vec<String> = {
+        let mut stmt = c
+            .prepare("SELECT tool_name FROM messages WHERE role='tool' ORDER BY id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    assert_eq!(
+        names,
+        vec!["background_run", "background_output", "background_kill"],
+        "tool_name 必须全部换成新名"
+    );
+    // ② tool_calls（含分隔符/大小写变体；畸形 JSON 原样保留）
+    let calls: Vec<Option<String>> = {
+        let mut stmt = c
+            .prepare("SELECT tool_calls FROM messages WHERE role='assistant' ORDER BY id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| r.get::<_, Option<String>>(0))
+            .unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let rewriten: serde_json::Value = serde_json::from_str(calls[0].as_deref().unwrap()).unwrap();
+    assert_eq!(rewriten[0]["function"]["name"], "background_wait");
+    assert_eq!(rewriten[1]["function"]["name"], "background_kill");
+    assert_eq!(
+        calls[1].as_deref(),
+        Some("not-json"),
+        "畸形 tool_calls 不得让迁移失败、也不得被改写"
+    );
+    // ③ run_events：结构化字段换名，自由文本、畸形行不动
+    let payloads: Vec<String> = {
+        let mut stmt = c
+            .prepare("SELECT payload FROM run_events ORDER BY id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let ev: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+    assert_eq!(ev["data"]["tool"], "background_wait");
+    assert_eq!(ev["data"]["view"], "background_wait");
+    assert_eq!(
+        ev["data"]["result"], "自由文本里的 wait_task 不改",
+        "结果自由文本不改写（那是历史内容本身）"
+    );
+    assert_eq!(payloads[1], "{broken json", "畸形 payload 不得让迁移失败");
+    // ④ run_execs.tool
+    let exec_tool: String = c
+        .query_row("SELECT tool FROM run_execs WHERE run_id='r1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(exec_tool, "background_run");
+    // 迁移前快照存在（回滚点）
+    let snapshots = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".premigrate-"))
+        .count();
+    assert_eq!(snapshots, 1, "v2→v3 迁移前必须落一份 premigrate 快照");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 迁移链必须从 v2 起连续、无空洞、无重复，且终点等于 `SCHEMA_VERSION`。
 ///
 /// 守的失败模式：加了 `SCHEMA_VERSION = 5` 却忘了往 `MIGRATIONS` 里补 2/3/4 的步骤，

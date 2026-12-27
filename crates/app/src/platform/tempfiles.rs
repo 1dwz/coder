@@ -6,7 +6,7 @@
 //!
 //! | 目录 | 文件名模式 | 生产者 |
 //! |---|---|---|
-//! | `%TEMP%\coder-shell-tool\` | `out-*.txt` | `run_command` / `run_background` 的全量输出落盘 |
+//! | `%TEMP%\coder-shell-tool\` | `out-*.txt` | `run_command` / `background_run` 的全量输出落盘 |
 //! | `%TEMP%\coder-tool-output\` | `tool-*.txt` | 装不下的**工具结果**全文落盘（`tools::spill`） |
 //! | `<会话cwd>/.coder/tmp/` | `paste*.txt` | 大剪贴板文本落盘（`POST /api/paste`） |
 //!

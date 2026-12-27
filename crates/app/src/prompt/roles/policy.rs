@@ -353,9 +353,8 @@ fn tool_group(tool: &str) -> Option<ToolGroup> {
         | "use_command" => Some(ToolGroup::Read),
         "ask_user_question" => Some(ToolGroup::Ask),
         "write_file" | "edit_file" => Some(ToolGroup::Edit),
-        "run_command" | "run_background" | "wait_task" | "get_task_output" | "kill_task" => {
-            Some(ToolGroup::Command)
-        }
+        "run_command" | "background_run" | "background_wait" | "background_output"
+        | "background_kill" => Some(ToolGroup::Command),
         _ => None,
     }
 }

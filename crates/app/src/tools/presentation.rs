@@ -44,9 +44,8 @@ impl Card {
 /// 宿主无从判断一个远端工具是干什么的，替它猜一种卡片只会在界面上显示错东西。
 pub fn card_of(tool: &str) -> Card {
     match tool {
-        "run_command" | "run_background" | "wait_task" | "get_task_output" | "kill_task" => {
-            Card::Terminal
-        }
+        "run_command" | "background_run" | "background_wait" | "background_output"
+        | "background_kill" => Card::Terminal,
         "write_file" | "edit_file" => Card::Diff,
         "search_code" => Card::Search,
         "read_file" | "list_dir" => Card::Read,

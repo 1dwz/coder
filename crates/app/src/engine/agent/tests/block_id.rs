@@ -622,7 +622,7 @@ async fn 存量缺block_done的块在下次启动时被补齐() {
         block_type: "tool".into(),
         parent_id: None,
         status: "running".into(),
-        data: serde_json::json!({ "tool": "wait_task" }),
+        data: serde_json::json!({ "tool": "background_wait" }),
     });
     // 对照：这个块已经有 block_done（正常路径），不许重复补。
     let ok_id = tool_block_id(&run.id, "call-ok");

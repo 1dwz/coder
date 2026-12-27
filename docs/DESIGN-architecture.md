@@ -300,10 +300,10 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 
 ### 6.4 后台任务的归属与回注（`background_inject.rs`）
 
-后台任务（`run_background`）此前是**一条断头路**：模型启动它、拿到 task_id，而任务结束的
+后台任务（`background_run`）此前是**一条断头路**：模型启动它、拿到 task_id，而任务结束的
 那一刻**没有任何人知道结果该送到哪**——用户只能过一会儿自己回来问。现在：
 
-- **归属**：`ToolContext.session_id` → `Task.session_id`（由 `run_background` 写入）。
+- **归属**：`ToolContext.session_id` → `Task.session_id`（由 `background_run` 写入）。
   `ToolContext` 是带外上下文（与 `cwd` / `vision` 同理），**不进工具参数**——
   进了会被外部 MCP / 插件工具原样收到（server 的 `zod.strict()` 拒未知键）。
 - **终态收敛点**：`TaskManager::finish(task, status, exit_code)` 是**唯一**的终态写入点

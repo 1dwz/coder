@@ -1,5 +1,22 @@
 # 变更记录
 
+- **后台工具改名 + v3 一次性数据迁移 + 长任务一次等到终态（2026-12-28）**。
+
+  1. **四个后台工具改名**：`run_background` → `background_run`、`wait_task` → `background_wait`、
+     `get_task_output` → `background_output`、`kill_task` → `background_kill`。**不做运行时旧名兼容**
+     （`normalize_fs_tool_name` 旧名移除，模型再写旧名会落到「未知工具」）；前端工具卡 META / 分流、
+     hooks 别名、角色能力组、内置工具清单、描述与门禁测试全部同步新名。
+  2. **上下文指令工程**（`tools/mod.rs` 描述 + `started_notice` + 超时回执）：长任务（构建 / 测试 / 下载）
+     **一次等到终态**——`background_wait` 支持 `timeout_secs=0`（等到任务结束，上限为该任务剩余执行时限，
+     最长 86400）或显式预计秒数（如 600–900）；明确禁止用默认 120 秒对同一 `task_id` 反复轮询
+     （每重等一次 = 多一轮完整 LLM 请求）；超时后不要立刻重调，先看增长读数或 `background_output`，
+     去做别的，或结束本轮等任务结束自动回注（空闲会话自动开新轮）。
+  3. **数据库启动前一次性迁移（v2→v3，结构不变）**：`SCHEMA_VERSION = 3`，新步骤 `step_v2_to_v3` 重写
+     历史 `messages.tool_name`、`messages.tool_calls`（`function.name`）、`run_events.payload`（结构化
+     `tool`/`view` 字段，不动 `result`/`args` 自由文本）、`run_execs.tool`；旧名分隔符/大小写变体一并认，
+     畸形 JSON 原样保留不阻断迁移。迁移前照常落 `premigrate` 快照，迁移后整库 `VACUUM` + `PRAGMA optimize`
+     做库优化（失败只 warn，不阻断启动）。
+
 - **界面专项：代码块对比度与语法高亮、交付卡折叠/检查项明细、输入区二级菜单、模型回答去头行、工具耗时按条独立（2026-12-27）**。
 
   1. **代码块不再融进卡片底色**：新增 `--code-bg` / `--code-border` 令牌（暗色边框 `#30363d` 一档），
@@ -37,18 +54,18 @@
   3. **进行中的工具卡改用转圈指示**：原先那颗会呼吸的小圆点与「已完成」的实心点分不清。
   4. **「思考过程」折叠行改成满宽的低调条**，已耗时贴右端；进行中的思考卡耗时也贴右端。
 
-- **后台任务：启动后不再引导「立刻 wait_task 干等」（2026-12-27）**。
+- **后台任务：启动后不再引导「立刻 background_wait 干等」（2026-12-27）**。
 
-  `run_background` 的成功回执写着「用 wait_task(task_id=…) 自动等待完成」、工具描述写着「启动后用
-  wait_task(task_id) 等它」，模型据此每次启动后台任务就原地 `wait_task` 阻塞等待（默认一等等 120 秒，
-  期间什么别的都不做）。口径改为：**发起后台任务后继续推进其它能做的工作，不主动 `wait_task` 阻塞等待；
+  `background_run` 的成功回执写着「用 background_wait(task_id=…) 自动等待完成」、工具描述写着「启动后用
+  background_wait(task_id) 等它」，模型据此每次启动后台任务就原地 `background_wait` 阻塞等待（默认一等等 120 秒，
+  期间什么别的都不做）。口径改为：**发起后台任务后继续推进其它能做的工作，不主动 `background_wait` 阻塞等待；
   只有后续步骤确实依赖该任务的输出时才等**——没人在等时，任务结束宿主会自动把结果作为一条消息送进会话。
   等待超时的回执也写明「这是进展读数，不是失败」，超时后同样接着做别的事；撞上后台任务并发上限时同样
-  不再叫人 `wait_task` 等着。`run_command` 描述里「长任务改用 run_background + wait_task」的搭配一并改掉。
+  不再叫人 `background_wait` 等着。`run_command` 描述里「长任务改用 background_run + background_wait」的搭配一并改掉。
 
 - **对话与侧栏几处体验修正（2026-12-27）**。
 
-  1. **命令卡折叠态显示「命令简介」**：`run_command` / `run_background` 的卡片标题改为优先取模型写的
+  1. **命令卡折叠态显示「命令简介」**：`run_command` / `background_run` 的卡片标题改为优先取模型写的
      `description`（一句话说清这步在干什么），没写简介才回落到命令原文；完整命令行点开展开区仍逐字可见。
      判据收在 `frontend/src/features/chat/tool-title.ts`（`gates/tool-title.test.mjs` 把守）。
   2. **用户气泡底部不再多一截空白**：悬停才显形的「编辑」按钮（`.msg__tools`）改为绝对定位在气泡左侧，
@@ -244,7 +261,7 @@
      流解码器结束时保留非法字节后的合法尾部；`mdtable` 默认模式不再改掉代码段首尾空格；AHK stderr
      尾部按字符边界截取不 panic。
   3. **取消与后台任务**：同步 `run_command` 取消时回收整个进程树（Windows Job / Unix Drop 守卫），
-     超时杀树失败如实写入回执；Unix 组杀成功后不再补杀单 pid；`wait_task` 自行处理取消并先注销
+     超时杀树失败如实写入回执；Unix 组杀成功后不再补杀单 pid；`background_wait` 自行处理取消并先注销
      waiter 再 settle，防止终态交付丢失。
   4. **维护与平台**：MCP server 名含 `__` 拒绝加载（避免 `mcp__<server>__<tool>` 歧义）；
      `maintain_storage` 把 `quick_check()==false` 记为失败项；空闲页占比按增量回收后页数计算；
@@ -929,10 +946,10 @@
   留下一个半截检查点。现在与流式路径同一条收尾判据：必须收到 `[DONE]` 或 `finish_reason`，
   否则按断流（可重试）处理。
 
-- **修复：同时在跑的后台任务有了硬上限（32 个）**。`run_background` 起的任务里，**已经结束的**
+- **修复：同时在跑的后台任务有了硬上限（32 个）**。`background_run` 起的任务里，**已经结束的**
   历来有回收（1 小时窗口 + 400 条封顶），但**正在跑的**一条都不淘汰（杀在跑的命令是破坏性动作），
   于是模型连着起几十个长命令时内存可以无界增长（单任务输出缓冲约 2 MB）。现在撞上限会
-  **明确拒绝**并给出出路（`wait_task` 等完 / `kill_task` 终止），而不是继续堆着。
+  **明确拒绝**并给出出路（`background_wait` 等完 / `background_kill` 终止），而不是继续堆着。
   单次任务里并行几十个长命令仍然够用。
 
 - **修复：日志文件写不进去时会自动恢复，且这件事现在看得见**。以前落盘写失败一次就
@@ -977,7 +994,7 @@
   - `PreToolUse`（工具执行前：可拒绝、可 `updatedInput` 改参数、可追加上下文）、
   - `PostToolUse` / `PostToolUseFailure`（工具结果之后：反馈拼进结果，不可撤销）、
   - `Stop`（本轮即将收尾：拒绝 = 「还不能停」，理由作为下一条消息继续本轮，最多 8 次）。
-  - 工具名按 claude 写法认（`Bash` = `run_command` / `run_background`、`Write` = `write_file`、
+  - 工具名按 claude 写法认（`Bash` = `run_command` / `background_run`、`Write` = `write_file`、
     `Edit` = `edit_file`、`Read` = `read_file`、`Grep` = `search_code` …），**codex 的叫法同样认**
   （`apply_patch` = 写/改文件、`update_plan` = `todo_write`、`Agent` = `dispatch_subagent`）；
   `tool_input` 给 `file_path` 与 `offset`/`limit`，`updatedInput` 按反方向换回本仓参数。
@@ -1469,7 +1486,7 @@
 
 - **修复：重启打断的工具调用不再永久显示「进行中」**。宿主重启（含升级部署）时正在等的
   工具调用，结果会被补成「上次任务中断」写进历史，但界面那一行永远转着「进行中」——
-  实测一条跑了 8 小时的任务里积了 16 张这样的僵尸卡（`wait_task` / `wait_subagent` /
+  实测一条跑了 8 小时的任务里积了 16 张这样的僵尸卡（`background_wait` / `wait_subagent` /
   `run_command`），而库里那些调用早已有结果，历史行又被压缩取代，于是那片「进行中」
   成了那段历史在界面上唯一的痕迹。现在补写结果时同步补上「已结束」与「已成历史行」
   两条通知，并在每次任务启动时顺带修好旧版本留下的那些。

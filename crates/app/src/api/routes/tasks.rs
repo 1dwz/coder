@@ -1,7 +1,7 @@
-//! 后台任务（`run_background` 启动的 shell 进程）的**只读管理端点**。
+//! 后台任务（`background_run` 启动的 shell 进程）的**只读管理端点**。
 //!
 //! 为何需要这一层：后台任务此前**完全没有 HTTP 面**——只有模型能通过
-//! `kill_task` / `get_task_output` 工具间接操作，用户与运维在 UI 上既看不见它，
+//! `background_kill` / `background_output` 工具间接操作，用户与运维在 UI 上既看不见它，
 //! 也无法终止它。而单个后台任务可跑至 `ASYNC_HARD_LIMIT`（24 小时），
 //! 于是「点停止只取消了 run 的等待，后台进程仍在跑且无任何入口终止」。
 //!

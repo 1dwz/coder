@@ -46,8 +46,8 @@ fn lines_view_head_lost_语义() {
 
 /// **ANSI 剥除（实测缺陷，2026-10-25）**：后台任务输出的每一条读取路径都必须不带控制序列。
 ///
-/// 为什么这条重要：`lines_view` 是后台任务输出的**唯一读取出口**——`wait_task` 正文
-/// （`fmt_task`）、`get_task_output`、任务面板（`list_snapshots`），以及终态快照
+/// 为什么这条重要：`lines_view` 是后台任务输出的**唯一读取出口**——`background_wait` 正文
+/// （`fmt_task`）、`background_output`、任务面板（`list_snapshots`），以及终态快照
 /// （`TaskManager::finish` 取尾）经 `background_inject` 回注到会话正文。四条路径全都经过它。
 ///
 /// 修前实测（生产库 3245 条 tool 结果）：**229 条含 CSI**、共 5495 个序列 / 约 57 KB，
@@ -138,8 +138,8 @@ async fn 中毒后后台任务查询不panic() {
     })
     .join();
     assert!(task.inner.lock().is_err(), "前置条件：状态锁应已毒化");
-    // wait_task 对非活跃任务的快速返回路径不应 panic
-    let r = wait_task(
+    // background_wait 对非活跃任务的快速返回路径不应 panic
+    let r = background_wait(
         &tm,
         &serde_json::json!({"task_id": task.id, "timeout_secs": 1}),
         &ToolContext::default(),
@@ -177,7 +177,7 @@ fn 运行中的后台任务撞上限必须拒绝() {
     };
     let text = err.to_string();
     assert!(
-        text.contains("上限") && text.contains("kill_task"),
+        text.contains("上限") && text.contains("background_kill"),
         "拒绝文案必须可执行（先说清楚为什么、再说怎么办）: {text}"
     );
     assert_eq!(
@@ -299,7 +299,7 @@ fn retain_recent_总数封顶淘汰最旧() {
 }
 
 // -------------------------------------------------------------------
-// get_task_output / kill_task：此前无任何直接测试（工具已注册但行为未验证）
+// background_output / background_kill：此前无任何直接测试（工具已注册但行为未验证）
 // -------------------------------------------------------------------
 
 /// 构造一个「已结束且带输出」的任务，供读输出 / 终止类测试直接摆状态（不起真实进程）。
@@ -318,7 +318,7 @@ fn seeded_task(tm: &TaskManager, out: &str, err: &str, status: &str) -> Arc<Task
 }
 
 /// 插入一个「看起来正在跑」的任务到注册表（`created_at` 可回溯若干毫秒），
-/// 供 `wait_task` 计时类测试摆状态。不起真实进程：测试靠另一个任务把状态置为完成来观测。
+/// 供 `background_wait` 计时类测试摆状态。不起真实进程：测试靠另一个任务把状态置为完成来观测。
 ///
 /// `created_at` 与真实 `started_at` 刻意拉开差距——这正是要验证的「计时应以启动时刻
 /// 而非创建时刻为基准」；若两者相同，测不出基准错误。
@@ -370,14 +370,14 @@ fn finish_after(tm: TaskManager, task_id: String, after: Duration) {
     });
 }
 
-/// get_task_output 的 head / tail 切片语义：两个方向都必须只返回所请求的行数，
+/// background_output 的 head / tail 切片语义：两个方向都必须只返回所请求的行数，
 /// 且 head 取自开头、tail 取自结尾（方向搞反会让模型读到错误进度）。
 #[tokio::test]
-async fn get_task_output_head与tail取对端点() {
+async fn background_output_head与tail取对端点() {
     let tm = TaskManager::new();
     let t = seeded_task(&tm, "L1\nL2\nL3\nL4\nL5\n", "", "completed");
 
-    let head = get_task_output(
+    let head = background_output(
         &tm,
         &serde_json::json!({"task_id": t.id, "read_mode": "head", "max_lines": 2}),
     )
@@ -386,7 +386,7 @@ async fn get_task_output_head与tail取对端点() {
     assert!(h.contains("L1") && h.contains("L2"), "head 应含前两行: {h}");
     assert!(!h.contains("L5"), "head 不应含末行: {h}");
 
-    let tail = get_task_output(
+    let tail = background_output(
         &tm,
         &serde_json::json!({"task_id": t.id, "read_mode": "tail", "max_lines": 2}),
     )
@@ -399,7 +399,7 @@ async fn get_task_output_head与tail取对端点() {
     assert!(!tl.contains("L1"), "tail 不应含首行: {tl}");
 
     // 默认 read_mode 是 tail（未传参数时）
-    let dflt = get_task_output(&tm, &serde_json::json!({"task_id": t.id})).await;
+    let dflt = background_output(&tm, &serde_json::json!({"task_id": t.id})).await;
     let d = dflt.output.unwrap();
     assert!(d.contains("tail"), "默认应为 tail 模式: {d}");
 }
@@ -414,7 +414,7 @@ async fn get_task_output_head与tail取对端点() {
 /// 判据三档：非法值报错且点名可选值；`head`/`tail` 照常；缺省仍是 `tail`（既有契约）。
 /// 反向对照：把 match 改回 `unwrap_or("tail")` → 第一条红。
 #[tokio::test]
-async fn get_task_output的read_mode非法值要报错而不是默默给另一端() {
+async fn background_output的read_mode非法值要报错而不是默默给另一端() {
     let tm = TaskManager::new();
     let t = seeded_task(
         &tm,
@@ -427,7 +427,8 @@ L3
     );
 
     for bad in ["middle", "first", "begin", "HEAD", ""] {
-        let r = get_task_output(&tm, &serde_json::json!({"task_id": t.id, "read_mode": bad})).await;
+        let r =
+            background_output(&tm, &serde_json::json!({"task_id": t.id, "read_mode": bad})).await;
         assert!(
             !r.ok,
             "read_mode={bad:?} 必须报错，不能静默按 tail 给出另一端的内容"
@@ -441,7 +442,7 @@ L3
 
     // 两个合法值照常工作（别把正常路径也拒了）
     for good in ["head", "tail"] {
-        let r = get_task_output(
+        let r = background_output(
             &tm,
             &serde_json::json!({"task_id": t.id, "read_mode": good}),
         )
@@ -449,21 +450,21 @@ L3
         assert!(r.ok, "read_mode={good:?} 必须可用");
     }
     // 缺省仍为 tail
-    let d = get_task_output(&tm, &serde_json::json!({"task_id": t.id}))
+    let d = background_output(&tm, &serde_json::json!({"task_id": t.id}))
         .await
         .output
         .unwrap();
     assert!(d.contains("tail"), "缺省应为 tail: {d}");
 }
 
-/// get_task_output 必须同时给出 stdout 与 stderr，且分段标注来源；
+/// background_output 必须同时给出 stdout 与 stderr，且分段标注来源；
 /// 两者皆空时给出明确的「暂无输出」而不是空白让模型猜。
 #[tokio::test]
-async fn get_task_output_分离stdout与stderr() {
+async fn background_output_分离stdout与stderr() {
     let tm = TaskManager::new();
     let t = seeded_task(&tm, "正常输出", "错误输出", "failed");
 
-    let r = get_task_output(&tm, &serde_json::json!({"task_id": t.id})).await;
+    let r = background_output(&tm, &serde_json::json!({"task_id": t.id})).await;
     let s = r.output.unwrap();
     assert!(s.contains("--- stdout"), "应标注 stdout 段: {s}");
     assert!(s.contains("正常输出"), "应含 stdout 内容: {s}");
@@ -477,7 +478,7 @@ async fn get_task_output_分离stdout与stderr() {
         let mut inner = lock_ok(&empty.inner);
         inner.status = "completed".into();
     }
-    let r2 = get_task_output(&tm, &serde_json::json!({"task_id": empty.id})).await;
+    let r2 = background_output(&tm, &serde_json::json!({"task_id": empty.id})).await;
     let s2 = r2.output.unwrap();
     assert!(s2.contains("暂无输出"), "空输出应明确说明: {s2}");
 }
@@ -514,7 +515,7 @@ async fn 截断提示报的是被截断那一侧的字节数() {
 
     // max_lines: 50 → stdout(100 行) 被截断；stderr(2 行) **没有**被截断。
     // 注意 `max_lines` 的上限是 2000，50 与 60 都合法；这里 50 已能让 stdout 超过它。
-    let r = get_task_output(
+    let r = background_output(
         &tm,
         &serde_json::json!({"task_id": t.id, "read_mode": "tail", "max_lines": 50}),
     )
@@ -548,7 +549,7 @@ async fn 截断提示报的是被截断那一侧的字节数() {
         out2 > err2,
         "前提：stdout 字节数必须更大（{out2} vs {err2}），否则「取 max」恰好等于正确答案"
     );
-    let r2 = get_task_output(
+    let r2 = background_output(
         &tm,
         &serde_json::json!({"task_id": t2.id, "read_mode": "tail", "max_lines": 50}),
     )
@@ -568,16 +569,16 @@ async fn 截断提示报的是被截断那一侧的字节数() {
     );
 }
 
-/// get_task_output 的 max_lines 必须被 clamp 到 [1, 2000]：
+/// background_output 的 max_lines 必须被 clamp 到 [1, 2000]：
 /// 传 0 或天文数字不得导致返回空 / 试图构造超大切片。
 #[tokio::test]
-async fn get_task_output_max_lines被钳制() {
+async fn background_output_max_lines被钳制() {
     let tm = TaskManager::new();
     let body: String = (0..50).map(|i| format!("row{i}\n")).collect();
     let t = seeded_task(&tm, &body, "", "completed");
 
     // max_lines=0 → 钳到 1 行，而不是返回 0 行
-    let r = get_task_output(
+    let r = background_output(
         &tm,
         &serde_json::json!({"task_id": t.id, "max_lines": 0, "read_mode": "tail"}),
     )
@@ -590,7 +591,7 @@ async fn get_task_output_max_lines被钳制() {
     );
 
     // 超出上限的极大值不 panic，且能取到全部 50 行
-    let r2 = get_task_output(
+    let r2 = background_output(
         &tm,
         &serde_json::json!({"task_id": t.id, "max_lines": 999999, "read_mode": "head"}),
     )
@@ -607,14 +608,14 @@ async fn get_task_output_max_lines被钳制() {
 /// 反向对照：把 [`TASK_VIEW_MAX_BYTES`] 改成 `usize::MAX`（等于退回「只看行数」），
 /// 本用例即红——结果会带着整段 400KB 长的单行回来。
 #[tokio::test]
-async fn get_task_output_字节预算生效且说明原因() {
+async fn background_output_字节预算生效且说明原因() {
     let tm = TaskManager::new();
     // 20 行，每行 20KB ≈ 400KB，远大于单侧 64KB 预算。
     let body: String = (0..20)
         .map(|i| format!("L{i:02}-{}\n", "z".repeat(20_000)))
         .collect();
     let t = seeded_task(&tm, &body, "", "completed");
-    let r = get_task_output(
+    let r = background_output(
         &tm,
         &serde_json::json!({"task_id": t.id, "read_mode": "tail", "max_lines": 2000}),
     )
@@ -642,16 +643,16 @@ async fn get_task_output_字节预算生效且说明原因() {
     );
 }
 
-/// get_task_output 的错误分支：缺 task_id 与 ID 不存在都必须给出可操作提示
+/// background_output 的错误分支：缺 task_id 与 ID 不存在都必须给出可操作提示
 /// （后者要提醒「任务仅存于内存、重启即丢失」这一真实限制）。
 #[tokio::test]
-async fn get_task_output_错误分支可操作() {
+async fn background_output_错误分支可操作() {
     let tm = TaskManager::new();
-    let missing = get_task_output(&tm, &serde_json::json!({})).await;
+    let missing = background_output(&tm, &serde_json::json!({})).await;
     assert!(!missing.ok);
     assert!(missing.error.unwrap().contains("缺少 task_id"));
 
-    let unknown = get_task_output(&tm, &serde_json::json!({"task_id": "t-nope"})).await;
+    let unknown = background_output(&tm, &serde_json::json!({"task_id": "t-nope"})).await;
     assert!(!unknown.ok);
     let e = unknown.error.unwrap();
     assert!(e.contains("不存在"), "应说明任务不存在: {e}");
@@ -659,10 +660,10 @@ async fn get_task_output_错误分支可操作() {
     assert!(e.contains("（无）"), "空注册表应如实列出: {e}");
 }
 
-/// get_task_output 在缓冲区被裁剪（超 OUT_TEXT_CAP）后请求 head，
+/// background_output 在缓冲区被裁剪（超 OUT_TEXT_CAP）后请求 head，
 /// 必须显式说明「开头已不可恢复」——否则模型会把中段当成文件开头。
 #[tokio::test]
-async fn get_task_output_头部丢失有明确提示() {
+async fn background_output_头部丢失有明确提示() {
     let tm = TaskManager::new();
     let t = tm.create("big", 60, None, None);
     {
@@ -675,7 +676,7 @@ async fn get_task_output_头部丢失有明确提示() {
         inner.status = "completed".into();
         assert!(inner.stdout.trimmed, "前置条件：应触发裁剪");
     }
-    let r = get_task_output(
+    let r = background_output(
         &tm,
         &serde_json::json!({"task_id": t.id, "read_mode": "head", "max_lines": 5}),
     )
@@ -687,12 +688,12 @@ async fn get_task_output_头部丢失有明确提示() {
     );
 }
 
-/// kill_task 对非活跃任务是幂等空操作：不重复杀、不改状态，明确回报当前状态。
+/// background_kill 对非活跃任务是幂等空操作：不重复杀、不改状态，明确回报当前状态。
 #[tokio::test]
-async fn kill_task_非活跃任务幂等() {
+async fn background_kill_非活跃任务幂等() {
     let tm = TaskManager::new();
     let t = seeded_task(&tm, "done", "", "completed");
-    let r = kill_task(&tm, &serde_json::json!({"task_id": t.id})).await;
+    let r = background_kill(&tm, &serde_json::json!({"task_id": t.id})).await;
     assert!(r.ok);
     let s = r.output.unwrap();
     assert!(s.contains("无需终止"), "应说明无需终止: {s}");
@@ -701,10 +702,10 @@ async fn kill_task_非活跃任务幂等() {
     assert_eq!(lock_ok(&t.inner).status, "completed");
 }
 
-/// kill_task 对运行中任务：状态置为 killed、落 ended_at、并放行看门狗（done 置 true），
+/// background_kill 对运行中任务：状态置为 killed、落 ended_at、并放行看门狗（done 置 true），
 /// 否则看门狗会空睡满整个 timeout 才醒。
 #[tokio::test]
-async fn kill_task_标记killed并放行看门狗() {
+async fn background_kill_标记killed并放行看门狗() {
     let tm = TaskManager::new();
     let t = tm.create("sleep", 3600, None, None);
     {
@@ -715,7 +716,7 @@ async fn kill_task_标记killed并放行看门狗() {
     let done_rx = t.done.subscribe();
     assert!(!*done_rx.borrow(), "前置条件：尚未结束");
 
-    let r = kill_task(&tm, &serde_json::json!({"task_id": t.id})).await;
+    let r = background_kill(&tm, &serde_json::json!({"task_id": t.id})).await;
     assert!(r.ok);
     assert!(r.output.unwrap().contains("已终止"));
 
@@ -727,15 +728,15 @@ async fn kill_task_标记killed并放行看门狗() {
     assert!(*done_rx.borrow(), "done 应置 true 以唤醒看门狗");
 }
 
-/// kill_task 的错误分支与其他工具一致（缺参数 / ID 无效）。
+/// background_kill 的错误分支与其他工具一致（缺参数 / ID 无效）。
 #[tokio::test]
-async fn kill_task_错误分支() {
+async fn background_kill_错误分支() {
     let tm = TaskManager::new();
-    let missing = kill_task(&tm, &serde_json::json!({})).await;
+    let missing = background_kill(&tm, &serde_json::json!({})).await;
     assert!(!missing.ok);
     assert!(missing.error.unwrap().contains("缺少 task_id"));
 
-    let unknown = kill_task(&tm, &serde_json::json!({"task_id": "t-nope"})).await;
+    let unknown = background_kill(&tm, &serde_json::json!({"task_id": "t-nope"})).await;
     assert!(!unknown.ok);
     assert!(unknown.error.unwrap().contains("不存在"));
 }
@@ -775,7 +776,7 @@ fn summary_空与截断分支() {
 ///
 /// 这是 GBK 缺陷的真实生产形态：`spawn_pipe_collector` 用 8192 字节块读管道，
 /// `PipeDecoder::new(false)` 解 GBK 字节。旧实现下该路径产出恒为空串，
-/// 表现为「后台任务跑完了但 get_task_output 什么都读不到」。
+/// 表现为「后台任务跑完了但 background_output 什么都读不到」。
 /// 这里用真实管道（tokio duplex）跑完整的「写字节 → 采集 → 读回」链路。
 #[tokio::test]
 async fn gbk_后台输出经真实管道不丢内容() {
@@ -949,33 +950,33 @@ fn fmt_task_输出预览与空输出() {
     assert!(s2.contains("N/A"), "缺耗时/退出码应显示 N/A: {s2}");
 }
 
-/// 回归护栏：`wait_task` 的剩余等待量必须以**进程实际启动时刻**为基准，
+/// 回归护栏：`background_wait` 的剩余等待量必须以**进程实际启动时刻**为基准，
 /// 与看门狗的计时时钟一致；用 `created_at` 起算会低估剩余时间。
 ///
 /// 旧实现的危害：`create()` 与进程真正 launch 之间有真实工作（spawn 进程、
 /// 接管两条管道、起 stdin 任务）。若这段耗时接近 timeout，`elapsed` 偏大 →
-/// `remaining` 被 `.max(1)` 抬成 1 秒 → `wait_task` 在任务远未超时前就返回
+/// `remaining` 被 `.max(1)` 抬成 1 秒 → `background_wait` 在任务远未超时前就返回
 /// 「等待超时，任务仍在运行」。模型据此误判任务卡死，或空转重试浪费轮次。
 ///
 /// 判据是**行为**：调用方可显式要求等待 30 秒，任务只需 2 秒就结束。
 /// 修复后 `remaining` 按启动时刻算（≈30s）→ `clamp_timeout` 放行 30 秒请求 →
-/// `wait_task` 一直等到任务结束并返回 `completed` 结果。
+/// `background_wait` 一直等到任务结束并返回 `completed` 结果。
 /// 旧实现 `remaining` 被压低到 ≤5 秒（`created_at` 已过 25 秒）→
 /// `clamp_timeout(30, 5, hard)` 把等待钳到 5 秒之内，而不是按请求等待。
 #[tokio::test]
-async fn wait_task_以启动时刻而非创建时刻计剩余等待() {
+async fn background_wait_以启动时刻而非创建时刻计剩余等待() {
     let tm = TaskManager::new();
     // 创建于 25 秒前、但进程刚刚启动的运行中任务（timeout=30s）
     let t = seeded_running_task(&tm, "long-job", 30, 25_000);
 
-    // 关键断言：`wait_task` 内部据以计算 remaining 的基准必须是 started_at。
+    // 关键断言：`background_wait` 内部据以计算 remaining 的基准必须是 started_at。
     // 直接调用真实函数并要求等待 30 秒；用 3 秒后把任务置为完成来观测「是否被钳短」。
     finish_after(tm.clone(), t.id.clone(), Duration::from_secs(3));
 
     let started = std::time::Instant::now();
     // 刻意**不传** timeout_secs：此时默认值 = `remaining`（由时钟决定），
     // 正是暴露旧实现缺陷的路径（传了 timeout_secs 会绕过 remaining 的作用）。
-    let resp = wait_task(
+    let resp = background_wait(
         &tm,
         &serde_json::json!({"task_id": t.id}),
         &ToolContext::default(),
@@ -1004,7 +1005,7 @@ async fn wait_task_以启动时刻而非创建时刻计剩余等待() {
 /// 于是无论调用方要求等多久，都只等 1 秒就报「仍在运行」；修复后按启动时刻算，
 /// 仍能等满调用方请求的时长。这里用一个 2 秒后完成的「已过期」任务验证。
 #[tokio::test]
-async fn wait_task_创建超期但刚启动时仍能等待到完成() {
+async fn background_wait_创建超期但刚启动时仍能等待到完成() {
     let tm = TaskManager::new();
     // 创建于 60 秒前（远超 timeout=10s），但进程刚刚启动
     let t = seeded_running_task(&tm, "stale-then-start", 10, 60_000);
@@ -1025,7 +1026,7 @@ async fn wait_task_创建超期但刚启动时仍能等待到完成() {
 
     // 同样不传 timeout_secs：默认 = remaining。旧实现（created_at 已过 60s）会把
     // remaining 压成 1 秒 → 2 秒后才完成的任务会被误报「仍在运行」。
-    let resp = wait_task(
+    let resp = background_wait(
         &tm,
         &serde_json::json!({"task_id": t.id}),
         &ToolContext::default(),
@@ -1044,7 +1045,7 @@ async fn wait_task_创建超期但刚启动时仍能等待到完成() {
     );
 }
 
-/// 回归护栏（实测缺陷，2026-10-28）：任务结束后 `wait_task` 必须**立即**返回，
+/// 回归护栏（实测缺陷，2026-10-28）：任务结束后 `background_wait` 必须**立即**返回，
 /// 不得空睡满当前退避档。
 ///
 /// 旧实现只等 `sleep(interval)`：任务什么时候结束它不知道，只能等下一档退避睡完再去探
@@ -1056,14 +1057,14 @@ async fn wait_task_创建超期但刚启动时仍能等待到完成() {
 /// 修复后靠 `done` 通道立即醒（等待 ≪ 1 个轮询周期）；旧实现要睡完 30s。
 /// 这样断言与时序阀值脱钩，测试不会因机器快慢而假红。
 #[tokio::test]
-async fn wait_task_任务结束立即醒而不空睡满退避档() {
+async fn background_wait_任务结束立即醒而不空睡满退避档() {
     let tm = TaskManager::new();
     let t = seeded_running_task(&tm, "quick-job", 120, 0);
     // 300ms 后置终态（走真实通知路径：置位 + `done.send_replace`）
     finish_after(tm.clone(), t.id.clone(), Duration::from_millis(300));
 
     let started = std::time::Instant::now();
-    let resp = wait_task(
+    let resp = background_wait(
         &tm,
         // 轮询间隔 30s：旧实现再怎么快也得睡完这一档才能发现任务已结束。
         // 同时不传 `timeout_secs`（让它取 remaining=120s，不会提前时限返回）。
@@ -1137,14 +1138,14 @@ fn list_snapshots_字段完整且倒序() {
     assert_eq!(tm.list_snapshots(Some("completed"), 100).len(), 2);
 }
 
-/// **`wait_task` / 终态回执里的尾巴被截断时，必须说出来。**
+/// **`background_wait` / 终态回执里的尾巴被截断时，必须说出来。**
 ///
 /// 反向对照：把 `fmt_task` 里 `lines_view` 的截断标志改回 `_`（丢弃），本用例红。
 ///
-/// 为什么：`fmt_task` 是 `wait_task` 与「已终态直接返回」两条出口的正文，
+/// 为什么：`fmt_task` 是 `background_wait` 与「已终态直接返回」两条出口的正文，
 /// 固定只取尾 20 行。一个跑了几百行的构建/测试任务，模型看到的是最后 20 行——
 /// 而**没有**任何标记说明前面还有内容。它会据此判断「任务成功、没有报错」，
-/// 而真正的问题（例如第 3 行的 `error:`）根本不在视野里。`get_task_output` 会给
+/// 而真正的问题（例如第 3 行的 `error:`）根本不在视野里。`background_output` 会给
 /// 「已截断」提示、`finish()` 的注入也带 `output_truncated`，这里却不带——
 /// 同一个事实在三处有两个口径。
 ///
@@ -1159,8 +1160,8 @@ async fn 终态回执的尾巴被截断时必须说明() {
     }
     let t = seeded_task(&tm, &lines, "", "completed");
 
-    // 已终态 → 直接返回 `fmt_task` 正文（这是 wait_task 的第一条出口）。
-    let r = wait_task(
+    // 已终态 → 直接返回 `fmt_task` 正文（这是 background_wait 的第一条出口）。
+    let r = background_wait(
         &tm,
         &serde_json::json!({"task_id": t.id}),
         &crate::tools::ToolContext::new(".", false),
@@ -1188,7 +1189,7 @@ async fn 终态回执的尾巴被截断时必须说明() {
 /// 为什么：`list_snapshots` 是任务面板（`Runtime.tsx`）的唯一数据源，它只给出
 /// `stdout_tail`。而真实失败模式里最常见的一种恰恰是「stdout 为空、错误全在 stderr」
 /// ——`cargo build 2>&1 >/dev/null`、`git` 的报错、PowerShell 的 Write-Error 都是这样。
-/// 面板于是给出一行「失败」加零内容，用户只能自己猜；而同一个任务的 `get_task_output`
+/// 面板于是给出一行「失败」加零内容，用户只能自己猜；而同一个任务的 `background_output`
 /// 明明能同时给两条流。快照是**只看不改**的运维视图，缺这一半等于让它读不出故障原因。
 #[test]
 fn list_snapshots_带出stderr的尾巴() {
@@ -1456,16 +1457,16 @@ fn 快照无归属时为null() {
 // 终态交付归属（`Delivery`）：同一份结果只允许交付一次
 // ---------------------------------------------------------------------------
 
-/// **核心回归（生产实测缺陷）**：`wait_task` 在等时，终态**不得**再注入会话。
+/// **核心回归（生产实测缺陷）**：`background_wait` 在等时，终态**不得**再注入会话。
 ///
 /// 现场（本机 `data.db`，会话 `e6a31b78…`，2026-10-28T22:25:11）：
-/// `263570` = `wait_task` 的 tool 结果（整段任务输出），
+/// `263570` = `background_wait` 的 tool 结果（整段任务输出），
 /// `263571` = `kind=background_task` 的 user 消息（同一段输出），相隔 0.2ms。
 /// 模型随后在同一件事上又跑了一轮（日志：「收尾边界发现未注入的补入输入，已注入并继续本轮任务」）。
 ///
 /// 反向对照：把 `finish()` 里的 `inner.waiters > 0` 分支删掉 → 本用例立刻变红（计数变 1）。
 #[test]
-fn 有wait_task在等时终态不注入会话() {
+fn 有background_wait在等时终态不注入会话() {
     let tm = TaskManager::new();
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let h = hits.clone();
@@ -1473,7 +1474,7 @@ fn 有wait_task在等时终态不注入会话() {
         h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
     let t = running_task(&tm, Some("s-1"));
-    // 模拟一个在飞的 `wait_task`（它就是这条登记的唯一生产者）
+    // 模拟一个在飞的 `background_wait`（它就是这条登记的唯一生产者）
     let _waiter = WaiterGuard::new(&t);
     tm.finish(&t, "completed", Some(0));
     assert_eq!(
@@ -1505,7 +1506,7 @@ fn 无人等待时终态必须注入() {
 
 /// 已由工具拉走的终态，事后不得再补注入。
 ///
-/// 形态：`kill()` / 看门狗先置终态，随后 `wait_task` 拿到它并认领成 `Tool`——
+/// 形态：`kill()` / 看门狗先置终态，随后 `background_wait` 拿到它并认领成 `Tool`——
 /// 之后任何路径都不得再往会话里补一份。
 #[test]
 fn 已由工具认领的终态不再注入() {
@@ -1563,23 +1564,23 @@ fn 等待登记在所有出口都注销() {
     );
 }
 
-/// 启动回执不得把模型引向「一启动就 `wait_task` 干等」。
+/// 启动回执不得把模型引向「一启动就 `background_wait` 干等」。
 ///
-/// 守的失败模式（操作者观测到的真实行为）：每次 `run_background` 之后模型立刻
-/// `wait_task` 原地干等。引导就在旧回执里——「用 wait_task(task_id=…) 自动等待完成」
+/// 守的失败模式（操作者观测到的真实行为）：每次 `background_run` 之后模型立刻
+/// `background_wait` 原地干等。引导就在旧回执里——「用 background_wait(task_id=…) 自动等待完成」
 /// 是模型每次启动都能看到的一句指令，比工具描述更靠前。
 ///
-/// 反向对照：把回执改回「用 wait_task(…) 自动等待完成」→ 本用例第一条断言即红。
+/// 反向对照：把回执改回「用 background_wait(…) 自动等待完成」→ 本用例第一条断言即红。
 #[test]
-fn 启动回执不得引导立刻wait_task() {
+fn 启动回执不得引导立刻background_wait() {
     let n = super::tools::started_notice("t-1", "ping -n 60 127.0.0.1", 600);
     assert!(
         !n.contains("自动等待完成") && !n.contains("等它（"),
-        "回执不得把 wait_task 写成默认下一步: {n}"
+        "回执不得把 background_wait 写成默认下一步: {n}"
     );
     assert!(
-        n.contains("不要立刻 wait_task"),
-        "回执必须把口径说白：启动后接着做别的，不要立刻 wait_task: {n}"
+        n.contains("不要立刻 background_wait"),
+        "回执必须把口径说白：启动后接着做别的，不要立刻 background_wait: {n}"
     );
     assert!(
         n.contains("依赖"),
@@ -1593,14 +1594,14 @@ fn 启动回执不得引导立刻wait_task() {
 
 /// 等待超时的回执必须带**进展读数**（输出涨了多少），否则模型只能盲等或盲杀。
 ///
-/// 现场：生产日志里一次 `wait_task` 前后隔了 2 分 21 秒，而期间任务的输出一直在涨；
+/// 现场：生产日志里一次 `background_wait` 前后隔了 2 分 21 秒，而期间任务的输出一直在涨；
 /// 旧文案只说「任务仍在运行」，模型无法区分「在干活」与「挂死」。
 #[tokio::test]
 async fn 等待超时的回执带输出增长读数() {
     let tm = TaskManager::new();
     let t = seeded_running_task(&tm, "slow-job", 3600, 0);
     // 只等 1 秒（显式传，绕开默认值）；期间不产出任何新输出
-    let resp = wait_task(
+    let resp = background_wait(
         &tm,
         &serde_json::json!({"task_id": t.id, "timeout_secs": 1, "poll_interval_secs": 1}),
         &ToolContext::default(),
@@ -1620,7 +1621,7 @@ async fn 等待超时的回执带输出增长读数() {
 
 /// 默认等待量必须**有界**，不得退化成「任务的整个剩余超时」。
 ///
-/// 旧实现不传 `timeout_secs` 时默认 = `remaining`（`run_background` 缺省 3600s）——
+/// 旧实现不传 `timeout_secs` 时默认 = `remaining`（`background_run` 缺省 3600s）——
 /// 一次工具就消耗一小时，期间没有轮边界、模型改不了做法、界面只挂一行 running。
 ///
 /// 常量关系用 **`const { assert!(..) }`**（编译期求值）：它比运行时 `assert!` 更早、更强——
@@ -1637,7 +1638,7 @@ async fn 默认等待量有界且比任务超时短() {
     let tm = TaskManager::new();
     let t = seeded_running_task(&tm, "quick", 3600, 0);
     finish_after(tm.clone(), t.id.clone(), Duration::from_millis(300));
-    let resp = wait_task(
+    let resp = background_wait(
         &tm,
         &serde_json::json!({"task_id": t.id, "poll_interval_secs": 30}),
         &ToolContext::default(),
@@ -1649,6 +1650,31 @@ async fn 默认等待量有界且比任务超时短() {
         !text.contains("等待超时"),
         "默认 {DEFAULT_WAIT_SECS}s 对 300ms 的任务足够，不得报超时: {text}"
     );
+}
+
+/// `timeout_secs=0` = 等到任务终态（长编译 / 大测试一次等到结束，不拿默认 120s 反复轮询）。
+///
+/// 反向对照：把 `background_wait` 的 `Some(0)` 分支删掉（0 会落进 clamp_timeout 被抬到下限 1s）
+/// → 700ms 后结束的任务对 30s 轮询间隔会等满 1s 就报「等待超时」，本用例红。
+#[tokio::test]
+async fn background_wait_timeout零等到终态() {
+    let tm = TaskManager::new();
+    let t = seeded_running_task(&tm, "long-build", 3600, 0);
+    // 1.2s > 1s：若 0 被当成 1 秒（clamp 下限），30s 轮询间隔下会先报「等待超时」。
+    finish_after(tm.clone(), t.id.clone(), Duration::from_millis(1200));
+    let resp = background_wait(
+        &tm,
+        &serde_json::json!({"task_id": t.id, "timeout_secs": 0, "poll_interval_secs": 30}),
+        &ToolContext::default(),
+    )
+    .await;
+    let text = resp.output.unwrap_or_default();
+    assert!(resp.ok, "等到终态应成功: {text}");
+    assert!(
+        text.contains("completed"),
+        "timeout_secs=0 必须等到任务结束，而不是 1s 就超时: {text}"
+    );
+    assert!(!text.contains("等待超时"), "不应报超时: {text}");
 }
 
 /// **后台任务的截断提示必须报「真实总量」，且建议值必须是模型真能设的**。
@@ -1708,7 +1734,7 @@ fn 后台任务截断提示报真实总量且建议不超上限() {
     );
 }
 
-/// `wait_task` 的**每一条**出口都必须经 [`super::settle`]，包括「进入等待前已取消」那条。
+/// `background_wait` 的**每一条**出口都必须经 [`super::settle`]，包括「进入等待前已取消」那条。
 ///
 /// 为什么这是静态判据而不是行为用例：那条窗口只跨一次 `ctx.is_cancelled()` 判断，
 /// 要让任务恰好在这几纳秒里终态，单测没有确定性手段（与 `text::tests::生产路径不得有裸文件写`

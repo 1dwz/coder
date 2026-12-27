@@ -42,9 +42,9 @@ use crate::platform::db::Db;
 ///
 /// 只收这两个：只有它们的语义是「在本机真的跑了一条命令」。其余工具都不构成验证——
 /// 读文件证明读过、写文件证明写过，都不是「跑过」。
-/// `run_background` 计入的理由：它确实启动了进程；本条门禁问的是「跑没跑」，
+/// `background_run` 计入的理由：它确实启动了进程；本条门禁问的是「跑没跑」，
 /// 不是「跑通了没有」（后者由模型在 `checks` 块里按真实结果陈述）。
-pub const EXEC_TOOLS: [&str; 2] = ["run_command", "run_background"];
+pub const EXEC_TOOLS: [&str; 2] = ["run_command", "background_run"];
 
 /// 回给模型的 `checks` 提示里最多列几条已跑过的命令。
 ///
@@ -79,7 +79,7 @@ pub fn record(
         return;
     }
     let ok = result.get("ok") == Some(&serde_json::Value::Bool(true));
-    // `run_command` / `run_background` 的命令字段都叫 `command`（`parse_command_args` 的契约）。
+    // `run_command` / `background_run` 的命令字段都叫 `command`（`parse_command_args` 的契约）。
     let detail = command.unwrap_or_default();
     if let Err(e) = db.record_exec(run_id, session_id, tool, detail, ok) {
         tracing::debug!(run = %run_id, tool = %tool, "记录执行事实失败（门禁可能多拦一次）: {e:#}");
@@ -158,7 +158,7 @@ pub fn gate(db: &Db, session_id: &str, run_id: &str, requested_status: &str) -> 
         }
         return Err(format!(
             "本次任务改动了 {} 个文件，却**一次执行类工具调用都没有过**\
-             （`run_command` / `run_background`），而你声称 `status=blocked`。\n\
+             （`run_command` / `background_run`），而你声称 `status=blocked`。\n\
              零次尝试不是阻塞，是没做：真的被环境挡住时，你至少会试过一条命令并看到它失败。\n\
              两种正确做法：\n\
              1. 现在执行一条能坐实阻塞的命令，再交付；\n\
@@ -176,7 +176,7 @@ pub fn gate(db: &Db, session_id: &str, run_id: &str, requested_status: &str) -> 
         // 一次都没跑：原文案 + 一条**如实**的提醒（`blocked` 也要求尝试痕迹）。
         Some(0) => format!(
             "本次任务改动了 {} 个文件（{list}），但**没有任何一次执行类工具调用**\
-             （`run_command` / `run_background`）。改动没有被实际跑过——结论卡上写「已验证」\
+             （`run_command` / `background_run`）。改动没有被实际跑过——结论卡上写「已验证」\
              却拿不出一次真实执行，正是这条门禁要挡的形态。\n\
              两种正确做法：\n\
              1. 现在执行能证明结果的命令（测试 / 构建 / 类型检查 / 脚本），成功后再调用 finish_task；\n\

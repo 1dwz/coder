@@ -334,7 +334,7 @@ fn decode_尾部截断在多字节字符中间不误判() {
 }
 
 /// clamp_timeout 的三条分支：None 取默认、下界抬到 1、上界压到 max。
-/// 该函数决定 run_command / run_background / wait_task 的超时语义，此前无任何单测。
+/// 该函数决定 run_command / background_run / background_wait 的超时语义，此前无任何单测。
 #[test]
 fn clamp_timeout_三分支() {
     assert_eq!(clamp_timeout(None, 60, 300), 60, "None 应取默认值");
@@ -405,7 +405,7 @@ async fn pump_into_超上限停止采集并置标记() {
 /// 旧实现用 `decode_to_string(chunk, &mut s, false)` 逐块解码：该 API 把不完整尾字节
 /// 留在**解码器内部**而非写进新 `String`，下一轮又是新缓冲，配对永不成字，`finish` 也
 /// 吐不出来——实测任何输入（含生产用的 8192 字节块）都产出空串且 `had_errors=false`。
-/// 表现为「shell 非 PowerShell 时，run_background 采集到的输出恒为空且无任何提示」。
+/// 表现为「shell 非 PowerShell 时，background_run 采集到的输出恒为空且无任何提示」。
 /// 本测试逐一覆盖 1/2/3/5/7/8192 字节块长，确保跨任意块边界都逐字符还原。
 #[test]
 fn pipe_decoder_gbk分支不丢输出() {

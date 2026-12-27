@@ -398,7 +398,7 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
   run」的硬不变量（`idx_runs_one_active`）使子代理必须另起会话，而上下文回注与事件流复制
   随之变成两套第二实现。2026-11-29 曾改为「不自研、只派外部 `codex exec`」（`subagent` 模块 +
   `run_subagent` 工具）；**2026-12 该工具也一并移除**（判据见 `DESIGN-codex-parity.md` §3）：
-  到外部执行器请直接用 `run_command` / `run_background` 跑 `codex exec`，那一条可回查、可终止。
+  到外部执行器请直接用 `run_command` / `background_run` 跑 `codex exec`，那一条可回查、可终止。
   因此「外部子代理不恢复」这条覆盖的是**派外部 CLI 的那条路**与多角色编排。
   **但子代理本身已经回来了，而且换了一条路**：「同一会话至多一个活跃 run」的不变量没破，
   子任务直接派进**另一个会话里的普通 run**（`request_teammate` / `assign_task` / `wait_teammate`，

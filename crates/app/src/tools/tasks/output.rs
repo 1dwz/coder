@@ -47,7 +47,7 @@ impl OutBuf {
     /// 真实总量必须由**持有完整缓冲区的那一侧**给出，所以在这里一并返回。
     ///
     /// **ANSI 在这里剥**：本方法是后台任务输出的唯一读取出口（`fmt_task` /
-    /// `get_task_output` / `list_snapshots` / `finish` 取尾后回注会话四条路径全经它）。
+    /// `background_output` / `list_snapshots` / `finish` 取尾后回注会话四条路径全经它）。
     /// 剥在读取侧而不在 `append`：`total_bytes` 记的是进程真实产出，写入侧改写会让读数失真。
     /// 理由与判据见 `text::strip_ansi_str`。
     pub fn lines_view(&self, mode: &str, max: usize) -> (String, bool, bool, usize) {

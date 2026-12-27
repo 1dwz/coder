@@ -88,7 +88,7 @@ fn 失败的执行不构成验证() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 真实的成功执行 → 放行（`run_command` 与 `run_background` 都算）。
+/// 真实的成功执行 → 放行（`run_command` 与 `background_run` 都算）。
 #[test]
 fn 成功执行后放行() {
     let (db, dir) = fresh("exec-ok");
@@ -116,14 +116,14 @@ fn 成功执行后放行() {
         &db,
         &s2.id,
         &run2.id,
-        "run_background",
+        "background_run",
         command_of(&bg_args),
         &ok_result(),
     );
     assert_eq!(
         gate(&db, &s2.id, &run2.id, "done"),
         Ok(()),
-        "run_background 也是真的执行"
+        "background_run 也是真的执行"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -176,7 +176,7 @@ fn blocked必须有尝试痕迹才放行() {
 #[test]
 fn 只有执行类工具才算验证() {
     assert!(is_exec("run_command"));
-    assert!(is_exec("run_background"));
+    assert!(is_exec("background_run"));
     assert!(!is_exec("read_file"), "读文件证明读过，不证明跑过");
     assert!(!is_exec("write_file"), "写文件证明写过，不证明跑过");
     assert!(!is_exec("mcp__ci__run"));
@@ -199,7 +199,7 @@ fn 命令明细被提取且缺字段时不丢记录() {
     );
     assert_eq!(details(&db)[0], "cargo clippy --workspace");
     // 缺 `command` 时落空串而不是丢整条：这条记录的回答是「跑过」，不是「跑的什么」。
-    record(&db, &s.id, &run.id, "run_background", None, &ok_result());
+    record(&db, &s.id, &run.id, "background_run", None, &ok_result());
     assert_eq!(
         db.exec_count_for_delivery(&s.id, &run.id).unwrap(),
         2,

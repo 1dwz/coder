@@ -6,7 +6,7 @@
 
 use tower::ServiceExt as _;
 
-/// 起一个长跑后台任务（走**真实工具入口** `run_background`）。
+/// 起一个长跑后台任务（走**真实工具入口** `background_run`）。
 ///
 /// 为什么不经内部 `create`：那会绕过 `ToolContext.session_id` → `Task.session_id`
 /// 这段接线，而「任务带不带归属」正是本特性赖以工作的前提——
@@ -19,7 +19,7 @@ async fn spawn_bg(state: &crate::platform::state::SharedState, session: &str) ->
     let r = state
         .tools
         .execute(
-            "run_background",
+            "background_run",
             serde_json::json!({ "command": "ping -n 60 127.0.0.1", "timeout_secs": 600 }),
             &ctx,
         )

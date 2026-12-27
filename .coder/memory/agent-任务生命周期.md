@@ -74,8 +74,8 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 
 `RunManager::request_cancel` 只把 `watch` 标志置 true，**不** abort future。取消检查点必须齐备：
 ① 普通工具执行 `select! { biased; cancelled_changed() => …, r = 工具体 => r }`（取消即 drop future，
-`run_command` 有 `kill_on_drop` + Job/KillTreeOnDrop 守卫回收进程树）；② **`wait_task` 例外**：
-外层不抢取消，由 `wait_task` 自己监听 `ctx.cancelled()` 并 **先撤销 WaiterGuard 再 settle**
+`run_command` 有 `kill_on_drop` + Job/KillTreeOnDrop 守卫回收进程树）；② **`background_wait` 例外**：
+外层不抢取消，由 `background_wait` 自己监听 `ctx.cancelled()` 并 **先撤销 WaiterGuard 再 settle**
 （`finish` 才看得到 waiters=0 去注入；否则终态从工具结果与会话注入两个出口一起丢）。
 取消信号经 `RunSink::cancel_receiver()` → `ToolContext::with_cancel(rx)`；外部 MCP / 插件拿不到，
 只能靠 ① 被 drop。**语义边界**：取消的是本次 run 的等待，不是用户的后台任务。
@@ -193,7 +193,7 @@ entry 泄漏、`idx_runs_one_active` **永久**拦住该会话：单点 panic �
 - **两个出口只能交付一次**：同步等待返回与异步完成通知，同一任务只能交付一次。
 - **默认等待 120s，不是「任务整个剩余超时」**：超时返回**进展读数**（输出增长字节数）。
   轮询指数退避（初始 5s，翻倍封顶 60s）。
-- **真卡住不在 `wait_task`，而在 LLM 连接建立阶段**。顺序：模型是否在建立连接、取消信号是否送达、
+- **真卡住不在 `background_wait`，而在 LLM 连接建立阶段**。顺序：模型是否在建立连接、取消信号是否送达、
   工具 future 是否被 `select!` 包着。
 - **计时基准必须用 `started_at`，不得用 `created_at`**（后者是入队时刻）。
 - 三个陷阱：`done` 通道存在但等待者没订阅；`read_mode` 拼错静默按 `tail` 给出另一端输出；

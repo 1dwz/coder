@@ -80,8 +80,8 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
     "search_code",
-    "wait_task",
-    "get_task_output",
+    "background_wait",
+    "background_output",
     "ask_user_question",
     // AHK 静态诊断：只读文件、只起一个只读的语言服务子进程，不改任何东西。
     // 归到只读那一侧意味着「工作区目录不存在时仍然下发」——那时它会对着一个不存在的

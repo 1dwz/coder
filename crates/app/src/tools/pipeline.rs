@@ -28,8 +28,8 @@ pub const MUTATING_TOOLS: &[&str] = &[
     "write_file",
     "edit_file",
     "run_command",
-    "run_background",
-    "kill_task",
+    "background_run",
+    "background_kill",
     "mcp_reconnect",
 ];
 

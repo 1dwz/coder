@@ -232,15 +232,15 @@ async fn panic_收尾必须推进队列并清掉轮次计数() {
 // （`位置可被捕获并取出且取用即清空`）：那里是唯一实现所在，守它的人应该在同一处。
 // 本文件只保留**端到端**的那条——panic 发生后 `runs.error` 落库且活跃位释放。
 
-/// 回归护栏（「停止按钮无效 / 无法终止」）：run 卡在长时工具（`wait_task`）里时，
+/// 回归护栏（「停止按钮无效 / 无法终止」）：run 卡在长时工具（`background_wait`）里时，
 /// `POST /api/runs/:id/cancel` 的协作式取消必须能**及时**让 run 走到终态 `cancelled`。
 ///
-/// 覆盖链路：`RunSink` 的取消接收端经 `ToolContext` 下传到工具层 → `wait_task` 的
+/// 覆盖链路：`RunSink` 的取消接收端经 `ToolContext` 下传到工具层 → `background_wait` 的
 /// `select!` 被唤醒 → 工具返回 → 循环回到边界 → `finalize_run` 落 `cancelled`。
 /// 旧实现里工具层完全无取消概念，取消信号发出后无人在等：run 会一直停在 `running`，
 /// 直到后台任务自然结束（默认上限 1 小时、硬顶 24 小时）。
 #[tokio::test]
-async fn wait_task中取消run能及时终态化() {
+async fn background_wait中取消run能及时终态化() {
     let (state, dir) = crate::test_support::state("agent-cancel");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
@@ -248,12 +248,12 @@ async fn wait_task中取消run能及时终态化() {
     let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
     db.update_run_status(&run.id, "running").unwrap();
 
-    // 起一个后台任务并让工具层在 wait_task 中等待它（模拟截图里的「等待后台任务完成」）
+    // 起一个后台任务并让工具层在 background_wait 中等待它（模拟截图里的「等待后台任务完成」）
     let ctx = crate::tools::ToolContext::new(dir.to_string_lossy().to_string(), false);
     let started = state
         .tools
         .execute(
-            "run_background",
+            "background_run",
             serde_json::json!({
                 "command": "Start-Sleep -Seconds 60; Write-Output 'never'",
                 "timeout_secs": 120
@@ -275,7 +275,7 @@ async fn wait_task中取消run能及时终态化() {
         .expect("应取得后台任务 ID")
         .to_string();
 
-    // 在独立任务里模拟「agent 循环正阻塞在 wait_task 中」
+    // 在独立任务里模拟「agent 循环正阻塞在 background_wait 中」
     let sink2 = sink.clone();
     let st2 = state.clone();
     let cwd2 = dir.to_string_lossy().to_string();
@@ -283,7 +283,7 @@ async fn wait_task中取消run能及时终态化() {
         let tctx = crate::tools::ToolContext::new(cwd2, false).with_cancel(sink2.cancel_receiver());
         st2.tools
             .execute(
-                "wait_task",
+                "background_wait",
                 serde_json::json!({ "task_id": bg_id, "timeout_secs": 30 }),
                 &tctx,
             )
@@ -629,10 +629,10 @@ fn mcp图片按vision能力裁剪() {
 
 #[test]
 fn 自愈_孤儿_尾部缺失_补插占位() {
-    // 场景复现 id=912：assistant 声明 wait_task 但会话在此中断（无 tool 结果）
+    // 场景复现 id=912：assistant 声明 background_wait 但会话在此中断（无 tool 结果）
     let mut msgs = vec![
         user_msg("用户提问"),
-        asst(None, vec![("call_wait", "wait_task")]),
+        asst(None, vec![("call_wait", "background_wait")]),
     ];
     let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
     heal_orphan_tool_calls(&mut msgs, &mut ids);
@@ -651,7 +651,7 @@ fn 自愈_孤儿_中间缺失_保留已有结果() {
         user_msg("改 bug"),
         asst(
             None,
-            vec![("call_edit", "edit_file"), ("call_wait", "wait_task")],
+            vec![("call_edit", "edit_file"), ("call_wait", "background_wait")],
         ),
         tool_resp("call_edit"),
         user_msg("继续完成"),
@@ -1155,8 +1155,8 @@ fn fs工具名归一化_覆盖常见幻觉变体() {
     // `_tool` 后缀剥离
     assert_eq!(normalize_fs_tool_name("edit_file_tool"), "edit_file");
     assert_eq!(
-        normalize_fs_tool_name("get-task-output-tool"),
-        "get_task_output"
+        normalize_fs_tool_name("background-output-tool"),
+        "background_output"
     );
     // 驼峰
     assert_eq!(normalize_fs_tool_name("readFile"), "read_file");

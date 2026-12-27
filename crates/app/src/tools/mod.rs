@@ -57,7 +57,7 @@ pub struct ToolContext {
     pub vision: bool,
     /// 当前 run 的取消信号（`None` = 无 run 上下文，如单元测试 / 直接调用）。
     ///
-    /// 为什么放进 ToolContext：长时工具（`wait_task` 最长可等 24 小时）必须能在用户点
+    /// 为什么放进 ToolContext：长时工具（`background_wait` 最长可等 24 小时）必须能在用户点
     /// 「停止」时**立刻**返回，否则 agent 循环会一直卡在工具 `.await` 上——循环边界的
     /// 取消检查（`agent.rs` 每条工具调用之前）根本没有机会被求值。信号经带外通道传入，
     /// 与工具参数 args 完全无关，外部 MCP / 插件工具拿不到它（也不该拿到）。
@@ -80,7 +80,7 @@ pub struct ToolContext {
     pub ask_timeout_secs: u64,
     /// 当前 run 所属的会话 id（`None` = 无 run 上下文，如单元测试 / 直接调用）。
     ///
-    /// 为什么放进 ToolContext：后台任务（`run_background`）需要**记住自己属于哪个会话**，
+    /// 为什么放进 ToolContext：后台任务（`background_run`）需要**记住自己属于哪个会话**，
     /// 否则它结束时无人知道该把结果送回哪、删会话时也无从判断哪些进程是它的。
     /// 与 `cwd` / `vision` 同属「带外执行上下文」——它们都不是「模型应该提供的调用参数」，
     /// 放在 args 里会被外部 MCP / 插件工具原样收到（server 的 `zod.strict()` 会拒未知键）。
@@ -368,10 +368,10 @@ impl BuiltinTools {
             "search_code" => search::run(ctx, args).await,
             ahk_lsp::TOOL_NAME => ahk_lsp::run(ctx, args).await,
             "run_command" => exec::run_command(cwd, args, &self.sh).await,
-            "run_background" => tasks::run_background(&self.tm, &self.sh, cwd, args, ctx).await,
-            "wait_task" => tasks::wait_task(&self.tm, args, ctx).await,
-            "get_task_output" => tasks::get_task_output(&self.tm, args).await,
-            "kill_task" => tasks::kill_task(&self.tm, args).await,
+            "background_run" => tasks::background_run(&self.tm, &self.sh, cwd, args, ctx).await,
+            "background_wait" => tasks::background_wait(&self.tm, args, ctx).await,
+            "background_output" => tasks::background_output(&self.tm, args).await,
+            "background_kill" => tasks::background_kill(&self.tm, args).await,
             // 交互式工具：会一直等到用户作答（或超时/取消）。
             // 时限取自 `ctx.ask_timeout_secs`——由唯一构造点按设置 `ask_timeout_secs` 写入
             // （见 `ask::setting_ask_timeout`）。这里读 ctx 而不是直接读常量：
@@ -548,7 +548,7 @@ fn shell_defs() -> Vec<crate::contracts::ToolDef> {
              • ANSI 颜色转义会被剥掉，命令带的控制序列不进入结果\n\
              stdin 支持：命令需要输入时用 input 参数，如 {\"command\":\"grep ERROR\",\"input\":\"a\\nERROR b\\nc\"}\n\
              需要反复试错、多步编排或超过一行的命令：先用 write_file 落一个临时脚本（路径要确定性给出），再在同一轮调用本工具执行——写脚本与跑脚本必须放在同一轮发出，不得拆成两轮往返。\n\
-             超过 5 分钟的长任务请改用 run_background（用法见该工具说明）。\n\
+             超过 5 分钟的长任务请改用 background_run（用法见该工具说明）。\n\
              **顺手给 description**：一句话说明这条命令在做什么（15~40 字），它会成为命令卡折叠态的标题，             用户回看时不用读完整条命令。只在命令较长或意图不明显时写；`ls` 这种一目了然的可省略。
              PowerShell 语法：命令由 pwsh -Command 直接执行（argv 直传，无中间 shell），禁止嵌套 powershell/pwsh -NoProfile -Command \\\"...\\\" 包装——外层会把双引号内的 $ 变量先插值成空；含 $ 的字符串用单引号（如 '$f'、'$env:VAR'），字符串内需引号时用反引号转义（`\\\"），不要用反斜杠。",
             serde_json::json!({
@@ -564,16 +564,16 @@ fn shell_defs() -> Vec<crate::contracts::ToolDef> {
             }),
         ),
         tool(
-            "run_background",
+            "background_run",
             "在后台异步执行命令，立即返回 task_id。\n\
-             **启动后就继续推进其它能做的工作，不要立刻 wait_task 空等**——\
-             没人在等它时，任务结束（成功、失败或超时）会自动把结果作为一条消息送进会话。\n\
-             只有后续步骤确实依赖它的输出时，才 wait_task(task_id) 等它\
-             （默认等 120s，没完就把控制权交回；那时由工具返回结果，不会另行通知）。\n\
-             平时用 get_task_output 看最新进度，kill_task 提前终止（整个进程树）。\n\
+             **启动后就继续推进其它能做的工作，不要立刻 background_wait 空等**——\
+             没人在等它时，任务结束（成功、失败或超时）会自动把结果作为一条消息送进会话（会话空闲时自动开新轮）。\n\
+             只有后续步骤确实依赖它的输出时，才 background_wait(task_id) 等它\
+             **长任务一次等到终态**：构建 / 测试 / 下载等已知会跑很久的任务，background_wait 直接传 timeout_secs=0（等到任务结束，上限为该任务剩余执行时限）或显式预计秒数（如 600–900）——不要用默认 120 秒对同一 task_id 反复轮询（每次重等都是一轮完整 LLM 请求）。\n\
+             平时用 background_output 看最新进度，background_kill 提前终止（整个进程树）。\n\
              默认超时 1 小时，最大 24 小时，超时自动终止整个进程树。\n\
              **任务只存在进程内存里**：服务重启/看门狗重启后 task_id 全部失效，\
-             旧 id 会报「任务不存在」。此时不要重试旧 id——重新 run_background 起一个新任务。",
+             旧 id 会报「任务不存在」。此时不要重试旧 id——重新 background_run 起一个新任务。",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -587,39 +587,39 @@ fn shell_defs() -> Vec<crate::contracts::ToolDef> {
             }),
         ),
         tool(
-            "wait_task",
+            "background_wait",
             "等后台任务完成（**有界等待**，不是一直等到底）。\n\
              **只在后续步骤确实依赖它的输出时才调用**——不依赖就别空等，先去做别的：\n\
-             没人在等时，任务结束会自动把结果送进会话。\n\
+             没人在等时，任务结束会自动把结果送进会话（会话空闲时自动开新轮）。\n\
              默认只等 120 秒：任务在窗口内结束 → 返回终态、退出码、耗时与输出预览；\n\
              没结束 → 返回当前进展与**输出增长读数**，并把控制权交回给你（**那是进展读数，不是失败**）——\n\
-             超时后同样先去推进别的工作，稍后再等、或用 get_task_output 看进度。\n\
-             要等更久就**显式**传 timeout_secs（最大 86400）——但优先分段等，\n\
-             每段之间你才能读输出、改做法、或决定杀掉它；一次等一小时什么都改不了。\n\
+             **长任务（构建 / 测试 / 下载）一次等到终态**：传 timeout_secs=0（等到任务结束，上限为该任务剩余执行时限，最长 86400）或显式预计秒数（如 600–900）——不要用默认 120 秒对同一个 task_id 反复轮询：每重等一次 = 多一轮完整 LLM 请求；超时后不要立刻重调 background_wait，先看增长读数或 background_output，去做别的，或结束本轮等自动回注。\n\
+             要等更久就**显式**传 timeout_secs（最大 86400）；\n\
+             传 timeout_secs=0 表示等到任务终态（上限为该任务剩余执行时限）。\n\
              超时回执里的「增长 N 字节」与「**没有增长**」是判断「在干活」与「挂死」的唯一依据：\n\
-             在涨说明在干活，长时间没有增长才考虑 kill_task。\n\
+             在涨说明在干活，长时间没有增长才考虑 background_kill。\n\
              轮询采用指数退避：初始 poll_interval_secs（默认 5s，最小 1s），每轮采样后翻倍至 60s 封顶。\n\
              **等到了就不会再另外通知**：终态由本次工具调用返回，不会再把你叫回来一遍——\n\
-             任务已完成就接着干，不要重发 wait_task 求同一份结果。\n\
+             任务已完成就接着干，不要重发 background_wait 求同一份结果。\n\
              **任务只存在进程内存里**：重启后旧 task_id 会报「任务不存在」，\n\
-             报错里会列出当前内存中还活着的任务；都不合适就重新 run_background。",
+             报错里会列出当前内存中还活着的任务；都不合适就重新 background_run。",
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "task_id": {"type": "string", "description": "run_background 返回的任务 ID"},
-                    "timeout_secs": {"type": "integer", "description": "本次等待上限秒数，默认 120；需等更久必须显式传（最大 86400）"},
+                    "task_id": {"type": "string", "description": "background_run 返回的任务 ID"},
+                    "timeout_secs": {"type": "integer", "description": "本次等待上限秒数：默认 120；传 0 = 等到任务结束（上限为该任务剩余执行时限，最长 86400）；其余值按 1..86400 夹取"},
                     "poll_interval_secs": {"type": "integer", "description": "初始轮询间隔秒数，默认 5，最小 1（之后每轮 ×2，封顶 60）"}
                 },
                 "required": ["task_id"]
             }),
         ),
         tool(
-            "get_task_output",
+            "background_output",
             "读取后台任务的 stdout/stderr。\n\
              read_mode=head 看开头，tail（默认）看最新进度；max_lines 控制行数（默认 200）。\n\
              两侧各自按「行数 + 字节」两条预算裁切（单侧 64KB）：代码先到时就**不会**建议调大 max_lines——\
              那没用，该按行读文件或让任务分段输出。回执里会说清是谁先到的。\n\
-             **任务只存在进程内存里**：重启后旧 task_id 报「任务不存在」，要重新 run_background。",
+             **任务只存在进程内存里**：重启后旧 task_id 报「任务不存在」，要重新 background_run。",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -631,7 +631,7 @@ fn shell_defs() -> Vec<crate::contracts::ToolDef> {
             }),
         ),
         tool(
-            "kill_task",
+            "background_kill",
             "终止运行中的后台任务（终止整个进程树，含所有子进程），任务状态置为 killed。",
             serde_json::json!({
                 "type": "object",

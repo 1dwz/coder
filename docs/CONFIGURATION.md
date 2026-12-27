@@ -1227,7 +1227,7 @@ Toast 静默消失（`Show()` 仍返回成功）、壳的默认安装路径要�
 
 ### 后台任务结果回注：当前前端用通用折叠卡（旧树为三档专用卡片）
 
-`run_background` 的任务进终态后，宿主把结果写进**它所属的会话**（与用户插入走同一个轮边界
+`background_run` 的任务进终态后，宿主把结果写进**它所属的会话**（与用户插入走同一个轮边界
 注入点）。它**不是用户说的话**。**当前前端（2026-12 重写后）** 把 `kind='background_task'` 渲染为
 通用折叠 `NoticeRow`（标签「后台回注」，`frontend/src/features/chat/rows.ts`），下文旧树专用卡片
 的头部读数/截断标记等呈现已随重写删除；后端回注内容与下面的折叠理由不变。旧树形态：
@@ -1772,7 +1772,7 @@ stdin 是 JSON，公共字段与 claude 一致：`session_id`、`cwd`、`hook_ev
 
 ### 3.4 工具名与参数：按 claude 写就行
 
-`matcher` 与本仓工具名互认：`Bash`（= `run_command` / `run_background`）、`Write` / `apply_patch`
+`matcher` 与本仓工具名互认：`Bash`（= `run_command` / `background_run`）、`Write` / `apply_patch`
 （= `write_file`）、`Edit` / `apply_patch`（= `edit_file`）、`Read`（= `read_file`）、`Grep`
 （= `search_code`）、`TodoWrite` / `update_plan`（= `todo_write`）、`AskUserQuestion`、`Skill`、
 `Task` / `Agent`（= `request_teammate`）。MCP 工具两边同名（`mcp__server__tool`）。
@@ -2051,9 +2051,9 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `edit_file` | 定点编辑（增强编辑引擎）：按上下文替换/插入，失败时报出相似片段位置。**歧义一律拒改**：`old_string` 命中多处而未给 `replace_all` / `occurrence` 时返回失败并报出「出现 N 次」；`replace_all=true` 替换**全部**命中（不是只改第一处）；`occurrence` 从 1 起，**`0` 与负数报错**（不静默读成「要求唯一」）。**缺 `newText`/`new_string` 报错**（要删除请显式传空串）；`files[]` 同一路径写两次拒绝（含 `./` 变体）；UTF-16/32 文件按解码文本识别行尾并原样保留；写入符号链接时写最终目标不替换链接 |
 | `search_code` | 按内容搜索工作目录（**字面子串**，非正则）：`文件:行号: 内容`；`patterns` 可给多个子串取**或**（取代 `a|b` 正则写法；`case_sensitive=true` 时按原串去重，不合并 `Error`/`error`），`context` 可附带命中行前后各 N 行（0-20；**负数报错**，不静默当 0——那会把「要上下文」反转成「不要」）；自动跳过 .git / target / node_modules 等噪声目录与二进制文件；结果默认 100 条、最多扫描 4000 个文件 |
 | `ahk_diagnostics` | **AutoHotkey v2 静态诊断**（内置语言服务，不需要真的执行脚本）：返回 `行:列 严重级 消息`——语法错误、未赋值变量、参数个数不符、缺失的 `#Include`。`path` **必填**（`.ahk` / `.ah2` / `.ahk2` 文件或目录；目录扫两层、缺省诊断 20 个、最多 50 个）；`min_severity` 缺省 2（只报错误与警告，hint 默认隐藏并报出隐藏条数）。**写完 `.ahk` 之后宿主已经自动跑过一次**并把结果接在写入结果后面，故通常无需手动调用。需要 Node ≥ 18（`CODER_NODE` 见 §8）；「超时未判定」与「无诊断」是两种结论，不会混作一谈。设计取舍见 `DESIGN-ahk-lsp.md` |
-| `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止（Windows Job Object / Unix 进程组；取消/超时/drop 都回收整棵树，超时清理失败会在回执里注明）、stdin 支持、输出头尾截断 + 全量落盘、**剥除 ANSI 颜色转义**（命令输出里的控制序列不会进结果、不会落库）、可选 **`description`**（一句话说明，显示在命令卡折叠态替代命令原文；完整命令点开仍逐字可见）。`run_background` 同样支持 `description` |
-| `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id。**启动后不要求模型空等**：没人在等时任务进入终态会自动把结果回注所属会话（`kind='background_task'`）；只有后续步骤确实依赖它的输出时才 `wait_task`，等待超时返回的是进展读数而不是失败 |
-| `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止。`wait_task` 自己处理取消并先注销 waiter 再 settle（终态交付不因竞态丢失）；`get_task_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
+| `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止（Windows Job Object / Unix 进程组；取消/超时/drop 都回收整棵树，超时清理失败会在回执里注明）、stdin 支持、输出头尾截断 + 全量落盘、**剥除 ANSI 颜色转义**（命令输出里的控制序列不会进结果、不会落库）、可选 **`description`**（一句话说明，显示在命令卡折叠态替代命令原文；完整命令点开仍逐字可见）。`background_run` 同样支持 `description` |
+| `background_run` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id。**启动后不要求模型空等**：没人在等时任务进入终态会自动把结果回注所属会话（`kind='background_task'`，会话空闲自动开新轮）；只有后续步骤确实依赖它的输出时才 `background_wait`。**长任务（构建/测试/下载）一次等到终态**：`background_wait` 传 `timeout_secs=0`（等到任务结束，上限为任务剩余执行时限）或显式预计秒数 600–900，不要用默认 120s 对同一 `task_id` 反复轮询（每轮重等 = 一轮完整 LLM 请求）；等待超时返回的是进展读数而不是失败 |
+| `background_wait` / `background_output` / `background_kill` | 后台任务等待 / 读输出 / 终止。`background_wait` 默认等 120s、上限 86400s，**`timeout_secs=0` = 等到任务终态**（上限为任务剩余执行时限）；自己处理取消并先注销 waiter 再 settle（终态交付不因竞态丢失）；`background_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
 | `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
 | `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status}]` 整份替换上一份；`status` 取 `pending` / `in_progress` / `completed` / `cancelled`，同刻只允许一个 `in_progress`）。多步任务先建清单再动手，每完成一项就更新；一步就能办完的事不建 |
 | `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。参数只有 `{status, blocks[]}` 两项（见 §6.4.1），渲染成一张**结论卡**显示在对话末尾（见 §6.4）；本轮正文原样留在对话流里，不折叠 |
@@ -2452,7 +2452,7 @@ MCP 请求按当前会话 `cwd` 解析项目级配置，支持「重新加载全
 当前无独立 `schemaVersion` 前端门禁（已随旧树删除）；三条约束由 `platform::db::测试` 与人工审守住：
 改了 DDL 必须升版本；升了版本必须有对应步骤；迁移层必须被 `Db::open` 真正调用。
 
-**当前版本 v2（2026-12-09）**：v1 = 重设前最后一版的形状（13 张表；`runs.status` 已有
+**当前版本 v3（2026-12-28）**：v1 = 重设前最后一版的形状（13 张表；`runs.status` 已有
 六态 CHECK，其余五个封闭集合没有），v2 给那五个封闭集合补 CHECK——都是「拼错一个值就
 静默失效」的列：
 
@@ -2463,6 +2463,8 @@ MCP 请求按当前会话 `cwd` 解析项目级配置，支持「重新加载全
 | `scheduled_tasks.enabled` | 写成字符串 ⇒ 读侧按 `!= 0` 判，语义反转 |
 | `run_inputs.consumed` | 同上 ⇒ 待补注入的输入被读成「已消费」，静默消失 |
 | `run_execs.ok` | 同上 ⇒ 交付门禁的两条判据都不认这一行 |
+
+**v3（2026-12-28，纯数据迁移、结构不变）**：四个后台工具改名（`background_run` / `background_wait` / `background_output` / `background_kill`），v2→v3 在启动前把历史库里的旧名一次性抹平——`messages.tool_name`、`messages.tool_calls` 的 `function.name`、`run_events.payload` 的结构化 `tool`/`view` 字段、`run_execs.tool`；畸形 JSON 原样保留不阻断迁移，`result`/`args` 等自由文本不改写。迁移后执行一次整库 `VACUUM` 与 `PRAGMA optimize` 做库优化（失败只 warn，不阻断启动）。不做运行时旧名兼容。
 
 同时明确三条**不改**的结构决定（详见 `crates/app/src/platform/db/schema.rs` 模块文档）：不开
 `PRAGMA foreign_keys`（删会话后执行器仍在写，开了会**报错并终止任务**，孤儿行改由周期维护收）、

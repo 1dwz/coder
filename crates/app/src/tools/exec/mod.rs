@@ -173,7 +173,7 @@ pub fn clamp_timeout(v: Option<u64>, default: u64, max: u64) -> u64 {
     v.unwrap_or(default).clamp(1, max)
 }
 
-/// `run_command` / `run_background` 共用的命令参数。
+/// `run_command` / `background_run` 共用的命令参数。
 ///
 /// 两个入口的参数抽取规则必须**逐字一致**（`command` 必填且非空、`input` 空串视为未传、
 /// `env` 只接受字符串值），否则同一条命令在同步与后台两条路径上的行为会分叉。

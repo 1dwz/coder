@@ -523,10 +523,10 @@ export function planTool(input: ToolResultInput, precomputed?: ToolEnvelope): To
   const env = precomputed ?? parseEnvelope(input.result)
   switch (view) {
     case 'run_command':
-    case 'run_background':
-    case 'wait_task':
-    case 'get_task_output':
-    case 'kill_task':
+    case 'background_run':
+    case 'background_wait':
+    case 'background_output':
+    case 'background_kill':
       return termPlan(input, env)
     case 'search_code':
       return searchPlan(input, env)

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn 内置分类与预期一致() {
     assert_eq!(card_of("run_command"), Card::Terminal);
-    assert_eq!(card_of("kill_task"), Card::Terminal);
+    assert_eq!(card_of("background_kill"), Card::Terminal);
     assert_eq!(card_of("write_file"), Card::Diff);
     assert_eq!(card_of("edit_file"), Card::Diff);
     assert_eq!(card_of("search_code"), Card::Search);

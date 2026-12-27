@@ -18,7 +18,7 @@ async fn 等待超时返回进展读数而不是失败() {
     let took = started.elapsed();
     assert_eq!(
         out["ok"], true,
-        "超时不是失败（与 wait_task 同一语义）: {out}"
+        "超时不是失败（与 background_wait 同一语义）: {out}"
     );
     assert_eq!(out["running"], true, "必须报「还在跑」: {out}");
     assert!(

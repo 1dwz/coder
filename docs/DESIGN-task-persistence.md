@@ -136,7 +136,7 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 `kill_on_drop(true)`，子进程随之被杀，无泄漏。上下文压缩摘要与 LLM 建立阶段同样可被打断。
 
 > 设计时写的是「正在执行的工具让它跑完，下一轮边界停止」。**实施后推翻**：那会让
-> `wait_task`（上限 24h）/ `run_command`（上限 5min）把停止按钮顶到几分钟以后，即用户报的
+> `background_wait`（上限 24h）/ `run_command`（上限 5min）把停止按钮顶到几分钟以后，即用户报的
 > 「点了停止没反应」。现行行为以本节为准；杀整个进程树的强取消仍不做。
 
 ## 5. `engine/agent/` 改造（事件通道解耦）

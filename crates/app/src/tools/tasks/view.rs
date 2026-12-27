@@ -20,7 +20,7 @@ pub(super) struct SideFit {
     pub note: String,
 }
 
-/// `get_task_output` 单侧的**字节**上限。
+/// `background_output` 单侧的**字节**上限。
 ///
 /// 必须远小于 agent 级 `MAX_TOOL_RESULT_BYTES`（512 KiB）：两侧加起来 2×64KB 加上标题
 /// 与提示仍在同一量级内，不会触发那句「让该工具把结果写入文件」的通用兜底文案
@@ -69,7 +69,7 @@ pub(super) fn fit_side(buf: &OutBuf, mode: &str, requested_lines: usize) -> Side
     }
 }
 
-/// `wait_task` 回执的正文：状态行 + 尾部若干行输出。
+/// `background_wait` 回执的正文：状态行 + 尾部若干行输出。
 pub(super) fn fmt_task(t: &Task, preview_lines: usize) -> String {
     let inner = lock_ok(&t.inner);
     let dur = inner
@@ -89,7 +89,7 @@ pub(super) fn fmt_task(t: &Task, preview_lines: usize) -> String {
     );
     // 截断标志**不能丢**：这里固定只取尾 `preview_lines` 行，一个跑了几百行的构建/测试
     // 任务，模型看到的是最后 20 行。不说明的话，它会据此判断「任务成功、没有报错」，
-    // 而真正的问题（例如顶部的 `error:`）根本不在视野里。`get_task_output` 会给
+    // 而真正的问题（例如顶部的 `error:`）根本不在视野里。`background_output` 会给
     // 「已截断」提示、`finish()` 的注入也带 `output_truncated`——三处口径必须一致。
     let (out, out_trunc, _, _) = inner.stdout.lines_view("tail", preview_lines);
     if !out.trim().is_empty() {
@@ -101,7 +101,7 @@ pub(super) fn fmt_task(t: &Task, preview_lines: usize) -> String {
     }
     if out_trunc || err_trunc {
         s += "\n\n[注意：以上只是**尾部若干行**，前面还有更多输出未显示（可能含报错）。\
-              要看完整内容用 get_task_output（可配 read_mode=head / max_lines）。]";
+              要看完整内容用 background_output（可配 read_mode=head / max_lines）。]";
     }
     s
 }

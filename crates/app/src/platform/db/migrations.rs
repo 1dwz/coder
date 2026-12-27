@@ -50,11 +50,18 @@ pub(crate) const LATEST: i64 = SCHEMA_VERSION;
 ///    UPDATE；需要回填就写成可重复执行的形态；
 /// 3. 改约束（CHECK / 主键 / 列类型）SQLite 只支持「建新表 → 搬交集列 → 删旧表 → 改名」，
 ///    用 [`rebuild_table`]，不要试图用 `ALTER TABLE` 绕。
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    to: 2,
-    name: "封闭集合补 CHECK",
-    apply: step_v1_to_v2,
-}];
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        to: 2,
+        name: "封闭集合补 CHECK",
+        apply: step_v1_to_v2,
+    },
+    Migration {
+        to: 3,
+        name: "后台工具改名（一次性数据迁移）",
+        apply: step_v2_to_v3,
+    },
+];
 
 /// 一条迁移步骤。
 pub(crate) struct Migration {
@@ -314,6 +321,206 @@ fn step_v1_to_v2(conn: &Connection) -> anyhow::Result<()> {
                 "updated_at",
             ],
         )?;
+    }
+    Ok(())
+}
+
+/// 旧后台工具名 → 新名（v2→v3 一次性迁移；**运行时不做任何兼容**）。
+///
+/// 只在这里出现旧名——迁移之后库里全部是新名，代码路径只认新名。
+const OLD_BACKGROUND_TOOL_NAMES: &[(&str, &str)] = &[
+    ("run_background", "background_run"),
+    ("wait_task", "background_wait"),
+    ("get_task_output", "background_output"),
+    ("kill_task", "background_kill"),
+];
+
+/// 把旧名（含模型写的分隔符/大小写变体、`_tool` 后缀）映射成新名；不是旧名返回 `None`。
+fn map_old_tool_name(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let collapsed: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | '.' | ' '))
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let stem = collapsed.strip_suffix("tool").unwrap_or(&collapsed);
+    for (old, new) in OLD_BACKGROUND_TOOL_NAMES {
+        let old_collapsed: String = old.chars().filter(|c| *c != '_').collect();
+        if stem == old_collapsed {
+            return Some(new);
+        }
+    }
+    None
+}
+
+/// 重写一条 assistant 消息的 `tool_calls` JSON 数组里的 `function.name`。
+/// 非法 JSON / 不是数组 → `None`（原样保留，不让一条旧脏行把迁移整步打回滚）。
+fn rewrite_tool_calls_json(raw: &str) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let arr = v.as_array_mut()?;
+    let mut changed = false;
+    for item in arr {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        if let Some(name) = obj
+            .get_mut("function")
+            .and_then(|f| f.as_object_mut())
+            .and_then(|f| f.get_mut("name"))
+            .and_then(|n| n.as_str().map(str::to_string))
+        {
+            if let Some(new) = map_old_tool_name(&name) {
+                obj["function"]["name"] = serde_json::Value::String(new.to_string());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        serde_json::to_string(&v).ok()
+    } else {
+        None
+    }
+}
+
+/// 重写一条 `run_events.payload` 里**结构化字段**中的旧工具名（`tool` / `view` / `tool_name`）。
+///
+/// 只改这些键的字符串值；`result` / `args` / `content` 等自由文本不动（那是历史内容本身）。
+/// 非法 JSON → `None`（原样保留）。
+fn rewrite_event_payload_json(raw: &str) -> Option<String> {
+    fn walk(v: &mut serde_json::Value) -> bool {
+        let mut changed = false;
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map.iter_mut() {
+                    match k.as_str() {
+                        "tool" | "view" | "tool_name" | "canonical" => {
+                            if let serde_json::Value::String(s) = val {
+                                if let Some(new) = map_old_tool_name(s) {
+                                    *s = new.to_string();
+                                    changed = true;
+                                }
+                            }
+                        }
+                        "args" | "result" | "content" | "text" | "command" | "output" | "error"
+                        | "message" => {}
+                        _ => changed |= walk(val),
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    changed |= walk(item);
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+    let mut v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if walk(&mut v) {
+        serde_json::to_string(&v).ok()
+    } else {
+        None
+    }
+}
+
+/// **v2 → v3**：四个后台工具改名的一次性数据迁移（`run_background` → `background_run` 等）。
+///
+/// 覆盖四处存储面（单用户一次性迁移，**不做运行时兼容**：新代码只认新名）：
+/// - `messages.tool_name`：工具结果行的工具名；
+/// - `messages.tool_calls`：assistant 行里 `function.name`（未来发给模型的历史会按新名）；
+/// - `run_events.payload`：活跃/保留事件的 `tool` / `view` 结构化字段；
+/// - `run_execs.tool`：执行记录的验证证据。
+///
+/// 只改写能解析、能映射的行；畸形 JSON 原样留下（迁移不因一条旧脏行回滚）。
+/// 表不存在时跳过：夹具可能有只有别的表的库（`reclaim_handles_pragma_set_but_never_converted_db`
+/// 就造了一个只有 `big` 表、版本标 v2 的库）。
+fn step_v2_to_v3(conn: &Connection) -> anyhow::Result<()> {
+    // ① messages.tool_name
+    if has_table(conn, "messages")? {
+        let mut name_updates: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT id, tool_name FROM messages WHERE tool_name IS NOT NULL")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, name) = row?;
+                if let Some(new) = map_old_tool_name(&name) {
+                    name_updates.push((id, new.to_string()));
+                }
+            }
+        }
+        for (id, new) in name_updates {
+            conn.execute(
+                "UPDATE messages SET tool_name = ?1 WHERE id = ?2",
+                rusqlite::params![new, id],
+            )?;
+        }
+
+        // ② messages.tool_calls（assistant 声明）
+        let mut call_updates: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT id, tool_calls FROM messages WHERE tool_calls IS NOT NULL")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, raw) = row?;
+                if let Some(rewritten) = rewrite_tool_calls_json(&raw) {
+                    call_updates.push((id, rewritten));
+                }
+            }
+        }
+        for (id, new) in call_updates {
+            conn.execute(
+                "UPDATE messages SET tool_calls = ?1 WHERE id = ?2",
+                rusqlite::params![new, id],
+            )?;
+        }
+    }
+
+    // ③ run_events.payload（只改结构化字段，不动自由文本）
+    if has_table(conn, "run_events")? {
+        let mut event_updates: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, payload FROM run_events")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, raw) = row?;
+                if let Some(rewritten) = rewrite_event_payload_json(&raw) {
+                    event_updates.push((id, rewritten));
+                }
+            }
+        }
+        for (id, new) in event_updates {
+            conn.execute(
+                "UPDATE run_events SET payload = ?1 WHERE id = ?2",
+                rusqlite::params![new, id],
+            )?;
+        }
+    }
+
+    // ④ run_execs.tool（执行证据表；主键含 tool，用 OR REPLACE 防冲突）
+    if has_table(conn, "run_execs")? {
+        let mut tool_updates: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT DISTINCT tool FROM run_execs")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let name = row?;
+                if let Some(new) = map_old_tool_name(&name) {
+                    tool_updates.push((name, new.to_string()));
+                }
+            }
+        }
+        for (old, new) in tool_updates {
+            conn.execute(
+                "UPDATE OR REPLACE run_execs SET tool = ?1 WHERE tool = ?2",
+                rusqlite::params![new, old],
+            )?;
+        }
     }
     Ok(())
 }

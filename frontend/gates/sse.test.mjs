@@ -224,7 +224,7 @@ t('⑧ block_start 的 started_at_ms 落到 startedAtMs（缺失/非法为 undef
     type: 'block_start',
     block_id: 't1',
     block_type: 'tool',
-    data: { tool: 'wait_task', started_at_ms: 1798370000123 },
+    data: { tool: 'background_wait', started_at_ms: 1798370000123 },
   }).state.blocks[0]
   assert.equal(
     tool?.kind === 'tool' ? tool.startedAtMs : null,
@@ -249,7 +249,7 @@ t('⑧ block_start 的 started_at_ms 落到 startedAtMs（缺失/非法为 undef
     type: 'block_start',
     block_id: 't2',
     block_type: 'tool',
-    data: { tool: 'wait_task', started_at_ms: 0 },
+    data: { tool: 'background_wait', started_at_ms: 0 },
   }).state.blocks[0]
   assert.equal(
     legacy?.kind === 'tool' ? legacy.startedAtMs : 'missing',

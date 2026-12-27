@@ -36,7 +36,7 @@
 //! - **深度**：队友不得再带队（[`MAX_DEPTH`] = 1），且下发侧不给它这六个工具；
 //! - **任务正文**：[`MAX_TASK_BYTES`]（超长正文是「把整段对话转发给队友」的信号，
 //!   而队友本来就看不到父会话的历史）；
-//! - **等待**：默认 [`WAIT_DEFAULT_SECS`]、上限 [`WAIT_MAX_SECS`]，与 `wait_task` 同一口径
+//! - **等待**：默认 [`WAIT_DEFAULT_SECS`]、上限 [`WAIT_MAX_SECS`]，与 `background_wait` 同一口径
 //!   （超时返回进展读数并交回控制权，**不是**错误）。
 
 /// `Instant` / `Duration` 实际只被 `subagent/wait` 的轮询用到，但它经 `use super::*`
@@ -95,7 +95,7 @@ pub const MAX_DEPTH: u8 = 1;
 /// 它上一轮的工作，但超过这个长度通常意味着模型在「转发整段父对话」而不是描述一件活。
 pub const MAX_TASK_BYTES: usize = 8000;
 
-/// `wait_teammate` 的缺省等待上限（秒）。与 `wait_task` 同一口径（120s）。
+/// `wait_teammate` 的缺省等待上限（秒）。与 `background_wait` 同一口径（120s）。
 pub const WAIT_DEFAULT_SECS: u64 = 120;
 
 /// `wait_teammate` 允许请求的最大等待（秒）：超过即夹到它，不报错。

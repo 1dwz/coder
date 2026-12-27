@@ -1,5 +1,5 @@
 //! 后台任务管理：
-//! run_background 启动 → wait_task 自动等待 / get_task_output 读输出 / kill_task 终止。
+//! background_run 启动 → background_wait 自动等待 / background_output 读输出 / background_kill 终止。
 //! 任务保存在内存中（主进程存活期内有效）。
 //!
 //! 7x24 运行约束：注册表必须**有界**。任务进入终态后其记录与输出缓冲仅剩「回看」价值，
@@ -43,11 +43,11 @@ const OUT_TAIL_KEEP: usize = 512_000;
 /// 又不至于让记录长期驻留（7x24 下这是内存有界的唯一保证）。
 const TERMINAL_KEEP_MS: i64 = 60 * 60 * 1000;
 /// 注册表**硬上限**：即便保留窗口内，终态任务数也不超过此值（超出按结束时间淘汰最旧）。
-/// 兜底防止「一小时高密度调用 run_background」把内存顶穿：按单任务缓冲上限约 2MB 计，
+/// 兜底防止「一小时高密度调用 background_run」把内存顶穿：按单任务缓冲上限约 2MB 计，
 /// 400 条封顶 ⇒ 最坏约 800MB，实际多数任务输出很小。
 const MAX_TASKS: usize = 400;
 
-/// `wait_task` **不传 `timeout_secs` 时的默认等待上限**。
+/// `background_wait` **不传 `timeout_secs` 时的默认等待上限**。
 ///
 /// 取 120s：一次工具轮停在工具里最多两分钟——超过这个尺度，模型看不到任何进展、用户
 /// 只看到一行挂着的 `running`，而任务本身可能还要跑几十分钟（构建、`go test -race`、
@@ -58,7 +58,7 @@ const MAX_TASKS: usize = 400;
 /// 再小会让短任务多走一轮往返，再大又会越过「人还能忍受的 UI 静默期」。
 pub(crate) const DEFAULT_WAIT_SECS: u64 = 120;
 
-/// `wait_task` 的**初始**轮询间隔（秒）。之后每轮 ×2，封顶 [`MAX_POLL_INTERVAL_SECS`]。
+/// `background_wait` 的**初始**轮询间隔（秒）。之后每轮 ×2，封顶 [`MAX_POLL_INTERVAL_SECS`]。
 ///
 /// 抽成常量而不留在 `.unwrap_or(5)` 里：工具描述写着「默认 5s，最小 1s」，
 /// 判据 `工具描述里的参数默认值与常量一致` 要拿它去比对（2026-11-24）。
@@ -68,9 +68,9 @@ pub(crate) const MAX_POLL_INTERVAL_SECS: u64 = 60;
 /// `poll_interval_secs` 的下界。描述里写作「最小 1」。
 pub(crate) const MIN_POLL_INTERVAL_SECS: u64 = 1;
 
-/// `get_task_output` 的 `max_lines` 缺省值。描述里写作「默认 200」。
+/// `background_output` 的 `max_lines` 缺省值。描述里写作「默认 200」。
 pub(crate) const DEFAULT_OUTPUT_LINES: u64 = 200;
-/// `get_task_output` 的 `max_lines` 上界。描述里写作「clamp 到 2000」。
+/// `background_output` 的 `max_lines` 上界。描述里写作「clamp 到 2000」。
 pub(crate) const MAX_OUTPUT_LINES: u64 = 2000;
 
 pub fn now_ms() -> i64 {
@@ -129,11 +129,11 @@ fn settle(task: &Task, build_fallback: impl FnOnce() -> String) -> ExecuteRespon
     ExecuteResponse::ok(build_fallback())
 }
 
-/// 「本次 `wait_task` 正在等这个任务」的 RAII 登记（Drop 时自动注销）。
+/// 「本次 `background_wait` 正在等这个任务」的 RAII 登记（Drop 时自动注销）。
 ///
 /// # 为什么要它（而不是在几个 `return` 前各减一次）
 ///
-/// `wait_task` 有多条出口：已终态直接返回、取消、等待完成、等待超时、panic。漏注销一次，
+/// `background_wait` 有多条出口：已终态直接返回、取消、等待完成、等待超时、panic。漏注销一次，
 /// 这个任务的 `waiters` 就永远不为 0 —— `finish()` 于是**永远不注入**，而症状是
 /// 「没人在等它的时候它也不吭声」，属于最难发现的一类缺陷（不报错、不报异常）。
 /// Drop 是 Rust 唯一保证在**所有**出口（含 panic unwind）都跑到的地方。
@@ -169,18 +169,18 @@ pub fn fmt_dur(ms: i64) -> String {
 ///
 /// # 为什么必须有这一位（生产实测的重复交付）
 ///
-/// 终态有两条出口：①工具结果（`wait_task` 的返回）；②会话注入
+/// 终态有两条出口：①工具结果（`background_wait` 的返回）；②会话注入
 /// （`background_inject` 写一条 `[后台任务结束]` 的 user 消息）。
 /// 旧实现两条**都无条件发**，判据只有「有没有活跃 run」。于是同一个事实在一轮里出现两份：
 /// 生产库 `messages` 实测（会话 `e6a31b78…`，2026-10-28T22:25:11）——
-/// `263570` 是 `wait_task` 的 tool 结果（整段任务输出），`263571` 是 `kind=background_task`
+/// `263570` 是 `background_wait` 的 tool 结果（整段任务输出），`263571` 是 `kind=background_task`
 /// 的 user 消息（同一段任务输出），两条相差 0.2ms 落库。
 /// 模型因此会为同一件事做两遍动作（下一轮日志：「收尾边界发现未注入的补入输入，已注入并继续本轮任务」）。
 ///
 /// 交付归属只回答「这一份终态由谁送出去」，不回答「送得对不对」——后者由各自的路径负责。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    /// 已由**工具结果**交付（`wait_task` 返回了完整终态内容）。
+    /// 已由**工具结果**交付（`background_wait` 返回了完整终态内容）。
     Tool,
     /// 已由**会话注入**交付（`[后台任务结束] <id>` 的 user 消息）。
     Inject,
@@ -211,11 +211,11 @@ pub struct TaskInner {
     ///
     /// 只在持 `task.inner` 锁时读改，「读 + 首写」因此天然是原子的，不需要 CAS。
     pub delivery: Option<Delivery>,
-    /// **正在等这个任务**的 `wait_task` 调用数（RAII 登记，取消/超时/正常返回都会注销）。
+    /// **正在等这个任务**的 `background_wait` 调用数（RAII 登记，取消/超时/正常返回都会注销）。
     ///
     /// 为什么需要它：投不注入的判据不是「有没有活跃 run」，而是「模型会不会从工具结果里
-    /// 看到这份终态」。有在飞的 `wait_task` 时答案是一定会——再注入一份就是同一件事说两遍。
-    /// 生产实测的反例：`wait_task` 在飞时注入照样发生，同一份输出在库里占了两行
+    /// 看到这份终态」。有在飞的 `background_wait` 时答案是一定会——再注入一份就是同一件事说两遍。
+    /// 生产实测的反例：`background_wait` 在飞时注入照样发生，同一份输出在库里占了两行
     /// （tool 结果 + `kind=background_task` 消息，相隔 0.2ms）。
     pub waiters: usize,
     /// 进程树守卫：任务终态时必须置 `None`（`Drop` 触发整组终止）。
@@ -294,7 +294,7 @@ pub struct TaskFinish {
 /// 因此本别名必须是 `pub`（不能再套一层 `Arc` 别名——两个名字表达同一件事只会让人猜哪个是真的）。
 pub type FinishHook = dyn Fn(TaskFinish) + Send + Sync;
 
-/// 注入文案里输出尾部的行数（与 `get_task_output` 默认值同量级）。
+/// 注入文案里输出尾部的行数（与 `background_output` 默认值同量级）。
 const FINISH_TAIL_LINES: usize = 40;
 
 #[derive(Clone)]
@@ -345,9 +345,9 @@ impl TaskManager {
         // 「要不要注入」必须在**设终态的同一个临界区**里判定，不能放到锁外。
         //
         // 为何：两个出口的胜负完全由「谁先看见那份未交付的终态」决定（见 [`Delivery`]）：
-        //   · 有 `wait_task` 在飞 → 模型会从工具结果里看到它，注入就是同一件事说两遍；
+        //   · 有 `background_wait` 在飞 → 模型会从工具结果里看到它，注入就是同一件事说两遍；
         //   · 没有 → 无人消费，必须注入。
-        // 若先释锁再读 `waiters`，`wait_task` 就可能在这段窗口里注册或注销，
+        // 若先释锁再读 `waiters`，`background_wait` 就可能在这段窗口里注册或注销，
         // 两个出口于是各判一次各自的旧快照——重复或丢结果两种错都发生得了。
         let (snapshot, should_inject) = {
             let mut inner = lock_ok(&task.inner);
@@ -382,7 +382,7 @@ impl TaskManager {
                 tracing::debug!(
                     task = %task.id,
                     waiters = inner.waiters,
-                    "任务终态时仍有 wait_task 在等，结果由工具返回交付，不再注入会话"
+                    "任务终态时仍有 background_wait 在等，结果由工具返回交付，不再注入会话"
                 );
                 false
             } else if inner.delivery.is_some() {
@@ -440,7 +440,7 @@ impl TaskManager {
                 // 只给 stdout 是本仓实测过的形态：最常见的一类失败恰恰是「stdout 为空、
                 // 错误全在 stderr」（`cargo build 2>&1 >/dev/null`、git 报错、
                 // PowerShell Write-Error）。面板只拿得到 stdout_tail 时，那一行就只剩
-                // 「失败」加零内容，而同一个任务的 `get_task_output` 明明两条流都能给。
+                // 「失败」加零内容，而同一个任务的 `background_output` 明明两条流都能给。
                 let (tail, truncated, _, _) = inner.stdout.lines_view("tail", 20);
                 let (err_tail, err_truncated, _, _) = inner.stderr.lines_view("tail", 20);
                 Some(serde_json::json!({
@@ -486,7 +486,7 @@ impl TaskManager {
 
     /// 终止运行中的任务（整个进程树），供 HTTP 管理端点调用。
     ///
-    /// 与工具 `kill_task` 同语义但**不依赖 `ToolContext`**：HTTP 层没有 run 上下文。
+    /// 与工具 `background_kill` 同语义但**不依赖 `ToolContext`**：HTTP 层没有 run 上下文。
     /// 返回 `(是否存在, 终止后的状态描述)`：不存在则第一项为 false（HTTP 层据此回 404）。
     /// 已是终态的任务不重复杀，如实回报其状态（幂等）。
     ///
@@ -595,8 +595,8 @@ impl TaskManager {
     /// 如实报出 500，没有任何判据会说这是坏状态。
     ///
     /// 取 32：远超「一次任务里并行跑几十个长命令」的真实需求（本仓惯用并行度 3~6），
-    /// 同时给「模型陷入 `run_background` 循环」一个明确的边界。撞上限时**拒绝而不是
-    /// 淘汰**：手上本来就有 `wait_task` / `kill_task`，而内存没有对冲手段。
+    /// 同时给「模型陷入 `background_run` 循环」一个明确的边界。撞上限时**拒绝而不是
+    /// 淘汰**：手上本来就有 `background_wait` / `background_kill`，而内存没有对冲手段。
     pub const MAX_ACTIVE_TASKS: usize = 32;
 
     /// 当前运行中的任务数（`is_active()` 的条目）。
@@ -745,7 +745,7 @@ impl TaskManager {
             // **先放锁**：`summary()` 会再拿同一把 `tasks` 锁，而 `std::Mutex` 不可重入。
             drop(map);
             anyhow::bail!(
-                "已有 {active} 个后台任务在运行，达到上限 {}。先用 kill_task 终止不需要的，\
+                "已有 {active} 个后台任务在运行，达到上限 {}。先用 background_kill 终止不需要的，\
                  或等其中一些跑完（它们结束时会自动把结果送进会话并腾出名额），再启动新的任务。\
                  当前内存中的任务: {}",
                 Self::MAX_ACTIVE_TASKS,
@@ -781,7 +781,7 @@ impl TaskManager {
         if let Some(input) = input {
             if let Some(mut si) = child.stdin.take() {
                 // 后台任务启动不能等待 stdin 完整写入；否则不读 stdin 的进程
-                // 会阻塞 run_background，且 watchdog 尚未建立。
+                // 会阻塞 background_run，且 watchdog 尚未建立。
                 tokio::spawn(async move {
                     use tokio::io::AsyncWriteExt;
                     let _ = tokio::time::timeout(Duration::from_secs(30), async {
@@ -913,15 +913,15 @@ fn append_to(task: &Task, kind: PipeKind, text: &str) {
     }
 }
 
-/// 四个工具入口（`run_background` / `wait_task` / `get_task_output` / `kill_task`）。
+/// 四个工具入口（`background_run` / `background_wait` / `background_output` / `background_kill`）。
 /// 从本文件切出，见 `tools` 的模块文档。
 mod tools;
 
 // 对外仍以 `tools::tasks::<名字>` 暴露（`tools/mod.rs` 的分派与测试都不改）。
-pub use tools::{get_task_output, kill_task, run_background, wait_task};
+pub use tools::{background_kill, background_output, background_run, background_wait};
 
 #[cfg(test)]
 mod tests;
 
-/// 渲染层（`wait_task` 回执 / 输出窗口切分）：从本文件切出，见 `view` 的模块文档。
+/// 渲染层（`background_wait` 回执 / 输出窗口切分）：从本文件切出，见 `view` 的模块文档。
 pub mod view;

@@ -36,8 +36,8 @@ async function main() {
   const run = (await post('/api/chat', {
     session_id: sid,
     content:
-      '用 run_background 运行 `powershell -NoProfile -Command "Get-Content .tmp/osc-probe.txt -Raw"`，' +
-      '然后用 get_task_output 拿到输出，把 stdout 逐字贴回来。最后 finish_task。',
+      '用 background_run 运行 `powershell -NoProfile -Command "Get-Content .tmp/osc-probe.txt -Raw"`，' +
+      '然后用 background_output 拿到输出，把 stdout 逐字贴回来。最后 finish_task。',
   })).json
 
   for (let i = 0; i < 80; i += 1) {
@@ -47,9 +47,9 @@ async function main() {
   }
 
   const msgs = (await (await fetch(`${base}/api/sessions/${sid}/messages`)).json()).messages
-  // 取**最后一条**：模型可能自己多跑一轮（list_dir → run_background → get_task_output），
-  // 第一条 get_task_output 可能是它自己探路时产生的，与本次探针无关（实测踩到）。
-  const tool = msgs.filter((m) => m.role === 'tool' && m.tool_name === 'get_task_output').pop()
+  // 取**最后一条**：模型可能自己多跑一轮（list_dir → background_run → background_output），
+  // 第一条 background_output 可能是它自己探路时产生的，与本次探针无关（实测踩到）。
+  const tool = msgs.filter((m) => m.role === 'tool' && m.tool_name === 'background_output').pop()
   const out = tool?.tool_result ?? ''
 
   const results = []

@@ -2,8 +2,8 @@
 //!
 //! # 为什么需要这个模块
 //!
-//! 后台任务（`run_background`）此前是**一条断头路**：模型启动它、拿到 task_id，然后
-//! 要么在本轮 `wait_task` 空等（最长 24 小时），要么结束本轮——而任务结束的那一刻，
+//! 后台任务（`background_run`）此前是**一条断头路**：模型启动它、拿到 task_id，然后
+//! 要么在本轮 `background_wait` 空等（最长 24 小时），要么结束本轮——而任务结束的那一刻，
 //! **没有任何人知道结果该送到哪**。用户只能过一会儿自己回来问「跑完了吗」。
 //!
 //! 归属信息由 `ToolContext.session_id` 带到 `Task.session_id`（见 `tools::tasks`），
@@ -27,15 +27,15 @@
 //!
 //! # 本函数只管「还没人交付过」的终态（2026-10-28 重设计）
 //!
-//! 它**不是**终态唯一的出口：`wait_task` 的工具结果也是，而且是更强的那一个
+//! 它**不是**终态唯一的出口：`background_wait` 的工具结果也是，而且是更强的那一个
 //! （模型直接读到正文，不用再等一次轮边界）。
 //!
 //! 谁交付由 `TaskManager::finish` 在**置终态的同一个临界区**里裁定（见 `tasks::Delivery`）：
-//! 有 `wait_task` 在等 → 由工具交付，回调根本不会被调用；否则才进到这里。
+//! 有 `background_wait` 在等 → 由工具交付，回调根本不会被调用；否则才进到这里。
 //!
 //! 为何要这道裁定：旧实现两条出口都无条件发，于是同一份结果在一轮里出现两份。
 //! 生产库实测（会话 `e6a31b78…`，2026-10-28T22:25:11）：
-//! `263570` = `wait_task` 的 tool 结果（整段任务输出），
+//! `263570` = `background_wait` 的 tool 结果（整段任务输出），
 //! `263571` = `kind=background_task` 的 user 消息（同一段输出），相隔 **0.2ms** 落库。
 //! 模型随即在同一件事上多做了一轮（日志：「收尾边界发现未注入的补入输入，已注入并继续本轮任务」）。
 //!
@@ -57,7 +57,7 @@ use crate::tools::tasks::TaskFinish;
 /// **判据唯一**：字面量定义在 [`crate::platform::db::BACKGROUND_TASK_MESSAGE_KIND`]，此处只做转发。
 pub const BACKGROUND_TASK_MESSAGE_KIND: &str = crate::platform::db::BACKGROUND_TASK_MESSAGE_KIND;
 
-/// 文案里输出尾部最多保留的行数（与工具 `get_task_output` 的默认值同量级）。
+/// 文案里输出尾部最多保留的行数（与工具 `background_output` 的默认值同量级）。
 /// 尾部行数由 `TaskFinish` 携带时已经截好，这里只做**再次**兜底，防止超长文案。
 const RENDER_MAX_LINES: usize = 40;
 /// 单条注入文案的字符上限（防止一次把整个输出缓冲灌进会话）。
@@ -105,7 +105,7 @@ pub fn render_finish_text(f: &TaskFinish) -> String {
         }
     }
     if f.output_truncated {
-        s.push_str("\n[输出超过缓冲上限，仅保留尾部；完整输出可用 get_task_output 查看]\n");
+        s.push_str("\n[输出超过缓冲上限，仅保留尾部；完整输出可用 background_output 查看]\n");
     }
     truncate_chars(&s, RENDER_MAX_CHARS)
 }
@@ -148,7 +148,7 @@ fn owner_note(f: &TaskFinish) -> String {
 /// 那条异步路径上被同步调用，因此**不得阻塞**：里面只做 DB 读写与 `tokio::spawn`。
 ///
 /// **前提**：调用它之前 `TaskManager::finish` 已裁定「这份终态没有被工具出口认领」
-/// （没有 `wait_task` 在等、也没被拉走）。本函数不再重复判一遍——两处各判一次必然漂移。
+/// （没有 `background_wait` 在等、也没被拉走）。本函数不再重复判一遍——两处各判一次必然漂移。
 pub fn deliver(state: &SharedState, f: TaskFinish) {
     // 无归属（单测 / 无 run 上下文启动的任务）→ 无人可送。不记日志：这是正常形态。
     let Some(session_id) = f.session_id.clone() else {

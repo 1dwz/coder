@@ -23,12 +23,12 @@
 //! `matcher` 写成它自己的本仓名（或 `*`）才命中。
 
 /// 本仓规范名 → claude 工具名（一对多只会在「同一个 claude 名装两个本仓工具」时出现，
-/// 例如 `Bash` 同时覆盖 `run_command` 与 `run_background`）。
+/// 例如 `Bash` 同时覆盖 `run_command` 与 `background_run`）。
 ///
 /// 这张表是 [`names_for`] 与 [`claude_name`] 的**唯一数据源**；只增不改名。
 pub const ALIASES: &[(&str, &[&str])] = &[
     ("run_command", &["Bash"]),
-    ("run_background", &["Bash"]),
+    ("background_run", &["Bash"]),
     // codex 把「写文件 / 改文件」统一叫 `apply_patch`（且它自己的文档写明
     // `apply_patch` 也接受 `Edit` / `Write`）。两个方向都要认：只加一边会让
     // 「按 codex 写的守卫」在最需要的那次写入上静默不生效。
@@ -173,7 +173,7 @@ pub fn claude_input(canonical: &str, args: &serde_json::Value, cwd: &str) -> ser
         }
         // Bash 家族：claude 只有 `command`（名字已同），补一个 `run_in_background` 让
         // 「后台命令也走 Bash 守卫」的脚本能分辨两条路径。
-        "run_background" => {
+        "background_run" => {
             out.insert("run_in_background".into(), serde_json::Value::Bool(true));
         }
         _ => {}
@@ -210,7 +210,7 @@ pub fn from_claude_input(canonical: &str, updated: &serde_json::Value) -> serde_
                 }
             }
         }
-        "run_background" => {
+        "background_run" => {
             out.remove("run_in_background");
         }
         _ => {}

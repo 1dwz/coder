@@ -1,4 +1,4 @@
-//! 后台任务的**四个工具入口**：`run_background` / `wait_task` / `get_task_output` / `kill_task`。
+//! 后台任务的**四个工具入口**：`background_run` / `background_wait` / `background_output` / `background_kill`。
 //!
 //! 从 `tasks/mod.rs` 切出来的理由与判据：那边是「任务生命周期」（注册表、看门狗、终态、
 //! 交付归属），这里是「模型怎么调用它」——参数解析、等待策略、取消感知、返回文案。
@@ -38,16 +38,16 @@ fn get_task(tm: &TaskManager, args: &serde_json::Value) -> Result<Arc<Task>, Exe
         // 去查一个根本不存在的重启。
         let known = tm.summary();
         ExecuteResponse::err(format!(
-            "任务 {id} 不存在。可能原因：① ID 无效（核对 run_background 返回的 task_id）；\
-             ② 服务已重启，历史任务丢失（任务仅保存在内存中，需重新 run_background）；\
+            "任务 {id} 不存在。可能原因：① ID 无效（核对 background_run 返回的 task_id）；\
+             ② 服务已重启，历史任务丢失（任务仅保存在内存中，需重新 background_run）；\
              ③ 该任务已结束超过保留窗口（终态任务在内存里留不住那么久，后续读取就查不到了）。\n\
              当前内存中的任务: {known}"
         ))
     })
 }
 
-/// run_background：启动后台任务，立即返回 task_id。
-pub async fn run_background(
+/// background_run：启动后台任务，立即返回 task_id。
+pub async fn background_run(
     tm: &TaskManager,
     sh: &ShellInfo,
     cwd: PathBuf,
@@ -94,29 +94,29 @@ pub async fn run_background(
     ExecuteResponse::ok(started_notice(&task.id, &task.command, a.timeout))
 }
 
-/// `run_background` 成功回执的正文。
+/// `background_run` 成功回执的正文。
 ///
-/// 它与工具描述是同一口径：**启动后接着做别的工作，不要立刻 `wait_task` 空等**。
-/// 旧回执写的是「用 wait_task 自动等待完成」——那是模型「一启动就干等」的
+/// 它与工具描述是同一口径：**启动后接着做别的工作，不要立刻 `background_wait` 空等**。
+/// 旧回执写的是「用 background_wait 自动等待完成」——那是模型「一启动就干等」的
 /// 最直接引导（每次调用都能看到，比描述更靠前），不要再写回去。
-/// 护栏：`tools::tasks::tests::启动回执不得引导立刻wait_task`。
+/// 护栏：`tools::tasks::tests::启动回执不得引导立刻background_wait`。
 pub(super) fn started_notice(task_id: &str, command: &str, timeout: u64) -> String {
     format!(
         "后台任务已启动。\n任务 ID: {task_id}\n命令: {command}\n超时: {timeout}s\n\n\
-         接着做别的能做的工作，不要立刻 wait_task 空等——没人在等时，任务结束会自动把结果送进会话。\n\
-         只有后续步骤确实依赖它的输出，才 wait_task(task_id=\"{task_id}\")；\
-         平时可用 get_task_output 看进度、kill_task 提前终止。",
+         接着做别的能做的工作，不要立刻 background_wait 空等——没人在等时，任务结束会自动把结果送进会话。\n\
+         只有后续步骤确实依赖它的输出，才 background_wait(task_id=\"{task_id}\")；**长任务（构建 / 测试等）一次等到终态：传 timeout_secs=0 或预计秒数 600–900，不要用默认 120 秒反复轮询**；\
+         平时可用 background_output 看进度、background_kill 提前终止。",
     )
 }
 
-/// 等待期间的取消提示：明确告知「任务未结束、等待已中止、可用 get_task_output 查看进度」。
+/// 等待期间的取消提示：明确告知「任务未结束、等待已中止、可用 background_output 查看进度」。
 /// 文案必须能自证语义——模型据此继续下一轮而不是误以为后台任务失败。
 fn cancelled_notice(task: &Task) -> String {
     let mut text = fmt_task(task, 20);
     text.push_str(
         "\n\n等待已中止：本次任务被用户取消，已停止等待该后台任务。\
-         后台任务本身仍在运行（未被终止）；如需查看进度可用 get_task_output，\
-         如需终止它可用 kill_task。",
+         后台任务本身仍在运行（未被终止）；如需查看进度可用 background_output，\
+         如需终止它可用 background_kill。",
     );
     text
 }
@@ -129,16 +129,16 @@ fn cancelled_notice(task: &Task) -> String {
 ///
 /// # 为什么默认等待上限不是「任务剩余超时」（2026-10-28 生产实测后改）
 ///
-/// 旧实现不传 `timeout_secs` 时默认值 = 任务剩余的**整个**超时预算（`run_background` 缺省
-/// 3600s、上限 86400s）。于是一次 `wait_task` 会让这一轮 LLM 请求停在工具里长达 1~24 小时，
+/// 旧实现不传 `timeout_secs` 时默认值 = 任务剩余的**整个**超时预算（`background_run` 缺省
+/// 3600s、上限 86400s）。于是一次 `background_wait` 会让这一轮 LLM 请求停在工具里长达 1~24 小时，
 /// 期间：没有任何工具轮边界、没有新事件、界面只剩一行 `running`、模型也无法改用别的做法。
-/// 生产日志里的形态就是它的反面证据——同一会话里 `wait_task` 前后隔着 **2 分 21 秒**
-/// （22:22:50 `run_background` → 22:25:11 `wait_task` 返回），而这期间任务的输出一直在涨。
+/// 生产日志里的形态就是它的反面证据——同一会话里 `background_wait` 前后隔着 **2 分 21 秒**
+/// （22:22:50 `background_run` → 22:25:11 `background_wait` 返回），而这期间任务的输出一直在涨。
 ///
 /// 改为 [`DEFAULT_WAIT_SECS`]：「等一会儿，还没完就把控制权交回去」。调用方要更久就显式传
 /// `timeout_secs`（上限仍是 `ASYNC_HARD_LIMIT`），语义从「默认无限等」变成「默认等一段、
 /// 明确要长等才长等」。
-pub async fn wait_task(
+pub async fn background_wait(
     tm: &TaskManager,
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -195,9 +195,9 @@ pub async fn wait_task(
     // 起 stdin 写入任务），用创建时刻起算会把这段等待也算进已耗时，得到偏小的 `remaining`。
     //
     // 后果在「调用方不传 timeout_secs」时最严重——那时默认值就取这个 `remaining`：
-    // 一旦 `saturating_sub` 打到 0、被 `.max(1)` 抬成 1 秒，`wait_task` 无论
+    // 一旦 `saturating_sub` 打到 0、被 `.max(1)` 抬成 1 秒，`background_wait` 无论
     // 调用方期望等多久都只等 1 秒就返回「等待超时，任务仍在运行」，模型据此误判任务卡死
-    // 或空转重试。（回归护栏：`wait_task_创建超期但刚启动时仍能等待到完成`，
+    // 或空转重试。（回归护栏：`background_wait_创建超期但刚启动时仍能等待到完成`，
     // 旧实现在该用例下实测报「等待超时（1s）」。）
     // `started_at` 为 None（尚未 launch）时退回创建时刻，语义与旧实现一致。
     let start_ref = lock_ok(&task.inner).started_at.unwrap_or(task.created_at);
@@ -207,11 +207,14 @@ pub async fn wait_task(
     // 默认等待量：`DEFAULT_WAIT_SECS` 与剩余执行时限取小。
     // 取小是为了不在任务即将被看门狗杀掉时还抱着它等——那种等待必然以 `timed_out` 收场。
     let default_wait = DEFAULT_WAIT_SECS.min(remaining);
-    let max_wait = exec::clamp_timeout(
-        args.get("timeout_secs").and_then(|v| v.as_u64()),
-        default_wait,
-        ASYNC_HARD_LIMIT,
-    );
+    // `timeout_secs=0` 是「等到任务终态」的哨兵（长编译/大测试一次等到结束，不反复轮询）：
+    // 上限取任务剩余执行时限（已 ≤ ASYNC_HARD_LIMIT）；其余值仍按 clamp_timeout 夹取。
+    // 取消仍经 `select!` 即时生效，所以长等不会让「停止」失灵。
+    let max_wait = match args.get("timeout_secs").and_then(|v| v.as_u64()) {
+        Some(0) => remaining.min(ASYNC_HARD_LIMIT),
+        Some(v) => exec::clamp_timeout(Some(v), default_wait, ASYNC_HARD_LIMIT),
+        None => default_wait,
+    };
     let mut interval = Duration::from_secs(
         args.get("poll_interval_secs")
             .and_then(|v| v.as_u64())
@@ -227,9 +230,9 @@ pub async fn wait_task(
     // 再去探一次 `is_active`。退避是指数翻倍的，第四档就到 40s（封顶 60s），所以在 60~120s
     // 这个最常见的时长区间，探测延迟可以长达 40s。
     //
-    // 实测读数（生产库两条 `wait_task` 结果）：
-    //   · 任务实际跑 56.5s，`wait_task` 返回 `duration_ms: 75033`；
-    //   · 任务实际跑 52.2s，`wait_task` 返回 `duration_ms: 75030`。
+    // 实测读数（生产库两条 `background_wait` 结果）：
+    //   · 任务实际跑 56.5s，`background_wait` 返回 `duration_ms: 75033`；
+    //   · 任务实际跑 52.2s，`background_wait` 返回 `duration_ms: 75030`。
     // 两者都精确落在 `5+10+20+40=75s`——任务早在 52s 就结束了，它还在睡第四个 40s 的觉。
     // 用户看到的就是「已经跑完的工具行一直挂着 running」，模型这边则是每条 wait 白烧掉
     // 几十秒的墙钟时间。
@@ -253,8 +256,8 @@ pub async fn wait_task(
         if remaining.is_zero() {
             // 进展读数：这段时间里输出涨了多少。
             // 它把「超时」分成两种可判断的情形，模型据此决定是继续等还是杀：
-            //   · 字节数在涨 → 它在干活，继续 wait_task 或直接读输出；
-            //   · 字节数没动 → 可能挂死，考虑 kill_task 或换个做法。
+            //   · 字节数在涨 → 它在干活，继续 background_wait 或直接读输出；
+            //   · 字节数没动 → 可能挂死，考虑 background_kill 或换个做法。
             let bytes = output_bytes(&task);
             let grew = bytes.saturating_sub(last_bytes);
             // `settle` 而不是直接返回：本出口持有 `WaiterGuard`，若任务恰恰在这段窗口里
@@ -267,9 +270,9 @@ pub async fn wait_task(
                     "\n\n等待超时（{max_wait}s），任务仍在运行。\n\
                      这段等待内：输出 {}（累计 {} 字节），已运行 {}。\n\
                      这是进展读数，不是失败：可以先去推进别的工作（没人在等时，任务结束会自动把结果送进会话），\
-                     后续步骤确实依赖它时再 wait_task。\n\
-                     输出在增长说明它在干活，也可以用 get_task_output 看进度；\
-                     输出长时间不增长则可能挂死，可考虑 kill_task 后换个做法。",
+                     后续步骤确实依赖它时再 background_wait（长任务下一次直接传 timeout_secs=0 等到终态，不要用默认值反复轮询）。\n\
+                     输出在增长说明它在干活，也可以用 background_output 看进度；\
+                     输出长时间不增长则可能挂死，可考虑 background_kill 后换个做法。",
                     if grew > 0 {
                         format!("增长 {grew} 字节")
                     } else {
@@ -302,8 +305,8 @@ pub async fn wait_task(
 
 // 单侧输出切分在渲染层 `super::view`（已在其 import 里带上）。
 
-/// get_task_output：读取后台任务 stdout/stderr（head/tail + max_lines）。
-pub async fn get_task_output(tm: &TaskManager, args: &serde_json::Value) -> ExecuteResponse {
+/// background_output：读取后台任务 stdout/stderr（head/tail + max_lines）。
+pub async fn background_output(tm: &TaskManager, args: &serde_json::Value) -> ExecuteResponse {
     let task = match get_task(tm, args) {
         Ok(t) => t,
         Err(e) => return e,
@@ -385,8 +388,8 @@ pub async fn get_task_output(tm: &TaskManager, args: &serde_json::Value) -> Exec
     ExecuteResponse::ok(text)
 }
 
-/// kill_task：终止运行中的后台任务（整个进程树）。
-pub async fn kill_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteResponse {
+/// background_kill：终止运行中的后台任务（整个进程树）。
+pub async fn background_kill(tm: &TaskManager, args: &serde_json::Value) -> ExecuteResponse {
     let task = match get_task(tm, args) {
         Ok(t) => t,
         Err(e) => return e,

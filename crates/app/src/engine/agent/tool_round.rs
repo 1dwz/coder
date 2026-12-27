@@ -29,7 +29,7 @@ pub(super) async fn execute_tool_round(
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
-    // 归属信息：后台任务（`run_background`）据此记住自己属于哪个会话，
+    // 归属信息：后台任务（`background_run`）据此记住自己属于哪个会话，
     // 结束时才能把结果送回正确的会话、删会话时才能判断哪些进程是它的。
     // 与 `with_cancel` 同属带外上下文——两者都从 sink / 调用参数就地取，不额外查库。
     // 子代理层级：本会话是不是子代理会话（`sessions.parent_session_id` 非空）。
@@ -352,13 +352,13 @@ pub(super) async fn execute_tool_round(
         let started = std::time::Instant::now();
         // 工具执行必须与取消信号竞速。**这是「停止按钮无效」的核心修复**：
         // 循环顶部（上面那条 `sink.cancelled()`）只在进入工具**之前**检查，
-        // 一旦进入工具的 `.await` 就没有第二次机会——长时工具（wait_task 上限
+        // 一旦进入工具的 `.await` 就没有第二次机会——长时工具（background_wait 上限
         // 24 小时、run_command 上限 5 分钟）会让 run 一直卡在工具里，
         // 用户点停止后信号已发出却无人接收。
         //
         // 取消即 drop 工具 future：
         // - `run_command` 设了 `kill_on_drop(true)`，其子进程会随之被杀（无泄漏）；
-        // - `wait_task` 自身已感知取消并返回说明，不会走到这里被 drop；
+        // - `background_wait` 自身已感知取消并返回说明，不会走到这里被 drop；
         // - 其余工具（读文件/编辑/MCP/插件）drop 只放弃等待，无副作用残留。
         // 本调用的执行上下文（在工具轮共享的 `tool_ctx` 基础上补一层「这是哪一次调用」）。
         //
@@ -415,14 +415,14 @@ pub(super) async fn execute_tool_round(
         // PostToolUse 要把「模型/ hook 最终交给工具的那份参数」原样带给用户脚本；而 `args`
         // 马上会被移进执行体，因此在移动之前留一份。没有 hook 时不留（零开销）。
         let hook_args = (!hooks.is_empty()).then(|| args.clone());
-        // `wait_task` 自己监听取消信号并走 settle 收尾（认领/交付终态）：外层若用
+        // `background_wait` 自己监听取消信号并走 settle 收尾（认领/交付终态）：外层若用
         // `biased` 的 `cancelled_changed()` 抢先 drop 它，会绕过 settle 让刚结束任务的终态
-        // 从工具结果与会话注入两个出口一起消失。故对 wait_task 让出外层取消竞速。
-        let wait_task_owns_cancel = canonical_name == "wait_task";
+        // 从工具结果与会话注入两个出口一起消失。故对 background_wait 让出外层取消竞速。
+        let background_wait_owns_cancel = canonical_name == "background_wait";
         let result = tokio::select! {
             biased;
             _ = async {
-                if wait_task_owns_cancel {
+                if background_wait_owns_cancel {
                     std::future::pending::<bool>().await
                 } else {
                     sink.cancelled_changed().await
@@ -564,7 +564,7 @@ pub(super) async fn execute_tool_round(
         }
         let outcome =
             result.unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}));
-        // **执行事实**：成功的 `run_command` / `run_background` 落库，作为 `finish_task`
+        // **执行事实**：成功的 `run_command` / `background_run` 落库，作为 `finish_task`
         // 验证门禁的唯一判据来源（见 `crate::engine::verification`）。
         //
         // 为什么在这里：与改动统计同一个位置——只有这一层同时拿到归一化工具名、原始参数、

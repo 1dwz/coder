@@ -1,7 +1,7 @@
 /**
  * 工具卡折叠行标题的唯一判据：从参数里挑出「哪一段文字说清这次调用在做什么」。
  *
- * 命令类卡（`run_command` / `run_background`）优先用模型写的「命令简介」（`description`）：
+ * 命令类卡（`run_command` / `background_run`）优先用模型写的「命令简介」（`description`）：
  * 折叠态只有一行，一长串命令行铺在那里读不出意图（`docs/CONFIGURATION.md` 对这两个工具的
  * 说明也是这个口径）。**没写简介才回落到命令原文**；命令本身在展开区始终逐字可见。
  *
@@ -10,7 +10,7 @@
  */
 
 /** 简介优先的视图（命令类）。其余工具仍按 `TITLE_KEYS` 取目标。 */
-const DESCRIPTION_FIRST = ['run_command', 'run_background']
+const DESCRIPTION_FIRST = ['run_command', 'background_run']
 
 /** 其余工具的目标字段，按优先级取第一个非空字符串。 */
 const TITLE_KEYS = ['path', 'file_path', 'command', 'pattern', 'query', 'objective', 'name', 'url']

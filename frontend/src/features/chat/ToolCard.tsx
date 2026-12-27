@@ -32,10 +32,10 @@ export type ToolData = {
 
 const META: Record<string, { icon: string; verb: string }> = {
   run_command: { icon: '⌘', verb: '执行命令' },
-  run_background: { icon: '⌘', verb: '后台运行' },
-  wait_task: { icon: '⌘', verb: '等待任务' },
-  get_task_output: { icon: '⌘', verb: '读取输出' },
-  kill_task: { icon: '⌘', verb: '终止任务' },
+  background_run: { icon: '⌘', verb: '后台运行' },
+  background_wait: { icon: '⌘', verb: '等待任务' },
+  background_output: { icon: '⌘', verb: '读取输出' },
+  background_kill: { icon: '⌘', verb: '终止任务' },
   write_file: { icon: '✎', verb: '写入文件' },
   edit_file: { icon: '✎', verb: '编辑文件' },
   search_code: { icon: '⌕', verb: '搜索代码' },

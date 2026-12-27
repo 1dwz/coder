@@ -1,18 +1,18 @@
 ---
 name: codex CLI 直接调用
-description: 用 codex CLI 当外部执行器（`run_command` / `run_background` 跑 `codex exec`），或排查「codex exec 不返回 / 卡住 / 拿不到最终正文 / -o 文件是空的」时读：本机路径、可用参数、JSONL 事件形状与四个实测陷阱
+description: 用 codex CLI 当外部执行器（`run_command` / `background_run` 跑 `codex exec`），或排查「codex exec 不返回 / 卡住 / 拿不到最终正文 / -o 文件是空的」时读：本机路径、可用参数、JSONL 事件形状与四个实测陷阱
 summary: codex 是 .cmd 脚本（Rust 里必须 cmd /c）；正文取 stdout 最后一条非空 agent_message（-o 时好时坏）；read-only 沙箱下拿不到写权限；非 git 目录要 --skip-git-repo-check
 ---
 
 # codex CLI 作为外部执行器
 
-适用条件：临时需要**另一个 agent** 干活时，用 `run_command` / `run_background` 起一次
+适用条件：临时需要**另一个 agent** 干活时，用 `run_command` / `background_run` 起一次
 `codex exec`。
 
 > **子代理与它是两回事。** 子代理在本仓是「独立会话里的一个普通 run」（`request_teammate` /
 > `assign_task` / `wait_teammate`，见 `.coder/memory/子代理分发.md`），**不**是专为派 codex 造的中间层；
 > 旧的 `run_subagent`（`crates/app/src/engine/subagent/`，已删除，2026-12 移除，判据见 `docs/DESIGN-codex-parity.md` §3）天生只为一个外部执行器服务。
-> 要让 codex 干活就直接跑命令：结果进工具卡、能回查、能 `kill_task`。
+> 要让 codex 干活就直接跑命令：结果进工具卡、能回查、能 `background_kill`。
 
 ## 本机事实（2026-11-29 实测）
 

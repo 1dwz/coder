@@ -1,4 +1,4 @@
-//! `view` 的回归用例：两条预算的切分与 `wait_task` 回执的截断提示。
+//! `view` 的回归用例：两条预算的切分与 `background_wait` 回执的截断提示。
 
 use super::*;
 use crate::tools::tasks::TaskManager;
@@ -58,7 +58,7 @@ fn fit_side_字节预算先到说清原因() {
     );
 }
 
-/// `wait_task` 回执的截断提示必须在场：只给尾部 20 行而不说明，
+/// `background_wait` 回执的截断提示必须在场：只给尾部 20 行而不说明，
 /// 模型会据此断定「任务成功、没有报错」。
 #[test]
 fn fmt_task_尾部截断要说明() {

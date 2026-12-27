@@ -70,7 +70,7 @@ fn 描述必须点明必填项与至少给一个的组合() {
 
 /// 后台任务三个工具必须提醒「任务只存在进程内存里」。
 ///
-/// 真实数据（本机 data.db）：`wait_task` 13 次失败里 **9 次**是
+/// 真实数据（本机 data.db）：`background_wait` 13 次失败里 **9 次**是
 /// 「工具结果缺失：上次任务中断（进程重启/看门狗重启）」，另有 3 次是 task_id
 /// 不存在/缺失。而三份描述里当时**没有一份**提到任务表住在进程内存里——于是
 /// 只能反复拿旧 id 重试，每次都必然失败。
@@ -80,7 +80,7 @@ fn 后台任务描述必须提醒重启后task_id失效() {
     for t in tools::shell_defs() {
         if !matches!(
             t.name.as_str(),
-            "run_background" | "wait_task" | "get_task_output"
+            "background_run" | "background_wait" | "background_output"
         ) {
             continue;
         }
@@ -97,47 +97,58 @@ fn 后台任务描述必须提醒重启后task_id失效() {
 
 /// 后台任务两个工具的描述必须给同一口径：**启动后接着做别的，不空等**。
 ///
-/// 守的失败模式（操作者观测）：`run_background` 之后模型总是立刻 `wait_task` 干等。
-/// 旧描述写的是「启动后用 wait_task(task_id) 等它」—— 那就是直接引导；而
+/// 守的失败模式（操作者观测）：`background_run` 之后模型总是立刻 `background_wait` 干等。
+/// 旧描述写的是「启动后用 background_wait(task_id) 等它」—— 那就是直接引导；而
 /// 没人在等时任务结束**会自动回注**会话，干等没有意义。
 ///
-/// 反向对照：把 run_background 的描述改回「启动后用 wait_task(task_id) 等它」
+/// 反向对照：把 background_run 的描述改回「启动后用 background_wait(task_id) 等它」
 /// → 本用例第一条断言即红。
 #[test]
-fn 后台任务描述不得引导启动后立刻wait_task() {
+fn 后台任务描述不得引导启动后立刻background_wait() {
     let defs = tools::shell_defs();
     let rb = defs
         .iter()
-        .find(|t| t.name == "run_background")
-        .expect("run_background 描述必须存在");
+        .find(|t| t.name == "background_run")
+        .expect("background_run 描述必须存在");
     let wt = defs
         .iter()
-        .find(|t| t.name == "wait_task")
-        .expect("wait_task 描述必须存在");
+        .find(|t| t.name == "background_wait")
+        .expect("background_wait 描述必须存在");
     assert!(
-        !rb.description.contains("启动后用 wait_task"),
-        "run_background 描述不得把 wait_task 写成启动后的默认动作：{}",
+        !rb.description.contains("启动后用 background_wait"),
+        "background_run 描述不得把 background_wait 写成启动后的默认动作：{}",
         rb.description
     );
     assert!(
-        rb.description.contains("不要立刻 wait_task") && rb.description.contains("依赖"),
-        "run_background 描述必须给出：启动后继续做别的，只有依赖其输出才 wait_task：{}",
+        rb.description.contains("不要立刻 background_wait") && rb.description.contains("依赖"),
+        "background_run 描述必须给出：启动后继续做别的，只有依赖其输出才 background_wait：{}",
         rb.description
     );
     assert!(
         rb.description.contains("自动"),
-        "run_background 描述必须说明任务结束会自动把结果送进会话（不等的理由）：{}",
+        "background_run 描述必须说明任务结束会自动把结果送进会话（不等的理由）：{}",
         rb.description
     );
     assert!(
         wt.description.contains("只在后续步骤确实依赖"),
-        "wait_task 描述必须写明它只在真依赖时才调：{}",
+        "background_wait 描述必须写明它只在真依赖时才调：{}",
         wt.description
     );
     assert!(
         wt.description.contains("不是失败"),
-        "wait_task 描述必须写明超时返回的是进展读数而非失败：{}",
+        "background_wait 描述必须写明超时返回的是进展读数而非失败：{}",
         wt.description
+    );
+    // 长任务目标态（2026-12-28）：一次等到终态，不拿默认 120s 反复轮询。
+    assert!(
+        wt.description.contains("timeout_secs=0") && wt.description.contains("反复轮询"),
+        "background_wait 描述必须写明长任务一次等到终态（timeout_secs=0 / 显式预计秒数），不得默认轮询：{}",
+        wt.description
+    );
+    assert!(
+        rb.description.contains("timeout_secs=0"),
+        "background_run 描述必须把长任务的一次性等待写法写给模型：{}",
+        rb.description
     );
 }
 

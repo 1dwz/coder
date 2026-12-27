@@ -164,7 +164,7 @@ pub(crate) fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>, ids: &mut 
             }
         }
     }
-    // 序列末尾：最后一个 assistant 的调用结果缺失（会话中断，如 wait_task 300s 后断开）
+    // 序列末尾：最后一个 assistant 的调用结果缺失（会话中断，如 background_wait 300s 后断开）
     if !pending.is_empty() {
         let placeholders = build_placeholders(&pending);
         tracing::warn!(

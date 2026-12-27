@@ -314,7 +314,7 @@ function BackgroundTasks() {
         <div className="set__rowmain">
           <h3>后台任务</h3>
           <p>
-            run_background 启动的 shell 进程（本次进程启动以来；重启即清空）。终止会结束整个进程树。
+            background_run 启动的 shell 进程（本次进程启动以来；重启即清空）。终止会结束整个进程树。
           </p>
         </div>
         <Button size="sm" tone="ghost" onClick={reload}>

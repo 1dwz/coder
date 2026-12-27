@@ -25,9 +25,13 @@ use super::*;
 ///   `runs.status` 六态 CHECK 与六条真实查询用到的索引。旧计数下每次升版都走
 ///   「归档 + 重建」，2026-12-09 那次 v16→v17 就是这样把用户数据归档成
 ///   `data.db.rebuild-<stamp>` 的——**这条口径已被迁移链取代**。
-/// - **v2（本次）**：给五个封闭集合补 CHECK（`messages.role`、`scheduled_tasks.kind` /
+/// - **v2**：给五个封闭集合补 CHECK（`messages.role`、`scheduled_tasks.kind` /
 ///   `enabled`、`run_inputs.consumed`、`run_execs.ok`），把「拼错的值静默失效」挡在写入侧。
-pub(crate) const SCHEMA_VERSION: i64 = 2;
+/// - **v3**：后台工具改名的**一次性数据迁移**（`background_run` / `background_wait` /
+///   `background_output` / `background_kill`）：重写历史 `messages.tool_name` /
+///   `messages.tool_calls` / `run_events.payload` / `run_execs.tool`，并顺带做一次库优化。
+///   不做运行时兼容：新代码只认新名，旧名由这一步在启动前抹平。
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 
 /// 归档旧库副本，返回时间戳。
 ///
@@ -136,6 +140,20 @@ impl Db {
                 snapshot = ?report.snapshot,
                 "数据库已升级到当前版本"
             );
+        }
+
+        // 迁移/改写数据后的查询规划器统计（SQLite 自己决定 ANALYZE 哪些索引）。
+        // 失败只记 debug：它只是优化，不影响库可用性。
+        if let Err(e) = conn.execute_batch("PRAGMA optimize") {
+            tracing::debug!("启动期 PRAGMA optimize 失败（不影响启动）: {e}");
+        }
+        // 数据迁移后的一次性整库压缩（回收改名重写留下的空闲页，真正把文件缩小）。
+        // 与其它启动维护同口径：失败只 warn，不阻断启动（下一次周期维护会兜底）。
+        if report.migrated {
+            match conn.execute_batch("VACUUM") {
+                Ok(()) => tracing::info!("迁移后已完成整库 VACUUM 优化"),
+                Err(e) => tracing::warn!("迁移后 VACUUM 优化失败（库仍可用，周期维护重试）: {e:#}"),
+            }
         }
 
         // 建表 → 建索引在 `migrations::prepare` 里已按分支各跑过一遍（它的每一支都以

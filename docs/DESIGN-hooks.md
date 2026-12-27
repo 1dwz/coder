@@ -64,7 +64,7 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, timeout, async, onFailur
 
 | 本仓 | claude |
 | --- | --- |
-| `run_command` / `run_background` | `Bash` |
+| `run_command` / `background_run` | `Bash` |
 | `write_file` | `Write`、`apply_patch`（codex） |
 | `edit_file` | `Edit`、`apply_patch`（codex） |
 | `read_file` | `Read` |

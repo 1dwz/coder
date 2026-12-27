@@ -97,7 +97,7 @@ fn 输出被裁剪时提示可查完整输出() {
     f.output_truncated = true;
     let t = render_finish_text(&f);
     assert!(
-        t.contains("get_task_output"),
+        t.contains("background_output"),
         "必须给出查看完整输出的途径: {t}"
     );
 }

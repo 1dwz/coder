@@ -198,7 +198,7 @@ pub struct EnvFacts {
     pub arch: String,
     /// 命令执行口径里的 shell 名（`shell` 属性用）。
     ///
-    /// 目前恒为 `"pwsh"`：`run_command` / `run_background` 固定走 `pwsh`，没有第二个选项。
+    /// 目前恒为 `"pwsh"`：`run_command` / `background_run` 固定走 `pwsh`，没有第二个选项。
     /// 将来若真出了别的执行壳，从这里改一处即可——属性与正文同源。
     pub shell: String,
     /// 模型展示名（未解析到模型、或名字为空时为空串）。
