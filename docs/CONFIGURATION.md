@@ -784,7 +784,7 @@ LAN 上另一台设备提交的任务同样要挡住。
 
 #### 前端（2026-12 前端重写后）
 
-输入区「⋯」二级菜单里有一个 `压缩上下文` 项（`frontend/src/features/chat/Composer.tsx` 的 `compact()`）；
+输入区工具栏上平铺的 `压缩上下文` chip（`frontend/src/features/chat/Composer.tsx` 的 `compact()`）；
 `busy` 或任务运行中时禁用。点击先调用 `api.compactPreview`（`GET /api/sessions/:id/compact`）：
 `active_run=true` 时直接提示有任务在运行并停止；否则在输入区上方显示估算读数（`est_tokens` /
 `context_window` / `message_count`），再调用 `api.compactNow`（`POST /api/sessions/:id/compact`，未设显式超时）。
@@ -1044,10 +1044,17 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      `roleDefinition` / `whenToUse` / `customInstructions` 拆回三段，并保留 `description` /
      `allowedMcpServers` / 空 `groups`，导回去不会多出两层标题、也不会把「无工具」变成「不限制」。
      多模式手写 YAML 可被只读发现，但界面删除只收单模式文件，避免改写用户原文。
-   - **前端入口（设置 → 角色，`frontend/src/features/settings/sections/Agents.tsx`）**：角色行提供
+   - **前端入口（两处，判据共用 `frontend/src/features/chat/role-menu.ts` 一份）**：
+     ① **输入区「◈ 角色：<名称>」chip**（`frontend/src/features/chat/RoleMenu.tsx`，与「会话模型」chip 同形态）
+     打开向上展开的弹层：只列**入口角色**（`entry`/`selectable` 为 false 的专业角色不出现），当前项高亮标「当前」，
+     行尾显示受限徽标（无工作区工具 / 无 MCP）或「外部」；点一行即 `POST /api/agents/select`（带 `session_id`，
+     只改这一条会话）。已锁定的会话里所有行不可点、头部写明「本会话已开始，角色已锁定」，chip 读数带「· 已锁定」；
+     底栏「⚙ 角色管理」跳设置 → 角色。清单只在弹层打开时拉（`GET /api/agents?session_id=`），不做常驻轮询。
+     ② **设置 → 角色**（`frontend/src/features/settings/sections/Agents.tsx`）：角色行提供
      「看正文」（`GET /api/agents/:id/body`）、「导出」（`GET /api/agents/:id/export`，下载 YAML；
-     不能下载时展开 YAML）、外部角色「删除」（二次确认，`DELETE /api/agents/:id`）、「选用」/ 已锁提示；
-     顶部「导入 YAML」展开文本域 + `overwrite` 勾选 → `POST /api/agents/import`。
+     不能下载时展开 YAML）、外部角色「删除」（二次确认，`DELETE /api/agents/:id`）、「选用」（带会话）/ 已锁提示、
+     **「设为默认」**（不带 `session_id`，改新会话的起步身份，与「选用」是两条互不影响的写入）；
+     非入口角色标「仅派发」且不给「选用」按钮；顶部「导入 YAML」展开文本域 + `overwrite` 勾选 → `POST /api/agents/import`。
    - **会话级且开口即锁**：首条 user 消息落库后切换返回 409——system 是请求的第一个 token，
      历史是在另一个身份下生成的。
    - 换角色只影响 `role`；规则 / 记忆 / 能力清单 / 环境照常注入，**没有东西能压过它**
@@ -1309,7 +1316,7 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
 
 ### 「优化指令」按钮
 
-输入区「⋯」二级菜单里有「优化指令」：把当前草稿交给模型改写一次，
+输入区工具栏上平铺的「优化指令」chip：把当前草稿交给模型改写一次，
 结果**回填输入框**，发不发送仍由你决定。
 
 > **当前前端（2026-12 重写后）**：`Composer.tsx::polish()` 只把返回的 `r.instruction` 回填并显示
