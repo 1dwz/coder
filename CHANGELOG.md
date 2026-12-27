@@ -1,5 +1,33 @@
 # 变更记录
 
+- **会话级思考强度切换（模型弹窗）与前一轮 UI 一同上线（2026-12-27）**。
+
+  1. 新增**会话级思考等级覆盖**：设置键 `session_thinking`（`{会话 id → 等级}`，与 `session_models` 同形式）、
+     端点 `POST /api/sessions/:id/thinking`（空串 = 清除；未知等级 400）、会话 DTO 带 `thinking_level`。
+     生效链改为 **会话级 → 模型级 → 全局默认 → 不发送**（`thinking_plan_for` 加 `session_id`）。
+     删除会话 / 队友回收 / 定时任务收回空会话 / 启动维护四路都清理残留。
+  2. 输入区模型切换弹窗新增「思考强度」滑轨（圆点选等级，当前项放大发；有会话覆盖时出现
+     「跟随默认」清除）；chip 显示 `⚡ 模型名 · 思考强度 ▾`。模型行加模型级「思考 <等级>」徽标。
+  3. 测试：`全局默认思考等级只在模型未单独指定时生效` 补会话覆盖/隔离/清除断言；新增
+     端点级 `会话思考等级可设可清且列表dto回显`。
+
+- **模型思考配置 UI 与模型切换弹窗重做（2026-12-27）**。
+
+  1. **编辑模型弹窗新增「思考配置（可选）」**（`ModelForm.tsx`）：思考等级（空 = 跟随全局默认）、
+     思考参数格式（`auto` 等）、`reasoning_effort` 发送策略（`auto`/`on`/`off`）、
+     支持的思考等级 `thinking_map`（文本，如 `off=none,low,high,max`，留空 = 默认 `off..high`）；
+     可选项取自 `/api/settings` 的 `thinking.{levels,formats,effort_modes}`，前端不硬编码等级表；
+     模型在 `thinking.degraded` 里时显示降级提示。`types.ts` 补 `ModelCfg.thinking_map/thinking_format/effort_mode`
+     与 `ThinkingOptions`。
+  2. **设置 → 模型**：顶部新增「全局默认思考等级」下拉（写 `thinking_level`）；列表行加
+     `思考 <等级>` 与「思考降级」徽标。
+  3. **输入区模型切换弹窗重做**（`ModelMenu.tsx` + `composer.css`）：头部标题/提示/关闭 → 搜索框
+     （名称/上游 id，带 `N/总数` 计数）→ 可滚列表（「跟随默认」显示全局默认；每行两行文案：名称、
+     上游 id · 窗口，右侧默认/视觉/思考降级徽标，当前项 accent 侧条 + ✓，打开自动滚到当前项）→
+     底栏当前会话模型；Esc / 点外部关闭，打开聚焦搜索框；chip 加状态点与 ▾。
+  4. 修 `put_settings` 保存时清理思考降级记忆用错键：降级按上游 model id 记，保存时只清了显示名；
+     现在 `name` 与 `model` 两个都清。
+
 - **模型发现同步本机网关新 `/v1/models` 格式（2026-12-27）**。
 
   本机网关（3099）把模型元数据提到顶层：`max_input_tokens` / `max_output_tokens`（LiteLLM 别名）、

@@ -6,4 +6,6 @@
 pub(crate) mod session_models;
 /// 会话级角色选择：与模型选择同属「按会话解析」。
 pub(crate) mod session_roles;
+/// 会话级思考等级覆盖（`session_thinking`，与 `session_models` 同形式）。
+pub(crate) mod session_thinking;
 pub(crate) mod settings;

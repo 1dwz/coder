@@ -738,8 +738,11 @@ pub(in crate::api::routes) async fn put_settings(
             }
             // 用户改了模型配置 → 清掉这些模型的「思考参数被上游拒绝」记忆，
             // 重新给一次机会（否则改了格式/等级，降级记忆还在，新配置永远不会被尝试）。
+            // 降级记忆按**上游 model id**（`cfg.model`）记，显示名不一定是同一个字符串，
+            // 所以两个都清（只清 `name` 时改名后的那条永远解不了降级）。
             for m in &incoming {
                 crate::model::llm::forget_thinking_rejection(&m.name);
+                crate::model::llm::forget_thinking_rejection(&m.model);
             }
         } else if let Some(active) = &req.llm_active {
             // 仅切换当前模型。

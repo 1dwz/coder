@@ -674,6 +674,10 @@ async fn maintenance_round(state: &SharedState) -> Result<(), String> {
                     crate::config::session_models::prune_orphans(&state.db, &alive),
                 ),
                 (
+                    "会话级思考等级",
+                    crate::config::session_thinking::prune_orphans(&state.db, &alive),
+                ),
+                (
                     "会话级角色",
                     crate::config::session_roles::prune_orphans(&state.db, &alive),
                 ),

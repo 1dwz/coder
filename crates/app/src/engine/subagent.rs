@@ -179,6 +179,9 @@ fn drop_fresh_teammate(state: &SharedState, child_id: &str) {
             if let Err(e) = crate::config::session_models::remove(&state.db, child_id) {
                 tracing::warn!(child = %child_id, "收回未启动队友会话后清理模型绑定失败: {e:#}");
             }
+            if let Err(e) = crate::config::session_thinking::remove(&state.db, child_id) {
+                tracing::warn!(child = %child_id, "收回未启动队友会话后清理思考等级失败: {e:#}");
+            }
             tracing::info!(child = %child_id, "队友申请未启动，已收回刚建出的空会话");
         }
         Err(e) => {
@@ -754,6 +757,9 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
     }
     if let Err(e) = crate::config::session_models::remove(&state.db, &child.id) {
         tracing::warn!(child = %child.id, "队友已删除，但会话级模型残留剔除失败: {e:#}");
+    }
+    if let Err(e) = crate::config::session_thinking::remove(&state.db, &child.id) {
+        tracing::warn!(child = %child.id, "队友已删除，但会话级思考等级残留剔除失败: {e:#}");
     }
     if let Err(e) = crate::config::session_roles::remove(&state.db, &child.id) {
         tracing::warn!(child = %child.id, "队友已删除，但会话级角色残留剔除失败: {e:#}");

@@ -145,22 +145,6 @@ impl ModelCfg {
         self.source = self.source.trim().to_string();
     }
 
-    /// 由本模型配置算出思考发送计划（等级 / 格式 / effort 的映射规则全在 [`crate::model::thinking`]）。
-    ///
-    /// 为什么放在这里而不是 `thinking::Plan::from_model`：后者会让 `thinking` 反向依赖
-    /// `settings` 的 `ModelCfg`，而两者本就互引成环（`normalize` 又要调 `thinking` 的解析器）。
-    /// 类型属于 settings、规则属于 thinking，所以方向只能是 settings → thinking。
-    pub fn thinking_plan(&self) -> crate::model::thinking::Plan {
-        crate::model::thinking::plan(
-            &self.thinking_level,
-            &self.thinking_map,
-            &self.thinking_format,
-            &self.effort_mode,
-            &self.base_url,
-            &self.model,
-        )
-    }
-
     /// 该模型是否可用于调用：Base URL 为空视作未配置（不参与调用）。
     pub fn is_usable(&self) -> bool {
         !self.base_url.trim().is_empty()
@@ -381,22 +365,33 @@ pub fn default_thinking_level(db: &Db) -> String {
         .unwrap_or_default()
 }
 
-/// 某个模型**真正生效**的思考发送计划（层级：模型级 → 全局默认 → 不发送）。
+/// 某个模型**真正生效**的思考发送计划（层级：会话级覆盖 → 模型级 → 全局默认 → 不发送）。
 ///
 /// **唯一入口**：主对话（`agent::load_llm_config`）与手动压缩
 /// （`agent::manual_compaction::llm_config_for`）都必须调它，不要自己拼
-/// `cfg.thinking_plan()`——那样全局默认对那条路径静默失效，而界面上「思考等级」
+/// `thinking::plan(...)`——那样会话级 / 模型级 / 全局默认对那条路径静默失效，而界面上「思考等级」
 /// 看起来是设过的。
 ///
-/// 为什么全局默认只替换**等级**、`thinking_map` / `thinking_format` / `effort_mode`
+/// 会话级覆盖（`session_thinking`，输入区模型弹窗里的「思考强度」）排在模型级之前：那里写的是
+/// 「这个会话这一轮想多用力」，比静态的模型默认更接近用户当下的意图；空 = 未覆盖。
+///
+/// 为什么会话级 / 全局默认只替换**等级**、`thinking_map` / `thinking_format` / `effort_mode`
 /// 仍取模型自己的：等级是「这一轮想多用力」，是用户对当前任务的偏好，可以全局一个值；
 /// 后三个是「这个上游怎么认字段」的适配事实，逐模型不同，全局覆盖会把另一家网关的
 /// 配置带过去——发出去的字段被上游静默忽略，比不发更难排查。
-pub fn thinking_plan_for(db: &Db, cfg: &ModelCfg) -> crate::model::thinking::Plan {
-    if !cfg.thinking_level.trim().is_empty() {
-        return cfg.thinking_plan();
-    }
-    let level = default_thinking_level(db);
+pub fn thinking_plan_for(
+    db: &Db,
+    cfg: &ModelCfg,
+    session_id: Option<&str>,
+) -> crate::model::thinking::Plan {
+    let level = session_id
+        .and_then(|sid| crate::config::session_thinking::get(db, sid))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let m = cfg.thinking_level.trim();
+            (!m.is_empty()).then(|| m.to_string())
+        })
+        .unwrap_or_else(|| default_thinking_level(db));
     if level.is_empty() {
         return crate::model::thinking::Plan::follow();
     }

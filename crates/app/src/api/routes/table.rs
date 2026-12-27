@@ -26,6 +26,8 @@ pub fn router() -> Router<SharedState> {
         // 回答同一个问题（`routeCoverage` 会把「后端有、前端零调用点」判红）。
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/sessions/:id/model", post(set_session_model))
+        // 会话级思考等级覆盖（输入区模型弹窗的「思考强度」）：空串 = 清除、回退模型级/全局。
+        .route("/api/sessions/:id/thinking", post(set_session_thinking))
         .route("/api/sessions/:id/rename", post(rename_session))
         // 重新生成会话标题：一次辅助 LLM 调用（`settings::Purpose::Title` 那条链），
         // 不建 run、不写消息。与 `/rename` 分开是因为两者语义相反——`/rename` 写用户

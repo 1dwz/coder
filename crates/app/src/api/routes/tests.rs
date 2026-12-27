@@ -1990,6 +1990,7 @@ async fn 列表dto必须带会话模型且与session_dto同源() {
         &s,
         crate::workspace::workspaces::dir_exists(&s.cwd),
         Some("GLM-5.3"),
+        None,
     );
     assert_eq!(
         row["model"], dto["model"],
@@ -1997,6 +1998,94 @@ async fn 列表dto必须带会话模型且与session_dto同源() {
     );
     assert_eq!(row["cwd_exists"], dto["cwd_exists"]);
     assert_eq!(row["title"], dto["title"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 会话级思考等级：`POST /api/sessions/:id/thinking` 可设可清，且列表 DTO 回显。
+///
+/// 守的失败模式：前端弹窗点了思考强度、请求成功，但 DTO 不带这个字段 → 刷新后
+/// chip 又变回旧等级（同一个会话两处形状不同，消费者只能猜）。
+/// 非法等级必须 400：当成「未指定」会静默发错思考参数，而界面看起来已经设过了。
+#[tokio::test]
+async fn 会话思考等级可设可清且列表dto回显() {
+    let (state, dir) = crate::test_support::state("session-thinking");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    // ① 非法等级 → 400
+    let resp = set_session_thinking(
+        State(state.clone()),
+        axum::extract::Path(sid.clone()),
+        axum::Json(SessionThinkingReq {
+            level: "ultra".into(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "未知等级不得静默当未指定"
+    );
+
+    // ② 设合法等级（带空白）→ 200 + 归一后的标准名
+    let resp = set_session_thinking(
+        State(state.clone()),
+        axum::extract::Path(sid.clone()),
+        axum::Json(SessionThinkingReq {
+            level: " High ".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = crate::test_support::json_body(resp).await;
+    assert_eq!(v["level"], "high", "等级必须归一成标准写法: {v}");
+
+    // ③ 列表 DTO 必须回显
+    let resp = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: None }),
+    )
+    .await;
+    let rows = crate::test_support::json_body(resp).await;
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == serde_json::json!(sid))
+        .expect("列表里必须有这个会话")
+        .clone();
+    assert_eq!(
+        row["thinking_level"], "high",
+        "列表 DTO 必须回显会话思考等级"
+    );
+
+    // ④ 空串 = 清除；字段仍存在且为 null（不是整键缺失）
+    let resp = set_session_thinking(
+        State(state.clone()),
+        axum::extract::Path(sid.clone()),
+        axum::Json(SessionThinkingReq {
+            level: String::new(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = list_sessions(
+        State(state.clone()),
+        Query(ListSessionsQuery { limit: None }),
+    )
+    .await;
+    let rows = crate::test_support::json_body(resp).await;
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == serde_json::json!(sid))
+        .unwrap();
+    assert!(
+        row.get("thinking_level").is_some(),
+        "必须带 thinking_level 字段（可以为 null）: {row}"
+    );
+    assert!(row["thinking_level"].is_null(), "清除后应为 null: {row}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4022,7 +4111,7 @@ fn 会话dto带出派发者以便前端过滤子代理会话() {
         updated_at: "2026-01-01T00:00:00+08:00".into(),
         parent_session_id: Some("parent-1".into()),
     };
-    let dto = super::sessions::session_dto(&s, true, None);
+    let dto = super::sessions::session_dto(&s, true, None, None);
     assert_eq!(dto["parent_session_id"], "parent-1");
     // 顶层会话：字段必须**存在且为 null**，不是缺席——缺席让前端分不清「旧后端」与
     // 「这是个顶层会话」，而两种情况该有的处理正相反。
@@ -4030,7 +4119,7 @@ fn 会话dto带出派发者以便前端过滤子代理会话() {
         parent_session_id: None,
         ..s
     };
-    let dto2 = super::sessions::session_dto(&top, true, None);
+    let dto2 = super::sessions::session_dto(&top, true, None, None);
     assert_eq!(dto2["parent_session_id"], serde_json::Value::Null);
 }
 

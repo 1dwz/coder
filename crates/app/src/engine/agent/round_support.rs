@@ -305,10 +305,10 @@ pub(crate) async fn load_llm_config(
     // 归一责任全在 `crate::model::thinking`（等级按模型能力收敛 + 格式探测 + 预算按答案空间收敛），
     // 调用点不需要知道任何映射规则。
     //
-    // 取 `thinking_plan_for` 而不是 `cfg.thinking_plan()`：前者还要看全局默认等级
-    // （`settings::THINKING_LEVEL_KEY`）。少这一层，用户在设置页设的「默认思考等级」
+    // 取 `thinking_plan_for` 而不是自己拼 `thinking::plan(cfg...)`：前者还要看会话级覆盖与全局默认等级
+    // （`settings::THINKING_LEVEL_KEY`）。少这一层，用户设的「思考强度 / 默认等级」
     // 对主对话完全无效——而那正是逐个模型填 40 行的替代方案。
-    let thinking = crate::config::settings::thinking_plan_for(&state.db, &cfg);
+    let thinking = crate::config::settings::thinking_plan_for(&state.db, &cfg, Some(session_id));
     // 自述事实必须在把字段 move 进 `LlmConfig` **之前**投影（`identity()` 借用整个 cfg）。
     let identity = cfg.identity();
     let mut llm = cfg.to_llm_config(cfg.max_tokens, thinking);

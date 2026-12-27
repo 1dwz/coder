@@ -31,6 +31,8 @@ export type SessionRow = {
   created_at: string
   updated_at: string
   model: string | null
+  /** 会话级思考等级覆盖（`POST /api/sessions/:id/thinking`）；null = 跟随模型级 / 全局默认。 */
+  thinking_level: string | null
   parent_session_id: string | null
   active_run: RunBrief | null
   queued: number
@@ -103,7 +105,22 @@ export type ModelCfg = {
   max_tokens: number
   vision: boolean
   thinking_level: string
+  /** 支持的思考等级白名单（`off,low,high` 或 `off=none,low`；空 = 未声明 = 默认 off..high）。 */
+  thinking_map: string
+  /** 思考参数的发送格式（`auto` / `openai` / `deepseek` …）。 */
+  thinking_format: string
+  /** `reasoning_effort` 三态（`auto` / `on` / `off`）。 */
+  effort_mode: string
   source?: string
+}
+
+/** 思考配置的可选项与降级状态（`routes/settings.rs::ThinkingOptions`，后端下发）。 */
+export type ThinkingOptions = {
+  levels: string[]
+  formats: string[]
+  effort_modes: string[]
+  /** 思考参数被上游 4xx 拒绝、已自动降级的**上游 model id**。 */
+  degraded: string[]
 }
 
 export type Settings = {
@@ -113,6 +130,7 @@ export type Settings = {
   llm_title_model: string
   llm_polish_model: string
   thinking_level: string
+  thinking: ThinkingOptions
   lan_enabled: boolean
   lan_urls: string[]
   lan_token: string

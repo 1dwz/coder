@@ -3,10 +3,17 @@
  *
  * 只做「把一条草稿改完整」这件事；写库、默认模型回落、同步记账都归后端（服务端是权威），
  * 保存成功与否由调用方通过 `err` / 关闭弹窗来表达。
+ *
+ * 思考相关字段有四层（都落在同一条 `ModelCfg` 上）：
+ * - `thinking_level`：这个模型默认用哪一档（空 = 跟随全局默认）；
+ * - `thinking_map`：白名单 + `等级=上游取值`（空 = 未声明 = 默认 off..high）；
+ * - `thinking_format`：发给上游的字段写法（`auto` = 按地址/模型探测）；
+ * - `effort_mode`：是否发 `reasoning_effort`（`auto` = 探测）。
+ * 可选项由后端 `/api/settings` 的 `thinking` 下发，前端不硬编码等级/格式表。
  */
 import { useState } from 'react'
 
-import type { ModelCfg } from '../../../api/types'
+import type { ModelCfg, ThinkingOptions } from '../../../api/types'
 import { Button, Field, Modal } from '../../../components/kit'
 
 export function ModelForm({
@@ -15,6 +22,8 @@ export function ModelForm({
   taken,
   busy,
   err,
+  thinking,
+  globalThinkingLevel,
   onCancel,
   onSubmit,
 }: {
@@ -26,6 +35,10 @@ export function ModelForm({
   busy: boolean
   /** 保存失败时由调用方回传的服务端文案。 */
   err: string | null
+  /** 后端下发的思考可选项（等级/格式/effort 三态/已降级模型）。 */
+  thinking: ThinkingOptions
+  /** 当前全局默认思考等级（空串 = 未指定）。 */
+  globalThinkingLevel: string
   onCancel: () => void
   onSubmit: (m: ModelCfg) => void
 }) {
@@ -47,8 +60,19 @@ export function ModelForm({
       return
     }
     setLocal(null)
-    onSubmit({ ...d, name, base_url: d.base_url.trim(), model: d.model.trim() })
+    onSubmit({
+      ...d,
+      name,
+      base_url: d.base_url.trim(),
+      model: d.model.trim(),
+      thinking_map: d.thinking_map.trim(),
+      thinking_format: d.thinking_format || 'auto',
+      effort_mode: d.effort_mode || 'auto',
+    })
   }
+
+  const degraded =
+    thinking.degraded.includes(d.model) || thinking.degraded.includes(d.name)
 
   return (
     <Modal
@@ -116,6 +140,75 @@ export function ModelForm({
             onChange={(e) => set('max_tokens', Number(e.target.value) || 0)}
           />
         </Field>
+
+        <div className="modelform__group">
+          <span className="modelform__grouphead">思考配置（可选）</span>
+          <div className="set__grid">
+            <Field
+              label="思考等级"
+              hint={`不指定 = 跟随全局默认（${globalThinkingLevel || '未设置'}）`}
+            >
+              <select
+                value={d.thinking_level}
+                onChange={(e) => set('thinking_level', e.target.value)}
+              >
+                <option value="">跟随全局默认</option>
+                {thinking.levels.map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field
+              label="思考参数格式"
+              hint="auto = 按 Base URL 与模型 id 探测上游写法"
+            >
+              <select
+                value={d.thinking_format || 'auto'}
+                onChange={(e) => set('thinking_format', e.target.value)}
+              >
+                {thinking.formats.map((f) => (
+                  <option key={f} value={f}>
+                    {f}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field
+              label="reasoning_effort 发送策略"
+              hint="auto = 按上游探测；on 总是发送；off 从不发送"
+            >
+              <select
+                value={d.effort_mode || 'auto'}
+                onChange={(e) => set('effort_mode', e.target.value)}
+              >
+                {thinking.effort_modes.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field
+              label="支持的思考等级（thinking_map）"
+              hint="留空 = 默认支持除 xhigh/max 外的全部；非空即白名单，如 off=none,low,high,max"
+            >
+              <input
+                type="text"
+                value={d.thinking_map}
+                onChange={(e) => set('thinking_map', e.target.value)}
+                placeholder="off=none,low,high,max"
+                spellCheck={false}
+              />
+            </Field>
+          </div>
+          {degraded ? (
+            <p className="notice notice--warn">
+              该模型最近一次带思考参数的请求被上游拒绝，已自动降级为不发送。保存本表单后会重新尝试。
+            </p>
+          ) : null}
+        </div>
       </div>
       <label className="modelcheck">
         <input

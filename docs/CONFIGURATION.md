@@ -154,8 +154,8 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 **去掉思考参数再发一次**（只降一次）；第二次仍失败就返回第二次的错误。
 被拒一次即记住（`llm::mark_thinking_rejected`，FIFO 上限 64），后续请求直接按「不发送」构造，
 不再每个请求先白撞一次 4xx；保存模型设置会清掉该记忆（重新给一次机会）。
-降级状态随 `GET /api/settings` 的 `thinking.degraded` 下发（旧树设置页展示为「思考降级」徽标；当前前端未展示，
-**静默降级必须可见**这条要求仍应保留）。
+降级状态随 `GET /api/settings` 的 `thinking.degraded` 下发；设置 → 模型列表行与输入区模型弹窗
+均显示「思考降级」徽标（旧树只有设置页有，当前前端已补齐；**静默降级必须可见**这条要求仍应保留）。
 
 **另修一处静默丢数据**：部分网关用 `reasoning` 而不是 `reasoning_content` 返回思考，
 客户端现在并列解析两者（`StreamDelta`），否则那些模型的思考内容永远为空、
@@ -191,9 +191,22 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
   `[24,48,96,192,384]`；配置了空数组时按缺省表处理。档位只按这张表倒数，**与** `/goal` 的
   轮次上限是两套东西（Qoder 的 turn budget 取 run 级「Max Turns Per Run」，Coder 没有这个上限，因此不截断档位表）。
 
-**会话级模型选择的生效时机**：当前前端在**输入区**的模型 chip（`frontend/src/features/chat/ModelMenu.tsx`，
-显示「跟随默认」或当前模型名）打开下拉，只作用**当前会话**（`POST /api/sessions/:id/model`）。选项为
-「跟随默认」与每个已配置的模型：选「跟随默认」提交空串，清除本会话的显式指定，回退到 `llm_active`。
+**会话级模型选择的生效时机**：当前前端在**输入区**的模型 chip（`frontend/src/features/chat/ModelMenu.tsx`）
+打开弹窗，只作用**当前会话**（`POST /api/sessions/:id/model`）。选项为「跟随默认」与每个已配置的模型；
+选「跟随默认」提交空串，清除本会话的显式指定，回退到 `llm_active`。
+
+**会话级思考等级（2026-12-27 加，同一个弹窗内的「思考强度」滑轨）**：生效链为
+**会话级覆盖 → 模型级 `thinking_level` → 全局默认 `thinking_level` → 不发送**（唯一实现
+`settings::thinking_plan_for`）。会话级覆盖存 settings 键 `session_thinking`（JSON 对象，
+与 `session_models` 同形式），端点：
+
+| 端点 | 说明 |
+| --- | --- |
+| `POST /api/sessions/:id/thinking` | 请求体 `{level}`：`off`…`max` 的标准名（带空白也归一）；空串 = 清除覆盖；未知值 400。返回 `{ok, level}` |
+
+会话 DTO（`GET /api/sessions`）带 `thinking_level` 字段（null = 未覆盖）。chip 显示
+`⚡ 模型名 · 思考强度 ▾`；弹窗里点圆点即写会话覆盖，有覆盖时出现「跟随默认」按钮清除。
+会话删除 / 队友回收 / 启动维护兜底回收 ≈ 都会清理 `session_thinking` 里的残留条目。
 
 > **2026-12 前端重写后**：旧树的顶栏模型下拉、「跟随默认（<默认模型名>）」后缀、失效模型的告警色标记
 > 均已随重写删除（当前 `ModelMenu.tsx` 只列模型名与上游 id；后端 `resolve_model` 静默跳过失效模型的口径仍成立）。
@@ -210,8 +223,9 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 
 ### 1.1.3 模型编辑界面：端点分组 + 一张表单（改完就落盘）
 
-> **当前前端（2026-12 重写后）的实际界面**：`frontend/src/features/settings/sections/Models.tsx` 是一个简化的模型列表编辑表单（名称 / 上游 Model ID / Base URL / API key / 上下文窗口 / 输出上限，带「默认」单选、「＋ 添加模型」、删除行与一次性的「保存」按钮，保存时 `PUT /api/settings`）。
-> 下文的端点分组、用途绑定下拉、失效引用清除、思考等级勾选组、能力徽标与「同步本机网关」按钮均为旧树界面或后端已有接口，当前界面**未实现**；后端设置键与端点仍按下文/代码。
+> **当前前端（2026-12 重写后）的实际界面**：`frontend/src/features/settings/sections/Models.tsx` 是模型列表视图：顶部「当前默认模型」摘要 + 「全局默认思考等级」下拉，每行名称 / 徽标（默认、视觉、思考 <等级>、思考降级、自动同步）/ 元信息与行内操作（设为默认 / 编辑 / 删除），底部「＋ 添加模型」；编辑在弹窗 `ModelForm.tsx`（名称 / 上游 Model ID / Base URL / API key / 上下文窗口 / 输出上限 / 视觉，以及「思考配置（可选）」：思考等级、思考参数格式、reasoning_effort 发送策略、支持的思考等级 `thinking_map`，模型在降级名单里时给出提示）。
+> 下文的端点分组、用途绑定下拉、失效引用清除、思考等级勾选组与「同步本机网关」按钮均为旧树界面或后端已有接口，当前界面**未实现**；后端设置键与端点仍按下文/代码。
+> 会话级模型切换在输入区 chip 打开的弹窗（`frontend/src/features/chat/ModelMenu.tsx`）：搜索框（名称 / 上游 id，带计数）、「跟随默认」（显示当前全局默认）+ 每模型两行文案（名称、上游 id · 窗口）与徽标（默认 / 视觉 / 思考降级）、当前项 accent 侧条与 ✓、打开时自动滚到当前项、底栏当前会话模型；Esc 或点外部关闭，只作用当前会话。
 
 设置页「模型」分区（键 `models`）分三块：**用途绑定**（每用途一行：用途 / 绑定下拉 /
 「实际生效」/ 状态徽标，按列对齐）→ **模型库**（按端点分组：组头是主机 + 协议 +

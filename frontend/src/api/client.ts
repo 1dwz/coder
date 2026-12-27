@@ -127,6 +127,12 @@ export const api = {
     post<{ ok: boolean; model?: string | null }>(`/api/sessions/${encodeURIComponent(id)}/model`, {
       model,
     }),
+  /** 会话级思考等级覆盖；空串 = 清除（回退模型级 / 全局默认）。 */
+  setSessionThinking: (id: string, level: string) =>
+    post<{ ok: boolean; level?: string | null }>(
+      `/api/sessions/${encodeURIComponent(id)}/thinking`,
+      { level },
+    ),
 
   messages: (id: string) =>
     get<{ messages: Msg[]; pending_inputs?: Msg[] }>(

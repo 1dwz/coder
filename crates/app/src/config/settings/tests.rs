@@ -249,6 +249,7 @@ fn 已删的旧思考字段不再影响读取() {
 /// 模型设置驱动：这条用例钉住「设置里的四个字符串 θ 真的影响了请求计划」。
 #[test]
 fn 模型设置驱动传输计划() {
+    let (db, dir) = tmp_db("coder-test-model-thinking-plan");
     let mut cfg = model("A", "http://127.0.0.1:3099/v1");
     cfg.model = "deepseek-v4-pro".into();
     cfg.max_tokens = 4_096;
@@ -256,7 +257,7 @@ fn 模型设置驱动传输计划() {
     cfg.thinking_map = "off,low,high".into();
     cfg.thinking_format = "auto".into();
     cfg.normalize();
-    let plan = cfg.thinking_plan();
+    let plan = thinking_plan_for(&db, &cfg, None);
     assert_eq!(
         plan.level,
         Some(crate::model::thinking::Level::High),
@@ -272,13 +273,14 @@ fn 模型设置驱动传输计划() {
     // 未指定等级 → 完全不干预上游
     cfg.thinking_level = String::new();
     cfg.normalize();
-    assert!(cfg.thinking_plan().is_follow());
+    assert!(thinking_plan_for(&db, &cfg, None).is_follow());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 全局默认思考等级（`THINKING_LEVEL_KEY`）：只在模型未单独指定时生效，
 /// 且只替换**等级**（格式/能力声明仍取模型的）。
 ///
-/// 反向对照：把 `thinking_plan_for` 改回直接 `cfg.thinking_plan()` → 第二条断言红
+/// 反向对照：把 `thinking_plan_for` 改回直接调 `thinking::plan(cfg 的等级)` → 第二条断言红
 /// （level 变回 None），而它描述的正是用户在设置页设了默认却「一个字段都不发」的形态。
 #[test]
 fn 全局默认思考等级只在模型未单独指定时生效() {
@@ -289,13 +291,13 @@ fn 全局默认思考等级只在模型未单独指定时生效() {
 
     // 两级都空 → 一个字段都不发（与引入全局默认前逐字一致）
     assert!(
-        thinking_plan_for(&db, &a).is_follow(),
+        thinking_plan_for(&db, &a, None).is_follow(),
         "全局与模型都未指定时不得凭空发思考字段"
     );
 
     // 只设全局 → 跟随它，且探测出的格式仍来自模型自己的上游
     db.set_setting(THINKING_LEVEL_KEY, "high").unwrap();
-    let plan = thinking_plan_for(&db, &a);
+    let plan = thinking_plan_for(&db, &a, None);
     assert_eq!(plan.level, Some(crate::model::thinking::Level::High));
     assert_eq!(
         plan.format,
@@ -307,7 +309,30 @@ fn 全局默认思考等级只在模型未单独指定时生效() {
     let mut b = a.clone();
     b.thinking_level = "low".into();
     assert_eq!(
-        thinking_plan_for(&db, &b).level,
+        thinking_plan_for(&db, &b, None).level,
+        Some(crate::model::thinking::Level::Low)
+    );
+
+    // 会话级覆盖（模型弹窗里的「思考强度」）排在模型级与全局之前：只换等级，其余仍看模型
+    // （先把能力集扩到含 max，否则 max 会被 clamp 回 high）。
+    b.thinking_map = "off,low,high,max".into();
+    b.normalize();
+    crate::config::session_thinking::set(&db, "s1", "max").unwrap();
+    let plan = thinking_plan_for(&db, &b, Some("s1"));
+    assert_eq!(plan.level, Some(crate::model::thinking::Level::Max));
+    assert_eq!(
+        plan.format,
+        crate::model::thinking::Format::Deepseek,
+        "会话级也只换等级，格式仍看模型自己的地址/模型名"
+    );
+    assert!(
+        thinking_plan_for(&db, &b, Some("s2")).level == Some(crate::model::thinking::Level::Low),
+        "其它会话不受影响（会话级隔离）"
+    );
+    // 清除覆盖 → 回退模型级（low）
+    crate::config::session_thinking::set(&db, "s1", "").unwrap();
+    assert_eq!(
+        thinking_plan_for(&db, &b, Some("s1")).level,
         Some(crate::model::thinking::Level::Low)
     );
 
@@ -315,7 +340,7 @@ fn 全局默认思考等级只在模型未单独指定时生效() {
     db.set_setting(THINKING_LEVEL_KEY, " High ").unwrap();
     assert_eq!(default_thinking_level(&db), "high");
     db.set_setting(THINKING_LEVEL_KEY, "ultra").unwrap();
-    assert!(thinking_plan_for(&db, &a).is_follow());
+    assert!(thinking_plan_for(&db, &a, None).is_follow());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -292,6 +292,9 @@ fn drop_fresh_session(state: &SharedState, session_id: &str, created: bool) {
             if let Err(e) = crate::config::session_models::remove(&state.db, session_id) {
                 tracing::warn!(session = %session_id, "收回空会话后，会话级模型残留剔除失败: {e:#}");
             }
+            if let Err(e) = crate::config::session_thinking::remove(&state.db, session_id) {
+                tracing::warn!(session = %session_id, "收回空会话后，会话级思考等级残留剔除失败: {e:#}");
+            }
             if let Err(e) = crate::config::session_roles::remove(&state.db, session_id) {
                 tracing::warn!(session = %session_id, "收回空会话后，会话级角色残留剔除失败: {e:#}");
             }

@@ -26,7 +26,7 @@ pub(in crate::api::routes) async fn create_session(
             if let Err(e) = crate::config::session_roles::bind_new_session(&state.db, &s.id) {
                 tracing::warn!(session = %s.id, "钉住会话角色失败（将跟随全局默认）: {e:#}");
             }
-            Json(session_dto(&s, true, None)).into_response()
+            Json(session_dto(&s, true, None, None)).into_response()
         }
         Err(e) => server_err(e),
     }
@@ -44,6 +44,11 @@ pub(in crate::api::routes) async fn list_sessions(
     // 都被报成「未指定模型」——用户会以为自己设过的选择丢了，进而重新设置一遍。
     // 与下面 `queued_counts` 同一处置：库读不出来就 500，不编造一个看起来正常的列表。
     let session_models = match crate::config::session_models::load_checked(&state.db) {
+        Ok(m) => m,
+        Err(e) => return server_err(e),
+    };
+    // 会话级思考等级覆盖：与 `model` 同一条判据（读不出就 500，不把「读失败」报成「未设」）。
+    let session_thinking = match crate::config::session_thinking::load_checked(&state.db) {
         Ok(m) => m,
         Err(e) => return server_err(e),
     };
@@ -90,6 +95,7 @@ pub(in crate::api::routes) async fn list_sessions(
                         };
                     }
                     let model = session_models.get(&s.id);
+                    let thinking = session_thinking.get(&s.id);
                     let queued = queued_counts.get(&s.id).copied().unwrap_or(0);
                     let exists = dirs.get(&s.cwd);
                     // **复用 `session_dto`**，只额外追加列表专属的两个字段。
@@ -98,7 +104,12 @@ pub(in crate::api::routes) async fn list_sessions(
                     // 只要漏掉一处，同一个会话在两个端点上形状就不同——消费者在一处读到值、
                     // 另一处读到 `undefined`，而两边都不报错（`parent_session_id` 曾这样漏过，
                     // 症状是侧栏把子代理会话当成用户建的会话列出来）。
-                    let mut dto = session_dto(&s, exists, model.map(|m| m.as_str()));
+                    let mut dto = session_dto(
+                        &s,
+                        exists,
+                        model.map(|m| m.as_str()),
+                        thinking.map(|t| t.as_str()),
+                    );
                     if let Some(obj) = dto.as_object_mut() {
                         obj.insert(
                             "active_run".into(),
@@ -123,6 +134,7 @@ pub(in crate::api::routes) async fn list_sessions(
 /// 路径，浏览器无从 stat。
 ///
 /// `model`：会话级显式指定的模型名；`None` = 跟随全局默认。
+/// `thinking`：会话级思考等级覆盖；`None` = 跟随模型级 / 全局默认。
 /// **必须与 `list_sessions` 的字段集合一致**——同一个会话在两个端点上形状不同时，
 /// 消费者会在一处读到值、另一处读到 undefined，而两边都不报错。
 ///
@@ -130,6 +142,7 @@ pub(super) fn session_dto(
     s: &crate::platform::db::Session,
     cwd_exists: bool,
     model: Option<&str>,
+    thinking: Option<&str>,
 ) -> serde_json::Value {
     serde_json::json!({
         "id": s.id,
@@ -139,6 +152,7 @@ pub(super) fn session_dto(
         "created_at": s.created_at,
         "updated_at": s.updated_at,
         "model": model,
+        "thinking_level": thinking,
         // 派发者会话（`sessions.parent_session_id`）：非空 = 子代理会话。
         // 前端据此把侧栏过滤成「只显示顶层会话」，并让右栏不把子代理当成用户建的会话。
         // **必须与 `list_sessions` 的内联 DTO 同形**（同一会话两处形状不同 = 一处读到值、
@@ -196,6 +210,40 @@ pub(in crate::api::routes) async fn set_session_model(
     }
     match crate::config::session_models::set(&state.db, &id, model) {
         Ok(applied) => Json(serde_json::json!({ "ok": true, "model": applied })).into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(in crate::api::routes) struct SessionThinkingReq {
+    /// 思考等级（`off` … `max`）；空串 = 清除该会话的覆盖（回退模型级 / 全局默认）。
+    #[serde(default)]
+    pub(in crate::api::routes) level: String,
+}
+
+/// 设置某会话的思考等级（会话级隔离，只影响本会话）。返回 `{ ok, level }`。
+///
+/// 校验：会话必须存在；非空等级必须是 `thinking::Level` 认识的标准名，否则 400
+/// （写错一个词就当「未指定」会静默发错思考参数，而界面看起来已经设过了）。
+pub(in crate::api::routes) async fn set_session_thinking(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SessionThinkingReq>,
+) -> Response {
+    if let Err(resp) = super::respond::assert_session_exists(&state, &id) {
+        return *resp;
+    }
+    let raw = req.level.trim();
+    let level = if raw.is_empty() {
+        String::new()
+    } else {
+        match crate::model::thinking::Level::parse(raw) {
+            Some(l) => l.as_str().to_string(),
+            None => return bad_request(format!("无效的思考等级: {raw}")),
+        }
+    };
+    match crate::config::session_thinking::set(&state.db, &id, &level) {
+        Ok(applied) => Json(serde_json::json!({ "ok": true, "level": applied })).into_response(),
         Err(e) => server_err(e),
     }
 }
@@ -425,6 +473,9 @@ pub(in crate::api::routes) async fn delete_session(
             // 残留行只是脏数据，不该把整个删除请求判为失败。
             if let Err(e) = crate::config::session_models::remove(&state.db, &id) {
                 tracing::warn!(session = %id, "会话已删除，但会话级模型残留剔除失败: {e:#}");
+            }
+            if let Err(e) = crate::config::session_thinking::remove(&state.db, &id) {
+                tracing::warn!(session = %id, "会话已删除，但会话级思考等级残留剔除失败: {e:#}");
             }
             if let Err(e) = crate::config::session_roles::remove(&state.db, &id) {
                 tracing::warn!(session = %id, "会话已删除，但会话级角色残留剔除失败: {e:#}");

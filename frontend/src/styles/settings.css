@@ -140,6 +140,36 @@
   overflow-wrap: anywhere;
 }
 
+.modelhead__select {
+  padding: 5px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.modelhead__select:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+}
+
+/* 模型编辑弹窗里的分组段（思考配置）：横跨两列，上方一根细线把它与连接信息分开。 */
+.modelform__group {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.modelform__grouphead {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-dim);
+  letter-spacing: 0.02em;
+}
+
 .modelrow {
   display: flex;
   align-items: center;

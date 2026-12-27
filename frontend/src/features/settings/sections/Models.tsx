@@ -29,6 +29,9 @@ function blankModel(): ModelCfg {
     max_tokens: 0,
     vision: false,
     thinking_level: '',
+    thinking_map: '',
+    thinking_format: 'auto',
+    effort_mode: 'auto',
   }
 }
 
@@ -45,6 +48,8 @@ export function Models() {
   const models = data?.llm_models ?? []
   const active = data?.llm_active ?? ''
   const activeRow = models.find((m) => m.name === active)
+  const thinking = data?.thinking ?? { levels: [], formats: [], effort_modes: [], degraded: [] }
+  const globalThinking = data?.thinking_level ?? ''
 
   const say = (text: string) => {
     setNotice(text)
@@ -58,6 +63,20 @@ export function Models() {
       await api.saveSettings({ llm_active: name })
       reload()
       say(`默认模型已设为 ${name}`)
+    } catch (e) {
+      setErr(describeError(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const setGlobalThinking = async (level: string) => {
+    setBusy('thinking')
+    setErr(null)
+    try {
+      await api.saveSettings({ thinking_level: level })
+      reload()
+      say(level ? `全局默认思考等级 → ${level}` : '已清除全局默认思考等级')
     } catch (e) {
       setErr(describeError(e))
     } finally {
@@ -139,6 +158,25 @@ export function Models() {
             <span className="set__rowhint">共 {models.length} 条</span>
           </div>
 
+          <div className="modelhead">
+            <span className="modelhead__label">全局默认思考等级</span>
+            <select
+              className="modelhead__select"
+              aria-label="全局默认思考等级"
+              value={globalThinking}
+              disabled={busy === 'thinking'}
+              onChange={(e) => void setGlobalThinking(e.target.value)}
+            >
+              <option value="">未指定（不发送思考参数）</option>
+              {thinking.levels.map((l) => (
+                <option key={l} value={l}>
+                  {l}
+                </option>
+              ))}
+            </select>
+            <span className="set__rowhint">模型自身未单独指定时生效</span>
+          </div>
+
           {models.length === 0 ? <p className="set__rowhint">还没有配置模型</p> : null}
           {models.map((m, i) => {
             const isActive = !!active && m.name === active
@@ -157,6 +195,10 @@ export function Models() {
                     <b title={m.name}>{m.name || '（未命名）'}</b>
                     {isActive ? <Badge tone="ok">默认</Badge> : null}
                     {m.vision ? <Badge>视觉</Badge> : null}
+                    {m.thinking_level ? <Badge>思考 {m.thinking_level}</Badge> : null}
+                    {thinking.degraded.includes(m.model) || thinking.degraded.includes(m.name) ? (
+                      <Badge tone="warn">思考降级</Badge>
+                    ) : null}
                     {m.source ? <Badge>自动同步</Badge> : null}
                   </div>
                   <div className="modelrow__meta mono" title={meta}>
@@ -225,13 +267,15 @@ export function Models() {
         </section>
       )}
 
-      {edit ? (
+      {edit && data ? (
         <ModelForm
           title={edit.index >= models.length ? '添加模型' : '编辑模型'}
           initial={edit.draft}
           taken={models.filter((_, j) => j !== edit.index).map((m) => m.name)}
           busy={busy === 'edit'}
           err={formErr}
+          thinking={thinking}
+          globalThinkingLevel={globalThinking}
           onCancel={() => {
             setEdit(null)
             setFormErr(null)
