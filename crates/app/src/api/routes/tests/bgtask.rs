@@ -237,7 +237,9 @@ async fn 任务列表按会话过滤且stats同口径() {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert!(resp.status().is_success(), "GET /api/tasks 应成功");
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         serde_json::from_slice(&bytes).unwrap()
     }
 
@@ -259,8 +261,15 @@ async fn 任务列表按会话过滤且stats同口径() {
         "全部任务的 session_id 必须是 s_a: {a}"
     );
     assert_eq!(a["stats"]["total"], 2, "stats.total 必须按会话过滤: {a}");
-    assert_eq!(a["stats"]["running"], 2, "stats.running 必须按会话过滤: {a}");
-    assert_eq!(a["session_id"].as_str(), Some(s_a.id.as_str()), "响应要回显过滤的 session_id");
+    assert_eq!(
+        a["stats"]["running"], 2,
+        "stats.running 必须按会话过滤: {a}"
+    );
+    assert_eq!(
+        a["session_id"].as_str(),
+        Some(s_a.id.as_str()),
+        "响应要回显过滤的 session_id"
+    );
     assert_eq!(a["durable"], false);
 
     let b = get_json(app.clone(), format!("/api/tasks?session_id={}", s_b.id)).await;
@@ -275,7 +284,10 @@ async fn 任务列表按会话过滤且stats同口径() {
     let all_tasks = all["tasks"].as_array().expect("tasks 应为数组");
     assert!(all_tasks.len() >= 3, "全局清单应含全部任务: {all}");
     assert!(all["stats"]["total"].as_u64().unwrap_or(0) >= 3);
-    assert!(all["session_id"].is_null(), "未过滤时会话回显为 null: {all}");
+    assert!(
+        all["session_id"].is_null(),
+        "未过滤时会话回显为 null: {all}"
+    );
 
     for id in [&t_a1, &t_a2, &t_b] {
         let _ = state.tools.kill_background_task(id);

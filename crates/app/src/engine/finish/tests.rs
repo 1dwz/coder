@@ -707,7 +707,10 @@ fn json_examples(desc: &str) -> Vec<String> {
 fn schema_的properties含status_result_blocks且无必填() {
     let params = tool_def_def().parameters.clone();
     let text = params.to_string();
-    assert!(text.contains("\"status\"") || text.contains("status"), "{text}");
+    assert!(
+        text.contains("\"status\"") || text.contains("status"),
+        "{text}"
+    );
     assert!(text.contains("blocks"), "{text}");
     assert!(
         text.contains("\"result\""),
@@ -717,7 +720,10 @@ fn schema_的properties含status_result_blocks且无必填() {
         !text.contains("summary"),
         "schema 里不该再有 summary：{text}"
     );
-    assert!(!text.contains("report"), "schema 里不该再有 report 包装：{text}");
+    assert!(
+        !text.contains("report"),
+        "schema 里不该再有 report 包装：{text}"
+    );
     // 根上的形状与 `tool_schema.rs` 的约定一致：参数根**不写** `additionalProperties`。
     assert!(
         params.get("additionalProperties").is_none(),

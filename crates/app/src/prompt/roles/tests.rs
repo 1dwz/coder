@@ -280,13 +280,7 @@ fn 内置角色元数据完整且入口划分正确() {
             .collect();
         assert_eq!(
             dispatchable_ids,
-            vec![
-                "architect",
-                "coder",
-                "debug",
-                "researcher",
-                "reviewer"
-            ],
+            vec!["architect", "coder", "debug", "researcher", "reviewer"],
             "内置池的投放判据变了：`dispatchable: false` 是角色文件里的元数据，不是 Rust 字面量"
         );
         let listed = dispatchable();
@@ -370,7 +364,13 @@ fn zoo_yaml模式可直接作为角色装载() {
 #[test]
 fn 删除的内置角色可由用户在Agents目录重新添加() {
     with_data_dir(|_| {
-        for id in ["ahk", "python", "full-auto", "code", "system-prompt-for-engineers"] {
+        for id in [
+            "ahk",
+            "python",
+            "full-auto",
+            "code",
+            "system-prompt-for-engineers",
+        ] {
             assert!(
                 find(id).is_none(),
                 "已删除的内置 id `{id}` 不得再出现在内置池里"

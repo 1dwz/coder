@@ -584,7 +584,10 @@ impl TaskManager {
             .values()
             .filter(|t| session_id.is_none_or(|sid| t.session_id.as_deref() == Some(sid)))
             .collect();
-        let active = matched.iter().filter(|t| lock_ok(&t.inner).is_active()).count();
+        let active = matched
+            .iter()
+            .filter(|t| lock_ok(&t.inner).is_active())
+            .count();
         (matched.len(), active)
     }
 

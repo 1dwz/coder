@@ -395,7 +395,12 @@ fn parse_object_args(obj: &Map<String, Value>) -> Result<ParsedFinish, String> {
         // 形状/解析错误一律上抛（即使同时给了 result）：不得把解析失败静默当成成功。
         let report = validate_blocks(&src)?;
         if report.blocks.is_empty() {
-            return finish_or_fallback(status, report, fallback, "blocks 不能为空：结论至少要有一块");
+            return finish_or_fallback(
+                status,
+                report,
+                fallback,
+                "blocks 不能为空：结论至少要有一块",
+            );
         }
         if !report.blocks.iter().any(has_visible_content) {
             return finish_or_fallback(
@@ -452,9 +457,7 @@ fn text_finish(status: &str, text: &str) -> ParsedFinish {
 pub fn requested_status(args: &Value) -> String {
     let raw = status_raw(args);
     match raw {
-        Some(s) if !s.trim().is_empty() => normalize_status(&s)
-            .map(str::to_string)
-            .unwrap_or(s),
+        Some(s) if !s.trim().is_empty() => normalize_status(&s).map(str::to_string).unwrap_or(s),
         _ => "done".to_string(),
     }
 }
@@ -470,11 +473,7 @@ fn status_raw(args: &Value) -> Option<String> {
             })
             .filter(|s| !s.trim().is_empty())
     };
-    pick(obj).or_else(|| {
-        obj.get("report")
-            .and_then(Value::as_object)
-            .and_then(pick)
-    })
+    pick(obj).or_else(|| obj.get("report").and_then(Value::as_object).and_then(pick))
 }
 
 fn normalize_requested_status(obj: &Map<String, Value>) -> Result<String, String> {
@@ -633,10 +632,7 @@ fn as_array_lenient(v: &Value, label: &str) -> Result<Vec<Value>, String> {
     match cur {
         Value::Array(list) => Ok(list),
         Value::Object(_) => Ok(vec![cur]),
-        other => Err(format!(
-            "{label} 必须是数组（收到{}）",
-            json_kind(&other)
-        )),
+        other => Err(format!("{label} 必须是数组（收到{}）", json_kind(&other))),
     }
 }
 
@@ -650,7 +646,9 @@ fn normalize_block(raw: &Value) -> Result<Value, String> {
         Value::String(s) => {
             let text = s.trim();
             if text.is_empty() {
-                return Err("字符串块是空的；请写成 {\"t\":\"text\",\"v\":\"…\"} 或去掉它".to_string());
+                return Err(
+                    "字符串块是空的；请写成 {\"t\":\"text\",\"v\":\"…\"} 或去掉它".to_string(),
+                );
             }
             return Ok(json!({ "t": "text", "v": text }));
         }
@@ -662,8 +660,10 @@ fn normalize_block(raw: &Value) -> Result<Value, String> {
             ));
         }
     };
-    let (t, tone_override) = match first_string(obj, &["t", "type", "kind", "block_type", "blockType"])
-    {
+    let (t, tone_override) = match first_string(
+        obj,
+        &["t", "type", "kind", "block_type", "blockType"],
+    ) {
         Some(raw_t) => canonical_block_type(raw_t),
         None => match infer_block_type(obj) {
             Some(inferred) => (inferred.to_string(), None),
@@ -782,9 +782,11 @@ fn infer_block_type(obj: &Map<String, Value>) -> Option<&'static str> {
     if obj.contains_key("lang") || obj.contains_key("language") || obj.contains_key("syntax") {
         return Some("code");
     }
-    if ["v", "text", "content", "body", "value", "message", "markdown", "md"]
-        .iter()
-        .any(|k| obj.contains_key(*k))
+    if [
+        "v", "text", "content", "body", "value", "message", "markdown", "md",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k))
     {
         return Some("text");
     }
@@ -793,9 +795,9 @@ fn infer_block_type(obj: &Map<String, Value>) -> Option<&'static str> {
 
 fn has_any_content_key(obj: &Map<String, Value>) -> bool {
     [
-        "title", "heading", "v", "text", "content", "body", "value", "message", "items",
-        "entries", "list", "children", "checks", "files", "head", "headers", "columns", "rows",
-        "data", "lang", "language", "tone",
+        "title", "heading", "v", "text", "content", "body", "value", "message", "items", "entries",
+        "list", "children", "checks", "files", "head", "headers", "columns", "rows", "data",
+        "lang", "language", "tone",
     ]
     .iter()
     .any(|k| obj.contains_key(*k))
@@ -853,8 +855,7 @@ fn normalize_tone(raw: &str) -> Option<&'static str> {
 /// 正文取词：从 `v` / `text` / `content` / `body` / `value` / `message` / … 里取第一段非空文本。
 fn extract_body_text(obj: &Map<String, Value>) -> Option<String> {
     for key in [
-        "v", "text", "content", "body", "value", "message", "markdown", "md", "detail",
-        "summary",
+        "v", "text", "content", "body", "value", "message", "markdown", "md", "detail", "summary",
     ] {
         if let Some(v) = obj.get(key) {
             if let Some(t) = stringify_text(v) {
@@ -968,7 +969,10 @@ fn file_item(item: &Value) -> Option<Value> {
         Value::Object(o) => {
             let path = first_string(o, &["path", "file", "filename", "name"])?;
             let mut m = json!({ "path": norm_text(path) });
-            if let Some(n) = ["line", "start_line"].iter().find_map(|k| int_of(o.get(*k))) {
+            if let Some(n) = ["line", "start_line"]
+                .iter()
+                .find_map(|k| int_of(o.get(*k)))
+            {
                 m["line"] = json!(n);
             }
             if let Some(n) = ["add", "added", "additions"]
@@ -1010,7 +1014,10 @@ fn kv_item(item: &Value) -> Option<Value> {
         Value::Object(o) => {
             let k = first_string(o, &["k", "key", "name", "label"])?;
             let mut m = json!({ "k": norm_text(k) });
-            if let Some(v) = ["v", "value", "val", "text"].iter().find_map(|key| o.get(*key)) {
+            if let Some(v) = ["v", "value", "val", "text"]
+                .iter()
+                .find_map(|key| o.get(*key))
+            {
                 m["v"] = json!(norm_text(&value_text(v)));
             }
             Some(m)
@@ -1077,7 +1084,11 @@ where
 
 /// `table`：`head` 定列数，`rows` 与它对齐（**不丢整行**）。
 fn take_table(obj: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<(), String> {
-    let head: Vec<Value> = match obj.get("head").or(obj.get("headers")).or(obj.get("columns")) {
+    let head: Vec<Value> = match obj
+        .get("head")
+        .or(obj.get("headers"))
+        .or(obj.get("columns"))
+    {
         None | Some(Value::Null) => Vec::new(),
         Some(v) => lenient_cells(v, "blocks[].head")?
             .iter()
@@ -1089,9 +1100,7 @@ fn take_table(obj: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<
         None | Some(Value::Null) => Vec::new(),
         Some(v) => match as_array_lenient(v, "blocks[].rows") {
             Err(e) => {
-                return Err(format!(
-                    "{e}；rows 要写成二维数组，例如 [[\"a\",\"b\"]]"
-                ));
+                return Err(format!("{e}；rows 要写成二维数组，例如 [[\"a\",\"b\"]]"));
             }
             Ok(list) => list
                 .iter()
