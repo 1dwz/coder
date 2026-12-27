@@ -33,7 +33,7 @@ registerHooks({
   },
 })
 
-const { parseEnvelope, planTool } = await import('../src/features/chat/tool-result.ts')
+const { parseEnvelope, planTool, searchSummary } = await import('../src/features/chat/tool-result.ts')
 
 /** 取视图里真正会显示给用户的正文文本（用来断言没有 dump 原始信封）。 */
 function bodyText(plan) {
@@ -283,6 +283,33 @@ t('⑥ todo_write / ask_user_question / use_skill / read_file 视图', () => {
   })
   assert.equal(file.kind, 'file')
   assert.equal(file.text, 'const a = 1\n')
+})
+
+t('⑦ 折叠态搜索摘要：关键词 + 命中计数（运行中显示搜索中）', () => {
+  const running = planTool({
+    tool: 'search_code',
+    args: { pattern: 'msg__tools', path: 'frontend/src' },
+    status: 'running',
+  })
+  assert.equal(running.kind, 'search')
+  assert.equal(searchSummary(running), '「msg__tools」 · 搜索中…')
+
+  const done = planTool({
+    tool: 'search_code',
+    args: { pattern: 'msg__tools', path: 'frontend/src' },
+    result: JSON.stringify({
+      ok: true,
+      output: 'a.ts:1: foo\nb.ts:9: bar\n—— 匹配 2 处（输出 2 行），涉及 2 个文件。',
+    }),
+    status: 'ok',
+  })
+  assert.equal(done.kind, 'search')
+  assert.equal(searchSummary(done), '「msg__tools」 · 匹配 2 处')
+
+  // 没有关键词（参数缺失）时不画空的「」占位，但仍要报计数
+  const noPat = planTool({ tool: 'search_code', args: {}, status: 'ok' })
+  assert.equal(noPat.kind, 'search')
+  assert.equal(searchSummary(noPat), '匹配 0 处')
 })
 
 let failed = 0

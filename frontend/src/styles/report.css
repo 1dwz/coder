@@ -18,19 +18,16 @@
   min-width: 0;
 }
 
-.report__head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-}
-
-/* 结论状态：三档只换文字颜色，底色/边框保持一套，避免三套主题各自调色。 */
+/* 结论状态徽章：三档只换文字颜色，底色/边框保持一套，避免三套主题各自调色。
+ * 2026-12-27 起它住在 ToolCard 折叠状态行（`tool__title` 内），展开区不再重复一枚「已完成」。 */
 .report__status {
+  flex: none;
   padding: 1px var(--sp-2);
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
   background: var(--surface-2);
   font-size: var(--fs-xs);
+  line-height: 1.5;
   color: var(--text-dim);
 }
 .report__status[data-status='done'] {

@@ -33,6 +33,7 @@ const { foldFiles, planReport, SMALL_CHANGE_LINES } = await import('../src/featu
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const CARD_SRC = readFileSync(join(ROOT, 'src/features/chat/ReportCard.tsx'), 'utf8')
+const TOOL_SRC = readFileSync(join(ROOT, 'src/features/chat/ToolCard.tsx'), 'utf8')
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -102,6 +103,16 @@ t('⑥ ReportCard 真的接上了折叠与展开（静态不变量）', () => {
   assert.match(CARD_SRC, /expanded \? items : shown/, '展开后按原顺序全列')
   assert.match(CARD_SRC, /aria-expanded=\{isOpen\}/, '带明细的检查项必须有 aria-expanded')
   assert.match(CARD_SRC, /report__checkdetail/, '展开区必须渲染明细')
+})
+
+t('⑦ 结论状态徽章只在折叠状态行出现一次（展开区不重复「已完成」）', () => {
+  assert.doesNotMatch(CARD_SRC, /className="report__(?:head|status)"/, 'ReportCard 展开区不得再画状态徽章')
+  assert.match(
+    TOOL_SRC,
+    /<span className="report__status" data-status=\{report\.status\}>/,
+    '折叠状态行要承接结论状态徽章',
+  )
+  assert.match(TOOL_SRC, /view !== 'finish_task' \? \(/, 'finish_task 展开区不再重复工具原名')
 })
 
 let failed = 0

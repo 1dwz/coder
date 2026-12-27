@@ -333,6 +333,18 @@ function searchPlan(input: ToolResultInput, env: ToolEnvelope): SearchView {
   }
 }
 
+/**
+ * 折叠态搜索卡片头部的摘要：关键词 + 命中计数（运行中显示「搜索中…」）。
+ * 展开区里的 `.search__head` 另有完整版本（含范围 / include / 文件数）；这里补的是
+ * 折叠行右侧那片空白——不展开也能看出搜了什么、命中多少。
+ */
+export function searchSummary(view: SearchView): string {
+  const parts: string[] = []
+  if (view.pattern) parts.push(`「${view.pattern}」`)
+  parts.push(view.running ? '搜索中…' : `匹配 ${view.hitCount} 处`)
+  return parts.join(' · ')
+}
+
 function filePlan(input: ToolResultInput, env: ToolEnvelope): FileView {
   return {
     ...baseOf(input, env),

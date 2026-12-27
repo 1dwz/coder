@@ -23,7 +23,7 @@ import { useState } from 'react'
 import { Button } from '../../components/kit'
 import { renderMarkdown } from '../../text/md'
 import { CodeText } from './Code'
-import { foldFiles, SMALL_CHANGE_LINES, statusLabel, type BlockView, type CheckItem, type FileItem, type Report } from './report-plan'
+import { foldFiles, SMALL_CHANGE_LINES, type BlockView, type CheckItem, type FileItem, type Report } from './report-plan'
 
 /** 检查项的记号：通过 / 不通过 / 只报读数。 */
 const CHECK_MARK = { true: '✓', false: '✗' } as const
@@ -241,16 +241,10 @@ export function ReportCard({
   onPeek?: (path: string, line?: number) => void
 }) {
   if (report.blocks.length === 0) return null
-  const label = statusLabel(report.status)
+  // 结论状态徽章已上移到 ToolCard 的折叠状态行（`tool__title` 内的 `.report__status`）：
+  // 展开区不再重复一枚「已完成」。
   return (
     <div className="report">
-      {label ? (
-        <div className="report__head">
-          <span className="report__status" data-status={report.status ?? undefined}>
-            {label}
-          </span>
-        </div>
-      ) : null}
       {report.blocks.map((b, i) => (
         <Block block={b} key={i} onPeek={onPeek} />
       ))}

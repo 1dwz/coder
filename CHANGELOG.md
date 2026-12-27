@@ -8,14 +8,16 @@
   2. **Shell / PowerShell 语法高亮**：新增 `frontend/src/text/highlight.ts`（纯函数词法切分：注释 / 字符串 /
      变量 / 关键字 / 数字 / 运算符），围栏代码块（`md.ts`）、命令卡命令行与交付卡 `code` 块上色；
      颜色全走 `--syn-*` 令牌，三套主题对 `--code-bg` 均达 WCAG AA（`contrast.test.mjs` ④；
-     `gates/highlight.test.mjs` 守不丢字符 / HTML 转义 / 类名一致）。
+     `gates/highlight.test.mjs` 守不丢字符 / HTML 转义 / 类名一致）。搜索卡折叠行右侧空白展示
+     搜索关键词与命中计数（`searchSummary`，运行中显示「搜索中…」）。
   3. **列表呼吸感**：右栏卡片内边距 14→16、待办行加内边距与 `line-height: 1.55`；交付卡检查项行距与
      间距加大。
   4. **交付卡 `files` 智能折叠**：变更行数（`add + del`）< 5 的文件默认收起，按钮可展开 / 收起
      （全为小改动时不折）；判据 `report-plan.ts::foldFiles`（`gates/report-card.test.mjs`）。
   5. **交付卡 `checks` 可展开明细**：`finish_task` 的检查项支持可选 `detail`（完整日志 / 失败原因，
      `finish.rs::check_item` 原样保留、空白当没写）；前端 `✓`（绿）/ `✗`（红）带 `aria-expanded` 行，
-     点开在同一处显示日志（`.report__checkdetail`）。
+     点开在同一处显示日志（`.report__checkdetail`）。交付结论状态徽章从展开区移到工具卡折叠状态行
+     （`交付结果 [已完成] 4 块`），展开区不再重复「finish_task」原名与「已完成」徽章。
   6. **输入区主视图简化**：优化指令、压缩上下文、会话模型收进「⋯」二级菜单；主行只留输入框 / 附件 ＋ /
      发送·停止（运行中插入·排队照旧）。
   7. **模型回答不再画「头像 + coder + 时间」头行**：流式期每块都画、历史每轮只画一次，头行会跳来跳去

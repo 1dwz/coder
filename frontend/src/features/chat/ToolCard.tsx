@@ -15,7 +15,7 @@ import { Elapsed } from './Elapsed'
 import { CodeText } from './Code'
 import { planFromTool, reportTitle, statusLabel } from './report-plan'
 import { ReportCard } from './ReportCard'
-import { parseEnvelope, planTool, type ToolView } from './tool-result'
+import { parseEnvelope, planTool, searchSummary, type ToolView } from './tool-result'
 import { toolTitle } from './tool-title'
 
 export type ToolData = {
@@ -119,9 +119,13 @@ export function ToolCard({
   // `running` 除外：那一刻该显示的是「进行中…」。
   const emptyReport = report !== null && !hasReport && !reportError && !reportFailed && data.status !== 'running'
   const emptyText = report?.authoritative ? '本次交付没有可展示的内容块' : '没有可展示的交付内容'
+  // 折叠状态行：交付卡把「状态徽章 + 块数」都放这里（展开区不再重复「已完成」）。
+  const headTitle = hasReport && report ? reportTitle(report) : ''
   const target =
     hasReport && report
-      ? reportTitle(report)
+      ? report.blocks.length > 0
+        ? `${report.blocks.length} 块`
+        : ''
       : emptyReport && report && report.authoritative
         ? statusLabel(report.status)
         : toolTitle(data)
@@ -138,7 +142,7 @@ export function ToolCard({
         className="tool__head"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        title={target || data.tool}
+        title={headTitle || target || data.tool}
       >
         <span className="tool__chev" aria-hidden="true">
           ▸
@@ -149,7 +153,14 @@ export function ToolCard({
         <span className="tool__main">
           <span className="tool__title">
             <span className="tool__verb">{meta.verb}</span>
+            {hasReport && report && report.status ? (
+              <span className="report__status" data-status={report.status}>
+                {statusLabel(report.status)}
+              </span>
+            ) : null}
             {target ? <span className="tool__target">{target}</span> : null}
+            {/* 搜索卡：把关键词 + 命中计数补在折叠行右侧的空白里（不展开也能看见）。 */}
+            {plan.kind === 'search' ? <span className="tool__sub">{searchSummary(plan)}</span> : null}
           </span>
         </span>
         <span className="tool__meta">
@@ -180,10 +191,14 @@ export function ToolCard({
 
       {open ? (
         <div className="tool__body">
-          <div className="tool__raw">
-            <span>{data.tool}</span>
-            {typeof durationMs === 'number' && durationMs > 0 ? <span>{fmtDuration(durationMs)}</span> : null}
-          </div>
+          {/* finish_task 的展开区不重复工具原名（「finish_task」）：折叠状态行已说清
+              「交付结果 + 状态 + 块数」，正文直接从结论块开始。 */}
+          {view !== 'finish_task' ? (
+            <div className="tool__raw">
+              <span>{data.tool}</span>
+              {typeof durationMs === 'number' && durationMs > 0 ? <span>{fmtDuration(durationMs)}</span> : null}
+            </div>
+          ) : null}
           {diff ? <Diff rows={diff.rows} /> : null}
           {hasReport && report ? <ReportCard report={report} onPeek={onPeek} /> : null}
           {reportError ? <p className="notice notice--err">{reportError}</p> : null}
