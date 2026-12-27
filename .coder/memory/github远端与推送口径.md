@@ -10,7 +10,7 @@ summary: origin = 1dwz/coder（私有）；本仓历史是重新 init 的另一�
 
 | 事实 | 值 |
 |---|---|
-| 远端 | `origin` = `https://github.com/1dwz/coder.git`（private，默认分支 `main`） |
+| 远端 | `origin` = `https://github.com/1dwz/coder.git`（**public，2026-12-28 从 private 转公开**；默认分支 `main`） |
 | 本地历史 | 2026-11-23 重新 `git init` 的另一条线，根提交 `be0aa7b chore: 初始基线`，共 447 提交 |
 | 远端旧历史 | 701 提交，尖端 `60b2946`（2026-10-24），与本地**无共同祖先**（`git merge-base` 为空） |
 | 备份分支 | `legacy-2026-10-24` = 旧 `60b2946`，**保留在远端** |
@@ -38,6 +38,15 @@ git push --force origin 60b2946883dd36ce365437d47fc58bf1ef1fa603:refs/heads/main
    每次 git 操作喷两行 `No such file or directory` 再回落到 credential manager）。已改为
    `C:/Users/Administrator/scoop/apps/gh/current/bin/gh.exe`；`gh` 是 scoop 装的在
    `scoop\apps\gh\current\bin\`，`scoop\shims\gh.exe` 是 shim。
+
+## 转公开的原因（2026-12-28）：私有库 Actions 额度用尽
+
+- **症状**：`pwsh ./build.ps1 -WithGates` 推上去后 build/gates 两个 run 都在 5–10 s 内 `failure`，
+  `gh run view --json jobs` 里 `runner_id=0 / runner_name="" / steps=[]`（**根本没分到 runner**），
+  日志 zip 只有空目录；重跑照旧。UI 文案是「账户付款失败或需要提高支出限额」。
+- **解**：把仓库转为 public（公共库 Actions 标准 runner 免费）——
+  `gh api -X PATCH repos/1dwz/coder -f visibility=public`；之后再跑 `build.ps1 -WithGates` 即成功。
+- 转公开后仓库内容（含全部历史）对所有人可见；新增可疑文件前仍按下一节扫凭据。
 
 ## 推送前必做（本仓私有但不是无脑）
 
