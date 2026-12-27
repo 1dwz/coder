@@ -286,6 +286,10 @@ export function Chat({
             }
             const b = it.block
             if (b.kind === 'text') {
+              // 空文本块不渲染：`block_start` 会在首字到达前先发一条空 text，空 `.md` 落在
+              // `.chat__column` 的 14px gap 里就是一段纯空白（操作者截图）；历史路径
+              // `buildRows` 本来就跳过空 assistant，这里补齐 live 路径。
+              if (!b.text.trim()) return null
               return (
                 <div className="msg msg--ai" key={it.key}>
                   {/* 不画「头像 + coder」头行：流式期每个 live 文本块都画一遍，而历史行只在
