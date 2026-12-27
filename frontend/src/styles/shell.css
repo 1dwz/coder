@@ -282,7 +282,14 @@
   place-items: center;
 }
 
-.rail__item:hover .rail__del {
+.rail__row {
+  display: flex;
+  align-items: center;
+}
+
+/* 删除按钮与 .rail__item 是兄弟节点（不是后代）：写成后代选择器永远不命中，按钮恒 opacity:0、人点不到。 */
+.rail__row:hover .rail__del,
+.rail__del:focus-visible {
   opacity: 1;
 }
 
@@ -299,4 +306,173 @@
   border-top: 1px solid var(--line);
   color: var(--text-faint);
   font-size: var(--fs-xs);
+}
+
+.rail__section {
+  margin: 4px 8px 2px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-faint);
+}
+
+.rail__groupcount {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.rail__grouptool {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+}
+
+.rail__grouptool:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.rail__grouptool--on {
+  color: var(--warn);
+}
+
+.rail__grouphint {
+  margin: 0;
+  padding: 4px 10px 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+/* ---- 工作区选择弹窗 ---- */
+.wspick__section {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.wspick__title {
+  margin: 0;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-dim);
+}
+
+.wspick__known {
+  display: grid;
+  gap: 4px;
+}
+
+.wspick__knownrow {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  text-align: left;
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.wspick__knownrow:hover {
+  background: var(--hover);
+}
+
+.wspick__knownrow--on {
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.wspick__name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.wspick__path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.wspick__bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wspick__drives {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.wspick__current {
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text);
+}
+
+.wspick__current:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--line));
+}
+
+.wspick__list {
+  display: grid;
+  gap: 2px;
+  max-height: 240px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+
+.wspick__dir {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  text-align: left;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+
+.wspick__dir:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.wspick__folder {
+  flex: none;
+  color: var(--text-faint);
+}
+
+.wspick__hint {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
 }

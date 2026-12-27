@@ -34,7 +34,7 @@
   padding: 0 28px;
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 14px;
 }
 
 .chat__column > * {
@@ -298,7 +298,12 @@
 
 /* ---- 思考过程 ---- */
 .reason {
-  margin-bottom: 10px;
+  margin-bottom: 6px;
+}
+
+/* live 里思考块独占一个消息容器，底部留白交给 .chat__column 的 gap。 */
+.reason:last-child {
+  margin-bottom: 0;
 }
 
 .reason > summary {
@@ -339,8 +344,10 @@
   border: 1px solid var(--line);
   color: var(--text-dim);
   font-size: var(--fs-sm);
+  line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 40vh;
+  /* 最多显示 4 行、超出滚动：4 行内容高 = 1.6em × 4；border-box 下再加上下 padding 12px×2 + 上下边框 1px×2 = 26px。 */
+  max-height: calc(1.6em * 4 + 26px);
   overflow: auto;
 }

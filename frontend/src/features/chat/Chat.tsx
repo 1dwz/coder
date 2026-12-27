@@ -6,7 +6,7 @@ import { fmtClock } from '../../text/fmt'
 import { describeError } from '../../state/hooks'
 import { liveBlockLanded, type LiveState } from '../../api/sse'
 import { buildRows, type Row } from './rows'
-import type { Goal, Msg, QueueItem, SessionRow } from '../../api/types'
+import type { Goal, LiveBlock, Msg, QueueItem, SessionRow } from '../../api/types'
 import { AssistantMessage, CheckpointRow, NoticeRow, ToolGroup, UserMessage } from './Message'
 import { AskCard, askOf } from './AskCard'
 import { Composer } from './Composer'
@@ -53,6 +53,24 @@ export function Chat({
     () => (live ? live.blocks.filter((b) => !liveBlockLanded(live, b.id, messages)) : []),
     [live, messages],
   )
+  // 连续的工具块合并进同一个 .activity 容器（与历史 ToolGroup 同构：行间用 .tool + .tool 细线分隔）。
+  const liveItems = useMemo(() => {
+    type ToolBlock = Extract<LiveBlock, { kind: 'tool' }>
+    type Item =
+      | { kind: 'tools'; key: string; blocks: ToolBlock[] }
+      | { kind: 'block'; key: string; block: Exclude<LiveBlock, { kind: 'tool' }> }
+    const items: Item[] = []
+    for (const b of liveBlocks) {
+      if (b.kind === 'tool') {
+        const last = items[items.length - 1]
+        if (last && last.kind === 'tools') last.blocks.push(b)
+        else items.push({ kind: 'tools', key: `tools:${b.id}`, blocks: [b] })
+      } else {
+        items.push({ kind: 'block', key: b.id, block: b })
+      }
+    }
+    return items
+  }, [liveBlocks])
   const running = live?.status === 'running'
   const askBlock = liveBlocks.find(
     (b) => b.kind === 'tool' && (b.view ?? b.tool) === 'ask_user_question' && b.status === 'running',
@@ -148,10 +166,29 @@ export function Chat({
           })}
 
           {/* live：尚未落库的块 */}
-          {liveBlocks.map((b) => {
+          {liveItems.map((it) => {
+            if (it.kind === 'tools') {
+              return (
+                <div className="activity" key={it.key}>
+                  {it.blocks.map((b) => {
+                    const data: ToolData = {
+                      tool: b.tool,
+                      view: b.view,
+                      args: b.args,
+                      result: b.result,
+                      status: b.status,
+                      elapsedMs: b.elapsedMs,
+                      error: b.error,
+                    }
+                    return <ToolCard data={data} key={b.id} />
+                  })}
+                </div>
+              )
+            }
+            const b = it.block
             if (b.kind === 'text') {
               return (
-                <div className="msg msg--ai" key={b.id}>
+                <div className="msg msg--ai" key={it.key}>
                   <div className="msg__head">
                     <span className="avatar" aria-hidden="true">
                       C
@@ -167,7 +204,7 @@ export function Chat({
             }
             if (b.kind === 'reasoning') {
               return (
-                <div className="msg msg--ai" key={b.id}>
+                <div className="msg msg--ai" key={it.key}>
                   <details className="reason" open={!b.done}>
                     <summary>思考过程{b.elapsedMs ? ` · ${(b.elapsedMs / 1000).toFixed(1)}s` : ''}</summary>
                     <div className="reason__body">{b.text || '…'}</div>
@@ -175,26 +212,10 @@ export function Chat({
                 </div>
               )
             }
-            if (b.kind === 'notice') {
-              return (
-                <p className="notice" key={b.id}>
-                  {b.text}
-                </p>
-              )
-            }
-            const data: ToolData = {
-              tool: b.tool,
-              view: b.view,
-              args: b.args,
-              result: b.result,
-              status: b.status,
-              elapsedMs: b.elapsedMs,
-              error: b.error,
-            }
             return (
-              <div className="activity" key={b.id}>
-                <ToolCard data={data} />
-              </div>
+              <p className="notice" key={it.key}>
+                {b.text}
+              </p>
             )
           })}
 

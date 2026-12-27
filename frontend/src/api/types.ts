@@ -12,6 +12,17 @@ export type RunBrief = {
   pending_ask_text?: string | null
 }
 
+/** `GET /api/dirs` 的返回体（`api/routes/files.rs::list_dirs`）。 */
+export type DirsView = {
+  path: string
+  is_root: boolean
+  parent: string | null
+  dirs: string[]
+  files: string[]
+  base: string
+  drives: { label: string; path: string }[]
+}
+
 export type SessionRow = {
   id: string
   cwd: string

@@ -13,6 +13,7 @@
 import type {
   AgentsView,
   CommandCfg,
+  DirsView,
   GitView,
   Goal,
   Health,
@@ -194,10 +195,14 @@ export const api = {
     get<{ path: string; text?: string; lines?: { no: number; text: string }[] }>(
       `/api/file?${q({ session_id: sessionId, path, ...(line ? { line } : {}) })}`,
     ),
+  /** 目录浏览（网页内工作区选择弹窗）：空路径 → 后端默认基础目录。 */
+  dirs: (path: string) => get<DirsView>(`/api/dirs?${q({ path })}`),
+  /** 保留包装：后端路由仍在，但界面已改用网页内目录浏览弹窗（不再打开系统文件夹对话框）。 */
   pickWorkspace: () => post<{ cwd?: string | null }>('/api/pick-workspace'),
   newWorkspace: () => post<{ cwd?: string | null }>('/api/new-workspace'),
-  pins: () => get<{ pins?: string[] }>('/api/pins'),
-  togglePin: (cwd: string) => post<{ ok: boolean }>('/api/pins/toggle', { cwd }),
+  pins: () => get<{ pins: string[] }>('/api/pins'),
+  togglePin: (cwd: string) =>
+    post<{ pinned: boolean; pins: string[] }>('/api/pins/toggle', { cwd }),
 
   // ---- 设置 / 目录 ----
   settings: () => get<Settings>('/api/settings'),

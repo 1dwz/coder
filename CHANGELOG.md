@@ -1,5 +1,23 @@
 # 变更记录
 
+- **前端四项交互改进：工具卡结构化、工具区间距压缩、思考过程限高滚动、网页内工作区弹窗（2026-12-27）**。
+
+  1. **工具卡不再 dump JSON**：新增纯函数 `frontend/src/features/chat/tool-result.ts` 解析后端统一信封
+     `{ok, output, error, duration_ms, exit_code, stored, …}`；`ToolCard` 按工具类型渲染可读结构：
+     终端类 = `$ 命令` 块 + 输出块（失败标红并显示退出码，耗时取信封 `duration_ms`）；`search_code` 按文件
+     分组列出命中与行号；`read_file` / `list_dir` / `todo_write` / `ask_user_question` / `use_skill`
+     各有视图；MCP / 插件等未知工具显示 `output` 文本或「键: 值」参数行。去掉原先用当前时间冒充的
+     `tool__raw` 时间读数。新增门禁 `frontend/gates/tool-result.test.mjs`（7 条断言）。
+  2. **压缩工具区空白**：live 里连续的 tool 块合并进同一个 `.activity`（与历史 ToolGroup 同构，用
+     `.tool + .tool` 细线分隔）；`.chat__column` 间距 24px → 14px，思考过程胶囊不再叠加 10px 外边距。
+  3. **思考过程最高 4 行**：`.reason__body` 改为 `max-height: calc(1.6em * 4 + 26px)`（4 行文字 + 内边距/边框），
+     超出在块内滚动；历史与 live 共用同一 class。
+  4. **侧栏工作区**：`＋ 新建会话` 改为网页内弹窗选工作区（已知工作区快捷列表 + `GET /api/dirs` 目录浏览 +
+     `POST /api/new-workspace` 新建空工作区），不再调用 `POST /api/pick-workspace` 打开系统文件夹选择框；
+     工作区分组头可置顶/取消置顶（`/api/pins`、`/api/pins/toggle`），置顶工作区排在最前、无会话也常驻，
+     并可在分组头直接 `＋` 新建会话；删除会话仍为两次点击确认。`routes.test.mjs` 的 EXEMPT 同步：
+     加入 `POST /api/pick-workspace`，移除 `dirs` / `pins` / `pins/toggle` / `new-workspace` 四条。
+
 - **前端 UI 实测验收与修复：窄屏溢出 / 抽屉空白 / 浮层菜单被裁（2026-12-26）**。
 
   用隔离实例（独立 `CODER_DATA_DIR` / `CODER_PORT` + `llm-mock-server`）在真 Chromium 里按

@@ -4,12 +4,16 @@
  * 形态：一行「图标 + 动词 + 目标 + 读数 + 状态点」，点开展开正文。
  * 卡片种类由**后端下发**的 `card`（live）或 `view`（历史）决定——前端不再对工具名做归一化，
  * 那是服务端 `agent::canonical_tool_name` 的判据（两份判据必然分叉）。
+ *
+ * 展开区按工具类型渲染结构化视图（由 `tool-result.ts` 纯函数解析信封），
+ * 绝不把 `{"ok":...}` 信封原样当正文 dump 给用户。
  */
 import { useState } from 'react'
 
-import { asRecord, asString, diffLines, diffStats, fmtClock, type DiffRow } from '../../text/fmt'
+import { asRecord, asString, diffLines, diffStats, fmtDuration, type DiffRow } from '../../text/fmt'
 import { planFromTool, reportTitle, statusLabel } from './report-plan'
 import { ReportCard } from './ReportCard'
+import { parseEnvelope, planTool, type ToolView } from './tool-result'
 
 export type ToolData = {
   tool: string
@@ -119,8 +123,9 @@ export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaul
         ? statusLabel(report.status)
         : targetOf(data)
   const diff = diffOf(data)
-  const isTerm = ['run_command', 'run_background', 'wait_task', 'get_task_output', 'kill_task'].includes(view)
-  const command = asRecord(data.args).command
+  const env = parseEnvelope(data.result)
+  const plan = planTool(data, env)
+  const durationMs = plan.durationMs ?? data.elapsedMs
   const stateLabel = data.status === 'running' ? '进行中' : data.status === 'error' ? '失败' : '完成'
 
   return (
@@ -143,7 +148,6 @@ export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaul
             <span className="tool__verb">{meta.verb}</span>
             {target ? <span className="tool__target">{target}</span> : null}
           </span>
-          {target ? null : null}
         </span>
         <span className="tool__meta">
           {diff ? (
@@ -152,7 +156,9 @@ export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaul
               <span className="tool__del">−{diff.del}</span>
             </>
           ) : null}
-          {data.elapsedMs && data.elapsedMs > 400 ? <span>{(data.elapsedMs / 1000).toFixed(1)}s</span> : null}
+          {typeof durationMs === 'number' && durationMs > 400 ? (
+            <span>{(durationMs / 1000).toFixed(1)}s</span>
+          ) : null}
         </span>
         <span
           className={`tool__state tool__state--${
@@ -167,7 +173,7 @@ export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaul
         <div className="tool__body">
           <div className="tool__raw">
             <span>{data.tool}</span>
-            {data.elapsedMs ? <span>{fmtClock(new Date(Date.now()).toISOString())}</span> : null}
+            {typeof durationMs === 'number' && durationMs > 0 ? <span>{fmtDuration(durationMs)}</span> : null}
           </div>
           {diff ? <Diff rows={diff.rows} /> : null}
           {hasReport && report ? <ReportCard report={report} /> : null}
@@ -175,31 +181,230 @@ export function ToolCard({ data, defaultOpen = false }: { data: ToolData; defaul
           {/* 失败但服务端没给文案：不能说成「成功但没有内容」，也不能静默。 */}
           {reportFailed && !reportError ? <p className="notice notice--err">调用未成功（未返回错误说明）</p> : null}
           {emptyReport ? <p className="report__empty">{emptyText}</p> : null}
-          {isTerm && typeof command === 'string' ? (
+          {!diff && view !== 'finish_task' ? (
             <>
-              <div className="term__cmd">{command}</div>
-              <pre className={`term__out${data.status === 'error' ? ' term__out--err' : ''}`}>
-                {clampText(data.result ?? (data.status === 'running' ? '执行中…' : '（无输出）'))}
-              </pre>
+              <Body plan={plan} />
+              {plan.stored ? <div className="tool__note">完整内容已保存：{plan.stored}</div> : null}
+              {plan.error ? <p className="notice notice--err">{plan.error}</p> : null}
             </>
           ) : null}
-          {!hasReport && !reportError && !reportFailed && !emptyReport && !diff && !isTerm ? (
-            <pre className="pre">
-              {clampText(
-                data.result ??
-                  (data.status === 'running'
-                    ? '进行中…'
-                    : Object.keys(asRecord(data.args)).length > 0
-                      ? JSON.stringify(data.args, null, 2)
-                      : '（无输出）'),
-              )}
-            </pre>
+          {view === 'finish_task' && !hasReport && !reportError && !reportFailed && !emptyReport ? (
+            <p className="report__empty">{data.status === 'running' ? '进行中…' : '（无输出）'}</p>
           ) : null}
-          {data.error ? <p className="notice notice--err">{data.error}</p> : null}
+          {data.error && data.error !== plan.error ? <p className="notice notice--err">{data.error}</p> : null}
         </div>
       ) : null}
     </div>
   )
+}
+
+function Body({ plan }: { plan: ToolView }) {
+  switch (plan.kind) {
+    case 'term':
+      return <TermBody v={plan} />
+    case 'search':
+      return <SearchBody v={plan} />
+    case 'file':
+      return <FileBody v={plan} />
+    case 'dir':
+      return <DirBody v={plan} />
+    case 'todo':
+      return <TodoBody v={plan} />
+    case 'ask':
+      return <AskBody v={plan} />
+    case 'skill':
+      return <SkillBody v={plan} />
+    case 'generic':
+      return <GenericBody v={plan} />
+  }
+}
+
+function TermBody({ v }: { v: Extract<ToolView, { kind: 'term' }> }) {
+  const output = v.output || (v.running ? '执行中…' : v.error ? '（未执行）' : '（无输出）')
+  const hasExitLine = v.failed || (v.exitCode !== undefined && v.exitCode !== 0)
+  return (
+    <>
+      {v.command ? <div className="term__cmd">{v.command}</div> : null}
+      <pre className={`term__out${v.failed ? ' term__out--err' : ''}${v.command ? '' : ' term__out--solo'}`}>
+        {clampText(output)}
+      </pre>
+      {hasExitLine ? (
+        <div className="term__meta">
+          {v.exitCode !== undefined && v.exitCode !== 0 ? <span className="term__code">退出码 {v.exitCode}</span> : null}
+          {v.failed && (v.exitCode === undefined || v.exitCode === 0) ? (
+            <span className="term__code">执行失败</span>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  )
+}
+
+function SearchBody({ v }: { v: Extract<ToolView, { kind: 'search' }> }) {
+  const empty = v.groups.length === 0 && v.notes.length === 0
+  return (
+    <div className="search">
+      <div className="search__head">
+        {v.pattern ? <code className="search__pat">{v.pattern}</code> : null}
+        {v.path && v.path !== '.' ? <span className="search__scope">范围: {v.path}</span> : null}
+        {v.include ? <span className="search__scope">include: {v.include}</span> : null}
+        <span className="search__count">
+          匹配 {v.hitCount} 处 · {v.groups.length} 个文件
+        </span>
+      </div>
+      {v.groups.map((g) => (
+        <div className="search__group" key={g.file}>
+          <div className="search__file">{g.file}</div>
+          {g.hits.map((h, i) => (
+            <div className={`search__hit${h.context ? ' search__hit--ctx' : ''}`} key={`${h.line}-${i}`}>
+              <span className="search__line">{h.line}</span>
+              <span className="search__code">{h.text || ' '}</span>
+            </div>
+          ))}
+        </div>
+      ))}
+      {empty ? <p className="tool__note">{v.running ? '搜索中…' : '（无匹配）'}</p> : null}
+      {v.notes.length > 0 ? (
+        <div className="tool__notes">
+          {v.notes.map((n, i) => (
+            <p key={i}>{n}</p>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function FileBody({ v }: { v: Extract<ToolView, { kind: 'file' }> }) {
+  const text = v.text || (v.running ? '读取中…' : v.error ? '' : '（空文件）')
+  return text ? <pre className="pre">{clampText(text)}</pre> : null
+}
+
+function DirBody({ v }: { v: Extract<ToolView, { kind: 'dir' }> }) {
+  if (v.fallback) return <pre className="pre">{clampText(v.fallback)}</pre>
+  return (
+    <>
+      {v.entries.length > 0 ? (
+        <div className="dir">
+          {v.entries.map((e, i) => {
+            const kindClass = e.type === '?' ? 'unknown' : e.type
+            return (
+              <div className={`dir__row${e.type === 'dir' ? ' dir__row--dir' : ''}`} key={`${e.name}-${i}`}>
+                <span className={`dir__kind dir__kind--${kindClass}`} aria-hidden="true">
+                  {e.type === 'dir' ? '▸' : e.type === 'link' ? '↪' : e.type === 'file' ? '·' : '?'}
+                </span>
+                <span className="dir__name">{e.name}</span>
+                {e.target ? <span className="dir__target">→ {e.target}</span> : null}
+                <span className="dir__size">{e.type === 'dir' ? '' : e.sizeText}</span>
+              </div>
+            )
+          })}
+        </div>
+      ) : (
+        <p className="tool__note">{v.running ? '读取目录中…' : '（空目录）'}</p>
+      )}
+      {v.notes.length > 0 ? (
+        <div className="tool__notes">
+          {v.notes.map((n, i) => (
+            <p key={i}>{n}</p>
+          ))}
+        </div>
+      ) : null}
+    </>
+  )
+}
+
+const TODO_LABEL: Record<string, string> = {
+  completed: '已完成',
+  in_progress: '进行中',
+  pending: '待办',
+  cancelled: '已取消',
+}
+
+const TODO_MARK: Record<string, string> = {
+  completed: '✓',
+  in_progress: '◐',
+  pending: '○',
+  cancelled: '✕',
+}
+
+function TodoBody({ v }: { v: Extract<ToolView, { kind: 'todo' }> }) {
+  if (v.items.length === 0) {
+    return <p className="tool__note">{v.running ? '更新中…' : '（待办清单为空）'}</p>
+  }
+  return (
+    <div className="todo">
+      {v.items.map((t, i) => {
+        const known = t.status === 'completed' || t.status === 'in_progress' || t.status === 'cancelled'
+        const cls = known ? t.status : 'pending'
+        return (
+          <div className={`todo__item todo__item--${cls}`} key={`${t.id}-${i}`}>
+            <span className="todo__mark" aria-hidden="true">
+              {TODO_MARK[t.status] ?? '·'}
+            </span>
+            <span className="todo__text">{t.content || '（空）'}</span>
+            <span className="todo__status">{TODO_LABEL[t.status] ?? t.status}</span>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function AskBody({ v }: { v: Extract<ToolView, { kind: 'ask' }> }) {
+  return (
+    <>
+      <div className="ask tool__ask">
+        {v.questions.map((q, i) => (
+          <div className="ask__q" key={i}>
+            <div className="ask__header">
+              {q.header || `问题 ${i + 1}`}
+              {q.multiSelect ? ' · 可多选' : ''}
+            </div>
+            {q.question ? <div>{q.question}</div> : null}
+            {q.options.length > 0 ? (
+              <div className="ask__opts">
+                {q.options.map((o, j) => (
+                  <div className="ask__opt" key={j}>
+                    <b>{o.label}</b>
+                    {o.description ? <span>{o.description}</span> : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+      {v.answer ? <pre className="pre">{clampText(v.answer)}</pre> : null}
+    </>
+  )
+}
+
+function SkillBody({ v }: { v: Extract<ToolView, { kind: 'skill' }> }) {
+  const text = v.output || (v.running ? '加载中…' : v.error ? '' : '（无输出）')
+  return (
+    <>
+      {v.path ? <div className="tool__note">路径：{v.path}</div> : null}
+      {text ? <pre className="pre">{clampText(text)}</pre> : null}
+    </>
+  )
+}
+
+function GenericBody({ v }: { v: Extract<ToolView, { kind: 'generic' }> }) {
+  if (v.text.trim()) return <pre className="pre">{clampText(v.text)}</pre>
+  if (v.rows.length > 0) {
+    return (
+      <div className="tool__kv">
+        {v.rows.map((r, i) => (
+          <div className="tool__kv-row" key={`${r.key}-${i}`}>
+            <span className="tool__kv-key">{r.key}</span>
+            <span className="tool__kv-val">{r.value || '—'}</span>
+          </div>
+        ))}
+      </div>
+    )
+  }
+  return <p className="tool__note">{v.running ? '进行中…' : '（无输出）'}</p>
 }
 
 function Diff({ rows }: { rows: DiffRow[] }) {

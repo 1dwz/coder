@@ -1074,10 +1074,20 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 ### 新建会话与空白工作区
 
-当前前端（2026-12 重写后）只有侧栏顶部的 `＋ 新建会话` 按钮：点击调 `POST /api/pick-workspace`
-弹出系统文件夹选择框，选到目录后再调 `POST /api/session` 创建并切过去（取消则什么都不做）。
-侧栏工作区分组头没有 `＋`，「新建空白工作区」弹窗、Enter 即建、目录回填等旧树流程均已随重写删除；
-后端 `POST /api/new-workspace` 仍在数据目录下建 `YYYYMMDD-xxxxxx` 目录，当前前端没有调用点。
+侧栏顶部的 `＋ 新建会话` 打开**网页内**工作区选择弹窗（`frontend/src/features/sidebar/WorkspacePicker.tsx`），
+不再调用 `POST /api/pick-workspace` 打开系统文件夹对话框：
+
+- 「已知工作区」快捷列表 = 置顶工作区 ∪ 会话列表里的 distinct `cwd`（按 `normCwd` 归一去重，与后端
+  `normalize_workspace_path` 同口径：统一斜杠、去尾斜杠、忽略大小写）。
+- 「浏览目录」走 `GET /api/dirs?path=` 逐层浏览：`↑ 上级`（`is_root` 时禁用）、「默认目录」、盘符快捷跳转、
+  点击子目录进入（后端跳过隐藏目录与 `node_modules` / `target` / `dist` / `build` 等）。
+- 「在此工作区新建会话」→ `POST /api/session` 创建并切过去；「新建空工作区」→ `POST /api/new-workspace`
+  （在数据目录下建 `YYYYMMDD-xxxxxx` 目录）后直接建会话。失败原因在弹窗内联显示（不用 `window.alert`）。
+
+侧栏工作区分组头提供置顶开关（`GET /api/pins` 读取、`POST /api/pins/toggle` 切换并回填返回的 `pins`）与 `＋`
+（直接在该工作区新建会话，不必经过弹窗）；置顶工作区排在最前（「置顶」分组），即使没有任何会话也常驻并
+显示「暂无会话」。后端 `POST /api/pick-workspace` 路由保留但界面不再调用——`gates/routes.test.mjs` 的 EXEMPT
+已登记该条（并在接上真实调用后移除了 `dirs` / `pins` / `pins/toggle` / `new-workspace` 四条豁免）。
 
 ### 改名不改变会话顺序
 
