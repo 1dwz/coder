@@ -1,0 +1,93 @@
+//! `locate_code` 的服务端校验器单测（`validate_hits` —— 纯函数，不碰库/模型）。
+//!
+//! 守的失败模式：**小模型会编行号**。它抄来的 `start/end/anchor` 只要与服务端真实文件对不上，
+//! 就必须被丢掉并计入 `rejected`——否则主模型会照着假坐标去 `read_file`，白跑一轮。
+
+use super::*;
+
+fn tmp_dir(name: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "coder-locate-{name}-{}-{}",
+        std::process::id(),
+        std::thread::current()
+            .name()
+            .unwrap_or("t")
+            .replace("::", "-")
+    ));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[test]
+fn 校验器_接受真实命中并拒绝编造的行号与锚文() {
+    let dir = tmp_dir("validate");
+    std::fs::write(
+        dir.join("a.rs"),
+        "line one\nfn target() {\n    body();\n}\n",
+    )
+    .unwrap();
+
+    let root = json!({
+        "summary": "ok",
+        "hits": [
+            // ① 合法：2..4，anchor 是区间里的真实行
+            {"path": "a.rs", "start": 2, "end": 4, "symbol": "target", "why": "定义", "anchor": "fn target() {"},
+            // ② 行号越界
+            {"path": "a.rs", "start": 2, "end": 99, "anchor": "fn target() {"},
+            // ③ 文件不存在
+            {"path": "nope.rs", "start": 1, "end": 1, "anchor": "x"},
+            // ④ anchor 不在区间里（编的）
+            {"path": "a.rs", "start": 1, "end": 1, "anchor": "fn target() {"},
+            // ⑤ 路径上跳（范围外）
+            {"path": "../a.rs", "start": 2, "end": 2, "anchor": "fn target() {"},
+            // ⑥ 没给 anchor
+            {"path": "a.rs", "start": 2, "end": 2}
+        ]
+    });
+    let (hits, rejected) = validate_hits(dir.to_str().unwrap(), &root, 5);
+    assert_eq!(hits.len(), 1, "只有第一条是真实的: {hits:?}");
+    assert_eq!(rejected, 5, "其余五条全被丢");
+    assert_eq!(hits[0]["symbol"], "target");
+    assert_eq!(hits[0]["path"], "a.rs");
+    // 反向对照：把 anchor 校验去掉，第 ④ 条也会通过（hits.len()==2）→ 本断言红。
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 校验器_可选symbol对不上就置空不丢条_且同文件重叠区间合并() {
+    let dir = tmp_dir("merge");
+    std::fs::write(dir.join("b.rs"), "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n").unwrap();
+
+    let root = json!({
+        "hits": [
+            {"path": "b.rs", "start": 2, "end": 3, "symbol": "不存在的名字", "why": "甲", "anchor": "b"},
+            {"path": "b.rs", "start": 3, "end": 6, "why": "乙", "anchor": "c"}
+        ]
+    });
+    let (hits, rejected) = validate_hits(dir.to_str().unwrap(), &root, 5);
+    assert_eq!(rejected, 0);
+    assert_eq!(hits.len(), 1, "两个重叠区间合并成一条: {hits:?}");
+    assert_eq!(hits[0]["start"], 2);
+    assert_eq!(hits[0]["end"], 6, "合并取并集");
+    assert!(
+        hits[0]["symbol"].is_null(),
+        "对不上的 symbol 置 null 而不是丢条"
+    );
+
+    // limit 截断：合并后超限只留前 limit 条
+    let (hits, _) = validate_hits(dir.to_str().unwrap(), &root, 1);
+    assert_eq!(hits.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 从文本里抠json_容忍围栏与前后噪音() {
+    let v = extract_json("```json\n{\"summary\":\"s\",\"hits\":[]}\n```");
+    assert_eq!(v.unwrap()["summary"], "s");
+    let v = extract_json("前头有字 {\"summary\":\"s\",\"hits\":[]} 后头有字");
+    assert_eq!(v.unwrap()["summary"], "s");
+    assert!(extract_json("完全不是 JSON").is_none());
+}

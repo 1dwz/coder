@@ -1,5 +1,11 @@
 # 变更记录
 
+- **新增 `locate_code`：一次调用式代码定位，后端是「用途：代码定位」绑定的模型子会话（2026-12-28）**。
+
+  1. **主模型只看到 `locate_code(question, scope?, limit?)`**：返回一份「提纯坐标包」——`{status, summary, hits[{path,start,end,symbol,why,anchor}], rejected, cost}`。**只给坐标、不回正文**（正文用 `read_file` 按范围读）。子会话在一个一次性 `researcher`（只读）会话里跑 `search_code` / `read_file`，结果过**服务端校验**（文件存在 / 行号在范围 / anchor 真在区间里 / symbol 真出现），不过的条目丢弃并计入 `rejected`；同文件重叠区间合并。
+  2. **模型用途新增「代码定位」（`llm_locate_model`）**：设置 → 模型 → 用途绑定多了「代码定位」下拉。**不回落默认模型**（未绑定就如实报错）——它按设计只跑在便宜的小模型上；子会话的思考等级固定关闭。
+  3. 子会话用完即删（成败都删）；父任务取消会取消子 run 并删会话；等子会话最多 60 s，到点返回 `status: "cut"`。子代理会话看不到这个工具；`resolve_builtin_tool` 的容错表已收 `locate_code` 的变形名。
+
 - **设置页编辑不再被抢焦点 + 输入区工具平铺（2026-12-28）**。
 
   1. **模态挂载 effect 不再依赖 `onClose`**：`Modal` 原先依赖每次渲染都换引用的 `onClose`，App 每 3 秒会话

@@ -128,6 +128,8 @@ pub(crate) async fn assemble_tool_defs(
     // 都读一行 `sessions`，而且「这两个门说的是同一件事」只能靠两处都写对来维持。
     let can_dispatch = session.map(|s| crate::engine::subagent::can_dispatch(&state.db, s));
     crate::tools::assembly::append_subagent_defs(&mut defs, can_dispatch.unwrap_or(true));
+    // 代码定位（`locate_code`）：与队友工具同一判据（主会话才下发；子代理会话看不见）。
+    crate::tools::assembly::append_locate_defs(&mut defs, can_dispatch.unwrap_or(true));
     // 队友会话**不下发**提问工具（判据 = `can_dispatch` 的反面，与上面共用同一个值）。
     // `session` 为 `None` 时整段跳过：无会话上下文的那份清单回答的是「有哪些能力」，
     // 不该因为「没有会话」就被当成队友会话而少列一个工具。

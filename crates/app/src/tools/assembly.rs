@@ -106,6 +106,23 @@ pub fn append_goal_defs(defs: &mut Vec<crate::contracts::ToolDef>, enabled: bool
     }
 }
 
+/// 追加 `locate_code` 的定义（主会话专有）。
+///
+/// 判据与队友工具同一处（`subagent::can_dispatch` → 本会话不是子代理会话）：
+/// 子代理会话不得再起定位子循环（同 `subagent::MAX_DEPTH` 的取向），不
+/// 下发一个注定被拒的工具。
+pub fn append_locate_defs(defs: &mut Vec<crate::contracts::ToolDef>, allowed: bool) {
+    if !allowed {
+        return;
+    }
+    let has = |defs: &Vec<crate::contracts::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
+    for d in crate::engine::locate::tool_defs() {
+        if !has(defs, &d.name) {
+            defs.push(d);
+        }
+    }
+}
+
 /// 追加队友工具（申请 / 派活 / 等待 / 名册 / 删除）的定义。
 ///
 /// 判据是「**本会话不是子代理会话**」——队友不得再带队（`subagent::MAX_DEPTH`）。

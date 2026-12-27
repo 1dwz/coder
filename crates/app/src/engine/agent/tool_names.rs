@@ -153,6 +153,8 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "get_teammate_transcript" => Some(crate::engine::subagent::TRANSCRIPT_TOOL),
         "get_transcript" => Some(crate::engine::subagent::TRANSCRIPT_TOOL),
         "teammate_transcript" => Some(crate::engine::subagent::TRANSCRIPT_TOOL),
+        // 代码定位：条件性追加（只主会话下发），但模型仍可能写变形名
+        "locate_code" => Some(crate::engine::locate::TOOL_NAME),
 
         _ => None,
     }

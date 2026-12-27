@@ -479,6 +479,20 @@ pub(super) async fn execute_tool_round(
                     Some(name) if name == crate::engine::subagent::DISMISS_TOOL => Ok(
                         crate::engine::subagent::dismiss(state, session_id, call_ctx.subagent_depth, &args),
                     ),
+                    // 代码定位（`locate_code`）：后端是一个一次性子会话里的最小定位循环，
+                    // 返回「提纯坐标包」。会等（最长 `locate::TIMEOUT_SECS`），由外层 `select!`
+                    // 保证父取消时它被 drop → `Cleanup` 的 `Drop` 会把子 run 取消、子会话删掉。
+                    Some(name) if name == crate::engine::locate::TOOL_NAME => Ok(
+                        crate::engine::locate::run(
+                            state,
+                            session_id,
+                            call_ctx.subagent_depth,
+                            cwd,
+                            call_ctx.cancel.clone(),
+                            &args,
+                        )
+                        .await,
+                    ),
                     Some(name) if name == crate::engine::todo::TOOL_NAME => {
                         // 校验 + **落一份到 `session_todos`**（右栏「待办」块的数据源）。
                         // 为什么不在读侧去捞 messages：压缩会把较早的工具行藏起来，

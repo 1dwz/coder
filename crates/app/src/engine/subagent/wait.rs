@@ -228,6 +228,6 @@ fn requested_timeout(args: &Value) -> u64 {
 }
 
 /// 终态取值与 `runs.status` 同一集合（见 `.coder/memory/agent-任务生命周期.md`）。
-pub(super) fn is_terminal(status: &str) -> bool {
+pub(crate) fn is_terminal(status: &str) -> bool {
     matches!(status, "done" | "error" | "cancelled" | "interrupted")
 }

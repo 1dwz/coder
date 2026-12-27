@@ -11,6 +11,8 @@ pub(crate) mod file_edits;
 pub(crate) mod finish;
 /// `/goal` 持久目标：自动续跑、预算记账、三条入口共用同一份状态。
 pub(crate) mod goal;
+/// `locate_code`：主模型的一次调用式代码定位（提纯坐标包）。
+pub(crate) mod locate;
 pub(crate) mod runs;
 /// 定时任务：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
 /// 排期解析在 `schedule/cron`，到点触发在 `schedule::run_due`（常驻循环在 `boot`）。

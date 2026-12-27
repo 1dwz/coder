@@ -59,6 +59,7 @@ pub use transcript::transcript;
 use transcript::{TRANSCRIPT_DEFAULT_LINES, TRANSCRIPT_MAX_LINES, TRANSCRIPT_MIN_LINES};
 /// `wait_teammate` 的有界等待与交付（从本文件切出，见其模块文档）。
 mod wait;
+pub(crate) use wait::is_terminal;
 pub use wait::wait;
 
 /// 申请队友工具名。
