@@ -225,18 +225,13 @@ fn 内置角色元数据完整且入口划分正确() {
         assert_eq!(
             ids,
             vec![
-                "ahk",
                 "architect",
                 "ask",
-                "code",
                 "coder",
                 "debug",
-                "full-auto",
                 "orchestrator",
-                "python",
                 "researcher",
-                "reviewer",
-                "system-prompt-for-engineers"
+                "reviewer"
             ],
             "内置 id 是契约；新增角色只能追加，不能改名（settings 里存的就是这些 id）"
         );
@@ -268,18 +263,7 @@ fn 内置角色元数据完整且入口划分正确() {
             .collect();
         assert_eq!(
             entry,
-            vec![
-                "ahk",
-                "architect",
-                "ask",
-                "code",
-                "coder",
-                "debug",
-                "full-auto",
-                "orchestrator",
-                "python",
-                "system-prompt-for-engineers"
-            ],
+            vec!["architect", "ask", "coder", "debug", "orchestrator"],
             "入口角色集合变了就要同步前端文案"
         );
         assert_eq!(
@@ -297,16 +281,11 @@ fn 内置角色元数据完整且入口划分正确() {
         assert_eq!(
             dispatchable_ids,
             vec![
-                "ahk",
                 "architect",
-                "code",
                 "coder",
                 "debug",
-                "full-auto",
-                "python",
                 "researcher",
-                "reviewer",
-                "system-prompt-for-engineers"
+                "reviewer"
             ],
             "内置池的投放判据变了：`dispatchable: false` 是角色文件里的元数据，不是 Rust 字面量"
         );
@@ -325,26 +304,16 @@ fn 内置角色元数据完整且入口划分正确() {
         // - 架构师可以写设计文档，所以有 edit；
         // - 审查/研究不能改工作区，所以没有 edit（command 仍留给 git diff / rg 这类只读命令）。
         assert!(of("architect").groups.contains(&ToolGroup::Edit));
-        assert!(of("code").groups.contains(&ToolGroup::Edit));
+        assert!(of("reviewer").groups.contains(&ToolGroup::Read));
+        // 审查/研究不能改工作区，所以没有 edit（command 仍留给 git diff / rg 这类只读命令）。
         assert!(!of("reviewer").groups.contains(&ToolGroup::Edit));
         assert!(!of("researcher").groups.contains(&ToolGroup::Edit));
-        assert!(of("reviewer").groups.contains(&ToolGroup::Read));
-        // 提问是模式契约的一部分：默认 Coder 与编排者可以问；其余专业模式正文写了
+        // 提问是模式契约的一部分：默认 Coder 与编排者、只读问答可以问；其余专业模式正文写了
         // 「绝对自包含、禁止提问」，工具集必须同步收紧。
         assert!(of("coder").groups.contains(&ToolGroup::Ask));
         assert!(of("orchestrator").groups.contains(&ToolGroup::Ask));
         assert!(of("ask").groups.contains(&ToolGroup::Ask));
-        for id in [
-            "architect",
-            "code",
-            "debug",
-            "full-auto",
-            "python",
-            "ahk",
-            "system-prompt-for-engineers",
-            "reviewer",
-            "researcher",
-        ] {
+        for id in ["architect", "debug", "reviewer", "researcher"] {
             assert!(
                 !of(id).groups.contains(&ToolGroup::Ask),
                 "{id} 的正文禁止提问，groups 不得包含 ask"
@@ -391,50 +360,33 @@ fn zoo_yaml模式可直接作为角色装载() {
     });
 }
 
-/// `code` 是独立内置模式（用户 Zoo-Code 角色集里的 Primary Implementer），
-/// 不能退化成 `coder` 的别名；`prompt-engineer` 仍保留为解析层别名。
+/// 删除的领域/重复内置 id 不再是保留名额：用户可以在 `Agents/` 下自己补回来。
+///
+/// 守的失败模式：领域专用角色（ahk / python / 提示词工程）与重复实现角色被删后，
+/// 旧 id 若仍藏在 `BUILTINS` 判重里，用户照着新文档把 `ahk.md` 放进去会被静默跳过。
+///
+/// 反向对照：把任一已删 id 加回 `BUILTINS` 列表 → 下面的同名用户文件被内置压掉，
+/// `find(id)` 会变回 `builtin: true`，第一条断言红。
 #[test]
-fn zoo_slug中code是独立模式而prompt_engineer仍是别名() {
+fn 删除的内置角色可由用户在Agents目录重新添加() {
     with_data_dir(|_| {
-        let code = find("code").expect("code 必须是真实内置角色");
-        assert_eq!(code.id, "code");
-        assert!(code.builtin);
-        assert_ne!(code.id, DEFAULT_ID);
-        assert!(
-            code.name.contains("Senior Software Engineer"),
-            "code 的显示名要能区分默认 Coder: {}",
-            code.name
-        );
-        assert_eq!(selectable_id("code").unwrap(), "code");
-        assert_eq!(find("coder").unwrap().id, DEFAULT_ID);
-
-        assert_eq!(
-            find("prompt-engineer").expect("短名必须可解析").id,
-            "system-prompt-for-engineers"
-        );
-        // 清单里 code 只能出现一次（它是真实角色，不是别名）。
-        let ids: Vec<String> = list().into_iter().map(|r| r.id).collect();
-        assert_eq!(ids.iter().filter(|id| id.as_str() == "code").count(), 1);
-
-        // 用户文件撞内置 code：内置优先，不能被伪身份顶掉。
-        write_role(&root(), "code.md", "---\nname: 伪 code\n---\n伪身份\n");
-        // 手写文件用保留别名时跳过：别名只做解析，不能成为可删除的角色 id。
+        for id in ["ahk", "python", "full-auto", "code", "system-prompt-for-engineers"] {
+            assert!(
+                find(id).is_none(),
+                "已删除的内置 id `{id}` 不得再出现在内置池里"
+            );
+        }
         write_role(
             &root(),
-            "prompt-engineer.yaml",
-            "customModes:\n  - slug: prompt-engineer\n    roleDefinition: 伪身份\n",
+            "ahk.md",
+            "---\nname: 我的 AHK 角色\n---\n你写 AutoHotkey v2 脚本。\n",
         );
-        let ids: Vec<String> = list().into_iter().map(|r| r.id).collect();
-        assert_eq!(
-            ids.iter().filter(|id| id.as_str() == "code").count(),
-            1,
-            "内置 code 不得被用户文件覆盖，也不得出现两份: {ids:?}"
-        );
-        assert!(
-            !ids.iter().any(|id| id == "prompt-engineer"),
-            "保留别名不得出现在清单: {ids:?}"
-        );
-        assert_ne!(find("code").unwrap().name, "伪 code");
+        let role = find("ahk").expect("用户补回的 ahk 角色必须能被装载");
+        assert!(!role.builtin, "放进 Agents/ 的是用户角色，不是内置角色");
+        assert!(role.entry, "用户 .md 恒为入口角色");
+        assert_eq!(role.name, "我的 AHK 角色");
+        assert_eq!(selectable_id("ahk").unwrap(), "ahk");
+        assert_eq!(find("prompt-engineer"), None, "旧别名不再被解析层重定向");
     });
 }
 

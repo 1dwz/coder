@@ -125,8 +125,8 @@ rules/builtin/base/*.md            基础规则（BaseSystemRules）：rules / d
                                    agents-md / subagents / tools 六份，进 system 的 base 段，**先于角色**
 prompt/builtin/Default.md          Coder 身份正文（人格 + 工程准则 + 角色锚定）——**只装人格与工作方式**，
                                    角色文件整份替换它
-prompt/builtin/roles/*.md          内置模式池（code / ask / 架构 / 调试 / Full-Auto / Python / AHK / 提示词 /
-                                   编排 / 审查 / 研究）：身份正文 + `when_to_use` + `groups`
+prompt/builtin/roles/*.md          内置模式池（ask / 架构 / 调试 / 编排 / 审查 / 研究）：
+                                   身份正文 + `when_to_use` + `groups`；领域角色由用户在 Agents/ 自建
 prompt/builtin/mechanism.md        规则 / 记忆的机制说明（{{ mechanism }}，进 rules 段末尾）
 DEFAULT_ROLE                       一段 Coder 开篇 + Default.md
 SYSTEM_TEMPLATE                    装配模板（六个标签：base / role / rules / memory / capabilities / env）
@@ -312,8 +312,8 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 
 **Zoo-Code 模式兼容**：`<数据目录>/Agents/*.yaml` / `*.yml` 的 `customModes` 导出格式是一等
 来源（`roles/import.rs`）：`roleDefinition` → 身份正文，`whenToUse` → 「何时使用」，
-`customInstructions` → 「工作准则」，`groups` → 能力组。`code` / `ask` 是独立内置入口模式（不是别名）；
-`prompt-engineer` 是保留别名（映射到 `system-prompt-for-engineers`），清单里仍只出现规范 id。受限组 `- - edit` + `fileRegex` 落成 `ToolPolicy` 的路径级
+`customInstructions` → 「工作准则」，`groups` → 能力组。`ask` 是独立内置入口模式；
+当前没有解析层别名（旧 `prompt-engineer` 已删除），清单里只出现真实角色 id。受限组 `- - edit` + `fileRegex` 落成 `ToolPolicy` 的路径级
 限制，执行期按 cwd 相对路径匹配；它不是只读展示字段。
 
 ### 7.3 不重建旧 `mode` / 多角色轴

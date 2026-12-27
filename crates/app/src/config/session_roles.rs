@@ -28,8 +28,7 @@ pub fn effective(db: &Db, session_id: &str) -> String {
         None => crate::prompt::roles::selected_id(db),
         Some(v) if v.trim().is_empty() => crate::prompt::roles::DEFAULT_ID.to_string(),
         Some(v) => match crate::prompt::roles::find(&v) {
-            // 返回**规范 id**：绑定里可能是 Zoo-Code 的 slug 别名
-            // （`prompt-engineer` → `system-prompt-for-engineers`），也可能大小写不同；
+            // 返回**规范 id**：绑定里可能大小写不同或带空白；
             // 下游拿它去查正文/算能力组时必须看到同一个 id。
             Some(role) => role.id,
             None => {

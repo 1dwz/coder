@@ -9,21 +9,20 @@
 //!
 //! # 载体
 //!
-//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`coder`（默认）、`code`、`ask`、
-//!   `orchestrator`、`architect`、`debug`、`full-auto`、`python`、`ahk`、
-//!   `system-prompt-for-engineers`、`reviewer`、`researcher`。前十个是**入口角色**
+//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`coder`（默认）、`ask`、
+//!   `orchestrator`、`architect`、`debug`、`reviewer`、`researcher`。前五个是**入口角色**
 //!   （能在新建会话 / 默认角色里选），最后两个只能靠 `request_teammate(role=…)` 进入——
 //!   审查与研究是「被调用的一次性职责」，出现在会话下拉里只会让用户误选一个读不了代码
 //!   的身份去写代码。`orchestrator` 与 `ask` 能选**不能派**（见下表三条判据）：前者被派
-//!   下来没有队友工具可用，后者没有提问通道。保留别名 `prompt-engineer` 不能作为用户角色
-//!   id；手写文件用这个 id 会被跳过并告警。
+//!   下来没有队友工具可用，后者没有提问通道。领域专用角色（语言 / 提示词工程等）不内置，
+//!   需要时由用户在 `<数据目录>/Agents/` 下按需添加。
 //! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id。
 //!   同一个目录下的 `*.yaml` / `*.yml` 采用 **Zoo-Code `customModes` 导出格式**，一个文件
 //!   可含多个模式（`slug` 即 id）。放进去即可，下一次读取生效；没有热重载，也不需要重启。
 //!   用户角色都是入口角色。
 //!
 //! `coder` 的正文就是 [`crate::prompt::builtin::DEFAULT_ROLE`]（`Default.md` + Coder 开篇）；
-//! 其余九个住 `prompt/builtin/roles/<id>.md`，格式与用户角色文件**完全一致**——
+//! 其余六个住 `prompt/builtin/roles/<id>.md`，格式与用户角色文件**完全一致**——
 //! 用户想改就把那份复制到 `<数据目录>/Agents/` 下改（同名会被内置压掉，所以改个 id）。
 //!
 //! # 三条判据必须分开
@@ -88,8 +87,7 @@ use crate::platform::db::Db;
 /// **id 与显示名是两个东西**：id 是 setting 里存的值、是接口路径参数，也是
 /// 「与内置同名的角色文件要被忽略」的判据（[`crate::prompt::roles::list`]）。
 /// 2026-12 操作者要求把默认角色整体绑定为 Coder，id 由 `worker` 改为 `coder`。
-/// `code` 是独立内置模式，不是别名；唯一保留的别名是 `prompt-engineer` →
-/// `system-prompt-for-engineers`（见 [`ALIASES`]）。
+/// 当前没有解析层别名（旧 `prompt-engineer` 随领域角色一并删除）。
 pub const DEFAULT_ID: &str = "coder";
 
 /// 内置默认角色的**显示名**。
@@ -187,32 +185,10 @@ pub struct FileRestriction {
     pub description: String,
 }
 
-/// Zoo-Code slug 兼容别名。只做**解析层**别名：清单仍只出现规范 id，避免同一角色
-/// 在设置页出现两次。
-///
-/// `code` 不是别名：它是随版本发布的内置模式（与默认 `coder` 并列，正文来自用户
-/// 的 Zoo-Code `code.yaml`）。把 `code` 映射到 `coder` 会让用户整套角色里的
-/// `code.yaml` 既不能导入、也无法按 Zoo-Code 的 id 选中。
-const ALIASES: &[(&str, &str)] = &[("prompt-engineer", "system-prompt-for-engineers")];
-
-/// 把外部 slug 解析成规范 id；未知 id 原样返回（由 [`find`] 决定是否存在）。
+/// 把外部 slug 解析成规范 id：当前没有解析层别名，只去首尾空白；未知 id 原样返回
+/// （由 [`find`] 决定是否存在）。
 fn canonical_id(id: &str) -> String {
-    let id = id.trim();
-    ALIASES
-        .iter()
-        .find(|(alias, _)| alias.eq_ignore_ascii_case(id))
-        .map(|(_, target)| (*target).to_string())
-        .unwrap_or_else(|| id.to_string())
-}
-
-/// 别名是**保留 slug**：用户不能把它当自己的角色 id。清单与导入共用这条判据。
-///
-/// 不跳过时会出现「清单里有一行 `prompt-engineer`，点选却落到规范 id」：`find` 走别名
-/// 规范化，而 `list` 不做，两处对同一个 id 给出不同答案。
-fn is_reserved_alias(id: &str) -> bool {
-    ALIASES
-        .iter()
-        .any(|(alias, _)| alias.eq_ignore_ascii_case(id))
+    id.trim().to_string()
 }
 
 /// 内置角色池。
@@ -225,11 +201,6 @@ const BUILTINS: &[Builtin] = &[
     Builtin {
         id: DEFAULT_ID,
         src: "",
-        entry: true,
-    },
-    Builtin {
-        id: "code",
-        src: include_str!("builtin/roles/code.md"),
         entry: true,
     },
     Builtin {
@@ -250,26 +221,6 @@ const BUILTINS: &[Builtin] = &[
     Builtin {
         id: "debug",
         src: include_str!("builtin/roles/debug.md"),
-        entry: true,
-    },
-    Builtin {
-        id: "full-auto",
-        src: include_str!("builtin/roles/full-auto.md"),
-        entry: true,
-    },
-    Builtin {
-        id: "python",
-        src: include_str!("builtin/roles/python.md"),
-        entry: true,
-    },
-    Builtin {
-        id: "ahk",
-        src: include_str!("builtin/roles/ahk.md"),
-        entry: true,
-    },
-    Builtin {
-        id: "system-prompt-for-engineers",
-        src: include_str!("builtin/roles/system-prompt-for-engineers.md"),
         entry: true,
     },
     Builtin {
@@ -662,10 +613,6 @@ pub fn list() -> Vec<Role> {
     });
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in user {
-        if is_reserved_alias(&r.id) {
-            tracing::warn!(path = ?r.source, id = %r.id, "外部角色使用了保留别名，已跳过");
-            continue;
-        }
         // 当前是「内置优先」：用户那份不覆盖内置，只告警。换一种做法的代价（静默改变
         // 派发目标）比「改不了内置角色」严重得多。
         if BUILTINS.iter().any(|b| b.id == r.id) {

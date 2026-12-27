@@ -1860,16 +1860,16 @@ async fn 角色能力组进入工具下发集合() {
         "通用执行者保留提问能力: {names:?}"
     );
 
-    crate::config::session_roles::set(&state.db, &sid, Some("code")).unwrap();
+    crate::config::session_roles::set(&state.db, &sid, Some("architect")).unwrap();
     let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert!(
         names.contains(&"write_file") && names.contains(&"edit_file"),
-        "code 模式是代码实现主力，必须能写/改文件: {names:?}"
+        "架构师要能写设计文档，必须能写/改文件: {names:?}"
     );
     assert!(
         !names.contains(&"ask_user_question"),
-        "code 模式正文要求自包含推进，不得拿到提问工具: {names:?}"
+        "架构师正文要求自包含推进，不得拿到提问工具: {names:?}"
     );
 
     crate::config::session_roles::set(&state.db, &sid, Some("ask")).unwrap();

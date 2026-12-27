@@ -1,5 +1,14 @@
 # 变更记录
 
+- **内置角色池精简为 7 个通用工程角色，领域专用角色改由用户在 `Agents/` 自建（2026-12-28）**。
+
+  对照主流 agent 产品的内置角色池（Claude Code Explore / Plan / general-purpose，OpenCode build / plan / general / explore，Codex default / explorer / worker，Gemini CLI codebase_investigator / cli_help / generalist，Roo Code Code / Ask / Architect / Debug / Orchestrator）：
+  内置池只保留少量通用角色，不内置语言或领域专用角色；自定义角色均从用户目录的 Markdown / YAML / TOML 加载。
+  本仓 `BUILTINS` 从 12 个减为 7 个：保留 `coder`（默认）/ `ask` / `orchestrator` / `architect` / `debug` / `reviewer` / `researcher`，
+  删除领域专用及与默认重复的 `ahk` / `python` / `system-prompt-for-engineers` / `code` / `full-auto`（配置文件同步删除）；
+  删除后的旧 id 不再保留名额，用户可在 `<数据目录>/Agents/` 下用同名 `.md` 直接补回。解析层别名 `prompt-engineer` 一并移除。
+  派发机制不变：`dispatchable` 判据、`groups` 能力组、会话绑定、`/api/agents` 与设置页角色清单继续工作。
+
 - **补全前端角色切换：输入区「◈ 角色」chip + 弹层，设置页补「设为默认」（2026-12-28）**。
 
   后端角色能力（清单 / 会话绑定 / 锁定 / 全局默认）早已齐备，但前端只有设置页一处入口，

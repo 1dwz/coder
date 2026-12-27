@@ -124,11 +124,6 @@ pub fn import_yaml(text: &str, overwrite: bool) -> Result<ImportReport, ManageEr
 
     for mode in &modes {
         let slug = mode.slug.trim().to_string();
-        if canonical_id(&slug) != slug {
-            return Err(ManageError::Invalid(format!(
-                "slug `{slug}` 是保留别名；请换一个 id（别名不会出现在角色清单里）"
-            )));
-        }
         if !seen.insert(slug.to_ascii_lowercase()) {
             return Err(ManageError::Invalid(format!(
                 "同一份导入里有重复 slug `{slug}`（大小写不敏感）"
@@ -520,13 +515,13 @@ mod tests {
         let role = super::super::find("docs-writer").unwrap();
         assert!(role.body.contains("更短"));
 
-        // 同一批里第二个模式冲突时，第一个也不能落盘。
+        // 同一批里第二个模式撞内置角色时，第一个也不能落盘。
         let batch = replacement.replace("docs-writer", "docs-writer-b")
-            + "  - slug: prompt-engineer\n    name: Alias\n    roleDefinition: x\n";
+            + "  - slug: architect\n    name: Builtin Clash\n    roleDefinition: x\n";
         let before = super::super::find("docs-writer-b");
         assert!(before.is_none());
         let err = import_yaml(&batch, false).unwrap_err();
-        assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
+        assert!(matches!(err, ManageError::Conflict(_)), "{err:?}");
         assert!(
             super::super::find("docs-writer-b").is_none(),
             "整批失败不得留下第一个文件"
@@ -555,11 +550,13 @@ mod tests {
     }
 
     #[test]
-    fn 保留别名不能作为新slug() {
+    fn 旧别名slug现在是普通可导入id() {
         let _pin = pin_data_dir("roles-alias");
         let yaml = YAML.replace("docs-writer", "prompt-engineer");
-        let err = import_yaml(&yaml, false).unwrap_err();
-        assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
+        import_yaml(&yaml, false).expect("旧别名不再保留，应可作为普通 slug 导入");
+        let role = super::super::find("prompt-engineer").expect("导入后应按该 id 找到");
+        assert!(!role.builtin);
+        assert_eq!(role.id, "prompt-engineer");
     }
 
     #[test]

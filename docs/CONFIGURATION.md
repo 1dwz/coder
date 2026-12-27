@@ -964,28 +964,25 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 一份 `.md`（文件名即 id），或一份 `.yaml` / `.yml`（Zoo-Code `customModes` 导出格式，一个文件
 可含多个模式，`slug` 即 id）。正文整份替换 `role`。放进去下一次装配即生效，没有热重载也不需要重启。
 
-**内置模式池**（2026-12，随二进制发布，不可编辑）：
+**内置模式池**（随二进制发布，不可编辑）：
 
 | id | 名称 | 定位 | 能力组（`groups`） | 入口（`entry`） | 可派发（`dispatchable`） |
 | --- | --- | --- | --- | --- | --- |
 | `coder` | Coder | 通用执行者（默认）：最小修改、改完主动验证 | read / edit / command / mcp / ask | **是** | 是 |
-| `code` | Senior Software Engineer | 生产级代码实现：边界、异常、测试与验证一起交付 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
 | `ask` | Ask | 只读问答：解释、比较、评审思路，不改工作区 | read / mcp / ask（**无 edit / command**） | **是** | **否**（队友会话没有提问通道） |
 | `orchestrator` | 编排者 | 任务路由与调度；不亲自承担大段编码 | read / edit / command / mcp / ask | **是** | **否**（队友会话不下发队友工具） |
 | `architect` | 首席架构师 | 契约、权衡、NFR、里程碑与回滚 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
 | `debug` | 调试专家 | 先复现、再二分、只做最小修复 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
-| `full-auto` | Full-Auto 交付智能体 | 一句话进、完美结果出，自主重试与验收 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
-| `python` | Python 工程师 | Python 专项：uv + 类型 + pytest | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
-| `ahk` | AHK v2 工程师 | AutoHotkey v2 专项，`ahk_diagnostics` 验证 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
-| `system-prompt-for-engineers` | 系统提示词工程师 | 设计 / 评审 / 评测系统提示词与行为契约 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
 | `reviewer` | 审查员 | 只读审查，交付「会在哪里坏」 | read / command / mcp（**无 edit**） | 否 | 是 |
 | `researcher` | 研究员 | 只读取证，结论必须带证据 | read / command / mcp（**无 edit**） | 否 | 是 |
 
-   - `coder` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；其余十一个住
+   - `coder` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；其余六个住
      `crates/app/src/prompt/builtin/roles/`（一角色一份 `.md`，文件名即 id），
      **格式与用户角色文件完全一致**——想改就复制到 `<数据目录>/Agents/` 下改个 id。
-     `code` 的正文来自你给的 Zoo-Code 参考目录里的 code.yaml（Senior Software Engineer），与默认 `coder` 并列：
-     `coder` 是通用工程执行者，`code` 是专注生产级代码实现的专业模式。
+   - **领域专用角色不内置**：语言专项（AHK / Python）、提示词工程等角色已从内置池删除，
+     用户可在 `<数据目录>/Agents/` 下按需添加（旧 id `ahk` / `python` / `code` / `full-auto` /
+     `system-prompt-for-engineers` 不再是保留名额，同名 `.md` 可直接被装载）。
+     内置池只保留通用工程角色，与主流 agent 产品的精简内置池（2~4 个通用角色）对齐。
    - **Zoo-Code 模式文件直接可读**：把导出的 `customModes` YAML 放进 `Agents/` 即可；
      `roleDefinition` → 身份正文，`whenToUse` → 「何时使用」，`description` → 清单短说明，
      `customInstructions` → 「工作准则」，`groups` → 能力组，`allowedMcpServers` → MCP server 白名单。
@@ -1003,8 +1000,8 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      `command`（执行命令与后台任务）、`mcp`（MCP / 插件 / `mcp_reconnect`），外加 Zoo-Code 的
      `modes`（本仓队友工具永远下发，保留该值只为无损往返）与本仓的 `ask`（允许
      `ask_user_question`）。`finish_task` / `todo_write` / 目标 / 队友这些宿主内在工具
-     **永不裁剪**——只读角色仍要能结单。`architect` / `code` / `debug` / `full-auto` / `python` /
-     `ahk` / `system-prompt-for-engineers` 的正文写了「绝对自包含、禁止提问」，所以没有 `ask` 组；
+     **永不裁剪**——只读角色仍要能结单。`architect` / `debug` / `reviewer` /
+     `researcher` 的正文写了「绝对自包含、禁止提问」，所以没有 `ask` 组；
      `coder`、`ask` 与 `orchestrator` 保留提问。判据在 `roles::ToolPolicy`，**装配期与执行期共用**：
      不下发 + 幻觉调用也拒绝。
    - **`groups` 的空集必须区分两种含义**：键完全不写 = 旧 `.md` 角色兼容（不限制）；
@@ -1016,19 +1013,16 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      执行期调用与 `mcp_reconnect` 的目标；插件工具不受它影响。
    - **`ask` 是本仓扩展，不是 Zoo-Code 的组**：导入的 `customModes` 默认没有它；要让导入模式
      可以提问，就在 `groups` 里显式加 `ask`。旧用户角色没有 `groups` 时仍然不限制（含提问）。
-   - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点；`code` 现在是
-     真实内置模式，不是别名，所以用户文件同样不能覆盖它。
-   - **解析层别名**：`prompt-engineer` → `system-prompt-for-engineers`。`code` 不再映射到
-     `coder`——它是独立内置模式，否则用户整套 `code.yaml` 既不能导入，也无法按 Zoo-Code 的 id
-     选中。别名只影响解析，清单里不会出现同一角色的两份。
+   - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点；
+     已删除的旧内置 id 不再是保留名额，用户可用同名文件在 `Agents/` 下自行添加。
+   - **没有解析层别名**：`prompt-engineer` 随领域角色一并删除；已删除角色需由用户
+     在 `Agents/` 下按需重建。
    - **三套校验分开**：新建会话 / 全局默认只收**入口角色**（`roles::selectable_id`，
      传入非入口角色会返回 400 并说明它只能由 `request_teammate` 指定）；派发只收**可派发角色**
      （`roles::dispatchable`，判据是 frontmatter 的 `dispatchable`，只有显式 `false` 生效）；
-     `roles::find` 回答「这个 id 存不存在」（含别名）。三条**互不蕴含**：`orchestrator` 与 `ask`
+     `roles::find` 回答「这个 id 存不存在」。三条**互不蕴含**：`orchestrator` 与 `ask`
      能选不能派，reviewer / researcher 能派不能选。
-   - 用户放的 `.md` / `.yaml` 都是入口角色（他写了它就是想能选到）；**保留别名
-     `prompt-engineer` 除外**——它不能作为用户角色 id，手写文件会被跳过并告警，
-     避免出现「清单里有一行、点选却落到别名目标」的分叉。
+   - 用户放的 `.md` / `.yaml` 都是入口角色（他写了它就是想能选到）。
 
    - `GET /api/agents?session_id=` 给清单（每行带 `entry` / `selectable`）、全局默认与
      本会话的 `session_selected` / `locked`；**带不存在的 `session_id` 回 404，读库失败回 500**
@@ -1038,8 +1032,8 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
      吃 Zoo-Code `customModes` YAML；`GET /api/agents/:id/export` 给可迁移的单模式 YAML；
      `DELETE /api/agents/:id` 只删**外部**角色（内置 403）。
    - **导入/导出/删除的边界**：导入把每个模式写成独立的 `Agents/<slug>.yaml`，目标已存在时
-     必须显式 `overwrite=true`（否则整批 409，不写半个文件）；slug 不能撞内置 id 或保留别名
-     （`prompt-engineer`）；同名角色已来自 `.md` 或另一份文件时拒绝导入，宁可让用户
+     必须显式 `overwrite=true`（否则整批 409，不写半个文件）；slug 不能撞内置 id；
+     同名角色已来自 `.md` 或另一份文件时拒绝导入，宁可让用户
      先删除旧角色，也不做“写了但清单里看不见”的静默覆盖。导出会把
      `roleDefinition` / `whenToUse` / `customInstructions` 拆回三段，并保留 `description` /
      `allowedMcpServers` / 空 `groups`，导回去不会多出两层标题、也不会把「无工具」变成「不限制」。

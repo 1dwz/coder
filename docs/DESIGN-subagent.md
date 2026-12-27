@@ -106,9 +106,9 @@
 
 ## 4. 角色参数（`request_teammate(role=…)`）
 
-- 入口模式（能在新建会话里选）有十个：`coder`（缺省）、`code`、`ask`、`orchestrator`、`architect`、
-  `debug`、`full-auto`、`python`、`ahk`、`system-prompt-for-engineers`；`reviewer` / `researcher`
-  是派发专用。十个入口里 `orchestrator` 与 `ask`（均显式 `dispatchable: false`）不可派发，其余可派成队友。
+- 入口模式（能在新建会话里选）有五个：`coder`（缺省）、`ask`、`orchestrator`、`architect`、`debug`；
+  `reviewer` / `researcher` 是派发专用。入口里 `orchestrator` 与 `ask`（均显式 `dispatchable: false`）不可派发，
+  其余可派成队友。领域专用角色（ahk / python / 提示词工程）不内置，用户可在 `Agents/` 下按需添加。
 - **「存在」不等于「能当队友」**：能否派发是角色文件 frontmatter 的 `dispatchable`（缺省 true，
   只有显式 `false` 才不可派发；唯一解析实现 `roles::dispatchable_of`）。`orchestrator.md` 写
   `false` ——队友会话不下发队友工具，它「不亲自写代码、全靠派活」的正文没有出口；靠与操作者
@@ -119,8 +119,7 @@
   工具与提问，执行期再拒一次；`reviewer` / `researcher` 没有 `edit`，所以派出去的角色拿不到
   写文件工具。宿主内在工具（`finish_task` / `todo_write` / 目标 / 队友）不受影响；
   `ask_user_question` 属于 `ask` 组，专业模式按正文契约收紧。
-- **三套校验分开**：`roles::find` 管「id 存不存在」（含 `prompt-engineer` 这类解析层别名）；
-   `code` 是独立内置模式，不是别名；
+- **三套校验分开**：`roles::find` 管「id 存不存在」（无解析层别名）；
   `roles::dispatchable`（读角色文件 frontmatter）管「能不能派成队友」；设置页的
   `roles::selectable_id`（只收入口）管「能不能选成会话身份」。任意两条混成一套两边都错：
   要么专业角色出现在下拉里，要么派发被拒（清单成空承诺），要么把不可派发的角色列进清单
