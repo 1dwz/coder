@@ -243,6 +243,25 @@ t('⑭ 模型回答不再画消息头行（流式每块都画、历史每轮只�
   assert.doesNotMatch(read('src/features/chat/Chat.tsx'), /msg__head/, '流式文本块不得再画头行')
 })
 
+t('⑮ 输入区右侧操作组整组换行并右对齐（停止按钮不再被甩到左下角）', () => {
+  // 真实缺陷（2026-12-28 操作者截图）：`.composer__row` 允许换行，但 `.composer__grow`
+  // 是独立 flex 子项，挤不下时最后那个按钮（停止 ■）单独落到下一行的最左侧。
+  // 修法：插入 / 排队 / 停止（或发送）包进一个 `.composer__actions`，`margin-left: auto`
+  // 既在同一行时贴右，也在整组换行后贴右。
+  const actions = rule(DESKTOP, '.composer__actions')
+  assert.match(actions, /display:\s*flex/, '.composer__actions 必须是 flex 组')
+  assert.match(actions, /margin-left:\s*auto/, '操作组必须 margin-left:auto（整体换行后仍贴右）')
+  assert.match(actions, /flex:\s*none/, '操作组整组换行，不得被挤扁（flex: none）')
+  assert.doesNotMatch(CSS, /\.composer__grow\s*\{/, '.composer__grow 已被 .composer__actions 取代')
+  const composer = read('src/features/chat/Composer.tsx')
+  const at = composer.indexOf('className="composer__actions"')
+  assert.ok(at >= 0, 'Composer 必须把右侧操作组包进 .composer__actions')
+  const after = composer.slice(at)
+  for (const text of ['插入', '排队', 'send--stop', "submit('send')"]) {
+    assert.ok(after.includes(text), `操作组必须包含「${text}」——整组换行才不会被拆开`)
+  }
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {

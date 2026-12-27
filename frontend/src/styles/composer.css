@@ -51,8 +51,16 @@
   min-height: 36px;
 }
 
-.composer__grow {
-  flex: 1;
+/* 右侧操作组（运行中：插入 / 排队 / 停止；空闲：发送）。
+   `margin-left: auto` 让它与 chip 同一行时贴右，放不下整组换行后**也**贴右——
+   否则换行会把最后一个按钮单独甩到下一行最左侧（操作者 2026-12-28 截图：
+   停止按钮被挤到左下角）。整组 `flex: none`：宁可换行，也不把按钮挤扁。 */
+.composer__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex: none;
 }
 
 .composer__chip {

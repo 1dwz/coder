@@ -440,32 +440,33 @@ export function Composer({
             <span className="composer__chiplabel">压缩上下文</span>
           </button>
 
-          <span className="composer__grow" />
-
-          {running ? (
-            <>
-              <Button size="sm" onClick={() => void submit('insert')} disabled={!canSend || busy}>
-                插入
-              </Button>
-              <Button size="sm" onClick={() => void submit('queue')} disabled={!canSend || busy}>
-                排队
-              </Button>
-              <button type="button" className="send send--stop" title="停止任务" onClick={() => void stop()}>
-                ■
+          {/* 右侧操作组整组换行：停止按钮不再被拆出来单独落到下一行左侧。 */}
+          <div className="composer__actions">
+            {running ? (
+              <>
+                <Button size="sm" onClick={() => void submit('insert')} disabled={!canSend || busy}>
+                  插入
+                </Button>
+                <Button size="sm" onClick={() => void submit('queue')} disabled={!canSend || busy}>
+                  排队
+                </Button>
+                <button type="button" className="send send--stop" title="停止任务" onClick={() => void stop()}>
+                  ■
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="send"
+                aria-label="发送"
+                title="发送（Enter）"
+                disabled={!canSend || busy}
+                onClick={() => void submit('send')}
+              >
+                ↑
               </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              className="send"
-              aria-label="发送"
-              title="发送（Enter）"
-              disabled={!canSend || busy}
-              onClick={() => void submit('send')}
-            >
-              ↑
-            </button>
-          )}
+            )}
+          </div>
         </div>
       </div>
 
