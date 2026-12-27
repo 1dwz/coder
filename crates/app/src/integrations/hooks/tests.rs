@@ -23,6 +23,7 @@ fn handler(cmd: &str) -> ResolvedHandler {
     ResolvedHandler {
         handler: Handler {
             command: cmd.to_string(),
+            args: Vec::new(),
             timeout_ms: 5_000,
             detached: false,
             on_failure_block: false,
@@ -522,6 +523,7 @@ async fn 插件hook能拿到真实插件根与数据目录() {
     };
     let h = Handler {
         command,
+        args: Vec::new(),
         timeout_ms: 10_000,
         detached: false,
         on_failure_block: false,

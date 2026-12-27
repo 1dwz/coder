@@ -34,10 +34,16 @@ claude hooks 官方参考（`code.claude.com/docs/en/hooks`）与 codex 的 hook
 ## 3. 一个 hook 怎么被解析与折叠
 
 ```
-hooks.<事件>[] = { matcher, hooks: [ { type, command, timeout, async, onFailure } ] }
+hooks.<事件>[] = { matcher, hooks: [ { type, command, args?, timeout, async, onFailure } ] }
 ```
 
 - `type`：只支持 `command`；`http` / `mcp_tool` / `prompt` / `agent` 跳过并点名。
+- `args`：可选的字符串数组（orca 等外部工具生成的配置形态）。**非空时直接执行、不经
+  shell**：`command` 是程序路径，`args` 逐个作为独立 argv 传入——没有转义/注入面，
+  Windows 反斜杠路径也不会被 bash 吃掉。形状坏了（非数组 / 元素非字符串 / 超过 64 个）
+  整条拒绝并点名，不静默丢字段。缺省（无 `args`）仍走 shell 命令行。
+  2026-12 前的实现静默丢掉 `args` 只跑裸程序路径：本机 orca 配置因此每次工具调用都
+  退出码 127，失败缺省不阻塞 = 守卫静默失效 + 日志刷满 WARN（真实事故，已修）。
 - `timeout`：**秒**（claude 口径），缺省 `UserPromptSubmit` 30s、其余 600s，上限 600s。
 - `async`：`true` 时只起进程、不读答案（与 claude 一致：异步 hook 左右不了已发生的事），
   它的输出被丢弃。

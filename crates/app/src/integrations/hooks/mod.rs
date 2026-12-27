@@ -15,7 +15,7 @@
 //! | 维度 | 对齐对象 |
 //! |---|---|
 //! | 配置文件与落点 | claude `.claude/settings.json`（含 `settings.local.json`）、codex `.codex/hooks.json`、coder `.coder/hooks.json` 与 `<数据目录>/hooks.json` |
-//! | 配置形状 | 三者同一个形状：`hooks.<事件>[] = { matcher, hooks: [{ type, command, timeout, async, onFailure }] }` |
+//! | 配置形状 | 三者同一个形状：`hooks.<事件>[] = { matcher, hooks: [{ type, command, args?, timeout, async, onFailure }] }（`args` 非空时直接执行、不经 shell） |
 //! | stdin | claude 的公共字段（`session_id` / `cwd` / `hook_event_name` / `tool_name` / `tool_input` / `tool_use_id` / `tool_response` / `prompt` / `stop_hook_active` / `last_assistant_message`），另加一个 `coder` 子对象带本仓真实名（见 [`payload`]） |
 //! | stdout | `decision: "block"` + `reason`、`hookSpecificOutput.permissionDecision` + `permissionDecisionReason` + `additionalContext` + `updatedInput`、`systemMessage`、`continue: false` |
 //! | 退出码 | `0` 成功、`2` 阻塞、其它 = 非阻塞错误 |
@@ -229,7 +229,9 @@ impl HookSet {
                             let key = (
                                 event.clone(),
                                 g.matcher.clone().unwrap_or_default(),
-                                h.command.clone(),
+                                // args 参与去重键：同程序不同参数是两条不同的 hook，
+                                // 只按 command 去重会把第二条静默吞掉。
+                                format!("{}\u{0}{:?}", h.command, h.args),
                             );
                             if !seen.insert(key) {
                                 continue;
@@ -319,6 +321,7 @@ impl HookSet {
                         "matcher": g.matcher,
                         "items": g.handlers.iter().map(|r| serde_json::json!({
                             "command": r.handler.command,
+                            "args": r.handler.args,
                             "timeout_ms": r.handler.timeout_ms,
                             "async": r.handler.detached,
                             "onFailure": if r.handler.on_failure_block { "block" } else { "continue" },
@@ -622,7 +625,7 @@ impl HookSet {
             "{} · {} · {}",
             r.layer,
             r.path.display(),
-            crate::platform::text::truncate_chars(&r.handler.command, 80)
+            crate::platform::text::truncate_chars(&r.handler.display_command(), 80)
         );
         // 逐条读数：hook 的耗时是「任务为什么慢」最常被问到的一项，而它只能在这里测到。
         tracing::debug!(

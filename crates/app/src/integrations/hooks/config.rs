@@ -59,6 +59,8 @@ pub const MAX_HANDLERS_PER_EVENT: usize = 32;
 pub const MAX_MATCHER_CHARS: usize = 512;
 /// 单条 `command` 字符上限。
 pub const MAX_COMMAND_CHARS: usize = 4096;
+/// 单条 handler 的 `args` 个数上限（与 command 同量级的防滥用门槛）。
+pub const MAX_ARGS: usize = 64;
 
 /// 插件来源的一个 handler 要知道「自己属于哪个插件」：两个路径变量由它算出来。
 ///
@@ -78,6 +80,14 @@ pub struct PluginRef {
 pub struct Handler {
     /// 命令行（经本仓 shell 执行，与 `run_command` 同一套：见 `hooks::exec`）。
     pub command: String,
+    /// `args`：直接执行的参数数组（orca 等外部工具生成的配置形态：
+    /// `{"command": "cmd.exe", "args": ["/d", "/c", "…"]}`）。
+    ///
+    /// **非空时不走 shell**：`command` 是程序路径、`args` 逐个作为独立 argv 传入，
+    /// 不经过任何 shell 解析（没有转义/注入面，Windows 反斜杠路径也不会被 bash 吃掉）。
+    /// 丢弃它等于只跑裸程序路径：本机实测 orca 配置因此每次工具调用都退出码 127，
+    /// 而失败缺省不阻塞 = 守卫静默失效 + 日志刷满 WARN（2026-12 真实事故）。
+    pub args: Vec<String>,
     /// 超时（毫秒）。`0` 不会被接受：claude 的 `timeout` 是秒，本仓统一换算成毫秒。
     pub timeout_ms: u64,
     /// `async: true` —— 只允许 `command` 型；不阻塞、不读输出（与 claude 语义一致）。
@@ -93,6 +103,18 @@ pub struct Handler {
     /// 插件里的 hook 脚本 100% 靠这两个变量找自己的文件，给空串等于让它们全部失败
     /// （而失败缺省不阻塞 = 静默不生效）。
     pub plugin: Option<PluginRef>,
+}
+
+impl Handler {
+    /// 人读的命令全形（日志 / 拒绝文案用）：直接执行形态把 args 拼在后面，
+    /// 否则失败文案只点裸程序路径，看不出「args 有没有被带上」。
+    pub fn display_command(&self) -> String {
+        if self.args.is_empty() {
+            self.command.clone()
+        } else {
+            format!("{} {}", self.command, self.args.join(" "))
+        }
+    }
 }
 
 /// 一个 matcher 组：`matcher` 命中时跑其中的全部 handler。
@@ -417,6 +439,30 @@ fn parse_handler(
             "`command` 超过 {MAX_COMMAND_CHARS} 字符，已跳过（不截断：截断会执行成另一条命令）"
         )));
     }
+    // `args`：可选的字符串数组（直接执行形态）。形状坏了整条拒绝并点名——
+    // 静默丢掉它等于只跑裸程序路径，守卫看起来装上了却永远失败（本机 orca 事故）。
+    let mut args: Vec<String> = Vec::new();
+    if let Some(raw) = h.get("args") {
+        let Some(list) = raw.as_array() else {
+            return Err(Unsupported::Bad("`args` 必须是字符串数组".into()));
+        };
+        if list.len() > MAX_ARGS {
+            return Err(Unsupported::Bad(format!(
+                "`args` 超过 {MAX_ARGS} 个，已跳过"
+            )));
+        }
+        for (k, a) in list.iter().enumerate() {
+            let Some(s) = a.as_str() else {
+                return Err(Unsupported::Bad(format!("`args[{k}]` 必须是字符串")));
+            };
+            if s.chars().count() > MAX_COMMAND_CHARS {
+                return Err(Unsupported::Bad(format!(
+                    "`args[{k}]` 超过 {MAX_COMMAND_CHARS} 字符，已跳过"
+                )));
+            }
+            args.push(s.to_string());
+        }
+    }
     // `timeout` 是**秒**（claude 口径）。缺省按事件取默认。
     let secs = h
         .get("timeout")
@@ -433,6 +479,7 @@ fn parse_handler(
         .unwrap_or(false);
     Ok(Handler {
         command: command.to_string(),
+        args,
         timeout_ms,
         detached,
         on_failure_block,
@@ -544,5 +591,57 @@ mod tests {
             Err(Unsupported::Kind(k)) => assert_eq!(k, "http"),
             _ => panic!("http 型应归「不支持」"),
         }
+    }
+
+    /// `args` 数组必须被解析并保留（orca 等外部工具生成的配置形态）。
+    ///
+    /// 守的失败模式（2026-12 本机真实事故）：解析器只读 `command`、静默丢掉 `args`，
+    /// 执行时只跑裸程序路径 `C:\windows\System32\cmd.exe`——bash 把反斜杠吃掉后
+    /// 退出码 127，失败缺省不阻塞 = 守卫静默失效，日志每次工具调用刷一条 WARN。
+    ///
+    /// 反向对照：把 `parse_handler` 里的 args 解析段删掉 → `h.args` 为空，本用例红。
+    #[test]
+    fn args数组被解析并保留() {
+        let h = serde_json::json!({
+            "type": "command",
+            "command": "C:\\windows\\System32\\cmd.exe",
+            "args": ["/d", "/v:off", "/c", "echo hi"],
+            "timeout": 10
+        });
+        let parsed = parse_handler("PreToolUse", &h, None).expect("合法配置必须解析成功");
+        assert_eq!(parsed.command, "C:\\windows\\System32\\cmd.exe");
+        assert_eq!(parsed.args, vec!["/d", "/v:off", "/c", "echo hi"]);
+        assert_eq!(parsed.timeout_ms, 10_000);
+        // 缺 args 的旧形状不受影响（仍走 shell）。
+        let plain = serde_json::json!({ "type": "command", "command": "echo hi" });
+        assert!(parse_handler("PreToolUse", &plain, None)
+            .unwrap()
+            .args
+            .is_empty());
+    }
+
+    /// `args` 形状坏了整条拒绝并点名，不静默丢字段。
+    ///
+    /// 反向对照：把对应校验改成「忽略坏 args」→ 本用例红。
+    #[test]
+    fn args形状坏了整条拒绝并点名() {
+        for bad in [
+            serde_json::json!({"command":"x","args":"not-an-array"}),
+            serde_json::json!({"command":"x","args":[1,2]}),
+            serde_json::json!({"command":"x","args":["ok",{"a":1}]}),
+        ] {
+            match parse_handler("PreToolUse", &bad, None) {
+                Err(Unsupported::Bad(msg)) => assert!(msg.contains("args"), "{msg}"),
+                other => panic!("坏 args 必须被拒绝: {other:?}"),
+            }
+        }
+        let too_many = serde_json::json!({
+            "command":"x",
+            "args": (0..=MAX_ARGS).map(|i| format!("a{i}")).collect::<Vec<_>>()
+        });
+        assert!(matches!(
+            parse_handler("PreToolUse", &too_many, None),
+            Err(Unsupported::Bad(_))
+        ));
     }
 }

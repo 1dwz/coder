@@ -290,6 +290,8 @@ export type HookMatcherRow = {
 /** 一条实际装配的 handler。 */
 export type HookItemRow = {
   command: string
+  /** 直接执行形态的参数数组（非空时不经 shell；orca 等外部工具生成的配置）。 */
+  args?: string[]
   timeout_ms: number
   async: boolean
   onFailure: string

@@ -68,15 +68,28 @@ pub async fn run(
     // 非插件来源填空串（而不是编一个路径）。
     // 路径统一交给 [`shell_path`]：POSIX shell 必须用正斜杠（Windows 的 `C:\x` 在 bash 里
     // 会被当成转义序列，变成 `C:x`），PowerShell 保留反斜杠。
-    let project_dir = shell_path(cwd, sh.is_powershell);
-    let plugin_root = handler
-        .plugin
-        .as_ref()
-        .map(|p| shell_path(&p.root, sh.is_powershell));
-    let plugin_data = handler
-        .plugin
-        .as_ref()
-        .map(|p| shell_path(&p.data, sh.is_powershell));
+    // 直接执行形态（args 非空）不经 shell：环境变量与占位符值都用原生路径。
+    let direct = !handler.args.is_empty();
+    let native_path = |p: &Path| p.to_string_lossy().into_owned();
+    let project_dir = if direct {
+        native_path(cwd)
+    } else {
+        shell_path(cwd, sh.is_powershell)
+    };
+    let plugin_root = handler.plugin.as_ref().map(|p| {
+        if direct {
+            native_path(&p.root)
+        } else {
+            shell_path(&p.root, sh.is_powershell)
+        }
+    });
+    let plugin_data = handler.plugin.as_ref().map(|p| {
+        if direct {
+            native_path(&p.data)
+        } else {
+            shell_path(&p.data, sh.is_powershell)
+        }
+    });
     let mut env = serde_json::Map::new();
     env.insert(
         "CLAUDE_PROJECT_DIR".into(),
@@ -93,22 +106,35 @@ pub async fn run(
     // 命令行里的 `${CLAUDE_PLUGIN_ROOT}`：**正常路径继续内联展开**（兼容所有旧插件脚本，
     // 含单引号包裹占位符的写法）；值里含 `$` / 反引号 / 引号 / 换行等 shell 元字符时
     // 改为安全变量引用，防止目录名里的 `$()` 被 shell 当代码执行（注入）。
-    let command = expand_placeholders(
-        &handler.command,
-        &[
-            ("CLAUDE_PROJECT_DIR", project_dir.as_str()),
-            (
-                "CLAUDE_PLUGIN_ROOT",
-                plugin_root.as_deref().unwrap_or_default(),
-            ),
-            (
-                "CLAUDE_PLUGIN_DATA",
-                plugin_data.as_deref().unwrap_or_default(),
-            ),
-        ],
-        sh,
-    );
-    let mut cmd = crate::tools::exec::build_process(sh, &command, cwd, Some(&env), true);
+    let vars = [
+        ("CLAUDE_PROJECT_DIR", project_dir.as_str()),
+        (
+            "CLAUDE_PLUGIN_ROOT",
+            plugin_root.as_deref().unwrap_or_default(),
+        ),
+        (
+            "CLAUDE_PLUGIN_DATA",
+            plugin_data.as_deref().unwrap_or_default(),
+        ),
+    ];
+    let mut cmd = if direct {
+        // 直接执行形态（`command` + `args`，orca 等外部工具生成的配置）：
+        // **不经过任何 shell**——args 逐个作为独立 argv 传入，没有转义/注入面，
+        // Windows 反斜杠路径也不会被 bash 吃掉。丢弃 args 只跑裸程序路径正是
+        // 2026-12 的真实事故：每次工具调用退出码 127，失败缺省不阻塞 = 守卫静默失效。
+        // 管道 / 无窗口 / kill_on_drop / 进程组与 build_process 同一套不变量。
+        // 占位符在程序路径与每个 arg 里都展开为字面值（没有 shell，不存在注入面）。
+        let program = expand_placeholders(&handler.command, &vars, sh);
+        let args: Vec<String> = handler
+            .args
+            .iter()
+            .map(|a| expand_placeholders(a, &vars, sh))
+            .collect();
+        direct_process(&program, &args, cwd, Some(&env))
+    } else {
+        let command = expand_placeholders(&handler.command, &vars, sh);
+        crate::tools::exec::build_process(sh, &command, cwd, Some(&env), true)
+    };
     let started = std::time::Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -118,7 +144,11 @@ pub async fn run(
                 stdout: String::new(),
                 stderr: String::new(),
                 timed_out: false,
-                start_error: Some(format!("启动失败（shell={}）: {e}", sh.program.display())),
+                start_error: Some(if direct {
+                    format!("启动失败（直接执行 {}）: {e}", handler.command)
+                } else {
+                    format!("启动失败（shell={}）: {e}", sh.program.display())
+                }),
                 stdout_truncated: false,
                 duration_ms: started.elapsed().as_millis() as u64,
             };
@@ -203,6 +233,38 @@ pub async fn run(
         stdout_truncated,
         duration_ms: started.elapsed().as_millis() as u64,
     }
+}
+
+/// 直接执行一个程序（不经 shell）：`program` 是程序路径，`args` 逐个作为独立 argv 传入。
+///
+/// 与 [`crate::tools::exec::build_process`] 共用同一套子进程不变量（三条管道、无窗口、
+/// `kill_on_drop`、Unix 进程组）；差别只在「没有 shell 那一层」。占位符已由调用方
+/// 经 [`expand_placeholders`] 展开成字面值（没有 shell，不存在注入面）。
+fn direct_process(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::piped());
+    if let Some(env) = env {
+        for (k, v) in env {
+            if let Some(v) = v.as_str() {
+                cmd.env(k.as_str(), v);
+            }
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(crate::tools::exec::CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.kill_on_drop(true);
+    cmd
 }
 
 /// 路径 → shell 里的写法。POSIX shell 用正斜杠，PowerShell 保留反斜杠。
@@ -315,6 +377,7 @@ mod tests {
     fn handler(cmd: &str) -> Handler {
         Handler {
             command: cmd.to_string(),
+            args: Vec::new(),
             timeout_ms: 10_000,
             detached: false,
             on_failure_block: false,
@@ -480,5 +543,66 @@ mod tests {
         // 关键是**不能**以 0 退出被当成放行）。两种形态都必须可区分。
         let rejected = out.exit != Some(0) || out.start_error.is_some();
         assert!(rejected, "命令不存在却以 0 退出等于静默放行: {out:?}");
+    }
+
+    /// `command` + `args` 直接执行形态：**不经 shell**，args 逐个作为独立 argv 传入。
+    ///
+    /// 守的失败模式（2026-12 本机真实事故）：orca 生成的配置是
+    /// `{"command":"C:\\windows\\System32\\cmd.exe","args":["/d","/v:off","/c","…"]}`，
+    /// 旧实现丢掉 args 只把裸路径交给 bash——反斜杠被吃掉、退出码 127，
+    /// 失败缺省不阻塞 = 守卫静默失效 + 日志刷满 WARN。
+    ///
+    /// 用真实 cmd.exe 跑 `/c echo`：只有 args 真的到位才会输出标记并以 0 退出；
+    /// 裸 cmd.exe 会进交互模式等 stdin（这里 stdin 是 JSON，它会报错或空转）。
+    ///
+    /// 反向对照：把 `run` 里的 `direct` 分支改回一律 `build_process`（丢 args）→
+    /// stdout 没有标记 / 退出码非 0，本用例红。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn args直接执行不经shell且参数完整到达() {
+        let sh = shell();
+        let cwd = std::env::temp_dir();
+        let comspec =
+            std::env::var("COMSPEC").unwrap_or_else(|_| "C:\\windows\\System32\\cmd.exe".into());
+        let mut h = handler(&comspec);
+        h.args = vec![
+            "/d".into(),
+            "/v:off".into(),
+            "/c".into(),
+            "echo CODER_ARGS_OK".into(),
+        ];
+        let out = run(&sh, &h, "{}", &cwd, 10_000).await;
+        assert!(out.start_error.is_none(), "{:?}", out.start_error);
+        assert_eq!(
+            out.exit,
+            Some(0),
+            "args 到位时 cmd /c echo 必须以 0 退出: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("CODER_ARGS_OK"),
+            "args 必须真的传给程序: {:?} / stderr={:?}",
+            out.stdout,
+            out.stderr
+        );
+    }
+
+    /// 直接执行形态下 stdin JSON 仍须到达程序（hook 契约的基础不因执行形态而变）。
+    ///
+    /// 反向对照：把 `direct_process` 的 `.stdin(piped())` 改成 null → findstr 读不到
+    /// 输入、退出码 1，本用例红。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn args直接执行仍能读到stdin() {
+        let sh = shell();
+        let cwd = std::env::temp_dir();
+        let comspec =
+            std::env::var("COMSPEC").unwrap_or_else(|_| "C:\\windows\\System32\\cmd.exe".into());
+        let mut h = handler(&comspec);
+        // findstr 在 stdin 里找标记：找到退出 0，找不到退出 1。
+        h.args = vec!["/d".into(), "/c".into(), "findstr hook_event_name".into()];
+        let out = run(&sh, &h, r#"{"hook_event_name":"PreToolUse"}"#, &cwd, 10_000).await;
+        assert!(out.start_error.is_none(), "{:?}", out.start_error);
+        assert_eq!(out.exit, Some(0), "stdin 必须原样到达程序: {out:?}");
+        assert!(out.stdout.contains("hook_event_name"));
     }
 }

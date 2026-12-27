@@ -22,7 +22,7 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
 `matcher::names_for` 是「本仓名 + claude 别名」的唯一来源：`pre_tool_use` 只用它一次，
 再算一次就会让「拦这个工具」的判据在匹配与派发两处漂移。
 
-## 六个真实踩过的坑
+## 七个真实踩过的坑
 
 1. **`list_dir` 故意不映射 `Glob`**。claude 的 `Glob` 是按 pattern 找文件，`list_dir` 是列目录；
    强行别名会让「拦 Glob 的 hook」拦到目录列举上——比不拦更糟。
@@ -42,6 +42,15 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
    不阻塞」把它变成**静默放行**（配置和装配读数全看起来正常）。现在会去标准安装位置
    （`%ProgramFiles%\Git\bin` 等）找 bash，并在「装了 hook 却用 PowerShell」时 `warn!`。
    排查只看一件事：`GET /api/hooks` 的 `shell` 字段是不是 bash。
+7. **`args` 数组曾被静默丢弃（2026-12-28 已修）**：orca 等外部工具生成的配置是
+   `{"command":"C:\\windows\\System32\\cmd.exe","args":["/d","/v:off","/c","…"]}`。旧解析器只读
+   `command`，执行时把裸路径交给 bash——反斜杠被吃成 `C:windowsSystem32cmd.exe`、退出码 127，
+   失败缺省不阻塞 = 守卫静默失效，本机日志一天刷了 ~3900 条 WARN。现在 `args` 非空时
+   **直接执行、不经 shell**（`exec::direct_process`，argv 逐个传入，无转义/注入面），
+   形状坏了整条拒绝并点名；去重键含 args；`describe()` 与设置页展示完整命令 + 「直接执行」标注。
+   护栏：`config::tests::args数组被解析并保留` / `args形状坏了整条拒绝并点名`、
+   `exec::tests::args直接执行不经shell且参数完整到达` / `args直接执行仍能读到stdin`（均已反向对照）。
+   排查同类问题先看 WARN 里的命令是不是**裸程序路径**（没有参数）——那就是 args 丢了。
 
 ## 「配了却没生效」的排查顺序
 

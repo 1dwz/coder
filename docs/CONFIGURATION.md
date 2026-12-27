@@ -1710,6 +1710,13 @@ github-pat|我的个人github token|ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 }
 ```
 
+**`args` 数组（直接执行形态）**：handler 也可以写成
+`{ "type": "command", "command": "C:\\path\\tool.exe", "args": ["--flag", "value"] }`
+（orca 等外部工具生成的配置就是这种形状）。`args` 非空时**直接执行、不经 shell**：
+`command` 是程序路径，参数逐个作为独立 argv 传入，Windows 反斜杠路径不会被 bash 吃掉，
+也没有转义/注入面；stdin JSON 与环境变量注入照常。`args` 形状坏了（非数组 / 元素非字符串 /
+超过 64 个）整条拒绝并在 `GET /api/hooks` 点名。没有 `args` 的旧写法仍走 shell 命令行。
+
 **插件的钩子也会装载**——不用把插件里的 hook 抄出来。三条来源：`<插件根>/hooks/hooks.json`、
 插件 manifest 的 `hooks` 字段（指向插件根内的 JSON 文件，或内联事件表）。装没生效看 settings 的
 `enabledPlugins`：三层（`~/.claude/settings.json` < `<工作区>/.claude/settings.json` <

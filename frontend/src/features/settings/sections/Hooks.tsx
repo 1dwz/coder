@@ -16,12 +16,16 @@ function matcherLabel(matcher: string | null): string {
 }
 
 function ItemLine({ it }: { it: HookItemRow }) {
+  // args 非空 = 直接执行形态（不经 shell）：把参数拼在命令后展示，
+  // 否则界面只显示裸程序路径，看不出「参数有没有被带上」。
+  const full = it.args && it.args.length > 0 ? `${it.command} ${it.args.join(' ')}` : it.command
   return (
     <div className="set__row">
       <div className="set__rowmain">
-        <div className="set__rowtitle mono">{it.command}</div>
+        <div className="set__rowtitle mono">{full}</div>
         <div className="set__rowhint">
           {it.layer} · <span className="mono">{it.source}</span> · 超时 {it.timeout_ms}ms
+          {it.args && it.args.length > 0 ? ' · 直接执行（不经 shell）' : ''}
         </div>
       </div>
       {it.async ? <Badge tone="warn">异步</Badge> : null}
