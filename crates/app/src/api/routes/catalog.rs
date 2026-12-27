@@ -111,7 +111,9 @@ pub(in crate::api::routes) async fn list_tools(
     .into_iter()
     .chain(crate::engine::goal::tool::tool_defs())
     // 子代理工具同样**不按会话归属过滤**：清单回答「有哪些能力」（同上一条注释）。
-    .chain(crate::engine::subagent::tool_defs());
+    .chain(crate::engine::subagent::tool_defs())
+    // 代码定位：同样恒列（清单回答「有哪些能力」，与「这一轮给不给它」是两件事）。
+    .chain(crate::engine::locate::tool_defs());
     for d in extras {
         // 内置注册表里已有的不重复追加（动态注册可能已占用同名）。
         let known = builtin

@@ -47,6 +47,8 @@ pub fn external_full_name(prefix: &str, source: &str, separator: &str, tool: &st
 pub fn group_of(name: &str) -> &'static str {
     match name {
         "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" => "文件",
+        // 代码定位：只读、产出是「文件 + 行号」，归文件类（同上用字面量，避免顶层层间加边）。
+        "locate_code" => "文件",
         // AHK 静态诊断：只读、输出是一张文件清单——与文件类工具同类
         // （子串匹配而不是引用常量：`tool_catalog → tools` 是登记在案的架构债，
         // 不再加一条反向边）。
