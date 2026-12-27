@@ -221,6 +221,19 @@ t('⑫ 用户气泡的「编辑」按钮不占流内高度（悬停才显形却�
   )
 })
 
+t('⑬ 交付卡的检查项是「记号 + 一条正文」两列（读数长串不许把标签挤成竖排）', () => {
+  // 真实踩过的坑：三列 `16px minmax(0,1fr) minmax(0,max-content)` + 长读数（「13/13 文件全绿（…）」）
+  // → 1fr 列被压到 0，标签一字一行竖着排（操作者截图）。判据钉列数与「不许 max-content 列」。
+  const row = rule(DESKTOP, '.report__check')
+  const cols = /grid-template-columns:\s*([^;]+);/.exec(row)
+  assert.ok(cols, '.report__check 必须显式声明 grid-template-columns')
+  const tracks = cols[1].replace(/\([^)]*\)/g, 'Fn').trim().split(/\s+/)
+  assert.equal(tracks.length, 2, `检查项行只能是两列（记号 + 正文），实际 ${tracks.length} 列：${cols[1]}`)
+  assert.doesNotMatch(cols[1], /max-content/, '列模板不得含 max-content：长读数会把正文列挤成 0 宽')
+  const body = rule(DESKTOP, '.report__checkbody')
+  assert.match(body, /flex-wrap:\s*wrap/, '标签与读数必须能各自换行（放不下时读数落下一行）')
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {

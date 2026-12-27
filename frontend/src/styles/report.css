@@ -143,11 +143,24 @@
   flex-direction: column;
   gap: var(--sp-1);
 }
+/* 两列：记号 + 正文。**不能**是三列 `16px minmax(0,1fr) minmax(0,max-content)`——
+ * 读数是 max-content 撑开的长串（如「13/13 文件全绿（…）」）时，1fr 列被挤到 0，
+ * 标签变成一字一行的竖排（实测操作者截图）。标签与读数在 `.report__checkbody` 里
+ * 各自换行：放得下时读数靠右，放不下时整条落到下一行。 */
 .report__check {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) minmax(0, max-content);
+  grid-template-columns: 16px minmax(0, 1fr);
   gap: var(--sp-2);
   align-items: baseline;
+}
+.report__checkbody {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  column-gap: var(--sp-3);
+  row-gap: 2px;
+  min-width: 0;
 }
 .report__mark {
   font-family: var(--font-mono);
@@ -161,13 +174,18 @@
   color: var(--err);
 }
 .report__label {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 .report__value {
+  flex: 0 1 auto;
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   color: var(--text-dim);
   overflow-wrap: anywhere;
+  text-align: right;
 }
 
 .report__files {

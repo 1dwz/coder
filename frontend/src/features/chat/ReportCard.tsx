@@ -61,8 +61,12 @@ function Body({ block, onPeek }: { block: BlockView; onPeek?: (path: string, lin
               <span className="report__mark" aria-hidden="true">
                 {it.ok === undefined ? '·' : CHECK_MARK[it.ok ? 'true' : 'false']}
               </span>
-              <span className="report__label">{it.label}</span>
-              {it.value ? <code className="report__value">{it.value}</code> : null}
+              {/* 标签 + 读数放同一个格子再各自换行：三列栅格时第三列 `max-content` 会把标签列
+                  挤成 1 字宽的竖排（长读数如「13/13 文件全绿（…）」实测把整行压成竖文）。 */}
+              <span className="report__checkbody">
+                <span className="report__label">{it.label}</span>
+                {it.value ? <code className="report__value">{it.value}</code> : null}
+              </span>
             </div>
           ))}
         </div>
