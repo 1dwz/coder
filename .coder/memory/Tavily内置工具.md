@@ -35,8 +35,9 @@ summary: 2026-12 从 pi 扩展 C:\Users\Administrator\.pi\agent\extensions\tavil
   写库后调 `set_settings_keys`（写缓存 + `reload_pool`，后者同时重置一次性健康检查标志）。
 - 池 `KeyPool::load_with(&settings_keys)`：设置层非空就独占；空则回退 env → 目录。
 - 池是懒加载 + 可重建（`OnceLock<RwLock<Arc<KeyPool>>>`）：不是首次加载就永远不变。
-- 本机（2026-12）把 pi 扩展 `keys/` 下 3 个 `.txt` 复制到了 `%APPDATA%\coder\tavily-keys\`；
-  真机 `GET /usage` 健康检查 3/3 通过、一次真实 search 成功（1 credit）。
+- 本机（2026-12）：3 个密钥已通过 `PUT /api/settings` 写进 `settings.tavily_api_keys`（设置 → 扩展 →
+  Tavily 密钥可改）；临时复制的 `%APPDATA%\coder\tavily-keys\` 已删。活服务冒烟：
+  `tavily_keys_status` 显示 `settings-1/2/3`、`tavily_search` ok=true。
 - 密钥原文不进日志、不进输出；状态文本只有标签（`settings-1` / `env-1` / 文件名）。
 
 ## 密钥池行为（`pool.rs`）
