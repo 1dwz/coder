@@ -8,8 +8,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { ApiError, api } from '../api/client'
-import { emptyLive, openRun, withStreamError, type LiveState } from '../api/sse'
-import type { Goal, Msg, QueueItem, SessionRow, Tokens } from '../api/types'
+import { emptyLive, liveForRun, openRun, runIsActive, withStreamError, type LiveState } from '../api/sse'
+import type { Goal, Msg, QueueItem, RunBrief, SessionRow, Tokens } from '../api/types'
 import type { RunStatusView } from '../api/types.extra'
 import { freshData, freshError, pollKey } from './poll-key'
 
@@ -146,13 +146,17 @@ export function terminalLive(runId: string, st: RunStatusView): LiveState {
 }
 
 export function useRun(
-  runId: string | null,
+  // 传整个 `active_run` 摘要（不是裸 id）：id 与 status 必须来自同一条服务端读数——
+  // status 是「SSE 首帧未到时先按运行中占位」的唯一判据（见 `liveForRun`）。
+  run: Pick<RunBrief, 'id' | 'status'> | null,
   onEffect: (e: 'refetch' | 'sessions' | 'goal' | 'title') => void,
   sessionId: string | null = null,
 ): {
   live: LiveState | null
   reloadToken: number
 } {
+  const runId = run?.id ?? null
+  const runStatus = run?.status ?? null
   const [entry, setEntry] = useState<{ runId: string; live: LiveState } | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const effectRef = useRef(onEffect)
@@ -271,7 +275,7 @@ export function useRun(
       void api.activeRun(sessionId)
         .then((r) => {
           if (!alive || !r.run) return
-          if (['pending', 'running', 'connecting'].includes(r.run.status)) {
+          if (runIsActive(r.run.status)) {
             effectRef.current('sessions')
           }
         })
@@ -294,7 +298,8 @@ export function useRun(
 
   // runId 变化后旧 live 立即作废（不等 effect 清空），避免切会话时把上一任务的块画在下一会话。
   const live = runId && entry && entry.runId === runId ? entry.live : null
-  return { live, reloadToken }
+  // 服务端说还在跑而 SSE 首帧未到 → 先给空的运行中状态占位（否则界面像没发出去）。
+  return { live: liveForRun(live, runId, runStatus), reloadToken }
 }
 
 /** 待执行队列：只在有活跃 run 时轮询。 */

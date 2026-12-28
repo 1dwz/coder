@@ -10,14 +10,34 @@
  * - 删掉 `RETRY_CLEARING` 清理 → ①② 红；
  * - 去掉 `streamError` 清理 → ③ 红；
  * - notice 改回 `blocks.length` 拼 id → ④ ⑤ 红；
- * - `started_at_ms` 不落到块的 `startedAtMs`（或 0 被当成有效起点）→ ⑧ 红。
+ * - `started_at_ms` 不落到块的 `startedAtMs`（或 0 被当成有效起点）→ ⑧ 红；
+ * - `liveForRun` 不看 `active_run.status` 一律返回 null（或终态也算活跃）→ ⑩ 红；
+ * - `useRun` 退回 `return { live, ... }`、App 只传 `session?.active_run?.id` → ⑪ 红；
+ * - 侧栏退回手写的 `active_run?.status === 'running'` 列表、对话区空态不排除占位 live → ⑫ 红。
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
-import { applyEvent, emptyLive, liveBlockLanded, liveBlockVisible, openRun, withStreamError } from '../src/api/sse.ts'
+import {
+  applyEvent,
+  emptyLive,
+  liveBlockLanded,
+  liveBlockVisible,
+  liveForRun,
+  openRun,
+  runIsActive,
+  withStreamError,
+} from '../src/api/sse.ts'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
+
+/** 读源文件并剥掉注释（保留换行为 LF）：接线检查只看真实代码，不看注释里的字面量。 */
+const readSrc = (rel) =>
+  readFileSync(new URL(rel, import.meta.url), 'utf8')
+    .replace(/\r\n/g, '\n')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/[^\n]*/g, '$1')
 
 const retryEvent = (attempt = 1) => ({
   type: 'retry',
@@ -294,6 +314,93 @@ t('⑨ 空白思考（后端归一成 None 不落库）不渲染：live 层不�
   assert.equal(liveBlockVisible(real, realBlock, []), true, '有内容的思考在落库声明到达前必须留着')
   real = applyEvent(real, { type: 'block_persisted', message_id: 12, block_ids: ['real'] }).state
   assert.equal(liveBlockVisible(real, realBlock, [{ id: 12 }]), false, '历史已跨过该行后仍由落库判据摘掉')
+})
+
+t('⑩ 服务端 active_run 还在跑而 SSE 首帧未到：先给空的运行中占位；终态/无 run 不得冒充', () => {
+  assert.equal(runIsActive('pending'), true)
+  assert.equal(runIsActive('running'), true)
+  assert.equal(runIsActive('connecting'), true)
+  for (const s of ['done', 'error', 'cancelled', 'interrupted', null, undefined]) {
+    assert.equal(runIsActive(s), false, `${String(s)} 不是活跃状态`)
+  }
+
+  // 2026-12-28 的真实缺陷：新会话首条消息的首个 SSE 帧等待 27.8s，期间 live 为 null，
+  // Chat 的 running=false → 只剩用户气泡、没有状态行与停止按钮（看起来像没发出去）。
+  const pending = liveForRun(null, 'r1', 'running')
+  assert.ok(pending, 'active_run 仍在跑而 SSE 首帧未到时必须有占位 live（否则 Chat 的 running 是 false）')
+  assert.equal(pending.runId, 'r1')
+  assert.equal(pending.status, 'running', '占位必须是运行中：列尾状态行与停止按钮都从 live.status 派生')
+  assert.deepEqual(pending.blocks, [])
+  assert.ok(liveForRun(null, 'r1', 'pending'), 'pending（run 已建未开跑）同样算运行中')
+  assert.equal(liveForRun(null, 'r1', 'done'), null, '终态 run 不得被画成运行中')
+  assert.equal(liveForRun(null, 'r1', 'interrupted'), null)
+  assert.equal(liveForRun(null, null, 'running'), null, '没有 run id 就没有 live')
+
+  // 真实 SSE 状态优先：已 done 之后会话列表可能还残留 running（3s 轮询晚一拍），不得被覆盖回运行中。
+  const done = applyEvent(emptyLive('r1'), { type: 'done', text: '' }).state
+  assert.equal(liveForRun(done, 'r1', 'running'), done, 'SSE 已终态时必须以 SSE 状态为准，不拿旧 active_run 覆盖')
+})
+
+t('⑪ 接线：useRun 经 liveForRun 返回 live，App 把 active_run 的 status 一起传进来', () => {
+  const hooks = readSrc('../src/state/hooks.ts')
+  const app = readSrc('../src/app/App.tsx')
+
+  const spec = /import\s*\{([^}]*)\}\s*from\s*['"]\.\.\/api\/sse['"]/.exec(hooks)
+  assert.ok(spec, 'hooks.ts 必须从 ../api/sse 导入 liveForRun / runIsActive')
+  const names = spec[1].split(',').map((s) => s.trim())
+  for (const name of ['liveForRun', 'runIsActive']) {
+    assert.ok(names.includes(name), `hooks.ts 必须导入 ${name}，实际: ${names.join(', ')}`)
+  }
+
+  const start = hooks.indexOf('export function useRun')
+  assert.ok(start >= 0, '找不到 useRun')
+  const end = hooks.indexOf('\n}\n', start)
+  assert.ok(end > start, 'useRun 没有正常闭合')
+  const body = hooks.slice(start, end)
+  assert.match(
+    body,
+    /liveForRun\(\s*live\s*,\s*runId\s*,\s*runStatus\s*\)/,
+    'useRun 必须经 liveForRun 返回 live（退回 entry?.live 就会在首帧未到时没有运行中状态）',
+  )
+  assert.match(body, /runIsActive\(\s*r\.run\.status\s*\)/, '活跃探测必须用同一个 runIsActive 判据')
+
+  assert.match(
+    app,
+    /useRun\(\s*session\?\.active_run\s*\?\?\s*null\s*,/,
+    'App 必须把整个 active_run（含 status）传给 useRun——只传 id 时 liveForRun 永远拿不到活跃判据',
+  )
+})
+
+t('⑫ 判据只有一份：侧栏运行点与对话区空态都读 runIsActive（不得手写状态列表 / 不得让占位 live 与空态同屏）', () => {
+  const sidebar = readSrc('../src/features/sidebar/Sidebar.tsx')
+  assert.match(
+    sidebar,
+    /import\s*\{[^}]*\brunIsActive\b[^}]*\}\s*from\s*['"]\.\.\/\.\.\/api\/sse['"]/,
+    'Sidebar 必须从 api/sse 导入 runIsActive',
+  )
+  assert.match(
+    sidebar,
+    /runIsActive\(\s*s\.active_run\?\.status\s*\)/,
+    '侧栏运行点必须用 runIsActive（手写状态列表会漏 pending、与 sse.ts 分叉）',
+  )
+  assert.ok(
+    !/active_run\?\.status\s*===\s*['"](?:running|connecting)['"]/.test(sidebar),
+    '侧栏不得再手写 active_run.status 的活跃比较——判据只有 sse.ts::runIsActive 一份',
+  )
+
+  const chat = readSrc('../src/features/chat/Chat.tsx')
+  assert.match(
+    chat,
+    /import\s*\{[^}]*\brunIsActive\b[^}]*\}\s*from\s*['"]\.\.\/\.\.\/api\/sse['"]/,
+    'Chat 必须从 api/sse 导入 runIsActive',
+  )
+  const emptyCond = chat.split('\n').find((l) => l.includes('rows.length === 0'))
+  assert.ok(emptyCond, '找不到对话区空态判据（rows.length === 0）')
+  assert.match(
+    emptyCond,
+    /!runIsActive\(\s*live\?\.status\s*\)/,
+    '空态必须排除活跃/占位 live：否则「开始对话」与「正在生成 + 停止」会同时挂在一屏上',
+  )
 })
 
 let failed = 0

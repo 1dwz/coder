@@ -178,9 +178,11 @@ export function Composer({
     setNotice(null)
   }
 
-  // 当前活跃 run 的权威来源：`session.active_run` 是会话列表轮询给的，`live.runId` 要等 SSE
-  // 第一帧才落地。插入/停止都靠它——只看 `live` 时，页面刚打开那半秒点「插入」会报
-  // 「当前没有运行中的任务」、点「停止」则静默不动，而任务其实正在跑。
+  // 当前活跃 run 的权威来源：`session.active_run` 是会话列表轮询给的；`live.runId` 在
+  // `active_run` 活跃而 SSE 首帧未到时由占位 live 先填上（`sse.ts::liveForRun`），首帧到达后
+  // 由真实事件接管。这里仍保留 `session.active_run` 兜底——会话列表刚刷到、占位 live 还没
+  // 跟上的那一拍，只看 `live` 会让「插入」报「当前没有运行中的任务」、点「停止」静默不动，
+  // 而任务其实正在跑。
   const activeRunId = live?.runId ?? session.active_run?.id ?? null
 
   /** 长文本粘贴落盘：合成 `@相对路径 ` 插到光标处（草稿按会话最新值重算）。 */

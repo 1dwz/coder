@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } fr
 import { api } from '../../api/client'
 import { baseName } from '../../text/fmt'
 import { describeError } from '../../state/hooks'
+import { runIsActive } from '../../api/sse'
 import type { SessionRow } from '../../api/types'
 import type { WorkspaceName } from '../../api/types.extra'
 import { WorkspacePicker, normCwd } from './WorkspacePicker'
@@ -358,7 +359,7 @@ export function Sidebar({
         {list.length === 0 ? <p className="rail__grouphint">暂无会话</p> : null}
         {list.map((s) => {
           const ask = Boolean(s.active_run?.pending_ask)
-          const run = s.active_run?.status === 'running' || s.active_run?.status === 'connecting'
+          const run = runIsActive(s.active_run?.status)
           return (
             <div
               key={s.id}

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import { fmtClock } from '../../text/fmt'
 import { describeError, useMessagesFull } from '../../state/hooks'
-import { liveBlockVisible, type LiveState } from '../../api/sse'
+import { liveBlockVisible, runIsActive, type LiveState } from '../../api/sse'
 import { buildRows, type Row } from './rows'
 import type { Goal, LiveBlock, Msg, QueueItem, SessionRow } from '../../api/types'
 import {
@@ -224,7 +224,10 @@ export function Chat({
       <div className="chat__viewport">
       <div className="chat__scroll" ref={scrollRef} onScroll={onScroll}>
         <div className="chat__column">
-          {rows.length === 0 && liveBlocks.length === 0 && !msgError ? (
+          {/* 空态只在「真的一条消息/块都没有、也没有活跃 run」时出现：占位 live（服务端
+              active_run 仍在跑、SSE 首帧还没到）已经是「正在生成 + 停止」，再叠一句「开始对话」
+              就是同一屏说两件相反的事。 */}
+          {rows.length === 0 && liveBlocks.length === 0 && !msgError && !runIsActive(live?.status) ? (
             <div className="empty">
               <h3>开始对话</h3>
               <p>在下面输入你的第一条指令。可以 @ 引用文件、粘贴截图，或直接描述要改什么。</p>

@@ -1,5 +1,14 @@
 # 变更记录
 
+- **修复：新会话首条消息发出后长时间没有「运行中」状态（界面像没发出去，用户只能按 F5 重开才看到回复）（2026-12-28）**。
+
+  `useRun` 的 live 只在 SSE 首帧到达时才建，首帧之前 `live` 是 null，`Chat` 的 `running = live?.status === 'running'`
+  就是 false——没有列尾状态行、输入区也没有停止按钮。新会话第一条消息的首个事件可能晚几十秒（实测 27.8s：
+  首条消息触发标题生成，标题调用与主 run 的首个上游请求排队，`run_events` 里那段时间一条事件都没有）。
+  现在 `useRun` 接整个 `active_run` 摘要（id + status）：服务端读数 `pending / running / connecting` 而 SSE
+  首帧未到时，由 `sse.ts::liveForRun` 先给一份空的运行中状态占位（SSE 的真实状态永远优先，终态不得冒充运行中）；
+  活跃判据 `runIsActive` 只此一处。门禁 `sse.test.mjs` ⑩（占位行为）与 ⑪（`useRun` / `App` 接线静态不变量），均已反向对照。
+
 - **优化：内置系统指令加「组队判定」gate；`wait_teammate` 可等任意一个队友并调大默认等待（2026-12-28）**。
 
   ① 内置角色指令里「什么时候派队友」从措辞升级成可核对的强制动作：`base/subagents.md` 新首节

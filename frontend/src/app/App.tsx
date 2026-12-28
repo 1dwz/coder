@@ -43,7 +43,7 @@ export function App() {
   const { messages, pendingInputs, error: msgError, reload: reloadMessages } = useMessages(currentId)
   const { goal, error: goalError, reload: reloadGoal } = useGoal(currentId)
   const { live, reloadToken } = useRun(
-    session?.active_run?.id ?? null,
+    session?.active_run ?? null,
     (e) => {
       if (e === 'sessions') reloadSessions()
       else if (e === 'goal') reloadGoal()

@@ -47,6 +47,41 @@ export function emptyLive(runId: string): LiveState {
 }
 
 /**
+ * 服务端 `active_run.status` 是否说明这次 run 还在跑（`pending` 已建未开跑 /
+ * `running` / `connecting`）。`done` / `error` / `cancelled` / `interrupted` 都不算。
+ *
+ * 判据只有这一份：`useRun` 的活跃探测、`liveForRun` 的占位、侧栏运行点与对话区空态都读它。
+ */
+export function runIsActive(status: string | null | undefined): boolean {
+  return status === 'pending' || status === 'running' || status === 'connecting'
+}
+
+/**
+ * 本会话此刻该画哪一份 live 状态。
+ *
+ * 真实 SSE 状态优先（`live` 非空就原样返回）：它已经说了 done / error / cancelled，
+ * 哪怕会话列表的 `active_run` 还停在 `running`（3s 轮询晚一拍），也不能拿它覆盖终态。
+ *
+ * 而 `live` 为空、服务端 `active_run` 又确实在跑时，**先给一份空的运行中状态占位**。
+ * `useRun` 的 entry 只在 SSE 第一帧到达时才建，而新会话第一条消息的首帧可能晚几十秒
+ * （2026-12-28 实测 27.8s：首条消息触发标题生成，标题调用与主 run 的首个上游请求排队，
+ * `run_events` 里那段时间一条事件都没有）。静默期若 `live` 仍是 null，`Chat` 的
+ * `running = live?.status === 'running'` 就是 false——界面只剩用户气泡：没有列尾状态行、
+ * 输入区也没有停止按钮，看起来像「没发出去」，用户会去按 F5。
+ *
+ * 判据只认服务端读数（`runIsActive`），前端不按「我发过消息」猜。
+ */
+export function liveForRun(
+  live: LiveState | null,
+  runId: string | null,
+  status: string | null | undefined,
+): LiveState | null {
+  if (live) return live
+  if (!runId || !runIsActive(status)) return null
+  return emptyLive(runId)
+}
+
+/**
  * live 块是否已经由历史承载、可以从 live 层摘掉。
  *
  * - 快照声明的块直接由历史承载（订阅起点已在库里）；
