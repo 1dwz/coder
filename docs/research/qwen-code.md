@@ -24,8 +24,17 @@ qwen-code 是体量很大的 TypeScript/Node monorepo（29 个 `packages/` 顶�
 4. **hooks 事件 / 类型矩阵**：24 个事件、4 种 hook 类型、失败熔断、并发上限、SSRF 防护、健康诊断。
 5. **结构化记忆 + 自动提取 / 整理（可开关）**：索引之外有 type / category / keywords、`search_memory`。
 
-**已应用（2026-12-28）**：§4 第 6 项「重复 / 停滞工具调用检测」的守卫版——
-`crates/app/src/engine/agent/stall_guard.rs`（见 §5）。其余按 §4 的优先级待做。
+**已应用（2026-12-28）**：
+
+- §4 第 6 项「重复 / 停滞工具调用检测」的守卫版：`crates/app/src/engine/agent/stall_guard.rs`（见 §5）；
+- 第 12 项 `includeTools` / `excludeTools`：`McpServerConfig::tool_visible`（`tool_defs` 与
+  `call_by_full_name` 共用；改清单即重连）；
+- 第 2 项微压缩：`engine/context/microcompact.rs`（`needs_compaction` 分支里、LLM 摘要之前先瘦身）；
+- 第 10 项 todo `blockedBy`：`engine/todo.rs`（引用 / 自指 / 成环校验，坏引用整份拒绝）；
+- 第 9 项注入段前置：`engine/agent/augment.rs`（注入段在前、用户原文殿后）。
+
+其余项按 §4 的优先级待做；第 4 项 hooks 事件在本仓 `docs/DESIGN-hooks.md` §7 是**明确不做**
+（没有对应时机），不重开。
 
 ---
 
