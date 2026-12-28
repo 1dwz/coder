@@ -104,17 +104,25 @@ MCP `mcp__<server>__<tool>`，插件 `ex__<plugin>__<tool>`，`TOOL_SEPARATOR = 
 
 ## 本机已配置的 server（全局 mcp.json）
 
-- **`web`**（eager，Tavily）：`tavily_search` / `tavily_extract` / `web_fetch` / `tavily_health`，
-  不需要先 `mcp_reconnect`。
-- **`browser`**（lazy，CloakBrowser）：与用户浏览器**共用 profile 会启动失败**（`exitCode=21`，
+2026-12-28：此前 `%APPDATA%\coder\mcp.json` **不存在**（`/api/mcp/servers` 为空，一个 MCP 工具都没有）。
+现从 pi 的用户级配置 `C:\Users\Administrator\.pi\agent\mcp.json` 复制而来。转换口径：pi 的 `timeout`
+是**秒** → coder 的 `requestTimeoutMs`（毫秒），`timeout: 60` 写成 `requestTimeoutMs: 60000`；
+`idleTimeout` coder 不认、已丢；`lifecycle` 是 coder 字段会生效（pi schema 里没有它，但 pi 保留未知字段）。
+pi 现行配置里**没有** `web` / `github`（本机另有未接入的本地 Tavily server `web-tool`）。
+
+- **`zword`**（eager，22 工具）：`--store C:\Users\Administrator\zword\store --import-root C:\Users\Administrator\zword\samples --tools compact`。
+- **`browser`**（lazy，111 工具，CloakBrowser）：与用户浏览器**共用 profile 会启动失败**（`exitCode=21`，
   Chrome profile 独占）。**不要** `taskkill /IM chrome.exe` 清场（会杀掉用户自己的浏览器）——
   给它独立 `user_data_dir` 并 headless 启动；工具报 `Transport closed` 后要先 `mcp_reconnect`。
   **`browser_evaluate` 会跑到别的标签页**：结果可疑时先 `browser_list_pages` 确认 index 再 switch。
-- **`ida-pro-mcp`**（lazy）：路径**和** `--stdio` 两个都不能错（都踩过）。配置指向不存在的可执行文件时
+- **`computer-use`**（lazy，10 工具）：Windows 桌面操作（screenshot / ocr / locate_text / click /
+  drag / key / type / clipboard_* / list_windows），坐标是虚拟屏幕物理像素。
+- **`ida-pro-mcp`**（lazy，66 工具）：路径**和** `--stdio` 两个都不能错（都踩过）。配置指向不存在的可执行文件时
   它只是 `mcp.failed` / `failed_detail` 里的永久失败（`kind: permanent`），
   **不再**让 `/api/health` 永远 503（2026-12 起 MCP 失败不参与 `status` 判定）。
 
-用前先 `mcp_reconnect(server="名字")`，用完不必手关。三者都是重资源，**别为「可能会用」提前拉起**。
+用前先 `mcp_reconnect(server="名字")`，用完不必手关。三条 lazy 都是重资源，**别为「可能会用」提前拉起**。
+2026-12-28 实测三条 lazy 都能连（browser 111 / computer-use 10 / ida-pro-mcp 66 个工具），连上后 stop 回 idle。
 
 **lazy 条目失败的三个事实**（2026-12 实测）：① 它的失败**没有自动重试路径**
 （`ensure_eager_connected` 只重试 eager），除重启进程或手动 `mcp_reconnect` 外会一直挂在
