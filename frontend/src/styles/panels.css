@@ -140,8 +140,13 @@
 }
 
 .gitrow__path {
+  flex: 1;
   min-width: 0;
-  overflow-wrap: anywhere;
+  /* 路径是连续无空白串：单行省略比任意位置硬折（`Go / alBar.tsx`）可读得多；
+     完整路径靠 `title` 悬浮查看。 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 卡内的「点开跳到另一条会话」：看起来是文字，实际是按钮（键盘也能到）。 */

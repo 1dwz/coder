@@ -36,6 +36,21 @@ function statusLabel(goal: GoalRecord, activity: GoalSnapshotV2['activity']): st
   }
 }
 
+/** 状态 → 徽章色调：活动=主题色；暂停/额度用尽=警告；阻塞=错误；完成=成功（与 `base.css` 的 `badge--*` 同一套令牌）。 */
+function badgeClass(status: string): string {
+  switch (status) {
+    case 'paused':
+    case 'usage_limited':
+      return 'badge--warn'
+    case 'blocked':
+      return 'badge--err'
+    case 'complete':
+      return 'badge--ok'
+    default:
+      return 'badge--accent'
+  }
+}
+
 function canResume(status: string): boolean {
   // usage_limited（预算花光）也允许恢复：`/goal resume` 是用户授权又一个预算窗口
   // （reducer 的 re-arm 分支）；reason 文案本身就叫用户 resume。
@@ -122,7 +137,7 @@ export function GoalBar({
   return (
     <div className="goalbar-wrap">
       <div className="goalbar" data-status={status} data-activity={activity}>
-        <span className="badge badge--accent">目标 · {statusLabel(goal, activity)}</span>
+        <span className={`badge ${badgeClass(status)}`}>目标 · {statusLabel(goal, activity)}</span>
         <span className="goalbar__objective" title={objective}>
           {objective}
         </span>

@@ -15,6 +15,7 @@
 .rail__rename:focus {
   outline: none;
   border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .rail__loadmore {
@@ -55,12 +56,15 @@
 .queue__input:focus {
   outline: none;
   border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .goalbar__usage {
   font-size: var(--fs-xs);
   color: var(--text-faint);
   white-space: nowrap;
+  /* 轮次/tokens/时长都是会变的数字：等宽数字避免刷新时横向抖动。 */
+  font-variant-numeric: tabular-nums;
 }
 
 .goalbar__reason {

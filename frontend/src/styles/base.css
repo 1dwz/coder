@@ -416,6 +416,8 @@ kbd {
 .field textarea:focus {
   border-color: color-mix(in srgb, var(--accent) 60%, var(--line));
   outline: none;
+  /* 焦点环：单靠边框变色在深色主题下不够醒目（键盘可达性）—— 与全局 `:focus-visible` 同一色系。 */
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .toggle {
@@ -459,6 +461,16 @@ kbd {
   border-radius: 999px;
   font-size: var(--fs-xs);
   color: var(--text-dim);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.segmented__item:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.segmented__item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .segmented__item--on {

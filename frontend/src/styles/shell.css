@@ -223,8 +223,9 @@
 }
 
 .rail__search input:focus {
-  border-color: var(--line-strong);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
   outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .rail__clear {
@@ -594,6 +595,7 @@
 .wspick__current:focus {
   outline: none;
   border-color: color-mix(in srgb, var(--accent) 60%, var(--line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .wspick__list {

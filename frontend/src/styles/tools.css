@@ -655,4 +655,7 @@
 .ask__opt span {
   font-size: var(--fs-xs);
   color: var(--text-faint);
+  /* 选项说明可能是用户级正文（如 propose_goal 的 objective 全文）或长路径：允许任意断行，不撑破卡片。 */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

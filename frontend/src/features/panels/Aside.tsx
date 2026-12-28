@@ -262,7 +262,9 @@ export function Aside({
               {gitFiles.slice(0, 12).map((c) => (
                 <li key={c.path} className="gitrow">
                   <span className="gitrow__xy">{`${c.x}${c.y}`.replaceAll('.', '·')}</span>
-                  <span className="gitrow__path">{c.path}</span>
+                  <span className="gitrow__path" title={c.path}>
+                    {c.path}
+                  </span>
                 </li>
               ))}
             </ul>

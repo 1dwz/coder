@@ -252,6 +252,7 @@
 .modelhead__select:focus {
   outline: none;
   border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 /* 模型编辑弹窗里的分组段（思考配置）：横跨两列，上方一根细线把它与连接信息分开。 */
