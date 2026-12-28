@@ -468,47 +468,13 @@
   font-variant-numeric: tabular-nums;
 }
 
-.todo {
-  display: grid;
-  gap: 4px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
-  background: var(--bg);
-}
-
-.todo__item {
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr) auto;
-  gap: 10px;
-  align-items: baseline;
-  font-size: var(--fs-sm);
-  color: var(--text-dim);
-}
-
+/* 右栏待办行的记号（`Aside` 的 `.todo__mark`）；工具卡待办已改用 `chat.css` 的 `.todo-list*`。 */
 .todo__mark {
   font-family: var(--font-mono);
   text-align: center;
   color: var(--text-faint);
 }
 
-.todo__text { min-width: 0; overflow-wrap: anywhere; }
-
-.todo__status {
-  white-space: nowrap;
-  font-size: var(--fs-xs);
-  color: var(--text-faint);
-}
-
-.todo__item--completed .todo__mark,
-.todo__item--completed .todo__status { color: var(--ok); }
-.todo__item--completed .todo__text { color: var(--text); }
-.todo__item--in_progress .todo__mark,
-.todo__item--in_progress .todo__status { color: var(--accent); }
-.todo__item--in_progress .todo__text { color: var(--text); }
-.todo__item--cancelled .todo__mark,
-.todo__item--cancelled .todo__status { color: var(--warn); }
-.todo__item--cancelled .todo__text { color: var(--text-faint); text-decoration: line-through; }
 
 .tool__ask { padding: 12px 14px; }
 
