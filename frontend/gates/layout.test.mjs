@@ -275,8 +275,9 @@ t('⑯ 输入区宽度不足时 chip 先收缩、操作组永不被挤走', () =
 })
 
 t('⑰ 右栏待办行与工具卡待办容器样式隔离（容器底/边框不得漏到行上）', () => {
-  // 真实缺陷（2026-12-28 操作者截图）：tools.css 的 `.todo`（工具卡容器）带背景/边框/grid，
+  // 真实缺陷（2026-12-28 操作者截图）：tools.css 的 `.todo`（当时也用于工具卡容器）带背景/边框/grid，
   // 右栏每行 li 也挂 `.todo`，`.list > .todo` 只覆盖部分属性 → 浅色主题下整列待办变灰块压字。
+  // （工具卡后改用专属 `.todo-list`，见 ⑲；`.list > .todo` 仍是右栏行的隔离判据。）
   const row = rule(DESKTOP, '.list > .todo')
   assert.match(row, /background:\s*transparent/, '右栏待办行默认必须透明底（容器底漏下来就是灰块）')
   assert.match(row, /border:\s*0/, '右栏待办行不得带工具卡容器的边框')
@@ -289,6 +290,28 @@ t('⑱ 顶栏子项可收缩（窄屏不横向溢出）', () => {
   const child = rule(DESKTOP, '.app__header > *')
   assert.match(child, /min-width:\s*0/, '顶栏子项必须 min-width:0（auto 会让图标/徽标拒绝收缩）')
   assert.match(child, /flex-shrink:\s*1/, '顶栏子项必须可收缩')
+})
+
+t('⑲ 待办工具卡每行是「定宽状态列 + 占满剩余宽度的正文」（不得被同名 .todo 覆盖成横排竖字）', () => {
+  // 真实缺陷（2026-12-28 操作者截图）：panels.css 的全局 `.todo { display:flex }` 在 tools.css 之后加载，
+  // 盖掉了工具卡同名的待办容器 → 每条待办挤在同一行里、正文列宽趋 0 逐字竖排。
+  // 修法：ToolCard 改用专属 `.todo-list*` 类名 + chat.css 纵向列表；改回 `.todo` 或压掉正文列 → 红。
+  const list = rule(DESKTOP, '.todo-list')
+  assert.match(list, /flex-direction:\s*column/, '工具卡待办容器必须纵向排列（横排会把每条待办压成竖排细列）')
+  const item = rule(DESKTOP, '.todo-list__item')
+  assert.match(item, /display:\s*flex/, '每条待办必须是独立的 flex 行')
+  assert.match(item, /min-width:\s*0/, '待办行必须 min-width:0 才能收缩')
+  const state = rule(DESKTOP, '.todo-list__state')
+  assert.match(state, /flex:\s*0\s+0\s+\d+px/, '状态列必须定宽不可压缩（状态单列）')
+  assert.match(state, /white-space:\s*nowrap/, '状态列不得折行')
+  const text = rule(DESKTOP, '.todo-list__text')
+  assert.match(text, /flex:\s*1\s+1\s+auto/, '正文列必须占剩余宽度')
+  assert.match(text, /min-width:\s*0/, '正文列必须 min-width:0（否则长内容会把整行撑爆）')
+  assert.match(text, /overflow-wrap:\s*anywhere/, '正文必须允许断词换行')
+  const card = read('src/features/chat/ToolCard.tsx')
+  assert.ok(card.includes('className="todo-list"'), 'ToolCard 的待办清单必须使用专属类名 .todo-list')
+  assert.doesNotMatch(card, /className="todo"/, '工具卡不得再挂与右栏同名的 .todo（panels.css 的同名 flex 规则会盖住它）')
+  assert.ok(/notice notice--err/.test(card), '待办错误条必须仍走 notice--err（常驻、不并入 info）')
 })
 
 let failed = 0

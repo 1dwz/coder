@@ -52,6 +52,13 @@ function bodyText(plan) {
       return plan.answer
     case 'skill':
       return plan.output
+    case 'team':
+      return [
+        ...plan.members.flatMap((m) => [m.name, m.role, m.status, m.summary]),
+        ...plan.fields.map((f) => `${f.label}: ${f.value}`),
+        ...plan.notes,
+        plan.output,
+      ].join('\n')
     case 'generic':
       return plan.text || plan.rows.map((r) => `${r.key}: ${r.value}`).join('\n')
     default:
@@ -206,6 +213,15 @@ t('⑤ 渲染视图不把以 {"ok" 开头的原始信封当正文', () => {
     { tool: 'unknown_tool', args: { a: 1 }, result: envelope, status: 'ok' },
     { tool: 'run_command', args: { command: 'echo hi' }, result: envelope, status: 'ok' },
     { tool: 'read_file', args: { path: 'a.ts' }, result: envelope, status: 'ok' },
+    // 六个队友工具同样不得把原始信封当正文（漏掉 team 分支时这几条会空跑成绿）。
+    ...[
+      'request_teammate',
+      'assign_task',
+      'wait_teammate',
+      'get_teammate_transcript',
+      'list_teammates',
+      'dismiss_teammate',
+    ].map((tool) => ({ tool, args: { a: 1 }, result: envelope, status: 'ok' })),
   ]) {
     const plan = planTool(input)
     const text = bodyText(plan)
@@ -310,6 +326,179 @@ t('⑦ 折叠态搜索摘要：关键词 + 命中计数（运行中显示搜索�
   const noPat = planTool({ tool: 'search_code', args: {}, status: 'ok' })
   assert.equal(noPat.kind, 'search')
   assert.equal(searchSummary(noPat), '匹配 0 处')
+})
+
+t('⑧ 队友六件套：摘要含角色/队友/任务/状态/结论，缺字段降级不抛错', () => {
+  // 守两种失败模式：① 六个队友工具落回 GenericBody 把整串 JSON 当正文；
+  // ② 结果键缺失 / 类型不对 / 插话被后端拒绝时仍说成成功或渲染出 undefined。
+  // 把 planTool 里的六个 case 或 tool-team.ts 的字段兜底改坏 → 本用例红。
+  const req = planTool({
+    tool: 'request_teammate',
+    args: { role: 'researcher', task: '核对构建脚本' },
+    result: JSON.stringify({
+      ok: true,
+      output: '已申请队友「r-1」（角色 researcher，会话 sess-1）。',
+      duration_ms: 3,
+      teammate: { name: 'r-1', session_id: 'sess-1', role: 'researcher', status: 'pending', run_id: 'run-1' },
+    }),
+    status: 'ok',
+  })
+  assert.equal(req.kind, 'team')
+  assert.equal(req.action, 'request')
+  const reqText = bodyText(req)
+  for (const want of ['r-1', 'researcher', '核对构建脚本', '排队中', '已申请队友']) {
+    assert.ok(reqText.includes(want), `request_teammate 摘要缺「${want}」：${reqText}`)
+  }
+
+  // list_teammates 载荷没有 ok / output（甚至没有 duration_ms 时）：不能把整串 JSON 当正文。
+  const list = planTool({
+    tool: 'list_teammates',
+    args: { include_summary: false },
+    result: JSON.stringify({
+      teammates: [
+        { session_id: 's1', name: 'alpha', role: 'coder', status: 'running', summary: '在做 A' },
+        { session_id: 's2', name: 'beta', role: 'reviewer', status: 'done', summary: '审完' },
+      ],
+      active: 1,
+      limits: { max_active: 8, max_teammates: 16 },
+    }),
+    status: 'ok',
+  })
+  assert.equal(list.kind, 'team')
+  assert.equal(list.members.length, 2)
+  assert.equal(list.output, '')
+  const listText = bodyText(list)
+  assert.ok(listText.includes('alpha') && listText.includes('beta') && listText.includes('在做 A'))
+  assert.ok(listText.includes('在跑 1 个'))
+  assert.ok(!listText.trim().startsWith('{"teammates"'))
+
+  // wait_teammate：超时不是失败；通配符 any/* 不是队友名，不得造出假的队友行。
+  const wait = planTool({
+    tool: 'wait_teammate',
+    args: { teammate: 'alpha', timeout_secs: 30 },
+    result: JSON.stringify({
+      ok: true,
+      has_result: false,
+      running: true,
+      waited_secs: 30,
+      output: '队友「alpha」还在跑（已等 30 秒，当前状态 running）。',
+      teammate: { name: 'alpha', session_id: 's1', run_id: 'run-1', status: 'running' },
+    }),
+    status: 'ok',
+  })
+  assert.equal(wait.kind, 'team')
+  assert.ok(wait.notes.some((n) => n.includes('等待超时不是失败')))
+  assert.ok(bodyText(wait).includes('已等: 30 秒'))
+  assert.ok(wait.headline.includes('仍在跑'))
+
+  const waitAny = planTool({
+    tool: 'wait_teammate',
+    args: { teammate: '*' },
+    result: JSON.stringify({ ok: true, has_result: false, running: true, waited_secs: 5, teammates: [], output: '还在等' }),
+    status: 'ok',
+  })
+  assert.equal(waitAny.kind, 'team')
+  assert.equal(waitAny.members.length, 0, '通配符不是队友名，不得造出一条队友行')
+  assert.ok(waitAny.fields.some((f) => f.label === '队友' && f.value === '任意一个'))
+
+  // get_teammate_transcript：行数 / 截断提示 / 过程正文。
+  const tr = planTool({
+    tool: 'get_teammate_transcript',
+    args: { teammate: 'alpha', max_lines: 30 },
+    result: JSON.stringify({
+      ok: true,
+      has_result: true,
+      output: '[队友过程] alpha\n→ read_file\n',
+      lines: 30,
+      truncated: true,
+      teammate: { name: 'alpha', session_id: 's1', run_id: 'run-1', status: 'done' },
+    }),
+    status: 'ok',
+  })
+  assert.equal(tr.kind, 'team')
+  assert.ok(bodyText(tr).includes('[队友过程]'))
+  assert.ok(bodyText(tr).includes('行数: 30'))
+  assert.ok(tr.notes.some((n) => n.includes('截断')))
+
+  // assign_task：插话失败（inserted:false）不得说成「插话已生效」；成功才写插话。
+  const insertFail = planTool({
+    tool: 'assign_task',
+    args: { teammate: 'alpha', task: '补充一句', insert: true },
+    result: JSON.stringify({ ok: false, inserted: false, error: '队友「alpha」现在没有在跑的任务（最近一轮 run-1 是 done）' }),
+    status: 'ok',
+  })
+  assert.equal(insertFail.kind, 'team')
+  assert.equal(typeof insertFail.error, 'string')
+  assert.ok(insertFail.notes.some((n) => n.includes('插话未生效')))
+  assert.ok(!insertFail.notes.some((n) => n.includes('插话：并进')))
+  assert.ok(!insertFail.headline.includes('插话'))
+
+  const insertOk = planTool({
+    tool: 'assign_task',
+    args: { teammate: 'alpha', task: '补充一句', insert: true },
+    result: JSON.stringify({
+      ok: true,
+      inserted: true,
+      run_id: 'run-1',
+      output: '已插入队友「alpha」正在跑的任务（run run-1）',
+      teammate: { name: 'alpha', session_id: 's1', role: 'coder', status: 'running', run_id: 'run-1' },
+    }),
+    status: 'ok',
+  })
+  assert.ok(insertOk.notes.some((n) => n.includes('插话：并进')))
+  assert.ok(insertOk.headline.includes('插话'))
+
+  // 与后端 bool_arg 同口径：大写 TRUE 不算真；运行中只能写「等待结果」不能写已生效。
+  const upper = planTool({
+    tool: 'assign_task',
+    args: { teammate: 'alpha', task: '补充', insert: 'TRUE' },
+    status: 'running',
+  })
+  assert.equal(upper.kind, 'team')
+  assert.ok(!upper.notes.some((n) => n.includes('插话')))
+  assert.ok(!upper.headline.includes('插话'))
+  const pending = planTool({
+    tool: 'assign_task',
+    args: { teammate: 'alpha', task: '补充', insert: true },
+    status: 'running',
+  })
+  assert.equal(pending.kind, 'team')
+  assert.ok(pending.notes.some((n) => n.includes('等待后端结果')))
+
+  // dismiss_teammate 失败时错误走 plan.error，参数仍可读；缺字段/坏输入一律降级不抛错。
+  const dismiss = planTool({
+    tool: 'dismiss_teammate',
+    args: { teammate: 'ghost', force: true },
+    result: JSON.stringify({ ok: false, error: '没找到队友 ghost：它必须是由本会话申请的' }),
+    status: 'ok',
+  })
+  assert.equal(dismiss.kind, 'team')
+  assert.ok(dismiss.error && dismiss.error.includes('没找到队友'))
+  assert.ok(bodyText(dismiss).includes('ghost'))
+
+  const six = [
+    'request_teammate',
+    'assign_task',
+    'wait_teammate',
+    'get_teammate_transcript',
+    'list_teammates',
+    'dismiss_teammate',
+  ]
+  for (const tool of six) {
+    for (const bad of [
+      { args: '{坏 JSON', result: 'not json' },
+      { args: { teammate: 42, task: null }, result: '{"teammate":{"name":null,"status":42,"role":{}}}' },
+      {
+        args: { teammate: 'x', extra: { deep: [1, { k: 'v' }] } },
+        result: JSON.stringify({ ok: true, output: 'ok', unknown_field: { a: 1 } }),
+      },
+    ]) {
+      const p = planTool({ tool, ...bad, status: 'ok' })
+      assert.equal(p.kind, 'team')
+      const text = bodyText(p)
+      assert.ok(!text.includes('undefined'), `${tool} 渲染出了 undefined：${text}`)
+    }
+  }
 })
 
 let failed = 0

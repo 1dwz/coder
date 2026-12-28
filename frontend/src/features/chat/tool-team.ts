@@ -85,10 +85,10 @@ function numStr(v: unknown): string {
   return ''
 }
 
-/** 布尔参数（与后端 `bool_arg` 同口径：`"true"` / `"1"` / `"yes"` 也算）。 */
+/** 布尔参数（与后端 ool_arg 同口径：只认小写 true / 1 / yes）。 */
 function flag(v: unknown): boolean {
   if (typeof v === 'boolean') return v
-  if (typeof v === 'string') return ['true', '1', 'yes'].includes(v.trim().toLowerCase())
+  if (typeof v === 'string') return ['true', '1', 'yes'].includes(v.trim())
   return false
 }
 
@@ -176,8 +176,10 @@ export function teamPlan(input: ToolResultInput, env: ToolEnvelope): TeamView {
       if (m.name || m.sessionId || m.role || m.status) members.push(m)
     }
   }
+  // wait_teammate 的 `any` / `*` 是通配符（省略也等价），不是队友名——别为它造一张队友行。
+  const waitWildcard = action === 'wait' && (!argName || argName === 'any' || argName === '*')
   // 进行中 / 报错时结果里没有 teammate：用参数里的对象兜底，卡片仍说清在等谁、派给谁。
-  if (members.length === 0 && argName) {
+  if (members.length === 0 && argName && !waitWildcard) {
     const fallback = blankMember()
     fallback.name = argName
     if (action === 'request') fallback.role = str(a.role)
@@ -207,20 +209,25 @@ export function teamPlan(input: ToolResultInput, env: ToolEnvelope): TeamView {
       break
     }
     case 'assign': {
-      const insert = flag(a.insert) || r.inserted === true
+      // 是否真的插话成功只认回执的 `inserted === true`（`ok:false / inserted:false` 时不能
+      // 还推「插话已生效」——那会把一次失败说成成功）；`status === 'running'` 才是等待结果。
+      const wantInsert = flag(a.insert)
+      const inserted = r.inserted === true
+      const pendingInsert = wantInsert && input.status === 'running'
       pushField('队友', names || argName)
       pushField('角色', first?.role ?? '')
       pushField('状态', statuses)
       pushField('任务', argTask)
       pushField('任务 id', first?.runId ?? '')
-      if (insert) notes.push('插话：并进它正在跑的那一轮，下一个轮次边界生效（不打断当前模型调用）')
+      if (inserted) notes.push('插话：并进它正在跑的那一轮，下一个轮次边界生效（不打断当前模型调用）')
+      else if (wantInsert && r.inserted === false) notes.push('插话未生效：后端没有把这段话写进队友当前轮（原因见下方错误）')
+      else if (pendingInsert) notes.push('插话：等待后端结果…')
       if (r.busy === true) notes.push('队友正在跑（busy）：先 wait_teammate 收结论，或等这一轮结束后再派')
-      headline = joined([insert ? '插话' : '', statuses])
+      headline = joined([inserted ? '插话' : pendingInsert ? '插话中' : '', statuses])
       break
     }
     case 'wait': {
-      const named = str(a.teammate)
-      pushField('队友', names || named || '任意一个')
+      pushField('队友', names || (waitWildcard ? '任意一个' : argName))
       pushField('状态', statuses)
       const waited = numStr(r.waited_secs)
       pushField('已等', waited ? `${waited} 秒` : '')
@@ -231,7 +238,7 @@ export function teamPlan(input: ToolResultInput, env: ToolEnvelope): TeamView {
       if (r.already_delivered === true) notes.push('这份结论此前已交付过一次（本次是重读，不计新交付）')
       else if (r.delivered === true) notes.push('本次交付（exactly-once）')
       headline = joined([
-        named ? '' : names || '任意队友',
+        waitWildcard ? names || '任意队友' : '',
         r.running === true ? '仍在跑' : statuses,
         typeof r.has_result === 'boolean' ? (r.has_result ? '有结论' : '无结论') : '',
       ])
