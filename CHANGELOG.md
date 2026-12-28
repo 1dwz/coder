@@ -1,5 +1,33 @@
 # 变更记录
 
+- **新增：微压缩——上下文将满时先把旧工具结果瘦身为占位，能不进摘要就不进（2026-12-28）**。
+
+  借鉴 QwenLM/qwen-code 的 `microcompactHistory`（`docs/research/qwen-code.md` §4 ②）：
+  `engine/context/microcompact.rs` 是一个**无 LLM 调用**的读时投影——`run_loop` 的
+  `needs_compaction` 分支里、LLM 摘要**之前**先跑一次：把保护线（最近 3 条 tool 结果及其之后）
+  之外的**可压缩工具**（`read_file` / `write_file` / `edit_file` / `list_dir` / `search_code` /
+  `run_command` / `ahk_diagnostics` / `locate_code` 与全部 `mcp__*` / `ex__*`）的大 `output`
+  （≥ 600 字符）换成 `[微压缩占位]` 短文本，保留 `stored` 路径（可 `read_file` 回全文），
+  并标 `microcompacted: true`（幂等）。不删消息、不动 `tool_call_id` / `msg_ids` 对齐、不写库
+  （重启后从库重建再按同一判据重算）。瘦身后若已回到预算内就**跳过**那次 LLM 摘要请求；
+  仍超预算才走既有的摘要 / 硬裁。`finish_task` / `ask_user_question` / `todo_write` 等指令与
+  结论类结果不动。新增 7 条单元用例 + 1 条端到端用例（4 个大文件 → 触发微压缩 → 第 5 条请求里
+  最旧结果变占位、最近 3 条原样、无摘要请求），均做反向对照（删 `run_loop` 的 `microcompact`
+  调用 → 请求数 7 而非 5；保护线改坏 → 3 条用例红）。
+
+- **新增：MCP server 级 `includeTools` / `excludeTools` 工具过滤（2026-12-28）**。
+
+  借鉴 QwenLM/qwen-code 的 per-server 过滤（`docs/research/qwen-code.md` §4 ⑫）：面对 100+ 工具的
+  server，把不需要的工具从 schema 里摘掉。两个字段都写该 server 的**裸工具名**（`mcp__<server>__<tool>`
+  的 `<tool>` 段），精确匹配、不做 glob；`includeTools` 非空时只下发列表里的工具，`excludeTools`
+  里的工具不下发也**不可调用**（两列同时命中时黑名单优先）。判据唯一实现
+  `McpServerConfig::tool_visible`，`tool_defs` 与 `call_by_full_name` 共用：被过滤的全名即使被模型
+  幻觉出来也只拿到一条说明「被过滤」的结构化拒绝。两列参与连接参数比较（未列入
+  `DISPLAY_ONLY_FIELDS`）：改清单即重连、工具面随下一次握手更新。三处文档同步（
+  `.coder/rules/mcp配置字段.md`、`docs/CONFIGURATION.md` §7.1、`.coder/memory/扩展能力-MCP与插件.md`）。
+  新增 2 条用例（配置解析 / 可见性 / 改清单重连 的单元用例 + 真实 stdio 子进程的端到端过滤），
+  反向对照：`tool_visible` 改恒 `true` → 两条都红。
+
 - **优化：「优化指令」改写口径提升——把目标水位写高、点名禁止项、要求做完自查迭代（2026-12-28）**。
 
   原先 `polish::RULES` 只保证产物「能执行」（忠实原意 / 已决策 / 标识符 / 语言），不保证执行出来的

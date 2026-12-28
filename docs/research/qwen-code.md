@@ -84,7 +84,7 @@ integrations/external-context、external-context-mem0、test-failure-explorer、
 | # | 项 | qwen-code 的做法 | coder 现状 | 建议落点 | 量级 | 状态 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | 延迟工具面 + `tool_search` / `tool_call` 桥 | deferred + 指纹校验 + 按需取 schema | 全量下线（`tools/mod.rs::builtin_defs`）；MCP / 插件工具连上后全部进工具集 | `contracts::ToolDef` 标记 / `tools/catalog` eager 名单；两个协议工具；`apply_pipeline` / `apply_role_policy` 在桥调用时同样执行；先只 defer MCP 与低频内置 | M | 待做 |
-| 2 | 旧结果 / 图片微压缩 + 压缩后回挂 | `microcompactHistory` 无 LLM 清理旧结果；摘要后按预算回挂最近文件 | `engine/context/mod.rs` 只有摘要 + 保留近期 + 硬裁 | 新 `engine/context/microcompact.rs` 纯函数（清非当前轮 / 非保护的大工具结果与旧图，保住 `stored` 路径）；调用点 `engine/agent/compaction.rs` | M | 待做 |
+| 2 | 旧结果 / 图片微压缩 + 压缩后回挂 | `microcompactHistory` 无 LLM 清理旧结果；摘要后按预算回挂最近文件 | `engine/context/mod.rs` 只有摘要 + 保留近期 + 硬裁 | **已落 `engine/context/microcompact.rs`**（读时投影：保护线外、可压缩工具、大 output → 占位并留 `stored` 路径；`run_loop` 在 `needs_compaction` 分支里摘要**之前**跑，瘦身后回到预算内就跳过摘要）。**未做**：旧图片清理与「摘要后回挂文件」 | M | **已应用（简化版）** |
 | 3 | 文件级 checkpoint 与安全 rewind | promptId 快照 + sha256 链 + 冲突拒绝 + 原子写回 | `engine/file_edits.rs` 只做行级统计；`rewind_session` 只删消息不动文件 | 新 `engine/checkpoint.rs`；`rewind_session` 加可选 `rewind_files`（默认 false）；接维护轮回收 | M–L | 待做 |
 | 4 | hooks 事件 / 类型矩阵 | 24 事件 + 4 类型 + 熔断 + 并发上限 + SSRF + 健康诊断 | 命令型 hooks、事件有限、http / prompt 进 `unsupported`；已有 `GET /api/hooks` | 先补事件（PreCompact / PostCompact / SubagentStart / Stop / SessionStart）；异步 hooks 与 health 字段；HTTP hook 另立项（SSRF 白名单） | M–L | 待做 |
 | 5 | 结构化记忆 + 检索 + 可选后台提取 | type / category / keywords + `search_memory` + 后台 extract / dream | 两层静态索引（`prompt/memory.rs`），无检索、无整理 | 第一阶段：索引解析 keywords + 只读 `search_memory` 工具；第二阶段后台提取默认关闭（避免「默认开 + 自动写」） | M / L | 待做 |

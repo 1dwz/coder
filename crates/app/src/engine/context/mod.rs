@@ -27,6 +27,12 @@ use crate::model::llm::ChatMessage;
 
 pub use crate::model::llm::tokens::{est_tokens, est_total_tokens};
 
+/// 微压缩（`microcompact`）：上下文将满时先把**旧工具结果**瘦身为占位（无 LLM 调用）。
+///
+/// 子模块：判据与实现见模块文档；调用点在 `engine/agent/run_loop.rs` 的
+/// `needs_compaction` 分支里、LLM 摘要**之前**（先瘦身、仍超预算才摘要）。
+pub mod microcompact;
+
 // ---------------------------------------------------------------------------
 // 配置与统计
 // ---------------------------------------------------------------------------

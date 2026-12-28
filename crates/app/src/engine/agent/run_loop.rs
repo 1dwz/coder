@@ -431,27 +431,60 @@ async fn run_exec_inner(
 
         // 每轮 LLM 调用前的自动压缩检查
         if context::needs_compaction(&messages, cfg.context_window, &compaction_cfg) {
-            // 自动摘要也是 LLM 请求，停止按钮必须能打断它，不能等摘要完成后才检查取消。
-            let compact_result = tokio::select! {
-                result = compact_with_llm(state, &cfg, &messages, &schemas) => result,
-                _ = sink.cancelled_changed() => {
-                    tracing::info!(run = %sink.run_id(), "任务在上下文压缩期间被取消");
-                    return None;
-                }
-            };
-            match compact_result {
-                Ok(res) if res.dropped_count > 0 => {
-                    if !apply_compaction(state, session_id, &res, sink, &mut messages, &mut msg_ids)
-                    {
-                        // 落库失败 / id 表不等长：内存与库都保留原样，改走硬裁（它也落库）。
-                        tracing::warn!("自动压缩未能提交，降级为硬裁剪");
+            // **微压缩先手**（无 LLM 调用、只改内存视图）：把保护线之外的**旧工具结果**
+            // 瘦身为占位（判据见 `context::microcompact`）。若瘦身后已回到预算内，本轮就
+            // 不必再付一次 LLM 摘要请求——摘要会把整段早期历史压成一段文字，比「只换掉
+            // 背景数据、保留其余消息与措辞」更伤上下文。瘦身不写库（读时投影）。
+            let mc = context::microcompact::microcompact(&mut messages);
+            if mc.pruned > 0 {
+                tracing::info!(
+                    run = %sink.run_id(),
+                    pruned = mc.pruned,
+                    chars_saved = mc.chars_saved,
+                    tokens_before = mc.tokens_before,
+                    tokens_after = mc.tokens_after,
+                    "微压缩：旧工具结果已瘦身为占位（无 LLM 调用）"
+                );
+            }
+            // 瘦身后**仍**超预算，才走既有的 LLM 摘要 / 硬裁流程。
+            if context::needs_compaction(&messages, cfg.context_window, &compaction_cfg) {
+                // 自动摘要也是 LLM 请求，停止按钮必须能打断它，不能等摘要完成后才检查取消。
+                let compact_result = tokio::select! {
+                    result = compact_with_llm(state, &cfg, &messages, &schemas) => result,
+                    _ = sink.cancelled_changed() => {
+                        tracing::info!(run = %sink.run_id(), "任务在上下文压缩期间被取消");
+                        return None;
+                    }
+                };
+                match compact_result {
+                    Ok(res) if res.dropped_count > 0 => {
+                        if !apply_compaction(
+                            state,
+                            session_id,
+                            &res,
+                            sink,
+                            &mut messages,
+                            &mut msg_ids,
+                        ) {
+                            // 落库失败 / id 表不等长：内存与库都保留原样，改走硬裁（它也落库）。
+                            tracing::warn!("自动压缩未能提交，降级为硬裁剪");
+                            degrade_trim(
+                                state,
+                                session_id,
+                                &cfg,
+                                sink,
+                                &mut messages,
+                                &mut msg_ids,
+                            );
+                        }
+                    }
+                    Ok(_) => {
+                        degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids)
+                    }
+                    Err(e) => {
+                        tracing::warn!("自动压缩失败，降级为硬裁剪: {e:#}");
                         degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids);
                     }
-                }
-                Ok(_) => degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids),
-                Err(e) => {
-                    tracing::warn!("自动压缩失败，降级为硬裁剪: {e:#}");
-                    degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids);
                 }
             }
         }

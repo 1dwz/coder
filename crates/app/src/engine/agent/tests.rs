@@ -16,6 +16,7 @@ use crate::platform::db::INPUT_MESSAGE_KIND;
 mod block_id;
 mod carry;
 mod incomplete;
+mod microcompact;
 mod reasoning;
 mod run_end;
 mod stall;

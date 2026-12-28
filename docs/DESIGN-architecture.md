@@ -92,7 +92,9 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
   `runner.rs::recover_runs`、`promote_queued_run`）都遵守这条。
 - **`run_dispatch`** 负责入场：注册活跃 entry（`ensure_active`，幂等）→ 幂等插入 user
   消息 → 恢复「重启前未消费的补入输入」→ 调 `run_exec` → `finalize_run` 收尾。
-- **`run_exec`** 是轮次循环。每轮大致：自动压缩检查 → 取消检查 → 在**轮边界**注入运行中
+- **`run_exec`** 是轮次循环。每轮大致：自动压缩检查（触发时**先微压缩**：
+  `engine/context/microcompact.rs` 把保护线之外的旧工具结果瘦身为占位——无 LLM 调用、只改
+  内存视图；回到预算内就跳过本次摘要，仍超预算才走 LLM 摘要 / 硬裁）→ 取消检查 → 在**轮边界**注入运行中
   补入的输入（绝不插进工具轮中间，那会插进 assistant(tool_calls) 与 tool 结果之间、破坏
   配对）→ 用 `CapabilitySnapshot` 重确认能力边界（工作区变了就重建下发集合，
   见 §3.1）→ 调 LLM 流式 → 有工具调用则 `execute_tool_round`，否则走「空轮/正文收尾」判定。
