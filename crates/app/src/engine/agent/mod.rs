@@ -792,6 +792,8 @@ mod round_support;
 mod run_loop;
 /// 文件触发的技能注入（读到 `.ahk` 之类 → 补一条真实的 `use_skill` 调用对）。
 mod skill_inject;
+/// 重复工具调用守卫：同一调用 + 同一结果连续出现时先提醒、仍不回头则停止本轮。
+mod stall_guard;
 mod stream_round;
 /// system 提示词与首轮上下文的装配入口（预览与真实运行共用）。
 mod system_assembly;

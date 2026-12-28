@@ -4,6 +4,7 @@
 //! 对 `mod.rs` 的依赖走 `use super::*`。
 
 use super::model_sync::{sync_model_config, RoundModel};
+use super::stall_guard::{StallDecision, StallGuard};
 use super::stream_round::{stream_round, RoundOutcome};
 use super::tool_round::execute_tool_round;
 use super::*;
@@ -282,6 +283,9 @@ async fn run_exec_inner(
     // Stop hook 的连续续跑次数（claude 口径 8 次封顶）。计数跨轮累计、由本 run 独有：
     // 没有它，一条「条件永不满足」的 Stop hook 会让任务永远不结束——而本仓不设轮次上限。
     let mut stop_hook_continues: u32 = 0;
+    // 重复工具调用守卫（`stall_guard`）：同一工具 + 同一参数 + 同一结果连续出现时先注入
+    // 提醒、仍不回头则停止本轮。状态随 run 消亡、不落库（见 `stall_guard` 模块文档）。
+    let mut stall_guard = StallGuard::new();
 
     // 「收尾边界」上仍有**未注入**的补入输入时，先注入再继续本轮，不结束任务。
     //
@@ -693,6 +697,9 @@ async fn run_exec_inner(
                 // 这两项走带外执行上下文 `ToolContext`，只交给内置工具；外部 MCP 工具的 args
                 // 原样透传（server 的 zod `.strict()` schema 会拒绝未知键，实测 `_vision` 报错）。
                 // 旧实现「无条件注入 + mcp.rs 事后剥离」是两处对立补丁，现已从结构上消除。
+                // 本轮工具结果的起点下标：守卫只看这一轮新落进 `messages` 的 tool 消息
+                // （工具结果逐条 push 进 messages，图片消息是 user 角色，下面按角色过滤）。
+                let round_tool_start = messages.len();
                 if !execute_tool_round(
                     state,
                     session_id,
@@ -707,6 +714,39 @@ async fn run_exec_inner(
                 .await
                 {
                     return None; // DB 故障：以 error 收尾
+                }
+                // **重复工具调用守卫**（`stall_guard`）：模型反复用同一参数调同一工具、结果也
+                // 一模一样时，先注入一条宿主提醒；仍不回头则如实停止本轮——与空轮追问 / 续写
+                // 配额同属「反复空转」的有界处置，不是按轮次掐断正常任务。
+                // 注入的提醒是宿主临时 user 消息（`msg_ids` 记 None，不落库），位置在工具结果
+                // 之后，不破坏 assistant(tool_calls) → tool 的配对。
+                {
+                    let tool_tail: Vec<ChatMessage> = messages[round_tool_start..]
+                        .iter()
+                        .filter(|m| m.role == "tool")
+                        .cloned()
+                        .collect();
+                    match stall_guard.observe_round(calls, &tool_tail) {
+                        Some(StallDecision::Warn(text)) => {
+                            tracing::info!(
+                                run = %sink.run_id(),
+                                streak = stall_guard.streak(),
+                                "重复工具调用：已注入提醒（宿主临时消息，不落库）"
+                            );
+                            messages.push(ChatMessage::text("user", text));
+                            msg_ids.push(None);
+                        }
+                        Some(StallDecision::Stop(text)) => {
+                            tracing::warn!(
+                                run = %sink.run_id(),
+                                streak = stall_guard.streak(),
+                                "重复工具调用：连续无新证据，停止本轮"
+                            );
+                            let _ = sink.emit(&ChatEvent::error(text));
+                            return None;
+                        }
+                        None => {}
+                    }
                 }
                 // 收尾边界上仍有未注入的补入输入 → 先注入再继续本轮（判据与说明见 `inject_before_finish!`）
                 inject_before_finish!();

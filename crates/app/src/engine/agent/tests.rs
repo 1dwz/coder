@@ -18,6 +18,7 @@ mod carry;
 mod incomplete;
 mod reasoning;
 mod run_end;
+mod stall;
 mod unit;
 
 /// 造一个指向独立临时库的 `SharedState`（agent 测试共用，避免逐处复制同一段装配）。

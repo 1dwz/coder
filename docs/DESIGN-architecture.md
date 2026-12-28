@@ -100,6 +100,9 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
   因为它把一次正常的多文件文档精简截断在第 121 轮、`error` 终态随即把 `/goal` 迁成 `blocked`。
   成环由空轮追问 / `reasoning_only` 追问 / 断流续写各自有界，停下靠取消、`finish_task`
   与目标的六个状态。护栏：`engine::agent::tests::主循环不得设轮次上限`。
+  **工具轮结束后过 `engine::agent::stall_guard`**：同一调用 + 同一结果摘要连续 3 轮无新证据注入
+  一次宿主提醒（临时 user 消息，不落库）、连续 6 轮以 `ChatEvent::error` 停止本轮；轮询 / 交互 /
+  协调类工具豁免（「反复空转」的有界处置，不是轮次上限）。
 - **收尾边界也是轮边界**（`inject_before_finish!`）：模型在某一轮声明收尾
   （`finish_task` / 追问后按正文收尾）时，若 inbox 里还有**尚未注入**的补入
   输入，必须先注入再继续本轮，不得直接结束任务。「运行中插入」的语义是「加入本次任务」

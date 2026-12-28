@@ -1,5 +1,19 @@
 # 变更记录
 
+- **新增：重复工具调用守卫——模型原地打转时先提醒、仍不回头则停止本轮（2026-12-28）**。
+
+  借鉴 QwenLM/qwen-code 的 `StalledToolGuard`（外部调研与可借鉴清单见 `docs/research/qwen-code.md`）。
+  `engine/agent/stall_guard.rs` 在每轮工具执行后把本轮 tool 结果与调用按 `tool_call_id` 配对：同一
+  规范工具名 + 同一规范化参数 + 同一结果摘要（`duration_ms` / `stored` 这类每次都会变的字段不进
+  摘要）之前出现过，就是「无新证据」；整轮非豁免调用全部无新证据则 streak+1，否则清零（助手写了
+  正文的旁白不算新证据，一律不清零）。`streak=3` 注入一条宿主临时 user 提醒（不落库），`streak=6`
+  以 `ChatEvent::error` 停止本轮（`runs.error` 点名重复的工具）——与空轮追问 / 续写配额同属「反复
+  空转」的有界处置，不是按轮次掐断正常任务。轮询 / 交互 / 协调类工具（`background_*`、
+  `ask_user_question`、`todo_write`、`finish_task`、目标工具、队友工具、技能 / 命令等）豁免；
+  `seen` 有界（`SEEN_MAX=256`，FIFO）。新增 5 条单元用例 + 2 条端到端用例（提醒注入、到达停止阈值
+  以 error 收尾），均做过反向对照（不摘 `duration_ms` → 摘要永远不同、永不触发；删 `run_loop` 的
+  `observe_round` 调用 → 端到端变红）。
+
 - **修复：无关新任务被 `assign_task` 续接进旧队友子会话（队友跨任务复用）（2026-12-28）**。
 
   事故：父会话（orchestrator）把「Git 平台免费层 CI 调研」这个与 `prompt-auditor` 的系统指令审计
