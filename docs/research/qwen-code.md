@@ -94,7 +94,7 @@ integrations/external-context、external-context-mem0、test-failure-explorer、
 | 9 | 提示词上下文缓存友好排序 | 注入块移到用户文本之前，只改 wire 副本 | `engine/agent/augment.rs` 把 `/技能`、`@文件` 追加在用户正文后 | `augment` 返回 wire 消息时把注入块放前面；DB 仍存原文；摘要请求复用同一排序 | S–M | 待做 |
 | 10 | todo `blockedBy` + 计划模式 | `blockedBy` + cycle 检测；enter / exit plan mode | `engine/todo.rs` 四状态 + 上限，无依赖；无 plan mode | 先做 `blockedBy`（工具 description + 校验 + 测试）；plan mode 需要审批卡与 DB 行，另立项 | S / M–L | 待做 |
 | 11 | `prune_tool_result` / `get_context_remaining` 小工具 | 模型主动裁当前轮结果；查询上下文余量 | 无 | `prune` 要改「当前 run 的模型上下文副本」不删 DB；`get_context_remaining` 复用 `context::stats_with_config` | S | 待做 |
-| 12 | MCP `includeTools` / `excludeTools` 等 | per-server 工具过滤 + 健康监控 + resources | lazy / eager、`requestTimeoutMs`、extra 保留、热重载、按 cwd 解析 | 先加 `includeTools` / `excludeTools`（参与重连比较）；再考虑 `read_mcp_resource` | S–M | 待做 |
+| 12 | MCP `includeTools` / `excludeTools` 等 | per-server 工具过滤 + 健康监控 + resources | lazy / eager、`requestTimeoutMs`、extra 保留、热重载、按 cwd 解析 | **已落 `includeTools` / `excludeTools`**（`McpServerConfig::tool_visible`，`tool_defs` + `call_by_full_name` 共用；改清单即重连）；健康监控 / resources / OAuth 待做 | S–M | **已应用（部分）** |
 
 ---
 

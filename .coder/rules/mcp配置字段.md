@@ -18,6 +18,7 @@ alwaysApply: true
 | `lifecycle` | `eager`（缺省，启动即连）/ `lazy`（**不自动连接**，工具不预先下发；模型调 `mcp_reconnect` 连接后，其工具从**下一个工具轮**起可用） |
 | `whenUse` | 一句话「什么时候该连它」；只影响**展示**，不参与连接/超时/生命周期。归一唯一实现 `McpServerConfig::when_use_text`（折叠空白 + 按 `mcp::MAX_WHEN_USE_CHARS` 截断，空串 = 未配置） |
 | `requestTimeoutMs` | 连接与调用共用；缺省 30s/60s；**`0` = 不限时**。三分支不可合并，实现 `mcp::run_with_timeout`（握手 / `tools/list` / `call_tool` 三处共用） |
+| `includeTools` / `excludeTools` | 该 server 的**裸工具名**清单（精确匹配，不做 glob）：`includeTools` 非空时只下发列表里的工具；`excludeTools` 里的工具不下发也**不可调用**（两列同列时黑名单优先）。判据唯一实现 `McpServerConfig::tool_visible`（`tool_defs` 与 `call_by_full_name` 共用）；两列**参与**重连比较（改清单即重连，旧工具集不会挂着） |
 | 顶层键 | `mcpServers`（兼容 pi / Claude Desktop） |
 | 其它键（`extra`） | 本仓**不认识的键**（顶层与每条 server 内都算）原样保留并在写回时带回去：写回是整份覆盖，不带上等于把它们静默删掉。参与「要不要重连」的比较（未知键里可能藏着影响连接的东西）。`#[serde(flatten)]`——JSON 里没有这个键名，它们是散在对象里的那些本仓不认识的键 |
 

@@ -22,7 +22,14 @@ impl McpManager {
             .into_iter()
             .filter(|s| s.config.enabled)
             .flat_map(|s| match &s.status {
-                McpStatus::Connected { tools, .. } => tools.to_vec(),
+                // 按 server 的 `includeTools` / `excludeTools` 过滤（判据 `tool_visible`）：
+                // 被过滤的工具**不下发**——模型看不见它，自然不会去调；`call_by_full_name`
+                // 用同一个判据再拒一次（幻觉出被过滤的全名也不会真的执行）。
+                McpStatus::Connected { tools, .. } => tools
+                    .iter()
+                    .filter(|t| s.config.tool_visible(&t.name))
+                    .cloned()
+                    .collect(),
                 _ => Vec::new(),
             })
             .collect()
@@ -50,7 +57,7 @@ impl McpManager {
         // 之间释放过一次锁，中间可能被 `reload` 换掉整个 server 表——第二次查到的是另一份
         // 快照，于是「超时取自 A、调用发往 B」这种撕裂状态在原理上可达。更要紧的是多一次
         // 异步调度往返，而这条路径在每次 MCP 工具调用上都会走一遍。
-        let (configured, running, cfg_timeout) = {
+        let (configured, running, cfg_timeout, visible) = {
             let guard = self.servers.read().await;
             match Self::visible(&guard, cwd)
                 .into_iter()
@@ -58,7 +65,7 @@ impl McpManager {
             {
                 // 不在表里（本会话视角不可见：未配置，或是别的工程的项目条目）
                 // → 回落默认超时
-                None => (false, None, Some(DEFAULT_CALL_TIMEOUT)),
+                None => (false, None, Some(DEFAULT_CALL_TIMEOUT), true),
                 Some(s) => (
                     true,
                     match &s.status {
@@ -70,6 +77,9 @@ impl McpManager {
                     // `unwrap_or` —— 那会把「不限时」压成「用默认 60s」，正是这套三分支
                     // 语义要防的那类静默改写。
                     s.config.call_timeout(),
+                    // 与 `tool_defs` 同一个判据（`tool_visible`）：被 includeTools / excludeTools
+                    // 过滤掉的工具不下发、也不可调用——否则模型凭历史记忆或幻觉出的全名还能绕过去。
+                    s.config.tool_visible(full_name),
                 ),
             }
         };
@@ -80,6 +90,15 @@ impl McpManager {
                 "工具全名不属于任何已配置 MCP server，回落内置工具分发"
             );
             return None;
+        }
+        if !visible {
+            return Some(serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "MCP 工具 `{full_name}` 被 server `{server_name}` 的 includeTools / excludeTools 过滤，未对模型暴露；如需调用请在 mcp.json 里调整这两个清单"
+                ),
+                "mcp": { "server": server_name, "tool": tool },
+            }));
         }
         let Some(running) = running else {
             return Some(serde_json::json!({

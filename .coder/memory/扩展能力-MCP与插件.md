@@ -55,6 +55,10 @@ MCP server 名不能为空、含 `__` 或空白/控制字符（工具全名按 `
   **不会**静默不重连）。键名拼错只会静默变成「改了还是重连」，护栏
   `mcp::tests::展示字段清单里的键必须真的存在于配置里` 把住它。
 - 反向方向也有护栏（`连接参数变化必须重连`）：只测「改提示不重连」会把「永不重连」放过去。
+- `includeTools` / `excludeTools`（2026-12-28，借鉴 qwen-code）是**连接参数**（不在
+  `DISPLAY_ONLY_FIELDS`）：改了要重连。可见性判据唯一实现 `McpServerConfig::tool_visible`
+  （裸名精确匹配；exclude 优先于 include），`tool_defs` 与 `call_by_full_name` 共用——
+  被过滤的全名连直接调用也要拒（返回说明被过滤的结构化错误）。
 
 ## 写回是整份覆盖，所以要替用户守住他不认识的键
 

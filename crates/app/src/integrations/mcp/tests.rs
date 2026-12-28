@@ -2050,6 +2050,8 @@ fn 展示字段清单里的键必须真的存在于配置里() {
         lifecycle: None,
         request_timeout_ms: None,
         when_use: Some("提示".into()),
+        include_tools: Vec::new(),
+        exclude_tools: Vec::new(),
         extra: Default::default(),
     };
     let v = serde_json::to_value(&cfg).expect("配置可序列化");
@@ -2298,4 +2300,166 @@ async fn 写回保留本仓不认识的键() {
 
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// per-server `includeTools` / `excludeTools`：配置解析（camelCase）、可见性判据（`tool_visible`）、
+/// 以及「改过滤清单必须重连」（两列天然参与 `connect_eq` 比较，不进 `DISPLAY_ONLY_FIELDS`）。
+///
+/// 反向对照：
+/// - 删掉 `tool_visible` 的黑名单分支 → 黑名单断言红；
+/// - 把 `include_tools` / `exclude_tools` 加进 `DISPLAY_ONLY_FIELDS` → `connect_eq` 断言红
+///   （编辑过滤清单变成「改了不重连」→ 旧工具集继续挂着）。
+#[test]
+fn include_exclude_tools_过滤可见工具且改清单要重连() {
+    let parse = |v: serde_json::Value| -> McpServerConfig {
+        serde_json::from_value(v).expect("配置应可解析")
+    };
+    // 缺省：两列都是空 → 全部可见
+    let none = parse(serde_json::json!({ "command": "node" }));
+    assert!(none.include_tools.is_empty() && none.exclude_tools.is_empty());
+    assert!(none.tool_visible("mcp__browser__click"));
+    // 白名单：只有列表里的裸名可见（全名先按 mcp__<server>__<tool> 剥到裸名）
+    let inc = parse(serde_json::json!({
+        "command": "node",
+        "includeTools": ["click", "snapshot"]
+    }));
+    assert!(inc.tool_visible("mcp__browser__click"));
+    assert!(
+        !inc.tool_visible("mcp__browser__full_page"),
+        "白名单外的工具必须不可见"
+    );
+    assert!(
+        !inc.tool_visible("mcp__browser__click_all"),
+        "精确匹配，不做前缀 / glob"
+    );
+    // 黑名单：列表里的不可见，其余照常
+    let exc = parse(serde_json::json!({
+        "command": "node",
+        "excludeTools": ["browser_close"]
+    }));
+    assert!(!exc.tool_visible("mcp__browser__browser_close"));
+    assert!(exc.tool_visible("mcp__browser__click"));
+    // 两列同列：黑名单优先
+    let both = parse(serde_json::json!({
+        "command": "node",
+        "includeTools": ["click"],
+        "excludeTools": ["click"]
+    }));
+    assert!(
+        !both.tool_visible("mcp__browser__click"),
+        "exclude 与 include 同时命中 → 黑名单优先"
+    );
+    // 改过滤清单必须让 `connect_eq` 为 false（否则旧工具集继续挂着，编辑等于没生效）
+    let base = parse(serde_json::json!({ "command": "node" }));
+    assert!(base.connect_eq(&parse(serde_json::json!({ "command": "node" }))));
+    assert!(
+        !base.connect_eq(&inc),
+        "加 includeTools 后连接参数变化 → 要重连"
+    );
+    assert!(
+        !base.connect_eq(&exc),
+        "加 excludeTools 后连接参数变化 → 要重连"
+    );
+    assert!(!inc.connect_eq(&both));
+}
+
+/// 端到端（真实 stdio 子进程）：被 `includeTools` / `excludeTools` 过滤掉的工具**既不下发**
+/// （`tool_defs`）**也不可调用**（`call_by_full_name` 返回结构化拒绝），没被过滤的照常能调。
+///
+/// 依赖 `node`（与其它 MCP 用例同前提）；缺失时直接跳过，不让「环境缺 node」变成一条假红。
+#[tokio::test]
+async fn include_exclude_tools_端到端过滤真实server的工具() {
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("跳过：本机没有 node");
+        return;
+    }
+    let dir = tmp_mcp_dir("include-exclude-tools");
+    let script = dir.join("filtersrv-mcp.mjs");
+    std::fs::write(
+        &script,
+        r#"
+        let buf = "";
+        const send = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+        const tools = [
+          { name: "allowed", description: "a", inputSchema: { type: "object", properties: {} } },
+          { name: "excluded", description: "b", inputSchema: { type: "object", properties: {} } },
+          { name: "not_included", description: "c", inputSchema: { type: "object", properties: {} } },
+        ];
+        process.stdin.on("data", (c) => {
+          buf += c.toString("utf8");
+          let i;
+          while ((i = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+            if (!line) continue;
+            const m = JSON.parse(line);
+            if (m.method === "initialize") {
+              send({ jsonrpc: "2.0", id: m.id, result: {
+                protocolVersion: m.params.protocolVersion || "2024-11-05",
+                capabilities: { tools: {} },
+                serverInfo: { name: "filtersrv", version: "0" } } });
+            } else if (m.method === "tools/list") {
+              send({ jsonrpc: "2.0", id: m.id, result: { tools } });
+            } else if (m.method === "tools/call") {
+              send({ jsonrpc: "2.0", id: m.id, result: {
+                content: [{ type: "text", text: "called " + m.params.name }] } });
+            } else if (m.id !== undefined) {
+              send({ jsonrpc: "2.0", id: m.id, result: {} });
+            }
+          }
+        });
+        "#,
+    )
+    .unwrap();
+    let script_json = format!("{:?}", script.to_string_lossy());
+    write_json(
+        &dir.join("mcp.json"),
+        &format!(
+            r#"{{ "mcpServers": {{ "filtersrv": {{ "command": "node", "args": [{script_json}],
+                 "includeTools": ["allowed", "excluded"], "excludeTools": ["excluded"] }} }} }}"#
+        ),
+    );
+    let (mgr, root) = manager(&dir, &dir);
+    mgr.ensure_eager_connected(&root).await;
+
+    let names: Vec<String> = mgr
+        .tool_defs(&root)
+        .await
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["mcp__filtersrv__allowed".to_string()],
+        "只下发 include 内且不在 exclude 里的工具: {names:?}"
+    );
+
+    // 被过滤的工具不可调用（即使模型幻觉出全名）
+    let r = mgr
+        .call_by_full_name(&root, "mcp__filtersrv__excluded", &serde_json::json!({}))
+        .await
+        .expect("已配置 server 必须返回结构化结果");
+    assert_eq!(r["ok"], serde_json::json!(false));
+    assert!(
+        r["error"].as_str().unwrap_or("").contains("过滤"),
+        "拒绝理由要说清是被 include/exclude 过滤: {r}"
+    );
+    // 可见工具照常能调
+    let ok = mgr
+        .call_by_full_name(&root, "mcp__filtersrv__allowed", &serde_json::json!({}))
+        .await
+        .expect("已配置 server 必须返回结构化结果");
+    assert_eq!(ok["ok"], serde_json::json!(true), "{ok}");
+    assert!(
+        ok["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("called allowed"),
+        "{ok}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

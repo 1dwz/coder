@@ -119,6 +119,18 @@ pub struct McpServerConfig {
     /// 模型只看到名字（+ 传输）时无从判断「这个任务要不要它」，这句话就是唯一依据。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub when_use: Option<String>,
+    /// 工具**白名单**（server 的裸工具名，精确匹配；非空时只有列表里的工具才对模型可见）。
+    ///
+    /// 借鉴 QwenLM/qwen-code 的 per-server `includeTools`（见 `docs/research/qwen-code.md` §4 ⑫）：
+    /// 面对 100+ 工具的 server（浏览器自动化、反编译），把绝大多数工具从 schema 里摘掉能省下
+    /// 大量 token。缺省/空 = 不限（全部可见）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_tools: Vec<String>,
+    /// 工具**黑名单**（server 的裸工具名，精确匹配）：列表里的工具不下发、也不可调用。
+    ///
+    /// 与 `includeTools` 同时出现时黑名单优先（两者都不满足即不可见）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tools: Vec<String>,
     /// 本仓**不认识**的其他键，原样保留并在写回时带回去（同 [`McpConfigFile::extra`]）。
     ///
     /// 现实例子：其他 MCP 客户端的扩展字段、拼错的键（`lifecircle`——留着比静默删掉好，
@@ -206,6 +218,26 @@ impl McpServerConfig {
             .as_deref()
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
             .unwrap_or_default()
+    }
+
+    /// 该 server 的某个工具（**全名** `mcp__<server>__<tool>`）是否对模型可见。
+    ///
+    /// 判据（唯一实现，`tool_defs` 与 `call_by_full_name` 共用）：取裸名（`split_full_name` 的
+    /// tool 段）→ 在黑名单 `excludeTools` 里 → 不可见；白名单 `includeTools` 非空且裸名不在
+    /// 白名单里 → 不可见；其余可见。**精确匹配**（与 qwen 同口径，不做 glob）。
+    ///
+    /// 为什么在**配置**上判、且不把两列加进 `DISPLAY_ONLY_FIELDS`：改了过滤清单必须让连接
+    /// 重连（否则旧工具集继续挂着，编辑等于没生效）——`connect_eq` 的「序列化比较 + 排除
+    /// 清单」默认就让新字段参与比较，别把它们加进那个清单。
+    pub fn tool_visible(&self, full_name: &str) -> bool {
+        let bare = match super::split_full_name(full_name) {
+            Some((_, tool)) => tool,
+            None => full_name.to_string(),
+        };
+        if self.exclude_tools.iter().any(|t| t == &bare) {
+            return false;
+        }
+        self.include_tools.is_empty() || self.include_tools.iter().any(|t| t == &bare)
     }
 
     /// 本 server 超时是否被**显式关掉**（`requestTimeoutMs: 0`）。
