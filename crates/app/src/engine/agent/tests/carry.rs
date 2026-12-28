@@ -471,6 +471,9 @@ async fn 命中globs时补一条use_skill调用对() {
     let run = state.db.create_run(&sid, "读 ahk", None).unwrap();
     let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
     let scope = crate::prompt::skills::resolve_scope(&state.db, &cwd, None);
+    // 空 hook 快照（不读开发机真实配置）：注入链路要的是一份 `HookSet`，
+    // 本用例验的不是 hook 行为。
+    let hooks = crate::integrations::hooks::HookSet::load_from(&cwd, Vec::new());
 
     let mut messages = vec![
         crate::model::llm::ChatMessage {
@@ -502,6 +505,7 @@ async fn 命中globs时补一条use_skill调用对() {
             false,
             &scope,
             &["scripts/foo.ps1".to_string()],
+            &hooks,
             &mut messages,
             &mut msg_ids,
         )
@@ -520,6 +524,7 @@ async fn 命中globs时补一条use_skill调用对() {
             false,
             &scope,
             &["scripts/foo.ahk".to_string()],
+            &hooks,
             &mut messages,
             &mut msg_ids,
         )
@@ -580,6 +585,7 @@ async fn 命中globs时补一条use_skill调用对() {
             false,
             &scope,
             &["scripts/bar.ahk".to_string()],
+            &hooks,
             &mut messages,
             &mut msg_ids,
         )
@@ -599,6 +605,7 @@ async fn 命中globs时补一条use_skill调用对() {
             false,
             &scope,
             &["scripts/bar.ahk".to_string()],
+            &hooks,
             &mut messages,
             &mut msg_ids,
         )

@@ -59,9 +59,10 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, args?, timeout, async, o
 | `permissionDecision: "ask"` / `"defer"` | **按拒绝处理**并点名（本仓没有权限询问通道；静默放行会让守卫以为拦住了） |
 | 退出码 2 且没有 JSON 结论 | 理由是 **stderr**（claude 契约） |
 | 失败（起不来 / 超时 / 其它退出码）且 `onFailure` 未设置 | 不阻塞，记一条错误 + `warn` |
-| `additionalContext` | 全部保留（按执行顺序拼接，总长 10 000 字符封顶） |
+| `additionalContext` | 全部保留（按执行顺序拼接，总长 10 000 字节封顶——按 UTF-8 字节截断，不切半个字符） |
 | `updatedInput` | 取**最后一条**（后跑的覆盖先跑的） |
 | `continue: false` | 非 `Stop` 事件按拒绝处理；`Stop` 上等同放行（结束本轮） |
+| stdout 超 64 KiB 被截断 / 读取失败 | 结论不可判定 → **按拒绝处理**并点名原因（「该拦的没拦」是静默的；「多拦一次」会立刻撞上点名原因） |
 
 ## 4. 工具名与参数：双向翻译
 
@@ -94,7 +95,7 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, args?, timeout, async, o
 
 - 单条 handler 有超时（600s 封顶），单事件有**总预算** 60s（用尽后其余 handler 不执行并留痕）；
 - 每事件 handler 上限 32；单条命令字符上限 4096（**超限拒绝而不是截断**——截断会执行成另一条命令）；
-- 输出采集 64 KiB 封顶；
+- 输出采集 64 KiB 封顶（截断或读失败即按拒绝处理，见 §3 折叠判据）；
 - `Stop` 连续续跑上限 8 次（与 claude 一致）：没有它，一条条件永不满足的 Stop hook
   能让一次任务永不结束，而本仓不设轮次上限；
 - 配置每个 run 读一次（`HookSet::load`），没有常驻注册表。
@@ -168,7 +169,7 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, args?, timeout, async, o
 | codex 的能力 | 本仓 |
 | --- | --- |
 | `commandWindows`（Windows 上换一条命令） | 不实现，进 `unsupported` 点名（静静忽略 = 执行了另一条命令） |
-| `additionalContextLimit` / `statusMessage` | 不实现，进 `unsupported`；`additionalContext` 总量另有 10 000 字符封顶 |
+| `additionalContextLimit` / `statusMessage` | 不实现，进 `unsupported`；`additionalContext` 总量另有 10 000 字节封顶 |
 | 插件 hook 的 `if` / `asyncRewake` / `rewakeMessage` / `rewakeSummary` / `holdsTools`
   （2026-12-07 从官方 `security-guidance` 插件实测到） | 不实现，逐个进 `unsupported` 点名。`if` 最要紧：忽略它会让 hook 在**不该跑的时候也跑** |
 | `.codex/config.toml` 里的内联 `[hooks]` 表 | **不读**（TOML 解析与内联合并是另一件事） |

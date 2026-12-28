@@ -1,6 +1,6 @@
 ---
 name: hooks 生命周期钩子
-description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生效、`PreToolUse` 没拦住命令、`GET /api/hooks` 全是 unsupported）时读：四个事件接入点、工具名与参数的双向翻译、五种失效原因
+description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生效、`PreToolUse` 没拦住命令、`GET /api/hooks` 全是 unsupported）时读：五个事件（四个接入点）、工具名与参数的双向翻译、五种失效原因
 ---
 # hooks 生命周期钩子
 
@@ -15,7 +15,7 @@ description: 改 / 排查 hook 子系统（claude / codex 的 hooks 配了不生
 | 多个 handler → 一个结论（拒绝优先、`ask` 降级、`updatedInput` 末条胜出） | `hooks::fold` |
 | 工具名与参数的**双向**翻译 | `hooks::matcher` |
 | 子进程构造（超时 / 整树 kill / 输出上限 / 注入 `CLAUDE_PROJECT_DIR`） | `hooks::exec::run`，进程构造复用 `tools::exec::build_process` |
-| 配置解析与六个落点 | `hooks::config::candidates` / `load_file` |
+| 配置解析与九个落点 | `hooks::config::candidates` / `load_file` |
 | 插件（plugin）的发现 / 启用判定 / 路径变量 | `hooks::plugins`（启用判据与「插件无权 `disableAllHooks`」只在这里） |
 | 占位符展开与 shell 路径写法 | `hooks::exec::expand_placeholders` / `shell_path` |
 

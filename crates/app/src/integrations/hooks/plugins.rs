@@ -69,7 +69,7 @@ pub fn plugins_root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CLAUDE_CODE_PLUGIN_CACHE_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    user_home().map(|h| h.join(".claude").join("plugins"))
+    config::user_home().map(|h| h.join(".claude").join("plugins"))
 }
 
 /// `${CLAUDE_PLUGIN_DATA}`：`<plugins root>/data/<id 规范化>/`。
@@ -94,11 +94,56 @@ pub fn normalize_id(id: &str) -> String {
         .collect()
 }
 
-fn user_home() -> Option<PathBuf> {
-    let v = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()?;
-    (!v.trim().is_empty()).then(|| PathBuf::from(v))
+/// 一次发现得到的插件身份 + 收尾：`discover` 两条发现路径（`installed_plugins.json` 与
+/// `@skills-dir`）除「缺省启用」的语义外完全一致，这一段只写一份。
+///
+/// `default_enabled` / `default_reason` 只在「三层 settings 都没提及」时生效：
+/// 已安装插件缺省启用（安装动作本身表达了意图），`@skills-dir` 插件看 manifest 的
+/// `defaultEnabled`。
+fn plugin_from(
+    id: String,
+    root: PathBuf,
+    enabled_map: &BTreeMap<String, (bool, &'static str)>,
+    settings_broken: bool,
+    default_enabled: bool,
+    default_reason: impl FnOnce() -> String,
+    notes: &mut Vec<String>,
+) -> Plugin {
+    let manifest = read_manifest(&root, notes);
+    let name = manifest
+        .as_ref()
+        .and_then(|m| m.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| id.split('@').next().unwrap_or(&id).to_string());
+    let (enabled, reason) = match enabled_map.get(&id) {
+        Some((v, layer)) => (
+            *v,
+            if *v {
+                format!("settings 的 enabledPlugins 在 {layer} 层启用")
+            } else {
+                format!("settings 的 enabledPlugins 在 {layer} 层停用")
+            },
+        ),
+        None if settings_broken => (
+            false,
+            "settings 读取/解析失败，按禁用处理（修复后重载生效）".to_string(),
+        ),
+        None => (default_enabled, default_reason()),
+    };
+    let sources = if enabled {
+        hooks_of(&root, &id, manifest.as_ref(), notes)
+    } else {
+        Vec::new()
+    };
+    Plugin {
+        id,
+        name,
+        root,
+        enabled,
+        reason,
+        sources,
+    }
 }
 
 /// 发现并解析全部插件（已安装的 + `@skills-dir` 的），按 id 排序。
@@ -115,94 +160,38 @@ pub fn discover(cwd: &str) -> Vec<Plugin> {
     let mut found: Vec<Plugin> = Vec::new();
     let mut seen_roots: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
 
-    for (id, root) in installed() {
+    for (id, root) in installed(&mut notes) {
         if !seen_roots.insert(root.clone()) {
             continue;
         }
-        let manifest = read_manifest(&root);
-        let name = manifest
-            .as_ref()
-            .and_then(|m| m.get("name"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| id.split('@').next().unwrap_or(&id).to_string());
-        let (enabled, reason) = match enabled_map.get(&id) {
-            Some((v, layer)) => (
-                *v,
-                if *v {
-                    format!("settings 的 enabledPlugins 在 {layer} 层启用")
-                } else {
-                    format!("settings 的 enabledPlugins 在 {layer} 层停用")
-                },
-            ),
-            None if settings_broken => (
-                false,
-                "settings 读取/解析失败，按禁用处理（修复后重载生效）".to_string(),
-            ),
-            None => (
-                true,
-                "已安装且 settings 未提及 → 缺省启用（安装动作本身表达了意图）".to_string(),
-            ),
-        };
-        let sources = if enabled {
-            hooks_of(&root, &id, manifest.as_ref(), &mut notes)
-        } else {
-            Vec::new()
-        };
-        found.push(Plugin {
+        found.push(plugin_from(
             id,
-            name,
             root,
-            enabled,
-            reason,
-            sources,
-        });
+            &enabled_map,
+            settings_broken,
+            true,
+            || "已安装且 settings 未提及 → 缺省启用（安装动作本身表达了意图）".to_string(),
+            &mut notes,
+        ));
     }
 
-    for (id, root, default_enabled) in skills_dir(cwd) {
+    for (id, root, default_enabled) in skills_dir(cwd, &mut notes) {
         if !seen_roots.insert(root.clone()) {
             continue;
         }
-        let manifest = read_manifest(&root);
-        let name = manifest
-            .as_ref()
-            .and_then(|m| m.get("name"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| id.split('@').next().unwrap_or(&id).to_string());
-        let (enabled, reason) = match enabled_map.get(&id) {
-            Some((v, layer)) => (
-                *v,
-                if *v {
-                    format!("settings 的 enabledPlugins 在 {layer} 层启用")
-                } else {
-                    format!("settings 的 enabledPlugins 在 {layer} 层停用")
-                },
-            ),
-            None if settings_broken => (
-                false,
-                "settings 读取/解析失败，按禁用处理（修复后重载生效）".to_string(),
-            ),
-            None => (
-                default_enabled,
+        found.push(plugin_from(
+            id,
+            root,
+            &enabled_map,
+            settings_broken,
+            default_enabled,
+            || {
                 format!(
                     "skills 目录插件，manifest 的 defaultEnabled = {default_enabled}（未提及时缺省 true）"
-                ),
-            ),
-        };
-        let sources = if enabled {
-            hooks_of(&root, &id, manifest.as_ref(), &mut notes)
-        } else {
-            Vec::new()
-        };
-        found.push(Plugin {
-            id,
-            name,
-            root,
-            enabled,
-            reason,
-            sources,
-        });
+                )
+            },
+            &mut notes,
+        ));
     }
 
     found.sort_by(|a, b| a.id.cmp(&b.id));
@@ -219,13 +208,19 @@ pub fn discover(cwd: &str) -> Vec<Plugin> {
 ///
 /// 形状（实测 v2）：`{"version":2,"plugins":{"<id>":[{"scope","installPath","version"}]}}`。
 /// 也容忍 `plugins.<id>` 直接是对象（旧格式 / 单 scope 的简写）。
-fn installed() -> Vec<(String, PathBuf)> {
+fn installed(notes: &mut Vec<String>) -> Vec<(String, PathBuf)> {
     let Some(root) = plugins_root() else {
         return Vec::new();
     };
     let path = root.join("installed_plugins.json");
-    let Some(json) = read_json(&path) else {
-        return Vec::new();
+    // 读不出 / 解析坏必须留痕：静默当成「没装过插件」会让人以为发现路径整体失效。
+    let json = match read_json_diag(&path) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Vec::new(),
+        Err(msg) => {
+            notes.push(format!("{msg}；已安装插件列表读不出"));
+            return Vec::new();
+        }
     };
     let Some(map) = json.get("plugins").and_then(|v| v.as_object()) else {
         return Vec::new();
@@ -260,7 +255,7 @@ fn installed() -> Vec<(String, PathBuf)> {
 /// 明确关掉的插件是安全侧不可接受的。
 fn enabled_map(cwd: &str) -> (BTreeMap<String, (bool, &'static str)>, Vec<String>, bool) {
     let mut layers: Vec<(PathBuf, &'static str)> = Vec::new();
-    if let Some(home) = user_home() {
+    if let Some(home) = config::user_home() {
         layers.push((home.join(".claude").join("settings.json"), "user"));
     }
     let root = Path::new(cwd);
@@ -322,9 +317,9 @@ fn enabled_map_from(
 
 /// `@skills-dir` 插件：`<用户目录>/.claude/skills/*/` 与 `<cwd>/.claude/skills/*/`
 /// 下带 `.claude-plugin/plugin.json` 的目录。
-fn skills_dir(cwd: &str) -> Vec<(String, PathBuf, bool)> {
+fn skills_dir(cwd: &str, notes: &mut Vec<String>) -> Vec<(String, PathBuf, bool)> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(home) = user_home() {
+    if let Some(home) = config::user_home() {
         roots.push(home.join(".claude").join("skills"));
     }
     roots.push(Path::new(cwd).join(".claude").join("skills"));
@@ -342,7 +337,15 @@ fn skills_dir(cwd: &str) -> Vec<(String, PathBuf, bool)> {
             if !manifest_path.is_file() {
                 continue;
             }
-            let manifest = read_json(&manifest_path);
+            let manifest = match read_json_diag(&manifest_path) {
+                Ok(v) => v,
+                Err(msg) => {
+                    notes.push(format!(
+                        "{msg}；该 skills 插件的 manifest 读不出，按无 manifest 处理"
+                    ));
+                    None
+                }
+            };
             let dir_name = root
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -450,13 +453,14 @@ fn resolve_component(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(root.join(after))
 }
 
-fn read_manifest(root: &Path) -> Option<serde_json::Value> {
-    read_json(&root.join(".claude-plugin").join("plugin.json"))
-}
-
-/// 读一份 JSON（编码统一经 `encoding::decode_file_bytes`：UTF-8 BOM / UTF-16 都是合法配置）。
-fn read_json(path: &Path) -> Option<serde_json::Value> {
-    read_json_diag(path).ok().flatten()
+fn read_manifest(root: &Path, notes: &mut Vec<String>) -> Option<serde_json::Value> {
+    match read_json_diag(&root.join(".claude-plugin").join("plugin.json")) {
+        Ok(v) => v,
+        Err(msg) => {
+            notes.push(format!("{msg}；该插件 manifest 读不出，按无 manifest 处理"));
+            None
+        }
+    }
 }
 
 /// 区分「文件不存在」(Ok(None)) 与「读/解析失败」(Err)：后者必须可见，不能当成没配。
@@ -522,8 +526,8 @@ mod tests {
         )
         .unwrap();
 
-        let manifest = read_manifest(&root);
         let mut notes = Vec::new();
+        let manifest = read_manifest(&root, &mut notes);
         let sources = hooks_of(&root, "demo@inline", manifest.as_ref(), &mut notes);
         let _ = std::fs::remove_dir_all(&root);
 
@@ -587,6 +591,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].disable_all, None, "插件不能关掉全局 hook");
+    }
+
+    /// manifest 坏掉时不能被当成「没配 manifest」：读取/解析失败要留一条可读的 note
+    /// （`read_json_diag` 区分 Ok(None) 与 Err，`read_json` 曾把它整个丢掉）。
+    ///
+    /// 反向对照：把 `read_manifest` 改回 `read_json_diag(..).ok().flatten()`（丢弃 Err）→
+    /// notes 为空，第二条断言红。
+    #[test]
+    fn 坏manifest会留下可读诊断而不是静默当没配() {
+        let root = tmp("bad-manifest");
+        std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            root.join(".claude-plugin").join("plugin.json"),
+            "{ 坏掉的 manifest",
+        )
+        .unwrap();
+        let mut notes = Vec::new();
+        let manifest = read_manifest(&root, &mut notes);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(manifest.is_none(), "坏 manifest 应当读不到");
+        assert!(
+            notes.iter().any(|n| n.contains("解析失败")),
+            "必须留下可读原因: {notes:?}"
+        );
     }
 
     /// `enabledPlugins` 是**逐键合并**，不是「最后一份文件说了算」：

@@ -1,4 +1,4 @@
-//! hook 配置的**发现与解析**：一份 JSON 形状，六个落点。
+//! hook 配置的**发现与解析**：一份 JSON 形状，九个落点（[`candidates`] 的固定顺序）。
 //!
 //! # 为什么是「一份形状」
 //!
@@ -16,14 +16,16 @@
 //! # 落点（全部生效，不互相覆盖）
 //!
 //! ```text
-//! <用户主目录>/.claude/settings.json        claude 用户层
-//! <用户主目录>/.codex/hooks.json            codex 用户层
-//! <数据目录>/hooks.json                     coder 用户层
+//! <用户主目录>/.claude/settings.json            claude 用户层
+//! <用户主目录>/.codex/hooks.json                codex 用户层
+//! $CODEX_HOME/hooks.json                        codex 用户层（设置了 CODEX_HOME 才读）
+//! %ProgramData%/OpenAI/Codex/hooks.json         codex 系统层（Windows 管理员下发）
+//! <数据目录>/hooks.json                         coder 用户层
 //!   ↑ 以上是「这台机器」
-//! <工作区>/.claude/settings.json            claude 项目层
-//! <工作区>/.claude/settings.local.json      claude 项目本地层（不进版本库）
-//! <工作区>/.codex/hooks.json                codex 项目层
-//! <工作区>/.coder/hooks.json                coder 项目层
+//! <工作区>/.claude/settings.json                claude 项目层
+//! <工作区>/.claude/settings.local.json          claude 项目本地层（不进版本库）
+//! <工作区>/.codex/hooks.json                    codex 项目层
+//! <工作区>/.coder/hooks.json                    coder 项目层
 //! ```
 //!
 //! **合并语义与 claude 一致：各层钩子都跑，同一条命令在多份文件里重复出现只跑一次**
@@ -145,6 +147,20 @@ pub struct Source {
 }
 
 impl Source {
+    /// 一份空来源：`path` / `layer` 先定下来，解析过程往里填 [`Source::groups`] 与
+    /// 诊断（`errors` / `unsupported`）。两个入口（[`load_file`] / [`load_events`]）共用它，
+    /// 免得字段初始化各写一份、日后加字段只改一处。
+    fn new(path: PathBuf, layer: &str) -> Self {
+        Self {
+            path,
+            layer: layer.to_string(),
+            groups: BTreeMap::new(),
+            disable_all: None,
+            errors: Vec::new(),
+            unsupported: Vec::new(),
+        }
+    }
+
     pub fn handler_count(&self) -> usize {
         self.groups
             .values()
@@ -225,7 +241,9 @@ pub fn candidates(cwd: &str) -> Vec<(PathBuf, &'static str)> {
 }
 
 /// 用户主目录（与 `paths` 同口径：`USERPROFILE` 优先，其次 `HOME`）。
-fn user_home() -> Option<PathBuf> {
+///
+/// 插件的落点（[`crate::integrations::hooks::plugins`]）也读它——一份判据只许一处实现。
+pub(super) fn user_home() -> Option<PathBuf> {
     let v = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .ok()?;
@@ -237,14 +255,7 @@ pub fn load_file(path: &Path, layer: &str) -> Option<Source> {
     if !path.is_file() {
         return None;
     }
-    let mut src = Source {
-        path: path.to_path_buf(),
-        layer: layer.to_string(),
-        groups: BTreeMap::new(),
-        disable_all: None,
-        errors: Vec::new(),
-        unsupported: Vec::new(),
-    };
+    let mut src = Source::new(path.to_path_buf(), layer);
     // 编码统一经 `encoding::decode_file_bytes`（UTF-8 BOM / UTF-16 都正确解码）：
     // 用户可能是用 PowerShell 5.1 的 `Out-File` 存成 UTF-16 的，那是**合法**的 JSON。
     let bytes = match std::fs::read(path) {
@@ -290,14 +301,7 @@ pub fn load_events(
     layer: &str,
     plugin: Option<&PluginRef>,
 ) -> Source {
-    let mut src = Source {
-        path: label,
-        layer: layer.to_string(),
-        groups: BTreeMap::new(),
-        disable_all: None,
-        errors: Vec::new(),
-        unsupported: Vec::new(),
-    };
+    let mut src = Source::new(label, layer);
     parse_event_table(&mut src, events, plugin);
     src
 }
@@ -320,6 +324,11 @@ fn parse_event_table(
             continue;
         };
         let mut parsed: Vec<Group> = Vec::new();
+        // 上限是**事件级**的：跨 matcher 组累计保留的 handler 数。
+        // 旧实现每次内层迭代都重算已解析组的总数（O(n²)），且超限后每个后续组又各写一条
+        // 同样的 error。现在用计数器：到上限就停，整事件只记一条。
+        let mut kept: usize = 0;
+        let mut capped = false;
         for (i, g) in groups.iter().enumerate() {
             let matcher = g
                 .get("matcher")
@@ -333,6 +342,15 @@ fn parse_event_table(
             };
             let mut handlers: Vec<Handler> = Vec::new();
             for (j, h) in list.iter().enumerate() {
+                if kept >= MAX_HANDLERS_PER_EVENT {
+                    if !capped {
+                        capped = true;
+                        src.errors.push(format!(
+                            "事件 {event} 的 handler 超过上限 {MAX_HANDLERS_PER_EVENT}，其余已丢弃"
+                        ));
+                    }
+                    break;
+                }
                 match parse_handler(event, h, plugin) {
                     Ok(handler) => {
                         // 认识但**未实现**的字段：它们都会改变行为（`commandWindows` 是「Windows 上
@@ -346,15 +364,8 @@ fn parse_event_table(
                                 ));
                             }
                         }
-                        if parsed.iter().map(|p| p.handlers.len()).sum::<usize>() + handlers.len()
-                            >= MAX_HANDLERS_PER_EVENT
-                        {
-                            src.errors.push(format!(
-                                "事件 {event} 的 handler 超过上限 {MAX_HANDLERS_PER_EVENT}，其余已丢弃"
-                            ));
-                            break;
-                        }
                         handlers.push(handler);
+                        kept += 1;
                     }
                     Err(Unsupported::Kind(kind)) => src.unsupported.push(format!(
                         "{event}[{i}].hooks[{j}] 类型 {kind} 尚不支持，已跳过"
@@ -643,5 +654,45 @@ mod tests {
             parse_handler("PreToolUse", &too_many, None),
             Err(Unsupported::Bad(_))
         ));
+    }
+
+    /// 事件的 handler 上限是**事件级**的（跨 matcher 组累计），超出的整块丢弃并**只**记一条 error。
+    ///
+    /// 守的失败模式：旧实现每次迭代重算已解析组的总数（O(n²)），且超限后每个后续组各写一条
+    /// 同样的 error——配置一坏就刷出一串重复诊断。反向对照：删掉 `kept >= MAX_HANDLERS_PER_EVENT`
+    /// 那道闸 → handler 数超过上限、errors 为空，前两条断言红。
+    #[test]
+    fn 事件级handler上限只保留前N条且只报一条错() {
+        let list = |prefix: &str, n: usize| -> Vec<serde_json::Value> {
+            (0..n)
+                .map(|k| serde_json::json!({"type":"command","command":format!("{prefix}-{k}")}))
+                .collect()
+        };
+        let value = serde_json::json!({
+            "PreToolUse": [
+                {"matcher":"A","hooks": list("a", 20)},
+                {"matcher":"B","hooks": list("b", 20)},
+            ]
+        });
+        let mut src = Source::new(PathBuf::from("test.json"), "test");
+        parse_event_table(&mut src, value.as_object().unwrap(), None);
+
+        assert_eq!(
+            src.handler_count(),
+            MAX_HANDLERS_PER_EVENT,
+            "跨组累计只保留上限条数: {}",
+            src.handler_count()
+        );
+        let cap_errors: Vec<&String> = src
+            .errors
+            .iter()
+            .filter(|e| e.contains("超过上限"))
+            .collect();
+        assert_eq!(
+            cap_errors.len(),
+            1,
+            "超限只记一条 error，不要每个后续组各写一条: {:?}",
+            src.errors
+        );
     }
 }

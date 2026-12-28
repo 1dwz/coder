@@ -41,6 +41,11 @@ pub struct RunOutput {
     /// 而调用方把「没有结论」当放行——一个守卫因此可以被打日志这个动作本身解除。
     /// 截断就意味着**结论不可判定**，而『不可判定』在安全侧的唯一正确处置是拒绝。
     pub stdout_truncated: bool,
+    /// stdout 读取失败（IO 错误）。
+    ///
+    /// 与 `stdout_truncated` **同一处置**：读错时缓冲区里只有半截输出，`parse_stdout`
+    /// 拿不到结论就当放行——与「截断」是同一个可被绕开的失败面。所以不能 `let _ = read_to_end`。
+    pub stdout_error: Option<String>,
     pub duration_ms: u64,
 }
 
@@ -48,6 +53,21 @@ impl RunOutput {
     /// 是否算「hook 自己给出了阻塞结论」：cli 语义里只有退出码 2 是阻塞。
     pub fn blocked_by_exit(&self) -> bool {
         self.exit == Some(2)
+    }
+
+    /// 子进程没能正常跑起来（启动失败 / 管道没接上）：只有 `start_error`，退出码恒 `None`
+    /// （与「真的以 0 退出」必须可区分）。
+    fn start_failed(msg: String, started: std::time::Instant) -> Self {
+        Self {
+            exit: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            start_error: Some(msg),
+            stdout_truncated: false,
+            stdout_error: None,
+            duration_ms: started.elapsed().as_millis() as u64,
+        }
     }
 }
 
@@ -139,34 +159,21 @@ pub async fn run(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return RunOutput {
-                exit: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: false,
-                start_error: Some(if direct {
+            return RunOutput::start_failed(
+                if direct {
                     format!("启动失败（直接执行 {}）: {e}", handler.command)
                 } else {
                     format!("启动失败（shell={}）: {e}", sh.program.display())
-                }),
-                stdout_truncated: false,
-                duration_ms: started.elapsed().as_millis() as u64,
-            };
+                },
+                started,
+            );
         }
     };
     let pid = child.id();
     let mut stdin = child.stdin.take();
     let (Some(mut so), Some(mut se)) = (child.stdout.take(), child.stderr.take()) else {
         // 管道没接上属于构造不变量被破坏：kill_on_drop 会收拾子进程，这里如实报。
-        return RunOutput {
-            exit: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: false,
-            start_error: Some("子进程管道未建立（内部不变量被破坏）".into()),
-            stdout_truncated: false,
-            duration_ms: started.elapsed().as_millis() as u64,
-        };
+        return RunOutput::start_failed("子进程管道未建立（内部不变量被破坏）".into(), started);
     };
     // stdin 与读取并发：hook 可能边读边写 stdout，先写完再读会在管道满时互锁。
     let body = payload.as_bytes().to_vec();
@@ -184,10 +191,14 @@ pub async fn run(
     let read_out = tokio::spawn(async move {
         let mut buf = Vec::new();
         let mut limited = (&mut so).take(MAX_OUTPUT_BYTES as u64 + 1);
-        let _ = limited.read_to_end(&mut buf).await;
+        let err = limited
+            .read_to_end(&mut buf)
+            .await
+            .err()
+            .map(|e| e.to_string());
         let truncated = buf.len() > MAX_OUTPUT_BYTES;
         buf.truncate(MAX_OUTPUT_BYTES);
-        (buf, truncated)
+        (buf, truncated, err)
     });
     let read_err = tokio::spawn(async move {
         let mut buf = Vec::new();
@@ -215,9 +226,13 @@ pub async fn run(
             None
         }
     };
-    let so_bytes = drain_pair(read_out).await;
-    let se_bytes = drain(read_err).await;
-    let (stdout_bytes, stdout_truncated) = so_bytes;
+    // 读线程 2 秒兜底：孙进程仍占着管道时不能把工具轮挂住。
+    // 超时（读线程没在 2 秒内收完）时 stdout 按**未截断**算（`false`）：那时输出本来就
+    // 不完整，再把它算成「截断→拒绝」会让一个挂住的 hook 永远拦下所有调用，而原因指向
+    // 错误。stderr 的兜底是空串。
+    let (stdout_bytes, stdout_truncated, stdout_error) =
+        drain(read_out, (Vec::new(), false, None)).await;
+    let se_bytes = drain(read_err, Vec::new()).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), write).await;
 
     RunOutput {
@@ -231,6 +246,7 @@ pub async fn run(
         timed_out,
         start_error: None,
         stdout_truncated,
+        stdout_error,
         duration_ms: started.elapsed().as_millis() as u64,
     }
 }
@@ -348,21 +364,12 @@ fn expand_placeholders(input: &str, vars: &[(&str, &str)], sh: &ShellInfo) -> St
 }
 
 /// 排空一个读取任务（2 秒兜底：孙进程仍占着管道时不能把工具轮挂住）。
-async fn drain(task: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    match tokio::time::timeout(std::time::Duration::from_secs(2), task).await {
-        Ok(Ok(buf)) => buf,
-        _ => Vec::new(),
-    }
-}
-
-/// 同 [`drain`]，但带「是否被截断」那一位。
 ///
-/// 超时（读线程没在 2 秒内收完）当作**未截断**：那时输出本来就不完整，
-/// 再把它算成「截断→拒绝」会让一个挂住的 hook 永远拦下所有调用，而原因指向错误。
-async fn drain_pair(task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
+/// 超时 / 任务失败时回落到 `fallback`——两个调用点各自的兜底含义见 [`run`] 里的注释。
+async fn drain<T: Send + 'static>(task: tokio::task::JoinHandle<T>, fallback: T) -> T {
     match tokio::time::timeout(std::time::Duration::from_secs(2), task).await {
         Ok(Ok(v)) => v,
-        _ => (Vec::new(), false),
+        _ => fallback,
     }
 }
 

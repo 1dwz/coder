@@ -564,6 +564,7 @@ async fn run_exec_inner(
             cfg.vision,
             &skill_scope,
             &hits.touched,
+            &hooks,
             &mut messages,
             &mut msg_ids,
         )

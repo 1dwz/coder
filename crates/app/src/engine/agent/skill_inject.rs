@@ -120,6 +120,9 @@ pub(crate) async fn inject_triggered_skills(
     vision: bool,
     scope: &crate::prompt::skills::Scope,
     touched: &[String],
+    // 本 run 的 hook 快照（与模型自己发的那批调用同一份：`HookSet` 每 run 读一次盘，
+    // 不在这里重读——重读会让「同一批 hook」变成「另一批」）。
+    hooks: &crate::integrations::hooks::HookSet,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
@@ -195,7 +198,7 @@ pub(crate) async fn inject_triggered_skills(
             vision,
             // 宿主补的这一对调用与模型自己发的走**同一条**执行路径，因此也过同一批 hook：
             // 否则「文件一被读就触发的技能」能绕过 PreToolUse 守卫。
-            &crate::integrations::hooks::HookSet::load(cwd),
+            hooks,
             messages,
             msg_ids,
         )

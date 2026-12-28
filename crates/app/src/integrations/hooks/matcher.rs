@@ -44,16 +44,23 @@ pub const ALIASES: &[(&str, &[&str])] = &[
     ("request_teammate", &["Task", "Agent"]),
 ];
 
+/// 某个本仓工具的全部 claude / codex 别名（`ALIASES` 的唯一查询入口）。
+fn aliases_of(canonical: &str) -> &'static [&'static str] {
+    ALIASES
+        .iter()
+        .find(|(k, _)| *k == canonical)
+        .map(|(_, a)| *a)
+        .unwrap_or(&[])
+}
+
 /// 一个本仓工具在匹配时该被认作的名字集合：`[本仓名, 全部别名…]`。
 ///
 /// 顺序固定（本仓名在前）：hook 判定与去重都靠它稳定。
 pub fn names_for(canonical: &str) -> Vec<String> {
     let mut out = vec![canonical.to_string()];
-    if let Some((_, aliases)) = ALIASES.iter().find(|(k, _)| *k == canonical) {
-        for a in *aliases {
-            if !out.iter().any(|x| x == a) {
-                out.push((*a).to_string());
-            }
+    for a in aliases_of(canonical) {
+        if !out.iter().any(|x| x == a) {
+            out.push((*a).to_string());
         }
     }
     out
@@ -61,12 +68,10 @@ pub fn names_for(canonical: &str) -> Vec<String> {
 
 /// 传给 hook 的 `tool_name`：有别名时给 claude 名（用户脚本按它写 matcher），否则给本仓名。
 pub fn claude_name(canonical: &str) -> String {
-    ALIASES
-        .iter()
-        .find(|(k, _)| *k == canonical)
-        .and_then(|(_, a)| a.first().copied())
-        .unwrap_or(canonical)
-        .to_string()
+    aliases_of(canonical)
+        .first()
+        .map(|a| (*a).to_string())
+        .unwrap_or_else(|| canonical.to_string())
 }
 
 /// 把工作区相对路径转成绝对路径（claude 的 `tool_input.file_path` 恒为绝对路径）。

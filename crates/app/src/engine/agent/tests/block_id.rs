@@ -291,7 +291,9 @@ async fn 同批工具各自开始与完成_快工具的耗时不被最慢那条�
         },
     };
     let calls = vec![call("call_a", "a.txt"), call("call_b", "b.txt")];
-    let hooks = crate::integrations::hooks::HookSet::load(&cwd);
+    // 不读开发机上的真实 hook 配置（与 hooks 模块自己的用例同一隔离口径）：
+    // 本用例验的是工具轮的广播时序，不是 hook。
+    let hooks = crate::integrations::hooks::HookSet::load_from(&cwd, Vec::new());
     let mut messages: Vec<ChatMessage> = Vec::new();
     let mut msg_ids: Vec<Option<i64>> = Vec::new();
     assert!(

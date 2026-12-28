@@ -7,8 +7,9 @@
 //! [`crate::integrations::hooks::matcher`]，子进程执行见 [`crate::integrations::hooks::exec`]。
 //!
 //! 本文件只做三件事：**装配**（[`HookSet::load`]）、**判据汇总**（把多条 handler 的回答
-//! 折成一个结论）、**四个事件的入口**（[`HookSet::user_prompt_submit`] /
-//! [`HookSet::pre_tool_use`] / [`HookSet::post_tool_use`] / [`HookSet::stop`]）。
+//! 折成一个结论）、**五个事件的入口**（[`HookSet::user_prompt_submit`] /
+//! [`HookSet::pre_tool_use`] / [`HookSet::post_tool_use`]（`PostToolUse` 与
+//! `PostToolUseFailure` 共用）/ [`HookSet::stop`]）。
 //!
 //! # 兼容性口径（这是本子系统的全部价值所在）
 //!
@@ -16,7 +17,7 @@
 //! |---|---|
 //! | 配置文件与落点 | claude `.claude/settings.json`（含 `settings.local.json`）、codex `.codex/hooks.json`、coder `.coder/hooks.json` 与 `<数据目录>/hooks.json` |
 //! | 配置形状 | 三者同一个形状：`hooks.<事件>[] = { matcher, hooks: [{ type, command, args?, timeout, async, onFailure }] }（`args` 非空时直接执行、不经 shell） |
-//! | stdin | claude 的公共字段（`session_id` / `cwd` / `hook_event_name` / `tool_name` / `tool_input` / `tool_use_id` / `tool_response` / `prompt` / `stop_hook_active` / `last_assistant_message`），另加一个 `coder` 子对象带本仓真实名（见 [`payload`]） |
+//! | stdin | claude 的公共字段（`session_id` / `cwd` / `hook_event_name` / `tool_name` / `tool_input` / `tool_use_id` / `tool_response` / `prompt` / `stop_hook_active` / `last_assistant_message`），另加一个 `coder` 子对象带本仓真实名（由 [`HookSet::base_payload`] / [`HookSet::tool_payload`] 构造） |
 //! | stdout | `decision: "block"` + `reason`、`hookSpecificOutput.permissionDecision` + `permissionDecisionReason` + `additionalContext` + `updatedInput`、`systemMessage`、`continue: false` |
 //! | 退出码 | `0` 成功、`2` 阻塞、其它 = 非阻塞错误 |
 //! | 工具名 | `Bash`/`Write`/`Edit`/`Read`/`Grep`/`TodoWrite`/`AskUserQuestion`/`Skill` 与本仓名字互认，参数形状双向翻译（[`crate::integrations::hooks::matcher`]） |
@@ -71,8 +72,10 @@ pub use config::{Handler, Source};
 /// 那意味着无限循环，且用户看到的是「任务一直在跑」而不是「卡住了」。
 pub const MAX_STOP_CONTINUATIONS: u32 = 8;
 
-/// `additionalContext` 拼接后的总字符上限（会进模型上下文）。
-pub const MAX_CONTEXT_CHARS: usize = 10_000;
+/// `additionalContext` 拼接后的总上限（**字节**；会进模型上下文）。
+///
+/// 按 UTF-8 字节计（`truncate_bytes_with_note`，不会切出半个字符）。
+pub const MAX_CONTEXT_BYTES: usize = 10_000;
 
 /// 一个事件的 hook 总耗时预算（毫秒）。
 ///
@@ -110,7 +113,7 @@ pub struct Outcome {
     pub additional_context: Vec<String>,
     /// claude 形状的 `updatedInput`（仅 `PreToolUse` 有意义）。
     pub updated_input: Option<serde_json::Value>,
-    /// `systemMessage`（给用户看的提示，本仓写进日志与事件）。
+    /// `systemMessage`（给用户看的提示；各入口只写 `tracing::info` 日志，不经 ChatEvent 下发）。
     pub system_messages: Vec<String>,
     /// 非阻塞错误：起不来 / 超时 / 非 0、2 退出码 / JSON 坏。一条一句。
     pub errors: Vec<String>,
@@ -127,10 +130,29 @@ impl Outcome {
         let joined = self.additional_context.join("\n");
         Some(crate::platform::text::truncate_bytes_with_note(
             &joined,
-            MAX_CONTEXT_CHARS,
+            MAX_CONTEXT_BYTES,
             "…（hook 追加上下文过长，已截断）",
         ))
     }
+
+    /// 记下一条拒绝：**第一条拒绝的理由为准**，后续拒绝不得覆盖它（拒绝优先）。
+    fn block(&mut self, reason: String) {
+        if !self.blocked {
+            self.blocked = true;
+            self.reason = reason;
+        }
+    }
+}
+
+/// 事件名 → `SUPPORTED_EVENTS` 里的静态字面量。
+///
+/// `EventGroups` 的键用 `&'static str`，键与 `SUPPORTED_EVENTS` 同源（不会拼错）。
+/// 装配与派发都要查表，两处必须同一份判据。
+fn event_key(name: &str) -> Option<&'static str> {
+    config::SUPPORTED_EVENTS
+        .iter()
+        .copied()
+        .find(|e| *e == name)
 }
 
 /// 一次工具调用的身份与参数（`PreToolUse` / `PostToolUse` 共用）。
@@ -248,11 +270,7 @@ impl HookSet {
                         total += handlers.len();
                         // 事件名是固定的 5 个之一，`&'static str` 由查表得到：
                         // 这样 `EventGroups` 的键与 `SUPPORTED_EVENTS` 同源，不会拼错。
-                        if let Some(ev) = config::SUPPORTED_EVENTS
-                            .iter()
-                            .copied()
-                            .find(|e| *e == event)
-                        {
+                        if let Some(ev) = event_key(event) {
                             groups.entry(ev).or_default().push(ResolvedGroup {
                                 matcher: g.matcher.clone(),
                                 handlers,
@@ -373,8 +391,7 @@ impl HookSet {
         if self.is_empty() {
             return Outcome::default();
         }
-        let payload = self.base_payload("UserPromptSubmit", session_id, run_id);
-        let mut p = payload;
+        let mut p = self.base_payload("UserPromptSubmit", session_id, run_id);
         p.insert("prompt".into(), serde_json::Value::String(prompt.into()));
         self.dispatch("UserPromptSubmit", &[], p).await
     }
@@ -393,29 +410,7 @@ impl HookSet {
             return Outcome::default();
         }
         let names = matcher::names_for(call.canonical);
-        let mut p = self.base_payload("PreToolUse", session_id, run_id);
-        p.insert(
-            "tool_name".into(),
-            serde_json::Value::String(matcher::claude_name(call.canonical)),
-        );
-        p.insert(
-            "tool_input".into(),
-            matcher::claude_input(call.canonical, call.args, &self.cwd),
-        );
-        p.insert(
-            "tool_use_id".into(),
-            serde_json::Value::String(call.call_id.into()),
-        );
-        p.insert(
-            "coder".into(),
-            serde_json::json!({
-                "session_id": session_id,
-                "run_id": run_id,
-                "tool_name": call.canonical,
-                "tool_raw_name": call.raw_name,
-                "call_id": call.call_id,
-            }),
-        );
+        let p = self.tool_payload("PreToolUse", session_id, run_id, &call);
         let mut out = self.dispatch("PreToolUse", &names, p).await;
         // `updatedInput` 的一次性翻译：只在这里做，调用方拿到的是本仓参数形状。
         if let Some(updated) = out.updated_input.take() {
@@ -444,19 +439,7 @@ impl HookSet {
             "PostToolUse"
         };
         let names = matcher::names_for(call.canonical);
-        let mut p = self.base_payload(event, session_id, run_id);
-        p.insert(
-            "tool_name".into(),
-            serde_json::Value::String(matcher::claude_name(call.canonical)),
-        );
-        p.insert(
-            "tool_input".into(),
-            matcher::claude_input(call.canonical, call.args, &self.cwd),
-        );
-        p.insert(
-            "tool_use_id".into(),
-            serde_json::Value::String(call.call_id.into()),
-        );
+        let mut p = self.tool_payload(event, session_id, run_id, &call);
         p.insert("tool_response".into(), result.clone());
         if failed {
             p.insert(
@@ -471,6 +454,33 @@ impl HookSet {
             );
             p.insert("is_interrupt".into(), serde_json::Value::Bool(false));
         }
+        self.dispatch(event, &names, p).await
+    }
+
+    /// 工具事件（`PreToolUse` / `PostToolUse` / `PostToolUseFailure`）共用的 payload。
+    ///
+    /// 三个工具字段与 `coder` 子对象（带本仓规范名与原始名）三处必须逐字一致——
+    /// 各入口自己拼一份时，加一个字段就得记得三处都加。
+    fn tool_payload(
+        &self,
+        event: &str,
+        session_id: &str,
+        run_id: &str,
+        call: &ToolCall<'_>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut p = self.base_payload(event, session_id, run_id);
+        p.insert(
+            "tool_name".into(),
+            serde_json::Value::String(matcher::claude_name(call.canonical)),
+        );
+        p.insert(
+            "tool_input".into(),
+            matcher::claude_input(call.canonical, call.args, &self.cwd),
+        );
+        p.insert(
+            "tool_use_id".into(),
+            serde_json::Value::String(call.call_id.into()),
+        );
         p.insert(
             "coder".into(),
             serde_json::json!({
@@ -481,7 +491,7 @@ impl HookSet {
                 "call_id": call.call_id,
             }),
         );
-        self.dispatch(event, &names, p).await
+        p
     }
 
     /// `Stop`：本轮即将收尾时问一次（可拒绝 → 让模型继续干）。
@@ -548,11 +558,7 @@ impl HookSet {
         names: &[String],
         mut payload: serde_json::Map<String, serde_json::Value>,
     ) -> Outcome {
-        let Some(event_static) = config::SUPPORTED_EVENTS
-            .iter()
-            .copied()
-            .find(|e| *e == event)
-        else {
+        let Some(event_static) = event_key(event) else {
             return Outcome::default();
         };
         // claude 口径：`UserPromptSubmit` / `Stop` **没有 matcher 语义**（写了也静默忽略）。
@@ -616,6 +622,15 @@ impl HookSet {
                 self.fold(event, r, run, &mut out);
             }
         }
+        // 汇总一条：`ran` / `errors` 调用方并不逐条判（只有断言与块内折叠用），
+        // 统一落一条 debug 读数，否则「几条在跑、几条失败」只能靠逐条日志拼。
+        tracing::debug!(
+            event,
+            ran = out.ran,
+            errors = out.errors.len(),
+            blocked = out.blocked,
+            "hook 事件已折叠"
+        );
         out
     }
 
@@ -635,29 +650,21 @@ impl HookSet {
             "hook 执行完成（{where_}）"
         );
         // 失败面：起不来 / 超时 / 非 0、2 退出码。`onFailure: "block"` 时按拒绝处理。
-        let failed =
-            run.start_error.is_some() || run.timed_out || !matches!(run.exit, Some(0) | Some(2));
-        if failed {
-            let why = run.start_error.clone().unwrap_or_else(|| {
-                if run.timed_out {
-                    format!("超时（{}ms）", r.handler.timeout_ms)
-                } else {
-                    format!("退出码 {:?}", run.exit)
-                }
-            });
+        if let Some(why) = failure_why(&run, r) {
             let line = format!("hook 执行失败（{where_}）: {why}");
             tracing::warn!(event, "{line}");
-            out.errors.push(line.clone());
+            out.errors.push(line);
             if r.handler.on_failure_block {
-                if !out.blocked {
-                    out.blocked = true;
-                    out.reason =
-                        format!("hook 无法执行，按 onFailure=block 拒绝：{why}（{where_}）");
-                }
+                out.block(format!(
+                    "hook 无法执行，按 onFailure=block 拒绝：{why}（{where_}）"
+                ));
                 return;
             }
         }
         let parsed = parse_stdout(&run.stdout);
+        // 阻塞判定先算出来：下面会逐个移走 `parsed` 的字段（追加上下文 / 提示 / updatedInput），
+        // 而 `deny_reason` 拿的是整个 `&ParsedStdout`。
+        let deny = deny_reason(&parsed, event);
         // **输出被截断 = 结论不可判定 → 按拒绝处理**（2026-12 对抗审查 P2）。
         //
         // 读侧是 `take(MAX)`，读满即当 EOF。于是「先打一大段日志、最后才写 deny JSON」的
@@ -671,12 +678,23 @@ impl HookSet {
         // 不在这里 `continue`：本段在一个借 `&mut out` 的循环体里，`continue` 会让后面的
         // 「结论覆盖」不再执行，而 `if !out.blocked` 已经是同一道保护。
         if run.stdout_truncated && !out.blocked {
-            out.blocked = true;
-            out.reason = format!(
+            let reason = format!(
                 "hook 输出超过 {} KiB，结论不可判定，按拒绝处理（{where_}）：请让 hook 少打印 stdout，或改往 stderr 输出",
                 exec::MAX_OUTPUT_BYTES / 1024
             );
-            tracing::warn!(event, reason = %out.reason, "hook 输出被截断，按拒绝处理");
+            tracing::warn!(event, reason = %reason, "hook 输出被截断，按拒绝处理");
+            out.block(reason);
+        }
+        // stdout 读失败 = 结论不可判定 → 与截断同一侧：按拒绝处理（不是当放行）。
+        // `let _ = read_to_end(..)` 会把 IO 错误丢掉，而读错时缓冲区里只有半截输出：
+        // 与「截断」是同一个可被绕开的失败面。
+        if let Some(err) = run.stdout_error.as_deref() {
+            if !out.blocked {
+                let reason =
+                    format!("hook stdout 读取失败（{err}），结论不可判定，按拒绝处理（{where_}）");
+                tracing::warn!(event, reason = %reason, "hook stdout 读取失败，按拒绝处理");
+                out.block(reason);
+            }
         }
         // 追加上下文：JSON 的 `hookSpecificOutput.additionalContext` 与纯文本 stdout
         // （只有 `UserPromptSubmit` / `Stop` 两种事件的纯文本才有「上下文」语义）。
@@ -695,40 +713,7 @@ impl HookSet {
             out.updated_input = Some(updated);
         }
         // 阻塞判定：`permissionDecision: deny` > `decision: block` > 退出码 2。
-        let deny_reason = parsed
-            .permission_decision
-            .as_deref()
-            .map(|d| (d.to_ascii_lowercase(), parsed.permission_reason.clone()))
-            .and_then(|(d, reason)| match d.as_str() {
-                "deny" => Some(reason.unwrap_or_else(|| "hook 拒绝（未给理由）".into())),
-                // 本仓没有权限询问通道：`ask` / `defer` 降级为拒绝，并在理由里点名，
-                // 否则用户会以为「hook 要求确认」而实际什么都没发生。
-                "ask" | "defer" => Some(format!(
-                    "hook 要求人工确认（permissionDecision={d}），本宿主没有权限询问通道，按拒绝处理：{}",
-                    reason.unwrap_or_default()
-                )),
-                _ => None,
-            })
-            .or_else(|| {
-                (parsed.decision.as_deref() == Some("block"))
-                    .then(|| parsed.reason.clone().unwrap_or_else(|| "hook 拒绝（未给理由）".into()))
-            });
-        // `continue: false`：claude 用它表示「本回合到此为止」。本仓在收尾路径上把它当放行
-        // （不续跑），在工具前则等同拒绝——与 claude 的分事件语义一致。
-        let stopped = parsed.continue_false;
-        let reason = if let Some(r) = deny_reason {
-            Some(r)
-        } else if stopped && event != "Stop" {
-            Some(
-                parsed
-                    .stop_reason
-                    .clone()
-                    .unwrap_or_else(|| "hook 要求停止（continue=false）".into()),
-            )
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
+        if let Some(reason) = deny {
             // 退出码 2 且没有 JSON 结论时，理由取 stderr（claude 的契约）。
             let reason = if reason.is_empty() {
                 run.stderr.trim().to_string()
@@ -736,23 +721,77 @@ impl HookSet {
                 reason
             };
             tracing::info!(event, blocked = true, "{reason}（{where_}）");
-            if !out.blocked {
-                out.blocked = true;
-                out.reason = reason;
-            }
+            out.block(reason);
         } else if run.blocked_by_exit() {
             let reason = run.stderr.trim();
             tracing::info!(event, "hook 以退出码 2 阻塞（{where_}）");
-            if !out.blocked {
-                out.blocked = true;
-                out.reason = if reason.is_empty() {
-                    format!("hook 以退出码 2 拒绝（{where_}）")
-                } else {
-                    reason.to_string()
-                };
-            }
+            let reason = if reason.is_empty() {
+                format!("hook 以退出码 2 拒绝（{where_}）")
+            } else {
+                reason.to_string()
+            };
+            out.block(reason);
         }
     }
+}
+
+/// 执行失败面（起不来 / 超时 / 非 0、2 退出码）的原因；没失败返回 `None`。
+fn failure_why(run: &exec::RunOutput, r: &ResolvedHandler) -> Option<String> {
+    let failed =
+        run.start_error.is_some() || run.timed_out || !matches!(run.exit, Some(0) | Some(2));
+    if !failed {
+        return None;
+    }
+    Some(run.start_error.clone().unwrap_or_else(|| {
+        if run.timed_out {
+            format!("超时（{}ms）", r.handler.timeout_ms)
+        } else {
+            format!("退出码 {:?}", run.exit)
+        }
+    }))
+}
+
+/// 从已解析的 stdout 里读出「结论是拒绝」的那一支。
+///
+/// 优先级：`permissionDecision`（`deny` / 降级为拒绝的 `ask`·`defer`）> `decision: block`
+/// > `continue: false`（`Stop` 上等同放行，结束本轮）。返回 `None` = 这条 handler 没拦。
+fn deny_reason(parsed: &ParsedStdout, event: &str) -> Option<String> {
+    let by_permission = parsed
+        .permission_decision
+        .as_deref()
+        .map(|d| (d.to_ascii_lowercase(), parsed.permission_reason.clone()))
+        .and_then(|(d, reason)| match d.as_str() {
+            "deny" => Some(reason.unwrap_or_else(|| "hook 拒绝（未给理由）".into())),
+            // 本仓没有权限询问通道：`ask` / `defer` 降级为拒绝，并在理由里点名，
+            // 否则用户会以为「hook 要求确认」而实际什么都没发生。
+            "ask" | "defer" => Some(format!(
+                "hook 要求人工确认（permissionDecision={d}），本宿主没有权限询问通道，按拒绝处理：{}",
+                reason.unwrap_or_default()
+            )),
+            _ => None,
+        });
+    if by_permission.is_some() {
+        return by_permission;
+    }
+    if parsed.decision.as_deref() == Some("block") {
+        return Some(
+            parsed
+                .reason
+                .clone()
+                .unwrap_or_else(|| "hook 拒绝（未给理由）".into()),
+        );
+    }
+    // `continue: false`：claude 用它表示「本回合到此为止」。本仓在收尾路径上把它当放行
+    // （不续跑），在工具前则等同拒绝——与 claude 的分事件语义一致。
+    if parsed.continue_false && event != "Stop" {
+        return Some(
+            parsed
+                .stop_reason
+                .clone()
+                .unwrap_or_else(|| "hook 要求停止（continue=false）".into()),
+        );
+    }
+    None
 }
 
 /// 一条 hook 的 stdout 解析结果（只认 claude 契约里的字段）。
@@ -834,14 +873,8 @@ fn spawn_detached(
     let cwd = PathBuf::from(cwd);
     let where_ = format!("{} · {}", r.layer, r.path.display());
     tokio::spawn(async move {
-        let out = exec::run(
-            &sh,
-            &handler,
-            &payload,
-            &cwd,
-            config::MAX_TIMEOUT_SECS * 1000,
-        )
-        .await;
+        // 异步 hook 没有事件预算（它不等）——超时就用 handler 自己的那一档。
+        let out = exec::run(&sh, &handler, &payload, &cwd, handler.timeout_ms).await;
         if out.start_error.is_some() || out.timed_out {
             tracing::warn!(
                 "异步 hook 未正常收尾（{where_}）: timeout={} err={:?}",

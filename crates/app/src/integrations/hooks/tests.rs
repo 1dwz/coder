@@ -42,6 +42,7 @@ fn out(stdout: &str, stderr: &str, exit: Option<i32>) -> exec::RunOutput {
         timed_out: false,
         start_error: None,
         stdout_truncated: false,
+        stdout_error: None,
         duration_ms: 1,
     }
 }
@@ -51,6 +52,14 @@ fn out_truncated(stdout: &str) -> exec::RunOutput {
     exec::RunOutput {
         stdout_truncated: true,
         ..out(stdout, "", Some(0))
+    }
+}
+
+/// 同 [`out`]，但标记 stdout 读取失败（IO 错误）。
+fn out_read_failed() -> exec::RunOutput {
+    exec::RunOutput {
+        stdout_error: Some("io error".into()),
+        ..out("", "", Some(0))
     }
 }
 
@@ -591,4 +600,23 @@ fn 输出被截断时按拒绝处理() {
     let mut ok = Outcome::default();
     s.fold("PreToolUse", &handler("a"), out("", "", Some(0)), &mut ok);
     assert!(!ok.blocked, "未截断时必须按原结论走（这里没有 deny）");
+}
+
+/// **stdout 读取失败 = 结论不可判定 → 按拒绝处理**（与截断同一侧）。
+///
+/// 守的失败模式：读侧 `let _ = read_to_end(..)` 把 IO 错误吞了，缓冲区里的半截输出
+/// 拿不到结论就被当成放行——与 2026-12 对抗审查那条「截断能绕开守卫」同一类。
+///
+/// 反向对照：把 `fold` 里对 `run.stdout_error` 的处置那段删掉 → 本用例红。
+#[test]
+fn stdout读失败按拒绝处理() {
+    let s = set();
+    let mut o = Outcome::default();
+    s.fold("PreToolUse", &handler("a"), out_read_failed(), &mut o);
+    assert!(o.blocked, "读失败必须 fail-closed，而不是当放行");
+    assert!(
+        o.reason.contains("读取失败"),
+        "理由要点名是读失败，而不是「没有结论」: {}",
+        o.reason
+    );
 }

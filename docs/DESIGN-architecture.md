@@ -57,7 +57,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 提示词 | `prompt/`：`builtin`（`Default.md` / `mechanism.md` / `roles/*.md`）、`rules/`（含 `builtin/base/`）、`memory`、`skills`、`commands`、`roles`、`identity`、`system`、`render`、`touched` | 模型每轮看到什么；装配只有一条路径：`builtin::SYSTEM_TEMPLATE` 把基础规则 / 身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system；`touched` 是「上下文里的文件」的唯一实现，`agent` 与 `polish` 共用 | 不负责模型调用；基础规则只住 `prompt/rules/builtin/base/`；身份正文只装人格与工程准则 |
 | 模型调用 | `model/`：`llm/`、`thinking/`、`title`、`polish` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算、思考等级、会话标题、指令优化 | 不含业务规则；不知道会话状态机；`llm::tokens` 是 token 估算的唯一实现 |
 | 配置 | `config/`：`settings/`（含 `discovery`）、`session_models`、`session_roles` | 设置读写、模型发现、按会话解析模型与角色 | 不把解析结果复制成第二份事实 |
-| 外部能力 | `integrations/`：`mcp/`（JSON-RPC）、`plugins/`（REST 三端点）、`hooks/`（生命周期脚本） | 在提示词提交、工具调用前后、收尾四个时机跑用户脚本；三条轴各自独立解析、独立热重载 | 不实现内置工具、不改任务状态机；hooks 只回答允许 / 拒绝 / 改参数 / 补一句 / 继续本轮 |
+| 外部能力 | `integrations/`：`mcp/`（JSON-RPC）、`plugins/`（REST 三端点）、`hooks/`（生命周期脚本） | 在提示词提交、工具调用前后、收尾四个时机跑用户脚本；三条轴各自独立解析（mcp / plugins 指纹热重载，hooks 每 run 读一次盘——改配置下个任务生效） | 不实现内置工具、不改任务状态机；hooks 只回答允许 / 拒绝 / 改参数 / 补一句 / 继续本轮 |
 | 内置工具 | `tools/`：`fs` / `edit` / `search` / `exec` / `tasks` / `ahk_lsp` / `spill` / `limit` / `presentation` / `registry` / `mcp_reconnect`；装配 `catalog` / `assembly` / `schema` / `pipeline` / `protocol` | 能做什么；schema 缓存与下发闸门；`pipeline` 是**能不能做**的唯一判据（工作区只读回退） | 不实现门禁之外的事；权限判据只住 `tools::pipeline` |
 | 工作区 | `workspace/`：`workspaces`、`folders`、`pins`、`git/` | 工作区目录、置顶别名、git 只读读数 | 不把启动时那一个根当成全局事实 |
 | 基础设施 | `platform/`：`db/`、`logging`、`paths`、`clock`、`text/`、`glob`、`encoding/`、`frontmatter`、`tempfiles`、`panic_guard`、`hot_reload`、`state`、`session_slot`、`resident/`、`win_dialog` | SQL / 事务 / 迁移、日志、路径、纯文本工具、共享状态、常驻任务心跳 | 不含业务规则；`db` 里的领域表投影由调用方解释 |
