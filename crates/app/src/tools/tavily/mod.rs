@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -91,11 +91,95 @@ impl ResearchKeys {
     }
 }
 
-/// 进程级密钥池：首次真正调用 tavily 工具时加载一次（上游在扩展加载时加载一次）。
-fn pool() -> &'static KeyPool {
-    static POOL: OnceLock<KeyPool> = OnceLock::new();
-    POOL.get_or_init(KeyPool::load)
+/// 进程级密钥池：首次真正调用 tavily 工具时加载（上游在扩展加载时加载一次）。
+/// 设置页保存新密钥后会整份**重建**（[`reload_pool`]），所以取的是 `Arc` 而不是 `&'static`。
+fn pool() -> Arc<KeyPool> {
+    pool_cell()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
+
+fn pool_cell() -> &'static std::sync::RwLock<Arc<KeyPool>> {
+    static POOL: OnceLock<std::sync::RwLock<Arc<KeyPool>>> = OnceLock::new();
+    POOL.get_or_init(|| std::sync::RwLock::new(Arc::new(KeyPool::load_with(&settings_keys()))))
+}
+
+/// `settings` 表里存 Tavily API 密钥的键（值是 JSON 字符串数组）。
+///
+/// 与 `llm_models` 同族：真实值存在 settings 表里，`GET /api/settings` 回显、
+/// 设置页（设置 → 扩展 → Tavily 密钥）编辑；`PUT /api/settings` 写库后立即重建密钥池。
+pub const SETTING_TAVILY_API_KEYS: &str = "tavily_api_keys";
+
+/// 设置层密钥（`settings` 表的 `tavily_api_keys`）在进程内的缓存。
+///
+/// 为什么需要缓存而不是每次读库：工具分发（`tools::tavily::run`）拿不到 `Db`/`AppState`
+/// ——工具层没有状态句柄，只有 `ToolContext`（cwd / 取消 / 提问通道）。所以：
+/// - 启动时 `boot::bootstrap` 把库里的值灌进来（[`seed_settings_keys`]）；
+/// - 设置页保存时 `PUT /api/settings` 写库后调 [`set_settings_keys`]（缓存 + 重建池）。
+fn settings_keys_slot() -> &'static std::sync::RwLock<Vec<String>> {
+    static KEYS: OnceLock<std::sync::RwLock<Vec<String>>> = OnceLock::new();
+    KEYS.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// 清洗一份密钥列表：去首尾空白、丢空串、按原顺序去重（与目录/环境变量同一口径，
+/// 走 `normalize_key_line`：引号与 `#` 注释行同样处理）。
+pub fn clean_keys(keys: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in keys {
+        if let Some(k) = pool::normalize_key_line(raw) {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// 当前设置层密钥（缓存里的那份；池加载与诊断用）。
+pub fn settings_keys() -> Vec<String> {
+    settings_keys_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 启动时灌入设置层密钥（只写缓存，不重建池——池仍是懒加载的）。
+pub fn seed_settings_keys(keys: Vec<String>) {
+    *settings_keys_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = clean_keys(&keys);
+}
+
+/// 设置层密钥变更：写缓存并**立即重建密钥池**（设置页保存后调用；清掉旧池的冷却/计数）。
+pub fn set_settings_keys(keys: Vec<String>) {
+    seed_settings_keys(keys);
+    reload_pool();
+}
+
+/// 从 `settings` 表读 `tavily_api_keys`（读库失败上抛——不得拿空列表当「没配」）。
+pub fn load_settings_keys(db: &crate::platform::db::Db) -> anyhow::Result<Vec<String>> {
+    crate::config::settings::kv::kv_load::<String>(db, SETTING_TAVILY_API_KEYS)
+        .map(|k| clean_keys(&k))
+}
+
+/// 写 `tavily_api_keys` 到 `settings` 表（调用方负责再调 [`set_settings_keys`]）。
+pub fn save_settings_keys(db: &crate::platform::db::Db, keys: &[String]) -> anyhow::Result<()> {
+    let cleaned = clean_keys(keys);
+    db.set_setting(SETTING_TAVILY_API_KEYS, &serde_json::to_string(&cleaned)?)
+}
+
+/// 重建密钥池：设置层密钥变更后调用（丢掉旧池的冷却 / 计数状态，按来源优先级重新加载）。
+///
+/// 同时清掉一次性健康检查标志——新密钥应当重新校验一遍（旧池的「已检查」不能沿用）。
+pub fn reload_pool() {
+    let fresh = Arc::new(KeyPool::load_with(&settings_keys()));
+    *pool_cell().write().unwrap_or_else(|e| e.into_inner()) = fresh;
+    HEALTH_CHECKED.store(false, Ordering::SeqCst);
+}
+
+/// 懒健康检查是否已触发过（一次性；[`reload_pool`] 会重置）。
+static HEALTH_CHECKED: AtomicBool = AtomicBool::new(false);
 
 /// 进程级 `research 任务 → 密钥` 映射。
 fn research_keys() -> &'static Mutex<ResearchKeys> {
@@ -122,8 +206,7 @@ fn stored_research_key(id: &str) -> Option<String> {
 /// 懒健康检查：首次真正调用 tavily 工具时起一个**一次性**后台任务逐个 `/usage` 校验
 /// 密钥（上游 `session_start` 钩子的等价物）。失败只记日志，不影响本次调用。
 fn ensure_health_check() {
-    static CHECKED: AtomicBool = AtomicBool::new(false);
-    if CHECKED.swap(true, Ordering::SeqCst) {
+    if HEALTH_CHECKED.swap(true, Ordering::SeqCst) {
         return;
     }
     let p = pool();

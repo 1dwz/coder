@@ -2615,6 +2615,7 @@ async fn 改模型不得静默重置默认模型() {
             model_sync_interval_secs: None,
             model_sync_ignored: None,
             model_sync_removed: None,
+            tavily_api_keys: None,
         };
 
     // 初始：两个模型，默认第二个（刻意不是列表首项）
@@ -2718,6 +2719,7 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             model_sync_interval_secs: None,
             model_sync_ignored: None,
             model_sync_removed: None,
+            tavily_api_keys: None,
         };
     // 两条自动发现条目（来源标记 = 差集会计账的那一类）
     let mut auto_a = settings_model("A", "http://gw/v1");
@@ -2782,6 +2784,7 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             model_sync_interval_secs: None,
             model_sync_ignored: Some(Vec::new()),
             model_sync_removed: None,
+            tavily_api_keys: None,
         }),
     )
     .await;
@@ -2948,6 +2951,7 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         model_sync_interval_secs: None,
         model_sync_ignored: None,
         model_sync_removed: None,
+        tavily_api_keys: None,
     };
     let body_of = |state: &crate::platform::state::SharedState| get_settings(State(state.clone()));
 
@@ -3026,6 +3030,7 @@ async fn 标题模型可写可读且不影响默认模型() {
             model_sync_interval_secs: None,
             model_sync_ignored: None,
             model_sync_removed: None,
+            tavily_api_keys: None,
         };
 
     // 先写入两个模型，默认是 A
@@ -3953,6 +3958,7 @@ async fn 默认轮次预算只接受可选项() {
         model_sync_interval_secs: None,
         model_sync_ignored: None,
         model_sync_removed: None,
+        tavily_api_keys: None,
     };
     let res = put_settings(State(state.clone()), axum::Json(put(Some(10)))).await;
     assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
@@ -3974,6 +3980,87 @@ async fn 默认轮次预算只接受可选项() {
         "7 不在可选项里：按 null 处理回 20"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `PUT /api/settings` 的 `tavily_api_keys`：清洗后落 `settings` 表、**立即重建进程级密钥池**，
+/// 且 `GET /api/settings` 回显的是库里那份。
+///
+/// 守的失败模式：字段只写库不重建池（界面显示已保存、模型侧还是旧密钥）；
+/// 或清空后缓存/池里还残留旧密钥。
+///
+/// 反向对照：把 `put_settings` 里 `set_settings_keys` 那一句删掉 →「缓存即刻生效」断言红。
+#[tokio::test]
+async fn tavily密钥写入设置表并立即重建池() {
+    // 池重建会读数据目录的密钥目录——钉到空临时目录，避开本机真实密钥（也不发网络）。
+    let dir = crate::test_support::fresh_temp_dir("settings-tavily-keys");
+    let pin = crate::test_support::pin_data_dir_at(&dir);
+    let (state, sdir) = crate::test_support::state("settings-tavily-keys-db");
+
+    let put = |keys: Option<Vec<&str>>| SettingsPut {
+        thinking_level: None,
+        skills_dir: None,
+        llm_models: None,
+        llm_active: None,
+        lan_enabled: None,
+        ask_timeout_secs: None,
+        goal_enabled: None,
+        goal_max_token_budget: None,
+        goal_max_turns: None,
+        llm_title_model: None,
+        llm_polish_model: None,
+        llm_locate_model: None,
+        model_sync_interval_secs: None,
+        model_sync_ignored: None,
+        model_sync_removed: None,
+        tavily_api_keys: keys.map(|v| v.into_iter().map(str::to_string).collect()),
+    };
+
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put(Some(vec!["  tvly-a  ", "tvly-b", "tvly-a", "", "  "]))),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+
+    // 落库的是清洗过的列表（去空白 / 丢空串 / 去重）
+    let raw = state
+        .db
+        .get_setting(crate::tools::tavily::SETTING_TAVILY_API_KEYS)
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(raw, r#"["tvly-a","tvly-b"]"#);
+    // 缓存立即生效（下一次 tavily 工具调用就用新密钥）
+    assert_eq!(
+        crate::tools::tavily::settings_keys(),
+        vec!["tvly-a".to_string(), "tvly-b".to_string()]
+    );
+
+    // GET 回显同一份
+    let body = crate::test_support::json_body(get_settings(State(state.clone())).await).await;
+    assert_eq!(
+        body["tavily_api_keys"],
+        serde_json::json!(["tvly-a", "tvly-b"])
+    );
+
+    // 空数组 = 清掉设置层（库里存 `[]`、缓存清空；回退环境变量/目录由池自己决定）
+    let res = put_settings(State(state.clone()), axum::Json(put(Some(vec![])))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        state
+            .db
+            .get_setting(crate::tools::tavily::SETTING_TAVILY_API_KEYS)
+            .unwrap()
+            .as_deref(),
+        Some("[]")
+    );
+    assert!(crate::tools::tavily::settings_keys().is_empty());
+
+    // 还原进程级全局：空缓存 + 重建池（数据目录仍钉在空临时目录 → 池为空，不触发网络）
+    crate::tools::tavily::seed_settings_keys(Vec::new());
+    crate::tools::tavily::reload_pool();
+    drop(pin);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&sdir);
 }
 
 /// `clear` / `pause` 命令的提示**落在会话里**（Qoder `pFs` 重播），而不是只回响应体。

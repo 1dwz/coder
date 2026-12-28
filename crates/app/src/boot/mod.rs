@@ -133,6 +133,20 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         Err(e) => tracing::warn!("回填模型来源标记失败（不影响使用）: {e:#}"),
     }
 
+    // Tavily 密钥（settings 表 `tavily_api_keys`）：灌进进程级密钥池的「设置层」缓存。
+    // 池本身仍是懒加载（首次调 tavily 工具时才建）——这里只把库里的值交给它。
+    // 读库失败只记 warn、不阻断启动：池仍可回退到环境变量 / 密钥目录。
+    match crate::tools::tavily::load_settings_keys(&db) {
+        Ok(keys) if !keys.is_empty() => {
+            tracing::info!(count = keys.len(), "Tavily：已从设置加载密钥");
+            crate::tools::tavily::seed_settings_keys(keys);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!("读取 Tavily 密钥设置失败（将回退到环境变量 / 密钥目录）: {e:#}")
+        }
+    }
+
     // 记录进程起始时刻：健康端点的 uptime 从服务启动算起，而非首次探测算起。
     health::mark_start();
 

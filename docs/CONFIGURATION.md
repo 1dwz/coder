@@ -34,9 +34,10 @@
 
 **分区键**：URL 只带会话（`/settings?s=<id>`），分区是组件本地状态；未知 key 一律落 `general`，不白屏。
 
-**写回时机（2026-12 前端重写后）**：当前只有 `Models.tsx` 带「保存」按钮（改动先留在组件 state，点保存后一次性
-`PUT /api/settings`，这是唯一写 `PUT /api/settings` 的调用点）；其余分区各走自己的端点。旧树「没有底部保存按钮、
-每个改动当场落盘」已随重写删除。`PUT /api/settings` 带 `deny_unknown_fields`：写错字段名会**立刻 422**，而不是静默丢掉。
+**写回时机（2026-12 前端重写后）**：带「保存」按钮的表单有 `Models.tsx`（模型编辑）与设置 → 扩展的 `TavilyKeys.tsx`
+（Tavily 密钥）——改动先留在组件 state，点保存后一次性 `PUT /api/settings`；其余分区各走自己的端点。
+旧树「没有底部保存按钮、每个改动当场落盘」已随重写删除。`PUT /api/settings` 带 `deny_unknown_fields`：
+写错字段名会**立刻 422**，而不是静默丢掉。
 
 Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配置、上下文压缩、工具系统、MCP 与 HTTP 插件、规则、环境变量与构建说明。
 
@@ -56,6 +57,7 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | `llm_polish_model` | **输入区「优化指令」**专用模型名（空 = 跟随默认模型；用途见 §1.1.1） |
 | `llm_locate_model` | **`locate_code` 代码定位**专用模型名（空 = 未绑定，**不回落默认模型**；用途见 §1.1.1） |
 | `skills_dir` | **全局**技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`）；工作区内的 `.coder/skills` 不受它影响且优先于它 |
+| `tavily_api_keys` | **Tavily 多 API 密钥**（JSON 字符串数组；设置 → 扩展 → Tavily 密钥编辑，`PUT /api/settings` 保存后立即重建密钥池；见 §6.5） |
 
 - 三个辅助用途（标题 / 指令优化 / 压缩摘要）**都不自己设 token 上限**，只透传模型配置的 `max_tokens`
   （未设 = 不写该字段）。给它们小预算的后果实测是相反的：基线就思考的模型会把预算吃光，
@@ -2290,14 +2292,17 @@ HTML 结论卡渲染器（旧树，已删除——现行结论卡是结构化 JS
 
 **密钥来源（按优先级，取第一个命中的来源）**：
 
-1. 环境变量 `TAVILY_API_KEYS`（逗号 / 分号 / 换行分隔），或 `TAVILY_API_KEY`
-2. 密钥目录里的 `*.txt`（每行一个密钥，文件名为标签）：环境变量 `TAVILY_KEYS_DIR` 指定的目录，
+1. **设置层**：设置 → 扩展 → **Tavily 密钥**（`settings` 表 `tavily_api_keys`，JSON 字符串数组；
+   `GET /api/settings` 回显、`PUT /api/settings` 保存后**立即重建密钥池**，无需重启）
+2. 环境变量 `TAVILY_API_KEYS`（逗号 / 分号 / 换行分隔），或 `TAVILY_API_KEY`
+3. 密钥目录里的 `*.txt`（每行一个密钥，文件名为标签）：环境变量 `TAVILY_KEYS_DIR` 指定的目录，
    缺省 `<数据目录>/tavily-keys/`（`%APPDATA%\coder\tavily-keys`）
 
-密钥池在**首次调用 tavily 工具时**加载一次（进程级；换密钥文件需重启），同时起一个一次性后台
-健康检查（逐个 `GET /usage`）。轮询调度；`401/429/432/433/434/5xx/网络/超时` 换下一个密钥重试并
-让失败密钥进冷却（优先按 `Retry-After`，否则按指数退避）；`400/403/404/422` 直接失败不换密钥。
-密钥原文**不进日志、不进工具输出**，状态文本只显示标签。
+密钥池在**首次调用 tavily 工具时**加载一次（进程级；在设置页保存会自动重建，改密钥目录/环境
+变量仍需重启），同时起一个一次性后台健康检查（逐个 `GET /usage`）。轮询调度；
+`401/429/432/433/434/5xx/网络/超时` 换下一个密钥重试并让失败密钥进冷却（优先按 `Retry-After`，
+否则按指数退避）；`400/403/404/422` 直接失败不换密钥。密钥原文**不进日志、不进工具输出**，
+状态文本只显示标签。设置层留空（或清空）时回退到环境变量 / 密钥目录。
 
 与上游的两处差异：**没有** `/tavily-status`、`/tavily-usage` 两个斜杠命令（coder 的命令是提示词载体，
 不是可执行 handler），等价读数由 `tavily_keys_status` / `tavily_usage` 给出；上游的
@@ -2444,7 +2449,7 @@ MCP 请求按当前会话 `cwd` 解析项目级配置，支持「重新加载全
 | `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/` 均在此） |
 | `CODER_NODE` | `node`（按 `PATH` 解析） | `ahk_diagnostics` 与「写完 `.ahk` 自动诊断」用的 Node 可执行文件。**只在 Node 不在 `PATH` 上时才需要设置**（nvm / 非标准安装路径）；只写可执行文件路径，不带参数 |
 | `CODER_DISABLE_HOOKS` | 未设置 | 置 `1` 时**整层关闭生命周期钩子**（等价于所有配置文件写 `disableAllHooks: true`）。用于「怀疑是某个 hook 脚本在捣乱」时二分——排查期间不必删用户自己的配置 |
-| `TAVILY_API_KEYS` / `TAVILY_API_KEY` | 未设置 | Tavily 多 API 密钥的显式列表（逗号 / 分号 / 换行分隔；`TAVILY_API_KEYS` 优先）。优先级高于密钥目录（见 §6.5） |
+| `TAVILY_API_KEYS` / `TAVILY_API_KEY` | 未设置 | Tavily 多 API 密钥的显式列表（逗号 / 分号 / 换行分隔；`TAVILY_API_KEYS` 优先）。设置层（`tavily_api_keys`）为空时才生效（见 §6.5） |
 | `TAVILY_KEYS_DIR` | `<数据目录>/tavily-keys` | Tavily 密钥目录（`*.txt`，每行一个密钥，文件名为标签） |
 
 代码里读的其余环境变量是**平台约定**而非本仓配置（`APPDATA` / `USERPROFILE` / `HOME` / `XDG_DATA_HOME`）

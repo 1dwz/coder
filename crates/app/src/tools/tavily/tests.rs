@@ -841,3 +841,66 @@ async fn run分发_空密钥池的keys_status给出可读提示() {
     drop(pin);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// 设置层密钥（`settings` 表 `tavily_api_keys`）与池重建
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 设置层密钥清洗口径() {
+    let got = clean_keys(&[
+        "  tvly-a  ".into(),
+        "tvly-b".into(),
+        "tvly-a".into(),
+        "".into(),
+        "   ".into(),
+        "# 注释".into(),
+        "\"tvly-q\"".into(),
+    ]);
+    assert_eq!(got, vec!["tvly-a", "tvly-b", "tvly-q"]);
+}
+
+#[test]
+fn 设置层密钥优先于环境变量与目录() {
+    let pool = KeyPool::load_with(&[
+        "set-key-1".to_string(),
+        "set-key-2".to_string(),
+        "set-key-1".to_string(),
+    ]);
+    assert_eq!(pool.len(), 2, "去重后剩 2 条");
+    let snap = pool.snapshot();
+    assert_eq!(snap[0].label, "settings-1");
+    assert_eq!(snap[1].label, "settings-2");
+    assert_eq!(snap[0].key, "set-key-1");
+    // 标签文本里不得出现密钥原文
+    let text = pool.status_lines().join("\n");
+    assert!(!text.contains("set-key-1"), "{text}");
+}
+
+#[test]
+fn 设置层缓存与池重建() {
+    // 先钉一个空数据目录：池重建时读密钥目录不会碰本机真实密钥。
+    let dir = crate::test_support::fresh_temp_dir("tavily-settings-reload");
+    let pin = crate::test_support::pin_data_dir_at(&dir);
+
+    set_settings_keys(vec!["reload-key".into()]);
+    assert_eq!(settings_keys(), vec!["reload-key".to_string()]);
+    let p = pool();
+    assert_eq!(p.len(), 1, "reload_pool 后池里应用了新密钥");
+    assert_eq!(p.snapshot()[0].label, "settings-1");
+
+    // 清掉设置层 → 重建后池为空（环境变量/目录在这台测试机上不假定有值；
+    // 此处只要求不 panic 且设置层不残留）。
+    set_settings_keys(vec![]);
+    assert!(settings_keys().is_empty());
+    let p2 = pool();
+    assert!(
+        p2.snapshot()
+            .iter()
+            .all(|k| !k.label.starts_with("settings-")),
+        "清空后不得再有设置层密钥"
+    );
+
+    drop(pin);
+    let _ = std::fs::remove_dir_all(&dir);
+}

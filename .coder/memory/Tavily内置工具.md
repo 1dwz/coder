@@ -24,14 +24,20 @@ summary: 2026-12 从 pi 扩展 C:\Users\Administrator\.pi\agent\extensions\tavil
 
 ## 密钥从哪来（按优先级，取第一个命中的来源）
 
-1. 环境变量 `TAVILY_API_KEYS`（逗号 / 分号 / 换行分隔），或 `TAVILY_API_KEY`
-2. 密钥目录 `*.txt`（每行一个密钥，**文件名 = 标签**）：`TAVILY_KEYS_DIR` 指定的目录，
+1. **设置层**：`settings` 表 `tavily_api_keys`（JSON 字符串数组；设置 → 扩展 → **Tavily 密钥**，
+   `GET/PUT /api/settings` 读写；保存后**立即重建密钥池**，不重启）
+2. 环境变量 `TAVILY_API_KEYS`（逗号 / 分号 / 换行分隔），或 `TAVILY_API_KEY`
+3. 密钥目录 `*.txt`（每行一个密钥，**文件名 = 标签**）：`TAVILY_KEYS_DIR` 指定的目录，
    缺省 `<数据目录>/tavily-keys/`（`%APPDATA%\coder\tavily-keys`）
 
-- 进程级 `OnceLock` 密钥池：**首次调用 tavily 工具时加载一次**，之后不重扫目录（换密钥文件要重启）。
-- 本机（2026-12）已把 pi 扩展 `keys/` 下的 3 个 `.txt` 复制到 `%APPDATA%\coder\tavily-keys\`；
+- 工具层拿不到 `Db`/`AppState`（只有 `ToolContext`），所以设置层密钥在进程内有个缓存：
+  `boot::bootstrap` 启动时读库 → `tools::tavily::seed_settings_keys`；`PUT /api/settings`
+  写库后调 `set_settings_keys`（写缓存 + `reload_pool`，后者同时重置一次性健康检查标志）。
+- 池 `KeyPool::load_with(&settings_keys)`：设置层非空就独占；空则回退 env → 目录。
+- 池是懒加载 + 可重建（`OnceLock<RwLock<Arc<KeyPool>>>`）：不是首次加载就永远不变。
+- 本机（2026-12）把 pi 扩展 `keys/` 下 3 个 `.txt` 复制到了 `%APPDATA%\coder\tavily-keys\`；
   真机 `GET /usage` 健康检查 3/3 通过、一次真实 search 成功（1 credit）。
-- 密钥原文不进日志、不进输出；状态文本只有标签（文件名 / `env-1`）。
+- 密钥原文不进日志、不进输出；状态文本只有标签（`settings-1` / `env-1` / 文件名）。
 
 ## 密钥池行为（`pool.rs`）
 

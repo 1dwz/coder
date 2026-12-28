@@ -83,6 +83,13 @@ pub(in crate::api::routes) struct SettingsDto {
     /// `goal::MAX_TURNS_CHOICES`）。Qoder 设置项 `chatSession.goalMaxTurns`。
     #[serde(default)]
     pub(in crate::api::routes) goal_max_turns: i64,
+    /// **Tavily 多 API 密钥**（`settings` 表 `tavily_api_keys`，JSON 字符串数组）。
+    ///
+    /// 与 `llm_models[].api_key` / `lan_token` 同一条口径：真实值存 settings 表、
+    /// `GET /api/settings` 回显（本响应只在鉴权后/本机回环可取）——设置页需要它才能编辑。
+    /// 密码池优先级：本项非空时独占；空则回退到 `TAVILY_API_KEYS` 环境变量 / 密钥目录。
+    #[serde(default)]
+    pub(in crate::api::routes) tavily_api_keys: Vec<String>,
 }
 
 /// 一个「模型用途」的视图行。
@@ -354,6 +361,11 @@ pub(in crate::api::routes) async fn get_settings(State(state): State<SharedState
         Ok(v) => v,
         Err(e) => return server_err(e),
     };
+    // Tavily 密钥（settings 表）：读库失败一律 500——不得回空列表当「没配」。
+    let tavily_api_keys = match crate::tools::tavily::load_settings_keys(&state.db) {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
+    };
     Json(SettingsDto {
         skills_dir,
         llm_models: crate::config::settings::load_models(&state.db),
@@ -374,6 +386,7 @@ pub(in crate::api::routes) async fn get_settings(State(state): State<SharedState
         goal_enabled: crate::engine::goal::enabled(&state.db),
         goal_max_token_budget: crate::engine::goal::max_token_budget(&state.db).unwrap_or(0),
         goal_max_turns: crate::engine::goal::default_max_turns(&state.db),
+        tavily_api_keys,
     })
     .into_response()
 }
@@ -638,6 +651,12 @@ pub(in crate::api::routes) struct SettingsPut {
     /// 可选值集合的值表示「恢复默认」，正整数与 `-1` 原样落库（不重算已有目标）。
     #[serde(default)]
     pub(in crate::api::routes) goal_max_turns: Option<i64>,
+    /// **Tavily 多 API 密钥**（整份替换；空数组 = 清除设置层密钥，回退到环境变量/密钥目录）。
+    ///
+    /// 清洗（去首尾空白 / 丢空串 / 去重）后写 `settings.tavily_api_keys`，并**立即重建
+    /// 进程级密钥池**（设置层密钥热生效，不用重启）。
+    #[serde(default)]
+    pub(in crate::api::routes) tavily_api_keys: Option<Vec<String>>,
 }
 
 pub(in crate::api::routes) async fn put_settings(
@@ -854,6 +873,15 @@ pub(in crate::api::routes) async fn put_settings(
             state
                 .db
                 .set_setting(crate::engine::goal::MAX_TURNS_KEY, &turns.to_string())?;
+        }
+        if let Some(keys) = &req.tavily_api_keys {
+            // Tavily 密钥：清洗后落 settings 表，并**立即重建进程级密钥池**（热生效）。
+            crate::tools::tavily::save_settings_keys(&state.db, keys)?;
+            crate::tools::tavily::set_settings_keys(keys.clone());
+            tracing::info!(
+                count = crate::tools::tavily::settings_keys().len(),
+                "Tavily 密钥已更新（密钥池已重建）"
+            );
         }
         Ok(())
     })();

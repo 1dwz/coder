@@ -4,12 +4,14 @@
 //!
 //! # 密钥来源（优先级从高到低，取第一个命中的来源）
 //!
-//! 1. 环境变量 `TAVILY_API_KEYS`（逗号 / 分号 / 换行分隔），或单数形式 `TAVILY_API_KEY`
-//! 2. 密钥目录（`*.txt`，每行一个密钥，文件名为标签）：
+//! 1. **设置层**：`settings` 表 `tavily_api_keys`（JSON 字符串数组；设置 → 扩展 → Tavily 密钥，
+//!    `PUT /api/settings` 保存后立即重建池）
+//! 2. 环境变量 `TAVILY_API_KEYS`（逗号 / 分号 / 换行分隔），或单数形式 `TAVILY_API_KEY`
+//! 3. 密钥目录（`*.txt`，每行一个密钥，文件名为标签）：
 //!    - 环境变量 `TAVILY_KEYS_DIR` 指定的目录
 //!    - 缺省 `<数据目录>/tavily-keys/`（`%APPDATA%\coder\tavily-keys`）
 //!
-//! **绝不打印密钥本身**：日志与状态文本只出现 `label`（文件名 / `env-1`）与错误消息。
+//! **绝不打印密钥本身**：日志与状态文本只出现 `label`（文件名 / `settings-1` / `env-1`）与错误消息。
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -173,8 +175,18 @@ impl KeyPool {
         pool
     }
 
-    /// 按来源优先级加载：显式环境变量列表 → 密钥目录。
-    pub fn load() -> Self {
+    /// 按来源优先级加载：设置层（`settings` 表）密钥 → 环境变量 → 密钥目录。
+    ///
+    /// 设置层列表非空时**独占**（与上游 pi 的 settings.keys > env > dir 同口径）；
+    /// 空列表（没配 / 用户清空）则回退到环境变量，再回退到目录。
+    pub fn load_with(settings_keys: &[String]) -> Self {
+        let mut pool = Self::empty();
+        for (i, raw) in settings_keys.iter().enumerate() {
+            pool.push_key(raw, &format!("settings-{}", i + 1));
+        }
+        if !pool.is_empty() {
+            return pool;
+        }
         let env_keys = std::env::var("TAVILY_API_KEYS")
             .ok()
             .filter(|s| !s.trim().is_empty())

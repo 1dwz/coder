@@ -1,5 +1,13 @@
 # 变更记录
 
+- **新增：Tavily 密钥进入正式设置（设置 → 扩展 → Tavily 密钥）（2026-12-28）**。
+
+  `settings` 表新键 `tavily_api_keys`（JSON 字符串数组）：`GET /api/settings` 回显、
+  `PUT /api/settings` 清洗后保存（去空白 / 丢空串 / 去重）并**立即重建进程级密钥池**
+  （不用重启；清空设置层则回退到 `TAVILY_API_KEYS` 环境变量 / `<数据目录>/tavily-keys/*.txt`）。
+  启动时 `boot::bootstrap` 把库里的密钥灌进密钥池的「设置层」缓存。前端在设置 → 扩展 新添
+  「Tavily 密钥」小节（textarea 一行一个 + 保存）。文档：`docs/CONFIGURATION.md` §1.1 / §6.5 / §8。
+
 - **新增：Tavily 网络能力 8 个内置工具（2026-12 从 pi 扩展整份移植）（2026-12-28）**。
 
   `tavily_search` / `tavily_extract` / `tavily_crawl` / `tavily_map` / `tavily_research` /

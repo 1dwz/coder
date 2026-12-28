@@ -3,6 +3,7 @@ import { useState } from 'react'
 
 import { api } from '../../../api/client'
 import { Hooks } from './Hooks'
+import { TavilyKeys } from './TavilyKeys'
 import { describeError, usePoll } from '../../../state/hooks'
 import type { McpServerRow, PluginRow } from '../../../api/types'
 import type { PluginUpsertBody } from '../../../api/types.extra'
@@ -276,6 +277,8 @@ export function Extensions({ sessionId, cwd }: { sessionId: string | null; cwd: 
           </>
         )}
       </section>
+
+      <TavilyKeys />
 
       <Hooks sessionId={sessionId} />
 

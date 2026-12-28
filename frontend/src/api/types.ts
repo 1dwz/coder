@@ -168,6 +168,8 @@ export type Settings = {
   goal_enabled: boolean
   goal_max_turns: number
   goal_max_token_budget: number
+  /** Tavily 多 API 密钥（`settings` 表 `tavily_api_keys`；设置 → 扩展 → Tavily 密钥编辑）。 */
+  tavily_api_keys: string[]
 }
 
 /** `PUT /api/settings` 的只写字段：`(base_url, model)` 引用（`discovery::ModelRef`）。 */
@@ -195,6 +197,7 @@ export type SettingsPatch = Partial<{
   goal_enabled: boolean
   goal_max_token_budget: number
   goal_max_turns: number
+  tavily_api_keys: string[]
 }> & { model_sync_removed?: ModelRef[] }
 
 /** 角色行（`routes/agents.rs::row`）。`groups_declared=false` 才是「不限制」。 */
