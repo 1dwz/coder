@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 
 import { api } from '../../../api/client'
 import { describeError, usePoll } from '../../../state/hooks'
-import { Button, Spinner } from '../../../components/kit'
+import { Button, Field, Spinner } from '../../../components/kit'
 
 export function TavilyKeys() {
   const { data, error, reload } = usePoll(() => api.settings(), [], 0)
@@ -64,14 +64,16 @@ export function TavilyKeys() {
         <>
           {err ? <p className="notice notice--err">{err}</p> : null}
           {notice ? <p className="notice">{notice}</p> : null}
-          <textarea
-            aria-label="Tavily API 密钥（一行一个）"
-            rows={4}
-            value={text}
-            disabled={busy}
-            spellCheck={false}
-            onChange={(e) => setText(e.target.value)}
-          />
+          <Field label="密钥列表（一行一个）">
+            <textarea
+              aria-label="Tavily API 密钥（一行一个）"
+              rows={4}
+              value={text}
+              disabled={busy}
+              spellCheck={false}
+              onChange={(e) => setText(e.target.value)}
+            />
+          </Field>
           <div className="set__actions" style={{ marginTop: 8 }}>
             <Button size="sm" disabled={busy} onClick={() => void save()}>
               保存
