@@ -27,7 +27,7 @@
 - 想知道**持久目标 `/goal`** → `CONFIGURATION.md` §2.15 + [`DESIGN-goal.md`](./DESIGN-goal.md)
   （复刻依据与原文：[`DESIGN-goal-qoder.md`](./DESIGN-goal-qoder.md)）
 - 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
-- 想用**现成的 claude / codex hook 脚本**（`PreToolUse` 拦命令、写文件后格式化、收尾前跑测试）→
+- 想用**hook 在固定时机跑自己的命令**（`PreToolUse` 拦命令、写文件后格式化、收尾前跑测试）→
   `CONFIGURATION.md` §3 + [`DESIGN-hooks.md`](./DESIGN-hooks.md)
 - 想把文档里的 Markdown 表格转成 CSV → [`USAGE-mdtable.md`](./USAGE-mdtable.md)（`cargo build -p mdtable` 产出 `mdtable.exe`）
 - 想知道**模型改完 `.ahk` 为什么会自动报语法错误** → [`DESIGN-ahk-lsp.md`](./DESIGN-ahk-lsp.md)
@@ -60,7 +60,7 @@
 | `DESIGN-prompt-injection-extract.md` | 规则与记忆的注入提取：frontmatter 键、四档短路判定、`render_for_prompt` 的实际拼装顺序与行形态、上限与静默淘汰 | 现状描述 |
 | `DESIGN-codex-parity.md` | codex 对标矩阵：12 个机制的差距分析与落点、两条「明确不做」的理由 | 设计依据 |
 | `DESIGN-ahk-lsp.md` | **AHK 静态诊断**：为什么内置语言服务而不是用机器上已装的扩展、为什么必须还原扩展的目录布局（少一个文件就静默误报）、协议层三条实测细节、一文件一进程、自动挂载点与上限 | 现状描述（2026-12-05 落地） |
-| `DESIGN-hooks.md` | **生命周期钩子（claude / codex 兼容）**：五个事件各能改变什么、配置形状与九个落点、多条 handler 的折叠判据、工具名与参数的**双向**翻译、有界性与整层开关、`GET /api/hooks` 观测、五件明确不做的事 | 现状描述（2026-12-07 落地） |
+| `DESIGN-hooks.md` | **生命周期钩子（Hooks）**：五个事件各能改变什么、配置形状与两处落点（只读 `<数据目录>/hooks.json` / `.coder/hooks.json`，不读 claude / codex / 插件配置）、多条 handler 的折叠判据、工具名与参数的**双向**翻译、有界性与整层开关、`GET /api/hooks` 观测、五件明确不做的事 | 现状描述（2026-12-07 落地；2026-12-28 收窄到本仓两处配置） |
 | `PLAN-locate-tool.md` | **待执行计划**：`locate_code` —— 主模型一次调用式代码定位，后端是「用途 `Locate` 绑免费小模型 + 一次性子会话」的最小工具循环；含契约、上限、校验、分步验收与回滚 | 待执行计划（2026-12-28 起草） |
 
 ## 命名约定

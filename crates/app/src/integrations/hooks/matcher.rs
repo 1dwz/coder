@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn 别名让claude名字命中本仓工具() {
-        // Bash 守卫必须拦住本仓的 run_command —— 这是「claude 插件直接可用」的核心一条。
+        // `Bash` 守卫必须拦住本仓的 run_command —— 这是「按 claude 工具名写的配置直接可用」的核心一条。
         let names = names_for("run_command");
         assert!(
             matches(Some("Bash"), &names),

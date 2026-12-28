@@ -1,8 +1,11 @@
-//! hook 配置的**发现与解析**：一份 JSON 形状，九个落点（[`candidates`] 的固定顺序）。
+//! hook 配置的**发现与解析**：一份 JSON 形状（沿用 claude hooks 语法），两个落点
+//! （[`candidates`] 的固定顺序）。
 //!
-//! # 为什么是「一份形状」
+//! # 为什么是这个形状
 //!
-//! claude 与 codex 的 hook 配置形状几乎逐字相同（codex 的 hooks 引擎直接照 claude 写的）：
+//! 只读本仓自己的两处配置（见下），但 JSON 形状、stdin/stdout 契约与工具名别名都沿用
+//! claude hooks 的语法（[`crate::integrations::hooks::matcher`] 做双向翻译）——
+//! 写 hook 的人不必为本仓另学一套。
 //!
 //! ```json
 //! { "hooks": { "PreToolUse": [ { "matcher": "Bash",
@@ -10,25 +13,14 @@
 //!   "disableAllHooks": false }
 //! ```
 //!
-//! 于是本仓只实现这一个解析器，然后用它读**所有**落点——用户已有的 `.claude/settings.json`
-//! 与 `.codex/hooks.json` 原样生效，不必改一个字。
-//!
-//! # 落点（全部生效，不互相覆盖）
+//! # 落点（只有本仓自己的两处；**不读** `.claude` / `.codex` 的配置，也不读插件里的 hook）
 //!
 //! ```text
-//! <用户主目录>/.claude/settings.json            claude 用户层
-//! <用户主目录>/.codex/hooks.json                codex 用户层
-//! $CODEX_HOME/hooks.json                        codex 用户层（设置了 CODEX_HOME 才读）
-//! %ProgramData%/OpenAI/Codex/hooks.json         codex 系统层（Windows 管理员下发）
-//! <数据目录>/hooks.json                         coder 用户层
-//!   ↑ 以上是「这台机器」
-//! <工作区>/.claude/settings.json                claude 项目层
-//! <工作区>/.claude/settings.local.json          claude 项目本地层（不进版本库）
-//! <工作区>/.codex/hooks.json                    codex 项目层
-//! <工作区>/.coder/hooks.json                    coder 项目层
+//! <数据目录>/hooks.json              coder 用户层
+//! <工作区>/.coder/hooks.json         coder 项目层
 //! ```
 //!
-//! **合并语义与 claude 一致：各层钩子都跑，同一条命令在多份文件里重复出现只跑一次**
+//! **两层钩子都跑，同一条命令在两份文件里重复出现只跑一次**
 //! （[`crate::integrations::hooks::HookSet`] 装配时去重）。不做「更具体那层覆盖」——那会让项目里
 //! 「加一条自己的 hook」意外关掉用户层的守卫，而两边都不报错。
 //!
@@ -41,14 +33,10 @@
 //! 不认识的 handler 类型（`http` / `mcp_tool` / `prompt` / `agent`）也记进
 //! [`Source::unsupported`] 并跳过——说清楚「配了但没跑」，而不是假装它有跑。
 //!
-//! # 两种文件形状
+//! # 文件形状
 //!
-//! 用户自己的配置（claude / codex / coder 落点）顶层有 `hooks` 包裹：
-//! `{ "hooks": { "PreToolUse": [...] } }`。插件的 `hooks/hooks.json` 也是这个形状
-//! （只是多一个可选的 `description` 键）。而**插件 manifest 的 inline `hooks` 字段没有包裹**
-//! ——它就是事件表本身（`{"PreToolUse": [...]}`）。所以本文件有两个入口：
-//! [`load_file`]（带包裹）与 [`load_events`]（裸事件表），共用同一个事件解析器
-//! [`parse_event_table`]。两处形状差异只在这里处理，下游只认 [`Source`]。
+//! 配置文件顶层有 `hooks` 包裹：`{ "hooks": { "PreToolUse": [...] } }`，由 [`load_file`] 读，
+//! 事件表交给 [`parse_event_table`]。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -63,19 +51,6 @@ pub const MAX_MATCHER_CHARS: usize = 512;
 pub const MAX_COMMAND_CHARS: usize = 4096;
 /// 单条 handler 的 `args` 个数上限（与 command 同量级的防滥用门槛）。
 pub const MAX_ARGS: usize = 64;
-
-/// 插件来源的一个 handler 要知道「自己属于哪个插件」：两个路径变量由它算出来。
-///
-/// 两个字段一起走而不是只传 root，因为 `CLAUDE_PLUGIN_DATA` 的目录名是
-/// 「插件 id 把非 `[A-Za-z0-9_-]` 换成 `-`」，从 root 反推不回去（root 是
-/// `cache/<marketplace>/<name>/<version>`，与 id 不同构）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginRef {
-    /// 插件根：`${CLAUDE_PLUGIN_ROOT}`。
-    pub root: PathBuf,
-    /// 插件数据目录：`${CLAUDE_PLUGIN_DATA}`。
-    pub data: PathBuf,
-}
 
 /// 一个 hook handler。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,12 +74,6 @@ pub struct Handler {
     /// 缺省（`false`）与 claude 一致：失败算「非阻塞错误」，动作照常进行。
     /// 守卫型 hook 必须显式打开它，否则脚本写错路径就成了一条永远放行的门。
     pub on_failure_block: bool,
-    /// 这条 handler 来自哪个插件；非插件来源是 `None`。
-    ///
-    /// 用途只有一件：执行时把 `CLAUDE_PLUGIN_ROOT` / `CLAUDE_PLUGIN_DATA` 指向真实路径。
-    /// 插件里的 hook 脚本 100% 靠这两个变量找自己的文件，给空串等于让它们全部失败
-    /// （而失败缺省不阻塞 = 静默不生效）。
-    pub plugin: Option<PluginRef>,
 }
 
 impl Handler {
@@ -130,7 +99,7 @@ pub struct Group {
 #[derive(Debug, Clone)]
 pub struct Source {
     pub path: PathBuf,
-    /// 层名。`&'static str` 曾够用，插件来源要带插件 id（运行期才知道），故改成 `String`。
+    /// 层名（`user:coder` / `project:coder`）。
     pub layer: String,
     /// 事件名 → matcher 组。键是本仓认识的 5 个事件之一（大小写按 claude 原样）。
     pub groups: BTreeMap<String, Vec<Group>>,
@@ -148,8 +117,7 @@ pub struct Source {
 
 impl Source {
     /// 一份空来源：`path` / `layer` 先定下来，解析过程往里填 [`Source::groups`] 与
-    /// 诊断（`errors` / `unsupported`）。两个入口（[`load_file`] / [`load_events`]）共用它，
-    /// 免得字段初始化各写一份、日后加字段只改一处。
+    /// 诊断（`errors` / `unsupported`）。
     fn new(path: PathBuf, layer: &str) -> Self {
         Self {
             path,
@@ -193,61 +161,21 @@ pub fn default_timeout_ms(event: &str) -> u64 {
 
 /// 候选项：`(路径, 层名)`。顺序固定（用户层在前，项目层在后），日志与接口按它排。
 ///
-/// codex 的四个真实落点（官方文档）：`~/.codex/hooks.json`、项目内 `.codex/hooks.json`、
-/// `$CODEX_HOME/hooks.json`，以及 Windows 的 `%ProgramData%\OpenAI\Codex\hooks.json`。
-/// **不读** `.codex/config.toml` 里的内联 `[hooks]` 表（TOML 解析是另一件事）。
-///
-/// 插件自带的 hooks（`<插件根>/hooks/hooks.json` 与 manifest 的 `hooks` 字段）
-/// **不在这里**：它们的启用状态要先看 `enabledPlugins`，不是「文件存在就生效」。
-/// 那一层在 [`crate::integrations::hooks::plugins`]：它把每个启用插件的 hooks 也解成 [`Source`]，
-/// 与本函数的落点一起交给 [`crate::integrations::hooks::HookSet`] 装配。
+/// 只有本仓自己的两处：`<数据目录>/hooks.json` 与 `<工作区>/.coder/hooks.json`。
+/// **不读** `.claude/` / `.codex/` 的配置（claude / codex / 外部工具的那几份）也不读插件里的 hook。
 pub fn candidates(cwd: &str) -> Vec<(PathBuf, &'static str)> {
-    let mut out: Vec<(PathBuf, &'static str)> = Vec::new();
-    if let Some(home) = user_home() {
-        out.push((home.join(".claude").join("settings.json"), "user:claude"));
-        out.push((home.join(".codex").join("hooks.json"), "user:codex"));
-    }
-    // `CODEX_HOME` 一旦设置，codex 的用户级文件就在它下面（官方文档写明了这一条）。
-    if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-        out.push((PathBuf::from(dir).join("hooks.json"), "user:codex-home"));
-    }
-    // Windows 上的系统级 hooks.json（管理员下发）：只在 Windows 下存在，不存在就是 None。
-    if let Some(pd) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
-        out.push((
-            PathBuf::from(pd)
-                .join("OpenAI")
-                .join("Codex")
-                .join("hooks.json"),
-            "system:codex",
-        ));
-    }
-    out.push((
-        crate::platform::paths::data_dir().join("hooks.json"),
-        "user:coder",
-    ));
     let root = Path::new(cwd);
-    out.push((root.join(".claude").join("settings.json"), "project:claude"));
-    out.push((
-        root.join(".claude").join("settings.local.json"),
-        "project:claude-local",
-    ));
-    out.push((root.join(".codex").join("hooks.json"), "project:codex"));
-    out.push((
-        root.join(crate::platform::paths::PROJECT_CONFIG_DIR)
-            .join("hooks.json"),
-        "project:coder",
-    ));
-    out
-}
-
-/// 用户主目录（与 `paths` 同口径：`USERPROFILE` 优先，其次 `HOME`）。
-///
-/// 插件的落点（[`crate::integrations::hooks::plugins`]）也读它——一份判据只许一处实现。
-pub(super) fn user_home() -> Option<PathBuf> {
-    let v = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()?;
-    (!v.trim().is_empty()).then(|| PathBuf::from(v))
+    vec![
+        (
+            crate::platform::paths::data_dir().join("hooks.json"),
+            "user:coder",
+        ),
+        (
+            root.join(crate::platform::paths::PROJECT_CONFIG_DIR)
+                .join("hooks.json"),
+            "project:coder",
+        ),
+    ]
 }
 
 /// 读并解析一个落点。文件不存在 → `None`（不是错误：绝大多数工作区没有 hook 配置）。
@@ -287,31 +215,12 @@ pub fn load_file(path: &Path, layer: &str) -> Option<Source> {
         src.errors.push("`hooks` 必须是对象".into());
         return Some(src);
     };
-    parse_event_table(&mut src, events, None);
+    parse_event_table(&mut src, events);
     Some(src)
 }
 
-/// 读一份**裸事件表**（没有 `hooks` 包裹）——插件 manifest 的 inline `hooks` 字段就是这个形状。
-///
-/// 与 [`load_file`] 共用 [`parse_event_table`]：两处的「哪个事件 / 哪个字段不认识」判据
-/// 只许有一份，否则插件里的配置与本仓自己的配置会得到不同的对待。
-pub fn load_events(
-    events: &serde_json::Map<String, serde_json::Value>,
-    label: PathBuf,
-    layer: &str,
-    plugin: Option<&PluginRef>,
-) -> Source {
-    let mut src = Source::new(label, layer);
-    parse_event_table(&mut src, events, plugin);
-    src
-}
-
-/// 事件表 → [`Source::groups`]。`plugin` 非空时逐条写进 [`Handler`]（供执行期取插件路径）。
-fn parse_event_table(
-    src: &mut Source,
-    events: &serde_json::Map<String, serde_json::Value>,
-    plugin: Option<&PluginRef>,
-) {
+/// 事件表 → [`Source::groups`]。
+fn parse_event_table(src: &mut Source, events: &serde_json::Map<String, serde_json::Value>) {
     for (event, value) in events {
         if !SUPPORTED_EVENTS.contains(&event.as_str()) {
             src.unsupported
@@ -351,7 +260,7 @@ fn parse_event_table(
                     }
                     break;
                 }
-                match parse_handler(event, h, plugin) {
+                match parse_handler(event, h) {
                     Ok(handler) => {
                         // 认识但**未实现**的字段：它们都会改变行为（`commandWindows` 是「Windows 上
                         // 换一条命令」、「 `if` 是「只在命令匹配时才跑」），静静吃掉比报错危险，
@@ -385,20 +294,6 @@ fn parse_event_table(
     }
 }
 
-/// 把一份已解析的配置标记为「来自某个插件」：逐条 handler 写入 [`PluginRef`]。
-///
-/// 为什么不在 [`load_file`] 里带参数：那个函数还服务用户自己的落点（那里的 handler 没有插件根）。
-/// 插件只是「先读文件、再标来源」——两件事分开，用户配置的签名不会因为插件而变脏。
-pub fn attach_plugin(src: &mut Source, plugin: &PluginRef) {
-    for groups in src.groups.values_mut() {
-        for g in groups.iter_mut() {
-            for h in g.handlers.iter_mut() {
-                h.plugin = Some(plugin.clone());
-            }
-        }
-    }
-}
-
 /// 解析失败的两种形态：**不支持**（说清是哪类）与**写坏了**（说清哪条）。
 #[derive(Debug)]
 enum Unsupported {
@@ -423,11 +318,7 @@ pub const UNSAFE_TO_IGNORE_FIELDS: &[&str] = &[
     "rewakeSummary",
 ];
 
-fn parse_handler(
-    event: &str,
-    h: &serde_json::Value,
-    plugin: Option<&PluginRef>,
-) -> Result<Handler, Unsupported> {
+fn parse_handler(event: &str, h: &serde_json::Value) -> Result<Handler, Unsupported> {
     let kind = h
         .get("type")
         .and_then(|v| v.as_str())
@@ -494,7 +385,6 @@ fn parse_handler(
         timeout_ms,
         detached,
         on_failure_block,
-        plugin: plugin.cloned(),
     })
 }
 
@@ -589,7 +479,7 @@ mod tests {
         // 截断会把命令变成另一条命令并照样执行 —— 比不跑危险得多。
         let long = "x".repeat(MAX_COMMAND_CHARS + 1);
         let h = serde_json::json!({ "type": "command", "command": long });
-        match parse_handler("PreToolUse", &h, None) {
+        match parse_handler("PreToolUse", &h) {
             Err(Unsupported::Bad(msg)) => assert!(msg.contains("已跳过"), "{msg}"),
             other => panic!("超长命令必须被拒绝: {other:?}"),
         }
@@ -598,7 +488,7 @@ mod tests {
     #[test]
     fn 非command类型进unsupported而不是errors() {
         let h = serde_json::json!({ "type": "http", "url": "http://x" });
-        match parse_handler("PreToolUse", &h, None) {
+        match parse_handler("PreToolUse", &h) {
             Err(Unsupported::Kind(k)) => assert_eq!(k, "http"),
             _ => panic!("http 型应归「不支持」"),
         }
@@ -619,16 +509,13 @@ mod tests {
             "args": ["/d", "/v:off", "/c", "echo hi"],
             "timeout": 10
         });
-        let parsed = parse_handler("PreToolUse", &h, None).expect("合法配置必须解析成功");
+        let parsed = parse_handler("PreToolUse", &h).expect("合法配置必须解析成功");
         assert_eq!(parsed.command, "C:\\windows\\System32\\cmd.exe");
         assert_eq!(parsed.args, vec!["/d", "/v:off", "/c", "echo hi"]);
         assert_eq!(parsed.timeout_ms, 10_000);
         // 缺 args 的旧形状不受影响（仍走 shell）。
         let plain = serde_json::json!({ "type": "command", "command": "echo hi" });
-        assert!(parse_handler("PreToolUse", &plain, None)
-            .unwrap()
-            .args
-            .is_empty());
+        assert!(parse_handler("PreToolUse", &plain).unwrap().args.is_empty());
     }
 
     /// `args` 形状坏了整条拒绝并点名，不静默丢字段。
@@ -641,7 +528,7 @@ mod tests {
             serde_json::json!({"command":"x","args":[1,2]}),
             serde_json::json!({"command":"x","args":["ok",{"a":1}]}),
         ] {
-            match parse_handler("PreToolUse", &bad, None) {
+            match parse_handler("PreToolUse", &bad) {
                 Err(Unsupported::Bad(msg)) => assert!(msg.contains("args"), "{msg}"),
                 other => panic!("坏 args 必须被拒绝: {other:?}"),
             }
@@ -651,7 +538,7 @@ mod tests {
             "args": (0..=MAX_ARGS).map(|i| format!("a{i}")).collect::<Vec<_>>()
         });
         assert!(matches!(
-            parse_handler("PreToolUse", &too_many, None),
+            parse_handler("PreToolUse", &too_many),
             Err(Unsupported::Bad(_))
         ));
     }
@@ -675,7 +562,7 @@ mod tests {
             ]
         });
         let mut src = Source::new(PathBuf::from("test.json"), "test");
-        parse_event_table(&mut src, value.as_object().unwrap(), None);
+        parse_event_table(&mut src, value.as_object().unwrap());
 
         assert_eq!(
             src.handler_count(),

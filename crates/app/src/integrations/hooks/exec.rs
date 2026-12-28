@@ -84,8 +84,7 @@ pub async fn run(
     // 实际超时 = min(handler 自己的 timeout, 本事件的剩余预算)：
     // 单条 hook 守时还不够，32 条各跑 600 秒同样能把一次工具调用拖成几小时。
     let timeout_ms = handler.timeout_ms.min(budget_ms.max(1));
-    // claude 契约里的三个占位符变量。插件来源的两条由 [`Handler::plugin`] 给出；
-    // 非插件来源填空串（而不是编一个路径）。
+    // 占位符变量：`CLAUDE_PROJECT_DIR`（hook 脚本拿工作区根的口径，与 claude 同名）。
     // 路径统一交给 [`shell_path`]：POSIX shell 必须用正斜杠（Windows 的 `C:\x` 在 bash 里
     // 会被当成转义序列，变成 `C:x`），PowerShell 保留反斜杠。
     // 直接执行形态（args 非空）不经 shell：环境变量与占位符值都用原生路径。
@@ -96,47 +95,15 @@ pub async fn run(
     } else {
         shell_path(cwd, sh.is_powershell)
     };
-    let plugin_root = handler.plugin.as_ref().map(|p| {
-        if direct {
-            native_path(&p.root)
-        } else {
-            shell_path(&p.root, sh.is_powershell)
-        }
-    });
-    let plugin_data = handler.plugin.as_ref().map(|p| {
-        if direct {
-            native_path(&p.data)
-        } else {
-            shell_path(&p.data, sh.is_powershell)
-        }
-    });
     let mut env = serde_json::Map::new();
     env.insert(
         "CLAUDE_PROJECT_DIR".into(),
         serde_json::Value::String(project_dir.clone()),
     );
-    env.insert(
-        "CLAUDE_PLUGIN_ROOT".into(),
-        serde_json::Value::String(plugin_root.clone().unwrap_or_default()),
-    );
-    env.insert(
-        "CLAUDE_PLUGIN_DATA".into(),
-        serde_json::Value::String(plugin_data.clone().unwrap_or_default()),
-    );
-    // 命令行里的 `${CLAUDE_PLUGIN_ROOT}`：**正常路径继续内联展开**（兼容所有旧插件脚本，
-    // 含单引号包裹占位符的写法）；值里含 `$` / 反引号 / 引号 / 换行等 shell 元字符时
-    // 改为安全变量引用，防止目录名里的 `$()` 被 shell 当代码执行（注入）。
-    let vars = [
-        ("CLAUDE_PROJECT_DIR", project_dir.as_str()),
-        (
-            "CLAUDE_PLUGIN_ROOT",
-            plugin_root.as_deref().unwrap_or_default(),
-        ),
-        (
-            "CLAUDE_PLUGIN_DATA",
-            plugin_data.as_deref().unwrap_or_default(),
-        ),
-    ];
+    // 命令行里的 `${CLAUDE_PROJECT_DIR}`：**正常路径继续内联展开**（兼容旧脚本的写法）；
+    // 值里含 `$` / 反引号 / 引号 / 换行等 shell 元字符时改为安全变量引用，防止
+    // 目录名里的 `$()` 被 shell 当代码执行（注入）。
+    let vars = [("CLAUDE_PROJECT_DIR", project_dir.as_str())];
     let mut cmd = if direct {
         // 直接执行形态（`command` + `args`，orca 等外部工具生成的配置）：
         // **不经过任何 shell**——args 逐个作为独立 argv 传入，没有转义/注入面，
@@ -388,14 +355,13 @@ mod tests {
             timeout_ms: 10_000,
             detached: false,
             on_failure_block: false,
-            plugin: None,
         }
     }
 
-    /// 只展开本仓认的三个变量，其余**原样**留给 shell：
+    /// 只展开传入 `vars` 里列出的变量，其余**原样**留给 shell：
     /// `${HOME}` / `$!` 被动一下就变成另一条命令。
     #[test]
-    fn 占位符只展开本仓认的三条() {
+    fn 占位符只展开传入的变量其余原样留给shell() {
         let sh = ShellInfo {
             program: std::path::PathBuf::from("bash"),
             flag: "-c",
@@ -403,11 +369,8 @@ mod tests {
             is_powershell: false,
         };
         let got = expand_placeholders(
-            r#"bash "${CLAUDE_PLUGIN_ROOT}/h.sh" "$CLAUDE_PLUGIN_DATA" "${HOME}" $!"#,
-            &[
-                ("CLAUDE_PLUGIN_ROOT", "C:/p/root"),
-                ("CLAUDE_PLUGIN_DATA", "C:/p/data"),
-            ],
+            r#"bash "${HOOK_DIR}/h.sh" "$HOOK_DATA" "${HOME}" $!"#,
+            &[("HOOK_DIR", "C:/p/root"), ("HOOK_DATA", "C:/p/data")],
             &sh,
         );
         assert_eq!(got, r#"bash "C:/p/root/h.sh" "C:/p/data" "${HOME}" $!"#);
@@ -437,7 +400,7 @@ mod tests {
         );
         assert_eq!(got, r#"bash "${CLAUDE_PROJECT_DIR}/run.sh""#);
 
-        // 正常路径仍内联（旧插件脚本周到）
+        // 正常路径仍内联（兼容旧脚本的写法）
         let normal = expand_placeholders(
             r#"bash "${CLAUDE_PROJECT_DIR}/run.sh""#,
             &[("CLAUDE_PROJECT_DIR", "C:/Users/me/proj")],
@@ -452,11 +415,11 @@ mod tests {
             is_powershell: true,
         };
         let got_ps = expand_placeholders(
-            r#"& "${CLAUDE_PLUGIN_ROOT}/h.ps1""#,
-            &[("CLAUDE_PLUGIN_ROOT", r"C:\repo$(calc)")],
+            r#"& "${CLAUDE_PROJECT_DIR}/h.ps1""#,
+            &[("CLAUDE_PROJECT_DIR", r"C:\repo$(calc)")],
             &ps,
         );
-        assert_eq!(got_ps, r#"& "${env:CLAUDE_PLUGIN_ROOT}/h.ps1""#);
+        assert_eq!(got_ps, r#"& "${env:CLAUDE_PROJECT_DIR}/h.ps1""#);
         assert!(!got_ps.contains("calc"));
 
         let cmd = ShellInfo {
@@ -467,11 +430,11 @@ mod tests {
         };
         assert_eq!(
             expand_placeholders(
-                "%CLAUDE_PLUGIN_ROOT%\\h.cmd",
-                &[("CLAUDE_PLUGIN_ROOT", r"C:\a&b")],
+                "%CLAUDE_PROJECT_DIR%\\h.cmd",
+                &[("CLAUDE_PROJECT_DIR", r"C:\a&b")],
                 &cmd
             ),
-            "%CLAUDE_PLUGIN_ROOT%\\h.cmd"
+            "%CLAUDE_PROJECT_DIR%\\h.cmd"
         );
     }
 

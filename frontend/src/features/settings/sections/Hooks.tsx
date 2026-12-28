@@ -1,14 +1,13 @@
 /**
  * 设置 → 扩展 → 生命周期钩子：`GET /api/hooks` 的只读投影。
  *
- * 为什么要有它：hook 的失败形态几乎全是静默的（落点不对、matcher 拼错、脚本路径不存在、
- * 插件装了未启用）。这里不重算任何判据，只把服务端 `HookSet::describe()` 的读数摊开；
- * `plugins` 与 `sources` 是两份读数（停用插件只在 `plugins` 里），两边都必须显示。
+ * 为什么要有它：hook 的失败形态几乎全是静默的（落点不对、matcher 拼错、脚本路径不存在）。
+ * 这里不重算任何判据，只把服务端 `HookSet::describe()` 的读数摊开（`sources` 一份）。
  * 只读展示，不执行任何 hook。
  */
 import { api } from '../../../api/client'
 import { usePoll } from '../../../state/hooks'
-import type { HookItemRow, HookMatcherRow, HookPluginRow, HookSourceRow } from '../../../api/types'
+import type { HookItemRow, HookMatcherRow, HookSourceRow } from '../../../api/types'
 import { Badge, Button, Spinner } from '../../../components/kit'
 
 function matcherLabel(matcher: string | null): string {
@@ -50,6 +49,7 @@ function MatcherGroup({ group }: { group: HookMatcherRow }) {
   )
 }
 
+
 function SourceLine({ s }: { s: HookSourceRow }) {
   return (
     <div className="set__row">
@@ -76,31 +76,6 @@ function SourceLine({ s }: { s: HookSourceRow }) {
       {s.disableAllHooks === true ? <Badge tone="err">本层已关闭</Badge> : null}
       {s.errors.length > 0 ? <Badge tone="err">{s.errors.length} 个错误</Badge> : null}
       {s.unsupported.length > 0 ? <Badge tone="warn">{s.unsupported.length} 项未生效</Badge> : null}
-    </div>
-  )
-}
-
-function PluginLine({ p }: { p: HookPluginRow }) {
-  return (
-    <div className="set__row">
-      <div className="set__rowmain">
-        <div className="set__rowtitle">
-          {p.name || p.id}
-          {p.name && p.name !== p.id ? <span className="set__rowhint"> · id：{p.id}</span> : null}
-        </div>
-        <div className="set__rowhint">{p.reason || (p.enabled ? '已启用' : '已停用')}</div>
-        <div className="set__rowhint">
-          {p.handlers} 个 handler
-          {p.sources.length > 0 ? ` · 来源：${p.sources.join('；')}` : ' · 没有来源文件'}
-        </div>
-        <div className="set__rowhint mono">{p.root}</div>
-        {p.unsupported.map((u, i) => (
-          <p className="notice notice--warn" key={`puns-${i}`}>
-            未生效：{u}
-          </p>
-        ))}
-      </div>
-      <Badge tone={p.enabled ? 'ok' : 'err'}>{p.enabled ? '已启用' : '已停用'}</Badge>
     </div>
   )
 }
@@ -175,21 +150,6 @@ export function Hooks({ sessionId }: { sessionId: string | null }) {
               <p className="set__rowhint">没有读到任何 hook 配置文件</p>
             ) : (
               data.sources.map((s, i) => <SourceLine key={`${s.layer}:${s.path}:${i}`} s={s} />)
-            )}
-          </div>
-
-          <div className="invg">
-            <div className="invg__head">
-              <span className="invg__name">插件（plugins）</span>
-              <span className="card__meta">{data.plugins.length}</span>
-            </div>
-            <p className="set__rowhint">
-              sources 只含已启用插件的文件；停用插件只在这里出现。
-            </p>
-            {data.plugins.length === 0 ? (
-              <p className="set__rowhint">没有发现 hook 插件</p>
-            ) : (
-              data.plugins.map((p, i) => <PluginLine key={`${p.id}:${i}`} p={p} />)
             )}
           </div>
         </>

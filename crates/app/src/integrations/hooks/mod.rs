@@ -1,4 +1,4 @@
-//! 生命周期 hook：**让用户已有的 claude / codex hook 脚本在本仓原样生效**。
+//! 生命周期 hook：**在固定时机跑用户配置的命令型 hook，并按它的回答改变宿主行为**。
 //!
 //! # 这个子系统回答什么
 //!
@@ -15,8 +15,8 @@
 //!
 //! | 维度 | 对齐对象 |
 //! |---|---|
-//! | 配置文件与落点 | claude `.claude/settings.json`（含 `settings.local.json`）、codex `.codex/hooks.json`、coder `.coder/hooks.json` 与 `<数据目录>/hooks.json` |
-//! | 配置形状 | 三者同一个形状：`hooks.<事件>[] = { matcher, hooks: [{ type, command, args?, timeout, async, onFailure }] }（`args` 非空时直接执行、不经 shell） |
+//! | 配置文件与落点 | 只有本仓自己的两处：`<数据目录>/hooks.json` 与 `.coder/hooks.json`（**不读** `.claude` / `.codex` 的配置，也不读插件里的 hook） |
+//! | 配置形状 | 沿用 claude hooks 语法：`hooks.<事件>[] = { matcher, hooks: [{ type, command, args?, timeout, async, onFailure }] }（`args` 非空时直接执行、不经 shell） |
 //! | stdin | claude 的公共字段（`session_id` / `cwd` / `hook_event_name` / `tool_name` / `tool_input` / `tool_use_id` / `tool_response` / `prompt` / `stop_hook_active` / `last_assistant_message`），另加一个 `coder` 子对象带本仓真实名（由 [`HookSet::base_payload`] / [`HookSet::tool_payload`] 构造） |
 //! | stdout | `decision: "block"` + `reason`、`hookSpecificOutput.permissionDecision` + `permissionDecisionReason` + `additionalContext` + `updatedInput`、`systemMessage`、`continue: false` |
 //! | 退出码 | `0` 成功、`2` 阻塞、其它 = 非阻塞错误 |
@@ -62,7 +62,6 @@ use std::sync::OnceLock;
 pub mod config;
 pub mod exec;
 pub mod matcher;
-pub mod plugins;
 
 pub use config::{Handler, Source};
 
@@ -179,8 +178,6 @@ pub struct HookSet {
     groups: EventGroups,
     /// 读到的配置来源（含坏文件与不支持的项），供 `GET /api/hooks` 与启动日志点名。
     sources: Vec<Source>,
-    /// 发现的插件（含停用的那个）——「装了插件却没生效」的答案就在这里。
-    plugins: Vec<plugins::Plugin>,
     /// 全局开关：任一来源写了 `disableAllHooks: true` 且没有更高层写 `false` 时整层关闭。
     disabled: bool,
     /// handler 总数（去重后）。
@@ -188,36 +185,28 @@ pub struct HookSet {
 }
 
 impl HookSet {
-    /// 装配：读全部落点、去重、过滤到本仓支持的 5 个事件。
+    /// 装配：读两个落点、去重、过滤到本仓支持的 5 个事件。
     ///
-    /// 去重键是 `(事件, matcher, command)`：同一条命令在 `.claude/settings.json` 与
-    /// `.codex/hooks.json` 里各写一份（用户从 claude 迁到 codex 时的常见形态）不该跑两遍。
+    /// 去重键是 `(事件, matcher, command+args)`：同一条命令在用户层与项目层各写一份
+    /// 不该跑两遍。
     pub fn load(cwd: &str) -> Self {
-        Self::assemble(cwd, config::candidates(cwd), plugins::discover(cwd))
+        Self::assemble(cwd, config::candidates(cwd))
     }
 
-    /// 装配的**可测入口**：落点由调用方给出，**不读插件**。
+    /// 装配的**可测入口**：落点由调用方给出。
     ///
     /// 生产路径永远经 [`HookSet::load`]；测试必须能指定落点，否则任何用例都会读到
-    /// 真实用户主目录里的 `~/.claude/settings.json`——测试结果取决于开发机的个人配置。
-    ///
-    /// 插件同理，而且更严重：插件发现读的是 `<用户主目录>/.claude/plugins`，**与 cwd 无关**，
-    /// 临时目录隔离不了它。所以插件装配只在 [`HookSet::load`] 里接，本入口的用例断言的是
-    /// 「落点解析与折叠」这一层；插件那一层的用例在 [`plugins`] 与真实 `/api/hooks` 读数里。
+    /// 真实数据目录与工作区里的 `hooks.json`——测试结果取决于开发机的个人配置。
     #[cfg(test)]
     pub fn load_from(cwd: &str, files: Vec<(std::path::PathBuf, &'static str)>) -> Self {
-        Self::assemble(cwd, files, Vec::new())
+        Self::assemble(cwd, files)
     }
 
-    fn assemble(
-        cwd: &str,
-        files: Vec<(std::path::PathBuf, &'static str)>,
-        plugin_list: Vec<plugins::Plugin>,
-    ) -> Self {
+    fn assemble(cwd: &str, files: Vec<(std::path::PathBuf, &'static str)>) -> Self {
         let shell = hook_shell();
         let mut sources: Vec<Source> = Vec::new();
-        // `disableAllHooks` 三态折叠：按装配顺序（用户层 → 项目层）**后者覆盖前者**，
-        // 与 claude 的优先级一致——项目里写 `false` 能推翻用户层的 `true`。
+        // `disableAllHooks` 三态折叠：按装配顺序（用户层 → 项目层）**后者覆盖前者**——
+        // 项目里写 `false` 能推翻用户层的 `true`。
         // 用 `Option<bool>` 而不是 `bool`：只有「没写这个键」与「明确写 false」可区分，
         // 才谈得上覆盖；`bool` 会把两者压成同一个值，于是用户层的 true 永远关不掉。
         let mut disable: Option<bool> = None;
@@ -228,11 +217,6 @@ impl HookSet {
                 }
                 sources.push(src);
             }
-        }
-        // 插件源排最后：它们的 `disable_all` 已在 `plugins` 里置 None（插件无权开关全局 hook），
-        // 所以不会顶着用户层的 `true`。启用的插件在这里解成 Source，停用的连解析都不做。
-        for p in &plugin_list {
-            sources.extend(p.sources.iter().cloned());
         }
         let mut disabled = disable == Some(true);
         if std::env::var("CODER_DISABLE_HOOKS").ok().as_deref() == Some("1") {
@@ -287,15 +271,14 @@ impl HookSet {
                 files = sources.iter().filter(|s| s.handler_count() > 0).count(),
                 events = groups.len(),
                 shell = %shell.name,
-                "hook 层已装配（claude / codex / coder 三处配置同一个形状）"
+                "hook 层已装配"
             );
-            // 装配了 hook 但在跑 PowerShell：用户的 claude / codex 脚本几乎都是 POSIX 写法，
-            // 会在这一层静默失败（`exit 1` → 缺省不阻塞 → 看起来“没生效”）。
+            // 装配了 hook 但在跑 PowerShell：hook 脚本若是 POSIX（bash）写法就静默失败。
             // 这是唯一能在「跑起来之前」把这个错配说出来的地方。
             if shell.is_powershell {
                 tracing::warn!(
                     shell = %shell.program.display(),
-                    "hook 将用 PowerShell 执行，但 claude / codex 的 hook 脚本通常是 POSIX（bash）写法：本机未找到非 WSL 的 bash.exe，这类脚本可能全部静默不生效。守卫型 hook 请显式写 onFailure=block，或安装 Git for Windows"
+                    "hook 将用 PowerShell 执行，但 POSIX（bash）写法的脚本在这种 shell 下会静默失败：本机未找到非 WSL 的 bash.exe，请安装 Git for Windows，或给守卫型 hook 显式写 onFailure=block"
                 );
             }
         }
@@ -313,7 +296,6 @@ impl HookSet {
             shell,
             groups,
             sources,
-            plugins: plugin_list,
             disabled,
             total,
         }
@@ -365,18 +347,6 @@ impl HookSet {
                 "disableAllHooks": s.disable_all,
                 "errors": s.errors,
                 "unsupported": s.unsupported,
-            })).collect::<Vec<_>>(),
-            // 插件单独一段：它回答的是「装了插件为什么没跑起来」，
-            // 而 `sources` 只包含**已启用**插件的文件，停用的那个在那里根本看不到。
-            "plugins": self.plugins.iter().map(|p| serde_json::json!({
-                "id": p.id,
-                "name": p.name,
-                "root": p.root.display().to_string(),
-                "enabled": p.enabled,
-                "reason": p.reason,
-                "handlers": p.sources.iter().map(|s| s.handler_count()).sum::<usize>(),
-                "sources": p.sources.iter().map(|s| s.path.display().to_string()).collect::<Vec<_>>(),
-                "unsupported": p.sources.iter().flat_map(|s| s.unsupported.clone()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })
     }

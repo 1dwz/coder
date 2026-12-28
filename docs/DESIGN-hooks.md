@@ -1,22 +1,23 @@
-# 生命周期钩子（claude / codex 兼容）
+# 生命周期钩子（Hooks）
 
-**时效定位**：**现状描述**（2026-12-07 落地）。外部契约取证于 2026-12-06 的
-claude hooks 官方参考（`code.claude.com/docs/en/hooks`）与 codex 的 hooks 说明；
-本仓侧的判据以代码为准（`crates/app/src/integrations/hooks/`，按符号名寻址，不引行号）。
+**时效定位**：**现状描述**（2026-12-07 落地；2026-12-28 起只读本仓自己的两处配置，
+**不加载** claude / codex 的 hook 配置与 claude 插件里的 hook）。外部契约取证于 2026-12-06 的
+claude hooks 官方参考（`code.claude.com/docs/en/hooks`）；本仓侧的判据以代码为准
+（`crates/app/src/integrations/hooks/`，按符号名寻址，不引行号）。
 
 ## 1. 要解决的问题
 
-用户已经在用 claude code / codex，手里有一批 hook 脚本：拦 `rm -rf` 的
-`PreToolUse`、写完文件自动格式化的 `PostToolUse`、收尾时「测试不过不许停」的 `Stop`。
-换到本仓，这些东西**不该重写一遍**。判据因此不是「我们自己发明一套 hook 机制」，而是
-「**把它们的配置与脚本原样吃下来**」。
+hook 让你在宿主自己的固定时机（收到提示词、工具调用前后、本轮收尾）跑自己的命令，
+并按它的回答改变宿主行为：拦 `rm -rf` 的 `PreToolUse`、写完文件自动格式化的 `PostToolUse`、
+收尾时「测试不过不许停」的 `Stop`。
 
 于是：
 
-- 配置形状与落点按 claude / codex 原样（`.claude/settings.json`、`.claude/settings.local.json`、
-  `.codex/hooks.json`，另加本仓自己的 `.coder/hooks.json` 与 `<数据目录>/hooks.json`）；
-- 输入输出按 claude 的契约（stdin JSON、stdout JSON、`0` / `2` 退出码语义）；
-- 工具名与参数形状**双向翻译**（这是本子系统唯一的「本仓特有」部分）。
+- 配置**只**来自本仓自己的两处：`<数据目录>/hooks.json`（用户层）与 `<工作区>/.coder/hooks.json`
+  （项目层）。**不读** `.claude` / `.codex` 的配置，也不读 claude 插件（plugin）里的 hook；
+- 配置形状、输入输出沿用 claude hooks 的语法与契约（stdin JSON、stdout JSON、
+  `0` / `2` 退出码语义）；
+- 工具名与参数形状**双向翻译**（`hooks::matcher`，这是本子系统唯一「本仓特有」的部分）。
 
 ## 2. 生命周期与落点
 
@@ -109,47 +110,12 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, args?, timeout, async, o
 - 整层开关：任一配置文件写 `disableAllHooks: true`（更具体的层写 `false` 可推翻），
   或进程环境变量 `CODER_DISABLE_HOOKS=1`。
 
-### 6.1 插件（plugin）里的 hook
+### 6.1 插件（plugin）里的 hook：不加载（2026-12-28 起）
 
-插件是「一层装了就能用的 hook 包」，与用户自己的配置不同：**装了但被关掉的插件一条都不该跑**。
-实现在 `hooks::plugins`，三件事分开：发现（磁盘上有谁）、判定（谁被启用）、解析（启用者的 hook 长什么样）。
-
-**hooks 的三条来源**（官方 `plugin.json` 契约，2026-12-07 实测两个都不缺）：
-
-| 来源 | 形状 |
-| --- | --- |
-| `<插件根>/hooks/hooks.json` | 顶层有 `hooks` 包裹（可另有 `description`） |
-| manifest `hooks` 里的 `.json` 路径 | 同上；路径必须 `./` 开头、不得含 `..` |
-| manifest `hooks` 里的对象 | **没有包裹**，它就是事件表本身（`{"PreToolUse": [...]}`） |
-
-默认文件先加载，manifest 再合并进去；三者内的事件表共用同一个解析器（`config::parse_event_table`）——
-「哪个事件 / 哪个字段不认识」只许有一份判据。
-
-**启用的判据**：`enabledPlugins` 住在 settings，三层（低 → 高）：
-`~/.claude/settings.json` < `<cwd>/.claude/settings.json` < `<cwd>/.claude/settings.local.json`，
-**按插件 id 逐键合并**（高层没提某个 id 就不覆盖低层——不是「最后那份文件说了算」）。缺省三条：
-
-- 已安装（`installed_plugins.json` 里有 `installPath`）且三层都没提 → **启用**：安装动作本身表达了意图，
-  按「没提即停用」会让 `claude plugin install` 装完却不生效，而两边都不报错。
-- `@skills-dir` 插件（`<用户目录>/.claude/skills/<名>/` 或 `<cwd>/.claude/skills/<名>/` 下带
-  `.claude-plugin/plugin.json` 的目录）→ 看 manifest 的 `defaultEnabled`（缺省 `true`）。
-- 显式 `false` 停用，**在 `GET /api/hooks` 的 `plugins[].reason` 里写清是哪一层关的**。
-
-**两个路径变量**（插件脚本 100% 靠它们找自己的文件）：
-
-- `${CLAUDE_PLUGIN_ROOT}` = 插件根；`${CLAUDE_PLUGIN_DATA}` = `<plugins root>/data/<id 规范化>/`，
-  id 规范化 = 非 `[A-Za-z0-9_-]` 的字符换成 `-`。
-- 两条路都必须到位：命令行里的 `${…}` **内联展开**（PowerShell 不做 `$VAR` 展开），
-  同时作为环境变量注入（`$CLAUDE_PLUGIN_ROOT/x.sh` 那种写法）。
-- 路径交给 POSIX shell 时用**正斜杠**（`C:\x` 在 bash 里会被吃成 `C:x`），PowerShell 保留反斜杠。
-
-**两条边界**：插件来源的 `disableAllHooks` 一律不采纳（否则一个插件写 `true` 会把用户的守卫一起关掉）；
-插件的 skills / commands / agents / `.mcp.json` **不装载**（本子系统只管 hooks）。
-
-实测样本（2026-12-07）：`claude plugin marketplace add anthropics/claude-plugins-official` +
-`claude plugin install security-guidance@claude-plugins-official` → 本仓读到 8 条 handler，
-其中 `SessionStart` 与 `if` / `asyncRewake` / `rewakeMessage` / `rewakeSummary` / `holdsTools`
-都在 `unsupported` 里点名（不静默）。
+claude 插件（`~/.claude/plugins`、`.claude/settings.json` 的 `enabledPlugins`）里带的 hook
+**不再发现、不再解析**，也不在 `GET /api/hooks` 里出现：原 `hooks::plugins` 模块、
+`describe().plugins` 字段、`/api/hooks` 的顶层 `plugins` 键与前端面板里的插件段已删除。
+要为本仓写 hook，就写进 §1 的两处 `.coder` 配置。
 
 ## 7. 明确不做
 
@@ -170,10 +136,9 @@ hooks.<事件>[] = { matcher, hooks: [ { type, command, args?, timeout, async, o
 | --- | --- |
 | `commandWindows`（Windows 上换一条命令） | 不实现，进 `unsupported` 点名（静静忽略 = 执行了另一条命令） |
 | `additionalContextLimit` / `statusMessage` | 不实现，进 `unsupported`；`additionalContext` 总量另有 10 000 字节封顶 |
-| 插件 hook 的 `if` / `asyncRewake` / `rewakeMessage` / `rewakeSummary` / `holdsTools`
-  （2026-12-07 从官方 `security-guidance` 插件实测到） | 不实现，逐个进 `unsupported` 点名。`if` 最要紧：忽略它会让 hook 在**不该跑的时候也跑** |
-| `.codex/config.toml` 里的内联 `[hooks]` 表 | **不读**（TOML 解析与内联合并是另一件事） |
-| 插件的 skills / commands / agents / `.mcp.json` | **不装载**（本子系统只管 hooks，见 §6.1） |
+| claude 插件 hook 的字段名 `if` / `asyncRewake` / `rewakeMessage` / `rewakeSummary` / `holdsTools`
+  （2026-12-07 从官方 `security-guidance` 插件实测到；插件现在不加载了，但用户手写配置里出现时仍点名） | 不实现，逐个进 `unsupported` 点名。`if` 最要紧：忽略它会让 hook 在**不该跑的时候也跑** |
+| claude / codex / 插件里的 hook 配置（`.claude/settings*.json`、`.codex/hooks.json`、`$CODEX_HOME`、`%ProgramData%\OpenAI\Codex`、`~/.claude/plugins`） | **不读**（2026-12-28 起）——只读本仓自己的两处 `.coder` 配置 |
 | `SessionStart` / `SessionEnd` / `PreCompact` / `PostCompact` / `SubagentStart` / `SubagentStop` /
   `PermissionRequest` / `Interrupt` / `PreModelRequest` / `PostModelRequest` | **不支持**（本仓没有对应时机），配了进 `unsupported` |
 | `mcp_tool` 型 handler | **不支持**（本仓的 MCP 工具就是普通工具，走 `command` 一样能拦住） |

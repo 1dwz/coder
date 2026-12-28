@@ -1,5 +1,19 @@
 # 变更记录
 
+- **变更：生命周期钩子只读本仓自己的两处配置——不再加载 claude / codex 的 hook 配置与 claude 插件里的 hook（2026-12-28）**。
+
+  `GET /api/hooks` 的 `sources` 现在只可能是 `<数据目录>/hooks.json`（`user:coder`）与
+  `<工作区>/.coder/hooks.json`（`project:coder`）；`.claude/settings*.json`、`.codex/hooks.json`、
+  `$CODEX_HOME/hooks.json`、`%ProgramData%\OpenAI\Codex\hooks.json` 不再读取（以前会把本机
+  其他工具生成的 hook 一起装进来）。claude 插件层（`~/.claude/plugins` + `enabledPlugins`）
+  整层删除：`hooks::plugins` 模块、`/api/hooks` 的顶层 `plugins` 字段、设置页 hooks 面板的
+  插件段一并移除；`CLAUDE_PLUGIN_ROOT` / `CLAUDE_PLUGIN_DATA` 也不再注入（`CLAUDE_PROJECT_DIR`
+  保留）。配置形状 / stdin-stdout 契约 / 工具名别名不变。同一批还把 hook 模块内部去重收口：
+  每事件 handler 上限改事件级计数（跨 matcher 组，超限只记一条 error）；`stdout` 读 IO 错误
+  与截断同样按拒绝处理（`stdout_error`）；skill 注入复用本 run 的 `HookSet`；插件配置诊断
+  不再静默丢弃。文档同步 `docs/CONFIGURATION.md` §3、`docs/DESIGN-hooks.md`、`docs/README.md`
+  与 `.coder/memory/hooks生命周期.md`。
+
 - **优化：`@文件` / `/技能` 注入段移到用户正文之前（指令殿后）（2026-12-28）**。
 
   借鉴 QwenLM/qwen-code 的 `movePromptContextAheadOfUserText`（`docs/research/qwen-code.md` §4 ⑨）：

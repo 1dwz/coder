@@ -12,7 +12,7 @@
 | --- | --- |
 | 1 | LLM 配置（模型来源、用途绑定 §1.1.1、思考等级 §1.1.2、模型编辑界面与端点分组 §1.1.3、mock、系统提示词 §1.4、监听地址与局域网鉴权 §1.5） |
 | 2 | 上下文压缩（§2.1–2.4，含手动压缩 §2.4）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、单系统提示词（§2.9）、会话与工作区命名（§2.11）、提示音与未读徽标（§2.12；2026-12 前端重写后已移除）、**运行中插入与排队（§2.13）**、**输入区图片 / `/` 补全 / 会话删除（§2.14）**、**持久目标 `/goal`（§2.15）**、**定时任务（§2.16）**、**本地认证 token 与虚拟标识（§2.17）** |
-| 3 | **生命周期钩子（Hooks）**：直接用 claude / codex 的 hook 脚本（`PreToolUse` 等五个事件、落点、`GET /api/hooks`） |
+| 3 | **生命周期钩子（Hooks）**：在固定时机跑自己的命令型 hook（`PreToolUse` 等五个事件、两处落点、`GET /api/hooks`） |
 | 5 | 规则系统（Rules，含注入强度与目录清单口径 §5.4）、命令（§5.5）、记忆库（§5.6） |
 | 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4） |
 | 7 | MCP 与工具插件（外部工具） |
@@ -1682,29 +1682,24 @@ github-pat|我的个人github token|ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 换成只读 / 最小 scope、按用途拆成多个 fine-grained token、短期签发、把真值只配给代理进程而不
 进 agent 进程环境。
 
-## 3. 生命周期钩子（Hooks）：直接用你已有的 claude / codex 脚本
+## 3. 生命周期钩子（Hooks）：在固定时机跑你自己的命令型 hook
 
 判定「要不要做一件事」的时机不止「模型说了什么」，还有**宿主自己的四个时机**：收到提示词、
-每次工具调用之前 / 之后、本轮收尾。钩子让你在这些时机跑自己的脚本，并按脚本的回答改变宿主行为。
+每次工具调用之前 / 之后、本轮收尾。钩子让你在这些时机跑自己的命令，并按它的回答改变宿主行为。
 
 **设计判据与全部边界见 [`DESIGN-hooks.md`](./DESIGN-hooks.md)（现状描述）。本节只写怎么配。**
 
-### 3.1 落点：不用改一个字就能用你现有的配置
+### 3.1 落点：只有本仓自己的两处
 
 | 落点 | 层 |
 | --- | --- |
-| `<用户主目录>/.claude/settings.json` | 本机（claude 用户层） |
-| `<用户主目录>/.codex/hooks.json` | 本机（codex 用户层） |
-| `$CODEX_HOME/hooks.json` | 本机（设了 `CODEX_HOME` 时，codex 的用户层就是它） |
-| `%ProgramData%\OpenAI\Codex\hooks.json` | 本机系统级（Windows；管理员下发的那份） |
 | `<数据目录>/hooks.json` | 本机（coder 用户层） |
-| `<工作区>/.claude/settings.json` | 本工作区 |
-| `<工作区>/.claude/settings.local.json` | 本工作区（不进版本库的那份） |
-| `<工作区>/.codex/hooks.json` | 本工作区 |
-| `<工作区>/.coder/hooks.json` | 本工作区 |
+| `<工作区>/.coder/hooks.json` | 本工作区（coder 项目层） |
 
-四处**同一个形状**（claude 与 codex 的 hooks 语法一致），各层钩子都跑，同一条命令在多份
-文件里重复出现只跑一次：
+**不读** `.claude` / `.codex` 的 hook 配置，也不读插件（plugin）里的 hook。
+
+两处**同一个形状**（沿用 claude hooks 语法），两层钩子都跑，同一条命令在两份文件里重复出现
+只跑一次：
 
 ```json
 {
@@ -1725,18 +1720,6 @@ github-pat|我的个人github token|ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 `command` 是程序路径，参数逐个作为独立 argv 传入，Windows 反斜杠路径不会被 bash 吃掉，
 也没有转义/注入面；stdin JSON 与环境变量注入照常。`args` 形状坏了（非数组 / 元素非字符串 /
 超过 64 个）整条拒绝并在 `GET /api/hooks` 点名。没有 `args` 的旧写法仍走 shell 命令行。
-
-**插件的钩子也会装载**——不用把插件里的 hook 抄出来。三条来源：`<插件根>/hooks/hooks.json`、
-插件 manifest 的 `hooks` 字段（指向插件根内的 JSON 文件，或内联事件表）。装没生效看 settings 的
-`enabledPlugins`：三层（`~/.claude/settings.json` < `<工作区>/.claude/settings.json` <
-`<工作区>/.claude/settings.local.json`）**按插件 id 逐键合并**；已安装（`installed_plugins.json`）
-但三层都没提 → 启用；显式 `false` 才停用。**任一 settings 层读取/解析失败时未提及的插件按禁用处理**
-（fail-closed 并在 `GET /api/hooks` 的来源里留痕）。插件脚本里的 `${CLAUDE_PLUGIN_ROOT}` /
-`${CLAUDE_PLUGIN_DATA}`：正常路径内联展开并注入环境变量；目录值含 `$` / 反引号 / 引号 / 换行等
-shell 元字符时改用安全变量引用（POSIX `${NAME}` / PowerShell `${env:NAME}` / cmd `%NAME%`），
-防目录名命令注入。插件不能写 `disableAllHooks` 关掉全局。
-
-装上插件却在 `/api/hooks` 里看不到 handler 时，先看 §3.5 的 `plugins` 那一段。
 
 ### 3.2 五个事件在本仓的含义
 
@@ -1802,10 +1785,6 @@ curl "http://127.0.0.1:7610/api/hooks?cwd=D:/your/workspace"
 返回每个事件实际装配到的条目（命令、来源文件、层、超时、`async`、`onFailure`），以及
 **配了但没生效的项**：JSON 坏掉的文件、本仓不支持的事件与 handler 类型、`disableAllHooks`
 关掉的整层。这一条是排障入口——钩子的失败形态几乎全是静默的。
-
-插件单独一段 `plugins`：每个插件的 `id` / 根目录 / 是否启用 / 判定理由 / 解出的 handler 数。
-**停用的插件也在里面**（`enabled: false` + `reason` 说清哪一层关的）——「装上了为什么没生效」
-的答案就在这里，让它从读数里消失只会让人以为没装上。
 
 也可以在 设置 → 扩展 的 hooks 区块查看同一份读数（`frontend/src/features/settings/sections/Hooks.tsx`，与 `GET /api/hooks` 同源）。
 

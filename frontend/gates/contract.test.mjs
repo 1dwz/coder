@@ -219,15 +219,15 @@ const CASES = [
     kind: 'json',
     min: 30,
   },
-  // hooks 观测：视图是扁平的嵌套 DTO（`HooksView` + 五张子表），都钉在同一个同源符号上。
-  // `min` 是 `describe()` 全程（含嵌套 json）的键数下界：只留顶层 9 个键时当场红。
+  // hooks 观测：视图是扁平的嵌套 DTO（`HooksView` + 四张子表），都钉在同一个同源符号上。
+  // `min` 是 `describe()` 全程（含嵌套 json）的键数下界：只留顶层 8 个键时当场红。
   {
     ts: 'HooksView',
     label: 'integrations/hooks/mod.rs::describe（json 键）',
     rust: 'crates/app/src/integrations/hooks/mod.rs',
     anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
     kind: 'json',
-    min: 24,
+    min: 22,
   },
   {
     ts: 'HookEventRow',
@@ -235,7 +235,7 @@ const CASES = [
     rust: 'crates/app/src/integrations/hooks/mod.rs',
     anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
     kind: 'json',
-    min: 24,
+    min: 22,
     minFields: 2,
   },
   {
@@ -244,7 +244,7 @@ const CASES = [
     rust: 'crates/app/src/integrations/hooks/mod.rs',
     anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
     kind: 'json',
-    min: 24,
+    min: 22,
     minFields: 2,
   },
   {
@@ -253,7 +253,7 @@ const CASES = [
     rust: 'crates/app/src/integrations/hooks/mod.rs',
     anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
     kind: 'json',
-    min: 24,
+    min: 22,
   },
   {
     ts: 'HookSourceRow',
@@ -261,15 +261,7 @@ const CASES = [
     rust: 'crates/app/src/integrations/hooks/mod.rs',
     anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
     kind: 'json',
-    min: 24,
-  },
-  {
-    ts: 'HookPluginRow',
-    label: 'integrations/hooks/mod.rs::describe（json 键）',
-    rust: 'crates/app/src/integrations/hooks/mod.rs',
-    anchor: /pub fn describe\(&self\) -> serde_json::Value \{/,
-    kind: 'json',
-    min: 24,
+    min: 22,
   },
 ]
 

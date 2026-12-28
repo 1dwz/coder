@@ -272,7 +272,6 @@ export type HooksView = {
   supported_events: string[]
   events: HookEventRow[]
   sources: HookSourceRow[]
-  plugins: HookPluginRow[]
 }
 
 /** 每个支持的事件一组（即使没有 handler，后端也会列出事件）。 */
@@ -306,18 +305,6 @@ export type HookSourceRow = {
   handlers: number
   disableAllHooks: boolean | null
   errors: string[]
-  unsupported: string[]
-}
-
-/** 发现的 hook 插件（含停用的；停用插件不会出现在 sources 里）。 */
-export type HookPluginRow = {
-  id: string
-  name: string
-  root: string
-  enabled: boolean
-  reason: string
-  handlers: number
-  sources: string[]
   unsupported: string[]
 }
 
