@@ -61,7 +61,7 @@ function Warn($msg) { Write-Host "    $msg" -ForegroundColor Yellow }
 # 操作者定的顺序：**先保证 hotkey.ahk 在运行，再执行 build.ps1**。替换与重启全靠它；
 # 它不在位时 .new 永远没人消费，部署静默不生效，只能人工恢复。所以把这条顺序变成
 # 开工硬检查：不在位就立刻中止（不浪费几分钟云端编译），并给恢复命令。
-if ($Deploy -and -not $DryRun) {
+if ($Deploy) {
     $ahk = @(Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match 'hotkey\.ahk' })
     if ($ahk.Count -eq 0) {
