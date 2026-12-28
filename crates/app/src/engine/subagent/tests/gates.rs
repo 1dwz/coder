@@ -483,3 +483,71 @@ fn 请求队友工具描述要求先写组队判定() {
         );
     }
 }
+
+/// 队友工具描述必须要求续接前先判断同源：新任务与旧队友任务无关时新建队友，
+/// 不 assign_task 到旧队友会话。
+///
+/// 守的失败模式（2026-12-28 实测事故）：父会话（orchestrator）把「外部调研」这个与
+/// `prompt-auditor` 的审计任务完全无关的新任务，直接 `assign_task` 续接进了旧队友
+/// 子会话。事故当时三个描述只写「申请后可以反复用 assign_task 派活」「避免重复建队」
+/// 「给一个已申请的队友派活，或给它续接新指令」——没有一句要求先判断任务同源。
+///
+/// 改坏哪一处会红：
+/// - 把 request_teammate / assign_task / list_teammates 任一描述改回旧句 → 反面断言点名；
+/// - 删掉 assign_task 描述里的「同源」或「request_teammate」→ 正面断言点名；
+/// - 删掉 request_teammate 描述的「不要 assign_task 到旧队友会话」或 list_teammates 描述的
+///   「不要把新任务 assign_task 给不相关的旧队友」→ 正面断言点名。
+#[test]
+fn 队友工具描述要求续接前先判断同源() {
+    let defs = super::tool_defs();
+    let desc = |name: &str| {
+        defs.iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("工具定义缺 {name}"))
+            .description
+            .clone()
+    };
+    let req = desc(super::REQUEST_TOOL);
+    let assign = desc(super::ASSIGN_TOOL);
+    let list = desc(super::LIST_TOOL);
+
+    // 正面：三条路径都要写出「新任务无关时用 request_teammate 新建队友」。
+    for (label, d) in [
+        (super::REQUEST_TOOL, &req),
+        (super::ASSIGN_TOOL, &assign),
+        (super::LIST_TOOL, &list),
+    ] {
+        assert!(
+            d.contains("无关") && d.contains("request_teammate"),
+            "{label} 描述缺「新任务无关时用 request_teammate 新建队友」的判据:\n{d}"
+        );
+    }
+    assert!(
+        assign.contains("同源"),
+        "assign_task 描述必须先要求判断新任务与该队友做过的任务是否同源:\n{assign}"
+    );
+    for (label, d) in [(super::REQUEST_TOOL, &req), (super::LIST_TOOL, &list)] {
+        assert!(
+            d.contains("assign_task") && d.contains("旧队友"),
+            "{label} 描述缺「不要 assign_task 到旧队友会话」的禁令:\n{d}"
+        );
+    }
+
+    // 反面：事故当时的旧引导词不得回潮（它们都不要求先判断任务同源）。
+    for bad in [
+        "避免重复建队",
+        "申请后可以反复用 assign_task 派活",
+        "换一个队友",
+    ] {
+        for (label, d) in [
+            (super::REQUEST_TOOL, &req),
+            (super::ASSIGN_TOOL, &assign),
+            (super::LIST_TOOL, &list),
+        ] {
+            assert!(
+                !d.contains(bad),
+                "{label} 描述回潮了无同源前提的续接引导 `{bad}`:\n{d}"
+            );
+        }
+    }
+}

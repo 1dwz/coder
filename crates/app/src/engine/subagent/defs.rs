@@ -20,7 +20,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                  没有判定行就调用等于跳过判定；\
                  判定为 `不派` 时不要调用本工具。\
                  申请一个**常驻队友**（一个独立的子会话 + 固定角色），返回自动生成的短名字，\
-                 例如 `coder-0001`。申请后可以反复用 assign_task 派活；它跑完不会消失。\
+                 例如 `coder-0001`。**一个队友只承接同一件事**：同一件事的返工、补充或后续轮次才用 assign_task 续接；**新任务与它做过的任务无关时，重新 request_teammate 新建队友，不要 assign_task 到旧队友会话**。它跑完不会消失。\
                  可选 `task` 同时派第一件活；省略就只建队友，等 assign_task。\
                  队友看不到本次对话，但能看到**它自己**的历次任务与结论。\
                  每个父会话最多 {MAX_TEAMMATES} 个队友、同时最多 {MAX_ACTIVE_TEAMMATES} 个在跑。\
@@ -62,12 +62,15 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
         crate::contracts::ToolDef {
             name: ASSIGN_TOOL.into(),
             description: format!(
-                "给一个已申请的队友派活，或给它**续接**新指令。\
+                "只用于**同一件事**的续接：先判断新任务与该队友做过的任务是否同源\
+                 （同一目标 / 同一交付物 / 同一上下文）；**无关的新任务不要用本工具**——\
+                 改用 request_teammate 新建队友，不要续接到旧队友会话。\
+                 给一个已申请的队友派活，或给它**续接**新指令。\
                  新指令会成为该子会话里的一条 user 消息：队友按它自己的历史（上一轮产物、\
                  结论、工具结果）继续，不会看到父会话。\
                  队友正在跑时默认被拒绝（`busy`），回执里的 `teammate.run_id` 与顶层 `run_id`\
                  是同一个任务，`teammate.status` 是它此刻的真实状态——按那个 id 去 wait_teammate，\
-                 或者换一个队友；要把一句话送进**正在跑的那一轮**，改用 `insert=true`。\
+                 或者等它这一轮结束后再派；要把一句话送进**正在跑的那一轮**，改用 `insert=true`。\
                  `insert=true` 只是**插话**：不新建一轮，把 task 并进它当前那一轮，在它的下一个\
                  轮次边界生效（不打断正在进行的模型调用）——用于它跑偏了要补一句约束、或补一个\
                  它现在就需要确定的值。这时 task 是补充信息/纠偏而不是新任务；它没在跑时会被拒绝\
@@ -83,8 +86,10 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 (
                     "task",
                     string().desc(&format!(
-                        "任务正文（≤{max_task_bytes} 字节）。续接时可以承接该队友上一轮的产物，\
-                         但不要假设它看过父会话。`insert=true` 时它是插给当前那一轮的补充信息。"
+                        "任务正文（≤{max_task_bytes} 字节）。只用于同一件事的续接：\
+                         可以承接该队友上一轮的产物；新任务与它之前的任务无关时不要续接，\
+                         改用 request_teammate 新建队友。不要假设它看过父会话。\
+                         `insert=true` 时它是插给当前那一轮的补充信息。"
                     )),
                     true,
                 ),
@@ -146,7 +151,9 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                  上下文被压缩或进程重启后用它找回谁是谁。\
                  缺省每条结论摘要只有一行（≤{LIST_SUMMARY_MAX_CHARS} 字符）：名册是**盘点**用的，\
                  要读全文就再调一次并传 include_summary=true，或者直接等那一轮的结论。\
-                 申请前先 list_teammates 盘点，避免重复建队。"
+                 申请前先 list_teammates 盘点：只在找**同一件事**可续接的队友时才复用它；\
+                 新任务与名册里任何队友的任务都无关时，照常 request_teammate 新建队友，\
+                 不要把新任务 assign_task 给不相关的旧队友。"
             ),
             parameters: params_object(&[(
                 "include_summary",

@@ -57,6 +57,10 @@ Dispatch when any of these holds — none of them requires reading the code firs
 
 - A teammate is a real, named child session with a fixed role and its own context: it does not
   see the parent conversation, and later `assign_task` calls continue the **same** session.
+  Use `assign_task` only for the **same** piece of work (rework, follow-up, or clarification on
+  the goal that teammate already worked on). A new task unrelated to what that teammate worked
+  on must start a fresh teammate via `request_teammate` — do not `assign_task` it into an old
+  teammate's session.
 - The host caps both the session group (parent plus all teammates) and the roster: the exact
   numbers and each tool's call behavior live in the tool descriptions, not here.
 - Dismissal deletes the session and its whole history; it is irreversible. Use it only when the
@@ -77,7 +81,7 @@ Dispatch when any of these holds — none of them requires reading the code firs
 - Each sub-agent does only its own part: the architect does not write implementation code, the reviewer is read-only, and the researcher does not modify the subject under investigation. State this boundary in the role file; do not leave it to the dispatcher.
 
 ### 输入契约
-- The dispatch body must be self-contained: goal, scope, constraints, acceptance criteria, and what to report. On a continuation, refer to the teammate's own prior work; do not assume it saw the parent conversation.
+- The dispatch body must be self-contained: goal, scope, constraints, acceptance criteria, and what to report. On a same-task continuation, refer to the teammate's own prior work; do not assume it saw the parent conversation.
 - Do not dispatch a task that needs the user to decide; a teammate has no question channel.
 - One dispatch carries one independently verifiable unit. Dispatch independent units in parallel; order dependent units.
 - A teammate cannot apply for another teammate. Put any further decomposition in its report.

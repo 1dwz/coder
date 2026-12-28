@@ -996,3 +996,70 @@ fn 旧逃生口措辞不得回潮() {
         }
     }
 }
+
+/// 跨任务不得续接旧队友：新任务与旧队友任务无关时必须新建队友，不 assign_task 到旧队友会话。
+///
+/// 守的失败模式（2026-12-28 实测事故）：`prompt-auditor`（系统指令审计）的队友子会话被
+/// 父会话（orchestrator）直接 `assign_task` 续接成了外部调研任务——两件上下文无关的事
+/// 并进了同一个子会话。事故当时的内置正文只写「续接 / 复用」，没有一句要求先判断任务同源。
+///
+/// 判据（正面 + 反面）：
+/// - 正面：`base/subagents.md`、`roles/orchestrator.md`、`Default.md` 必须写出「同一件事 /
+///   同源」前提与「无关的新任务用 `request_teammate` 新建队友，不 `assign_task` 到旧队友会话」；
+/// - 反面：全部内置正文不得回潮三句无同源前提的旧引导词。
+///
+/// 改坏哪一处会红：
+/// - 把 `orchestrator.md` 那条改回「跨轮持续管理团队…优先用 assign_task 续接原队友」→ 反面断言点名；
+/// - 删掉 `base/subagents.md` 里的 `request_teammate` 新建队友那句 → 正面断言点名；
+/// - 把 `Default.md` 的「被同一件事续接任务时」改回「续接任务时」→ 正面断言点名。
+#[test]
+fn 跨任务不得续接旧队友的判据随内置正文下发() {
+    let _pin = crate::test_support::pin_data_dir("same-origin-reuse");
+    let bodies = team_gate_bodies();
+
+    let subagents = team_gate_body(&bodies, "base/subagents.md");
+    for needle in [
+        "same** piece of work",
+        "request_teammate",
+        "do not `assign_task` it into an old",
+    ] {
+        assert!(
+            subagents.contains(needle),
+            "base/subagents.md 缺「同一件事才续接、无关新任务新建队友」判据片段 `{needle}`"
+        );
+    }
+
+    let orchestrator = team_gate_body(&bodies, "roles/orchestrator.md");
+    for needle in [
+        "新任务与旧队友做过的任务无关时",
+        "不要 `assign_task` 到旧队友会话",
+        "`request_teammate` 新建队友",
+    ] {
+        assert!(
+            orchestrator.contains(needle),
+            "orchestrator.md 缺「新任务无关时新建队友、不 assign_task 到旧队友会话」判据片段 `{needle}`"
+        );
+    }
+
+    let default_md = team_gate_body(&bodies, "Default.md");
+    for needle in ["被同一件事续接任务时", "同一任务后续指令时"] {
+        assert!(
+            default_md.contains(needle),
+            "Default.md 缺「只有同一件事 / 同一任务的后续才续接」限定语 `{needle}`"
+        );
+    }
+
+    const BANNED: [&str; 3] = [
+        "跨轮持续管理团队",
+        "避免重复建队",
+        "申请后可以反复用 assign_task 派活",
+    ];
+    for (name, body) in &bodies {
+        for bad in BANNED {
+            assert!(
+                !body.contains(bad),
+                "内置正文 {name} 回潮了无同源前提的续接引导 `{bad}`：模型会把无关新任务续接给旧队友"
+            );
+        }
+    }
+}

@@ -1,7 +1,9 @@
 # 队友分发与执行
 
 「队友」= 一个**常驻的独立会话 + 固定角色**。申请一次后可以反复派活；每次派活都是这个
-子会话里的一个普通 run，跑完不会消失，后续指令按它自己的历史继续。
+子会话里的一个普通 run，跑完不会消失，**同一件事**的后续指令按它自己的历史继续。
+**续接只限同一件事**：新任务与旧队友做过的任务无关时不能 `assign_task` 续接，
+必须 `request_teammate` 新建一个干净队友。
 
 本文只写**现在是什么样、为什么这样**；规则性约束在
 [`../.coder/rules/`](../.coder/rules/) 与根 [`AGENTS.md`](../AGENTS.md)。
@@ -37,7 +39,7 @@
 | 工具 | 作用 | 立刻返回什么 |
 |---|---|---|
 | `request_teammate(role?, task?, name?)` | 申请队友；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id, can_spawn}` |
-| `assign_task(teammate, task, insert?)` | 给已有队友派活 / 续接；`insert=true` 改成**插话**（见 §2.1） | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
+| `assign_task(teammate, task, insert?)` | 给已有队友派同一件事的续接 / 补充；**新任务无关时改用 `request_teammate` 新建队友**；`insert=true` 改成**插话**（见 §2.1） | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
 | `wait_teammate(teammate?, timeout_secs?)` | 有界等待（默认 600 秒，上限 1800 秒）；省略 `teammate`（或 `any` / `*`，且没有同名队友）= 等**任意一个**队友：谁先到终态就立即返回谁，不等全部完成。只认**本次等待开始之后完成**的终态（等待期间完成、已被回注认领的也返回，`already_delivered:true` 重读）；调用前早已结束的不重复返回 | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`（任意队友模式另带 `teammates[]`）；此前已交付过则 `already_delivered:true, delivered:false`（**仍带 `output` 全文**） |
 | `get_teammate_transcript(teammate, run_id?, max_lines?)` | 只读：看队友的**过程**（指令、每次工具调用与结果、正文），不改任何状态 | `{ok, has_result, output, teammate, lines, truncated}` |
 | `list_teammates(include_summary?)` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
@@ -46,7 +48,7 @@
 六个工具只在**主会话**下发（`engine::subagent::can_dispatch` + `tools::assembly::append_subagent_defs`）；
 队友会话拿不到它们，执行侧还有 `MAX_DEPTH` 深度闸门。
 
-四条容易误读的契约细节：
+五条容易误读的契约细节：
 
 - **`teammate.can_spawn` 恒为 `false`，主语是那个队友**：它指的是「这个队友不能再带队」
   （队友会话在装配阶段就少了这六个定义），**不是**「调用方没有权限」。`request_teammate`
@@ -62,6 +64,13 @@
 - **`dismiss_teammate` 的 `output` 里已经写着删前最后一份结论**，`last_result` 是同一份文本的
   机读副本（配合 `has_result`）。展示器只画一条正文出口（`output`）：两段都铺上去，
   用户会看到同一份结论两遍。
+- **续接只限同一件事**：`assign_task` 把新指令追加进既有子会话，队友按自己的历史继续——
+  这只有在「同一件事」的返工、补充、澄清时才成立。新任务与旧队友做过的任务无关时必须
+  `request_teammate` 新建队友：旧上下文（上一件事的报告与工具记录）会白白占 token、拖慢判断，
+  还可能把上一轮的旧结论当成新任务的交付（2026-12-28 实测事故：`prompt-auditor` 的审计子会话
+  被续接成了外部调研）。提示词与工具描述里这条是硬要求（`base/subagents.md`、
+  `orchestrator.md`、`defs.rs`），护栏是 `prompt::builtin::tests::跨任务不得续接旧队友的判据随内置正文下发`
+  与 `engine::subagent::tests::gates::队友工具描述要求续接前先判断同源`。
 
 ### 2.1 运行中插话（`assign_task(insert=true)`）
 
@@ -69,7 +78,7 @@
 
 | 方式 | 效果 | 什么时候用 |
 |---|---|---|
-| `assign_task(teammate, task)` | 忙时 `ok:false, busy:true`，不写入任何东西 | 要它**做新活**：等这一轮结束再派 |
+| `assign_task(teammate, task)` | 忙时 `ok:false, busy:true`，不写入任何东西 | 要它做**同一件事**的新一轮：等这一轮结束再派（无关新任务改用 `request_teammate` 新建队友） |
 | `assign_task(teammate, task, insert=true)` | 把 task **并进它当前那一轮**，在下一个轮次边界生效 | 它跑偏了要补一句约束、或补一个它现在就需要确定的值 |
 
 契约要点：

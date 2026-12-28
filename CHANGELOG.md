@@ -1,5 +1,19 @@
 # 变更记录
 
+- **修复：无关新任务被 `assign_task` 续接进旧队友子会话（队友跨任务复用）（2026-12-28）**。
+
+  事故：父会话（orchestrator）把「Git 平台免费层 CI 调研」这个与 `prompt-auditor` 的系统指令审计
+  无关的新任务，直接 `assign_task(teammate="prompt-auditor")` 续接进了旧队友子会话（`sessions`
+  同一行、`runs` 同一 `session_id` 多出第三行；`request_teammate` 代码上永远新建会话、同名会被拒，
+  唯一能续接的路径就是 `assign_task`）。当时的内置正文与工具描述只写「续接 / 复用 / 避免重复建队」，
+  没有一句要求先判断任务同源。
+  现在 `base/subagents.md`、`roles/orchestrator.md`、`Default.md` 与 `request_teammate` /
+  `assign_task` / `list_teammates` 的描述统一写明：`assign_task` 只用于同一件事的返工 / 补充 /
+  后续轮次；新任务与旧队友做过的任务无关时改用 `request_teammate` 新建队友，不 `assign_task`
+  到旧队友会话。删掉「跨轮持续管理团队」「避免重复建队」「申请后可以反复用 assign_task 派活」
+  三句无同源前提的引导。新增两条护栏（`prompt::builtin::tests::跨任务不得续接旧队友的判据随内置正文下发`、
+  `engine::subagent::tests::gates::队友工具描述要求续接前先判断同源`），均已做反向对照。
+
 - **修复：新会话首条消息发出后长时间没有「运行中」状态（界面像没发出去，用户只能按 F5 重开才看到回复）（2026-12-28）**。
 
   `useRun` 的 live 只在 SSE 首帧到达时才建，首帧之前 `live` 是 null，`Chat` 的 `running = live?.status === 'running'`

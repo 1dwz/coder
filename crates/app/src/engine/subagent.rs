@@ -396,7 +396,7 @@ pub fn assign(state: &SharedState, parent_session: &str, depth: u8, args: &Value
             "ok": false,
             "busy": true,
             "error": format!(
-                "队友「{}」正在跑（run {}，{}）。先 wait_teammate 收结论，或者换一个队友；\
+                "队友「{}」正在跑（run {}，{}）。先 wait_teammate 收结论，或者等它这一轮结束后再派；\
                  只是要给它补一句话就用 insert=true。",
                 child.title,
                 run_id.as_deref().unwrap_or("?"),
