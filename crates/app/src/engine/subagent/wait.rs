@@ -15,28 +15,39 @@
 
 use super::*;
 
-/// 有界等待一个队友最新一轮的结论。
+/// 有界等待一个队友最新一轮的结论（`teammate` 省略 / `any` / `*` 时等**任意一个**，见 [`wait_any`]）。
 ///
-/// **超时不是失败**：它返回 `running: true` 与进展读数，控制权交回模型——与 `background_wait`
-/// 同一语义（见 `.coder/memory/子代理分发.md`）。把它写成 `ok:false` 会诱导模型
+/// **超时不是失败**：它返回 `running: true` 与进展读数，控制权交回模型（见
+/// `.coder/memory/子代理分发.md`）。把它写成 `ok:false` 会诱导模型
 /// 反复重试同一个等待，而真实的处置是「先做别的」。
 pub async fn wait(state: &SharedState, parent_session: &str, args: &Value) -> Value {
-    let target = args
-        .get("teammate")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
+    let target = match args.get("teammate") {
+        None => "",
+        Some(Value::String(s)) => s.trim(),
+        Some(other) => {
+            // 类型不对**不得**静默当空串（那会变成「等任意一个」——等错了对象，
+            // 回执却一切正常）。
+            return json!({
+                "ok": false,
+                "has_result": false,
+                "error": format!(
+                    "teammate 必须是字符串（队友名字 / 子会话 id / 或某一轮的 run_id），\
+                     省略 / 空串 / `any` / `*` 表示等任意一个；收到的是 {other}"
+                ),
+            });
+        }
+    };
     if target.is_empty() {
-        return json!({
-            "ok": false,
-            "has_result": false,
-            "error": "teammate 不能为空：给 request_teammate 返回的名字、子会话 id 或 run id",
-        });
+        return wait_any(state, parent_session, args).await;
     }
-    let (child, run_id) = match resolve_target(state, parent_session, target) {
-        Ok(Some(x)) => x,
+    // 非空先按**真名**解析：别名可以是 `any`（`[a-z0-9_-]` 里合法；`*` 不在允许字符集里，
+    // 不可能作为别名），真有队友叫这名时按点名等它，不能被通配符抢走（否则等的是别人）。
+    match resolve_target(state, parent_session, target) {
+        Ok(Some((child, run_id))) => wait_one(state, parent_session, child, run_id, args).await,
         Ok(None) => {
             // 目标存在但还没有任何 run：这是「空闲队友」，不是「找不到」。
+            // **必须先于通配符分支**：一个空闲且叫 `any` 的队友也要按点名处理，
+            // 否则会被「等任意一个」抢走（回执变成名册说明而不是「它空闲」）。
             if let Ok(Some(child)) = resolve_teammate(state, parent_session, target) {
                 return json!({
                     "ok": false,
@@ -48,23 +59,36 @@ pub async fn wait(state: &SharedState, parent_session: &str, args: &Value) -> Va
                     "teammate": wait_teammate_json(&child, None, None),
                 });
             }
-            return json!({
+            if matches!(target, "any" | "*") {
+                return wait_any(state, parent_session, args).await;
+            }
+            json!({
                 "ok": false,
                 "has_result": false,
                 "error": format!(
                     "没找到队友 {target}：它必须是由本会话申请的（别的会话的队友看不到）"
                 ),
-            });
+            })
         }
         Err(e) => {
             tracing::warn!(target, "解析队友目标失败: {e:#}");
-            return json!({
+            json!({
                 "ok": false,
                 "has_result": false,
                 "error": format!("读取队友失败: {e}"),
-            });
+            })
         }
-    };
+    }
+}
+
+/// 单目标：等 `child` 的 `run_id` 那一轮到终态（拆出前 `wait` 的循环体，逻辑逐字未改）。
+async fn wait_one(
+    state: &SharedState,
+    parent_session: &str,
+    child: Session,
+    run_id: String,
+    args: &Value,
+) -> Value {
     let timeout = requested_timeout(args);
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut interval = POLL_START_MS;
@@ -103,6 +127,117 @@ pub async fn wait(state: &SharedState, parent_session: &str, args: &Value) -> Va
                     child.title, run.status
                 ),
                 "teammate": wait_teammate_json(&child, Some(&run.status), Some(&run_id)),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(interval)).await;
+        interval = (interval * 2).min(POLL_MAX_MS);
+    }
+}
+
+/// 等**任意一个**队友：**等待期间**谁先到终态就立即交付谁。三种入口走这里：`teammate`
+/// 省略/空串，或写了 `any` / `*` 且没有同名队友（见 [`wait`]）。
+///
+/// 为什么要有它（操作者 2026-12 反馈）：并行派了几个队友之后还要逐个点名等，而单目标
+/// 「等到它结束」会被最慢的那个拖住——先跑完的那个结论明明可以立刻用上。这里的口径是
+/// **任一终态立即返回**；超时与单目标同一语义（`running:true` 的进展读数，不是失败）。
+///
+/// **只有「本次等待开始之后完成」的终态才算新进展**（`finished_at >= started_at`，
+/// 两边都与 `runs.finished_at` 同源：`clock::now_rfc3339`，字符串比较即时间比较）：
+/// - 调用前早已结束的队友**不重复返回**——它的结论已由回注消息（或更早的一次 wait）承载；
+///   要重读就点名 `wait_teammate(teammate=名字)`。判据放在 `deliver` **之前**：旧认领键
+///   过了保留窗口被回收之后，也不能把一份早已交付过的旧结论重新认领成 `delivered:true`。
+/// - 等待期间完成的**哪怕已被 `on_child_finished` 回注认领**（`already_delivered:true`）
+///   也立即返回（含全文 `output`，语义是重读）——先完成的那一个不会因为「它先被回注了」
+///   而被跳过。
+///
+/// 没有新终态、也没有活跃队友时快速返回 `ok:false` 并指路；有活跃就等到 deadline。
+async fn wait_any(state: &SharedState, parent_session: &str, args: &Value) -> Value {
+    let timeout = requested_timeout(args);
+    // 起点取在进入本函数时（= 本次等待开始）：只有这之后完成的终态才当新进展。
+    let started_at = crate::platform::clock::now_rfc3339();
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut interval = POLL_START_MS;
+    loop {
+        let children = match state.db.subagent_children(parent_session) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(session = %parent_session, "等待任意队友时读名册失败: {e:#}");
+                return json!({
+                    "ok": false,
+                    "has_result": false,
+                    "error": format!("读取队友名册失败: {e}"),
+                });
+            }
+        };
+        let mut terminal: Vec<(Session, crate::platform::db::Run)> = Vec::new();
+        let mut active: Vec<(Session, String, String)> = Vec::new();
+        for (child, brief) in children {
+            let Some(b) = brief else { continue };
+            if !is_terminal(&b.status) {
+                active.push((child, b.id, b.status));
+                continue;
+            }
+            match state.db.get_run(&b.id) {
+                Ok(Some(run)) => terminal.push((child, run)),
+                // 扫描与读取之间那一轮被删（会话被 dismiss）：跳过它，继续找别的。
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(run = %b.id, "等待任意队友时读取任务失败: {e:#}");
+                    return json!({
+                        "ok": false,
+                        "has_result": false,
+                        "error": format!("读取队友任务失败: {e}"),
+                    });
+                }
+            }
+        }
+        // 终态候选按**完成得最新**优先（`None` 排在最后，稳定排序保留名册序）。
+        terminal.sort_by(|a, b| b.1.finished_at.cmp(&a.1.finished_at));
+        for (child, run) in &terminal {
+            // 调用前就结束的：在 `deliver` **之前**跳过——连认领都不尝试（见本函数文档）。
+            // `finished_at` 缺失（异常形态）不跳过：宁可给它一次交付也不漏。
+            let stale = run
+                .finished_at
+                .as_deref()
+                .is_some_and(|t| t < started_at.as_str());
+            if stale {
+                continue;
+            }
+            return deliver(state, parent_session, child, run);
+        }
+        if active.is_empty() {
+            return json!({
+                "ok": false,
+                "has_result": false,
+                "output": "没有在跑的队友（名册里的都空闲或已结束）：可用 list_teammates 看名册；\
+                           已结束的可以按名字 wait_teammate(teammate=\"名字\") 重读结论。",
+            });
+        }
+        if Instant::now() >= deadline {
+            let names = active
+                .iter()
+                .map(|(c, _, st)| format!("「{}」（{st}）", c.title))
+                .collect::<Vec<_>>()
+                .join("、");
+            return json!({
+                "ok": true,
+                "has_result": false,
+                "running": true,
+                "waited_secs": timeout,
+                "output": format!(
+                    "还在等任意一个队友完成（已等 {timeout} 秒）：{names} 还在跑。\
+                     这不是失败：可以继续做别的，稍后再调 wait_teammate；\
+                     或者先把本轮做完，谁跑完都会自动回注一条「队友交付」消息。"
+                ),
+                "teammates": active
+                    .iter()
+                    .map(|(c, run_id, status)| json!({
+                        "name": c.title,
+                        "session_id": c.id,
+                        "run_id": run_id,
+                        "status": status,
+                    }))
+                    .collect::<Vec<_>>(),
             });
         }
         tokio::time::sleep(Duration::from_millis(interval)).await;

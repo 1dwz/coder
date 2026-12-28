@@ -36,8 +36,8 @@
 //! - **深度**：队友不得再带队（[`MAX_DEPTH`] = 1），且下发侧不给它这六个工具；
 //! - **任务正文**：[`MAX_TASK_BYTES`]（超长正文是「把整段对话转发给队友」的信号，
 //!   而队友本来就看不到父会话的历史）；
-//! - **等待**：默认 [`WAIT_DEFAULT_SECS`]、上限 [`WAIT_MAX_SECS`]，与 `background_wait` 同一口径
-//!   （超时返回进展读数并交回控制权，**不是**错误）。
+//! - **等待**：默认 [`WAIT_DEFAULT_SECS`]、上限 [`WAIT_MAX_SECS`]；超时返回进展读数并交回控制权，
+//!   **不是**错误。省略 `teammate` 时等**任意一个**队友——谁先到终态就立即返回谁。
 
 /// `Instant` / `Duration` 实际只被 `subagent/wait` 的轮询用到，但它经 `use super::*`
 /// 从本模块取——留在这一处，两个文件各 import 一遍就会出现「改了一处、另一处没跟上」。
@@ -96,11 +96,14 @@ pub const MAX_DEPTH: u8 = 1;
 /// 它上一轮的工作，但超过这个长度通常意味着模型在「转发整段父对话」而不是描述一件活。
 pub const MAX_TASK_BYTES: usize = 8000;
 
-/// `wait_teammate` 的缺省等待上限（秒）。与 `background_wait` 同一口径（120s）。
-pub const WAIT_DEFAULT_SECS: u64 = 120;
+/// `wait_teammate` 的缺省等待上限（秒）。
+///
+/// 取 600s（2026-12 从 120 调大）：等太短会让模型反复调用同一个工具轮询，每次都是一整轮
+/// 完整 LLM 请求；一次等够比多轮轮询便宜得多。超时仍**不是**失败（返回进展读数并交回控制权）。
+pub const WAIT_DEFAULT_SECS: u64 = 600;
 
 /// `wait_teammate` 允许请求的最大等待（秒）：超过即夹到它，不报错。
-pub const WAIT_MAX_SECS: u64 = 900;
+pub const WAIT_MAX_SECS: u64 = 1800;
 
 /// 结论正文进入回注消息 / 工具结果时的字符上限（尾部优先：结论在最后）。
 const SUMMARY_MAX_CHARS: usize = 4000;
@@ -323,7 +326,9 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
             "ok": true,
             "output": format!(
                 "已申请队友「{name}」（角色 {role}，会话 {}）并派了第一件活（任务 {}）。\
-                 要拿结论就调 wait_teammate(teammate=\"{name}\")，不等它会自动回注「队友交付」消息。\
+                 派完接着做别的，不要立刻空等；不等它也会自动回注「队友交付」消息。\
+                 要等就 wait_teammate（可不传 teammate 等任意一个，或传名字等指定队友，\
+                 如 wait_teammate(teammate=\"{name}\")）。\
                  {}",
                 child.id, run.id, NO_SPAWN_NOTE
             ),
@@ -409,8 +414,9 @@ pub fn assign(state: &SharedState, parent_session: &str, depth: u8, args: &Value
         Ok(run) => json!({
             "ok": true,
             "output": format!(
-                "已给队友「{}」派活（任务 {}）。它按自己的历史继续；要结论就 wait_teammate，\
-                 不等它会自动回注「队友交付」消息。",
+                "已给队友「{}」派活（任务 {}）。它按自己的历史继续；\
+                 派完接着做别的，不要立刻空等；不等它也会自动回注「队友交付」消息。\
+                 要等就 wait_teammate（可不传 teammate 等任意一个，或传名字等指定队友）。",
                 child.title, run.id
             ),
             "teammate": teammate_json(&child, &role, Some(&run.status), Some(&run.id)),

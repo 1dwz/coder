@@ -15,8 +15,9 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
         crate::contracts::ToolDef {
             name: REQUEST_TOOL.into(),
             description: format!(
-                "先判再派：想到「我自己也能做」时再问一句「派出去能不能并行」——跨多个文件、\
-                 多个独立验证、需要独立复核或方案取舍时就派，别把整条流水线一个人串完。\
+                "先写判定再派：调用本工具前，你的本轮可见回复里必须已经写出基础规则的组队判定行\
+                 （`{marker}派 — 角色：一句分工`）；没有判定行就调用等于跳过判定；\
+                 判定为 `不派` 时不要调用本工具。\
                  申请一个**常驻队友**（一个独立的子会话 + 固定角色），返回自动生成的短名字，\
                  例如 `coder-0001`。申请后可以反复用 assign_task 派活；它跑完不会消失。\
                  可选 `task` 同时派第一件活；省略就只建队友，等 assign_task。\
@@ -25,13 +26,14 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                  回执里的 `teammate.can_spawn` 恒为 false：**这个队友**不能再带队\
                  （队友会话里不提供队友工具，深度上限 1），\
                  要继续拆的活请写进它自己的汇报里交回给你。",
+                marker = crate::prompt::builtin::TEAM_GATE_MARKER,
                 MAX_TEAMMATES = MAX_TEAMMATES,
                 MAX_ACTIVE_TEAMMATES = MAX_ACTIVE_TEAMMATES
             ),
             parameters: params_object(&[
                 (
                     "role",
-                    string().desc("可选。队友角色，缺省 = `coder`（通用执行者）。需要先定方案用 architect，只读审查用 reviewer，外部取证用 researcher。可选 id 见 system 的「可派发的角色」段；未知 id 返回错误并列出可选项。"),
+                    string().desc("可选。队友角色，缺省 = `coder`（通用执行者）。需要先定方案用 architect，只读审查用 reviewer，外部取证用 researcher，排查/调试用 debug。可选 id 见 system 的「可派发的角色」段；未知 id 返回错误并列出可选项。"),
                     false,
                 ),
                 (
@@ -95,12 +97,19 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
         crate::contracts::ToolDef {
             name: WAIT_TOOL.into(),
             description: format!(
-                "等一个队友的**最新一轮**跑完，拿回它的结论。结论正文**一定在工具结果里**\
-                 （`output`），`has_result` 告诉你这一轮有没有可交付的内容（它既没写正文、\
-                 也没留结论卡时为 false——那就用 get_teammate_transcript 看它卡在哪一步）。\
+                "**只在后续步骤确实依赖它的输出时才调用**——不依赖就别空等，先去做别的：\
+                 没人在等时，队友跑完会自动回注一条「队友交付」消息（父会话空闲时自动开新轮）。\
+                 等一个（或任意一个）队友的**最新一轮**跑完，拿回它的结论。\
+                 结论正文**一定在工具结果里**（`output`），`has_result` 告诉你这一轮有没有可交付的内容\
+                 （它既没写正文、也没留结论卡时为 false——那就用 get_teammate_transcript 看它卡在哪一步）。\
+                 `teammate` 可选：省略（或写 `any` / `*`，且没有叫这个名字的队友）= 等**任意一个**队友——\
+                 **等待期间**谁先到终态就立即返回谁，不用等全部完成（调用前早已结束的队友不重复返回：\
+                 结论已由回注消息承载，要重读就点名 wait_teammate(名字)）；\
+                 给名字 / 子会话 id / run_id = 只等那一个（真有队友叫 any 时按名字等它）。\
                  默认只等 {WAIT_DEFAULT_SECS} 秒（最多 {WAIT_MAX_SECS}）：超时**不是失败**，\
-                 它返回「还在跑」的进展读数（`running:true`）并把控制权交回你——可以继续做别的，\
-                 稍后再等一次，或者先结束本轮（它跑完会自动回注一条「队友交付」消息）。\
+                 它返回「还在跑」的进展读数（`running:true`）并把控制权交回你——\
+                 空等一次就等够，不要用默认值反复轮询；超时后可以继续做别的，稍后再等一次，\
+                 或者先结束本轮（它跑完会自动回注一条「队友交付」消息）。\
                  同一份结论只会被**交付**一次；已经交付过再等，仍然把那段正文再给你一份\
                  （`already_delivered:true`，读一遍不占交付次数）——重复一份正文的代价，\
                  远小于为了「要不要重读」再猜一轮。",
@@ -111,9 +120,11 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 (
                     "teammate",
                     string().desc(
-                        "队友名字（`coder-0001`）、子会话 id，或某一轮的 run_id（想等旧的一轮时用）。",
+                        "可选。队友名字（`coder-0001`）、子会话 id，或某一轮的 run_id（想等旧的一轮时用）。\
+                         省略、空串，或写 `any` / `*`（且没有同名队友时）= 等任意一个队友：\
+                         等待期间谁先到终态就立即返回谁（调用前早已结束的不重复返回）。",
                     ),
-                    true,
+                    false,
                 ),
                 (
                     "timeout_secs",
@@ -146,7 +157,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
             description: "删除一个队友及其全部历史（会话、消息、run、绑定）。**不可恢复**；\
                           只在确定不再需要时用。回执带**删前的最后一份结论**（`output` 与\
                           `last_result`，`has_result` 说明它到底有没有留下结论），因为删完就再也\
-                          读不到它了。队友正在跑时默认拒绝，`force=true` 会先取消防问再删除。"
+                          读不到它了。队友正在跑时默认拒绝，`force=true` 会先停止再删除。"
                 .into(),
             parameters: params_object(&[
                 (

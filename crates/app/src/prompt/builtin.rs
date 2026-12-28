@@ -40,6 +40,9 @@ pub const DEFAULT_ROLE: &str = concat!("# Coder\n\n", include_str!("builtin/Defa
 /// 模型仍然需要知道规则和记忆怎么写。
 pub const MECHANISM: &str = include_str!("builtin/mechanism.md");
 
+/// 组队判定行的固定记号：base 正文（Markdown）与两处 Rust 渲染共用同一字面量。
+pub const TEAM_GATE_MARKER: &str = "组队判定：";
+
 /// system 编排的**分段定义**与由它拼出的模板（minijinja 语法）。
 ///
 /// 为什么是「段数组 + 拼出来的模板」而不是一整份字符串（2026-12，为 `/api/prompt` 的体积读数）：

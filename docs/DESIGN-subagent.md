@@ -38,7 +38,7 @@
 |---|---|---|
 | `request_teammate(role?, task?, name?)` | 申请队友；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id, can_spawn}` |
 | `assign_task(teammate, task, insert?)` | 给已有队友派活 / 续接；`insert=true` 改成**插话**（见 §2.1） | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
-| `wait_teammate(teammate, timeout_secs?)` | 有界等待（默认 120 秒，上限 900 秒） | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`；此前已交付过则 `already_delivered:true, delivered:false`（**仍带 `output` 全文**） |
+| `wait_teammate(teammate?, timeout_secs?)` | 有界等待（默认 600 秒，上限 1800 秒）；省略 `teammate`（或 `any` / `*`，且没有同名队友）= 等**任意一个**队友：谁先到终态就立即返回谁，不等全部完成。只认**本次等待开始之后完成**的终态（等待期间完成、已被回注认领的也返回，`already_delivered:true` 重读）；调用前早已结束的不重复返回 | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`（任意队友模式另带 `teammates[]`）；此前已交付过则 `already_delivered:true, delivered:false`（**仍带 `output` 全文**） |
 | `get_teammate_transcript(teammate, run_id?, max_lines?)` | 只读：看队友的**过程**（指令、每次工具调用与结果、正文），不改任何状态 | `{ok, has_result, output, teammate, lines, truncated}` |
 | `list_teammates(include_summary?)` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
 | `dismiss_teammate(teammate, force?)` | 删除队友与全部历史；运行中要 `force` | `{ok, deleted, has_result, output, last_result, teammate}` 或 `{busy:true, run_id}` |
@@ -136,7 +136,7 @@
 
 | 载体 | 段 | 回答什么 |
 |---|---|---|
-| 基础规则 `crates/app/src/prompt/rules/builtin/base/subagents.md` 的「Solo is a decision, not the default」 | base（任何角色都在场） | **什么时候派**：五条触发条件 + 单干时的说明义务 |
+| 基础规则 `crates/app/src/prompt/rules/builtin/base/subagents.md` 的「Team gate: write the decision before you touch the workspace」 | base（任何角色都在场） | **什么时候写、写在哪、什么格式**：可见回复首行写固定记号 `组队判定：` 的判定行（派 / 不派 — 类别：理由）；闭合最小活类别 M1/M2/M3/U；超限改判；终局留痕 |
 | `crates/app/src/prompt/builtin/Default.md`「双模式运行规则」 | role（可被角色文件整份替换） | **默认动作与节奏**：先判定再动手，派完接着干自己那部分 |
 | `<capabilities>` 的「可派发的角色」清单 | capabilities（只对能派发的会话注入） | **派谁**：每行的 id + 一句话适用场景 |
 
@@ -154,13 +154,21 @@
   `crates/app/src/prompt/roles/tests.rs` 的「内置正文提到的角色必须真能派发」用例：正文里反引号包裹的
   token 若等于某个不可派发角色 id，同一行必须写明它不可派发（已做反向对照，改回
   `orchestrator` 即红并点名行号）。
+- **2026-12-28：把措辞升级成「时刻 + 可见产物 + 举证责任」。** 前一轮改成「满足任一即派」后问题仍复现——
+  判定依旧只发生在脑子里。现在：第一次调用工作区工具**之前**必须在可见回复第一行写固定记号
+  `组队判定：` 的判定行（`派 — 角色：一句分工` / `不派 — 类别：一句理由`）；只有 M1 单点查询 /
+  M2 单点改动 / M3 单条命令 / U 操作者豁免四类可写不派（可数上限）；超限写
+  `组队判定（改判）：派 — …`；全程无队友参与时最终交付末行复述同一条 `不派` 行。记号常量
+  `prompt::builtin::TEAM_GATE_MARKER` 供 `prompt::system` 的 roles_section 导语与 `request_teammate`
+  的 description 共用；护栏 `prompt::builtin::tests::{组队判定记号同源,组队判定位于subagents与orchestrator首节并写进输出契约,最小活类别码只在base子代理标准出现,旧逃生口措辞不得回潮}`
+  与 `engine::subagent::tests::gates::请求队友工具描述要求先写组队判定`。
 
 ## 5. 结论交付与自愈
 
 | 出口 | 触发者 | 谁看到 |
 |---|---|---|
 | `wait_teammate` 的工具结果 | 模型主动等 | 父任务上下文 |
-| 终态回注（`messages.kind = subagent_result`） | 队友跑完、没人等 | 父会话历史（当前前端渲染为 `NoticeRow` 折叠卡，标签「子代理交付」，见 `frontend/src/features/chat/rows.ts`） |
+| 终态回注（`messages.kind = subagent_result`） | 队友跑完、未被 `wait_teammate` 认领（父会话有活跃 run 时并入待注入队列，空闲时落消息并开新轮） | 父会话历史（当前前端渲染为 `NoticeRow` 折叠卡，标签「子代理交付」；在活跃 run 里还没到轮次边界时显示「待生效」） |
 | 维护轮自愈（`engine::subagent::heal_undelivered`） | 终态了但前两个出口都没跑过 | 父会话历史 |
 | 右栏「队友」块 | 用户 | 只读投影，**不参与交付** |
 

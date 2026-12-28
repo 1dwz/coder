@@ -30,6 +30,7 @@
 //!   （超限降级也是「因长度拒绝内容」）。
 
 use crate::platform::text::truncate_chars;
+use crate::prompt::builtin::TEAM_GATE_MARKER;
 use std::collections::HashSet;
 
 /// 单个上下文分段：稳定标题 + 正文。
@@ -154,10 +155,12 @@ where
         return None;
     }
     let mut lines = vec![
-        "下列角色可以指派给 `request_teammate(role=… )`；省略 role 就是通用执行者。\
-         参数填 **id**（左列，不是名称）。这一段不是展示清单：跨多个文件、多个独立验证，\
-         或需要独立复核时先派出去再并行推进（判据见基础规则的子代理文件标准）："
-            .to_string(),
+        format!(
+            "下列角色可以指派给 `request_teammate(role=…)`；省略 role 就是通用执行者，\
+             参数填 **id**（左列，不是名称）。这一段不是展示清单：动手前先按基础规则的\
+             子代理文件标准写出组队判定行（`{TEAM_GATE_MARKER}派 — …` / `{TEAM_GATE_MARKER}不派 — …`），\
+             再按判定行动；触发条件与最小活清单只以基础规则为准："
+        ),
     ];
     for (id, name, desc) in &roles {
         let desc = desc.trim();

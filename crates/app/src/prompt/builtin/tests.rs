@@ -247,7 +247,7 @@ fn 契约引用的载体与仓库实况一致() {
         "<工作区>\\.coder\\rules\\*.md",
         "<工作区>\\AGENTS.md",
         "<数据目录>\\rules\\*.md",
-        "%APPDATA%\\coder\\memory\\*.md",
+        "<数据目录>\\memory\\*.md",
     ] {
         assert!(
             body.contains(needle),
@@ -680,6 +680,271 @@ fn 内置角色正文无红线() {
         );
         for bad in ["当前时间", "今天", "2024-", "2025-", "2026-"] {
             assert!(!role.body.contains(bad), "{} 不得含时间词: {bad}", role.id);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 组队判定（G1/G2/G3/G6）
+
+/// 组队判定护栏的**内置正文全集**（G1/G2/G3/G6 共用）：
+/// base 六份 + `Default.md` + `mechanism.md` + 六个非默认内置角色正文
+/// （`coder` 的正文就是 `Default.md`，不重复登记）。
+///
+/// 名字是断言里点名的载体：`Default.md`、`mechanism.md`、`base/<file>.md`、`roles/<id>`。
+///
+/// 调用方必须持 [`crate::test_support::pin_data_dir`]：`roles::list()` 会读
+/// `CODER_DATA_DIR/Agents`，钉住空目录才不会被本机用户角色干扰。
+fn team_gate_bodies() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![
+        (
+            "Default.md".to_string(),
+            include_str!("Default.md").to_string(),
+        ),
+        ("mechanism.md".to_string(), MECHANISM.to_string()),
+    ];
+    for (name, body) in all() {
+        if name.starts_with("base/") {
+            out.push((name.to_string(), body.to_string()));
+        }
+    }
+    for role in crate::prompt::roles::list()
+        .into_iter()
+        .filter(|r| r.builtin && r.id != crate::prompt::roles::DEFAULT_ID)
+    {
+        out.push((format!("roles/{}.md", role.id), role.body));
+    }
+    out
+}
+
+/// 从内置正文集合里按名字取正文；缺了直接 panic 并列出实际收集到的名字
+/// （防「路径漂了、集合是空的、断言对着空集报绿」的假绿）。
+fn team_gate_body<'a>(bodies: &'a [(String, String)], name: &str) -> &'a str {
+    bodies
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, b)| b.as_str())
+        .unwrap_or_else(|| {
+            panic!(
+                "内置正文集合缺 `{name}`：收集到的有 {:?}",
+                bodies.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+            )
+        })
+}
+
+/// 取 `body` 里从第一行满足 `is_start` 的标题行开始、到下一个满足 `is_next` 的行之前的文本
+/// （含起始标题行）。找不到起始行返回 `None`。
+///
+/// 用于结构位置判据（G2）：标题层级与顺序是契约的一部分，不靠比对整段文案。
+fn section_text(
+    body: &str,
+    is_start: impl Fn(&str) -> bool,
+    is_next: impl Fn(&str) -> bool,
+) -> Option<&str> {
+    let mut start: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in body.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if start.is_none() {
+            if is_start(bare) {
+                start = Some(offset);
+            }
+        } else if is_next(bare) {
+            return start.map(|s| &body[s..offset]);
+        }
+        offset += line.len();
+    }
+    start.map(|s| &body[s..])
+}
+
+/// G1 记号同源：`TEAM_GATE_MARKER` 必须出现在 `base/subagents.md`、`Default.md`、
+/// `roles/orchestrator.md` 三份内置正文；内置正文全集里命中该记号的集合**恰好**是这三份
+/// （多一份少一份都红）；`roles_section` 渲染出的导语与 `request_teammate` 的 description
+/// 也必须含同一个常量。
+///
+/// 守的失败模式：判定记号只在 base 一处出现，其余载体各自改写措辞或漏掉载体——模型在
+/// system 里看到的不是同一个记号，判定行写不出来，而没有任何编译错误会报。
+///
+/// 改坏哪一处会红：
+/// - 从 `Default.md` 删掉 `组队判定：` → 点名 `Default.md`，并报命中集合少了它；
+/// - 给 `architect.md` 之类的其它正文加一份该记号 → 命中集合多出 `roles/architect`；
+/// - `roles_section` 的导语或 `request_teammate` 的 description 不再引用该常量 → 对应断言红。
+///
+/// 反向对照（已实测）：从 `Default.md` 删掉 `组队判定：` → 本用例红并点名 `Default.md`；
+/// 还原后绿。
+#[test]
+fn 组队判定记号同源() {
+    let _pin = crate::test_support::pin_data_dir("team-gate-g1");
+    let bodies = team_gate_bodies();
+    for name in [
+        "Default.md",
+        "mechanism.md",
+        "base/rules.md",
+        "base/discipline.md",
+        "base/memory.md",
+        "base/agents-md.md",
+        "base/subagents.md",
+        "base/tools.md",
+        "roles/ask.md",
+        "roles/orchestrator.md",
+        "roles/architect.md",
+        "roles/debug.md",
+        "roles/reviewer.md",
+        "roles/researcher.md",
+    ] {
+        let _ = team_gate_body(&bodies, name);
+    }
+
+    for name in ["base/subagents.md", "Default.md", "roles/orchestrator.md"] {
+        let body = team_gate_body(&bodies, name);
+        assert!(
+            body.contains(TEAM_GATE_MARKER),
+            "{name} 缺组队判定记号 `{TEAM_GATE_MARKER}`：判定行必须由同一记号写进可见回复"
+        );
+    }
+
+    let mut hits: Vec<String> = bodies
+        .iter()
+        .filter(|(_, body)| body.contains(TEAM_GATE_MARKER))
+        .map(|(name, _)| name.clone())
+        .collect();
+    hits.sort();
+    let expected = vec![
+        "Default.md".to_string(),
+        "base/subagents.md".to_string(),
+        "roles/orchestrator.md".to_string(),
+    ];
+    assert_eq!(
+        hits, expected,
+        "命中 `{TEAM_GATE_MARKER}` 的内置正文必须恰好是约定三载体（多一份=记号漂到别处，少一份=某载体漏了判定）"
+    );
+
+    let section = crate::prompt::system::roles_section([("coder", "Coder", "通用执行者")])
+        .expect("非空角色清单必须产出可派发的角色段");
+    let rendered = crate::prompt::system::render_sections(std::slice::from_ref(&section));
+    assert!(
+        rendered.contains(TEAM_GATE_MARKER),
+        "roles_section 导语缺组队判定记号：模型只看到角色 id、看不到动手前先判定的要求:\n{rendered}"
+    );
+
+    let req = crate::engine::subagent::tool_defs()
+        .into_iter()
+        .find(|d| d.name == crate::engine::subagent::REQUEST_TOOL)
+        .expect("工具定义缺 request_teammate");
+    assert!(
+        req.description.contains(TEAM_GATE_MARKER),
+        "request_teammate 的 description 缺组队判定记号：调用点提示与基础规则不同源:\n{}",
+        req.description
+    );
+}
+
+/// G2 结构位置：`base/subagents.md` 的**第一个 `### ` 小节**含判定记号（判定必须先于其余
+/// 子代理规则出现）；`orchestrator.md` 的**第一个 `## ` 小节**含判定记号（首节锚点）；
+/// `orchestrator.md` 的 `## 输出契约` 小节含判定记号（终局留痕写进契约）。
+///
+/// 守的失败模式：判定一节被挪到后文或被删，模型先读到的是旧规则、判定变成可跳过的后半段；
+/// 输出契约不写终局留痕，不派的任务最终交付里就没有任何可核对的判定痕迹。
+///
+/// 改坏哪一处会红：把 `## 组队判定` 挪到 `## 你怎么想` 之后 → 首个 `## ` 小节断言红；
+/// 删掉输出契约里的判定行 → `## 输出契约` 断言红；把 base 首节换成别的小节 → base 断言红。
+#[test]
+fn 组队判定位于subagents与orchestrator首节并写进输出契约() {
+    let _pin = crate::test_support::pin_data_dir("team-gate-g2");
+    let bodies = team_gate_bodies();
+
+    let subagents = team_gate_body(&bodies, "base/subagents.md");
+    let first_h3 = section_text(
+        subagents,
+        |l| l.starts_with("### "),
+        |l| l.starts_with("### "),
+    )
+    .expect("base/subagents.md 没有任何 `### ` 小节");
+    assert!(
+        first_h3.contains(TEAM_GATE_MARKER),
+        "base/subagents.md 的第一个 `### ` 小节必须含组队判定记号（判定必须先于其余子代理规则出现）:\n{first_h3}"
+    );
+
+    let orchestrator = team_gate_body(&bodies, "roles/orchestrator.md");
+    let first_h2 = section_text(
+        orchestrator,
+        |l| l.starts_with("## "),
+        |l| l.starts_with("## "),
+    )
+    .expect("orchestrator.md 没有任何 `## ` 小节");
+    assert!(
+        first_h2.contains(TEAM_GATE_MARKER),
+        "orchestrator.md 的第一个 `## ` 小节必须含组队判定记号（首节锚点）:\n{first_h2}"
+    );
+
+    let contract = section_text(
+        orchestrator,
+        |l| l.trim_end() == "## 输出契约",
+        |l| l.starts_with("## "),
+    )
+    .expect("orchestrator.md 缺 `## 输出契约` 小节");
+    assert!(
+        contract.contains(TEAM_GATE_MARKER),
+        "orchestrator.md 的 `## 输出契约` 小节必须写终局留痕的组队判定记号:\n{contract}"
+    );
+}
+
+/// G3 最小活类别单作者：`M1` / `M2` / `M3` 只在 `base/subagents.md` 出现，内置正文全集里
+/// 其它文件不得含这三个类别码；base 必须三个都含（防删一档）。
+///
+/// 守的失败模式（评审实测过的三套阈值漂移）：最小活清单在角色正文或导语里被复制第二份，
+/// 两边类别 / 上限口径不一致，模型总能挑最松的一版；或从 base 删掉某一档只剩两档。
+///
+/// 改坏哪一处会红：把最小活清单复制进 `orchestrator.md` → 点名该文件含 `M1`；
+/// 从 base 删掉 `M2` 那一行 → base 断言红。
+#[test]
+fn 最小活类别码只在base子代理标准出现() {
+    let _pin = crate::test_support::pin_data_dir("team-gate-g3");
+    let bodies = team_gate_bodies();
+    let base = team_gate_body(&bodies, "base/subagents.md");
+    for code in ["M1", "M2", "M3"] {
+        assert!(
+            base.contains(code),
+            "base/subagents.md 缺最小活类别码 `{code}`：三档齐备才能让「不派」有闭合清单"
+        );
+        for (name, body) in &bodies {
+            if name == "base/subagents.md" {
+                continue;
+            }
+            assert!(
+                !body.contains(code),
+                "{name} 出现了最小活类别码 `{code}`：最小活清单只能有 base/subagents.md 一个作者，别处复制一份必然与 base 口径漂移"
+            );
+        }
+    }
+}
+
+/// G6 旧逃生口不得回潮：内置正文逐份不得再出现这八句已证明有害的旧措辞。
+///
+/// 守的失败模式：这些句子曾各自给「不派、先自己读一圈」提供合法出口（`Solo is a decision`、
+/// `小范围一次性查证`、`自行侦察`、`我自己也能做`……）。改稿后若哪份载体把它们写回来，
+/// 判定的强制动作就又被豁免掉，而没有任何测试会报——只有负锚点能拦住。
+///
+/// 改坏哪一处会红：把这些句子的任一句写回任一内置正文（例如把 `不为走流程` 写回
+/// `orchestrator.md`）→ 本用例点名文件与该句。
+#[test]
+fn 旧逃生口措辞不得回潮() {
+    let _pin = crate::test_support::pin_data_dir("team-gate-g6");
+    let bodies = team_gate_bodies();
+    const BANNED: [&str; 8] = [
+        "不为走流程",
+        "小范围一次性查证",
+        "自行侦察",
+        "单文件、单链路",
+        "the answer is already in front of you",
+        "say so in one line and say why",
+        "我自己也能做",
+        "Solo is a decision",
+    ];
+    for (name, body) in &bodies {
+        for bad in BANNED {
+            assert!(
+                !body.contains(bad),
+                "内置正文 {name} 回潮了旧逃生口措辞 `{bad}`：它给「不派、先自己读一圈」重新开了口子"
+            );
         }
     }
 }

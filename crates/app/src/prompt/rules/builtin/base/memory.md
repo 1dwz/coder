@@ -4,7 +4,7 @@
 - The current conversation window is **short-term context**: it can be compacted or rewound, and it is not reliable storage. Any conclusion a later round or a later session needs must be written to the memory library as soon as it is verified; a conclusion that exists only in the transcript will be lost.
 - The memory library is **long-term memory**: it survives sessions. It has two layers by default — workspace memory under `<workspace>/.coder/memory` and global memory under `<Coder data directory>/memory`, both as markdown files. The default is the workspace layer.
 - Use the global layer only for facts that stay true in an unrelated project (tool paths, platform traps, permission model). Ask before writing: would this be true in another project? A project fact in the global layer pollutes every unrelated project's retrieval.
-- Task scratch goes under `<workspace>/.tmp/` (git-ignored). It is not memory; clean it in the same round and never put credentials there.
+- Task scratch is not memory: keep it per the base rules' scratch rule, clean it up in the same round, and never put credentials there.
 
 ### Retrieval triggers
 - Read the injected memory index before assuming you know the project's conventions or earlier findings. The index gives one line per file; open only the one or two bodies that matter with `read_file`; do not load the whole library.

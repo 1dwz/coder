@@ -4,7 +4,7 @@
 
 ## 路径速查
 
-`<数据目录>` 默认 `%APPDATA%\coder\`，可用 `CODER_DATA_DIR` 覆盖；类 Unix 上默认 `$XDG_DATA_HOME/coder`。
+`<数据目录>`：Windows 默认 `%APPDATA%\coder\`，类 Unix 默认 `$XDG_DATA_HOME/coder`、未设置时回落 `~/.local/share/coder`；两种情况都可用 `CODER_DATA_DIR` 覆盖。
 
 | 载体 | 路径 | 说明 |
 |---|---|---|
@@ -12,8 +12,8 @@
 | 工作区规则 | `<工作区>\.coder\rules\*.md` | 只对本工作区生效；子目录递归收集，有深度上限 |
 | 工作区指令 | `<工作区>\AGENTS.md` | 恒全量加载，**不解析 frontmatter** |
 | 子树指令 | `<工作区>\<子树>\AGENTS.md` | 按子树作用域按需注入，是根文件的**增量**；跳过隐藏项与依赖 / 构建产物目录，有深度上限 |
-| 记忆 | `<工作区>\.coder\memory\*.md` / `%APPDATA%\coder\memory\*.md` | 只收顶层 `*.md`、`*.txt` |
-| 知识库 | `<工作区>\.coder\skills\<名>\SKILL.md` / `<数据目录>\skills\<名>\SKILL.md` | 一个条目一个子目录；外部分享来的与本地自建的同等对待 |
+| 记忆 | `<工作区>\.coder\memory\*.md` / `<数据目录>\memory\*.md` | 只收顶层 `*.md`、`*.txt` |
+| 知识库 | `<工作区>\.coder\skills\<名>\SKILL.md` / `<数据目录>\skills\<名>\SKILL.md` | 一个条目一个子目录；外部分享来的与本地自建的同等对待；全局那层可被设置项 `skills_dir` 整目录覆盖 |
 
 ## `AGENTS.md` 收哪些、什么时候进正文
 

@@ -122,6 +122,10 @@ fn 子代理会话不挂提问通道() {
 /// （`depth >= MAX_DEPTH`）——白付一份 token 换一次错误。
 ///
 /// 反向对照：把 `capabilities_text` 里的 `can_dispatch` 判据删掉 → 本用例红。
+///
+/// 主会话这一段还必须带组队判定记号、且不再自带旧阈值「跨多个文件」（触发条件与最小活
+/// 清单只以基础规则为准）：把 `roles_section` 导语改回旧版 → 记号断言与「不含跨多个文件」
+/// 断言同时红。
 #[tokio::test]
 async fn 子代理会话不列可派发的角色() {
     let (state, parent, dir) = with_parent("sub-role-cap");
@@ -143,6 +147,17 @@ async fn 子代理会话不列可派发的角色() {
     assert!(
         parent_caps.contains("不是展示清单"),
         "角色清单必须带「判定该派就派」的指引，否则它只是一串 id: {parent_caps}"
+    );
+    // 导语必须接上基础规则的组队判定记号，且不得再自带旧阈值「跨多个文件」：
+    // 阈值与最小活清单只有一个作者（base/subagents.md）。
+    assert!(
+        parent_caps.contains(crate::prompt::builtin::TEAM_GATE_MARKER),
+        "可派发的角色导语必须含组队判定记号 `{}`（否则模型只看到 id、不知道动手前要先判定）: {parent_caps}",
+        crate::prompt::builtin::TEAM_GATE_MARKER
+    );
+    assert!(
+        !parent_caps.contains("跨多个文件"),
+        "可派发的角色导语不得再自带旧阈值「跨多个文件」——判据只以基础规则为准: {parent_caps}"
     );
     let child_caps =
         crate::engine::agent::capabilities_text(&cwd, state.as_ref(), Some(child), "").await;
@@ -412,4 +427,54 @@ fn 六个队友工具都在定义里() {
         "description 必须说明它是只读视图（否则模型会以为读一次就交付掉了）: {}",
         transcript.description
     );
+}
+
+/// `request_teammate` 的 description 是调用点最近的一段提示：调用前必须要求写组队判定，
+/// 且上限读数与 `MAX_TEAMMATES` / `MAX_ACTIVE_TEAMMATES` 常量一致。
+///
+/// 守的失败模式：描述回到「想到『我自己也能做』时再问一句」的自我评估引导——判定被代理成
+/// 一个永远为真的内心问题，模型看一眼就觉得不必派；或者上限数字被写死在文案里，常量改了
+/// 文案仍报旧数，模型按旧上限做规划。
+///
+/// 改坏哪一处会红：
+/// - 恢复旧描述的「我自己也能做」句 → 负断言红；
+/// - 删掉 description 里的记号或 `marker = TEAM_GATE_MARKER` 实参 → 记号断言红；
+/// - 改 `MAX_TEAMMATES` / `MAX_ACTIVE_TEAMMATES` 的数值而不改描述里的数字 → 读数断言红。
+#[test]
+fn 请求队友工具描述要求先写组队判定() {
+    let defs = super::tool_defs();
+    let req = defs
+        .iter()
+        .find(|d| d.name == super::REQUEST_TOOL)
+        .expect("工具定义缺 request_teammate");
+    let d = &req.description;
+    assert!(
+        d.contains(crate::prompt::builtin::TEAM_GATE_MARKER),
+        "request_teammate 描述缺组队判定记号：调用点不要求先写判定:\n{d}"
+    );
+    assert!(
+        d.contains("不派"),
+        "request_teammate 描述必须写明「判定为 `不派` 时不要调用本工具」:\n{d}"
+    );
+    assert!(
+        !d.contains("我自己也能做"),
+        "request_teammate 描述回到自我评估引导（「我自己也能做」）:\n{d}"
+    );
+    // 按完整十进制 token 比对（`format!` 从常量算），不做子串匹配：否则 `8` 会被
+    // `16` 之类的数字误满足，改常量不改文案还能假绿。
+    let numbers: Vec<String> = d
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for (label, n) in [
+        ("MAX_TEAMMATES", super::MAX_TEAMMATES),
+        ("MAX_ACTIVE_TEAMMATES", super::MAX_ACTIVE_TEAMMATES),
+    ] {
+        let decimal = format!("{n}");
+        assert!(
+            numbers.iter().any(|tok| tok == &decimal),
+            "request_teammate 描述缺 {label} 的当前读数 {decimal}（数字集合：{numbers:?}）:\n{d}"
+        );
+    }
 }
