@@ -34,6 +34,8 @@
 - 想看某块**为什么这么设计** → 下表里对应那篇 `DESIGN-*.md`
 - 想看**同类项目（cline / Cherry Studio / LibreChat / LobeHub 等）的前端怎么做** →
   [`research/peer-frontends.md`](./research/peer-frontends.md)（**外部调研存档**，不是本仓现状）
+- 想看**同类编码 agent（QwenLM/qwen-code）的架构、机制与可借鉴清单** →
+  [`research/qwen-code.md`](./research/qwen-code.md)（**外部调研存档**，不是本仓现状）
 
 ## 设计文档一览
 
