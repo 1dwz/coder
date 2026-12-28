@@ -20,6 +20,8 @@ pub mod shell;
 /// 装不下的工具结果落盘（超预算的原文写临时文件，模型按路径回读）。
 pub mod spill;
 pub mod tasks;
+/// Tavily 网络能力（8 个内置工具）：搜索 / 提取 / 爬取 / 站点地图 / 深度研究 / 用量 / 反馈 / 密钥池状态。
+pub mod tavily;
 
 /// 工具集合装配（条件性追加 / 下发闸门）：编排层职责，认识每个工具定义所在的模块。
 pub(crate) mod assembly;
@@ -236,6 +238,7 @@ impl BuiltinTools {
             .chain(std::iter::once(ahk_lsp::def()))
             .chain(shell_defs(sh))
             .chain(std::iter::once(crate::engine::ask::tool_def_def()))
+            .chain(tavily::defs())
             .collect()
     }
 
@@ -395,6 +398,8 @@ impl BuiltinTools {
             "background_wait" => tasks::background_wait(&self.tm, args, ctx).await,
             "background_output" => tasks::background_output(&self.tm, args).await,
             "background_kill" => tasks::background_kill(&self.tm, args).await,
+            // Tavily 网络能力（8 个工具，名字与定义同源 `tavily::TOOL_NAMES`）。
+            name if tavily::is_tool(name) => tavily::run(name, args, ctx).await,
             // 交互式工具：会一直等到用户作答（或超时/取消）。
             // 时限取自 `ctx.ask_timeout_secs`——由唯一构造点按设置 `ask_timeout_secs` 写入
             // （见 `ask::setting_ask_timeout`）。这里读 ctx 而不是直接读常量：

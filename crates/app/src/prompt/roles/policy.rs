@@ -193,6 +193,10 @@ fn tool_group(tool: &str) -> Option<ToolGroup> {
     match tool {
         "read_file" | "list_dir" | "search_code" | "ahk_diagnostics" | "use_skill"
         | "use_command" => Some(ToolGroup::Read),
+        // Tavily 网络查询：只读类（webs 检索 / 提取正文），归 read 组——
+        // 具 read 组的角色（含 ask / researcher / reviewer）可用，显式空 groups 仍拿不到。
+        "tavily_search" | "tavily_extract" | "tavily_crawl" | "tavily_map" | "tavily_research"
+        | "tavily_usage" | "tavily_feedback" | "tavily_keys_status" => Some(ToolGroup::Read),
         "ask_user_question" => Some(ToolGroup::Ask),
         "write_file" | "edit_file" => Some(ToolGroup::Edit),
         "run_command" | "background_run" | "background_wait" | "background_output"

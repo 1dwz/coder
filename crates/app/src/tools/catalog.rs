@@ -59,6 +59,10 @@ pub fn group_of(name: &str) -> &'static str {
         // 混进「扩展能力」会让用户以为它和 MCP / 技能是一类东西（要不要让它提问，
         // 是一个关于「我是否愿意被打断」的偏好决定）。
         "ask_user_question" => "交互",
+        // Tavily 网络能力（8 个内置工具）：网络检索类，单独成组——它既不是本机文件，
+        // 也不改本机状态（同样用字面量，不开新的顶层层间反向边）。
+        "tavily_search" | "tavily_extract" | "tavily_crawl" | "tavily_map" | "tavily_research"
+        | "tavily_usage" | "tavily_feedback" | "tavily_keys_status" => "网络",
         // 目标单独成组：它是「会话的持久目标」，与询问/委托/外部服务都不是一类。
         //
         // 这里用字面量而不是 `goal::tool::*` 常量：`goal → state → tool_catalog`，

@@ -50,6 +50,13 @@ const COMPACTABLE_TOOLS: &[&str] = &[
     "run_command",
     "ahk_diagnostics",
     "locate_code",
+    // Tavily 网络检索：与 MCP 的 web 抓取同一类（大体积背景数据，可压缩）。
+    // usage / feedback / keys_status 输出小且是「读数」而不是背景数据，不入表。
+    "tavily_search",
+    "tavily_extract",
+    "tavily_crawl",
+    "tavily_map",
+    "tavily_research",
 ];
 
 /// 该规范化工具名是否可压缩（背景数据类）。
@@ -402,6 +409,15 @@ mod tests {
             "locate_code",
         ] {
             assert!(is_compactable(n), "{n} 应可压缩");
+        }
+        for n in [
+            "tavily_search",
+            "tavily_extract",
+            "tavily_crawl",
+            "tavily_map",
+            "tavily_research",
+        ] {
+            assert!(is_compactable(n), "{n} 是背景数据（同 MCP web 抓取）");
         }
         assert!(is_compactable("mcp__browser__navigate"), "MCP 工具可压缩");
         assert!(is_compactable("ex__plug__query"), "插件工具可压缩");

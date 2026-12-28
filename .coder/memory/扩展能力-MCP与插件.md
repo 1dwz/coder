@@ -100,7 +100,7 @@ MCP `mcp__<server>__<tool>`，插件 `ex__<plugin>__<tool>`，`TOOL_SEPARATOR = 
 
 ## 插件（HTTP 插件）
 
-- 协议：插件实现 `GET /describe`（工具清单）+ `POST /call`（执行）；影子（shadow）检测靠重复注册同一工具名。
+- 协议：插件实现 `GET /manifest`（工具清单）+ `POST /tools/<tool>/invoke`（执行）；影子（shadow）检测靠重复注册同一工具名。
 - 状态机与容错与 MCP 同构；`plugins.json` 有热重载（`spawn_plugin_watch`，5 秒，指纹 `fingerprint_of`）。
 - **插件只有全局层**（没有项目级）。
 - 取消：插件调用不接收 `ToolContext` 的带外取消通道，只能靠超时与 abort。
@@ -112,7 +112,8 @@ MCP `mcp__<server>__<tool>`，插件 `ex__<plugin>__<tool>`，`TOOL_SEPARATOR = 
 现从 pi 的用户级配置 `C:\Users\Administrator\.pi\agent\mcp.json` 复制而来。转换口径：pi 的 `timeout`
 是**秒** → coder 的 `requestTimeoutMs`（毫秒），`timeout: 60` 写成 `requestTimeoutMs: 60000`；
 `idleTimeout` coder 不认、已丢；`lifecycle` 是 coder 字段会生效（pi schema 里没有它，但 pi 保留未知字段）。
-pi 现行配置里**没有** `web` / `github`（本机另有未接入的本地 Tavily server `web-tool`）。
+pi 现行配置里**没有** `web` / `github`。Tavily 已于 2026-12 移植为 **coder 内置工具**（8 个，
+见 `Tavily内置工具.md`）——不是 MCP server；旧的 Python MCP 实现 `D:\MyFiles\workspace\mcp-server\web-tool` 仍未接入（不需再接）。
 
 - **`zword`**（eager，22 工具）：`--store C:\Users\Administrator\zword\store --import-root C:\Users\Administrator\zword\samples --tools compact`。
 - **`browser`**（lazy，111 工具，CloakBrowser）：与用户浏览器**共用 profile 会启动失败**（`exitCode=21`，

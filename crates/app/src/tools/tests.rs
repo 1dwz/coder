@@ -18,6 +18,15 @@ fn dispatch_covers_all_defs() {
         "background_output",
         "background_kill",
         "ask_user_question",
+        // Tavily 网络能力（接在 builtin_defs_for 的链条末尾）
+        "tavily_search",
+        "tavily_extract",
+        "tavily_crawl",
+        "tavily_map",
+        "tavily_research",
+        "tavily_usage",
+        "tavily_feedback",
+        "tavily_keys_status",
     ];
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, expected.to_vec());

@@ -89,7 +89,7 @@ crates/app/src/                后端：按子系统分目录；每个目录的 
                                title（会话标题）、polish（指令优化）
   config/                      配置：settings（含模型发现）、session_models、session_roles
   integrations/                外部能力：mcp（JSON-RPC）、plugins（REST 三端点）、hooks（生命周期脚本）
-  tools/                       内置工具与装配：fs / edit / search / exec / tasks / ahk_lsp / spill /
+  tools/                       内置工具与装配：fs / edit / search / exec / tasks / ahk_lsp / tavily / spill /
                                limit / presentation / registry / mcp_reconnect；catalog（schema 缓存）/
                                assembly（下发闸门）/ schema（DSL）/ pipeline（能力门禁）/ protocol
   workspace/                   工作区元数据：workspaces / folders / pins / git（只读）

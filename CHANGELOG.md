@@ -1,5 +1,16 @@
 # 变更记录
 
+- **新增：Tavily 网络能力 8 个内置工具（2026-12 从 pi 扩展整份移植）（2026-12-28）**。
+
+  `tavily_search` / `tavily_extract` / `tavily_crawl` / `tavily_map` / `tavily_research` /
+  `tavily_usage` / `tavily_feedback` / `tavily_keys_status` 直接编译进主程序（不是 MCP server、
+  不是 HTTP 插件，无外部进程，不需要 `mcp.json` / `plugins.json` 条目）。多 API 密钥池：轮询 +
+  可重试错误（401/429/432/433/434/5xx/网络/超时）换密钥 + 冷却（优先 `Retry-After`，否则指数退避）；
+  `400/403/404/422` 直接失败不换密钥。密钥来自 `TAVILY_API_KEYS` / `TAVILY_API_KEY` 或
+  `<数据目录>/tavily-keys/*.txt`（每行一个，文件名为标签）。输出有字符上限（search 原文 2 万 /
+  crawl 单页 6 千 / research 报告 20 万）。与 pi 的差异：没有 `/tavily-status`、`/tavily-usage`
+  两个斜杠命令（等价读数走 `tavily_keys_status` / `tavily_usage`）。文档见 `docs/CONFIGURATION.md` §6.5。
+
 - **变更：生命周期钩子只读本仓自己的两处配置——不再加载 claude / codex 的 hook 配置与 claude 插件里的 hook（2026-12-28）**。
 
   `GET /api/hooks` 的 `sources` 现在只可能是 `<数据目录>/hooks.json`（`user:coder`）与

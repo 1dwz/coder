@@ -87,6 +87,16 @@ const READ_ONLY_TOOLS: &[&str] = &[
     // 归到只读那一侧意味着「工作区目录不存在时仍然下发」——那时它会对着一个不存在的
     // 路径如实报「路径不存在」，不构成风险。
     "ahk_diagnostics",
+    // Tavily 网络能力：只读（只向 Tavily API 发查询，不碰本机文件）。
+    // 归到只读那一侧意味着「工作区目录不存在时仍然下发」——它们不依赖 cwd。
+    "tavily_search",
+    "tavily_extract",
+    "tavily_crawl",
+    "tavily_map",
+    "tavily_research",
+    "tavily_usage",
+    "tavily_feedback",
+    "tavily_keys_status",
 ];
 
 /// 反向护栏：每个内置工具必须被**显式**分到写类或只读类，一个都不能漏、也不能两边都在。

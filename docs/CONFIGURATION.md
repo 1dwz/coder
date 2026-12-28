@@ -14,7 +14,7 @@
 | 2 | 上下文压缩（§2.1–2.4，含手动压缩 §2.4）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、单系统提示词（§2.9）、会话与工作区命名（§2.11）、提示音与未读徽标（§2.12；2026-12 前端重写后已移除）、**运行中插入与排队（§2.13）**、**输入区图片 / `/` 补全 / 会话删除（§2.14）**、**持久目标 `/goal`（§2.15）**、**定时任务（§2.16）**、**本地认证 token 与虚拟标识（§2.17）** |
 | 3 | **生命周期钩子（Hooks）**：在固定时机跑自己的命令型 hook（`PreToolUse` 等五个事件、两处落点、`GET /api/hooks`） |
 | 5 | 规则系统（Rules，含注入强度与目录清单口径 §5.4）、命令（§5.5）、记忆库（§5.6） |
-| 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4） |
+| 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4、**Tavily 网络能力 §6.5**） |
 | 7 | MCP 与工具插件（外部工具） |
 | 8 | 环境变量与数据目录布局 |
 | 9 | 构建说明 |
@@ -2037,6 +2037,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `edit_file` | 定点编辑（增强编辑引擎）：按上下文替换/插入，失败时报出相似片段位置。**歧义一律拒改**：`old_string` 命中多处而未给 `replace_all` / `occurrence` 时返回失败并报出「出现 N 次」；`replace_all=true` 替换**全部**命中（不是只改第一处）；`occurrence` 从 1 起，**`0` 与负数报错**（不静默读成「要求唯一」）。**缺 `newText`/`new_string` 报错**（要删除请显式传空串）；`files[]` 同一路径写两次拒绝（含 `./` 变体）；UTF-16/32 文件按解码文本识别行尾并原样保留；写入符号链接时写最终目标不替换链接 |
 | `search_code` | 按内容搜索工作目录（**字面子串**，非正则）：`文件:行号: 内容`；`patterns` 可给多个子串取**或**（取代 `a|b` 正则写法；`case_sensitive=true` 时按原串去重，不合并 `Error`/`error`），`context` 可附带命中行前后各 N 行（0-20；**负数报错**，不静默当 0——那会把「要上下文」反转成「不要」）；自动跳过 .git / target / node_modules 等噪声目录与二进制文件；结果默认 100 条、最多扫描 4000 个文件 |
 | `ahk_diagnostics` | **AutoHotkey v2 静态诊断**（内置语言服务，不需要真的执行脚本）：返回 `行:列 严重级 消息`——语法错误、未赋值变量、参数个数不符、缺失的 `#Include`。`path` **必填**（`.ahk` / `.ah2` / `.ahk2` 文件或目录；目录扫两层、缺省诊断 20 个、最多 50 个）；`min_severity` 缺省 2（只报错误与警告，hint 默认隐藏并报出隐藏条数）。**写完 `.ahk` 之后宿主已经自动跑过一次**并把结果接在写入结果后面，故通常无需手动调用。需要 Node ≥ 18（`CODER_NODE` 见 §8）；「超时未判定」与「无诊断」是两种结论，不会混作一谈。设计取舍见 `DESIGN-ahk-lsp.md` |
+| `tavily_search` / `tavily_extract` / `tavily_crawl` / `tavily_map` / `tavily_research` / `tavily_usage` / `tavily_feedback` / `tavily_keys_status` | **Tavily 网络能力**（8 个内置工具，2026-12 从 pi 扩展整份移植；密钥与配置见 §6.5）：实时搜索 / 批量正文提取 / 整站爬取 / 站点地图 / 异步深度研究 / 用量额度 / 结果反馈 / 密钥池状态。多密钥轮询 + 可重试错误换密钥 + 冷却；输出有字符上限（search 原文 2 万、crawl 单页 6 千、research 报告 20 万） |
 | `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止（Windows Job Object / Unix 进程组；取消/超时/drop 都回收整棵树，超时清理失败会在回执里注明）、stdin 支持、输出头尾截断 + 全量落盘、**剥除 ANSI 颜色转义**（命令输出里的控制序列不会进结果、不会落库）、可选 **`description`**（一句话说明，显示在命令卡折叠态替代命令原文；完整命令点开仍逐字可见）。`background_run` 同样支持 `description` |
 | `background_run` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id。**启动后不要求模型空等**：没人在等时任务进入终态会自动把结果回注所属会话（`kind='background_task'`，会话空闲自动开新轮）；只有后续步骤确实依赖它的输出时才 `background_wait`。**长任务（构建/测试/下载）一次等到终态**：`background_wait` 传 `timeout_secs=0`（等到任务结束，上限为任务剩余执行时限）或显式预计秒数 600–900，不要用默认 120s 对同一 `task_id` 反复轮询（每轮重等 = 一轮完整 LLM 请求）；等待超时返回的是进展读数而不是失败 |
 | `background_wait` / `background_output` / `background_kill` | 后台任务等待 / 读输出 / 终止。`background_wait` 默认等 120s、上限 86400s，**`timeout_secs=0` = 等到任务终态**（上限为任务剩余执行时限）；自己处理取消并先注销 waiter 再 settle（终态交付不因竞态丢失）；`background_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
@@ -2269,6 +2270,39 @@ HTML 结论卡渲染器（旧树，已删除——现行结论卡是结构化 JS
 那个渲染器永远用不上。模型只读 description（`report_contract()` 一份文本，
 无独立门禁），漏一种就永远收不到那一种。
 
+### 6.5 Tavily 网络能力（内置工具，8 个）
+
+2026-12 把 pi 扩展 `~/.pi/agent/extensions/tavily` 整份移植为 coder 的**内置工具**（不是 MCP server，
+也不是 HTTP 插件：不需要 `mcp.json` / `plugins.json` 条目，也没有外部进程）。实现：
+`crates/app/src/tools/tavily/`（`api.rs` REST 客户端 / `pool.rs` 多密钥池 / `format.rs` 输出格式化，
+工具定义与分发在 `mod.rs`；`docs/DESIGN-architecture.md` 的内置工具落在它上）。
+
+| 工具 | 说明 |
+| --- | --- |
+| `tavily_search` | 实时网络搜索：深度 / 话题（general/news/finance）/ 时间 / 域名黑白名单 / 语言 / 精确匹配 / 自动参数，可带 AI 答案（`include_answer`）、原文（`include_raw_content`）与图片。`query` **必填**；默认 `max_results=5`、`include_answer=true`、`include_raw_content=false` |
+| `tavily_extract` | 从最多 20 个 URL 批量提取干净正文（`urls` **必填**）；`query` + `chunks_per_source` 做相关性重排 |
+| `tavily_crawl` | 从入口 URL 爬取多页并提取正文（`url` **必填**；instructions、路径/域名正则、深度/广度/页数上限） |
+| `tavily_map` | 发现站点的 URL 结构（`url` **必填**；只返回 URL，不含正文） |
+| `tavily_research` | 深度多源研究报告（异步：创建 → `request_id` → 轮询；`max_wait_seconds` 0-300，默认 120）；**至少给一个**：创建给 `input`，轮询给 `request_id`；费用最高（mini 4-110 / pro 15-250 credits） |
+| `tavily_usage` | 每个密钥的用量 / 额度 / 分项消耗 / 账号计划与 PayGo |
+| `tavily_feedback` | 结果相关性反馈（beta，免费） |
+| `tavily_keys_status` | 多密钥池状态（本地只读，不发请求） |
+
+**密钥来源（按优先级，取第一个命中的来源）**：
+
+1. 环境变量 `TAVILY_API_KEYS`（逗号 / 分号 / 换行分隔），或 `TAVILY_API_KEY`
+2. 密钥目录里的 `*.txt`（每行一个密钥，文件名为标签）：环境变量 `TAVILY_KEYS_DIR` 指定的目录，
+   缺省 `<数据目录>/tavily-keys/`（`%APPDATA%\coder\tavily-keys`）
+
+密钥池在**首次调用 tavily 工具时**加载一次（进程级；换密钥文件需重启），同时起一个一次性后台
+健康检查（逐个 `GET /usage`）。轮询调度；`401/429/432/433/434/5xx/网络/超时` 换下一个密钥重试并
+让失败密钥进冷却（优先按 `Retry-After`，否则按指数退避）；`400/403/404/422` 直接失败不换密钥。
+密钥原文**不进日志、不进工具输出**，状态文本只显示标签。
+
+与上游的两处差异：**没有** `/tavily-status`、`/tavily-usage` 两个斜杠命令（coder 的命令是提示词载体，
+不是可执行 handler），等价读数由 `tavily_keys_status` / `tavily_usage` 给出；上游的
+`promptSnippet` / `promptGuidelines` 已并入各工具的 `description`。
+
 ## 7. MCP 与工具插件（外部工具）
 
 coder 支持两类外部工具来源，**互相独立**：
@@ -2410,6 +2444,8 @@ MCP 请求按当前会话 `cwd` 解析项目级配置，支持「重新加载全
 | `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/` 均在此） |
 | `CODER_NODE` | `node`（按 `PATH` 解析） | `ahk_diagnostics` 与「写完 `.ahk` 自动诊断」用的 Node 可执行文件。**只在 Node 不在 `PATH` 上时才需要设置**（nvm / 非标准安装路径）；只写可执行文件路径，不带参数 |
 | `CODER_DISABLE_HOOKS` | 未设置 | 置 `1` 时**整层关闭生命周期钩子**（等价于所有配置文件写 `disableAllHooks: true`）。用于「怀疑是某个 hook 脚本在捣乱」时二分——排查期间不必删用户自己的配置 |
+| `TAVILY_API_KEYS` / `TAVILY_API_KEY` | 未设置 | Tavily 多 API 密钥的显式列表（逗号 / 分号 / 换行分隔；`TAVILY_API_KEYS` 优先）。优先级高于密钥目录（见 §6.5） |
+| `TAVILY_KEYS_DIR` | `<数据目录>/tavily-keys` | Tavily 密钥目录（`*.txt`，每行一个密钥，文件名为标签） |
 
 代码里读的其余环境变量是**平台约定**而非本仓配置（`APPDATA` / `USERPROFILE` / `HOME` / `XDG_DATA_HOME`）
 与进程继承的 `PATH` / `COMSPEC`，不属于本节。
@@ -2426,6 +2462,7 @@ MCP 请求按当前会话 `cwd` 解析项目级配置，支持「重新加载全
 <数据目录>/mcp.json     MCP server 全局配置
 <数据目录>/plugins.json HTTP 工具插件配置
 <数据目录>/skills/      全局技能目录（每个技能一个子目录，含 SKILL.md）
+<数据目录>/tavily-keys/ Tavily 多 API 密钥（*.txt，每行一个，文件名为标签；见 §6.5）
 <数据目录>/tokens.txt   本地认证 token（三段一行；真实值只住这里，见 §2.17）
 ```
 

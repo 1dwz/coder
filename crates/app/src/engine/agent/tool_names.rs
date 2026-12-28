@@ -189,6 +189,15 @@ pub(crate) fn normalize_fs_tool_name(name: &str) -> String {
         "background_output",
         "background_kill",
         "ask_user_question",
+        // Tavily 网络能力（8 个，与 `tools::tavily::TOOL_NAMES` 同集）
+        "tavily_search",
+        "tavily_extract",
+        "tavily_crawl",
+        "tavily_map",
+        "tavily_research",
+        "tavily_usage",
+        "tavily_feedback",
+        "tavily_keys_status",
     ];
     let raw = name.trim();
     let n = raw.to_lowercase();
