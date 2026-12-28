@@ -57,6 +57,21 @@ function Info($msg) { Write-Host $msg -ForegroundColor Cyan }
 function Note($msg) { Write-Host "    $msg" -ForegroundColor DarkGray }
 function Warn($msg) { Write-Host "    $msg" -ForegroundColor Yellow }
 
+# ---------- 0.5 部署前置：看门狗必须在运行（2026-12-28 运行事故后加的先后顺序） ----------
+# 操作者定的顺序：**先保证 hotkey.ahk 在运行，再执行 build.ps1**。替换与重启全靠它；
+# 它不在位时 .new 永远没人消费，部署静默不生效，只能人工恢复。所以把这条顺序变成
+# 开工硬检查：不在位就立刻中止（不浪费几分钟云端编译），并给恢复命令。
+if ($Deploy -and -not $DryRun) {
+    $ahk = @(Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'hotkey\.ahk' })
+    if ($ahk.Count -eq 0) {
+        $runCmd = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).hotkey
+        throw ("看门狗（hotkey.ahk）没在运行——必须先保证它在运行再部署，否则 .new 没人消费、拉不起来。" +
+            "恢复：按注册表 Run 键命令拉起一个实例：$runCmd；等 watchdog.log 出现「看门狗启动」后再跑本脚本。")
+    }
+    Note ("看门狗在位（AutoHotkey64 PID {0}），部署后由它替换并重启" -f (($ahk | ForEach-Object ProcessId) -join ','))
+}
+
 # ---------- 0. 环境 ----------
 # gh 走 Go 的 TLS，不需要代理；**git 走 schannel，本机直连必炸**
 #（`schannel: failed to receive handshake`），所以 git 操作前必须设代理。

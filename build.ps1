@@ -94,6 +94,17 @@ $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
 $Dist = Join-Path $Root 'dist\coder'
 
+# ---------- 部署前置：看门狗必须在运行（2026-12-28 运行事故后加的先后顺序） ----------
+# 操作者定的顺序：**先保证 hotkey.ahk 在运行，再执行 build.ps1**（云端路径在
+# tools/cloud-build.ps1 里有同口径检查）。替换与重启全靠它；不在位时 .new 没人消费。
+$ahk = @(Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'hotkey\.ahk' })
+if ($ahk.Count -eq 0) {
+    $runCmd = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).hotkey
+    throw ("看门狗（hotkey.ahk）没在运行——必须先保证它在运行再执行 build.ps1，否则 .new 没人消费、拉不起来。" +
+        "恢复：按注册表 Run 键命令拉起一个实例：$runCmd；等 watchdog.log 出现「看门狗启动」后再跑。")
+}
+
 # ---------- 默认路径：云端编译（本机不跑 cargo） ----------
 # 这里只做三件事：参数互斥校验 → 转调 tools/cloud-build.ps1 → 把它的退出码原样传出去。
 # 重活全在 workflow 里（.github/workflows/build-windows.yml 与 gates.yml）。
