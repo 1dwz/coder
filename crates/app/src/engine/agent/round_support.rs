@@ -172,6 +172,7 @@ pub(crate) fn last_finish_result(messages: &[ChatMessage]) -> Option<serde_json:
 pub(crate) fn persist_carry(
     state: &SharedState,
     session_id: &str,
+    run_id: &str,
     carry: &str,
     before: Option<i64>,
 ) -> Option<i64> {
@@ -179,10 +180,13 @@ pub(crate) fn persist_carry(
     if trimmed.is_empty() {
         return None;
     }
-    let m = match state
-        .db
-        .insert_message(session_id, NewMessage::assistant(trimmed))
-    {
+    // 半截正文补写的行也属于产生它的那一轮（目标轮带 Goal 三列）。
+    let goal_ctx = crate::engine::goal::run_goal_context(state, session_id, run_id);
+    let m = match state.db.insert_message(
+        session_id,
+        NewMessage::assistant(trimmed)
+            .with_goal(goal_ctx.as_ref().map(|ctx| ctx.as_goal_context())),
+    ) {
         Ok(m) => m,
         Err(e) => {
             // 不阻断收尾：Done 事件已带正文，本轮视图正常，只是刷新后那段正文会丢。
@@ -277,9 +281,8 @@ pub(crate) async fn run_mcp_reconnect(
 /// `/命令名` 的人入口：技能之外还解析命令（见 `augment`）。
 /// `pub(crate)`：测试要从其他模块验「人机双入口读出同一份正文」。
 ///
-/// 读取某会话的模型配置本体（会话级模型优先，否则默认模型）。turn budget 要读
-/// `ModelCfg.turn_budget_limits`，与 [`load_llm_config`] 走**同一个**解析入口——
-/// 否则会出现「请求打给 A 模型、预算按 B 模型算」。
+/// 读取某会话的模型配置本体（会话级模型优先，否则默认模型）。
+/// 与 [`load_llm_config`] 走**同一个**解析入口（否则会出现「请求打给 A 模型、设置按 B 模型算」）。
 pub(crate) fn load_model_cfg(
     state: &AppState,
     session_id: &str,

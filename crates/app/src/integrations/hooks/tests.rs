@@ -553,3 +553,202 @@ fn stdout读失败按拒绝处理() {
         o.reason
     );
 }
+
+// ───────────────────────── TodoCreated / TodoCompleted ─────────────────────────
+
+/// 让 hook 把 stdin 原样落盘（可选 `exit 2` 阻断）；两种 shell 各写一份。
+fn dump_stdin_command(
+    sh: &crate::tools::shell::ShellInfo,
+    dump: &std::path::Path,
+    block: bool,
+) -> String {
+    let code = if block { 2 } else { 0 };
+    if sh.is_powershell {
+        format!(
+            "[Console]::In.ReadToEnd() | Set-Content -NoNewline '{}'; exit {code}",
+            dump.display()
+        )
+    } else {
+        format!(
+            "cat > '{}'; exit {code}",
+            dump.to_string_lossy().replace('\\', "/")
+        )
+    }
+}
+
+/// `TodoCreated` / `TodoCompleted` 必须真的装配进事件表（不能落进 `unsupported`）。
+///
+/// 反向对照：从 `SUPPORTED_EVENTS` 删掉 `TodoCreated` → 该事件进 `unsupported`、
+/// `events` 里对应行 handlers 为空，本用例红。
+#[test]
+fn 待办事件被装配且不记unsupported() {
+    let dir = temp_dir("todo-events");
+    let cfg = dir.join("hooks.json");
+    std::fs::write(
+        &cfg,
+        r#"{"hooks":{
+            "TodoCreated":[{"hooks":[{"type":"command","command":"echo created"}]}],
+            "TodoCompleted":[{"hooks":[{"type":"command","command":"echo completed"}]}]
+        }}"#,
+    )
+    .unwrap();
+    let s = HookSet::load_from(dir.to_str().unwrap(), vec![(cfg, "project:coder")]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!s.is_empty(), "配了待办事件不能被当成空 hook 层");
+    let v = s.describe();
+    let evs: Vec<&str> = v["supported_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(
+        evs.contains(&"TodoCreated") && evs.contains(&"TodoCompleted"),
+        "supported_events 缺待办事件: {evs:?}"
+    );
+    for ev in ["TodoCreated", "TodoCompleted"] {
+        let row = v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["event"] == ev)
+            .unwrap_or_else(|| panic!("events 缺少 {ev}: {v}"));
+        let groups = row["handlers"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{ev} 必须装配 1 组: {v}");
+        assert_eq!(
+            groups[0]["items"].as_array().unwrap().len(),
+            1,
+            "{ev} 组里 1 条 handler: {v}"
+        );
+    }
+    let sources = v["sources"].as_array().unwrap();
+    for src in sources {
+        let unsupported = src["unsupported"].as_array().cloned().unwrap_or_default();
+        assert!(
+            unsupported
+                .iter()
+                .all(|u| !u.as_str().unwrap_or("").contains("Todo")),
+            "待办事件不得被记进 unsupported: {unsupported:?}"
+        );
+    }
+}
+
+/// `TodoCreated` 的 stdin payload 必须逐字段符合 qwen `TodoCreatedInput`，且退出码 2
+/// 能真的阻断；matcher 对 Todo 事件无效（qwen `supportsMatchers(TodoCreated) === false`）。
+#[tokio::test]
+async fn todo_created事件带完整payload且exit2阻断() {
+    let dir = temp_dir("todo-created-e2e");
+    let sh = hook_shell();
+    let dump = dir.join("dump.json");
+    let command = dump_stdin_command(&sh, &dump, true);
+    let cfg = dir.join("hooks.json");
+    std::fs::write(
+        &cfg,
+        serde_json::json!({"hooks":{"TodoCreated":[{"matcher":"never-matches","hooks":[
+            {"type":"command","command":command,"timeout":30}]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let s = HookSet::load_from(dir.to_str().unwrap(), vec![(cfg, "project:coder")]);
+    let all = serde_json::json!([{"id":"a","content":"写代码","status":"pending"}]);
+    let o = s
+        .todo_created(
+            "s1",
+            "r1",
+            TodoHook {
+                todo_id: "a",
+                todo_content: "写代码",
+                todo_status: "pending",
+                previous_status: None,
+                all_todos: &all,
+                phase: "Validation",
+            },
+        )
+        .await;
+    let dumped = std::fs::read_to_string(&dump).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(o.blocked, "退出码 2 必须阻断 TodoCreated: {o:?}");
+    assert_eq!(
+        o.ran, 1,
+        "Todo 事件无 matcher 语义，matcher 写什么都不该屏蔽"
+    );
+    let v: serde_json::Value = serde_json::from_str(&dumped)
+        .unwrap_or_else(|e| panic!("hook stdin 不是 JSON（{e}）：{dumped}"));
+    assert_eq!(v["hook_event_name"], "TodoCreated");
+    assert_eq!(v["todo_id"], "a");
+    assert_eq!(v["todo_content"], "写代码");
+    assert_eq!(v["todo_status"], "pending");
+    assert_eq!(v["phase"], "Validation");
+    assert_eq!(v["all_todos"], all);
+    assert!(
+        v.get("previous_status").is_none(),
+        "TodoCreated 不带 previous_status: {dumped}"
+    );
+    assert_eq!(v["session_id"], "s1");
+    assert_eq!(v["coder"]["run_id"], "r1");
+}
+
+/// `TodoCompleted` 的 payload 照 qwen `TodoCompletedInput`（带 `previous_status`、
+/// **不带 `todo_status`**），且 `decision:"block"` + `reason` 必须被解析为阻断。
+#[tokio::test]
+async fn todo_completed事件带previous_status且decision_block被解析() {
+    let dir = temp_dir("todo-completed-e2e");
+    let sh = hook_shell();
+    let dump = dir.join("dump.json");
+    let command = if sh.is_powershell {
+        format!(
+            "[Console]::In.ReadToEnd() | Set-Content -NoNewline '{}'; Write-Output '{}'",
+            dump.display(),
+            r#"{"decision":"block","reason":"不许完成"}"#
+        )
+    } else {
+        format!(
+            "cat > '{}'; printf '%s' '{}'",
+            dump.to_string_lossy().replace('\\', "/"),
+            r#"{"decision":"block","reason":"不许完成"}"#
+        )
+    };
+    let cfg = dir.join("hooks.json");
+    std::fs::write(
+        &cfg,
+        serde_json::json!({"hooks":{"TodoCompleted":[{"hooks":[
+            {"type":"command","command":command,"timeout":30}]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let s = HookSet::load_from(dir.to_str().unwrap(), vec![(cfg, "project:coder")]);
+    let all = serde_json::json!([{"id":"a","content":"写代码","status":"completed"}]);
+    let o = s
+        .todo_completed(
+            "s1",
+            "r2",
+            TodoHook {
+                todo_id: "a",
+                todo_content: "写代码",
+                todo_status: "completed",
+                previous_status: Some("in_progress"),
+                all_todos: &all,
+                phase: "PostWrite",
+            },
+        )
+        .await;
+    let dumped = std::fs::read_to_string(&dump).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(o.blocked, "decision:block 必须被解析成阻断: {o:?}");
+    assert_eq!(o.reason, "不许完成");
+    assert_eq!(o.ran, 1);
+    let v: serde_json::Value = serde_json::from_str(&dumped)
+        .unwrap_or_else(|e| panic!("hook stdin 不是 JSON（{e}）：{dumped}"));
+    assert_eq!(v["hook_event_name"], "TodoCompleted");
+    assert_eq!(v["todo_id"], "a");
+    assert_eq!(v["todo_content"], "写代码");
+    assert_eq!(v["previous_status"], "in_progress");
+    assert_eq!(v["phase"], "PostWrite");
+    assert_eq!(v["all_todos"], all);
+    assert!(
+        v.get("todo_status").is_none(),
+        "TodoCompleted 照 qwen 的输入类型不塞 todo_status: {dumped}"
+    );
+}

@@ -7,9 +7,14 @@
 //! [`crate::integrations::hooks::matcher`]，子进程执行见 [`crate::integrations::hooks::exec`]。
 //!
 //! 本文件只做三件事：**装配**（[`HookSet::load`]）、**判据汇总**（把多条 handler 的回答
-//! 折成一个结论）、**五个事件的入口**（[`HookSet::user_prompt_submit`] /
+//! 折成一个结论）、**七个事件的入口**（[`HookSet::user_prompt_submit`] /
 //! [`HookSet::pre_tool_use`] / [`HookSet::post_tool_use`]（`PostToolUse` 与
-//! `PostToolUseFailure` 共用）/ [`HookSet::stop`]）。
+//! `PostToolUseFailure` 共用）/ [`HookSet::stop`] / [`HookSet::todo_created`] /
+//! [`HookSet::todo_completed`]）。
+//!
+//! `TodoCreated` / `TodoCompleted` 是 qwen-code 特有的待办生命周期事件：两者都分
+//! Validation（可 `decision: "block"` 阻断落库）与 PostWrite（落库后只做副作用）两阶段，
+//! payload 字段见 [`TodoHook`]。
 //!
 //! # 兼容性口径（这是本子系统的全部价值所在）
 //!
@@ -169,6 +174,26 @@ pub struct ToolCall<'a> {
     pub call_id: &'a str,
     /// 已经过门禁、可能被 `updatedInput` 改写过的参数
     pub args: &'a serde_json::Value,
+}
+
+/// 一次待办事件的身份与内容（`TodoCreated` / `TodoCompleted` 两阶段共用）。
+///
+/// 为什么打包成结构：两个入口各带 7 个字段，逐项传参会越过 clippy 的 7 参上限，
+/// 而那个上限提醒的正是「这串参数该有个名字」。`all_todos` 用已序列化的 JSON 值
+/// 而不是 `engine::todo::TodoItem`：`integrations::hooks` 不得反向依赖 `engine`
+/// （`engine → integrations` 已是既有方向，反向会成环）。
+pub struct TodoHook<'a> {
+    pub todo_id: &'a str,
+    pub todo_content: &'a str,
+    /// 待办的新状态（仅 `TodoCreated` 的 payload 字段；`TodoCompleted` 照 qwen 的
+    /// `TodoCompletedInput` 不含 `todo_status`，只带 `previous_status`）。
+    pub todo_status: &'a str,
+    /// 仅 `TodoCompleted`：变更前的状态（`pending` / `in_progress`）。
+    pub previous_status: Option<&'a str>,
+    /// 变更后的整份清单（`Vec<TodoItem>` 序列化值）。
+    pub all_todos: &'a serde_json::Value,
+    /// `"Validation"` 或 `"PostWrite"`（qwen `HookPhase` 的两阶段语义）。
+    pub phase: &'a str,
 }
 
 /// hook 层的装配结果：一次 run 读一次盘，之后只读。
@@ -485,6 +510,73 @@ impl HookSet {
             serde_json::Value::Bool(stop_hook_active),
         );
         self.dispatch("Stop", &[], p).await
+    }
+
+    /// `TodoCreated`：待办清单中**新建**了一项时触发（qwen `fireTodoCreatedEvent`）。
+    ///
+    /// `phase` 由调用方给出（`Validation` / `PostWrite`），payload 照 qwen 的
+    /// `TodoCreatedInput`：`{hook_event_name:"TodoCreated", todo_id, todo_content,
+    /// todo_status, all_todos, phase}`（外加公共字段）。
+    ///
+    /// qwen 的 `TodoCreated` / `TodoCompleted` **不支持 matcher**
+    /// （`supportsMatchers(TodoCreated) === false`）：配了 matcher 也忽略。
+    pub async fn todo_created(&self, session_id: &str, run_id: &str, ev: TodoHook<'_>) -> Outcome {
+        self.todo_event("TodoCreated", session_id, run_id, ev).await
+    }
+
+    /// `TodoCompleted`：待办项从非 `completed` 变为 `completed` 时触发
+    /// （qwen `fireTodoCompletedEvent`）；payload 照 `TodoCompletedInput`：
+    /// `{hook_event_name:"TodoCompleted", todo_id, todo_content, previous_status,
+    /// all_todos, phase}`（**不含 `todo_status`**，与 qwen 的输入类型一致）。
+    pub async fn todo_completed(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        ev: TodoHook<'_>,
+    ) -> Outcome {
+        self.todo_event("TodoCompleted", session_id, run_id, ev)
+            .await
+    }
+
+    async fn todo_event(
+        &self,
+        event: &str,
+        session_id: &str,
+        run_id: &str,
+        ev: TodoHook<'_>,
+    ) -> Outcome {
+        if self.is_empty() {
+            return Outcome::default();
+        }
+        let mut p = self.base_payload(event, session_id, run_id);
+        p.insert(
+            "todo_id".into(),
+            serde_json::Value::String(ev.todo_id.to_string()),
+        );
+        p.insert(
+            "todo_content".into(),
+            serde_json::Value::String(ev.todo_content.to_string()),
+        );
+        // qwen 的 `TodoCreatedInput` 带 `todo_status`；`todo_completed` 入口照
+        // `TodoCompletedInput` 只给 `previous_status`（不塞 qwen 没有的字段）。
+        if event == "TodoCreated" {
+            p.insert(
+                "todo_status".into(),
+                serde_json::Value::String(ev.todo_status.to_string()),
+            );
+        }
+        if let Some(prev) = ev.previous_status {
+            p.insert(
+                "previous_status".into(),
+                serde_json::Value::String(prev.to_string()),
+            );
+        }
+        p.insert("all_todos".into(), ev.all_todos.clone());
+        p.insert(
+            "phase".into(),
+            serde_json::Value::String(ev.phase.to_string()),
+        );
+        self.dispatch(event, &[], p).await
     }
 
     /// claude 的公共字段（事件专属字段由各入口补）。

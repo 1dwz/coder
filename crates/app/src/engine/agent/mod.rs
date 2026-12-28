@@ -74,9 +74,8 @@ pub fn spawn_run(state: SharedState, run_id: String) -> tokio::task::JoinHandle<
             // 尽力而为的收尾：recover 路径要求 entry 已注册才拿得到 sink；
             // 若 panic 发生在 `ensure_active` 之前，则没有 sink 可发事件，直接落库。
             //
-            // sink **先取一次留住**：`finalize_panicked_run` 也需要它（目标结算要往本 run
-            // 的事件流里写 `GoalUpdated`，且需要 `last_retry_kind` / `elapsed_secs`），
-            // 而它自己会先 `runs.finish` 释放 entry——那时再取就是 None。
+            // sink **先取一次留住**：`finalize_panicked_run` 也需要它（`finalize_panicked_run` 的
+            // 文档说明它何时用得上），而它自己会先 `runs.finish` 释放 entry——那时再取就是 None。
             let sink = state.runs.sink_for_run(&run_id);
             if let Some(sink) = &sink {
                 let _ = sink.emit(&ChatEvent::error(format!(
@@ -88,36 +87,28 @@ pub fn spawn_run(state: SharedState, run_id: String) -> tokio::task::JoinHandle<
     })
 }
 
-/// `spawn_run` 捕获到 panic 后的**收尾唯一入口**：落终态、结算目标、清理轮次计数、
-/// 推进会话队列、释放活跃 entry。
+/// `spawn_run` 捕获到 panic 后的**收尾唯一入口**：落终态、结算目标、推进会话队列、释放活跃 entry。
 ///
-/// 为什么不能只做「落终态 + 释放 entry」：`finalize_run` 还做另外三件事，而它们都不是
+/// 为什么不能只做「落终态 + 释放 entry」：`finalize_run` 还做另外两件事，而它们都不是
 /// 可选的收尾装饰——
-/// - `goal::engine::after_run`：目标记账与状态迁移（`error` → `usage_limited` / `blocked`）。
-///   漏了它，目标会**永久停在 active 且轮次/耗时永不结算**。注意**没有任何自愈**：
-///   `goal::stop::resume_active_goals` 是空实现（重启后不续跑，见它的注释），没人会把它
-///   拉回来，只能由用户 `/goal resume`；
-/// - `turn_budget::finish`：`AppState.turn_counts` 的键含 `run_id`（永不复用），
-///   漏了就随 panic 次数**单调泄漏**，违反 7x24 的「长期存活的 HashMap 必须有清理」；
+/// - 目标结算（[`goal_host::settle_goal_turn`]）：`error` 且目标 active → 暂停目标。
+///   漏了它，目标会**停在 active 却无人续跑**（运行时还挂着一张 permit，续跑闸门被它挡住）；
 /// - `settle_after_run`：`promote_queued_run` 的调用点之一（其余是 `queue_run` 端点、
 ///   `finalize_run`、两条 `run_dispatch` 早退路径，以及维护轮的兜底扫描）。漏了它，
 ///   一次 panic 就让该会话的任务队列**永远不再推进**，用户看到的是「任务报错结束，
 ///   排队中的下一条永远排队中」。
 ///   **新增终态路径时也必须补一次**；就算漏了，维护轮也会把它捞回来（最多晚一分钟）。
 ///
-/// 与 `finalize_run` 的两处刻意差异：
-/// 1. **不发 `Done` / `Cancelled`**——错误已经由 `spawn_run` 发的 `Error` 事件说明，
-///    多一条 `Done` 会让前端把一次失败的 run 渲染成正常收尾；
-/// 2. `settle_after_run` 的第二参恒为 `false`：panic 不是目标的正常结束，不该据此
-///    kickoff 下一轮（队列推进仍会发生，那是第一件优先事项）。
+/// 与 `finalize_run` 的刻意差异：**不发 `Done` / `Cancelled`**——错误已经由 `spawn_run`
+/// 发的 `Error` 事件说明，多一条 `Done` 会让前端把一次失败的 run 渲染成正常收尾。
 ///
 /// `sink` 为 `None` 表示 panic 发生在 `ensure_active` 之前（entry 未注册）：此时既没有
-/// 事件流可写，也没有 `goal_at_start` 记账可结算，跳过目标结算并告警。
+/// 事件流可写，也没有 permit 可结算，跳过目标结算并告警。
 async fn finalize_panicked_run(
     state: &SharedState,
     run_id: &str,
     detail: &str,
-    sink: Option<&RunSink>,
+    _sink: Option<&RunSink>,
 ) {
     let session_id = match state.db.get_run(run_id) {
         Ok(Some(run)) => Some(run.session_id),
@@ -132,53 +123,24 @@ async fn finalize_panicked_run(
             None
         }
     };
-    // 目标记账与状态迁移要先于终态落库：它也往本 run 的事件流里写 `GoalUpdated`，
-    // 而 `finish_run` 会把重型事件裁掉（与 `finalize_run` 的同名注释同一个理由）。
-    if let (Some(session_id), Some(sink)) = (session_id.as_deref(), sink) {
-        // **panic 路径要自己补记最后一段**：`run_exec` 的包装层把收尾记账放在
-        // `run_exec_inner(...).await` 之后，而 panic 会把那一行整个跳掉。
-        // 判据仍是记账点而不是 `sink.elapsed_secs()`（后者是整段 run，会把已逐轮
-        // 累加过的部分再算一遍——见 `run_exec` 的注释）。
-        if let Err(e) = crate::engine::goal::manager::account_wall_clock(
-            &state.db,
-            session_id,
-            sink.wall_clock_mark(),
-        ) {
-            tracing::warn!(session = %session_id, "panic 收尾：目标墙钟补记失败: {e:#}");
-        }
-        let error_kind = sink.last_retry_kind();
-        let _ = crate::engine::goal::engine::after_run(
-            state,
-            session_id,
-            "error",
-            error_kind.as_deref(),
-            sink,
-        )
-        .await;
+    // 目标结算要先于终态落库：它往本 run 的事件流里写 `ChatEvent::GoalState`，而
+    // `finish_run` 会把重型事件裁掉（与 `finalize_run` 同一个理由）。panic 兜底同样
+    // 尽力结算（`error` → 目标暂停），不能让目标停在 active 却没人续跑。
+    if let Some(session_id) = session_id.as_deref() {
+        goal_host::settle_goal_turn(state, session_id, run_id, "error", Some(detail)).await;
     }
     state.db.finish_run_or_log(run_id, "error", Some(detail));
     tracing::info!(run = %run_id, status = "error", "任务结束（panic 兜底）");
-    if let Some(session_id) = session_id.as_deref() {
-        turn_budget::finish(state, session_id, run_id);
-    }
     // 释放活跃 entry，保证 idx_runs_one_active 放行、active_count 回落；
     // 必须在 `settle_after_run` 之前——`promote_queued_run` 依赖本会话已无活跃任务。
     state.runs.finish(run_id);
     if let Some(session_id) = session_id.as_deref() {
-        // **目标槽的 active_turn 必须在这里关掉**：`run_exec` 的包装层把
-        // `goal.end_turn(session_id)` 放在 `run_exec_inner(...).await` **之后**，
-        // 而 `run_exec_inner` 一 panic 控制流就直接展开到这里，那一行永远不会执行。
-        // 后果是 `is_turn_running(session)` 恒真 —— `/goal resume` 在
-        // `continue_if_idle_with` 的 `running == true` 处直接返回，既不建 run 也不登记
-        // `pending_kickoff`：用户看到「Goal resumed」，随后一行都不跑，反复 resume 都
-        // 一样，只能在该会话里手发一条消息才恢复（2026-12 审查 P2）。
-        // `end_turn` 只是 `remove`，重入安全，与正常路径调两次也无害。
-        state.goal.end_turn(session_id);
-        // 留痕而不是丢弃：`settle_after_run` 是「这一轮结束后推队列 / 放行目标续跑」的
-        // 唯一入口，它内部与失败不返回 `Err`（`promote_queued_run` 自己吞掉并把错误
-        // 变成「没推到」），所以这里的 `let _` 实际上**不会丢弃任何错误**——保留它比
-        // 伪造一个永远不成立的分支更好。真正会失败的库读写住在它内部，那些点各自有 warn。
-        let _ = settle_after_run(state, session_id, false);
+        // 留痕而不是丢弃：`settle_after_run` 是「这一轮结束后推队列」的唯一入口，
+        // 它内部与失败不返回 `Err`（`promote_queued_run` 自己吞掉并把错误变成「没推到」），
+        // 所以这里的 `let _` 实际上**不会丢弃任何错误**。
+        let _ = settle_after_run(state, session_id);
+        // panic 后目标若仍 active（暂停失败 / 已被改走）→ 重排续跑；已暂停时它什么都不做。
+        goal_host::resume_after_run(state, session_id);
     }
 }
 
@@ -286,9 +248,9 @@ async fn finalize_run(
     text: Option<String>,
     session_id: &str,
 ) -> Option<String> {
-    // 取消状态**只读一次并冻结**：`after_run` 是 await 点，期间用户仍可能点停止。
-    // 旧实现在算 status 时读一次、发终态事件时再读一次，于是「after_run 期间取消」
-    // 会出现事件是 Cancelled、库里却写 error（或反过来）的分叉。
+    // 取消状态**只读一次并冻结**：`finish_turn` 是 await 点（验证最长等 120s），期间
+    // 用户仍可能点停止。旧实现在算 status 时读一次、发终态事件时再读一次，于是
+    // 「结算期间取消」会出现事件是 Cancelled、库里却写 error（或反过来）的分叉。
     let cancelled = sink.cancelled();
     let (status, error): (&str, Option<String>) = match &text {
         Some(_) => ("done", None),
@@ -299,20 +261,22 @@ async fn finalize_run(
             ("error", sink.last_error())
         }
     };
-    // **目标记账与状态迁移要先于终态事件**：它们也往本 run 的事件流里写 `GoalUpdated`，
-    // 而 `finish_run` 会把重型事件裁掉、只留 outcome 摘要——终态之后写的目标事件会落在
-    // 「终态已宣告、事件还在继续」的非法时序上（重放时终态之后的帧会被前端忽略）。
-    //
-    // 返回值只回答「目标还 active 吗」；真正续跑必须等活跃 entry 释放之后。
-    let error_kind = sink.last_retry_kind();
-    let goal_may_continue = crate::engine::goal::engine::after_run(
-        state,
-        session_id,
-        status,
-        error_kind.as_deref(),
-        sink,
-    )
-    .await;
+    // **目标结算要先于终态事件**：`finish_turn` 会写 goal_state 记录并广播
+    // `ChatEvent::GoalState`（落进本 run 的事件流），而 `finish_run` 会把重型事件裁掉、
+    // 只留 outcome 摘要——终态之后写的事件会落在「终态已宣告、事件还在继续」的非法时序上。
+    // 取消 / 出错且目标 active → 暂停目标；完成 → `finish_turn`（可能排下一轮续跑，那时本
+    // run 还占着活跃位，续跑会走延后路径，等 `resume_after_run` 重排）。
+    goal_host::settle_goal_turn(state, session_id, run_id, status, error.as_deref()).await;
+    // 结算期间（`finish_turn` 的验证最长 120s）用户点了停止：冻结的 `cancelled` 是结算前的
+    // 读数，看不到这次取消。取消即暂停——若目标刚被续跑排成 active，立刻按用户打断暂停
+    // （否则验证一通过 / 续跑一放行，用户点过的停止就被吞掉了；评审 P2）。
+    if !cancelled && sink.cancelled() {
+        goal_host::pause_active_goal_for(
+            state,
+            session_id,
+            crate::engine::goal::protocol::GOAL_PAUSE_REASON_USER_INTERRUPT,
+        );
+    }
     match &text {
         Some(t) => {
             sink.emit(&ChatEvent::Done { text: t.clone() });
@@ -324,12 +288,13 @@ async fn finalize_run(
     }
     state.db.finish_run_or_log(run_id, status, error.as_deref());
     tracing::info!(run = %run_id, status, "任务结束");
-    // 本 run 的 turn-budget 计数到此为止（Qoder `turnCount` 随 run 结束消亡，不跨请求）。
-    turn_budget::finish(state, session_id, run_id);
     // 先释放本 run 的活跃 entry，才能让会话队列的 `promote_queued_run` 放行。
     state.runs.finish(run_id);
     // 同上：`settle_after_run` 不返回 `Err`，失败点在它内部的库读写上（各自有 warn）。
-    let _ = settle_after_run(state, session_id, goal_may_continue);
+    let _ = settle_after_run(state, session_id);
+    // 目标续跑重排：此刻活跃位已释放、队列已推进（若刚 promoted 了一个排队用户 run，
+    // 它的 pending 行会让续跑再延后一次，用户 run 起跑时用 begin_turn 认领许可 → 用户优先）。
+    goal_host::resume_after_run(state, session_id);
     // 子代理终态回注：本 run 若属于**子代理会话**，结论要送回它的派发者。
     // 位置要求：终态已落库（`finish_run_or_log` 之后）、本会话的队列已推进（上面一行之后）——
     // 回注是另一条独立投递，不该抢在子会话自己的排队任务之前。
@@ -344,50 +309,28 @@ async fn finalize_run(
     text
 }
 
-/// run 终态收尾段（`onTurnSettled`；活跃 entry 已释放之后）：先推进会话队列，
-/// 队列没动且收尾时目标仍 active 才放行**已挂起**的续跑。
+/// run 终态收尾段（活跃 entry 已释放之后）：推进会话队列（FIFO），无排队任务则返回 `Idle`。
 ///
-/// 两个硬条件缺一不可：
-/// - `goal_may_continue` 只回答「目标还 active」。据此无条件 kickoff，每个正常结束都会
-///   凭空开一轮——未配置 LLM 的 mock 会话实测 350+ 轮自激、`turns_used` 一直不动（mock
-///   分支不走 Stop 判定，永远没人计轮）。
-/// - 「确实挂起过」才是 Qoder `flushPendingGoalKickoff` 的触发条件；挂起由
-///   `goal::stop::continue_if_idle_with` 在收尾窗口里登记，本函数只放行、不登记。
-pub(crate) fn settle_after_run(
-    state: &SharedState,
-    session_id: &str,
-    goal_may_continue: bool,
-) -> Settled {
+/// 目标续跑不在这里决定：续跑由 `GoalService` 的运行时决定（`finish_turn` / `verifier`），
+/// 它会在收尾时就把下一轮排上；本 run 占着活跃位期间那次排定会被延后，
+/// 由 `goal_host::resume_after_run` 在释放活跃位后再试。这里只负责**用户排队任务优先**：
+/// 队列真的动了（promoted 的 run 还占着 pending 位）时续跑自然让位，用户 run 起跑后
+/// `begin_turn(run_id)` 认领它自己的许可。
+pub(crate) fn settle_after_run(state: &SharedState, session_id: &str) -> Settled {
     if promote_queued_run(state, session_id) {
         return Settled::Queued;
     }
-    if !goal_may_continue {
-        return Settled::Idle;
-    }
-    // 挂起位只记「要续跑」这件事：没有挂起就没有续跑。本 run 在目标之前就开跑
-    // （`goalAtStart` 为空）时正是这种情形——目标仍 active，但不能据此再开一轮。
-    let Some(kickoff) = crate::engine::goal::stop::take_pending_kickoff(state, session_id) else {
-        return Settled::Idle;
-    };
-    // Qoder `queueMicrotask(() => continueGoalIfIdle())`：此刻已空闲（活跃 entry 刚释放、
-    // 本轮已结束），直接按 `startGoalKickoff` 的 `vwt` 版本建 run。
-    if crate::engine::goal::stop::start_pending_kickoff(state, session_id, kickoff) {
-        Settled::KickedOff
-    } else {
-        Settled::Idle
-    }
+    Settled::Idle
 }
 
 /// 收尾段做了什么（测试据此断言**走了哪条分支**；只断言「没有新副作用」对错误的实现同样
-/// 成立——实测过：无条件 kickoff 的旧实现让那样的断言保持绿色）。
+/// 成立）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Settled {
-    /// 队列里还有用户任务，已推进下一个（目标的续跑让位）。
+    /// 队列里还有用户任务，已推进下一个。
     Queued,
-    /// 什么都没开：目标不再 active、或没有挂起过续跑。
+    /// 什么都没开：队列为空（目标续跑另走 `goal_host::resume_after_run`）。
     Idle,
-    /// 放行了挂起的续跑，已建出新 run。
-    KickedOff,
 }
 
 /// 本轮下发的工具集合：装配 / 过滤 / 缓存键（见 `tool_assembly` 的模块文档）。
@@ -599,22 +542,22 @@ pub(super) fn emit_block_persisted(sink: &RunSink, message_id: i64, block_ids: &
     });
 }
 
-/// 把本轮 LLM 返回的真实 usage 记到 assistant 消息上（会话累计 token 的历史来源），
-/// 并把它记到会话目标头上（`/goal` 的预算判据）。
+/// 把本轮 LLM 返回的真实 usage 记到 assistant 消息上（会话累计 token 的历史来源）。
 ///
-/// 返回 `Some(提示)` 表示这一笔记账**刚好**把目标推成 `budget_limited`：调用方要在
-/// 下一个轮边界把提示注入上下文（不能就地注入——见 `run_loop` 里 `goal_steer` 的说明）。
+/// usage 缺失（上游未返回）时跳过，不影响主流程；消息入库失败只影响「会话累计 token」
+/// 那一列（只 warn，不终止本轮）。
 ///
-/// usage 缺失（上游未返回）时两件事都跳过，不影响主流程。消息入库失败只影响
-/// 「会话累计 token」那一列，目标记账仍照常（预算是真实花掉的）。
+/// 目标侧的 token 记账不在这里：Goal 的 `tokensUsed` 由运行时在 `finish_turn` 里按
+/// `goal_turn_id = permit.turn_id` 汇总本轮所有 assistant 行的 `total_tokens`
+/// （`turn_tokens`），由运行时的账本统一记，避免「每轮实时累加」与「恢复后重算」两本账。
 pub(super) fn persist_usage(
     state: &SharedState,
-    session_id: &str,
     usage: Option<&TokenUsage>,
     msg: Option<&crate::platform::db::Message>,
-    sink: &RunSink,
-) -> Option<String> {
-    let u = usage?;
+) {
+    let Some(u) = usage else {
+        return;
+    };
     if let Some(m) = msg {
         let p = u.prompt_tokens as i64;
         let c = u.completion_tokens as i64;
@@ -628,7 +571,6 @@ pub(super) fn persist_usage(
             tracing::warn!("记录消息 token 用量失败: {e}");
         }
     }
-    crate::engine::goal::engine::account_round_usage(state, session_id, u, sink)
 }
 
 /// 历史重建：把 messages.images 列的 JSON 数组解析为图片列表（解析失败或空 → 空列表）。
@@ -785,6 +727,8 @@ mod tool_names;
 
 /// 重启恢复：停在「等用户作答」上的任务继续等（见模块文档）。
 mod ask_resume;
+/// Goal 系统与 agent 执行器的宿主桥（GoalTurnHost 实现、run 收尾结算、续跑重排）。
+pub(crate) mod goal_host;
 /// 模型热切换：每个工具轮把库里的配置同步进本轮（从 `run_loop` 的循环首段抽出）。
 mod model_sync;
 /// 轮次循环的配套判据（续写提示 / carry 落库 / 注入标记），见模块文档。
@@ -800,8 +744,6 @@ mod system_assembly;
 /// 工具结果的收尾：广播 / 落库 / 回填 / 图片回收（从本文件抽出，见模块文档）。
 mod tool_results;
 mod tool_round;
-/// 轮次预算提醒的注入点（Qoder `Yfo` 的调用侧；判据在 `goal::prompt`）。
-mod turn_budget;
 
 /// 轮边界调用：命中 `SKILL.md` 的 `globs` 且会话里还没有完整的 `use_skill` 调用对时补一条。
 pub(super) use skill_inject::inject_triggered_skills;

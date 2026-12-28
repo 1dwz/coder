@@ -235,64 +235,6 @@ async fn 只想不写不消耗截断续写的配额() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **收尾分支不得绕过 `/goal` 的 Stop 判定**。
-///
-/// 形态：截断轮只交出**纯空白**正文（`"\n\n"`——`is_empty()` 为假，所以它会进 `carry`），
-/// 紧接着模型成功调用 `finish_task`。`persist_carry` 对纯空白返回 `None`，旧实现把它
-/// 当成「不必再往下走」，在收尾分支里 `None => return`：Stop 判定整块被跳过——目标仍
-/// active、日志一切正常，run 却以 `done` 结束。对 `/goal` 用户就是**目标被静默终止**。
-///
-/// 判据用**请求数**与 `turns_used`（这两项在两种实现下必然不同，不是「看起来对」）：
-/// 修复后第一次 finish 被 deny → 续跑一次，第二次撞 `max_turns = 2` 自动暂停，共 3 次
-/// 请求、`turns_used == 2`；修复前 2 次请求、`turns_used == 0`、目标仍 active。
-///
-/// 反向对照：把收尾分支改回
-/// `match persist_carry(…) { Some(id) => …, None => return Some(text) }`，本用例即红。
-#[tokio::test]
-async fn 收尾分支的空白carry不得绕过目标判定() {
-    let (state, dir) = test_state("finish-carry-stop-check");
-    let stub = stub_llm(vec![
-        // 截断轮：正文只有空白 → 进 carry，而 `trim()` 后为空
-        sse_truncated("\n\n"),
-        sse_finish_task(None, "第一次收尾"),
-        sse_finish_task(None, "第二次收尾"),
-        // 兜底：实现若算错还会再问，这里给一条，避免用例挂死
-        sse_finish_task(None, "兜底收尾"),
-    ])
-    .await;
-    point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_run(&state, &dir, "把任务做完");
-    state
-        .db
-        .replace_session_goal(&sid, "把任务做完", None, 2, None)
-        .unwrap();
-
-    spawn_run(state.clone(), run_id.clone()).await.unwrap();
-
-    let reqs = stub.requests().len();
-    let after = state.db.get_run(&run_id).unwrap().unwrap();
-    let goal = crate::engine::goal::manager::refresh(&state.db, &sid)
-        .unwrap()
-        .expect("目标行必须还在");
-    assert!(
-        reqs >= 3,
-        "第一次 finish 必须被 Stop 判定 deny 并续跑（实际 {reqs} 次请求，run={:?}，\
-         goal turns={} status={}）——收尾分支绕过了目标判定",
-        after.status,
-        goal.turns_used,
-        goal.status
-    );
-    assert_eq!(goal.turns_used, 2, "两次收尾各记一轮");
-    assert_eq!(
-        goal.status,
-        crate::platform::db::GOAL_STATUS_PAUSED,
-        "撞上 max_turns = 2 → 自动暂停（而不是无声停在 active）"
-    );
-
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 追问上限：上游一直只给思考时必须**有界收尾**（记 error、给出原因），不得无声打转。
 ///
 /// 反向对照：把 `MAX_CONTINUES` 的判据去掉（改成无条件 continue）→ 本用例会挂住。

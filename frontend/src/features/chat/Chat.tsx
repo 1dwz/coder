@@ -6,7 +6,7 @@ import { fmtClock } from '../../text/fmt'
 import { describeError, useMessagesFull } from '../../state/hooks'
 import { liveBlockVisible, runIsActive, type LiveState } from '../../api/sse'
 import { buildRows, type Row } from './rows'
-import type { Goal, LiveBlock, Msg, QueueItem, SessionRow } from '../../api/types'
+import type { GoalView, LiveBlock, Msg, QueueItem, SessionRow } from '../../api/types'
 import {
   AssistantMessage,
   CheckpointRow,
@@ -53,7 +53,7 @@ export function Chat({
   live: LiveState | null
   queue: QueueItem[]
   queueError: string | null
-  goal: Goal | null
+  goal: GoalView | null
   goalError: string | null
   onRefetch: () => void
   onSessions: () => void
@@ -118,7 +118,10 @@ export function Chat({
         ? '正在执行工具'
         : '正在生成'
   const askBlock = liveBlocks.find(
-    (b) => b.kind === 'tool' && (b.view ?? b.tool) === 'ask_user_question' && b.status === 'running',
+    (b) =>
+      b.kind === 'tool' &&
+      b.status === 'running' &&
+      ((b.view ?? b.tool) === 'ask_user_question' || b.tool === 'propose_goal'),
   )
   const ask = askBlock && askBlock.kind === 'tool' ? askOf(askBlock) : null
 
@@ -409,10 +412,10 @@ export function Chat({
             </Button>
           </p>
         ) : null}
-        {goal && !goalError ? (
+        {goal && goal.snapshot.goal && !goalError ? (
           <GoalBar
             sessionId={session.id}
-            goal={goal}
+            view={goal}
             onGoal={onGoal}
             onSessions={onSessions}
           />

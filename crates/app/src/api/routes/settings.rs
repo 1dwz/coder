@@ -72,17 +72,21 @@ pub(in crate::api::routes) struct SettingsDto {
     /// 普通对话里 `ask_user_question` 的等待上限（秒）。超时即作废本次提问、由模型自行决策。
     #[serde(default)]
     pub(in crate::api::routes) ask_timeout_secs: u64,
-    /// `/goal` 持久目标总开关（生效值）。关闭时三个目标工具不再下发、
-    /// 自动续跑停止、`/goal` 命令返回 400。
+    /// `/goal` 持久目标总开关（生效值）。关闭时目标工具不再下发、续跑停止。
     #[serde(default)]
     pub(in crate::api::routes) goal_enabled: bool,
-    /// 单个目标的 token 预算上限（生效值；`0` = 不设上限）。
+    /// 单个目标 token 预算（生效值；`0` = 无上限；缺省 30_000_000；上限 300_000_000）。
     #[serde(default)]
-    pub(in crate::api::routes) goal_max_token_budget: i64,
-    /// 新建目标/恢复时默认的轮次预算（生效值；`-1` = 不限；可选值见
-    /// `goal::MAX_TURNS_CHOICES`）。Qoder 设置项 `chatSession.goalMaxTurns`。
+    pub(in crate::api::routes) goal_token_budget: i64,
+    /// 单个目标最大轮次（生效值；`0` = 无上限；上限 10_000）。
     #[serde(default)]
     pub(in crate::api::routes) goal_max_turns: i64,
+    /// 单个目标最大活跃分钟（生效值；`0` = 无上限；上限 10_080）。
+    #[serde(default)]
+    pub(in crate::api::routes) goal_max_active_minutes: i64,
+    /// 模型可提议目标：`alwaysAsk`（缺省）| `disabled`。
+    #[serde(default)]
+    pub(in crate::api::routes) goal_model_proposed: String,
     /// **Tavily 多 API 密钥**（`settings` 表 `tavily_api_keys`，JSON 字符串数组）。
     ///
     /// 与 `llm_models[].api_key` / `lan_token` 同一条口径：真实值存 settings 表、
@@ -366,6 +370,8 @@ pub(in crate::api::routes) async fn get_settings(State(state): State<SharedState
         Ok(v) => v,
         Err(e) => return server_err(e),
     };
+    // 目标预算三档（与运行时归一同源；0 = 无上限）。
+    let budgets = crate::engine::goal::settings::display_budgets(&state.db);
     Json(SettingsDto {
         skills_dir,
         llm_models: crate::config::settings::load_models(&state.db),
@@ -383,9 +389,12 @@ pub(in crate::api::routes) async fn get_settings(State(state): State<SharedState
         lan_urls,
         lan_token,
         ask_timeout_secs: crate::engine::ask::setting_ask_timeout(&state.db),
-        goal_enabled: crate::engine::goal::enabled(&state.db),
-        goal_max_token_budget: crate::engine::goal::max_token_budget(&state.db).unwrap_or(0),
-        goal_max_turns: crate::engine::goal::default_max_turns(&state.db),
+        goal_enabled: crate::engine::goal::settings::goal_enabled(&state.db),
+        goal_token_budget: budgets.0,
+        goal_max_turns: budgets.1,
+        goal_max_active_minutes: budgets.2,
+        goal_model_proposed: crate::engine::goal::settings::model_proposed_wire(&state.db)
+            .to_string(),
         tavily_api_keys,
     })
     .into_response()
@@ -640,17 +649,21 @@ pub(in crate::api::routes) struct SettingsPut {
     /// 普通对话提问超时（秒，1..；范围钳制在 `ask::ASK_TIMEOUT_MIN_SECS..=MAX`）。
     #[serde(default)]
     pub(in crate::api::routes) ask_timeout_secs: Option<u64>,
-    /// `/goal` 持久目标总开关。关闭时工具不下发、续跑停止（已有目标行保留，重新打开后
-    /// 可恢复）。
+    /// `/goal` 持久目标总开关。关闭时目标工具不下发、续跑停止。
     #[serde(default)]
     pub(in crate::api::routes) goal_enabled: Option<bool>,
-    /// 单个目标的 token 预算上限（`0` = 不设上限；负数按 0 处理）。
+    /// 单个目标 token 预算（`0` / `-1` = 无上限；正整数按 cap 归一化）。
     #[serde(default)]
-    pub(in crate::api::routes) goal_max_token_budget: Option<i64>,
-    /// 默认轮次预算。Qoder `setGoalMaxTurns(null)` 恢复默认 20；这里用空/超出
-    /// 可选值集合的值表示「恢复默认」，正整数与 `-1` 原样落库（不重算已有目标）。
+    pub(in crate::api::routes) goal_token_budget: Option<i64>,
+    /// 单个目标最大轮次（`0` / `-1` = 无上限；正整数按 cap 归一化）。
     #[serde(default)]
     pub(in crate::api::routes) goal_max_turns: Option<i64>,
+    /// 单个目标最大活跃分钟（`0` / `-1` = 无上限；正整数按 cap 归一化）。
+    #[serde(default)]
+    pub(in crate::api::routes) goal_max_active_minutes: Option<i64>,
+    /// 模型可提议目标：`alwaysAsk`（缺省）| `disabled`。
+    #[serde(default)]
+    pub(in crate::api::routes) goal_model_proposed: Option<String>,
     /// **Tavily 多 API 密钥**（整份替换；空数组 = 清除设置层密钥，回退到环境变量/密钥目录）。
     ///
     /// 清洗（去首尾空白 / 丢空串 / 去重）后写 `settings.tavily_api_keys`，并**立即重建
@@ -851,28 +864,43 @@ pub(in crate::api::routes) async fn put_settings(
                 &clamped.to_string(),
             )?;
         }
-        // 目标开关与预算上限：与其它开关同一口径（`1`/`0` 落库，负数按 0 = 不设上限）。
+        // 目标设置：键常量统一住 `goal::settings`（与运行时读设置同一处）；负数按 `-1`（无上限）落库。
         if let Some(on) = req.goal_enabled {
-            state
-                .db
-                .set_setting(crate::engine::goal::ENABLED_KEY, if on { "1" } else { "0" })?;
+            state.db.set_setting(
+                crate::engine::goal::settings::GOAL_ENABLED_KEY,
+                if on { "1" } else { "0" },
+            )?;
         }
-        if let Some(budget) = req.goal_max_token_budget {
-            let budget = budget.max(0).to_string();
-            state
-                .db
-                .set_setting(crate::engine::goal::MAX_TOKEN_BUDGET_KEY, &budget)?;
+        if let Some(budget) = req.goal_token_budget {
+            let budget = if budget < 0 { -1 } else { budget };
+            state.db.set_setting(
+                crate::engine::goal::settings::GOAL_TOKEN_BUDGET_KEY,
+                &budget.to_string(),
+            )?;
         }
         if let Some(turns) = req.goal_max_turns {
-            let turns = if crate::engine::goal::MAX_TURNS_CHOICES.contains(&turns) {
-                turns
+            let turns = if turns < 0 { -1 } else { turns };
+            state.db.set_setting(
+                crate::engine::goal::settings::GOAL_MAX_TURNS_KEY,
+                &turns.to_string(),
+            )?;
+        }
+        if let Some(minutes) = req.goal_max_active_minutes {
+            let minutes = if minutes < 0 { -1 } else { minutes };
+            state.db.set_setting(
+                crate::engine::goal::settings::GOAL_MAX_ACTIVE_MINUTES_KEY,
+                &minutes.to_string(),
+            )?;
+        }
+        if let Some(mode) = req.goal_model_proposed.as_deref() {
+            let mode = if mode.trim().eq_ignore_ascii_case("disabled") {
+                "disabled"
             } else {
-                // Qoder `setGoalMaxTurns(null)` → 默认值；不在可选项里的一律当作 null。
-                crate::platform::db::DEFAULT_GOAL_MAX_TURNS
+                "alwaysAsk"
             };
             state
                 .db
-                .set_setting(crate::engine::goal::MAX_TURNS_KEY, &turns.to_string())?;
+                .set_setting(crate::engine::goal::settings::GOAL_MODEL_PROPOSED_KEY, mode)?;
         }
         if let Some(keys) = &req.tavily_api_keys {
             // Tavily 密钥：清洗后落 settings 表，并**立即重建进程级密钥池**（热生效）。

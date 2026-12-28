@@ -46,11 +46,18 @@ pub(super) async fn run_dispatch(state: SharedState, run_id: String) -> Option<S
     // 停止按钮可能先于后台 spawn 生效；已取消的 pending run 不得再启动。
     if run.status == "cancelled" {
         tracing::info!(run = %run_id, "任务在启动前已被取消，跳过执行");
+        // 这个 run 可能持有一张续跑许可（自动续跑 run 建出后被停止 → 取消落库、从未跑到
+        // begin_turn）：照 cancelled 语义结算，否则许可永不释放、目标卡在 active/Running
+        // 再也不会续跑（评审 P2）。未持许可的普通 run 走 release_turn 摘排队键（幂等）。
+        super::goal_host::settle_goal_turn(&state, &run.session_id, &run_id, "cancelled", None)
+            .await;
         // 取消也是**终态**：不在这里推一次队列，该会话排着的任务就永远不动（`recover_runs`
         // 不碰队列，而这一步没有活跃 entry 可释放，`finalize_run` 也不会跑）——界面照旧
         // 显示「排队中」，用户只能再排一条才会被动推一次（2026-12 审查 P1）。
         // 下一行是**幂等**的：无排队任务时它什么都不做。
-        let _ = settle_after_run(&state, &run.session_id, false);
+        let _ = settle_after_run(&state, &run.session_id);
+        // 若之前有被延后的目标续跑在等这个活跃位，这里重排它（未持许可的 run 也可能承载它）。
+        super::goal_host::resume_after_run(&state, &run.session_id);
         return None;
     }
     // 防重复执行：另一执行者已注册（如双重恢复调度）→ 静默让位，不重复跑
@@ -58,14 +65,18 @@ pub(super) async fn run_dispatch(state: SharedState, run_id: String) -> Option<S
         tracing::warn!(run = %run_id, "任务已在执行中，跳过重复调度");
         return None;
     };
-    // 请求开头是否在目标模式下（Qoder hook 上下文的 `goalActive` / `goalId`）：注册 entry 后立刻
-    // 取一次。`run_exec` 进入后再取会漏掉「取消先于执行」的收尾，而那条路径同样要计入目标记账
-    // 与 A6 的暂停（Qoder：中止 → `pauseForInterrupt`）。
-    crate::engine::goal::state::note_goal_at_start(
-        &state.goal,
-        &run.session_id,
-        crate::engine::goal::stop::goal_at_start(&state, &run.session_id),
-    );
+    // 目标轮次准入（qwen `claimGoalTurn`）：本会话有活跃 Goal 就认领一张许可（turn_key = run_id）。
+    // 自动续跑 run 的许可已由运行时铸出、并由 `EngineHost::start_goal_turn` 把 turn_key
+    // 改挂成这个 run_id，这里取回的是同一张。
+    //
+    // 顺序**先 begin_turn 再 bind_host**：bind_host 会立刻尝试排续跑，本轮还没占住许可时
+    // 一个「目标 active 且空闲」的会话会被它再排出一轮自动续跑（抢在本 run 之前开跑）。
+    // 子代理 / 队友会话不接 Goal（三个目标工具对它们不下发，见 tools 装配）。
+    if crate::engine::subagent::can_dispatch(&state.db, &run.session_id) {
+        let service = crate::engine::goal::service(&state);
+        let _ = service.begin_turn(&state, &run.session_id, &run_id);
+        super::goal_host::bind_host(&state, &run.session_id);
+    }
     // 覆盖「首次读取 pending → cancel_run 落库 → ensure_active 注册」竞态。
     // 此时主动发送一次信号，下面的 finalize 会发 cancelled 事件并释放 entry。
     // 读失败按「没被取消」继续（2026-11-24 加日志）：这里判的是**竞态窗口**——
@@ -102,9 +113,23 @@ pub(super) async fn run_dispatch(state: SharedState, run_id: String) -> Option<S
             tracing::warn!(run = %run_id, status = %now, "启动前该任务已被改走，本次不再执行");
             // entry 已在 `ensure_active` 注册：不在这里释放会占住内存活跃表（`active_count`
             // 虚高、同会话后续任务被挡到维护轮 `prune_stale_entries`），且没人推进队列。
-            turn_budget::finish(&state, &run.session_id, &run_id);
+            // 刚认领的目标许可走同一套收尾（cancelled → 暂停 / 其它 → error 暂停），不能留着悬空。
+            let settle_status = if now == "cancelled" {
+                "cancelled"
+            } else {
+                "error"
+            };
+            super::goal_host::settle_goal_turn(
+                &state,
+                &run.session_id,
+                &run_id,
+                settle_status,
+                Some("任务在启动前已被改走"),
+            )
+            .await;
             state.runs.finish(&run_id);
-            let _ = settle_after_run(&state, &run.session_id, false);
+            let _ = settle_after_run(&state, &run.session_id);
+            super::goal_host::resume_after_run(&state, &run.session_id);
             return None;
         }
         // 读失败仍继续：状态已是 running 的概率远高于不是，而不跑会留下永远 pending 的记录。
@@ -113,31 +138,32 @@ pub(super) async fn run_dispatch(state: SharedState, run_id: String) -> Option<S
     // 幂等插入 user 消息：pending 阶段进程重启时尚未插入；running 恢复时已插入则跳过
     if run.user_message_id.is_none() {
         // 这条 user 消息是不是**宿主提示语**：决定 `messages.kind`，前端据此把它渲染成
-        // 默认折叠的卡片而不是右侧大气泡。判据是前缀（不做「该会话开了某功能」的推断——
+        // 默认折叠的卡片而不是右侧大气泡。判据是续跑提示首行（不做「该会话开了某功能」的推断——
         // 那会把真实用户输入一起标进去，症状相反：用户自己的话从气泡里消失）。
-        let goal_continuation = crate::engine::goal::is_goal_prompt(&run.user_content);
-        let kind = if goal_continuation {
-            // 按正文判哪一版宿主提示（Qoder 只打 `isMeta`，模型看到的就是这几段原文）：
-            // `Goal resumed.` 是恢复提示，其余是设置 / 续跑提示。
-            if run
-                .user_content
-                .starts_with(crate::engine::goal::prompt::RESUMED_PREFIX.trim_end())
-            {
-                Some(crate::engine::goal::RESUMED_KIND)
-            } else {
-                Some(crate::engine::goal::CONTINUATION_KIND)
-            }
-        } else {
-            None
-        };
+        let goal_continuation = crate::engine::goal::is_continuation_prompt(&run.user_content);
+        let kind = goal_continuation.then_some(crate::engine::goal::CONTINUATION_KIND);
+        // 目标轮的消息带 `goal_id / goal_revision / goal_turn_id` 三列（证据窗按它过滤、
+        // 按 turn 汇总 token 与证据型工具结果）。非目标轮三列留 NULL。
+        let goal_ctx = crate::engine::goal::run_goal_context(&state, &run.session_id, &run_id);
         match state.db.insert_message(
             &run.session_id,
             NewMessage {
                 kind,
+                goal: goal_ctx.as_ref().map(|ctx| ctx.as_goal_context()),
                 ..NewMessage::user(&run.user_content).with_images(run.images.as_deref())
             },
         ) {
             Ok(m) => {
+                // 自动续跑提示已落成本轮上下文：向运行时确认「模型会看到这份提示」
+                //（qwen `markGoalTurnDelivered`：未确认的续跑收尾时不提交 objective 公告、
+                // 不记 wind-down；用户 turn 不调用它——那正是「用户回合重置无进展计数」的判据）。
+                if goal_continuation {
+                    crate::engine::goal::service(&state).mark_turn_delivered(
+                        &state,
+                        &run.session_id,
+                        &run_id,
+                    );
+                }
                 if let Err(e) = state.db.set_run_user_message(&run_id, m.id) {
                     tracing::warn!(run = %run_id, "回填 user 消息 id 失败: {e:#}");
                 } else if let Err(e) = state.db.clear_run_images(&run_id) {
@@ -150,36 +176,27 @@ pub(super) async fn run_dispatch(state: SharedState, run_id: String) -> Option<S
             Err(e) => {
                 tracing::error!(run = %run_id, "插入 user 消息失败: {e:#}");
                 sink.emit(&ChatEvent::error(format!("保存消息失败: {e}")));
-                // **目标结算不能漏**（2026-12 对抗审查 P3）：这是终态路径之一，而 ①②④ 都做了、
-                // ③ 一件没做——目标会停在 active、轮次与耗时永不结算，也没有任何日志说明原因。
-                // 顺序同 `finalize_run`：目标记账必须先于终态落库（`finish_run` 会把重型事件裁掉）。
-                // 本路径从未进入执行循环，所以记账点就是 `started_at`（整段）——那是正确的。
-                if let Err(e2) = crate::engine::goal::manager::account_wall_clock(
-                    &state.db,
-                    &run.session_id,
-                    sink.wall_clock_mark(),
-                ) {
-                    tracing::warn!(session = %run.session_id, "目标墙钟补记失败: {e2:#}");
-                }
-                let _ = crate::engine::goal::engine::after_run(
+                // **目标结算不能漏**：这是终态路径之一（本路径从未进入执行循环）——刚认领的
+                // permit 走同一套收尾（error → 目标暂停），再落终态；顺序同 `finalize_run`：
+                // 目标结算先于终态落库（`finish_run` 会把重型事件裁掉）。
+                super::goal_host::settle_goal_turn(
                     &state,
                     &run.session_id,
+                    &run_id,
                     "error",
-                    None,
-                    &sink,
+                    Some("保存消息失败"),
                 )
                 .await;
                 state
                     .db
                     .finish_run_or_log(&run_id, "error", Some("保存消息失败"));
-                turn_budget::finish(&state, &run.session_id, &run_id);
-                state.goal.end_turn(&run.session_id);
                 state.runs.finish(&run_id);
                 // 同上一条：这是终态路径之一，队列必须在这里推一次（维护轮另有兜底，
                 // 但那样会白白多等一分钟；用户此刻看到的就是「排队中」卡住）。
                 // `settle_after_run` 不返回 `Err`（它内部把「推不到」当成正常结果），
                 // 所以这里是 `let _` 而不是 `if let Err`——后者是永远不成立的分支。
-                let _ = settle_after_run(&state, &run.session_id, false);
+                let _ = settle_after_run(&state, &run.session_id);
+                super::goal_host::resume_after_run(&state, &run.session_id);
                 return None;
             }
         }

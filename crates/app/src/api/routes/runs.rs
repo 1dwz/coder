@@ -131,7 +131,16 @@ pub(super) async fn rewind_session(
         Err(e) => return server_err(e),
     }
     match state.db.truncate_from_message(&session_id, req.message_id) {
-        Ok(n) => Json(serde_json::json!({ "deleted": n })).into_response(),
+        Ok(n) => {
+            // 历史回退把被截断时间线上的待办清单一起删了（`session_todos`）：
+            // 进程内活跃待办提醒若还留着，下一轮会把模型拉回已不存在的计划（qwen
+            // `clearActiveTodoReminders` 在 rewind/restore 时清空）。
+            crate::engine::todo::clear_active_todo_state(&state, &session_id);
+            // 回退把这条时间线之后的 Goal 记录删了：进程内的目标会话态（permit / 队列 /
+            // pending proposal）也一并清掉，否则会拿着已被删掉的 goalId 继续排续跑。
+            crate::engine::goal::service(&state).forget_session(&state, &session_id);
+            Json(serde_json::json!({ "deleted": n })).into_response()
+        }
         Err(e) => {
             // 「不属于该会话」是客户端错误，不是服务端故障。判据是**错误类型**，
             // 不是文案（`crate::platform::db::MessageNotInSession` 的文档里写了踩过的坑）。
@@ -171,7 +180,7 @@ pub(super) async fn queue_run(
     };
     // 目标命令**不进队列**：队列条目只会被当作普通消息在将来开跑，`/goal …` 会被模型
     // 当成一句普通提示（目标根本没被设置）。直接指路到目标端点，而不是静默降级。
-    if crate::engine::goal::parse_command(&req.content).is_some() {
+    if super::goal::is_goal_command_line(&req.content) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "目标命令不能排队：请直接发送（空闲时立即开始；忙碌时目标会在当前任务结束后自动推进）",
@@ -464,64 +473,14 @@ pub(super) async fn run_status(
 }
 
 /// 取消任务（协作式：信号 → agent 在当前工具执行完成后、下轮边界停止）。幂等。
+///
+/// 目标侧的处置不在这里：被取消的 run 收尾时 `settle_goal_turn` 按 status=cancelled
+/// 给目标发一次 `Pause`（reason = `GOAL_PAUSE_REASON_USER_INTERRUPT`），并广播
+/// `ChatEvent::GoalState`；这样「用户点停止」与「其它取消路径」只有一处结账。
 pub(super) async fn cancel_run(
     State(state): State<SharedState>,
     AxumPath(run_id): AxumPath<String>,
 ) -> Response {
-    // 用户点停止 = 暂停目标（Qoder `cancelOngoingRequest`：`isGoalActive && pauseForInterrupt(...)`），
-    // 提示 `Goal paused: <objective>. Use /goal resume to continue.`（原文）。
-    //
-    // `pauseForInterrupt` 只从 `active` 迁，重复点停止不会把 `paused` 改成别的；目标本已
-    // 不在 `active`（或本 run 不在目标下）时它返回 false，这里什么都不发——与原文同一个守卫。
-    let session_of_run = match state.db.get_run(&run_id) {
-        Ok(run) => run.map(|r| r.session_id),
-        Err(e) => {
-            // 读不出来不等于没有 run：记下来，但仍继续投递取消信号（取消本身幂等）。
-            tracing::warn!(run = %run_id, "取消时读取任务失败，跳过目标暂停判定: {e:#}");
-            None
-        }
-    };
-    if let Some(session_id) = session_of_run {
-        let in_goal_mode = crate::engine::goal::state::goal_at_start(&state.goal, &session_id)
-            .is_some_and(|g| g.active);
-        if in_goal_mode {
-            // **三条分支不得合并**（2026-12 审查 P3）：
-            // - `Ok(Some)`：真的从 active 迁走了，发通知；
-            // - `Ok(None)`：目标本已不在 active —— 与原文同一个守卫，什么都不发；
-            // - `Err`：**暂停失败，目标仍是 active**。旧实现把这一档与 `Ok(None)` 一起吞掉，
-            //   然后照回 204：用户以为停了，而 Stop hook 在本轮结束后判定 deny，把任务
-            //   接着开下去。同函数上面读 run 失败都 `warn`，口径必须一致。
-            match crate::engine::goal::manager::pause_for_interrupt(&state.db, &session_id) {
-                Ok(Some(change)) => {
-                    crate::engine::goal::stop::emit_state_changed(&change, false);
-                    let objective = change
-                        .goal
-                        .as_ref()
-                        .map(|g| g.objective.as_str())
-                        .unwrap_or("unknown");
-                    if let Some(sink) = state.runs.sink_for_session(&session_id) {
-                        crate::engine::goal::emit_updated(&sink, change.goal.as_ref());
-                    }
-                    crate::engine::goal::engine::announce(
-                        &state,
-                        &session_id,
-                        &format!(
-                            "Goal paused: {objective}{}",
-                            crate::engine::goal::engine::PAUSE_INTERRUPT_SUFFIX
-                        ),
-                    );
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::error!(
-                        session = %session_id,
-                        "暂停目标失败，目标仍为 active（未取消任务）: {e:#}"
-                    );
-                    return server_err(e);
-                }
-            }
-        }
-    }
     state.runs.request_cancel(&run_id);
     StatusCode::NO_CONTENT.into_response()
 }

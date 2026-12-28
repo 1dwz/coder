@@ -29,6 +29,9 @@ fn msg(id: i64, role: &str, content: &str) -> Message {
         images: None,
         kind: None,
         reasoning: None,
+        goal_id: None,
+        goal_revision: None,
+        goal_turn_id: None,
         created_at: "2026-11-22T00:00:00Z".into(),
     }
 }

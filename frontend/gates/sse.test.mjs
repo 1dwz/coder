@@ -403,6 +403,17 @@ t('⑫ 判据只有一份：侧栏运行点与对话区空态都读 runIsActive�
   )
 })
 
+t('⑬ goal_state 事件触发 goal 重拉；旧事件名 goal_updated 已废弃', () => {
+  const step = applyEvent(emptyLive('r1'), {
+    type: 'goal_state',
+    snapshot: { v: 2, goal: null, activity: 'idle' },
+    cause: 'create',
+  })
+  assert.deepEqual(step.effects, ['goal'], 'goal_state 必须触发 goal 重拉（快照是唯一事实源）')
+  const old = applyEvent(emptyLive('r1'), { type: 'goal_updated', goal: null })
+  assert.deepEqual(old.effects, [], '旧事件名 goal_updated 已由 goal_state 替换，不得再触发重拉')
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {

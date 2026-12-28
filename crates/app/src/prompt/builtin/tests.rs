@@ -481,12 +481,21 @@ fn 知识库口径与自主维护落点随基础规则下发() {
     );
 }
 
+/// todo_write 的 description 与 qwen `todoWrite.ts` 对齐：说明何时用 / 不用、
+/// 依赖（blockedBy）规则与「最多一个 in_progress」的规范——这几条决定模型怎么用工具，
+/// 缺一条它就退回「每步都建卡」或「只抛个清单不做」。
+///
+/// 反向对照：把 description 里的「blockedBy」删掉 → 本用例红。
 #[test]
-fn 待办工具说明含强制使用要求() {
+fn 待办工具说明含使用边界与依赖规则() {
     let d = crate::engine::todo::tool_def().description;
-    for needle in ["必须", "三步"] {
+    for needle in ["何时使用", "blockedBy", "in_progress", "completed"] {
         assert!(d.contains(needle), "todo_write 说明缺少: {needle}\n{d}");
     }
+    assert!(
+        !d.contains("cancelled"),
+        "三态语义下说明不得再出现 cancelled\n{d}"
+    );
 }
 
 /// 机制事实里写的「记忆元数据只有这几个键」必须与解析器实际读的键**逐字一致**。

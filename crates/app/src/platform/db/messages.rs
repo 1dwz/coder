@@ -40,9 +40,13 @@ impl Db {
         let tool_args = crate::security::tokens::scrub_opt_text(msg.tool_args);
         let tool_result = crate::security::tokens::scrub_opt_text(msg.tool_result);
         let reasoning = crate::security::tokens::scrub_opt_text(msg.reasoning);
+        // goal 轮上下文（v4）：NULL = 非目标轮（`GoalContext` 是 Copy，取出不影响后续对 msg 的使用）。
+        let goal_id = msg.goal.map(|g| g.goal_id);
+        let goal_revision = msg.goal.map(|g| g.revision);
+        let goal_turn_id = msg.goal.map(|g| g.turn_id);
         conn.execute(
-            "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, images, kind, reasoning, created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, images, kind, reasoning, created_at, goal_id, goal_revision, goal_turn_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             rusqlite::params![
                 session_id,
                 msg.role,
@@ -60,7 +64,10 @@ impl Db {
                 msg.images,
                 msg.kind,
                 reasoning.as_deref(),
-                ts
+                ts,
+                goal_id,
+                goal_revision,
+                goal_turn_id
             ],
         )?;
         Ok(Message {
@@ -84,6 +91,9 @@ impl Db {
             images: msg.images.map(String::from),
             kind: msg.kind.map(String::from),
             reasoning,
+            goal_id: goal_id.map(String::from),
+            goal_revision,
+            goal_turn_id: goal_turn_id.map(String::from),
             created_at: ts,
         })
     }
@@ -542,7 +552,7 @@ impl Db {
     /// 那条消息不该以任何形式留在历史里（否则模型会看到「两种版本的我」）。
     ///
     /// 同时清掉派生状态：`runs`（那些轮次已不属于当前历史）、`run_events`、`run_inputs`、
-    /// `run_queue`、`session_todos`（清单里的进度引用了被删的步骤）、`session_goals`。
+    /// `run_queue`、`session_todos`（清单里的进度引用了被删的步骤）、`goal_state_records`。
     /// `sessions` / `settings` 不动。
     ///
     /// **被取代的历史要放回去**：压缩会把旧行标上 `superseded_by = 摘要行 id`（`load_history`
@@ -552,10 +562,10 @@ impl Db {
     /// 但接口是开放的——客户端直接传一个被压缩区间的 id 就能进这个分支。
     /// 所以与 `compactions` 审计记录同一条口径：**摘要没了就解除取代、过期审计就地删**。
     ///
-    /// **目标必须一并清**（与 `delete_session_rows` 同口径）：回退后目标若仍是 `active`，
-    /// 它记着的 `turns_used` 属于已被删除的轮次；而 `goal::stop::resume_active_goals` 是**空实现**
-    /// （重启不续跑），于是它会一直停在 active 直到用户手动 `/goal resume`——那时模型只能
-    /// 对着半截上下文往前跑。
+    /// **目标状态记录必须一并清**（与 `delete_session_rows` 同口径）：`goal_state_records`
+    /// 是 qwen Goal 的 transcript journal，恢复时从后往前找最新可解析的一条重建目标；
+    /// 回退删掉了那段轮次却留着记录，恢复出的目标就带着指向已删消息的 `after_message_id`
+    /// 游标（证据窗 `messages.id > after_message_id` 整个是空的）。
     ///
     /// 返回被删的消息条数。调用方必须先确认该会话没有活跃 run（截断正在跑的任务
     /// 会让内存里的上下文与库分叉）。
@@ -617,10 +627,11 @@ impl Db {
             "DELETE FROM session_todos WHERE session_id=?1",
             [session_id],
         )?;
-        // 目标（`session_goals`）：与 `delete_session_rows` 同一条口径——回退后历史里
-        // 已无那些轮次，留着 active 目标等于留一个用户没请求的自动执行。
+        // 目标状态记录（`goal_state_records`）：与 `delete_session_rows` 同一条口径——
+        // 回退后历史里已无那些轮次，留着记录等于留一个带旧 `after_message_id` 游标的
+        // 目标状态（恢复会从这些记录重建出指向已删轮次的目标）。
         tx.execute(
-            "DELETE FROM session_goals WHERE session_id=?1",
+            "DELETE FROM goal_state_records WHERE session_id=?1",
             [session_id],
         )?;
         // 摘要行若也被删了，靠它代表的那段历史就既不可见也没有替代品——把取代标记解掉，

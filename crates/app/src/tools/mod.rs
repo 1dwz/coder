@@ -306,6 +306,24 @@ impl BuiltinTools {
         self.tm.stats_for(session_id)
     }
 
+    /// 某后台任务是否仍在运行且属于该会话（Goal `update_goal(status="waiting")` 的判据）。
+    ///
+    /// 只认真实任务表：任务不存在 / 已终态 / 属于别的会话都返回 false——让模型「等」一个
+    /// 不存在或已经结束的任务，等于把 Goal 悬空在一个永远不会到的通知上。
+    pub fn is_background_task_running(&self, task_id: &str, session_id: &str) -> bool {
+        let Some(task) = self.tm.get(task_id) else {
+            return false;
+        };
+        if task.session_id.as_deref() != Some(session_id) {
+            return false;
+        }
+        let inner = task
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.is_active()
+    }
+
     /// 终止一个后台任务（HTTP 管理端点）。返回 `None` = 任务不存在。
     pub fn kill_background_task(&self, id: &str) -> Option<String> {
         let (found, msg) = self.tm.kill(id);

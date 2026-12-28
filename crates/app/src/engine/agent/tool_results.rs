@@ -32,7 +32,7 @@ use super::*;
 /// 返回 `false` 表示广播失败（DB 故障），调用方应以 error 收尾。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn persist_tool_results(
-    state: &AppState,
+    state: &SharedState,
     session_id: &str,
     sink: &RunSink,
     calls: &[crate::model::llm::ToolCall],
@@ -100,9 +100,13 @@ pub(crate) fn persist_tool_results(
         // （SSE 订阅端可从 DB 重放补齐），不会破坏历史。
         //
         // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要。
+        // 工具结果行也带 Goal 三列（证据窗按 goalContext 过滤；目标三工具的结果由
+        // evidence 层按工具名判为非证据）。
+        let goal_ctx = crate::engine::goal::run_goal_context(state, session_id, sink.run_id());
         let tool_msg_id = match state.db.insert_message(
             session_id,
-            NewMessage::tool_result(&call.id, &tool_name, &call.function.arguments, &result_text),
+            NewMessage::tool_result(&call.id, &tool_name, &call.function.arguments, &result_text)
+                .with_goal(goal_ctx.as_ref().map(|ctx| ctx.as_goal_context())),
         ) {
             Ok(m) => Some(m.id),
             Err(e) => {
@@ -166,8 +170,9 @@ pub(crate) fn persist_tool_results(
 /// 逐条落库并 push（与 tool 结果同序），保证 `msg_ids` 与 `messages` 仍严格等长；
 /// 随后回收超出保留上限的工具图片（当场做，不等小时级维护）。
 pub(crate) fn flush_tool_images(
-    state: &AppState,
+    state: &SharedState,
     session_id: &str,
+    run_id: &str,
     pending_images: Vec<(String, Vec<ImagePart>)>,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
@@ -177,6 +182,8 @@ pub(crate) fn flush_tool_images(
     }
     for (tool_name, tool_images) in pending_images {
         let note = format!("[工具 {tool_name} 返回图片，以下为图片内容]");
+        // 工具图片消息属于这一轮（user 角色的多模态输入）；带 Goal 三列与其他目标轮消息一致。
+        let goal_ctx = crate::engine::goal::run_goal_context(state, session_id, run_id);
         let img_msg_id = match state.db.insert_message(
             session_id,
             NewMessage {
@@ -186,6 +193,7 @@ pub(crate) fn flush_tool_images(
                 // 标成工具图片：这是它与用户上传的图**唯一**的结构化区别，
                 // 保留上限据此只回收前者（用户上传的图丢了回不来）。
                 kind: Some(crate::platform::db::TOOL_IMAGE_MESSAGE_KIND),
+                goal: goal_ctx.as_ref().map(|ctx| ctx.as_goal_context()),
                 ..NewMessage::default()
             },
         ) {

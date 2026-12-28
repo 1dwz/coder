@@ -166,36 +166,43 @@ async fn panic_后强制收尾并释放活跃位() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// panic 收尾必须和正常收尾承担**同一套责任**：队列推进、轮次计数清理、活跃位释放。
+/// panic 收尾必须和正常收尾承担**同一套责任**：落终态、**结算目标**、推进队列、释放活跃位。
 ///
 /// 旧实现只做「落终态 + 释放 entry」，于是那次 panic 的代价一直持续到进程重启：
 /// - 该会话的队列**永远不再推进**（`promote_queued_run` 只有两个调用点，都在别处），
 ///   用户看到的是「任务报错结束，排队中的下一条永远排队中」；
-/// - `AppState.turn_counts` 的键含 run id（永不复用），随 panic 次数**单调泄漏**，
-///   违反 7x24 的「长期存活的 HashMap 必须有清理」。
+/// - 本轮认领的 Goal 许可没结算：目标停在 active 却没人续跑（续跑闸门被那张许可挡住）。
 ///
-/// 反向对照：删掉 `finalize_panicked_run` 里的 `settle_after_run` 那一行 → 队列断言红；
-/// 删掉 `turn_budget::finish` → 计数断言红。
+/// 反向对照：删掉 `finalize_panicked_run` 里的 `settle_goal_turn` → 目标状态断言红；
+/// 删掉 `settle_after_run` 那一行 → 队列断言红。
 #[tokio::test]
-async fn panic_收尾必须推进队列并清掉轮次计数() {
+async fn panic_收尾必须结算目标并推进队列() {
     let (state, dir) = test_state("panic-finalize");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    // 造一个「本轮在目标下」的现场：目标 active，且本 run 持着 permit。
+    let svc = crate::engine::goal::service(&state);
+    svc.dispatch(
+        &state,
+        &sid,
+        crate::engine::goal::GoalControlRequest::Create {
+            objective: "把任务做完".into(),
+        },
+        false,
+    )
+    .unwrap();
     let run = db.create_run(&sid, "会 panic 的任务", None).unwrap();
     let sink = state
         .runs
         .ensure_active(&run.id, &sid)
         .expect("注册活跃 entry");
     db.update_run_status(&run.id, "running").unwrap();
-    // 造一个「本轮已计过轮次」的现场（模拟 panic 发生在轮次初始化之后）
-    turn_budget::note_completed(&state, &sid, &run.id);
-    assert_eq!(turn_budget::turn_count(&state, &sid, &run.id), 1);
+    assert!(
+        svc.begin_turn(&state, &sid, &run.id).is_some(),
+        "前提：本轮拿到了目标许可"
+    );
     // 队列里排着下一条
     db.enqueue_run(&sid, "排队任务", None).unwrap();
-    // 造一个「本轮已在跑」的目标槽现场：`run_exec` 的包装层把 `goal.end_turn` 放在
-    // `run_exec_inner(...).await` **之后**，panic 会直接从那里展开，跳过那一行。
-    state.goal.begin_turn(&sid);
-    assert!(state.goal.is_turn_running(&sid), "前提：本轮目标槽已占用");
 
     finalize_panicked_run(&state, &run.id, "模拟 panic", Some(&sink)).await;
 
@@ -205,24 +212,18 @@ async fn panic_收尾必须推进队列并清掉轮次计数() {
         "panic 仍必须落 error 终态"
     );
     assert_eq!(state.runs.active_count(), 0, "活跃位必须释放");
-    assert_eq!(
-        turn_budget::turn_count(&state, &sid, &run.id),
-        0,
-        "轮次计数必须清掉（不清就随 panic 次数单调泄漏）"
-    );
     assert!(
         db.list_queued_runs(&sid).unwrap().is_empty(),
         "队列必须被推进，不得停在「排队中」"
     );
     let latest = db.latest_run(&sid).unwrap().unwrap();
     assert_ne!(latest.id, run.id, "必须真的开出了下一条 run");
-    // 目标槽必须被关掉：`is_turn_running` 恒真会让该会话的 `/goal resume` 永久让位
-    // （`continue_if_idle_with` 在 `running == true` 处直接返回，既不建 run 也不登记
-    // `pending_kickoff`）——用户看到「Goal resumed」，随后一行都不跑，反复 resume 都一样。
-    // 反向对照：删掉 `finalize_panicked_run` 里的 `state.goal.end_turn(session_id)` → 本条红。
-    assert!(
-        !state.goal.is_turn_running(&sid),
-        "panic 收尾必须关掉目标槽的 active_turn，否则该会话的目标续跑永久让位"
+    // 目标结算：panic（error）→ 目标暂停（不暂停就会停在 active 且无人续跑）。
+    let snapshot = svc.get_snapshot(&state, &sid).unwrap();
+    assert_eq!(
+        snapshot.goal.as_ref().map(|g| g.status),
+        Some(crate::engine::goal::GoalStatus::Paused),
+        "panic 兜底必须把目标暂停（error → pause）"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -358,6 +359,10 @@ fn 宿主提示语不参与标题生成() {
         .find("first_round_is_host_prompt")
         .expect("找不到标题生成前的宿主提示语判据（改名后本判据失联）");
     let seg: String = src[pos..].chars().take(600).collect();
+    assert!(
+        src.contains("crate::engine::goal::is_continuation_prompt(&run.user_content)"),
+        "必须用续跑正文首行判据识别宿主续跑轮"
+    );
     assert!(
         seg.contains("goal_continuation"),
         "必须识别目标续跑轮:\n{seg}"

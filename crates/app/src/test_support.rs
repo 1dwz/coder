@@ -48,15 +48,13 @@ pub fn state_with_dir(dir: &Path) -> SharedState {
         residents: Arc::new(crate::platform::resident::ResidentRegistry::new()),
         data_dir: dir.to_path_buf(),
         goal: crate::platform::session_slot::GoalSlot::new(),
-        turn_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
+        active_todos: crate::platform::session_slot::TodoSlot::new(),
     });
     // 与 `boot.rs::bootstrap` 同构：登记「怎么启动一个 run」。
     //
-    // 为什么测试态也必须登记：`goal::engine` 的续跑经 `RunManager::spawn_run` 走这条回调；
-    // 不登记时续跑**必然**降级为不执行，于是「续跑真的开了一轮」这条路径在测试里
-    // 永远走不到——而那不是被测代码的行为。用 `agent::spawn_run` 与生产完全一致
-    // （它带 panic 兜底）。含 `Weak` 的理由同 `boot.rs::bootstrap`：避免
-    // `AppState → RunManager → 回调` 的引用环。
+    // 为什么测试态也必须登记：`background_inject` / `schedule` / `subagent` 开轮走这条回调；
+    // 不登记时它们会降级为「没启动」，于是一些走真实启动的路径在测试里永远走不到。
+    // 用 `agent::spawn_run` 与生产完全一致（带 panic 兜底）。
     {
         let weak = Arc::downgrade(&state);
         state.runs.set_spawn_hook(Arc::new(move |run_id| {

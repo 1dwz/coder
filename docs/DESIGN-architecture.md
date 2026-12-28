@@ -50,10 +50,10 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 
 | 子系统 | 子模块 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
-| 进程装配 | `boot/`：`app`、`mod`（run / bootstrap / maintenance）、`watch`、`runner`、`cli`；`platform/state`、`platform/paths`、`platform/session_slot` | 启动顺序、HTTP 应用接线、监听与防火墙、常驻任务、配置热重载巡检、重启恢复、参数分流；`session_slot` 是会话级进程内小槽（`AppState` 持有，`goal` 只经 `engine::goal::state` 存不透明载荷） | 不含业务判定 |
+| 进程装配 | `boot/`：`app`、`mod`（run / bootstrap / maintenance）、`watch`、`runner`、`cli`；`platform/state`、`platform/paths`、`platform/session_slot` | 启动顺序、HTTP 应用接线、监听与防火墙、常驻任务、配置热重载巡检、重启恢复、参数分流；`session_slot` 是会话级进程内不透明小槽（`AppState` 持有：`goal` = `GoalService`、`active_todos` = 活跃待办提醒存储；`platform` 不依赖 `engine`，防止成环） | 不含业务判定 |
 | HTTP 面 | `api/`：`routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `agents` / `chat` / `files` / `tasks` / `schedules` / `settings` / `mcp_plugins` / `prompt` / `polish` / `goal` / `hooks` / `health` / `catalog` / `tool_registry` / `webassets` / `respond`；`mod` 与 `table` 是装配点）、`respond`、`health/` | 解析请求、状态码分流、组装 DTO、健康读数 | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 跨层契约 | `contracts/`：`mod`（`ToolDef` / `ExecuteResponse` / `ImagePart`）、`event`（`ChatEvent` 与终态帧） | 只被依赖、不依赖业务：`event` 是 run 事件契约的唯一来源；`api::respond` 收口**业务层**响应形状，**抽取器与传输层**错误由 `boot::app::jsonify_extractor_errors` 改写成同一份 JSON 契约 | 不得长出业务依赖（`contracts -> platform::db` 即违约） |
-| 任务执行 | `engine/`：`engine/agent/`（轮次 / 工具轮 / 压缩 / 消息投影）、`runs/`（活跃注册表 / 事件出口）、`context/`、`engine/subagent/`、`ask` / `finish` / `todo`、`engine/goal/`、`schedule/`、`background_inject`、`verification`、`file_edits` | 活跃注册表、事件出口、轮次循环、上下文压缩；`subagent` 就是独立会话里的普通 run（六个工具 + 终态回注）；`schedule` 到点建一条普通 run；`file_edits` 记改动行数；`verification` 判「改了文件有没有真跑过」 | 不解析 HTTP；`subagent` 不得直接依赖 `agent`（派发经 `RunManager::spawn_run` 的登记回调）；交付读数不估算 |
+| 任务执行 | `engine/`：`engine/agent/`（轮次 / 工具轮 / 压缩 / 消息投影 / `goal_host` 目标宿主桥）、`runs/`（活跃注册表 / 事件出口）、`context/`、`engine/subagent/`、`ask` / `finish` / `todo`、`engine/goal/`（qwen Goal：协议 / 归约 / 运行时 / verifier / 证据窗 / journal 恢复 / 工具 / 命令）、`schedule/`、`background_inject`、`verification`、`file_edits` | 活跃注册表、事件出口、轮次循环、上下文压缩；`subagent` 就是独立会话里的普通 run（六个工具 + 终态回注）；`engine/goal` 让一轮 = 一个普通 run（`finish_turn` 结算、预算耗尽先 wind-down、模型提案由独立 verifier 按证据窗裁决、active 自动续跑）；`todo` 是覆盖式待办清单（三态 + 依赖保留 + 活跃提醒）；`schedule` 到点建一条普通 run；`file_edits` 记改动行数；`verification` 判「改了文件有没有真跑过」 | 不解析 HTTP；`subagent` 不得直接依赖 `agent`（派发经 `RunManager::spawn_run` 的登记回调）；交付读数不估算 |
 | 提示词 | `prompt/`：`builtin`（`Default.md` / `mechanism.md` / `roles/*.md`）、`rules/`（含 `builtin/base/`）、`memory`、`skills`、`commands`、`roles`、`identity`、`system`、`render`、`touched` | 模型每轮看到什么；装配只有一条路径：`builtin::SYSTEM_TEMPLATE` 把基础规则 / 身份 / 规则 / 记忆 / 能力清单 / 环境编排成 system；`touched` 是「上下文里的文件」的唯一实现，`agent` 与 `polish` 共用 | 不负责模型调用；基础规则只住 `prompt/rules/builtin/base/`；身份正文只装人格与工程准则 |
 | 模型调用 | `model/`：`llm/`、`thinking/`、`title`、`polish` | 发请求、切 SSE、重试与错误分类（`LlmError`）、token 估算、思考等级、会话标题、指令优化 | 不含业务规则；不知道会话状态机；`llm::tokens` 是 token 估算的唯一实现 |
 | 配置 | `config/`：`settings/`（含 `discovery`）、`session_models`、`session_roles` | 设置读写、模型发现、按会话解析模型与角色 | 不把解析结果复制成第二份事实 |
@@ -99,9 +99,9 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
   配对）→ 用 `CapabilitySnapshot` 重确认能力边界（工作区变了就重建下发集合，
   见 §3.1）→ 调 LLM 流式 → 有工具调用则 `execute_tool_round`，否则走「空轮/正文收尾」判定。
   **循环本身数轮次，但不按轮次掐断**：2026-11-26 删除了 `MAX_ROUNDS`（当时 120），
-  因为它把一次正常的多文件文档精简截断在第 121 轮、`error` 终态随即把 `/goal` 迁成 `blocked`。
+  因为它把一次正常的多文件文档精简截断在第 121 轮、`error` 终态随即把 active Goal 暂停（用户看到目标莫名停下）。
   成环由空轮追问 / `reasoning_only` 追问 / 断流续写各自有界，停下靠取消、`finish_task`
-  与目标的六个状态。护栏：`engine::agent::tests::主循环不得设轮次上限`。
+  与目标的五态（active / paused / blocked / usage_limited / complete）。护栏：`engine::agent::tests::主循环不得设轮次上限`。
   **工具轮结束后过 `engine::agent::stall_guard`**：同一调用 + 同一结果摘要连续 3 轮无新证据注入
   一次宿主提醒（临时 user 消息，不落库）、连续 6 轮以 `ChatEvent::error` 停止本轮；轮询 / 交互 /
   协调类工具豁免（「反复空转」的有界处置，不是轮次上限）。
@@ -140,21 +140,26 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 ### 3.4 收尾（`finalize_run`）顺序是强制的
 
 ```
-engine::goal::engine::after_run(...) → 终态事件 → db.finish_run_or_log(...)
-  → runs.finish(run_id) → promote_queued_run(...) →（队列为空且目标仍 active）
-    engine::goal::stop::kickoff_or_defer(...) → engine::goal::stop::flush_pending_kickoff(...)
+goal_host::settle_goal_turn(...) → 终态事件（Done / Cancelled）→ db.finish_run_or_log(...)
+  → runs.finish(run_id) → settle_after_run(promote_queued_run) → goal_host::resume_after_run(...)
+  → subagent::on_child_finished(...)
 ```
 
 `runs.finish` 必须早于队列推进：后者第一道守卫读的是**内存 entry**（«本会话已有活跃
 run 就让位»），提前推进会让新任务被静默跳过，表现是「队列永不动、侧栏标记常亮」。
 
-目标记账要先于终态事件：它也会往本 run 的事件流里写 `GoalUpdated`，而 `finish_run`
-会把重型事件裁掉、只留 outcome 摘要——终态之后写目标事件会落在「终态已宣告、事件还在
-继续」的非法时序上。续跑则相反，必须在活跃 entry 释放**之后**、且队列真没动时才建。
-收尾前的 Stop 判定（`engine::goal::stop::stop_decision`）是另一条路径：目标仍 active 时它返回
-`deny`，让 `run_exec` 在同一 run 内继续下一迭代——不经过 `finalize_run`。
- 停止按钮会把 active 目标迁成 `paused`（`api::routes::runs::cancel_run` 直接迁 + 发原文提示，
-`after_run` 按请求开头的快照兜底；判据与全部迁移表见 `docs/DESIGN-goal.md` §2.3）。
+**目标结算要先于终态事件**（`engine::agent::goal_host::settle_goal_turn`）：`done` → `finish_turn`
+（写 `goal_state` 记录并广播 `ChatEvent::GoalState`；验证最长 await 120s，期间本 run 仍占活跃位）；
+`cancelled` / `error` 且目标 active → `dispatch(Pause)`；未持 permit 只摘掉残留排队键。而
+`finish_run` 会把重型事件裁掉、只留 outcome 摘要——终态之后写目标事件会落在「终态已宣告、
+事件还在继续」的非法时序上。`finalize_panicked_run` 同样先按 `error` 结算目标再落终态。
+
+**续跑在活跃 entry 释放之后重排**（`goal_host::resume_after_run` → `GoalService::resume_continuation`）：
+`finish_turn` 里排定的下一轮续跑若撞上会话正忙（本 run 仍 running / 刚 promoted 的用户 run
+是 pending），会先走 `defer_continuation_start` 延后；队列真的推进了用户 run 时它优先
+（起跑时 `begin_turn(run_id)` 认领新许可），`resume_after_run` 只负责把被延后的续跑再排一次。
+取消不再由 `api::routes::runs::cancel_run` 直接暂停目标（它只发取消信号），统一由收尾结算
+按 `cancelled` → 暂停（判据与全部迁移表见 `docs/DESIGN-goal.md` §5）。
 
 `finalize_run` 同时用 `sink.last_error()` 落 `runs.error`，所以**任何**终止路径都必须
 先 emit 一条带原因的 error 事件，否则用户看到的是「任务莫名中断、没有原因」。
@@ -210,7 +215,8 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 
 `AppState`（`platform/state.rs`）经 `Arc` 共享，字段都是**进程级单例**：
 `db`、`runs`（RunManager）、`tools`、`mcp`、`plugins`、`http`、`tool_schema_cache`、
-`residents`、`data_dir`。
+`residents`、`data_dir`、`goal`（`GoalSlot`：`GoalService` 不透明槽）、`active_todos`（`TodoSlot`：
+活跃待办提醒存储不透明槽）。
 
 反向的约定同样重要——**每请求/每任务**创建、不进 `AppState` 的东西：
 `RunSink`（每 run 一个事件出口）、`ToolContext`（每工具调用的带外上下文）、
@@ -262,8 +268,9 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 **常驻任务不在 bootstrap 拉起**。
 
 回到 `main` 后：绑监听（端口占用直接失败退出，不消耗恢复次数）→ `ensure_token`（口令）→
-合并路由并挂鉴权门 → `recover_after_restart`（`recover_runs` + `resume_active_goals`，后者与 Qoder
-一致是空实现：目标不随重启自动续跑）→ `activate`（拉起维护 / 模型同步 / 定时任务 / MCP watch /
+合并路由并挂鉴权门 → `recover_after_restart`（`recover_runs` + 目标恢复：对 `goal_state_records`
+有记录且**按库判没有活跃 run** 的会话 `bind_host` + `restore`，active Goal 由 `bind_host` 的
+`queue_continuation` 自动续跑；有活跃 run 的会话让位给那条 run）→ `activate`（拉起维护 / 模型同步 / 定时任务 / MCP watch /
 插件 watch 五个常驻任务）→ `spawn_lan_supervisor`（第六个常驻任务）→ `serve_swappable` 进入 accept 循环。
 
 ### 6.2 非典型的 HTTP 服务：`serve_swappable`

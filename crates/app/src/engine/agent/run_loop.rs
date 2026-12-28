@@ -20,23 +20,44 @@ pub(super) async fn run_exec(
     user_content: &str,
     sink: &RunSink,
 ) -> Option<String> {
-    let out = run_exec_inner(state, session_id, user_content, sink).await;
-    // **收尾补记「最后一段」**：循环里每个轮边界已经把（上一下记账点→那时刻）累进
-    // `run_seconds`（见下方 `reset_wall_clock_mark`）。这里补的是「最后一个轮边界到此刻」。
-    //
-    // **必须用记账点，不能用 `sink.elapsed_secs()`**：后者是**整段 run**（从 entry 注册起算），
-    // 拿它补最后一笔会把已经逐轮累加过的时间再算一遍——实测取消 / error 路径下
-    // `run_seconds` ≈ 真实的 2 倍（10 分钟的 run 记成 19 分钟），预算提示与完成回执跟着全错
-    // （2026-12 对抗审查 P2）。放在这里而不是 `after_run`：这里对**所有**退出路径都生效。
-    let since = sink.wall_clock_mark();
-    if let Err(e) = crate::engine::goal::manager::account_wall_clock(&state.db, session_id, since) {
-        tracing::warn!(session = %session_id, "目标墙钟收尾记账失败，最后一段未计入: {e:#}");
-    }
-    state.goal.end_turn(session_id);
-    out
+    run_exec_inner(state, session_id, user_content, sink).await
 }
 
-/// [\`run_exec\`] 的本体；返回前由包装层清掉本轮起点（配对 \`GoalSlot::begin_turn\`）。
+/// 本轮工具调用里是否含队友六工具之一（`request_teammate` / `assign_task` /
+/// `wait_teammate` / `list_teammates` / `dismiss_teammate` / `get_teammate_transcript`）。
+///
+/// 命中即在本轮工具结果边界**强制**刷新活跃待办提醒（qwen：顶层 `Agent` 工具结果
+/// 返回意味着委派推进了计划，而父会话只挣到 1 个工具轮，3 轮节流不会自然到期）。
+fn round_contains_teammate_tool(calls: &[crate::model::llm::ToolCall]) -> bool {
+    const TEAMMATE_TOOLS: [&str; 6] = [
+        crate::engine::subagent::REQUEST_TOOL,
+        crate::engine::subagent::ASSIGN_TOOL,
+        crate::engine::subagent::WAIT_TOOL,
+        crate::engine::subagent::LIST_TOOL,
+        crate::engine::subagent::DISMISS_TOOL,
+        crate::engine::subagent::TRANSCRIPT_TOOL,
+    ];
+    calls.iter().any(|call| {
+        let canonical = canonical_tool_name(&call.function.name);
+        TEAMMATE_TOOLS.contains(&canonical.as_str())
+    })
+}
+
+/// 本轮工具结果里是否有 `terminateTurn: true`（qwen `ToolResult.terminateTurn` 的宿主消费点）。
+///
+/// 工具结果在 tool 消息内容里是 pretty JSON（`tool_results.rs` 序列化）；只看顶层键。
+/// 消费点在工具轮之后、`finish_task` 收尾分支的同一个判断里：命中即按「本轮到此结束」收尾，
+/// 不再继续问 LLM（否则 `update_goal` 的 readyForVerification / waiting 收不到效果）。
+fn tool_round_terminates_turn(round: &[ChatMessage]) -> bool {
+    round
+        .iter()
+        .filter(|m| m.role == "tool")
+        .filter_map(|m| m.content.as_deref())
+        .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .any(|value| value.get("terminateTurn").and_then(|b| b.as_bool()) == Some(true))
+}
+
+/// [`run_exec`] 的本体。
 async fn run_exec_inner(
     state: &SharedState,
     session_id: &str,
@@ -62,15 +83,6 @@ async fn run_exec_inner(
     // 读一次而不是每轮：hook 配置是**工作区级事实**，改它属于「下个任务生效」那一档
     // （与规则 / 记忆 / 命令同一口径）。真要跑长任务中途改 hook，重开一次任务即可。
     let hooks = crate::integrations::hooks::HookSet::load(&cwd);
-    // 「一次请求」的起点（Qoder \`writtenAt\`）：每次进入本函数（含 Stop 判定 deny 之后的
-    // 续跑轮）重新起算。目标计时在 \`goal::manager::account_wall_clock\` 里累进库列。
-    state.goal.begin_turn(session_id);
-    // 目标耗时记账点归 `sink` 所有（同一个 run 的读数只有一个作者）：`RunEntry` 里那份
-    // 由 `started_at` 初始化，此处对齐到 `begin_turn` —— 两者只差构造循环的那几毫秒。
-    sink.reset_wall_clock_mark();
-    // 请求开头是否在目标模式下（Qoder hook 上下文的 `goalActive` / `goalId`）在
-    // `spawn_run` 注册活跃位时已经取过——这里**不**再取：覆盖它会把「取消先于执行」
-    // 那条路径的取值换成执行时的（那时 Stop 判定可能已把 complete 的目标删掉）。
     // 工作区目录不存在 ⇒ 本轮只读（判据唯一实现见 [`crate::workspace::workspaces::dir_exists`]）。
     // 任务创建后目录被删、排队中的任务、恢复的旧 run 都在这里兜住：只判创建时不够，
     // 因为这些任务的相对路径基准已经失效，却仍握着写类工具——`write_file` 的
@@ -113,6 +125,18 @@ async fn run_exec_inner(
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(state, session_id).await;
     let Some((mut cfg, mut model_identity)) = llm_cfg else {
+        // 目标轮遇上 mock 路径：未配置 LLM 时目标永远推不动，续跑会变成「建 run → mock 回复
+        // → done → 再续跑」的死循环（每轮零 token，预算永远不满；实测旧版 mock 自激 350+ 轮）。
+        // 所以本路径若持有目标许可，先把目标暂停在该原因上，让用户配好模型后 `/goal resume`。
+        if crate::engine::goal::turn_permit(state, session_id, sink.run_id()).is_some() {
+            super::goal_host::pause_active_goal_for(
+                state,
+                session_id,
+                &crate::engine::goal::protocol::goal_pause_reason_for_failure(
+                    "未配置 LLM，无法自动推进目标；请配置模型后 /goal resume",
+                ),
+            );
+        }
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
@@ -155,6 +179,18 @@ async fn run_exec_inner(
             return None;
         }
     };
+    // 本 run 是否由「后台任务通知 / 子代理结果注入」驱动（qwen 自动 turn 的对应物）：
+    // 看本轮起始 user 消息的 `kind`（`background_inject::start_new_round` 落的那种）。
+    // 它是活跃待办提醒的强制刷新场景之一（见工具轮边界处）。
+    let run_injection_driven = history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .and_then(|m| m.kind.as_deref())
+        .is_some_and(|kind| {
+            kind == crate::platform::db::BACKGROUND_TASK_MESSAGE_KIND
+                || kind == crate::platform::db::SUBAGENT_RESULT_MESSAGE_KIND
+        });
     // 本会话的技能作用域：解析一次、全程复用（`/技能名` 注入与文件触发的技能注入都看它）。
     let skill_scope = crate::prompt::skills::resolve_scope(&state.db, &cwd, Some(session_id));
     // 本会话内**工具读写过的文件**（相对工作区、正斜杠）：规则 `globs` 档与文件触发的
@@ -214,7 +250,7 @@ async fn run_exec_inner(
         }
         if let Some(text) = decision.context_text() {
             // 追加上下文只进**本次请求**、不落库：它是 hook 对「这一轮」的判断，
-            // 刷新后不该作为「用户说过的话」重放（与 goal_steer / 续写提示同一口径）。
+            // 刷新后不该作为「用户说过的话」重放（与续写提示同一口径）。
             if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
                 let base = m.content.clone().unwrap_or_default();
                 m.content = Some(format!("{base}\n\n[hook 追加上下文]\n{text}"));
@@ -257,24 +293,6 @@ async fn run_exec_inner(
     // live 里一份），且中间可能夹着插入的气泡。所以拼接落库时必须把这些块一并报成
     // 「已并入这一行」。
     let mut carry_blocks: Vec<String> = Vec::new();
-    // 目标预算耗尽提示：在**下一个轮边界**注入（见 `persist_usage` 的调用点）。
-    //
-    // 为什么不在记账那一瞬直接 push：那时 assistant(tool_calls) 刚发出、工具结果还没回，
-    // 插一条 user 消息会插进「调用 → 结果」配对中间，上游直接 400。在轮边界统一注入
-    // （与补入输入同一个位置）则不破坏任何配对。
-    let mut goal_steer: Option<String> = None;
-    // turn-budget 提醒（Qoder `Yfo`）：本 run 的 `turnCount` 从 0 起算，每完成一次模型回答
-    // 加一；原文在**发请求之前**用当前 `turnCount` 算提醒，所以第一轮（0）拿到 `Zne`
-    // 指引、第二轮（1）起拿到 `Kne` 读数。注入位置与 `goal_state` 附件、补入输入同一处
-    // 轮边界（紧贴在 assistant(tool_calls) 之后插会把调用与结果拆开）。
-    //
-    // 为什么按 run 计数而非按请求（原文 `turnCount` 也是每次 run 从 0 起）：`Zne` 只发一次，
-    // 续跑轮必须看到累计值，否则每一轮都重新发一遍「This run has a turn budget」。
-    super::turn_budget::reset(state, session_id, sink.run_id());
-    // 上一次注入时用的 `turnCount`（Qoder `zfo` 的 `e !== i.turnCount` 判据）：同一轮内重进
-    // 轮边界（空轮追问 / 续写提示）不再重发同一条提醒——它已经在 `messages` 里了，重发只会
-    // 让同一段正文出现两遍。
-    let mut turn_injected: Option<u64> = None;
     // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
     let mut empty_round_retried = false;
     // 模型只吐正文、未调用 finish_task 就停下来：追问一次，要求它继续干活或显式结束。
@@ -321,13 +339,9 @@ async fn run_exec_inner(
 
     // Stop hook（**外部脚本**）：本轮即将收尾时问一次用户配置的 hook。
     //
-    // 拒绝 = 「现在还不能收尾」，把理由作为下一条 user 消息**继续本轮**——与 `/goal` 的
-    // Stop 判定同一处置（那边是内部目标，这边是用户脚本）。区别只有一处：这里必须先看
-    // 是否有计数余量（[`crate::integrations::hooks::MAX_STOP_CONTINUATIONS`]），否则用户脚本写错条件
-    // 就让任务永不结束，而界面上只是「一直在跑」。
-    //
-    // 位置在 `stop_check!()` **之前**：外部脚本与内部目标都可能要求继续，两者的顺序不影响
-    // 正确性（任一拒绝就继续），但「先问用户脚本」更符合直觉——用户配置的优先级高于内置目标。
+    // 拒绝 = 「现在还不能收尾」，把理由作为下一条 user 消息**继续本轮**。
+    // 这里必须先看是否有计数余量（[`crate::integrations::hooks::MAX_STOP_CONTINUATIONS`]），
+    // 否则用户脚本写错条件就让任务永不结束，而界面上只是「一直在跑」。
     macro_rules! stop_hooks {
         ($last:expr) => {{
             if !hooks.is_empty() && stop_hook_continues < crate::integrations::hooks::MAX_STOP_CONTINUATIONS {
@@ -347,7 +361,7 @@ async fn run_exec_inner(
                         "Stop hook 拒绝收尾，注入理由继续本轮: {reason}"
                     );
                     // 宿主文本、不落库：它是 hook 对**这一轮**的指令，刷新后不该作为
-                    // 「用户说过的话」回放（与 goal_steer / 续写提示同一口径）。
+                    // 「用户说过的话」回放（与续写提示同一口径）。
                     messages.push(ChatMessage::text(
                         "user",
                         format!("[Stop hook] 现在还不能收尾：{reason}"),
@@ -359,59 +373,10 @@ async fn run_exec_inner(
         }};
     }
 
-    // Stop 判定（Qoder \`goal-loop-stop\`）：本请求即将以 finish_task / 正文收尾，先问一次目标。
-    //
-    // \`Deny\` = 目标仍 active：把宿主提示作为下一条 user 消息**继续本轮**（Qoder 的
-    // \`retryAsStopHook\`/\`after_hook_continuation\`），不退出 run；\`Allow\` 才真的收尾。
-    //
-    // 提示是宿主文本，不落库（与 \`goal_steer\` / 续写提示同一口径：刷新后不应作为
-    // 「用户说过的话」重放）。
-    //
-    // **deny 后不要重置记账点**（2026-12 对抗审查 P3）：那会让「本轮开头到 deny 那一刻」
-    // 那一段永久丢失（一次 45 s 的轮次下次从 0 起算），目标触顶暂停或正常完成时系统性少记。
-    // 记账点只在下一次轮首由 `reset_wall_clock_mark` 一次性推进并记掉上一段，本处不能动它。
-    macro_rules! stop_check {
-        () => {{
-            let decision = crate::engine::goal::stop::stop_decision(
-                state,
-                session_id,
-                sink,
-                Some(sink.wall_clock_mark()),
-            );
-            if let Some(text) = decision.injection {
-                    tracing::info!(
-                        run = %sink.run_id(),
-                        kind = decision.continuation_kind,
-                        turns = decision.turns_used,
-                        "目标仍 active：Stop 判定 deny，注入续跑提示继续本轮"
-                    );
-                    messages.push(ChatMessage::text("user", text));
-                    msg_ids.push(None);
-                    // 不重置记账点（见 `stop_check` 上方注释）：下一轮轮首会一次性记掉。
-                    continue;
-                }
-            }
-        };
-    }
-
-    // 每轮注入 `goal_state` 附件（Qoder `Lmo` → `qne`）：仅当目标 `active`。
-    //
-    // 它是**临时消息**（不落库，msg_ids 记 None）：宿主对「本轮」的事实陈述，刷新后由
-    // 目标行本身重建，不该作为「用户说过的话」出现在历史里。
-    macro_rules! inject_goal_state {
-        () => {
-            if let Ok(Some(goal)) = crate::engine::goal::manager::refresh(&state.db, session_id) {
-                if goal.is_active() {
-                    let text = crate::engine::goal::prompt::goal_state_attachment(
-                        &goal,
-                        &crate::platform::clock::now_rfc3339(),
-                    );
-                    messages.push(ChatMessage::text("user", text));
-                    msg_ids.push(None);
-                }
-            }
-        };
-    }
+    // Stop 判定（旧 Qoder `goal-loop-stop` 已在 2026-12 删除）：新 Goal 系统是「一轮一个 run」
+    // ——run 结束后由运行时 `finish_turn` 结算、再由宿主开下一轮续跑，不在同一 run 内折返。
+    // 形成对照的是：本仓的「重复空转」防护只剩外部 Stop hook、空轮追问、续写上限与
+    // 重复工具调用守卫（stall_guard）这几道有界处置。
 
     loop {
         // 模型**每个工具轮重新确认**（热切换）：细节见 `model_sync` 的模块文档。
@@ -500,40 +465,6 @@ async fn run_exec_inner(
         if !inject_pending_inputs(state, session_id, &cwd, sink, &mut messages, &mut msg_ids) {
             return None; // DB 故障：以 error 收尾
         }
-        // 目标预算刚耗尽：让模型知道（收尾这一轮，别开新工作）。临时消息不落库——
-        // 它是宿主对**这一轮**的收尾指令，刷新后不该作为「用户说过的话」回放。
-        // 目标 wall-clock：每轮请求前把自上次记账以来走过的秒数累进目标的 `run_seconds`
-        // （Qoder \`wallClockLastAccountedAt\` 的口径；只对 active 目标累加）。
-        {
-            let since = sink.reset_wall_clock_mark();
-            // 记账失败只少记时长（下一轮会从新的起点继续），不终止本轮；但必须留痕。
-            if let Err(e) =
-                crate::engine::goal::manager::account_wall_clock(&state.db, session_id, since)
-            {
-                tracing::warn!(session = %session_id, "目标墙钟记账失败，本轮时长未计入: {e:#}");
-            }
-        }
-        // 每轮 `goal_state` 附件（Qoder `Lmo`）：位置与补入输入同处轮边界。
-        inject_goal_state!();
-        // turn-budget 提醒（Qoder `Yfo`）：按**当前**已完成轮数算，第二轮起是剩余轮次读数。
-        // 临时的 user 消息不落库（`msg_ids` 记 `None`），刷新后由时间线重建。
-        if let Some(cfg) = super::round_support::load_model_cfg(state, session_id) {
-            let turn = super::turn_budget::turn_count(state, session_id, sink.run_id());
-            let steer = if turn_injected == Some(turn) {
-                None
-            } else {
-                turn_injected = Some(turn);
-                super::turn_budget::reminder_messages(&cfg, turn)
-            };
-            if let Some(steer) = steer {
-                messages.push(ChatMessage::text("user", steer));
-                msg_ids.push(None);
-            }
-        }
-        if let Some(steer) = goal_steer.take() {
-            messages.push(ChatMessage::text("user", steer));
-            msg_ids.push(None);
-        }
         // 能力边界**每个工具轮重新确认**：改了模式（设置页「模式」分区保存也算）、工作区被删，
         // 从这一轮起立即生效——下发集合与执行拒绝同时收紧。
         // 位置在注入之后、组装请求之前：此刻重建的 `schemas` 才是本次请求真正下发的那一份。
@@ -613,13 +544,10 @@ async fn run_exec_inner(
         .await
         {
             Some(m) => m,
-            // 结果未知（DB 故障或错误已上报）：这一轮**不**算进 `turnCount`
-            // （原文 `Yfo` 在 `runTurn` 正常返回之后才推进计数）。
+            // 结果未知（DB 故障或错误已上报）：本轮以失败收尾，由 finalize 的
+            // `settle_goal_turn` 把目标暂停（error）而不是当一次完成的 Goal 轮。
             None => return None,
         };
-        // 一条**完整**的模型回答：`turnCount += 1`（Qoder 每轮请求返回后推进）。下一个轮边界
-        // 读到的就是这个新值——第二轮拿到 `Kne(23)`，与原文一致。
-        super::turn_budget::note_completed(state, session_id, sink.run_id());
         let truncated = finish_reason.as_deref() == Some("length");
         // 上游没给出结束信号就断流（`llm::spawn_stream_reader` 投递 Incomplete）。
         // 与截断同类处置（都不能当成模型说完了），但提示文案不同：
@@ -684,10 +612,15 @@ async fn run_exec_inner(
                         return None;
                     }
                 };
+                // 目标轮的 assistant 行也带 Goal 三列（证据窗只收与当前 Goal 匹配、
+                // 且 goalContext 合法的记录）。
+                let goal_ctx =
+                    crate::engine::goal::run_goal_context(state, session_id, sink.run_id());
                 let assistant_msg = state.db.insert_message(
                     session_id,
                     NewMessage::assistant_calls(message.content.as_deref(), &calls_json)
-                        .with_reasoning(reasoning.as_deref()),
+                        .with_reasoning(reasoning.as_deref())
+                        .with_goal(goal_ctx.as_ref().map(|ctx| ctx.as_goal_context())),
                 );
                 if let Err(e) = &assistant_msg {
                     // 入库失败：内存 messages 仍回填，但后续 tool 结果入库后 DB 里只有 tool 无 assistant
@@ -696,15 +629,7 @@ async fn run_exec_inner(
                         "assistant(tool_calls) 入库失败（DB 故障？），下次会话将自愈游离 tool: {e}"
                     );
                 }
-                if let Some(steer) = persist_usage(
-                    state,
-                    session_id,
-                    usage.as_ref(),
-                    assistant_msg.as_ref().ok(),
-                    sink,
-                ) {
-                    goal_steer = Some(steer);
-                }
+                persist_usage(state, usage.as_ref(), assistant_msg.as_ref().ok());
                 // 广播「正文/思考已成历史行」：前端据此把本轮 live 块换成 `rows` 里的这一行。
                 //
                 // 必须在这里发（紧随落库），不能等整轮工具跑完：这两块的内容此后**只**由
@@ -749,6 +674,31 @@ async fn run_exec_inner(
                 {
                     return None; // DB 故障：以 error 收尾
                 }
+                // **活跃待办提醒**（qwen active-todo-context）：清单还有未完成项时，每
+                // `ACTIVE_TODO_REMINDER_REFRESH_TURNS` 个工具轮把提醒作为宿主临时 user
+                // 消息插入上下文（不落库：`msg_ids` 记 None）。位置与下面 stall_guard 的
+                // 临时提醒一致——在工具结果之后追加，不破坏 assistant(tool_calls) → tool 配对。
+                //
+                // 强制刷新（跳过 3 轮节流）：① 本批工具含队友六工具之一（qwen 顶层 Agent
+                // 结果返回时强制）；② 本 run 由后台任务通知 / 子代理结果注入驱动（qwen
+                // 自动 turn 的强制注入）。两者都要立刻看到提醒并把节流计数清零。
+                {
+                    let reminder_force =
+                        round_contains_teammate_tool(calls) || run_injection_driven;
+                    if let Some(reminder) = crate::engine::todo::take_active_todo_reminder(
+                        state,
+                        session_id,
+                        reminder_force,
+                    ) {
+                        tracing::info!(
+                            run = %sink.run_id(),
+                            forced = reminder_force,
+                            "活跃待办提醒已注入（宿主临时消息，不落库）"
+                        );
+                        messages.push(ChatMessage::text("user", reminder));
+                        msg_ids.push(None);
+                    }
+                }
                 // **重复工具调用守卫**（`stall_guard`）：模型反复用同一参数调同一工具、结果也
                 // 一模一样时，先注入一条宿主提醒；仍不回头则如实停止本轮——与空轮追问 / 续写
                 // 配额同属「反复空转」的有界处置，不是按轮次掐断正常任务。
@@ -784,12 +734,18 @@ async fn run_exec_inner(
                 }
                 // 收尾边界上仍有未注入的补入输入 → 先注入再继续本轮（判据与说明见 `inject_before_finish!`）
                 inject_before_finish!();
+                // qwen `ToolResult.terminateTurn`：`update_goal` 报告 `readyForVerification`
+                // （或 `waiting` 被接受）时本轮必须到此结束——模型被明确要求「不要再写正文」。
+                // coder 的循环只在「final answer / finish_task」收尾；不消费这个标志的话，模型
+                // 会被追问续写 / 继续调工具，在 verifier 裁决前先产出「已完成」正文或交付卡。
+                let round_terminate_turn =
+                    tool_round_terminates_turn(&messages[round_tool_start..]);
                 // finish_task 的显式收尾优先于正文：模型成功调用它，本轮就在这里结束。
                 //
                 // **不再有 summary**（2026-11 删除）：结论由工具结果行里的 `blocks` 承载，
                 // 前端按 DSL 渲染成结论卡；Done 事件只带上模型本轮写过的正文，不再用一句
                 // 摘要顶替它。用户读到的过程与卡片都在，没有任何一段被浓缩或折叠。
-                if last_finish_result(&messages).is_some() {
+                if last_finish_result(&messages).is_some() || round_terminate_turn {
                     // **carry 必须在这里一起消费**（2026-11-21 修）。
                     //
                     // `carry` 是「之前某轮被截断 / 断流时已经流式交付给前端、但没有落成
@@ -803,9 +759,9 @@ async fn run_exec_inner(
                     // 1. **新行必须排在本轮 assistant 行之前**（`persist_carry` 的 `before`）。
                     //    它是新插入的、id 最大，按 id 追加会让 F5 后的顺序变成
                     //    「本轮正文 → 结论卡 → 更早的半截」，与流式期相反。
-                    // 2. **落库失败也照常走下面的 `stop_check!()`**：收尾分支曾在这里
+                    // 2. **落库失败也要继续走 `stop_hooks!` 与返回**：收尾分支曾在这里
                     //    `None => return`，于是「carry 只是纯空白」或「DB 写失败」这两种
-                    //    **本可以继续跑**的情形会绕过 `/goal` 的 Stop 判定，目标被静默终止。
+                    //    **本可以继续跑**的情形会绕过外部 Stop hook。
                     let text = message.content.clone().unwrap_or_default();
                     // `Done.text` 的契约是「**本轮正文**的权威全文」——**不带 `carry` 前缀**。
                     //
@@ -819,13 +775,14 @@ async fn run_exec_inner(
                         let earlier = std::mem::take(&mut carry);
                         let absorbed = std::mem::take(&mut carry_blocks);
                         let anchor = assistant_msg.as_ref().ok().map(|m| m.id);
-                        if let Some(id) = persist_carry(state, session_id, &earlier, anchor) {
+                        if let Some(id) =
+                            persist_carry(state, session_id, sink.run_id(), &earlier, anchor)
+                        {
                             emit_block_persisted(sink, id, &absorbed);
                         }
                         delivered = format!("{earlier}{text}");
                     }
                     stop_hooks!(&delivered);
-                    stop_check!();
                     return Some(text);
                 }
                 continue; // 带着工具结果继续问 LLM
@@ -948,6 +905,7 @@ async fn run_exec_inner(
         let assistant_msg = if text.is_empty() && reasoning.is_none() {
             Ok(None)
         } else {
+            let goal_ctx = crate::engine::goal::run_goal_context(state, session_id, sink.run_id());
             state
                 .db
                 .insert_message(
@@ -957,6 +915,7 @@ async fn run_exec_inner(
                         // 正文为空时写 NULL 而不是空串：`None` 与「确实有正文」可区分，
                         // 前端据此不渲染空气泡。
                         content: (!text.is_empty()).then_some(text.as_str()),
+                        goal: goal_ctx.as_ref().map(|ctx| ctx.as_goal_context()),
                         ..NewMessage::default()
                     }
                     .with_reasoning(reasoning.as_deref()),
@@ -980,15 +939,11 @@ async fn run_exec_inner(
             persisted.extend(std::mem::take(&mut carry_blocks));
             emit_block_persisted(sink, m.id, &persisted);
         }
-        if let Some(steer) = persist_usage(
+        persist_usage(
             state,
-            session_id,
             usage.as_ref(),
             assistant_msg.as_ref().ok().and_then(|m| m.as_ref()),
-            sink,
-        ) {
-            goal_steer = Some(steer);
-        }
+        );
         messages.push(ChatMessage {
             role: "assistant".into(),
             content: Some(text.clone()),
@@ -1035,17 +990,15 @@ async fn run_exec_inner(
             "追问后模型仍以正文收尾（未调用 finish_task），按完成结束任务"
         );
         stop_hooks!(&text);
-        stop_check!();
         return Some(text);
     }
 
-    // 本函数任一路径返回前清掉本轮起点（配对 \`GoalSlot::begin_turn\`）。
     // 循环内所有退出都是 `return`（无 `break`），故此处不可达；保留一个带原因的收尾
     // 以防未来引入 `break` 时静默停住任务。
     //
     // **循环不设轮次上限**（2026-11-26 删除了 `MAX_ROUNDS`：它把一次正常的长任务截断成
-    // error，进而把 `/goal` 迁成 blocked）。退出只由取消、finish_task、以及各类
-    // 「环境没送完 / 模型只想不写」的有界追问负责，它们都走 `return`，不影响本段结论。
+    // error）。退出只由取消、finish_task、以及各类「环境没送完 / 模型只想不写」的有界追问
+    // 负责，它们都走 `return`，不影响本段结论。
     #[allow(unreachable_code)]
     {
         let _ = sink.emit(&ChatEvent::error(

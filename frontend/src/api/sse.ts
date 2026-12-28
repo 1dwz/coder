@@ -290,7 +290,7 @@ export function applyEvent(
     case 'session_title':
       effects.push('sessions', 'title')
       break
-    case 'goal_updated':
+    case 'goal_state':
       effects.push('goal')
       break
     case 'retry':

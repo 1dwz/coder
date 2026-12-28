@@ -162,9 +162,12 @@ pub(crate) async fn inject_triggered_skills(
                 return false;
             }
         };
-        let row = state
-            .db
-            .insert_message(session_id, NewMessage::assistant_calls(None, &calls_json));
+        let goal_ctx = crate::engine::goal::run_goal_context(state, session_id, sink.run_id());
+        let row = state.db.insert_message(
+            session_id,
+            NewMessage::assistant_calls(None, &calls_json)
+                .with_goal(goal_ctx.as_ref().map(|ctx| ctx.as_goal_context())),
+        );
         if let Err(e) = &row {
             tracing::error!(
                 skill = %skill.name,

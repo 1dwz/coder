@@ -230,3 +230,183 @@ fn 封闭集合必须拒写非法值() {
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// v3 → v4：Goal 存储从 Qoder 单行表换成 qwen transcript journal，`messages` 追加 goal 上下文三列。
+///
+/// 守的失败模式：迁移链走到 v4 却漏了建 `goal_state_records` / 漏了给 `messages` 追加三列 /
+/// 没删旧 `session_goals` 或废弃设置键 `goal_max_token_budget`——全新安装一切正常，只有
+/// 老用户升级后缺表缺列（目标一写就 `no such table` / 读消息 `no such column`），或旧 Qoder
+/// 表与废弃设置一直留在库里。
+///
+/// 夹具是「全新库抹掉 v4 增量 + 造回旧 Qoder 目标表与旧设置行」再 `Db::open`：走的是生产迁移
+/// 路径（`migrations::prepare` → `run_chain`），无测试专用后门。
+///
+/// 反向对照：删掉 `step_v3_to_v4` 里任一条 ALTER（或建表 / DROP / DELETE）→ 对应断言红。
+#[test]
+fn v3升级到v4建目标日志表并加消息目标列() {
+    let dir = std::env::temp_dir().join("coder-test-upgrade-v3-v4");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 先按当前代码建一个全新库并写入真数据，再把它降回 v3 形状。
+    let (sid, msg_id) = {
+        let db = crate::platform::db::Db::open(&dir).unwrap();
+        let s = db.create_session("D:/upgrade-v3-v4").unwrap();
+        let m = db
+            .insert_message(
+                &s.id,
+                crate::platform::db::NewMessage::user("v3 形状里的用户消息"),
+            )
+            .unwrap();
+        db.set_setting("goal_max_token_budget", "5000000").unwrap();
+        db.set_setting("goal_token_budget", "12345").unwrap();
+        (s.id.clone(), m.id)
+    };
+    {
+        let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+        // ① 抹掉 v4 的新表（索引随 DROP TABLE 一起消失）
+        c.execute_batch("DROP TABLE IF EXISTS goal_state_records")
+            .unwrap();
+        // ② messages 降回 v3 的 21 列形状（列序与 v2 补 CHECK 后的 DDL 一致，无 goal 三列）
+        c.execute_batch(
+            "CREATE TABLE messages_v3(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('user','assistant','tool','summary')),
+                content TEXT,
+                tool_calls TEXT,
+                tool_call_id TEXT,
+                tool_name TEXT,
+                tool_args TEXT,
+                tool_result TEXT,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                superseded_by INTEGER,
+                compacted_at TEXT,
+                surface_seq REAL,
+                images TEXT,
+                kind TEXT,
+                reasoning TEXT,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO messages_v3(id, session_id, role, content, created_at)
+              SELECT id, session_id, role, content, created_at FROM messages;
+            DROP TABLE messages;
+            ALTER TABLE messages_v3 RENAME TO messages;",
+        )
+        .unwrap();
+        // ③ 造回 v3 的旧 Qoder 目标表（v4 迁移要把它 DROP 掉）
+        c.execute_batch(
+            "CREATE TABLE session_goals(
+                session_id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                status TEXT NOT NULL,
+                token_budget INTEGER,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                time_used_seconds INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                max_turns INTEGER NOT NULL DEFAULT 20,
+                turns_used INTEGER NOT NULL DEFAULT 0,
+                credits_budget REAL,
+                credits_used REAL NOT NULL DEFAULT 0,
+                run_seconds INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO session_goals(session_id, goal_id, objective, status, created_at, updated_at)
+              SELECT id, 'goal-old', '旧 Qoder 目标', 'active', 't', 't' FROM sessions LIMIT 1;",
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 3).unwrap();
+    }
+
+    // 生产路径打开：preflight → 快照 → 逐级迁移 v3→v4 → 建表建索引兜底。
+    let db = crate::platform::db::Db::open(&dir).unwrap();
+    assert_eq!(
+        db.file_stats().schema_version,
+        Some(crate::platform::db::migrations::LATEST),
+        "v3 库必须升到 LATEST（v4）"
+    );
+
+    {
+        let conn = db.lock().unwrap();
+        // ① 新表与索引建出来了
+        let table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='goal_state_records'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 1, "v4 必须建出 goal_state_records 表");
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_goal_state_records_session'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "v4 必须建出 idx_goal_state_records_session");
+        // ② messages 追加的三列存在，且追加在列尾（列序即 row_to_message 取值下标）
+        let cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(messages)").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(
+            cols.len() >= 3
+                && cols[cols.len() - 3..] == ["goal_id", "goal_revision", "goal_turn_id"],
+            "messages 三列必须追加在列尾，实际列序：{cols:?}"
+        );
+        // ③ 旧 Qoder 目标表消失
+        let old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_goals'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, 0, "v4 迁移必须 DROP 掉旧 Qoder 的 session_goals 表");
+    }
+
+    // ④ 废弃设置键的行被删，其它设置不动
+    assert!(
+        db.get_setting("goal_max_token_budget").unwrap().is_none(),
+        "废弃的 goal_max_token_budget 设置行必须被删"
+    );
+    assert_eq!(
+        db.get_setting("goal_token_budget").unwrap().as_deref(),
+        Some("12345"),
+        "不相关设置行不得被误删"
+    );
+
+    // ⑤ 旧消息一行不少，goal 三列为 NULL（非目标轮）
+    let hist = db.list_messages(&sid).unwrap();
+    assert_eq!(hist.len(), 1, "迁移不得丢消息");
+    assert_eq!(hist[0].id, msg_id);
+    assert_eq!(hist[0].content.as_deref(), Some("v3 形状里的用户消息"));
+    assert!(
+        hist[0].goal_id.is_none()
+            && hist[0].goal_revision.is_none()
+            && hist[0].goal_turn_id.is_none(),
+        "v4 之前的历史消息三列必须是 NULL（非目标轮），实际 {:?}/{:?}/{:?}",
+        hist[0].goal_id,
+        hist[0].goal_revision,
+        hist[0].goal_turn_id
+    );
+
+    // 迁移前必须落了快照（回滚点）
+    let snapshots = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".premigrate-"))
+        .count();
+    assert_eq!(snapshots, 1, "v3→v4 迁移前必须落一份 premigrate 快照");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

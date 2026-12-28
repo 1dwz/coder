@@ -184,8 +184,7 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
   "thinking_level": "high",
   "thinking_map": "off,low,medium,high",
   "thinking_format": "auto",
-  "effort_mode": "auto",
-  "turn_budget_limits": [24, 48, 96, 192, 384]
+  "effort_mode": "auto"
 }
 ```
 
@@ -193,12 +192,9 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 - `max_tokens`：最大输出 tokens，`0` = 未设置（不传给上游）
 - `vision`：是否支持图片输入（同时决定 `read_file` 能不能读图，并随系统提示词的环境段告知模型：`- 图片输入：支持 / 不支持`）
 - 四个思考字段：见上面 §1.1.2 的表
-- `turn_budget_limits`（可选）：轮次预算档位表。配了它，模型在每次回答后会看到
-  `You have N turns left to complete the task.`（第一次回答后先给一段 `# Turn budget`
-  使用说明，与 Qoder 的 `Yfo` 同文同序），档位按这张表的下一档倒计时。**不配 = 不发**
-  任何预算提醒（Qoder 原文里「服务端没给这个模型下发档位表」的效果）。缺省参考值
-  `[24,48,96,192,384]`；配置了空数组时按缺省表处理。档位只按这张表倒数，**与** `/goal` 的
-  轮次上限是两套东西（Qoder 的 turn budget 取 run 级「Max Turns Per Run」，Coder 没有这个上限，因此不截断档位表）。
+- **已移除**：旧版 `turn_budget_limits` 字段（每轮 `You have N turns left to complete the task.`
+  提醒）已随 Goal 重写整份删除；模型不再收到剩余轮数提醒，`/goal` 的轮次预算改由设置键
+  `goal_max_turns` 控制（见 §2.15）。`ModelCfg` 不再有该字段（写了也被 serde 忽略）。
 
 **会话级模型选择的生效时机**：当前前端在**输入区**的模型 chip（`frontend/src/features/chat/ModelMenu.tsx`）
 打开弹窗，只作用**当前会话**（`POST /api/sessions/:id/model`）。选项为「跟随默认」与每个已配置的模型；
@@ -1438,97 +1434,181 @@ curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/polish" `
 
 ## 2.15 持久目标（`/goal`）
 
-普通任务发一条消息、跑一轮、结束。**目标**给会话一个持久目标：每当一次请求要以
-`finish_task`/正文收尾而目标仍 `active`，宿主**拒绝收尾并注入续跑提示，在同一轮继续**
-（Qoder 的 Stop hook）；用满轮次上限自动暂停；直到完成、暂停、预算耗尽、上游额度用尽或
-轮次出错。行为依据见 [`DESIGN-goal-qoder.md`](./DESIGN-goal-qoder.md)。
+语义与落点见 [`DESIGN-goal.md`](./DESIGN-goal.md)；权威语义以 `crates/app/src/engine/goal/*` 为准。
 
-### 怎么用（人机双入口）
+**目标**给会话一个持久 Goal：每个 Goal 轮是一个普通 run；run 结束时宿主结算（`finish_turn`）——
+记一轮与 token、预算耗尽时先给一次交接轮（wind-down），模型提出 `complete` / `blocked` 时由
+**独立 verifier** 按证据窗裁决，仍 active 就自动再开一个新 run 续跑。这是 QwenLM/qwen-code Goal
+系统的**整体替换**：旧 Qoder 版的 Stop hook 同 run 折返、`budget_limited`、`create_goal`、
+`goal_max_token_budget`、`session_goals` 表均已删除。
+
+### 命令
 
 | 输入 | 行为 |
 | --- | --- |
-| `/goal <目标正文> [--turns N]` | 设置/替换目标并开一轮；**用户消息就是目标正文**。`--turns` 给这次目标的轮次上限（`-1` = 不限），不给就用设置里的默认轮次 |
-| `/goal` | **只看当前目标**（与 `/goal view` / `/goal status` 同义）：状态、轮次、耗时。从不创建任务 |
-| `/goal pause` | 暂停（停止自动续跑）；回执 `Goal paused: <目标>`（**不带** `Use /goal resume…`，原文如此） |
-| `/goal resume` | 恢复（只对「已暂停 / 已阻塞」有效）；空闲时立即续跑；用满过轮次的目标会按默认轮次续轮 |
-| `/goal clear` | 清除目标 |
+| `/goal <目标正文>` | 新建或替换目标（无目标 → `create`；已有目标 → `replace`，新目标重新计数并武装预算）；整段原文作目标正文（保留大小写） |
+| `/goal set <正文>` | 同 `/goal <正文>`；缺正文回 `` `/goal set` requires an objective. `` |
+| `/goal edit <正文>` | 修改当前目标正文（revision +1；`complete` 目标不可编辑）；缺正文回错误 |
+| `/goal`（无参数） | **只看当前状态**：`Goal <status>: <正文>`、可选 `Usage: …` 与 `Reason: …`；无目标回 `No Goal is set.` |
+| `/goal pause` | 暂停（只对 active 有效；理由 `Paused with /goal pause.`） |
+| `/goal resume` | 恢复（`paused` / `blocked` / `usage_limited`；预算耗尽项续额而不重置计量） |
+| `/goal clear`（也可写 `stop` / `off` / `reset` / `none` / `cancel`） | 清除目标；无目标时回执 `Goal cleared.`（不发控制请求） |
+| 其它任意文本 | 当作 `set <原文>` |
 
-- 输入区上方的**目标条**（`frontend/src/features/chat/GoalBar.tsx`）显示 `目标 · <中文状态>` 徽标、
-  目标正文、`turns_used/max_turns`（`-1` 显示不限）、`tokens_used`（有预算时带 `/budget`）与耗时
-  （`time_used_seconds + run_seconds`，有值才显示）；所有状态都可见，提供**暂停**（active）、
-  **恢复**（paused/blocked）、**清除**（二次确认，`DELETE /api/sessions/:id/goal`）按钮，操作失败行内提示。
-- 「点停止」= 暂停目标（Qoder 同款），并提示 `Goal paused: <目标>. Use /goal resume to continue.`。
-- 目标命令**不能排队**（`POST /api/sessions/:id/queue` 返回 400）：队列条目将来只会被当作
-  普通消息执行，目标根本不会设置。忙碌时直接发送——目标会生效（运行中改目标会以原文提示
-  送进当前轮），当前任务结束后自动推进。
-- 模型工具：`get_goal`（只读）、`create_goal`（仅显式要求时新建）、`update_goal`
-  （只能标 `complete` / `blocked`）。三个工具在总开关关闭时**完全不下发**。
+- 回执是 `notice`（`format_goal_state`）：无目标时 `No Goal is set.` / `Goal cleared.`；有目标时
+  `Goal <status>: <objective>`（`usage_limited` 显示成 `usage limited`），可选
+  `Usage: X of Y turns · A of B active · N of M tokens`（只显示有值的项；活跃时间仅在同时有预算时
+  显示）与非 active 时的 `Reason: <lastReason>`（净化 ANSI / 控制字符 / bidi 覆盖字符）。
+- 解析规则：`/goal` 后必须是空白或结束（`/goalpause` 不是命令）；子命令关键词大小写不敏感且只认
+  **整词**（`/goal pause everything` 整段原文当目标 → 等价于 `set`）。
+- **输入区上方的目标条**（`frontend/src/features/chat/GoalBar.tsx`）：徽标 `目标 · <中文状态>`
+  （active 按 activity 显示 运行中 / 检查中 / 进行中，另有 已暂停 / 已阻塞 / 额度用尽 / 已完成）、
+  正文、用量（轮次、token、活跃时长；有预算时带 `/budget`）、**暂停**（active）、**恢复**
+  （paused / blocked）、**清除**（3 秒内二次确认）与可折叠的「目标历史（N）」卡片列表；操作失败
+  行内提示。没有目标时隐藏目标条；读取失败显示「读取目标失败」+ 重新读取。
+- 模型工具：`get_goal`（只读）、`update_goal`（`complete` / `blocked` 提案 或 `waiting`）、
+  `propose_goal`（向用户提议设目标）。三工具在 `goal_enabled` 关闭或子代理 / 队友会话**完全不下发**；
+  `goal_model_proposed=disabled` 时 `propose_goal` 不下发且硬调被拒。`propose_goal` 的批准通道是
+  `engine::ask` 提问：`tool_round` 弹一张「批准 / 拒绝」两选项确认卡（objective 全文放 preview），
+  批准后记 pending（不立即 dispatch），在**提出它的那一轮正常收尾**时应用（`apply_pending_goal_proposal`）；
+  拒绝 / 取消 / 超时或该轮非 `done` 终态 → 提案作废。
+- 目标命令**不能排队**（`POST /api/sessions/:id/queue` 返回 **400**）；忙碌时直接发送，命令立即
+  生效，自动续跑在当前 run 收尾后重排（排队的用户消息优先于自动续跑）。
+- 用户点停止（`POST /api/runs/:id/cancel`）只发取消信号；run 收尾结算时 active 目标被**暂停**
+  （理由 `Interrupted by the user. Run /goal resume to continue.`）。
 
-### 状态与自动续跑
+### 状态与迁移
 
-`active` / `paused` / `blocked` / `usage_limited` / `budget_limited` / `complete` 六态。
-只有 `active` 会续跑；`budget_limited` **优先于** `paused` / `blocked`（预算已烧完的事实不能被
-一次暂停洗掉）。迁移规则：
+`active` / `paused` / `blocked` / `usage_limited` / `complete` 五态（另有展示态 `activity`：
+`idle` / `running` / `verifying`）。只有 `active` 会续跑。
 
 | 触发 | 结果 |
 | --- | --- |
-| 一次请求要收尾而目标 active、轮次未用满 | **拒绝收尾**，注入续跑提示（每 5 次一次全量版、剩 3 次起转为收尾版），同一轮继续 |
-| 轮次用满（`turns_used >= max_turns`，`-1` 不限） | 自动 `paused`（safety_limit），提示 `Goal auto-paused after reaching the hard turn limit (N turns). Use /goal resume to continue.` |
-| 用户点停止 | `paused`，并提示 `Goal paused: <目标>. Use /goal resume to continue.` |
-| 轮次出错（重试耗尽/不可重试），且这条请求就在目标下 | `blocked` |
-| 同上但出错原因是上游限流/额度（`rate_limit`） | `usage_limited` |
-| token 消耗达到预算 | `budget_limited`，本轮注入「收尾」提示，不再续跑 |
-| 模型 `update_goal(complete)` | `complete`（终态）；下一次收尾判定时删掉目标 |
-| 进程重启 | **不自动续跑**（与 Qoder 一致）：目标如实显示，用户 `/goal resume` 或再发一句话即续 |
+| run 正常结束（`done`）且目标 active | `finish_turn`：轮次 +1、token 计入、处理提案 / 无进展计数；仍 active 且未触预算 → 自动开下一轮续跑 |
+| run 被取消（`cancelled`）且目标 active | 暂停（用户中断理由） |
+| run 出错（`error`，含 panic 兜底）且目标 active | 暂停（`The Goal turn could not finish: <原因>. Run /goal resume to continue.`） |
+| 模型 `update_goal(complete)` | 仅登记提案；run 结束时由 verifier 裁决——接受 → `complete`，拒绝 → 继续续跑并带回反馈 |
+| 模型 `update_goal(blocked)` | 仅登记提案；`authority` / `external` / `infeasible` 首次即送验；其它（省略或 `repeated`）须**同一措辞连续三轮**才送验；接受 → `blocked`，拒绝 → 续跑 |
+| 模型 `update_goal(waiting, task_id)` | 本轮结束时若该后台任务仍在跑，则把 `wait_for_shell_id` 带给下一轮续跑（本轮不计无进展） |
+| 三档预算任一花光 | 先给**一次** wind-down 交接轮（提示词切换成交接文案）；该轮交付收尾后 → `usage_limited`（带 `limitKind`: `token_budget` / `turn_budget` / `time_budget`） |
+| 连续 3 轮无进展（已交付的自主续跑轮、零证据型工具结果、无提案、无 shell wait、非用户打断） | 暂停（`Three Goal turns in a row recorded nothing to judge and no proposal. …`）；此时有排队的用户 turn 则不暂停 |
+| verifier 失败 / 超时 / 输出不是严格 `{decision, reason}` / 没有可用模型 | 暂停（`The Goal verifier could not judge the proposal: <原因>. Run /goal resume to continue.`） |
+| verifier 调用前证据窗不可锚定（游标未设 / 记录找不到 / 窗口过小等） | `usage_limited`（`limitKind` 为空） |
+| `/goal resume` 从 `usage_limited` 恢复 | 已花光的预算项按设置续额（上限抬到「当前用量 + 授予额度」，已用量不重置）；遗留证据限额换新证据窗 |
+| 进程重启 | 自动恢复：`recover_after_restart` 对「有 `goal_state` 记录且没有活跃 run」的会话恢复快照并重排续跑；active 目标自动复活 |
 
-- `blocked` 的模型侧门槛是「同一阻塞条件连续三轮」；这条写在工具描述与续跑提示里，
-  宿主不做硬判（它无法替模型判断两个阻塞是不是同一个）。
-- **用户排队的任务优先于续跑**：用户显式提交的东西先跑，跑完仍 active 再续目标。
-- 没有可用模型（mock 分支）时以 error 收尾，目标按上表迁 `blocked`，不会无限 mock 循环。
-- 目标中间轮「不响提示音、不计未读徽标」的旧门控随 2026-12 前端重写一起移除——
-  当前前端本来就没有提示音与未读徽标（见 §2.12）。
+**暂停原因**（`engine::goal::protocol` 的 `GOAL_PAUSE_REASON_*` / `goal_pause_reason_for_*`）：用户中断
+`Interrupted by the user. Run /goal resume to continue.`；命令 `Paused with /goal pause.`；run 失败
+`The Goal turn could not finish: <原因>. Run /goal resume to continue.`；verifier 失败
+`The Goal verifier could not judge the proposal: <原因>. Run /goal resume to continue.`；无进展
+`Three Goal turns in a row recorded nothing to judge and no proposal. …`（超长截断到 500 码点并加 `…`）。
+协议里另有几条上游共享常量（Stop hook 连拦上限 / session token limit / session disposed / managed session
+blocked / headless 结束），coder 目前没有对应写入路径，仅作协议对齐。
 
-### 轮次与预算
+### 三档预算与设置
 
-- **轮次**：每次结账 `turns_used + 1`（只算「请求开头就在目标下」的模型调用）；上限来自
-  设置 `goal_max_turns` 或 `/goal <正文> --turns N`。用满后自动暂停；`/goal resume` 会按
-  默认轮次续轮（`max_turns = turns_used + 默认轮次`；默认是不限则保持不限）。
-- **token 预算**：`token_budget` 可省略（无上限）；`create_goal` 未显式给预算时取设置上限。
-  计数口径 `输入 - 缓存读 + 输出`（缓存写仍计入——它确实被计费）；与底栏「实收」不同，后者还减掉缓存写。
-- **耗时**：active 段先逐轮累进「未结算」列，暂停/恢复时结算；含等待重试。
-- 设置项：
-  - `goal_enabled`（布尔，**缺省开启**）：关闭后三个目标工具不下发、设置与恢复被拒（400）、
-    执行期直接调用 `create_goal` 也返回拒绝、任何续跑都不开新一轮；**暂停与清除仍然可用**
-    （否则目标会变成关不掉的自动续跑源）。
-  - `goal_max_turns`（默认轮次上限；可选 `5/10/15/20/50/100/-1`，`-1` = 不限，缺省 20）：
-    新建目标、或 `/goal` 未写 `--turns` 时使用；**不重算已有目标**。
-  - `goal_max_token_budget`（整数，**0 = 不设上限**）：模型自带预算的硬上限，也是新建目标的默认预算。
+| 设置键（`PUT/GET /api/settings` 同名字段） | 缺省 | 归一化（`engine::goal::settings`） | 上限 |
+| --- | --- | --- | --- |
+| `goal_token_budget` | `30_000_000` | 未设 → 30M；`0` / `-1` / 负数 / 非法串 → 无上限；正数夹到 cap | `300_000_000` |
+| `goal_max_turns` | 无上限 | 未设 / `0` / `-1` / 负数 / 非法 → 无上限；正数夹到 cap | `10_000` |
+| `goal_max_active_minutes` | 无上限 | 同上（分钟；落库为毫秒） | `10_080`（7 天） |
+| `goal_model_proposed` | `alwaysAsk` | 只有 `disabled` 关闭 `propose_goal`（大小写不敏感）；其余值等同 `alwaysAsk` | — |
+| `goal_enabled` | 开（`1`） | `0` / `false` / `off` 关闭；其余按开。关闭后：目标三工具不下发、`/goal` 的 set/edit/resume 被 400 拒绝、不自动续跑（active 目标停住）；status / pause / clear 始终可用 | — |
 
-### HTTP API
+- 计费口径：每轮 tokens = 该 `goal_turn_id` 的 assistant 行 `SUM(total_tokens)`（含 verifier 用量，
+  verifier 的 `total_tokens` 也记在 Goal 账上）；`turnCount` 每个正常结束的 Goal 轮 +1；活跃时间按
+  `active` 状态的流逝累计（重启停机时间不计）。
+- 读库失败（不是「没设」）的安全回落：token 给有限 30M（保住消费刹车）；轮次 / 活跃时间无上限；
+  `goal_enabled` **关闭**；`goal_model_proposed` 允许提案（仍须用户批准）。
+- `GET /api/settings` 回显归一化后的读数（`0` = 无上限）；`PUT` 的负数按 `-1` 落库，归一化在读取侧做。
+- 旧键 `goal_max_token_budget` 在 v4 迁移删行，不再读取。
+
+### verifier 与证据窗
+
+- 模型提出 `complete` / `blocked` 后，run 收尾时由一个**独立的一次性 side query** 裁决：输入是有界
+  JSON（`goalId` / `revision` / `objective` / `currentTurnId` / `recheckAfterSteer` / `proposal` /
+  `evidence`（newest first）/ `evidenceTurnIds`（oldest first）/ `omitted?` / `blockedPolicy?`），
+  输出必须严格是 `{decision: "accept"|"reject", reason: string}`（reason ≤ 2000 码点）；带 markdown
+  围栏 / 多余键 / 非 JSON 判失败。
+- 时限 120 秒、单次尝试；模型走 `Chat` 用途解析链（会话指定 → 默认 → 首个可用），无可用模型报错；
+  不落 `messages` / `run_events`。
+- 请求体上限 256,000 字节；证据预算 = 256,000 − 信封字节数；不足 **16,512 字节**（最小可用窗）→
+  暂停并提示缩小 objective。
+- 证据窗 = 证据游标（`evidenceCursor.recordId` 指向的 `goal_state` 记录的 `after_message_id`）之后、
+  属于当前 Goal revision 的 `messages` 行：只收用户发言（无 kind 或 `kind='input'`）、assistant 输出、
+  工具结果；**排除**宿主续跑提示（`goal_continuation`）、context / tool_image / summary / 未知 kind、
+  目标三工具的结果；`background_task` / `subagent_result` 与队友六工具的结果归 `execution_output`
+  （可读但不算外部事实证据）；其它工具结果为 `external_fact`。从最新往旧填，单条内容截到 8,000 字节
+  （头 3,000 + `\n…[middle truncated]\n` + 尾），放不下的更旧记录只计 `omitted`（连续尾部）；
+  `blocked` 提案另带 `blockedPolicy` 原文。
+- 结果处置：accept → 先写 `verifier_accept` 记录再写终态记录（`complete` / `blocked`）；若验证期间
+  用户插话，不终结、延后到下一个用户 turn 以 `recheckAfterSteer` 重检。reject → 写 `verifier_reject`
+  记录并把理由作为 verifier feedback 交给下一轮续跑。verifier 调用失败 → 暂停；调用前证据窗不可用
+  → `usage_limited`。
+
+### 模型工具
+
+| 工具 | 参数 | 语义 |
+| --- | --- | --- |
+| `get_goal` | 无（废弃参数 `view` 接受并忽略；其它未知键拒） | 持许可时回 `{active:true, snapshot, verifierFeedback?}`；无许可回 `{active:false}`（有历史 Goal 时附 `lastGoal` 摘要，不含 objective） |
+| `update_goal` | `status: complete\|blocked\|waiting`、`reason`（必填，1..8000 码点且 ≤16000 UTF-8 字节）、`task_id`（仅 waiting 必填）、`blockerKind: authority\|external\|repeated\|infeasible`（可选） | `complete` / `blocked` 只登记提案（不改状态）；回执 `{proposalRecorded, readyForVerification, goalLifecycleChanged:false, nextAction}`，ready 时 `terminateTurn:true`。`waiting` 要求该后台任务在本会话运行中（且非 wind-down、本轮尚无提案），成功 `terminateTurn:true` |
+| `propose_goal` | `objective`（1..1500 码点、单行、非空） | 只能在无 active Goal 时提议；拒绝顺序：`disabled` → 无 turn → 已有 pending → 运行时不可用 → 仍 active。批准后记 pending（不立即 dispatch），在提出它的 turn 正常结束时应用；审批走 `engine::ask` 确认卡（见上） |
+
+### HTTP 契约
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/sessions/:id/goal` | `{goal: {...} \| null}`；`null` 是事实 |
-| `POST` | `/api/sessions/:id/goal` | `{command, token_budget?}`；`Set` 成功开跑回 **202** + `run`，纯状态命令回 200 + `notice`（+\`replay\`） |
-| `DELETE` | `/api/sessions/:id/goal` | 清除（幂等） |
-| `POST` | `/api/runs/:id/cancel` | 停止按钮；请求头上有 active 目标时同时暂停目标并发提示 |
+| `GET` | `/api/sessions/:id/goal` | `{snapshot: GoalSnapshotV2, cards: GoalCard[]}`；没有目标时 `snapshot.goal = null`（事实） |
+| `POST` | `/api/sessions/:id/goal` | 请求体 `{command: string}`（整条命令原文或裸目标）；返回 `{snapshot, cards, notice}`（`notice` = `format_goal_state` 回执） |
+| `DELETE` | `/api/sessions/:id/goal` | 清除（幂等：本来没有目标也 200）；返回 `{snapshot, cards}` |
+| `POST` | `/api/chat` | 正文命中 `/goal` 整词时走同一命令入口（兜底；前端正常直接 POST goal 端点） |
+| `POST` | `/api/sessions/:id/queue` | `/goal` 行回 **400**（目标命令不能排队） |
 
-`POST` 收的是**整条命令原文**（也接受裸参数）：命令词与目标正文的边界只有解析器知道
-（`/goal pause` 与 `/goal pause everything` 只差一个空格）。
+- `snapshot` 形状：`{ v: 2, goal: GoalRecord | null, activity: "idle"|"running"|"verifying", clearedGoal?: {...} }`；
+  `GoalRecord` 的线键：`goalId` / `revision` / `objective` / `status` / `evidenceCursor{recordId}` /
+  `turnCount` / `activeTimeMs` / `tokensUsed` / 可选 `tokenBudget` / `turnBudget` / `activeTimeBudgetMs` /
+  `windDownTurnId` / `createdAt` / `updatedAt` / `noProgressTurns` / `lastReason` / `limitKind`。
+- `cards` 是历史卡片投影（来自 `goal_state_records` 逐条投影，检查点记账重复项压下；`kind` ∈
+  `set` / `achieved` / `cleared` / `failed` / `aborted` / `paused` / `checking`，字段 `condition` /
+  `iterations` / `setAt` / `durationMs` / `lastReason`）。
+- SSE：`ChatEvent::GoalState { snapshot, cause }`（serde 标签 `goal_state`）；`cause` 是迁移原因线值
+  （`create` / `replace` / `edit` / `pause` / `resume` / `turn_finished` / `verifier_accept` /
+  `verifier_reject` / `complete` / `blocked` / `usage_limited` / `clear` / `migrated`），空串表示
+  无迁移原因的姿态广播。前端 `sse.ts` 把 `goal_state` 归约为 effect `goal` → 重新拉取目标视图。
+- 错误码：会话不存在 → **404**；版本冲突（`Conflict`）/ 非法迁移（`InvalidTransition`）/ 命令解析或
+  计划错误 → **400**（`error` 文案可读）；持久化不可用 / 内部错误 → **500**（不得把服务端故障说成
+  「改改输入」）。
 
 ### 数据与有界性
 
-- 表 `session_goals`：主键 `session_id`，一行一个会话，规模上限 = 会话数；删会话级联删除。
-- 目标正文上限 20,000 字符（Qoder 原文不限长度；这道护栏只为挡住整份日志误贴）；非法预算/轮次 400。
-- 停下由六个状态与轮次上限负责：每一次续跑都是一条普通 run（或同一 run 的下一迭代），仍受
-  「每会话至多一个活跃 run」约束。
-- 本仓**没有会话分叉**，因此也没有「fork 复制目标」。
+- 表 `goal_state_records`（只追加 transcript journal）：`seq` 自增、`uuid UNIQUE`（= 证据游标锚点）、
+  `session_id`、`run_id`（可空）、`payload`（`GoalStateRecordPayloadV2` JSON，`activity` 恒 `idle`）、
+  `after_message_id`（写这条时该会话 messages 最大 id，证据窗 = `id > after_message_id`）、`created_at`；
+  索引 `idx_goal_state_records_session(session_id, seq)`。当前状态由 journal 归约 / 恢复得出，
+  **没有会话级快照表**；旧 `session_goals` 已在 v4 删表。
+- `messages` 追加三列 `goal_id` / `goal_revision` / `goal_turn_id`（NULL = 非目标轮；`goal_turn_id`
+  是 `permit.turn_id`，运行时生成的 UUID）。
+- 恢复：从后往前找最新可解析的 `goal_state` 记录；新记录坏掉回退更旧并 warn；全不可解析 → 粘性
+  「持久化不可用」；无记录 → 空快照。
+- 清理：删会话（`delete_session_rows`）与回退历史（`truncate_from_message`）都按会话删
+  `goal_state_records`；`append_goal_state_record` 对已删会话静默丢弃（防孤儿行）。
+- 有界：`GoalService` 会话表按会话数有界；续跑是普通 run，受每会话 1 活跃 run 与三档预算约束；
+  无进展 3 轮暂停；mock 模式（未配置模型）遇目标轮暂停目标，防零 token 自激循环。
 
-### 与 codex / Qoder 的差异
+### 差异与未移植
 
-- Qoder 的 `credits` 只有字段没有来源；本仓同样不写 `credits_used`。
-- Qoder 用附件通道注入每轮 `goal_state`；本仓用带前缀的宿主消息（详情见 `DESIGN-goal-qoder.md` §八）。
-- 权限/审批、沙箱、计划模式批准入口不在本复刻范围内（见 `docs/DESIGN-codex-parity.md`）。
+- 不移植：OTel / usage 遥测（用 `tracing`）、实验性 Goal Stages、`/goal-draft` bundled skill、
+  `packages/harness` 变体、sidecar `<sid>.goal.json`、ACP / headless / stream-json / web-shell 宿主、
+  `goal-legacy-cards`、`goal-turn-context` 的 `AsyncLocalStorage`（改用显式 permit，`turn_key` = run_id）、
+  continuation 的 `tool_search` / Code Mode 发现行、`output-language.md` 语言指令。
+- coder 改写：verifier 不能设 `temperature:0` / `responseMimeType` / `responseJsonSchema`（`LlmConfig`
+  无这些字段）、思考发送用默认计划（不保证对基线就思考的模型关闭）；JSON 键按字典序；命令不移植
+  workspace trust 门禁、`Reason` 净化删除 ANSI 序列；设置值按字符串解析（`0` / `-1` / 非法 = 无上限），
+  读库失败各自安全回落；`goal_enabled` 是 coder 特有总开关（关闭时不下发工具、拒 set/edit/resume、不自动续跑）。
+- 接线：`propose_goal` 审批走 `engine::ask` 确认卡（`tool_round`），批准提案在提出它的那一轮 `done`
+  收尾时由 `apply_pending_goal_proposal` 应用；`GoalService::forget_session` 在删会话与回退历史路由调用；
+  `goal_enabled=false` 同时拦 `/goal` set/edit/resume 与自动续跑。
+- `todo_write` 恒开（qwen 的 opt-in 默认关不移植），其余见 §6 工具表。
 
 ## 2.16 定时任务（到点自动开跑）
 
@@ -1723,7 +1803,7 @@ github-pat|我的个人github token|ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 也没有转义/注入面；stdin JSON 与环境变量注入照常。`args` 形状坏了（非数组 / 元素非字符串 /
 超过 64 个）整条拒绝并在 `GET /api/hooks` 点名。没有 `args` 的旧写法仍走 shell 命令行。
 
-### 3.2 五个事件在本仓的含义
+### 3.2 七个事件在本仓的含义
 
 | 事件 | 时机 | 能做什么 |
 | --- | --- | --- |
@@ -1731,6 +1811,7 @@ github-pat|我的个人github token|ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | `PreToolUse` | 工具执行之前 | 拒绝（该调用不执行，理由回给模型）、`updatedInput` 改参数、追加上下文 |
 | `PostToolUse` / `PostToolUseFailure` | 工具结果出来之后 | 反馈（拼进工具结果），不能撤销 |
 | `Stop` | 本轮即将收尾 | 拒绝 = 「现在还不能停」，理由作为下一条消息继续本轮（最多 8 次） |
+| `TodoCreated` / `TodoCompleted` | `todo_write` 落库前（`Validation`）与落库后（`PostWrite`）各跑一次；payload 带 `todo_id` / `todo_content` / `all_todos` / `phase`（`TodoCreated` 带 `todo_status`，`TodoCompleted` 带 `previous_status`） | `Validation` 阶段 `decision:"block"` / 退出码 2 阻断本次写入；`PostWrite` 失败只 warn 并在结果里附提醒，不使写入失败。无 matcher 语义 |
 
 其余 claude 事件（`SessionStart` / `PreCompact` / `Notification` / `SubagentStop` …）本仓没有
 对应时机，配了会被跳过并点名（见 §3.5）。
@@ -2044,11 +2125,11 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `background_run` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id。**启动后不要求模型空等**：没人在等时任务进入终态会自动把结果回注所属会话（`kind='background_task'`，会话空闲自动开新轮）；只有后续步骤确实依赖它的输出时才 `background_wait`。**长任务（构建/测试/下载）一次等到终态**：`background_wait` 传 `timeout_secs=0`（等到任务结束，上限为任务剩余执行时限）或显式预计秒数 600–900，不要用默认 120s 对同一 `task_id` 反复轮询（每轮重等 = 一轮完整 LLM 请求）；等待超时返回的是进展读数而不是失败 |
 | `background_wait` / `background_output` / `background_kill` | 后台任务等待 / 读输出 / 终止。`background_wait` 默认等 120s、上限 86400s，**`timeout_secs=0` = 等到任务终态**（上限为任务剩余执行时限）；自己处理取消并先注销 waiter 再 settle（终态交付不因竞态丢失）；`background_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
 | `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
-| `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status, blockedBy?}]` 整份替换上一份；`status` 取 `pending` / `in_progress` / `completed` / `cancelled`，同刻只允许一个 `in_progress`；可选 `blockedBy` = 本项依赖的待办 id 列表——只能引用本清单里存在的 id、不能包含自己、不能成环，坏引用整份拒绝）。多步任务先建清单再动手，每完成一项就更新；一步就能办完的事不建 |
+| `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status, blockedBy?}]` 整份替换上一份，空数组 `[]` 清空）。单项 `id` 必填、数组内唯一、≤500 字符；`status` 三态 `pending` / `in_progress` / `completed`（「最多一个 in_progress」是给模型的规范，不硬拒；`cancelled` 已删除）；`blockedBy` = 本项依赖的待办 id 列表——只能引用本清单 id、不得重复 / 自引 / 引用未知 id / 成环（Kahn 拓扑排序），坏输入整份拒绝（未知字段也拒）。旧清单仍有未完成项时，省略 `blockedBy` 会继承同 id 旧项的依赖（只保留新列表仍存在的 id；显式 `[]` 清除；继承后成环则回退调用方原始入参）。新旧清单按值深度相等 → no-op（不写库、回 already up to date）；`planId` 在新计划（旧空 / 旧全 completed 且有变化）生成 UUID，其余沿用。回执含 `todos` / `changes{created,completed}` / `planId` / `unchanged` 与模型可见 `output`（qwen `llmContent` 语义）。语义对照 `QwenLM/qwen-code` 的 `todoWrite.ts` |
 | `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。支持结构化 `{status?, blocks[]}` 与自然语言回退 `{status?, result}`（`status` 缺省 done），渲染成一张**结论卡**显示在对话末尾（见 §6.4）；本轮正文原样留在对话流里，不折叠 |
 | `use_skill` / `use_command` | `use_skill` 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段；`use_command` 加载命令指引，清单见上下文的「可用命令」段 |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
-| `get_goal` / `create_goal` / `update_goal` | 持久目标的读写（见 §2.15）：`get_goal` 只读；`create_goal` 只在用户/系统**显式要求**时新建，已有未完成目标时失败；`update_goal` 只能标记 `complete` / `blocked` / `paused`（`paused` 必须来自用户明确要求），恢复与预算状态由用户或宿主控制。三个工具在 `goal_enabled` 关闭时**完全不下发** |
+| `get_goal` / `update_goal` / `propose_goal` | 持久目标（见 §2.15；qwen Goal 移植）：`get_goal` 只读（持轮次许可时回快照，无许可回 `{active:false}`）；`update_goal` 提交 `complete` / `blocked` **提案**（由独立 verifier 按证据窗裁决，模型不能直接改状态；`blockerKind` + blocked 三轮审计）或 `waiting`（等待本会话后台任务）；`propose_goal` 向用户提议设目标（审批走 `engine::ask` 确认卡，批准后于本轮收尾时应用）。三工具在 `goal_enabled` 关闭或子代理 / 队友会话**完全不下发**；`goal_model_proposed=disabled` 时 `propose_goal` 不下发 |
 | `request_teammate` / `assign_task` / `wait_teammate` / `list_teammates` / `dismiss_teammate` | **队友**（取舍见 `docs/DESIGN-subagent.md`）：`request_teammate(role?, task?)` 申请一个常驻队友并自动分配 `coder-0001` 这样的短名字；`assign_task(teammate, task, insert?)` 给已有队友派活或续接同一个子会话（**只用于同一件事的续接**：先判断新任务与该队友做过的任务是否同源；无关的新任务改用 `request_teammate` 新建队友，不要续接到旧队友会话）（它看得到自己的历史，看不到本对话）；`insert=true` 改成**插话**——不新建一轮，把那句话并进它**正在跑的那一轮**、在下一个轮次边界生效（用于补一句约束或补一个它现在就需要确定的值；它没在跑时会被拒并提示去掉 insert）；`wait_teammate(teammate?, timeout_secs?)` 有界等待最新一轮（缺省 600s、上限 1800s——超时返回 `running:true` 的**进展读数**，不是失败；省略 `teammate` / `any` / `*`（且无同名队友）= 等**任意一个**队友：只认**本次等待开始之后完成**的终态，谁先到终态就立即返回谁（等待期间完成、已被回注认领的也返回），调用前早已结束的不重复返回，不等全部完成）；`list_teammates` 给名册与上限；`dismiss_teammate` 删除队友与全部历史（运行中要 `force`）。结论每轮只交付一次：本任务里等到，或者跑完自动回注一条「队友交付」消息。上限：并发 8、名册 16、不能再带队、任务正文 ≤ 8000 字节。队友**看不到本对话、也看不到别的队友**，且**不能向你提问**。它跑在自己的会话里，进度与结论在右栏「队友」块（可停止、可删除、可点开看完整过程）；那个会话不进侧栏 |
 | `get_teammate_transcript` | 只读地看队友**做过什么**（与上面「收结论」不同）：`teammate` 必填（名字或子会话 id），`run_id` 可指定某一轮（缺省最新），`max_lines` 限长。回执给渲染好的逐行过程（它收到的指令、它调过的工具与各自结果、它写过的正文）连同 `lines`（本次给出的行数）与 `truncated`（被限长时为真）。不改任何状态，也不占交付认领，所以随时可以重看 |
 
@@ -2056,7 +2137,8 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 `use_command` / `mcp_reconnect` / `todo_write` / `finish_task` 是**条件性内置工具**，
 由 `tools::assembly::append_conditional_defs` 与其余工具走同一条装配流水线；
 其中 `todo_write` / `finish_task` 是**协议工具**。目标工具同样条件性追加，
-判据是 `engine::goal::enabled`（`tools::assembly::append_goal_defs`）；子代理工具也一样，
+判据是 `engine::goal::settings::goal_enabled` 且本会话不是子代理（`tools::assembly::append_goal_defs`；
+`propose_goal` 另看 `model_proposed_allowed`）；子代理工具也一样，
 判据是「**本会话不是子代理会话**」（`engine::subagent::can_dispatch`，`append_subagent_defs`）——
 队友不得再带队，所以它自己看不到这六个工具。
 
@@ -2088,7 +2170,8 @@ type=object 的 JSON Schema）与二次确认注销 `DELETE /api/tools?name=`）
   模型自己写同名选项会被拒，并收到一句可读的报错（含该怎么改）。
 - **等待上限可配置**（默认 1800 秒 = 30 分钟）：设置键 `ask_timeout_secs`（范围 10–86400 秒，
   `PUT /api/settings` 可写）；设置 → 通用 → 「提问」有数字输入（失焦 / Enter 落盘）。同分区还有
-  持久目标（`goal_enabled` / `goal_max_turns` / `goal_max_token_budget`）与全局技能目录（`skills_dir`）。
+  持久目标（`goal_enabled` / `goal_token_budget` / `goal_max_turns` / `goal_max_active_minutes` /
+  `goal_model_proposed`）与全局技能目录（`skills_dir`）。
   超时后本次提问作废，模型收到一份**可执行**的说明
   （按自己的判断继续、把假设写进交付说明），不会被诱导重试同一问题。
   （跨会话唤醒轮曾用更短的 120 秒上限；该子系统已移除，现在只有这一个上限。）
@@ -2506,7 +2589,7 @@ MCP 请求按当前会话 `cwd` 解析项目级配置，支持「重新加载全
 当前无独立 `schemaVersion` 前端门禁（已随旧树删除）；三条约束由 `platform::db::测试` 与人工审守住：
 改了 DDL 必须升版本；升了版本必须有对应步骤；迁移层必须被 `Db::open` 真正调用。
 
-**当前版本 v3（2026-12-28）**：v1 = 重设前最后一版的形状（13 张表；`runs.status` 已有
+**版本历史（当前 v4）**：v1 = 重设前最后一版的形状（13 张表；`runs.status` 已有
 六态 CHECK，其余五个封闭集合没有），v2 给那五个封闭集合补 CHECK——都是「拼错一个值就
 静默失效」的列：
 
@@ -2519,6 +2602,13 @@ MCP 请求按当前会话 `cwd` 解析项目级配置，支持「重新加载全
 | `run_execs.ok` | 同上 ⇒ 交付门禁的两条判据都不认这一行 |
 
 **v3（2026-12-28，纯数据迁移、结构不变）**：四个后台工具改名（`background_run` / `background_wait` / `background_output` / `background_kill`），v2→v3 在启动前把历史库里的旧名一次性抹平——`messages.tool_name`、`messages.tool_calls` 的 `function.name`、`run_events.payload` 的结构化 `tool`/`view` 字段、`run_execs.tool`；畸形 JSON 原样保留不阻断迁移，`result`/`args` 等自由文本不改写。迁移后执行一次整库 `VACUUM` 与 `PRAGMA optimize` 做库优化（失败只 warn，不阻断启动）。不做运行时旧名兼容。
+
+**v4（qwen Goal 移植的存储面）**：v3→v4 四件事，均可在任意 v3 形状上重复执行：
+① 删旧 Qoder 的单行目标表 `session_goals`（目标状态不迁移，整体被替换）；
+② 新建只追加的 `goal_state_records` 表（transcript journal：`seq` / `uuid UNIQUE` / `session_id` / `run_id` / `payload` / `after_message_id` / `created_at`）与索引 `idx_goal_state_records_session(session_id, seq)`；
+③ `messages` 在列尾追加 `goal_id` / `goal_revision` / `goal_turn_id` 三列（目标轮的上下文，NULL = 非目标轮）；
+④ 删废弃设置键 `goal_max_token_budget` 的行（qwen 版预算键为 `goal_token_budget`）。
+会话删除（`delete_session_rows`）与回退历史（`truncate_from_message`）都按会话清 `goal_state_records`。
 
 同时明确三条**不改**的结构决定（详见 `crates/app/src/platform/db/schema.rs` 模块文档）：不开
 `PRAGMA foreign_keys`（删会话后执行器仍在写，开了会**报错并终止任务**，孤儿行改由周期维护收）、

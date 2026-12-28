@@ -494,15 +494,15 @@ pub(super) async fn execute_tool_round(
                         .await,
                     ),
                     Some(name) if name == crate::engine::todo::TOOL_NAME => {
-                        // 校验 + **落一份到 `session_todos`**（右栏「待办」块的数据源）。
+                        // 校验 + **落一份到 `session_todos`**（右栏「待办」块的数据源），
+                        // 外加 TodoCreated / TodoCompleted hook 的 Validation / PostWrite 两阶段
+                        // 与活跃待办提醒刷新（见 `todo::execute_with_hooks`）。
                         // 为什么不在读侧去捞 messages：压缩会把较早的工具行藏起来，
                         // 且 messages 没有 run_id，判不出「这份清单属于哪次任务」。
-                        Ok(crate::engine::todo::execute_and_persist(
-                            &state.db,
-                            session_id,
-                            sink.run_id(),
-                            &args,
-                        ))
+                        Ok(crate::engine::todo::execute_with_hooks(
+                            state, session_id, sink.run_id(), &args, hooks,
+                        )
+                        .await)
                     }
                     Some(name) if name == crate::engine::finish::TOOL_NAME => {
                         // **交付闸门先跑**：本次任务改过文件、却没有任何一次成功的执行类
@@ -525,14 +525,72 @@ pub(super) async fn execute_tool_round(
                             }
                         }
                     }
-                    // 目标工具：`get_goal` / `create_goal` / `update_goal`。
+                    // 目标工具：`get_goal` / `update_goal` / `propose_goal`（`goal::tools::tool_names()`）。
                     //
-                    // 执行体需要 `SharedState`（读库、取设置上限）与 `sink`（把状态变化推给
-                    // 前端）。目标工具**不进** `MUTATING_TOOLS`：
-                    // 它们不改工作区，工作区只读时仍应允许模型报告/完成目标。
-                    Some(name) if crate::engine::goal::tool::tool_names().contains(&name) => Ok(serde_json::Value::String(
-                        crate::engine::goal::tool::execute(state, session_id, sink, name, &args),
-                    )),
+                    // 执行体需要 `SharedState`（读库）与 turn_key（= `run_id`：判定本轮是否持
+                    // 有 permit）。用 `execute_with_service` 显式传本状态的 `GoalService`——
+                    // 进程级注册（`execute`）在多状态并行测试里会串台，语义与契约签名一致。
+                    // 目标工具**不进** `MUTATING_TOOLS`：它们不改工作区，工作区只读时仍可提议。
+                    Some(name) if crate::engine::goal::tools::tool_names().contains(&name) => {
+                        let service = crate::engine::goal::service(state);
+                        if name == crate::engine::goal::tools::PROPOSE_GOAL {
+                            // qwen `requiresUserInteraction`：提案必须用户批准（任何 allow 规则 /
+                            // YOLO 都跳过不了）。coder 没有审批模式 → 用既有提问通道弹一个
+                            // 「批准 / 拒绝」两选项的确认卡（objective 全文放 preview）。
+                            // 批准后 `execute_with_approval` 只**记 pending**（不 dispatch）：
+                            // 由这一轮正常收尾时 `apply_pending_goal_proposal` 生效。
+                            match crate::engine::goal::tools::propose_goal_prompt_for_approval(
+                                &service,
+                                state,
+                                session_id,
+                                Some(sink.run_id()),
+                                &args,
+                            ) {
+                                // 参数错 / blocker（已有 active Goal、disabled…）：直接回执，不弹框。
+                                Err(blocked) => Ok(blocked),
+                                Ok(prompt) => {
+                                    let approved = match call_ctx.ask.as_ref() {
+                                        Some(handle) => {
+                                            let ask_args =
+                                                crate::engine::goal::tools::proposal_ask_args(&prompt);
+                                            let reply = crate::engine::ask::execute(
+                                                Some(handle),
+                                                &ask_args,
+                                                std::time::Duration::from_secs(call_ctx.ask_timeout_secs),
+                                            )
+                                            .await;
+                                            // 提问作答文本形如 `- "<question>" = "批准"`（见
+                                            // `ask::render_answer`）；取消 / 超时 / 拒绝都不含「批准」。
+                                            reply.ok
+                                                && reply.output.as_deref().is_some_and(|text| {
+                                                    text.contains("\"批准\"")
+                                                })
+                                        }
+                                        None => false,
+                                    };
+                                    let approve = |_prompt: &crate::engine::goal::tools::ProposalPrompt| approved;
+                                    Ok(crate::engine::goal::tools::execute_with_approval(
+                                        &service,
+                                        state,
+                                        session_id,
+                                        Some(sink.run_id()),
+                                        name,
+                                        &args,
+                                        Some(&approve),
+                                    ))
+                                }
+                            }
+                        } else {
+                            Ok(crate::engine::goal::tools::execute_with_service(
+                                &service,
+                                state,
+                                session_id,
+                                Some(sink.run_id()),
+                                name,
+                                &args,
+                            ))
+                        }
+                    }
                     _ => {
                         // 外部工具按命名空间前缀归属：插件全名 `ex__<plugin>__<tool>`、
                         // MCP 全名 `mcp__<server>__<tool>`，二者互不重叠（否则同名插件与
@@ -645,7 +703,14 @@ pub(super) async fn execute_tool_round(
     }
     // 整批 tool 结果已落库、入座：图片消息只能在此之后统一追加（否则切断
     // `assistant(tool_calls) → 连续 tool 结果` 的配对，上游直接 400）。
-    flush_tool_images(state, session_id, pending_images, messages, msg_ids);
+    flush_tool_images(
+        state,
+        session_id,
+        sink.run_id(),
+        pending_images,
+        messages,
+        msg_ids,
+    );
     // 提问已有结论（答了 / 超时 / 放弃 / 参数校验失败）：标记必须清掉。
     // 顺序不可颠倒——**结果落库之后**才清，反过来会留下「有结论但没落库」的空档，
     // 那时重启恢复会按标记再等一次，用户得重复作答。落库失败时不清（本轮以 error 收尾，

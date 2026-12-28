@@ -40,6 +40,23 @@ pub struct NewMessage<'a> {
     /// 用户回看时最想核对「模型当时怎么想的」的那部分。
     /// 为 `None` 表示本轮模型没吐思考（或旧数据），与「思考为空串」同义。
     pub reasoning: Option<&'a str>,
+    /// goal 轮上下文（v4 的 `goal_id` / `goal_revision` / `goal_turn_id` 三列）；
+    /// `None` = 非目标轮（三列写 NULL）。
+    pub goal: Option<GoalContext<'a>>,
+}
+
+/// 一条消息所属的 **goal 轮上下文**（v4 的 `messages.goal_id` / `goal_revision` / `goal_turn_id`）。
+///
+/// 三列同生同灭：非目标轮全为 NULL；目标轮三列都写（`turn_id` = 产生这条消息的 `runs.id`）。
+/// 用途：证据窗口的 goalContext 过滤、provenance 判定、按 turn 汇总 token 与证据型工具
+/// 结果（`ledger.take_goal_turn_tokens(turn_id)` / `..._tool_results`）。
+///
+/// `Copy` 且只借用 `&str`，与 [`NewMessage`] 同一生命周期风格——调用点不引入额外分配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoalContext<'a> {
+    pub goal_id: &'a str,
+    pub revision: i64,
+    pub turn_id: &'a str,
 }
 
 impl<'a> NewMessage<'a> {
@@ -98,6 +115,13 @@ impl<'a> NewMessage<'a> {
     /// 在 UI 上是同一件事（都不该渲染一个空的「思考过程」折叠块）。
     pub fn with_reasoning(mut self, reasoning: Option<&'a str>) -> Self {
         self.reasoning = reasoning.filter(|r| !r.trim().is_empty());
+        self
+    }
+
+    /// 附加 goal 轮上下文（目标轮消息带三列；普通消息不调它，三列落 NULL）。
+    #[allow(dead_code)]
+    pub fn with_goal(mut self, goal: Option<GoalContext<'a>>) -> Self {
+        self.goal = goal;
         self
     }
 }
@@ -181,6 +205,15 @@ pub struct Message {
     /// `None` = 本轮模型没吐思考，或旧数据（旧库无此列）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    /// goal 轮上下文（v4）：这条消息属于哪个目标的哪一版 / 哪一轮。
+    ///
+    /// 三列同生同灭：非目标轮全为 `None`（也包含 v4 之前的历史行）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_revision: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_turn_id: Option<String>,
     pub created_at: String,
 }
 

@@ -86,13 +86,20 @@ export type DirView = ViewBase & {
   fallback: string
 }
 
-export type TodoItemView = { id: string; content: string; status: string }
+export type TodoItemView = {
+  id: string
+  content: string
+  status: 'pending' | 'in_progress' | 'completed'
+  blockedBy?: string[]
+}
 
 export type TodoView = ViewBase & {
   kind: 'todo'
   items: TodoItemView[]
   completed: number
   total: number
+  planId?: string
+  unchanged?: boolean
 }
 
 export type AskOptionView = { label: string; description?: string }
@@ -416,27 +423,39 @@ function dirPlan(input: ToolResultInput, env: ToolEnvelope): DirView {
 
 function todoPlan(input: ToolResultInput, env: ToolEnvelope): TodoView {
   const a = argsOf(input.args)
-  let raw: unknown = a.todos
-  if (!Array.isArray(raw) && env.record) raw = env.record.todos
+  // 结束回执里的 `todos` 是服务端权威终态（已做依赖保留 / no-op 判定），优先于入参。
+  let raw: unknown = env.record?.todos
+  if (!Array.isArray(raw)) raw = a.todos
   const items: TodoItemView[] = []
   if (Array.isArray(raw)) {
     raw.forEach((item, i) => {
       const r = asRecord(item)
       const content = stringValue(r.content).trim()
       const id = stringValue(r.id).trim() || String(i + 1)
-      const status = stringValue(r.status).trim() || 'pending'
+      const rawStatus = stringValue(r.status).trim()
+      const status: TodoItemView['status'] =
+        rawStatus === 'completed' || rawStatus === 'in_progress' ? rawStatus : 'pending'
+      const blockedByRaw = r.blockedBy
+      const blockedBy = Array.isArray(blockedByRaw)
+        ? blockedByRaw.map((x) => stringValue(x).trim()).filter((x) => x.length > 0)
+        : []
       if (!content && !stringValue(r.id) && !stringValue(r.status)) return
-      items.push({ id, content, status })
+      const view: TodoItemView = { id, content, status }
+      if (blockedBy.length > 0) view.blockedBy = blockedBy
+      items.push(view)
     })
   }
   const completed = items.filter((t) => t.status === 'completed').length
-  return {
+  const view: TodoView = {
     ...baseOf(input, env),
     kind: 'todo',
     items,
     completed,
     total: items.length,
   }
+  if (typeof env.record?.planId === 'string' && env.record.planId) view.planId = env.record.planId
+  if (env.record?.unchanged === true) view.unchanged = true
+  return view
 }
 
 function parseAskQuestion(raw: unknown): AskQuestionView | null {

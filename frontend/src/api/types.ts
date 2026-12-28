@@ -73,15 +73,62 @@ export type QueueItem = {
   created_at?: string
 }
 
-export type Goal = {
+export type GoalStatus = 'active' | 'paused' | 'blocked' | 'usage_limited' | 'complete'
+export type GoalActivity = 'idle' | 'running' | 'verifying'
+
+/** 证据游标（`engine/goal/protocol.rs::TranscriptCursor`）。 */
+export type GoalCursor = { recordId: string | null }
+
+/** 目标记录（`engine/goal/protocol.rs::GoalRecord`，serde camelCase）。 */
+export type GoalRecord = {
+  goalId: string
+  revision: number
   objective: string
-  status: string
-  turns_used: number
-  max_turns: number
-  tokens_used: number
-  token_budget?: number | null
-  [k: string]: unknown
+  status: GoalStatus
+  evidenceCursor: GoalCursor
+  turnCount: number
+  activeTimeMs: number
+  tokensUsed: number
+  tokenBudget?: number
+  turnBudget?: number
+  activeTimeBudgetMs?: number
+  windDownTurnId?: string
+  createdAt: number
+  updatedAt: number
+  noProgressTurns?: number
+  lastReason?: string
+  limitKind?: string
 }
+
+/** 清除后留下的旧目标引用（`GoalSnapshotV2.clearedGoal`）。 */
+export type GoalOrder = { goalId: string; revision: number; updatedAt: number }
+
+/** `GET /api/sessions/:id/goal` 的 `snapshot`（`engine/goal/protocol.rs::GoalSnapshotV2`）。 */
+export type GoalSnapshotV2 = {
+  v: number
+  goal: GoalRecord | null
+  activity: GoalActivity
+  clearedGoal?: GoalOrder
+}
+
+/** 目标历史卡（`engine/goal/card.rs::GoalCard`）。 */
+export type GoalCard = {
+  kind: 'set' | 'achieved' | 'cleared' | 'failed' | 'aborted' | 'paused' | 'checking'
+  condition: string
+  iterations?: number
+  setAt?: number
+  durationMs?: number
+  lastReason?: string
+}
+
+/** `GET /api/sessions/:id/goal` / `DELETE` 的返回体。 */
+export type GoalView = {
+  snapshot: GoalSnapshotV2
+  cards: GoalCard[]
+}
+
+/** `POST /api/sessions/:id/goal` 的返回体（`notice` 为命令回执，无回执为 null）。 */
+export type GoalCommandView = GoalView & { notice: string | null }
 
 export type Tokens = {
   prompt_tokens: number
@@ -166,8 +213,14 @@ export type Settings = {
   lan_token: string
   ask_timeout_secs: number
   goal_enabled: boolean
+  /** 单个目标 token 预算（默认 30000000；0 或 -1 = 无上限；上限 300000000）。 */
+  goal_token_budget: number
+  /** 单个目标最大轮次（0 或 -1 = 无上限；上限 10000）。 */
   goal_max_turns: number
-  goal_max_token_budget: number
+  /** 单个目标最大活跃分钟（0 或 -1 = 无上限；上限 10080）。 */
+  goal_max_active_minutes: number
+  /** 模型可提议目标：alwaysAsk（每次询问）| disabled。 */
+  goal_model_proposed: 'alwaysAsk' | 'disabled'
   /** Tavily 多 API 密钥（`settings` 表 `tavily_api_keys`；设置 → 扩展 → Tavily 密钥编辑）。 */
   tavily_api_keys: string[]
 }
@@ -195,8 +248,10 @@ export type SettingsPatch = Partial<{
   lan_enabled: boolean
   ask_timeout_secs: number
   goal_enabled: boolean
-  goal_max_token_budget: number
+  goal_token_budget: number
   goal_max_turns: number
+  goal_max_active_minutes: number
+  goal_model_proposed: 'alwaysAsk' | 'disabled'
   tavily_api_keys: string[]
 }> & { model_sync_removed?: ModelRef[] }
 
@@ -404,8 +459,30 @@ export type Health = {
   }
 }
 
-/** 待办一项（`todo::execute` 的 `json!` 键：`id` / `content` / `status`）。 */
-export type TodoItem = { id: string; content: string; status: string }
+/** 待办状态（`engine/todo.rs::STATUSES` 三态；无 cancelled）。 */
+export type TodoStatus = 'pending' | 'in_progress' | 'completed'
+
+/** 待办一项（`engine/todo.rs::TodoItem`：`id` / `content` / `status` / `blockedBy?`）。 */
+export type TodoItem = {
+  id: string
+  content: string
+  status: TodoStatus
+  blockedBy?: string[]
+}
+
+/** `todo_write` 的变更集（`engine/todo.rs::execute` 的 `changes`）。 */
+export type TodoChanges = { created?: TodoItem[]; completed?: TodoItem[] }
+
+/** `todo_write` 回执 / 持久化载荷（`engine/todo.rs::execute` 的 json 键）。 */
+export type TodosPayload = {
+  todos?: TodoItem[]
+  total?: number
+  completed?: number
+  planId?: string
+  changes?: TodoChanges
+  unchanged?: boolean
+}
+
 /** `GET /api/sessions/:id/git`（`workspace::git::report` 的三种形状，消费方必须分流处理）。 */
 export type GitCounts = {
   changed: number
@@ -564,7 +641,7 @@ export type RulesView = { cwd: string; rules: RuleRow[] }
 /** 待办清单（`GET /api/sessions/:id/todos`）。`todos:null` = 这个会话还没建过清单。 */
 export type TodosView = {
   ok: boolean
-  todos: { todos?: TodoItem[]; total?: number; completed?: number; cancelled?: number } | null
+  todos: TodosPayload | null
   active?: boolean
   run_exists?: boolean
   run_id?: string

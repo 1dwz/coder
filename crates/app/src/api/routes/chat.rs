@@ -86,39 +86,9 @@ pub(in crate::api::routes) async fn chat(
     };
     let _ = session;
     // `/goal …` 的兜底入口：前端正常会把目标命令发到 `POST /api/sessions/:id/goal`，
-    // 但排队执行、旧客户端或直接调 API 仍可能把整条命令送进这里。`Set` 按目标轮处理
-    // （用户消息就是目标正文）；纯状态命令**不**创建任务，明确指路到目标端点。
-    if let Some(command) = crate::engine::goal::parse_command(&req.content) {
-        return match command {
-            // 目标设置（含 \`--turns\`）交给 \`run_command\`：首轮正文版本与回执只有它知道
-            // （与 \`routes::goal\` 同一落点）。裸 \`/goal\` 是**查看**（Qoder \`fFs\`），
-            // 不创建任务，与 pause/resume 等状态命令一样指路到目标端点。
-            crate::engine::goal::Command::Set { .. } | crate::engine::goal::Command::SetWithTurns { .. } => {
-                match crate::engine::goal::engine::run_command(&state, &req.session_id, command, None) {
-                    Ok(outcome) => match outcome.run {
-                        Some(run) => (StatusCode::ACCEPTED, Json(run)).into_response(),
-                        None => (
-                            StatusCode::CONFLICT,
-                            Json(serde_json::json!({
-                                "error": "目标已设置；当前任务结束后会自动开始推进",
-                                "goal": outcome.goal,
-                                "notice": outcome.notice,
-                            })),
-                        )
-                            .into_response(),
-                    },
-                    Err(crate::engine::goal::engine::CommandError::Invalid(message)) => {
-                        bad_request(message)
-                    }
-                    Err(crate::engine::goal::engine::CommandError::Internal(message)) => {
-                        server_err(anyhow::anyhow!(message))
-                    }
-                }
-            }
-            _ => bad_request(
-                "这是目标状态命令，不创建任务：请发到 POST /api/sessions/:id/goal（前端目标条会自动走这条）",
-            ),
-        };
+    // 但旧客户端或直接调 API 仍可能把整条命令送进这里——走同一套命令逻辑（同一个解析器 / 回执）。
+    if super::goal::is_goal_command_line(&req.content) {
+        return super::goal::run_goal_command(&state, &req.session_id, &req.content);
     }
     let run =
         match state

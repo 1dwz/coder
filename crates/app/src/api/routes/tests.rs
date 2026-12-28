@@ -1689,8 +1689,8 @@ async fn 会话待办端点三种形态都分开报() {
     // ② 有清单且那次 run 已经结束 → active:false（界面要说清「上次任务的清单」）
     let run = db.create_run(&sid, "t1", None).unwrap();
     let payload = crate::engine::todo::execute(&serde_json::json!({"todos":[
-        {"content":"第一步","status":"completed"},
-        {"content":"第二步","status":"in_progress"},
+        {"id":"a","content":"第一步","status":"completed"},
+        {"id":"b","content":"第二步","status":"in_progress"},
     ]}));
     db.save_session_todos(&sid, &run.id, &serde_json::to_string(&payload).unwrap())
         .unwrap();
@@ -2607,8 +2607,10 @@ async fn 改模型不得静默重置默认模型() {
             lan_enabled: None,
             ask_timeout_secs: None,
             goal_enabled: None,
-            goal_max_token_budget: None,
+            goal_token_budget: None,
             goal_max_turns: None,
+            goal_max_active_minutes: None,
+            goal_model_proposed: None,
             llm_title_model: None,
             llm_polish_model: None,
             llm_locate_model: None,
@@ -2711,8 +2713,10 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             lan_enabled: None,
             ask_timeout_secs: None,
             goal_enabled: None,
-            goal_max_token_budget: None,
+            goal_token_budget: None,
             goal_max_turns: None,
+            goal_max_active_minutes: None,
+            goal_model_proposed: None,
             llm_title_model: None,
             llm_polish_model: None,
             llm_locate_model: None,
@@ -2776,8 +2780,10 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             lan_enabled: None,
             ask_timeout_secs: None,
             goal_enabled: None,
-            goal_max_token_budget: None,
+            goal_token_budget: None,
             goal_max_turns: None,
+            goal_max_active_minutes: None,
+            goal_model_proposed: None,
             llm_title_model: None,
             llm_polish_model: None,
             llm_locate_model: None,
@@ -2943,8 +2949,10 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         lan_enabled: None,
         ask_timeout_secs: n,
         goal_enabled: None,
-        goal_max_token_budget: None,
+        goal_token_budget: None,
         goal_max_turns: None,
+        goal_max_active_minutes: None,
+        goal_model_proposed: None,
         llm_title_model: None,
         llm_polish_model: None,
         llm_locate_model: None,
@@ -3022,8 +3030,10 @@ async fn 标题模型可写可读且不影响默认模型() {
             lan_enabled: None,
             ask_timeout_secs: None,
             goal_enabled: None,
-            goal_max_token_budget: None,
+            goal_token_budget: None,
             goal_max_turns: None,
+            goal_max_active_minutes: None,
+            goal_model_proposed: None,
             llm_title_model: title.map(str::to_string),
             llm_polish_model: None,
             llm_locate_model: None,
@@ -3935,50 +3945,66 @@ fn 设置写入的每个字段都被处理() {
     );
 }
 
-/// 设置页的默认轮次预算：可选项原样生效，不在可选项里的一律回默认 20（Qoder `setGoalMaxTurns(null)`）。
+/// 目标预算设置（`PUT /api/settings` → `GET /api/settings`）：与运行时的归一口径同源，
+/// 负数按「无上限」落库，`GET` 回显归一后读数（0 = 无上限）与提案开关线值。
 ///
-/// 反向对照：把 `put_settings` 里「不在可选项 → 默认」那一句删掉（原样写入 7）→
-/// 最后一条断言读到 7，红。
+/// 反向对照：把 `put_settings` 里的 `goal_max_turns` 写入删掉 → `display_budgets` 的轮次
+/// 断言红；把 `goal_token_budget` 写入的负数归一去掉 → 无上限断言红。
 #[tokio::test]
-async fn 默认轮次预算只接受可选项() {
-    let (state, dir) = crate::test_support::state("settings-goal-max-turns");
-    let put = |n: Option<i64>| SettingsPut {
-        thinking_level: None,
-        skills_dir: None,
-        llm_models: None,
-        llm_active: None,
-        lan_enabled: None,
-        ask_timeout_secs: None,
-        goal_enabled: None,
-        goal_max_token_budget: None,
-        goal_max_turns: n,
-        llm_title_model: None,
-        llm_polish_model: None,
-        llm_locate_model: None,
-        model_sync_interval_secs: None,
-        model_sync_ignored: None,
-        model_sync_removed: None,
-        tavily_api_keys: None,
-    };
-    let res = put_settings(State(state.clone()), axum::Json(put(Some(10)))).await;
-    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
-    assert_eq!(crate::engine::goal::default_max_turns(&state.db), 10);
-
-    // `-1` 是合法选项（不限）——「在可选项里」的判据必须放行它。
-    let res = put_settings(State(state.clone()), axum::Json(put(Some(-1)))).await;
-    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
-    assert_eq!(
-        crate::engine::goal::default_max_turns(&state.db),
-        crate::platform::db::UNLIMITED_GOAL_TURNS
-    );
-
-    let res = put_settings(State(state.clone()), axum::Json(put(Some(7)))).await;
+async fn 目标设置写入并回显归一值() {
+    let (state, dir) = crate::test_support::state("settings-goal");
+    let put =
+        |token: Option<i64>, turns: Option<i64>, minutes: Option<i64>, proposed: Option<&str>| {
+            SettingsPut {
+                thinking_level: None,
+                skills_dir: None,
+                llm_models: None,
+                llm_active: None,
+                lan_enabled: None,
+                ask_timeout_secs: None,
+                goal_enabled: None,
+                goal_token_budget: token,
+                goal_max_turns: turns,
+                goal_max_active_minutes: minutes,
+                goal_model_proposed: proposed.map(str::to_string),
+                llm_title_model: None,
+                llm_polish_model: None,
+                llm_locate_model: None,
+                model_sync_interval_secs: None,
+                model_sync_ignored: None,
+                model_sync_removed: None,
+                tavily_api_keys: None,
+            }
+        };
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put(Some(12_345), Some(7), Some(30), Some("disabled"))),
+    )
+    .await;
     assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
     assert_eq!(
-        crate::engine::goal::default_max_turns(&state.db),
-        crate::platform::db::DEFAULT_GOAL_MAX_TURNS,
-        "7 不在可选项里：按 null 处理回 20"
+        crate::engine::goal::settings::display_budgets(&state.db),
+        (12_345, 7, 30),
+        "三档预算必须与写入值逐项一致"
     );
+    assert!(
+        !crate::engine::goal::settings::model_proposed_allowed(&state.db),
+        "disabled 必须让 propose_goal 被禁用"
+    );
+
+    // 负数按无上限落库；GET 回显归一后读数（0 = 无上限）与提案线值
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(put(Some(-1), Some(-1), Some(-5), Some("alwaysAsk"))),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    let body = crate::test_support::json_body(get_settings(State(state.clone())).await).await;
+    assert_eq!(body["goal_token_budget"], 0);
+    assert_eq!(body["goal_max_turns"], 0);
+    assert_eq!(body["goal_max_active_minutes"], 0);
+    assert_eq!(body["goal_model_proposed"], "alwaysAsk");
+    assert_eq!(body["goal_enabled"], true, "总开关缺省开");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4004,8 +4030,10 @@ async fn tavily密钥写入设置表并立即重建池() {
         lan_enabled: None,
         ask_timeout_secs: None,
         goal_enabled: None,
-        goal_max_token_budget: None,
+        goal_token_budget: None,
         goal_max_turns: None,
+        goal_max_active_minutes: None,
+        goal_model_proposed: None,
         llm_title_model: None,
         llm_polish_model: None,
         llm_locate_model: None,
@@ -4063,70 +4091,98 @@ async fn tavily密钥写入设置表并立即重建池() {
     let _ = std::fs::remove_dir_all(&sdir);
 }
 
-/// `clear` / `pause` 命令的提示**落在会话里**（Qoder `pFs` 重播），而不是只回响应体。
+/// 目标命令端点（`/api/sessions/:id/goal`）的响应体：快照 + 历史卡片 + 回执文案。
 ///
-/// 反向对照：把 `goal_command` 里 `outcome.replay` 那段 `announce` 删掉 → 第一条断言红。
+/// 守：GET 空会话回 `goal: null`；POST 命令回 `{snapshot, cards, notice}`；无目标 pause 报
+/// 400（不是压成成功）；DELETE 幂等且 cards 末尾是 cleared 卡片。
+///
+/// 反向对照：把 `run_goal_command` 末尾的 `bind_host` 删掉不影响本用例（本用例不带活跃目标）；
+/// 把 `clear_goal` 的幂等分支（无目标也 200）改成 404 → 最后一条断言红。
 #[tokio::test]
-async fn 清除目标的提示落进会话() {
-    use super::goal::{clear_goal, goal_command, GoalCommandReq};
+async fn 目标命令端点返回快照卡片与回执() {
+    use super::goal::{clear_goal, get_goal, goal_command, GoalCommandReq};
     use axum::extract::Path as AxumPath;
 
-    let (state, dir) = crate::test_support::state("goal-cmd-announce");
+    let (state, dir) = crate::test_support::state("goal-cmd-endpoint");
     let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
-    // 先设一个目标（会建 run；把它收掉，免得 pause 判据受活跃 run 影响）。
-    let out = crate::engine::goal::engine::run_command(
-        &state,
-        &sid,
-        crate::engine::goal::Command::Set {
-            objective: "目标正文".into(),
 
-            deprecated_set: false,
-            invalid_turns: None,
-        },
-        None,
+    // 空会话：`/goal`（status）→ `No Goal is set.`；无目标 pause → 400
+    let resp = goal_command(
+        State(state.clone()),
+        AxumPath(sid.clone()),
+        axum::Json(GoalCommandReq {
+            command: "/goal".into(),
+        }),
     )
-    .unwrap();
-    if let Some(run) = out.run {
-        state.runs.finish(&run.id);
-    }
-    let notices = |state: &crate::platform::state::SharedState| -> Vec<String> {
-        state
-            .db
-            .list_messages(&sid)
-            .unwrap()
-            .into_iter()
-            .filter(|m| m.kind.as_deref() == Some(crate::engine::goal::NOTICE_KIND))
-            .filter_map(|m| m.content)
-            .collect()
-    };
-
-    let resp = clear_goal(State(state.clone()), AxumPath(sid.clone())).await;
+    .await;
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    assert_eq!(notices(&state), vec!["Goal cleared.".to_string()]);
-
-    // 没有目标时 clear：仍然回 `No active goal to clear.`，同样落进会话。
-    let _ = clear_goal(State(state.clone()), AxumPath(sid.clone())).await;
-    assert_eq!(
-        notices(&state),
-        vec![
-            "Goal cleared.".to_string(),
-            "No active goal to clear.".to_string()
-        ]
-    );
-
-    // 响应体仍带 `notice` / `replay`（前端据此即时提示，不依赖刷新）。
+    let body = crate::test_support::json_body(resp).await;
+    assert!(body["snapshot"]["goal"].is_null(), "无目标必须是 null 快照");
+    assert_eq!(body["notice"], "No Goal is set.");
     let resp = goal_command(
         State(state.clone()),
         AxumPath(sid.clone()),
         axum::Json(GoalCommandReq {
             command: "/goal pause".into(),
-            token_budget: None,
         }),
     )
     .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // 直接经运行时建目标（不绑宿主：测试里不让它真起一轮续跑）→ GET 能读到快照与卡片。
+    crate::engine::goal::service(&state)
+        .dispatch(
+            &state,
+            &sid,
+            crate::engine::goal::GoalControlRequest::Create {
+                objective: "目标正文".into(),
+            },
+            false,
+        )
+        .unwrap();
+    let body =
+        crate::test_support::json_body(get_goal(State(state.clone()), AxumPath(sid.clone())).await)
+            .await;
+    assert_eq!(body["snapshot"]["goal"]["objective"], "目标正文");
+    assert_eq!(body["snapshot"]["goal"]["status"], "active");
+    assert_eq!(body["cards"][0]["kind"], "set");
+    assert_eq!(body["cards"][0]["condition"], "目标正文");
+
+    // POST `/goal pause` → 快照 paused、回执带原因、多一张 paused 卡片
+    let resp = goal_command(
+        State(state.clone()),
+        AxumPath(sid.clone()),
+        axum::Json(GoalCommandReq {
+            command: "/goal pause".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
     let body = crate::test_support::json_body(resp).await;
-    assert_eq!(body["notice"], "No active goal to pause.");
-    assert_eq!(body["replay"], true);
+    assert_eq!(body["snapshot"]["goal"]["status"], "paused");
+    assert!(
+        body["notice"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("Goal paused: 目标正文"),
+        "回执要点名状态与目标: {body}"
+    );
+    assert_eq!(body["cards"].as_array().map(|a| a.len()), Some(2));
+
+    // DELETE 幂等：第一次 earlier cleared 卡片，第二次仍 200 且 goal null
+    let resp = clear_goal(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let body = crate::test_support::json_body(resp).await;
+    assert!(body["snapshot"]["goal"].is_null());
+    assert_eq!(
+        body["cards"]
+            .as_array()
+            .and_then(|a| a.last())
+            .map(|c| c["kind"].clone()),
+        Some(serde_json::json!("cleared"))
+    );
+    let resp = clear_goal(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -90,16 +90,22 @@ pub fn append_conditional_defs(
     }
 }
 
-/// 追加目标工具（`get_goal` / `create_goal` / `update_goal`）的定义。
-/// 只有「真正下发工具」的路径才需要问开关，其余调用点一字不改。
-/// 开关关闭时三个工具**完全不可见**——下发一个注定报「目标功能已关闭」的工具，
-/// 只会诱使模型反复试一个不可能成功的调用。
-pub fn append_goal_defs(defs: &mut Vec<crate::contracts::ToolDef>, enabled: bool) {
+/// 追加目标工具（`get_goal` / `update_goal` / 可选 `propose_goal`）的定义。
+///
+/// 判据由调用方算好传入：`enabled` = 总开关 `settings::goal_enabled` 且本会话不是
+/// 子代理 / 队友会话；`model_proposed_allowed` = `settings::model_proposed_allowed`
+/// （`disabled` 时连 `propose_goal` 的定义都不下发）。开关关闭时工具**完全不可见**——
+/// 下发一个注定被拒的工具，只会诱使模型反复试一个不可能成功的调用。
+pub fn append_goal_defs(
+    defs: &mut Vec<crate::contracts::ToolDef>,
+    enabled: bool,
+    model_proposed_allowed: bool,
+) {
     if !enabled {
         return;
     }
     let has = |defs: &Vec<crate::contracts::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
-    for d in crate::engine::goal::tool::tool_defs() {
+    for d in crate::engine::goal::tools::tool_defs(model_proposed_allowed) {
         if !has(defs, &d.name) {
             defs.push(d);
         }

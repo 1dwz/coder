@@ -9,7 +9,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { ApiError, api } from '../api/client'
 import { emptyLive, liveForRun, openRun, runIsActive, withStreamError, type LiveState } from '../api/sse'
-import type { Goal, Msg, QueueItem, RunBrief, SessionRow, Tokens } from '../api/types'
+import type { GoalView, Msg, QueueItem, RunBrief, SessionRow, Tokens } from '../api/types'
 import type { RunStatusView } from '../api/types.extra'
 import { freshData, freshError, pollKey } from './poll-key'
 
@@ -316,11 +316,12 @@ export function useQueue(
   return { queue: data ?? [], error, reload }
 }
 
+/** 会话目标视图（快照 + 历史卡；`goal:null` 是事实不是故障）。 */
 export function useGoal(
   sid: string | null,
-): { goal: Goal | null; error: string | null; reload: () => void } {
+): { goal: GoalView | null; error: string | null; reload: () => void } {
   const { data, error, reload } = usePoll(
-    async () => (sid ? (await api.goal(sid)).goal : null),
+    async () => (sid ? await api.goal(sid) : null),
     [sid],
     10000,
     Boolean(sid),

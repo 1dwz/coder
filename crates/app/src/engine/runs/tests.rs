@@ -788,9 +788,10 @@ fn 重试成功后清空重试类别() {
 /// 反例（修前，2026-12 复核）：`sink_for_session` / `sink_for_run` 在构造处各
 /// `Arc::new(Mutex::new(None))` 一份，于是 `spawn_run` 捕获 panic 后取的旁路 sink
 /// （`sink_for_run`）**永远**读到 `None`：
-/// - `finalize_panicked_run` 得到 `error_kind = None`，
-///   `goal::engine::after_run("error", None, …)` 就把「额度耗尽（`usage_limited`，
-///   可自动续跑）」判成 **blocked（必须人工 resume）**——一次 panic 让目标停摆；
+/// - `finalize_panicked_run` 得到 `error_kind = None`（旧 Qoder 目标系统靠它把
+///   「额度耗尽（`usage_limited`，可自动续跑）」与其它失败（`blocked`）分开——
+///   一次 panic 让目标停摆；新 Goal 系统不再消费它，但「旁路 sink 与主 sink 共享读数」
+///   这条不变量仍由本用例钉住）；
 /// - 旁路 sink 自己 emit 的 Error 也进不了主 sink 的 `last_error`，
 ///   于是 `finish_run` 落下的 `runs.error` 可能为空（用户看到「无原因中断」）。
 ///

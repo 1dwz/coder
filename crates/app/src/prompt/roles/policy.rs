@@ -172,7 +172,7 @@ const HOST_INTRINSIC: &[&str] = &[
     "todo_write",
     "finish_task",
     "get_goal",
-    "create_goal",
+    "propose_goal",
     "update_goal",
     "request_teammate",
     "assign_task",

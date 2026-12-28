@@ -210,11 +210,15 @@ export function Composer({
     setBusy(true)
     setNotice(null)
     try {
-      if (text.startsWith('/goal ')) {
-        await api.goalCommand(session.id, text)
+      // 裸 `/goal`（无尾文）也是一条命令：交给目标端点而不是当普通消息发到 /api/chat
+      // （走 chat 的兜底分支会丢掉回执 notice，也不触发 onGoal 刷新）。
+      if (text === '/goal' || text.startsWith('/goal ')) {
+        const r = await api.goalCommand(session.id, text)
         clearDraft()
         onGoal()
         onSessions()
+        // 命令回执走本地 notice（不引入全局提示通道）；无回执时保持清空。
+        if (r.notice) setNotice(r.notice)
         return
       }
       const parts = images.map((i) => i.part)

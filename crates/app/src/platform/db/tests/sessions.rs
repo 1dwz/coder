@@ -188,14 +188,14 @@ fn 回退到某条用户消息时截断其后全部历史() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 回退历史时必须把**会话目标**一并清掉（与 `delete_session_rows` 同口径）。
+/// 回退历史时必须把**会话目标状态记录**一并清掉（与 `delete_session_rows` 同口径）。
 ///
-/// 为什么：回退后那些轮次已不在历史里，而目标若仍 `active`，`turns_used` 记的是已被删的
-/// 轮次；`goal::stop::resume_active_goals` 是空实现（重启不续跑），它会一直停在 active 直到
-/// 用户手动 `/goal resume`——那次续跑只能对着半截上下文往前走。
+/// 为什么：`goal_state_records` 是 qwen Goal 的 transcript journal，恢复时从后往前找最新
+/// 可解析的一条重建目标。回退删掉了那段轮次却留着记录，恢复出的目标就带着指向已删消息的
+/// `after_message_id` 游标（证据窗 `messages.id > after_message_id` 整个是空的）。
 ///
 /// 反向对照：删掉 `truncate_from_message` 事务里那句
-/// `DELETE FROM session_goals WHERE session_id=?1` → 本用例红。
+/// `DELETE FROM goal_state_records WHERE session_id=?1` → 本用例红。
 #[test]
 fn 回退历史同时清掉会话目标() {
     let dir = std::env::temp_dir().join("coder-test-rewind-goals");
@@ -212,19 +212,18 @@ fn 回退历史同时清掉会话目标() {
             },
         )
         .unwrap();
-    db.replace_session_goal(&s.id, "把仓库推到商业级", None, 20, None)
+    db.append_goal_state_record(&s.id, "rec-1", None, r#"{"state":"active"}"#, m.id)
         .unwrap();
-    assert!(
-        db.session_goal(&s.id)
-            .unwrap()
-            .is_some_and(|g| g.is_active()),
-        "前置条件：目标处于 active"
+    assert_eq!(
+        db.goal_state_records(&s.id).unwrap().len(),
+        1,
+        "前置条件：目标状态记录已落库"
     );
 
     db.truncate_from_message(&s.id, m.id).unwrap();
     assert!(
-        db.session_goal(&s.id).unwrap().is_none(),
-        "回退后目标必须随之消失；留着 active 目标 = 用户没请求的自动执行"
+        db.goal_state_records(&s.id).unwrap().is_empty(),
+        "回退后目标状态记录必须随之消失；留着记录 = 恢复出指向已删轮次的目标"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

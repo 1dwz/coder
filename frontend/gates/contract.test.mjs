@@ -56,8 +56,13 @@ const jsonKeys = (body) => {
   const out = new Set([...body.matchAll(/"([A-Za-z_][A-Za-z0-9_]*)"\s*:/g)].map((m) => m[1]))
   // `list_tools` 把 `group` / `dynamic` 用 `obj.insert("group", …)` 补进去——那同样是下发字段。
   for (const m of body.matchAll(/\.insert\(\s*"([A-Za-z_][A-Za-z0-9_]*)"/g)) out.add(m[1])
+  // `out["planId"] = …` / `v["blockedBy"] = …` 也是回执字段（不在 json! 内联里）。
+  for (const m of body.matchAll(/\["([A-Za-z_][A-Za-z0-9_]*)"\]\s*=/g)) out.add(m[1])
   return out
 }
+
+/** serde `rename_all = "camelCase"` 的字段在 Rust struct 里是 snake_case；比对时两边归一。 */
+const snakeOf = (key) => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)
 
 /** TS 类型字面量里声明的字段名（跳过索引签名与注释；单行写法按分号切）。 */
 function tsFields(name) {
@@ -90,11 +95,36 @@ const CASES = [
   },
   {
     ts: 'TodoItem',
-    label: 'todo.rs::execute（json 键）',
+    label: 'engine/todo.rs::TodoItem（struct）',
+    rust: 'crates/app/src/engine/todo.rs',
+    anchor: /pub struct TodoItem \{/,
+    kind: 'struct',
+    min: 4,
+  },
+  {
+    ts: 'TodosPayload',
+    label: 'engine/todo.rs::execute（json 键 + 下标赋值）',
     rust: 'crates/app/src/engine/todo.rs',
     anchor: /pub fn execute\(args: &Value\) -> Value \{/,
     kind: 'json',
-    min: 3,
+    min: 10,
+  },
+  {
+    ts: 'TodoChanges',
+    label: 'engine/todo.rs::execute（json 键 + 下标赋值）',
+    rust: 'crates/app/src/engine/todo.rs',
+    anchor: /pub fn execute\(args: &Value\) -> Value \{/,
+    kind: 'json',
+    min: 10,
+    minFields: 2,
+  },
+  {
+    ts: 'TodosView',
+    label: 'routes/runs.rs::session_todos（json 键）',
+    rust: 'crates/app/src/api/routes/runs.rs',
+    anchor: /pub\(super\) async fn session_todos\(/,
+    kind: 'json',
+    min: 5,
   },
   {
     ts: 'SubagentRow',
@@ -125,12 +155,36 @@ const CASES = [
     minFields: 4,
   },
   {
-    ts: 'Goal',
-    label: 'db/goals.rs::SessionGoal（struct）',
-    rust: 'crates/app/src/platform/db/goals.rs',
-    anchor: /pub struct SessionGoal \{/,
+    ts: 'GoalRecord',
+    label: 'engine/goal/protocol.rs::GoalRecord（struct，camelCase 线名）',
+    rust: 'crates/app/src/engine/goal/protocol.rs',
+    anchor: /pub struct GoalRecord \{/,
     kind: 'struct',
-    min: 10,
+    min: 15,
+  },
+  {
+    ts: 'GoalSnapshotV2',
+    label: 'engine/goal/protocol.rs::GoalSnapshotV2（struct）',
+    rust: 'crates/app/src/engine/goal/protocol.rs',
+    anchor: /pub struct GoalSnapshotV2 \{/,
+    kind: 'struct',
+    min: 4,
+  },
+  {
+    ts: 'GoalCard',
+    label: 'engine/goal/card.rs::GoalCard（struct）',
+    rust: 'crates/app/src/engine/goal/card.rs',
+    anchor: /pub struct GoalCard \{/,
+    kind: 'struct',
+    min: 6,
+  },
+  {
+    ts: 'GoalOrder',
+    label: 'engine/goal/protocol.rs::GoalOrder（struct）',
+    rust: 'crates/app/src/engine/goal/protocol.rs',
+    anchor: /pub struct GoalOrder \{/,
+    kind: 'struct',
+    min: 3,
   },
   {
     ts: 'GitView',
@@ -289,7 +343,7 @@ for (const c of CASES) {
       declared.size >= minFields,
       `${c.ts} 只声明了 ${declared.size} 个字段（期望 ≥${minFields}；类型被掏空了？）`,
     )
-    const missing = [...declared].filter((k) => !rustKeys.has(k)).sort()
+    const missing = [...declared].filter((k) => !rustKeys.has(k) && !rustKeys.has(snakeOf(k))).sort()
     assert.deepEqual(
       missing,
       [],

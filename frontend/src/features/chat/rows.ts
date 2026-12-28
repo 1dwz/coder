@@ -17,9 +17,6 @@ const NOTICE_LABEL: Record<string, string> = {
   background_task: '后台回注',
   subagent_result: '子代理交付',
   goal_continuation: '目标续跑',
-  goal_objective: '目标更新',
-  goal_resumed: '目标恢复',
-  goal_notice: '目标提示',
 }
 
 function isTurnStart(m: Msg): boolean {
@@ -64,7 +61,11 @@ export function buildRows(msgs: Msg[]): { rows: Row[]; calls: Map<string, TurnIn
       const kind = m.kind ?? ''
       const pending = m.pending === true
       const inserted = kind === 'input'
-      const notice = kind === 'context' || kind === 'goal_continuation' || kind === 'goal_objective' || kind === 'goal_resumed' || kind === 'goal_notice' || kind === 'background_task' || kind === 'subagent_result'
+      const notice =
+        kind === 'context' ||
+        kind === 'goal_continuation' ||
+        kind === 'background_task' ||
+        kind === 'subagent_result'
       turnKey = key
       calls.set(key, { calls: 0 })
       if (notice) {

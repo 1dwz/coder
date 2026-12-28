@@ -87,7 +87,7 @@ pub(in crate::platform::db) const MESSAGE_COLUMNS: &str =
     "id, session_id, role, content, tool_calls, \
      tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, \
      total_tokens, cache_read_tokens, cache_write_tokens, superseded_by, compacted_at, \
-     surface_seq, images, kind, reasoning, created_at";
+     surface_seq, images, kind, reasoning, created_at, goal_id, goal_revision, goal_turn_id";
 
 /// messages 行 → Message 结构（列顺序与 [`MESSAGE_COLUMNS`] 一致）。
 pub(in crate::platform::db) fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -113,6 +113,10 @@ pub(in crate::platform::db) fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite
         kind: r.get(18)?,
         reasoning: r.get(19)?,
         created_at: r.get(20)?,
+        // v4 追加列（列尾）：旧库经迁移补上的行这两组均为 NULL。
+        goal_id: r.get(21)?,
+        goal_revision: r.get(22)?,
+        goal_turn_id: r.get(23)?,
     })
 }
 

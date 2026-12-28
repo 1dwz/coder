@@ -22,9 +22,8 @@
 //!    一次「用户删了正在跑的会话」就会变成任务崩溃。孤儿行由周期维护按「会话/任务已不存在」
 //!    回收，比外键更贴合这套生命周期。
 //! 2. **小表不用 `WITHOUT ROWID`**。收益只有省掉一个隐式主键索引，代价是主键列被内联进
-//!    **每一条**二级索引：`session_goals` 会把 `objective`（可能上千字）塞进 `status` 索引，
-//!    `run_execs` / `run_file_edits` 同理把 `detail` / `path` 塞进各自的会话索引。
-//!    行数少（上限 = 会话数 / 任务数）时省下的那一个 B 树远小于索引膨胀。
+//!    **每一条**二级索引：`run_execs` / `run_file_edits` 会把 `detail` / `path` 塞进各自的
+//!    会话索引。行数少（上限 = 会话数 / 任务数）时省下的那一个 B 树远小于索引膨胀。
 //! 3. **`messages.kind` 不加 CHECK**。它是**开放式**标记（`context` / `input` / `tool_image` /
 //!    `background_task` / `subagent_result` / `workspace_files` …），新增一种注入段不该要求
 //!    一次「旧库归档重建」。`runs.status` 相反：那六个值是部分索引与十余条 SQL 硬编码引用的
@@ -88,7 +87,14 @@ pub(in crate::platform::db) fn create_schema(conn: &Connection) -> anyhow::Resul
             kind TEXT,
             reasoning TEXT,
             created_at TEXT NOT NULL
-        );
+            -- goal 上下文（v4）：NULL = 非目标轮（`goal_id` / `goal_revision` / `goal_turn_id`
+            -- 三列同生同灭；`turn_id` = 产生这条消息的 `runs.id`）。
+            --
+            -- 这三行故意写成「逗号顶格」的形态：列必须追加在表**列尾**，而 v3→v4 的
+            -- `ALTER TABLE ADD COLUMN` 由 SQLite 把新列插在收尾 `)` 之前（列定义前面留一个
+            -- 空格），`迁移后的结构与全新安装完全一致` 拿 `sqlite_master` 原文归一化后逐字
+            -- 比较两侧——写整齐了反而会红。
+            , goal_id TEXT, goal_revision INTEGER, goal_turn_id TEXT);
         CREATE TABLE IF NOT EXISTS compactions(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT NOT NULL,
@@ -165,31 +171,28 @@ pub(in crate::platform::db) fn create_schema(conn: &Connection) -> anyhow::Resul
             payload TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
-        -- 会话**当前目标**（`/goal`）：一行一个会话，覆盖式语义。
+        -- 目标状态记录（qwen-code Goal 的 **transcript journal**）：**只追加**的状态记录流。
         --
-        -- 为什么独立成表而不是从目标工具的历史结果里捞：目标状态会被**系统**改写
-        -- （预算耗尽 → budget_limited、轮次出错 → blocked、用户暂停），那些改写没有
-        -- 对应的模型工具调用；从工具结果反推会把「系统事实」说成「模型决定」。
+        -- 为什么不是「一行一个会话的当前状态」：qwen 的 Goal 状态由 `GoalStateRecordPayloadV2`
+        -- 记录流按序归约得到，恢复 = 从后往前找**最新可解析**的一条 `goal_state` 记录
+        -- （新记录解析失败回退更旧并 warn，全不可解析 → 持久化不可用）。覆盖式单行表会把
+        -- 「状态怎么走到这里」的轨迹抹掉，历史卡片与证据窗也失去锚点。
         --
-        -- 规模上限 = 会话数（主键 `session_id`），随 `delete_session_rows` 级联删除；
-        -- 不存在只增不删的路径。
-        CREATE TABLE IF NOT EXISTS session_goals(
-            session_id TEXT PRIMARY KEY,
-            goal_id TEXT NOT NULL,
-            objective TEXT NOT NULL,
-            status TEXT NOT NULL,
-            token_budget INTEGER,
-            tokens_used INTEGER NOT NULL DEFAULT 0,
-            time_used_seconds INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            -- Qoder Goal 协议层（见 `docs/DESIGN-goal-qoder.md` §3）：轮次预算（-1 = 不限）、
-            -- 已用轮次、credits 预算/用量、本段 active 会话已走过但尚未结算的秒数。
-            max_turns INTEGER NOT NULL DEFAULT 20,
-            turns_used INTEGER NOT NULL DEFAULT 0,
-            credits_budget REAL,
-            credits_used REAL NOT NULL DEFAULT 0,
-            run_seconds INTEGER NOT NULL DEFAULT 0
+        -- 列语义：`uuid` 由写方预生成（= 记录 id，同时是证据游标 `recordId` 的锚点）；
+        -- `run_id` = 触发这条记录的 run（可空）；`payload` = GoalStateRecordPayloadV2 JSON；
+        -- `after_message_id` = 写这条时该会话 messages 的最大 id（证据窗 = `id > after_message_id`）。
+        --
+        -- 规模随会话内目标转换次数增长，但随 `delete_session_rows` 与历史回退
+        -- （`truncate_from_message`）按会话一并清掉，不存在只增不删的路径；
+        -- 索引见 [`create_indexes`] 的 `idx_goal_state_records_session`。
+        CREATE TABLE IF NOT EXISTS goal_state_records(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            uuid TEXT NOT NULL UNIQUE,
+            session_id TEXT NOT NULL,
+            run_id TEXT,
+            payload TEXT NOT NULL,
+            after_message_id INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
         );
         -- 写类工具（`write_file` / `edit_file`）每次落盘带来的增删行数（v11）：
         -- 交付里 `files` 块的**唯一来源**，不再由模型估算（见 `crate::engine::file_edits`）。
@@ -299,9 +302,9 @@ pub(in crate::platform::db) fn create_indexes(conn: &Connection) -> anyhow::Resu
         CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);
         CREATE INDEX IF NOT EXISTS idx_run_inputs_run ON run_inputs(run_id, consumed, id);
         CREATE INDEX IF NOT EXISTS idx_run_queue_session ON run_queue(session_id, id);
-        -- 启动恢复：只按状态查「还在跑的目标」，一个会话最多一行。
-        CREATE INDEX IF NOT EXISTS idx_session_goals_status
-            ON session_goals(status);
+        -- 目标状态记录：按会话顺序读 / 取最新一条（`ORDER BY seq`）与级联删除。
+        CREATE INDEX IF NOT EXISTS idx_goal_state_records_session
+            ON goal_state_records(session_id, seq);
         -- 子代理会话按派发者回指（列出子会话 / 并发计数）。
         CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
         -- 按会话回收 / 历史查询改动行（交付本身只认 run_id）。
@@ -398,8 +401,9 @@ pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result
     // 不足以当理由：孤儿行的代价是库只涨不缩，且没有任何报错会提示。
     // 判据由 `db::todos::tests::删除会话时清单一并回收` 钉住。
     conn.execute("DELETE FROM session_todos WHERE session_id=?1", [id])?;
-    // 目标：一行一个会话，随会话一起走。漏删的形态同样是「库只涨不缩、没有报错」。
-    conn.execute("DELETE FROM session_goals WHERE session_id=?1", [id])?;
+    // 目标状态记录（`goal_state_records`）：追加式 journal，按会话列删。
+    // 漏删的形态同样是「库只涨不缩、没有报错」；判据由 `db::goals::tests` 钉住。
+    conn.execute("DELETE FROM goal_state_records WHERE session_id=?1", [id])?;
     conn.execute("DELETE FROM sessions WHERE id=?1", [id])?;
     Ok(())
 }

@@ -330,14 +330,12 @@ const TODO_LABEL: Record<string, string> = {
   completed: '已完成',
   in_progress: '进行中',
   pending: '待办',
-  cancelled: '已取消',
 }
 
 const TODO_MARK: Record<string, string> = {
   completed: '✓',
   in_progress: '◐',
   pending: '○',
-  cancelled: '✕',
 }
 
 function TodoBody({ v }: { v: Extract<ToolView, { kind: 'todo' }> }) {
@@ -350,7 +348,7 @@ function TodoBody({ v }: { v: Extract<ToolView, { kind: 'todo' }> }) {
   return (
     <div className="todo-list">
       {v.items.map((t, i) => {
-        const known = t.status === 'completed' || t.status === 'in_progress' || t.status === 'cancelled'
+        const known = t.status === 'completed' || t.status === 'in_progress'
         const cls = known ? t.status : 'pending'
         return (
           <div className={`todo-list__item todo-list__item--${cls}`} key={`${t.id}-${i}`}>

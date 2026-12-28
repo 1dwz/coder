@@ -52,8 +52,8 @@
 
 因此 `session_todos` 一行一个会话（主键就是 `session_id`）：规模上限 = 会话数，
 且随 `delete_session_rows` 级联删除（`platform::db::todos::tests::删除会话时清单一并回收` 钉住）。
-写入点唯一在 `todo::execute_and_persist`，且**只有 `ok:true` 的调用才落库**——
-一次被拒的调用（条数超限 / status 写错）没有改变任何清单状态。
+写入点唯一在 `todo::execute_and_persist`，且**只有 `ok:true` 且非 no-op（`unchanged:false`）的调用才落库**——
+一次被拒的调用（如 status 写错）没有改变任何清单状态；清单没变（深度相等）也不写库。
 
 ### 3.2 Git 读数为什么在后端，且必须 `--no-optional-locks`
 
@@ -114,7 +114,7 @@
 - **两种空态分开**：待办「还没建清单」与「读取失败」是两句话（当前无独立门禁）。
 - **`active:false` 必须标「上次任务」**：否则用户以为当前任务正按历史清单推进。
 - **`ahead/behind = null` 写「无上游」而不是 `↑0↓0`**：0 会被读成「与远端齐平」。
-- **状态双通道**：待办用字形（✓ ◐ ○ ✕）+ 颜色 + `aria-label` 状态词；
+- **状态双通道**：待办用字形（○ 未开始 / ◐ 进行中 / ✓ 已完成；qwen 三态，旧 `cancelled` 已删除）+ 颜色；
   健康态用文字 + 圆点（圆点 `aria-hidden`，读屏已读到文字）。
 - **右栏自身不得横向溢出**：待办正文与 git 路径都是长字符串，
   一条 `nowrap` 就能把 268px 的列顶到几千像素，而整页 `scrollWidth` 不会超标

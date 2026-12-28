@@ -139,10 +139,10 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "todo" => Some(crate::engine::todo::TOOL_NAME),
         "finish_task" => Some(crate::engine::finish::TOOL_NAME),
         // 目标工具：三个都进容错表。漏一行 → 落到「未知工具」（同上一条的成因）。
-        // 目标工具还会被模型写成 `Create-Goal` / `createGoal`，归一化后必须命中。
-        "create_goal" => Some(crate::engine::goal::tool::CREATE_GOAL_TOOL_NAME),
-        "update_goal" => Some(crate::engine::goal::tool::UPDATE_GOAL_TOOL_NAME),
-        "get_goal" => Some(crate::engine::goal::tool::GET_GOAL_TOOL_NAME),
+        // 目标工具还会被模型写成 `Propose-Goal` / `proposeGoal`，归一化后必须命中。
+        "propose_goal" => Some(crate::engine::goal::tools::PROPOSE_GOAL),
+        "update_goal" => Some(crate::engine::goal::tools::UPDATE_GOAL),
+        "get_goal" => Some(crate::engine::goal::tools::GET_GOAL),
         // 队友工具：条件性追加（队友会话里不下发），但模型仍可能写变形名，
         // 这里必须认得出——不认就等于「下发了却报未知工具」。
         "request_teammate" => Some(crate::engine::subagent::REQUEST_TOOL),
@@ -276,13 +276,15 @@ mod tests {
         // fs/shell 工具不在这张表里（由 `normalize_fs_tool_name` 负责）
         assert_eq!(resolve_builtin_tool("read_file"), None);
         // 驼峰变体（模型常写）：归一化后必须命中，否则落到「未知工具」
-        assert_eq!(resolve_builtin_tool("createGoal"), Some("create_goal"));
+        assert_eq!(resolve_builtin_tool("proposeGoal"), Some("propose_goal"));
+        assert_eq!(resolve_builtin_tool("updateGoal"), Some("update_goal"));
+        assert_eq!(resolve_builtin_tool("getGoal"), Some("get_goal"));
         assert_eq!(
             resolve_builtin_tool("finishTask"),
             Some(crate::engine::finish::TOOL_NAME)
         );
         assert_eq!(resolve_builtin_tool("useSkill"), Some("use_skill"));
-        assert_eq!(resolve_builtin_tool("Create-Goal"), Some("create_goal"));
+        assert_eq!(resolve_builtin_tool("Propose-Goal"), Some("propose_goal"));
     }
 
     /// `normalize_fs_tool_name` 的 `KNOWN` 名单必须覆盖**全部**内置工具。

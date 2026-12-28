@@ -160,23 +160,26 @@ pub enum ChatEvent {
         /// 值与落库的 kind 同源（[`crate::platform::db::resolve_message_kind`]），不得在事件侧另判一次。
         kind: String,
     },
-    /// 会话目标（`/goal`）状态变化：创建、改状态、记账、清除。
+    /// 会话 Goal 状态变化（`ChatEvent::GoalState`，serde 标签 `goal_state`）：创建、改状态、
+    /// 轮次收尾、验证结果、清除、恢复重播。
     ///
-    /// `goal` 是目标行的完整 JSON（与 `GET /api/sessions/:id/goal` 同形），`null` 表示
-    /// 目标被清除。前端据此即时刷新目标条——目标会在一次任务**内部**跨多轮变化
-    /// （预算耗尽、模型标记完成），只靠轮询会让用户看到过期读数。
+    /// `snapshot` 是 `GoalSnapshotV2` 的完整 JSON（与 `GET /api/sessions/:id/goal` 同形）；
+    /// `cause` 是触发这次广播的迁移原因线值（`create` / `turn_finished` / `verifier_reject` …；
+    /// 不带迁移原因的纯姿态广播为空串）。前端据此即时刷新目标条——目标会在一次任务**内部**
+    /// 跨多轮变化（预算耗尽、验证结果、清除），只靠轮询会让用户看到过期读数。
     ///
     /// 为什么契约层只放一个不透明 `Value`：事件模块只依赖 serde（见模块文档），
-    /// 目标的数据形状属于 `db::SessionGoal`，放进来会造成 `event → db` 的反向依赖。
-    GoalUpdated {
-        goal: serde_json::Value,
+    /// 目标的数据形状属于 `engine::goal`，放进来会造成 `event → goal` 的反向依赖。
+    GoalState {
+        snapshot: serde_json::Value,
+        cause: String,
     },
-    /// 一条**用户可见的状态提示**（Qoder 斜杠命令 / 中断的 `ui.addItem({type:"info"})` 行）。
+    /// 一条**用户可见的状态提示**（宿主提示行：命令回执 / 中断通知）。
     ///
-    /// 只在「命令没有别的通道说这句话」时发：`/goal clear|pause`（Qoder `pFs` 重播）、
-    /// 点停止触发的 `Goal paused: …`。`/goal set|resume|status` 的回执走命令响应或提交的正文，
-    /// 与 Qoder 一样不再额外发一条。不进入 LLM 上下文，也不落库；没有活跃事件流时改写成
-    /// 一条 `kind = "goal_notice"` 的会话提示行（同样不在 LLM 上下文里，刷新后仍在）。
+    /// 不进入 LLM 上下文，也不落库；没有活跃事件流时由调用方自己决定落成会话行还是丢弃。
+    /// 当前 G3a 只保留这条线协议通道（前端 `sse` 仍消费 `notice` 事件），新的 Goal 系统
+    /// 用 `GoalState` 广播与命令响应回执，不再产生它。
+    #[allow(dead_code)]
     Notice {
         text: String,
     },
@@ -210,6 +213,7 @@ impl ChatEvent {
     }
 
     /// 一条用户可见的状态提示（见 [`ChatEvent::Notice`]）。
+    #[allow(dead_code)]
     pub fn notice(text: impl Into<String>) -> Self {
         Self::Notice { text: text.into() }
     }

@@ -62,14 +62,6 @@ pub struct ModelCfg {
     /// 模型是否支持图片输入
     #[serde(default)]
     pub vision: bool,
-    /// 服务端按模型下发的 turn-budget 档位表（Qoder `dynamic_turn_budget.models[key].limits`，
-    /// 缺省 `CTc = [24,48,96,192,384]`）。`None` = 未配置 → 不注入任何 turn-budget 提醒
-    /// （Qoder `VCi` 无配置时返回 undefined）。
-    ///
-    /// 为什么放在模型配置上：原文的档位表就是**按模型 key** 下发的（`Object.hasOwn(t.models, A.key)`），
-    /// 「这个模型有预算、预算几档」是模型的属性，不是进程全局设置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_budget_limits: Option<Vec<u64>>,
     /// 思考等级：**空串（默认）= 不指定**（不发送任何思考参数，跟随上游默认）；
     /// 否则为 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` 之一。
     ///

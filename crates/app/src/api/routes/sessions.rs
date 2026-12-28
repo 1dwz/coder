@@ -469,6 +469,12 @@ pub(in crate::api::routes) async fn delete_session(
     match state.db.delete_session(&id) {
         Ok(()) => {
             // 置顶按工作区（cwd）保存，不随会话删除而变——无需清理。
+            // 活跃待办提醒是进程内 per-session 状态：会话删了必须一并清掉，
+            // 否则同一会话 id 再也读不到但内存条目还在（7x24 有界性）。
+            crate::engine::todo::clear_active_todo_state(&state, &id);
+            // 目标运行时的进程内会话态同样要清（内存态的 permit / 队列 / pending proposal）。
+            // 持久层 `goal_state_records` 已随 `delete_session` 的级联删除清掉。
+            crate::engine::goal::service(&state).forget_session(&state, &id);
             // 同步剔除会话级模型选择的残留。失败只告警：主删除已成功，
             // 残留行只是脏数据，不该把整个删除请求判为失败。
             if let Err(e) = crate::config::session_models::remove(&state.db, &id) {

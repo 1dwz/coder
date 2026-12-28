@@ -15,7 +15,8 @@ import type {
   CommandCfg,
   DirsView,
   GitView,
-  Goal,
+  GoalCommandView,
+  GoalView,
   Health,
   HooksView,
   Msg,
@@ -159,14 +160,11 @@ export const api = {
     get<TodosView>(`/api/sessions/${encodeURIComponent(id)}/todos`),
   subagents: (id: string) =>
     get<SubagentsView>(`/api/sessions/${encodeURIComponent(id)}/subagents`),
-  goal: (id: string) => get<{ goal: Goal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`),
+  goal: (id: string) => get<GoalView>(`/api/sessions/${encodeURIComponent(id)}/goal`),
   goalCommand: (id: string, line: string) =>
-    post<{ goal: Goal | null; run?: Run | null }>(
-      `/api/sessions/${encodeURIComponent(id)}/goal`,
-      { command: line },
-    ),
+    post<GoalCommandView>(`/api/sessions/${encodeURIComponent(id)}/goal`, { command: line }),
   clearGoal: (id: string) =>
-    del<{ goal: Goal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`),
+    del<GoalView>(`/api/sessions/${encodeURIComponent(id)}/goal`),
   polish: (id: string, instruction: string, images: ImagePart[] = []) =>
     post<{ instruction: string; has_context?: boolean; repaired?: boolean }>(
       `/api/sessions/${encodeURIComponent(id)}/polish`,

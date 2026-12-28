@@ -240,7 +240,7 @@ t('⑥ todo_write / ask_user_question / use_skill / read_file 视图', () => {
     args: {
       todos: [
         { id: '1', content: '写解析', status: 'completed' },
-        { id: '2', content: '写样式', status: 'in_progress' },
+        { id: '2', content: '写样式', status: 'in_progress', blockedBy: ['1'] },
         { id: '3', content: '跑门禁', status: 'pending' },
       ],
     },
@@ -251,6 +251,51 @@ t('⑥ todo_write / ask_user_question / use_skill / read_file 视图', () => {
   assert.equal(todo.total, 3)
   assert.equal(todo.completed, 1)
   assert.equal(todo.items[1].status, 'in_progress')
+  assert.deepEqual(todo.items[1].blockedBy, ['1'], 'blockedBy 应保留在前端视图里')
+  assert.equal(todo.items[0].blockedBy, undefined)
+  assert.ok(!todo.items.some((t) => t.status === 'cancelled'), '三态视图不得出现 cancelled')
+
+  // 旧数据 / 模型残留的四态值：cancelled 已删除，落回 pending 而不是渲染「已取消」。
+  const legacy = planTool({
+    tool: 'todo_write',
+    args: {
+      todos: [
+        { id: 'x', content: '旧项', status: 'cancelled' },
+        { id: 'y', content: '完成项', status: 'completed' },
+      ],
+    },
+    result: JSON.stringify({ ok: true, output: '' }),
+    status: 'ok',
+  })
+  assert.equal(legacy.kind, 'todo')
+  assert.equal(legacy.items[0].status, 'pending')
+  assert.deepEqual(
+    legacy.items.map((t) => t.status),
+    ['pending', 'completed'],
+  )
+
+  // 结束回执里的 todos 是服务端权威终态（依赖保留后），优先于入参 todos。
+  const fromResult = planTool({
+    tool: 'todo_write',
+    args: { todos: [{ id: '1', content: '入参旧文案', status: 'pending' }] },
+    result: JSON.stringify({
+      ok: true,
+      output: '',
+      todos: [{ id: '1', content: '回执终态', status: 'completed' }],
+      changes: { created: [], completed: [] },
+      unchanged: false,
+      total: 1,
+      completed: 1,
+      planId: 'p1',
+    }),
+    status: 'ok',
+  })
+  assert.equal(fromResult.kind, 'todo')
+  assert.equal(fromResult.items[0].content, '回执终态')
+  assert.equal(fromResult.completed, 1)
+  assert.equal(fromResult.total, 1)
+  assert.equal(fromResult.planId, 'p1')
+  assert.equal(fromResult.unchanged, undefined)
 
   const ask = planTool({
     tool: 'ask_user_question',

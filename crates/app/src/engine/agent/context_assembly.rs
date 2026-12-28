@@ -18,6 +18,7 @@ use super::{
     RunSink, CONTEXT_KIND, CONTEXT_MARK_PREFIX, WORKSPACE_FILES_CALL_ID, WORKSPACE_FILES_KIND,
     WORKSPACE_FILES_TOOL,
 };
+use crate::platform::state::SharedState;
 
 /// 从 DB 历史重建完整上下文序列 `(messages, msg_ids)`。
 ///
@@ -239,7 +240,7 @@ fn inject_workspace_files(
 ///
 /// 消息带 `kind='input'` 标记：前端据此区分「任务中途补入」的气泡，模型侧不受影响。
 pub(crate) fn inject_pending_inputs(
-    state: &AppState,
+    state: &SharedState,
     session_id: &str,
     cwd: &str,
     sink: &RunSink,
@@ -256,8 +257,11 @@ pub(crate) fn inject_pending_inputs(
         // 未指定时退化为 `input`，与历史行为一致。回落判据住在 `db::resolve_message_kind`，
         // 与 `finish_run`、「待生效」回读三条路径共用（不得在此处再写一份 `unwrap_or`）。
         let kind = crate::platform::db::resolve_message_kind(input.kind.as_deref());
+        // 补入输入属于这一轮（目标轮同样带 Goal 三列，verifier 证据窗按 goalContext 过滤）。
+        let goal_ctx = crate::engine::goal::run_goal_context(state, session_id, sink.run_id());
         let new_msg = NewMessage {
             kind: Some(kind),
+            goal: goal_ctx.as_ref().map(|ctx| ctx.as_goal_context()),
             ..NewMessage::user(&input.content).with_images(input.images.as_deref())
         };
         // 「落消息」与「回填 input ↔ message 关联」必须在**同一事务**里完成。

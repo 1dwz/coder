@@ -124,15 +124,20 @@ pub(crate) async fn assemble_tool_defs(
     // `use_skill` 的追加判据是「技能清单非空」——工作区与全局都为空时自动不追加
     //（模型看不到 `use_skill`，也就不会去试一个注定失败的调用）。
     crate::tools::assembly::append_conditional_defs(&mut defs, &skill_names, &command_names);
-    // 目标工具：判据唯一实现在 `goal::enabled`（与续跑、用户命令同一函数）。
-    crate::tools::assembly::append_goal_defs(&mut defs, crate::engine::goal::enabled(&state.db));
     // 子代理工具：判据「本会话不是子代理会话」（子代理不得再派，深度上限 `MAX_DEPTH`）。
     // `session` 为 `None`（无会话上下文：工具清单 / 预览）时按「允许」处理——那份清单回答
     // 「有哪些能力」，与「本轮给不给它」是两件事（与目标工具同一取向）。
     //
-    // 判据**只算一次**：下面两个门用的是同一个值。以前两边各调一次 `can_dispatch`，每次
-    // 都读一行 `sessions`，而且「这两个门说的是同一件事」只能靠两处都写对来维持。
+    // 判据**只算一次**：下面三个门用的是同一个值。以前各处分别调 `can_dispatch`，每次
+    // 都读一行 `sessions`，而且「这几个门说的是同一件事」只能靠几处都写对来维持。
     let can_dispatch = session.map(|s| crate::engine::subagent::can_dispatch(&state.db, s));
+    // 目标工具（get_goal / update_goal / propose_goal）：总开关与提案开关的唯一解析入口
+    // 在 `goal::settings`（与续跑、用户命令同一函数）；子代理 / 队友会话**不下发**
+    // （qwen `forSubAgent` 直接返回；目标三工具只属于顶层会话）。
+    let goal_enabled =
+        crate::engine::goal::settings::goal_enabled(&state.db) && can_dispatch.unwrap_or(true);
+    let model_proposed_allowed = crate::engine::goal::settings::model_proposed_allowed(&state.db);
+    crate::tools::assembly::append_goal_defs(&mut defs, goal_enabled, model_proposed_allowed);
     crate::tools::assembly::append_subagent_defs(&mut defs, can_dispatch.unwrap_or(true));
     // 代码定位（`locate_code`）：与队友工具同一判据（主会话才下发；子代理会话看不见）。
     crate::tools::assembly::append_locate_defs(&mut defs, can_dispatch.unwrap_or(true));

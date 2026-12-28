@@ -52,22 +52,11 @@ struct RunEntry {
     /// 为什么住在 entry 而不是在 sink 构造处各 `Arc::new` 一份（2026-12 修的实测缺陷）：
     /// `sink_for_session` / `sink_for_run` 是**旁路** sink，panic 收尾
     /// （`spawn_run` → `finalize_panicked_run`）拿到的正是 `sink_for_run` 的结果。
-    /// 各新建一份的结果是旁路 sink 永远读到 `None`——于是一次「先 rate_limit 重试、
-    /// 随后 panic」的 run 会被 `goal::engine::after_run("error", None, …)` 判成
-    /// **blocked（必须人工 resume）**，而它明明是额度耗尽（`usage_limited`，可自动续跑）。
-    /// 与 `inbox` / `wall_clock_from` 同一条口径：**同一个 run 的读数只有一个作者**。
+    /// 各新建一份的结果是旁路 sink 永远读到 `None` —— 重试类别的 RMS 与「模型重试
+    /// 类别 ≠ 上游真因」在 subagent / panic 路径上错报。
+    /// 与 `inbox` 同一条口径：**同一个 run 的读数只有一个作者**。
     last_error: Arc<Mutex<Option<String>>>,
     last_retry_kind: Arc<Mutex<Option<String>>>,
-    /// 目标耗时的**上次记账点**（`goal::manager::account_wall_clock` 的起点）。
-    ///
-    /// 为何不是「本 run 的起点」（那正是修掉的那处缺陷）：目标记账是**分段**做的——
-    /// 每轮请求前把「上次记账点到现在」累进 `run_seconds`，收尾时再把最后一段补上。
-    /// 两处必须共用同一个「上次记账点」，否则收尾那一笔会把已经逐轮累加过的整段 run
-    /// 再算一遍（实测取消 / error 路径下 `run_seconds` ≈ 真实的 2 倍，预算提示与完成回执全错）。
-    ///
-    /// 住在 entry 而不是 sink 构造处各新建一份：`sink_for_session` / `sink_for_run` 派生的
-    /// 旁路 sink 与主 sink 必须看到同一个记账点（panic 路径的收尾补记正是走旁路 sink）。
-    wall_clock_from: Arc<Mutex<std::time::Instant>>,
     /// 本 run 的**轮次序号**（live 块 id 的序号来源）。
     ///
     /// 住在 entry 而不是 sink 构造处各新建一份：旁路 sink（`sink_for_session` /
@@ -105,9 +94,9 @@ impl RunManager {
 
     /// 登记「怎么启动一个 run」。由装配层（`boot.rs::bootstrap`）在状态建好后调用一次。
     ///
-    /// **为什么需要这层回调**：`goal` 的自动续跑必须经 `agent::spawn_run`
-    /// （它带 panic 兜底），而 `goal` 直接依赖 `agent` 会与装配层成环。
-    /// 回调把方向倒过来——持有执行器的那一层登记实现，领域模块只发请求。
+    /// **为什么需要这层回调**：`background_inject` / `schedule` / `subagent` 都要经
+    /// `agent::spawn_run`（带 panic 兜底）开轮，而 `runs` 不能反过来依赖 `agent`
+    /// （装配层成环）。回调把方向倒过来——持有执行器的那一层登记实现，调用方只发请求。
     /// 与 `TaskManager::set_finish_hook` 同一模式。
     pub fn set_spawn_hook(&self, hook: Arc<SpawnHook>) {
         if self.spawn.set(hook).is_err() {
@@ -182,8 +171,6 @@ impl RunManager {
         // 再次落库才整段蹦出来（正是 `round_block_ids` 那处修复要消灭的症状）。
         // 纳秒时间戳让每个 entry 落在互不相交的区间上，且同一 entry 内仍然严格 +1。
         let round_seq = Arc::new(std::sync::atomic::AtomicU64::new(entry_epoch()));
-        let started_at = std::time::Instant::now();
-        let wall_clock_from = Arc::new(Mutex::new(started_at));
         map.insert(
             run_id.to_string(),
             RunEntry {
@@ -194,7 +181,6 @@ impl RunManager {
                 last_error: last_error.clone(),
                 last_retry_kind: last_retry_kind.clone(),
                 round_seq: round_seq.clone(),
-                wall_clock_from: wall_clock_from.clone(),
             },
         );
         Some(RunSink {
@@ -207,7 +193,6 @@ impl RunManager {
             last_retry_kind,
             inbox,
             round_seq,
-            wall_clock_from,
         })
     }
 
@@ -236,7 +221,6 @@ impl RunManager {
             last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
             round_seq: entry.round_seq.clone(),
-            wall_clock_from: entry.wall_clock_from.clone(),
         })
     }
 
@@ -259,7 +243,6 @@ impl RunManager {
             last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
             round_seq: entry.round_seq.clone(),
-            wall_clock_from: entry.wall_clock_from.clone(),
         })
     }
 
@@ -503,8 +486,6 @@ pub struct RunSink {
     /// 渲染集合里**的块，表现为「这一轮正文一个字都不显示」（内容最终对，只是不流式）。
     /// 序号只增不减，与数组长度彻底解耦。
     round_seq: Arc<std::sync::atomic::AtomicU64>,
-    /// 目标耗时的上次记账点（见 `RunEntry.wall_clock_from`）。
-    wall_clock_from: Arc<Mutex<std::time::Instant>>,
 }
 
 impl RunSink {
@@ -520,8 +501,7 @@ impl RunSink {
             }
         }
         // 上游恢复信号（与前端 `RETRY_CLEARING` 同集）：重试成功后还留着旧的 `rate_limit`
-        // 会把之后一次无关失败（认证 / 序列化 / 落库）误判成额度耗尽，目标被永久锁在
-        // `usage_limited`（/goal resume 不接受它）。
+        // 会让下一次失败的重试类别读数失真（旧类别不代表这一次失败）。
         if matches!(
             ev,
             ChatEvent::BlockStart { .. }
@@ -656,26 +636,6 @@ impl RunSink {
         &self.run_id
     }
 
-    /// 目标耗时的上次记账点（**只读，不动它**）。收尾补记最后一段用。
-    pub fn wall_clock_mark(&self) -> std::time::Instant {
-        *self
-            .wall_clock_from
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// 把记账点重置为此刻，返回旧值（即「自上次记账点到此刻」的那一段）。
-    ///
-    /// 两处调用：每轮请求前（累加分段）、Stop 判定 deny 后的续跑轮。
-    /// 收尾**不得**调它——补记要的是「最后一段」，重置会把起点抹掉。
-    pub fn reset_wall_clock_mark(&self) -> std::time::Instant {
-        let mut g = self
-            .wall_clock_from
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *g, std::time::Instant::now())
-    }
-
     /// 队列里是否有**尚未注入**的补入输入（收尾边界判据）。
     ///
     /// 为什么要这个判据：模型在一轮里声明收尾（`finish_task`）时，
@@ -727,6 +687,10 @@ impl RunSink {
     }
 
     /// 最近一次重试的错误种类（`rate_limit` / `server` / …；没有重试则 None）。
+    ///
+    /// 目标运行时不再消费它（旧 Qoder 版的 usage_limited/blocked 分流已删）；保留读数
+    /// 供 `engine::runs::tests` 钉住「重试成功/Usage 会清掉旧类别」这条不变量。
+    #[allow(dead_code)]
     pub fn last_retry_kind(&self) -> Option<String> {
         self.last_retry_kind.lock().ok().and_then(|g| g.clone())
     }

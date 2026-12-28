@@ -721,3 +721,61 @@ fn 中断缺口_被压缩取代的声明不补写() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 目标轮消息的三列 goal 上下文要真的落库并逐字读回；普通消息（未调 `with_goal`）三列是 NULL。
+///
+/// 守的失败模式：`insert_message_on` 的 INSERT 列清单与 `MESSAGE_COLUMNS` /
+/// `row_to_message` 下标不同步——SQLite 不做类型校验，错位只会表现为「字段串了」的脏数据，
+/// 不报错（`goal_revision` 是 `INTEGER`，串到 `goal_turn_id` 会读成空）。
+///
+/// 反向对照：把 INSERT 里 `goal_revision` 与 `goal_turn_id` 的绑定调个位置，或把
+/// `row_to_message` 的下标 22/23 对调 → 第二组断言红。
+#[test]
+fn 消息的goal上下文三列往返一致() {
+    let dir = std::env::temp_dir().join("coder-test-goal-context-columns");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\goal-context").unwrap();
+
+    // 普通消息：默认构造器给 `goal: None`，三列落 NULL（非目标轮）
+    let plain = db
+        .insert_message(&s.id, NewMessage::user("普通消息"))
+        .unwrap();
+    assert!(
+        plain.goal_id.is_none() && plain.goal_revision.is_none() && plain.goal_turn_id.is_none(),
+        "非目标轮的三列必须是 NULL"
+    );
+
+    // 目标轮消息：三列全部写入并由 `list_messages`（row_to_message）读回
+    let msg = db
+        .insert_message(
+            &s.id,
+            NewMessage::user("目标轮的消息").with_goal(Some(GoalContext {
+                goal_id: "goal-1",
+                revision: 3,
+                turn_id: "run-7",
+            })),
+        )
+        .unwrap();
+    assert_eq!(msg.goal_id.as_deref(), Some("goal-1"));
+    assert_eq!(msg.goal_revision, Some(3));
+    assert_eq!(msg.goal_turn_id.as_deref(), Some("run-7"));
+
+    let rows = db.list_messages(&s.id).unwrap();
+    let reloaded = rows.iter().find(|m| m.id == msg.id).unwrap();
+    assert_eq!(reloaded.goal_id.as_deref(), Some("goal-1"), "读回串列");
+    assert_eq!(
+        reloaded.goal_revision,
+        Some(3),
+        "goal_revision 是 INTEGER，读回值必须一致"
+    );
+    assert_eq!(reloaded.goal_turn_id.as_deref(), Some("run-7"));
+    let reloaded_plain = rows.iter().find(|m| m.id == plain.id).unwrap();
+    assert!(
+        reloaded_plain.goal_id.is_none()
+            && reloaded_plain.goal_revision.is_none()
+            && reloaded_plain.goal_turn_id.is_none(),
+        "普通消息读回后三列仍为 NULL"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

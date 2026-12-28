@@ -101,7 +101,7 @@ pub struct Source {
     pub path: PathBuf,
     /// 层名（`user:coder` / `project:coder`）。
     pub layer: String,
-    /// 事件名 → matcher 组。键是本仓认识的 5 个事件之一（大小写按 claude 原样）。
+    /// 事件名 → matcher 组。键是本仓认识的 7 个事件之一（大小写按 claude 原样）。
     pub groups: BTreeMap<String, Vec<Group>>,
     /// `disableAllHooks` 的**原始值**：`Some(true)` = 关掉全部 hook，`Some(false)` = 明确打开，
     /// `None` = 这份文件没提这件事。
@@ -138,8 +138,11 @@ impl Source {
     }
 }
 
-/// 本仓支持的 5 个事件（顺序 = claude 的生命周期顺序，日志与接口都按它排）。
+/// 本仓支持的 7 个事件（顺序 = 生命周期顺序，日志与接口都按它排）。
 ///
+/// 前 5 个沿用 claude 的名字；`TodoCreated` / `TodoCompleted` 是 qwen-code 特有的
+/// 待办生命周期事件（Validation 可阻断、PostWrite 只做副作用，见
+/// [`crate::integrations::hooks::HookSet::todo_created`] / [`crate::integrations::hooks::HookSet::todo_completed`]）。
 /// 其它 claude 事件（`SessionStart` / `PreCompact` / `Notification` …）**不在这里**：
 /// 它们没有对应的宿主时机，配了也不会跑，解析时记进 [`Source::unsupported`]。
 pub const SUPPORTED_EVENTS: &[&str] = &[
@@ -148,6 +151,8 @@ pub const SUPPORTED_EVENTS: &[&str] = &[
     "PostToolUse",
     "PostToolUseFailure",
     "Stop",
+    "TodoCreated",
+    "TodoCompleted",
 ];
 
 /// 默认超时（毫秒）：与 claude 一致——`UserPromptSubmit` 30 秒，其余 600 秒。

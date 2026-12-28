@@ -83,7 +83,7 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 **`RunSink` 必须持有取消通道的保活端**（`cancel_keepalive`）：`RunEntry` 被提前移除时 watch 通道
 不会关闭。没有它，`cancelled_changed()` 立刻返回 `Err`，所有 `select!` 把它当成取消——agent 会在
 **没人点停止**时自行退出。护栏 `runs::tests::entry被移除不会伪造取消信号`。
-`finalize_run` 的取消状态**只读一次并冻结**（`after_run` 是 await 点，读两次会出现事件/库分叉）。
+`finalize_run` 的取消状态**只读一次并冻结**（`goal_host::settle_goal_turn` 是 await 点，读两次会出现事件/库分叉）。
 
 ## 任务何时算 done（勿回退）
 
@@ -98,8 +98,9 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 - `finished:true` 但 `ok:false` **不得**收尾。同轮混发其它工具时，本轮全跑完再结束。
 - **终态正文必须落进 `messages`**（`engine::agent::round_support::persist_carry`）：被截断 / 断流时已流式
   交付、但没有自己 assistant 行的半截正文，收尾时补成一条消息，否则 **F5 之后丢一段**。两条不变量：
-  ① 经 `Db::place_message_before` 落在本轮 assistant 行**之前**；② 落库失败 / 纯空白也**照常走
-  `stop_check!()`**——早期 `None => return` 会让 `/goal` 在 DB 写失败时被静默终止。
+  ① 经 `Db::place_message_before` 落在本轮 assistant 行**之前**；② 落库失败 / 纯空白也**照常走完
+  本轮收尾**（`stop_hooks!` 与返回；终态与目标结算由 `finalize_run` 统一做）——早期 `None => return`
+  会让 `/goal`（旧实现）在 DB 写失败时被静默终止。
 
 **四个恢复配额各管一件事**：`compact_used` / `retry_used`（`RecoveryBudget`）/
 `continues_used`（截断与断流续写）/ `reasoning_continues_used`（只想不写）。

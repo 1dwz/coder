@@ -10,7 +10,6 @@ const MARK: Record<string, string> = {
   pending: '○',
   in_progress: '◐',
   completed: '✓',
-  cancelled: '✕',
 }
 
 const REASON_LABEL: Record<string, string> = {
@@ -145,7 +144,7 @@ export function Aside({
                     key={t.id ?? i}
                     className={`todo${t.status === 'completed' ? ' todo--done' : t.status === 'in_progress' ? ' todo--doing' : ''}`}
                   >
-                    <span className="todo__mark">{MARK[t.status ?? ''] ?? '○'}</span>
+                    <span className="todo__mark">{MARK[t.status] ?? '○'}</span>
                     <span>{t.content}</span>
                   </li>
                 ))}

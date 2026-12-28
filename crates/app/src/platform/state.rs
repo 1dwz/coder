@@ -33,15 +33,13 @@ pub struct AppState {
     /// 而环境变量是**进程级全局**——并行测试会互相把对方的目录改掉，真跑测试时
     /// 快照就可能写进线上数据目录。显式注入后，「写到哪」这件事在构造点就定死了。
     pub data_dir: PathBuf,
-    /// 目标模块的进程内小状态（Qoder `ThreadSession` 的 `pendingGoalKickoff` / `writtenAt`）。
-    /// 见 `goal::state`。测试各装配一个 `SharedState`，因此读数天然按实例隔离。
+    /// 目标运行时的进程内服务句柄（不透明槽：真实类型 `GoalService` 由
+    /// `engine::goal::service` 惰性创建并解释）。见 `platform::session_slot` 的模块文档。
     pub goal: crate::platform::session_slot::GoalSlot,
-    /// turn-budget 的 `turnCount`（Qoder `Yfo` 的入参）：键 `(session_id, run_id)`，按 run 计数。
-    ///
-    /// 与 `goal` 分开：它不是目标系统的事实（不进库、不跨请求），只是 agent loop 在一个 run
-    /// 内「已完成几次模型回答」的进程内读数；`run_exec` 进入时从 0 起算、run 结束即删。
-    /// 挂状态而非 static：并行测试各装配一个 `SharedState`。
-    pub turn_counts: std::sync::Mutex<std::collections::HashMap<(String, String), u64>>,
+    /// 活跃待办提醒的进程内状态（不透明槽：真实类型 `engine::todo::ActiveTodoStore`
+    /// 由 `engine::todo::active_todo_store` 惰性创建并解释）。每会话一条，随会话键；
+    /// 同样经 `platform::session_slot` 避免 `state ↔ engine` 成环。
+    pub active_todos: crate::platform::session_slot::TodoSlot,
 }
 
 pub type SharedState = Arc<AppState>;

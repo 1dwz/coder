@@ -201,8 +201,13 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         data_dir: data_dir.clone(),
         residents: Arc::new(resident::ResidentRegistry::new()),
         goal: crate::platform::session_slot::GoalSlot::new(),
-        turn_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
+        active_todos: crate::platform::session_slot::TodoSlot::new(),
     });
+
+    // Goal 状态广播监听器：把每次运行时状态迁移写成 `ChatEvent::GoalState`，经该会话
+    // 活跃 run 的 sink 发出去（没有活跃 run 时静默跳过，状态已落库）。监听器内部持
+    // `Weak<AppState>`，不会与 `AppState.goal` 形成引用环。
+    crate::engine::goal::install_listener(&state);
 
     // 后台任务终态回调：任务结束 → 结果回注所属会话（空闲时自动开一轮）。
     //
@@ -217,8 +222,10 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
             .tools
             .set_finish_hook(Arc::new(move |f| background_inject::deliver(&st, f)));
     }
-    // 「怎么开一轮」：同一套依赖倒置（与上面的 finish_hook 并列）。`goal` 的续跑
-    // 不能直接依赖 `agent`（会成环），所以由持有执行器的这一层登记实现。
+
+    // 「怎么开一轮」：同一套依赖倒置（与上面的 finish_hook 并列）。`background_inject` /
+    // `schedule` / `subagent` 都要经 `agent::spawn_run`（带 panic 兜底）开轮，而 `runs`
+    // 不能反过来依赖 `agent`（装配层成环），所以由持有执行器的这一层登记实现。
     // 回调只拿 `Weak`：持有 `Arc<AppState>` 会与 `AppState → RunManager → 回调`
     // 构成引用环（进程寿命内永不释放），而在签名里带 `SharedState` 又会让
     // `runs` 依赖 `state`、两者成环。升级失败（状态已销毁）时什么都不做——
@@ -466,9 +473,52 @@ async fn model_sync_round(
 pub(crate) async fn recover_after_restart(state: SharedState) {
     // 主 run：必须用 spawn_run 重新调度（不能用裸 tokio::spawn，否则 runs.status 永停 running）。
     recover_runs(state.clone()).await;
-    // 目标：被中断的那一轮已在上面重新排队；这里补的是「上一轮已正常结束、进程随即重启」
-    // 的 active 目标。`continue_if_idle` 会为已有活跃/排队任务的会话让位。
-    crate::engine::goal::stop::resume_active_goals(&state);
+    // 目标恢复（qwen ACP 的 restore + activateRestoredWork）：对「有 goal_state 记录」的会话
+    // 逐个恢复；**最新可恢复快照仍 active 且该会话没有活跃 run** 的，重绑宿主并激活续跑
+    // （`bind_host` 自己会恢复激活并 `queueContinuation`）。有活跃 run 的会话让位——那一轮
+    // 起跑时 dispatch 会 bind_host + begin_turn，收尾后走 resume_after_run。
+    //
+    // 顺序在 recover_runs 之后：被中断的 run 先重新排队（pending/running 行已可见，
+    // `session_has_active_run` 按库判就能跳过这些会话，不依赖异步 dispatch 的注册时序）。
+    match state.db.goal_state_record_sessions() {
+        Ok(sessions) => {
+            for session_id in sessions {
+                match state.db.session_has_active_run(&session_id) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            session = %session_id,
+                            "启动恢复：判断会话有没有活跃任务失败，跳过该会话的 Goal 恢复: {error:#}"
+                        );
+                        continue;
+                    }
+                }
+                crate::engine::agent::goal_host::bind_host(&state, &session_id);
+                match crate::engine::goal::service(&state).restore(&state, &session_id) {
+                    Ok(snapshot) => {
+                        let active = snapshot.goal.as_ref().is_some_and(|goal| {
+                            goal.status == crate::engine::goal::GoalStatus::Active
+                        });
+                        if active {
+                            tracing::info!(
+                                session = %session_id,
+                                "启动恢复：Goal 仍 active，已重新绑定宿主并排定续跑"
+                            );
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        session = %session_id,
+                        "启动恢复：恢复 Goal 失败: {}",
+                        error.message()
+                    ),
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!("启动恢复：读取有 Goal 记录的会话失败（本轮跳过 Goal 恢复）: {error:#}")
+        }
+    }
 }
 
 /// 维护周期（秒）：回收过期落盘文件、回收孤儿行、维护数据库空间。

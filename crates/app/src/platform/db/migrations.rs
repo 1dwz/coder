@@ -61,6 +61,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "后台工具改名（一次性数据迁移）",
         apply: step_v2_to_v3,
     },
+    Migration {
+        to: 4,
+        name: "goal 改为 qwen journal + 消息 goal 上下文列",
+        apply: step_v3_to_v4,
+    },
 ];
 
 /// 一条迁移步骤。
@@ -139,6 +144,15 @@ fn columns_of(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(cols)
+}
+
+/// 某张表是否已有该列——加列迁移的可重复执行判据。
+///
+/// 为什么需要它：库的起点不一定是「旧形状」——测试里会把全新库的 `user_version` 压回旧版
+/// 再走迁移链（结构已含新列），重跑同一步时 `ALTER TABLE ADD COLUMN` 会报 `duplicate column`
+/// 把迁移整步打回滚。有它就能在两种形状上都成功且结果一致。
+fn has_column(conn: &Connection, table: &str, column: &str) -> anyhow::Result<bool> {
+    Ok(columns_of(conn, table)?.iter().any(|c| c == column))
 }
 
 /// 「建新表 → 搬交集列 → 删旧表 → 改名」——SQLite 改约束的唯一办法。
@@ -521,6 +535,64 @@ fn step_v2_to_v3(conn: &Connection) -> anyhow::Result<()> {
                 rusqlite::params![new, old],
             )?;
         }
+    }
+    Ok(())
+}
+
+/// **v3 → v4**：qwen-code Goal 移植的存储面。
+///
+/// 四件事（全部可重复执行：任意 v3 形状、或结构已含新列的库上都不报错）：
+/// 1. 建 `goal_state_records` 表与索引 `idx_goal_state_records_session`——基线形状只住在
+///    `schema.rs`，这里写它的**增量**（与基线逐字一致，`迁移后的结构与全新安装完全一致` 比原文）；
+/// 2. `messages` 追加 `goal_id` / `goal_revision` / `goal_turn_id` 三列（必须追加在列尾——
+///    列序即 `row_to_message` 的取值下标）；`has_column` 判据让已带这三列的库跳过；
+/// 3. `DROP TABLE IF EXISTS session_goals`：旧 Qoder 目标状态不迁移（被替换，不是升级）；
+/// 4. 删废弃设置键 `goal_max_token_budget` 的行（qwen 版预算键是 `goal_token_budget`）。
+///
+/// 表不存在的夹具（只带单张表的库，如 `reclaim_handles_pragma_set_but_never_converted_db`）
+/// 按已有约定跳过对应语句。
+///
+/// 反向对照：删掉任一条 `ALTER`（或建表 / DROP / DELETE）→ `v3升级到v4建目标日志表并加消息目标列`
+/// 与 `迁移后的结构与全新安装完全一致` 对应断言红。
+fn step_v3_to_v4(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS goal_state_records(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            uuid TEXT NOT NULL UNIQUE,
+            session_id TEXT NOT NULL,
+            run_id TEXT,
+            payload TEXT NOT NULL,
+            after_message_id INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_goal_state_records_session
+            ON goal_state_records(session_id, seq);",
+    )?;
+    if has_table(conn, "messages")? {
+        for (column, ddl) in [
+            ("goal_id", "ALTER TABLE messages ADD COLUMN goal_id TEXT"),
+            (
+                "goal_revision",
+                "ALTER TABLE messages ADD COLUMN goal_revision INTEGER",
+            ),
+            (
+                "goal_turn_id",
+                "ALTER TABLE messages ADD COLUMN goal_turn_id TEXT",
+            ),
+        ] {
+            if !has_column(conn, "messages", column)? {
+                conn.execute(ddl, [])?;
+            }
+        }
+    }
+    // 旧 Qoder 目标表：被 qwen journal 整体替代，状态不迁移（表在索引随之消失）。
+    conn.execute_batch("DROP TABLE IF EXISTS session_goals;")?;
+    // 旧设置键废弃：qwen 版预算键为 `goal_token_budget`（默认 30_000_000）。
+    if has_table(conn, "settings")? {
+        conn.execute(
+            "DELETE FROM settings WHERE key IN ('goal_max_token_budget')",
+            [],
+        )?;
     }
     Ok(())
 }

@@ -27,6 +27,7 @@ hook 让你在宿主自己的固定时机（收到提示词、工具调用前后
 | `PreToolUse` | 工具轮里**执行之前**（门禁 `pipeline` 之后） | 可拒绝（该调用不执行，理由作为工具结果回给模型）；可 `updatedInput` 改写参数；可追加上下文 |
 | `PostToolUse` / `PostToolUseFailure` | 工具结果算出来**之后** | 只能反馈（`decision: block` 与 `additionalContext` 都拼进工具结果），不能撤销 |
 | `Stop` | 本轮即将收尾（`finish_task` 成功、或以正文收尾） | 可拒绝 → 把理由作为下一条 user 消息继续本轮（上限 8 次，见 §5） |
+| `TodoCreated` / `TodoCompleted` | `todo_write` 落库前后（qwen 特有事件，`phase` = `"Validation"` / `"PostWrite"`） | Validation 阶段 `decision:"block"`（或退出码 2 / `onFailure:block`）→ **不落库**并回 `Todo creation blocked: …` / `Todo completion blocked: …`；PostWrite 阶段失败只 `warn` 并把提醒追加进结果，不使写入失败。无 matcher 语义 |
 
 其余 claude 事件（`SessionStart` / `PreCompact` / `Notification` / `SubagentStart` /
 `SubagentStop` / `PermissionRequest` …）在本仓没有对应时机，配了会被解析层点名跳过——

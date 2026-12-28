@@ -30,7 +30,17 @@ qwen-code 是体量很大的 TypeScript/Node monorepo（29 个 `packages/` 顶�
 - 第 12 项 `includeTools` / `excludeTools`：`McpServerConfig::tool_visible`（`tool_defs` 与
   `call_by_full_name` 共用；改清单即重连）；
 - 第 2 项微压缩：`engine/context/microcompact.rs`（`needs_compaction` 分支里、LLM 摘要之前先瘦身）；
-- 第 10 项 todo `blockedBy`：`engine/todo.rs`（引用 / 自指 / 成环校验，坏引用整份拒绝）；
+- 第 10 项 Todo 系统完整移植（语义对照 `todoWrite.ts`）：`engine/todo.rs`（三态 `pending` / `in_progress` /
+  `completed`、`blockedBy` 校验 + 依赖保留、no-op、`planId`、`changes` / `llmContent`）、活跃待办提醒
+  （`ActiveTodoStore`，每 3 个工具轮注入一次）、`TodoCreated` / `TodoCompleted` hooks（Validation /
+  PostWrite）；存储仍用 `session_todos` 表（不搬 qwen 的 per-session JSON 文件）；plan mode 未做；
+- 第 13 项 Goal 系统**整套替换**为 qwen 版（不是「只借鉴可选点」）：`engine/goal/`（`protocol` /
+  `reducer` / `runtime` / `verifier` / `evidence` / `continuation` / `tools` / `command` / `settings` /
+  `persistence` / `card`）、`engine/agent/goal_host.rs`、`api/routes/goal.rs`、`platform/db/goals.rs`
+  （`goal_state_records` journal）、schema v4（`messages` goal 三列）、前端 GoalBar / 卡片；独立 verifier
+  证据裁决、三档预算 + wind-down、无进展暂停、blocked 审计、`get_goal` / `update_goal` / `propose_goal`、
+  `/goal` 命令；旧 Qoder 复刻实现与文档（`session_goals` 表、`create_goal`、`turn_budget`、
+  `DESIGN-goal-qoder.md`、`goal-templates.json`）已整份删除。差异与未移植清单见 `docs/DESIGN-goal.md` §11；
 - 第 9 项注入段前置：`engine/agent/augment.rs`（注入段在前、用户原文殿后）。
 
 其余项按 §4 的优先级待做；第 4 项 hooks 事件在本仓 `docs/DESIGN-hooks.md` §7 是**明确不做**
@@ -80,7 +90,7 @@ integrations/external-context、external-context-mem0、test-failure-explorer、
 | 读缓存 / 先读后改 | `FileReadCache` 缓存读取指纹，文件未变返回 `file_unchanged` 占位；编辑前检查「本会话读过」且 mtime/size 未变，变了拒绝并提示重读 | `tools/read-file.ts:203-279`、`tools/priorReadEnforcement.ts:15-38` |
 | 子代理 | `SubagentConfig` 支持 tools / disallowedTools / model / maxTurns / approvalMode / background / per-agent mcpServers / hooks；层级 session > project > user > extension > builtin；内置 Explore（只读）、review、claude-code、codex；fork 子代理继承上下文；后台并发上限 10 | `subagents/types.ts:71-196`、`subagent-manager.ts:345-408`、`fork-subagent.ts:16-47`、`background-tasks.ts:47-50` |
 | 提示词排序 | `movePromptContextAheadOfUserText` 把注入块移到用户文本之前，只改发往模型的副本；主请求与压缩 side-query 共用同一排序以共享缓存前缀 | `prompts.ts:823-864`、`prompt-context-order.ts:37-66` |
-| Todo / 计划模式 | `todo_write` 含 `blockedBy` + cycle 检测 + 至多一个 `in_progress`；plan mode 由 `enter_plan_mode` / `exit_plan_mode` + 审批后存 plan 文件并从历史 redact | `todoWrite.ts:36-94,155-156`、`exitPlanMode.ts:43-76,289,454-456` |
+| Todo / 计划模式 | `todo_write` 含 `blockedBy` + cycle 检测；规范提示「至多一个 `in_progress`」（`validateTodos` 不硬拒）；plan mode 由 `enter_plan_mode` / `exit_plan_mode` + 审批后存 plan 文件并从历史 redact | `todoWrite.ts:36-94,155-156`、`exitPlanMode.ts:43-76,289,454-456` |
 | 小工具 | `prune_tool_result`（只允许当前轮、可 compact 的结果，替换为一行摘要，原结果留在用户 transcript）；`get_context_remaining`（窗口 / 已用 / 剩余 / 自动压缩阈值） | `prune-tool-result.ts:28-48`、`get-context-remaining.ts:39-100` |
 | MCP 增强 | per-server `includeTools` / `excludeTools` / `trust` / `scope` / `discoveryTimeoutMs`；健康监控 30s / 3 次失败 / 5s 重连；OAuth token；resources / events / elicitation | `mcp-server-config.ts:138-196`、`mcp-client-manager.ts` |
 
@@ -101,9 +111,10 @@ integrations/external-context、external-context-mem0、test-failure-explorer、
 | 7 | 读缓存 / 先读后改 | `FileReadCache` + `file_unchanged` 占位 + 编辑前 mtime / size 校验 | `read_file` 每次重读全量；`edit_file` 不校验是否读过 | 每 run 读缓存 + 未变占位；编辑前对「读过但磁盘已变」拒绝；先做「有缓存才拦截」 | S–M | 待做 |
 | 8 | 子代理 frontmatter 扩展与外部执行器 | tools / model / maxTurns / background / per-agent hooks；fork 子代理 | 六个队友工具 + `groups` / `allowed_mcp_servers` / `dispatchable`；无 per-role tools 清单与模型覆盖 | `Agents/*.md` frontmatter 增 `tools` / `model` / `max_turns` / `background`；外部执行器另立项 | M–L | 待做 |
 | 9 | 提示词上下文缓存友好排序 | 注入块移到用户文本之前，只改 wire 副本 | `engine/agent/augment.rs` 把 `/技能`、`@文件` 追加在用户正文后 | **已落**：`augment` 改为「注入段在前、用户正文殿后」（DB 仍存原文）；摘要请求的排序未动（coder 的摘要输入是 `messages` 原样回放，天然同序） | S–M | **已应用** |
-| 10 | todo `blockedBy` + 计划模式 | `blockedBy` + cycle 检测；enter / exit plan mode | `engine/todo.rs` 四状态 + 上限，无依赖；无 plan mode | **已落 `blockedBy`**（`engine/todo.rs`：schema + 前向引用 / 自己 / 不存在 / 成环校验，坏引用整份拒绝）；plan mode 需要审批卡与 DB 行，另立项 | S / M–L | **已应用（部分）** |
+| 10 | todo 系统（`todo_write`）+ 计划模式 | 三态 `pending` / `in_progress` / `completed` + `blockedBy` + cycle 检测 + 依赖保留 + no-op + `planId` + active 提醒 + `TodoCreated` / `TodoCompleted` hooks；plan mode 由 `enter_plan_mode` / `exit_plan_mode` + 审批后存 plan 文件并从历史 redact | 旧：四状态 + 条数上限，无依赖 | **已完整移植 `todo_write` 语义**（`engine/todo.rs`：三态、`blockedBy` 校验与依赖保留、no-op、`planId`、`changes` / `llmContent`、活跃提醒 `ActiveTodoStore`（`AppState.active_todos`，节流 3 个工具轮）、`TodoCreated` / `TodoCompleted` hooks；存储仍用 `session_todos` 表而非 per-session JSON）；**plan mode 未做**（需审批卡与 DB 行，另立项） | S / M–L | **已应用（plan mode 除外）** |
 | 11 | `prune_tool_result` / `get_context_remaining` 小工具 | 模型主动裁当前轮结果；查询上下文余量 | 无 | `prune` 要改「当前 run 的模型上下文副本」不删 DB；`get_context_remaining` 复用 `context::stats_with_config` | S | 待做 |
 | 12 | MCP `includeTools` / `excludeTools` 等 | per-server 工具过滤 + 健康监控 + resources | lazy / eager、`requestTimeoutMs`、extra 保留、热重载、按 cwd 解析 | **已落 `includeTools` / `excludeTools`**（`McpServerConfig::tool_visible`，`tool_defs` + `call_by_full_name` 共用；改清单即重连）；健康监控 / resources / OAuth 待做 | S–M | **已应用（部分）** |
+| 13 | Goal 系统（`/goal`） | `goal-protocol` / `goal-reducer` / `goal-runtime` / `goal-verifier` / `goal-evidence` / `goal-persistence` / `goal-card` / `goal-tools` / `goal-continuation-prompt` / `goalCommand`：独立 verifier 证据裁决、三档预算 + wind-down、无进展暂停、blocked 审计、transcript journal、permit 轮次模型、三个模型工具 | 旧：Qoder CN 复刻（`session_goals` 单行表 + Stop hook 同 run 折返 + `create_goal` + `turn_budget`） | **整套替换为 qwen 版**（不是「只借鉴可选点」）：`engine/goal/`（protocol / reducer / runtime / verifier / evidence / continuation / tools / command / settings / persistence / card）、`engine/agent/goal_host.rs`、`api/routes/goal.rs`、`platform/db/goals.rs`（`goal_state_records` journal）、schema v4（`messages` goal 三列）、前端 GoalBar / 历史卡；差异与未移植清单见 `docs/DESIGN-goal.md` §11 | L | **已应用（整体替换）** |
 
 ---
 
@@ -151,7 +162,7 @@ integrations/external-context、external-context-mem0、test-failure-explorer、
 | `mods` 中间件与 `followup / speculation`（overlay 预执行） | 复杂且绑定 qwen 的 TUI / Web 模型；投机执行有真实副作用 |
 | Workflow DSL 与文件式团队 | coder 已有 DB 持久化队友 / exactly-once 交付，照搬会出现两套编排 |
 | 把记忆追加进 `QWEN.md` / `save_memory` | 与 coder 规则 / 记忆载体（`AGENTS.md` + `.coder/rules` + `.coder/memory`）冲突，制造第二来源 |
-| todo 的 per-session JSON 文件存储 | coder 已落 DB（`session_todos`）并接右栏；只借 `blockedBy` 语义 |
+| todo 的 per-session JSON 文件存储（`todos/<sid>.json`） | 语义（三态 / `blockedBy` / no-op / `planId` / active 提醒 / hooks）已完整移植；存储仍用 coder 的 `session_todos` 表（一会话一行、接右栏读数），不搬文件布局与存储路径 |
 | team-memory 自动 git commit / push | 超出工作区可写边界，agent 不应自主改 Git 状态 |
 | Omni 媒体工具 / image_gen / video_gen / browser-use / CUA | 与编码任务核心无关，需要时走 MCP / 插件 |
 | qwen 的 8,877 测试文件 / 15k 行 Config 单文件 | 规模不是优点；coder 保持小而可逆、单文件上限 |

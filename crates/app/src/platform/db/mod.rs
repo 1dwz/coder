@@ -1,7 +1,10 @@
 //! SQLite 持久层：sessions / messages / settings。
 //! 连接包在 std Mutex 中，只做同步小操作，不跨 await 持锁。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+/// 测试模块经 `use super::*` 取它（`compaction_tests` 等夹具的返回值类型）。
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
@@ -17,7 +20,7 @@ mod run_execs;
 // 导入是双侧 glob：子模块 `use super::*` 能看到父模块的私有绑定（它是后代），
 // 所以 `Db` / `Connection` / 各 DTO 不必在每个子文件里各写一遍。
 // 每个 glob 都不能省：子模块之间没有直接 use 关系，都靠父模块这条绑定互相看到。
-/// 会话持久目标（`session_goals` 表）：`/goal` 的唯一状态存储。
+/// 会话的目标状态（`goal_state_records` journal 读写；另含待删的 Qoder 遗留状态机函数）。
 mod goals;
 mod inputs;
 mod messages;
@@ -46,11 +49,8 @@ pub(crate) use self::schema::delete_session_rows;
 pub(crate) use self::schema::table_exists;
 // 「成对历史」判据的唯一解析实现：数「这条 assistant 声明了几次调用」。
 // 不重新导出的话 `use self::types::*` 的 glob 不会把 `pub(crate)` 项传到 `crate::platform::db` 之外。
-pub use self::goals::{
-    GoalUpdate, SessionGoal, DEFAULT_GOAL_MAX_TURNS, GOAL_STATUS_ACTIVE, GOAL_STATUS_BLOCKED,
-    GOAL_STATUS_BUDGET_LIMITED, GOAL_STATUS_COMPLETE, GOAL_STATUS_PAUSED,
-    GOAL_STATUS_USAGE_LIMITED, UNLIMITED_GOAL_TURNS,
-};
+// qwen Goal journal 的行类型（`goal::runtime` 与 `goal::mod` 读记录流时用到）。
+pub use self::goals::GoalStateRecordRow;
 // 维护轮已经持有连接，必须走 `_on` 变体（`Db` 的那把锁不可重入，见 `prune_file_edits`）。
 pub(crate) use self::file_edits::{prune_file_edits_on, FileEdit};
 pub(crate) use self::run_execs::prune_run_execs_on;
@@ -63,6 +63,9 @@ pub use self::scheduled::{
 
 pub use self::types::ConcurrencyFull;
 pub use self::types::ContextRow;
+// goal 轮上下文（v4）：后续单元接线前暂未在运行期引用。
+#[allow(unused_imports)]
+pub use self::types::GoalContext;
 pub use self::types::InputFull;
 pub use self::types::Message;
 pub use self::types::MessageNotInSession;
@@ -140,15 +143,6 @@ pub struct Db {
     /// 没有它时，`finish_run_or_log` 只记一条日志就继续释放活跃 entry：库里的 run
     /// 停在 `running`，`idx_runs_one_active` 锁死该会话，只能等下一次进程重启恢复。
     pub(crate) finish_retries: Arc<Mutex<Vec<FinishRetry>>>,
-    /// 数据目录（打开时的那一个）。目标模块的进程级锁按它分键，并行测试互不阻塞。
-    pub(crate) dir: PathBuf,
-}
-
-impl Db {
-    /// 本库所在的数据目录（只用于进程级锁分键，不作为路径推导入口）。
-    pub(crate) fn data_dir(&self) -> &std::path::Path {
-        self.dir.as_path()
-    }
 }
 
 /// 测试专用：完整性读数覆盖值。取值：`-1` = 不覆盖（走实例上的真实读数）、`0` = 强制失败、

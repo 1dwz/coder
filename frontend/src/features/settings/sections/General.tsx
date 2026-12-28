@@ -1,5 +1,5 @@
 /** 设置 → 通用：外观（本机） + 服务端行为参数（提问超时 / 持久目标 / 技能目录 / 局域网）。 */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { api } from '../../../api/client'
 import { copyText } from '../../../text/clipboard'
@@ -8,10 +8,12 @@ import type { Settings, SettingsPatch } from '../../../api/types'
 import { Badge, Button, Field, Segmented, Spinner, Toggle } from '../../../components/kit'
 import { ThemePicker } from './ThemePicker'
 
-const GOAL_TURNS = [5, 10, 15, 20, 50, 100, -1] as const
 const ASK_MIN = 10
 const ASK_MAX = 86400
-const GOAL_BUDGET_MAX = 100_000_000
+const GOAL_TOKEN_BUDGET_DEFAULT = 30_000_000
+const GOAL_TOKEN_BUDGET_MAX = 300_000_000
+const GOAL_MAX_TURNS_MAX = 10_000
+const GOAL_MAX_ACTIVE_MINUTES_MAX = 10_080
 
 function clampNum(raw: string, min: number, max: number): number | undefined {
   const t = raw.trim()
@@ -157,25 +159,68 @@ function AskSection({ settings, save, busy }: { settings: Settings; save: SaveFn
   )
 }
 
-function GoalSection({ settings, save, busy }: { settings: Settings; save: SaveFn; busy: boolean }) {
-  const on = settings.goal_enabled !== false
-  const turns = String(settings.goal_max_turns ?? 20)
-  const [budget, setBudget] = useState(String(settings.goal_max_token_budget ?? 0))
-  const commitBudget = () => {
-    const v = clampNum(budget, 0, GOAL_BUDGET_MAX)
-    if (v === undefined || v === settings.goal_max_token_budget) return
-    void save({ goal_max_token_budget: v }, '目标预算上限').then((ok) => {
-      if (ok) setBudget(String(v))
+function NumField({
+  label,
+  hint,
+  value,
+  min,
+  max,
+  busy,
+  onSave,
+}: {
+  label: string
+  hint: string
+  value: number
+  min: number
+  max: number
+  busy: boolean
+  onSave: (v: number) => Promise<boolean>
+}) {
+  const [text, setText] = useState(String(value))
+  useEffect(() => {
+    setText(String(value))
+  }, [value])
+  const commit = () => {
+    const v = clampNum(text, min, max)
+    if (v === undefined) {
+      setText(String(value))
+      return
+    }
+    if (v === value) return
+    void onSave(v).then((ok) => {
+      if (!ok) setText(String(value))
     })
   }
   return (
+    <Field label={label} hint={hint}>
+      <input
+        type="number"
+        min={min}
+        max={max}
+        value={text}
+        disabled={busy}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return
+          if (e.key === 'Enter') e.currentTarget.blur()
+        }}
+      />
+    </Field>
+  )
+}
+
+function GoalSection({ settings, save, busy }: { settings: Settings; save: SaveFn; busy: boolean }) {
+  const on = settings.goal_enabled !== false
+  const modelProposed = settings.goal_model_proposed === 'disabled' ? 'disabled' : 'alwaysAsk'
+  return (
     <section className="set__section">
       <h3>持久目标（/goal）</h3>
-      <p>每轮结束后若目标仍未完成，宿主自动开下一轮，直到完成、暂停、预算耗尽或出错。</p>
+      <p>每个目标轮结束后由校验模型判定是否达成；未达成则自动续跑，直到完成、暂停或触到预算/轮次/时长上限。</p>
       <div className="set__row">
         <div className="set__rowmain">
           <div className="set__rowtitle">启用 /goal 持久目标</div>
-          <div className="set__rowhint">关闭后模型不再获得目标工具，已有目标行保留。</div>
+          <div className="set__rowhint">关闭后模型不再获得目标工具，/goal 的设置与恢复命令会被拒绝。</div>
         </div>
         <Toggle
           label="启用 /goal 持久目标"
@@ -184,33 +229,48 @@ function GoalSection({ settings, save, busy }: { settings: Settings; save: SaveF
         />
       </div>
       <div className="set__grid">
-        <Field label="默认轮次上限" hint="新建目标或 /goal 未写 --turns 时使用；-1 = 不限">
+        <NumField
+          label="单个目标 token 预算"
+          hint={`默认 ${GOAL_TOKEN_BUDGET_DEFAULT}；0 或 -1 = 无上限；上限 ${GOAL_TOKEN_BUDGET_MAX}`}
+          value={settings.goal_token_budget ?? GOAL_TOKEN_BUDGET_DEFAULT}
+          min={-1}
+          max={GOAL_TOKEN_BUDGET_MAX}
+          busy={busy}
+          onSave={(v) => save({ goal_token_budget: v }, '目标 token 预算')}
+        />
+        <NumField
+          label="单个目标最大轮次"
+          hint={`0 或 -1 = 无上限；上限 ${GOAL_MAX_TURNS_MAX}`}
+          value={settings.goal_max_turns ?? 0}
+          min={-1}
+          max={GOAL_MAX_TURNS_MAX}
+          busy={busy}
+          onSave={(v) => save({ goal_max_turns: v }, '目标最大轮次')}
+        />
+        <NumField
+          label="单个目标最大活跃时长（分钟）"
+          hint={`0 或 -1 = 无上限；上限 ${GOAL_MAX_ACTIVE_MINUTES_MAX}`}
+          value={settings.goal_max_active_minutes ?? 0}
+          min={-1}
+          max={GOAL_MAX_ACTIVE_MINUTES_MAX}
+          busy={busy}
+          onSave={(v) => save({ goal_max_active_minutes: v }, '目标最大活跃时长')}
+        />
+        <Field
+          label="模型可提议目标（propose_goal）"
+          hint="alwaysAsk = 每次询问确认；disabled = 禁用模型提议"
+        >
           <select
-            value={turns}
+            value={modelProposed}
             disabled={busy}
-            onChange={(e) => void save({ goal_max_turns: Number(e.target.value) }, '目标轮次上限')}
-          >
-            {GOAL_TURNS.map((n) => (
-              <option key={n} value={String(n)}>
-                {n === -1 ? '不限' : n === 20 ? '20 轮（默认）' : `${n} 轮`}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="单个目标 token 预算上限（0 = 不设上限）">
-          <input
-            type="number"
-            min={0}
-            max={GOAL_BUDGET_MAX}
-            value={budget}
-            disabled={busy}
-            onChange={(e) => setBudget(e.target.value)}
-            onBlur={commitBudget}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return
-              if (e.key === 'Enter') e.currentTarget.blur()
+            onChange={(e) => {
+              const next = e.target.value === 'disabled' ? 'disabled' : 'alwaysAsk'
+              if (next !== modelProposed) void save({ goal_model_proposed: next }, '模型提议目标')
             }}
-          />
+          >
+            <option value="alwaysAsk">每次询问（alwaysAsk）</option>
+            <option value="disabled">禁用（disabled）</option>
+          </select>
         </Field>
       </div>
     </section>

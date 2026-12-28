@@ -65,10 +65,10 @@ pub fn group_of(name: &str) -> &'static str {
         | "tavily_usage" | "tavily_feedback" | "tavily_keys_status" => "网络",
         // 目标单独成组：它是「会话的持久目标」，与询问/委托/外部服务都不是一类。
         //
-        // 这里用字面量而不是 `goal::tool::*` 常量：`goal → state → tool_catalog`，
-        // 再让 `tool_catalog → goal` 就把顶层模块图连成环（`archAcyclic.test.mjs` 会红）。
+        // 这里用字面量而不是 `goal::tools::*` 常量：`goal → state → tool_catalog`，
+        // 再让 `tool_catalog → goal` 就把顶层模块图连成环。
         // 本文件的映射按名字字符串做，与其余分组同一写法。
-        "get_goal" | "create_goal" | "update_goal" => "目标",
+        "get_goal" | "update_goal" | "propose_goal" => "目标",
         _ => "扩展能力",
     }
 }

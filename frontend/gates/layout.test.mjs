@@ -312,6 +312,28 @@ t('⑲ 待办工具卡每行是「定宽状态列 + 占满剩余宽度的正文�
   assert.ok(card.includes('className="todo-list"'), 'ToolCard 的待办清单必须使用专属类名 .todo-list')
   assert.doesNotMatch(card, /className="todo"/, '工具卡不得再挂与右栏同名的 .todo（panels.css 的同名 flex 规则会盖住它）')
   assert.ok(/notice notice--err/.test(card), '待办错误条必须仍走 notice--err（常驻、不并入 info）')
+  // 三态语义（pending / in_progress / completed）：cancelled 已从 UI 删除，改回即红。
+  assert.doesNotMatch(DESKTOP, /todo-list__item--cancelled/, 'chat.css 不得再保留 cancelled 行样式')
+  const todoLabel = /const TODO_LABEL[^=]*=\s*\{([\s\S]*?)\n\}/.exec(card)
+  assert.ok(todoLabel, '找不到 TODO_LABEL')
+  const todoMark = /const TODO_MARK[^=]*=\s*\{([\s\S]*?)\n\}/.exec(card)
+  assert.ok(todoMark, '找不到 TODO_MARK')
+  for (const [name, block] of [
+    ['TODO_LABEL', todoLabel[1]],
+    ['TODO_MARK', todoMark[1]],
+  ]) {
+    assert.doesNotMatch(block, /cancelled/, `${name} 不得再有 cancelled（待办只有三态）`)
+    for (const key of ['pending', 'in_progress', 'completed']) {
+      assert.ok(block.includes(key), `${name} 缺三态之一：${key}`)
+    }
+  }
+  const todoBody = card.slice(card.indexOf('function TodoBody'), card.indexOf('function AskBody'))
+  assert.ok(todoBody.includes('todo-list__item--'), 'TodoBody 应仍在渲染待办行')
+  assert.doesNotMatch(todoBody, /cancelled/, 'TodoBody 不得再处理 cancelled')
+  const aside = read('src/features/panels/Aside.tsx')
+  const asideMark = /const MARK[^=]*=\s*\{([\s\S]*?)\n\}/.exec(aside)
+  assert.ok(asideMark, 'Aside 找不到 MARK')
+  assert.doesNotMatch(asideMark[1], /cancelled/, '右栏待办记号不得再有 cancelled')
 })
 
 let failed = 0

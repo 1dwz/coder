@@ -13,8 +13,10 @@ use super::*;
 // 所以测试自己显式导入（不靠上一级的导入养本层的名字）。
 use crate::platform::db::INPUT_MESSAGE_KIND;
 
+mod active_todo;
 mod block_id;
 mod carry;
+mod goal_wiring;
 mod incomplete;
 mod microcompact;
 mod reasoning;

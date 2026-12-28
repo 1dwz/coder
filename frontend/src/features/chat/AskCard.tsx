@@ -94,9 +94,33 @@ export type AskQuestion = {
   multi_select?: boolean
 }
 
-export function askOf(block: { args?: unknown; callId?: string }): { callId: string; questions: AskQuestion[] } | null {
+export function askOf(block: {
+  args?: unknown
+  callId?: string
+  tool?: string
+}): { callId: string; questions: AskQuestion[] } | null {
   const a = (block.args ?? {}) as Record<string, unknown>
-  if (!Array.isArray(a.questions)) return null
+  if (!Array.isArray(a.questions)) {
+    // `propose_goal` 的确认卡：它的参数是 `{ objective }`，没有 `questions`。后端 `proposal_ask_args`
+    // 把同一份确认内容注册进提问注册表（标签「批准」/「拒绝」），这里按同一形状拼出来渲染；
+    // 提交校验只比标签与下标，所以两处标签必须一致。
+    if (block.tool === 'propose_goal' && typeof a.objective === 'string') {
+      return {
+        callId: block.callId ?? '',
+        questions: [
+          {
+            question: '把这个设为会话 Goal？',
+            header: '设置目标',
+            options: [
+              { label: '批准', description: `目标：${a.objective}` },
+              { label: '拒绝', description: '不设置这个 Goal，本次提案作废。' },
+            ],
+          },
+        ],
+      }
+    }
+    return null
+  }
   const questions: AskQuestion[] = []
   for (const raw of a.questions) {
     const q = (raw ?? {}) as Record<string, unknown>

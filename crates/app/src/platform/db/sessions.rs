@@ -31,7 +31,11 @@ use super::*;
 ///   `background_output` / `background_kill`）：重写历史 `messages.tool_name` /
 ///   `messages.tool_calls` / `run_events.payload` / `run_execs.tool`，并顺带做一次库优化。
 ///   不做运行时兼容：新代码只认新名，旧名由这一步在启动前抹平。
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+/// - **v4**：qwen-code Goal 移植的存储面——删旧 Qoder 单行表 `session_goals`（状态不迁移），
+///   新增追加式 `goal_state_records`（transcript journal）与其会话索引；`messages` 追加
+///   `goal_id` / `goal_revision` / `goal_turn_id` 三列（目标轮的上下文，NULL = 非目标轮）；
+///   删废弃设置键 `goal_max_token_budget` 的行。
+pub(crate) const SCHEMA_VERSION: i64 = 4;
 
 /// 归档旧库副本，返回时间戳。
 ///
@@ -198,7 +202,6 @@ impl Db {
             changes: Arc::new(std::sync::atomic::AtomicU64::new(INTEGRITY_UNKNOWN)),
             stats_cache: Arc::new(std::sync::Mutex::new(MessageStatsCache::default())),
             finish_retries: Arc::new(Mutex::new(Vec::new())),
-            dir: data_dir.to_path_buf(),
         };
         db.quick_check()?;
         Ok(db)

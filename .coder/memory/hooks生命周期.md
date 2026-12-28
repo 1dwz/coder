@@ -1,6 +1,6 @@
 ---
 name: hooks 生命周期钩子
-description: 改 / 排查 hook 子系统（.coder/hooks.json 配了不生效、`PreToolUse` 没拦住命令、`GET /api/hooks` 全是 unsupported）时读：五个事件（四个接入点）、工具名与参数的双向翻译、五种失效原因；只读本仓两处配置（不读 claude / codex / 插件）
+description: 改 / 排查 hook 子系统（.coder/hooks.json 配了不生效、`PreToolUse` 没拦住命令、`GET /api/hooks` 全是 unsupported）时读：七个事件（5 个既有 + qwen 特有 `TodoCreated`/`TodoCompleted`）、工具名与参数的双向翻译、五种失效原因；只读本仓两处配置（不读 claude / codex / 插件）
 ---
 # hooks 生命周期钩子
 
@@ -30,6 +30,13 @@ description: 改 / 排查 hook 子系统（.coder/hooks.json 配了不生效、`
 
 `matcher::names_for` 是「本仓名 + claude 别名」的唯一来源：`pre_tool_use` 只用它一次，
 再算一次就会让「拦这个工具」的判据在匹配与派发两处漂移。
+
+## 待办事件（qwen 特有，`TodoCreated` / `TodoCompleted`）
+
+- `SUPPORTED_EVENTS` 共 7 个：`UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PostToolUseFailure` / `Stop` / `TodoCreated` / `TodoCompleted`。两个待办事件**无 matcher 语义**。
+- 由 `engine::todo::execute_with_hooks` 驱动，两阶段（payload `phase` 字面量 `"Validation"` / `"PostWrite"`）：Validation 在落库前串行跑，任一 `decision:"block"`（或退出码 2 / `onFailure:block`）→ 不落库、不改提醒，回 `Todo creation blocked: <reason>` / `Todo completion blocked: <reason>` + `<system-reminder>`；PostWrite 在落库后串行跑（created → completed），失败只 warn 并在结果 `output` 追加 `<system-reminder>`，**不使写入失败**；no-op 不触发 hooks。
+- payload：`TodoCreated` 带 `todo_id / todo_content / todo_status / all_todos / phase`；`TodoCompleted` 带 `todo_id / todo_content / previous_status / all_todos / phase`（照 qwen `TodoCompletedInput` 不带 `todo_status`）。
+- 别和**活跃待办提醒**混了：提醒状态在 `engine::todo::ActiveTodoStore`（`AppState.active_todos` 不透明槽，每会话一条：reminder 文本 / turns 计数 / 最近 run），每 3 个工具轮注入一次的宿主临时 user 消息（不落库），队友六工具或注入驱动 run 强制；todo_write 落库与 no-op 都刷新，清空 / 全部完成 / 会话删除 / 回退清除。
 
 ## 七个真实踩过的坑
 

@@ -1,5 +1,40 @@
 # 变更记录
 
+- **变更（整体替换）：`/goal` 持久目标改为 QwenLM/qwen-code Goal 系统（2026-12-28）**。
+
+  旧 Qoder 复刻版（`session_goals` 单行表、Stop hook 同 run 折返、`create_goal`、`budget_limited`、
+  `goal_max_token_budget`、`turn_budget`）整份删除。新系统：一轮 = 一个普通 run；run 结束由
+  `finish_turn` 结算（轮次 / token / 活跃时间）；模型 `update_goal` 只登记 `complete` / `blocked` 提案，
+  由**独立 verifier** 按有界证据窗裁决（120s 单次 side query，严格 `{decision, reason}`）；三档预算
+  （`goal_token_budget` 默认 30M / `goal_max_turns` / `goal_max_active_minutes`）任一花光先给一次
+  wind-down 交接轮再转 `usage_limited`（`/goal resume` 续额不重置已用量）；连续 3 轮无进展自动暂停；
+  `blocked` 须同一措辞连续三轮（或 `authority` / `external` / `infeasible` 首次）才送验；
+  `update_goal(waiting)` 等待本会话后台任务。持久化为只追加的 `goal_state_records` journal；schema **v4**：
+  删 `session_goals`、建 `goal_state_records` 表（`uuid UNIQUE` + `after_message_id` 游标）与索引、
+  `messages` 列尾追加 `goal_id` / `goal_revision` / `goal_turn_id` 三列、删旧设置键
+  `goal_max_token_budget`；删会话 / 回退历史级联清记录。工具 `get_goal` / `update_goal` / `propose_goal`
+  （`propose_goal` 的审批通道尚未接线，生产上失败关闭）。`/goal` 命令按 qwen 重写（`/goal`、`set`、
+  `edit`、`pause`、`resume`、`clear|stop|off|reset|none|cancel`；其它原文当目标）；HTTP
+  `GET/POST/DELETE /api/sessions/:id/goal` 契约 `{snapshot, cards}` / `{snapshot, cards, notice}`；
+  SSE 事件 `goal_state`（`ChatEvent::GoalState`）；前端目标条与可折叠「目标历史」卡片改版；设置页
+  改为 `goal_token_budget` / `goal_max_turns` / `goal_max_active_minutes` / `goal_model_proposed`。
+  文档：`docs/DESIGN-goal.md` 重写为现状描述，删除 `docs/DESIGN-goal-qoder.md` 与
+  `docs/goal-templates.json`；`CONFIGURATION.md` §2.15 重写并移除已删的 `turn_budget_limits`。
+
+- **变更：`todo_write` 按 QwenLM/qwen-code 语义改写（三态、依赖保留、no-op、`planId`、活跃待办提醒、`TodoCreated` / `TodoCompleted` hooks）（2026-12-28）**。
+
+  状态只有 `pending` / `in_progress` / `completed` 三态（`cancelled` 删除；「最多一个 in_progress」只写在
+  工具规范里，不硬拒）；`blockedBy` 校验（未知 id / 重复引用 / 自引 / 成环整份拒绝）之外，旧清单仍有未完成项
+  时新项**省略** `blockedBy` 会继承同 id 旧项依赖（只保留新列表仍存在的 id；显式 `[]` 清除；继承后成环则
+  回退调用方原始入参）；新旧清单按值深度相等 → no-op（不写库、不改 `planId`，回 already up to date）；
+  `planId` 在新计划（旧空 / 旧全 completed 且有变化）生成 UUID，其余沿用；空数组 `[]` 清空清单；回执含
+  `todos` / `changes{created,completed}` / `planId` / `unchanged` 与模型可见 `output`。**活跃待办提醒**
+  （`ActiveTodoStore`，住 `AppState.active_todos` 不透明槽）：工具轮边界每 3 个工具轮把未完成项提醒作为
+  宿主临时 user 消息注入（不落库），本批含队友工具结果或后台任务 / 子代理注入驱动的 run 立即强制刷新；
+  清单清空 / 全部完成 / 会话删除 / 历史回退清掉提醒。**hooks**：新增 `TodoCreated` / `TodoCompleted` 事件，
+  分 `Validation`（落库前，可 block 掉本次写入）与 `PostWrite`（落库后，失败只提醒不改写结果）两阶段；
+  `TodoWrite` / `update_plan` 工具名别名继续互认。生产路径改为 `todo::execute_with_hooks`。
+
 - **新增：Tavily 密钥进入正式设置（设置 → 扩展 → Tavily 密钥）（2026-12-28）**。
 
   `settings` 表新键 `tavily_api_keys`（JSON 字符串数组）：`GET /api/settings` 回显、
