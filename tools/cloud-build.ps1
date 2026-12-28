@@ -327,7 +327,15 @@ if ($Deploy) {
     }
     if (-not $consumed) {
         & $log 'FAIL: .new 60s 未被消费'
-        Warn 'coder.exe.new 60 秒未被消费：外部看门狗可能没在运行。产物已就位，看门狗恢复后会自动接管；本次部署尚未生效。'
+        # 看门狗探活（2026-12-28 运行事故后加）：「.new 没人拿」有两种根因——AHK 进程
+        # 不在，或 AHK 在但 hotkey.ahk 的文件监视没触发。把进程读数直接报出来，恢复命令
+        # 给全，不让操作者事后猜「流程为什么中断」。
+        $ahk = @(Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe'" -ErrorAction SilentlyContinue)
+        if ($ahk.Count -eq 0) {
+            Warn 'coder.exe.new 60 秒未被消费，且 AutoHotkey64.exe 进程不存在：看门狗没在运行。产物已就位；按注册表 Run 键的命令重启 hotkey.ahk 后会自动接管。'
+        } else {
+            Warn ("coder.exe.new 60 秒未被消费，但 AutoHotkey64.exe 在运行（PID {0}）：hotkey.ahk 的文件监视可能没触发。重启该 AHK 实例（先停旧 PID 再按注册表 Run 键命令拉起**一个**）可重新挂监视；本次部署尚未生效。" -f (($ahk | ForEach-Object ProcessId) -join ','))
+        }
         exit 1
     }
     & $log (".new 已被消费（+{0:N1}s）" -f ((Get-Date) - $t0).TotalSeconds)

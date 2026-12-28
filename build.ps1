@@ -339,7 +339,14 @@ while (((Get-Date) - $waitStart).TotalSeconds -lt 60) {
 }
 if (-not $consumed) {
     & $Log "FAIL：.new 60s 未被消费（看门狗可能不在位）"
-    Write-Warning "coder.exe.new 60 秒后仍在：外部看门狗（AutoHotkey64.exe 里的 hotkey.ahk）可能没在运行。产物已就位，看门狗恢复后会自动接管；但本次部署尚未生效。"
+    # 看门狗探活（2026-12-28 运行事故后加，与 cloud-build.ps1 同口径）：报出 AHK 进程
+    # 读数与恢复命令，不让操作者事后猜「流程为什么中断」。
+    $ahk = @(Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe'" -ErrorAction SilentlyContinue)
+    if ($ahk.Count -eq 0) {
+        Write-Warning "coder.exe.new 60 秒后仍在，且 AutoHotkey64.exe 进程不存在：看门狗没在运行。产物已就位；按注册表 Run 键的命令重启 hotkey.ahk 后会自动接管；本次部署尚未生效。"
+    } else {
+        Write-Warning ("coder.exe.new 60 秒后仍在，但 AutoHotkey64.exe 在运行（PID {0}）：hotkey.ahk 的文件监视可能没触发。重启该 AHK 实例（先停旧 PID 再拉起**一个**）可重新挂监视；本次部署尚未生效。" -f (($ahk | ForEach-Object ProcessId) -join ','))
+    }
     exit 0
 }
 & $Log (".new 已被消费（+{0:N1}s）" -f ((Get-Date) - $waitStart).TotalSeconds)
