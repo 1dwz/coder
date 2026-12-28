@@ -92,7 +92,7 @@ integrations/external-context、external-context-mem0、test-failure-explorer、
 | 7 | 读缓存 / 先读后改 | `FileReadCache` + `file_unchanged` 占位 + 编辑前 mtime / size 校验 | `read_file` 每次重读全量；`edit_file` 不校验是否读过 | 每 run 读缓存 + 未变占位；编辑前对「读过但磁盘已变」拒绝；先做「有缓存才拦截」 | S–M | 待做 |
 | 8 | 子代理 frontmatter 扩展与外部执行器 | tools / model / maxTurns / background / per-agent hooks；fork 子代理 | 六个队友工具 + `groups` / `allowed_mcp_servers` / `dispatchable`；无 per-role tools 清单与模型覆盖 | `Agents/*.md` frontmatter 增 `tools` / `model` / `max_turns` / `background`；外部执行器另立项 | M–L | 待做 |
 | 9 | 提示词上下文缓存友好排序 | 注入块移到用户文本之前，只改 wire 副本 | `engine/agent/augment.rs` 把 `/技能`、`@文件` 追加在用户正文后 | `augment` 返回 wire 消息时把注入块放前面；DB 仍存原文；摘要请求复用同一排序 | S–M | 待做 |
-| 10 | todo `blockedBy` + 计划模式 | `blockedBy` + cycle 检测；enter / exit plan mode | `engine/todo.rs` 四状态 + 上限，无依赖；无 plan mode | 先做 `blockedBy`（工具 description + 校验 + 测试）；plan mode 需要审批卡与 DB 行，另立项 | S / M–L | 待做 |
+| 10 | todo `blockedBy` + 计划模式 | `blockedBy` + cycle 检测；enter / exit plan mode | `engine/todo.rs` 四状态 + 上限，无依赖；无 plan mode | **已落 `blockedBy`**（`engine/todo.rs`：schema + 前向引用 / 自己 / 不存在 / 成环校验，坏引用整份拒绝）；plan mode 需要审批卡与 DB 行，另立项 | S / M–L | **已应用（部分）** |
 | 11 | `prune_tool_result` / `get_context_remaining` 小工具 | 模型主动裁当前轮结果；查询上下文余量 | 无 | `prune` 要改「当前 run 的模型上下文副本」不删 DB；`get_context_remaining` 复用 `context::stats_with_config` | S | 待做 |
 | 12 | MCP `includeTools` / `excludeTools` 等 | per-server 工具过滤 + 健康监控 + resources | lazy / eager、`requestTimeoutMs`、extra 保留、热重载、按 cwd 解析 | **已落 `includeTools` / `excludeTools`**（`McpServerConfig::tool_visible`，`tool_defs` + `call_by_full_name` 共用；改清单即重连）；健康监控 / resources / OAuth 待做 | S–M | **已应用（部分）** |
 

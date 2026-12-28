@@ -1,5 +1,13 @@
 # 变更记录
 
+- **新增：`todo_write` 支持 `blockedBy` 依赖关系（2026-12-28）**。
+
+  借鉴 QwenLM/qwen-code 的 todo 依赖（`docs/research/qwen-code.md` §4 ⑩）：`todos[]` 每项可带可选
+  `blockedBy`（本项依赖的待办 id 列表，前向引用也允许）。校验**整份拒绝**：引用不存在的 id /
+  包含自己 / 非数组 / 形成环（三色 DFS，报错点名环上的 id）都回 `ok:false` 并说明原因；合法时
+  回显在原处（只给有依赖的项写）。`docs/CONFIGURATION.md` §6 工具表同步。新增 2 条用例，
+  反向对照：删存在性校验 / 删环检测 → `blockedBy_校验引用与环` 变红。
+
 - **新增：微压缩——上下文将满时先把旧工具结果瘦身为占位，能不进摘要就不进（2026-12-28）**。
 
   借鉴 QwenLM/qwen-code 的 `microcompactHistory`（`docs/research/qwen-code.md` §4 ②）：

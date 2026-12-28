@@ -2062,7 +2062,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `background_run` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id。**启动后不要求模型空等**：没人在等时任务进入终态会自动把结果回注所属会话（`kind='background_task'`，会话空闲自动开新轮）；只有后续步骤确实依赖它的输出时才 `background_wait`。**长任务（构建/测试/下载）一次等到终态**：`background_wait` 传 `timeout_secs=0`（等到任务结束，上限为任务剩余执行时限）或显式预计秒数 600–900，不要用默认 120s 对同一 `task_id` 反复轮询（每轮重等 = 一轮完整 LLM 请求）；等待超时返回的是进展读数而不是失败 |
 | `background_wait` / `background_output` / `background_kill` | 后台任务等待 / 读输出 / 终止。`background_wait` 默认等 120s、上限 86400s，**`timeout_secs=0` = 等到任务终态**（上限为任务剩余执行时限）；自己处理取消并先注销 waiter 再 settle（终态交付不因竞态丢失）；`background_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
 | `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
-| `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status}]` 整份替换上一份；`status` 取 `pending` / `in_progress` / `completed` / `cancelled`，同刻只允许一个 `in_progress`）。多步任务先建清单再动手，每完成一项就更新；一步就能办完的事不建 |
+| `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status, blockedBy?}]` 整份替换上一份；`status` 取 `pending` / `in_progress` / `completed` / `cancelled`，同刻只允许一个 `in_progress`；可选 `blockedBy` = 本项依赖的待办 id 列表——只能引用本清单里存在的 id、不能包含自己、不能成环，坏引用整份拒绝）。多步任务先建清单再动手，每完成一项就更新；一步就能办完的事不建 |
 | `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。支持结构化 `{status?, blocks[]}` 与自然语言回退 `{status?, result}`（`status` 缺省 done），渲染成一张**结论卡**显示在对话末尾（见 §6.4）；本轮正文原样留在对话流里，不折叠 |
 | `use_skill` / `use_command` | `use_skill` 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段；`use_command` 加载命令指引，清单见上下文的「可用命令」段 |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |

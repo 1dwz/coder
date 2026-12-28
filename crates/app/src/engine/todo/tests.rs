@@ -248,3 +248,69 @@ fn 被拒的清单不落库() {
         assert_eq!(stored["todos"][0]["content"], "好", "旧清单内容被污染了");
     });
 }
+
+/// 判据：`blockedBy` 合法时原样回显（只给有依赖的项写），也允许前向引用（依赖后面定义的 id）。
+/// 改坏哪一处会红：删掉 `out[i]["blockedBy"] = ...` 那行 → 回显断言红。
+#[test]
+fn blockedBy_合法时回显且允许前向引用() {
+    let r = execute(&json!({"todos":[
+        {"id":"a","content":"读代码","status":"pending","blockedBy":["b"]},
+        {"id":"b","content":"改代码","status":"completed"},
+        {"content":"跑测试","status":"pending"},
+    ]}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        r["todos"][0]["blockedBy"],
+        json!(["b"]),
+        "前向引用（依赖后面定义的 id）也合法"
+    );
+    assert!(
+        r["todos"][1].get("blockedBy").is_none(),
+        "没有依赖的项不写 blockedBy"
+    );
+    assert!(r["todos"][2].get("blockedBy").is_none());
+}
+
+/// 判据：blockedBy 引用不存在的 id / 自己 / 非数组 / 成环 → 整份拒绝，错误文案点名原因。
+/// 改坏哪一处会红：删掉存在性校验 → 「不存在的 id」断言红；删掉 `find_blocked_cycle` 调用
+/// → 环断言红。
+#[test]
+fn blockedBy_校验引用与环() {
+    let missing = execute(&json!({"todos":[
+        {"id":"a","content":"a","status":"pending","blockedBy":["ghost"]},
+    ]}));
+    assert_eq!(missing["ok"], false);
+    assert!(
+        missing["error"].as_str().unwrap().contains("不存在的 id"),
+        "{missing}"
+    );
+
+    let own = execute(&json!({"todos":[
+        {"id":"a","content":"a","status":"pending","blockedBy":["a"]},
+    ]}));
+    assert_eq!(own["ok"], false);
+    assert!(own["error"].as_str().unwrap().contains("自己"), "{own}");
+
+    let non_arr = execute(&json!({"todos":[
+        {"id":"a","content":"a","status":"pending","blockedBy":"b"},
+    ]}));
+    assert_eq!(non_arr["ok"], false);
+    assert!(
+        non_arr["error"]
+            .as_str()
+            .unwrap()
+            .contains("必须是 id 的数组"),
+        "{non_arr}"
+    );
+
+    let cycled = execute(&json!({"todos":[
+        {"id":"a","content":"a","status":"pending","blockedBy":["b"]},
+        {"id":"b","content":"b","status":"pending","blockedBy":["a"]},
+    ]}));
+    assert_eq!(cycled["ok"], false);
+    let err = cycled["error"].as_str().unwrap();
+    assert!(
+        err.contains("循环依赖") && err.contains('a') && err.contains('b'),
+        "环的报错要点名环上的 id: {cycled}"
+    );
+}

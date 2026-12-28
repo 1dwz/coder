@@ -61,6 +61,14 @@ pub fn tool_def() -> crate::contracts::ToolDef {
                         ),
                         true,
                     ),
+                    (
+                        "blockedBy",
+                        array(string()).desc(
+                            "可选。本项**依赖**的待办 id 列表（它们没做完本项就做不动）。\
+                             只能引用本清单里存在的 id，不能包含自己，也不能形成环。",
+                        ),
+                        false,
+                    ),
                 ])
                 .desc(
                     "清单的一项。每次调用都要给出**全部**项，不是只给改动的那几项。",
@@ -127,6 +135,60 @@ pub fn execute(args: &Value) -> Value {
     if active > 1 {
         return json!({"ok":false,"error":"同一时刻只能有一个 in_progress 项"});
     }
+    // `blockedBy`（借鉴 qwen-code 的 todo 依赖）：两遍校验——先有全部 id，再逐项检查
+    // 引用存在 / 不含自己 / 不成环。**整份拒绝**而不是丢弃坏引用：丢掉会让模型以为依赖记下了。
+    let ids: Vec<String> = out
+        .iter()
+        .map(|v| v["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    for (i, item) in todos.iter().enumerate() {
+        let Some(b) = item.get("blockedBy") else {
+            continue;
+        };
+        if b.is_null() {
+            continue;
+        }
+        let Some(arr) = b.as_array() else {
+            return json!({"ok":false,"error":format!(
+                "第 {} 项 blockedBy 必须是 id 的数组（收到 {}）",
+                i + 1,
+                b
+            )});
+        };
+        let mut blocked: Vec<String> = Vec::new();
+        for v in arr {
+            let Some(id) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return json!({"ok":false,"error":format!(
+                    "第 {} 项 blockedBy 里有空值或非字符串（要写依赖项的 id）",
+                    i + 1
+                )});
+            };
+            if id == ids[i] {
+                return json!({"ok":false,"error":format!(
+                    "第 {} 项的 blockedBy 不能包含它自己（id={id}）",
+                    i + 1
+                )});
+            }
+            if !ids.iter().any(|x| x == id) {
+                return json!({"ok":false,"error":format!(
+                    "第 {} 项 blockedBy 引用了不存在的 id: {id}（本清单的 id: {}）",
+                    i + 1,
+                    ids.join(", ")
+                )});
+            }
+            if !blocked.iter().any(|x| x == id) {
+                blocked.push(id.to_string());
+            }
+        }
+        if !blocked.is_empty() {
+            out[i]["blockedBy"] = json!(blocked);
+        }
+    }
+    if let Some(cycle) = find_blocked_cycle(&ids, &out) {
+        return json!({"ok":false,"error":format!(
+            "blockedBy 形成了循环依赖：{cycle}（一个待办不能直接或间接依赖自己）"
+        )});
+    }
     let count = |s: &str| out.iter().filter(|v| v["status"] == s).count();
     let (completed, cancelled) = (count("completed"), count("cancelled"));
     json!({
@@ -136,6 +198,64 @@ pub fn execute(args: &Value) -> Value {
         "cancelled": cancelled,
         "total": todos.len(),
     })
+}
+
+/// `blockedBy` 环检测：返回展示用的环路径（`a → b → a`），无环返回 `None`。
+///
+/// `ids` 与 `out` 同长、按位置对齐；依赖边取 `out[i].blockedBy` 里的 id（调用前已校验存在）。
+/// 三色 DFS（0 未访 / 1 在当前栈 / 2 已完成）：碰到栈上的节点就是环。
+fn find_blocked_cycle(ids: &[String], out: &[Value]) -> Option<String> {
+    let n = ids.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, v) in out.iter().enumerate() {
+        let Some(arr) = v.get("blockedBy").and_then(Value::as_array) else {
+            continue;
+        };
+        for dep in arr {
+            let Some(dep_id) = dep.as_str() else {
+                continue;
+            };
+            if let Some(j) = ids.iter().position(|x| x == dep_id) {
+                adj[i].push(j);
+            }
+        }
+    }
+    fn dfs(
+        u: usize,
+        adj: &[Vec<usize>],
+        state: &mut [u8],
+        stack: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        state[u] = 1;
+        stack.push(u);
+        for &v in &adj[u] {
+            if state[v] == 1 {
+                let start = stack.iter().position(|&x| x == v).unwrap_or(0);
+                let mut cyc = stack[start..].to_vec();
+                cyc.push(v);
+                return Some(cyc);
+            }
+            if state[v] == 0 {
+                if let Some(c) = dfs(v, adj, state, stack) {
+                    return Some(c);
+                }
+            }
+        }
+        stack.pop();
+        state[u] = 2;
+        None
+    }
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for u in 0..n {
+        if state[u] == 0 {
+            if let Some(cyc) = dfs(u, &adj, &mut state, &mut stack) {
+                let names: Vec<&str> = cyc.iter().map(|&i| ids[i].as_str()).collect();
+                return Some(names.join(" → "));
+            }
+        }
+    }
+    None
 }
 
 /// 执行并把**合法**清单落进 `session_todos`（右栏「待办」块的数据源）。
