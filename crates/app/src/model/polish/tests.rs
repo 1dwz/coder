@@ -390,6 +390,66 @@ fn 改写约束里禁止把选择丢回用户() {
     assert!(RULES.contains("不写问句"), "必须明写不许问句");
 }
 
+/// 改写口径提升（2026-12-28）：提示词必须把「把标准写高 / 身份与情境 / 禁止项 / 自查迭代」
+/// 四条高水位要求写进去——只讲「忠实原意 + 已决策 + 标识符」时，产物只是能执行，不是好指令。
+///
+/// 反向对照（都实测过）：删掉 `RULES` 里「把标准写高」那一条 → 「RULES 必须含「把标准写高」」那条红；
+/// 删掉「要求做完自查并迭代」→ 同上红；把 `tool_def()` 描述里的 `{RULES}` 拿掉 →
+/// 「高水位要求必须进工具描述」那条红。
+#[test]
+fn 改写约束要求把标准写高并点名禁止项与自查迭代() {
+    for needle in ["把标准写高", "身份与情境", "点名禁止项", "自查并迭代"] {
+        assert!(
+            RULES.contains(needle),
+            "RULES 必须含「{needle}」（四条高水位要求，缺一条就是退回「改通顺」）: {RULES}"
+        );
+    }
+    // 「把做到什么程度写高不算新增需求」必须与「忠实原意」共存：不写这句，模型会拿
+    // 「不新增需求」当借口把标准写回最低版本。
+    assert!(
+        RULES.contains("写高不算新增需求"),
+        "必须明确「把标准写高」不违背忠实原意: {RULES}"
+    );
+    let desc = tool_def().function["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        desc.contains("把标准写高"),
+        "高水位要求必须进工具描述（模型真正读到的那份）: {desc}"
+    );
+    // 改写器自己的身份设定也要带高目标（system 固定部分）：它自己标准低了，产物必然平庸。
+    assert!(
+        POLISH_SYSTEM.contains("取其上者得乎中"),
+        "改写器 system 必须点明高目标: {POLISH_SYSTEM}"
+    );
+}
+
+/// `system_prompt` 必须**总是**把 `RULES` 带进 system：上下文为空时也不例外。
+///
+/// 守的失败模式：把 `system_prompt` 改回按上下文明暗分支（空上下文只发 `POLISH_SYSTEM`）。
+/// 那个空分支在正常会话里到不了（cwd 非空 ⇒ `context.text` 必含「## 工作区」段），所以这是
+/// **防御性不变量**：约束进不进 system 不再取决于上下文空不空，改回分支就变红。
+///
+/// 反向对照：把 `system_prompt` 改回旧的 `if context.text.is_empty() { POLISH_SYSTEM }` 分支 →
+/// 第一条断言红（实测）。
+#[test]
+fn 上下文为空时system也带改写约束() {
+    let sys = system_prompt("");
+    assert!(sys.contains("把标准写高"), "空上下文也必须带 RULES: {sys}");
+    assert!(sys.contains("指令改写器"), "必须带改写器身份: {sys}");
+    assert!(
+        !sys.contains("# 工作区上下文"),
+        "没有上下文时不得留空标题: {sys}"
+    );
+    let with = system_prompt("## 工作区\n/tmp/x");
+    assert!(
+        with.contains("# 工作区上下文") && with.contains("## 工作区\n/tmp/x"),
+        "有上下文时必须接上上下文段: {with}"
+    );
+    assert!(with.contains("把标准写高"), "有上下文时同样带约束: {with}");
+}
+
 // ── clean_output ──────────────────────────────────────────────────────────
 
 #[test]
