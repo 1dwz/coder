@@ -104,13 +104,17 @@
      model="deepseek-v4.1-flash" vision="true">
 - 工作目录：D:/MyFiles/workspace/rust/coder
 - 操作系统：windows (x86_64)
-- 命令：默认 pwsh 7（PowerShell Core）—— 由 `pwsh -Command` 直接执行，argv 直传；禁止嵌套包装
-  （外层会把双引号内的 `$` 插值成空）；含 `$` 的字符串用单引号。
-- 编码：控制台默认代码页 GBK；文件一律 UTF-8（无 BOM），勿指望解析器纠错。
+- 命令：实测 shell = pwsh（PowerShell 系）—— 由 pwsh -Command 直接执行，argv 直传；
+  禁止嵌套 powershell / pwsh -NoProfile -Command 包装；含 $ 的串用单引号，串内引号用反引号转义。
+- 编码：输出已强制 UTF-8，工具输出按 UTF-8 解码；文件一律 UTF-8（无 BOM）。
 - 模型：deepseek-v4.1-flash —— 被问到「你是什么模型」时以此为准
 - 图片输入：支持 —— read_file 读图片会把图片作为多模态输入直接发给你
 </env>
 ```
+
+> 上面的 `shell` 属性与「命令」「编码」两行是**实测生成**的（本机实测 shell = pwsh）：`ShellFacts`（`key`
+> 取 `ShellInfo::key()`，`is_powershell` 决定编码行两态）同时供属性与正文，换机器就跟着实测变——
+> 2026-12-28 起不再写死「默认 pwsh 7（PowerShell Core）」或「控制台默认代码页 GBK」。
 
 五条硬约束：
 
@@ -131,7 +135,8 @@
      搬进来后首轮 user 消息只剩「工作区不存在」这类一次性通知。
    - **`env` 必须常驻**：工作目录错了会让模型在整个错误的目录里动手，代价远高于 4 行 token。
      它的六个属性（`cwd`/`os`/`arch`/`shell`/`model`/`vision`）与正文**同源**
-     （都由 `prompt::render::env_text` 一次调用产出），否则会出现「属性说 A、正文说 B」。
+     （都由 `prompt::render::env_facts` 算一份；`env_text` 只是它的正文渲染，`shell` 属性是实测 key），
+     否则会出现「属性说 A、正文说 B」。
 
 > ~~需要你拍板的取舍：`env` 是否收进 `<role>` 属性~~ —— **已定：`env` 独立成标签**。
 > 收进 `<role>` 只省一个标签，却要把 `refresh_env` 的整段替换判据改成属性级替换，
@@ -185,8 +190,8 @@
 - `<role>`：身份。它定义「我是谁」，不是查表。
 - `<rules>`：AGENTS.md + `alwaysApply: true`。这是**本项目的硬约束**，少读一次就是违规。
 - `<memory>` 索引：回答「这条要不要展开」，本身就是选择器，下沉了就没法选择。
-- `env` 四行：工作目录 / OS / 模型事实 / 图片能力。**工作目录错了会让模型在整个错误的目录里动手**，
-  代价远高于四行 token。它独立成 `<env>` 标签，属性与正文同源（见 §2 第 5 条）。
+- `env`：工作目录 / OS / 实测 shell 的命令执行与编码口径 / 模型事实 / 图片能力（后两行仅解析到模型时出现）。**工作目录错了会让模型在整个错误的目录里动手**，
+  代价远高于这几行 token。它独立成 `<env>` 标签，属性与正文同源（见 §2 第 5 条）。
 
 > 已定：`env` 独立成标签，不收进 `<role>` 属性。理由见 §2 第 5 条。
 

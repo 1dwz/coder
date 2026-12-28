@@ -9,8 +9,8 @@ const CONFIG_FACTS: &str = MECHANISM;
 /// `coder-config-facts.md`，随后操作者把那两份删了。2026-12 宿主规则层整层删除后，
 /// 规则与记忆的机制说明搬成内部变量——下面的判据跟着它走。
 ///
-/// `MECHANISM` 已不在表里（2026-12 并入规则系统后也不在）：它不再是「另一套载体」，
-/// 而是随 `{{ mechanism }}` 每轮下发的一段正文。
+/// `MECHANISM` 也在表里：它不是「另一套载体」，而是随 `{{ mechanism }}` 每轮下发的一段正文，
+/// 与基础规则同担同一套红线（无反斜杠、无时间词、无段标签）。
 fn all() -> Vec<(&'static str, &'static str)> {
     vec![
         ("DEFAULT_ROLE", DEFAULT_ROLE),
@@ -40,6 +40,9 @@ fn all() -> Vec<(&'static str, &'static str)> {
             "base/tools.md",
             include_str!("../rules/builtin/base/tools.md"),
         ),
+        // 机制说明随 `{{ mechanism }}` 每轮进 rules 段末尾，和基础规则一样每轮都在场；
+        // 红线必须同样量它（D3 起进 all()）。
+        ("MECHANISM", MECHANISM),
     ]
 }
 
@@ -89,8 +92,7 @@ fn 内置正文不得自带段标签() {
         "</env>",
     ];
     let _pin = crate::test_support::pin_data_dir("builtin-section-tags");
-    let mut carriers: Vec<(&str, &str)> = all();
-    carriers.push(("MECHANISM", MECHANISM));
+    let carriers: Vec<(&str, &str)> = all();
     let mut owned: Vec<(String, String)> = Vec::new();
     for role in crate::prompt::roles::list()
         .into_iter()
@@ -239,15 +241,15 @@ fn 身份正文不再引用已删除的工作区身份文件() {
 /// # 载体：规则与记忆的机制说明（[`MECHANISM`]）
 ///
 /// 「东西在哪」的说明住 `prompt/builtin/mechanism.md`，经 `MECHANISM` 进 `<rules>` 段末尾。
-/// 反向对照：把 `.coder\memory` 改成 `.Pi/memory`，本用例即红。
+/// 反向对照：把 `.coder/memory` 改成 `.Pi/memory`，本用例即红。
 #[test]
 fn 契约引用的载体与仓库实况一致() {
     let body = CONFIG_FACTS;
     for needle in [
-        "<工作区>\\.coder\\rules\\*.md",
-        "<工作区>\\AGENTS.md",
-        "<数据目录>\\rules\\*.md",
-        "<数据目录>\\memory\\*.md",
+        "<工作区>/.coder/rules/*.md",
+        "<工作区>/AGENTS.md",
+        "<数据目录>/rules/*.md",
+        "<数据目录>/memory/*.md",
     ] {
         assert!(
             body.contains(needle),
@@ -376,13 +378,23 @@ fn 规则与记忆机制作为内部变量随每轮下发() {
 #[test]
 fn 记忆分层判据随基础规则下发且默认工作区层() {
     let body = include_str!("../rules/builtin/base/memory.md");
+    // 语义三句：短期上下文不可靠、长期记忆跨会话存活、默认层是工作区层。
     for needle in [
         "### Short-term context vs long-term memory",
+        "is not reliable storage",
+        "it survives sessions",
         "The default is the workspace layer.",
     ] {
         assert!(
             body.contains(needle),
             "记忆分层判据缺 {needle}：模型会照「哪个目录活得更久」挑层，项目事实又写进全局层"
+        );
+    }
+    // 路径的唯一作者是 MECHANISM：基础规则不再写死记忆目录。
+    for gone in ["<workspace>/.coder/memory", "<Coder data directory>/memory"] {
+        assert!(
+            !body.contains(gone),
+            "基础规则仍写死记忆路径 {gone}：路径的唯一作者是规则与记忆机制 路径速查"
         );
     }
     assert!(
@@ -395,31 +407,65 @@ fn 记忆分层判据随基础规则下发且默认工作区层() {
     );
 }
 
-/// 知识库口径与「模型自主维护」的落点必须随基础规则下发。
+/// 知识库口径与「模型自主维护」的语义必须随基础规则下发；落点路径的唯一作者是机制说明。
 ///
-/// 守两个失败模式：
+/// 守三个失败模式：
 /// ① 这一层被改回旧称「技能」——两套说法并存时，模型会把知识库条目当成另一类东西，
-///    盘点与检索的措辞也跟着分叉（本轮改动的初衷就是消灭这两套说法）；
-/// ② 「模型可以自己新建 / 修改 / 删除条目」与那两条目录被悄悄删掉——那时模型仍旧写记忆
-///    却不再写知识库，而落盘路径一失，它就去猜一个不存在的目录。
+///    盘点与检索的措辞也跟着分叉；
+/// ② 「模型可以自己新建 / 修改 / 删除条目」被悄悄删掉——那时模型仍旧写记忆却不再写知识库；
+/// ③ 路径再次写进 `memory.md`——路径会与机制说明的路径速查分叉，模型不知道信哪一份。
 ///
-/// 反向对照（已实测）：把 `<workspace>/.coder/skills/<name>/SKILL.md` 那句删掉、
-/// 或把标题改回 `### Skill Distillation`、或正文里写回「技能」→ 本用例点名对应条目。
+/// 原来在 `memory.md` 上断的两条落盘路径断言，已随路径语义收归 `MECHANISM`；
+/// 基础规则这边只断语义三句 + 「知识库」口径 + 负锚点（不含「技能」与两条路径）。
+///
+/// 改坏哪一处会红：
+/// - 把标题改回 `### Skill Distillation` 或正文里写回「技能」→ 点名对应条目；
+/// - 把 `<workspace>/.coder/skills/<name>/SKILL.md` 写回 `memory.md` → 负锚点点名；
+/// - 从 `MECHANISM` 删掉 `<工作区>/.coder/skills/<名>/SKILL.md` → 落点断言点名。
 #[test]
 fn 知识库口径与自主维护落点随基础规则下发() {
     let body = include_str!("../rules/builtin/base/memory.md");
+    // 语义三句：这一层是什么、归谁维护、能增删改什么——不随路径搬家而丢。
     for needle in [
         "### Knowledge Base Distillation",
         "You own this layer",
         "create, edit and delete entries",
-        "<workspace>/.coder/skills/<name>/SKILL.md",
-        "<Coder data directory>/skills/<name>/SKILL.md",
     ] {
         assert!(body.contains(needle), "基础规则的知识库段缺 {needle}");
     }
     assert!(
+        body.contains("知识库"),
+        "基础规则的知识库段缺「知识库」口径"
+    );
+    assert!(
         !body.contains("技能"),
         "基础规则里还留着旧称「技能」：两套说法并存会把同一层讲成两个东西"
+    );
+    // 两条落点路径的唯一作者是机制说明（路径速查）：路径断言从 memory.md 移到 MECHANISM。
+    for needle in [
+        "<工作区>/.coder/skills/<名>/SKILL.md",
+        "<数据目录>/skills/<名>/SKILL.md",
+    ] {
+        assert!(
+            MECHANISM.contains(needle),
+            "机制说明缺知识库落点 {needle}——模型不知道条目该往哪写"
+        );
+    }
+    // 负锚点：memory.md 不得再写死路径（两处各写一份必然分叉）。
+    for gone in [
+        "<workspace>/.coder/skills/<name>/SKILL.md",
+        "<Coder data directory>/skills/<name>/SKILL.md",
+        "<workspace>/.coder/memory",
+        "<Coder data directory>/memory",
+    ] {
+        assert!(
+            !body.contains(gone),
+            "基础规则仍写死路径 {gone}：路径的唯一作者是规则与记忆机制 路径速查"
+        );
+    }
+    assert!(
+        body.contains("路径速查"),
+        "基础规则的知识库段没有指向规则与记忆机制的路径速查"
     );
     assert!(
         !MECHANISM.contains("技能"),
@@ -917,7 +963,7 @@ fn 最小活类别码只在base子代理标准出现() {
     }
 }
 
-/// G6 旧逃生口不得回潮：内置正文逐份不得再出现这八句已证明有害的旧措辞。
+/// G6 旧逃生口不得回潮：内置正文逐份不得再出现这十句已证明有害的旧措辞。
 ///
 /// 守的失败模式：这些句子曾各自给「不派、先自己读一圈」提供合法出口（`Solo is a decision`、
 /// `小范围一次性查证`、`自行侦察`、`我自己也能做`……）。改稿后若哪份载体把它们写回来，
@@ -929,7 +975,7 @@ fn 最小活类别码只在base子代理标准出现() {
 fn 旧逃生口措辞不得回潮() {
     let _pin = crate::test_support::pin_data_dir("team-gate-g6");
     let bodies = team_gate_bodies();
-    const BANNED: [&str; 8] = [
+    const BANNED: [&str; 10] = [
         "不为走流程",
         "小范围一次性查证",
         "自行侦察",
@@ -938,6 +984,8 @@ fn 旧逃生口措辞不得回潮() {
         "say so in one line and say why",
         "我自己也能做",
         "Solo is a decision",
+        "结论放最后一段",
+        "结论置于最后一段",
     ];
     for (name, body) in &bodies {
         for bad in BANNED {

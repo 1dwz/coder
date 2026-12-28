@@ -10,6 +10,18 @@
 
 use super::*;
 
+/// 从进程启动时实测的 shell 事实生成环境段口径。
+///
+/// `<env shell="…">` 属性与两行正文必须同出这一份，不得在提示词侧写死。
+pub(crate) fn shell_facts(state: &AppState) -> crate::prompt::render::ShellFacts {
+    let info = state.tools.shell_info();
+    crate::prompt::render::ShellFacts {
+        key: info.key(),
+        flag: info.flag,
+        is_powershell: info.is_powershell,
+    }
+}
+
 /// 组装系统提示词与首轮上下文，返回 `(system, context, sections)`。
 ///
 /// - `sections`：各段体积读数（`/api/prompt` 用）。它是**同一次渲染**的副产物，
@@ -38,7 +50,7 @@ pub async fn build_system_prompt(
     // 这里只给最小指令 + env 段（工作目录等事实还得有，不然它不知道相对路径的基准）。
     if let Some(sid) = session {
         if crate::engine::locate::is_locate_session(&state.db, sid) {
-            let (system, stats) = minimal_system(cwd, model_identity);
+            let (system, stats) = minimal_system(cwd, model_identity, state);
             return (system, String::new(), stats);
         }
     }
@@ -73,8 +85,9 @@ pub async fn build_system_prompt(
 fn minimal_system(
     cwd: &str,
     model_identity: Option<&crate::config::settings::ModelIdentity>,
+    state: &AppState,
 ) -> (String, Vec<crate::prompt::render::SectionStat>) {
-    let env = crate::prompt::render::env_text(cwd, model_identity);
+    let env = crate::prompt::render::env_text(cwd, model_identity, &shell_facts(state));
     let body = crate::engine::locate::MINIMAL_SYSTEM;
     let system = format!("{body}\n\n{env}");
     let stats = vec![
@@ -115,8 +128,8 @@ pub(super) async fn render_system(
     session: Option<&str>,
 ) -> (String, Vec<crate::prompt::render::SectionStat>) {
     let role_src = role_input.body;
-    let facts = crate::prompt::render::env_facts(cwd, model_identity);
-    let env = crate::prompt::render::env_text(cwd, model_identity);
+    let facts = crate::prompt::render::env_facts(cwd, model_identity, &shell_facts(state));
+    let env = crate::prompt::render::env_text(cwd, model_identity, &shell_facts(state));
     // system env 段里的 token 清单（虚拟标识 + 使用说明）。真实 token 不进提示词：
     // 这一段的内容由 `crate::security::tokens::prompt_section` 生成，它只读前缀 / 展示名 / 摘要。
     let tokens = crate::security::tokens::prompt_section();
@@ -352,7 +365,7 @@ pub async fn build_system_text(
     // 重渲染」（规则 globs 命中集合变了）与模型热切换的整份重渲染兑底。
     if let Some(sid) = session {
         if crate::engine::locate::is_locate_session(db, sid) {
-            return minimal_system(cwd, model_identity).0;
+            return minimal_system(cwd, model_identity, state).0;
         }
     }
     let ov = crate::prompt::identity::load(db, cwd, session);

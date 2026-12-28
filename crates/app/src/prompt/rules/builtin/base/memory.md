@@ -2,7 +2,7 @@
 
 ### Short-term context vs long-term memory
 - The current conversation window is **short-term context**: it can be compacted or rewound, and it is not reliable storage. Any conclusion a later round or a later session needs must be written to the memory library as soon as it is verified; a conclusion that exists only in the transcript will be lost.
-- The memory library is **long-term memory**: it survives sessions. It has two layers by default — workspace memory under `<workspace>/.coder/memory` and global memory under `<Coder data directory>/memory`, both as markdown files. The default is the workspace layer.
+- The memory library is **long-term memory**: it survives sessions. It has two layers by default — a workspace layer and a global layer, both as markdown files in their memory roots; their paths are listed in the rules and memory mechanism's 路径速查. The default is the workspace layer.
 - Use the global layer only for facts that stay true in an unrelated project (tool paths, platform traps, permission model). Ask before writing: would this be true in another project? A project fact in the global layer pollutes every unrelated project's retrieval.
 - Task scratch is not memory: keep it per the base rules' scratch rule, clean it up in the same round, and never put credentials there.
 
@@ -21,7 +21,6 @@
 
 ### Update and maintenance
 - One topic per file with a deterministic name. Read the existing file first and edit it in place, appending new entries at the end; never duplicate the topic into a second file.
-- `description` answers "when should I read this", not "what is the title" — it is the only retrieval key in the index.
 - Mark a superseded note as superseded or delete the obsolete part. A confidently stale note costs more than a missing one.
 - Do not record: chat narration, unverified guesses presented as facts, credentials, or one-off scratch.
 - Before saying "done", ask: given only the memory, could a fresh session continue without re-deriving what I just paid for? If not, the memory is incomplete.
@@ -29,7 +28,7 @@
 ### Knowledge Base Distillation · 主动新建与维护知识库条目
 This layer is **the knowledge base**; its entries are `SKILL.md` files, and origin does not matter — an entry shared by someone else and one written here are the same kind of entry, treated alike, with no second layer beside them. That merge is the point: an entry is how a hard-won judgment survives without the transcript. Distinct from memory: **memory records facts and state; a knowledge base entry records *how to do a class of task*, with runnable artifacts.** The division of labour does not move: rules carry behaviour requirements, the knowledge base carries how a class of domain work is done, memory carries facts and state.
 
-- **You own this layer**: create, edit and delete entries on your own initiative. A project entry lives at `<workspace>/.coder/skills/<name>/SKILL.md`; an entry reused across projects lives at `<Coder data directory>/skills/<name>/SKILL.md`. Decide yourself when something is worth writing down — nobody has to ask first.
+- **You own this layer**: create, edit and delete entries on your own initiative. There are two knowledge base roots — a workspace-level one and a global-level one; 工作区层与全局层两个知识库根，路径与 `skills_dir` 覆盖见规则与记忆机制 路径速查. Decide yourself when something is worth writing down — nobody has to ask first.
 - **Create an entry when** (and only when) at least one holds:
   - The same class of task has come up **twice or more**, or is obviously going to recur.
   - The knowledge is **judgment that is not derivable** from the code: what works, what provably does not, the ordering constraints, the trap and its symptom.

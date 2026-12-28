@@ -439,7 +439,8 @@ fn 六个队友工具都在定义里() {
 /// 改坏哪一处会红：
 /// - 恢复旧描述的「我自己也能做」句 → 负断言红；
 /// - 删掉 description 里的记号或 `marker = TEAM_GATE_MARKER` 实参 → 记号断言红；
-/// - 改 `MAX_TEAMMATES` / `MAX_ACTIVE_TEAMMATES` 的数值而不改描述里的数字 → 读数断言红。
+/// - 改 `MAX_TEAMMATES` / `MAX_ACTIVE_TEAMMATES` / `MAX_ACTIVE_RUNS_PER_SESSION_GROUP`
+///   的数值而不改描述里的数字 → 读数断言红。
 #[test]
 fn 请求队友工具描述要求先写组队判定() {
     let defs = super::tool_defs();
@@ -470,6 +471,10 @@ fn 请求队友工具描述要求先写组队判定() {
     for (label, n) in [
         ("MAX_TEAMMATES", super::MAX_TEAMMATES),
         ("MAX_ACTIVE_TEAMMATES", super::MAX_ACTIVE_TEAMMATES),
+        (
+            "MAX_ACTIVE_RUNS_PER_SESSION_GROUP",
+            crate::platform::db::Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP,
+        ),
     ] {
         let decimal = format!("{n}");
         assert!(

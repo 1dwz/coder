@@ -98,6 +98,8 @@
   允许别人再叫这个名字，就等于让同一个名字同时指两个队友，而两边的历史都不会报错。
 - 序号按**父会话 + 角色**存在 `settings`（`team_seq:<parent>:<role>`），单调递增；
   删除后不复用——旧上下文里的 `coder-0001` 不会突然指向新队友。
+- **会话组 9**（`Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP`）：同一会话组（父 + 全部队友）同时最多 9 个
+  `pending`/`running` 的 run（父会话自己占一条），**先于**下面的队友上限判定。
 - **并发 8**（`MAX_ACTIVE_TEAMMATES`）：所有子会话里 `pending`/`running` 的 run 总数。
 - **名册 16**（`MAX_TEAMMATES`）：含空闲；`dismiss_teammate` 回收。
 - 队友忙时 `assign_task` 直接拒绝并返回当前 `run_id`；不做任务队列（一期）。
@@ -136,7 +138,7 @@
 
 | 载体 | 段 | 回答什么 |
 |---|---|---|
-| 基础规则 `crates/app/src/prompt/rules/builtin/base/subagents.md` 的「Team gate: write the decision before you touch the workspace」 | base（任何角色都在场） | **什么时候写、写在哪、什么格式**：可见回复首行写固定记号 `组队判定：` 的判定行（派 / 不派 — 类别：理由）；闭合最小活类别 M1/M2/M3/U；超限改判；终局留痕 |
+| 基础规则 `crates/app/src/prompt/rules/builtin/base/subagents.md` 的「Team gate: write the decision before you touch the workspace」 | base（任何角色都在场） | **什么时候写、写在哪、什么格式**：只约束工具含 `request_teammate` 且具备 `edit` 或 `command` 的会话；只读会话（无 `edit`/`command`，如 `ask`）豁免、按自身读取回答、M1 只读上限不适用，只读角色确需派仍先写判定行。可见回复首行写固定记号 `组队判定：` 的中文模板判定行（`组队判定：派 — 角色：一句分工` / `组队判定：不派 — 类别：一句理由`，改判 `组队判定（改判）：派 — 角色：一句分工`）；闭合最小活类别 M1/M2/M3/U；超限改判；终局留痕。队友机制压成 4 条不变量（细节归工具描述）；输出契约唯一留 base |
 | `crates/app/src/prompt/builtin/Default.md`「双模式运行规则」 | role（可被角色文件整份替换） | **默认动作与节奏**：先判定再动手，派完接着干自己那部分 |
 | `<capabilities>` 的「可派发的角色」清单 | capabilities（只对能派发的会话注入） | **派谁**：每行的 id + 一句话适用场景 |
 
@@ -162,6 +164,16 @@
   `prompt::builtin::TEAM_GATE_MARKER` 供 `prompt::system` 的 roles_section 导语与 `request_teammate`
   的 description 共用；护栏 `prompt::builtin::tests::{组队判定记号同源,组队判定位于subagents与orchestrator首节并写进输出契约,最小活类别码只在base子代理标准出现,旧逃生口措辞不得回潮}`
   与 `engine::subagent::tests::gates::请求队友工具描述要求先写组队判定`。
+- **2026-12-28 第二轮收敛。** gate 只约束工具含 `request_teammate` 且具备 `edit` 或 `command` 的会话：
+  只读会话（如 `ask`）豁免、按自身读取回答、M1 只读上限不适用；只读角色确需派仍先写判定行（`ask.md`
+  写豁免，`architect.md` / `debug.md` 加主会话先写判定行）；判定行模板统一中文（`组队判定：派 — 角色：一句分工`
+  / `组队判定：不派 — 类别：一句理由`，改判 `组队判定（改判）：派 — 角色：一句分工`）。`base/subagents.md`
+  订正入口角色事实（`orchestrator` / `ask` 入口且不可派发；`architect` / `debug` 入口且可派发），队友机制
+  压成 4 条不变量（细节归工具描述），输出契约只留 base（四要素报告 + 不自包含说「见上文」）。`mechanism.md`
+  反斜杠全改 `/`、AGENTS 段落与同名覆盖回指 base、`GET /api/rules` 注明「由操作者查看」，并纳入无红线测试；
+  护栏同步（G6 追加「结论放最后一段」「结论置于最后一段」，知识库落点断言移到 `MECHANISM`）；`roles/tests.rs`
+  新增 `只读入口角色无写与命令能力`。`roles_section` 导语用中文完整模板并补只读豁免括注；技能清单省略提示
+  写明 `name` 取 frontmatter、全局层 `<数据目录>/skills` 可被 `skills_dir` 整体覆盖。
 
 ## 5. 结论交付与自愈
 

@@ -122,8 +122,9 @@ where
         // 省略提示必须是可执行的：告诉模型「没列出来的照样能按名加载」，
         // 而不是只给它一个它无法消化的计数。
         lines.push(format!(
-            "- （共 {} 个知识库条目，此处仅列前 {shown} 个；未列出的条目仍可用 `use_skill(name=…)` 按名加载，\
-             名称可读对应的知识库目录：工作区 `.coder/skills` 或全局知识库目录）",
+            "- （共 {} 个知识库条目，此处仅列前 {shown} 个；未列出的条目仍可用 `use_skill(name=…)` 按名加载：\
+             name 取条目 frontmatter 的 `name`，可与目录名不同；工作区层 `.coder/skills`，\
+             全局层默认 `<数据目录>/skills`，可被设置项 `skills_dir` 整目录覆盖）",
             skills.len()
         ));
     }
@@ -154,14 +155,14 @@ where
     if roles.is_empty() {
         return None;
     }
-    let mut lines = vec![
-        format!(
-            "下列角色可以指派给 `request_teammate(role=…)`；省略 role 就是通用执行者，\
+    let mut lines = vec![format!(
+        "下列角色可以指派给 `request_teammate(role=…)`；省略 role 就是通用执行者，\
              参数填 **id**（左列，不是名称）。这一段不是展示清单：动手前先按基础规则的\
-             子代理文件标准写出组队判定行（`{TEAM_GATE_MARKER}派 — …` / `{TEAM_GATE_MARKER}不派 — …`），\
-             再按判定行动；触发条件与最小活清单只以基础规则为准："
-        ),
-    ];
+             子代理文件标准写出组队判定行（`{TEAM_GATE_MARKER}派 — 角色：一句分工` / \
+             `{TEAM_GATE_MARKER}不派 — 类别：一句理由`），\
+             再按判定行动；只读会话（没有 `edit`/`command` 工具）按基础规则豁免、不写判定行，\
+             只读角色确需派时仍先写判定行；触发条件与最小活清单只以基础规则为准："
+    )];
     for (id, name, desc) in &roles {
         let desc = desc.trim();
         if desc.is_empty() {

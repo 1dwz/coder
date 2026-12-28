@@ -288,10 +288,12 @@ async fn 角色片段能取到与环境段同一份事实() {
     };
     let got = build_system_text(&db, &state, &cwd, None, Some(&identity), &[]).await;
     let want_cwd = cwd.replace('\\', "/");
+    // 实测 shell 的 key（不是写死的 `pwsh`）：`{{ shell }}` 与环境段属性同源。
+    let want_shell = state.tools.shell_info().key();
     for (label, want) in [
         ("CWD", want_cwd.as_str()),
         ("OS", std::env::consts::OS),
-        ("SHELL", "pwsh"),
+        ("SHELL", want_shell),
         ("MODEL", "探针模型"),
         ("VISION", "true"),
     ] {

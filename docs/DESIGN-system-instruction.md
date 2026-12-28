@@ -21,7 +21,7 @@
                  └───────────────────────────────────────┘
    rules.rs   ─── AGENTS.md（根 + 子树）+ .coder/rules/ + <数据目录>/rules/（四档判定）
    memory.rs  ─── 记忆索引行（文件名 + 体积 + 触发条件；正文不进提示词）
-   prompt::render::env_text ── cwd / OS / 本轮模型
+   prompt::render::env_text(cwd, model, shell) ── cwd / OS / 实测 shell 的命令与编码口径 / 本轮模型
         ↓
    SYSTEM_TEMPLATE（minijinja，六个标签）→ render() → system 全文
 
@@ -77,16 +77,32 @@
 | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则 | 通过写文件 |
 | `memory` | 记忆库介绍行（取 frontmatter 的 `description`） | 通过写文件 |
 | `capabilities` | 技能清单 + 可按需加载的 MCP server 清单 | 通过写文件 |
-| `env` | 工作目录 + OS/ARCH + 本轮模型事实 | 不可以 |
+| `env` | 工作目录 + OS/ARCH + 实测 shell 的命令执行与编码口径 + 本轮模型事实 | 不可以 |
 
 **技能正文不由 system 承载**（`<capabilities>` 里只有清单）：`SKILL.md` 的 `globs` 命中本会话读写过的文件时，宿主补的是一条
 真实的 `use_skill` 调用对（`assistant(tool_calls)` + 工具结果），见
 `crates/app/src/engine/agent/skill_inject.rs`。技能因此只有「被加载」一种形态，不因触发者是谁
 （模型自己 / 宿主替它）而多出一段常驻 system——那会让同一份正文出现两个来源。
 
-`env` 由 `prompt::render::env_text(cwd, model)` 生成，**刻意不含当前时间**：分钟级时间戳会让
-system 每分钟变化一次，击穿上游 KV cache 前缀复用。模型事实由调用方传入本轮实际解析出的
-那份配置——渲染期不查库，否则会出现「system 说 A、请求用 B」。
+`env` 由 `prompt::render::env_text(cwd, model, shell)` 生成（`shell: &ShellFacts` 是实测命令执行壳的事实，见下），
+**刻意不含当前时间**：分钟级时间戳会让 system 每分钟变化一次，击穿上游 KV cache 前缀复用。
+模型事实由调用方传入本轮实际解析出的那份配置——渲染期不查库，否则会出现「system 说 A、请求用 B」。
+
+**命令执行壳与编码口径是实测的（`prompt::render::ShellFacts { key, flag, is_powershell }`）**，不是写死的假设：
+
+- `key` 取 `tools::shell::ShellInfo::key()`（由实测程序文件名的 stem 映射 `pwsh` / `powershell` / `bash` /
+  `cmd`，认不出来回落 `shell`），同时进 `<env shell="…">` 属性与「命令」那一行；生产路径由
+  `engine::agent::system_assembly::shell_facts(state)` 从 `state.tools.shell_info()` 取。
+- 「命令」行按 `key` + `flag` 生成实测措辞（PowerShell 系 / `cmd` / 其它三态），不再写死 pwsh。
+- 「编码」行按 `is_powershell` 两态：PowerShell 系「输出已强制 UTF-8」，非 PowerShell「整段按 UTF-8
+  解码，非法回退 GBK」。
+- `EnvFacts` 带 `shell` / `shell_line` / `encoding_line` 三个字段，`env_facts(cwd, model, shell)` 是属性与
+  正文的唯一来源；`env_text` / `env_facts` / `env_segment` / `refresh_env` 各以 `shell: &ShellFacts` 作尾参；
+  `SystemVars::with_builtins` 的 `shell` 缺省空串（生产路径按实测填入）。旧写死常量
+  `SHELL_LINE` / `SHELL_ENCODING_LINE` 与 `EnvFacts::SHELL` 已删除（2026-12-28）。
+- `run_command` 的 `ToolDef.description` 同样由实测 shell 生成（与 env 段同源：同一个 `ShellInfo` / `key()`）——
+  `tools/mod.rs::shell_defs(sh)` 用 `run_command_syntax(sh)` / `run_command_fail_hint(sh)` 拼出 PowerShell 系 / `bash` /
+  `cmd` 各自的语法与「失败即报错」写法，`BuiltinTools::new()` 用实测 shell 装配，不再写死 pwsh。
 
 **模型热切换时换的是整段 `<env …>…</env>`**（属性 + 正文，`prompt::render::refresh_env`），
 段文本由 `prompt::render::env_segment` 用**同一个模板片段**渲染——不在 Rust 里另拼一份标签。
@@ -101,7 +117,7 @@ system 每分钟变化一次，击穿上游 KV cache 前缀复用。模型事实
 `render` 接收的**变量值按字面保留**，不会被再求值；`render_fragment` 渲染**片段**
 （角色提供的身份段 / 追加段），片段里的 `{{ … }}` 会求值。
 
-片段拿到的变量与主模板**同源同值**：`env` / `tokens` / `cwd` / `os` / `arch` / `shell` /
+片段拿到的变量与主模板**同源同值**：`env` / `tokens` / `cwd` / `os` / `arch` / `shell`（实测 key）/
 `model_name` / `vision` / `role_source` 都填好（只填 `env` 会让 `{{ cwd }}` 这类单变量渲染成
 空串——渲染成功、没有报错，提示词里留下「工作目录：」）。**`base` 与 `mechanism` 故意留空**：
 它们住在别的段里，片段再渲一遍等于让同一条纪律在 system 里出现两次。
@@ -365,7 +381,7 @@ Zoo-Code `customModes` 解析（原 `roles/import.rs`）、导入/导出/删除�
 | 基础规则（所有工作区、任何角色） | `crates/app/src/prompt/rules/builtin/base/*.md`（`BASE_SYSTEM_RULES` 进 system 的 base 段，**先于角色**；五模块 + 执行纪律） |
 | 行为纪律（本项目） | `AGENTS.md` + `.coder/rules/` |
 | 规则与记忆怎么工作 | `prompt/builtin/mechanism.md`（`MECHANISM`，每轮进 rules 段） |
-| 环境（cwd / OS / 模型） | `prompt::render::env_text` |
+| 环境（cwd / OS / 实测 shell 的命令与编码口径 / 模型） | `prompt::render::env_text`（事实取自 `env_facts` / `ShellFacts`） |
 | 规则本体 | `AGENTS.md` + `.coder/rules/` |
 | 记忆本体 | `.coder/memory/`（正文按需读） |
 | 配置事实（路径 / 端口 / 生效时机） | 以代码与实测为准（不写进提示词） |

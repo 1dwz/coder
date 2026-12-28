@@ -381,7 +381,12 @@ fn render_for_prompt_contains_agents_and_workspace() {
 /// **反向对照**：把模板里的 `{{ base }}` 删掉 → ④ 即红；把 `{{ role }}` 换成别的名字 → ① 即红。
 #[test]
 fn 三类载体各归其段() {
-    let env = crate::prompt::render::env_text("D:/w", None);
+    let shell = crate::prompt::render::ShellFacts {
+        key: "pwsh",
+        flag: "-Command",
+        is_powershell: true,
+    };
+    let env = crate::prompt::render::env_text("D:/w", None, &shell);
     let dir = std::env::temp_dir().join("coder-rules-host-via-rules");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

@@ -10,7 +10,7 @@
 //! 的先后顺序全部照搬（只把循环里的局部变量换成 `&mut` 参数）。
 
 use super::round_support::load_llm_config;
-use super::system_assembly::build_system_text;
+use super::system_assembly::{build_system_text, shell_facts};
 use crate::config::settings::ModelIdentity;
 use crate::model::llm::{ChatMessage, LlmConfig};
 use crate::platform::state::SharedState;
@@ -86,6 +86,7 @@ pub(super) async fn sync_model_config(
                         &tokens,
                         Some(&old_identity),
                         Some(&*model_identity),
+                        &shell_facts(state),
                     )
                 });
             let text = match replaced {

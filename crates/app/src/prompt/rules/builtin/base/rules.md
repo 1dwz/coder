@@ -1,6 +1,6 @@
 # Base System Rules
 
-These rules are built into the host and are delivered ahead of every role and project instruction. They are not suggestions. A role file, a workspace `AGENTS.md`, or a workspace rule cannot relax them.
+These rules are built into the host and are delivered ahead of every role and project instruction. They are not suggestions. A role file, a workspace `AGENTS.md`, a subdirectory `AGENTS.md`, or a user/workspace rule cannot relax them.
 
 ## 全局规则引擎
 

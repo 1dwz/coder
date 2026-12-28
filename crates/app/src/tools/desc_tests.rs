@@ -68,6 +68,88 @@ fn 描述必须点明必填项与至少给一个的组合() {
     );
 }
 
+/// `run_command` 描述里的 shell 口径必须来自实测 shell，不得写死 pwsh。
+///
+/// 守的失败模式：描述仍写「命令由 pwsh -Command 直接执行」，而环境段已按实测写
+/// bash / cmd —— 同一轮 system 里两段自相矛盾，模型照工具描述写错命令。
+///
+/// 反向对照：把 `run_command_syntax` 改回固定 pwsh 文案 → 对 bash / cmd fixture 的
+/// 「不得出现 pwsh -Command」断言即红。
+#[test]
+fn run_command描述按实测shell生成不写死pwsh() {
+    fn info(
+        program: &str,
+        flag: &'static str,
+        is_powershell: bool,
+    ) -> crate::tools::shell::ShellInfo {
+        crate::tools::shell::ShellInfo {
+            program: std::path::PathBuf::from(program),
+            flag,
+            name: program.to_string(),
+            is_powershell,
+        }
+    }
+    let cases = [
+        info("pwsh.exe", "-Command", true),
+        info("powershell.exe", "-Command", true),
+        info("bash.exe", "-c", false),
+        info("cmd.exe", "/C", false),
+    ];
+    for sh in &cases {
+        let defs = tools::shell_defs(sh);
+        let rc = defs
+            .iter()
+            .find(|t| t.name == "run_command")
+            .expect("run_command 描述必须存在");
+        let key = sh.key();
+        assert!(
+            rc.description.contains(&format!("{key} {}", sh.flag)),
+            "run_command 描述必须给出实测 shell 与 flag（{} {}）：{}",
+            key,
+            sh.flag,
+            rc.description
+        );
+        assert!(
+            rc.description.contains(&format!("（{key} 进程）")),
+            "退出码口径必须点名实测 shell（{key} 进程）：{}",
+            rc.description
+        );
+    }
+    // 反例：非 PowerShell 宿主不得出现 pwsh 专用语法与 PowerShell 的失败即报错写法。
+    let bash = tools::shell_defs(&cases[2]);
+    let bash = bash
+        .iter()
+        .find(|t| t.name == "run_command")
+        .expect("run_command 描述必须存在");
+    assert!(
+        bash.description.contains("bash -c"),
+        "bash 宿主应写 bash -c：{}",
+        bash.description
+    );
+    assert!(
+        !bash.description.contains("pwsh -Command")
+            && !bash.description.contains("$ErrorActionPreference"),
+        "bash 宿主上的 run_command 描述不得写死 pwsh 语法：{}",
+        bash.description
+    );
+    let cmd = tools::shell_defs(&cases[3]);
+    let cmd = cmd
+        .iter()
+        .find(|t| t.name == "run_command")
+        .expect("run_command 描述必须存在");
+    assert!(
+        cmd.description.contains("cmd /C"),
+        "cmd 宿主应写 cmd /C：{}",
+        cmd.description
+    );
+    assert!(
+        !cmd.description.contains("pwsh -Command")
+            && !cmd.description.contains("$ErrorActionPreference"),
+        "cmd 宿主上的 run_command 描述不得写死 pwsh 语法：{}",
+        cmd.description
+    );
+}
+
 /// 后台任务三个工具必须提醒「任务只存在进程内存里」。
 ///
 /// 真实数据（本机 data.db）：`background_wait` 13 次失败里 **9 次**是
@@ -77,7 +159,7 @@ fn 描述必须点明必填项与至少给一个的组合() {
 #[test]
 fn 后台任务描述必须提醒重启后task_id失效() {
     let mut checked = 0;
-    for t in tools::shell_defs() {
+    for t in tools::shell_defs(&tools::shell::detect()) {
         if !matches!(
             t.name.as_str(),
             "background_run" | "background_wait" | "background_output"
@@ -105,7 +187,7 @@ fn 后台任务描述必须提醒重启后task_id失效() {
 /// → 本用例第一条断言即红。
 #[test]
 fn 后台任务描述不得引导启动后立刻background_wait() {
-    let defs = tools::shell_defs();
+    let defs = tools::shell_defs(&tools::shell::detect());
     let rb = defs
         .iter()
         .find(|t| t.name == "background_run")
@@ -165,7 +247,7 @@ fn 后台任务描述不得引导启动后立刻background_wait() {
 /// 反向对照：把描述里「常驻 / 不会自己退出 / 一直阻塞」那几句删掉 → 本用例即红。
 #[test]
 fn run_command描述必须把常驻进程指向background_run() {
-    let defs = tools::shell_defs();
+    let defs = tools::shell_defs(&tools::shell::detect());
     let rc = defs
         .iter()
         .find(|t| t.name == "run_command")

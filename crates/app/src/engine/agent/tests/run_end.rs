@@ -400,10 +400,18 @@ async fn 运行中切模型从下一个工具轮起生效() {
     //    归一化用 `env_segment` 而不是 `env_text`：段里还有 model= / vision= 两个属性，
     //    它们也必须跟着换（旧实现只换正文，于是「属性说旧模型、正文说新模型」并存）。
     let tokens = crate::security::tokens::prompt_section();
-    let seg_old =
-        crate::prompt::render::env_segment(&dir.to_string_lossy(), &tokens, Some(&old_identity()));
-    let seg_new =
-        crate::prompt::render::env_segment(&dir.to_string_lossy(), &tokens, Some(&new_identity()));
+    let seg_old = crate::prompt::render::env_segment(
+        &dir.to_string_lossy(),
+        &tokens,
+        Some(&old_identity()),
+        &crate::engine::agent::system_assembly::shell_facts(&state),
+    );
+    let seg_new = crate::prompt::render::env_segment(
+        &dir.to_string_lossy(),
+        &tokens,
+        Some(&new_identity()),
+        &crate::engine::agent::system_assembly::shell_facts(&state),
+    );
     assert!(
         sys0.contains(&seg_old) && sys1.contains(&seg_new),
         "前提：两轮 system 里都能整段定位环境段（否则 replace 什么都没换）"
@@ -1615,5 +1623,41 @@ async fn 重启时提问已过期则按超时结论继续() {
     );
 
     stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 环境段的 shell 事实必须逐项取自进程实测的 `state.tools.shell_info()`。
+///
+/// 守的失败模式：`shell_facts` 若回退成写死的 `pwsh`，本机实际是 powershell / bash / cmd 时，
+/// 提示词会教模型用错 shell 语法，而其它用例全绿。
+///
+/// 反向对照：把 `shell_facts` 的 `key` 改成常量 `"pwsh"` → 本机非 pwsh 时第一条断言红。
+#[test]
+fn 环境段的shell事实取自进程实测() {
+    let (state, dir) = test_state("agent-shell-facts");
+    let info = state.tools.shell_info();
+    let facts = crate::engine::agent::system_assembly::shell_facts(&state);
+    assert!(
+        ["pwsh", "powershell", "bash", "cmd"].contains(&facts.key),
+        "key 必须是四支实测取值之一: {}",
+        facts.key
+    );
+    assert_eq!(
+        facts.key,
+        crate::tools::shell::shell_key(&info.program.to_string_lossy()),
+        "key 必须由实测 program 经 shell_key 映射得来"
+    );
+    assert_eq!(facts.flag, info.flag, "flag 必须取实测 ShellInfo");
+    assert_eq!(
+        facts.is_powershell, info.is_powershell,
+        "is_powershell 必须取实测 ShellInfo"
+    );
+    assert_eq!(
+        facts.key == "pwsh" || facts.key == "powershell",
+        facts.is_powershell,
+        "PowerShell 系 key 必须与 is_powershell 一致: {} {}",
+        facts.key,
+        facts.is_powershell
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

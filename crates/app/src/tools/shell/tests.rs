@@ -125,3 +125,51 @@ fn detect_posix_能猜到没在PATH上的git_bash() {
         assert!(!low.contains("system32"), "WSL 的 bash 不能当选: {low}");
     }
 }
+
+/// `shell_key` 五支映射：`pwsh` / `powershell` / `bash` / `cmd` / 其它 → `"shell"`。
+///
+/// 守的失败模式：映射大小写敏感、不剥路径或写死 pwsh，使非 pwsh 主机上的环境段与
+/// 工具描述指向错的 shell，而编译与其它用例全绿。
+///
+/// 反向对照：把 `shell_key("pwsh.exe")` 的匹配改错（如删掉折小写或改返回值）→ 本用例红。
+#[test]
+fn shell_key_按程序名映射五种取值() {
+    for prog in [
+        "pwsh",
+        "pwsh.exe",
+        "PWSH.EXE",
+        "C:/Program Files/PowerShell/7/pwsh.exe",
+    ] {
+        assert_eq!(shell_key(prog), "pwsh", "{prog}");
+    }
+    for prog in [
+        "powershell",
+        "powershell.exe",
+        "PowerShell.EXE",
+        "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+    ] {
+        assert_eq!(shell_key(prog), "powershell", "{prog}");
+    }
+    for prog in [
+        "bash",
+        "bash.exe",
+        "/usr/bin/BASH",
+        "C:/Program Files/Git/bin/bash.exe",
+    ] {
+        assert_eq!(shell_key(prog), "bash", "{prog}");
+    }
+    for prog in ["cmd", "cmd.exe", "CMD.EXE", "C:/Windows/System32/cmd.exe"] {
+        assert_eq!(shell_key(prog), "cmd", "{prog}");
+    }
+    for prog in ["", "zsh", "/usr/bin/fish", "sh.exe", "shell"] {
+        assert_eq!(shell_key(prog), "shell", "{prog}");
+    }
+    // ShellInfo::key 必须是同一映射的委托，不得另写一份分支。
+    let info = ShellInfo {
+        program: std::path::PathBuf::from("C:/Program Files/PowerShell/7/PWSH.EXE"),
+        flag: "-Command",
+        name: "probe".into(),
+        is_powershell: true,
+    };
+    assert_eq!(info.key(), "pwsh");
+}

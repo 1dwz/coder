@@ -18,7 +18,7 @@
 //! | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则（按各自档位） |
 //! | `memory` | 记忆库介绍行（正文按需 `read_file`） |
 //! | `capabilities` | 技能 / lazy MCP / 命令三份按需清单 |
-//! | `env` | 工作目录 + OS/ARCH + 本轮模型事实 |
+//! | `env` | 工作目录 + OS/ARCH + 实测命令执行口径 + 本轮模型事实 |
 //!
 //! # 身份只替换角色
 //!
@@ -82,7 +82,7 @@ pub struct SystemVars<'a> {
     pub os: &'a str,
     /// `std::env::consts::ARCH`
     pub arch: &'a str,
-    /// 命令执行壳（[`EnvFacts::SHELL`]）：进 `<env shell="…">`。
+    /// 命令执行壳（实测 key，见 [`ShellFacts`]）：进 `<env shell="…">`。
     pub shell: &'a str,
     /// 当前模型名（未解析到模型时为空串）。
     pub model_name: &'a str,
@@ -93,8 +93,8 @@ pub struct SystemVars<'a> {
 impl<'a> SystemVars<'a> {
     /// 用内置正文填好固定变量（基础规则 / 角色 / 规则 / 记忆 / 能力 / 环境）。
     ///
-    /// 角色来源缺省 `builtin`，环境属性缺省取当前进程常量——调用方只需在
-    /// 「真的解析出了模型」时补环境属性。
+    /// 角色来源缺省 `builtin`，`os` / `arch` 取进程常量；`shell` 缺省空串（由生产路径
+    /// 按实测填入），调用方只需在「真的解析出了模型」时补模型相关属性。
     pub fn with_builtins(role: &'a str, rules: &'a str, memory: &'a str, env: &'a str) -> Self {
         Self {
             // 基础规则由生产路径 [`crate::engine::agent::system_assembly::render_system`] 显式填入；
@@ -112,26 +112,64 @@ impl<'a> SystemVars<'a> {
             cwd: "",
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
-            shell: EnvFacts::SHELL,
+            shell: "",
             model_name: "",
             vision: "false",
         }
     }
 }
 
-/// 命令执行口径：环境段里的那两行。
+/// 环境段命令执行口径所需的**实测 shell 事实**（不是写死的假设）。
+///
+/// `key` 同时进 `<env shell="…">` 属性与命令执行那一行；`flag` 是执行一条命令的参数；
+/// `is_powershell` 决定输出编码写哪一种态。生产路径由 `system_assembly::shell_facts`
+/// 从进程启动时探测的 `ShellInfo` 构造，测试可任取四套构造。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellFacts {
+    /// 实测 shell 的稳定标识（`pwsh` / `powershell` / `bash` / `cmd` / `shell`）。
+    pub key: &'static str,
+    /// 该 shell 执行一条命令的参数（`-Command` / `-c` / `/C`）。
+    pub flag: &'static str,
+    /// 是否 PowerShell 系（输出已强制 UTF-8）。
+    pub is_powershell: bool,
+}
+
+/// 命令执行口径那一行：按实测 shell 生成。
 ///
 /// **为什么要写**：`run_command` 没有中间 shell，argv 直传；模型若按 POSIX 习惯写
 /// `bash -c "…$VAR…"` 或按老 Windows 习惯嵌套 `powershell -Command "…"`，外层会先把
-/// `$` 插值成空串——命令静默跑错比报错更难发现。这两行把「用哪个 shell」与
+/// `$` 插值成空串——命令静默跑错比报错更难发现。这一行把「实测用哪个 shell」与
 /// 「`$` 该怎么引」提前说死，省掉每轮临时 `chcp` / 转义的试错。
-///
-/// 两行都写成**无续行符的单行字面量**：本文件含非 ASCII，反斜杠续行只在行尾恰好是
-/// `\` 时生效，一旦跟了空格就把 `\n` 真的塞进提示词。
-const SHELL_LINE: &str = "- 命令：默认 pwsh 7（PowerShell Core）—— 由 `pwsh -Command` 直接执行，argv 直传；禁止嵌套 `powershell` / `pwsh -NoProfile -Command \"…\"` 包装（外层会把双引号内的 `$` 插值成空）；含 `$` 的字符串用单引号，串内需引号用反引号转义。";
-/// 控制台编码：中文 Windows 下 `run_command` 乱码的高发点，一句话钉死。
-const SHELL_ENCODING_LINE: &str =
-    "- 编码：控制台默认代码页 GBK；文件一律 UTF-8（无 BOM），勿指望解析器纠错。";
+fn shell_command_line(shell: &ShellFacts) -> String {
+    let key = shell.key;
+    let flag = shell.flag;
+    if shell.is_powershell {
+        format!(
+            "- 命令：实测 shell = {key}（PowerShell 系）—— 由 {key} {flag} 直接执行，argv 直传；\
+             禁止嵌套 powershell / pwsh -NoProfile -Command 包装；含 $ 的串用单引号，串内引号用反引号转义。"
+        )
+    } else if key == "cmd" {
+        format!(
+            "- 命令：实测 shell = {key} —— 由 {key} {flag} 直接执行，argv 直传；\
+             不要嵌套 shell 包装；%变量% 按 cmd 规则。"
+        )
+    } else {
+        format!(
+            "- 命令：实测 shell = {key} —— 由 {key} {flag} 直接执行，argv 直传；\
+             不要嵌套别的 shell 包装；含 $ 的串用单引号。"
+        )
+    }
+}
+
+/// 输出编码口径那一行：PowerShell 系强制 UTF-8，其余按整段 UTF-8 解码并保留 GBK 回退。
+fn shell_encoding_line(shell: &ShellFacts) -> String {
+    if shell.is_powershell {
+        "- 编码：输出已强制 UTF-8，工具输出按 UTF-8 解码；文件一律 UTF-8（无 BOM）。".to_string()
+    } else {
+        "- 编码：输出整段按 UTF-8 解码，非法回退 GBK（中文 Windows 控制台）；文件一律 UTF-8（无 BOM）。"
+            .to_string()
+    }
+}
 
 /// 支持图片输入时环境段里的那一行：**能力 + 可执行做法**（能看就别说看不了）。
 const IMAGE_SUPPORTED_LINE: &str = "- 图片输入：支持 —— `read_file` 读图片会把图片作为多模态输入\
@@ -151,13 +189,17 @@ const IMAGE_UNSUPPORTED_LINE: &str = "- 图片输入：不支持 —— `read_fi
 /// 那正是本段要防的失效形态。`None`（未解析到可用模型）时只有前四行。
 ///
 /// **刻意不含当前时间**：分钟级时间戳会让系统提示词每分钟变化一次，击穿上游 KV cache 前缀复用。
-pub fn env_text(cwd: &str, model: Option<&crate::config::settings::ModelIdentity>) -> String {
-    let facts = env_facts(cwd, model);
+pub fn env_text(
+    cwd: &str,
+    model: Option<&crate::config::settings::ModelIdentity>,
+    shell: &ShellFacts,
+) -> String {
+    let facts = env_facts(cwd, model, shell);
     let mut lines = vec![
         format!("- 工作目录：{}", facts.cwd),
         format!("- 操作系统：{} ({})", facts.os, facts.arch),
-        SHELL_LINE.to_string(),
-        SHELL_ENCODING_LINE.to_string(),
+        facts.shell_line.clone(),
+        facts.encoding_line.clone(),
     ];
     if let Some(m) = model {
         // 名字为空的配置根本解析不出来（`settings::resolve_model` 只认非空名字）；
@@ -196,11 +238,14 @@ pub struct EnvFacts {
     pub os: String,
     /// `std::env::consts::ARCH`。
     pub arch: String,
-    /// 命令执行口径里的 shell 名（`shell` 属性用）。
+    /// 实测命令执行壳的 key（`pwsh` / `powershell` / `bash` / `cmd` / `shell`）。
     ///
-    /// 目前恒为 `"pwsh"`：`run_command` / `background_run` 固定走 `pwsh`，没有第二个选项。
-    /// 将来若真出了别的执行壳，从这里改一处即可——属性与正文同源。
+    /// 同时进 `<env shell="…">` 属性；与 [`Self::shell_line`] 同出一份 [`ShellFacts`]。
     pub shell: String,
+    /// 命令执行口径那一行（按实测 shell 生成）。
+    pub shell_line: String,
+    /// 输出编码口径那一行（PowerShell 系与其它两种态）。
+    pub encoding_line: String,
     /// 模型展示名（未解析到模型、或名字为空时为空串）。
     pub model_name: String,
     /// 是否支持图片输入。
@@ -208,12 +253,6 @@ pub struct EnvFacts {
 }
 
 impl EnvFacts {
-    /// 命令执行壳的名字：`shell` 属性的值。
-    ///
-    /// 单独抽成常量 + 方法的理由是测试要断言「属性与正文说的是同一个壳」，
-    /// 而不是各写一份字面量互相漂移。
-    pub const SHELL: &'static str = "pwsh";
-
     /// 属性用的字面量：`"true"` / `"false"`。
     pub fn vision_attr(&self) -> &'static str {
         if self.vision {
@@ -227,12 +266,18 @@ impl EnvFacts {
 /// 计算环境事实（纯函数：除 `std::env::consts` 外不读任何环境状态）。
 ///
 /// 连 `os` / `arch` 也一起返回，是为了让调用方**只调这一个函数**就拿到属性与正文的全部值。
-pub fn env_facts(cwd: &str, model: Option<&crate::config::settings::ModelIdentity>) -> EnvFacts {
+pub fn env_facts(
+    cwd: &str,
+    model: Option<&crate::config::settings::ModelIdentity>,
+    shell: &ShellFacts,
+) -> EnvFacts {
     EnvFacts {
         cwd: cwd.trim().replace('\\', "/"),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        shell: EnvFacts::SHELL.to_string(),
+        shell: shell.key.to_string(),
+        shell_line: shell_command_line(shell),
+        encoding_line: shell_encoding_line(shell),
         model_name: model.map(|m| one_line(&m.name)).unwrap_or_default(),
         vision: model.map(|m| m.vision).unwrap_or(false),
     }
@@ -354,9 +399,10 @@ pub fn refresh_env(
     tokens: &str,
     old: Option<&crate::config::settings::ModelIdentity>,
     new: Option<&crate::config::settings::ModelIdentity>,
+    shell: &ShellFacts,
 ) -> Option<String> {
-    let old_seg = env_segment(cwd, tokens, old);
-    let new_seg = env_segment(cwd, tokens, new);
+    let old_seg = env_segment(cwd, tokens, old, shell);
+    let new_seg = env_segment(cwd, tokens, new, shell);
     if old_seg.is_empty() || old_seg == new_seg || !system.contains(&old_seg) {
         return None;
     }
@@ -378,9 +424,10 @@ pub fn env_segment(
     cwd: &str,
     tokens: &str,
     model: Option<&crate::config::settings::ModelIdentity>,
+    shell: &ShellFacts,
 ) -> String {
-    let facts = env_facts(cwd, model);
-    let env = env_text(cwd, model);
+    let facts = env_facts(cwd, model, shell);
+    let env = env_text(cwd, model, shell);
     let mut vars = SystemVars::with_builtins("", "", "", &env);
     vars.tokens = tokens;
     vars.cwd = &facts.cwd;

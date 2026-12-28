@@ -11,6 +11,39 @@ pub struct ShellInfo {
     pub is_powershell: bool,
 }
 
+/// 把 shell 程序名或路径映射成稳定 key：取最后一个路径段的 stem、折小写后匹配
+/// `pwsh` / `powershell` / `bash` / `cmd`，认不出来时返回 `"shell"`。
+///
+/// 抽成纯函数是为了让五个分支（含 `.exe`、大写、带路径）都能在单测里覆盖；
+/// [`ShellInfo::key`] 只负责把实测的 `program` 喂进来。
+pub fn shell_key(program: &str) -> &'static str {
+    let Some(stem) = std::path::Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+    else {
+        return "shell";
+    };
+    let lower = stem.to_ascii_lowercase();
+    match lower.as_str() {
+        "pwsh" => "pwsh",
+        "powershell" => "powershell",
+        "bash" => "bash",
+        "cmd" => "cmd",
+        _ => "shell",
+    }
+}
+
+impl ShellInfo {
+    /// 实测 shell 的稳定标识：取程序文件名的 stem 小写（`pwsh` / `powershell` /
+    /// `bash` / `cmd`），认不出来时返回 `"shell"`。
+    ///
+    /// 这是环境段 `<env shell="…">` 属性与正文的唯一来源：判据读的是真正探测到的
+    /// 程序路径，而不是 `detect` 分支里的字面量，因此属性与正文不会各说各的。
+    pub fn key(&self) -> &'static str {
+        shell_key(&self.program.to_string_lossy())
+    }
+}
+
 fn find_in_path(name: &str, exclude_contains: Option<&str>) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {

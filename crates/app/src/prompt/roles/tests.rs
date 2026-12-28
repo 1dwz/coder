@@ -386,6 +386,40 @@ fn 删除的内置角色可由用户在Agents目录重新添加() {
     });
 }
 
+/// 只读入口角色 `ask` 不得拿到写与命令能力：`groups` 不含 `Edit` / `Command`。
+///
+/// 守的失败模式：`ask` 的正文承诺「只读、不运行命令」，但角色能力组里一旦混进
+/// `edit` 或 `command`，工具策略会真的把 `write_file` / `run_command` 下发给它——
+/// 正文与能力分叉，模型可以一边说只读一边改文件，而没有任何编译或运行错误会报。
+///
+/// 改坏哪一处会红：给 `roles/ask.md` 的 `groups` 加上 `edit`（或 `command`）→ 本用例红。
+#[test]
+fn 只读入口角色无写与命令能力() {
+    with_data_dir(|_| {
+        let ask = find("ask").expect("内置 ask 入口角色必须存在");
+        assert!(ask.builtin, "ask 是内置角色");
+        assert!(ask.entry, "ask 是入口角色（能在新建会话里选）");
+        assert!(
+            ask.groups.contains(&ToolGroup::Read),
+            "ask 至少要有 read 组（否则它读不了代码）: {:?}",
+            ask.groups
+        );
+        assert!(
+            !ask.groups.contains(&ToolGroup::Edit),
+            "ask 是只读问答角色，groups 不得含 Edit（否则写文件工具会被下发）: {:?}",
+            ask.groups
+        );
+        assert!(
+            !ask.groups.contains(&ToolGroup::Command),
+            "ask 的正文承诺不运行命令，groups 不得含 Command（否则 run_command 会被下发）: {:?}",
+            ask.groups
+        );
+        let policy = ToolPolicy::for_role(&ask);
+        assert!(!policy.allows("write_file"), "ask 不得拿到写文件能力");
+        assert!(!policy.allows("run_command"), "ask 不得拿到运行命令能力");
+    });
+}
+
 /// 角色能力组的判据：只裁工作区能力，宿主内在工具永远保留。
 #[test]
 fn 角色能力组裁工作区与提问() {

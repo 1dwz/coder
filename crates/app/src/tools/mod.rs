@@ -191,12 +191,20 @@ impl BuiltinTools {
     pub fn new() -> Self {
         let sh = shell::detect();
         tracing::info!("使用 shell: {} ({})", sh.name, sh.program.display());
+        let registry = registry::ToolRegistry::new(Self::builtin_defs_for(&sh));
         Self {
             sh: Arc::new(sh),
             tm: Arc::new(TaskManager::new()),
             ask: crate::engine::ask::AskRegistry::new(),
-            registry: registry::ToolRegistry::new(Self::builtin_defs()),
+            registry,
         }
+    }
+
+    /// 进程启动时实测的 shell 事实（`run_command` / `background_run` 用的就是它）。
+    ///
+    /// 环境段的 `<env shell="…">` 属性与命令执行口径必须读它，不得在提示词侧写死。
+    pub fn shell_info(&self) -> &crate::tools::shell::ShellInfo {
+        &self.sh
     }
 
     /// 用户提问注册表。
@@ -216,12 +224,17 @@ impl BuiltinTools {
     /// 这里只放**恒可用**的内置工具；条件性追加项（`use_skill` / `use_command` /
     /// 目标工具）由 `tools::assembly` 按运行时判据追加。
     fn builtin_defs() -> Vec<crate::contracts::ToolDef> {
+        Self::builtin_defs_for(&shell::detect())
+    }
+
+    /// 按给定实测 shell 装配内置工具定义（`new()` 用它保证工具描述与 `self.sh` 同源）。
+    fn builtin_defs_for(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
         fs::defs()
             .into_iter()
             .chain(std::iter::once(edit::def()))
             .chain(std::iter::once(search::def()))
             .chain(std::iter::once(ahk_lsp::def()))
-            .chain(shell_defs())
+            .chain(shell_defs(sh))
             .chain(std::iter::once(crate::engine::ask::tool_def_def()))
             .collect()
     }
@@ -534,7 +547,41 @@ pub(crate) fn results_to_json(
     v
 }
 
-fn shell_defs() -> Vec<crate::contracts::ToolDef> {
+/// `run_command` 的 shell 语法提示段：按进程实测的 shell 生成，不写死平台。
+fn run_command_syntax(sh: &ShellInfo) -> String {
+    let key = sh.key();
+    let flag = sh.flag;
+    if sh.is_powershell {
+        format!(
+            "PowerShell 语法：命令由 {key} {flag} 直接执行（argv 直传，无中间 shell），禁止嵌套 powershell / pwsh -NoProfile -Command 包装——外层会把双引号内的 $ 变量先插值成空；含 $ 的字符串用单引号（如 '$f'、'$env:VAR'），字符串内需引号时用反引号转义，不要用反斜杠。"
+        )
+    } else if key == "cmd" {
+        format!(
+            "cmd 语法：命令由 {key} {flag} 直接执行（argv 直传，无中间 shell）；不要嵌套 shell 包装；%变量% 按 cmd 规则。"
+        )
+    } else if key == "bash" {
+        format!(
+            "bash 语法：命令由 {key} {flag} 直接执行（argv 直传，无中间 shell）；不要嵌套别的 shell 包装；含 $ 的字符串用单引号。"
+        )
+    } else {
+        format!(
+            "命令行由当前实测 shell（{key}）直接执行（argv 直传，无中间 shell）；语法与引号规则见环境段的实测 shell 行。"
+        )
+    }
+}
+
+/// `run_command` 描述里「失败即报错」的写法：按实测 shell 给对应语法。
+fn run_command_fail_hint(sh: &ShellInfo) -> &'static str {
+    if sh.is_powershell {
+        "需要任一子命令失败即报错时请在命令内使用 $ErrorActionPreference='Stop' 或在末尾显式 exit $LASTEXITCODE"
+    } else if sh.key() == "cmd" {
+        "需要任一子命令失败即报错时用 && 串联或用 if errorlevel 判定"
+    } else {
+        "需要任一子命令失败即报错时用 set -e 或 && 串联"
+    }
+}
+
+fn shell_defs(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
     fn tool(name: &str, desc: &str, params: serde_json::Value) -> crate::contracts::ToolDef {
         crate::contracts::ToolDef {
             name: name.into(),
@@ -542,26 +589,32 @@ fn shell_defs() -> Vec<crate::contracts::ToolDef> {
             parameters: params,
         }
     }
+    let shell_key = sh.key();
+    let fail_hint = run_command_fail_hint(sh);
+    let syntax = run_command_syntax(sh);
+    let run_command_desc = format!(
+        "在工作目录中同步执行一条命令。\n\
+         返回字段：ok 反映整条 shell 命令（{shell_key} 进程）的最终退出码——命令链（分号分隔）取最后一条语句的退出码，\
+         {fail_hint}。\n\
+         exit_code 直接给出退出码（整数；命令超时/被终止时无该字段）；output 恒携带完整输出\
+         （stdout 与 stderr 分段，--- stdout --- / --- stderr --- 标记来源；非零退出码额外附 Exit code 行）；\
+         duration_ms 为执行耗时（毫秒）。\n\
+         执行特性只有这三条，**没有别的守护**——不要假设命令会被拦下来：\n\
+         • 看门狗超时：默认 60s，最大 300s，超时自动终止整个进程树（超时前已产生的输出会保留）\n\
+         • 输出截断：超过 2000 行时保留头尾各 1000 行；再超 50KB 时**只保留尾部**（报错与最终结论在最后一行，砍头不砍尾）。提示含总行数/字节数、保留行数与触发阈值，\
+           全量输出落盘并在结果的 stored 字段给出路径，按路径用 read_file + start_line/end_line 分段读\n\
+         • ANSI 颜色转义会被剥掉，命令带的控制序列不进入结果\n\
+         stdin 支持：命令需要输入时用 input 参数，如 {{\"command\":\"grep ERROR\",\"input\":\"a\\nERROR b\\nc\"}}\n\
+         需要反复试错、多步编排或超过一行的命令：先用 write_file 落一个临时脚本（路径要确定性给出），再在同一轮调用本工具执行——写脚本与跑脚本必须放在同一轮发出，不得拆成两轮往返。\n\
+         **本工具是同步前台命令：会一直阻塞到进程退出或看门狗超时**。常驻、不会自己退出的进程（dev server / watch / serve / 任何服务）必须改用 background_run——用本工具跑它只会白等超时再被杀掉整棵进程树。\n\
+         预计超过 5 分钟的长任务也改用 background_run（用法见该工具说明）。\n\
+         **顺手给 description**：一句话说明这条命令在做什么（15~40 字），它会成为命令卡折叠态的标题，用户回看时不用读完整条命令。只在命令较长或意图不明显时写；`ls` 这种一目了然的可省略。\n\
+         {syntax}"
+    );
     vec![
         tool(
             "run_command",
-            "在工作目录中同步执行一条命令。\n\
-             返回字段：ok 反映整条 shell 命令（pwsh 进程）的最终退出码——命令链（分号分隔）取最后一条语句的退出码，\
-             需要任一子命令失败即报错时请在命令内使用 $ErrorActionPreference='Stop' 或在末尾显式 exit $LASTEXITCODE。\n\
-             exit_code 直接给出退出码（整数；命令超时/被终止时无该字段）；output 恒携带完整输出\
-             （stdout 与 stderr 分段，--- stdout --- / --- stderr --- 标记来源；非零退出码额外附 Exit code 行）；\
-             duration_ms 为执行耗时（毫秒）。\n\
-             执行特性只有这三条，**没有别的守护**——不要假设命令会被拦下来：\n\
-             • 看门狗超时：默认 60s，最大 300s，超时自动终止整个进程树（超时前已产生的输出会保留）\n\
-             • 输出截断：超过 2000 行时保留头尾各 1000 行；再超 50KB 时**只保留尾部**（报错与最终结论在最后一行，砍头不砍尾）。提示含总行数/字节数、保留行数与触发阈值，\n\
-               全量输出落盘并在结果的 stored 字段给出路径，按路径用 read_file + start_line/end_line 分段读\n\
-             • ANSI 颜色转义会被剥掉，命令带的控制序列不进入结果\n\
-             stdin 支持：命令需要输入时用 input 参数，如 {\"command\":\"grep ERROR\",\"input\":\"a\\nERROR b\\nc\"}\n\
-             需要反复试错、多步编排或超过一行的命令：先用 write_file 落一个临时脚本（路径要确定性给出），再在同一轮调用本工具执行——写脚本与跑脚本必须放在同一轮发出，不得拆成两轮往返。\n\
-             **本工具是同步前台命令：会一直阻塞到进程退出或看门狗超时**。常驻、不会自己退出的进程（dev server / watch / serve / 任何服务）必须改用 background_run——用本工具跑它只会白等超时再被杀掉整棵进程树。\n\
-             预计超过 5 分钟的长任务也改用 background_run（用法见该工具说明）。\n\
-             **顺手给 description**：一句话说明这条命令在做什么（15~40 字），它会成为命令卡折叠态的标题，             用户回看时不用读完整条命令。只在命令较长或意图不明显时写；`ls` 这种一目了然的可省略。
-             PowerShell 语法：命令由 pwsh -Command 直接执行（argv 直传，无中间 shell），禁止嵌套 powershell/pwsh -NoProfile -Command \\\"...\\\" 包装——外层会把双引号内的 $ 变量先插值成空；含 $ 的字符串用单引号（如 '$f'、'$env:VAR'），字符串内需引号时用反引号转义（`\\\"），不要用反斜杠。",
+            &run_command_desc,
             serde_json::json!({
                 "type": "object",
                 "properties": {

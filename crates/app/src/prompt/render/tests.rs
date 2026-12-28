@@ -1,5 +1,14 @@
 use super::*;
 
+/// 测试 fixture：默认按 PowerShell 7（pwsh）形态构造实测 shell 事实。
+fn pwsh_shell() -> ShellFacts {
+    ShellFacts {
+        key: "pwsh",
+        flag: "-Command",
+        is_powershell: true,
+    }
+}
+
 fn vars_with_base<'a>(
     base: &'a str,
     role: &'a str,
@@ -245,6 +254,7 @@ fn 环境段写明模型身份与图片能力() {
     let env = env_text(
         "D:/w",
         Some(&id("DeepSeek V4.1 Flash", "deepseek-v4.1-flash", true)),
+        &pwsh_shell(),
     );
     assert!(
         env.contains("- 模型：DeepSeek V4.1 Flash（上游模型 ID：deepseek-v4.1-flash；"),
@@ -256,19 +266,31 @@ fn 环境段写明模型身份与图片能力() {
         "两态不得同时出现: {env}"
     );
 
-    let env = env_text("D:/w", Some(&id("纯文本模型", "text-only", false)));
+    let env = env_text(
+        "D:/w",
+        Some(&id("纯文本模型", "text-only", false)),
+        &pwsh_shell(),
+    );
     assert!(env.contains(IMAGE_UNSUPPORTED_LINE), "{env}");
     assert!(env.contains("read_file"), "{env}");
 
     // 配置名与上游 id 相同（或 id 为空）→ 不写括号（否则两个名字重复一遍）
-    let same = env_text("D:/w", Some(&id("glm-5.3", "glm-5.3", false)));
+    let same = env_text(
+        "D:/w",
+        Some(&id("glm-5.3", "glm-5.3", false)),
+        &pwsh_shell(),
+    );
     assert!(same.contains("- 模型：glm-5.3 —— "), "{same}");
     assert!(!same.contains("上游模型 ID"), "{same}");
-    let no_upstream = env_text("D:/w", Some(&id("glm-5.3", "   ", false)));
+    let no_upstream = env_text("D:/w", Some(&id("glm-5.3", "   ", false)), &pwsh_shell());
     assert!(!no_upstream.contains("上游模型 ID"), "{no_upstream}");
 
     // 名字里带换行 / 多余空白 → 仍是一行（不得撑破列表格式）
-    let multiline = env_text("D:/w", Some(&id("name\n\nwith   spaces", "id", false)));
+    let multiline = env_text(
+        "D:/w",
+        Some(&id("name\n\nwith   spaces", "id", false)),
+        &pwsh_shell(),
+    );
     let model_line = multiline
         .lines()
         .find(|l| l.starts_with("- 模型："))
@@ -278,14 +300,15 @@ fn 环境段写明模型身份与图片能力() {
         "- 模型：name with spaces（上游模型 ID：id；被问到「你是什么模型」时以此为准）"
     );
 
+    let facts = env_facts("D:/w", None, &pwsh_shell());
     assert_eq!(
-        env_text("D:/w", None),
+        env_text("D:/w", None, &pwsh_shell()),
         format!(
             "- 工作目录：D:/w\n- 操作系统：{} ({})\n{}\n{}",
             std::env::consts::OS,
             std::env::consts::ARCH,
-            SHELL_LINE,
-            SHELL_ENCODING_LINE
+            facts.shell_line,
+            facts.encoding_line
         )
     );
 }
@@ -298,8 +321,8 @@ fn 环境文本无反斜杠无时间词() {
         vision: true,
     };
     for env in [
-        env_text("D:\\MyFiles\\proj", None),
-        env_text("D:\\MyFiles\\proj", Some(&with_model)),
+        env_text("D:\\MyFiles\\proj", None, &pwsh_shell()),
+        env_text("D:\\MyFiles\\proj", Some(&with_model), &pwsh_shell()),
     ] {
         assert!(env.contains("D:/MyFiles/proj"));
         assert!(!env.contains('\\'));
@@ -309,36 +332,103 @@ fn 环境文本无反斜杠无时间词() {
     }
 }
 
-/// 命令执行口径：属性与正文必须指向同一个壳，且带 `$` 的引法。
+/// 命令执行口径：属性与正文必须指向同一个实测壳，四种壳的口径互不混写。
 ///
-/// 反向对照：把 `env_text` 里的 `SHELL_LINE` 删掉，或把模板里的 `shell="{{ shell }}"`
-/// 去掉，对应的断言即红——这正是「属性说 A、正文说 B」那道失效。
+/// 守的失败模式：环境段把 shell 写死成 pwsh 7；本机实际是 powershell / bash / cmd 时，
+/// 模型照提示词写错命令，而编译与其它用例全绿。
+///
+/// 反向对照：把 `env_facts` 的 `shell` 或 `shell_command_line` 写回字面量 `"pwsh"` →
+/// `facts.shell == sh.key` / `{key} {flag}` 或 pwsh 与 bash 不等的断言即红。
 #[test]
 fn 环境段写命令执行口径并与属性同源() {
-    let facts = env_facts("D:/w", None);
-    let env = env_text("D:/w", None);
-    assert!(env.contains(SHELL_LINE), "缺 shell 行: {env}");
-    assert!(env.contains(SHELL_ENCODING_LINE), "缺编码行: {env}");
-    // 属性值必须就是 [`EnvFacts::SHELL`]，且正文里提到它。
-    assert_eq!(facts.shell, EnvFacts::SHELL);
-    assert!(
-        SHELL_LINE.contains(facts.shell.as_str()),
-        "正文与属性不同壳: {SHELL_LINE}"
-    );
-    // 两行必须是单行（带列表前缀），不得被折行语法拆成多段。
-    for line in [SHELL_LINE, SHELL_ENCODING_LINE] {
-        assert!(line.starts_with("- "), "须是列表行: {line:?}");
-        assert!(!line.contains('\n'), "须是单行: {line:?}");
+    let cases = [
+        ShellFacts {
+            key: "pwsh",
+            flag: "-Command",
+            is_powershell: true,
+        },
+        ShellFacts {
+            key: "powershell",
+            flag: "-Command",
+            is_powershell: true,
+        },
+        ShellFacts {
+            key: "bash",
+            flag: "-c",
+            is_powershell: false,
+        },
+        ShellFacts {
+            key: "cmd",
+            flag: "/C",
+            is_powershell: false,
+        },
+    ];
+    let mut texts = Vec::new();
+    for sh in cases {
+        let facts = env_facts("D:/w", None, &sh);
+        let env = env_text("D:/w", None, &sh);
+        assert_eq!(facts.shell, sh.key, "属性 shell 必须等于实测 key: {sh:?}");
+        assert!(
+            env.contains(&format!("{} {}", sh.key, sh.flag)),
+            "shell 行必须含实测 key 与 flag（{} {}）: {env}",
+            sh.key,
+            sh.flag
+        );
+        assert!(
+            env.contains(&facts.shell_line) && env.contains(&facts.encoding_line),
+            "环境文本必须由当期 EnvFacts 的两行拼出: {env}"
+        );
+        if sh.is_powershell {
+            assert!(
+                facts.encoding_line.contains("已强制"),
+                "PowerShell 的编码行须写明已强制 UTF-8: {}",
+                facts.encoding_line
+            );
+            assert!(
+                !facts.encoding_line.contains("GBK"),
+                "PowerShell 的编码行不得再写 GBK: {}",
+                facts.encoding_line
+            );
+        } else {
+            assert!(
+                facts.encoding_line.contains("GBK"),
+                "非 PowerShell 的编码行须保留 GBK 回退: {}",
+                facts.encoding_line
+            );
+            assert!(
+                !facts.encoding_line.contains("已强制"),
+                "非 PowerShell 的编码行不得写已强制: {}",
+                facts.encoding_line
+            );
+        }
+        // 两行必须是单行（带列表前缀），不得被折行语法拆成多段。
+        for line in [&facts.shell_line, &facts.encoding_line] {
+            assert!(line.starts_with("- "), "须是列表行: {line:?}");
+            assert!(!line.contains('\n'), "须是单行: {line:?}");
+        }
+        // env_segment 与当期 facts 的正文、属性同源。
+        let seg = env_segment("D:/w", "", None, &sh);
+        assert!(
+            seg.contains(&format!("shell=\"{}\"", sh.key)),
+            "<env> 的 shell 属性必须是实测 key（{}）: {seg}",
+            sh.key
+        );
+        assert!(
+            seg.contains(&env),
+            "env 段正文必须等于当期 facts 的 env_text: {seg}"
+        );
+        texts.push(env);
     }
-
-    // 模板真把属性渲染出来了（不是只存在变量里）。
-    let out = render(
-        crate::prompt::builtin::SYSTEM_TEMPLATE,
-        &vars("角色X", "规则Y", "记忆Z", &env),
-    );
-    assert!(
-        out.contains(&format!("shell=\"{}\"", EnvFacts::SHELL)),
-        "<env> 缺 shell 属性:\n{out}"
+    // 实测不同壳的正文不得相同（写死一套会全相等）。
+    assert_ne!(texts[0], texts[2], "pwsh 与 bash 的环境文本必须不同");
+    assert_ne!(texts[2], texts[3], "bash 与 cmd 的环境文本必须不同");
+    // 同为 PowerShell 系的 pwsh / powershell 只在 key 上不同，编码行相同。
+    let a = env_facts("D:/w", None, &cases[0]);
+    let b = env_facts("D:/w", None, &cases[1]);
+    assert_eq!(a.encoding_line, b.encoding_line);
+    assert_ne!(
+        a.shell_line, b.shell_line,
+        "pwsh 与 powershell 的命令行须带各自的 key"
     );
 }
 
@@ -366,8 +456,8 @@ fn 环境段在整份system里可整段定位() {
         vision: true,
     };
     let tokens = "- 凭据：`github-pat-abc`";
-    let facts = env_facts("D:/w", Some(&id));
-    let env = env_text("D:/w", Some(&id));
+    let facts = env_facts("D:/w", Some(&id), &pwsh_shell());
+    let env = env_text("D:/w", Some(&id), &pwsh_shell());
     let mut v = SystemVars::with_builtins("角色X", "规则Y", "记忆Z", &env);
     v.tokens = tokens;
     v.cwd = &facts.cwd;
@@ -377,7 +467,7 @@ fn 环境段在整份system里可整段定位() {
     v.model_name = &facts.model_name;
     v.vision = facts.vision_attr();
     let (system, _) = render_with_sections(&v);
-    let seg = env_segment("D:/w", tokens, Some(&id));
+    let seg = env_segment("D:/w", tokens, Some(&id), &pwsh_shell());
     assert!(!seg.is_empty(), "env 段渲染失败（模板里找不到 env 片段？）");
     assert!(
         system.contains(&seg),
@@ -407,8 +497,8 @@ fn 模型热切换时环境段属性与正文一起换() {
         vision: true,
     };
     let tokens = "- 凭据：`github-pat-abc`";
-    let facts = env_facts("D:/w", Some(&old));
-    let env = env_text("D:/w", Some(&old));
+    let facts = env_facts("D:/w", Some(&old), &pwsh_shell());
+    let env = env_text("D:/w", Some(&old), &pwsh_shell());
     let mut v = SystemVars::with_builtins("角色X", "规则Y", "记忆Z", &env);
     v.tokens = tokens;
     v.cwd = &facts.cwd;
@@ -423,7 +513,15 @@ fn 模型热切换时环境段属性与正文一起换() {
         "前提：属性先渲染成旧事实\n{before}"
     );
 
-    let after = refresh_env(&before, "D:/w", tokens, Some(&old), Some(&new)).expect("应当替换");
+    let after = refresh_env(
+        &before,
+        "D:/w",
+        tokens,
+        Some(&old),
+        Some(&new),
+        &pwsh_shell(),
+    )
+    .expect("应当替换");
     assert!(after.contains("新模型"), "{after}");
     assert!(
         !after.contains("旧模型"),
@@ -437,7 +535,15 @@ fn 模型热切换时环境段属性与正文一起换() {
     // token 清单是同一段的一部分：整段替换不得把它弄丢。
     assert!(after.contains(tokens), "替换后丢了凭据清单: {after}");
     assert!(
-        refresh_env(&after, "D:/w", tokens, Some(&old), Some(&new)).is_none(),
+        refresh_env(
+            &after,
+            "D:/w",
+            tokens,
+            Some(&old),
+            Some(&new),
+            &pwsh_shell()
+        )
+        .is_none(),
         "已替换过再调一次不该再换"
     );
 }

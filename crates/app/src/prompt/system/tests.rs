@@ -21,8 +21,10 @@ fn 技能段含清单与加载指引() {
 /// 超过 `MAX_SKILLS_IN_PROMPT` 时截断，且省略提示必须是**可执行的**。
 ///
 /// 只写「此处仅列前 N 个」对模型没有下一步——它连第 N+1 个的名字都看不到。
+/// 提示还必须说清按什么 name 取（条目 frontmatter 的 `name`，可与目录名不同）与全局层
+/// 目录（默认 `<数据目录>/skills`，可被设置项 `skills_dir` 整目录覆盖）。
 /// 反向对照：把省略提示那行改成只报计数（去掉 `use_skill` 字样），
-/// 「省略提示必须给出取全的办法」断言即红。
+/// 「省略提示必须给出取全的办法」断言即红；把 `skills_dir` 从提示里删掉 → 对应断言红。
 #[test]
 fn 技能段超限截断且省略提示可执行() {
     let many: Vec<(String, String)> = (0..crate::prompt::skills::MAX_SKILLS_IN_PROMPT + 3)
@@ -52,6 +54,18 @@ fn 技能段超限截断且省略提示可执行() {
     assert!(
         tail.contains("use_skill"),
         "省略提示必须给出取全的办法（不是只报一个计数）: {tail}"
+    );
+    assert!(
+        tail.contains("frontmatter"),
+        "省略提示要说明 name 取自条目 frontmatter（可与目录名不同）: {tail}"
+    );
+    assert!(
+        tail.contains("skills_dir"),
+        "省略提示要说明全局层可被设置项 skills_dir 整目录覆盖: {tail}"
+    );
+    assert!(
+        tail.contains("<数据目录>/skills"),
+        "省略提示要说明全局层默认目录: {tail}"
     );
 }
 

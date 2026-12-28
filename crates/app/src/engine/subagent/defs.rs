@@ -10,25 +10,29 @@ use super::*;
 /// 六个队友工具的定义（由 `tools::assembly::append_subagent_defs` 条件性追加）。
 pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
     use crate::tools::schema::{boolean, params_object, string};
-    let max_chars = MAX_TASK_BYTES;
+    let max_task_bytes = MAX_TASK_BYTES;
     vec![
         crate::contracts::ToolDef {
             name: REQUEST_TOOL.into(),
             description: format!(
                 "先写判定再派：调用本工具前，你的本轮可见回复里必须已经写出基础规则的组队判定行\
-                 （`{marker}派 — 角色：一句分工`）；没有判定行就调用等于跳过判定；\
+                 （`{marker}派 — 角色：一句分工` / `{marker}不派 — 类别：一句理由`）；\
+                 没有判定行就调用等于跳过判定；\
                  判定为 `不派` 时不要调用本工具。\
                  申请一个**常驻队友**（一个独立的子会话 + 固定角色），返回自动生成的短名字，\
                  例如 `coder-0001`。申请后可以反复用 assign_task 派活；它跑完不会消失。\
                  可选 `task` 同时派第一件活；省略就只建队友，等 assign_task。\
                  队友看不到本次对话，但能看到**它自己**的历次任务与结论。\
                  每个父会话最多 {MAX_TEAMMATES} 个队友、同时最多 {MAX_ACTIVE_TEAMMATES} 个在跑。\
+                 父会话自身也占一条：同一会话组（父 + 全部队友）同时最多 {GROUP_CAP} 个任务在跑\
+                 （先于上面的队友上限判定）；必要时先 wait_teammate 收掉一个。\
                  回执里的 `teammate.can_spawn` 恒为 false：**这个队友**不能再带队\
                  （队友会话里不提供队友工具，深度上限 1），\
                  要继续拆的活请写进它自己的汇报里交回给你。",
                 marker = crate::prompt::builtin::TEAM_GATE_MARKER,
                 MAX_TEAMMATES = MAX_TEAMMATES,
-                MAX_ACTIVE_TEAMMATES = MAX_ACTIVE_TEAMMATES
+                MAX_ACTIVE_TEAMMATES = MAX_ACTIVE_TEAMMATES,
+                GROUP_CAP = crate::platform::db::Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP
             ),
             parameters: params_object(&[
                 (
@@ -39,7 +43,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 (
                     "task",
                     string().desc(&format!(
-                        "可选。第一件任务正文（≤{max_chars} 字节）：目标、范围、约束、完成判据、\
+                        "可选。第一件任务正文（≤{max_task_bytes} 字节）：目标、范围、约束、完成判据、\
                          要汇报什么。省略则只创建空闲队友。"
                     )),
                     false,
@@ -79,7 +83,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 (
                     "task",
                     string().desc(&format!(
-                        "任务正文（≤{max_chars} 字节）。续接时可以承接该队友上一轮的产物，\
+                        "任务正文（≤{max_task_bytes} 字节）。续接时可以承接该队友上一轮的产物，\
                          但不要假设它看过父会话。`insert=true` 时它是插给当前那一轮的补充信息。"
                     )),
                     true,
@@ -141,7 +145,8 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 "列出本会话申请过的队友：名字、角色、最新状态与 run id，以及并发 / 名册上限。\
                  上下文被压缩或进程重启后用它找回谁是谁。\
                  缺省每条结论摘要只有一行（≤{LIST_SUMMARY_MAX_CHARS} 字符）：名册是**盘点**用的，\
-                 要读全文就再调一次并传 include_summary=true，或者直接等那一轮的结论。"
+                 要读全文就再调一次并传 include_summary=true，或者直接等那一轮的结论。\
+                 申请前先 list_teammates 盘点，避免重复建队。"
             ),
             parameters: params_object(&[(
                 "include_summary",

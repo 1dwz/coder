@@ -20,6 +20,14 @@
   无 `ask_user_question` 角色的兜底、`dismiss_teammate` 描述错字、`base` 的探测命令跨平台化等。
   新增 6 条结构护栏（组队判定记号同源 / 首节位置 / 类别单作者 / 旧逃生口不得回潮 / roles 导语 /
   request_teammate 描述 + wait 描述与等待时长常量），均做过反向对照。
+  ④ 第二轮收敛（同日）：环境段改用**实测 shell**——`<env shell="…">` 属性与「命令」「编码」两行由
+  `tools::shell::ShellInfo` 实测生成（`ShellFacts`；PowerShell 系输出已强制 UTF-8，其它整段按 UTF-8
+  解码、非法回退 GBK），不再写死「默认 pwsh 7」与「控制台默认代码页 GBK」；组队判定 gate 只约束具备
+  `edit` 或 `command` 的会话，只读会话（如 `ask`）豁免、M1 只读上限不适用（只读角色确需派仍先写判定行），
+  判定行模板统一中文；`request_teammate` 描述补「同一会话组（父 + 全部队友）同时最多 9 个任务在跑
+  （先于队友上限判定）」，`list_teammates` 提醒申请前先盘点；技能清单省略提示写清 `name` 取 frontmatter、
+  全局层可被 `skills_dir` 整目录覆盖；内置正文去重与事实订正（反斜杠统一 `/`、机制说明纳入无红线测试）。
+  `run_command` 的工具描述也改按实测 shell 生成（PowerShell 系 / bash / cmd 各自语法与失败即报错写法），不再写死 pwsh。
 
 - **优化：四套新主题重排表面阶梯 + 主题选择器带实时色板预览（2026-12-28）**。
 
