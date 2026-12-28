@@ -17,6 +17,7 @@ import { planFromTool, reportTitle, statusLabel } from './report-plan'
 import { ReportCard } from './ReportCard'
 import { diffOf } from './tool-diff'
 import { parseEnvelope, planTool, searchSummary, type ToolView } from './tool-result'
+import { teamStatusLabel } from './tool-team'
 import { readRange, toolTitle } from './tool-title'
 
 export type ToolData = {
@@ -47,6 +48,12 @@ const META: Record<string, { icon: string; verb: string }> = {
   finish_task: { icon: '★', verb: '交付结果' },
   ask_user_question: { icon: '?', verb: '向你提问' },
   use_skill: { icon: '◇', verb: '加载技能' },
+  request_teammate: { icon: '✚', verb: '申请队友' },
+  assign_task: { icon: '⇢', verb: '给队友派活' },
+  wait_teammate: { icon: '⌛', verb: '等待队友' },
+  get_teammate_transcript: { icon: '☰', verb: '队友过程' },
+  list_teammates: { icon: '≡', verb: '队友名册' },
+  dismiss_teammate: { icon: '✕', verb: '删除队友' },
 }
 
 function metaOf(d: ToolData): { icon: string; verb: string } {
@@ -134,6 +141,8 @@ export function ToolCard({
             {range ? <span className="tool__sub">{range}</span> : null}
             {/* 搜索卡：把关键词 + 命中计数补在折叠行右侧的空白里（不展开也能看见）。 */}
             {plan.kind === 'search' ? <span className="tool__sub">{searchSummary(plan)}</span> : null}
+            {/* 队友卡：把名字 / 角色 / 状态 / 名册计数补在折叠行右侧（不展开也能看见）。 */}
+            {plan.kind === 'team' && plan.headline ? <span className="tool__sub">{plan.headline}</span> : null}
           </span>
         </span>
         <span className="tool__meta">
@@ -211,6 +220,8 @@ function Body({ plan }: { plan: ToolView }) {
       return <AskBody v={plan} />
     case 'skill':
       return <SkillBody v={plan} />
+    case 'team':
+      return <TeamBody v={plan} />
     case 'generic':
       return <GenericBody v={plan} />
   }
@@ -333,18 +344,23 @@ function TodoBody({ v }: { v: Extract<ToolView, { kind: 'todo' }> }) {
   if (v.items.length === 0) {
     return <p className="tool__note">{v.running ? '更新中…' : '（待办清单为空）'}</p>
   }
+  // 类名用 `.todo-list*` 而**不是** `.todo*`：右栏待办行也叫 `.todo`（panels.css 的
+  // `display:flex`），且 panels.css 在 tools.css 之后加载 → 同名容器被覆盖成横向 flex 行，
+  // 每条待办挤成一条竖排细列（2026-12 操作者截图）。专属类名 + 每行「状态列 + 正文」两列。
   return (
-    <div className="todo">
+    <div className="todo-list">
       {v.items.map((t, i) => {
         const known = t.status === 'completed' || t.status === 'in_progress' || t.status === 'cancelled'
         const cls = known ? t.status : 'pending'
         return (
-          <div className={`todo__item todo__item--${cls}`} key={`${t.id}-${i}`}>
-            <span className="todo__mark" aria-hidden="true">
-              {TODO_MARK[t.status] ?? '·'}
+          <div className={`todo-list__item todo-list__item--${cls}`} key={`${t.id}-${i}`}>
+            <span className="todo-list__state">
+              <span className="todo-list__mark" aria-hidden="true">
+                {TODO_MARK[t.status] ?? '·'}
+              </span>
+              <span className="todo-list__label">{TODO_LABEL[t.status] ?? t.status}</span>
             </span>
-            <span className="todo__text">{t.content || '（空）'}</span>
-            <span className="todo__status">{TODO_LABEL[t.status] ?? t.status}</span>
+            <span className="todo-list__text">{t.content || '（空）'}</span>
           </div>
         )
       })}
@@ -406,6 +422,60 @@ function GenericBody({ v }: { v: Extract<ToolView, { kind: 'generic' }> }) {
     )
   }
   return <p className="tool__note">{v.running ? '进行中…' : '（无输出）'}</p>
+}
+
+/** 队友运行状态 → 颜色档（未知状态用中性色，不抛错）。 */
+const TEAM_STATE_TONE: Record<string, string> = {
+  pending: 'run',
+  running: 'run',
+  done: 'ok',
+  error: 'err',
+  interrupted: 'err',
+  cancelled: 'warn',
+}
+
+function TeamBody({ v }: { v: Extract<ToolView, { kind: 'team' }> }) {
+  const empty = v.members.length === 0 && v.fields.length === 0 && v.notes.length === 0 && !v.output
+  if (empty) return <p className="tool__note">{v.running ? '进行中…' : '（无输出）'}</p>
+  return (
+    <div className="team">
+      {v.members.length > 0 ? (
+        <div className="team__members">
+          {v.members.map((m, i) => (
+            <div className="team__member" key={`${m.sessionId || m.name}-${i}`}>
+              <span className="team__name">{m.name || m.sessionId || '（未命名队友）'}</span>
+              {m.role ? <span className="team__role">{m.role}</span> : null}
+              {m.status ? (
+                <span className={`team__state team__state--${TEAM_STATE_TONE[m.status] ?? 'plain'}`}>
+                  {teamStatusLabel(m.status)}
+                </span>
+              ) : null}
+              {m.summary ? <span className="team__summary">{m.summary}</span> : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {v.fields.length > 0 ? (
+        <div className="team__fields">
+          {v.fields.map((f, i) => (
+            <div className="team__field" key={`${f.label}-${i}`}>
+              <span className="team__label">{f.label}</span>
+              <span className="team__value">{f.value}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {v.notes.length > 0 ? (
+        <div className="team__notes">
+          {v.notes.map((n, i) => (
+            <p key={i}>{n}</p>
+          ))}
+        </div>
+      ) : null}
+      {v.output ? <pre className="pre">{clampText(v.output)}</pre> : null}
+      {v.running && !v.output ? <p className="tool__note">进行中…</p> : null}
+    </div>
+  )
 }
 
 function Diff({ rows }: { rows: DiffRow[] }) {

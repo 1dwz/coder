@@ -7,6 +7,7 @@
  * 而是先在这里拆成各工具可读的结构化视图，再由 ToolCard 渲染。
  */
 import { asRecord, asString, fmtBytes } from '../../text/fmt'
+import { teamPlan, type TeamView } from './tool-team'
 
 export type ToolResultInput = {
   tool: string
@@ -33,7 +34,7 @@ export type ToolEnvelope = {
   record?: Record<string, unknown>
 }
 
-type ViewBase = {
+export type ViewBase = {
   running: boolean
   ok?: boolean
   durationMs?: number
@@ -131,6 +132,7 @@ export type ToolView =
   | TodoView
   | AskView
   | SkillView
+  | TeamView
   | GenericView
 
 const ENVELOPE_KEYS = ['ok', 'output', 'error', 'duration_ms', 'exit_code', 'stored', 'encoding', 'bom', 'images']
@@ -540,6 +542,14 @@ export function planTool(input: ToolResultInput, precomputed?: ToolEnvelope): To
       return askPlan(input, env) ?? genericPlan(input, env)
     case 'use_skill':
       return skillPlan(input, env)
+    // 队友六件套：回执形状见 `tool-team.ts` 的模块文档（后端 `engine/subagent/`）。
+    case 'request_teammate':
+    case 'assign_task':
+    case 'wait_teammate':
+    case 'get_teammate_transcript':
+    case 'list_teammates':
+    case 'dismiss_teammate':
+      return teamPlan(input, env)
     default:
       return genericPlan(input, env)
   }

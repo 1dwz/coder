@@ -443,3 +443,199 @@
 .hl-op {
   color: var(--syn-op);
 }
+
+/* ---- 工具卡待办（`todo_write`） ----
+ * 不复用 `.todo`：右栏待办行（panels.css 的 `.todo`，display:flex）与工具卡待办容器重名，
+ * 且 panels.css 在 tools.css 之后加载 → 工具卡容器被覆盖成横向 flex 行，每条待办被压成
+ * 一条竖排细列、正文一字一行（2026-12 操作者截图）。这里用专属类名：
+ * 每行「状态列（定宽）+ 正文（占剩余宽度）」两列，窄宽度下正文正常折行。 */
+.todo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+
+.todo-list__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+
+.todo-list__state {
+  flex: 0 0 64px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.todo-list__mark {
+  flex: none;
+  width: 1em;
+  text-align: center;
+  font-family: var(--font-mono);
+}
+
+.todo-list__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.todo-list__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-dim);
+}
+
+.todo-list__item--completed .todo-list__mark,
+.todo-list__item--completed .todo-list__label {
+  color: var(--ok);
+}
+.todo-list__item--completed .todo-list__text {
+  color: var(--text);
+}
+.todo-list__item--in_progress .todo-list__mark,
+.todo-list__item--in_progress .todo-list__label {
+  color: var(--accent);
+}
+.todo-list__item--in_progress .todo-list__text {
+  color: var(--text);
+}
+.todo-list__item--cancelled .todo-list__mark,
+.todo-list__item--cancelled .todo-list__label {
+  color: var(--warn);
+}
+.todo-list__item--cancelled .todo-list__text {
+  color: var(--text-faint);
+  text-decoration: line-through;
+}
+
+/* ---- 队友工具卡（request_teammate / assign_task / wait_teammate / …） ---- */
+.team {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.team__members {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.team__member {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  font-size: var(--fs-sm);
+}
+
+.team__name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.team__role {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+}
+
+.team__state {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.team__state--run {
+  color: var(--accent);
+}
+.team__state--ok {
+  color: var(--ok);
+}
+.team__state--err {
+  color: var(--err);
+}
+.team__state--warn {
+  color: var(--warn);
+}
+
+.team__summary {
+  flex: 1 0 100%;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+}
+
+.team__fields {
+  display: grid;
+  gap: 4px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+
+.team__field {
+  display: grid;
+  grid-template-columns: minmax(56px, 96px) minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+  font-size: var(--fs-sm);
+}
+
+.team__label {
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.team__value {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.team__notes {
+  display: grid;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.team__notes p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

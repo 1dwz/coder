@@ -12,8 +12,14 @@
 /** 简介优先的视图（命令类）。其余工具仍按 `TITLE_KEYS` 取目标。 */
 const DESCRIPTION_FIRST = ['run_command', 'background_run']
 
-/** 其余工具的目标字段，按优先级取第一个非空字符串。 */
-const TITLE_KEYS = ['path', 'file_path', 'command', 'pattern', 'query', 'objective', 'name', 'url']
+/**
+ * 其余工具的目标字段，按优先级取第一个非空字符串。
+ *
+ * `teammate` / `name` / `role` 是队友六件套（`assign_task` / `wait_teammate` /
+ * `get_teammate_transcript` / `dismiss_teammate` / `request_teammate`）的目标：
+ * 折叠行要能直接读出「在等谁 / 派给谁」。先名字（`teammate` / `name`）后角色（`role`）。
+ */
+const TITLE_KEYS = ['path', 'file_path', 'command', 'pattern', 'query', 'objective', 'teammate', 'name', 'role', 'url']
 
 /** 读一个字符串字段并去空白。`args` 可能是对象，也可能是模型给的 JSON 字符串。 */
 function field(args: unknown, key: string): string {
