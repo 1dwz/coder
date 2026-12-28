@@ -121,12 +121,23 @@ fn augment(scope: &crate::prompt::skills::Scope, cwd: &str, content: &str) -> St
         ));
     }
 
-    let mut out = rest.trim().to_string();
-    out.push_str(&extra);
-    if out.is_empty() {
-        out = content.to_string();
+    // **注入段在前、用户正文殿后**（qwen `movePromptContextAheadOfUserText` 同口径）：
+    // 指令要在模型读到的**最后**位置——大段 @文件 / 技能正文在前，不会把用户那句「做什么」淹掉。
+    // 只改发往模型的这一份（DB 里仍是用户原文，见 `run_loop` 的 augment 调用点）。
+    let rest = rest.trim();
+    if extra.is_empty() {
+        return if rest.is_empty() {
+            content.to_string()
+        } else {
+            rest.to_string()
+        };
     }
-    out
+    let extra = extra.trim_start_matches('\n');
+    if rest.is_empty() {
+        extra.to_string()
+    } else {
+        format!("{extra}\n\n{rest}")
+    }
 }
 
 /// 读取被引用文件内容（截断至 100KB；二进制/目录/缺失给出说明而非内容）。
@@ -158,5 +169,53 @@ fn read_file_ref(cwd: &str, rel: &str) -> String {
             }
         }
         Err(e) => format!("（读取失败: {e}）"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 空技能作用域（本模块只关心 @文件 与顺序）。
+    fn empty_scope() -> crate::prompt::skills::Scope {
+        crate::prompt::skills::Scope {
+            dirs: Vec::new(),
+            only: None,
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("coder-augment-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 判据：`@文件` 注入段在**前**、用户正文殿后（指令在模型最后读到的位置）。
+    /// 改坏哪一处会红：把顺序换回 `rest + extra` → 「必须以用户原文结尾」断言红。
+    #[test]
+    fn 注入段在前_用户正文殿后() {
+        let dir = temp_dir("order");
+        std::fs::write(dir.join("a.txt"), "文件内容").unwrap();
+        let out = augment_user_content(&empty_scope(), &dir.to_string_lossy(), "请读 @a.txt");
+        let pos_ref = out.find("[引用文件 a.txt]").expect("必须注入引用段");
+        let pos_user = out.rfind("请读 @a.txt").expect("必须保留用户原文");
+        assert!(out.contains("文件内容"));
+        assert!(pos_ref < pos_user, "引用段要在用户正文之前: {out}");
+        assert!(out.ends_with("请读 @a.txt"), "用户原文必须在最后: {out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 判据：没有任何注入（无 @文件 / 无技能 / 无命令）时输出与旧行为一致（trim 后的原文）。
+    /// 改坏哪一处会红：无注入分支拼出多余空行 → 相等断言红。
+    #[test]
+    fn 无注入时原样返回() {
+        let dir = temp_dir("plain");
+        let out = augment_user_content(&empty_scope(), &dir.to_string_lossy(), "  你好  ");
+        assert_eq!(out, "你好");
+        // 纯空白输入保持原文（历史行为）
+        let blank = augment_user_content(&empty_scope(), &dir.to_string_lossy(), "   ");
+        assert_eq!(blank, "   ");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

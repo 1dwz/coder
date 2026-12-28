@@ -1,5 +1,13 @@
 # 变更记录
 
+- **优化：`@文件` / `/技能` 注入段移到用户正文之前（指令殿后）（2026-12-28）**。
+
+  借鉴 QwenLM/qwen-code 的 `movePromptContextAheadOfUserText`（`docs/research/qwen-code.md` §4 ⑨）：
+  `engine/agent/augment.rs` 组装发给模型的用户消息时，把 `[引用文件 …]` / `[知识库条目调用 …]` /
+  `[命令调用 …]` 等注入段放在**前**、用户原文放在**最后**——大段文件内容不会把「要做什么」淹在
+  中间（只改发往模型的 wire 副本，DB 里仍是用户原文）。无注入时输出与旧行为逐字节一致（trim）。
+  新增 2 条用例（顺序 / 无注入原样），反向对照：换回旧顺序 → `注入段在前_用户正文殿后` 变红。
+
 - **新增：`todo_write` 支持 `blockedBy` 依赖关系（2026-12-28）**。
 
   借鉴 QwenLM/qwen-code 的 todo 依赖（`docs/research/qwen-code.md` §4 ⑩）：`todos[]` 每项可带可选
