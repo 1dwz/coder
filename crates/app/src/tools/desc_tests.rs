@@ -477,6 +477,20 @@ fn 模型可见文字不得提到本机不存在的工具与能力() {
                 crate::tools::mcp_reconnect::mcp_reconnect_tool_def()
             ),
         ),
+        // 以下三份的文案是私有的 / 由输入拼出的，读源码扫（与 `hint_const` 同一手法）：
+        // 提醒与工具回执文案同样原样发给模型。
+        (
+            "agent/stall_guard.rs".into(),
+            include_str!("../engine/agent/stall_guard.rs").to_string(),
+        ),
+        (
+            "engine/todo.rs".into(),
+            include_str!("../engine/todo.rs").to_string(),
+        ),
+        (
+            "goal/tools.rs".into(),
+            include_str!("../engine/goal/tools.rs").to_string(),
+        ),
     ];
     for banned in [
         "advisor",

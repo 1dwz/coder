@@ -104,7 +104,7 @@ where
     }
     let mut lines = vec![
         "当任务命中下列知识库条目的适用场景时，先调用 use_skill(name=条目名) \
-         加载完整内容，再按其流程执行："
+         读取条目内容（超长会截断并附 read_file 提示），再按其流程执行："
             .to_string(),
     ];
     let shown = skills
