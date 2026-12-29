@@ -143,7 +143,22 @@ export function Composer({
         hint: c.description ?? '',
         apply: () => setDraftBoth(`${draft.replace(/\/[^\s/]*$/, `/${c.name} `)}`),
       }))
-    return [...skillItems, ...commandItems].slice(0, 12)
+    // 内置 `/goal` 提示：它是会话级斜杠命令，不在服务端自定义命令清单里——没有候选时用户只能
+    // 靠记住语法。前缀匹配时列出来，选中即插入 `/goal `；输入完整 `goal` 后不再提示（回车仍照旧
+    // 执行 `/goal` 的状态查询）。
+    const q = query.text.toLowerCase()
+    const goalItems: Candidate[] =
+      q !== 'goal' && 'goal'.startsWith(q)
+        ? [
+            {
+              key: 'builtin:goal',
+              title: '/goal',
+              hint: '目标：/goal <目标> · pause · resume · clear',
+              apply: () => setDraftBoth(`${draft.replace(/\/[^\s/]*$/, '/goal ')}`),
+            },
+          ]
+        : []
+    return [...goalItems, ...skillItems, ...commandItems].slice(0, 12)
   }, [query, files, commands, skills, draft])
 
   const detect = (value: string, caret: number) => {

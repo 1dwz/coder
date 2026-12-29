@@ -121,7 +121,12 @@ impl GoalTurnHost for EngineHost {
         }
     }
 
-    /// 抢占：取消该会话当前活跃的 run（走现有协作式取消；run 收尾会按 cancelled 暂停目标）。
+    /// 抢占：只取消**自动续跑轮**（`start_goal_turn` 建出的 run——用户内容就是续跑提示）。
+    ///
+    /// qwen 的 ACP 宿主里 `preemptGoalTurn` 只 abort `goalQueue` 与 `activeGoalTurn`（运行时自己
+    /// 开的目标轮），**不打断用户正在跑的普通回合**。早先这里不看种类地取消「该会话活跃 run」：
+    /// 用户正在干活时 `/goal set` 会把那一轮直接掐掉（日志 `取消活跃 run … Goal create`），
+    /// 既不是上游语义，也让「设个目标」看起来像把当前任务弄没了。
     fn preempt_goal_turn(&self, reason: &str) {
         let Some(state) = self.state.upgrade() else {
             return;
@@ -129,11 +134,28 @@ impl GoalTurnHost for EngineHost {
         let Some(run_id) = state.runs.active_run_for_session(&self.session_id) else {
             return;
         };
+        // 用户回合（含排队后被 promote 的 run）不是 activeGoalTurn：不取消，等它自然收尾后
+        // `resume_after_run` 再把续跑排上。
+        let is_goal_turn = state
+            .db
+            .get_run(&run_id)
+            .ok()
+            .flatten()
+            .is_some_and(|run| crate::engine::goal::is_continuation_prompt(&run.user_content));
+        if !is_goal_turn {
+            tracing::info!(
+                session = %self.session_id,
+                run = %run_id,
+                reason,
+                "目标状态迁移要求抢占：活跃 run 不是自动续跑轮（用户回合），不取消"
+            );
+            return;
+        }
         tracing::info!(
             session = %self.session_id,
             run = %run_id,
             reason,
-            "目标状态迁移要求抢占：取消活跃 run"
+            "目标状态迁移要求抢占：取消活跃的自动续跑轮"
         );
         state.runs.request_cancel(&run_id);
     }
