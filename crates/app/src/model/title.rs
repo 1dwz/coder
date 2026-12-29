@@ -20,12 +20,11 @@ use crate::api::respond::ServerFault;
 use crate::model::llm::ChatMessage;
 use crate::platform::state::SharedState;
 
-/// 标题的**字符**上限（生成的标题与手改的权威模式一致）。
+/// 标题的**字符**上限（自动生成用）。手改的上限是 `MANUAL_TITLE_MAX_CHARS`（更宽）——
+/// 手填给用户更多表达空间，自动生成的标题短一些更适合侧栏一行显示。
 ///
 /// 标题调用的输出**不设 token 上限**（见 `generate_and_write` 的注释），真正的长度上限
 /// 在这里：超过它就在写入前截断。
-/// 与 `MANUAL_TITLE_MAX_CHARS` 是同一个值是有意的：自动生成的标题会被用户接着手改，
-/// 「生成完比手改的还长」本身就会让人以为手改被截断了。
 const TITLE_MAX_CHARS: usize = 24;
 /// 送入标题模型的用户消息预览上限（字符数），防止超长输入浪费 token。
 const INPUT_PREVIEW_CHARS: usize = 2000;
@@ -41,7 +40,7 @@ const TITLE_MAX_RETRIES: u32 = 2;
 const TITLE_DEADLINE_SECS: u64 = 120;
 
 /// system 提示词：固定不变（无时间戳），要求只输出标题本身。
-const TITLE_SYSTEM: &str = "你是一个会话标题生成器。请阅读用户的第一条任务描述，用不超过 20 个字概括它的主题，作为会话标题。\n要求：\n- 只输出标题本身，不要引号、不要句号、不要 Markdown、不要任何解释或前缀。\n- 使用与用户消息一致的语言（用户用中文就用中文）。\n- 抓住核心意图（做什么、对什么对象），而不是复述整句话。";
+const TITLE_SYSTEM: &str = "你是一个会话标题生成器。请阅读用户的第一条任务描述，用不超过 24 个字概括它的主题，作为会话标题。\n要求：\n- 只输出标题本身，不要引号、不要句号、不要 Markdown、不要任何解释或前缀。\n- 使用与用户消息一致的语言（用户用中文就用中文）。\n- 抓住核心意图（做什么、对什么对象），而不是复述整句话。";
 
 /// 判断某个标题是否等于工作目录 basename（即建会话时的默认标题）。
 /// 用于「只在未被改动时生成标题」的判据。

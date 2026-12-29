@@ -88,8 +88,8 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
         description: "按描述、符号名或文件名找代码：一次调用返回最可能的「文件 + 行号范围」+ 一句理由与一行原文锚点。\n\
                       **要定位代码位置时优先用它**：一次调用（一次就给出坐标）比多轮 search_code + read_file 少走几轮；\n\
                       拿到 hits 后按 path + start/end 用 read_file 精确读。\n\
-                      支持自然语言描述与精确标识符；可能有延迟（数秒）。\n\
-                      结果可能是 not_found（没找到）/ cut（超时或被截断），按 next 再查一次。"
+                      支持自然语言描述与精确标识符；可能需要数十秒（上限约 60 秒，超时返回 cut）。\n\
+                      status：found（有 hits）/ not_found（没找到）/ cut（超时或子任务被截断）/ error（ok=false：未配置模型或参数非法）；有 next 时按它再查一次。"
             .into(),
         parameters: json!({
             "type": "object",

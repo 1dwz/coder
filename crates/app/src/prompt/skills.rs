@@ -334,7 +334,7 @@ pub fn tool_def_def() -> crate::contracts::ToolDef {
 pub fn tool_def() -> serde_json::Value {
     serde_json::json!({
         "name": "use_skill",
-        "description": "加载指定知识库条目的完整说明文档。知识库清单见系统提示；当任务命中某条目的适用场景时，先调用本工具获取详细流程再执行。",
+        "description": "加载指定知识库条目的说明文档。知识库清单见系统提示的 `<capabilities>` 段「可用知识库」；当任务命中某条目的适用场景时，先调用本工具获取详细流程再执行（超长条目会截断并提示用 read_file 读全文）。",
         "parameters": {
             "type": "object",
             "properties": {

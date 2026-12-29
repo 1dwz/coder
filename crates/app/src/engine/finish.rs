@@ -144,7 +144,7 @@ pub fn blocks_schema() -> crate::tools::schema::Schema {
 
 /// Why and when to call this tool. One paragraph, no format details.
 const PURPOSE: &str = "结束当前任务，并交付一份结构化结论。\n\
-     调用它，本轮才正常收尾；只输出正文、不调用它，任务会继续。\n\
+     调用它，本轮才正常收尾；只输出正文、不调用它，会先被追问一次，第二次仍只输出正文则以那段正文作为最终结果收尾。\n\
      已交付完整结果、简单问答、或确实无法继续时才调用；还有未完成的查证 / 编码 / 测试 / 关联改动时不要调用。";
 
 /// Example 0 — the natural-language fallback. Smallest possible call.

@@ -7,8 +7,8 @@
 //! 属于工具层，执行器只负责分发，不负责声明。
 //!
 //! **两种用途，同一实现**：
-//! 1. **按需加载**（`lazy` server 的主路径）：`lazy` server 的工具不预先下发，首轮
-//!    上下文会列出清单；模型据此主动连接，其工具从**下一轮**起进入可用工具列表。
+//! 1. **按需加载**（`lazy` server 的主路径）：`lazy` server 的工具不预先下发，系统提示
+//!    的 `<capabilities>` 段会列出清单；模型据此主动连接，其工具从**下一轮**起进入可用工具列表。
 //! 2. **重连自救**：会话中途某 server 掉线，或改完 server 代码后要重载工具。
 
 use crate::model::llm::ToolSchema;
@@ -20,7 +20,7 @@ pub fn mcp_reconnect_tool_def() -> ToolSchema {
         function: serde_json::json!({
             "name": "mcp_reconnect",
             "description": "连接指定的外部 MCP server，返回连接结果与它提供的工具清单。\
-                             两种用法：① **加载按需 server**——首轮上下文列出了一些「尚未连接」的 \
+                             两种用法：① **加载按需 server**——系统提示的 `<capabilities>` 段列出了一些「尚未连接」的 \
                              MCP server，它们的工具不在你的工具列表里；需要其中某个时调用本工具连接，\
                              连接成功后它的工具从下一轮起可用（无需重新提问）。\
                              ② **重连**——某 server 调用报错、掉线，或你怀疑它未连接时，重连以恢复。\
@@ -29,7 +29,7 @@ pub fn mcp_reconnect_tool_def() -> ToolSchema {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "server": {"type": "string", "description": "MCP server 名称（首轮上下文的清单里有）；传 \"*\" 重连当前已连接的全部"}
+                    "server": {"type": "string", "description": "MCP server 名称（系统提示的 `<capabilities>` 段清单里有）；传 \"*\" 重连当前已连接的全部"}
                 },
                 "required": ["server"]
             }
