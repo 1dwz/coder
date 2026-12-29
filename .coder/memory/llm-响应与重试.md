@@ -146,9 +146,11 @@ summary: 溢出识别必须排除限流（误判会永久改掉活动上下文�
 手动压缩曾经两层都没上限：前端 `api.compactNow` 不传 `timeoutMs`，后端只靠下层。于是**先到期的
 永远是浏览器**，那次压缩整份作废，5 分钟后自动压缩做了同一件事。
 
-**凡「用户在界面上等着的一次点击」都要两层硬墙**：服务端有总时限（包住整笔含重试）、客户端比它
-更晚到期（留 30s 回程余量），超时映射成 504 而不是 400。参数化版
-`compact_session_within(…, deadline)` 让用例用 300ms 就能验完。
+**凡「用户在界面上等着的一次点击」都要有服务端硬墙**：服务端有总时限（包住整笔含重试）、超时映射成
+504 而不是 400。参数化版 `compact_session_within(…, deadline)` 让用例用 300ms 就能验完。
+**现状（2026-12 前端重写后）**：前端 `api/client.ts` 不设任何客户端超时（polish / compact 都没有
+`AbortController`），两侧契约只剩服务端时限——`POLISH_DEADLINE_SECS` = 280s、手动压缩
+`COMPACT_DEADLINE_SECS` = 120s；原 `polishContract.test.mjs` / `compactContract.test.mjs` 已随旧树删除。
 
 ## 检查点的实际形态
 
@@ -157,10 +159,10 @@ summary: 溢出识别必须排除限流（误判会永久改掉活动上下文�
 
 1. **英文引导语**（`CHECKPOINT_PREAMBLE`）：这是自动生成的检查点、把内容当背景而不是活动指令、
    「只回应此检查点之后的最新 user 消息」。
-2. `<compacted-summary>…</compacted-summary>`：中文摘要正文（六节结构）。
+2. `<compacted-summary>…</compacted-summary>`：摘要正文（**语言跟随被压缩对话**，中文会话得中文；`SUMMARY_PROMPT` 的 8 节结构：Primary Request and Intent / Key Technical Concepts / Files and Code / Errors and Fixes / Pending Jobs / Current Work / Next Step / Critical Context）。
 3. `SUMMARY_END_MARKER`：「respond to the message below, not the checkpoint above」。
 
-英文引导语 + 中文摘要不是语言不一致：引导语是指令，摘要才是内容。
+英文引导语 + 中文摘要不是语言不一致：引导语是指令（恒英文），摘要才是内容。
 **消息顺序**：检查点是**保留序列的第 1 条**，后面紧跟被保留的近期消息——顺序是协议的一部分。
 
 ## 「上下文里的文件」（`touched_paths`）

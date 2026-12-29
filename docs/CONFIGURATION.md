@@ -661,7 +661,7 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 
 1. 首部 system 消息原样保留；
 2. 从尾部按「消息组」回退累积，保留约 `keep_recent_tokens` 的近期完整组——assistant（带 tool_calls）与其后所有 tool 消息视为一组，**绝不在组中间切开**，最近一组无条件保留；
-3. 被裁掉的早期消息序列化为标注文本，交给 LLM 按 `SUMMARY_PROMPT` 的六节结构（原始任务/已完成操作/涉及文件/错误与修复/当前状态/下一步待办）生成结构化摘要；
+3. 被裁掉的早期消息**原样回放**（`SummarizationInput::new`：`[原 system, 被压缩区域消息, 末尾带 SUMMARY_PROMPT 的 user 消息]`——不序列化成标注文本，为的是共享上游前缀缓存），由 LLM 按 `SUMMARY_PROMPT` 的 **8 节**结构（Primary Request and Intent / Key Technical Concepts / Files and Code / Errors and Fixes / Pending Jobs / Current Work / Next Step / Critical Context）生成检查点；
 4. 新消息序列 = `[system, 摘要消息, 保留的近期组]`；
 5. 极端情况兜底：摘要后仍超预算时，执行一次无 LLM 硬裁剪保证确定上界。
 
