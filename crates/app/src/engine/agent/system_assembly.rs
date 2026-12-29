@@ -90,6 +90,9 @@ fn minimal_system(
     let env = crate::prompt::render::env_text(cwd, model_identity, &shell_facts(state));
     let body = crate::engine::locate::MINIMAL_SYSTEM;
     let system = format!("{body}\n\n{env}");
+    // 与 `render_system` 的 append 段同一账法：段间那两个 `\n\n` 也要记进某一段，
+    // 否则「各段之和 = system 字符数」这条等式在定位子会话上静默差 2（`/api/prompt` 的
+    // 体积读数与 `system` 对不上，而读数照样是几个合理的数字）。
     let stats = vec![
         crate::prompt::render::SectionStat {
             name: "role",
@@ -97,7 +100,7 @@ fn minimal_system(
         },
         crate::prompt::render::SectionStat {
             name: "env",
-            chars: env.chars().count(),
+            chars: 2 + env.chars().count(),
         },
     ];
     (system, stats)

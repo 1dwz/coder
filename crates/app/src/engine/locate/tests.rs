@@ -96,6 +96,9 @@ fn 从文本里抠json_容忍围栏与前后噪音() {
 ///
 /// 守的失败模式（v1 实测）：子会话继承了主会话那 ~33 K token 的六段指令系统与整套工具
 /// schema，首轮 input_tokens 33.4 K——「最小 agent」名不副实。
+///
+/// 另守「各段之和 = system 字符数」在最小 system 上同样成立：`minimal_system` 曾只统计
+/// `role` + `env` 两段正文、漏掉中间那两个 `\n`，读数比全文少 2（反向对照已实测红）。
 #[tokio::test]
 async fn 定位子会话_工具集裁为最小集且system不走六段模板() {
     let _pin = crate::test_support::pin_data_dir("locate-min");
@@ -121,12 +124,19 @@ async fn 定位子会话_工具集裁为最小集且system不走六段模板() {
     want.sort_unstable();
     assert_eq!(names, want, "定位子会话只该拿到最小工具集");
 
-    let (sys, ctx, _stats) =
+    let (sys, ctx, stats) =
         crate::engine::agent::build_system_prompt(&cwd, &state, Some(&child.id), None, &[]).await;
     assert!(sys.contains(MINIMAL_SYSTEM), "最小 system 必须在最前");
     assert!(sys.chars().count() < 2000, "应远小于主会话的 ~70K 字符");
     assert!(!sys.contains("<base>"), "不走六段模板");
     assert!(ctx.is_empty());
+    // 体积读数的不变量对定位子会话同样成立：各段之和必须等于 system 的字符数。
+    // 反向对照：把 `minimal_system` 里 env 那两个分隔符字符去掉 → 这里差 2 红。
+    assert_eq!(
+        stats.iter().map(|s| s.chars).sum::<usize>(),
+        sys.chars().count(),
+        "定位子会话的各段之和必须等于 system 字符数（{stats:?}）"
+    );
     // `build_system_text`（轮边界规则变化重渲染 / 模型热切换的整份重渲染兜底）必须同判据，
     // 否则一次 rules_changed 就会把最小 system 换回 70 K 六段模板。
     let text = crate::engine::agent::build_system_text(
