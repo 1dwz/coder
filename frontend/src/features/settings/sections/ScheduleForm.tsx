@@ -234,7 +234,7 @@ export function ScheduleForm({
       {form ? (
         <section className="set__section">
           <h3>{isEdit ? '编辑计划任务' : '新建计划任务'}</h3>
-          <p>标题同时是该任务专属会话的标题；工作目录必须是绝对路径。</p>
+          <p>标题同时用作每次触发新建会话的标题（{'定时 · <标题>'}）；工作目录必须是绝对路径。</p>
           <div className="set__grid">
             <Field label="标题">
               <input type="text" value={form.title} onChange={(e) => set({ title: e.target.value })} />

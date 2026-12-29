@@ -3,7 +3,7 @@
 //! 三条被测判据都是**真实副作用**（库里真的多了一条会话与一轮任务），不靠返回值自证：
 //!
 //! - 「到点必推进排期」→ 连跑两轮，第二轮必须一条都不触发；
-//! - 「不叠加」→ 同一会话已有活跃任务时只推进排期，库里不多出 run；
+//! - 「不叠加」→ 上一次触发的 run 仍是 pending/running 时只推进排期，不建会话、不建 run；
 //! - 「坏排期停用」→ 那一行被写成 `enabled=0` 并留下可读原因（而不是每轮再撞一次）。
 
 use super::*;
@@ -204,7 +204,10 @@ async fn 到点触发_建会话建任务并推进排期() {
         after.next_run_at
     );
     assert_eq!(after.run_count, 1);
-    let session_id = after.session_id.clone().expect("触发后必须绑定会话");
+    let session_id = after
+        .session_id
+        .clone()
+        .expect("触发后必须记下本次新建的会话");
     let run_id = after.last_run_id.clone().expect("触发后必须记下 run");
 
     let session = state
@@ -249,12 +252,12 @@ async fn 到点触发_建会话建任务并推进排期() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 修改工作目录后必须重建专属会话，不得继续在旧目录跑。
+/// 每次触发新建的会话都落在任务**当前**工作目录；旧库留下的 `session_id` 不被复用。
 ///
-/// 反向对照：把 `resolve_session` 的 `s.cwd == task.cwd` 条件删回 `Ok(Some(_))` →
-/// 返回的会话仍指向旧目录、`created` 为 false，本用例红。
+/// 反向对照：把 `trigger` 改回按 `task.session_id` 复用会话（旧 `resolve_session` 的行为）→
+/// 触发返回的会话仍是 `old.id`（旧目录），本用例红。
 #[tokio::test]
-async fn 修改工作目录后不复用旧会话() {
+async fn 触发新建的会话落在任务当前工作目录() {
     let (state, dir) = test_support::state("sched-cwd-change");
     let a = dir.join("a");
     let b = dir.join("b");
@@ -296,35 +299,359 @@ async fn 修改工作目录后不复用旧会话() {
         .expect("更新")
         .expect("行仍在");
 
-    let (sid, run_id) = trigger(&state, &updated).expect("触发");
+    let (sid, run_id) = trigger(&state, &updated, None).expect("触发");
     assert_ne!(
         sid, old.id,
-        "工作目录变了就必须新建会话，不得复用旧目录的会话"
+        "每次触发都要新建会话，不得复用旧会话（哪怕它的 cwd 曾经匹配过）"
     );
     let fresh = state.db.get_session(&sid).unwrap().expect("新会话");
     assert_eq!(fresh.cwd, b.to_string_lossy(), "新会话必须落在新工作目录");
+    assert!(
+        state.db.latest_run(&old.id).expect("查旧会话").is_none(),
+        "旧会话不得被续写"
+    );
     let _ = state.runs.request_cancel(&run_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 上一次还在跑：本次只跳过并留痕，**不**再建一条 run（定时任务不排队、不叠加）。
+/// 每次触发都必须**新建一条会话**：旧会话不再被续写，`session_id` 只指向最近一次触发新建的会话。
+///
+/// 反向对照：把 `trigger` 改回按 `task.session_id` 复用会话（旧 `resolve_session` 的行为）→
+/// 第二次触发返回同一个会话 id、第二个 run 落在旧会话里，本用例红。
 #[tokio::test]
-async fn 上一次还在跑_本次跳过且留痕() {
-    let (state, dir) = test_support::state("sched-busy");
+async fn 每次触发都新建会话且旧会话不再被续写() {
+    let (state, dir) = test_support::state("sched-fresh-session");
+    let now = crate::platform::clock::unix_secs();
+    let task = state
+        .db
+        .insert_scheduled_task(
+            &crate::platform::db::NewScheduledTask {
+                title: "巡检".into(),
+                cwd: dir.to_string_lossy().to_string(),
+                prompt: "看一眼".into(),
+                kind: crate::platform::db::KIND_INTERVAL.into(),
+                spec: "3600".into(),
+                enabled: true,
+                next_run_at: now.saturating_sub(5),
+            },
+            MAX_SCHEDULES,
+        )
+        .expect("插入");
+    // 旧版本留下的「专属会话」绑定（向后兼容：字段仍读得出来，但触发不得复用它）
+    let legacy = state
+        .db
+        .create_scheduled_session(&dir.to_string_lossy(), "定时 · 巡检")
+        .expect("旧会话");
+    state
+        .db
+        .bind_scheduled_session(&task.id, &legacy.id)
+        .expect("绑定旧会话");
+
+    let first = run_due(&state);
+    assert_eq!(first.fired, 1, "第一次到点应当触发: {first:?}");
+    let after_first = state
+        .db
+        .get_scheduled_task(&task.id)
+        .expect("读回")
+        .expect("行还在");
+    let s1 = after_first
+        .session_id
+        .clone()
+        .expect("第一次触发要记下本次新建的会话");
+    let r1 = after_first
+        .last_run_id
+        .clone()
+        .expect("第一次触发要记下 run");
+    assert_ne!(s1, legacy.id, "触发不得复用旧库里留下的 session_id");
+    assert!(
+        state.db.latest_run(&legacy.id).expect("查旧会话").is_none(),
+        "旧会话不得被续写"
+    );
+
+    // 让上一次的 run 结束（否则下一次被「不叠加」跳过），再把排期重新拨到点
+    state.db.finish_run(&r1, "done", None).expect("上一轮收尾");
+    state
+        .db
+        .update_scheduled_task(
+            &task.id,
+            &crate::platform::db::ScheduledTaskPatch {
+                next_run_at: Some(now.saturating_sub(5)),
+                ..Default::default()
+            },
+        )
+        .expect("重拨排期")
+        .expect("行还在");
+
+    let second = run_due(&state);
+    assert_eq!(second.fired, 1, "第二次到点应当触发: {second:?}");
+    let after_second = state
+        .db
+        .get_scheduled_task(&task.id)
+        .expect("读回")
+        .expect("行还在");
+    let s2 = after_second
+        .session_id
+        .clone()
+        .expect("第二次触发要记下本次新建的会话");
+    let r2 = after_second
+        .last_run_id
+        .clone()
+        .expect("第二次触发要记下 run");
+    assert_ne!(s2, s1, "每次触发都必须新建会话，不得续写旧会话");
+    assert_eq!(after_second.run_count, 2);
+    let run2 = state
+        .db
+        .get_run(&r2)
+        .expect("读第二轮 run")
+        .expect("第二轮 run 必须落库");
+    assert_eq!(run2.session_id, s2, "第二轮 run 必须落在新建的会话里");
+    assert_eq!(
+        state.db.latest_run(&s1).expect("查旧会话").map(|r| r.id),
+        Some(r1.clone()),
+        "旧会话不得出现新的 run（只读历史）"
+    );
+    let fresh = state
+        .db
+        .get_session(&s2)
+        .expect("读新会话")
+        .expect("新会话存在");
+    assert_eq!(
+        fresh.cwd,
+        dir.to_string_lossy(),
+        "新会话落在任务当前工作目录"
+    );
+    assert!(
+        fresh.title.starts_with("定时 · "),
+        "新会话标题：{}",
+        fresh.title
+    );
+    let _ = state.runs.request_cancel(&r2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `trigger` 返回 Ok 时记账已经落库（`record_schedule_fired` 在 trigger 临界区内）：
+/// - 传 `Some(next)` → `last_run_id` / `session_id` 是本次的，`next_run_at` 写成 next；
+/// - 传 `None` → `next_run_at` 保持库里重读到的最新值不动（不拿调用方旧快照的排期写回）。
+///
+/// 反向对照：把 `record_schedule_fired` 挪回调用方（trigger 不再记账）→ 触发后
+/// `last_run_id` / `session_id` 仍是旧值，本用例红；把 `next_run_at.unwrap_or(fresh.next_run_at)`
+/// 改成 `unwrap_or(task.next_run_at)` → 第二次触发把排期写回旧快照的过去时刻，本用例红。
+#[tokio::test]
+async fn trigger内部记账_推进排期与保持排期() {
+    let (state, dir) = test_support::state("sched-trigger-record");
+    let now = crate::platform::clock::unix_secs();
+    let task = state
+        .db
+        .insert_scheduled_task(
+            &crate::platform::db::NewScheduledTask {
+                title: "巡检".into(),
+                cwd: dir.to_string_lossy().to_string(),
+                prompt: "看一眼".into(),
+                kind: crate::platform::db::KIND_INTERVAL.into(),
+                spec: "3600".into(),
+                enabled: true,
+                next_run_at: now.saturating_sub(5),
+            },
+            MAX_SCHEDULES,
+        )
+        .expect("插入");
+    // 调用方拿到的**旧快照**：last_run_id 空、next_run_at 是过去时刻。
+    let stale = state
+        .db
+        .get_scheduled_task(&task.id)
+        .expect("读回")
+        .expect("行还在");
+
+    let next = now + 7200;
+    let (s1, r1) = trigger(&state, &stale, Some(next)).expect("第一次触发");
+    let after1 = state
+        .db
+        .get_scheduled_task(&task.id)
+        .expect("读回")
+        .expect("行还在");
+    assert_eq!(
+        after1.last_run_id.as_deref(),
+        Some(r1.as_str()),
+        "trigger 返回 Ok 时 last_run_id 必须已落库"
+    );
+    assert_eq!(
+        after1.session_id.as_deref(),
+        Some(s1.as_str()),
+        "trigger 返回 Ok 时 session_id 必须已落库"
+    );
+    assert_eq!(
+        after1.next_run_at, next,
+        "传 Some(next) 必须把 next_run_at 写成 next"
+    );
+    assert_eq!(after1.run_count, 1, "成功触发要累计次数");
+
+    // 让第一轮结束（否则下一次被不叠加挡住），再用**同一份旧快照**传 None 触发：
+    // 锁内会重读最新行，排期应保持库里当前值 next，不能被旧快照的 next_run_at 覆盖。
+    state.db.finish_run(&r1, "done", None).expect("第一轮收尾");
+    let (s2, r2) = trigger(&state, &stale, None).expect("第二次触发");
+    let after2 = state
+        .db
+        .get_scheduled_task(&task.id)
+        .expect("读回")
+        .expect("行还在");
+    assert_ne!(s2, s1, "每次触发新建会话");
+    assert_eq!(
+        after2.next_run_at, next,
+        "传 None 必须保持库里最新排期不动（不得写回旧快照的过去时刻）"
+    );
+    assert_eq!(after2.last_run_id.as_deref(), Some(r2.as_str()));
+    assert_eq!(after2.session_id.as_deref(), Some(s2.as_str()));
+    assert_eq!(after2.run_count, 2, "两次成功触发的计数");
+    let _ = state.runs.request_cancel(&r2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 并发安全：拿**过期快照**调 `trigger`，锁内必须重读最新任务行再判忙。
+///
+/// 场景：调用方快照里 `last_run_id` 为空（或已终态）；随后另一个触发把库里该任务的
+/// `last_run_id` 指到一条仍 pending 的 run。此时拿旧快照调 trigger 必须返回 `Busy` 且
+/// **不新建会话**——去掉锁内重读就会红。
+#[tokio::test]
+async fn 过期快照触发也必须重读最新行判忙() {
+    let (state, dir) = test_support::state("sched-stale-snapshot");
+    let now = crate::platform::clock::unix_secs();
     let cwd = dir.to_string_lossy().to_string();
+    let task = state
+        .db
+        .insert_scheduled_task(
+            &crate::platform::db::NewScheduledTask {
+                title: "巡检".into(),
+                cwd: cwd.clone(),
+                prompt: "看一眼".into(),
+                kind: crate::platform::db::KIND_INTERVAL.into(),
+                spec: "3600".into(),
+                enabled: true,
+                next_run_at: now.saturating_sub(5),
+            },
+            MAX_SCHEDULES,
+        )
+        .expect("插入");
+    // 调用方拿到的旧快照：此时 last_run_id 为空
+    let stale = state
+        .db
+        .get_scheduled_task(&task.id)
+        .expect("读回")
+        .expect("行还在");
+    assert!(
+        stale.last_run_id.is_none(),
+        "前置条件：旧快照里 last_run_id 为空"
+    );
+
+    // 模拟另一个并发触发已完成记账：库里 last_run_id 指向一条仍 pending 的 run
     let session = state
         .db
         .create_scheduled_session(&cwd, "定时 · 巡检")
         .expect("建会话");
-    // 手工登记一条活跃 entry：模拟「上一次的 run 还没结束」（不真的启动执行器）
-    assert!(
-        state
-            .runs
-            .ensure_active("run-manual", &session.id)
-            .is_some(),
-        "首次登记应当成功"
+    let active_run = state
+        .db
+        .create_run_if_idle(&session.id, "上一轮", None)
+        .expect("建 pending run");
+    state
+        .db
+        .record_schedule_fired(
+            &task.id,
+            now,
+            stale.next_run_at,
+            &session.id,
+            &active_run.id,
+        )
+        .expect("记上一次触发");
+    let sessions_before = state.db.all_session_ids().expect("列会话");
+
+    match trigger(&state, &stale, Some(now + 3600)) {
+        Err(TriggerError::Busy(_)) => {}
+        Err(other) => panic!("应返回 Busy（锁内重读看到仍活跃的上一轮），实际: {other:?}"),
+        Ok((sid, rid)) => panic!("不得再次触发，实际新建会话 {sid} / run {rid}"),
+    }
+    assert_eq!(
+        state.db.all_session_ids().expect("列会话"),
+        sessions_before,
+        "Busy 不得新建会话"
     );
+    let after = state
+        .db
+        .get_scheduled_task(&task.id)
+        .expect("读回")
+        .expect("行还在");
+    assert_eq!(
+        after.last_run_id.as_deref(),
+        Some(active_run.id.as_str()),
+        "被拒不得改掉上一次的 run 指向"
+    );
+    assert_eq!(after.run_count, 1, "被拒不算跑过");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 任务在调用方拿到快照之后、`trigger` 锁内重读之前被删：必须报 `NotFound`（不是
+/// `Failed`——HTTP 据此回 404 而不是 500），且不新建会话、不建 run。
+///
+/// 反向对照：把 `trigger` 里 `Ok(None)` 分支改回 `TriggerError::Failed` → 本用例红。
+#[tokio::test]
+async fn 任务被删后触发返回未找到() {
+    let (state, dir) = test_support::state("sched-gone");
     let now = crate::platform::clock::unix_secs();
+    let task = state
+        .db
+        .insert_scheduled_task(
+            &crate::platform::db::NewScheduledTask {
+                title: "巡检".into(),
+                cwd: dir.to_string_lossy().to_string(),
+                prompt: "看一眼".into(),
+                kind: crate::platform::db::KIND_INTERVAL.into(),
+                spec: "3600".into(),
+                enabled: true,
+                next_run_at: now.saturating_sub(5),
+            },
+            MAX_SCHEDULES,
+        )
+        .expect("插入");
+    // 调用方拿到的快照是「任务还在」的那一版
+    let snapshot = state
+        .db
+        .get_scheduled_task(&task.id)
+        .expect("读回")
+        .expect("行还在");
+    assert!(state.db.delete_scheduled_task(&task.id).expect("删除"));
+    let sessions_before = state.db.all_session_ids().expect("列会话");
+
+    match trigger(&state, &snapshot, Some(now + 3600)) {
+        Err(TriggerError::NotFound(_)) => {}
+        Err(other) => panic!("应返回 NotFound（锁内重读发现已被删除），实际: {other:?}"),
+        Ok((sid, rid)) => panic!("任务已删不得触发，实际新建会话 {sid} / run {rid}"),
+    }
+    assert_eq!(
+        state.db.all_session_ids().expect("列会话"),
+        sessions_before,
+        "已删的任务不得新建会话"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 上一次触发的 run 还在跑（库里 `pending` / `running`）：本次只跳过并留痕，
+/// **不**新建会话、**不**建 run（定时任务不排队、不叠加）。
+///
+/// 反向对照：把 `previous_trigger_still_running` 改成恒 `false`（或改回只看内存
+/// `active_run_for_session(task.session_id)`——本用例没有内存 entry）→ 本次会真触发，
+/// `skipped == 1` 与「跳过不得新建会话」的断言红。
+#[tokio::test]
+async fn 上一次还在跑_本次跳过且留痕() {
+    let (state, dir) = test_support::state("sched-busy");
+    let cwd = dir.to_string_lossy().to_string();
+    let now = crate::platform::clock::unix_secs();
+    // 上一次触发留下的会话与**仍活跃**（pending）的 run：直接建库，不启动执行器
+    let session = state
+        .db
+        .create_scheduled_session(&cwd, "定时 · 巡检")
+        .expect("建会话");
+    let prev_run = state
+        .db
+        .create_run_if_idle(&session.id, "上一轮", None)
+        .expect("建上一轮 run");
     let task = state
         .db
         .insert_scheduled_task(
@@ -340,10 +667,19 @@ async fn 上一次还在跑_本次跳过且留痕() {
             MAX_SCHEDULES,
         )
         .expect("插入");
+    // 按生产记账路径记下「上一次触发」：last_run_id 指向仍 pending 的 run；
+    // next_run_at 仍留在过去（本次 run_due 会捞到它）。
     state
         .db
-        .bind_scheduled_session(&task.id, &session.id)
-        .expect("绑定会话");
+        .record_schedule_fired(
+            &task.id,
+            now.saturating_sub(10),
+            now.saturating_sub(5),
+            &session.id,
+            &prev_run.id,
+        )
+        .expect("记上一次触发");
+    let sessions_before = state.db.all_session_ids().expect("列会话");
 
     let report = run_due(&state);
     assert_eq!(report.skipped, 1, "应当记为跳过: {report:?}");
@@ -358,16 +694,34 @@ async fn 上一次还在跑_本次跳过且留痕() {
         after.next_run_at > now,
         "跳过也要推进排期（否则每 20 秒撞一次）"
     );
-    assert_eq!(after.run_count, 0, "跳过不算跑过一次");
+    assert_eq!(after.run_count, 1, "跳过不算跑过一次");
     let reason = after.last_skip_reason.clone().unwrap_or_default();
     assert!(reason.contains("还在跑"), "跳过原因要可读：{reason}");
     assert!(after.last_skip_at.is_some());
-    // 库里没有新 run（那一轮根本没建）
-    assert!(
-        state.db.latest_run(&session.id).expect("查最新").is_none(),
-        "跳过不得在会话里留下任务"
+    assert_eq!(
+        after.last_run_id.as_deref(),
+        Some(prev_run.id.as_str()),
+        "跳过不得改掉上一次的 run 指向"
     );
-    state.runs.finish("run-manual");
+    assert_eq!(
+        after.session_id.as_deref(),
+        Some(session.id.as_str()),
+        "跳过不得改绑会话"
+    );
+    assert_eq!(
+        state.db.all_session_ids().expect("列会话"),
+        sessions_before,
+        "跳过不得新建会话"
+    );
+    assert_eq!(
+        state
+            .db
+            .latest_run(&session.id)
+            .expect("查最新")
+            .map(|r| r.id),
+        Some(prev_run.id.clone()),
+        "跳过不得在会话里留下新任务"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

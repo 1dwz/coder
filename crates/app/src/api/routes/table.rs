@@ -86,7 +86,7 @@ pub fn router() -> Router<SharedState> {
         )
         .route("/api/tasks", get(tasks::list_tasks))
         .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
-        // 定时任务：一条「路径 + 指令 + 排期」，到点建一条普通会话 + 一轮普通任务。
+        // 定时任务：一条「路径 + 指令 + 排期」，每次到点新建一条普通会话 + 一轮普通任务。
         // 五个端点都接前端（设置弹窗「定时」分区）；`/run` 是「立即跑一次」，
         // 不推进排期——到点那次照常会来。
         .route(

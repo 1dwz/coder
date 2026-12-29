@@ -2,18 +2,27 @@
 //!
 //! # 它不发明新的执行方式
 //!
-//! 到点时本模块只做三件事：找到（或建出）该任务的专属会话 → 用 `RunManager`
-//! 建一条 pending run → 经 [`crate::engine::runs::RunManager::spawn_run`] 交给执行器。
-//! 之后的一切（事件、终态、重启恢复、交付、取消）都走既有那条路——所以定时任务
-//! 没有自己的状态机，也不会出现「定时跑的和手跑的不一样」。
+//! 到点时本模块只做三件事：为该任务**新建一条会话**（每次触发都新建，不复用任何旧会话）
+//! → 用 `RunManager` 建一条 pending run → 经 [`crate::engine::runs::RunManager::spawn_run`]
+//! 交给执行器。之后的一切（事件、终态、重启恢复、交付、取消）都走既有那条路——所以
+//! 定时任务没有自己的状态机，也不会出现「定时跑的和手跑的不一样」。
+//!
+//! 旧会话保留为历史（不再被续写）：`scheduled_tasks.session_id` 记的是**最近一次触发
+//! 新建的会话**（向后兼容字段，用户点得进去），不参与下次触发的会话选择。
+//!
+//! 守卫口径的迁移：每次触发各建新会话后，旧实现「同一任务共用一条专属会话」由
+//! `idx_runs_one_active` 顺手提供的同任务串行化不再成立——「不叠加」改由 `trigger_lock`
+//! （进程内互斥，把「重读任务行 → 判忙 → 新建会话 → 建 run → 记账」收进同一临界区）
+//! 加 `scheduled_tasks.last_run_id` 指向的 run 状态共同保证。
 //!
 //! # 三条判据
 //!
 //! 1. **到点必推进排期**。无论本次触发成功、被跳过还是失败，`next_run_at` 都要
 //!    算成下一次。否则那一行会被每一轮（[`TICK_SECS`] = 20 秒）重复捡起，
 //!    一次配置错误就变成每 20 秒撞一次日志与权限。
-//! 2. **不叠加、不排队**。上一次还在跑 → **跳过本次**并留痕（`last_skip_reason`），
-//!    不建 run、不塞队列。定时任务的意义是「定期看一眼」，不是「补跑所有错过的」。
+//! 2. **不叠加、不排队**。该任务上一次触发的 run 仍是 `pending` / `running` → **跳过本次**
+//!    并留痕（`last_skip_reason`），不建会话、不建 run、不塞队列。定时任务的意义是
+//!    「定期看一眼」，不是「补跑所有错过的」。
 //! 3. **逐条独立成败**。一条任务坏掉不得中止整轮（`7x24服务器标准.md`）：
 //!    失败只记在它自己那一行上，其余任务照常触发。
 //!
@@ -99,11 +108,14 @@ pub struct Normalized {
     pub next_run_at: u64,
 }
 
-/// 触发失败的两类：**忙**（上一次还在跑，属于正常现象）与**真失败**（404/500）。
+/// 触发的三种失败：**忙**（上一次还在跑，属于正常现象）、**已不存在**（锁内重读发现任务
+/// 在调用方读快照之后被删了）与**真失败**。
 #[derive(Debug, Clone)]
 pub enum TriggerError {
-    /// 上一次的同一任务还在跑：本次跳过，不重试
+    /// 上一次触发的 run 仍在跑（`pending` / `running`）：本次跳过，不重试
     Busy(String),
+    /// 定时任务已不存在（锁内重读时发现已被删除）：HTTP 回 404，到点轮询静默略过
+    NotFound(String),
     /// 建会话 / 建 run / 启动失败
     Failed(String),
 }
@@ -185,7 +197,7 @@ pub fn next_run_at(kind: &str, spec: &str, from_secs: u64) -> Result<u64, String
 pub fn normalize(draft: &Draft, now: u64) -> Result<Normalized, String> {
     let title = draft.title.trim();
     if title.is_empty() {
-        return Err("标题不能为空（它同时是该任务专属会话的标题）".to_string());
+        return Err("标题不能为空（它同时是该任务新建会话的标题）".to_string());
     }
     let title = crate::platform::text::truncate_chars(title, MAX_TITLE_CHARS);
 
@@ -232,55 +244,72 @@ pub fn normalize(draft: &Draft, now: u64) -> Result<Normalized, String> {
     })
 }
 
-/// 找到（或在必要时建出）该任务的专属会话。
+/// 进程内**唯一**的定时任务触发锁（「判忙 → 新建会话 → 建 run → 记账」必须原子的那一段）。
 ///
-/// 会话被用户删掉之后**重建**而不是报错：定时任务是一条长期配置，它的会话只是
-/// 「跑在哪儿」的落点。重建时换一条新会话（旧的历史随用户删除一起消失，这是他要的）。
+/// 为什么必须有：每次触发都新建会话后，旧实现依赖「同一任务共用同一专属会话」的
+/// `idx_runs_one_active` 顺带把同一任务的并发触发串行化已经失效——并发触发（20s tick 的
+/// `run_due` 与 HTTP `POST /api/schedules/:id/run` 重叠，或两次立即运行）会各自建出**不同**
+/// 会话，两边都能通过「上一次已终态」的判忙检查，于是同一任务并发双跑，而 `last_run_id`
+/// 只能记一条、另一条正在跑的 run 永不被守卫看见。
 ///
-/// 工作目录改了也必须重建：只按 id 复用会把任务继续跑在旧目录（用户改了 `cwd`，
-/// 提示词却仍在旧工作区执行，且界面无异常）。判据是会话的 `cwd` 与任务当前值一致。
+/// 用法固定：`trigger` 入口拿锁，把「重读任务行 → 判忙 → 新建会话 → 建 run → 记账」整段
+/// 放进临界区；锁内不得 `.await`（`std` 锁，`trigger` 是同步函数）。
+fn trigger_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // 中毒也要继续：这把锁保护的是「同一任务的判忙与建 run 不要交错」，前一个持锁者
+    // panic 之后库里状态仍然自洽（要么记账了、要么没记），`unwrap()` 会让此后每次触发
+    // 都 panic（一个任务永远跑不了）。
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 上一次触发的 run 是否仍在跑（`pending` / `running` 视为活跃）。
 ///
-/// 返回 `(会话 id, 是不是本次新建的)`：后一项用于「建完就失败」时把这条**空会话**收回去
-/// （否则侧栏会多一条没有任何消息的「定时 · X」，而下次触发还会再建一条）。
-fn resolve_session(
+/// 每次触发都新建会话，所以「上一次还在跑」不能再靠「目标会话里已有活跃 run」判断
+/// （新建的会话必然空闲）；判据改看 `scheduled_tasks.last_run_id` 指向的那条 run。
+/// 读库失败按 `Failed` 上抛：宁可本次记失败、下一轮再试，也不在不知道上一次是否结束
+/// 的情况下再开一条并发 run。
+fn previous_trigger_still_running(
     state: &SharedState,
     task: &ScheduledTask,
-) -> Result<(String, bool), TriggerError> {
-    if let Some(sid) = task.session_id.as_deref() {
-        match state.db.get_session(sid) {
-            Ok(Some(s)) if s.cwd == task.cwd => return Ok((sid.to_string(), false)),
-            Ok(Some(s)) => tracing::info!(
-                schedule = %task.id,
-                session = sid,
-                old_cwd = %s.cwd,
-                new_cwd = %task.cwd,
-                "定时任务的工作目录已改变，本次重建专属会话"
-            ),
-            Ok(None) => tracing::info!(
-                schedule = %task.id,
-                session = sid,
-                "定时任务的会话已被删除，本次重建一条"
-            ),
-            Err(e) => return Err(TriggerError::Failed(format!("读取定时任务的会话失败：{e}"))),
-        }
-    }
+) -> Result<bool, TriggerError> {
+    let Some(run_id) = task.last_run_id.as_deref() else {
+        return Ok(false);
+    };
+    let run = state
+        .db
+        .get_run(run_id)
+        .map_err(|e| TriggerError::Failed(format!("读取上一次任务状态失败：{e}")))?;
+    Ok(match run {
+        Some(r) => r.status == "pending" || r.status == "running",
+        // run 已不存在（会话被删会清掉 last_run_id）：没有「上一次」可挡
+        None => false,
+    })
+}
+
+/// 为一次触发**新建一条会话**（每次触发都新建，不复用 `task.session_id`）。
+///
+/// 旧实现把 `scheduled_tasks.session_id` 当「该任务专属会话」：首次触发建出来、之后
+/// 每次触发都复用它，于是一串轮次堆在同一条会话里（用户看到的「直接从旧会话开始」）。
+/// 现在每次触发各建一条新会话，旧会话保留为历史（不再被续写）；`session_id` 仍由
+/// [`Db::record_schedule_fired`] 记成「最近一次触发新建的会话」（向后兼容字段，不参与选择）。
+fn create_session_for_trigger(
+    state: &SharedState,
+    task: &ScheduledTask,
+) -> Result<String, TriggerError> {
     let title = format!("定时 · {}", task.title);
     let session = state
         .db
         .create_scheduled_session(&task.cwd, &title)
         .map_err(|e| TriggerError::Failed(format!("创建定时任务会话失败：{e}")))?;
-    Ok((session.id, true))
+    Ok(session.id)
 }
 
-/// 收回「刚建出来但本次没跑起来」的专属会话。
+/// 收回「刚建出来但本次没跑起来」的新会话。
 ///
-/// 只对**本轮新建**的会话生效（它必然一条消息都没有）：不新建的不碰——那可能是用户自己
-/// 在用的历史会话。不清理的后果（2026-12 审查 P3）：每次「上一次还在跑」的跳过都会在侧栏
-/// 留下一条空会话，一天跳几次就多几条，而它们永远不会被任何回收项扫到。
-fn drop_fresh_session(state: &SharedState, session_id: &str, created: bool) {
-    if !created {
-        return;
-    }
+/// 每次触发都会先建一条会话（它必然一条消息都没有）；建 run 失败时把它收回，否则侧栏
+/// 会多一条没有任何消息的「定时 · X」，而下次触发还会再建一条——它们永远不会被任何
+/// 回收项扫到（2026-12 审查 P3 的教训）。
+fn drop_fresh_session(state: &SharedState, session_id: &str) {
     match state.db.delete_session(session_id) {
         Ok(()) => {
             // **会话级设置残留跟着走**（2026-12 审查 P2 的实测根因）：
@@ -307,42 +336,74 @@ fn drop_fresh_session(state: &SharedState, session_id: &str, created: bool) {
     }
 }
 
-/// 触发一次：建 run 并交给执行器。**不推进排期**（那是调用方的事）。
+/// 触发一次：新建会话 → 建 run → 记账 → 交给执行器。
 ///
-/// 返回 `(session_id, run_id)`。三条失败路径分开报：会话读不出来 / 会话忙 /
-/// run 起不来——它们的处置完全不同（前两个下一轮还能再试，后一个是宿主缺陷）。
+/// 返回 `(session_id, run_id)`；`session_id` 是**本次新建**的会话。失败路径分开报：
+/// 上一次还在跑（`Busy`）/ 已被删除（`NotFound`）/ 建会话或建 run / 启动失败——
+/// 它们的处置完全不同（前两个下一轮还能再试，`NotFound` 没有被触发的对象，最后一个是宿主缺陷）。
+///
+/// `next_run_at`：到点触发传 `Some(下一次时刻)`（推进排期）；立即运行传 `None`（保持库里
+/// 重读到的当前排期不动——不拿调用方的旧快照写回，否则会覆盖并发 tick 刚推进的排期）。
+///
+/// 整个「重读 → 判忙 → 建会话 → 建 run → 记账」在同一把 `trigger_lock` 临界区内：
+/// 每次触发各建新会话后，`idx_runs_one_active` 已不再串行化同一任务，并发触发靠这把锁挡住。
+/// 记账（`record_schedule_fired`）下沉到这里，保证返回 Ok 时 `last_run_id` 已落库——
+/// 下一个触发（无论 tick 还是 HTTP）才看得见「上一次还在跑」。
 pub fn trigger(
     state: &SharedState,
     task: &ScheduledTask,
+    next_run_at: Option<u64>,
 ) -> Result<(String, String), TriggerError> {
-    let (session_id, created) = resolve_session(state, task)?;
-    // 先看内存注册表：这一条最便宜，而且能给出「上一次还在跑」的准确判断。
-    // 真正的并发闸门在 `create_with_images`（`idx_runs_one_active` 兜底），这里只是
-    // 让常见的「上一次还没跑完」走一条有名字的分支，而不是撞一个 409。
-    if state.runs.active_run_for_session(&session_id).is_some() {
-        drop_fresh_session(state, &session_id, created);
+    // 同一任务的并发触发必须串行：锁不跟 `.await` 一起跨（同步临界区，返回时释放）。
+    let _guard = trigger_lock();
+
+    // 锁内**重读最新行**：入参 `task` 只是调用方拿到的快照，并发下可能已经过期——
+    // 判忙必须看库里的 last_run_id，写回排期也必须基于最新行（见函数文档）。
+    let fresh = match state.db.get_scheduled_task(&task.id) {
+        Ok(Some(t)) => t,
+        // 调用方读到快照之后、拿到锁之前任务被删了：这不是失败（没有可触发的东西），
+        // 单独一类——HTTP 据此回 404（与 handler 开头的「不存在」同口径），而不是 500。
+        Ok(None) => {
+            return Err(TriggerError::NotFound(format!(
+                "定时任务 {} 已不存在（可能已被删除）",
+                task.id
+            )))
+        }
+        Err(e) => {
+            return Err(TriggerError::Failed(format!(
+                "读取定时任务最新状态失败：{e}"
+            )))
+        }
+    };
+
+    // ① 上一次的同一任务还在跑 → 跳过（不排队、不叠加）。判据在重读后的 last_run_id 上，
+    //    不在会话上：本次要新建的会话必然空闲，拿它判忙永远判不出东西。
+    if previous_trigger_still_running(state, &fresh)? {
         return Err(TriggerError::Busy(
             "上一次的同一任务还在跑，本次跳过（不排队、不叠加）".to_string(),
         ));
     }
+    // ② 每次触发都新建一条会话：旧会话保留为历史，不再往后写。
+    let session_id = create_session_for_trigger(state, &fresh)?;
     let run = match state
         .runs
-        .create_with_images(&session_id, &task.prompt, None)
+        .create_with_images(&session_id, &fresh.prompt, None)
     {
         Ok(r) => r,
         Err(e) if e.is::<crate::platform::db::SessionBusy>() => {
-            drop_fresh_session(state, &session_id, created);
+            // 刚建出的会话理论上不可能有别的活跃 run；真撞上说明有并发者抢先用了同一会话。
+            drop_fresh_session(state, &session_id);
             return Err(TriggerError::Busy(
                 "上一次的同一任务还在跑，本次跳过（不排队、不叠加）".to_string(),
             ));
         }
         Err(e) if e.is::<crate::platform::db::SessionGone>() => {
             return Err(TriggerError::Failed(format!(
-                "定时任务的会话在读与写之间消失了：{e}"
+                "定时任务刚新建的会话在写入前消失了：{e}"
             )))
         }
         Err(e) => {
-            drop_fresh_session(state, &session_id, created);
+            drop_fresh_session(state, &session_id);
             return Err(TriggerError::Failed(format!("创建任务失败：{e}")));
         }
     };
@@ -354,8 +415,21 @@ pub fn trigger(
                 .to_string(),
         ));
     }
+    // ③ 记账与建 run 同处临界区：返回 Ok 之前 last_run_id 必须已落库（否则下一个并发触发
+    //    仍看到旧值）。写回排期用重读后的 fresh 值（`None` 时也不碰旧快照的 next_run_at）。
+    let next = next_run_at.unwrap_or(fresh.next_run_at);
+    if let Err(e) = state.db.record_schedule_fired(
+        &fresh.id,
+        crate::platform::clock::unix_secs(),
+        next,
+        &session_id,
+        &run.id,
+    ) {
+        // run 已经跑起来了，只是记账失败：如实报，但**不**把本次触发报成失败。
+        tracing::warn!(schedule = %fresh.id, "记录定时任务触发结果失败: {e:#}");
+    }
     tracing::info!(
-        schedule = %task.id,
+        schedule = %fresh.id,
         session = %session_id,
         run = %run.id,
         "定时任务已触发"
@@ -393,16 +467,9 @@ pub fn run_due(state: &SharedState) -> RoundReport {
                 continue;
             }
         };
-        match trigger(state, &task) {
-            Ok((session_id, run_id)) => {
-                if let Err(e) =
-                    state
-                        .db
-                        .record_schedule_fired(&task.id, now, next, &session_id, &run_id)
-                {
-                    // run 已经跑起来了，只是记账失败：如实报，但**不改**其余结论。
-                    tracing::warn!(schedule = %task.id, "记录定时任务触发结果失败: {e:#}");
-                }
+        match trigger(state, &task, Some(next)) {
+            Ok(_) => {
+                // 记账（record_schedule_fired）已下沉到 trigger 临界区内完成。
                 report.fired += 1;
             }
             Err(TriggerError::Busy(why)) => {
@@ -410,6 +477,11 @@ pub fn run_due(state: &SharedState) -> RoundReport {
                     tracing::warn!(schedule = %task.id, "记录定时任务跳过结果失败: {e:#}");
                 }
                 report.skipped += 1;
+            }
+            Err(TriggerError::NotFound(why)) => {
+                // 任务在「列到点」与「锁内重读」之间被删了：这一行已经不在——不必也不该
+                // 记失败（`record_schedule_failure` 会因行已删而失败，多留一条误导的 warn）。
+                tracing::info!(schedule = %task.id, "{why}，本轮略过");
             }
             Err(TriggerError::Failed(why)) => {
                 tracing::error!(schedule = %task.id, "定时任务触发失败: {why}");

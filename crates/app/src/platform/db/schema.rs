@@ -271,7 +271,7 @@ pub(in crate::platform::db) fn create_schema(conn: &Connection) -> anyhow::Resul
             enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
             -- 下一次触发的 Unix 秒；0 = 尚未计算
             next_run_at INTEGER NOT NULL DEFAULT 0,
-            -- 该任务专属会话：首次触发时创建，之后每次触发都复用它（用户点得进去）
+            -- 最近一次触发新建的会话：每次触发都新建一条（旧会话保留为历史、不再被续写）
             session_id TEXT,
             last_run_at INTEGER,
             last_run_id TEXT,
@@ -369,7 +369,8 @@ pub(crate) fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result
     // **必须排在 `DELETE FROM runs` 之前**：`last_run_id` 那条要按 run 子查询反查，
     // 排到后面时子查询已空、一条也清不到，库里就永远留着指向不存在 run 的 id
     // （`list_scheduled_tasks` 的 LEFT JOIN 只会静默给 NULL，不报错）。
-    // 清成 NULL 后下次到点会新建一条会话；`schedule::resolve_session` 本就容得下 NULL。
+    // 每次到点本来就会新建会话，清成 NULL 只是不留悬空指针（`scheduled_tasks.session_id`
+    // 只记录最近一次触发的会话，不参与选择）。
     conn.execute(
         "UPDATE scheduled_tasks SET session_id=NULL WHERE session_id=?1",
         [id],

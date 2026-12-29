@@ -290,6 +290,7 @@ export const api = {
       `/api/hooks?${q(sessionId ? { session_id: sessionId } : cwd ? { cwd } : {})}`,
     ),
   // ---- 定时任务（时间字段是 Unix 秒，见 `types.ts`）----
+  // `runSchedule` 每次触发都会在服务端**新建一条会话**，返回的 `session_id` 就是它的 id。
   schedules: () => get<{ tasks: ScheduleRow[]; limit: number }>('/api/schedules'),
   createSchedule: (body: ScheduleDraft) => post<ScheduleRow>('/api/schedules', body),
   updateSchedule: (id: string, body: Partial<ScheduleDraft>) =>

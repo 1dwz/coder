@@ -554,6 +554,7 @@ export type ScheduleRow = {
   spec: string
   enabled: boolean
   next_run_at: number
+  // 最近一次触发新建的会话（每次触发都会新建一条；旧会话不续写）
   session_id?: string
   last_run_at?: number
   last_run_id?: string

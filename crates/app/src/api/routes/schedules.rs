@@ -2,7 +2,7 @@
 //!
 //! # 请求体只带「用户改得动的东西」
 //!
-//! 排期算出来的 `next_run_at`、绑定到的 `session_id`、最近一次 run 的成败，
+//! 排期算出来的 `next_run_at`、每次触发新建的 `session_id`、最近一次 run 的成败，
 //! 一律由服务端算、由服务端写回（`服务器权威.md`）：请求体里出现这些字段会被
 //! `deny_unknown_fields` 当场 422，而不是静默忽略后「改了不生效」。
 //!
@@ -16,7 +16,8 @@
 //!
 //! 「现在就跑一次」是用户的即时要求，不是到点触发：它**不**改动 `next_run_at`
 //! （到点那次照常会来）。它仍然记账（`last_run_*` / `run_count`），否则界面上
-//! 看不出刚才那次真的跑过。
+//! 看不出刚才那次真的跑过；记账（`record_schedule_fired`）已下沉到 `trigger` 的临界区内，
+//! 与判忙 / 建 run 同一段原子区。
 
 use super::*;
 
@@ -150,8 +151,9 @@ pub(in crate::api::routes) async fn delete_schedule(
 
 /// `POST /api/schedules/:id/run`：立即跑一次（不等到点）。
 ///
-/// 与到点触发共用 [`crate::engine::schedule::trigger`]：会话里已有活跃任务时返回 **409**
-/// （同一任务不叠加），其余失败 500。
+/// 与到点触发共用 [`crate::engine::schedule::trigger`]：每次触发都**新建一条会话**；
+/// 上一次的同一任务还在跑时返回 **409**（不叠加）；任务在锁内重读时已被删除 → **404**；
+/// 其余失败 500。
 pub(in crate::api::routes) async fn run_schedule_now(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
@@ -161,31 +163,24 @@ pub(in crate::api::routes) async fn run_schedule_now(
         Ok(None) => return schedule_not_found(),
         Err(e) => return server_err(e),
     };
-    match crate::engine::schedule::trigger(&state, &task) {
-        Ok((session_id, run_id)) => {
-            // 记账：不动 `next_run_at`（到点那次照常会来），但要留下「刚跑过」的事实。
-            if let Err(e) = state.db.record_schedule_fired(
-                &task.id,
-                crate::platform::clock::unix_secs(),
-                task.next_run_at,
-                &session_id,
-                &run_id,
-            ) {
-                // 任务已经跑起来了，只是记账失败：如实记日志，不谎报失败。
-                tracing::warn!(schedule = %task.id, "立即运行已启动，但结果记账失败: {e:#}");
-            }
-            (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({
-                    "ok": true,
-                    "run_id": run_id,
-                    "session_id": session_id,
-                })),
-            )
-                .into_response()
-        }
+    // `None` = 保持当前排期不动（到点那次照常会来）；记账（record_schedule_fired）
+    // 已下沉到 `trigger` 临界区内，不再在这里拿旧快照的 next_run_at 写回。
+    match crate::engine::schedule::trigger(&state, &task, None) {
+        Ok((session_id, run_id)) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "ok": true,
+                "run_id": run_id,
+                "session_id": session_id,
+            })),
+        )
+            .into_response(),
         Err(crate::engine::schedule::TriggerError::Busy(message)) => {
             error_response(StatusCode::CONFLICT, message)
+        }
+        // 与开头的 `schedule_not_found()` 同口径：handler 读快照之后、拿锁之前被删了。
+        Err(crate::engine::schedule::TriggerError::NotFound(message)) => {
+            error_response(StatusCode::NOT_FOUND, message)
         }
         Err(crate::engine::schedule::TriggerError::Failed(message)) => {
             server_err(anyhow::anyhow!(message))

@@ -205,12 +205,18 @@ entry 泄漏、`idx_runs_one_active` **永久**拦住该会话：单点 panic �
 
 ## 定时任务
 
-- **形态**：一条任务 = 工作目录 + 指令 + 排期。到点开一条**专属会话**、提交一轮**普通 run**。
+- **形态**：一条任务 = 工作目录 + 指令 + 排期。到点**新建一条会话**（每次触发都新建，
+  旧会话只读保留、不再续写）、提交一轮**普通 run**。
   表 `scheduled_tasks` 读写住 `db/scheduled.rs`，领域逻辑住 `schedule/`，常驻循环
   `spawn_schedule_runner`（间隔 20 秒，单轮最多 20 条）。前端**没有任何定时器**。
 - **五条触发语义**：① **到点必推进排期**（成功/跳过/失败都算下一次）；② **不叠加、不排队**
-  （同任务会话已有活跃 run → 跳过，原因进 `last_skip_reason`）；③ **停机期间错过的不补跑**；
+  （该任务上一次的 run 仍是 `pending`/`running` → 跳过，原因进 `last_skip_reason`；判据在
+  `last_run_id` 上，不是会话上）；③ **停机期间错过的不补跑**；
   ④ **坏排期自动停用**（`enabled=0` + 原因进 `last_error`）；⑤ **路径必须已存在**。
+- **并发与记账**：每次触发各建新会话后，`idx_runs_one_active` 不再串行化同一任务——
+  `trigger` 用进程内锁 `trigger_lock` 把「重读最新任务行 → 判忙 → 新建会话 → 建 run →
+  `record_schedule_fired`」收进同一临界区（guard 不跨 await）；`next_run_at` 参数
+  `run_due` 传 `Some(next)`、立即运行传 `None`（均基于锁内重读的 fresh 行，不拿旧快照写回）。
 - **服务器权威**：`last_run_status` / `last_run_error` 是列表查询 `LEFT JOIN runs` **现取**的投影，
   不落库成列。`next_run_at` / `last_run_at` / `last_skip_at` 是**整数纪元秒**，不是 RFC3339。
 - **cron 口径**：5 字段、本机时区；支持 `*` / `n` / `a-b` / `*/n` / `a-b/n` / `a/n` / 逗号枚举；
@@ -219,8 +225,9 @@ entry 泄漏、`idx_runs_one_active` **永久**拦住该会话：单点 panic �
   手写表达式认不出来时原样进 `custom`。「下次什么时候跑」由 `POST /api/schedules/preview` 现算
   （同一个 `next_run_at` 判据）；预览「非法」是 `200 + valid:false`，不是 4xx。
 - **表单体验**：排期默认收起成一行摘要；缺项时按钮不置灰，点了才在对应字段标红并送焦点。
-- **会话归属**：首触发建会话（标题 `定时 · <标题>`），之后复用；用户删了会话下次到点重建。
-  `delete_session_rows` 把 `session_id` 置 NULL。
+- **会话归属**：**每次触发都新建会话**（标题 `定时 · <标题>`，cwd 取任务当前值），旧会话
+  保留为历史、不再被续写；`scheduled_tasks.session_id` 只记最近一次触发新建的会话
+  （向后兼容字段，不参与选择）。`delete_session_rows` 把 `session_id` 置 NULL。
 - **改动完整性**：改 DDL 同提交升 `SCHEMA_VERSION`；新端点必须接前端（`routeCoverage`）；
   设置分区数由 `settingsContract` ④ 对着 `SETTINGS_TABS` 钉住。
 

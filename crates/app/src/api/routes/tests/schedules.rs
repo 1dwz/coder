@@ -264,9 +264,10 @@ async fn 预览给接下来三次且非法排期不报错() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 立即运行：202 + 真的建出 run；会话里已有活跃任务时 409（不叠加）。
+/// 立即运行：202 + 真的建出 run，且**每次触发都新建一条会话**；上一次的同一任务还在跑时
+/// 409（不叠加），被拒的那次不留会话、不留 run、不动记账。
 #[tokio::test]
-async fn 立即运行建出任务且忙时返回409() {
+async fn 立即运行每次都新建会话且忙时返回409() {
     let (state, dir) = crate::test_support::state("sched-api-run");
     let cwd = dir.to_string_lossy().to_string();
     let (status, created) = send(
@@ -292,9 +293,14 @@ async fn 立即运行建出任务且忙时返回409() {
         .as_str()
         .expect("要返回会话 id")
         .to_string();
-    assert!(
-        state.db.get_run(&run_id).expect("读 run").is_some(),
-        "返回的 run 必须真实落库"
+    let first_run = state
+        .db
+        .get_run(&run_id)
+        .expect("读 run")
+        .expect("返回的 run 必须真实落库");
+    assert_eq!(
+        first_run.session_id, session_id,
+        "run 必须落在返回的新会话里"
     );
     let task = state
         .db
@@ -305,19 +311,32 @@ async fn 立即运行建出任务且忙时返回409() {
     assert_eq!(task.run_count, 1, "立即运行也要记账");
     let before_next = task.next_run_at;
 
-    // 手工登记一条活跃 entry 模拟「上一次还在跑」：本次必须 409，且**不**建新 run
+    // 手工造一条仍活跃（pending）的上一轮 run 并按生产记账路径记到任务上：
+    // 模拟「上一次的同一任务还在跑」——本次必须 409，且不得新建会话/run。
     let busy_session = state
         .db
         .create_scheduled_session(&cwd, "定时 · 忙")
         .expect("建会话");
-    assert!(state
-        .runs
-        .ensure_active("run-manual-busy", &busy_session.id)
-        .is_some());
+    let busy_run = state
+        .db
+        .create_run_if_idle(&busy_session.id, "上一轮", None)
+        .expect("建上一轮 run");
     state
         .db
-        .bind_scheduled_session(&id, &busy_session.id)
-        .expect("绑定");
+        .record_schedule_fired(
+            &id,
+            crate::platform::clock::unix_secs(),
+            before_next,
+            &busy_session.id,
+            &busy_run.id,
+        )
+        .expect("记上一次触发");
+    let before_skip = state
+        .db
+        .get_scheduled_task(&id)
+        .expect("读回")
+        .expect("行还在");
+    let sessions_before = state.db.all_session_ids().expect("列会话");
     let (status, v) = send(
         crate::api::routes::router().with_state(state.clone()),
         "POST",
@@ -330,12 +349,18 @@ async fn 立即运行建出任务且忙时返回409() {
         v["error"].as_str().unwrap_or_default().contains("还在跑"),
         "409 的文案要说清是「上一次还没跑完」: {v}"
     );
-    assert!(
+    assert_eq!(
+        state.db.all_session_ids().expect("列会话"),
+        sessions_before,
+        "忙的时候不得悄悄新建会话"
+    );
+    assert_eq!(
         state
             .db
             .latest_run(&busy_session.id)
             .expect("查最新")
-            .is_none(),
+            .map(|r| r.id),
+        Some(busy_run.id.clone()),
         "忙的时候不得悄悄建一条排队任务"
     );
     let after = state
@@ -344,8 +369,61 @@ async fn 立即运行建出任务且忙时返回409() {
         .expect("读回")
         .expect("行还在");
     assert_eq!(after.next_run_at, before_next, "立即运行不推进排期");
-    assert_eq!(after.run_count, 1, "被拒的那次不算跑过");
+    assert_eq!(after.run_count, before_skip.run_count, "被拒的那次不算跑过");
+    assert_eq!(
+        after.last_run_id.as_deref(),
+        Some(busy_run.id.as_str()),
+        "被拒的那次不得改掉上一次的 run 指向"
+    );
 
-    state.runs.finish("run-manual-busy");
+    // 上一次结束后再次立即运行：必须**新建一条会话**，不得续写旧会话
+    state
+        .db
+        .finish_run(&busy_run.id, "cancelled", None)
+        .expect("上一轮收尾");
+    let (status, again) = send(
+        crate::api::routes::router().with_state(state.clone()),
+        "POST",
+        &format!("/api/schedules/{id}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+    let again_run = again["run_id"].as_str().expect("要返回 run id").to_string();
+    let again_session = again["session_id"]
+        .as_str()
+        .expect("要返回会话 id")
+        .to_string();
+    assert_ne!(
+        again_session, busy_session.id,
+        "必须新建会话，不得续写旧会话"
+    );
+    assert_ne!(again_session, session_id, "每次立即运行都新建会话");
+    let run = state
+        .db
+        .get_run(&again_run)
+        .expect("读 run")
+        .expect("新 run 必须真实落库");
+    assert_eq!(run.session_id, again_session, "新 run 必须落在新建的会话里");
+    let task_after = state
+        .db
+        .get_scheduled_task(&id)
+        .expect("读回")
+        .expect("行还在");
+    assert_eq!(
+        task_after.session_id.as_deref(),
+        Some(again_session.as_str()),
+        "session_id 指向最近一次触发新建的会话"
+    );
+    assert_eq!(
+        state
+            .db
+            .latest_run(&busy_session.id)
+            .expect("查最新")
+            .map(|r| r.id),
+        Some(busy_run.id.clone()),
+        "旧会话不得被续写"
+    );
+    let _ = state.runs.request_cancel(&again_run);
     let _ = std::fs::remove_dir_all(&dir);
 }

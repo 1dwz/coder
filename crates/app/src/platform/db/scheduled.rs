@@ -8,7 +8,8 @@
 //! 1. 配置（标题 / 路径 / 指令 / 排期 / 启用）；
 //! 2. 排期推进（`next_run_at`）与最近一次的**触发**结果（成功触发了哪个 run、
 //!    因为「上一次还在跑」而跳过、还是触发本身失败）；
-//! 3. 该任务专属会话的 id（用户点得进去，且多次触发累积在同一个会话里）。
+//! 3. 该任务**最近一次触发新建的会话**的 id（每次触发都新建一条会话，旧会话保留为历史、
+//!    不再被续写）。
 //!
 //! 把 run 的状态抄一份进来会造出第二个作者：run 失败后本表还写着「运行中」，
 //! 而两边都不报错。列表查询因此用 `LEFT JOIN` 现取（[`Db::list_scheduled_tasks`]），
@@ -56,11 +57,12 @@ pub struct ScheduledTask {
     pub enabled: bool,
     /// 下一次触发的 Unix 秒；`0` = 还没算过（只可能出现在历史行上）
     pub next_run_at: u64,
-    /// 该任务专属会话（首次触发时建；被删过会重建）
+    /// 最近一次触发新建的会话（每次触发都会新建一条；指向它的会话被删后清为 NULL）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run_at: Option<u64>,
+    /// 最近一次触发建出的 run（下一次触发据此判断「上一次还在跑」，不叠加）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run_id: Option<String>,
     /// 最近一次**触发**失败的原因（会话建不出来 / 建 run 失败 / 排期无法解析）
@@ -384,7 +386,11 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// 记一次**成功触发**：推进排期、记下 run、绑定会话、累计次数。
+    /// 记一次**成功触发**：推进排期、记下 run、记下**本次新建的会话**、累计次数。
+    ///
+    /// `session_id` 每次触发都被本次新建的会话覆盖（它只表示「最近一次触发的会话」，
+    /// 不参与会话选择——每次触发都会另建一条新会话）。
+    /// `last_run_id` 是下一次触发判断「上一次还在跑」（不叠加）的判据。
     ///
     /// `last_skip_*` 一并清空：跳过是「上一次没跑成」的说明，这一次真跑起来了，
     /// 留着旧说明会让界面同时说「在跑」和「跳过了」。
@@ -472,9 +478,9 @@ impl Db {
         Ok(())
     }
 
-    /// 给定时任务**绑定**会话（**仅测试**：生产路径的绑定只发生在
+    /// 给定时任务**绑定**会话（**仅测试**：生产路径的会话记录只发生在
     /// [`Db::record_schedule_fired`] 里，与 run id 一起写——两次写会让「绑定成功了
-    /// 但记账失败」留下一条指向不存在 run 的行）。
+    /// 但记账失败」留下一条指向不存在 run 的行；生产触发已不再按 `session_id` 复用会话）。
     #[cfg(test)]
     pub fn bind_scheduled_session(&self, id: &str, session_id: &str) -> anyhow::Result<()> {
         let n = self.lock()?.execute(
@@ -485,7 +491,7 @@ impl Db {
         Ok(())
     }
 
-    /// 给定时任务建一条专属会话（标题由调用方给，与 `create_session` 的
+    /// 给定时任务**新建一条会话**（每次触发各建一条；标题由调用方给，与 `create_session` 的
     /// 「标题 = 目录名」不同：这一条要一眼看出它是哪个定时任务跑出来的）。
     pub fn create_scheduled_session(&self, cwd: &str, title: &str) -> anyhow::Result<Session> {
         let id = make_session_id(cwd);

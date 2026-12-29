@@ -1,5 +1,19 @@
 # 变更记录
 
+- **变更：定时任务每次触发都新建会话（不再续写旧会话）（2026-12-29）**。
+
+  以前 `scheduled_tasks.session_id` 被当作「该任务专属会话」：首次触发建出来，之后每次触发都复用它
+  （`engine::schedule::resolve_session` 直接返回该 id），于是一串轮次都堆在同一条会话里。现在每次到点 /
+  立即运行都**新建一条会话**（标题 `定时 · <标题>`，cwd 取任务当前值），旧会话保留为历史、不再被续写；
+  `session_id` 改为「最近一次触发新建的会话」（DB 列、API DTO 与解析不变，向后兼容，不参与会话选择）。
+  「不叠加」判据改看该任务上一次的 run 是否仍 `pending` / `running`（`last_run_id`），不再看目标会话
+  是否空闲；`run_schedule_now` 同一判据 → 409。为此 `trigger` 加进程内锁 `trigger_lock`：锁内重读
+  最新任务行 → 判忙 → 建会话 → 建 run → `record_schedule_fired`（记账下沉进 `trigger`，签名多
+  `next_run_at: Option<u64>`：到点传 `Some(next)`、立即运行传 `None` 保持排期），避免并发双跑与旧快照
+  覆盖排期。测试：新增/改写 `每次触发都新建会话且旧会话不再被续写`、`trigger内部记账_推进排期与保持排期`、
+  `过期快照触发也必须重读最新行判忙`、`立即运行每次都新建会话且忙时返回409`（反向对照：改回复用
+  `task.session_id` / 去掉锁内重读 → 判定变红）。文档：`docs/CONFIGURATION.md` §2.16。
+
 - **变更（整体替换）：`/goal` 持久目标改为 QwenLM/qwen-code Goal 系统（2026-12-28）**。
 
   旧 Qoder 复刻版（`session_goals` 单行表、Stop hook 同 run 折返、`create_goal`、`budget_limited`、
