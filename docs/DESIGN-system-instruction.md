@@ -23,7 +23,8 @@
    memory.rs  ─── 记忆索引行（文件名 + 体积 + 触发条件；正文不进提示词）
    prompt::render::env_text(cwd, model, shell) ── cwd / OS / 实测 shell 的命令与编码口径 / 本轮模型
         ↓
-   SYSTEM_TEMPLATE（minijinja，六个标签）→ render() → system 全文
+   SYSTEM_PARTS（六个 minijinja 模板片段）→ render_with_sections → system 全文
+   （SYSTEM_TEMPLATE 是同一批字面量的整份拼法，render() 供测试对拍）
 
                  ┌─ 按需（模型自己决定读不读）─────────────┐
    <capabilities>：可用知识库清单 + 可按需加载的 MCP server      │
@@ -152,7 +153,7 @@ SYSTEM_TEMPLATE                    装配模板（六个标签：base / role / r
 
 `prompt::rules::builtin.rs::BASE_SYSTEM_RULES` 用 `concat!` + `include_str!` 把六份基础规则拼成一份，
 由 `engine::agent::system_assembly::render_system` 填进 `base` 变量。它**不经过** `prompt::rules::render_for_prompt`
-——后者只装 `AGENTS.md` / 全局规则 / 工作区规则 / 机制说明。角色文件替换 role 段，碰不到 base 段：
+——后者只装 `AGENTS.md` / 全局规则 / 工作区规则（机制说明是独立变量 `MECHANISM`，模板把 `{{ mechanism }}` 放在 `<rules>` 标签内）。角色文件替换 role 段，碰不到 base 段：
 优先级「内置基础规则 > 项目 `AGENTS.md` > 角色专属指令」是结构保证，不是文案约定。
 
 **身份正文于 2026-11-29 整份替换**：操作者要求把 Pi 的 `APPEND_SYSTEM.md` 移植为 Coder 的
@@ -180,8 +181,8 @@ SYSTEM_TEMPLATE                    装配模板（六个标签：base / role / r
 
 **字数 / 体积不设上限**（2026-11 操作者要求整族删除）：system 全长、
 alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条棘轮与 `contextBudget` 门禁均已随旧树删除。
-记忆条数无上限（`MAX_MEMORY_ITEMS` 已删）；每条写 `description` 是索引行的检索键（缺了索引行照实写
-「（无 description，按需自行判断）」）——**当前没有**机械门禁强制它。
+记忆条数无上限（`MAX_MEMORY_ITEMS` 已删）；每条写 `description` 是索引行的检索键（缺了回退正文首行；
+正文也为空才照实写「（无 description，按需自行判断）」）——**当前没有**机械门禁强制它。
 
 **没有运行期磁盘载体**（内置正文是源码里的 `.md` 资源，经 `include_str!` 编进二进制，无落盘副本）、
 不参与规则层叠、不可被文件覆盖。
@@ -284,7 +285,7 @@ alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条棘轮与 `cont
 改 polish 渲染档时必须人工确认它仍走全量那两个函数。
 
 全量档有一条不显眼的前提：**输出顺序必须确定**。`memory::render_full_for_prompt` 按
-`path` 字典序排（不是 `MemoryItem::score` 的层 + mtime），因为这笔上下文是十几万 token，
+`path` 字典序排（不是按层或 mtime——`MemoryItem` 也没有 `score` 字段），因为这笔上下文是十几万 token，
 而上游前缀缓存按**逐字节前缀**命中——顺序随文件 mtime 抖一次，整份 prefill 重算
 （实测同一份上下文：顺序稳定时第二次 4.0s，随机顺序时 59.1s）。
 护栏：`memory::tests::全量渲染逐字稳定且与mtime无关`。
@@ -338,7 +339,7 @@ Zoo-Code `customModes` 解析（原 `roles/import.rs`）、导入/导出/删除�
 
 ### 7.3 不重建旧 `mode` / 多角色轴
 
-旧的多模式系统已于 2026-10-22 整份删除（见 §9），API 上的 `mode` 字段至今**非空即 400**。
+旧的多模式系统已于 2026-10-22 整份删除（见 §9）；API 请求里早已没有 `mode` 字段（`ChatReq` 只有 `session_id` / `content` / `images`）。
 旧的成员子会话、`team_*` 工具、验收轮与编排端点已于 2026-11-28 整份删除；**它们没有恢复**。
 当前存在的是另一条通道：`request_teammate` 把任务派给**独立会话**里的队友，带自己的六个
 工具与名册（`DESIGN-subagent.md`）；`orchestrator` 是能使用这些工具的入口角色。**角色本身是

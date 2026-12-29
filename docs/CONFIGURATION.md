@@ -505,7 +505,8 @@ system 消息 = 六个 minijinja 模板片段（prompt::builtin::SYSTEM_PARTS；
 
 #### 1.4.1 内置系统指令（代码常量）
 
-内置正文是 `crates/app/src/prompt/builtin.rs` 里的**常量**；身份正文经 `include_str!` 取自同目录的
+内置正文主要是 `crates/app/src/prompt/builtin.rs` 里的**常量**（`DEFAULT_ROLE` / `MECHANISM` / `SYSTEM_PARTS` /
+`SYSTEM_TEMPLATE`）与 `crates/app/src/prompt/rules/builtin.rs` 的 `BASE_SYSTEM_RULES`；身份正文经 `include_str!` 取自同目录的
 `prompt/builtin/Default.md`（2026-11-29 整份移植 Pi 指令），不落盘副本、不参与规则层叠：
 
 | 常量 / 文件 | 用途 |

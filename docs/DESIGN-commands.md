@@ -53,16 +53,16 @@ when: 用户提出新功能或行为变更（含「我想添加 xxx」「加一�
 ### 2.3 两个入口共用一份定义（不各写一遍）
 
 - **模型入口**：`use_command` 工具（工具描述里写明「主要用法是主动路由」）。
-- **人的入口**：输入区 `/命令名`，经 `augment_with_mode` 把指引正文注入该条消息；补全候选来自
+- **人的入口**：输入区 `/命令名`，经 `augment_user_content`（`engine::agent::augment`）把指引正文注入该条消息；补全候选来自
   `GET /api/commands`，与 `use_command` 读的是同一份 `commands::collect` 结果。
 
-「人机双入口读出同一份正文」有测试守着（逐字比对两条路径注入的正文）。
+两条路径读同一份 `commands::collect` 结果（**无独立用例**：旧文档引用的 `人机双入口读出同一份正文` 在当前树已不存在）。
 
 ### 2.4 同名时技能优先
 
 用户在某模式下放一份与自己项目相关的同名技能（如 `demo`），意图就是「用我这份」——
 技能是**用户自己的**工作流。因此 `/name` 先查技能、再查命令。
-反向对照：把判定改成「命令优先」，`同名时技能优先于命令` 即红。
+（**无独立用例**：旧文档引用的 `同名时技能优先于命令` 在当前树已不存在；判定在 `augment` 里：`skill_hit` 命中就不查命令。）
 
 ### 2.5 闸门：判据唯一实现 `commands::available`
 
@@ -92,7 +92,7 @@ when: 用户提出新功能或行为变更（含「我想添加 xxx」「加一�
 | 端点 | `GET /api/commands?cwd=`（全量 + `when` + `source` + 两个目录路径） |
 | `<capabilities>` 段 | 标题「可用命令」，每轮由 `engine::agent::capabilities_text` 注入，门见 §2.6 |
 | 人的入口 | `engine::agent::augment_user_content`（`/命令名` → 注入指引 + 保留命令后的文本） |
-| 前端 | `frontend/src/features/chat/Composer.tsx` 的 `/` 命令补全候选（逻辑内联；当前只有一组命令，不显示「流程命令」分组标题，也不列技能） |
+| 前端 | `frontend/src/features/chat/Composer.tsx` 的 `/` 补全候选：并发拉 `GET /api/commands` 与 `GET /api/skills`，合并 skillItems / commandItems（同名按技能优先去重）+ `/goal` 候选，截前 12 条；无分组标题 |
 
 ## 4. 边界（不得过度声称）
 
