@@ -293,7 +293,7 @@ pub fn tail_bytes(s: &str, max_bytes: usize) -> String {
 /// 自带上限、因此**不需要**统一裁剪的工具（规范名）。
 ///
 /// 判据下沉在这里而不是 `agent::tool_names`：`tools::mod::results_to_json` 也要用它，
-/// 而 `tools` 不能反向依赖 `agent`（`frontend/gates/archEdges.test.mjs` 会判红）。
+/// 而 `tools` 不能反向依赖 `agent`（成环红线；原 `archEdges.test.mjs` 已删，当前无机械门禁）。
 /// 名字容错（模型幻觉出的 `Read-File` 之类）仍在 agent 层归一后再问这里。
 ///
 /// # 放行的前提是「它自己有上限」——清单里每个名字都要能指出那一处在哪

@@ -20,7 +20,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/agents/:id/body", get(agents::agent_body))
         // 单会话读：**只有 DELETE**。`GET /api/sessions/:id` 已删除——它曾是给
         // 「当前会话是否还在列表里」做的探针，而列表 DTO 与它同形，前端从列表就能
-        // 回答同一个问题（`routeCoverage` 会把「后端有、前端零调用点」判红）。
+        // 回答同一个问题（`frontend/gates/routes.test.mjs` ② 会把「后端有、前端零调用点」判红）。
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/sessions/:id/model", post(set_session_model))
         // 会话级思考等级覆盖（输入区模型弹窗的「思考强度」）：空串 = 清除、回退模型级/全局。
@@ -160,9 +160,9 @@ pub fn router() -> Router<SharedState> {
         .route("/api/rules", get(list_rules))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
-        // 单目录浏览：**保留但不接前端**——`routeCoverage.test.mjs` 的 EXEMPT 里有一条
-        // 写明了理由（当前 UI 只用系统对话框选择工作区）。删它会同时删掉白名单那一条；
-        // 接它则等于给一个「文档说能用、界面里找不到」的端点补入口，两件事都不该顺手做。
+        // 单目录浏览：前端 `WorkspacePicker` 用它验证路径栏手输的目录是否存在
+        // （`frontend/src/features/sidebar/WorkspacePicker.tsx`）；
+        // `frontend/gates/routes.test.mjs` ② 要求每条后端路由都有真实前端调用点或写进 EXEMPT。
         .route("/api/dirs", get(list_dirs))
         .route("/api/paste", post(save_paste))
 }

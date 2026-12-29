@@ -590,8 +590,8 @@ pub(in crate::api::routes) fn compact_error_status(e: &anyhow::Error) -> StatusC
 /// 拒收未知字段把这类「契约漂移」从静默变成 422：客户端要么改对，要么立刻看见。
 /// 代价是前端**不得**把 `GET /api/settings` 的响应原样回传（那里面还有
 /// `model_purposes` / `model_references` / `thinking` / `lan_urls` 等派生只读字段）。
-/// 那一侧由 `frontend/gates/settingsContract.test.mjs` 把守：它从本结构体解析字段集，
-/// 与前端 `SettingsPatch` 逐项双向比对（少一个/多一个都红）。
+/// 前端 `SettingsPatch`（`frontend/src/api/types.ts`）需与本结构体字段集保持同步；原
+/// `frontend/gates/settingsContract.test.mjs` 已随 2026-12 前端重写删除，当前无机械门禁。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::api::routes) struct SettingsPut {

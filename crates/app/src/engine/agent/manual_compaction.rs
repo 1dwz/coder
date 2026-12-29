@@ -51,9 +51,9 @@ use std::time::{Duration, Instant};
 /// - 迟到的响应比明确的失败更糟：hyper 在客户端断开时丢弃 handler future，
 ///   于是用户既没拿到结果、库里也什么都没变，却花掉了一次完整的上游调用。
 ///
-/// 与前端 `api.COMPACT_TIMEOUT_MS` 的关系是**契约**：客户端必须更晚到期，
-/// 这样 HTTP 504 才发得出去。两侧大小关系由 `gates/compactContract.test.mjs` 把守
-/// （判据实现共享在 `gates/timeoutContract.mjs`）。
+/// 与前端超时的关系曾是**契约**：客户端必须更晚到期，这样 HTTP 504 才发得出去。
+/// 原 `gates/compactContract.test.mjs`（判据实现共享在 `gates/timeoutContract.mjs`）已随
+/// 2026-12 前端重写删除，当前无机械门禁——新版前端 `api.compactNow` 未设客户端超时。
 ///
 /// 取 120s 的依据：本机 485k token 的摘要实测 19.1s，留约 6 倍余量；
 /// 再久就该让用户重试或换模型，而不是让他对着一个不动的按钮等下去。

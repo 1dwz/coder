@@ -582,7 +582,7 @@ pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result
 /// 只报「N 个会话指定」而不列会话 id：设置页那行提示要短，且 id 对用户无意义。
 ///
 /// 由**调用方**传入（而不是这里自己去读）：`session_models` 依赖 `settings::kv`，
-/// 反过来引用会把两个顶层模块连成环（`archAcyclic.test.mjs`）。
+/// 反过来引用会把两个顶层模块连成环（原 `archAcyclic.test.mjs` 已删，当前无机械门禁）。
 pub fn references(
     db: &Db,
     session_models: &std::collections::BTreeMap<String, String>,

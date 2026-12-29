@@ -278,7 +278,8 @@ fn start_new_round(
     //
     // 为什么经 `RunManager` 而不直接调 `crate::engine::agent::spawn_run`：子代理模块也回注
     // （`subagent::on_child_finished`），而 `agent` 已经依赖 `subagent`——这里直接反向调用
-    // 会把 `agent ⇄ background_inject ⇄ subagent` 连成一个环（`archAcyclic.test.mjs` 红线）。
+    // 会把 `agent ⇄ background_inject ⇄ subagent` 连成一个环（成环红线；
+    // 原 `archAcyclic.test.mjs` 已删，当前无机械门禁）。
     if !state.runs.spawn_run(&run.id) {
         tracing::error!(
             %what, session = %session_id, run = %run.id,

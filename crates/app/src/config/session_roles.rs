@@ -43,7 +43,8 @@ pub fn effective(db: &Db, session_id: &str) -> String {
 ///
 /// 为什么住这里而不是 `roles`：解析需要「会话绑定 → 全局默认」这条链，而
 /// `session_roles` 本来就依赖 `roles`；把函数放回 `roles` 会让两个模块成环
-/// （`archAcyclic` 实测会红）。`None` 分支只是「没有会话上下文」时读全局默认。
+/// （实测会成环；原 `archAcyclic.test.mjs` 已删，当前无机械门禁）。
+/// `None` 分支只是「没有会话上下文」时读全局默认。
 pub fn effective_role(db: &Db, session: Option<&str>) -> Option<crate::prompt::roles::Role> {
     let id = match session.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => effective(db, id),

@@ -220,7 +220,7 @@ pub const SUBAGENT_RESULT_MESSAGE_KIND: &str = "subagent_result";
 ///
 /// **常量住 db 而不是 `crate::engine::subagent`**：交付裁定是持久层的事（跨进程有效），
 /// 而 `subagent` 模块依赖 `db`。常量放在上层模块会让 `db ⇄ subagent` 成环
-/// （`archAcyclic.test.mjs` 的红线）。
+/// （成环红线；原 `archAcyclic.test.mjs` 已删，当前无机械门禁）。
 pub const SUBAGENT_DELIVERY_KEY_PREFIX: &str = "subagent_delivery:";
 
 /// 规则 `globs` 判定回溯的工具消息条数上限。

@@ -28,8 +28,8 @@ mod tool_registry;
 mod files;
 
 // 子模块：本模块只留子模块声明、`Assets` 与路由装配。
-// `table.rs` 是唯一装配点（条数写在它的头注释里，门禁 `routeCoverage` 拿它核对——
-// 这里不再抄一份数字：抄一份就会漂，实测这里曾写 68 而表里已是 70）。
+// `table.rs` 是唯一装配点（条数写在它的头注释里；`frontend/gates/routes.test.mjs` 也以它为
+// 唯一判据来源——这里不再抄一份数字：抄一份就会漂，实测这里曾写 68 而表里已是 70）。
 // handler 段用 `pub(in crate::api::routes) use self::x::*`：兄弟模块之间只能经父模块的
 // **已提级绑定**互相看到（私有绑定对后代可见、对兄弟不可见——P4 的结论）。
 mod agents;

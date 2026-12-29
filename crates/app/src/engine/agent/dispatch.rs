@@ -101,7 +101,7 @@ pub(super) async fn run_dispatch(state: SharedState, run_id: String) -> Option<S
     match state.db.update_run_status(&run_id, "running") {
         Ok(true) => {}
         Ok(false) => {
-            // 三态分开：`Err` 不得塌成「没有这一行」（dbWriteDiscipline.test.mjs 把守）。
+            // 三态分开：`Err` 不得塌成「没有这一行」（原 dbWriteDiscipline.test.mjs 已删，当前无机械门禁）。
             let now = match state.db.get_run(&run_id) {
                 Ok(Some(r)) => r.status,
                 Ok(None) => "任务已不存在".to_string(),

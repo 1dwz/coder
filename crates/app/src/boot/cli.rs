@@ -145,8 +145,9 @@ mod tests {
     /// 断言只守**形态**（`X.Y.Z`），不守具体主版本号：此前这里写的是 `v.starts_with("1.")`，
     /// 于是 2.0.0 发布时这条门禁把「正常的发版动作」报成「忘了改 Cargo.toml」——
     /// 一条把过期假设写成不变量的用例，每次大版本升级都会红一次，然后被人顺手改掉，
-    /// 判据于是形同虚设。真要守「谁在当真」，那是 `versionSync` 门禁的事
-    /// （它核对 package.json / package-lock.json 是否跟 Cargo.toml 一致）。
+    /// 判据于是形同虚设。真要守「谁在当真」，原来那是 `versionSync` 门禁的事
+    /// （核对 package.json / package-lock.json 是否跟 Cargo.toml 一致）——该门禁已随 2026-12
+    /// 前端重写删除，当前无机械门禁。
     #[test]
     fn 版本号来自Cargo元数据() {
         let v = env!("CARGO_PKG_VERSION");

@@ -30,7 +30,7 @@ pub(super) fn fill_busy_teammate(
     else {
         return;
     };
-    // DB 读不得把 `Err` 与 `Ok(None)` 塌成同一种结果（`frontend/gates/dbWriteDiscipline.test.mjs`）：
+    // DB 读不得把 `Err` 与 `Ok(None)` 塌成同一种结果（原 `frontend/gates/dbWriteDiscipline.test.mjs` 已删，当前无机械门禁）：
     // 读不到就如实缺 `status`，但日志里必须留下痕迹。
     let status = match state.db.get_run(&run_id) {
         Ok(r) => r.map(|r| r.status),
@@ -44,7 +44,7 @@ pub(super) fn fill_busy_teammate(
 
 /// 读队友最近一次任务的 `(run_id, status)`；读不到时如实缺省并告警。
 ///
-/// `Err` 与 `Ok(None)` 不得塌成同一种结果（`dbWriteDiscipline`）：两种调用方（忙回执 / 插话回执）
+/// `Err` 与 `Ok(None)` 不得塌成同一种结果（当前无机械门禁）：两种调用方（忙回执 / 插话回执）
 /// 都靠它区分「读失败」与「没有任务」，而回执里宁可缺字段，也不许把「读不到」写成「没在跑」。
 pub(super) fn latest_run_of(
     state: &SharedState,

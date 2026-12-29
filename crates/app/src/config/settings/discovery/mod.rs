@@ -6,7 +6,8 @@
 //! 发现结果要变成 [`ModelCfg`] 并写回 `llm_models`，而 `ModelCfg` 属于 `settings`。
 //! 若把本模块放在 `llm` 下，`llm` 就要 `use crate::config::settings::ModelCfg`，而 `settings`
 //! 本来就依赖 `llm`（`ModelCfg::thinking_plan` 调 `crate::model::thinking`、`to_llm_config`
-//! 调 `crate::model::llm::LlmConfig`）——两个顶层模块就此成环，`archAcyclic.test.mjs` 当场红。
+//! 调 `crate::model::llm::LlmConfig`）——两个顶层模块就此成环（原 `archAcyclic.test.mjs` 已删，
+//! 当前无机械门禁）。
 //! 依赖方向只能是一个：`settings → llm`。
 //!
 //! # 为什么需要

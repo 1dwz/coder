@@ -1,6 +1,6 @@
 //! 队友六个工具的定义（由 `tools::assembly::append_subagent_defs` 条件性追加）。
 //!
-//! 2026-12 从 `subagent.rs` 切出：`frontend/gates/fileSize.test.mjs` 的单文件上限是 1200 行，
+//! 2026-12 从 `subagent.rs` 切出：后端单文件上限是 1200 行（按评审；原 `fileSize.test.mjs` 已删），
 //! 而工具定义是一整块「只描述、不执行」的声明，与执行逻辑没有共享的可变状态——切开之后
 //! 两个文件都能一句话说清职责。**只搬位置，语义一行未改**：判据是切分前后
 //! `cargo test -p app --lib subagent::tests` 的 `test result: ok. N passed` 里 N 逐字相等。

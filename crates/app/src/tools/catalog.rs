@@ -2,8 +2,9 @@
 //!
 //! 「本轮该下发哪些工具」的**唯一**装配路径在这里；「允不允许执行」的唯一判据在
 //! [`crate::tools::pipeline`]，两者必须走同一份判据（见该模块文档的历史教训）。
-//! 本模块反向依赖若干工具定义所在的模块（登记在 `frontend/gates/archEdges.test.mjs`
-//! 的已知架构债），新增反向依赖前先读那份登记表。
+//! 本模块反向依赖若干工具定义所在的模块（已知架构债；原 `frontend/gates/archEdges.test.mjs`
+//! 的登记表已随 2026-12 前端重写删除，当前无机械门禁），新增反向依赖前先确认
+//! 有没有不动依赖方向的落点。
 
 use std::sync::{Arc, Mutex};
 
@@ -38,7 +39,7 @@ pub fn split_external_full_name(
 }
 
 /// 拼出外部工具全名 `<prefix><来源><separator><工具>`；与 [`split_external_full_name`]
-/// 互为逆运算，必须同住一处共用前缀常量（判据见 `sharedImpl.test.mjs` 的「拼装侧」那条）。
+/// 互为逆运算，必须同住一处共用前缀常量（原 `sharedImpl.test.mjs` 已删，当前无机械门禁）。
 pub fn external_full_name(prefix: &str, source: &str, separator: &str, tool: &str) -> String {
     format!("{prefix}{source}{separator}{tool}")
 }
@@ -50,7 +51,7 @@ pub fn group_of(name: &str) -> &'static str {
         // 代码定位：只读、产出是「文件 + 行号」，归文件类（同上用字面量，避免顶层层间加边）。
         "locate_code" => "文件",
         // AHK 静态诊断：只读、输出是一张文件清单——与文件类工具同类
-        // （子串匹配而不是引用常量：`tool_catalog → tools` 是登记在案的架构债，
+        // （子串匹配而不是引用常量：`tool_catalog → tools` 是既有的架构债，
         // 不再加一条反向边）。
         "ahk_diagnostics" => "文件",
         "run_command" | "background_run" | "background_wait" | "background_output"

@@ -152,8 +152,9 @@ impl Db {
 
     /// 子代理某次工具调用的结果原文（按 `tool_name` 取**最后一条**），没有则 `None`。
     ///
-    /// 为什么不在这里写死工具名：`db` 是基础层，**不得依赖领域层**（`archEdges.test.mjs`
-    /// 的红线）。工具名是业务契约，由调用方（`crate::engine::subagent`）传入——它才认识
+    /// 为什么不在这里写死工具名：`db` 是基础层，**不得依赖领域层**（成环红线；
+    /// 原 `archEdges.test.mjs` 已删，当前无机械门禁）。工具名是业务契约，由调用方
+    /// （`crate::engine::subagent`）传入——它才认识
     /// `crate::engine::finish::TOOL_NAME`。
     ///
     /// 为什么必须单独读结论卡（2026-12 真实任务实测）：子代理常常**只调 `finish_task` 交付**、
