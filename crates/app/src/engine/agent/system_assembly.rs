@@ -109,8 +109,9 @@ fn minimal_system(
 ///
 /// `state` / `session` 是 `<capabilities>` 段的来源：技能清单与 lazy MCP 清单要按会话解析
 /// （`skills::resolve_scope` / `mcp.loadable_servers` 都带 cwd 与会话），
-/// 而 `instruction`（= 未渲染的角色正文）是「要不要列命令清单」的判据
-/// ——**判据用指令模板，不用渲染后的 system**，否则规则里提一句 `use_command` 就会误点亮。
+/// 而 `instruction`（= 未渲染的角色正文 + `.coder/append_system.md` 追加段）是
+/// 「要不要列命令清单」的判据——**判据用指令模板，不用渲染后的 system**，否则规则里提
+/// 一句 `use_command` 就会误点亮。
 /// 角色的两件事：正文与它来自哪里。合成一个参数是为了让 `render_system` 不再多一个位置参数
 /// （八个参数会触发 `too_many_arguments`，而它们本来就是同一件事）。
 pub(super) struct RoleInput<'a> {
@@ -140,7 +141,16 @@ pub(super) async fn render_system(
     let memory_items = crate::prompt::memory::collect(cwd);
     let memory = crate::prompt::rules::render_memory(&memory_items);
     let memory_root = crate::prompt::memory::root_dir(&memory_items);
-    let capabilities = capabilities_text(cwd, state, session, role_src).await;
+    // 命令清单段的注入判据挂在**指令模板**上（`prompt::commands::wanted_in_context`）：
+    // 角色正文与 `.coder/append_system.md` 追加段都算「指令文本」——项目把 `use_command`
+    // 的流程写在追加段里，与写在角色里同样要能点亮它（只传角色正文时它永远拿不到清单，
+    // 模型不知道命令存在，机制静默失效）。两段都用**未渲染**的原文：渲染后的 system 含
+    // AGENTS.md 与工作区规则，任何一句提到 `use_command` 都会误点亮。
+    let instruction = match append {
+        Some(extra) if !extra.trim().is_empty() => format!("{role_src}\n{extra}"),
+        _ => role_src.to_string(),
+    };
+    let capabilities = capabilities_text(cwd, state, session, &instruction).await;
     // 角色正文是用户写的角色文件，可能带模板片段（角色文件里的 `{{ env }}`）；
     // 内置 Default 是常量、不含模板语法，
     // 走同一个入口不会改变结果。
@@ -161,6 +171,11 @@ pub(super) async fn render_system(
     scope.model_name = &facts.model_name;
     scope.vision = facts.vision_attr();
     scope.role_source = role_input.source;
+    // 片段变量与主模板**同源同值**：除 `base` / `mechanism`（住在别的段里，故意留空）外，
+    // 角色片段写到的每个模板变量都必须拿到与整份模板渲染时相同的那份值。漏填的表现与
+    // `{{ cwd }}` 那次同形：渲染成功、值是空串，没有任何报错。
+    scope.memory_root = &memory_root;
+    scope.capabilities = &capabilities;
     let role = crate::prompt::render::render_fragment(role_src, &scope);
     let vars = crate::prompt::render::SystemVars {
         // 基础规则是唯一**先于角色**下发的段：任何角色文件都替换不到它。
@@ -218,9 +233,10 @@ pub(super) async fn render_system(
 /// `mcp_reconnect` / `use_command`），必须先确认它真的会下发——否则就是「提示词叫他调、
 /// 下发的 tools 里却没有」的自相矛盾。
 ///
-/// `instruction` 是本轮的**角色指令**（模板的 `role`，**未渲染**）：命令清单按
-/// 「指令是否引用了命令机制」决定要不要列。**判据不能用渲染后的 system**——
-/// 渲染结果里含 AGENTS.md 与工作区规则，工作区里任何一句提到 `use_command` 都会点亮这道门。
+/// `instruction` 是本轮的**指令模板**（角色正文 + `.coder/append_system.md` 追加段，
+/// **均未渲染**）：命令清单按「指令是否引用了命令机制」决定要不要列。
+/// **判据不能用渲染后的 system**——渲染结果里含 AGENTS.md 与工作区规则，
+/// 工作区里任何一句提到 `use_command` 都会点亮这道门。
 ///
 /// # 为什么搬进 system 而不再住首轮 user 消息
 ///

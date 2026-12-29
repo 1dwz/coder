@@ -307,6 +307,119 @@ async fn 角色片段能取到与环境段同一份事实() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// 角色片段拿到的 `memory_root` / `capabilities` 与主模板**同源同值**（不是空串）。
+///
+/// 守的失败模式：`with_builtins` 把这两个变量留成空串，而 `render_system` 只给片段补了
+/// `env` 那一族单变量——角色文件写 `{{ memory_root }}` 渲染成功、值是空串（`SemiStrict`
+/// 只在**未定义**时报错，定义成空串照样沉默），与 `{{ cwd }}` 那次失配同形：没有任何报错。
+///
+/// 判据取「值等于事实」而不是「非空」：`{{ memory_root }}` 必须等于 `<memory path="…">`
+/// 属性里的那份，`{{ capabilities }}` 必须等于 `<capabilities>` 段的正文。
+///
+/// 反向对照：把 `render_system` 里 `scope.memory_root = &memory_root;` 那一行删掉 →
+/// 第一条断言红。
+#[tokio::test]
+async fn 角色片段的记忆根与能力段与主模板同值() {
+    let ws = crate::test_support::fresh_temp_dir("agent-system-frag-more-vars");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-system-frag-more-vars-data");
+    let db = crate::test_support::open_db(&crate::test_support::fresh_temp_dir(
+        "db-agent-system-frag-more-vars",
+    ));
+    let (state, _data) = crate::test_support::state("agent-system-frag-more-vars-state");
+
+    // 造一份工作区记忆：`memory_root` 有真值，空串才能与「没填」区分开。
+    std::fs::create_dir_all(ws.join(".coder/memory")).unwrap();
+    std::fs::write(
+        ws.join(".coder/memory/memo.md"),
+        "---\ndescription: 探针\n---\n记忆正文。\n",
+    )
+    .unwrap();
+
+    let data = std::path::PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap());
+    std::fs::create_dir_all(data.join("Agents")).unwrap();
+    std::fs::write(
+        data.join("Agents/fragvars.md"),
+        "MEMROOT=[{{ memory_root }}]\nCAPS=[{{ capabilities }}]\n",
+    )
+    .unwrap();
+    crate::prompt::roles::select(&db, "fragvars").unwrap();
+
+    let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+
+    let root = ws
+        .join(".coder/memory")
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert!(
+        got.contains(&format!("MEMROOT=[{root}]")),
+        "角色片段的 {{{{ memory_root }}}} 没拿到 `<memory path>` 那份值: {got}"
+    );
+    // 能力段正文里必有的段名（`None` 会话按主会话处理，可派发角色清单恒在）。
+    assert!(
+        got.contains("CAPS=[## 可派发的角色"),
+        "角色片段的 {{{{ capabilities }}}} 没拿到 `<capabilities>` 段那份正文: {got}"
+    );
+    // 主模板里那两份值确实在场（不是「两处都空」的假对照）。
+    assert!(
+        got.contains(&format!("path=\"{root}\"")),
+        "`<memory path>` 属性没拿到记忆根: {got}"
+    );
+    crate::prompt::roles::select(&db, crate::prompt::roles::DEFAULT_ID).unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 命令清单段的注入判据看**指令模板**：`.coder/append_system.md` 里写 `use_command`
+/// 与写在角色正文里同样要能点亮它。
+///
+/// 守的失败模式（2026-12）：`capabilities_text` 只收到角色正文（`role_src`），追加段里
+/// 声明的「命中触发条件时先 use_command 读指引」永远拿不到「可用命令」清单——模型不知道
+/// 命令存在，主动路由机制静默失效（而 `commands::wanted_in_context` 的注释写着
+/// 「项目还可在末尾追加 `.coder/append_system.md`，那时要不要这一段只有那份指令自己知道」）。
+///
+/// 反向对照：把 `render_system` 里拼指令模板那一步改回只传 `role_src` → 第一条断言红。
+#[tokio::test]
+async fn 追加段写use_command也会注入命令清单() {
+    let ws = crate::test_support::fresh_temp_dir("agent-append-command");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-append-command-data");
+    let db = crate::test_support::open_db(&crate::test_support::fresh_temp_dir(
+        "db-agent-append-command-data",
+    ));
+    let (state, _data) = crate::test_support::state("agent-append-command-state");
+    std::fs::create_dir_all(ws.join(".coder/commands")).unwrap();
+    std::fs::write(
+        ws.join(".coder/commands/demo.md"),
+        "---\ndescription: 演示流程\nwhen: 用户说要做某件多步的事\n---\n演示正文\n",
+    )
+    .unwrap();
+
+    // 前置：没有任何指令提到 `use_command` 时，清单段不注入（否则下面的亮灯不是它点亮的）。
+    let plain = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    assert!(
+        !plain.contains("## 可用命令"),
+        "没人提 use_command 时不应注入命令清单段: {plain}"
+    );
+
+    // 追加段（模板片段）里写了 use_command → 清单段必须进场，并逐条带触发条件。
+    std::fs::write(
+        ws.join(".coder/append_system.md"),
+        "命中触发条件时先调 use_command 读取完整指引。",
+    )
+    .unwrap();
+    let got = build_system_text(&db, &state, &cwd, None, None, &[]).await;
+    assert!(
+        got.contains("## 可用命令"),
+        "追加段写了 use_command，命令清单段必须进场: {got}"
+    );
+    assert!(got.contains("demo"), "清单必须列出实际命令: {got}");
+    assert!(
+        got.contains("用户说要做某件多步的事"),
+        "清单必须带 when 触发条件: {got}"
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 /// 只放 append 时保留内置模板，append 仍在末尾。
 #[tokio::test]
 async fn 只放追加文件时保留内置模板() {

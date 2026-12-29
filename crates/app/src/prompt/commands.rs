@@ -315,9 +315,11 @@ pub fn execute(cwd: &str, args: &serde_json::Value) -> ExecuteResponse {
 
 /// 该指令是否引用了命令机制（决定清单段是否注入，见 [`CONTEXT_MARKER`]）。
 ///
-/// 判据挂在**指令文本**上而不是某个固定提示词上：角色文件或追加段换成什么指令，这段就跟着走。
-/// 指令里没提命令机制时（内置身份只有一句话，不含命令机制）默认不注入；
-/// 文本里写了 `use_command` 才注入。
+/// 判据挂在**指令模板**上而不是某个固定提示词上：指令模板 = 角色正文 + 追加段
+/// （`.coder/append_system.md`），两段都拿**未渲染**的原文进来（渲染后的 system 含
+/// `AGENTS.md` 与工作区规则，任何一句提到 `use_command` 都会误点亮）。角色或追加段
+/// 换成什么指令，这段就跟着走：指令里没提命令机制时默认不注入；文本里写了
+/// `use_command` 才注入。
 pub fn wanted_in_context(instruction: &str) -> bool {
     instruction.contains(CONTEXT_MARKER)
 }
