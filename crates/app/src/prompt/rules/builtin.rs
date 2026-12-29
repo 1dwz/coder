@@ -28,8 +28,10 @@
 //! | `base/tools.md` | 工具调用规范：批量、校验、重试、关键文件确认、防注入 |
 //!
 //! 判据一句话：**换掉 cwd 与角色仍然成立的写这里；只在本仓成立的写 `AGENTS.md`
-//! 或工作区规则。** 这条当前**没有机械判据**（原 `frontend/gates/builtinRuleScope.test.mjs`
-//! 已随 2026-12 前端重写删除），靠人工审；`prompt::builtin::tests::内置正文无红线`
+//! 或工作区规则。** 具体本仓字面量（`cargo test` / `crates/app` / `data.db` …）由
+//! `prompt::builtin::tests::内置正文不得出现本仓专属字面量` 拦已知名单；原
+//! `frontend/gates/builtinRuleScope.test.mjs` 已随 2026-12 前端重写删除，名单之外换一种
+//! 说法讲本仓内部的事仍靠人工审。`prompt::builtin::tests::内置正文无红线`
 //! 只管跨工作区不变的那三条（非空 / 无反斜杠 / 无时间词 / 无段标签）。
 //!
 //! # 改这份要重编部署

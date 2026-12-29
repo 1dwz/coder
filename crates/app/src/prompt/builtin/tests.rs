@@ -118,6 +118,66 @@ fn 内置正文不得自带段标签() {
     }
 }
 
+/// 内置正文不得出现**本仓专属字面量**：读者在别的工作区，本仓的路径 / 命令 / 常量对它是噪音。
+///
+/// 守的失败模式：`DEFAULT_ROLE`、六份 base 规则、`MECHANISM` 与内置角色正文随二进制发到
+/// **每个**工作区——多数时候那个工作区跟 coder 源码毫无关系，没有源码树、没有本仓的构建
+/// 脚本，也没有这里的工作区规则。正文里写一句 `cargo test`、一个 `crates/app` 路径或一个
+/// `data.db`，模型就会照它去跑、去读、去引用，然后全部扑空；而它每轮都在场，噪声成本也是
+/// 每轮都在付。原 `frontend/gates/builtinRuleScope.test.mjs` 已随 2026-12 前端重写删除，
+/// 本用例是它「具体字面量」那一半的 Rust 版。
+///
+/// 覆盖面：`all()`（`DEFAULT_ROLE` + 六份 base 规则 + `MECHANISM`）与
+/// `roles::list()` 里 `builtin == true` 的角色正文（`role.body`，即下发给模型的那一份）。
+///
+/// 改坏哪一处会红：在任一 base 文件（如 `rules/builtin/base/tools.md`）里写一句 `cargo test`
+/// → 本用例红并点名该载体与 `cargo test`。反向对照（已实测）：往
+/// `rules/builtin/base/tools.md` 塞一句 `cargo test` → 红，立刻还原后绿。
+///
+/// **它只拦字面量**：名单只用明确指向本仓的词（`cargo` / `npm` / `pip` 是包管理器名，
+/// `tools.md` 的软件包列举里本来就有，不能进名单）；换一种说法讲本仓内部的事
+/// （「构建脚本」「门禁」）仍拦不住，靠 `.coder/rules/内置规则维护.md`「换掉 cwd 仍成立吗」
+/// 那条人工判据。
+#[test]
+fn 内置正文不得出现本仓专属字面量() {
+    const REPO_LITERALS: [&str; 15] = [
+        "crates/app",
+        "cargo test",
+        "cargo clippy",
+        "cargo build",
+        "build.ps1",
+        "check.ps1",
+        "Cargo.toml",
+        "SCHEMA_VERSION",
+        "prompt::",
+        "engine::",
+        "platform::",
+        "frontend/",
+        "docs/DESIGN",
+        "data.db",
+        "7610",
+    ];
+    let _pin = crate::test_support::pin_data_dir("builtin-repo-literals");
+    let mut carriers: Vec<(String, String)> = all()
+        .into_iter()
+        .map(|(name, body)| (name.to_string(), body.to_string()))
+        .collect();
+    for role in crate::prompt::roles::list()
+        .into_iter()
+        .filter(|r| r.builtin)
+    {
+        carriers.push((format!("roles/{}.md", role.id), role.body));
+    }
+    for (name, body) in &carriers {
+        for bad in REPO_LITERALS {
+            assert!(
+                !body.contains(bad),
+                "内置正文 {name} 出现本仓专属字面量 `{bad}`：读者在别的工作区，本仓的路径 / 命令 / 常量只会让它照抄扑空"
+            );
+        }
+    }
+}
+
 /// 模板必须引用每一个内置变量：漏掉一个就等于那段正文写了却不下发。
 ///
 /// 反向对照：把 `{{ memory }}` 从 [`SYSTEM_TEMPLATE`] 里删掉，本用例即红。
