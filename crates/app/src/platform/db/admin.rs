@@ -387,7 +387,7 @@ impl Db {
             }
         }
         // 完整性校验同样独立成项：它的代价是扫全库，失败（如库被独占）不应
-        // 让上面四项的成果被看作没发生。`quick_check()` 把页级损坏折算为 `Ok(false)`（不是 Err），
+        // 让上面各回收项的成果被看作没发生。`quick_check()` 把页级损坏折算为 `Ok(false)`（不是 Err），
         // 只判 Err 会让真实损坏那一轮仍记成功；false 也必须进 failed。
         match self.quick_check() {
             Ok(true) => {}
