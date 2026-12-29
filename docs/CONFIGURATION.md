@@ -554,7 +554,8 @@ system 消息 = 一份 minijinja 模板（prompt::builtin::SYSTEM_TEMPLATE）把
   alwaysApply 规则合计 / `AGENTS.md` / 记忆索引体量四条棘轮已删除（原 `contextBudget.test.mjs`
   随旧树删除），`prompt::rules::collect` 不再截断正文，上下文段渲染（`prompt::system::render_sections`）
   不再因超预算丢弃段。
-  记忆**条数无上限**（`MAX_MEMORY_ITEMS` 已删），但每条必须有 `description`（Rust 测试守）；
+  记忆**条数无上限**（`MAX_MEMORY_ITEMS` 已删）；每条写 `description` 是索引行的检索键
+  （缺了回退正文首行，空正文才显式标「（无 description，按需自行判断）」；没有强制门禁）；
   名称 / 描述 / 摘要按字符截断只是单条索引槽宽。
 - **身份与基础规则分家**：`DEFAULT_ROLE` 只承载 Coder 人格与工程准则；
   执行纪律、安全边界、记忆 / 规则 / 子代理 / 工具协议住在 `prompt/rules/builtin/base/`
@@ -2097,8 +2098,9 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 **没有驱逐，就没有「写进去却不在索引里」这回事**；代价是索引随条目数增长，每轮都买一次 token，
 所以收拾旧条目只能靠写者主动做：合并同主题、删过程叙述、过期的就地改（见
 `prompt/rules/builtin/base/memory.md` 的 `Write triggers` 与 `Update and maintenance`）。
-`cargo test -p app --lib prompt::memory` 盯的是剩下那件事：每条都有 `description`
-（缺 description 时索引行回退到正文首行且**不剥 markdown**，`# 标题` 会连井号一起进提示词）。
+`cargo test -p app --lib prompt::memory` 盯的是索引行的取值与容错：缺 `description` 时回退到
+正文首行且**不剥 markdown**（`# 标题` 会连井号一起进提示词），正文也为空时才显式写
+「（无 description，按需自行判断）」。没有「每条必须写 description」的机械门禁。
 索引体量阀值与条数阀值均已按要求删除。
 行为口径是内置基础规则 `prompt/rules/builtin/base/memory.md`（短期 / 长期记忆、检索与写入触发、
 负结果怎么记、什么时候做成技能）与 `prompt/builtin/mechanism.md`（路径速查、元数据 frontmatter）。

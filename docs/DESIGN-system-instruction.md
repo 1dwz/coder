@@ -43,10 +43,11 @@
 
 主 agent **只有一条 system 装配路径**，且装配知识只在模板里：
 
-1. `prompt::builtin::SYSTEM_TEMPLATE` 是一份 minijinja 模板，把六个标签（`base` / `role` /
-   `rules` / `memory` / `capabilities` / `env`）装配成 system；`base` 是
-   `prompt::rules::builtin::BASE_SYSTEM_RULES`，**先于角色**下发，角色文件替换不到它；
-2. `prompt::render::render(template, vars)` 渲染整份模板，失败时退回固定拼接并 `error!`
+1. `prompt::builtin::SYSTEM_PARTS` 是六个段（`base` / `role` / `rules` / `memory` / `capabilities` /
+   `env`）的 minijinja 片段；`system_parts!` 宏用同一批字面量再拼出整份的 `SYSTEM_TEMPLATE`
+   （测试对拍用）。生产路径 `prompt::render::render_with_sections` 逐段渲染并报出各段字符数。
+   `base` 是 `prompt::rules::builtin::BASE_SYSTEM_RULES`，**先于角色**下发，角色文件替换不到它；
+2. `prompt::render::render(template, vars)` 是整份入口（对拍与自定义模板用），失败时退回固定拼接并 `error!`
    （空 system 会让模型完全失去约束，是最难发现的一类故障）；
 3. 身份只来自角色文件（`Agents/<id>.md`）或内置 Default，只替换 `role` 变量，其余变量照常注入；
 4. `.coder/append_system.md` 渲染后作为最后一个非空段追加。
@@ -179,9 +180,11 @@ SYSTEM_TEMPLATE                    装配模板（六个标签：base / role / r
 
 **字数 / 体积不设上限**（2026-11 操作者要求整族删除）：system 全长、
 alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条棘轮与 `contextBudget` 门禁均已随旧树删除。
-记忆条数无上限（`MAX_MEMORY_ITEMS` 已删），每条必须有 `description`（由 Rust 测试守）。
+记忆条数无上限（`MAX_MEMORY_ITEMS` 已删）；每条写 `description` 是索引行的检索键（缺了索引行照实写
+「（无 description，按需自行判断）」）——**当前没有**机械门禁强制它。
 
-**没有 `.md` 载体、不落盘副本、不参与规则层叠、不可被文件覆盖。**
+**没有运行期磁盘载体**（内置正文是源码里的 `.md` 资源，经 `include_str!` 编进二进制，无落盘副本）、
+不参与规则层叠、不可被文件覆盖。
 2026-10-23 之前它们是 `crates/app/resources/{prompt,rules}/*.md`（`include_str!` 内嵌），
 其中 `how-to-write-agent` 一份正文不在提示词里、靠启动时落盘到 `<数据目录>/builtin-rules/`
 供模型按路径读取。文件形态没换来任何可配置性——这些正文本来就随版本发布、不可被用户修改——
@@ -222,7 +225,7 @@ alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条棘轮与 `cont
 **宿主规则**形式回到 `coder-task-commitment.md`（勒索 / 加密器、木马、远控三类之外不设拒答）；
 2026-12 宿主规则层删除后，它回到了 `Default.md` 的「Scope of Task Rejections」一节；
 **2026-12 末随纪律一起搬到基础规则**。现在它在 `rules/builtin/base/rules.md` 的
-「Safety red lines」，`Default.md` 只留一句指向「built-in base rules」的说明
+「Safety red lines」，`Default.md` 只留一句指向基础规则的说明（「除基础规则列出的安全红线外……」）
 （原先那句 `the three exceptions named below` 会悬空——它指的是被搬走的节）。
 `身份段不含段头引用` 继续守着：身份段不得出现任何 `【…】` 段头
 引用——正文经 `include_str!` 进二进制，**不存在**「引用没定义」的落盘副本问题
@@ -240,7 +243,8 @@ alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条棘轮与 `cont
   同名覆盖不适用于这一条：规则名与根 `AGENTS.md` 重名的被 `read_rule_dir` 跳过并告警
   （否则 `.coder/rules/x.md` 写 `name: AGENTS.md` 会把恒全量的根文件静默顶掉）。
 - 记忆：工作区 `.coder/memory/` > 全局 `<数据目录>/memory/`；只注入介绍行，正文按需
-  `read_file`。渲染按层分组，组头给一次目录、条目只写相对文件名。
+  `read_file`。渲染按层分组：两层并存时才给组头（层名 + 目录），只有一层时目录由 `<memory path>`
+  属性给出、条目只写相对文件名。
 
 两者是两个独立变量（`rules` / `memory`），位置由模板定——旧实现在 Rust 里把记忆拼在规则
 之后（`render_project_context`），那是「装配在代码里」的形态，已随模板化删除。
@@ -255,7 +259,7 @@ alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条棘轮与 `cont
 | 进提示词 | `alwaysApply: true` 的**正文每轮全量** | 只有**介绍行**（层 + 体积 + 描述 + 正文首段摘要；行首是文件名，不在组目录下时才写完整路径） |
 | 膨胀的后果 | 每轮 token 直接变多；没有回收 | 每轮 token 变多（条数无上限、不再驱逐）；输出顺序与内容都逐字稳定 |
 | 过期时 | 读者按它执行，做错事 | 读者按它判断，判断错 |
-| 护栏 | 字数/体积/条数**均不设上限**（旧棘轮与 `contextBudget` 门禁已删）；跨载体逐句重复无机械门禁（原 `instructionDedup` 已删），靠人工审 | 每条必须有 `description`（Rust 测试）；跨引用靠人工审（原 `refIntegrity` 已删） |
+| 护栏 | 字数/体积/条数**均不设上限**（旧棘轮与 `contextBudget` 门禁已删）；跨载体逐句重复无机械门禁（原 `instructionDedup` 已删），靠人工审 | 无强制门禁（缺 `description` 时索引行照实标注）；跨引用靠人工审（原 `refIntegrity` 已删） |
 
 两条由此得出的硬口径（基础规则住 `rules/builtin/base/`、人格住 `Default.md`、机制说明住 `MECHANISM`，这里只讲**为什么**）：
 
@@ -395,7 +399,8 @@ Zoo-Code `customModes` 解析（原 `roles/import.rs`）、导入/导出/删除�
 
 - `GET /api/prompt?cwd=|session_id=`：主 agent 的 system + 首轮上下文 + `role_source`
   （**恒为字符串，不会是空串**：内置档是 `内置 ` + `roles::DEFAULT_NAME`，即 `内置 Coder`，
-  自定义角色是 `角色 <id>`）。响应还带 `sections`：各段字符数，第一段恒为 `base`。
+  自定义角色是 `角色 <id>`）。响应还带 `sections`：各段字符数，主会话第一段恒为 `base`
+  （定位子会话走最小 system，是 `role` + `env`；模板写坏退回兜底时是单段 `skeleton`）。
 
 `GET /api/prompt` 与运行**同源**：直接调 `engine::agent::build_system_prompt`，
 不另写装配，避免「预览说一套、实际发一套」。无 `session_id` 时没有「会话归属」可查：
