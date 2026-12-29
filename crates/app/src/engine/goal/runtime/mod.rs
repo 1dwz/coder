@@ -81,9 +81,9 @@ pub const STALE_GOAL_TURN_MESSAGE: &str = "Goal turn permit is no longer valid";
 /// 「证据型 tool result」（无进展计数排除它们；与 `tools.rs` 的工具名同值）。
 const GOAL_TOOL_NAMES: [&str; 3] = ["get_goal", "update_goal", "propose_goal"];
 
-/// `blocked` 提案的 verifier 判定策略：**唯一作者是 [`GOAL_BLOCKED_POLICY`]**（上游
-/// `blockedPolicy` 原文）。这里曾另存一份同字面量的私有副本 `BLOCKED_POLICY`——同一句
-/// 系统指令两个作者，改一处漏一处时 verifier 输入与测试各自自洽且不报错。
+// `blocked` 提案的 verifier 判定策略唯一作者是 `verifier::GOAL_BLOCKED_POLICY`（见上方 import）；
+// 这里曾另存一份同字面量的私有副本 `BLOCKED_POLICY`——同一句系统指令两个作者，改一处漏一处
+// 时 verifier 输入与测试各自自洽且不报错。
 
 /// 上游 `Number.MAX_SAFE_INTEGER`：量请求信封时用来替真实 `omitted` 占位的最坏值。
 const MAX_SAFE_INTEGER_AS_USIZE: usize = 9_007_199_254_740_991;
