@@ -76,11 +76,13 @@ pub const MAX_CUSTOM_CHARS: usize = 2000;
 /// 用户补充说明的字符上限。
 pub const MAX_NOTE_CHARS: usize = 2000;
 
-/// 等待用户回答的时限（秒）。超时即作废本次提问并让模型自行决策。
+/// 等待用户回答的**默认**时限（秒）。超时即作废本次提问并让模型自行决策。
 ///
 /// 取 30 分钟：人在场时足够从容（离开一会儿回来还能作答），而不在场的场景
-/// 不会让一个 run 空转一小时以上。**这个数字在工具描述里
-/// 由 `format!` 插入**，不另写一份字面量——描述与实际时限必须永远一致。
+/// 不会让一个 run 空转一小时以上。**它是设置项 `ask_timeout_secs` 的缺省值**——
+/// 实际时限由 [`setting_ask_timeout`] 读设置并钳制到
+/// [`ASK_TIMEOUT_MIN_SECS`]..=[`ASK_TIMEOUT_MAX_SECS`]；工具描述里插入的是「默认 N 分钟」，
+/// 不是「最长 N 分钟」（用户把设置改大以后「最长 30 分钟」就是假话）。
 pub const ANSWER_TIMEOUT_SECS: u64 = 1800;
 
 /// 提问超时的设置键（设置页可改，作用于普通对话）。
@@ -514,8 +516,10 @@ impl AskRegistry {
 
 /// `ask_user_question` 的工具定义（下发模型用）。
 ///
-/// 描述里的时限用 [`ANSWER_TIMEOUT_SECS`] 插值：描述与实际行为共用同一个常量，
-/// 改时限不会留下一条说谎的说明。
+/// 描述里的「默认时限」用 [`ANSWER_TIMEOUT_SECS`] 插值；**实际等待上限按设置项
+/// `ask_timeout_secs` 读**（缺省即该常量，钳制到 [`ASK_TIMEOUT_MIN_SECS`]..=[`ASK_TIMEOUT_MAX_SECS`]）。
+/// 所以描述写「由设置决定、默认 {m} 分钟」而不是「最长 {m} 分钟」——后者在用户改过设置后是假的
+/// （`timeout_message` 已按实际生效时限报，见那里）。
 pub(crate) fn tool_def() -> ToolSchema {
     let timeout_minutes = ANSWER_TIMEOUT_SECS / 60;
     ToolSchema {
@@ -535,7 +539,8 @@ pub(crate) fn tool_def() -> ToolSchema {
                  每个选项都要给 description（选它意味着什么、代价是什么）。可选的 preview（Markdown）\
                  会在用户选中该选项时展示，用于方案 / 代码对比（仅单选问题有效）。\
                  multiSelect=true 表示可多选（用于「要开哪些功能」这类互不排斥的选择）。\n\
-                 本工具会一直等到用户作答为止（最长 {m} 分钟），\
+                 本工具会一直等到用户作答为止（等待上限由设置项 `ask_timeout_secs` 决定，\
+                 默认 {m} 分钟，范围 10 秒–24 小时），\
                  或用户明确拒绝，或任务被取消。\
                  无人值守任务没有交互界面，调用会直接被拒绝。\n\
                  返回：用户的回答以「问题」=「回答」逐条回填；用户拒绝或超时则返回说明——\

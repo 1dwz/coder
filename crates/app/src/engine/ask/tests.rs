@@ -201,6 +201,19 @@ fn 工具定义与常量保持同步() {
         "工具描述必须写明真实时限: {}",
         def.description
     );
+    // 真实等待上限是设置项 `ask_timeout_secs`（缺省 30 分钟、钳 10 秒–24 小时，见
+    // `setting_ask_timeout`）——描述写「最长 30 分钟」在用户改过设置后就是假话。
+    assert!(
+        def.description.contains("ask_timeout_secs"),
+        "描述必须说明等待上限由设置项决定: {}",
+        def.description
+    );
+    assert!(
+        !def.description
+            .contains(&format!("最长 {} 分钟", ANSWER_TIMEOUT_SECS / 60)),
+        "描述不得把默认值说成「最长」: {}",
+        def.description
+    );
     // **分档说明必须只讲真实存在的那一档**：跨会话唤醒轮曾把时限钳到 120 秒，
     // 那个子系统已移除；描述里若仍写着「唤醒轮只有 N 秒」，模型会以为存在一个
     // 宿主从不下发的短时限、从而错判「用户只是慢」的边界。

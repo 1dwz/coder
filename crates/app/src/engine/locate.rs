@@ -397,25 +397,19 @@ impl Drop for Cleanup {
     }
 }
 
-/// 子会话的任务正文：只读定位、回一份 JSON。
+/// 子会话的任务正文：只读定位，回一份 JSON。
+///
+/// 流程（search_code → read_file → finish_task）与 JSON 模板**只住 `MINIMAL_SYSTEM` 一处**：
+/// 这里只给「这一次要查什么」与本次上限。此前 task_text 把同一套流程与 JSON 模板又写了一遍，
+/// 定位子会话的第一条 user 消息与它的 system 逐句重复（2026-12-29 审计）。
 fn task_text(question: &str, scope: Option<&str>, limit: usize) -> String {
     let scope_line = match scope {
         Some(s) => format!("范围：只看 `{s}` 这个子路径。"),
         None => "范围：整个工作目录。".to_string(),
     };
     format!(
-        "你在一个**只读**的定位子任务里：只找代码位置，不改任何文件，也不执行命令。\n\
-\n\
-问题：{question}\n\
+        "问题：{question}\n\
 {scope_line}\n\
-\n\
-做法：\n\
-1. 先用 search_code 找候选（符号名、拼法变体、调用点都试）。\n\
-2. 用 read_file（务必带 start_line / end_line，只读一小块）确认命中真的对。\n\
-3. 确认够了就停。\n\
-\n\
-最后调用 finish_task 收尾：把下面这份 JSON **原样**放进一个 text 块里（不要代码围栏、不要多余的话）：\n\
-{{\"summary\":\"一句话结论\",\"hits\":[{{\"path\":\"相对工作目录的路径\",\"start\":123,\"end\":200,\"symbol\":\"符号名或 null\",\"why\":\"为什么是它\",\"anchor\":\"start..end 里真实存在的一行原文\"}}]}}\n\
 \n\
 要求：最多 {limit} 条 hit；找不到就给 {{\"summary\":\"...\",\"hits\":[]}}；\
 anchor 必须是该区间里的真实一行（服务端会按原文校验，编的会被丢掉）。"

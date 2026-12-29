@@ -47,8 +47,10 @@ pub(crate) fn rebuild_messages_from_history(
     // 压缩落库时靠它把「被替换的后缀区间（位置）」翻译成真实的 DB 行 id 来打 superseded 标记。
     let mut msg_ids: Vec<Option<i64>> = vec![None];
 
-    // 上下文段（可用技能 / 项目规则）：作为**首轮 user 消息**注入并落库，
-    // 之后进入历史自然复用，不再重复。空则不发。
+    // 上下文段（`build_initial_context` 的产物：现在只剩「工作区目录不存在」通知）：
+    // 作为**首轮 user 消息**注入并落库，之后进入历史自然复用，不再重复；空则不发。
+    // （可用知识库 / lazy MCP / 可派发角色 / 可用命令四份清单已搬进 system 的
+    // `<capabilities>` 段，住 `system_assembly::capabilities_text`——不是首轮上下文段。）
     //
     // 判据：历史中已存在 `kind='context'` 的消息（或库里有）→ 已注入过，跳过。
     //
@@ -124,7 +126,9 @@ fn replay_history(
     }
 }
 
-/// 首轮动态上下文段（技能 / MCP / 工作区文件清单等）作为首轮 user 消息注入并落库。
+/// 首轮 user 上下文段（现在只剩「工作区目录不存在」这类一次性通知）作为首轮 user 消息
+/// 注入并落库。能力清单（可用知识库 / lazy MCP / 可派发角色 / 可用命令）已搬进 system 的
+/// `<capabilities>` 段（`system_assembly::capabilities_text`），不在这里。
 ///
 /// 判据用**结构化标记**（`kind='context'`）而非正文前缀嗅探：用户粘贴 `⟦ctx⟧` 开头的
 /// 文本不会被误判为「已注入」而让整段上下文被静默跳过。
@@ -156,7 +160,12 @@ fn inject_context_segment(
 /// 为什么是工具对而不是文字段：这段内容的用途就是「省掉模型先 `list_dir` 摸清结构的第一步」，
 /// 而模型自己调 `list_dir` 时拿到的是**工具结果**。把它写成一段散文会让模型面对两种形态的同源
 /// 信息（自己调一次得到的 JSON 行 vs. 上下文里的一段 markdown 列表），既占上下文又容易被忽略；
-/// 注入成工具对后，模型看到的与它亲自调用的结果**逐字同形**，且天然带 `tool_call_id` 配对。
+/// 注入成工具对后，模型看到的是同一种「工具结果」形态，且天然带 `tool_call_id` 配对。
+///
+/// **形态并不与真 `list_dir` 逐字同形**（2026-12-29 核对）：真 `list_dir` 每行是
+/// `{name,type,size}` JSON 对象，这里注入的是 `render_root_files` 的 markdown 列表
+/// （只有名字、目录带尾随 `/`、上限 200 条）。别把这里的注释当「格式已对齐」写。
+/// 兼容 `list_dir` 的调用名是为了让历史回放/配对照常工作。
 ///
 /// 落库成 `assistant(tool_calls) + tool(result)` 两行：历史重建时按真实工具调用回放，
 /// 与 `heal_orphan_tool_calls` / 压缩逻辑的既有配对假设一致（见 [`build_placeholders`]）。

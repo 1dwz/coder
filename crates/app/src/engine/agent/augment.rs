@@ -82,7 +82,7 @@ fn augment(scope: &crate::prompt::skills::Scope, cwd: &str, content: &str) -> St
                 }
                 (None, None) => {
                     extra.push_str(&format!(
-                        "\n\n[提示] 用户输入了 /{name}，但该知识库条目与命令都不存在（可用知识库与命令见系统提示清单），请向用户确认。"
+                        "\n\n[提示] 用户输入了 /{name}，但该知识库条目与命令都不存在（可用知识库见系统提示的「可用知识库」段；命令清单只在指令模板提到 use_command 时才会注入），请向用户确认。"
                     ));
                 }
             }
