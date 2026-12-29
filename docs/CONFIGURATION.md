@@ -2135,10 +2135,10 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止（Windows Job Object / Unix 进程组；取消/超时/drop 都回收整棵树，超时清理失败会在回执里注明）、stdin 支持、输出头尾截断 + 全量落盘、**剥除 ANSI 颜色转义**（命令输出里的控制序列不会进结果、不会落库）、可选 **`description`**（一句话说明，显示在命令卡折叠态替代命令原文；完整命令点开仍逐字可见）。`background_run` 同样支持 `description` |
 | `background_run` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id。**启动后不要求模型空等**：没人在等时任务进入终态会自动把结果回注所属会话（`kind='background_task'`，会话空闲自动开新轮）；只有后续步骤确实依赖它的输出时才 `background_wait`。**长任务（构建/测试/下载）一次等到终态**：`background_wait` 传 `timeout_secs=0`（等到任务结束，上限为任务剩余执行时限）或显式预计秒数 600–900，不要用默认 120s 对同一 `task_id` 反复轮询（每轮重等 = 一轮完整 LLM 请求）；等待超时返回的是进展读数而不是失败 |
 | `background_wait` / `background_output` / `background_kill` | 后台任务等待 / 读输出 / 终止。`background_wait` 默认等 120s、上限 86400s，**`timeout_secs=0` = 等到任务终态**（上限为任务剩余执行时限）；自己处理取消并先注销 waiter 再 settle（终态交付不因竞态丢失）；`background_output` 的 `read_mode` 只认 `head` / `tail`（省略 = `tail`）；**其他值报错并点名两个合法取值**，不静默按 `tail` 处理——否则拼错一次就会拿到**另一端**的输出，而回执里没有任何线索 |
-| `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
+| `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（等待上限由设置 `ask_timeout_secs` 决定，默认 30 分钟、范围 10 秒–24 小时），回答以工具结果回填（见 §6.3） |
 | `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status, blockedBy?}]` 整份替换上一份，空数组 `[]` 清空）。单项 `id` 必填、数组内唯一、≤500 字符；`status` 三态 `pending` / `in_progress` / `completed`（「最多一个 in_progress」是给模型的规范，不硬拒；`cancelled` 已删除）；`blockedBy` = 本项依赖的待办 id 列表——只能引用本清单 id、不得重复 / 自引 / 引用未知 id / 成环（Kahn 拓扑排序），坏输入整份拒绝（未知字段也拒）。旧清单仍有未完成项时，省略 `blockedBy` 会继承同 id 旧项的依赖（只保留新列表仍存在的 id；显式 `[]` 清除；继承后成环则回退调用方原始入参）。新旧清单按值深度相等 → no-op（不写库、回 already up to date）；`planId` 在新计划（旧空 / 旧全 completed 且有变化）生成 UUID，其余沿用。回执含 `todos` / `changes{created,completed}` / `planId` / `unchanged` 与模型可见 `output`（qwen `llmContent` 语义）。语义对照 `QwenLM/qwen-code` 的 `todoWrite.ts` |
 | `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。支持结构化 `{status?, blocks[]}` 与自然语言回退 `{status?, result}`（`status` 缺省 done），渲染成一张**结论卡**显示在对话末尾（见 §6.4）；本轮正文原样留在对话流里，不折叠 |
-| `use_skill` / `use_command` | `use_skill` 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段；`use_command` 加载命令指引，清单见上下文的「可用命令」段 |
+| `use_skill` / `use_command` | `use_skill` 加载知识库条目（`SKILL.md`）说明（超长会截断），清单见系统提示 `<capabilities>` 段的「可用知识库」；`use_command` 加载命令指引，清单见 `<capabilities>` 段的「可用命令」（指令模板提到 `use_command` 才注入） |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 | `get_goal` / `update_goal` / `propose_goal` | 持久目标（见 §2.15；qwen Goal 移植）：`get_goal` 只读（持轮次许可时回快照，无许可回 `{active:false}`）；`update_goal` 提交 `complete` / `blocked` **提案**（由独立 verifier 按证据窗裁决，模型不能直接改状态；`blockerKind` + blocked 三轮审计）或 `waiting`（等待本会话后台任务）；`propose_goal` 向用户提议设目标（审批走 `engine::ask` 确认卡，批准后于本轮收尾时应用）。三工具在 `goal_enabled` 关闭或子代理 / 队友会话**完全不下发**；`goal_model_proposed=disabled` 时 `propose_goal` 不下发 |
 | `request_teammate` / `assign_task` / `wait_teammate` / `list_teammates` / `dismiss_teammate` | **队友**（取舍见 `docs/DESIGN-subagent.md`）：`request_teammate(role?, task?)` 申请一个常驻队友并自动分配 `coder-0001` 这样的短名字；`assign_task(teammate, task, insert?)` 给已有队友派活或续接同一个子会话（**只用于同一件事的续接**：先判断新任务与该队友做过的任务是否同源；无关的新任务改用 `request_teammate` 新建队友，不要续接到旧队友会话）（它看得到自己的历史，看不到本对话）；`insert=true` 改成**插话**——不新建一轮，把那句话并进它**正在跑的那一轮**、在下一个轮次边界生效（用于补一句约束或补一个它现在就需要确定的值；它没在跑时会被拒并提示去掉 insert）；`wait_teammate(teammate?, timeout_secs?)` 有界等待最新一轮（缺省 600s、上限 1800s——超时返回 `running:true` 的**进展读数**，不是失败；省略 `teammate` / `any` / `*`（且无同名队友）= 等**任意一个**队友：只认**本次等待开始之后完成**的终态，谁先到终态就立即返回谁（等待期间完成、已被回注认领的也返回），调用前早已结束的不重复返回，不等全部完成）；`list_teammates` 给名册与上限；`dismiss_teammate` 删除队友与全部历史（运行中要 `force`）。结论每轮只交付一次：本任务里等到，或者跑完自动回注一条「队友交付」消息。上限：并发 8、名册 16、不能再带队、任务正文 ≤ 8000 字节。队友**看不到本对话、也看不到别的队友**，且**不能向你提问**。它跑在自己的会话里，进度与结论在右栏「队友」块（可停止、可删除、可点开看完整过程）；那个会话不进侧栏 |
@@ -2471,7 +2471,7 @@ MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<会话
 段首也点明这句话是适用场景。设置页 MCP 卡片同时显示这一行（单行省略，悬停看全文），因此
 **字段名拼错时能当场发现**（多写的键被静默忽略，没有别的地方会报错）。未配置 / 空串 / 纯空白 = 未配置
 （不留空尾巴）；进上下文前会折叠空白（换行不会撑坏列表）并按 200 字符截断（`mcp::MAX_WHEN_USE_CHARS`）。
-它**不影响**连接、超时与生命周期；改它经 5 秒热重载生效，但只对**新会话**可见（上下文段按会话一次性注入）。
+它**不影响**连接、超时与生命周期；改它经 5 秒热重载生效，`<capabilities>` 段在**每个 run 装配 system 时重取**（不再是首轮上下文一次性注入），所以改完在下一个 run 就可见。
 
 **`includeTools` / `excludeTools` = 按 server 过滤工具面**（2026-12-28 新增，借鉴 qwen-code）。
 两列都写该 server 的**裸工具名**（`mcp__<server>__<tool>` 的 `<tool>` 段，不带前缀），**精确匹配**、
