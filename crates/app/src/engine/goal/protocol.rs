@@ -31,8 +31,6 @@ pub const GOAL_DEFAULT_TOKEN_BUDGET: i64 = 30_000_000;
 pub const GOAL_INFEASIBLE_NEXT_STEP: &str =
     "The objective cannot be satisfied as written; edit or replace the Goal with an objective the evidence allows before resuming it.";
 
-pub const PAUSED_GOAL_SYSTEM_REMINDER: &str = "<system-reminder>\nThe Goal is paused. Do not continue its objective unless the user resumes it. Treat this message as ordinary conversation.\n</system-reminder>";
-
 /// 暂停原因上限（码点）：用户在卡片里读它，过长会撑坏展示且可由网络触发。
 pub const GOAL_PAUSE_REASON_MAX_CHARACTERS: usize = 500;
 

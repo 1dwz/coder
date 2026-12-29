@@ -94,7 +94,7 @@ pub const PROPOSE_GOAL_OBJECTIVE_MAX_CHARACTERS: usize = 1500;
 const NO_ACTIVE_GOAL_FOR_TURN: &str = "No active Goal is available for this turn";
 
 const WAITING_UNAVAILABLE_ERROR: &str = "Cannot wait for this shell. Check whether the task has already finished or waiting is unavailable on this host.";
-const WAITING_LLM_CONTENT: &str = "Waiting for the background shell notification. After it arrives, verify the terminal status file and requested outputs before proposing completion.";
+const WAITING_LLM_CONTENT: &str = "Waiting for the background shell notification. After it arrives, verify the task's output (it is injected into this session; use background_output for the full text if needed) and any requested files before proposing completion.";
 
 const NEXT_ACTION_READY: &str = "End this turn without user-facing text. Do not claim the Goal is complete or blocked. The Goal status card will report the independent verification result.";
 const NEXT_ACTION_CONTINUE: &str = "Continue this turn without claiming the Goal is complete or blocked. A repeated-blocker audit requires the same blocker mode and exact same reason text across three consecutive Goal turns, each of which must show the blocker in its own tool results.";
@@ -233,7 +233,7 @@ const UPDATE_GOAL_DESCRIPTION: &str = concat!(
 
 const PROPOSE_GOAL_DESCRIPTION: &str = concat!(
     "只有在用户要求一个可验证的多轮结果时才提议会话 Goal，绝不用它来扩大用户的请求范围；由用户在确认框里批准。\n\n",
-    "批准/拒绝确认框不能被任何权限规则或审批模式跳过，只有用户批准才会设目标；由 /goal-draft 产出的目标也符合条件。",
+    "批准/拒绝确认框不能被任何权限规则或审批模式跳过，只有用户批准才会设目标。",
     "若已有活跃 Goal，本工具会拒绝：改为给用户一行 `/goal edit <目标>` 或 `/goal set <目标>`。已停止的 Goal 在批准后被替换。",
     "用户拒绝时不会告诉你原因：不要追问，也不要再提同样的或换措辞的目标。\n\n",
     "把 objective 写成一行、最多 1500 字符，让 verifier 只凭对话记录就能判定：一个结果；编号的二元「完成条件」检查并点名命令、要求粘贴其输出；不得改变什么；预算；遇到阻塞怎么办。",

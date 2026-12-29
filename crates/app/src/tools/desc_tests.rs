@@ -429,3 +429,68 @@ fn 工具描述不含回车符() {
         );
     }
 }
+
+/// 模型可见文字不得提到本机不存在的 qwen 工具名与未移植能力。
+///
+/// 守的失败模式（2026-12-29 审计实测的 4 处）：Goal 续跑提示 / verifier system 提示写着
+/// qwen 的聚合包装器 `agent` / `advisor` / `workflow` / `thread_read`（本机是队友六工具与
+/// background / subagent 回注）；`propose_goal` 描述引用未移植的 `/goal-draft`；
+/// `update_goal(waiting)` 的回执提到不存在的 terminal status file；`mcp_reconnect` /
+/// `use_command` 描述还指向已经搬进 system `<capabilities>` 段的「首轮上下文」。模型会
+/// 照着这些名字去找不存在的东西，或按不存在的机制行动。
+///
+/// 扫描面就是模型真读到的那几份文本：工具定义（随 `tools` 字段下发）与续跑提示源码
+/// （`continuation.rs` 的常量是私有的，只能读源码——与 `hint_const` 同一手法）。
+/// 反向对照：把 `continuation.rs` 的 EVIDENCE_LINE 改回 `(agent, advisor, workflow,
+/// thread_read)` → 本用例点名 `goal/continuation.rs`。
+#[test]
+fn 模型可见文字不得提到本机不存在的工具与能力() {
+    let texts: Vec<(String, String)> = vec![
+        (
+            "goal/verifier.rs::GOAL_VERIFIER_SYSTEM_PROMPT".into(),
+            crate::engine::goal::verifier::GOAL_VERIFIER_SYSTEM_PROMPT.to_string(),
+        ),
+        (
+            "goal/continuation.rs".into(),
+            include_str!("../engine/goal/continuation.rs").to_string(),
+        ),
+        (
+            "goal/tools.rs::tool_defs".into(),
+            format!("{:?}", crate::engine::goal::tools::tool_defs(true)),
+        ),
+        (
+            "locate.rs::tool_defs".into(),
+            format!("{:?}", crate::engine::locate::tool_defs()),
+        ),
+        (
+            "commands.rs::tool_def".into(),
+            crate::prompt::commands::tool_def().to_string(),
+        ),
+        (
+            "skills.rs::tool_def".into(),
+            crate::prompt::skills::tool_def().to_string(),
+        ),
+        (
+            "mcp_reconnect.rs::tool_def".into(),
+            format!(
+                "{:?}",
+                crate::tools::mcp_reconnect::mcp_reconnect_tool_def()
+            ),
+        ),
+    ];
+    for banned in [
+        "advisor",
+        "thread_read",
+        "workflow",
+        "/goal-draft",
+        "terminal status file",
+        "首轮上下文",
+    ] {
+        for (name, t) in &texts {
+            assert!(
+                !t.contains(banned),
+                "{name} 提到本机不存在的东西 {banned:?}——模型会照着去找：{t}"
+            );
+        }
+    }
+}
