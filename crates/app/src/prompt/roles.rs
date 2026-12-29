@@ -31,7 +31,7 @@
 //! | --- | --- | --- |
 //! | 设置页 / 新建会话选默认角色 | [`selectable_id`] | `entry`（内置 `Builtin::entry`，用户角色恒 true） |
 //! | 能不能被 `request_teammate(role=…)` 派成队友 | [`dispatchable`] | 角色文件 frontmatter 的 `dispatchable` |
-//! | 「这个 id 存在吗」 | [`exists`] | 清单元数据 |
+//! | 「这个 id 存在吗」 | [`find`] | 清单元数据 |
 //!
 //! **入口可选与可派发互不蕴含**，两个方向都有现成的反例：内置 `orchestrator` 是入口
 //! （能在新建会话里选）却**不可派发**（队友会话不下发队友工具，派它只能拿到一份没人执行的计划）；

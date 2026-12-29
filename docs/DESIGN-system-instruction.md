@@ -26,8 +26,9 @@
    SYSTEM_TEMPLATE（minijinja，六个标签）→ render() → system 全文
 
                  ┌─ 按需（模型自己决定读不读）─────────────┐
-   <capabilities>：技能清单 + 可按需加载的 MCP server 清单        │
-   <rules> 里的注入规则（`coder-*.md`）                 │
+   <capabilities>：可用知识库清单 + 可按需加载的 MCP server      │
+                   清单 + 可派发角色清单 + 可用命令清单            │
+   <rules> 里未展开正文的规则（只列介绍行，按路径 read_file）   │
         → 模型 `read_file` / `use_skill` 才把正文拉进来             │
                  └───────────────────────────────────────┘
 ```
@@ -76,7 +77,7 @@
 | `role` | `prompt::builtin::DEFAULT_ROLE`（内置 Coder，id `coder`），或会话绑定 / 全局默认角色（`Agents/<id>.md`） | **可以**（选角色，见 §7.2） |
 | `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则 | 通过写文件 |
 | `memory` | 记忆库介绍行（取 frontmatter 的 `description`） | 通过写文件 |
-| `capabilities` | 技能清单 + 可按需加载的 MCP server 清单 | 通过写文件 |
+| `capabilities` | 可用知识库清单 + 可按需加载的 MCP server 清单 + 可派发角色清单 + 可用命令清单 | 通过写文件 |
 | `env` | 工作目录 + OS/ARCH + 实测 shell 的命令执行与编码口径 + 本轮模型事实 | 不可以 |
 
 **技能正文不由 system 承载**（`<capabilities>` 里只有清单）：`SKILL.md` 的 `globs` 命中本会话读写过的文件时，宿主补的是一条
@@ -118,9 +119,9 @@
 （角色提供的身份段 / 追加段），片段里的 `{{ … }}` 会求值。
 
 片段拿到的变量与主模板**同源同值**：`env` / `tokens` / `cwd` / `os` / `arch` / `shell`（实测 key）/
-`model_name` / `vision` / `role_source` 都填好（只填 `env` 会让 `{{ cwd }}` 这类单变量渲染成
-空串——渲染成功、没有报错，提示词里留下「工作目录：」）。**`base` 与 `mechanism` 故意留空**：
-它们住在别的段里，片段再渲一遍等于让同一条纪律在 system 里出现两次。
+`model_name` / `vision` / `role_source` / `memory_root` / `capabilities` 都填好（只填 `env` 会让
+`{{ cwd }}` 这类单变量渲染成空串——渲染成功、没有报错，提示词里留下「工作目录：」）。
+**`base` 与 `mechanism` 故意留空**：它们住在别的段里，片段再渲一遍等于让同一条纪律在 system 里出现两次。
 
 两者不能合并：把变量值当模板再渲染一次，作者在身份正文里写一句 `{{ env }}` 就会意外插进环境段；
 反过来把项目文件按字面拼进去，作者就失去了用变量的能力。失败策略也不同——整份模板失败要

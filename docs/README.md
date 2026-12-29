@@ -46,7 +46,7 @@
 | --- | --- | --- |
 | `DESIGN-architecture.md` | **架构总览**：分层与职责边界、一次任务从提交到收尾的完整链路、事件契约、启动与四个常驻任务、扩展点落点表、三条不变式 | 现状描述 |
 | `DESIGN-system-instruction.md` | 系统指令架构：六段模板（`base` / `role` / `rules` / `memory` / `capabilities` / `env`）、`BaseSystemRules` 五模块 + 执行纪律、三类内容的放置判据、身份正文 `prompt/builtin/Default.md`、内置模式池与 `groups` 能力限制（YAML 载体与导入导出已删除）、默认角色 Coder（id `coder`）来源优先级、预览端点 | 现状描述 |
-| `DESIGN-commands.md` | 命令机制：为什么与技能分开、`when` 触发条件、人机双入口共用一份定义、同名时技能优先、`external` 闸门 | 现状描述 |
+| `DESIGN-commands.md` | 命令机制：为什么与技能分开、`when` 触发条件、人机双入口共用一份定义、同名时技能优先、`<capabilities>` 段注入判据（指令模板 = 角色正文 + 追加段） | 现状描述 |
 | `DESIGN-goal.md` | 持久目标（QwenLM/qwen-code Goal 系统移植）：模块表、五态与三档预算 + wind-down、无进展暂停与 blocked 审计、`goal_state_records` journal + `messages` goal 三列与恢复、permit / 一轮=run / `finish_turn`、独立 verifier 与证据窗、`get_goal`/`update_goal`/`propose_goal`、`/goal` 命令与 HTTP/SSE 契约、设置键、前端、差异与未移植清单 | 现状描述 |
 | `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置的**决策依据**（为什么单维度等级、为什么不发预算、为什么按用途分解析链） | 现状描述 |
 | `DESIGN-task-persistence.md` | 任务与 SSE 连接解耦、F5 不杀任务、事件日志持久化 | 现状描述 |

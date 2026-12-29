@@ -98,7 +98,7 @@ fn 选择校验只收真实存在的角色() {
         );
         assert!(
             find("reviewer").is_some(),
-            "但派发校验（exists）必须认它——两套校验分开正是为了让专业角色能派不能选"
+            "但派发校验（find）必须认它——两套校验分开正是为了让专业角色能派不能选"
         );
         write_role(&root(), "x.md", "正文\n");
         assert_eq!(selectable_id(" x ").unwrap(), "x");
@@ -579,8 +579,9 @@ fn allowed_mcp_servers按server精确过滤() {
 
 /// 随二进制发给**每一个工作区**的内置正文：身份正文、基础规则、内置角色。
 ///
-/// 与 `frontend/gates/builtinRuleScope.test.mjs` 同一套靶子。**动态收集**：新增一份正文
-/// 自动进判据，手写清单的失效形态是静默的（新文件永久不参与，而门禁照样全绿）。
+/// **动态收集**：新增一份正文自动进判据，手写清单的失效形态是静默的（新文件永久不参与，
+/// 而门禁照样全绿）。原 `frontend/gates/builtinRuleScope.test.mjs` 曾用同一套靶子，
+/// 已随 2026-12 前端重写删除——这里现在是这套靶子唯一的读者。
 fn builtin_bodies() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut out = vec![(

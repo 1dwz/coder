@@ -464,7 +464,8 @@ system 消息 = 一份 minijinja 模板（prompt::builtin::SYSTEM_TEMPLATE）把
 │                  `alwaysApply: true` 与命中 `globs` 的正文（其余只列介绍行）
 │                  + 末尾的规则与记忆**机制说明**（内部变量 `{{ mechanism }}`）
 ├─ <memory>        记忆库介绍行（取 frontmatter 的 description；正文按需 read_file）
-├─ <capabilities>  技能清单 + 可按需加载的 MCP server 清单（**只有清单**，正文按需 use_skill）
+├─ <capabilities>  可用知识库清单 + 可按需加载的 MCP server 清单 + 可派发角色清单 +
+│                  可用命令清单（**只有清单**，正文按需 use_skill / mcp_reconnect）
 └─ <env>           工作目录 + OS/ARCH + 本轮模型
 ```
 
@@ -480,16 +481,18 @@ system 消息 = 一份 minijinja 模板（prompt::builtin::SYSTEM_TEMPLATE）把
 
 - **上下文段**分两类，生命周期不同（`crates/app/src/prompt/system.rs` 只提供 `Section` 与
   `render_sections`，具体段落由装配点 `engine::agent::system_assembly` 给出）：
-  - **每轮进 `<capabilities>`**：**可用技能清单** + **可按需加载的 MCP 服务器清单** +
-    **可用命令清单**（`capabilities_text`）。它们回答「有什么可加载」，第 5 轮同样需要，
-    只发一次会让模型回头翻历史。
+  - **每轮进 `<capabilities>`**：**可用知识库清单** + **可按需加载的 MCP 服务器清单** +
+    **可派发角色清单** + **可用命令清单**（`capabilities_text`）。它们回答「有什么可加载 /
+    可派」，第 5 轮同样需要，只发一次会让模型回头翻历史。
   - **首轮 user 消息**（落库 `kind='context'`，只在首轮发一次）：**工作区目录不存在提示**
     （`build_initial_context`）。正常会话里它为空串，于是这条消息整个不发。
   曾经的「MCP 连接状态 / 工具插件 / 工作区记忆」等旧上下文段已整份移除。
   MCP 清单（2026-10-11 新增）只列「已启用且当前未连接」的 server，是 `lazy` 按需加载的入口：
-  它的工具不预先下发，模型据此调 `mcp_reconnect` 取用。两道门都过才注入——`external` 为真，
-  且 `mcp_reconnect` 真的可用（工作区不存在时把它当写类工具拒掉，判据走 `Pipeline`）。
+  它的工具不预先下发，模型据此调 `mcp_reconnect` 取用。`mcp_reconnect` 真的可用
+  （工作区不存在时把它当写类工具拒掉，判据走 `Pipeline`）且角色的 `ToolPolicy` 允许它，
+  两处都过才注入。
   命令清单段同理有两道门：**本轮那份指令模板里出现过 `use_command`**
+  （指令模板 = 角色正文 + `.coder/append_system.md` 追加段，两段都是未渲染的原文）
   且该工具真的可用。判据读**指令模板**、不读渲染后的
   system——后者含共享的项目上下文，工作区里任何一句提到 `use_command` 都会误点亮这道门（实测过）。
   见 §5.5。
@@ -1899,9 +1902,9 @@ curl "http://127.0.0.1:7610/api/hooks?cwd=D:/your/workspace"
 | `<数据目录>/rules/` | **全局层规则**（`paths::rules_dir`）：与工作区规则同一套 frontmatter，本机所有工作区共用 |
 | `<工作区>/.coder/rules/` | 递归收集（深度上限 `MAX_RULE_DEPTH` = 4）全部 `*.md`，按相对路径排序；非 `.md` 扩展名与 `.` 开头的隐藏项忽略 |
 
-**层叠（同名时更具体的一层胜出，不会两份并存）**：内置 < 全局 < 工作区。<br>
-实现分两处：收集期由 `prompt::rules::read_rule_dir` 用工作区那份**替换**同名全局那条（位置留在原处）；
-渲染期由 `prompt::rules::render_for_prompt` 丢掉与任一自定义规则同名的内置规则。
+**层叠（同名时更具体的一层胜出，不会两份并存）**：全局 < 工作区。<br>
+实现在收集期：`prompt::rules::read_rule_dir` 用工作区那份**替换**同名全局那条（位置留在原处）；
+规则名与根 `AGENTS.md` 重名的被跳过并告警（`AGENTS.md` 恒全量，不得被顶掉）。
 两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
 
 `AGENTS.md` 与其它规则的三点不同：**恒全量**（不解析 frontmatter、不参与四档机制）、
@@ -1934,12 +1937,11 @@ ANSI/GBK 的规则文件不会被静默丢弃。
 # 直接指定工作目录，或传 session_id 反查
 curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 # → {"cwd":"...","rules":[{"name":"AGENTS.md","description":"","apply":"always",
-#      "alwaysApply":true,"globs":[],"layer":"工作区","source":"...","bytes":46,"preview":"..."}],
-#    "builtin":[{"name":"工程事实","description":"...","apply":"always","alwaysApply":true,"globs":[],"bytes":...}]}
+#      "alwaysApply":true,"globs":[],"layer":"工作区","source":"...","bytes":46,"preview":"..."}]}
 ```
 
 `apply` 是**生效档位**的机读值（`always` / `glob` / `description` / `manual`），
-与前端徽标文案一一对应（见 §5.4）。`globs` 是已拆好的模式数组，`layer` 是 `内置` / `全局` / `工作区`。
+与前端徽标文案一一对应（见 §5.4）。`globs` 是已拆好的模式数组，`layer` 是 `全局` / `工作区`。
 
 前端入口：设置 → 能力（`inventory` 分区，`frontend/src/features/settings/sections/Inventory.tsx`）的「规则」一节（打开会话后才列出当前工作区规则，只读）。
 
@@ -2006,9 +2008,10 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 
 **两个入口共用一份定义**，不存在「两处各写一遍」：
 
-- **模型入口（主要）**：首轮上下文里的「可用命令」段会逐条列出**触发条件**，模型对照用户的话自行路由，
+- **模型入口（主要）**：每轮 `<capabilities>` 段里的「可用命令」段会逐条列出**触发条件**，模型对照用户的话自行路由，
   命中就调 `use_command(name=命令名)` 把指引读进来，再按指引推进——**用户无需输入任何斜杠命令**。
   例：用户说「我想添加一个导出功能」→ 命中某条自建命令的触发条件 → 模型先读它再开工。
+  段注入判据：指令模板（角色正文 + `.coder/append_system.md` 追加段）里出现过 `use_command`。
 - **人的入口**：输入区打 `/` 同时列出**技能与命令**（当前前端 `Composer.tsx` 合并 `GET /api/skills` 与
   `GET /api/commands`，技能在前、同名按技能优先去重，最多 12 条；无分组标题），选中即插入 `/名字 `；
   发送时该命令 / 技能的完整指引随消息注入（`/名字 后面的文字` 就是任务描述）。同名时**后端分发技能优先**。
