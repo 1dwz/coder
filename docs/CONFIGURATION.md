@@ -454,7 +454,8 @@ curl http://127.0.0.1:7610/api/settings
 **主 agent 只有一条 system 装配路径**（详见 §2.9）：
 
 ```
-system 消息 = 一份 minijinja 模板（prompt::builtin::SYSTEM_TEMPLATE）把**六个标签**装配而成
+system 消息 = 六个 minijinja 模板片段（prompt::builtin::SYSTEM_PARTS；生产逐段渲染 render_with_sections，
+               SYSTEM_TEMPLATE 是同一批字面量的整份拼法、测试对拍用）把**六个标签**装配而成
 ├─ <base>          内置基础规则 BaseSystemRules（rules/builtin/base/*.md）：记忆系统 /
 │                  全局规则引擎 / AGENTS.md 解析 / 子代理标准 / 工具协议 / 执行纪律。
 │                  **先于角色，任何角色都在场，项目与角色都不能覆盖**
@@ -513,7 +514,7 @@ system 消息 = 一份 minijinja 模板（prompt::builtin::SYSTEM_TEMPLATE）把
 | `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `Default.md`（项目/角色文件可只替换这一段） |
 | `prompt/builtin/Default.md` | Coder 身份正文（人格 / 工程准则：最小修改、可维护性、改完主动验证 / 角色锚定） |
 | `MECHANISM` | 规则与记忆的机制说明（`prompt/builtin/mechanism.md`）：规则四档、同名覆盖、写在哪一层、记忆 frontmatter 键 |
-| `SYSTEM_TEMPLATE` | 把六个标签装配成 system 的 minijinja 模板 |
+| `SYSTEM_PARTS` / `SYSTEM_TEMPLATE` | 六个标签的模板片段（生产逐段渲染 `render_with_sections` 并报各段字符数）；`SYSTEM_TEMPLATE` 是同一批字面量的整份拼法（测试对拍） |
 
 \* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。
 行为要求现在住 `AGENTS.md` / `.coder/rules/` / `rules/builtin/base/` / 工具 `description`。
@@ -937,7 +938,8 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 主 agent **只有一条 system 装配路径**；身份可以选，内置模式池随版本发布（旧的成员子会话 / `team_*` 编排仍是删除状态；`request_teammate` 是**独立会话**的队友分发，不是旧成员子会话编排）：
 
-1. system 由 minijinja 模板（`prompt::builtin::SYSTEM_TEMPLATE`）把**六个标签**装配而成：
+1. system 由 minijinja 模板片段（`prompt::builtin::SYSTEM_PARTS`，生产走 `render_with_sections`；
+   `SYSTEM_TEMPLATE` 是同一批字面量的整份拼法）把**六个标签**装配而成：
    `base` / `role` / `rules` / `memory` / `capabilities` / `env`。
    `base` 是内置基础规则 `BaseSystemRules`，先于角色下发，角色文件替换不到它。
    每个变量住哪、为什么这么分，见 `docs/DESIGN-system-instruction.md`。
