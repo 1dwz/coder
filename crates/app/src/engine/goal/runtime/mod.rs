@@ -69,7 +69,7 @@ use super::reducer::{
 };
 use super::settings;
 use super::verifier::{
-    self, GoalVerificationResult, GoalVerifierDecision, GoalVerifierInput,
+    self, GoalVerificationResult, GoalVerifierDecision, GoalVerifierInput, GOAL_BLOCKED_POLICY,
     GOAL_VERIFIER_ENVELOPE_TOO_LARGE_REASON, GOAL_VERIFIER_REQUEST_BYTE_LIMIT,
     GOAL_VERIFIER_TIMEOUT_MS,
 };
@@ -81,8 +81,9 @@ pub const STALE_GOAL_TURN_MESSAGE: &str = "Goal turn permit is no longer valid";
 /// 「证据型 tool result」（无进展计数排除它们；与 `tools.rs` 的工具名同值）。
 const GOAL_TOOL_NAMES: [&str; 3] = ["get_goal", "update_goal", "propose_goal"];
 
-/// `blocked` 提案的 verifier 判定策略（上游 `blockedPolicy` 原文，逐字一致）。
-const BLOCKED_POLICY: &str = "A blocked Goal is resumable. It may be accepted immediately only when the evidence shows that new user authority or a material user choice is required, or that an external state change is required, and no meaningful in-scope work remains. An infeasible blocker may also be accepted immediately, only when external_fact evidence in the window shows the objective cannot be satisfied as written: it contradicts itself, it names a target that verifiably does not exist, or it requires an action outside what the tools can perform; reject it when the obstacle is difficulty, uncertainty, information the model could still obtain, or a preference to ask. An ordinary technical blocker requires evidence of the same cause from the current and two immediately preceding Goal turns. Difficulty, uncertainty, incomplete work, or a preference for clarification do not by themselves justify blocked.";
+/// `blocked` 提案的 verifier 判定策略：**唯一作者是 [`GOAL_BLOCKED_POLICY`]**（上游
+/// `blockedPolicy` 原文）。这里曾另存一份同字面量的私有副本 `BLOCKED_POLICY`——同一句
+/// 系统指令两个作者，改一处漏一处时 verifier 输入与测试各自自洽且不报错。
 
 /// 上游 `Number.MAX_SAFE_INTEGER`：量请求信封时用来替真实 `omitted` 占位的最坏值。
 const MAX_SAFE_INTEGER_AS_USIZE: usize = 9_007_199_254_740_991;

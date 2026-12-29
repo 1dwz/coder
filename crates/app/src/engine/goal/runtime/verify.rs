@@ -20,7 +20,7 @@ impl GoalService {
             evidence: window.evidence.clone(),
             evidence_turn_ids: window.turn_ids.clone(),
             omitted: (window.omitted > 0).then_some(window.omitted),
-            blocked_policy: blocked.then(|| BLOCKED_POLICY.to_string()),
+            blocked_policy: blocked.then(|| GOAL_BLOCKED_POLICY.to_string()),
         }
     }
 
