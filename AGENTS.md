@@ -98,6 +98,9 @@ docs（`docs/`，给人读）。谁压谁、各写什么见 `.coder/rules/规则
 - **部署是默认交付动作：不要先问，改完直接跑 `pwsh ./build.ps1`**——它默认把编译推到 GitHub Actions，
   本机只推送与下载，**不在本机跑 release 编译**。外部看门狗自动替换 `.new` 并重启；
   重启打断当前会话是预期（`recover_runs` 会续跑）。
+  **这条已是对内置基础规则 outward-facing 条款的具体预授权**：push 到本仓 origin 与看门狗替换/重启都属任务内，
+  不必再走 `ask_user_question`（回滚点 = `git revert` 对应提交）。2026-12-30 实测过一次因把 base
+  「写远端要授权」误读成阻断而停在 build 前，不要再犯。
 - **禁止在本机跑 `cargo build --release --workspace`**：那正是被搬走的负载；本机只允许 `cargo check` / 筛选用例这类诊断。
 - 提交前用 `pwsh ./check.ps1` 过全部门禁（退出码 0；只验证、不部署）；要连同编译一起在云端过门禁用
   `pwsh ./build.ps1 -WithGates`。
