@@ -1,9 +1,10 @@
 /** 一行消息的渲染：用户气泡 / 模型正文 + 思考 / 回注 / 检查点 / 工具组。 */
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 
 import type { Msg } from '../../api/types'
 import type { EarlierState } from './earlier'
 import { renderMarkdown } from '../../text/md'
+import { copyText } from '../../text/clipboard'
 import { ToolCard, type ToolData } from './ToolCard'
 import { Button } from '../../components/kit'
 
@@ -72,8 +73,27 @@ export function UserMessage({
 export function AssistantMessage({ m }: { m: Msg }) {
   const html = useMemo(() => (m.content ? renderMarkdown(m.content) : ''), [m.content])
   const reasoning = m.reasoning?.trim() ?? ''
+  const [copied, setCopied] = useState(false)
+  // 复制的是模型原文（markdown 源），不是渲染后的 HTML。成功才短暂显示「已复制」。
+  const copy = async () => {
+    if (!m.content) return
+    if (await copyText(m.content)) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    }
+  }
   return (
     <div className="msg msg--ai">
+      {m.content ? (
+        <button
+          type="button"
+          className="msg__copy"
+          title="复制这条回答（Markdown 原文）"
+          onClick={() => void copy()}
+        >
+          {copied ? '已复制' : '复制'}
+        </button>
+      ) : null}
       {reasoning ? (
         <details className="reason">
           <summary>思考过程</summary>
@@ -90,7 +110,7 @@ export function NoticeRow({ m, label, pending }: { m: Msg; label: string; pendin
   const firstLine = text.split('\n').find((l) => l.trim()) ?? '（空）'
   return (
     <details className="notice">
-      <summary style={{ cursor: 'pointer', listStyle: 'none' }}>
+      <summary>
         <span className="badge">{label}</span> {pending ? <span className="msg__tag">待生效</span> : null}{' '}
         {firstLine.slice(0, 90)}
       </summary>

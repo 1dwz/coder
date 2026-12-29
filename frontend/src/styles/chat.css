@@ -141,6 +141,36 @@
   opacity: 1;
 }
 
+/* 模型回答的悬停操作（复制）：右上角悬浮，不占流内高度（opacity:0 仍占位会多出空行）；
+ * 键盘 Tab 到它时由 `:focus-visible` 显形（`opacity:1`），不然焦点落在隐形按钮上。 */
+.msg--ai {
+  position: relative;
+}
+
+.msg__copy {
+  position: absolute;
+  top: 0;
+  right: 0;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.msg--ai:hover .msg__copy,
+.msg__copy:focus-visible {
+  opacity: 1;
+}
+
+.msg__copy:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
 /* ---- Markdown ---- */
 .md {
   min-width: 0;

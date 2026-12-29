@@ -503,6 +503,38 @@
   background: color-mix(in srgb, var(--err) 8%, var(--surface));
 }
 
+/* `details.notice`（可折叠的宿主提示，`Message.tsx::NoticeRow`）：
+ * - 展开的正文落在摘要下方（`.notice` 的 flex 是给单行提示用的，details 上改回块流）；
+ * - 默认的三角被 `list-style: none` 去掉了，补一个显式的 ▸ 并随展开旋转（否则看不出可点）。 */
+details.notice {
+  display: block;
+}
+
+details.notice > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+  list-style: none;
+}
+
+details.notice > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.notice > summary::after {
+  content: '▸';
+  flex: none;
+  margin-left: auto;
+  color: var(--text-faint);
+  transition: transform 120ms ease;
+}
+
+details.notice[open] > summary::after {
+  transform: rotate(90deg);
+}
+
 .ckpt {
   padding: 16px 18px;
   border-radius: var(--r-lg);

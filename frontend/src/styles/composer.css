@@ -123,6 +123,10 @@
   filter: brightness(1.1);
 }
 
+.send:focus-visible {
+  outline-color: var(--text-strong);
+}
+
 .send:disabled {
   background: var(--surface-3);
   color: var(--text-faint);

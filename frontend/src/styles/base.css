@@ -77,7 +77,11 @@ kbd {
 :focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent) 75%, transparent);
   outline-offset: 2px;
-  border-radius: var(--r-sm);
+}
+
+/* 主题色底的主按钮：accent 描边叠在 accent 底上看不出——换 `--text-strong` 描边（深浅主题都高对比）。 */
+.btn--primary:focus-visible {
+  outline-color: var(--text-strong);
 }
 
 ::selection {
@@ -115,6 +119,37 @@ kbd {
   clip: rect(0 0 0 0);
   white-space: nowrap;
   border: 0;
+}
+
+/* 骨架占位（加载中）：一条圆角微光条。替代纯文字「读取中…」——不依赖文案的稳定占位。
+ * 动画在 `settings.css` 的 `prefers-reduced-motion` 块里被全局关掉（退化成静态灰条，仍可读）。 */
+.skel {
+  display: block;
+  width: 72%;
+  height: 10px;
+  margin: 4px 0;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--surface-2) 0%,
+    var(--surface-3) 45%,
+    var(--surface-2) 90%
+  );
+  background-size: 200% 100%;
+  animation: skel-shine 1.3s ease-in-out infinite;
+}
+
+.skel--sm {
+  width: 44%;
+}
+
+@keyframes skel-shine {
+  from {
+    background-position: 180% 0;
+  }
+  to {
+    background-position: -80% 0;
+  }
 }
 
 /* ============================ 基础控件 ============================ */

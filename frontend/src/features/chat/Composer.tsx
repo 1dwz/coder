@@ -26,6 +26,12 @@ function toBase64(buf: ArrayBuffer): string {
 /** 草稿按会话隔离，切来切去不丢（模块级，随页面生命周期存活）。 */
 const DRAFTS = new Map<string, string>()
 
+/** 把 chip 的「主读数 · 次读数」串拆开：主读数始终显示；次读数（已锁定 / 思考等级）窄屏收起。 */
+function splitChipSummary(summary: string): { main: string; rest: string } {
+  const [main = '', ...rest] = summary.split(' · ')
+  return { main, rest: rest.join(' · ') }
+}
+
 type Candidate = { key: string; title: string; hint: string; apply: () => void }
 
 export function Composer({
@@ -55,6 +61,9 @@ export function Composer({
   const [pick, setPick] = useState(0)
   const modelMenu = useModelMenu(session, onSessions)
   const roleMenu = useRoleMenu(session)
+  // chip 读数是「主读数 · 次读数」串：次读数（已锁定 / 思考等级）在窄屏收起（见 settings.css 900px 块）。
+  const roleParts = splitChipSummary(roleMenu.summary)
+  const modelParts = splitChipSummary(modelMenu.summary)
   const ta = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
 
@@ -414,7 +423,10 @@ export function Composer({
             onClick={() => roleMenu.open()}
           >
             <span aria-hidden="true">◈</span>
-            <span className="composer__chiplabel">角色：{roleMenu.summary}</span>
+            <span className="composer__chiplabel">
+              角色：{roleParts.main}
+              {roleParts.rest ? <span className="composer__chipx"> · {roleParts.rest}</span> : null}
+            </span>
           </button>
           <button
             type="button"
@@ -423,7 +435,10 @@ export function Composer({
             onClick={() => modelMenu.open()}
           >
             <span aria-hidden="true">⚡</span>
-            <span className="composer__chiplabel">{modelMenu.summary}</span>
+            <span className="composer__chiplabel">
+              {modelParts.main}
+              {modelParts.rest ? <span className="composer__chipx"> · {modelParts.rest}</span> : null}
+            </span>
           </button>
           <button
             type="button"

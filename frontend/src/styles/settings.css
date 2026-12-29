@@ -551,6 +551,11 @@
   color: var(--err);
 }
 
+/* 常驻任务行的失败计数：用警告色与右侧「正常」徽章区分（正常 = 没卡住，失败轮次仍要看得见）。 */
+.set__failcount {
+  color: var(--warn);
+}
+
 /* ============================ 响应式 ============================ */
 
 @media (max-width: 1200px) {
@@ -630,6 +635,10 @@
   .composer__chip {
     max-width: 140px;
     padding: 4px 9px;
+  }
+  /* 窄屏 chip 只留主读数（角色名 / 模型名）；次读数（已锁定 / 思考等级）收起，不再截成省略号。 */
+  .composer__chipx {
+    display: none;
   }
   .set {
     grid-template-columns: minmax(0, 1fr);

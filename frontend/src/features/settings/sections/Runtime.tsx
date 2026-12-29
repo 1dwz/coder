@@ -122,8 +122,10 @@ export function Runtime({
               title={r.last_failure ?? r.last_panic ?? undefined}
             >
               <b>{r.name}</b>
-              {r.failed_rounds > 0 ? <span>{r.failed_rounds} 轮失败</span> : null}
-              {r.panics > 0 ? <span>{r.panics} 次 panic</span> : null}
+              {r.failed_rounds > 0 ? (
+                <span className="set__failcount">{r.failed_rounds} 轮失败</span>
+              ) : null}
+              {r.panics > 0 ? <span className="set__failcount">{r.panics} 次 panic</span> : null}
               <span className="app__grow" />
               <span>{r.age_secs}s 前</span>
               {r.stalled ? <Badge tone="err">卡住</Badge> : <Badge tone="ok">正常</Badge>}

@@ -131,7 +131,7 @@ export function Aside({
         ) : todos.error ? (
           <LoadError label="读取待办" error={todos.error} onRetry={todos.reload} />
         ) : !todos.data ? (
-          <p className="set__rowhint">读取中…</p>
+          <p className="skel" role="status" aria-label="读取中" />
         ) : (
           <>
             {stale ? <p className="set__rowhint">上次任务留下的清单</p> : null}
@@ -166,7 +166,7 @@ export function Aside({
         ) : subs.error ? (
           <LoadError label="读取队友" error={subs.error} onRetry={subs.reload} />
         ) : !subs.data ? (
-          <p className="set__rowhint">读取中…</p>
+          <p className="skel" role="status" aria-label="读取中" />
         ) : subsList.length === 0 ? (
           <p className="set__rowhint">没有派出的队友</p>
         ) : (
@@ -202,7 +202,7 @@ export function Aside({
         ) : tasks.error ? (
           <LoadError label="读取后台任务" error={tasks.error} onRetry={tasks.reload} />
         ) : !tasks.data ? (
-          <p className="set__rowhint">读取中…</p>
+          <p className="skel" role="status" aria-label="读取中" />
         ) : running.length === 0 ? (
           <p className="set__rowhint">本会话没有在跑的后台命令</p>
         ) : (
@@ -240,7 +240,7 @@ export function Aside({
         ) : git.error ? (
           <LoadError label="读取工作区状态" error={git.error} onRetry={git.reload} />
         ) : !g ? (
-          <p className="set__rowhint">读取中…</p>
+          <p className="skel" role="status" aria-label="读取中" />
         ) : g.ok === false ? (
           <LoadError label="读取 Git 状态" error={g.error ?? '后端未给出原因'} onRetry={git.reload} />
         ) : g.repo === false ? (
@@ -288,7 +288,7 @@ export function Aside({
         {health.error ? (
           <LoadError label="读取运行时" error={health.error} onRetry={health.reload} />
         ) : !h ? (
-          <p className="set__rowhint">读取中…</p>
+          <p className="skel" role="status" aria-label="读取中" />
         ) : (
           <>
             {h.status !== 'ok' ? (
