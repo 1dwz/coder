@@ -75,6 +75,30 @@ fn is_scratch_path(display: &str) -> bool {
     SCRATCH_DIRS.contains(&first)
 }
 
+/// `full` 是否落在系统临时目录里**且在工作区之外**。
+///
+/// 判据与 [`is_scratch_path`] 同源（版本库不收的东西，交付里也不该出现），只是临时目录
+/// 往往在**工作区之外**（`%TEMP%`）：`is_scratch_path` 只看相对展示路径的第一段，
+/// 绝对路径的第一段是盘符，于是 `%TEMP%\duck_sum2.py` 这类临时脚本照常进了「改动」块，
+/// 把真实改动淹掉（2026-12 复盘 P2-2）。
+///
+/// 工作区**之内**不排除：测试与被隔离的工作区可能本来就建在临时目录下，那时工作区里的
+/// 文件是真改动。
+fn is_outside_temp(cwd: &Path, full: &Path) -> bool {
+    if full.starts_with(cwd) {
+        return false;
+    }
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let t = norm(&std::env::temp_dir());
+    let f = norm(full);
+    !t.is_empty() && (f == t || f.starts_with(&format!("{t}/")))
+}
+
 /// 该工具是否计入改动统计。
 pub fn is_tracked(tool: &str) -> bool {
     TRACKED_TOOLS.contains(&tool)
@@ -125,7 +149,7 @@ pub fn snapshot(cwd: &Path, args: &Value) -> Snapshot {
         // 临时产物在**拍快照时**就排除，而不是在装配时过滤：这样 `.tmp/` 里的写根本不
         // 产生记账行，`record` / 入库 / 交付三处都不需要知道这条规则（判据只住一处）。
         let display = display_path(cwd, &full);
-        if is_scratch_path(&display) {
+        if is_scratch_path(&display) || is_outside_temp(cwd, &full) {
             continue;
         }
         let before = read_text(&full);

@@ -1,5 +1,44 @@
 # 变更记录
 
+- **优化：按系统指令反馈（`.tmp/system-instructions-feedback.md`）改基础规则与环境文案（2026-12-30）**。
+
+  `base/rules.md`：Secrets 加 carve-out（操作者为任务提供、要部署到他目标的密钥材料可拷到目标，但不得回显
+  / 引回 / 落到别处）；业务链一节加 scope 开头（只适用于对**远程在线服务**的自动化，本地设备/离线分析不受约束）；
+  交付格式补一句（结构化 finish 卡：首 block 结论、末 block 交付状态，别写两遍）；`.tmp` 判据改成可操作的
+  （`git check-ignore .tmp`，非 git 仓库→系统 temp）。
+  `base/tools.md`：Action Scope 新增一条（**任务本身声明的**、在操作者自己机器/设备上的动作属任务内，不逐次
+  再问；只有偏离目标 / 无回滚毁数据 / 越出操作者系统才要问）；Untrusted Code 补一条（目标就是操作者自己的
+  设备且任务要求时，在具设备上跑属授权：点名目标 + 静态准入 + 回滚点，不再卡在「要沙箱」上）；
+  Critical-file 的第二条重写成与 reversible-edit 不矛盾（可逆编辑直接做，配置/数据文件 = 先备好 + 写明回滚）。
+  `base/discipline.md`：多步活补一句用 `todo_write` 跟踪；anti-laziness 的 telltale phrasings 补一句（它们
+  指「把活推回给操作者」，请操作者拍板权限/范围/凭据不是懒）。`base/memory.md`：补「密而非散」一条（不要一条观察一个文件）。
+  `base/subagents.md`：判定行只能一行、不解释。
+  `prompt/render.rs` 环境段与 `tools/mod.rs` 的 `run_command` 语法说明：禁止的是 `-Command` 包装（`pwsh -File`
+  跑仓库脚本不在此列）；再嵌一层别的 shell（adb shell / ssh / su -c）别把含 $、引号、管道的脚本直接传（先写
+  本地脚本文件 → 推过去 → `sh 文件`）。`prompt/system.rs` 知识库段导语说明「条目名就是 use_skill 的 name，
+  可与磁盘目录名不同」。
+
+- **修复：按 2026-12-29 长任务复盘（`.tmp/report.md`）修六处模型体验缺陷（2026-12-30）**。
+
+  ① **`wait_teammate` 结论长文取不到全文（P0-2）**：`SUMMARY_MAX_CHARS=4000` 静默截断、无取全文入口
+  （实测 32,070 字结论被砍到 4,000，只能去读宿主私有 sqlite）。现在截断处在正文里写明「全文共 N 字，
+  只给了前 4,000 字」，`deliver` 再补「取全文：wait_teammate(teammate="<run_id>", full=true)」；
+  新增 `full` 参数，传给 `render_result_text` 时不再截断。`render_result_text` 签名多一键 `full`
+  （`on_child_finished` / `dismiss` 传 `false`）。
+  ② **`finish_task` 参数 JSON 坏（P0-1）**：解析失败文案补上最常见成因（英文双引号未转义／参数被截断）；
+  `finish_task` 描述写作规则新增一条（JSON 字符串里的双引号写成 `\u0022` 或中文引号）。
+  ③ **超长命令输出只留 8KB 预览（P1-5）**：`exec::truncate_head_tail` 字节兜底、`PREVIEW_BYTES=8KB`（原
+  保留尾部 50KB 整段灌回上下文）；全量本来已落盘，提示改说「只保留最后 8KB 预览（字节上限 50KB 触发；
+  全量已落盘）」。`run_command` 描述同步：超时被杀时子进程缓冲未刷出的输出拿不到、进程树随命令结束
+  一并回收（Job Object，常驻守护不跨调用存活）。`工具描述里的数字与常量一致` 仍红。
+  ④ **「改动」块不再计入 `%TEMP%` 里的临时脚本（P2-2）**：`file_edits::snapshot` 新增 `is_outside_temp`
+  （临时目录且在工作区外才排除；工作区内照记账）。
+  ⑤ **后台任务结束通知（P3）**：尾部行数被 `tail_lines` 截过时补一句「完整输出用 `background_output
+  task_id="…"` 拉」（旧形态只默默给末 40 行）。
+  ⑥ **组队判定措辞（P2-5）**：base `subagents.md` 明确「一个任务 = 一条用户消息」（新用户回合重新判定）；
+  `M2` 从「一个文件」放宽到「至多两个文件、每文件一次编辑调用、一条验证命令」，超限改判与 `reviewer`
+  阈值同步。
+
 - **变更：定时任务每次触发都新建会话（不再续写旧会话）（2026-12-29）**。
 
   以前 `scheduled_tasks.session_id` 被当作「该任务专属会话」：首次触发建出来，之后每次触发都复用它

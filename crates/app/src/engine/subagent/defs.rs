@@ -121,9 +121,12 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                  或者先结束本轮（它跑完会自动回注一条「队友交付」消息）。\
                  同一份结论只会被**交付**一次；已经交付过再等，仍然把那段正文再给你一份\
                  （`already_delivered:true`，读一遍不占交付次数）——重复一份正文的代价，\
-                 远小于为了「要不要重读」再猜一轮。",
+                 远小于为了「要不要重读」再猜一轮。\
+                 结论正文过长时只给前 {SUMMARY_MAX_CHARS} 字（截断处会写清共多少字）：\
+                 要**全文**再调一次并传 `full=true`（同一份内容，不占交付次数）。",
                 WAIT_DEFAULT_SECS = WAIT_DEFAULT_SECS,
-                WAIT_MAX_SECS = WAIT_MAX_SECS
+                WAIT_MAX_SECS = WAIT_MAX_SECS,
+                SUMMARY_MAX_CHARS = SUMMARY_MAX_CHARS
             ),
             parameters: params_object(&[
                 (
@@ -139,6 +142,14 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                     "timeout_secs",
                     string().desc(&format!(
                         "可选。本次最多等多少秒（缺省 {WAIT_DEFAULT_SECS}，上限 {WAIT_MAX_SECS}）。"
+                    )),
+                    false,
+                ),
+                (
+                    "full",
+                    boolean().desc(&format!(
+                        "可选。true = 结论不截断，给全文（缺省 false 只给前 {SUMMARY_MAX_CHARS} 字，\
+                         截断处会写明共多少字与全文怎么取）。要结论的全部内容时传它。"
                     )),
                     false,
                 ),

@@ -60,20 +60,23 @@ pub(super) async fn execute_tool_round(
     // （流式生成被截断在参数中途是最常见形态）。这也是「错误不得被压成另一种错」。
     let mut parse_errors: Vec<Option<String>> = Vec::with_capacity(calls.len());
     for call in calls {
-        let (args, parse_error) =
-            match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-                Ok(v) => (v, None),
-                Err(e) => {
-                    let head: String = call.function.arguments.chars().take(200).collect();
-                    (
+        let (args, parse_error) = match serde_json::from_str::<serde_json::Value>(
+            &call.function.arguments,
+        ) {
+            Ok(v) => (v, None),
+            Err(e) => {
+                let head: String = call.function.arguments.chars().take(200).collect();
+                (
                         serde_json::json!({}),
                         Some(format!(
                             "工具参数不是合法 JSON（{e}）。收到的原始参数前 200 字符：`{head}`。\
-                             请重新给出完整、闭合的 JSON 参数；参数很长时先精简或拆成多次调用。"
+                             请重新给出完整、闭合的 JSON 参数；参数很长时先精简或拆成多次调用。\
+                             常见原因：正文里的英文双引号没转义（JSON 字符串里必须写成 \\\"，或改用中文引号「」）；\
+                             也可能是参数被输出上限截断。"
                         )),
                     )
-                }
-            };
+            }
+        };
         parse_errors.push(parse_error);
         prepared_args.push(args);
     }

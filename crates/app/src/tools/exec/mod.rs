@@ -25,6 +25,15 @@ pub(crate) const TRUNC_LINES: usize = 2000;
 const HEAD_LINES: usize = 1000;
 const TAIL_LINES: usize = 1000;
 pub(crate) const MAX_BYTES: usize = 50 * 1024;
+/// 字节兜底触发时**真正留给模型**的尾部预览大小（字节）。
+///
+/// 旧实现在字节上限触发时保留最后 50KB 整段灌进上下文（2026-12 复盘 P1-5：一条写坏的
+/// 命令产生 20,688 行 / 884KB，截完还塞回 5 万字节，一次吃掉大半上下文预算）。
+/// 全量输出本来就已落盘（`stored`），所以这里只留一小段尾部预览（报错与最终结论在末尾），
+/// 其余让模型按 `stored` 路径用 read_file / search_code 去读。
+///
+/// 只影响**字节预算**这一支：行数预算（头 1000 + 尾 1000）不变。
+pub(crate) const PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 /// 流式解码器：把字节流逐块解码为文本，跨块边界保持多字节字符完整。
@@ -432,10 +441,14 @@ fn truncate_head_tail(content: &str) -> Option<Truncated> {
         // 保尾（`limit::tail_bytes` 已处理字符边界，与 `text::truncate_bytes` 同一口径）。
         // 尾巴被切时头部的行数统计不再成立，所以 `by_lines` 降级为字节路径——
         // 否则提示会同时声称「保留了头 N 行 + 尾 M 行」与实际只剩一段尾巴。
+        //
+        // 只给尾部 `PREVIEW_BYTES` 预览（不是 50KB）：全量已落盘，50KB 整段进上下文
+        // 会把上下文预算一次吃掉大半（2026-12 复盘 P1-5）。
         text = format!(
-            "... [输出超出 {}KB，超出部分已省略] ...\n{}",
+            "... [输出超出 {}KB，超出部分已省略，仅留末尾 {}KB 预览] ...\n{}",
             MAX_BYTES / 1024,
-            super::limit::tail_bytes(&text, MAX_BYTES)
+            PREVIEW_BYTES / 1024,
+            super::limit::tail_bytes(&text, PREVIEW_BYTES)
         );
         by_lines = false;
         head_kept = 0;
@@ -559,11 +572,12 @@ fn compose(
                 )
             } else {
                 // 字节兜底：**只能说保了尾巴**。旧提示在这里仍写「保留头 1000 + 尾 1000 行」，
-                // 而实际交出去的只有尾部 50KB——一处提示说两件事，且其中一件是假的。
+                // 而实际交出去的只有尾部一段——一处提示说两件事，且其中一件是假的。
                 format!(
-                    "共 {} 行 / {} 字节，只保留最后 {}KB（字节上限触发）",
+                    "共 {} 行 / {} 字节，只保留最后 {}KB 预览（字节上限 {}KB 触发；全量已落盘）",
                     t.total_lines,
                     t.total_bytes,
+                    PREVIEW_BYTES / 1024,
                     MAX_BYTES / 1024
                 )
             };

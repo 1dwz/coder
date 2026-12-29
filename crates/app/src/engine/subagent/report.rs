@@ -144,6 +144,9 @@ pub(super) fn fold_one_line(s: &str) -> String {
 /// `conclusion`（结论卡的正文）优先于 `summary`（最后一轮 assistant 正文）：
 /// 队友常常只调 `finish_task` 交付、不写正文，此时结论卡才是它真正的交付物
 /// （2026-12 真实任务实测：只搬正文时父代理拿到空结论，只好自己再核对一遍产物）。
+///
+/// `full = true` 时结论不截断（`wait_teammate` 的 `full` 参数走这一支）：长结论（实测
+/// 32,070 字）被静默砍到 4,000 字，模型只能去翻宿主私有库才拿得到全文（2026-12 复盘 P0-2）。
 pub(super) fn render_result_text(
     child: &Session,
     run_id: &str,
@@ -151,6 +154,7 @@ pub(super) fn render_result_text(
     summary: Option<&str>,
     conclusion: Option<&str>,
     error: Option<&str>,
+    full: bool,
 ) -> String {
     let mut s = String::new();
     s.push_str(&format!("[队友结束] {}\n", child.title));
@@ -162,12 +166,12 @@ pub(super) fn render_result_text(
     let body = conclusion
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .map(|t| clip_chars(t, SUMMARY_MAX_CHARS))
+        .map(|t| deliver_body(t, full, false))
         .or_else(|| {
             summary
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-                .map(|t| tail_chars(t, SUMMARY_MAX_CHARS))
+                .map(|t| deliver_body(t, full, true))
         });
     match body {
         Some(t) => {
@@ -356,6 +360,25 @@ fn push_section(out: &mut String, title: Option<&str>, body: &str) {
     }
     out.push_str(body);
     out.push('\n');
+}
+
+/// 交付正文：`full = true` 原样给；否则按 [`SUMMARY_MAX_CHARS`] 截断，并在截断处
+/// **写明共多少字**。
+///
+/// 为什么必须在正文里说（而不是只说一句「已截断」）：`wait_teammate` 的回执带上这句后，
+/// 模型才知道后面还有内容、该传 `full=true` 去取；`deliver` 再补上「取全文」的调用形状。
+fn deliver_body(text: &str, full: bool, from_tail: bool) -> String {
+    let total = text.chars().count();
+    if full || total <= SUMMARY_MAX_CHARS {
+        return text.to_string();
+    }
+    let shown = if from_tail {
+        tail_chars(text, SUMMARY_MAX_CHARS)
+    } else {
+        clip_chars(text, SUMMARY_MAX_CHARS)
+    };
+    let which = if from_tail { "末" } else { "前" };
+    format!("{shown}\n（已截断：全文共 {total} 字，这里只给了{which} {SUMMARY_MAX_CHARS} 字）")
 }
 
 /// 取末尾最多 `max` 个字符（结论在最后；UTF-8 边界安全）。

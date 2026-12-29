@@ -276,3 +276,41 @@ fn 交付块以宿主读数为准() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 工作区之外、系统临时目录里的脚本不进「改动」块。
+///
+/// 守的失败模式（2026-12 复盘 P2-2）：交付卡「改动」列的都是
+/// `C:/Users/…/AppData/Local/Temp/duck_sum2.py` 这类临时脚，真实改动反被淹掉。
+///
+/// 反向对照：删掉 `is_outside_temp` 的判据（`snapshot` 里只留 `is_scratch_path`）→
+/// 第一条 `got.is_empty()` 红。
+#[test]
+fn 系统临时目录里工作区外的文件不计入改动() {
+    let dir = temp_dir("temp-excluded");
+    let db = Db::open(&dir.join("data")).unwrap();
+    let s = db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = db.create_run(&s.id, "任务", None).unwrap();
+    // 工作区**之外**、系统临时目录里的一个脚本（文件名带 pid 防并行用例撞名）
+    let outside = std::env::temp_dir().join(format!("coder-test-probe-{}.py", std::process::id()));
+    std::fs::write(&outside, "print(1)\n").unwrap();
+
+    let snap = snapshot(
+        &dir,
+        &serde_json::json!({"files": [{"path": outside.to_string_lossy()}]}),
+    );
+    std::fs::write(&outside, "print(1)\nprint(2)\n").unwrap();
+    record(&db, &s.id, &run.id, &snap);
+    let got = db.file_edits_for_delivery(&s.id, &run.id).unwrap();
+    assert!(got.is_empty(), "临时目录里的文件不该进改动块: {got:?}");
+    let _ = std::fs::remove_file(&outside);
+
+    // 工作区里（哪怕工作区本身也建在临时目录下）的改动照常记账。
+    std::fs::write(dir.join("real.rs"), "旧\n").unwrap();
+    let snap = snapshot(&dir, &serde_json::json!({"path": "real.rs"}));
+    std::fs::write(dir.join("real.rs"), "旧\n新\n").unwrap();
+    record(&db, &s.id, &run.id, &snap);
+    let got = db.file_edits_for_delivery(&s.id, &run.id).unwrap();
+    assert_eq!(got.len(), 1, "工作区内的改动必须照常记账: {got:?}");
+    assert_eq!(got[0].path, "real.rs");
+    let _ = std::fs::remove_dir_all(&dir);
+}

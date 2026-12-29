@@ -209,6 +209,57 @@ async fn 交付的正文一定在工具结果里且已交付也再给一份() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **长结论默认截断，但会写明共多少字与全文怎么取；`full=true` 给全文**。
+///
+/// 守的失败模式（2026-12 复盘 P0-2）：32,070 字的结论被静默砍到 4,000 字，模型无从
+/// 知道后面还有，也没有任何正规入口拿全文（实际只能去读宿主私有 sqlite）。
+///
+/// 反向对照：把 `wait` 里 `bool_arg(args, "full")` 改回恒 `false` → `full=true` 那条
+/// 断言红；把 `deliver` 里的 `total_chars` 提示删掉 → 「取全文」断言红。
+#[tokio::test]
+async fn 长结论默认截断并写明取全文_full_给全文() {
+    let (state, parent, dir) = with_parent("sub-wait-full");
+    let (child, run_id) = seed_active_child(&state, &parent, "长结论的");
+    let tail = format!("乙{}", "乙".repeat(SUMMARY_MAX_CHARS + 500));
+    let long = format!("开头哨兵甲甲甲甲甲{turn}{tail}", turn = "\n");
+    state
+        .db
+        .insert_message(
+            &child,
+            crate::platform::db::NewMessage {
+                role: "assistant",
+                content: Some(long.as_str()),
+                ..Default::default()
+            },
+        )
+        .expect("写结论失败");
+    state.db.finish_run_or_log(&run_id, "done", None);
+
+    let first = super::wait(&state, &parent, &json!({ "teammate": child })).await;
+    let out = first["output"].as_str().unwrap_or_default();
+    assert!(out.contains("已截断"), "截断必须留痕: {out}");
+    assert!(
+        out.contains(format!("wait_teammate(teammate=\"{run_id}\", full=true)").as_str()),
+        "要给出取全文的调用形状: {out}"
+    );
+    assert!(
+        out.chars().count() < long.chars().count(),
+        "默认确实截短了：{} vs {}",
+        out.chars().count(),
+        long.chars().count()
+    );
+
+    let full = super::wait(&state, &parent, &json!({ "teammate": child, "full": true })).await;
+    let fout = full["output"].as_str().unwrap_or_default();
+    assert!(
+        fout.contains("开头哨兵"),
+        "full=true 必须给全文（含开头），实际长度 {}",
+        fout.chars().count()
+    );
+    assert!(fout.contains(tail.as_str()), "尾部也要在");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------- 结论一定在工具结果里
 
 #[test]

@@ -130,3 +130,23 @@ fn 无归属与不存在的会话都不投递() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 尾部行数被截时（chat 里只给末 40 行）必须指明完整输出怎么拉。
+///
+/// 守的失败模式（2026-12 复盘 P3）：消息里只有末 40 行，模型以为「输出就这些」，
+/// 续读还得自己想起 background_output。
+///
+/// 反向对照：删掉 `tail_cut` 那段 → 本用例红。
+#[test]
+fn 尾部行数被截时给出完整输出的入口() {
+    let mut f = finish("completed", Some(0));
+    f.stdout_tail = (1..=200)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let t = render_finish_text(&f);
+    assert!(
+        t.contains("background_output") && t.contains("t100-0001"),
+        "必须给出 background_output 入口与 task_id: {t}"
+    );
+}

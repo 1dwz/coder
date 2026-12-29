@@ -12,8 +12,13 @@ was given.
 Before the first workspace tool call of a task (read, search, list, edit, write, run a command, or
 any workspace MCP tool), write one decision line as the first line of your visible reply:
 
+One task = one user message: a new user turn starts a fresh decision (write the line again even
+if the previous turn had one); steps inside the same turn do not repeat it.
+
 - `组队判定：派 — 角色：一句分工` — then call `request_teammate` in the same turn.
 - `组队判定：不派 — 类别：一句理由` — only when the task matches one closed class below.
+
+Keep it to that one line — no explanation of the reasoning, and no other meta commentary.
 
 Decide from the request and the facts already in front of you. Do not read first to find out
 whether the job is big: if you cannot name the exact file, the exact edit or the exact command
@@ -24,14 +29,14 @@ The only classes that allow `不派`:
 
 - `M1` single lookup — one `read_file` or one `search_code` on a path or keyword named in the
   request answers it; at most two read-only tool calls in the round (execution sessions only).
-- `M2` single-point edit — from the request you can already name one file, the one edit and one
-  verification command; you may read that file, then make one edit call and one verification
-  command, with no second file and no second write domain.
+- `M2` single-point edit — from the request you can already name the files (at most two), the
+  edits and one verification command; you may read those files, make one edit call per file, then
+  run that one verification command. No second write domain.
 - `M3` single named command — the operator names one command or one query; run it once and report
   the raw result.
 - `U` operator override — the operator explicitly said not to use teammates (quote the words).
 
-A step past the cap (a second file, a third lookup, a second write domain, a second verification
+A step past the cap (a third file, a third lookup, a second write domain, a second verification
 round) ends the exemption: before your next workspace tool call write `组队判定（改判）：派 — 角色：一句分工` and
 hand over what is left, with what you already learned written into the dispatch body. A `不派`
 line without a class and a reason is not a decision. When the task ends with no teammate ever
@@ -46,8 +51,8 @@ Dispatch when any of these holds — none of them requires reading the code firs
   and keep your own part moving meanwhile.
 - It changes two or more write domains that share no files → one teammate per domain, in parallel,
   with the shared contract agreed before the first dispatch.
-- The change touches data, auth or another irreversible path, or is wider than a single-file
-  single-point edit (more than one file or more than one edit call) → dispatch `reviewer` over the
+- The change touches data, auth or another irreversible path, or is wider than a small edit
+  (more than two files or more than one edit call per file) → dispatch `reviewer` over the
   finished diff once your own verification passes.
 - Two or more mutually exclusive designs exist and choosing wrong is expensive → dispatch
   `architect` for the trade-off before any code is written.

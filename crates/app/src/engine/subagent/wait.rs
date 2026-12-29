@@ -112,7 +112,7 @@ async fn wait_one(
             }
         };
         if is_terminal(&run.status) {
-            return deliver(state, parent_session, &child, &run);
+            return deliver(state, parent_session, &child, &run, bool_arg(args, "full"));
         }
         if Instant::now() >= deadline {
             return json!({
@@ -203,7 +203,7 @@ async fn wait_any(state: &SharedState, parent_session: &str, args: &Value) -> Va
             if stale {
                 continue;
             }
-            return deliver(state, parent_session, child, run);
+            return deliver(state, parent_session, child, run, bool_arg(args, "full"));
         }
         if active.is_empty() {
             return json!({
@@ -249,11 +249,16 @@ async fn wait_any(state: &SharedState, parent_session: &str, args: &Value) -> Va
 ///
 /// 两个分支都**把正文带出来**——是否「已交付」是记账口径（exactly-once），
 /// 与「能不能再读一遍」是两件事。
+///
+/// `full = true`（`wait_teammate` 的 `full` 参数）时不截断结论：长结论默认只给前
+/// [`SUMMARY_MAX_CHARS`] 字，但会写清全文怎么取（2026-12 复盘 P0-2：32,070 字的结论
+/// 被静默砍到 4,000 字，模型只能去读宿主私有库）。
 fn deliver(
     state: &SharedState,
     parent_session: &str,
     child: &Session,
     run: &crate::platform::db::Run,
+    full: bool,
 ) -> Value {
     let run_id = run.id.as_str();
     let status = run.status.as_str();
@@ -275,14 +280,34 @@ fn deliver(
             .as_deref()
             .map(str::trim)
             .is_some_and(|t| !t.is_empty());
-    let text = render_result_text(
+    // 交付正文一共多少字（结论卡优先，与 `render_result_text` 同口径）：
+    // 超过上限且没传 `full` 时，在正文后补一句「取全文」的调用形状。
+    let total_chars = conclusion
+        .as_deref()
+        .map(|t| t.trim().chars().count())
+        .filter(|n| *n > 0)
+        .or_else(|| {
+            summary
+                .as_deref()
+                .map(|t| t.trim().chars().count())
+                .filter(|n| *n > 0)
+        })
+        .unwrap_or(0);
+    let mut text = render_result_text(
         child,
         run_id,
         status,
         summary.as_deref(),
         conclusion.as_deref(),
         run.error.as_deref(),
+        full,
     );
+    if !full && total_chars > SUMMARY_MAX_CHARS {
+        text.push_str(&format!(
+            "（全文共 {total_chars} 字，上面只给了前 {SUMMARY_MAX_CHARS} 字；\
+             取全文：wait_teammate(teammate=\"{run_id}\", full=true)）\n",
+        ));
+    }
     let claimed = match state.db.claim_subagent_delivery(run_id, "tool") {
         Ok(v) => v,
         Err(e) => {

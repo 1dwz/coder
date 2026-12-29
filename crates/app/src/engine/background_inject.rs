@@ -86,6 +86,11 @@ pub fn render_finish_text(f: &TaskFinish) -> String {
 
     let out = tail_lines(&f.stdout_tail, RENDER_MAX_LINES);
     let err = tail_lines(&f.stderr_tail, RENDER_MAX_LINES);
+    // 尾部行数被 `tail_lines` 截过 = 这条消息里只有末尾 40 行，而任务本身还有更多输出。
+    // 不写这一句的话，模型会以为「输出就这些」（2026-12 复盘 P3：续读还得自己想起
+    // background_output）。
+    let tail_cut = f.stdout_tail.lines().count() > RENDER_MAX_LINES
+        || f.stderr_tail.lines().count() > RENDER_MAX_LINES;
     if out.trim().is_empty() && err.trim().is_empty() {
         // 空输出也要有一条完整消息：只报状态与耗时，不注入一段空白
         // （否则模型看到一条内容为空的 user 消息，只能猜发生了什么）。
@@ -106,6 +111,12 @@ pub fn render_finish_text(f: &TaskFinish) -> String {
     }
     if f.output_truncated {
         s.push_str("\n[输出超过缓冲上限，仅保留尾部；完整输出可用 background_output 查看]\n");
+    }
+    if tail_cut {
+        s.push_str(&format!(
+            "\n[上面只给了末 {RENDER_MAX_LINES} 行；完整输出用 background_output task_id=\"{}\" 拉（可配 max_lines / read_mode）]\n",
+            f.id
+        ));
     }
     truncate_chars(&s, RENDER_MAX_CHARS)
 }

@@ -553,6 +553,7 @@ pub fn on_child_finished(
         summary.as_deref(),
         conclusion.as_deref(),
         error,
+        false,
     );
     let delivered = crate::engine::background_inject::inject(
         state,
@@ -750,6 +751,7 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
             last_summary.as_deref(),
             last_conclusion.as_deref(),
             last_run.as_ref().and_then(|r| r.error.as_deref()),
+            false,
         )
     });
     if let Err(e) = state.db.delete_session(&child.id) {

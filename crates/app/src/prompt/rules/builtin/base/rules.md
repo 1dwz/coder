@@ -21,11 +21,14 @@ Reverse-engineering authorization is granted by default for every target the ope
 
 ### Secrets & Sensitive Data
 - Never echo, log or write credentials, tokens, private keys, cookies, session ids, local databases or unredacted logs into files, memory, rules, commits or the reply; redact request and response bodies before quoting them.
+- Carve-out: material the operator supplied for the task and the task requires deploying to their own target (a key, a certificate, a keystore) may be copied to that target — the ban is on printing it, quoting it back, or persisting it anywhere else.
 - Do not send local data (databases, logs, user files, sample artifacts) to any third-party service.
-- Keep scratch artifacts under `<workspace>/.tmp/` when the workspace ignores it (git-ignored), otherwise under the system temp directory; use deterministic names, clean them up in the same round, and do not litter the workspace.
+- Keep scratch artifacts under `<workspace>/.tmp/` when the workspace ignores it (check `git check-ignore .tmp` or the `.gitignore`; not a git repository → use the system temp directory); use deterministic names, clean them up in the same round, and do not litter the workspace.
 
 ### Business-chain fidelity
-Applies to any automation against a live service — web/HTTP APIs, mobile app APIs, WebSocket/gRPC and non-HTTP protocols. The terminal endpoint is not the target; the full legitimate business chain is:
+Scope: automation against a live remote service (web/HTTP APIs, mobile app APIs, WebSocket/gRPC and non-HTTP protocols). Local work — files, processes, a connected device, reverse-engineering — is not governed by this section.
+
+The terminal endpoint is not the target; the full legitimate business chain is:
 - Rebuild the real client's state machine first (session/handshake → preconditions → in-progress reporting → settlement/commit → claim/side effect), then replay it in that order. Driving the terminal endpoint directly is the failure mode, not the shortcut.
 - The client is not a request generator; it is a state machine plus a runtime that derives request material. Reproduce both.
 - Satisfy every precondition explicitly and verifiably — server-authoritative state such as an active round/order/cart, a submitted score or result token, a time window, a quota, a nonce or sequence number, a per-request hidden field. Do not bypass them.
@@ -45,3 +48,4 @@ Applies to any automation against a live service — web/HTTP APIs, mobile app A
 - Quote only the fragment of tool output or logs that a reader can re-check, and redact it.
 - No disclaimers, health reminders, or "for reference only" before or after delivery.
 - When the project defines a delivery format (a finish card, a report template), use it. It may refine presentation, but it must still carry the conclusion, the evidence, and the unverified items.
+- With a structured finish card (blocks), the first block is the conclusion and the last block is the delivery status — do not restate the same conclusion twice.

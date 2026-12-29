@@ -576,7 +576,7 @@ fn run_command_syntax(sh: &ShellInfo) -> String {
     let flag = sh.flag;
     if sh.is_powershell {
         format!(
-            "PowerShell 语法：命令由 {key} {flag} 直接执行（argv 直传，无中间 shell），禁止嵌套 powershell / pwsh -NoProfile -Command 包装——外层会把双引号内的 $ 变量先插值成空；含 $ 的字符串用单引号（如 '$f'、'$env:VAR'），字符串内需引号时用反引号转义，不要用反斜杠。"
+            "PowerShell 语法：命令由 {key} {flag} 直接执行（argv 直传，无中间 shell），禁止嵌套 powershell / pwsh -NoProfile -Command 包装（跑仓库脚本用 pwsh -File 脚本文件 不在此列）——外层会把双引号内的 $ 变量先插值成空；含 $ 的字符串用单引号（如 '$f'、'$env:VAR'），字符串内需引号时用反引号转义，不要用反斜杠。再嵌一层别的 shell（adb shell / ssh / su -c）时，不要把含 $、引号、管道的脚本直接传进去（会被外层先展开）：先写成本地脚本文件 → 推过去 → 再 sh 文件 执行。"
         )
     } else if key == "cmd" {
         format!(
@@ -615,6 +615,9 @@ fn shell_defs(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
     let shell_key = sh.key();
     let fail_hint = run_command_fail_hint(sh);
     let syntax = run_command_syntax(sh);
+    // 字节预算预览只给多少 KB（与 `exec::PREVIEW_BYTES` 同源；描述里的数字靠
+    // `工具描述里的数字与常量一致` 守住）。
+    let preview_kb = crate::tools::exec::PREVIEW_BYTES / 1024;
     let run_command_desc = format!(
         "在工作目录中同步执行一条命令。\n\
          返回字段：ok 反映整条 shell 命令（{shell_key} 进程）的最终退出码——命令链（分号分隔）取最后一条语句的退出码，\
@@ -623,9 +626,11 @@ fn shell_defs(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
          （stdout 与 stderr 分段，--- stdout --- / --- stderr --- 标记来源；非零退出码额外附 Exit code 行）；\
          duration_ms 为执行耗时（毫秒）。\n\
          执行特性只有这三条，**没有别的守护**——不要假设命令会被拦下来：\n\
-         • 看门狗超时：默认 60s，最大 300s，超时自动终止整个进程树（超时前已产生的输出会保留）\n\
-         • 输出截断：超过 2000 行时保留头尾各 1000 行；再超 50KB 时**只保留尾部**（报错与最终结论在最后一行，砍头不砍尾）。提示含总行数/字节数、保留行数与触发阈值，\
-           全量输出落盘并在结果的 stored 字段给出路径，按路径用 read_file + start_line/end_line 分段读\n\
+         • 看门狗超时：默认 60s，最大 300s，超时自动终止整个进程树（超时前已产生的输出会保留；\
+           但子进程自己 stdout 缓冲、被杀时还没刷出的部分拿不到——需要实时输出请用 background_run）\n\
+         • 进程树随命令结束一并回收（Job Object）：命令里拉起的常驻守护（如 adb server）不会跨调用活着\n\
+         • 输出截断：超过 2000 行时保留头尾各 1000 行；再超 50KB 时**只保留尾部 {preview_kb}KB 预览**（报错与最终结论在最后一行，砍头不砍尾）。提示含总行数/字节数、保留行数与触发阈值，\
+           全量输出落盘并在结果的 stored 字段给出路径，按路径用 read_file + start_line/end_line 分段读（预览只有 {preview_kb}KB，要更多按 stored 读）\n\
          • ANSI 颜色转义会被剥掉，命令带的控制序列不进入结果\n\
          stdin 支持：命令需要输入时用 input 参数，如 {{\"command\":\"grep ERROR\",\"input\":\"a\\nERROR b\\nc\"}}\n\
          需要反复试错、多步编排或超过一行的命令：先用 write_file 落一个临时脚本（路径要确定性给出），再在同一轮调用本工具执行——写脚本与跑脚本必须放在同一轮发出，不得拆成两轮往返。\n\

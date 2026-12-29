@@ -146,7 +146,10 @@ fn shell_command_line(shell: &ShellFacts) -> String {
     if shell.is_powershell {
         format!(
             "- 命令：实测 shell = {key}（PowerShell 系）—— 由 {key} {flag} 直接执行，argv 直传；\
-             禁止嵌套 powershell / pwsh -NoProfile -Command 包装；含 $ 的串用单引号，串内引号用反引号转义。"
+             禁止嵌套 powershell / pwsh -NoProfile -Command 包装（跑仓库脚本用 pwsh -File 脚本文件 不在此列）；\
+             含 $ 的串用单引号，串内引号用反引号转义；\
+             再嵌一层别的 shell（adb shell / ssh / su -c）时不要把含 $、引号或管道的脚本直接塞进去 ——\
+             先把脚本写成文件、推过去，再 sh 文件 执行。"
         )
     } else if key == "cmd" {
         format!(
