@@ -44,10 +44,10 @@ pub(super) async fn execute_tool_round(
         .with_cancel(sink.cancel_receiver())
         .with_owner(session_id, sink.run_id())
         .with_subagent_depth(subagent_depth);
-    // 技能作用域：与下发侧、上下文段**同一个判据**（`skills::resolve_scope`）。
+    // 技能作用域：与下发侧、`<capabilities>` 段**同一个判据**（`skills::resolve_scope`）。
     // 执行期必须再算一次而不是信任下发侧：`use_skill` 的名字由模型给出，
     // 而作用域可能在任务中途被用户改（设置页 `skills_dir`）。这里算出的集合既是「能读到的技能」
-    // 也是拒绝文案里列出的「可用技能」——两处同源，才不会出现「提示里列了它、调用却说没有」。
+    // 也是拒绝文案里列出的「可用知识库」——两处同源，才不会出现「提示里列了它、调用却说没有」。
     let skill_scope = crate::prompt::skills::resolve_scope(&state.db, cwd, Some(session_id));
     // 每个工具块自己的「出现时刻」在它**真正开始执行**时取（见循环里的 `emit_tool_start`）：
     // 不再让同批工具共享批次起点 —— 共享时前端给多张运行中卡片显示同一个计时，

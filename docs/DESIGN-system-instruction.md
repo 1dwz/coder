@@ -36,7 +36,7 @@
 
 **三条不变式**（改任何一处前先对一下）：
 
-1. **装配只在模板里**：加一段内容 = 加一个变量并在 `SYSTEM_TEMPLATE` 里放位置，不在 Rust 里拼字符串。
+1. **装配只在模板里**：加一段内容 = 加一个变量并在 `SYSTEM_PARTS` 里放位置（`SYSTEM_TEMPLATE` 由同批字面量拼出），不在 Rust 里拼字符串。
 2. **项目覆盖只换 `role`**：行为纪律、机制事实、规则、记忆、环境由宿主统一注入，不交给文件去关。
 3. **同一句话只住一处**：按 §7.5 的表判归属；跨载体重复无机械门禁（原 `instructionDedup` 已随旧树删除），靠人工审。
 
@@ -148,7 +148,7 @@ prompt/builtin/roles/*.md          内置模式池（ask / 架构 / 调试 / 编
                                    身份正文 + `when_to_use` + `groups`；领域角色由用户在 Agents/ 自建
 prompt/builtin/mechanism.md        规则 / 记忆的机制说明（{{ mechanism }}，进 rules 段末尾）
 DEFAULT_ROLE                       一段 Coder 开篇 + Default.md
-SYSTEM_TEMPLATE                    装配模板（六个标签：base / role / rules / memory / capabilities / env）
+SYSTEM_PARTS / SYSTEM_TEMPLATE       装配段（六个标签：base / role / rules / memory / capabilities / env）；生产逐段渲染
 ```
 
 `prompt::rules::builtin.rs::BASE_SYSTEM_RULES` 用 `concat!` + `include_str!` 把六份基础规则拼成一份，
@@ -207,7 +207,7 @@ alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条棘轮与 `cont
 **第二次搬（2026-12 末）把这个代价消掉了**：条款先搬到 `rules/builtin/discipline.md`，
 随后整层重构成 `rules/builtin/base/` 的五模块 + 执行纪律，`Default.md` 只剩人格与工程准则。
 现在「换角色不丢纪律」是结构保证，不是取舍。
-**不要为了「加一段总是要看的要求」去改 `SYSTEM_TEMPLATE`**：模板里的固定段只能是基础规则、
+**不要为了「加一段总是要看的要求」去改 `SYSTEM_PARTS`**：模板里的固定段只能是基础规则、
 身份与机制说明；总是要看的行为条款进 `rules/builtin/base/` 的对应模块。
 
 **身份与别的载体分家**（原因见 §2）：把行为要求并进身份，换一份角色就会顺手把它们整段换掉，
