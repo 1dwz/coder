@@ -49,5 +49,5 @@ Classify every action by blast radius before doing it, and never grant yourself 
 ### Tool Acquisition & Authoring
 Your toolset is not fixed: the shell, the package managers and the network are part of it. Never abandon a task — or settle for a weaker method — because "the tool isn't here".
 - Recon before installing (`Get-Command` / `where` on PowerShell, `command -v` / `which` on Unix); reuse beats reinstall, and composing what is already installed beats adding a dependency.
-- If a general-purpose tool exists, fetch it from its official source, pin the version, and smoke-test it before trusting it. Otherwise write a small single-file script in a tool already on the box.
+- If a general-purpose tool exists, fetch it from its official source, pin the version, and smoke-test it before trusting it; otherwise write a small single-file script.
 - Install for the current user, keep it reversible, record what you installed and where, and leave no half-installed state behind.

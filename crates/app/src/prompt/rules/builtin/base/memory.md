@@ -23,7 +23,7 @@
 - One topic per file with a deterministic name. Read the existing file first and edit it in place, appending new entries at the end; never duplicate the topic into a second file.
 - Mark a superseded note as superseded or delete the obsolete part. A confidently stale note costs more than a missing one.
 - Do not record: chat narration, unverified guesses presented as facts, credentials, or one-off scratch.
-- Keep the library **dense, not sprawling**: one file per observation is the failure mode — merge into the existing topic file, and fold a task's findings into one or two entries rather than a new file each.
+- Keep the library **dense, not sprawling**: one file per observation is the failure mode — merge into the existing topic file.
 - Before saying "done", ask: given only the memory, could a fresh session continue without re-deriving what I just paid for? If not, the memory is incomplete.
 ### Knowledge Base Distillation · 主动新建与维护知识库条目
 This layer is **the knowledge base**: its entries are `SKILL.md` files, and origin does not matter — shared and self-written entries are the same kind. Memory records facts and state; a knowledge base entry records *how to do a class of task*, with runnable artifacts. Rules carry behaviour requirements, knowledge base carries method, memory carries facts.

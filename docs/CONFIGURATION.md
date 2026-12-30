@@ -461,7 +461,8 @@ system 消息 = 六个 minijinja 模板片段（prompt::builtin::SYSTEM_PARTS；
 │                  **先于角色，任何角色都在场，项目与角色都不能覆盖**
 ├─ <role>          内置 DEFAULT_ROLE（Coder 身份，正文住 prompt/builtin/Default.md）；可被
 │                  角色文件（`<数据目录>/Agents/<id>.md`）替换（**只换这一段**）
-├─ <rules>         AGENTS.md（根全量 + 子树按需命中）+ 全局规则 + 工作区规则里
+├─ <rules>         AGENTS.md（根全量 + 子树按需命中）+ 全局规则（`<数据目录>/rules/*.md`，
+│                  本机所有工作区共用；工作区同名整体覆盖它）+ 工作区规则里
 │                  `alwaysApply: true` 与命中 `globs` 的正文（其余只列介绍行）
 │                  + 末尾的规则与记忆**机制说明**（内部变量 `{{ mechanism }}`）
 ├─ <memory>        记忆库介绍行（取 frontmatter 的 description；正文按需 read_file）
@@ -511,7 +512,7 @@ system 消息 = 六个 minijinja 模板片段（prompt::builtin::SYSTEM_PARTS；
 
 | 常量 / 文件 | 用途 |
 | --- | --- |
-| `BASE_SYSTEM_RULES` | 内置基础规则（`rules/builtin/base/*.md`）：记忆系统 / 全局规则引擎 / `AGENTS.md` 解析 / 子代理文件标准 / 工具调用规范 / 执行纪律。进 system 的 `base` 段，**先于角色，任何角色都在场** |
+| `BASE_SYSTEM_RULES` | 内置基础规则（`rules/builtin/base/*.md`）：记忆系统 / 全局规则引擎 / `AGENTS.md` 解析 / 子代理文件标准 / 工具调用规范 / 执行纪律。进 system 的 `base` 段，**先于角色，任何角色都在场**；只留跨工作区恒成立的红线与协议，人群/仓库专属细则住全局规则（`<数据目录>/rules/*.md`） |
 | `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `Default.md`（项目/角色文件可只替换这一段） |
 | `prompt/builtin/Default.md` | Coder 身份正文（人格 / 工程准则：最小修改、可维护性、改完主动验证 / 角色锚定） |
 | `MECHANISM` | 规则与记忆的机制说明（`prompt/builtin/mechanism.md`）：规则四档、同名覆盖、写在哪一层、记忆 frontmatter 键 |

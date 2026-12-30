@@ -709,6 +709,38 @@ fn 基础规则住base段而不随角色消失() {
     );
 }
 
+/// 「人群 / 仓库专属细则」不再回潮进基础规则：六份 base 正文里不得再出现
+/// 已被移到全局规则的长段（`Tool Acquisition & Authoring` 全量、`Team gate`、
+/// `Anti-Laziness Protocol` 的长例子），它们要么在全局规则里，要么只留一行指针。
+///
+/// 改坏哪一处会红：把 `Tool Acquisition & Authoring` 的「Recon the machine before
+/// installing anything」整段抄回 base → 本用例点名；`Discipline` 里的
+/// `Telltale phrasings` 只保留短版，不出现长例子清单。
+#[test]
+fn 基础规则不承载人群专属细则() {
+    let body = crate::prompt::rules::builtin::BASE_SYSTEM_RULES;
+    // 已抽到全局规则的整段内容：出现在 base 里就是「没抽干净」。
+    for gone in [
+        "Recon the machine before installing anything",
+        "Think in pipelines first",
+        "Keep it user-scope and reversible",
+        "Do not treat fetching a sample's C2 or payload URL",
+        "Tooling handed to you by the sample",
+        "Skip hidden directories and dependency/build output directories",
+        "Every recipe states: verified or not",
+    ] {
+        assert!(
+            !body.contains(gone),
+            "基础规则里还留着已抽到全局规则的细则 `{gone}`：它属于人群专属规则，内置只留指针"
+        );
+    }
+    // 指针必须在：base 里要有一句告诉模型去 `## 全局规则` 找细节。
+    assert!(
+        body.contains("global rules"),
+        "基础规则缺「细节在全局规则」的指针：模型不知道去哪读被抽走的条款"
+    );
+}
+
 /// 基础规则不得越出授权范围：业务链只在远程自动化下生效，且写明「不阻塞本地工作」。
 ///
 /// 守的失败模式：把「业务链保真」段的 scope 开头删掉，或把「不适用于本地工作」那句
