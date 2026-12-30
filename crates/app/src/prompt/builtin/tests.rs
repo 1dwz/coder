@@ -1136,6 +1136,23 @@ fn 组队判定位于subagents与orchestrator首节并写进输出契约() {
         contract.contains(TEAM_GATE_MARKER),
         "orchestrator.md 的 `## 输出契约` 小节必须写终局留痕的组队判定记号:\n{contract}"
     );
+
+    // Coder（Default.md）没有 `## 组队判定` 首节：它把判定写进「主会话模式」下的一条工作准则。
+    let default_md = team_gate_body(&bodies, "Default.md");
+    assert!(
+        default_md.contains("### 1. 主会话模式"),
+        "Default.md 缺 `### 1. 主会话模式` 小节——Coder 的组队判定没有落点"
+    );
+    let main_mode = section_text(
+        default_md,
+        |l| l.starts_with("### 1. 主会话模式"),
+        |l| l.starts_with("### "),
+    )
+    .expect("Default.md 缺 `### 1. 主会话模式` 小节");
+    assert!(
+        main_mode.contains(TEAM_GATE_MARKER),
+        "Default.md 的 `### 1. 主会话模式` 必须含组队判定记号（Coder 主会话的判定入口）:\n{main_mode}"
+    );
 }
 
 /// G3 最小活类别单作者：`M1` / `M2` / `M3` 只在 `base/subagents.md` 出现，内置正文全集里
