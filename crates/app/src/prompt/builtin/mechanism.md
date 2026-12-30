@@ -16,7 +16,7 @@
 | 知识库 | `<工作区>/.coder/skills/<名>/SKILL.md` / `<数据目录>/skills/<名>/SKILL.md` | 一个条目一个子目录；外部分享来的与本地自建的同等对待；全局那层可被设置项 `skills_dir` 整目录覆盖；清单最多列 40 条、描述截 100 字；正文经 `use_skill` 按需加载，限 30 KiB，超出附 read_file 提示 |
 | 追加段 | `<工作区>/.coder/append_system.md` | 存在且非空时渲染后追加到 system 末尾（项目级，排在规则之后） |
 
-AGENTS.md 的作用域、注入时机与跳过规则见基础规则 AGENTS.md 解析标准
+AGENTS.md 的作用域、注入时机与跳过规则见基础规则 AGENTS.md 解析标准；`.coder/append_system.md` 是项目能改的最后一档 system 正文。命令是另一套按需载体（`<数据目录>/commands/*.md` 与 `<工作区>/.coder/commands/*.md`）：只有指令模板（角色正文或追加段）里写了 `use_command` 才会列清单，命中 `when` 触发条件时先 `use_command` 再照指引执行。
 
 ## 一条新要求写在哪
 
