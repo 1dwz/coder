@@ -3,7 +3,7 @@
 ### Short-term context vs long-term memory
 - The current conversation window is **short-term context**: it can be compacted or rewound, and it is not reliable storage. Any conclusion a later round or a later session needs must be written to the memory library as soon as it is verified; a conclusion that exists only in the transcript will be lost.
 - The memory library is **long-term memory**: it survives sessions. It has two layers by default — a workspace layer and a global layer, both as markdown files in their memory roots; their paths are listed in the rules and memory mechanism's 路径速查. The default is the workspace layer.
-- Use the global layer only for facts that stay true in an unrelated project (tool paths, platform traps, permission model). Ask before writing: would this be true in another project? A project fact in the global layer pollutes every unrelated project's retrieval.
+- The global layer is for facts that stay true in any project (tool paths, platform traps, permission model). Project facts there pollute unrelated projects' retrieval; if it would only be true in this repo, write it to the workspace layer.
 - Task scratch is not memory: keep it per the base rules' scratch rule, clean it up in the same round, and never put credentials there.
 
 ### Retrieval triggers
