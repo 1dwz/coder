@@ -515,7 +515,7 @@ system 消息 = 六个 minijinja 模板片段（prompt::builtin::SYSTEM_PARTS；
 | `BASE_SYSTEM_RULES` | 内置基础规则（`rules/builtin/base/*.md`）：记忆系统 / 全局规则引擎 / `AGENTS.md` 解析 / 子代理文件标准 / 工具调用规范 / 执行纪律。进 system 的 `base` 段，**先于角色，任何角色都在场**；只留跨工作区恒成立的红线与协议，人群/仓库专属细则住全局规则（`<数据目录>/rules/*.md`） |
 | `DEFAULT_ROLE` | 主 agent 的身份：短开篇 + `Default.md`（项目/角色文件可只替换这一段） |
 | `prompt/builtin/Default.md` | Coder 身份正文（人格 / 工程准则：最小修改、可维护性、改完主动验证 / 角色锚定） |
-| `MECHANISM` | 规则与记忆的机制说明（`prompt/builtin/mechanism.md`）：规则四档、同名覆盖、写在哪一层、记忆 frontmatter 键 |
+| `MECHANISM` | 规则与记忆的机制说明（`prompt/builtin/mechanism.md`）：规则四档、同名覆盖、写在哪一层、记忆 / 知识库 / 命令 frontmatter 键、追加段 |
 | `SYSTEM_PARTS` / `SYSTEM_TEMPLATE` | 六个标签的模板片段（生产逐段渲染 `render_with_sections` 并报各段字符数）；`SYSTEM_TEMPLATE` 是同一批字面量的整份拼法（测试对拍） |
 
 \* `DEFAULT_INSTRUCTIONS`（内置行为契约）**已于 2026-11-20 整段删除**，随 `<instructions>` 标签一起。

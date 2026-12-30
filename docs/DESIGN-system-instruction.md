@@ -146,7 +146,7 @@ prompt/builtin/Default.md          Coder 身份正文（人格 + 工程准则 + 
                                    角色文件整份替换它
 prompt/builtin/roles/*.md          内置模式池（ask / 架构 / 调试 / 编排 / 审查 / 研究）：
                                    身份正文 + `when_to_use` + `groups`；领域角色由用户在 Agents/ 自建
-prompt/builtin/mechanism.md        规则 / 记忆的机制说明（{{ mechanism }}，进 rules 段末尾）
+prompt/builtin/mechanism.md        规则 / 记忆 / 知识库 / 命令的机制说明（{{ mechanism }}，进 rules 段末尾）
 DEFAULT_ROLE                       一段 Coder 开篇 + Default.md
 SYSTEM_PARTS / SYSTEM_TEMPLATE       装配段（六个标签：base / role / rules / memory / capabilities / env）；生产逐段渲染
 ```
