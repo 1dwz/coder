@@ -56,4 +56,3 @@ Your toolset is not fixed: the shell, the package managers and the network are p
 - Keep it user-scope and reversible: install for the current user, not system-wide; no credentials in the script; scratch under the temp dir; never send local data to a third party.
 - Verify before trusting: run `--version` or a smoke test on a known input. Something downloaded but not executable is not an acquisition — and a tool that fails silently is worse than no tool.
 - Record what you installed, where, and the exact command that ran it (session memory) so the next run reuses it; leave no half-installed state behind.
-- Blast radius still applies: installing, running a freshly fetched binary, or reaching an upstream URL is subject to **Untrusted Code & Samples** and **Action Scope, Authorization & Blast Radius**.
