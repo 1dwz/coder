@@ -14,6 +14,7 @@
 | 子树指令 | `<工作区>/<子树>/AGENTS.md` | 按子树作用域按需注入，是根文件的**增量**；跳过隐藏项与依赖 / 构建产物目录，有深度上限 |
 | 记忆 | `<工作区>/.coder/memory/*.md` / `<数据目录>/memory/*.md` | 只收顶层 `*.md`、`*.txt` |
 | 知识库 | `<工作区>/.coder/skills/<名>/SKILL.md` / `<数据目录>/skills/<名>/SKILL.md` | 一个条目一个子目录；外部分享来的与本地自建的同等对待；全局那层可被设置项 `skills_dir` 整目录覆盖 |
+| 追加段 | `<工作区>/.coder/append_system.md` | 存在且非空时渲染后追加到 system 末尾（项目级，排在规则之后） |
 
 AGENTS.md 的作用域、注入时机与跳过规则见基础规则 AGENTS.md 解析标准
 
@@ -26,6 +27,7 @@ AGENTS.md 的作用域、注入时机与跳过规则见基础规则 AGENTS.md �
 | 只跟某个子项目有关 | 两种都行：那个子目录放一份 `AGENTS.md`（进那棵子树才展开正文）；或 `.coder/rules/` 的子目录里放一份 `.md`（还能再按 `globs` / `alwaysApply` 细分） |
 | 「记得有这么个东西，用到再说」 | 规则只写 `description`（只进介绍行） |
 | 一条可复用的领域工作流程 | 知识库条目（`SKILL.md`） |
+| 项目级、不属于任何规则主题的硬性追加 | `.coder/append_system.md`（渲染后接在 system 末尾） |
 
 ## 四档与同名覆盖
 

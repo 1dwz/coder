@@ -425,6 +425,11 @@ fn 规则与记忆机制作为内部变量随每轮下发() {
     for needle in ["alwaysApply", "globs", "四档与同名覆盖"] {
         assert!(MECHANISM.contains(needle), "机制说明缺 {needle}");
     }
+    // 追加段是 AGENTS.md / 规则之外的项目级指令通道：口径漂了，模型就只会改规则。
+    assert!(
+        MECHANISM.contains(".coder/append_system.md") && MECHANISM.contains("渲染后追加到 system 末尾"),
+        "机制说明缺追加段口径（路径或「渲染后追加到 system 末尾」）——模型不知道还有这一档项目级指令"
+    );
 }
 
 /// 记忆分层判据必须随基础规则下发，且**默认层是工作区**。
