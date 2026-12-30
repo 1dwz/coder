@@ -504,6 +504,42 @@ fn 规则与记忆机制作为内部变量随每轮下发() {
         fm_section.contains(&format!("至多 {injected_val} 条")),
         "`## 知识库的 frontmatter` 没写「至多 {injected_val} 条」（来自 MAX_INJECTED_SKILLS = {injected_val}）"
     );
+    // 命令 frontmatter 只认 name / description / when（commands.rs::parse），容量 64 / 40。
+    let cmd_src = include_str!("../commands.rs");
+    let cmd_section = MECHANISM
+        .split("## 命令的 frontmatter")
+        .nth(1)
+        .unwrap_or_else(|| {
+            panic!("机制说明缺 `## 命令的 frontmatter` 小节：模型不知道命令文件认哪些键")
+        });
+    assert!(
+        cmd_src.contains("frontmatter::value(fm.head, \"name\")")
+            && cmd_src.contains("frontmatter::value(fm.head, \"description\")")
+            && cmd_src.contains("frontmatter::value(fm.head, \"when\")"),
+        "commands.rs 的 frontmatter 键变了——机制说明的命令键表要同步"
+    );
+    for needle in ["name", "description", "when"] {
+        assert!(
+            cmd_section.contains(needle),
+            "`## 命令的 frontmatter` 缺 `{needle}`：模型写命令时会漏键或被静默忽略"
+        );
+    }
+    for name in ["MAX_COMMANDS", "MAX_ITEMS_IN_PROMPT"] {
+        let line = cmd_src
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("pub const {name}")))
+            .unwrap_or_else(|| panic!("commands.rs 缺 {name}"));
+        let value = line
+            .split('=')
+            .nth(1)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';');
+        assert!(
+            cmd_section.contains(value),
+            "机制说明写的命令容量与 commands.rs 的 {name} = {value} 不一致"
+        );
+    }
 }
 
 /// 记忆分层判据必须随基础规则下发，且**默认层是工作区**。
