@@ -43,7 +43,7 @@ AGENTS.md 的作用域、注入时机与跳过规则见基础规则 AGENTS.md �
 
 1. 文件在哪：按**会话 cwd** 解析（`<cwd>/.coder/rules/`），不是宿主启动目录。
 2. frontmatter 是否闭合：只认 `---` 开头且闭合的头。
-3. 字段名拼错：只认 `name` / `description` / `globs` / `alwaysApply`，其余键静默忽略、**不报错**。
+3. 字段名拼错：只认 `name` / `description` / `globs` / `alwaysApply`，其余键静默忽略、**不报错**；`alwaysApply` 只认字符串 `true`（大小写不敏感），写 `yes` / `1` 都当没有。
 4. `globs` 没命中：判据是本会话真的读写过的路径；子目录 `AGENTS.md` 同理（该子树没被读写过就只列介绍行），另外它在跳过清单里的目录下或超过遍历深度时根本不会被收集。
 5. 同名被覆盖：更具体那层的同名文件整体压过低层。
 6. 仍不对：请操作者看 `GET /api/rules?cwd=<路径>` 核对后端实际收集结果（多数会话没有 HTTP 工具）。
