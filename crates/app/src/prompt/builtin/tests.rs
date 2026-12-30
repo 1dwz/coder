@@ -768,6 +768,105 @@ fn 五大核心模块齐备() {
     }
 }
 
+/// 基础规则里用反引号写的**工具名**（带下划线、工具名形状的标识符）必须真的存在于
+/// 当前工具集：内置工具（`BuiltinTools::builtin_tool_names()`）或条件性追加的工具
+/// （`use_skill` / `use_command` / `mcp_reconnect` / `todo_write` / `finish_task` /
+/// 目标三件 / 队友六件）。反引号里形如工具名却对不上任何一个的，模型会照抄一个不存在
+/// 的名字去调，然后白跑一轮。
+///
+/// 已知的**非工具**反引号标识符（配置键 / 角色 id / 字段名）列在 `KNOWN_CONFIG` 里，
+/// 不参与这条判据；新增一条配置键时把它加进 `KNOWN_CONFIG`，别放宽判据。
+///
+/// 反向对照：在 `base/tools.md` 里写一句 `用 \`total_bogus_tool\` 做`要`的活` →
+/// 本用例点名 `total_bogus_tool`；删掉它 → 绿。
+#[test]
+fn 基础规则引用的工具名必须真实存在() {
+    let mut available: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names();
+    for extra in [
+        "use_skill",
+        "use_command",
+        "mcp_reconnect",
+        "todo_write",
+        "finish_task",
+        "get_goal",
+        "propose_goal",
+        "update_goal",
+        "request_teammate",
+        "assign_task",
+        "wait_teammate",
+        "list_teammates",
+        "dismiss_teammate",
+        "get_teammate_transcript",
+        "locate_code",
+    ] {
+        available.push(extra.to_string());
+    }
+    // 反引号里出现的、不是工具名的标识符（配置键 / 角色 id / frontmatter 字段 / 目录名）。
+    const KNOWN_CONFIG: [&str; 24] = [
+        "allowed_mcp_servers",
+        "when_to_use",
+        "skills_dir",
+        "alwaysApply",
+        "globs",
+        "description",
+        "dispatchable",
+        "groups",
+        "name",
+        "node_modules",
+        "architect",
+        "ask",
+        "debug",
+        "orchestrator",
+        "researcher",
+        "reviewer",
+        "coder",
+        "read",
+        "edit",
+        "command",
+        "mcp",
+        "dist",
+        "target",
+        "build",
+    ];
+    let mut bad: Vec<String> = Vec::new();
+    for (file, body) in all() {
+        if !file.starts_with("base/") {
+            continue;
+        }
+        for line in body.lines() {
+            let mut rest = line;
+            while let Some(start) = rest.find('`') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('`') else {
+                    break;
+                };
+                let token = &after[..end];
+                rest = &after[end + 1..];
+                // 只看「工具名形状」的标识符：全小写 + 下划线。
+                if !token.contains('_')
+                    || !token
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                {
+                    continue;
+                }
+                if available.iter().any(|n| n == token) {
+                    continue;
+                }
+                if KNOWN_CONFIG.contains(&token) {
+                    continue;
+                }
+                bad.push(format!("{file}: `{token}`"));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "基础规则里出现了不存在的工具名（模型会照抄去调，然后失败）：\n  {}",
+        bad.join("\n  ")
+    );
+}
+
 /// 内置子代理角色必须符合 `BaseSystemRules` 里的子代理文件标准：
 /// frontmatter 给出 `name` / `description`，正文含职责边界、输入契约、输出契约三节。
 ///
