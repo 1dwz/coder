@@ -13,7 +13,7 @@
 | 工作区指令 | `<工作区>/AGENTS.md` | 恒全量加载，**不解析 frontmatter** |
 | 子树指令 | `<工作区>/<子树>/AGENTS.md` | 按子树作用域按需注入，是根文件的**增量**；跳过隐藏项与依赖 / 构建产物目录，有深度上限 |
 | 记忆 | `<工作区>/.coder/memory/*.md` / `<数据目录>/memory/*.md` | 只收顶层 `*.md`、`*.txt` |
-| 知识库 | `<工作区>/.coder/skills/<名>/SKILL.md` / `<数据目录>/skills/<名>/SKILL.md` | 一个条目一个子目录；外部分享来的与本地自建的同等对待；全局那层可被设置项 `skills_dir` 整目录覆盖 |
+| 知识库 | `<工作区>/.coder/skills/<名>/SKILL.md` / `<数据目录>/skills/<名>/SKILL.md` | 一个条目一个子目录；外部分享来的与本地自建的同等对待；全局那层可被设置项 `skills_dir` 整目录覆盖；清单最多列 40 条、描述截 100 字；正文经 `use_skill` 按需加载，限 30 KiB，超出附 read_file 提示 |
 | 追加段 | `<工作区>/.coder/append_system.md` | 存在且非空时渲染后追加到 system 末尾（项目级，排在规则之后） |
 
 AGENTS.md 的作用域、注入时机与跳过规则见基础规则 AGENTS.md 解析标准

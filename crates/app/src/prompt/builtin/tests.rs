@@ -430,6 +430,29 @@ fn 规则与记忆机制作为内部变量随每轮下发() {
         MECHANISM.contains(".coder/append_system.md") && MECHANISM.contains("渲染后追加到 system 末尾"),
         "机制说明缺追加段口径（路径或「渲染后追加到 system 末尾」）——模型不知道还有这一档项目级指令"
     );
+    // 知识库段的容量事实：清单 40 条 / 描述 100 字 / 正文 30 KiB 由 skills.rs 常量守着，
+    // 机制说明里写的数字必须与之一致（写错时模型会以为条目正文全量进上下文）。
+    let skills_src = include_str!("../skills.rs");
+    let facts = [
+        ("MAX_SKILLS_IN_PROMPT", "40"),
+        ("MAX_SKILL_DESC_CHARS", "100"),
+        ("DEFAULT_BODY_LIMIT", "30 KiB"),
+    ];
+    for (name, shown) in facts {
+        let prefix = format!("const {name}");
+        let prefix_pub = format!("pub const {name}");
+        let line = skills_src
+            .lines()
+            .find(|l| {
+                l.trim_start().starts_with(&prefix) || l.trim_start().starts_with(&prefix_pub)
+            })
+            .unwrap_or_else(|| panic!("skills.rs 缺常量 {name}——机制说明的容量事实失去对照"));
+        let value = line.split('=').nth(1).unwrap_or("").trim();
+        assert!(
+            MECHANISM.contains(shown),
+            "机制说明缺知识库容量事实 `{shown}`（来自 skills.rs 的 {name} = {value}）"
+        );
+    }
 }
 
 /// 记忆分层判据必须随基础规则下发，且**默认层是工作区**。
