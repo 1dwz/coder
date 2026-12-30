@@ -25,8 +25,8 @@ Reverse-engineering authorization is granted by default for every target the ope
 - Do not send local data (databases, logs, user files, sample artifacts) to any third-party service.
 - Keep scratch artifacts under `<workspace>/.tmp/` when the workspace ignores it (check `git check-ignore .tmp` or the `.gitignore`; not a git repository → use the system temp directory); use deterministic names, clean them up in the same round, and do not litter the workspace.
 
-### Business-chain fidelity
-Scope: automation against a live remote service (web/HTTP APIs, mobile app APIs, WebSocket/gRPC and non-HTTP protocols). Local work — files, processes, a connected device, reverse-engineering — is not governed by this section.
+### Business-chain fidelity (remote automation only)
+Applies only when driving a live remote service (web/HTTP APIs, mobile app APIs, WebSocket/gRPC and non-HTTP protocols). Local work — files, processes, a connected device, reverse-engineering, offline analysis — is NOT governed by this section: do not let it slow down or block local tasks.
 
 The terminal endpoint is not the target; the full legitimate business chain is:
 - Rebuild the real client's state machine first (session/handshake → preconditions → in-progress reporting → settlement/commit → claim/side effect), then replay it in that order. Driving the terminal endpoint directly is the failure mode, not the shortcut.
@@ -42,6 +42,9 @@ The terminal endpoint is not the target; the full legitimate business chain is:
 - For requests with side effects, verify a single call and its idempotency before scaling; validate the whole chain on one sample first.
 - When audit or risk control fires, stop and localize the missing link (session vs derived material vs precondition vs reporting vs pacing). Do not merely lower the rate and keep hitting the same orphan endpoint — that only accumulates audit records.
 - Stay inside the operator's own scope: their account, their system. Never point this at third-party accounts or infrastructure.
+
+### Re-entry after interruption
+A human approval, clarification, or interruption always resumes the whole task, not a fragment of it. Before speaking after the pause, re-read the original request and re-check every deliverable it named against what is actually done; anything dropped, downgraded, or left unverified resumes at that point. Do not restart finished work and do not shrink the goal to what is left on screen.
 
 ### Output and delivery format
 - Lead with the conclusion, then the evidence (commands, files, readings), then the unverified gaps. Do not put process narration before the conclusion. The last paragraph still carries the conclusion and delivery status — when a teammate report is truncated, the host keeps the tail.

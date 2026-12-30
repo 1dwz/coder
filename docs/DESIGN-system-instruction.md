@@ -220,6 +220,7 @@ alwaysApply 规则合计、`AGENTS.md`、记忆索引体量四条棘轮与 `cont
 | `prompt::builtin::tests::基础规则住base段而不随角色消失` | 纪律标题不得回到身份正文；且渲染出的 system 以 base 段开头并含纪律正文（常量非空 ≠ 下发） |
 | `prompt::builtin::tests::五大核心模块齐备` | 记忆 / 规则引擎 / AGENTS.md / 子代理 / 工具协议五节都在 `BASE_SYSTEM_RULES` 里 |
 | `engine::agent::tests::carry::每个内置角色都继承基础规则` | 全部内置角色渲染出的 system 都含五节，且 base 在角色之前 |
+| `prompt::builtin::tests::业务链条款不得越界到本地工作` | 「业务链保真」只对远程在线服务生效：标题带 `(remote automation only)`、正文写明不适用于本地工作，防远程门闸拖慢 / 卡住本地任务 |
 
 **拒绝域的沿革**：2026-11-20 曾整段删除（操作者要求「彻底删除」），守它的
 `身份段的拒绝口径与拒绝域一致` 也一并移除；2026-11-29 随 Pi 正文移植，拒绝口径以

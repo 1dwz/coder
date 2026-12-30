@@ -709,6 +709,38 @@ fn 基础规则住base段而不随角色消失() {
     );
 }
 
+/// 基础规则不得越出授权范围：业务链只在远程自动化下生效，且写明「不阻塞本地工作」。
+///
+/// 守的失败模式：把「业务链保真」段的 scope 开头删掉，或把「不适用于本地工作」那句
+/// 删掉，模型就会拿一套远程门闸去看本地文件 / 进程 / 逆向任务，平白放慢或卡住。
+///
+/// 改坏哪一处会红：删掉 `### Business-chain fidelity (remote automation only)` 的
+/// `(remote automation only)`，或删掉 `NOT governed by this section` → 本用例点名。
+///
+/// 反向对照：把 scope 开头改回旧的无 scope 句 → 红；还原后绿。
+#[test]
+fn 业务链条款不得越界到本地工作() {
+    let body = include_str!("../rules/builtin/base/rules.md");
+    let heading = "### Business-chain fidelity (remote automation only)";
+    assert!(
+        body.contains(heading),
+        "业务链条款必须标明 `(remote automation only)`：否则模型把远程门闸套到本地任务"
+    );
+    let start = body.find(heading).expect("业务链标题缺失") + heading.len();
+    let rest = &body[start..];
+    let next = rest.find("\n### ").map(|i| &rest[..i]).unwrap_or(rest);
+    for needle in [
+        "Applies only when driving a live remote service",
+        "NOT governed by this section",
+        "do not let it slow down or block local tasks",
+    ] {
+        assert!(
+            next.contains(needle),
+            "业务链条款缺 scope 句 `{needle}`：远程门闸会被套到本地工作上"
+        );
+    }
+}
+
 /// 五大核心模块必须真的在 `BaseSystemRules` 里，且整份规则以统一标题开头。
 ///
 /// 这是本目标（记忆 / 规则引擎 / `AGENTS.md` / 子代理 / 工具协议）的结构性验收：
