@@ -1,12 +1,11 @@
 # 变更记录
 
-- **重构：基础规则全面简化 + 把人群/仓库专属细则抽到全局规则层（2026-12-30）**。
+- **重构：系统指令工程迭代（2026-12-30）**。
 
-  - `rules/builtin/base/` 六份正文瘦身（`tools.md` 8671→6708、`memory.md` 7444→5611、`rules.md` 7048→5270、`subagents.md` 8429→7768、`discipline.md` 6201→5689 字符）：只留跨工作区恒成立的红线与协议。样本隔离/逆向授权/工具获取/规则维护/长任务续跑/交付格式细节等"换掉人群仍成立"的细则不再住 base。
-  - 新建 **全局规则层**（`<数据目录>/rules/*.md`，Windows `%APPDATA%/coder/rules/`）共 13 份 alwaysApply 规则（含 `_总览.md` 索引）：安全红线与密钥数据、授权范围与不可信样本、工具获取与自建脚本、命令与工具执行纪律、输出与交付物纪律、代码改动完整性与回滚、长任务续跑与中断恢复、执行纪律与自检、远程自动化业务链、黑盒取证的算法与格式排查、记忆写法与检索触发、项目指令与规则维护；工作区同名规则整体覆盖它。
-  - 修 `prompt::roles::ToolPolicy`：`request_teammate` / `assign_task` 从 `HOST_INTRINSIC` 白名单移入 `ask` 能力组——没有 `ask` 组的角色（`architect` / `debug`）装配期看不到这两个工具，执行期 `subagent::request` 也拒绝且不建空队友会话；`roles_section` 只列 `dispatchable()`。
-  - 业务链条款改标题 `### Business-chain fidelity (remote automation only)` + scope 句，机械门禁 `prompt::builtin::tests::业务链条款不得越界到本地工作` 钉住；并补 `基础规则不承载人群专属细则` 负锚点、`全局规则的alwaysApply正文进入全局块` 落块测试（均做过反向对照，改坏即红）。
-  - `tools.md` 错误处置改为"错误是证据不是判决"：只有真实运行时限制才停一步；阻断步骤不等于阻断任务；`rules.md` 补 `Re-entry after interruption`（审批/澄清/中断后恢复整个任务，不缩小目标）；`mechanism.md` 补"规则每行每轮都付费，先搜同题"。
+  - 全局规则 `<数据目录>/rules/*.md` 是**可选层**：可整目录清空、清空不影响运行，故内置条款不被抽到全局规则；全局规则只做覆盖/追加。
+  - 基础规则（`rules/builtin/base/` 六份）保留全部跨工作区行为条款；本轮补：业务链标题限定 `(remote automation only)` + scope 句、`Re-entry after interruption`（中断后恢复整个任务）、`tools.md` 错误处置"错误是证据不是判决"、`mechanism.md` 规则去重写法。
+  - 修 `prompt::roles::ToolPolicy`：`request_teammate` / `assign_task` 从 `HOST_INTRINSIC` 移入 `ask` 能力组——没有 `ask` 组的角色装配期看不到这两个工具，执行期 `subagent::request` 也拒绝且不建空队友会话。
+  - 机械门禁：`prompt::builtin::tests::业务链条款不得越界到本地工作`；`prompt::rules::tests::全局规则的alwaysApply正文进入全局块`（均做过反向对照，改坏即红）。
 - **优化：按系统指令反馈（`.tmp/system-instructions-feedback.md`）改基础规则与环境文案（2026-12-30）**。
 
   `base/rules.md`：Secrets 加 carve-out（操作者为任务提供、要部署到他目标的密钥材料可拷到目标，但不得回显

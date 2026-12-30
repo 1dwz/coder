@@ -152,8 +152,8 @@ SYSTEM_PARTS / SYSTEM_TEMPLATE       装配段（六个标签：base / role / ru
 ```
 
 `prompt::rules::builtin.rs::BASE_SYSTEM_RULES` 用 `concat!` + `include_str!` 把六份基础规则拼成一份
-（**只留跨工作区恒成立的红线与协议**；对某类人群 / 某类仓库有用的细则抽到全局规则
-`<数据目录>/rules/*.md`，基础规则留一行指针），
+（**所有工作区都成立的行为条款都住这里**；全局规则 `<数据目录>/rules/*.md` 是**可选**的用户层，
+留空不影响运行，放什么都不应成为内置条款的唯一载体），
 由 `engine::agent::system_assembly::render_system` 填进 `base` 变量。它**不经过** `prompt::rules::render_for_prompt`
 ——后者只装 `AGENTS.md` / 全局规则 / 工作区规则（机制说明是独立变量 `MECHANISM`，模板把 `{{ mechanism }}` 放在 `<rules>` 标签内）。角色文件替换 role 段，碰不到 base 段：
 优先级「内置基础规则 > 项目 `AGENTS.md` > 角色专属指令」是结构保证，不是文案约定。
