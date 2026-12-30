@@ -895,7 +895,7 @@ fn 五大核心模块齐备() {
 /// 不参与这条判据；新增一条配置键时把它加进 `KNOWN_CONFIG`，别放宽判据。
 ///
 /// 反向对照：在 `base/tools.md` 里写一句 `用 \`total_bogus_tool\` 做`要`的活` →
-/// 本用例点名 `total_bogus_tool`；改掉 `engine/subagent/defs.rs` 的请求工具名 →
+/// 本用例点名 `total_bogus_tool`；改掉 `engine/subagent.rs` 的 `REQUEST_TOOL` →
 /// 本用例点名 base 正文里的旧名。
 #[test]
 fn 基础规则引用的工具名必须真实存在() {
