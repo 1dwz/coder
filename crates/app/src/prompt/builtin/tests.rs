@@ -1263,3 +1263,22 @@ fn 跨任务不得续接旧队友的判据随内置正文下发() {
         }
     }
 }
+
+/// base/subagents.md 必须点名**收集队友结果**的工具名：只说「collect the result」而
+/// 不点名工具时，模型得自己从 tools 清单里猜是哪个（`wait_teammate` 不在角色正文里，
+/// 只列在 schema 里）。
+///
+/// 反向对照：把 `wait_teammate` / `list_teammates` / `dismiss_teammate` 从
+/// `base/subagents.md` 删掉 → 本用例点名缺哪个。
+#[test]
+fn 子代理标准点名收集结果与名册管理的工具() {
+    let _pin = crate::test_support::pin_data_dir("subagent-tool-names");
+    let bodies = team_gate_bodies();
+    let subagents = team_gate_body(&bodies, "base/subagents.md");
+    for needle in ["wait_teammate", "list_teammates", "dismiss_teammate"] {
+        assert!(
+            subagents.contains(needle),
+            "base/subagents.md 缺队友工具名 `{needle}`：别只说「collect the result」——模型得知道用哪个工具"
+        );
+    }
+}

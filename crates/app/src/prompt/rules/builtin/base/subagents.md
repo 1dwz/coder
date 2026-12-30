@@ -71,7 +71,8 @@ Dispatch when any of these holds — none of them requires reading the code firs
 - Dismissal deletes the session and its whole history; it is irreversible. Use it only when the
   teammate is no longer needed.
 - A dispatch returns a handle, not a result. Send the work, go do your own part, and collect the
-  result afterwards — never dispatch and then sit idle.
+  result afterwards (`wait_teammate` for the result; `list_teammates` / `dismiss_teammate` to
+  manage the roster) — never dispatch and then sit idle.
 
 ### File and metadata
 - One role per markdown file. The file name without its extension is the role id (`architect.md` → `architect`).
