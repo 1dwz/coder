@@ -444,6 +444,11 @@ async fn 手动压缩真的落库_可见历史变短而原文仍在库里() {
 
     // ⑤ 只发了一次 LLM 调用（摘要）——没有顺手跑一轮 agent、没有改任何文件
     assert_eq!(stub.requests().len(), 1, "手动压缩不得触发对话轮");
+    // ⑥ 闸门释放：否则这个会话以后的消息会永远等在「正在压缩」上
+    assert!(
+        !state.compacting.is_compacting(&sid),
+        "成功路径也必须释放压缩闸门"
+    );
 
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -480,7 +485,106 @@ async fn 有任务在跑时拒绝压缩且一条都不改库() {
         !after.iter().any(|m| m.superseded_by.is_some()),
         "拒绝后不得有任何行被标记取代——那会让历史在下次重建时凭空消失"
     );
+    assert!(
+        !state.compacting.is_compacting(&sid),
+        "被拒的压缩不得把会话留在「正在压缩」（否则这个会话以后的消息会永远等下去）"
+    );
 
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **压缩进行中不推进排队任务**：压缩落库前的活跃复检要求会话空闲，此刻从队列出队建出的
+/// run 会把那次压缩打断。闸门放开（压缩结束）后才放行。
+///
+/// 反向对照：把 `promote_queued_run` 开头那段 `is_compacting` 早退删掉 → 第一条断言红
+/// （压缩进行中就出队，还建出了一条 run）。
+#[tokio::test]
+async fn 压缩进行中不推进排队任务() {
+    let (state, dir, _stub, sid, _) = compactable_session("mc-gate-queue").await;
+    state.db.enqueue_run(&sid, "排着的任务", None).unwrap();
+
+    let guard = state.compacting.try_enter(&sid).expect("进入压缩闸门");
+    assert!(
+        !crate::engine::agent::promote_queued_run(&state, &sid),
+        "压缩进行中不得出队（出队建出的 run 会把压缩打断）"
+    );
+    assert_eq!(
+        state.db.list_queued_runs(&sid).unwrap().len(),
+        1,
+        "被挡住的条目必须原样留在队列里"
+    );
+    drop(guard);
+    assert!(
+        crate::engine::agent::promote_queued_run(&state, &sid),
+        "压缩结束后应能正常出队"
+    );
+    if let Some(rid) = state.runs.active_run_for_session(&sid) {
+        state.runs.request_cancel(&rid);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 手动压缩**结束即释放闸门并推进队列**：被闸门挡住的排队任务在压完之后必须真的开跑，
+/// 否则它只能等周期维护兜底——「压完就该继续」的承诺当场落空。
+///
+/// 反向对照：把 `compact_session_within` 里的 `drop(guard)` 或下面的 `settle_after_run`
+/// 删掉 → 第二条或第三条断言红。
+#[tokio::test]
+async fn 手动压缩结束时释放闸门并推进排队任务() {
+    let (state, dir, _stub, sid, _) = compactable_session("mc-gate-settle").await;
+    state
+        .db
+        .enqueue_run(&sid, "压缩结束后该自动开始的任务", None)
+        .unwrap();
+
+    let out = crate::engine::agent::manual_compact(&state, &sid)
+        .await
+        .unwrap();
+    assert!(out.compacted, "前提：这次压缩真的压成了: {out:?}");
+    assert!(
+        !state.compacting.is_compacting(&sid),
+        "压缩结束后必须释放闸门（不释放的话，这个会话以后的消息会永远等下去）"
+    );
+    assert!(
+        state.db.list_queued_runs(&sid).unwrap().is_empty(),
+        "压缩期间被挡住的排队任务应在压缩结束时出队"
+    );
+    assert!(
+        state.db.session_has_active_run(&sid).unwrap(),
+        "出队必须真的建出 run（队列变空不等于任务跑了）"
+    );
+    if let Some(rid) = state.runs.active_run_for_session(&sid) {
+        state.runs.request_cancel(&rid);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 同一会话不并发压两份：第二次点击**直接拒**（否则两份摘要各自落库，同一区间被压两遍），
+/// 且被拒那次不得白烧一次摘要请求。
+///
+/// 反向对照：把 `compact_session_within` 的 `try_enter(..)` 判据去掉（重复进入也被接受）→
+/// 本用例红（第二次不会回错，会真的去发摘要）。
+#[tokio::test]
+async fn 同一会话不会同时压两份() {
+    let (state, dir, stub, sid, _) = compactable_session("mc-gate-single").await;
+    let guard = state.compacting.try_enter(&sid).expect("进入压缩闸门");
+
+    let err = crate::engine::agent::manual_compact(&state, &sid)
+        .await
+        .expect_err("同一会话的第二次压缩必须被拒");
+    assert!(
+        err.to_string().contains("正在压缩"),
+        "拒因要能直接给用户看: {err}"
+    );
+    assert!(
+        stub.requests().is_empty(),
+        "被拒时不得发出摘要请求（白烧 token 且要等一轮）"
+    );
+
+    drop(guard);
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -516,6 +620,10 @@ async fn 摘要不缩小时报错且历史完好() {
         "半途而废的压缩（历史已标记、摘要没写进去）等于直接丢历史"
     );
     assert_eq!(state.db.list_compactions(&sid).unwrap().len(), 0);
+    assert!(
+        !state.compacting.is_compacting(&sid),
+        "错误路径也必须释放压缩闸门"
+    );
 
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -583,6 +691,10 @@ async fn 摘要调用超时时报错且一条都不改库() {
         "超时不得留下半截摘要行"
     );
     assert_eq!(state.db.list_compactions(&sid).unwrap().len(), 0);
+    assert!(
+        !state.compacting.is_compacting(&sid),
+        "超时路径也必须释放压缩闸门（否则该会话以后的消息永远等不到）"
+    );
 
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);

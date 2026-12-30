@@ -49,6 +49,7 @@ pub fn state_with_dir(dir: &Path) -> SharedState {
         data_dir: dir.to_path_buf(),
         goal: crate::platform::session_slot::GoalSlot::new(),
         active_todos: crate::platform::session_slot::TodoSlot::new(),
+        compacting: Arc::new(crate::platform::compaction_gate::CompactionGate::new()),
     });
     // 与 `boot.rs::bootstrap` 同构：登记「怎么启动一个 run」。
     //

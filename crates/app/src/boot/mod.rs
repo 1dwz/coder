@@ -202,6 +202,7 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         residents: Arc::new(resident::ResidentRegistry::new()),
         goal: crate::platform::session_slot::GoalSlot::new(),
         active_todos: crate::platform::session_slot::TodoSlot::new(),
+        compacting: Arc::new(crate::platform::compaction_gate::CompactionGate::new()),
     });
 
     // Goal 状态广播监听器：把每次运行时状态迁移写成 `ChatEvent::GoalState`，经该会话

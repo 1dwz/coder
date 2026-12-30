@@ -16,7 +16,7 @@
 //! `load_history` 重建时无法也无需区分来源。出现第二套压缩实现是这里最容易腐烂的
 //! 方式：两条路径的检查点形状会漂移，而漂移只在「重启后重建历史」时才暴露。
 //!
-//! ## 三条必须守住的边界
+//! ## 四条必须守住的边界
 //!
 //! 1. **会话正在跑时不许压**：agent 手里握着一份内存 `messages`/`msg_ids`，此刻在库里
 //!    标记 superseded 会让那份内存与 DB 分叉（下一轮把已取代的行又发一遍）。判据用
@@ -27,6 +27,11 @@
 //! 3. **摘要调用失败时不改库**。[`commit_compaction`] 只在拿到有效摘要后才调用，
 //!    而 `Db::apply_compaction` 是单事务（失败即整体回滚）。半途而废的压缩
 //!    （历史已标记取代、摘要没写进去）等于直接丢历史，比不压坏得多。
+//! 4. **压缩进行中的消息要等压完再发**（不是反过来把压缩打断）。压缩期间会话挂在
+//!    `state.compacting` 闸门上：`/api/chat` 等它（`wait_compaction_idle`，上限
+//!    `COMPACT_WAIT_LIMIT_SECS`）再建 run，`promote_queued_run` 也不出队；同一会话不并发
+//!    压两份。旧行为下这里会在落库前的活跃复检处被「会话开始了新任务」放弃（用户点了
+//!    压缩、随手发一句，压缩就没了）。
 
 use super::compaction::{commit_compaction, compact_with_llm};
 use super::{build_round_tools, build_system_prompt};
@@ -58,6 +63,13 @@ use std::time::{Duration, Instant};
 /// 取 120s 的依据：本机 485k token 的摘要实测 19.1s，留约 6 倍余量；
 /// 再久就该让用户重试或换模型，而不是让他对着一个不动的按钮等下去。
 pub const COMPACT_DEADLINE_SECS: u64 = 120;
+
+/// 压缩进行中送来的消息（`/api/chat`）最多等多久：`COMPACT_DEADLINE_SECS` + 余量。
+///
+/// 取“压缩硬墙上限 + 10s”而不是更短或更长：短了会在压缩**正常**结束前就先放弃等待
+/// （用户于是看到“还在压缩、请稍后重试”，而其实再等几秒就能发）；长了则是让一条消息
+/// 挂在一个已经不按硬墙收场的压缩后面——那是缺陷，该报错而不是无限期挂着。
+pub const COMPACT_WAIT_LIMIT_SECS: u64 = COMPACT_DEADLINE_SECS + 10;
 
 /// 一次手动压缩的结果（路由层据此给前端不同文案）。
 #[derive(Debug, Clone)]
@@ -112,8 +124,56 @@ pub async fn compact_session_within(
     {
         anyhow::bail!("该会话有任务正在执行，等它结束（或先取消）再压缩上下文");
     }
+    // 置位「该会话正在压缩」：压缩期间送来的消息会**等这次压完再发**（`/api/chat` 认这个
+    // 闸门），而不是立刻建出 run 把这次压缩在落库前的活跃复检处打断。
+    // 同一会话不并发压两份：第二次点击直接拒（否则两次摘要各自落库，同一区间被压两遍）。
+    let guard = state.compacting.try_enter(session_id).ok_or_else(|| {
+        anyhow::anyhow!("这个会话正在压缩上下文，等这次压缩结束再试（同一会话不会同时压两份）")
+    })?;
+    let out = compact_locked(state, session_id, &session.cwd, started, deadline).await;
+    // 先放闸门再推队列：压缩期间排队任务被 `promote_queued_run` 挡着（出队建出的 run
+    // 会把压缩打断），现在可以出来了。队列为空时这次推进什么都不做。
+    drop(guard);
+    let _ = super::settle_after_run(state, session_id);
+    out
+}
 
-    let (mut messages, mut msg_ids) = rebuild_visible(state, session_id, &session.cwd).await?;
+/// 等一次正在进行的（手动）压缩结束，再让调用方建 run。
+///
+/// 不调它的后果（旧行为）：用户在压缩进行中发一条消息，`/api/chat` 立刻建出 run，
+/// 而压缩在落库前的活跃复检处发现「会话开始了新任务」→ 本次压缩被放弃
+/// （用户点了压缩、随手发一句，压缩就没了）。调它就是「先压完，再发消息」：
+/// 那条消息看到的是压缩后的上下文。
+///
+/// 返回 `Err(人话)` = 等满 [`COMPACT_WAIT_LIMIT_SECS`] 仍在压缩：调用方**不得**建 run
+/// （那会把压缩打断），把这个原因如实回给用户、让他稍后重试。
+pub(crate) async fn wait_compaction_idle(
+    state: &SharedState,
+    session_id: &str,
+) -> Result<(), String> {
+    let limit = Duration::from_secs(COMPACT_WAIT_LIMIT_SECS);
+    if state.compacting.wait_until_idle(session_id, limit).await {
+        Ok(())
+    } else {
+        Err(format!(
+            "该会话的上下文压缩仍在进行中（已等 {}s）：这条消息还没发送，请稍后重试",
+            limit.as_secs()
+        ))
+    }
+}
+
+/// 已进入压缩闸门（[`compact_session_within`] 的临界区）：摘要 + 落库。
+///
+/// 拆出来只为了一个目的：外层靠 RAII 凭据保证**任何**返回路径（包括 `?` 提前返回与
+/// panic 展开）都会释放闸门并补一次队列推进。
+async fn compact_locked(
+    state: &SharedState,
+    session_id: &str,
+    cwd: &str,
+    started: Instant,
+    deadline: Duration,
+) -> anyhow::Result<Outcome> {
+    let (mut messages, mut msg_ids) = rebuild_visible(state, session_id, cwd).await?;
     // 修复「有 tool_calls 无结果」的历史缺口（会话被中断过就会留下）：上游会按块校验
     // 并 400 拒收，而摘要请求回放的就是这份历史。
     //
@@ -132,7 +192,7 @@ pub async fn compact_session_within(
 
     let llm_cfg = llm_config_for(state, session_id)?;
 
-    let schemas = round_schemas(state, &session.cwd, Some(&session.id)).await;
+    let schemas = round_schemas(state, cwd, Some(session_id)).await;
     // 本地准备（读库 + 装配 system + 装配工具）已经吃掉多少。与 `polish::finish` 同一处置：
     // 超了就地如实报错，**不要再发一个注定越墙的上游请求**——那既费钱又只会换来
     // 一个更难归因的超时（用户会以为「压缩把人卡住了」）。

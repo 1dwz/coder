@@ -40,6 +40,12 @@ pub struct AppState {
     /// 由 `engine::todo::active_todo_store` 惰性创建并解释）。每会话一条，随会话键；
     /// 同样经 `platform::session_slot` 避免 `state ↔ engine` 成环。
     pub active_todos: crate::platform::session_slot::TodoSlot,
+    /// 会话级「上下文压缩进行中」闸门（进程内，有界）。
+    ///
+    /// 作者是手动压缩那一笔请求（`CompactionGuard` 随它进出），读者是
+    /// `/api/chat`（等到压完再建 run）与 `promote_queued_run`（压缩期间不出队）。
+    /// 细节与理由见 `platform::compaction_gate` 的模块文档。
+    pub compacting: Arc<crate::platform::compaction_gate::CompactionGate>,
 }
 
 pub type SharedState = Arc<AppState>;

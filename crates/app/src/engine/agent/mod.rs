@@ -178,6 +178,13 @@ pub fn promote_queued_run(state: &SharedState, session_id: &str) -> bool {
     if state.runs.active_run_for_session(session_id).is_some() {
         return false;
     }
+    // 会话正在（手动）压缩上下文 → **不在这时出队**：压缩落库前的活跃复检要求
+    // 「会话里没有别的任务」，此刻建出 run 等于把压缩打断。压缩结束时
+    // `manual_compaction::compact_session_within` 会补一次 `settle_after_run` 把它放出来
+    // （就算那次推进也漏了，周期维护的兜底推进仍会把它领回）。
+    if state.compacting.is_compacting(session_id) {
+        return false;
+    }
     let next = match state.db.dequeue_run(session_id) {
         Ok(Some(q)) => q,
         Ok(None) => return false,
@@ -355,7 +362,7 @@ use dispatch::run_dispatch;
 #[cfg(test)]
 pub(crate) use manual_compaction::compact_session_within as manual_compact_within;
 pub(crate) use manual_compaction::{
-    compact_session as manual_compact, preview as manual_compact_preview,
+    compact_session as manual_compact, preview as manual_compact_preview, wait_compaction_idle,
 };
 
 /// 「有调用无结果」缺口落盘时写进占位结果的中断原因。

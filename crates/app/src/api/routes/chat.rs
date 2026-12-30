@@ -90,6 +90,19 @@ pub(in crate::api::routes) async fn chat(
     if super::goal::is_goal_command_line(&req.content) {
         return super::goal::run_goal_command(&state, &req.session_id, &req.content);
     }
+    // 会话正在做（手动）上下文压缩 → **等它压完再发这条消息**。
+    //
+    // 旧行为：这里立刻建 run，而压缩在落库前的活跃复检处发现「会话开始了新任务」
+    // 而被放弃（用户点了压缩、随手发一句，压缩就没了）。压缩现在把「正在压缩」
+    // 置在会话闸门上（`state.compacting`），于是这条消息等在那里，压完才建 run——
+    // 它看到的也是压缩后的上下文。等满仍在压则**不建 run**（建了就把压缩打断）。
+    if let Err(msg) = agent::wait_compaction_idle(&state, &req.session_id).await {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
     let run =
         match state
             .runs

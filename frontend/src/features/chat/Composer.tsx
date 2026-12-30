@@ -52,6 +52,9 @@ export function Composer({
   const [draft, setDraft] = useState(() => DRAFTS.get(session.id) ?? '')
   const [images, setImages] = useState<{ part: ImagePart; url: string }[]>([])
   const [busy, setBusy] = useState(false)
+  // 这个标签页的「压缩上下文」正在跑（拿到响应前）：期间按 Enter 发消息会先告知用户
+  // 「压完才会发」——服务端确实会等那次压缩结束再建 run（不会打断压缩）。
+  const [compacting, setCompacting] = useState(false)
   const [spilling, setSpilling] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [query, setQuery] = useState<{ kind: '@' | '/'; text: string } | null>(null)
@@ -246,6 +249,9 @@ export function Composer({
         return
       }
       const parts = images.map((i) => i.part)
+      if (mode === 'send' && compacting) {
+        setNotice('上下文压缩中：压缩完成后自动发送这条消息…')
+      }
       if (mode === 'insert') {
         if (!activeRunId) throw new Error('当前没有运行中的任务')
         await api.inputToRun(activeRunId, text, parts)
@@ -293,6 +299,7 @@ export function Composer({
 
   const compact = async () => {
     setBusy(true)
+    setCompacting(true)
     setNotice('正在检查上下文…')
     try {
       const pre = await api.compactPreview(session.id)
@@ -313,6 +320,7 @@ export function Composer({
     } catch (e) {
       setNotice(describeError(e))
     } finally {
+      setCompacting(false)
       setBusy(false)
     }
   }

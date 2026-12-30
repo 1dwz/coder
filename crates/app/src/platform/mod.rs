@@ -3,6 +3,7 @@
 //! 不含业务规则；需要业务类型时由调用方注入，不在本层反向依赖领域模块。
 
 pub(crate) mod clock;
+pub(crate) mod compaction_gate;
 pub(crate) mod db;
 /// 文件读取的编码探测与转换（UTF-8 / BOM / GBK 等）：纯函数，按内容猜不按扩展名猜。
 pub(crate) mod encoding;

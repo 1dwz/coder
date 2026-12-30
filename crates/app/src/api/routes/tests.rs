@@ -1505,6 +1505,74 @@ async fn 补入输入超上限返回429() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **压缩进行中发来的消息要等压缩结束再建 run**（不得把压缩打断）。
+///
+/// 守的失败模式（用户实测）：点了「压缩上下文」、压缩还在跑时发一条消息 →
+/// `/api/chat` 立刻建 run → 压缩在落库前的活跃复检处发现「会话开始了新任务」→
+/// 本次压缩被放弃（用户看到「本次压缩已放弃（历史未被改动）」）。
+/// 修法：压缩在飞时会话挂在 `state.compacting` 闸门上，消息等它压完再发。
+///
+/// 反向对照：把 `chat` 里 `agent::wait_compaction_idle(...)` 那一段删掉 → 等待窗口里
+/// 就会多出一条 run，`压缩期间不得建出 run` 红。
+#[tokio::test]
+async fn 压缩进行中发送消息要等压缩结束才建run() {
+    let (state, dir) = crate::test_support::state("chat-wait-compact");
+    let cwd = dir.to_string_lossy().into_owned();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+
+    // 占住闸门 = 「一次手动压缩正在飞」（它什么时候放由 `drop(guard)` 决定）。
+    let guard = state.compacting.try_enter(&sid).expect("进入压缩闸门");
+
+    let st = state.clone();
+    let s2 = sid.clone();
+    let send = tokio::spawn(async move {
+        chat(
+            State(st),
+            Json(ChatReq {
+                session_id: s2,
+                content: "压缩中发的消息".into(),
+                images: Vec::new(),
+            }),
+        )
+        .await
+    });
+
+    // 给请求足够时间跑到等待上（它若不等，立刻就会建出 run 并返回）。
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !send.is_finished(),
+        "压缩还没结束请求就回了——消息没有等压缩"
+    );
+    assert!(
+        !state.db.session_has_active_run(&sid).unwrap(),
+        "压缩期间不得建出 run（建了会把压缩在落库前打断）"
+    );
+
+    drop(guard); // 压缩结束
+    let resp = send.await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::ACCEPTED,
+        "压缩结束后应正常建 run（202）"
+    );
+    // 响应体就是新建的那条 run：它真的属于这个会话、装着这条消息。
+    // （不拿 `session_has_active_run` 作证：该 run 在这份无模型配置的测试状态里
+    // 会立刻以 error 收场，活跃位变量不是稳定的读数。）
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["session_id"], sid.as_str(), "建出的 run 必须属于该会话");
+    assert_eq!(
+        v["user_content"], "压缩中发的消息",
+        "建出的 run 必须就是压缩期间发的那条消息: {v}"
+    );
+    // 收尾：别让刚起来的那条 run 在删目录后还在写库。
+    if let Some(rid) = state.runs.active_run_for_session(&sid) {
+        state.runs.request_cancel(&rid);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 回归：会话查询 **DB 故障** 必须 500，不得被 `.ok().flatten()` 塌成 404。
 /// 否则运维会把「库坏了」当成「会话不存在」，外部 watchdog 也看不到。
 #[tokio::test]

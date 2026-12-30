@@ -183,13 +183,28 @@ fn 手动压缩的读库失败不得被压成空会话() {
 片段:
 {after}"
     );
-    // 另一侧：两处调用点必须真的消费 Result（`?`），否则上抛等于没接。
+    // 另一侧：两处调用点（`compact_locked` 与 `preview`）必须真的消费 Result（`?`），
+    // 否则上抛等于没接。
+    //
+    // 按「调用 → 其后的 `.await?`」取证，而不是匹配整句字面量：参数写法随签名变
+    // （`&session.cwd` 与 `cwd`），但 `?` 这条不变量不变——钉整句会让一次
+    // **无害**的签名重构（把 `&Session` 换成 `cwd: &str`）误红。
+    let calls: Vec<usize> = code
+        .match_indices("rebuild_visible(state,")
+        .map(|(i, _)| i)
+        .collect();
     assert_eq!(
-        code.matches("rebuild_visible(state, session_id, &session.cwd).await?")
-            .count(),
+        calls.len(),
         2,
-        "compact_session 与 preview 两处调用都必须 `?` 上抛——         否则错误仍被静默忽略（应恰好 2 处）"
+        "rebuild_visible 必须恰好两处调用（compact_locked 与 preview）——改结构先改本判据"
     );
+    for i in calls {
+        let tail: String = code[i..].chars().take(200).collect();
+        assert!(
+            tail.contains(".await?"),
+            "调用点没用 `?` 上抛——读库失败仍会被静默忽略: {tail}"
+        );
+    }
 }
 
 /// **压缩的等长校验必须在落库之前**（2026-11-17）。
