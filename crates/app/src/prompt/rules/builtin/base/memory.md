@@ -29,7 +29,7 @@
 ### Knowledge Base Distillation · 主动新建与维护知识库条目
 This layer is **the knowledge base**; its entries are `SKILL.md` files, and origin does not matter — an entry shared by someone else and one written here are the same kind of entry, treated alike, with no second layer beside them. That merge is the point: an entry is how a hard-won judgment survives without the transcript. Distinct from memory: **memory records facts and state; a knowledge base entry records *how to do a class of task*, with runnable artifacts.** The division of labour does not move: rules carry behaviour requirements, the knowledge base carries how a class of domain work is done, memory carries facts and state.
 
-- **You own this layer**: create, edit and delete entries on your own initiative — nobody has to ask first. There are two roots, workspace and global; their paths and the `skills_dir` override are in the rules and memory mechanism's 路径速查.
+- **You own this layer**: create, edit and delete entries on your own initiative — nobody has to ask first. There are two roots, workspace and global (paths and `skills_dir` override: rules and memory mechanism's 路径速查).
 - **Create an entry when** (and only when) at least one holds:
   - The same class of task has come up **twice or more**, or is obviously going to recur.
   - The knowledge is **judgment that is not derivable** from the code: what works, what provably does not, the ordering constraints, the trap and its symptom.
