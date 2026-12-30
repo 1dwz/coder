@@ -10,7 +10,7 @@
 //! | `true` | — | — | [`RuleApply::Always`] | 恒注入正文 |
 //! | `false` | — | 有 | [`RuleApply::Glob`] | 本轮上下文里有文件命中 globs 时注入正文 |
 //! | `false` | 有 | 无 | [`RuleApply::Description`] | 只列介绍行，模型按需 `read_file` 取正文 |
-//! | `false` | 无 | 无 | [`RuleApply::Manual`] | 只列介绍行，且标注「需 @ 提及」 |
+//! | `false` | 无 | 无 | [`RuleApply::Manual`] | 只列介绍行，且标注「需显式提及」 |
 //!
 //! 「上下文里有文件」在本仓的落地口径 = **本轮会话内工具读写过的文件**
 //! （[`crate::platform::db::Db::tool_touched_paths`]）：`read_file` / `write_file` / `edit_file`
