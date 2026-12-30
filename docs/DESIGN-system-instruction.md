@@ -328,9 +328,10 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 所以换角色不会把它们一起换掉（见 §5）。
 
 **角色的边界**：角色换 `role` 的正文，并可用 `groups` 声明**工作区能力组**
-（`read` / `edit` / `command` / `mcp`）与 `ask`（是否允许 `ask_user_question`）；它仍不创建
-成员会话、不派生子系统。能力组只裁工作区工具与提问，`finish_task` / `todo_write` / 目标 /
-队友这些宿主内在工具永不裁剪。
+（`read` / `edit` / `command` / `mcp`）与 `ask`（是否允许 `ask_user_question`，以及
+`request_teammate` / `assign_task` 这类「和操作者 / 团队沟通」的能力）；它仍不创建
+成员会话、不派生子系统。能力组只裁工作区工具、提问与派队友，`finish_task` / `todo_write` /
+目标 / 等队友这些宿主内在工具永不裁剪。
 角色是身份**唯一**的可配置载体，按会话生效与锁定。
 
 **YAML 载体已删除**（2026-12 操作者要求）：`<数据目录>/Agents/` 只装载 `.md`；

@@ -128,8 +128,10 @@
   另一个能派不能选。
 - **能力组随角色走**：`groups`（`read` / `edit` / `command` / `mcp` / `ask`）在装配期裁剪工作区
   工具与提问，执行期再拒一次；`reviewer` / `researcher` 没有 `edit`，所以派出去的角色拿不到
-  写文件工具。宿主内在工具（`finish_task` / `todo_write` / 目标 / 队友）不受影响；
-  `ask_user_question` 属于 `ask` 组，专业模式按正文契约收紧。
+  写文件工具。宿主内在工具（`finish_task` / `todo_write` / 目标 / 等队友）不受影响；
+  `ask_user_question` 与派队友（`request_teammate` / `assign_task`）属于 `ask` 组——
+  没有 `ask` 组的角色（`architect` / `debug` 等）执行期也拒绝 `request_teammate`，
+  不会再建出空队友会话；队友会话由 host 侧 `can_dispatch` 摘掉全部队友工具（深度上限）。
 - **三套校验分开**：`roles::find` 管「id 存不存在」（无解析层别名）；
   `roles::dispatchable`（读角色文件 frontmatter）管「能不能派成队友」；设置页的
   `roles::selectable_id`（只收入口）管「能不能选成会话身份」。任意两条混成一套两边都错：

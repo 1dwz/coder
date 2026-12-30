@@ -233,6 +233,44 @@ async fn 可派发的角色段不含编排者() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 能力组把 `request_teammate` 裁掉的角色（`read,edit,command,mcp` 没有 `ask`）即使
+/// 幻觉直接调下来，也要在执行期拒绝：既不能建出队友会话，也不能落到「角色不存在」
+/// 或半截失败。判据与装配期 `apply_role_policy` 同源（`ToolPolicy::allows`）。
+///
+/// 反向对照：删掉 `request` 开头那段 `policy.allows(...)` 拦截 → 本次返回 `ok:true`
+/// 且建出队友会话，本用例红。
+#[tokio::test]
+async fn 被能力组裁掉派队友能力的角色执行期也拒绝() {
+    let _pin = crate::test_support::pin_data_dir("team-role-policy");
+    let (state, parent, dir) = with_parent("team-role-policy");
+    crate::config::session_roles::set(&state.db, &parent, Some("architect")).unwrap();
+    assert_eq!(
+        crate::config::session_roles::effective(&state.db, &parent),
+        "architect"
+    );
+
+    let before = state.db.count_children(&parent).unwrap();
+    let res = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    assert_eq!(
+        res["ok"],
+        json!(false),
+        "缺 ask 组的角色仍能派队友——能力组裁剪只在装配期生效，执行期漏了: {res}"
+    );
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("request_teammate"),
+        "拒绝文案要点名缺的是哪种能力，而不是含混报错: {res}"
+    );
+    assert_eq!(
+        state.db.count_children(&parent).unwrap(),
+        before,
+        "被拒绝的调用不该建出空队友会话"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 队友忙时续接必须拒绝并返回当前 run_id；空闲后同一队友可继续派活。
 #[tokio::test]
 async fn 忙队友拒绝派活且返回run_id() {
