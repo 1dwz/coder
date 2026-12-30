@@ -850,37 +850,35 @@ fn 五大核心模块齐备() {
 }
 
 /// 基础规则里用反引号写的**工具名**（带下划线、工具名形状的标识符）必须真的存在于
-/// 当前工具集：内置工具（`BuiltinTools::builtin_tool_names()`）或条件性追加的工具
-/// （`use_skill` / `use_command` / `mcp_reconnect` / `todo_write` / `finish_task` /
-/// 目标三件 / 队友六件）。反引号里形如工具名却对不上任何一个的，模型会照抄一个不存在
-/// 的名字去调，然后白跑一轮。
+/// 当前工具集：内置工具（`BuiltinTools::builtin_tool_names()`）与条件性追加的定义
+/// （技能 / 命令 / MCP 重连 / 待办 / 结单 / 目标三件 / 队友六件 / 定位）。**名单从各
+/// 定义处取，不手抄**：改名时 base 正文还写着旧名，本用例立刻点名——手抄的名单在改名时
+/// 仍是旧名，门禁照样绿。
 ///
 /// 已知的**非工具**反引号标识符（配置键 / 角色 id / 字段名）列在 `KNOWN_CONFIG` 里，
 /// 不参与这条判据；新增一条配置键时把它加进 `KNOWN_CONFIG`，别放宽判据。
 ///
 /// 反向对照：在 `base/tools.md` 里写一句 `用 \`total_bogus_tool\` 做`要`的活` →
-/// 本用例点名 `total_bogus_tool`；删掉它 → 绿。
+/// 本用例点名 `total_bogus_tool`；改掉 `engine/subagent/defs.rs` 的请求工具名 →
+/// 本用例点名 base 正文里的旧名。
 #[test]
 fn 基础规则引用的工具名必须真实存在() {
     let mut available: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names();
-    for extra in [
-        "use_skill",
-        "use_command",
-        "mcp_reconnect",
-        "todo_write",
-        "finish_task",
-        "get_goal",
-        "propose_goal",
-        "update_goal",
-        "request_teammate",
-        "assign_task",
-        "wait_teammate",
-        "list_teammates",
-        "dismiss_teammate",
-        "get_teammate_transcript",
-        "locate_code",
+    for def in [
+        crate::prompt::skills::tool_def_def(),
+        crate::prompt::commands::tool_def_def(),
+        crate::tools::mcp_reconnect::mcp_reconnect_tool_def_def(),
+        crate::engine::todo::tool_def_def(),
+        crate::engine::finish::tool_def_def(),
     ] {
-        available.push(extra.to_string());
+        available.push(def.name);
+    }
+    for def in crate::engine::goal::tools::tool_defs(true)
+        .into_iter()
+        .chain(crate::engine::subagent::tool_defs())
+        .chain(crate::engine::locate::tool_defs())
+    {
+        available.push(def.name);
     }
     // 反引号里出现的、不是工具名的标识符（配置键 / 角色 id / frontmatter 字段 / 目录名）。
     const KNOWN_CONFIG: [&str; 24] = [
