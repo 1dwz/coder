@@ -3,6 +3,22 @@ use super::*;
 /// 机制事实取内部变量：规则与记忆的机制说明现在就是 [`MECHANISM`]。
 const CONFIG_FACTS: &str = MECHANISM;
 
+/// 机制说明里「记忆的 frontmatter」小节的正文。
+///
+/// 记忆元数据判据只该量这一节：机制说明后面还有「知识库的 frontmatter」
+/// （`SKILL.md` 认 `name` / `description` / `globs`），不设边界会把 `globs:` 当成记忆键假红。
+fn memory_facts_section() -> &'static str {
+    const HEADER: &str = "## 记忆的 frontmatter";
+    let start = CONFIG_FACTS
+        .find(HEADER)
+        .unwrap_or_else(|| panic!("机制说明缺 `{HEADER}` 小节"));
+    let rest = &CONFIG_FACTS[start..];
+    match rest[HEADER.len()..].find("\n## ") {
+        Some(i) => &rest[..HEADER.len() + i],
+        None => rest,
+    }
+}
+
 /// 机制事实的载体：规则段里的**机制说明**（[`MECHANISM`]，内部变量，不是规则文件）。
 ///
 /// 沿革：事实先住内置技能正文（`builtin_skills::BODY`），技能删除后搬到按需的
@@ -453,6 +469,41 @@ fn 规则与记忆机制作为内部变量随每轮下发() {
             "机制说明缺知识库容量事实 `{shown}`（来自 skills.rs 的 {name} = {value}）"
         );
     }
+    // 知识库 frontmatter 的三个键必须与 skills.rs 的 parse_frontmatter 逐字一致：漏写 globs
+    // 模型就不会给条目加文件触发，写错键名则被静默忽略。
+    let fm_section = MECHANISM
+        .split("## 知识库的 frontmatter")
+        .nth(1)
+        .unwrap_or_else(|| {
+            panic!("机制说明缺 `## 知识库的 frontmatter` 小节：模型不知道 SKILL.md 认哪些键")
+        });
+    assert!(
+        skills_src.contains("frontmatter::value(fm.head, \"name\")")
+            && skills_src.contains("frontmatter::value(fm.head, \"description\")")
+            && skills_src.contains("rules::parse_globs(fm.head)"),
+        "skills.rs 的 parse_frontmatter 读的键变了——机制说明的 SKILL.md 键表要同步"
+    );
+    for needle in ["name", "description", "globs", "use_skill"] {
+        assert!(
+            fm_section.contains(needle),
+            "`## 知识库的 frontmatter` 缺 `{needle}`：模型写条目时会漏键或被静默忽略"
+        );
+    }
+    // 自动注入的上限是注入器常量 MAX_INJECTED_SKILLS（3）：机制说明里写的数必须与之一致。
+    let injected_line = skills_src
+        .lines()
+        .find(|l| l.trim_start().starts_with("pub const MAX_INJECTED_SKILLS"))
+        .unwrap_or_else(|| panic!("skills.rs 缺 MAX_INJECTED_SKILLS"));
+    let injected_val = injected_line
+        .split('=')
+        .nth(1)
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches(';');
+    assert!(
+        fm_section.contains(&format!("至多 {injected_val} 条")),
+        "`## 知识库的 frontmatter` 没写「至多 {injected_val} 条」（来自 MAX_INJECTED_SKILLS = {injected_val}）"
+    );
 }
 
 /// 记忆分层判据必须随基础规则下发，且**默认层是工作区**。
@@ -608,7 +659,9 @@ fn 待办工具说明含使用边界与依赖规则() {
 /// 把 `summary` 那次读取注释掉 → 本用例报「事实里写了但解析器不读」。
 #[test]
 fn 记忆元数据事实与解析器一致() {
-    let facts = CONFIG_FACTS;
+    // 只扫「记忆的 frontmatter」小节：机制说明后面还有知识库的 frontmatter（SKILL.md 认
+    // name / description / globs），不设边界会把 `globs:` 当成记忆键而假红。
+    let facts = memory_facts_section();
     // 解析键的唯一来源：memory.rs 源码本身（不在测试里复制一份清单）。
     let src = include_str!("../memory.rs");
     let mut parsed: Vec<&str> = Vec::new();
