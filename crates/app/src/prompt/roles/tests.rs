@@ -490,13 +490,14 @@ fn 显式空groups只保留宿主内在工具() {
         source: None,
     };
     let policy = ToolPolicy::for_role(&empty);
-    for host in ["finish_task", "todo_write", "wait_teammate"] {
+    for host in [
+        "finish_task",
+        "todo_write",
+        "request_teammate",
+        "wait_teammate",
+    ] {
         assert!(policy.allows(host), "宿主内在工具 {host} 必须保留");
     }
-    assert!(
-        !policy.allows("request_teammate"),
-        "派队友属于 ask 组：显式空 groups 的角色没有与操作者/团队沟通的能力"
-    );
     for workspace in [
         "read_file",
         "write_file",

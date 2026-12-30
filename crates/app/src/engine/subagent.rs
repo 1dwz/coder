@@ -212,27 +212,6 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         None => crate::prompt::roles::DEFAULT_ID.to_string(),
     };
     // 先规范成**规范 id**（去首尾空白）：绑定与回执里不带空白。
-    // 申请者自己受 `groups` 裁剪 ⇒ 它连 `request_teammate` 工具都看不到。被幻觉直接
-    // 调下来时按同一份判据拒绝，并说清缺什么能力组：不要把一份注定被拒的调用
-    // 落到「角色不存在」或半截失败的队友建会话上。
-    if let Some(parent) = state.db.get_session(parent_session).ok().flatten() {
-        if let Some(actor) =
-            crate::config::session_roles::effective_role(&state.db, Some(&parent.id))
-        {
-            let policy = crate::prompt::roles::ToolPolicy::for_role(&actor);
-            if !policy.allows(crate::engine::subagent::REQUEST_TOOL) {
-                return json!({
-                    "ok": false,
-                    "error": format!(
-                        "角色 `{}` 没有派队友能力（缺 `edit`/`command` 或 `ask`）：\
-                         它连 `request_teammate` 工具都不下发，不能再拆一层。\
-                         换一个具备该能力组的会话角色，或自己直接完成。",
-                        actor.id
-                    ),
-                });
-            }
-        }
-    }
     let role = match crate::prompt::roles::find(&role) {
         None => {
             let ids: Vec<String> = crate::prompt::roles::list()

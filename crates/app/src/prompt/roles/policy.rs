@@ -174,6 +174,8 @@ const HOST_INTRINSIC: &[&str] = &[
     "get_goal",
     "propose_goal",
     "update_goal",
+    "request_teammate",
+    "assign_task",
     "wait_teammate",
     "list_teammates",
     "get_teammate_transcript",
@@ -189,11 +191,6 @@ fn tool_group(tool: &str) -> Option<ToolGroup> {
         return Some(ToolGroup::Mcp);
     }
     match tool {
-        // 派队友与交付、追问同族：只有 `ask` 组能继承到「和操作者/团队沟通」的
-        // 那一个会话能力，所以 `groups: read,edit,command,mcp`（没有 ask）的
-        // 角色不含派队友能力，`ask` 入口角色照常有。队友会话仍由 host 侧
-        // `can_dispatch` 摘掉全部队友工具（深度上限），这一处只管角色契约。
-        "request_teammate" | "assign_task" => Some(ToolGroup::Ask),
         "read_file" | "list_dir" | "search_code" | "ahk_diagnostics" | "use_skill"
         | "use_command" => Some(ToolGroup::Read),
         // Tavily 网络查询：只读类（webs 检索 / 提取正文），归 read 组——
