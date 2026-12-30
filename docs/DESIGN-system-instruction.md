@@ -77,7 +77,7 @@
 |---|---|---|
 | `base` | `prompt::rules::builtin::BASE_SYSTEM_RULES`（`rules/builtin/base/*.md`：五大模块 + 执行纪律） | **不可以**（任何角色都在场，且在角色之前） |
 | `role` | `prompt::builtin::DEFAULT_ROLE`（内置 Coder，id `coder`），或会话绑定 / 全局默认角色（`Agents/<id>.md`） | **可以**（选角色，见 §7.2） |
-| `rules` | `AGENTS.md` 全文 + 全局规则 + 工作区规则 | 通过写文件 |
+| `rules` | `AGENTS.md` 全文 + 全局规则（`<数据目录>/rules/`）+ 工作区规则 | 通过写文件：全局层写 `<数据目录>/rules/*.md`（本机所有工作区共用，工作区同名规则整体覆盖它），项目专属写 `.coder/rules/` |
 | `memory` | 记忆库介绍行（取 frontmatter 的 `description`） | 通过写文件 |
 | `capabilities` | 可用知识库清单 + 可按需加载的 MCP server 清单 + 可派发角色清单 + 可用命令清单 | 通过写文件 |
 | `env` | 工作目录 + OS/ARCH + 实测 shell 的命令执行与编码口径 + 本轮模型事实 | 不可以 |
@@ -151,7 +151,9 @@ DEFAULT_ROLE                       一段 Coder 开篇 + Default.md
 SYSTEM_PARTS / SYSTEM_TEMPLATE       装配段（六个标签：base / role / rules / memory / capabilities / env）；生产逐段渲染
 ```
 
-`prompt::rules::builtin.rs::BASE_SYSTEM_RULES` 用 `concat!` + `include_str!` 把六份基础规则拼成一份，
+`prompt::rules::builtin.rs::BASE_SYSTEM_RULES` 用 `concat!` + `include_str!` 把六份基础规则拼成一份
+（**只留跨工作区恒成立的红线与协议**；对某类人群 / 某类仓库有用的细则抽到全局规则
+`<数据目录>/rules/*.md`，基础规则留一行指针），
 由 `engine::agent::system_assembly::render_system` 填进 `base` 变量。它**不经过** `prompt::rules::render_for_prompt`
 ——后者只装 `AGENTS.md` / 全局规则 / 工作区规则（机制说明是独立变量 `MECHANISM`，模板把 `{{ mechanism }}` 放在 `<rules>` 标签内）。角色文件替换 role 段，碰不到 base 段：
 优先级「内置基础规则 > 项目 `AGENTS.md` > 角色专属指令」是结构保证，不是文案约定。

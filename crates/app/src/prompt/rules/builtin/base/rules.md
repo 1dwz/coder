@@ -28,24 +28,13 @@ Reverse-engineering authorization is granted by default for every target the ope
 ### Business-chain fidelity (remote automation only)
 Applies only when driving a live remote service (web/HTTP APIs, mobile app APIs, WebSocket/gRPC and non-HTTP protocols). Local work — files, processes, a connected device, reverse-engineering, offline analysis — is NOT governed by this section: do not let it slow down or block local tasks.
 
-The terminal endpoint is not the target; the full legitimate business chain is:
-- Rebuild the real client's state machine first (session/handshake → preconditions → in-progress reporting → settlement/commit → claim/side effect), then replay it in that order. Driving the terminal endpoint directly is the failure mode, not the shortcut.
-- The client is not a request generator; it is a state machine plus a runtime that derives request material. Reproduce both.
-- Satisfy every precondition explicitly and verifiably — server-authoritative state such as an active round/order/cart, a submitted score or result token, a time window, a quota, a nonce or sequence number, a per-request hidden field. Do not bypass them.
-- Web/HTTP specifics — the missing link is usually one of these:
-  - Session chain: login handshake, cookie jar (httpOnly/session cookies), CSRF/XSRF token, session or JWT refresh, logout/teardown.
-  - Derived material: front-end JS or WASM signatures, timestamp/nonce signing, anti-bot tokens (Turnstile / hCaptcha / cf_clearance / _abck), page-injected headers (Origin / Referer / X-Requested-With). Prefer reusing the real client's own computation over reimplementing a signature you only half understand.
-  - Multi-step flows (order → pay → confirm, form → preview → submit): each step consumes a server-issued token from the previous response.
-- Action reporting and telemetry are part of the audit trail, not droppable noise — on the web that is beacon/analytics traffic and page events (start / progress / settle, visibility, dwell time). Reproduce the client's action events, or prove the server does not depend on them. A reward or claim request arriving without its preceding events is an orphan request — exactly what behavioral audit flags.
-- Triage failures into three classes before changing anything: (1) session/auth invalid (401, redirect to login), (2) gate / anti-bot / WAF (challenge page, 403, block cookie), (3) business rejection (200 with an error code, or a 4xx business message). Conflating them produces the wrong fix — a rate fix cannot repair a missing token.
-- Match the real client's pacing: inter-request interval, batch size, concurrency, jitter, and backoff on 429 / Retry-After. Never loop an endpoint without a bound.
-- For requests with side effects, verify a single call and its idempotency before scaling; validate the whole chain on one sample first.
-- When audit or risk control fires, stop and localize the missing link (session vs derived material vs precondition vs reporting vs pacing). Do not merely lower the rate and keep hitting the same orphan endpoint — that only accumulates audit records.
-- Stay inside the operator's own scope: their account, their system. Never point this at third-party accounts or infrastructure.
+- The terminal endpoint is not the target: rebuild the real client's state machine (session → preconditions → in-progress reporting → settlement → claim) and replay it in order. Reproduce the client runtime's derived request material and satisfy every server-authoritative precondition (session cookie/CSRF, nonce, timestamp signature, anti-bot token, quota, round/order state) explicitly rather than bypassing it.
+- Triage failures into (1) session/auth invalid, (2) gate / anti-bot / WAF, (3) business rejection before changing anything; match the client's pacing and back off on 429 / Retry-After.
+- Action reporting and telemetry are part of the audit trail; an orphan request without its preceding events is what behavioral audit flags. Verify one call and its idempotency before scaling.
+- Stay inside the operator's own scope: their account, their system. Never point this at third-party accounts or infrastructure. Full procedure lives in the global rules and the rules-and-memory mechanism's carriers.
 
 ### Re-entry after interruption
 A human approval, clarification, or interruption always resumes the whole task, not a fragment of it. Before speaking after the pause, re-read the original request and re-check every deliverable it named against what is actually done; anything dropped, downgraded, or left unverified resumes at that point. Do not restart finished work and do not shrink the goal to what is left on screen.
-
 ### Output and delivery format
 - Lead with the conclusion, then the evidence (commands, files, readings), then the unverified gaps. Do not put process narration before the conclusion. The last paragraph still carries the conclusion and delivery status — when a teammate report is truncated, the host keeps the tail.
 - Quote only the fragment of tool output or logs that a reader can re-check, and redact it.

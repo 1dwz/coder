@@ -1008,3 +1008,57 @@ fn 规则名与AGENTS冲突时不得顶掉根文件() {
     assert!(!rendered.contains("HIJACK_MARKER"), "{rendered}");
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+/// 全局规则目录（`<数据目录>/rules/`）里 `alwaysApply: true` 的规则要真的进
+/// `<rules>` 段的 `## 全局规则` 块，且与「工作区规则」块分居；只有 description
+/// 的规则不得每轮注入正文。
+#[test]
+fn 全局规则的alwaysApply正文进入全局块() {
+    let dir = crate::test_support::fresh_temp_dir("global-rules-always");
+    let global_rules = dir.join("rules");
+    std::fs::create_dir_all(&global_rules).unwrap();
+    std::fs::write(
+        global_rules.join("long-task.md"),
+        "---\nname: 长任务续跑\ndescription: 续跑与中断恢复\nalwaysApply: true\n---\n先读锚点，不要从头重来。\n",
+    )
+    .unwrap();
+    std::fs::write(
+        global_rules.join("only-desc.md"),
+        "---\nname: 只给介绍\ndescription: 用到时读\n---\n不该每轮注入的正文。\n",
+    )
+    .unwrap();
+
+    let ws = crate::test_support::fresh_temp_dir("global-rules-ws");
+    std::fs::create_dir_all(ws.join(".coder").join("rules")).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+
+    let out = {
+        let _pin = crate::test_support::pin_data_dir_at(&dir);
+        let rules = collect(&ws_str);
+        let g = rules
+            .iter()
+            .find(|r| r.name == "长任务续跑")
+            .expect("全局规则必须被收集");
+        assert_eq!(g.layer, RuleLayer::Global, "全局规则的层必须标 Global");
+        assert!(g.body.contains("先读锚点"), "alwaysApply 的正文要在");
+        render_for_prompt(&rules, &[])
+    };
+    let global_at = out
+        .find("## 全局规则")
+        .unwrap_or_else(|| panic!("缺全局规则块: {out}"));
+    let project_at = out.find("## 工作区规则").unwrap_or(out.len());
+    assert!(
+        out[global_at..project_at].contains("先读锚点"),
+        "alwaysApply 的全局规则正文必须落在全局块里: {out}"
+    );
+    assert!(
+        out[global_at..].contains("长任务续跑"),
+        "全局块要带规则名: {out}"
+    );
+    assert!(
+        !out.contains("不该每轮注入的正文"),
+        "只有 description 的全局规则不得每轮注入正文: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
