@@ -359,7 +359,7 @@ async fn 调用前已结束的终态在任意模式里不重复返回() {
 
 /// 走真实链路：队友在**本次等待期间**完成并被 `on_child_finished` 认领回注
 /// （`claim(..., "inject")`），`wait_teammate` 不传 teammate 仍**立即返回那一份**
-/// （already_delivered:true + 全文），不等另一个还在跑的；之后另一个在等待期间完成时，
+/// （already_delivered:true；默认只回一行摘要与取全文方式，不再重复正文），不等另一个还在跑的；之后另一个在等待期间完成时，
 /// 下一次返回它（不是永远返回先完成的）。
 ///
 /// 守的失败模式（评审 P1 前版）：wait_any 对 `already_delivered` 的终态 `continue` 跳过 →
@@ -407,7 +407,7 @@ async fn 回注已认领的终态在任意模式里仍立即返回() {
     let text = out["output"].as_str().unwrap_or_default();
     assert!(
         text.contains("结论：回注的那一份"),
-        "重读也要带全文 output: {text}"
+        "已交付分支默认仍给一行摘要（正文不再重复）: {text}"
     );
     let cap = std::time::Duration::from_secs(5);
     assert!(

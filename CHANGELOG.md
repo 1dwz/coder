@@ -1,5 +1,13 @@
 # 变更记录
 
+- **修复：`wait_teammate` 的「已交付过」分支不再重复正文（P2-4，2026-12-31）**。
+  回注消息（`[队友结束]`）与 `wait_teammate` 撞车时（认领由 `on_child_finished` 先拿走），
+  `already_delivered:true` 分支原本仍把同一份 4000 字正文再塞一遍 → 父上下文里长文双倍 token
+  （`.tmp/report.md` P2-4）。现在该分支（`full=false`）只回一行摘要（≤120 字符）+ 总字数 +
+  `wait_teammate(teammate="<run_id>", full=true)` 取全文形状（`already_delivered_preview`）；
+  `full=true` 是显式重读，照给全文；`delivered:true` 的直接交付分支一字未变（照旧带正文与截断提示）。
+  护栏 `engine::subagent::tests::deliver::交付的正文一定在工具结果里且已交付默认不重复正文`
+  （反向对照已做：已交付分支改回全文即红）。
 - **修复：进程重启后续跑，上一进程没流完的「思考中」卡片永不结束（2026-12-31）**。
   重启前开着的 `reasoning` / `text` 块不会再有人给它发 `block_done`，而前端只认 `block_done` 才把
   `done` 翻成 true：思考块就一直渲染成计时不停跳的「思考中 15m24s」卡片（重启后跑完一整轮也摘不掉）。

@@ -148,25 +148,32 @@ fn 普通会话结束不会回注() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **`wait_teammate` 的结论正文必须在工具结果里**，而且「已交付过」不等于「读不到」。
+/// **`wait_teammate` 直接交付的正文必须在工具结果里；已交付过的那一份默认不再重复正文**。
 ///
-/// 守的失败模式：旧形态只回一句「已经交付过了（内容在那里）」——正文在别的消息里，
-/// 模型于是要么去翻历史、要么当成没有结论，白等一轮还丢了结论的可用性。
+/// 守的失败模式：① 旧形态只回一句「已经交付过了（内容在那里）」——正文在别的消息里，
+/// 模型于是要么去翻历史、要么当成没有结论，白等一轮还丢了结论的可用性；
+/// ② 2026-12 复盘 P2-4：回注消息已带正文，`already_delivered` 分支再给一遍全文 →
+/// 同一份内容在父上下文里占两份 token。
 ///
 /// 反向对照：把 `deliver` 里 claimed 分支的 `"output": text` 删掉（或改成一句
-/// 「交付成功」）→ 第一条 `contains` 断言红；把 already_delivered 分支的
-/// `{text}` 去掉 → 第二条红。
+/// 「交付成功」）→ 第一条 `contains` 断言红；把 already_delivered 分支的默认内容改回全文
+/// → 「默认不含末尾哨兵」断言红；把 `full=true` 分支改回预览 → 「显式重读给全文」断言红。
 #[tokio::test]
-async fn 交付的正文一定在工具结果里且已交付也再给一份() {
+async fn 交付的正文一定在工具结果里且已交付默认不重复正文() {
     let (state, parent, dir) = with_parent("sub-wait-body");
     let (child, run_id) = seed_active_child(&state, &parent, "带正文的");
+    // 够长：直接交付时默认截断；末尾哨兵只出现在「正文级」的内容里（不是 120 字的一行摘要）。
+    let long = format!(
+        "开头哨兵甲甲甲甲甲\n乙{}\n结尾哨兵丙丙丙丙丙",
+        "乙".repeat(SUMMARY_MAX_CHARS + 500)
+    );
     state
         .db
         .insert_message(
             &child,
             crate::platform::db::NewMessage {
                 role: "assistant",
-                content: Some("结论：C 已修好，1195 passed"),
+                content: Some(long.as_str()),
                 ..Default::default()
             },
         )
@@ -182,7 +189,7 @@ async fn 交付的正文一定在工具结果里且已交付也再给一份() {
     );
     let text = first["output"].as_str().unwrap_or_default();
     assert!(
-        text.contains("1195 passed"),
+        text.contains("乙乙乙"),
         "结论正文必须在 output 里（否则模型还得再猜一次）: {text}"
     );
 
@@ -202,10 +209,29 @@ async fn 交付的正文一定在工具结果里且已交付也再给一份() {
         "要如实说清它已经交付过（exactly-once 约束的是交付，不是阅读）: {again_text}"
     );
     assert!(
-        again_text.contains("1195 passed"),
-        "同一份内容必须照给一份，不能只留一句「交过了」: {again_text}"
+        !again_text.contains("结尾哨兵"),
+        "正文已在上下文里，默认不再重复一份（2026-12 复盘 P2-4）: {again_text}"
     );
-    // 仍是同一轮、同一份结论：读第二遍不许改交付记账（回注依旧不会发生）。
+    assert!(
+        again_text.chars().count() < SUMMARY_MAX_CHARS,
+        "默认分支只有一行摘要与取全文方式，不该是四千字的正文: {}",
+        again_text.chars().count()
+    );
+    assert!(
+        again_text.contains(&format!("wait_teammate(teammate=\"{run_id}\", full=true)")),
+        "要给出取全文的调用形状: {again_text}"
+    );
+
+    // `full=true` 是显式的「再读一遍」：照给全文，但不改交付记账。
+    let full = super::wait(&state, &parent, &json!({ "teammate": child, "full": true })).await;
+    assert_eq!(full["already_delivered"], true, "仍是已交付: {full}");
+    assert_eq!(full["delivered"], false, "重读不得再记一次交付: {full}");
+    let fout = full["output"].as_str().unwrap_or_default();
+    assert!(
+        fout.contains("结尾哨兵"),
+        "full=true 必须给全文: {}",
+        fout.chars().count()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

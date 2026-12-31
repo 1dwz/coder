@@ -40,7 +40,7 @@
 |---|---|---|
 | `request_teammate(role?, task?, name?)` | 申请队友；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id, can_spawn}` |
 | `assign_task(teammate, task, insert?)` | 给已有队友派同一件事的续接 / 补充；**新任务无关时改用 `request_teammate` 新建队友**；`insert=true` 改成**插话**（见 §2.1） | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
-| `wait_teammate(teammate?, timeout_secs?, full?)` | 有界等待（默认 600 秒，上限 1800 秒）；省略 `teammate`（或 `any` / `*`，且没有同名队友）= 等**任意一个**队友：谁先到终态就立即返回谁，不等全部完成。只认**本次等待开始之后完成**的终态（等待期间完成、已被回注认领的也返回，`already_delivered:true` 重读）；调用前早已结束的不重复返回。结论正文超 4000 字时默认只给前 4000 字（截断处写明共多少字），`full=true` 不截断 | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`（任意队友模式另带 `teammates[]`）；此前已交付过则 `already_delivered:true, delivered:false`（**仍带 `output` 同一份正文**） |
+| `wait_teammate(teammate?, timeout_secs?, full?)` | 有界等待（默认 600 秒，上限 1800 秒）；省略 `teammate`（或 `any` / `*`，且没有同名队友）= 等**任意一个**队友：谁先到终态就立即返回谁，不等全部完成。只认**本次等待开始之后完成**的终态（等待期间完成、已被回注认领的也返回，`already_delivered:true` 重读）；调用前早已结束的不重复返回。结论正文超 4000 字时默认只给前 4000 字（截断处写明共多少字），`full=true` 不截断 | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`（任意队友模式另带 `teammates[]`）；此前已交付过则 `already_delivered:true, delivered:false`（`output` 默认只给一行摘要 + 总字数 + 取全文的调用形状，不再重复正文；`full=true` 显式重读给全文） |
 | `get_teammate_transcript(teammate, run_id?, max_lines?)` | 只读：看队友的**过程**（指令、每次工具调用与结果、正文），不改任何状态 | `{ok, has_result, output, teammate, lines, truncated}` |
 | `list_teammates(include_summary?)` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
 | `dismiss_teammate(teammate, force?)` | 删除队友与全部历史；运行中要 `force` | `{ok, deleted, has_result, output, last_result, teammate}` 或 `{busy:true, run_id}` |
@@ -198,9 +198,11 @@
 每一轮 run 都有自己的认领键，所以续接不会吞掉上一轮结论，也不会重复交付。
 
 **`already_delivered` 不等于「这次没有结论」**：认领键约束的是**交付**，不是**重读**。
-所以「此前已交付过」这一档仍然带回完整正文（`has_result:true` / `already_delivered:true` /
-`delivered:false`），模型想再看一遍随时可以。把它做成空壳会让「重读」变成不可能，
-而「重复交付」与「重复阅读」是两件事——前端也因此必须让这一档的展开体与正常交付同形。
+但正文不许重复（2026-12 复盘 P2-4：`[队友结束]` 回注消息 + wait 的 already_delivered 全文 =
+长文双倍 token）：这一档（`has_result:true` / `already_delivered:true` / `delivered:false`）
+默认只回一行摘要（≤120 字符）+ 总字数 + `wait_teammate(teammate=<run_id>, full=true)` 的
+取全文形状；`full=true` 是显式重读，照给全文。把它做成空壳会让「重读」变成不可能，
+而「重复交付」与「重复阅读」是两件事——前端也必须让这一档的展开体与正常交付同形。
 
 写终态的路径有六条，而回注只挂在 `engine::agent::finalize_run` 一处；其余五条会绕开回注。
 所以「终态 + 无交付认领」被当成一份待办清单交给维护轮补齐

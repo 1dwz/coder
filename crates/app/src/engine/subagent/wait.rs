@@ -6,12 +6,13 @@
 //! # 结论一定在工具结果里
 //!
 //! 旧形态只回「交付成功」，正文还得让模型再猜一次（它还读到过回注消息、也可能没有）。
-//! 现在的口径是：只要这一轮有内容，`output` 就是**全文**，`has_result` 说明有没有内容，
-//! `delivered` 说明这一次有没有真的「交付」（认领成功）。
+//! 现在的口径是：这一轮由 `wait_teammate` 交付时 `output` 就是**全文**（超长截断并写明取法），
+//! `has_result` 说明有没有内容，`delivered` 说明这一次有没有真的「交付」（认领成功）。
 //!
-//! `exactly-once` 只约束**交付**，不约束「能不能再读一遍」：`wait_teammate` 再把同一份
-//! 内容给你一份（`already_delivered:true`、`delivered:false`）——重复一段正文的代价，
-//! 远小于为「要不要重读」再猜一轮而丢掉结论。
+//! `exactly-once` 只约束**交付**，不约束「能不能再读一遍」；但重读**默认不再重复正文**：
+//! 认领已被别的出口拿走时（`already_delivered:true`、`delivered:false`）正文已在父会话
+//! 上下文里（回注消息 / 更早一次 wait 的结果），再给一遍就是两份 token（2026-12 复盘 P2-4）。
+//! 这一档默认只回一行摘要 + 总字数 + 取全文的调用形状；`full=true` 是显式重读，照给全文。
 
 use super::*;
 
@@ -147,8 +148,8 @@ async fn wait_one(
 ///   要重读就点名 `wait_teammate(teammate=名字)`。判据放在 `deliver` **之前**：旧认领键
 ///   过了保留窗口被回收之后，也不能把一份早已交付过的旧结论重新认领成 `delivered:true`。
 /// - 等待期间完成的**哪怕已被 `on_child_finished` 回注认领**（`already_delivered:true`）
-///   也立即返回（含全文 `output`，语义是重读）——先完成的那一个不会因为「它先被回注了」
-///   而被跳过。
+///   也立即返回（默认一行摘要 + 取全文方式，`full=true` 给全文——语义是重读）——
+///   先完成的那一个不会因为「它先被回注了」而被跳过。
 ///
 /// 没有新终态、也没有活跃队友时快速返回 `ok:false` 并指路；有活跃就等到 deadline。
 async fn wait_any(state: &SharedState, parent_session: &str, args: &Value) -> Value {
@@ -247,12 +248,14 @@ async fn wait_any(state: &SharedState, parent_session: &str, args: &Value) -> Va
 
 /// 等到的终态：认领并交付。
 ///
-/// 两个分支都**把正文带出来**——是否「已交付」是记账口径（exactly-once），
-/// 与「能不能再读一遍」是两件事。
+/// **认领成功**（`delivered:true`）：`output` 带正文；`full=false` 时超 [`SUMMARY_MAX_CHARS`]
+/// 截断，但会写清全文怎么取（2026-12 复盘 P0-2：32,070 字的结论被静默砍到 4,000 字，
+/// 模型只能去读宿主私有库）；`full=true` 不截断。
 ///
-/// `full = true`（`wait_teammate` 的 `full` 参数）时不截断结论：长结论默认只给前
-/// [`SUMMARY_MAX_CHARS`] 字，但会写清全文怎么取（2026-12 复盘 P0-2：32,070 字的结论
-/// 被静默砍到 4,000 字，模型只能去读宿主私有库）。
+/// **认领失败**（`already_delivered:true`、`delivered:false`）：正文已在父会话上下文里
+/// （回注消息 / 更早一次 wait 的结果），默认只回一行摘要 + 总字数 + 取全文的调用形状，
+/// **不再重复正文**（2026-12 复盘 P2-4：回注消息 + 这里的全文 = 长文双倍 token）。
+/// `full=true` 是显式的「再读一遍」，照给全文。
 fn deliver(
     state: &SharedState,
     parent_session: &str,
@@ -262,8 +265,6 @@ fn deliver(
 ) -> Value {
     let run_id = run.id.as_str();
     let status = run.status.as_str();
-    // 先渲染再认领：认领失败（别的出口赢）时也要把同一份内容交出去，
-    // 而渲染只依赖库里的结论，与认领先后无关。
     let summary = state.db.subagent_summary(&child.id).unwrap_or_else(|e| {
         tracing::warn!(child = %child.id, "读取队友结论失败: {e:#}");
         None
@@ -280,19 +281,60 @@ fn deliver(
             .as_deref()
             .map(str::trim)
             .is_some_and(|t| !t.is_empty());
-    // 交付正文一共多少字（结论卡优先，与 `render_result_text` 同口径）：
-    // 超过上限且没传 `full` 时，在正文后补一句「取全文」的调用形状。
-    let total_chars = conclusion
+    // 交付正文（结论卡优先，与 `render_result_text` 同口径）：总字数与「已交付过」那一档的
+    // 一行摘要都取它。
+    let body = conclusion
         .as_deref()
-        .map(|t| t.trim().chars().count())
-        .filter(|n| *n > 0)
-        .or_else(|| {
-            summary
-                .as_deref()
-                .map(|t| t.trim().chars().count())
-                .filter(|n| *n > 0)
-        })
-        .unwrap_or(0);
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| summary.as_deref().map(str::trim).filter(|t| !t.is_empty()));
+    let total_chars = body.map(|t| t.chars().count()).unwrap_or(0);
+    // 先读结论再认领（与 `on_child_finished` 同序）：认领前就要拿到正文与摘要。
+    let claimed = match state.db.claim_subagent_delivery(run_id, "tool") {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(run = %run_id, "认领队友交付失败: {e:#}");
+            return json!({
+                "ok": false,
+                "has_result": has_result,
+                "error": format!("认领队友结论失败: {e}"),
+            });
+        }
+    };
+    if !claimed {
+        // 已被别的出口交付（回注成消息 / 更早的一次 wait）：正文已在父会话上下文里。
+        // 默认**不再重复正文**（2026-12 复盘 P2-4：回注消息 + 这里的全文 = 长文双倍 token），
+        // 只给一行摘要 + 总字数 + 取全文的调用形状；`full=true` 是显式「再读一遍」，照给全文。
+        let text = if full {
+            format!(
+                "这份结论此前已交付过一次（回注成消息 / 被更早的一次 wait 取走）。以下是全文：\n{}",
+                render_result_text(
+                    child,
+                    run_id,
+                    status,
+                    summary.as_deref(),
+                    conclusion.as_deref(),
+                    run.error.as_deref(),
+                    true,
+                )
+            )
+        } else {
+            already_delivered_preview(body, total_chars, run_id)
+        };
+        return json!({
+            "ok": true,
+            "has_result": has_result,
+            "already_delivered": true,
+            "delivered": false,
+            "output": text,
+            "teammate": {
+                "name": child.title,
+                "session_id": child.id,
+                "run_id": run_id,
+                "status": status,
+            },
+        });
+    }
     let mut text = render_result_text(
         child,
         run_id,
@@ -307,36 +349,6 @@ fn deliver(
             "（全文共 {total_chars} 字，上面只给了前 {SUMMARY_MAX_CHARS} 字；\
              取全文：wait_teammate(teammate=\"{run_id}\", full=true)）\n",
         ));
-    }
-    let claimed = match state.db.claim_subagent_delivery(run_id, "tool") {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!(run = %run_id, "认领队友交付失败: {e:#}");
-            return json!({
-                "ok": false,
-                "has_result": has_result,
-                "error": format!("认领队友结论失败: {e}"),
-            });
-        }
-    };
-    if !claimed {
-        // 已被别的出口交付（回注成消息 / 更早的一次 wait）：内容照给，只是不外记一次交付。
-        return json!({
-            "ok": true,
-            "has_result": has_result,
-            "already_delivered": true,
-            "delivered": false,
-            "output": format!(
-                "这份结论此前已交付过一次（回注成消息 / 被更早的一次 wait 取走）。\
-                 以下是同一份内容，可直接使用。\n{text}"
-            ),
-            "teammate": {
-                "name": child.title,
-                "session_id": child.id,
-                "run_id": run_id,
-                "status": status,
-            },
-        });
     }
     tracing::info!(
         parent = %parent_session,
@@ -357,6 +369,30 @@ fn deliver(
             "status": status,
         },
     })
+}
+
+/// 「已交付过」那一档的默认回执（`full=false`）：一行摘要 + 总字数 + 取全文的调用形状。
+///
+/// 为什么不给正文：正文已在父会话上下文里（回注消息 / 更早一次 wait 的结果），再给一遍
+/// 就是同一份内容在上下文里占两份 token（2026-12 复盘 P2-4）。要显式重读走 `full=true`
+/// （见 [`deliver`]）。
+fn already_delivered_preview(body: Option<&str>, total_chars: usize, run_id: &str) -> String {
+    let mut out = String::from(
+        "这份结论此前已交付过一次（回注成消息 / 被更早的一次 wait 取走），\
+         正文已在你的上下文里，这里不再重复。\n",
+    );
+    match body {
+        Some(t) => {
+            let one_line =
+                super::report::clip_chars(&super::report::fold_one_line(t), LIST_SUMMARY_MAX_CHARS);
+            out.push_str(&format!(
+                "结论摘要: {one_line}\n全文共 {total_chars} 字；要全文：\
+                 wait_teammate(teammate=\"{run_id}\", full=true)\n"
+            ));
+        }
+        None => out.push_str("这一轮没有正文结论（既没写正文、也没留下结论卡）。\n"),
+    }
+    out
 }
 
 /// `wait_teammate` 回执里的 `teammate`：**恰好四个键**（`name` / `session_id` / `run_id` /

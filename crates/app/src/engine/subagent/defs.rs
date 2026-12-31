@@ -98,7 +98,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
             description: format!(
                 "**只在后续步骤确实依赖它的输出时才调用**——不依赖就别空等，先做别的：\
                  没人在等时，队友跑完会自动回注「队友交付」（父会话空闲时自动开新轮）。\
-                 等一个（或任意一个）队友最新一轮跑完：正文一定在 `output`，\
+                 等一个（或任意一个）队友最新一轮跑完：结论一定在 `output`（已交付过的那一份只给一行摘要），\
                  `has_result=false` 表示没正文也没结论卡（用 get_teammate_transcript 看卡在哪）。\
                  `teammate` 可选：省略（或 `any`/`*` 且无同名队友）= 等**任意一个**，\
                  谁先到终态立即返回谁，不等全部；调用前已结束的不重复返回\
@@ -107,7 +107,8 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                  默认只等 {WAIT_DEFAULT_SECS} 秒（最多 {WAIT_MAX_SECS}）：超时不是失败，\
                  返回进展（`running:true`）并交回控制权——空等一次就等够，别用默认值反复轮询；\
                  超时后可先做别的或结束本轮。\
-                 同一份结论只交付一次；再等仍给正文（`already_delivered:true`，不占次数）。\
+                 同一份结论只交付一次；再等（`already_delivered:true`，不占次数）默认只回一行\
+                 摘要与取全文方式（正文已在回注消息 / 更早一次 wait 的结果里，不再重复）。\
                  结论过长只给前 {SUMMARY_MAX_CHARS} 字（截断处写清总字数）；\
                  要全文再调一次并传 `full=true`（不占交付次数）。",
                 WAIT_DEFAULT_SECS = WAIT_DEFAULT_SECS,
@@ -134,7 +135,8 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 (
                     "full",
                     boolean().desc(&format!(
-                        "可选。true = 全文（缺省 false 只给前 {SUMMARY_MAX_CHARS} 字，截断处写明字数与取法）。"
+                        "可选。true = 全文（缺省 false 只给前 {SUMMARY_MAX_CHARS} 字，截断处写明字数与取法；\
+                         已交付过的那一份缺省只回一行摘要与取全文方式）。"
                     )),
                     false,
                 ),
