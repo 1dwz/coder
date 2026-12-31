@@ -55,6 +55,8 @@ pub async fn chat_full_with(
         finish_reason = reply.finish_reason.as_deref().unwrap_or("none"),
         prompt_tokens = reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
         completion_tokens = reply.usage.map(|u| u.completion_tokens).unwrap_or(0),
+        cache_read_tokens = reply.usage.map(|u| u.cache_read_tokens).unwrap_or(0),
+        cache_write_tokens = reply.usage.map(|u| u.cache_write_tokens).unwrap_or(0),
         "LLM 调用完成"
     );
     Ok(reply)

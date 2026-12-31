@@ -32,11 +32,14 @@
 //!   一次性、有硬墙，是它敢全量的前提。
 //! - **不携带其他工具**：只带这一个产物工具，模型没有其他可做的事。
 //! - **前缀稳定以外的一切都不重要**：这个 system 每次请求都不同（含工作区上下文），
-//!   因此不复用会话的 `session_id` 头（见 [`LlmConfig::session_id`]），避免牵动主对话的渠道粘性。
+//!   因此不复用会话的 `session_id` 头（见 [`LlmConfig::session_id`]），避免牵动主对话的渠道粘性；
+//!   改为发一个由工作区路径派生的**稳定**头（[`cache_session_id`]）：同一工作区的优化调用
+//!   固定落在同一渠道，上游前缀缓存不因换渠道而逐次落空，同时不与主对话的会话粘性串线。
 
 use crate::api::respond::ServerFault;
 use crate::model::llm::{ChatMessage, ChatReply, LlmConfig, ToolSchema};
 use crate::platform::state::SharedState;
+use sha2::{Digest, Sha256};
 
 /// 单条指令的字符上限。与前端 `POLISH_INPUT_LIMIT` 同口径（那里先挡一次，这里再挡一次：
 /// 前端校验只是体验，端点必须自己守住）。
@@ -47,6 +50,45 @@ pub const MAX_INSTRUCTION_CHARS: usize = 8_000;
 /// 超限截断而不是报错——用户已经等了一次调用，此时把结果丢掉比给一份被截断的结果更糟。
 /// 它不做用户可见的「已截断」提示（[`crate::platform::text::truncate_chars`] 会补 `…`）。
 pub const MAX_OUTPUT_CHARS: usize = 20_000;
+
+/// 指令优化调用随请求头 `X-Session-Id` 发出的**工作区派生稳定 id**。
+///
+/// 为什么不复用会话 id：polish 的 system 每次请求都不同（含工作区上下文），与主对话不是同一条
+/// 前缀缓存链，共用会话 id 会牵动主对话的渠道粘性（见模块文档）。但完全留空又让同一工作区的
+/// 优化调用每次换渠道、上游前缀缓存逐次落空——所以按**规范化后的 cwd** 派生一个稳定值：
+/// 同一工作区的不同写法（盘符大小写 / 斜杠方向 / 尾斜杠 / 首尾空白）得到同一个 id，
+/// 不同工作区得到不同 id。
+///
+/// 形态 `polish-<sha256 前 32 位小写 hex>`：总长 39，纯 ASCII，合法 HTTP header 值。
+/// 为什么取哈希而不是直接用路径：cwd 含非 ASCII / 空格 / 盘符，塞进 header 不合法。
+pub fn cache_session_id(cwd: &str) -> String {
+    // 规范化：去首尾空白 → 反斜杠换正斜杠 → 去尾斜杠（根路径保留）→ Windows 下小写。
+    let trimmed = cwd.trim().replace('\\', "/");
+    let mut end = trimmed.len();
+    while end > 0 && trimmed.as_bytes()[end - 1] == b'/' {
+        let rest = &trimmed[..end - 1];
+        // 根形态：unix 的 `/` 或 Windows 的 `D:` / `D:/`——再删就把根删掉了
+        // （`D:/` 删成 `D:` 就不再是一个路径，且与 `D:` 这种相对写法撞车）。
+        if rest.is_empty() || (rest.len() == 2 && rest.as_bytes()[1] == b':') {
+            break;
+        }
+        end -= 1;
+    }
+    let norm = trimmed[..end].to_string();
+    // Windows 路径大小写不敏感：同一目录的不同写法必须得到同一 id。
+    let norm = if cfg!(windows) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    };
+    let digest = Sha256::digest(norm.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest.iter() {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex.truncate(32);
+    format!("polish-{hex}")
+}
 
 /// **整笔**优化调用的硬时限（秒）：含重试等待与上游响应，从此算起。
 ///
@@ -287,7 +329,7 @@ pub fn prepare(
     // 写的担心正是「思考会挤占输出预算、把正文挤空」，而 `follow()` 一点也没防止这件事）。
     // 现在显式要求 `off`：归一与「这个格式怎么发关闭值」全在 `crate::model::thinking`，本模块不判规则。
     let thinking = off_thinking(&cfg);
-    let llm_cfg = cfg.to_llm_config(
+    let mut llm_cfg = cfg.to_llm_config(
         // **不给自己设 token 上限**，直接用模型配置里的 `max_tokens`（`0` = 不写这个字段）。
         //
         // 旧实现封顶 2048，并写着「不设上限会让模型偶尔吐一大段解释」；但这个取舍实际代价更大：
@@ -297,6 +339,10 @@ pub fn prepare(
         cfg.max_tokens,
         thinking,
     );
+    // 请求头 `X-Session-Id` 用**工作区派生的稳定值**（见 [`cache_session_id`]），
+    // 不复用会话 id：polish 与主对话的前缀缓存 / 渠道粘性互不相干。
+    // `Prepared.session_id` 仍是 DB 会话 id（日志里用它，不是这个头）。
+    llm_cfg.session_id = cache_session_id(&session.cwd);
 
     // `has_context` 只统计**实质内容**（规则 / 记忆 / 会话上下文），不含「## 工作区」那一行路径，
     // 也不含「## 用户原始指令」——后者就是用户这句话本身（详 [`context::ContextParts`] 的注释）。
@@ -527,6 +573,10 @@ pub async fn finish(
         requests,
         removed_pending,
         removed_identity,
+        // 最终那次回复（追问成功后 `reply` 已被换成追问那一版）的缓存读数：
+        // 上游返回的 `usage` 里 cache_read / cache_write 两项，缺 usage 时记 0。
+        cache_read_tokens = reply.usage.map(|u| u.cache_read_tokens).unwrap_or(0),
+        cache_write_tokens = reply.usage.map(|u| u.cache_write_tokens).unwrap_or(0),
         elapsed_ms = started.elapsed().as_millis() as u64,
         "指令优化完成"
     );

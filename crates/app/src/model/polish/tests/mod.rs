@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod cache_session_id;
 mod context;
 mod decide;
 mod e2e;

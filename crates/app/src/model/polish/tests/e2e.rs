@@ -328,4 +328,64 @@ async fn 端点对超长指令回400() {
     );
 }
 
+/// **polish 请求带工作区派生的稳定 `X-Session-Id` 头**（不是会话 id、也不是空）。
+///
+/// 反向对照：删掉 `prepare` 里的 `llm_cfg.session_id = cache_session_id(...)` 那行 →
+/// 空 session 不发头，mock 收到空串，断言红；把它改成会话 id → 值不等于派生值，断言红。
+#[tokio::test]
+async fn polish请求带工作区派生的会话头() {
+    use axum::extract::State as AxumState;
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Seen(Arc<Mutex<Vec<String>>>);
+
+    async fn handler(
+        AxumState(seen): AxumState<Seen>,
+        headers: HeaderMap,
+        axum::Json(_body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        seen.0.lock().unwrap().push(
+            headers
+                .get("x-session-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string(),
+        );
+        tool_reply("把 A 改成 B")
+    }
+
+    let (state, dir) = mk_state("polish-e2e-session-header");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let seen = Seen(Arc::new(Mutex::new(Vec::new())));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    point_model_at(&state, &format!("http://{addr}/v1"), "deepseek-v4");
+
+    optimize(&state, &sid, "把 A 改成 B").await.unwrap();
+    let got = seen.0.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "应只发一次请求: {got:?}");
+    assert_eq!(
+        got[0],
+        cache_session_id(&cwd),
+        "头值必须是工作区派生的稳定 id"
+    );
+    assert!(
+        got[0].starts_with("polish-"),
+        "头必须是 polish- 前缀: {}",
+        got[0]
+    );
+    assert_ne!(got[0], sid, "不得复用 DB 会话 id");
+}
+
 // ---------------------------------------------------------------- 上游身份泄漏

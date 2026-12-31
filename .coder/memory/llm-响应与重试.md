@@ -202,6 +202,12 @@ summary: 溢出识别必须排除限流（误判会永久改掉活动上下文�
 - **超时两级必须成对改**；标题用独立常量 `TITLE_TIMEOUT_MS`，不共用 polish。
 - **上游泄漏身份模板不是本仓缺陷**：处置在 `decide::strip_identity_leak`（按句删，只认特征串，
   删完不得为空，条数经 `removed_identity` 回前端）。
+- **稳定 `X-Session-Id`（2026-12）**：polish 不再留空会话头——`polish::cache_session_id(cwd)` 给
+  `polish-<sha256(规范化 cwd) 前 32 hex>`（trim / `\`→`/` / 去尾斜杠（根保留）/ Windows 小写），
+  `prepare` 里赋给 `llm_cfg.session_id`；不复用 DB 会话 id。同工作区的 polish 因此固定到同一渠道
+  （中转按头做会话粘性），`系统指令+规则+记忆+会话上下文` 是稳定前缀。**命中看日志**：
+  `LLM 调用完成` / `指令优化完成` 已带 `cache_read_tokens` / `cache_write_tokens`；
+  实测验收仍以网关 `request_logs.cache_read_token` 为准。
 
 ## 与外部实现的对账结论（全部「不改架构」）
 
