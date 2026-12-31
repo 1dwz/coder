@@ -436,6 +436,41 @@ t('⑧ 队友六件套：摘要含角色/队友/任务/状态/结论，缺字段
   assert.ok(bodyText(wait).includes('已等: 30 秒'))
   assert.ok(wait.headline.includes('仍在跑'))
 
+  // wait_teammate 被运行中插入打断的回执（ok:true, running:true, interrupted:true）
+  // 守的失败模式：若只按 `running === true` 判，会把打断说成「等待超时不是失败」——
+  // 模型于是以为还得再等一轮，没先处理插入的消息。反向对照：拿掉 tool-team.ts 里
+  // `r.interrupted === true` 这一判 → 下面「含打断说明 / 不含等待超时」两条断言红。
+  // 同时钉住非 interrupted 的 running:true 仍只出超时说明，不能把两条都改成打断。
+  assert.ok(
+    !wait.notes.some((n) => n.includes('等待被打断')),
+    `非 interrupted 的超时回执不得说成打断：${wait.notes.join(' / ')}`,
+  )
+  assert.ok(wait.notes.some((n) => n.includes('等待超时不是失败')))
+  const waitInterrupted = planTool({
+    tool: 'wait_teammate',
+    args: { teammate: 'alpha', timeout_secs: 600 },
+    result: JSON.stringify({
+      ok: true,
+      has_result: false,
+      running: true,
+      interrupted: true,
+      waited_secs: 12,
+      output: '等待被插入的新消息打断（不是失败）：用户在你的等待期间插入了一条新消息，先处理它。',
+      teammate: { name: 'alpha', session_id: 's1', run_id: 'run-1', status: 'running' },
+    }),
+    status: 'ok',
+  })
+  assert.equal(waitInterrupted.kind, 'team')
+  const interruptedNotes = waitInterrupted.notes.join(' / ')
+  assert.ok(waitInterrupted.notes.some((n) => n.includes('等待被打断')), `打断回执缺打断说明：${interruptedNotes}`)
+  assert.ok(waitInterrupted.notes.some((n) => n.includes('不是失败')), `打断说明缺「不是失败」：${interruptedNotes}`)
+  assert.ok(waitInterrupted.notes.some((n) => n.includes('队友还在跑')), `打断说明未说明队友还在跑：${interruptedNotes}`)
+  assert.ok(
+    !waitInterrupted.notes.some((n) => n.includes('等待超时不是失败')),
+    `打断回执不得说成等待超时：${interruptedNotes}`,
+  )
+  assert.ok(waitInterrupted.headline.includes('被打断'), `打断回执标题应标出被打断：${waitInterrupted.headline}`)
+
   const waitAny = planTool({
     tool: 'wait_teammate',
     args: { teammate: '*' },

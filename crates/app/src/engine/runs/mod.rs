@@ -47,6 +47,16 @@ struct RunEntry {
     /// 入向：运行中补入的待消费输入。`Arc<Mutex<..>>` 使 `sink_for_session` 派生的旁路 sink
     /// 与主 sink 共享同一队列（否则旁路 sink 收到的输入永远进不了主循环）。
     inbox: Arc<Mutex<Vec<PendingInput>>>,
+    /// 「运行中插入」的唤醒序号（与 `inbox` 配套的信号源）。
+    ///
+    /// 为什么要有它：等待中的工具（`wait_teammate` / `background_wait` 这类长时 `.await`）
+    /// 要能感知「用户新插入了一条消息」，而不是只能靠轮询 `inbox`。`inbox` 本身是
+    /// `Mutex<Vec<_>>`，没有唤醒能力；这里用一个只增不减的 `u64` 让每个接收端都能
+    /// 拿到「有没有新插入」的变化通知（值本身只是版本号，判据仍是 `inbox` 内容）。
+    ///
+    /// 发送端住在 entry 里：entry 被 `finish`/`prune_stale_entries` 释放时它随之 drop，
+    /// 接收端据此知道「不会再有任何插入」（见 [`InsertWatch::wait_pending`]）。
+    inserts: watch::Sender<u64>,
     /// 最近一条 Error 文案与最近一次重试的错误种类。
     ///
     /// 为什么住在 entry 而不是在 sink 构造处各 `Arc::new` 一份（2026-12 修的实测缺陷）：
@@ -160,6 +170,7 @@ impl RunManager {
         }
         let (bcast, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (inserts_tx, inserts_rx) = watch::channel(0u64);
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let last_error = Arc::new(Mutex::new(None));
         let last_retry_kind = Arc::new(Mutex::new(None));
@@ -178,6 +189,7 @@ impl RunManager {
                 bcast: bcast.clone(),
                 cancel: cancel_tx.clone(),
                 inbox: inbox.clone(),
+                inserts: inserts_tx.clone(),
                 last_error: last_error.clone(),
                 last_retry_kind: last_retry_kind.clone(),
                 round_seq: round_seq.clone(),
@@ -192,6 +204,7 @@ impl RunManager {
             last_error,
             last_retry_kind,
             inbox,
+            inserts: inserts_rx,
             round_seq,
         })
     }
@@ -220,6 +233,7 @@ impl RunManager {
             last_error: entry.last_error.clone(),
             last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
+            inserts: entry.inserts.subscribe(),
             round_seq: entry.round_seq.clone(),
         })
     }
@@ -242,6 +256,7 @@ impl RunManager {
             last_error: entry.last_error.clone(),
             last_retry_kind: entry.last_retry_kind.clone(),
             inbox: entry.inbox.clone(),
+            inserts: entry.inserts.subscribe(),
             round_seq: entry.round_seq.clone(),
         })
     }
@@ -278,10 +293,10 @@ impl RunManager {
         kind: Option<&str>,
     ) -> anyhow::Result<Option<RunInput>> {
         // 先确认活跃，再落库：反过来会留下无主输入（任务已结束时没人消费）
-        let inbox = {
+        let (inbox, inserts) = {
             let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
             match map.get(run_id) {
-                Some(e) => e.inbox.clone(),
+                Some(e) => (e.inbox.clone(), e.inserts.clone()),
                 None => return Ok(None),
             }
         };
@@ -319,6 +334,13 @@ impl RunManager {
             images: images.map(String::from),
             kind: kind.map(String::from),
         });
+        drop(q);
+        // **只有用户插入（`kind == None`）才 bump 唤醒序号**：`Some(..)` 是后台任务 /
+        // 队友结论这类系统回注，它们只在轮边界进上下文，不是「用户转向」的信号；
+        // 若也唤醒，等待中的工具会为用户没做的事提前结束等待。
+        if kind.is_none() {
+            inserts.send_modify(|v| *v += 1);
+        }
         Ok(Some(input))
     }
 
@@ -451,6 +473,53 @@ impl RunManager {
     }
 }
 
+/// 「运行中插入」的带外唤醒源（`Clone`：可同时交给多个等待者）。
+///
+/// 两件东西合起来才构成完整的判据：`inbox` 是事实（有没有待消费的用户插入），
+/// `seq` 只是「`inbox` 可能变了」的通知。与 `RunSink::has_pending_inputs` /
+/// `take_inputs` 共用同一份 `inbox`，不存在第二份状态。
+///
+/// **只认 `kind.is_none()` 的用户插入**：`kind` 为 `Some` 的后台任务回注 / 队友结论回注
+/// 不算「用户插话」，不应当把等待中的工具叫醒（它们由轮边界照常注入）。
+#[derive(Clone, Debug)]
+pub struct InsertWatch {
+    inbox: Arc<Mutex<Vec<PendingInput>>>,
+    seq: watch::Receiver<u64>,
+}
+
+impl InsertWatch {
+    /// 队列里是否存在**尚未被轮边界消费**的用户插入（`kind.is_none()` 的条目）。
+    pub fn pending(&self) -> bool {
+        self.inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|p| p.kind.is_none())
+    }
+
+    /// 等到出现一条待消费的用户插入才返回（`pending()` 已为真则立即返回）。
+    ///
+    /// **无丢失唤醒**：先查 `pending()`；`borrow_and_update()` 把当前序号标成已读后
+    /// **再查一次** `pending()`（堵住「第一次查完到标记之间刚好插入」的窗口）；
+    /// 两次都没有才 `changed().await`。发送端消失（entry 已被释放）时**永久挂起**——
+    /// 丢弃 entry 不等于「有插入到达」，与 `cancelled_changed` 的 `cancel_keepalive` 同一口径。
+    pub async fn wait_pending(&self) {
+        let mut seq = self.seq.clone();
+        loop {
+            if self.pending() {
+                return;
+            }
+            seq.borrow_and_update();
+            if self.pending() {
+                return;
+            }
+            if seq.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 /// agent 的事件出口（Clone：每个 run 各持一份）。
 #[derive(Clone)]
 pub struct RunSink {
@@ -478,6 +547,8 @@ pub struct RunSink {
     last_retry_kind: Arc<Mutex<Option<String>>>,
     /// 入向输入队列（与 `RunEntry.inbox` 共享同一份）
     inbox: Arc<Mutex<Vec<PendingInput>>>,
+    /// 「运行中插入」的唤醒序号接收端（与 `RunEntry.inserts` 配对）。
+    inserts: watch::Receiver<u64>,
     /// 本 run 的**轮次序号**（live 块 id 的序号来源，与 entry 共享）。
     ///
     /// 为何不能用「消息条数」当序号：压缩会把 `messages` 变短，而块 id 的唯一性要求是
@@ -648,6 +719,17 @@ impl RunSink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
+    }
+
+    /// 取本 run 的「运行中插入」唤醒源（交给工具层做带外等待）。
+    ///
+    /// 与 `inbox` 共享同一份 `Arc<Mutex<..>>`：工具层看到的就是轮边界 `take_inputs`
+    /// 要消费的那一条队列，不存在两份状态。
+    pub fn insert_watch(&self) -> InsertWatch {
+        InsertWatch {
+            inbox: self.inbox.clone(),
+            seq: self.inserts.clone(),
+        }
     }
 
     /// 排空内存待注入输入（轮边界调用）。返回按入队顺序的条目。

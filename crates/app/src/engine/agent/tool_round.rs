@@ -42,6 +42,7 @@ pub(super) async fn execute_tool_round(
     ));
     let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
         .with_cancel(sink.cancel_receiver())
+        .with_insert(sink.insert_watch())
         .with_owner(session_id, sink.run_id())
         .with_subagent_depth(subagent_depth);
     // 技能作用域：与下发侧、`<capabilities>` 段**同一个判据**（`skills::resolve_scope`）。
@@ -462,7 +463,7 @@ pub(super) async fn execute_tool_round(
                         crate::engine::subagent::assign(state, session_id, call_ctx.subagent_depth, &args),
                     ),
                     Some(name) if name == crate::engine::subagent::WAIT_TOOL => {
-                        Ok(crate::engine::subagent::wait(state, session_id, &args).await)
+                        Ok(crate::engine::subagent::wait(state, session_id, &args, &call_ctx).await)
                     }
                     Some(name) if name == crate::engine::subagent::LIST_TOOL => Ok(
                         match crate::engine::subagent::list_for_tool(

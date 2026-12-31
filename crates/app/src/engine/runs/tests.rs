@@ -368,6 +368,90 @@ async fn 取消信号到达sink() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **「运行中插入」唤醒源（正向）**：`request_input(kind=None)` 必须让 `InsertWatch::pending()`
+/// 为真，且**挂起中的 `wait_pending()` 被唤醒**（等待中的工具靠它在长时 `.await` 里感知
+/// 「用户插话了」）；`take_inputs()` 消费后 `pending()` 必须回落为 false。
+///
+/// 反向对照：把 `request_input` 里 `if kind.is_none() { inserts.send_modify(...) }`
+/// 整段删掉（或改成 `if false`）→ 本用例在 `timeout(...).await.expect("插入后 wait_pending()
+/// 必须被唤醒")` 处红（挂起 2s 永不返回）。
+#[tokio::test]
+async fn 用户插入会唤醒等待中的InsertWatch() {
+    let (rm, sink, _db, run_id, _sid, dir) = active_run("insert-wake");
+    let watch = sink.insert_watch();
+    assert!(!watch.pending(), "初始没有待消费的用户插入");
+
+    // 先挂起 wait_pending，再插入：必须被唤醒（不靠轮询，2s 内必须完成）
+    let w2 = watch.clone();
+    let waiter = tokio::spawn(async move { w2.wait_pending().await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    rm.request_input(&run_id, "运行中纠偏", None, None)
+        .unwrap()
+        .expect("活跃 entry 应受理");
+    assert!(watch.pending(), "kind=None 的用户插入必须让 pending() 为真");
+    tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("插入后 wait_pending() 必须被唤醒（2s 内）")
+        .expect("等待任务不应 panic");
+
+    // pending 已真时 wait_pending 立即返回（不重复挂起）
+    tokio::time::timeout(std::time::Duration::from_millis(200), watch.wait_pending())
+        .await
+        .expect("pending 已真时 wait_pending 应立即返回");
+
+    // 轮边界消费（take_inputs）后 pending 必须回落——判据是 inbox 内容，不是粘性标记
+    let taken = sink.take_inputs();
+    assert_eq!(taken.len(), 1);
+    assert!(
+        !watch.pending(),
+        "take_inputs 消费后 pending() 必须为 false"
+    );
+
+    rm.finish(&run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **「运行中插入」唤醒源（反向）**：`kind=Some("background_task")` 的后台任务回注
+/// **不得**让 `pending()` 为真、不得 bump 唤醒序号、也不得唤醒挂起的 `wait_pending()`——
+/// 工具层只对「用户插话」敏感，系统回注照旧只在轮边界进上下文。
+///
+/// 为什么额外断言序号（白盒）：`wait_pending` 被误唤醒后会重新查 `pending()` 再睡回去，
+/// 所以「多 bump 一次」在返回值上看不出来；不钉住序号的话
+/// 「把 `if kind.is_none()` 改成 `if true`」这一改坏不会被任何断言抓到（实测）。
+///
+/// 反向对照：把 `request_input` 的 `if kind.is_none()` 改成 `if true`（或删掉该条件）
+/// → 本用例在序号断言（及 `pending()` 断言）处红；删掉 `send_modify` → 正向用例红。
+#[tokio::test]
+async fn 系统回注不唤醒等待中的InsertWatch() {
+    let (rm, sink, _db, run_id, _sid, dir) = active_run("insert-no-wake");
+    let watch = sink.insert_watch();
+    let seq_before = *watch.seq.borrow();
+    rm.request_input(&run_id, "后台任务结束", None, Some("background_task"))
+        .unwrap()
+        .expect("活跃 entry 应受理");
+    assert!(
+        !watch.pending(),
+        "kind=Some(..) 的系统回注不算用户插入，pending() 必须保持 false"
+    );
+    assert_eq!(
+        *watch.seq.borrow(),
+        seq_before,
+        "kind=Some(..) 的系统回注不得 bump 唤醒序号（一律不 bump）"
+    );
+
+    let elapsed = std::time::Instant::now();
+    let waited =
+        tokio::time::timeout(std::time::Duration::from_millis(200), watch.wait_pending()).await;
+    assert!(
+        waited.is_err(),
+        "系统回注不得唤醒 wait_pending（200ms 内应保持挂起），实际 {:?} 就返回了",
+        elapsed.elapsed()
+    );
+
+    rm.finish(&run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **回归护栏（「无人点停止、任务却自己退出」的根因）**：`RunEntry` 被提前移除时，
 /// 取消通道不得关闭——否则所有 `select!` 分支把 `cancelled_changed()` 的 `Err` 完成
 /// 当成取消，agent 自行退出并落成无原因的 error。

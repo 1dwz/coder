@@ -64,6 +64,14 @@ pub struct ToolContext {
     /// 取消检查（`agent.rs` 每条工具调用之前）根本没有机会被求值。信号经带外通道传入，
     /// 与工具参数 args 完全无关，外部 MCP / 插件工具拿不到它（也不该拿到）。
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// 「运行中插入」的带外唤醒源（`None` = 无 run 上下文，如单元测试 / 直接调用）。
+    ///
+    /// 为什么放进 ToolContext：工具一旦进入 `.await`（`wait_teammate` 最长 30 分钟、
+    /// `background_wait` 最长 24 小时），主循环没有机会回到轮边界去读 `inbox`；用户此刻
+    /// 插入的新消息只能等工具自然返回才被消费。这个通道让等待中的工具能在 `select!` 里
+    /// 感知「用户插话了」并提前返回（交回轮边界去消费）。与 `cancel` 同属 run 的带外状态，
+    /// 同样不进 args、不给外部 MCP / 插件工具。
+    pub insert: Option<crate::engine::runs::InsertWatch>,
     /// 交互式工具（`ask_user_question`）的投递通道：**只有存在交互界面的执行环境**才有。
     ///
     /// 语义上这是「本工具调用可以被人在界面上作答」这一能力，而不是「有哪些工具可用」：
@@ -111,6 +119,7 @@ impl ToolContext {
             cwd: cwd.into(),
             vision,
             cancel: None,
+            insert: None,
             ask: None,
             ask_timeout_secs: crate::engine::ask::ANSWER_TIMEOUT_SECS,
             session_id: None,
@@ -132,6 +141,12 @@ impl ToolContext {
     /// 附加取消信号（链式，构造处一行接入，避免每个调用点都写全结构体字面量）。
     pub fn with_cancel(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// 附加「运行中插入」唤醒源（链式，唯一构造点 `agent::execute_tool_round` 每工具轮接一次）。
+    pub fn with_insert(mut self, w: crate::engine::runs::InsertWatch) -> Self {
+        self.insert = Some(w);
         self
     }
 
@@ -171,6 +186,21 @@ impl ToolContext {
             return;
         }
         let _ = rx.changed().await;
+    }
+
+    /// 队列里此刻是否有一条尚未被轮边界消费的用户插入（无 run 上下文时为 false）。
+    pub fn has_pending_insert(&self) -> bool {
+        self.insert.as_ref().is_some_and(|w| w.pending())
+    }
+
+    /// 等待一条用户插入到达；无 run 上下文（`insert == None`）时**永不**返回，
+    /// 从而在 `select!` 中退化为「只有另一个分支有效」（与 [`Self::cancelled`] 同一口径）。
+    pub async fn insert_arrived(&self) {
+        let Some(w) = self.insert.clone() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        w.wait_pending().await
     }
 
     /// 工作目录的 `&Path` 视图（多数工具函数签名用 `&Path`）。
@@ -680,6 +710,7 @@ fn shell_defs(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
              要等更久可显式传 timeout_secs（最大 86400）。\n\
              回执的「增长 N 字节」与「没有增长」是判断在干活还是挂死的唯一依据：在涨=在干活，长时间没增长才考虑 background_kill。\n\
              等到了不再另通知：终态由本次调用返回，任务已完成别再重发 background_wait。\n\
+             用户运行中插入新消息会立即结束等待、返回「被打断（不是失败）」回执，后台任务继续运行、可稍后再等。\n\
              任务只存在进程内存里：重启后旧 task_id 报「任务不存在」（报错列出活着的任务）；都不合适重新 background_run。",
             serde_json::json!({
                 "type": "object",

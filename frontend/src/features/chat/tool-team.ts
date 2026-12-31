@@ -219,7 +219,10 @@ export function teamPlan(input: ToolResultInput, env: ToolEnvelope): TeamView {
       pushField('状态', statuses)
       pushField('任务', argTask)
       pushField('任务 id', first?.runId ?? '')
-      if (inserted) notes.push('插话：并进它正在跑的那一轮，下一个轮次边界生效（不打断当前模型调用）')
+      if (inserted)
+        notes.push(
+          '插话：并进它正在跑的那一轮，下一个轮次边界生效（不打断正在生成的模型输出；队友若正阻塞在 background_wait / wait_teammate 的等待里，会立即结束那次等待）',
+        )
       else if (wantInsert && r.inserted === false) notes.push('插话未生效：后端没有把这段话写进队友当前轮（原因见下方错误）')
       else if (pendingInsert) notes.push('插话：等待后端结果…')
       if (r.busy === true) notes.push('队友正在跑（busy）：先 wait_teammate 收结论，或等这一轮结束后再派')
@@ -234,12 +237,17 @@ export function teamPlan(input: ToolResultInput, env: ToolEnvelope): TeamView {
       const limit = numStr(a.timeout_secs)
       pushField('等待上限', limit ? `${limit} 秒` : '')
       if (typeof r.has_result === 'boolean') pushField('有结论', r.has_result ? '有' : '无')
-      if (r.running === true) notes.push('等待超时不是失败：它还在跑，可以先做别的，稍后再等或等它自动回注')
+      const interrupted = r.interrupted === true
+      if (interrupted)
+        notes.push(
+          '等待被打断（不是失败）：用户运行中插入的消息结束了这次等待，队友还在跑——先处理插入的消息，之后可再等或等它自动回注',
+        )
+      else if (r.running === true) notes.push('等待超时不是失败：它还在跑，可以先做别的，稍后再等或等它自动回注')
       if (r.already_delivered === true) notes.push('这份结论此前已交付过一次（默认只回一行摘要；full=true 可重读全文，不计新交付）')
       else if (r.delivered === true) notes.push('本次交付（exactly-once）')
       headline = joined([
         waitWildcard ? names || '任意队友' : '',
-        r.running === true ? '仍在跑' : statuses,
+        interrupted ? '被打断 · 仍在跑' : r.running === true ? '仍在跑' : statuses,
         typeof r.has_result === 'boolean' ? (r.has_result ? '有结论' : '无结论') : '',
       ])
       break

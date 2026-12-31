@@ -749,3 +749,21 @@ fn 工具描述里的数字与常量一致() {
         )
     );
 }
+
+/// `ToolContext` 的「运行中插入」带外通道：无 run 上下文（`insert == None`）时
+/// `has_pending_insert()` 必须为 false、`insert_arrived()` **永不**返回——
+/// 与 `cancelled()` 同一口径：`select!` 里退化为「只有另一个分支有效」，不会伪造一次插入。
+#[tokio::test]
+async fn tool_context_无插入通道时insert_arrived永不返回() {
+    let ctx = ToolContext::new(std::env::temp_dir(), false);
+    assert!(ctx.insert.is_none(), "初始无插入通道");
+    assert!(!ctx.has_pending_insert(), "无插入源时应为 false");
+
+    let waited =
+        tokio::time::timeout(std::time::Duration::from_millis(150), ctx.insert_arrived()).await;
+    assert!(
+        waited.is_err(),
+        "insert == None 时 insert_arrived() 必须永久挂起（否则会把无 run 上下文误判成有插入）"
+    );
+    assert!(!ctx.has_pending_insert());
+}

@@ -1199,7 +1199,7 @@ Toast 静默消失（`Show()` 仍返回成功）、壳的默认安装路径要�
 
 | 动作 | 键 | 语义 | 注入时机 |
 | --- | --- | --- | --- |
-| **插入** | `Ctrl+Enter`（按钮「插入」） | 加入**本次任务**（纠偏 / 补充信息） | 当前一轮 LLM 请求完成后的**轮边界** |
+| **插入** | `Ctrl+Enter`（按钮「插入」） | 加入**本次任务**（纠偏 / 补充信息） | 当前一轮 LLM 请求完成后的**轮边界**；模型正阻塞在等待类工具（`background_wait` / `wait_teammate`）时**立即打断该等待**，随即在轮边界注入 |
 | **排队** | `Enter`（按钮「排队」） | 当作**另一条任务**，当前任务完成后自动开始 | 当前任务终态后 |
 
 空闲时 `Enter` = 发送（忙碌时才变成排队）。
@@ -1213,9 +1213,22 @@ Toast 静默消失（`Show()` 仍返回成功）、壳的默认安装路径要�
 - 真的已并入上下文（后端已发 `input_inserted` 事件）并落库后，该行以 `kind='input'` 出现在消息里，
   当前 `Message.tsx` 渲染为带「运行中插入」角标的气泡（旧树 `↩ 任务执行中插入` 虚线强调样式不再区分）。
 
-**注入等待一整轮是**设计**，不是延迟缺陷**：注入点固定在「上一轮 assistant 完成、工具结果
+**注入只在轮边界是设计，不是延迟缺陷**：注入点固定在「上一轮 assistant 完成、工具结果
 全部入库之后」。插进工具轮中间会落到 assistant(tool_calls) 与其结果之间，上游以 400
-「tool calls and tool results do not match」拒收。
+「tool calls and tool results do not match」拒收。但**等待类工具可被插入提前结束**：
+
+- 模型正阻塞在 `background_wait`（等后台任务）或 `wait_teammate`（等队友，含省略 `teammate`
+  的「等任意一个」）里时，插入**立即打断这次等待**：等待工具提前返回一条「被打断（不是失败）」
+  回执（`wait_teammate` 回执带 `interrupted: true`、`ok: true`）；主循环随即回到轮边界
+  （`inject_pending_inputs`）把插入的消息注入上下文，模型马上处理。三个入口都算：`Ctrl+Enter` /
+  「插入」按钮 / 队列条「立刻插入」（父代理的 `assign_task(insert=true)` 插话同理）。
+- 后台任务 / 队友**继续运行**（未终止）：打断的只是这次等待，不是任务本身。若恰在打断瞬间完成，
+  结果不丢——`background_wait` 照常走 settle 交终态；队友结论仍按库内认领 exactly-once 交付。
+- **后台任务结束 / 队友结论的自动回注（`kind=background_task` / `subagent_result`）不打断等待**：
+  只有 kind 为 None 的待消费插入（`request_input`）才发信号（`RunManager`/`RunSink` 的
+  `InsertWatch`，经 `ToolContext` 的 `has_pending_insert` / `insert_arrived` 带外下发给工具）。
+- 不在范围：`run_command`（打断 = 杀子进程）、`ask_user_question`、MCP / 插件调用**不打断**；
+  「排队」语义不变；注入点仍只在轮边界，绝不插进 assistant(tool_calls) 与 tool 结果之间。
 
 **收尾边界也算轮边界**：模型在某一轮声明结束（`finish_task`）时，只要还有未生效
 的插入，宿主就**先注入再继续**，不会直接结束任务——否则那批输入会落在「模型从未看到、也不再有

@@ -121,6 +121,19 @@ fn cancelled_notice(task: &Task) -> String {
     text
 }
 
+/// 等待被「运行中插入」打断的提示：明确告知「不是失败、后台任务仍在运行、可稍后再等」。
+/// 文案必须能自证语义——模型据此先去处理用户插入的新消息，而不是误以为后台任务失败；
+/// 且必须给出确定的后续动作（再 background_wait 或 background_output），否则模型会丢掉结果。
+fn interrupted_notice(task: &Task) -> String {
+    let mut text = fmt_task(task, 20);
+    text.push_str(&format!(
+        "\n\n等待被插入的新消息打断（不是失败）：用户在你的等待期间插入了一条新消息，先处理它。\
+         后台任务本身仍在运行（未被终止）；如仍需结果，稍后可再 background_wait(task_id=\"{}\")（长任务传 timeout_secs=0 等终态）或用 background_output 查看进度。",
+        task.id
+    ));
+    text
+}
+
 ///
 /// 取消感知是必须的（而不是可选优化）：本函数的等待上限是 `ASYNC_HARD_LIMIT`（24 小时），
 /// 而 agent 循环只在**每条工具调用之前**检查取消信号。若这里不感知取消，用户点「停止」后
@@ -186,6 +199,15 @@ pub async fn background_wait(
         // 而随后本函数返回又不再交付终态。
         drop(waiter.take());
         return settle(&task, || cancelled_notice(&task));
+    }
+    // 进入等待前队列里已有一条待消费的用户插入（上一轮工具之后、本轮进入之前到达）：
+    // 不能让它被挡在工具 `.await` 后面（最长 24 小时）——立刻返回「被打断」回执，
+    // 把控制权交回轮边界去消费它。位置在取消检查之后：取消优先（用户点停止 = 整个 run 不该继续）。
+    // 同样是 settle 出口（先注销 waiter 再 settle，理由与取消分支相同：否则 finish 在锁内
+    // 看到 waiters=1 会跳过注入，而这里返回的又不是终态 → 丢结果）。
+    if ctx.has_pending_insert() {
+        drop(waiter.take());
+        return settle(&task, || interrupted_notice(&task));
     }
 
     // 本轮剩余可等待量：以**进程实际启动时刻**（`started_at`）为基准，与看门狗同一时钟。
@@ -292,6 +314,16 @@ pub async fn background_wait(
             _ = ctx.cancelled() => {
                 drop(waiter.take());
                 return settle(&task, || cancelled_notice(&task));
+            }
+            // 运行中插入：用户在你的等待期间插了一条新消息 → 立即结束本次等待，
+            // 把控制权交还 agent 循环去轮边界消费它（工具 `.await` 期间主循环没有机会读 inbox）。
+            // 后台任务本身**不**被杀：打断的是「本次等待」，不是用户的后台任务。
+            // 同样走 `settle`：从感知插入到真的离开这段代码之间，任务可能刚好结束——
+            // 裸返回打断文案会让 finish 跳过注入，那份终态两边都没交付。
+            // 结构护栏：`插入打断分支也必须经settle而不是裸返回打断提示`。
+            _ = ctx.insert_arrived() => {
+                drop(waiter.take());
+                return settle(&task, || interrupted_notice(&task));
             }
             // 任务结束：立即醒，不必空睡满当前退避档（见 `done_rx` 上方实测读数）。
             // `changed()` 在发送端已置位且本接收端未读过时会立即返回；

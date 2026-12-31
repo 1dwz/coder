@@ -98,6 +98,12 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
   补入的输入（绝不插进工具轮中间，那会插进 assistant(tool_calls) 与 tool 结果之间、破坏
   配对）→ 用 `CapabilitySnapshot` 重确认能力边界（工作区变了就重建下发集合，
   见 §3.1）→ 调 LLM 流式 → 有工具调用则 `execute_tool_round`，否则走「空轮/正文收尾」判定。
+  **阻塞在可打断等待（`background_wait` / `wait_teammate`）时，插入会提前结束该等待并回到轮边界注入**：
+  等待工具提前返回「被打断（不是失败）」回执（`wait_teammate` 带 `interrupted: true`、`ok: true`），
+  后台任务与队友继续运行、完成结果仍按 settle / 库内认领 exactly-once 交付。信号来自
+  `RunManager`/`RunSink` 的 `InsertWatch`（inbox 里存在 kind=None 的待消费插入 + watch 计数），
+  经 `ToolContext` 的 `has_pending_insert` / `insert_arrived` 带外下发给工具；`request_input` 仅当
+  kind 为 None 时 bump（后台任务结束 / 队友结论的自动回注不打断等待）。
   **循环本身数轮次，但不按轮次掐断**：2026-11-26 删除了 `MAX_ROUNDS`（当时 120），
   因为它把一次正常的多文件文档精简截断在第 121 轮、`error` 终态随即把 active Goal 暂停（用户看到目标莫名停下）。
   成环由空轮追问 / `reasoning_only` 追问 / 断流续写各自有界，停下靠取消、`finish_task`

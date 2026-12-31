@@ -255,7 +255,7 @@ export function Composer({
       if (mode === 'insert') {
         if (!activeRunId) throw new Error('当前没有运行中的任务')
         await api.inputToRun(activeRunId, text, parts)
-        setNotice('已插入：模型走到下一轮边界时并入，不会丢')
+        setNotice('已插入——模型正在等待（后台任务/队友）时立即打断处理，否则下一轮边界并入')
       } else if (mode === 'queue' || running) {
         await api.enqueue(session.id, text, parts)
         setNotice('已排队：当前任务结束后自动开始')

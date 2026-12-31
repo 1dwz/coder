@@ -107,9 +107,10 @@ pub(super) fn insert_to_running(
                 "inserted": true,
                 "run_id": run_id,
                 "output": format!(
-                    "已插入队友「{}」正在跑的任务（run {run_id}）：它会在下一个轮次边界读到这段话，\
-                     当前这次模型调用不被打断。这是补充信息/纠偏，不是新任务——要给它新活，\
-                     等这一轮结束后再加 assign_task。",
+                    "已插入队友「{}」正在跑的任务（run {run_id}）：它会在下一个轮次边界读到这段话\
+                     （不会打断正在生成的模型输出；但队友若正阻塞在 background_wait / wait_teammate 的\
+                     等待里，会立即结束那次等待、马上处理这段话）。这是补充信息/纠偏，不是新任务——\
+                     要给它新活，等这一轮结束后再加 assign_task。",
                     child.title
                 ),
                 "teammate": teammate_json(child, role, db_status.as_deref(), Some(&run_id)),

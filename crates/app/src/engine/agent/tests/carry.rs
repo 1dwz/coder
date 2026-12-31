@@ -987,6 +987,7 @@ async fn 续接队友的第二轮请求承接第一轮上下文() {
         &state,
         &parent,
         &json!({"teammate": name, "timeout_secs": 5}),
+        &crate::tools::ToolContext::default(),
     )
     .await;
     assert_eq!(first["ok"], true, "第一轮应完成: {first}");
@@ -1002,6 +1003,7 @@ async fn 续接队友的第二轮请求承接第一轮上下文() {
         &state,
         &parent,
         &json!({"teammate": name, "timeout_secs": 5}),
+        &crate::tools::ToolContext::default(),
     )
     .await;
     assert_eq!(second["ok"], true, "第二轮应完成: {second}");

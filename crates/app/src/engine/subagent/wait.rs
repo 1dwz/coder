@@ -15,13 +15,23 @@
 //! 这一档默认只回一行摘要 + 总字数 + 取全文的调用形状；`full=true` 是显式重读，照给全文。
 
 use super::*;
+use crate::tools::ToolContext;
 
 /// 有界等待一个队友最新一轮的结论（`teammate` 省略 / `any` / `*` 时等**任意一个**，见 [`wait_any`]）。
 ///
 /// **超时不是失败**：它返回 `running: true` 与进展读数，控制权交回模型（见
 /// `.coder/memory/子代理分发.md`）。把它写成 `ok:false` 会诱导模型
 /// 反复重试同一个等待，而真实的处置是「先做别的」。
-pub async fn wait(state: &SharedState, parent_session: &str, args: &Value) -> Value {
+///
+/// **运行中插入会立即打断等待**（7x24：等待须可打断）：`ctx.has_pending_insert()` 命中或
+/// `ctx.insert_arrived()` 先于轮询醒来 → 返回 `ok:true, interrupted:true` 的进展读数
+/// （不是失败，也不认领交付），把控制权交回轮边界去处理那条消息；队友自己继续跑。
+pub async fn wait(
+    state: &SharedState,
+    parent_session: &str,
+    args: &Value,
+    ctx: &ToolContext,
+) -> Value {
     let target = match args.get("teammate") {
         None => "",
         Some(Value::String(s)) => s.trim(),
@@ -39,12 +49,14 @@ pub async fn wait(state: &SharedState, parent_session: &str, args: &Value) -> Va
         }
     };
     if target.is_empty() {
-        return wait_any(state, parent_session, args).await;
+        return wait_any(state, parent_session, args, ctx).await;
     }
     // 非空先按**真名**解析：别名可以是 `any`（`[a-z0-9_-]` 里合法；`*` 不在允许字符集里，
     // 不可能作为别名），真有队友叫这名时按点名等它，不能被通配符抢走（否则等的是别人）。
     match resolve_target(state, parent_session, target) {
-        Ok(Some((child, run_id))) => wait_one(state, parent_session, child, run_id, args).await,
+        Ok(Some((child, run_id))) => {
+            wait_one(state, parent_session, child, run_id, args, ctx).await
+        }
         Ok(None) => {
             // 目标存在但还没有任何 run：这是「空闲队友」，不是「找不到」。
             // **必须先于通配符分支**：一个空闲且叫 `any` 的队友也要按点名处理，
@@ -61,7 +73,7 @@ pub async fn wait(state: &SharedState, parent_session: &str, args: &Value) -> Va
                 });
             }
             if matches!(target, "any" | "*") {
-                return wait_any(state, parent_session, args).await;
+                return wait_any(state, parent_session, args, ctx).await;
             }
             json!({
                 "ok": false,
@@ -89,9 +101,11 @@ async fn wait_one(
     child: Session,
     run_id: String,
     args: &Value,
+    ctx: &ToolContext,
 ) -> Value {
     let timeout = requested_timeout(args);
-    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout);
     let mut interval = POLL_START_MS;
     loop {
         let run = match state.db.get_run(&run_id) {
@@ -115,6 +129,25 @@ async fn wait_one(
         if is_terminal(&run.status) {
             return deliver(state, parent_session, &child, &run, bool_arg(args, "full"));
         }
+        // 用户在本轮运行中插入了一条消息：等待立即结束（不是失败，也不认领交付），
+        // 把控制权交回轮边界去处理那条消息；队友自己继续跑。
+        // **必须在终态判据之后**：恰在打断瞬间完成的结论优先交付，不能被插入吞掉。
+        if ctx.has_pending_insert() {
+            return json!({
+                "ok": true,
+                "has_result": false,
+                "running": true,
+                "interrupted": true,
+                "waited_secs": started.elapsed().as_secs(),
+                "output": format!(
+                    "等待被插入的新消息打断（不是失败）：用户在你的等待期间插入了一条新消息，先处理它。\
+                     队友「{}」还在跑（当前状态 {}）。稍后可再 wait_teammate(teammate=\"{}\") 收结论；\
+                     或者先把本轮做完——它跑完会回注一条「队友交付」消息。",
+                    child.title, run.status, run_id
+                ),
+                "teammate": wait_teammate_json(&child, Some(&run.status), Some(&run_id)),
+            });
+        }
         if Instant::now() >= deadline {
             return json!({
                 "ok": true,
@@ -130,7 +163,11 @@ async fn wait_one(
                 "teammate": wait_teammate_json(&child, Some(&run.status), Some(&run_id)),
             });
         }
-        tokio::time::sleep(Duration::from_millis(interval)).await;
+        // 睡到下一轮轮询或插入到达：先到的那个把控制权交回循环顶（重新读库、先判终态）。
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(interval)) => {}
+            _ = ctx.insert_arrived() => {}
+        }
         interval = (interval * 2).min(POLL_MAX_MS);
     }
 }
@@ -152,11 +189,17 @@ async fn wait_one(
 ///   先完成的那一个不会因为「它先被回注了」而被跳过。
 ///
 /// 没有新终态、也没有活跃队友时快速返回 `ok:false` 并指路；有活跃就等到 deadline。
-async fn wait_any(state: &SharedState, parent_session: &str, args: &Value) -> Value {
+async fn wait_any(
+    state: &SharedState,
+    parent_session: &str,
+    args: &Value,
+    ctx: &ToolContext,
+) -> Value {
     let timeout = requested_timeout(args);
     // 起点取在进入本函数时（= 本次等待开始）：只有这之后完成的终态才当新进展。
     let started_at = crate::platform::clock::now_rfc3339();
-    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout);
     let mut interval = POLL_START_MS;
     loop {
         let children = match state.db.subagent_children(parent_session) {
@@ -214,6 +257,36 @@ async fn wait_any(state: &SharedState, parent_session: &str, args: &Value) -> Va
                            已结束的可以按名字 wait_teammate(teammate=\"名字\") 重读结论。",
             });
         }
+        // 同 `wait_one`：运行中插入立即结束等待（不认领交付，队友继续跑）；
+        // 排在终态扫描与「没有活跃队友」快速返回之后（前者优先交付、后者没有可等的东西）。
+        if ctx.has_pending_insert() {
+            let names = active
+                .iter()
+                .map(|(c, _, st)| format!("「{}」（{st}）", c.title))
+                .collect::<Vec<_>>()
+                .join("、");
+            return json!({
+                "ok": true,
+                "has_result": false,
+                "running": true,
+                "interrupted": true,
+                "waited_secs": started.elapsed().as_secs(),
+                "output": format!(
+                    "等待被插入的新消息打断（不是失败）：用户在你的等待期间插入了一条新消息，先处理它。\
+                     {names} 还在跑。稍后可再 wait_teammate 收结论；\
+                     或者先把本轮做完——它们跑完会回注一条「队友交付」消息。"
+                ),
+                "teammates": active
+                    .iter()
+                    .map(|(c, run_id, status)| json!({
+                        "name": c.title,
+                        "session_id": c.id,
+                        "run_id": run_id,
+                        "status": status,
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+        }
         if Instant::now() >= deadline {
             let names = active
                 .iter()
@@ -241,7 +314,10 @@ async fn wait_any(state: &SharedState, parent_session: &str, args: &Value) -> Va
                     .collect::<Vec<_>>(),
             });
         }
-        tokio::time::sleep(Duration::from_millis(interval)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(interval)) => {}
+            _ = ctx.insert_arrived() => {}
+        }
         interval = (interval * 2).min(POLL_MAX_MS);
     }
 }

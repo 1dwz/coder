@@ -107,6 +107,8 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                  默认只等 {WAIT_DEFAULT_SECS} 秒（最多 {WAIT_MAX_SECS}）：超时不是失败，\
                  返回进展（`running:true`）并交回控制权——空等一次就等够，别用默认值反复轮询；\
                  超时后可先做别的或结束本轮。\
+                 用户运行中插入的新消息会立即结束这次等待（返回 interrupted:true 的进展读数，不是失败）：\
+                 先处理那条消息，需要时再 wait。\
                  同一份结论只交付一次；再等（`already_delivered:true`，不占次数）默认只回一行\
                  摘要与取全文方式（正文已在回注消息 / 更早一次 wait 的结果里，不再重复）。\
                  结论过长只给前 {SUMMARY_MAX_CHARS} 字（截断处写清总字数）；\

@@ -2,6 +2,8 @@
 
 use super::*;
 // 工具入口切到 `tasks::tools` 后，`super::*` 不再带出这三项（它们随入口一起搬走了）。
+use crate::engine::runs::{RunManager, RunSink};
+use crate::platform::db::Db;
 use crate::tools::exec::ASYNC_DEFAULT_TIMEOUT;
 use crate::tools::ToolContext;
 
@@ -1871,5 +1873,214 @@ fn 正常结束也要清一次进程组() {
         finish < kill,
         "顺序必须是先 finish 再杀（先杀后 finish 会让「任务刚好已结束」的窗口里\n\
          杀掉一个已被回收的 PID——它可能已被系统分配给别的进程）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 「运行中插入」立即打断 `background_wait`（任务继续运行、不丢终态）
+// ---------------------------------------------------------------------------
+
+/// 造一个带「运行中插入」通道的场景：返回 `(RunManager, RunSink, Db, run_id, session_id, 临时目录)`。
+/// 与 `engine/runs/tests.rs` 的 `active_run` 同一套装配：建库 → 建会话 → 建 run → `ensure_active`。
+fn insert_run(tag: &str) -> (RunManager, RunSink, Db, String, String, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("coder-tasks-insert-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\demo").unwrap();
+    let run = db.create_run(&s.id, "hi", None).unwrap();
+    let rm = RunManager::new(db.clone());
+    let sink = rm
+        .ensure_active(&run.id, &s.id)
+        .expect("应能注册活跃 entry");
+    (rm, sink, db, run.id, s.id, dir)
+}
+
+/// 从 `background_run` 的返回文本里提取任务 ID（格式「任务 ID: t<毫秒>-<序号>」）。
+fn task_id_of(out: &str) -> String {
+    out.lines()
+        .find(|l| l.trim_start().starts_with("任务 ID:"))
+        .and_then(|l| {
+            l.trim_start()
+                .trim_start_matches("任务 ID:")
+                .split_whitespace()
+                .next()
+        })
+        .expect("返回应含任务 ID")
+        .to_string()
+}
+
+/// 回归护栏：「运行中插入」必须**立即**结束 `background_wait` 的等待，返回「被打断（不是失败）」回执，
+/// 后台任务继续运行（不杀、终态照常交付）。
+///
+/// 守的失败模式：等待中的工具卡在 `.await` 上时主循环没有机会回到轮边界读 inbox，
+/// 用户插入的新消息要等到任务结束（最长 24 小时）才被消费——插入功能在等待期间形同虚设。
+///
+/// 反向对照：删掉 `select!` 的 `ctx.insert_arrived()` 分支 → 本用例在
+/// `timeout(10s, waiter).await.expect("插入后 background_wait 必须及时返回…")` 处红
+/// （会一直等到任务结束或 30s 超时）。
+#[tokio::test]
+async fn background_wait_被运行中插入立即打断且任务仍在运行() {
+    let (rm, sink, _db, run_id, _sid, dir) = insert_run("wait-insert");
+    let ctx = ToolContext::default().with_insert(sink.insert_watch());
+
+    // 真实后台进程睡 60s：远长于本测试允许的插入响应时间
+    let tm = TaskManager::new();
+    let sh = crate::tools::shell::detect();
+    let r = background_run(
+        &tm,
+        &sh,
+        std::env::temp_dir(),
+        &serde_json::json!({
+            "command": "Start-Sleep -Seconds 60; Write-Output 'never'",
+            "timeout_secs": 120
+        }),
+        &ctx,
+    )
+    .await;
+    let out = r.output.clone().unwrap_or_default();
+    let id = task_id_of(&out);
+
+    // 100ms 后发出「运行中插入」，然后等 background_wait（上限 30s，若不被插入打断会一直等下去）
+    let tm2 = tm.clone();
+    let id2 = id.clone();
+    let ctx2 = ctx.clone();
+    let waiter = tokio::spawn(async move {
+        background_wait(
+            &tm2,
+            &serde_json::json!({ "task_id": id2, "timeout_secs": 30 }),
+            &ctx2,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    rm.request_input(&run_id, "插入", None, None)
+        .unwrap()
+        .expect("活跃 entry 应受理");
+
+    let res = tokio::time::timeout(Duration::from_secs(10), waiter)
+        .await
+        .expect("插入后 background_wait 必须及时返回（不得继续等到任务结束或等待超时）")
+        .expect("等待任务不应 panic");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "插入后应在数秒内返回，实际 {elapsed:?}"
+    );
+    let text = res.output.unwrap_or_default();
+    assert!(
+        text.contains("等待被插入的新消息打断"),
+        "必须明确说明等待被新消息打断: {text}"
+    );
+    assert!(
+        text.contains("不是失败"),
+        "必须说明这不是失败（后台任务未被终止）: {text}"
+    );
+    assert!(
+        !text.contains("等待超时"),
+        "插入打断不得伪装成等待超时: {text}"
+    );
+
+    let t = tm.get(&id).expect("任务应仍在注册表");
+    let (active, waiters, status) = {
+        let inner = lock_ok(&t.inner);
+        (inner.is_active(), inner.waiters, inner.status.clone())
+    };
+    assert!(
+        active,
+        "打断的是等待而非任务——后台任务必须仍在 running，实际 {status}"
+    );
+    assert_eq!(
+        waiters, 0,
+        "离开等待后 waiter 计数必须归零（否则该任务终态永远不再注入）"
+    );
+
+    // 清理：杀进程树，避免测试留下一个睡 60s 的进程
+    let _ = background_kill(&tm, &serde_json::json!({ "task_id": id })).await;
+    rm.finish(&run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 进入等待前队列里已有待消费的用户插入：`background_wait` 不得进入等待，必须立即返回打断回执。
+///
+/// 反向对照：删掉入口的 `if ctx.has_pending_insert()` 检查后，`select!` 的 insert 分支仍会
+/// 立即命中（`wait_pending()` 先查 `pending()`）——两条出口同语义，行为断言保持绿；
+/// 这条用例守的是「不等满 timeout_secs=30 才返回」。
+#[tokio::test]
+async fn background_wait_进入前已有待生效插入立即返回打断回执() {
+    let (rm, sink, _db, run_id, _sid, dir) = insert_run("pre-insert");
+    let ctx = ToolContext::default().with_insert(sink.insert_watch());
+    // 先插入：调用进入时队列里已有一条待消费的用户插入
+    rm.request_input(&run_id, "先插入的消息", None, None)
+        .unwrap()
+        .expect("活跃 entry 应受理");
+
+    let tm = TaskManager::new();
+    let t = seeded_running_task(&tm, "long-job", 3600, 0);
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        background_wait(
+            &tm,
+            &serde_json::json!({ "task_id": t.id, "timeout_secs": 30 }),
+            &ctx,
+        ),
+    )
+    .await
+    .expect("进入前已有待生效插入时不得进入等待（2s 内必须返回）");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "有插入时应立即返回，实际 {elapsed:?}"
+    );
+    let text = res.output.unwrap_or_default();
+    assert!(
+        text.contains("等待被插入的新消息打断"),
+        "必须明确说明等待被新消息打断: {text}"
+    );
+    assert!(
+        text.contains("不是失败"),
+        "必须说明这不是失败（后台任务未被终止）: {text}"
+    );
+    assert!(
+        !text.contains("等待超时"),
+        "插入打断不得伪装成等待超时: {text}"
+    );
+    let (active, waiters) = {
+        let inner = lock_ok(&t.inner);
+        (inner.is_active(), inner.waiters)
+    };
+    assert!(active, "后台任务应仍为 running");
+    assert_eq!(waiters, 0, "离开等待后 waiter 计数必须归零");
+
+    rm.finish(&run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `background_wait` 的插入打断出口必须经 [`super::settle`]，不得裸返回打断提示。
+///
+/// 为什么是静态判据：与 `取消分支也必须经settle而不是裸返回取消提示` 同一理由——
+/// 插入与任务终态可能在这段窗口里同时发生：裸返回会让 `finish()` 在锁内看到 `waiters=1`
+/// 跳过注入，而工具又没有交付那份终态（丢结果）。窗口只有几纳秒，单测无法确定性造出时序。
+///
+/// 反向对照：把任一条 `return settle(&task, || interrupted_notice(&task));` 改回
+/// `return ExecuteResponse::ok(interrupted_notice(&task));` → 本用例红（`bad` 非空）。
+#[test]
+fn 插入打断分支也必须经settle而不是裸返回打断提示() {
+    let src = include_str!("tools.rs");
+    let bad: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("ExecuteResponse::ok(interrupted_notice"))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "插入打断出口必须走 settle（先重查终态：谁最后离开谁负责交付）：{bad:?}"
+    );
+    // 自检：那条「经 settle 的插入打断出口」确实存在——否则上一条对着空气成立。
+    assert!(
+        src.lines()
+            .any(|l| l.contains("settle(") && l.contains("interrupted_notice")),
+        "没找到经 settle 的插入打断出口（判据已失联）"
     );
 }

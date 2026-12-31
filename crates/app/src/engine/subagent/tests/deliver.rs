@@ -180,7 +180,13 @@ async fn 交付的正文一定在工具结果里且已交付默认不重复正�
         .expect("写结论失败");
     state.db.finish_run_or_log(&run_id, "done", None);
 
-    let first = super::wait(&state, &parent, &json!({ "teammate": child })).await;
+    let first = super::wait(
+        &state,
+        &parent,
+        &json!({ "teammate": child }),
+        &crate::tools::ToolContext::default(),
+    )
+    .await;
     assert_eq!(first["ok"], true, "跑完应交付: {first}");
     assert_eq!(first["delivered"], true, "第一次必须是真的交付: {first}");
     assert_eq!(
@@ -193,7 +199,13 @@ async fn 交付的正文一定在工具结果里且已交付默认不重复正�
         "结论正文必须在 output 里（否则模型还得再猜一次）: {text}"
     );
 
-    let again = super::wait(&state, &parent, &json!({ "teammate": child })).await;
+    let again = super::wait(
+        &state,
+        &parent,
+        &json!({ "teammate": child }),
+        &crate::tools::ToolContext::default(),
+    )
+    .await;
     assert_eq!(
         again["already_delivered"], true,
         "二次等待应报已交付: {again}"
@@ -223,7 +235,13 @@ async fn 交付的正文一定在工具结果里且已交付默认不重复正�
     );
 
     // `full=true` 是显式的「再读一遍」：照给全文，但不改交付记账。
-    let full = super::wait(&state, &parent, &json!({ "teammate": child, "full": true })).await;
+    let full = super::wait(
+        &state,
+        &parent,
+        &json!({ "teammate": child, "full": true }),
+        &crate::tools::ToolContext::default(),
+    )
+    .await;
     assert_eq!(full["already_delivered"], true, "仍是已交付: {full}");
     assert_eq!(full["delivered"], false, "重读不得再记一次交付: {full}");
     let fout = full["output"].as_str().unwrap_or_default();
@@ -252,7 +270,13 @@ async fn 已交付但没正文时预览如实说没内容() {
         "夹具：模拟回注已认领"
     );
 
-    let out = super::wait(&state, &parent, &json!({ "teammate": child })).await;
+    let out = super::wait(
+        &state,
+        &parent,
+        &json!({ "teammate": child }),
+        &crate::tools::ToolContext::default(),
+    )
+    .await;
     assert_eq!(out["already_delivered"], true, "应报已交付: {out}");
     assert_eq!(out["delivered"], false, "不得再记一次交付: {out}");
     assert_eq!(out["has_result"], false, "既没正文也没结论卡: {out}");
@@ -294,7 +318,13 @@ async fn 长结论默认截断并写明取全文_full_给全文() {
         .expect("写结论失败");
     state.db.finish_run_or_log(&run_id, "done", None);
 
-    let first = super::wait(&state, &parent, &json!({ "teammate": child })).await;
+    let first = super::wait(
+        &state,
+        &parent,
+        &json!({ "teammate": child }),
+        &crate::tools::ToolContext::default(),
+    )
+    .await;
     let out = first["output"].as_str().unwrap_or_default();
     assert!(out.contains("已截断"), "截断必须留痕: {out}");
     assert!(
@@ -308,7 +338,13 @@ async fn 长结论默认截断并写明取全文_full_给全文() {
         long.chars().count()
     );
 
-    let full = super::wait(&state, &parent, &json!({ "teammate": child, "full": true })).await;
+    let full = super::wait(
+        &state,
+        &parent,
+        &json!({ "teammate": child, "full": true }),
+        &crate::tools::ToolContext::default(),
+    )
+    .await;
     let fout = full["output"].as_str().unwrap_or_default();
     assert!(
         fout.contains("开头哨兵"),

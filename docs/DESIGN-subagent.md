@@ -40,13 +40,22 @@
 |---|---|---|
 | `request_teammate(role?, task?, name?)` | 申请队友（省略 `role` 缺省 `general-purpose`）；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id, can_spawn}` |
 | `assign_task(teammate, task, insert?)` | 给已有队友派同一件事的续接 / 补充；**新任务无关时改用 `request_teammate` 新建队友**；`insert=true` 改成**插话**（见 §2.1） | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
-| `wait_teammate(teammate?, timeout_secs?, full?)` | 有界等待（默认 600 秒，上限 1800 秒）；省略 `teammate`（或 `any` / `*`，且没有同名队友）= 等**任意一个**队友：谁先到终态就立即返回谁，不等全部完成。只认**本次等待开始之后完成**的终态（等待期间完成、已被回注认领的也返回，`already_delivered:true` 重读）；调用前早已结束的不重复返回。结论正文超 4000 字时默认只给前 4000 字（截断处写明共多少字），`full=true` 不截断 | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`（任意队友模式另带 `teammates[]`）；此前已交付过则 `already_delivered:true, delivered:false`（`output` 默认只给一行摘要 + 总字数 + 取全文的调用形状，不再重复正文；`full=true` 显式重读给全文） |
+| `wait_teammate(teammate?, timeout_secs?, full?)` | 有界等待（默认 600 秒，上限 1800 秒）；省略 `teammate`（或 `any` / `*`，且没有同名队友）= 等**任意一个**队友：谁先到终态就立即返回谁，不等全部完成。只认**本次等待开始之后完成**的终态（等待期间完成、已被回注认领的也返回，`already_delivered:true` 重读）；调用前早已结束的不重复返回。结论正文超 4000 字时默认只给前 4000 字（截断处写明共多少字），`full=true` 不截断 | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`（任意队友模式另带 `teammates[]`）；此前已交付过则 `already_delivered:true, delivered:false`（`output` 默认只给一行摘要 + 总字数 + 取全文的调用形状，不再重复正文；`full=true` 显式重读给全文）；被运行中插入打断时提前返回 `ok:true, interrupted:true`（不是失败） |
 | `get_teammate_transcript(teammate, run_id?, max_lines?)` | 只读：看队友的**过程**（指令、每次工具调用与结果、正文），不改任何状态 | `{ok, has_result, output, teammate, lines, truncated}` |
 | `list_teammates(include_summary?)` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
 | `dismiss_teammate(teammate, force?)` | 删除队友与全部历史；运行中要 `force` | `{ok, deleted, has_result, output, last_result, teammate}` 或 `{busy:true, run_id}` |
 
 六个工具只在**主会话**且角色 `team_tools: true` 时下发（内置只有 `coder`；`engine::subagent::can_dispatch` + `tools::assembly::append_subagent_defs`）；
 队友会话拿不到它们，执行侧还有 `MAX_DEPTH` 深度闸门。
+
+**等待可被运行中插入立即打断**：模型正阻塞在 `wait_teammate`（含省略 `teammate` 的「等任意一个」）
+时，用户往本任务插入一条消息（`Ctrl+Enter` / 「插入」按钮 / 队列条「立刻插入」；父代理
+`assign_task(insert=true)` 插话同理）会立即打断这次等待——`wait_teammate` 提前返回
+`{ok: true, interrupted: true, …}`（**不是失败**），主循环回到轮边界把插入的消息注入上下文，
+模型马上处理。**队友继续跑**（被打断的只是等待，不是队友的 run），结论仍按库内认领
+exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`background_wait` 同样可被打断
+（后台任务继续运行）；后台任务结束 / 队友结论的自动回注（`kind=background_task` /
+`subagent_result`）**不**打断等待；`run_command`、`ask_user_question`、MCP / 插件调用不打断。
 
 五条容易误读的契约细节：
 
