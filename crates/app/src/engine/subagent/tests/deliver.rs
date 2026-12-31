@@ -235,6 +235,39 @@ async fn 交付的正文一定在工具结果里且已交付默认不重复正�
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `already_delivered` 且这一轮**没有正文 / 结论卡**时，默认预览要如实说没内容。
+///
+/// 守的失败模式：`already_delivered_preview` 的 `None` 分支（2026-12-31 新增）没有用例走到——
+/// 把那一支删掉 / 写成空串，其余用例仍全绿，模型会拿到一句没有信息量的回执。
+///
+/// 反向对照：把 `None => out.push_str("这一轮没有正文结论…")` 改成空串 → 本用例 `contains` 红。
+#[tokio::test]
+async fn 已交付但没正文时预览如实说没内容() {
+    let (state, parent, dir) = with_parent("sub-wait-empty-preview");
+    let (child, run_id) = seed_active_child(&state, &parent, "没正文的");
+    state.db.finish_run_or_log(&run_id, "done", None);
+    // 模拟回注已经把它交付过（claim 由 inject 赢）。
+    assert!(
+        state.db.claim_subagent_delivery(&run_id, "inject").unwrap(),
+        "夹具：模拟回注已认领"
+    );
+
+    let out = super::wait(&state, &parent, &json!({ "teammate": child })).await;
+    assert_eq!(out["already_delivered"], true, "应报已交付: {out}");
+    assert_eq!(out["delivered"], false, "不得再记一次交付: {out}");
+    assert_eq!(out["has_result"], false, "既没正文也没结论卡: {out}");
+    let text = out["output"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("没有正文结论"),
+        "空结论也要如实说清（不是给一句没有信息量的回执）: {text}"
+    );
+    assert!(
+        !text.contains("full=true"),
+        "没正文时不出现取全文形状（那会诱导模型去调一个拿不到东西的工具）: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **长结论默认截断，但会写明共多少字与全文怎么取；`full=true` 给全文**。
 ///
 /// 守的失败模式（2026-12 复盘 P0-2）：32,070 字的结论被静默砍到 4,000 字，模型无从

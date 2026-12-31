@@ -235,7 +235,7 @@ export function teamPlan(input: ToolResultInput, env: ToolEnvelope): TeamView {
       pushField('等待上限', limit ? `${limit} 秒` : '')
       if (typeof r.has_result === 'boolean') pushField('有结论', r.has_result ? '有' : '无')
       if (r.running === true) notes.push('等待超时不是失败：它还在跑，可以先做别的，稍后再等或等它自动回注')
-      if (r.already_delivered === true) notes.push('这份结论此前已交付过一次（本次是重读，不计新交付）')
+      if (r.already_delivered === true) notes.push('这份结论此前已交付过一次（默认只回一行摘要；full=true 可重读全文，不计新交付）')
       else if (r.delivered === true) notes.push('本次交付（exactly-once）')
       headline = joined([
         waitWildcard ? names || '任意队友' : '',
