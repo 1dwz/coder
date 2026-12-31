@@ -1,7 +1,7 @@
 ---
 name: AHK 静态诊断（内置 LSP）
 description: 改 / 排查「写完 .ahk 自动报诊断」「ahk_diagnostics 工具」、或诊断结果可疑（干净脚本报『变量从未被赋值』、诊断永远为空）时读
-summary: thqby 的 AHK2 语言服务随仓分发在 crates/app/resources/ahk-lsp；必须还原扩展目录布局（ahkProvider.ahk + syntaxes），否则静默误报；诊断只在条数变化时推送，documentSymbol 是同步点
+summary: thqby 的 AHK2 语言服务随仓分发在 crates/app/resources/ahk-lsp，但本机 fork（D:\MyFiles\workspace\js\vscode-autohotkey2-lsp，v3.1.3 修改版）目录齐全时优先；必须扩展目录布局（ahkProvider.ahk + syntaxes），否则静默误报；诊断只在条数变化时推送，documentSymbol 是同步点
 ---
 
 # 内置的 AHK v2 语言服务（`ahk_diagnostics`）
@@ -15,6 +15,7 @@ summary: thqby 的 AHK2 语言服务随仓分发在 crates/app/resources/ahk-lsp
 | --- | --- |
 | 随仓产物 | `crates/app/resources/ahk-lsp/`（`server/dist/server.js` + `ahkProvider.ahk` + `syntaxes/*`，共约 1.6 MB） |
 | 来源 | thqby/vscode-autohotkey2-lsp `v3.1.2`（提交 `67c53b2`），LGPL-3.0，**未修改** |
+| 本地 fork 覆盖（优先） | `assets::LOCAL_FORK_ROOT` = `D:\MyFiles\workspace\js\vscode-autohotkey2-lsp`（thqby v3.1.3 + inference / instance-member 修复）。`RUNTIME_FILES` 齐全时 `ensure_bundle` 直接返回它的 `server/dist/server.js`、**不解包**内嵌副本；缺文件 / 目录不在则回落。报告 banner 的版本跟着变（`LOCAL_FORK_VERSION` = 3.1.3） |
 | 解包目标 | `<数据目录>/ahk-lsp/3.1.2/…`（`assets::BUNDLE_VERSION` 即目录名） |
 | 运行 | `node <解包目录>/server/dist/server.js --stdio`，每文件一个进程 |
 | 本机已装扩展（对照用） | `%USERPROFILE%\.vscode\extensions\thqby.vscode-autohotkey2-lsp-3.1.2` |

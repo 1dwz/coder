@@ -23,6 +23,20 @@
 [`crates/app/resources/ahk-lsp/NOTICE.md`](../crates/app/resources/ahk-lsp/NOTICE.md)，
 不在本文重复。
 
+## 本机 fork 覆盖（`assets::LOCAL_FORK_ROOT`）
+
+`assets::ensure_bundle` 在解包内嵌副本**之前**先看一个本地目录：
+
+```text
+D:\MyFiles\workspace\js\vscode-autohotkey2-lsp    （目录布局 = 扩展根：server/dist/server.js + ahkProvider.ahk + syntaxes/）
+```
+
+该目录的 `RUNTIME_FILES` 齐全时直接用它当语言服务（不解包，报告 banner 显示 `LOCAL_FORK_VERSION`
+= 3.1.3），缺文件 / 目录不存在时回落内嵌 bundle。这份 fork 是 thqby v3.1.3 + inference /
+instance-member 修复；改完 `node esbuild.mjs` 重出 `server/dist/server.js` 即生效（重起 coder 后），
+不必把产物拷进 `resources/ahk-lsp/` 再重编译。判据必须「齐全」而不是「`server.js` 在」：
+缺 `ahkProvider.ahk` / `syntaxes/` 时服务照常起来但静默误报（见上一节那张表）。
+
 ## 必须还原扩展的**目录布局**（这条是实测出来的）
 
 `server.js` 里写着 `createConnection(..., resolve(__dirname, "../.."))`：它把「扩展根」当上下文目录，

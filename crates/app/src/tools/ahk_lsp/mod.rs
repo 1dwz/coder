@@ -347,7 +347,7 @@ fn render(reports: &[FileReport], min_severity: u8, skipped: usize) -> String {
     let skipped_big = reports.iter().filter(|r| r.skipped.is_some()).count();
     out.push_str(&format!(
         "AHK 诊断（AutoHotkey v2 语言服务 {}）：{} 个文件，{} 个错误、{} 个警告",
-        assets::BUNDLE_VERSION,
+        assets::server_version(),
         reports.len(),
         errors,
         warns

@@ -45,7 +45,7 @@
 //! 解包用本仓既有的原子写（`crate::platform::text::write_atomic_async`）：同步启动期间被看门狗
 //! 强杀时，半截 `server.js` 会让下一次 `node` 直接语法错误，而症状是「诊断偶尔全空」。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 内嵌的第三方资源目录（相对 crate 根 `crates/app`）。
 ///
@@ -60,6 +60,19 @@ struct Bundle;
 /// 换版本三步：替换 `resources/ahk-lsp/` 整棵目录、改这个常量、更新 `NOTICE.md`
 /// 里的提交号与 sha256。常量同时是解包目录名，改它即换目录，不需要清理旧目录。
 pub const BUNDLE_VERSION: &str = "3.1.2";
+
+/// 本机 fork 覆盖：目录布局与扩展相同（`server/dist/server.js`、`server/dist/ahkProvider.ahk`、
+/// `syntaxes/`）。**该目录存在且 [`RUNTIME_FILES`] 齐全时优先用它**，不再解包内嵌副本。
+///
+/// 为什么留这个口子：本机那份 fork（thqby v3.1.3 + inference / instance-member 修复，
+/// 源码 `D:\MyFiles\workspace\js\vscode-autohotkey2-lsp`）还在改，改完 `node esbuild.mjs`
+/// 重出 `server/dist/server.js` 就该生效，不必把产物拷进 `resources/ahk-lsp/` 再重编译 coder。
+/// 目录不存在或不齐全时自动回落到内嵌 bundle，换一台没有这份 fork 的机器行为不变。
+pub const LOCAL_FORK_ROOT: &str = r"D:\MyFiles\workspace\js\vscode-autohotkey2-lsp";
+
+/// 本机 fork 的版本标签（= 它的 `package.json` 的 `version`），只用于报告里的展示。
+/// fork 升版本时与 [`LOCAL_FORK_ROOT`] 一起改。
+pub const LOCAL_FORK_VERSION: &str = "3.1.3";
 
 /// 运行时入口（相对解包目录）。
 ///
@@ -93,6 +106,38 @@ pub fn server_js_path() -> PathBuf {
     extract_dir().join(ENTRY.replace('/', std::path::MAIN_SEPARATOR_STR))
 }
 
+/// 给定一个扩展根目录，返回其入口 `server.js`——**仅当** [`RUNTIME_FILES`] 全部存在。
+///
+/// 判据是「全部齐全」而不是「`server.js` 在」：缺 `ahkProvider.ahk` / `syntaxes/` 时服务照常
+/// 起来但**静默误报**（见模块文档），比直接失败更能骗过验收。
+fn entry_if_complete(root: &Path) -> Option<PathBuf> {
+    let complete = RUNTIME_FILES.iter().all(|rel| {
+        root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+            .is_file()
+    });
+    if complete {
+        Some(root.join(ENTRY.replace('/', std::path::MAIN_SEPARATOR_STR)))
+    } else {
+        None
+    }
+}
+
+/// 本机 fork 覆盖的入口（[`LOCAL_FORK_ROOT`] 不存在或不齐全时 `None`，回落内嵌 bundle）。
+fn local_override() -> Option<PathBuf> {
+    entry_if_complete(Path::new(LOCAL_FORK_ROOT))
+}
+
+/// 报告里展示的语言服务版本：本机 fork 生效时是 fork 的版本，否则是内嵌 bundle 的版本。
+///
+/// 不能让 banner 一直写 `BUNDLE_VERSION`——实际跑的是 fork 时那就是一个不实的读数。
+pub fn server_version() -> &'static str {
+    if local_override().is_some() {
+        LOCAL_FORK_VERSION
+    } else {
+        BUNDLE_VERSION
+    }
+}
+
 /// Node 可执行文件名：默认 `node`，`CODER_NODE` 可覆盖。
 ///
 /// 覆盖存在的理由不是「多一种配置」，而是：Windows 上 Node 可能只以绝对路径的形式
@@ -107,10 +152,15 @@ pub fn node_program() -> String {
 
 /// 确保整份目录镜像已解包，返回入口脚本的可执行路径。
 ///
-/// 每个文件已存在且大小与内嵌副本一致时**不写盘**（热路径上每文件一次 `metadata`）。
+/// 本机 fork 目录齐全时直接返回它的入口（见 [`LOCAL_FORK_ROOT`]），不做解包。
+/// 否则每个文件已存在且大小与内嵌副本一致时**不写盘**（热路径上每文件一次 `metadata`）。
 /// 大小不同（半截文件、旧内容）时覆盖写——判据不用哈希：内容由编译期常量决定，
 /// 大小相同即同一份内容，而哈希要读 1.6 MB。
 pub async fn ensure_bundle() -> Result<PathBuf, String> {
+    // 本机 fork 覆盖优先（见 [`LOCAL_FORK_ROOT`]）：有就直接跑它的产物，不解包内嵌副本。
+    if let Some(entry) = local_override() {
+        return Ok(entry);
+    }
     let dir = extract_dir();
     for rel in RUNTIME_FILES {
         let asset = Bundle::get(rel).ok_or_else(|| {
@@ -216,5 +266,37 @@ mod tests {
                 "{rel} 必须落在解包目录里"
             );
         }
+    }
+
+    /// 本地 fork 覆盖的判据：运行文件**全部齐全**才用，缺任何一个都必须回落。
+    ///
+    /// 守的失败模式：只认 `server.js` 在就拿去跑时，缺 `ahkProvider.ahk` / `syntaxes/`
+    /// 会**静默误报**（内置函数全不认识，见模块文档）。
+    /// 反向对照：把 `entry_if_complete` 的 `all` 改成 `any`（或只查 `server.js`）→
+    /// 删掉 `ahkProvider.ahk` 之后的 `is_none()` 断言红。
+    #[test]
+    fn 本地fork缺运行文件时必须回落() {
+        let dir =
+            std::env::temp_dir().join(format!("__coder_ahk_local_fork_{}__", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for rel in RUNTIME_FILES {
+            let p = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(p.parent().expect("RUNTIME_FILES 都有父目录")).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+        assert_eq!(
+            entry_if_complete(&dir),
+            Some(dir.join(ENTRY.replace('/', std::path::MAIN_SEPARATOR_STR))),
+            "运行文件齐全时必须选它"
+        );
+        let provider =
+            dir.join("server/dist/ahkProvider.ahk".replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::remove_file(&provider).unwrap();
+        assert_eq!(
+            entry_if_complete(&dir),
+            None,
+            "缺 ahkProvider.ahk 时必须回落（否则会静默误报）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
