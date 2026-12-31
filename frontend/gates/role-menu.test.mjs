@@ -5,7 +5,7 @@
  * （`src/features/chat/role-menu.ts`），不是复制一份判据。
  *
  * 守的失败模式（都属于「界面照常渲染、只是事实错了」）：
- * ① 把只能派发的专业角色（`reviewer` / `researcher`）列成可选项 —— 点下去后端 400；
+ * ① 把非入口角色（`general-purpose`）列成可选项 —— 点下去后端 400；
  *    改坏 `isEntry`（恒 true）即红。
  * ② 在会话里拿全局默认当「当前角色」—— 会话绑定与全局默认可以不同；
  *    改坏 `effectiveId`（恒取 `selected`）即红。
@@ -45,10 +45,10 @@ t('自检：模块导出齐全（改名会让下面几条空跑）', () => {
   }
 })
 
-t('① 只有入口角色能选：reviewer / researcher 不进弹层清单', () => {
-  const v = view([row('coder'), row('reviewer', { entry: false }), row('researcher', { entry: false })])
+t('① 只有入口角色能选：非入口的 general-purpose 不进弹层清单', () => {
+  const v = view([row('coder'), row('general-purpose', { entry: false })])
   assert.deepEqual(selectableRows(v).map((a) => a.id), ['coder'])
-  assert.equal(isEntry(row('reviewer', { entry: false })), false)
+  assert.equal(isEntry(row('general-purpose', { entry: false })), false)
   // `selectable` 是同一个事实的旧字段名：只有它说 false 也算不可选。
   assert.equal(isEntry(row('x', { entry: undefined, selectable: false })), false)
   // 两个字段都没有（旧后端）按可选处理：多列一行比静默藏掉一个真能选的角色代价小。
@@ -57,11 +57,11 @@ t('① 只有入口角色能选：reviewer / researcher 不进弹层清单', () 
 })
 
 t('② 当前角色：有会话读 session_selected，没会话读 selected（不拿 default 猜）', () => {
-  const v = view([row('coder', { default: true }), row('debug')], {
+  const v = view([row('coder', { default: true }), row('worker')], {
     selected: 'coder',
-    session_selected: 'debug',
+    session_selected: 'worker',
   })
-  assert.equal(effectiveId(v, 's1'), 'debug')
+  assert.equal(effectiveId(v, 's1'), 'worker')
   assert.equal(effectiveId(v, null), 'coder')
   // 读数缺失不编一个身份
   assert.equal(effectiveId(null, 's1'), '')
@@ -70,18 +70,18 @@ t('② 当前角色：有会话读 session_selected，没会话读 selected（�
 
 t('③ 不可选的原因：非入口 / 无会话 / 已锁定 / 已是当前，四种分开说', () => {
   const ctx = { sessionId: 's1', locked: false, current: 'coder' }
-  assert.equal(pickBlockReason(row('debug'), ctx), null)
-  assert.match(pickBlockReason(row('reviewer', { entry: false }), ctx), /派发/)
-  assert.match(pickBlockReason(row('debug'), { ...ctx, sessionId: null }), /会话/)
-  assert.match(pickBlockReason(row('debug'), { ...ctx, locked: true }), /锁定/)
+  assert.equal(pickBlockReason(row('worker'), ctx), null)
+  assert.match(pickBlockReason(row('general-purpose', { entry: false }), ctx), /派发/)
+  assert.match(pickBlockReason(row('worker'), { ...ctx, sessionId: null }), /会话/)
+  assert.match(pickBlockReason(row('worker'), { ...ctx, locked: true }), /锁定/)
   assert.equal(pickBlockReason(row('coder'), ctx), '当前角色')
   // 锁定优先于「已是当前」：锁住的会话里当前项也不给可点的暗示
   assert.match(pickBlockReason(row('coder'), { ...ctx, locked: true }), /锁定/)
 })
 
-t('④ 受限徽标区分「没写 groups」与「显式空 groups」', () => {
-  assert.equal(capsLabel(row('old', { groups_declared: false, groups: [] })), null)
-  assert.equal(capsLabel(row('none', { groups_declared: true, groups: [] })), '无工作区工具')
+t('④ 受限徽标区分「没写 tools」与「显式空 tools」', () => {
+  assert.equal(capsLabel(row('old', { tools_declared: false, tools: [] })), null)
+  assert.equal(capsLabel(row('none', { tools_declared: true, tools: [] })), '无工作区工具')
   assert.equal(capsLabel(row('nomcp', { allowed_mcp_servers: [] })), '无 MCP')
   assert.equal(capsLabel(row('some', { allowed_mcp_servers: ['github'] })), null)
 })
@@ -95,13 +95,13 @@ t('⑤ 显示名与说明：name 空回落 id；description 优先、空白折�
 })
 
 t('⑥ chip 读数：未到说读取中、失败说失败、锁定带标记（不显示假身份）', () => {
-  const v = view([row('coder'), row('debug')], { session_selected: 'debug', locked: true })
-  assert.equal(roleSummary(v, 's1', null), 'DEBUG · 已锁定')
+  const v = view([row('coder'), row('worker')], { session_selected: 'worker', locked: true })
+  assert.equal(roleSummary(v, 's1', null), 'WORKER · 已锁定')
   assert.equal(roleSummary(v, null, null), 'CODER')
   assert.equal(roleSummary(undefined, 's1', null), '读取中…')
   assert.equal(roleSummary(undefined, 's1', '网络错误'), '读取失败')
   // 有旧读数时一次失败不清空界面（保留上一份读数）
-  assert.equal(roleSummary(v, 's1', '网络错误'), 'DEBUG · 已锁定')
+  assert.equal(roleSummary(v, 's1', '网络错误'), 'WORKER · 已锁定')
 })
 
 t('⑦ 弹层接线：Composer 平铺 chip + 弹层是 .composer 直接子节点', () => {

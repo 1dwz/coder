@@ -62,7 +62,7 @@ fn 清单由服务端算且只给终态的结论() {
 fn 队友名册上限按总数裁() {
     let (state, parent, dir) = with_parent("team-roster-cap");
     for i in 0..super::MAX_TEAMMATES {
-        let out = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+        let out = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
         assert_eq!(out["ok"], true, "第 {i} 个应成功: {out}");
     }
     assert_eq!(
@@ -70,7 +70,7 @@ fn 队友名册上限按总数裁() {
         super::MAX_TEAMMATES,
         "夹具没造满名册"
     );
-    let out = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let out = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     assert_eq!(out["ok"], false, "超过名册上限必须拒绝: {out}");
     assert!(
         out["error"]
@@ -86,9 +86,9 @@ fn 队友名册上限按总数裁() {
 #[test]
 fn 名册返回名字角色与上限() {
     let (state, parent, dir) = with_parent("team-list");
-    let a = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let a = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let name = a["teammate"]["name"].as_str().expect("缺 name");
-    let _ = super::request(&state, &parent, 0, &json!({ "role": "reviewer" }));
+    let _ = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let v = super::list(&state, &parent).expect("名册读取失败");
     let rows = v["teammates"].as_array().expect("缺 teammates");
     assert_eq!(rows.len(), 2, "{v}");
@@ -96,8 +96,8 @@ fn 名册返回名字角色与上限() {
     let coder = rows
         .iter()
         .find(|r| r["name"] == name)
-        .expect("缺 coder 行");
-    assert_eq!(coder["role"], "coder");
+        .expect("缺第一个队友行");
+    assert_eq!(coder["role"], "general-purpose");
     assert!(
         coder["status"].is_null(),
         "空闲队友 status 应为 null: {coder}"

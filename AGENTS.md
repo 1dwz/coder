@@ -10,11 +10,6 @@
 
 判据、四条硬要求、违例表只在 .coder/rules/服务器权威.md。前端机械判据：frontend/gates/code.test.mjs ② 与 contract.test.mjs（原 serverAuthority.test.mjs 已随 2026-12 前端重写删除）；改这条只改那一处。
 
-## 代码定位：先 locate_code
-
-- 「某符号在哪定义/某功能在哪实现/某段逻辑在哪」→ 先 locate_code(question=…)：返回 hits[{path,start,end,symbol,why,anchor}]（服务端校验坐标），再按 path + start/end 用 read_file 精确读；坐标不对或 not_found/cut 才回退 search_code。
-- 精确字面量（字符串、错误文本、配置键）用 search_code。
-
 ## 索引
 
 docs/README.md（设计文档/配置/插件 API）｜.coder/memory/索引-结论去哪查.md（结论：端口、常量、坑）｜根 README.md「目录结构」｜CHANGELOG.md（用户可感知变更）。载体分工见 .coder/rules/规则与记忆时效性.md。

@@ -450,7 +450,7 @@ fn 过程读数看不到别的会话的队友() {
 #[test]
 fn 过程读数对空闲队友报没内容而不是找不到() {
     let (state, parent, dir) = with_parent("sub-transcript-idle");
-    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let name = idle["teammate"]["name"].as_str().expect("缺 name");
     let out = super::transcript(&state, &parent, &json!({ "teammate": name }));
     assert_eq!(out["ok"], true, "空闲不是错误: {out}");

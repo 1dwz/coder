@@ -43,17 +43,6 @@ pub async fn build_system_prompt(
     model_identity: Option<&crate::config::settings::ModelIdentity>,
     touched: &[String],
 ) -> (String, String, Vec<crate::prompt::render::SectionStat>) {
-    // 一次性定位子会话（`locate_code` 的后端）：**最小 system**。
-    //
-    // 它跑在便宜的小模型上、只干「找位置」一件事；主会话那 70 K 字符的六段模板
-    // （基础规则 / AGENTS.md / 规则 / 记忆 / 能力段）对小模型没有帮助，只会拖慢并带偏。
-    // 这里只给最小指令 + env 段（工作目录等事实还得有，不然它不知道相对路径的基准）。
-    if let Some(sid) = session {
-        if crate::engine::locate::is_locate_session(&state.db, sid) {
-            let (system, stats) = minimal_system(cwd, model_identity, state);
-            return (system, String::new(), stats);
-        }
-    }
     let ov = crate::prompt::identity::load(&state.db, cwd, session);
     let role_source = crate::prompt::identity::role_source(&state.db, session);
     let role = ov
@@ -75,35 +64,6 @@ pub async fn build_system_prompt(
     .await;
     let context = build_initial_context(cwd).await;
     (system, context, sections)
-}
-
-/// 一次性定位子会话的最小 system（`build_system_prompt` 与 `build_system_text` **共用同一份**）。
-///
-/// 两个入口必须同判据：`build_system_text` 是「规则 globs 命中集合变化」时重渲染 system 用的
-/// （`run_loop` 轮边界），也是模型热切换的整份重渲染兑底。如果它漏了最小分支，就会把
-/// 定位子会话的最小 system 换回 70 K 字符的六段模板（之前就是这样的）。
-fn minimal_system(
-    cwd: &str,
-    model_identity: Option<&crate::config::settings::ModelIdentity>,
-    state: &AppState,
-) -> (String, Vec<crate::prompt::render::SectionStat>) {
-    let env = crate::prompt::render::env_text(cwd, model_identity, &shell_facts(state));
-    let body = crate::engine::locate::MINIMAL_SYSTEM;
-    let system = format!("{body}\n\n{env}");
-    // 与 `render_system` 的 append 段同一账法：段间那两个 `\n\n` 也要记进某一段，
-    // 否则「各段之和 = system 字符数」这条等式在定位子会话上静默差 2（`/api/prompt` 的
-    // 体积读数与 `system` 对不上，而读数照样是几个合理的数字）。
-    let stats = vec![
-        crate::prompt::render::SectionStat {
-            name: "role",
-            chars: body.chars().count(),
-        },
-        crate::prompt::render::SectionStat {
-            name: "env",
-            chars: 2 + env.chars().count(),
-        },
-    ];
-    (system, stats)
 }
 
 /// 把各变量渲染成 system 全文；`append` 渲染后追加在**最后**。
@@ -292,13 +252,16 @@ pub(crate) async fn capabilities_text(
     }
 
     // 可派发的角色清单：与 `request_teammate` **同一判据**（`can_dispatch` + 工具下发门 +
-    // `roles::dispatchable`）。
+    // 角色 `team_tools` 开关 + `roles::dispatchable`）。
     // 队友会话不付这份钱——它不能再带队（与 `append_subagent_defs` 同一判据），
     // 列了只会让模型以为自己能再拆一层。
     //
     // 只列 `roles::dispatchable()`（而不是 `roles::list()`）：清单里出现的东西必须能直接
-    // 拿去用。`list()` 含入口角色 `orchestrator`，而它被派下来就没有队友工具可用——
-    // 列了它等于指着模型去白跑一轮。这条过滤与 `subagent::request` 的拒绝共用同一个来源。
+    // 拿去用。入口角色 `coder` 的 `dispatchable` 是角色元数据里的 false（它不是可派的
+    // 子代理）——列了它等于指着模型去白跑一轮。这条过滤与 `subagent::request` 的拒绝共用
+    // 同一个来源。
+    // `policy.allows(REQUEST_TOOL)` 是角色契约的 `team_tools` 开关：未开启时 tools 里没有
+    // `request_teammate`，上下文里也不该出现这段清单。
     // 无会话上下文（预览端点 `?cwd=` 形态 / 工具清单）按主会话处理：`None` 不是
     // 「不能派」，只是「还没有会话」。这与 `tool_assembly` 同一取向——那里同样用
     // `session == None ⇒ 队友工具照常下发`。旧实现只在 `Some(sid)` 时才列这份清单，
@@ -307,6 +270,7 @@ pub(crate) async fn capabilities_text(
         .map(|sid| crate::engine::subagent::can_dispatch(&state.db, sid))
         .unwrap_or(true);
     if can_dispatch
+        && policy.allows(crate::engine::subagent::REQUEST_TOOL)
         && pipeline
             .check(
                 crate::engine::subagent::REQUEST_TOOL,
@@ -380,13 +344,6 @@ pub async fn build_system_text(
     model_identity: Option<&crate::config::settings::ModelIdentity>,
     touched: &[String],
 ) -> String {
-    // 与 `build_system_prompt` 同判据：定位子会话永远拿最小 system —— 包括这里的「轮边界
-    // 重渲染」（规则 globs 命中集合变了）与模型热切换的整份重渲染兑底。
-    if let Some(sid) = session {
-        if crate::engine::locate::is_locate_session(db, sid) {
-            return minimal_system(cwd, model_identity, state).0;
-        }
-    }
     let ov = crate::prompt::identity::load(db, cwd, session);
     let role_source = crate::prompt::identity::role_source(db, session);
     let role = ov

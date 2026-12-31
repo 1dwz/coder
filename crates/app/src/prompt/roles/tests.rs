@@ -42,12 +42,16 @@ fn 外部角色按文件名装载() {
         assert_eq!(b.body, "只有正文的角色。");
         // 与**任一内置 id** 同名的用户文件被跳过（内置优先，并在启动时告警）：
         // 内置 id 同时是「派发时的 role 参数」与「回落的锚点」，被外部文件占掉之后
-        // 「派给 reviewer」会指向一份可随时删除的正文。
-        write_role(&dir, "reviewer.md", "---\nname: 假审查员\n---\n我是假的\n");
-        let rv = find("reviewer").expect("内置 reviewer 必须还在");
-        assert!(rv.builtin, "同名用户文件必须被内置压掉");
-        assert_ne!(rv.name, "假审查员");
-        assert_ne!(rv.body, "我是假的");
+        // 「派给 general-purpose」会指向一份可随时删除的正文。
+        write_role(
+            &dir,
+            "general-purpose.md",
+            "---\nname: 假通用\n---\n我是假的\n",
+        );
+        let gp = find("general-purpose").expect("内置 general-purpose 必须还在");
+        assert!(gp.builtin, "同名用户文件必须被内置压掉");
+        assert_ne!(gp.name, "假通用");
+        assert_ne!(gp.body, "我是假的");
     });
 }
 
@@ -89,16 +93,16 @@ fn 选择校验只收真实存在的角色() {
         assert_eq!(selectable_id("").unwrap(), DEFAULT_ID);
         assert_eq!(selectable_id("coder").unwrap(), DEFAULT_ID);
         assert!(selectable_id("nobody").is_err());
-        // 非入口角色（专业角色）不能进「新建会话 / 默认角色」：
+        // 非入口角色（`general-purpose`）不能进「新建会话 / 默认角色」：
         // 它只能由 `request_teammate(role=…)` 指定，所以报错要能区分「不存在」与「不能这样进」。
-        let err = selectable_id("reviewer").expect_err("非入口角色不得被选中");
+        let err = selectable_id("general-purpose").expect_err("非入口角色不得被选中");
         assert!(
             err.contains("request_teammate"),
             "要说清怎么才能用它: {err}"
         );
         assert!(
-            find("reviewer").is_some(),
-            "但派发校验（find）必须认它——两套校验分开正是为了让专业角色能派不能选"
+            find("general-purpose").is_some(),
+            "但派发校验（find）必须认它——两套校验分开正是为了让子代理能派不能选"
         );
         write_role(&root(), "x.md", "正文\n");
         assert_eq!(selectable_id(" x ").unwrap(), "x");
@@ -129,6 +133,19 @@ fn 目录为空时写入可装载的示例() {
         assert!(ex.is_file(), "空目录应写入示例");
         let r = find("example").expect("示例必须能作为角色装载");
         assert!(!r.body.is_empty());
+        assert_eq!(r.id, "example", "示例 frontmatter 的 id 必须与文件名一致");
+        assert!(r.tools_declared, "示例应示范 tools 键");
+        assert!(r.dispatchable, "示例应示范 dispatchable: true");
+        assert!(
+            !r.team_tools,
+            "示例应示范 team_tools: false（缺省即 false）"
+        );
+        for section in ["## 职责边界", "## 输入契约", "## 输出契约"] {
+            assert!(
+                r.body.contains(section),
+                "示例正文缺 `{section}` 骨架：复制它的人会跟着缺节"
+            );
+        }
         std::fs::write(&ex, "用户改过的示例\n").unwrap();
         ensure_example();
         assert_eq!(
@@ -139,66 +156,72 @@ fn 目录为空时写入可装载的示例() {
     });
 }
 
-/// 用户角色的投放判据只认 frontmatter 的 `dispatchable`：显式 `false` 才不可派发，
-/// 缺键（以及写错的值）一律可派发。
+/// 用户角色的投放判据只认 frontmatter 的 `dispatchable`：缺省 false，只有显式 `true` 才可派发。
 ///
-/// 守的失败模式：`task-writer` 这类「靠与操作者多轮问答工作」的用户角色被列进派发清单
-/// 并真的被派下去，而子代理既没有提问通道也没有队友工具——它要么卡到超时，要么自己编答案。
-/// 反过来把可派发的角色静默藏起来也不行：模型再也不会派它，而没人会发现少了一个选项。
+/// 守的失败模式：没声明 `dispatchable: true` 的角色被列进派发清单并真的被派下去；
+/// 反过来把可派发的角色静默藏起来也不行（模型再也不会派它）。
 ///
 /// 反向对照（已实测）：把 `role_at` 里的 `dispatchable: dispatchable_of(fm.head)` 改成 `true`
 /// → `writer` 重新出现在 `dispatchable()` 里，第一条断言红。
 #[test]
-fn 用户角色靠frontmatter声明不可派发() {
+fn 用户角色靠frontmatter声明可派发() {
     with_data_dir(|_| {
         let dir = root();
+        // 没写 dispatchable：缺省 false。
         write_role(
             &dir,
             "writer.md",
-            "---\nname: 写手\ndescription: 靠多轮提问写东西\ndispatchable: false\n---\n正文\n",
+            "---\nname: 写手\ndescription: 靠多轮提问写东西\n---\n正文\n",
         );
+        // 显式 false：仍不可派发。
+        write_role(
+            &dir,
+            "fixed.md",
+            "---\nname: 固定\ndescription: 显式关闭\ndispatchable: false\n---\n正文\n",
+        );
+        // 显式 true：可派发。
         write_role(
             &dir,
             "plain.md",
-            "---\nname: 普通\ndescription: 没写这个键\n---\n正文\n",
+            "---\nname: 普通\ndescription: 显式开启\ndispatchable: true\n---\n正文\n",
         );
-        // 只有**显式** false 才算不可派发：拼错的值不当成红灯（多列一行只多一行，
-        // 而把一个真能派的角色藏起来没人会发现）。
+        // 拼错的值不当成 true（只有显式 true 才是 true）。
         write_role(
             &dir,
             "typo.md",
-            "---\nname: 拼错\ndescription: 值写错了\ndispatchable: no\n---\n正文\n",
+            "---\nname: 拼错\ndescription: 值写错了\ndispatchable: yes\n---\n正文\n",
         );
-        // 行内 YAML 注释不得让 false 失效：`frontmatter::value` 不剥 `#`，这一条钉住
-        // `dispatchable_of` 自己做截断（否则用户加一句说明就让保护静默失效）。
+        // 行内 YAML 注释不得让 true 失效：`frontmatter::value` 不剥 `#`，这一条钉住
+        // `flag_true` 自己做截断（否则用户加一句说明就让开关静默失效）。
         write_role(
             &dir,
             "noted.md",
-            "---\nname: 带注释\ndescription: 行内注释\ndispatchable: false # 靠多轮提问，子代理没有提问通道\n---\n正文\n",
+            "---\nname: 带注释\ndescription: 行内注释\ndispatchable: true # 可以被派发\n---\n正文\n",
         );
         let all = list();
-        let of = |id: &str| {
+        let find_one = |id: &str| {
             all.iter()
                 .find(|r| r.id == id)
                 .unwrap_or_else(|| panic!("缺角色 {id}"))
-                .dispatchable
         };
-        assert!(!of("writer"), "显式 dispatchable: false 必须生效");
-        assert!(of("plain"), "缺键一律可派发");
-        assert!(of("typo"), "只有显式 false 才算不可派发");
+        let of = |id: &str| find_one(id).dispatchable;
+        assert!(!of("writer"), "缺键默认为 false（不可派发）");
+        assert!(!of("fixed"), "显式 dispatchable: false 必须生效");
+        assert!(of("plain"), "显式 dispatchable: true 才可派发");
+        assert!(!of("typo"), "只有显式 true 才算 true");
         assert!(
-            !of("noted"),
-            "行内 `#` 注释不是值的一部分：`dispatchable: false # 备注` 必须仍生效"
+            of("noted"),
+            "行内 `#` 注释不是值的一部分：`dispatchable: true # 备注` 必须仍生效"
         );
         let listed = dispatchable();
         let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
         assert!(
             !ids.contains(&"writer"),
-            "不可派发的用户角色不得进 dispatchable(): {ids:?}"
+            "未声明可派发的用户角色不得进 dispatchable(): {ids:?}"
         );
         assert!(
-            ids.contains(&"plain") && ids.contains(&"architect"),
-            "可派发的（含内置）必须都在: {ids:?}"
+            ids.contains(&"plain") && ids.contains(&GENERAL_PURPOSE_ID),
+            "可派发的（含内置 general-purpose）必须都在: {ids:?}"
         );
         // 不可派发 ≠ 不可选：两个标记互不蕴含，这条改动不得把入口划分带偏。
         assert!(
@@ -212,28 +235,159 @@ fn 用户角色靠frontmatter声明不可派发() {
     });
 }
 
+/// `team_tools` 与 `dispatchable` 一样：缺省 false，只有显式 `true`（剥掉行内 `#` 注释）才开启。
+///
+/// 守的失败模式：不负责派活的角色（包括子代理）意外拿到队友六工具，
+/// 或整句带注释的 `team_tools: true` 被误读成 false 让开关静默失效。
+///
+/// 反向对照：把 `team_tools_of` 里的 `flag_true` 改成 `true` → `plain` 的断言红。
+#[test]
+fn 用户角色team_tools缺省false显式true才开启() {
+    with_data_dir(|_| {
+        let dir = root();
+        write_role(
+            &dir,
+            "plain.md",
+            "---\nname: 普通\ndescription: 没写这个键\n---\n正文\n",
+        );
+        write_role(
+            &dir,
+            "off.md",
+            "---\nname: 关闭\ndescription: 显式关闭\nteam_tools: false\n---\n正文\n",
+        );
+        write_role(
+            &dir,
+            "on.md",
+            "---\nname: 开启\ndescription: 显式开启\nteam_tools: true\n---\n正文\n",
+        );
+        write_role(
+            &dir,
+            "noted.md",
+            "---\nname: 带注释\ndescription: 行内注释\nteam_tools: true # 派队友\n---\n正文\n",
+        );
+        write_role(
+            &dir,
+            "typo.md",
+            "---\nname: 拼错\ndescription: 值写错了\nteam_tools: yes\n---\n正文\n",
+        );
+        let all = list();
+        let tf = |id: &str| {
+            all.iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("缺角色 {id}"))
+                .team_tools
+        };
+        assert!(!tf("plain"), "缺键默认 false");
+        assert!(!tf("off"), "显式 team_tools: false 必须生效");
+        assert!(tf("on"), "显式 team_tools: true 才开启");
+        assert!(tf("noted"), "行内注释不得让 true 失效");
+        assert!(!tf("typo"), "只有显式 true 才算 true");
+    });
+}
+
+/// frontmatter `id` 写了必须与文件名（去 .md）一致；不一致告警并跳过该文件。
+///
+/// 守的失败模式：文件被改名后 frontmatter 里的旧 id 静默生效，模型看到的 id 与
+/// 角色清单/派发参数不一致。
+///
+/// 反向对照：把 `role_at` 里的 `id_mismatch` 分支删掉 → `wrong-file` 会被装载，本用例红。
+#[test]
+fn 用户角色frontmatter_id不一致被跳过() {
+    with_data_dir(|_| {
+        let dir = root();
+        write_role(&dir, "ok.md", "---\nid: ok\nname: 一致\n---\n正文\n");
+        write_role(
+            &dir,
+            "wrong-file.md",
+            "---\nid: something-else\nname: 不一致\n---\n正文\n",
+        );
+        assert!(find("ok").is_some(), "id 与文件名一致必须能装载");
+        assert!(
+            find("wrong-file").is_none(),
+            "frontmatter id 与文件名不一致必须跳过"
+        );
+        assert!(
+            find("something-else").is_none(),
+            "不允许按声明 id 装载（文件名才是 id）"
+        );
+    });
+}
+
+/// `tools` 两态：键缺失 = 不限制；显式 `tools:` / `tools: []` = 没有工作区能力。
+/// 旧键 `groups` 不再识别（无兼容层）。
+///
+/// 反向对照：把 `tools_of` 改回读 `groups` → `legacy` 的 tools_declared 变 true，断言红。
+#[test]
+fn tools键两态与不识别旧groups键() {
+    with_data_dir(|_| {
+        let dir = root();
+        write_role(&dir, "missing.md", "---\nname: 缺键\n---\n正文\n");
+        write_role(&dir, "empty.md", "---\nname: 空\ntools:\n---\n正文\n");
+        write_role(
+            &dir,
+            "empty-bracket.md",
+            "---\nname: 空表\ntools: []\n---\n正文\n",
+        );
+        write_role(
+            &dir,
+            "listed.md",
+            "---\nname: 列出\ntools: read, command, mcp\n---\n正文\n",
+        );
+        write_role(
+            &dir,
+            "legacy.md",
+            "---\nname: 旧键\ngroups: read\n---\n正文\n",
+        );
+        let missing = find("missing").unwrap();
+        assert!(!missing.tools_declared, "缺 tools 键 = 不限制");
+        assert!(missing.tools.is_empty());
+        let empty = find("empty").unwrap();
+        assert!(
+            empty.tools_declared && empty.tools.is_empty(),
+            "显式空 tools 是两态之一"
+        );
+        let empty_b = find("empty-bracket").unwrap();
+        assert!(empty_b.tools_declared && empty_b.tools.is_empty());
+        let listed = find("listed").unwrap();
+        assert!(listed.tools_declared);
+        assert!(listed.tools.contains(&ToolGroup::Read));
+        assert!(listed.tools.contains(&ToolGroup::Command));
+        assert!(listed.tools.contains(&ToolGroup::Mcp));
+        assert!(!listed.tools.contains(&ToolGroup::Edit));
+        let legacy = find("legacy").unwrap();
+        assert!(
+            !legacy.tools_declared,
+            "旧键 groups 不再识别：没有 tools 键就是「不限制」"
+        );
+        assert!(
+            ToolPolicy::for_role(&missing).allows("write_file"),
+            "缺键角色不限制工作区工具"
+        );
+        assert!(
+            !ToolPolicy::for_role(&empty).allows("write_file"),
+            "显式空 tools 不给任何工作区工具"
+        );
+        assert!(
+            !ToolPolicy::for_role(&empty).allows("read_file"),
+            "显式空 tools 连读工具也不给"
+        );
+    });
+}
+
 /// 内置角色池的元数据必须完整：`description` 会进 `<capabilities>` 的「可派发的角色」清单，
 /// 空描述等于那一行只有 id 与名字——模型无法判断什么时候该派它。
 ///
-/// 反向对照：把 `reviewer.md` 的 frontmatter `description` 删掉 → 本用例点名 reviewer。
+/// 反向对照：把 `general-purpose.md` 的 frontmatter `description` 删掉 → 本用例点名它。
 #[test]
-fn 内置角色元数据完整且入口划分正确() {
+fn 内置角色池收缩与入口划分正确() {
     with_data_dir(|_| {
         let roles = list();
         let builtin: Vec<_> = roles.iter().filter(|r| r.builtin).collect();
         let ids: Vec<&str> = builtin.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec![
-                "architect",
-                "ask",
-                "coder",
-                "debug",
-                "orchestrator",
-                "researcher",
-                "reviewer"
-            ],
-            "内置 id 是契约；新增角色只能追加，不能改名（settings 里存的就是这些 id）"
+            vec![DEFAULT_ID, GENERAL_PURPOSE_ID],
+            "内置池只剩 2 项：coder（入口默认）与 general-purpose（缺省子代理）"
         );
         for r in &builtin {
             assert!(!r.name.trim().is_empty(), "{} 缺 name", r.id);
@@ -249,30 +403,24 @@ fn 内置角色元数据完整且入口划分正确() {
             );
             assert!(!r.body.trim().is_empty(), "{} 正文为空", r.id);
             assert!(
-                r.groups_declared,
-                "{} 必须显式声明 groups（缺键是旧角色兼容，内置模式不能走这条兼容）",
+                r.tools_declared,
+                "{} 必须显式声明 tools（缺键是不限制，内置模式不能走这条兼容）",
                 r.id
             );
         }
-        // 入口 = 用户能在「新建会话 / 默认角色」里选到的模式。审查 / 研究是派发职责，
-        // 出现在下拉里只会让用户选一个读不了代码的身份去写代码。
+        // 入口只有 coder：用户能在「新建会话 / 默认角色」里选到的只有它。
         let entry: Vec<&str> = builtin
             .iter()
             .filter(|r| r.entry)
             .map(|r| r.id.as_str())
             .collect();
-        assert_eq!(
-            entry,
-            vec!["architect", "ask", "coder", "debug", "orchestrator"],
-            "入口角色集合变了就要同步前端文案"
-        );
+        assert_eq!(entry, vec![DEFAULT_ID], "内置入口角色只有 coder");
         assert_eq!(
             entry_roles().iter().filter(|r| r.builtin).count(),
             entry.len(),
             "entry_roles() 必须与上面的入口集合一致"
         );
-        // 投放判据：`orchestrator` 能选不能派——队友会话不下发队友工具，它「不亲自写代码、
-        // 全靠派活」的正文没有出口。判据只读 `orchestrator.md` 的 `dispatchable: false`。
+        // 可派发的只有 general-purpose（缺省子代理）。
         let dispatchable_ids: Vec<&str> = builtin
             .iter()
             .filter(|r| r.dispatchable)
@@ -280,8 +428,8 @@ fn 内置角色元数据完整且入口划分正确() {
             .collect();
         assert_eq!(
             dispatchable_ids,
-            vec!["architect", "coder", "debug", "researcher", "reviewer"],
-            "内置池的投放判据变了：`dispatchable: false` 是角色文件里的元数据，不是 Rust 字面量"
+            vec![GENERAL_PURPOSE_ID],
+            "内置池可派发的只有 general-purpose：dispatchable 缺省 false，仅 general-purpose.md 显式 true"
         );
         let listed = dispatchable();
         assert_eq!(
@@ -293,26 +441,50 @@ fn 内置角色元数据完整且入口划分正确() {
             dispatchable_ids,
             "dispatchable() 必须与上面的投放集合一致（它是清单与派发共用的唯一来源）"
         );
+        // 队友工具开关只有 coder 开启；general-purpose 缺省 false。
+        let team_ids: Vec<&str> = builtin
+            .iter()
+            .filter(|r| r.team_tools)
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(
+            team_ids,
+            vec![DEFAULT_ID],
+            "内置池开启 team_tools 的只有 coder（general-purpose 不写 team_tools，缺省 false）"
+        );
         let of = |id: &str| builtin.iter().find(|r| r.id == id).unwrap();
-        // 能力组是角色契约的一部分，不是展示装饰：
-        // - 架构师可以写设计文档，所以有 edit；
-        // - 审查/研究不能改工作区，所以没有 edit（command 仍留给 git diff / rg 这类只读命令）。
-        assert!(of("architect").groups.contains(&ToolGroup::Edit));
-        assert!(of("reviewer").groups.contains(&ToolGroup::Read));
-        // 审查/研究不能改工作区，所以没有 edit（command 仍留给 git diff / rg 这类只读命令）。
-        assert!(!of("reviewer").groups.contains(&ToolGroup::Edit));
-        assert!(!of("researcher").groups.contains(&ToolGroup::Edit));
-        // 提问是模式契约的一部分：默认 Coder 与编排者、只读问答可以问；其余专业模式正文写了
-        // 「绝对自包含、禁止提问」，工具集必须同步收紧。
-        assert!(of("coder").groups.contains(&ToolGroup::Ask));
-        assert!(of("orchestrator").groups.contains(&ToolGroup::Ask));
-        assert!(of("ask").groups.contains(&ToolGroup::Ask));
-        for id in ["architect", "debug", "reviewer", "researcher"] {
-            assert!(
-                !of(id).groups.contains(&ToolGroup::Ask),
-                "{id} 的正文禁止提问，groups 不得包含 ask"
-            );
-        }
+        let coder = of(DEFAULT_ID);
+        assert!(!coder.dispatchable, "coder 是入口角色，不作为子代理派发");
+        assert!(coder.team_tools, "coder 开启队友工具（能派队友）");
+        assert!(coder.tools.contains(&ToolGroup::Read));
+        assert!(coder.tools.contains(&ToolGroup::Edit));
+        assert!(coder.tools.contains(&ToolGroup::Command));
+        assert!(coder.tools.contains(&ToolGroup::Mcp));
+        assert!(coder.tools.contains(&ToolGroup::Ask));
+        let gp = of(GENERAL_PURPOSE_ID);
+        assert!(gp.dispatchable, "general-purpose 可派发");
+        assert!(!gp.entry, "general-purpose 不是入口角色（不能选中）");
+        assert!(!gp.team_tools, "general-purpose 不开 team_tools");
+        assert!(gp.tools.contains(&ToolGroup::Read));
+        assert!(gp.tools.contains(&ToolGroup::Edit));
+        assert!(gp.tools.contains(&ToolGroup::Command));
+        assert!(gp.tools.contains(&ToolGroup::Mcp));
+        assert!(
+            !gp.tools.contains(&ToolGroup::Ask),
+            "general-purpose 的正文禁止提问（队友也没有提问通道），tools 不得包含 ask"
+        );
+        // 内置 general-purpose.md 的 frontmatter `id` 必须与文件名（GENERAL_PURPOSE_ID）一致。
+        let gp_src = BUILTINS
+            .iter()
+            .find(|b| b.id == GENERAL_PURPOSE_ID)
+            .map(|b| b.src)
+            .expect("BUILTINS 缺 general-purpose");
+        let fm = crate::platform::frontmatter::split(gp_src);
+        assert_eq!(
+            crate::platform::frontmatter::value(fm.head, "id").as_deref(),
+            Some(GENERAL_PURPOSE_ID),
+            "general-purpose.md 的 frontmatter id 必须等于文件名去 .md"
+        );
     });
 }
 
@@ -366,12 +538,27 @@ fn 删除的内置角色可由用户在Agents目录重新添加() {
             "full-auto",
             "code",
             "system-prompt-for-engineers",
+            "ask",
+            "orchestrator",
+            "architect",
+            "debug",
+            "reviewer",
+            "researcher",
         ] {
             assert!(
                 find(id).is_none(),
                 "已删除的内置 id `{id}` 不得再出现在内置池里"
             );
         }
+        // 被删的六个内置角色现在与普通用户 id 一样可以重新投放。
+        write_role(
+            &root(),
+            "reviewer.md",
+            "---\nname: 自建审查员\n---\n你只评审。\n",
+        );
+        let back = find("reviewer").expect("被删的 reviewer 可由用户角色补回");
+        assert!(!back.builtin, "补回的 reviewer 是用户角色，不是内置角色");
+        assert_eq!(back.name, "自建审查员");
         write_role(
             &root(),
             "ahk.md",
@@ -386,56 +573,80 @@ fn 删除的内置角色可由用户在Agents目录重新添加() {
     });
 }
 
-/// 只读入口角色 `ask` 不得拿到写与命令能力：`groups` 不含 `Edit` / `Command`。
+/// 缺省子代理 `general-purpose` 的契约：有读写与命令能力、不提问、不开队友工具。
 ///
-/// 守的失败模式：`ask` 的正文承诺「只读、不运行命令」，但角色能力组里一旦混进
-/// `edit` 或 `command`，工具策略会真的把 `write_file` / `run_command` 下发给它——
-/// 正文与能力分叉，模型可以一边说只读一边改文件，而没有任何编译或运行错误会报。
+/// 守的失败模式：子代理正文说「不做需求变更、不申请其他队友」，但 `tools` / `team_tools`
+/// 里一旦放出 `ask` 或 `team_tools: true`，工具策略会真的把提问工具或队友六工具下发给它。
 ///
-/// 改坏哪一处会红：给 `roles/ask.md` 的 `groups` 加上 `edit`（或 `command`）→ 本用例红。
+/// 改坏哪一处会红：给 `general-purpose.md` 的 `tools` 加上 `ask` → 第一条断言红；
+/// 给它加 `team_tools: true` → 第二条断言红。
 #[test]
-fn 只读入口角色无写与命令能力() {
+fn 通用执行者能力组与队友开关契约() {
     with_data_dir(|_| {
-        let ask = find("ask").expect("内置 ask 入口角色必须存在");
-        assert!(ask.builtin, "ask 是内置角色");
-        assert!(ask.entry, "ask 是入口角色（能在新建会话里选）");
+        let gp = find(GENERAL_PURPOSE_ID).expect("内置 general-purpose 必须存在");
+        assert!(gp.builtin, "general-purpose 是内置角色");
+        assert!(gp.dispatchable, "general-purpose 可派发");
+        assert!(!gp.entry, "general-purpose 不是入口角色");
         assert!(
-            ask.groups.contains(&ToolGroup::Read),
-            "ask 至少要有 read 组（否则它读不了代码）: {:?}",
-            ask.groups
+            gp.tools.contains(&ToolGroup::Read)
+                && gp.tools.contains(&ToolGroup::Edit)
+                && gp.tools.contains(&ToolGroup::Command),
+            "通用执行者要能读、改、跑命令: {:?}",
+            gp.tools
         );
         assert!(
-            !ask.groups.contains(&ToolGroup::Edit),
-            "ask 是只读问答角色，groups 不得含 Edit（否则写文件工具会被下发）: {:?}",
-            ask.groups
+            !gp.tools.contains(&ToolGroup::Ask),
+            "general-purpose 不得含 ask 组（队友没有提问通道）: {:?}",
+            gp.tools
         );
+        assert!(!gp.team_tools, "general-purpose 不得开启 team_tools");
+        let policy = ToolPolicy::for_role(&gp);
+        assert!(policy.allows("write_file"), "通用执行者要能写文件");
+        assert!(policy.allows("run_command"), "通用执行者要能跑命令");
         assert!(
-            !ask.groups.contains(&ToolGroup::Command),
-            "ask 的正文承诺不运行命令，groups 不得含 Command（否则 run_command 会被下发）: {:?}",
-            ask.groups
+            !policy.allows("ask_user_question"),
+            "通用执行者不得拿到提问工具"
         );
-        let policy = ToolPolicy::for_role(&ask);
-        assert!(!policy.allows("write_file"), "ask 不得拿到写文件能力");
-        assert!(!policy.allows("run_command"), "ask 不得拿到运行命令能力");
+        for team in [
+            "request_teammate",
+            "assign_task",
+            "wait_teammate",
+            "list_teammates",
+            "get_teammate_transcript",
+            "dismiss_teammate",
+        ] {
+            assert!(
+                !policy.allows(team),
+                "team_tools=false 的角色不得拿到队友工具 {team}"
+            );
+            let reason = policy.check(team).expect("拒绝必须给出原因");
+            assert!(
+                reason.contains("team_tools"),
+                "拒绝原因必须点名 team_tools: {reason}"
+            );
+        }
+        assert!(policy.allows("finish_task"), "宿主内在工具仍必须保留");
     });
 }
 
-/// 角色能力组的判据：只裁工作区能力，宿主内在工具永远保留。
+/// 角色能力组与 team_tools 的判据：tools 只裁工作区与提问，宿主内在工具永远保留，
+/// 队友六工具由 team_tools 单独开关。
 #[test]
 fn 角色能力组裁工作区与提问() {
-    fn role(groups: Vec<ToolGroup>) -> Role {
+    fn role(tools: Vec<ToolGroup>) -> Role {
         Role {
             id: "probe".into(),
             name: "Probe".into(),
             description: String::new(),
             when_to_use: String::new(),
             body: "body".into(),
-            groups_declared: true,
-            groups,
+            tools_declared: true,
+            tools,
             allowed_mcp_servers: None,
             builtin: false,
             entry: true,
             dispatchable: true,
+            team_tools: false,
             source: None,
         }
     }
@@ -460,6 +671,29 @@ fn 角色能力组裁工作区与提问() {
     assert!(!read_only.allows("mcp__server__tool"));
     let reason = read_only.check("write_file").expect("必须给出拒绝原因");
     assert!(reason.contains("edit"), "拒绝原因要点名缺哪一组: {reason}");
+    // team_tools=false（缺省）：六个队友工具全部不放行，拒绝原因点名 team_tools。
+    for team in super::policy::TEAM_TOOLS {
+        assert!(
+            !read_only.allows(team),
+            "team_tools=false 不得放行队友工具 {team}"
+        );
+        let reason = read_only.check(team).expect("必须给出拒绝原因");
+        assert!(
+            reason.contains("team_tools"),
+            "拒绝原因要点名 team_tools: {reason}"
+        );
+    }
+    // team_tools=true：六个队友工具全放行，但工作区能力仍按 tools 裁。
+    let mut with_team = role(vec![ToolGroup::Read]);
+    with_team.team_tools = true;
+    let with_team = ToolPolicy::for_role(&with_team);
+    for team in super::policy::TEAM_TOOLS {
+        assert!(with_team.allows(team), "team_tools=true 应放行 {team}");
+    }
+    assert!(
+        !with_team.allows("write_file"),
+        "team_tools 不得顺带放开工作区能力"
+    );
 
     let with_ask = ToolPolicy::for_role(&role(vec![ToolGroup::Read, ToolGroup::Ask]));
     assert!(with_ask.allows("ask_user_question"));
@@ -469,33 +703,34 @@ fn 角色能力组裁工作区与提问() {
     assert!(unrestricted.allows("write_file"));
     assert!(unrestricted.allows("run_command"));
     assert!(unrestricted.allows("ask_user_question"));
+    assert!(
+        unrestricted.allows("request_teammate"),
+        "unrestricted() 的 team_tools=true：无角色上下文时按不限制处理"
+    );
 }
 
-/// 显式 `groups: []` 是「没有工作区能力」，不是「不限制」。只派活的角色
-/// 只应该保留宿主内在工具（结单 / 待办 / 队友），不能因为空集就拿到全部工具。
+/// 显式 `tools: []` 是「没有工作区能力」，不是「不限制」。
+/// 只保留宿主内在工具（结单 / 待办 / 目标），不能因为空集就拿到全部工具；
+/// 队友六工具也不是宿主内在工具，仍由 team_tools 决定。
 #[test]
-fn 显式空groups只保留宿主内在工具() {
+fn 显式空tools只保留宿主内在工具() {
     let empty = Role {
-        id: "orchestrator-like".into(),
-        name: "Orchestrator".into(),
+        id: "no-tools".into(),
+        name: "No Tools".into(),
         description: String::new(),
         when_to_use: String::new(),
         body: "body".into(),
-        groups_declared: true,
-        groups: Vec::new(),
+        tools_declared: true,
+        tools: Vec::new(),
         allowed_mcp_servers: None,
         builtin: false,
         entry: true,
-        dispatchable: true,
+        dispatchable: false,
+        team_tools: false,
         source: None,
     };
     let policy = ToolPolicy::for_role(&empty);
-    for host in [
-        "finish_task",
-        "todo_write",
-        "request_teammate",
-        "wait_teammate",
-    ] {
+    for host in ["finish_task", "todo_write", "get_goal"] {
         assert!(policy.allows(host), "宿主内在工具 {host} 必须保留");
     }
     for workspace in [
@@ -509,19 +744,36 @@ fn 显式空groups只保留宿主内在工具() {
     ] {
         assert!(
             !policy.allows(workspace),
-            "显式空 groups 不得放行工作区工具 {workspace}"
+            "显式空 tools 不得放行工作区工具 {workspace}"
         );
     }
+    for team in super::policy::TEAM_TOOLS {
+        assert!(
+            !policy.allows(team),
+            "team_tools 缺省 false：空 tools 也不能拿到队友工具 {team}"
+        );
+    }
+    // 同样的空 tools，显式开 team_tools 后可拿到队友工具（但工作区仍空）。
+    let team_on = ToolPolicy::for_role(&Role {
+        team_tools: true,
+        ..empty.clone()
+    });
+    assert!(team_on.allows("request_teammate"));
+    assert!(!team_on.allows("read_file"));
 
-    // 缺键（旧 .md 角色）仍是不限制：兼容层不能被这次收紧误伤。
+    // 未写 tools 键仍是不限制：不能把缺键当成空集。
     let legacy = Role {
-        groups_declared: false,
-        groups: Vec::new(),
+        tools_declared: false,
+        tools: Vec::new(),
         ..empty
     };
     let legacy = ToolPolicy::for_role(&legacy);
     assert!(legacy.allows("write_file"));
     assert!(legacy.allows("run_command"));
+    assert!(
+        !legacy.allows("request_teammate"),
+        "缺 tools 键不限制工作区，但 team_tools 仍缺省 false"
+    );
 }
 
 /// MCP server 白名单：组放行后还要按 server 精确过滤；
@@ -534,12 +786,13 @@ fn allowed_mcp_servers按server精确过滤() {
         description: String::new(),
         when_to_use: String::new(),
         body: "body".into(),
-        groups_declared: true,
-        groups: vec![ToolGroup::Read, ToolGroup::Mcp],
+        tools_declared: true,
+        tools: vec![ToolGroup::Read, ToolGroup::Mcp],
         allowed_mcp_servers: Some(vec!["github".into()]),
         builtin: false,
         entry: true,
         dispatchable: true,
+        team_tools: false,
         source: None,
     };
     let policy = ToolPolicy::for_role(&role);

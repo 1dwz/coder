@@ -55,7 +55,6 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | `llm_active` | **默认模型**名（对应 `llm_models[].name`） |
 | `llm_title_model` | **会话标题生成**专用模型名（空 = 跟随默认模型；用途见 §1.1.1） |
 | `llm_polish_model` | **输入区「优化指令」**专用模型名（空 = 跟随默认模型；用途见 §1.1.1） |
-| `llm_locate_model` | **`locate_code` 代码定位**专用模型名（空 = 未绑定，**不回落默认模型**；用途见 §1.1.1） |
 | `skills_dir` | **全局**技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`）；工作区内的 `.coder/skills` 不受它影响且优先于它 |
 | `tavily_api_keys` | **Tavily 多 API 密钥**（JSON 字符串数组；设置 → 扩展 → Tavily 密钥编辑，`PUT /api/settings` 保存后立即重建密钥池；见 §6.5） |
 
@@ -77,7 +76,6 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | 主对话 | 会话级指定（`session_models`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
 | 会话标题 | **标题模型**（`llm_title_model`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
 | 指令优化 | **优化模型**（`llm_polish_model`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
-| 代码定位 | **定位模型**（`llm_locate_model`）→ **无回落**（未绑定 / 绑定失效 = 没有可用模型，工具如实报错） |
 
 **为什么标题要单独一条链**：自动标题是每次新建会话都要跑一次的短输出调用，
 让它跑在用户为「写代码」选的（往往是最大最贵的）模型上，既慢又贵，而它只需要「读一句话、
@@ -93,12 +91,6 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 
 - **解析不报错，失效要可见**：候选模型被删/改名/未启用（`base_url` 为空）时**跳过并继续下一层**，
   同时把「哪个绑定没生效」记进 `GET /api/settings` 的 `model_purposes[].problems`（设置页「模型」的用途绑定行显示每个用途的实际生效模型、来源与 `problems`，将失效用途改回「跟随默认模型」即可清除；每个模型行也列出「被引用」用途）。
-
-**「代码定位」是整条链里唯一的例外：不回落默认模型。** 它供 `locate_code`（主模型的一次调用式代码定位）
-使用。定位子循环按设计跑在**便宜的小模型**上；落到默认模型（往往是最贵的那只）就等于
-拿主对话模型去跑一圈又一圈子循环。未绑定 / 绑定失效时 `resolve_model(Purpose::Locate)` 为空，
-工具直接如实报「还没绑定定位模型」——**不会回落**。设置页「模型 → 用途绑定」有「代码定位」下拉，
-未绑定时选项文案是「未绑定（不启用）」（不是「跟随默认模型」）。设计见 `docs/PLAN-locate-tool.md`。
 
 ### 1.1.2 思考等级（模型能力 × 发送格式）
 
@@ -978,55 +970,62 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 Zoo-Code `customModes` YAML 载体与导入/导出/删除端点已整份删除（2026-12 操作者要求）：
 `.yaml` / `.yml` 不再被装载；角色的增删改直接编辑该目录下的 `.md` 文件。
 
-**内置模式池**（随二进制发布，不可编辑）：
+**角色文件顶部元数据（frontmatter）**：`name` / `description` / `when_to_use` / `id` /
+`tools` / `dispatchable` / `team_tools` / `allowed_mcp_servers`（最小 YAML 骨架见基础规则
+`base/subagents.md`）。
 
-| id | 名称 | 定位 | 能力组（`groups`） | 入口（`entry`） | 可派发（`dispatchable`） |
+- **`tools`**：能力组清单，取代旧键 `groups`（`groups` 不再解析，**不保留旧键兼容**）。
+  取值 `read` / `edit` / `command` / `mcp` / `ask`；键缺省 = 不限制；显式 `tools:` / `tools: []` =
+  **没有工作区工具**。未知能力组告警后忽略，不静默放行。
+- **`dispatchable`**：缺省 **false**；只有显式 `true` 才可被 `request_teammate` 派成队友。
+- **`team_tools`**：缺省 **false**；只有显式 `true` 才下发队友六工具（`request_teammate` /
+  `assign_task` / `wait_teammate` / `get_teammate_transcript` / `list_teammates` /
+  `dismiss_teammate`）。
+- **`id`**：可选；写了必须与文件名一致（不一致告警并跳过该文件）。
+- **`allowed_mcp_servers` 按 server 精确过滤**（camelCase 别名 `allowedMcpServers` 也认）：
+  缺键 = 全部允许；`[]` = 一个都不允许；
+  `[github, fs]` = 只放行列出的 server。它同时作用于工具下发、能力清单里的 MCP 段、
+  执行期调用与 `mcp_reconnect` 的目标；插件工具不受它影响。
+
+**内置模式池**（随二进制发布，不可编辑，只剩 2 个）：
+
+| id | 定位 | tools（能力组） | 入口（`entry`） | 可派发（`dispatchable`） | 队友工具（`team_tools`） |
 | --- | --- | --- | --- | --- | --- |
-| `coder` | Coder | 通用执行者（默认）：最小修改、改完主动验证 | read / edit / command / mcp / ask | **是** | 是 |
-| `ask` | Ask | 只读问答：解释、比较、评审思路，不改工作区 | read / mcp / ask（**无 edit / command**） | **是** | **否**（队友会话没有提问通道） |
-| `orchestrator` | 编排者 | 任务路由与调度；不亲自承担大段编码 | read / edit / command / mcp / ask | **是** | **否**（队友会话不下发队友工具） |
-| `architect` | 首席架构师 | 契约、权衡、NFR、里程碑与回滚 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
-| `debug` | 调试专家 | 先复现、再二分、只做最小修复 | read / edit / command / mcp（**禁止提问**） | **是** | 是 |
-| `reviewer` | 审查员 | 只读审查，交付「会在哪里坏」 | read / command / mcp（**无 edit**） | 否 | 是 |
-| `researcher` | 研究员 | 只读取证，结论必须带证据 | read / command / mcp（**无 edit**） | 否 | 是 |
+| `coder` | 通用执行者（默认）：最小修改、改完主动验证 | read / edit / command / mcp / ask | **是**（唯一入口） | **否** | **是** |
+| `general-purpose` | 子代理专用（缺省派发）：自包含工程任务按最小改动做完并自验 | read / edit / command / mcp | 否 | **是** | 否 |
 
-   - `coder` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；其余六个住
+   - `coder` 的正文就是内置 Coder（`Default.md` + Coder 开篇）；`general-purpose` 住
      `crates/app/src/prompt/builtin/roles/`（一角色一份 `.md`，文件名即 id），
      **格式与用户角色文件完全一致**——想改就复制到 `<数据目录>/Agents/` 下改个 id。
-   - **领域专用角色不内置**：语言专项（AHK / Python）、提示词工程等角色已从内置池删除，
+   - **领域专用角色不内置**：语言专项（AHK / Python）、提示词工程等角色不内置，
      用户可在 `<数据目录>/Agents/` 下按需添加（旧 id `ahk` / `python` / `code` / `full-auto` /
      `system-prompt-for-engineers` 不再是保留名额，同名 `.md` 可直接被装载）。
-     内置池只保留通用工程角色，与主流 agent 产品的精简内置池（2~4 个通用角色）对齐。
+     内置池只保留 2 个通用角色（`coder` + `general-purpose`），与主流 agent 产品的精简内置池对齐。
    - **能力组只裁工作区能力与提问**：`read`（读文件 / 技能 / 命令定义）、`edit`（写 / 改文件）、
      `command`（执行命令与后台任务）、`mcp`（MCP / 插件 / `mcp_reconnect`），外加本仓的 `ask`（允许
-     `ask_user_question`）。`finish_task` / `todo_write` / 目标 / 队友这些宿主内在工具
-     **永不裁剪**——只读角色仍要能结单。`architect` / `debug` / `reviewer` /
-     `researcher` 的正文写了「绝对自包含、禁止提问」，所以没有 `ask` 组；
-     `coder`、`ask` 与 `orchestrator` 保留提问。判据在 `roles::ToolPolicy`，**装配期与执行期共用**：
-     不下发 + 幻觉调用也拒绝。
-   - **`groups` 的空集必须区分两种含义**：键完全不写 = 旧 `.md` 角色兼容（不限制）；
-     显式 `groups:` / `groups: []` = **没有工作区工具**（只派活的编排型角色的真实语义）。
-     只靠「数组为空」判断会把后者误读成「不限制」，等于给一个本该只派活的角色放开全部工具。
-     未知能力组告警后忽略，不静默放行。
-   - **`allowed_mcp_servers` 按 server 精确过滤**（camelCase 别名 `allowedMcpServers` 也认）：
-     缺键 = 全部允许；`[]` = 一个都不允许；
-     `[github, fs]` = 只放行列出的 server。它同时作用于工具下发、能力清单里的 MCP 段、
-     执行期调用与 `mcp_reconnect` 的目标；插件工具不受它影响。
-   - **`ask` 是本仓扩展组**：要让角色可以提问，就在 `groups` 里显式加 `ask`。
-     旧用户角色没有 `groups` 时仍然不限制（含提问）。
-   - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点；
-     已删除的旧内置 id 不再是保留名额，用户可用同名文件在 `Agents/` 下自行添加。
+     `ask_user_question`）。`finish_task` / `todo_write` / 目标这些宿主内在工具**永不裁剪**——
+     只读角色仍要能结单；队友六工具由 `team_tools` 单独控制（不看 `tools`）。
+     判据在 `roles::ToolPolicy`，**装配期与执行期共用**：不下发 + 幻觉调用也拒绝。
+   - **`tools` 的空集必须区分两种含义**：键完全不写 = 不限制；显式 `tools:` / `tools: []` =
+     **没有工作区工具**。只靠「数组为空」判断会把后者误读成「不限制」，
+     `ToolPolicy` 靠 `tools_declared` 区分两者（API 字段 `tools_declared`）。旧键 `groups` 不再被解析。
+   - **`ask` 是本仓扩展组**：要让角色可以提问，就在 `tools` 里显式加 `ask`；没有 `tools` 键时仍然
+     不限制（含提问）。
+   - **与内置 id 同名的用户文件会被忽略并告警**：内置 id 是回落与派发的锚点
+     （`coder` / `general-purpose`）；已删除的 6 个旧内置 id（`ask` / `orchestrator` / `architect` /
+     `debug` / `reviewer` / `researcher`）不再是保留名额，用户可用同名文件在 `Agents/` 下自行添加。
    - **没有解析层别名**：`prompt-engineer` 随领域角色一并删除；已删除角色需由用户
      在 `Agents/` 下按需重建。
    - **三套校验分开**：新建会话 / 全局默认只收**入口角色**（`roles::selectable_id`，
      传入非入口角色会返回 400 并说明它只能由 `request_teammate` 指定）；派发只收**可派发角色**
-     （`roles::dispatchable`，判据是 frontmatter 的 `dispatchable`，只有显式 `false` 生效）；
-     `roles::find` 回答「这个 id 存不存在」。三条**互不蕴含**：`orchestrator` 与 `ask`
-     能选不能派，reviewer / researcher 能派不能选。
+     （`roles::dispatchable`，判据是 frontmatter 的 `dispatchable`，缺省 false、只有显式 `true` 生效）；
+     `roles::find` 回答「这个 id 存不存在」。三条**互不蕴含**：内置 `coder` 能选不能派，
+     `general-purpose` 能派不能选；`request_teammate` 省略 `role` 时缺省派 `general-purpose`。
    - 用户放的 `.md` 都是入口角色（他写了它就是想能选到）。
 
-   - `GET /api/agents?session_id=` 给清单（每行带 `entry` / `selectable`）、全局默认与
-     本会话的 `session_selected` / `locked`；**带不存在的 `session_id` 回 404，读库失败回 500**
+   - `GET /api/agents?session_id=` 给清单（每行带 `entry` / `selectable` / `tools` / `tools_declared` /
+     `team_tools`）、全局默认与本会话的 `session_selected` / `locked`；
+     **带不存在的 `session_id` 回 404，读库失败回 500**
      （不得 200 默认角色）；
      `POST /api/agents/select` 带 `session_id` 改这一条会话，不带则改新会话的默认值；
      `GET /api/agents/:id/body` 取正文（含内置角色）。
@@ -1035,7 +1034,7 @@ Zoo-Code `customModes` YAML 载体与导入/导出/删除端点已整份删除�
      `<数据目录>/Agents/` 下的 `.md` 文件，下一次读取即生效。
    - **前端入口（两处，判据共用 `frontend/src/features/chat/role-menu.ts` 一份）**：
      ① **输入区「◈ 角色：<名称>」chip**（`frontend/src/features/chat/RoleMenu.tsx`，与「会话模型」chip 同形态）
-     打开向上展开的弹层：只列**入口角色**（`entry`/`selectable` 为 false 的专业角色不出现），当前项高亮标「当前」，
+     打开向上展开的弹层：只列**入口角色**（`general-purpose` 这类非入口角色不出现），当前项高亮标「当前」，
      行尾显示受限徽标（无工作区工具 / 无 MCP）或「外部」；点一行即 `POST /api/agents/select`（带 `session_id`，
      只改这一条会话）。已锁定的会话里所有行不可点、头部写明「本会话已开始，角色已锁定」，chip 读数带「· 已锁定」；
      底栏「⚙ 角色管理」跳设置 → 角色。清单只在弹层打开时拉（`GET /api/agents?session_id=`），不做常驻轮询。
@@ -1043,21 +1042,24 @@ Zoo-Code `customModes` YAML 载体与导入/导出/删除端点已整份删除�
      「看正文」（`GET /api/agents/:id/body`）、「选用」（带会话）/ 已锁提示、
      **「设为默认」**（不带 `session_id`，改新会话的起步身份，与「选用」是两条互不影响的写入）；
      非入口角色标「仅派发」且不给「选用」按钮。导入 YAML / 导出 / 外部角色删除入口已删除。
+     API 字段 `tools` / `tools_declared` 取代旧名 `groups` / `groups_declared`，另新增 `team_tools`。
    - **会话级且开口即锁**：首条 user 消息落库后切换返回 409——system 是请求的第一个 token，
      历史是在另一个身份下生成的。
    - 换角色只影响 `role`；规则 / 记忆 / 能力清单 / 环境照常注入，**没有东西能压过它**
      （工作区身份文件已删除）。**旧的成员子会话 / `team_*` 编排没有恢复**；当前有的是
-     `request_teammate` 队友分发（独立会话 + 六个工具 + 名册，见 §6.4），以及 `orchestrator`
-     作为入口角色使用这些工具。
+     `request_teammate` 队友分发（独立会话 + 六个工具 + 名册，见 §6.1），由 `team_tools: true` 的
+     角色使用（内置只有 `coder`）；`request_teammate` 省略 `role` 时缺省派 `general-purpose`。
 
 > 2026-11-28 的删除把「角色」与「团队编排」一起移除了；2026-11-29 只恢复角色这一半。
+> 2026-12-31 内置池收缩为 `coder` + `general-purpose` 两个（旧六个内置角色全删）。
 
 ## 2.10 旧的成员子会话与 `team_*` 编排（已移除）
 
 2026-11-28 已整份删除：旧成员子会话、`team_*` 工具、验收轮、团队配置表与编排端点。
-**当前不是「没有多角色协作」**：`request_teammate` / `assign_task` 等队友工具与 `orchestrator`
-入口角色仍在（见 §6.4），只是它们建立在**独立会话**上，不恢复旧的成员子会话树。
-角色选择仍是独立身份功能（§2.9），不等于编排。
+**当前不是「没有多角色协作」**：`request_teammate` / `assign_task` 等队友工具仍在（见 §6.1），
+由角色 frontmatter 的 `team_tools: true` 决定谁能用（内置只有 `coder`）；
+`request_teammate` 省略 `role` 时缺省派 `general-purpose`。它们建立在**独立会话**上，
+不恢复旧的成员子会话树。角色选择仍是独立身份功能（§2.9），不等于编排。
 遗留的历史表与列已随 2026-12 的 schema 重置一并移除（迁移基线 v1 起不再有它们）。
 
 ## 2.11 会话与工作区的命名

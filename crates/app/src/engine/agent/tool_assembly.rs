@@ -83,12 +83,6 @@ pub(crate) async fn build_tool_defs(
             .map(|r| crate::prompt::roles::ToolPolicy::for_role(&r))
             .unwrap_or_else(crate::prompt::roles::ToolPolicy::unrestricted);
         crate::tools::assembly::apply_role_policy(&mut defs, &policy);
-        // 一次性定位子会话（`locate_code` 的后端）：**只留最小工具集**（search_code /
-        // read_file / list_dir / finish_task）。不是「再裁一遍」——它不走主代理的工具面：
-        // 技能 / 命令 / MCP / 插件 / 目标 / 队友 这些定义对「找位置」没有用，只会撑大 schema。
-        if crate::engine::locate::is_locate_session(&state.db, sid) {
-            defs.retain(|d| crate::engine::locate::CHILD_TOOLS.contains(&d.name.as_str()));
-        }
     }
     (defs, skill_names, command_names)
 }
@@ -139,8 +133,6 @@ pub(crate) async fn assemble_tool_defs(
     let model_proposed_allowed = crate::engine::goal::settings::model_proposed_allowed(&state.db);
     crate::tools::assembly::append_goal_defs(&mut defs, goal_enabled, model_proposed_allowed);
     crate::tools::assembly::append_subagent_defs(&mut defs, can_dispatch.unwrap_or(true));
-    // 代码定位（`locate_code`）：与队友工具同一判据（主会话才下发；子代理会话看不见）。
-    crate::tools::assembly::append_locate_defs(&mut defs, can_dispatch.unwrap_or(true));
     // 队友会话**不下发**提问工具（判据 = `can_dispatch` 的反面，与上面共用同一个值）。
     // `session` 为 `None` 时整段跳过：无会话上下文的那份清单回答的是「有哪些能力」，
     // 不该因为「没有会话」就被当成队友会话而少列一个工具。

@@ -4,64 +4,68 @@
 //!
 //! 角色只回答「以什么身份答」：正文整份替换 `<role>`，规则 / 记忆 / 能力清单 / 环境照常注入
 //! （见 [`crate::prompt::identity`]）。它**不**带完整工具白名单，也不派生协作模式或成员会话；
-//! 可选的 `groups` 只裁工作区能力与提问。旧的成员子会话编排已删除，角色是那次删除里被
-//! 误伤、随后恢复的独立功能；队友分发（`request_teammate`）走独立会话，也不在此处。
+//! frontmatter 的 `tools` 只裁工作区能力与提问，`team_tools` 单独开关队友六工具。旧的成员
+//! 子会话编排已删除，角色是那次删除里被误伤、随后恢复的独立功能；队友分发（`request_teammate`）
+//! 走独立会话，也不在此处。
 //!
 //! # 载体
 //!
-//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`coder`（默认）、`ask`、
-//!   `orchestrator`、`architect`、`debug`、`reviewer`、`researcher`。前五个是**入口角色**
-//!   （能在新建会话 / 默认角色里选），最后两个只能靠 `request_teammate(role=…)` 进入——
-//!   审查与研究是「被调用的一次性职责」，出现在会话下拉里只会让用户误选一个读不了代码
-//!   的身份去写代码。`orchestrator` 与 `ask` 能选**不能派**（见下表三条判据）：前者被派
-//!   下来没有队友工具可用，后者没有提问通道。领域专用角色（语言 / 提示词工程等）不内置，
-//!   需要时由用户在 `<数据目录>/Agents/` 下按需添加。
-//! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id。
+//! - **内置角色池**（随二进制发布，见 [`BUILTINS`]）：`coder`（默认入口）与
+//!   `general-purpose`（缺省子代理，可派发）。`coder` 是**入口角色**（能在新建会话 / 默认角色里
+//!   选），不作为子代理派发；`general-purpose` 只靠 `request_teammate(role=…)` 进入、不能选中。
+//!   `coder` 的 `team_tools: true` 让它可以派队友；子代理缺省（省略 `role`）就是
+//!   `general-purpose`。领域专用角色（语言 / 提示词工程等）不内置，需要时由用户在
+//!   `<数据目录>/Agents/` 下按需添加。
+//! - 用户角色：`<数据目录>/Agents/*.md`，一个文件一个角色，文件名（去扩展名）就是 id；
+//!   frontmatter 可选 `id` 键，写了必须与文件名去 `.md` 一致（不一致告警并跳过该文件）。
 //!   放进去即可，下一次读取生效；没有热重载，也不需要重启。用户角色都是入口角色。
-//!   Zoo-Code `customModes` YAML 载体与导入/导出端点已整份删除（2026-12 操作者要求）：
-//!   `.yaml` / `.yml` 不再被装载。
+//!   Zoo-Code `customModes` YAML 载体与导入/导出端点已整份删除：`.yaml` / `.yml` 不再被装载。
 //!
 //! `coder` 的正文就是 [`crate::prompt::builtin::DEFAULT_ROLE`]（`Default.md` + Coder 开篇）；
-//! 其余六个住 `prompt/builtin/roles/<id>.md`，格式与用户角色文件**完全一致**——
-//! 用户想改就把那份复制到 `<数据目录>/Agents/` 下改（同名会被内置压掉，所以改个 id）。
+//! `general-purpose` 的正文住 `prompt/builtin/roles/general-purpose.md`，格式与用户角色文件
+//! **完全一致**——用户想改就把那份复制到 `<数据目录>/Agents/` 下改（同名会被内置压掉，所以改个 id）。
 //!
 //! # 三条判据必须分开
 //!
 //! | 用途 | 函数 | 判据来源 |
 //! | --- | --- | --- |
 //! | 设置页 / 新建会话选默认角色 | [`selectable_id`] | `entry`（内置 `Builtin::entry`，用户角色恒 true） |
-//! | 能不能被 `request_teammate(role=…)` 派成队友 | [`dispatchable`] | 角色文件 frontmatter 的 `dispatchable` |
+//! | 能不能被 `request_teammate(role=…)` 派成队友 | [`dispatchable`] | 角色文件 frontmatter 的 `dispatchable`（缺省 false，仅显式 true 为 true） |
 //! | 「这个 id 存在吗」 | [`find`] | 清单元数据 |
 //!
-//! **入口可选与可派发互不蕴含**，两个方向都有现成的反例：内置 `orchestrator` 是入口
-//! （能在新建会话里选）却**不可派发**（队友会话不下发队友工具，派它只能拿到一份没人执行的计划）；
-//! `reviewer` / `researcher` 相反，能派不能选（`architect` / `debug` 两边都能，`entry` 与
-//! 可派发各读自己的键）。所以三条判据各自读自己的来源，谁也不能拿另一条近似。
+//! **入口可选与可派发互不蕴含**：内置 `coder` 是入口角色却**不可派发**（不声明
+//! `dispatchable: true`，但它 `team_tools: true`——能派别人，不能作为子代理被派），
+//! `general-purpose` 相反：能派不能选。第三个独立开关 `team_tools`（缺省 false，仅显式 true
+//! 为 true）控制队友六工具是否下发；子代理会话因深度上限从来拿不到这六个工具。
+//! 所以三条判据各自读自己的来源，谁也不能拿另一条近似。
 //!
 //! 混成一套的后果两边都错：要么非入口角色出现在新建会话下拉里（用户会选），
-//! 要么派发时被拒（清单成空承诺），要么把 `orchestrator` 列进派发清单叫模型白跑一轮。
+//! 要么派发时被拒（清单成空承诺）。
 //!
 //! # 文件契约
 //!
 //! ```text
 //! ---
+//! id: example              # 可选；写了必须与文件名（去 .md）一致，不一致告警并跳过
 //! name: Example
 //! description: 一句话说明它适合什么任务
 //! when_to_use: 什么时候该用它
-//! groups: read, edit
+//! tools: read, edit        # 能力组；缺省=不限制，显式空=无工作区工具
+//! dispatchable: true       # 缺省 false；仅显式 true 可被 request_teammate 派发
+//! team_tools: false        # 缺省 false；仅显式 true 下发队友六工具
 //! ---
 //! 角色正文（整份替换 role）
 //! ```
 //!
-//! `name` / `description` / `when_to_use` / `dispatchable` / `groups` 都可省：`name` 缺省取
-//! 文件名，`description` 缺省取 `when_to_use` 的首行，`dispatchable` 缺省 `true`，`groups` 缺省
-//! 「不限制」（兼容旧角色）；显式写 `groups:` / `groups: []` 则是「没有工作区能力」
-//! （只保留宿主内在工具，任何工作区工具都不给）。
-//! `allowed_mcp_servers` 缺省 = 全部 MCP server；显式空列表 = 一个都不允许。
-//! `groups` 取值：`read` / `edit` / `command` / `mcp`，外加本仓的
-//! `ask`（是否允许 `ask_user_question`）。它只裁剪**工作区能力与提问**；
-//! `finish_task` / `todo_write` / 目标 / 队友这些宿主内在工具永不裁剪（否则一个只读角色
-//! 连任务都结不了）。
+//! `id` / `name` / `description` / `when_to_use` / `tools` / `dispatchable` / `team_tools` /
+//! `allowed_mcp_servers` 都可省：`id` 缺省取文件名，`name` 缺省取文件名，`description` 缺省取
+//! `when_to_use` 的首行，`tools` 缺省「不限制」（未写这个键的角色仍能用全部工作区工具），
+//! 显式写 `tools:` / `tools: []` 则是「没有工作区能力」（只保留宿主内在工具，任何工作区工具
+//! 都不给）。`dispatchable` 与 `team_tools` 缺省都是 `false`，只有显式 `true`（行内 `#` 注释
+//! 先剥掉再判）才生效。`allowed_mcp_servers` 缺省 = 全部 MCP server；显式空列表 = 一个都不允许。
+//! `tools` 取值：`read` / `edit` / `command` / `mcp` / `ask`（是否允许 `ask_user_question`）。
+//! 它只裁剪**工作区能力与提问**；`finish_task` / `todo_write` / 目标这些宿主内在工具永不裁剪；
+//! 队友六工具由 `team_tools` 单独控制。
 //! 正文为空、疑似二进制、读失败的文件**逐份跳过并告警**，绝不阻塞其它角色或任务执行。
 //!
 //! # 生效与锁定
@@ -92,6 +96,12 @@ use crate::platform::db::Db;
 /// 2026-12 操作者要求把默认角色整体绑定为 Coder，id 由 `worker` 改为 `coder`。
 /// 当前没有解析层别名（旧 `prompt-engineer` 随领域角色一并删除）。
 pub const DEFAULT_ID: &str = "coder";
+
+/// 缺省子代理（`request_teammate` 省略 `role` 时用的那个）的 id。
+///
+/// 它与 [`DEFAULT_ID`] 是两个角色：`coder` 是入口角色，不作为子代理派发；
+/// `general-purpose` 可派发、不能选中。
+pub const GENERAL_PURPOSE_ID: &str = "general-purpose";
 
 /// 内置默认角色的**显示名**。
 ///
@@ -145,14 +155,14 @@ impl ToolGroup {
         ToolGroup::Ask,
     ];
 
-    /// frontmatter `groups` 的取值（大小写不敏感）。未知值返回 `None`，由调用方告警后忽略。
+    /// frontmatter `tools` 的取值（大小写不敏感）。未知值返回 `None`，由调用方告警后忽略。
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "read" => Some(ToolGroup::Read),
             "edit" => Some(ToolGroup::Edit),
             "command" => Some(ToolGroup::Command),
             "mcp" => Some(ToolGroup::Mcp),
-            "ask" | "interaction" => Some(ToolGroup::Ask),
+            "ask" => Some(ToolGroup::Ask),
             _ => None,
         }
     }
@@ -187,33 +197,8 @@ const BUILTINS: &[Builtin] = &[
         entry: true,
     },
     Builtin {
-        id: "ask",
-        src: include_str!("builtin/roles/ask.md"),
-        entry: true,
-    },
-    Builtin {
-        id: "orchestrator",
-        src: include_str!("builtin/roles/orchestrator.md"),
-        entry: true,
-    },
-    Builtin {
-        id: "architect",
-        src: include_str!("builtin/roles/architect.md"),
-        entry: true,
-    },
-    Builtin {
-        id: "debug",
-        src: include_str!("builtin/roles/debug.md"),
-        entry: true,
-    },
-    Builtin {
-        id: "reviewer",
-        src: include_str!("builtin/roles/reviewer.md"),
-        entry: false,
-    },
-    Builtin {
-        id: "researcher",
-        src: include_str!("builtin/roles/researcher.md"),
+        id: GENERAL_PURPOSE_ID,
+        src: include_str!("builtin/roles/general-purpose.md"),
         entry: false,
     },
 ];
@@ -234,9 +219,13 @@ const DEFAULT_WHEN: &str =
 pub const EXAMPLE_FILE: &str = "example.md";
 
 pub const EXAMPLE: &str = r#"---
+id: example
 name: Example
 description: 示例角色；复制本文件改名，正文写这个角色该怎么想、怎么说话。
 when_to_use: 复制本文件改名后，改成这个角色适合什么任务、什么时候该派它。
+tools: read, edit, command, mcp
+dispatchable: true
+team_tools: false
 ---
 # Example
 
@@ -271,49 +260,76 @@ pub struct Role {
     pub when_to_use: String,
     /// 正文（已 trim）。整份替换 `role`。
     pub body: String,
-    /// `groups` 键是否被显式写出。
+    /// `tools` 键是否被显式写出。
     ///
-    /// **没写** = 不限制（旧 `.md` 兼容），**写了但为空** = 没有任何工作区能力
-    /// （只派活的编排型角色就是这种模式）。只靠 `groups.is_empty()` 会把后者误读成
-    /// 「不限制」，等于给一个本该只能派活的角色放开全部工具。
-    pub groups_declared: bool,
-    /// 能力组；`groups_declared == false` 时为空表示不限制，否则空表示禁止全部工作区工具。
-    pub groups: Vec<ToolGroup>,
+    /// **没写** = 不限制，**写了但为空** = 没有任何工作区能力
+    /// （只派活的角色就是这种模式）。只靠 `tools.is_empty()` 会把后者误读成
+    /// 「不限制」，等于给一个本该无工作区工具的角色放开全部工具。
+    pub tools_declared: bool,
+    /// 能力组；`tools_declared == false` 时为空表示不限制，否则空表示禁止全部工作区工具。
+    pub tools: Vec<ToolGroup>,
     /// MCP server 白名单：`None` = 全部 MCP server；`Some([])` = 一个都不允许。
     pub allowed_mcp_servers: Option<Vec<String>>,
     /// 随二进制发布（不在 `<数据目录>/Agents/` 里）。
     pub builtin: bool,
     /// 能否在「新建会话 / 默认角色」里被选中；非入口角色只能靠派发指定。
     pub entry: bool,
-    /// 能否被 `request_teammate(role=…)` 派成队友（frontmatter `dispatchable`，缺省 true）。
+    /// 能否被 `request_teammate(role=…)` 派成队友（frontmatter `dispatchable`，缺省 false，
+    /// 仅显式 true 为 true）。
     ///
-    /// 与 `entry` **互不蕴含**：`orchestrator` 能选不能派，reviewer / researcher 能派不能选。
+    /// 与 `entry` **互不蕴含**：`coder` 能选不能派，`general-purpose` 能派不能选。
     pub dispatchable: bool,
+    /// 是否下发队友六工具（frontmatter `team_tools`，缺省 false，仅显式 true 为 true）。
+    ///
+    /// 与 `dispatchable` 也是两件事：`coder` 可派队友（`team_tools: true`）却不能被派
+    /// （`dispatchable: false`）；`general-purpose` 正相反。
+    pub team_tools: bool,
     pub source: Option<PathBuf>,
 }
 
-/// frontmatter `dispatchable` 键的**唯一解析实现**（[`role_at`] 与 [`builtin_roles`] 共用）。
+/// frontmatter 布尔键的唯一解析实现：缺键 / 写错值一律 false，只有**显式 true**
+/// （行内 `#` 注释先剥掉）才是 true。
 ///
-/// 只有**显式** `false` 表示「不能作为队友派发」；缺键、写错值（`no` / 空串 / `0`）一律按
-/// 可派发处理。两条失败侧的代价不对称：多列一行只是清单多一行，而把一个真能派的角色
-/// 静默藏起来，模型就再也不会派它——没有人会发现少了一个选项。
-fn dispatchable_of(head: &str) -> bool {
-    // YAML 的**行内注释不是值的一部分**（`dispatchable: false # 靠多轮提问…`）。
+/// 两个键（`dispatchable` / `team_tools`）共用它：默认关闭是安全的一侧——
+/// 没声明要派发的角色不会被列进派发清单；没声明要队友工具的角色拿不到队友六工具。
+fn flag_true(head: &str, key: &str) -> bool {
+    // YAML 的**行内注释不是值的一部分**（`team_tools: true # 派队友`）。
     // `frontmatter::value` 的单行分支只做 trim + 去成对引号，不剥 `#`，所以不在这里截断的话，
-    // 一句注释就让 `false` 变成「不是 false」——保护静默失效，而界面上看不出来（2026-12 评审发现）。
-    let raw = crate::platform::frontmatter::value(head, "dispatchable").unwrap_or_default();
+    // 一句注释就让 `true` 变成「不是 true」——开关静默失效，而界面上看不出来。
+    let raw = crate::platform::frontmatter::value(head, key).unwrap_or_default();
     let value = raw.split('#').next().unwrap_or("").trim();
-    !value.eq_ignore_ascii_case("false")
+    value.eq_ignore_ascii_case("true")
 }
 
-/// frontmatter `groups` 键的唯一解析实现：`read, edit, command, mcp` 或 `[read, edit]`。
+/// frontmatter `dispatchable` 键的**唯一解析实现**（[`role_at`] 与 [`builtin_roles`] 共用）。
+fn dispatchable_of(head: &str) -> bool {
+    flag_true(head, "dispatchable")
+}
+
+/// frontmatter `team_tools` 键的**唯一解析实现**。
+fn team_tools_of(head: &str) -> bool {
+    flag_true(head, "team_tools")
+}
+
+/// frontmatter 可选 `id` 的校验：写了必须等于文件名（去 `.md`），否则调用方告警并跳过该文件。
 ///
-/// 空值 = **不限制**（不是「什么都不允许」）。旧角色没有这个键，把它们一夜变成只读是
-/// 一次静默的能力回收；「没写」与「写了四个组」必须同义，才能向后兼容。
-fn groups_of(head: &str) -> (Vec<ToolGroup>, bool) {
-    // 键存在但值为空（`groups:` / `groups: []`）= 显式声明「没有工作区能力」。
-    // 键完全不存在 = 旧角色兼容，不限制。
-    let Some(raw) = crate::platform::frontmatter::value(head, "groups") else {
+/// 返回 `Some(不一致的声明值)` 表示该跳过；未写或一致返回 `None`。
+fn id_mismatch(head: &str, stem: &str) -> Option<String> {
+    let raw = crate::platform::frontmatter::value(head, "id")?;
+    let declared = raw.split('#').next().unwrap_or("").trim();
+    if declared.is_empty() || declared == stem {
+        None
+    } else {
+        Some(declared.to_string())
+    }
+}
+
+/// frontmatter `tools` 键的唯一解析实现：`read, edit, command, mcp, ask` 或 `[read, edit]`。
+///
+/// 键不存在 = 不限制（未写这个键的角色仍能用全部工作区工具）；键存在但值为空
+/// （`tools:` / `tools: []`）= 显式声明「没有工作区能力」。旧键 `groups` 不再识别（无兼容层）。
+fn tools_of(head: &str) -> (Vec<ToolGroup>, bool) {
+    let Some(raw) = crate::platform::frontmatter::value(head, "tools") else {
         return (Vec::new(), false);
     };
     let value = raw.split('#').next().unwrap_or("").trim();
@@ -322,14 +338,14 @@ fn groups_of(head: &str) -> (Vec<ToolGroup>, bool) {
         .unwrap_or(value)
         .strip_suffix(']')
         .unwrap_or(value);
-    let mut groups = Vec::new();
+    let mut tools = Vec::new();
     for token in values(value) {
         match ToolGroup::parse(token) {
-            Some(group) => push_group_unique(&mut groups, group),
-            None => tracing::warn!(role_key = %token, "角色 groups 含未知能力组，已忽略"),
+            Some(group) => push_group_unique(&mut tools, group),
+            None => tracing::warn!(role_key = %token, "角色 tools 含未知能力组，已忽略"),
         }
     }
-    (groups, true)
+    (tools, true)
 }
 
 /// MCP server 白名单的 frontmatter 写法：
@@ -403,6 +419,15 @@ fn role_at(path: &Path) -> Option<Role> {
     }
     let text = read_role_text(path)?;
     let fm = crate::platform::frontmatter::split(&text);
+    if let Some(declared) = id_mismatch(fm.head, &id) {
+        tracing::warn!(
+            path = %path.display(),
+            file_stem = %id,
+            declared_id = %declared,
+            "角色 frontmatter id 与文件名不一致，已跳过"
+        );
+        return None;
+    }
     let body = fm.body.trim();
     if body.is_empty() {
         tracing::warn!(path = %path.display(), "角色正文为空，已跳过");
@@ -416,7 +441,7 @@ fn role_at(path: &Path) -> Option<Role> {
         .trim()
         .to_string();
     let when_to_use = when_to_use_of(fm.head);
-    let (groups, groups_declared) = groups_of(fm.head);
+    let (tools, tools_declared) = tools_of(fm.head);
     let allowed_mcp_servers = allowed_mcp_servers_of(fm.head);
     Some(Role {
         id,
@@ -428,13 +453,14 @@ fn role_at(path: &Path) -> Option<Role> {
         },
         when_to_use,
         body: body.to_string(),
-        groups_declared,
-        groups,
+        tools_declared,
+        tools,
         allowed_mcp_servers,
         builtin: false,
         // 用户放进去的 `.md` 就是入口：他写了它，就是想能在界面里选到。
         entry: true,
         dispatchable: dispatchable_of(fm.head),
+        team_tools: team_tools_of(fm.head),
         source: Some(path.to_path_buf()),
     })
 }
@@ -472,14 +498,15 @@ fn builtin_roles() -> Vec<Role> {
                     description: DEFAULT_DESC.to_string(),
                     when_to_use: DEFAULT_WHEN.to_string(),
                     body: crate::prompt::builtin::DEFAULT_ROLE.to_string(),
-                    groups_declared: true,
-                    groups: ToolGroup::ALL.to_vec(),
+                    tools_declared: true,
+                    tools: ToolGroup::ALL.to_vec(),
                     allowed_mcp_servers: None,
                     builtin: true,
                     entry: b.entry,
                     // `src` 为空的 `coder` 复用内置 Default 身份，没有自己的 frontmatter：
-                    // 通用执行者恒可派发。
-                    dispatchable: true,
+                    // 它是入口角色（不作为子代理派发），但开启队友工具（能派队友）。
+                    dispatchable: false,
+                    team_tools: true,
                     source: None,
                 };
             }
@@ -494,7 +521,7 @@ fn builtin_roles() -> Vec<Role> {
                 .trim()
                 .to_string();
             let when_to_use = when_to_use_of(fm.head);
-            let (groups, groups_declared) = groups_of(fm.head);
+            let (tools, tools_declared) = tools_of(fm.head);
             let allowed_mcp_servers = allowed_mcp_servers_of(fm.head);
             Role {
                 id: b.id.to_string(),
@@ -506,12 +533,13 @@ fn builtin_roles() -> Vec<Role> {
                 },
                 when_to_use,
                 body: fm.body.trim().to_string(),
-                groups_declared,
-                groups,
+                tools_declared,
+                tools,
                 allowed_mcp_servers,
                 builtin: true,
                 entry: b.entry,
                 dispatchable: dispatchable_of(fm.head),
+                team_tools: team_tools_of(fm.head),
                 source: None,
             }
         })
@@ -522,7 +550,7 @@ fn builtin_roles() -> Vec<Role> {
 /// 清单逐字节稳定是上游前缀缓存的前提。
 ///
 /// 与任一**内置 id** 同名的用户文件会被忽略并告警：内置 id 是回落与派发的锚点，
-/// 被外部文件占掉之后「选默认」或「派给 reviewer」就会指向一份可随时删除的正文。
+/// 被外部文件占掉之后「选默认」或「派给 general-purpose」就会指向一份可随时删除的正文。
 pub fn list() -> Vec<Role> {
     let mut out = builtin_roles();
     let mut user: Vec<Role> = std::fs::read_dir(root())
@@ -644,7 +672,7 @@ pub fn selected_id_checked(db: &Db) -> anyhow::Result<String> {
         Some(v) => {
             let v = canonical_id(&v);
             // 只认**入口**角色：settings 里的值可能是旧版写的，也可能被人手改过。
-            // 拿到一个非入口 id（例如 `reviewer`）就回落默认——全局默认角色是「新会话从哪个
+            // 拿到一个非入口 id（例如 `general-purpose`）就回落默认——全局默认角色是「新会话从哪个
             // 身份起步」，拿一个只能在派发时用的专业角色当默认，会让每个新会话都变成审查员。
             match list().into_iter().find(|r| r.id == v) {
                 Some(r) if r.entry => Ok(r.id),
@@ -683,7 +711,7 @@ pub fn ensure_example() {
     }
 }
 
-/// 角色能力策略：`groups` / MCP server 白名单 → 「这个工具能不能用」。
+/// 角色能力策略：`tools` / `team_tools` / MCP server 白名单 → 「这个工具能不能用」。
 mod policy;
 
 pub use policy::ToolPolicy;

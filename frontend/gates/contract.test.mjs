@@ -243,6 +243,8 @@ const CASES = [
     kind: 'json',
     min: 6,
   },
+  // 角色行：`tools` / `tools_declared` / `team_tools` 是 `row()` 的 json 键
+  //（旧名 `groups` / `groups_declared` 已改名）；改动 TS 字段这里按同表核对。
   {
     ts: 'AgentRow',
     label: 'routes/agents.rs::row（json 键）',

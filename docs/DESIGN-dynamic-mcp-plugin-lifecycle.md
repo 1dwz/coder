@@ -35,8 +35,8 @@ system + tools + messages
 1. 内置工具；
 2. 已连接 MCP server 的工具；
 3. 已连接 HTTP 插件的工具；
-4. 条件性内置工具（`use_skill` / `use_command` / `mcp_reconnect` / `todo_write` / `finish_task`，由 `tools::assembly::append_conditional_defs` 并入）；`engine/agent/tool_assembly.rs` 在装配期另追加 goal 工具（`append_goal_defs`）、队友工具（`append_subagent_defs`）、定位工具（`append_locate_defs`）并给队友会话裁剪 `ask_user_question`（`drop_ask_def_for_subagent`）；
-5. 进缓存前过两道门禁：`tools::assembly::apply_pipeline`（工作区只读回退：工作区目录不存在时剔除写类工具）与 `apply_role_policy`（角色 `groups` 能力组裁剪）；`build_tool_defs` 另做 locate 子会话的工具集裁剪。旧版曾另有 `apply_tool_policy` 按本工作区 `.coder/tools.json` 收窄，**该机制已于 2026-10-08 删除**。
+4. 条件性内置工具（`use_skill` / `use_command` / `mcp_reconnect` / `todo_write` / `finish_task`，由 `tools::assembly::append_conditional_defs` 并入）；`engine/agent/tool_assembly.rs` 在装配期另追加 goal 工具（`append_goal_defs`）、队友工具（`append_subagent_defs`）并给队友会话裁剪 `ask_user_question`（`drop_ask_def_for_subagent`）；
+5. 进缓存前过两道门禁：`tools::assembly::apply_pipeline`（工作区只读回退：工作区目录不存在时剔除写类工具）与 `apply_role_policy`（角色 `tools` 能力组裁剪）。旧版曾另有 `apply_tool_policy` 按本工作区 `.coder/tools.json` 收窄，**该机制已于 2026-10-08 删除**。
 
 **必须先排序再去重**（按 `name`，保留首次出现）：外部工具可能与内置或追加项同名，重复 name 会让上游以 400 `the tool name is invalid or duplicated` 拒收**整个请求**。排序同时使「保留哪一个」与调用方传入顺序无关（确定性输出），MCP server 连接完成顺序不同不会产生无意义的 schema 顺序变化。
 

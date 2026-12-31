@@ -129,6 +129,7 @@ export function Agents({ sessionId }: { sessionId: string | null }) {
               </div>
               {a.builtin ? <Badge>内置</Badge> : <Badge tone="ok">外部</Badge>}
               {cap ? <Badge tone="warn">{cap}</Badge> : null}
+              {a.team_tools === false ? <Badge tone="dim">无队友工具</Badge> : null}
               {entry ? null : <Badge tone="dim">仅派发</Badge>}
               {a.dispatchable === false ? <Badge tone="dim">不可派发</Badge> : null}
               <Button size="sm" tone="ghost" onClick={() => void openPeek(a.id)}>

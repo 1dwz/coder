@@ -10,7 +10,7 @@
 //!
 //! - **只动可压缩工具的结果**（[`is_compactable`]）：与 qwen 的 `COMPACTABLE_TOOLS` 同口径，
 //!   只动「取回来的背景数据」（`read_file` / `run_command` / `search_code` / `list_dir` /
-//!   `ahk_diagnostics` / `locate_code` 与全部 MCP / 插件工具）。`finish_task`（结论卡）、
+//!   `ahk_diagnostics` 与全部 MCP / 插件工具）。`finish_task`（结论卡）、
 //!   `ask_user_question`（用户回答）、`use_skill` / `use_command`（指令正文）、`todo_write`
 //!   这些**不是背景数据**，一律不动。
 //! - **只动旧结果**：最近 [`KEEP_RECENT_TOOL_RESULTS`] 条 tool 结果及其之后的消息全部保护。
@@ -49,7 +49,6 @@ const COMPACTABLE_TOOLS: &[&str] = &[
     "search_code",
     "run_command",
     "ahk_diagnostics",
-    "locate_code",
     // Tavily 网络检索：与 MCP 的 web 抓取同一类（大体积背景数据，可压缩）。
     // usage / feedback / keys_status 输出小且是「读数」而不是背景数据，不入表。
     "tavily_search",
@@ -406,7 +405,6 @@ mod tests {
             "search_code",
             "run_command",
             "ahk_diagnostics",
-            "locate_code",
         ] {
             assert!(is_compactable(n), "{n} 应可压缩");
         }
@@ -431,11 +429,6 @@ mod tests {
         assert!(!is_compactable("use_skill"));
         assert!(!is_compactable("use_command"));
         assert!(!is_compactable("wait_teammate"));
-        assert!(
-            is_compactable(crate::engine::locate::TOOL_NAME),
-            "locate_code 是数据类"
-        );
-        assert_eq!(crate::engine::locate::TOOL_NAME, "locate_code");
     }
 
     /// 判据：小输出（< `MIN_PRUNE_CHARS`）、非 JSON 正文、查不到工具名的结果都不动。

@@ -91,18 +91,26 @@ fn 派发者会话不存在时不回注也不建会话() {
 /// 派发可以指定角色：子会话的 `effective` 必须是它。
 ///
 /// 守的失败模式：`role` 参数写进了工具定义、却没人读——计划里写了、描述里写了，
-/// 实际影响为零，而调用方以为派给了审查员。
+/// 实际影响为零，而调用方以为派给了指定角色。
 ///
 /// 反向对照：把 `dispatch` 里那段 `session_roles::set` 删掉 → 本用例红
 /// （`effective` 会回落到全局默认 `coder`）。
 #[tokio::test]
 async fn 派发可指定角色且真的钉在子会话上() {
+    let _pin = crate::test_support::pin_data_dir("sub-role-custom");
     let (state, parent, dir) = with_parent("sub-role");
+    let root = crate::prompt::roles::root();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("probe.md"),
+        "---\nname: 探针执行者\ndispatchable: true\n---\n只做探针任务。\n",
+    )
+    .unwrap();
     let out = super::request(
         &state,
         &parent,
         0,
-        &json!({"task": "审一下这段代码的边界处理", "role": "reviewer"}),
+        &json!({"task": "干点活", "role": "probe"}),
     );
     assert_eq!(out["ok"], true, "派发应成功: {out}");
     let child = out["teammate"]["session_id"]
@@ -110,7 +118,7 @@ async fn 派发可指定角色且真的钉在子会话上() {
         .expect("缺 session_id");
     assert_eq!(
         crate::config::session_roles::effective(&state.db, child),
-        "reviewer",
+        "probe",
         "`effective` 是「子代理实际用谁」的唯一判据"
     );
     let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
@@ -122,7 +130,7 @@ async fn 派发可指定角色且真的钉在子会话上() {
 
 /// 未知角色必须 `ok:false` 并**列出可选项**，不许静默回落到默认。
 ///
-/// 回落是这里最坏的形态：「我派给了 reviewer，实际是 coder」，两边都看不出异常。
+/// 回落是这里最坏的形态：「我派给了 X，实际是 general-purpose」，两边都看不出异常。
 /// 反向对照：把 `dispatch` 里的 `exists` 校验删掉（直接采用传入 id）→ 本用例红。
 #[tokio::test]
 async fn 派发未知角色报错并列出可选() {
@@ -137,17 +145,16 @@ async fn 派发未知角色报错并列出可选() {
     let msg = out["error"].as_str().unwrap_or_default();
     assert!(msg.contains("nope"), "错误要点名用户给的那个 id: {msg}");
     assert!(
-        msg.contains("reviewer") && msg.contains("coder"),
+        msg.contains("general-purpose") && msg.contains("coder"),
         "错误里必须列出可选 id（模型据此改正，否则只能盲猜）: {msg}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 不可派发的角色（`orchestrator`）必须被拒，并列出**可派发**的 id + 替代动作。
+/// 不可派发的角色（入口角色 `coder`）必须被拒，并列出**可派发**的 id + 替代动作。
 ///
-/// 守的失败模式：把一份「不亲自写代码、全靠派活」的角色派下去，它没有队友工具，
-/// 产出是一份没人执行的计划，而父会话以为有人在干——两边都看不出异常。
-/// 静默回落成 `coder` 同样是错：「我派给了 X」与「实际在跑的是 Y」永远对不上号。
+/// 守的失败模式：`coder` 是入口角色，但 `dispatchable` 缺省 false（不作为子代理派发）；
+/// 静默回落成 `general-purpose` 同样是错：「我派给了 X」与「实际在跑的是 Y」永远对不上号。
 ///
 /// 反向对照（已实测）：把 `request` 里的 `Some(r) if !r.dispatchable =>` 分支删掉
 /// （退回只看 `find` 是否有结果）→ `ok` 变 true 并真的建出队友会话，第一条断言红。
@@ -158,7 +165,7 @@ async fn 不可派发的角色被拒并列出可派发清单() {
         &state,
         &parent,
         0,
-        &json!({"task": "干点活", "role": "orchestrator"}),
+        &json!({"task": "干点活", "role": "coder"}),
     );
     assert_eq!(out["ok"], false, "不可派发角色必须拒绝: {out}");
     assert!(
@@ -166,32 +173,27 @@ async fn 不可派发的角色被拒并列出可派发清单() {
         "拒绝必须发生在建会话之前（否则名册里会留下一个没人用的空队友）"
     );
     let msg = out["error"].as_str().unwrap_or_default();
-    assert!(
-        msg.contains("orchestrator"),
-        "错误要点名用户给的那个 id: {msg}"
-    );
+    assert!(msg.contains("coder"), "错误要点名用户给的那个 id: {msg}");
     assert!(
         msg.contains("不能作为队友派发"),
         "要说清是「不能这样用」而不是「不存在」: {msg}"
     );
-    for id in ["coder", "architect", "reviewer", "researcher"] {
-        assert!(
-            msg.contains(id),
-            "错误里必须列出可派发的 {id}（模型据此改正，否则只能盲猜）: {msg}"
-        );
-    }
-    // 可派发清单那一段里不得再出现 orchestrator 自己（错误开头当然要点它的名）。
+    assert!(
+        msg.contains("general-purpose"),
+        "错误里必须列出可派发的 general-purpose（模型据此改正，否则只能盲猜）: {msg}"
+    );
+    // 可派发清单那一段里不得再出现 coder 自己（错误开头当然要点它的名）。
     let list_part = msg.split("可派发的角色：").nth(1).unwrap_or_default();
     assert!(
-        !list_part.is_empty() && !list_part.contains("orchestrator"),
-        "可派发清单里不得再出现 orchestrator 自己: {msg}"
+        !list_part.is_empty() && !list_part.contains("coder"),
+        "可派发清单里不得再出现 coder 自己: {msg}"
     );
     // 反证：同一夹具下派可派发角色仍然成功——拒绝只针对投放判据，不是把派发整体关掉。
     let ok = super::request(
         &state,
         &parent,
         0,
-        &json!({"task": "干点活", "role": "architect"}),
+        &json!({"task": "干点活", "role": "general-purpose"}),
     );
     assert_eq!(ok["ok"], true, "可派发角色不该被拦: {ok}");
     let run_id = ok["teammate"]["run_id"].as_str().expect("缺 run_id");
@@ -199,27 +201,30 @@ async fn 不可派发的角色被拒并列出可派发清单() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 不指定角色 = 内置默认（`coder`），**并钉住**（不是「跟随全局默认」）。
+/// 不指定角色 = 缺省子代理（`general-purpose`），**并钉住**（不是「跟随全局默认」）。
 ///
-/// 为什么是内置默认而不是继承父会话角色：入口角色只有通用执行者与编排者，
-/// 继承会让「编排者派出的子代理也自以为在编排」，而 `MAX_DEPTH` 只拦得住第二轮。
-///
-/// 反向对照（实测）：把 `bind` 整段删掉（不写绑定）→ 本用例红。
-/// 用例特意先把**全局默认**改成 `orchestrator`：不钉住时子代理会跟着变成 orchestrator，
+/// 反向对照（实测）：把 `bind` 改成 `None`（不写绑定）→ 本用例红。
+/// 用例特意先把**全局默认**改成 `coder`：不钉住时子代理会跟着变成 coder，
 /// 差异因此可见——这也是本用例存在的理由（固定值断言本身在两种实现下都可能绿）。
 #[tokio::test]
-async fn 派发不指定角色就是内置默认() {
+async fn 派发不指定角色就是缺省子代理并钉住() {
     let (state, parent, dir) = with_parent("sub-role-default");
-    crate::prompt::roles::select(&state.db, "orchestrator").expect("设为编排者失败");
+    crate::prompt::roles::select(&state.db, crate::prompt::roles::DEFAULT_ID)
+        .expect("设为入口默认角色失败");
     let out = super::request(&state, &parent, 0, &json!({"task": "干点活"}));
     assert_eq!(out["ok"], true, "派发应成功: {out}");
     let child = out["teammate"]["session_id"]
         .as_str()
         .expect("缺 session_id");
     assert_eq!(
+        out["teammate"]["role"],
+        crate::prompt::roles::GENERAL_PURPOSE_ID,
+        "缺省 role 是 general-purpose"
+    );
+    assert_eq!(
         crate::config::session_roles::effective(&state.db, child),
-        crate::prompt::roles::DEFAULT_ID,
-        "缺省角色必须是内置默认，且不能被全局默认带走"
+        crate::prompt::roles::GENERAL_PURPOSE_ID,
+        "缺省角色必须是 general-purpose，且不能被全局默认（coder）带走"
     );
     let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
     state.runs.request_cancel(run_id);
@@ -230,7 +235,7 @@ async fn 派发不指定角色就是内置默认() {
 #[tokio::test]
 async fn 续接在同一子会话里承接历史() {
     let (state, parent, dir) = with_parent("team-continue");
-    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let name = idle["teammate"]["name"].as_str().expect("缺 name");
     let child = idle["teammate"]["session_id"]
         .as_str()
@@ -296,7 +301,7 @@ async fn 续接在同一子会话里承接历史() {
     );
     assert_eq!(
         crate::config::session_roles::effective(&state.db, child),
-        "coder",
+        "general-purpose",
         "续接不能改变角色绑定"
     );
     state.runs.request_cancel(&run2.id);
@@ -354,7 +359,7 @@ async fn 运行中插话并进当前那一轮而不是新建一轮() {
 #[tokio::test]
 async fn 空闲时插话被拒并指路到普通派活() {
     let (state, parent, dir) = with_parent("sub-insert-idle");
-    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let name = idle["teammate"]["name"].as_str().expect("缺 name");
     let child = idle["teammate"]["session_id"]
         .as_str()

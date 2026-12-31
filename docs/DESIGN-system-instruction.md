@@ -144,8 +144,9 @@ rules/builtin/base/*.md            基础规则（BaseSystemRules）：rules / d
                                    agents-md / subagents / tools 六份，进 system 的 base 段，**先于角色**
 prompt/builtin/Default.md          Coder 身份正文（人格 + 工程准则 + 角色锚定）——**只装人格与工作方式**，
                                    角色文件整份替换它
-prompt/builtin/roles/*.md          内置模式池（ask / 架构 / 调试 / 编排 / 审查 / 研究）：
-                                   身份正文 + `when_to_use` + `groups`；领域角色由用户在 Agents/ 自建
+prompt/builtin/roles/*.md          内置模式池里其余角色（只剩 `general-purpose`：非入口、可派发）：
+                                   身份正文 + frontmatter 元数据（tools / dispatchable / team_tools /
+                                   allowed_mcp_servers）；领域角色由用户在 Agents/ 自建
 prompt/builtin/mechanism.md        规则 / 记忆 / 知识库 / 命令的机制说明（{{ mechanism }}，进 rules 段末尾）
 DEFAULT_ROLE                       一段 Coder 开篇 + Default.md
 SYSTEM_PARTS / SYSTEM_TEMPLATE       装配段（六个标签：base / role / rules / memory / capabilities / env）；生产逐段渲染
@@ -330,15 +331,19 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 内置 Default 是「人格 + Coder 工程准则」；基础规则独立住在 base 段（先于角色），
 所以换角色不会把它们一起换掉（见 §5）。
 
-**角色的边界**：角色换 `role` 的正文，并可用 `groups` 声明**工作区能力组**
-（`read` / `edit` / `command` / `mcp`）与 `ask`（是否允许 `ask_user_question`）；它仍不创建
-成员会话、不派生子系统。能力组只裁工作区工具与提问，`finish_task` / `todo_write` / 目标 /
-队友这些宿主内在工具永不裁剪。
+**角色的边界**：角色换 `role` 的正文，并用 frontmatter 元数据声明能力与角色属性：
+`tools`（能力组 `read` / `edit` / `command` / `mcp` / `ask`；取代旧 `groups`，不保留旧键兼容；
+缺省 = 不限制，显式空 = 没有工作区工具）、`dispatchable`（缺省 false，显式 true 才可被
+`request_teammate` 派发）、`team_tools`（缺省 false，显式 true 才可用队友六工具）、
+`id`（可选，写了须与文件名一致，不一致告警跳过）、`allowed_mcp_servers`。角色仍不创建
+成员会话、不派生子系统。`tools` 只裁工作区工具与提问，`finish_task` / `todo_write` / 目标
+这些宿主内在工具永不裁剪。
 角色是身份**唯一**的可配置载体，按会话生效与锁定。
 
 **YAML 载体已删除**（2026-12 操作者要求）：`<数据目录>/Agents/` 只装载 `.md`；
 Zoo-Code `customModes` 解析（原 `roles/import.rs`）、导入/导出/删除端点与
-`fileRegex` 路径级限制一并移除。`ask` 是独立内置入口模式；
+`fileRegex` 路径级限制一并移除。内置池只剩两个角色（`coder` 唯一入口 + `general-purpose`
+可派发），`ask` / `orchestrator` / `architect` / `debug` / `reviewer` / `researcher` 六个旧内置角色已删；
 当前没有解析层别名（旧 `prompt-engineer` 已删除），清单里只出现真实角色 id。
 
 ### 7.3 不重建旧 `mode` / 多角色轴
@@ -346,7 +351,8 @@ Zoo-Code `customModes` 解析（原 `roles/import.rs`）、导入/导出/删除�
 旧的多模式系统已于 2026-10-22 整份删除（见 §9）；API 请求里早已没有 `mode` 字段（`ChatReq` 只有 `session_id` / `content` / `images`）。
 旧的成员子会话、`team_*` 工具、验收轮与编排端点已于 2026-11-28 整份删除；**它们没有恢复**。
 当前存在的是另一条通道：`request_teammate` 把任务派给**独立会话**里的队友，带自己的六个
-工具与名册（`DESIGN-subagent.md`）；`orchestrator` 是能使用这些工具的入口角色。**角色本身是
+工具与名册（`DESIGN-subagent.md`）；队友六工具由 `team_tools: true` 的角色使用（内置只有 `coder`），
+`request_teammate` 省略 `role` 时缺省派 `general-purpose`。**角色本身是
 2026-11-29 恢复的独立功能**（那次删除误伤了它）：一个 `.md` 换 `role`，可切换、按会话锁定。
 界面上的「角色」仍只指这份身份，不等于旧团队配置。
 
@@ -405,7 +411,7 @@ Zoo-Code `customModes` 解析（原 `roles/import.rs`）、导入/导出/删除�
 - `GET /api/prompt?cwd=|session_id=`：主 agent 的 system + 首轮上下文 + `role_source`
   （**恒为字符串，不会是空串**：内置档是 `内置 ` + `roles::DEFAULT_NAME`，即 `内置 Coder`，
   自定义角色是 `角色 <id>`）。响应还带 `sections`：各段字符数，主会话第一段恒为 `base`
-  （定位子会话走最小 system，是 `role` + `env`；模板写坏退回兜底时是单段 `skeleton`）。
+  （模板写坏退回兜底时是单段 `skeleton`）。
 
 `GET /api/prompt` 与运行**同源**：直接调 `engine::agent::build_system_prompt`，
 不另写装配，避免「预览说一套、实际发一套」。无 `session_id` 时没有「会话归属」可查：

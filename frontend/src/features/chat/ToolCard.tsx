@@ -41,7 +41,6 @@ const META: Record<string, { icon: string; verb: string }> = {
   write_file: { icon: '✎', verb: '写入文件' },
   edit_file: { icon: '✎', verb: '编辑文件' },
   search_code: { icon: '⌕', verb: '搜索代码' },
-  locate_code: { icon: '⌕', verb: '定位代码' },
   read_file: { icon: '▤', verb: '读取文件' },
   list_dir: { icon: '▤', verb: '浏览目录' },
   todo_write: { icon: '☑', verb: '更新待办' },

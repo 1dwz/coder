@@ -6,8 +6,8 @@
  * 组件只负责摆放。
  *
  * 三条口径都来自后端，不在前端另立一套：
- * - **能不能选** = `entry`（`prompt::roles::selectable_id` 只收入口角色；`reviewer` /
- *   `researcher` 只能由 `request_teammate(role=…)` 进入）。`selectable` 是同一个事实的旧字段名。
+ * - **能不能选** = `entry`（`prompt::roles::selectable_id` 只收入口角色；非入口的
+ *   `general-purpose` 只能由 `request_teammate(role=…)` 进入）。`selectable` 是同一个事实的旧字段名。
  * - **当前是谁** = 带会话时读 `session_selected`（会话绑定），否则读 `selected`（全局默认）。
  *   两者都由服务端算（`config::session_roles::effective`），前端不拿 `default` 标记猜——
  *   那个标记说的是「全局默认」，在会话里可能与实际生效的角色不是同一个。
@@ -40,11 +40,11 @@ export function roleHint(a: AgentRow): string {
 /**
  * 能力受限徽标（只报「比不限制少了什么」，不重复罗列全部能力组）。
  *
- * `groups_declared=false` 才是「不限制」；显式 `groups: []` 是「没有工作区工具」——
+ * `tools_declared=false` 才是「不限制」；显式 `tools: []` 是「没有工作区工具」——
  * 只看数组为空会把后者误读成不限制（后端 `ToolPolicy` 就是靠这个键区分的）。
  */
 export function capsLabel(a: AgentRow): string | null {
-  if (a.groups_declared && (a.groups ?? []).length === 0) return '无工作区工具'
+  if (a.tools_declared && (a.tools ?? []).length === 0) return '无工作区工具'
   if (a.allowed_mcp_servers && a.allowed_mcp_servers.length === 0) return '无 MCP'
   return null
 }

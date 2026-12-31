@@ -1,4 +1,4 @@
-//! 给定角色，这个工具能不能用：能力组裁剪、MCP server 白名单与宿主内在工具。
+//! 给定角色，这个工具能不能用：能力组裁剪、MCP server 白名单、队友工具开关与宿主内在工具。
 //!
 //! 为什么单独一个文件：`roles.rs` 回答「角色从哪来、怎么选」，本节回答「这份角色允许
 //! 模型做什么」。两者的改动理由完全不同——那边随文件格式与选择链调整，这边随能力语义
@@ -8,21 +8,23 @@
 
 use super::{Role, ToolGroup};
 
-/// 角色能力策略：把 `groups` 翻译成「这个工具能不能用」。
+/// 角色能力策略：把 `tools` / `team_tools` / MCP 白名单翻译成「这个工具能不能用」。
 ///
-/// **只有工作区能力与提问受组约束**。宿主内在工具（结单 / 待办 / 目标 / 队友）永不裁剪：
-/// 一个 `groups: read` 的审查员如果连 `finish_task` 都拿不到，任务只能跑到超时；而它
-/// 本来也不会写文件。两者不是同一种权限，不能共用一张白名单。
+/// **只有工作区能力与提问受 `tools` 约束**；宿主内在工具（结单 / 待办 / 目标）永不裁剪；
+/// 队友六工具（[`TEAM_TOOLS`]）由 `team_tools` 单独开关（缺省 false）。三者不是同一种权限，
+/// 不能共用一张白名单。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPolicy {
     /// 生效角色 id（只用于拒绝文案，让模型知道「是谁的契约」拒绝了它）。
     role: String,
-    /// `groups` 是否被显式声明；false = 旧角色兼容（不限制）。
-    groups_declared: bool,
+    /// `tools` 是否被显式声明；false = 未写这个键（不限制工作区能力）。
+    tools_declared: bool,
     /// 声明的工作区能力组。
-    groups: Vec<ToolGroup>,
+    tools: Vec<ToolGroup>,
     /// MCP server 白名单；None = 全部，Some([]) = 一个都不允许。
     allowed_mcp_servers: Option<Vec<String>>,
+    /// 是否允许队友六工具（角色 `team_tools`，缺省 false）。
+    team_tools: bool,
 }
 
 impl ToolPolicy {
@@ -30,18 +32,21 @@ impl ToolPolicy {
     pub fn unrestricted() -> Self {
         Self {
             role: String::new(),
-            groups_declared: false,
-            groups: Vec::new(),
+            tools_declared: false,
+            tools: Vec::new(),
             allowed_mcp_servers: None,
+            // 没有角色上下文 = 不做角色契约限制（与 tools 的「未声明」同一取向）。
+            team_tools: true,
         }
     }
 
     pub fn for_role(role: &Role) -> Self {
         Self {
             role: role.id.clone(),
-            groups_declared: role.groups_declared,
-            groups: role.groups.clone(),
+            tools_declared: role.tools_declared,
+            tools: role.tools.clone(),
             allowed_mcp_servers: role.allowed_mcp_servers.clone(),
+            team_tools: role.team_tools,
         }
     }
 
@@ -57,18 +62,23 @@ impl ToolPolicy {
     }
 
     pub fn allows(&self, tool: &str) -> bool {
+        // 队友六工具由 `team_tools` 单独开关（缺省 false）：它们不是宿主内在工具，
+        // 一个不负责派活的角色（包括子代理）拿不到它们。
+        if TEAM_TOOLS.contains(&tool) {
+            return self.team_tools;
+        }
         if HOST_INTRINSIC.contains(&tool) {
             return true;
         }
-        // 旧 `.md` 角色没有 groups 键：保持「不限制」，不能把兼容层变成静默的能力回收。
-        if !self.groups_declared {
+        // 未写 `tools` 键的角色：不限制工作区能力（不把可选键变成静默的能力回收）。
+        if !self.tools_declared {
             return true;
         }
         let Some(group) = tool_group(tool) else {
             // 动态注册工具没有组语义：它们不是工作区能力，默认放行。
             return true;
         };
-        if !self.groups.contains(&group) {
+        if !self.tools.contains(&group) {
             return false;
         }
         if group == ToolGroup::Mcp {
@@ -84,10 +94,18 @@ impl ToolPolicy {
         if self.allows(tool) {
             return None;
         }
+        // 队友工具被角色契约关掉时，原因必须点名 team_tools（而不是说缺某个能力组——
+        // 那会让模型去改一个根本无关的字段）。
+        if TEAM_TOOLS.contains(&tool) {
+            return Some(format!(
+                "角色 `{}` 未开启 `team_tools`（缺省关闭），因此拒绝调用队友工具 `{tool}`。这是角色契约的硬限制；需要派队友请让操作者换一个开启 `team_tools` 的角色。",
+                self.role
+            ));
+        }
         // 组已放行、但 `allowedMcpServers` 排除了这个 server：原因必须说清是哪条限制，
         // 不能回报成「缺少 mcp 组」（那会让模型去改一个根本不缺的组）。
         if let Some(server) = mcp_server_of(tool) {
-            if self.groups_declared && self.groups.contains(&ToolGroup::Mcp) {
+            if self.tools_declared && self.tools.contains(&ToolGroup::Mcp) {
                 let allowed = self
                     .allowed_mcp_servers
                     .as_ref()
@@ -107,13 +125,13 @@ impl ToolPolicy {
         }
         let group = tool_group(tool)?;
         let allowed = self
-            .groups
+            .tools
             .iter()
             .map(|g| g.as_str())
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!(
-            "角色 `{}` 的能力组是 [{allowed}]，不含 `{}` 组，因此拒绝调用 `{tool}`。             这是角色契约的硬限制；需要该能力时请让操作者换一个包含 `{}` 的角色，             或把任务拆给具备该能力的队友。",
+            "角色 `{}` 的 `tools` 是 [{allowed}]，不含 `{}` 组，因此拒绝调用 `{tool}`。这是角色契约的硬限制；需要该能力时请让操作者换一个包含 `{}` 的角色，或把任务拆给具备该能力的队友。",
             self.role,
             group.as_str(),
             group.as_str()
@@ -164,16 +182,24 @@ fn mcp_server_of(tool: &str) -> Option<String> {
     .map(|(server, _)| server)
 }
 
-/// 宿主内在工具：与「改工作区」无关，任何角色都必须保留。
+/// 宿主内在工具：与「改工作区」无关，任何角色都必须保留（队友工具**不在**此列，
+/// 它们由 `team_tools` 单独开关）。
 ///
 /// 名单是**白名单**：新增内置工具默认按工作区能力归类，`pipeline::MUTATING_TOOLS` 与
-/// `roles::tests` 的两条清单用例会把「新工具忘了归类」变成红色。
+/// `roles::tests` 的清单用例会把「新工具忘了归类」变成红色。
 const HOST_INTRINSIC: &[&str] = &[
     "todo_write",
     "finish_task",
     "get_goal",
     "propose_goal",
     "update_goal",
+];
+
+/// 队友六工具：与宿主内在工具分开，由角色的 `team_tools` 单独开关（缺省 false）。
+///
+/// 子代理会话因深度上限从来不会拿到它们（下发侧由 `can_dispatch` 判），角色层的这六个
+/// 开关回答的是「这个角色是否负责派队友」——入口角色 `coder` 开启，子代理 `general-purpose` 关闭。
+pub(super) const TEAM_TOOLS: &[&str] = &[
     "request_teammate",
     "assign_task",
     "wait_teammate",
@@ -194,7 +220,7 @@ fn tool_group(tool: &str) -> Option<ToolGroup> {
         "read_file" | "list_dir" | "search_code" | "ahk_diagnostics" | "use_skill"
         | "use_command" => Some(ToolGroup::Read),
         // Tavily 网络查询：只读类（webs 检索 / 提取正文），归 read 组——
-        // 具 read 组的角色（含 ask / researcher / reviewer）可用，显式空 groups 仍拿不到。
+        // 具 read 组的角色可用，显式空 tools 仍拿不到。
         "tavily_search" | "tavily_extract" | "tavily_crawl" | "tavily_map" | "tavily_research"
         | "tavily_usage" | "tavily_feedback" | "tavily_keys_status" => Some(ToolGroup::Read),
         "ask_user_question" => Some(ToolGroup::Ask),

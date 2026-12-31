@@ -2,7 +2,7 @@
 //!
 //! - `GET  /api/agents?session_id=` → `{ root, selected, session_selected?, locked?, agents[] }`
 //! - `POST /api/agents/select`       → `{ selected }`
-//! - `GET  /api/agents/:id/body`     → `{ id, name, description, when_to_use, groups, body, source }`
+//! - `GET  /api/agents/:id/body`     → `{ id, name, description, when_to_use, tools, tools_declared, team_tools, allowed_mcp_servers, builtin, entry, selectable, source, body }`
 //!
 //! 带 `session_id` = 改这一条会话的绑定（会话已开口则 409）；不带 = 改新会话的默认值。
 //! 两者分开写入：旧实现两条路径都先写全局，于是「在 A 会话里换个角色」会悄悄换掉以后
@@ -29,14 +29,15 @@ fn row(role: &crate::prompt::roles::Role, selected: &str) -> serde_json::Value {
         // 完整的「何时使用」正文：设置页只放一行，但前端/调试接口需要能拿到全文。
         "when_to_use": role.when_to_use,
         // 能力组（`read` / `edit` / `command` / `mcp` / `ask`）。
-        // `groups_declared=false` 才是「不限制」；显式 `groups: []` 是「没有工作区能力」。
-        "groups": role.groups.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
-        "groups_declared": role.groups_declared,
+        // `tools_declared=false` 才是「不限制」；显式 `tools: []` 是「没有工作区能力」。
+        "tools": role.tools.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+        "tools_declared": role.tools_declared,
+        // 角色契约的队友六工具开关（缺省 false）。
+        "team_tools": role.team_tools,
         // MCP server 白名单：null = 全部，[] = 一个都不允许。
         "allowed_mcp_servers": role.allowed_mcp_servers,
         // `selectable` = 「能在新建会话 / 默认角色里选」，与 `entry` 同一个事实（两字留给旧前端）。
-        // 审查 / 研究角色**不是入口**——它们靠派发进入，出现在下拉里只会让用户选一个
-        // 「只能看」的身份去写代码。
+        // `general-purpose` 不是入口——它靠派发进入，出现在下拉里只会让用户选一个子代理身份。
         "selectable": role.entry,
         "entry": role.entry,
         "dispatchable": role.dispatchable,
@@ -164,10 +165,11 @@ pub(in crate::api::routes) async fn agent_body(
         "name": role.name,
         "description": role.description,
         "when_to_use": role.when_to_use,
-        "groups": role.groups.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
-        "groups_declared": role.groups_declared,
+        "tools": role.tools.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+        "tools_declared": role.tools_declared,
+        "team_tools": role.team_tools,
         "allowed_mcp_servers": role.allowed_mcp_servers,
-        // 以前这里对非默认角色硬编码 `false`：内置 `reviewer` 的正文页于是会说
+        // 以前这里对非默认角色硬编码 `false`：内置角色的正文页于是会说
         // 「不是内置」——两个字段各写一份判断，漂移时界面自洽而事实错。
         "builtin": role.builtin,
         "entry": role.entry,

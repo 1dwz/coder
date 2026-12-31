@@ -1,13 +1,13 @@
 ## 子代理文件标准
 
 ### Team gate: write the decision before you touch the workspace
-Applies only to a session whose tool list contains `request_teammate` **and** that has `edit` or `command` tools. Exempt: read-only sessions without `edit`/`command` (e.g. `ask`, 入口角色，不可派发) — answer from your own reading, and the `M1` cap below does not apply; a read-only role that really needs to dispatch still writes the line. Teammate sessions have no teammate tools and do not run this gate.
+Applies only to a session whose tool list contains `request_teammate` **and** that has `edit` or `command` tools. Exempt: read-only sessions without `edit`/`command` (e.g. a read-only role that has no write or command tools) — answer from your own reading, and the `M1` cap below does not apply; a read-only role that really needs to dispatch still writes the line. Teammate sessions have no teammate tools and do not run this gate.
 
 Before the first workspace tool call of a task (read, search, list, edit, write, run a command, any workspace MCP tool), the first line of your visible reply is one decision line — no reasoning, no meta commentary:
 - `组队判定：派 — 角色：一句分工` → call `request_teammate` in the same turn.
 - `组队判定：不派 — 类别：一句理由` → only for one of the closed classes below.
 
-One task = one user message: a new user turn needs a fresh line; steps in the same turn do not repeat it. Decide from the request and the facts in front of you — never read first to find out whether the job is big: if you cannot name the exact file, edit or command from the request and what you already have, the job is not minimal, so dispatch (`researcher` for evidence, an implementer for the unit).
+One task = one user message: a new user turn needs a fresh line; steps in the same turn do not repeat it. Decide from the request and the facts in front of you — never read first to find out whether the job is big: if you cannot name the exact file, edit or command from the request and what you already have, the job is not minimal, so dispatch (`general-purpose` or another dispatchable role).
 
 | Class | Applies when | Cap |
 |---|---|---|
@@ -22,11 +22,11 @@ Dispatch when any of these holds — none needs reading the code first:
 
 | Trigger | Dispatch |
 |---|---|
-| exact file, edit or command not namable before touching the workspace | `researcher` for evidence, or the fitting implementer role |
-| several unfamiliar files, call chains or upstream docs | `researcher`, keep your own part moving |
+| exact file, edit or command not namable before touching the workspace | `general-purpose` for the unit |
+| several unfamiliar files, call chains or upstream docs | `general-purpose` for evidence, keep your own part moving |
 | ≥2 write domains sharing no files | one teammate per domain, parallel, contract agreed first |
-| data, auth or another irreversible path; >2 files or >1 edit call per file | `reviewer` over the finished diff after your verification |
-| ≥2 mutually exclusive designs, wrong pick expensive | `architect` for the trade-off before any code |
+| data, auth or another irreversible path; >2 files or >1 edit call per file | a separate `general-purpose` teammate to review the finished diff after your verification |
+| ≥2 mutually exclusive designs, wrong pick expensive | a `general-purpose` teammate to compare the trade-offs before any code |
 | same mechanical edit across many sites | one teammate, one dispatch, one report |
 
 ### Teammate invariants
@@ -36,21 +36,43 @@ Dispatch when any of these holds — none needs reading the code first:
 - A dispatch returns a handle, not a result: send the work, do your own part, then collect (`wait_teammate` for the result; `list_teammates` / `dismiss_teammate` manage the roster); never dispatch and sit idle.
 
 ### File and metadata
-One role per markdown file; the file stem is the role id (`architect.md` → `architect`). Frontmatter keys the host parses:
+One role per markdown file; the file stem is the role id (`example.md` → `example`). An optional frontmatter `id` must match that stem; a mismatch warns and the file is skipped. Frontmatter keys the host parses:
 
 | Key | Meaning |
 |---|---|
+| `id` | optional; when present it must equal the file stem (filename without `.md`); a mismatch warns and the file is skipped; omitted → file name |
 | `name` | display name; empty → file name |
 | `description` | one-line "when to dispatch this role", falling back to the first line of `when_to_use`; put the trigger here, not the title |
 | `when_to_use` (alias `whenToUse`) | longer routing note in the role list and preview |
-| `groups` | capability groups `read` / `edit` / `command` / `mcp`, plus ask (`ask_user_question`; alias interaction). Omitted → unrestricted; `groups:` / `groups: []` → no workspace capability. Trims only workspace tools and questioning — `finish_task`, `todo_write`, goals, teammate tools are host-intrinsic, never trimmed |
+| `tools` | capability groups `read` / `edit` / `command` / `mcp` / `ask` (`ask_user_question`). Omitted → unrestricted; `tools:` / `tools: []` → no workspace capability. Trims only workspace tools and questioning — `finish_task`, `todo_write`, goals are host-intrinsic, never trimmed; teammate tools are governed by `team_tools` |
 | `allowed_mcp_servers` (alias `allowedMcpServers`) | MCP allow-list; omitted → all, `[]` → none |
-| `dispatchable` | only when explicitly `false` (trailing `#` comment ignored): out of the dispatch list, dispatch fails with a reason — the role needs what a teammate session lacks (question channel, teammate tools) |
+| `dispatchable` | defaults to `false`; only explicit `true` (trailing `#` comment ignored) puts the role in the dispatch list for `request_teammate(role=…)` |
+| `team_tools` | defaults to `false`; only explicit `true` (trailing `#` comment ignored) grants the six teammate tools (`request_teammate`, `assign_task`, `wait_teammate`, `list_teammates`, `get_teammate_transcript`, `dismiss_teammate`); teammate sessions never get them (depth limit 1) |
 
-Unknown keys ignored. Built-in roles (`architect`, `ask`, `debug`, `orchestrator`, `reviewer`, `researcher`) all carry `## 职责边界`, `## 输入契约`, `## 输出契约`. `orchestrator` and `ask` are not dispatchable (入口角色，不可派发); `architect`, `debug` and the default `coder` are; a user role meant for dispatch uses the same three-section shape. Built-in roles ship with the host — a user file with the same id is ignored.
+Minimal role file skeleton (built-in reference):
+
+```text
+---
+id: my-role
+name: My Role
+description: One-line trigger: when to dispatch this role
+when_to_use: Longer routing note for the role list and preview
+tools: read, edit, command, mcp
+dispatchable: true
+team_tools: false
+---
+## 职责边界
+...
+## 输入契约
+...
+## 输出契约
+...
+```
+
+Unknown keys ignored. The built-in dispatchable role is `general-purpose`; `coder` is the default entry role (入口角色，不可派发) and is never dispatched as a teammate. Built-in roles carry `## 职责边界`, `## 输入契约`, `## 输出契约`. A user role meant for dispatch uses the same three-section shape. Built-in roles ship with the host — a user file with the same id is ignored.
 
 ### 职责边界
-Each sub-agent does only its own part: the architect writes no implementation code, the reviewer is read-only, the researcher never modifies the subject. State the boundary in the role file; never leave it to the dispatcher.
+Each sub-agent does only its own part: a planner writes no implementation code, a reviewer is read-only, a researcher never modifies the subject. State the boundary in the role file; never leave it to the dispatcher.
 
 ### 输入契约
 - Dispatch body is self-contained: goal, scope, constraints, acceptance criteria, what to report. A same-task continuation may refer to the teammate's own prior work; never assume it saw the parent conversation.

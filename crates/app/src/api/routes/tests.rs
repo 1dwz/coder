@@ -2178,8 +2178,8 @@ async fn 内置角色的显示名在清单与正文两处一致() {
     )
     .await;
     let body = crate::test_support::json_body(resp).await;
-    // 按 id 找，不按「第一个 builtin」找：内置角色池现在有十二个（2026-12），
-    // 清单按 id 排序，第一个是 `architect`——「第一个内置」不再是 `coder`。
+    // 按 id 找，不按「第一个 builtin」找：内置角色池有两个（coder / general-purpose），
+    // 清单按 id 排序，第一个是 `coder`，但按 id 找不依赖排序变化。
     let builtin = body["agents"]
         .as_array()
         .unwrap()
@@ -2208,6 +2208,106 @@ async fn 内置角色的显示名在清单与正文两处一致() {
         body["name"], builtin["name"],
         "正文页与下拉清单的显示名必须一致，否则改名会漏掉一处而无人发现"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 角色端点的新 DTO 契约：`tools` / `tools_declared` / `team_tools`，
+/// 旧 `groups` / `groups_declared` 不再下发；内置池只有 coder 与 general-purpose。
+///
+/// 反向对照：把 `row()` 里的 `tools_declared` 改回 `groups_declared` → 本用例红；
+/// 把 `team_tools` 写死为 true → general-purpose 的断言红。
+#[tokio::test]
+async fn 角色端点下发tools与team_tools且旧字段不再出现() {
+    let _pin = crate::test_support::pin_data_dir("agents-dto");
+    let (state, dir) = crate::test_support::state("agents-dto");
+
+    let resp = crate::api::routes::agents::list_agents(
+        State(state.clone()),
+        Query(crate::api::routes::agents::AgentsQuery::default()),
+    )
+    .await;
+    let body = crate::test_support::json_body(resp).await;
+    let agents = body["agents"].as_array().expect("agents 必须是数组");
+    let builtin: Vec<&str> = agents
+        .iter()
+        .filter(|a| a["builtin"] == serde_json::json!(true))
+        .map(|a| a["id"].as_str().expect("缺 id"))
+        .collect();
+    assert_eq!(
+        builtin,
+        vec![
+            crate::prompt::roles::DEFAULT_ID,
+            crate::prompt::roles::GENERAL_PURPOSE_ID
+        ],
+        "内置池 2 项，按 id 排序"
+    );
+    for a in agents {
+        assert!(a.get("tools").is_some(), "行必须带 tools 字段: {a}");
+        assert!(
+            a.get("tools_declared").is_some(),
+            "行必须带 tools_declared 字段: {a}"
+        );
+        assert!(
+            a.get("team_tools").is_some(),
+            "行必须带 team_tools 字段: {a}"
+        );
+        assert!(
+            a.get("groups").is_none() && a.get("groups_declared").is_none(),
+            "旧字段 groups / groups_declared 不再下发: {a}"
+        );
+    }
+    let coder = agents
+        .iter()
+        .find(|a| a["id"] == serde_json::json!(crate::prompt::roles::DEFAULT_ID))
+        .expect("缺 coder 行");
+    assert_eq!(
+        coder["tools"],
+        serde_json::json!(["read", "edit", "command", "mcp", "ask"]),
+        "coder 全部能力组"
+    );
+    assert_eq!(coder["tools_declared"], serde_json::json!(true));
+    assert_eq!(
+        coder["team_tools"],
+        serde_json::json!(true),
+        "coder 开启队友工具"
+    );
+    assert_eq!(
+        coder["dispatchable"],
+        serde_json::json!(false),
+        "coder 不可派发"
+    );
+    assert_eq!(coder["entry"], serde_json::json!(true));
+
+    let gp = agents
+        .iter()
+        .find(|a| a["id"] == serde_json::json!(crate::prompt::roles::GENERAL_PURPOSE_ID))
+        .expect("缺 general-purpose 行");
+    assert_eq!(
+        gp["tools"],
+        serde_json::json!(["read", "edit", "command", "mcp"]),
+        "general-purpose 四个能力组（无 ask）"
+    );
+    assert_eq!(gp["tools_declared"], serde_json::json!(true));
+    assert_eq!(gp["team_tools"], serde_json::json!(false));
+    assert_eq!(gp["dispatchable"], serde_json::json!(true));
+    assert_eq!(gp["entry"], serde_json::json!(false));
+    assert_eq!(gp["selectable"], serde_json::json!(false));
+
+    let resp = crate::api::routes::agents::agent_body(
+        State(state.clone()),
+        axum::extract::Path(crate::prompt::roles::GENERAL_PURPOSE_ID.to_string()),
+    )
+    .await;
+    let body = crate::test_support::json_body(resp).await;
+    assert_eq!(body["tools"], gp["tools"], "正文页与清单的 tools 一致");
+    assert_eq!(body["tools_declared"], serde_json::json!(true));
+    assert_eq!(body["team_tools"], serde_json::json!(false));
+    assert!(
+        body.get("groups").is_none() && body.get("groups_declared").is_none(),
+        "正文页也不得再带 groups / groups_declared: {body}"
+    );
+    assert!(!body["body"].as_str().unwrap_or_default().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2608,9 +2708,16 @@ async fn 设置视图带出各用途的生效模型与来源() {
     assert_eq!(chat["source"], "default");
     assert_eq!(
         body["model_purposes"].as_array().unwrap().len(),
-        4,
-        "四条用途：主对话 + 会话标题 + 指令优化 + 代码定位"
+        3,
+        "三条用途：主对话 + 会话标题 + 指令优化"
     );
+    let kinds: Vec<&str> = body["model_purposes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["kind"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(kinds, vec!["chat", "title", "polish"], "用途视图恰为三条");
 
     // 引用表：删除提示据此生成（少一项就会出现「删了才发现某用途指向它」）
     assert_eq!(body["model_references"]["默认"][0], "默认模型");
@@ -2627,19 +2734,6 @@ async fn 设置视图带出各用途的生效模型与来源() {
     assert_eq!(title["configured"], false);
     assert_eq!(title["effective"], "默认", "未绑定时生效值就是默认模型");
     assert_eq!(title["source"], "default", "来源必须如实说是「默认模型」");
-
-    // 代码定位这一行是解析链里**唯一不回落默认模型**的用途：未绑定时生效值为空
-    // （工具那边据此如实报「未绑定定位模型」），不是默认模型。
-    let locate = body["model_purposes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["kind"] == "locate")
-        .expect("用途视图必须含代码定位这一行（否则设置页里没有它的绑定入口）");
-    assert_eq!(locate["bound"], "");
-    assert_eq!(locate["configured"], false);
-    assert_eq!(locate["effective"], "", "定位未绑定时不回落默认模型");
-    assert_eq!(body["llm_locate_model"], "");
 
     // 思考可选项与降级状态由后端下发（前端不硬编码等级表/格式表）
     assert_eq!(body["thinking"]["levels"][0], "off");
@@ -2681,7 +2775,6 @@ async fn 改模型不得静默重置默认模型() {
             goal_model_proposed: None,
             llm_title_model: None,
             llm_polish_model: None,
-            llm_locate_model: None,
             model_sync_interval_secs: None,
             model_sync_ignored: None,
             model_sync_removed: None,
@@ -2787,7 +2880,6 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             goal_model_proposed: None,
             llm_title_model: None,
             llm_polish_model: None,
-            llm_locate_model: None,
             model_sync_interval_secs: None,
             model_sync_ignored: None,
             model_sync_removed: None,
@@ -2854,7 +2946,6 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             goal_model_proposed: None,
             llm_title_model: None,
             llm_polish_model: None,
-            llm_locate_model: None,
             model_sync_interval_secs: None,
             model_sync_ignored: Some(Vec::new()),
             model_sync_removed: None,
@@ -3023,7 +3114,6 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         goal_model_proposed: None,
         llm_title_model: None,
         llm_polish_model: None,
-        llm_locate_model: None,
         model_sync_interval_secs: None,
         model_sync_ignored: None,
         model_sync_removed: None,
@@ -3104,7 +3194,6 @@ async fn 标题模型可写可读且不影响默认模型() {
             goal_model_proposed: None,
             llm_title_model: title.map(str::to_string),
             llm_polish_model: None,
-            llm_locate_model: None,
             model_sync_interval_secs: None,
             model_sync_ignored: None,
             model_sync_removed: None,
@@ -4037,7 +4126,6 @@ async fn 目标设置写入并回显归一值() {
                 goal_model_proposed: proposed.map(str::to_string),
                 llm_title_model: None,
                 llm_polish_model: None,
-                llm_locate_model: None,
                 model_sync_interval_secs: None,
                 model_sync_ignored: None,
                 model_sync_removed: None,
@@ -4104,7 +4192,6 @@ async fn tavily密钥写入设置表并立即重建池() {
         goal_model_proposed: None,
         llm_title_model: None,
         llm_polish_model: None,
-        llm_locate_model: None,
         model_sync_interval_secs: None,
         model_sync_ignored: None,
         model_sync_removed: None,

@@ -59,7 +59,6 @@ pub use transcript::transcript;
 use transcript::{TRANSCRIPT_DEFAULT_LINES, TRANSCRIPT_MAX_LINES, TRANSCRIPT_MIN_LINES};
 /// `wait_teammate` 的有界等待与交付（从本文件切出，见其模块文档）。
 mod wait;
-pub(crate) use wait::is_terminal;
 pub use wait::wait;
 
 /// 申请队友工具名。
@@ -209,7 +208,7 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         .filter(|s| !s.is_empty())
     {
         Some(id) => id.to_string(),
-        None => crate::prompt::roles::DEFAULT_ID.to_string(),
+        None => crate::prompt::roles::GENERAL_PURPOSE_ID.to_string(),
     };
     // 先规范成**规范 id**（去首尾空白）：绑定与回执里不带空白。
     let role = match crate::prompt::roles::find(&role) {
@@ -223,12 +222,10 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
                 "error": format!("角色 `{role}` 不存在。可选：{}", ids.join(" / ")),
             });
         }
-        // **「存在」不等于「能当队友」**：`orchestrator` 与靠多轮提问工作的用户角色都是入口角色，
-        // 但队友会话既不下发队友工具（深度上限 1）、也没有向操作者提问的通道。派下去只会
-        // 产出一份没人执行的计划，而两边都看不出异常（父会话以为有人在做）。
-        //
-        // 拒绝必须列出**可派发**的 id 并给出替代动作：静默回落成 `coder` 会让
-        // 「我派给了 X」与「实际在跑的是 Y」永远对不上号。
+        // **「存在」不等于「能当队友」**：入口角色 `coder` 与未声明 `dispatchable: true` 的
+        // 用户角色都不可派发（frontmatter `dispatchable` 缺省 false）。拒绝必须列出**可派发**的
+        // id 并给出替代动作：静默回落成 `general-purpose` 会让「我派给了 X」与「实际在跑的是 Y」
+        // 永远对不上号。
         Some(r) if !r.dispatchable => {
             let ids: Vec<String> = crate::prompt::roles::dispatchable()
                 .into_iter()
@@ -295,13 +292,9 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
             return json!({ "ok": false, "error": format!("创建队友会话失败: {e}") });
         }
     };
-    // 先钉住身份，再建任务：第一轮 system 就是按这个角色构建的。
-    let bind = if role == crate::prompt::roles::DEFAULT_ID {
-        None
-    } else {
-        Some(role.as_str())
-    };
-    if let Err(e) = crate::config::session_roles::set(&state.db, &child.id, bind) {
+    // 先钉住身份，再建任务：第一轮 system 就是按这个角色构建的。缺省子代理 `general-purpose`
+    // 也显式绑定，不跟随之后改动的全局默认。
+    if let Err(e) = crate::config::session_roles::set(&state.db, &child.id, Some(role.as_str())) {
         tracing::error!(child = %child.id, role = %role, "队友角色绑定失败: {e:#}");
         drop_fresh_teammate(state, &child.id);
         return json!({

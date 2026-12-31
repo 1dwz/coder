@@ -24,7 +24,6 @@ const PURPOSE_LABEL: Record<string, string> = {
   chat: '主对话',
   title: '会话标题',
   polish: '指令优化',
-  locate: '代码定位',
 }
 
 function blankModel(): ModelCfg {
@@ -120,18 +119,14 @@ export function Models() {
   }
 
   const setPurpose = async (
-    kind: 'llm_title_model' | 'llm_polish_model' | 'llm_locate_model',
+    kind: 'llm_title_model' | 'llm_polish_model',
     model: string,
   ) => {
     setBusy(`purpose:${kind}`)
     setErr(null)
     try {
       await api.saveSettings(
-        kind === 'llm_title_model'
-          ? { llm_title_model: model }
-          : kind === 'llm_polish_model'
-            ? { llm_polish_model: model }
-            : { llm_locate_model: model },
+        kind === 'llm_title_model' ? { llm_title_model: model } : { llm_polish_model: model },
       )
       reload()
       say(model ? `已绑定 ${PURPOSE_LABEL[kind] ?? kind} → ${model}` : `已清除 ${PURPOSE_LABEL[kind] ?? kind} 的绑定`)
@@ -238,9 +233,7 @@ export function Models() {
                     ? 'llm_title_model'
                     : p.kind === 'polish'
                       ? 'llm_polish_model'
-                      : p.kind === 'locate'
-                        ? 'llm_locate_model'
-                        : null
+                      : null
                 return (
                   <div key={p.kind} className="modelrow" style={{ borderTop: '1px solid var(--line)' }}>
                     <div className="modelrow__main">
@@ -263,10 +256,7 @@ export function Models() {
                         disabled={busy === `purpose:${key}`}
                         onChange={(e) => void setPurpose(key, e.target.value)}
                       >
-                        {/* 代码定位没有「跟随默认模型」：未绑定就是没有可用模型（Purpose::Locate 只有自己一层）。 */}
-                        <option value="">
-                          {p.kind === 'locate' ? '未绑定（不启用）' : '跟随默认模型'}
-                        </option>
+                        <option value="">跟随默认模型</option>
                         {models.map((m) => (
                           <option key={m.name} value={m.name}>
                             {m.name}

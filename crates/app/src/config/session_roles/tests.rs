@@ -97,7 +97,7 @@ fn 兜底回收只剔掉指向已删会话的绑定() {
     let s1 = db.create_session("D:/ws").unwrap();
     let s2 = db.create_session("D:/ws").unwrap();
     set(&db, &s1.id, Some("coder")).unwrap();
-    set(&db, &s2.id, Some("orchestrator")).unwrap();
+    set(&db, &s2.id, Some("general-purpose")).unwrap();
 
     // s2 被删（模拟另一条删除路径没清绑定）
     db.delete_session(&s2.id).unwrap();

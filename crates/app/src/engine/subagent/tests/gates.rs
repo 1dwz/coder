@@ -190,17 +190,51 @@ async fn 无会话上下文的预览也列可派发角色() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 「可派发的角色」段**只列真能派的**：`orchestrator` 是入口角色（能在新建会话里选），
-/// 但它被派下来没有队友工具可用（深度上限 1 靠「队友会话不下发队友工具」实现）——
-/// 列进这一段的后果模型真的会去派它，换回一份没人执行的计划。
+/// `team_tools=false` 的角色契约不列「可派发的角色」段：与 `request_teammate` 的下发门同判据。
+///
+/// 守的失败模式：主会话绑了一个没开 team_tools 的角色，工具集里没有 `request_teammate`，
+/// 上下文却仍然指着清单叫模型去派——一份空承诺。
+///
+/// 反向对照：把 `system_assembly` 里的 `&& policy.allows(REQUEST_TOOL)` 删掉 → 本用例红。
+#[tokio::test]
+async fn team_tools关闭时能力段不列可派发角色() {
+    let _pin = crate::test_support::pin_data_dir("sub-role-caps-team-off");
+    let (state, parent, dir) = with_parent("sub-role-caps-team-off");
+    let cwd = state.db.get_session(&parent).unwrap().unwrap().cwd;
+    crate::config::session_roles::set(
+        &state.db,
+        &parent,
+        Some(crate::prompt::roles::GENERAL_PURPOSE_ID),
+    )
+    .unwrap();
+    let caps =
+        crate::engine::agent::capabilities_text(&cwd, state.as_ref(), Some(&parent), "").await;
+    assert!(
+        !caps.contains("可派发的角色"),
+        "team_tools=false 的角色契约不得在上下文里列可派发角色: {caps}"
+    );
+    // 反证：绑回 team_tools=true 的 coder 后这段又出现——拒绝只针对开关，不是把清单关掉。
+    crate::config::session_roles::set(&state.db, &parent, Some(crate::prompt::roles::DEFAULT_ID))
+        .unwrap();
+    let caps =
+        crate::engine::agent::capabilities_text(&cwd, state.as_ref(), Some(&parent), "").await;
+    assert!(
+        caps.contains("## 可派发的角色"),
+        "team_tools=true 的 coder 应重新看到清单: {caps}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 「可派发的角色」段**只列真能派的**：`coder` 是入口角色但不可派发，
+/// 列进这一段的后果模型真的会去派它，换回一个拒绝。
 ///
 /// 守的失败模式（已由实测渲染文本确认）：这段原本把 `roles::list()` 全部塞进去，
-/// `orchestrator` 与三个专业角色并列，而它们在这一形态下地位并不相同。
+/// `coder` 与可派发角色并列。
 ///
 /// 反向对照（已实测）：把 `system_assembly` 里的 `crate::prompt::roles::dispatchable()` 改回
-/// `crate::prompt::roles::list()` → 第一条断言红（段里又出现 `- orchestrator`）。
+/// `crate::prompt::roles::list()` → 第一条断言红（段里又出现 `- coder`）。
 #[tokio::test]
-async fn 可派发的角色段不含编排者() {
+async fn 可派发的角色段不含入口角色coder() {
     let _pin = crate::test_support::pin_data_dir("sub-role-caps");
     let (state, parent, dir) = with_parent("sub-role-caps");
     let cwd = state.db.get_session(&parent).unwrap().unwrap().cwd;
@@ -221,15 +255,13 @@ async fn 可派发的角色段不含编排者() {
         .map(|l| l.split('（').next().unwrap_or_default())
         .collect();
     assert!(
-        !listed.contains(&"orchestrator"),
-        "不可派发的角色不得进这一段的清单（模型会照它派）: {seg}"
+        !listed.contains(&"coder"),
+        "不可派发的入口角色 coder 不得进这一段的清单（模型会照它派）: {seg}"
     );
-    for id in ["coder", "architect", "reviewer", "researcher"] {
-        assert!(
-            listed.contains(&id),
-            "可派发的 {id} 必须仍在清单里（否则模型再也派不到它）: {seg}"
-        );
-    }
+    assert!(
+        listed.contains(&"general-purpose"),
+        "可派发的 general-purpose 必须仍在清单里（否则模型再也派不到它）: {seg}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -237,7 +269,7 @@ async fn 可派发的角色段不含编排者() {
 #[tokio::test]
 async fn 忙队友拒绝派活且返回run_id() {
     let (state, parent, dir) = with_parent("team-busy");
-    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let name = idle["teammate"]["name"].as_str().expect("缺 name");
     let child = idle["teammate"]["session_id"]
         .as_str()
@@ -280,7 +312,7 @@ async fn 忙队友拒绝派活且返回run_id() {
 #[tokio::test]
 async fn 忙回执的teammate字段指向同一个活跃任务() {
     let (state, parent, dir) = with_parent("team-busy-shape");
-    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let name = idle["teammate"]["name"].as_str().expect("缺 name");
     let child = idle["teammate"]["session_id"].as_str().expect("缺 id");
     let run = state
@@ -305,7 +337,7 @@ async fn 忙回执的teammate字段指向同一个活跃任务() {
         "要给出该活跃 run 的真实 status: {busy}"
     );
     assert_eq!(busy["teammate"]["name"], name, "{busy}");
-    assert_eq!(busy["teammate"]["role"], "coder", "{busy}");
+    assert_eq!(busy["teammate"]["role"], "general-purpose", "{busy}");
     state.runs.request_cancel(&run.id);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -325,7 +357,7 @@ async fn 忙回执的teammate字段指向同一个活跃任务() {
 #[test]
 fn 竞态兜底回执与先判忙同形() {
     let (state, parent, dir) = with_parent("team-busy-fill");
-    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let child = state
         .db
         .get_session(idle["teammate"]["session_id"].as_str().expect("缺 id"))
@@ -337,7 +369,7 @@ fn 竞态兜底回执与先判忙同形() {
         .expect("建活跃 run 失败");
     // 只给 `start_task` 在竞态路径上会返回的那三个键。
     let mut err = json!({ "ok": false, "busy": true, "run_id": run.id });
-    super::fill_busy_teammate(&state, &child, "coder", &mut err);
+    super::fill_busy_teammate(&state, &child, "general-purpose", &mut err);
     assert_eq!(err["ok"], false, "兜底不得把「忙」改写成成功: {err}");
     assert_eq!(
         err["teammate"]["run_id"], run.id,
@@ -348,7 +380,7 @@ fn 竞态兜底回执与先判忙同形() {
         "要给出该活跃 run 的真实 status: {err}"
     );
     assert_eq!(err["teammate"]["session_id"], child.id, "{err}");
-    assert_eq!(err["teammate"]["role"], "coder", "{err}");
+    assert_eq!(err["teammate"]["role"], "general-purpose", "{err}");
     state.runs.request_cancel(&run.id);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -462,10 +462,6 @@ fn 模型可见文字不得提到本机不存在的工具与能力() {
             format!("{:?}", crate::engine::goal::tools::tool_defs(true)),
         ),
         (
-            "locate.rs::tool_defs".into(),
-            format!("{:?}", crate::engine::locate::tool_defs()),
-        ),
-        (
             "commands.rs::tool_def".into(),
             crate::prompt::commands::tool_def().to_string(),
         ),

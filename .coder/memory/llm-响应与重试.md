@@ -227,12 +227,6 @@ summary: 溢出识别必须排除限流（误判会永久改掉活动上下文�
 
 - **现象**：同一次 run 的**第 2 次** LLM 请求几乎总是不命中（网关日志 `—` / 库里 `cache_read_tokens=0`），
   第 3 次起才开始命中。
-- **实测两组（每轮 prompt / cache_read）**：
-  - 定位子会话（最小 system，SenseNova 6.8 Flash Lite）：3506 → 0；4024 → 0；4837 → **2048**。
-  - 主会话（deepseek-flash，~70 K system）：37612 → **22528**（部分）；38147 → **37632**（≈上一轮全量）。
+- **实测（每轮 prompt / cache_read）**：主会话（deepseek-flash，~70 K system）：37612 → **22528**（部分）；38147 → **37632**（≈上一轮全量）。
 - **主会话第 2 次只命中一部分是设计**：轮边界 `hits.refresh` 见 touched 命中规则 `globs` 变多 →
   `build_system_text` 重渲染 system（把新命中的规则正文注进去）→ 前缀从变化点断开，只缓存到断点前。
-- **定位子会话的第 2 次 0 命中不是我们的前缀变了**：最小 system 731 字符不变、工具 4 件不变，
-  prompt 增长恰好等于 assistant tool_call + 工具结果（+518）。是网关的缓存策略 / 块粒度（第 3 次才给 2048）。
-- 注意：`build_system_text`（轮边界重渲染 / 模型热切换的整份重渲染兑底）必须与 `build_system_prompt`
-  同判据，否则一次 `rules_changed` 会把「定位子会话的最小 system」换回 70 K 六段模板（已修，85a083f6）。

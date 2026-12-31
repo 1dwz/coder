@@ -35,7 +35,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
             parameters: params_object(&[
                 (
                     "role",
-                    string().desc("可选。缺省 `coder`；先定方案 architect，只读审查 reviewer，取证 researcher，调试 debug。可选 id 见「可派发的角色」段；未知 id 报错并列可选项。"),
+                    string().desc("可选。缺省 `general-purpose`；可选 id 见「可派发的角色」段；未知 id 报错并列可选项。"),
                     false,
                 ),
                 (

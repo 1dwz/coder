@@ -20,11 +20,6 @@ pub(in crate::api::routes) struct SettingsDto {
     /// 那个；用户有权为它们各挑一个便宜、快的。执行期只看 `Purpose::Polish` 那条链。
     #[serde(default)]
     pub(in crate::api::routes) llm_polish_model: String,
-    /// `locate_code` 定位子循环专用的模型名（空 = 未绑定）。
-    ///
-    /// **不回落默认模型**：未绑定时该用途没有可用模型（`Purpose::Locate` 只有自己这一层）。
-    #[serde(default)]
-    pub(in crate::api::routes) llm_locate_model: String,
     /// 模型的周期同步间隔（秒；`0` = 关闭）。
     ///
     /// 后端已钳到 `0 | MIN_SYNC_INTERVAL_SECS..=MAX_SYNC_INTERVAL_SECS`，前端拿到的就是生效值——
@@ -156,14 +151,11 @@ fn purpose_views(state: &SharedState) -> Vec<PurposeView> {
     let title = crate::config::settings::resolve_model(db, crate::config::settings::Purpose::Title);
     let polish =
         crate::config::settings::resolve_model(db, crate::config::settings::Purpose::Polish);
-    let locate =
-        crate::config::settings::resolve_model(db, crate::config::settings::Purpose::Locate);
     // 绑定名只读一次：它是两个字段的共同事实源，读两遍时中间若有一次读库抖动，
     // `bound` 与 `configured` 会对同一件事给出相反答案（一个空、一个非空）。
     let bound = crate::config::settings::default_model_name(db);
     let title_bound = crate::config::settings::title_model_name(db);
     let polish_bound = crate::config::settings::polish_model_name(db);
-    let locate_bound = crate::config::settings::locate_model_name(db);
     vec![
         PurposeView {
             kind: "chat".into(),
@@ -202,19 +194,6 @@ fn purpose_views(state: &SharedState) -> Vec<PurposeView> {
             source: polish.source,
             problems: polish.problems,
             configured: !polish_bound.is_empty(),
-        },
-        // 代码定位这一行没有「跟随默认模型」：未绑定就是没有可用模型（见 `Purpose::Locate`）。
-        PurposeView {
-            kind: "locate".into(),
-            bound: locate_bound.clone(),
-            effective: locate
-                .model
-                .as_ref()
-                .map(|m| m.name.clone())
-                .unwrap_or_default(),
-            source: locate.source,
-            problems: locate.problems,
-            configured: !locate_bound.is_empty(),
         },
     ]
 }
@@ -327,10 +306,6 @@ pub(in crate::api::routes) async fn get_settings(State(state): State<SharedState
         Ok(v) => v,
         Err(e) => return server_err(e),
     };
-    let llm_locate_model = match get(crate::config::settings::LOCATE_MODEL_KEY) {
-        Ok(v) => v,
-        Err(e) => return server_err(e),
-    };
     // 探测放最后：`lan_urls()` 要起一次 `netstat -rn` 子进程并枚举网卡，而上面任何一次
     // 读库失败都会以 500 收场。先做完所有可能失败的读，再付这笔开销——否则 DB 故障时
     // 每次打开设置页都白跑一个子进程（见 `.coder/rules/7x24服务器标准.md` 的有界性要求）。
@@ -378,7 +353,6 @@ pub(in crate::api::routes) async fn get_settings(State(state): State<SharedState
         llm_active,
         llm_title_model,
         llm_polish_model,
-        llm_locate_model,
         model_purposes: purpose_views(&state),
         model_references,
         model_sync_interval_secs: crate::config::settings::discovery::sync_interval_secs(&state.db),
@@ -609,9 +583,6 @@ pub(in crate::api::routes) struct SettingsPut {
     /// 同一条形态：只认「显式传了才写」，不在写入时重算任何东西。
     #[serde(default)]
     pub(in crate::api::routes) llm_polish_model: Option<String>,
-    /// `locate_code` 定位子循环专用的模型名（空串 = 清除绑定；**不回落默认模型**）。
-    #[serde(default)]
-    pub(in crate::api::routes) llm_locate_model: Option<String>,
     /// 模型的周期同步间隔（秒）。`0` = 关闭；其余钳到 `MIN..=MAX`（写错一个数字
     /// 不该让整份设置存不进去，与 `ask_timeout_secs` 同口径）。
     #[serde(default)]
@@ -833,12 +804,6 @@ pub(in crate::api::routes) async fn put_settings(
             state.db.set_setting(
                 crate::config::settings::POLISH_MODEL_KEY,
                 polish_model.trim(),
-            )?;
-        }
-        if let Some(locate_model) = &req.llm_locate_model {
-            state.db.set_setting(
-                crate::config::settings::LOCATE_MODEL_KEY,
-                locate_model.trim(),
             )?;
         }
         // 模型周期同步间隔：钳制后写库，常驻任务下一轮就读到（无需重启）。

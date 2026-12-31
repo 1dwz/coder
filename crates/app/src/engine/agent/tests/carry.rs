@@ -889,9 +889,8 @@ async fn done的权威正文不含carry前缀() {
 
 /// **每个内置角色都继承同一份基础规则**：切换角色只换身份，`BaseSystemRules` 始终在最前。
 ///
-/// 这是本次目标的核心验收：`Coder` / `Orchestrator` / `Architect` / `Reviewer` / `Researcher`
-/// 五个角色渲染出的 system 都必须含记忆、规则引擎、AGENTS.md、子代理、工具协议五节，
-/// 且基础规则位于角色正文之前。
+/// 内置池现在是 `coder` 与 `general-purpose` 两个角色，两者渲染出的 system 都必须含记忆、
+/// 规则引擎、AGENTS.md、子代理、工具协议五节，且基础规则位于角色正文之前。
 ///
 /// 反向对照：把 `render_system` 里的 `base:` 字段改回空串 → 本用例在第一个角色上就红。
 #[tokio::test]
@@ -910,7 +909,14 @@ async fn 每个内置角色都继承基础规则() {
         .into_iter()
         .filter(|r| r.builtin)
         .collect();
-    assert!(roles.len() >= 5, "内置角色池至少五个: {}", roles.len());
+    assert_eq!(
+        roles.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec![
+            crate::prompt::roles::DEFAULT_ID,
+            crate::prompt::roles::GENERAL_PURPOSE_ID
+        ],
+        "内置池只有 coder 与 general-purpose 两个"
+    );
     for role in roles {
         let (system, _) = render_system(
             &cwd,
@@ -973,7 +979,7 @@ async fn 续接队友的第二轮请求承接第一轮上下文() {
         &state,
         &parent,
         0,
-        &json!({"role": "coder", "task": "第一件事"}),
+        &json!({"role": "general-purpose", "task": "第一件事"}),
     );
     assert_eq!(created["ok"], true, "申请 + 首轮派活应成功: {created}");
     let name = created["teammate"]["name"].as_str().expect("缺队友名字");

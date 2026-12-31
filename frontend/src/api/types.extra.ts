@@ -80,8 +80,9 @@ export type AgentBody = {
   name: string
   description: string
   when_to_use: string
-  groups: string[]
-  groups_declared: boolean
+  tools: string[]
+  tools_declared: boolean
+  team_tools: boolean
   allowed_mcp_servers: string[] | null
   builtin: boolean
   entry: boolean

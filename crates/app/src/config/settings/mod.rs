@@ -19,9 +19,6 @@
 //!   同样是自己一条绑定（`llm_polish_model`）：这是一次**非流式短输出**调用，
 //!   而主对话模型常是能力最强、最慢的一个；弱模型在这件事上反而更好（短输出、
 //!   要求「只改写不思考」），用户有权为它单独挑一个便宜、快的模型。
-//! - [`Purpose::Locate`]（`locate_code` 的定位子循环）：只有自己的绑定（`llm_locate_model`），
-//!   **不回落默认模型**。它按设计跑在免费的小模型上；悄悄滑到主对话模型身上，等于拿最贵
-//!   的那只去跑子循环（而子循环一次就是好几轮）。
 //!
 //! # 两条宽容原则（与 `tool_policy` 同口径）
 //!
@@ -212,9 +209,6 @@ pub enum Purpose<'a> {
     /// 改写器的输出质量取决于模型是否肯听「只输出指令」这条约束，
     /// 那是用户对模型的偏好，不是会话的属性。
     Polish,
-    /// `locate_code` 的定位子循环（`engine::locate`）。**只有自己这一层绑定**
-    /// （`llm_locate_model`）；未绑定 = 没有可用模型（不回落默认）。
-    Locate,
 }
 
 /// 生效值来自哪一层（界面据此显示「→ X（来自默认）」）。
@@ -417,13 +411,6 @@ pub const TITLE_MODEL_KEY: &str = "llm_title_model";
 /// （标题是一句话、改写是完整指令），合用一个键就必然有一边被牺牲。
 pub const POLISH_MODEL_KEY: &str = "llm_polish_model";
 
-/// `locate_code` 定位子循环的模型绑定键。
-///
-/// 与 `llm_title_model` / `llm_polish_model` 同一形态（空串 = 未绑定），
-/// 但解析链**只有它这一层**：未绑定 = 没有可用模型，工具那边据此如实拒绝。
-/// 不回落主对话模型，否则「用免费小模型跑定位」这个设计目标就落空了。
-pub const LOCATE_MODEL_KEY: &str = "llm_locate_model";
-
 /// 标题生成用途解析出的模型名（空 = 跟随默认模型）。
 ///
 /// 读库失败时返回空串，**只用于展示**；执行期走 [`resolve_model`]，那边把读失败
@@ -448,11 +435,6 @@ pub fn title_model(db: &Db) -> Option<ModelCfg> {
 /// 「值从哪一层来」与「哪条绑定失效了」。本函数只供展示层与用例使用。
 pub fn polish_model_name(db: &Db) -> String {
     get(db, POLISH_MODEL_KEY).trim().to_string()
-}
-
-/// `locate_code` 定位用途解析出的模型名（空 = 未绑定）。读库失败时返回空串，只用于展示。
-pub fn locate_model_name(db: &Db) -> String {
-    get(db, LOCATE_MODEL_KEY).trim().to_string()
 }
 
 /// 解析某个用途应当使用的模型（**唯一实现**，每条链条在此显式展开）。
@@ -518,17 +500,6 @@ pub fn resolve_model(db: &Db, purpose: Purpose<'_>) -> Resolution {
                 ModelSource::PurposeBinding,
                 &mut result,
             );
-        }
-        Purpose::Locate => {
-            // **刻意不回落默认模型**：定位子循环按设计跑在免费小模型上，
-            // 落到主对话模型身上就等于拿最贵的那只去跑一圈又一圈子循环。
-            // 未绑定 / 绑定失效 ⇒ 空结果（工具据此如实报「未绑定定位模型」）。
-            take(
-                &locate_model_name(db),
-                ModelSource::PurposeBinding,
-                &mut result,
-            );
-            return result;
         }
     }
 
@@ -601,10 +572,6 @@ pub fn references(
     let polish = db.get_setting(POLISH_MODEL_KEY)?.unwrap_or_default();
     if !polish.trim().is_empty() {
         out.entry(polish).or_default().push("指令优化".to_string());
-    }
-    let locate = db.get_setting(LOCATE_MODEL_KEY)?.unwrap_or_default();
-    if !locate.trim().is_empty() {
-        out.entry(locate).or_default().push("代码定位".to_string());
     }
     // 会话级指定：同一模型被 N 个会话点名时只占一条（数字比逐条 id 可读）。
     let mut per_model: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();

@@ -109,8 +109,7 @@ fn 角色与会话绑定按优先级生效() {
     let (db, guard) = db("role");
     let ws = tmp("role-ws");
     let data = std::path::PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap());
-    // 用自建 id（`critic`）而不是 `reviewer`：后者自 2026-12 起是**内置**角色，
-    // 同名的用户文件会被内置压掉，而且内置的专业角色不是入口（不能被 select）。
+    // 用自建 id（`critic`）：同名用户文件会被内置 id（`coder` / `general-purpose`）压掉。
     write(&data.join("Agents/critic.md"), "只评不改。\n");
 
     crate::prompt::roles::select(&db, "critic").unwrap();

@@ -10,26 +10,45 @@ use super::*;
 /// 新申请会再次得到 `coder-0001`，第三条断言红。
 #[test]
 fn 队友自动编号按角色单调且删除后不复用() {
+    let _pin = crate::test_support::pin_data_dir("team-name-custom");
     let (state, parent, dir) = with_parent("team-name");
-    let a = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
-    assert_eq!(a["teammate"]["name"], "coder-0001", "第一个 Coder: {a}");
-    let b = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
-    assert_eq!(b["teammate"]["name"], "coder-0002", "第二个 Coder: {b}");
-    let r = super::request(&state, &parent, 0, &json!({ "role": "reviewer" }));
-    assert_eq!(r["teammate"]["name"], "reviewer-0001", "角色各自编号: {r}");
+    let rroot = crate::prompt::roles::root();
+    std::fs::create_dir_all(&rroot).unwrap();
+    std::fs::write(
+        rroot.join("helper.md"),
+        "---\nname: 帮手\ndispatchable: true\n---\n帮手正文。\n",
+    )
+    .unwrap();
+    let a = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
+    assert_eq!(
+        a["teammate"]["name"], "general-purpose-0001",
+        "第一个队友: {a}"
+    );
+    let b = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
+    assert_eq!(
+        b["teammate"]["name"], "general-purpose-0002",
+        "第二个队友: {b}"
+    );
+    let r = super::request(&state, &parent, 0, &json!({ "role": "helper" }));
+    assert_eq!(r["teammate"]["name"], "helper-0001", "角色各自编号: {r}");
 
     let first = a["teammate"]["session_id"].as_str().expect("缺 session_id");
-    let dismissed = super::dismiss(&state, &parent, 0, &json!({ "teammate": "coder-0001" }));
+    let dismissed = super::dismiss(
+        &state,
+        &parent,
+        0,
+        &json!({ "teammate": "general-purpose-0001" }),
+    );
     assert_eq!(dismissed["ok"], true, "空闲队友应可删除: {dismissed}");
     assert!(
         state.db.get_session(first).unwrap().is_none(),
         "会话应被删除"
     );
 
-    let c = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let c = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     assert_eq!(
-        c["teammate"]["name"], "coder-0003",
-        "删除后不得复用序号（旧上下文里的 coder-0001 不能指向新队友）: {c}"
+        c["teammate"]["name"], "general-purpose-0003",
+        "删除后不得复用序号（旧上下文里的 general-purpose-0001 不能指向新队友）: {c}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -104,7 +123,11 @@ fn 自动号判据认含连字符的角色前缀() {
         super::is_auto_name("rust-reviewer-0001"),
         "含连字符的角色前缀也是自动号（否则别名能占用它）"
     );
-    assert!(super::is_auto_name("coder-0001"), "缺省角色的自动号");
+    assert!(super::is_auto_name("coder-0001"), "短前缀的自动号");
+    assert!(
+        super::is_auto_name("general-purpose-0001"),
+        "缺省子代理的自动号（含连字符）"
+    );
     assert!(!super::is_auto_name("review-a"), "尾部不是四位数字");
     assert!(!super::is_auto_name("a-b-123"), "三位数不算自动号");
     assert!(!super::is_auto_name("review"), "没有序号");

@@ -29,7 +29,7 @@ fn 回注先读结论再认领交付() {
 #[test]
 fn 未启动的队友会话必须收回() {
     let (state, parent, dir) = with_parent("sub-drop-fresh");
-    let idle = super::super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let child = idle["teammate"]["session_id"]
         .as_str()
         .expect("缺 session_id");
@@ -529,7 +529,7 @@ async fn 交付认领撤销后自愈能重新看到它() {
 #[tokio::test]
 async fn 删除队友空闲直接删运行中要force() {
     let (state, parent, dir) = with_parent("team-dismiss");
-    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let name = idle["teammate"]["name"].as_str().expect("缺 name");
     let child = idle["teammate"]["session_id"]
         .as_str()
@@ -543,7 +543,7 @@ async fn 删除队友空闲直接删运行中要force() {
         &state,
         &parent,
         0,
-        &json!({ "role": "coder", "task": "跑到一半" }),
+        &json!({ "role": "general-purpose", "task": "跑到一半" }),
     );
     let rname = running["teammate"]["name"].as_str().expect("缺 name");
     let rchild = running["teammate"]["session_id"]
@@ -578,7 +578,7 @@ async fn 删除队友空闲直接删运行中要force() {
 #[tokio::test]
 async fn 删除队友回执带回最后一份结论() {
     let (state, parent, dir) = with_parent("team-dismiss-last");
-    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let name = idle["teammate"]["name"].as_str().expect("缺 name");
     let child = idle["teammate"]["session_id"].as_str().expect("缺 id");
     let run = state
@@ -626,7 +626,7 @@ async fn 删除队友回执带回最后一份结论() {
 #[test]
 fn 删除没留下结论的队友要如实说没内容() {
     let (state, parent, dir) = with_parent("team-dismiss-empty");
-    let idle = super::request(&state, &parent, 0, &json!({ "role": "coder" }));
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
     let name = idle["teammate"]["name"].as_str().expect("缺 name");
     let out = super::dismiss(&state, &parent, 0, &json!({ "teammate": name }));
     assert_eq!(out["ok"], true, "{out}");

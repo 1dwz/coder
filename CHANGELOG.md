@@ -1,5 +1,24 @@
 # 变更记录
 
+- **变更（未发布）：内置角色池收缩为 2 个、角色文件元数据改版、`locate_code` 整份删除**。
+
+  1. **内置角色只剩两个**：`coder`（唯一入口、默认；`dispatchable=false`、`team_tools=true`、
+     `tools=read, edit, command, mcp, ask`）与 `general-purpose`（非入口；`dispatchable=true`、
+     `team_tools=false`、`tools=read, edit, command, mcp`）。`ask` / `orchestrator` / `architect` /
+     `debug` / `reviewer` / `researcher` 六个内置角色全部删除；旧 id 不再是保留名额（用户可在
+     `<数据目录>/Agents/` 用同名 `.md` 自建，用户角色恒为入口角色）。`coder` 不再能当子代理派发；
+     `request_teammate` 省略 `role` 时缺省派 `general-purpose`。队友六工具只下发给 `team_tools: true`
+     的角色（内置只有 `coder`）。
+  2. **角色文件 frontmatter 元数据**：`name` / `description` / `when_to_use` / `id` / `tools` /
+     `dispatchable` / `team_tools` / `allowed_mcp_servers`（最小 YAML 骨架见基础规则
+     `base/subagents.md`）。`tools` 取代旧键 `groups`（能力组 `read` / `edit` / `command` / `mcp` /
+     `ask`；键缺省 = 不限制；显式空 = 没有工作区工具；**不保留 `groups` 兼容**）。
+     `dispatchable` 缺省 **false**（显式 `true` 才可被 `request_teammate` 派发）；`team_tools`
+     缺省 **false**（显式 `true` 才可用队友六工具）；`id` 可选、写了必须与文件名一致（不一致告警并
+     跳过该文件）。前端字段同步改名 `groups→tools`、`groups_declared→tools_declared`，新增
+     `team_tools`。
+  3. **`locate_code` 整份删除**：工具、`Purpose::Locate` 与设置项 `llm_locate_model` 一并移除，
+     代码定位回到 `search_code` + `read_file`。详见 `docs/CONFIGURATION.md` §2.9 / §2.10。
 - **修复：`wait_teammate` 的「已交付过」分支不再重复正文（P2-4，2026-12-31）**。
   回注消息（`[队友结束]`）与 `wait_teammate` 撞车时（认领由 `on_child_finished` 先拿走），
   `already_delivered:true` 分支原本仍把同一份 4000 字正文再塞一遍 → 父上下文里长文双倍 token

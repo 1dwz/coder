@@ -1796,102 +1796,186 @@ async fn 全局默认思考等级进入主对话请求配置() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 角色能力组必须真的作用在**下发集合**上，而不只是接口字段。
+/// 角色的 `tools` / `team_tools` 必须真的作用在**下发集合**上，而不只是接口字段。
 ///
-/// 守的失败模式：`roles.rs` 解析出了 `groups`、设置页也显示了，但 `build_tool_defs`
-/// 没接这条判据——模型照样拿到 `write_file`，审查员角色「只读」的承诺是假的。
+/// 守的失败模式：`roles.rs` 解析出了 `tools` / `team_tools`、设置页也显示了，但
+/// `build_tool_defs` 没接这条判据——模型照样拿到 `write_file` 或队友工具，角色契约的承诺是假的。
 ///
-/// 反向对照：删掉 `build_tool_defs` 里的 `apply_role_policy` 调用 → 第一条断言红。
+/// 反向对照：删掉 `build_tool_defs` 里的 `apply_role_policy` 调用 → 第一条断言红；
+/// 删掉 `allows()` 里的 `TEAM_TOOLS` 分支 → general-purpose 的队友工具断言红。
 #[tokio::test]
-async fn 角色能力组进入工具下发集合() {
+async fn 角色能力组与team_tools进入工具下发集合() {
     let ws = crate::test_support::fresh_temp_dir("agent-role-groups");
     let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-role-groups-data");
+    let rroot = crate::prompt::roles::root();
+    std::fs::create_dir_all(&rroot).unwrap();
+    for (file, src) in [
+        (
+            "reader.md",
+            "---\nname: 只读命令\ntools: read, command\n---\n只读命令角色。\n",
+        ),
+        (
+            "empty-tools.md",
+            "---\nname: 无工具\ntools: []\n---\n无工作区工具。\n",
+        ),
+        (
+            "legacy.md",
+            "---\nname: 缺键\n---\n未写 tools 键的角色。\n",
+        ),
+        (
+            "team-on.md",
+            "---\nname: 派活\ntools: read\nteam_tools: true\ndispatchable: true\n---\n只读但可派活。\n",
+        ),
+    ] {
+        std::fs::write(rroot.join(file), src).unwrap();
+    }
     let (state, data) = test_state("agent-role-groups-data");
     let sid = state.db.create_session(&cwd).unwrap().id;
+    let names_for = |defs: Vec<crate::contracts::ToolDef>| -> Vec<String> {
+        defs.into_iter().map(|d| d.name).collect()
+    };
 
-    crate::config::session_roles::set(&state.db, &sid, Some("reviewer")).unwrap();
-    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
-    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-    assert!(
-        !names.contains(&"write_file"),
-        "审查员不得拿到写文件工具: {names:?}"
-    );
-    assert!(
-        !names.contains(&"edit_file"),
-        "审查员不得拿到改文件工具: {names:?}"
-    );
-    assert!(
-        names.contains(&"read_file"),
-        "审查员必须能读文件: {names:?}"
-    );
-    assert!(
-        names.contains(&"run_command"),
-        "审查员要能跑 git diff / rg: {names:?}"
-    );
-    assert!(
-        names.contains(&"finish_task"),
-        "宿主内在工具不得被角色能力组裁掉: {names:?}"
-    );
-    assert!(
-        !names.contains(&"ask_user_question"),
-        "审查员没有 ask 组，不得拿到提问工具: {names:?}"
-    );
-
-    crate::config::session_roles::set(&state.db, &sid, Some("debug")).unwrap();
-    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
-    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-    assert!(
-        !names.contains(&"ask_user_question"),
-        "调试模式正文禁止提问，工具集必须同步: {names:?}"
-    );
-    assert!(
-        names.contains(&"write_file"),
-        "调试模式仍要能改代码: {names:?}"
-    );
-
+    // 1. 内置 coder：全工作区能力 + ask + team_tools（能派队友）。
     crate::config::session_roles::set(&state.db, &sid, Some("coder")).unwrap();
     let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
-    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    let names = names_for(defs);
+    for need in [
+        "write_file",
+        "edit_file",
+        "run_command",
+        "ask_user_question",
+        "request_teammate",
+        "wait_teammate",
+        "list_teammates",
+    ] {
+        assert!(
+            names.contains(&need.to_string()),
+            "coder 必须拿到 {need}: {names:?}"
+        );
+    }
+
+    // 2. 内置 general-purpose：读写命令在，ask 与队友工具不在（team_tools 缺省 false）。
+    crate::config::session_roles::set(
+        &state.db,
+        &sid,
+        Some(crate::prompt::roles::GENERAL_PURPOSE_ID),
+    )
+    .unwrap();
+    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
+    let names = names_for(defs);
+    for need in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+        "finish_task",
+    ] {
+        assert!(
+            names.contains(&need.to_string()),
+            "general-purpose 必须拿到 {need}: {names:?}"
+        );
+    }
+    for deny in [
+        "ask_user_question",
+        "request_teammate",
+        "assign_task",
+        "wait_teammate",
+        "list_teammates",
+        "get_teammate_transcript",
+        "dismiss_teammate",
+    ] {
+        assert!(
+            !names.contains(&deny.to_string()),
+            "general-purpose（无 ask、team_tools 缺省 false）不得拿到 {deny}: {names:?}"
+        );
+    }
+
+    // 3. 自定义 reader：tools: read, command —— 无 edit、无 ask、team_tools 缺省 false。
+    crate::config::session_roles::set(&state.db, &sid, Some("reader")).unwrap();
+    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
+    let names = names_for(defs);
+    for need in ["read_file", "run_command", "finish_task"] {
+        assert!(
+            names.contains(&need.to_string()),
+            "reader 应拿到 {need}: {names:?}"
+        );
+    }
+    for deny in [
+        "write_file",
+        "edit_file",
+        "ask_user_question",
+        "request_teammate",
+    ] {
+        assert!(
+            !names.contains(&deny.to_string()),
+            "tools: read, command 的 reader 不得拿到 {deny}: {names:?}"
+        );
+    }
+
+    // 4. 显式空 tools：工作区工具与 ask 全无，宿主内在工具保留。
+    crate::config::session_roles::set(&state.db, &sid, Some("empty-tools")).unwrap();
+    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
+    let names = names_for(defs);
     assert!(
-        names.contains(&"write_file"),
-        "通用执行者必须能写文件: {names:?}"
+        names.contains(&"finish_task".to_string()),
+        "宿主内在工具不得被裁: {names:?}"
     );
+    for deny in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+        "ask_user_question",
+        "request_teammate",
+    ] {
+        assert!(
+            !names.contains(&deny.to_string()),
+            "显式空 tools 不得下发 {deny}: {names:?}"
+        );
+    }
+
+    // 5. 缺 tools 键：工作区不限制，但 team_tools 仍缺省 false。
+    crate::config::session_roles::set(&state.db, &sid, Some("legacy")).unwrap();
+    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
+    let names = names_for(defs);
+    for need in [
+        "read_file",
+        "write_file",
+        "run_command",
+        "ask_user_question",
+    ] {
+        assert!(
+            names.contains(&need.to_string()),
+            "缺 tools 键的角色应不限制工作区能力（{need}）: {names:?}"
+        );
+    }
     assert!(
-        names.contains(&"edit_file"),
-        "通用执行者必须能改文件: {names:?}"
-    );
-    assert!(
-        names.contains(&"ask_user_question"),
-        "通用执行者保留提问能力: {names:?}"
+        !names.contains(&"request_teammate".to_string()),
+        "缺 tools 键不放宽 team_tools（缺省 false）: {names:?}"
     );
 
-    crate::config::session_roles::set(&state.db, &sid, Some("architect")).unwrap();
+    // 6. tools: read + team_tools: true：队友工具全开，工作区仍只读。
+    crate::config::session_roles::set(&state.db, &sid, Some("team-on")).unwrap();
     let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
-    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    let names = names_for(defs);
+    for need in [
+        "read_file",
+        "request_teammate",
+        "assign_task",
+        "wait_teammate",
+        "list_teammates",
+        "get_teammate_transcript",
+        "dismiss_teammate",
+    ] {
+        assert!(
+            names.contains(&need.to_string()),
+            "team-on 应拿到 {need}: {names:?}"
+        );
+    }
     assert!(
-        names.contains(&"write_file") && names.contains(&"edit_file"),
-        "架构师要能写设计文档，必须能写/改文件: {names:?}"
-    );
-    assert!(
-        !names.contains(&"ask_user_question"),
-        "架构师正文要求自包含推进，不得拿到提问工具: {names:?}"
-    );
-
-    crate::config::session_roles::set(&state.db, &sid, Some("ask")).unwrap();
-    let (defs, _, _) = build_tool_defs(&state, &cwd, Some(&sid)).await;
-    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-    assert!(names.contains(&"read_file"), "ask 模式必须能读: {names:?}");
-    assert!(
-        !names.contains(&"write_file") && !names.contains(&"edit_file"),
-        "ask 模式不得改工作区: {names:?}"
-    );
-    assert!(
-        !names.contains(&"run_command"),
-        "ask 模式不跑命令: {names:?}"
-    );
-    assert!(
-        names.contains(&"ask_user_question"),
-        "ask 模式需要澄清时能提问: {names:?}"
+        !names.contains(&"write_file".to_string()) && !names.contains(&"run_command".to_string()),
+        "team_tools 不得放开 tools 未列出的工作区能力: {names:?}"
     );
 
     let _ = std::fs::remove_dir_all(&ws);

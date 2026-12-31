@@ -887,7 +887,7 @@ fn 五大核心模块齐备() {
 
 /// 基础规则里用反引号写的**工具名**（带下划线、工具名形状的标识符）必须真的存在于
 /// 当前工具集：内置工具（`BuiltinTools::builtin_tool_names()`）与条件性追加的定义
-/// （技能 / 命令 / MCP 重连 / 待办 / 结单 / 目标三件 / 队友六件 / 定位）。**名单从各
+/// （技能 / 命令 / MCP 重连 / 待办 / 结单 / 目标三件 / 队友六件）。**名单从各
 /// 定义处取，不手抄**：改名时 base 正文还写着旧名，本用例立刻点名——手抄的名单在改名时
 /// 仍是旧名，门禁照样绿。
 ///
@@ -912,12 +912,11 @@ fn 基础规则引用的工具名必须真实存在() {
     for def in crate::engine::goal::tools::tool_defs(true)
         .into_iter()
         .chain(crate::engine::subagent::tool_defs())
-        .chain(crate::engine::locate::tool_defs())
     {
         available.push(def.name);
     }
     // 反引号里出现的、不是工具名的标识符（配置键 / 角色 id / frontmatter 字段 / 目录名）。
-    const KNOWN_CONFIG: [&str; 24] = [
+    const KNOWN_CONFIG: [&str; 18] = [
         "allowed_mcp_servers",
         "when_to_use",
         "skills_dir",
@@ -925,15 +924,9 @@ fn 基础规则引用的工具名必须真实存在() {
         "globs",
         "description",
         "dispatchable",
-        "groups",
+        "team_tools",
         "name",
         "node_modules",
-        "architect",
-        "ask",
-        "debug",
-        "orchestrator",
-        "researcher",
-        "reviewer",
         "coder",
         "read",
         "edit",
@@ -984,17 +977,18 @@ fn 基础规则引用的工具名必须真实存在() {
 
 /// 内置子代理角色必须符合 `BaseSystemRules` 里的子代理文件标准：
 /// frontmatter 给出 `name` / `description`，正文含职责边界、输入契约、输出契约三节。
+/// 新内置池只有一个子代理角色 `general-purpose`（`coder` 是入口角色，不作为子代理派发）。
 ///
-/// 反向对照：删掉 `architect.md` 的 `## 输出契约` → 本用例点名 `architect`。
+/// 反向对照：删掉 `general-purpose.md` 的 `## 输出契约` → 本用例点名它。
 #[test]
 fn 内置子代理角色符合文件标准() {
     let _pin = crate::test_support::pin_data_dir("role-subagent-spec");
-    let mut checked = 0;
+    let mut checked: Vec<String> = Vec::new();
     for role in crate::prompt::roles::list()
         .into_iter()
         .filter(|r| r.builtin && r.id != crate::prompt::roles::DEFAULT_ID)
     {
-        checked += 1;
+        checked.push(role.id.clone());
         assert!(!role.name.trim().is_empty(), "{} 缺 name", role.id);
         assert!(
             !role.description.trim().is_empty(),
@@ -1009,7 +1003,11 @@ fn 内置子代理角色符合文件标准() {
             );
         }
     }
-    assert!(checked >= 4, "内置子代理角色至少四个（orchestrator / architect / reviewer / researcher），实得 {checked}");
+    assert_eq!(
+        checked,
+        vec![crate::prompt::roles::GENERAL_PURPOSE_ID.to_string()],
+        "内置子代理角色只有 general-purpose 一个"
+    );
 }
 
 /// 内置角色正文也走红线：它们整份替换 role 段，是某些会话里**全部**的身份正文。
@@ -1018,7 +1016,7 @@ fn 内置子代理角色符合文件标准() {
 /// 而角色正文经 `roles::list()` 解析出来（去 frontmatter、trim）——**下发给模型的就是那个
 /// 结果**，所以红线该量它，而不是量原始文件。
 ///
-/// 反向对照：往 `roles/reviewer.md` 写一行 `D:/a/b` → 反斜杠那条红；
+/// 反向对照：往 `roles/general-purpose.md` 写一行 `D:/a/b` → 反斜杠那条红；
 /// 写 `2026-` → 时间词那条红。
 #[test]
 fn 内置角色正文无红线() {
@@ -1027,10 +1025,10 @@ fn 内置角色正文无红线() {
         .into_iter()
         .filter(|r| r.builtin)
         .collect();
-    assert!(
-        roles.len() >= 5,
-        "内置角色池至少五个（含默认）: {}",
-        roles.len()
+    assert_eq!(
+        roles.len(),
+        2,
+        "内置角色池现在是 2 项：coder（默认入口）与 general-purpose（缺省子代理）"
     );
     for role in roles {
         assert!(!role.body.trim().is_empty(), "{} 正文为空", role.id);
@@ -1048,8 +1046,8 @@ fn 内置角色正文无红线() {
 // ---------------------------------------------------------------- 组队判定（G1/G2/G3/G6）
 
 /// 组队判定护栏的**内置正文全集**（G1/G2/G3/G6 共用）：
-/// base 六份 + `Default.md` + `mechanism.md` + 六个非默认内置角色正文
-/// （`coder` 的正文就是 `Default.md`，不重复登记）。
+/// base 六份 + `Default.md` + `mechanism.md` + 非默认内置角色正文
+/// （`coder` 的正文就是 `Default.md`，不重复登记；新池里非默认只有 `general-purpose`）。
 ///
 /// 名字是断言里点名的载体：`Default.md`、`mechanism.md`、`base/<file>.md`、`roles/<id>`。
 ///
@@ -1117,9 +1115,9 @@ fn section_text(
     start.map(|s| &body[s..])
 }
 
-/// G1 记号同源：`TEAM_GATE_MARKER` 必须出现在 `base/subagents.md`、`Default.md`、
-/// `roles/orchestrator.md` 三份内置正文；内置正文全集里命中该记号的集合**恰好**是这三份
-/// （多一份少一份都红）；`roles_section` 渲染出的导语与 `request_teammate` 的 description
+/// G1 记号同源：`TEAM_GATE_MARKER` 必须出现在 `base/subagents.md`、`Default.md` 两份内置正文；
+/// 内置正文全集里命中该记号的集合**恰好**是这两份（多一份少一份都红）；
+/// `roles_section` 渲染出的导语与 `request_teammate` 的 description
 /// 也必须含同一个常量。
 ///
 /// 守的失败模式：判定记号只在 base 一处出现，其余载体各自改写措辞或漏掉载体——模型在
@@ -1127,11 +1125,8 @@ fn section_text(
 ///
 /// 改坏哪一处会红：
 /// - 从 `Default.md` 删掉 `组队判定：` → 点名 `Default.md`，并报命中集合少了它；
-/// - 给 `architect.md` 之类的其它正文加一份该记号 → 命中集合多出 `roles/architect`；
+/// - 给 `general-purpose.md` 这类子代理正文加一份该记号 → 命中集合多出 `roles/general-purpose.md`；
 /// - `roles_section` 的导语或 `request_teammate` 的 description 不再引用该常量 → 对应断言红。
-///
-/// 反向对照（已实测）：从 `Default.md` 删掉 `组队判定：` → 本用例红并点名 `Default.md`；
-/// 还原后绿。
 #[test]
 fn 组队判定记号同源() {
     let _pin = crate::test_support::pin_data_dir("team-gate-g1");
@@ -1145,17 +1140,12 @@ fn 组队判定记号同源() {
         "base/agents-md.md",
         "base/subagents.md",
         "base/tools.md",
-        "roles/ask.md",
-        "roles/orchestrator.md",
-        "roles/architect.md",
-        "roles/debug.md",
-        "roles/reviewer.md",
-        "roles/researcher.md",
+        "roles/general-purpose.md",
     ] {
         let _ = team_gate_body(&bodies, name);
     }
 
-    for name in ["base/subagents.md", "Default.md", "roles/orchestrator.md"] {
+    for name in ["base/subagents.md", "Default.md"] {
         let body = team_gate_body(&bodies, name);
         assert!(
             body.contains(TEAM_GATE_MARKER),
@@ -1169,14 +1159,10 @@ fn 组队判定记号同源() {
         .map(|(name, _)| name.clone())
         .collect();
     hits.sort();
-    let expected = vec![
-        "Default.md".to_string(),
-        "base/subagents.md".to_string(),
-        "roles/orchestrator.md".to_string(),
-    ];
+    let expected = vec!["Default.md".to_string(), "base/subagents.md".to_string()];
     assert_eq!(
         hits, expected,
-        "命中 `{TEAM_GATE_MARKER}` 的内置正文必须恰好是约定三载体（多一份=记号漂到别处，少一份=某载体漏了判定）"
+        "命中 `{TEAM_GATE_MARKER}` 的内置正文必须恰好是约定两载体（子代理正文不跑这道门；多一份=记号漂到别处，少一份=某载体漏了判定）"
     );
 
     let section = crate::prompt::system::roles_section([("coder", "Coder", "通用执行者")])
@@ -1199,16 +1185,17 @@ fn 组队判定记号同源() {
 }
 
 /// G2 结构位置：`base/subagents.md` 的**第一个 `### ` 小节**含判定记号（判定必须先于其余
-/// 子代理规则出现）；`orchestrator.md` 的**第一个 `## ` 小节**含判定记号（首节锚点）；
-/// `orchestrator.md` 的 `## 输出契约` 小节含判定记号（终局留痕写进契约）。
+/// 子代理规则出现）；`Default.md` 的 `### 1. 主会话模式` 含判定记号；子代理正文
+/// `general-purpose.md` 不得含判定记号（队友会话不跑这道门）。
 ///
 /// 守的失败模式：判定一节被挪到后文或被删，模型先读到的是旧规则、判定变成可跳过的后半段；
-/// 输出契约不写终局留痕，不派的任务最终交付里就没有任何可核对的判定痕迹。
+/// 把主会话的判定要求复制进子代理正文，会让队友去写一行无人消费的判定。
 ///
-/// 改坏哪一处会红：把 `## 组队判定` 挪到 `## 你怎么想` 之后 → 首个 `## ` 小节断言红；
-/// 删掉输出契约里的判定行 → `## 输出契约` 断言红；把 base 首节换成别的小节 → base 断言红。
+/// 改坏哪一处会红：把 `### Team gate` 挪到 `### Teammate invariants` 之后 → base 断言红；
+/// 从 `### 1. 主会话模式` 删掉判定记号 → Default 断言红；
+/// 给 `general-purpose.md` 写入判定记号 → 子代理断言红。
 #[test]
-fn 组队判定位于subagents与orchestrator首节并写进输出契约() {
+fn 组队判定位于subagents首节且主会话入口带判定() {
     let _pin = crate::test_support::pin_data_dir("team-gate-g2");
     let bodies = team_gate_bodies();
 
@@ -1222,29 +1209,6 @@ fn 组队判定位于subagents与orchestrator首节并写进输出契约() {
     assert!(
         first_h3.contains(TEAM_GATE_MARKER),
         "base/subagents.md 的第一个 `### ` 小节必须含组队判定记号（判定必须先于其余子代理规则出现）:\n{first_h3}"
-    );
-
-    let orchestrator = team_gate_body(&bodies, "roles/orchestrator.md");
-    let first_h2 = section_text(
-        orchestrator,
-        |l| l.starts_with("## "),
-        |l| l.starts_with("## "),
-    )
-    .expect("orchestrator.md 没有任何 `## ` 小节");
-    assert!(
-        first_h2.contains(TEAM_GATE_MARKER),
-        "orchestrator.md 的第一个 `## ` 小节必须含组队判定记号（首节锚点）:\n{first_h2}"
-    );
-
-    let contract = section_text(
-        orchestrator,
-        |l| l.trim_end() == "## 输出契约",
-        |l| l.starts_with("## "),
-    )
-    .expect("orchestrator.md 缺 `## 输出契约` 小节");
-    assert!(
-        contract.contains(TEAM_GATE_MARKER),
-        "orchestrator.md 的 `## 输出契约` 小节必须写终局留痕的组队判定记号:\n{contract}"
     );
 
     // Coder（Default.md）没有 `## 组队判定` 首节：它把判定写进「主会话模式」下的一条工作准则。
@@ -1262,6 +1226,12 @@ fn 组队判定位于subagents与orchestrator首节并写进输出契约() {
     assert!(
         main_mode.contains(TEAM_GATE_MARKER),
         "Default.md 的 `### 1. 主会话模式` 必须含组队判定记号（Coder 主会话的判定入口）:\n{main_mode}"
+    );
+
+    let general = team_gate_body(&bodies, "roles/general-purpose.md");
+    assert!(
+        !general.contains(TEAM_GATE_MARKER),
+        "子代理正文 general-purpose.md 不得含组队判定记号：队友会话没有队友工具，不跑这道门"
     );
 }
 
@@ -1331,18 +1301,17 @@ fn 旧逃生口措辞不得回潮() {
 
 /// 跨任务不得续接旧队友：新任务与旧队友任务无关时必须新建队友，不 assign_task 到旧队友会话。
 ///
-/// 守的失败模式（2026-12-28 实测事故）：`prompt-auditor`（系统指令审计）的队友子会话被
-/// 父会话（orchestrator）直接 `assign_task` 续接成了外部调研任务——两件上下文无关的事
-/// 并进了同一个子会话。事故当时的内置正文只写「续接 / 复用」，没有一句要求先判断任务同源。
+/// 守的失败模式（实测事故）：把上下文无关的新任务直接 `assign_task` 续接进旧队友子会话——
+/// 两件无关的事并进了同一个子会话。事故当时的内置正文只写「续接 / 复用」，
+/// 没有一句要求先判断任务同源。
 ///
 /// 判据（正面 + 反面）：
-/// - 正面：`base/subagents.md`、`roles/orchestrator.md`、`Default.md` 必须写出「同一件事 /
-///   同源」前提与「无关的新任务用 `request_teammate` 新建队友，不 `assign_task` 到旧队友会话」；
+/// - 正面：`base/subagents.md` 与 `Default.md` 必须写出「同一件事 / 同源」前提与
+///   「无关的新任务用 `request_teammate` 新建队友，不 `assign_task` 到旧队友会话」；
 /// - 反面：全部内置正文不得回潮三句无同源前提的旧引导词。
 ///
 /// 改坏哪一处会红：
-/// - 把 `orchestrator.md` 那条改回「跨轮持续管理团队…优先用 assign_task 续接原队友」→ 反面断言点名；
-/// - 删掉 `base/subagents.md` 里的 `request_teammate` 新建队友那句 → 正面断言点名；
+/// - 删掉 `base/subagents.md` 里的同源判据或 `assign_task` 禁令 → 正面断言点名；
 /// - 把 `Default.md` 的「被同一件事续接任务时」改回「续接任务时」→ 正面断言点名。
 #[test]
 fn 跨任务不得续接旧队友的判据随内置正文下发() {
@@ -1361,23 +1330,17 @@ fn 跨任务不得续接旧队友的判据随内置正文下发() {
         );
     }
 
-    let orchestrator = team_gate_body(&bodies, "roles/orchestrator.md");
-    for needle in [
-        "新任务与旧队友做过的任务无关时",
-        "不要 `assign_task` 到旧队友会话",
-        "`request_teammate` 新建队友",
-    ] {
-        assert!(
-            orchestrator.contains(needle),
-            "orchestrator.md 缺「新任务无关时新建队友、不 assign_task 到旧队友会话」判据片段 `{needle}`"
-        );
-    }
-
     let default_md = team_gate_body(&bodies, "Default.md");
     for needle in ["被同一件事续接任务时", "同一任务后续指令时"] {
         assert!(
             default_md.contains(needle),
             "Default.md 缺「只有同一件事 / 同一任务的后续才续接」限定语 `{needle}`"
+        );
+    }
+    for needle in ["同一件事", "request_teammate", "新任务"] {
+        assert!(
+            default_md.contains(needle),
+            "Default.md 缺「同一件事续接、新任务新建队友」的派发指引 `{needle}`"
         );
     }
 

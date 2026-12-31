@@ -17,7 +17,7 @@
 
 | 事实 | 存在哪里 |
 |---|---|
-| 队友是一个会话 | `sessions.parent_session_id` 回指父会话；`sessions.title` 是自动名（`coder-0001`） |
+| 队友是一个会话 | `sessions.parent_session_id` 回指父会话；`sessions.title` 是自动名（`general-purpose-0001`） |
 | 队友的角色 | `session_roles` 的会话绑定（申请时固定，续接不改变） |
 | 每次任务 | `runs` 里一行，与主任务同形 |
 | 执行 | `RunManager::spawn_run` 登记的回调（实现是 `engine::agent::spawn_run`，带 panic 兜底） |
@@ -38,14 +38,14 @@
 
 | 工具 | 作用 | 立刻返回什么 |
 |---|---|---|
-| `request_teammate(role?, task?, name?)` | 申请队友；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id, can_spawn}` |
+| `request_teammate(role?, task?, name?)` | 申请队友（省略 `role` 缺省 `general-purpose`）；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id, can_spawn}` |
 | `assign_task(teammate, task, insert?)` | 给已有队友派同一件事的续接 / 补充；**新任务无关时改用 `request_teammate` 新建队友**；`insert=true` 改成**插话**（见 §2.1） | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
 | `wait_teammate(teammate?, timeout_secs?, full?)` | 有界等待（默认 600 秒，上限 1800 秒）；省略 `teammate`（或 `any` / `*`，且没有同名队友）= 等**任意一个**队友：谁先到终态就立即返回谁，不等全部完成。只认**本次等待开始之后完成**的终态（等待期间完成、已被回注认领的也返回，`already_delivered:true` 重读）；调用前早已结束的不重复返回。结论正文超 4000 字时默认只给前 4000 字（截断处写明共多少字），`full=true` 不截断 | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`（任意队友模式另带 `teammates[]`）；此前已交付过则 `already_delivered:true, delivered:false`（`output` 默认只给一行摘要 + 总字数 + 取全文的调用形状，不再重复正文；`full=true` 显式重读给全文） |
 | `get_teammate_transcript(teammate, run_id?, max_lines?)` | 只读：看队友的**过程**（指令、每次工具调用与结果、正文），不改任何状态 | `{ok, has_result, output, teammate, lines, truncated}` |
 | `list_teammates(include_summary?)` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
 | `dismiss_teammate(teammate, force?)` | 删除队友与全部历史；运行中要 `force` | `{ok, deleted, has_result, output, last_result, teammate}` 或 `{busy:true, run_id}` |
 
-六个工具只在**主会话**下发（`engine::subagent::can_dispatch` + `tools::assembly::append_subagent_defs`）；
+六个工具只在**主会话**且角色 `team_tools: true` 时下发（内置只有 `coder`；`engine::subagent::can_dispatch` + `tools::assembly::append_subagent_defs`）；
 队友会话拿不到它们，执行侧还有 `MAX_DEPTH` 深度闸门。
 
 五条容易误读的契约细节：
@@ -69,7 +69,7 @@
   `request_teammate` 新建队友：旧上下文（上一件事的报告与工具记录）会白白占 token、拖慢判断，
   还可能把上一轮的旧结论当成新任务的交付（2026-12-28 实测事故：`prompt-auditor` 的审计子会话
   被续接成了外部调研）。提示词与工具描述里这条是硬要求（`base/subagents.md`、
-  `orchestrator.md`、`defs.rs`），护栏是 `prompt::builtin::tests::跨任务不得续接旧队友的判据随内置正文下发`
+  `defs.rs`），护栏是 `prompt::builtin::tests::跨任务不得续接旧队友的判据随内置正文下发`
   与 `engine::subagent::tests::gates::队友工具描述要求续接前先判断同源`。
 
 ### 2.1 运行中插话（`assign_task(insert=true)`）
@@ -100,13 +100,13 @@
 
 ## 3. 名字与上限
 
-- 自动名：`<role>-0001`，例如 `coder-0001`、`reviewer-0001`。
+- 自动名：`<role>-0001`，例如 `general-purpose-0001`。
 - **`name` 是别名，不是身份**：可以带上自己的名字，但只有满足全部约束才被接受——
   ① 2~24 字符、只用 `[a-z0-9_-]`；② **不能长得像自动名**（`<role>-<四位序号>` 这种形态
-  一律拒）。第二条不是洁癖：旧上下文里的 `coder-0001` 是一个已经指向过某个队友的句柄，
+  一律拒）。第二条不是洁癖：旧上下文里的 `general-purpose-0001` 是一个已经指向过某个队友的句柄，
   允许别人再叫这个名字，就等于让同一个名字同时指两个队友，而两边的历史都不会报错。
 - 序号按**父会话 + 角色**存在 `settings`（`team_seq:<parent>:<role>`），单调递增；
-  删除后不复用——旧上下文里的 `coder-0001` 不会突然指向新队友。
+  删除后不复用——旧上下文里的 `general-purpose-0001` 不会突然指向新队友。
 - **会话组 9**（`Db::MAX_ACTIVE_RUNS_PER_SESSION_GROUP`）：同一会话组（父 + 全部队友）同时最多 9 个
   `pending`/`running` 的 run（父会话自己占一条），**先于**下面的队友上限判定。
 - **并发 8**（`MAX_ACTIVE_TEAMMATES`）：所有子会话里 `pending`/`running` 的 run 总数。
@@ -117,28 +117,31 @@
 
 ## 4. 角色参数（`request_teammate(role=…)`）
 
-- 入口模式（能在新建会话里选）有五个：`coder`（缺省）、`ask`、`orchestrator`、`architect`、`debug`；
-  `reviewer` / `researcher` 是派发专用。入口里 `orchestrator` 与 `ask`（均显式 `dispatchable: false`）不可派发，
-  其余可派成队友。领域专用角色（ahk / python / 提示词工程）不内置，用户可在 `Agents/` 下按需添加。
-- **「存在」不等于「能当队友」**：能否派发是角色文件 frontmatter 的 `dispatchable`（缺省 true，
-  只有显式 `false` 才不可派发；唯一解析实现 `roles::dispatchable_of`）。`orchestrator.md` 写
-  `false` ——队友会话不下发队友工具，它「不亲自写代码、全靠派活」的正文没有出口；靠与操作者
-  多轮问答工作的用户角色同理（子代理没有提问通道）。`<capabilities>` 的角色清单只取
-  `roles::dispatchable()`，与派发校验同源。入口可选与可派发**互不蕴含**：一个能选不能派，
-  另一个能派不能选。
-- **能力组随角色走**：`groups`（`read` / `edit` / `command` / `mcp` / `ask`）在装配期裁剪工作区
-  工具与提问，执行期再拒一次；`reviewer` / `researcher` 没有 `edit`，所以派出去的角色拿不到
-  写文件工具。宿主内在工具（`finish_task` / `todo_write` / 目标 / 队友）不受影响；
-  `ask_user_question` 属于 `ask` 组，专业模式按正文契约收紧。
+- 内置角色池只剩两个：`coder`（唯一入口、默认；`dispatchable: false`、`team_tools: true`、
+  `tools=read, edit, command, mcp, ask`）与 `general-purpose`（非入口；`dispatchable: true`、
+  `team_tools: false`、`tools=read, edit, command, mcp`）。`request_teammate` 省略 `role` 时
+  缺省派 `general-purpose`。用户角色（`<数据目录>/Agents/*.md`）恒为入口角色；
+  领域专用角色（ahk / python / 提示词工程）不内置，用户可在 `Agents/` 下按需添加。
+- **「存在」不等于「能当队友」**：能否派发是角色文件 frontmatter 的 `dispatchable`（缺省 **false**，
+  只有显式 `true` 才可派发；唯一解析实现 `roles::dispatchable_of`）。内置 `coder` 与没写
+  `dispatchable: true` 的用户角色都不可派——队友会话不下发队友工具、也没有提问通道，
+  派下去只会产出一份没人执行的计划。`<capabilities>` 的角色清单只取
+  `roles::dispatchable()`，与派发校验同源。入口可选与可派发**互不蕴含**：内置 `coder`
+  能选不能派，`general-purpose` 能派不能选。
+- **能力组随角色走**：`tools`（`read` / `edit` / `command` / `mcp` / `ask`，取代旧 `groups`，
+  旧键不再解析）在装配期裁剪工作区工具与提问，执行期再拒一次；键缺省 = 不限制，显式空 =
+  没有工作区工具。宿主内在工具（`finish_task` / `todo_write` / 目标）不受影响；队友六工具
+  由 `team_tools` 单独控制（缺省 false，显式 true 才下发；内置只有 `coder` 为 true）。
+  `ask_user_question` 属于 `ask` 组。
 - **三套校验分开**：`roles::find` 管「id 存不存在」（无解析层别名）；
   `roles::dispatchable`（读角色文件 frontmatter）管「能不能派成队友」；设置页的
   `roles::selectable_id`（只收入口）管「能不能选成会话身份」。任意两条混成一套两边都错：
-  要么专业角色出现在下拉里，要么派发被拒（清单成空承诺），要么把不可派发的角色列进清单
+  要么非入口角色出现在下拉里，要么派发被拒（清单成空承诺），要么把不可派发的角色列进清单
   叫模型白跑一轮。
 - **未知 id 与不可派发都不静默回落**：返回 `ok:false`；未知 id 列出全部 id，不可派发列出
-  **可派发**的 id 加替代动作。回落会变成「我申请了 reviewer，实际是 coder」，两边都看不出异常。
-- 角色绑定在建 run 之前写入；失败就不建任务（否则会留下一个 pending run，重启后被恢复
-  调度捡起时会以全局默认身份跑）。`coder` 存空串 = 「明确用内置默认、不跟随全局变化」。
+  **可派发**的 id 加替代动作。回落会变成「我申请了某个角色，实际却以另一个身份跑」，两边都看不出异常。
+- 角色绑定在建 run 之前写入（`general-purpose` 也显式绑定，不跟随全局默认变化）；
+  失败就不建任务（否则会留下一个 pending run，重启后被恢复调度捡起时会以全局默认身份跑）。
 
 ### 4.1 什么信号让模型真的去派
 
@@ -147,7 +150,7 @@
 
 | 载体 | 段 | 回答什么 |
 |---|---|---|
-| 基础规则 `crates/app/src/prompt/rules/builtin/base/subagents.md` 的「Team gate: write the decision before you touch the workspace」 | base（任何角色都在场） | **什么时候写、写在哪、什么格式**：只约束工具含 `request_teammate` 且具备 `edit` 或 `command` 的会话；只读会话（无 `edit`/`command`，如 `ask`）豁免、按自身读取回答、M1 只读上限不适用，只读角色确需派仍先写判定行。可见回复首行写固定记号 `组队判定：` 的中文模板判定行（`组队判定：派 — 角色：一句分工` / `组队判定：不派 — 类别：一句理由`，改判 `组队判定（改判）：派 — 角色：一句分工`）；闭合最小活类别 M1/M2/M3/U；超限改判；终局留痕。队友机制压成 4 条不变量（细节归工具描述）；输出契约唯一留 base |
+| 基础规则 `crates/app/src/prompt/rules/builtin/base/subagents.md` 的「Team gate: write the decision before you touch the workspace」 | base（任何角色都在场） | **什么时候写、写在哪、什么格式**：只约束工具含 `request_teammate` 且具备 `edit` 或 `command` 的会话；只读会话（无 `edit`/`command`）豁免、按自身读取回答、M1 只读上限不适用，只读角色确需派仍先写判定行。可见回复首行写固定记号 `组队判定：` 的中文模板判定行（`组队判定：派 — 角色：一句分工` / `组队判定：不派 — 类别：一句理由`，改判 `组队判定（改判）：派 — 角色：一句分工`）；闭合最小活类别 M1/M2/M3/U；超限改判；终局留痕。队友机制压成 4 条不变量（细节归工具描述）；输出契约唯一留 base |
 | `crates/app/src/prompt/builtin/Default.md`「双模式运行规则」 | role（可被角色文件整份替换） | **默认动作与节奏**：先判定再动手，派完接着干自己那部分 |
 | `<capabilities>` 的「可派发的角色」清单 | capabilities（只对能派发的会话注入） | **派谁**：每行的 id + 一句话适用场景 |
 
@@ -160,28 +163,28 @@
   不写进 base 与 role，模型会把它当成同步调用从而不敢派。`wait_teammate` 的 tool description
   只说工具怎么返回，改不了这个判断。
 - **正文提到的角色必须真能派。** `Default.md` 曾写「多写域并行拆解（`orchestrator`）」，而
-  `orchestrator` 是入口角色、`dispatchable: false`——模型照正文派一次就拿到报错，之后往往
-  不再尝试，现象就是「几乎不主动申请队友，一个人苦干」。护栏住
+  `orchestrator` 当时是入口角色、`dispatchable: false`（2026-12-31 起连同其余旧内置角色已删）——
+  模型照正文派一次就拿到报错，之后往往不再尝试，现象就是「几乎不主动申请队友，一个人苦干」。护栏住
   `crates/app/src/prompt/roles/tests.rs` 的「内置正文提到的角色必须真能派发」用例：正文里反引号包裹的
   token 若等于某个不可派发角色 id，同一行必须写明它不可派发（已做反向对照，改回
-  `orchestrator` 即红并点名行号）。
+  不可派发角色即红并点名行号）。
 - **2026-12-28：把措辞升级成「时刻 + 可见产物 + 举证责任」。** 前一轮改成「满足任一即派」后问题仍复现——
   判定依旧只发生在脑子里。现在：第一次调用工作区工具**之前**必须在可见回复第一行写固定记号
   `组队判定：` 的判定行（`派 — 角色：一句分工` / `不派 — 类别：一句理由`）；只有 M1 单点查询 /
   M2 单点改动 / M3 单条命令 / U 操作者豁免四类可写不派（可数上限）；超限写
   `组队判定（改判）：派 — …`；全程无队友参与时最终交付末行复述同一条 `不派` 行。记号常量
   `prompt::builtin::TEAM_GATE_MARKER` 供 `prompt::system` 的 roles_section 导语与 `request_teammate`
-  的 description 共用；护栏 `prompt::builtin::tests::{组队判定记号同源,组队判定位于subagents与orchestrator首节并写进输出契约,最小活类别码只在base子代理标准出现,旧逃生口措辞不得回潮}`
+  的 description 共用；护栏 `prompt::builtin::tests::{组队判定记号同源,最小活类别码只在base子代理标准出现,旧逃生口措辞不得回潮}`
   与 `engine::subagent::tests::gates::请求队友工具描述要求先写组队判定`。
 - **2026-12-28 第二轮收敛。** gate 只约束工具含 `request_teammate` 且具备 `edit` 或 `command` 的会话：
-  只读会话（如 `ask`）豁免、按自身读取回答、M1 只读上限不适用；只读角色确需派仍先写判定行（`ask.md`
-  写豁免，`architect.md` / `debug.md` 加主会话先写判定行）；判定行模板统一中文（`组队判定：派 — 角色：一句分工`
+  只读会话（无 `edit`/`command`）豁免、按自身读取回答、M1 只读上限不适用；只读角色确需派仍先写判定行；
+  判定行模板统一中文（`组队判定：派 — 角色：一句分工`
   / `组队判定：不派 — 类别：一句理由`，改判 `组队判定（改判）：派 — 角色：一句分工`）。`base/subagents.md`
-  订正入口角色事实（`orchestrator` / `ask` 入口且不可派发；`architect` / `debug` 入口且可派发），队友机制
+  当时订正了入口角色事实（2026-12-31 起内置池只剩 `coder` + `general-purpose`，旧六个内置角色全删），队友机制
   压成 4 条不变量（细节归工具描述），输出契约只留 base（四要素报告 + 不自包含说「见上文」）。`mechanism.md`
   反斜杠全改 `/`、AGENTS 段落与同名覆盖回指 base、`GET /api/rules` 注明「由操作者查看」，并纳入无红线测试；
-  护栏同步（G6 追加「结论放最后一段」「结论置于最后一段」，知识库落点断言移到 `MECHANISM`）；`roles/tests.rs`
-  新增 `只读入口角色无写与命令能力`。`roles_section` 导语用中文完整模板并补只读豁免括注；技能清单省略提示
+  护栏同步（G6 追加「结论放最后一段」「结论置于最后一段」，知识库落点断言移到 `MECHANISM`）。
+  `roles_section` 导语用中文完整模板并补只读豁免括注；技能清单省略提示
   写明 `name` 取 frontmatter、全局层 `<数据目录>/skills` 可被 `skills_dir` 整体覆盖。
 
 ## 5. 结论交付与自愈

@@ -342,7 +342,7 @@ pub(crate) enum Settled {
 
 /// 本轮下发的工具集合：装配 / 过滤 / 缓存键（见 `tool_assembly` 的模块文档）。
 mod tool_assembly;
-/// 只给测试用（生产路径不经它）：`engine::locate` 的用例要断言「定位子会话的工具集最小化」。
+/// 只给测试用（生产路径不经它）：用例需要断言本轮工具集。
 #[cfg(test)]
 pub(crate) use tool_assembly::build_tool_defs;
 pub(crate) use tool_assembly::CapabilitySnapshot;

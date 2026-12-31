@@ -196,15 +196,13 @@ export type Settings = {
   llm_active: string
   llm_title_model: string
   llm_polish_model: string
-  /** `locate_code` 定位子循环专用模型（空 = 未绑定；**不回落默认模型**）。 */
-  llm_locate_model: string
   thinking_level: string
   thinking: ThinkingOptions
   /** 模型周期同步间隔（秒；0 = 关闭；后端已钳到合法值）。 */
   model_sync_interval_secs: number
   /** 用户删掉、不再同步回来的模型引用（`(base_url, model)`）。 */
   model_sync_ignored: ModelRef[]
-  /** 各用途（chat / title / polish / locate）的解析结果，由后端算。 */
+  /** 各用途（chat / title / polish）的解析结果，由后端算。 */
   model_purposes: ModelPurpose[]
   /** 模型显示名 → 引用它的用途描述（删除/改名前的提示）。 */
   model_references: Record<string, string[]>
@@ -241,7 +239,6 @@ export type SettingsPatch = Partial<{
   llm_active: string
   llm_title_model: string
   llm_polish_model: string
-  llm_locate_model: string
   model_sync_interval_secs: number
   model_sync_ignored: ModelRef[]
   thinking_level: string
@@ -255,14 +252,15 @@ export type SettingsPatch = Partial<{
   tavily_api_keys: string[]
 }> & { model_sync_removed?: ModelRef[] }
 
-/** 角色行（`routes/agents.rs::row`）。`groups_declared=false` 才是「不限制」。 */
+/** 角色行（`routes/agents.rs::row`）。`tools_declared=false` 才是「不限制」；`team_tools=false` 没有队友工具。 */
 export type AgentRow = {
   id: string
   name: string
   description?: string
   when_to_use?: string
-  groups?: string[]
-  groups_declared?: boolean
+  tools?: string[]
+  tools_declared?: boolean
+  team_tools: boolean
   allowed_mcp_servers?: string[] | null
   selectable?: boolean
   entry?: boolean
