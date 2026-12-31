@@ -13,21 +13,19 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "read_file".into(),
-            description: "读取文本文件内容。自动检测并转换编码（UTF-8/UTF-16/UTF-32/GBK/Big5/Shift_JIS 等统一转为 UTF-8），并统一换行符为 LF。\n\
-             参数：path 必填；start_line / end_line 可选（**1 起、双端包含**）只要文件某几行。\n\
-             输出：内容为解码后的文本；encoding 为检测到的原始编码；bom 为 BOM 标记（如有）。\n\
-             • 看大文件的**某一段**（函数 / 报错上下文 / 某个 test）请直接用 start_line + end_line——这是内置能力，\
-               不要用 run_command 跑 `Get-Content` + 索引循环去切片（切片不中时还要反复重试，且 PowerShell 的引号/`$` 插值会报错）。\n\
-             • 不传行范围时只返回前 256KB（上下文保护），尾部会给出「已读到第几行」与续读该用的 start_line 值，\
-               而不是让你去 shell 里切。\n\
-             • 不知道内容在哪先用 search_code（返回文件:行号），再拿行号过来读这一段。"
+            description: "读取文本文件：自动检测编码（UTF-8/16/32、GBK、Big5 等 → UTF-8），换行符统一 LF。\n\
+             path 必填；start_line/end_line 可选（1 起、双端包含）。\n\
+             输出：解码文本 + encoding（原始编码）+ bom（如有）。\n\
+             • 读大文件一段用 start_line + end_line；别用 run_command 跑 Get-Content 切片（引号/$ 会踩坑）。\n\
+             • 不传行范围只返回前 256KB，尾部给已读行数与续读 start_line。\n\
+             • 找位置先用 search_code（返回 文件:行号）。"
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径：相对工作目录的路径或任意绝对路径"},
-                    "start_line": {"type": "integer", "description": "起始行号（1 起，包含）。省略则从第 1 行开始"},
-                    "end_line": {"type": "integer", "description": "结束行号（包含）。省略则到文件末尾，且受 256KB 上限约束"}
+                    "path": {"type": "string", "description": "文件路径：相对工作目录或绝对路径"},
+                    "start_line": {"type": "integer", "description": "起始行号（1 起，含）；省略=第 1 行"},
+                    "end_line": {"type": "integer", "description": "结束行号（含），省略到末尾；受 256KB 上限"}
                 },
                 "required": ["path"]
             }),
@@ -35,14 +33,13 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef {
             name: "write_file".into(),
             description: format!(
-                "写入文本文件（自动创建父目录，覆盖已有内容）。内容上限 {}MB——超限会被拒绝，\
-                 需要更大输出时请分段落盘（先 write_file 再 edit_file 追加）或交给 run_command 生成。",
+                "写入文本文件（自动建父目录、覆盖）。内容上限 {}MB，超限拒绝：分段落盘或 run_command 生成。",
                 MAX_WRITE_BYTES / (1024 * 1024)
             ),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径：相对工作目录的路径或任意绝对路径"},
+                    "path": {"type": "string", "description": "文件路径：相对工作目录或绝对路径"},
                     "content": {"type": "string", "description": "要写入的内容"}
                 },
                 "required": ["path", "content"]
@@ -51,16 +48,15 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef {
             name: "list_dir".into(),
             description: format!(
-                "列出目录内容。输出：每行一个 JSON 对象，为 {{\"name\":文件名,\"type\":\"dir\"|\"file\"|\"link\"|\"?\",\"size\":字节数}}——目录 size 为 0，空文件 size 也为 0 但 type=file 可区分；符号链接/目录联接 type=link 并附 target（目标类型，悬空为 \"?\"）与目标 size；\n\
-                 空目录返回 (空目录)；路径省略时默认列出当前工作目录。\n\
-                 上限：一次最多列 {MAX_ENTRIES} 项、输出 {OUT_KB}KB、最多扫描 {MAX_SCAN_ENTRIES} 项；触到时尾部会写出「共见 N 项 / 已列出 M 项」，\
-                 继续看请用 path 指定子目录。传的是**文件**时会报错并提示改用 read_file（不会当成权限问题）。",
+                "列出目录内容：每行一个 JSON 对象 {{\"name\":文件名,\"type\":\"dir\"|\"file\"|\"link\"|\"?\",\"size\":字节数}}。目录 size 0，空文件也 0 但 type=file 可区分；链接/联接 type=link，附 target（类型，悬空 \"?\"）与 size；\n\
+                 空目录返回 (空目录)；省略 path 列当前目录。\n\
+                 上限：列 {MAX_ENTRIES} 项、输出 {OUT_KB}KB、扫描 {MAX_SCAN_ENTRIES} 项；触到时尾部写「共见 N 项 / 已列出 M 项」，继续看用 path 指子目录；传文件会报错并提示用 read_file。",
                 OUT_KB = MAX_OUTPUT_BYTES / 1024
             ),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "目录路径：相对工作目录的路径（默认 .）或任意绝对路径"}
+                    "path": {"type": "string", "description": "目录路径：相对工作目录（默认 .）或绝对路径"}
                 }
             }),
         },

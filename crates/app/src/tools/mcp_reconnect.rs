@@ -19,17 +19,15 @@ pub fn mcp_reconnect_tool_def() -> ToolSchema {
         r#type: "function".into(),
         function: serde_json::json!({
             "name": "mcp_reconnect",
-            "description": "连接指定的外部 MCP server，返回连接结果与它提供的工具清单。\
-                             两种用法：① **加载按需 server**——系统提示的 `<capabilities>` 段列出了一些「尚未连接」的 \
-                             MCP server，它们的工具不在你的工具列表里；需要其中某个时调用本工具连接，\
-                             连接成功后它的工具从下一轮起可用（无需重新提问）。\
-                             ② **重连**——某 server 调用报错、掉线，或你怀疑它未连接时，重连以恢复。\
-                             注意：连接一个大 server 会显著增加后续每轮的请求体积，只加载当前任务真正需要的。\
-                             传 server=\"*\" 只重连**当前已连接**的 server（刷新工具），不会加载未连接的。",
+            "description": "连接指定的外部 MCP server，返回连接结果与工具清单。\
+                             ① 加载按需 server：<capabilities> 段列有「尚未连接」的 server，工具不在列表里；调它连接后其工具从下一轮起可用。\
+                             ② 重连：某 server 报错、掉线或怀疑未连接时重连恢复。\
+                             连接大 server 会增加每轮请求体积，只加载真正需要的。\
+                             传 server=\"*\" 只重连当前已连接的 server（刷新工具），不加载未连接的。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "server": {"type": "string", "description": "MCP server 名称（系统提示的 `<capabilities>` 段清单里有）；传 \"*\" 重连当前已连接的全部"}
+                    "server": {"type": "string", "description": "MCP server 名（<capabilities> 段清单）；\"*\" 重连当前已连接的全部"}
                 },
                 "required": ["server"]
             }

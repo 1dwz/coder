@@ -574,21 +574,18 @@ pub(crate) fn results_to_json(
 fn run_command_syntax(sh: &ShellInfo) -> String {
     let key = sh.key();
     let flag = sh.flag;
+    let base = format!("命令由 {key} {flag} 直接执行（argv 直传，无中间 shell）");
     if sh.is_powershell {
         format!(
-            "PowerShell 语法：命令由 {key} {flag} 直接执行（argv 直传，无中间 shell），禁止嵌套 powershell / pwsh -NoProfile -Command 包装（跑仓库脚本用 pwsh -File 脚本文件 不在此列）——外层会把双引号内的 $ 变量先插值成空；含 $ 的字符串用单引号（如 '$f'、'$env:VAR'），字符串内需引号时用反引号转义，不要用反斜杠。再嵌一层别的 shell（adb shell / ssh / su -c）时，不要把含 $、引号、管道的脚本直接传进去（会被外层先展开）：先写成本地脚本文件 → 推过去 → 再 sh 文件 执行。"
+            "PowerShell 语法：{base}；禁嵌套 powershell / pwsh -NoProfile -Command 包装（跑仓库脚本用 pwsh -File 除外）——外层会把双引号内 $ 插值成空。含 $ 字符串用单引号，串内引号用反引号转义（别用反斜杠）。再嵌 shell 时先写脚本文件、推过去再执行，别直接塞含 $、引号、管道的脚本。"
         )
     } else if key == "cmd" {
-        format!(
-            "cmd 语法：命令由 {key} {flag} 直接执行（argv 直传，无中间 shell）；不要嵌套 shell 包装；%变量% 按 cmd 规则。"
-        )
+        format!("cmd 语法：{base}；别嵌套 shell 包装；%变量% 按 cmd 规则。")
     } else if key == "bash" {
-        format!(
-            "bash 语法：命令由 {key} {flag} 直接执行（argv 直传，无中间 shell）；不要嵌套别的 shell 包装；含 $ 的字符串用单引号。"
-        )
+        format!("bash 语法：{base}；别嵌套别的 shell 包装；含 $ 的字符串用单引号。")
     } else {
         format!(
-            "命令行由当前实测 shell（{key}）直接执行（argv 直传，无中间 shell）；语法与引号规则见环境段的实测 shell 行。"
+            "命令行由实测 shell（{key}）直接执行（argv 直传，无中间 shell）；语法与引号见环境段实测 shell 行。"
         )
     }
 }
@@ -596,11 +593,11 @@ fn run_command_syntax(sh: &ShellInfo) -> String {
 /// `run_command` 描述里「失败即报错」的写法：按实测 shell 给对应语法。
 fn run_command_fail_hint(sh: &ShellInfo) -> &'static str {
     if sh.is_powershell {
-        "需要任一子命令失败即报错时请在命令内使用 $ErrorActionPreference='Stop' 或在末尾显式 exit $LASTEXITCODE"
+        "命令内用 $ErrorActionPreference='Stop' 或末尾 exit $LASTEXITCODE"
     } else if sh.key() == "cmd" {
-        "需要任一子命令失败即报错时用 && 串联或用 if errorlevel 判定"
+        "用 && 串联或用 if errorlevel 判定"
     } else {
-        "需要任一子命令失败即报错时用 set -e 或 && 串联"
+        "用 set -e 或 && 串联"
     }
 }
 
@@ -620,23 +617,17 @@ fn shell_defs(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
     let preview_kb = crate::tools::exec::PREVIEW_BYTES / 1024;
     let run_command_desc = format!(
         "在工作目录中同步执行一条命令。\n\
-         返回字段：ok 反映整条 shell 命令（{shell_key} 进程）的最终退出码——命令链（分号分隔）取最后一条语句的退出码，\
-         {fail_hint}。\n\
-         exit_code 直接给出退出码（整数；命令超时/被终止时无该字段）；output 恒携带完整输出\
-         （stdout 与 stderr 分段，--- stdout --- / --- stderr --- 标记来源；非零退出码额外附 Exit code 行）；\
-         duration_ms 为执行耗时（毫秒）。\n\
-         执行特性只有这三条，**没有别的守护**——不要假设命令会被拦下来：\n\
-         • 看门狗超时：默认 60s，最大 300s，超时自动终止整个进程树（超时前已产生的输出会保留；\
-           但子进程自己 stdout 缓冲、被杀时还没刷出的部分拿不到——需要实时输出请用 background_run）\n\
-         • 进程树随命令结束一并回收（Job Object）：命令里拉起的常驻守护（如 adb server）不会跨调用活着\n\
-         • 输出截断：超过 2000 行时保留头尾各 1000 行；再超 50KB 时**只保留尾部 {preview_kb}KB 预览**（报错与最终结论在最后一行，砍头不砍尾）。提示含总行数/字节数、保留行数与触发阈值，\
-           全量输出落盘并在结果的 stored 字段给出路径，按路径用 read_file + start_line/end_line 分段读（预览只有 {preview_kb}KB，要更多按 stored 读）\n\
-         • ANSI 颜色转义会被剥掉，命令带的控制序列不进入结果\n\
-         stdin 支持：命令需要输入时用 input 参数，如 {{\"command\":\"grep ERROR\",\"input\":\"a\\nERROR b\\nc\"}}\n\
-         需要反复试错、多步编排或超过一行的命令：先用 write_file 落一个临时脚本（路径要确定性给出），再在同一轮调用本工具执行——写脚本与跑脚本必须放在同一轮发出，不得拆成两轮往返。\n\
-         **本工具是同步前台命令：会一直阻塞到进程退出或看门狗超时**。常驻、不会自己退出的进程（dev server / watch / serve / 任何服务）必须改用 background_run——用本工具跑它只会白等超时再被杀掉整棵进程树。\n\
-         预计超过 5 分钟的长任务也改用 background_run（用法见该工具说明）。\n\
-         **顺手给 description**：一句话说明这条命令在做什么（15~40 字），它会成为命令卡折叠态的标题，用户回看时不用读完整条命令。只在命令较长或意图不明显时写；`ls` 这种一目了然的可省略。\n\
+         ok 反映整条 shell 命令（{shell_key} 进程）的退出码；分号链取最后一条语句。任一子命令失败即报错：{fail_hint}。\n\
+         exit_code 为退出码（整数；超时/被终止时无）；output 带完整输出（stdout/stderr 分段标记；非零退出码附 Exit code 行）；duration_ms 为耗时 ms。\n\
+         只有这些执行特性，没有别的守护：\n\
+         • 看门狗超时：默认 60s，最大 300s，超时杀进程树（之前输出保留；子进程 stdout 缓冲未刷出的拿不到，实时输出用 background_run）\n\
+         • 进程树随命令结束回收（Job Object）：拉起的常驻守护（如 adb server）不跨调用存活\n\
+         • 输出截断：超过 2000 行保留头尾各 1000 行；再超 50KB 只留尾部 {preview_kb}KB（砍头不砍尾，报错与结论在最后一行）；提示给总行数/字节数、保留行数与阈值，全量落盘、stored 给路径，用 read_file [start_line/end_line] 读\n\
+         • ANSI 颜色转义会被剥掉，控制序列不进结果\n\
+         stdin：需要输入时用 input 参数。\n\
+         反复试错、多步编排或超一行的命令：先用 write_file 落临时脚本（路径确定性给出），再同一轮调本工具执行。\n\
+         本工具是同步前台命令，会一直阻塞到进程退出或看门狗超时；常驻、不会自己退出的进程（dev server / watch 等）必须改用 background_run——拿它跑只会白等超时再被杀进程树，超 5 分钟的长任务也用它。\n\
+         顺手给 description：一句话说明命令做什么（15~40 字），作为命令卡折叠态标题；意图不明显或较长时才写，ls 可省。\n\
          {syntax}"
     );
     vec![
@@ -647,9 +638,9 @@ fn shell_defs(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "要执行的命令行"},
-                    "description": {"type": "string", "description": "**一句话说明这条命令在做什么**（人读，15~40 字）。会显示在对话流的命令卡折叠态里，替代冗长的命令原文——用户在回看时靠它判断「这步在干什么」。省略时卡片显示命令本身。"},
+                    "description": {"type": "string", "description": "一句话人读说明；省略时显示命令本身。"},
                     "timeout_secs": {"type": "integer", "description": "超时秒数，默认 60，最大 300"},
-                    "input": {"type": "string", "description": "可选：写入命令 stdin 的内容（命令从标准输入读取数据时使用）"},
+                    "input": {"type": "string", "description": "可选：写入 stdin 的内容"},
                     "env": {"type": "object", "description": "可选：附加环境变量，如 {\"RUST_LOG\":\"debug\"}"}
                 },
                 "required": ["command"]
@@ -657,22 +648,22 @@ fn shell_defs(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
         ),
         tool(
             "background_run",
-            "在后台异步执行命令，立即返回 task_id。\n\
-             **启动后就继续推进其它能做的工作，不要立刻 background_wait 空等**——\
-             没人在等它时，任务结束（成功、失败或超时）会自动把结果作为一条消息送进会话（会话空闲时自动开新轮）。\n\
-             只有后续步骤确实依赖它的输出时，才 background_wait(task_id) 等它\
-             **长任务一次等到终态**：构建 / 测试 / 下载等已知会跑很久的任务，background_wait 直接传 timeout_secs=0（等到任务结束，上限为该任务剩余执行时限）或显式预计秒数（如 600–900）——不要用默认 120 秒对同一 task_id 反复轮询（每次重等都是一轮完整 LLM 请求）。\n\
-             平时用 background_output 看最新进度，background_kill 提前终止（整个进程树）。\n\
-             默认超时 1 小时，最大 24 小时，超时自动终止整个进程树。\n\
-             **任务只存在进程内存里**：服务重启/看门狗重启后 task_id 全部失效，\
-             旧 id 会报「任务不存在」。此时不要重试旧 id——重新 background_run 起一个新任务。",
+            "后台异步执行命令，立即返回 task_id。\n\
+             **启动后继续做别的，不要立刻 background_wait 空等**——\
+             没人在等时，任务结束（成功/失败/超时）会自动把结果送进会话（空闲时自动开新轮）。\n\
+             只在后续步骤确实依赖其输出时才 background_wait(task_id)。\
+             长任务一次等到终态：background_wait 传 timeout_secs=0（等到结束，上限剩余时限）或显式秒数（如 600–900），别用默认 120 秒对同一 task_id 反复轮询。\n\
+             background_output 看进度，background_kill 提前终止（整个进程树）。\n\
+             默认超时 1 小时，最大 24 小时，超时自动终止进程树。\n\
+             任务只存在进程内存里：重启（服务/看门狗）后 task_id 全失效，\
+             旧 id 报「任务不存在」——别重试，重新 background_run。",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "要在后台执行的命令行"},
-                    "description": {"type": "string", "description": "**一句话说明这条命令在做什么**（人读，15~40 字）。会显示在对话流的命令卡折叠态里，替代冗长的命令原文。省略时卡片显示命令本身。"},
-                    "timeout_secs": {"type": "integer", "description": "任务超时秒数，默认 3600（1 小时），最大 86400（24 小时）"},
-                    "input": {"type": "string", "description": "可选：写入命令 stdin 的内容"},
+                    "description": {"type": "string", "description": "一句话说明命令做什么（人读，15~40 字），作为命令卡折叠态标题；省略时显示命令本身。"},
+                    "timeout_secs": {"type": "integer", "description": "超时秒数，默认 3600（1 小时），最大 86400（24 小时）"},
+                    "input": {"type": "string", "description": "可选：写入 stdin 的内容"},
                     "env": {"type": "object", "description": "可选：附加环境变量"}
                 },
                 "required": ["command"]
@@ -680,38 +671,32 @@ fn shell_defs(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
         ),
         tool(
             "background_wait",
-            "等后台任务完成（**有界等待**，不是一直等到底）。\n\
-             **只在后续步骤确实依赖它的输出时才调用**——不依赖就别空等，先去做别的：\n\
-             没人在等时，任务结束会自动把结果送进会话（会话空闲时自动开新轮）。\n\
-             默认只等 120 秒：任务在窗口内结束 → 返回终态、退出码、耗时与输出预览；\n\
-             没结束 → 返回当前进展与**输出增长读数**，并把控制权交回给你（**那是进展读数，不是失败**）——\n\
-             **长任务（构建 / 测试 / 下载）一次等到终态**：传 timeout_secs=0（等到任务结束，上限为该任务剩余执行时限，最长 86400）或显式预计秒数（如 600–900）——不要用默认 120 秒对同一个 task_id 反复轮询：每重等一次 = 多一轮完整 LLM 请求；超时后不要立刻重调 background_wait，先看增长读数或 background_output，去做别的，或结束本轮等自动回注。\n\
-             要等更久就**显式**传 timeout_secs（最大 86400）；\n\
-             传 timeout_secs=0 表示等到任务终态（上限为该任务剩余执行时限）。\n\
-             超时回执里的「增长 N 字节」与「**没有增长**」是判断「在干活」与「挂死」的唯一依据：\n\
-             在涨说明在干活，长时间没有增长才考虑 background_kill。\n\
-             轮询采用指数退避：初始 poll_interval_secs（默认 5s，最小 1s），每轮采样后翻倍至 60s 封顶。\n\
-             **等到了就不会再另外通知**：终态由本次工具调用返回，不会再把你叫回来一遍——\n\
-             任务已完成就接着干，不要重发 background_wait 求同一份结果。\n\
-             **任务只存在进程内存里**：重启后旧 task_id 会报「任务不存在」，\n\
-             报错里会列出当前内存中还活着的任务；都不合适就重新 background_run。",
+            "等后台任务完成（有界等待）。\n\
+             只在后续步骤确实依赖它的输出时才调用——不依赖就先做别的：\
+             没人在等时，任务结束会自动把结果送进会话。\n\
+             默认只等 120 秒：窗口内结束 → 返终态、退出码、耗时与输出预览；\n\
+             没结束 → 返回进展与增长读数并交回（那是进展读数，不是失败）。\n\
+             长任务（构建/测试等）一次等到终态：传 timeout_secs=0（等到结束，上限剩余时限，最长 86400）或显式秒数（如 600–900）——别用默认 120 秒对同一 task_id 反复轮询；超时后别立刻重调，先看增长或 background_output，或结束本轮等自动回注。\n\
+             要等更久可显式传 timeout_secs（最大 86400）。\n\
+             回执的「增长 N 字节」与「没有增长」是判断在干活还是挂死的唯一依据：在涨=在干活，长时间没增长才考虑 background_kill。\n\
+             等到了不再另通知：终态由本次调用返回，任务已完成别再重发 background_wait。\n\
+             任务只存在进程内存里：重启后旧 task_id 报「任务不存在」（报错列出活着的任务）；都不合适重新 background_run。",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string", "description": "background_run 返回的任务 ID"},
-                    "timeout_secs": {"type": "integer", "description": "本次等待上限秒数：默认 120；传 0 = 等到任务结束（上限为该任务剩余执行时限，最长 86400）；其余值按 1..86400 夹取"},
-                    "poll_interval_secs": {"type": "integer", "description": "初始轮询间隔秒数，默认 5，最小 1（之后每轮 ×2，封顶 60）"}
+                    "timeout_secs": {"type": "integer", "description": "等待上限秒数：默认 120；0 = 等到任务结束（最长 86400）；其余按 1..86400 夹取"},
+                    "poll_interval_secs": {"type": "integer", "description": "初始轮询间隔秒数，默认 5，最小 1（每轮 ×2，封顶 60）"}
                 },
                 "required": ["task_id"]
             }),
         ),
         tool(
             "background_output",
-            "读取后台任务的 stdout/stderr。\n\
-             read_mode=head 看开头，tail（默认）看最新进度；max_lines 控制行数（默认 200）。\n\
-             两侧各自按「行数 + 字节」两条预算裁切（单侧 64KB）：代码先到时就**不会**建议调大 max_lines——\
-             那没用，该按行读文件或让任务分段输出。回执里会说清是谁先到的。\n\
-             **任务只存在进程内存里**：重启后旧 task_id 报「任务不存在」，要重新 background_run。",
+            "读取后台任务 stdout/stderr。\n\
+             read_mode=head 看开头，tail（默认）看最新；max_lines 控行数（默认 200）。\n\
+             两侧各按「行数 + 字节」预算裁切（单侧 64KB）；行数先到时不建议调大 max_lines，该按行读文件或分段输出（回执说明哪条先到）。\n\
+             任务只存在进程内存里：重启后旧 task_id 报「任务不存在」，需重新 background_run。",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -724,7 +709,7 @@ fn shell_defs(sh: &ShellInfo) -> Vec<crate::contracts::ToolDef> {
         ),
         tool(
             "background_kill",
-            "终止运行中的后台任务（终止整个进程树，含所有子进程），任务状态置为 killed。",
+            "终止运行中的后台任务（整个进程树，含子进程），任务状态置为 killed。",
             serde_json::json!({
                 "type": "object",
                 "properties": {

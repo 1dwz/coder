@@ -37,17 +37,16 @@ pub const MAX_ID_CHARS: usize = 500;
 const PREVIOUS_PLAN_KEY: &str = "__previous_todo_plan";
 
 const DESCRIPTION: &str = concat!(
-    "当明确记录进度有助于澄清问题时，用本工具创建并维护一份用户可见的精简任务清单。\n\n",
+    "需要明确记录进度时，维护用户可见的精简任务清单。\n\n",
     "## 何时使用\n",
-    "- 复杂、含糊或多阶段的工作；有多个独立结果或重要依赖；需要检查点；或用户明确要求待办清单。\n",
-    "- 不要用于简单或单步的工作、纯对话或信息类请求、以及可直接回答或完成的任务——除非用户明确要求清单。\n\n",
+    "- 复杂/含糊/多阶段；多个独立结果或重要依赖；需检查点；用户明确要求。\n",
+    "- 不要用于简单/单步、纯对话、信息类或可直接完成的任务——除非用户要求。\n\n",
     "## 规划清单\n",
-    "- 保持清单简短、面向结果：用少量有意义、按逻辑顺序排列、可验证的步骤；不要为每个错误、文件、命令或小改动单独建待办。\n",
-    "- 仅在工作存在真实依赖时使用 blockedBy：只引用本清单里的待办 id，独立的工作不要写依赖。\n",
-    "- 整份清单最多一个 in_progress。已有计划时保持状态最新：完成的工作标 completed，范围或方案变化时修订计划，",
-    "删掉不再相关的项；不要把未完成或受阻的工作标成 completed。\n",
-    "- 每次调用都给出完整清单（整份替换上一份；不要只发改动项，少发的项会被当成删掉）；传空数组 [] 表示清空清单。\n",
-    "- 调用本工具后不要在正文里重复抄写整份清单。"
+    "- 简短、面向结果、按逻辑顺序、可验证；不要为每个错误/文件/命令/小改动建待办。\n",
+    "- 仅真实依赖时用 blockedBy：只引本清单 id，独立不写依赖。\n",
+    "- 最多一个 in_progress；完成标 completed，变化时修订并删不再相关项；未完成或受阻不得标 completed。\n",
+    "- 每次给完整清单（整份替换；少发的项视为删除）；[] 清空。\n",
+    "- 调用后不要在正文抄写清单。"
 );
 
 const NOOP_LLM_CONTENT: &str = "Todo list is already up to date. No changes were needed.\n\n<system-reminder>\nYour todo list was not modified because it is already current. Continue with your existing tasks.\n</system-reminder>";
@@ -103,36 +102,33 @@ pub fn tool_def() -> crate::contracts::ToolDef {
                 (
                     "id",
                     string().desc(&format!(
-                        "必填。待办 id：去除空白后非空、不超过 {MAX_ID_CHARS} 字符；数组内唯一，供 blockedBy 引用。"
+                        "必填。去空白后非空、≤{MAX_ID_CHARS} 字符；唯一，供 blockedBy 引用。"
                     )),
                     true,
                 ),
                 (
                     "content",
-                    string().desc("必填。这一项要做的事（去除空白后非空）。"),
+                    string().desc("必填。要做的事，非空。"),
                     true,
                 ),
                 (
                     "status",
                     enum_str(STATUSES).desc(
-                        "必填。这一项的状态：pending（未开始）/ in_progress（进行中）/ completed（已完成）。\
-                         同一时刻最多一个 in_progress。",
+                        "必填。pending（未开始）/ in_progress（进行中）/ completed（已完成）；最多一个 in_progress。",
                     ),
                     true,
                 ),
                 (
                     "blockedBy",
                     array(string()).desc(
-                        "可选。本项依赖的待办 id 列表（它们完成后本项才可开始）：\
-                         只能引用本清单里的 id，不得重复、不能包含自己、不能成环。\
-                         旧清单仍有未完成项时，省略 blockedBy 会沿用同 id 旧项的依赖；显式写 [] 表示清除。",
+                        "可选。依赖的待办 id（完成后本项方可开始）：只引本清单 id，不得重复、自引、成环；旧清单有未完成项时，省略沿用同 id 旧依赖，[] 清除。",
                     ),
                     false,
                 ),
             ])
-            .desc("清单的一项。每次调用都要给出全部项，不是只给改动的那几项。"),
+            .desc("一项；每次给全部项，不是只给改动项。"),
         )
-        .desc("更新后的完整待办清单（整份替换上一份；空数组 [] 表示清空清单）。"),
+        .desc("完整清单（整份替换；[] 清空）。"),
         true,
     )]);
     // qwen schema（todoWrite.ts:36-77）里 DSL 表达不了的约束，按同一份字段就地补齐：

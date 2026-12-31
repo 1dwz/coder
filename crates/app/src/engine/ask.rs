@@ -527,26 +527,26 @@ pub(crate) fn tool_def() -> ToolSchema {
         function: serde_json::json!({
             "name": TOOL_NAME,
             "description": format!(
-                "向用户提出 1-4 个选择题并**阻塞等待**其作答（用户也可以自行输入、补充说明或直接拒绝回答）。\n\
-                 什么时候该用：只有人能拍板的**偏好 / 取舍 / 授权**问题——例如「用哪个库」「这两条实现路径走哪条」\
-                 「要不要删掉旧数据」。你无法从文件、命令或测试里查证，而猜错的代价又明显时，用它；\
-                 不要只在正文里发问（正文发问不阻塞：你会按自己的假设继续做，而用户还没看到问题）。\n\
-                 什么时候不该用：能自己查证的（先查）、需求里已经写明的、语义上只有一个合理默认值的\
-                 （按默认做，并在交付说明里写出你的假设）、以及同一轮里重复提问。\n\
-                 硬性限制（超出会返回错误）：1-4 个问题；每个问题 2-4 个选项；header 最多 {h} 个字符；\
-                 选项 label 最多 {l} 个字符（1-5 个词）且不得重复；问题正文不得重复；\
-                 不得把「{custom}」当作选项名（宿主会自动追加这一行供用户输入，也不要用 Other）。\n\
-                 每个选项都要给 description（选它意味着什么、代价是什么）。可选的 preview（Markdown）\
-                 会在用户选中该选项时展示，用于方案 / 代码对比（仅单选问题有效）。\
-                 multiSelect=true 表示可多选（用于「要开哪些功能」这类互不排斥的选择）。\n\
-                 本工具会一直等到用户作答为止（等待上限由设置项 `ask_timeout_secs` 决定，\
-                 默认 {m} 分钟，范围 10 秒–24 小时），\
-                 或用户明确拒绝，或任务被取消。\
-                 无人值守任务没有交互界面，调用会直接被拒绝。\n\
-                 返回：用户的回答以「问题」=「回答」逐条回填；用户拒绝或超时则返回说明——\
-                 此时**不要重复提问**，改为按你自己的判断继续，并在交付说明里写明你采用的假设。\
-                 例外：若该问是为了授权一个**不可逆动作**（删数据 / 写远端 / 迁移 / 花钱），\
-                 拒答与超时的默认值一律是「不做」——只报告「待确认」，不得自行继续。",
+                "向用户提 1-4 个选择题并阻塞等待（可自行输入/补充/拒绝）。\n\
+                 何时用：只有人能拍板的偏好/取舍/授权——如选库、走哪条路径、\
+                 要不要删旧数据；自己查不到而猜错代价明显时用；\
+                 不要只在正文发问（不阻塞：你会按假设继续，用户未看到）。\n\
+                 何时不用：能自查的（先查）、需求已写明、只有一个合理默认值的\
+                 （按默认做并写明假设）、同一轮重复提问。\n\
+                 硬限（超出报错）：1-4 问题；每题 2-4 选项；header ≤ {h} 字；\
+                 label ≤ {l} 字（1-5 词）且不重复；问题正文不重复；\
+                 不得用「{custom}」作选项名（宿主自动追加，也不要用 Other）。\n\
+                 选项必须给 description（含义/代价）；可选 preview（Markdown）\
+                 选中时展示，供方案/代码对比（仅单选）。\
+                 multiSelect=true 可多选（互不排斥时）。\n\
+                 等用户作答（上限见 ask_timeout_secs，\
+                 默认 {m} 分钟，10 秒–24 小时），\
+                 或用户明确拒绝、或任务被取消。\
+                 无人值守无界面，调用直接拒绝。\n\
+                 返回：回答按「问题」=「回答」回填；拒绝/超时给说明——\
+                 此时不要重复提问，按自己判断继续并写明假设。\
+                 例外：若为授权**不可逆动作**（删除/覆盖数据、迁移、安装卸载、写远端、花钱、凭据、操作者系统之外——见基础规则 Action Scope），\
+                 拒答/超时默认不做——只报「待确认」，不得继续。",
                 h = MAX_HEADER_CHARS,
                 l = MAX_LABEL_CHARS,
                 custom = CUSTOM_LABEL,
@@ -559,39 +559,39 @@ pub(crate) fn tool_def() -> ToolSchema {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_QUESTIONS,
-                        "description": "要向用户提出的问题（1-4 个）",
+                        "description": "1-4 个问题",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "question": {
                                     "type": "string",
-                                    "description": "完整的问句，以问号结尾。多选时措辞要相应调整（如「要开哪些…」）"
+                                    "description": "完整问句，问号结尾；多选相应调整"
                                 },
                                 "header": {
                                     "type": "string",
                                     "maxLength": MAX_HEADER_CHARS,
-                                    "description": format!("最多 {MAX_HEADER_CHARS} 个字符的短标签，显示在问题旁边，如「鉴权方式」「实现路径」")
+                                    "description": format!("短标签（≤{MAX_HEADER_CHARS} 字）")
                                 },
                                 "options": {
                                     "type": "array",
                                     "minItems": MIN_OPTIONS,
                                     "maxItems": MAX_OPTIONS,
-                                    "description": "该问题的 2-4 个选项，彼此应有明确区分。「自行输入」那一行由宿主自动追加，不要自己写",
+                                    "description": "2-4 个选项，彼此区分；「自行输入」行宿主追加，不要自己写",
                                     "items": {
                                         "type": "object",
                                         "properties": {
                                             "label": {
                                                 "type": "string",
                                                 "maxLength": MAX_LABEL_CHARS,
-                                                "description": format!("用户会看到并点击的选项文本，最多 {MAX_LABEL_CHARS} 个字符（1-5 个词）")
+                                                "description": format!("选项文本，≤{MAX_LABEL_CHARS} 字")
                                             },
                                             "description": {
                                                 "type": "string",
-                                                "description": "选它意味着什么、代价或影响是什么"
+                                                "description": "选它意味着什么、代价"
                                             },
                                             "preview": {
                                                 "type": "string",
-                                                "description": "选中该项时展示的 Markdown（方案草图、代码片段、对比表），仅单选问题有效"
+                                                "description": "选中时展示的 Markdown（方案/代码/对比表），仅单选"
                                             }
                                         },
                                         "required": ["label", "description"]
@@ -600,7 +600,7 @@ pub(crate) fn tool_def() -> ToolSchema {
                                 "multiSelect": {
                                     "type": "boolean",
                                     "default": false,
-                                    "description": "true = 允许多选（选项之间不互斥时用）"
+                                    "description": "true = 多选（选项不互斥）"
                                 }
                             },
                             "required": ["question", "header", "options"]
@@ -718,7 +718,7 @@ fn decline_message(note: &str) -> String {
     format!(
         "用户拒绝回答本次提问{tail}。**不要重复提问同一问题**：请按你自己的判断继续，\
          并在交付说明里写明你采用的假设与理由（必要时在正文里提醒用户该项尚未确认）。\
-         例外：若本问是为了授权一个不可逆动作（删数据 / 写远端 / 迁移 / 花钱），默认值是不做——\
+         例外：若本问是为了授权**不可逆动作**（删除/覆盖数据、迁移、安装卸载、写远端、花钱、凭据、操作者系统之外——见基础规则 Action Scope），默认值是不做——\
          停下来报告「待确认」，不得自行执行。"
     )
 }
@@ -742,7 +742,7 @@ fn timeout_message(timeout: std::time::Duration) -> String {
     format!(
         "等待用户回答超时（{human}）：用户未在时限内作答，本次提问已作废。\
          不要再自动重试同一问题——请按你自己的判断继续，并在交付说明里写明你采用的假设，\
-         同时提醒用户该问题尚未确认。例外：若本问是为了授权一个不可逆动作，默认值是不做。"
+         同时提醒用户该问题尚未确认。例外：若本问是为了授权**不可逆动作**（删除/覆盖数据、迁移、安装卸载、写远端、花钱、凭据、操作者系统之外——见基础规则 Action Scope），默认值是不做。"
     )
 }
 

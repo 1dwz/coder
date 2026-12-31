@@ -89,24 +89,18 @@ pub const BLOCK_TYPES: [&str; 9] = [
 /// **complete, copyable block**. Keep it to one line per type — the examples in the tool
 /// description carry the composition, this carries the vocabulary.
 pub fn report_contract() -> &'static str {
-    "结构化写法（blocks）：status 可选（done | partial | blocked，缺省 done），blocks 是块数组；\n\
-     不想写结构化块时，把结论放进 result 字符串即可（见示例 0）。\n\
-     每块是一个对象，t 决定渲染器；下面每行就是一个可以直接照抄的块：\n\
-     - text: {\"t\":\"text\",\"v\":\"一段正文，支持 `行内代码` 与 **粗体**\"}\n\
-     - list: {\"t\":\"list\",\"title\":\"做了什么\",\"items\":[\"条目一\",\"条目二\"]}\n\
-     - checks: {\"t\":\"checks\",\"title\":\"验证\",\"items\":[{\"label\":\"cargo test\",\"value\":\"1195 passed\",\"ok\":true}]}\n\
-     - files: {\"t\":\"files\",\"title\":\"改动\",\"items\":[{\"path\":\"src/a.rs\",\"line\":12,\"add\":8,\"del\":2}]}\n\
-     （**files 块不要自己写**：条目与增删行数由宿主按 write_file / edit_file 的真实改动生成）\n\
-     - kv: {\"t\":\"kv\",\"items\":[{\"k\":\"耗时\",\"v\":\"1.2s\"}]}\n\
-     - table: {\"t\":\"table\",\"head\":[\"项\",\"值\"],\"rows\":[[\"内存\",\"312 MB\"]]}\n\
-     - code: {\"t\":\"code\",\"lang\":\"text\",\"v\":\"$ cargo test\"}\n\
-     - md: {\"t\":\"md\",\"title\":\"细节\",\"v\":\"Markdown 正文\"}\n\
-     - note: {\"t\":\"note\",\"tone\":\"warn\",\"v\":\"需要注意的一句\"}\n\
-     title 可选；tone 取 info | ok | warn | err。items 的写法随 t 变：list 直接写字符串，\
-     checks / files / kv 写对象（字段见上）。checks 的条目可以带可选的 `detail`（完整日志或失败原因，\
-     前端点开这一行才展开）。\n\
-     **blocks 直接写成 JSON 数组**：不要再把它包成字符串，也不要只写一个块对象；\
-     写不出来时直接传 result 字符串（最简写法）。"
+    r#"结构化写法：blocks 为块数组，t 定渲染器；status 可选（done|partial|blocked，缺省 done）：
+- text: {"t":"text","v":"a"}
+- list: {"t":"list","items":["a"]}
+- checks: {"t":"checks","items":[{"label":"a"}]}
+- files: {"t":"files","items":[{"path":"a"}]}
+- kv: {"t":"kv","items":[{"k":"a","v":"b"}]}
+- table: {"t":"table","head":["a"],"rows":[["b"]]}
+- code: {"t":"code","v":"a"}
+- md: {"t":"md","v":"a"}
+- note: {"t":"note","v":"a"}
+title 可选；tone=info|ok|warn|err；items：list 字符串、checks/files/kv 对象；checks 可带 detail；files 宿主生成，不要自己写。
+blocks 写 JSON 数组（不包字符串、不只写单块）；写不出就传 result。"#
 }
 
 /// The structured schema for the `blocks` array.
@@ -118,73 +112,53 @@ pub fn report_contract() -> &'static str {
 pub fn blocks_schema() -> crate::tools::schema::Schema {
     use crate::tools::schema::{any, array, enum_str, object, string};
     array(object(&[
-        (
-            "t",
-            enum_str(&BLOCK_TYPES).desc(
-                "block type: text | list | checks | files | kv | table | code | md | note",
-            ),
-            true,
-        ),
-        ("title", string().desc("optional section title"), false),
-        ("v", string().desc("body of text/note/code/md"), false),
+        ("t", enum_str(&BLOCK_TYPES).desc("块类型"), true),
+        ("title", string().desc("小节标题"), false),
+        ("v", string().desc("text/note/code/md 正文"), false),
         (
             "items",
-            array(any()).desc(
-                "list：字符串数组（[\"a\",\"b\"]）；checks：{label, value?, ok?, detail?}；files：**由宿主按真实工具改动生成，不要自己写**；kv：{k, v}",
-            ),
+            array(any())
+                .desc("list 字符串；checks {label,value?,ok?,detail?}；files 宿主生成；kv {k,v}"),
             false,
         ),
-        ("head", array(string()).desc("table column names"), false),
-        ("rows", array(array(string())).desc("table rows (each as long as head)"), false),
-        ("lang", string().desc("code language tag (optional)"), false),
-        ("tone", enum_str(&NOTE_TONES).desc("note tone"), false),
+        ("head", array(string()).desc("table 列名"), false),
+        (
+            "rows",
+            array(array(string())).desc("table 行（同 head 长度）"),
+            false,
+        ),
+        ("lang", string().desc("code 语言（可选）"), false),
+        ("tone", enum_str(&NOTE_TONES).desc("note 语气"), false),
     ]))
-    .desc("按顺序渲染的块；第一块就是结论开头")
+    .desc("按顺序渲染的块")
 }
 
 /// Why and when to call this tool. One paragraph, no format details.
-const PURPOSE: &str = "结束当前任务，并交付一份结构化结论。\n\
-     任务完成必须调用 finish_task 交付：只输出正文、不调用它不算收尾；准备好交付时直接调用本工具，不要只写一段正文就停下。\n\
-     已交付完整结果、简单问答、或确实无法继续时才调用；还有未完成的查证 / 编码 / 测试 / 关联改动时不要调用。";
+const PURPOSE: &str = "结束任务并交付结论。\n\
+     必须调用 finish_task 才能收尾：只输出正文不算；准备好就调用。\n\
+     已交付完整结果、简单问答或无法继续才调用；还有未完成查证/编码/测试/关联改动则不要。";
 
 /// Example 0 — the natural-language fallback. Smallest possible call.
-const EXAMPLE_SIMPLE: &str = "示例 0（最简单的自然语言交付，小模型优先用这个）：\n\
+const EXAMPLE_SIMPLE: &str = "示例 0（最简）：\n\
      ```json\n\
-     {\"status\":\"done\",\"result\":\"`cargo test -p app --lib` 只跑库内用例。\"}\n\
+     {\"status\":\"done\",\"result\":\"结论。\"}\n\
      ```";
 
-/// Example 1 — a plain answer. Kept tiny so the model sees the floor, not the ceiling.
-const EXAMPLE_PLAIN: &str = "示例 1（简单结构化问答）：\n\
-     ```json\n\
-     {\"status\":\"done\",\"blocks\":[{\"t\":\"md\",\"v\":\"`cargo test -p app --lib` 只跑库内用例。\"}]}\n\
-     ```";
-
-/// Example 2 — a real delivery: opening line, what changed, how it was verified.
-///
-/// **示例里刻意没有 `files` 块**：那一块由宿主按工具的真实改动生成（见
-/// [`apply_system_files_block`]）。示例只要出现一次，模型就会照着抄一次，然后它的估算
-/// 被替换——白写一轮，还容易让用户误以为卡片上的数字是它算的。
-const EXAMPLE_DELIVERED: &str = "示例 2（交付 + 验证）：\n\
-     ```json\n\
-     {\"status\":\"done\",\"blocks\":[\n\
-       {\"t\":\"text\",\"v\":\"修好了重启后成员车道被占住的问题。\"},\n\
-       {\"t\":\"list\",\"title\":\"做了什么\",\"items\":[\"成员 run 落 interrupted\",\"任务标 failed 并回注队长\"]},\n\
-       {\"t\":\"checks\",\"title\":\"验证\",\"items\":[{\"label\":\"cargo test -p app --lib\",\"value\":\"1195 passed\",\"ok\":true}]}\n\
-     ]}\n\
-     ```";
+/// Example 1 — a real delivery (one block is enough to show composition).
+const EXAMPLE_DELIVERED: &str = "示例 1（交付）：
+```json
+{\"status\":\"done\",\"blocks\":[{\"t\":\"text\",\"v\":\"结论。\"}]}
+```";
 
 /// The composition rules. Everything here is a rule the examples cannot show.
 const WRITING_RULES: &str = "写作规则：\n\
-     - 顺序就是阅读顺序：第一块是开头，先给结论，再给依据 / 验证 / 改动。\n\
-     - 小节用 md / text 块的 title，不要在正文里再拼一层 Markdown 标题。\n\
-     - 不限长度：宿主不截断任何正文或条目，按信息密度写全，同一结论只写一次。\n\
-     - **不要自己写 files 块**：宿主按本 run 里写类工具（write_file / edit_file）的真实改动生成它；\n\
-     你写的数字会被丢掉，不必估算。\n\
-     - **交付走 result 或 blocks**：需要用户读到的内容写在 result 字符串（最简单）或 blocks 里；你在正文里写的散文只作过程中的说明\
-     （读到什么、下一步打算怎么做）。同一段话不要在正文与 result / blocks 里重复——那会让用户把同一段话读两遍。\n\
-     - 只用上面列出的字段；不要发明新的键或新的嵌套层。\n\
-     - **正文里要写英文双引号时必须转义**：JSON 字符串里的英文双引号一律写成 \\u0022（或改用中文引号「」）。\n\
-     漏掉一个反斜杠，整次 finish_task 会因「参数不是合法 JSON」被拒，整份交付作废，只能整段重发。";
+     - 第一块是开头，先给结论，再依据/验证/改动。\n\
+     - 小节用 md/text 的 title，别再拼 Markdown 标题。\n\
+     - 不限长：不截断，按信息密度写全，同一结论只写一次。\n\
+     - 不要自己写 files 块：宿主按 write_file/edit_file 真实改动生成。\n\
+     - 交付写 result 或 blocks；正文只写过程；同一段话不要在正文与 blocks 里重复。\n\
+     - 不发明新键/嵌套层。\n\
+     - 英文双引号转义为 \\u0022（或「」）：漏转义整次调用被拒、交付作废。";
 
 /// 工具定义的**唯一**入口。
 ///
@@ -195,10 +169,9 @@ pub fn tool_def_def() -> crate::contracts::ToolDef {
     use crate::tools::schema::{enum_str, params_object, string};
     let description = [
         PURPOSE,
-        "最简单的调用方式（不确定结构化块怎么写就用这个）：(1) 只传 result 字符串，或 (2) 传 status + result；status 可省略（缺省 done）。结构化写法必填 blocks（status 可省），见下面的块词汇表。",
+        "最简：只传 result，或 status + result（status 可省，缺省 done）。结构化必填 blocks，格式见下。",
         report_contract(),
         EXAMPLE_SIMPLE,
-        EXAMPLE_PLAIN,
         EXAMPLE_DELIVERED,
         WRITING_RULES,
     ]
@@ -209,17 +182,17 @@ pub fn tool_def_def() -> crate::contracts::ToolDef {
         parameters: params_object(&[
             (
                 "status",
-                enum_str(&STATUSES).desc("done | partial | blocked；可省略，缺省 done"),
+                enum_str(&STATUSES).desc("done|partial|blocked；缺省 done"),
                 false,
             ),
             (
                 "result",
-                string().desc("自然语言结论（Markdown）。最简单写法：只传这一项；与 blocks 同时给时优先用 blocks"),
+                string().desc("结论正文（Markdown）；最简只传它；与 blocks 同给优先 blocks"),
                 false,
             ),
             (
                 "blocks",
-                blocks_schema().desc("结构化结论块（可选，与 result 二选一）；第一块是开头"),
+                blocks_schema().desc("结构化块（与 result 二选一）"),
                 false,
             ),
         ]),

@@ -381,7 +381,7 @@ fn 交付不得在正文与结论块里各写一遍() {
 ///
 /// 判据是两条**共现标记**，缺一条即红：
 ///   - 「要不要继续」：点名那种句式本身，而不是泛泛说「做完再交」；
-///   - 「对外发布」：能停下问人的三件事必须与规则里那张清单对齐（改清单要两处一起改）。
+///   - 「对外发布」：能停下问人的那一类必须与基础规则 Action Scope 的 ask-first set 对齐。
 ///
 /// 反向对照（已实测，两个方向）：把 `BASE_SYSTEM_RULES` 里「should I continue」那句删掉
 /// → 本用例点名该常量；把 `FINISH_NUDGE_HINT` 里的同一句删掉 → 点名 `FINISH_NUDGE_HINT`。
@@ -397,7 +397,7 @@ fn 进度汇报不得当交付() {
     let discipline = crate::prompt::rules::builtin::BASE_SYSTEM_RULES;
     for (mark, what) in [
         ("should I continue", "「要不要继续」这类请示不算交付"),
-        ("outward publication", "允许停下问人的三件事里的对外发布"),
+        ("outward publication", "基础规则 ask-first set 的对外发布"),
     ] {
         assert!(
             discipline.contains(mark),
@@ -406,7 +406,10 @@ fn 进度汇报不得当交付() {
     }
     for (mark, what) in [
         ("要不要继续", "「要不要继续」这类请示不算交付"),
-        ("对外发布", "允许停下问人的三件事（与身份正文同口径）"),
+        (
+            "对外发布",
+            "hint 里的对外发布（与基础规则 Action Scope 同口径）",
+        ),
     ] {
         assert!(
             hint.contains(mark),

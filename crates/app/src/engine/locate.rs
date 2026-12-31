@@ -85,22 +85,22 @@ const LOCATE_ROLE: &str = "researcher";
 pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
     vec![crate::contracts::ToolDef {
         name: TOOL_NAME.into(),
-        description: "按描述、符号名或文件名找代码：一次调用返回最可能的「文件 + 行号范围」+ 一句理由与一行原文锚点。\n\
-                      **要定位代码位置时优先用它**：一次调用（一次就给出坐标）比多轮 search_code + read_file 少走几轮；\n\
-                      拿到 hits 后按 path + start/end 用 read_file 精确读。\n\
-                      支持自然语言描述与精确标识符；可能需要数十秒（上限约 60 秒，超时返回 cut）。\n\
-                      status：found（有 hits）/ not_found（没找到）/ cut（超时或子任务被截断）/ error（ok=false：未配置模型或参数非法）；有 next 时按它再查一次。"
+        description: "按描述、符号名或文件名找代码：返回最可能的「文件+行号范围」、理由与原文锚点。\n\
+                      定位代码优先用它（比多轮 search_code+read_file 少几轮）；\n\
+                      拿 hits 后按 path + start/end 用 read_file 精读。\n\
+                      耗时约 60 秒（超时返回 cut）。\n\
+                      status：found（有 hits）/ not_found / cut（超时或截断）/ error（ok=false：未配模型或参数非法）；有 next 按它再查。"
             .into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "question": {
                     "type": "string",
-                    "description": "要定位什么：一句自然语言描述，或一个精确的符号名 / 文件名（必填）"
+                    "description": "一句描述或精确符号名 / 文件名（必填）"
                 },
                 "scope": {
                     "type": "string",
-                    "description": "限定搜索范围：相对工作目录的子路径（默认整个工作目录；不得含 ..）"
+                    "description": "相对工作目录的子路径（默认整个目录；不得含 ..）"
                 },
                 "limit": {
                     "type": "integer",

@@ -74,28 +74,25 @@ pub const SKIP_DIRS: &[&str] = &[
 pub fn def() -> ToolDef {
     ToolDef {
         name: "search_code".into(),
-        description: "按内容搜索工作目录里的文件，返回「文件:行号: 内容」的匹配清单。\n\
-                      用途：定位某个函数/变量/字符串/报错文本出现在哪些文件，比逐个 read_file 快得多。\n\
-                      **必填一项搜索词**：`pattern`（单个）或 `patterns`（多个，OR）。两个都不给会直接报错。\n\
-                      • pattern 是**字面子串**，不是正则（`(` `[` `*` 都按普通字符处理）；大小写默认不敏感（case_sensitive=true 可开启）。\n\
-                      • 要「同时搜几个词」（相当于 `a|b|c` 那种或）用 patterns 数组，不用正则，也不必改去 run_command 跑 Select-String。\n\
-                      • 想看命中处的**上下文**用 context（前后各 N 行，带行号），不用拿到行号后再去 shell 里切文件。\n\
-                      • path 省略时从工作目录递归搜索，也可以指向单个文件或某个子目录。\n\
-                      • include 可选：按文件名（含 `/` 时按相对路径）做通配过滤，支持 `*` 与 `?`，多个用逗号分隔，如 `*.rs` 或 `src/*,*.toml`。\n\
-                      • 自动跳过噪声目录（.git / node_modules / target / dist / build / .venv / __pycache__ 等）、二进制文件与超过 2MB 的文件；跳过数量会在结果末尾如实说明。\n\
-                      • 上限：结果默认 100 条（max_results 最多 1000）、最多扫描 4000 个文件；触到上限会标注「已达上限」。\n\
-                      • 要读完整文件再用 read_file（可带 start_line / end_line 只取一段）。"
+        description: "按内容搜索工作目录，返回「文件:行号: 内容」匹配清单——定位函数/变量/字符串/报错文本，比逐个 read_file 快。\n\
+                      **必填** pattern 或 patterns（多个取或），不给报错。pattern 是字面子串不是正则（( [ * 按普通字符），大小写默认不敏感（case_sensitive=true）；几个词用 patterns（代替 a|b|c，也别跑 Select-String）。\n\
+                      • context 给命中前后各 N 行（带行号）。\n\
+                      • path 省略=从 cwd 递归，也可指单个文件或子目录。\n\
+                      • include 按文件名/相对路径通配（* ?），如 *.rs。\n\
+                      • 自动跳过噪声目录（.git / node_modules / target 等）、二进制与超 2MB 的文件；跳过数在末尾说明。\n\
+                      • 上限：默认 100 条（max_results 最多 1000）、扫描 4000 个文件；触到上限标「已达上限」。\n\
+                      • 读全文用 read_file（可带 start_line / end_line）。"
             .into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "要搜索的字面子串（不是正则）。与 patterns 可只给一个，都给则合并取或"},
-                "patterns": {"type": "array", "items": {"type": "string"}, "description": "多个字面子串，命中任一即算匹配（OR，取代正则的 a|b|c），最多 16 个"},
-                "context": {"type": "integer", "description": "每个命中附带前后各 N 行（0-20，默认 0），输出用 - 分隔行号"},
-                "path": {"type": "string", "description": "搜索范围：相对工作目录的目录或文件（默认 .，即整个工作目录）"},
-                "include": {"type": "string", "description": "文件名/相对路径通配过滤，如 *.rs；多个用逗号分隔（可省略）"},
-                "case_sensitive": {"type": "boolean", "description": "是否区分大小写，默认 false"},
-                "max_results": {"type": "integer", "description": "最多返回多少条匹配，默认 100，最多 1000"}
+                "pattern": {"type": "string", "description": "字面子串（非正则）；与 patterns 只给一个，都给则取或"},
+                "patterns": {"type": "array", "items": {"type": "string"}, "description": "多个字面子串，任一命中即匹配（OR），最多 16"},
+                "context": {"type": "integer", "description": "命中前后各 N 行（0-20，默认 0），- 分隔行号"},
+                "path": {"type": "string", "description": "搜索范围：相对 cwd（默认 .）"},
+                "include": {"type": "string", "description": "文件名/相对路径通配，如 *.rs，逗号分隔"},
+                "case_sensitive": {"type": "boolean", "description": "区分大小写，默认 false"},
+                "max_results": {"type": "integer", "description": "最多返回条数，默认 100，最多 1000"}
             },
             "required": []
         }),

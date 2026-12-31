@@ -77,36 +77,30 @@ pub fn is_ahk(path: &Path) -> bool {
 pub fn def() -> ToolDef {
     ToolDef {
         name: TOOL_NAME.into(),
-        description:
-            "对 AutoHotkey v2 脚本跑**静态诊断**（内置的语言服务/LSP），返回 `行:列 严重级 消息`：\
-语法错误、未赋值变量、缺失的 `#Include`、参数个数不符等，一次给全，不需要真的执行脚本。\n\
-**必填 `path`**：给一个 `.ahk` / `.ah2` / `.ahk2` 文件，或给一个目录（扫描两层找脚本，\
-默认诊断 20 个、最多 50 个）。\n\
-参数：`path`（必填）、`max_files`（目录模式诊断几个，缺省 20，上限 50）、\
-`min_severity`（缺省 2 = 只报错误与警告；3 连 info、4 连 hint 一起报——hint 多是\
-「这个符号只在这里用到」这类噪音）。\n\
-返回里会写明隐藏了多少条低于阈值的诊断；「无诊断」与「超时未判定」是两种不同结论，\
-后者会明确标出。\n\
-**写完 `.ahk` 之后宿主已经自动跑过一次并把结果接在写入结果后面**，所以通常不必手动调；\
-要查没有改动过的文件，或要看 hint，才用它。\n\
-需要 Node ≥ 18（语言服务是 Node 程序；缺失时工具会如实报「无法启动」而不是返回空诊断）。"
-                .into(),
+        description: "对 AutoHotkey v2 脚本跑静态诊断（内置 LSP），返回 `行:列 严重级 消息`：\
+语法错误、未赋值变量、缺失 #Include、参数个数不符等，一次给全，不执行脚本。\n\
+必填 path：.ahk / .ah2 / .ahk2 文件或目录（目录扫两层，默认 20 个、最多 50）。\n\
+`min_severity` 缺省 2（只报错误+警告，隐藏 hint）。\n\
+返回写明隐藏了多少条低于阈值的诊断；「无诊断」与「超时未判定」是两种结论，后者会标出。\n\
+写完 .ahk 宿主已自动诊断并把结果接在写入结果后，通常不必手动调；查未改过的文件或看 hint 才用它。\n\
+需要 Node ≥ 18（缺失时如实报「无法启动」，不返回空诊断）。"
+            .into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "AHK 脚本文件或包含脚本的目录（相对路径基于会话 cwd）"
+                    "description": "AHK 脚本文件或目录（相对路径基于 cwd）"
                 },
                 "max_files": {
                     "type": "integer",
                     "description": format!(
-                        "目录模式最多诊断几个文件（缺省 {MAX_FILES_DEFAULT}，上限 {MAX_FILES_HARD}）"
+                        "目录模式诊断几个文件（缺省 {MAX_FILES_DEFAULT}，上限 {MAX_FILES_HARD}）"
                     )
                 },
                 "min_severity": {
                     "type": "integer",
-                    "description": "只报不高于该级别的诊断：1 仅错误 / 2 错误+警告（缺省）/ 3 再加 info / 4 再加 hint"
+                    "description": "缺省 2（错误+警告）；3 加 info，4 加 hint；1 仅错误"
                 }
             },
             "required": ["path"]

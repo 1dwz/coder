@@ -102,12 +102,8 @@ where
     if skills.is_empty() {
         return None;
     }
-    let mut lines = vec![
-        "当任务命中下列知识库条目的适用场景时，先调用 use_skill(name=条目名) \
-         读取条目内容（超长会截断并附 read_file 提示），再按其流程执行。\
-         条目名就是 use_skill 的 name（取自条目 frontmatter 的 name，可与磁盘目录名不同）："
-            .to_string(),
-    ];
+    let mut lines = vec!["命中下列条目适用场景时，先调 use_skill(name=条目名) 取内容（超长截断并附 read_file 提示）再照流程执行。条目名即 frontmatter 的 name，可与目录名不同："
+        .to_string()];
     let shown = skills
         .len()
         .min(crate::prompt::skills::MAX_SKILLS_IN_PROMPT);
@@ -157,12 +153,12 @@ where
         return None;
     }
     let mut lines = vec![format!(
-        "下列角色可以指派给 `request_teammate(role=…)`；省略 role 就是通用执行者，\
-             参数填 **id**（左列，不是名称）。这一段不是展示清单：动手前先按基础规则的\
-             子代理文件标准写出组队判定行（`{TEAM_GATE_MARKER}派 — 角色：一句分工` / \
+        "下列角色可传给 `request_teammate(role=…)`：省略 role 即通用执行者，\
+             参数填 **id**（不是名称）。不是展示清单：动手前按\
+             基础规则写出组队判定行（`{TEAM_GATE_MARKER}派 — 角色：一句分工` / \
              `{TEAM_GATE_MARKER}不派 — 类别：一句理由`），\
-             再按判定行动；只读会话（没有 `edit`/`command` 工具）按基础规则豁免、不写判定行，\
-             只读角色确需派时仍先写判定行；触发条件与最小活清单只以基础规则为准："
+             再行动；只读会话（无 `edit`/`command` 工具）按基础规则豁免、不写，\
+             只读角色确需派仍先写；细则见基础规则："
     )];
     for (id, name, desc) in &roles {
         let desc = desc.trim();
@@ -203,13 +199,11 @@ where
     if servers.is_empty() {
         return None;
     }
-    let mut lines = vec![
-        "下列外部 MCP server 已配置但**尚未连接**，其工具未包含在你的工具列表里。\
-         需要它们的工具时，先调用 `mcp_reconnect(server=\"名称\")` 连接；\
-         连接成功后其工具从下一轮起可用（无需重新提问）。\
-         条目末尾的提示是它的**适用场景**，据此判断当前任务该不该加载它："
-            .to_string(),
-    ];
+    let mut lines = vec!["外部 MCP server 已配置未连接（工具不在列表）。\
+         需要时调 `mcp_reconnect(server=\"名称\")`；\
+         连接成功后工具从下一轮起可用（无需重新提问）。\
+         条目末尾是适用场景："
+        .to_string()];
     for (name, (transport, when_use)) in &servers {
         let hint = truncate_chars(
             when_use.trim(),

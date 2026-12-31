@@ -1,9 +1,11 @@
 ## AGENTS.md 解析标准
 
 ### Reading scope and priority
-- The workspace root `AGENTS.md` is the first project-level instruction: its full body is injected into every round, and its frontmatter is not parsed. If it is absent, the project simply has no root-level instruction; that is not an error.
-- A subdirectory `AGENTS.md` is scoped to its subtree. Its body is injected only when the current session has read or written a file under that subtree. A nearer file is more specific and outranks an ancestor's file when they conflict.
-- A subdirectory file never replaces the root file: the root is always present; the subdirectory file is an incremental addition. Neither can override the base rules.
-- Discovery skips hidden directories and build/dependency output directories (`.git`, `node_modules`, `target`, `dist`, `build`, `.tmp`) and respects a depth limit. Do not hide project instructions there.
-- Relationship with `.coder/rules/`: `AGENTS.md` is a single project-wide instruction; `.coder/rules/` holds topic-scoped rule files. When both address the same topic, the more specific file wins. Rule frontmatter (`alwaysApply`, `globs`, `description`) is evaluated by the host rule system.
-- Files for other coding tools (for example a `.pi` directory) are not read. Do not create them and do not assume they take effect.
+| File | When loaded | Scope |
+|---|---|---|
+| `<workspace>/AGENTS.md` | full body every round; frontmatter is **not** parsed (absent → no root-level instruction, not an error) | the first project-level instruction |
+| `<workspace>/<subtree>/AGENTS.md` | body only after this session reads or writes a file under that subtree | that subtree; nearer file outranks ancestor on conflict; never replaces the root file (root always present, subtree is incremental) |
+
+- Neither can override the base rules. Discovery skips hidden directories and build/dependency output dirs (`.git`, `node_modules`, `target`, `dist`, `build`, `.tmp`) and stops at a depth limit — never hide project instructions there.
+- vs `.coder/rules/`: `AGENTS.md` is one project-wide instruction; `.coder/rules/` holds topic-scoped rule files whose frontmatter (`alwaysApply`, `globs`, `description`) is evaluated by the host rule system. Same topic → the more specific file wins.
+- Files of other coding tools (e.g. a `.pi` directory) are not read: do not create them and do not assume they take effect.

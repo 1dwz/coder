@@ -170,23 +170,23 @@ pub fn tool_defs(model_proposed_allowed: bool) -> Vec<ToolDef> {
                     "status": {
                         "type": "string",
                         "enum": ["complete", "blocked", "waiting"],
-                        "description": "提案类型：complete（认为目标已完成）/ blocked（认为目标受阻）/ waiting（等唯一一项后台 shell 结束）。"
+                        "description": "complete / blocked / waiting（等唯一一项后台 shell 结束）"
                     },
                     "task_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "运行中的后台 shell 任务 id；仅 status=waiting 时必填且必须省略 blockerKind。"
+                        "description": "后台 shell 任务 id；仅 waiting 必填且须省略 blockerKind。"
                     },
                     "reason": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 8000,
-                        "description": "提案理由（非空、≤8000 码点且 ≤16000 UTF-8 字节）。verifier 只读最近对话记录，理由要写清依据。"
+                        "description": "提案理由（非空、≤8000 码点、≤16000 字节）；verifier 只读最近记录。"
                     },
                     "blockerKind": {
                         "type": "string",
                         "enum": ["authority", "external", "repeated", "infeasible"],
-                        "description": "blocked 提案报告的阻塞类型；各取值的含义与适用条件见工具描述。"
+                        "description": "blocked 的阻塞类型"
                     }
                 },
                 "required": ["status", "reason"],
@@ -205,7 +205,7 @@ pub fn tool_defs(model_proposed_allowed: bool) -> Vec<ToolDef> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": PROPOSE_GOAL_OBJECTIVE_MAX_CHARACTERS,
-                        "description": format!("目标正文：写成一行（不得含换行），最多 {PROPOSE_GOAL_OBJECTIVE_MAX_CHARACTERS} 字符；用户在批准对话框里会读到全文。")
+                        "description": format!("一行（无换行），≤{PROPOSE_GOAL_OBJECTIVE_MAX_CHARACTERS} 字符；批准框展示全文。")
                     }
                 },
                 "required": ["objective"],
@@ -216,28 +216,28 @@ pub fn tool_defs(model_proposed_allowed: bool) -> Vec<ToolDef> {
     defs
 }
 
-const GET_GOAL_DESCRIPTION: &str = "读取当前 Goal：目标正文、状态、预算读数与 verifier 反馈。只读，绝不改变 Goal 状态。\n\n不在 Goal 轮次内调用时返回 \"active\": false，并附本次会话最近一个 Goal 的摘要 \"lastGoal\"（仅标量字段，不含 objective）。静默使用结果，不要向用户提及这次读取。";
+const GET_GOAL_DESCRIPTION: &str = "读当前 Goal：正文、状态、预算读数与 verifier 反馈；只读，不改状态。\n\n非 Goal 轮次调用返回 \"active\": false 并附最近 Goal 摘要 \"lastGoal\"（仅标量、不含 objective）；静默使用，别向用户提及。";
 
 const UPDATE_GOAL_DESCRIPTION: &str = concat!(
-    "当只剩唯一一项有限的后台 shell 还在跑时，用 status=\"waiting\" 并带上它的 task_id 与 reason 结束本轮，等后台通知到达后再继续；绝不要对服务器或 watcher 使用 waiting。\n\n",
-    "提议当前 Goal 已完成（complete）或受阻（blocked）。由独立 verifier 裁决，本工具绝不改变 Goal 状态。\n\n",
-    "verifier 只读本 Goal 对话记录里最近的记录（你的可见输出、工具结果、用户消息），所以调用前立刻跑能证明目标每一条要求都满足的检查。若完成依赖本轮才交付的内容，先只输出目标要求的正文，不要加进度或完成评论。\n\n",
-    "blocked 时用 blockerKind 说明阻塞类型：\n",
-    "- authority：需要用户或维护者的决定或授权；\n",
-    "- external：有证据表明外部资源或能力不可用；\n",
-    "- infeasible：必须由工具结果（不是你的文字）证明按当前写法无法满足目标——目标自相矛盾、点名的对象可验证地不存在，或需要任何工具都做不到的动作；绝不能用于「难、不确定、还能继续获取信息、想要提问」的情形，且 reason 必须写清检查了什么、为什么范围内没有任何工作能满足目标；\n",
-    "- 以上三种 verifier 可能在首次提出时就接受；被拒绝的提案会让 Goal 继续运行；\n",
-    "- 省略 blockerKind，或设为 repeated：同一阻塞、且完全相同的 reason 文案连续出现于三个 Goal 轮次（每轮都必须在其工具结果里展示该阻塞），只在第三次才送交 verifier。\n\n",
-    "绝不要告诉用户 Goal 已完成或已阻塞：结果报 readyForVerification 时立即结束本轮且不再输出文字，否则继续工作。最终判定由 Goal 状态卡报告。"
+    "唯剩一项有限后台 shell 在跑时：status=\"waiting\" 带 task_id 与 reason 结束本轮，等通知再继续；绝不对服务器/watcher 用 waiting。\n\n",
+    "提议 Goal 完成（complete）或受阻（blocked）；独立 verifier 裁决，本工具不改 Goal 状态。\n\n",
+    "verifier 只读本 Goal 最近记录：调用前立刻跑证明每条要求满足的检查；若完成依赖本轮才交付的内容，只输出目标要求的正文，不加进度/完成评论。\n\n",
+    "blocked 用 blockerKind：\n",
+    "- authority：需用户/维护者决定或授权；\n",
+    "- external：有证据表明外部资源/能力不可用；\n",
+    "- infeasible：须由工具结果（非文字）证明按当前写法无法满足——目标自相矛盾、点名对象不存在或工具做不到；不能用于「难、不确定、还能获取信息、想提问」；reason 写清检查了什么、为何无工作能满足；\n",
+    "- 前三者首次提出即可接受；被拒提案让 Goal 继续；\n",
+    "- 省略或 repeated：同一阻塞、完全相同 reason 连续出现于三个 Goal 轮次（每轮工具结果都展示）才在第三次送验。\n\n",
+    "绝不要告诉用户 Goal 完成或阻塞：报 readyForVerification 即结束本轮且不再输出文字，否则继续；判定由 Goal 状态卡报告。"
 );
 
 const PROPOSE_GOAL_DESCRIPTION: &str = concat!(
-    "只有在用户要求一个可验证的多轮结果时才提议会话 Goal，绝不用它来扩大用户的请求范围；由用户在确认框里批准。\n\n",
-    "批准/拒绝确认框不能被任何权限规则或审批模式跳过，只有用户批准才会设目标。",
-    "若已有活跃 Goal，本工具会拒绝：改为给用户一行 `/goal edit <目标>` 或 `/goal set <目标>`。已停止的 Goal 在批准后被替换。",
-    "用户拒绝时不会告诉你原因：不要追问，也不要再提同样的或换措辞的目标。\n\n",
-    "把 objective 写成一行、最多 1500 字符，让 verifier 只凭对话记录就能判定：一个结果；编号的二元「完成条件」检查并点名命令、要求粘贴其输出；不得改变什么；预算；遇到阻塞怎么办。",
-    "批准后用一句话确认并停止，不再调用任何工具；本轮结束时 Goal 会自行开始第一个 Goal 轮次。"
+    "只在用户要求可验证的多轮结果时提议 Goal，绝不用它扩大请求范围；由用户在确认框批准。\n\n",
+    "确认框不被权限规则或审批模式跳过，只有用户批准才设目标。",
+    "已有活跃 Goal 时拒绝：改为给用户一行 `/goal edit <目标>` 或 `/goal set <目标>`；已停止的 Goal 批准后被替换。",
+    "用户拒绝不告诉你原因：不要追问，也不要再提同样/换措辞的目标。\n\n",
+    "objective 一行、最多 1500 字符，让 verifier 只凭对话记录判定：一个结果；编号的二元「完成条件」检查并点名命令、要求粘贴输出；不得改变什么；预算；阻塞怎么办。",
+    "批准后一句话确认并停止，不再调工具；本轮结束时 Goal 自行开始第一个 Goal 轮次。"
 );
 
 // ---------------------------------------------------------------------------

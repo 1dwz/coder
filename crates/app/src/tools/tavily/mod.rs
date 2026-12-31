@@ -683,67 +683,58 @@ async fn feedback(args: &Value, ctx: &ToolContext) -> ExecuteResponse {
 // ---------------------------------------------------------------------------
 
 const SEARCH_DESC: &str = concat!(
-    "使用 Tavily 搜索引擎进行实时网络搜索，返回带相关性评分的网页结果（标题、URL、内容摘要）。",
-    "支持深度/时间/话题（general/news/finance）/域名黑白名单/语言/精确匹配/自动参数，",
-    "可附带 AI 答案（include_answer）、页面原文（include_raw_content）与图片。",
-    "计费：basic/fast/ultra-fast 1 credit，advanced 2 credits。支持多密钥自动轮换与故障转移。\n",
-    "• 用于实时/近期信息（新闻、价格、版本发布、文档、人物、事件、模型截止后的事实）；query 用预期来源的语言写。\n",
-    "• 有成本：basic/fast/ultra-fast = 1 credit，advanced = 2 credits（每密钥免费额度 1000 credits/月）。",
-    "除非确实需要更高召回，否则保持 search_depth=basic；新闻用 topic=news + time_range。\n",
-    "• 精确短语匹配用 exact_match=true 并把短语用引号包进 query；max_results 默认 5，保持小。\n",
-    "• 搜索片段不够时，对最相关的 1-N 个 URL 调 tavily_extract（整站用 tavily_crawl）深读，不要反复换关键词搜索。"
+    "Tavily 实时网络搜索，返回带相关性评分的网页结果（标题、URL、摘要）。",
+    "可附 AI 答案、原始页面与图片；多密钥轮换与故障转移。\n",
+    "• 每密钥免费 1000 credits/月；默认 search_depth=basic，新闻用 topic=news + time_range。\n",
+    "• 实时/近期信息（新闻、价格、版本、人物、事件等）；query 用预期来源语言写。\n",
+    "• 精确短语 exact_match=true 且加引号；max_results 默认 5，保持小。\n",
+    "• 片段不够时对最相关 1-N 个 URL 调 tavily_extract（整站用 tavily_crawl）深读，别反复换关键词。"
 );
 
 const EXTRACT_DESC: &str = concat!(
-    "从指定 URL 批量提取干净的网页正文内容（一次最多 20 个 URL，可带 query 做片段相关性重排）。",
-    "计费：basic 1 credit/5 个成功 URL，advanced 2 credits/5 个。支持多密钥自动轮换与故障转移。\n",
-    "• 需要整页正文时优先用它（一次最多 20 个 URL 批量提取），而不是反复搜索。\n",
-    "• 要聚焦某个问题：同时传 query 与 chunks_per_source（1-5，仅配合 query 有效）；批量更省（1 credit / 5 URL，advanced 翻倍）。\n",
-    "• **必填**：urls（1-20 个 URL 的数组）。"
+    "从指定 URL 批量提取干净的网页正文（一次最多 20 个 URL，可带 query 重排片段）。",
+    "计费 basic 1 credit/5 成功 URL，advanced 2 credits/5。\n",
+    "• 要整页正文优先用它，别反复搜索；聚焦问题传 query + chunks_per_source（1-5，仅配 query）。\n",
+    "• **必填**：urls（1-20 个 URL 数组）。"
 );
 
 const CRAWL_DESC: &str = concat!(
-    "从站点入口 URL 爬取多个页面并同时提取正文（图遍历式，可并行探索数百条路径）。",
-    "支持 instructions 自然语言聚焦、路径/域名正则过滤、深度/广度/页数上限。",
-    "计费 = map 费用（1 credit/10 页，带 instructions 2）+ extract 费用（1 credit/5 页，advanced 2）。\n",
-    "• 只在需要同一站点多个页面的内容时用；1-5 个页面用 tavily_extract，只要 URL 列表用 tavily_map。\n",
-    "• 成本 = 建图（1 credit/10 页，带 instructions 2）+ 提取（1 credit/5 页，advanced 2）；",
-    "把 limit / max_depth 保持小，并用 instructions 与 select_paths / exclude_paths 保持聚焦。\n",
-    "• **必填**：url（爬取的入口 URL）。"
+    "从站点入口 URL 爬取多页并提取正文（图遍历，可并行数百条路径）；",
+    "支持 instructions 聚焦、路径/域名过滤、深度/广度上限。\n",
+    "• 需要同站点多页时用；1-5 页用 tavily_extract，只要 URL 列表用 tavily_map。\n",
+    "• 计费 = map 建图 + extract 提取（同两者计费）；limit / max_depth 保持小，用 instructions 与 select/exclude 过滤聚焦。\n",
+    "• **必填**：url（爬取入口 URL）。"
 );
 
 const MAP_DESC: &str = concat!(
-    "发现一个网站的结构：从入口 URL 出发返回可访问的 URL 列表（不含正文）。",
-    "支持 instructions 自然语言聚焦与路径/域名正则过滤。计费：1 credit/10 页（带 instructions 2）。\n",
-    "• 先用 tavily_map 发现站点的 URL，再对真正需要的 URL 调 tavily_extract；tavily_map 只返回 URL（不含内容）。\n",
-    "• 成本 1 credit / 10 页（带 instructions 每 10 页 2）；limit 保持小（如 20）并用 select_paths / exclude_paths 正则过滤。\n",
-    "• **必填**：url（站点的入口 URL）。"
+    "发现网站结构：从入口 URL 出发返回可访问 URL 列表（不含正文）；",
+    "支持 instructions 聚焦与路径/域名正则过滤。计费：1 credit/10 页（带 instructions 2）。\n",
+    "• 先用它找 URL，再对需要的 URL 调 tavily_extract。\n",
+    "• limit 保持小（如 20），用 select_paths / exclude_paths 过滤。\n",
+    "• **必填**：url（站点入口 URL）。"
 );
 
 const RESEARCH_DESC: &str = concat!(
-    "创建（或继续查询）Tavily 深度研究任务：自动多轮搜索、分析来源并生成带引用的详细研究报告。",
-    "异步：创建后返回 request_id；未完成时再次调用并传 request_id 继续等待。",
-    "费用较高：model=mini 4-110 credits，pro 15-250 credits。仅在用户明确要求深度/全面调研时使用。\n",
-    "• 只在用户明确要求深度或全面调研时用（一次任务 mini = 4-110 credits、pro = 15-250 credits）——",
-    "通常两三次 tavily_search + tavily_extract 更便宜。\n",
-    "• 异步：返回 pending / in_progress 状态与 request_id 时，再用同一 request_id 调 tavily_research（配 max_wait_seconds）继续轮询——不要重复创建任务。\n",
-    "• **至少给一个**：创建新任务给 input；轮询已有任务给 request_id。"
+    "创建或继续查询 Tavily 深度研究任务：自动多轮搜索、分析来源并生成带引用的报告；异步，创建返回 request_id，未完成再传它继续等。\n",
+    "• 只在明确要求深度/全面调研时用；通常两三次 tavily_search + tavily_extract 更便宜（费用见 model）。\n",
+    "• 返回 pending/in_progress + request_id 时，用同一 request_id 再调本工具（配 max_wait_seconds）轮询，别重复创建。\n",
+    "• **至少给一个**：创建给 input；轮询给 request_id。"
 );
 
 const USAGE_DESC: &str = concat!(
-    "查看每个 Tavily API 密钥的用量与额度（GET /usage）：密钥已用/限额、分项（search/extract/crawl/map/research）、账号计划与 PayGo 用量。\n",
-    "• 在重的 tavily_research / tavily_crawl 调用之前，或 Tavily 调用报额度错误（432/433）时用它查余额。"
+    "查看每个 Tavily API 密钥的用量与额度（GET /usage）：已用/限额、分项、账号计划与 PayGo 用量。\n",
+    "• 重的 tavily_research / tavily_crawl 之前，或调用报额度错误（432/433）时查余额。"
 );
 
 const FEEDBACK_DESC: &str = concat!(
-    "向 Tavily 提交某次搜索/会话的结果相关性反馈（POST /feedback，beta，免费不计 credits）。",
-    "可给 agent_score/human_score、评论、实际使用过的 id/url 与逐条评分。失败不应阻塞任务。\n",
-    "• 可以在 tavily_search 之后、用户评价结果有用性时调用（免费，beta）；不要阻塞主任务等待它的响应。"
+    "向 Tavily 提交搜索/会话相关性反馈（POST /feedback，beta，免费）：",
+    "agent_score/human_score、评论、用过的 id/url、逐条评分。\n",
+    "• tavily_search 之后、用户评价结果时调用；失败不阻塞，也别阻塞主任务等响应。"
 );
 
 const KEYS_STATUS_DESC: &str = concat!(
-    "查看 Tavily 多密钥池的状态：每个密钥的健康状况（可用/冷却/错误）、请求与错误计数、冷却剩余时间、最近错误。\n",
-    "• Tavily 调用失败时，或想了解多密钥池的冷却状态时用它。"
+    "查看 Tavily 多密钥池状态：各密钥健康（可用/冷却/错误）、请求与错误计数、冷却剩余时间、最近错误。\n",
+    "• Tavily 调用失败或想了解冷却状态时用。"
 );
 
 /// 8 个工具的完整定义（名称 / 描述 / JSON Schema）。
@@ -760,46 +751,46 @@ pub fn defs() -> Vec<ToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "搜索查询（不超过 1500 字符；精确短语用引号包裹）"},
+                    "query": {"type": "string", "description": "搜索查询（≤1500 字符；精确短语用引号包裹）"},
                     "search_depth": {
                         "type": "string", "enum": ["basic", "advanced", "fast", "ultra-fast"], "default": "basic",
-                        "description": "搜索深度: basic/fast/ultra-fast=1 credit，advanced=2 credits（更全面更慢）。默认 basic"
+                        "description": "basic/fast/ultra-fast=1 credit，advanced=2 credits（更慢）"
                     },
-                    "chunks_per_source": {"type": "integer", "minimum": 1, "maximum": 3, "description": "每个来源返回的相关片段数（1-3；仅 basic/advanced/fast 生效，默认 3）"},
-                    "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5, "description": "返回结果数量（默认 5；服务端默认 10，最大 20）"},
-                    "topic": {"type": "string", "enum": ["general", "news", "finance"], "description": "内容类型过滤（news 会自动附带 published_date）"},
-                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year", "d", "w", "m", "y"], "description": "按相对时间过滤结果（day/week/month/year 或 d/w/m/y）"},
-                    "start_date": {"type": "string", "description": "开始日期，格式 YYYY-MM-DD（按发布日期）"},
-                    "end_date": {"type": "string", "description": "结束日期，格式 YYYY-MM-DD（按发布日期）"},
-                    "include_published_date": {"type": "boolean", "default": false, "description": "在每个结果里加 published_date 字段（beta；topic=news 自动开启）"},
-                    "filter_by_published_date": {"type": "boolean", "default": false, "description": "严格用 time_range/start_date/end_date 过滤实测发布日期，无日期的结果也会被移除（会自动开启 include_published_date）"},
-                    "max_age_hours": {"type": "integer", "minimum": -1, "maximum": 720, "description": "缓存副本最大年龄（小时）：1-720；0=总是实时抓取；-1=永不实时抓取。适合价格/天气等持续更新的页面"},
+                    "chunks_per_source": {"type": "integer", "minimum": 1, "maximum": 3, "description": "每个来源片段数（1-3；仅 basic/advanced/fast，默认 3）"},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5, "description": "服务端默认 10，最大 20"},
+                    "topic": {"type": "string", "enum": ["general", "news", "finance"], "description": "内容类型（news 自动带 published_date）"},
+                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year", "d", "w", "m", "y"], "description": "相对时间过滤（day/week/month/year 或 d/w/m/y）"},
+                    "start_date": {"type": "string", "description": "开始日期 YYYY-MM-DD（按发布日期）"},
+                    "end_date": {"type": "string", "description": "结束日期 YYYY-MM-DD（按发布日期）"},
+                    "include_published_date": {"type": "boolean", "default": false, "description": "每条结果加 published_date（beta；topic=news 自动开）"},
+                    "filter_by_published_date": {"type": "boolean", "default": false, "description": "严格按时间参数过滤，无日期结果也被移除（自动开 include_published_date）"},
+                    "max_age_hours": {"type": "integer", "minimum": -1, "maximum": 720, "description": "缓存最大年龄（h）：1-720；0=实时抓取；-1=不抓（适合价格/天气等更新页）"},
                     "include_answer": {
                         "anyOf": [{"type": "boolean"}, {"type": "string", "enum": ["basic", "advanced"]}],
                         "default": true,
-                        "description": "是否附带 AI 生成答案：false / true(=basic 简短) / basic / advanced（更详细）。默认 true"
+                        "description": "false / true(=basic) / basic / advanced；默认 true"
                     },
                     "include_raw_content": {
                         "anyOf": [{"type": "boolean"}, {"type": "string", "enum": ["markdown", "text"]}],
                         "default": false,
-                        "description": "是否返回每条结果的完整页面原文：false / true(=markdown) / markdown / text。默认 false（体积大）"
+                        "description": "false / true(=markdown) / markdown / text（体积大）"
                     },
-                    "include_images": {"type": "boolean", "default": false, "description": "返回图片（顶层查询相关图片 + 每条结果页内图片）。默认 false"},
-                    "include_image_descriptions": {"type": "boolean", "default": false, "description": "include_images=true 时给每张图加描述文字。默认 false"},
-                    "include_favicon": {"type": "boolean", "default": false, "description": "每条结果附带 favicon URL。默认 false"},
-                    "include_domains": {"type": "array", "items": {"type": "string"}, "description": "仅（或优先）搜索这些域名，如 [\"linkedin.com/in\"]，最多 300 个"},
+                    "include_images": {"type": "boolean", "default": false, "description": "返回图片（顶层相关 + 每条结果页内）"},
+                    "include_image_descriptions": {"type": "boolean", "default": false, "description": "include_images=true 时给每张图加描述"},
+                    "include_favicon": {"type": "boolean", "default": false, "description": "每条结果附带 favicon URL"},
+                    "include_domains": {"type": "array", "items": {"type": "string"}, "description": "仅（或优先）这些域名，如 [\"linkedin.com/in\"]，≤300"},
                     "exclude_domains": {"type": "array", "items": {"type": "string"}, "description": "排除这些域名，最多 150 个"},
                     "include_domains_mode": {
                         "type": "string", "enum": ["restrict", "prefer"], "default": "restrict",
-                        "description": "include_domains 的用法：restrict=硬过滤（默认）；prefer=优先但不排除其它网页"
+                        "description": "restrict=硬过滤（默认）；prefer=优先但不排除其它"
                     },
-                    "country": {"type": "string", "description": "优先返回该国家/地区的结果（英文全称，如 china / united states；仅 topic=general）"},
-                    "language": {"type": "string", "description": "偏好语言：ISO 639-1（en/fr/zh-cn）或英文名（english/chinese）"},
-                    "filter_by_language": {"type": "boolean", "default": false, "description": "严格只保留匹配 language 的结果（需先设 language）"},
-                    "auto_parameters": {"type": "boolean", "default": false, "description": "让 Tavily 按查询自动调参（可能把 search_depth 提到 advanced=2 credits）；显式参数优先"},
-                    "exact_match": {"type": "boolean", "default": false, "description": "只返回包含查询中引号内精确短语的结果（绕过同义词）；短语要用引号包住。默认 false"},
-                    "include_usage": {"type": "boolean", "default": false, "description": "响应中返回 credits 用量信息。默认 false"},
-                    "safe_search": {"type": "boolean", "default": false, "description": "过滤成人/不安全内容（fast/ultra-fast 不支持）。默认 false"}
+                    "country": {"type": "string", "description": "优先该国家/地区（英文全称，如 united states；仅 general）"},
+                    "language": {"type": "string", "description": "ISO 639-1（en/fr/zh-cn）或英文名（english）"},
+                    "filter_by_language": {"type": "boolean", "default": false, "description": "严格只保留匹配 language 的结果（需先设它）"},
+                    "auto_parameters": {"type": "boolean", "default": false, "description": "按查询自动调参（可能提到 advanced=2 credits）；显式优先"},
+                    "exact_match": {"type": "boolean", "default": false, "description": "只返回含引号内精确短语的结果（绕过同义词）；短语要加引号"},
+                    "include_usage": {"type": "boolean", "default": false, "description": "响应中返回 credits 用量信息"},
+                    "safe_search": {"type": "boolean", "default": false, "description": "过滤成人/不安全内容（fast/ultra-fast 不支持）"}
                 },
                 "required": ["query"]
             }),
@@ -814,18 +805,18 @@ pub fn defs() -> Vec<ToolDef> {
                         "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20,
                         "description": "要提取的 URL 列表（1-20 个）"
                     },
-                    "query": {"type": "string", "description": "用户意图：按相关性重排提取的片段（配合 chunks_per_source 用）"},
-                    "chunks_per_source": {"type": "integer", "minimum": 1, "maximum": 5, "description": "每个来源返回的相关片段数（1-5，仅在给了 query 时生效，默认 3）"},
+                    "query": {"type": "string", "description": "按相关性重排片段（配 chunks_per_source）"},
+                    "chunks_per_source": {"type": "integer", "minimum": 1, "maximum": 5, "description": "每个来源片段数（1-5，仅配 query，默认 3）"},
                     "extract_depth": {
                         "type": "string", "enum": ["basic", "advanced"], "default": "basic",
-                        "description": "提取深度：basic=1 credit/5 URL；advanced=2 credits/5 URL（含表格/嵌入内容，更慢）。默认 basic"
+                        "description": "basic=1 credit/5 URL；advanced=2 credits/5 URL（含表格/嵌入）"
                     },
-                    "include_images": {"type": "boolean", "default": false, "description": "返回页面中的图片 URL。默认 false"},
-                    "include_favicon": {"type": "boolean", "default": false, "description": "每条结果附带 favicon URL。默认 false"},
-                    "include_published_date": {"type": "boolean", "default": false, "description": "每条结果附带 published_date（beta）。默认 false"},
-                    "format": {"type": "string", "enum": ["markdown", "text"], "default": "markdown", "description": "正文格式：markdown（默认）或 text（更慢）"},
-                    "timeout": {"type": "number", "minimum": 1, "maximum": 60, "description": "服务端等待每个 URL 提取的超时秒数（1-60；默认 basic 10s / advanced 30s）"},
-                    "include_usage": {"type": "boolean", "default": false, "description": "响应中返回 credits 用量信息。默认 false"}
+                    "include_images": {"type": "boolean", "default": false, "description": "返回页面图片 URL"},
+                    "include_favicon": {"type": "boolean", "default": false, "description": "每条结果附带 favicon URL"},
+                    "include_published_date": {"type": "boolean", "default": false, "description": "每条结果附带 published_date（beta）"},
+                    "format": {"type": "string", "enum": ["markdown", "text"], "default": "markdown", "description": "markdown（默认）或 text（更慢）"},
+                    "timeout": {"type": "number", "minimum": 1, "maximum": 60, "description": "每 URL 提取超时秒数（1-60；basic 10s / advanced 30s）"},
+                    "include_usage": {"type": "boolean", "default": false, "description": "响应中返回 credits 用量信息"}
                 },
                 "required": ["urls"]
             }),
@@ -837,22 +828,22 @@ pub fn defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "爬取的入口 URL"},
-                    "instructions": {"type": "string", "description": "自然语言指令，让爬虫聚焦（如 \"Find all pages about the Python SDK\"）；会提高费用到 2 credits/10 页"},
-                    "chunks_per_source": {"type": "integer", "minimum": 1, "maximum": 5, "description": "每个来源返回的片段数（1-5，仅在有 instructions 时可用，默认 3）"},
-                    "max_depth": {"type": "integer", "minimum": 1, "maximum": 5, "description": "从入口算起的最大深度（1-5，默认 1）"},
-                    "max_breadth": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每页最多跟随的链接数（1-500，默认 20）"},
+                    "instructions": {"type": "string", "description": "自然语言指令聚焦；费用升到 2 credits/10 页"},
+                    "chunks_per_source": {"type": "integer", "minimum": 1, "maximum": 5, "description": "每个来源片段数（1-5，仅配 instructions，默认 3）"},
+                    "max_depth": {"type": "integer", "minimum": 1, "maximum": 5, "description": "最大深度（1-5，默认 1）"},
+                    "max_breadth": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每页最多跟随链接数（1-500，默认 20）"},
                     "limit": {"type": "integer", "minimum": 1, "description": "最多处理的链接总数（默认 50）"},
-                    "select_paths": {"type": "array", "items": {"type": "string"}, "description": "只选路径匹配的 URL（正则，如 [\"/docs/.*\", \"/api/.*\"]）"},
-                    "select_domains": {"type": "array", "items": {"type": "string"}, "description": "只选匹配这些域名的 URL（正则，如 [\"^docs\\\\.example\\\\.com$\"]）"},
-                    "exclude_paths": {"type": "array", "items": {"type": "string"}, "description": "排除路径匹配的 URL（正则，如 [\"/private/.*\"]）"},
+                    "select_paths": {"type": "array", "items": {"type": "string"}, "description": "只选路径匹配的 URL（正则，如 [\"/docs/.*\"]）"},
+                    "select_domains": {"type": "array", "items": {"type": "string"}, "description": "只选匹配这些域名的 URL（正则）"},
+                    "exclude_paths": {"type": "array", "items": {"type": "string"}, "description": "排除路径匹配的 URL（正则）"},
                     "exclude_domains": {"type": "array", "items": {"type": "string"}, "description": "排除匹配这些域名的 URL（正则）"},
-                    "allow_external": {"type": "boolean", "default": true, "description": "是否在结果中包含外部域名链接（默认 true）"},
-                    "include_images": {"type": "boolean", "default": false, "description": "返回页面图片。默认 false"},
-                    "extract_depth": {"type": "string", "enum": ["basic", "advanced"], "default": "basic", "description": "提取深度：basic（1 credit/5 页）或 advanced（2 credits/5 页）"},
-                    "format": {"type": "string", "enum": ["markdown", "text"], "default": "markdown", "description": "正文格式：markdown（默认）或 text"},
-                    "include_favicon": {"type": "boolean", "default": false, "description": "每条结果附带 favicon URL。默认 false"},
-                    "timeout": {"type": "number", "minimum": 10, "maximum": 150, "description": "服务端整体超时秒数（10-150，默认 150）"},
-                    "include_usage": {"type": "boolean", "default": false, "description": "返回 credits 用量信息。默认 false"}
+                    "allow_external": {"type": "boolean", "default": true, "description": "包含外部域名链接（默认 true）"},
+                    "include_images": {"type": "boolean", "default": false, "description": "返回页面图片"},
+                    "extract_depth": {"type": "string", "enum": ["basic", "advanced"], "default": "basic", "description": "basic=1 credit/5 页，advanced=2 credits/5 页"},
+                    "format": {"type": "string", "enum": ["markdown", "text"], "default": "markdown", "description": "markdown（默认）或 text"},
+                    "include_favicon": {"type": "boolean", "default": false, "description": "每条结果附带 favicon URL"},
+                    "timeout": {"type": "number", "minimum": 10, "maximum": 150, "description": "整体超时秒数（10-150，默认 150）"},
+                    "include_usage": {"type": "boolean", "default": false, "description": "返回 credits 用量信息"}
                 },
                 "required": ["url"]
             }),
@@ -864,17 +855,17 @@ pub fn defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "站点的入口 URL"},
-                    "instructions": {"type": "string", "description": "自然语言指令，让 map 聚焦（会提高费用到 2 credits/10 页）"},
+                    "instructions": {"type": "string", "description": "自然语言指令聚焦（费用升到 2 credits/10 页）"},
                     "max_depth": {"type": "integer", "minimum": 1, "maximum": 5, "description": "最大深度（1-5，默认 1）"},
-                    "max_breadth": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每层最多跟随的链接数（1-500，默认 20）"},
+                    "max_breadth": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每层最多跟随链接数（1-500，默认 20）"},
                     "limit": {"type": "integer", "minimum": 1, "description": "最多处理的链接总数（默认 50）"},
-                    "select_paths": {"type": "array", "items": {"type": "string"}, "description": "只选路径匹配的 URL（正则，如 [\"/docs/.*\"]）"},
+                    "select_paths": {"type": "array", "items": {"type": "string"}, "description": "只选路径匹配的 URL（正则）"},
                     "select_domains": {"type": "array", "items": {"type": "string"}, "description": "只选匹配这些域名的 URL（正则）"},
-                    "exclude_paths": {"type": "array", "items": {"type": "string"}, "description": "排除路径匹配的 URL（正则，如 [\"/blog/.*\"]）"},
+                    "exclude_paths": {"type": "array", "items": {"type": "string"}, "description": "排除路径匹配的 URL（正则）"},
                     "exclude_domains": {"type": "array", "items": {"type": "string"}, "description": "排除匹配这些域名的 URL（正则）"},
-                    "allow_external": {"type": "boolean", "default": true, "description": "是否包含外部域名链接（默认 true）"},
-                    "timeout": {"type": "number", "minimum": 10, "maximum": 150, "description": "服务端超时秒数（10-150，默认 150）"},
-                    "include_usage": {"type": "boolean", "default": false, "description": "返回 credits 用量信息。默认 false"}
+                    "allow_external": {"type": "boolean", "default": true, "description": "包含外部域名链接（默认 true）"},
+                    "timeout": {"type": "number", "minimum": 10, "maximum": 150, "description": "超时秒数（10-150，默认 150）"},
+                    "include_usage": {"type": "boolean", "default": false, "description": "返回 credits 用量信息"}
                 },
                 "required": ["url"]
             }),
@@ -885,17 +876,17 @@ pub fn defs() -> Vec<ToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "input": {"type": "string", "description": "研究问题/主题（创建新任务时必填）。提供 request_id 时忽略"},
-                    "request_id": {"type": "string", "description": "已创建任务的 ID：用于轮询/取回结果，不会重新计费"},
-                    "model": {"type": "string", "enum": ["mini", "pro", "auto"], "default": "auto", "description": "研究模型：mini（4-110 credits，窄问题）/ pro（15-250，复杂多角度）/ auto（默认）"},
+                    "input": {"type": "string", "description": "研究问题/主题（创建必填；有 request_id 则忽略）"},
+                    "request_id": {"type": "string", "description": "已创建任务 ID：轮询/取回结果，不重新计费"},
+                    "model": {"type": "string", "enum": ["mini", "pro", "auto"], "default": "auto", "description": "mini（4-110，窄问题）/ pro（15-250，多角度）/ auto"},
                     "citation_format": {"type": "string", "enum": ["numbered", "mla", "apa", "chicago"], "description": "引用格式（默认 numbered）"},
-                    "include_domains": {"type": "array", "items": {"type": "string"}, "description": "软偏好域名（最多 20 个），仍可能引用其它域名"},
+                    "include_domains": {"type": "array", "items": {"type": "string"}, "description": "软偏好域名（最多 20），仍可能引用其它"},
                     "exclude_domains": {"type": "array", "items": {"type": "string"}, "description": "硬屏蔽域名（最多 20 个），含其子域"},
                     "output_length": {"type": "string", "enum": ["short", "standard", "long"], "description": "报告长度目标（默认 standard）"},
-                    "output_schema": {"description": "可选 JSON Schema（必须含 properties，可含 required），让报告按此结构输出为对象"},
+                    "output_schema": {"description": "可选 JSON Schema（须含 properties），输出按该结构"},
                     "files": {
                         "type": "array",
-                        "description": "随研究任务附带的文件（最多 5 个，仅 .txt/.md/.json）",
+                        "description": "附带文件（最多 5 个，仅 .txt/.md/.json）",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -907,7 +898,7 @@ pub fn defs() -> Vec<ToolDef> {
                             "additionalProperties": true
                         }
                     },
-                    "max_wait_seconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 120, "description": "本次调用最多等待多少秒（0-300，默认 120；0 = 立即返回 request_id）"}
+                    "max_wait_seconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 120, "description": "本次最多等待（0-300，默认 120；0 = 立即返回 request_id）"}
                 }
             }),
         },
@@ -922,16 +913,16 @@ pub fn defs() -> Vec<ToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "request_id": {"type": "string", "description": "要反馈的搜索请求 id（tavily_search 输出里给的 request_id）"},
-                    "session_id": {"type": "string", "description": "不传 request_id 时按会话反馈（你在 X-Session-Id 里用过的值）"},
-                    "agent_score": {"anyOf": [{"type": "number"}, {"type": "string"}], "description": "结果对任务的相关性/有用性总分（数值或短标签）"},
-                    "human_score": {"anyOf": [{"type": "number"}, {"type": "string"}], "description": "终端用户给的评分（如果有）"},
+                    "request_id": {"type": "string", "description": "tavily_search 输出的 request_id"},
+                    "session_id": {"type": "string", "description": "不传 request_id 时按会话反馈（X-Session-Id）"},
+                    "agent_score": {"anyOf": [{"type": "number"}, {"type": "string"}], "description": "相关性/有用性总分（数值或短标签）"},
+                    "human_score": {"anyOf": [{"type": "number"}, {"type": "string"}], "description": "终端用户评分（如有）"},
                     "comment": {"type": "string", "description": "自由文本说明（≤10000 字符）"},
-                    "used_ids": {"type": "array", "items": {"type": "string"}, "description": "回答实际用到的结果 id 列表（与 used_urls 二选一）"},
-                    "used_urls": {"type": "array", "items": {"type": "string"}, "description": "回答实际用到的结果 URL 列表"},
+                    "used_ids": {"type": "array", "items": {"type": "string"}, "description": "实际用到的结果 id（与 used_urls 二选一）"},
+                    "used_urls": {"type": "array", "items": {"type": "string"}, "description": "实际用到的结果 URL"},
                     "urls_scores": {
                         "type": "array",
-                        "description": "逐条结果反馈（每项需带 id 或 url）",
+                        "description": "逐条反馈（每项带 id 或 url）",
                         "items": {
                             "type": "object",
                             "properties": {

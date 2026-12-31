@@ -270,13 +270,13 @@ pub fn tool_def_def() -> crate::contracts::ToolDef {
 pub fn tool_def() -> serde_json::Value {
     serde_json::json!({
         "name": TOOL_NAME,
-        "description": "加载某条**命令**（Command）的指引文档并按其执行。命令清单见系统提示的 `<capabilities>` 段「可用命令」（每条带 when 触发条件；未声明 when 的只能由用户显式 /命令名 触发）。\
-    **主要用法：主动路由**——当用户的话命中某条命令的 when 触发条件时，先调用本工具读取该命令的指引，\
-    再严格按其流程推进任务，**不必等用户输入斜杠命令**。② 次要用：用户显式输入 /命令名 时加载它。",
+        "description": "加载命令（Command）的指引文档并按其执行；清单见 `<capabilities>` 段「可用命令」（每条带 when 触发条件；未声明 when 的只能由用户显式 /命令名 触发）。\
+    主要用法：用户的话命中某条命令的 when 时，先调用本工具读取指引，\
+    再严格按其流程推进，不必等用户输入斜杠命令。次要用：用户显式输入 /命令名 时加载。",
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "命令名，见可用命令清单"}
+                "name": {"type": "string", "description": "命令名（见清单）"}
             },
             "required": ["name"]
         }
