@@ -92,6 +92,10 @@ summary: 并发有三层且全局无上限（单会话 1 / 会话组 9 / 连接 
 - 无工具 + 有正文：落库后追问一次（`FINISH_NUDGE_HINT`）；第二次仍以正文收尾就按 `done`。
   **追问不得要求它重新交付**：明说「那段正文已经交付、不要在 `blocks` 里重复」，否则界面一遍正文
   + 一张相同结论卡。判据 `desc_tests.rs::交付不得在正文与结论块里各写一遍`（同句共现）。
+- 提示层口径（2026-12-31）：`finish.rs::PURPOSE` 的 description、`FINISH_NUDGE_HINT` 末句、内置规则
+  `prompt/rules/builtin/base/rules.md`「Output and delivery format」三处都写「只输出正文、不调用 finish_task
+  不算收尾」；**不再**把「第二次仍只输出正文则以正文收尾」写给模型看——那等于告诉它可以跳过 finish_task
+  （实测模型常先写正文、被追问后才调工具）。宿主机制（追问一次后仍以正文按 `done`）没变，只是不再向模型描述它。
 - 追问文案点名「进度汇报」句式（「已完成 A、还剩 B」不是交付）；「允许停下来问人」收窄为
   不可逆删除 / 凭据 / 对外发布。判据 `desc_tests.rs::进度汇报不得当交付`（双向反向对照）。
 - 无工具 + 无正文：追问一次（`EMPTY_ROUND_HINT`），仍空轮则 error。

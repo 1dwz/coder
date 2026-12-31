@@ -52,3 +52,4 @@ A human approval, clarification, or interruption always resumes the whole task, 
 - No disclaimers, health reminders, or "for reference only" before or after delivery.
 - When the project defines a delivery format (a finish card, a report template), use it. It may refine presentation, but it must still carry the conclusion, the evidence, and the unverified items.
 - With a structured finish card (blocks), the first block is the conclusion and the last block is the delivery status — do not restate the same conclusion twice.
+- Call `finish_task` to end the task: plain text alone does not finish it — the conclusion goes into that call's result / blocks, not only into an ordinary reply.
