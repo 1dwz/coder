@@ -683,3 +683,116 @@ async fn 存量缺block_done的块在下次启动时被补齐() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 重启后悬空的思考 / 正文块：进程被杀时正在流的块等不到 `block_done`，重启续跑时
+/// 必须由 `heal_missing_block_done` 补齐——否则前端把 `done=false` 的思考块渲染成
+/// 计时永不停止的「思考中」卡片（2026-12-31 实测：重启后续跑 15m24s 还在跳）。
+///
+/// 判据：
+/// 1. 缺 `block_done` 的 reasoning 块被补上，且 `data.content` 是已流出增量的全文；
+/// 2. `text` 块同理；
+/// 3. 已经有 `block_done` 的块不重复补（幂等）。
+///
+/// 反向对照：把 `heal_missing_block_done` 里非工具块那段（`open_plain` 的扫描与 emit）
+/// 删掉 → 第 1 条断言红（`block_done` 不存在）。
+#[tokio::test]
+async fn 重启后悬空的思考块必须补上block_done() {
+    let (state, dir) = test_state("heal-dangling-reasoning");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "重启中断", None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    // 重启前正在流的思考块：block_start + 两个 delta，没有 block_done、没有落库声明。
+    let rid = format!("run:{}:reasoning:7", run.id);
+    let _ = sink.emit(&ChatEvent::BlockStart {
+        block_id: rid.clone(),
+        block_type: "reasoning".into(),
+        parent_id: None,
+        status: "streaming".into(),
+        data: serde_json::json!({ "content": "", "started_at_ms": 1 }),
+    });
+    for piece in ["第一段", "；第二段"] {
+        let _ = sink.emit(&ChatEvent::BlockDelta {
+            block_id: rid.clone(),
+            data: serde_json::json!({ "text": piece }),
+        });
+    }
+    // 对照①：正文块同样悬空（同一判据，一并补）。
+    let tid = format!("run:{}:text:7", run.id);
+    let _ = sink.emit(&ChatEvent::BlockStart {
+        block_id: tid.clone(),
+        block_type: "text".into(),
+        parent_id: None,
+        status: "streaming".into(),
+        data: serde_json::json!({ "content": "" }),
+    });
+    let _ = sink.emit(&ChatEvent::BlockDelta {
+        block_id: tid.clone(),
+        data: serde_json::json!({ "text": "半截正文" }),
+    });
+    // 对照②：正常收尾的思考块——已经有 block_done，不许重复补。
+    let closed = format!("run:{}:reasoning:8", run.id);
+    let _ = sink.emit(&ChatEvent::BlockStart {
+        block_id: closed.clone(),
+        block_type: "reasoning".into(),
+        parent_id: None,
+        status: "streaming".into(),
+        data: serde_json::json!({ "content": "", "started_at_ms": 2 }),
+    });
+    let _ = sink.emit(&ChatEvent::BlockDone {
+        block_id: closed.clone(),
+        block_type: "reasoning".into(),
+        status: "done".into(),
+        data: serde_json::json!({ "content": "正常收尾" }),
+        error: None,
+    });
+
+    backfill_interrupt_gaps(&state, &sid, &sink);
+
+    let read_events = || -> Vec<serde_json::Value> {
+        db.list_run_events(&run.id, 0)
+            .unwrap()
+            .iter()
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.payload).ok())
+            .collect()
+    };
+    let events = read_events();
+    let done_of = |evs: &[serde_json::Value], bid: &str| {
+        evs.iter()
+            .filter(|v| v["type"] == "block_done" && v["block_id"] == bid)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // ① 悬空的思考块补齐，且 block_type / 全文对得上
+    let r = done_of(&events, &rid);
+    assert_eq!(
+        r.len(),
+        1,
+        "悬空的 reasoning 块必须补一条 block_done（前端只认它把「思考中」翻成 done）: {events:?}"
+    );
+    assert_eq!(r[0]["block_type"], "reasoning", "block_type 必须原样");
+    assert_eq!(
+        r[0]["data"]["content"], "第一段；第二段",
+        "补的 content 必须是已流出增量的全文"
+    );
+
+    // ② 悬空的正文块同理
+    let t = done_of(&events, &tid);
+    assert_eq!(
+        t.len(),
+        1,
+        "悬空的 text 块同样必须补 block_done: {events:?}"
+    );
+    assert_eq!(t[0]["data"]["content"], "半截正文");
+
+    // ③ 已有 block_done 的块不重复补；且再跑一次是幂等的
+    assert_eq!(done_of(&events, &closed).len(), 1, "已收尾的块不许重复补");
+    backfill_interrupt_gaps(&state, &sid, &sink);
+    let again = read_events();
+    assert_eq!(done_of(&again, &rid).len(), 1, "重复调用不许补出第二条");
+    assert_eq!(done_of(&again, &closed).len(), 1, "重复调用不许补出第二条");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

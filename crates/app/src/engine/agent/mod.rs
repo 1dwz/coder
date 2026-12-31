@@ -456,15 +456,23 @@ pub(super) fn backfill_interrupt_gaps(state: &SharedState, session_id: &str, sin
     heal_missing_block_done(state, session_id, sink);
 }
 
-/// 补齐事件流里「有 `block_start` 却没有 `block_done`」的工具块。
+/// 补齐事件流里「有 `block_start` 却没有 `block_done`」的块。
 ///
-/// 这是 [`backfill_interrupt_gaps`] 的存量那一半：历史版本在补占位行时没发事件，
-/// 前端从事件流重建的 live 块就永远停在 `running`，而库里那些调用早已有结果。
+/// 这是 [`backfill_interrupt_gaps`] 的存量那一半：上一进程被杀时正在流的块不会再有人给它
+/// 发 `block_done`，而前端从事件流重建的 live 块**只认 `block_done`** 才离开「进行中」——
+/// - 工具块：永远停在 `running`（库里那些调用早已有结果——实测一条 8 小时任务积了 16 张）；
+/// - 思考块：永远 `done=false`，渲染成计时永不停止的「思考中」卡片（2026-12-31 实测：
+///   进程重启续跑后 15m24s 还在跳，因为重启前开着的 reasoning 块 `block_start` 后就没有
+///   下文了）。
 ///
-/// 只补**库里真有结果行**的那些：没有结果行的块是真的还在跑（或真的没落盘），
+/// 工具块只补**库里真有结果行**的那些：没有结果行的块是真的还在跑（或真的没落盘），
 /// 给它补一个「已中断」会把一次真实进行中的调用写成失败。
+///
+/// 思考 / 正文块没有「结果行」可查，判据就是「有 `block_start` 无 `block_done`」：
+/// 本函数只在 `run_exec` 入口调用（此刻上一进程的块不可能还在流）。补的 `block_done`
+/// 带已落库 `block_delta` 拼回的全文（与 `stream_round` 正常收尾时的 `data.content` 同形）。
 fn heal_missing_block_done(state: &SharedState, session_id: &str, sink: &RunSink) {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     let run_id = sink.run_id();
     let events = match state.db.list_run_events(run_id, 0) {
@@ -475,24 +483,42 @@ fn heal_missing_block_done(state: &SharedState, session_id: &str, sink: &RunSink
         }
     };
     let mut open: Vec<(String, String)> = Vec::new(); // (block_id, call_id)
+    let mut open_plain: Vec<(String, String)> = Vec::new(); // (block_id, block_type)
+    let mut plain_text: HashMap<String, String> = HashMap::new(); // block_id → 已流出全文
     let mut done: HashSet<String> = HashSet::new();
+    // 非工具块（reasoning / text）没有结果行可声明，只补 block_done；已流出全文由增量拼回。
     for ev in &events {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.payload) else {
             continue;
         };
         match v["type"].as_str() {
             Some("block_start") => {
-                if v["block_type"] != "tool" {
-                    continue;
-                }
                 let Some(bid) = v["block_id"].as_str() else {
                     continue;
                 };
-                // `run:<run>:tool:<call_id>`（`tool_block_id` 的唯一形态）
-                let Some(call_id) = bid.rsplit(":tool:").next() else {
-                    continue;
-                };
-                open.push((bid.to_string(), call_id.to_string()));
+                let btype = v["block_type"].as_str().unwrap_or("");
+                if btype == "tool" {
+                    // `run:<run>:tool:<call_id>`（`tool_block_id` 的唯一形态）
+                    let Some(call_id) = bid.rsplit(":tool:").next() else {
+                        continue;
+                    };
+                    open.push((bid.to_string(), call_id.to_string()));
+                } else if (btype == "reasoning" || btype == "text")
+                    && !open_plain.iter().any(|(b, _)| b == bid)
+                {
+                    // 同一轮重试会重发同一个块 id 的 `block_start`：按 id 去重，补一次就够。
+                    open_plain.push((bid.to_string(), btype.to_string()));
+                }
+            }
+            Some("block_delta") => {
+                if let (Some(bid), Some(text)) =
+                    (v["block_id"].as_str(), v["data"]["text"].as_str())
+                {
+                    plain_text
+                        .entry(bid.to_string())
+                        .or_default()
+                        .push_str(text);
+                }
             }
             Some("block_done") => {
                 if let Some(bid) = v["block_id"].as_str() {
@@ -501,6 +527,20 @@ fn heal_missing_block_done(state: &SharedState, session_id: &str, sink: &RunSink
             }
             _ => {}
         }
+    }
+    for (block_id, block_type) in open_plain {
+        if done.contains(&block_id) {
+            continue;
+        }
+        let content = plain_text.remove(&block_id).unwrap_or_default();
+        let _ = sink.emit(&ChatEvent::BlockDone {
+            block_id,
+            block_type,
+            // 中断不是成功（与工具块同一口径）。
+            status: "error".into(),
+            data: serde_json::json!({ "content": content }),
+            error: None,
+        });
     }
     for (block_id, call_id) in open {
         if done.contains(&block_id) {

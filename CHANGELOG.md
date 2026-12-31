@@ -1,5 +1,24 @@
 # 变更记录
 
+- **修复：进程重启后续跑，上一进程没流完的「思考中」卡片永不结束（2026-12-31）**。
+  重启前开着的 `reasoning` / `text` 块不会再有人给它发 `block_done`，而前端只认 `block_done` 才把
+  `done` 翻成 true：思考块就一直渲染成计时不停跳的「思考中 15m24s」卡片（重启后跑完一整轮也摘不掉）。
+  现在 `agent::heal_missing_block_done`（`run_exec` 入口自愈）对非工具块同样补齐：`block_start` 无
+  `block_done` 的 reasoning / text 补一条 `block_done`（`data.content` 由已流出增量拼回全文），
+  工具块仍只补「库里真有结果行」的那些。护栏
+  `engine::agent::tests::block_id::重启后悬空的思考块必须补上block_done`（反向对照已做：删掉非工具块那段即红）。
+- **指令优化请求带「工作区派生」的稳定会话头，日志补缓存读数（2026-12-31）**：
+  请求头 `X-Session-Id` 不再留空，改为 `polish-<sha256(规范化 cwd) 前 32 hex>`（`model::polish::cache_session_id`；
+  去首尾空白、反斜杠转正斜杠、去尾斜杠（根路径保留）、Windows 下小写），让同一工作区的优化调用固定落在同一
+  上游渠道、系统前缀缓存不因换渠道逐次落空；不复用 DB 会话 id（与主对话的渠道粘性隔开）。`LLM 调用完成` /
+  `指令优化完成` 日志带 `cache_read_tokens` / `cache_write_tokens`。护栏 `model::polish::tests::cache_session_id::*`
+  与 `model::polish::tests::e2e::polish请求带工作区派生的会话头`。
+- **AHK 语言服务支持「本机 fork 覆盖」（2026-12-31）**：`tools::ahk_lsp::assets` 在解包内嵌 bundle 之前先看
+  `LOCAL_FORK_ROOT`（`D:\MyFiles\workspace\js\vscode-autohotkey2-lsp`，thqby v3.1.3 + inference / instance-member
+  修复）；该目录运行文件齐全时直接用它、报告 banner 显示 fork 版本，缺文件 / 目录不在则回落内嵌 bundle
+  （判据是「全部齐全」而不是「`server.js` 在」，否则会静默误报）。护栏
+  `tools::ahk_lsp::assets::tests::本地fork缺运行文件时必须回落`。
+
 - **重构：系统指令工程迭代（2026-12-30）**。
 
   - 全局规则 `<数据目录>/rules/*.md` 是**可选层**：可整目录清空、清空不影响运行，故内置条款不被抽到全局规则；全局规则只做覆盖/追加。
