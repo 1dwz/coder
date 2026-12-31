@@ -201,6 +201,46 @@ async fn 不可派发的角色被拒并列出可派发清单() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 未声明 `dispatchable: true` 的普通用户角色被拒时，归因应是「未声明 dispatchable」，
+/// 而不是 coder 那套「依赖只有主会话才有的东西」。
+///
+/// 守的失败模式：dispatchable 缺省反转后，普通用户角色与 coder 走同一分支，
+/// 旧文案把它们误归因成「需要主会话能力」，还指错修法。
+#[tokio::test]
+async fn 未声明dispatchable的用户角色被拒时归因准确() {
+    let _pin = crate::test_support::pin_data_dir("sub-role-user-nodispatch");
+    let (state, parent, dir) = with_parent("sub-role-user-nodispatch");
+    let rroot = crate::prompt::roles::root();
+    std::fs::create_dir_all(&rroot).unwrap();
+    std::fs::write(rroot.join("writer.md"), "---\nname: 写手\n---\n写正文。\n").unwrap();
+    let out = super::request(
+        &state,
+        &parent,
+        0,
+        &json!({"task": "干点活", "role": "writer"}),
+    );
+    assert_eq!(out["ok"], false, "未声明 dispatchable 必须拒绝: {out}");
+    let msg = out["error"].as_str().unwrap_or_default();
+    assert!(msg.contains("writer"), "错误要点名角色: {msg}");
+    assert!(
+        msg.contains("不能作为队友派发"),
+        "要说清是「不能这样用」而不是「不存在」: {msg}"
+    );
+    assert!(
+        msg.contains("未声明") && msg.contains("dispatchable: true") && msg.contains("缺省 false"),
+        "普通用户角色应归因到未声明 dispatchable（缺省不可派发）: {msg}"
+    );
+    assert!(
+        !msg.contains("依赖只有主会话才有的东西"),
+        "不得把普通用户角色误归因成依赖主会话能力: {msg}"
+    );
+    assert!(
+        msg.contains("general-purpose"),
+        "错误里仍要列出可派发清单: {msg}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 不指定角色 = 缺省子代理（`general-purpose`），**并钉住**（不是「跟随全局默认」）。
 ///
 /// 反向对照（实测）：把 `bind` 改成 `None`（不写绑定）→ 本用例红。

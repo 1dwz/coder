@@ -55,6 +55,30 @@ fn 外部角色按文件名装载() {
     });
 }
 
+/// 队友六工具名单对拍：`subagent::tool_defs()` 的 name 集合必须与 `TEAM_TOOLS` 完全一致。
+///
+/// 守的失败模式：新增/改名队友工具时忘了同步 `TEAM_TOOLS`，新工具溜出 `team_tools`
+/// 开关（或开关里残留旧名）而没有报错。
+///
+/// 反向对照：临时删 `TEAM_TOOLS` 一项 → `队友工具名单与tool_defs一致` 红。
+#[test]
+fn 队友工具名单与tool_defs一致() {
+    let mut defs: Vec<String> = crate::engine::subagent::tool_defs()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    defs.sort();
+    let mut team: Vec<String> = crate::prompt::roles::policy::TEAM_TOOLS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    team.sort();
+    assert_eq!(
+        team, defs,
+        "TEAM_TOOLS 必须与 subagent::tool_defs() 的名字集合逐项一致（新增/改名队友工具时漏改会把新工具溜出 team_tools 开关）"
+    );
+}
+
 /// 坏文件逐份跳过（空正文 / 非 md / 与内置同名），不影响其它角色。
 #[test]
 fn 坏角色文件被跳过而不是拖垮清单() {

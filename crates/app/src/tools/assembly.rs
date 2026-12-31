@@ -34,14 +34,15 @@ pub fn apply_pipeline(defs: &mut Vec<crate::contracts::ToolDef>, cwd: &str) {
     }
 }
 
-/// 按角色的 `groups` 裁剪工作区能力与提问。
+/// 按角色的 `tools` / `team_tools` / MCP 白名单裁剪下发集合。
 ///
 /// 与 [`apply_pipeline`] 同一位置：**必须在追加完条件项之后、进缓存之前**。两者分开是
 /// 因为判据来源不同（工作区是否存在 vs 角色契约），但都只能在这一个窗口里发生——放进
 /// `get_or_build` 内部会让缓存键与实际下发集合脱节。
 ///
-/// 宿主内在工具（结单 / 待办 / 提问 / 目标 / 队友）不受影响，判据在
-/// [`crate::prompt::roles::ToolPolicy::allows`]。
+/// 宿主内在工具（`finish_task` / `todo_write` / 目标三件）不受影响；`ask_user_question`
+/// 属 `ask` 能力组，队友六工具由 `team_tools` 单独开关，二者都会在这里按
+/// [`crate::prompt::roles::ToolPolicy::allows`] 被 retain 掉。
 pub fn apply_role_policy(
     defs: &mut Vec<crate::contracts::ToolDef>,
     policy: &crate::prompt::roles::ToolPolicy,
@@ -51,7 +52,7 @@ pub fn apply_role_policy(
     if defs.len() != before {
         tracing::debug!(
             removed = before - defs.len(),
-            "角色能力组：已从下发集合中剔除不允许的工具"
+            "角色策略：已从下发集合中剔除不允许的工具"
         );
     }
 }

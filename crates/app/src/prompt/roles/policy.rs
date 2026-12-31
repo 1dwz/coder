@@ -185,8 +185,10 @@ fn mcp_server_of(tool: &str) -> Option<String> {
 /// 宿主内在工具：与「改工作区」无关，任何角色都必须保留（队友工具**不在**此列，
 /// 它们由 `team_tools` 单独开关）。
 ///
-/// 名单是**白名单**：新增内置工具默认按工作区能力归类，`pipeline::MUTATING_TOOLS` 与
-/// `roles::tests` 的清单用例会把「新工具忘了归类」变成红色。
+/// 名单是**白名单**：新增内置工具时人工确认它归 `HOST_INTRINSIC`、`tool_group` 还是
+/// `TEAM_TOOLS`（当前没有「新工具忘了归类」的自动门禁）；队友六工具另有
+/// `roles::tests::队友工具名单与tool_defs一致` 对拍 `subagent::tool_defs()` 与
+/// `TEAM_TOOLS`，漏项或改名会红。
 const HOST_INTRINSIC: &[&str] = &[
     "todo_write",
     "finish_task",

@@ -2156,7 +2156,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `use_skill` / `use_command` | `use_skill` 加载知识库条目（`SKILL.md`）说明（超长会截断），清单见系统提示 `<capabilities>` 段的「可用知识库」；`use_command` 加载命令指引，清单见 `<capabilities>` 段的「可用命令」（指令模板提到 `use_command` 才注入） |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 | `get_goal` / `update_goal` / `propose_goal` | 持久目标（见 §2.15；qwen Goal 移植）：`get_goal` 只读（持轮次许可时回快照，无许可回 `{active:false}`）；`update_goal` 提交 `complete` / `blocked` **提案**（由独立 verifier 按证据窗裁决，模型不能直接改状态；`blockerKind` + blocked 三轮审计）或 `waiting`（等待本会话后台任务）；`propose_goal` 向用户提议设目标（审批走 `engine::ask` 确认卡，批准后于本轮收尾时应用）。三工具在 `goal_enabled` 关闭或子代理 / 队友会话**完全不下发**；`goal_model_proposed=disabled` 时 `propose_goal` 不下发 |
-| `request_teammate` / `assign_task` / `wait_teammate` / `list_teammates` / `dismiss_teammate` | **队友**（取舍见 `docs/DESIGN-subagent.md`）：`request_teammate(role?, task?)` 申请一个常驻队友并自动分配 `coder-0001` 这样的短名字；`assign_task(teammate, task, insert?)` 给已有队友派活或续接同一个子会话（**只用于同一件事的续接**：先判断新任务与该队友做过的任务是否同源；无关的新任务改用 `request_teammate` 新建队友，不要续接到旧队友会话）（它看得到自己的历史，看不到本对话）；`insert=true` 改成**插话**——不新建一轮，把那句话并进它**正在跑的那一轮**、在下一个轮次边界生效（用于补一句约束或补一个它现在就需要确定的值；它没在跑时会被拒并提示去掉 insert）；`wait_teammate(teammate?, timeout_secs?)` 有界等待最新一轮（缺省 600s、上限 1800s——超时返回 `running:true` 的**进展读数**，不是失败；省略 `teammate` / `any` / `*`（且无同名队友）= 等**任意一个**队友：只认**本次等待开始之后完成**的终态，谁先到终态就立即返回谁（等待期间完成、已被回注认领的也返回），调用前早已结束的不重复返回，不等全部完成）；`list_teammates` 给名册与上限；`dismiss_teammate` 删除队友与全部历史（运行中要 `force`）。结论每轮只交付一次：本任务里等到，或者跑完自动回注一条「队友交付」消息。上限：并发 8、名册 16、不能再带队、任务正文 ≤ 8000 字节。队友**看不到本对话、也看不到别的队友**，且**不能向你提问**。它跑在自己的会话里，进度与结论在右栏「队友」块（可停止、可删除、可点开看完整过程）；那个会话不进侧栏 |
+| `request_teammate` / `assign_task` / `wait_teammate` / `list_teammates` / `dismiss_teammate` | **队友**（取舍见 `docs/DESIGN-subagent.md`）：`request_teammate(role?, task?)` 申请一个常驻队友并自动分配 `general-purpose-0001` 这样的短名字（缺省角色 `general-purpose`，自定义角色按其 id 前缀编号）；`assign_task(teammate, task, insert?)` 给已有队友派活或续接同一个子会话（**只用于同一件事的续接**：先判断新任务与该队友做过的任务是否同源；无关的新任务改用 `request_teammate` 新建队友，不要续接到旧队友会话）（它看得到自己的历史，看不到本对话）；`insert=true` 改成**插话**——不新建一轮，把那句话并进它**正在跑的那一轮**、在下一个轮次边界生效（用于补一句约束或补一个它现在就需要确定的值；它没在跑时会被拒并提示去掉 insert）；`wait_teammate(teammate?, timeout_secs?)` 有界等待最新一轮（缺省 600s、上限 1800s——超时返回 `running:true` 的**进展读数**，不是失败；省略 `teammate` / `any` / `*`（且无同名队友）= 等**任意一个**队友：只认**本次等待开始之后完成**的终态，谁先到终态就立即返回谁（等待期间完成、已被回注认领的也返回），调用前早已结束的不重复返回，不等全部完成）；`list_teammates` 给名册与上限；`dismiss_teammate` 删除队友与全部历史（运行中要 `force`）。结论每轮只交付一次：本任务里等到，或者跑完自动回注一条「队友交付」消息。上限：并发 8、名册 16、不能再带队、任务正文 ≤ 8000 字节。队友**看不到本对话、也看不到别的队友**，且**不能向你提问**。它跑在自己的会话里，进度与结论在右栏「队友」块（可停止、可删除、可点开看完整过程）；那个会话不进侧栏 |
 | `get_teammate_transcript` | 只读地看队友**做过什么**（与上面「收结论」不同）：`teammate` 必填（名字或子会话 id），`run_id` 可指定某一轮（缺省最新），`max_lines` 限长。回执给渲染好的逐行过程（它收到的指令、它调过的工具与各自结果、它写过的正文）连同 `lines`（本次给出的行数）与 `truncated`（被限长时为真）。不改任何状态，也不占交付认领，所以随时可以重看 |
 
 以上即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
@@ -2164,9 +2164,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 由 `tools::assembly::append_conditional_defs` 与其余工具走同一条装配流水线；
 其中 `todo_write` / `finish_task` 是**协议工具**。目标工具同样条件性追加，
 判据是 `engine::goal::settings::goal_enabled` 且本会话不是子代理（`tools::assembly::append_goal_defs`；
-`propose_goal` 另看 `model_proposed_allowed`）；子代理工具也一样，
-判据是「**本会话不是子代理会话**」（`engine::subagent::can_dispatch`，`append_subagent_defs`）——
-队友不得再带队，所以它自己看不到这六个工具。
+`propose_goal` 另看 `model_proposed_allowed`）；子代理 / 队友工具同样条件性追加，下发有两道门：会话闸门是「**本会话不是子代理会话**」（`engine::subagent::can_dispatch`，`append_subagent_defs`）——队友不得再带队，所以它自己看不到这六个工具；角色闸门是 `team_tools`（缺省 false，`prompt::roles::ToolPolicy::allows`；`apply_role_policy` 会 retain 掉未开启角色的队友六工具，内置只有 `coder` 开启）。`<capabilities>` 的「可派发的角色」段同样看 `can_dispatch` + `policy.allows(REQUEST_TOOL)` + `roles::dispatchable()`（与 §2.9 口径一致）。
 
 ### 6.2 查询 API
 

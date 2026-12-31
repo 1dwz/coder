@@ -20,7 +20,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                  没写即跳过判定；判定 `不派` 时不要调用本工具。\
                  **一个队友只承接同一件事**：新任务与它做过的无关时重新 request_teammate 新建，\
                  不要 assign_task 到旧队友。申请常驻队友（独立子会话+固定角色，跑完不消失），\
-                 返回自动短名（如 `coder-0001`）；可选 `task` 同时派首件活，省略只建队友等 assign_task。\
+                 返回自动短名（如 `general-purpose-0001`）；可选 `task` 同时派首件活，省略只建队友等 assign_task。\
                  队友看不到本次对话，但看到自己历次任务与结论。\
                  上限：每父会话 {MAX_TEAMMATES} 个队友、同时 {MAX_ACTIVE_TEAMMATES} 个在跑；\
                  父会话也占一条，会话组（父+队友）最多 {GROUP_CAP} 个任务（先判此上限），\
@@ -72,7 +72,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
             parameters: params_object(&[
                 (
                     "teammate",
-                    string().desc("request_teammate 返回的名字（如 `coder-0001`）或子会话 id。"),
+                    string().desc("request_teammate 返回的名字（如 `general-purpose-0001`）或子会话 id。"),
                     true,
                 ),
                 (
@@ -119,7 +119,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 (
                     "teammate",
                     string().desc(
-                        "可选。名字（`coder-0001`）/子会话 id/某轮 run_id。\
+                        "可选。名字（`general-purpose-0001`）/子会话 id/某轮 run_id。\
                          省略、空串、`any`、`*`（且无同名队友）= 等任意一个：谁先到终态立即返回\
                          （已结束的不重复返回）。",
                     ),
@@ -171,7 +171,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
             parameters: params_object(&[
                 (
                     "teammate",
-                    string().desc("队友名字（`coder-0001`）或子会话 id。"),
+                    string().desc("队友名字（`general-purpose-0001`）或子会话 id。"),
                     true,
                 ),
                 (
@@ -195,7 +195,7 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 (
                     "teammate",
                     string().desc(
-                        "队友名字（`coder-0001`）、子会话 id，或某一轮的 run_id。",
+                        "队友名字（`general-purpose-0001`）、子会话 id，或某一轮的 run_id。",
                     ),
                     true,
                 ),

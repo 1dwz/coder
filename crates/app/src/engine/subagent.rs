@@ -231,14 +231,28 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
                 .into_iter()
                 .map(|r| r.id)
                 .collect();
+            // 两种归因不能合并：`coder` 是依赖主会话能力（队友会话没有队友工具与提问通道），
+            // 普通用户角色只是未声明 `dispatchable: true`（缺省不可派发）——把它们
+            // 说成「依赖只有主会话才有的东西」不实，也会把修法指错。
+            let reason = if r.id == crate::prompt::roles::DEFAULT_ID {
+                format!(
+                    "角色 `{role}`（{}）不能作为队友派发：它的工作方式依赖只有主会话才有的东西——\
+                     队友会话不下发队友工具，也没有向操作者提问的通道，派下去只会产出一份没人执行的计划。",
+                    r.name
+                )
+            } else {
+                format!(
+                    "角色 `{role}`（{}）不能作为队友派发：它未声明 `dispatchable: true`（该键缺省 false，\
+                     因此默认不可派发）。要让它可以被派发，请让操作者在它的角色文件 frontmatter 显式写 \
+                     `dispatchable: true`。",
+                    r.name
+                )
+            };
             return json!({
                 "ok": false,
                 "error": format!(
-                    "角色 `{role}`（{}）不能作为队友派发：它的工作方式依赖只有主会话才有的东西——\
-                     队友会话不下发队友工具，也没有向操作者提问的通道，派下去只会产出一份没人执行的计划。\
-                     可派发的角色：{}。\
+                    "{reason}可派发的角色：{}。\
                      要么你自己按它的工作方式把这件事做完，要么改派上面某个可派发角色。",
-                    r.name,
                     ids.join(" / ")
                 ),
             });

@@ -133,8 +133,9 @@ struct Builtin {
 
 /// 角色的能力组：只裁剪工作区能力（读写 / 命令 / 外部工具）与提问。
 ///
-/// **不是**工具白名单：`finish_task` / `todo_write` / 目标 / 队友等宿主内在工具
-/// 永远下发。角色说「我只读」时，它仍然要能结单、能更新待办，否则任务只能超时。
+/// **不是**工具白名单：`finish_task` / `todo_write` / 目标等宿主内在工具
+/// 永远下发（队友六工具由 `team_tools` 单独开关）。角色说「我只读」时，它仍然要能结单、
+/// 能更新待办，否则任务只能超时。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ToolGroup {
     Read,
@@ -205,8 +206,8 @@ const BUILTINS: &[Builtin] = &[
 
 /// `coder` 的 `description`（其余内置角色从各自 frontmatter 里读）。
 ///
-/// 它是「可派发的角色」清单里那一行的人读说明，也是 `/api/agents` 的字段。
-/// 写一句「什么时候派它」，不是复述名字。
+/// 它是 `/api/agents` 的字段；`coder` 是入口角色、`dispatchable=false`（缺省不可派发），
+/// 不会进「可派发的角色」清单（该清单只收可派发角色）。写一句它适合什么任务，不是复述名字。
 const DEFAULT_DESC: &str =
     "Coder / 通用执行者：面向工程落地，按最小修改原则实现并自己跑验证，把一件自包含的事做完";
 
