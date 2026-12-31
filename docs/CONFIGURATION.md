@@ -970,6 +970,8 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 Zoo-Code `customModes` YAML 载体与导入/导出/删除端点已整份删除（2026-12 操作者要求）：
 `.yaml` / `.yml` 不再被装载；角色的增删改直接编辑该目录下的 `.md` 文件。
 
+**`<数据目录>/Agents/example.md` 只作示例参考，不是角色**：不作为角色装载（`list()` / `find("example")` / `selectable_id("example")` / `/api/agents` 都不认它，stem 为 `example` 且大小写不敏感一律跳过），每次进程启动用内置 `EXAMPLE` 常量无条件覆盖为最新骨架。要新建角色时让模型先读它、复制为其他 `<id>.md` 再改，不要直接改 `example.md`。
+
 **角色文件顶部元数据（frontmatter）**：`name` / `description` / `when_to_use` / `id` /
 `tools` / `dispatchable` / `team_tools` / `allowed_mcp_servers`（最小 YAML 骨架见基础规则
 `base/subagents.md`）。

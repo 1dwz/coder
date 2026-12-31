@@ -148,34 +148,125 @@ fn 全局默认角色随文件存在性回落() {
     });
 }
 
-/// 示例文件只在目录为空时写一次，且能被自己装载（否则示例本身是坏文件）。
+/// 示例参考文件每次启动无条件覆盖为最新 `EXAMPLE`；且 `EXAMPLE` 自身仍是合法骨架
+/// （旧「示例可装载」的断言不删，改为直接校验常量内容）。
+///
+/// 反向对照：把 `ensure_example` 改回「目录非空就 return」→ 本用例红。
 #[test]
-fn 目录为空时写入可装载的示例() {
+fn 示例文件每次启动覆盖且示例常量自洽() {
     with_data_dir(|_| {
         ensure_example();
         let ex = root().join(EXAMPLE_FILE);
-        assert!(ex.is_file(), "空目录应写入示例");
-        let r = find("example").expect("示例必须能作为角色装载");
-        assert!(!r.body.is_empty());
-        assert_eq!(r.id, "example", "示例 frontmatter 的 id 必须与文件名一致");
-        assert!(r.tools_declared, "示例应示范 tools 键");
-        assert!(r.dispatchable, "示例应示范 dispatchable: true");
+        assert!(ex.is_file(), "目录不存在时也应写入示例");
+        assert_eq!(
+            std::fs::read_to_string(&ex).unwrap(),
+            EXAMPLE,
+            "ensure_example 必须写入完整的 EXAMPLE 常量"
+        );
+
+        // 示例常量自身的骨架完整性（原「示例必须能作为角色装载」的断言转到这里）。
+        let fm = crate::platform::frontmatter::split(EXAMPLE);
+        assert_eq!(
+            crate::platform::frontmatter::value(fm.head, "id").as_deref(),
+            Some("example"),
+            "示例 frontmatter 的 id 必须与文件名一致"
+        );
+        assert!(fm.head.contains("tools:"), "示例应示范 tools 键");
         assert!(
-            !r.team_tools,
-            "示例应示范 team_tools: false（缺省即 false）"
+            fm.head.contains("dispatchable: true"),
+            "示例应示范 dispatchable: true"
+        );
+        assert!(
+            fm.head.contains("team_tools: false"),
+            "示例应示范 team_tools: false"
         );
         for section in ["## 职责边界", "## 输入契约", "## 输出契约"] {
             assert!(
-                r.body.contains(section),
+                fm.body.contains(section),
                 "示例正文缺 `{section}` 骨架：复制它的人会跟着缺节"
             );
         }
+
+        // 已有旧内容 → 下次启动照样被覆盖。
         std::fs::write(&ex, "用户改过的示例\n").unwrap();
         ensure_example();
         assert_eq!(
             std::fs::read_to_string(&ex).unwrap(),
-            "用户改过的示例\n",
-            "目录非空时不得覆盖用户文件"
+            EXAMPLE,
+            "已有旧内容时必须被覆盖为最新 EXAMPLE"
+        );
+
+        // 目录非空（另有 plan.md）也照样覆盖 example.md，且不动其它角色文件。
+        write_role(&root(), "plan.md", "---\nname: 计划\n---\n计划正文\n");
+        std::fs::write(&ex, "旧示例\n").unwrap();
+        ensure_example();
+        assert_eq!(
+            std::fs::read_to_string(&ex).unwrap(),
+            EXAMPLE,
+            "目录非空时也必须覆盖 example.md"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root().join("plan.md")).unwrap(),
+            "---\nname: 计划\n---\n计划正文\n",
+            "覆盖 example.md 不得影响其它角色文件"
+        );
+        let user_ids: Vec<String> = list()
+            .into_iter()
+            .filter(|r| !r.builtin)
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            user_ids,
+            vec!["plan".to_string()],
+            "example 不得进入 list(): {user_ids:?}"
+        );
+    });
+}
+
+/// `example`（大小写不敏感）永不作为角色装载：list / find / selectable 都不认它。
+///
+/// 反向对照：去掉 `role_at` 里按 `EXAMPLE_FILE` 的 stem 跳过的逻辑 → 本用例红。
+#[test]
+fn 示例文件不作为角色装载() {
+    with_data_dir(|_| {
+        let ex = root().join(EXAMPLE_FILE);
+        write_role(&root(), EXAMPLE_FILE, "---\nname: 伪示例\n---\n正文\n");
+        assert!(ex.is_file());
+        assert!(
+            find("example").is_none(),
+            "find(\"example\") 必须视为不存在"
+        );
+        assert!(
+            !list().iter().any(|r| r.id.eq_ignore_ascii_case("example")),
+            "list() 不得包含 example"
+        );
+        assert!(
+            !dispatchable()
+                .iter()
+                .any(|r| r.id.eq_ignore_ascii_case("example")),
+            "dispatchable() 不得包含 example"
+        );
+        assert!(
+            !entry_roles()
+                .iter()
+                .any(|r| r.id.eq_ignore_ascii_case("example")),
+            "entry_roles() 不得包含 example"
+        );
+        let err = selectable_id("example").expect_err("example 不得被选中");
+        assert!(
+            err.contains("example") && err.contains("不存在"),
+            "selectable_id(\"example\") 应报不存在且点名: {err}"
+        );
+
+        // 大小写不敏感：Example 也不装载（Windows 同一文件，写后仍应被忽略）。
+        write_role(&root(), "Example.md", "---\nname: 大写示例\n---\n正文\n");
+        assert!(
+            find("Example").is_none() && find("EXAMPLE").is_none(),
+            "示例文件名大小写不敏感，均不得装载"
+        );
+        assert!(
+            !list().iter().any(|r| r.id.eq_ignore_ascii_case("example")),
+            "list() 不得包含任何大小写形式的 example"
         );
     });
 }

@@ -46,7 +46,7 @@
 //!
 //! ```text
 //! ---
-//! id: example              # 可选；写了必须与文件名（去 .md）一致，不一致告警并跳过
+//! id: my-role              # 可选；写了必须与文件名（去 .md）一致，不一致告警并跳过
 //! name: Example
 //! description: 一句话说明它适合什么任务
 //! when_to_use: 什么时候该用它
@@ -67,6 +67,16 @@
 //! 它只裁剪**工作区能力与提问**；`finish_task` / `todo_write` / 目标这些宿主内在工具永不裁剪；
 //! 队友六工具由 `team_tools` 单独控制。
 //! 正文为空、疑似二进制、读失败的文件**逐份跳过并告警**，绝不阻塞其它角色或任务执行。
+//!
+//! # 示例参考文件
+//!
+//! `<数据目录>/Agents/example.md` 永远只作示例参考 —— **不作为角色装载**：
+//! - 文件名去 `.md` 等于 `example`（大小写不敏感）一律静默跳过（不告警）；
+//!   `list()` / `find("example")` / `selectable_id("example")` / `dispatchable()` /
+//!   `entry_roles()` 与 `/api/agents` 都不认它。
+//! - 每次启动 [`ensure_example`] 都用最新 [`EXAMPLE`] 常量**无条件覆盖**它（目录里另有其它
+//!   文件也照写）；用户要新建角色时应先读它、复制成别的 `<id>.md` 再改，不要直接改
+//!   `example.md`（下次启动会被覆盖）。
 //!
 //! # 生效与锁定
 //!
@@ -216,9 +226,12 @@ const DEFAULT_WHEN: &str =
     "任何需要直接改代码、跑命令、验证结果的自包含工程任务；主会话先按基础规则写组队判定\
      （派 / 不派），越出最小活的活先派队友再并行推进。";
 
-/// 外部角色目录里的示例文件：目录为空时写一份，让用户知道格式。
+/// 外部角色目录里的示例参考文件名；其 stem（`example`，大小写不敏感）永不作为角色装载，
+/// 见模块文档「示例参考文件」。
 pub const EXAMPLE_FILE: &str = "example.md";
 
+/// 示例参考文件的完整内容：由 [`ensure_example`] 在每次启动时覆盖写入 `root()` 下的 `EXAMPLE_FILE`；
+/// 仅供阅读与照抄骨架，**不作为角色装载**。
 pub const EXAMPLE: &str = r#"---
 id: example
 name: Example
@@ -416,6 +429,11 @@ fn role_at(path: &Path) -> Option<Role> {
     }
     let id = crate::platform::frontmatter::file_stem(path.file_name()?.to_str()?);
     if id.trim().is_empty() {
+        return None;
+    }
+    // 常驻示例参考文件（stem 等于 EXAMPLE_FILE 的 stem，大小写不敏感）永远不作为角色装载；
+    // 静默跳过（不是用户角色，不给启动日志刷告警）。
+    if id.eq_ignore_ascii_case(&crate::platform::frontmatter::file_stem(EXAMPLE_FILE)) {
         return None;
     }
     let text = read_role_text(path)?;
@@ -690,19 +708,14 @@ pub fn select(db: &Db, id: &str) -> anyhow::Result<()> {
     db.set_setting(DEFAULT_KEY, &id)
 }
 
-/// 角色目录不存在时写入示例文件；目录非空则一字不动。
+/// 创建角色目录，并在**每次启动**无条件用 [`EXAMPLE`] 覆盖写入 [`EXAMPLE_FILE`]（目录里
+/// 另有其它文件也照写）；示例只作参考，不作为角色装载。
 ///
 /// 失败只告警：示例是说明书，不是启动前提。
 pub fn ensure_example() {
     let dir = root();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         tracing::warn!(dir = %dir.display(), "创建角色目录失败: {e}");
-        return;
-    }
-    let has_files = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().any(|e| e.path().is_file()))
-        .unwrap_or(false);
-    if has_files {
         return;
     }
     if let Err(e) =

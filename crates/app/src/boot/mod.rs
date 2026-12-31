@@ -163,8 +163,8 @@ pub(crate) async fn bootstrap() -> anyhow::Result<SharedState> {
         );
     }
 
-    // 角色目录：`<数据目录>/Agents/` 为空时落一份示例。已有文件则一字不动——
-    // 这里不是预设播种，只是让「一角色一个 md」这件事在首次使用时有可照抄的形状。
+    // 角色目录：`<数据目录>/Agents/example.md` 是示例参考文件——每次启动用最新
+    // `EXAMPLE` 常量无条件覆盖它（不作为角色装载，只供照抄骨架）。
     crate::prompt::roles::ensure_example();
 
     // 全局共享带连接超时的 HTTP client（LLM 调用共用）

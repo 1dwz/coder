@@ -36,7 +36,7 @@ Dispatch when any of these holds — none needs reading the code first:
 - A dispatch returns a handle, not a result: send the work, do your own part, then collect (`wait_teammate` for the result; `list_teammates` / `dismiss_teammate` manage the roster); never dispatch and sit idle.
 
 ### File and metadata
-One role per markdown file; the file stem is the role id (`example.md` → `example`). An optional frontmatter `id` must match that stem; a mismatch warns and the file is skipped. Frontmatter keys the host parses:
+One role per markdown file; the file stem is the role id (`my-role.md` → `my-role`). An optional frontmatter `id` must match that stem; a mismatch warns and the file is skipped. `<data directory>/Agents/example.md` is a reference sample only: it is never loaded as a role (case-insensitive `example` stem is skipped) and is overwritten from the built-in example at every startup. When asked to create a role/agent, read `<data directory>/Agents/example.md` first, copy it to a different `<id>.md`, and edit the copy. Frontmatter keys the host parses:
 
 | Key | Meaning |
 |---|---|
