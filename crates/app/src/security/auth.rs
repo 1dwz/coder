@@ -8,6 +8,8 @@
 //! 口径：
 //! - **回环永远放行**：本机浏览器与 Pake 桌面壳不需要任何配置，也不可能被锁在外面。
 //! - 其它来源：`Authorization: Bearer <口令>` 或 Cookie `coder_session=<口令>` 任一命中即放行。
+//! - **显式开关**：settings 键 `lan_auth_enabled` 写 `"0"` 时关闭口令要求（操作者明确选择
+//!   「局域网无鉴权」）；缺省（未写）或读库失败仍要求口令（fail-closed），故障不会静默放行。
 //! - `/api/auth` 自身必须未鉴权可达（否则无从登录）；非 `/api/` 的静态资源不鉴权
 //!   （前端要先能渲染出口令输入框）。
 //! - 取不到对端地址时按「需要鉴权」处理（fail-closed）。`ConnectInfo` 由 `app.rs` 的
@@ -27,10 +29,20 @@ use crate::platform::state::SharedState;
 pub const COOKIE_NAME: &str = "coder_session";
 /// 口令在 settings 表里的键。
 pub const TOKEN_KEY: &str = "lan_token";
+/// 局域网鉴权开关在 settings 表里的键：缺省要求口令；显式写入 `"0"` 才关闭。
+pub const AUTH_ENABLED_KEY: &str = "lan_auth_enabled";
 
 /// 该来源是否需要口令。回环（127.0.0.0/8 与 ::1）免。
 pub fn requires_token(peer: IpAddr) -> bool {
     !peer.is_loopback()
+}
+
+/// 非回环来源当前是否仍要求访问口令。
+///
+/// 缺省为 **true**（设置键未写 = 保持既有安全策略）；只有显式写入 `"0"` 才关闭。
+/// 读库失败返回 `Err`，调用方按 fail-closed 处理（拒绝而不是放行）。
+pub fn auth_required(db: &Db) -> anyhow::Result<bool> {
+    Ok(db.get_setting(AUTH_ENABLED_KEY)?.as_deref() != Some("0"))
 }
 
 /// 该路径是否免鉴权：只有登录入口本身与非 API 的静态资源。
@@ -106,6 +118,18 @@ pub async fn gate(
     let ip = peer.ip();
     if !requires_token(ip) || exempt(req.uri().path()) {
         return next.run(req).await;
+    }
+    // 显式关闭开关：操作者选择「局域网无鉴权」。缺省（以及读库失败）仍走口令校验。
+    match auth_required(&state.db) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(peer = %ip, "lan_auth_enabled=0，局域网请求免口令放行");
+            return next.run(req).await;
+        }
+        Err(e) => {
+            tracing::error!(peer = %ip, "读取局域网鉴权开关失败，按需要口令处理: {e:#}");
+            return unauthorized();
+        }
     }
     let want = match state.db.get_setting(TOKEN_KEY) {
         Ok(Some(v)) => v,

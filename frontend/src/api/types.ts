@@ -207,6 +207,8 @@ export type Settings = {
   /** 模型显示名 → 引用它的用途描述（删除/改名前的提示）。 */
   model_references: Record<string, string[]>
   lan_enabled: boolean
+  /** 非回环来源是否仍要求访问口令（缺省 true；显式关闭后同网段设备免口令访问）。 */
+  lan_auth_enabled: boolean
   lan_urls: string[]
   lan_token: string
   ask_timeout_secs: number
@@ -243,6 +245,7 @@ export type SettingsPatch = Partial<{
   model_sync_ignored: ModelRef[]
   thinking_level: string
   lan_enabled: boolean
+  lan_auth_enabled: boolean
   ask_timeout_secs: number
   goal_enabled: boolean
   goal_token_budget: number

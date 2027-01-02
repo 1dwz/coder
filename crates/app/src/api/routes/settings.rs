@@ -56,6 +56,10 @@ pub(in crate::api::routes) struct SettingsDto {
     /// 是否监听局域网（0.0.0.0）供同网段设备访问；保存后**立即生效**（无需重启，见 `spawn_lan_supervisor`）。
     #[serde(default)]
     pub(in crate::api::routes) lan_enabled: bool,
+    /// 非回环来源是否仍要求访问口令（settings 键 `lan_auth_enabled`，缺省 true）。
+    /// 显式关闭后同网段设备无需口令即可访问（鉴权门每请求读取，立即生效）。
+    #[serde(default)]
+    pub(in crate::api::routes) lan_auth_enabled: bool,
     /// 开启局域网时本机供设备访问的地址列表（如 `["http://192.168.1.5:7610"]`）。
     #[serde(default)]
     pub(in crate::api::routes) lan_urls: Vec<String>,
@@ -283,6 +287,10 @@ pub(in crate::api::routes) async fn get_settings(State(state): State<SharedState
         Ok(v) => v == "1",
         Err(e) => return server_err(e),
     };
+    let lan_auth_enabled = match crate::security::auth::auth_required(&state.db) {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
+    };
     let lan_token = match get(crate::security::auth::TOKEN_KEY) {
         Ok(v) => v,
         Err(e) => return server_err(e),
@@ -360,6 +368,7 @@ pub(in crate::api::routes) async fn get_settings(State(state): State<SharedState
         thinking_level: crate::config::settings::default_thinking_level(&state.db),
         thinking: ThinkingOptions::current(),
         lan_enabled,
+        lan_auth_enabled,
         lan_urls,
         lan_token,
         ask_timeout_secs: crate::engine::ask::setting_ask_timeout(&state.db),
@@ -617,6 +626,10 @@ pub(in crate::api::routes) struct SettingsPut {
     /// 局域网监听开关（保存后立即生效，无需重启）
     #[serde(default)]
     pub(in crate::api::routes) lan_enabled: Option<bool>,
+    /// 局域网访问鉴权开关：`false` = 关闭口令要求（同网段设备免口令访问）。
+    /// 不传保持原值；未配置时缺省为 `true`（仍要求口令）。鉴权门每请求读取，立即生效。
+    #[serde(default)]
+    pub(in crate::api::routes) lan_auth_enabled: Option<bool>,
     /// 普通对话提问超时（秒，1..；范围钳制在 `ask::ASK_TIMEOUT_MIN_SECS..=MAX`）。
     #[serde(default)]
     pub(in crate::api::routes) ask_timeout_secs: Option<u64>,
@@ -681,6 +694,19 @@ pub(in crate::api::routes) async fn put_settings(
             state
                 .db
                 .set_setting("lan_enabled", if lan { "1" } else { "0" })?;
+        }
+        if let Some(enabled) = req.lan_auth_enabled {
+            // 显式开关：只有这里（或直接改 settings 表）能关闭口令门。gate 每请求读取，
+            // 因此立即生效，无需重启；关闭时日志留痕（降级要留痕）。
+            state.db.set_setting(
+                crate::security::auth::AUTH_ENABLED_KEY,
+                if enabled { "1" } else { "0" },
+            )?;
+            if enabled {
+                tracing::info!("局域网访问鉴权已开启（非回环来源需出示口令）");
+            } else {
+                tracing::warn!("局域网访问鉴权已关闭（非回环来源无需口令即可访问）");
+            }
         }
         if let Some(models) = &req.llm_models {
             // 默认模型的选择规则（2026-10-29 修，勿改成无条件回落 `models.first()`）：

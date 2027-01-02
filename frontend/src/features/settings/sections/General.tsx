@@ -405,6 +405,21 @@ function LanSection({
         />
       </div>
       {settings.lan_enabled ? (
+        <div className="set__row">
+          <div className="set__rowmain">
+            <div className="set__rowtitle">要求访问口令</div>
+            <div className="set__rowhint">
+              关闭后同网段设备无需口令即可访问（等价于把本机命令行交给它们）。仅在你明确接受该风险时关闭。
+            </div>
+          </div>
+          <Toggle
+            label="要求访问口令"
+            checked={settings.lan_auth_enabled}
+            onChange={(v) => void save({ lan_auth_enabled: v }, '局域网访问鉴权')}
+          />
+        </div>
+      ) : null}
+      {settings.lan_enabled ? (
         <div className="list">
           {(settings.lan_urls ?? []).length > 0 ? (
             (settings.lan_urls ?? []).map((u) => (
@@ -417,29 +432,38 @@ function LanSection({
               <span className="set__rowhint">没有探测到可用的局域网地址（网卡未连接或没有默认路由）</span>
             </div>
           )}
-          <div className="list__row">
-            <span>口令</span>
-            <b className="mono">{settings.lan_token || '（未设置）'}</b>
-            <span className="app__grow" />
-            {settings.lan_token ? (
-              <Button size="sm" tone="ghost" onClick={() => void copy()} disabled={busy}>
-                {copied ? '已复制' : '复制'}
+          {settings.lan_auth_enabled ? (
+            <div className="list__row">
+              <span>口令</span>
+              <b className="mono">{settings.lan_token || '（未设置）'}</b>
+              <span className="app__grow" />
+              {settings.lan_token ? (
+                <Button size="sm" tone="ghost" onClick={() => void copy()} disabled={busy}>
+                  {copied ? '已复制' : '复制'}
+                </Button>
+              ) : null}
+              <Button size="sm" tone="ghost" onClick={() => void rotate()} disabled={busy || rotating}>
+                {rotating ? '轮换中…' : '重新生成'}
               </Button>
-            ) : null}
-            <Button size="sm" tone="ghost" onClick={() => void rotate()} disabled={busy || rotating}>
-              {rotating ? '轮换中…' : '重新生成'}
-            </Button>
-          </div>
+            </div>
+          ) : null}
         </div>
       ) : (
         <p className="set__rowhint">局域网访问未开启（只监听本机回环）</p>
       )}
-      {settings.lan_enabled ? (
+      {settings.lan_enabled && !settings.lan_auth_enabled ? (
+        <p className="notice notice--warn">
+          局域网访问鉴权已关闭：同网段任何设备无需口令即可访问，并可通过任务执行命令操作本机。
+        </p>
+      ) : null}
+      {settings.lan_enabled && settings.lan_auth_enabled ? (
         <p className="notice notice--warn">
           重新生成口令会让其它已登录设备下线（它们的 Cookie 是旧值）；本机不受影响。
         </p>
       ) : null}
-      {settings.lan_enabled ? <Badge tone="dim">口令用于手机 / 其它设备访问</Badge> : null}
+      {settings.lan_enabled && settings.lan_auth_enabled ? (
+        <Badge tone="dim">口令用于手机 / 其它设备访问</Badge>
+      ) : null}
     </section>
   )
 }

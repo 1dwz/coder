@@ -2767,6 +2767,7 @@ async fn 改模型不得静默重置默认模型() {
             llm_models: Some(models),
             llm_active: active.map(str::to_string),
             lan_enabled: None,
+            lan_auth_enabled: None,
             ask_timeout_secs: None,
             goal_enabled: None,
             goal_token_budget: None,
@@ -2872,6 +2873,7 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             llm_models: Some(models),
             llm_active: active.map(str::to_string),
             lan_enabled: None,
+            lan_auth_enabled: None,
             ask_timeout_secs: None,
             goal_enabled: None,
             goal_token_budget: None,
@@ -2938,6 +2940,7 @@ async fn 清空模型库不得把全部条目记成已忽略() {
             llm_models: None,
             llm_active: None,
             lan_enabled: None,
+            lan_auth_enabled: None,
             ask_timeout_secs: None,
             goal_enabled: None,
             goal_token_budget: None,
@@ -3106,6 +3109,7 @@ async fn 提问超时可写可读且两侧钳制同口径() {
         llm_models: None,
         llm_active: None,
         lan_enabled: None,
+        lan_auth_enabled: None,
         ask_timeout_secs: n,
         goal_enabled: None,
         goal_token_budget: None,
@@ -3186,6 +3190,7 @@ async fn 标题模型可写可读且不影响默认模型() {
             llm_models: models,
             llm_active: None,
             lan_enabled: None,
+            lan_auth_enabled: None,
             ask_timeout_secs: None,
             goal_enabled: None,
             goal_token_budget: None,
@@ -4118,6 +4123,7 @@ async fn 目标设置写入并回显归一值() {
                 llm_models: None,
                 llm_active: None,
                 lan_enabled: None,
+                lan_auth_enabled: None,
                 ask_timeout_secs: None,
                 goal_enabled: None,
                 goal_token_budget: token,
@@ -4184,6 +4190,7 @@ async fn tavily密钥写入设置表并立即重建池() {
         llm_models: None,
         llm_active: None,
         lan_enabled: None,
+        lan_auth_enabled: None,
         ask_timeout_secs: None,
         goal_enabled: None,
         goal_token_budget: None,
@@ -4649,4 +4656,50 @@ fn 局域网探测必须进阻塞线程池() {
         src.contains(concat!("tokio::task::spawn_blocking(", "lan_urls)")),
         "netstat 是同步子进程，必须离开 async worker 线程"
     );
+}
+
+/// `PUT /api/settings` 的 `lan_auth_enabled` 必须真的落到 settings 表并改变鉴权门判据。
+///
+/// 守的失败模式：字段被 serde 收下但没写库 → 前端保存成功、界面显示关闭，gate 却仍按
+/// 缺省要求口令，局域网请求继续 401（完全静默）。
+/// 反向对照：删掉 `put_settings` 里 `req.lan_auth_enabled` 的写入段 → 第一条落库断言红。
+#[tokio::test]
+async fn 局域网鉴权开关经设置接口显式关闭并落库() {
+    let (state, dir) = crate::test_support::state("settings-lan-auth-toggle");
+    // 缺省：要求口令
+    assert!(crate::security::auth::auth_required(&state.db).unwrap());
+
+    let put = |enabled: Option<bool>| SettingsPut {
+        thinking_level: None,
+        skills_dir: None,
+        llm_models: None,
+        llm_active: None,
+        llm_title_model: None,
+        llm_polish_model: None,
+        model_sync_interval_secs: None,
+        model_sync_ignored: None,
+        model_sync_removed: None,
+        lan_enabled: None,
+        lan_auth_enabled: enabled,
+        ask_timeout_secs: None,
+        goal_enabled: None,
+        goal_token_budget: None,
+        goal_max_turns: None,
+        goal_max_active_minutes: None,
+        goal_model_proposed: None,
+        tavily_api_keys: None,
+    };
+    let res = put_settings(State(state.clone()), axum::Json(put(Some(false)))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        state.db.get_setting("lan_auth_enabled").unwrap().as_deref(),
+        Some("0")
+    );
+    assert!(!crate::security::auth::auth_required(&state.db).unwrap());
+
+    let res = put_settings(State(state.clone()), axum::Json(put(Some(true)))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert!(crate::security::auth::auth_required(&state.db).unwrap());
+
+    std::fs::remove_dir_all(&dir).ok();
 }

@@ -573,9 +573,10 @@ system 消息 = 六个 minijinja 模板片段（prompt::builtin::SYSTEM_PARTS；
 | 项 | 值 |
 |---|---|
 | 默认监听 | `127.0.0.1:7610`（仅本机；端口可用 `CODER_PORT` 改） |
-| 开启局域网 | 服务端设置 `lan_enabled=1`（`PUT /api/settings`；当前前端设置 → 通用只读显示局域网状态，没有开关），绑定 `0.0.0.0:7610` |
+| 开启局域网 | 服务端设置 `lan_enabled=1`（`PUT /api/settings`；设置 → 通用「允许局域网访问」开关），绑定 `0.0.0.0:7610` |
 | 生效方式 | **即时**（最迟 2 秒内换监听器，无需重启）；同时自动同步 Windows 防火墙入站规则 |
-| 非本机访问 | 必须出示**访问口令**（见下） |
+| 非本机访问 | 默认必须出示**访问口令**（见下）；显式关闭 `lan_auth_enabled` 后免口令（见下行） |
+| 关闭访问口令（显式） | 设置 → 通用「要求访问口令」开关 / `PUT /api/settings` 的 `lan_auth_enabled: false`（settings 键 `lan_auth_enabled="0"`）。**缺省为 true（要求口令）**，仅显式关闭才放行；即时生效（鉴权门每请求读该键），读库失败仍按需要口令处理（fail-closed）。关闭后同网段任何设备无需凭据即可调用全部 API 并执行命令 |
 
 ### 工作目录**不是**沙箱
 
@@ -595,11 +596,12 @@ system 消息 = 六个 minijinja 模板片段（prompt::builtin::SYSTEM_PARTS；
 ### 访问口令
 
 `lan_enabled` 打开后，同网段任何设备都能访问这套 API，而 agent 的 `run_command` 是以
-服务器进程身份执行任意命令的。因此**所有非回环来源**都必须先出示口令：
+服务器进程身份执行任意命令的。因此默认**所有非回环来源**都必须先出示口令（除非显式关闭
+`lan_auth_enabled`，见上表：仅操作者明确要求「局域网无鉴权」时才关，缺省保持口令）：
 
 - 口令在**进程启动时**生成并写入 `settings.lan_token`（32 位十六进制，系统 CSPRNG），
   重启后保持不变。
-- 查看/复制/重新生成：设置 → 通用 的「局域网访问」块展示 `lan_urls` 与 `lan_token`（含开关 `lan_enabled`、复制口令、重新生成按钮 → `POST /api/auth/rotate`；重新生成会提示其它设备下线）。复制走 Clipboard API，非安全上下文回落 `execCommand`。
+- 查看/复制/重新生成：设置 → 通用 的「局域网访问」块展示 `lan_urls` 与 `lan_token`（含开关 `lan_enabled`、口令开关 `lan_auth_enabled`、复制口令、重新生成按钮 → `POST /api/auth/rotate`；重新生成会提示其它设备下线）。复制走 Clipboard API，非安全上下文回落 `execCommand`。
 - 提交方式二选一：
   - 浏览器：首次会被挡住，界面弹出口令输入框 → `POST /api/auth` → 下发
     `coder_session` 会话 Cookie（此后自动携带，`EventSource` 也生效）。

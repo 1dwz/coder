@@ -200,6 +200,48 @@ async fn 局域网来源无凭据被拒() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 显式关闭鉴权开关（settings `lan_auth_enabled=0`）后，局域网来源免口令；
+/// 缺省（未写）与写回 `"1"` 仍要求口令。
+///
+/// 反向对照：删掉 `auth::gate` 里 `Ok(false) => next.run(req)` 那一分支 → 本用例红
+/// （关闭开关后 `/api/health` 仍 401）。
+#[tokio::test]
+async fn 显式关闭鉴权开关后局域网免口令_缺省仍要求口令() {
+    let (state, dir) = crate::test_support::state("gate-lan-auth-off");
+    ensure_token(&state.db).unwrap();
+    let app = crate::boot::http_app(state.clone());
+    let lan = peer("192.168.1.9");
+
+    // 缺省：未写开关 = 仍要求口令
+    assert_eq!(
+        hit(&app, "GET", "/api/health", lan, &[], "").await,
+        StatusCode::UNAUTHORIZED,
+        "未显式关闭鉴权前，局域网来源必须仍被拒"
+    );
+
+    state
+        .db
+        .set_setting(AUTH_ENABLED_KEY, "0")
+        .expect("写入鉴权开关");
+    for uri in ["/api/health", "/api/sessions", "/api/settings"] {
+        assert_eq!(
+            hit(&app, "GET", uri, lan, &[], "").await,
+            StatusCode::OK,
+            "显式关闭鉴权后局域网请求应免口令可达: {uri}"
+        );
+    }
+
+    // 写回 "1"：恢复要求口令（开关可逆、即时生效）
+    state.db.set_setting(AUTH_ENABLED_KEY, "1").unwrap();
+    assert_eq!(
+        hit(&app, "GET", "/api/health", lan, &[], "").await,
+        StatusCode::UNAUTHORIZED,
+        "重新开启鉴权后必须恢复拒绝"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 本机（回环）永远不需要口令：不能被自己的设置页/桌面壳锁在门外。
 #[tokio::test]
 async fn 本机回环始终放行() {
