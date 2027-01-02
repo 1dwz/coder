@@ -28,9 +28,14 @@ git push --force origin 60b2946883dd36ce365437d47fc58bf1ef1fa603:refs/heads/main
 ## 本机三个必踩的点
 
 1. **git 走 schannel，直连必炸**：不设代理时 `git fetch/push` 报
-   `schannel: failed to receive handshake, SSL/TLS connection failed`。每个新进程先设
-   `$env:HTTP_PROXY='http://127.0.0.1:7897'` 与 `$env:HTTPS_PROXY=...`（根因见全局记忆
-   `clash-tun-tls-handshake-eof.md`）。gh CLI 自己走 Go 的 TLS，**不需要**代理也能用。
+   `schannel: failed to receive handshake, SSL/TLS connection failed`。gh CLI 自己走 Go 的 TLS，
+   **不需要**代理也能用。
+   - **2027-01-02 实测：7897 代理不可用**（端口在听但经它 HTTPS 报 TLS 握手失败；`gh` 带
+     `HTTPS_PROXY` 报 `Post "https://api.github.com/graphql": EOF`）。可用路径是**直连 + git
+     OpenSSL 后端**：`git -c http.sslBackend=openssl fetch/push`，或进程环境
+     `GIT_CONFIG_COUNT=1`、`GIT_CONFIG_KEY_0=http.sslBackend`、`GIT_CONFIG_VALUE_0=openssl`。
+     跑 `build.ps1` / `tools/cloud-build.ps1` 时脚本会强制设 `HTTP(S)_PROXY=http://127.0.0.1:7897`，
+     必须同时设 `NO_PROXY=*` 与 `no_proxy=*` 让 gh/git 旁路代理（否则第一步 `gh repo view` 即失败）。
 2. **`gh auth status` 说未登录，但 token 其实在**：`gh auth token` 能取到（存 Windows 凭据管理器
    `gh:github.com`），`hosts.yml` 不存在。git 要拿它只能靠 `credential.helper` 调
    `gh auth git-credential`；`gh api` 必须显式 `$env:GH_TOKEN=(& gh auth token).Trim()`。
