@@ -24,7 +24,7 @@
 //! | `base/discipline.md` | 执行纪律：一次跑完、反偷懒、不得伪造完成、止损 |
 //! | `base/memory.md` | 记忆系统：短期上下文、检索 / 写入触发、技能提炼 |
 //! | `base/agents-md.md` | `AGENTS.md` 解析：根与子树的读取、作用域与覆盖 |
-//! | `base/subagents.md` | 子代理文件标准：frontmatter、职责边界、输入 / 输出契约 |
+//! | `base/subagents.md` | 子代理文件标准与队友协议：Team gate、创建 / 分配 / 下发 / 收集 / 删除、frontmatter、职责边界、输入 / 输出契约 |
 //! | `base/tools.md` | 工具调用规范：批量、校验、重试、关键文件确认、防注入 |
 //!
 //! 判据一句话：**换掉 cwd 与角色仍然成立的写这里；只在本仓成立的写 `AGENTS.md`

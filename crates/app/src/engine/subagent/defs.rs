@@ -166,9 +166,11 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
         crate::contracts::ToolDef {
             name: DISMISS_TOOL.into(),
             description: "删除一个队友及其全部历史（会话、消息、run、绑定），**不可恢复**；\
-                          确定不再需要时用。回执带删前最后一份结论（`output`、`last_result`、\
+                          结论已拿到且不再有同一件事的后续时删掉它回收名册名额\
+                          （名册满先 list_teammates 找空闲且已了结的）。\
+                          回执带删前最后一份结论（`output`、`last_result`、\
                           `has_result`），删完就再也读不到它。队友在跑时默认拒绝，\
-                          `force=true` 先停止再删除。"
+                          `force=true` 先停止再删除；还没拿到结论或还要续接同一件事时不要删。"
                 .into(),
             parameters: params_object(&[
                 (

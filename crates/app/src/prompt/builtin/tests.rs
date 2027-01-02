@@ -956,7 +956,7 @@ fn 基础规则引用的工具名必须真实存在() {
         available.push(def.name);
     }
     // 反引号里出现的、不是工具名的标识符（配置键 / 角色 id / frontmatter 字段 / 目录名）。
-    const KNOWN_CONFIG: [&str; 18] = [
+    const KNOWN_CONFIG: [&str; 20] = [
         "allowed_mcp_servers",
         "when_to_use",
         "skills_dir",
@@ -975,6 +975,8 @@ fn 基础规则引用的工具名必须真实存在() {
         "dist",
         "target",
         "build",
+        "last_result",
+        "timeout_secs",
     ];
     let mut bad: Vec<String> = Vec::new();
     for (file, body) in all() {
@@ -1231,7 +1233,7 @@ fn 组队判定记号同源() {
 /// 守的失败模式：判定一节被挪到后文或被删，模型先读到的是旧规则、判定变成可跳过的后半段；
 /// 把主会话的判定要求复制进子代理正文，会让队友去写一行无人消费的判定。
 ///
-/// 改坏哪一处会红：把 `### Team gate` 挪到 `### Teammate invariants` 之后 → base 断言红；
+/// 改坏哪一处会红：把 `### Team gate` 挪到 `### 队友协议` 之后 → base 断言红；
 /// 从 `### 1. 主会话模式` 删掉判定记号 → Default 断言红；
 /// 给 `general-purpose.md` 写入判定记号 → 子代理断言红。
 #[test]
@@ -1397,6 +1399,112 @@ fn 跨任务不得续接旧队友的判据随内置正文下发() {
             );
         }
     }
+}
+
+/// `base/subagents.md` 的「队友协议」小节：创建 / 分配 / 下发 / 收集 / 删除五节齐备，
+/// 每节钉住决定行为的判据句，且五节顺序固定（模型按序读：先创建，再分配与下发，最后收集与删除）。
+///
+/// 守的失败模式：队检只回答了「什么时候派」——创建时填 id 还是名称、缺省派什么角色、
+/// 队友在跑时怎么送话（`insert=true` 是插话而不是新任务）、什么时候该 `dismiss_teammate`
+/// 原先是散在六个工具 description 里的。模型看到工具会调，却不知道这几步的边界与顺序，
+/// 表现是「一个队友苦干」或名册名额被空闲队友占满——而没有任何错误会指向正文的缺失。
+///
+/// 改坏哪一处会红：
+/// - 删掉任一 `#### ` 小节标题 → 抽取小节时 panic 并点名标题；
+/// - 把创建节的「**id**（不是名称）」删掉 → 点名称谓判据；
+/// - 把下发节的 `insert=true` 或「没有任务队列」删掉 → 点名下发节；
+/// - 把删除节的「该删：」/「不该删：」删掉，或写回旧句
+///   「only when the teammate is no longer needed」 → 点名删除节 / 负锚点。
+#[test]
+fn 队友协议五环节齐备并钉住关键判据() {
+    let _pin = crate::test_support::pin_data_dir("teammate-protocol");
+    let bodies = team_gate_bodies();
+    let subagents = team_gate_body(&bodies, "base/subagents.md");
+
+    let sections: [(&str, &[&str]); 5] = [
+        (
+            "#### 创建：request_teammate",
+            &[
+                "list_teammates",
+                "「可派发的角色」段列出的 **id**（不是名称）",
+                "省略即缺省 `general-purpose`",
+                "`name` 是可选别名",
+                "首件任务直接写进 `task`",
+                "角色在创建时锁定",
+            ],
+        ),
+        (
+            "#### 分配：谁接哪件活",
+            &[
+                "一个队友只接一件可独立验证的活",
+                "同一轮一起派",
+                "有依赖的按顺序派",
+                "一件事只给一个队友",
+            ],
+        ),
+        (
+            "#### 下发：task 正文与 assign_task",
+            &[
+                "必须自包含：目标、范围（可写 / 只读边界）、硬约束、验收标准、要汇报什么",
+                "`insert=true` 插话",
+                "不新建一轮",
+                "没有任务队列",
+                "需要操作者拍板的活不派",
+            ],
+        ),
+        (
+            "#### 收集：wait_teammate 与 get_teammate_transcript",
+            &[
+                "只在后续步骤确实依赖它的结论时才 `wait_teammate`",
+                "超时不是失败",
+                "`interrupted:true`",
+                "`already_delivered:true`",
+                "`full=true`",
+                "`get_teammate_transcript`",
+            ],
+        ),
+        (
+            "#### 删除：dismiss_teammate",
+            &[
+                "不可恢复",
+                "`last_result`",
+                "- 该删：结论已拿到",
+                "- 不该删：",
+                "`force=true`",
+                "为腾并发名额",
+            ],
+        ),
+    ];
+    let mut last_at = 0usize;
+    for (heading, needles) in sections {
+        let at = subagents
+            .find(heading)
+            .unwrap_or_else(|| panic!("base/subagents.md 缺队友协议小节 `{heading}`"));
+        assert!(
+            at >= last_at,
+            "队友协议小节顺序漂了：`{heading}` 应排在前一节之后（创建 → 分配 → 下发 → 收集 → 删除）"
+        );
+        last_at = at;
+        let body = section_text(
+            subagents,
+            |l| l.starts_with(heading),
+            |l| l.starts_with("#### ") || l.starts_with("### "),
+        )
+        .unwrap_or_else(|| panic!("base/subagents.md 缺队友协议小节 `{heading}`"));
+        for needle in needles {
+            assert!(
+                body.contains(needle),
+                "`{heading}` 缺判据片段 `{needle}`——队友协议的这步判据不能悄悄丢：\n{body}"
+            );
+        }
+    }
+
+    // 负锚点：不得退回「only when the teammate is no longer needed」这句无判据措辞——
+    // 它既没说什么叫「不再需要」，也没说哪些时候不许删（结论未拿到 / 还要续接 / 在跑）。
+    assert!(
+        !subagents.contains("only when the teammate is no longer needed"),
+        "base/subagents.md 退回了无判据的旧删除条款：删除时机必须写成可判真假的两张清单（该删 / 不该删）"
+    );
 }
 
 /// base/subagents.md 必须点名**收集队友结果**的工具名：只说「collect the result」而

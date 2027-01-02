@@ -583,3 +583,44 @@ fn 队友工具描述要求续接前先判断同源() {
         }
     }
 }
+
+/// `dismiss_teammate` 的描述是删除时最近的一段提示：必须写明**什么时候该删**
+/// （结论已拿到且不再有同一件事的后续 → 回收名册；名册满先 list_teammates 找空闲已了结的）、
+/// **什么时候不该删**（还没拿到结论 / 还要续接同一件事），以及删前最后一份结论在回执里。
+///
+/// 守的失败模式：描述回到旧句「确定不再需要时用」——「不再需要」是个没有判据的自我评估，
+/// 模型要么囤着空闲队友把名册占满，要么在结果还没拿到时删掉（历史不可恢复，删完就再也读不到）。
+///
+/// 改坏哪一处会红：
+/// - 删掉「结论已拿到」或「不再有同一件事的后续」→ 正面断言点名；
+/// - 恢复旧句「确定不再需要时用」→ 负断言点名；
+/// - 删掉「还没拿到结论」或「force=true」或「last_result」→ 正面断言点名。
+#[test]
+fn 删除队友工具描述写明时机与前提() {
+    let defs = super::tool_defs();
+    let d = defs
+        .iter()
+        .find(|d| d.name == super::DISMISS_TOOL)
+        .expect("工具定义缺 dismiss_teammate")
+        .description
+        .clone();
+    for needle in [
+        "结论已拿到",
+        "不再有同一件事的后续",
+        "名册满",
+        "list_teammates",
+        "还没拿到结论",
+        "不可恢复",
+        "last_result",
+        "force=true",
+    ] {
+        assert!(
+            d.contains(needle),
+            "dismiss_teammate 描述缺 `{needle}`——删除时机与前提必须写在调用点最近的地方:\n{d}"
+        );
+    }
+    assert!(
+        !d.contains("确定不再需要时用"),
+        "dismiss_teammate 描述回到没有判据的旧措辞「确定不再需要时用」:\n{d}"
+    );
+}

@@ -159,7 +159,7 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
 
 | 载体 | 段 | 回答什么 |
 |---|---|---|
-| 基础规则 `crates/app/src/prompt/rules/builtin/base/subagents.md` 的「Team gate: write the decision before you touch the workspace」 | base（任何角色都在场） | **什么时候写、写在哪、什么格式**：只约束工具含 `request_teammate` 且具备 `edit` 或 `command` 的会话；只读会话（无 `edit`/`command`）豁免、按自身读取回答、M1 只读上限不适用，只读角色确需派仍先写判定行。可见回复首行写固定记号 `组队判定：` 的中文模板判定行（`组队判定：派 — 角色：一句分工` / `组队判定：不派 — 类别：一句理由`，改判 `组队判定（改判）：派 — 角色：一句分工`）；闭合最小活类别 M1/M2/M3/U；超限改判；终局留痕。队友机制压成 4 条不变量（细节归工具描述）；输出契约唯一留 base |
+| 基础规则 `crates/app/src/prompt/rules/builtin/base/subagents.md` 的「Team gate: write the decision before you touch the workspace」与「队友协议」 | base（任何角色都在场） | **什么时候派、怎么走完整个协议**：Team gate 只约束工具含 `request_teammate` 且具备 `edit` 或 `command` 的会话；只读会话（无 `edit`/`command`）豁免、按自身读取回答、M1 只读上限不适用，只读角色确需派仍先写判定行。可见回复首行写固定记号 `组队判定：` 的中文模板判定行（`组队判定：派 — 角色：一句分工` / `组队判定：不派 — 类别：一句理由`，改判 `组队判定（改判）：派 — 角色：一句分工`）；闭合最小活类别 M1/M2/M3/U；超限改判；终局留痕。「队友协议」五节（创建 / 分配 / 下发 / 收集 / 删除）给出决策与顺序，参数细节与上限数字留给工具描述；输出契约唯一留 base |
 | `crates/app/src/prompt/builtin/Default.md`「双模式运行规则」 | role（可被角色文件整份替换） | **默认动作与节奏**：先判定再动手，派完接着干自己那部分 |
 | `<capabilities>` 的「可派发的角色」清单 | capabilities（只对能派发的会话注入） | **派谁**：每行的 id + 一句话适用场景 |
 
@@ -195,6 +195,15 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
   护栏同步（G6 追加「结论放最后一段」「结论置于最后一段」，知识库落点断言移到 `MECHANISM`）。
   `roles_section` 导语用中文完整模板并补只读豁免括注；技能清单省略提示
   写明 `name` 取 frontmatter、全局层 `<数据目录>/skills` 可被 `skills_dir` 整体覆盖。
+- **2027-01-02：把队友协议写全（创建 / 分配 / 下发 / 收集 / 删除）。** 之前 base 只有 Team gate
+  与 4 条不变量：怎么创建（`role` 填 id 还是名称、缺省派什么、`name` 别名的约束）、什么时候该
+  `dismiss_teammate`、`insert=true` 是插话不是新任务——全散在六个工具 description 里。
+  `base/subagents.md` 新增「队友协议」一节（五个 `####` 小节：创建 / 分配 / 下发 / 收集 / 删除，
+  加 3 条不变量；上限数字仍归工具描述），`dismiss_teammate` 的 description 补「该删 / 不该删」，
+  `Default.md` §2 补「结论已拿到且不再续接的旧队友用 `dismiss_teammate` 回收名册」。
+  护栏：`prompt::builtin::tests::队友协议五环节齐备并钉住关键判据`（五节齐备 + 顺序 + 负锚点
+  不得回到 `only when the teammate is no longer needed`）与
+  `engine::subagent::tests::gates::删除队友工具描述写明时机与前提`。
 
 ## 5. 结论交付与自愈
 
