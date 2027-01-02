@@ -19,6 +19,13 @@
 - A new fact contradicts an existing note → fix the old entry, never keep both.
 - The same procedure ran twice → turn it into a script or a knowledge base entry.
 
+### Mistake → self-upgrade · 犯错即自升级（默认动作）
+Self-upgrading on a mistake is a write trigger and the default action — never wait for the operator to ask for it.
+- Trigger (any one): the operator points out an error or corrects you; a command fails; you catch your own wrong judgment or detour.
+- In the same round, record three things in the matching carrier: what went wrong, the correct practice, and how to recognize the case next time. Carrier, layer and tier: rules and memory mechanism's 犯错即自升级 section.
+- A mistake fixed only in the current output is not fixed — without a written rule it comes back next session.
+- Update the existing entry in place when one covers the topic (see Update and maintenance; Knowledge Base Distillation: Update before creating) — never duplicate it.
+
 ### Update and maintenance
 - One topic per file, deterministic name. Read the file first, edit in place, append at the end; never copy the topic into a second file.
 - Superseded note → delete the obsolete part or mark it superseded. A confidently stale note costs more than a missing one.

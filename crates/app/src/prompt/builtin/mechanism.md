@@ -23,6 +23,15 @@ AGENTS.md 作用域、注入时机与跳过规则见基础规则。命令 `<数�
 - 可复用领域流程：知识库条目 `SKILL.md`
 - 项目级硬性追加：`.coder/append_system.md`
 
+## 犯错即自升级：写进哪一档
+
+触发、同一轮落盘与三要素见基础规则 记忆系统规范「Mistake → self-upgrade」；按修正的形态分流：
+
+- 行为底线 / 做法 → 规则：本工作区 `<工作区>/.coder/rules/*.md`（或 `<工作区>/AGENTS.md`）；跨项目 `<数据目录>/rules/*.md`；所有工作区、换角色也在的底线条款只住内置基础规则（base 段），不落 `<数据目录>/rules/`。
+- 可复用的一类任务流程 / 脚本 / 判定（含已验证走不通的做法）→ 知识库条目 `<工作区>/.coder/skills/<名>/SKILL.md`（跨项目 `<数据目录>/skills/<名>/SKILL.md`）；准入与写法见基础规则 Knowledge Base Distillation。
+- 只是事实 / 状态 → 记忆 `<工作区>/.coder/memory/*.md` / `<数据目录>/memory/*.md`。
+- 写完确认会被注入：按「一条新要求写在哪」与「四档与同名覆盖」选 `alwaysApply: true` / `globs` / `description` 档，按「写了却没生效，按这个顺序查」逐条核对——不进上下文的规则等于没写。
+
 ## 四档与同名覆盖
 
 `alwaysApply: true` > 有 `globs` > 有 `description` > 都没有。前两档注入正文；后两档只列介绍行，正文用 `read_file` 取；`description` 缺省取正文首行，故只在正文也空时才落到最后一档，仍列「需显式提及」，不是不加载。`globs` 只匹配本会话真读写过的路径。全局规则是可选层：整目录清空仍可运行，内置条款不放这里，只放覆盖或追加的个人偏好；同名覆盖与层间优先级见基础规则。`alwaysApply` 每轮都付，能用 `globs` 就别用。

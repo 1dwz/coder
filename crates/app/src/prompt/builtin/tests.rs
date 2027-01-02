@@ -656,6 +656,88 @@ fn 知识库口径与自主维护落点随基础规则下发() {
     );
 }
 
+/// 犯错即自升级协议必须随基础规则与机制说明每轮下发：做错了同轮写进规则，可复用的流程技巧写进
+/// 知识库条目，不等操作者开口。
+///
+/// 守的失败模式：这段协议只活在文本里——删掉或改软之后没有任何代码会报错，模型又开始
+/// 「只修当下、不写规则」，同一个错在下一个会话重犯（操作者抱怨的原话）。
+///
+/// 改坏哪一处会红：
+/// - 删掉 `base/memory.md` 的 `### Mistake → self-upgrade` 小节，或删掉「不等操作者开口」
+///   「只修当下不算修好」两句里的任一句 → 点名缺的 needle；
+/// - 删掉 `MECHANISM` 的 `## 犯错即自升级：写进哪一档` 或三条分流（规则 / 知识库条目 / 记忆）
+///   里的任一条 → 点名缺的落点；
+/// - 把落点路径写回 `base/memory.md` → 负锚点点名（路径的唯一作者是机制说明）。
+#[test]
+fn 犯错即自升级协议随基础规则下发并给出分流落点() {
+    let body = include_str!("../rules/builtin/base/memory.md");
+    for needle in [
+        "### Mistake → self-upgrade",
+        "never wait for the operator to ask for it",
+        "what went wrong, the correct practice, and how to recognize the case next time",
+        "comes back next session",
+    ] {
+        assert!(body.contains(needle), "基础规则的犯错即自升级段缺 {needle}");
+    }
+    for needle in [
+        "## 犯错即自升级：写进哪一档",
+        "→ 规则",
+        "→ 知识库条目",
+        "→ 记忆",
+    ] {
+        assert!(
+            MECHANISM.contains(needle),
+            "机制说明缺犯错即自升级分流落点 {needle}——模型不知道这类修正该写进哪一档"
+        );
+    }
+    assert!(
+        !body.contains(".coder/rules/"),
+        "基础规则写死了规则路径：落点路径的唯一作者是机制说明（路径速查）"
+    );
+    assert!(
+        crate::prompt::rules::builtin::BASE_SYSTEM_RULES.contains(body),
+        "犯错即自升级段没有进入 BaseSystemRules——写了却不下发"
+    );
+}
+
+/// 「规则必须照做」条款必须随基础规则下发：规则是硬约束不是背景读物、只列介绍行的规则先读
+/// 正文、习惯与规则冲突时规则赢、被抓包违规时先按规则重做并同轮写进规则（只道歉不算修好）。
+///
+/// 守的失败模式：条款被删或改软（「规则赢」「道歉不算修好」任一句没）没有任何代码会报错，
+/// 模型照样按习惯办事、被抓包只道歉——同一个错下次再犯（操作者抱怨的原话）。
+///
+/// 改坏哪一处会红：删掉 `### Rule adherence` 节里的任一 needle → 点名缺哪句；
+/// 整节搬进 `Default.md` → 同一条点名（角色文件整份替换 role 段，换角色即丢）。
+#[test]
+fn 规则遵循条款随基础规则下发() {
+    let body = include_str!("../rules/builtin/base/rules.md");
+    let heading = "### Rule adherence";
+    assert!(body.contains(heading), "缺少规则遵循小节");
+    for needle in [
+        "hard constraints, not background reading",
+        "read its body with `read_file` first",
+        "the rule wins",
+        "An apology or a promise to \"be careful\" is not a fix",
+        "Never ask the operator to repeat a rule already in context",
+    ] {
+        assert!(body.contains(needle), "规则遵循条款缺少 `{needle}`");
+    }
+    let discipline = include_str!("../rules/builtin/base/discipline.md");
+    assert!(
+        discipline.contains("fix written into a rule or knowledge base entry, not just an apology"),
+        "结尾自检缺「做错/违规要写进规则或知识库条目」一条：只道歉不算修好"
+    );
+    let default_md = include_str!("Default.md");
+    assert!(
+        !default_md.contains(heading),
+        "规则遵循条款不得搬进 Default.md：身份会被角色文件整份替换，换角色即静默丢失"
+    );
+    assert!(
+        crate::prompt::rules::builtin::BASE_SYSTEM_RULES.contains(body),
+        "规则遵循条款没有进入 BaseSystemRules——写了却不下发"
+    );
+}
+
 /// todo_write 的 description 与 qwen `todoWrite.ts` 对齐：说明何时用 / 不用、
 /// 依赖（blockedBy）规则与「最多一个 in_progress」的规范——这几条决定模型怎么用工具，
 /// 缺一条它就退回「每步都建卡」或「只抛个清单不做」。

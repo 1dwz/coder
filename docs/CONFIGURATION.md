@@ -2145,7 +2145,10 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 「（无 description，按需自行判断）」。没有「每条必须写 description」的机械门禁。
 索引体量阀值与条数阀值均已按要求删除。
 行为口径是内置基础规则 `prompt/rules/builtin/base/memory.md`（短期 / 长期记忆、检索与写入触发、
-负结果怎么记、什么时候做成技能）与 `prompt/builtin/mechanism.md`（路径速查、元数据 frontmatter）。
+犯错即自升级、负结果怎么记、什么时候做成知识库条目）与 `prompt/builtin/mechanism.md`（路径速查、
+元数据 frontmatter、犯错即自升级的分流落点）。规则遵循与违规处理住
+`prompt/rules/builtin/base/rules.md` 的 `### Rule adherence`（规则是硬约束；只列介绍行的规则先读正文；
+被抓包违规先按规则重做并同轮写进规则）。
 
 二进制与读取失败逐条跳过，非 UTF-8 编码（GBK 等）经 `encoding::decode_file_bytes` 正确转码，
 绝不阻塞任务。

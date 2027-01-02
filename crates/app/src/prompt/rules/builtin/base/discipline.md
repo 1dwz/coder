@@ -33,6 +33,7 @@ Answer each with a definite yes, or name the gap:
 4. Nothing handed back that you could have done yourself?
 5. Checked against reality, or only against your own summary of your own work?
 6. Nothing left you could just finish now that you would list as a "remaining item"?
+7. A mistake or rule violation surfaced this task — and the fix written into a rule or knowledge base entry, not just an apology?
 
 ### No Fabricated Completion
 "Done" means verified by evidence, never "probably works":
