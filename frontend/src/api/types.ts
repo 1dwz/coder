@@ -536,6 +536,8 @@ export type SubagentRow = {
   status?: string | null
   phase?: string | null
   summary?: string | null
+  /** 该行这一轮 run 的失败原因（`runs.error`）；非失败或读库失败时为 null。 */
+  error?: string | null
 }
 
 /**

@@ -35,6 +35,10 @@
 看不到任何进展」是它的默认状态——这块读数不是附加面板，是那个功能在界面上的唯一可见面。
 它的状态 / 结论 / 活跃数**全部由服务端算**（`crates/app/src/engine/subagent/report.rs::list`），
 前端只做投影；运行中的队友不展示结论（那是过程稿，见 `DESIGN-subagent.md` §6）。
+队友行选提供停止（`api.cancel`，仅 `pending`/`running` 且有 `run_id`）、删除
+（`api.deleteSession`，3 秒内二次点击确认）、终态摘要展开与失败原因（`error` 字段）；纯函数判据在
+`features/panels/teammate-row.ts`（门禁 `gates/teammate-row.test.mjs`），中文状态标签与颜色档
+与工具卡共用 `src/text/teammate.ts`。
 
 ## 3. 三个关键取舍
 

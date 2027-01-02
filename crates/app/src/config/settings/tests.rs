@@ -460,3 +460,106 @@ fn 引用计数包含会话级指定() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 队友会话（`parent_session_id` 非空）没有自己的 `session_models` 条目时，读时回落到父会话的；
+/// 回落是**读时投影**，不往子会话写快照。
+///
+/// 守的失败模式：角色没声明 `model` 的队友全都跑全局默认模型，而它明明在某个钦定了模型
+/// 的父会话里；或者把父会话的模型拄成子会话自己的条目（父会话换了模型子会话还指着旧的）。
+///
+/// 反向对照：把 `Purpose::Chat` 分支里的 `chat_session_model_name` 换回
+/// `session_models::get(db, sid)`（去掉父会话回落）→ 第二条断言红（回落到 A）。
+#[test]
+fn 队友会话读时回落父会话的模型_不写快照() {
+    let (db, dir) = tmp_db("coder-test-parent-model-fallback");
+    save_models(&db, &[model("A", "http://a"), model("B", "http://b")], "A").unwrap();
+    let parent = db.create_session("D:/tmp/proj").unwrap();
+    let child = db
+        .create_subagent_session(&parent.id, "D:/tmp/proj", "team")
+        .unwrap();
+    // 父会话也没设 → 全局默认 A
+    assert_eq!(
+        active_model_for_session(&db, Some(&child.id)).unwrap().name,
+        "A"
+    );
+    // 父会话选 B → 无条目的子会话读时取到 B
+    crate::config::session_models::set(&db, &parent.id, "B").unwrap();
+    let r = resolve_model(
+        &db,
+        Purpose::Chat {
+            session_id: Some(&child.id),
+        },
+    );
+    assert_eq!(r.model.as_ref().map(|m| m.name.as_str()), Some("B"));
+    assert_eq!(r.source, Some(ModelSource::SessionOverride));
+    assert_eq!(
+        crate::config::session_models::get(&db, &child.id),
+        None,
+        "父会话回落是读时投影，不得写成子会话的条目（吃了快照会在父会话换模型后继续用旧的）"
+    );
+    // 子会话自己的条目优先（`request_teammate` 写入的角色 model 就在这一层）
+    crate::config::session_models::set(&db, &child.id, "A").unwrap();
+    assert_eq!(
+        active_model_for_session(&db, Some(&child.id)).unwrap().name,
+        "A"
+    );
+    // 清除子会话条目 → 重新跟着父会话（不是快照）
+    crate::config::session_models::set(&db, &child.id, "").unwrap();
+    assert_eq!(
+        active_model_for_session(&db, Some(&child.id)).unwrap().name,
+        "B"
+    );
+    // 无父会话的普通会话不受父会话回落影响
+    let other = db.create_session("D:/tmp/other").unwrap();
+    assert_eq!(
+        active_model_for_session(&db, Some(&other.id)).unwrap().name,
+        "A"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 思考等级同形：子会话无 `session_thinking` 条目时读时回落父会话的，子会话条目优先，
+/// 同样不写快照。
+///
+/// 反向对照：把 `thinking_override` 里的父会话回落删掉 → 第二条断言红（回落到模型/全局默认）。
+#[test]
+fn 队友会话读时回落父会话的思考等级() {
+    let (db, dir) = tmp_db("coder-test-parent-thinking-fallback");
+    let mut cfg = model("A", "http://127.0.0.1:3099/v1");
+    cfg.model = "deepseek-v4-pro".into();
+    cfg.thinking_map = "off,low,high,max".into();
+    cfg.normalize();
+    let parent = db.create_session("D:/tmp/proj").unwrap();
+    let child = db
+        .create_subagent_session(&parent.id, "D:/tmp/proj", "team")
+        .unwrap();
+    // 两边都没设 → 模型/全局默认都空 → 不发送
+    assert!(
+        thinking_plan_for(&db, &cfg, Some(&child.id)).is_follow(),
+        "未设覆盖时不得凭空发思考字段"
+    );
+    // 父会话设 high → 子会话（无条目）读时取到 high
+    crate::config::session_thinking::set(&db, &parent.id, "high").unwrap();
+    assert_eq!(
+        thinking_plan_for(&db, &cfg, Some(&child.id)).level,
+        Some(crate::model::thinking::Level::High)
+    );
+    assert_eq!(
+        crate::config::session_thinking::get(&db, &child.id),
+        None,
+        "父会话回落是读时投影，不得写成子会话的条目"
+    );
+    // 子会话自己的覆盖优先
+    crate::config::session_thinking::set(&db, &child.id, "low").unwrap();
+    assert_eq!(
+        thinking_plan_for(&db, &cfg, Some(&child.id)).level,
+        Some(crate::model::thinking::Level::Low)
+    );
+    // 清除子会话覆盖 → 重新跟着父会话
+    crate::config::session_thinking::set(&db, &child.id, "").unwrap();
+    assert_eq!(
+        thinking_plan_for(&db, &cfg, Some(&child.id)).level,
+        Some(crate::model::thinking::Level::High)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

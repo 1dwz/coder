@@ -400,6 +400,56 @@ fn 用户角色team_tools缺省false显式true才开启() {
     });
 }
 
+/// frontmatter `model` 键：缺键 / 空值 / 注释行 → None；写了名字就原样保留（精确匹配）。
+///
+/// 守的失败模式：`model:` 空值被解成 `Some("")`（之后派发会查一个空名字的模型并报错），
+/// 或行内注释被当成名字的一部分。
+///
+/// 反向对照：把 `model_of` 里的 `!value.is_empty()` 改成 `true` → `empty` 断言红。
+#[test]
+fn 角色model键缺省none写了名字才生效() {
+    with_data_dir(|_| {
+        let dir = root();
+        write_role(&dir, "plain.md", "---\nname: 普通\n---\n正文\n");
+        write_role(
+            &dir,
+            "picked.md",
+            "---\nname: 指模型\nmodel: big-model\n---\n正文\n",
+        );
+        write_role(
+            &dir,
+            "noted.md",
+            "---\nname: 带注释\nmodel: big-model # 这个角色的模型\n---\n正文\n",
+        );
+        write_role(&dir, "empty.md", "---\nname: 空值\nmodel:\n---\n正文\n");
+        write_role(
+            &dir,
+            "commented.md",
+            "---\nname: 只注释\nmodel: # 待定\n---\n正文\n",
+        );
+        let all = list();
+        let m = |id: &str| {
+            all.iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("缺角色 {id}"))
+                .model
+                .clone()
+        };
+        assert_eq!(m("plain"), None, "缺键 = 不指定模型");
+        assert_eq!(m("picked").as_deref(), Some("big-model"), "写了名字就生效");
+        assert_eq!(
+            m("noted").as_deref(),
+            Some("big-model"),
+            "行内注释不得混进模型名"
+        );
+        assert_eq!(m("empty"), None, "空值不得解成 Some 空串");
+        assert_eq!(m("commented"), None, "只剩注释也是未指定");
+        // 内置角色（general-purpose / coder）都没声明 model。
+        assert_eq!(m(crate::prompt::roles::GENERAL_PURPOSE_ID), None);
+        assert_eq!(m(crate::prompt::roles::DEFAULT_ID), None);
+    });
+}
+
 /// frontmatter `id` 写了必须与文件名（去 .md）一致；不一致告警并跳过该文件。
 ///
 /// 守的失败模式：文件被改名后 frontmatter 里的旧 id 静默生效，模型看到的 id 与
@@ -762,6 +812,7 @@ fn 角色能力组裁工作区与提问() {
             entry: true,
             dispatchable: true,
             team_tools: false,
+            model: None,
             source: None,
         }
     }
@@ -842,6 +893,7 @@ fn 显式空tools只保留宿主内在工具() {
         entry: true,
         dispatchable: false,
         team_tools: false,
+        model: None,
         source: None,
     };
     let policy = ToolPolicy::for_role(&empty);
@@ -908,6 +960,7 @@ fn allowed_mcp_servers按server精确过滤() {
         entry: true,
         dispatchable: true,
         team_tools: false,
+        model: None,
         source: None,
     };
     let policy = ToolPolicy::for_role(&role);

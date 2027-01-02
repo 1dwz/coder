@@ -1047,3 +1047,68 @@ fn 终态不得被改回运行() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **结论读数按 run 窗口取**：`subagent_summary` / `last_tool_result` 只认传入 run 的那一轮。
+///
+/// 守的失败模式（P0-1）：两者只按 session 取最后一条时，续接的第 2 轮若无产出，
+/// 第 1 轮的正文与结论卡会被当成本轮结论交付（跨轮串味）。
+///
+/// 反向对照：去掉 `subagent_summary` 或 `last_tool_result` 的 run 窗口 WHERE
+/// （只按 session 取最后一条）→ 对应的 `is_none` 断言红。
+#[test]
+fn 结论读数按run窗口过滤() {
+    let (db, dir) = crate::test_support::db("subagent-run-window");
+    let parent = db.create_session(&dir.to_string_lossy()).unwrap();
+    let child = db
+        .create_subagent_session(&parent.id, &dir.to_string_lossy(), "子")
+        .expect("建子会话失败");
+    let run1 = db.create_run_if_idle(&child.id, "第一件事", None).unwrap();
+    db.insert_message(
+        &child.id,
+        NewMessage {
+            role: "assistant",
+            content: Some("第一轮正文"),
+            ..Default::default()
+        },
+    )
+    .expect("写第一轮正文失败");
+    db.insert_message(
+        &child.id,
+        NewMessage {
+            role: "tool",
+            tool_name: Some("finish_task"),
+            tool_call_id: Some("call-1"),
+            tool_result: Some(
+                "{\"status\":\"done\",\"blocks\":[{\"t\":\"text\",\"v\":\"第一轮卡\"}]}",
+            ),
+            ..Default::default()
+        },
+    )
+    .expect("写第一轮结论卡失败");
+    db.finish_run(&run1.id, "done", None).unwrap();
+    let run2 = db.create_run_if_idle(&child.id, "第二件事", None).unwrap();
+    db.finish_run(&run2.id, "done", None).unwrap();
+
+    assert_eq!(
+        db.subagent_summary(&child.id, &run1.id).unwrap().as_deref(),
+        Some("第一轮正文"),
+        "第 1 轮应能读到自己的正文"
+    );
+    assert!(
+        db.subagent_summary(&child.id, &run2.id).unwrap().is_none(),
+        "第 2 轮无产出 → 不得拿到第 1 轮正文"
+    );
+    assert!(
+        db.last_tool_result(&child.id, &run1.id, "finish_task")
+            .unwrap()
+            .is_some(),
+        "第 1 轮应有自己的结论卡"
+    );
+    assert!(
+        db.last_tool_result(&child.id, &run2.id, "finish_task")
+            .unwrap()
+            .is_none(),
+        "第 2 轮无 finish → 不得拿到第 1 轮的卡"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

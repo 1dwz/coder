@@ -81,6 +81,7 @@ One role per markdown file; the file stem is the role id (`my-role.md` → `my-r
 | `allowed_mcp_servers` (alias `allowedMcpServers`) | MCP allow-list; omitted → all, `[]` → none |
 | `dispatchable` | defaults to `false`; only explicit `true` (trailing `#` comment ignored) puts the role in the dispatch list for `request_teammate(role=…)` |
 | `team_tools` | defaults to `false`; only explicit `true` (trailing `#` comment ignored) grants the six teammate tools (`request_teammate`, `assign_task`, `wait_teammate`, `list_teammates`, `get_teammate_transcript`, `dismiss_teammate`); teammate sessions never get them (depth limit 1) |
+| `model` | optional model name for teammate sessions of this role (exact match against the configured model list, must be enabled; an unknown or disabled name rejects the request and lists the available names); omitted → the teammate uses the parent session's model when one is set, else the default |
 
 Minimal role file skeleton (built-in reference):
 

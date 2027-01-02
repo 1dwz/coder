@@ -73,7 +73,7 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 
 | 用途 | 解析链（从左到右优先） |
 | --- | --- |
-| 主对话 | 会话级指定（`session_models`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
+| 主对话 | 会话级指定（`session_models`；队友会话无条目时读时回落父会话的 `session_models`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
 | 会话标题 | **标题模型**（`llm_title_model`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
 | 指令优化 | **优化模型**（`llm_polish_model`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
 
@@ -195,7 +195,9 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 **会话级思考等级（2026-12-27 加，同一个弹窗内的「思考等级」滑轨）**：生效链为
 **会话级覆盖 → 模型级 `thinking_level` → 全局默认 `thinking_level` → 不发送**（唯一实现
 `settings::thinking_plan_for`）。会话级覆盖存 settings 键 `session_thinking`（JSON 对象，
-与 `session_models` 同形式），端点：
+与 `session_models` 同形式）。**队友会话没条目时读时回落父会话**（`session_models` 与
+`session_thinking` 同一回落，只回落一层、不写快照：父会话换了模型 / 等级，队友下一次调用
+跟着变；`request_teammate` 写入的角色 `model` 属于子会话自己的显式绑定）。端点：
 
 | 端点 | 说明 |
 | --- | --- |
@@ -203,7 +205,8 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 
 会话 DTO（`GET /api/sessions`）带 `thinking_level` 字段（null = 未覆盖）。chip 显示
 `⚡ 模型名 · 思考 <等级> ▾`；弹窗里点圆点即写会话覆盖，有覆盖时出现「跟随默认」按钮清除。
-会话删除 / 队友回收 / 启动维护兜底回收 ≈ 都会清理 `session_thinking` 里的残留条目。
+会话删除（连同随它级联删掉的子会话）/ 队友回收 / 启动维护兜底回收都会清理 `session_thinking`
+与 `session_models` 的残留条目（删父会话时子会话的条目由 `delete_session` 即时剔除）。
 
 > **2026-12 前端重写后**：旧树的顶栏模型下拉、「跟随默认（<默认模型名>）」后缀、失效模型的告警色标记
 > 均已随重写删除（当前 `ModelMenu.tsx` 只列模型名与上游 id；后端 `resolve_model` 静默跳过失效模型的口径仍成立）。
@@ -975,7 +978,7 @@ Zoo-Code `customModes` YAML 载体与导入/导出/删除端点已整份删除�
 **`<数据目录>/Agents/example.md` 只作示例参考，不是角色**：不作为角色装载（`list()` / `find("example")` / `selectable_id("example")` / `/api/agents` 都不认它，stem 为 `example` 且大小写不敏感一律跳过），每次进程启动用内置 `EXAMPLE` 常量无条件覆盖为最新骨架。要新建角色时让模型先读它、复制为其他 `<id>.md` 再改，不要直接改 `example.md`。
 
 **角色文件顶部元数据（frontmatter）**：`name` / `description` / `when_to_use` / `id` /
-`tools` / `dispatchable` / `team_tools` / `allowed_mcp_servers`（最小 YAML 骨架见基础规则
+`tools` / `dispatchable` / `team_tools` / `model` / `allowed_mcp_servers`（最小 YAML 骨架见基础规则
 `base/subagents.md`）。
 
 - **`tools`**：能力组清单，取代旧键 `groups`（`groups` 不再解析，**不保留旧键兼容**）。
@@ -985,6 +988,10 @@ Zoo-Code `customModes` YAML 载体与导入/导出/删除端点已整份删除�
 - **`team_tools`**：缺省 **false**；只有显式 `true` 才下发队友六工具（`request_teammate` /
   `assign_task` / `wait_teammate` / `get_teammate_transcript` / `list_teammates` /
   `dismiss_teammate`）。
+- **`model`**（可选，队友专用）：模型列表里的名字，精确匹配（大小写敏感）且须可用（Base URL
+  非空）。`request_teammate` 建子会话前校验，非法 / 停用直接失败并列出可用模型名；合法写进该
+  子会话的 `session_models`。入口角色选模型的链路不读它。省略时队友会话读时回落父会话的
+  `session_models`（父会话改了模型，队友下一次调用跟着变），再回落全局默认。
 - **`id`**：可选；写了必须与文件名一致（不一致告警并跳过该文件）。
 - **`allowed_mcp_servers` 按 server 精确过滤**（camelCase 别名 `allowedMcpServers` 也认）：
   缺键 = 全部允许；`[]` = 一个都不允许；
@@ -2173,7 +2180,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `use_skill` / `use_command` | `use_skill` 加载知识库条目（`SKILL.md`）说明（超长会截断），清单见系统提示 `<capabilities>` 段的「可用知识库」；`use_command` 加载命令指引，清单见 `<capabilities>` 段的「可用命令」（指令模板提到 `use_command` 才注入） |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 | `get_goal` / `update_goal` / `propose_goal` | 持久目标（见 §2.15；qwen Goal 移植）：`get_goal` 只读（持轮次许可时回快照，无许可回 `{active:false}`）；`update_goal` 提交 `complete` / `blocked` **提案**（由独立 verifier 按证据窗裁决，模型不能直接改状态；`blockerKind` + blocked 三轮审计）或 `waiting`（等待本会话后台任务）；`propose_goal` 向用户提议设目标（审批走 `engine::ask` 确认卡，批准后于本轮收尾时应用）。三工具在 `goal_enabled` 关闭或子代理 / 队友会话**完全不下发**；`goal_model_proposed=disabled` 时 `propose_goal` 不下发 |
-| `request_teammate` / `assign_task` / `wait_teammate` / `list_teammates` / `dismiss_teammate` | **队友**（取舍见 `docs/DESIGN-subagent.md`）：`request_teammate(role?, task?)` 申请一个常驻队友并自动分配 `general-purpose-0001` 这样的短名字（缺省角色 `general-purpose`，自定义角色按其 id 前缀编号）；`assign_task(teammate, task, insert?)` 给已有队友派活或续接同一个子会话（**只用于同一件事的续接**：先判断新任务与该队友做过的任务是否同源；无关的新任务改用 `request_teammate` 新建队友，不要续接到旧队友会话）（它看得到自己的历史，看不到本对话）；`insert=true` 改成**插话**——不新建一轮，把那句话并进它**正在跑的那一轮**、在下一个轮次边界生效（用于补一句约束或补一个它现在就需要确定的值；它没在跑时会被拒并提示去掉 insert）；`wait_teammate(teammate?, timeout_secs?)` 有界等待最新一轮（缺省 600s、上限 1800s——超时返回 `running:true` 的**进展读数**，不是失败；省略 `teammate` / `any` / `*`（且无同名队友）= 等**任意一个**队友：只认**本次等待开始之后完成**的终态，谁先到终态就立即返回谁（等待期间完成、已被回注认领的也返回），调用前早已结束的不重复返回，不等全部完成）；`list_teammates` 给名册与上限；`dismiss_teammate` 删除队友与全部历史（运行中要 `force`）。结论每轮只交付一次：本任务里等到，或者跑完自动回注一条「队友交付」消息。上限：并发 8、名册 16、不能再带队、任务正文 ≤ 8000 字节。队友**看不到本对话、也看不到别的队友**，且**不能向你提问**。它跑在自己的会话里，进度与结论在右栏「队友」块（可停止、可删除、可点开看完整过程）；那个会话不进侧栏 |
+| `request_teammate` / `assign_task` / `wait_teammate` / `list_teammates` / `dismiss_teammate` | **队友**（取舍见 `docs/DESIGN-subagent.md`）：`request_teammate(role?, task?)` 申请一个常驻队友并自动分配 `general-purpose-0001` 这样的短名字（缺省角色 `general-purpose`，自定义角色按其 id 前缀编号）；`assign_task(teammate, task, insert?)` 给已有队友派活或续接同一个子会话（**只用于同一件事的续接**：先判断新任务与该队友做过的任务是否同源；无关的新任务改用 `request_teammate` 新建队友，不要续接到旧队友会话）（它看得到自己的历史，看不到本对话）；`insert=true` 改成**插话**——不新建一轮，把那句话并进它**正在跑的那一轮**、在下一个轮次边界生效（用于补一句约束或补一个它现在就需要确定的值；它没在跑时会被拒并提示去掉 insert）；`wait_teammate(teammate?, timeout_secs?, full?)` 有界等待最新一轮（缺省 600s、上限 1800s——超时返回 `running:true` 的**进展读数**，不是失败；省略 `teammate` / `any` / `*`（且无同名队友）= 等**任意一个**队友：只认**本次等待开始之后完成**的终态，谁先到终态就立即返回谁（等待期间完成、已被回注认领的也返回），调用前早已结束的不重复返回，不等全部完成）；`list_teammates` 给名册（每行含该轮失败原因 `error`，摘要缺省折成一行、`include_summary=true` 给 ≤4000 字）与上限；`dismiss_teammate` 删除队友与全部历史（运行中要 `force`；无论是否活跃都先终止该会话的后台任务），回执带删前最后一份结论 `last_result`（全文）。结论每轮只交付一次：本任务里等到，或者跑完自动回注一条「队友交付」消息。**首次交付给全文、不截断**，正文超 4000 字另落盘并在末尾附路径（落盘失败如实说）；`already_delivered` 默认只回一行摘要 + 总字数 + 取全文形状，`full=true` 是显式重读全文。结论只认本轮 run 窗口（续接的第 2 轮若无产出，不得拿上一轮结论当本轮交付）。上限：并发 8、名册 16、不能再带队、任务正文 ≤ 8000 字节。队友**看不到本对话、也看不到别的队友**，且**不能向你提问**。角色 frontmatter 可选 `model` 指定队友模型（建会话前校验，非法 / 停用直接拒并列可用模型）；没写时队友会话读时回落父会话的模型与思考等级（不写快照）。它跑在自己的会话里，进度与结论在右栏「队友」块（名字点开子会话看完整过程；中文状态徽标、停止 / 删除（3 秒二次确认）、终态可展开结论、失败行显示原因）；那个会话不进侧栏，打开它时顶栏显示「队友会话」+「返回父会话」 |
 | `get_teammate_transcript` | 只读地看队友**做过什么**（与上面「收结论」不同）：`teammate` 必填（名字或子会话 id），`run_id` 可指定某一轮（缺省最新），`max_lines` 限长。回执给渲染好的逐行过程（它收到的指令、它调过的工具与各自结果、它写过的正文）连同 `lines`（本次给出的行数）与 `truncated`（被限长时为真）。不改任何状态，也不占交付认领，所以随时可以重看 |
 
 以上即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /

@@ -465,3 +465,172 @@ async fn 插话遇上一轮刚好结束时如实报失败() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- 角色声明的 model
+
+fn model(name: &str, base: &str) -> crate::config::settings::ModelCfg {
+    crate::config::settings::ModelCfg {
+        name: name.into(),
+        base_url: base.into(),
+        model: format!("{name}-id"),
+        ..Default::default()
+    }
+}
+
+fn write_role_file(id: &str, body: &str) {
+    let root = crate::prompt::roles::root();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(format!("{id}.md")), body).unwrap();
+}
+
+/// 角色声明的 `model` 合法 → 真的写进子会话的 `session_models`，解析出来的模型就是它。
+///
+/// 守的失败模式：frontmatter 加了键却没人读（提示词里写了、行为为零），
+/// 或只校验不落库（子会话实际仍跑全局默认模型）。
+///
+/// 反向对照：把 `request` 里的 `session_models::set` 那段删掉 → 第一条断言红。
+#[tokio::test]
+async fn 派发按角色model绑定子会话模型() {
+    let _pin = crate::test_support::pin_data_dir("sub-role-model");
+    let (state, parent, dir) = with_parent("sub-role-model");
+    crate::config::settings::save_models(
+        &state.db,
+        &[model("A", "http://a"), model("B", "http://b")],
+        "A",
+    )
+    .unwrap();
+    write_role_file(
+        "picked",
+        "---\nname: 选模型的角色\ndispatchable: true\nmodel: B\n---\n只做探针任务。\n",
+    );
+    let out = super::request(
+        &state,
+        &parent,
+        0,
+        &json!({"task": "干点活", "role": "picked"}),
+    );
+    assert_eq!(out["ok"], true, "派发应成功: {out}");
+    let child = out["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    assert_eq!(
+        crate::config::session_models::get(&state.db, child).as_deref(),
+        Some("B"),
+        "角色声明的 model 必须写进子会话的会话级模型指定"
+    );
+    assert_eq!(
+        crate::config::settings::active_model_for_session(&state.db, Some(child))
+            .map(|m| m.name)
+            .as_deref(),
+        Some("B"),
+        "子会话实际解析到的必须是 B（不是全局默认 A）"
+    );
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
+    state.runs.request_cancel(run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 角色 `model` 非法（不在列表里）或已停用（Base URL 为空）→ 当场 `ok:false`，
+/// 文案列出可用模型名，且**没有建出任何子会话**。
+///
+/// 守的失败模式：先建会话再校验/收回（失败时名册里多一个无人认领的空队友），
+/// 或错误文案不列可用模型（模型只能盲猜）。
+///
+/// 反向对照：把 `request` 里的 `role_model` 校验那整段删掉 → 第一、二条 `ok` 断言红
+/// （派发直接成功并绑上了非法名字）。
+#[tokio::test]
+async fn 角色model非法或停用时拒绝且不留子会话() {
+    let _pin = crate::test_support::pin_data_dir("sub-role-model-bad");
+    let (state, parent, dir) = with_parent("sub-role-model-bad");
+    crate::config::settings::save_models(&state.db, &[model("A", "http://a"), model("C", "")], "A")
+        .unwrap();
+    write_role_file(
+        "bad",
+        "---\nname: 未知模型\ndispatchable: true\nmodel: nope\n---\n正文。\n",
+    );
+    write_role_file(
+        "off",
+        "---\nname: 停用模型\ndispatchable: true\nmodel: C\n---\n正文。\n",
+    );
+    for (role_id, needle) in [("bad", "不在模型列表中"), ("off", "已被停用")] {
+        let out = super::request(
+            &state,
+            &parent,
+            0,
+            &json!({"task": "干点活", "role": role_id}),
+        );
+        assert_eq!(out["ok"], false, "非法/停用的角色 model 必须拒绝: {out}");
+        let msg = out["error"].as_str().unwrap_or_default();
+        assert!(msg.contains(needle), "要点明为什么不行: {msg}");
+        assert!(
+            msg.contains("可用模型") && msg.contains('A'),
+            "错误里必须列出可用模型名（模型据此改正）: {msg}"
+        );
+        let listed = msg.split("可用模型：").nth(1).unwrap_or_default();
+        assert!(!listed.contains('C'), "停用模型不得出现在可用清单里: {msg}");
+    }
+    assert_eq!(
+        state.db.count_children(&parent).unwrap(),
+        0,
+        "拒绝必须发生在建会话之前（不得留下空队友）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 角色未声明 `model` → 不给子会话写 `session_models`（沿用父会话回落 / 全局默认）。
+///
+/// 守的失败模式：给未声明 model 的队友硬写一个默认模型名——盖死父会话回落。
+///
+/// 反向对照：把 `request` 里 `if let Some(m) = role_model` 改成无条件写一个名字 → 本用例红。
+#[tokio::test]
+async fn 角色未声明model不写会话级模型() {
+    let (state, parent, dir) = with_parent("sub-role-nomodel");
+    crate::config::settings::save_models(
+        &state.db,
+        &[model("A", "http://a"), model("B", "http://b")],
+        "A",
+    )
+    .unwrap();
+    let out = super::request(&state, &parent, 0, &json!({"task": "干点活"}));
+    assert_eq!(out["ok"], true, "派发应成功: {out}");
+    let child = out["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    assert_eq!(
+        crate::config::session_models::get(&state.db, child),
+        None,
+        "未声明 model 不得写会话级模型（否则父会话回落永远看不到）"
+    );
+    assert_eq!(
+        crate::config::settings::active_model_for_session(&state.db, Some(child))
+            .map(|m| m.name)
+            .as_deref(),
+        Some("A"),
+        "未声明也没父会话模型 → 走全局默认 A"
+    );
+    let run_id = out["teammate"]["run_id"].as_str().expect("缺 run_id");
+    state.runs.request_cancel(run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 删除忙回执与 `assign` 忙回执同形：顶层 `run_id` 之外还要带 `teammate` 对象
+/// （名字 / 角色 / 会话 id / 状态 / run_id），两处不能各解一套形状。
+///
+/// 反向对照：把 `dismiss` 的忙回执去掉 `teammate` 字段 → 第三条断言红。
+#[test]
+fn 删除忙回执带teammate对象() {
+    let (state, parent, dir) = with_parent("sub-dismiss-busy");
+    let (child, run_id) = seed_active_child(&state, &parent, "忙碌的队友");
+    let out = super::dismiss(&state, &parent, 0, &json!({"teammate": child}));
+    assert_eq!(out["ok"], false, "队友在跑且未传 force 时必须拒绝: {out}");
+    assert_eq!(out["busy"], true, "必须标 busy: {out}");
+    assert_eq!(out["run_id"], run_id, "顶层 run_id 是活跃那一轮的");
+    assert_eq!(out["teammate"]["session_id"], child);
+    assert_eq!(out["teammate"]["run_id"], run_id);
+    assert_eq!(out["teammate"]["status"], "pending");
+    assert!(
+        out["error"].as_str().unwrap_or_default().contains("正在跑"),
+        "错误文案要说清是「正在跑」: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

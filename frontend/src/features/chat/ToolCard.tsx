@@ -18,6 +18,7 @@ import { ReportCard } from './ReportCard'
 import { diffOf } from './tool-diff'
 import { parseEnvelope, planTool, searchSummary, type ToolView } from './tool-result'
 import { teamStatusLabel } from './tool-team'
+import { teamStatusTone } from '../../text/teammate'
 import { readRange, toolTitle } from './tool-title'
 
 export type ToolData = {
@@ -421,16 +422,6 @@ function GenericBody({ v }: { v: Extract<ToolView, { kind: 'generic' }> }) {
   return <p className="tool__note">{v.running ? '进行中…' : '（无输出）'}</p>
 }
 
-/** 队友运行状态 → 颜色档（未知状态用中性色，不抛错）。 */
-const TEAM_STATE_TONE: Record<string, string> = {
-  pending: 'run',
-  running: 'run',
-  done: 'ok',
-  error: 'err',
-  interrupted: 'err',
-  cancelled: 'warn',
-}
-
 function TeamBody({ v }: { v: Extract<ToolView, { kind: 'team' }> }) {
   const empty = v.members.length === 0 && v.fields.length === 0 && v.notes.length === 0 && !v.output
   if (empty) return <p className="tool__note">{v.running ? '进行中…' : '（无输出）'}</p>
@@ -443,7 +434,7 @@ function TeamBody({ v }: { v: Extract<ToolView, { kind: 'team' }> }) {
               <span className="team__name">{m.name || m.sessionId || '（未命名队友）'}</span>
               {m.role ? <span className="team__role">{m.role}</span> : null}
               {m.status ? (
-                <span className={`team__state team__state--${TEAM_STATE_TONE[m.status] ?? 'plain'}`}>
+                <span className={`team__state team__state--${teamStatusTone(m.status)}`}>
                   {teamStatusLabel(m.status)}
                 </span>
               ) : null}

@@ -39,6 +39,8 @@ export function App() {
     () => sessions.find((s) => s.id === currentId) ?? null,
     [sessions, currentId],
   )
+  // 队友（子会话）的父会话 id：顶栏给「队友会话」徽标 + 一键回去。
+  const parentId = session?.parent_session_id ?? ''
 
   const { messages, pendingInputs, error: msgError, reload: reloadMessages } = useMessages(currentId)
   const { goal, error: goalError, reload: reloadGoal } = useGoal(currentId)
@@ -275,6 +277,14 @@ export function App() {
                 >
                   ↻
                 </IconButton>
+                {parentId ? (
+                  <>
+                    <Badge tone="accent">队友会话</Badge>
+                    <Button size="sm" tone="ghost" onClick={() => go({ view: 'chat', id: parentId })}>
+                      返回父会话
+                    </Button>
+                  </>
+                ) : null}
               </>
             ) : null}
             {session && !session.cwd_exists ? <Badge tone="err">工作区已删除</Badge> : null}

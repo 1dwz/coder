@@ -146,7 +146,7 @@ prompt/builtin/Default.md          Coder 身份正文（人格 + 工程准则 + 
                                    角色文件整份替换它
 prompt/builtin/roles/*.md          内置模式池里其余角色（只剩 `general-purpose`：非入口、可派发）：
                                    身份正文 + frontmatter 元数据（tools / dispatchable / team_tools /
-                                   allowed_mcp_servers）；领域角色由用户在 Agents/ 自建
+                                   model / allowed_mcp_servers）；领域角色由用户在 Agents/ 自建
 prompt/builtin/mechanism.md        规则 / 记忆 / 知识库 / 命令的机制说明（{{ mechanism }}，进 rules 段末尾）
 DEFAULT_ROLE                       一段 Coder 开篇 + Default.md
 SYSTEM_PARTS / SYSTEM_TEMPLATE       装配段（六个标签：base / role / rules / memory / capabilities / env）；生产逐段渲染
@@ -341,7 +341,9 @@ system 里每多一段，都是**每一轮**都付的 token，而且内容越长
 `tools`（能力组 `read` / `edit` / `command` / `mcp` / `ask`；取代旧 `groups`，不保留旧键兼容；
 缺省 = 不限制，显式空 = 没有工作区工具）、`dispatchable`（缺省 false，显式 true 才可被
 `request_teammate` 派发）、`team_tools`（缺省 false，显式 true 才可用队友六工具）、
-`id`（可选，写了须与文件名一致，不一致告警跳过）、`allowed_mcp_servers`。角色仍不创建
+`model`（可选，队友会话用哪个模型：建会话前精确匹配且须可用，写进子会话 `session_models`；
+省略时队友读时回落父会话）、`id`（可选，写了须与文件名一致，不一致告警跳过）、
+`allowed_mcp_servers`。角色仍不创建
 成员会话、不派生子系统。`tools` 只裁工作区工具与提问，`finish_task` / `todo_write` / 目标
 这些宿主内在工具永不裁剪。
 角色是身份**唯一**的可配置载体，按会话生效与锁定。

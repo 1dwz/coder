@@ -5,6 +5,17 @@ import { api } from '../../api/client'
 import { fmtAt, fmtBytes, fmtDuration } from '../../text/fmt'
 import { describeError, usePoll } from '../../state/hooks'
 import type { GitView, SessionRow, SubagentRow, TaskRow } from '../../api/types'
+import {
+  CONFIRM_MS,
+  canDelete,
+  canStop,
+  confirmStep,
+  deleteLabel,
+  expandedSummary,
+  statusLabel,
+  statusTone,
+  summaryFirstLine,
+} from './teammate-row'
 
 const MARK: Record<string, string> = {
   pending: '○',
@@ -83,6 +94,9 @@ export function Aside({
 
   const [killErr, setKillErr] = useState<string | null>(null)
   const [killing, setKilling] = useState<string | null>(null)
+  const [subsErr, setSubsErr] = useState<string | null>(null)
+  const [subsActing, setSubsActing] = useState<string | null>(null)
+  const [confirmDel, setConfirmDel] = useState<string | null>(null)
 
   const todoList = todos.data?.todos?.todos ?? []
   const done = todoList.filter((t) => t.status === 'completed').length
@@ -114,6 +128,42 @@ export function Aside({
       setKillErr(describeError(e))
     } finally {
       setKilling(null)
+    }
+  }
+
+  const stopTeammate = async (s: SubagentRow) => {
+    const runId = (s.run_id ?? '').trim()
+    if (!canStop(s) || !runId || subsActing === s.session_id) return
+    setSubsActing(s.session_id)
+    setSubsErr(null)
+    try {
+      await api.cancel(runId)
+      // 不本地改 status：服务器权威，重拉名册看真实终态。
+      subs.reload()
+    } catch (e) {
+      setSubsErr(describeError(e))
+    } finally {
+      setSubsActing(null)
+    }
+  }
+
+  const deleteTeammate = async (s: SubagentRow) => {
+    if (!canDelete(s) || subsActing === s.session_id) return
+    const step = confirmStep(confirmDel, s.session_id)
+    setConfirmDel(step.armed)
+    if (!step.fire) {
+      window.setTimeout(() => setConfirmDel((c) => (c === s.session_id ? null : c)), CONFIRM_MS)
+      return
+    }
+    setSubsActing(s.session_id)
+    setSubsErr(null)
+    try {
+      await api.deleteSession(s.session_id)
+      subs.reload()
+    } catch (e) {
+      setSubsErr(describeError(e))
+    } finally {
+      setSubsActing(null)
     }
   }
 
@@ -161,6 +211,7 @@ export function Aside({
             {subs.error ? '—' : subsList.length ? `${subs.data?.active ?? 0}/${subsList.length}` : '—'}
           </span>
         </div>
+        {subsErr ? <p className="notice notice--err">{subsErr}</p> : null}
         {!sid ? (
           <p className="set__rowhint">未选择会话</p>
         ) : subs.error ? (
@@ -171,20 +222,66 @@ export function Aside({
           <p className="set__rowhint">没有派出的队友</p>
         ) : (
           <ul className="list">
-            {subsList.map((s) => (
-              <li key={s.session_id} className="list__row">
-                <button
-                  type="button"
-                  className="linkbtn"
-                  onClick={() => onPickSession(s.session_id)}
-                  title={s.summary ?? s.role ?? ''}
-                >
-                  {s.name || s.session_id}
-                </button>
-                <span className="app__grow" />
-                <span className="badge">{s.status ?? '—'}</span>
-              </li>
-            ))}
+            {subsList.map((s) => {
+              const full = expandedSummary(s)
+              const busy = subsActing === s.session_id
+              // 失败原因只在 status=error 的行上显示；截到小字一行（完整原因在 tooltip，
+              // 也不把 4000 字原文铺进右栏）。非失败行即使残留 error 也不显示。
+              const err = (s.error ?? '').trim()
+              return (
+                <li key={s.session_id} className="teamrow">
+                  <div className="teamrow__head">
+                    <button
+                      type="button"
+                      className="linkbtn"
+                      onClick={() => onPickSession(s.session_id)}
+                      title={s.role ?? undefined}
+                    >
+                      {s.name || s.session_id}
+                    </button>
+                    <span className={`badge teamrow__state teamrow__state--${statusTone(s)}`}>
+                      {statusLabel(s)}
+                    </span>
+                  </div>
+                  <div className="teamrow__actions">
+                    {canStop(s) ? (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        disabled={busy}
+                        onClick={() => void stopTeammate(s)}
+                      >
+                        {busy ? '停止中' : '停止'}
+                      </button>
+                    ) : null}
+                    {canDelete(s) ? (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        disabled={busy}
+                        onClick={() => void deleteTeammate(s)}
+                      >
+                        {deleteLabel(confirmDel, s.session_id)}
+                      </button>
+                    ) : null}
+                  </div>
+                  {s.status === 'error' && err ? (
+                    <p
+                      className="teamrow__details teamrow__summary"
+                      title={err.length > 600 ? `${err.slice(0, 600)}…` : err}
+                    >
+                      {firstLine(err, 160)}
+                    </p>
+                  ) : null}
+                  {full ? (
+                    <details className="teamrow__details">
+                      <summary>{summaryFirstLine(full)}</summary>
+                      <p className="teamrow__summary">{full}</p>
+                    </details>
+                  ) : null}
+                </li>
+              )
+            })}
           </ul>
         )}
       </section>

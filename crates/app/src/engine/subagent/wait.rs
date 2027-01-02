@@ -6,13 +6,15 @@
 //! # 结论一定在工具结果里
 //!
 //! 旧形态只回「交付成功」，正文还得让模型再猜一次（它还读到过回注消息、也可能没有）。
-//! 现在的口径是：这一轮由 `wait_teammate` 交付时 `output` 就是**全文**（超长截断并写明取法），
-//! `has_result` 说明有没有内容，`delivered` 说明这一次有没有真的「交付」（认领成功）。
+//! 现在的口径是：这一轮由 `wait_teammate` 交付时 `output` 就是**全文**（不截断；超
+//! 4000 字另落盘并在末尾附路径与读法），`has_result` 说明有没有内容，`delivered` 说明
+//! 这一次有没有真的「交付」（认领成功）。
 //!
 //! `exactly-once` 只约束**交付**，不约束「能不能再读一遍」；但重读**默认不再重复正文**：
 //! 认领已被别的出口拿走时（`already_delivered:true`、`delivered:false`）正文已在父会话
 //! 上下文里（回注消息 / 更早一次 wait 的结果），再给一遍就是两份 token（2026-12 复盘 P2-4）。
 //! 这一档默认只回一行摘要 + 总字数 + 取全文的调用形状；`full=true` 是显式重读，照给全文。
+//! 首次交付（`delivered:true`）总是给全文，不受 `full` 影响。
 
 use super::*;
 use crate::tools::ToolContext;
@@ -324,9 +326,9 @@ async fn wait_any(
 
 /// 等到的终态：认领并交付。
 ///
-/// **认领成功**（`delivered:true`）：`output` 带正文；`full=false` 时超 [`SUMMARY_MAX_CHARS`]
-/// 截断，但会写清全文怎么取（2026-12 复盘 P0-2：32,070 字的结论被静默砍到 4,000 字，
-/// 模型只能去读宿主私有库）；`full=true` 不截断。
+/// **认领成功**（`delivered:true`）：`output` 带**全文**（结论不截断；超 [`SUMMARY_MAX_CHARS`]
+/// 时末尾附落盘路径与读法，2026-12 复盘 P0-2：32,070 字的结论曾被静默砍到 4,000 字，
+/// 模型只能去读宿主私有库）。
 ///
 /// **认领失败**（`already_delivered:true`、`delivered:false`）：正文已在父会话上下文里
 /// （回注消息 / 更早一次 wait 的结果），默认只回一行摘要 + 总字数 + 取全文的调用形状，
@@ -341,11 +343,16 @@ fn deliver(
 ) -> Value {
     let run_id = run.id.as_str();
     let status = run.status.as_str();
-    let summary = state.db.subagent_summary(&child.id).unwrap_or_else(|e| {
-        tracing::warn!(child = %child.id, "读取队友结论失败: {e:#}");
-        None
-    });
-    let conclusion = child_conclusion(state, &child.id).unwrap_or_else(|e| {
+    // 只读**这一轮**的结论（窗口判据见 `Db::subagent_summary` / `Db::last_tool_result`）：
+    // 续接的第 2 轮若无产出，不得把第 1 轮的内容当本轮交付。
+    let summary = state
+        .db
+        .subagent_summary(&child.id, run_id)
+        .unwrap_or_else(|e| {
+            tracing::warn!(child = %child.id, "读取队友结论失败: {e:#}");
+            None
+        });
+    let conclusion = child_conclusion(state, &child.id, run_id).unwrap_or_else(|e| {
         tracing::warn!(child = %child.id, "读取队友结论卡失败，回退正文: {e:#}");
         None
     });
@@ -391,7 +398,6 @@ fn deliver(
                     summary.as_deref(),
                     conclusion.as_deref(),
                     run.error.as_deref(),
-                    true,
                 )
             )
         } else {
@@ -411,21 +417,14 @@ fn deliver(
             },
         });
     }
-    let mut text = render_result_text(
+    let text = render_result_text(
         child,
         run_id,
         status,
         summary.as_deref(),
         conclusion.as_deref(),
         run.error.as_deref(),
-        full,
     );
-    if !full && total_chars > SUMMARY_MAX_CHARS {
-        text.push_str(&format!(
-            "（全文共 {total_chars} 字，上面只给了前 {SUMMARY_MAX_CHARS} 字；\
-             取全文：wait_teammate(teammate=\"{run_id}\", full=true)）\n",
-        ));
-    }
     tracing::info!(
         parent = %parent_session,
         child = %child.id,

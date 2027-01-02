@@ -15,7 +15,11 @@
  * 未知 / 缺失字段一律降级：取不到就留空，空值不进读数也不画；参数 / 结果不是对象时退回文本。
  */
 import { asRecord, asString } from '../../text/fmt'
+// 状态中文标签与右栏队友行共用同一份映射（`text/teammate.ts`）；这里继续导出旧名字，调用方不动。
+import { teamStatusLabel } from '../../text/teammate'
 import type { ToolEnvelope, ToolResultInput, ViewBase } from './tool-result'
+
+export { teamStatusLabel }
 
 export type TeamAction = 'request' | 'assign' | 'wait' | 'transcript' | 'list' | 'dismiss' | 'unknown'
 
@@ -54,22 +58,6 @@ const ACTION_OF: Record<string, TeamAction> = {
   get_teammate_transcript: 'transcript',
   list_teammates: 'list',
   dismiss_teammate: 'dismiss',
-}
-
-/** 运行状态的中文说法（后端 `runs.status` 的取值集合）；未知值原样显示。 */
-const STATUS_LABEL: Record<string, string> = {
-  pending: '排队中',
-  running: '运行中',
-  done: '已完成',
-  error: '失败',
-  cancelled: '已取消',
-  interrupted: '已中断',
-  unknown: '未知',
-}
-
-export function teamStatusLabel(status: string): string {
-  if (!status) return ''
-  return STATUS_LABEL[status] ?? status
 }
 
 function str(v: unknown): string {

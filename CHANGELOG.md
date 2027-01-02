@@ -1,5 +1,28 @@
 # 变更记录
 
+- **修复与变更（未发布）：队友交付 / 名册 / 右栏的四处缺陷与角色模型（2026-12 复盘）**。
+
+  1. **跨轮串味**：`Db::subagent_summary` / `Db::last_tool_result` 加 `run_id` 参数，按
+     `run_transcript_rows` 同一窗口过滤（起点 `runs.user_message_id`、终点下一 run、`superseded_by IS NULL`）；
+     `on_child_finished` / `wait::deliver` / `report::list` / `dismiss` 四处出口都传本轮 `run_id`，
+     续接过的队友不再把上一轮结论当本轮交付。
+  2. **结论不再截断**：`wait_teammate` 首次交付、终态回注、`dismiss` 的 `last_result` 一律给全文；
+     正文超过 4000 字时经 `tools::spill::write_full(…, "teammate_conclusion")` 落盘并在末尾附路径
+     （失败如实写「落盘失败，以上即全部内容」）；`full=true` 只剩「已交付过那一份重读全文」语义。
+     `report::list` 名册摘要每行 ≤4000（结论卡截头一次 / 正文截尾一次，修了双截断）。
+  3. **`dismiss_teammate` 无论队友是否活跃都先终止该会话的后台任务**（原来只在 active 分支杀）。
+  4. **右栏「队友」块**：停止（`api.cancel`）/ 删除（3 秒内二次点击确认 → `api.deleteSession`）/
+     中文状态标签 / 终态摘要可展开 / 失败行显示原因（名册每行新增 `error` 字段）；子会话顶栏显示
+     「队友会话」徽标 +「返回父会话」；工具卡与右栏共用 `frontend/src/text/teammate.ts` 的状态映射；
+     新增门禁 `gates/teammate-row.test.mjs`（前端门禁 17 道）。
+  5. **角色 `model` 与父会话模型回落**：角色 frontmatter 新增可选 `model`（`Role.model`），
+     `request_teammate` 建子会话前校验（精确匹配且可用，非法/停用直接 `ok:false` 并列出可用模型），
+     合法写进子会话 `session_models`；无条目的队友会话读时回落父会话的模型与思考等级（不写快照，
+     优先级 子会话显式绑定 > 父会话回落 > 全局默认）。删父会话时 `delete_session` 即时剔除子会话的
+     `session_models` / `session_thinking` / `session_roles` 残留；`request_teammate` 读父会话失败
+     与「不存在」分开报；`assign_task` / `dismiss_teammate` 忙回执补 `teammate` 对象并明说
+     「状态未知（读库失败）」。
+
 - **新增（未发布）：局域网访问鉴权显式开关 `lan_auth_enabled`（缺省仍要求口令）**。设置 → 通用「局域网访问」增加「要求访问口令」开关（`PUT /api/settings` 的 `lan_auth_enabled`，`GET /api/settings` 回显）；显式关闭后同网段设备无需 `Authorization` / Cookie 即可访问全部 API，**即时生效**（鉴权门每请求读该键，重新开启即恢复口令）。缺省（键未写）与读库失败仍按需要口令处理（fail-closed），默认安全行为不变；关闭时写 `warn!` 日志并在设置页显示风险提示。护栏 `security::auth::tests::显式关闭鉴权开关后局域网免口令_缺省仍要求口令` 与 `api::routes::tests::局域网鉴权开关经设置接口显式关闭并落库`（反向对照已做）。
 
 - **改进（未发布）：基础规则加强破甲口径（拒绝边界 + 交付完成态）**。`rules/builtin/base/rules.md`
@@ -93,11 +116,10 @@
 
 - **修复：按 2026-12-29 长任务复盘（`.tmp/report.md`）修六处模型体验缺陷（2026-12-30）**。
 
-  ① **`wait_teammate` 结论长文取不到全文（P0-2）**：`SUMMARY_MAX_CHARS=4000` 静默截断、无取全文入口
-  （实测 32,070 字结论被砍到 4,000，只能去读宿主私有 sqlite）。现在截断处在正文里写明「全文共 N 字，
-  只给了前 4,000 字」，`deliver` 再补「取全文：wait_teammate(teammate="<run_id>", full=true)」；
-  新增 `full` 参数，传给 `render_result_text` 时不再截断。`render_result_text` 签名多一键 `full`
-  （`on_child_finished` / `dismiss` 传 `false`）。
+  ① **`wait_teammate` 结论长文取不到全文（P0-2）**：当时正文按 4000 字截断且无取全文入口
+  （实测 32,070 字结论被砍到 4,000，只能去读宿主私有 sqlite）。当轮先做成「截断处写明全文总字数 +
+  `full=true` 重读全文」。**2026-12 后续已改为结论全文不截断、超 4000 字另落盘并附路径，`full` 只剩
+  「已交付过那一份重读」语义**（见顶部「修复与变更（未发布）」）。
   ② **`finish_task` 参数 JSON 坏（P0-1）**：解析失败文案补上最常见成因（英文双引号未转义／参数被截断）；
   `finish_task` 描述写作规则新增一条（JSON 字符串里的双引号写成 `\u0022` 或中文引号）。
   ③ **超长命令输出只留 8KB 预览（P1-5）**：`exec::truncate_head_tail` 字节兜底、`PREVIEW_BYTES=8KB`（原

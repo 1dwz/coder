@@ -5,12 +5,19 @@
 
 use super::*;
 
+/// 名册摘要（HTTP 端点 `summary` 字段）的字符上限；也是交付文本触发「全文落盘」
+/// 的体积阈值（> 此值就在末尾附落盘路径，正文本身不截断）。
+///
+/// 2026-12 从 `subagent.rs` 搬到这里：它只服务本模块的两处投影，名字与阈值仍是
+/// 唯一一份（`defs.rs` 文案引用它）。
+pub(super) const SUMMARY_MAX_CHARS: usize = 4000;
+
 // ---------------------------------------------------------------- 服务端读数
 
 /// 某会话派出的队友清单（`GET /api/sessions/:id/subagents` 的载荷）。
 ///
-/// **全部由服务端算**：状态取 `runs.status`，标题取 `sessions.title`，结论取最后一条
-/// assistant 正文。前端只做投影（`.coder/rules/服务器权威.md`）——让浏览器自己拼状态
+/// **全部由服务端算**：状态取 `runs.status`，标题取 `sessions.title`，结论取本轮
+/// 结论卡（没有则退回最后一条 assistant 正文）。前端只做投影（`.coder/rules/服务器权威.md`）——让浏览器自己拼状态
 /// 就会出现「界面说在跑、库里已经结束」的分叉，而两边都不报错。
 pub fn list(state: &SharedState, parent_session: &str) -> anyhow::Result<Value> {
     let children = state.db.subagent_children(parent_session)?;
@@ -23,34 +30,63 @@ pub fn list(state: &SharedState, parent_session: &str) -> anyhow::Result<Value> 
         }
         // 结论只给**已终态**的那些：还在跑时那条「最后一条 assistant 正文」是过程稿，
         // 把它当结论展示会让用户读到一个半成品。
+        // 结论只认**这一轮**（`brief` 的 run id）：续接过的队友上一轮的结论不得当成本轮的。
         let summary = match status.as_deref() {
             Some("done") | Some("error") | Some("cancelled") | Some("interrupted") => {
-                // 结论卡优先（队友常只调 `finish_task` 交付、不写正文），没有才退回正文。
-                child_conclusion(state, &s.id)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(
-                            child = %s.id,
-                            "名册读取队友结论卡失败，回退正文: {e:#}"
-                        );
-                        None
-                    })
-                    .or_else(|| {
-                        // 读失败不当成「没结论」（`.coder/memory/代码质量基线.md`）：
-                        // 这里只影响展示，所以降级为 `None` 并留一条 warn。
-                        match state.db.subagent_summary(&s.id) {
-                            Ok(t) => t.map(|t| tail_chars(&t, SUMMARY_MAX_CHARS)),
+                match brief.as_ref().map(|b| b.id.as_str()) {
+                    // 无 run（异常形态）：宁可不展示，也不拿别轮的结论冒充。
+                    None => None,
+                    Some(run_id) => {
+                        // 结论卡优先（队友常只调 `finish_task` 交付、不写正文），没有才退回正文。
+                        let card = match child_conclusion(state, &s.id, run_id) {
+                            Ok(v) => v,
                             Err(e) => {
                                 tracing::warn!(
                                     child = %s.id,
-                                    "名册读取队友结论失败，该行将不展示摘要: {e:#}"
+                                    "名册读取队友结论卡失败，回退正文: {e:#}"
                                 );
                                 None
                             }
+                        };
+                        match card {
+                            // 结论卡分支只截头一次（此前两分支共用一次 clip，把正文的
+                            // 尾部省略头一起截掉：双截断 bug）。
+                            Some(t) => Some(clip_chars(&t, SUMMARY_MAX_CHARS)),
+                            // 正文分支只截尾一次（结论在最后）。读失败不当成「没结论」
+                            // （`.coder/memory/代码质量基线.md`）：这里只影响展示，降级为
+                            // `None` 并留一条 warn。
+                            None => match state.db.subagent_summary(&s.id, run_id) {
+                                Ok(t) => t.map(|t| tail_chars(&t, SUMMARY_MAX_CHARS)),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        child = %s.id,
+                                        "名册读取队友结论失败，该行将不展示摘要: {e:#}"
+                                    );
+                                    None
+                                }
+                            },
                         }
-                    })
-                    .map(|t| clip_chars(&t, SUMMARY_MAX_CHARS))
+                    }
+                }
             }
             _ => None,
+        };
+        // 失败原因（前端在 status=error 的行上展示它为什么挂了）：事实住 `runs.error`，
+        // 按**这一轮**的 run id 查（`brief` 里没有 error 列，别扩 `RunBrief`——它还给
+        // 侧栏用）。无 run 或读库失败 → null：读失败留 warn，不因一行读数炸掉整份名册。
+        let error: Option<String> = match brief.as_ref().map(|b| b.id.as_str()) {
+            None => None,
+            Some(run_id) => match state.db.get_run(run_id) {
+                Ok(r) => r.and_then(|r| r.error).filter(|e| !e.trim().is_empty()),
+                Err(e) => {
+                    tracing::warn!(
+                        child = %s.id,
+                        run = run_id,
+                        "名册读取队友失败原因失败，该行 error 将为 null: {e:#}"
+                    );
+                    None
+                }
+            },
         };
         rows.push(json!({
             "session_id": s.id,
@@ -62,6 +98,7 @@ pub fn list(state: &SharedState, parent_session: &str) -> anyhow::Result<Value> 
             "status": status,
             "phase": brief.as_ref().and_then(|b| b.phase.clone()),
             "summary": summary,
+            "error": error,
         }));
     }
     Ok(json!({
@@ -145,8 +182,9 @@ pub(super) fn fold_one_line(s: &str) -> String {
 /// 队友常常只调 `finish_task` 交付、不写正文，此时结论卡才是它真正的交付物
 /// （2026-12 真实任务实测：只搬正文时父代理拿到空结论，只好自己再核对一遍产物）。
 ///
-/// `full = true` 时结论不截断（`wait_teammate` 的 `full` 参数走这一支）：长结论（实测
-/// 32,070 字）被静默砍到 4,000 字，模型只能去翻宿主私有库才拿得到全文（2026-12 复盘 P0-2）。
+/// **结论不截断**：默认就给全文（2026-12 复盘 P0-2：长结论实测 32,070 字曾被静默砍到 4,000）。
+/// 正文 > [`SUMMARY_MAX_CHARS`] 时把整份渲染文本落盘并附路径（失败如实说），
+/// 于是 `wait_teammate` 默认交付、终态回注、`dismiss` 的 `last_result` 三个出口自动同得。
 pub(super) fn render_result_text(
     child: &Session,
     run_id: &str,
@@ -154,7 +192,6 @@ pub(super) fn render_result_text(
     summary: Option<&str>,
     conclusion: Option<&str>,
     error: Option<&str>,
-    full: bool,
 ) -> String {
     let mut s = String::new();
     s.push_str(&format!("[队友结束] {}\n", child.title));
@@ -166,18 +203,22 @@ pub(super) fn render_result_text(
     let body = conclusion
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .map(|t| deliver_body(t, full, false))
-        .or_else(|| {
-            summary
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(|t| deliver_body(t, full, true))
-        });
+        .or_else(|| summary.map(str::trim).filter(|t| !t.is_empty()));
     match body {
         Some(t) => {
             s.push_str("结论:\n");
-            s.push_str(&t);
+            s.push_str(t);
             s.push('\n');
+            // 超阈值不截断：全文照给，另落盘一份并给路径（模型可用 read_file 分段读）。
+            // 落盘失败不得静默：如实说「以上即全部」，模型才知道没有别的入口。
+            if t.chars().count() > SUMMARY_MAX_CHARS {
+                match crate::tools::spill::write_full(&s, "teammate_conclusion") {
+                    Some(path) => s.push_str(&format!(
+                        "（完整原文已落盘：{path}；用 read_file 分段读，或 search_code 定位）\n"
+                    )),
+                    None => s.push_str("（落盘失败，以上即全部内容）\n"),
+                }
+            }
         }
         None => s.push_str(
             "结论: （这个队友既没写正文、也没留下结论卡。它确实跑过——\
@@ -187,17 +228,19 @@ pub(super) fn render_result_text(
     s
 }
 
-/// 取队友的结论卡并渲染成纯文本。
+/// 取队友**这一轮**的结论卡并渲染成纯文本。
 ///
 /// 读失败或没有卡片都返回 `Ok(None)`（调用方退回 assistant 正文）；**读库失败返回 `Err`**，
 /// 让回注入口（`on_child_finished`）据此拒绝认领、交维护轮重试。
+/// `run_id` 必填：卡只在那一轮窗口内找，续接过的队友不得拿上一轮的卡冒充本轮。
 pub(super) fn child_conclusion(
     state: &SharedState,
     child_session: &str,
+    run_id: &str,
 ) -> anyhow::Result<Option<String>> {
     match state
         .db
-        .last_tool_result(child_session, crate::engine::finish::TOOL_NAME)
+        .last_tool_result(child_session, run_id, crate::engine::finish::TOOL_NAME)
     {
         Ok(Some(raw)) => Ok(render_finish_blocks(&raw)),
         Ok(None) => Ok(None),
@@ -360,25 +403,6 @@ fn push_section(out: &mut String, title: Option<&str>, body: &str) {
     }
     out.push_str(body);
     out.push('\n');
-}
-
-/// 交付正文：`full = true` 原样给；否则按 [`SUMMARY_MAX_CHARS`] 截断，并在截断处
-/// **写明共多少字**。
-///
-/// 为什么必须在正文里说（而不是只说一句「已截断」）：`wait_teammate` 的回执带上这句后，
-/// 模型才知道后面还有内容、该传 `full=true` 去取；`deliver` 再补上「取全文」的调用形状。
-fn deliver_body(text: &str, full: bool, from_tail: bool) -> String {
-    let total = text.chars().count();
-    if full || total <= SUMMARY_MAX_CHARS {
-        return text.to_string();
-    }
-    let shown = if from_tail {
-        tail_chars(text, SUMMARY_MAX_CHARS)
-    } else {
-        clip_chars(text, SUMMARY_MAX_CHARS)
-    };
-    let which = if from_tail { "末" } else { "前" };
-    format!("{shown}\n（已截断：全文共 {total} 字，这里只给了{which} {SUMMARY_MAX_CHARS} 字）")
 }
 
 /// 取末尾最多 `max` 个字符（结论在最后；UTF-8 边界安全）。

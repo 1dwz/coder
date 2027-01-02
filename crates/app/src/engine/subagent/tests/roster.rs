@@ -167,3 +167,44 @@ fn 工具侧名册折成一行而HTTP载荷不变() {
 }
 
 // ---------------------------------------------------------------- 名册的工具侧裁剪
+
+/// **名册摘要有且只有一次截断**：正文分支取尾（保留结尾哨兵），不再叠一层 `clip_chars`。
+///
+/// 守的失败模式：旧实现两分支共用 `.map(clip_chars)`——正文先 `tail_chars` 加上
+/// 「…（前段已省略）」前缀（变成 4000+ 字符），再 clip 到 4000 正好把尾巴（含结尾哨兵）切掉。
+///
+/// 反向对照：把两分支之后的共享 `.map(clip_chars)` 加回来 → 结尾哨兵断言红。
+#[test]
+fn 名册长结论只截一次不丢尾部哨兵() {
+    let (state, parent, dir) = with_parent("sub-roster-long-summary");
+    let (child, run_id) = seed_active_child(&state, &parent, "长结论");
+    let head = "开头哨兵甲甲甲甲甲";
+    let tail = "结尾哨兵乙乙乙乙乙";
+    let long = format!("{head}{}{tail}", "丙".repeat(SUMMARY_MAX_CHARS + 100));
+    state
+        .db
+        .insert_message(
+            &child,
+            crate::platform::db::NewMessage {
+                role: "assistant",
+                content: Some(&long),
+                ..Default::default()
+            },
+        )
+        .expect("写结论失败");
+    state.db.finish_run_or_log(&run_id, "done", None);
+
+    let v = super::list(&state, &parent).expect("清单读取失败");
+    let summary = v["teammates"][0]["summary"].as_str().expect("缺 summary");
+    assert!(
+        summary.contains("前段已省略"),
+        "超长正文要标明前段已省略: {summary}"
+    );
+    assert!(
+        summary.ends_with(tail),
+        "尾部哨兵必须在（双截断会把它切掉）: {}",
+        summary.chars().rev().take(30).collect::<String>()
+    );
+    assert!(!summary.contains(head), "正文分支取尾，头段应被省略");
+    let _ = std::fs::remove_dir_all(&dir);
+}

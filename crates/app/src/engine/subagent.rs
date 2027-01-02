@@ -49,7 +49,7 @@ use crate::platform::db::Session;
 use crate::platform::state::SharedState;
 
 mod report;
-use report::{child_conclusion, render_result_text, LIST_SUMMARY_MAX_CHARS};
+use report::{child_conclusion, render_result_text, LIST_SUMMARY_MAX_CHARS, SUMMARY_MAX_CHARS};
 pub use report::{list, list_for_tool};
 /// 队友名字：别名净化、自动号判据与自动编号（从本文件切出，见其模块文档）。
 mod name;
@@ -103,9 +103,6 @@ pub const WAIT_DEFAULT_SECS: u64 = 600;
 
 /// `wait_teammate` 允许请求的最大等待（秒）：超过即夹到它，不报错。
 pub const WAIT_MAX_SECS: u64 = 1800;
-
-/// 结论正文进入回注消息 / 工具结果时的字符上限（尾部优先：结论在最后）。
-const SUMMARY_MAX_CHARS: usize = 4000;
 
 /// 队友名字的最大字符数（`sessions.title` 只是面板里的一行）。
 const NAME_MAX_CHARS: usize = 40;
@@ -211,7 +208,7 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         None => crate::prompt::roles::GENERAL_PURPOSE_ID.to_string(),
     };
     // 先规范成**规范 id**（去首尾空白）：绑定与回执里不带空白。
-    let role = match crate::prompt::roles::find(&role) {
+    let role_cfg = match crate::prompt::roles::find(&role) {
         None => {
             let ids: Vec<String> = crate::prompt::roles::list()
                 .into_iter()
@@ -257,16 +254,50 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
                 ),
             });
         }
-        Some(r) => r.id,
+        Some(r) => r,
     };
-    let Some(parent) = (match state.db.get_session(parent_session) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(session = %parent_session, "申请队友前读取父会话失败: {e:#}");
-            None
+    let role = role_cfg.id.clone();
+    // 角色声明的 `model`：**建会话之前**校验（非法就不建，不先建再收回）。
+    // 名字对模型列表精确匹配（大小写敏感）且须可用（Base URL 非空）；拒绝时列出
+    // 可用模型名，否则模型只能盲猜。
+    let role_model = role_cfg.model.clone();
+    if let Some(m) = role_model.as_deref() {
+        let models = crate::config::settings::load_models(&state.db);
+        if !models.iter().any(|c| c.name == m && c.is_usable()) {
+            let why = if models.iter().any(|c| c.name == m) {
+                "已被停用（Base URL 为空）"
+            } else {
+                "不在模型列表中"
+            };
+            let usable: Vec<&str> = models
+                .iter()
+                .filter(|c| c.is_usable())
+                .map(|c| c.name.as_str())
+                .collect();
+            let listed = if usable.is_empty() {
+                "（当前没有可用模型）".to_string()
+            } else {
+                usable.join(" / ")
+            };
+            return json!({
+                "ok": false,
+                "error": format!(
+                    "角色 `{role}` 指定的模型 `{m}` {why}，不能派发。可用模型：{listed}。\
+                     这要在角色文件的 frontmatter 里改 `model:`（或删掉它）——\
+                     不能由本次派发覆盖。",
+                ),
+            });
         }
-    }) else {
-        return json!({ "ok": false, "error": "申请者会话不存在（可能已被删除）" });
+    }
+    let parent = match state.db.get_session(parent_session) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return json!({ "ok": false, "error": "申请者会话不存在（可能已被删除）" });
+        }
+        Err(e) => {
+            tracing::error!(session = %parent_session, "申请队友时读取申请者会话失败: {e:#}");
+            return json!({ "ok": false, "error": format!("读取申请者会话失败: {e}") });
+        }
     };
     match state.db.count_children(parent_session) {
         Ok(n) if n >= MAX_TEAMMATES => {
@@ -315,6 +346,22 @@ pub fn request(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
             "ok": false,
             "error": format!("队友角色绑定失败（刚建的会话已收回，未启动）: {e}"),
         });
+    }
+    // 角色声明的 `model` 写进**这个子会话**的会话级模型指定（`session_models`）：
+    // 把角色配置落成会话事实（入口角色选模型的链路不读 `role.model`）。
+    // 写入失败与角色绑定失败同一处置：收回刚建的空会话，不留下半绑定。
+    //
+    // 最终有效优先级（见 `settings::resolve_model`）：子会话显式 `session_models`
+    // （这里写的就是这一层）> 父会话读时回落 > 全局默认。
+    if let Some(m) = role_model.as_deref() {
+        if let Err(e) = crate::config::session_models::set(&state.db, &child.id, m) {
+            tracing::error!(child = %child.id, model = %m, "队友模型绑定失败: {e:#}");
+            drop_fresh_teammate(state, &child.id);
+            return json!({
+                "ok": false,
+                "error": format!("队友模型绑定失败（刚建的会话已收回，未启动）: {e}"),
+            });
+        }
     }
     tracing::info!(parent = %parent_session, child = %child.id, role = %role, "已申请队友");
     if task.is_empty() {
@@ -397,20 +444,26 @@ pub fn assign(state: &SharedState, parent_session: &str, depth: u8, args: &Value
         // 活跃 run 的**真实** status 与 run_id 一起给：`pending` 与 `running` 对模型是两种
         // 处置（前者还没开始、后者别打断），而顶层有 run_id、`teammate.run_id` 却是 null
         // 会让前端与模型各读一半（`服务器权威.md`：同一事实只能有一个作者）。
-        let (run_id, status) = latest_run_of(state, &child);
+        // 读库失败时 status 缺失要说成「状态未知（读库失败）」，不得与「没有任务」混淆。
+        let latest = latest_run_of(state, &child);
+        let (run_text, status_text) = latest.labels();
         let role = crate::config::session_roles::effective(&state.db, &child.id);
+        let teammate = teammate_json(
+            &child,
+            &role,
+            latest.status.as_deref(),
+            latest.id.as_deref(),
+        );
         return json!({
             "ok": false,
             "busy": true,
             "error": format!(
-                "队友「{}」正在跑（run {}，{}）。先 wait_teammate 收结论，或者等它这一轮结束后再派；\
+                "队友「{}」正在跑（run {run_text}，{status_text}）。先 wait_teammate 收结论，或者等它这一轮结束后再派；\
                  只是要给它补一句话就用 insert=true。",
-                child.title,
-                run_id.as_deref().unwrap_or("?"),
-                status.as_deref().unwrap_or("状态未知")
+                child.title
             ),
-            "run_id": run_id,
-            "teammate": teammate_json(&child, &role, status.as_deref(), run_id.as_deref()),
+            "run_id": latest.id,
+            "teammate": teammate,
         });
     }
     if let Some(err) = active_cap(state, parent_session) {
@@ -525,7 +578,9 @@ pub fn on_child_finished(
     // **先读结论再认领**：读库失败若发生在认领之后，结论会带着空文案投递且认领不撤销，
     // 维护轮自愈按「已有认领」排除该 run —— 真实结论永久丢失。读失败直接不认领返回，
     // 交维护轮重试。
-    let summary = match state.db.subagent_summary(&child.id) {
+    // 两个读数都只认 `run_id` 那一轮窗口（见 `Db::subagent_summary` / `Db::last_tool_result`）：
+    // 续接的第 2 轮若无产出，不得把第 1 轮的结论当成本轮交付。
+    let summary = match state.db.subagent_summary(&child.id, run_id) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(
@@ -535,7 +590,7 @@ pub fn on_child_finished(
             return false;
         }
     };
-    let conclusion = match child_conclusion(state, &child.id) {
+    let conclusion = match child_conclusion(state, &child.id, run_id) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(
@@ -560,7 +615,6 @@ pub fn on_child_finished(
         summary.as_deref(),
         conclusion.as_deref(),
         error,
-        false,
     );
     let delivered = crate::engine::background_inject::inject(
         state,
@@ -684,33 +738,36 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         }
     };
     if active && !force {
-        let run_id = match state.db.latest_run(&child.id) {
-            Ok(r) => r.map(|r| r.id),
-            Err(e) => {
-                tracing::warn!(
-                    child = %child.id,
-                    "判定队友是否在跑时读不到最近一次任务，回执将缺 run_id: {e:#}"
-                );
-                None
-            }
-        };
+        // 与 `assign` 的忙回执同形：顶层 `run_id` 之外还要给 `teammate` 对象
+        // （status / run_id 与顶层一致），否则两处忙回执要消费者各解一套形状。
+        let latest = latest_run_of(state, &child);
+        let (run_text, status_text) = latest.labels();
+        let teammate = teammate_json(
+            &child,
+            &role,
+            latest.status.as_deref(),
+            latest.id.as_deref(),
+        );
         return json!({
             "ok": false,
             "busy": true,
             "error": format!(
-                "队友「{}」正在跑（run {}）。先 wait_teammate，或 force=true 先停止再删除。",
-                child.title,
-                run_id.as_deref().unwrap_or("?")
+                "队友「{}」正在跑（run {run_text}，{status_text}）。先 wait_teammate，\
+                 或 force=true 先停止再删除。",
+                child.title
             ),
-            "run_id": run_id,
+            "run_id": latest.id,
+            "teammate": teammate,
         });
     }
     if active {
-        let killed = state.tools.kill_background_tasks_of_session(&child.id);
-        if killed > 0 {
-            tracing::info!(child = %child.id, count = killed, "删除队友前终止其后台任务");
-        }
         state.runs.cancel_session_runs(&child.id);
+    }
+    // 后台任务生命周期独立于 run：空闲队友也可能还挂着运行中的后台任务，
+    // 删队友必须一并终止（否则会话删了进程还在跑，而且再没有停止入口）。
+    let killed = state.tools.kill_background_tasks_of_session(&child.id);
+    if killed > 0 {
+        tracing::info!(child = %child.id, count = killed, "删除队友前终止其后台任务");
     }
     // **删之前**把最后一份读出来：`delete_session` 之后消息与 run 一起没了，
     // 而「这个队友到底交付了什么」正是用户下一步要拿它去改代码的东西。
@@ -731,14 +788,26 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
         .as_ref()
         .map(|r| r.status.clone())
         .unwrap_or_else(|| "unknown".into());
-    let last_summary = state.db.subagent_summary(&child.id).unwrap_or_else(|e| {
-        tracing::warn!(child = %child.id, "删除队友前读取结论失败: {e:#}");
-        None
-    });
-    let last_conclusion = child_conclusion(state, &child.id).unwrap_or_else(|e| {
-        tracing::warn!(child = %child.id, "删除队友前读取结论卡失败，回退正文: {e:#}");
-        None
-    });
+    // 结论只认 `last_run` 那一轮窗口：`last_run` 为 None（从没派过活）时结论为 None，
+    // 且续接过的队友不得拿上一轮的结论当最后一轮（见 `Db::subagent_summary`）。
+    let last_run_id = last_run.as_ref().map(|r| r.id.as_str());
+    let last_summary = match last_run_id {
+        Some(rid) => state
+            .db
+            .subagent_summary(&child.id, rid)
+            .unwrap_or_else(|e| {
+                tracing::warn!(child = %child.id, "删除队友前读取结论失败: {e:#}");
+                None
+            }),
+        None => None,
+    };
+    let last_conclusion = match last_run_id {
+        Some(rid) => child_conclusion(state, &child.id, rid).unwrap_or_else(|e| {
+            tracing::warn!(child = %child.id, "删除队友前读取结论卡失败，回退正文: {e:#}");
+            None
+        }),
+        None => None,
+    };
     let has_result = last_conclusion
         .as_deref()
         .map(str::trim)
@@ -750,15 +819,11 @@ pub fn dismiss(state: &SharedState, parent_session: &str, depth: u8, args: &Valu
     let last_result = has_result.then(|| {
         render_result_text(
             &child,
-            last_run
-                .as_ref()
-                .map(|r| r.id.as_str())
-                .unwrap_or("（没有任务）"),
+            last_run_id.unwrap_or("（没有任务）"),
             &last_status,
             last_summary.as_deref(),
             last_conclusion.as_deref(),
             last_run.as_ref().and_then(|r| r.error.as_deref()),
-            false,
         )
     });
     if let Err(e) = state.db.delete_session(&child.id) {

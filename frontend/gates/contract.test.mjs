@@ -134,6 +134,19 @@ const CASES = [
     kind: 'json',
     min: 6,
   },
+  // 队友名册的顶层读数：`teammates` / `active` / `limits` 由 `list` 的 `json!` 给，
+  // `limits` 里三键（`max_active` / `max_teammates` / `max_depth`）是同一份 json 的嵌套键。
+  // TS 侧只写顶层三键（`limits` 的嵌套字段 tsFields 不解析），嵌套三键靠 `min` 钉住：
+  // 整段 `list` 体当前 16 个键 = 10 个行键（含 `error`）+ 3 个顶层键 + 3 个 limits 键，
+  // 删掉任一个（如 limits 某项、行里的 error）都跌破下界 → 红。
+  {
+    ts: 'SubagentsView',
+    label: 'subagent/report.rs::list（json 键）',
+    rust: 'crates/app/src/engine/subagent/report.rs',
+    anchor: /pub fn list\(state: &SharedState, parent_session: &str\)/,
+    kind: 'json',
+    min: 16,
+  },
   {
     ts: 'TaskRow',
     label: 'tools/tasks/mod.rs::list_snapshots（json 键）',

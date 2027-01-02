@@ -53,19 +53,23 @@
 //! tools: read, edit        # 能力组；缺省=不限制，显式空=无工作区工具
 //! dispatchable: true       # 缺省 false；仅显式 true 可被 request_teammate 派发
 //! team_tools: false        # 缺省 false；仅显式 true 下发队友六工具
+//! model: big-model         # 可选；队友会话用哪个模型（模型列表里的名字，精确匹配且须可用）
 //! ---
 //! 角色正文（整份替换 role）
 //! ```
 //!
 //! `id` / `name` / `description` / `when_to_use` / `tools` / `dispatchable` / `team_tools` /
-//! `allowed_mcp_servers` 都可省：`id` 缺省取文件名，`name` 缺省取文件名，`description` 缺省取
+//! `model` / `allowed_mcp_servers` 都可省：`id` 缺省取文件名，`name` 缺省取文件名，`description` 缺省取
 //! `when_to_use` 的首行，`tools` 缺省「不限制」（未写这个键的角色仍能用全部工作区工具），
 //! 显式写 `tools:` / `tools: []` 则是「没有工作区能力」（只保留宿主内在工具，任何工作区工具
 //! 都不给）。`dispatchable` 与 `team_tools` 缺省都是 `false`，只有显式 `true`（行内 `#` 注释
 //! 先剥掉再判）才生效。`allowed_mcp_servers` 缺省 = 全部 MCP server；显式空列表 = 一个都不允许。
 //! `tools` 取值：`read` / `edit` / `command` / `mcp` / `ask`（是否允许 `ask_user_question`）。
 //! 它只裁剪**工作区能力与提问**；`finish_task` / `todo_write` / 目标这些宿主内在工具永不裁剪；
-//! 队友六工具由 `team_tools` 单独控制。
+//! 队友六工具由 `team_tools` 单独控制。`model` 省略 = 不写会话级模型（队友跟随父会话回落，其次
+//! 全局默认）；写了名字就在 `request_teammate` 建子会话时**精确匹配**模型列表且要求可用（停用 /
+//! 不存在则请求当场失败并列可用模型名）。它只作用于**队友**会话（写进该会话的 `session_models`），
+//! 入口角色选模型的逻辑不读它。
 //! 正文为空、疑似二进制、读失败的文件**逐份跳过并告警**，绝不阻塞其它角色或任务执行。
 //!
 //! # 示例参考文件
@@ -240,6 +244,7 @@ when_to_use: 复制本文件改名后，改成这个角色适合什么任务、�
 tools: read, edit, command, mcp
 dispatchable: true
 team_tools: false
+# model: 模型列表里的名字（可选；省略 = 队友跟随默认模型）
 ---
 # Example
 
@@ -298,6 +303,12 @@ pub struct Role {
     /// 与 `dispatchable` 也是两件事：`coder` 可派队友（`team_tools: true`）却不能被派
     /// （`dispatchable: false`）；`general-purpose` 正相反。
     pub team_tools: bool,
+    /// 队友会话使用的模型名（frontmatter `model`，缺省 None）。
+    ///
+    /// **只作用于队友**：`request_teammate` 建子会话时把它写进该会话的会话级模型
+    /// （`session_models`）；入口角色选模型的逻辑不读它。名字对模型列表精确匹配
+    /// （大小写敏感）且须可用（Base URL 非空），非法就在建会话之前拒绝。
+    pub model: Option<String>,
     pub source: Option<PathBuf>,
 }
 
@@ -323,6 +334,15 @@ fn dispatchable_of(head: &str) -> bool {
 /// frontmatter `team_tools` 键的**唯一解析实现**。
 fn team_tools_of(head: &str) -> bool {
     flag_true(head, "team_tools")
+}
+
+/// frontmatter 可选 `model` 键的**唯一解析实现**（[`role_at`] 与 [`builtin_roles`] 共用）：
+/// 缺键 / 空值 / 只剩注释 → None。行内 `#` 注释先剥掉（与 [`flag_true`] 同口径）；
+/// 值里的模型名原样保留（匹配是精确且大小写敏感的，不在这里归一）。
+fn model_of(head: &str) -> Option<String> {
+    let raw = crate::platform::frontmatter::value(head, "model")?;
+    let value = raw.split('#').next().unwrap_or("").trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// frontmatter 可选 `id` 的校验：写了必须等于文件名（去 `.md`），否则调用方告警并跳过该文件。
@@ -480,6 +500,7 @@ fn role_at(path: &Path) -> Option<Role> {
         entry: true,
         dispatchable: dispatchable_of(fm.head),
         team_tools: team_tools_of(fm.head),
+        model: model_of(fm.head),
         source: Some(path.to_path_buf()),
     })
 }
@@ -526,6 +547,7 @@ fn builtin_roles() -> Vec<Role> {
                     // 它是入口角色（不作为子代理派发），但开启队友工具（能派队友）。
                     dispatchable: false,
                     team_tools: true,
+                    model: None,
                     source: None,
                 };
             }
@@ -559,6 +581,7 @@ fn builtin_roles() -> Vec<Role> {
                 entry: b.entry,
                 dispatchable: dispatchable_of(fm.head),
                 team_tools: team_tools_of(fm.head),
+                model: model_of(fm.head),
                 source: None,
             }
         })

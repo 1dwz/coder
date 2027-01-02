@@ -40,7 +40,7 @@
 |---|---|---|
 | `request_teammate(role?, task?, name?)` | 申请队友（省略 `role` 缺省 `general-purpose`）；`task` 可选，带则同时派第一件活 | `teammate: {name, session_id, role, status, run_id, can_spawn}` |
 | `assign_task(teammate, task, insert?)` | 给已有队友派同一件事的续接 / 补充；**新任务无关时改用 `request_teammate` 新建队友**；`insert=true` 改成**插话**（见 §2.1） | 同上（同一个 `teammate` 对象）；忙时 `ok:false, busy:true`（`teammate.run_id` 与 `teammate.status` 一定是真值，不是 `null`） |
-| `wait_teammate(teammate?, timeout_secs?, full?)` | 有界等待（默认 600 秒，上限 1800 秒）；省略 `teammate`（或 `any` / `*`，且没有同名队友）= 等**任意一个**队友：谁先到终态就立即返回谁，不等全部完成。只认**本次等待开始之后完成**的终态（等待期间完成、已被回注认领的也返回，`already_delivered:true` 重读）；调用前早已结束的不重复返回。结论正文超 4000 字时默认只给前 4000 字（截断处写明共多少字），`full=true` 不截断 | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`（任意队友模式另带 `teammates[]`）；此前已交付过则 `already_delivered:true, delivered:false`（`output` 默认只给一行摘要 + 总字数 + 取全文的调用形状，不再重复正文；`full=true` 显式重读给全文）；被运行中插入打断时提前返回 `ok:true, interrupted:true`（不是失败） |
+| `wait_teammate(teammate?, timeout_secs?, full?)` | 有界等待（默认 600 秒，上限 1800 秒）；省略 `teammate`（或 `any` / `*`，且没有同名队友）= 等**任意一个**队友：谁先到终态就立即返回谁，不等全部完成。只认**本次等待开始之后完成**的终态（等待期间完成、已被回注认领的也返回，`already_delivered:true` 重读）；调用前早已结束的不重复返回。**首次交付（`delivered:true`）总是给全文、不截断**；正文超过 4000 字（`SUMMARY_MAX_CHARS`）时末尾附落盘路径；`full=true` 只影响「已交付过」那一档的重读 | `{ok, has_result, delivered, output, teammate: {name, session_id, run_id, status}}`；还在跑另带 `running:true, waited_secs`（任意队友模式另带 `teammates[]`）；此前已交付过则 `already_delivered:true, delivered:false`（`output` 默认只给一行摘要 + 总字数 + 取全文的调用形状，不再重复正文；`full=true` 显式重读给全文）；被运行中插入打断时提前返回 `ok:true, interrupted:true`（不是失败） |
 | `get_teammate_transcript(teammate, run_id?, max_lines?)` | 只读：看队友的**过程**（指令、每次工具调用与结果、正文），不改任何状态 | `{ok, has_result, output, teammate, lines, truncated}` |
 | `list_teammates(include_summary?)` | 名册：名字、角色、状态、run id、上限 | `{teammates[], active, limits}` |
 | `dismiss_teammate(teammate, force?)` | 删除队友与全部历史；运行中要 `force` | `{ok, deleted, has_result, output, last_result, teammate}` 或 `{busy:true, run_id}` |
@@ -57,7 +57,7 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
 （后台任务继续运行）；后台任务结束 / 队友结论的自动回注（`kind=background_task` /
 `subagent_result`）**不**打断等待；`run_command`、`ask_user_question`、MCP / 插件调用不打断。
 
-五条容易误读的契约细节：
+六条容易误读的契约细节：
 
 - **`teammate.can_spawn` 恒为 `false`，主语是那个队友**：它指的是「这个队友不能再带队」
   （队友会话在装配阶段就少了这六个定义），**不是**「调用方没有权限」。`request_teammate`
@@ -67,9 +67,13 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
   `▶ 指令` / `→ 工具` / `← 结果` / `💬 正文` 四类行。`lines` 是**本次给出的行数**（与正文行数
   通常相等），窗口里还有更早的行没给时 `truncated: true`——展示器据此把「没读完」与
   「没内容」分开说，两个读数不能互相兼职。
-- **名册的 `summary` 在工具侧只给一行（≤120 字符）**，`include_summary=true` 才是全文：
-  名册回答的是「谁在、谁忙」，一次塞满全文会让它吃掉整段上下文。服务端读数端点（§6）
-  仍然逐条给全文——裁剪只发生在工具这一层。
+- **名册的 `summary` 在工具侧只给一行（≤120 字符）**，`include_summary=true` 给 ≤4000 字的
+  版本：名册回答的是「谁在、谁忙」，一次塞满全文会让它吃掉整段上下文。服务端读数端点（§6）
+  每行最多 4000 字（结论卡截头一次 / 正文截尾一次）；工具侧只多一层「折行 + 120」。
+- **结论只认本轮 run 窗口**：`Db::subagent_summary` / `Db::last_tool_result` 都带 `run_id` 参数，
+  按 `run_transcript_rows` 同一窗口过滤（起点 `runs.user_message_id`、终点下一 run、
+  `superseded_by IS NULL`）。四个出口（`on_child_finished` / `wait::deliver` / `report::list` /
+  `dismiss`）都传本轮 `run_id`：续接过的队友第二轮若无产出，不得把上一轮结论当本轮交付。
 - **`dismiss_teammate` 的 `output` 里已经写着删前最后一份结论**，`last_result` 是同一份文本的
   机读副本（配合 `has_result`）。展示器只画一条正文出口（`output`）：两段都铺上去，
   用户会看到同一份结论两遍。
@@ -151,6 +155,13 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
   **可派发**的 id 加替代动作。回落会变成「我申请了某个角色，实际却以另一个身份跑」，两边都看不出异常。
 - 角色绑定在建 run 之前写入（`general-purpose` 也显式绑定，不跟随全局默认变化）；
   失败就不建任务（否则会留下一个 pending run，重启后被恢复调度捡起时会以全局默认身份跑）。
+- **角色的 `model`（可选，队友专用）**：frontmatter 的可选 `model` 键（`Role.model`；解析唯一
+  实现 `roles::model_of`，`role_at` 与 `builtin_roles` 共用）。`request_teammate` **建子会话之前**
+  校验：对模型列表精确匹配（大小写敏感）且可用（Base URL 非空）；不在列表 / 已停用直接 `ok:false`
+  并列出可用模型名（不建空会话、不静默回落）。合法则写进该子会话的 `session_models`。
+  **模型 / 思考等级对无条目的队友会话读时回落父会话**（`settings::resolve_model` /
+  `thinking_plan_for`，只回落一层、不写快照）：有效优先级 = 子会话显式绑定（含 `role.model`
+  写入的那一层）> 父会话读时回落 > 全局默认。
 
 ### 4.1 什么信号让模型真的去派
 
@@ -225,6 +236,17 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
 取全文形状；`full=true` 是显式重读，照给全文。把它做成空壳会让「重读」变成不可能，
 而「重复交付」与「重复阅读」是两件事——前端也必须让这一档的展开体与正常交付同形。
 
+**结论不截断，长文另落盘**（2026-12 复盘 P0-2 的最终修法）：`wait_teammate` 首次交付、终态回注、
+`dismiss` 的 `last_result` 三处共用 `render_result_text`，正文一律全文；只有正文超过
+`SUMMARY_MAX_CHARS`（4000 字）时把整份渲染文本经
+`tools::spill::write_full(…, "teammate_conclusion")` 落盘，并在末尾附
+「完整原文已落盘：<path>；用 read_file 分段读，或 search_code 定位」；落盘失败如实写
+「落盘失败，以上即全部内容」。`full=true` 只在「已交付过」那一档是显式重读全文，首次交付
+不受它影响。
+
+**`dismiss_teammate` 无论队友是否活跃都先终止它的后台任务**：后台任务生命周期独立于 run，
+空闲队友也可能还挂着跑着的后台任务（原来只在 active 分支杀）。
+
 写终态的路径有六条，而回注只挂在 `engine::agent::finalize_run` 一处；其余五条会绕开回注。
 所以「终态 + 无交付认领」被当成一份待办清单交给维护轮补齐
 （`Db::undelivered_subagent_runs`，单轮 `HEAL_BATCH` 条）。自愈窗口必须与标记保留窗口
@@ -237,12 +259,15 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
 ## 6. 服务端读数：`GET /api/sessions/:id/subagents`
 
 载荷全部由服务端算：`status` 取 `runs.status`、`name` 取 `sessions.title`（如
-`coder-0001`）、`role` 取该会话的角色绑定、`summary` 取最后一条 assistant 正文
-（**只有终态才给**，运行中给 `null`——那是过程稿）、`active` 是正在跑的条数。
+`coder-0001`）、`role` 取该会话的角色绑定、`summary` 取**这一轮**（`brief` 的 run id）的结论
+（**只有终态才给**，运行中给 `null`——那是过程稿）、`error` 取该轮 `runs.error`（非空才给，
+否则 `null`；读库失败降级 `null` 并 warn）、`active` 是正在跑的条数。
 `limits` 给 `max_active` / `max_teammates` / `max_depth`。前端只做投影。
 
-端点的 `summary` **不裁剪**：`list_teammates` 工具侧那一行摘要（§2）只作用于工具结果，
-这里仍然逐条给全文——右栏要展示的是完整结论，喂给模型的是索引。
+`summary` 最多 ≤4000 字（`SUMMARY_MAX_CHARS`）：结论卡优先，`clip_chars` 截头**一次**；没有卡才
+退回该轮最后一条 assistant 正文，`tail_chars` 截尾**一次**（修了此前两分支共用一次 clip 的双截断）。
+`list_teammates` 工具侧再把它折成一行 ≤120 字符（`LIST_SUMMARY_MAX_CHARS`），`include_summary=true`
+才给 ≤4000 字的同一份——浏览器与模型读同一份投影，只是模型侧多做一层折行。
 
 `GET /api/sessions` 也带回队友会话（`parent_session_id` 非空）；侧栏按它过滤顶层项，
 缩进与过滤是**呈现**决定。
@@ -251,9 +276,10 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
 
 | 位置 | 内容 |
 |---|---|
-| 右栏「队友」块 | 当前 `Aside.tsx` 只显示名字（可点开子会话）+ 状态徽标（`status`）与计数；旧树的角色 / 相位 / 「停止」/「删除」按钮与结论折叠已随 2026-12 重写删除（删除会话仍走 `DELETE /api/sessions/:id`） |
+| 右栏「队友」块 | `Aside.tsx`：名字（点开子会话）+ 中文状态徽标（`src/text/teammate.ts` 的 `teamStatusLabel` / `teamStatusTone`，右栏与工具卡共用）+ 停止（`pending`/`running` 且有 `run_id` → `api.cancel`，重拉名册看真实终态）/ 删除（`api.deleteSession`，3 秒内二次点击确认，与侧栏删会话同口径）+ 终态 `summary` 可展开（`<details>`）+ `status=error` 行显示失败原因（`error` 字段）；纯函数投影在 `features/panels/teammate-row.ts`（门禁 `gates/teammate-row.test.mjs`） |
+| 顶栏（子会话） | `App.tsx`：会话有 `parent_session_id` 时显示「队友会话」徽标 +「返回父会话」按钮 |
 | 回注消息 | `kind=subagent_result` → `NoticeRow` 折叠卡，标签「子代理交付」（不是用户气泡） |
-| 工具行 | 当前前端 `frontend/src/features/chat/ToolCard.tsx` 按后端下发的 `view` 通用渲染（旧树 `toolview/presenters/protocol.ts` 的专用展示器与 `assign_task(insert=true)` 的「插话」专用文案已随 2026-12 重写删除） |
+| 工具行 | 当前前端 `frontend/src/features/chat/ToolCard.tsx` 按后端下发的 `view` 通用渲染；队友视图的映射在 `features/chat/tool-team.ts`（状态映射从 `src/text/teammate.ts` 复出；旧树的专用展示器与 `assign_task(insert=true)` 的「插话」专用文案已随 2026-12 重写删除） |
 
 旧树过程卡（`get_teammate_transcript`）的折叠行给「**多少行 + 那个队友什么状态**」，展开体是
 过程正文；被截断时读数里会有「· 已截断」。这三件事都取自载荷（`lines` / `truncated` /
@@ -261,12 +287,13 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
 ——两者互换就会把一份未读完的过程说成完整。当前前端没有这套过程卡展示器（仅通用 `ToolCard`），
 `get_teammate_transcript` 的工具结果原文仍可见。
 
-当前前端右栏的队友条目只显示名字与状态；旧树的「运行中不展示结论」折叠与删除按钮不在当前界面。
-删除会话走 `DELETE /api/sessions/:id`，服务端先取消活跃 run、再级联删除。
+运行中的队友不展示结论（`summary` 为 `null`）；终态行才可展开摘要。删除走 `DELETE /api/sessions/:id`
+（`api.deleteSession`），服务端先取消活跃 run、终止该会话的后台任务、再级联删除，并即时剔除
+父/子会话的 `session_models` / `session_thinking` / `session_roles` 残留。
 
 **删父会话会一并删掉它的队友会话**（`Db::delete_session`），并取消队友会话里的 run。
-队友会话不进侧栏，用户没有单独的删除入口；父会话被删后它们会变成「既看不见也删不掉」
-的孤儿。深度上限是 1，所以级联只做一层。
+队友会话不进侧栏；用户可以在右栏「队友」块删除它（`api.deleteSession` 走同一端点）。
+深度上限是 1，所以级联只做一层。
 
 ## 8. 已知边界（刻意不做）
 
@@ -278,3 +305,5 @@ exactly-once 交付（`wait_teammate` 重读或终态回注，§5）。`backgrou
   `insert=true`（§2.1）——它是**插话**（并进当前轮），不是排队（等这一轮结束后当新任务跑），
   两者不共用一条路径。
 - **不做结构化结论再加工**：父会话拿到的是结论卡的纯文本渲染 + 「去哪看全文」。
+- **不把模型选择写成子会话快照**：队友会话没显式绑定时读时回落父会话（§4），父会话换了
+  模型 / 思考等级，队友的下一次调用跟着变。

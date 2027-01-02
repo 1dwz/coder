@@ -442,6 +442,11 @@ pub(in crate::api::routes) async fn delete_session(
     // （本仓**没有**开 `PRAGMA foreign_keys`，那些行不报错，只成为孤儿），而它的停止按钮
     // 随父会话一起消失——用户删了会话却发现工作还在动，且找不到地方停。
     // 递归只做一层：深度上限就是 1（`subagent::MAX_DEPTH`），多一层只会掩盖「上限被改坏」。
+    //
+    // 子会话 id 在这里就收齐：删除成功后要即时剔除它们的会话级设置残留
+    // （`session_models` / `session_thinking` / `session_roles` 是 settings 里的 map，
+    // `Db::delete_session` 不碰它们）。只靠维护轮兜底要等一个维护周期。
+    let mut child_ids: Vec<String> = Vec::new();
     match state.db.subagent_children(&id) {
         Ok(children) => {
             for (child, _) in children {
@@ -456,6 +461,7 @@ pub(in crate::api::routes) async fn delete_session(
                     );
                 }
                 state.runs.cancel_session_runs(&child.id);
+                child_ids.push(child.id);
             }
         }
         // 读不到子会话就不知道要取消谁：删库是用户意图，不能因此失败，但**必须**留下读数——
@@ -475,16 +481,20 @@ pub(in crate::api::routes) async fn delete_session(
             // 目标运行时的进程内会话态同样要清（内存态的 permit / 队列 / pending proposal）。
             // 持久层 `goal_state_records` 已随 `delete_session` 的级联删除清掉。
             crate::engine::goal::service(&state).forget_session(&state, &id);
-            // 同步剔除会话级模型选择的残留。失败只告警：主删除已成功，
-            // 残留行只是脏数据，不该把整个删除请求判为失败。
-            if let Err(e) = crate::config::session_models::remove(&state.db, &id) {
-                tracing::warn!(session = %id, "会话已删除，但会话级模型残留剔除失败: {e:#}");
-            }
-            if let Err(e) = crate::config::session_thinking::remove(&state.db, &id) {
-                tracing::warn!(session = %id, "会话已删除，但会话级思考等级残留剔除失败: {e:#}");
-            }
-            if let Err(e) = crate::config::session_roles::remove(&state.db, &id) {
-                tracing::warn!(session = %id, "会话已删除，但会话级角色残留剔除失败: {e:#}");
+            // 同步剔除父会话与随它级联删掉的子会话的会话级设置残留（逐项独立成败）。
+            // 只在主删除成功后才剔：删除失败时它们还在，提前剔掉会静默改掉活会话的配置。
+            // 失败只告警：主删除已成功，残留行只是脏数据，不该把整个删除请求判为失败
+            // （维护轮 `prune_orphans` 也会兜底回收）。
+            for sid in std::iter::once(&id).chain(child_ids.iter()) {
+                if let Err(e) = crate::config::session_models::remove(&state.db, sid) {
+                    tracing::warn!(session = %sid, "会话已删除，但会话级模型残留剔除失败: {e:#}");
+                }
+                if let Err(e) = crate::config::session_thinking::remove(&state.db, sid) {
+                    tracing::warn!(session = %sid, "会话已删除，但会话级思考等级残留剔除失败: {e:#}");
+                }
+                if let Err(e) = crate::config::session_roles::remove(&state.db, sid) {
+                    tracing::warn!(session = %sid, "会话已删除，但会话级角色残留剔除失败: {e:#}");
+                }
             }
             StatusCode::NO_CONTENT.into_response()
         }

@@ -4,6 +4,15 @@
 
 use super::*;
 
+/// 从交付文本里取「（完整原文已落盘：<path>；…）」那一行的路径。
+fn spilled_path(out: &str) -> Option<String> {
+    let marker = "完整原文已落盘：";
+    let start = out.find(marker)? + marker.len();
+    let rest = &out[start..];
+    let end = rest.find('；').unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
 /// 回注前必须**先读结论再认领交付**（读库失败才不会留下已认领的空结论）。
 ///
 /// 行为级故障注入（只让读失败而写入仍可用）在 SQLite 单连接测试里构造代价过高，
@@ -11,8 +20,10 @@ use super::*;
 #[test]
 fn 回注先读结论再认领交付() {
     let src = include_str!("../../subagent.rs");
+    // needle 从 `subagent_summary(&child.id)` 改为带 `, run_id`（P0-1 窗口化后调用点必传 run id）：
+    // 前缀不变，顺带钉住「回注路径读结论也走本轮窗口」。
     let read_at = src
-        .find("subagent_summary(&child.id)")
+        .find("subagent_summary(&child.id, run_id)")
         .expect("找不到读取队友结论正文的调用（改名后判据失联）");
     let claim_at = src
         .find("claim_subagent_delivery(run_id, \"inject\")")
@@ -153,7 +164,8 @@ fn 普通会话结束不会回注() {
 /// 守的失败模式：① 旧形态只回一句「已经交付过了（内容在那里）」——正文在别的消息里，
 /// 模型于是要么去翻历史、要么当成没有结论，白等一轮还丢了结论的可用性；
 /// ② 2026-12 复盘 P2-4：回注消息已带正文，`already_delivered` 分支再给一遍全文 →
-/// 同一份内容在父上下文里占两份 token。
+/// 同一份内容在父上下文里占两份 token；
+/// ③ 默认交付必须是**全文**（不截断）+ 超 4000 字附落盘路径（P0-2 修复，见后一个用例）。
 ///
 /// 反向对照：把 `deliver` 里 claimed 分支的 `"output": text` 删掉（或改成一句
 /// 「交付成功」）→ 第一条 `contains` 断言红；把 already_delivered 分支的默认内容改回全文
@@ -162,7 +174,7 @@ fn 普通会话结束不会回注() {
 async fn 交付的正文一定在工具结果里且已交付默认不重复正文() {
     let (state, parent, dir) = with_parent("sub-wait-body");
     let (child, run_id) = seed_active_child(&state, &parent, "带正文的");
-    // 够长：直接交付时默认截断；末尾哨兵只出现在「正文级」的内容里（不是 120 字的一行摘要）。
+    // 够长：直接交付给全文并触发落盘；末尾哨兵只出现在「正文级」的内容里（不是 120 字的一行摘要）。
     let long = format!(
         "开头哨兵甲甲甲甲甲\n乙{}\n结尾哨兵丙丙丙丙丙",
         "乙".repeat(SUMMARY_MAX_CHARS + 500)
@@ -198,6 +210,18 @@ async fn 交付的正文一定在工具结果里且已交付默认不重复正�
         text.contains("乙乙乙"),
         "结论正文必须在 output 里（否则模型还得再猜一次）: {text}"
     );
+    assert!(
+        text.contains("结尾哨兵丙丙丙丙丙"),
+        "默认交付必须是全文（含结尾），不得截断: {text}"
+    );
+    assert!(
+        !text.contains("已截断"),
+        "不得再出现截断标记（P0-2 已修）: {text}"
+    );
+    let path = spilled_path(text).expect("超长应附落盘路径");
+    let saved = std::fs::read_to_string(&path).expect("落盘文件应可读");
+    assert!(saved.contains(&long), "落盘文件内容必须是原文全文");
+    let _ = std::fs::remove_file(&path);
 
     let again = super::wait(
         &state,
@@ -250,6 +274,9 @@ async fn 交付的正文一定在工具结果里且已交付默认不重复正�
         "full=true 必须给全文: {}",
         fout.chars().count()
     );
+    if let Some(p) = spilled_path(fout) {
+        let _ = std::fs::remove_file(p);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -292,15 +319,17 @@ async fn 已交付但没正文时预览如实说没内容() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **长结论默认截断，但会写明共多少字与全文怎么取；`full=true` 给全文**。
+/// **长结论默认给全文（不截断），并附落盘路径；落盘文件内容 == 全文**。
 ///
 /// 守的失败模式（2026-12 复盘 P0-2）：32,070 字的结论被静默砍到 4,000 字，模型无从
 /// 知道后面还有，也没有任何正规入口拿全文（实际只能去读宿主私有 sqlite）。
 ///
-/// 反向对照：把 `wait` 里 `bool_arg(args, "full")` 改回恒 `false` → `full=true` 那条
-/// 断言红；把 `deliver` 里的 `total_chars` 提示删掉 → 「取全文」断言红。
+/// 反向对照：把 `render_result_text` 恢复为按 `SUMMARY_MAX_CHARS` 截断 →
+/// 「默认交付 = 全文（含结尾哨兵）」与「不出现已截断」断言红；删掉落盘引用行 →
+/// `spilled_path` 拿不到路径、`落盘文件内容必须是原文全文` 断言红；把落盘内容改成截断后的
+/// 文本 → `落盘文件内容必须是原文全文` 断言红。
 #[tokio::test]
-async fn 长结论默认截断并写明取全文_full_给全文() {
+async fn 长结论默认给全文并落盘_full_只影响已交付重读() {
     let (state, parent, dir) = with_parent("sub-wait-full");
     let (child, run_id) = seed_active_child(&state, &parent, "长结论的");
     let tail = format!("乙{}", "乙".repeat(SUMMARY_MAX_CHARS + 500));
@@ -325,19 +354,23 @@ async fn 长结论默认截断并写明取全文_full_给全文() {
         &crate::tools::ToolContext::default(),
     )
     .await;
+    assert_eq!(first["delivered"], true, "首次交付应认领成功: {first}");
     let out = first["output"].as_str().unwrap_or_default();
-    assert!(out.contains("已截断"), "截断必须留痕: {out}");
     assert!(
-        out.contains(format!("wait_teammate(teammate=\"{run_id}\", full=true)").as_str()),
-        "要给出取全文的调用形状: {out}"
+        out.contains("开头哨兵") && out.contains(tail.as_str()),
+        "默认交付必须是全文（头尾都在），实际长度 {}",
+        out.chars().count()
     );
+    assert!(!out.contains("已截断"), "结论不再截断: {out}");
+    let path = spilled_path(out).expect("超过 4000 字必须附落盘路径");
+    let saved = std::fs::read_to_string(&path).expect("落盘文件应可读");
     assert!(
-        out.chars().count() < long.chars().count(),
-        "默认确实截短了：{} vs {}",
-        out.chars().count(),
-        long.chars().count()
+        saved.contains(&long),
+        "落盘文件内容必须 == 全文（不得是截断后的那一份）"
     );
+    let _ = std::fs::remove_file(&path);
 
+    // 已交付后的 full=true 是显式重读：照给全文。
     let full = super::wait(
         &state,
         &parent,
@@ -345,13 +378,90 @@ async fn 长结论默认截断并写明取全文_full_给全文() {
         &crate::tools::ToolContext::default(),
     )
     .await;
+    assert_eq!(full["already_delivered"], true, "仍是已交付: {full}");
     let fout = full["output"].as_str().unwrap_or_default();
     assert!(
-        fout.contains("开头哨兵"),
+        fout.contains("开头哨兵") && fout.contains(tail.as_str()),
         "full=true 必须给全文（含开头），实际长度 {}",
         fout.chars().count()
     );
-    assert!(fout.contains(tail.as_str()), "尾部也要在");
+    if let Some(p) = spilled_path(fout) {
+        let _ = std::fs::remove_file(p);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **结论按 run 窗口取**：续接的第 2 轮若无产出，不得把第 1 轮的正文/结论卡当成本轮交付。
+///
+/// 守的失败模式（P0-1）：`last_tool_result` / `subagent_summary` 只按 session 取最后一条时，
+/// `assign_task` 续接的第 2 轮若无产出（无正文无 finish），`wait_teammate` 会把第 1 轮的
+/// 结论当成本轮交付（结论卡优先于正文，两个读数都要窗口）。
+///
+/// 反向对照：去掉 `platform/db/subagent.rs` 里 `last_tool_result` 与 `subagent_summary`
+/// 的 run 窗口 WHERE（只按 session 取最后一条）→ `has_result == false` 断言红。
+#[tokio::test]
+async fn 续接轮无产出时不拿上一轮结论冒充本轮() {
+    let (state, parent, dir) = with_parent("sub-wait-run-window");
+    let (child, run1) = seed_active_child(&state, &parent, "续接过两轮");
+    // 第 1 轮：assistant 正文 + 结论卡都写。
+    state
+        .db
+        .insert_message(
+            &child,
+            crate::platform::db::NewMessage {
+                role: "assistant",
+                content: Some("第一轮结论正文甲"),
+                ..Default::default()
+            },
+        )
+        .expect("写第一轮正文失败");
+    let card = json!({
+        "status": "done",
+        "blocks": [{ "t": "text", "v": "第一轮结论卡内容乙" }]
+    })
+    .to_string();
+    state
+        .db
+        .insert_message(
+            &child,
+            crate::platform::db::NewMessage {
+                role: "tool",
+                tool_name: Some(crate::engine::finish::TOOL_NAME),
+                tool_call_id: Some("call-1"),
+                tool_result: Some(&card),
+                ..Default::default()
+            },
+        )
+        .expect("写第一轮结论卡失败");
+    state.db.finish_run_or_log(&run1, "done", None);
+
+    // 第 2 轮：无产出（无正文无 finish）终态。
+    let run2 = state
+        .runs
+        .create_with_images(&child, "第二件事", None)
+        .expect("建第二轮失败");
+    state.db.finish_run_or_log(&run2.id, "done", None);
+
+    let out = super::wait(
+        &state,
+        &parent,
+        &json!({ "teammate": child }),
+        &crate::tools::ToolContext::default(),
+    )
+    .await;
+    assert_eq!(
+        out["delivered"], true,
+        "第 2 轮应正常交付（只是没内容）: {out}"
+    );
+    assert_eq!(
+        out["has_result"], false,
+        "第 2 轮无产出，has_result 必须为假: {out}"
+    );
+    let text = out["output"].as_str().unwrap_or_default();
+    assert!(
+        !text.contains("第一轮结论正文甲") && !text.contains("第一轮结论卡内容乙"),
+        "上一轮的正文/结论卡不得当本轮交付: {text}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -651,6 +761,59 @@ async fn 删除队友回执带回最后一份结论() {
         state.db.get_session(child).unwrap().is_none(),
         "会话必须真的删掉了"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **删除空闲队友也终止其后台任务**。
+///
+/// 守的失败模式（P0-3）：`dismiss` 只在 `active`（有活跃 run）时 kill 后台任务，而
+/// 后台任务生命周期独立于 run——空闲队友（没有 run 在跑）也可能挂着 `background_run` 任务；
+/// 删掉会话后任务进程继续跑且再没有停止入口。
+///
+/// 反向对照：把 `kill_background_tasks_of_session` 移回 `if active { … }` 内 →
+/// 本用例「删除空闲队友也必须终止其后台任务」断言红。
+#[tokio::test]
+async fn 删除空闲队友也终止其后台任务() {
+    let (state, parent, dir) = with_parent("team-dismiss-idle-bgtask");
+    let idle = super::request(&state, &parent, 0, &json!({ "role": "general-purpose" }));
+    assert_eq!(idle["ok"], true, "夹具：申请空闲队友: {idle}");
+    let name = idle["teammate"]["name"].as_str().expect("缺 name");
+    let child = idle["teammate"]["session_id"]
+        .as_str()
+        .expect("缺 session_id");
+    let ctx = crate::tools::ToolContext::new(".", false).with_owner(child, "run-test");
+    let r = state
+        .tools
+        .execute(
+            "background_run",
+            json!({ "command": "ping -n 60 127.0.0.1", "timeout_secs": 600 }),
+            &ctx,
+        )
+        .await;
+    assert_eq!(r["ok"], true, "后台任务应能启动: {r}");
+    let task_id = r["output"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("任务 ID: "))
+        .expect("应返回任务 ID")
+        .trim()
+        .to_string();
+    let status_of = || -> String {
+        let task = state.tools.tm_for_test().get(&task_id).expect("任务应存在");
+        let inner = task.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.status.clone()
+    };
+    assert_eq!(status_of(), "running", "夹具：任务应在跑");
+
+    let out = super::dismiss(&state, &parent, 0, &json!({ "teammate": name }));
+    assert_eq!(out["ok"], true, "空闲队友应可删除: {out}");
+    assert_ne!(status_of(), "running", "删除空闲队友也必须终止其后台任务");
+    assert!(
+        state.db.get_session(child).unwrap().is_none(),
+        "会话必须真的删掉了"
+    );
+    let _ = state.tools.kill_background_task(&task_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

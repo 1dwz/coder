@@ -42,23 +42,56 @@ pub(super) fn fill_busy_teammate(
     err["teammate"] = teammate_json(child, role, status.as_deref(), Some(&run_id));
 }
 
-/// 读队友最近一次任务的 `(run_id, status)`；读不到时如实缺省并告警。
+/// 读队友最近一次任务的结果。
 ///
 /// `Err` 与 `Ok(None)` 不得塌成同一种结果（当前无机械门禁）：两种调用方（忙回执 / 插话回执）
 /// 都靠它区分「读失败」与「没有任务」，而回执里宁可缺字段，也不许把「读不到」写成「没在跑」。
-pub(super) fn latest_run_of(
-    state: &SharedState,
-    child: &Session,
-) -> (Option<String>, Option<String>) {
+pub(super) struct LatestRun {
+    pub id: Option<String>,
+    pub status: Option<String>,
+    /// 读库失败（不是「没有任务」）：回执文案要能说清是读不到。
+    pub read_failed: bool,
+}
+
+impl LatestRun {
+    /// 回执文案里用的 `(run, 状态)` 两段：读库失败说成「状态未知（读库失败）」，
+    /// 与「没有任务」分开说。
+    pub(super) fn labels(&self) -> (String, String) {
+        if self.read_failed {
+            return ("?".to_string(), "状态未知（读库失败）".to_string());
+        }
+        (
+            self.id.clone().unwrap_or_else(|| "?".to_string()),
+            self.status
+                .clone()
+                .unwrap_or_else(|| "状态未知".to_string()),
+        )
+    }
+}
+
+/// 读队友最近一次任务的 `(run_id, status)`；读不到时如实缺省并告警。
+pub(super) fn latest_run_of(state: &SharedState, child: &Session) -> LatestRun {
     match state.db.latest_run(&child.id) {
-        Ok(Some(r)) => (Some(r.id), Some(r.status)),
-        Ok(None) => (None, None),
+        Ok(Some(r)) => LatestRun {
+            id: Some(r.id),
+            status: Some(r.status),
+            read_failed: false,
+        },
+        Ok(None) => LatestRun {
+            id: None,
+            status: None,
+            read_failed: false,
+        },
         Err(e) => {
             tracing::warn!(
                 child = %child.id,
                 "读队友最近一次任务失败，回执将缺 run_id/status: {e:#}"
             );
-            (None, None)
+            LatestRun {
+                id: None,
+                status: None,
+                read_failed: true,
+            }
         }
     }
 }
@@ -81,8 +114,9 @@ pub(super) fn insert_to_running(
     role: &str,
     task: &str,
 ) -> Value {
-    let (db_run_id, db_status) = latest_run_of(state, child);
+    let latest = latest_run_of(state, child);
     let Some(run_id) = state.runs.active_run_for_session(&child.id) else {
+        let teammate = teammate_json(child, role, latest.status.as_deref(), latest.id.as_deref());
         return json!({
             "ok": false,
             "inserted": false,
@@ -90,13 +124,14 @@ pub(super) fn insert_to_running(
                 "队友「{}」现在没有在跑的任务（{}），没有可插入的轮次。\
                  去掉 insert 直接派活，它会立刻开新的一轮并从自己的历史接上。",
                 child.title,
-                match (db_run_id.as_deref(), db_status.as_deref()) {
+                match (latest.id.as_deref(), latest.status.as_deref()) {
                     (Some(r), Some(s)) => format!("最近一轮 {r} 是 {s}"),
+                    _ if latest.read_failed => "读不到最近一轮的状态（读库失败）".to_string(),
                     _ => "读不到最近一轮的状态".to_string(),
                 }
             ),
-            "run_id": db_run_id,
-            "teammate": teammate_json(child, role, db_status.as_deref(), db_run_id.as_deref()),
+            "run_id": latest.id,
+            "teammate": teammate,
         });
     };
     match state.runs.request_input(&run_id, task, None, None) {
@@ -113,7 +148,7 @@ pub(super) fn insert_to_running(
                      要给它新活，等这一轮结束后再加 assign_task。",
                     child.title
                 ),
-                "teammate": teammate_json(child, role, db_status.as_deref(), Some(&run_id)),
+                "teammate": teammate_json(child, role, latest.status.as_deref(), Some(&run_id)),
             })
         }
         Ok(None) => json!({
@@ -125,7 +160,7 @@ pub(super) fn insert_to_running(
                  去掉 insert 直接派活即可（新的一轮会带上它的历史）。",
                 child.title
             ),
-            "teammate": teammate_json(child, role, db_status.as_deref(), Some(&run_id)),
+            "teammate": teammate_json(child, role, latest.status.as_deref(), Some(&run_id)),
         }),
         Err(e) => {
             tracing::warn!(run = %run_id, "向队友当前轮插入失败: {e:#}");
@@ -136,7 +171,7 @@ pub(super) fn insert_to_running(
                 "error": format!(
                     "没能插入：{e}。待生效的插入有上限，满了就等它消费一轮再试，不要重发同一段。"
                 ),
-                "teammate": teammate_json(child, role, db_status.as_deref(), Some(&run_id)),
+                "teammate": teammate_json(child, role, latest.status.as_deref(), Some(&run_id)),
             })
         }
     }

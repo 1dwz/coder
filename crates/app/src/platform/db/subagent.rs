@@ -32,6 +32,18 @@ pub const TEAM_SEQ_KEY_PREFIX: &str = "team_seq:";
 /// 多出来的一行是给「还有更早的」留的判据（调用方会传 `max_lines + 1`）。
 pub const MAX_TRANSCRIPT_ROWS: usize = 256;
 
+/// 「某一轮的消息窗口」判据（`cur` / `nxt` 两段 CTE）。
+///
+/// 唯一一份实现：三处读数（[`Db::run_transcript_rows`]、[`Db::last_tool_result`]、
+/// [`Db::subagent_summary`]）共用，参数顺序固定为 `?1 = session_id`、`?2 = run_id`
+/// （调用方其余参数从 `?3` 起接上）。窗口口径（起点 / 终点 / 可见性）见
+/// [`Db::run_transcript_rows`] 的文档——抄成三份时改一处漏一处，症状是续接过的队友
+/// 把上一轮的结论当成本轮的交付（跨轮串味）。
+const RUN_WINDOW_CTES: &str = "WITH cur AS (\n                 SELECT user_message_id AS umid, created_at AS cat FROM runs WHERE id = ?2\n             ), nxt AS (\n                 SELECT user_message_id AS umid, created_at AS cat FROM runs\n                  WHERE session_id = ?1\n                    AND (created_at > (SELECT cat FROM cur)\n                         OR (created_at = (SELECT cat FROM cur) AND id > ?2))\n                  ORDER BY created_at ASC, id ASC LIMIT 1\n             )";
+
+/// 同一窗口的 WHERE 条件（依赖 [`RUN_WINDOW_CTES`] 的 `cur` / `nxt`）。
+const RUN_WINDOW_WHERE: &str = "m.session_id = ?1\n                AND m.superseded_by IS NULL\n                AND CASE WHEN (SELECT umid FROM cur) IS NOT NULL\n                         THEN m.id >= (SELECT umid FROM cur)\n                         ELSE m.created_at >= (SELECT cat FROM cur) END\n                AND CASE WHEN (SELECT umid FROM nxt) IS NOT NULL\n                         THEN m.id < (SELECT umid FROM nxt)\n                         WHEN (SELECT cat FROM nxt) IS NOT NULL\n                         THEN m.created_at < (SELECT cat FROM nxt)\n                         ELSE 1 END";
+
 impl Db {
     /// 建一个**子代理会话**：`parent_session_id` 回指派发者。
     ///
@@ -150,7 +162,7 @@ impl Db {
         Ok(())
     }
 
-    /// 子代理某次工具调用的结果原文（按 `tool_name` 取**最后一条**），没有则 `None`。
+    /// 子代理某次工具调用的结果原文（按 `tool_name` 取**该 run 窗口内最后一条**），没有则 `None`。
     ///
     /// 为什么不在这里写死工具名：`db` 是基础层，**不得依赖领域层**（成环红线；
     /// 原 `archEdges.test.mjs` 已删，当前无机械门禁）。工具名是业务契约，由调用方
@@ -162,43 +174,60 @@ impl Db {
     /// 那份真实交付物（结论卡里的 `blocks`）明明在库里，却没人搬过去，父代理只能自己再
     /// 核对一遍产物（实测它就那么做了，并如实写进了 `note` 块）。
     ///
-    /// 只取**最后一条**：同一会话可能被复用（用户点进去接着说一句），早期那张卡是历史。
+    /// 只取 `run_id` 那一轮窗口内（同一份窗口判据，见 [`RUN_WINDOW_CTES`]）的最后一条：
+    /// 同一会话可被续接（`assign_task`），只看整段会话会把第 1 轮的结论卡当成本轮的交付。
     pub fn last_tool_result(
         &self,
         session_id: &str,
+        run_id: &str,
         tool_name: &str,
     ) -> anyhow::Result<Option<String>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT tool_result FROM messages
-              WHERE session_id = ?1 AND role = 'tool' AND tool_name = ?2
-                AND tool_result IS NOT NULL AND superseded_by IS NULL
-              ORDER BY id DESC LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map(rusqlite::params![session_id, tool_name], |r| {
+        let sql = format!(
+            "{RUN_WINDOW_CTES}
+             SELECT m.tool_result FROM messages m
+              WHERE {RUN_WINDOW_WHERE}
+                AND m.role = 'tool' AND m.tool_name = ?3
+                AND m.tool_result IS NOT NULL
+              ORDER BY m.id DESC LIMIT 1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query_map(rusqlite::params![session_id, run_id, tool_name], |r| {
             r.get::<_, String>(0)
         })?;
         Ok(rows.next().transpose()?)
     }
 
-    /// 子代理的**结论正文**：它最后一次落库的 assistant 正文（不看被压缩取代的行）。
+    /// 子代理的**结论正文**：它在该 `run_id` 那一轮里最后一次落库的 assistant 正文
+    /// （不看被压缩取代的行，也不取别的轮次）。
     ///
     /// 为什么取「最后一条 assistant 正文」而不是拼全部：交付要回答的是「这个子代理做完
     /// 之后说了什么」，而模型通常把结论写在这一条里。取整段历史会把中间过程一并塞进
     /// 父会话的上下文，实测一次 20 轮子任务能带出三万字符。
     ///
-    /// 结论卡（`finish_task` 的 tool_result）不在这里读：它已经在子会话的历史里，
-    /// 父会话拿到的是「它说了什么 + 去哪看全文」，不重复搬一份结构化载荷。
-    pub fn subagent_summary(&self, child_session_id: &str) -> anyhow::Result<Option<String>> {
+    /// 为什么必须带 `run_id` 窗口：续接的第 2 轮若无产出，按整段会话取最后一条会把
+    /// 第 1 轮的结论当成本轮的交付（结论卡优先于正文，配 [`Db::last_tool_result`] 一起）。
+    ///
+    /// 结论卡（`finish_task` 的 tool_result）不在这里读：它由调用方经
+    /// [`Db::last_tool_result`] 单独取。
+    pub fn subagent_summary(
+        &self,
+        child_session_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<String>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT content FROM messages
-              WHERE session_id = ?1 AND role = 'assistant'
-                AND superseded_by IS NULL
-                AND content IS NOT NULL AND trim(content) <> ''
-              ORDER BY id DESC LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map([child_session_id], |r| r.get::<_, String>(0))?;
+        let sql = format!(
+            "{RUN_WINDOW_CTES}
+             SELECT m.content FROM messages m
+              WHERE {RUN_WINDOW_WHERE}
+                AND m.role = 'assistant'
+                AND m.content IS NOT NULL AND trim(m.content) <> ''
+              ORDER BY m.id DESC LIMIT 1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query_map(rusqlite::params![child_session_id, run_id], |r| {
+            r.get::<_, String>(0)
+        })?;
         Ok(rows.next().transpose()?)
     }
 
@@ -236,27 +265,10 @@ impl Db {
         // `cur` 为空（run 已不存在）时所有比较都是 NULL ⇒ 零行，不报错：
         // 「任务没了」由调用方按 `get_run` 判，这里只负责取数。
         let sql = format!(
-            "WITH cur AS (
-                 SELECT user_message_id AS umid, created_at AS cat FROM runs WHERE id = ?2
-             ), nxt AS (
-                 SELECT user_message_id AS umid, created_at AS cat FROM runs
-                  WHERE session_id = ?1
-                    AND (created_at > (SELECT cat FROM cur)
-                         OR (created_at = (SELECT cat FROM cur) AND id > ?2))
-                  ORDER BY created_at ASC, id ASC LIMIT 1
-             )
+            "{RUN_WINDOW_CTES}
              SELECT {cols}
                FROM messages m
-              WHERE m.session_id = ?1
-                AND m.superseded_by IS NULL
-                AND CASE WHEN (SELECT umid FROM cur) IS NOT NULL
-                         THEN m.id >= (SELECT umid FROM cur)
-                         ELSE m.created_at >= (SELECT cat FROM cur) END
-                AND CASE WHEN (SELECT umid FROM nxt) IS NOT NULL
-                         THEN m.id < (SELECT umid FROM nxt)
-                         WHEN (SELECT cat FROM nxt) IS NOT NULL
-                         THEN m.created_at < (SELECT cat FROM nxt)
-                         ELSE 1 END
+              WHERE {RUN_WINDOW_WHERE}
               ORDER BY m.id DESC
               LIMIT ?3",
             cols = MESSAGE_COLUMNS

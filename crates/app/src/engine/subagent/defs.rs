@@ -109,10 +109,11 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                  超时后可先做别的或结束本轮。\
                  用户运行中插入的新消息会立即结束这次等待（返回 interrupted:true 的进展读数，不是失败）：\
                  先处理那条消息，需要时再 wait。\
-                 同一份结论只交付一次；再等（`already_delivered:true`，不占次数）默认只回一行\
-                 摘要与取全文方式（正文已在回注消息 / 更早一次 wait 的结果里，不再重复）。\
-                 结论过长只给前 {SUMMARY_MAX_CHARS} 字（截断处写清总字数）；\
-                 要全文再调一次并传 `full=true`（不占交付次数）。",
+                 同一份结论只交付一次；首次交付给全文（结论超过 {SUMMARY_MAX_CHARS} 字时另落盘，\
+                 末尾附文件路径，用 read_file 分段读）；\
+                 再等（`already_delivered:true`，不占次数）默认只回一行\
+                 摘要与取全文方式（正文已在回注消息 / 更早一次 wait 的结果里，不再重复）；\
+                 要重读全文再调一次并传 `full=true`（不占交付次数）。",
                 WAIT_DEFAULT_SECS = WAIT_DEFAULT_SECS,
                 WAIT_MAX_SECS = WAIT_MAX_SECS,
                 SUMMARY_MAX_CHARS = SUMMARY_MAX_CHARS
@@ -136,10 +137,10 @@ pub fn tool_defs() -> Vec<crate::contracts::ToolDef> {
                 ),
                 (
                     "full",
-                    boolean().desc(&format!(
-                        "可选。true = 全文（缺省 false 只给前 {SUMMARY_MAX_CHARS} 字，截断处写明字数与取法；\
-                         已交付过的那一份缺省只回一行摘要与取全文方式）。"
-                    )),
+                    boolean().desc(
+                        "可选。只影响「已交付过的那一份」的重读：true = 再给一次全文；\
+                         缺省 false 只回一行摘要与取全文方式（首次交付总是给全文，不受它影响）。"
+                    ),
                     false,
                 ),
             ]),

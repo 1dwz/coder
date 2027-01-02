@@ -10,7 +10,8 @@
 //! 同一个模型库会被**多个用途**使用，每个用途有自己的解析链，全部收敛在
 //! [`resolve_model`] 一个函数里（每个用途一条显式链条，不散落在调用点）：
 //!
-//! - [`Purpose::Chat`]（主对话）：会话级指定 → 默认模型 → 首个可用模型。
+//! - [`Purpose::Chat`]（主对话）：会话级指定（本会话显式 → 父会话读时回落，队友会话）
+//!   → 默认模型 → 首个可用模型。
 //! - [`Purpose::Title`]（会话标题生成）：标题模型 → 默认模型 → 首个可用模型。
 //!   链头是**自己的绑定**（`llm_title_model`），因为标题生成是每次新建会话都要跑的
 //!   一次短输出调用：让它跟主对话走同一个（往往是最大最贵的那个）模型，既慢又贵，
@@ -367,6 +368,8 @@ pub fn default_thinking_level(db: &Db) -> String {
 ///
 /// 会话级覆盖（`session_thinking`，输入区模型弹窗里的「思考强度」）排在模型级之前：那里写的是
 /// 「这个会话这一轮想多用力」，比静态的模型默认更接近用户当下的意图；空 = 未覆盖。
+/// 本会话没条目且 `parent_session_id` 非空（队友会话）时回落到父会话的覆盖（
+/// [`thinking_override`]；**读时回落，不写快照**）。
 ///
 /// 为什么会话级 / 全局默认只替换**等级**、`thinking_map` / `thinking_format` / `effort_mode`
 /// 仍取模型自己的：等级是「这一轮想多用力」，是用户对当前任务的偏好，可以全局一个值；
@@ -378,8 +381,7 @@ pub fn thinking_plan_for(
     session_id: Option<&str>,
 ) -> crate::model::thinking::Plan {
     let level = session_id
-        .and_then(|sid| crate::config::session_thinking::get(db, sid))
-        .filter(|s| !s.trim().is_empty())
+        .and_then(|sid| thinking_override(db, sid))
         .or_else(|| {
             let m = cfg.thinking_level.trim();
             (!m.is_empty()).then(|| m.to_string())
@@ -437,6 +439,45 @@ pub fn polish_model_name(db: &Db) -> String {
     get(db, POLISH_MODEL_KEY).trim().to_string()
 }
 
+/// 某会话的 `parent_session_id`（读库失败告警后按「无父会话」降级）。
+///
+/// 只给会话级模型 / 思考等级的**读时回落**用：队友会话（深度上限 1）读父会话的显式
+/// 选择，而**不把父会话的值写进子会话**——写快照会在父会话换了模型/等级之后继续说
+/// 「我自己选过一个」（`服务器权威.md`：读时投影优先于写时快照）。
+fn parent_session_of(db: &Db, session_id: &str) -> Option<String> {
+    match db.get_session(session_id) {
+        Ok(Some(s)) => s.parent_session_id.filter(|p| !p.trim().is_empty()),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "读取会话父指针失败（会话级回落按无父会话处理）: {e:#}");
+            None
+        }
+    }
+}
+
+/// 主对话的会话级模型指定：本会话的 `session_models` 条目优先；没有时读父会话的
+/// （只回落一层，队友深度上限 1）。
+///
+/// 最终有效优先级：子会话显式 `session_models`（`request_teammate` 写入的角色
+/// `model` 就在这一层）> 父会话读时回落 > 全局默认 → 首个可用模型。
+fn chat_session_model_name(db: &Db, session_id: &str) -> Option<String> {
+    if let Some(name) = crate::config::session_models::get(db, session_id) {
+        return Some(name);
+    }
+    let parent = parent_session_of(db, session_id)?;
+    crate::config::session_models::get(db, &parent)
+}
+
+/// 某会话显式写的思考等级覆盖：本会话条目优先；没有时读父会话的（与模型同一回落形态）。
+fn thinking_override(db: &Db, session_id: &str) -> Option<String> {
+    let own = crate::config::session_thinking::get(db, session_id).filter(|s| !s.trim().is_empty());
+    if own.is_some() {
+        return own;
+    }
+    let parent = parent_session_of(db, session_id)?;
+    crate::config::session_thinking::get(db, &parent).filter(|s| !s.trim().is_empty())
+}
+
 /// 解析某个用途应当使用的模型（**唯一实现**，每条链条在此显式展开）。
 pub fn resolve_model(db: &Db, purpose: Purpose<'_>) -> Resolution {
     let models = load_models(db);
@@ -478,9 +519,10 @@ pub fn resolve_model(db: &Db, purpose: Purpose<'_>) -> Resolution {
     match purpose {
         Purpose::Chat { session_id } => {
             // 会话级指定：失效（已删/改名/停用）时**跳过并继续**走默认层，与历史回落行为一致。
-            if let Some(name) =
-                session_id.and_then(|sid| crate::config::session_models::get(db, sid))
-            {
+            //
+            // 本会话没有条目且它有父会话（队友会话）时读父会话的条目（
+            // [`chat_session_model_name`]）：**读时回落，不写快照**。
+            if let Some(name) = session_id.and_then(|sid| chat_session_model_name(db, sid)) {
                 take(&name, ModelSource::SessionOverride, &mut result);
             }
         }
